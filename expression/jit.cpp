@@ -3473,6 +3473,7 @@ class CodegenBuilder {
     kPackedEdge = 5,
     kReduceSel = 6,
     kReduceSelSimd = 7,
+    kEscapeRegion = 8,
   };
   enum class GroupAggMode : uint8_t {
     kEntry = 0,
@@ -3503,7 +3504,9 @@ class CodegenBuilder {
       span<const StageOptResult> precomputed_proj_opts = {},
       span<const StageAggBinding> reduce_aggs = {},
       bool reduce_two_limb = false,
-      span<const JitInt64Kernels::Impl::DerivedShapeSpec> shape_specs = {});
+      span<const JitInt64Kernels::Impl::DerivedShapeSpec> shape_specs = {},
+      uint64_t only_roots_mask = 0ULL, bool escape_has_selection = false,
+      bool escape_assume_nonnull = false, bool escape_elide_nulls = false);
 
  private:
   // Unified lane-width-parameterized loop region emitter (Lamb-IR Stage 2
@@ -3864,14 +3867,91 @@ namespace {
 constexpr size_t kMaxPackedSimdCols = 12U;
 constexpr uint32_t kMaxSimdInSets = 4U;
 
+[[nodiscard]] vector<uint8_t> ComputeRootCone(const LambScalar& program,
+                                              uint64_t root_mask) {
+  const size_t n = program.code.size();
+  const size_t nr = program.outputs.empty() ? 1U : program.outputs.size();
+  vector<uint8_t> needed(n, 0U);
+  if (n == 0 || root_mask == 0ULL) return needed;
+  vector<uint32_t> stack;
+  for (size_t ri = 0; ri < nr && ri < 64U; ++ri) {
+    if (((root_mask >> ri) & 1ULL) == 0ULL) continue;
+    const uint32_t rid = program.outputs.empty() ? static_cast<uint32_t>(n - 1U)
+                                                 : program.outputs[ri];
+    if (rid < n) stack.push_back(rid);
+  }
+  while (!stack.empty()) {
+    const uint32_t cur = stack.back();
+    stack.pop_back();
+    if (needed[cur] != 0U) continue;
+    needed[cur] = 1U;
+    program.ForEachOperand(cur, [&](uint32_t child, LambScalar::Mask) {
+      if (child < n && needed[child] == 0U) stack.push_back(child);
+    });
+    if (const uint32_t m = program.MaskOf(cur); m != LambScalar::kRootMask) {
+      const uint32_t mid = m - 1U;
+      if (mid < n && needed[mid] == 0U) stack.push_back(mid);
+    }
+  }
+  // Include kDerivedFrame descriptors referenced by any needed instruction.
+  for (size_t i = 0; i < n; ++i) {
+    if (needed[i] == 0U) continue;
+    const auto& inst = program.code[i];
+    if (inst.kind == LambScalar::Kind::kInSet) {
+      for (size_t d = 0; d < n; ++d) {
+        const auto& di = program.code[d];
+        if (di.kind == LambScalar::Kind::kDerivedFrame &&
+            di.GetDerivedKind() == LambScalar::DerivedKind::kInSetDesc &&
+            di.rhs == inst.rhs) {
+          needed[d] = 1U;
+        }
+      }
+    } else if (inst.kind == LambScalar::Kind::kFrameSlot) {
+      for (size_t d = 0; d < n; ++d) {
+        const auto& di = program.code[d];
+        if (di.kind == LambScalar::Kind::kDerivedFrame && di.rhs == inst.lhs) {
+          needed[d] = 1U;
+        }
+      }
+    }
+  }
+  return needed;
+}
+
+[[nodiscard]] vector<size_t> RootIndicesFromMask(size_t total_roots,
+                                                 uint64_t mask) {
+  vector<size_t> out;
+  for (size_t i = 0; i < total_roots && i < 64U; ++i) {
+    if (((mask >> i) & 1ULL) != 0ULL) out.push_back(i);
+  }
+  return out;
+}
+
+[[nodiscard]] bool CanSinkErrorsOnCone(const LambScalar& program,
+                                       span<const uint8_t> needed) noexcept {
+  const auto meta = program.Analyze();
+  for (size_t i = 0; i < program.code.size(); ++i) {
+    if (!needed.empty() && needed[i] == 0U) continue;
+    if (meta[i].HasFatal()) return false;
+  }
+  return true;
+}
+
 bool CanEmitSimdProgram(const LambScalar& program,
                         span<const LambScalar::DecimalInput> decimal_specs = {},
-                        bool allow_speculative_slice = true) noexcept {
+                        bool allow_speculative_slice = true,
+                        uint64_t root_mask = 0ULL) noexcept {
   using enum LambScalar::Kind;
   using DK = LambScalar::DerivedKind;
   using SF = ScalarFunctionId;
   using VT = ValueType;
-  if (program.BorrowsOutput()) return false;
+  const vector<uint8_t> needed = root_mask != 0ULL
+                                     ? ComputeRootCone(program, root_mask)
+                                     : vector<uint8_t>{};
+  auto is_needed = [&](size_t idx) noexcept {
+    return needed.empty() || needed[idx] != 0U;
+  };
+  if (root_mask == 0ULL && program.BorrowsOutput()) return false;
   auto ok_fixed = [](VT t) {
     return t == VT::kInt64 || t == VT::kDate || t == VT::kTime ||
            t == VT::kDouble;
@@ -3879,7 +3959,10 @@ bool CanEmitSimdProgram(const LambScalar& program,
   bool has_numeric = false;
   bool has_slice = false;
   bool has_spec_slice = false;
-  for (const auto& inst : program.code) {
+  bool cone_needs_arena = false;
+  for (size_t i = 0; i < program.code.size(); ++i) {
+    if (!is_needed(i)) continue;
+    const auto& inst = program.code[i];
     if (inst.type == VT::kNumeric) has_numeric = true;
     if (LambScalar::SliceInput(inst.type)) {
       has_slice = true;
@@ -3888,9 +3971,17 @@ bool CanEmitSimdProgram(const LambScalar& program,
         has_spec_slice = true;
       }
     }
+    if (inst.kind == kCallBuiltin &&
+        !program.IsInlineBuiltin(static_cast<uint32_t>(i))) {
+      cone_needs_arena = true;
+    }
   }
   if (has_spec_slice && !allow_speculative_slice) return false;
-  if (!has_numeric && !has_spec_slice && program.NeedsArena()) return false;
+  if (root_mask == 0ULL) {
+    if (!has_numeric && !has_spec_slice && program.NeedsArena()) return false;
+  } else if (!has_numeric && !has_spec_slice && cone_needs_arena) {
+    return false;
+  }
   if (has_numeric || has_slice) {
     // Escaping kNumeric or SliceInput outputs stay on the scalar register path
     // rather than packed fixed-width SIMD.
@@ -3898,11 +3989,16 @@ bool CanEmitSimdProgram(const LambScalar& program,
       return t == VT::kNumeric || LambScalar::SliceInput(t);
     };
     if (program.outputs.empty()) {
-      if (!program.code.empty() && bad_root(program.code.back().type)) {
+      if (!program.code.empty() &&
+          (root_mask == 0ULL || (root_mask & 1ULL) != 0ULL) &&
+          bad_root(program.code.back().type)) {
         return false;
       }
     } else {
-      for (const uint32_t out_id : program.outputs) {
+      for (size_t ri = 0; ri < program.outputs.size(); ++ri) {
+        if (root_mask != 0ULL && (ri >= 64U || ((root_mask >> ri) & 1ULL) == 0))
+          continue;
+        const uint32_t out_id = program.outputs[ri];
         if (out_id < program.code.size() &&
             bad_root(program.code[out_id].type)) {
           return false;
@@ -3985,6 +4081,7 @@ bool CanEmitSimdProgram(const LambScalar& program,
     return true;
   };
   for (size_t i = 0; i < program.code.size(); ++i) {
+    if (!is_needed(i)) continue;
     const auto& inst = program.code[i];
     if (inst.kind == kMask) continue;
     if (inst.kind == kDerivedFrame) {
@@ -4388,6 +4485,126 @@ bool CanEmitSimdProgram(const LambScalar& program,
   }
   if (total_in_set_descs > kMaxSimdInSets) return false;
   return filter != nullptr || !programs.empty();
+}
+
+// Consumes `StageProgram::regions` produced by `PlanStageRegions` (D2: 7-Cut
+// Quantitative ROF Fission) so `Compile` and `EmitStage` execute planned
+// `tile_rows`, Cut 2 selectivity compaction, Cut 3 Opaque/CallEscape root
+// fission, and Cut 6 L19 vertical slicing uniformly.
+struct StageRegionExecPlan {
+  uint32_t tile_rows{TileSizingOptions::kMaxNarrowTileRows};
+  bool has_selectivity_cut{false};
+  bool has_call_escape{false};
+  uint64_t pure_root_mask{0ULL};
+  uint64_t escape_root_mask{0ULL};
+};
+
+[[nodiscard]] StageRegionExecPlan BuildStageRegionExecPlan(
+    const StageProgram& stage_ir, const LambScalar* filter,
+    span<const LambScalar* const> programs,
+    LambScalar::DecimalInputs decimal_inputs, bool allow_speculative_slice,
+    bool is_reduce, bool packed) {
+  StageRegionExecPlan plan;
+  if (!stage_ir.regions.empty()) {
+    uint32_t min_tile = TileSizingOptions::kMaxNarrowTileRows;
+    for (size_t i = 0; i < stage_ir.regions.size(); ++i) {
+      const auto& r = stage_ir.regions[i];
+      if (r.tile_rows > 0) min_tile = std::min(min_tile, r.tile_rows);
+      if (i > 0 && r.entry_cut == StageProgram::CutReason::kSelectivityDrop) {
+        plan.has_selectivity_cut = true;
+      }
+      plan.pure_root_mask |= r.root_mask;
+      plan.escape_root_mask |= r.escape_root_mask;
+    }
+    plan.tile_rows = min_tile;
+  }
+  if (packed || is_reduce || programs.size() != 1U) {
+    plan.pure_root_mask = 0ULL;
+    plan.escape_root_mask = 0ULL;
+    return plan;
+  }
+  const size_t total_roots = StageOutputCount(programs);
+  if (total_roots == 0 || total_roots > 64U || plan.escape_root_mask == 0ULL) {
+    plan.pure_root_mask = 0ULL;
+    plan.escape_root_mask = 0ULL;
+    return plan;
+  }
+  const size_t filter_off = filter ? 1U : 0U;
+  auto fdec = [&](size_t frame) -> span<const LambScalar::DecimalInput> {
+    return frame < decimal_inputs.size()
+               ? decimal_inputs[frame]
+               : span<const LambScalar::DecimalInput>{};
+  };
+  if (filter != nullptr &&
+      !CanEmitSimdProgram(*filter, fdec(0), allow_speculative_slice)) {
+    plan.pure_root_mask = 0ULL;
+    plan.escape_root_mask = 0ULL;
+    return plan;
+  }
+  const uint64_t all_mask =
+      total_roots == 64U ? ~uint64_t{0} : ((uint64_t{1} << total_roots) - 1U);
+  uint64_t verified_pure = 0ULL;
+  uint64_t verified_escape = plan.escape_root_mask & all_mask;
+  const uint64_t cand_pure =
+      (plan.pure_root_mask & all_mask) & ~verified_escape;
+  const LambScalar& prog = *programs[0];
+  const auto pdec = fdec(filter_off);
+  for (size_t ri = 0; ri < total_roots; ++ri) {
+    const uint64_t bit = uint64_t{1} << ri;
+    if ((cand_pure & bit) == 0ULL) continue;
+    if (CanEmitSimdProgram(prog, pdec, allow_speculative_slice, bit)) {
+      verified_pure |= bit;
+    } else {
+      verified_escape |= bit;
+    }
+  }
+  // Ensure every output root is accounted for and Region 0 has real SIMD work
+  // (either a SIMD filter or at least one SIMD pure projection root), and
+  // Region 0's cone is error-sinkable (or uses SIMD-supported Dec64/LIKE/IN).
+  verified_escape |= (all_mask & ~(verified_pure | verified_escape));
+  if (verified_escape == 0ULL || (filter == nullptr && verified_pure == 0ULL)) {
+    plan.pure_root_mask = 0ULL;
+    plan.escape_root_mask = 0ULL;
+    return plan;
+  }
+  auto cone_simd_barrier_ok = [](const LambScalar& p,
+                                 span<const uint8_t> cone) noexcept {
+    if (CanSinkErrorsOnCone(p, cone)) return true;
+    for (size_t i = 0; i < p.code.size(); ++i) {
+      if (!cone.empty() && cone[i] == 0U) continue;
+      const auto& inst = p.code[i];
+      if (inst.type == ValueType::kNumeric ||
+          inst.kind == LambScalar::Kind::kInSet ||
+          (inst.kind == LambScalar::Kind::kBinary &&
+           LambScalar::IsLike(inst.op)) ||
+          (inst.kind == LambScalar::Kind::kCallBuiltin &&
+           LambScalar::SliceInput(inst.type) &&
+           (inst.builtin == ScalarFunctionId::kLower ||
+            inst.builtin == ScalarFunctionId::kUpper))) {
+        return true;
+      }
+    }
+    return false;
+  };
+  if (filter != nullptr && !cone_simd_barrier_ok(*filter, {})) {
+    plan.pure_root_mask = 0ULL;
+    plan.escape_root_mask = 0ULL;
+    return plan;
+  }
+  if (verified_pure != 0ULL) {
+    const auto pcone = ComputeRootCone(prog, verified_pure);
+    if (!CanEmitSimdProgram(prog, pdec, allow_speculative_slice,
+                            verified_pure) ||
+        !cone_simd_barrier_ok(prog, pcone)) {
+      plan.pure_root_mask = 0ULL;
+      plan.escape_root_mask = 0ULL;
+      return plan;
+    }
+  }
+  plan.pure_root_mask = verified_pure;
+  plan.escape_root_mask = verified_escape;
+  plan.has_call_escape = true;
+  return plan;
 }
 }  // namespace
 namespace {
@@ -4921,16 +5138,26 @@ struct MultiRootProjGroup {
 
 [[nodiscard]] vector<MultiRootProjGroup> BuildMultiRootProjGroups(
     const LambScalar& prog, const StageOptResult* opt, bool has_input_bms,
-    bool carry_out_nulls) {
-  const size_t nr = prog.outputs.size();
+    bool carry_out_nulls, uint64_t only_roots_mask = 0ULL) {
+  const size_t total_nr = prog.outputs.size();
   const size_t n = prog.code.size();
-  if (nr < 2U || n == 0U) return {};
+  if (total_nr < 2U || n == 0U) return {};
+  vector<size_t> active_roots;
+  for (size_t ri = 0; ri < total_nr; ++ri) {
+    if (only_roots_mask == 0ULL ||
+        (ri < 64U && ((only_roots_mask >> ri) & 1ULL) != 0ULL)) {
+      active_roots.push_back(ri);
+    }
+  }
+  const size_t nr = active_roots.size();
+  if (nr < 2U) return {};
   const size_t in_w = has_input_bms ? 2U : 1U;
   const size_t out_w = carry_out_nulls ? 2U : 1U;
   constexpr size_t kBudget = StagePlanOptions::kDefaultMaxLiveGprs;
   const size_t base_gprs = 2U + (prog.RequiredBindings().query ? 1U : 0U);
-  if (base_gprs + static_cast<size_t>(prog.num_inputs) * in_w + nr * out_w <=
-      kBudget) {
+  if (only_roots_mask == 0ULL &&
+      base_gprs + static_cast<size_t>(prog.num_inputs) * in_w + nr * out_w <=
+          kBudget) {
     return {};
   }
 
@@ -4943,13 +5170,13 @@ struct MultiRootProjGroup {
   vector<uint8_t> all_in(prog.num_inputs, 0U);
   size_t distinct_in = 0;
   vector<uint32_t> stack;
-  for (size_t ri = 0; ri < nr; ++ri) {
-    const uint32_t rid = prog.outputs[ri];
+  for (size_t li = 0; li < nr; ++li) {
+    const uint32_t rid = prog.outputs[active_roots[li]];
     if (rid >= n) return {};
     stack.clear();
     stack.push_back(rid);
-    auto& cone = cones[ri];
-    auto& ins = root_ins[ri];
+    auto& cone = cones[li];
+    auto& ins = root_ins[li];
     while (!stack.empty()) {
       const uint32_t cur = stack.back();
       stack.pop_back();
@@ -5114,16 +5341,16 @@ struct MultiRootProjGroup {
     }
     return cnt + (a.size() - i) + (b.size() - j);
   };
-  for (size_t ri = 0; ri < nr; ++ri) {
-    const size_t rep = find(ri);
+  for (size_t li = 0; li < nr; ++li) {
+    const size_t rep = find(li);
     if (comp_of[rep] == SIZE_MAX) {
       comp_of[rep] = comps.size();
       comps.push_back({{}, vector<uint8_t>(n, 0U), {}, false});
     }
     auto& c = comps[comp_of[rep]];
-    c.roots.push_back(ri);
-    for (size_t id = 0; id < n; ++id) c.needed[id] |= cones[ri][id];
-    merge_sorted(c.in_slots, root_ins[ri]);
+    c.roots.push_back(active_roots[li]);
+    for (size_t id = 0; id < n; ++id) c.needed[id] |= cones[li][id];
+    merge_sorted(c.in_slots, root_ins[li]);
   }
   if (comps.size() <= 1U) return {};
 
@@ -5384,10 +5611,38 @@ OptK JitInt64Kernels::Impl::Compile(
       })) {
     return std::nullopt;
   }
-  // U4d + E10 + E18: every pure, error-sinkable fixed-width/StringSlice stage,
-  // packed Dec64 fixed-output stage, speculative ASCII LOWER/UPPER slice stage
-  // (arena-free in SIMD with Tier C0 deopt), and compact <=4-column packed
-  // selection emits explicit `<W x T>` SIMD at Tier A.
+  // Ensure L3 1-shot ROF regions are always planned (both direct CompileStage
+  // callers and HighProgram-planned StagePrograms) so EmitLoopRegion<W>
+  // consumes concrete `tile_rows`, Cut 2 selectivity compaction, Cut 3
+  // CallEscape fission, and Cut 6 L19 vertical slicing.
+  if (layouts.empty() && !is_reduce && !stage_ir->rof_planned) {
+    if (stage_ir != &owned_stage) {
+      owned_stage = *stage_ir;
+      stage_ir = &owned_stage;
+    }
+    vector<const LambScalar*> rof_frames;
+    rof_frames.reserve((filter ? 1U : 0U) + programs.size());
+    if (filter) rof_frames.push_back(filter);
+    for (const LambScalar* p : programs) rof_frames.push_back(p);
+    StagePlanOptions rof_opts;
+    size_t est_cols = stage_ir->input_cols.size();
+    if (est_cols == 0) {
+      if (filter) est_cols += filter->num_inputs;
+      for (const LambScalar* p : programs) est_cols += p->num_inputs;
+    }
+    rof_opts.bytes_per_row =
+        std::max<size_t>(16U, (est_cols + StageOutputCount(programs)) * 9U);
+    PlanStageRegions(owned_stage, rof_frames, rof_opts);
+  }
+  const StageRegionExecPlan region_plan = BuildStageRegionExecPlan(
+      *stage_ir, filter, programs, decimal_inputs,
+      /*allow_speculative_slice=*/!is_reduce, is_reduce, !layouts.empty());
+  // U4d + E10 + E18 + D2: every pure, error-sinkable fixed-width/StringSlice
+  // stage, packed Dec64 fixed-output stage, speculative ASCII LOWER/UPPER slice
+  // stage (arena-free in SIMD with Tier C0 deopt), Cut-3 CallEscape-split
+  // stage (pure SIMD Region 0 + isolated scalar CallEscape Region 1), and
+  // compact <=12-column packed selection emits explicit `<W x T>` SIMD at
+  // Tier A.
   auto prog_has_spec_slice = [](const LambScalar* prog) noexcept {
     if (!prog) return false;
     for (const auto& inst : prog->code) {
@@ -5430,7 +5685,8 @@ OptK JitInt64Kernels::Impl::Compile(
         ((is_reduce && !filter && programs.empty()) || simd_stage_ok)) ||
        ((has_packed_decimal || has_speculative_slice || has_in_set ||
          has_like_op) &&
-        !is_reduce && simd_stage_ok));
+        !is_reduce && simd_stage_ok) ||
+       region_plan.has_call_escape);
   // Only explicit <W x T> SIMD stages use the lean Tier A pipeline; non-SIMD
   // scalar loops need Tier B (O2) so LoopVectorize/SLPVectorize can run.
   const bool lean_stage = want_simd;
@@ -5500,6 +5756,14 @@ OptK JitInt64Kernels::Impl::Compile(
     append(program);
   }
   key.push_back(static_cast<char>(stage_ir->CanSinkErrors()));
+  key.append(reinterpret_cast<const char*>(&region_plan.tile_rows),
+             sizeof(region_plan.tile_rows));
+  key.push_back(static_cast<char>(region_plan.has_selectivity_cut));
+  key.push_back(static_cast<char>(region_plan.has_call_escape));
+  key.append(reinterpret_cast<const char*>(&region_plan.pure_root_mask),
+             sizeof(region_plan.pure_root_mask));
+  key.append(reinterpret_cast<const char*>(&region_plan.escape_root_mask),
+             sizeof(region_plan.escape_root_mask));
   LambScalar::Dominance links;
   if (!columns.empty()) {
     if (!filter || programs.empty()) return std::nullopt;
@@ -5929,12 +6193,25 @@ OptK JitInt64Kernels::Impl::Compile(
               }
             }
           }
+          const vector<uint8_t> pure_proj0_cone =
+              (region_plan.has_call_escape && !rec->programs.empty() &&
+               region_plan.pure_root_mask != 0ULL)
+                  ? ComputeRootCone(rec->programs[0],
+                                    region_plan.pure_root_mask)
+                  : vector<uint8_t>{};
           auto collect_frame_meta = [&](uint32_t frame, const LambScalar& p) {
-            for (const auto& inst : p.code) {
+            const bool restrict_derived_to_pure =
+                region_plan.has_call_escape && frame == 1U;
+            for (size_t id = 0; id < p.code.size(); ++id) {
+              const auto& inst = p.code[id];
               if (inst.kind == LambScalar::Kind::kInput) {
                 impl->input_slots.push_back({frame, inst.lhs});
               } else if (use_opt_facts &&
                          inst.kind == LambScalar::Kind::kDerivedFrame) {
+                if (restrict_derived_to_pure &&
+                    (pure_proj0_cone.empty() || pure_proj0_cone[id] == 0U)) {
+                  continue;
+                }
                 using DK = LambScalar::DerivedKind;
                 const DK dk = inst.GetDerivedKind();
                 const auto woff =
@@ -9105,7 +9382,9 @@ void CodegenBuilder::EmitStage(
     const StageOptResult* precomputed_filter_opt,
     span<const StageOptResult> precomputed_proj_opts,
     span<const StageAggBinding> reduce_aggs, bool reduce_two_limb,
-    span<const JitInt64Kernels::Impl::DerivedShapeSpec> shape_specs) {
+    span<const JitInt64Kernels::Impl::DerivedShapeSpec> shape_specs,
+    uint64_t only_roots_mask, bool escape_has_selection,
+    bool escape_assume_nonnull, bool escape_elide_nulls) {
   auto find_shape_tag =
       [&](uint32_t frame, uint32_t src_slot,
           LambScalar::DerivedKind dk) noexcept -> optional<uint8_t> {
@@ -9124,7 +9403,41 @@ void CodegenBuilder::EmitStage(
   const bool is_single_warm = variant == StageVariant::kSingleWarm;
   const bool is_single_gen = variant == StageVariant::kSingleGen;
   const bool is_packed_edge = variant == StageVariant::kPackedEdge;
+  const bool is_escape_region = variant == StageVariant::kEscapeRegion;
   const size_t filter_offset = filter ? 1U : 0U;
+  const size_t output_count = StageOutputCount(programs);
+  const StageRegionExecPlan region_plan =
+      is_escape_region
+          ? StageRegionExecPlan{}
+          : BuildStageRegionExecPlan(stage_ir, filter, programs, decimal_inputs,
+                                     /*allow_speculative_slice=*/!is_reduce,
+                                     is_reduce, packed);
+  const bool use_call_escape_split = !is_escape_region && !packed &&
+                                     !is_reduce && simd_width >= 2U &&
+                                     region_plan.has_call_escape;
+  const bool restrict_proj0 =
+      (is_escape_region && only_roots_mask != 0ULL && programs.size() == 1U) ||
+      (use_call_escape_split && programs.size() == 1U);
+  const uint64_t active_root_mask =
+      is_escape_region
+          ? only_roots_mask
+          : (use_call_escape_split ? region_plan.pure_root_mask : 0ULL);
+  vector<size_t> active_out_slots;
+  if (restrict_proj0) {
+    active_out_slots = RootIndicesFromMask(output_count, active_root_mask);
+  } else {
+    active_out_slots.reserve(output_count);
+    for (size_t i = 0; i < output_count; ++i) active_out_slots.push_back(i);
+  }
+  const vector<uint8_t> active_proj0_needed =
+      restrict_proj0 ? (active_root_mask != 0ULL
+                            ? ComputeRootCone(*programs[0], active_root_mask)
+                            : vector<uint8_t>(programs[0]->code.size(), 0U))
+                     : vector<uint8_t>{};
+  auto is_active_out = [&](size_t out_idx) noexcept -> bool {
+    if (!restrict_proj0) return true;
+    return out_idx < 64U && ((active_root_mask >> out_idx) & 1ULL) != 0ULL;
+  };
   auto frame_decimals =
       [&](size_t frame) -> span<const LambScalar::DecimalInput> {
     return decimal_inputs.empty() ? span<const LambScalar::DecimalInput>{}
@@ -9251,11 +9564,14 @@ void CodegenBuilder::EmitStage(
   size_t total_likes = 0;
   size_t total_str_cmps = 0;
   size_t total_in_cols = 0;
-  auto count_stage_shape = [&](const LambScalar* p) {
+  auto count_stage_shape = [&](const LambScalar* p,
+                               span<const uint8_t> needed = {}) {
     if (!p) return;
     using DK = LambScalar::DerivedKind;
     std::unordered_set<uint32_t> seen_cols;
-    for (const auto& inst : p->code) {
+    for (size_t id = 0; id < p->code.size(); ++id) {
+      if (!needed.empty() && needed[id] == 0U) continue;
+      const auto& inst = p->code[id];
       if (inst.kind == LambScalar::Kind::kInput) {
         seen_cols.insert(inst.lhs);
       } else if (inst.kind == LambScalar::Kind::kDerivedFrame) {
@@ -9270,7 +9586,12 @@ void CodegenBuilder::EmitStage(
     total_in_cols += seen_cols.size();
   };
   count_stage_shape(filter);
-  for (const LambScalar* p : programs) count_stage_shape(p);
+  for (size_t i = 0; i < programs.size(); ++i) {
+    count_stage_shape(programs[i],
+                      (i == 0 && restrict_proj0)
+                          ? span<const uint8_t>{active_proj0_needed}
+                          : span<const uint8_t>{});
+  }
   // Wide scalar/reduce stages load Input {values, nulls} descriptors on demand
   // via `inputs_base` instead of hoisting many pointers into `entry` and
   // spilling them to `(%rsp)`.
@@ -9279,14 +9600,18 @@ void CodegenBuilder::EmitStage(
       (!is_reduce && !packed && simd_width == 0 && total_in_cols >= 5U);
   // Hoist Input {values, nulls} descriptors once in the outer entry block when
   // they fit in GPRs, or record `inputs_base` + `col_idx` for deferred loads.
+  const bool hoist_nonnull_inputs =
+      is_single_hot || (is_escape_region && escape_assume_nonnull);
   auto load_inputs = [&](const LambScalar& program, Val* inputs_ptr,
                          span<const uint32_t> sources,
-                         span<const LambScalar::DecimalInput> dec_specs) {
+                         span<const LambScalar::DecimalInput> dec_specs,
+                         span<const uint8_t> needed = {}) {
     using Input = LambScalar::Input;
     static_assert(sizeof(Input) == 2 * sizeof(void*) &&
                   offsetof(Input, nulls) == sizeof(void*));
     vector<InputBinding> cols;
     for (size_t id = 0; id < program.code.size(); ++id) {
+      if (!needed.empty() && needed[id] == 0U) continue;
       const auto& inst = program.code[id];
       if (inst.kind != LambScalar::Kind::kInput) continue;
       if (inst.lhs >= cols.size()) cols.resize(inst.lhs + 1);
@@ -9303,8 +9628,9 @@ void CodegenBuilder::EmitStage(
                           dec};
       } else {
         const auto base = uint64_t{inst.lhs} * 2;
-        Val* bm = is_single_hot ? nullptr
-                                : u.LoadAt(u.ptr, inputs_ptr, u.I64(base + 1));
+        Val* bm = hoist_nonnull_inputs
+                      ? nullptr
+                      : u.LoadAt(u.ptr, inputs_ptr, u.I64(base + 1));
         cols[inst.lhs] = {
             u.LoadAt(u.ptr, inputs_ptr, u.I64(base)), bm, nullptr, inst.lhs,
             LambScalar::SliceInput(inst.type),        dec};
@@ -9322,16 +9648,20 @@ void CodegenBuilder::EmitStage(
   LFn* packed_edge_fn = nullptr;
   LFn* reduce_sel_fn = nullptr;
   LFn* reduce_sel_simd_fn = nullptr;
+  LFn* escape_fn = nullptr;
+  bool escape_elide_nulls_for_child = false;
   Val* reduce_desc = is_reduce ? outer->getArg(0) : nullptr;
   auto load_rdesc_raw = [&](Ty* ty, size_t off) -> llvm::LoadInst* {
     return u.b.CreateLoad(ty,
                           u.b.CreateInBoundsGEP(u.i8, reduce_desc, u.I64(off)));
   };
-  Val* selection_arg = is_reduce ? static_cast<Val*>(load_rdesc_raw(
-                                       u.ptr, offsetof(ReduceDesc, selection)))
-                                 : ((!packed && is_single_gen)
-                                        ? static_cast<Val*>(outer->getArg(1))
-                                        : nullptr);
+  Val* selection_arg =
+      is_reduce ? static_cast<Val*>(
+                      load_rdesc_raw(u.ptr, offsetof(ReduceDesc, selection)))
+                : ((!packed && (is_single_gen ||
+                                (is_escape_region && escape_has_selection)))
+                       ? static_cast<Val*>(outer->getArg(1))
+                       : nullptr);
   Val* logical_rows_arg =
       is_reduce
           ? nullptr
@@ -9378,13 +9708,11 @@ void CodegenBuilder::EmitStage(
     size_t output_idx{};
   };
   vector<Binding> bindings;
-  const size_t output_count = StageOutputCount(programs);
   // Defer output descriptor pointer loads when a scalar stage has enough
-  // outputs to spill them into `(%rsp)` if hoisted in `entry`; combined with
-  // `llvm.licm.disable`, backend MachineLICM hoists only what fits.
+  // outputs to spill them into `(%rsp)` if hoisted in `entry`.
   const bool defer_out_ptrs = !is_reduce && !packed && simd_width == 0 &&
-                              output_count >= 2U &&
-                              (any_call || output_count >= 4U);
+                              active_out_slots.size() >= 2U &&
+                              (any_call || active_out_slots.size() >= 4U);
   Val* reduce_expr_in_arr = nullptr;
   Val* reduce_expr_lit_arr = nullptr;
   if (is_reduce) {
@@ -9434,22 +9762,44 @@ void CodegenBuilder::EmitStage(
     auto field = [&](size_t slot) {
       return u.LoadAt(u.ptr, outer->getArg(0), u.I64(4 * i + slot));
     };
-    Val* out_vals = defer_out_ptrs ? nullptr : field(2);
-    Val* out_nulls = defer_out_ptrs ? nullptr : field(3);
+    const bool load_out = is_active_out(i);
+    Val* out_vals = (defer_out_ptrs || !load_out) ? nullptr : field(2);
+    Val* out_nulls = (defer_out_ptrs || !load_out) ? nullptr : field(3);
     // Only the first output binds operands for a multi-root graph.
     if (i >= programs.size()) {
       bindings.push_back(
           {{}, nullptr, out_vals, out_nulls, {}, {}, {}, {}, {}, {}, {}, i});
       continue;
     }
-    const auto req = programs[i]->RequiredBindings();
+    const span<const uint8_t> needed =
+        (i == 0 && restrict_proj0) ? span<const uint8_t>{active_proj0_needed}
+                                   : span<const uint8_t>{};
+    bool need_row = false;
+    bool need_query = false;
+    if (needed.empty()) {
+      const auto req = programs[i]->RequiredBindings();
+      need_row = req.row;
+      need_query = req.query;
+    } else {
+      for (size_t id = 0; id < programs[i]->code.size(); ++id) {
+        if (needed[id] == 0U) continue;
+        const auto k = programs[i]->code[id].kind;
+        if (k == LambScalar::Kind::kInput) need_row = true;
+        if (k == LambScalar::Kind::kFrameSlot ||
+            k == LambScalar::Kind::kDerivedFrame ||
+            k == LambScalar::Kind::kInSet) {
+          need_query = true;
+        }
+      }
+    }
     const span<const uint32_t> src =
         links.sources.empty() ? span<const uint32_t>{}
                               : span<const uint32_t>{links.sources[i]};
-    auto cols = req.row ? load_inputs(*programs[i], field(0), src,
-                                      frame_decimals(filter_offset + i))
-                        : vector<InputBinding>{};
-    Val* literals = req.query ? field(1) : nullptr;
+    auto cols = need_row
+                    ? load_inputs(*programs[i], field(0), src,
+                                  frame_decimals(filter_offset + i), needed)
+                    : vector<InputBinding>{};
+    Val* literals = need_query ? field(1) : nullptr;
     bindings.push_back({std::move(cols),
                         literals,
                         out_vals,
@@ -9517,7 +9867,7 @@ void CodegenBuilder::EmitStage(
     for (size_t i = 0; i < layouts.size(); ++i) columns[i] = read_packed_col(i);
   }
 
-  const bool sink_errors = stage_ir.CanSinkErrors();
+  const bool sink_errors = !is_escape_region && stage_ir.CanSinkErrors();
   // L18 + S8: RunStage checks query-scoped derived-descriptor `err_tag` (and
   // `kDivMagicI64` special-divisor / null `kInSetDesc`) and routes to
   // `RunStageTierC0` before entering dense `kSingleHot`/`kSingleWarm` modules,
@@ -9538,8 +9888,8 @@ void CodegenBuilder::EmitStage(
   const bool has_s8_derived =
       prog_has_s8_derived(filter) ||
       std::any_of(programs.begin(), programs.end(), prog_has_s8_derived);
-  const bool s8_hoist =
-      !is_reduce && !packed && use_opt_facts && has_s8_derived;
+  const bool s8_hoist = !is_escape_region && !is_reduce && !packed &&
+                        use_opt_facts && has_s8_derived;
   const bool derived_err_free = s8_hoist && (is_single_hot || is_single_warm);
   const bool dm_normal_only = derived_err_free;
 
@@ -9770,8 +10120,10 @@ void CodegenBuilder::EmitStage(
     return ld;
   };
   auto init_imm_str_globals = [&](const LambScalar& program,
-                                  vector<Val*>& str_globals) {
+                                  vector<Val*>& str_globals,
+                                  span<const uint8_t> needed = {}) {
     for (size_t id = 0; id < program.code.size(); ++id) {
+      if (!needed.empty() && needed[id] == 0U) continue;
       const auto& inst = program.code[id];
       if (inst.kind != LambScalar::Kind::kImm ||
           !LambScalar::SliceInput(inst.type))
@@ -9798,10 +10150,12 @@ void CodegenBuilder::EmitStage(
   // the prologue into SSA registers (deferring any corrupt-scale error to
   // active lanes so empty/filtered batches preserve exact error semantics).
   auto init_hoisted_num_lits = [&](const LambScalar& program, Val* lits,
-                                   vector<HoistedNumLit>& out_lits) {
+                                   vector<HoistedNumLit>& out_lits,
+                                   span<const uint8_t> needed = {}) {
     if (lits == nullptr) return;
     std::unordered_map<uint32_t, HoistedNumLit> by_slot;
     for (size_t id = 0; id < program.code.size(); ++id) {
+      if (!needed.empty() && needed[id] == 0U) continue;
       const auto& inst = program.code[id];
       if (inst.kind != LambScalar::Kind::kFrameSlot ||
           inst.type != ValueType::kNumeric ||
@@ -9831,9 +10185,12 @@ void CodegenBuilder::EmitStage(
     init_hoisted_num_lits(*filter, filter_literals, filter_hoisted_num_lits);
   }
   for (size_t i = 0; i < programs.size(); ++i) {
-    init_imm_str_globals(*programs[i], bindings[i].imm_str_globals);
+    const span<const uint8_t> needed =
+        (i == 0 && restrict_proj0) ? span<const uint8_t>{active_proj0_needed}
+                                   : span<const uint8_t>{};
+    init_imm_str_globals(*programs[i], bindings[i].imm_str_globals, needed);
     init_hoisted_num_lits(*programs[i], bindings[i].literals,
-                          bindings[i].hoisted_num_lits);
+                          bindings[i].hoisted_num_lits, needed);
   }
   auto call_store_numeric_parts = [&](Val* hi, Val* lo, Val* scale) -> Val* {
     auto* callee = u.DeclareHelper("TinylambStoreNumericParts", u.ptr,
@@ -9852,11 +10209,14 @@ void CodegenBuilder::EmitStage(
   // delegate to PreserveMost runtime helpers instead.
   const bool inline_like_desc = total_likes <= 1U && output_count <= 1U;
   const bool inline_str_cmp = total_str_cmps <= 2U;
-  auto init_derived = [&](const LambScalar& program, Val* literals) {
+  auto init_derived = [&](const LambScalar& program, Val* literals,
+                          span<const uint8_t> needed = {}) {
     DerivedMap out;
     if (program.num_derived == 0 || !literals) return out;
     using DK = LambScalar::DerivedKind;
-    for (const auto& inst : program.code) {
+    for (size_t id = 0; id < program.code.size(); ++id) {
+      if (!needed.empty() && needed[id] == 0U) continue;
+      const auto& inst = program.code[id];
       if (inst.kind != LambScalar::Kind::kDerivedFrame) continue;
       const DK dk = inst.GetDerivedKind();
       const uint64_t key = LambScalar::DerivedUseKey(dk, inst.rhs);
@@ -9942,8 +10302,13 @@ void CodegenBuilder::EmitStage(
   };
   const DerivedMap filter_derived =
       filter ? init_derived(*filter, filter_literals) : DerivedMap{};
-  for (size_t i = 0; i < programs.size(); ++i)
-    bindings[i].derived = init_derived(*programs[i], bindings[i].literals);
+  for (size_t i = 0; i < programs.size(); ++i) {
+    const span<const uint8_t> needed =
+        (i == 0 && restrict_proj0) ? span<const uint8_t>{active_proj0_needed}
+                                   : span<const uint8_t>{};
+    bindings[i].derived =
+        init_derived(*programs[i], bindings[i].literals, needed);
+  }
   const DerivedMap empty_derived;
   // E10: register-resident Numeric128 value (zero stack alloca on hot paths).
   struct DecReg {
@@ -9995,7 +10360,9 @@ void CodegenBuilder::EmitStage(
                       Val** arena_dirty = nullptr, Val** err_io = nullptr,
                       bool dense_inbounds = false, bool assume_nonnull = false,
                       const StageOptResult* opt = nullptr,
-                      span<const std::pair<Val*, Val*>> blk_bm_words = {}) {
+                      span<const std::pair<Val*, Val*>> blk_bm_words = {},
+                      span<const uint8_t> needed = {},
+                      span<const size_t> only_roots = {}) {
     // Unified explicit-mask SSA error model: every instruction carries its own
     // catchable SQL error bit in values[id].failed (fatal/arena failures live
     // separately in runtime_failure and are never absorbed by IFERROR).
@@ -10439,6 +10806,10 @@ void CodegenBuilder::EmitStage(
       return u.b.CreatePtrToInt(stored, u.i64);
     };
     for (size_t id = 0; id < count; ++id) {
+      if (!needed.empty() && needed[id] == 0U) {
+        values.push_back({{u.I64(0), BFalse(u)}, BFalse(u)});
+        continue;
+      }
       if (!hoist.empty() && !hoist[id]) {
         // Preserve definition IDs. No hoisted operation can read this slot.
         values.push_back({});
@@ -12654,6 +13025,9 @@ void CodegenBuilder::EmitStage(
     Val* sql_failed = BFalse(u);
     if (program.outputs.empty()) {
       sql_failed = values.back().failed;
+    } else if (!only_roots.empty()) {
+      for (const size_t ri : only_roots)
+        sql_failed = u.Or(sql_failed, values[program.outputs[ri]].failed);
     } else {
       for (const uint32_t root : program.outputs)
         sql_failed = u.Or(sql_failed, values[root].failed);
@@ -12673,8 +13047,14 @@ void CodegenBuilder::EmitStage(
     return values;
   };
   auto precompute = [&](const LambScalar& program, Val* literals,
-                        const StageOptResult* opt) {
-    const auto mask = program.InvariantMask();
+                        const StageOptResult* opt,
+                        span<const uint8_t> needed = {}) {
+    auto mask = program.InvariantMask();
+    if (!mask.empty() && !needed.empty()) {
+      for (size_t id = 0; id < mask.size() && id < needed.size(); ++id) {
+        if (needed[id] == 0U) mask[id] = 0U;
+      }
+    }
     return !mask.empty() ? evaluate(program, {}, literals, empty_derived, {},
                                     {}, nullptr, {}, mask, nullptr, nullptr, {},
                                     {}, nullptr, nullptr, false, false, opt)
@@ -12685,9 +13065,14 @@ void CodegenBuilder::EmitStage(
                           use_opt_facts ? &filter_opt : nullptr)
              : vector<Checked>{};
   vector<vector<Checked>> precomputed;
-  for (size_t i = 0; i < programs.size(); ++i)
+  for (size_t i = 0; i < programs.size(); ++i) {
+    const span<const uint8_t> needed =
+        (i == 0 && restrict_proj0) ? span<const uint8_t>{active_proj0_needed}
+                                   : span<const uint8_t>{};
     precomputed.push_back(precompute(*programs[i], bindings[i].literals,
-                                     use_opt_facts ? &proj_opts[i] : nullptr));
+                                     use_opt_facts ? &proj_opts[i] : nullptr,
+                                     needed));
+  }
   // Only fixed-width results can release intermediates before publication.
   const bool reuse = ((filter && filter->NeedsArena()) ||
                       std::ranges::any_of(
@@ -12779,7 +13164,7 @@ void CodegenBuilder::EmitStage(
     SetIP(u, fl);
     Val* wi = u.LShr(cur_pos, u.I64(6));
     for (size_t k = 0; k < nw.size(); ++k)
-      store_null_word(nw[k], bindings[k], wi);
+      store_null_word(nw[k], bindings[active_out_slots[k]], wi);
     Br(u, dn);
     SetIP(u, dn);
     for (size_t k = 0; k < nw.size(); ++k)
@@ -12793,7 +13178,7 @@ void CodegenBuilder::EmitStage(
     SetIP(u, fl);
     Val* wi = u.LShr(out_cnt, u.I64(6));
     for (size_t k = 0; k < nw.size(); ++k)
-      store_null_word(nw[k], bindings[k], wi);
+      store_null_word(nw[k], bindings[active_out_slots[k]], wi);
     Br(u, dn);
     SetIP(u, dn);
   };
@@ -12815,15 +13200,18 @@ void CodegenBuilder::EmitStage(
                        const std::string& loop_tag) {
     const bool is_dense = optional_rows == nullptr;
     const size_t nw_base = (filter ? 1U : 0U) + (sink_errors ? 1U : 0U);
-    const bool track_nw = output_count > 0;
+    const size_t loop_out_count = active_out_slots.size();
+    const bool track_nw = loop_out_count > 0;
     // In `stage_hot` (all input bitmaps verified nullptr at entry), when every
     // projection root is proven non-null under all-nonnull inputs, skip
     // per-row null-word PHIs and `.w64` strip-mining and zero each output null
     // bitmap once after `stage.ok`.
-    const bool elide_hot_nulls = !filter && assume_nonnull &&
-                                 start_arg == nullptr && can_elide_proj_nulls();
+    const bool elide_hot_nulls =
+        is_escape_region ? escape_elide_nulls
+                         : (!filter && assume_nonnull && start_arg == nullptr &&
+                            can_elide_proj_nulls());
     const bool carry_nw = track_nw && !elide_hot_nulls;
-    const size_t nw_count = carry_nw ? output_count : 0;
+    const size_t nw_count = carry_nw ? loop_out_count : 0;
     // Keep `.w64` strip-mining only for optimized, dense, call-free,
     // error-sunk loops where Tier B LoopVectorize can turn the word into an
     // OR-reduction; on Tier D (O0), helper-calling, early-exit, or
@@ -12879,6 +13267,14 @@ void CodegenBuilder::EmitStage(
           for (size_t i = 0; i < programs.size(); ++i) {
             const auto& out = bindings[i];
             const auto& program = *programs[i];
+            const span<const uint8_t> needed =
+                (i == 0 && restrict_proj0)
+                    ? span<const uint8_t>{active_proj0_needed}
+                    : span<const uint8_t>{};
+            const span<const size_t> only_r =
+                (i == 0 && restrict_proj0 && !program.outputs.empty())
+                    ? span<const size_t>{active_out_slots}
+                    : span<const size_t>{};
             const auto values = evaluate(
                 program, out.cols, out.literals, out.derived,
                 out.imm_str_globals, out.hoisted_num_lits, physical,
@@ -12886,8 +13282,9 @@ void CodegenBuilder::EmitStage(
                 links.sources.empty() ? span<const uint32_t>{}
                                       : span<const uint32_t>{links.sources[i]},
                 dirty_io, err_io, is_dense, assume_nonnull,
-                use_opt_facts ? &proj_opts[i] : nullptr, blk_bm_words);
-            auto store = [&](size_t id, size_t out_idx) {
+                use_opt_facts ? &proj_opts[i] : nullptr, blk_bm_words, needed,
+                only_r);
+            auto store = [&](size_t id, size_t out_idx, size_t nw_pos) {
               const Binding& dest = bindings[out_idx];
               auto result = values[id].value;
               if (LambScalar::SliceInput(program.code[id].type)) {
@@ -12918,15 +13315,23 @@ void CodegenBuilder::EmitStage(
                                  cursor, 0, /*inbounds=*/true),
                        dest.val_scope, dest.val_noalias);
               if (carry_nw) {
-                nw_io[out_idx] =
-                    append_null_bit(nw_io[out_idx], result.is_null, bit_off);
+                nw_io[nw_pos] =
+                    append_null_bit(nw_io[nw_pos], result.is_null, bit_off);
               }
             };
-            if (program.outputs.empty())
-              store(values.size() - 1, i);
-            else
+            if (program.outputs.empty()) {
+              if (!restrict_proj0 || is_active_out(i)) {
+                store(values.size() - 1, i, restrict_proj0 ? 0U : i);
+              }
+            } else if (restrict_proj0) {
+              for (size_t k = 0; k < active_out_slots.size(); ++k) {
+                const size_t ri = active_out_slots[k];
+                store(program.outputs[ri], ri, k);
+              }
+            } else {
               for (size_t j = 0; j < program.outputs.size(); ++j)
-                store(program.outputs[j], j);
+                store(program.outputs[j], j, j);
+            }
           }
           if (filter) record();
           return filter ? u.b.CreateAdd(cursor, u.I64(1), "", /*HasNUW=*/true,
@@ -13059,8 +13464,8 @@ void CodegenBuilder::EmitStage(
             (reuse && proj_dirty != lane_dirty)
                 ? u.Phi2(u.i1, proj_dirty, keep_end, lane_dirty, skip_bb)
                 : lane_dirty;
-        vector<Val*> next_nw(output_count);
-        for (size_t k = 0; k < output_count; ++k) {
+        vector<Val*> next_nw(nw_count);
+        for (size_t k = 0; k < nw_count; ++k) {
           next_nw[k] =
               kept_nw[k] == cur_nw[k]
                   ? cur_nw[k]
@@ -13070,7 +13475,7 @@ void CodegenBuilder::EmitStage(
             sink_errors ? u.Or(err_acc, u.Or(filter_err, taken_err)) : nullptr;
         if (reuse) finish_lane(merged_dirty);
         vector<Val*> ret;
-        ret.reserve(nw_base + output_count);
+        ret.reserve(nw_base + nw_count);
         ret.push_back(next_cursor);
         if (sink_errors) ret.push_back(merged_err);
         for (Val* w : next_nw) ret.push_back(w);
@@ -13203,16 +13608,17 @@ void CodegenBuilder::EmitStage(
             Val* blk_end = u.b.CreateAdd(blk, u.I64(64), "", /*HasNUW=*/true,
                                          /*HasNSW=*/false);
             vector<Val*> inner_inits;
-            inner_inits.reserve(nw_base + output_count);
+            inner_inits.reserve(nw_base + nw_count);
             if (sink_errors) inner_inits.push_back(ost[0]);
-            for (size_t k = 0; k < output_count; ++k)
+            for (size_t k = 0; k < nw_count; ++k)
               inner_inits.push_back(u.I64(0));
             auto inner_end = EmitLoopRegion<1U>(
                 fn, blk, blk_end, inner_inits, loop_tag,
                 make_body(/*bounds_checked=*/true, blk, bm_words),
                 /*nuw_step=*/true);
-            for (size_t k = 0; k < output_count; ++k)
-              store_null_word(inner_end[nw_base + k], bindings[k], wi);
+            for (size_t k = 0; k < nw_count; ++k)
+              store_null_word(inner_end[nw_base + k],
+                              bindings[active_out_slots[k]], wi);
             if (sink_errors) return {inner_end[0]};
             return {};
           },
@@ -13225,15 +13631,16 @@ void CodegenBuilder::EmitStage(
       Val* tail_wi = u.LShr(full_end, u.I64(6));
       const auto tail_bm_words = load_blk_bm_words(tail_wi);
       vector<Val*> tail_inits;
-      tail_inits.reserve(nw_base + output_count);
+      tail_inits.reserve(nw_base + nw_count);
       if (sink_errors) tail_inits.push_back(full_res[0]);
-      for (size_t k = 0; k < output_count; ++k) tail_inits.push_back(u.I64(0));
+      for (size_t k = 0; k < nw_count; ++k) tail_inits.push_back(u.I64(0));
       auto tail_end = EmitLoopRegion<1U>(
           fn, full_end, count_arg, tail_inits, loop_tag + ".t",
           make_body(/*bounds_checked=*/true, full_end, tail_bm_words),
           /*nuw_step=*/true, /*disable_vec_unroll=*/true);
-      for (size_t k = 0; k < output_count; ++k)
-        store_null_word(tail_end[nw_base + k], bindings[k], tail_wi);
+      for (size_t k = 0; k < nw_count; ++k)
+        store_null_word(tail_end[nw_base + k], bindings[active_out_slots[k]],
+                        tail_wi);
       BB* tail_exit = u.b.GetInsertBlock();
       Br(u, done_bb);
       SetIP(u, done_bb);
@@ -13492,7 +13899,7 @@ void CodegenBuilder::EmitStage(
       SetIP(u, fl);
       vector<Val*> rem(pending.size(), u.I64(0));
       for (size_t o = 0; o < pending.size(); ++o) {
-        store_null_word(merged[o], bindings[o], wi);
+        store_null_word(merged[o], bindings[active_out_slots[o]], wi);
         rem[o] = u.Sel(bo_zero, u.I64(0), u.LShr(comps[o], rsh));
       }
       Br(u, dn);
@@ -13593,12 +14000,13 @@ void CodegenBuilder::EmitStage(
     };
     auto build_simd_dec_frame =
         [&](const LambScalar& program, span<const InputBinding> cols,
-            Val* literals,
-            span<const HoistedNumLit> hoisted_lits) -> SimdDecFrame {
+            Val* literals, span<const HoistedNumLit> hoisted_lits,
+            span<const uint8_t> needed = {}) -> SimdDecFrame {
       SimdDecFrame fr;
       const size_t n = program.code.size();
-      for (const auto& inst : program.code) {
-        if (inst.type == ValueType::kNumeric) {
+      for (size_t id = 0; id < n; ++id) {
+        if (!needed.empty() && needed[id] == 0U) continue;
+        if (program.code[id].type == ValueType::kNumeric) {
           fr.has_numeric = true;
           break;
         }
@@ -13867,9 +14275,12 @@ void CodegenBuilder::EmitStage(
                : SimdDecFrame{};
     vector<SimdDecFrame> proj_dec_frames(programs.size());
     for (size_t i = 0; i < programs.size(); ++i) {
-      proj_dec_frames[i] = build_simd_dec_frame(*programs[i], bindings[i].cols,
-                                                bindings[i].literals,
-                                                bindings[i].hoisted_num_lits);
+      const span<const uint8_t> needed =
+          (i == 0 && restrict_proj0) ? span<const uint8_t>{active_proj0_needed}
+                                     : span<const uint8_t>{};
+      proj_dec_frames[i] = build_simd_dec_frame(
+          *programs[i], bindings[i].cols, bindings[i].literals,
+          bindings[i].hoisted_num_lits, needed);
     }
 
     // E18: hoist kImm and kFrameSlot slice literals once in fn's prologue into
@@ -13919,10 +14330,12 @@ void CodegenBuilder::EmitStage(
     };
     auto build_simd_slice_frame =
         [&](uint32_t frame_idx, const LambScalar& program, Val* literals,
-            const DerivedMap& derived,
-            span<Val* const> imm_str_globals) -> SimdSliceFrame {
+            const DerivedMap& derived, span<Val* const> imm_str_globals,
+            span<const uint8_t> needed = {}) -> SimdSliceFrame {
       SimdSliceFrame fr;
-      for (const auto& inst : program.code) {
+      for (size_t id = 0; id < program.code.size(); ++id) {
+        if (!needed.empty() && needed[id] == 0U) continue;
+        const auto& inst = program.code[id];
         if (LambScalar::SliceInput(inst.type)) {
           fr.has_slice = true;
           if (inst.kind == kCallBuiltin &&
@@ -13935,6 +14348,7 @@ void CodegenBuilder::EmitStage(
       fr.lits.resize(program.code.size());
       std::unordered_map<uint32_t, SimdSliceLit> by_slot;
       for (size_t id = 0; id < program.code.size(); ++id) {
+        if (!needed.empty() && needed[id] == 0U) continue;
         const auto& inst = program.code[id];
         if (!LambScalar::SliceInput(inst.type)) continue;
         if (inst.kind == kImm) {
@@ -14139,9 +14553,12 @@ void CodegenBuilder::EmitStage(
                : SimdSliceFrame{};
     vector<SimdSliceFrame> proj_slice_frames(programs.size());
     for (size_t i = 0; i < programs.size(); ++i) {
+      const span<const uint8_t> needed =
+          (i == 0 && restrict_proj0) ? span<const uint8_t>{active_proj0_needed}
+                                     : span<const uint8_t>{};
       proj_slice_frames[i] = build_simd_slice_frame(
           static_cast<uint32_t>(i + 1U), *programs[i], bindings[i].literals,
-          bindings[i].derived, bindings[i].imm_str_globals);
+          bindings[i].derived, bindings[i].imm_str_globals, needed);
     }
 
     auto eval_vec =
@@ -16403,27 +16820,43 @@ void CodegenBuilder::EmitStage(
       for (size_t i = 0; i < programs.size(); ++i) {
         const auto& out = bindings[i];
         const auto& program = *programs[i];
+        const span<const uint8_t> needed =
+            (i == 0 && restrict_proj0)
+                ? span<const uint8_t>{active_proj0_needed}
+                : span<const uint8_t>{};
+        const span<const size_t> only_r =
+            (i == 0 && restrict_proj0 && !program.outputs.empty())
+                ? span<const size_t>{active_out_slots}
+                : span<const size_t>{};
         const auto values = evaluate(
             program, out.cols, out.literals, out.derived, out.imm_str_globals,
             out.hoisted_num_lits, lane, precomputed[i], {}, nullptr, nullptr,
             {}, {}, nullptr, &lane_err, /*dense_inbounds=*/true, assume_nn,
-            use_opt_facts ? &proj_opts[i] : nullptr);
-        auto st_one = [&](size_t id, size_t out_idx) {
+            use_opt_facts ? &proj_opts[i] : nullptr, {}, needed, only_r);
+        auto st_one = [&](size_t id, size_t out_idx, size_t nw_pos) {
           const Binding& dest = bindings[out_idx];
           auto res = values[id].value;
           TagAlias(u.StoreAt(u.i64, res.bits, dest.values, cur_pos, 0,
                              /*inbounds=*/true),
                    dest.val_scope, dest.val_noalias);
           if (!nw_io.empty()) {
-            nw_io[out_idx] =
-                append_null_bit(nw_io[out_idx], res.is_null, bit_off);
+            nw_io[nw_pos] =
+                append_null_bit(nw_io[nw_pos], res.is_null, bit_off);
           }
         };
-        if (program.outputs.empty())
-          st_one(values.size() - 1, i);
-        else
+        if (program.outputs.empty()) {
+          if (!restrict_proj0 || is_active_out(i)) {
+            st_one(values.size() - 1, i, restrict_proj0 ? 0U : i);
+          }
+        } else if (restrict_proj0) {
+          for (size_t k = 0; k < active_out_slots.size(); ++k) {
+            const size_t ri = active_out_slots[k];
+            st_one(program.outputs[ri], ri, k);
+          }
+        } else {
           for (size_t j = 0; j < program.outputs.size(); ++j)
-            st_one(program.outputs[j], j);
+            st_one(program.outputs[j], j, j);
+        }
       }
       if (filter)
         u.StoreAt(u.i32, u.b.CreateTrunc(lane, u.i32), logical_rows_arg,
@@ -17666,7 +18099,8 @@ void CodegenBuilder::EmitStage(
     // Word64 dispatch (`0` / `1..8` / `9..63` / `64`) for filter+project.
     const bool simd_all_nn = is_single_hot || unique_bitmaps.empty();
     const bool elide_simd_nulls = is_single_hot && can_elide_proj_nulls();
-    const size_t simd_nw_cnt = elide_simd_nulls ? 0U : output_count;
+    const size_t simd_out_count = active_out_slots.size();
+    const size_t simd_nw_cnt = elide_simd_nulls ? 0U : simd_out_count;
     bool any_dec_deopt = filter_dec_frame.may_deopt_in_loop ||
                          filter_slice_frame.may_deopt_in_loop;
     bool any_proj_slice_deopt = false;
@@ -17681,8 +18115,31 @@ void CodegenBuilder::EmitStage(
                               filter->num_derived == 0;
     }
     for (size_t i = 0; i < programs.size(); ++i) {
-      all_frames_unchecked &=
-          proj_opts[i].all_unchecked && programs[i]->num_derived == 0;
+      if (i == 0 && restrict_proj0) {
+        if (active_out_slots.empty()) continue;
+        const auto& p = *programs[0];
+        const auto meta0 = p.Analyze();
+        bool cone_ok = true;
+        for (size_t id = 0; id < p.code.size(); ++id) {
+          if (active_proj0_needed[id] == 0U) continue;
+          const auto& inst = p.code[id];
+          if (inst.kind == LambScalar::Kind::kDerivedFrame ||
+              id >= proj_opts[0].facts.size() || meta0[id].HasFatal() ||
+              (meta0[id].MayError() &&
+               proj_opts[0].facts[id].unchecked == FactStrength::kNone) ||
+              (inst.kind == LambScalar::Kind::kBinary &&
+               inst.type == ValueType::kDate &&
+               proj_opts[0].facts[id].date_range_check_free ==
+                   FactStrength::kNone)) {
+            cone_ok = false;
+            break;
+          }
+        }
+        all_frames_unchecked &= cone_ok;
+      } else {
+        all_frames_unchecked &=
+            proj_opts[i].all_unchecked && programs[i]->num_derived == 0;
+      }
     }
     Val* full_end = u.And(count_arg, u.I64(~uint64_t{63}));
     Val* body_cursor = filter ? static_cast<Val*>(u.I64(0)) : full_end;
@@ -17737,9 +18194,10 @@ void CodegenBuilder::EmitStage(
             return false;
           }
         }
-        for (size_t k = 0; k < output_count; ++k) {
-          if (bindings[k].values == nullptr) return false;
-          Val* v = bindings[k].values;
+        for (size_t k = 0; k < simd_out_count; ++k) {
+          const size_t out_i = active_out_slots[k];
+          if (bindings[out_i].values == nullptr) return false;
+          Val* v = bindings[out_i].values;
           if (std::ranges::find(*out_ptrs, v) == out_ptrs->end()) {
             out_ptrs->push_back(v);
           }
@@ -17755,7 +18213,7 @@ void CodegenBuilder::EmitStage(
       return u.Eq(u.And(acc, u.I64(full_vec_align - 1U)), u.I64(0));
     };
 
-    if (filter && programs.empty()) {
+    if (filter && simd_out_count == 0U) {
       // Filter-only SIMD: stream-compact matching 32-bit row ordinals with M9
       // (vpcompressd on AVX-512F/VL). `hot` runs a flat step=W loop with zero
       // bitmap loads and zero error PHIs when `all_frames_unchecked`.
@@ -17866,132 +18324,181 @@ void CodegenBuilder::EmitStage(
         body_deopt = u.b.CreateOrReduce(res[2]);
       }
     } else if (!filter) {
-      // Projection-only SIMD. L3/L14: for wide merged multi-root DAGs
-      // (`programs.size() == 1 && outputs.size() >= 2`), split roots across
-      // sequential SIMD loops when live GPRs exceed `kDefaultMaxLiveGprs`,
-      // keeping only each group's cone, bitmaps, and null-word PHIs live and
-      // OR-reducing errors into `body_err` for the single post-loop barrier.
+      // Projection-only SIMD. L3/L14/L19: for wide merged multi-root DAGs
+      // (`programs.size() == 1 && outputs.size() >= 2`), vertically slice roots
+      // across sequential SIMD loops inside L1-resident tiles (`tile_rows` in
+      // `[64, 256]` from `PlanStageRegions`) when live GPRs exceed
+      // `kDefaultMaxLiveGprs`, keeping input columns hot in L1 and only each
+      // slice's cone, bitmaps, and null-word PHIs live.
       const vector<MultiRootProjGroup> mr_groups =
           (use_opt_facts && programs.size() == 1U &&
            programs[0]->outputs.size() >= 2U)
               ? BuildMultiRootProjGroups(*programs[0], &proj_opts[0],
                                          /*has_input_bms=*/!simd_all_nn,
-                                         /*carry_out_nulls=*/!elide_simd_nulls)
+                                         /*carry_out_nulls=*/!elide_simd_nulls,
+                                         active_root_mask)
               : vector<MultiRootProjGroup>{};
-      auto merge_err = [&](Val* ve, Val* vr) {
-        Val* ge = u.b.CreateOrReduce(ve);
-        Val* gd = u.b.CreateOrReduce(vr);
-        body_err = (body_err == BFalse(u)) ? ge : u.Or(body_err, ge);
-        body_deopt = (body_deopt == BFalse(u)) ? gd : u.Or(body_deopt, gd);
-      };
       if (!mr_groups.empty()) {
         const auto& out = bindings[0];
         const auto& prog = *programs[0];
-        for (const auto& grp : mr_groups) {
-          if (elide_simd_nulls) {
-            if (grp.unchecked && !any_dec_deopt) {
-              (void)DispatchLoopRegion(
-                  W, fn, u.I64(0), full_end, {}, "simd.hot",
-                  [&](Val* lane_base, const auto&) -> vector<Val*> {
-                    Val* ve = vi1(false);
-                    Val* vr = vi1(false);
-                    auto vals =
-                        eval_vec(prog, out.cols, out.literals, out.derived,
-                                 empty_bm_words, lane_base, u.I64(0),
-                                 /*all_nn=*/true, &ve, &vr, &proj_opts[0], {},
-                                 grp.needed, grp.roots, proj_dec_ptr(0),
-                                 proj_slice_ptr(0));
-                    for (const size_t ri : grp.roots) {
-                      store_vec_lane(vals[prog.outputs[ri]].value,
-                                     bindings[ri].values, lane_base);
-                    }
-                    return {};
-                  },
-                  /*nuw_step=*/true);
-            } else {
-              auto res = DispatchLoopRegion(
-                  W, fn, u.I64(0), full_end, {vi1(false), vi1(false)},
-                  "simd.hot",
-                  [&](Val* lane_base, const auto& st) -> vector<Val*> {
-                    Val* verr = st[0];
-                    Val* vrep = st[1];
-                    auto vals =
-                        eval_vec(prog, out.cols, out.literals, out.derived,
-                                 empty_bm_words, lane_base, u.I64(0),
-                                 /*all_nn=*/true, &verr, &vrep, &proj_opts[0],
-                                 {}, grp.needed, grp.roots, proj_dec_ptr(0),
-                                 proj_slice_ptr(0));
-                    for (const size_t ri : grp.roots) {
-                      store_vec_lane(vals[prog.outputs[ri]].value,
-                                     bindings[ri].values, lane_base);
-                    }
-                    return {verr, vrep};
-                  },
-                  /*nuw_step=*/true);
-              merge_err(res[0], res[1]);
-            }
-          } else {
-            vector<Val*> grp_bms;
-            if (!simd_all_nn) {
-              for (const uint32_t slot : grp.in_slots) {
-                if (slot < out.cols.size() &&
-                    out.cols[slot].bitmap != nullptr &&
-                    std::ranges::find(grp_bms, out.cols[slot].bitmap) ==
-                        grp_bms.end()) {
-                  grp_bms.push_back(out.cols[slot].bitmap);
-                }
-              }
-            }
-            const size_t grp_nw_cnt = grp.roots.size();
-            auto res = DispatchWord64LoopRegion(
-                W, fn, u.I64(0), full_end, {vi1(false), vi1(false)}, "simd.w64",
-                [&](Val* blk, Val* word_idx, const auto& st) -> vector<Val*> {
-                  std::unordered_map<Val*, Val*> bmw;
-                  for (Val* bm : grp_bms) {
-                    bmw.emplace(bm, load_bm_word(bm, word_idx));
-                  }
-                  vector<Val*> pv_inits;
-                  pv_inits.reserve(2 + grp_nw_cnt);
-                  pv_inits.push_back(st[0]);
-                  pv_inits.push_back(st[1]);
-                  for (size_t k = 0; k < grp_nw_cnt; ++k)
-                    pv_inits.push_back(u.I64(0));
-                  auto pv = DispatchLoopRegion(
-                      W, fn, u.I64(0), u.I64(64), pv_inits,
-                      simd_all_nn ? "simd.hot" : "simd.warm",
-                      [&](Val* off, const auto& ps) -> vector<Val*> {
-                        Val* verr = ps[0];
-                        Val* vrep = ps[1];
-                        Val* lane_base =
-                            u.b.CreateAdd(blk, off, "", true, false);
-                        auto vals = eval_vec(
-                            prog, out.cols, out.literals, out.derived, bmw,
-                            lane_base, off, simd_all_nn, &verr, &vrep,
-                            &proj_opts[0], {}, grp.needed, grp.roots,
-                            proj_dec_ptr(0), proj_slice_ptr(0));
-                        vector<Val*> ret;
-                        ret.reserve(2 + grp_nw_cnt);
-                        ret.push_back(verr);
-                        ret.push_back(vrep);
-                        for (size_t k = 0; k < grp_nw_cnt; ++k) {
-                          const size_t ri = grp.roots[k];
-                          const auto& rv = vals[prog.outputs[ri]].value;
-                          store_vec_lane(rv, bindings[ri].values, lane_base);
-                          ret.push_back(
-                              append_vec_null(ps[2 + k], rv.is_null, off));
+        const uint32_t l1_tile =
+            std::clamp<uint32_t>((region_plan.tile_rows & ~63U), 64U, 256U);
+        const bool all_mr_unchecked =
+            elide_simd_nulls && !any_dec_deopt &&
+            std::ranges::all_of(mr_groups, &MultiRootProjGroup::unchecked);
+        if (all_mr_unchecked) {
+          (void)DispatchTiledLoopRegion(
+              W, fn, u.I64(0), full_end, l1_tile, {}, "simd.l19.tile",
+              [&](Val* tile_start, Val* tile_end, Val*,
+                  const auto&) -> vector<Val*> {
+                for (const auto& grp : mr_groups) {
+                  (void)DispatchLoopRegion(
+                      W, fn, tile_start, tile_end, {}, "simd.hot",
+                      [&](Val* lane_base, const auto&) -> vector<Val*> {
+                        Val* ve = vi1(false);
+                        Val* vr = vi1(false);
+                        auto vals =
+                            eval_vec(prog, out.cols, out.literals, out.derived,
+                                     empty_bm_words, lane_base, u.I64(0),
+                                     /*all_nn=*/true, &ve, &vr, &proj_opts[0],
+                                     {}, grp.needed, grp.roots, proj_dec_ptr(0),
+                                     proj_slice_ptr(0));
+                        for (const size_t ri : grp.roots) {
+                          store_vec_lane(vals[prog.outputs[ri]].value,
+                                         bindings[ri].values, lane_base);
                         }
-                        return ret;
+                        return {};
                       },
                       /*nuw_step=*/true);
-                  for (size_t k = 0; k < grp_nw_cnt; ++k) {
-                    store_null_word(pv[2 + k], bindings[grp.roots[k]],
-                                    word_idx);
+                }
+                return {};
+              },
+              /*nuw_step=*/true);
+        } else {
+          auto tile_res = DispatchTiledLoopRegion(
+              W, fn, u.I64(0), full_end, l1_tile, {BFalse(u), BFalse(u)},
+              "simd.l19.tile",
+              [&](Val* tile_start, Val* tile_end, Val*,
+                  const auto& tst) -> vector<Val*> {
+                Val* t_err = tst[0];
+                Val* t_deopt = tst[1];
+                for (const auto& grp : mr_groups) {
+                  if (elide_simd_nulls) {
+                    if (grp.unchecked && !any_dec_deopt) {
+                      (void)DispatchLoopRegion(
+                          W, fn, tile_start, tile_end, {}, "simd.hot",
+                          [&](Val* lane_base, const auto&) -> vector<Val*> {
+                            Val* ve = vi1(false);
+                            Val* vr = vi1(false);
+                            auto vals = eval_vec(
+                                prog, out.cols, out.literals, out.derived,
+                                empty_bm_words, lane_base, u.I64(0),
+                                /*all_nn=*/true, &ve, &vr, &proj_opts[0], {},
+                                grp.needed, grp.roots, proj_dec_ptr(0),
+                                proj_slice_ptr(0));
+                            for (const size_t ri : grp.roots) {
+                              store_vec_lane(vals[prog.outputs[ri]].value,
+                                             bindings[ri].values, lane_base);
+                            }
+                            return {};
+                          },
+                          /*nuw_step=*/true);
+                    } else {
+                      auto res = DispatchLoopRegion(
+                          W, fn, tile_start, tile_end, {vi1(false), vi1(false)},
+                          "simd.hot",
+                          [&](Val* lane_base, const auto& st) -> vector<Val*> {
+                            Val* verr = st[0];
+                            Val* vrep = st[1];
+                            auto vals = eval_vec(
+                                prog, out.cols, out.literals, out.derived,
+                                empty_bm_words, lane_base, u.I64(0),
+                                /*all_nn=*/true, &verr, &vrep, &proj_opts[0],
+                                {}, grp.needed, grp.roots, proj_dec_ptr(0),
+                                proj_slice_ptr(0));
+                            for (const size_t ri : grp.roots) {
+                              store_vec_lane(vals[prog.outputs[ri]].value,
+                                             bindings[ri].values, lane_base);
+                            }
+                            return {verr, vrep};
+                          },
+                          /*nuw_step=*/true);
+                      t_err = u.Or(t_err, u.b.CreateOrReduce(res[0]));
+                      t_deopt = u.Or(t_deopt, u.b.CreateOrReduce(res[1]));
+                    }
+                  } else {
+                    vector<Val*> grp_bms;
+                    if (!simd_all_nn) {
+                      for (const uint32_t slot : grp.in_slots) {
+                        if (slot < out.cols.size() &&
+                            out.cols[slot].bitmap != nullptr &&
+                            std::ranges::find(grp_bms, out.cols[slot].bitmap) ==
+                                grp_bms.end()) {
+                          grp_bms.push_back(out.cols[slot].bitmap);
+                        }
+                      }
+                    }
+                    const size_t grp_nw_cnt = grp.roots.size();
+                    auto res = DispatchWord64LoopRegion(
+                        W, fn, tile_start, tile_end, {vi1(false), vi1(false)},
+                        "simd.w64",
+                        [&](Val* blk, Val* word_idx,
+                            const auto& st) -> vector<Val*> {
+                          std::unordered_map<Val*, Val*> bmw;
+                          for (Val* bm : grp_bms) {
+                            bmw.emplace(bm, load_bm_word(bm, word_idx));
+                          }
+                          vector<Val*> pv_inits;
+                          pv_inits.reserve(2 + grp_nw_cnt);
+                          pv_inits.push_back(st[0]);
+                          pv_inits.push_back(st[1]);
+                          for (size_t k = 0; k < grp_nw_cnt; ++k)
+                            pv_inits.push_back(u.I64(0));
+                          auto pv = DispatchLoopRegion(
+                              W, fn, u.I64(0), u.I64(64), pv_inits,
+                              simd_all_nn ? "simd.hot" : "simd.warm",
+                              [&](Val* off, const auto& ps) -> vector<Val*> {
+                                Val* verr = ps[0];
+                                Val* vrep = ps[1];
+                                Val* lane_base =
+                                    u.b.CreateAdd(blk, off, "", true, false);
+                                auto vals = eval_vec(
+                                    prog, out.cols, out.literals, out.derived,
+                                    bmw, lane_base, off, simd_all_nn, &verr,
+                                    &vrep, &proj_opts[0], {}, grp.needed,
+                                    grp.roots, proj_dec_ptr(0),
+                                    proj_slice_ptr(0));
+                                vector<Val*> ret;
+                                ret.reserve(2 + grp_nw_cnt);
+                                ret.push_back(verr);
+                                ret.push_back(vrep);
+                                for (size_t k = 0; k < grp_nw_cnt; ++k) {
+                                  const size_t ri = grp.roots[k];
+                                  const auto& rv = vals[prog.outputs[ri]].value;
+                                  store_vec_lane(rv, bindings[ri].values,
+                                                 lane_base);
+                                  ret.push_back(append_vec_null(
+                                      ps[2 + k], rv.is_null, off));
+                                }
+                                return ret;
+                              },
+                              /*nuw_step=*/true);
+                          for (size_t k = 0; k < grp_nw_cnt; ++k) {
+                            store_null_word(pv[2 + k], bindings[grp.roots[k]],
+                                            word_idx);
+                          }
+                          return {pv[0], pv[1]};
+                        },
+                        /*nuw_step=*/true);
+                    t_err = u.Or(t_err, u.b.CreateOrReduce(res[0]));
+                    t_deopt = u.Or(t_deopt, u.b.CreateOrReduce(res[1]));
                   }
-                  return {pv[0], pv[1]};
-                },
-                /*nuw_step=*/true);
-            merge_err(res[0], res[1]);
-          }
+                }
+                return {t_err, t_deopt};
+              },
+              /*nuw_step=*/true);
+          body_err = tile_res[0];
+          body_deopt = tile_res[1];
         }
       } else if (elide_simd_nulls) {
         vector<Val*> align_ptrs;
@@ -18009,20 +18516,34 @@ void CodegenBuilder::EmitStage(
                     Val* vr = vi1(false);
                     const auto& out = bindings[i];
                     const auto& prog = *programs[i];
+                    const span<const uint8_t> needed =
+                        (i == 0 && restrict_proj0)
+                            ? span<const uint8_t>{active_proj0_needed}
+                            : span<const uint8_t>{};
+                    const span<const size_t> only_r =
+                        (i == 0 && restrict_proj0 && !prog.outputs.empty())
+                            ? span<const size_t>{active_out_slots}
+                            : span<const size_t>{};
                     auto vals = eval_vec(
                         prog, out.cols, out.literals, out.derived,
                         empty_bm_words, lane_base, u.I64(0), /*all_nn=*/true,
                         &ve, &vr, use_opt_facts ? &proj_opts[i] : nullptr, {},
-                        {}, {}, proj_dec_ptr(i), proj_slice_ptr(i), vec_align);
+                        needed, only_r, proj_dec_ptr(i), proj_slice_ptr(i),
+                        vec_align);
                     auto sv = [&](size_t id, size_t out_idx) {
                       store_vec_lane(vals[id].value, bindings[out_idx].values,
                                      lane_base, vec_align);
                     };
-                    if (prog.outputs.empty())
-                      sv(vals.size() - 1, i);
-                    else
+                    if (prog.outputs.empty()) {
+                      if (!restrict_proj0 || is_active_out(i))
+                        sv(vals.size() - 1, i);
+                    } else if (restrict_proj0) {
+                      for (const size_t ri : active_out_slots)
+                        sv(prog.outputs[ri], ri);
+                    } else {
                       for (size_t j = 0; j < prog.outputs.size(); ++j)
                         sv(prog.outputs[j], j);
+                    }
                   }
                   return {};
                 },
@@ -18037,20 +18558,33 @@ void CodegenBuilder::EmitStage(
                 for (size_t i = 0; i < programs.size(); ++i) {
                   const auto& out = bindings[i];
                   const auto& prog = *programs[i];
+                  const span<const uint8_t> needed =
+                      (i == 0 && restrict_proj0)
+                          ? span<const uint8_t>{active_proj0_needed}
+                          : span<const uint8_t>{};
+                  const span<const size_t> only_r =
+                      (i == 0 && restrict_proj0 && !prog.outputs.empty())
+                          ? span<const size_t>{active_out_slots}
+                          : span<const size_t>{};
                   auto vals = eval_vec(
                       prog, out.cols, out.literals, out.derived, empty_bm_words,
                       lane_base, u.I64(0), /*all_nn=*/true, &verr, &vrep,
-                      use_opt_facts ? &proj_opts[i] : nullptr, {}, {}, {},
-                      proj_dec_ptr(i), proj_slice_ptr(i), vec_align);
+                      use_opt_facts ? &proj_opts[i] : nullptr, {}, needed,
+                      only_r, proj_dec_ptr(i), proj_slice_ptr(i), vec_align);
                   auto sv = [&](size_t id, size_t out_idx) {
                     store_vec_lane(vals[id].value, bindings[out_idx].values,
                                    lane_base, vec_align);
                   };
-                  if (prog.outputs.empty())
-                    sv(vals.size() - 1, i);
-                  else
+                  if (prog.outputs.empty()) {
+                    if (!restrict_proj0 || is_active_out(i))
+                      sv(vals.size() - 1, i);
+                  } else if (restrict_proj0) {
+                    for (const size_t ri : active_out_slots)
+                      sv(prog.outputs[ri], ri);
+                  } else {
                     for (size_t j = 0; j < prog.outputs.size(); ++j)
                       sv(prog.outputs[j], j);
+                  }
                 }
                 return {verr, vrep};
               },
@@ -18091,10 +18625,10 @@ void CodegenBuilder::EmitStage(
                 bmw.emplace(bm, load_bm_word(bm, word_idx));
               }
               vector<Val*> pv_inits;
-              pv_inits.reserve(2 + output_count);
+              pv_inits.reserve(2 + simd_out_count);
               pv_inits.push_back(st[0]);
               pv_inits.push_back(st[1]);
-              for (size_t k = 0; k < output_count; ++k)
+              for (size_t k = 0; k < simd_out_count; ++k)
                 pv_inits.push_back(u.I64(0));
               auto pv = DispatchLoopRegion(
                   W, fn, u.I64(0), u.I64(64), pv_inits,
@@ -18102,40 +18636,56 @@ void CodegenBuilder::EmitStage(
                   [&](Val* off, const auto& ps) -> vector<Val*> {
                     Val* verr = ps[0];
                     Val* vrep = ps[1];
-                    vector<Val*> blk_nw(output_count);
-                    for (size_t k = 0; k < output_count; ++k)
+                    vector<Val*> blk_nw(simd_out_count);
+                    for (size_t k = 0; k < simd_out_count; ++k)
                       blk_nw[k] = ps[2 + k];
                     Val* lane_base = u.b.CreateAdd(blk, off, "", true, false);
                     for (size_t i = 0; i < programs.size(); ++i) {
                       const auto& out = bindings[i];
                       const auto& prog = *programs[i];
+                      const span<const uint8_t> needed =
+                          (i == 0 && restrict_proj0)
+                              ? span<const uint8_t>{active_proj0_needed}
+                              : span<const uint8_t>{};
+                      const span<const size_t> only_r =
+                          (i == 0 && restrict_proj0 && !prog.outputs.empty())
+                              ? span<const size_t>{active_out_slots}
+                              : span<const size_t>{};
                       auto vals = eval_vec(
                           prog, out.cols, out.literals, out.derived, bmw,
                           lane_base, off, simd_all_nn, &verr, &vrep,
-                          use_opt_facts ? &proj_opts[i] : nullptr, {}, {}, {},
-                          proj_dec_ptr(i), proj_slice_ptr(i));
-                      auto sv = [&](size_t id, size_t out_idx) {
+                          use_opt_facts ? &proj_opts[i] : nullptr, {}, needed,
+                          only_r, proj_dec_ptr(i), proj_slice_ptr(i));
+                      auto sv = [&](size_t id, size_t out_idx, size_t nw_pos) {
                         store_vec_lane(vals[id].value, bindings[out_idx].values,
                                        lane_base);
-                        blk_nw[out_idx] = append_vec_null(
-                            blk_nw[out_idx], vals[id].value.is_null, off);
+                        blk_nw[nw_pos] = append_vec_null(
+                            blk_nw[nw_pos], vals[id].value.is_null, off);
                       };
-                      if (prog.outputs.empty())
-                        sv(vals.size() - 1, i);
-                      else
+                      if (prog.outputs.empty()) {
+                        if (!restrict_proj0 || is_active_out(i))
+                          sv(vals.size() - 1, i, restrict_proj0 ? 0U : i);
+                      } else if (restrict_proj0) {
+                        for (size_t k = 0; k < active_out_slots.size(); ++k) {
+                          const size_t ri = active_out_slots[k];
+                          sv(prog.outputs[ri], ri, k);
+                        }
+                      } else {
                         for (size_t j = 0; j < prog.outputs.size(); ++j)
-                          sv(prog.outputs[j], j);
+                          sv(prog.outputs[j], j, j);
+                      }
                     }
                     vector<Val*> ret;
-                    ret.reserve(2 + output_count);
+                    ret.reserve(2 + simd_out_count);
                     ret.push_back(verr);
                     ret.push_back(vrep);
                     for (Val* w : blk_nw) ret.push_back(w);
                     return ret;
                   },
                   /*nuw_step=*/true);
-              for (size_t k = 0; k < output_count; ++k)
-                store_null_word(pv[2 + k], bindings[k], word_idx);
+              for (size_t k = 0; k < simd_out_count; ++k)
+                store_null_word(pv[2 + k], bindings[active_out_slots[k]],
+                                word_idx);
               return {pv[0], pv[1]};
             },
             /*nuw_step=*/true);
@@ -18143,250 +18693,490 @@ void CodegenBuilder::EmitStage(
         body_deopt = u.b.CreateOrReduce(res[1]);
       }
     } else {
-      // S7 4-band Word64 for filter + project:
-      //   0         -> skip all 64 rows
-      //   1..8      -> sparse scalar cttz loop
-      //   9..63     -> masked SIMD + M9 compressstore (errors masked by keep_v)
-      //   64 (~0)   -> dense unmasked SIMD
-      constexpr uint64_t kSparseTau = 8;
-      vector<Val*> inits;
-      inits.reserve(3 + simd_nw_cnt);
-      inits.push_back(u.I64(0));
-      inits.push_back(vi1(false));
-      inits.push_back(vi1(false));
-      for (size_t k = 0; k < simd_nw_cnt; ++k) inits.push_back(u.I64(0));
-      auto end = DispatchWord64LoopRegion(
-          W, fn, u.I64(0), full_end, inits, "simd.w64",
-          [&](Val* blk, Val* word_idx, const auto& st) -> vector<Val*> {
-            Val* cursor = st[0];
-            std::unordered_map<Val*, Val*> bmw;
-            for (Val* bm : unique_bitmaps) {
-              bmw.emplace(bm, load_bm_word(bm, word_idx));
+      // Cut 2 (ROF selectivity-drop compaction + SIMD gather) when planned by
+      // `PlanStageRegions` on fixed-width gatherable projections: compact
+      // passing rows into `logical_rows` via `vpcompressd` per L1/L2 tile and
+      // evaluate the downstream projection ONLY on surviving rows.
+      bool can_cut2_gather = region_plan.has_selectivity_cut &&
+                             !any_dec_deopt && !any_proj_slice_deopt;
+      if (can_cut2_gather) {
+        for (size_t i = 0; i < programs.size() && can_cut2_gather; ++i) {
+          const auto& prog = *programs[i];
+          for (size_t id = 0; id < prog.code.size(); ++id) {
+            if (i == 0 && restrict_proj0 && active_proj0_needed[id] == 0U)
+              continue;
+            const auto& inst = prog.code[id];
+            if (inst.kind == kInput && (LambScalar::SliceInput(inst.type) ||
+                                        inst.type == ValueType::kNumeric)) {
+              can_cut2_gather = false;
+              break;
             }
-            auto f_vec = DispatchLoopRegion(
-                W, fn, u.I64(0), u.I64(64), {u.I64(0), st[1], st[2]},
-                "simd.flt",
-                [&](Val* off, const auto& fs) -> vector<Val*> {
-                  Val* verr = fs[1];
-                  Val* vrep = fs[2];
-                  auto vals = eval_vec(*filter, filter_cols, filter_literals,
-                                       filter_derived, bmw,
-                                       u.b.CreateAdd(blk, off, "", true, false),
-                                       off, simd_all_nn, &verr, &vrep,
-                                       use_opt_facts ? &filter_opt : nullptr,
-                                       {}, {}, {}, flt_dec_ptr, flt_slice_ptr);
-                  const auto& t = vals.back().value;
-                  Val* keep =
-                      u.b.CreateAnd(u.b.CreateNot(t.is_null),
-                                    u.b.CreateICmpNE(as_i64(t), vi64(0)));
-                  if (!all_frames_unchecked) {
-                    keep =
-                        u.b.CreateAnd(keep, u.b.CreateNot(vals.back().failed));
-                  }
-                  return {u.Or(fs[0], u.Shl(pack_mask(keep), off)), verr, vrep};
-                },
-                /*nuw_step=*/true);
-            Val* pass_word = f_vec[0];
-            Val* f_verr = f_vec[1];
-            Val* f_vrep = f_vec[2];
-            vector<Val*> pending(simd_nw_cnt);
-            for (size_t k = 0; k < simd_nw_cnt; ++k) pending[k] = st[3 + k];
-
-            BB* skip_bb = u.BB(fn, "s7.skip");
-            BB* non0_bb = u.BB(fn, "s7.non0");
-            BB* all_bb = u.BB(fn, "s7.all");
-            BB* partial_bb = u.BB(fn, "s7.part");
-            BB* sparse_bb = u.BB(fn, "s7.sparse");
-            BB* mid_bb = u.BB(fn, "s7.mid");
-            BB* join_bb = u.BB(fn, "s7.j");
-            CBr(u, u.Eq(pass_word, u.I64(0)), skip_bb, non0_bb);
-            SetIP(u, skip_bb);
-            Br(u, join_bb);
-
-            SetIP(u, non0_bb);
-            CBr(u, u.Eq(pass_word, u.I64(~uint64_t{0})), all_bb, partial_bb);
-
-            // Band 3: all 64 rows pass -> dense unmasked SIMD.
-            SetIP(u, all_bb);
-            vector<Val*> pv_inits;
-            pv_inits.reserve(2 + simd_nw_cnt);
-            pv_inits.push_back(f_verr);
-            pv_inits.push_back(f_vrep);
-            for (size_t k = 0; k < simd_nw_cnt; ++k)
-              pv_inits.push_back(u.I64(0));
-            auto pv = DispatchLoopRegion(
-                W, fn, u.I64(0), u.I64(64), pv_inits, "simd.prj",
-                [&](Val* off, const auto& ps) -> vector<Val*> {
-                  Val* verr = ps[0];
-                  Val* vrep = ps[1];
-                  vector<Val*> blk_nw(simd_nw_cnt);
-                  for (size_t k = 0; k < simd_nw_cnt; ++k)
-                    blk_nw[k] = ps[2 + k];
-                  Val* lane_base = u.b.CreateAdd(blk, off, "", true, false);
-                  Val* cur_base = u.b.CreateAdd(cursor, off, "", true, false);
-                  for (size_t i = 0; i < programs.size(); ++i) {
-                    const auto& out = bindings[i];
-                    const auto& prog = *programs[i];
-                    auto vals =
-                        eval_vec(prog, out.cols, out.literals, out.derived, bmw,
-                                 lane_base, off, simd_all_nn, &verr, &vrep,
-                                 use_opt_facts ? &proj_opts[i] : nullptr, {},
-                                 {}, {}, proj_dec_ptr(i), proj_slice_ptr(i));
-                    auto sv = [&](size_t id, size_t out_idx) {
-                      store_vec_lane(vals[id].value, bindings[out_idx].values,
-                                     cur_base);
-                      if (!elide_simd_nulls) {
-                        blk_nw[out_idx] = append_vec_null(
-                            blk_nw[out_idx], vals[id].value.is_null, off);
+          }
+        }
+      }
+      if (can_cut2_gather) {
+        const uint32_t cut2_tile =
+            std::clamp<uint32_t>((region_plan.tile_rows & ~63U), 64U, 1024U);
+        vector<Val*> tile_inits;
+        tile_inits.reserve(3 + simd_nw_cnt);
+        tile_inits.push_back(u.I64(0));
+        tile_inits.push_back(vi1(false));
+        tile_inits.push_back(vi1(false));
+        for (size_t k = 0; k < simd_nw_cnt; ++k) tile_inits.push_back(u.I64(0));
+        auto end = DispatchTiledLoopRegion(
+            W, fn, u.I64(0), full_end, cut2_tile, tile_inits, "rof.sel.tile",
+            [&](Val* tile_start, Val* tile_end, Val*,
+                const auto& tst) -> vector<Val*> {
+              Val* cur0 = tst[0];
+              // Region 0: SIMD filter + vpcompressd into logical_rows[cur0..).
+              auto flt_res = DispatchWord64LoopRegion(
+                  W, fn, tile_start, tile_end, {cur0, tst[1], tst[2]},
+                  "rof.sel.w64",
+                  [&](Val* blk, Val* word_idx, const auto& st) -> vector<Val*> {
+                    std::unordered_map<Val*, Val*> bmw;
+                    if (!simd_all_nn) {
+                      for (const auto& c : filter_cols) {
+                        if (c.bitmap && !bmw.contains(c.bitmap)) {
+                          bmw.emplace(c.bitmap,
+                                      load_bm_word(c.bitmap, word_idx));
+                        }
                       }
-                    };
-                    if (prog.outputs.empty())
-                      sv(vals.size() - 1, i);
-                    else
-                      for (size_t j = 0; j < prog.outputs.size(); ++j)
-                        sv(prog.outputs[j], j);
-                  }
-                  store_vec_rows(cur_base, lane_base);
-                  vector<Val*> ret;
-                  ret.reserve(2 + simd_nw_cnt);
-                  ret.push_back(verr);
-                  ret.push_back(vrep);
-                  for (Val* w : blk_nw) ret.push_back(w);
-                  return ret;
-                },
-                /*nuw_step=*/true);
-            vector<Val*> all_nw(simd_nw_cnt);
-            if (!elide_simd_nulls) {
-              Val* wi = u.LShr(cursor, u.I64(6));
-              Val* bo = u.And(cursor, u.I64(63));
-              Val* bo_zero = u.Eq(bo, u.I64(0));
-              Val* rsh = u.And(u.Sub(u.I64(64), bo), u.I64(63));
+                    }
+                    return DispatchLoopRegion(
+                        W, fn, u.I64(0), u.I64(64), {st[0], st[1], st[2]},
+                        "rof.sel.flt",
+                        [&](Val* off, const auto& fs) -> vector<Val*> {
+                          Val* verr = fs[1];
+                          Val* vrep = fs[2];
+                          Val* lb = u.b.CreateAdd(blk, off, "", true, false);
+                          auto vals = eval_vec(
+                              *filter, filter_cols, filter_literals,
+                              filter_derived, bmw, lb, off, simd_all_nn, &verr,
+                              &vrep, use_opt_facts ? &filter_opt : nullptr, {},
+                              {}, {}, flt_dec_ptr, flt_slice_ptr);
+                          const auto& t = vals.back().value;
+                          Val* keep = u.b.CreateAnd(
+                              u.b.CreateNot(t.is_null),
+                              u.b.CreateICmpNE(as_i64(t), vi64(0)));
+                          if (!all_frames_unchecked) {
+                            keep = u.b.CreateAnd(
+                                keep, u.b.CreateNot(vals.back().failed));
+                          }
+                          emit_compress_rows(fs[0], lb, keep);
+                          Val* nc = u.b.CreateAdd(fs[0], popcnt_mask(keep), "",
+                                                  true, false);
+                          return {nc, verr, vrep};
+                        },
+                        /*nuw_step=*/true);
+                  },
+                  /*nuw_step=*/true);
+              Val* cur1 = flt_res[0];
+              Val* f_verr = flt_res[1];
+              Val* f_vrep = flt_res[2];
+              vector<Val*> pend(simd_nw_cnt);
+              for (size_t k = 0; k < simd_nw_cnt; ++k) pend[k] = tst[3 + k];
+              BB* pre_p = u.b.GetInsertBlock();
+              BB* do_p = u.BB(fn, "rof.sel.p");
+              BB* dn_p = u.BB(fn, "rof.sel.d");
+              CBr(u, u.Ult(cur0, cur1), do_p, dn_p);
+              SetIP(u, do_p);
+              // Region 1: SIMD gather projection strictly over [cur0, cur1).
+              vector<Val*> p_inits;
+              p_inits.reserve(2 + simd_nw_cnt);
+              p_inits.push_back(f_verr);
+              p_inits.push_back(f_vrep);
+              for (Val* w : pend) p_inits.push_back(w);
+              auto prj_res = DispatchLoopRegion(
+                  W, fn, cur0, cur1, p_inits, "rof.sel.prj",
+                  [&](Val* k_idx, const auto& ps) -> vector<Val*> {
+                    Val* verr = ps[0];
+                    Val* vrep = ps[1];
+                    vector<Val*> mnw(simd_nw_cnt);
+                    for (size_t j = 0; j < simd_nw_cnt; ++j) mnw[j] = ps[2 + j];
+                    Val* rem = u.Sub(cur1, k_idx);
+                    Val* is_full = u.b.CreateICmpUGE(rem, u.I64(W));
+                    BB* f_bb = u.BB(fn, "rselp.f");
+                    BB* t_bb = u.BB(fn, "rselp.t");
+                    BB* m_bb = u.BB(fn, "rselp.m");
+                    CBr(u, is_full, f_bb, t_bb, u.LikelyWeights());
+                    SetIP(u, f_bb);
+                    auto* ld_f = u.b.CreateLoad(
+                        v32,
+                        u.b.CreateInBoundsGEP(u.i32, logical_rows_arg, k_idx));
+                    ld_f->setAlignment(llvm::Align(alignof(uint32_t)));
+                    TagAlias(ld_f, rows_alias.scope, rows_alias.noalias);
+                    Val* rows_f = u.b.CreateZExt(ld_f, v64);
+                    Br(u, m_bb);
+                    SetIP(u, t_bb);
+                    Val* mask_t = u.b.CreateICmpULT(
+                        ramp32, splat32(u.b.CreateTrunc(rem, u.i32)));
+                    auto* ld_t = u.b.CreateMaskedLoad(
+                        v32,
+                        u.b.CreateInBoundsGEP(u.i32, logical_rows_arg, k_idx),
+                        llvm::Align(alignof(uint32_t)), mask_t, vi32(0));
+                    TagAlias(ld_t, rows_alias.scope, rows_alias.noalias);
+                    Val* rows_t = u.b.CreateZExt(ld_t, v64);
+                    Br(u, m_bb);
+                    SetIP(u, m_bb);
+                    Val* gather_rows = u.Phi2(v64, rows_f, f_bb, rows_t, t_bb);
+                    Val* lane_mask = u.Phi2(v1, vi1(true), f_bb, mask_t, t_bb);
+                    Val* k_cnt = u.Sel(is_full, u.I64(W), rem);
+                    vector<Val*> vnulls(simd_nw_cnt, vi1(false));
+                    for (size_t i = 0; i < programs.size(); ++i) {
+                      const auto& out = bindings[i];
+                      const auto& prog = *programs[i];
+                      const span<const uint8_t> needed =
+                          (i == 0 && restrict_proj0)
+                              ? span<const uint8_t>{active_proj0_needed}
+                              : span<const uint8_t>{};
+                      const span<const size_t> only_r =
+                          (i == 0 && restrict_proj0 && !prog.outputs.empty())
+                              ? span<const size_t>{active_out_slots}
+                              : span<const size_t>{};
+                      Val* pe = vi1(false);
+                      Val* pr = vi1(false);
+                      auto vals = eval_vec(
+                          prog, out.cols, out.literals, out.derived,
+                          empty_bm_words, k_idx, u.I64(0), simd_all_nn, &pe,
+                          &pr, use_opt_facts ? &proj_opts[i] : nullptr, {},
+                          needed, only_r, proj_dec_ptr(i), proj_slice_ptr(i),
+                          alignof(int64_t), gather_rows, lane_mask);
+                      verr = u.b.CreateOr(
+                          verr, u.b.CreateSelect(lane_mask, pe, vi1(false)));
+                      vrep = u.b.CreateOr(
+                          vrep, u.b.CreateSelect(lane_mask, pr, vi1(false)));
+                      auto sv = [&](size_t id, size_t out_idx, size_t nw_pos) {
+                        Val* dst_p = u.b.CreateInBoundsGEP(
+                            u.i64, bindings[out_idx].values, k_idx);
+                        auto* ms = u.b.CreateMaskedStore(
+                            as_bits_v(vals[id].value.v), dst_p,
+                            llvm::Align(alignof(int64_t)), lane_mask);
+                        TagAlias(ms, bindings[out_idx].val_scope,
+                                 bindings[out_idx].val_noalias);
+                        if (!elide_simd_nulls)
+                          vnulls[nw_pos] = vals[id].value.is_null;
+                      };
+                      if (prog.outputs.empty()) {
+                        if (!restrict_proj0 || is_active_out(i))
+                          sv(vals.size() - 1, i, restrict_proj0 ? 0U : i);
+                      } else if (restrict_proj0) {
+                        for (size_t k = 0; k < active_out_slots.size(); ++k) {
+                          const size_t ri = active_out_slots[k];
+                          sv(prog.outputs[ri], ri, k);
+                        }
+                      } else {
+                        for (size_t j = 0; j < prog.outputs.size(); ++j)
+                          sv(prog.outputs[j], j, j);
+                      }
+                    }
+                    append_compacted_nulls(k_idx, k_cnt, pack_mask(lane_mask),
+                                           vnulls, mnw);
+                    vector<Val*> ret;
+                    ret.reserve(2 + simd_nw_cnt);
+                    ret.push_back(verr);
+                    ret.push_back(vrep);
+                    for (Val* w : mnw) ret.push_back(w);
+                    return ret;
+                  },
+                  /*nuw_step=*/true);
+              BB* p_end = u.b.GetInsertBlock();
+              Br(u, dn_p);
+              SetIP(u, dn_p);
+              vector<Val*> out_t;
+              out_t.reserve(3 + simd_nw_cnt);
+              out_t.push_back(cur1);
+              out_t.push_back(u.Phi2(v1, prj_res[0], p_end, f_verr, pre_p));
+              out_t.push_back(u.Phi2(v1, prj_res[1], p_end, f_vrep, pre_p));
               for (size_t k = 0; k < simd_nw_cnt; ++k) {
-                Val* bw = pv[2 + k];
-                store_null_word(u.Or(pending[k], u.Shl(bw, bo)), bindings[k],
-                                wi);
-                all_nw[k] = u.Sel(bo_zero, u.I64(0), u.LShr(bw, rsh));
+                out_t.push_back(
+                    u.Phi2(u.i64, prj_res[2 + k], p_end, pend[k], pre_p));
               }
-            }
-            Val* all_cur = u.b.CreateAdd(cursor, u.I64(64), "", true, false);
-            BB* all_end = u.b.GetInsertBlock();
-            Br(u, join_bb);
+              return out_t;
+            },
+            /*nuw_step=*/true);
+        body_cursor = end[0];
+        body_err = u.b.CreateOrReduce(end[1]);
+        body_deopt = u.b.CreateOrReduce(end[2]);
+        for (size_t k = 0; k < simd_nw_cnt; ++k) body_nw[k] = end[3 + k];
+      } else {
+        // S7 4-band Word64 for filter + project:
+        //   0         -> skip all 64 rows
+        //   1..8      -> sparse scalar cttz loop
+        //   9..63     -> masked SIMD + M9 compressstore (errors masked by
+        //   keep_v) 64 (~0)   -> dense unmasked SIMD
+        constexpr uint64_t kSparseTau = 8;
+        vector<Val*> inits;
+        inits.reserve(3 + simd_nw_cnt);
+        inits.push_back(u.I64(0));
+        inits.push_back(vi1(false));
+        inits.push_back(vi1(false));
+        for (size_t k = 0; k < simd_nw_cnt; ++k) inits.push_back(u.I64(0));
+        auto end = DispatchWord64LoopRegion(
+            W, fn, u.I64(0), full_end, inits, "simd.w64",
+            [&](Val* blk, Val* word_idx, const auto& st) -> vector<Val*> {
+              Val* cursor = st[0];
+              std::unordered_map<Val*, Val*> bmw;
+              for (Val* bm : unique_bitmaps) {
+                bmw.emplace(bm, load_bm_word(bm, word_idx));
+              }
+              auto f_vec = DispatchLoopRegion(
+                  W, fn, u.I64(0), u.I64(64), {u.I64(0), st[1], st[2]},
+                  "simd.flt",
+                  [&](Val* off, const auto& fs) -> vector<Val*> {
+                    Val* verr = fs[1];
+                    Val* vrep = fs[2];
+                    auto vals = eval_vec(
+                        *filter, filter_cols, filter_literals, filter_derived,
+                        bmw, u.b.CreateAdd(blk, off, "", true, false), off,
+                        simd_all_nn, &verr, &vrep,
+                        use_opt_facts ? &filter_opt : nullptr, {}, {}, {},
+                        flt_dec_ptr, flt_slice_ptr);
+                    const auto& t = vals.back().value;
+                    Val* keep =
+                        u.b.CreateAnd(u.b.CreateNot(t.is_null),
+                                      u.b.CreateICmpNE(as_i64(t), vi64(0)));
+                    if (!all_frames_unchecked) {
+                      keep = u.b.CreateAnd(keep,
+                                           u.b.CreateNot(vals.back().failed));
+                    }
+                    return {u.Or(fs[0], u.Shl(pack_mask(keep), off)), verr,
+                            vrep};
+                  },
+                  /*nuw_step=*/true);
+              Val* pass_word = f_vec[0];
+              Val* f_verr = f_vec[1];
+              Val* f_vrep = f_vec[2];
+              vector<Val*> pending(simd_nw_cnt);
+              for (size_t k = 0; k < simd_nw_cnt; ++k) pending[k] = st[3 + k];
 
-            // Split partial (1..63) into Band 1 (<=8, cttz) vs Band 2 (9..63).
-            // Skip scalar Band 1 when a projection has speculative arena-backed
-            // slice ops so the SIMD kernel stays 100% arena-free.
-            SetIP(u, partial_bb);
-            if (any_proj_slice_deopt) {
-              Br(u, mid_bb);
-            } else {
-              Val* pop = u.b.CreateCall(u.Intrinsic(Intr::ctpop, {u.i64}),
-                                        {pass_word});
-              CBr(u, u.Ule(pop, u.I64(kSparseTau)), sparse_bb, mid_bb);
-            }
+              BB* skip_bb = u.BB(fn, "s7.skip");
+              BB* non0_bb = u.BB(fn, "s7.non0");
+              BB* all_bb = u.BB(fn, "s7.all");
+              BB* partial_bb = u.BB(fn, "s7.part");
+              BB* sparse_bb = u.BB(fn, "s7.sparse");
+              BB* mid_bb = u.BB(fn, "s7.mid");
+              BB* join_bb = u.BB(fn, "s7.j");
+              CBr(u, u.Eq(pass_word, u.I64(0)), skip_bb, non0_bb);
+              SetIP(u, skip_bb);
+              Br(u, join_bb);
 
-            // Band 1: sparse scalar cttz loop.
-            SetIP(u, sparse_bb);
-            if (filter_dec_frame.may_deopt_in_loop ||
-                filter_slice_frame.may_deopt_in_loop) {
-              emit_deopt_if(u.b.CreateOrReduce(f_vrep), "s7.sp.ok");
-            }
-            auto [sp_cur, sp_err, sp_nw] =
-                emit_cttz_loop(pass_word, blk, cursor, /*emit_proj=*/true,
-                               pending, simd_all_nn);
-            Val* sp_verr = u.b.CreateOr(f_verr, splat1(sp_err));
-            BB* sp_end = u.b.GetInsertBlock();
-            Br(u, join_bb);
+              SetIP(u, non0_bb);
+              CBr(u, u.Eq(pass_word, u.I64(~uint64_t{0})), all_bb, partial_bb);
 
-            // Band 2: masked SIMD + M9 compressstore.
-            SetIP(u, mid_bb);
-            vector<Val*> mid_inits;
-            mid_inits.reserve(3 + simd_nw_cnt);
-            mid_inits.push_back(cursor);
-            mid_inits.push_back(f_verr);
-            mid_inits.push_back(f_vrep);
-            for (Val* w : pending) mid_inits.push_back(w);
-            auto mv = DispatchLoopRegion(
-                W, fn, u.I64(0), u.I64(64), mid_inits, "s7.vec",
-                [&](Val* off, const auto& ms) -> vector<Val*> {
-                  Val* mcur = ms[0];
-                  Val* verr = ms[1];
-                  Val* vrep = ms[2];
-                  vector<Val*> mnw(simd_nw_cnt);
-                  for (size_t k = 0; k < simd_nw_cnt; ++k) mnw[k] = ms[3 + k];
-                  Val* keep_v = bm_slice(pass_word, off);
-                  Val* keep_bits = pack_mask(keep_v);
-                  Val* lane_base = u.b.CreateAdd(blk, off, "", true, false);
-                  vector<Val*> vnulls(simd_nw_cnt, vi1(false));
-                  for (size_t i = 0; i < programs.size(); ++i) {
-                    const auto& out = bindings[i];
-                    const auto& prog = *programs[i];
-                    Val* pe = vi1(false);
-                    Val* pr = vi1(false);
-                    auto vals =
-                        eval_vec(prog, out.cols, out.literals, out.derived, bmw,
-                                 lane_base, off, simd_all_nn, &pe, &pr,
-                                 use_opt_facts ? &proj_opts[i] : nullptr, {},
-                                 {}, {}, proj_dec_ptr(i), proj_slice_ptr(i));
-                    // Projection errors are observable only on passing lanes;
-                    // use select (not and) so poison on filtered lanes never
-                    // propagates into the OR-reduce branch.
-                    verr = u.b.CreateOr(
-                        verr, u.b.CreateSelect(keep_v, pe, vi1(false)));
-                    vrep = u.b.CreateOr(
-                        vrep, u.b.CreateSelect(keep_v, pr, vi1(false)));
-                    auto sv = [&](size_t id, size_t out_idx) {
-                      emit_compress_val(vals[id].value,
-                                        bindings[out_idx].values, mcur, keep_v);
-                      if (!elide_simd_nulls)
-                        vnulls[out_idx] = vals[id].value.is_null;
-                    };
-                    if (prog.outputs.empty())
-                      sv(vals.size() - 1, i);
-                    else
-                      for (size_t j = 0; j < prog.outputs.size(); ++j)
-                        sv(prog.outputs[j], j);
-                  }
-                  emit_compress_rows(mcur, lane_base, keep_v);
-                  Val* k_cnt = popcnt_mask(keep_v);
-                  append_compacted_nulls(mcur, k_cnt, keep_bits, vnulls, mnw);
-                  Val* next_c = u.b.CreateAdd(mcur, k_cnt, "", true, false);
-                  vector<Val*> ret;
-                  ret.reserve(3 + simd_nw_cnt);
-                  ret.push_back(next_c);
-                  ret.push_back(verr);
-                  ret.push_back(vrep);
-                  for (Val* w : mnw) ret.push_back(w);
-                  return ret;
-                },
-                /*nuw_step=*/true);
-            BB* mid_end = u.b.GetInsertBlock();
-            Br(u, join_bb);
+              // Band 3: all 64 rows pass -> dense unmasked SIMD.
+              SetIP(u, all_bb);
+              vector<Val*> pv_inits;
+              pv_inits.reserve(2 + simd_nw_cnt);
+              pv_inits.push_back(f_verr);
+              pv_inits.push_back(f_vrep);
+              for (size_t k = 0; k < simd_nw_cnt; ++k)
+                pv_inits.push_back(u.I64(0));
+              auto pv = DispatchLoopRegion(
+                  W, fn, u.I64(0), u.I64(64), pv_inits, "simd.prj",
+                  [&](Val* off, const auto& ps) -> vector<Val*> {
+                    Val* verr = ps[0];
+                    Val* vrep = ps[1];
+                    vector<Val*> blk_nw(simd_nw_cnt);
+                    for (size_t k = 0; k < simd_nw_cnt; ++k)
+                      blk_nw[k] = ps[2 + k];
+                    Val* lane_base = u.b.CreateAdd(blk, off, "", true, false);
+                    Val* cur_base = u.b.CreateAdd(cursor, off, "", true, false);
+                    for (size_t i = 0; i < programs.size(); ++i) {
+                      const auto& out = bindings[i];
+                      const auto& prog = *programs[i];
+                      const span<const uint8_t> needed =
+                          (i == 0 && restrict_proj0)
+                              ? span<const uint8_t>{active_proj0_needed}
+                              : span<const uint8_t>{};
+                      const span<const size_t> only_r =
+                          (i == 0 && restrict_proj0 && !prog.outputs.empty())
+                              ? span<const size_t>{active_out_slots}
+                              : span<const size_t>{};
+                      auto vals = eval_vec(
+                          prog, out.cols, out.literals, out.derived, bmw,
+                          lane_base, off, simd_all_nn, &verr, &vrep,
+                          use_opt_facts ? &proj_opts[i] : nullptr, {}, needed,
+                          only_r, proj_dec_ptr(i), proj_slice_ptr(i));
+                      auto sv = [&](size_t id, size_t out_idx, size_t nw_pos) {
+                        store_vec_lane(vals[id].value, bindings[out_idx].values,
+                                       cur_base);
+                        if (!elide_simd_nulls) {
+                          blk_nw[nw_pos] = append_vec_null(
+                              blk_nw[nw_pos], vals[id].value.is_null, off);
+                        }
+                      };
+                      if (prog.outputs.empty()) {
+                        if (!restrict_proj0 || is_active_out(i))
+                          sv(vals.size() - 1, i, restrict_proj0 ? 0U : i);
+                      } else if (restrict_proj0) {
+                        for (size_t k = 0; k < active_out_slots.size(); ++k) {
+                          const size_t ri = active_out_slots[k];
+                          sv(prog.outputs[ri], ri, k);
+                        }
+                      } else {
+                        for (size_t j = 0; j < prog.outputs.size(); ++j)
+                          sv(prog.outputs[j], j, j);
+                      }
+                    }
+                    store_vec_rows(cur_base, lane_base);
+                    vector<Val*> ret;
+                    ret.reserve(2 + simd_nw_cnt);
+                    ret.push_back(verr);
+                    ret.push_back(vrep);
+                    for (Val* w : blk_nw) ret.push_back(w);
+                    return ret;
+                  },
+                  /*nuw_step=*/true);
+              vector<Val*> all_nw(simd_nw_cnt);
+              if (!elide_simd_nulls) {
+                Val* wi = u.LShr(cursor, u.I64(6));
+                Val* bo = u.And(cursor, u.I64(63));
+                Val* bo_zero = u.Eq(bo, u.I64(0));
+                Val* rsh = u.And(u.Sub(u.I64(64), bo), u.I64(63));
+                for (size_t k = 0; k < simd_nw_cnt; ++k) {
+                  Val* bw = pv[2 + k];
+                  store_null_word(u.Or(pending[k], u.Shl(bw, bo)),
+                                  bindings[active_out_slots[k]], wi);
+                  all_nw[k] = u.Sel(bo_zero, u.I64(0), u.LShr(bw, rsh));
+                }
+              }
+              Val* all_cur = u.b.CreateAdd(cursor, u.I64(64), "", true, false);
+              BB* all_end = u.b.GetInsertBlock();
+              Br(u, join_bb);
 
-            SetIP(u, join_bb);
-            auto mk4 = [&](Ty* ty, Val* v0, Val* v1p, Val* v2, Val* v3) {
-              auto* phi = u.b.CreatePHI(ty, 4);
-              phi->addIncoming(v0, skip_bb);
-              phi->addIncoming(v1p, all_end);
-              phi->addIncoming(v2, sp_end);
-              phi->addIncoming(v3, mid_end);
-              return phi;
-            };
-            vector<Val*> ret;
-            ret.reserve(3 + simd_nw_cnt);
-            ret.push_back(mk4(u.i64, cursor, all_cur, sp_cur, mv[0]));
-            ret.push_back(mk4(v1, f_verr, pv[0], sp_verr, mv[1]));
-            ret.push_back(mk4(v1, f_vrep, pv[1], f_vrep, mv[2]));
-            for (size_t k = 0; k < simd_nw_cnt; ++k) {
-              ret.push_back(
-                  mk4(u.i64, pending[k], all_nw[k], sp_nw[k], mv[3 + k]));
-            }
-            return ret;
-          },
-          /*nuw_step=*/true);
-      body_cursor = end[0];
-      body_err = u.b.CreateOrReduce(end[1]);
-      body_deopt = u.b.CreateOrReduce(end[2]);
-      for (size_t k = 0; k < simd_nw_cnt; ++k) body_nw[k] = end[3 + k];
+              // Split partial (1..63) into Band 1 (<=8, cttz) vs Band 2
+              // (9..63). Skip scalar Band 1 when a projection has speculative
+              // arena-backed slice ops so the SIMD kernel stays 100%
+              // arena-free.
+              SetIP(u, partial_bb);
+              if (any_proj_slice_deopt) {
+                Br(u, mid_bb);
+              } else {
+                Val* pop = u.b.CreateCall(u.Intrinsic(Intr::ctpop, {u.i64}),
+                                          {pass_word});
+                CBr(u, u.Ule(pop, u.I64(kSparseTau)), sparse_bb, mid_bb);
+              }
+
+              // Band 1: sparse scalar cttz loop.
+              SetIP(u, sparse_bb);
+              if (filter_dec_frame.may_deopt_in_loop ||
+                  filter_slice_frame.may_deopt_in_loop) {
+                emit_deopt_if(u.b.CreateOrReduce(f_vrep), "s7.sp.ok");
+              }
+              auto [sp_cur, sp_err, sp_nw] =
+                  emit_cttz_loop(pass_word, blk, cursor, /*emit_proj=*/true,
+                                 pending, simd_all_nn);
+              Val* sp_verr = u.b.CreateOr(f_verr, splat1(sp_err));
+              BB* sp_end = u.b.GetInsertBlock();
+              Br(u, join_bb);
+
+              // Band 2: masked SIMD + M9 compressstore.
+              SetIP(u, mid_bb);
+              vector<Val*> mid_inits;
+              mid_inits.reserve(3 + simd_nw_cnt);
+              mid_inits.push_back(cursor);
+              mid_inits.push_back(f_verr);
+              mid_inits.push_back(f_vrep);
+              for (Val* w : pending) mid_inits.push_back(w);
+              auto mv = DispatchLoopRegion(
+                  W, fn, u.I64(0), u.I64(64), mid_inits, "s7.vec",
+                  [&](Val* off, const auto& ms) -> vector<Val*> {
+                    Val* mcur = ms[0];
+                    Val* verr = ms[1];
+                    Val* vrep = ms[2];
+                    vector<Val*> mnw(simd_nw_cnt);
+                    for (size_t k = 0; k < simd_nw_cnt; ++k) mnw[k] = ms[3 + k];
+                    Val* keep_v = bm_slice(pass_word, off);
+                    Val* keep_bits = pack_mask(keep_v);
+                    Val* lane_base = u.b.CreateAdd(blk, off, "", true, false);
+                    vector<Val*> vnulls(simd_nw_cnt, vi1(false));
+                    for (size_t i = 0; i < programs.size(); ++i) {
+                      const auto& out = bindings[i];
+                      const auto& prog = *programs[i];
+                      const span<const uint8_t> needed =
+                          (i == 0 && restrict_proj0)
+                              ? span<const uint8_t>{active_proj0_needed}
+                              : span<const uint8_t>{};
+                      const span<const size_t> only_r =
+                          (i == 0 && restrict_proj0 && !prog.outputs.empty())
+                              ? span<const size_t>{active_out_slots}
+                              : span<const size_t>{};
+                      Val* pe = vi1(false);
+                      Val* pr = vi1(false);
+                      auto vals = eval_vec(
+                          prog, out.cols, out.literals, out.derived, bmw,
+                          lane_base, off, simd_all_nn, &pe, &pr,
+                          use_opt_facts ? &proj_opts[i] : nullptr, {}, needed,
+                          only_r, proj_dec_ptr(i), proj_slice_ptr(i));
+                      // Projection errors are observable only on passing lanes;
+                      // use select (not and) so poison on filtered lanes never
+                      // propagates into the OR-reduce branch.
+                      verr = u.b.CreateOr(
+                          verr, u.b.CreateSelect(keep_v, pe, vi1(false)));
+                      vrep = u.b.CreateOr(
+                          vrep, u.b.CreateSelect(keep_v, pr, vi1(false)));
+                      auto sv = [&](size_t id, size_t out_idx, size_t nw_pos) {
+                        emit_compress_val(vals[id].value,
+                                          bindings[out_idx].values, mcur,
+                                          keep_v);
+                        if (!elide_simd_nulls)
+                          vnulls[nw_pos] = vals[id].value.is_null;
+                      };
+                      if (prog.outputs.empty()) {
+                        if (!restrict_proj0 || is_active_out(i))
+                          sv(vals.size() - 1, i, restrict_proj0 ? 0U : i);
+                      } else if (restrict_proj0) {
+                        for (size_t k = 0; k < active_out_slots.size(); ++k) {
+                          const size_t ri = active_out_slots[k];
+                          sv(prog.outputs[ri], ri, k);
+                        }
+                      } else {
+                        for (size_t j = 0; j < prog.outputs.size(); ++j)
+                          sv(prog.outputs[j], j, j);
+                      }
+                    }
+                    emit_compress_rows(mcur, lane_base, keep_v);
+                    Val* k_cnt = popcnt_mask(keep_v);
+                    append_compacted_nulls(mcur, k_cnt, keep_bits, vnulls, mnw);
+                    Val* next_c = u.b.CreateAdd(mcur, k_cnt, "", true, false);
+                    vector<Val*> ret;
+                    ret.reserve(3 + simd_nw_cnt);
+                    ret.push_back(next_c);
+                    ret.push_back(verr);
+                    ret.push_back(vrep);
+                    for (Val* w : mnw) ret.push_back(w);
+                    return ret;
+                  },
+                  /*nuw_step=*/true);
+              BB* mid_end = u.b.GetInsertBlock();
+              Br(u, join_bb);
+
+              SetIP(u, join_bb);
+              auto mk4 = [&](Ty* ty, Val* v0, Val* v1p, Val* v2, Val* v3) {
+                auto* phi = u.b.CreatePHI(ty, 4);
+                phi->addIncoming(v0, skip_bb);
+                phi->addIncoming(v1p, all_end);
+                phi->addIncoming(v2, sp_end);
+                phi->addIncoming(v3, mid_end);
+                return phi;
+              };
+              vector<Val*> ret;
+              ret.reserve(3 + simd_nw_cnt);
+              ret.push_back(mk4(u.i64, cursor, all_cur, sp_cur, mv[0]));
+              ret.push_back(mk4(v1, f_verr, pv[0], sp_verr, mv[1]));
+              ret.push_back(mk4(v1, f_vrep, pv[1], f_vrep, mv[2]));
+              for (size_t k = 0; k < simd_nw_cnt; ++k) {
+                ret.push_back(
+                    mk4(u.i64, pending[k], all_nw[k], sp_nw[k], mv[3 + k]));
+              }
+              return ret;
+            },
+            /*nuw_step=*/true);
+        body_cursor = end[0];
+        body_err = u.b.CreateOrReduce(end[1]);
+        body_deopt = u.b.CreateOrReduce(end[2]);
+        for (size_t k = 0; k < simd_nw_cnt; ++k) body_nw[k] = end[3 + k];
+      }
     }
 
     // L18 + E10: check deopt before error barrier (RunStage transparently
@@ -18405,12 +19195,36 @@ void CodegenBuilder::EmitStage(
     if (elide_simd_nulls) {
       // Output null bitmap is elided in hot IR (`outputs[i].nulls` may be
       // nullptr; RunStage zeroes caller-supplied bitmaps in C++).
-    } else if (filter && output_count > 0) {
+    } else if (filter && simd_out_count > 0) {
       flush_pending_tail(out_count, body_nw);
+    }
+    if (use_call_escape_split) {
+      // Cut 3 Region 1: run isolated CallEscape root(s) in a separate register
+      // frame strictly after Region 0's deopt and post-loop ErrorBarrier pass.
+      escape_elide_nulls_for_child = elide_simd_nulls;
+      escape_fn = u.CreateFn(
+          u.i64, {u.ptr, u.ptr, u.i64, u.ptr, u.ptr, u.ptr, u.ptr},
+          "tinylamb_scalar_stage_escape", LFn::InternalLinkage, {}, {}, {}, {});
+      escape_fn->addFnAttr(llvm::Attribute::NoInline);
+      escape_fn->addFnAttr(llvm::Attribute::NoUnwind);
+      escape_fn->addFnAttr(llvm::Attribute::WillReturn);
+      BB* esc_bb = u.BB(fn, "rof.escape");
+      BB* esc_dn = u.BB(fn, "rof.escape.d");
+      CBr(u, u.Ne(out_count, u.I64(0)), esc_bb, esc_dn, u.LikelyWeights());
+      SetIP(u, esc_bb);
+      Val* esc_ret = u.b.CreateCall(
+          escape_fn, {outer->getArg(0),
+                      filter ? logical_rows_arg : static_cast<Val*>(null_ptr),
+                      out_count, null_ptr, null_ptr, null_ptr, arena_val});
+      CBr(u, u.Eq(esc_ret, u.I64(UINT64_MAX)), overflow, esc_dn,
+          u.UnlikelyWeights());
+      SetIP(u, esc_dn);
     }
     Ret(u, out_count);
   };
-  if (is_packed_edge) {
+  if (is_escape_region) {
+    emit_loop(selection_arg, escape_assume_nonnull, "stage_escape");
+  } else if (is_packed_edge) {
     emit_loop(nullptr, /*assume_nonnull=*/false, "packed.edge");
   } else if (is_reduce && simd_width >= 2U && is_reduce_sel_simd) {
     emit_simd_dense();
@@ -19049,6 +19863,21 @@ void CodegenBuilder::EmitStage(
               StageVariant::kReduceSelSimd, reduce_sel_simd_fn,
               wp_all_unchecked, precomputed_filter_opt, precomputed_proj_opts,
               reduce_aggs, reduce_two_limb);
+  }
+  if (escape_fn != nullptr) {
+    const LambScalar::Dominance empty_links{};
+    const LambScalar::DecimalInputs escape_decimals =
+        (!decimal_inputs.empty() && filter_offset < decimal_inputs.size())
+            ? decimal_inputs.subspan(filter_offset)
+            : LambScalar::DecimalInputs{};
+    EmitStage(programs, nullptr, {}, {}, empty_links, escape_decimals, stage_ir,
+              /*simd_width=*/0, use_opt_facts, nullptr, {},
+              StageVariant::kEscapeRegion, escape_fn, false, nullptr,
+              precomputed_proj_opts, {}, false, {},
+              region_plan.escape_root_mask,
+              /*escape_has_selection=*/filter != nullptr,
+              /*escape_assume_nonnull=*/is_single_hot,
+              /*escape_elide_nulls=*/escape_elide_nulls_for_child);
   }
 }
 

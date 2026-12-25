@@ -3517,5 +3517,89 @@ TEST(StageOptTest, StageProgramLoopFusableOpsAndBuildReduce) {
   EXPECT_FALSE(bad_key_order.ValidFor(&filt, projs, /*agg_count=*/2, true));
 }
 
+TEST(StageOptTest, PlanStageRegionsCut3CallEscapeAndCut6L19VerticalSlicing) {
+  using Kind = LambScalar::Kind;
+  using Op = BinaryOperation;
+  using SF = ScalarFunctionId;
+  using VT = ValueType;
+  using Cut = StageProgram::CutReason;
+
+  const LambScalar filter{
+      {{Kind::kInput, 0},
+       {Kind::kImm, 0},
+       {Kind::kBinary, 0, 1, Op::kGreaterThan}},
+      {},
+      {},
+      {},
+      {10},
+  };
+  ASSERT_TRUE(filter.Valid());
+
+  // 4 pure arithmetic roots + 1 opaque REGEXP_CONTAINS root (Q4 shape).
+  LambScalar mixed_proj;
+  mixed_proj.code = {
+      {Kind::kInput, 0, 0, {}, VT::kInt64},
+      {Kind::kInput, 1, 0, {}, VT::kVarChar},
+      {Kind::kFrameSlot, 0, 0, {}, VT::kVarChar},
+      {Kind::kImm, 0, 0, {}, VT::kInt64},
+      {Kind::kBinary, 0, 3, Op::kAdd, VT::kInt64},
+      {Kind::kBinary, 0, 3, Op::kSubtract, VT::kInt64},
+      {Kind::kBinary, 0, 3, Op::kMultiply, VT::kInt64},
+      {Kind::kBinary, 4, 5, Op::kAdd, VT::kInt64},
+      {Kind::kCallBuiltin, 1, 2, {}, VT::kInt64, {}, SF::kRegexpContains, 2},
+  };
+  mixed_proj.outputs = {4, 5, 6, 7, 8};
+  mixed_proj.imm_words = {7};
+  mixed_proj.SyncSlotCounts();
+  ASSERT_TRUE(mixed_proj.Valid());
+
+  const LambScalar* projs[] = {&mixed_proj};
+  const size_t in_cols[] = {0, 1};
+  StageProgram sp = StageProgram::Build(&filter, projs, in_cols);
+  ASSERT_TRUE(sp.Valid());
+  const LambScalar* frames[] = {&filter, &mixed_proj};
+
+  PlanStageRegions(sp, frames);
+
+  ASSERT_TRUE(sp.Valid());
+  ASSERT_EQ(sp.regions.size(), 2U) << sp.ExplainRegions();
+  EXPECT_EQ(sp.regions[0].root_mask, 0b01111ULL);
+  EXPECT_EQ(sp.regions[0].escape_root_mask, 0ULL);
+  EXPECT_EQ(sp.regions[1].entry_cut, Cut::kExternalOrBarrier);
+  EXPECT_EQ(sp.regions[1].root_mask, 0ULL);
+  EXPECT_EQ(sp.regions[1].escape_root_mask, 0b10000ULL);
+
+  // Wide 8-root pure projection triggers Cut 6 L19 vertical slicing
+  // (tile_rows clamped into L1-sized [64, 256]).
+  LambScalar wide_proj;
+  wide_proj.code.push_back({Kind::kInput, 0, 0, {}, VT::kInt64});
+  wide_proj.code.push_back({Kind::kInput, 1, 0, {}, VT::kInt64});
+  for (uint32_t k = 0; k < 8U; ++k) {
+    wide_proj.imm_words.push_back(static_cast<int64_t>(k + 1U));
+    const uint32_t imm_idx = static_cast<uint32_t>(wide_proj.code.size());
+    wide_proj.code.push_back({Kind::kImm, k, 0, {}, VT::kInt64});
+    const uint32_t add_idx = static_cast<uint32_t>(wide_proj.code.size());
+    wide_proj.code.push_back(
+        {Kind::kBinary, k & 1U, imm_idx, Op::kAdd, VT::kInt64});
+    wide_proj.outputs.push_back(add_idx);
+  }
+  wide_proj.SyncSlotCounts();
+  ASSERT_TRUE(wide_proj.Valid());
+
+  const LambScalar* wide_projs[] = {&wide_proj};
+  StageProgram wide_sp = StageProgram::Build(nullptr, wide_projs, in_cols);
+  const LambScalar* wide_frames[] = {&wide_proj};
+
+  PlanStageRegions(wide_sp, wide_frames, {.bytes_per_row = 128U});
+
+  ASSERT_TRUE(wide_sp.Valid());
+  ASSERT_FALSE(wide_sp.regions.empty());
+  EXPECT_GE(wide_sp.regions[0].tile_rows, 64U);
+  EXPECT_LE(wide_sp.regions[0].tile_rows, 256U);
+  EXPECT_EQ(wide_sp.regions[0].tile_rows % 64U, 0U);
+  EXPECT_EQ(wide_sp.regions[0].root_mask, 0xFFULL);
+  EXPECT_EQ(wide_sp.regions[0].escape_root_mask, 0ULL);
+}
+
 }  // namespace
 }  // namespace tinylamb

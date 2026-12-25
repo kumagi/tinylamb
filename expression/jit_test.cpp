@@ -21460,4 +21460,343 @@ TEST(JitTest, B1LikeConstantNullLhsAndLongStringsParity) {
   }
 }
 
+TEST(JitTest, StageRegionsCut3CallEscapeCut6VerticalSliceAndCut2Selectivity) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  using BO = BinaryOperation;
+  using SF = ScalarFunctionId;
+  using VT = ValueType;
+
+  auto append_lit = [](std::vector<int64_t>& frame, size_t slot,
+                       std::string_view s) {
+    frame[slot] = static_cast<int64_t>(frame.size());
+    frame.push_back(static_cast<int64_t>(s.size()));
+    const size_t nwords = (s.size() + 7U) / 8U;
+    for (size_t w = 0; w < nwords; ++w) {
+      int64_t word = 0;
+      const size_t n = std::min<size_t>(8U, s.size() - w * 8U);
+      std::memcpy(&word, s.data() + w * 8U, n);
+      frame.push_back(word);
+    }
+  };
+
+  constexpr size_t kN = 200;
+  constexpr size_t kNullWords = (kN + 63U) / 64U;
+  std::vector<int64_t> col_a(kN), col_b(kN);
+  std::vector<std::string> str_backing(kN);
+  std::vector<StringSlice> col_s(kN);
+  std::vector<uint64_t> null_a(kNullWords, 0), null_s(kNullWords, 0);
+  for (size_t i = 0; i < kN; ++i) {
+    col_a[i] = static_cast<int64_t>((i * 13U) % 50U);
+    col_b[i] = static_cast<int64_t>(i) - 40;
+    str_backing[i] = (i % 3U == 0U)
+                         ? ("alpha_123_long_payload_" + std::to_string(i))
+                         : ((i % 3U == 1U) ? ("p1_" + std::to_string(i % 9U))
+                                           : "zzz_no_match");
+    const std::string& s = str_backing[i];
+    col_s[i] = s.size() <= StringSlice::kInlineLimit
+                   ? StringSlice::MakeInline(s)
+                   : StringSlice::MakePointer(s.data(),
+                                              static_cast<uint32_t>(s.size()));
+    if (i % 19U == 0U) null_a[i >> 6] |= (uint64_t{1} << (i & 63U));
+    if (i % 23U == 0U) null_s[i >> 6] |= (uint64_t{1} << (i & 63U));
+  }
+
+  // 1. Cut 3 (Opaque / CallEscape fission): filter + 4 pure arithmetic roots +
+  //    1 REGEXP_CONTAINS escape root. Must run Region 0 in Tier A SIMD and
+  //    Region 1 in isolated CallEscape helper with exact Tier C0 parity.
+  {
+    LambScalar filter{
+        {{kInput, 0, 0, {}, VT::kInt64},
+         {kImm, 0, 0, {}, VT::kInt64},
+         {kBinary, 0, 1, BO::kGreaterThanEquals, VT::kInt64}},
+        {},
+        {},
+        {},
+        {15},
+    };
+    filter.SyncSlotCounts();
+    LambScalar proj;
+    proj.code = {
+        {kInput, 0, 0, {}, VT::kInt64},
+        {kInput, 1, 0, {}, VT::kInt64},
+        {kInput, 2, 0, {}, VT::kVarChar},
+        {kFrameSlot, 0, 0, {}, VT::kVarChar},
+        {kImm, 0, 0, {}, VT::kInt64},
+        {kBinary, 0, 1, BO::kAdd, VT::kInt64},
+        {kBinary, 0, 4, BO::kMultiply, VT::kInt64},
+        {kBinary, 1, 4, BO::kSubtract, VT::kInt64},
+        {kBinary, 5, 6, BO::kAdd, VT::kInt64},
+        {kCallBuiltin, 2, 3, {}, VT::kInt64, {}, SF::kRegexpContains, 2},
+    };
+    proj.outputs = {5, 6, 7, 8, 9};
+    proj.imm_words = {3};
+    proj.SyncSlotCounts();
+    ASSERT_TRUE(filter.Valid());
+    ASSERT_TRUE(proj.Valid());
+
+    const LambScalar* projs[] = {&proj};
+    const size_t in_cols[] = {0, 1, 2};
+    StageProgram sp = StageProgram::Build(&filter, projs, in_cols);
+    const LambScalar* frames[] = {&filter, &proj};
+    PlanStageRegions(sp, frames);
+    ASSERT_EQ(sp.regions.size(), 2U);
+
+    auto kernel = JitInt64Kernels::CompileStage(proj, &filter, {}, &sp);
+    ASSERT_TRUE(kernel.has_value());
+
+    std::vector<int64_t> pframe(proj.num_frame_slots, 0);
+    append_lit(pframe, 0, "^(alpha_123|p1_[0-4])");
+
+    const auto verify_case = [&](bool with_nulls, bool with_sel) {
+      std::array<LambScalar::Input, 1> fin{
+          LambScalar::Input{col_a.data(), with_nulls ? null_a.data() : nullptr},
+      };
+      std::array<LambScalar::Input, 3> pin{
+          LambScalar::Input{col_a.data(), with_nulls ? null_a.data() : nullptr},
+          LambScalar::Input{col_b.data(), nullptr},
+          LambScalar::Input{col_s.data(), with_nulls ? null_s.data() : nullptr},
+      };
+      std::vector<uint32_t> sel;
+      size_t run_n = kN;
+      if (with_sel) {
+        for (uint32_t r = 1; r < kN; r += 2U) sel.push_back(r);
+        run_n = sel.size();
+      }
+      constexpr size_t kRoots = 5;
+      std::array<std::vector<int64_t>, kRoots> got, ref;
+      std::array<std::vector<uint64_t>, kRoots> gn, rn;
+      std::array<LambScalar::Output, kRoots> og{}, orf{};
+      for (size_t r = 0; r < kRoots; ++r) {
+        got[r].assign(run_n, -77);
+        ref[r].assign(run_n, -77);
+        gn[r].assign((run_n + 63U) / 64U, 0);
+        rn[r].assign((run_n + 63U) / 64U, 0);
+        og[r] = {pin.data(), pframe.data(), got[r].data(), gn[r].data()};
+        orf[r] = {pin.data(), pframe.data(), ref[r].data(), rn[r].data()};
+      }
+      std::vector<uint32_t> out_rows_j(run_n, 0), out_rows_c0(run_n, 0);
+      LambStageArena arena_j, arena_c0;
+      const uint32_t* sel_ptr = with_sel ? sel.data() : nullptr;
+      const size_t nj = kernel->RunStage(og, sel_ptr, run_n, fin.data(),
+                                         nullptr, out_rows_j.data(), &arena_j);
+      const size_t nc0 =
+          RunStageTierC0(projs, &filter, orf, sel_ptr, 0, run_n, fin.data(),
+                         nullptr, out_rows_c0.data(), &arena_c0);
+      ASSERT_NE(nj, SIZE_MAX);
+      ASSERT_EQ(nj, nc0);
+      out_rows_j.resize(nj);
+      out_rows_c0.resize(nc0);
+      EXPECT_EQ(out_rows_j, out_rows_c0);
+      for (size_t r = 0; r < kRoots; ++r) {
+        for (size_t i = 0; i < nj; ++i) {
+          const bool jn = ((gn[r][i >> 6] >> (i & 63U)) & 1ULL) != 0ULL;
+          const bool c0n = ((rn[r][i >> 6] >> (i & 63U)) & 1ULL) != 0ULL;
+          ASSERT_EQ(jn, c0n) << "root=" << r << " row=" << i;
+          if (!jn) {
+            EXPECT_EQ(got[r][i], ref[r][i]) << "root=" << r << " row=" << i;
+          }
+        }
+      }
+    };
+    verify_case(false, false);
+    verify_case(true, false);
+    verify_case(true, true);
+
+    // Region 0 overflow must abort before Region 1 (ErrorBarrier semantics).
+    std::vector<int64_t> ovf_a = col_a;
+    ovf_a[30] = std::numeric_limits<int64_t>::max();
+    std::array<LambScalar::Input, 1> fin_ovf{
+        LambScalar::Input{ovf_a.data(), nullptr}};
+    std::array<LambScalar::Input, 3> pin_ovf{
+        LambScalar::Input{ovf_a.data(), nullptr},
+        LambScalar::Input{col_b.data(), nullptr},
+        LambScalar::Input{col_s.data(), nullptr},
+    };
+    std::array<std::vector<int64_t>, 5> ovf_out;
+    std::array<std::vector<uint64_t>, 5> ovf_n;
+    std::array<LambScalar::Output, 5> ovf_o{};
+    for (size_t r = 0; r < 5; ++r) {
+      ovf_out[r].assign(kN, 0);
+      ovf_n[r].assign(kNullWords, 0);
+      ovf_o[r] = {pin_ovf.data(), pframe.data(), ovf_out[r].data(),
+                  ovf_n[r].data()};
+    }
+    std::vector<uint32_t> ovf_rows(kN, 0);
+    LambStageArena ovf_arena;
+    EXPECT_EQ(kernel->RunStage(ovf_o, nullptr, kN, fin_ovf.data(), nullptr,
+                               ovf_rows.data(), &ovf_arena),
+              SIZE_MAX);
+
+    // Region 1 invalid regex must return SIZE_MAX.
+    std::vector<int64_t> bad_frame(proj.num_frame_slots, 0);
+    append_lit(bad_frame, 0, "[unclosed_regex");
+    for (size_t r = 0; r < 5; ++r) {
+      ovf_o[r] = {pin_ovf.data(), bad_frame.data(), ovf_out[r].data(),
+                  ovf_n[r].data()};
+    }
+    ovf_a[30] = 20;
+    EXPECT_EQ(kernel->RunStage(ovf_o, nullptr, kN, fin_ovf.data(), nullptr,
+                               ovf_rows.data(), &ovf_arena),
+              SIZE_MAX);
+  }
+
+  // 2. Cut 3 unfiltered projection mixing pure i64 roots + arena UPPER(s).
+  {
+    LambScalar proj;
+    proj.code = {
+        {kInput, 0, 0, {}, VT::kInt64},
+        {kInput, 1, 0, {}, VT::kVarChar},
+        {kImm, 0, 0, {}, VT::kInt64},
+        {kBinary, 0, 2, BO::kAdd, VT::kInt64},
+        {kBinary, 0, 2, BO::kMultiply, VT::kInt64},
+        {kCallBuiltin, 1, 0, {}, VT::kVarChar, {}, SF::kUpper, 1},
+    };
+    proj.outputs = {3, 4, 5};
+    proj.imm_words = {5};
+    proj.SyncSlotCounts();
+    ASSERT_TRUE(proj.Valid());
+    const LambScalar* projs[] = {&proj};
+    auto kernel = JitInt64Kernels::CompileStage(proj, nullptr);
+    ASSERT_TRUE(kernel.has_value());
+
+    std::array<LambScalar::Input, 2> pin{
+        LambScalar::Input{col_a.data(), null_a.data()},
+        LambScalar::Input{col_s.data(), null_s.data()},
+    };
+    std::vector<int64_t> g0(kN), g1(kN), gs(kN), r0(kN), r1(kN), rs(kN);
+    std::vector<uint64_t> gn0(kNullWords, 0), gn1(kNullWords, 0),
+        gns(kNullWords, 0);
+    std::vector<uint64_t> rn0(kNullWords, 0), rn1(kNullWords, 0),
+        rns(kNullWords, 0);
+    const std::array<LambScalar::Output, 3> og{
+        LambScalar::Output{pin.data(), nullptr, g0.data(), gn0.data()},
+        LambScalar::Output{pin.data(), nullptr, g1.data(), gn1.data()},
+        LambScalar::Output{pin.data(), nullptr, gs.data(), gns.data()},
+    };
+    const std::array<LambScalar::Output, 3> orf{
+        LambScalar::Output{pin.data(), nullptr, r0.data(), rn0.data()},
+        LambScalar::Output{pin.data(), nullptr, r1.data(), rn1.data()},
+        LambScalar::Output{pin.data(), nullptr, rs.data(), rns.data()},
+    };
+    LambStageArena aj, ac;
+    ASSERT_EQ(kernel->RunStage(og, nullptr, kN, nullptr, nullptr, nullptr, &aj),
+              kN);
+    ASSERT_EQ(RunStageTierC0(projs, nullptr, orf, nullptr, 0, kN, nullptr,
+                             nullptr, nullptr, &ac),
+              kN);
+    EXPECT_EQ(gn0, rn0);
+    EXPECT_EQ(gn1, rn1);
+    EXPECT_EQ(gns, rns);
+    for (size_t i = 0; i < kN; ++i) {
+      if (((gn0[i >> 6] >> (i & 63U)) & 1ULL) == 0ULL) {
+        EXPECT_EQ(g0[i], r0[i]);
+        EXPECT_EQ(g1[i], r1[i]);
+      }
+      if (((gns[i >> 6] >> (i & 63U)) & 1ULL) == 0ULL) {
+        const auto* sg =
+            reinterpret_cast<const StringSlice*>(static_cast<uintptr_t>(gs[i]));
+        const auto* sr =
+            reinterpret_cast<const StringSlice*>(static_cast<uintptr_t>(rs[i]));
+        ASSERT_NE(sg, nullptr);
+        ASSERT_NE(sr, nullptr);
+        EXPECT_EQ(sg->View(), sr->View()) << "row=" << i;
+      }
+    }
+  }
+
+  // 3. Cut 6 (L19 vertical slicing over L1 tiles) + Cut 2 (kSelectivityDrop
+  //    tiled compaction & SIMD gather) parity against Tier C0.
+  {
+    constexpr size_t kWideN = 300;
+    constexpr size_t kWideNW = (kWideN + 63U) / 64U;
+    std::vector<int64_t> wa(kWideN), wb(kWideN);
+    std::vector<uint64_t> wna(kWideNW, 0);
+    for (size_t i = 0; i < kWideN; ++i) {
+      wa[i] = static_cast<int64_t>((i * 17U) % 100U);
+      wb[i] = static_cast<int64_t>(i % 31U) - 10;
+      if (i % 13U == 0U) wna[i >> 6] |= (uint64_t{1} << (i & 63U));
+    }
+    LambScalar filter{
+        {{kInput, 0, 0, {}, VT::kInt64},
+         {kImm, 0, 0, {}, VT::kInt64},
+         {kBinary, 0, 1, BO::kLessThan, VT::kInt64}},
+        {},
+        {},
+        {},
+        {15},
+    };
+    filter.SyncSlotCounts();
+    LambScalar wide;
+    wide.code.push_back({kInput, 0, 0, {}, VT::kInt64});
+    wide.code.push_back({kInput, 1, 0, {}, VT::kInt64});
+    for (uint32_t k = 0; k < 8U; ++k) {
+      wide.imm_words.push_back(static_cast<int64_t>(k + 2U));
+      const uint32_t c_idx = static_cast<uint32_t>(wide.code.size());
+      wide.code.push_back({kImm, k, 0, {}, VT::kInt64});
+      const uint32_t o_idx = static_cast<uint32_t>(wide.code.size());
+      wide.code.push_back({kBinary, k & 1U, c_idx,
+                           (k % 2U == 0U) ? BO::kAdd : BO::kMultiply,
+                           VT::kInt64});
+      wide.outputs.push_back(o_idx);
+    }
+    wide.SyncSlotCounts();
+    ASSERT_TRUE(wide.Valid());
+
+    const LambScalar* wprojs[] = {&wide};
+    const size_t wcols[] = {0, 1};
+    StageProgram sp = StageProgram::Build(&filter, wprojs, wcols);
+    const LambScalar* wframes[] = {&filter, &wide};
+    StageOpPlanHint hints[4]{};
+    hints[2].heavy_compute = true;
+    PlanStageRegions(sp, wframes,
+                     {.bytes_per_row = 128U,
+                      .filter_selectivity = Estimate<double>(0.10),
+                      .op_hints = hints});
+    ASSERT_GE(sp.regions.size(), 2U);
+
+    auto kernel = JitInt64Kernels::CompileStage(wide, &filter, {}, &sp);
+    ASSERT_TRUE(kernel.has_value());
+
+    std::array<LambScalar::Input, 1> fin{
+        LambScalar::Input{wa.data(), wna.data()}};
+    std::array<LambScalar::Input, 2> pin{
+        LambScalar::Input{wa.data(), wna.data()},
+        LambScalar::Input{wb.data(), nullptr},
+    };
+    std::array<std::vector<int64_t>, 8> got, ref;
+    std::array<std::vector<uint64_t>, 8> gn, rn;
+    std::array<LambScalar::Output, 8> og{}, orf{};
+    for (size_t r = 0; r < 8; ++r) {
+      got[r].assign(kWideN, -1);
+      ref[r].assign(kWideN, -1);
+      gn[r].assign(kWideNW, 0);
+      rn[r].assign(kWideNW, 0);
+      og[r] = {pin.data(), nullptr, got[r].data(), gn[r].data()};
+      orf[r] = {pin.data(), nullptr, ref[r].data(), rn[r].data()};
+    }
+    std::vector<uint32_t> out_j(kWideN), out_c0(kWideN);
+    const size_t nj = kernel->RunStage(og, nullptr, kWideN, fin.data(), nullptr,
+                                       out_j.data());
+    const size_t nc0 =
+        RunStageTierC0(wprojs, &filter, orf, nullptr, 0, kWideN, fin.data(),
+                       nullptr, out_c0.data(), nullptr);
+    ASSERT_NE(nj, SIZE_MAX);
+    ASSERT_EQ(nj, nc0);
+    out_j.resize(nj);
+    out_c0.resize(nc0);
+    EXPECT_EQ(out_j, out_c0);
+    for (size_t r = 0; r < 8; ++r) {
+      for (size_t i = 0; i < nj; ++i) {
+        const bool jn = ((gn[r][i >> 6] >> (i & 63U)) & 1ULL) != 0ULL;
+        const bool c0n = ((rn[r][i >> 6] >> (i & 63U)) & 1ULL) != 0ULL;
+        ASSERT_EQ(jn, c0n) << "root=" << r << " row=" << i;
+        if (!jn) {
+          EXPECT_EQ(got[r][i], ref[r][i]) << "root=" << r << " row=" << i;
+        }
+      }
+    }
+  }
+}
+
 }  // namespace tinylamb

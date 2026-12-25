@@ -3816,6 +3816,123 @@ struct FrameCost {
   bool may_error{false};
 };
 
+// Cut 3 (Opaque / Call Escape Fission): classifies each output root of a
+// projection `LambScalar` (up to 64 roots) as pure SIMD-eligible vs opaque
+// call-escape (`REGEXP_CONTAINS`, non-SIMD builtins, arena/fatal ops, or
+// escaping slice/numeric outputs) so a single opaque root never drags
+// surrounding pure columns or filters into scalar Tier B.
+[[nodiscard]] std::pair<uint64_t, uint64_t> ClassifyProjectCallEscapeRoots(
+    const LambScalar& proj) {
+  const size_t nr = proj.outputs.empty() ? 1U : proj.outputs.size();
+  const size_t n = proj.code.size();
+  if (n == 0 || nr == 0 || nr > 64U) return {0ULL, 0ULL};
+  using SF = ScalarFunctionId;
+  using VT = ValueType;
+  auto is_simd_builtin = [&](size_t idx) noexcept -> bool {
+    const Inst& inst = proj.code[idx];
+    const SF b = inst.builtin;
+    if (inst.arity == 1U && inst.lhs < n) {
+      const VT st = proj.code[inst.lhs].type;
+      if (!LambScalar::SliceInput(inst.type) && LambScalar::ByteLength(b, st)) {
+        return true;
+      }
+      if (LambScalar::SliceInput(inst.type) &&
+          (b == SF::kLower || b == SF::kUpper)) {
+        return true;
+      }
+      if ((b == SF::kRound || b == SF::kFloor || b == SF::kCeil ||
+           b == SF::kCeiling || b == SF::kTrunc || b == SF::kTruncate ||
+           b == SF::kSqrt || b == SF::kBitCount || b == SF::kAbs ||
+           b == SF::kSign || b == SF::kIsInf || b == SF::kIsNan ||
+           b == SF::kSafeNegate || b == SF::kUnixDate ||
+           b == SF::kDateFromUnixDate || b == SF::kExtractYear ||
+           b == SF::kExtractMonth || b == SF::kExtractDay ||
+           b == SF::kExtractDayofweek || b == SF::kExtractDayofyear ||
+           b == SF::kExtractQuarter || b == SF::kExtractHour ||
+           b == SF::kExtractMinute || b == SF::kExtractSecond ||
+           b == SF::kExtractMillisecond || b == SF::kExtractMicrosecond)) {
+        return true;
+      }
+    }
+    if ((b == SF::kGreatest || b == SF::kLeast) && inst.arity >= 1U) {
+      return true;
+    }
+    return b == SF::kIeeeDivide || b == SF::kDiv || b == SF::kMod ||
+           b == SF::kSafeAdd || b == SF::kSafeSubtract ||
+           b == SF::kSafeMultiply || b == SF::kSafeDivide ||
+           b == SF::kInternalBitAnd || b == SF::kInternalBitOr ||
+           b == SF::kInternalBitXor || b == SF::kInternalShiftLeft ||
+           b == SF::kInternalShiftRight;
+  };
+  auto ok_fixed = [](VT t) noexcept {
+    return t == VT::kInt64 || t == VT::kDate || t == VT::kTime ||
+           t == VT::kDouble;
+  };
+  const auto meta = proj.Analyze();
+  uint64_t pure_mask = 0ULL;
+  uint64_t escape_mask = 0ULL;
+  std::vector<uint8_t> seen(n, 0U);
+  std::vector<uint32_t> stack;
+  for (size_t ri = 0; ri < nr; ++ri) {
+    const uint32_t rid =
+        proj.outputs.empty() ? static_cast<uint32_t>(n - 1U) : proj.outputs[ri];
+    if (rid >= n) {
+      escape_mask |= (uint64_t{1} << ri);
+      continue;
+    }
+    bool is_escape = !ok_fixed(proj.code[rid].type);
+    if (!is_escape) {
+      std::fill(seen.begin(), seen.end(), 0U);
+      stack.clear();
+      stack.push_back(rid);
+      while (!stack.empty() && !is_escape) {
+        const uint32_t cur = stack.back();
+        stack.pop_back();
+        if (seen[cur] != 0U) continue;
+        seen[cur] = 1U;
+        const Inst& inst = proj.code[cur];
+        if (inst.kind == Kind::kCallBuiltin && !is_simd_builtin(cur)) {
+          is_escape = true;
+          break;
+        }
+        if (meta[cur].HasFatal() &&
+            !(inst.kind == Kind::kCallBuiltin &&
+              (inst.builtin == SF::kLower || inst.builtin == SF::kUpper)) &&
+            inst.type != VT::kNumeric) {
+          is_escape = true;
+          break;
+        }
+        proj.ForEachOperand(cur, [&](uint32_t child, LambScalar::Mask) {
+          if (child < n && seen[child] == 0U) stack.push_back(child);
+        });
+        if (const uint32_t m = proj.MaskOf(cur); m != LambScalar::kRootMask) {
+          const uint32_t mid = m - 1U;
+          if (mid < n && seen[mid] == 0U) stack.push_back(mid);
+        }
+      }
+    }
+    if (is_escape) {
+      escape_mask |= (uint64_t{1} << ri);
+    } else {
+      pure_mask |= (uint64_t{1} << ri);
+    }
+  }
+  return {pure_mask, escape_mask};
+}
+
+// Cut 6 (`L19` register-pressure vertical slicing): target L1/2 (16 KiB)
+// clamped to a 64-row multiple in `[64, 256]` so vertically sliced wide
+// projections reuse input columns hot in L1 without `llvm.licm.disable`.
+[[nodiscard]] uint32_t ComputeL1VerticalTileRows(
+    size_t bytes_per_row) noexcept {
+  constexpr size_t kL1HalfBytes = size_t{16} << 10;
+  const size_t bpr = std::max<size_t>(bytes_per_row, 16U);
+  const size_t max_rows = kL1HalfBytes / bpr;
+  if (max_rows >= 256U) return 256U;
+  if (max_rows >= 128U) return 128U;
+  return 64U;
+}
+
 [[nodiscard]] FrameCost EstimateFrameCost(const LambScalar* frame,
                                           const StageInputGuards& guards,
                                           ErrorRegime regime,
@@ -3912,6 +4029,8 @@ void PlanStageRegions(StageProgram& stage,
   };
 
   std::vector<FrameCost> costs(n);
+  std::vector<uint64_t> proj_pure_masks(n, 0ULL);
+  std::vector<uint64_t> proj_escape_masks(n, 0ULL);
   for (size_t i = 0; i < n; ++i) {
     const StageProgram::Op& op = stage.ops[i];
     if (StageProgram::FamilyOf(op.kind) == StageProgram::OpFamily::kCall) {
@@ -3935,6 +4054,18 @@ void PlanStageRegions(StageProgram& stage,
               : nullptr;
       costs[i] =
           EstimateFrameCost(frame, options.guards, op.regime, precomputed);
+      if (op.kind == StageProgram::OpKind::kProject && frame != nullptr) {
+        const auto [pm, em] = ClassifyProjectCallEscapeRoots(*frame);
+        proj_pure_masks[i] = pm;
+        proj_escape_masks[i] = em;
+        // Cut 3: a mixed pure + opaque multi-root projection keeps its pure
+        // SIMD roots fusible with an upstream filter and isolates the opaque
+        // roots into a trailing CallEscape region instead of forcing the whole
+        // projection to scalar.
+        if (pm != 0ULL && em != 0ULL) {
+          costs[i].external = false;
+        }
+      }
     }
     const StageOpPlanHint h = hint_at(i);
     costs[i].gprs += h.extra_live_gprs;
@@ -3953,7 +4084,11 @@ void PlanStageRegions(StageProgram& stage,
   bool reg_uses_k5b = false;
   bool reg_seen_filter_or_project = false;
   bool reg_in_external_project = false;
+  bool reg_has_wide_multiroot = false;
   bool prev_was_filter = false;
+  uint64_t reg_root_mask = 0ULL;
+  uint64_t reg_escape_root_mask = 0ULL;
+  uint64_t pending_split_escape_mask = 0ULL;
   size_t reg_state_bytes = 0;
   size_t prev_filter_cols = 0;
   uint32_t reg_gprs = 0;
@@ -3969,14 +4104,25 @@ void PlanStageRegions(StageProgram& stage,
     t_opts.grant_bytes = options.grant_bytes;
     t_opts.has_k5b_window = reg_uses_k5b;
     t_opts.allow_wide_tiles = options.allow_wide_tiles;
+    uint32_t tile_rows = ComputeCacheAwareTileRows(t_opts);
+    // Cut 6 (L19): clamp wide multi-root projection regions that exceed live
+    // register pressure to L1-tile-sized [64..256]-row vertical slices.
+    if (reg_has_wide_multiroot &&
+        (reg_gprs > options.max_live_gprs || reg_vecs > options.max_live_vecs ||
+         std::popcount(reg_root_mask) >= 5)) {
+      tile_rows =
+          std::min(tile_rows, ComputeL1VerticalTileRows(options.bytes_per_row));
+    }
     regions.push_back(StageProgram::KernelRegion{
         .op_begin = reg_begin,
         .op_end = end,
         .domain_in = stage.ops[reg_begin].domain_in,
         .domain_out = stage.ops[end - 1].domain_out,
-        .tile_rows = ComputeCacheAwareTileRows(t_opts),
+        .tile_rows = tile_rows,
         .entry_cut = reg_entry,
         .uses_k5b_window = reg_uses_k5b,
+        .root_mask = reg_root_mask,
+        .escape_root_mask = reg_escape_root_mask,
     });
   };
 
@@ -4024,15 +4170,23 @@ void PlanStageRegions(StageProgram& stage,
           if (downstream_heavy || extra_cols >= 2) cut = kSelectivityDrop;
         }
       }
-      // Cut 3: 1:N expansion / non-scalar domain transition.
+      // Cut 3a: 1:N expansion / non-scalar domain transition.
       if (cut == kNone && (h.expands_rows || !CanFuseScalarDomain(out_kind))) {
         cut = kExpand;
+      }
+      // Cut 3b (Opaque / Call Escape Fission): split trailing kCallTile /
+      // kCallRow ops of a mixed pure+opaque multi-root projection into a
+      // dedicated CallEscape region so pure SIMD roots stay in Region 0.
+      if (cut == kNone && pending_split_escape_mask != 0ULL &&
+          (op.kind == StageProgram::OpKind::kCallTile ||
+           op.kind == StageProgram::OpKind::kCallRow)) {
+        cut = kExternalOrBarrier;
       }
       // Cut 4: external/arena call or irreversible sink after a may-error op,
       // or a non-sinkable barrier crossing into a projection. Keep each frame's
       // kCallTile ops grouped with their owning op: `[kCallTile..., kFilter]`
       // before any filter/project, and `[kProject, kCallTile...]` after an
-      // external projection.
+      // all-external projection.
       const bool same_filter_call_tile =
           !reg_seen_filter_or_project &&
           (op.kind == StageProgram::OpKind::kCallTile ||
@@ -4041,7 +4195,11 @@ void PlanStageRegions(StageProgram& stage,
           op.kind == StageProgram::OpKind::kCallTile && reg_in_external_project;
       const bool same_frame_call_tile =
           same_filter_call_tile || same_project_call_tile;
+      const bool mixed_project = op.kind == StageProgram::OpKind::kProject &&
+                                 proj_pure_masks[i] != 0ULL &&
+                                 proj_escape_masks[i] != 0ULL;
       if (cut == kNone && reg_may_error && !same_frame_call_tile &&
+          !mixed_project &&
           (c.external ||
            (!can_sink_stage && op.kind == StageProgram::OpKind::kProject))) {
         cut = kExternalOrBarrier;
@@ -4067,12 +4225,22 @@ void PlanStageRegions(StageProgram& stage,
         reg_uses_k5b = false;
         reg_seen_filter_or_project = false;
         reg_in_external_project = false;
+        reg_has_wide_multiroot = false;
         prev_was_filter = false;
+        reg_root_mask = 0ULL;
+        reg_escape_root_mask = 0ULL;
         reg_state_bytes = 0;
         prev_filter_cols = 0;
         reg_gprs = 0;
         reg_vecs = 0;
         reg_icache = 0;
+        if (pending_split_escape_mask != 0ULL &&
+            (op.kind == StageProgram::OpKind::kCallTile ||
+             op.kind == StageProgram::OpKind::kCallRow)) {
+          reg_escape_root_mask = pending_split_escape_mask;
+          pending_split_escape_mask = 0ULL;
+          reg_in_external_project = true;
+        }
       }
     }
 
@@ -4091,7 +4259,31 @@ void PlanStageRegions(StageProgram& stage,
         reg_in_external_project = false;
       } else if (op.kind == StageProgram::OpKind::kProject) {
         reg_seen_filter_or_project = true;
-        reg_in_external_project = c.external;
+        const uint64_t pm = proj_pure_masks[i];
+        const uint64_t em = proj_escape_masks[i];
+        if (pm != 0ULL && em != 0ULL) {
+          reg_root_mask = pm;
+          // Check whether a trailing kCallTile/kCallRow op follows before
+          // kErrorBarrier so it can open an isolated CallEscape region.
+          const bool has_trailing_call =
+              (i + 1U < n) &&
+              (stage.ops[i + 1U].kind == StageProgram::OpKind::kCallTile ||
+               stage.ops[i + 1U].kind == StageProgram::OpKind::kCallRow);
+          if (has_trailing_call) {
+            pending_split_escape_mask = em;
+          } else {
+            reg_escape_root_mask = em;
+          }
+          reg_in_external_project = false;
+          if (std::popcount(pm) >= 2) reg_has_wide_multiroot = true;
+        } else if (em != 0ULL) {
+          reg_escape_root_mask = em;
+          reg_in_external_project = c.external;
+        } else {
+          if (pm != 0ULL) reg_root_mask = pm;
+          reg_in_external_project = c.external;
+          if (op.aux >= 2U) reg_has_wide_multiroot = true;
+        }
       }
     }
   }

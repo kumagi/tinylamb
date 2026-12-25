@@ -163,6 +163,9 @@ struct StageProgram {
 
   // Contiguous [op_begin, op_end) slice of `ops` emitted as one fused loop by
   // L3 1-shot ROF splitting, sized by L5a `ComputeCacheAwareTileRows`.
+  // `root_mask` / `escape_root_mask` partition multi-root `kProject` outputs
+  // (up to 64 roots) across pure SIMD vs Cut-3 CallEscape regions; `0` means
+  // unpartitioned (all roots of ops in `[op_begin, op_end)`).
   struct KernelRegion {
     uint32_t op_begin{};
     uint32_t op_end{};
@@ -171,6 +174,8 @@ struct StageProgram {
     uint32_t tile_rows{};
     CutReason entry_cut{CutReason::kNone};
     bool uses_k5b_window{false};
+    uint64_t root_mask{0};
+    uint64_t escape_root_mask{0};
     bool operator==(const KernelRegion&) const = default;
   };
 
