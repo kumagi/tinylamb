@@ -3432,6 +3432,12 @@ class CascadesRuleParityTest : public ::testing::Test {
     return text;
   }
 
+  bool RuleApplied(const std::string& rule, const std::string& sql) {
+    const std::string plan = Explain(sql);
+    const size_t at = plan.find("Applied rules: ");
+    return at != std::string::npos && plan.find(rule, at) < plan.find('\n', at);
+  }
+
   // Runs `sql` with `rule` enabled and disabled and expects the same bag of
   // rows; returns whether the enabled plan reports `rule` as applied.
   bool ExpectParity(const std::string& rule, const std::string& sql) {
@@ -3441,9 +3447,7 @@ class CascadesRuleParityTest : public ::testing::Test {
     const std::vector<Row> without = Run(off_.get(), &ctx, sql);
     EXPECT_SUCCESS(ctx.PreCommit());
     EXPECT_EQ(SortedRowStrings(with), SortedRowStrings(without)) << sql;
-    const std::string plan = Explain(sql);
-    const size_t at = plan.find("Applied rules: ");
-    return at != std::string::npos && plan.find(rule, at) < plan.find('\n', at);
+    return RuleApplied(rule, sql);
   }
 
   std::unique_ptr<Database> database_;
@@ -3503,6 +3507,15 @@ TEST_F(CascadesRuleParityTest, EagerDistinctAggBelowJoinKeepsResults) {
        }) {
     EXPECT_FALSE(ExpectParity(rule, sql)) << sql;
   }
+  // Volatile aggregate arguments change row-count / draw semantics if the leaf
+  // is deduplicated before evaluation.
+  EXPECT_FALSE(
+      RuleApplied(rule,
+                  "SELECT dm.cat, COUNT(DISTINCT fx.v + CAST(RAND() AS INT64)) "
+                  "FROM fx JOIN dm ON fx.k = dm.k GROUP BY dm.cat"));
+  EXPECT_FALSE(RuleApplied(rule,
+                           "SELECT dm.cat, MIN(fx.v + RAND()) "
+                           "FROM fx JOIN dm ON fx.k = dm.k GROUP BY dm.cat"));
 }
 
 TEST_F(CascadesRuleParityTest, SplitMultiDistinctAggregateKeepsResults) {
@@ -3533,6 +3546,15 @@ TEST_F(CascadesRuleParityTest, SplitMultiDistinctAggregateKeepsResults) {
        }) {
     EXPECT_FALSE(ExpectParity(rule, sql)) << sql;
   }
+  // Volatile inputs (TABLESAMPLE / RAND) or volatile aggregate arguments must
+  // not be duplicated across UNION ALL branches.
+  EXPECT_FALSE(RuleApplied(
+      rule,
+      "SELECT k1, COUNT(DISTINCT k2), "
+      "COUNT(DISTINCT v + CAST(RAND() AS INT64)) FROM p GROUP BY k1"));
+  EXPECT_FALSE(RuleApplied(rule,
+                           "SELECT k1, COUNT(DISTINCT k2), COUNT(DISTINCT v) "
+                           "FROM p WHERE RAND() >= 0.5 GROUP BY k1"));
 }
 
 TEST_F(CascadesRuleParityTest, LazyAggregationOverUniqueJoinKeepsResults) {
@@ -3560,6 +3582,32 @@ TEST_F(CascadesRuleParityTest, LazyAggregationOverUniqueJoinKeepsResults) {
        }) {
     EXPECT_FALSE(ExpectParity(rule, sql)) << sql;
   }
+  // Dimension columns whose GROUP BY key canonicalization alters observable
+  // values (DOUBLE -0.0 -> +0.0, und:ci 'Alice' -> 'alice') and volatile
+  // projections above the aggregate must not be pulled through GROUP BY.
+  {
+    TransactionContext ctx = database_->BeginContext();
+    Run(on_.get(), &ctx,
+        "CREATE TABLE dm_dbl (k INT64 PRIMARY KEY, x FLOAT64)");
+    Run(on_.get(), &ctx, "INSERT INTO dm_dbl VALUES (1, -0.0), (2, 1.5)");
+    Run(on_.get(), &ctx,
+        "CREATE TABLE dm_ci (k INT64 PRIMARY KEY, "
+        "label STRING(MAX) COLLATE 'und:ci')");
+    Run(on_.get(), &ctx, "INSERT INTO dm_ci VALUES (1, 'Alice'), (2, 'Bob')");
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  EXPECT_FALSE(ExpectParity(
+      rule,
+      "SELECT IEEE_DIVIDE(1.0, d.x), x.s FROM (SELECT k, SUM(v) AS s FROM fx "
+      "GROUP BY k) x JOIN dm_dbl d ON x.k = d.k"));
+  EXPECT_FALSE(
+      ExpectParity(rule,
+                   "SELECT d.label, x.s FROM (SELECT k, SUM(v) AS s FROM fx "
+                   "GROUP BY k) x JOIN dm_ci d ON x.k = d.k"));
+  EXPECT_FALSE(RuleApplied(
+      rule,
+      "SELECT dm.cat, x.s, x.r FROM (SELECT k, SUM(v) AS s, RAND() AS r "
+      "FROM fx GROUP BY k) x JOIN dm ON x.k = dm.k"));
 }
 
 }  // namespace tinylamb

@@ -1611,6 +1611,15 @@ void EagerDistinctBelowJoin(const Bindings& bd, Memo& m, GId g,
 // into one representative that `1/x` or a cast can tell apart) and no
 // case-insensitive collation ('a' / 'A' fold, but a binary predicate or
 // MIN / MAX above can tell them apart).
+bool IsPureAggExpr(const Expr& e) {
+  if (!e) {
+    return false;
+  }
+  const EffectSummary eff = SummarizeEffects(e);
+  return eff.volatility == Volatility::kImmutable && !eff.has_query &&
+         !eff.has_window && !eff.has_lambda;
+}
+
 bool DistinctFoldSafeColumn(const Memo& m, const Col& c) {
   const auto t = ResolveMemoColumnType(m, c);
   return t.has_value() && *t != VT::kDouble && *t != VT::kNull &&
@@ -1641,7 +1650,7 @@ void EagerDistinctAggBelowJoin(const Bindings& bd, Memo& m, GId g,
   AggVec aggs;
   std::vector<Col> agg_cols;
   auto visit = [&](const Expr& e) {
-    if (!e) {
+    if (!IsPureAggExpr(e)) {
       ok = false;
       return;
     }
@@ -1769,7 +1778,8 @@ bool UnionMaxLosslessAggregate(const Memo& m, const AggregateExpression& a) {
 void SplitMultiDistinctAgg(const Bindings& bd, Memo& m, GId g, const LE& expr) {
   const GId in_id = bd.at("input");
   if (in_id == g || HasPred(expr) || !expr.partition_by.empty() ||
-      expr.target_list.empty() || Tagged(m, g, "split_distinct_part:")) {
+      expr.target_list.empty() || Tagged(m, g, "split_distinct_part:") ||
+      GroupSubtreeHasVolatileOrSample(m, in_id)) {
     return;
   }
   const auto keys = RematchableGroupKeys(m, expr);
@@ -1787,8 +1797,9 @@ void SplitMultiDistinctAgg(const Bindings& bd, Memo& m, GId g, const LE& expr) {
     names.insert(AsciiToLower(k.name));
   }
   for (const NE& t : expr.target_list) {
-    if (!t.expression || t.expression->Type() != Tag::kAggregateExp ||
-        t.name.empty() || !names.insert(AsciiToLower(t.name)).second) {
+    if (!IsPureAggExpr(t.expression) ||
+        t.expression->Type() != Tag::kAggregateExp || t.name.empty() ||
+        !names.insert(AsciiToLower(t.name)).second) {
       return;
     }
     const auto& a = t.expression->AsAggregateExpression();
@@ -1980,8 +1991,11 @@ void LazyAggOverUniqueJoin(const Bindings& /*bd*/, Memo& m, GId g,
     const auto side = ResolveAggSide(m, xid);
     if (!side || HasPred(side->agg) || !side->agg.partition_by.empty() ||
         side->agg.grouping_sets.empty() ||
+        rg::any_of(side->exprs,
+                   [](const Expr& e) { return !IsPureAggExpr(e); }) ||
         rg::any_of(side->agg.target_list, [](const NE& t) {
-          return !t.expression || TreeContainsWindowCall(t.expression) ||
+          return !IsPureAggExpr(t.expression) ||
+                 TreeContainsWindowCall(t.expression) ||
                  (t.expression->Type() == Tag::kAggregateExp &&
                   t.expression->AsAggregateExpression().NeedsGroupContext());
         })) {
@@ -2070,9 +2084,10 @@ void LazyAggOverUniqueJoin(const Bindings& /*bd*/, Memo& m, GId g,
     m.EnsureLogicalProperties(did);
     const auto dcols = ResolvePinnedOutputColumns(m, did);
     if (!m.Get(did).logical_properties.IsUniqueOn(dkey_names) || !dcols ||
-        rg::any_of(*dcols, [](const Column& c) {
-          return OneOf(c.Type(), VT::kNull, VT::kArray, VT::kStruct) ||
-                 c.Name().schema.empty();
+        rg::any_of(*dcols, [&](const Column& c) {
+          return c.Name().schema.empty() ||
+                 c.GetCollation() != static_cast<uint8_t>(Collation::kNone) ||
+                 !DistinctFoldSafeColumn(m, c.Name());
         })) {
       continue;
     }
