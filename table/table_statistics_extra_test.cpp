@@ -1588,6 +1588,73 @@ TEST(StatsV9AutoFdTest, WideTableHighNdvGuardAndJsonSkip) {
   EXPECT_TRUE(saw_35_38) << "FD beyond column 32 must be detected";
 }
 
+TEST(StatsV9AutoFdTest, TwoColumnLhsFdDetectionSelectivityDistinctAndPersist) {
+  const Schema sc("fd2", {Column("pk", ValueType::kInt64,
+                                 Constraint(Constraint::kPrimaryKey)),
+                          Column("region", ValueType::kInt64),
+                          Column("product", ValueType::kInt64),
+                          Column("tax_tier", ValueType::kInt64),
+                          Column("derived_from_region", ValueType::kInt64),
+                          Column("noise", ValueType::kInt64)});
+  StreamingStatsCollector c(sc);
+  std::mt19937_64 rng(20261224);
+  for (int64_t i = 0; i < 1600; ++i) {
+    const int64_t region = i % 8;
+    const int64_t product = (i / 8) % 10;
+    // tax_tier is uniquely determined by (region, product), NOT by either
+    // column alone.
+    const int64_t tax_tier = ((region * 3) + (product * 7)) % 13;
+    const int64_t derived = region * 100;
+    const int64_t noise = static_cast<int64_t>(rng() % 13);
+    c.AddRow(Row({Value(i), Value(region), Value(product), Value(tax_tier),
+                  Value(derived), Value(noise)}));
+  }
+
+  const std::string encoded = c.FinishEncoded();
+  ASSIGN_OR_ASSERT_FAIL(TlcsStatsBundle, bundle,
+                        DecodeTlcsStatsV9(encoded, sc.ColumnCount()));
+  ASSERT_NE(bundle.functional_deps, nullptr);
+
+  bool saw_ab_to_c = false;
+  for (const auto& fd : *bundle.functional_deps) {
+    for (const size_t d : fd.determinant_cols) {
+      EXPECT_NE(d, 0U) << "PK must not appear in LHS";
+    }
+    EXPECT_NE(fd.dependent_col, 5U) << "independent noise must not be a target";
+    if (fd.determinant_cols == (std::vector<size_t>{1, 2}) &&
+        fd.dependent_col == 3) {
+      saw_ab_to_c = true;
+      EXPECT_DOUBLE_EQ(fd.degree, 1.0);
+    }
+    // Redundant 2-col FD `(region, product) -> derived_from_region` must be
+    // pruned because 1-col `region -> derived_from_region` already holds.
+    EXPECT_FALSE(fd.determinant_cols == (std::vector<size_t>{1, 2}) &&
+                 fd.dependent_col == 4);
+  }
+  EXPECT_TRUE(saw_ab_to_c);
+
+  // Verify EstimateDistinctRows and EstimateSelectivity consume (1, 2) -> 3
+  // even when row_sample_ is absent (pure catalog FD path).
+  TableStatistics ts(sc);
+  ts.Assign(1600, bundle.columns, 1, true, /*row_sample=*/nullptr,
+            bundle.functional_deps);
+  EXPECT_NEAR(ts.EstimateDistinctRows({1, 2, 3}),
+              ts.EstimateDistinctRows({1, 2}), 1.0);
+
+  const Expression eq_ab = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp("region"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value(int64_t{2}))),
+      BinaryOperation::kAnd,
+      BinaryExpressionExp(ColumnValueExp("product"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value(int64_t{5}))));
+  const Expression eq_abc = BinaryExpressionExp(
+      eq_ab, BinaryOperation::kAnd,
+      BinaryExpressionExp(ColumnValueExp("tax_tier"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value(int64_t{2}))));
+  EXPECT_NEAR(ts.EstimateSelectivity(sc, eq_abc),
+              ts.EstimateSelectivity(sc, eq_ab), 1e-6);
+}
+
 TEST(StatsV8SelectivityTest, UnmeasuredVsMeasuredEmptyAndCoerceBound) {
   const Schema sc(
       "t", {Column("n", ValueType::kInt64), Column("z", ValueType::kNull)});

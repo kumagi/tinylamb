@@ -6871,29 +6871,50 @@ double EstimateAndPredicate(const TableStatistics& table, const Schema& schema,
     if (single_table_schema && table.FunctionalDeps() != nullptr &&
         !table.FunctionalDeps()->empty() && non_pk_col_sels.size() >= 2) {
       for (const auto& fd : *table.FunctionalDeps()) {
-        if (fd.determinant_cols.size() != 1 || fd.degree <= 0.0) {
+        if (fd.determinant_cols.empty() || fd.degree <= 0.0) {
           continue;
         }
-        const size_t det_c = fd.determinant_cols[0];
-        const size_t dep_c = fd.dependent_col;
-        size_t det_idx = non_pk_col_sels.size();
         size_t dep_idx = non_pk_col_sels.size();
         for (size_t i = 0; i < non_pk_col_sels.size(); ++i) {
-          if (absorbed[i] || !non_pk_col_sels[i].is_eq_or_in) {
-            continue;
-          }
-          if (non_pk_col_sels[i].col == det_c) {
-            det_idx = i;
-          } else if (non_pk_col_sels[i].col == dep_c) {
+          if (!absorbed[i] && non_pk_col_sels[i].is_eq_or_in &&
+              non_pk_col_sels[i].col == fd.dependent_col) {
             dep_idx = i;
+            break;
           }
         }
-        if (det_idx < non_pk_col_sels.size() &&
-            dep_idx < non_pk_col_sels.size() && det_idx != dep_idx) {
-          non_pk_col_sels[det_idx].sel =
-              stats::ExtendedStats::CombineWithDependency(
-                  non_pk_col_sels[det_idx].sel, non_pk_col_sels[dep_idx].sel,
-                  fd.degree);
+        if (dep_idx >= non_pk_col_sels.size()) {
+          continue;
+        }
+        std::vector<size_t> det_indices;
+        det_indices.reserve(fd.determinant_cols.size());
+        bool all_det = true;
+        for (const size_t det_c : fd.determinant_cols) {
+          size_t found = non_pk_col_sels.size();
+          for (size_t i = 0; i < non_pk_col_sels.size(); ++i) {
+            if (!absorbed[i] && i != dep_idx &&
+                non_pk_col_sels[i].is_eq_or_in &&
+                non_pk_col_sels[i].col == det_c) {
+              found = i;
+              break;
+            }
+          }
+          if (found >= non_pk_col_sels.size()) {
+            all_det = false;
+            break;
+          }
+          det_indices.push_back(found);
+        }
+        if (all_det && !det_indices.empty()) {
+          double det_sel = 1.0;
+          for (const size_t di : det_indices) {
+            det_sel *= non_pk_col_sels[di].sel;
+          }
+          const double combined = stats::ExtendedStats::CombineWithDependency(
+              det_sel, non_pk_col_sels[dep_idx].sel, fd.degree);
+          const double ratio =
+              det_sel > 0.0 ? std::clamp(combined / det_sel, 0.0, 1.0) : 1.0;
+          non_pk_col_sels[det_indices[0]].sel =
+              ClampProbability(non_pk_col_sels[det_indices[0]].sel * ratio);
           absorbed[dep_idx] = true;
         }
       }
@@ -10966,6 +10987,14 @@ DetectFunctionalDependencies(
     std::ranges::sort(cand_cols);
   }
   FlatHashMap<uint32_t, uint8_t> covered_pairs;
+  FlatHashMap<uint64_t, uint8_t> covered_triples;
+  auto pack_triple = [](uint32_t a, uint32_t b, uint32_t c) noexcept {
+    if (a > b) {
+      std::swap(a, b);
+    }
+    return (static_cast<uint64_t>(a) << 32U) |
+           (static_cast<uint64_t>(b) << 16U) | static_cast<uint64_t>(c);
+  };
   if (covered_ext != nullptr) {
     for (const ExtendedStatEntry& entry : *covered_ext) {
       const auto* mc = std::get_if<MultiColStats>(&entry.payload);
@@ -10973,18 +11002,30 @@ DetectFunctionalDependencies(
         continue;
       }
       for (const MultiColDep& dep : mc->deps) {
-        if (std::popcount(dep.det_mask) != 1 ||
-            dep.dep_idx >= entry.cols.size()) {
+        if (dep.dep_idx >= entry.cols.size()) {
           continue;
         }
-        const unsigned det_bit =
-            static_cast<unsigned>(std::countr_zero(dep.det_mask));
-        if (det_bit >= entry.cols.size()) {
-          continue;
+        const int det_cnt = std::popcount(dep.det_mask);
+        if (det_cnt == 1) {
+          const unsigned det_bit =
+              static_cast<unsigned>(std::countr_zero(dep.det_mask));
+          if (det_bit >= entry.cols.size()) {
+            continue;
+          }
+          const uint32_t det_c = entry.cols[det_bit];
+          const uint32_t dep_c = entry.cols[dep.dep_idx];
+          covered_pairs.emplace((det_c << 16) | dep_c, uint8_t{1});
+        } else if (det_cnt == 2) {
+          uint16_t mask = dep.det_mask;
+          const unsigned b0 = static_cast<unsigned>(std::countr_zero(mask));
+          mask &= static_cast<uint16_t>(mask - 1U);
+          const unsigned b1 = static_cast<unsigned>(std::countr_zero(mask));
+          if (b0 < entry.cols.size() && b1 < entry.cols.size()) {
+            covered_triples.emplace(pack_triple(entry.cols[b0], entry.cols[b1],
+                                                entry.cols[dep.dep_idx]),
+                                    uint8_t{1});
+          }
         }
-        const uint32_t det_c = entry.cols[det_bit];
-        const uint32_t dep_c = entry.cols[dep.dep_idx];
-        covered_pairs.emplace((det_c << 16) | dep_c, uint8_t{1});
       }
     }
   }
@@ -11037,7 +11078,7 @@ DetectFunctionalDependencies(
       });
     }
   }
-  if (cand_pairs.empty()) {
+  if (cand_pairs.empty() && cand_cols.size() < 3) {
     return nullptr;
   }
   constexpr size_t kMaxFdPairChecks = 4096;
@@ -11062,19 +11103,16 @@ DetectFunctionalDependencies(
     cand_pairs.resize(kMaxFdPairChecks);
     std::ranges::sort(cand_pairs, pair_less);
   }
-  std::vector<uint8_t> needed(cand_cols.size(), 0);
-  for (const CandidatePair& cp : cand_pairs) {
-    needed[cp.ai] = 1;
-    needed[cp.bi] = 1;
-  }
+  std::vector<uint8_t> hashed(cand_cols.size(), 0);
   std::vector<std::vector<uint64_t>> hashes(cand_cols.size());
   std::vector<std::vector<uint8_t>> is_null(cand_cols.size());
   std::vector<uint8_t> col_has_trunc(cand_cols.size(), 0);
   const bool any_cell_trunc = sample->HasAnyCellTruncated();
-  for (size_t ci = 0; ci < cand_cols.size(); ++ci) {
-    if (needed[ci] == 0) {
-      continue;
+  auto ensure_hashed = [&](size_t ci) {
+    if (hashed[ci] != 0) {
+      return;
     }
+    hashed[ci] = 1;
     hashes[ci].assign(nrows, 0);
     is_null[ci].assign(nrows, 1);
     const size_t c = cand_cols[ci];
@@ -11090,8 +11128,13 @@ DetectFunctionalDependencies(
         hashes[ci][r] = HashFullValue(row[c], coll);
       }
     }
+  };
+  for (const CandidatePair& cp : cand_pairs) {
+    ensure_hashed(cp.ai);
+    ensure_hashed(cp.bi);
   }
   std::vector<stats::FunctionalDependencyStat> detected;
+  FlatHashMap<uint32_t, double> single_fd_deg;
   std::vector<std::pair<uint64_t, uint64_t>> pairs;
   pairs.reserve(nrows);
   FlatHashMap<uint64_t, uint32_t> b_freq;
@@ -11164,15 +11207,286 @@ DetectFunctionalDependencies(
     }
     const double degree = Dbl(num) / Dbl(den);
     if (degree >= 0.90 && degree > max_b_freq + 0.1) {
+      const double clamped = std::clamp(degree, 0.0, 1.0);
+      single_fd_deg.emplace(
+          (static_cast<uint32_t>(a) << 16U) | static_cast<uint32_t>(b),
+          clamped);
       detected.push_back(stats::FunctionalDependencyStat{
           .determinant_cols = {a},
           .dependent_col = b,
-          .degree = std::clamp(degree, 0.0, 1.0),
+          .degree = clamped,
           .support_rows = static_cast<uint32_t>(std::clamp<size_t>(
               supporting_rows, 1, std::numeric_limits<uint32_t>::max())),
           .exact_full_scan = exact_full_scan && col_has_trunc[ai] == 0 &&
                              col_has_trunc[bi] == 0,
       });
+    }
+  }
+  // Bounded 2-column LHS FD detection `(a, b) -> c` over `row_sample_`.
+  if (cand_cols.size() >= 3) {
+    constexpr size_t kMax2ColFdLhsCols = 24;
+    constexpr size_t kMax2ColFdRhsCols = 32;
+    constexpr size_t kMax2ColFdTripleChecks = 512;
+    constexpr size_t kMaxAuto2ColFds = 128;
+    std::vector<size_t> lhs_pool;
+    std::vector<size_t> rhs_pool;
+    lhs_pool.reserve(cand_cols.size());
+    rhs_pool.reserve(cand_cols.size());
+    for (size_t ci = 0; ci < cand_cols.size(); ++ci) {
+      const size_t c = cand_cols[ci];
+      const Column& col = schema.GetColumn(c);
+      const size_t ndv = cols[c].Distinct();
+      rhs_pool.push_back(ci);
+      if (col.GetConstraint().ctype == Constraint::kPrimaryKey ||
+          (col.GetConstraint().ctype == Constraint::kUnique &&
+           col.IsNotNull())) {
+        continue;
+      }
+      if (ndv < 2 || Dbl(ndv) > 0.5 * Dbl(pop_rows)) {
+        continue;
+      }
+      lhs_pool.push_back(ci);
+    }
+    const auto pool_less = [&](size_t l, size_t r) {
+      return col_rank(cand_cols[l]) < col_rank(cand_cols[r]);
+    };
+    if (lhs_pool.size() > kMax2ColFdLhsCols) {
+      std::ranges::nth_element(lhs_pool, lhs_pool.begin() + kMax2ColFdLhsCols,
+                               pool_less);
+      lhs_pool.resize(kMax2ColFdLhsCols);
+    }
+    std::ranges::sort(lhs_pool);
+    if (rhs_pool.size() > kMax2ColFdRhsCols) {
+      std::ranges::nth_element(rhs_pool, rhs_pool.begin() + kMax2ColFdRhsCols,
+                               pool_less);
+      rhs_pool.resize(kMax2ColFdRhsCols);
+    }
+    std::ranges::sort(rhs_pool);
+
+    auto has_single_fd = [&](size_t det, size_t dep, double min_deg) noexcept {
+      const auto it = single_fd_deg.find((static_cast<uint32_t>(det) << 16U) |
+                                         static_cast<uint32_t>(dep));
+      return it != single_fd_deg.end() && it->second >= min_deg;
+    };
+    struct CandidateTriple {
+      uint16_t ai{0};
+      uint16_t bi{0};
+      uint16_t ci{0};
+      uint8_t prio_sum{0};
+      bool det_sweet{false};
+      double ndv_ratio{0.0};
+    };
+    std::vector<CandidateTriple> cand_triples;
+    for (size_t li = 0; li < lhs_pool.size(); ++li) {
+      const size_t ai = lhs_pool[li];
+      const size_t a = cand_cols[ai];
+      const size_t ndv_a = cols[a].Distinct();
+      const uint8_t pa = is_priority(a);
+      for (size_t lj = li + 1; lj < lhs_pool.size(); ++lj) {
+        const size_t bi = lhs_pool[lj];
+        const size_t b = cand_cols[bi];
+        if (has_single_fd(a, b, 0.95) || has_single_fd(b, a, 0.95)) {
+          continue;
+        }
+        const size_t ndv_b = cols[b].Distinct();
+        const double prod_ab = Dbl(ndv_a) * Dbl(ndv_b);
+        const double lhs_cap = std::min(Dbl(pop_rows), prod_ab);
+        const bool det_sweet = prod_ab <= Dbl(pop_rows) * 0.5;
+        const uint8_t pab = static_cast<uint8_t>(pa + is_priority(b));
+        for (const size_t ci : rhs_pool) {
+          if (ci == ai || ci == bi) {
+            continue;
+          }
+          const size_t c = cand_cols[ci];
+          if (has_single_fd(a, c, 0.90) || has_single_fd(b, c, 0.90)) {
+            continue;
+          }
+          if (!covered_triples.empty() &&
+              covered_triples.contains(pack_triple(static_cast<uint32_t>(a),
+                                                   static_cast<uint32_t>(b),
+                                                   static_cast<uint32_t>(c)))) {
+            continue;
+          }
+          const size_t ndv_c = cols[c].Distinct();
+          if (Dbl(ndv_c) > (lhs_cap * 1.15) + 1.0) {
+            continue;
+          }
+          cand_triples.push_back(CandidateTriple{
+              .ai = static_cast<uint16_t>(ai),
+              .bi = static_cast<uint16_t>(bi),
+              .ci = static_cast<uint16_t>(ci),
+              .prio_sum = static_cast<uint8_t>(pab + is_priority(c)),
+              .det_sweet = det_sweet,
+              .ndv_ratio = Dbl(ndv_c) / std::max(1.0, lhs_cap),
+          });
+        }
+      }
+    }
+    const auto triple_less = [&](const CandidateTriple& l,
+                                 const CandidateTriple& r) {
+      if (l.prio_sum != r.prio_sum) {
+        return l.prio_sum > r.prio_sum;
+      }
+      if (l.det_sweet != r.det_sweet) {
+        return l.det_sweet;
+      }
+      if (l.ndv_ratio != r.ndv_ratio) {
+        return l.ndv_ratio < r.ndv_ratio;
+      }
+      if (cand_cols[l.ai] != cand_cols[r.ai]) {
+        return cand_cols[l.ai] < cand_cols[r.ai];
+      }
+      if (cand_cols[l.bi] != cand_cols[r.bi]) {
+        return cand_cols[l.bi] < cand_cols[r.bi];
+      }
+      return cand_cols[l.ci] < cand_cols[r.ci];
+    };
+    if (cand_triples.size() > kMax2ColFdTripleChecks) {
+      std::ranges::nth_element(cand_triples,
+                               cand_triples.begin() + kMax2ColFdTripleChecks,
+                               triple_less);
+      cand_triples.resize(kMax2ColFdTripleChecks);
+      std::ranges::sort(cand_triples, triple_less);
+    }
+    auto eval_1col_degree = [&](size_t det_i, size_t dep_i,
+                                size_t other_i) -> double {
+      pairs.clear();
+      for (size_t r = 0; r < nrows; ++r) {
+        if (is_null[det_i][r] != 0 || is_null[dep_i][r] != 0 ||
+            is_null[other_i][r] != 0) {
+          continue;
+        }
+        pairs.emplace_back(hashes[det_i][r], hashes[dep_i][r]);
+      }
+      if (pairs.size() < 32) {
+        return 0.0;
+      }
+      std::ranges::sort(pairs);
+      size_t num = 0;
+      size_t den = 0;
+      for (size_t i = 0; i < pairs.size();) {
+        size_t j = i + 1;
+        while (j < pairs.size() && pairs[j].first == pairs[i].first) {
+          ++j;
+        }
+        const size_t g = j - i;
+        if (g >= 2) {
+          size_t max_c = 1;
+          size_t run = 1;
+          for (size_t k = i + 1; k < j; ++k) {
+            if (pairs[k].second == pairs[k - 1].second) {
+              ++run;
+              max_c = std::max(max_c, run);
+            } else {
+              run = 1;
+            }
+          }
+          num += max_c - 1;
+          den += g - 1;
+        }
+        i = j;
+      }
+      return den > 0 ? Dbl(num) / Dbl(den) : 0.0;
+    };
+    size_t added_2col = 0;
+    for (const CandidateTriple& ct : cand_triples) {
+      if (added_2col >= kMaxAuto2ColFds) {
+        break;
+      }
+      const size_t ai = ct.ai;
+      const size_t bi = ct.bi;
+      const size_t ci = ct.ci;
+      ensure_hashed(ai);
+      ensure_hashed(bi);
+      ensure_hashed(ci);
+      pairs.clear();
+      b_freq.clear();
+      uint32_t max_c_count = 0;
+      for (size_t r = 0; r < nrows; ++r) {
+        if (is_null[ai][r] != 0 || is_null[bi][r] != 0 || is_null[ci][r] != 0) {
+          continue;
+        }
+        const uint64_t lhs_h =
+            SplitMix64Finalizer(HashCombine64(hashes[ai][r], hashes[bi][r]));
+        const uint64_t hc = hashes[ci][r];
+        pairs.emplace_back(lhs_h, hc);
+        if (auto it = b_freq.find(hc); it != b_freq.end()) {
+          ++it->second;
+          max_c_count = std::max(max_c_count, it->second);
+        } else {
+          b_freq.emplace(hc, 1U);
+          max_c_count = std::max(max_c_count, 1U);
+        }
+      }
+      const size_t valid_rows = pairs.size();
+      if (valid_rows < 32 || b_freq.size() < 2) {
+        continue;
+      }
+      const double max_c_freq = Dbl(max_c_count) / Dbl(valid_rows);
+      if (max_c_freq + 0.15 >= 1.0) {
+        continue;
+      }
+      std::ranges::sort(pairs);
+      size_t sample_ndv = 0;
+      size_t multi_groups = 0;
+      size_t supporting_rows = 0;
+      size_t num = 0;
+      size_t den = 0;
+      for (size_t i = 0; i < valid_rows;) {
+        size_t j = i + 1;
+        while (j < valid_rows && pairs[j].first == pairs[i].first) {
+          ++j;
+        }
+        ++sample_ndv;
+        const size_t g = j - i;
+        if (g >= 2) {
+          ++multi_groups;
+          supporting_rows += g;
+          size_t max_c = 1;
+          size_t run = 1;
+          for (size_t k = i + 1; k < j; ++k) {
+            if (pairs[k].second == pairs[k - 1].second) {
+              ++run;
+              max_c = std::max(max_c, run);
+            } else {
+              run = 1;
+            }
+          }
+          num += max_c - 1;
+          den += g - 1;
+        }
+        i = j;
+      }
+      if (Dbl(sample_ndv) > 0.70 * Dbl(valid_rows) || multi_groups < 4 ||
+          supporting_rows < 32 || supporting_rows * 4 < valid_rows ||
+          den == 0) {
+        continue;
+      }
+      const double degree = Dbl(num) / Dbl(den);
+      if (degree < 0.95 || degree <= max_c_freq + 0.15) {
+        continue;
+      }
+      // Require genuine lift over both individual 1-column determinants to
+      // avoid noise-amplified near-1-column FDs.
+      const double deg_ac = eval_1col_degree(ai, ci, bi);
+      const double deg_bc = eval_1col_degree(bi, ci, ai);
+      if (degree < std::max(deg_ac, deg_bc) + 0.10) {
+        continue;
+      }
+      const size_t a = cand_cols[ai];
+      const size_t b = cand_cols[bi];
+      const size_t c = cand_cols[ci];
+      detected.push_back(stats::FunctionalDependencyStat{
+          .determinant_cols =
+              a < b ? std::vector<size_t>{a, b} : std::vector<size_t>{b, a},
+          .dependent_col = c,
+          .degree = std::clamp(degree, 0.0, 1.0),
+          .support_rows = static_cast<uint32_t>(std::clamp<size_t>(
+              supporting_rows, 1, std::numeric_limits<uint32_t>::max())),
+          .exact_full_scan = exact_full_scan && col_has_trunc[ai] == 0 &&
+                             col_has_trunc[bi] == 0 && col_has_trunc[ci] == 0,
+      });
+      ++added_2col;
     }
   }
   if (detected.empty()) {
@@ -11181,6 +11495,9 @@ DetectFunctionalDependencies(
   std::ranges::sort(detected, [](const auto& l, const auto& r) {
     if (l.degree != r.degree) {
       return l.degree > r.degree;
+    }
+    if (l.determinant_cols.size() != r.determinant_cols.size()) {
+      return l.determinant_cols.size() < r.determinant_cols.size();
     }
     if (l.determinant_cols != r.determinant_cols) {
       return l.determinant_cols < r.determinant_cols;
