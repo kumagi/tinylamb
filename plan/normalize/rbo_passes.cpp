@@ -4013,17 +4013,42 @@ bool SubtreeHasInnerJoinPred(
          SubtreeHasInnerJoinPred(*n.kids[1]);
 }
 
-size_t SynthesizeTransitiveInnerJoinEdges(const Memo& m, LogicalNode& root) {
-  if (!IsPureInnerJoinNode(root)) {
-    return 0;
-  }
-  constexpr size_t kMaxEcSize = 8;
+// One qualified cross-relation column equality `left = right`, tagged with
+// the join node (or nullptr for a flat conjunct list) that carries it.
+struct TransitiveEquiEdge {
+  Col left;
+  Col right;
+  const void* owner{nullptr};
+};
+
+// A closable equivalence class: 3..kMaxTransitiveEcSize members of one exact
+// EC type, sorted by (relation, column), plus how many distinct owners
+// contributed its edges.
+struct TransitiveEquiClass {
+  std::vector<Col> members;
+  size_t owners{0};
+};
+
+constexpr size_t kMaxTransitiveEcSize = 8;
+
+Str CanonColPair(const Col& a, const Col& b) {
+  const Str sa = a.ToString(), sb = b.ToString();
+  return sa <= sb ? (sa + '\0' + sb) : (sb + '\0' + sa);
+}
+
+// Union-find over the same-typed cross-relation equalities in `edges`, shared
+// by `tree_equivalence_propagate` and `TransitiveEquiJoinClosure` so both
+// close exactly the same classes. Every accepted edge's pair is recorded in
+// `seen_pairs`.
+std::vector<TransitiveEquiClass> BuildTransitiveEquiClasses(
+    const std::vector<TransitiveEquiEdge>& edges,
+    const std::function<bool(const Col&, const Col&)>& same_ec_type,
+    StrSet* seen_pairs) {
   std::vector<Col> cols;
   std::unordered_map<Str, size_t> col_id;
   std::vector<size_t> parent;
   const auto id_of = [&](const Col& c) -> size_t {
-    const Str key = c.ToString();
-    const auto [it, ins] = col_id.emplace(key, cols.size());
+    const auto [it, ins] = col_id.emplace(c.ToString(), cols.size());
     if (ins) {
       cols.push_back(c);
       parent.push_back(parent.size());
@@ -4036,51 +4061,85 @@ size_t SynthesizeTransitiveInnerJoinEdges(const Memo& m, LogicalNode& root) {
     }
     return x;
   };
-  const auto canon_pair = [](const Col& a, const Col& b) {
-    const Str sa = a.ToString(), sb = b.ToString();
-    return sa <= sb ? (sa + '\0' + sb) : (sb + '\0' + sa);
+  std::vector<std::pair<size_t, const void*>> raw_edges;
+  for (const TransitiveEquiEdge& e : edges) {
+    if (e.left.schema.empty() || e.right.schema.empty() ||
+        e.left.schema == e.right.schema || !same_ec_type(e.left, e.right)) {
+      continue;
+    }
+    const size_t ia = id_of(e.left);
+    const size_t ib = id_of(e.right);
+    seen_pairs->insert(CanonColPair(e.left, e.right));
+    const size_t ra = find_root(ia);
+    const size_t rb = find_root(ib);
+    if (ra != rb) {
+      parent[rb] = ra;
+    }
+    raw_edges.emplace_back(ia, e.owner);
+  }
+  if (cols.size() < 3) {
+    return {};
+  }
+  std::unordered_map<size_t, std::unordered_set<const void*>> owners;
+  for (const auto& [idx, owner] : raw_edges) {
+    owners[find_root(idx)].insert(owner);
+  }
+  std::unordered_map<size_t, std::vector<Col>> groups;
+  for (size_t i = 0; i < cols.size(); ++i) {
+    groups[find_root(i)].push_back(cols[i]);
+  }
+  const auto col_less = [](const Col& a, const Col& b) {
+    return a.schema != b.schema ? a.schema < b.schema : a.name < b.name;
   };
+  std::vector<TransitiveEquiClass> out;
+  for (auto& [rep, members] : groups) {
+    if (members.size() < 3 || members.size() > kMaxTransitiveEcSize) {
+      continue;
+    }
+    rg::sort(members, col_less);
+    const Col& c0 = members[0];
+    if (!rg::all_of(members,
+                    [&](const Col& c) { return same_ec_type(c0, c); })) {
+      continue;
+    }
+    out.push_back(TransitiveEquiClass{.members = std::move(members),
+                                      .owners = owners[rep].size()});
+  }
+  rg::sort(out,
+           [&](const TransitiveEquiClass& a, const TransitiveEquiClass& b) {
+             return col_less(a.members[0], b.members[0]);
+           });
+  return out;
+}
 
-  StrSet seen_pairs;
-  std::unordered_map<size_t, std::unordered_set<const LogicalNode*>> edge_nodes;
-  std::vector<std::pair<size_t, const LogicalNode*>> raw_edges;
+size_t SynthesizeTransitiveInnerJoinEdges(const Memo& m, LogicalNode& root) {
+  if (!IsPureInnerJoinNode(root)) {
+    return 0;
+  }
+  std::vector<TransitiveEquiEdge> edges;
   auto collect_edges = [&](auto& self, const LogicalNode& n) -> void {
     if (!IsPureInnerJoinNode(n)) {
       return;
     }
     if (n.expr.operation == LO::kJoin && rd::HasPred(n.expr)) {
       for (const Expr& c : SplitConjuncts(*n.expr.predicate)) {
-        const auto eq = rd::MatchColEq(c);
-        if (!eq || eq->first.schema.empty() || eq->second.schema.empty() ||
-            eq->first.schema == eq->second.schema ||
-            !rd::ColumnsProvenSameEcType(m, eq->first, eq->second)) {
-          continue;
+        if (const auto eq = rd::MatchColEq(c)) {
+          edges.push_back(TransitiveEquiEdge{
+              .left = eq->first, .right = eq->second, .owner = &n});
         }
-        const size_t ia = id_of(eq->first);
-        const size_t ib = id_of(eq->second);
-        seen_pairs.insert(canon_pair(eq->first, eq->second));
-        const size_t ra = find_root(ia);
-        const size_t rb = find_root(ib);
-        if (ra != rb) {
-          parent[rb] = ra;
-        }
-        raw_edges.emplace_back(ia, &n);
       }
     }
     self(self, *n.kids[0]);
     self(self, *n.kids[1]);
   };
   collect_edges(collect_edges, root);
-  if (cols.size() < 3) {
-    return 0;
-  }
-  for (const auto& [idx, owner] : raw_edges) {
-    edge_nodes[find_root(idx)].insert(owner);
-  }
-  std::unordered_map<size_t, std::vector<Col>> groups;
-  for (size_t i = 0; i < cols.size(); ++i) {
-    groups[find_root(i)].push_back(cols[i]);
-  }
+  StrSet seen_pairs;
+  std::vector<TransitiveEquiClass> classes = BuildTransitiveEquiClasses(
+      edges,
+      [&](const Col& l, const Col& r) {
+        return rd::ColumnsProvenSameEcType(m, l, r);
+      },
+      &seen_pairs);
   auto find_lca = [&](auto& self, LogicalNode& n, const Str& r1,
                       const Str& r2) -> LogicalNode* {
     if (!IsPureInnerJoinNode(n)) {
@@ -4102,28 +4161,17 @@ size_t SynthesizeTransitiveInnerJoinEdges(const Memo& m, LogicalNode& root) {
     return nullptr;
   };
   size_t added = 0;
-  for (auto& [rep, members] : groups) {
-    if (members.size() < 3 || members.size() > kMaxEcSize) {
+  for (const TransitiveEquiClass& cls : classes) {
+    if (cls.owners < 2) {
       continue;
     }
-    if (edge_nodes[rep].size() < 2) {
-      continue;
-    }
-    rg::sort(members, [](const Col& a, const Col& b) {
-      return a.schema != b.schema ? a.schema < b.schema : a.name < b.name;
-    });
-    const Col& c0 = members[0];
-    if (!rg::all_of(members, [&](const Col& c) {
-          return rd::ColumnsProvenSameEcType(m, c0, c);
-        })) {
-      continue;
-    }
+    const std::vector<Col>& members = cls.members;
     for (size_t i = 0; i < members.size(); ++i) {
       for (size_t j = i + 1; j < members.size(); ++j) {
         if (members[i].schema == members[j].schema) {
           continue;
         }
-        const Str pair_key = canon_pair(members[i], members[j]);
+        const Str pair_key = CanonColPair(members[i], members[j]);
         if (seen_pairs.contains(pair_key)) {
           continue;
         }
@@ -10311,6 +10359,56 @@ PassManager<LogicalTree> BuildLogicalTreePassManager(
                                           ancestors);
       });
   return pm;
+}
+
+std::vector<Expression> TransitiveEquiJoinClosure(
+    const std::vector<Expression>& conjuncts,
+    const std::unordered_map<std::string, Schema>& rel_schemas) {
+  // Mirrors rd::ColumnsProvenSameEcType over `rel_schemas` (the map a Memo
+  // keeps in GetTableSchemas()).
+  const auto lookup = [&](const Col& c) -> const Column* {
+    if (c.schema.empty() || c.name.empty()) {
+      return nullptr;
+    }
+    const auto it = rel_schemas.find(c.schema);
+    return it != rel_schemas.end() ? rd::LookupSchemaCol(it->second, c.name)
+                                   : nullptr;
+  };
+  const auto same_ec_type = [&](const Col& l, const Col& r) {
+    const Column* lc = lookup(l);
+    const Column* rc = lookup(r);
+    return lc != nullptr && rc != nullptr &&
+           !rd::OneOf(lc->Type(), ValueType::kNull, ValueType::kArray,
+                      ValueType::kStruct) &&
+           lc->Type() == rc->Type() &&
+           lc->GetCollation() == rc->GetCollation() &&
+           lc->IsUnsigned() == rc->IsUnsigned() &&
+           lc->IsVector() == rc->IsVector();
+  };
+  std::vector<TransitiveEquiEdge> edges;
+  for (const Expression& c : conjuncts) {
+    if (const auto eq = rd::MatchColEq(c)) {
+      edges.push_back(
+          TransitiveEquiEdge{.left = eq->first, .right = eq->second});
+    }
+  }
+  StrSet seen_pairs;
+  std::vector<Expression> out;
+  for (const TransitiveEquiClass& cls :
+       BuildTransitiveEquiClasses(edges, same_ec_type, &seen_pairs)) {
+    const std::vector<Col>& members = cls.members;
+    for (size_t i = 0; i < members.size(); ++i) {
+      for (size_t j = i + 1; j < members.size(); ++j) {
+        if (members[i].schema != members[j].schema &&
+            seen_pairs.insert(CanonColPair(members[i], members[j])).second) {
+          out.push_back(BinaryExpressionExp(ColumnValueExp(members[i]),
+                                            BO::kEquals,
+                                            ColumnValueExp(members[j])));
+        }
+      }
+    }
+  }
+  return out;
 }
 
 StatusOr<std::vector<PassStats>> NormalizeLogicalTree(

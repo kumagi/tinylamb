@@ -1101,10 +1101,29 @@ TEST(PipelineRuntimeFactsSqlTest,
   ASSERT_EQ(ctx.Abort(), Status::kSuccess);
 }
 
-TEST(PipelineRuntimeFactsSqlTest,
-     CeFeedbackDoesNotRecordEcDerivedJoinUnderSubsetKey) {
-  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
-                        Database::Create("p3a_ecfb_" + RandomString()));
+// ec_a JOIN ec_b ON ec_a.x = ec_b.y JOIN ec_c ON ec_b.y = ec_c.z WHERE <res>:
+// Stage 1b closes the equality class with the EC-derived ec_a.x = ec_c.z, so
+// {ec_a, ec_c} can join first. Its CE feedback must never be recorded under
+// the subset key that omits that edge (or under the bare cross key).
+struct EcFeedbackRun {
+  std::string explain_text;
+  bool ran{false};
+  bool ac_subset_recorded{false};
+  bool ac_cross_recorded{false};
+  std::optional<double> ac_closed_rows;  // key {res, ec_a.x = ec_c.z}
+  size_t remaining_after_b{0};
+  size_t expected_surviving{0};
+  std::string subset_est_before;
+  std::string subset_est_after;
+};
+
+EcFeedbackRun RunEcDerivedFeedbackQuery(std::string_view residual_sql,
+                                        const Expression& residual) {
+  EcFeedbackRun out;
+  auto db_or = Database::Create("p3a_ecfb_" + RandomString());
+  EXPECT_TRUE(db_or.HasValue());
+  if (!db_or.HasValue()) return out;
+  std::unique_ptr<Database> db = db_or.MoveValue();
   SqlEngine engine(*db);
   auto ctx = db->BeginContext();
   const auto exec_all = [&](std::string_view sql) -> std::vector<Row> {
@@ -1139,7 +1158,7 @@ TEST(PipelineRuntimeFactsSqlTest,
   exec_all("ANALYZE ec_a");
   exec_all("ANALYZE ec_b");
   exec_all("ANALYZE ec_c");
-  ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  EXPECT_EQ(ctx.PreCommit(), Status::kSuccess);
   engine.CeFeedback().Clear();
   ctx = db->BeginContext();
 
@@ -1152,101 +1171,148 @@ TEST(PipelineRuntimeFactsSqlTest,
     }
     return {};
   };
-  const std::string subset_est_before = extract_est(exec_all(
-      "EXPLAIN SELECT ec_a.p FROM ec_a, ec_c WHERE ec_a.p + ec_c.q > 3"));
-  const auto explain_rows = exec_all(
-      "EXPLAIN SELECT ec_a.p, ec_c.q FROM ec_a JOIN ec_b ON ec_a.x = ec_b.y "
-      "JOIN ec_c ON ec_b.y = ec_c.z WHERE ec_a.p + ec_c.q > 3");
-  const auto run_rows = exec_all(
-      "SELECT ec_a.p FROM ec_a JOIN ec_b ON ec_a.x = ec_b.y "
-      "JOIN ec_c ON ec_b.y = ec_c.z WHERE ec_a.p + ec_c.q > 3");
-  const std::string subset_est_after = extract_est(exec_all(
-      "EXPLAIN SELECT ec_a.p FROM ec_a, ec_c WHERE ec_a.p + ec_c.q > 3"));
-  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, ta, ctx.GetTable("ec_a"));
-  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tc, ctx.GetTable("ec_c"));
-  const std::vector<feedback::RelationInstance> a_inst{
-      {.alias = "ec_a",
-       .physical_table = "ec_a",
-       .layout_generation = ta->LayoutGeneration()}};
-  const std::vector<feedback::RelationInstance> c_inst{
-      {.alias = "ec_c",
-       .physical_table = "ec_c",
-       .layout_generation = tc->LayoutGeneration()}};
-  const std::vector<feedback::RelationInstance> ac_inst{
-      {.alias = "ec_a",
-       .physical_table = "ec_a",
-       .layout_generation = ta->LayoutGeneration()},
-      {.alias = "ec_c",
-       .physical_table = "ec_c",
-       .layout_generation = tc->LayoutGeneration()}};
-  const Expression sum_gt_3 = BinaryExpressionExp(
-      BinaryExpressionExp(ColumnValueExp("ec_a.p"), BinaryOperation::kAdd,
-                          ColumnValueExp("ec_c.q")),
-      BinaryOperation::kGreaterThan, ConstantValueExp(Value(int64_t{3})));
+  const std::string where(residual_sql);
+  const std::string subset_sql =
+      "EXPLAIN SELECT ec_a.p FROM ec_a, ec_c WHERE " + where;
+  const std::string join_sql =
+      "SELECT ec_a.p, ec_c.q FROM ec_a JOIN ec_b ON ec_a.x = ec_b.y "
+      "JOIN ec_c ON ec_b.y = ec_c.z WHERE " +
+      where;
+  out.subset_est_before = extract_est(exec_all(subset_sql));
+  const auto explain_rows = exec_all("EXPLAIN " + join_sql);
+  out.ran = !exec_all(join_sql).empty();
+  out.subset_est_after = extract_est(exec_all(subset_sql));
+  for (const Row& r : explain_rows) {
+    out.explain_text.append(r[0].AsStringView());
+    out.explain_text.push_back('\n');
+  }
+
+  auto ta = ctx.GetTable("ec_a");
+  auto tc = ctx.GetTable("ec_c");
+  EXPECT_TRUE(ta.HasValue() && tc.HasValue());
+  if (!ta.HasValue() || !tc.HasValue()) return out;
+  const feedback::RelationInstance a_rel{
+      .alias = "ec_a",
+      .physical_table = "ec_a",
+      .layout_generation = ta.Value()->LayoutGeneration()};
+  const feedback::RelationInstance c_rel{
+      .alias = "ec_c",
+      .physical_table = "ec_c",
+      .layout_generation = tc.Value()->LayoutGeneration()};
+  const auto key = [](cascades::LogicalOperator op,
+                      const std::vector<feedback::RelationInstance>& rels,
+                      const std::vector<Expression>& preds) {
+    const auto k = feedback::BuildCanonicalFeedbackKey(static_cast<uint8_t>(op),
+                                                       rels, preds);
+    EXPECT_TRUE(k.has_value());
+    return k.value_or(feedback::FeedbackKey{});
+  };
   const Expression eq_xz =
       BinaryExpressionExp(ColumnValueExp("ec_a.x"), BinaryOperation::kEquals,
                           ColumnValueExp("ec_c.z"));
-  const std::vector<Expression> ac_preds{sum_gt_3};
-  const std::vector<Expression> ac_eq_preds{sum_gt_3, eq_xz};
-  const auto a_key_opt = feedback::BuildCanonicalFeedbackKey(
-      static_cast<uint8_t>(cascades::LogicalOperator::kScan), a_inst, {});
-  const auto c_key_opt = feedback::BuildCanonicalFeedbackKey(
-      static_cast<uint8_t>(cascades::LogicalOperator::kScan), c_inst, {});
-  const auto ac_key_opt = feedback::BuildCanonicalFeedbackKey(
-      static_cast<uint8_t>(cascades::LogicalOperator::kJoin), ac_inst,
-      ac_preds);
-  const auto ac_cross_key_opt = feedback::BuildCanonicalFeedbackKey(
-      static_cast<uint8_t>(cascades::LogicalOperator::kJoin), ac_inst, {});
-  const auto ac_eq_key_opt = feedback::BuildCanonicalFeedbackKey(
-      static_cast<uint8_t>(cascades::LogicalOperator::kJoin), ac_inst,
-      ac_eq_preds);
-  ASSERT_TRUE(a_key_opt.has_value());
-  ASSERT_TRUE(c_key_opt.has_value());
-  ASSERT_TRUE(ac_key_opt.has_value());
-  ASSERT_TRUE(ac_cross_key_opt.has_value());
-  ASSERT_TRUE(ac_eq_key_opt.has_value());
-  const feedback::FeedbackKey a_key = *a_key_opt;
-  const feedback::FeedbackKey c_key = *c_key_opt;
-  const feedback::FeedbackKey ac_key = *ac_key_opt;
-  const feedback::FeedbackKey ac_cross_key = *ac_cross_key_opt;
-  const feedback::FeedbackKey ac_eq_key = *ac_eq_key_opt;
-  const auto ac_obs = engine.CeFeedback().Peek(ac_key);
-  const auto ac_cross_obs = engine.CeFeedback().Peek(ac_cross_key);
+  const auto a_key = key(cascades::LogicalOperator::kScan, {a_rel}, {});
+  const auto c_key = key(cascades::LogicalOperator::kScan, {c_rel}, {});
+  const auto ac_subset_key =
+      key(cascades::LogicalOperator::kJoin, {a_rel, c_rel}, {residual});
+  const auto ac_cross_key =
+      key(cascades::LogicalOperator::kJoin, {a_rel, c_rel}, {});
+  const auto ac_closed_key =
+      key(cascades::LogicalOperator::kJoin, {a_rel, c_rel}, {residual, eq_xz});
+  out.ac_subset_recorded = engine.CeFeedback().Peek(ac_subset_key).has_value();
+  out.ac_cross_recorded = engine.CeFeedback().Peek(ac_cross_key).has_value();
   // Drop entries referencing ec_b (including the 3-table root); only the
-  // unfiltered base scans and the exact {ec_a, ec_c} key carrying the closed
-  // transitive equality (ec_a.x = ec_c.z) may survive — never a subset key.
+  // unfiltered base scans and the exact closed {ec_a, ec_c} key may survive.
   (void)engine.CeFeedback().InvalidateTable("ec_b");
   const auto a_obs = engine.CeFeedback().Peek(a_key);
   const auto c_obs = engine.CeFeedback().Peek(c_key);
-  const auto ac_eq_obs = engine.CeFeedback().Peek(ac_eq_key);
-  const size_t expected_surviving = (a_obs.has_value() ? 1U : 0U) +
-                                    (c_obs.has_value() ? 1U : 0U) +
-                                    (ac_eq_obs.has_value() ? 1U : 0U);
-  const size_t remaining_after_b = engine.CeFeedback().Size();
-
-  std::string explain_text;
-  for (const Row& r : explain_rows) {
-    explain_text.append(r[0].AsStringView());
-    explain_text.push_back('\n');
+  const auto ac_closed_obs = engine.CeFeedback().Peek(ac_closed_key);
+  if (ac_closed_obs.has_value()) {
+    out.ac_closed_rows = ac_closed_obs->observed_rows;
   }
-  EXPECT_TRUE(explain_text.find("ec_a.x=ec_c.z") != std::string::npos ||
-              explain_text.find("ec_c.z=ec_a.x") != std::string::npos)
-      << explain_text;
-  EXPECT_FALSE(run_rows.empty());
-  EXPECT_FALSE(ac_obs.has_value());
-  EXPECT_FALSE(ac_cross_obs.has_value());
-  ASSERT_TRUE(ac_eq_obs.has_value());
-  EXPECT_DOUBLE_EQ(ac_eq_obs->observed_rows, 98.0);
-  EXPECT_EQ(remaining_after_b, expected_surviving);
+  out.expected_surviving = (a_obs.has_value() ? 1U : 0U) +
+                           (c_obs.has_value() ? 1U : 0U) +
+                           (ac_closed_obs.has_value() ? 1U : 0U);
+  out.remaining_after_b = engine.CeFeedback().Size();
   if (a_obs.has_value()) {
     EXPECT_DOUBLE_EQ(a_obs->observed_rows, 20.0);
   }
   if (c_obs.has_value()) {
     EXPECT_DOUBLE_EQ(c_obs->observed_rows, 20.0);
   }
-  EXPECT_FALSE(subset_est_before.empty());
-  EXPECT_EQ(subset_est_after, subset_est_before);
-  ASSERT_EQ(ctx.Abort(), Status::kSuccess);
+  EXPECT_EQ(ctx.Abort(), Status::kSuccess);
+  return out;
+}
+
+// Indentation of the first "Plan nodes:" line containing `needle`, or npos.
+size_t PlanNodeDepth(const std::string& explain, std::string_view needle) {
+  const size_t nodes = explain.find("Plan nodes:");
+  if (nodes == std::string::npos) return std::string::npos;
+  std::istringstream lines(explain.substr(nodes));
+  for (std::string line; std::getline(lines, line);) {
+    if (line.find(needle) != std::string::npos) {
+      return line.find_first_not_of(' ');
+    }
+  }
+  return std::string::npos;
+}
+
+TEST(PipelineRuntimeFactsSqlTest,
+     CeFeedbackDoesNotRecordEcDerivedJoinUnderSubsetKey) {
+  // `p + q > 3` may overflow, so it stays on the cut that completes
+  // {ec_a, ec_b, ec_c} and never runs on ec_a x ec_c pairs ec_b would
+  // reject. ec_a still joins ec_c first through the EC-derived edge; that
+  // node applies only ec_a.x = ec_c.z, which matches no WHERE-derived key
+  // over {ec_a, ec_c} (all of them include the residual), so nothing is
+  // recorded for it.
+  const Expression residual = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp("ec_a.p"), BinaryOperation::kAdd,
+                          ColumnValueExp("ec_c.q")),
+      BinaryOperation::kGreaterThan, ConstantValueExp(Value(int64_t{3})));
+
+  const EcFeedbackRun run =
+      RunEcDerivedFeedbackQuery("ec_a.p + ec_c.q > 3", residual);
+
+  size_t ac_depth = PlanNodeDepth(run.explain_text, "[ec_a.x=ec_c.z]");
+  if (ac_depth == std::string::npos) {
+    ac_depth = PlanNodeDepth(run.explain_text, "[ec_c.z=ec_a.x]");
+  }
+  const size_t residual_depth =
+      PlanNodeDepth(run.explain_text, "Selection est_rows=");
+  ASSERT_NE(ac_depth, std::string::npos) << run.explain_text;
+  ASSERT_NE(residual_depth, std::string::npos) << run.explain_text;
+  EXPECT_LT(residual_depth, ac_depth) << run.explain_text;
+  EXPECT_TRUE(run.ran);
+  EXPECT_FALSE(run.ac_subset_recorded);
+  EXPECT_FALSE(run.ac_cross_recorded);
+  EXPECT_FALSE(run.ac_closed_rows.has_value());
+  EXPECT_EQ(run.remaining_after_b, run.expected_surviving);
+  EXPECT_FALSE(run.subset_est_before.empty());
+  EXPECT_EQ(run.subset_est_after, run.subset_est_before);
+}
+
+TEST(PipelineRuntimeFactsSqlTest,
+     CeFeedbackRecordsEcDerivedJoinUnderClosedKey) {
+  // A pure residual may run on the {ec_a, ec_c} join, which then applies
+  // exactly {p <> q, ec_a.x = ec_c.z}: recorded under that closed key only
+  // (100 x = z pairs minus the 20 with p = q).
+  const Expression residual =
+      BinaryExpressionExp(ColumnValueExp("ec_a.p"), BinaryOperation::kNotEquals,
+                          ColumnValueExp("ec_c.q"));
+
+  const EcFeedbackRun run =
+      RunEcDerivedFeedbackQuery("ec_a.p <> ec_c.q", residual);
+
+  EXPECT_TRUE(run.explain_text.find("ec_a.x=ec_c.z") != std::string::npos ||
+              run.explain_text.find("ec_c.z=ec_a.x") != std::string::npos)
+      << run.explain_text;
+  EXPECT_TRUE(run.ran);
+  EXPECT_FALSE(run.ac_subset_recorded);
+  EXPECT_FALSE(run.ac_cross_recorded);
+  ASSERT_TRUE(run.ac_closed_rows.has_value());
+  EXPECT_DOUBLE_EQ(*run.ac_closed_rows, 80.0);
+  EXPECT_EQ(run.remaining_after_b, run.expected_surviving);
+  EXPECT_FALSE(run.subset_est_before.empty());
+  EXPECT_EQ(run.subset_est_after, run.subset_est_before);
 }
 
 TEST(PipelineRuntimeFactsSqlTest,

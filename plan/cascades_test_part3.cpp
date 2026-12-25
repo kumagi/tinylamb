@@ -2313,6 +2313,44 @@ TEST(CascadesTest, TopNPushThroughJoinRejectsFailedSnapshotInclusionProof) {
   EXPECT_FALSE(fixture.HasPushedTopN(fixture.memo));
 }
 
+TEST(CascadesTest, TransitiveEquiJoinClosureAddsOnlySameTypedMissingPairs) {
+  Column ci("s", ValueType::kVarChar);
+  ci.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const std::unordered_map<std::string, Schema> schemas = {
+      {"a", Schema("ta", {Column("x", ValueType::kInt64),
+                          Column("s", ValueType::kVarChar)})},
+      {"b", Schema("tb", {Column("y", ValueType::kInt64),
+                          Column("s", ValueType::kVarChar)})},
+      {"c", Schema("tc", {Column("z", ValueType::kInt64), ci})},
+      {"d", Schema("td", {Column("w", ValueType::kDouble)})}};
+  const auto eq = [](const char* l_rel, const char* l, const char* r_rel,
+                     const char* r) {
+    return BinaryExpressionExp(ColumnValueExp(ColumnName(l_rel, l)),
+                               BinaryOperation::kEquals,
+                               ColumnValueExp(ColumnName(r_rel, r)));
+  };
+
+  const std::vector<Expression> closed = normalize::TransitiveEquiJoinClosure(
+      {eq("a", "x", "b", "y"), eq("b", "y", "c", "z")}, schemas);
+  const std::vector<Expression> mixed_type =
+      normalize::TransitiveEquiJoinClosure(
+          {eq("a", "x", "b", "y"), eq("b", "y", "d", "w")}, schemas);
+  const std::vector<Expression> mixed_collation =
+      normalize::TransitiveEquiJoinClosure(
+          {eq("a", "s", "b", "s"), eq("b", "s", "c", "s")}, schemas);
+  const std::vector<Expression> already_closed =
+      normalize::TransitiveEquiJoinClosure(
+          {eq("a", "x", "b", "y"), eq("b", "y", "c", "z"),
+           eq("c", "z", "a", "x")},
+          schemas);
+
+  ASSERT_EQ(closed.size(), 1U);
+  EXPECT_EQ(closed[0]->ToString(), eq("a", "x", "c", "z")->ToString());
+  EXPECT_TRUE(mixed_type.empty());
+  EXPECT_TRUE(mixed_collation.empty());
+  EXPECT_TRUE(already_closed.empty());
+}
+
 TEST(CascadesTest,
      MixedJoinEnumerationSplitsSafeConjunctsAroundUnsafeResidual) {
   // (a JOIN b ON a.k = b.k) JOIN c ON b.k = c.k AND a.k = c.k

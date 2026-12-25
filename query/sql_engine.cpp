@@ -89,6 +89,7 @@
 #include "plan/index_scan_plan.hpp"
 #include "plan/limit_plan.hpp"
 #include "plan/merge_join_plan.hpp"
+#include "plan/normalize/rbo_passes.hpp"
 #include "plan/optimizer.hpp"
 #include "plan/plan.hpp"
 #include "plan/product_plan.hpp"
@@ -1576,6 +1577,7 @@ optional<feedback::FeedbackKey> TryBuildCeFeedbackKey(
   vector<feedback::RelationInstance> instances;
   instances.reserve(query.from_.size());
   Schema in_sc;
+  unordered_map<string, Schema> rel_schemas;
   for (const string& rel : query.from_) {
     const auto ait = query.aliases_.find(rel);
     const string& phys = ait != query.aliases_.end() ? ait->second : rel;
@@ -1595,6 +1597,7 @@ optional<feedback::FeedbackKey> TryBuildCeFeedbackKey(
         .layout_generation = tbl.LayoutGeneration(),
     });
     in_sc = in_sc + rd::QualifySchema(tbl.GetSchema(), rel);
+    rel_schemas.try_emplace(rel, tbl.GetSchema());
   }
 
   vector<Expr> kept_conjuncts;
@@ -1651,6 +1654,15 @@ optional<feedback::FeedbackKey> TryBuildCeFeedbackKey(
         return nullopt;
       }
       kept_conjuncts.push_back(c);
+    }
+    // The optimizer closes inner-join equivalence classes
+    // (`tree_equivalence_propagate`) and looks feedback up by the closed
+    // conjunct set, so record under the same closure.
+    if (query.outer_joins_.empty() && query.join_tree_ == nullptr) {
+      for (Expr& eq :
+           normalize::TransitiveEquiJoinClosure(kept_conjuncts, rel_schemas)) {
+        kept_conjuncts.push_back(std::move(eq));
+      }
     }
     if (spec_out != nullptr) {
       auto collect_slots = [](const Expr& e, unordered_set<size_t>* out) {
