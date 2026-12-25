@@ -221,7 +221,7 @@ class ImplementationRulesTest : public ::testing::Test {
 TEST_F(ImplementationRulesTest, DefaultRuleSetHas44ConsolidatedRules) {
   const ImplementationRuleSet& rules = DefaultImplementationRules();
 
-  EXPECT_EQ(rules.Rules().size(), 26U);
+  EXPECT_EQ(rules.Rules().size(), 27U);
   for (const std::string_view present : {"dummy_scan",
                                          "free_join",
                                          "values",
@@ -231,6 +231,7 @@ TEST_F(ImplementationRulesTest, DefaultRuleSetHas44ConsolidatedRules) {
                                          "recursive_cte",
                                          "cte",
                                          "scan",
+                                         "vector_search",
                                          "selection",
                                          "sample",
                                          "projection",

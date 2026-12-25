@@ -361,8 +361,9 @@ TEST_F(SqlRuleReachabilityTest, DefaultStackCoversLogicalRboAndPhysicalRules) {
   EXPECT_TRUE(capture.applied_rules.contains("rbo:simplify_projections"));
   EXPECT_TRUE(capture.applied_rules.contains("rbo:simplify_sorts_and_limits"));
 
-  ASSERT_EQ(DefaultImplementationRules().Rules().size(), 26U);
+  ASSERT_EQ(DefaultImplementationRules().Rules().size(), 27U);
   EXPECT_TRUE(DefaultImplementationRules().Contains("scan"));
+  EXPECT_TRUE(DefaultImplementationRules().Contains("vector_search"));
   EXPECT_TRUE(DefaultImplementationRules().Contains("set_operation"));
   EXPECT_TRUE(DefaultImplementationRules().Contains("cte"));
   EXPECT_TRUE(DefaultImplementationRules().Contains("hash_join"));
