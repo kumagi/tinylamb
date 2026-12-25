@@ -3761,6 +3761,76 @@ bool IsAlwaysNonTruthy(const Expr& e) {  // NOLINT(misc-no-recursion)
   return false;
 }
 
+bool IsAlwaysTrueStrict(const Expr& e);  // NOLINT(misc-no-recursion)
+
+bool IsAlwaysFalseStrict(const Expr& e) {  // NOLINT(misc-no-recursion)
+  if (!e) {
+    return false;
+  }
+  if (e->Type() == TT::kConstantValue) {
+    return !ValOf(e).IsNull() && !ValOf(e).Truthy();
+  }
+  if (e->Type() == TT::kUnaryExp) {
+    const auto& u = e->AsUnaryExpression();
+    if (u.Op() == UO::kNot) {
+      return IsAlwaysTrueStrict(u.Child());
+    }
+    if (u.Op() == UO::kIsNotNull && u.Child() &&
+        u.Child()->Type() == TT::kConstantValue) {
+      return ValOf(u.Child()).IsNull();
+    }
+    if (rd::OneOf(u.Op(), UO::kIsTrue, UO::kIsFalse) && u.Child() &&
+        u.Child()->Type() == TT::kConstantValue && ValOf(u.Child()).IsNull()) {
+      return true;
+    }
+    return false;
+  }
+  if (e->Type() == TT::kBinaryExp) {
+    const auto& b = e->AsBinaryExpression();
+    if (b.Op() == BO::kAnd) {
+      return IsAlwaysFalseStrict(b.Left()) || IsAlwaysFalseStrict(b.Right());
+    }
+    if (b.Op() == BO::kOr) {
+      return IsAlwaysFalseStrict(b.Left()) && IsAlwaysFalseStrict(b.Right());
+    }
+  }
+  return false;
+}
+
+bool IsAlwaysTrueStrict(const Expr& e) {  // NOLINT(misc-no-recursion)
+  if (!e) {
+    return false;
+  }
+  if (e->Type() == TT::kConstantValue) {
+    return !ValOf(e).IsNull() && ValOf(e).Truthy();
+  }
+  if (e->Type() == TT::kUnaryExp) {
+    const auto& u = e->AsUnaryExpression();
+    if (u.Op() == UO::kNot) {
+      return IsAlwaysFalseStrict(u.Child());
+    }
+    if (u.Op() == UO::kIsNull && u.Child() &&
+        u.Child()->Type() == TT::kConstantValue) {
+      return ValOf(u.Child()).IsNull();
+    }
+    if (rd::OneOf(u.Op(), UO::kIsNotTrue, UO::kIsNotFalse) && u.Child() &&
+        u.Child()->Type() == TT::kConstantValue && ValOf(u.Child()).IsNull()) {
+      return true;
+    }
+    return false;
+  }
+  if (e->Type() == TT::kBinaryExp) {
+    const auto& b = e->AsBinaryExpression();
+    if (b.Op() == BO::kAnd) {
+      return IsAlwaysTrueStrict(b.Left()) && IsAlwaysTrueStrict(b.Right());
+    }
+    if (b.Op() == BO::kOr) {
+      return IsAlwaysTrueStrict(b.Left()) || IsAlwaysTrueStrict(b.Right());
+    }
+  }
+  return false;
+}
+
 bool ExprAllPureNoThrow(const Expr& e, const Schema& sc) {
   if (!e || ContainsParameterSlot(e) || ExpressionContainsQuery(e)) {
     return false;
@@ -3939,12 +4009,100 @@ void SimplifyLogicalTreeExpressions(
   }
 }
 
+struct CheckConjunctInfo {
+  Expr qck;
+  bool null_cols_known{false};
+  std::vector<Col> null_cols;
+  std::vector<Col> residual_null_cols;
+  bool touches_double_or_ci{false};
+};
+
+bool ExprTouchesDoubleOrCi(const Expr& e, const Schema& sc) {
+  if (!e) {
+    return false;
+  }
+  for (const Col& cn : e->TouchedColumns()) {
+    const int off = sc.Offset(cn);
+    if (off >= 0) {
+      const Column& c = sc.GetColumn(static_cast<size_t>(off));
+      if (c.Type() == VT::kDouble ||
+          c.GetCollation() ==
+              static_cast<uint8_t>(Collation::kCaseInsensitive)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool CheckColsEquiCompatible(const Column& a, const Column& b) {
+  if (a.Type() != b.Type() || a.IsUnsigned() != b.IsUnsigned() ||
+      a.IsBool() != b.IsBool() || a.IntegerBits() != b.IntegerBits() ||
+      a.GetCollation() != b.GetCollation() ||
+      a.NumericPrecision() != b.NumericPrecision() ||
+      a.NumericScale() != b.NumericScale() || a.IsVector() || b.IsVector()) {
+    return false;
+  }
+  return !rd::OneOf(a.Type(), VT::kNull, VT::kDouble, VT::kArray, VT::kStruct);
+}
+
+Expr ReplaceSingleRelCol(const Expr& e, const Col& from,
+                         const Col& to) {  // NOLINT(misc-no-recursion)
+  if (!e) {
+    return e;
+  }
+  if (e->Type() == TT::kColumnValue) {
+    const Col& cn = ColOf(e);
+    if (IdentifierEquals(cn.name, from.name) &&
+        (cn.schema.empty() || IdentifierEquals(cn.schema, from.schema))) {
+      return ColumnValueExp(to);
+    }
+    return e;
+  }
+  std::vector<Expr> kids = ExpressionChildren(e);
+  bool changed = false;
+  for (Expr& k : kids) {
+    Expr nk = ReplaceSingleRelCol(k, from, to);
+    if (nk.get() != k.get()) {
+      k = std::move(nk);
+      changed = true;
+    }
+  }
+  return changed ? WithExpressionChildren(e, std::move(kids)) : e;
+}
+
+bool IsSimpleConstCmpOnCol(const Expr& e, const Col& col, ValueType col_vt) {
+  if (!e || e->Type() != TT::kBinaryExp || ContainsParameterSlot(e)) {
+    return false;
+  }
+  const auto& b = e->AsBinaryExpression();
+  if (!rd::OneOf(b.Op(), BO::kEquals, BO::kNotEquals, BO::kLessThan,
+                 BO::kLessThanEquals, BO::kGreaterThan,
+                 BO::kGreaterThanEquals)) {
+    return false;
+  }
+  const auto matches = [&](const Expr& lhs, const Expr& rhs) {
+    if (!IsCol(lhs) || !rhs || rhs->Type() != TT::kConstantValue) {
+      return false;
+    }
+    const Col& cn = ColOf(lhs);
+    const Value& v = ValOf(rhs);
+    return IdentifierEquals(cn.name, col.name) &&
+           (cn.schema.empty() || IdentifierEquals(cn.schema, col.schema)) &&
+           !v.IsNull() && v.type == col_vt;
+  };
+  return matches(b.Left(), b.Right()) || matches(b.Right(), b.Left());
+}
+
 StatusOr<size_t>
-FoldCheckConstraintContradictions(  // NOLINT(misc-no-recursion)
+FoldCheckConstraintContradictionsImpl(  // NOLINT(misc-no-recursion)
     std::unique_ptr<normalize::LogicalNode>* node_ptr,
     const std::unordered_map<Str, std::shared_ptr<Table>>& tables,
     const ExpressionRuleSet& expr_rules,
-    const std::unordered_map<Str, std::vector<CheckConstraintCheck>>& decoded) {
+    const std::unordered_map<Str, std::vector<CheckConstraintCheck>>& decoded,
+    bool inside_inner_block) {
+  constexpr size_t kMaxJointCheckConjuncts = 32;
+  constexpr size_t kMaxPropagatedPerScan = 8;
   if (node_ptr == nullptr || !*node_ptr) {
     return size_t{0};
   }
@@ -3952,6 +4110,78 @@ FoldCheckConstraintContradictions(  // NOLINT(misc-no-recursion)
   if (node.expr.operation == Op::kEmpty || node.sample_barrier) {
     return size_t{0};
   }
+  const auto collect_rel_checks =
+      [&](const Str& rel, const Schema& phys_sc, const Schema& rel_sc,
+          std::vector<bool>* col_not_null,
+          std::vector<CheckConjunctInfo>* out) -> Status {
+    col_not_null->assign(rel_sc.ColumnCount(), false);
+    for (size_t ci = 0; ci < rel_sc.ColumnCount(); ++ci) {
+      (*col_not_null)[ci] = rel_sc.GetColumn(ci).IsNotNull();
+    }
+    const auto ck_it = decoded.find(rel);
+    if (ck_it == decoded.end() || ck_it->second.empty()) {
+      return Status::kSuccess;
+    }
+    const ExpressionRuleSet val_rules = expr_rules.FilterValueContext();
+    ExpressionRewriter val_rw(val_rules);
+    val_rw.set_schema(&rel_sc, /*trust_not_null=*/false);
+    auto rejects_null_strict = [&](const Expr& qck,
+                                   const Col& col) -> StatusOr<bool> {
+      const Expr sub = SubstituteColWithNull(qck, col);
+      if (IsAlwaysFalseStrict(sub)) {
+        return true;
+      }
+      auto rw_or = val_rw.TryRewrite(sub, RewriteContext::kValue);
+      if (!rw_or.HasValue()) {
+        if (rw_or.GetStatus().GetCode() == StatusCode::kInvalidArgument) {
+          return false;
+        }
+        return rw_or.GetStatus();
+      }
+      return IsAlwaysFalseStrict(rw_or.Value());
+    };
+    for (const CheckConstraintCheck& ck : ck_it->second) {
+      if (!ck.expr || !ExprAllPureNoThrow(ck.expr, phys_sc)) {
+        continue;
+      }
+      // In SQL 3VL, (a AND b) IS NOT FALSE iff (a IS NOT FALSE) AND
+      // (b IS NOT FALSE), so each conjunct is independently enforceable.
+      for (const Expr& raw_conj : SplitConjuncts(ck.expr)) {
+        Expr qck = QualifyCheckExprForRel(raw_conj, rel);
+        CheckConjunctInfo info;
+        info.touches_double_or_ci = ExprTouchesDoubleOrCi(qck, rel_sc);
+        info.null_cols_known =
+            CollectNullCauseCols(qck, rel_sc, &info.null_cols);
+        for (const Col& tc : qck->TouchedColumns()) {
+          const int off = rel_sc.Offset(tc);
+          if (off >= 0 && !(*col_not_null)[static_cast<size_t>(off)]) {
+            ASSIGN_OR_RETURN(
+                bool, rej,
+                rejects_null_strict(
+                    qck, rel_sc.GetColumn(static_cast<size_t>(off)).Name()));
+            if (rej) {
+              (*col_not_null)[static_cast<size_t>(off)] = true;
+            }
+          }
+        }
+        info.qck = std::move(qck);
+        out->push_back(std::move(info));
+      }
+    }
+    for (CheckConjunctInfo& info : *out) {
+      if (!info.null_cols_known) {
+        continue;
+      }
+      for (const Col& c : info.null_cols) {
+        const int off = rel_sc.Offset(c);
+        if (off >= 0 && !(*col_not_null)[static_cast<size_t>(off)]) {
+          info.residual_null_cols.push_back(c);
+        }
+      }
+    }
+    return Status::kSuccess;
+  };
+
   if (node.expr.operation == Op::kScan && node.scan_filter &&
       !node.relations.empty() && node.relations.size() == 1) {
     const Str& rel = node.relations[0];
@@ -3991,54 +4221,80 @@ FoldCheckConstraintContradictions(  // NOLINT(misc-no-recursion)
               SimplifyFilter(rewritten ? rewritten : cond, rel_sc);
           return IsAlwaysNonTruthy(simplified);
         };
-        for (const CheckConstraintCheck& ck : ck_it->second) {
-          if (!ck.expr || !ExprAllPureNoThrow(ck.expr, phys_sc)) {
+        std::vector<bool> col_not_null;
+        std::vector<CheckConjunctInfo> check_infos;
+        RETURN_IF_FAIL(collect_rel_checks(rel, phys_sc, rel_sc, &col_not_null,
+                                          &check_infos));
+        auto fold_scan_empty = [&]() {
+          const bool bl = node.branch_local;
+          const bool sb = node.sample_barrier;
+          *node_ptr = normalize::MakeUnaryLogicalNode(
+              LE{.operation = Op::kEmpty}, std::move(*node_ptr), "check_empty");
+          (*node_ptr)->branch_local = bl;
+          (*node_ptr)->sample_barrier = sb;
+          return size_t{1};
+        };
+        // Cache whether `node.scan_filter` rejects NULL for each nullable col.
+        std::vector<int8_t> filter_rej_null(rel_sc.ColumnCount(), -1);
+        auto filter_rejects_null_col = [&](const Col& col) -> StatusOr<bool> {
+          const int off = rel_sc.Offset(col);
+          if (off < 0) {
+            return false;
+          }
+          const auto idx = static_cast<size_t>(off);
+          if (col_not_null[idx]) {
+            return true;
+          }
+          if (filter_rej_null[idx] < 0) {
+            ASSIGN_OR_RETURN(bool, dead,
+                             branch_impossible(
+                                 SubstituteColWithNull(node.scan_filter, col)));
+            filter_rej_null[idx] = dead ? 1 : 0;
+          }
+          return filter_rej_null[idx] == 1;
+        };
+        // Single-conjunct contradiction check (also handles disjunctive CHECKs
+        // and respects CHECK-proven NOT NULL columns from sibling conjuncts).
+        std::vector<Expr> active_qcks;
+        for (const CheckConjunctInfo& info : check_infos) {
+          if (!info.null_cols_known) {
             continue;
           }
-          // In SQL 3VL, (a AND b) IS NOT FALSE iff (a IS NOT FALSE) AND
-          // (b IS NOT FALSE), so each conjunct is independently enforceable.
-          for (const Expr& raw_conj : SplitConjuncts(ck.expr)) {
-            const Expr qck = QualifyCheckExprForRel(raw_conj, rel);
-            // SQL CHECK(p) allows p IS TRUE or p IS NULL (rejects only FALSE).
-            // Contradiction holds iff filter is impossible both when p is TRUE
-            // and for every column whose NULL can make p evaluate to NULL.
-            ASSIGN_OR_RETURN(bool, true_dead,
-                             branch_impossible(BinaryExpressionExp(
-                                 qck, BO::kAnd, node.scan_filter)));
-            if (!true_dead) {
-              continue;
+          bool null_dead = true;
+          for (const Col& col : info.residual_null_cols) {
+            ASSIGN_OR_RETURN(bool, dead, filter_rejects_null_col(col));
+            if (!dead) {
+              null_dead = false;
+              break;
             }
-            std::vector<Col> null_cols;
-            if (!CollectNullCauseCols(qck, rel_sc, &null_cols)) {
-              continue;
-            }
-            bool null_dead = true;
-            for (const Col& col : null_cols) {
-              ASSIGN_OR_RETURN(bool, dead,
-                               branch_impossible(SubstituteColWithNull(
-                                   node.scan_filter, col)));
-              if (!dead) {
-                null_dead = false;
-                break;
-              }
-            }
-            if (null_dead) {
-              const bool bl = node.branch_local;
-              const bool sb = node.sample_barrier;
-              *node_ptr = normalize::MakeUnaryLogicalNode(
-                  LE{.operation = Op::kEmpty}, std::move(*node_ptr),
-                  "check_empty");
-              (*node_ptr)->branch_local = bl;
-              (*node_ptr)->sample_barrier = sb;
-              return size_t{1};
-            }
+          }
+          if (!null_dead) {
+            continue;
+          }
+          ASSIGN_OR_RETURN(bool, true_dead,
+                           branch_impossible(BinaryExpressionExp(
+                               info.qck, BO::kAnd, node.scan_filter)));
+          if (true_dead) {
+            return fold_scan_empty();
+          }
+          if (active_qcks.size() < kMaxJointCheckConjuncts) {
+            active_qcks.push_back(info.qck);
+          }
+        }
+        // Joint contradiction check across all CHECK conjuncts that must hold
+        // TRUE on every row surviving `node.scan_filter`.
+        if (active_qcks.size() >= 2) {
+          Expr combined = BinaryExpressionExp(CombineConjuncts(active_qcks),
+                                              BO::kAnd, node.scan_filter);
+          ASSIGN_OR_RETURN(bool, joint_dead,
+                           branch_impossible(std::move(combined)));
+          if (joint_dead) {
+            return fold_scan_empty();
           }
         }
         // Tautology removal: drop any conjunct `f` of `scan_filter` implied by
-        // an enforced CHECK conjunct `p` (when every column that can make `p`
-        // NULL is declared NOT NULL, or `f` itself holds on those NULL cases,
-        // and `p AND NOT f` is always non-truthy while `f` is non-NULL under
-        // `p`).
+        // the enforced CHECK conjuncts (jointly or individually), accounting
+        // for columns proven NOT NULL by sibling CHECK conjuncts.
         const auto conjs = SplitConjuncts(node.scan_filter);
         auto is_always_truthy = [&](const Expr& cond) -> StatusOr<bool> {
           auto rw_or = rw.TryRewrite(cond, RewriteContext::kPredicate);
@@ -4055,71 +4311,47 @@ FoldCheckConstraintContradictions(  // NOLINT(misc-no-recursion)
           return target && target->Type() == TT::kConstantValue &&
                  !ValOf(target).IsNull() && ValOf(target).Truthy();
         };
+        std::vector<Expr> definite_taut_qcks;
+        for (const CheckConjunctInfo& info : check_infos) {
+          if (!info.touches_double_or_ci && info.null_cols_known &&
+              info.residual_null_cols.empty() &&
+              definite_taut_qcks.size() < kMaxJointCheckConjuncts) {
+            definite_taut_qcks.push_back(info.qck);
+          }
+        }
+        const Expr joint_definite = definite_taut_qcks.empty()
+                                        ? Expr{}
+                                        : CombineConjuncts(definite_taut_qcks);
         std::vector<Expr> kept;
         kept.reserve(conjs.size());
         size_t dropped = 0;
-        auto touches_double_or_ci = [&](const Expr& e) {
-          for (const Col& cn : e->TouchedColumns()) {
-            const int off = rel_sc.Offset(cn);
-            if (off >= 0) {
-              const Column& c = rel_sc.GetColumn(static_cast<size_t>(off));
-              if (c.Type() == VT::kDouble ||
-                  c.GetCollation() ==
-                      static_cast<uint8_t>(Collation::kCaseInsensitive)) {
-                return true;
-              }
-            }
-          }
-          return false;
+        auto col_is_not_null = [&](const Col& c) {
+          const int off = rel_sc.Offset(c);
+          return off >= 0 && col_not_null[static_cast<size_t>(off)];
         };
         for (const Expr& f : conjs) {
-          if (touches_double_or_ci(f)) {
+          if (ExprTouchesDoubleOrCi(f, rel_sc)) {
             kept.push_back(f);
             continue;
           }
+          std::vector<Col> f_null_cols;
+          const bool f_nc_ok = CollectNullCauseCols(f, rel_sc, &f_null_cols);
           bool tautology = false;
-          for (const CheckConstraintCheck& ck : ck_it->second) {
-            if (!ck.expr || !ExprAllPureNoThrow(ck.expr, phys_sc)) {
-              continue;
-            }
-            for (const Expr& raw_conj : SplitConjuncts(ck.expr)) {
-              const Expr qck = QualifyCheckExprForRel(raw_conj, rel);
-              if (touches_double_or_ci(qck)) {
-                continue;
-              }
-              std::vector<Col> null_cols;
-              if (!CollectNullCauseCols(qck, rel_sc, &null_cols)) {
-                continue;
-              }
-              std::vector<Col> f_null_cols;
-              if (!CollectNullCauseCols(f, rel_sc, &f_null_cols)) {
-                continue;
-              }
-              bool f_null_possible = false;
-              for (const Col& col : f_null_cols) {
-                const int off = rel_sc.Offset(col);
-                if (off >= 0 &&
-                    rel_sc.GetColumn(static_cast<size_t>(off)).IsNotNull()) {
-                  continue;
-                }
-                ASSIGN_OR_RETURN(
-                    bool, p_dead_on_null,
-                    branch_impossible(SubstituteColWithNull(qck, col)));
-                if (!p_dead_on_null) {
-                  f_null_possible = true;
-                  break;
-                }
-              }
-              if (f_null_possible) {
+          if (f_nc_ok && joint_definite &&
+              rg::all_of(f_null_cols, col_is_not_null)) {
+            const Expr neg_f = UnaryExpressionExp(f, UO::kNot);
+            ASSIGN_OR_RETURN(bool, neg_dead,
+                             branch_impossible(BinaryExpressionExp(
+                                 joint_definite, BO::kAnd, neg_f)));
+            tautology = neg_dead;
+          }
+          if (!tautology && f_nc_ok) {
+            for (const CheckConjunctInfo& info : check_infos) {
+              if (info.touches_double_or_ci || !info.null_cols_known) {
                 continue;
               }
               bool null_ok = true;
-              for (const Col& col : null_cols) {
-                const int off = rel_sc.Offset(col);
-                if (off >= 0 &&
-                    rel_sc.GetColumn(static_cast<size_t>(off)).IsNotNull()) {
-                  continue;
-                }
+              for (const Col& col : info.residual_null_cols) {
                 ASSIGN_OR_RETURN(
                     bool, f_true_on_null,
                     is_always_truthy(SubstituteColWithNull(f, col)));
@@ -4131,19 +4363,27 @@ FoldCheckConstraintContradictions(  // NOLINT(misc-no-recursion)
               if (!null_ok) {
                 continue;
               }
-              // Under `qck` (TRUE), `f` is non-NULL; it is always TRUE iff
-              // `qck AND (NOT f)` is impossible.
+              bool f_null_possible = false;
+              for (const Col& col : f_null_cols) {
+                if (col_is_not_null(col) ||
+                    rg::find(info.residual_null_cols, col) !=
+                        info.residual_null_cols.end()) {
+                  continue;
+                }
+                f_null_possible = true;
+                break;
+              }
+              if (f_null_possible) {
+                continue;
+              }
               const Expr neg_f = UnaryExpressionExp(f, UO::kNot);
-              ASSIGN_OR_RETURN(
-                  bool, neg_dead,
-                  branch_impossible(BinaryExpressionExp(qck, BO::kAnd, neg_f)));
+              ASSIGN_OR_RETURN(bool, neg_dead,
+                               branch_impossible(BinaryExpressionExp(
+                                   info.qck, BO::kAnd, neg_f)));
               if (neg_dead) {
                 tautology = true;
                 break;
               }
-            }
-            if (tautology) {
-              break;
             }
           }
           if (tautology) {
@@ -4162,14 +4402,330 @@ FoldCheckConstraintContradictions(  // NOLINT(misc-no-recursion)
     }
     return size_t{0};
   }
+  const bool is_inner_join_op =
+      (node.expr.operation == Op::kJoin && node.expr.join_type == 0) ||
+      node.expr.operation == Op::kCrossJoin;
+  const bool child_in_inner =
+      is_inner_join_op ||
+      (inside_inner_block && node.expr.operation == Op::kSelection);
   size_t folded = 0;
   for (auto& kid : node.kids) {
-    ASSIGN_OR_RETURN(
-        size_t, sub,
-        FoldCheckConstraintContradictions(&kid, tables, expr_rules, decoded));
+    ASSIGN_OR_RETURN(size_t, sub,
+                     FoldCheckConstraintContradictionsImpl(
+                         &kid, tables, expr_rules, decoded, child_in_inner));
     folded += sub;
   }
+  // At the root of a maximal pure inner-join block, propagate single-column
+  // CHECK bounds and fold contradictions across inner equi-join equivalence
+  // classes (inner `a.x = b.y` rejects NULL on both sides).
+  if (is_inner_join_op && !inside_inner_block && !decoded.empty()) {
+    struct ScanEntry {
+      normalize::LogicalNode* node{nullptr};
+      Schema phys_sc;
+      Schema rel_sc;
+      std::vector<bool> col_not_null;
+      std::vector<CheckConjunctInfo> checks;
+      bool has_checks{false};
+      bool filter_safe{true};
+    };
+    std::unordered_map<Str, ScanEntry> scans;
+    bool dup_rel = false;
+    bool any_checks = false;
+    bool all_preds_safe = true;
+    std::vector<std::pair<Col, Col>> eq_pairs;
+    auto collect_block = [&](auto& self, normalize::LogicalNode* cur) -> void {
+      if (cur == nullptr || dup_rel || cur->sample_barrier ||
+          cur->branch_local || cur->expr.operation == Op::kEmpty) {
+        return;
+      }
+      const Op op = cur->expr.operation;
+      if (op == Op::kScan && cur->relations.size() == 1) {
+        const Str& rel = cur->relations[0];
+        const auto tit = tables.find(rel);
+        if (tit == tables.end() || tit->second == nullptr) {
+          return;
+        }
+        const Schema& psc = tit->second->GetSchema();
+        Schema rsc = BuildRelSchema(psc, rel, /*qualify=*/true, nullptr);
+        bool fsafe = true;
+        if (cur->scan_filter) {
+          for (const Expr& c : SplitConjuncts(cur->scan_filter)) {
+            if (!ExprAllPureNoThrow(c, rsc)) {
+              fsafe = false;
+              all_preds_safe = false;
+              break;
+            }
+          }
+        }
+        const bool hc = decoded.contains(rel) && !decoded.at(rel).empty();
+        any_checks = any_checks || hc;
+        auto [it, ins] = scans.emplace(rel, ScanEntry{.node = cur,
+                                                      .phys_sc = psc,
+                                                      .rel_sc = std::move(rsc),
+                                                      .has_checks = hc,
+                                                      .filter_safe = fsafe});
+        if (!ins) {
+          dup_rel = true;
+        }
+        return;
+      }
+      const bool cur_inner =
+          (op == Op::kJoin && cur->expr.join_type == 0) || op == Op::kCrossJoin;
+      if (!cur_inner && op != Op::kSelection) {
+        return;
+      }
+      if (cur->expr.predicate && *cur->expr.predicate) {
+        for (const Expr& c : SplitConjuncts(*cur->expr.predicate)) {
+          if (IsBin(c, BO::kEquals) && IsCol(BinOf(c).Left()) &&
+              IsCol(BinOf(c).Right())) {
+            eq_pairs.emplace_back(ColOf(BinOf(c).Left()),
+                                  ColOf(BinOf(c).Right()));
+          } else if (c && SummarizeEffects(c).may_throw) {
+            all_preds_safe = false;
+          }
+        }
+      }
+      for (auto& k : cur->kids) {
+        self(self, k.get());
+      }
+    };
+    collect_block(collect_block, &node);
+    if (!dup_rel && any_checks && !eq_pairs.empty()) {
+      for (auto& [rel, entry] : scans) {
+        if (entry.has_checks) {
+          RETURN_IF_FAIL(collect_rel_checks(rel, entry.phys_sc, entry.rel_sc,
+                                            &entry.col_not_null,
+                                            &entry.checks));
+        }
+      }
+      std::unordered_map<Str, size_t> col_ids;
+      std::vector<Col> id_cols;
+      std::vector<size_t> dsu;
+      auto get_col = [&](const Col& c) -> size_t {
+        const Str key = AsciiToLower(c.schema) + "." + AsciiToLower(c.name);
+        const auto [it, ins] = col_ids.emplace(key, dsu.size());
+        if (ins) {
+          dsu.push_back(it->second);
+          id_cols.push_back(c);
+        }
+        return it->second;
+      };
+      auto dsu_find = [&](size_t x) {
+        while (dsu[x] != x) {
+          dsu[x] = dsu[dsu[x]];
+          x = dsu[x];
+        }
+        return x;
+      };
+      auto resolve_member = [&](const Col& raw) -> Opt<std::pair<Col, Column>> {
+        if (raw.name.empty() || raw.name == "*") {
+          return nullopt;
+        }
+        if (!raw.schema.empty()) {
+          const auto sit = scans.find(raw.schema);
+          if (sit == scans.end()) {
+            return nullopt;
+          }
+          const int off = sit->second.rel_sc.Offset(Col("", raw.name));
+          if (off < 0) {
+            return nullopt;
+          }
+          const Column& cm =
+              sit->second.rel_sc.GetColumn(static_cast<size_t>(off));
+          return std::pair{Col(sit->first, cm.Name().name), cm};
+        }
+        Opt<std::pair<Col, Column>> hit;
+        for (const auto& [rel, entry] : scans) {
+          const int off = entry.rel_sc.Offset(Col("", raw.name));
+          if (off >= 0) {
+            if (hit.has_value()) {
+              return nullopt;
+            }
+            const Column& cm = entry.rel_sc.GetColumn(static_cast<size_t>(off));
+            hit = std::pair{Col(rel, cm.Name().name), cm};
+          }
+        }
+        return hit;
+      };
+      for (const auto& [lc, rc] : eq_pairs) {
+        const auto lm = resolve_member(lc);
+        const auto rm = resolve_member(rc);
+        if (!lm || !rm || !CheckColsEquiCompatible(lm->second, rm->second)) {
+          continue;
+        }
+        const size_t a = dsu_find(get_col(lm->first));
+        const size_t b = dsu_find(get_col(rm->first));
+        if (a != b) {
+          dsu[b] = a;
+        }
+      }
+      std::unordered_map<size_t, std::vector<Col>> classes;
+      for (size_t i = 0; i < dsu.size(); ++i) {
+        classes[dsu_find(i)].push_back(id_cols[i]);
+      }
+      auto touches_only_col = [](const Expr& e, const Col& c) {
+        const auto cols = e->TouchedColumns();
+        return !cols.empty() && rg::all_of(cols, [&](const Col& tc) {
+          return IdentifierEquals(tc.name, c.name) &&
+                 (tc.schema.empty() || IdentifierEquals(tc.schema, c.schema));
+        });
+      };
+      for (const auto& [root_id, members] : classes) {
+        (void)root_id;
+        if (members.size() < 2) {
+          continue;
+        }
+        const bool class_has_check = rg::any_of(members, [&](const Col& m) {
+          return scans.at(m.schema).has_checks;
+        });
+        if (!class_has_check) {
+          continue;
+        }
+        const Col& rep = members.front();
+        const ScanEntry& rep_entry = scans.at(rep.schema);
+        const int rep_off = rep_entry.rel_sc.Offset(Col("", rep.name));
+        if (rep_off < 0) {
+          continue;
+        }
+        const Column rep_col_meta =
+            rep_entry.rel_sc.GetColumn(static_cast<size_t>(rep_off));
+        const Schema ec_sc(rep.schema, {rep_col_meta});
+        ExpressionRewriter ec_rw(expr_rules);
+        ec_rw.set_schema(&ec_sc, /*trust_not_null=*/false);
+        auto ec_impossible = [&](const Expr& cond) -> StatusOr<bool> {
+          auto rw_or = ec_rw.TryRewrite(cond, RewriteContext::kPredicate);
+          if (!rw_or.HasValue()) {
+            if (rw_or.GetStatus().GetCode() == StatusCode::kInvalidArgument) {
+              return false;
+            }
+            return rw_or.GetStatus();
+          }
+          const Expr rewritten = rw_or.MoveValue();
+          if (IsAlwaysNonTruthy(rewritten)) {
+            return true;
+          }
+          const Expr simp = SimplifyFilter(rewritten ? rewritten : cond, ec_sc);
+          return IsAlwaysNonTruthy(simp);
+        };
+        std::vector<Expr> ec_conds;
+        std::vector<std::pair<Str, Expr>> simple_check_bounds;
+        for (const Col& m : members) {
+          const ScanEntry& me = scans.at(m.schema);
+          for (const CheckConjunctInfo& ci : me.checks) {
+            if (!ci.null_cols_known || ci.touches_double_or_ci ||
+                !touches_only_col(ci.qck, m)) {
+              continue;
+            }
+            const bool nulls_covered =
+                rg::all_of(ci.residual_null_cols, [&](const Col& nc) {
+                  return IdentifierEquals(nc.name, m.name) &&
+                         (nc.schema.empty() ||
+                          IdentifierEquals(nc.schema, m.schema));
+                });
+            if (!nulls_covered) {
+              continue;
+            }
+            Expr mapped = ReplaceSingleRelCol(ci.qck, m, rep);
+            if (ec_conds.size() < kMaxJointCheckConjuncts) {
+              ec_conds.push_back(mapped);
+            }
+            if (IsSimpleConstCmpOnCol(ci.qck, m, rep_col_meta.Type()) &&
+                simple_check_bounds.size() < kMaxJointCheckConjuncts) {
+              simple_check_bounds.emplace_back(m.schema, std::move(mapped));
+            }
+          }
+          if (me.filter_safe && me.node->scan_filter) {
+            for (const Expr& fc : SplitConjuncts(me.node->scan_filter)) {
+              if (fc && !ExprTouchesDoubleOrCi(fc, me.rel_sc) &&
+                  touches_only_col(fc, m) &&
+                  ec_conds.size() < kMaxJointCheckConjuncts) {
+                ec_conds.push_back(ReplaceSingleRelCol(fc, m, rep));
+              }
+            }
+          }
+        }
+        if (all_preds_safe && ec_conds.size() >= 2) {
+          ASSIGN_OR_RETURN(bool, dead,
+                           ec_impossible(CombineConjuncts(ec_conds)));
+          if (dead) {
+            const bool bl = node.branch_local;
+            const bool sb = node.sample_barrier;
+            *node_ptr = normalize::MakeUnaryLogicalNode(
+                LE{.operation = Op::kEmpty}, std::move(*node_ptr),
+                "check_join_empty");
+            (*node_ptr)->branch_local = bl;
+            (*node_ptr)->sample_barrier = sb;
+            return folded + 1;
+          }
+        }
+        // Propagate simple single-column CHECK bounds to peer scans in the EC
+        // when not already implied by the peer's own CHECKs and scan_filter.
+        for (const auto& [src_rel, rep_bound] : simple_check_bounds) {
+          for (const Col& dst : members) {
+            if (IdentifierEquals(dst.schema, src_rel)) {
+              continue;
+            }
+            ScanEntry& de = scans.at(dst.schema);
+            if (!de.filter_safe) {
+              continue;
+            }
+            const Expr dst_bound = ReplaceSingleRelCol(rep_bound, rep, dst);
+            ExpressionRewriter drw(expr_rules);
+            drw.set_schema(&de.rel_sc, /*trust_not_null=*/false);
+            std::vector<Expr> existing;
+            if (de.node->scan_filter) {
+              for (const Expr& fc : SplitConjuncts(de.node->scan_filter)) {
+                if (fc && touches_only_col(fc, dst)) {
+                  existing.push_back(fc);
+                }
+              }
+            }
+            if (existing.size() >= kMaxPropagatedPerScan) {
+              continue;
+            }
+            for (const CheckConjunctInfo& ci : de.checks) {
+              if (ci.null_cols_known && touches_only_col(ci.qck, dst) &&
+                  existing.size() < kMaxJointCheckConjuncts) {
+                existing.push_back(ci.qck);
+              }
+            }
+            bool implied = false;
+            if (!existing.empty()) {
+              const Expr test =
+                  BinaryExpressionExp(CombineConjuncts(existing), BO::kAnd,
+                                      UnaryExpressionExp(dst_bound, UO::kNot));
+              auto rw_or = drw.TryRewrite(test, RewriteContext::kPredicate);
+              if (rw_or.HasValue()) {
+                const Expr r = rw_or.MoveValue();
+                implied =
+                    IsAlwaysNonTruthy(r) ||
+                    IsAlwaysNonTruthy(SimplifyFilter(r ? r : test, de.rel_sc));
+              }
+            }
+            if (!implied) {
+              de.node->scan_filter =
+                  de.node->scan_filter
+                      ? BinaryExpressionExp(de.node->scan_filter, BO::kAnd,
+                                            dst_bound)
+                      : dst_bound;
+              de.node->is_base_group = false;
+              ++folded;
+            }
+          }
+        }
+      }
+    }
+  }
   return folded;
+}
+
+StatusOr<size_t> FoldCheckConstraintContradictions(
+    std::unique_ptr<normalize::LogicalNode>* node_ptr,
+    const std::unordered_map<Str, std::shared_ptr<Table>>& tables,
+    const ExpressionRuleSet& expr_rules,
+    const std::unordered_map<Str, std::vector<CheckConstraintCheck>>& decoded) {
+  return FoldCheckConstraintContradictionsImpl(
+      node_ptr, tables, expr_rules, decoded, /*inside_inner_block=*/false);
 }
 
 Status MaybeLoadFreshTlcsStats(const Table& tbl,

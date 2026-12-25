@@ -5538,6 +5538,70 @@ TEST_F(OptimizerTest,
   EXPECT_EQ(struct_rows[0][0], Value(int64_t{1}));
 }
 
+TEST_F(OptimizerTest, CompoundCheckAndCrossJoinCheckPropagation) {
+  (void)ExecSqlRows(*rs_,
+                    "CREATE TABLE ck_comp (id INT64 PRIMARY KEY, x INT64, "
+                    "CHECK (x > 0 AND x IS NOT NULL));");
+  (void)ExecSqlRows(*rs_, "INSERT INTO ck_comp VALUES (1, 1), (2, 5);");
+  (void)ExecSqlRows(*rs_,
+                    "CREATE TABLE ck_pair (id INT64 PRIMARY KEY, x INT64, "
+                    "CHECK (x >= 1), CHECK (x <= 1));");
+  (void)ExecSqlRows(*rs_, "INSERT INTO ck_pair VALUES (1, 1), (2, NULL);");
+  (void)ExecSqlRows(*rs_,
+                    "CREATE TABLE ck_hi (id INT64 PRIMARY KEY, k INT64, "
+                    "CHECK (k > 100));");
+  (void)ExecSqlRows(*rs_,
+                    "CREATE TABLE ck_lo (id INT64 PRIMARY KEY, k INT64, "
+                    "CHECK (k < 50));");
+  (void)ExecSqlRows(*rs_,
+                    "CREATE TABLE ck_plain (id INT64 PRIMARY KEY, k INT64);");
+  (void)ExecSqlRows(*rs_, "INSERT INTO ck_hi VALUES (1, 150), (2, NULL);");
+  (void)ExecSqlRows(*rs_, "INSERT INTO ck_lo VALUES (1, 10), (2, NULL);");
+  (void)ExecSqlRows(*rs_, "INSERT INTO ck_plain VALUES (1, 10), (2, 150);");
+
+  // Compound CHECK(x > 0 AND x IS NOT NULL) proves x > -1 is a tautology.
+  const std::string taut_plan =
+      ExecSqlExplain(*rs_, "EXPLAIN SELECT id FROM ck_comp WHERE x > -1;");
+  EXPECT_EQ(taut_plan.find("-1"), std::string::npos) << taut_plan;
+  EXPECT_EQ(ExecSqlRows(*rs_, "SELECT id FROM ck_comp WHERE x > -1;").size(),
+            2U);
+
+  // Separate CHECK(x >= 1), CHECK(x <= 1) jointly contradict x <> 1 (since
+  // x <> 1 rejects NULL), while keeping x IS NULL alive!
+  const std::string ne_plan =
+      ExecSqlExplain(*rs_, "EXPLAIN SELECT id FROM ck_pair WHERE x <> 1;");
+  EXPECT_NE(ne_plan.find("EmptyResult"), std::string::npos) << ne_plan;
+  const auto null_rows =
+      ExecSqlRows(*rs_, "SELECT id FROM ck_pair WHERE x IS NULL;");
+  ASSERT_EQ(null_rows.size(), 1U);
+  EXPECT_EQ(null_rows[0][0], Value(int64_t{2}));
+
+  // Cross-inner-equi-join CHECK contradiction folds the join to EmptyResult,
+  // even when both tables contain NULL rows (inner `=` rejects NULL).
+  const std::string join_dead = ExecSqlExplain(
+      *rs_, "EXPLAIN SELECT a.id FROM ck_hi a JOIN ck_lo b ON a.k = b.k;");
+  EXPECT_NE(join_dead.find("EmptyResult"), std::string::npos) << join_dead;
+  EXPECT_TRUE(
+      ExecSqlRows(*rs_, "SELECT a.id FROM ck_hi a JOIN ck_lo b ON a.k = b.k;")
+          .empty());
+
+  // Cross-inner-equi-join CHECK contradiction against peer WHERE filter.
+  const std::string join_where_dead = ExecSqlExplain(
+      *rs_,
+      "EXPLAIN SELECT a.id FROM ck_hi a JOIN ck_plain b ON a.k = b.k "
+      "WHERE b.k < 50;");
+  EXPECT_NE(join_where_dead.find("EmptyResult"), std::string::npos)
+      << join_where_dead;
+
+  // Non-contradictory peer inner join propagates CHECK bound k > 100 and keeps
+  // the matching row.
+  const auto join_ok = ExecSqlRows(
+      *rs_, "SELECT a.id, b.id FROM ck_hi a JOIN ck_plain b ON a.k = b.k;");
+  ASSERT_EQ(join_ok.size(), 1U);
+  EXPECT_EQ(join_ok[0][0], Value(int64_t{1}));
+  EXPECT_EQ(join_ok[0][1], Value(int64_t{2}));
+}
+
 TEST_F(OptimizerTest, CollatedSingletonStringNotInRetainsIn) {
   (void)ExecSqlRows(*rs_,
                     "CREATE TABLE coll_in_t (id INT64 PRIMARY KEY, "
