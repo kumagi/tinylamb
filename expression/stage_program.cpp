@@ -251,7 +251,8 @@ StageProgram StageProgram::BuildHtProbe(HtLayout layout, HtProbeOut out) {
     push(OpKind::kHash, 0);  // K14 canonical seed 0 (HashInt64)
   }
   push(OpKind::kHtProbe, static_cast<uint32_t>(layout));
-  if (out == HtProbeOut::kPairs || out == HtProbeOut::kFirstHitExpand) {
+  if (out == HtProbeOut::kPairs || out == HtProbeOut::kFirstHitExpand ||
+      out == HtProbeOut::kStarStep) {
     push(OpKind::kCompact, 0);
   }
   push(OpKind::kOutStore, static_cast<uint32_t>(out));

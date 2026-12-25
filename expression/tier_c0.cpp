@@ -5848,4 +5848,81 @@ void InsertBuildFlatAoS16TierC0(FlatAoS16Slot* slots, size_t mask,
   if (out_deferred_head != nullptr) *out_deferred_head = deferred_head;
 }
 
+size_t ProbeStarStepTierC0(StageProgram::HtLayout layout, const void* table_ptr,
+                           uint64_t param0, uint64_t param1,
+                           const LowProbe::Entry* entries, const int64_t* keys,
+                           const uint64_t* key_nulls,
+                           const uint32_t* key_row_map,
+                           const uint16_t* active_in, size_t count,
+                           bool invert_anti, uint16_t* out_surv_pos,
+                           uint32_t* out_build_row) noexcept {
+  constexpr uint32_t kDirectNil = std::numeric_limits<uint32_t>::max();
+  size_t out_n = 0;
+  for (size_t p = 0; p < count; ++p) {
+    const size_t logical_i = active_in != nullptr ? active_in[p] : p;
+    const uint32_t phys_i = key_row_map != nullptr
+                                ? key_row_map[logical_i]
+                                : static_cast<uint32_t>(logical_i);
+    const bool is_null =
+        phys_i == kNullRowIndex ||
+        (key_nulls != nullptr &&
+         ((key_nulls[phys_i >> 6U] >> (phys_i & 63U)) & 1ULL) != 0ULL);
+    if (is_null) {
+      if (invert_anti) {
+        out_surv_pos[out_n++] = static_cast<uint16_t>(p);
+      }
+      continue;
+    }
+    const int64_t k = keys[phys_i];
+    bool hit = false;
+    uint32_t brow = 0;
+    switch (layout) {
+      case StageProgram::HtLayout::kFlatAoS16: {
+        const auto* slots = static_cast<const FlatAoS16Slot*>(table_ptr);
+        const auto mask = static_cast<size_t>(param0);
+        const size_t head = ProbeFlatAoS16One(slots, mask, HashInt64(k), k);
+        if (head != SIZE_MAX) {
+          hit = true;
+          if (entries != nullptr)
+            brow = static_cast<uint32_t>(entries[head].row);
+        }
+        break;
+      }
+      case StageProgram::HtLayout::kDirectArray: {
+        const auto* heads = static_cast<const uint32_t*>(table_ptr);
+        const uint64_t off = static_cast<uint64_t>(k) - param0;
+        if (off <= param1) {
+          const uint32_t h = heads[static_cast<size_t>(off)];
+          if (h != kDirectNil) {
+            hit = true;
+            brow = h;
+          }
+        }
+        break;
+      }
+      case StageProgram::HtLayout::kBitset: {
+        const auto* bits = static_cast<const uint64_t*>(table_ptr);
+        const uint64_t off = static_cast<uint64_t>(k) - param0;
+        hit = off <= param1 &&
+              ((bits[static_cast<size_t>(off >> 6U)] >> (off & 63U)) & 1ULL) !=
+                  0ULL;
+        break;
+      }
+      case StageProgram::HtLayout::kSingleton: {
+        hit = (k == static_cast<int64_t>(param0));
+        brow = static_cast<uint32_t>(param1);
+        break;
+      }
+      case StageProgram::HtLayout::kSwiss16:
+        break;
+    }
+    if (hit != invert_anti) {
+      out_surv_pos[out_n] = static_cast<uint16_t>(p);
+      if (out_build_row != nullptr) out_build_row[out_n] = brow;
+      ++out_n;
+    }
+  }
+  return out_n;
+}
+
 }  // namespace tinylamb

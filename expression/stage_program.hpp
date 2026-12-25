@@ -294,6 +294,7 @@ struct StageProgram {
     kHeads = 0,           // One head entry per lane (`SIZE_MAX` on miss).
     kPairs = 1,           // Hit lanes only: (probe ordinal, build row).
     kFirstHitExpand = 2,  // L15: 1st hit inline; 1:N overflow to continuation.
+    kStarStep = 3,        // F1/L15: L1 u16 active-row probe step (star chain).
   };
   // Builds the canonical F1/L15 join-probe StageProgram:
   // `kScanCol(key) -> [kHash] -> kHtProbe(layout) -> [kCompact]

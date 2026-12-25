@@ -8943,5 +8943,213 @@ TEST(PipelineP3aTest, SingleWorkerTlcsRuntimeFilterCapsFullScanFallbackAt64K) {
   ASSERT_SUCCESS(reader.Abort());
 }
 
+TEST(PipelineP3aTest, F1StarJoinChainFusesProbesOverL1U16Boundary) {
+  const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
+  // 4-way star + snowflake join: fact ⋈ d1(direct) ⋈ d2(flat16, snowflake key
+  // from d1) ⋈ d3(semi/bitset), with a FilterOp on fact and BindOutputColumns,
+  // verified in both 1T and 4T parallel modes.
+  const std::string db_name = "p3a_star_chain_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  auto tx = db->BeginContext();
+
+  Schema fact_sc(
+      "fact", {Column("k1", ValueType::kInt64), Column("k3", ValueType::kInt64),
+               Column("amt", ValueType::kInt64)});
+  Schema d1_sc(
+      "d1", {Column("id1", ValueType::kInt64), Column("k2", ValueType::kInt64),
+             Column("v1", ValueType::kInt64)});
+  Schema d2_sc("d2", {Column("id2", ValueType::kInt64),
+                      Column("v2", ValueType::kInt64)});
+  Schema d3_sc("d3", {Column("id3", ValueType::kInt64)});
+
+  ASSIGN_OR_ASSERT_FAIL(Table, fact_tbl, db->CreateTable(tx, fact_sc));
+  ASSIGN_OR_ASSERT_FAIL(Table, d1_tbl, db->CreateTable(tx, d1_sc));
+  ASSIGN_OR_ASSERT_FAIL(Table, d2_tbl, db->CreateTable(tx, d2_sc));
+  ASSIGN_OR_ASSERT_FAIL(Table, d3_tbl, db->CreateTable(tx, d3_sc));
+
+  // d1: dense unique keys [0..99] -> DirectArray; k2 = id1 * 100000 (sparse).
+  for (int64_t i = 0; i < 100; ++i) {
+    ASSERT_SUCCESS(
+        d1_tbl.Insert(tx.txn_, Row({Value(i), Value(i * 100000), Value(i * 7)}))
+            .GetStatus());
+  }
+  // d2: sparse unique keys (every even id1 * 100000) -> FlatAoS16.
+  for (int64_t i = 0; i < 100; i += 2) {
+    ASSERT_SUCCESS(
+        d2_tbl.Insert(tx.txn_, Row({Value(i * 100000), Value(i * 11 + 3)}))
+            .GetStatus());
+  }
+  // d3: dense existence keys [0..49] -> Bitset for Semi join.
+  for (int64_t i = 0; i < 50; ++i) {
+    ASSERT_SUCCESS(d3_tbl.Insert(tx.txn_, Row({Value(i)})).GetStatus());
+  }
+  // fact: 4000 rows including NULL keys and filtered rows (`amt >= 500`).
+  int64_t expected_sum = 0;
+  size_t expected_cnt = 0;
+  for (int64_t r = 0; r < 4000; ++r) {
+    const bool null_k1 = (r % 29 == 0);
+    const bool null_k3 = (r % 31 == 0);
+    const int64_t k1 = r % 120;
+    const int64_t k3 = r % 80;
+    const int64_t amt = r % 1000;
+    ASSERT_SUCCESS(
+        fact_tbl
+            .Insert(tx.txn_, Row({null_k1 ? Value() : Value(k1),
+                                  null_k3 ? Value() : Value(k3), Value(amt)}))
+            .GetStatus());
+    if (!null_k1 && !null_k3 && amt >= 500 && k1 < 100 && (k1 % 2 == 0) &&
+        k3 < 50) {
+      ++expected_cnt;
+      expected_sum += amt + (k1 * 7) + (k1 * 11 + 3);
+    }
+  }
+  ASSERT_SUCCESS(tx.PreCommit());
+
+  auto run_star = [&](size_t workers) {
+    auto rtx = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, ft, rtx.GetTable("fact"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, t1, rtx.GetTable("d1"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, t2, rtx.GetTable("d2"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, t3, rtx.GetTable("d3"));
+
+    PipelineContext ctx(&rtx, QueryMemoryGrant{}, workers);
+    auto build_dim = [&](std::shared_ptr<Table> tbl, const Schema& sc,
+                         OocHashJoinSpec spec) {
+      auto jc = std::make_shared<OocHashJoinContext>(std::move(spec));
+      OocHashBuildSink sink(jc);
+      EXPECT_SUCCESS(sink.Init(&ctx, 1));
+      ParallelTableScanSource scan(tbl.get(), sc);
+      EXPECT_SUCCESS(scan.Open(&ctx));
+      TileArena arena;
+      TileView tile;
+      while (true) {
+        auto got = scan.NextTile(&ctx, arena, &tile, 1024);
+        EXPECT_SUCCESS(got.GetStatus());
+        if (!got.HasValue() || !got.Value()) break;
+        EXPECT_SUCCESS(sink.ConsumeTile(&ctx, 0, tile));
+        tile.Reset();
+        arena.Reset();
+      }
+      EXPECT_SUCCESS(sink.Combine(&ctx));
+      EXPECT_SUCCESS(sink.Finalize(&ctx).GetStatus());
+      return jc;
+    };
+
+    const Schema s1(
+        "s1",
+        {Column("k1", ValueType::kInt64), Column("k3", ValueType::kInt64),
+         Column("amt", ValueType::kInt64), Column("id1", ValueType::kInt64),
+         Column("k2", ValueType::kInt64), Column("v1", ValueType::kInt64)});
+    const Schema s2(
+        "s2",
+        {Column("k1", ValueType::kInt64), Column("k3", ValueType::kInt64),
+         Column("amt", ValueType::kInt64), Column("id1", ValueType::kInt64),
+         Column("k2", ValueType::kInt64), Column("v1", ValueType::kInt64),
+         Column("id2", ValueType::kInt64), Column("v2", ValueType::kInt64)});
+
+    OocHashJoinSpec spec1;
+    spec1.kind = JoinKind::kInner;
+    spec1.left_schema = fact_sc;
+    spec1.right_schema = d1_sc;
+    spec1.left_cols = {0};
+    spec1.right_cols = {0};
+    auto jc1 = build_dim(t1, d1_sc, spec1);
+
+    OocHashJoinSpec spec2;
+    spec2.kind = JoinKind::kInner;
+    spec2.left_schema = s1;
+    spec2.right_schema = d2_sc;
+    spec2.left_cols = {4};  // snowflake key: d1.k2
+    spec2.right_cols = {0};
+    auto jc2 = build_dim(t2, d2_sc, spec2);
+
+    OocHashJoinSpec spec3;
+    spec3.kind = JoinKind::kSemi;
+    spec3.left_schema = s2;
+    spec3.right_schema = d3_sc;
+    spec3.left_cols = {1};  // fact.k3
+    spec3.right_cols = {0};
+    auto jc3 = build_dim(t3, d3_sc, spec3);
+
+    auto fact_src =
+        std::make_shared<ParallelTableScanSource>(ft.get(), fact_sc);
+    Expression pred = BinaryExpressionExp(
+        ColumnValueExp("amt"), BinaryOperation::kGreaterThanEquals,
+        ConstantValueExp(Value(int64_t{500})));
+    auto filt = std::make_shared<FilterOp>(pred, fact_sc);
+
+    auto probe1 = std::make_shared<OocAdaptiveHashProbeSource>(
+        jc1, fact_src, std::vector<std::shared_ptr<PipelineOperator>>{filt},
+        "Star1");
+    auto probe2 = std::make_shared<OocAdaptiveHashProbeSource>(
+        jc2, probe1, std::vector<std::shared_ptr<PipelineOperator>>{}, "Star2");
+    auto probe3 = std::make_shared<OocAdaptiveHashProbeSource>(
+        jc3, probe2, std::vector<std::shared_ptr<PipelineOperator>>{}, "Star3");
+
+    // Output schema of probe3 (Semi): same as s2: [k1, k3, amt, id1, k2, v1,
+    // id2, v2] (slots 2=amt, 5=v1, 7=v2).
+    size_t got_cnt = 0;
+    int64_t got_sum = 0;
+    if (workers == 1) {
+      EXPECT_SUCCESS(probe3->Open(&ctx));
+      TileArena arena;
+      TileView out;
+      while (true) {
+        auto more = probe3->NextTile(&ctx, arena, &out, 1024);
+        EXPECT_SUCCESS(more.GetStatus());
+        if (!more.HasValue() || !more.Value()) break;
+        for (size_t r = 0; r < out.Size(); ++r) {
+          const Row row = out.RowAt(r);
+          ++got_cnt;
+          got_sum += row[2].AsInt64() + row[5].AsInt64() + row[7].AsInt64();
+        }
+        out.Reset();
+        arena.Reset();
+      }
+    } else {
+      EXPECT_SUCCESS(probe3->OpenParallel(&ctx, workers));
+      std::vector<size_t> wcnt(workers, 0);
+      std::vector<int64_t> wsum(workers, 0);
+      RunParallelTasks(workers, [&](size_t w) {
+        TileArena arena;
+        TileView out;
+        while (true) {
+          auto more = probe3->NextTileParallel(&ctx, w, arena, &out, 1024);
+          EXPECT_SUCCESS(more.GetStatus());
+          if (!more.HasValue() || !more.Value()) break;
+          for (size_t r = 0; r < out.Size(); ++r) {
+            const Row row = out.RowAt(r);
+            ++wcnt[w];
+            wsum[w] += row[2].AsInt64() + row[5].AsInt64() + row[7].AsInt64();
+          }
+          out.Reset();
+          arena.Reset();
+        }
+      });
+      for (size_t w = 0; w < workers; ++w) {
+        got_cnt += wcnt[w];
+        got_sum += wsum[w];
+      }
+    }
+
+    EXPECT_EQ(got_cnt, expected_cnt) << "workers=" << workers;
+    EXPECT_EQ(got_sum, expected_sum) << "workers=" << workers;
+    std::ostringstream oss;
+    probe3->DumpExplain(oss, 0);
+    const std::string ex = oss.str();
+    EXPECT_NE(ex.find("star_chain_fused_steps=3"), std::string::npos) << ex;
+    EXPECT_EQ(ex.find("ht_probe_cpp_fallback_rows="), std::string::npos) << ex;
+    if (JitInt64Kernels::Available()) {
+      EXPECT_NE(ex.find("ht_probe_llvm_rows="), std::string::npos) << ex;
+    }
+    ASSERT_SUCCESS(rtx.Abort());
+  };
+
+  run_star(1);
+  run_star(4);
+}
+
 }  // namespace
 }  // namespace tinylamb

@@ -22397,4 +22397,122 @@ TEST(JitTest, GroupedAggSoaTinyMidNdvAndDenseKeyUpsertParity) {
                    /*inject_oow=*/false, /*inject_miss=*/true);
 }
 
+TEST(JitTest,
+     F1L15ProbeStarStepMatchesTierC0AcrossLayoutsNullsSelectionAndAnti) {
+  if (!JitInt64Kernels::Available()) {
+    GTEST_SKIP() << "LLVM JIT disabled";
+  }
+  const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
+  const auto stage = JitHtProbeStage::Acquire();
+  ASSERT_TRUE(stage.has_value());
+
+  constexpr size_t kPhys = 320;
+  std::vector<int64_t> keys(kPhys);
+  std::vector<uint64_t> nulls((kPhys + 63) / 64, 0);
+  for (size_t i = 0; i < kPhys; ++i) {
+    keys[i] = static_cast<int64_t>((i * 13) % 70) - 5;
+    if ((i % 11) == 0) {
+      nulls[i >> 6] |= (uint64_t{1} << (i & 63U));
+    }
+  }
+  constexpr size_t kLog = 200;
+  std::vector<uint32_t> row_map(kLog);
+  for (size_t i = 0; i < kLog; ++i) {
+    row_map[i] =
+        (i % 17 == 0) ? kNullRowIndex : static_cast<uint32_t>((i * 3) % kPhys);
+  }
+  std::vector<uint16_t> active;
+  for (size_t i = 0; i < kLog; i += 2) {
+    active.push_back(static_cast<uint16_t>(i));
+  }
+
+  auto check_layout = [&](StageProgram::HtLayout layout, const void* tbl,
+                          uint64_t param0, uint64_t param1,
+                          const LowProbe::Entry* entries, bool with_build) {
+    for (bool use_nulls : {false, true}) {
+      for (bool use_map : {false, true}) {
+        for (bool use_active : {false, true}) {
+          for (bool anti : {false, true}) {
+            const size_t cnt =
+                use_active ? active.size() : (use_map ? kLog : kPhys);
+            std::vector<uint16_t> jit_surv(cnt), c0_surv(cnt);
+            std::vector<uint32_t> jit_br(cnt, 0), c0_br(cnt, 0);
+            uint32_t* jb = (with_build && !anti) ? jit_br.data() : nullptr;
+            uint32_t* cb = (with_build && !anti) ? c0_br.data() : nullptr;
+
+            const size_t jn = stage->ProbeStarStep(
+                layout, tbl, param0, param1, entries, keys.data(),
+                use_nulls ? nulls.data() : nullptr,
+                use_map ? row_map.data() : nullptr,
+                use_active ? active.data() : nullptr, cnt, anti,
+                jit_surv.data(), jb);
+            const size_t cn = ProbeStarStepTierC0(
+                layout, tbl, param0, param1, entries, keys.data(),
+                use_nulls ? nulls.data() : nullptr,
+                use_map ? row_map.data() : nullptr,
+                use_active ? active.data() : nullptr, cnt, anti, c0_surv.data(),
+                cb);
+
+            ASSERT_EQ(jn, cn);
+            jit_surv.resize(jn);
+            c0_surv.resize(cn);
+            EXPECT_EQ(jit_surv, c0_surv);
+            if (with_build && !anti) {
+              jit_br.resize(jn);
+              c0_br.resize(cn);
+              EXPECT_EQ(jit_br, c0_br);
+            }
+          }
+        }
+      }
+    }
+  };
+
+  // FlatAoS16 (both below and above kPrefetchMinMask).
+  for (size_t cap : {size_t{128}, size_t{8192}}) {
+    const size_t mask = cap - 1;
+    std::vector<FlatAoS16Slot> slots(cap);
+    std::vector<LowProbe::Entry> entries;
+    for (int64_t k = 0; k < 40; k += 2) {
+      const size_t eidx = entries.size();
+      entries.push_back(LowProbe::Entry{.row = static_cast<size_t>(k * 3 + 7),
+                                        .next = FlatAoS16Slot::kEmpty});
+      size_t pos =
+          static_cast<size_t>(SplitMix64Finalizer(static_cast<uint64_t>(k))) &
+          mask;
+      while (slots[pos].head != FlatAoS16Slot::kEmpty) {
+        pos = (pos + 1) & mask;
+      }
+      slots[pos] = FlatAoS16Slot{.key = k, .head = eidx};
+    }
+    check_layout(StageProgram::HtLayout::kFlatAoS16, slots.data(), mask, 0,
+                 entries.data(), /*with_build=*/true);
+  }
+
+  // DirectArray.
+  constexpr int64_t kMinK = -2;
+  constexpr uint64_t kSpanM1 = 50;
+  std::vector<uint32_t> heads(kSpanM1 + 1,
+                              std::numeric_limits<uint32_t>::max());
+  for (uint64_t off = 0; off <= kSpanM1; off += 3) {
+    heads[off] = static_cast<uint32_t>(off + 100);
+  }
+  check_layout(StageProgram::HtLayout::kDirectArray, heads.data(),
+               static_cast<uint64_t>(kMinK), kSpanM1, nullptr,
+               /*with_build=*/true);
+
+  // Bitset.
+  std::vector<uint64_t> bits((kSpanM1 + 64) / 64, 0);
+  for (uint64_t off = 1; off <= kSpanM1; off += 4) {
+    bits[off >> 6] |= (uint64_t{1} << (off & 63U));
+  }
+  check_layout(StageProgram::HtLayout::kBitset, bits.data(),
+               static_cast<uint64_t>(kMinK), kSpanM1, nullptr,
+               /*with_build=*/false);
+
+  // Singleton.
+  check_layout(StageProgram::HtLayout::kSingleton, nullptr,
+               static_cast<uint64_t>(14), 42, nullptr, /*with_build=*/true);
+}
+
 }  // namespace tinylamb

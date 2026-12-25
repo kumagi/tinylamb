@@ -176,6 +176,19 @@ void InsertBuildFlatAoS16TierC0(FlatAoS16Slot* slots, size_t mask,
                                 size_t* out_occupied, bool* out_duplicate,
                                 size_t* out_deferred_head) noexcept;
 
+// F1/L15: Tier C0 reference for `StageProgram::BuildHtProbe(..., kStarStep)`.
+// Probes up to 65536 active lanes over an L1 `uint16_t` selection boundary
+// (optional `active_in`, `key_row_map`, and `key_nulls`) across kFlatAoS16,
+// kDirectArray (unique), kBitset, and kSingleton layouts. Writes surviving
+// input positions `p` in `[0, count)` to `out_surv_pos` and (when non-null)
+// matched build rows to `out_build_row`. Returns the surviving count.
+[[nodiscard]] size_t ProbeStarStepTierC0(
+    StageProgram::HtLayout layout, const void* table_ptr, uint64_t param0,
+    uint64_t param1, const LowProbe::Entry* entries, const int64_t* keys,
+    const uint64_t* key_nulls, const uint32_t* key_row_map,
+    const uint16_t* active_in, size_t count, bool invert_anti,
+    uint16_t* out_surv_pos, uint32_t* out_build_row) noexcept;
+
 }  // namespace tinylamb
 
 #endif  // TINYLAMB_EXPRESSION_TIER_C0_HPP

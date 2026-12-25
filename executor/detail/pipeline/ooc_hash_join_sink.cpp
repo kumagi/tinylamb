@@ -3362,9 +3362,11 @@ StatusOr<bool> TryProbeInt64Batch(
                    use_amac) {
           ProbeInt64Amac(slots, flat_ints + begin, hashes.data(), cnt,
                          matches.data());
+          stats.ht_probe_cpp_fallback_rows += cnt;
         } else {
           ProbeFlatAoS16Batch(slots.slots, slots.mask, flat_ints, nullptr, 0,
                               begin, cnt, matches.data(), hashes.data());
+          stats.ht_probe_cpp_fallback_rows += cnt;
         }
       } else {
         // Compact only non-NULL, RF-passing rows into a dense buffer so
@@ -3406,10 +3408,12 @@ StatusOr<bool> TryProbeInt64Batch(
                    use_amac) {
           ProbeInt64Amac(slots, live_keys.data(), hashes.data(), live_count,
                          matches.data());
+          stats.ht_probe_cpp_fallback_rows += live_count;
         } else {
           ProbeFlatAoS16Batch(slots.slots, slots.mask, live_keys.data(),
                               nullptr, 0, 0, live_count, matches.data(),
                               hashes.data());
+          stats.ht_probe_cpp_fallback_rows += live_count;
         }
       }
       // Count actual batch probe calls, not rows scanned or duplicate-chain
@@ -3575,6 +3579,20 @@ StatusOr<bool> TryProbeInt64Batch(
       !col_has_nulls && probe_sel == nullptr && flat_i64 && *ccur == kNil &&
       !use_swiss16 &&
       (direct.mode == PipelineJoinHashIndex::DirectMode::kArray || batched);
+  // F1/L15 compiled star-step path: handles selected/nullable probe batches
+  // and Semi/Anti on FlatAoS16 / DirectArray / Bitset / Singleton without
+  // dropping to the scalar C++ loop or `ProbeFlatAoS16Batch`.
+  const bool fast_star_step_i64 =
+      !fast_bitset_i64 && !fast_unique_i64 && !fast_first_hit_i64 &&
+      (unique_keys || ((is_semi || is_anti) &&
+                       (build_matched == nullptr || build_matched->empty()))) &&
+      !is_mark && !is_null_aware_anti && !encode && !check_rf &&
+      !all_null_col && flat_i64 && *ccur == kNil && !use_swiss16 &&
+      (direct.mode == PipelineJoinHashIndex::DirectMode::kBitset ||
+       direct.mode == PipelineJoinHashIndex::DirectMode::kArray ||
+       use_singleton || batched) &&
+      (direct.mode != PipelineJoinHashIndex::DirectMode::kBitset || is_semi ||
+       is_anti);
   if (fast_bitset_i64) {
     const size_t take = std::min(cap, n - start_r);
     psel->resize(take);
@@ -3632,9 +3650,11 @@ StatusOr<bool> TryProbeInt64Batch(
         if (use_amac) {
           ProbeInt64Amac(slots, flat_ints + base, hashes.data(), cnt,
                          matches.data());
+          stats.ht_probe_cpp_fallback_rows += cnt;
         } else {
           ProbeFlatAoS16Batch(slots.slots, slots.mask, flat_ints, nullptr, 0,
                               base, cnt, matches.data(), hashes.data());
+          stats.ht_probe_cpp_fallback_rows += cnt;
           ++stats.jit_probe_batches;
         }
         for (size_t i = 0; i < cnt; ++i) {
@@ -3740,10 +3760,78 @@ StatusOr<bool> TryProbeInt64Batch(
       }
       if (*ccur != kNil) break;
     }
+  } else if (fast_star_step_i64) {
+    constexpr size_t kStarWin = 1024;
+    std::array<uint16_t, kStarWin> surv_pos;
+    std::array<uint32_t, kStarWin> step_build;
+    std::array<uint32_t, kStarWin> slice_map;
+    const bool need_build = !is_semi && !is_anti;
+    const uint64_t* key_nulls = col_has_nulls ? key_col.null_bm : nullptr;
+    auto layout = StageProgram::HtLayout::kFlatAoS16;
+    const void* tbl_ptr = slots.slots;
+    uint64_t param0 = slots.mask;
+    uint64_t param1 = 0;
+    const LowProbe::Entry* entries_ptr =
+        need_build ? index.EntriesData() : nullptr;
+    if (direct.mode == PipelineJoinHashIndex::DirectMode::kBitset) {
+      layout = StageProgram::HtLayout::kBitset;
+      tbl_ptr = direct.bits;
+      param0 = static_cast<uint64_t>(direct.min_key);
+      param1 = direct.span_minus_1;
+      entries_ptr = nullptr;
+    } else if (direct.mode == PipelineJoinHashIndex::DirectMode::kArray) {
+      layout = StageProgram::HtLayout::kDirectArray;
+      tbl_ptr = direct.heads;
+      param0 = static_cast<uint64_t>(direct.min_key);
+      param1 = direct.span_minus_1;
+      entries_ptr = nullptr;
+    } else if (use_singleton) {
+      layout = StageProgram::HtLayout::kSingleton;
+      tbl_ptr = nullptr;
+      param0 = static_cast<uint64_t>(singleton->key);
+      param1 = static_cast<uint64_t>(index.RowIndex(singleton->entry));
+      entries_ptr = nullptr;
+    }
+    const size_t take = std::min(cap, n - start_r);
+    for (size_t off = 0; off < take; off += kStarWin) {
+      const size_t win = std::min(kStarWin, take - off);
+      const size_t base = start_r + off;
+      const uint32_t* row_map = nullptr;
+      if (probe_sel != nullptr) {
+        row_map = probe_sel + base;
+      } else if (base > 0) {
+        for (size_t i = 0; i < win; ++i) {
+          slice_map[i] = static_cast<uint32_t>(base + i);
+        }
+        row_map = slice_map.data();
+      }
+      const size_t out_n =
+          ht_jit
+              ? ht_jit->ProbeStarStep(
+                    layout, tbl_ptr, param0, param1, entries_ptr, flat_ints,
+                    key_nulls, row_map, nullptr, win, is_anti, surv_pos.data(),
+                    need_build ? step_build.data() : nullptr)
+              : ProbeStarStepTierC0(layout, tbl_ptr, param0, param1,
+                                    entries_ptr, flat_ints, key_nulls, row_map,
+                                    nullptr, win, is_anti, surv_pos.data(),
+                                    need_build ? step_build.data() : nullptr);
+      if (ht_jit) stats.ht_probe_llvm_rows += win;
+      for (size_t i = 0; i < out_n; ++i) {
+        psel->push_back(static_cast<uint32_t>(base + surv_pos[i]));
+      }
+      if (need_build) {
+        bsel->insert(bsel->end(), step_build.data(), step_build.data() + out_n);
+      }
+    }
+    *rcur = start_r + take;
+    actual_probe = take;
+    if (count_small && !is_anti) {
+      df_rej = take - psel->size();
+    }
   }
 
-  const bool fast_handled =
-      fast_bitset_i64 || fast_unique_i64 || fast_first_hit_i64;
+  const bool fast_handled = fast_bitset_i64 || fast_unique_i64 ||
+                            fast_first_hit_i64 || fast_star_step_i64;
   while (!fast_handled && *rcur < n && psel->size() < cap) {
     const size_t r = *rcur;
     size_t entry = *ccur;
@@ -5717,6 +5805,13 @@ void RenderHashJoinNode(std::ostream& out, int indent, bool is_dump,
     out << cpad << "jit_probe_batches=" << stats.jit_probe_batches << "\n";
   if (stats.ht_probe_llvm_rows)
     out << cpad << "ht_probe_llvm_rows=" << stats.ht_probe_llvm_rows << "\n";
+  if (stats.ht_probe_cpp_fallback_rows)
+    out << cpad
+        << "ht_probe_cpp_fallback_rows=" << stats.ht_probe_cpp_fallback_rows
+        << "\n";
+  if (stats.star_chain_fused_steps)
+    out << cpad << "star_chain_fused_steps=" << stats.star_chain_fused_steps
+        << "\n";
   if (stats.dict_code_probe_batches) {
     out << cpad << "dict_join_batches=" << stats.dict_code_probe_batches;
     if (stats.dict_code_direct_batches) {
@@ -10768,6 +10863,37 @@ struct alignas(64) OocAdaptiveHashProbeSource::ParallelProbeWorkerState {
   bool draining_unmatched{false};
   ActiveProbeRowState probe_state;
   std::string key_scratch;
+  std::vector<OocHashProbeStats> star_step_stats;
+};
+
+struct OocAdaptiveHashProbeSource::StarProbeChain {
+  struct ColOrigin {
+    bool from_leaf{true};
+    size_t dim_idx{0};
+    size_t col_idx{0};
+  };
+  struct Step {
+    OocAdaptiveHashProbeSource* node{nullptr};
+    OocHashJoinContext* jc{nullptr};
+    ColOrigin key_origin;
+    StageProgram::HtLayout layout{StageProgram::HtLayout::kFlatAoS16};
+    const void* table_ptr{nullptr};
+    uint64_t param0{0};
+    uint64_t param1{0};
+    const LowProbe::Entry* entries_ptr{nullptr};
+    bool is_semi{false};
+    bool is_anti{false};
+    bool need_build_rows{false};
+  };
+  std::shared_ptr<PipelineSource> leaf_source;
+  std::vector<std::shared_ptr<PipelineOperator>> leaf_ops;
+  std::vector<Step> steps;  // steps[0] = innermost, steps.back() = root
+  std::vector<ColOrigin> out_cols;
+  size_t required_leaf_cols{0};
+  bool pos_from_leaf{true};
+  size_t pos_dim_idx{0};
+  bool need_leaf_phys{false};
+  std::mutex stats_mu;
 };
 
 OocAdaptiveHashProbeSource::OocAdaptiveHashProbeSource(
@@ -10788,6 +10914,7 @@ OocAdaptiveHashProbeSource::OocAdaptiveHashProbeSource(
 }
 
 OocAdaptiveHashProbeSource::~OocAdaptiveHashProbeSource() {
+  star_chain_.reset();
   hybrid_state_.reset();
   for (auto& worker : parallel_workers_) CleanupGracePairs(worker->grace);
   CleanupGracePairs(grace_);
@@ -11293,6 +11420,38 @@ Status OocAdaptiveHashProbeSource::Open(PipelineContext* ctx) {
     opened_ = true;
     return Status::kSuccess;
   }
+  if (!jc.spilled && TryBuildStarProbeChain(ctx, /*parallel=*/false)) {
+    for (auto& step : star_chain_->steps) {
+      step.jc->probe_opened = true;
+      step.jc->probe_stats.star_chain_fused_steps = star_chain_->steps.size();
+      if (step.node != this) {
+        AdoptConsumerGuard(ctx, step.jc->resident_guard,
+                           step.node->consumer_guard_);
+      }
+    }
+    auto* innermost = star_chain_->steps.front().node;
+    if (innermost->probe_stream_opened_) {
+      if (star_chain_->leaf_source == nullptr ||
+          !star_chain_->leaf_source->CanReset()) {
+        star_chain_.reset();
+        return StatusError(
+            Sc::kRuntimeError,
+            "cannot retry hash probe open: probe source is not resettable");
+      }
+      RETURN_IF_FAIL(star_chain_->leaf_source->Reset(ctx));
+    }
+    if (star_chain_->leaf_source) {
+      innermost->probe_stream_opened_ = true;
+      RETURN_IF_FAIL(star_chain_->leaf_source->Open(ctx));
+      star_chain_->leaf_source->MarkObservedStarted();
+    }
+    for (const auto& op : star_chain_->leaf_ops) {
+      RETURN_IF_FAIL(op->Open(ctx));
+      op->MarkObservedStarted();
+    }
+    opened_ = true;
+    return Status::kSuccess;
+  }
   jc.probe_opened = true;
   if (jc.spilled) {
     EnsureCache(ctx, grace_.cache);
@@ -11445,6 +11604,29 @@ Status OocAdaptiveHashProbeSource::OpenParallel(PipelineContext* ctx,
     }
     jc.ReleaseResidentMemory();
     consumer_guard_.reset();
+    opened_ = true;
+    return Status::kSuccess;
+  }
+  if (TryBuildStarProbeChain(ctx, /*parallel=*/true)) {
+    for (auto& step : star_chain_->steps) {
+      step.jc->probe_opened = true;
+      step.jc->probe_stats.star_chain_fused_steps = star_chain_->steps.size();
+      if (step.node != this) {
+        AdoptConsumerGuard(ctx, step.jc->resident_guard,
+                           step.node->consumer_guard_);
+      }
+    }
+    for (auto& pw : parallel_workers_) {
+      pw->star_step_stats.assign(star_chain_->steps.size(), {});
+    }
+    RETURN_IF_FAIL(star_chain_->leaf_source->OpenParallel(ctx, nworkers));
+    star_chain_->leaf_source->MarkObservedStarted();
+    RETURN_IF_FAIL(OpenClonedOps(
+        ctx, star_chain_->leaf_ops, nworkers,
+        [&](size_t w) -> auto& { return parallel_workers_[w]->probe_ops; }));
+    for (const auto& op : star_chain_->leaf_ops) {
+      if (op) op->MarkObservedStarted();
+    }
     opened_ = true;
     return Status::kSuccess;
   }
@@ -11633,6 +11815,9 @@ StatusOr<bool> OocAdaptiveHashProbeSource::ReadProbeTileParallel(
   }
   ParallelProbeWorkerState& pw = *parallel_workers_[worker_id];
   pw.surrogate_ids.clear();
+  if (star_chain_ != nullptr) {
+    return PullStarProbeTile(ctx, worker_id, arena, out, max_rows);
+  }
   if (join_ctx_->spilled) {
     if (!grace_published_.load(std::memory_order_acquire)) {
       std::unique_lock lock(grace_producer_mu_);
@@ -11940,6 +12125,9 @@ StatusOr<bool> OocAdaptiveHashProbeSource::ReadProbeTile(
   }
   if (!opened_) {
     RETURN_IF_FAIL(Open(ctx));
+  }
+  if (star_chain_ != nullptr && weights == nullptr) {
+    return PullStarProbeTile(ctx, std::nullopt, arena, out, max_rows);
   }
   const Spec& spec = jc.spec;
   const auto& probe_cols = ProbeCols(spec);
@@ -12412,6 +12600,11 @@ void OocAdaptiveHashProbeSource::RenderTree(std::ostream& out, int indent,
     stats.actual_probe_rows += worker->stats.actual_probe_rows;
     stats.jit_probe_batches += worker->stats.jit_probe_batches;
     stats.ht_probe_llvm_rows += worker->stats.ht_probe_llvm_rows;
+    stats.ht_probe_cpp_fallback_rows +=
+        worker->stats.ht_probe_cpp_fallback_rows;
+    if (worker->stats.star_chain_fused_steps > stats.star_chain_fused_steps) {
+      stats.star_chain_fused_steps = worker->stats.star_chain_fused_steps;
+    }
     stats.dict_code_probe_batches += worker->stats.dict_code_probe_batches;
     stats.dict_code_direct_batches += worker->stats.dict_code_direct_batches;
     stats.join_matches += worker->stats.join_matches;
@@ -12454,6 +12647,650 @@ void OocAdaptiveHashProbeSource::Explain(std::ostream& out, int indent) const {
 void OocAdaptiveHashProbeSource::DumpExplain(std::ostream& out,
                                              int indent) const {
   RenderTree(out, indent, /*is_dump=*/true);
+}
+
+bool OocAdaptiveHashProbeSource::TryBuildStarProbeChain(PipelineContext* ctx,
+                                                        bool parallel) {
+  (void)ctx;
+  star_chain_.reset();
+  if (!probe_ops_.empty()) return false;
+
+  auto is_step_eligible = [&](OocAdaptiveHashProbeSource* node,
+                              bool is_root) -> bool {
+    if (node == nullptr || !node->Published() || !node->join_ctx_) return false;
+    auto& jc = *node->join_ctx_;
+    const auto& spec = jc.spec;
+    if (jc.spilled || IsEmptyBuildShortCircuit(jc) || IsNullAntiEmpty(jc)) {
+      return false;
+    }
+    if (!is_root && (node->HasIdEmission() || node->opened_ ||
+                     node->probe_stream_opened_)) {
+      return false;
+    }
+    if (jc.key_mode != KeyMode::kInt64 ||
+        (jc.int_key_type != ValueType::kInt64 &&
+         jc.int_key_type != ValueType::kDate &&
+         jc.int_key_type != ValueType::kTime)) {
+      return false;
+    }
+    const auto& pcols = ProbeCols(spec);
+    const auto& bcols = BuildCols(spec);
+    if (pcols.size() != 1 || bcols.size() != 1) return false;
+    if (spec.residual_predicate || jc.any_null_safe ||
+        !jc.match_counts.empty() || jc.semi_intake_completed ||
+        CanCheckRf(jc, pcols)) {
+      return false;
+    }
+    const bool is_inner = (spec.kind == JoinKind::kInner);
+    const bool is_semi = (spec.kind == JoinKind::kSemi && !spec.build_left);
+    const bool is_anti = (spec.kind == JoinKind::kAnti && !spec.build_left);
+    if (!is_inner && !is_semi && !is_anti) return false;
+    if (KeepBuildUnmatched(spec) || KeepProbeUnmatched(spec)) return false;
+    if (!jc.build_tile.has_value() || jc.build_tile->Empty() ||
+        jc.build_tile->HasSelection()) {
+      return false;
+    }
+    const auto& idx = jc.hash_index;
+    if (is_inner && !idx.HasUniqueKeys()) return false;
+    const auto direct = idx.ViewDirectInt64();
+    const auto singleton = idx.ViewSingletonInt64();
+    const auto slots = idx.ViewInt64Slots();
+    if (direct.mode == PipelineJoinHashIndex::DirectMode::kBitset) {
+      if (!is_semi && !is_anti) return false;
+    } else if (direct.mode != PipelineJoinHashIndex::DirectMode::kArray &&
+               !singleton.has_value() &&
+               !(slots.slots != nullptr && slots.ctrl == nullptr)) {
+      return false;
+    }
+    const Schema& pschema =
+        spec.build_left ? spec.right_schema : spec.left_schema;
+    const Schema& bschema =
+        spec.build_left ? spec.left_schema : spec.right_schema;
+    if (pcols[0] >= pschema.ColumnCount() ||
+        bcols[0] >= bschema.ColumnCount() ||
+        bcols[0] >= jc.build_tile->ColumnCount()) {
+      return false;
+    }
+    const Column& pcol_meta = pschema.GetColumn(pcols[0]);
+    const Column& bcol_meta = bschema.GetColumn(bcols[0]);
+    if (pcol_meta.Type() != jc.int_key_type ||
+        bcol_meta.Type() != jc.int_key_type ||
+        pcol_meta.IsUnsigned() != bcol_meta.IsUnsigned() ||
+        pcol_meta.IsBool() != bcol_meta.IsBool()) {
+      return false;
+    }
+    return true;
+  };
+
+  if (!is_step_eligible(this, /*is_root=*/true)) return false;
+  std::vector<OocAdaptiveHashProbeSource*> rev_nodes;
+  rev_nodes.push_back(this);
+  OocAdaptiveHashProbeSource* cur = this;
+  while (cur->probe_ops_.empty() && cur->probe_source_ != nullptr) {
+    auto* next =
+        dynamic_cast<OocAdaptiveHashProbeSource*>(cur->probe_source_.get());
+    if (next == nullptr || !is_step_eligible(next, /*is_root=*/false)) break;
+    rev_nodes.push_back(next);
+    cur = next;
+  }
+  if (rev_nodes.size() < 2) return false;
+
+  // Innermost first -> outermost last.
+  std::vector<OocAdaptiveHashProbeSource*> nodes(rev_nodes.rbegin(),
+                                                 rev_nodes.rend());
+  // Try longest valid suffix `[start..K-1]` whose snowflake dim keys are flat.
+  for (size_t start = 0; nodes.size() - start >= 2; ++start) {
+    auto chain = std::make_unique<StarProbeChain>();
+    OocAdaptiveHashProbeSource* inner = nodes[start];
+    if (inner->probe_source_ == nullptr) continue;
+    if (parallel) {
+      if (!inner->probe_source_->SupportsParallelPull()) continue;
+      if (!std::ranges::all_of(inner->probe_ops_, [](const auto& op) {
+            return op != nullptr && op->IsParallelSafe();
+          })) {
+        continue;
+      }
+    }
+    chain->leaf_source = inner->probe_source_;
+    chain->leaf_ops = inner->probe_ops_;
+    const auto& inner_spec = inner->join_ctx_->spec;
+    const Schema& leaf_schema = inner_spec.build_left ? inner_spec.right_schema
+                                                      : inner_spec.left_schema;
+    const size_t leaf_width = leaf_schema.ColumnCount();
+    std::vector<StarProbeChain::ColOrigin> cur_cols(leaf_width);
+    for (size_t c = 0; c < leaf_width; ++c) {
+      cur_cols[c] = StarProbeChain::ColOrigin{
+          .from_leaf = true, .dim_idx = 0, .col_idx = c};
+    }
+    bool pos_from_leaf = true;
+    size_t pos_dim_idx = 0;
+    bool ok = true;
+    const size_t k_count = nodes.size() - start;
+    chain->steps.reserve(k_count);
+    for (size_t k = 0; k < k_count; ++k) {
+      OocAdaptiveHashProbeSource* node = nodes[start + k];
+      auto& jc = *node->join_ctx_;
+      const auto& spec = jc.spec;
+      const slot_t pcol = ProbeCols(spec)[0];
+      if (pcol >= cur_cols.size()) {
+        ok = false;
+        break;
+      }
+      const StarProbeChain::ColOrigin key_orig = cur_cols[pcol];
+      if (!key_orig.from_leaf) {
+        const auto& prev_bt = *chain->steps[key_orig.dim_idx].jc->build_tile;
+        if (key_orig.col_idx >= prev_bt.ColumnCount()) {
+          ok = false;
+          break;
+        }
+        const TileColumnView& kcv = prev_bt.Col(key_orig.col_idx);
+        if (kcv.encoding != TileEncoding::kFlat ||
+            kcv.phys_type.kind != PhysTypeKind::kI64 || kcv.data == nullptr) {
+          ok = false;
+          break;
+        }
+        chain->steps[key_orig.dim_idx].need_build_rows = true;
+      } else {
+        chain->required_leaf_cols =
+            std::max(chain->required_leaf_cols, key_orig.col_idx + 1);
+      }
+      StarProbeChain::Step step;
+      step.node = node;
+      step.jc = &jc;
+      step.key_origin = key_orig;
+      step.is_semi = (spec.kind == JoinKind::kSemi);
+      step.is_anti = (spec.kind == JoinKind::kAnti);
+      const auto& idx = jc.hash_index;
+      const auto direct = idx.ViewDirectInt64();
+      const auto singleton = idx.ViewSingletonInt64();
+      const auto slots = idx.ViewInt64Slots();
+      if (direct.mode == PipelineJoinHashIndex::DirectMode::kBitset) {
+        step.layout = StageProgram::HtLayout::kBitset;
+        step.table_ptr = direct.bits;
+        step.param0 = static_cast<uint64_t>(direct.min_key);
+        step.param1 = direct.span_minus_1;
+      } else if (direct.mode == PipelineJoinHashIndex::DirectMode::kArray) {
+        step.layout = StageProgram::HtLayout::kDirectArray;
+        step.table_ptr = direct.heads;
+        step.param0 = static_cast<uint64_t>(direct.min_key);
+        step.param1 = direct.span_minus_1;
+      } else if (singleton.has_value()) {
+        step.layout = StageProgram::HtLayout::kSingleton;
+        step.table_ptr = nullptr;
+        step.param0 = static_cast<uint64_t>(singleton->key);
+        step.param1 = static_cast<uint64_t>(idx.RowIndex(singleton->entry));
+      } else {
+        step.layout = StageProgram::HtLayout::kFlatAoS16;
+        step.table_ptr = slots.slots;
+        step.param0 = slots.mask;
+        step.entries_ptr = idx.EntriesData();
+      }
+      chain->steps.push_back(step);
+
+      if (!step.is_semi && !step.is_anti) {
+        const size_t bw = jc.build_tile->ColumnCount();
+        std::vector<StarProbeChain::ColOrigin> next_cols;
+        next_cols.reserve(cur_cols.size() + bw);
+        auto append_build = [&]() {
+          for (size_t b = 0; b < bw; ++b) {
+            next_cols.push_back(StarProbeChain::ColOrigin{
+                .from_leaf = false, .dim_idx = k, .col_idx = b});
+          }
+        };
+        if (spec.build_left) {
+          append_build();
+          next_cols.insert(next_cols.end(), cur_cols.begin(), cur_cols.end());
+          pos_from_leaf = false;
+          pos_dim_idx = k;
+        } else {
+          next_cols.insert(next_cols.end(), cur_cols.begin(), cur_cols.end());
+          append_build();
+        }
+        if (!jc.output_layout.slots.empty()) {
+          std::vector<StarProbeChain::ColOrigin> proj;
+          proj.reserve(jc.output_layout.slots.size());
+          for (const size_t slot : jc.output_layout.slots) {
+            if (slot >= next_cols.size()) {
+              ok = false;
+              break;
+            }
+            proj.push_back(next_cols[slot]);
+          }
+          if (!ok) break;
+          next_cols = std::move(proj);
+        }
+        cur_cols = std::move(next_cols);
+      }
+    }
+    if (!ok) continue;
+
+    chain->out_cols = std::move(cur_cols);
+    chain->pos_from_leaf = pos_from_leaf;
+    chain->pos_dim_idx = pos_dim_idx;
+    for (const auto& oc : chain->out_cols) {
+      if (oc.from_leaf) {
+        chain->need_leaf_phys = true;
+        chain->required_leaf_cols =
+            std::max(chain->required_leaf_cols, oc.col_idx + 1);
+      } else {
+        chain->steps[oc.dim_idx].need_build_rows = true;
+      }
+    }
+    if (!chain->pos_from_leaf) {
+      const auto& pbt = *chain->steps[chain->pos_dim_idx].jc->build_tile;
+      if (pbt.HasPositions()) {
+        chain->steps[chain->pos_dim_idx].need_build_rows = true;
+      }
+    }
+    if (HasIdEmission() && !chain->steps.back().is_semi &&
+        !chain->steps.back().is_anti) {
+      chain->steps.back().need_build_rows = true;
+    }
+    star_chain_ = std::move(chain);
+    return true;
+  }
+  return false;
+}
+
+StatusOr<bool> OocAdaptiveHashProbeSource::PullStarProbeTile(
+    PipelineContext* ctx, std::optional<size_t> worker, TileArena& arena,
+    TileView* out, size_t max_rows) {
+  out->Reset();
+  if (max_rows == 0) return false;
+  auto& chain = *star_chain_;
+  const size_t K = chain.steps.size();
+  const bool parallel = worker.has_value();
+  ParallelProbeWorkerState* pw =
+      parallel ? parallel_workers_[*worker].get() : nullptr;
+
+  TileArena& leaf_arena =
+      parallel ? pw->active_probe_arena : active_probe_arena_;
+  TileView& leaf_tile = parallel ? pw->active_probe_tile : active_probe_tile_;
+  size_t& leaf_row = parallel ? pw->active_probe_row : active_probe_row_;
+  bool& leaf_eof = parallel ? pw->probe_eof : probe_eof_;
+  auto& leaf_ops = parallel ? pw->probe_ops : chain.leaf_ops;
+  auto& leaf_kernel = parallel ? pw->probe_ops_kernel : probe_ops_kernel_;
+  std::vector<uint32_t>& id_out =
+      parallel ? pw->surrogate_ids : serial_surrogate_ids_;
+  id_out.clear();
+
+  auto& root_jc = *join_ctx_;
+  BuildIdEmitter id_emitter;
+  if (!chain.steps.back().is_semi && !chain.steps.back().is_anti) {
+    if (emit_build_row_ids_ && root_jc.BuildRowCount() < UINT32_MAX) {
+      id_emitter.out = &id_out;
+      id_emitter.raw_ids = true;
+      id_emitter.null_pad_id = static_cast<uint32_t>(root_jc.BuildRowCount());
+      id_emitter.has_null_pad = false;
+    } else if (emit_surrogate_ids_ && root_jc.surrogate_dim != nullptr) {
+      id_emitter.sdim = root_jc.surrogate_dim.get();
+      id_emitter.out = &id_out;
+    }
+  }
+
+  constexpr size_t kStarChunk = kDefaultVectorSize;
+  const size_t row_cap = std::min(max_rows, kStarChunk);
+  const std::optional<JitHtProbeStage> ht_jit = JitHtProbeStage::Acquire();
+
+  std::array<uint16_t, kStarChunk> active_fact;
+  std::array<uint16_t, kStarChunk> surv_pos;
+  std::array<uint32_t, kStarChunk> slice_map;
+  std::array<uint32_t, kStarChunk> leaf_phys;
+  std::array<uint32_t, kStarChunk> leaf_log;
+  std::array<int64_t, kStarChunk> dec_keys;
+  std::array<uint64_t, (kStarChunk + 63) / 64> dec_nulls;
+  std::vector<std::array<uint32_t, kStarChunk>> dim_rows(K);
+
+  auto record_step_stats = [&](size_t k, size_t in_n, size_t out_n,
+                               bool used_llvm) {
+    OocHashProbeStats& st =
+        parallel ? (k + 1 == K ? pw->stats : pw->star_step_stats[k])
+                 : chain.steps[k].jc->probe_stats;
+    st.actual_probe_rows += in_n;
+    st.join_matches += out_n;
+    if (used_llvm) st.ht_probe_llvm_rows += in_n;
+    if (chain.steps[k].layout == StageProgram::HtLayout::kFlatAoS16 &&
+        in_n > 0) {
+      st.jit_probe_batches += (in_n + 63U) / 64U;
+    }
+    st.star_chain_fused_steps = K;
+  };
+
+  for (size_t iter = 0;; ++iter) {
+    RETURN_IF_FAIL(PollCancel(ctx, iter));
+    TileView direct_tile;
+    const TileArena::Watermark pull_mark = arena.Mark();
+    bool direct_in_out_arena = false;
+    while (leaf_row >= leaf_tile.Size() && !leaf_eof) {
+      ResetWireTile(ctx, leaf_arena, leaf_tile);
+      direct_tile.Reset();
+      arena.Rewind(pull_mark);
+      ASSIGN_OR_RETURN(
+          bool, has,
+          parallel
+              ? chain.leaf_source->NextTileParallel(ctx, *worker, arena,
+                                                    &direct_tile, row_cap)
+              : chain.leaf_source->NextTile(ctx, arena, &direct_tile, row_cap));
+      if (!has) {
+        leaf_eof = true;
+        arena.Rewind(pull_mark);
+        ResetWireTile(ctx, leaf_arena, leaf_tile, /*release=*/true);
+        break;
+      }
+      chain.leaf_source->RecordObservedRows(direct_tile.Size());
+      if (!leaf_ops.empty()) {
+        TileView scratch;
+        auto ops_span = std::span(leaf_ops);
+        // Keep trailing FilterOp selection uncompacted: ProbeStarStep resolves
+        // `SelectionData()` directly inside the L1 u16[] ROF loop.
+        RETURN_IF_FAIL(ApplyOperatorChainTile(
+            ctx, ops_span, arena, &direct_tile, &scratch, &leaf_eof,
+            /*materialize_selection=*/false, &leaf_kernel));
+        if (leaf_eof && parallel) {
+          parallel_probe_early_stop_.store(true, std::memory_order_release);
+        }
+      }
+      if (direct_tile.Empty()) {
+        direct_tile.Reset();
+        arena.Rewind(pull_mark);
+        continue;
+      }
+      if (direct_tile.Size() <= row_cap) {
+        direct_in_out_arena = true;
+        break;
+      }
+      RETURN_IF_FAIL(
+          SaveTileSuffixToArena(direct_tile, 0, leaf_arena, &leaf_tile));
+      direct_tile.Reset();
+      arena.Rewind(pull_mark);
+      leaf_row = 0;
+    }
+    if (!direct_in_out_arena && leaf_eof && leaf_row >= leaf_tile.Size()) {
+      if (parallel) {
+        if (!pw->probe_finished_signaled) {
+          pw->probe_finished_signaled = true;
+          {
+            std::lock_guard lock(chain.stats_mu);
+            for (size_t k = 0; k + 1 < K; ++k) {
+              auto& dst = chain.steps[k].jc->probe_stats;
+              const auto& src = pw->star_step_stats[k];
+              dst.actual_probe_rows += src.actual_probe_rows;
+              dst.join_matches += src.join_matches;
+              dst.ht_probe_llvm_rows += src.ht_probe_llvm_rows;
+              dst.jit_probe_batches += src.jit_probe_batches;
+              dst.star_chain_fused_steps = K;
+            }
+          }
+          const bool last = parallel_remaining_probe_workers_.fetch_sub(
+                                1, std::memory_order_acq_rel) == 1;
+          if (last &&
+              !parallel_probe_early_stop_.load(std::memory_order_acquire)) {
+            chain.leaf_source->MarkObservedComplete();
+            for (const auto& op : chain.leaf_ops) {
+              if (op) op->MarkObservedComplete();
+            }
+          }
+        }
+      } else {
+        chain.leaf_source->MarkObservedComplete();
+        for (const auto& op : chain.leaf_ops) {
+          if (op) op->MarkObservedComplete();
+        }
+      }
+      return false;
+    }
+
+    const TileView& cur_leaf = direct_in_out_arena ? direct_tile : leaf_tile;
+    if (cur_leaf.ColumnCount() < chain.required_leaf_cols) {
+      if (direct_in_out_arena) arena.Rewind(pull_mark);
+      return StatusError(Sc::kCorrupt, "star probe leaf column count mismatch");
+    }
+    const size_t base = direct_in_out_arena ? 0U : leaf_row;
+    const size_t slice_n =
+        direct_in_out_arena
+            ? cur_leaf.Size()
+            : std::min({row_cap, cur_leaf.Size() - base, kStarChunk});
+    if (!direct_in_out_arena) leaf_row += slice_n;
+
+    const uint32_t* lsel = cur_leaf.SelectionData();
+    const uint32_t* leaf_row_map = lsel;
+    if (base > 0) {
+      for (size_t i = 0; i < slice_n; ++i) {
+        slice_map[i] =
+            lsel != nullptr ? lsel[base + i] : static_cast<uint32_t>(base + i);
+      }
+      leaf_row_map = slice_map.data();
+    }
+
+    size_t active_n = slice_n;
+    for (size_t k = 0; k < K && active_n > 0; ++k) {
+      const auto& step = chain.steps[k];
+      const int64_t* keys_ptr = nullptr;
+      const uint64_t* nulls_ptr = nullptr;
+      const uint32_t* row_map_ptr = nullptr;
+      const uint16_t* active_in_ptr = nullptr;
+      bool all_null = false;
+
+      if (step.key_origin.from_leaf) {
+        const TileColumnView& kcol = cur_leaf.Col(step.key_origin.col_idx);
+        if (IsTileColAllNull(kcol)) {
+          all_null = true;
+        } else if (kcol.encoding == TileEncoding::kFlat &&
+                   kcol.phys_type.kind == PhysTypeKind::kI64 &&
+                   kcol.data != nullptr) {
+          keys_ptr = kcol.As<int64_t>();
+          nulls_ptr = kcol.HasNulls() ? kcol.null_bm : nullptr;
+          row_map_ptr = leaf_row_map;
+          active_in_ptr = (k == 0) ? nullptr : active_fact.data();
+        } else {
+          // Schedule-late decode only the `active_n` surviving lanes.
+          const size_t words = (active_n + 63) / 64;
+          std::fill_n(dec_nulls.data(), words, uint64_t{0});
+          bool any_null = false;
+          for (size_t p = 0; p < active_n; ++p) {
+            const uint32_t logical =
+                (k == 0) ? static_cast<uint32_t>(p) : active_fact[p];
+            const uint32_t pr =
+                leaf_row_map != nullptr ? leaf_row_map[logical] : logical;
+            if (pr == kNullRowIndex ||
+                (kcol.HasNulls() && kcol.IsNullPhysical(pr))) {
+              dec_nulls[p >> 6] |= (uint64_t{1} << (p & 63U));
+              dec_keys[p] = 0;
+              any_null = true;
+            } else {
+              dec_keys[p] = tile_detail::ReadIntPhysical(kcol, pr);
+            }
+          }
+          keys_ptr = dec_keys.data();
+          nulls_ptr = any_null ? dec_nulls.data() : nullptr;
+          row_map_ptr = nullptr;
+          active_in_ptr = nullptr;
+        }
+      } else {
+        const auto& dbt = *chain.steps[step.key_origin.dim_idx].jc->build_tile;
+        const TileColumnView& kcol = dbt.Col(step.key_origin.col_idx);
+        if (IsTileColAllNull(kcol)) {
+          all_null = true;
+        } else {
+          keys_ptr = kcol.As<int64_t>();
+          nulls_ptr = kcol.HasNulls() ? kcol.null_bm : nullptr;
+          row_map_ptr = dim_rows[step.key_origin.dim_idx].data();
+          active_in_ptr = nullptr;
+        }
+      }
+
+      const size_t in_n = active_n;
+      size_t new_n = 0;
+      uint16_t* out_surv = (k == 0) ? active_fact.data() : surv_pos.data();
+      uint32_t* out_build = step.need_build_rows ? dim_rows[k].data() : nullptr;
+      if (all_null) {
+        if (step.is_anti) {
+          for (size_t p = 0; p < in_n; ++p) {
+            out_surv[p] = static_cast<uint16_t>(p);
+          }
+          new_n = in_n;
+        } else {
+          new_n = 0;
+        }
+        record_step_stats(k, in_n, new_n, /*used_llvm=*/false);
+      } else {
+        new_n =
+            ht_jit
+                ? ht_jit->ProbeStarStep(
+                      step.layout, step.table_ptr, step.param0, step.param1,
+                      step.entries_ptr, keys_ptr, nulls_ptr, row_map_ptr,
+                      active_in_ptr, in_n, step.is_anti, out_surv, out_build)
+                : ProbeStarStepTierC0(step.layout, step.table_ptr, step.param0,
+                                      step.param1, step.entries_ptr, keys_ptr,
+                                      nulls_ptr, row_map_ptr, active_in_ptr,
+                                      in_n, step.is_anti, out_surv, out_build);
+        record_step_stats(k, in_n, new_n, ht_jit.has_value());
+      }
+      if (new_n == 0) {
+        active_n = 0;
+        break;
+      }
+      if (k > 0 && new_n < in_n) {
+        for (size_t j = 0; j < new_n; ++j) {
+          active_fact[j] = active_fact[surv_pos[j]];
+        }
+        for (size_t d = 0; d < k; ++d) {
+          if (!chain.steps[d].need_build_rows) continue;
+          auto& dr = dim_rows[d];
+          for (size_t j = 0; j < new_n; ++j) {
+            dr[j] = dr[surv_pos[j]];
+          }
+        }
+      }
+      active_n = new_n;
+    }
+
+    if (active_n == 0) {
+      if (direct_in_out_arena) {
+        direct_tile.Reset();
+        arena.Rewind(pull_mark);
+      }
+      continue;
+    }
+
+    // Single final materialization of surviving rows and output columns only.
+    const auto out_n = static_cast<uint32_t>(active_n);
+    const bool borrow_leaf_identity = direct_in_out_arena && base == 0 &&
+                                      !cur_leaf.HasSelection() &&
+                                      out_n == cur_leaf.Size();
+    const bool copy_leaf_strings = !direct_in_out_arena;
+    if (chain.need_leaf_phys && !borrow_leaf_identity) {
+      if (leaf_row_map != nullptr) {
+        for (uint32_t j = 0; j < out_n; ++j) {
+          leaf_phys[j] = leaf_row_map[active_fact[j]];
+        }
+      } else {
+        for (uint32_t j = 0; j < out_n; ++j) {
+          leaf_phys[j] = active_fact[j];
+        }
+      }
+    }
+    const TileArena::Watermark out_mark =
+        direct_in_out_arena ? pull_mark : arena.Mark();
+    ScopeExit rollback_out([&]() { arena.Rewind(out_mark); });
+    RETURN_IF_FAIL(RunAllocSafe(
+        [&]() -> Status {
+          std::vector<TileColumnView> cols;
+          cols.reserve(chain.out_cols.size());
+          std::vector<bool> pinned_dim(K, false);
+          bool used_leaf = false;
+          for (const auto& oc : chain.out_cols) {
+            if (oc.from_leaf) {
+              used_leaf = true;
+              const TileColumnView& sc = cur_leaf.Col(oc.col_idx);
+              if (borrow_leaf_identity && sc.phys_rows == out_n) {
+                cols.push_back(sc);
+              } else if (CanGatherFlat8(sc, cur_leaf)) {
+                ASSIGN_OR_RETURN(
+                    TileColumnView, flat,
+                    GatherFlat8(sc, leaf_phys.data(), out_n, arena));
+                cols.push_back(flat);
+              } else {
+                ASSIGN_OR_RETURN(TileColumnView, flat,
+                                 TileView::FlattenColumn(
+                                     sc, leaf_phys.data(), out_n, arena,
+                                     copy_leaf_strings, sc.repr.alias_set));
+                cols.push_back(flat);
+              }
+            } else {
+              const TileView& bt = *chain.steps[oc.dim_idx].jc->build_tile;
+              const TileColumnView& sc = bt.Col(oc.col_idx);
+              const uint32_t* psel = dim_rows[oc.dim_idx].data();
+              const bool copy_s = bt.Pins().empty();
+              if (CanGatherFlat8(sc, bt)) {
+                ASSIGN_OR_RETURN(TileColumnView, flat,
+                                 GatherFlat8(sc, psel, out_n, arena));
+                cols.push_back(flat);
+              } else {
+                ASSIGN_OR_RETURN(
+                    TileColumnView, flat,
+                    TileView::FlattenColumn(sc, psel, out_n, arena, copy_s,
+                                            sc.repr.alias_set));
+                cols.push_back(flat);
+              }
+              if (!copy_s) pinned_dim[oc.dim_idx] = true;
+            }
+          }
+          const RowPosition* dst_pos = nullptr;
+          if (chain.pos_from_leaf) {
+            if (cur_leaf.HasPositions()) {
+              if (borrow_leaf_identity) {
+                dst_pos = cur_leaf.Positions();
+              } else {
+                for (uint32_t j = 0; j < out_n; ++j) {
+                  leaf_log[j] = static_cast<uint32_t>(base + active_fact[j]);
+                }
+                RETURN_IF_FAIL(GatherPositionsInto(
+                    cur_leaf, std::span<const uint32_t>(leaf_log.data(), out_n),
+                    arena, &dst_pos));
+              }
+            }
+          } else {
+            const TileView& pbt =
+                *chain.steps[chain.pos_dim_idx].jc->build_tile;
+            if (pbt.HasPositions()) {
+              RETURN_IF_FAIL(GatherPositionsInto(
+                  pbt,
+                  std::span<const uint32_t>(dim_rows[chain.pos_dim_idx].data(),
+                                            out_n),
+                  arena, &dst_pos));
+            }
+          }
+          TileView res;
+          res.SetColumns(out_n, std::move(cols));
+          res.SetPositions(dst_pos);
+          if ((used_leaf && (borrow_leaf_identity || !copy_leaf_strings)) ||
+              (borrow_leaf_identity && chain.pos_from_leaf &&
+               dst_pos != nullptr)) {
+            for (const BufferPin& pin : cur_leaf.Pins()) {
+              res.AddPin(pin);
+            }
+          }
+          for (size_t d = 0; d < K; ++d) {
+            if (!pinned_dim[d]) continue;
+            for (const BufferPin& pin : chain.steps[d].jc->build_tile->Pins()) {
+              res.AddPin(pin);
+            }
+          }
+          if (id_emitter.Active()) {
+            const auto& root_rows = dim_rows[K - 1];
+            id_emitter.out->reserve(out_n);
+            for (uint32_t j = 0; j < out_n; ++j) {
+              id_emitter.out->push_back(id_emitter.Map(root_rows[j]));
+            }
+          }
+          rollback_out.Release();
+          *out = std::move(res);
+          return Status::kSuccess;
+        },
+        "star probe gather out of memory", Sc::kTooBigData));
+    return true;
+  }
 }
 
 // --- Phase 5 (5-2a) Diamond Hardened Joins (DHJ) ---
@@ -12701,19 +13538,51 @@ StatusOr<bool> OocDhjLookupSource::NextTile(PipelineContext* ctx,
                      jc.build_tile->Col(BuildCols(jc.spec)[0]))) {
         const slot_t pcol = ProbeCols(jc.spec)[0];
         const TileColumnView& key_col = probe_tile.Col(pcol);
-        for (size_t r = 0; r < n; ++r) {
-          int64_t k = 0;
-          if (!ReadDhjInt64Key(key_col, static_cast<uint32_t>(r), &k)) {
-            continue;
+        const auto slots = jc.hash_index.ViewInt64Slots();
+        const auto direct = jc.hash_index.ViewDirectInt64();
+        const auto singleton = jc.hash_index.ViewSingletonInt64();
+        const bool flat_non_null =
+            key_col.encoding == TileEncoding::kFlat &&
+            key_col.phys_type.kind == PhysTypeKind::kI64 &&
+            key_col.data != nullptr && !key_col.HasNulls() &&
+            n <= kDefaultVectorSize;
+        const auto ht_jit =
+            (flat_non_null &&
+             direct.mode == PipelineJoinHashIndex::DirectMode::kNone &&
+             !singleton.has_value() && slots.slots != nullptr &&
+             slots.ctrl == nullptr)
+                ? JitHtProbeStage::Acquire()
+                : std::nullopt;
+        if (ht_jit) {
+          std::array<size_t, kDefaultVectorSize> heads;
+          ht_jit->ProbeHeads(slots.slots, slots.mask, key_col.As<int64_t>(), n,
+                             heads.data());
+          jc.probe_stats.ht_probe_llvm_rows += n;
+          for (size_t r = 0; r < n; ++r) {
+            const size_t entry = heads[r];
+            if (entry != kNil) {
+              keep_sel_.push_back(static_cast<uint32_t>(r));
+              refs_.push_back(entry <= static_cast<size_t>(
+                                           std::numeric_limits<int64_t>::max())
+                                  ? static_cast<int64_t>(entry)
+                                  : kDhjFallbackRef);
+            }
           }
-          const size_t entry = jc.hash_index.Find(
-              PipelineJoinHashIndex::HashInt64(k), k, std::string_view{});
-          if (entry != kNil) {
-            keep_sel_.push_back(static_cast<uint32_t>(r));
-            refs_.push_back(entry <= static_cast<size_t>(
-                                         std::numeric_limits<int64_t>::max())
-                                ? static_cast<int64_t>(entry)
-                                : kDhjFallbackRef);
+        } else {
+          for (size_t r = 0; r < n; ++r) {
+            int64_t k = 0;
+            if (!ReadDhjInt64Key(key_col, static_cast<uint32_t>(r), &k)) {
+              continue;
+            }
+            const size_t entry = jc.hash_index.Find(
+                PipelineJoinHashIndex::HashInt64(k), k, std::string_view{});
+            if (entry != kNil) {
+              keep_sel_.push_back(static_cast<uint32_t>(r));
+              refs_.push_back(entry <= static_cast<size_t>(
+                                           std::numeric_limits<int64_t>::max())
+                                  ? static_cast<int64_t>(entry)
+                                  : kDhjFallbackRef);
+            }
           }
         }
       } else {

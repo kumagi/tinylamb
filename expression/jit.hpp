@@ -16,6 +16,7 @@
 #include "common/platform/int128_conversion.hpp"
 #include "expression/expression.hpp"
 #include "expression/lamb_scalar.hpp"
+#include "expression/stage_program.hpp"
 #include "expression/state_ir.hpp"
 
 namespace tinylamb {
@@ -24,7 +25,6 @@ class ColumnVector;
 class LambStageArena;
 class ExactF64Sum;
 struct StageInputGuards;
-struct StageProgram;
 
 [[nodiscard]] size_t JitDefaultThresholdRows() noexcept;
 [[nodiscard]] size_t JitEarlyPromotionRows() noexcept;
@@ -414,6 +414,16 @@ class JitHtProbeStage {
                             size_t begin, size_t end, size_t limit, bool dedup,
                             size_t* out_occupied, bool* out_duplicate,
                             size_t* out_deferred_head) const noexcept;
+  // F1/L15 Star-join step (`BuildHtProbe(..., kStarStep)`): probes up to 65536
+  // active rows through an L1 `uint16_t` ROF boundary across FlatAoS16,
+  // DirectArray (unique), Bitset, and Singleton layouts with optional
+  // indirection (`active_in`, `key_row_map`) and `key_nulls`.
+  [[nodiscard]] size_t ProbeStarStep(
+      StageProgram::HtLayout layout, const void* table_ptr, uint64_t param0,
+      uint64_t param1, const LowProbe::Entry* entries, const int64_t* keys,
+      const uint64_t* key_nulls, const uint32_t* key_row_map,
+      const uint16_t* active_in, size_t count, bool invert_anti,
+      uint16_t* out_surv_pos, uint32_t* out_build_row) const noexcept;
 
   using HeadsFn = void (*)(const FlatAoS16Slot*, uint64_t, const int64_t*,
                            uint64_t, uint64_t*);
@@ -429,7 +439,8 @@ class JitHtProbeStage {
   JitHtProbeStage(std::shared_ptr<const jit_detail::CompiledModuleHandle> pin,
                   HeadsFn heads, PairsFn pairs, DescRetFn first_hit,
                   DescRetFn direct_arr, DescRetFn bitset, DescRetFn singleton,
-                  DescVoidFn swiss16, DescVoidFn insert_build) noexcept
+                  DescVoidFn swiss16, DescVoidFn insert_build,
+                  DescRetFn star_step) noexcept
       : pin_(std::move(pin)),
         heads_(heads),
         pairs_(pairs),
@@ -438,7 +449,8 @@ class JitHtProbeStage {
         bitset_(bitset),
         singleton_(singleton),
         swiss16_(swiss16),
-        insert_build_(insert_build) {}
+        insert_build_(insert_build),
+        star_step_(star_step) {}
   std::shared_ptr<const jit_detail::CompiledModuleHandle> pin_;
   HeadsFn heads_{nullptr};
   PairsFn pairs_{nullptr};
@@ -448,6 +460,7 @@ class JitHtProbeStage {
   DescRetFn singleton_{nullptr};
   DescVoidFn swiss16_{nullptr};
   DescVoidFn insert_build_{nullptr};
+  DescRetFn star_step_{nullptr};
 };
 
 }  // namespace tinylamb

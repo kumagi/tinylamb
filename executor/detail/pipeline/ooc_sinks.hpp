@@ -1029,6 +1029,11 @@ struct OocHashProbeStats {
   size_t jit_probe_batches{0};
   // Probe keys answered by the compiled `JitHtProbeStage` (F1/L7).
   size_t ht_probe_llvm_rows{0};
+  // Probe keys answered by C++ `ProbeFlatAoS16Batch` / `ProbeInt64Amac`
+  // fallback (must be 0 on LLVM-ON star joins).
+  size_t ht_probe_cpp_fallback_rows{0};
+  // Number of star/snowflake hash-probe steps fused over an L1 u16[] ROF.
+  size_t star_chain_fused_steps{0};
   size_t dict_code_probe_batches{0};
   size_t dict_code_direct_batches{0};
   size_t actual_probe_rows{0};
@@ -1659,6 +1664,12 @@ class OocAdaptiveHashProbeSource final : public PipelineSource {
 
   struct HybridGraceProbeState;
   struct ParallelProbeWorkerState;
+  struct StarProbeChain;
+  bool TryBuildStarProbeChain(PipelineContext* ctx, bool parallel);
+  StatusOr<bool> PullStarProbeTile(PipelineContext* ctx,
+                                   std::optional<size_t> worker,
+                                   TileArena& arena, TileView* out,
+                                   size_t max_rows);
   [[nodiscard]] Status PullNextProbeTile(PipelineContext* ctx, TileArena& arena,
                                          TileView* out);
   [[nodiscard]] Status OpenHybridGraceProbe(PipelineContext* ctx);
@@ -1706,6 +1717,7 @@ class OocAdaptiveHashProbeSource final : public PipelineSource {
   Status grace_error_{Status::kSuccess};
   GraceWork grace_;
   std::unique_ptr<HybridGraceProbeState> hybrid_state_;
+  std::unique_ptr<StarProbeChain> star_chain_;
   std::vector<std::unique_ptr<ParallelProbeWorkerState>> parallel_workers_;
   std::optional<QueryMemoryGrant::ActiveConsumerGuard> consumer_guard_;
 };
