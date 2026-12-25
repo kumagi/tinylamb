@@ -263,6 +263,16 @@ Wave 10, resolving V4 layering debt).
   `trust_not_null` enables `NOT NULL`-based simplifications only after
   outer-join null-supplying sides have `NOT NULL`/`PRIMARY KEY` cleared.
   Execution stays in `subquery_runtime`.
+- `matview_match.{hpp,cpp}` — Goldstein–Larson materialized-view matching
+  over the imported memo (`InjectMatViewAlternatives`): a fresh MV
+  (`plan_ir::MatViewCandidate`, built by `SqlEngine::PopulateMatViewCandidates`)
+  becomes a costed `kDerivedPlan` alternative, never a forced rewrite. MV
+  residual containment is exact-expression match or `SargSet` containment
+  (query search arguments on the MV column's equi-join class ⊆ the MV range;
+  `=`/`<>`/`<`/`<=`/`>`/`>=`/`IN` over INT64/DATE/TIME/TIMESTAMP/DATETIME/
+  NUMERIC/BYTES/default-collation STRING). DOUBLE (NaN/-0.0), any explicit
+  collation, BOOL, JSON/VECTOR and coerced literals fail closed. Test:
+  `./build/matview_test`.
 
 ## Normative doc
 

@@ -29,9 +29,11 @@
 #include "expression/constant_value.hpp"
 #include "expression/expression.hpp"
 #include "expression/function_call_expression.hpp"
+#include "expression/in_expression.hpp"
 #include "expression/named_expression.hpp"
 #include "expression/parameter_slot.hpp"
 #include "expression/rewrite.hpp"
+#include "expression/sarg_set.hpp"
 #include "expression/unary_expression.hpp"
 #include "plan/aggregation_plan.hpp"
 #include "plan/full_scan_plan.hpp"
@@ -352,11 +354,12 @@ std::optional<std::string> ExprNormKey(const Expression& expr) {
   return std::nullopt;
 }
 
-struct SimpleIntRangePred {
+// One single-column search-argument conjunct (`col <op> const` or
+// `col IN (const, ...)`) as a SargSet over the column's exact domain.
+struct RangeAtom {
   std::string col_key;
-  BinaryOperation op{BinaryOperation::kEquals};
-  int64_t val{0};
-  bool is_unsigned{false};
+  SargDomain domain;
+  SargSet set;
 };
 
 BinaryOperation FlipCmpOp(BinaryOperation op) {
@@ -374,43 +377,88 @@ BinaryOperation FlipCmpOp(BinaryOperation op) {
   }
 }
 
-std::optional<SimpleIntRangePred> ParseSimpleIntRange(
+// The SargSet domain a column compares in, or nullopt when containment cannot
+// be decided exactly: DOUBLE (NaN / -0.0), BOOL, JSON / VECTOR tags, any
+// explicit collation (only the default binary string order is admitted), and
+// every type SargSet itself refuses (INTERVAL, ARRAY, STRUCT, compliance ENUM
+// string ranks).
+std::optional<SargDomain> ColumnSargDomain(const Column* meta) {
+  if (meta == nullptr || meta->IsBool() || meta->IsVector() ||
+      meta->GetCollation() != static_cast<uint8_t>(Collation::kNone)) {
+    return std::nullopt;
+  }
+  switch (meta->Type()) {
+    case ValueType::kInt64:
+    case ValueType::kDate:
+    case ValueType::kTime:
+    case ValueType::kTimestamp:
+    case ValueType::kDatetime:
+    case ValueType::kNumeric:
+    case ValueType::kBytes:
+    case ValueType::kVarChar:
+      break;
+    default:
+      return std::nullopt;
+  }
+  const SargDomain dom{.type = meta->Type(),
+                       .is_unsigned = meta->IsUnsigned(),
+                       .collation = Collation::kNone};
+  return dom.IsSupported() ? std::optional<SargDomain>(dom) : std::nullopt;
+}
+
+// A literal admitted into `dom` without coercion: same physical type and
+// signedness, and no collation / JSON / VECTOR / STRUCT-BOOL tag.
+bool LiteralInDomain(const Expression& e, const SargDomain& dom) {
+  if (!e || e->Type() != TypeTag::kConstantValue || ContainsParameterSlot(e)) {
+    return false;
+  }
+  const Value& v = e->AsConstantValue().GetValue();
+  const uint8_t want_tag = dom.is_unsigned ? uint8_t{3} : uint8_t{0};
+  return !v.IsNull() && v.type == dom.type && v.Collation() == want_tag &&
+         dom.IsValidValue(v);
+}
+
+std::optional<RangeAtom> ParseRangeAtom(
     const Expression& expr,
     const std::vector<std::pair<std::string, std::string>>& tables,
     const RuleContext& rctx) {
-  if (!expr || expr->Type() != TypeTag::kBinaryExp) {
-    return std::nullopt;
-  }
-  const auto& b = expr->AsBinaryExpression();
-  BinaryOperation op = b.Op();
-  if (op != BinaryOperation::kEquals && op != BinaryOperation::kLessThan &&
-      op != BinaryOperation::kLessThanEquals &&
-      op != BinaryOperation::kGreaterThan &&
-      op != BinaryOperation::kGreaterThanEquals) {
+  if (!expr) {
     return std::nullopt;
   }
   Expression col_e;
-  Expression const_e;
-  if (b.Left() && b.Left()->Type() == TypeTag::kColumnValue && b.Right() &&
-      b.Right()->Type() == TypeTag::kConstantValue) {
-    col_e = b.Left();
-    const_e = b.Right();
-  } else if (b.Right() && b.Right()->Type() == TypeTag::kColumnValue &&
-             b.Left() && b.Left()->Type() == TypeTag::kConstantValue) {
-    col_e = b.Right();
-    const_e = b.Left();
-    op = FlipCmpOp(op);
+  std::vector<Expression> literals;
+  BinaryOperation op = BinaryOperation::kEquals;
+  if (expr->Type() == TypeTag::kBinaryExp) {
+    const auto& b = expr->AsBinaryExpression();
+    op = b.Op();
+    if (op != BinaryOperation::kEquals && op != BinaryOperation::kNotEquals &&
+        op != BinaryOperation::kLessThan &&
+        op != BinaryOperation::kLessThanEquals &&
+        op != BinaryOperation::kGreaterThan &&
+        op != BinaryOperation::kGreaterThanEquals) {
+      return std::nullopt;
+    }
+    if (b.Left() && b.Left()->Type() == TypeTag::kColumnValue && b.Right() &&
+        b.Right()->Type() == TypeTag::kConstantValue) {
+      col_e = b.Left();
+      literals.push_back(b.Right());
+    } else if (b.Right() && b.Right()->Type() == TypeTag::kColumnValue &&
+               b.Left() && b.Left()->Type() == TypeTag::kConstantValue) {
+      col_e = b.Right();
+      literals.push_back(b.Left());
+      op = FlipCmpOp(op);
+    } else {
+      return std::nullopt;
+    }
+  } else if (expr->Type() == TypeTag::kInExp) {
+    const auto& in = expr->AsInExpression();
+    if (!in.child_ || in.child_->Type() != TypeTag::kColumnValue ||
+        in.list_.empty()) {
+      return std::nullopt;
+    }
+    col_e = in.child_;
+    literals = in.list_;
   } else {
-    return std::nullopt;
-  }
-  if (!const_e || ContainsParameterSlot(const_e)) {
-    return std::nullopt;
-  }
-  const Value& cv = const_e->AsConstantValue().GetValue();
-  if (cv.IsNull() ||
-      (cv.type != ValueType::kInt64 && cv.type != ValueType::kDate &&
-       cv.type != ValueType::kTime) ||
-      cv.Collation() == 4) {
     return std::nullopt;
   }
   auto col =
@@ -418,54 +466,53 @@ std::optional<SimpleIntRangePred> ParseSimpleIntRange(
   if (!col.has_value()) {
     return std::nullopt;
   }
-  const Column* meta = LookupColumnMeta(*col, tables, rctx);
-  if (meta == nullptr || meta->Type() != cv.type || meta->IsBool() ||
-      meta->IsUnsigned() != cv.IsUnsigned()) {
+  const std::optional<SargDomain> dom =
+      ColumnSargDomain(LookupColumnMeta(*col, tables, rctx));
+  if (!dom.has_value()) {
     return std::nullopt;
   }
-  return SimpleIntRangePred{.col_key = CanonicalColKey(*col),
-                            .op = op,
-                            .val = cv.value.int_value,
-                            .is_unsigned = meta->IsUnsigned()};
+  std::vector<Value> points;
+  points.reserve(literals.size());
+  for (const Expression& lit : literals) {
+    if (!LiteralInDomain(lit, *dom)) {
+      return std::nullopt;
+    }
+    points.push_back(lit->AsConstantValue().GetValue());
+  }
+  std::optional<SargSet> set =
+      expr->Type() == TypeTag::kInExp
+          ? SargSet::FromPoints(*dom, points)
+          : SargSet::FromComparison(*dom, op, points.front());
+  if (!set.has_value()) {
+    return std::nullopt;
+  }
+  return RangeAtom{
+      .col_key = CanonicalColKey(*col), .domain = *dom, .set = std::move(*set)};
 }
 
-bool RangeImplies(const SimpleIntRangePred& q, const SimpleIntRangePred& mv,
+// True when every query row satisfies `mv`: the intersection of the query's
+// search arguments on `mv`'s equivalence class lies inside `mv.set`. A query
+// without any search argument on the class admits NULLs and every value, so
+// it never implies a range.
+bool RangeImplied(const RangeAtom& mv,
+                  const std::vector<std::optional<RangeAtom>>& q_atoms,
                   UnionFind& uf_q) {
-  if (q.is_unsigned != mv.is_unsigned ||
-      !uf_q.Connected(q.col_key, mv.col_key)) {
+  std::optional<SargSet> acc;
+  for (const auto& qa : q_atoms) {
+    if (!qa.has_value() || !uf_q.Connected(qa->col_key, mv.col_key)) {
+      continue;
+    }
+    // Equi-join keys are type-compatible, so one class has one domain; a
+    // mismatch would make Intersect empty, which must not prove containment.
+    if (!(qa->domain == mv.domain)) {
+      return false;
+    }
+    acc = acc.has_value() ? SargSet::Intersect(*acc, qa->set) : qa->set;
+  }
+  if (!acc.has_value()) {
     return false;
   }
-  auto cmp = [&](int64_t a, int64_t b) -> int {
-    if (q.is_unsigned) {
-      const auto ua = static_cast<uint64_t>(a);
-      const auto ub = static_cast<uint64_t>(b);
-      return ua < ub ? -1 : (ua > ub ? 1 : 0);
-    }
-    return a < b ? -1 : (a > b ? 1 : 0);
-  };
-  const int c = cmp(q.val, mv.val);
-  switch (mv.op) {
-    case BinaryOperation::kEquals:
-      return q.op == BinaryOperation::kEquals && c == 0;
-    case BinaryOperation::kGreaterThanEquals:
-      return (q.op == BinaryOperation::kEquals && c >= 0) ||
-             (q.op == BinaryOperation::kGreaterThanEquals && c >= 0) ||
-             (q.op == BinaryOperation::kGreaterThan && c >= 0);
-    case BinaryOperation::kGreaterThan:
-      return (q.op == BinaryOperation::kEquals && c > 0) ||
-             (q.op == BinaryOperation::kGreaterThan && c >= 0) ||
-             (q.op == BinaryOperation::kGreaterThanEquals && c > 0);
-    case BinaryOperation::kLessThanEquals:
-      return (q.op == BinaryOperation::kEquals && c <= 0) ||
-             (q.op == BinaryOperation::kLessThanEquals && c <= 0) ||
-             (q.op == BinaryOperation::kLessThan && c <= 0);
-    case BinaryOperation::kLessThan:
-      return (q.op == BinaryOperation::kEquals && c < 0) ||
-             (q.op == BinaryOperation::kLessThan && c <= 0) ||
-             (q.op == BinaryOperation::kLessThanEquals && c < 0);
-    default:
-      return false;
-  }
+  return SargSet::Intersect(*acc, mv.set.Complement()).IsEmpty();
 }
 
 struct QuerySpjg {
@@ -704,7 +751,7 @@ Plan TryBuildMvPlanForMapping(
 
   // 3. Residual filter subsumption + compensating conjuncts over MV outputs.
   std::vector<std::optional<std::string>> q_res_keys;
-  std::vector<std::optional<SimpleIntRangePred>> q_ranges;
+  std::vector<std::optional<RangeAtom>> q_ranges;
   q_res_keys.reserve(q_res.size());
   q_ranges.reserve(q_res.size());
   for (const auto& qp : q_res) {
@@ -712,7 +759,7 @@ Plan TryBuildMvPlanForMapping(
       return nullptr;
     }
     q_res_keys.push_back(ExprNormKey(qp));
-    q_ranges.push_back(ParseSimpleIntRange(qp, q_spjg.tables, rctx));
+    q_ranges.push_back(ParseRangeAtom(qp, q_spjg.tables, rctx));
   }
   std::unordered_set<size_t> exact_matched_q_res;
   for (const auto& mvp : cand.residual_preds) {
@@ -742,16 +789,8 @@ Plan TryBuildMvPlanForMapping(
       }
     }
     if (!implied) {
-      auto mv_rng = ParseSimpleIntRange(mapped_mvp, q_spjg.tables, rctx);
-      if (mv_rng.has_value()) {
-        for (size_t qi = 0; qi < q_res.size(); ++qi) {
-          if (q_ranges[qi].has_value() &&
-              RangeImplies(*q_ranges[qi], *mv_rng, uf_q)) {
-            implied = true;
-            break;
-          }
-        }
-      }
+      const auto mv_rng = ParseRangeAtom(mapped_mvp, q_spjg.tables, rctx);
+      implied = mv_rng.has_value() && RangeImplied(*mv_rng, q_ranges, uf_q);
     }
     if (!implied) {
       return nullptr;

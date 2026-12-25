@@ -78,6 +78,24 @@ class MaterializedViewTest : public ::testing::Test {
     return false;
   }
 
+  std::string Explain(const std::string& sql) {
+    auto ex = engine_->Execute(*context_, "EXPLAIN " + sql);
+    EXPECT_TRUE(ex.HasValue()) << sql << ": " << engine_->LastError();
+    std::string text;
+    Row r;
+    while (ex.HasValue() && ex.Value().Next(&r)) {
+      if (r.Count() > 0 && !r[0].IsNull()) {
+        text.append(r[0].value.varchar_value);
+        text.push_back('\n');
+      }
+    }
+    return text;
+  }
+
+  bool UsesMv(const std::string& sql, const std::string& mv) {
+    return Explain(sql).find(mv) != std::string::npos;
+  }
+
   std::string database_name_;
   std::unique_ptr<Database> database_;
   std::unique_ptr<TransactionContext> context_;
@@ -993,6 +1011,103 @@ TEST_F(MaterializedViewTest, PlainSpjgCteAndSetOpMatchThroughProjBelowAgg) {
             std::string::npos);
   EXPECT_NE(Run(plain_cte_sql), cte_rows);
   EXPECT_NE(Run(plain_setop_sql), setop_rows);
+}
+
+// Residual containment runs on SargSet over every exact domain (STRING with
+// the default binary order, NUMERIC, TIMESTAMP, IN lists, multi-atom ranges)
+// and fails closed on DOUBLE and non-binary collations.
+TEST_F(MaterializedViewTest, SargSetContainmentAcrossExactDomains) {
+  Run("CREATE TABLE mvs_t (id INT64 PRIMARY KEY, s STRING NOT NULL, "
+      "n NUMERIC NOT NULL, ts TIMESTAMP NOT NULL, d DOUBLE NOT NULL, "
+      "ci STRING COLLATE 'und:ci' NOT NULL, amt INT64);");
+  const char* const strs[] = {"a", "ab", "b", "bb", "c", "cd", "d"};
+  const char* const cis[] = {"A", "b", "B", "c", "C", "d", "e"};
+  std::string ins = "INSERT INTO mvs_t VALUES ";
+  for (int i = 0; i < 42; ++i) {
+    if (i > 0) ins += ", ";
+    ins += "(" + std::to_string(i) + ", '" + strs[i % 7] + "', NUMERIC '" +
+           std::to_string(i % 5) + ".5', TIMESTAMP '2024-01-0" +
+           std::to_string((i % 6) + 1) + " 00:00:00+00', " +
+           std::to_string(i % 4) + ".25, '" + cis[i % 7] + "', " +
+           (i % 9 == 0 ? std::string("NULL") : std::to_string(i)) + ")";
+  }
+  Run(ins + ";");
+  struct Probe {
+    std::string mv;
+    std::string sql;
+    bool expect_mv;
+  };
+  const std::string agg = "SUM(amt) AS total, COUNT(*) AS cnt FROM mvs_t ";
+  const std::vector<Probe> probes = {
+      {"mvs_str", "SELECT s, " + agg + "WHERE s >= 'c' GROUP BY s ORDER BY s",
+       true},
+      {"mvs_str",
+       "SELECT s, " + agg + "WHERE s > 'b' AND s <= 'cd' GROUP BY s ORDER BY s",
+       true},
+      {"mvs_str",
+       "SELECT s, " + agg + "WHERE s IN ('bb', 'd') GROUP BY s ORDER BY s",
+       true},
+      {"mvs_str", "SELECT s, " + agg + "WHERE s > 'a' GROUP BY s ORDER BY s",
+       false},
+      {"mvs_str",
+       "SELECT s, " + agg + "WHERE s IN ('ab', 'c') GROUP BY s ORDER BY s",
+       false},
+      {"mvs_num",
+       "SELECT n, " + agg + "WHERE n >= NUMERIC '2.5' GROUP BY n ORDER BY n",
+       true},
+      {"mvs_num",
+       "SELECT n, " + agg + "WHERE n > NUMERIC '1.4' GROUP BY n ORDER BY n",
+       false},
+      {"mvs_ts",
+       "SELECT ts, " + agg +
+           "WHERE ts > TIMESTAMP '2024-01-03 00:00:00+00' GROUP BY ts ORDER BY "
+           "ts",
+       true},
+      {"mvs_ts",
+       "SELECT ts, " + agg +
+           "WHERE ts >= TIMESTAMP '2024-01-01 12:00:00+00' GROUP BY ts ORDER "
+           "BY ts",
+       false},
+      {"mvs_in", "SELECT s, " + agg + "WHERE s = 'b' GROUP BY s ORDER BY s",
+       true},
+      {"mvs_in",
+       "SELECT s, " + agg + "WHERE s IN ('a', 'c') GROUP BY s ORDER BY s",
+       true},
+      {"mvs_in",
+       "SELECT s, " + agg + "WHERE s IN ('a', 'd') GROUP BY s ORDER BY s",
+       false},
+      {"mvs_dbl", "SELECT d, " + agg + "WHERE d > 2.0 GROUP BY d ORDER BY d",
+       false},
+      {"mvs_ci",
+       "SELECT ci, " + agg + "WHERE ci >= 'c' GROUP BY ci ORDER BY ci", false},
+  };
+  std::vector<std::vector<Row>> expected;
+  expected.reserve(probes.size());
+  for (const Probe& p : probes) {
+    expected.push_back(Run(p.sql));
+  }
+
+  Run("CREATE MATERIALIZED VIEW mvs_str AS SELECT s, " + agg +
+      "WHERE s >= 'b' GROUP BY s;");
+  Run("CREATE MATERIALIZED VIEW mvs_num AS SELECT n, " + agg +
+      "WHERE n > NUMERIC '1.5' GROUP BY n;");
+  Run("CREATE MATERIALIZED VIEW mvs_ts AS SELECT ts, " + agg +
+      "WHERE ts >= TIMESTAMP '2024-01-02 00:00:00+00' GROUP BY ts;");
+  Run("CREATE MATERIALIZED VIEW mvs_in AS SELECT s, " + agg +
+      "WHERE s IN ('a', 'b', 'c') GROUP BY s;");
+  Run("CREATE MATERIALIZED VIEW mvs_dbl AS SELECT d, " + agg +
+      "WHERE d > 1.0 GROUP BY d;");
+  Run("CREATE MATERIALIZED VIEW mvs_ci AS SELECT ci, " + agg +
+      "WHERE ci >= 'b' GROUP BY ci;");
+  ASSERT_EQ(context_->PreCommit(), Status::kSuccess);
+  context_ = std::make_unique<TransactionContext>(database_->BeginContext());
+
+  for (size_t i = 0; i < probes.size(); ++i) {
+    EXPECT_EQ(UsesMv(probes[i].sql, probes[i].mv), probes[i].expect_mv)
+        << probes[i].sql << "\n"
+        << Explain(probes[i].sql);
+    EXPECT_EQ(Run(probes[i].sql), expected[i]) << probes[i].sql;
+  }
 }
 
 }  // namespace tinylamb
