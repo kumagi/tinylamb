@@ -10681,4 +10681,155 @@ TEST_F(SqlEngineExtraTest,
   EXPECT_TRUE(engine_->CeFeedback().Peek(*b_filtered_key).has_value());
 }
 
+TEST_F(SqlEngineExtraTest,
+       CreateExpressionStatisticsSqlAnalyzeSelectivityGroupByAndReopen) {
+  ScopedEnvVar disable_auto_tlcs("TINYLAMB_ANALYZE_AUTO_TLCS", "0");
+  ASSERT_SUCCESS(context_->PreCommit());
+
+  {
+    TransactionContext ctx = database_->BeginContext();
+    (void)RunSql(engine_.get(), &ctx,
+                 "CREATE TABLE expr_e2e (a BIGINT, b BIGINT, s VARCHAR, "
+                 "dt DATE)");
+    std::string insert_sql = "INSERT INTO expr_e2e VALUES ";
+    for (int64_t i = 0; i < 400; ++i) {
+      if (i > 0) {
+        insert_sql += ", ";
+      }
+      const int64_t a = i % 20;
+      const int64_t b = 100 - a;
+      const std::string s_lit =
+          (i < 40) ? "NULL"
+                   : ("'" + std::string((i % 2 == 0) ? "Grp_" : "gRp_") +
+                      std::to_string(i % 5) + "'");
+      const int year = 2020 + static_cast<int>(i % 4);
+      const int day = 1 + static_cast<int>(i % 28);
+      const std::string dt_lit = "DATE '" + std::to_string(year) + "-01-" +
+                                 (day < 10 ? "0" : "") + std::to_string(day) +
+                                 "'";
+      insert_sql += "(" + std::to_string(a) + ", " + std::to_string(b) + ", " +
+                    s_lit + ", " + dt_lit + ")";
+    }
+    (void)RunSql(engine_.get(), &ctx, insert_sql);
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  // Validate clean rejection of invalid expression statistics targets.
+  {
+    TransactionContext ctx = database_->BeginContext();
+    EXPECT_FALSE(
+        engine_
+            ->Execute(ctx, "CREATE STATISTICS bad_rand ON expr_e2e ((RAND()))")
+            .HasValue());
+    EXPECT_FALSE(
+        engine_
+            ->Execute(ctx,
+                      "CREATE STATISTICS bad_subq ON expr_e2e (((SELECT 1)))")
+            .HasValue());
+    EXPECT_FALSE(
+        engine_
+            ->Execute(ctx, "CREATE STATISTICS bad_agg ON expr_e2e ((COUNT(a)))")
+            .HasValue());
+    EXPECT_FALSE(
+        engine_->Execute(ctx, "CREATE STATISTICS bad_bare ON expr_e2e ((s))")
+            .HasValue());
+    EXPECT_FALSE(
+        engine_
+            ->Execute(ctx, "CREATE STATISTICS bad_const ON expr_e2e ((1 + 2))")
+            .HasValue());
+    EXPECT_FALSE(
+        engine_
+            ->Execute(ctx,
+                      "CREATE STATISTICS bad_col ON expr_e2e ((LOWER(nope)))")
+            .HasValue());
+    ASSERT_SUCCESS(ctx.Abort());
+  }
+
+  // Create expression statistics using both `ON table ((expr))` and
+  // `ON (expr) FROM table` syntax, then ANALYZE.
+  {
+    TransactionContext ctx = database_->BeginContext();
+    (void)RunSql(engine_.get(), &ctx,
+                 "CREATE STATISTICS st_lower ON expr_e2e ((LOWER(s)))");
+    (void)RunSql(engine_.get(), &ctx,
+                 "CREATE STATISTICS st_year ON expr_e2e "
+                 "((EXTRACT(YEAR FROM dt)))");
+    (void)RunSql(engine_.get(), &ctx,
+                 "CREATE STATISTICS st_sum ON (a + b) FROM expr_e2e");
+    (void)RunSql(engine_.get(), &ctx, "ANALYZE expr_e2e");
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  // Verify persisted expression stats drive selectivity and GROUP BY NDV.
+  {
+    TransactionContext ro = database_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, database_->GetTable(ro, "expr_e2e"));
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, st,
+                          database_->GetStatistics(ro, "expr_e2e"));
+    const Schema& sc = tbl.GetSchema();
+    const Expression lower_e =
+        FunctionCallExp("lower", {ColumnValueExp(ColumnName("e", "s"))});
+    const Expression year_e =
+        FunctionCallExp("extract_year", {ColumnValueExp("dt")});
+    const Expression sum_e = BinaryExpressionExp(
+        ColumnValueExp("b"), BinaryOperation::kAdd, ColumnValueExp("a"));
+
+    ASSERT_NE(st.FindExpressionStats(sc, lower_e), nullptr);
+    ASSERT_NE(st.FindExpressionStats(sc, year_e), nullptr);
+    ASSERT_NE(st.FindExpressionStats(sc, sum_e), nullptr);
+
+    // LOWER(s) has 5 non-null values (72 rows each) + 40 NULLs => 6 groups.
+    EXPECT_NEAR(st.EstimateSelectivity(
+                    sc, BinaryExpressionExp(lower_e, BinaryOperation::kEquals,
+                                            ConstantValueExp(Value("grp_0")))),
+                72.0 / 400.0, 0.02);
+    EXPECT_NEAR(st.EstimateSelectivity(
+                    sc, UnaryExpressionExp(lower_e, UnaryOperation::kIsNull)),
+                40.0 / 400.0, 0.01);
+    const std::array<Expression, 1> grp_lower = {lower_e};
+    EXPECT_NEAR(st.EstimateDistinctExprs(sc, grp_lower), 6.0, 0.5);
+    const std::array<Expression, 1> grp_year = {year_e};
+    EXPECT_NEAR(st.EstimateDistinctExprs(sc, grp_year), 4.0, 0.5);
+    // b + a == 100 for all 400 rows => 1 group, selectivity 1.0.
+    EXPECT_NEAR(
+        st.EstimateSelectivity(
+            sc, BinaryExpressionExp(sum_e, BinaryOperation::kEquals,
+                                    ConstantValueExp(Value(int64_t{100})))),
+        1.0, 0.01);
+    const std::array<Expression, 1> grp_sum = {sum_e};
+    EXPECT_NEAR(st.EstimateDistinctExprs(sc, grp_sum), 1.0, 0.2);
+
+    // Real SQL GROUP BY expr query executes accurately.
+    const auto g_rows =
+        RunSql(engine_.get(), &ro,
+               "SELECT LOWER(s), COUNT(*) FROM expr_e2e GROUP BY LOWER(s)");
+    EXPECT_EQ(g_rows.size(), 6U);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+
+  // Checkpoint, reopen in a fresh Database + SqlEngine, and re-run ANALYZE to
+  // verify persisted TLESDEF2 definitions re-compile and refresh cleanly.
+  ASSERT_SUCCESS(
+      database_->WriteCheckpoint(/*allow_auto_compaction=*/false).GetStatus());
+  engine_.reset();
+  database_.reset();
+
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, reopened,
+                        Database::Create(path_));
+  database_ = std::move(reopened);
+  engine_ = std::make_unique<SqlEngine>(*database_);
+  {
+    TransactionContext ctx = database_->BeginContext();
+    (void)RunSql(engine_.get(), &ctx, "ANALYZE expr_e2e");
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, database_->GetTable(ctx, "expr_e2e"));
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, st,
+                          database_->GetStatistics(ctx, "expr_e2e"));
+    const Expression lower_e = FunctionCallExp("lower", {ColumnValueExp("s")});
+    ASSERT_NE(st.FindExpressionStats(tbl.GetSchema(), lower_e), nullptr);
+    (void)RunSql(engine_.get(), &ctx, "DROP STATISTICS st_lower");
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  *context_ = database_->BeginContext();
+}
+
 }  // namespace tinylamb

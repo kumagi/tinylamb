@@ -1766,18 +1766,21 @@ StatusOr<uint64_t> DecodeTableDataEpochV1(std::string_view encoded) {
   }
 }
 
-StatusOr<std::string> EncodeExtendedStatDefV1(
+StatusOr<std::string> EncodeExtendedStatDefV2(
     const ExtendedStatDefinition& def) {
+  const bool is_expr = !def.expr_defs.empty();
+  const bool is_cols = !def.col_names.empty();
   if (def.stat_name.empty() || def.stat_name.size() > 256 ||
       def.table_canonical.empty() || def.kinds_mask == 0 ||
-      (def.kinds_mask & ~kExtStatKindAll) != 0 || def.col_names.size() < 2 ||
-      def.col_names.size() > 16) {
+      (def.kinds_mask & ~kExtStatKindAll) != 0 || (is_expr == is_cols) ||
+      (is_cols && (def.col_names.size() < 2 || def.col_names.size() > 16)) ||
+      (is_expr && (def.expr_defs.empty() || def.expr_defs.size() > 16))) {
     return StatusError(StatusCode::kInvalidArgument,
                        "invalid extended statistics definition");
   }
   std::string out;
   Encoder enc(out);
-  enc << kExtStatDefMagicV1 << std::string_view(def.stat_name)
+  enc << kExtStatDefMagicV2 << std::string_view(def.stat_name)
       << std::string_view(def.table_canonical) << def.kinds_mask
       << static_cast<slot_t>(def.col_names.size());
   for (const std::string& c : def.col_names) {
@@ -1787,11 +1790,30 @@ StatusOr<std::string> EncodeExtendedStatDefV1(
     }
     enc << std::string_view(c);
   }
+  enc << static_cast<slot_t>(def.expr_defs.size());
+  for (const ExpressionStatDef& ed : def.expr_defs) {
+    if (ed.expr_sql.empty() ||
+        ed.expr_sql.size() > kMaxExpressionStatExprBytes ||
+        ed.canonical_key.empty() || ed.canonical_key.size() > 4096 ||
+        ed.ref_cols.empty() || ed.ref_cols.size() > 16) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "invalid expression target in extended statistics");
+    }
+    enc << std::string_view(ed.expr_sql) << std::string_view(ed.canonical_key)
+        << static_cast<slot_t>(ed.ref_cols.size());
+    for (const std::string& rc : ed.ref_cols) {
+      if (rc.empty()) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "empty referenced column in expression statistics");
+      }
+      enc << std::string_view(rc);
+    }
+  }
   RETURN_IF_FAIL(enc.GetStatus());
   return out;
 }
 
-StatusOr<ExtendedStatDefinition> DecodeExtendedStatDefV1(
+StatusOr<ExtendedStatDefinition> DecodeExtendedStatDefV2(
     std::string_view encoded) {
   try {
     detail::StringViewBuffer buf(encoded);
@@ -1802,12 +1824,12 @@ StatusOr<ExtendedStatDefinition> DecodeExtendedStatDefV1(
     slot_t count = 0;
     dec >> magic >> def.stat_name >> def.table_canonical >> def.kinds_mask >>
         count;
-    if (ss.fail() || dec.Failed() || magic != kExtStatDefMagicV1 ||
+    if (ss.fail() || dec.Failed() || magic != kExtStatDefMagicV2 ||
         def.stat_name.empty() || def.stat_name.size() > 256 ||
         def.table_canonical.empty() || def.kinds_mask == 0 ||
-        (def.kinds_mask & ~kExtStatKindAll) != 0 || count < 2 || count > 16) {
+        (def.kinds_mask & ~kExtStatKindAll) != 0 || count > 16) {
       return StatusError(StatusCode::kCorrupt,
-                         "corrupt TLESDEF1 extended statistics definition");
+                         "corrupt TLESDEF2 extended statistics definition");
     }
     def.col_names.reserve(count);
     for (slot_t i = 0; i < count; ++i) {
@@ -1815,18 +1837,140 @@ StatusOr<ExtendedStatDefinition> DecodeExtendedStatDefV1(
       dec >> col;
       if (ss.fail() || dec.Failed() || col.empty()) {
         return StatusError(StatusCode::kCorrupt,
-                           "corrupt TLESDEF1 column list");
+                           "corrupt TLESDEF2 column list");
       }
       def.col_names.push_back(std::move(col));
     }
+    slot_t expr_count = 0;
+    dec >> expr_count;
+    const bool valid_cols = count >= 2 && count <= 16 && expr_count == 0;
+    const bool valid_exprs = count == 0 && expr_count >= 1 && expr_count <= 16;
+    if (ss.fail() || dec.Failed() || (!valid_cols && !valid_exprs)) {
+      return StatusError(StatusCode::kCorrupt,
+                         "corrupt TLESDEF2 target counts");
+    }
+    def.expr_defs.reserve(expr_count);
+    for (slot_t i = 0; i < expr_count; ++i) {
+      ExpressionStatDef ed;
+      slot_t ref_count = 0;
+      dec >> ed.expr_sql >> ed.canonical_key >> ref_count;
+      if (ss.fail() || dec.Failed() || ed.expr_sql.empty() ||
+          ed.expr_sql.size() > kMaxExpressionStatExprBytes ||
+          ed.canonical_key.empty() || ed.canonical_key.size() > 4096 ||
+          ref_count == 0 || ref_count > 16) {
+        return StatusError(StatusCode::kCorrupt,
+                           "corrupt TLESDEF2 expression definition");
+      }
+      ed.ref_cols.reserve(ref_count);
+      for (slot_t j = 0; j < ref_count; ++j) {
+        std::string rc;
+        dec >> rc;
+        if (ss.fail() || dec.Failed() || rc.empty()) {
+          return StatusError(StatusCode::kCorrupt,
+                             "corrupt TLESDEF2 expression ref_cols");
+        }
+        ed.ref_cols.push_back(std::move(rc));
+      }
+      def.expr_defs.push_back(std::move(ed));
+    }
     if (ss.fail() || dec.Failed() || !dec.AtEnd()) {
       return StatusError(StatusCode::kCorrupt,
-                         "TLESDEF1 trailing or truncated bytes");
+                         "TLESDEF2 trailing or truncated bytes");
     }
     return def;
   } catch (...) {
-    return StatusFromCurrentException("DecodeExtendedStatDefV1 failed");
+    return StatusFromCurrentException("DecodeExtendedStatDefV2 failed");
   }
+}
+
+std::string RewriteSqlColumnIdent(std::string_view expr_sql,
+                                  std::string_view old_col,
+                                  std::string_view new_col) {
+  std::string out;
+  out.reserve(expr_sql.size() + 16);
+  const auto is_ident_start = [](unsigned char ch) noexcept {
+    return std::isalpha(ch) != 0 || ch == '_';
+  };
+  const auto is_ident_char = [](unsigned char ch) noexcept {
+    return std::isalnum(ch) != 0 || ch == '_';
+  };
+  size_t i = 0;
+  while (i < expr_sql.size()) {
+    const char ch = expr_sql[i];
+    if (ch == '\'') {
+      out.push_back(ch);
+      ++i;
+      while (i < expr_sql.size()) {
+        out.push_back(expr_sql[i]);
+        if (expr_sql[i] == '\\' && i + 1 < expr_sql.size()) {
+          out.push_back(expr_sql[++i]);
+        } else if (expr_sql[i] == '\'') {
+          if (i + 1 < expr_sql.size() && expr_sql[i + 1] == '\'') {
+            out.push_back(expr_sql[++i]);
+          } else {
+            ++i;
+            break;
+          }
+        }
+        ++i;
+      }
+      continue;
+    }
+    if (ch == '"' || ch == '`') {
+      const char quote = ch;
+      const size_t start = i++;
+      std::string unquoted;
+      while (i < expr_sql.size()) {
+        if (expr_sql[i] == quote) {
+          if (i + 1 < expr_sql.size() && expr_sql[i + 1] == quote) {
+            unquoted.push_back(quote);
+            i += 2;
+            continue;
+          }
+          ++i;
+          break;
+        }
+        unquoted.push_back(expr_sql[i++]);
+      }
+      size_t peek = i;
+      while (peek < expr_sql.size() &&
+             std::isspace(static_cast<unsigned char>(expr_sql[peek])) != 0) {
+        ++peek;
+      }
+      if ((peek >= expr_sql.size() || expr_sql[peek] != '(') &&
+          IdentifierEquals(unquoted, old_col)) {
+        out.push_back(quote);
+        out.append(new_col);
+        out.push_back(quote);
+      } else {
+        out.append(expr_sql.substr(start, i - start));
+      }
+      continue;
+    }
+    if (is_ident_start(static_cast<unsigned char>(ch))) {
+      const size_t start = i++;
+      while (i < expr_sql.size() &&
+             is_ident_char(static_cast<unsigned char>(expr_sql[i]))) {
+        ++i;
+      }
+      const std::string_view tok = expr_sql.substr(start, i - start);
+      size_t peek = i;
+      while (peek < expr_sql.size() &&
+             std::isspace(static_cast<unsigned char>(expr_sql[peek])) != 0) {
+        ++peek;
+      }
+      const bool is_call = peek < expr_sql.size() && expr_sql[peek] == '(';
+      if (!is_call && IdentifierEquals(tok, old_col)) {
+        out.append(new_col);
+      } else {
+        out.append(tok);
+      }
+      continue;
+    }
+    out.push_back(ch);
+    ++i;
+  }
+  return out;
 }
 
 StatusOr<std::string> EncodeForeignKeysV1(
@@ -4304,6 +4448,56 @@ Status Database::UpdateStatisticsInternal(TransactionContext& ctx,
   return updated;
 }
 
+void Database::SetExprStatCompiler(ExprStatCompilerFn fn) {
+  std::scoped_lock lock(expr_compiler_mu_);
+  expr_stat_compiler_ = std::move(fn);
+}
+
+void Database::CompileExtendedStatExprs(
+    const Schema& schema, std::vector<ExtendedStatDefinition>* defs) const {
+  if (defs == nullptr || defs->empty()) {
+    return;
+  }
+  bool any_need = false;
+  for (const ExtendedStatDefinition& def : *defs) {
+    for (const ExpressionStatDef& ed : def.expr_defs) {
+      if (ed.compiled_expr == nullptr) {
+        any_need = true;
+        break;
+      }
+    }
+    if (any_need) {
+      break;
+    }
+  }
+  if (!any_need) {
+    return;
+  }
+  ExprStatCompilerFn compiler;
+  {
+    std::scoped_lock lock(expr_compiler_mu_);
+    compiler = expr_stat_compiler_;
+  }
+  if (!compiler) {
+    return;
+  }
+  for (ExtendedStatDefinition& def : *defs) {
+    for (ExpressionStatDef& ed : def.expr_defs) {
+      if (ed.compiled_expr != nullptr || ed.expr_sql.empty()) {
+        continue;
+      }
+      if (auto expr_or = compiler(schema, ed.expr_sql); expr_or.HasValue()) {
+        ed.compiled_expr = expr_or.MoveValue();
+        if (auto k = TableStatistics::CanonicalizeExpressionKey(
+                schema, ed.compiled_expr);
+            k.has_value()) {
+          ed.canonical_key = std::move(*k);
+        }
+      }
+    }
+  }
+}
+
 Status Database::RefreshStatistics(TransactionContext& ctx,
                                    std::string_view schema_name,
                                    const AnalyzeOptions& options) {
@@ -4346,6 +4540,7 @@ Status Database::RefreshStatistics(TransactionContext& ctx,
                      ListExtendedStatisticsForTable(ctx, canonical));
     effective.ext_stats_defs = std::move(defs);
   }
+  CompileExtendedStatExprs(tbl.GetSchema(), &effective.ext_stats_defs);
   TableStatistics stats(tbl.GetSchema());
   if (!effective.columns.empty()) {
     if (auto existing = GetStatistics(ctx, canonical);
@@ -4381,9 +4576,19 @@ Status Database::CreateExtendedStatistics(TransactionContext& ctx,
   if (def.kinds_mask == 0 || (def.kinds_mask & ~kExtStatKindAll) != 0) {
     return Err(StatusCode::kInvalidArgument, "invalid statistics kind");
   }
-  if (def.col_names.size() < 2 || def.col_names.size() > 16) {
+  const bool is_expr = !def.expr_defs.empty();
+  const bool is_cols = !def.col_names.empty();
+  if (is_expr && is_cols) {
+    return Err(StatusCode::kInvalidArgument,
+               "CREATE STATISTICS cannot mix bare columns and expressions");
+  }
+  if (!is_expr && (def.col_names.size() < 2 || def.col_names.size() > 16)) {
     return Err(StatusCode::kInvalidArgument,
                "CREATE STATISTICS requires between 2 and 16 columns");
+  }
+  if (is_expr && def.expr_defs.size() > 16) {
+    return Err(StatusCode::kInvalidArgument,
+               "CREATE STATISTICS supports at most 16 expressions");
   }
   ASSIGN_OR_RETURN(Table, tbl,
                    GetTableWithNotFoundMsg(*this, ctx, def.table_canonical));
@@ -4393,26 +4598,75 @@ Status Database::CreateExtendedStatistics(TransactionContext& ctx,
   normalized.stat_name = AsciiToLower(def.stat_name);
   normalized.table_canonical = canonical;
   normalized.kinds_mask = def.kinds_mask;
-  normalized.col_names.reserve(def.col_names.size());
-  for (const std::string& cn : def.col_names) {
-    const int off = schema.Offset(ColumnName("", cn));
-    if (off < 0) {
-      return Err(StatusCode::kNotExists,
-                 "column " + cn + " not found in " + canonical);
+  if (!is_expr) {
+    normalized.col_names.reserve(def.col_names.size());
+    for (const std::string& cn : def.col_names) {
+      const int off = schema.Offset(ColumnName("", cn));
+      if (off < 0) {
+        return Err(StatusCode::kNotExists,
+                   "column " + cn + " not found in " + canonical);
+      }
+      const Column& col = schema.GetColumn(static_cast<size_t>(off));
+      if (col.IsVector()) {
+        return Err(StatusCode::kInvalidArgument,
+                   "CREATE STATISTICS does not support VECTOR column " + cn);
+      }
+      const std::string col_canon(col.Name().name);
+      if (std::ranges::any_of(normalized.col_names,
+                              [&](const std::string& prev) {
+                                return IdentifierEquals(prev, col_canon);
+                              })) {
+        return Err(StatusCode::kInvalidArgument,
+                   "duplicate column " + cn + " in CREATE STATISTICS");
+      }
+      normalized.col_names.push_back(col_canon);
     }
-    const Column& col = schema.GetColumn(static_cast<size_t>(off));
-    if (col.IsVector()) {
-      return Err(StatusCode::kInvalidArgument,
-                 "CREATE STATISTICS does not support VECTOR column " + cn);
+  } else {
+    normalized.expr_defs.reserve(def.expr_defs.size());
+    for (const ExpressionStatDef& ed : def.expr_defs) {
+      if (ed.expr_sql.empty() ||
+          ed.expr_sql.size() > kMaxExpressionStatExprBytes ||
+          ed.canonical_key.empty() || ed.canonical_key.size() > 4096 ||
+          ed.ref_cols.empty() || ed.ref_cols.size() > 16) {
+        return Err(StatusCode::kInvalidArgument,
+                   "invalid expression definition in CREATE STATISTICS");
+      }
+      if (std::ranges::any_of(normalized.expr_defs,
+                              [&](const ExpressionStatDef& prev) {
+                                return prev.canonical_key == ed.canonical_key;
+                              })) {
+        return Err(StatusCode::kInvalidArgument,
+                   "duplicate expression in CREATE STATISTICS");
+      }
+      ExpressionStatDef norm_ed;
+      norm_ed.expr_sql = ed.expr_sql;
+      norm_ed.canonical_key = ed.canonical_key;
+      norm_ed.ref_cols.reserve(ed.ref_cols.size());
+      for (const std::string& rc : ed.ref_cols) {
+        const int off = schema.Offset(ColumnName("", rc));
+        if (off < 0) {
+          return Err(StatusCode::kNotExists,
+                     "column " + rc + " not found in " + canonical);
+        }
+        const Column& col = schema.GetColumn(static_cast<size_t>(off));
+        if (col.IsVector()) {
+          return Err(StatusCode::kInvalidArgument,
+                     "CREATE STATISTICS does not support VECTOR column " + rc);
+        }
+        const std::string col_canon(col.Name().name);
+        if (std::ranges::none_of(norm_ed.ref_cols,
+                                 [&](const std::string& prev) {
+                                   return IdentifierEquals(prev, col_canon);
+                                 })) {
+          norm_ed.ref_cols.push_back(col_canon);
+        }
+      }
+      if (norm_ed.ref_cols.empty()) {
+        return Err(StatusCode::kInvalidArgument,
+                   "expression statistics target must reference a column");
+      }
+      normalized.expr_defs.push_back(std::move(norm_ed));
     }
-    const std::string col_canon(col.Name().name);
-    if (std::ranges::any_of(normalized.col_names, [&](const std::string& prev) {
-          return IdentifierEquals(prev, col_canon);
-        })) {
-      return Err(StatusCode::kInvalidArgument,
-                 "duplicate column " + cn + " in CREATE STATISTICS");
-    }
-    normalized.col_names.push_back(col_canon);
   }
   if (IsTempTablePhysicalName(canonical)) {
     const uint64_t scope = ctx.TempSessionScope();
@@ -4467,7 +4721,7 @@ Status Database::CreateExtendedStatistics(TransactionContext& ctx,
     const std::string& k = iter.Key();
     if (!k.starts_with(kExtStatKeyPrefix)) continue;
     ASSIGN_OR_RETURN(ExtendedStatDefinition, cur,
-                     DecodeExtendedStatDefV1(iter.Value()));
+                     DecodeExtendedStatDefV2(iter.Value()));
     if (IdentifierEquals(cur.table_canonical, canonical)) {
       ++table_count;
     }
@@ -4477,7 +4731,7 @@ Status Database::CreateExtendedStatistics(TransactionContext& ctx,
     return Err(StatusCode::kInvalidArgument,
                "too many extended statistics objects on table " + canonical);
   }
-  ASSIGN_OR_RETURN(std::string, encoded, EncodeExtendedStatDefV1(normalized));
+  ASSIGN_OR_RETURN(std::string, encoded, EncodeExtendedStatDefV2(normalized));
   RETURN_IF_FAIL(functions_.Insert(ctx.txn_, key, encoded));
   ctx.txn_.MarkStatsDirty(AsciiToLower(canonical));
   ctx.txn_.AddFinishHook(
@@ -4525,7 +4779,7 @@ StatusOr<std::string> Database::DropExtendedStatistics(
       return existing.GetStatus();
     }
     ASSIGN_OR_RETURN(ExtendedStatDefinition, def,
-                     DecodeExtendedStatDefV1(existing.Value()));
+                     DecodeExtendedStatDefV2(existing.Value()));
     table_canonical = def.table_canonical;
     RETURN_IF_FAIL(functions_.Delete(ctx.txn_, key));
   }
@@ -4611,7 +4865,7 @@ Database::ListExtendedStatisticsForTable(TransactionContext& ctx,
     if (vis.GetStatus() == Status::kNotExists) continue;
     if (!vis.HasValue()) return vis.GetStatus();
     ASSIGN_OR_RETURN(ExtendedStatDefinition, def,
-                     DecodeExtendedStatDefV1(vis.Value()));
+                     DecodeExtendedStatDefV2(vis.Value()));
     if (IdentifierEquals(def.table_canonical, table_name)) {
       out.push_back(std::move(def));
     }
@@ -4655,7 +4909,7 @@ Status Database::DeleteExtendedStatisticsForTableLocked(
     const std::string& k = iter.Key();
     if (!k.starts_with(kExtStatKeyPrefix)) continue;
     ASSIGN_OR_RETURN(ExtendedStatDefinition, def,
-                     DecodeExtendedStatDefV1(iter.Value()));
+                     DecodeExtendedStatDefV2(iter.Value()));
     if (IdentifierEquals(def.table_canonical, canonical)) {
       keys.push_back(k);
     }
@@ -4705,7 +4959,7 @@ Status Database::RenameExtendedStatisticsTableLocked(
     const std::string& k = iter.Key();
     if (!k.starts_with(kExtStatKeyPrefix)) continue;
     ASSIGN_OR_RETURN(ExtendedStatDefinition, def,
-                     DecodeExtendedStatDefV1(iter.Value()));
+                     DecodeExtendedStatDefV2(iter.Value()));
     if (IdentifierEquals(def.table_canonical, old_canonical)) {
       def.table_canonical = std::string(new_canonical);
       to_update.emplace_back(k, std::move(def));
@@ -4713,7 +4967,7 @@ Status Database::RenameExtendedStatisticsTableLocked(
   }
   RETURN_IF_FAIL(iter.GetStatus());
   for (const auto& [k, def] : to_update) {
-    ASSIGN_OR_RETURN(std::string, enc, EncodeExtendedStatDefV1(def));
+    ASSIGN_OR_RETURN(std::string, enc, EncodeExtendedStatDefV2(def));
     RETURN_IF_FAIL(ReplaceTreeKey(functions_, ctx.txn_, k, enc));
   }
   return Status::kSuccess;
@@ -4727,6 +4981,20 @@ Status Database::RenameExtendedStatisticsColumnLocked(
     for (std::string& cn : def.col_names) {
       if (IdentifierEquals(cn, old_column)) {
         cn = std::string(new_column);
+        changed = true;
+      }
+    }
+    for (ExpressionStatDef& ed : def.expr_defs) {
+      bool ref_hit = false;
+      for (std::string& rc : ed.ref_cols) {
+        if (IdentifierEquals(rc, old_column)) {
+          rc = std::string(new_column);
+          ref_hit = true;
+        }
+      }
+      if (ref_hit) {
+        ed.expr_sql =
+            RewriteSqlColumnIdent(ed.expr_sql, old_column, new_column);
         changed = true;
       }
     }
@@ -4763,14 +5031,14 @@ Status Database::RenameExtendedStatisticsColumnLocked(
     const std::string& k = iter.Key();
     if (!k.starts_with(kExtStatKeyPrefix)) continue;
     ASSIGN_OR_RETURN(ExtendedStatDefinition, def,
-                     DecodeExtendedStatDefV1(iter.Value()));
+                     DecodeExtendedStatDefV2(iter.Value()));
     if (IdentifierEquals(def.table_canonical, canonical) && rewrite(def)) {
       to_update.emplace_back(k, std::move(def));
     }
   }
   RETURN_IF_FAIL(iter.GetStatus());
   for (const auto& [k, def] : to_update) {
-    ASSIGN_OR_RETURN(std::string, enc, EncodeExtendedStatDefV1(def));
+    ASSIGN_OR_RETURN(std::string, enc, EncodeExtendedStatDefV2(def));
     RETURN_IF_FAIL(ReplaceTreeKey(functions_, ctx.txn_, k, enc));
   }
   return Status::kSuccess;
@@ -5689,6 +5957,7 @@ Status Database::RunAutoAnalyzeTableWithPolicy(
             ListExtendedStatisticsForTable(scan_ctx, captured_schema.Name());
         ext_or.HasValue()) {
       opts.ext_stats_defs = ext_or.MoveValue();
+      CompileExtendedStatExprs(captured_schema, &opts.ext_stats_defs);
     }
     collected_stats.emplace(captured_schema);
     const Status collect_st =

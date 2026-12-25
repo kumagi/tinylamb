@@ -297,6 +297,7 @@ enum class ExtendedStatKind : uint8_t {
   kMultiColStats = 1,
   kCs2CorrelatedSample = 2,
   kConditionalLpNorms = 3,
+  kExpressionStats = 4,
 };
 
 struct MultiColNdvSubset {
@@ -380,19 +381,10 @@ struct ConditionalLpNorms {
   bool operator==(const ConditionalLpNorms&) const = default;
 };
 
-struct ExtendedStatEntry {
-  bool user_declared{false};
-  bool is_sampled{false};
-  std::string stat_name;
-  std::vector<uint16_t> cols;
-  std::variant<MultiColStats, Cs2CorrelatedSample, ConditionalLpNorms> payload;
+struct ExpressionStatItem;
+struct ExpressionStats;
 
-  [[nodiscard]] ExtendedStatKind Kind() const noexcept {
-    return static_cast<ExtendedStatKind>(payload.index() + 1);
-  }
-  bool operator==(const ExtendedStatEntry&) const = default;
-  [[nodiscard]] size_t EstimatedMemoryBytes() const noexcept;
-};
+struct ExtendedStatEntry;
 
 // Per-column type/tag descriptor used to validate TLSTSMP9 / TLSTEXT9 cells.
 struct StatsColumnSpec {
@@ -783,7 +775,8 @@ class ColumnStats {
   std::shared_ptr<const CompositeColumnStats> composite_stats_;
 };
 
-inline constexpr uint64_t kExtStatDefMagicV1 = 0x544C455344454631ULL;
+inline constexpr uint64_t kExtStatDefMagicV2 = 0x544C455344454632ULL;
+inline constexpr size_t kMaxExpressionStatExprBytes = 2048;
 inline constexpr uint8_t kExtStatKindNdv = 1U << 0U;
 inline constexpr uint8_t kExtStatKindMcv = 1U << 1U;
 inline constexpr uint8_t kExtStatKindDeps = 1U << 2U;
@@ -791,12 +784,59 @@ inline constexpr uint8_t kExtStatKindAll =
     kExtStatKindNdv | kExtStatKindMcv | kExtStatKindDeps;
 inline constexpr size_t kMaxUserExtendedStatsPerTable = 32;
 
+struct ExpressionStatItem {
+  std::string expr_sql;
+  std::string canonical_key;
+  ColumnStats stats;
+
+  bool operator==(const ExpressionStatItem&) const = default;
+};
+
+struct ExpressionStats {
+  std::vector<ExpressionStatItem> items;
+
+  bool operator==(const ExpressionStats&) const = default;
+};
+
+struct ExtendedStatEntry {
+  bool user_declared{false};
+  bool is_sampled{false};
+  std::string stat_name;
+  std::vector<uint16_t> cols;
+  std::variant<MultiColStats, Cs2CorrelatedSample, ConditionalLpNorms,
+               ExpressionStats>
+      payload;
+
+  [[nodiscard]] ExtendedStatKind Kind() const noexcept {
+    return static_cast<ExtendedStatKind>(payload.index() + 1);
+  }
+  bool operator==(const ExtendedStatEntry&) const = default;
+  [[nodiscard]] size_t EstimatedMemoryBytes() const noexcept;
+};
+
+struct ExpressionStatDef {
+  std::string expr_sql;
+  std::string canonical_key;
+  std::vector<std::string> ref_cols;
+  // Transient compiled AST populated before ANALYZE; never serialized.
+  Expression compiled_expr;
+
+  bool operator==(const ExpressionStatDef& other) const {
+    return expr_sql == other.expr_sql && canonical_key == other.canonical_key &&
+           ref_cols == other.ref_cols;
+  }
+};
+
 struct ExtendedStatDefinition {
   std::string stat_name;
   std::string table_canonical;
   uint8_t kinds_mask{kExtStatKindAll};
   std::vector<std::string> col_names;
+  std::vector<ExpressionStatDef> expr_defs;
 
+  [[nodiscard]] bool IsExpressionStat() const noexcept {
+    return !expr_defs.empty();
+  }
   bool operator==(const ExtendedStatDefinition&) const = default;
 };
 
@@ -884,6 +924,22 @@ class TableStatistics {
   // when no joint distribution has been measured. NULL is one group.
   [[nodiscard]] double EstimateDistinctRows(
       const std::vector<size_t>& columns) const;
+  // Canonical slot-addressed key for deterministic pure scalar expression
+  // statistics matching (normalizes qualifiers/aliases, case, whitespace, and
+  // commutative binary operands).
+  [[nodiscard]] static std::optional<std::string> CanonicalizeExpressionKey(
+      const Schema& schema, const Expression& expr);
+  // Looks up persisted/collected expression statistics matching `expr`.
+  [[nodiscard]] const ColumnStats* FindExpressionStats(
+      const Schema& schema, const Expression& expr) const;
+  // Returns estimated distinct count (including NULL as one group) for `expr`
+  // when measured expression statistics exist, or std::nullopt otherwise.
+  [[nodiscard]] std::optional<double> EstimateExpressionDistinct(
+      const Schema& schema, const Expression& expr) const;
+  // Group cardinality over arbitrary scalar expressions (combining bare-column
+  // multi-column stats with persisted expression statistics).
+  [[nodiscard]] double EstimateDistinctExprs(
+      const Schema& schema, std::span<const Expression> exprs) const;
   // Extracts sound `JoinKeyNorms` for `col_idx` against `table`.
   // Fails closed whenever the column lacks certified norms, or when
   // `layout_generation_` is stale/zero or `table.RowsRewrittenInPlace()` is

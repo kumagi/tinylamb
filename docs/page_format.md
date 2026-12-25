@@ -442,7 +442,12 @@ Catalog entries for `<table>` use disjoint 1-byte-tagged subkeys under
   `kConditionalLpNorms`: `cond_col` [`< column_count` or `0xFFFF` for
   unconditional multi-column `col_count >= 2`], `bucket_count` `1..64` [`1` iff
   `0xFFFF`], and `{cond_kind 0..4, bucket_flags, exact_flags, [val_lo],
-  [val_hi], l1, l2, l4, linf}`).
+  [val_hi], l1, l2, l4, linf}`;
+  `kExpressionStats` (`kind = 4`): `item_count` `1..16`, each `{expr_sql
+  (1..2048 B), canonical_key (1..4096 B), col_stats_blob (ReadBlob32/WriteBlob32
+  TLSTCOL9 bytes)}` storing full histogram/MCV/HLL/null-fraction/min-max
+  statistics for deterministic scalar expressions keyed by slot-addressed
+  canonical expression keys).
 - **Embedded `.tlcs` directory stats (`TLCSST09`, `0x544C435353543039`,
   `<= 64 MiB`)**:
   `magic` (`u64`), `flags` (`u8`: bit 0 `is_measured`, bit 1 `has_fds`, bit 2
@@ -457,15 +462,21 @@ Catalog entries for `<table>` use disjoint 1-byte-tagged subkeys under
   `TLSTEXT9` entries with `ext_flags.is_sampled`, CRC32C mismatches, or
   trailing bytes with `Status::kCorrupt`.
 - **Extended statistics definitions (`functions_` key
-  `__tinylamb_extstat__:<lower_stat_name>`, `TLESDEF1`,
-  `0x544C455344454631`)**:
+  `__tinylamb_extstat__:<lower_stat_name>`, `TLESDEF2`,
+  `0x544C455344454632`)**:
   `magic` (`u64`), `stat_name` (`string`, `1..256 B`), `table_canonical`
   (`string`), `kinds_mask` (`u8`: bit 0 `ndistinct`, bit 1 `mcv`, bit 2
-  `dependencies`; `!= 0`, bits 3–7 = 0), `col_count` (`u16`, `2..16`),
-  `col_names` (`string[col_count]`). Stored in `functions_` separately from
-  `statistics_` so `ANALYZE` preserves definitions; guarded by
-  `IsReservedFunctionsCatalogKey`. Session `TEMP` table definitions stay
-  strictly in memory and are never persisted.
+  `dependencies`; `!= 0`, bits 3–7 = 0), `col_count` (`u16`: `2..16` for
+  multi-column statistics or `0` for expression statistics),
+  `col_names` (`string[col_count]`), `expr_count` (`u16`: `0` for multi-column
+  statistics or `1..16` for expression statistics; exactly one of `col_count`
+  or `expr_count` is non-zero), followed by `expr_count` entries of
+  `{expr_sql (1..2048 B), canonical_key (1..4096 B), ref_col_count (u16,
+  1..16), ref_cols (string[ref_col_count])}`. Legacy `TLESDEF1`
+  (`0x544C455344454631`) is retired and rejected fail-closed with `kCorrupt`
+  (ADR-0011). Stored in `functions_` separately from `statistics_` so `ANALYZE`
+  preserves definitions; guarded by `IsReservedFunctionsCatalogKey`. Session
+  `TEMP` table definitions stay strictly in memory and are never persisted.
 - **Table-level foreign keys (`functions_` key
   `__tinylamb_fk__:<lower_child_table>`, `TLFKDEF1`, `0x544C464B44454631`)**:
   `magic` (`u64`), `count` (`u16`, `1..64`), per entry: `name` (`string`),

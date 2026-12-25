@@ -5618,4 +5618,252 @@ TEST(StatsV9CollectionTest, RangeConditionalLpNormsHeapTlcsAndSoundness) {
   }
 }
 
+TEST(StatsV9CollectionTest,
+     ExpressionStatsCodecKeyMatchingFilterAndGroupByNdv) {
+  ScopedEnvVar disable_auto_tlcs("TINYLAMB_ANALYZE_AUTO_TLCS", "0");
+  const Schema sc(
+      "expr_t",
+      {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64),
+       Column("s", ValueType::kVarChar), Column("dt", ValueType::kDate)});
+
+  // Canonical expression key matching: alias/qualifier, case, whitespace, and
+  // commutative binary operands must map to the identical slot-addressed key.
+  const Expression expr_lower =
+      FunctionCallExp("LOWER", {ColumnValueExp(ColumnName("", "s"))});
+  const Expression expr_lower_alias =
+      FunctionCallExp("lower", {ColumnValueExp(ColumnName("t_alias", "S"))});
+  const Expression expr_sum_ab = BinaryExpressionExp(
+      ColumnValueExp("a"), BinaryOperation::kAdd, ColumnValueExp("b"));
+  const Expression expr_sum_ba = BinaryExpressionExp(
+      ColumnValueExp("x.B"), BinaryOperation::kAdd, ColumnValueExp("x.a"));
+  const Expression expr_year =
+      FunctionCallExp("extract_year", {ColumnValueExp("dt")});
+  const Expression expr_year_alias =
+      FunctionCallExp("EXTRACT_YEAR", {ColumnValueExp("t_alias.dt")});
+
+  const auto k_l1 = TableStatistics::CanonicalizeExpressionKey(sc, expr_lower);
+  const auto k_l2 =
+      TableStatistics::CanonicalizeExpressionKey(sc, expr_lower_alias);
+  ASSERT_TRUE(k_l1.has_value());
+  ASSERT_TRUE(k_l2.has_value());
+  EXPECT_EQ(*k_l1, *k_l2);
+
+  const auto k_s1 = TableStatistics::CanonicalizeExpressionKey(sc, expr_sum_ab);
+  const auto k_s2 = TableStatistics::CanonicalizeExpressionKey(sc, expr_sum_ba);
+  ASSERT_TRUE(k_s1.has_value());
+  ASSERT_TRUE(k_s2.has_value());
+  EXPECT_EQ(*k_s1, *k_s2);
+
+  const auto k_y1 = TableStatistics::CanonicalizeExpressionKey(sc, expr_year);
+  const auto k_y2 =
+      TableStatistics::CanonicalizeExpressionKey(sc, expr_year_alias);
+  ASSERT_TRUE(k_y1.has_value());
+  ASSERT_TRUE(k_y2.has_value());
+  EXPECT_EQ(*k_y1, *k_y2);
+
+  // Volatile expression must fail canonicalization.
+  const Expression expr_rand = FunctionCallExp("rand", {});
+  EXPECT_FALSE(
+      TableStatistics::CanonicalizeExpressionKey(sc, expr_rand).has_value());
+
+  const std::string path = "expr_stats_v9_" + RandomString(12);
+  const int64_t y2020 = Value::Date("2020-01-01").value.int_value;
+  const int64_t y2021 = Value::Date("2021-01-01").value.int_value;
+  const int64_t y2022 = Value::Date("2022-01-01").value.int_value;
+  const int64_t y2023 = Value::Date("2023-01-01").value.int_value;
+  const std::array<int64_t, 4> years = {y2020, y2021, y2022, y2023};
+
+  TableStatistics saved_tlcs(sc);
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(path));
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, sc));
+      // 3000 rows:
+      // - s has 10 distinct case-folded categories ('cat_0'..'cat_9') with
+      //   varying case so raw s has high NDV (~1200) while LOWER(s) has NDV=10,
+      //   plus 300 NULL rows.
+      // - a + b always sums to 100 for i < 1500, and 200 + (i % 200) for rest.
+      // - dt spans 4 years (2020..2023), 750 rows/year across distinct days.
+      for (int64_t i = 0; i < 3000; ++i) {
+        const int64_t a = i < 1500 ? (i % 100) : (i % 200);
+        const int64_t b = i < 1500 ? (100 - a) : 200;
+        Value sv;
+        if (i >= 300) {
+          std::string s = "Cat_" + std::to_string(i % 10);
+          if ((i / 10) % 2 == 1) {
+            s[0] = 'c';
+            s[1] = 'A';
+          }
+          if ((i / 20) % 2 == 1) {
+            s[2] = 'T';
+          }
+          sv = Value(std::move(s));
+        }
+        const Value dtv =
+            Value::DateFromDays(years[static_cast<size_t>(i % 4)] + (i % 300));
+        ASSERT_SUCCESS(tbl.Insert(ctx.txn_, Row({Value(a), Value(b), sv, dtv}))
+                           .GetStatus());
+      }
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+
+    AnalyzeOptions opts;
+    opts.ext_stats_defs.push_back(ExtendedStatDefinition{
+        .stat_name = "st_exprs",
+        .table_canonical = "expr_t",
+        .kinds_mask = kExtStatKindAll,
+        .col_names = {},
+        .expr_defs = {
+            ExpressionStatDef{.expr_sql = "LOWER(s)",
+                              .canonical_key = *k_l1,
+                              .ref_cols = {"s"},
+                              .compiled_expr = expr_lower},
+            ExpressionStatDef{.expr_sql = "a + b",
+                              .canonical_key = *k_s1,
+                              .ref_cols = {"a", "b"},
+                              .compiled_expr = expr_sum_ab},
+            ExpressionStatDef{.expr_sql = "EXTRACT(YEAR FROM dt)",
+                              .canonical_key = *k_y1,
+                              .ref_cols = {"dt"},
+                              .compiled_expr = expr_year},
+        }});
+
+    auto verify_stats = [&](const TableStatistics& st) {
+      const ColumnStats* cs_lower =
+          st.FindExpressionStats(sc, expr_lower_alias);
+      const ColumnStats* cs_sum = st.FindExpressionStats(sc, expr_sum_ba);
+      const ColumnStats* cs_year = st.FindExpressionStats(sc, expr_year_alias);
+      ASSERT_NE(cs_lower, nullptr);
+      ASSERT_NE(cs_sum, nullptr);
+      ASSERT_NE(cs_year, nullptr);
+
+      EXPECT_EQ(cs_lower->NullCount(), 300U);
+      EXPECT_EQ(cs_lower->NonNullCount(), 2700U);
+      EXPECT_NEAR(static_cast<double>(cs_lower->Distinct()), 10.0, 1.0);
+      EXPECT_NE(cs_lower->Hll(), nullptr);
+      EXPECT_FALSE(cs_lower->MostCommonValues().empty());
+
+      EXPECT_EQ(cs_sum->NullCount(), 0U);
+      EXPECT_EQ(cs_sum->NonNullCount(), 3000U);
+      EXPECT_NEAR(static_cast<double>(cs_sum->Distinct()), 201.0, 5.0);
+      EXPECT_FALSE(cs_sum->Histogram().empty());
+      EXPECT_FALSE(cs_sum->MostCommonValues().empty());
+
+      EXPECT_NEAR(static_cast<double>(cs_year->Distinct()), 4.0, 0.5);
+
+      // Filter selectivity: LOWER(alias.s) = 'cat_0' -> 270/3000 = 0.09.
+      EXPECT_NEAR(st.EstimateSelectivity(
+                      sc, BinaryExpressionExp(
+                              expr_lower_alias, BinaryOperation::kEquals,
+                              ConstantValueExp(Value("cat_0")))),
+                  0.09, 0.015);
+      // LOWER(s) IS NULL -> 300/3000 = 0.10.
+      EXPECT_NEAR(st.EstimateSelectivity(
+                      sc, UnaryExpressionExp(expr_lower_alias,
+                                             UnaryOperation::kIsNull)),
+                  0.10, 0.005);
+      // Commutative b + a = 100 -> 1500/3000 = 0.50.
+      EXPECT_NEAR(
+          st.EstimateSelectivity(
+              sc, BinaryExpressionExp(expr_sum_ba, BinaryOperation::kEquals,
+                                      ConstantValueExp(Value(int64_t{100})))),
+          0.50, 0.02);
+      // Range BETWEEN: b + a >= 200 AND b + a <= 299 -> 750/3000 = 0.25.
+      const Expression between_sum = BinaryExpressionExp(
+          BinaryExpressionExp(expr_sum_ba, BinaryOperation::kGreaterThanEquals,
+                              ConstantValueExp(Value(int64_t{200}))),
+          BinaryOperation::kAnd,
+          BinaryExpressionExp(expr_sum_ba, BinaryOperation::kLessThanEquals,
+                              ConstantValueExp(Value(int64_t{299}))));
+      EXPECT_NEAR(st.EstimateSelectivity(sc, between_sum), 0.25, 0.04);
+      // IN list: EXTRACT(YEAR FROM dt) IN (2021, 2022) -> 0.50.
+      EXPECT_NEAR(
+          st.EstimateSelectivity(
+              sc, InExpressionExp(expr_year_alias,
+                                  {ConstantValueExp(Value(int64_t{2021})),
+                                   ConstantValueExp(Value(int64_t{2022}))})),
+          0.50, 0.02);
+
+      // GROUP BY expr NDV estimation: LOWER(s) has 10 non-null + 1 NULL = 11.
+      const std::array<Expression, 1> grp_lower = {expr_lower_alias};
+      EXPECT_NEAR(st.EstimateDistinctExprs(sc, grp_lower), 11.0, 1.5);
+      const std::array<Expression, 1> grp_year = {expr_year_alias};
+      EXPECT_NEAR(st.EstimateDistinctExprs(sc, grp_year), 4.0, 0.5);
+
+      // Filter() preserves scaled ExpressionStats for downstream GROUP BY.
+      const TableStatistics filtered = st.Filter(
+          sc,
+          BinaryExpressionExp(ColumnValueExp("a"), BinaryOperation::kLessThan,
+                              ConstantValueExp(Value(int64_t{50}))));
+      EXPECT_NE(filtered.FindExpressionStats(sc, expr_year_alias), nullptr);
+    };
+
+    // Heap ANALYZE path.
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSERT_SUCCESS(db->RefreshStatistics(ctx, "expr_t", opts));
+      ASSIGN_OR_ASSERT_FAIL(TableStatistics, st,
+                            db->GetStatistics(ctx, "expr_t"));
+      verify_stats(st);
+
+      // Verify TLSTEXT9 kind=4 codec round-trip and corrupt rejection.
+      ASSERT_NE(st.ExtendedStats(), nullptr);
+      std::vector<StatsColumnSpec> specs;
+      for (size_t i = 0; i < sc.ColumnCount(); ++i) {
+        specs.push_back(st.Column(i).ColumnSpec());
+      }
+      bool checked_codec = false;
+      for (const ExtendedStatEntry& e : *st.ExtendedStats()) {
+        if (e.Kind() == ExtendedStatKind::kExpressionStats) {
+          ASSIGN_OR_ASSERT_FAIL(
+              std::string, blob,
+              EncodeExtendedStatV9(e, specs, st.Rows(), false));
+          ASSIGN_OR_ASSERT_FAIL(
+              ExtendedStatEntry, dec,
+              DecodeExtendedStatV9(blob, specs, st.Rows(), false));
+          EXPECT_EQ(dec, e);
+          EXPECT_EQ(DecodeExtendedStatV9(blob + "x", specs, st.Rows(), false)
+                        .GetStatus(),
+                    Status::kCorrupt);
+          checked_codec = true;
+        }
+      }
+      EXPECT_TRUE(checked_codec);
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+
+    // TLCS compaction + ANALYZE path.
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSERT_SUCCESS(db->CompactTableToTlcs(ctx, "expr_t", true, false));
+      ASSERT_SUCCESS(db->RefreshStatistics(ctx, "expr_t", opts));
+      ASSIGN_OR_ASSERT_FAIL(TableStatistics, st,
+                            db->GetStatistics(ctx, "expr_t"));
+      verify_stats(st);
+      saved_tlcs = std::move(st);
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+    ASSERT_SUCCESS(
+        db->WriteCheckpoint(/*allow_auto_compaction=*/false).GetStatus());
+  }
+
+  // Reopen verifies persisted TLSTEXT9 ExpressionStats survive restart.
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, reopened,
+                          Database::Create(path));
+    {
+      TransactionContext ro = reopened->BeginReadOnlyContext();
+      ASSIGN_OR_ASSERT_FAIL(TableStatistics, after,
+                            reopened->GetStatistics(ro, "expr_t"));
+      EXPECT_EQ(after, saved_tlcs);
+      EXPECT_NE(after.FindExpressionStats(sc, expr_lower_alias), nullptr);
+      EXPECT_NE(after.FindExpressionStats(sc, expr_sum_ba), nullptr);
+      ASSERT_SUCCESS(ro.PreCommit());
+    }
+    reopened->DeleteAll();
+  }
+}
+
 }  // namespace tinylamb

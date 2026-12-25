@@ -2688,6 +2688,341 @@ optional<Str> ReadSqlIdentToken(SV* rem) {
   return Str(ReadWord(rem));
 }
 
+size_t FindMatchingParenEnd(SV s) {
+  if (s.empty() || s.front() != '(') {
+    return kNpos;
+  }
+  int depth = 0;
+  for (size_t i = 0; i < s.size(); ++i) {
+    const char ch = s[i];
+    if (ch == '\'' || ch == '"' || ch == '`') {
+      const char q = ch;
+      ++i;
+      while (i < s.size()) {
+        if (s[i] == '\\' && q != '"' && i + 1 < s.size()) {
+          ++i;
+        } else if (s[i] == q) {
+          if (i + 1 < s.size() && s[i + 1] == q) {
+            ++i;
+          } else {
+            break;
+          }
+        }
+        ++i;
+      }
+      if (i >= s.size()) {
+        return kNpos;
+      }
+      continue;
+    }
+    if (ch == '-' && i + 1 < s.size() && s[i + 1] == '-') {
+      i += 2;
+      while (i < s.size() && s[i] != '\n') {
+        ++i;
+      }
+      continue;
+    }
+    if (ch == '/' && i + 1 < s.size() && s[i + 1] == '*') {
+      const size_t end = s.find("*/", i + 2);
+      if (end == kNpos) {
+        return kNpos;
+      }
+      i = end + 1;
+      continue;
+    }
+    if (ch == '(') {
+      ++depth;
+    } else if (ch == ')') {
+      --depth;
+      if (depth == 0) {
+        return i;
+      }
+    }
+  }
+  return kNpos;
+}
+
+optional<vector<SV>> SplitTopLevelCommaList(SV s) {
+  s = TrimSql(s);
+  if (s.empty()) {
+    return nullopt;
+  }
+  vector<SV> out;
+  int depth = 0;
+  size_t item_start = 0;
+  for (size_t i = 0; i < s.size(); ++i) {
+    const char ch = s[i];
+    if (ch == '\'' || ch == '"' || ch == '`') {
+      const char q = ch;
+      ++i;
+      while (i < s.size()) {
+        if (s[i] == '\\' && q != '"' && i + 1 < s.size()) {
+          ++i;
+        } else if (s[i] == q) {
+          if (i + 1 < s.size() && s[i + 1] == q) {
+            ++i;
+          } else {
+            break;
+          }
+        }
+        ++i;
+      }
+      if (i >= s.size()) {
+        return nullopt;
+      }
+      continue;
+    }
+    if (ch == '-' && i + 1 < s.size() && s[i + 1] == '-') {
+      i += 2;
+      while (i < s.size() && s[i] != '\n') {
+        ++i;
+      }
+      continue;
+    }
+    if (ch == '/' && i + 1 < s.size() && s[i + 1] == '*') {
+      const size_t end = s.find("*/", i + 2);
+      if (end == kNpos) {
+        return nullopt;
+      }
+      i = end + 1;
+      continue;
+    }
+    if (ch == '(') {
+      ++depth;
+    } else if (ch == ')') {
+      if (depth == 0) {
+        return nullopt;
+      }
+      --depth;
+    } else if (ch == ',' && depth == 0) {
+      SV item = TrimSql(s.substr(item_start, i - item_start));
+      if (item.empty()) {
+        return nullopt;
+      }
+      out.push_back(item);
+      item_start = i + 1;
+    }
+  }
+  if (depth != 0) {
+    return nullopt;
+  }
+  SV last = TrimSql(s.substr(item_start));
+  if (last.empty()) {
+    return nullopt;
+  }
+  out.push_back(last);
+  return out;
+}
+
+SV StripOuterMatchingParens(SV s, bool* stripped_any = nullptr) {
+  s = TrimSql(s);
+  if (stripped_any != nullptr) {
+    *stripped_any = false;
+  }
+  while (s.size() >= 2 && s.front() == '(' &&
+         FindMatchingParenEnd(s) == s.size() - 1) {
+    if (stripped_any != nullptr) {
+      *stripped_any = true;
+    }
+    s = TrimSql(s.substr(1, s.size() - 2));
+  }
+  return s;
+}
+
+bool ScanUntilTopLevelFrom(SV s, SV* before_from, SV* after_from) {
+  const auto is_word = [](unsigned char c) noexcept {
+    return std::isalnum(c) != 0 || c == '_';
+  };
+  int depth = 0;
+  for (size_t i = 0; i < s.size(); ++i) {
+    const char ch = s[i];
+    if (ch == '\'' || ch == '"' || ch == '`') {
+      const char q = ch;
+      ++i;
+      while (i < s.size()) {
+        if (s[i] == '\\' && q != '"' && i + 1 < s.size()) {
+          ++i;
+        } else if (s[i] == q) {
+          if (i + 1 < s.size() && s[i + 1] == q) {
+            ++i;
+          } else {
+            break;
+          }
+        }
+        ++i;
+      }
+      if (i >= s.size()) {
+        return false;
+      }
+      continue;
+    }
+    if (ch == '-' && i + 1 < s.size() && s[i + 1] == '-') {
+      i += 2;
+      while (i < s.size() && s[i] != '\n') {
+        ++i;
+      }
+      continue;
+    }
+    if (ch == '/' && i + 1 < s.size() && s[i + 1] == '*') {
+      const size_t end = s.find("*/", i + 2);
+      if (end == kNpos) {
+        return false;
+      }
+      i = end + 1;
+      continue;
+    }
+    if (ch == '(') {
+      ++depth;
+    } else if (ch == ')') {
+      if (depth == 0) {
+        return false;
+      }
+      --depth;
+    } else if (depth == 0 && i + 4 <= s.size() &&
+               (i == 0 || !is_word(U8(s[i - 1]))) &&
+               (i + 4 == s.size() || !is_word(U8(s[i + 4]))) &&
+               AsciiToLower(s[i]) == 'f' && AsciiToLower(s[i + 1]) == 'r' &&
+               AsciiToLower(s[i + 2]) == 'o' && AsciiToLower(s[i + 3]) == 'm') {
+      *before_from = TrimSql(s.substr(0, i));
+      *after_from = TrimSql(s.substr(i + 4));
+      return true;
+    }
+  }
+  return false;
+}
+
+optional<Str> TryReadSingleBareIdent(SV item) {
+  SV probe = TrimSql(item);
+  auto tok = ReadSqlIdentToken(&probe);
+  if (!tok.has_value() || !TrimSql(probe).empty()) {
+    return nullopt;
+  }
+  return tok;
+}
+
+Str BacktickQuoteIdent(SV ident) {
+  Str out;
+  out.reserve(ident.size() + 2);
+  out.push_back('`');
+  for (const char c : ident) {
+    if (c == '`' || c == '\\') {
+      out.push_back('\\');
+    }
+    out.push_back(c);
+  }
+  out.push_back('`');
+  return out;
+}
+
+StatusOr<Expression> CompileAndValidateStatsExpression(
+    const Schema& schema, SV expr_sql, Str* canon_key_out = nullptr,
+    vector<Str>* ref_cols_out = nullptr) {
+  const SV trimmed = TrimSql(expr_sql);
+  if (trimmed.empty() || trimmed.size() > kMaxExpressionStatExprBytes) {
+    return StatusError(SC::kInvalidArgument,
+                       "invalid expression length in CREATE STATISTICS");
+  }
+  const Str syn =
+      "SELECT (" + Str(trimmed) + ") FROM " + BacktickQuoteIdent(schema.Name());
+  const auto parsed = GoogleSqlFrontend::Parse(syn);
+  if (!parsed.ok) {
+    return StatusError(
+        SC::kInvalidArgument,
+        "invalid expression in CREATE STATISTICS: " + parsed.error);
+  }
+  ASSIGN_OR_RETURN(std::unique_ptr<GoogleSqlAstNode>, ast,
+                   GoogleSqlAstParser::Parse(parsed.ast));
+  if (ast == nullptr) {
+    return StatusError(SC::kInvalidArgument,
+                       "empty AST for CREATE STATISTICS expression");
+  }
+  ASSIGN_OR_RETURN(std::unique_ptr<Statement>, stmt,
+                   GoogleSqlAstVisitor::Visit(*ast, syn));
+  if (stmt == nullptr || stmt->Type() != StatementType::kSelect) {
+    return StatusError(SC::kInvalidArgument,
+                       "expression statistics target must be a scalar "
+                       "expression");
+  }
+  const auto& sel = static_cast<const SelectStatement&>(*stmt);
+  if (sel.SelectList().size() != 1 ||
+      sel.SelectList()[0].expression == nullptr) {
+    return StatusError(SC::kInvalidArgument,
+                       "expression statistics target must be a single scalar "
+                       "expression");
+  }
+  Expression expr = sel.SelectList()[0].expression;
+  if (expr->Type() == TT::kColumnValue) {
+    return StatusError(SC::kInvalidArgument,
+                       "expression statistics target must be a scalar "
+                       "expression, not a bare column");
+  }
+  if (ContainsParameterSlot(expr)) {
+    return StatusError(SC::kInvalidArgument,
+                       "expression statistics cannot contain query parameters");
+  }
+  if (ContainsQuery(expr)) {
+    return StatusError(SC::kInvalidArgument,
+                       "expression statistics cannot contain subqueries");
+  }
+  if (!expr->IsSafeForSampleEval(16)) {
+    return StatusError(SC::kInvalidArgument,
+                       "expression statistics require a deterministic pure "
+                       "scalar expression");
+  }
+  const auto touched = expr->TouchedColumns();
+  if (touched.empty()) {
+    return StatusError(SC::kInvalidArgument,
+                       "expression statistics target must reference at least "
+                       "one column");
+  }
+  vector<Str> refs;
+  refs.reserve(touched.size());
+  for (const CN& cn : touched) {
+    if (!cn.schema.empty() && !IdentifierEquals(cn.schema, schema.Name())) {
+      return StatusError(SC::kNotExists,
+                         "unknown table qualifier " + cn.schema +
+                             " in CREATE STATISTICS expression");
+    }
+    const int off = schema.Offset(CN("", cn.name));
+    if (off < 0) {
+      return StatusError(
+          SC::kNotExists,
+          "column " + cn.name + " not found in " + Str(schema.Name()));
+    }
+    const Column& col = schema.GetColumn(static_cast<size_t>(off));
+    if (col.IsVector()) {
+      return StatusError(
+          SC::kInvalidArgument,
+          "CREATE STATISTICS does not support VECTOR column " + cn.name);
+    }
+    const Str col_canon(col.Name().name);
+    if (rg::none_of(refs, [&](const Str& prev) {
+          return IdentifierEquals(prev, col_canon);
+        })) {
+      refs.push_back(col_canon);
+    }
+  }
+  const auto canon = TableStatistics::CanonicalizeExpressionKey(schema, expr);
+  if (!canon.has_value() || canon->empty()) {
+    return StatusError(SC::kInvalidArgument,
+                       "unsupported expression in CREATE STATISTICS");
+  }
+  if (canon_key_out != nullptr) {
+    *canon_key_out = *canon;
+  }
+  if (ref_cols_out != nullptr) {
+    *ref_cols_out = std::move(refs);
+  }
+  return expr;
+}
+
+void EnsureExprStatCompilerRegistered(Database& database) {
+  database.SetExprStatCompiler(
+      [](const Schema& schema, SV expr_sql) -> StatusOr<Expression> {
+        return CompileAndValidateStatsExpression(schema, expr_sql);
+      });
+}
+
 }  // namespace
 
 optional<CreateDropStatisticsRequest> ParseCreateDropStatistics(SV sql) {
@@ -2775,29 +3110,101 @@ optional<CreateDropStatisticsRequest> ParseCreateDropStatistics(SV sql) {
   if (!ConsumeKeyword(&rem, "ON")) {
     return fail("expected ON in CREATE STATISTICS");
   }
-  for (;;) {
-    auto col = ReadSqlIdentToken(&rem);
-    if (!col.has_value()) {
-      return fail("expected column name in CREATE STATISTICS ON list");
+  rem = TrimSql(rem);
+  // Form A: CREATE STATISTICS name [(kinds)] ON table ((expr1) [, ...])
+  {
+    SV probe = rem;
+    if (auto maybe_tbl = ReadSqlIdentToken(&probe); maybe_tbl.has_value()) {
+      probe = TrimSql(probe);
+      if (!probe.empty() && probe.front() == '(') {
+        const size_t close = FindMatchingParenEnd(probe);
+        if (close != kNpos && TrimSql(probe.substr(close + 1)).empty()) {
+          const SV inner = TrimSql(probe.substr(1, close - 1));
+          auto items = SplitTopLevelCommaList(inner);
+          if (!items.has_value()) {
+            return fail("expected target list inside ON table (...)");
+          }
+          req.table = std::move(*maybe_tbl);
+          bool all_unparenthesized_bare = items->size() >= 2;
+          vector<Str> bare_cols;
+          for (const SV raw_item : *items) {
+            bool had_parens = false;
+            const SV peeled = StripOuterMatchingParens(raw_item, &had_parens);
+            if (had_parens) {
+              all_unparenthesized_bare = false;
+            }
+            if (all_unparenthesized_bare) {
+              if (auto id = TryReadSingleBareIdent(peeled)) {
+                bare_cols.push_back(std::move(*id));
+              } else {
+                all_unparenthesized_bare = false;
+              }
+            }
+          }
+          if (all_unparenthesized_bare) {
+            req.columns = std::move(bare_cols);
+          } else {
+            req.expressions.reserve(items->size());
+            for (const SV raw_item : *items) {
+              const SV peeled = StripOuterMatchingParens(raw_item);
+              if (peeled.empty()) {
+                return fail("empty expression target in CREATE STATISTICS");
+              }
+              req.expressions.emplace_back(peeled);
+            }
+          }
+          return req;
+        }
+      }
     }
-    req.columns.push_back(std::move(*col));
-    rem = TrimSql(rem);
-    if (!rem.empty() && rem.front() == ',') {
-      rem.remove_prefix(1);
-      continue;
-    }
-    break;
   }
-  if (!ConsumeKeyword(&rem, "FROM")) {
+  // Form B: CREATE STATISTICS name [(kinds)] ON col1, col2 FROM table
+  //      or CREATE STATISTICS name [(kinds)] ON (expr1) [, ...] FROM table
+  SV targets_sv;
+  SV after_from;
+  if (!ScanUntilTopLevelFrom(rem, &targets_sv, &after_from)) {
     return fail("expected FROM in CREATE STATISTICS");
   }
-  auto tbl = ReadSqlIdentToken(&rem);
+  auto items = SplitTopLevelCommaList(targets_sv);
+  if (!items.has_value()) {
+    return fail("expected column or expression list in CREATE STATISTICS ON");
+  }
+  auto tbl = ReadSqlIdentToken(&after_from);
   if (!tbl.has_value()) {
     return fail("expected table name in CREATE STATISTICS");
   }
-  req.table = std::move(*tbl);
-  if (!TrimSql(rem).empty()) {
+  if (!TrimSql(after_from).empty()) {
     return fail("unexpected trailing tokens in CREATE STATISTICS");
+  }
+  req.table = std::move(*tbl);
+  bool all_bare = true;
+  vector<Str> bare_cols;
+  bare_cols.reserve(items->size());
+  for (const SV raw_item : *items) {
+    bool had_parens = false;
+    (void)StripOuterMatchingParens(raw_item, &had_parens);
+    if (had_parens) {
+      all_bare = false;
+      break;
+    }
+    if (auto id = TryReadSingleBareIdent(raw_item)) {
+      bare_cols.push_back(std::move(*id));
+    } else {
+      all_bare = false;
+      break;
+    }
+  }
+  if (all_bare) {
+    req.columns = std::move(bare_cols);
+  } else {
+    req.expressions.reserve(items->size());
+    for (const SV raw_item : *items) {
+      const SV peeled = StripOuterMatchingParens(raw_item);
+      if (peeled.empty()) {
+        return fail("empty expression target in CREATE STATISTICS");
+      }
+      req.expressions.emplace_back(peeled);
+    }
   }
   return req;
 }
@@ -2808,6 +3215,7 @@ ExecOr ExecuteCreateDropStatistics(Database& database, Txn& ctx,
   if (!request.error.empty()) {
     return StatusError(SC::kInvalidArgument, request.error);
   }
+  EnsureExprStatCompilerRegistered(database);
   if (request.is_drop) {
     ASSIGN_OR_RETURN(
         Str, affected,
@@ -2828,6 +3236,28 @@ ExecOr ExecuteCreateDropStatistics(Database& database, Txn& ctx,
       .kinds_mask = request.kinds_mask,
       .col_names = request.columns,
   };
+  if (!request.expressions.empty()) {
+    if (request.expressions.size() > 16) {
+      return StatusError(SC::kInvalidArgument,
+                         "CREATE STATISTICS supports at most 16 expressions");
+    }
+    ASSIGN_OR_RETURN(Table, tbl, database.GetTable(ctx, phys));
+    const Schema& schema = tbl.GetSchema();
+    def.expr_defs.reserve(request.expressions.size());
+    for (const Str& expr_sql : request.expressions) {
+      Str canon_key;
+      vector<Str> ref_cols;
+      ASSIGN_OR_RETURN(Expression, compiled,
+                       CompileAndValidateStatsExpression(
+                           schema, expr_sql, &canon_key, &ref_cols));
+      def.expr_defs.push_back(ExpressionStatDef{
+          .expr_sql = expr_sql,
+          .canonical_key = std::move(canon_key),
+          .ref_cols = std::move(ref_cols),
+          .compiled_expr = std::move(compiled),
+      });
+    }
+  }
   RETURN_IF_FAIL(database.CreateExtendedStatistics(
       ctx, def, request.if_exists_or_not_exists));
   if (affected_table_out != nullptr) {
@@ -3106,6 +3536,7 @@ ExecOr ExecuteAnalyze(Database& database, Txn& ctx,
       owned_grant.emplace(acquired.MoveValue());
       ooc_scope.emplace(&ooc_metrics, &*owned_grant);
     }
+    EnsureExprStatCompilerRegistered(database);
     for (const AnalyzeTarget& target : targets) {
       const Str& table = target.table;
       RETURN_IF_FAIL(ctx.txn_.CheckStatementTimeout());

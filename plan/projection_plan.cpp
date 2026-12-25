@@ -1224,6 +1224,10 @@ double plan_detail::EstimateDistinctExprs(const TableStatistics& stats,
     if (covered_by_bare) {
       continue;
     }
+    if (const auto ed = stats.EstimateExpressionDistinct(schema, e)) {
+      extra_ndvs.push_back(std::clamp(*ed, 1.0, rows));
+      continue;
+    }
     const double base_ndv = stats.EstimateDistinctRows(touched_offs);
     const double cap = ExprDomainCap(e, stats, schema, any_nullable);
     extra_ndvs.push_back(std::clamp(std::min(base_ndv, cap), 1.0, rows));
@@ -1276,6 +1280,11 @@ TableStatistics plan_detail::ProjectedStats(
       continue;
     }
     if (e && !ContainsParameterSlot(e)) {
+      if (const ColumnStats* expr_cs = src.FindExpressionStats(src_sc, e);
+          expr_cs != nullptr) {
+        cols.push_back(*expr_cs);
+        continue;
+      }
       if (e->Type() == TypeTag::kConstantValue && src.IsMeasured()) {
         cols.push_back(DeriveConstantStats(e->AsConstantValue().GetValue(),
                                            src.Rows(), out_vt));

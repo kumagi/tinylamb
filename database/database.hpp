@@ -206,6 +206,13 @@ class Database final : public CatalogReader {
   StatusOr<std::vector<ExtendedStatDefinition>> ListExtendedStatisticsForTable(
       TransactionContext& ctx, std::string_view table_name);
 
+  // Registers a SQL-layer compiler callback used by RefreshStatistics and
+  // Auto-ANALYZE to compile persisted expression statistics definitions
+  // without introducing a database -> expression include edge.
+  using ExprStatCompilerFn =
+      std::function<StatusOr<Expression>(const Schema&, std::string_view)>;
+  void SetExprStatCompiler(ExprStatCompilerFn fn);
+
   // 3B statistics freshness tracking & coalesced Auto-ANALYZE.
   void RecordTableDmlCommitted(std::string_view table_name,
                                uint64_t mutated_rows);
@@ -578,6 +585,12 @@ class Database final : public CatalogReader {
                           const std::vector<MaterializedViewBaseDep>& deps);
   StatusOr<uint64_t> GetTableDataEpochLocked(TransactionContext& ctx,
                                              page_id_t first_pid);
+
+  void CompileExtendedStatExprs(
+      const Schema& schema, std::vector<ExtendedStatDefinition>* defs) const;
+
+  mutable std::mutex expr_compiler_mu_;
+  ExprStatCompilerFn expr_stat_compiler_;
 
   mutable std::mutex mv_watch_mu_;
   // Conservative superset of immutable first_pids for MVs and MV base tables;

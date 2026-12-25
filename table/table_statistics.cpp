@@ -4607,6 +4607,278 @@ int ResolveColumn(const Schema& schema, const ColumnName& column) {
   return -1;
 }
 
+int ResolveColumnForExprStats(const Schema& schema, const ColumnName& column) {
+  if (const int off = ResolveColumn(schema, column); off >= 0) {
+    return off;
+  }
+  // On a single-relation base schema (non-empty table name), tolerate query
+  // table aliases such as `FROM t AS alias WHERE LOWER(alias.s) = 'a'`.
+  if (!column.schema.empty() && !schema.Name().empty()) {
+    return schema.Offset(ColumnName("", column.name));
+  }
+  return -1;
+}
+
+std::string CanonicalizeConstForExprKey(const Value& v) {
+  if (v.IsNull()) {
+    return "N";
+  }
+  switch (v.type) {
+    case ValueType::kInt64:
+      return v.IsUnsigned()
+                 ? ("U:" +
+                    std::to_string(static_cast<uint64_t>(v.value.int_value)))
+                 : ("I:" + std::to_string(v.value.int_value));
+    case ValueType::kDouble: {
+      double d = v.value.double_value;
+      if (std::isnan(d)) {
+        return "D:NaN";
+      }
+      if (d == 0.0) {
+        d = 0.0;
+      }
+      uint64_t bits = 0;
+      std::memcpy(&bits, &d, sizeof(bits));
+      return "D:" + std::to_string(bits);
+    }
+    case ValueType::kVarChar:
+      return "S:" + std::to_string(v.value.varchar_value.size()) + ":" +
+             std::string(v.value.varchar_value);
+    case ValueType::kBytes:
+      return "Y:" + std::to_string(v.value.varchar_value.size()) + ":" +
+             std::string(v.value.varchar_value);
+    case ValueType::kDate:
+      return "DT:" + std::to_string(v.value.int_value);
+    case ValueType::kTime:
+      return "TM:" + std::to_string(v.value.int_value);
+    case ValueType::kTimestamp:
+      return "TS:" + std::to_string(v.value.timestamp_value.seconds) + ":" +
+             std::to_string(v.value.timestamp_value.nanos);
+    case ValueType::kDatetime:
+      return "DN:" + std::to_string(v.value.timestamp_value.seconds) + ":" +
+             std::to_string(v.value.timestamp_value.nanos);
+    default:
+      return "V:" + std::to_string(static_cast<int>(v.type)) + ":" +
+             v.AsString();
+  }
+}
+
+std::optional<std::string> NormalizeOpaqueExprToString(const Expression& expr,
+                                                       const Schema& schema) {
+  const auto touched = expr->TouchedColumns();
+  std::vector<std::tuple<std::string, std::string, int>> resolved;
+  resolved.reserve(touched.size());
+  for (const ColumnName& cn : touched) {
+    const int off = ResolveColumnForExprStats(schema, cn);
+    if (off < 0) {
+      return std::nullopt;
+    }
+    resolved.emplace_back(AsciiToLower(cn.schema), AsciiToLower(cn.name), off);
+  }
+  const std::string raw = expr->ToString();
+  std::string out = "F:";
+  out.reserve(raw.size() + 8);
+  const auto is_ident_start = [](unsigned char ch) noexcept {
+    return std::isalpha(ch) != 0 || ch == '_';
+  };
+  const auto is_ident_char = [](unsigned char ch) noexcept {
+    return std::isalnum(ch) != 0 || ch == '_';
+  };
+  bool pending_space = false;
+  size_t i = 0;
+  while (i < raw.size()) {
+    const unsigned char ch = static_cast<unsigned char>(raw[i]);
+    if (ch == '\'') {
+      if (pending_space && !out.empty() && out.back() != '(' &&
+          out.back() != ',' && out.back() != ':') {
+        out.push_back(' ');
+      }
+      pending_space = false;
+      out.push_back('\'');
+      ++i;
+      while (i < raw.size()) {
+        out.push_back(raw[i]);
+        if (raw[i] == '\\' && i + 1 < raw.size()) {
+          out.push_back(raw[++i]);
+        } else if (raw[i] == '\'') {
+          if (i + 1 < raw.size() && raw[i + 1] == '\'') {
+            out.push_back(raw[++i]);
+          } else {
+            ++i;
+            break;
+          }
+        }
+        ++i;
+      }
+      continue;
+    }
+    if (std::isspace(ch) != 0) {
+      pending_space = true;
+      ++i;
+      continue;
+    }
+    if (ch == '(' || ch == ')' || ch == ',') {
+      pending_space = false;
+      out.push_back(static_cast<char>(ch));
+      ++i;
+      continue;
+    }
+    if (is_ident_start(ch)) {
+      if (pending_space && !out.empty() && out.back() != '(' &&
+          out.back() != ',' && out.back() != ':') {
+        out.push_back(' ');
+      }
+      pending_space = false;
+      const size_t start = i;
+      while (i < raw.size() &&
+             is_ident_char(static_cast<unsigned char>(raw[i]))) {
+        ++i;
+      }
+      std::string id1 =
+          AsciiToLower(std::string_view(raw).substr(start, i - start));
+      // Check for qualified `qual.col`.
+      if (i + 1 < raw.size() && raw[i] == '.' &&
+          is_ident_start(static_cast<unsigned char>(raw[i + 1]))) {
+        const size_t dot_pos = i;
+        ++i;
+        const size_t s2 = i;
+        while (i < raw.size() &&
+               is_ident_char(static_cast<unsigned char>(raw[i]))) {
+          ++i;
+        }
+        std::string id2 =
+            AsciiToLower(std::string_view(raw).substr(s2, i - s2));
+        size_t peek = i;
+        while (peek < raw.size() &&
+               std::isspace(static_cast<unsigned char>(raw[peek])) != 0) {
+          ++peek;
+        }
+        const bool is_call = peek < raw.size() && raw[peek] == '(';
+        int matched_slot = -1;
+        if (!is_call) {
+          for (const auto& [qs, qn, slot] : resolved) {
+            if (qs == id1 && qn == id2) {
+              matched_slot = slot;
+              break;
+            }
+          }
+        }
+        if (matched_slot >= 0) {
+          out += "#" + std::to_string(matched_slot);
+        } else {
+          i = dot_pos;
+          out += id1;
+        }
+        continue;
+      }
+      size_t peek = i;
+      while (peek < raw.size() &&
+             std::isspace(static_cast<unsigned char>(raw[peek])) != 0) {
+        ++peek;
+      }
+      const bool is_call = peek < raw.size() && raw[peek] == '(';
+      int matched_slot = -1;
+      if (!is_call) {
+        for (const auto& [qs, qn, slot] : resolved) {
+          if (qs.empty() && qn == id1) {
+            matched_slot = slot;
+            break;
+          }
+        }
+      }
+      if (matched_slot >= 0) {
+        out += "#" + std::to_string(matched_slot);
+      } else {
+        out += id1;
+      }
+      continue;
+    }
+    if (pending_space && !out.empty() && out.back() != '(' &&
+        out.back() != ',' && out.back() != ':') {
+      out.push_back(' ');
+    }
+    pending_space = false;
+    out.push_back(AsciiToLower(static_cast<char>(ch)));
+    ++i;
+  }
+  return out;
+}
+
+std::optional<std::string> CanonicalizeExprRecursive(const Schema& schema,
+                                                     const Expression& expr,
+                                                     int depth) {
+  if (!expr || depth > 16) {
+    return std::nullopt;
+  }
+  switch (expr->Type()) {
+    case TypeTag::kColumnValue: {
+      const int off = ResolveColumnForExprStats(
+          schema, expr->AsColumnValue().GetColumnName());
+      if (off < 0) {
+        return std::nullopt;
+      }
+      return "#" + std::to_string(off);
+    }
+    case TypeTag::kConstantValue:
+      return CanonicalizeConstForExprKey(expr->AsConstantValue().GetValue());
+    case TypeTag::kUnaryExp: {
+      const auto& u = expr->AsUnaryExpression();
+      auto ch = CanonicalizeExprRecursive(schema, u.Child(), depth + 1);
+      if (!ch.has_value()) {
+        return std::nullopt;
+      }
+      return "U(" + std::to_string(static_cast<int>(u.Op())) + "," + *ch + ")";
+    }
+    case TypeTag::kBinaryExp: {
+      const auto& b = expr->AsBinaryExpression();
+      auto l = CanonicalizeExprRecursive(schema, b.Left(), depth + 1);
+      auto r = CanonicalizeExprRecursive(schema, b.Right(), depth + 1);
+      if (!l.has_value() || !r.has_value()) {
+        return std::nullopt;
+      }
+      const BinaryOperation op = b.Op();
+      const bool comm =
+          op == BinaryOperation::kAdd || op == BinaryOperation::kMultiply ||
+          op == BinaryOperation::kEquals || op == BinaryOperation::kNotEquals ||
+          op == BinaryOperation::kAnd || op == BinaryOperation::kOr ||
+          op == BinaryOperation::kXor ||
+          op == BinaryOperation::kIsDistinctFrom ||
+          op == BinaryOperation::kIsNotDistinctFrom;
+      if (comm && *r < *l) {
+        std::swap(*l, *r);
+      }
+      return "B(" + std::to_string(static_cast<int>(op)) + "," + *l + "," + *r +
+             ")";
+    }
+    case TypeTag::kInExp: {
+      const auto& in = expr->AsInExpression();
+      auto ch = CanonicalizeExprRecursive(schema, in.child_, depth + 1);
+      if (!ch.has_value()) {
+        return std::nullopt;
+      }
+      std::vector<std::string> items;
+      items.reserve(in.list_.size());
+      for (const Expression& it : in.list_) {
+        auto k = CanonicalizeExprRecursive(schema, it, depth + 1);
+        if (!k.has_value()) {
+          return std::nullopt;
+        }
+        items.push_back(std::move(*k));
+      }
+      std::ranges::sort(items);
+      std::string out = "IN(" + *ch;
+      for (const std::string& it : items) {
+        out.push_back(',');
+        out += it;
+      }
+      out.push_back(')');
+      return out;
+    }
+    default:
+      return NormalizeOpaqueExprToString(expr, schema);
+  }
+}
+
 int ResolveStatsColumn(const TableStatistics& table, const Schema& schema,
                        const ColumnName& column) {
   const int off = ResolveColumn(schema, column);
@@ -6335,6 +6607,250 @@ double EstimateColumnConjuncts(const TableStatistics& table,
   return sel;
 }
 
+struct ExprAtomicPredicate {
+  std::string canonical_key;
+  const ColumnStats* stats{nullptr};
+  BinaryOperation operation{BinaryOperation::kEquals};
+  Value value;
+};
+
+BinaryOperation FlipExprComparison(BinaryOperation op) noexcept {
+  switch (op) {
+    case BinaryOperation::kLessThan:
+      return BinaryOperation::kGreaterThan;
+    case BinaryOperation::kLessThanEquals:
+      return BinaryOperation::kGreaterThanEquals;
+    case BinaryOperation::kGreaterThan:
+      return BinaryOperation::kLessThan;
+    case BinaryOperation::kGreaterThanEquals:
+      return BinaryOperation::kLessThanEquals;
+    default:
+      return op;
+  }
+}
+
+std::optional<ExprAtomicPredicate> ExtractExprAtomicPredicate(
+    const TableStatistics& table, const Schema& schema,
+    const Expression& predicate) {
+  if (!predicate || predicate->Type() != TypeTag::kBinaryExp) {
+    return std::nullopt;
+  }
+  const auto& bin = predicate->AsBinaryExpression();
+  const BinaryOperation op = bin.Op();
+  if (!IsRelationalOp(op) && op != BinaryOperation::kLike &&
+      op != BinaryOperation::kNotLike &&
+      op != BinaryOperation::kIsDistinctFrom &&
+      op != BinaryOperation::kIsNotDistinctFrom) {
+    return std::nullopt;
+  }
+  auto try_side =
+      [&](const Expression& lhs, const Expression& rhs,
+          BinaryOperation eff_op) -> std::optional<ExprAtomicPredicate> {
+    if (!lhs || !rhs || lhs->Type() == TypeTag::kColumnValue ||
+        lhs->Type() == TypeTag::kConstantValue ||
+        rhs->Type() != TypeTag::kConstantValue) {
+      return std::nullopt;
+    }
+    const ColumnStats* es = table.FindExpressionStats(schema, lhs);
+    if (es == nullptr) {
+      return std::nullopt;
+    }
+    auto key = TableStatistics::CanonicalizeExpressionKey(schema, lhs);
+    if (!key.has_value()) {
+      return std::nullopt;
+    }
+    return ExprAtomicPredicate{.canonical_key = std::move(*key),
+                               .stats = es,
+                               .operation = eff_op,
+                               .value = rhs->AsConstantValue().GetValue()};
+  };
+  if (auto r = try_side(bin.Left(), bin.Right(), op)) {
+    return r;
+  }
+  if (op != BinaryOperation::kLike && op != BinaryOperation::kNotLike) {
+    return try_side(bin.Right(), bin.Left(), FlipExprComparison(op));
+  }
+  return std::nullopt;
+}
+
+double EstimateExprGroupedRange(const TableStatistics& table,
+                                const ColumnStats& st,
+                                const std::vector<ExprAtomicPredicate>& atoms,
+                                bool* is_blind_fallback) {
+  if (table.Rows() == 0 || st.Unmeasured()) {
+    return 0.0;
+  }
+  const Collation coll = CollationOf(st.CollationId());
+  std::optional<Value> lower;
+  bool lower_inc = false;
+  std::optional<Value> upper;
+  bool upper_inc = false;
+  bool has_range = false;
+  double other_sel = 1.0;
+  for (const ExprAtomicPredicate& a : atoms) {
+    if (a.value.IsNull()) {
+      if (a.operation == BinaryOperation::kIsNotDistinctFrom) {
+        other_sel *= ClampProbability(Dbl(st.NullCount()) / Dbl(table.Rows()));
+        continue;
+      }
+      if (a.operation == BinaryOperation::kIsDistinctFrom) {
+        other_sel *=
+            ClampProbability(1.0 - (Dbl(st.NullCount()) / Dbl(table.Rows())));
+        continue;
+      }
+      return 0.0;
+    }
+    if (a.operation == BinaryOperation::kEquals ||
+        a.operation == BinaryOperation::kGreaterThan ||
+        a.operation == BinaryOperation::kGreaterThanEquals ||
+        a.operation == BinaryOperation::kLessThan ||
+        a.operation == BinaryOperation::kLessThanEquals) {
+      const CoercedBound cb =
+          CoerceBound(a.value, st.Type(), st.IsUnsigned(), a.operation);
+      if (cb.kind == CoercedBound::Kind::kAlwaysFalse) {
+        return 0.0;
+      }
+      if (cb.kind == CoercedBound::Kind::kAllNonNull) {
+        other_sel *=
+            ClampProbability(Dbl(st.NonNullCount()) / Dbl(table.Rows()));
+        continue;
+      }
+      if (cb.kind == CoercedBound::Kind::kValue) {
+        has_range = true;
+        const auto apply_lo = [&](const Value& v, bool inc) {
+          if (!lower) {
+            lower = v;
+            lower_inc = inc;
+          } else {
+            const int cmp = CompareUnderCollation(v, *lower, coll);
+            if (cmp > 0 || (cmp == 0 && !inc)) {
+              lower = v;
+              lower_inc = inc;
+            }
+          }
+        };
+        const auto apply_hi = [&](const Value& v, bool inc) {
+          if (!upper) {
+            upper = v;
+            upper_inc = inc;
+          } else {
+            const int cmp = CompareUnderCollation(v, *upper, coll);
+            if (cmp < 0 || (cmp == 0 && !inc)) {
+              upper = v;
+              upper_inc = inc;
+            }
+          }
+        };
+        if (cb.op == BinaryOperation::kEquals) {
+          apply_lo(cb.value, true);
+          apply_hi(cb.value, true);
+        } else if (cb.op == BinaryOperation::kGreaterThan) {
+          apply_lo(cb.value, false);
+        } else if (cb.op == BinaryOperation::kGreaterThanEquals) {
+          apply_lo(cb.value, true);
+        } else if (cb.op == BinaryOperation::kLessThan) {
+          apply_hi(cb.value, false);
+        } else if (cb.op == BinaryOperation::kLessThanEquals) {
+          apply_hi(cb.value, true);
+        }
+        continue;
+      }
+    }
+    other_sel *= ColumnConstantSelectivity(
+        st, table.Rows(), a.operation, a.value, is_blind_fallback,
+        /*apply_oor_floor=*/true, st.IsUnsigned(), table.IsSampled(), 0, false);
+  }
+  if (!has_range) {
+    return ClampProbability(other_sel);
+  }
+  if (lower && upper) {
+    const int cmp = CompareUnderCollation(*lower, *upper, coll);
+    if (cmp > 0 || (cmp == 0 && (!lower_inc || !upper_inc))) {
+      return 0.0;
+    }
+    if (cmp == 0 && lower_inc && upper_inc) {
+      const double eq_sel = ColumnConstantSelectivity(
+          st, table.Rows(), BinaryOperation::kEquals, *lower, is_blind_fallback,
+          /*apply_oor_floor=*/true, st.IsUnsigned(), table.IsSampled(), 0,
+          false);
+      return ClampProbability(eq_sel * other_sel);
+    }
+  }
+  const double cnt = st.EstimateRange(lower, lower_inc, upper, upper_inc);
+  double range_sel = cnt / Dbl(table.Rows());
+  if (st.NonNullCount() > 0 && cnt > 0.0 &&
+      range_sel < 1.0 / Dbl(table.Rows())) {
+    range_sel = 1.0 / Dbl(table.Rows());
+  }
+  return ClampProbability(range_sel * other_sel);
+}
+
+bool IsSingleCoveredExprPred(const TableStatistics& table, const Schema& schema,
+                             const Expression& predicate) {
+  if (!predicate || table.ExtendedStats() == nullptr) {
+    return false;
+  }
+  std::string matched_key;
+  auto match_key = [&](const Expression& e) -> bool {
+    if (!e || e->Type() == TypeTag::kColumnValue ||
+        e->Type() == TypeTag::kConstantValue ||
+        table.FindExpressionStats(schema, e) == nullptr) {
+      return false;
+    }
+    auto k = TableStatistics::CanonicalizeExpressionKey(schema, e);
+    if (!k.has_value()) {
+      return false;
+    }
+    if (matched_key.empty()) {
+      matched_key = std::move(*k);
+      return true;
+    }
+    return matched_key == *k;
+  };
+  auto check = [&](const auto& self, const Expression& e, int depth) -> bool {
+    if (!e || depth > 16) {
+      return false;
+    }
+    if (e->Type() == TypeTag::kUnaryExp) {
+      const auto& u = e->AsUnaryExpression();
+      if (u.Op() == UnaryOperation::kIsNull ||
+          u.Op() == UnaryOperation::kIsNotNull) {
+        return match_key(u.Child());
+      }
+      if (u.Op() == UnaryOperation::kNot) {
+        return self(self, u.Child(), depth + 1);
+      }
+      return false;
+    }
+    if (e->Type() == TypeTag::kInExp) {
+      const auto& in = e->AsInExpression();
+      if (!match_key(in.child_)) {
+        return false;
+      }
+      return std::ranges::all_of(in.list_, [](const Expression& it) {
+        return it != nullptr && it->Type() == TypeTag::kConstantValue;
+      });
+    }
+    if (e->Type() == TypeTag::kBinaryExp) {
+      const auto& b = e->AsBinaryExpression();
+      if (b.Op() == BinaryOperation::kAnd) {
+        return self(self, b.Left(), depth + 1) &&
+               self(self, b.Right(), depth + 1);
+      }
+      if (const auto ea = ExtractExprAtomicPredicate(table, schema, e)) {
+        if (matched_key.empty()) {
+          matched_key = ea->canonical_key;
+          return true;
+        }
+        return matched_key == ea->canonical_key;
+      }
+      return false;
+    }
+    return false;
+  };
+  return check(check, predicate, 0) && !matched_key.empty();
+}
+
 double EstimateAndPredicate(const TableStatistics& table, const Schema& schema,
                             const BinaryExpression& binary,
                             bool* is_blind_fallback = nullptr) {
@@ -6376,6 +6892,23 @@ double EstimateAndPredicate(const TableStatistics& table, const Schema& schema,
     return *it;
   };
   std::vector<std::pair<CosineDistanceBound, Expression>> cos_conjs;
+  struct ExprGroupEntry {
+    std::string key;
+    const ColumnStats* stats{nullptr};
+    std::vector<ExprAtomicPredicate> atoms;
+  };
+  std::vector<ExprGroupEntry> expr_groups;
+  auto find_or_add_expr_group = [&](const std::string& key,
+                                    const ColumnStats* st) -> ExprGroupEntry& {
+    auto it = std::ranges::find_if(
+        expr_groups, [&](const ExprGroupEntry& g) { return g.key == key; });
+    if (it == expr_groups.end()) {
+      expr_groups.push_back(
+          ExprGroupEntry{.key = key, .stats = st, .atoms = {}});
+      return expr_groups.back();
+    }
+    return *it;
+  };
   std::vector<Expression> others;
   for (const Expression& conj : unique) {
     if (auto atom = ExtractAtomicPredicate(schema, conj);
@@ -6394,6 +6927,9 @@ double EstimateAndPredicate(const TableStatistics& table, const Schema& schema,
       } else {
         others.push_back(conj);
       }
+    } else if (auto eatom = ExtractExprAtomicPredicate(table, schema, conj)) {
+      find_or_add_expr_group(eatom->canonical_key, eatom->stats)
+          .atoms.push_back(std::move(*eatom));
     } else if (auto cos = ExtractCosineDistanceBound(table, schema, conj)) {
       cos_conjs.emplace_back(std::move(*cos), conj);
     } else {
@@ -6989,6 +7525,10 @@ double EstimateAndPredicate(const TableStatistics& table, const Schema& schema,
       total *= best;
     }
   }
+  for (const ExprGroupEntry& eg : expr_groups) {
+    total *=
+        EstimateExprGroupedRange(table, *eg.stats, eg.atoms, is_blind_fallback);
+  }
   for (const Expression& other : others) {
     total *= EstimatePredicate(table, schema, other, is_blind_fallback);
   }
@@ -7041,6 +7581,11 @@ double EstimatePredicate(const TableStatistics& table,
             null_frac =
                 st.Unmeasured() ? 0.0 : Dbl(st.NullCount()) / Dbl(table.Rows());
           }
+        } else if (const ColumnStats* es =
+                       table.FindExpressionStats(schema, in.child_);
+                   es != nullptr && table.Rows() > 0) {
+          null_frac =
+              es->Unmeasured() ? 0.0 : Dbl(es->NullCount()) / Dbl(table.Rows());
         } else if (const auto acc =
                        ExtractCompositeAccessor(table, schema, in.child_);
                    acc && acc->total_rows > 0.0) {
@@ -7091,6 +7636,14 @@ double EstimatePredicate(const TableStatistics& table,
         const ColumnStats& st = table.Column(static_cast<size_t>(atom->column));
         unknown_frac =
             st.Unmeasured() ? 0.0 : Dbl(st.NullCount()) / Dbl(table.Rows());
+      } else if (const auto eatom =
+                     ExtractExprAtomicPredicate(table, schema, ch);
+                 eatom && eatom->stats != nullptr && table.Rows() > 0 &&
+                 eatom->operation != BinaryOperation::kIsDistinctFrom &&
+                 eatom->operation != BinaryOperation::kIsNotDistinctFrom) {
+        unknown_frac = eatom->stats->Unmeasured()
+                           ? 0.0
+                           : Dbl(eatom->stats->NullCount()) / Dbl(table.Rows());
       } else if (const auto comp_unk =
                      CompositePredicateUnknownFrac(table, schema, ch)) {
         unknown_frac = *comp_unk;
@@ -7119,6 +7672,20 @@ double EstimatePredicate(const TableStatistics& table,
                                     ? null_frac
                                     : 1.0 - null_frac);
       }
+      if (const ColumnStats* es =
+              table.FindExpressionStats(schema, unary.Child());
+          es != nullptr) {
+        if (es->Unmeasured()) {
+          return unary.Op() == UnaryOperation::kIsNull ? 0.1 : 0.9;
+        }
+        if (table.Rows() == 0) {
+          return 0.0;
+        }
+        const double null_frac = Dbl(es->NullCount()) / Dbl(table.Rows());
+        return ClampProbability(unary.Op() == UnaryOperation::kIsNull
+                                    ? null_frac
+                                    : 1.0 - null_frac);
+      }
       if (const auto acc =
               ExtractCompositeAccessor(table, schema, unary.Child());
           acc && !acc->is_safe_cast) {
@@ -7137,18 +7704,32 @@ double EstimatePredicate(const TableStatistics& table,
     if (const auto comp_sel = EstimateCompositeInPredicate(table, schema, in)) {
       return *comp_sel;
     }
-    const int offset =
-        in.child_->Type() == TypeTag::kColumnValue
-            ? ResolveStatsColumn(table, schema,
-                                 in.child_->AsColumnValue().GetColumnName())
-            : -1;
-    if (offset < 0) {
+    const ColumnStats* target_cs = nullptr;
+    bool target_is_unsigned = false;
+    bool target_is_unique = false;
+    if (in.child_ && in.child_->Type() == TypeTag::kColumnValue) {
+      const int offset = ResolveStatsColumn(
+          table, schema, in.child_->AsColumnValue().GetColumnName());
+      if (offset >= 0) {
+        target_cs = &table.Column(static_cast<size_t>(offset));
+        target_is_unsigned =
+            IsUnsignedColumn(schema, static_cast<size_t>(offset), *target_cs);
+        target_is_unique =
+            IsUniqueSchemaCol(schema, static_cast<size_t>(offset));
+      }
+    } else if (in.child_) {
+      target_cs = table.FindExpressionStats(schema, in.child_);
+      if (target_cs != nullptr) {
+        target_is_unsigned = target_cs->IsUnsigned();
+      }
+    }
+    if (target_cs == nullptr) {
       if (is_blind_fallback != nullptr) {
         *is_blind_fallback = true;
       }
       return 0.25;
     }
-    const ColumnStats& st = table.Column(static_cast<size_t>(offset));
+    const ColumnStats& st = *target_cs;
     const Collation coll = CollationOf(st.CollationId());
     if (st.Unmeasured()) {
       std::vector<Value> cand;
@@ -7176,8 +7757,7 @@ double EstimatePredicate(const TableStatistics& table,
     if (table.Rows() == 0 || st.NonNullCount() == 0) {
       return 0.0;
     }
-    const bool is_unsigned =
-        IsUnsignedColumn(schema, static_cast<size_t>(offset), st);
+    const bool is_unsigned = target_is_unsigned;
     std::vector<Value> cand;
     cand.reserve(in.list_.size());
     size_t unknown_items = 0;
@@ -7201,8 +7781,7 @@ double EstimatePredicate(const TableStatistics& table,
       cand.push_back(std::move(cb.value));
     }
     const std::vector<size_t> distinct = FirstDistinctValueIndices(cand, coll);
-    const bool is_unique =
-        IsUniqueSchemaCol(schema, static_cast<size_t>(offset));
+    const bool is_unique = target_is_unique;
     double total_eq = 0.0;
     double oor_eq_sum = 0.0;
     for (const size_t i : distinct) {
@@ -7565,6 +8144,28 @@ double EstimatePredicate(const TableStatistics& table,
     if (const auto p = col_const(binary.Right(), binary.Left())) {
       return *p;
     }
+    if (const auto eatom = ExtractExprAtomicPredicate(table, schema, predicate);
+        eatom && eatom->stats != nullptr) {
+      const ColumnStats& st = *eatom->stats;
+      if (!st.Unmeasured() && table.Rows() == 0) {
+        return 0.0;
+      }
+      double eq_prob = 0.0;
+      if (eatom->value.IsNull()) {
+        eq_prob =
+            st.Unmeasured() ? 0.1 : Dbl(st.NullCount()) / Dbl(table.Rows());
+      } else if (IsDoubleNaN(eatom->value)) {
+        eq_prob = (!st.Unmeasured() && st.Type() == ValueType::kDouble)
+                      ? (EstimateNaNCount(st) / Dbl(table.Rows()))
+                      : 0.0;
+      } else {
+        eq_prob = ColumnConstantSelectivity(
+            st, table.Rows(), BinaryOperation::kEquals, eatom->value, nullptr,
+            true, st.IsUnsigned(), table.IsSampled(), 0, false);
+      }
+      return is_distinct ? ClampProbability(1.0 - eq_prob)
+                         : ClampProbability(eq_prob);
+    }
   }
   if (const auto atom = ExtractAtomicPredicate(schema, predicate)) {
     if (atom->column < 0 ||
@@ -7582,6 +8183,13 @@ double EstimatePredicate(const TableStatistics& table,
             schema.GetColumn(col_idx).IsUnsigned(),
         table.IsSampled(), table.ModificationCount(),
         IsUniqueSchemaCol(schema, col_idx));
+  }
+  if (const auto eatom = ExtractExprAtomicPredicate(table, schema, predicate);
+      eatom && eatom->stats != nullptr) {
+    return ColumnConstantSelectivity(
+        *eatom->stats, table.Rows(), eatom->operation, eatom->value,
+        is_blind_fallback, /*apply_oor_floor=*/true, eatom->stats->IsUnsigned(),
+        table.IsSampled(), 0, false);
   }
   if (binary.Left()->Type() == TypeTag::kColumnValue &&
       binary.Right()->Type() == TypeTag::kColumnValue &&
@@ -8714,6 +9322,14 @@ size_t ExtendedStatEntry::EstimatedMemoryBytes() const noexcept {
       total = SatAddSize(total, EstimateValueExtraBytes(b.val_lo) +
                                     EstimateValueExtraBytes(b.val_hi));
     }
+  } else if (const auto* es = std::get_if<ExpressionStats>(&payload)) {
+    total =
+        SatAddSize(total, es->items.capacity() * sizeof(ExpressionStatItem));
+    for (const auto& it : es->items) {
+      total = SatAddSize(total, it.expr_sql.capacity() +
+                                    it.canonical_key.capacity() +
+                                    it.stats.EstimatedMemoryBytes());
+    }
   }
   return total;
 }
@@ -9653,6 +10269,171 @@ double TableStatistics::EstimateDistinctRows(
     weight *= 0.5;
   }
   return estimate;
+}
+
+std::optional<std::string> TableStatistics::CanonicalizeExpressionKey(
+    const Schema& schema, const Expression& expr) {
+  if (!expr || !expr->IsSafeForSampleEval(16)) {
+    return std::nullopt;
+  }
+  return CanonicalizeExprRecursive(schema, expr, 0);
+}
+
+const ColumnStats* TableStatistics::FindExpressionStats(
+    const Schema& schema, const Expression& expr) const {
+  if (!expr || extended_stats_ == nullptr || extended_stats_->empty()) {
+    return nullptr;
+  }
+  bool any_expr_stat = false;
+  for (const ExtendedStatEntry& entry : *extended_stats_) {
+    if (std::holds_alternative<ExpressionStats>(entry.payload)) {
+      any_expr_stat = true;
+      break;
+    }
+  }
+  if (!any_expr_stat) {
+    return nullptr;
+  }
+  const auto key = CanonicalizeExpressionKey(schema, expr);
+  if (!key.has_value()) {
+    return nullptr;
+  }
+  for (const ExtendedStatEntry& entry : *extended_stats_) {
+    const auto* es = std::get_if<ExpressionStats>(&entry.payload);
+    if (es == nullptr) {
+      continue;
+    }
+    for (const ExpressionStatItem& item : es->items) {
+      if (item.canonical_key == *key && item.stats.IsMeasured()) {
+        return &item.stats;
+      }
+    }
+  }
+  return nullptr;
+}
+
+std::optional<double> TableStatistics::EstimateExpressionDistinct(
+    const Schema& schema, const Expression& expr) const {
+  const ColumnStats* cs = FindExpressionStats(schema, expr);
+  if (cs == nullptr || cs->Unmeasured()) {
+    return std::nullopt;
+  }
+  if (row_count_ == 0) {
+    return 0.0;
+  }
+  const double rows = Dbl(row_count_);
+  const double ndv = Dbl(cs->Distinct()) + (cs->NullCount() > 0 ? 1.0 : 0.0);
+  return std::clamp(ndv, 1.0, rows);
+}
+
+double TableStatistics::EstimateDistinctExprs(
+    const Schema& schema, std::span<const Expression> exprs) const {
+  const double rows = Dbl(row_count_);
+  if (rows <= 0.0) {
+    return 0.0;
+  }
+  if (exprs.empty()) {
+    return 1.0;
+  }
+  std::vector<size_t> bare_cols;
+  std::vector<Expression> computed;
+  std::vector<std::string> seen_keys;
+  bare_cols.reserve(exprs.size());
+  for (const Expression& e : exprs) {
+    if (!e) {
+      return rows;
+    }
+    if (e->Type() == TypeTag::kColumnValue) {
+      const int off =
+          ResolveColumnForExprStats(schema, e->AsColumnValue().GetColumnName());
+      if (off < 0) {
+        return rows;
+      }
+      const auto uoff = static_cast<size_t>(off);
+      if (std::ranges::find(bare_cols, uoff) == bare_cols.end()) {
+        bare_cols.push_back(uoff);
+      }
+      continue;
+    }
+    std::string k =
+        CanonicalizeExpressionKey(schema, e).value_or(e->ToString());
+    if (std::ranges::find(seen_keys, k) == seen_keys.end()) {
+      seen_keys.push_back(std::move(k));
+      computed.push_back(e);
+    }
+  }
+  if (computed.empty()) {
+    return bare_cols.empty()
+               ? 1.0
+               : std::clamp(EstimateDistinctRows(bare_cols), 1.0, rows);
+  }
+  std::vector<size_t> all_cols = bare_cols;
+  std::vector<double> extra_ndvs;
+  extra_ndvs.reserve(computed.size());
+  for (const Expression& e : computed) {
+    if (!e->IsSafeForSampleEval(16)) {
+      return rows;
+    }
+    const auto touched = e->TouchedColumns();
+    if (touched.empty()) {
+      continue;
+    }
+    std::vector<size_t> touched_offs;
+    touched_offs.reserve(touched.size());
+    bool covered_by_bare = true;
+    for (const ColumnName& cn : touched) {
+      const int off = ResolveColumnForExprStats(schema, cn);
+      if (off < 0) {
+        return rows;
+      }
+      const auto uoff = static_cast<size_t>(off);
+      if (std::ranges::find(touched_offs, uoff) == touched_offs.end()) {
+        touched_offs.push_back(uoff);
+      }
+      if (std::ranges::find(bare_cols, uoff) == bare_cols.end()) {
+        covered_by_bare = false;
+      }
+      if (std::ranges::find(all_cols, uoff) == all_cols.end()) {
+        all_cols.push_back(uoff);
+      }
+    }
+    if (covered_by_bare) {
+      continue;
+    }
+    if (const auto ed = EstimateExpressionDistinct(schema, e)) {
+      extra_ndvs.push_back(std::clamp(*ed, 1.0, rows));
+    } else {
+      extra_ndvs.push_back(
+          std::clamp(EstimateDistinctRows(touched_offs), 1.0, rows));
+    }
+  }
+  if (extra_ndvs.empty()) {
+    return bare_cols.empty()
+               ? 1.0
+               : std::clamp(EstimateDistinctRows(bare_cols), 1.0, rows);
+  }
+  std::vector<double> terms;
+  terms.reserve(extra_ndvs.size() + 1);
+  if (!bare_cols.empty()) {
+    terms.push_back(std::clamp(EstimateDistinctRows(bare_cols), 1.0, rows));
+  }
+  for (const double d : extra_ndvs) {
+    terms.push_back(d);
+  }
+  std::ranges::sort(terms, std::greater<double>{});
+  double est = 1.0;
+  double weight = 1.0;
+  for (const double d : terms) {
+    est *= std::pow(std::max(1.0, d), weight);
+    if (!std::isfinite(est) || est >= rows) {
+      est = rows;
+      break;
+    }
+    weight *= 0.5;
+  }
+  const double union_cap =
+      all_cols.empty() ? 1.0 : EstimateDistinctRows(all_cols);
+  return std::clamp(std::min(est, union_cap), 1.0, rows);
 }
 
 double ColumnStats::EstimateLessThan(const Value& raw_value) const {
@@ -12629,6 +13410,284 @@ struct CondLpCollector {
   CompactLpCounter residual_bucket;
 };
 
+struct ExprColumnCollector {
+  std::optional<ColumnCollector> collector;
+  ValueType bound_type{ValueType::kNull};
+  ValueType hint_type{ValueType::kNull};
+  uint64_t pending_nulls{0};
+  uint64_t salt{0};
+  size_t sample_cap{kStatSampleSize};
+  bool allow_sketch{true};
+  size_t lp_cm_width{0};
+  bool allow_bigram{true};
+  bool hint_bool{false};
+
+  ExprColumnCollector(ValueType hint, uint64_t s, size_t scap, bool sketch,
+                      size_t lp_w, bool bigram, bool is_bool_hint)
+      : hint_type(hint),
+        salt(s),
+        sample_cap(std::max<size_t>(1, scap)),
+        allow_sketch(sketch),
+        lp_cm_width(lp_w),
+        allow_bigram(bigram),
+        hint_bool(is_bool_hint) {}
+
+  void Add(const Value& v) {
+    if (v.IsNull()) {
+      if (collector.has_value()) {
+        collector->AddNull();
+      } else {
+        ++pending_nulls;
+      }
+      return;
+    }
+    if (!collector.has_value()) {
+      bound_type = v.type;
+      const bool is_u = v.type == ValueType::kInt64 && v.IsUnsigned();
+      const bool is_b = v.type == ValueType::kInt64 && !is_u && hint_bool;
+      const uint8_t coll =
+          v.type == ValueType::kVarChar ? v.Collation() : uint8_t{0};
+      collector.emplace(bound_type, salt, coll, /*is_vector=*/false, sample_cap,
+                        allow_sketch, is_u, is_b, lp_cm_width,
+                        /*is_unique_col=*/false, /*has_search_index=*/false,
+                        allow_bigram);
+      for (uint64_t i = 0; i < pending_nulls; ++i) {
+        collector->AddNull();
+      }
+      pending_nulls = 0;
+    }
+    if (v.type == bound_type) {
+      collector->Add(v);
+    } else {
+      collector->AddNull();
+    }
+  }
+
+  void MergeOrdered(ExprColumnCollector&& other) {
+    if (!other.collector.has_value()) {
+      if (collector.has_value()) {
+        for (uint64_t i = 0; i < other.pending_nulls; ++i) {
+          collector->AddNull();
+        }
+      } else {
+        pending_nulls += other.pending_nulls;
+      }
+      return;
+    }
+    if (!collector.has_value()) {
+      const uint64_t prev_nulls = pending_nulls;
+      collector = std::move(other.collector);
+      bound_type = other.bound_type;
+      pending_nulls = 0;
+      for (uint64_t i = 0; i < prev_nulls; ++i) {
+        collector->AddNull();
+      }
+      return;
+    }
+    if (bound_type == other.bound_type) {
+      collector->MergeOrdered(std::move(*other.collector));
+    }
+  }
+
+  [[nodiscard]] size_t EstimatedMemoryBytes() const noexcept {
+    return sizeof(*this) +
+           (collector.has_value() ? collector->EstimatedMemoryBytes() : 0);
+  }
+
+  [[nodiscard]] ColumnStats Finish(bool block_sampled, double block_scale) {
+    if (collector.has_value()) {
+      CollectedColumn c = collector->Finish(block_sampled, block_scale);
+      return BuildColumnStatsFromCollected(bound_type, std::move(c));
+    }
+    const ValueType vt =
+        hint_type != ValueType::kNull ? hint_type : ValueType::kInt64;
+    ColumnCollector empty_col(vt, salt, /*collation=*/0, /*is_vector=*/false, 1,
+                              /*allow_sketch=*/false, /*is_unsigned=*/false,
+                              /*is_bool=*/hint_bool, /*lp_cm_width=*/0,
+                              /*is_unique_col=*/false,
+                              /*has_search_index=*/false,
+                              /*allow_bigram=*/false);
+    for (uint64_t i = 0; i < pending_nulls; ++i) {
+      empty_col.AddNull();
+    }
+    CollectedColumn c = empty_col.Finish(block_sampled, block_scale);
+    return BuildColumnStatsFromCollected(vt, std::move(c));
+  }
+};
+
+struct ExprStatTargetPlan {
+  std::string expr_sql;
+  std::string canonical_key;
+  Expression compiled_expr;
+  ValueType hint_type{ValueType::kNull};
+  bool hint_bool{false};
+  size_t collector_idx{0};
+};
+
+struct ExprStatEntryPlan {
+  std::string stat_name;
+  std::vector<uint16_t> union_cols;
+  std::vector<ExprStatTargetPlan> targets;
+};
+
+ValueType ValueTypeHintFromExpr(const Schema& schema, const Expression& expr) {
+  if (!expr) {
+    return ValueType::kNull;
+  }
+  const tinylamb::Type rt = expr->ResultType(schema);
+  switch (rt.GetType()) {
+    case TypeTag::kInteger:
+    case TypeTag::kBigInt:
+      return ValueType::kInt64;
+    case TypeTag::kDouble:
+      return ValueType::kDouble;
+    case TypeTag::kVarChar:
+      return ValueType::kVarChar;
+    case TypeTag::kBytes:
+      return ValueType::kBytes;
+    case TypeTag::kDate:
+      return ValueType::kDate;
+    case TypeTag::kTime:
+      return ValueType::kTime;
+    case TypeTag::kTimestamp:
+      return ValueType::kTimestamp;
+    case TypeTag::kDatetime:
+      return ValueType::kDatetime;
+    case TypeTag::kNumeric:
+      return ValueType::kNumeric;
+    default:
+      return ValueType::kNull;
+  }
+}
+
+std::vector<ExprStatEntryPlan> BuildExprStatPlans(
+    const Schema& schema, const std::vector<bool>& is_vector_col,
+    const std::vector<ExtendedStatDefinition>& defs, size_t* total_collectors) {
+  std::vector<ExprStatEntryPlan> plans;
+  size_t next_idx = 0;
+  const size_t col_count = schema.ColumnCount();
+  for (const ExtendedStatDefinition& def : defs) {
+    if (!def.IsExpressionStat() || def.stat_name.empty() ||
+        def.stat_name.size() > 256 || def.expr_defs.empty() ||
+        def.expr_defs.size() > kMaxMultiColStatsCols) {
+      continue;
+    }
+    ExprStatEntryPlan ep;
+    ep.stat_name = AsciiToLower(def.stat_name);
+    bool entry_ok = true;
+    for (const ExpressionStatDef& ed : def.expr_defs) {
+      if (!ed.compiled_expr || !ed.compiled_expr->IsSafeForSampleEval(16) ||
+          ed.expr_sql.empty() ||
+          ed.expr_sql.size() > kMaxExpressionStatExprBytes) {
+        entry_ok = false;
+        break;
+      }
+      const auto canon =
+          TableStatistics::CanonicalizeExpressionKey(schema, ed.compiled_expr);
+      if (!canon.has_value() || canon->empty() || canon->size() > 4096) {
+        entry_ok = false;
+        break;
+      }
+      const auto touched = ed.compiled_expr->TouchedColumns();
+      if (touched.empty()) {
+        entry_ok = false;
+        break;
+      }
+      for (const ColumnName& cn : touched) {
+        const int off = ResolveColumnForExprStats(schema, cn);
+        if (off < 0 || static_cast<size_t>(off) >= col_count ||
+            is_vector_col[static_cast<size_t>(off)]) {
+          entry_ok = false;
+          break;
+        }
+        ep.union_cols.push_back(static_cast<uint16_t>(off));
+      }
+      if (!entry_ok) {
+        break;
+      }
+      ExprStatTargetPlan tp;
+      tp.expr_sql = ed.expr_sql;
+      tp.canonical_key = *canon;
+      tp.compiled_expr = ed.compiled_expr;
+      tp.hint_type = ValueTypeHintFromExpr(schema, ed.compiled_expr);
+      tp.collector_idx = next_idx++;
+      ep.targets.push_back(std::move(tp));
+    }
+    if (!entry_ok || ep.targets.empty() || ep.union_cols.empty()) {
+      continue;
+    }
+    std::ranges::sort(ep.union_cols);
+    ep.union_cols.erase(std::ranges::unique(ep.union_cols).begin(),
+                        ep.union_cols.end());
+    if (ep.union_cols.size() > kMaxMultiColStatsCols) {
+      continue;
+    }
+    plans.push_back(std::move(ep));
+  }
+  if (total_collectors != nullptr) {
+    *total_collectors = next_idx;
+  }
+  return plans;
+}
+
+void AppendFinishedExprStatEntries(const std::vector<ExprStatEntryPlan>& plans,
+                                   std::span<ExprColumnCollector> collectors,
+                                   bool block_sampled, double block_scale,
+                                   bool clear_proofs,
+                                   std::vector<ExtendedStatEntry>* out) {
+  if (plans.empty() || out == nullptr) {
+    return;
+  }
+  size_t total_b = 0;
+  for (const ExtendedStatEntry& e : *out) {
+    total_b = SatAddSize(total_b, e.EstimatedMemoryBytes());
+  }
+  for (const ExprStatEntryPlan& ep : plans) {
+    if (out->size() >= kMaxExtendedStatsEntries) {
+      break;
+    }
+    ExpressionStats payload;
+    payload.items.reserve(ep.targets.size());
+    for (const ExprStatTargetPlan& tp : ep.targets) {
+      ColumnStats cs =
+          collectors[tp.collector_idx].Finish(block_sampled, block_scale);
+      if (clear_proofs) {
+        cs.ClearLayoutProofs();
+      }
+      payload.items.push_back(
+          ExpressionStatItem{.expr_sql = tp.expr_sql,
+                             .canonical_key = tp.canonical_key,
+                             .stats = std::move(cs)});
+    }
+    ExtendedStatEntry entry{.user_declared = true,
+                            .is_sampled = block_sampled,
+                            .stat_name = ep.stat_name,
+                            .cols = ep.union_cols,
+                            .payload = std::move(payload)};
+    const size_t eb = entry.EstimatedMemoryBytes();
+    if (eb <= kMaxExtendedStatBytes &&
+        SatAddSize(total_b, eb) <= kMaxExtendedStatsTotalBytes) {
+      total_b += eb;
+      out->push_back(std::move(entry));
+    }
+  }
+}
+
+void EvaluateExprPlansOnRow(const Row& row, const Schema& schema,
+                            const std::vector<ExprStatEntryPlan>& plans,
+                            std::span<ExprColumnCollector> collectors) {
+  for (const ExprStatEntryPlan& ep : plans) {
+    for (const ExprStatTargetPlan& tp : ep.targets) {
+      const StatusOr<Value> val = tp.compiled_expr->TryEvaluate(row, schema);
+      if (val.HasValue()) {
+        collectors[tp.collector_idx].Add(val.Value());
+      } else {
+        collectors[tp.collector_idx].Add(Value());
+      }
+    }
+  }
+}
+
 std::shared_ptr<const std::vector<ExtendedStatEntry>> BuildMultiColStatsEntries(
     const Schema& schema, const std::vector<ColumnStats>& cols,
     const RowSampleData* sample, size_t row_count, bool block_sampled,
@@ -13971,14 +15030,20 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
         missing_search_cols.push_back(c);
       }
     }
+    size_t tlcs_expr_collector_count = 0;
+    const std::vector<ExprStatEntryPlan> tlcs_expr_plans =
+        BuildExprStatPlans(schema, is_vector_col, options.ext_stats_defs,
+                           &tlcs_expr_collector_count);
     const bool need_prefix_hlls = total_prefix_hlls > 0 && total_rows > 0;
     const bool need_supplement =
-        total_rows > 0 && (!missing_comp.empty() || !missing_cond.empty() ||
-                           !missing_cs2.empty() || need_prefix_hlls ||
-                           !missing_search_cols.empty());
+        total_rows > 0 &&
+        (!missing_comp.empty() || !missing_cond.empty() ||
+         !missing_cs2.empty() || need_prefix_hlls ||
+         !missing_search_cols.empty() || !tlcs_expr_plans.empty());
 
     std::vector<Table::ScanMorsel> supp_morsels;
     std::vector<HllSketch> supp_prefix_hlls;
+    std::vector<ExprColumnCollector> tlcs_expr_collectors;
     std::vector<ExtendedStatEntry> auto_entries;
     if (decoded.extended_stats != nullptr) {
       for (const ExtendedStatEntry& e : *decoded.extended_stats) {
@@ -14009,6 +15074,7 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
         std::vector<CondLpCollector> cond_lp;
         std::vector<Cs2Collector> cs2;
         std::vector<std::unique_ptr<BigramCollector>> search_bigrams;
+        std::vector<ExprColumnCollector> expr_collectors;
         StatsMemoryTracker mem;
         size_t scanned_rows{0};
         Status status{Status::kSuccess};
@@ -14033,6 +15099,9 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
               total = SatAddSize(total, bg->MemoryBytes());
             }
           }
+          for (const ExprColumnCollector& ec : expr_collectors) {
+            total = SatAddSize(total, ec.EstimatedMemoryBytes());
+          }
           return total;
         }
       };
@@ -14041,8 +15110,11 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
                                : 1;
       const size_t per_w_est = SatAddSize(
           SatMulSize(total_prefix_hlls, HllSketch::kNumRegisters),
-          SatAddSize(wanted_ext.per_worker_bytes,
-                     SatMulSize(missing_search_cols.size(), size_t{64} << 10)));
+          SatAddSize(
+              wanted_ext.per_worker_bytes,
+              SatAddSize(
+                  SatMulSize(missing_search_cols.size(), size_t{64} << 10),
+                  SatMulSize(tlcs_expr_collector_count, size_t{128} << 10))));
       const size_t max_w_mem =
           per_w_est > 0 ? std::max<size_t>(1, avail_bytes / per_w_est) : req_w;
       const size_t nworkers = std::min(req_w, max_w_mem);
@@ -14052,6 +15124,7 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
       }
       std::vector<SuppWorkerState> sw(nworkers);
       for (size_t w = 0; w < nworkers; ++w) {
+        const uint64_t salt = U64(w) * 0xBF58476D1CE4E5B9ULL;
         sw[w].mem = StatsMemoryTracker(effective_grant);
         sw[w].prefix_hlls.resize(total_prefix_hlls);
         sw[w].comp_lp.reserve(missing_comp.size());
@@ -14069,6 +15142,14 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
         }
         sw[w].cs2.resize(missing_cs2.size());
         sw[w].search_bigrams.resize(missing_search_cols.size());
+        sw[w].expr_collectors.reserve(tlcs_expr_collector_count);
+        for (const ExprStatEntryPlan& ep : tlcs_expr_plans) {
+          for (const ExprStatTargetPlan& tp : ep.targets) {
+            sw[w].expr_collectors.emplace_back(
+                tp.hint_type, salt, kStatSampleSize, /*sketch=*/true,
+                /*lp_w=*/0, /*bigram=*/true, tp.hint_bool);
+          }
+        }
         if (!sw[w].mem.SyncTo(sw[w].EstimatedMemoryBytes(),
                               /*allow_reclaim=*/true)) {
           *err_out = StatusError(StatusCode::kMemoryLimitExceeded,
@@ -14142,6 +15223,10 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
               ws.search_bigrams[si]->AddDoc(v.value.varchar_value,
                                             /*has_search_index=*/true);
             }
+            if (!tlcs_expr_plans.empty()) {
+              EvaluateExprPlansOnRow(row, schema, tlcs_expr_plans,
+                                     ws.expr_collectors);
+            }
             if (ws.scanned_rows == 1 || (ws.scanned_rows & 255U) == 0) {
               if (!ws.mem.SyncTo(ws.EstimatedMemoryBytes(),
                                  /*allow_reclaim=*/false)) {
@@ -14178,6 +15263,10 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
               sw[0].search_bigrams[si]->Merge(*sw[w].search_bigrams[si]);
             }
           }
+        }
+        for (size_t ei = 0; ei < tlcs_expr_collector_count; ++ei) {
+          sw[0].expr_collectors[ei].MergeOrdered(
+              std::move(sw[w].expr_collectors[ei]));
         }
         sw[w].mem.ReleaseAll();
       }
@@ -14228,6 +15317,16 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
           missing_comp, sw[0].comp_lp, missing_cond, sw[0].cond_lp, missing_cs2,
           sw[0].cs2, &auto_entries);
       supp_prefix_hlls = std::move(sw[0].prefix_hlls);
+      tlcs_expr_collectors = std::move(sw[0].expr_collectors);
+    } else if (!tlcs_expr_plans.empty()) {
+      tlcs_expr_collectors.reserve(tlcs_expr_collector_count);
+      for (const ExprStatEntryPlan& ep : tlcs_expr_plans) {
+        for (const ExprStatTargetPlan& tp : ep.targets) {
+          tlcs_expr_collectors.emplace_back(tp.hint_type, /*s=*/0, 1,
+                                            /*sketch=*/false, /*lp_w=*/0,
+                                            /*bigram=*/false, tp.hint_bool);
+        }
+      }
     }
 
     std::optional<PhysicalTableStats> phys;
@@ -14260,6 +15359,12 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
               options.ext_stats_defs)) {
         merged_ext = *built_ext;
       }
+    }
+    if (!tlcs_expr_plans.empty()) {
+      AppendFinishedExprStatEntries(tlcs_expr_plans, tlcs_expr_collectors,
+                                    /*block_sampled=*/false,
+                                    /*block_scale=*/1.0,
+                                    /*clear_proofs=*/true, &merged_ext);
     }
     if (!auto_entries.empty()) {
       size_t total_b = 0;
@@ -14348,6 +15453,7 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
     std::vector<CompactLpCounter> comp_lp;
     std::vector<CondLpCollector> cond_lp;
     std::vector<Cs2Collector> cs2;
+    std::vector<ExprColumnCollector> expr_collectors;
     std::vector<SampledRow> row_sample;
     size_t row_sample_mem_bytes{0};
     uint64_t row_sample_seen{0};
@@ -14375,6 +15481,9 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
       }
       for (const Cs2Collector& cc : cs2) {
         total = SatAddSize(total, cc.MemoryBytes());
+      }
+      for (const ExprColumnCollector& ec : expr_collectors) {
+        total = SatAddSize(total, ec.EstimatedMemoryBytes());
       }
       for (const auto& vr : vector_reservoirs) {
         if (vr != nullptr) {
@@ -14555,11 +15664,47 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
         schema, &target, is_vector_col, is_unique_col, prev_stats.get(),
         lp_cm_width, extra_budget, requested_workers);
   }
+  size_t expr_collector_count = 0;
+  std::vector<ExprStatEntryPlan> expr_stat_plans;
+  if (!options.ext_stats_defs.empty()) {
+    std::vector<ExtendedStatDefinition> active_expr_defs;
+    for (const ExtendedStatDefinition& def : options.ext_stats_defs) {
+      if (!def.IsExpressionStat()) {
+        continue;
+      }
+      if (is_subset) {
+        const bool touches = std::ranges::any_of(
+            def.expr_defs, [&](const ExpressionStatDef& ed) {
+              return std::ranges::any_of(
+                  ed.ref_cols, [&](const std::string& cn) {
+                    const int off = schema.Offset(ColumnName("", cn));
+                    return off >= 0 && static_cast<size_t>(off) < col_count &&
+                           collect_col[static_cast<size_t>(off)] != 0;
+                  });
+            });
+        const bool has_prev =
+            prev_ext != nullptr &&
+            std::ranges::any_of(*prev_ext, [&](const ExtendedStatEntry& e) {
+              return e.user_declared &&
+                     IdentifierEquals(e.stat_name, def.stat_name) &&
+                     std::holds_alternative<ExpressionStats>(e.payload);
+            });
+        if (!touches && has_prev) {
+          continue;
+        }
+      }
+      active_expr_defs.push_back(def);
+    }
+    expr_stat_plans = BuildExprStatPlans(
+        schema, is_vector_col, active_expr_defs, &expr_collector_count);
+  }
   const auto& comp_lp_specs = auto_ext.comp_lp;
   auto& cond_lp_specs = auto_ext.cond_lp;
   const auto& cs2_specs = auto_ext.cs2;
   const size_t comp_lp_width = auto_ext.comp_lp_width;
-  const size_t per_w_lp_extra = auto_ext.per_worker_bytes;
+  const size_t per_w_lp_extra =
+      SatAddSize(auto_ext.per_worker_bytes,
+                 SatMulSize(expr_collector_count, size_t{128} << 10));
   const size_t peak_per_worker = SatAddSize(
       est_worker_peak(sample_cap, allow_sketch, lp_cm_width), per_w_lp_extra);
   const size_t max_workers_by_mem =
@@ -14591,6 +15736,14 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
           CondLpRangeThreshold(cs.cond_type));
     }
     workers[w].cs2.resize(cs2_specs.size());
+    workers[w].expr_collectors.reserve(expr_collector_count);
+    for (const ExprStatEntryPlan& ep : expr_stat_plans) {
+      for (const ExprStatTargetPlan& tp : ep.targets) {
+        workers[w].expr_collectors.emplace_back(tp.hint_type, salt, sample_cap,
+                                                allow_sketch, /*lp_w=*/0,
+                                                allow_bigram, tp.hint_bool);
+      }
+    }
     for (size_t i = 0; i < col_count; ++i) {
       const tinylamb::Column& col = schema.GetColumn(i);
       workers[w].collectors.emplace_back(
@@ -14698,6 +15851,10 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
         for (size_t ci = 0; ci < cs2_specs.size(); ++ci) {
           ws.cs2[ci].AddRow(row, cs2_specs[ci]);
         }
+        if (!expr_stat_plans.empty()) {
+          EvaluateExprPlansOnRow(row, schema, expr_stat_plans,
+                                 ws.expr_collectors);
+        }
         for (size_t i = 0; i < col_count; ++i) {
           if (collect_col[i] == 0) {
             continue;
@@ -14757,6 +15914,10 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
     }
     for (size_t ci = 0; ci < cs2_specs.size(); ++ci) {
       workers[0].cs2[ci].Merge(std::move(workers[w].cs2[ci]));
+    }
+    for (size_t ei = 0; ei < expr_collector_count; ++ei) {
+      workers[0].expr_collectors[ei].MergeOrdered(
+          std::move(workers[w].expr_collectors[ei]));
     }
     for (size_t i = 0; i < col_count; ++i) {
       if (collect_col[i] == 0) {
@@ -15019,7 +16180,16 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
       const auto pit = std::ranges::find_if(*prev_ext, [&](const auto& e) {
         return e.user_declared && IdentifierEquals(e.stat_name, lname);
       });
-      if (!touches_collected(def.col_names) && pit != prev_ext->end()) {
+      bool touched = false;
+      if (def.IsExpressionStat()) {
+        touched = std::ranges::any_of(def.expr_defs,
+                                      [&](const ExpressionStatDef& ed) {
+                                        return touches_collected(ed.ref_cols);
+                                      });
+      } else {
+        touched = touches_collected(def.col_names);
+      }
+      if (!touched && pit != prev_ext->end()) {
         ExtendedStatEntry kept = *pit;
         if (auto* mc = std::get_if<MultiColStats>(&kept.payload)) {
           for (MultiColNdvSubset& sub : mc->ndv_subsets) {
@@ -15028,7 +16198,7 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
           }
         }
         merged_ext.push_back(std::move(kept));
-      } else {
+      } else if (!def.IsExpressionStat()) {
         rebuild_defs.push_back(def);
       }
     }
@@ -15039,20 +16209,29 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
         merged_ext.push_back(e);
       }
     }
+    if (!expr_stat_plans.empty()) {
+      AppendFinishedExprStatEntries(expr_stat_plans, workers[0].expr_collectors,
+                                    block_sampled, block_scale,
+                                    /*clear_proofs=*/true, &merged_ext);
+    }
     extended_stats_ = merged_ext.empty()
                           ? nullptr
                           : std::make_shared<std::vector<ExtendedStatEntry>>(
                                 std::move(merged_ext));
   } else {
-    extended_stats_ = BuildMultiColStatsEntries(
-        schema, *stats_, row_sample_.get(), row_count_, block_sampled,
-        options.ext_stats_defs);
+    std::vector<ExtendedStatEntry> combined;
+    if (auto built = BuildMultiColStatsEntries(
+            schema, *stats_, row_sample_.get(), row_count_, block_sampled,
+            options.ext_stats_defs)) {
+      combined = *built;
+    }
+    if (!expr_stat_plans.empty()) {
+      AppendFinishedExprStatEntries(expr_stat_plans, workers[0].expr_collectors,
+                                    block_sampled, block_scale,
+                                    /*clear_proofs=*/true, &combined);
+    }
     if (!comp_lp_specs.empty() || !cond_lp_specs.empty() ||
         !cs2_specs.empty()) {
-      std::vector<ExtendedStatEntry> combined;
-      if (extended_stats_ != nullptr) {
-        combined = *extended_stats_;
-      }
       const uint8_t ex_flags = (new_layout_gen != 0 && !block_sampled)
                                    ? uint8_t{0x03U}
                                    : uint8_t{0x00U};
@@ -15060,11 +16239,11 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
                                 workers[0].comp_lp, cond_lp_specs,
                                 workers[0].cond_lp, cs2_specs, workers[0].cs2,
                                 &combined);
-      extended_stats_ = combined.empty()
-                            ? nullptr
-                            : std::make_shared<std::vector<ExtendedStatEntry>>(
-                                  std::move(combined));
     }
+    extended_stats_ = combined.empty()
+                          ? nullptr
+                          : std::make_shared<std::vector<ExtendedStatEntry>>(
+                                std::move(combined));
   }
   functional_deps_ = DetectFunctionalDependencies(
       schema, *stats_, row_sample_.get(), fd_exact, row_count_, &fd_priority,
@@ -15146,6 +16325,12 @@ double TableStatistics::EstimateSelectivity(const Schema& schema,
                                             const Expression& predicate) const {
   if (row_count_ == 0 && is_measured_) {
     return 0.0;
+  }
+  // Prefer full-table persisted ExpressionStats histogram/MCV over the smaller
+  // row_sample_ when the predicate targets a single measured expression stat.
+  if (predicate != nullptr &&
+      IsSingleCoveredExprPred(*this, schema, predicate)) {
+    return ClampProbability(EstimatePredicate(*this, schema, predicate));
   }
   // Use persisted/ANALYZE row sample for multi-column correlated predicates or
   // non-SARGable expressions (LIKE, OR, CASE, CAST, immutable functions).
@@ -15859,6 +17044,47 @@ TableStatistics TableStatistics::Filter(const Schema& schema,
     }
   }
   result.extended_stats_.reset();
+  if (extended_stats_ != nullptr && !contradiction && result.row_count_ > 0 &&
+      row_count_ > 0) {
+    const double mult = Dbl(result.row_count_) / Dbl(row_count_);
+    std::vector<ExtendedStatEntry> scaled_expr_exts;
+    for (const ExtendedStatEntry& e : *extended_stats_) {
+      const auto* es = std::get_if<ExpressionStats>(&e.payload);
+      if (es == nullptr || es->items.empty()) {
+        continue;
+      }
+      ExtendedStatEntry copy = e;
+      auto& dst = std::get<ExpressionStats>(copy.payload);
+      for (ExpressionStatItem& item : dst.items) {
+        ColumnStats& cs = item.stats;
+        if (cs.Unmeasured()) {
+          continue;
+        }
+        const size_t orig_nn = cs.non_null_count_;
+        cs.non_null_count_ = ScaleCount(orig_nn, mult);
+        cs.null_count_ = ScaleCount(cs.null_count_, mult);
+        cs.nan_count_ =
+            std::min(cs.non_null_count_, ScaleCount(cs.nan_count_, mult));
+        cs.distinct_count_ = ScaleDistinctYao(cs.distinct_count_, orig_nn,
+                                              cs.non_null_count_, mult);
+        if (cs.dist_ != nullptr && mult > 0.0 && std::isfinite(mult)) {
+          const double next_scale = cs.dist_scale_ * mult;
+          cs.dist_scale_ = std::isfinite(next_scale)
+                               ? next_scale
+                               : std::numeric_limits<double>::max();
+        }
+        if (mult < 1.0) {
+          cs.hll_.reset();
+        }
+        cs.ClearLayoutProofs();
+      }
+      scaled_expr_exts.push_back(std::move(copy));
+    }
+    if (!scaled_expr_exts.empty()) {
+      result.extended_stats_ = std::make_shared<std::vector<ExtendedStatEntry>>(
+          std::move(scaled_expr_exts));
+    }
+  }
   result.physical_stats_.reset();
   result.index_stats_.reset();
   result.layout_generation_ = 0;
@@ -15996,6 +17222,9 @@ void TableStatistics::ClearLayoutProofs() {
           needs_copy = true;
           break;
         }
+      } else if (std::holds_alternative<ExpressionStats>(e.payload)) {
+        needs_copy = true;
+        break;
       }
     }
     if (needs_copy) {
@@ -16005,6 +17234,10 @@ void TableStatistics::ClearLayoutProofs() {
         if (auto* lp = std::get_if<ConditionalLpNorms>(&e.payload)) {
           for (ConditionalLpBucket& b : lp->buckets) {
             b.exact_flags = 0;
+          }
+        } else if (auto* es = std::get_if<ExpressionStats>(&e.payload)) {
+          for (ExpressionStatItem& item : es->items) {
+            item.stats.ClearLayoutProofs();
           }
         }
       }
@@ -17817,6 +19050,28 @@ StatusOr<std::string> EncodeExtendedStatV9(
       }
       enc << b.l1 << b.l2 << b.l4 << b.linf;
     }
+  } else if (const auto* es = std::get_if<ExpressionStats>(&entry.payload)) {
+    if (es->items.empty() || es->items.size() > kMaxMultiColStatsCols) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "TLSTEXT9 invalid ExpressionStats item count");
+    }
+    enc << static_cast<slot_t>(es->items.size());
+    for (const ExpressionStatItem& item : es->items) {
+      if (item.expr_sql.empty() ||
+          item.expr_sql.size() > kMaxExpressionStatExprBytes ||
+          item.canonical_key.empty() || item.canonical_key.size() > 4096) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "TLSTEXT9 invalid ExpressionStatItem metadata");
+      }
+      ASSIGN_OR_RETURN(std::string, cs_blob, TryEncode(item.stats));
+      if (cs_blob.empty() || cs_blob.size() > kMaxExtendedStatBytes) {
+        return StatusError(StatusCode::kTooBigData,
+                           "TLSTEXT9 ExpressionStatItem ColumnStats too large");
+      }
+      enc << std::string_view(item.expr_sql)
+          << std::string_view(item.canonical_key);
+      WriteBlob32(enc, cs_blob);
+    }
   }
   RETURN_IF_FAIL(enc.GetStatus());
   if (out.size() > kMaxExtendedStatBytes) {
@@ -17843,7 +19098,7 @@ StatusOr<ExtendedStatEntry> DecodeExtendedStatV9(
     ExtendedStatEntry entry;
     slot_t k = 0;
     dec >> magic >> kind_u >> ext_flags >> entry.stat_name >> k;
-    if (dec.Failed() || magic != kStatsExtMagicV9 || kind_u < 1 || kind_u > 3 ||
+    if (dec.Failed() || magic != kStatsExtMagicV9 || kind_u < 1 || kind_u > 4 ||
         (ext_flags & ~uint8_t{0x03U}) != 0 || entry.stat_name.size() > 256 ||
         k == 0 || k > kMaxMultiColStatsCols || (kind_u == 1 && k < 2)) {
       return StatusError(StatusCode::kCorrupt, "TLSTEXT9 invalid header");
@@ -18094,7 +19349,7 @@ StatusOr<ExtendedStatEntry> DecodeExtendedStatV9(
         cs2.rows.push_back(std::move(row));
       }
       entry.payload = std::move(cs2);
-    } else {
+    } else if (kind_u == 3) {
       ConditionalLpNorms lp;
       slot_t cond_col = 0, bcount = 0;
       dec >> cond_col >> bcount;
@@ -18151,6 +19406,35 @@ StatusOr<ExtendedStatEntry> DecodeExtendedStatV9(
         lp.buckets.push_back(std::move(b));
       }
       entry.payload = std::move(lp);
+    } else if (kind_u == 4) {
+      slot_t icount = 0;
+      dec >> icount;
+      if (dec.Failed() || icount == 0 || icount > kMaxMultiColStatsCols) {
+        return StatusError(StatusCode::kCorrupt,
+                           "TLSTEXT9 invalid ExpressionStats item count");
+      }
+      ExpressionStats es;
+      es.items.reserve(icount);
+      for (slot_t i = 0; i < icount; ++i) {
+        ExpressionStatItem item;
+        std::string cs_blob;
+        dec >> item.expr_sql >> item.canonical_key;
+        if (dec.Failed() || item.expr_sql.empty() ||
+            item.expr_sql.size() > kMaxExpressionStatExprBytes ||
+            item.canonical_key.empty() || item.canonical_key.size() > 4096 ||
+            !ReadBlob32(dec, kMaxExtendedStatBytes, &cs_blob)) {
+          return StatusError(StatusCode::kCorrupt,
+                             "TLSTEXT9 invalid ExpressionStatItem");
+        }
+        auto cs_or = Decode<ColumnStats>(cs_blob);
+        if (!cs_or.HasValue()) {
+          return StatusError(StatusCode::kCorrupt,
+                             "TLSTEXT9 corrupt ExpressionStatItem ColumnStats");
+        }
+        item.stats = cs_or.MoveValue();
+        es.items.push_back(std::move(item));
+      }
+      entry.payload = std::move(es);
     }
 
     if (dec.Failed() || !dec.AtEnd()) {

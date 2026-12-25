@@ -7204,4 +7204,83 @@ TEST_F(DatabaseExtraTest, CompactTableAtParachuteEntryCapDoesNotRecompact) {
   }
 }
 
+TEST_F(DatabaseExtraTest,
+       ExpressionStatisticsTlesdef2PersistenceRenameAndDrop) {
+  const Schema sc(
+      "es_cat", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64),
+                 Column("s", ValueType::kVarChar)});
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_TRUE(db_->CreateTable(ctx, sc).HasValue());
+    ExtendedStatDefinition def;
+    def.stat_name = "st_expr_cat";
+    def.table_canonical = "es_cat";
+    def.expr_defs.push_back(ExpressionStatDef{
+        .expr_sql = "LOWER(s)",
+        .canonical_key = "F:lower(#2)",
+        .ref_cols = {"s"},
+    });
+    ASSERT_SUCCESS(db_->CreateExtendedStatistics(ctx, def, false));
+    // Duplicate expression stats rejected unless IF NOT EXISTS.
+    EXPECT_EQ(db_->CreateExtendedStatistics(ctx, def, false).GetCode(),
+              StatusCode::kAlreadyExists);
+    EXPECT_SUCCESS(db_->CreateExtendedStatistics(ctx, def, true));
+    // Mixed bare columns and expressions rejected.
+    ExtendedStatDefinition mixed = def;
+    mixed.stat_name = "st_mixed";
+    mixed.col_names = {"a", "b"};
+    EXPECT_EQ(db_->CreateExtendedStatistics(ctx, mixed, false).GetCode(),
+              StatusCode::kInvalidArgument);
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  // RENAME COLUMN rewrites ref_cols and expr_sql cleanly.
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_SUCCESS(db_->RenameColumn(ctx, "es_cat", "s", "s_renamed"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  // RENAME TABLE updates table_canonical cleanly.
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_SUCCESS(db_->RenameTable(ctx, "es_cat", "es_cat2"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  ASSERT_SUCCESS(
+      db_->WriteCheckpoint(/*allow_auto_compaction=*/false).GetStatus());
+  db_.reset();
+
+  // Reopen verifies TLESDEF2 durability across restart.
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, reopened,
+                        Database::Create(prefix_));
+  db_ = std::move(reopened);
+  {
+    TransactionContext ro = db_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(std::vector<ExtendedStatDefinition>, defs,
+                          db_->ListExtendedStatisticsForTable(ro, "es_cat2"));
+    ASSERT_EQ(defs.size(), 1U);
+    EXPECT_EQ(defs[0].stat_name, "st_expr_cat");
+    EXPECT_EQ(defs[0].table_canonical, "es_cat2");
+    ASSERT_EQ(defs[0].expr_defs.size(), 1U);
+    EXPECT_EQ(defs[0].expr_defs[0].expr_sql, "LOWER(s_renamed)");
+    EXPECT_EQ(defs[0].expr_defs[0].canonical_key, "F:lower(#2)");
+    EXPECT_EQ(defs[0].expr_defs[0].ref_cols,
+              (std::vector<std::string>{"s_renamed"}));
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+
+  // DROP STATISTICS removes definition cleanly.
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        std::string, affected,
+        db_->DropExtendedStatistics(ctx, "st_expr_cat", false));
+    EXPECT_EQ(affected, "es_cat2");
+    ASSIGN_OR_ASSERT_FAIL(std::vector<ExtendedStatDefinition>, defs,
+                          db_->ListExtendedStatisticsForTable(ctx, "es_cat2"));
+    EXPECT_TRUE(defs.empty());
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+}
+
 }  // namespace tinylamb
