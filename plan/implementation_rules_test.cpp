@@ -8685,5 +8685,192 @@ TEST_F(ImplementationRulesTest,
   EXPECT_EQ(parts & (parts - 1U), 0U);
 }
 
+TEST_F(ImplementationRulesTest,
+       IndexStatsClusteringFactorAndLeafPagesCostScanAndLookupJoin) {
+  const std::string suffix = RandomString();
+  const std::string tname = "idx_cf_t_" + suffix;
+  const std::string lname = "idx_cf_l_" + suffix;
+  const Schema tsc(
+      tname, {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64),
+              Column("p", ValueType::kInt64)});
+  const Schema lsc(lname, {Column("k", ValueType::kInt64)});
+  {
+    TransactionContext tx = db_->BeginContext();
+    ASSERT_SUCCESS(db_->CreateTable(tx, tsc).GetStatus());
+    ASSERT_SUCCESS(db_->CreateTable(tx, lsc).GetStatus());
+    ASSERT_SUCCESS(db_->CreateIndex(tx, tname, IndexSchema("idx_kv", {0, 1})));
+    ASSERT_SUCCESS(db_->CreateIndex(
+        tx, tname, IndexSchema("idx_uniq_k", {0}, {}, IndexMode::kUnique)));
+    ASSERT_SUCCESS(tx.PreCommit());
+  }
+
+  TransactionContext rtx = db_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, rtx.GetTable(tname));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, ltbl, rtx.GetTable(lname));
+  ASSERT_EQ(tbl->IndexCount(), 2U);
+  const Index& non_uniq_idx = tbl->GetIndex(0);
+  const Index& uniq_idx = tbl->GetIndex(1);
+
+  auto make_stats = [&](bool has_cf, double cf, uint64_t leaf_pages) {
+    TableStatistics ts(tsc);
+    // Keep column correlations neutral (0.0) so all clustering signal comes
+    // solely from IndexStats::clustering_factor().
+    ts.Assign(10000, {ColumnStats::FromRawParts(ValueType::kInt64, 10000, 0,
+                                                1000, {}, {}, {}, {}, 0.0),
+                      ColumnStats::FromRawParts(ValueType::kInt64, 10000, 0,
+                                                10000, {}, {}, {}, {}, 0.0),
+                      ColumnStats::FromRawParts(ValueType::kInt64, 10000, 0,
+                                                10000, {}, {}, {}, {}, 0.0)});
+    IndexStats is_nu;
+    is_nu.index_name = non_uniq_idx.sc_.name_;
+    is_nu.kind = IndexStatKind::kLsm;
+    is_nu.root_pid = static_cast<uint64_t>(non_uniq_idx.Root());
+    is_nu.entry_count = 10000;
+    is_nu.live_entries = 10000;
+    is_nu.has_clustering_stats = has_cf;
+    is_nu.clustering_factor_val = has_cf ? cf : 0.0;
+    is_nu.leaf_page_count = has_cf ? leaf_pages : 0;
+
+    IndexStats is_u = is_nu;
+    is_u.index_name = uniq_idx.sc_.name_;
+    is_u.is_unique = true;
+    is_u.root_pid = static_cast<uint64_t>(uniq_idx.Root());
+    ts.SetIndexStats({is_nu, is_u});
+    return std::make_shared<TableStatistics>(std::move(ts));
+  };
+
+  auto range_scan_cost = [&](const std::shared_ptr<TableStatistics>& st,
+                             bool covering) {
+    const Expression pred = BinaryExpressionExp(
+        BinaryExpressionExp(ColumnValueExp(ColumnName(tname, "k")),
+                            BinaryOperation::kEquals,
+                            ConstantValueExp(Value(int64_t{5}))),
+        BinaryOperation::kAnd,
+        BinaryExpressionExp(ColumnValueExp(ColumnName(tname, "v")),
+                            BinaryOperation::kLessThan,
+                            ConstantValueExp(Value(int64_t{5000}))));
+    Memo memo;
+    const GroupId g = memo.Build({tname}, {{pred, {tname}}});
+    const LogicalExpression& le = memo.Get(g).expressions.front();
+    RuleContext rctx;
+    rctx.tables = {{tname, tbl}};
+    rctx.statistics = {{tname, st}};
+    rctx.effective_dop = 1;
+    PhysicalProperties req;
+    if (!covering) {
+      req.require_row_position = true;
+    } else {
+      rctx.scan_projections[tname] = {
+          NamedExpression("k", ColumnValueExp(ColumnName(tname, "k"))),
+          NamedExpression("v", ColumnValueExp(ColumnName(tname, "v")))};
+    }
+    const auto alts = FindRule("scan").Apply(memo, g, le, {}, req, rctx);
+    for (const auto& alt : alts) {
+      const PlanBase* p = alt.plan.get();
+      if (p->NodeKind() == PlanKind::kSelection) {
+        p = static_cast<const SelectionPlan*>(p)->Src().get();
+      }
+      if (!covering && p->NodeKind() == PlanKind::kIndexScan) {
+        const auto* iscan = static_cast<const IndexScanPlan*>(p);
+        if (iscan->GetIndex().sc_.name_ == non_uniq_idx.sc_.name_) {
+          return alt.local_cost;
+        }
+      }
+      if (covering && p->NodeKind() == PlanKind::kIndexOnlyScan) {
+        const auto* ios = static_cast<const IndexOnlyScanPlan*>(p);
+        if (ios->GetIndex().sc_.name_ == non_uniq_idx.sc_.name_) {
+          return alt.local_cost;
+        }
+      }
+    }
+    ADD_FAILURE() << "missing expected index scan alternative";
+    return -1.0;
+  };
+
+  const auto st_clustered_small = make_stats(true, 1.0, 8);
+  const auto st_scattered_small = make_stats(true, 0.0, 8);
+  const auto st_clustered_big = make_stats(true, 1.0, 2048);
+  const auto st_no_cf = make_stats(false, 0.0, 0);
+
+  // 1. Range IndexScan: scattered (cf=0) costs more than clustered (cf=1);
+  //    more leaf_pages costs more; covering IndexOnlyScan is unaffected by cf
+  //    but reflects leaf_pages.
+  const double scan_cf1_p8 = range_scan_cost(st_clustered_small, false);
+  const double scan_cf0_p8 = range_scan_cost(st_scattered_small, false);
+  const double scan_cf1_p2048 = range_scan_cost(st_clustered_big, false);
+  const double cov_cf1_p8 = range_scan_cost(st_clustered_small, true);
+  const double cov_cf0_p8 = range_scan_cost(st_scattered_small, true);
+  const double cov_cf1_p2048 = range_scan_cost(st_clustered_big, true);
+
+  EXPECT_GT(scan_cf0_p8, scan_cf1_p8 * 2.0);
+  EXPECT_GT(scan_cf1_p2048, scan_cf1_p8);
+  EXPECT_DOUBLE_EQ(cov_cf0_p8, cov_cf1_p8);
+  EXPECT_GT(cov_cf1_p2048, cov_cf1_p8);
+
+  // 2. LookupJoin (AddIndexJoinAlts): non-unique multi-row lookup reflects
+  //    both clustering_factor and leaf_pages, while unique 1:1 point probe
+  //    reflects leaf_pages without a clustering_factor penalty.
+  TableStatistics lst(lsc);
+  lst.Assign(200, {ColumnStats::FromRawParts(ValueType::kInt64, 200, 0, 200, {},
+                                             {}, {}, {}, 0.0)});
+  const Plan lplan = std::make_shared<FullScanPlan>(*ltbl, lst);
+
+  auto lookup_cost = [&](const std::shared_ptr<TableStatistics>& st,
+                         const std::string& want_idx_name) {
+    const Expression eq = BinaryExpressionExp(
+        ColumnValueExp(ColumnName(lname, "k")), BinaryOperation::kEquals,
+        ColumnValueExp(ColumnName(tname, "k")));
+    Memo memo;
+    const GroupId gj = memo.Build({lname, tname}, {{eq, {lname, tname}}});
+    const GroupId gl = memo.FindGroup({lname});
+    const GroupId gr = memo.FindGroup({tname});
+    const Plan rplan = std::make_shared<FullScanPlan>(*tbl, *st);
+    RuleContext rctx;
+    rctx.tables = {{tname, tbl}};
+    rctx.statistics = {{tname, st}};
+    rctx.effective_dop = 1;
+    const auto alts =
+        FindRule("index_join")
+            .Apply(
+                memo, gj,
+                LogicalExpression{.operation = LogicalOperator::kJoin,
+                                  .children = {gl, gr},
+                                  .predicate = eq},
+                {BestPlan{.plan = lplan, .estimated_rows = 200.0, .group = gl},
+                 BestPlan{
+                     .plan = rplan, .estimated_rows = 10000.0, .group = gr}},
+                PhysicalProperties{}, rctx);
+    for (const auto& alt : alts) {
+      const auto* pp = dynamic_cast<const ProductPlan*>(alt.plan.get());
+      if (pp != nullptr && pp->RightIndex() != nullptr &&
+          pp->RightIndex()->sc_.name_ == want_idx_name) {
+        return alt.local_cost;
+      }
+    }
+    ADD_FAILURE() << "missing index_join alt for " << want_idx_name;
+    return -1.0;
+  };
+
+  const double nu_cf1_p8 =
+      lookup_cost(st_clustered_small, non_uniq_idx.sc_.name_);
+  const double nu_cf0_p8 =
+      lookup_cost(st_scattered_small, non_uniq_idx.sc_.name_);
+  const double nu_cf1_p2048 =
+      lookup_cost(st_clustered_big, non_uniq_idx.sc_.name_);
+  const double nu_nocf = lookup_cost(st_no_cf, non_uniq_idx.sc_.name_);
+  const double u_cf1_p8 = lookup_cost(st_clustered_small, uniq_idx.sc_.name_);
+  const double u_cf0_p8 = lookup_cost(st_scattered_small, uniq_idx.sc_.name_);
+  const double u_cf1_p2048 = lookup_cost(st_clustered_big, uniq_idx.sc_.name_);
+  const double u_nocf = lookup_cost(st_no_cf, uniq_idx.sc_.name_);
+
+  EXPECT_GT(nu_cf0_p8, nu_cf1_p8 * 1.5);
+  EXPECT_GT(nu_cf1_p2048, nu_cf1_p8);
+  EXPECT_DOUBLE_EQ(nu_cf1_p8, nu_nocf);
+  EXPECT_DOUBLE_EQ(u_cf0_p8, u_cf1_p8);
+  EXPECT_GT(u_cf1_p2048, u_cf1_p8);
+  EXPECT_DOUBLE_EQ(u_cf1_p8, u_nocf);
+  ASSERT_SUCCESS(rtx.Abort());
+}
+
 }  // namespace
 }  // namespace tinylamb

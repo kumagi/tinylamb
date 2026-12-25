@@ -1231,6 +1231,46 @@ double IndexBloatFactor(const TS& st, const Index& idx) {
   return std::isfinite(bloat) ? std::clamp(bloat, 1.0, 4.0) : 1.0;
 }
 
+// Prefers measured per-index clustering_factor() from Stats v9 IndexStats
+// (captures composite index key order vs physical scan order), falling back to
+// single-column ClusteringStrength() when clustering stats are absent.
+double IndexClusteringPenalty(const TS& st, const Index& idx,
+                              std::optional<slot_t> fallback_slot = {}) {
+  if (const IndexStats* is = FindIndexStats(st, idx);
+      is != nullptr && is->has_clustering_factor() &&
+      std::isfinite(is->clustering_factor())) {
+    const double cf = std::clamp(is->clustering_factor(), 0.0, 1.0);
+    return 1.0 + (kIndexRangeClusteringPenalty * (1.0 - cf));
+  }
+  return fallback_slot.has_value() ? RangeClusteringPenalty(st, *fallback_slot)
+                                   : 1.0;
+}
+
+// Sequential leaf-page scan I/O for a secondary index scan touching `acc_rows`
+// out of `total_rows`. Fails closed to 0.0 when `leaf_pages()` is absent.
+double IndexLeafPageIoCost(const TS& st, const Index& idx, double acc_rows,
+                           double total_rows, double bloat) {
+  const IndexStats* is = FindIndexStats(st, idx);
+  if (is == nullptr || !is->has_clustering_factor() || is->leaf_pages() == 0) {
+    return 0.0;
+  }
+  const double frac =
+      total_rows > 0.0 ? std::clamp(acc_rows / total_rows, 0.0, 1.0) : 1.0;
+  const double io = ToD(is->leaf_pages()) * frac * 0.5 * bloat;
+  return (std::isfinite(io) && io > 0.0) ? io : 0.0;
+}
+
+// Lookup descent scale for deeper / wider-leaf indexes (1.0x up to 16 leaf
+// pages; log2(leaf_pages)/4 above). Fails closed to 1.0 when absent.
+double IndexLeafProbeScale(const TS& st, const Index& idx) {
+  const IndexStats* is = FindIndexStats(st, idx);
+  if (is == nullptr || !is->has_clustering_factor() || is->leaf_pages() == 0) {
+    return 1.0;
+  }
+  const double scale = std::log2(std::max(2.0, ToD(is->leaf_pages()))) / 4.0;
+  return std::isfinite(scale) ? std::max(1.0, scale) : 1.0;
+}
+
 double EqualityPrefixRows(const TS& st, const Index& idx, const Vals& eq_vals) {
   if (st.Rows() == 0) {
     return 0;
@@ -1901,8 +1941,10 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
       }
       const double per_row =
           covering_pts ? kCoveringIndexCostFactor : heap_fetch;
-      push(std::move(p), std::max(1.0, acc_est * per_row * bloat), emit_est,
-           covering_pts);
+      const double leaf_io =
+          IndexLeafPageIoCost(st, idx, acc_est, ToD(st.Rows()), bloat);
+      push(std::move(p), std::max(1.0, (acc_est * per_row * bloat) + leaf_io),
+           emit_est, covering_pts);
     }
   };
   std::unordered_map<slot_t, Vals> pt_sets;
@@ -1936,7 +1978,8 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
         const double base_rows =
             (!filter && card_ov.has_value()) ? *card_ov : unmeasured_rows;
         double cost = base_rows * (cov ? kCoveringIndexCostFactor
-                                       : CalibratedHeapFetchCost(ctx, sc));
+                                       : (CalibratedHeapFetchCost(ctx, sc) *
+                                          IndexClusteringPenalty(st, idx)));
         if (cov && !ks.empty()) {
           // Calibrated LSM distinct-key navigation cost (1.5N total for
           // unfiltered distinct IndexOnlyScan, down from 4.5N).
@@ -1950,7 +1993,10 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
               1.0 * ((!filter && card_ov.has_value()) ? std::min(ndv, base_rows)
                                                       : ndv);
         }
-        cost *= IndexBloatFactor(st, idx);
+        const double bloat = IndexBloatFactor(st, idx);
+        cost = (cost * bloat) +
+               IndexLeafPageIoCost(st, idx, base_rows,
+                                   std::max(1.0, unmeasured_rows), bloat);
         const double out_rows = card_ov.value_or(unmeasured_rows * fsel);
         push(fin(std::move(p), false), cost, out_rows, cov);
       }
@@ -2087,8 +2133,11 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
             const double bloat = IndexBloatFactor(st, idx);
             const double seek_cpu =
                 lead_ndv *
-                std::max(1.0, std::log2(std::max(2.0, ToD(st.Rows())))) * bloat;
-            const double fetch_io = acc * heap_fetch * bloat;
+                std::max(1.0, std::log2(std::max(2.0, ToD(st.Rows())))) *
+                IndexLeafProbeScale(st, idx) * bloat;
+            const double fetch_io =
+                (acc * heap_fetch * IndexClusteringPenalty(st, idx) * bloat) +
+                IndexLeafPageIoCost(st, idx, acc, ToD(st.Rows()), bloat);
             const double cost = std::max(1.0, seek_cpu + fetch_io);
             Alt salt = MkAlt(fin(std::move(sp), true), cost, emit_rows);
             salt.cost_breakdown = {
@@ -2107,11 +2156,19 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
         });
     bool has_rng = false;
     double rpen = 1.0;
+    const IndexStats* idx_st = FindIndexStats(st, idx);
+    const bool has_idx_cf =
+        idx_st != nullptr && idx_st->has_clustering_factor();
     for (const slot_t s : consumed) {
       if (!eq_slots.contains(s)) {
         has_rng = true;
-        rpen *= RangeClusteringPenalty(st, s);
+        if (!has_idx_cf) {
+          rpen *= RangeClusteringPenalty(st, s);
+        }
       }
+    }
+    if (has_rng && has_idx_cf) {
+      rpen = IndexClusteringPenalty(st, idx);
     }
     for (const bool asc : {true, false}) {
       if (!asc && (!wants_desc || pord.empty())) {
@@ -2175,11 +2232,14 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
       if (card_ov.has_value()) {
         eff_acc = range_covers_filter ? *card_ov : std::max(eff_acc, *card_ov);
       }
+      const double bloat = IndexBloatFactor(st, idx);
       double cost = (has_rng && (acc > 0 || card_ov.has_value()))
                         ? eff_acc * (cov ? 1.0 : rpen * heap_fetch)
                         : std::max(1.0, eff_acc) * (cov ? 1.0 : heap_fetch);
-      cost = std::max(1.0, cost * (cov ? kCoveringIndexCostFactor : 1.0) *
-                               IndexBloatFactor(st, idx));
+      cost = std::max(
+          1.0,
+          (cost * (cov ? kCoveringIndexCostFactor : 1.0) * bloat) +
+              IndexLeafPageIoCost(st, idx, eff_acc, ToD(st.Rows()), bloat));
       const double rows = card_ov.value_or(ToD(p->GetStats().Rows()));
       push(std::move(p), cost, rows, cov);
     }
@@ -7581,11 +7641,17 @@ void AddIndexJoinAlts(const Memo& memo, GroupId rgrp, const Expr& pred,
             : (has_stats ? std::max(1.0, ToD(rst->Rows()) / doms) : 16.0);
     const double heap_fetch = CalibratedHeapFetchCost(ctx, rtbl->GetSchema());
     const double bloat = IndexBloatFactor(*rst, idx);
+    const double leaf_probe_scale = IndexLeafProbeScale(*rst, idx);
+    const double multi_row_cf_pen =
+        base_per > 1.0 ? (1.0 + ((IndexClusteringPenalty(*rst, idx) - 1.0) *
+                                 std::min(1.0, (base_per - 1.0) / base_per)))
+                       : 1.0;
     constexpr double kIndexProbeCost = 1.5;
-    double probe_cpu = 12.0 + (l_rows * pfac * kIndexProbeCost * bloat);
+    double probe_cpu =
+        12.0 + (l_rows * pfac * kIndexProbeCost * bloat * leaf_probe_scale);
     const double base_crows =
         std::max(equi_est, std::max(1.0, l_rows) * base_per);
-    const double unadopted_fetch = base_crows * heap_fetch;
+    const double unadopted_fetch = base_crows * heap_fetch * multi_row_cf_pen;
     const double unadopted_cost = probe_cpu + unadopted_fetch;
     double fetch_cost = unadopted_fetch;
     double cost = unadopted_cost;
@@ -7596,7 +7662,7 @@ void AddIndexJoinAlts(const Memo& memo, GroupId rgrp, const Expr& pred,
       const double crows =
           std::max(equi_est * range_sel, std::max(1.0, l_rows) * per);
       const double adopted_fetch =
-          crows * heap_fetch * RangeClusteringPenalty(*rst, rslot);
+          crows * heap_fetch * IndexClusteringPenalty(*rst, idx, rslot);
       // Adopting a trailing lookup range narrows the scanned slice and must
       // never make the same index costlier than leaving it as a residual.
       if (probe_cpu + adopted_fetch < unadopted_cost) {
@@ -7632,11 +7698,14 @@ void AddIndexJoinAlts(const Memo& memo, GroupId rgrp, const Expr& pred,
             rg::all_of(adopted_range_left_cols, in_probe)) {
           const double fanout_ratio = inner_probe_rows / l_rows;
           const double dhj_probe_cpu =
-              12.0 + (inner_probe_rows * pfac * kIndexProbeCost * bloat) +
+              12.0 +
+              (inner_probe_rows * pfac * kIndexProbeCost * bloat *
+               leaf_probe_scale) +
               (std::max(0.0, orows) * 0.05);
           const double dhj_equi_est = equi_est * fanout_ratio;
           double dhj_fetch =
-              std::max(dhj_equi_est, inner_probe_rows * base_per) * heap_fetch;
+              std::max(dhj_equi_est, inner_probe_rows * base_per) * heap_fetch *
+              multi_row_cf_pen;
           if (adopted_count > 0) {
             const double range_sel =
                 std::pow(1.0 / 3.0, static_cast<double>(adopted_count));
@@ -7644,7 +7713,7 @@ void AddIndexJoinAlts(const Memo& memo, GroupId rgrp, const Expr& pred,
             const double crows =
                 std::max(dhj_equi_est * range_sel, inner_probe_rows * per);
             const double adopted_dhj_fetch =
-                crows * heap_fetch * RangeClusteringPenalty(*rst, rslot);
+                crows * heap_fetch * IndexClusteringPenalty(*rst, idx, rslot);
             if (adopted_dhj_fetch < dhj_fetch) {
               dhj_fetch = adopted_dhj_fetch;
             }
@@ -8555,13 +8624,14 @@ Alts LateMaterializationAlternative(const Memo& memo, GroupId rgrp,
             : 1.0;
     const double heap_fetch = CalibratedHeapFetchCost(ctx, rtbl->GetSchema());
     const double bloat = IndexBloatFactor(*rst, idx);
+    const double leaf_probe_scale = IndexLeafProbeScale(*rst, idx);
     const double reread_cost = est * payload_ratio * heap_fetch;
     // When !selective_point_probe, cands * CalibratedHeapFetchCost already
     // prices a full heap fetch for every candidate row; only the index-only
     // selective_point_probe branch needs reread_cost for surviving payloads.
     const double cpu_cost =
         (selective_point_probe ? ((lr * 0.5) + (cands * 0.5)) : (12.0 + lr)) *
-        bloat;
+        bloat * leaf_probe_scale;
     const double rand_io_cost =
         selective_point_probe ? reread_cost : (cands * heap_fetch);
     const double cost = cpu_cost + rand_io_cost;
