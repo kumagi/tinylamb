@@ -679,15 +679,59 @@ void SeparateEquiJoins(
   }
 }
 
-Plan TryBuildMvPlanForMapping(
-    const LogicalExpression& agg_expr, const QuerySpjg& q_spjg,
-    const std::vector<std::pair<ColumnName, ColumnName>>& q_eqs,
-    const std::vector<Expression>& q_res, const MatViewCandidate& cand,
-    const std::unordered_map<std::string, std::string>& mv_to_q,
-    const RuleContext& rctx, const Table& mv_tbl,
-    const TableStatistics& mv_stats) {
-  // 1. Build equivalence classes for both query and mapped MV equi-joins.
+// Matching state shared by every MV shape: the query's equi-join classes, the
+// MV output exposing each query column (closed over those classes), and the
+// compensating filter over MV outputs.
+struct MvMatchCore {
   UnionFind uf_q;
+  std::unordered_map<std::string, size_t> qcol_to_mv_col;
+  std::vector<Expression> comp_filters;
+};
+
+// The MV output (index into `group_by_cols`) exposing query column `raw`,
+// directly or through an equi-join class member, stored with the base
+// column's exact type, signedness, collation and NUMERIC parameters.
+std::optional<size_t> ResolveMvCol(
+    const MvMatchCore& core, const ColumnName& raw, const QuerySpjg& q_spjg,
+    const MatViewCandidate& cand,
+    const std::unordered_map<std::string, std::string>& mv_to_q,
+    const RuleContext& rctx) {
+  auto resolved = ResolveColRef(raw, q_spjg.tables, rctx);
+  if (!resolved.has_value()) {
+    return std::nullopt;
+  }
+  const auto it = core.qcol_to_mv_col.find(CanonicalColKey(*resolved));
+  if (it == core.qcol_to_mv_col.end()) {
+    return std::nullopt;
+  }
+  const size_t gi = it->second;
+  const ColumnName& mv_g = cand.group_by_cols[gi];
+  const ColumnName mapped_mv_g(MapAlias(mv_g.schema, mv_to_q),
+                               AsciiToLower(mv_g.name));
+  const Column* qm = LookupColumnMeta(*resolved, q_spjg.tables, rctx);
+  const Column* mm = LookupColumnMeta(mapped_mv_g, q_spjg.tables, rctx);
+  const int off =
+      cand.mv_schema.Offset(ColumnName("", cand.group_by_output_cols[gi]));
+  if (!ColumnsCompatible(qm, mm) || off < 0 ||
+      static_cast<size_t>(off) >= cand.mv_schema.ColumnCount() ||
+      !ColumnsCompatible(qm,
+                         &cand.mv_schema.GetColumn(static_cast<size_t>(off)))) {
+    return std::nullopt;
+  }
+  return gi;
+}
+
+// Steps 1-3 of Goldstein-Larson matching for one table bijection `mv_to_q`:
+// identical equi-join classes, MV residuals implied by the query, and every
+// remaining query residual rewritten over MV outputs as compensation.
+bool MatchMvCore(const QuerySpjg& q_spjg,
+                 const std::vector<std::pair<ColumnName, ColumnName>>& q_eqs,
+                 const std::vector<Expression>& q_res,
+                 const MatViewCandidate& cand,
+                 const std::unordered_map<std::string, std::string>& mv_to_q,
+                 const RuleContext& rctx, MvMatchCore* core) {
+  // 1. Build equivalence classes for both query and mapped MV equi-joins.
+  UnionFind& uf_q = core->uf_q;
   for (const auto& [a, b] : q_eqs) {
     uf_q.Unite(CanonicalColKey(a), CanonicalColKey(b));
   }
@@ -695,19 +739,19 @@ Plan TryBuildMvPlanForMapping(
   for (const auto& ep : cand.equi_join_preds) {
     if (!ep || ep->Type() != TypeTag::kBinaryExp ||
         ep->AsBinaryExpression().Op() != BinaryOperation::kEquals) {
-      return nullptr;
+      return false;
     }
     const auto& b = ep->AsBinaryExpression();
     if (!b.Left() || !b.Right() || b.Left()->Type() != TypeTag::kColumnValue ||
         b.Right()->Type() != TypeTag::kColumnValue) {
-      return nullptr;
+      return false;
     }
     const ColumnName& lc = b.Left()->AsColumnValue().GetColumnName();
     const ColumnName& rc = b.Right()->AsColumnValue().GetColumnName();
     const ColumnName ml(MapAlias(lc.schema, mv_to_q), AsciiToLower(lc.name));
     const ColumnName mr(MapAlias(rc.schema, mv_to_q), AsciiToLower(rc.name));
     if (ml == mr) {
-      return nullptr;
+      return false;
     }
     uf_mv.Unite(CanonicalColKey(ml), CanonicalColKey(mr));
   }
@@ -721,17 +765,18 @@ Plan TryBuildMvPlanForMapping(
     const std::string kr =
         MapAlias(rc.schema, mv_to_q) + "." + AsciiToLower(rc.name);
     if (kl == kr || !uf_q.Connected(kl, kr)) {
-      return nullptr;
+      return false;
     }
   }
   for (const auto& [a, b] : q_eqs) {
     if (!uf_mv.Connected(CanonicalColKey(a), CanonicalColKey(b))) {
-      return nullptr;
+      return false;
     }
   }
 
   // 2. Map MV group-by columns (and their EC members) -> MV output col name.
-  std::unordered_map<std::string, size_t> qcol_to_mv_gb_idx;
+  std::unordered_map<std::string, size_t>& qcol_to_mv_gb_idx =
+      core->qcol_to_mv_col;
   for (size_t i = 0; i < cand.group_by_cols.size(); ++i) {
     const ColumnName& g = cand.group_by_cols[i];
     const std::string mapped =
@@ -741,26 +786,6 @@ Plan TryBuildMvPlanForMapping(
       qcol_to_mv_gb_idx.emplace(m, i);
     }
   }
-  auto resolve_mv_gb_idx = [&](const ColumnName& raw) -> std::optional<size_t> {
-    auto resolved = ResolveColRef(raw, q_spjg.tables, rctx);
-    if (!resolved.has_value()) {
-      return std::nullopt;
-    }
-    const auto it = qcol_to_mv_gb_idx.find(CanonicalColKey(*resolved));
-    if (it == qcol_to_mv_gb_idx.end()) {
-      return std::nullopt;
-    }
-    const size_t gi = it->second;
-    const ColumnName& mv_g = cand.group_by_cols[gi];
-    const ColumnName mapped_mv_g(MapAlias(mv_g.schema, mv_to_q),
-                                 AsciiToLower(mv_g.name));
-    const Column* qm = LookupColumnMeta(*resolved, q_spjg.tables, rctx);
-    const Column* mm = LookupColumnMeta(mapped_mv_g, q_spjg.tables, rctx);
-    if (!ColumnsCompatible(qm, mm)) {
-      return std::nullopt;
-    }
-    return gi;
-  };
 
   // 3. Residual filter subsumption + compensating conjuncts over MV outputs.
   std::vector<std::optional<std::string>> q_res_keys;
@@ -769,7 +794,7 @@ Plan TryBuildMvPlanForMapping(
   q_ranges.reserve(q_res.size());
   for (const auto& qp : q_res) {
     if (ContainsParameterSlot(qp)) {
-      return nullptr;
+      return false;
     }
     q_res_keys.push_back(ExprNormKey(qp));
     q_ranges.push_back(ParseRangeAtom(qp, q_spjg.tables, rctx));
@@ -788,7 +813,7 @@ Plan TryBuildMvPlanForMapping(
         },
         &map_ok);
     if (!map_ok) {
-      return nullptr;
+      return false;
     }
     const std::optional<std::string> mv_key = ExprNormKey(mapped_mvp);
     bool implied = false;
@@ -806,10 +831,10 @@ Plan TryBuildMvPlanForMapping(
       implied = mv_rng.has_value() && RangeImplied(*mv_rng, q_ranges, uf_q);
     }
     if (!implied) {
-      return nullptr;
+      return false;
     }
   }
-  std::vector<Expression> comp_filters;
+  std::vector<Expression>& comp_filters = core->comp_filters;
   for (size_t qi = 0; qi < q_res.size(); ++qi) {
     if (exact_matched_q_res.contains(qi)) {
       continue;
@@ -832,13 +857,13 @@ Plan TryBuildMvPlanForMapping(
     const EffectSummary eff = SummarizeEffects(qp);
     if (eff.volatility != Volatility::kImmutable || eff.has_query ||
         eff.has_lambda || eff.has_window || eff.has_param_slot) {
-      return nullptr;
+      return false;
     }
     bool rw_ok = true;
     Expression rw = RewriteExprCols(
         qp,
         [&](const ColumnName& c) -> std::optional<Expression> {
-          auto gi = resolve_mv_gb_idx(c);
+          auto gi = ResolveMvCol(*core, c, q_spjg, cand, mv_to_q, rctx);
           if (!gi.has_value()) {
             return std::nullopt;
           }
@@ -846,10 +871,63 @@ Plan TryBuildMvPlanForMapping(
         },
         &rw_ok);
     if (!rw_ok) {
-      return nullptr;
+      return false;
     }
     comp_filters.push_back(std::move(rw));
   }
+  return true;
+}
+
+struct MvScan {
+  Plan plan;
+  double cost{0.0};
+  size_t rows{0};
+};
+
+// Full scan of the MV with the compensating filter on top.
+MvScan BuildMvScan(const std::vector<Expression>& comp_filters,
+                   const Table& mv_tbl, const TableStatistics& mv_stats) {
+  MvScan out;
+  out.rows = (mv_stats.IsMeasured() || mv_stats.Rows() > 0)
+                 ? mv_stats.Rows()
+                 : plan_detail::EstimateUnmeasuredTableRows(mv_tbl);
+  out.cost = std::max(1.0, static_cast<double>(out.rows)) *
+             cost_model::kDefaultWeights.seq_row_scan;
+  out.plan = std::make_shared<FullScanPlan>(mv_tbl, mv_stats);
+  if (!comp_filters.empty()) {
+    out.plan = std::make_shared<SelectionPlan>(out.plan, FoldAnd(comp_filters),
+                                               mv_stats);
+    out.cost += static_cast<double>(out.rows) * 0.5;
+  }
+  return out;
+}
+
+Plan FinishMvPlan(Plan plan, double est_cost) {
+  if (!std::isfinite(est_cost) || est_cost < 0.0) {
+    return nullptr;
+  }
+  PlanExplainInfo info = plan->ExplainInfo();
+  info.cumulative_cost = est_cost;
+  plan->SetExplainInfo(std::move(info));
+  return plan;
+}
+
+Plan TryBuildMvPlanForMapping(
+    const LogicalExpression& agg_expr, const QuerySpjg& q_spjg,
+    const std::vector<std::pair<ColumnName, ColumnName>>& q_eqs,
+    const std::vector<Expression>& q_res, const MatViewCandidate& cand,
+    const std::unordered_map<std::string, std::string>& mv_to_q,
+    const RuleContext& rctx, const Table& mv_tbl,
+    const TableStatistics& mv_stats) {
+  MvMatchCore core;
+  if (!MatchMvCore(q_spjg, q_eqs, q_res, cand, mv_to_q, rctx, &core)) {
+    return nullptr;
+  }
+  UnionFind& uf_q = core.uf_q;
+  const std::vector<Expression>& comp_filters = core.comp_filters;
+  auto resolve_mv_gb_idx = [&](const ColumnName& raw) {
+    return ResolveMvCol(core, raw, q_spjg, cand, mv_to_q, rctx);
+  };
 
   // 4. Verify query group keys are a subset of MV group keys.
   const auto& q_gkeys = agg_expr.grouping_sets.empty() ? agg_expr.partition_by
@@ -1045,20 +1123,11 @@ Plan TryBuildMvPlanForMapping(
   };
 
   // 6. Build executable Plan matching AggregationPlan::GenerateSchema().
-  const size_t effective_mv_rows =
-      (mv_stats.IsMeasured() || mv_stats.Rows() > 0)
-          ? mv_stats.Rows()
-          : plan_detail::EstimateUnmeasuredTableRows(mv_tbl);
+  MvScan scan = BuildMvScan(comp_filters, mv_tbl, mv_stats);
+  const size_t effective_mv_rows = scan.rows;
   const auto& cw = cost_model::kDefaultWeights;
-  double est_cost =
-      std::max(1.0, static_cast<double>(effective_mv_rows)) * cw.seq_row_scan;
-
-  Plan plan = std::make_shared<FullScanPlan>(mv_tbl, mv_stats);
-  if (!comp_filters.empty()) {
-    plan =
-        std::make_shared<SelectionPlan>(plan, FoldAnd(comp_filters), mv_stats);
-    est_cost += static_cast<double>(effective_mv_rows) * 0.5;
-  }
+  double est_cost = scan.cost;
+  Plan plan = std::move(scan.plan);
 
   std::vector<NamedExpression> proj_items;
   proj_items.reserve(q_gkeys.size() + matched_aggs.size());
@@ -1169,13 +1238,94 @@ Plan TryBuildMvPlanForMapping(
   }
   plan = std::make_shared<ProjectionPlan>(plan, std::move(proj_items));
   est_cost += static_cast<double>(effective_mv_rows) * 0.25;
-  if (!std::isfinite(est_cost) || est_cost < 0.0) {
+  return FinishMvPlan(std::move(plan), est_cost);
+}
+
+// SPJ view: every query output in `outputs` (query-side expression + output
+// name) is recomputed over the MV's exposed columns above the compensated
+// scan. The view is the bag of base-join rows, so no re-aggregation applies.
+Plan TryBuildSpjPlanForMapping(
+    const std::vector<NamedExpression>& outputs, const QuerySpjg& q_spjg,
+    const std::vector<std::pair<ColumnName, ColumnName>>& q_eqs,
+    const std::vector<Expression>& q_res, const MatViewCandidate& cand,
+    const std::unordered_map<std::string, std::string>& mv_to_q,
+    const RuleContext& rctx, const Table& mv_tbl,
+    const TableStatistics& mv_stats) {
+  MvMatchCore core;
+  if (!MatchMvCore(q_spjg, q_eqs, q_res, cand, mv_to_q, rctx, &core)) {
     return nullptr;
   }
-  PlanExplainInfo info = plan->ExplainInfo();
-  info.cumulative_cost = est_cost;
-  plan->SetExplainInfo(std::move(info));
-  return plan;
+  std::vector<NamedExpression> items;
+  items.reserve(outputs.size());
+  for (const NamedExpression& ne : outputs) {
+    bool ok = true;
+    Expression rw = RewriteExprCols(
+        ne.expression,
+        [&](const ColumnName& c) -> std::optional<Expression> {
+          auto gi = ResolveMvCol(core, c, q_spjg, cand, mv_to_q, rctx);
+          if (!gi.has_value()) {
+            return std::nullopt;
+          }
+          return ColumnValueExp(ColumnName("", cand.group_by_output_cols[*gi]));
+        },
+        &ok);
+    if (!ok) {
+      return nullptr;
+    }
+    items.emplace_back(ne.name, std::move(rw));
+  }
+  MvScan scan = BuildMvScan(core.comp_filters, mv_tbl, mv_stats);
+  Plan plan =
+      std::make_shared<ProjectionPlan>(std::move(scan.plan), std::move(items));
+  return FinishMvPlan(std::move(plan),
+                      scan.cost + (static_cast<double>(scan.rows) * 0.25));
+}
+
+bool QueryReferencesMv(const MatViewCandidate& cand, const RuleContext& rctx) {
+  const std::string mv_low = AsciiToLower(cand.mv_name);
+  for (const auto& [rel, tbl] : rctx.tables) {
+    (void)rel;
+    if (tbl != nullptr && AsciiToLower(tbl->GetSchema().Name()) == mv_low) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Enumerates table bijections MV -> query (same physical table, up to
+// kMaxBijectionTries complete mappings) and returns the first plan `build`
+// produces for one.
+template <typename Build>
+Plan FirstBijectionPlan(const MatViewCandidate& cand, const QuerySpjg& q_spjg,
+                        const Build& build) {
+  std::vector<uint8_t> used(q_spjg.tables.size(), 0);
+  std::unordered_map<std::string, std::string> mv_to_q;
+  size_t tries = 0;
+  Plan best_plan;
+  auto dfs = [&](auto&& self, size_t mi) -> bool {
+    if (tries >= kMaxBijectionTries) {
+      return false;
+    }
+    if (mi == cand.base_tables.size()) {
+      ++tries;
+      best_plan = build(mv_to_q);
+      return best_plan != nullptr;
+    }
+    const auto& [mv_alias, mv_phys] = cand.base_tables[mi];
+    for (size_t qi = 0; qi < q_spjg.tables.size(); ++qi) {
+      if (used[qi] != 0 || q_spjg.tables[qi].second != mv_phys) {
+        continue;
+      }
+      used[qi] = 1;
+      mv_to_q[AsciiToLower(mv_alias)] = AsciiToLower(q_spjg.tables[qi].first);
+      if (self(self, mi + 1)) {
+        return true;
+      }
+      used[qi] = 0;
+    }
+    return false;
+  };
+  return dfs(dfs, 0) ? best_plan : nullptr;
 }
 
 bool TryInjectForCandidate(Memo& memo, GroupId agg_group,
@@ -1194,12 +1344,8 @@ bool TryInjectForCandidate(Memo& memo, GroupId agg_group,
     return false;
   }
   // Never self-rewrite a query that directly references the MV itself.
-  const std::string mv_low = AsciiToLower(cand.mv_name);
-  for (const auto& [rel, tbl] : rctx.tables) {
-    (void)rel;
-    if (tbl != nullptr && AsciiToLower(tbl->GetSchema().Name()) == mv_low) {
-      return false;
-    }
+  if (QueryReferencesMv(cand, rctx)) {
+    return false;
   }
   QuerySpjg q_spjg;
   std::unordered_set<std::string> seen_aliases;
@@ -1225,44 +1371,103 @@ bool TryInjectForCandidate(Memo& memo, GroupId agg_group,
     return false;
   }
 
-  std::vector<uint8_t> used(q_spjg.tables.size(), 0);
-  std::unordered_map<std::string, std::string> mv_to_q;
-  size_t tries = 0;
-  Plan best_plan;
-  auto dfs = [&](auto&& self, size_t mi) -> bool {
-    if (tries >= kMaxBijectionTries) {
-      return false;
-    }
-    if (mi == cand.base_tables.size()) {
-      ++tries;
-      if (Plan built = TryBuildMvPlanForMapping(
-              agg_expr, q_spjg, q_eqs, q_res, cand, mv_to_q, rctx,
-              *mv_tbl_or.Value(), *mv_st_or.Value())) {
-        best_plan = std::move(built);
-        return true;
-      }
-      return false;
-    }
-    const auto& [mv_alias, mv_phys] = cand.base_tables[mi];
-    for (size_t qi = 0; qi < q_spjg.tables.size(); ++qi) {
-      if (used[qi] != 0 || q_spjg.tables[qi].second != mv_phys) {
-        continue;
-      }
-      used[qi] = 1;
-      mv_to_q[AsciiToLower(mv_alias)] = AsciiToLower(q_spjg.tables[qi].first);
-      if (self(self, mi + 1)) {
-        return true;
-      }
-      used[qi] = 0;
-    }
-    return false;
-  };
-  if (!dfs(dfs, 0) || !best_plan) {
+  Plan best_plan = FirstBijectionPlan(
+      cand, q_spjg,
+      [&](const std::unordered_map<std::string, std::string>& mv_to_q) {
+        return TryBuildMvPlanForMapping(agg_expr, q_spjg, q_eqs, q_res, cand,
+                                        mv_to_q, rctx, *mv_tbl_or.Value(),
+                                        *mv_st_or.Value());
+      });
+  if (!best_plan) {
     return false;
   }
   LogicalExpression dp_expr{.operation = LogicalOperator::kDerivedPlan,
                             .derived_plan = std::move(best_plan)};
   StatusOr<bool> added = memo.TryAddExpression(agg_group, std::move(dp_expr));
+  return added.HasValue() && added.Value();
+}
+
+// Output column name a projection item keeps: its alias, or the qualified
+// source column for a bare pass-through.
+std::optional<std::string> ProjectionOutputName(const NamedExpression& ne) {
+  if (!ne.name.empty()) {
+    return ne.name;
+  }
+  if (ne.expression && ne.expression->Type() == TypeTag::kColumnValue) {
+    const ColumnName& cn = ne.expression->AsColumnValue().GetColumnName();
+    return cn.schema.empty() ? cn.name : cn.schema + "." + cn.name;
+  }
+  return std::nullopt;
+}
+
+// SPJ views replace a projection over a pure SPJ subtree, recomputing its
+// target list over the view.
+bool TryInjectSpjForCandidate(Memo& memo, GroupId gid,
+                              const LogicalExpression& le,
+                              const MatViewCandidate& cand, RuleContext& rctx) {
+  if (cand.is_grouped || cand.mv_name.empty() || cand.base_tables.empty() ||
+      cand.base_tables.size() > kMaxSpjgTables || rctx.transaction == nullptr) {
+    return false;
+  }
+  const cascades::Group& grp = memo.Get(gid);
+  if ((grp.filter && !IsConstTrueExpr(grp.filter)) || grp.sample_barrier ||
+      grp.branch_local ||
+      rctx.transaction->ResolveTempTableName(cand.mv_name).has_value() ||
+      QueryReferencesMv(cand, rctx)) {
+    return false;
+  }
+  QuerySpjg q_spjg;
+  std::unordered_set<std::string> seen_aliases;
+  std::vector<NamedExpression> outputs;
+  if (le.operation == LogicalOperator::kProjection) {
+    if (le.children.size() != 1 || le.target_list.empty() ||
+        !ExtractSpjgFromGroup(memo, le.children[0], rctx, &q_spjg,
+                              &seen_aliases, 0)) {
+      return false;
+    }
+    for (const NamedExpression& ne : le.target_list) {
+      const std::optional<std::string> name = ProjectionOutputName(ne);
+      if (!name.has_value()) {
+        return false;
+      }
+      const EffectSummary eff = SummarizeEffects(ne.expression);
+      if (eff.volatility != Volatility::kImmutable || eff.has_query ||
+          eff.has_lambda || eff.has_window || eff.has_param_slot ||
+          eff.has_aggregate) {
+        return false;
+      }
+      outputs.emplace_back(*name, ne.expression);
+    }
+  } else {
+    return false;
+  }
+  if (q_spjg.tables.size() != cand.base_tables.size()) {
+    return false;
+  }
+  std::vector<std::pair<ColumnName, ColumnName>> q_eqs;
+  std::vector<Expression> q_res;
+  SeparateEquiJoins(q_spjg.residuals, q_spjg.tables, rctx, &q_eqs, &q_res);
+  auto mv_tbl_or = rctx.transaction->GetTable(cand.mv_name);
+  auto mv_st_or = rctx.transaction->GetStats(cand.mv_name);
+  if (!mv_tbl_or.HasValue() || mv_tbl_or.Value() == nullptr ||
+      !mv_st_or.HasValue() || mv_st_or.Value() == nullptr ||
+      mv_tbl_or.Value()->GetSchema().ColumnCount() !=
+          cand.mv_schema.ColumnCount()) {
+    return false;
+  }
+  Plan best_plan = FirstBijectionPlan(
+      cand, q_spjg,
+      [&](const std::unordered_map<std::string, std::string>& mv_to_q) {
+        return TryBuildSpjPlanForMapping(outputs, q_spjg, q_eqs, q_res, cand,
+                                         mv_to_q, rctx, *mv_tbl_or.Value(),
+                                         *mv_st_or.Value());
+      });
+  if (!best_plan) {
+    return false;
+  }
+  LogicalExpression dp_expr{.operation = LogicalOperator::kDerivedPlan,
+                            .derived_plan = std::move(best_plan)};
+  StatusOr<bool> added = memo.TryAddExpression(gid, std::move(dp_expr));
   return added.HasValue() && added.Value();
 }
 
@@ -1290,11 +1495,12 @@ size_t InjectMatViewAlternatives(
       for (GroupId ch : le.children) {
         stack.push_back(ch);
       }
-      if (le.operation == LogicalOperator::kAggregation) {
-        for (const MatViewCandidate& cand : candidates) {
-          if (TryInjectForCandidate(memo, gid, le, cand, rctx)) {
-            ++injected;
-          }
+      const bool spj_site = le.operation == LogicalOperator::kProjection;
+      for (const MatViewCandidate& cand : candidates) {
+        if ((le.operation == LogicalOperator::kAggregation &&
+             TryInjectForCandidate(memo, gid, le, cand, rctx)) ||
+            (spj_site && TryInjectSpjForCandidate(memo, gid, le, cand, rctx))) {
+          ++injected;
         }
       }
     }

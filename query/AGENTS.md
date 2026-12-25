@@ -148,6 +148,10 @@ in `expression/rewrite.cpp` or `plan/cascades*.cpp` per root
   <name>` (intercepted before the pinned parser like `ANALYZE`, in
   `query/sql_engine_statements.cpp`) recomputes the stored rows and updates freshness metadata.
   DROP removes rows/definition and rejects plain tables.
+  `PopulateMatViewCandidates` hands every fresh view over inner/cross joins of
+  plain tables to the optimizer as a `plan_ir::MatViewCandidate`: grouped
+  (GROUP BY / aggregate) or SPJ (`is_grouped == false`, plain column outputs
+  only exposed); matching lives in `plan/matview_match.cpp`.
   Test: `query/matview_test.cpp`.
 - CREATE TABLE FUNCTION stores an AST clone. FROM calls substitute
   statement-constant arguments (`SubstituteInSelect`); volatile arguments are

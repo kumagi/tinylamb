@@ -7704,6 +7704,10 @@ void SqlEngine::PopulateMatViewCandidates(TxnCtx& ctx,
     if (!valid) {
       continue;
     }
+    // An SPJ view (no GROUP BY, no aggregate) is a bag of base-join rows; its
+    // plain column outputs are listed in group_by_cols/group_by_output_cols.
+    const bool is_spj =
+        mv_sel.GroupBy().empty() && !HasAnySelectAggregate(mv_sel);
     std::unordered_map<string, size_t> gb_key_to_idx;
     for (const Expr& g : mv_sel.GroupBy()) {
       if (!g || g->Type() != TT::kColumnValue) {
@@ -7747,12 +7751,21 @@ void SqlEngine::PopulateMatViewCandidates(TxnCtx& ctx,
           valid = false;
           break;
         }
-        const auto git = gb_key_to_idx.find(rc->schema + "." + rc->name);
-        if (git == gb_key_to_idx.end()) {
+        const string ckey = rc->schema + "." + rc->name;
+        const auto git = gb_key_to_idx.find(ckey);
+        if (git != gb_key_to_idx.end()) {
+          cand.group_by_output_cols[git->second] = out_col;
+        } else if (is_spj) {
+          gb_key_to_idx.emplace(ckey, cand.group_by_cols.size());
+          cand.group_by_cols.push_back(*rc);
+          cand.group_by_output_cols.push_back(out_col);
+        } else {
           valid = false;
           break;
         }
-        cand.group_by_output_cols[git->second] = out_col;
+      } else if (is_spj) {
+        // A computed SPJ output is simply not exposed to matching.
+        continue;
       } else if (e->Type() == TT::kAggregateExp) {
         const auto& a = e->AsAggregateExpression();
         if (a.Distinct() || a.NeedsGroupContext() || a.HasWhereFilter() ||
@@ -7802,7 +7815,7 @@ void SqlEngine::PopulateMatViewCandidates(TxnCtx& ctx,
     if (!valid) {
       continue;
     }
-    cand.is_grouped = true;
+    cand.is_grouped = !is_spj;
     opts->matview_candidates.push_back(std::move(cand));
   }
 }

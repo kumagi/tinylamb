@@ -266,8 +266,13 @@ Wave 10, resolving V4 layering debt).
 - `matview_match.{hpp,cpp}` — Goldstein–Larson materialized-view matching
   over the imported memo (`InjectMatViewAlternatives`): a fresh MV
   (`plan_ir::MatViewCandidate`, built by `SqlEngine::PopulateMatViewCandidates`)
-  becomes a costed `kDerivedPlan` alternative, never a forced rewrite. MV
-  residual containment is exact-expression match or `SargSet` containment
+  becomes a costed `kDerivedPlan` alternative, never a forced rewrite.
+  Grouped views are injected into `kAggregation` groups (compensating filter
+  plus rollup); SPJ views (no GROUP BY / aggregate; their plain column outputs
+  are listed in `group_by_cols`) into `kProjection` groups over a pure SPJ
+  subtree, recomputing the target list over the view's columns. Every
+  query column must resolve to a view column of the identical type,
+  signedness, collation and NUMERIC parameters. MV residual containment is exact-expression match or `SargSet` containment
   (query search arguments on the MV column's equi-join class ⊆ the MV range;
   `=`/`<>`/`<`/`<=`/`>`/`>=`/`IN` over INT64/DATE/TIME/TIMESTAMP/DATETIME/
   NUMERIC/BYTES/default-collation STRING). DOUBLE (NaN/-0.0), any explicit

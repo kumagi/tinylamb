@@ -1191,4 +1191,90 @@ TEST_F(MaterializedViewTest, AvgDerivesFromSumAndCount) {
   EXPECT_TRUE(expected[3][0][0].IsNull());
 }
 
+// Non-aggregate (SPJ) materialized views answer SPJ queries whose predicate is
+// contained in the view's: the query's projection is recomputed over the
+// view's exposed columns above a compensating filter, rows match the base
+// plan exactly, and freshness rules apply as for grouped views.
+TEST_F(MaterializedViewTest, SpjViewMatchesWithCompensation) {
+  Run("CREATE TABLE mvj_dim (id INT64 PRIMARY KEY, region INT64 NOT NULL, "
+      "nm STRING);");
+  Run("CREATE TABLE mvj_fact (id INT64 PRIMARY KEY, d_id INT64 NOT NULL, "
+      "amt INT64, note STRING);");
+  std::string ins_dim = "INSERT INTO mvj_dim VALUES ";
+  for (int i = 0; i < 8; ++i) {
+    if (i > 0) ins_dim += ", ";
+    ins_dim += "(" + std::to_string(i) + ", " + std::to_string(i % 4) + ", 'n" +
+               std::to_string(i % 3) + "')";
+  }
+  Run(ins_dim + ";");
+  std::string ins_fact = "INSERT INTO mvj_fact VALUES ";
+  for (int i = 0; i < 300; ++i) {
+    if (i > 0) ins_fact += ", ";
+    ins_fact += "(" + std::to_string(i) + ", " + std::to_string(i % 9) + ", " +
+                (i % 13 == 0 ? std::string("NULL") : std::to_string(i % 17)) +
+                ", 'x')";
+  }
+  Run(ins_fact + ";");
+  Run("ANALYZE TABLE mvj_dim;");
+  Run("ANALYZE TABLE mvj_fact;");
+  struct Probe {
+    std::string mv;
+    std::string sql;
+    bool expect_mv;
+  };
+  const std::string from = "FROM mvj_fact f JOIN mvj_dim d ON f.d_id = d.id ";
+  const std::vector<Probe> probes = {
+      {"mvj_spj",
+       "SELECT f.id, f.amt, d.region " + from +
+           "WHERE d.region >= 2 ORDER BY f.id",
+       true},
+      {"mvj_spj",
+       "SELECT f.amt * 2 AS a2, d.nm " + from +
+           "WHERE d.region >= 1 AND f.amt > 5 ORDER BY a2, d.nm",
+       true},
+      {"mvj_spj",
+       "SELECT f.id, f.amt " + from + "WHERE d.region >= 0 ORDER BY f.id",
+       false},
+      {"mvj_spj",
+       "SELECT f.id, f.note " + from + "WHERE d.region >= 2 ORDER BY f.id",
+       false},
+      {"mvj_single", "SELECT id, amt FROM mvj_fact WHERE amt > 12 ORDER BY id",
+       true},
+      {"mvj_single", "SELECT id, amt FROM mvj_fact WHERE amt >= 10 ORDER BY id",
+       false},
+  };
+  std::vector<std::vector<Row>> expected;
+  expected.reserve(probes.size());
+  for (const Probe& p : probes) {
+    expected.push_back(Run(p.sql));
+  }
+
+  Run("CREATE MATERIALIZED VIEW mvj_spj AS SELECT f.id, f.d_id, f.amt, "
+      "d.id AS did, d.region, d.nm " +
+      from + "WHERE d.region >= 1;");
+  Run("CREATE MATERIALIZED VIEW mvj_single AS "
+      "SELECT id, amt FROM mvj_fact WHERE amt > 10;");
+  ASSERT_EQ(context_->PreCommit(), Status::kSuccess);
+  context_ = std::make_unique<TransactionContext>(database_->BeginContext());
+
+  for (size_t i = 0; i < probes.size(); ++i) {
+    EXPECT_EQ(UsesMv(probes[i].sql, probes[i].mv), probes[i].expect_mv)
+        << probes[i].sql << "\n"
+        << Explain(probes[i].sql);
+    EXPECT_EQ(Run(probes[i].sql), expected[i]) << probes[i].sql;
+  }
+  EXPECT_FALSE(expected[0].empty());
+  EXPECT_EQ(Explain(probes[0].sql).find("mvj_fact"), std::string::npos);
+
+  // A base write in the same transaction makes the view stale: the rewrite
+  // stops and the base plan sees the new row; REFRESH re-enables it.
+  Run("INSERT INTO mvj_fact VALUES (1000, 2, 16, 'y');");
+  EXPECT_FALSE(UsesMv(probes[0].sql, "mvj_spj"));
+  const std::vector<Row> stale = Run(probes[0].sql);
+  EXPECT_EQ(stale.size(), expected[0].size() + 1);
+  ASSERT_FALSE(Fails("REFRESH MATERIALIZED VIEW mvj_spj;")) << last_error_;
+  EXPECT_TRUE(UsesMv(probes[0].sql, "mvj_spj"));
+  EXPECT_EQ(Run(probes[0].sql), stale);
+}
+
 }  // namespace tinylamb
