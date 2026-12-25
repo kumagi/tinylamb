@@ -3933,6 +3933,44 @@ void SimplifyLogicalTreeExpressions(
       rewrite_value_expr(t.expression);
     }
   }
+  if (op == Op::kAggregation) {
+    // Value-context rules also apply to each aggregate's primary argument
+    // (e.g. `SUM(CASE WHEN p THEN 0 ELSE 1 END)` folds to a never-NULL {0, 1}
+    // unary predicate that conditional-aggregate masks recognize), matching
+    // the argument simplification of the QueryData optimizer path.
+    const auto rewrite_agg_args = [&](auto& self, Expr& e) -> void {
+      if (!e || ExpressionContainsQuery(e) || rd::TreeContainsWindowCall(e)) {
+        return;
+      }
+      std::vector<Expr> kids = ExpressionChildren(e);
+      if (kids.empty()) {
+        return;
+      }
+      bool changed = false;
+      if (e->Type() == TT::kAggregateExp) {
+        Expr& arg = kids[0];
+        if (!arg || (IsCol(arg) && ColOf(arg).name == "*")) {
+          return;
+        }
+        const Expr before = arg;
+        rewrite_value_expr(arg);
+        changed = arg.get() != before.get();
+      } else {
+        for (Expr& k : kids) {
+          const Expr before = k;
+          self(self, k);
+          changed = changed || k.get() != before.get();
+        }
+      }
+      if (changed) {
+        e = WithExpressionChildren(e, std::move(kids));
+        node->is_base_group = false;
+      }
+    };
+    for (Named& t : node->expr.target_list) {
+      rewrite_agg_args(rewrite_agg_args, t.expression);
+    }
+  }
   for (size_t i = 0; i < node->kids.size(); ++i) {
     const bool kid_nullable =
         inside_nullable ||
