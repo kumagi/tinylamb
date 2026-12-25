@@ -3237,10 +3237,20 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
       bind_vis_slot(term.resolved_ordinal - 1, collate_arg);
       continue;
     }
-    if (term.expression->Type() == TypeTag::kConstantValue) {
-      const Value& v = term.expression->AsConstantValue().GetValue();
-      if (v.type == ValueType::kInt64 && !v.IsNull()) {
-        return Status::kNotImplemented;
+    {
+      const ExpressionBase* raw_ord = term.expression.get();
+      if (raw_ord->Type() == TypeTag::kFunctionCallExp) {
+        const auto& fn = raw_ord->AsFunctionCallExpression();
+        if (IdentifierEquals(fn.FuncName(), "collate") &&
+            fn.Args().size() == 2 && fn.Args()[0] != nullptr) {
+          raw_ord = fn.Args()[0].get();
+        }
+      }
+      if (raw_ord->Type() == TypeTag::kConstantValue) {
+        const Value& v = raw_ord->AsConstantValue().GetValue();
+        if (v.type == ValueType::kInt64 && !v.IsNull()) {
+          return Status::kNotImplemented;
+        }
       }
     }
     if (term.expression->Type() == TypeTag::kColumnValue) {

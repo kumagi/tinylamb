@@ -5155,16 +5155,33 @@ void BuildLogicalScanProjections(const normalize::LogicalNode& root,
         proj.emplace_back(tc);
       }
     }
-    if (proj.empty() && sc.ColumnCount() > 0) {
-      // Pure row-count / constant scans (e.g. `SELECT COUNT(*) FROM t`):
-      // pick one indexed key column (preferring a single-column index so
-      // IndexOnlyScan + visibility map can cover it) rather than emitting a
-      // zero-column scan schema or falling back to scanning every column.
+    bool allow_zero_col_count_scan = false;
+    if (proj.empty() && tables.size() == 1 && tbl->IndexCount() == 0) {
+      const normalize::LogicalNode* cur = &root;
+      while (cur != nullptr && cur->kids.size() == 1 &&
+             (cur->expr.operation == Op::kProjection ||
+              cur->expr.operation == Op::kSelection ||
+              cur->expr.operation == Op::kSort ||
+              cur->expr.operation == Op::kTopN ||
+              cur->expr.operation == Op::kLimit)) {
+        cur = cur->kids[0].get();
+      }
+      allow_zero_col_count_scan =
+          cur != nullptr && cur->expr.operation == Op::kAggregation &&
+          cur->expr.grouping_sets.empty() && cur->expr.partition_by.empty();
+    }
+    if (proj.empty() && sc.ColumnCount() > 0 && !allow_zero_col_count_scan) {
+      // Pure row-count / constant scans: pick one indexed key column
+      // (preferring a single-column non-search index so IndexOnlyScan +
+      // visibility map can cover it) rather than emitting a zero-column scan
+      // schema (only scalar COUNT(*) over a single unindexed table uses a
+      // zero-column FullScan).
       slot_t pick = 0;
       bool found_single_idx = false;
       for (size_t ii = 0; ii < tbl->IndexCount(); ++ii) {
         const Index& idx = tbl->GetIndex(ii);
-        if (idx.sc_.key_.size() == 1 && idx.sc_.key_[0] < sc.ColumnCount()) {
+        if (!idx.sc_.IsSearch() && idx.sc_.key_.size() == 1 &&
+            idx.sc_.key_[0] < sc.ColumnCount()) {
           pick = idx.sc_.key_[0];
           found_single_idx = true;
           break;
@@ -5173,7 +5190,8 @@ void BuildLogicalScanProjections(const normalize::LogicalNode& root,
       if (!found_single_idx) {
         for (size_t ii = 0; ii < tbl->IndexCount(); ++ii) {
           const Index& idx = tbl->GetIndex(ii);
-          if (!idx.sc_.key_.empty() && idx.sc_.key_[0] < sc.ColumnCount()) {
+          if (!idx.sc_.IsSearch() && !idx.sc_.key_.empty() &&
+              idx.sc_.key_[0] < sc.ColumnCount()) {
             pick = idx.sc_.key_[0];
             break;
           }
@@ -5181,7 +5199,7 @@ void BuildLogicalScanProjections(const normalize::LogicalNode& root,
       }
       proj.emplace_back(sc.GetColumn(pick).Name());
     }
-    if (!proj.empty()) {
+    if (!proj.empty() || allow_zero_col_count_scan) {
       out->emplace(rel, std::move(proj));
     }
   }

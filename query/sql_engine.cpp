@@ -11083,8 +11083,24 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
             rg::all_of(sel.SelectList(), [&](const auto& i) {
               return IsImmutableReadExpr(i.expression);
             });
-        if (reuse == SearchReuse::kComplete && plain_single_table_read &&
-            (is_bounded_read || is_scalar_agg)) {
+        const auto safe_item = [](const auto& item) {
+          return IsImmutableReadExpr(item.expression);
+        };
+        const bool is_immutable_grouped_read =
+            has_logical_grouping && compiled->parameters.empty() &&
+            !dml_fold_applied_ && compiled->parameter_slots.empty() &&
+            !logical_plan->ContainsParameterSlots() && IsStrictFlat(sel) &&
+            sel.Sources().size() == 1 && !sel.Sources()[0].query &&
+            !sel.Sources()[0].sample && !sel.Sources()[0].unnest &&
+            !sel.Sources()[0].join_condition &&
+            IsImmutableReadExpr(sel.WhereClause()) &&
+            IsImmutableReadExpr(sel.Having()) &&
+            rg::all_of(sel.GroupBy(), IsImmutableReadExpr) &&
+            rg::all_of(sel.SelectList(), safe_item) &&
+            rg::all_of(sel.OrderBy(), safe_item);
+        if (reuse == SearchReuse::kComplete &&
+            ((plain_single_table_read && (is_bounded_read || is_scalar_agg)) ||
+             is_immutable_grouped_read)) {
           compiled->immutable_exact_read = true;
           StoreCompiledPlan(plan_cache_fingerprint_, compiled);
         }
