@@ -3468,15 +3468,87 @@ StatusOr<bool> TryProbeInt64Batch(
   const bool use_amac = can_batch && index.AllocatedBytes() > kAmacLlcBytes;
   const bool native = can_batch && !use_amac;
   const bool batched = native || use_amac;
-  // F1/L7: the compiled probe stage (16-row group prefetch beyond L2) replaces
-  // both C++ hot loops; Tier C0 `ProbeFlatAoS16Batch` / AMAC serve LLVM-OFF
-  // builds and the async tier-up window.
-  const bool want_ht_jit = !all_null_col &&
-                           key_col.encoding != TileEncoding::kConst &&
-                           (batched || use_direct);
-  const std::optional<JitHtProbeStage> ht_jit =
-      want_ht_jit ? JitHtProbeStage::Acquire() : std::nullopt;
   const bool use_swiss16 = slots.ctrl != nullptr;
+  // Probe-only mark pass for build_left existence/mark joins (kSemi, kAnti,
+  // two-valued kMark): mark matched build rows without materializing probe
+  // output rows (final rows are emitted by DrainUnmatchedBuildRows/Tile).
+  const bool build_left_mark_only =
+      jc.spec.build_left && (is_semi || jc.spec.kind == JoinKind::kAnti ||
+                             (is_mark && !jc.spec.mark_null_aware));
+  const bool fast_bitset_i64 =
+      !build_left_mark_only && !is_mark &&
+      direct.mode == PipelineJoinHashIndex::DirectMode::kBitset &&
+      (is_semi || is_anti) && !is_null_aware_anti && !encode && !check_rf &&
+      !all_null_col && !col_has_nulls && probe_sel == nullptr && flat_i64 &&
+      *ccur == kNil;
+  const bool fast_unique_i64 =
+      !build_left_mark_only && !fast_bitset_i64 && unique_keys && !is_semi &&
+      !is_anti && !is_mark && !encode && !check_rf && !all_null_col &&
+      !col_has_nulls && probe_sel == nullptr && flat_i64 && *ccur == kNil &&
+      !use_swiss16 &&
+      (direct.mode == PipelineJoinHashIndex::DirectMode::kArray ||
+       use_singleton || batched);
+  // L15 First-Hit Expand split: probe all rows in the compiled loop, emit 1:1
+  // hits inline, and route only 1:N chains (`next != kNil`) to continuation.
+  const bool fast_first_hit_i64 =
+      !build_left_mark_only && !fast_bitset_i64 && !fast_unique_i64 &&
+      !unique_keys && !is_semi && !is_anti && !is_mark && !encode &&
+      !check_rf && !all_null_col && !col_has_nulls && probe_sel == nullptr &&
+      flat_i64 && *ccur == kNil && !use_swiss16 &&
+      (direct.mode == PipelineJoinHashIndex::DirectMode::kArray || batched);
+  // F1/L15 compiled star-step path: handles selected/nullable probe batches
+  // and Semi/Anti on FlatAoS16 / DirectArray / Bitset / Singleton without
+  // dropping to the scalar C++ loop or `ProbeFlatAoS16Batch`.
+  const bool fast_star_step_i64 =
+      !build_left_mark_only && !fast_bitset_i64 && !fast_unique_i64 &&
+      !fast_first_hit_i64 &&
+      (unique_keys || ((is_semi || is_anti) &&
+                       (build_matched == nullptr || build_matched->empty()))) &&
+      !is_mark && !is_null_aware_anti && !encode && !check_rf &&
+      !all_null_col && flat_i64 && *ccur == kNil && !use_swiss16 &&
+      (direct.mode == PipelineJoinHashIndex::DirectMode::kBitset ||
+       direct.mode == PipelineJoinHashIndex::DirectMode::kArray ||
+       use_singleton || batched) &&
+      (direct.mode != PipelineJoinHashIndex::DirectMode::kBitset || is_semi ||
+       is_anti);
+  // F1/L7: acquire ONLY the single per-layout kernel needed by the selected
+  // probe path so cold processes never compile unused layouts.
+  std::optional<JitHtProbeStage::Kernel> needed_ht_kernel;
+  if (!all_null_col && key_col.encoding != TileEncoding::kConst &&
+      (batched || use_direct)) {
+    if (fast_bitset_i64) {
+      needed_ht_kernel = JitHtProbeStage::Kernel::kBitset;
+    } else if (fast_unique_i64) {
+      if (direct.mode == PipelineJoinHashIndex::DirectMode::kArray) {
+        needed_ht_kernel = JitHtProbeStage::Kernel::kDirectFirstHit;
+      } else if (use_singleton) {
+        needed_ht_kernel = JitHtProbeStage::Kernel::kSingleton;
+      } else {
+        needed_ht_kernel = JitHtProbeStage::Kernel::kFlatPairs;
+      }
+    } else if (fast_first_hit_i64) {
+      needed_ht_kernel =
+          direct.mode == PipelineJoinHashIndex::DirectMode::kArray
+              ? JitHtProbeStage::Kernel::kDirectFirstHit
+              : JitHtProbeStage::Kernel::kFlatFirstHit;
+    } else if (fast_star_step_i64) {
+      if (direct.mode == PipelineJoinHashIndex::DirectMode::kBitset) {
+        needed_ht_kernel = JitHtProbeStage::Kernel::kStarStepBitset;
+      } else if (direct.mode == PipelineJoinHashIndex::DirectMode::kArray) {
+        needed_ht_kernel = JitHtProbeStage::Kernel::kStarStepDirect;
+      } else if (use_singleton) {
+        needed_ht_kernel = JitHtProbeStage::Kernel::kStarStepSingleton;
+      } else {
+        needed_ht_kernel = JitHtProbeStage::Kernel::kStarStepFlat16;
+      }
+    } else if (batched) {
+      needed_ht_kernel = use_swiss16 ? JitHtProbeStage::Kernel::kSwiss16
+                                     : JitHtProbeStage::Kernel::kFlatHeads;
+    }
+  }
+  const std::optional<JitHtProbeStage> ht_jit =
+      needed_ht_kernel ? JitHtProbeStage::Acquire(*needed_ht_kernel)
+                       : std::nullopt;
   auto find = [&](size_t r) {
     if (batched && r >= end) {
       begin = r;
@@ -3578,12 +3650,6 @@ StatusOr<bool> TryProbeInt64Batch(
     return index.Find(HashInt64Key(k), k, {});
   };
 
-  // Probe-only mark pass for build_left existence/mark joins (kSemi, kAnti,
-  // two-valued kMark): mark matched build rows without materializing probe
-  // output rows (final rows are emitted by DrainUnmatchedBuildRows/Tile).
-  const bool build_left_mark_only =
-      jc.spec.build_left && (is_semi || jc.spec.kind == JoinKind::kAnti ||
-                             (is_mark && !jc.spec.mark_null_aware));
   if (build_left_mark_only) {
     if (build_matched == nullptr || build_matched->empty() || encode ||
         direct.mode == PipelineJoinHashIndex::DirectMode::kBitset) {
@@ -3698,39 +3764,6 @@ StatusOr<bool> TryProbeInt64Batch(
     return true;
   }
 
-  const bool fast_bitset_i64 =
-      direct.mode == PipelineJoinHashIndex::DirectMode::kBitset &&
-      (is_semi || is_anti) && !is_null_aware_anti && !encode && !check_rf &&
-      !all_null_col && !col_has_nulls && probe_sel == nullptr && flat_i64 &&
-      *ccur == kNil;
-  const bool fast_unique_i64 =
-      !fast_bitset_i64 && unique_keys && !is_semi && !is_anti && !is_mark &&
-      !encode && !check_rf && !all_null_col && !col_has_nulls &&
-      probe_sel == nullptr && flat_i64 && *ccur == kNil && !use_swiss16 &&
-      (direct.mode == PipelineJoinHashIndex::DirectMode::kArray ||
-       use_singleton || batched);
-  // L15 First-Hit Expand split: probe all rows in the compiled loop, emit 1:1
-  // hits inline, and route only 1:N chains (`next != kNil`) to continuation.
-  const bool fast_first_hit_i64 =
-      !fast_bitset_i64 && !fast_unique_i64 && !unique_keys && !is_semi &&
-      !is_anti && !is_mark && !encode && !check_rf && !all_null_col &&
-      !col_has_nulls && probe_sel == nullptr && flat_i64 && *ccur == kNil &&
-      !use_swiss16 &&
-      (direct.mode == PipelineJoinHashIndex::DirectMode::kArray || batched);
-  // F1/L15 compiled star-step path: handles selected/nullable probe batches
-  // and Semi/Anti on FlatAoS16 / DirectArray / Bitset / Singleton without
-  // dropping to the scalar C++ loop or `ProbeFlatAoS16Batch`.
-  const bool fast_star_step_i64 =
-      !fast_bitset_i64 && !fast_unique_i64 && !fast_first_hit_i64 &&
-      (unique_keys || ((is_semi || is_anti) &&
-                       (build_matched == nullptr || build_matched->empty()))) &&
-      !is_mark && !is_null_aware_anti && !encode && !check_rf &&
-      !all_null_col && flat_i64 && *ccur == kNil && !use_swiss16 &&
-      (direct.mode == PipelineJoinHashIndex::DirectMode::kBitset ||
-       direct.mode == PipelineJoinHashIndex::DirectMode::kArray ||
-       use_singleton || batched) &&
-      (direct.mode != PipelineJoinHashIndex::DirectMode::kBitset || is_semi ||
-       is_anti);
   if (fast_bitset_i64) {
     const size_t take = std::min(cap, n - start_r);
     psel->resize(take);
@@ -6651,7 +6684,9 @@ Status PipelineJoinHashIndex::BuildIntegers(
       size_t occ = 0;
       bool dup = false;
       size_t deferred = kNil;
-      const auto build_jit = JitHtProbeStage::Acquire();
+      const auto build_jit =
+          JitHtProbeStage::Acquire(JitHtProbeStage::Kernel::kInsertBuildFlat16,
+                                   /*allow_async_compile=*/n >= 4096U);
       constexpr size_t kBuildChunk = 8192;
       for (size_t off = 0; off < n; off += kBuildChunk) {
         RETURN_IF_FAIL(CheckOocCancel(ctx));
@@ -6801,7 +6836,10 @@ Status PipelineJoinHashIndex::BuildIntegers(
   // write-intent prefetch; Tier C0 `InsertBuildFlatAoS16TierC0` serves
   // LLVM-OFF and async tier-up.
   const std::optional<JitHtProbeStage> build_jit =
-      flat_keys != nullptr ? JitHtProbeStage::Acquire() : std::nullopt;
+      flat_keys != nullptr ? JitHtProbeStage::Acquire(
+                                 JitHtProbeStage::Kernel::kInsertBuildFlat16,
+                                 /*allow_async_compile=*/n >= 4096U)
+                           : std::nullopt;
   std::atomic<size_t> next_p{0};
   RETURN_IF_FAIL(phase([&](size_t) -> Status {
     for (;;) {
@@ -13072,7 +13110,21 @@ StatusOr<bool> OocAdaptiveHashProbeSource::PullStarProbeTile(
 
   constexpr size_t kStarChunk = kDefaultVectorSize;
   const size_t row_cap = std::min(max_rows, kStarChunk);
-  const std::optional<JitHtProbeStage> ht_jit = JitHtProbeStage::Acquire();
+  std::array<std::optional<JitHtProbeStage>, 4> star_jits;
+  std::array<bool, 4> star_jit_queried{};
+  auto get_star_jit = [&](StageProgram::HtLayout layout)
+      -> const std::optional<JitHtProbeStage>& {
+    static const std::optional<JitHtProbeStage> kNone;
+    const auto idx = static_cast<size_t>(layout);
+    if (idx >= star_jits.size()) return kNone;
+    if (!star_jit_queried[idx]) {
+      star_jit_queried[idx] = true;
+      if (const auto k = JitHtProbeStage::StarStepKernel(layout)) {
+        star_jits[idx] = JitHtProbeStage::Acquire(*k);
+      }
+    }
+    return star_jits[idx];
+  };
 
   std::array<uint16_t, kStarChunk> active_fact;
   std::array<uint16_t, kStarChunk> surv_pos;
@@ -13286,9 +13338,10 @@ StatusOr<bool> OocAdaptiveHashProbeSource::PullStarProbeTile(
                           count_step_small ? static_cast<uint64_t>(in_n) : 0,
                           0);
       } else {
+        const auto& step_jit = get_star_jit(step.layout);
         new_n =
-            ht_jit
-                ? ht_jit->ProbeStarStep(
+            step_jit
+                ? step_jit->ProbeStarStep(
                       step.layout, step.table_ptr, step.param0, step.param1,
                       step.entries_ptr, keys_ptr, nulls_ptr, row_map_ptr,
                       active_in_ptr, in_n, step.is_anti, out_surv, out_build)
@@ -13305,7 +13358,7 @@ StatusOr<bool> OocAdaptiveHashProbeSource::PullStarProbeTile(
           step_non_null_rej =
               tot_rej > step_null_rej ? tot_rej - step_null_rej : 0;
         }
-        record_step_stats(k, in_n, new_n, ht_jit.has_value(), step_null_rej,
+        record_step_stats(k, in_n, new_n, step_jit.has_value(), step_null_rej,
                           step_non_null_rej);
       }
       if (new_n == 0) {
@@ -13713,7 +13766,7 @@ StatusOr<bool> OocDhjLookupSource::NextTile(PipelineContext* ctx,
              direct.mode == PipelineJoinHashIndex::DirectMode::kNone &&
              !singleton.has_value() && slots.slots != nullptr &&
              slots.ctrl == nullptr)
-                ? JitHtProbeStage::Acquire()
+                ? JitHtProbeStage::Acquire(JitHtProbeStage::Kernel::kFlatHeads)
                 : std::nullopt;
         if (ht_jit) {
           std::array<size_t, kDefaultVectorSize> heads;

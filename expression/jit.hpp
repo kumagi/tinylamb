@@ -358,12 +358,53 @@ class CompiledModuleHandle;
 // continuation loop (L15 First-Hit Expand split).
 class JitHtProbeStage {
  public:
+  // Per-layout single-function kernels (lazy-compiled on demand so cold
+  // processes only compile the exact probe/build layout actually invoked).
+  enum class Kernel : uint8_t {
+    kFlatHeads = 0,
+    kFlatPairs = 1,
+    kFlatFirstHit = 2,
+    kDirectFirstHit = 3,
+    kBitset = 4,
+    kSingleton = 5,
+    kSwiss16 = 6,
+    kInsertBuildFlat16 = 7,
+    kStarStepFlat16 = 8,
+    kStarStepDirect = 9,
+    kStarStepBitset = 10,
+    kStarStepSingleton = 11,
+    kCount = 12,
+  };
+  static constexpr size_t kKernelCount = static_cast<size_t>(Kernel::kCount);
   static constexpr size_t kPrefetchMinMask = 4095;  // 64 KiB of slots
   static constexpr size_t kPrefetchRows = 16;
 
-  // Returns a pinned compiled kernel, or nullopt when LLVM is unavailable,
-  // compilation failed, or an async M12 compile is still in flight.
-  [[nodiscard]] static std::optional<JitHtProbeStage> Acquire() noexcept;
+  [[nodiscard]] static constexpr std::optional<Kernel> StarStepKernel(
+      StageProgram::HtLayout layout) noexcept {
+    switch (layout) {
+      case StageProgram::HtLayout::kFlatAoS16:
+        return Kernel::kStarStepFlat16;
+      case StageProgram::HtLayout::kDirectArray:
+        return Kernel::kStarStepDirect;
+      case StageProgram::HtLayout::kBitset:
+        return Kernel::kStarStepBitset;
+      case StageProgram::HtLayout::kSingleton:
+        return Kernel::kStarStepSingleton;
+      case StageProgram::HtLayout::kSwiss16:
+        return std::nullopt;
+    }
+    return std::nullopt;
+  }
+
+  // Non-compiling cache lookup for a single kernel layout.
+  [[nodiscard]] static std::optional<JitHtProbeStage> Lookup(
+      Kernel kernel) noexcept;
+  // Returns a pinned compiled single-function kernel for `kernel`, or nullopt
+  // when LLVM is unavailable, compilation failed, or an async M12 compile is
+  // still in flight. When `allow_async_compile` is false, compiles only in
+  // synchronous mode (otherwise returns a cache hit or nullopt).
+  [[nodiscard]] static std::optional<JitHtProbeStage> Acquire(
+      Kernel kernel, bool allow_async_compile = true) noexcept;
   // `out_heads[i]` = head entry of the slot whose key equals `keys[i]`, or
   // `SIZE_MAX` on a miss.
   void ProbeHeads(const FlatAoS16Slot* slots, size_t mask, const int64_t* keys,
@@ -415,9 +456,9 @@ class JitHtProbeStage {
                             size_t begin, size_t end, size_t limit, bool dedup,
                             size_t* out_occupied, bool* out_duplicate,
                             size_t* out_deferred_head) const noexcept;
-  // F1/L15 Star-join step (`BuildHtProbe(..., kStarStep)`): probes up to 65536
-  // active rows through an L1 `uint16_t` ROF boundary across FlatAoS16,
-  // DirectArray (unique), Bitset, and Singleton layouts with optional
+  // F1/L15 Star-join step (`BuildHtProbe(layout, kStarStep)`): probes up to
+  // 65536 active rows through an L1 `uint16_t` ROF boundary for `layout`
+  // (`FlatAoS16`, `DirectArray`, `Bitset`, or `Singleton`) with optional
   // indirection (`active_in`, `key_row_map`) and `key_nulls`.
   [[nodiscard]] size_t ProbeStarStep(
       StageProgram::HtLayout layout, const void* table_ptr, uint64_t param0,
@@ -438,30 +479,11 @@ class JitHtProbeStage {
 
  private:
   JitHtProbeStage(std::shared_ptr<const jit_detail::CompiledModuleHandle> pin,
-                  HeadsFn heads, PairsFn pairs, DescRetFn first_hit,
-                  DescRetFn direct_arr, DescRetFn bitset, DescRetFn singleton,
-                  DescVoidFn swiss16, DescVoidFn insert_build,
-                  DescRetFn star_step) noexcept
-      : pin_(std::move(pin)),
-        heads_(heads),
-        pairs_(pairs),
-        first_hit_(first_hit),
-        direct_arr_(direct_arr),
-        bitset_(bitset),
-        singleton_(singleton),
-        swiss16_(swiss16),
-        insert_build_(insert_build),
-        star_step_(star_step) {}
+                  Kernel kernel, void* fn) noexcept
+      : pin_(std::move(pin)), fn_(fn), kernel_(kernel) {}
   std::shared_ptr<const jit_detail::CompiledModuleHandle> pin_;
-  HeadsFn heads_{nullptr};
-  PairsFn pairs_{nullptr};
-  DescRetFn first_hit_{nullptr};
-  DescRetFn direct_arr_{nullptr};
-  DescRetFn bitset_{nullptr};
-  DescRetFn singleton_{nullptr};
-  DescVoidFn swiss16_{nullptr};
-  DescVoidFn insert_build_{nullptr};
-  DescRetFn star_step_{nullptr};
+  void* fn_{nullptr};
+  Kernel kernel_{Kernel::kFlatHeads};
 };
 
 // C3/C4/C6: Process-cached compiled encoded-domain codec primitives lowered

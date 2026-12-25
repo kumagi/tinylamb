@@ -14310,7 +14310,8 @@ TEST(JitTest, F1HtProbeStageMatchesTierC0AcrossTiersSizesAndWrap) {
     return keys;
   };
 
-  auto check = [&](const std::optional<JitHtProbeStage>& jit,
+  auto check = [&](const std::optional<JitHtProbeStage>& jit_heads,
+                   const std::optional<JitHtProbeStage>& jit_pairs,
                    const std::string& label) {
     for (const Table& t : tables) {
       for (const size_t n : {size_t{0}, size_t{1}, size_t{15}, size_t{16},
@@ -14336,17 +14337,17 @@ TEST(JitTest, F1HtProbeStageMatchesTierC0AcrossTiersSizesAndWrap) {
           ++naive_n;
         }
         EXPECT_EQ(want_n, naive_n);
-        if (!jit.has_value()) continue;
+        if (!jit_heads.has_value() || !jit_pairs.has_value()) continue;
 
         std::vector<size_t> got_heads(n, 0xBEEF);
-        jit->ProbeHeads(t.slots.data(), t.mask, keys.data(), n,
-                        got_heads.data());
+        jit_heads->ProbeHeads(t.slots.data(), t.mask, keys.data(), n,
+                              got_heads.data());
         EXPECT_EQ(got_heads, want_heads)
             << label << " mask=" << t.mask << " n=" << n;
         std::vector<uint32_t> got_p(n, 0xBEEF), got_b(n, 0xBEEF);
         const size_t got_n =
-            jit->ProbePairs(t.slots.data(), t.mask, padded.data(), 3, n,
-                            t.entries.data(), got_p.data(), got_b.data());
+            jit_pairs->ProbePairs(t.slots.data(), t.mask, padded.data(), 3, n,
+                                  t.entries.data(), got_p.data(), got_b.data());
         ASSERT_EQ(got_n, want_n) << label << " mask=" << t.mask << " n=" << n;
         for (size_t i = 0; i < got_n; ++i) {
           EXPECT_EQ(got_p[i], want_p[i]) << label << " i=" << i;
@@ -14356,21 +14357,28 @@ TEST(JitTest, F1HtProbeStageMatchesTierC0AcrossTiersSizesAndWrap) {
     }
   };
 
+  using K = JitHtProbeStage::Kernel;
   if (!JitInt64Kernels::Available()) {
-    EXPECT_FALSE(JitHtProbeStage::Acquire().has_value());
-    check(std::nullopt, "c0");
+    EXPECT_FALSE(JitHtProbeStage::Acquire(K::kFlatHeads).has_value());
+    EXPECT_FALSE(JitHtProbeStage::Acquire(K::kFlatPairs).has_value());
+    check(std::nullopt, std::nullopt, "c0");
     return;
   }
+  auto acquire_wait = [](K k) {
+    auto s = JitHtProbeStage::Acquire(k);
+    if (!s.has_value()) {
+      DrainBackgroundTasksForTest();
+      s = JitHtProbeStage::Acquire(k);
+    }
+    return s;
+  };
   for (const Tier tier : {Tier::kTierA, Tier::kTierB, Tier::kTierD}) {
     const jit_detail::ScopedJitCompileTierForTest scoped(tier);
-    std::optional<JitHtProbeStage> jit = JitHtProbeStage::Acquire();
-    if (!jit.has_value()) {
-      // M12: the first request may only enqueue the async compile.
-      DrainBackgroundTasksForTest();
-      jit = JitHtProbeStage::Acquire();
-    }
-    ASSERT_TRUE(jit.has_value()) << static_cast<int>(tier);
-    check(jit, "tier" + std::to_string(static_cast<int>(tier)));
+    auto jh = acquire_wait(K::kFlatHeads);
+    auto jp = acquire_wait(K::kFlatPairs);
+    ASSERT_TRUE(jh.has_value()) << static_cast<int>(tier);
+    ASSERT_TRUE(jp.has_value()) << static_cast<int>(tier);
+    check(jh, jp, "tier" + std::to_string(static_cast<int>(tier)));
   }
 }
 
@@ -14414,8 +14422,24 @@ TEST(JitTest, F1F2L15AllHtLayoutsFirstHitSwiss16AndInsertBuildParity) {
   probe_keys[0] = INT64_MIN;
   probe_keys[1] = INT64_MAX;
 
-  auto run_all = [&](const std::optional<JitHtProbeStage>& jit,
-                     const std::string& label) {
+  using K = JitHtProbeStage::Kernel;
+  auto run_all = [&](bool use_jit, const std::string& label) {
+    auto get_k = [&](K k) -> std::optional<JitHtProbeStage> {
+      if (!use_jit) return std::nullopt;
+      auto s = JitHtProbeStage::Acquire(k);
+      if (!s.has_value()) {
+        DrainBackgroundTasksForTest();
+        s = JitHtProbeStage::Acquire(k);
+      }
+      EXPECT_TRUE(s.has_value()) << label << " k=" << static_cast<int>(k);
+      return s;
+    };
+    const auto jit_build = get_k(K::kInsertBuildFlat16);
+    const auto jit_fh = get_k(K::kFlatFirstHit);
+    const auto jit_da = get_k(K::kDirectFirstHit);
+    const auto jit_bs = get_k(K::kBitset);
+    const auto jit_sg = get_k(K::kSingleton);
+    const auto jit_sw = get_k(K::kSwiss16);
     // F2 InsertBuild parity (with both limit=0 and bounded limit + dedup).
     for (const bool dedup : {false, true}) {
       for (const size_t limit : {size_t{0}, size_t{64}}) {
@@ -14431,12 +14455,12 @@ TEST(JitTest, F1F2L15AllHtLayoutsFirstHitSwiss16AndInsertBuildParity) {
         InsertBuildFlatAoS16TierC0(slots_c0.data(), kMask, ent_c0.data(),
                                    build_keys.data(), 0, build_keys.size(),
                                    limit, dedup, &occ_c0, &dup_c0, &def_c0);
-        if (jit) {
+        if (jit_build) {
           size_t occ_j = 0, def_j = SIZE_MAX;
           bool dup_j = false;
-          jit->InsertBuildFlatAoS16(slots_jit.data(), kMask, ent_jit.data(),
-                                    build_keys.data(), 0, build_keys.size(),
-                                    limit, dedup, &occ_j, &dup_j, &def_j);
+          jit_build->InsertBuildFlatAoS16(
+              slots_jit.data(), kMask, ent_jit.data(), build_keys.data(), 0,
+              build_keys.size(), limit, dedup, &occ_j, &dup_j, &def_j);
           EXPECT_EQ(occ_j, occ_c0) << label;
           EXPECT_EQ(dup_j, dup_c0) << label;
           EXPECT_EQ(def_j, def_c0) << label;
@@ -14450,7 +14474,7 @@ TEST(JitTest, F1F2L15AllHtLayoutsFirstHitSwiss16AndInsertBuildParity) {
             EXPECT_EQ(ent_jit[i].next, ent_c0[i].next) << label;
           }
         }
-        if (limit == 0 && !dedup && jit) {
+        if (limit == 0 && !dedup && jit_fh) {
           std::vector<uint32_t> wp(probe_keys.size()), wb(probe_keys.size()),
               wcp(probe_keys.size()), gp(probe_keys.size()),
               gb(probe_keys.size()), gcp(probe_keys.size());
@@ -14460,7 +14484,7 @@ TEST(JitTest, F1F2L15AllHtLayoutsFirstHitSwiss16AndInsertBuildParity) {
               slots_c0.data(), kMask, probe_keys.data(), 5,
               probe_keys.size() - 5, ent_c0.data(), wp.data(), wb.data(),
               wcp.data(), wcn.data(), &wc);
-          const size_t gn = jit->ProbeFirstHitExpand(
+          const size_t gn = jit_fh->ProbeFirstHitExpand(
               slots_c0.data(), kMask, probe_keys.data(), 5,
               probe_keys.size() - 5, ent_c0.data(), gp.data(), gb.data(),
               gcp.data(), gcn.data(), &gc);
@@ -14513,8 +14537,8 @@ TEST(JitTest, F1F2L15AllHtLayoutsFirstHitSwiss16AndInsertBuildParity) {
           da_heads.data(), kMinK, kSpanM1, da_keys.data(), 2,
           da_keys.size() - 2, ep, wp.data(), wb.data(), wcp.data(), wcn.data(),
           &wc);
-      if (jit) {
-        const size_t gn = jit->ProbeDirectArrayPairs(
+      if (jit_da) {
+        const size_t gn = jit_da->ProbeDirectArrayPairs(
             da_heads.data(), kMinK, kSpanM1, da_keys.data(), 2,
             da_keys.size() - 2, ep, gp.data(), gb.data(), gcp.data(),
             gcn.data(), &gc);
@@ -14541,10 +14565,10 @@ TEST(JitTest, F1F2L15AllHtLayoutsFirstHitSwiss16AndInsertBuildParity) {
       const size_t wn =
           ProbeBitsetTierC0(bs_words.data(), kMinK, kSpanM1, da_keys.data(), 1,
                             da_keys.size() - 1, inv, wp.data());
-      if (jit) {
+      if (jit_bs) {
         const size_t gn =
-            jit->ProbeBitset(bs_words.data(), kMinK, kSpanM1, da_keys.data(), 1,
-                             da_keys.size() - 1, inv, gp.data());
+            jit_bs->ProbeBitset(bs_words.data(), kMinK, kSpanM1, da_keys.data(),
+                                1, da_keys.size() - 1, inv, gp.data());
         ASSERT_EQ(gn, wn) << label;
         for (size_t i = 0; i < gn; ++i) EXPECT_EQ(gp[i], wp[i]);
       }
@@ -14561,9 +14585,9 @@ TEST(JitTest, F1F2L15AllHtLayoutsFirstHitSwiss16AndInsertBuildParity) {
       std::vector<uint32_t> wp(n), wb(n), gp(n), gb(n);
       const size_t wn = ProbeSingletonPairsTierC0(-42, 99, sg_keys.data(), 3, n,
                                                   wp.data(), wb.data());
-      if (jit) {
-        const size_t gn = jit->ProbeSingletonPairs(-42, 99, sg_keys.data(), 3,
-                                                   n, gp.data(), gb.data());
+      if (jit_sg) {
+        const size_t gn = jit_sg->ProbeSingletonPairs(
+            -42, 99, sg_keys.data(), 3, n, gp.data(), gb.data());
         ASSERT_EQ(gn, wn) << label << " n=" << n;
         for (size_t i = 0; i < gn; ++i) {
           EXPECT_EQ(gp[i], wp[i]);
@@ -14604,27 +14628,22 @@ TEST(JitTest, F1F2L15AllHtLayoutsFirstHitSwiss16AndInsertBuildParity) {
           gh(probe_keys.size(), 0xBEEF);
       ProbeSwiss16HeadsTierC0(ctrl.data(), sslots.data(), smask,
                               probe_keys.data(), probe_keys.size(), wh.data());
-      if (jit) {
-        jit->ProbeSwiss16Heads(ctrl.data(), sslots.data(), smask,
-                               probe_keys.data(), probe_keys.size(), gh.data());
+      if (jit_sw) {
+        jit_sw->ProbeSwiss16Heads(ctrl.data(), sslots.data(), smask,
+                                  probe_keys.data(), probe_keys.size(),
+                                  gh.data());
         EXPECT_EQ(gh, wh) << label << " cap=" << cap;
       }
     }
   };
 
   if (!JitInt64Kernels::Available()) {
-    run_all(std::nullopt, "c0");
+    run_all(false, "c0");
     return;
   }
   for (const Tier tier : {Tier::kTierA, Tier::kTierB, Tier::kTierD}) {
     const jit_detail::ScopedJitCompileTierForTest scoped(tier);
-    std::optional<JitHtProbeStage> jit = JitHtProbeStage::Acquire();
-    if (!jit.has_value()) {
-      DrainBackgroundTasksForTest();
-      jit = JitHtProbeStage::Acquire();
-    }
-    ASSERT_TRUE(jit.has_value()) << static_cast<int>(tier);
-    run_all(jit, "tier" + std::to_string(static_cast<int>(tier)));
+    run_all(true, "tier" + std::to_string(static_cast<int>(tier)));
   }
 }
 
@@ -22403,8 +22422,6 @@ TEST(JitTest,
     GTEST_SKIP() << "LLVM JIT disabled";
   }
   const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
-  const auto stage = JitHtProbeStage::Acquire();
-  ASSERT_TRUE(stage.has_value());
 
   constexpr size_t kPhys = 320;
   std::vector<int64_t> keys(kPhys);
@@ -22429,6 +22446,10 @@ TEST(JitTest,
   auto check_layout = [&](StageProgram::HtLayout layout, const void* tbl,
                           uint64_t param0, uint64_t param1,
                           const LowProbe::Entry* entries, bool with_build) {
+    const auto k = JitHtProbeStage::StarStepKernel(layout);
+    ASSERT_TRUE(k.has_value());
+    const auto stage = JitHtProbeStage::Acquire(*k);
+    ASSERT_TRUE(stage.has_value());
     for (bool use_nulls : {false, true}) {
       for (bool use_map : {false, true}) {
         for (bool use_active : {false, true}) {
@@ -22513,6 +22534,37 @@ TEST(JitTest,
   // Singleton.
   check_layout(StageProgram::HtLayout::kSingleton, nullptr,
                static_cast<uint64_t>(14), 42, nullptr, /*with_build=*/true);
+}
+
+TEST(JitTest, PerLayoutLazyHtProbeCompilesOnlyRequestedKernel) {
+  if (!JitInt64Kernels::Available()) {
+    GTEST_SKIP() << "LLVM JIT disabled";
+  }
+  using K = JitHtProbeStage::Kernel;
+  const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
+  (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
+
+  const auto direct = JitHtProbeStage::Acquire(K::kStarStepDirect);
+  ASSERT_TRUE(direct.has_value());
+  EXPECT_TRUE(JitHtProbeStage::Lookup(K::kStarStepDirect).has_value());
+  for (size_t i = 0; i < JitHtProbeStage::kKernelCount; ++i) {
+    const auto k = static_cast<K>(i);
+    if (k == K::kStarStepDirect) continue;
+    EXPECT_FALSE(JitHtProbeStage::Lookup(k).has_value()) << "k=" << i;
+  }
+
+  const int64_t keys[4] = {10, 11, 12, 13};
+  const uint32_t heads[4] = {100, UINT32_MAX, 200, UINT32_MAX};
+  uint16_t surv[4] = {};
+  uint32_t br[4] = {};
+  const size_t n = direct->ProbeStarStep(StageProgram::HtLayout::kDirectArray,
+                                         heads, 10, 3, nullptr, keys, nullptr,
+                                         nullptr, nullptr, 4, false, surv, br);
+  ASSERT_EQ(n, 2U);
+  EXPECT_EQ(surv[0], 0U);
+  EXPECT_EQ(br[0], 100U);
+  EXPECT_EQ(surv[1], 2U);
+  EXPECT_EQ(br[1], 200U);
 }
 
 TEST(JitTest, C3EncodedDomainAllSixReadKindsAndCodecStageFourWayParity) {

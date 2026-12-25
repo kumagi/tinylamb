@@ -7279,9 +7279,14 @@ TEST(PipelineP3aTest, F1CompiledHtProbeMatchesNaiveUniqueAndChainJoins) {
   const Schema sc(
       "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
   const bool llvm = JitInt64Kernels::Available();
-  if (llvm && !JitHtProbeStage::Acquire().has_value()) {
+  if (llvm) {
+    using K = JitHtProbeStage::Kernel;
+    for (const K k : {K::kFlatPairs, K::kFlatFirstHit, K::kInsertBuildFlat16}) {
+      (void)JitHtProbeStage::Acquire(k);
+    }
     DrainBackgroundTasksForTest();
-    ASSERT_TRUE(JitHtProbeStage::Acquire().has_value());
+    ASSERT_TRUE(JitHtProbeStage::Lookup(K::kFlatPairs).has_value());
+    ASSERT_TRUE(JitHtProbeStage::Lookup(K::kFlatFirstHit).has_value());
   }
   // Sparse keys (span > kMaxDirectArraySpan) keep the FlatAoS16 path.
   auto key_of = [](int64_t i) { return i * (int64_t{1} << 31) - 12345; };
@@ -7362,9 +7367,18 @@ TEST(PipelineP3aTest, F1F2L15DirectArrayBitsetSingletonAndSwiss16Joins) {
   const Schema sc(
       "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
   const bool llvm = JitInt64Kernels::Available();
-  if (llvm && !JitHtProbeStage::Acquire().has_value()) {
+  if (llvm) {
+    using K = JitHtProbeStage::Kernel;
+    for (const K k :
+         {K::kDirectFirstHit, K::kBitset, K::kSingleton, K::kSwiss16,
+          K::kStarStepDirect, K::kStarStepBitset, K::kStarStepSingleton}) {
+      (void)JitHtProbeStage::Acquire(k);
+    }
     DrainBackgroundTasksForTest();
-    ASSERT_TRUE(JitHtProbeStage::Acquire().has_value());
+    ASSERT_TRUE(JitHtProbeStage::Lookup(K::kDirectFirstHit).has_value());
+    ASSERT_TRUE(JitHtProbeStage::Lookup(K::kBitset).has_value());
+    ASSERT_TRUE(JitHtProbeStage::Lookup(K::kSingleton).has_value());
+    ASSERT_TRUE(JitHtProbeStage::Lookup(K::kSwiss16).has_value());
   }
   auto run_join = [&](JoinKind kind, const std::vector<Row>& build_rows,
                       const std::vector<Row>& probe_rows, size_t max_rows,

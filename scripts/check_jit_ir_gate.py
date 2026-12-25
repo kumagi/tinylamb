@@ -111,7 +111,8 @@ _CALL_OR_INVOKE_RE = re.compile(r"\b(?:call|invoke)\b")
 # entry points and the subset requiring L7 software prefetch (`@llvm.prefetch`).
 _HT_PROBE_FN_RE = re.compile(
     r"^(?:tinylamb_ht_probe_(?:heads|pairs|first_hit|direct|bitset|singleton|"
-    r"swiss16|star_step)|tinylamb_ht_build_flat16|tinylamb_enc_dict_probe)$"
+    r"swiss16|star_step(?:_(?:direct|bitset|singleton))?)|"
+    r"tinylamb_ht_build_flat16|tinylamb_enc_dict_probe)$"
 )
 _HT_PROBE_PREFETCH_REQ_RE = re.compile(
     r"^(?:tinylamb_ht_probe_(?:heads|pairs|first_hit|direct|swiss16|star_step)"
