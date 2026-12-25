@@ -1734,18 +1734,23 @@ TEST(CascadesTest, RequiredChildPropertiesDropJoinAndAggregationRequirements) {
       SearchEngine::RequiredChildProperties(scan, required);
 
   // Assert: joins and aggregations drop row-position/ordering requirements;
-  // Selection passes row-position and ordering through (while clearing
-  // limit_hint so LIMIT stays above the filter); scans have no children.
+  // Selection passes row-position and ordering through (with an attenuated
+  // limit_hint when non-const predicate is present, or exact when predicate is
+  // empty/true); scans have no children.
   EXPECT_EQ(join_children.size(), 2U);
   EXPECT_FALSE(join_children[0].require_row_position);
   EXPECT_TRUE(join_children[0].ordering.empty());
+  EXPECT_EQ(join_children[0].limit_hint, 20U);
+  EXPECT_EQ(join_children[1].limit_hint, std::numeric_limits<size_t>::max());
   EXPECT_EQ(cross_join_children.size(), 2U);
   EXPECT_FALSE(cross_join_children[0].require_row_position);
+  EXPECT_EQ(cross_join_children[0].limit_hint, 5U);
+  EXPECT_EQ(cross_join_children[1].limit_hint,
+            std::numeric_limits<size_t>::max());
   EXPECT_EQ(selection_children.size(), 1U);
   EXPECT_TRUE(selection_children[0].require_row_position);
   EXPECT_EQ(selection_children[0].ordering.size(), 1U);
-  EXPECT_EQ(selection_children[0].limit_hint,
-            std::numeric_limits<size_t>::max());
+  EXPECT_EQ(selection_children[0].limit_hint, 5U);
   EXPECT_EQ(aggregation_children.size(), 1U);
   EXPECT_FALSE(aggregation_children[0].require_row_position);
   EXPECT_TRUE(scan_children.empty());

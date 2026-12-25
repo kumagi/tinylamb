@@ -5963,8 +5963,12 @@ TEST(CascadesTest,
       EXPECT_EQ(kids[0].limit_hint, std::numeric_limits<size_t>::max());
     }
 
-    LogicalExpression sel{.operation = LogicalOperator::kSelection,
-                          .children = {0}};
+    LogicalExpression sel{
+        .operation = LogicalOperator::kSelection,
+        .children = {0},
+        .predicate = BinaryExpressionExp(ColumnValueExp(ColumnName("j0", "k")),
+                                         BinaryOperation::kEquals,
+                                         ConstantValueExp(Value(int64_t{1})))};
     const auto sel_kids = SearchEngine::RequiredChildProperties(sel, req);
     ASSERT_EQ(sel_kids.size(), 1U);
     EXPECT_FALSE(sel_kids[0].wait_for_write_intent);
@@ -5972,7 +5976,7 @@ TEST(CascadesTest,
     EXPECT_TRUE(sel_kids[0].require_row_position);
     EXPECT_EQ(sel_kids[0].ordering.size(), 1U);
     EXPECT_TRUE(sel_kids[0].ordering_required);
-    EXPECT_EQ(sel_kids[0].limit_hint, std::numeric_limits<size_t>::max());
+    EXPECT_EQ(sel_kids[0].limit_hint, 50U);
   }
 
   // Regression: unconstrained group_min_startup_lb_ must not prune an ordered

@@ -230,6 +230,124 @@ void ClearOrdering(PP& p) {
   p.collation.clear();
   p.ordering_required = false;
 }
+constexpr double kDefaultSelectionLimitSelectivity = 0.1;
+constexpr double kDefaultJoinLimitSelectivity = 0.25;
+constexpr double kMinLimitSelectivity = 1e-4;
+constexpr double kMaxAttenuatedLimit = 1e18;
+
+size_t AttenuateLimitHint(size_t limit_hint, double selectivity,
+                          double fallback_selectivity) noexcept {
+  if (limit_hint == kMaxSize || limit_hint == 0) {
+    return limit_hint;
+  }
+  const double raw = (std::isfinite(selectivity) && selectivity > 0.0)
+                         ? selectivity
+                         : fallback_selectivity;
+  const double sel = std::clamp(raw, kMinLimitSelectivity, 1.0);
+  const double scaled = std::ceil(static_cast<double>(limit_hint) / sel);
+  if (!std::isfinite(scaled) || scaled >= static_cast<double>(kMaxSize) ||
+      scaled >= kMaxAttenuatedLimit) {
+    return kMaxSize;
+  }
+  return std::max(limit_hint, static_cast<size_t>(scaled));
+}
+
+double QuantizeJoinLimitSelectivity(double selectivity) noexcept {
+  if (!std::isfinite(selectivity) || selectivity <= 0.0) {
+    return kDefaultJoinLimitSelectivity;
+  }
+  if (selectivity >= 1.0) {
+    return 1.0;
+  }
+  const double clamped = std::clamp(selectivity, kMinLimitSelectivity, 1.0);
+  double bucket = 1.0;
+  while (bucket * 0.5 >= clamped && bucket > kMinLimitSelectivity) {
+    bucket *= 0.5;
+  }
+  return bucket;
+}
+
+std::pair<const TableStatistics*, const Table*> ResolveStatsAndTable(
+    const RuleContext& context, const std::string& rel);
+
+double EstimateSelectionLimitSelectivity(const Memo& m, const LE& e,
+                                         const RuleContext& ctx) {
+  if (!e.predicate || !*e.predicate) {
+    return 1.0;
+  }
+  const Expr& pred = *e.predicate;
+  if (pred->Type() == TT::kConstantValue) {
+    return pred->AsConstantValue().GetValue().Truthy() ? 1.0
+                                                       : kMinLimitSelectivity;
+  }
+  if (e.children.size() != 1 || e.children[0] >= m.GroupCount()) {
+    return kDefaultSelectionLimitSelectivity;
+  }
+  const Group& cg = m.Get(e.children[0]);
+  double prod_sel = 1.0;
+  bool any_est = false;
+  for (const Expr& conj : SplitConjuncts(pred)) {
+    if (!conj) {
+      continue;
+    }
+    const auto touched = conj->TouchedColumns();
+    if (touched.empty()) {
+      if (conj->Type() == TT::kConstantValue &&
+          !conj->AsConstantValue().GetValue().Truthy()) {
+        return kMinLimitSelectivity;
+      }
+      continue;
+    }
+    std::string rel;
+    bool single_rel = true;
+    for (const Col& c : touched) {
+      const std::string& cand =
+          !c.schema.empty()
+              ? c.schema
+              : (cg.relations.size() == 1 ? cg.relations[0] : std::string{});
+      if (cand.empty()) {
+        single_rel = false;
+        break;
+      }
+      if (rel.empty()) {
+        rel = cand;
+      } else if (!IdentifierEquals(rel, cand)) {
+        single_rel = false;
+        break;
+      }
+    }
+    if (!single_rel || rel.empty()) {
+      prod_sel *= kDefaultSelectionLimitSelectivity;
+      any_est = true;
+      continue;
+    }
+    const auto [st, tbl] = ResolveStatsAndTable(ctx, rel);
+    if (st == nullptr || tbl == nullptr) {
+      prod_sel *= kDefaultSelectionLimitSelectivity;
+      any_est = true;
+      continue;
+    }
+    const Schema& phys = tbl->GetSchema();
+    std::vector<Column> qcols;
+    qcols.reserve(phys.ColumnCount());
+    for (size_t i = 0; i < phys.ColumnCount(); ++i) {
+      Column c = phys.GetColumn(i);
+      c.Name() = Col(rel, c.Name().name);
+      qcols.push_back(std::move(c));
+    }
+    const Schema rel_sc(rel, std::move(qcols));
+    const double s = st->EstimateSelectivity(rel_sc, conj);
+    if (std::isfinite(s) && s >= 0.0) {
+      prod_sel *= std::clamp(s, kMinLimitSelectivity, 1.0);
+    } else {
+      prod_sel *= kDefaultSelectionLimitSelectivity;
+    }
+    any_est = true;
+  }
+  return any_est ? std::clamp(prod_sel, kMinLimitSelectivity, 1.0)
+                 : kDefaultSelectionLimitSelectivity;
+}
+
 size_t CappedLimit(size_t off, size_t cnt, size_t outer) {
   const size_t eff = std::min(cnt, outer);
   return off > kMaxSize - eff ? kMaxSize : off + eff;
@@ -983,6 +1101,7 @@ std::vector<std::vector<PP>> CandidateChildProps(const Memo& m, GroupId grp_id,
                           });
       };
       std::vector<Col> lkeys, rkeys;
+      std::vector<Col> eq_lcols, eq_rcols;
       std::vector<std::string> kcolls;
       for (const Expr& conj : SplitConjuncts(*e.predicate)) {
         if (!conj || conj->Type() != TT::kBinaryExp) {
@@ -1011,6 +1130,10 @@ std::vector<std::vector<PP>> CandidateChildProps(const Memo& m, GroupId grp_id,
           kc = CollationName(CollationOfExpression(b.Right()));
         } else {
           continue;
+        }
+        if (b.Op() == BinaryOperation::kEquals) {
+          eq_lcols.push_back(lc);
+          eq_rcols.push_back(rc);
         }
         // Skip duplicate/EC-equivalent keys already represented on either side.
         bool dup = false;
@@ -1065,6 +1188,67 @@ std::vector<std::vector<PP>> CandidateChildProps(const Memo& m, GroupId grp_id,
                 make_soft_ord(e.children[1], rkeys, asc, nf, kcolls, base[1]);
           }
           add_cand(std::move(mj));
+        }
+      }
+      // IndexJoin probe-key ordering: actively explore ordered probe inputs on
+      // the outer (left) side matching each right-table index key prefix so
+      // IndexJoin's ordered-probe discount (`kOrderedLookupProbeFactor`) is
+      // discovered by search rather than accidental.
+      const bool ij_eligible_op =
+          !props.require_row_position && !eq_lcols.empty() &&
+          rrels.size() == 1 &&
+          (e.operation != LO::kOuterJoin || e.join_type == 0) &&
+          (e.operation != LO::kAntiJoin ||
+           e.join_type != static_cast<uint8_t>(JoinKind::kNullAwareAnti)) &&
+          (e.operation != LO::kJoin ||
+           (e.join_type != static_cast<uint8_t>(JoinKind::kMark) &&
+            e.join_type != static_cast<uint8_t>(JoinKind::kSingle)));
+      if (ij_eligible_op) {
+        const std::string& rrel = rrels[0];
+        const auto [rst, rtbl] = ResolveStatsAndTable(ctx, rrel);
+        (void)rst;
+        if (rtbl != nullptr && rtbl->IndexCount() > 0) {
+          const Schema& phys = rtbl->GetSchema();
+          std::vector<Col> rphys;
+          rphys.reserve(eq_rcols.size());
+          for (const Col& rc : eq_rcols) {
+            rphys.push_back((rc.schema == rrel && rrel != phys.Name())
+                                ? Col(phys.Name(), rc.name)
+                                : rc);
+          }
+          for (size_t ii = 0; ii < rtbl->IndexCount(); ++ii) {
+            const Index& idx = rtbl->GetIndex(ii);
+            if (idx.sc_.IsSearch()) {
+              continue;
+            }
+            const auto probe =
+                tinylamb::DeriveLookupSeek(idx, phys, rphys, eq_lcols);
+            if (!probe || probe->left_columns.empty() ||
+                !group_may_deliver_order(e.children[0],
+                                         probe->left_columns[0])) {
+              continue;
+            }
+            const size_t plen = probe->left_columns.size();
+            std::vector<std::string> probe_colls;
+            probe_colls.reserve(plen);
+            for (size_t k = 0; k < plen; ++k) {
+              const Column* rcol = rule_detail::LookupSchemaCol(
+                  phys, probe->right_columns[k].name);
+              const bool ci =
+                  idx.sc_.KeyCollation(k) == Collation::kCaseInsensitive ||
+                  (rcol != nullptr &&
+                   rcol->GetCollation() ==
+                       static_cast<uint8_t>(Collation::kCaseInsensitive));
+              probe_colls.emplace_back(CollationName(
+                  ci ? Collation::kCaseInsensitive : Collation::kNone));
+            }
+            std::vector<PP> ij = base;
+            ij[0] = make_soft_ord(e.children[0], probe->left_columns,
+                                  std::vector<bool>(plen, true),
+                                  std::vector<std::optional<bool>>(plen, true),
+                                  std::move(probe_colls), base[0]);
+            add_cand(std::move(ij));
+          }
         }
       }
     }
@@ -4241,11 +4425,34 @@ std::vector<PP> SearchEngine::RequiredChildProperties(const LE& e,
     }
     PP left_req = base_child();
     left_req.require_row_position = req.require_row_position;
+    const auto ak = static_cast<JoinKind>(e.join_type);
+    const bool left_preserving_apply =
+        op == LO::kApply && (ak == JoinKind::kLeftOuter ||
+                             ak == JoinKind::kSingle || ak == JoinKind::kMark);
+    left_req.limit_hint =
+        left_preserving_apply
+            ? req.limit_hint
+            : AttenuateLimitHint(req.limit_hint, kDefaultJoinLimitSelectivity,
+                                 kDefaultJoinLimitSelectivity);
     return {std::move(left_req), base_child()};
   }
-  if (OneOf(op, LO::kRecursiveCte, LO::kJoin, LO::kOuterJoin, LO::kCrossJoin)) {
+  if (op == LO::kRecursiveCte) {
     return e.children.size() == 1 ? unbounded()
                                   : std::vector<PP>(2, base_child());
+  }
+  if (OneOf(op, LO::kJoin, LO::kOuterJoin, LO::kCrossJoin)) {
+    if (e.children.size() == 1) {
+      return unbounded();
+    }
+    PP left_req = base_child();
+    if (op == LO::kCrossJoin || (op == LO::kOuterJoin && e.join_type == 0)) {
+      left_req.limit_hint = req.limit_hint;
+    } else if (op == LO::kJoin) {
+      left_req.limit_hint =
+          AttenuateLimitHint(req.limit_hint, kDefaultJoinLimitSelectivity,
+                             kDefaultJoinLimitSelectivity);
+    }
+    return {std::move(left_req), base_child()};
   }
   if (op == LO::kAggregation) {
     return {base_child()};
@@ -4254,7 +4461,17 @@ std::vector<PP> SearchEngine::RequiredChildProperties(const LE& e,
     return {req};
   }
   if (op == LO::kSelection) {
-    return unbounded();
+    PP c = req;
+    const bool const_true =
+        !e.predicate || !*e.predicate ||
+        ((*e.predicate)->Type() == TT::kConstantValue &&
+         (*e.predicate)->AsConstantValue().GetValue().Truthy());
+    c.limit_hint = const_true
+                       ? req.limit_hint
+                       : AttenuateLimitHint(req.limit_hint,
+                                            kDefaultSelectionLimitSelectivity,
+                                            kDefaultSelectionLimitSelectivity);
+    return {std::move(c)};
   }
   if (OneOf(op, LO::kDistinct, LO::kWindow, LO::kUnnest, LO::kSample)) {
     return {base_child()};
@@ -5852,6 +6069,28 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
             auto base = RequiredChildProperties(e, f.props);
             if (base.size() != e.children.size()) {
               continue;
+            }
+            if (f.props.limit_hint != kMaxSize && f.props.limit_hint != 0 &&
+                !base.empty()) {
+              if (e.operation == LO::kSelection && e.children.size() == 1) {
+                const double sel =
+                    EstimateSelectionLimitSelectivity(memo_, e, ctx);
+                base[0].limit_hint = AttenuateLimitHint(
+                    f.props.limit_hint, sel, kDefaultSelectionLimitSelectivity);
+              } else if (OneOf(e.operation, LO::kJoin, LO::kSemiJoin,
+                               LO::kAntiJoin) &&
+                         e.children.size() == 2 && f.gc.has_value() &&
+                         std::isfinite(f.gc->rows) && f.gc->rows > 0.0) {
+                if (const auto lgc =
+                        LookupCachedGroupCardinality(e.children[0]);
+                    lgc.has_value() && std::isfinite(lgc->rows) &&
+                    lgc->rows > 0.0) {
+                  const double sel =
+                      QuantizeJoinLimitSelectivity(f.gc->rows / lgc->rows);
+                  base[0].limit_hint = AttenuateLimitHint(
+                      f.props.limit_hint, sel, kDefaultJoinLimitSelectivity);
+                }
+              }
             }
             const auto [prom, lrels] = task_promise(e, f.props);
             bool pin_canon = !f.gc.has_value() && idx == canon_idx;
