@@ -7459,6 +7459,62 @@ double EstimateRptTransferCredit(const Memo& memo, const BP& build_bp,
   return std::min(cur_cost * 0.25, net_saving);
 }
 
+double EstimateSideUncertainty(const Memo* memo, GroupId gid, const BP& side,
+                               const RC* ctx,
+                               std::optional<double>* lp_ub_out = nullptr) {
+  if (lp_ub_out != nullptr) {
+    lp_ub_out->reset();
+  }
+  if (memo == nullptr || ctx == nullptr || side.plan == nullptr ||
+      side.plan->NodeKind() == PlanKind::kEmpty) {
+    return 0.0;
+  }
+  const GroupId eff_gid =
+      gid < memo->GroupCount()
+          ? memo->FindGroup(gid)
+          : (side.group < memo->GroupCount() ? memo->FindGroup(side.group)
+                                             : c::kInvalidGroup);
+  if (eff_gid >= memo->GroupCount()) {
+    return 0.0;
+  }
+  const auto& mg = memo->Get(eff_gid);
+  if (mg.relations.empty()) {
+    return 0.0;
+  }
+  if (mg.relations.size() == 1) {
+    if (!mg.filter) {
+      return 0.0;
+    }
+    const auto sit = ctx->statistics.find(mg.relations[0]);
+    if (sit != ctx->statistics.end() && sit->second != nullptr &&
+        !sit->second->IsMeasured()) {
+      return 0.5;
+    }
+    return 0.0;
+  }
+  if (ctx->ce_cache != nullptr) {
+    if (const auto lp_ub = EvalCachedLpBoundSubset(ctx->ce_cache, mg.rel_bits);
+        lp_ub.has_value() && std::isfinite(*lp_ub) && *lp_ub >= 0.0) {
+      if (lp_ub_out != nullptr) {
+        *lp_ub_out = *lp_ub;
+      }
+      const double est = std::max(1.0, side.estimated_rows);
+      const double ratio = *lp_ub / est;
+      if (ratio <= 4.0) {
+        return 0.0;
+      }
+      return std::clamp(0.35 * std::log2(ratio / 4.0), 0.0, 2.0);
+    }
+  }
+  const bool any_unmeasured =
+      rg::any_of(mg.relations, [&](const std::string& rel) {
+        const auto sit = ctx->statistics.find(rel);
+        return sit != ctx->statistics.end() && sit->second != nullptr &&
+               !sit->second->IsMeasured();
+      });
+  return any_unmeasured ? 0.5 : 0.0;
+}
+
 void AddIndexJoinAlts(const Memo& memo, GroupId rgrp, const Expr& pred,
                       const BP& left, const BP& right, const Plan& lchild,
                       const EquiSplit& eq, const Exprs& lpushed,
@@ -7726,6 +7782,16 @@ void AddIndexJoinAlts(const Memo& memo, GroupId rgrp, const Expr& pred,
         }
       }
     }
+    if (!ctx.cardinality_override.has_value() && l_rows > 0.0) {
+      const double u_left =
+          EstimateSideUncertainty(&memo, eff_lgrp, left, &ctx);
+      if (u_left > 0.0) {
+        const double robust_mult = 1.0 + (0.45 * u_left);
+        probe_cpu *= robust_mult;
+        fetch_cost *= robust_mult;
+        cost = probe_cpu + fetch_cost;
+      }
+    }
     Alt alt = MkAlt(std::move(lp), cost, orows, left.cost);
     alt.cost_breakdown = {
         .total = cost, .cpu = probe_cpu, .rand_io = fetch_cost};
@@ -7818,7 +7884,13 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
         wrap_cross_sel ? WrapSel(std::move(pp), pred) : Plan(std::move(pp));
     const double rows = ToD(cje.out_rows);
     const double pairs = CrossWorkRows(left) * CrossWorkRows(right);
-    const double ccost = pairs + lr + rr;
+    const double u_quad =
+        ctx.cardinality_override.has_value()
+            ? 0.0
+            : std::min(2.5,
+                       EstimateSideUncertainty(&memo, lgrp, left, &ctx) +
+                           EstimateSideUncertainty(&memo, rgrp, right, &ctx));
+    const double ccost = (pairs * (1.0 + (0.60 * u_quad))) + lr + rr;
     Alt calt = MkAlt(std::move(p), ccost, rows);
     calt.cost_breakdown = {.total = ccost, .cpu = ccost};
     return calt;
@@ -8217,6 +8289,38 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
     const bool offer_left_build = !any_ns && lr * 4.0 < rr && rr >= 256.0 &&
                                   pp->CanBuildLeftForExistence();
     const bool pp_builds_left = df_flipped ? !bl : bl;
+    if (mode == HashJoinMode::kInMemory &&
+        !ctx.cardinality_override.has_value()) {
+      const double final_br = pp_builds_left ? lr : rr;
+      const double final_pr = pp_builds_left ? rr : lr;
+      if (final_br < final_pr * 0.25) {
+        const GroupId bgrp = pp_builds_left ? lgrp : rgrp;
+        const BP& bbp = pp_builds_left ? left : right;
+        const double b_rb =
+            (pp_builds_left == bl) ? build_row_bytes : probe_row_bytes;
+        std::optional<double> b_lp_ub;
+        const double u_build =
+            EstimateSideUncertainty(&memo, bgrp, bbp, &ctx, &b_lp_ub);
+        if (u_build > 0.0) {
+          const double worst_rows = b_lp_ub.value_or(
+              std::max(1.0, final_br) * std::pow(2.0, 2.0 * u_build));
+          const double mem_lim =
+              budget.max_memory_bytes > 0.0
+                  ? budget.max_memory_bytes
+                  : ToD(c::EffectiveOperatorMemoryBudgetBytes(
+                        ctx, c::DefaultPlannerOperatorMemoryBudgetBytes(
+                                 ctx.concurrent_blocking_ops)));
+          if (std::isfinite(worst_rows) && worst_rows * b_rb > mem_lim) {
+            const double risk_bwork =
+                (pp_builds_left == bl)
+                    ? build_work
+                    : (final_br * cost_model::kDefaultWeights.hash_build_row *
+                       std::sqrt(std::max(1.0, b_rb / 128.0)));
+            cost += (risk_bwork * 0.25 * u_build) * hj_dfac;
+          }
+        }
+      }
+    }
     // Parachute TLCS FK block pruning (`table/parachute.hpp`,
     // `AttachJoinParachuteFilters`): discount child work when parent-side
     // filters skip child TLCS blocks, avoiding double-counting with DF.
@@ -9190,7 +9294,13 @@ Alts BatchNestedLoopFor(const OptExpr& cond, const BP& left, const BP& right,
   pp->PreferBatchNestedLoop();
   Plan p = wrap_bnl_sel ? WrapSel(std::move(pp), pred) : Plan(std::move(pp));
   const double pairs = CrossWorkRows(left) * CrossWorkRows(right);
-  const double bnl_cost = (pairs * 0.8) + lr + rr;
+  const double u_quad =
+      (ctx == nullptr || ctx->cardinality_override.has_value())
+          ? 0.0
+          : std::min(2.5, EstimateSideUncertainty(memo, left.group, left, ctx) +
+                              EstimateSideUncertainty(memo, right.group, right,
+                                                      ctx));
+  const double bnl_cost = (pairs * (1.0 + (0.60 * u_quad)) * 0.8) + lr + rr;
   Alt alt = MkAlt(std::move(p), bnl_cost, ToD(jce.out_rows));
   alt.cost_breakdown = {.total = bnl_cost, .cpu = bnl_cost};
   return {std::move(alt)};
@@ -11941,25 +12051,27 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
     addj_ops(
         "hash_join", {LO::kJoin, LO::kOuterJoin, LO::kSemiJoin, LO::kAntiJoin},
         [is_mark_or_single, outer_kind](const RA& a) -> Alts {
+          const GroupId lg = ResolveChildGroup(a.m, a.ch[0], a.le, 0);
           switch (a.le.operation) {
             case LO::kJoin:
               if (is_mark_or_single(a.le)) {
                 return JoinAlternatives(
                     a.m, a.le.children[1], a.le.predicate, a.ch[0], a.ch[1],
                     a.ctx, true, false, true, static_cast<JK>(a.le.join_type),
-                    true, a.le.mark_column, a.le.mark_null_aware);
+                    true, a.le.mark_column, a.le.mark_null_aware, lg);
               }
               return JoinAlternatives(a.m, a.le.children[1], a.le.predicate,
                                       a.ch[0], a.ch[1], a.ctx, true, false,
-                                      false, JK::kInner);
+                                      false, JK::kInner, false, {}, false, lg);
             case LO::kOuterJoin:
               return JoinAlternatives(a.m, a.le.children[1], a.le.predicate,
                                       a.ch[0], a.ch[1], a.ctx, true, false,
-                                      false, outer_kind(a.le), true);
+                                      false, outer_kind(a.le), true, {}, false,
+                                      lg);
             case LO::kSemiJoin:
               return JoinAlternatives(a.m, a.le.children[1], a.le.predicate,
                                       a.ch[0], a.ch[1], a.ctx, true, false,
-                                      false, JK::kSemi, true);
+                                      false, JK::kSemi, true, {}, false, lg);
             case LO::kAntiJoin: {
               const JK k =
                   a.le.join_type == static_cast<uint8_t>(JK::kNullAwareAnti)
@@ -11967,7 +12079,7 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
                       : JK::kAnti;
               return JoinAlternatives(a.m, a.le.children[1], a.le.predicate,
                                       a.ch[0], a.ch[1], a.ctx, true, false,
-                                      false, k, true);
+                                      false, k, true, {}, false, lg);
             }
             default:
               return {};

@@ -8965,5 +8965,137 @@ TEST_F(ImplementationRulesTest,
   }
 }
 
+TEST_F(ImplementationRulesTest,
+       UncertaintyAwareRobustCostingPenalizesCliffPlansWithoutRegressingExact) {
+  auto ctx = db_->BeginContext();
+  Schema sc_a(
+      "ra", {Column("id", ValueType::kInt64), Column("k", ValueType::kInt64)});
+  Schema sc_b(
+      "rb", {Column("id", ValueType::kInt64), Column("k", ValueType::kInt64)});
+  Schema sc_c(
+      "rc", {Column("id", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  ASSERT_SUCCESS(db_->CreateTable(ctx, sc_a).GetStatus());
+  ASSERT_SUCCESS(db_->CreateTable(ctx, sc_b).GetStatus());
+  ASSERT_SUCCESS(db_->CreateTable(ctx, sc_c).GetStatus());
+  ASSERT_SUCCESS(db_->CreateIndex(
+      ctx, "rc", IndexSchema("idx_rc_id", {0}, {}, IndexMode::kUnique)));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, ta, ctx.GetTable("ra"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tb, ctx.GetTable("rb"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tc, ctx.GetTable("rc"));
+
+  const auto make_stats = [](const Schema& sc, size_t rows, size_t ndv,
+                             double linf, bool measured) {
+    auto ts = std::make_shared<TableStatistics>(sc);
+    std::vector<ColumnStats> cols;
+    for (size_t i = 0; i < sc.ColumnCount(); ++i) {
+      cols.push_back(ColumnStats::FromRawParts(
+          ValueType::kInt64, rows, 0, ndv, {}, {}, {}, {}, 0.0, 0.0, linf, 8.0,
+          0, /*norms_exact_upper=*/measured, /*is_measured=*/measured));
+    }
+    ts->Assign(rows, std::move(cols), /*layout_generation=*/1,
+               /*is_measured=*/measured);
+    return ts;
+  };
+  // ra ⋈ rb has point estimate 10 rows, while LpBound on ra.k = rb.k is huge
+  // (1000 * 500 = 500,000 rows -> 50,000x gap -> max uncertainty u = 2.0).
+  auto sa = make_stats(sc_a, 1000, 2, 500.0, true);
+  auto sb = make_stats(sc_b, 1000, 2, 500.0, true);
+  auto sc = make_stats(sc_c, 5000, 5000, 1.0, true);
+
+  const Expression ab_eq = MakeEq("ra", "k", "rb", "k");
+  const Expression ac_eq = MakeEq("ra", "id", "rc", "id");
+  const Expression ac_lt =
+      BinaryExpressionExp(ColumnValueExp("ra.id"), BinaryOperation::kLessThan,
+                          ColumnValueExp("rc.id"));
+
+  Memo memo;
+  const GroupId root = memo.Build(
+      {"ra", "rb", "rc"}, {{ab_eq, {"ra", "rb"}}, {ac_eq, {"ra", "rc"}}});
+  const GroupId g_ab = memo.EnsureGroup({"ra", "rb"});
+  const GroupId g_c = memo.EnsureGroup({"rc"});
+  ASSERT_NE(g_ab, cascades::kInvalidGroup);
+  ASSERT_NE(g_c, cascades::kInvalidGroup);
+
+  RuleContext rctx;
+  rctx.transaction = &ctx;
+  rctx.tables = {{"ra", ta}, {"rb", tb}, {"rc", tc}};
+  rctx.statistics = {{"ra", sa}, {"rb", sb}, {"rc", sc}};
+  rctx.operator_memory_budget_bytes = size_t{256} << 10;
+  auto ce_cache = MakeJoinCeCache();
+  ASSERT_TRUE(PrimeJoinCeCache(*ce_cache, memo, {"ra", "rb", "rc"},
+                               {ab_eq, ac_eq}, rctx, /*want_lp=*/true));
+
+  Plan p_a = std::make_shared<FullScanPlan>(*ta, *sa);
+  Plan p_b = std::make_shared<FullScanPlan>(*tb, *sb);
+  auto p_ab = std::make_shared<ProductPlan>(
+      p_a, std::vector<ColumnName>{ColumnName("ra", "k")}, p_b,
+      std::vector<ColumnName>{ColumnName("rb", "k")}, HashJoinMode::kInMemory,
+      JoinKind::kInner, 10);
+  Plan p_c = std::make_shared<FullScanPlan>(*tc, *sc);
+
+  std::vector<BestPlan> ch{
+      BestPlan{
+          .plan = p_ab, .cost = 50.0, .estimated_rows = 10.0, .group = g_ab},
+      BestPlan{
+          .plan = p_c, .cost = 500.0, .estimated_rows = 5000.0, .group = g_c},
+  };
+  LogicalExpression le_eq{.operation = LogicalOperator::kJoin,
+                          .children = {g_ab, g_c},
+                          .predicate = ac_eq};
+  LogicalExpression le_lt{.operation = LogicalOperator::kJoin,
+                          .children = {g_ab, g_c},
+                          .predicate = ac_lt};
+
+  // Without ce_cache (tight / baseline), compute reference costs.
+  const auto ij_tight =
+      FindRule("index_join")
+          .Apply(memo, root, le_eq, ch, PhysicalProperties{}, rctx);
+  const auto hj_tight =
+      FindRule("hash_join")
+          .Apply(memo, root, le_eq, ch, PhysicalProperties{}, rctx);
+  const auto bnl_tight =
+      FindRule("nested_loop_join")
+          .Apply(memo, root, le_lt, ch, PhysicalProperties{}, rctx);
+  ASSERT_FALSE(ij_tight.empty());
+  ASSERT_FALSE(hj_tight.empty());
+  ASSERT_FALSE(bnl_tight.empty());
+
+  // With ce_cache exposing huge LpBound uncertainty on (ra ⋈ rb), all three
+  // cliff operators (IndexJoin, tiny-build HashJoin risking OOC overflow, and
+  // quadratic BatchNestedLoop) incur smooth upward risk premiums.
+  RuleContext unc_ctx = rctx;
+  unc_ctx.ce_cache = ce_cache;
+  const auto ij_unc =
+      FindRule("index_join")
+          .Apply(memo, root, le_eq, ch, PhysicalProperties{}, unc_ctx);
+  const auto hj_unc =
+      FindRule("hash_join")
+          .Apply(memo, root, le_eq, ch, PhysicalProperties{}, unc_ctx);
+  const auto bnl_unc =
+      FindRule("nested_loop_join")
+          .Apply(memo, root, le_lt, ch, PhysicalProperties{}, unc_ctx);
+  ASSERT_FALSE(ij_unc.empty());
+  ASSERT_FALSE(hj_unc.empty());
+  ASSERT_FALSE(bnl_unc.empty());
+  EXPECT_GT(ij_unc[0].local_cost, ij_tight[0].local_cost * 1.5);
+  EXPECT_GT(hj_unc[0].local_cost, hj_tight[0].local_cost);
+  EXPECT_GT(bnl_unc[0].local_cost, bnl_tight[0].local_cost * 1.5);
+
+  // Exact CE feedback (`cardinality_override`) removes uncertainty penalties.
+  RuleContext exact_ctx = unc_ctx;
+  exact_ctx.cardinality_override = 10.0;
+  const auto ij_exact =
+      FindRule("index_join")
+          .Apply(memo, root, le_eq, ch, PhysicalProperties{}, exact_ctx);
+  const auto bnl_exact =
+      FindRule("nested_loop_join")
+          .Apply(memo, root, le_lt, ch, PhysicalProperties{}, exact_ctx);
+  ASSERT_FALSE(ij_exact.empty());
+  ASSERT_FALSE(bnl_exact.empty());
+  EXPECT_DOUBLE_EQ(ij_exact[0].local_cost, ij_tight[0].local_cost);
+  EXPECT_DOUBLE_EQ(bnl_exact[0].local_cost, bnl_tight[0].local_cost);
+  ASSERT_SUCCESS(ctx.Abort());
+}
+
 }  // namespace
 }  // namespace tinylamb
