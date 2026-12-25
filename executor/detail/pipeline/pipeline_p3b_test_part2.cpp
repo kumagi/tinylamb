@@ -17109,6 +17109,17 @@ TEST(PipelineP3bTest, UniqueReduceOpStreamsRollupFinalAndPreservesSemantics) {
       run_sql(ro,
               "SELECT a, SUM(x), COUNT(*) FROM ur_empty GROUP BY "
               "ROLLUP(a);"));
+  ASSIGN_OR_ASSERT_FAIL(
+      std::vector<Row>, hav_explain_rows,
+      run_sql(ro,
+              "EXPLAIN ANALYZE SELECT a, b, SUM(x), AVG(x), AVG(y), "
+              "SUM(z), COUNT(*) FROM ur_t GROUP BY ROLLUP(a, b) "
+              "HAVING GROUPING(b) = 0 OR GROUPING(b) = 1 "
+              "ORDER BY a NULLS LAST, b NULLS LAST;"));
+  std::string hav_explain;
+  for (const Row& r : hav_explain_rows) {
+    hav_explain += std::string(r[0].AsStringView()) + "\n";
+  }
   ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, red_explain_rows,
                         run_sql(ro,
                                 "EXPLAIN SELECT a, SUM(s) FROM "
@@ -17122,9 +17133,14 @@ TEST(PipelineP3bTest, UniqueReduceOpStreamsRollupFinalAndPreservesSemantics) {
       run_sql(ro, "SELECT a, SUM(x) FROM ur_ovf GROUP BY ROLLUP(a);");
 
   EXPECT_NE(explain.find("legacy_source_ms=0"), std::string::npos) << explain;
-  EXPECT_NE(explain.find("strategy=unique_reduce"), std::string::npos)
+  // Plain ROLLUP eliminates redundant base-level FINAL re-aggregation; the
+  // HAVING GROUPING(...) variant defers finalization and streams via
+  // UniqueReduceOp.
+  EXPECT_EQ(explain.find("strategy=unique_reduce"), std::string::npos)
       << explain;
   EXPECT_NE(explain.find("FINAL"), std::string::npos) << explain;
+  EXPECT_NE(hav_explain.find("strategy=unique_reduce"), std::string::npos)
+      << hav_explain;
   EXPECT_NE(red_explain.find("strategy=unique_reduce"), std::string::npos)
       << red_explain;
   ASSERT_EQ(got.size(), 6U) << "explain:\n" << explain;

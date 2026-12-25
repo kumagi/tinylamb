@@ -18,6 +18,7 @@
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/function_call_expression.hpp"
+#include "expression/function_registry.hpp"
 #include "expression/named_expression.hpp"
 #include "expression/rewrite.hpp"
 #include "expression/unary_expression.hpp"
@@ -1627,8 +1628,14 @@ bool TryBuildGroupingSetLattice(
     if (e->Type() == TypeTag::kQueryExp) {
       return true;
     }
-    if (!IsGroupingCall(e) && ContainsVolatileCall(e)) {
-      return true;
+    if (e->Type() == TypeTag::kFunctionCallExp) {
+      if (!IsGroupingCall(e) &&
+          GetFunctionVolatility(e->AsFunctionCallExpression().FuncName()) ==
+              Volatility::kVolatile) {
+        return true;
+      }
+    } else if (e->Type() == TypeTag::kLambdaExp) {
+      return ContainsVolatileCall(e);
     }
     return std::ranges::any_of(ExpressionChildren(e),
                                [&](const auto& c) { return self(self, c); });
@@ -1708,6 +1715,7 @@ bool TryBuildGroupingSetLattice(
   struct AggEntry {
     Expression expr;
     string col_name;
+    string fin_col_name;
     string elem_type;
     bool is_partial{false};
   };
@@ -1760,10 +1768,12 @@ bool TryBuildGroupingSetLattice(
         const size_t id = aggs.size();
         agg_to_idx.emplace(txt, id);
         has_partial_agg = has_partial_agg || is_sum_avg;
-        aggs.push_back(AggEntry{.expr = e,
-                                .col_name = "__gagg_" + std::to_string(id),
-                                .elem_type = std::move(elem_type),
-                                .is_partial = is_sum_avg});
+        aggs.push_back(
+            AggEntry{.expr = e,
+                     .col_name = "__gagg_" + std::to_string(id),
+                     .fin_col_name = "__gagg_fin_" + std::to_string(id),
+                     .elem_type = std::move(elem_type),
+                     .is_partial = is_sum_avg});
       }
       return true;
     }
@@ -1890,6 +1900,48 @@ bool TryBuildGroupingSetLattice(
   const NamedVec orig_select = stmt.SelectList();
   const Expression orig_having = stmt.Having();
 
+  // Materialize finalized SUM/AVG values alongside their partial-state blobs in
+  // each materialized lattice CTE so branches reading their own materialized
+  // level can scan directly without a redundant FINAL re-aggregation. Skip
+  // eager finalization when HAVING could prune groups before finalization
+  // (e.g. GROUPING(...) pruning a branch or a key/constant filter), so an
+  // overflowing partial state on a pruned group never throws spuriously.
+  auto having_uses_grouping_or_key = [&](auto&& self,
+                                         const Expression& e) -> bool {
+    if (!e) {
+      return false;
+    }
+    if (IsGroupingCall(e)) {
+      return true;
+    }
+    if (e->Type() == TypeTag::kAggregateExp) {
+      return false;
+    }
+    if (key_to_idx.contains(e->ToString())) {
+      return true;
+    }
+    return std::ranges::any_of(ExpressionChildren(e),
+                               [&](const auto& c) { return self(self, c); });
+  };
+  auto every_and_conjunct_has_agg = [&](auto&& self,
+                                        const Expression& e) -> bool {
+    if (!e) {
+      return true;
+    }
+    if (e->Type() == TypeTag::kBinaryExp &&
+        e->AsBinaryExpression().Op() == BinaryOperation::kAnd) {
+      const auto& bin = e->AsBinaryExpression();
+      return self(self, bin.Left()) && self(self, bin.Right());
+    }
+    return ContainsAggregate(e);
+  };
+  const bool finalize_in_cte =
+      has_partial_agg &&
+      (!orig_having ||
+       (!having_uses_grouping_or_key(having_uses_grouping_or_key,
+                                     orig_having) &&
+        every_and_conjunct_has_agg(every_and_conjunct_has_agg, orig_having)));
+
   // Materialize finest level first, then intermediate lattice levels.
   for (size_t d = 0; d < distinct_masks.size(); ++d) {
     if (!materialize[d]) {
@@ -1924,6 +1976,14 @@ bool TryBuildGroupingSetLattice(
                                        ae.elem_type, /*for_final=*/false);
       }
       cte_sel.emplace_back(ae.col_name, std::move(cte_agg));
+      if (finalize_in_cte && ae.is_partial) {
+        Expression cte_fin =
+            d == 0
+                ? ae.expr
+                : MakeLatticeReaggExpr(orig, ae.col_name, /*empty_set=*/false,
+                                       ae.elem_type, /*for_final=*/true);
+        cte_sel.emplace_back(ae.fin_col_name, std::move(cte_fin));
+      }
     }
     if (d == 0) {
       cte->SetSources(base_sources);
@@ -1969,7 +2029,9 @@ bool TryBuildGroupingSetLattice(
     if (const auto ait = agg_to_idx.find(txt); ait != agg_to_idx.end()) {
       const AggEntry& ae = aggs[ait->second];
       return direct_scan
-                 ? ColumnValueExp(ColumnName("", ae.col_name))
+                 ? ColumnValueExp(ColumnName(
+                       "", (ae.is_partial && finalize_in_cte) ? ae.fin_col_name
+                                                              : ae.col_name))
                  : MakeLatticeReaggExpr(ae.expr->AsAggregateExpression(),
                                         ae.col_name, mask == 0, ae.elem_type,
                                         /*for_final=*/true);
@@ -1994,10 +2056,12 @@ bool TryBuildGroupingSetLattice(
 
   auto populate_branch = [&](SelectStatement& br, uint64_t mask, size_t d_idx) {
     const bool from_self = materialize[d_idx];
-    // Materialized lattice CTEs store SUM/AVG as kBytes partial-state blobs,
-    // so even a branch reading its own level must run a kFinal aggregation
-    // (with identity re-aggregation for any sibling non-partial aggregates).
-    const bool direct_scan = from_self && !has_partial_agg;
+    // When `finalize_in_cte` holds, every materialized lattice CTE emits both
+    // the partial-state blob (`__gagg_<i>`) for coarser rollups and the
+    // finalized value (`__gagg_fin_<i>`) for its own output branch, eliminating
+    // redundant FINAL re-aggregation over the already-grouped CTE.
+    const bool direct_scan =
+        from_self && mask != 0 && (!has_partial_agg || finalize_in_cte);
     const string& src_name =
         from_self ? cte_names[d_idx] : cte_names[parent[d_idx]];
     SelectSource src;
@@ -2005,7 +2069,6 @@ bool TryBuildGroupingSetLattice(
     src.alias = src_name;
     src.join_type = JoinType::kCross;
     br.SetSources({std::move(src)});
-    br.SetWhereClause(nullptr);
     NamedVec br_sel;
     br_sel.reserve(orig_select.size());
     for (const NamedExpression& item : orig_select) {
@@ -2020,25 +2083,33 @@ bool TryBuildGroupingSetLattice(
                               direct_scan));
     }
     br.SetSelectList(std::move(br_sel));
-    br.SetHaving(orig_having
-                     ? rewrite_branch_expr(rewrite_branch_expr, orig_having,
-                                           mask, direct_scan)
-                     : Expression{});
+    Expression rewritten_having =
+        orig_having ? rewrite_branch_expr(rewrite_branch_expr, orig_having,
+                                          mask, direct_scan)
+                    : Expression{};
     if (direct_scan) {
+      // A direct-scan branch has no GROUP BY; keep any rewritten HAVING in
+      // WHERE so logical lowering does not treat it as an ungrouped aggregate.
+      br.SetWhereClause(std::move(rewritten_having));
+      br.SetHaving(nullptr);
       br.SetGroupBy({});
       br.SetGroupAll(false);
-    } else if (mask == 0) {
-      br.SetGroupBy({ConstantValueExp(Value(int64_t{0}))});
-      br.SetGroupAll(true);
     } else {
-      ExprVec gb;
-      for (size_t k = 0; k < keys.size(); ++k) {
-        if ((mask & (uint64_t{1} << k)) != 0) {
-          gb.push_back(ColumnValueExp(ColumnName("", key_col_name(k))));
+      br.SetWhereClause(nullptr);
+      br.SetHaving(std::move(rewritten_having));
+      if (mask == 0) {
+        br.SetGroupBy({ConstantValueExp(Value(int64_t{0}))});
+        br.SetGroupAll(true);
+      } else {
+        ExprVec gb;
+        for (size_t k = 0; k < keys.size(); ++k) {
+          if ((mask & (uint64_t{1} << k)) != 0) {
+            gb.push_back(ColumnValueExp(ColumnName("", key_col_name(k))));
+          }
         }
+        br.SetGroupBy(std::move(gb));
+        br.SetGroupAll(false);
       }
-      br.SetGroupBy(std::move(gb));
-      br.SetGroupAll(false);
     }
   };
 

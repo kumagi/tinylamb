@@ -796,7 +796,10 @@ TEST_F(SqlGroupingSetsTest,
   EXPECT_NE(explain.find("FINAL"), std::string::npos) << explain;
   EXPECT_EQ(count_substr(explain, "op=scan "), 2U) << explain;
   EXPECT_EQ(count_substr(explain, "op=join "), 1U) << explain;
-  EXPECT_EQ(count_substr(explain, "op=reduce "), 7U) << explain;
+  // 3 materialized lattice CTEs (a,b,c), (a,b), (a) + 1 grand total () reduce.
+  // The materialized branches scan finalized CTE outputs directly without
+  // redundant FINAL re-aggregation.
+  EXPECT_EQ(count_substr(explain, "op=reduce "), 4U) << explain;
   EXPECT_EQ(count_substr(analyze, "(SharedCteMaterialize)"), 3U) << analyze;
   // 4 (a,b,c) + 3 (a,b) + 2 (a) + 1 () = 10 rows.
   ASSERT_EQ(rows.size(), 10U);
@@ -1145,7 +1148,7 @@ TEST_F(SqlGroupingSetsTest,
       << explain;
   EXPECT_NE(explain.find("FINAL"), std::string::npos) << explain;
   EXPECT_EQ(count_substr(explain, "op=scan "), 1U) << explain;
-  EXPECT_EQ(count_substr(explain, "op=reduce "), 7U) << explain;
+  EXPECT_EQ(count_substr(explain, "op=reduce "), 4U) << explain;
   // 5 (a,b,c) + 3 (a,b) + 2 (a) + 1 () = 11 rows.
   ASSERT_EQ(rows.size(), 11U);
   ASSERT_EQ(plain.size(), 1U);
@@ -1175,6 +1178,154 @@ TEST_F(SqlGroupingSetsTest,
   EXPECT_EQ(big.back()[2].AsNumeric().ToString(), "5.25");
   EXPECT_THROW(Run("SELECT a, b, SUM(n) FROM num_ovf GROUP BY ROLLUP(a, b)"),
                std::runtime_error);
+}
+
+TEST_F(SqlGroupingSetsTest,
+       RollupLatticeEliminatesRedundantBaseFinalAggregation) {
+  Run("CREATE TABLE rl_t (k INT64, dim_id INT64, v INT64, d DOUBLE)");
+  Run("INSERT INTO rl_t VALUES "
+      "(1, 10, 100, 1e16), "
+      "(1, 10, 50, 1.0), "
+      "(1, 10, NULL, -1e16), "
+      "(1, 20, NULL, NULL), "
+      "(1, NULL, 7, 2.5), "
+      "(NULL, 10, 3, -0.0)");
+  Run("CREATE TABLE rl_empty (k INT64, dim_id INT64, v INT64, d DOUBLE)");
+  Run("CREATE TABLE rl_ovf (k INT64, dim_id INT64, v INT64)");
+  Run("INSERT INTO rl_ovf VALUES "
+      "(1, 1, 9223372036854775807), "
+      "(1, 1, 1), "
+      "(1, 2, -9223372036854775807), "
+      "(1, 2, -1)");
+
+  const std::string sql =
+      "SELECT k, dim_id, GROUPING(k, dim_id) AS gid, "
+      "SUM(v) AS sv, AVG(v) AS av, SUM(d) AS sd, COUNT(*) AS cnt "
+      "FROM rl_t GROUP BY ROLLUP(k, dim_id) "
+      "ORDER BY gid, k NULLS LAST, dim_id NULLS LAST";
+  const auto count_substr = [](std::string_view hay, std::string_view needle) {
+    size_t n = 0;
+    for (size_t pos = hay.find(needle); pos != std::string_view::npos;
+         pos = hay.find(needle, pos + needle.size())) {
+      ++n;
+    }
+    return n;
+  };
+
+  const auto parsed = GoogleSqlFrontend::Parse(sql);
+  ASSERT_TRUE(parsed.ok);
+  auto ast = GoogleSqlAstParser::Parse(parsed.ast);
+  ASSERT_TRUE(ast.HasValue());
+  auto stmt_or = GoogleSqlAstVisitor::Visit(*ast.Value());
+  ASSERT_TRUE(stmt_or.HasValue()) << stmt_or.GetStatus().GetMessage();
+  auto stmt = stmt_or.MoveValue();
+  auto* sel = dynamic_cast<SelectStatement*>(stmt.get());
+  ASSERT_NE(sel, nullptr);
+  ASSERT_EQ(ExpandStoredGroupingSets(sel, context_.get()), Status::kSuccess);
+
+  std::string explain;
+  for (const auto& row : Run("EXPLAIN " + sql)) {
+    explain += row[0].AsString();
+    explain.push_back('\n');
+  }
+  const auto rows = Run(sql);
+  const auto emp =
+      Run("SELECT k, dim_id, GROUPING(k, dim_id) AS gid, "
+          "SUM(v) AS sv, AVG(v) AS av, SUM(d) AS sd, COUNT(*) AS cnt "
+          "FROM rl_empty GROUP BY ROLLUP(k, dim_id)");
+  const auto hav_sum =
+      Run("SELECT k, dim_id, GROUPING(k, dim_id) AS gid, SUM(v) AS sv "
+          "FROM rl_t GROUP BY ROLLUP(k, dim_id) HAVING SUM(v) >= 150 "
+          "ORDER BY gid, k NULLS LAST, dim_id NULLS LAST");
+  const auto hav_grp =
+      Run("SELECT k, dim_id, GROUPING(k, dim_id) AS gid, SUM(v) AS sv "
+          "FROM rl_ovf GROUP BY ROLLUP(k, dim_id) HAVING GROUPING(dim_id) = 1 "
+          "ORDER BY gid, k NULLS LAST");
+
+  // Finest branch (k, dim_id) and intermediate branch (k) scan their
+  // materialized CTEs directly with no GROUP BY; only the grand-total ()
+  // branch re-aggregates.
+  EXPECT_TRUE(sel->GroupBy().empty());
+  ASSERT_EQ(sel->UnionAll().size(), 2U);
+  EXPECT_TRUE(sel->UnionAll()[0]->GroupBy().empty());
+  EXPECT_TRUE(sel->UnionAll()[1]->IsGroupAll());
+  // 2 materialized CTEs (lat_0, lat_1) + 1 grand-total () = 3 reduces total.
+  EXPECT_EQ(count_substr(explain, "op=reduce "), 3U) << explain;
+
+  // 4 (k, dim_id) + 2 (k) + 1 () = 7 rows.
+  ASSERT_EQ(rows.size(), 7U);
+  // (1, 10): sv=150, av=75.0, ExactF64Sum(1e16 + 1.0 - 1e16) == 1.0, cnt=3.
+  EXPECT_EQ(rows[0][0], Value(int64_t{1}));
+  EXPECT_EQ(rows[0][1], Value(int64_t{10}));
+  EXPECT_EQ(rows[0][2], Value(int64_t{0}));
+  EXPECT_EQ(rows[0][3], Value(int64_t{150}));
+  EXPECT_DOUBLE_EQ(rows[0][4].value.double_value, 75.0);
+  EXPECT_DOUBLE_EQ(rows[0][5].value.double_value, 1.0);
+  EXPECT_EQ(rows[0][6], Value(int64_t{3}));
+  // (1, 20): all-NULL values preserve NULL for SUM/AVG and cnt=1.
+  EXPECT_EQ(rows[1][0], Value(int64_t{1}));
+  EXPECT_EQ(rows[1][1], Value(int64_t{20}));
+  EXPECT_TRUE(rows[1][3].IsNull());
+  EXPECT_TRUE(rows[1][4].IsNull());
+  EXPECT_TRUE(rows[1][5].IsNull());
+  EXPECT_EQ(rows[1][6], Value(int64_t{1}));
+  // (1, NULL) base group (gid=0): sv=7, av=7.0, sd=2.5, cnt=1.
+  EXPECT_EQ(rows[2][0], Value(int64_t{1}));
+  EXPECT_TRUE(rows[2][1].IsNull());
+  EXPECT_EQ(rows[2][2], Value(int64_t{0}));
+  EXPECT_EQ(rows[2][3], Value(int64_t{7}));
+  EXPECT_DOUBLE_EQ(rows[2][5].value.double_value, 2.5);
+  // (NULL, 10) base group (gid=0): sv=3, cnt=1.
+  EXPECT_TRUE(rows[3][0].IsNull());
+  EXPECT_EQ(rows[3][1], Value(int64_t{10}));
+  EXPECT_EQ(rows[3][2], Value(int64_t{0}));
+  EXPECT_EQ(rows[3][3], Value(int64_t{3}));
+  // (1, NULL) subtotal (gid=1): sv=157, av=157/3, sd=3.5, cnt=5.
+  EXPECT_EQ(rows[4][0], Value(int64_t{1}));
+  EXPECT_TRUE(rows[4][1].IsNull());
+  EXPECT_EQ(rows[4][2], Value(int64_t{1}));
+  EXPECT_EQ(rows[4][3], Value(int64_t{157}));
+  EXPECT_DOUBLE_EQ(rows[4][4].value.double_value, 157.0 / 3.0);
+  EXPECT_DOUBLE_EQ(rows[4][5].value.double_value, 3.5);
+  EXPECT_EQ(rows[4][6], Value(int64_t{5}));
+  // Grand total () (gid=3): sv=160, av=40.0, sd=3.5, cnt=6.
+  EXPECT_TRUE(rows[6][0].IsNull());
+  EXPECT_TRUE(rows[6][1].IsNull());
+  EXPECT_EQ(rows[6][2], Value(int64_t{3}));
+  EXPECT_EQ(rows[6][3], Value(int64_t{160}));
+  EXPECT_DOUBLE_EQ(rows[6][4].value.double_value, 40.0);
+  EXPECT_DOUBLE_EQ(rows[6][5].value.double_value, 3.5);
+  EXPECT_EQ(rows[6][6], Value(int64_t{6}));
+
+  // Empty table must emit exactly one grand-total row with gid=3.
+  ASSERT_EQ(emp.size(), 1U);
+  EXPECT_TRUE(emp[0][0].IsNull());
+  EXPECT_TRUE(emp[0][1].IsNull());
+  EXPECT_EQ(emp[0][2], Value(int64_t{3}));
+  EXPECT_TRUE(emp[0][3].IsNull());
+  EXPECT_TRUE(emp[0][4].IsNull());
+  EXPECT_TRUE(emp[0][5].IsNull());
+  EXPECT_EQ(emp[0][6], Value(int64_t{0}));
+
+  // HAVING SUM(v) >= 150 filters direct-scan branches via WHERE:
+  // (1, 10)=150, (1, NULL)=157, (NULL, NULL)=160.
+  ASSERT_EQ(hav_sum.size(), 3U);
+  EXPECT_EQ(hav_sum[0][2], Value(int64_t{0}));
+  EXPECT_EQ(hav_sum[0][3], Value(int64_t{150}));
+  EXPECT_EQ(hav_sum[1][2], Value(int64_t{1}));
+  EXPECT_EQ(hav_sum[1][3], Value(int64_t{157}));
+  EXPECT_EQ(hav_sum[2][2], Value(int64_t{3}));
+  EXPECT_EQ(hav_sum[2][3], Value(int64_t{160}));
+
+  // HAVING GROUPING(dim_id) = 1 prunes the overflowing base (1, 1) branch
+  // before finalization; the rolled-up (1) and () totals cancel cleanly to 0.
+  ASSERT_EQ(hav_grp.size(), 2U);
+  EXPECT_EQ(hav_grp[0][0], Value(int64_t{1}));
+  EXPECT_EQ(hav_grp[0][2], Value(int64_t{1}));
+  EXPECT_EQ(hav_grp[0][3], Value(int64_t{0}));
+  EXPECT_TRUE(hav_grp[1][0].IsNull());
+  EXPECT_EQ(hav_grp[1][2], Value(int64_t{3}));
+  EXPECT_EQ(hav_grp[1][3], Value(int64_t{0}));
 }
 
 }  // namespace tinylamb
