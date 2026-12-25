@@ -108,6 +108,13 @@ struct StatsFilterCache;
 [[nodiscard]] std::shared_ptr<JoinCeCache> MakeJoinCeCache();
 [[nodiscard]] std::shared_ptr<StatsFilterCache> MakeStatsFilterCache();
 
+// Shared incremental-sort local-cost formula used by both `ImplementSort` and
+// `SearchEngine`'s `incremental_sort_enforcer` (CPU, width-scaled mem_bw, and
+// per-group spill I/O).
+[[nodiscard]] cost_model::PlanCost EstimateIncrementalSortPlanCost(
+    double rows, double groups, const Schema& schema,
+    const cascades::RuleContext& context, const cascades::MemoryBudget& budget);
+
 // Scopes a non-owning binding of SearchEngine's OrderDfsa and per-group
 // GroupContext cache onto `slot` (typically `RuleContext::stats_filter_cache`),
 // preserving any existing filter/selectivity cache and keeping filter caching

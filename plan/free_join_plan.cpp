@@ -1234,11 +1234,11 @@ std::optional<FreeJoinBuildResult> TryBuildFreeJoinPlan(
     bin_cost = std::max(bin_cost, eff_bin_inter * w.hash_probe_row +
                                       sum_atom_rows * w.hash_build_row);
   }
-  // Both binary HashJoin and `OocFreeJoinSource` (lock-free parallel root
-  // range pull in `ooc_free_join_sink.cpp`) scale by `binary_dop_factor` when
-  // resident in memory; when resident tries exceed the operator memory grant,
-  // `OocFreeJoinSource::OpenFallbackChain` spills atoms to `SpillableStore`
-  // and falls back to a serial hash-join chain.
+  // `OocFreeJoinSource::BuildResidentTries` (`ooc_free_join_sink.cpp`) builds
+  // hash tries serially, whereas root-range probe pull scales in parallel by
+  // `binary_dop_factor` when resident in memory; when resident tries exceed the
+  // operator memory grant, `OocFreeJoinSource::OpenFallbackChain` spills atoms
+  // to `SpillableStore` and falls back to a serial hash-join chain.
   const double bin_dfac = std::isfinite(binary_dop_factor)
                               ? std::clamp(binary_dop_factor, 1e-6, 1.0)
                               : 1.0;
@@ -1266,12 +1266,11 @@ std::optional<FreeJoinBuildResult> TryBuildFreeJoinPlan(
       }
     }
   }
-  const double fj_dfac = exceeds_grant ? 1.0 : bin_dfac;
+  const double fj_probe_dfac = exceeds_grant ? 1.0 : bin_dfac;
   const auto compute_fj_costs = [&](double probe_rows) {
-    const double cpu =
-        ((fj_build_rows * w.hash_build_row) + (probe_rows * w.hash_probe_row)) *
-        fj_dfac;
-    const double mem_bw = fj_build_bw_extra * w.hash_build_row * fj_dfac;
+    const double cpu = (fj_build_rows * w.hash_build_row) +
+                       (probe_rows * w.hash_probe_row * fj_probe_dfac);
+    const double mem_bw = fj_build_bw_extra * w.hash_build_row;
     // Fallback chain loses WCOJ intersection and executes a serial binary
     // hash-join chain over spilled atoms.
     const double fallback_cpu =

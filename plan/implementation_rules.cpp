@@ -810,7 +810,7 @@ cost_model::PlanCost ComputeFullScanPlanCost(
                                 1, plan_detail::EstimatePlanRowBytes(
                                        base.GetSchema(), &base.GetStats(), 0)))
              : tb;
-  const double wscale = std::clamp(std::sqrt(ToD(tb) / 32.0), 1.0, 4.0);
+  const double wscale = std::clamp(std::sqrt(ToD(tb) / 128.0), 1.0, 4.0);
   const auto tlcs = tbl.GetBackingTlcsStore();
   const bool has_usable_ls = HasUsableLSTableStore(tbl, req, ctx, narrow);
   const bool is_columnar = tlcs != nullptr || has_usable_ls;
@@ -882,13 +882,8 @@ cost_model::PlanCost ComputeFullScanPlanCost(
       !req.require_row_position && scan_limit == kNoLimit &&
       st.Rows() >= kParallelScanMinRows &&
       !platform::EnvTruthy("TINYLAMB_DISABLE_PARALLEL_SCAN");
-  const size_t dop =
-      can_parallel
-          ? (ctx.effective_dop > 0
-                 ? ctx.effective_dop
-                 : ParallelWorkerCount(std::max(
-                       {size_t{1}, (st.Rows() + 16383) / 16384, ToSz(blks)})))
-          : 1;
+  const double dop_rows = std::max(ToD(st.Rows()), ToD(blks) * 16384.0);
+  const size_t dop = EffectivePlannerDop(ctx, dop_rows, can_parallel);
   const double dfac =
       dop <= 1 ? 1.0 : (1.0 / cost_model::ParallelSpeedup(dop, 0.85));
   const double scan_work = ToD(access_rows) * wscale * pfac * tfac * dfac;
@@ -1341,7 +1336,7 @@ double IndexClusteringPenalty(const TS& st, const Index& idx,
 double IndexLeafPageIoCost(const TS& st, const Index& idx, double acc_rows,
                            double total_rows, double bloat) {
   const IndexStats* is = FindIndexStats(st, idx);
-  if (is == nullptr || !is->has_clustering_factor() || is->leaf_pages() == 0) {
+  if (is == nullptr || is->leaf_pages() == 0) {
     return 0.0;
   }
   const double frac =
@@ -1354,7 +1349,7 @@ double IndexLeafPageIoCost(const TS& st, const Index& idx, double acc_rows,
 // pages; log2(leaf_pages)/4 above). Fails closed to 1.0 when absent.
 double IndexLeafProbeScale(const TS& st, const Index& idx) {
   const IndexStats* is = FindIndexStats(st, idx);
-  if (is == nullptr || !is->has_clustering_factor() || is->leaf_pages() == 0) {
+  if (is == nullptr || is->leaf_pages() == 0) {
     return 1.0;
   }
   const double scale = std::log2(std::max(2.0, ToD(is->leaf_pages()))) / 4.0;
@@ -1948,22 +1943,29 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
       acc = std::max(acc, br_rows);
     }
     double bloat_sum = 0.0;
+    double leaf_io = 0.0;
+    const double per_idx_acc = br.empty() ? 0.0 : (acc / ToD(br.size()));
     for (const BitmapIndexRange& r : br) {
-      bloat_sum += r.index != nullptr ? IndexBloatFactor(st, *r.index) : 1.0;
+      const double r_bloat =
+          r.index != nullptr ? IndexBloatFactor(st, *r.index) : 1.0;
+      bloat_sum += r_bloat;
+      if (r.index != nullptr) {
+        leaf_io += IndexLeafPageIoCost(st, *r.index, per_idx_acc,
+                                       ToD(st.Rows()), r_bloat);
+      }
     }
     const double avg_bloat = br.empty() ? 1.0 : (bloat_sum / ToD(br.size()));
     Plan bm = make_shared<BitmapScanPlan>(tbl, st, std::move(br), comb,
                                           scan_pred, RowEstimate(br_rows),
                                           RowEstimate(acc + br_rows));
-    const double index_io = acc * kCoveringIndexCostFactor * avg_bloat;
+    const double index_io =
+        (acc * kCoveringIndexCostFactor * avg_bloat) + leaf_io;
     const double sort_cpu = acc * std::log2(std::max(2.0, acc)) *
                             cost_model::kDefaultWeights.sort_compare * 0.5;
-    const size_t bm_budget = c::EffectiveOperatorMemoryBudgetBytes(
-        ctx, c::DefaultPlannerOperatorMemoryBudgetBytes(
-                 ctx.concurrent_blocking_ops));
-    c::MemoryBudget bm_mb;
-    bm_mb.max_memory_bytes = ToD(bm_budget);
-    bm_mb.row_size_bytes = 64.0;
+    const c::MemoryBudget bm_mb = c::EffectiveMemoryBudget(
+        ctx, sc,
+        c::DefaultPlannerOperatorMemoryBudgetBytes(ctx.concurrent_blocking_ops),
+        64);
     const double spill_io =
         c::EstimateMemorySpillCost(c::OperatorCostKind::kSort, acc, bm_mb);
     // BitmapScan reads surviving heap rows via Table::Read in sorted
@@ -8152,55 +8154,53 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
     // rejects plans that already carry semi_reduction_.
     const bool offer_left_build = !any_ns && lr * 4.0 < rr && rr >= 256.0 &&
                                   pp->CanBuildLeftForExistence();
-    const bool pp_builds_left = df_flipped ? !bl : bl;
-    if (mode == HashJoinMode::kInMemory &&
-        !ctx.cardinality_override.has_value()) {
-      const double final_br = pp_builds_left ? lr : rr;
-      const double final_pr = pp_builds_left ? rr : lr;
-      if (final_br < final_pr * 0.25) {
-        const GroupId bgrp = pp_builds_left ? lgrp : rgrp;
-        const BP& bbp = pp_builds_left ? left : right;
-        const double b_rb =
-            (pp_builds_left == bl) ? build_row_bytes : probe_row_bytes;
-        std::optional<double> b_lp_ub;
-        const double u_build =
-            EstimateSideUncertainty(&memo, bgrp, bbp, &ctx, &b_lp_ub);
-        if (u_build > 0.0) {
+    const auto apply_build_uncertainty =
+        [&](bool builds_left, bool is_in_memory, double b_rb, double b_work,
+            double mem_budget_bytes, double* target_cost) {
+          if (!is_in_memory || ctx.cardinality_override.has_value()) {
+            return;
+          }
+          const double final_br = builds_left ? lr : rr;
+          const double final_pr = builds_left ? rr : lr;
+          if (!(final_br < final_pr * 0.25)) {
+            return;
+          }
+          const GroupId bgrp = builds_left ? lgrp : rgrp;
+          const BP& bbp = builds_left ? left : right;
+          std::optional<double> b_lp_ub;
+          const double u_build =
+              EstimateSideUncertainty(&memo, bgrp, bbp, &ctx, &b_lp_ub);
+          if (!(u_build > 0.0)) {
+            return;
+          }
           const double worst_rows = b_lp_ub.value_or(
               std::max(1.0, final_br) * std::pow(2.0, 2.0 * u_build));
           const double mem_lim =
-              budget.max_memory_bytes > 0.0
-                  ? budget.max_memory_bytes
+              mem_budget_bytes > 0.0
+                  ? mem_budget_bytes
                   : ToD(c::EffectiveOperatorMemoryBudgetBytes(
                         ctx, c::DefaultPlannerOperatorMemoryBudgetBytes(
                                  ctx.concurrent_blocking_ops)));
           if (std::isfinite(worst_rows) && worst_rows * b_rb > mem_lim) {
-            const double risk_bwork =
-                (pp_builds_left == bl)
-                    ? build_work
-                    : (final_br * cost_model::kDefaultWeights.hash_build_row *
-                       std::sqrt(std::max(1.0, b_rb / 128.0)));
-            cost += (risk_bwork * 0.25 * u_build) * hj_dfac;
+            *target_cost += (b_work * 0.25 * u_build) * hj_dfac;
           }
-        }
+        };
+    const auto apply_join_parachute = [&](bool builds_left, bool df_enabled,
+                                          double l_work, double r_work,
+                                          double spill_floor,
+                                          double* target_cost) {
+      if ((kind != JK::kInner && kind != JK::kSemi) || any_ns ||
+          eq.lcols.empty()) {
+        return;
       }
-    }
-    // Parachute TLCS FK block pruning (`table/parachute.hpp`,
-    // `AttachJoinParachuteFilters`): discount child work when parent-side
-    // filters skip child TLCS blocks, avoiding double-counting with DF.
-    if ((kind == JK::kInner || kind == JK::kSemi) && !any_ns &&
-        !eq.lcols.empty()) {
-      const double spill_floor =
-          (mode == HashJoinMode::kHybrid) ? hover : df_flip_spill;
-      auto apply_parachute = [&](bool child_is_left, double surv) {
-        if (!(surv < 1.0) || !(cost > spill_floor)) {
+      auto apply_dir = [&](bool child_is_left, double surv) {
+        if (!(surv < 1.0) || !(*target_cost > spill_floor)) {
           return;
         }
-        const bool child_is_probe = (child_is_left != pp_builds_left);
-        const bool df_on_child = pp->PrefersDynamicFilter() && child_is_probe;
+        const bool child_is_probe = (child_is_left != builds_left);
+        const bool df_on_child = df_enabled && child_is_probe;
         const double child_rows = child_is_left ? lr : rr;
-        const double child_work =
-            (child_is_left == bl) ? build_work : probe_work;
+        const double child_work = child_is_left ? l_work : r_work;
         const double credit =
             df_on_child
                 ? ((1.0 - surv) *
@@ -8210,38 +8210,64 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
                 : ((1.0 - surv) * (child_work * 0.65) * hj_dfac);
         if (credit > 0.0 && std::isfinite(credit)) {
           const double min_cost =
-              spill_floor + std::max(0.0, (cost - spill_floor) * 0.15);
-          cost = std::max(min_cost, cost - credit);
+              spill_floor + std::max(0.0, (*target_cost - spill_floor) * 0.15);
+          *target_cost = std::max(min_cost, *target_cost - credit);
         }
       };
-      const double l_para = EstimateParachuteSurvivalOneDir(
-          memo, left, eq.lcols, right, eq.rcols, eq.null_safe, rgrp);
-      apply_parachute(true, l_para);
+      apply_dir(true,
+                EstimateParachuteSurvivalOneDir(memo, left, eq.lcols, right,
+                                                eq.rcols, eq.null_safe, rgrp));
       if (kind == JK::kInner) {
-        const double r_para = EstimateParachuteSurvivalOneDir(
-            memo, right, eq.rcols, left, eq.lcols, eq.null_safe, lgrp);
-        apply_parachute(false, r_para);
+        apply_dir(false, EstimateParachuteSurvivalOneDir(memo, right, eq.rcols,
+                                                         left, eq.lcols,
+                                                         eq.null_safe, lgrp));
       }
-    }
-    // RPT / Yannakakis+ transitive semi-join Bloom transfers across multi-join
-    // probe subtrees (`plan/rpt_transfer_pass.cpp`).
-    if ((kind == JK::kInner || kind == JK::kSemi) && !any_ns &&
-        mode == HashJoinMode::kInMemory && !eq.lcols.empty()) {
-      const BP& rpt_build = pp_builds_left ? left : right;
-      const BP& rpt_probe = pp_builds_left ? right : left;
-      const Cols& rpt_bcols = pp_builds_left ? eq.lcols : eq.rcols;
-      const Cols& rpt_pcols = pp_builds_left ? eq.rcols : eq.lcols;
-      const double rpt_brows = pp_builds_left ? lr : rr;
-      const double rpt_prows = pp_builds_left ? rr : lr;
+    };
+    const auto apply_join_rpt = [&](bool builds_left, bool is_in_memory,
+                                    bool df_enabled, double spill_floor,
+                                    double* target_cost) {
+      if ((kind != JK::kInner && kind != JK::kSemi) || any_ns ||
+          !is_in_memory || eq.lcols.empty()) {
+        return;
+      }
+      const BP& rpt_build = builds_left ? left : right;
+      const BP& rpt_probe = builds_left ? right : left;
+      const Cols& rpt_bcols = builds_left ? eq.lcols : eq.rcols;
+      const Cols& rpt_pcols = builds_left ? eq.rcols : eq.lcols;
+      const double rpt_brows = builds_left ? lr : rr;
+      const double rpt_prows = builds_left ? rr : lr;
       const double rpt_credit = EstimateRptTransferCredit(
           memo, rpt_build, rpt_bcols, rpt_brows, rpt_probe, rpt_pcols,
-          rpt_prows, cost, hj_dfac, pp->PrefersDynamicFilter());
+          rpt_prows, *target_cost, hj_dfac, df_enabled);
       if (rpt_credit > 0.0 && std::isfinite(rpt_credit)) {
         const double min_cost =
-            df_flip_spill + std::max(0.0, (cost - df_flip_spill) * 0.20);
-        cost = std::max(min_cost, cost - rpt_credit);
+            spill_floor + std::max(0.0, (*target_cost - spill_floor) * 0.20);
+        *target_cost = std::max(min_cost, *target_cost - rpt_credit);
       }
-    }
+    };
+    const bool pp_builds_left = df_flipped ? !bl : bl;
+    const double pp_b_rb =
+        (pp_builds_left == bl) ? build_row_bytes : probe_row_bytes;
+    const double pp_final_br = pp_builds_left ? lr : rr;
+    const double pp_risk_bwork =
+        (pp_builds_left == bl)
+            ? build_work
+            : (pp_final_br * cost_model::kDefaultWeights.hash_build_row *
+               std::sqrt(std::max(1.0, pp_b_rb / 128.0)));
+    apply_build_uncertainty(pp_builds_left, mode == HashJoinMode::kInMemory,
+                            pp_b_rb, pp_risk_bwork, budget.max_memory_bytes,
+                            &cost);
+    // Parachute TLCS FK block pruning (`table/parachute.hpp`,
+    // `AttachJoinParachuteFilters`): discount child work when parent-side
+    // filters skip child TLCS blocks, avoiding double-counting with DF.
+    apply_join_parachute(
+        pp_builds_left, pp->PrefersDynamicFilter(),
+        bl ? build_work : probe_work, bl ? probe_work : build_work,
+        (mode == HashJoinMode::kHybrid) ? hover : df_flip_spill, &cost);
+    // RPT / Yannakakis+ transitive semi-join Bloom transfers across multi-join
+    // probe subtrees (`plan/rpt_transfer_pass.cpp`).
+    apply_join_rpt(pp_builds_left, mode == HashJoinMode::kInMemory,
+                   pp->PrefersDynamicFilter(), df_flip_spill, &cost);
     if ((kind == JK::kSemi || kind == JK::kAnti ||
          kind == JK::kNullAwareAnti) &&
         !any_ns && !pp_builds_left &&
@@ -8384,6 +8410,12 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
           lcost = std::max(df_floor, lcost + (df_delta * hj_dfac));
         }
       }
+      apply_build_uncertainty(/*builds_left=*/true, !l_hyb, l_rb, lb_work,
+                              lbudget.max_memory_bytes, &lcost);
+      apply_join_parachute(/*builds_left=*/true, rpp->PrefersDynamicFilter(),
+                           lb_work, lp_work, lspill, &lcost);
+      apply_join_rpt(/*builds_left=*/true, !l_hyb, rpp->PrefersDynamicFilter(),
+                     /*spill_floor=*/0.0, &lcost);
       c::PlanAlternative lb_alt = MkAlt(Plan(std::move(rpp)), lcost, est);
       if (std::isfinite(lcost) && lcost >= 0.0) {
         const double lb_spill =
@@ -9373,29 +9405,20 @@ Alts ImplementSort(const Memo& memo, GroupId child_gid, const LE& le,
       TryBuildIncrementalSort(memo, child_gid, prep->child, prep->keys, &inc,
                               &groups, &ctx)) {
     const double g = std::max(1.0, groups);
-    const double gr = std::max(1.0, prep->rows / g);
     const Schema& isc = prep->child->GetSchema();
     const SortMemoryPolicy im = MakeSortMem(isc, ctx);
-    const double wscale = RowWidthScale(ctx, isc, kSortEstimatedRowBytes);
-    const double inc_cpu = prep->rows * std::log2(std::max(2.0, gr)) *
-                           cost_model::kDefaultWeights.sort_compare * wscale;
-    const double inc_mem = prep->rows *
-                           cost_model::kDefaultWeights.seq_row_scan * wscale *
-                           (0.5 + (0.5 / g));
-    const double inc_spill = g * SpillStreamCost(gr, im);
-    const double local = inc_cpu + inc_mem + inc_spill;
+    const cost_model::PlanCost inc_bd = EstimateIncrementalSortPlanCost(
+        prep->rows, g, isc, ctx,
+        MakeMemBudget(im.memory_budget_bytes, im.estimated_row_bytes));
+    const double local = inc_bd.total;
     Alt inc_alt = MkAlt(std::move(inc), local, prep->rows);
     // IncrementalSort emits after consuming and sorting the first prefix group
     // rather than blocking on the entire input.
     const double ch_startup = ch[0].startup_cost;
     const double ch_run = std::max(0.0, ch[0].cost - ch_startup);
-    inc_alt.startup_cost = ch_startup + (ch_run / g) + (local / g);
+    inc_alt.startup_cost = ch_startup + (ch_run / g) + inc_bd.startup;
     inc_alt.has_startup_cost = true;
-    inc_alt.cost_breakdown = {.startup = local / g,
-                              .total = local,
-                              .cpu = inc_cpu,
-                              .mem_bw = inc_mem,
-                              .spill_io = inc_spill};
+    inc_alt.cost_breakdown = inc_bd;
     out.push_back(std::move(inc_alt));
   }
   const SortMemoryPolicy m = MakeSortMem(prep->child->GetSchema(), ctx);
@@ -9560,6 +9583,202 @@ bool ChildDeliversGroupKeyOrder(const Memo& memo, GroupId child_gid,
   return OrderSatisfiedWithDfsa(
       &memo, child_gid, child.plan, keys, Bools(keys.size(), true),
       OptBools(keys.size(), true), &colls, proven_by_dfsa, ctx);
+}
+
+// Matches `PipelineRunner::AutoWirePartitionChains` (`pipeline_ir.cpp`):
+// returns the upstream HashJoin `ProductPlan` when `down_keys` covers every
+// join key (`K_join ⊆ K_down`) with identical `(Type, IsUnsigned, Collation)`
+// through zero or more single-use `kRelationRename` (non-shared-CTE),
+// `kSelection`, or pure non-volatile column-ref `kProjection` nodes. Fails
+// closed (`nullptr`) whenever ineligible.
+const ProductPlan* FindL12CoPartitionedHashJoin(const Plan& input,
+                                                const Exprs& down_keys,
+                                                const Schema& down_in_schema) {
+  if (!input || down_keys.empty()) {
+    return nullptr;
+  }
+  struct KeySlotMeta {
+    slot_t slot{0};
+    VT type{VT::kNull};
+    bool is_unsigned{false};
+    Collation collation{Collation::kNone};
+  };
+  std::vector<KeySlotMeta> mapped;
+  mapped.reserve(down_keys.size());
+  for (const Expr& k : down_keys) {
+    if (!k || k->Type() != TT::kColumnValue || ContainsParameterSlot(k)) {
+      return nullptr;
+    }
+    const int off = down_in_schema.Offset(AsCol(k));
+    if (off < 0 || ToSz(off) >= down_in_schema.ColumnCount()) {
+      return nullptr;
+    }
+    const Column& col = down_in_schema.GetColumn(ToSz(off));
+    const Collation ccoll = CollationOf(col.GetCollation());
+    const Collation ecoll = CollationOfExpression(k, down_in_schema);
+    if (ecoll != ccoll) {
+      return nullptr;
+    }
+    mapped.push_back(KeySlotMeta{.slot = ToSlot(off),
+                                 .type = col.Type(),
+                                 .is_unsigned = col.IsUnsigned(),
+                                 .collation = ccoll});
+  }
+  const PlanBase* cur = input.get();
+  for (size_t depth = 0; cur != nullptr && depth < 16; ++depth) {
+    const PlanKind pk = cur->NodeKind();
+    if (pk == PlanKind::kRelationRename) {
+      const auto* rr = static_cast<const RelationRenamePlan*>(cur);
+      if (rr->IsSharedCte() || !rr->GetSource() ||
+          rr->GetSource()->GetSchema().ColumnCount() !=
+              rr->GetSchema().ColumnCount()) {
+        return nullptr;
+      }
+      cur = rr->GetSource().get();
+      continue;
+    }
+    if (pk == PlanKind::kSelection) {
+      const auto* sel = static_cast<const SelectionPlan*>(cur);
+      if (!sel->Src() ||
+          (sel->Predicate() && ExpressionContainsQuery(sel->Predicate()))) {
+        return nullptr;
+      }
+      cur = sel->Src().get();
+      continue;
+    }
+    if (pk == PlanKind::kProjection) {
+      const auto* pr = static_cast<const ProjectionPlan*>(cur);
+      if (!pr->GetSource()) {
+        return nullptr;
+      }
+      const auto& pcols = pr->Columns();
+      if (rg::any_of(pcols, [](const NE& ne) {
+            return ne.expression && (ContainsVolatileCall(ne.expression) ||
+                                     ExpressionContainsQuery(ne.expression));
+          })) {
+        return nullptr;
+      }
+      const Schema& child_sc = pr->GetSource()->GetSchema();
+      for (KeySlotMeta& m : mapped) {
+        if (m.slot >= pcols.size() || !pcols[m.slot].expression ||
+            pcols[m.slot].expression->Type() != TT::kColumnValue ||
+            ContainsParameterSlot(pcols[m.slot].expression)) {
+          return nullptr;
+        }
+        const int soff = child_sc.Offset(AsCol(pcols[m.slot].expression));
+        if (soff < 0 || ToSz(soff) >= child_sc.ColumnCount()) {
+          return nullptr;
+        }
+        const Column& sc = child_sc.GetColumn(ToSz(soff));
+        if (sc.Type() != m.type || sc.IsUnsigned() != m.is_unsigned ||
+            CollationOf(sc.GetCollation()) != m.collation) {
+          return nullptr;
+        }
+        m.slot = ToSlot(soff);
+      }
+      cur = pr->GetSource().get();
+      continue;
+    }
+    break;
+  }
+  if (cur == nullptr || cur->NodeKind() != PlanKind::kProduct) {
+    return nullptr;
+  }
+  const auto* pp = static_cast<const ProductPlan*>(cur);
+  const JK jk = pp->Kind();
+  if ((jk != JK::kInner && jk != JK::kLeftOuter && jk != JK::kSemi &&
+       jk != JK::kAnti) ||
+      pp->RightIndex() != nullptr || pp->PrefersBatchNestedLoop() ||
+      pp->PrefersSemiReduction() || pp->LeftKeys().empty() ||
+      pp->LeftKeys().size() != pp->RightKeys().size() ||
+      rg::any_of(pp->KeyNullSafe(), std::identity{}) || pp->Left() == nullptr ||
+      pp->Right() == nullptr || pp->Left().get() == pp->Right().get()) {
+    return nullptr;
+  }
+  auto is_shared_cte = [](const Plan& p) {
+    return p->NodeKind() == PlanKind::kRelationRename &&
+           static_cast<const RelationRenamePlan*>(p.get())->IsSharedCte();
+  };
+  if (is_shared_cte(pp->Left()) || is_shared_cte(pp->Right())) {
+    return nullptr;
+  }
+  const Schema& lsc = pp->Left()->GetSchema();
+  const Schema& rsc = pp->Right()->GetSchema();
+  const size_t left_cols = lsc.ColumnCount();
+  for (size_t j = 0; j < pp->LeftKeys().size(); ++j) {
+    const int lk = lsc.Offset(pp->LeftKeys()[j]);
+    const int rk = rsc.Offset(pp->RightKeys()[j]);
+    if (lk < 0 || rk < 0 || ToSz(lk) >= left_cols ||
+        ToSz(rk) >= rsc.ColumnCount()) {
+      return nullptr;
+    }
+    const Column& lc = lsc.GetColumn(ToSz(lk));
+    const Column& rc = rsc.GetColumn(ToSz(rk));
+    const Collation lc_coll = CollationOf(lc.GetCollation());
+    if (lc.Type() != rc.Type() || lc.IsUnsigned() != rc.IsUnsigned() ||
+        lc_coll != CollationOf(rc.GetCollation())) {
+      return nullptr;
+    }
+    const bool covered = rg::any_of(mapped, [&](const KeySlotMeta& dk) {
+      const bool slot_ok =
+          dk.slot == ToSz(lk) ||
+          (jk == JK::kInner && dk.slot == left_cols + ToSz(rk));
+      return slot_ok && dk.type == lc.Type() &&
+             dk.is_unsigned == lc.IsUnsigned() && dk.collation == lc_coll;
+    });
+    if (!covered) {
+      return nullptr;
+    }
+  }
+  return pp;
+}
+
+void ApplyL12CoPartitionDiscount(const ProductPlan& pp, double state_rows,
+                                 size_t budget_bytes, size_t row_bytes,
+                                 double* cpu, double* spill) {
+  const double build_rows = ToD(pp.BuildLeft() ? pp.Left()->EmitRowCount()
+                                               : pp.Right()->EmitRowCount());
+  const double probe_rows = ToD(pp.BuildLeft() ? pp.Right()->EmitRowCount()
+                                               : pp.Left()->EmitRowCount());
+  const double est_ws =
+      (build_rows * 64.0) +
+      std::max(std::max(0.0, state_rows) * ToD(std::max<size_t>(1, row_bytes)),
+               probe_rows * 32.0);
+  // Match `PipelineRunner::AutoWirePartitionChains`: activate only when the
+  // operator/chain working set exceeds its memory budget (or spills), never
+  // merely because a join node carries `HashJoinMode::kHybrid` under an ample
+  // budget.
+  const bool constrained =
+      (*spill > 0.0) ||
+      (budget_bytes > 0 && std::isfinite(est_ws) && est_ws > ToD(budget_bytes));
+  if (!constrained) {
+    return;
+  }
+  size_t parts = 16;
+  if (budget_bytes > 0 && std::isfinite(est_ws)) {
+    const double target = std::max(1.0, ToD(budget_bytes) * 0.5);
+    const double need_d = std::ceil(est_ws / target);
+    const size_t need =
+        (std::isfinite(need_d) && need_d > 0.0 && need_d < 1024.0)
+            ? static_cast<size_t>(need_d)
+            : size_t{64};
+    parts = 4;
+    while (parts < 64 && parts < need) {
+      parts <<= 1U;
+    }
+    parts = std::clamp<size_t>(parts, 4, 64);
+  }
+  if (*spill > 0.0 && budget_bytes > 0 && std::isfinite(state_rows) &&
+      state_rows > 0.0) {
+    const double per_part = std::max(1.0, state_rows / ToD(parts));
+    const double chained_spill =
+        ToD(parts) *
+        SpillStreamCost(per_part, MakeMemBudget(budget_bytes, row_bytes));
+    if (std::isfinite(chained_spill)) {
+      *spill = std::min(*spill, chained_spill);
+    }
+  }
+  *cpu *= 0.92;
 }
 
 std::string SqlTypeNameForNullCast(VT t) {
@@ -10174,6 +10393,7 @@ Alts ImplAggregation(const RuleArgs& a) {
   // executor indexes groups by dense build_row_id (GroupJoinFuse, when group
   // keys equal unique build join keys) or a build-side compact uint32 surrogate
   // dictionary (SurrogateDim). Applies to HashAggregatePlan only.
+  bool used_group_join_or_sd = false;
   if (!gkeys.empty() && !has_distinct_agg && !has_noncompact_agg &&
       !has_noncompact_partial_mode) {
     const PlanBase* unwrapped = in.get();
@@ -10297,11 +10517,13 @@ Alts ImplAggregation(const RuleArgs& a) {
           const double build_rows = ToD(build_plan->EmitRowCount());
           const bool multi_or_var = gkeys.size() > 1 || has_var_width;
           if (group_join_fuse) {
+            used_group_join_or_sd = true;
             agg_cpu *= multi_or_var ? 0.55 : 0.65;
             if (build_rows <= ToD(AggregateGroupCapacity(pl.memory))) {
               agg_spill = 0.0;
             }
           } else if (build_rows >= 1.0 && build_rows < rows) {
+            used_group_join_or_sd = true;
             const double sd_factor = multi_or_var ? 0.68 : 0.80;
             const double dict_build = build_rows * 0.35 * agg_dfac;
             const double cand_cpu = (agg_cpu * sd_factor) + dict_build;
@@ -10311,6 +10533,15 @@ Alts ImplAggregation(const RuleArgs& a) {
           }
         }
       }
+    }
+  }
+  if (!gkeys.empty() && !used_group_join_or_sd) {
+    if (const ProductPlan* l12_pp =
+            FindL12CoPartitionedHashJoin(in, gkeys, csc)) {
+      ApplyL12CoPartitionDiscount(*l12_pp, std::max(orows, distinct_state_rows),
+                                  pl.memory.memory_budget_bytes,
+                                  pl.memory.estimated_row_bytes, &agg_cpu,
+                                  &agg_spill);
     }
   }
   const double hcost = agg_cpu + agg_spill;
@@ -11636,8 +11867,16 @@ Alts ImplDistinct(const RuleArgs& a) {
   const size_t dop = EffectivePlannerDop(a.ctx, rows, rows >= 1024.0);
   const double dfac =
       dop <= 1 ? 1.0 : (1.0 / cost_model::ParallelSpeedup(dop, 0.85));
-  const double cpu = rows * dfac;
-  const double spill = SpillStreamCost(out, MakeAggMem(sc, a.ctx));
+  const auto dm = MakeAggMem(sc, a.ctx);
+  double cpu = rows * dfac;
+  double spill = SpillStreamCost(out, dm);
+  if (!cols.empty()) {
+    if (const ProductPlan* l12_pp =
+            FindL12CoPartitionedHashJoin(a.ch[0].plan, cols, sc)) {
+      ApplyL12CoPartitionDiscount(*l12_pp, out, dm.memory_budget_bytes,
+                                  dm.estimated_row_bytes, &cpu, &spill);
+    }
+  }
   const double total = cpu + spill;
   Alt alt = MkAlt(make_shared<DistinctPlan>(a.ch[0].plan), total, out);
   alt.cost_breakdown = {

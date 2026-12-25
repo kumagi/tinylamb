@@ -3717,6 +3717,47 @@ cost_model::PlanCost EstimateSortPlanCost(double rows, const Schema& schema,
                               .spill_io = spill_io};
 }
 
+}  // namespace tinylamb::cascades
+
+namespace tinylamb {
+
+cost_model::PlanCost EstimateIncrementalSortPlanCost(
+    double rows, double groups, const Schema& schema,
+    const cascades::RuleContext& context,
+    const cascades::MemoryBudget& budget) {
+  if (!std::isfinite(rows)) {
+    constexpr double kPen = 1e18;
+    return {.startup = kPen, .total = kPen, .spill_io = kPen};
+  }
+  if (rows <= 0.0) {
+    return {};
+  }
+  const double g = (std::isfinite(groups) && groups > 1.0)
+                       ? std::min(groups, std::max(1.0, rows))
+                       : 1.0;
+  const double gr = std::max(1.0, rows / g);
+  const double rb = static_cast<double>(
+      cascades::EffectiveEstimatedRowBytes(context, schema, 64));
+  const double wscale = std::sqrt(std::max(1.0, rb / 128.0));
+  const double inc_cpu = rows * std::log2(std::max(2.0, gr)) *
+                         cost_model::kDefaultWeights.sort_compare * wscale;
+  const double inc_mem = rows * cost_model::kDefaultWeights.seq_row_scan *
+                         wscale * (0.5 + (0.5 / g));
+  const double inc_spill =
+      g * cascades::EstimateMemorySpillCost(cascades::OperatorCostKind::kSort,
+                                            gr, budget);
+  const double total = inc_cpu + inc_mem + inc_spill;
+  return cost_model::PlanCost{.startup = total / g,
+                              .total = total,
+                              .cpu = inc_cpu,
+                              .mem_bw = inc_mem,
+                              .spill_io = inc_spill};
+}
+
+}  // namespace tinylamb
+
+namespace tinylamb::cascades {
+
 size_t DefaultPlannerOperatorMemoryBudgetBytes(
     size_t concurrent_blocking_ops) noexcept {
   const size_t ops = std::max<size_t>(1, concurrent_blocking_ops);
@@ -6272,16 +6313,23 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
             std::vector<SortKey> sfx_keys(
                 enforcer_keys.begin() + static_cast<std::ptrdiff_t>(prefix_len),
                 enforcer_keys.end());
-            const double group_est = std::max(
-                1.0, rows / std::pow(10.0, static_cast<double>(prefix_len)));
-            const double groups = std::max(1.0, rows / group_est);
-            sort_cost = rows * std::log2(std::max(2.0, group_est)) *
-                        cost_model::kDefaultWeights.sort_compare;
-            sort_bd = {.total = sort_cost, .cpu = sort_cost};
+            const Schema& isc = base_bp.plan->GetSchema();
+            const TableStatistics& ist = base_bp.plan->GetStats();
+            const double raw_groups =
+                ist.Rows() > 0
+                    ? plan_detail::EstimateDistinctExprs(ist, isc, pfx_exprs)
+                    : 1.0;
+            const double groups =
+                (std::isfinite(raw_groups) && raw_groups > 0.0)
+                    ? std::clamp(raw_groups, 1.0, std::max(1.0, rows))
+                    : 1.0;
+            sort_bd = ::tinylamb::EstimateIncrementalSortPlanCost(rows, groups,
+                                                                  isc, ctx, sb);
+            sort_cost = sort_bd.total;
             const double base_run =
                 std::max(0.0, base_bp.cost - base_bp.startup_cost);
-            enforcer_startup = base_bp.startup_cost + (base_run / groups) +
-                               (sort_cost / groups);
+            enforcer_startup =
+                base_bp.startup_cost + (base_run / groups) + sort_bd.startup;
             is_inc_sort = true;
             wrapped = std::make_shared<IncrementalSortPlan>(
                 base_bp.plan, std::move(pfx_keys), std::move(sfx_keys));
@@ -7022,7 +7070,8 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
             const Schema& psc = prod.plan->GetSchema();
             const size_t rbytes =
                 std::max<size_t>(16, EstimateSchemaRowBytes(psc, 0));
-            const double wf = std::max(1.0, static_cast<double>(rbytes) / 64.0);
+            const double wf =
+                std::sqrt(std::max(1.0, static_cast<double>(rbytes) / 128.0));
             const MemoryBudget mb =
                 EffectiveMemoryBudget(ctx, psc,
                                       DefaultPlannerOperatorMemoryBudgetBytes(
@@ -7032,11 +7081,11 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
                 EstimateMemorySpillCost(OperatorCostKind::kSort, prows, mb);
             const double spill_c =
                 (std::isfinite(raw_spill) && raw_spill > 0.0) ? raw_spill : 0.0;
-            const double raw_write = prows * 0.5 * wf;
+            const double raw_write = prows * 0.25 * wf;
             const double write_mem =
                 (std::isfinite(raw_write) && raw_write > 0.0) ? raw_write : 0.0;
             const double write_total = write_mem + spill_c;
-            const double raw_read = prows * 0.25 * wf;
+            const double raw_read = prows * 0.125 * wf;
             const double read_total =
                 (std::isfinite(raw_read) && raw_read > 0.0) ? raw_read : 0.0;
             ActiveCteState st;
@@ -7051,7 +7100,7 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
                 cost_model::PlanCost{.startup = st.spool_write_cost,
                                      .total = st.spool_write_cost,
                                      .cpu = prows * 0.05,
-                                     .mem_bw = prows * 0.45 * wf,
+                                     .mem_bw = prows * 0.20 * wf,
                                      .spill_io = spill_c};
             if (!st.spool_write_bd.IsFinite()) {
               st.spool_write_bd = cost_model::PlanCost{};

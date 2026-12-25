@@ -6496,6 +6496,7 @@ TEST_F(ImplementationRulesTest,
   ASSERT_TRUE(tri_dop1.has_value());
   ASSERT_TRUE(tri_dop8.has_value());
   EXPECT_LT(tri_dop8->free_join_cost, tri_dop1->free_join_cost);
+  EXPECT_DOUBLE_EQ(tri_dop8->mem_bw_cost, tri_dop1->mem_bw_cost);
   EXPECT_DOUBLE_EQ(tri_dop8->spill_io_cost, 0.0);
 
   // 2. Grant overflow fallback: a tiny budget forces spill fallback penalty so
@@ -10625,6 +10626,415 @@ TEST_F(ImplementationRulesTest,
   }
 
   ASSERT_SUCCESS(rtx.Abort());
+}
+
+TEST_F(ImplementationRulesTest,
+       W67aIncrementalSortFullScanIndexBitmapOfferLeftFreeJoinAndL12) {
+  const std::string sfx = RandomString();
+  TransactionContext tx = db_->BeginContext();
+
+  // 1. Incremental sort cost uses statistical NDV, RowWidthScale, and spill.
+  {
+    const std::string tn = "w67_n_" + sfx;
+    const std::string tw = "w67_w_" + sfx;
+    const Schema scn(
+        tn, {Column("k", ValueType::kInt64), Column("s", ValueType::kVarChar)});
+    const Schema scw(
+        tw, {Column("k", ValueType::kInt64), Column("s", ValueType::kVarChar)});
+    auto make_ts = [](const Schema& sc, size_t rows, double avg_w) {
+      auto ts = std::make_shared<TableStatistics>(sc);
+      ts->Assign(rows, {ColumnStats::FromRawParts(ValueType::kInt64, rows, 0,
+                                                  rows, {}, {}, {}, {}, 0.0),
+                        ColumnStats::FromRawParts(ValueType::kVarChar, rows, 0,
+                                                  rows, {}, {}, {}, {}, 0.0,
+                                                  0.0, 1.0, avg_w)});
+      return ts;
+    };
+    ASSERT_SUCCESS(db_->CreateTable(tx, scn).GetStatus());
+    ASSERT_SUCCESS(db_->CreateTable(tx, scw).GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbln, tx.GetTable(tn));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tblw, tx.GetTable(tw));
+    RuleContext rctx;
+    rctx.tables = {{tn, tbln}, {tw, tblw}};
+    rctx.statistics = {{tn, make_ts(scn, 40000, 8.0)},
+                       {tw, make_ts(scw, 40000, 512.0)}};
+    const cascades::MemoryBudget loose{size_t{64} << 20, 64};
+    const cascades::MemoryBudget tight{size_t{4} << 10, 64};
+    const auto low_ndv =
+        EstimateIncrementalSortPlanCost(40000.0, 4.0, scn, rctx, loose);
+    const auto high_ndv =
+        EstimateIncrementalSortPlanCost(40000.0, 4000.0, scn, rctx, loose);
+    const auto wide_c =
+        EstimateIncrementalSortPlanCost(40000.0, 40.0, scw, rctx, loose);
+    const auto narrow_c =
+        EstimateIncrementalSortPlanCost(40000.0, 40.0, scn, rctx, loose);
+    const auto spill_c =
+        EstimateIncrementalSortPlanCost(40000.0, 4.0, scn, rctx, tight);
+    EXPECT_GT(low_ndv.total, high_ndv.total);
+    EXPECT_GT(low_ndv.startup, high_ndv.startup);
+    EXPECT_GT(wide_c.total, narrow_c.total);
+    EXPECT_DOUBLE_EQ(low_ndv.spill_io, 0.0);
+    EXPECT_GT(spill_c.spill_io, 0.0);
+    EXPECT_GT(spill_c.total, low_ndv.total);
+  }
+
+  // 2. FullScan width baseline unified to 128B and shares EffectivePlannerDop.
+  {
+    const std::string tname = "w67_fs_" + sfx;
+    const Schema sc(tname, {Column("k", ValueType::kInt64),
+                            Column("s", ValueType::kVarChar)});
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl_val, db_->CreateTable(tx, sc));
+    auto tbl = std::make_shared<Table>(std::move(tbl_val));
+    auto scan_cost = [&](double avg_w, size_t dop) {
+      auto ts = std::make_shared<TableStatistics>(sc);
+      ts->Assign(
+          200000,
+          {ColumnStats::FromRawParts(ValueType::kInt64, 200000, 0, 200000, {},
+                                     {}, {}, {}, 0.0),
+           ColumnStats::FromRawParts(ValueType::kVarChar, 200000, 0, 200000, {},
+                                     {}, {}, {}, 0.0, 0.0, 1.0, avg_w)});
+      Memo memo;
+      const GroupId g = memo.Build({tname});
+      RuleContext rctx;
+      rctx.tables = {{tname, tbl}};
+      rctx.statistics = {{tname, ts}};
+      rctx.effective_dop = dop;
+      const auto alts = FindRule("scan").Apply(
+          memo, g, memo.Get(g).expressions[0], {}, PhysicalProperties{}, rctx);
+      for (const auto& alt : alts) {
+        if (alt.plan->NodeKind() == PlanKind::kFullScan) {
+          return alt.cost_breakdown.seq_io;
+        }
+      }
+      ADD_FAILURE() << "missing full scan";
+      return -1.0;
+    };
+    const double c16 = scan_cost(16.0, 1);
+    const double c64 = scan_cost(64.0, 1);
+    const double c512 = scan_cost(512.0, 1);
+    const double c16_dop4 = scan_cost(16.0, 4);
+    EXPECT_DOUBLE_EQ(c16, c64);
+    EXPECT_GT(c512, c64 * 1.5);
+    EXPECT_LT(c16_dop4, c16);
+  }
+
+  // 3. IndexLeafPageIoCost / IndexLeafProbeScale apply when leaf_pages > 0
+  //    even without has_clustering_factor(); BitmapScan reflects leaf_pages
+  //    and real row width.
+  {
+    const std::string tname = "w67_idx_" + sfx;
+    const std::string lname = "w67_lkp_" + sfx;
+    const Schema sc(
+        tname, {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64),
+                Column("pad", ValueType::kVarChar)});
+    const Schema lsc(lname, {Column("a", ValueType::kInt64)});
+    ASSERT_SUCCESS(db_->CreateTable(tx, sc).GetStatus());
+    ASSERT_SUCCESS(db_->CreateTable(tx, lsc).GetStatus());
+    ASSERT_SUCCESS(
+        db_->CreateIndex(tx, tname, IndexSchema("idx_a_" + sfx, {0})));
+    ASSERT_SUCCESS(
+        db_->CreateIndex(tx, tname, IndexSchema("idx_b_" + sfx, {1})));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, tx.GetTable(tname));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, ltbl, tx.GetTable(lname));
+
+    auto make_st = [&](uint64_t leaf_pages, double avg_w) {
+      auto ts = std::make_shared<TableStatistics>(sc);
+      ts->Assign(
+          100000,
+          {ColumnStats::FromRawParts(ValueType::kInt64, 100000, 0, 100, {}, {},
+                                     {}, {}, 0.0),
+           ColumnStats::FromRawParts(ValueType::kInt64, 100000, 0, 100, {}, {},
+                                     {}, {}, 0.0),
+           ColumnStats::FromRawParts(ValueType::kVarChar, 100000, 0, 100000, {},
+                                     {}, {}, {}, 0.0, 0.0, 1.0, avg_w)});
+      std::vector<IndexStats> istats;
+      for (size_t i = 0; i < tbl->IndexCount(); ++i) {
+        const Index& idx = tbl->GetIndex(i);
+        IndexStats is;
+        is.index_name = idx.sc_.name_;
+        is.kind = IndexStatKind::kLsm;
+        is.root_pid = static_cast<uint64_t>(idx.Root());
+        is.entry_count = 100000;
+        is.live_entries = 100000;
+        is.has_clustering_stats = false;
+        is.leaf_page_count = leaf_pages;
+        istats.push_back(is);
+      }
+      ts->SetIndexStats(std::move(istats));
+      return ts;
+    };
+    const auto st_p8 = make_st(8, 16.0);
+    const auto st_p4096 = make_st(4096, 16.0);
+    const auto st_wide = make_st(8, 2048.0);
+
+    const Expression eq_a = BinaryExpressionExp(
+        ColumnValueExp(ColumnName(tname, "a")), BinaryOperation::kEquals,
+        ConstantValueExp(Value(int64_t{7})));
+    const Expression eq_b = BinaryExpressionExp(
+        ColumnValueExp(ColumnName(tname, "b")), BinaryOperation::kEquals,
+        ConstantValueExp(Value(int64_t{9})));
+    const Expression and_ab =
+        BinaryExpressionExp(eq_a, BinaryOperation::kAnd, eq_b);
+
+    auto find_scan_cost = [&](const std::shared_ptr<TableStatistics>& st,
+                              const Expression& pred, PlanKind want_kind,
+                              size_t budget) {
+      Memo memo;
+      const GroupId g = memo.Build({tname}, {{pred, {tname}}});
+      RuleContext rctx;
+      rctx.tables = {{tname, tbl}};
+      rctx.statistics = {{tname, st}};
+      rctx.effective_dop = 1;
+      rctx.operator_memory_budget_bytes = budget;
+      PhysicalProperties req;
+      req.require_row_position = (want_kind == PlanKind::kIndexScan);
+      const auto alts = FindRule("scan").Apply(
+          memo, g, memo.Get(g).expressions[0], {}, req, rctx);
+      for (const auto& alt : alts) {
+        const PlanBase* root = alt.plan.get();
+        if (root->NodeKind() == PlanKind::kSelection) {
+          root = root->PlanChildren().front();
+        }
+        if (root->NodeKind() == want_kind) {
+          return alt;
+        }
+      }
+      ADD_FAILURE() << "missing plan kind " << static_cast<int>(want_kind);
+      return cascades::PlanAlternative{};
+    };
+    EXPECT_GT(
+        find_scan_cost(st_p4096, eq_a, PlanKind::kIndexScan, 0).local_cost,
+        find_scan_cost(st_p8, eq_a, PlanKind::kIndexScan, 0).local_cost);
+
+    const auto bm_p8 =
+        find_scan_cost(st_p8, and_ab, PlanKind::kBitmapScan, size_t{64} << 10);
+    const auto bm_p4096 = find_scan_cost(
+        st_p4096, and_ab, PlanKind::kBitmapScan, size_t{64} << 10);
+    const auto bm_wide = find_scan_cost(st_wide, and_ab, PlanKind::kBitmapScan,
+                                        size_t{64} << 10);
+    EXPECT_GT(bm_p4096.local_cost, bm_p8.local_cost);
+    EXPECT_GT(bm_wide.cost_breakdown.spill_io, bm_p8.cost_breakdown.spill_io);
+
+    // LookupJoin probe scale also activates without clustering_factor.
+    TableStatistics lst(lsc);
+    lst.Assign(200, {ColumnStats::FromRawParts(ValueType::kInt64, 200, 0, 200,
+                                               {}, {}, {}, {}, 0.0)});
+    const Plan lp = std::make_shared<FullScanPlan>(*ltbl, lst);
+    const Expression jeq = MakeEq(lname, "a", tname, "a");
+    auto lkp_cost = [&](const std::shared_ptr<TableStatistics>& st) {
+      Memo memo;
+      const GroupId gj = memo.Build({lname, tname}, {{jeq, {lname, tname}}});
+      const GroupId gl = memo.FindGroup({lname});
+      const GroupId gr = memo.FindGroup({tname});
+      RuleContext rctx;
+      rctx.tables = {{tname, tbl}};
+      rctx.statistics = {{tname, st}};
+      rctx.effective_dop = 1;
+      const auto alts =
+          FindRule("index_join")
+              .Apply(
+                  memo, gj,
+                  LogicalExpression{.operation = LogicalOperator::kJoin,
+                                    .children = {gl, gr},
+                                    .predicate = jeq},
+                  {BestPlan{.plan = lp, .estimated_rows = 200.0, .group = gl},
+                   BestPlan{.plan = std::make_shared<FullScanPlan>(*tbl, *st),
+                            .estimated_rows = 100000.0,
+                            .group = gr}},
+                  PhysicalProperties{}, rctx);
+      EXPECT_FALSE(alts.empty());
+      return alts.empty() ? -1.0 : alts[0].local_cost;
+    };
+    EXPECT_GT(lkp_cost(st_p4096), lkp_cost(st_p8));
+  }
+
+  // 4. offer_left_build applies uncertainty premium on left-built kSemi.
+  {
+    const std::string na = "w67_sa_" + sfx;
+    const std::string nb = "w67_sb_" + sfx;
+    const std::string nc = "w67_sc_" + sfx;
+    const Schema sca(
+        na, {Column("id", ValueType::kInt64), Column("k", ValueType::kInt64)});
+    const Schema scb(
+        nb, {Column("id", ValueType::kInt64), Column("k", ValueType::kInt64)});
+    const Schema scc(
+        nc, {Column("id", ValueType::kInt64), Column("v", ValueType::kInt64)});
+    ASSERT_SUCCESS(db_->CreateTable(tx, sca).GetStatus());
+    ASSERT_SUCCESS(db_->CreateTable(tx, scb).GetStatus());
+    ASSERT_SUCCESS(db_->CreateTable(tx, scc).GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, ta, tx.GetTable(na));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tb, tx.GetTable(nb));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tc, tx.GetTable(nc));
+    auto mk = [](const Schema& sc, size_t rows, size_t ndv, double linf) {
+      auto ts = std::make_shared<TableStatistics>(sc);
+      std::vector<ColumnStats> cs;
+      for (size_t i = 0; i < sc.ColumnCount(); ++i) {
+        cs.push_back(ColumnStats::FromRawParts(ValueType::kInt64, rows, 0, ndv,
+                                               {}, {}, {}, {}, 0.0, 0.0, linf,
+                                               8.0, 0, true, true));
+      }
+      ts->Assign(rows, std::move(cs), 1, true);
+      return ts;
+    };
+    auto sa = mk(sca, 1000, 2, 500.0);
+    auto sb = mk(scb, 1000, 2, 500.0);
+    auto sc = mk(scc, 5000, 5000, 1.0);
+    const Expression ab = MakeEq(na, "k", nb, "k");
+    const Expression ac = MakeEq(na, "id", nc, "id");
+    Memo memo;
+    const GroupId root = memo.Build({na, nb, nc}, {{ab, {na, nb}}});
+    const GroupId gab = memo.EnsureGroup({na, nb});
+    const GroupId gc = memo.EnsureGroup({nc});
+    RuleContext rctx;
+    rctx.transaction = &tx;
+    rctx.tables = {{na, ta}, {nb, tb}, {nc, tc}};
+    rctx.statistics = {{na, sa}, {nb, sb}, {nc, sc}};
+    rctx.operator_memory_budget_bytes = size_t{256} << 10;
+    auto ce_cache = MakeJoinCeCache();
+    ASSERT_TRUE(PrimeJoinCeCache(*ce_cache, memo, {na, nb, nc}, {ab, ac}, rctx,
+                                 /*want_lp=*/true));
+    auto pab = std::make_shared<ProductPlan>(
+        std::make_shared<FullScanPlan>(*ta, *sa),
+        std::vector<ColumnName>{ColumnName(na, "k")},
+        std::make_shared<FullScanPlan>(*tb, *sb),
+        std::vector<ColumnName>{ColumnName(nb, "k")}, HashJoinMode::kInMemory,
+        JoinKind::kInner, 10);
+    auto pc = std::make_shared<FullScanPlan>(*tc, *sc);
+    LogicalExpression semi{.operation = LogicalOperator::kSemiJoin,
+                           .children = {gab, gc},
+                           .predicate = ac};
+    std::vector<BestPlan> ch{
+        BestPlan{
+            .plan = pab, .cost = 50.0, .estimated_rows = 10.0, .group = gab},
+        BestPlan{
+            .plan = pc, .cost = 500.0, .estimated_rows = 5000.0, .group = gc}};
+    auto left_build_cost = [&](const RuleContext& c) {
+      for (const auto& alt :
+           FindRule("hash_join").Apply(memo, root, semi, ch, {}, c)) {
+        const auto* pp = dynamic_cast<const ProductPlan*>(alt.plan.get());
+        if (pp != nullptr && pp->BuildLeft()) {
+          return alt.local_cost;
+        }
+      }
+      ADD_FAILURE() << "missing left-built semi join alt";
+      return -1.0;
+    };
+    RuleContext unc_ctx = rctx;
+    unc_ctx.ce_cache = ce_cache;
+    RuleContext exact_ctx = unc_ctx;
+    exact_ctx.cardinality_override = 10.0;
+    EXPECT_GT(left_build_cost(unc_ctx), left_build_cost(exact_ctx));
+  }
+
+  // 5. L12 co-partitioned HashJoin -> HashAggregate / Distinct discount
+  //    activates only when constrained and K_join is a subset of K_down.
+  {
+    const std::string ln = "w67_jl_" + sfx;
+    const std::string rn = "w67_jr_" + sfx;
+    const Schema scl(
+        ln, {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+    const Schema scr(
+        rn, {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+    ASSERT_SUCCESS(db_->CreateTable(tx, scl).GetStatus());
+    ASSERT_SUCCESS(db_->CreateTable(tx, scr).GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tl, tx.GetTable(ln));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tr, tx.GetTable(rn));
+    auto mk = [](const Schema& sc) {
+      TableStatistics ts(sc);
+      ts.Assign(100000,
+                {ColumnStats::FromRawParts(ValueType::kInt64, 100000, 0, 50000,
+                                           {}, {}, {}, {}, 0.0),
+                 ColumnStats::FromRawParts(ValueType::kInt64, 100000, 0, 50000,
+                                           {}, {}, {}, {}, 0.0)});
+      return ts;
+    };
+    const Plan pl = std::make_shared<FullScanPlan>(*tl, mk(scl));
+    const Plan pr = std::make_shared<FullScanPlan>(*tr, mk(scr));
+    auto hj = std::make_shared<ProductPlan>(
+        pl, std::vector<ColumnName>{ColumnName(ln, "k")}, pr,
+        std::vector<ColumnName>{ColumnName(rn, "k")}, HashJoinMode::kInMemory,
+        JoinKind::kInner, 100000);
+    auto hj_ns = std::make_shared<ProductPlan>(
+        pl, std::vector<ColumnName>{ColumnName(ln, "k")}, pr,
+        std::vector<ColumnName>{ColumnName(rn, "k")}, HashJoinMode::kInMemory,
+        JoinKind::kInner, 100000);
+    hj_ns->SetJoinNotes({true}, nullptr);
+    auto hj_lo = std::make_shared<ProductPlan>(
+        pl, std::vector<ColumnName>{ColumnName(ln, "k")}, pr,
+        std::vector<ColumnName>{ColumnName(rn, "k")}, HashJoinMode::kInMemory,
+        JoinKind::kLeftOuter, 100000);
+
+    Memo memo;
+    const GroupId gj = memo.Build({ln, rn});
+    const GroupId ga = memo.EnsureDerivedGroup({ln, rn}, "agg");
+    auto agg_alt = [&](const Plan& in, const ColumnName& gcol, size_t budget) {
+      LogicalExpression le{
+          .operation = LogicalOperator::kAggregation,
+          .children = {gj},
+          .target_list = {
+              NamedExpression("g", ColumnValueExp(gcol)),
+              NamedExpression("cd", AggregateExpressionExp(
+                                        AggregationType::kArrayAgg,
+                                        ColumnValueExp(ColumnName(ln, "v")),
+                                        /*is_distinct=*/false))},
+          .grouping_sets = {ColumnValueExp(gcol)}};
+      RuleContext rctx;
+      rctx.effective_dop = 1;
+      rctx.operator_memory_budget_bytes = budget;
+      const auto alts =
+          FindRule("aggregation")
+              .Apply(memo, ga, le,
+                     {BestPlan{
+                         .plan = in, .estimated_rows = 100000.0, .group = gj}},
+                     {}, rctx);
+      EXPECT_FALSE(alts.empty());
+      return alts[0];
+    };
+    const size_t tight = size_t{64} << 10;
+    const size_t loose = size_t{256} << 20;
+    const auto a_match = agg_alt(hj, ColumnName(ln, "k"), tight);
+    const auto a_miss = agg_alt(hj, ColumnName(ln, "v"), tight);
+    const auto a_ns = agg_alt(hj_ns, ColumnName(ln, "k"), tight);
+    const auto a_lo_r = agg_alt(hj_lo, ColumnName(rn, "k"), tight);
+    EXPECT_LT(a_match.cost_breakdown.spill_io, a_miss.cost_breakdown.spill_io);
+    EXPECT_LT(a_match.local_cost, a_miss.local_cost);
+    EXPECT_DOUBLE_EQ(a_ns.local_cost, a_miss.local_cost);
+    EXPECT_DOUBLE_EQ(a_lo_r.local_cost, a_miss.local_cost);
+    EXPECT_DOUBLE_EQ(agg_alt(hj, ColumnName(ln, "k"), loose).local_cost,
+                     agg_alt(hj, ColumnName(ln, "v"), loose).local_cost);
+
+    // Distinct over projected join keys vs non-keys under tight budget.
+    const Plan proj_kv = std::make_shared<ProjectionPlan>(
+        hj, std::vector<NamedExpression>{
+                NamedExpression("k", ColumnValueExp(ColumnName(ln, "k"))),
+                NamedExpression("v", ColumnValueExp(ColumnName(ln, "v")))});
+    const Plan proj_vv = std::make_shared<ProjectionPlan>(
+        hj, std::vector<NamedExpression>{
+                NamedExpression("lv", ColumnValueExp(ColumnName(ln, "v"))),
+                NamedExpression("rv", ColumnValueExp(ColumnName(rn, "v")))});
+    auto dist_cost = [&](const Plan& in) {
+      LogicalExpression le{.operation = LogicalOperator::kDistinct,
+                           .children = {gj}};
+      RuleContext rctx;
+      rctx.effective_dop = 1;
+      rctx.operator_memory_budget_bytes = tight;
+      for (const auto& alt :
+           FindRule("distinct")
+               .Apply(memo, ga, le,
+                      {BestPlan{
+                          .plan = in, .estimated_rows = 100000.0, .group = gj}},
+                      {}, rctx)) {
+        if (alt.plan->NodeKind() == PlanKind::kDistinct) {
+          return alt.local_cost;
+        }
+      }
+      ADD_FAILURE() << "missing hash distinct alt";
+      return -1.0;
+    };
+    EXPECT_LT(dist_cost(proj_kv), dist_cost(proj_vv));
+  }
+
+  ASSERT_SUCCESS(tx.Abort());
 }
 
 }  // namespace
