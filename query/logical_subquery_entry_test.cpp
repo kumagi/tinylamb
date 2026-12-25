@@ -454,6 +454,28 @@ TEST_F(LogicalSubqueryEntryTest, ForeignKeyAndSelfSemiAntiJoinsEliminate) {
   }
 }
 
+TEST_F(LogicalSubqueryEntryTest, ArraySubqueryUnnestsThroughApply) {
+  // Expression item `w * 2` and non-equi/filtered bodies bypass AST-level
+  // LiftCollections and enter LowerSelectToLogicalNode's kApply path.
+  const std::string sql =
+      "SELECT id, ARRAY_LENGTH(ARRAY(SELECT w * 2 FROM i WHERE i.k = o.k)), "
+      "ARRAY_LENGTH(ARRAY(SELECT w + 1 FROM i WHERE i.k = o.k AND w > 100)) "
+      "FROM o ORDER BY id";
+  const std::string empty_sql =
+      "SELECT id, ARRAY(SELECT w + 1 FROM i WHERE i.k = o.k AND w > 500) "
+      "FROM o ORDER BY id";
+
+  const std::string rows = Rows(sql);
+  const std::string empty_rows = Rows(empty_sql);
+
+  EXPECT_EQ(rows, "1|2|1;2|1|1;3|1|0;4|0|0");
+  EXPECT_EQ(empty_rows,
+            "1|ARRAY<INT64>[];2|ARRAY<INT64>[];"
+            "3|ARRAY<INT64>[];4|ARRAY<INT64>[]");
+  EXPECT_TRUE(Unnested(sql)) << Explain(sql);
+  EXPECT_TRUE(Unnested(empty_sql)) << Explain(empty_sql);
+}
+
 }  // namespace
 
 }  // namespace tinylamb

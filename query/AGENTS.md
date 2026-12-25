@@ -38,7 +38,7 @@ Entry points for CLI, server and benchmarks are `SqlEngine::Execute(ctx, sql)`
   boundaries (`Status::kNotImplemented`): `DISTINCT ON`, `AS STRUCT`, `GROUP BY
   ALL`, `GROUPING SETS`/`ROLLUP`/`CUBE`, `FOR UPDATE`, `WITH RECURSIVE`, `BY
   NAME`/`CORRESPONDING` set-ops, `TABLESAMPLE`/`UNNEST`/`USING`/`VECTOR_SEARCH`
-  sources, `ARRAY(SELECT ...)`, volatile subqueries/group keys, UDF (`kUnknown`)
+  sources, `ARRAY(SELECT ... ORDER BY/LIMIT ...)` (unordered single-column `ARRAY(SELECT ...)` lowers into `ARRAY_AGG` over `kApply`), volatile subqueries/group keys, UDF (`kUnknown`)
   calls wrapping subqueries, a raising subquery under an error-catching call
   (`IFERROR`/`ISERROR`/`NULLIFERROR`), a demand-evaluated raising subquery whose
   guard is not safe to re-evaluate, and subqueries in outer-join `ON` (or in an

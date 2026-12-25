@@ -2352,7 +2352,13 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
           bool allow_defer_uncorr_scalar = false,
           std::vector<std::pair<std::string, std::string>>*
               out_deferred_scalar_cols = nullptr) -> StatusOr<Expression> {
-    if (!lopts.allow_subquery || !qe.Query() || qe.ArrayResult()) {
+    if (!lopts.allow_subquery || !qe.Query()) {
+      return Status::kNotImplemented;
+    }
+    if (qe.ArrayResult() &&
+        (qe.Exists() || qe.Test() != nullptr ||
+         !qe.Query()->OrderBy().empty() || qe.Query()->HasLimit() ||
+         qe.Query()->Offset() > 0 || qe.Query()->WithTies())) {
       return Status::kNotImplemented;
     }
     if (!qe.Exists() && qe.Test() != nullptr) {
@@ -2397,17 +2403,29 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
       return Status::kNotImplemented;
     }
     used_outer = used_outer || sub.used_outer;
+    const bool is_array_subq = qe.ArrayResult();
+    if (is_array_subq) {
+      const Column& elem_col = sub.output_schema.GetColumn(0);
+      if (elem_col.Type() == ValueType::kArray ||
+          elem_col.Type() == ValueType::kNull ||
+          (elem_col.Type() == ValueType::kStruct &&
+           !elem_col.HasNestedType())) {
+        return Status::kNotImplemented;
+      }
+    }
     const bool scalar_at_most_one =
-        !qe.Exists() && qe.Test() == nullptr && IsProvenAtMostOneRow(*sub.node);
-    const bool defer_uncorr_scalar = !qe.Exists() && qe.Test() == nullptr &&
-                                     !scalar_at_most_one && !sub.may_throw &&
-                                     !sub.used_outer && !in_short_circuit &&
-                                     allow_defer_uncorr_scalar;
+        !qe.Exists() && qe.Test() == nullptr &&
+        (is_array_subq || IsProvenAtMostOneRow(*sub.node));
+    const bool defer_uncorr_scalar =
+        !qe.Exists() && qe.Test() == nullptr && !is_array_subq &&
+        !scalar_at_most_one && !sub.may_throw && !sub.used_outer &&
+        !in_short_circuit && allow_defer_uncorr_scalar;
     const bool need_guard = (!qe.Exists() && qe.Test() == nullptr &&
                              !scalar_at_most_one && !defer_uncorr_scalar) ||
-                            sub.may_throw;
-    if (error_catch_depth > 0 && (sub.may_throw || qe.Test() != nullptr ||
-                                  (!qe.Exists() && !scalar_at_most_one))) {
+                            sub.may_throw || is_array_subq;
+    if (error_catch_depth > 0 &&
+        (sub.may_throw || qe.Test() != nullptr || is_array_subq ||
+         (!qe.Exists() && !scalar_at_most_one))) {
       return Status::kNotImplemented;
     }
     Expression eff_guard;
@@ -2418,9 +2436,41 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
       }
       eff_guard = cur_guard;
     }
-    if (sub.may_throw || (!qe.Exists() && !qe.Test() && !scalar_at_most_one &&
-                          !defer_uncorr_scalar)) {
+    if (sub.may_throw || is_array_subq ||
+        (!qe.Exists() && !qe.Test() && !scalar_at_most_one &&
+         !defer_uncorr_scalar)) {
       may_throw = true;
+    }
+    if (is_array_subq) {
+      const Column& elem_col = sub.output_schema.GetColumn(0);
+      const std::string elem_type = qe.ArrayElementSqlType().empty()
+                                        ? elem_col.RuntimeSqlTypeName()
+                                        : qe.ArrayElementSqlType();
+      if (elem_type.empty()) {
+        return Status::kNotImplemented;
+      }
+      const std::string in_col = "__sq_" + std::to_string(state->sq_seq++);
+      const std::string arr_col = "__sq_" + std::to_string(state->sq_seq++);
+      rename_single_output_col(&sub, in_col);
+      auto agg = std::make_shared<AggregateExpression>(
+          AggregationType::kArrayAgg, ColumnValueExp(ColumnName("", in_col)),
+          /*distinct=*/false);
+      agg->SetArrayElementSqlType(elem_type);
+      std::vector<NamedExpression> agg_targets;
+      agg_targets.emplace_back(arr_col, std::move(agg));
+      LogicalNodePtr agg_node = builder.Aggregate(
+          std::move(sub.node), {}, std::move(agg_targets), "array_subq_agg");
+      current = builder.Apply(std::move(current), std::move(agg_node),
+                              JoinKind::kSingle, nullptr, {}, false,
+                              std::move(eff_guard), "apply_array");
+      Column arr_schema_col =
+          Column::OfRuntimeSqlTypeName("ARRAY<" + elem_type + ">")
+              .value_or(Column(ColumnName("", arr_col), ValueType::kArray));
+      arr_schema_col.Name() = ColumnName("", arr_col);
+      append_synth_col(arr_col, arr_schema_col);
+      return FunctionCallExp("coalesce",
+                             {ColumnValueExp(ColumnName("", arr_col)),
+                              ConstantValueExp(Value::Array({}, elem_type))});
     }
     if (qe.Exists()) {
       while (!sub.may_throw && sub.node && PureExistsProjection(*sub.node)) {
