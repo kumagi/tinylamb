@@ -276,7 +276,7 @@ stack trace を有効にしておらず、発生箇所・原因を特定でき�
 5. `outer_to_anti`
 6. `push_filter_through_ops`
 7. `push_filter_to_scan`
-8. `tree_equivalence_propagate`
+8. `tree_equivalence_propagate` *(内部結合 conjunct `x.c (<|<=) y.d` 越しに一意スキャンスロットの `SargSet` 境界を伝播: `y.d` の上限 → `x.c`、`x.c` の下限 → `y.d`。同一厳密 `SargDomain` のみ、厳密に狭まる場合のみ追加)*
 9. `simplify_projections`
 10. `simplify_aggregates`
 11. `eliminate_redundant_distinct`

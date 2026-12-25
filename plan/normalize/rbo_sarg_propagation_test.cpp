@@ -1,0 +1,185 @@
+/** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
+
+// Live SQL regressions for the SargSet-based Stage 1b RBO reasoning:
+// inequality bound transfer across inner joins (`tree_equivalence_propagate`).
+
+#include <gtest/gtest.h>
+
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "common/random_string.hpp"
+#include "database/database.hpp"
+#include "database/transaction_context.hpp"
+#include "query/sql_engine.hpp"
+#include "type/row.hpp"
+#include "type/value.hpp"
+
+namespace tinylamb {
+namespace {
+
+class SargSql {
+ public:
+  SargSql() {
+    auto db = Database::Create("rbo_sarg_propagation_test-" + RandomString());
+    EXPECT_TRUE(db.HasValue());
+    if (db.HasValue()) {
+      db_ = db.MoveValue();
+    }
+  }
+
+  void Exec(const std::string& sql) {
+    TransactionContext ctx = db_->BeginContext();
+    SqlEngine engine(*db_);
+    StatusOr<QueryResult> r = engine.Execute(ctx, sql);
+    ASSERT_TRUE(r.HasValue()) << sql << " -> " << r.GetStatus().GetMessage();
+    r.Value().ForEach([](const Row&) {});
+    ASSERT_EQ(r.Value().GetStatus(), Status::kSuccess) << sql;
+    ASSERT_EQ(ctx.txn_.PreCommit(), Status::kSuccess) << sql;
+  }
+
+  std::vector<Row> Query(const std::string& sql) {
+    TransactionContext ctx = db_->BeginContext();
+    SqlEngine engine(*db_);
+    std::vector<Row> rows;
+    StatusOr<QueryResult> r = engine.Execute(ctx, sql);
+    EXPECT_TRUE(r.HasValue()) << sql << " -> " << r.GetStatus().GetMessage();
+    if (r.HasValue()) {
+      r.Value().ForEach([&](const Row& row) { rows.push_back(row); });
+      EXPECT_EQ(r.Value().GetStatus(), Status::kSuccess) << sql;
+    }
+    EXPECT_EQ(ctx.txn_.Abort(), Status::kSuccess);
+    return rows;
+  }
+
+  int64_t Count(const std::string& sql) {
+    const std::vector<Row> rows = Query(sql);
+    if (rows.size() != 1 || rows[0].values_.empty()) {
+      ADD_FAILURE() << sql;
+      return -1;
+    }
+    return rows[0].values_[0].value.int_value;
+  }
+
+  std::string Explain(const std::string& sql) {
+    std::string text;
+    for (const Row& row : Query("EXPLAIN " + sql)) {
+      for (const Value& v : row.values_) {
+        text += v.AsString();
+        text += "\n";
+      }
+    }
+    return text;
+  }
+
+ private:
+  std::unique_ptr<Database> db_;
+};
+
+// Values 0..11 plus NULL for every table.
+std::vector<std::optional<int64_t>> Domain() {
+  std::vector<std::optional<int64_t>> out;
+  for (int64_t v = 0; v <= 11; ++v) {
+    out.emplace_back(v);
+  }
+  out.emplace_back(std::nullopt);
+  return out;
+}
+
+void FillTable(SargSql& sql, const std::string& name, const std::string& type) {
+  sql.Exec("CREATE TABLE " + name + " (pk INT64 NOT NULL PRIMARY KEY, id " +
+           type + ");");
+  std::string insert = "INSERT INTO " + name + " VALUES ";
+  int64_t pk = 0;
+  for (const auto& v : Domain()) {
+    insert += (pk == 0 ? "(" : ", (") + std::to_string(pk) + ", " +
+              (v ? std::to_string(*v) : std::string("NULL")) + ")";
+    ++pk;
+  }
+  sql.Exec(insert + ";");
+}
+
+int64_t Brute(auto pred) {
+  int64_t n = 0;
+  for (const auto& a : Domain()) {
+    for (const auto& b : Domain()) {
+      n += (a && b && pred(*a, *b)) ? 1 : 0;
+    }
+  }
+  return n;
+}
+
+TEST(RboSargPropagationTest, InequalityBoundsCrossInnerJoin) {
+  SargSql sql;
+  FillTable(sql, "a", "INT64");
+  FillTable(sql, "b", "INT64");
+  const std::string q1 =
+      "SELECT COUNT(*) FROM a JOIN b ON a.id < b.id WHERE b.id <= 5";
+  const std::string q2 =
+      "SELECT COUNT(*) FROM a JOIN b ON a.id <= b.id WHERE a.id > 7";
+  const std::string q3 =
+      "SELECT COUNT(*) FROM a JOIN b ON b.id > a.id WHERE b.id IN (3, 6)";
+  const std::string q4 =
+      "SELECT COUNT(*) FROM a JOIN b ON a.id < b.id WHERE b.id <= 5 AND "
+      "a.id >= 5";
+  // Derived-table boundary: an unflattened derived table stays an opaque
+  // kDerivedPlan leaf (not a unique scan slot), so only results are pinned.
+  const std::string q5 =
+      "SELECT COUNT(*) FROM a JOIN (SELECT id FROM b WHERE id <= 5) d ON "
+      "a.id < d.id";
+
+  const int64_t c1 = sql.Count(q1);
+  const int64_t c2 = sql.Count(q2);
+  const int64_t c3 = sql.Count(q3);
+  const int64_t c4 = sql.Count(q4);
+  const int64_t c5 = sql.Count(q5);
+  const std::string p1 = sql.Explain(q1);
+  const std::string p2 = sql.Explain(q2);
+
+  EXPECT_EQ(c1, Brute([](int64_t x, int64_t y) { return x < y && y <= 5; }));
+  EXPECT_EQ(c2, Brute([](int64_t x, int64_t y) { return x <= y && x > 7; }));
+  EXPECT_EQ(c3, Brute([](int64_t x, int64_t y) {
+              return y > x && (y == 3 || y == 6);
+            }));
+  EXPECT_EQ(c4, 0);
+  EXPECT_EQ(c5, Brute([](int64_t x, int64_t y) { return x < y && y <= 5; }));
+  EXPECT_NE(p1.find("a.id < 5"), std::string::npos) << p1;
+  EXPECT_NE(p2.find("b.id > 7"), std::string::npos) << p2;
+}
+
+TEST(RboSargPropagationTest, InequalityBoundsFailClosed) {
+  SargSql sql;
+  FillTable(sql, "a", "INT64");
+  FillTable(sql, "b", "INT64");
+  FillTable(sql, "d", "DOUBLE");
+  // LEFT JOIN: the null-supplying side must keep all its rows.
+  const std::string left =
+      "SELECT COUNT(*) FROM a LEFT JOIN b ON a.id < b.id AND b.id <= 5";
+  // DOUBLE is not an exact SargDomain (NaN / -0.0).
+  const std::string dbl =
+      "SELECT COUNT(*) FROM d JOIN b ON d.id < b.id WHERE b.id <= 5";
+
+  const int64_t c_left = sql.Count(left);
+  const int64_t c_dbl = sql.Count(dbl);
+  const std::string p_left = sql.Explain(left);
+  const std::string p_dbl = sql.Explain(dbl);
+
+  int64_t want_left = 0;
+  for (const auto& x : Domain()) {
+    int64_t matches = 0;
+    for (const auto& y : Domain()) {
+      matches += (x && y && *x < *y && *y <= 5) ? 1 : 0;
+    }
+    want_left += matches == 0 ? 1 : matches;
+  }
+  EXPECT_EQ(c_left, want_left);
+  EXPECT_EQ(c_dbl, Brute([](int64_t x, int64_t y) { return x < y && y <= 5; }));
+  EXPECT_EQ(p_left.find("a.id < 5"), std::string::npos) << p_left;
+  EXPECT_EQ(p_dbl.find("d.id < 5"), std::string::npos) << p_dbl;
+}
+
+}  // namespace
+}  // namespace tinylamb

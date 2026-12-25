@@ -38,6 +38,7 @@
 #include "expression/op_traits.hpp"
 #include "expression/parameter_slot.hpp"
 #include "expression/rewrite.hpp"
+#include "expression/sarg_set.hpp"
 #include "expression/unary_expression.hpp"
 #include "expression/window_function_expression.hpp"
 #include "plan/cascades_rules_internal.hpp"
@@ -4532,6 +4533,109 @@ size_t SynthesizeTransitiveInnerJoinEdges(const Memo& m, LogicalNode& root) {
   return added;
 }
 
+// The SargSet the conjuncts of a unique scan slot's filter guarantee for
+// `col` (nullopt: unconstrained). Only atoms over `col` in `dom` count.
+std::optional<SargSet> ScanSlotColumnSarg(const Memo& m,
+                                          const LogicalNode& slot,
+                                          const Col& col,
+                                          const SargDomain& dom) {
+  if (!slot.scan_filter) {
+    return std::nullopt;
+  }
+  const auto meta_of = [&](const Col& c) { return rd::LookupMemoCol(m, c); };
+  std::optional<SargSet> acc;
+  for (const Expr& fc : SplitConjuncts(slot.scan_filter)) {
+    const auto atom = ParseColumnSargAtom(fc, meta_of);
+    if (atom && atom->column == col && atom->domain == dom) {
+      acc = acc ? SargSet::Intersect(*acc, atom->set) : atom->set;
+    }
+  }
+  return acc;
+}
+
+// Inequality bound transfer across one inner-join conjunct `lo (<|<=) hi`
+// over columns of two different relations sharing one exact SargDomain
+// (SargDomainOfColumn: no DOUBLE, no collation, same signedness). Every join
+// output row has a non-NULL `lo` below `hi`, so the upper hull bound `hi`'s
+// unique scan slot filter guarantees flows down to `lo`, and `lo`'s lower
+// hull bound flows up to `hi` (strict when the edge is strict or the bound
+// is exclusive). A derived bound only lands when it strictly shrinks the
+// target's own SargSet, so repeated passes reach a fixpoint over the finite
+// set of literal endpoints.
+size_t TransferInequalityBounds(const Memo& m, PropCache& props, NodePtr& node,
+                                const Expr& c, bool bl) {
+  if (!c || c->Type() != TT::kBinaryExp) {
+    return 0;
+  }
+  const auto& bin = c->AsBinaryExpression();
+  const BO op = bin.Op();
+  if (!rd::OneOf(op, BO::kLessThan, BO::kLessThanEquals, BO::kGreaterThan,
+                 BO::kGreaterThanEquals) ||
+      !rd::IsCol(bin.Left()) || !rd::IsCol(bin.Right())) {
+    return 0;
+  }
+  const bool flip = rd::OneOf(op, BO::kGreaterThan, BO::kGreaterThanEquals);
+  const Expr& lo_e = flip ? bin.Right() : bin.Left();
+  const Expr& hi_e = flip ? bin.Left() : bin.Right();
+  const Col& lo = rd::ColOf(lo_e);
+  const Col& hi = rd::ColOf(hi_e);
+  const bool strict = rd::OneOf(op, BO::kLessThan, BO::kGreaterThan);
+  if (lo.schema.empty() || hi.schema.empty() || lo.schema == hi.schema ||
+      !rd::ColumnsProvenSameEcType(m, lo, hi)) {
+    return 0;
+  }
+  const auto dom = SargDomainOfColumn(rd::LookupMemoCol(m, lo));
+  if (!dom || SargDomainOfColumn(rd::LookupMemoCol(m, hi)) != dom) {
+    return 0;
+  }
+  NodePtr* ls = LookupUniqueScanSlot(node, lo.schema);
+  NodePtr* hs = LookupUniqueScanSlot(node, hi.schema);
+  if (ls == nullptr || hs == nullptr || *ls == nullptr || *hs == nullptr) {
+    return 0;
+  }
+  const std::optional<SargSet> lo_set = ScanSlotColumnSarg(m, **ls, lo, *dom);
+  const std::optional<SargSet> hi_set = ScanSlotColumnSarg(m, **hs, hi, *dom);
+  // Builds `target <op> bound` when it strictly shrinks `base`.
+  const auto derive = [&](const Expr& target,
+                          const std::optional<SargSet>& base,
+                          const SargBound& bound, bool upper) -> Expr {
+    const BO dop = (strict || !bound.inclusive)
+                       ? (upper ? BO::kLessThan : BO::kGreaterThan)
+                       : (upper ? BO::kLessThanEquals : BO::kGreaterThanEquals);
+    const auto cand = SargSet::FromComparison(*dom, dop, bound.value);
+    if (!cand) {
+      return {};
+    }
+    const SargSet cur = base ? *base : SargSet::All(*dom);
+    if (SargSet::Intersect(cur, cand->Complement()).IsEmpty()) {
+      return {};
+    }
+    return BinaryExpressionExp(target, dop, ConstantValueExp(bound.value));
+  };
+  Expr to_lo;
+  Expr to_hi;
+  if (hi_set && !hi_set->IsEmpty() && hi_set->Intervals().back().hi) {
+    to_lo = derive(lo_e, lo_set, *hi_set->Intervals().back().hi, true);
+  }
+  if (lo_set && !lo_set->IsEmpty() && lo_set->Intervals().front().lo) {
+    to_hi = derive(hi_e, hi_set, *lo_set->Intervals().front().lo, false);
+  }
+  size_t rw = 0;
+  for (const auto& [slot, pred] :
+       {std::pair{ls, to_lo}, std::pair{hs, to_hi}}) {
+    if (!pred) {
+      continue;
+    }
+    const auto res = MergeFilterIntoScanSlot(*slot, pred, bl);
+    if (res == MergeScanResult::kMerged ||
+        res == MergeScanResult::kFoldedFalse) {
+      ++rw;
+      props.Invalidate();
+    }
+  }
+  return rw;
+}
+
 size_t TreeEquivPropRec(const Memo& m,
                         PropCache& props,  // NOLINT(misc-no-recursion)
                         NodePtr& node, bool parent_is_pure_inner = false) {
@@ -4593,6 +4697,8 @@ size_t TreeEquivPropRec(const Memo& m,
             rw += env_rw;
             props.Invalidate();
           }
+        } else {
+          rw += TransferInequalityBounds(m, props, node, c, bl);
         }
       }
     }
