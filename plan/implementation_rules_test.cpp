@@ -55,6 +55,7 @@
 #include "plan/limit_plan.hpp"
 #include "plan/merge_join_plan.hpp"
 #include "plan/order_util.hpp"
+#include "plan/output_statistics.hpp"
 #include "plan/plan.hpp"
 #include "plan/product_plan.hpp"
 #include "plan/projection_plan.hpp"
@@ -11444,6 +11445,116 @@ TEST_F(ImplementationRulesTest,
   }
 
   ASSERT_SUCCESS(tx.Abort());
+}
+
+TEST_F(ImplementationRulesTest,
+       W69JoinedStatsPropagatesFunctionalDepsRespectingOuterNullSides) {
+  const Schema lsc(
+      "l", {Column("pk", ValueType::kInt64, Constraint(Constraint::kNotNull)),
+            Column("nk", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  const Schema rsc(
+      "r", {Column("pk", ValueType::kInt64, Constraint(Constraint::kNotNull)),
+            Column("nk", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  auto make_fd = [](std::vector<size_t> det, size_t dep, bool exact = true,
+                    double deg = 1.0) {
+    stats::FunctionalDependencyStat fd;
+    fd.determinant_cols = std::move(det);
+    fd.dependent_col = dep;
+    fd.exact_full_scan = exact;
+    fd.degree = deg;
+    fd.support_rows = 100;
+    return fd;
+  };
+  auto make_side = [&](const Schema& sc) {
+    TableStatistics ts(sc);
+    auto fds = std::make_shared<std::vector<stats::FunctionalDependencyStat>>(
+        std::vector<stats::FunctionalDependencyStat>{
+            make_fd({0}, 2, /*exact=*/true, 1.0),
+            make_fd({1}, 2, /*exact=*/true, 1.0),
+            make_fd({0}, 1, /*exact=*/false, 0.9),
+        });
+    ts.Assign(
+        100,
+        {ColumnStats::FromRawParts(ValueType::kInt64, 100, 0, 100, {}, {}, {},
+                                   {}, 0.0, 0.0, 1.0, 8.0, 0, true, true),
+         ColumnStats::FromRawParts(ValueType::kInt64, 90, 10, 90, {}, {}, {},
+                                   {}, 0.0, 0.0, 1.0, 8.0, 0, true, true),
+         ColumnStats::FromRawParts(ValueType::kInt64, 100, 0, 50, {}, {}, {},
+                                   {}, 0.0, 0.0, 2.0, 8.0, 0, true, true)},
+        1, true, nullptr, std::move(fds));
+    return ts;
+  };
+  const TableStatistics ls = make_side(lsc);
+  const TableStatistics rs = make_side(rsc);
+  auto has_fd = [](const TableStatistics& ts, std::vector<size_t> det,
+                   size_t dep) {
+    const auto* fds = ts.FunctionalDeps();
+    if (fds == nullptr) {
+      return false;
+    }
+    return std::ranges::any_of(*fds, [&](const auto& fd) {
+      return fd.determinant_cols == det && fd.dependent_col == dep;
+    });
+  };
+  const std::vector<ColumnName> lk{ColumnName("l", "pk")};
+  const std::vector<ColumnName> rk{ColumnName("r", "pk")};
+
+  // Inner join preserves all FDs on both sides (right remapped by +3).
+  const TableStatistics inner =
+      plan_detail::JoinedStats(ls, lsc, rs, rsc, JoinKind::kInner, 100, lk, rk);
+  ASSERT_NE(inner.FunctionalDeps(), nullptr);
+  EXPECT_EQ(inner.FunctionalDeps()->size(), 6U);
+  EXPECT_TRUE(has_fd(inner, {0}, 2));
+  EXPECT_TRUE(has_fd(inner, {1}, 2));
+  EXPECT_TRUE(has_fd(inner, {3}, 5));
+  EXPECT_TRUE(has_fd(inner, {4}, 5));
+
+  // Left outer and Single preserve all left FDs; on right (null-supplying),
+  // keep exact NOT NULL determinant (3 -> 5), drop nullable (4 -> 5) and
+  // approximate (3 -> 4).
+  for (const JoinKind jk : {JoinKind::kLeftOuter, JoinKind::kSingle}) {
+    const TableStatistics lo =
+        plan_detail::JoinedStats(ls, lsc, rs, rsc, jk, 100, lk, rk);
+    ASSERT_NE(lo.FunctionalDeps(), nullptr);
+    EXPECT_EQ(lo.FunctionalDeps()->size(), 4U);
+    EXPECT_TRUE(has_fd(lo, {0}, 2));
+    EXPECT_TRUE(has_fd(lo, {1}, 2));
+    EXPECT_TRUE(has_fd(lo, {0}, 1));
+    EXPECT_TRUE(has_fd(lo, {3}, 5));
+    EXPECT_FALSE(has_fd(lo, {4}, 5));
+    EXPECT_FALSE(has_fd(lo, {3}, 4));
+  }
+
+  // Right outer is symmetric: left is null-supplying, right is preserved.
+  const TableStatistics ro = plan_detail::JoinedStats(
+      ls, lsc, rs, rsc, JoinKind::kRightOuter, 100, lk, rk);
+  ASSERT_NE(ro.FunctionalDeps(), nullptr);
+  EXPECT_EQ(ro.FunctionalDeps()->size(), 4U);
+  EXPECT_TRUE(has_fd(ro, {0}, 2));
+  EXPECT_FALSE(has_fd(ro, {1}, 2));
+  EXPECT_FALSE(has_fd(ro, {0}, 1));
+  EXPECT_TRUE(has_fd(ro, {3}, 5));
+  EXPECT_TRUE(has_fd(ro, {4}, 5));
+  EXPECT_TRUE(has_fd(ro, {3}, 4));
+
+  // Full outer keeps only exact NOT NULL determinant FDs from both sides.
+  const TableStatistics fo = plan_detail::JoinedStats(
+      ls, lsc, rs, rsc, JoinKind::kFullOuter, 100, lk, rk);
+  ASSERT_NE(fo.FunctionalDeps(), nullptr);
+  EXPECT_EQ(fo.FunctionalDeps()->size(), 2U);
+  EXPECT_TRUE(has_fd(fo, {0}, 2));
+  EXPECT_TRUE(has_fd(fo, {3}, 5));
+
+  // Semi, Anti, and Mark omit right-side columns/FDs and preserve left FDs.
+  for (const JoinKind jk :
+       {JoinKind::kSemi, JoinKind::kAnti, JoinKind::kMark}) {
+    const TableStatistics st =
+        plan_detail::JoinedStats(ls, lsc, rs, rsc, jk, 100, lk, rk);
+    ASSERT_NE(st.FunctionalDeps(), nullptr);
+    EXPECT_EQ(st.FunctionalDeps()->size(), 3U);
+    EXPECT_TRUE(has_fd(st, {0}, 2));
+    EXPECT_FALSE(has_fd(st, {3}, 5));
+  }
 }
 
 }  // namespace
