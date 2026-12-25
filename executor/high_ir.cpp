@@ -2,12 +2,15 @@
 #include "executor/high_ir.hpp"
 
 #include <algorithm>
+#include <cmath>
+#include <limits>
 #include <sstream>
 #include <unordered_map>
 #include <utility>
 
 #include "common/join_kind.hpp"
 #include "common/platform/process.hpp"
+#include "executor/detail/hash_join_mode.hpp"
 #include "executor/detail/high_access.hpp"
 #include "executor/detail/high_utils.hpp"
 #include "executor/detail/lowering_admission.hpp"
@@ -211,6 +214,16 @@ void BindHighProperties(const PlanBase& plan, LambOp& ins) {
     ins.label = agg.StrategyName();
     if (agg.Child() && !agg.GroupKeys().empty()) {
       spec->group_domain = agg.EmitRowCount();
+      // Preserve pre-HAVING EstimatedGroups() so HAVING selectivity does not
+      // under-size OocGroupAggSink's hash table and radix fanout.
+      const double est_groups = agg.EstimatedGroups();
+      if (std::isfinite(est_groups) && est_groups > 0.0) {
+        const double clamped = std::min(
+            est_groups,
+            static_cast<double>(std::numeric_limits<size_t>::max() / 2U));
+        spec->group_domain = std::max(spec->group_domain,
+                                      static_cast<size_t>(std::ceil(clamped)));
+      }
       // A filter on an unrelated column can retain the entire key domain.
       // Selections preserve slot identity. Stop at a change of schema.
       const PlanBase* source = agg.Child().get();
@@ -802,6 +815,9 @@ size_t Importer::Add(const Plan& binding) {
     case Kind::kSort: {
       const auto& ins = *static_cast<const SortPlan*>(p);
       order(ins.Keys(), node.attrs.emplace<LambOrdering>().keys);
+      // Forward the planner's BufferedSort / ExternalMergeSort label for
+      // EXPLAIN; OocSortSink itself spills adaptively under QueryMemoryGrant
+      // rather than enforcing a second static spill threshold.
       node.label = ins.StrategyName();
       input(ins.Child());
       break;
@@ -872,7 +888,11 @@ size_t Importer::Add(const Plan& binding) {
       join->lookup = ins.Lookup();
       join->null_safe = ins.KeyNullSafe();
       join->nested_loop = ins.PrefersBatchNestedLoop();
-      join->dynamic_filter = ins.PrefersDynamicFilter();
+      // Reconcile ProductPlan::GetHashJoinMode(): a planner-predicted spilling
+      // hybrid build must not attach an in-memory dynamic filter (runtime
+      // spilling itself remains adaptive under QueryMemoryGrant).
+      join->dynamic_filter = ins.PrefersDynamicFilter() &&
+                             ins.GetHashJoinMode() != HashJoinMode::kHybrid;
       join->semi_reduction = ins.PrefersSemiReduction();
       join->build_left = ins.BuildLeft();
       join->allow_build_side_flip = ins.AllowBuildSideFlip();

@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "common/memory_budget.hpp"
+#include "common/parallel_work.hpp"
 #include "common/platform/process.hpp"
 #include "common/scope_exit.hpp"
 #include "common/string_util.hpp"
@@ -61,8 +62,10 @@
 #include "expression/scan_access.hpp"
 #include "expression/stage_opt.hpp"
 #include "expression/unary_expression.hpp"
+#include "plan/parallel_thresholds.hpp"
 #include "table/parachute.hpp"
 #include "table/table_statistics.hpp"
+#include "table/tlcs_file.hpp"
 #include "type/collation.hpp"
 
 namespace tinylamb {
@@ -2528,14 +2531,90 @@ StatusOr<Executor> OpenVectorScan(const HighScan& scan, const string& label,
       label, schema, std::move(search_rows), std::move(search_charge)));
 }
 
+// Minimum estimated rows for pushing a row filter into a heap-only
+// ParallelTableScanSource (one vector batch; below one batch a standalone
+// FilterOp adds negligible overhead unless columnar/Parachute pushdown
+// applies).
+constexpr size_t kRowFilterPushdownMinHeapRows = kDefaultVectorSize;
+
+bool HasDownstreamParachuteJoin(std::span<const LambOp> code, size_t start_id) {
+  const bool any_parachute_scan = rg::any_of(code, [](const LambOp& op) {
+    if (op.op != HighOp::kScan || !op.Scan() || op.Scan()->table == nullptr) {
+      return false;
+    }
+    const auto tlcs = op.Scan()->table->GetBackingTlcsStore();
+    return tlcs != nullptr && tlcs->HasAuxSection(TlcsFile::kAuxTagParachute);
+  });
+  if (!any_parachute_scan) {
+    return false;
+  }
+  std::vector<size_t> queue{start_id};
+  std::vector<uint8_t> visited(code.size(), 0);
+  if (start_id < visited.size()) {
+    visited[start_id] = 1;
+  }
+  for (size_t qi = 0; qi < queue.size(); ++qi) {
+    const size_t cur = queue[qi];
+    for (size_t ui = cur + 1; ui < code.size(); ++ui) {
+      if (visited[ui] != 0) {
+        continue;
+      }
+      const bool uses_cur = rg::any_of(code[ui].inputs, [&](const auto& edge) {
+        return edge.producer == cur;
+      });
+      if (!uses_cur) {
+        continue;
+      }
+      if (code[ui].op == HighOp::kJoin) {
+        return true;
+      }
+      if (code[ui].op == HighOp::kAlias || code[ui].op == HighOp::kFilter ||
+          code[ui].op == HighOp::kMap) {
+        visited[ui] = 1;
+        queue.push_back(ui);
+      }
+    }
+  }
+  return false;
+}
+
+// Unified scan row-filter pushdown decision (decoupled from ExplainAsParallel's
+// `kParallelScanMinRows = 8,192` multi-worker threshold):
+// - Always push on parallel scans (`>= kParallelScanMinRows`)
+// - Always push on persistent TLCS-backed scans (unlocks ZoneMap block pruning
+//   below 8,192 rows and on unanalyzed TLCS tables)
+// - Always push on scans feeding a join in a Parachute-enabled query (unlocks
+//   Parachute FK parent-filter extraction via `RowFilterConjuncts()` on small
+//   dimension tables without changing EXPLAIN on non-Parachute small heap
+//   joins)
+// - Push on multi-batch heap/LSTable scans (`>= kRowFilterPushdownMinHeapRows`)
+bool ShouldPushWorkerScanFilter(const ParallelTableScanSource& ptss,
+                                const HighProgram& high, size_t filter_id,
+                                size_t input_id) {
+  if (ptss.ExplainAsParallel()) {
+    return true;
+  }
+  if (const Table* tbl = ptss.TablePtr();
+      tbl != nullptr && tbl->GetBackingTlcsStore() != nullptr) {
+    return true;
+  }
+  const auto code = high.Instructions();
+  if (HasDownstreamParachuteJoin(code, filter_id)) {
+    return true;
+  }
+  const auto& card = high.Cardinality(input_id);
+  const size_t est_rows = card.rows.value_or(card.access_rows.value_or(0));
+  return est_rows >= kRowFilterPushdownMinHeapRows;
+}
+
 }  // namespace
 
 VectorSearchStrategy ChooseVectorSearchStrategy(const Table& table,
                                                 const TableStatistics* stats,
                                                 const std::string& index_name,
                                                 const Expression& pushed_where,
-                                                size_t top_k,
-                                                size_t ef_search) {
+                                                size_t top_k, size_t ef_search,
+                                                size_t effective_dop) {
   if (!pushed_where || top_k == 0) {
     return VectorSearchStrategy::kPostFilter;
   }
@@ -2555,12 +2634,101 @@ VectorSearchStrategy ChooseVectorSearchStrategy(const Table& table,
   if (static_cast<double>(eff_ef) * sel < static_cast<double>(top_k) * 2.0) {
     return VectorSearchStrategy::kPreFilter;
   }
-  const double d_cost = 1.0 + cost_model::kDefaultWeights.expr_eval_unit * 8.0;
+  // 1. Vector dimensionality: distance compute scales linearly with dim
+  //    (normalized so dim == 128 matches the calibrated 8-unit baseline).
+  const size_t dim = (entry != nullptr && entry->dim > 0)
+                         ? static_cast<size_t>(entry->dim)
+                         : 128U;
+  const double dim_units = std::max(2.0, static_cast<double>(dim) / 16.0);
+  const double d_cost =
+      1.0 + (cost_model::kDefaultWeights.expr_eval_unit * dim_units);
+
+  // HNSW graph walk is single-threaded: O(ef_search * log2(N)) distance
+  // evaluations + random neighbor/heap fetches.
   const double post_cost =
       std::max(1.0, std::log2(std::max(2.0, n))) * static_cast<double>(eff_ef) *
-      (d_cost + cost_model::kDefaultWeights.random_heap_fetch * 0.25);
-  const double pre_cost =
-      n * cost_model::kDefaultWeights.seq_row_scan + est_matches * d_cost;
+      (d_cost + (cost_model::kDefaultWeights.random_heap_fetch * 0.25));
+
+  // 2. TLCS columnar decode + ZoneMap block pruning on `pushed_where`.
+  const Schema& schema = table.GetSchema();
+  const auto conjuncts = SplitConjuncts(pushed_where);
+  const auto compiled = relational_detail::CompileScanFilter(
+      conjuncts, schema, nullptr, /*compile_residual=*/false);
+  double scan_factor = 1.0;
+  if (const auto tlcs = table.GetBackingTlcsStore(); tlcs != nullptr) {
+    scan_factor = cost_model::kDefaultWeights.tlcs_column_decode;
+    const uint32_t blks = tlcs->BlockCount();
+    if (blks > 0) {
+      const auto int_peeks =
+          relational_detail::BuildIntegerPeeks(compiled, nullptr, schema);
+      const auto vc_peeks =
+          relational_detail::BuildVarcharPeeks(compiled, nullptr, schema);
+      if (!int_peeks.empty() || !vc_peeks.empty()) {
+        const uint32_t step = blks <= 64 ? 1 : (blks + 63) / 64;
+        uint32_t sampled = 0;
+        uint32_t matched = 0;
+        for (uint32_t b = 0; b < blks; b += step, ++sampled) {
+          if (tlcs->BlockMatchesZoneMaps(
+                  b, int_peeks.empty() ? nullptr : &int_peeks, nullptr,
+                  std::nullopt, vc_peeks.empty() ? nullptr : &vc_peeks,
+                  &schema)) {
+            ++matched;
+          }
+        }
+        if (sampled > 0) {
+          scan_factor *= std::clamp(
+              static_cast<double>(matched) / static_cast<double>(sampled), 0.05,
+              1.0);
+        }
+      }
+    }
+  }
+  double pre_scan_cost =
+      n * cost_model::kDefaultWeights.seq_row_scan * scan_factor;
+
+  // 3. Secondary index availability on `pushed_where`'s constrained columns.
+  auto constrains_slot = [&](slot_t col_slot) -> bool {
+    for (const auto& sp : compiled.simple) {
+      if (sp.column == col_slot && !sp.column_payload &&
+          sp.op != BO::kNotEquals) {
+        return true;
+      }
+    }
+    for (const auto& mp : compiled.prebuilt_membership) {
+      if (mp.column == col_slot && !mp.negated) {
+        return true;
+      }
+    }
+    return false;
+  };
+  bool has_usable_secondary_index = false;
+  for (size_t i = 0; i < table.IndexCount(); ++i) {
+    const Index& idx = table.GetIndex(i);
+    if (!idx.sc_.key_.empty() && constrains_slot(idx.sc_.key_.front())) {
+      has_usable_secondary_index = true;
+      break;
+    }
+  }
+  if (has_usable_secondary_index) {
+    const double idx_probe_unit =
+        (std::max(1.0, std::log2(std::max(2.0, n))) * 0.15) +
+        (cost_model::kDefaultWeights.random_heap_fetch * 0.5);
+    const double indexed_scan_cost = 12.0 + (est_matches * idx_probe_unit);
+    pre_scan_cost = std::min(pre_scan_cost, indexed_scan_cost);
+  }
+
+  // 4. Parallel DOP: pre-filter scan + distance evaluation parallelizes across
+  //    workers above `kParallelScanMinRows`, unlike single-threaded HNSW.
+  size_t dop = 1;
+  if (!EnvOff("TINYLAMB_DISABLE_PARALLEL_SCAN") &&
+      stats->Rows() >= kParallelScanMinRows) {
+    dop = effective_dop > 0 ? effective_dop
+                            : ParallelWorkerCount(std::max<size_t>(
+                                  1, (stats->Rows() + 16383) / 16384));
+  }
+  const double dfac =
+      dop <= 1 ? 1.0 : (1.0 / cost_model::ParallelSpeedup(dop, 0.85));
+  const double pre_cost = (pre_scan_cost + (est_matches * d_cost)) * dfac;
   return pre_cost <= post_cost ? VectorSearchStrategy::kPreFilter
                                : VectorSearchStrategy::kPostFilter;
 }
@@ -3501,7 +3669,9 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
           enforced = idx->EnforcesIntegerPredicate(ins.predicate);
         }
       } else if (auto* ptss = Dyn<ParallelTableScanSource>(out->source.get());
-                 ptss != nullptr && ptss->ExplainAsParallel() &&
+                 ptss != nullptr &&
+                 ShouldPushWorkerScanFilter(*ptss, high, id,
+                                            ins.inputs.front().producer) &&
                  !EnvOff("TINYLAMB_DISABLE_WORKER_SCAN_FILTER") &&
                  !ContainsQuery(ins.predicate) && StageEvalEnabled()) {
         // Only LambEditor can prove a redundant filter. An existing worker

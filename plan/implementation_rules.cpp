@@ -5601,9 +5601,32 @@ SortMemoryPolicy MakeSortMem(const Schema& sc, const RC& ctx) {
   return MakeMemPolicy<SortMemoryPolicy>(sc, ctx, kSortDefaultMemoryBudgetBytes,
                                          kSortEstimatedRowBytes);
 }
-AggregateMemoryPolicy MakeAggMem(const Schema& sc, const RC& ctx) {
-  return MakeMemPolicy<AggregateMemoryPolicy>(
+// Computes the aggregate memory policy including a calibrated power-of-2
+// `spill_partition_count` (1 when estimated groups fit in budget, 4..64 when
+// spilling, aligned with OocGroupAggSink's radix partition ceiling).
+AggregateMemoryPolicy MakeAggMem(
+    const Schema& sc, const RC& ctx,
+    std::optional<double> est_groups = std::nullopt) {
+  auto m = MakeMemPolicy<AggregateMemoryPolicy>(
       sc, ctx, kAggregateDefaultMemoryBudgetBytes, kAggregateEstimatedRowBytes);
+  if (est_groups.has_value() && *est_groups >= 0.0 &&
+      std::isfinite(*est_groups)) {
+    const size_t cap = AggregateGroupCapacity(m);
+    if (cap == std::numeric_limits<size_t>::max() ||
+        *est_groups <= static_cast<double>(cap)) {
+      m.spill_partition_count = 1;
+    } else {
+      const double target_cap = std::max(1.0, static_cast<double>(cap) * 0.5);
+      const size_t need =
+          static_cast<size_t>(std::ceil(*est_groups / target_cap));
+      size_t parts = 4;
+      while (parts < 64 && parts < need) {
+        parts <<= 1U;
+      }
+      m.spill_partition_count = std::clamp<size_t>(parts, 4, 64);
+    }
+  }
+  return m;
 }
 double SpillCost(c::OperatorCostKind k, double rows, const auto& m) {
   return c::EstimateMemorySpillCost(
@@ -9931,7 +9954,7 @@ Alts ImplAggregation(const RuleArgs& a) {
   pl.aggregates = targets;
   pl.having = (a.le.predicate && *a.le.predicate) ? *a.le.predicate : nullptr;
   pl.estimated_groups = orows;
-  pl.memory = MakeAggMem(csc, a.ctx);
+  pl.memory = MakeAggMem(csc, a.ctx, orows);
   double carg = 0.0;
   bool has_partial_mode = false;
   bool has_noncompact_partial_mode = false;

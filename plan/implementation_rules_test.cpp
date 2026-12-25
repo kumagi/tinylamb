@@ -8617,5 +8617,73 @@ TEST_F(ImplementationRulesTest,
   ASSERT_SUCCESS(rtx.Abort());
 }
 
+TEST_F(ImplementationRulesTest,
+       HashAggregateSpillPartitionCountAdaptsToEstimatedGroupsAndBudget) {
+  const std::string tname = "agg_part_t_" + RandomString();
+  const Schema sc(
+      tname, {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  TransactionContext tx = db_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_->CreateTable(tx, sc));
+  ASSERT_SUCCESS(tx.PreCommit());
+
+  auto make_leaf = [&](size_t rows, size_t ndv) {
+    TableStatistics ts(sc);
+    ts.Assign(rows, {ColumnStats::FromRawParts(ValueType::kInt64, rows, 0, ndv,
+                                               {}, {}, {}, {}, 0.0),
+                     ColumnStats::FromRawParts(ValueType::kInt64, rows, 0, rows,
+                                               {}, {}, {}, {}, 0.0)});
+    return std::make_shared<FullScanPlan>(tbl, ts);
+  };
+  Memo memo;
+  const GroupId g = memo.Build({tname});
+  const GroupId ga = memo.EnsureDerivedGroup({tname}, "agg");
+  LogicalExpression le{
+      .operation = LogicalOperator::kAggregation,
+      .children = {g},
+      .target_list = {
+          NamedExpression("k", ColumnValueExp(ColumnName(tname, "k"))),
+          NamedExpression("s",
+                          AggregateExpressionExp(
+                              AggregationType::kSum,
+                              ColumnValueExp(ColumnName(tname, "v")), false))},
+      .grouping_sets = {ColumnValueExp(ColumnName(tname, "k"))}};
+
+  RuleContext rctx;
+  rctx.effective_dop = 1;
+  rctx.operator_memory_budget_bytes = size_t{1} << 20;  // 1 MiB.
+
+  // Small group count (500) fitting in 1 MiB => SpillPartitionCount() == 1.
+  const Plan fit_leaf = make_leaf(500, 500);
+  const auto fit_alts =
+      FindRule("aggregation")
+          .Apply(
+              memo, ga, le,
+              {BestPlan{.plan = fit_leaf, .estimated_rows = 500.0, .group = g}},
+              PhysicalProperties{}, rctx);
+  ASSERT_FALSE(fit_alts.empty());
+  const auto* fit_agg =
+      dynamic_cast<const HashAggregatePlan*>(fit_alts[0].plan.get());
+  ASSERT_NE(fit_agg, nullptr);
+  EXPECT_EQ(fit_agg->SpillPartitionCount(), 1U);
+
+  // Large group count (200k) exceeding 64 KiB => power-of-2 in [4, 64].
+  rctx.operator_memory_budget_bytes = size_t{64} << 10;  // 64 KiB.
+  const Plan spill_leaf = make_leaf(200000, 200000);
+  const auto spill_alts = FindRule("aggregation")
+                              .Apply(memo, ga, le,
+                                     {BestPlan{.plan = spill_leaf,
+                                               .estimated_rows = 200000.0,
+                                               .group = g}},
+                                     PhysicalProperties{}, rctx);
+  ASSERT_FALSE(spill_alts.empty());
+  const auto* spill_agg =
+      dynamic_cast<const HashAggregatePlan*>(spill_alts[0].plan.get());
+  ASSERT_NE(spill_agg, nullptr);
+  const size_t parts = spill_agg->SpillPartitionCount();
+  EXPECT_GE(parts, 4U);
+  EXPECT_LE(parts, 64U);
+  EXPECT_EQ(parts & (parts - 1U), 0U);
+}
+
 }  // namespace
 }  // namespace tinylamb

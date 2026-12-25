@@ -32,6 +32,8 @@
 #include "common/test_util.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
+#include "executor/detail/hash_join_mode.hpp"
+#include "executor/detail/high_access.hpp"
 #include "executor/detail/high_program.hpp"
 #include "executor/detail/pipeline/ooc_sinks.hpp"
 #include "executor/detail/pipeline/pipeline_ir.hpp"
@@ -51,6 +53,7 @@
 #include "expression/unary_expression.hpp"
 #include "plan/aggregation_plan.hpp"
 #include "plan/full_scan_plan.hpp"
+#include "plan/product_plan.hpp"
 #include "plan/projection_plan.hpp"
 #include "plan/relation_rename_plan.hpp"
 #include "plan/selection_plan.hpp"
@@ -8246,6 +8249,330 @@ TEST(PipelineP3aTest,
                                 PipelineContext::ReclaimCause::kFailedPull));
   EXPECT_GT(fp_ctx.grant.GrantedBytes(), size_t{256} << 10);
   EXPECT_FALSE(sink->spilled);
+}
+
+TEST(PipelineP3aTest, HighIrReconcilesHybridJoinModeAndPreHavingGroupDomain) {
+  const Schema ls(
+      "l", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  const Schema rs("r", {Column("k", ValueType::kInt64)});
+  const Plan lp = std::make_shared<ValuesPlan>(ls, std::vector<Row>{});
+  const Plan rp = std::make_shared<ValuesPlan>(rs, std::vector<Row>{});
+
+  auto make_join = [&](HashJoinMode mode) {
+    auto pp = std::make_shared<ProductPlan>(
+        lp, std::vector<ColumnName>{ColumnName("l", "k")}, rp,
+        std::vector<ColumnName>{ColumnName("r", "k")}, mode, JoinKind::kInner);
+    pp->PreferDynamicFilter(/*build_left=*/false);
+    return pp;
+  };
+  const HighProgram mem_prog = ImportHigh(make_join(HashJoinMode::kInMemory));
+  const HighProgram hyb_prog = ImportHigh(make_join(HashJoinMode::kHybrid));
+  ASSERT_SUCCESS(mem_prog.GetStatus());
+  ASSERT_SUCCESS(hyb_prog.GetStatus());
+  ASSERT_TRUE(mem_prog.Instructions().back().Join());
+  ASSERT_TRUE(hyb_prog.Instructions().back().Join());
+  EXPECT_TRUE(mem_prog.Instructions().back().Join()->dynamic_filter);
+  EXPECT_FALSE(hyb_prog.Instructions().back().Join()->dynamic_filter);
+
+  // HashAggregate with HAVING retains pre-HAVING EstimatedGroups() in
+  // LambReduceSpec::group_domain rather than post-HAVING EmitRowCount().
+  AggregatePayload payload;
+  payload.group_keys = {{"k", ColumnValueExp(ColumnName("l", "k"))}};
+  payload.aggregates = {
+      {"s", std::make_shared<AggregateExpression>(
+                AggregationType::kSum, ColumnValueExp(ColumnName("l", "v")))}};
+  payload.having = BinaryExpressionExp(ColumnValueExp(ColumnName("", "s")),
+                                       BinaryOperation::kGreaterThan,
+                                       ConstantValueExp(Value(int64_t{100})));
+  payload.estimated_groups = 25000.0;
+  const Plan agg = std::make_shared<HashAggregatePlan>(lp, std::move(payload));
+  const HighProgram agg_prog = ImportHigh(agg);
+  ASSERT_SUCCESS(agg_prog.GetStatus());
+  const auto& reduce_op = agg_prog.Instructions().back();
+  ASSERT_TRUE(reduce_op.ReduceSpec());
+  EXPECT_GE(reduce_op.ReduceSpec()->group_domain, 25000U);
+}
+
+TEST(PipelineP3aTest, WorkerScanRowFilterPushdownUnifiedThresholdAndTlcsJoin) {
+  if (!StageEvalEnabled()) GTEST_SKIP();
+  const ScopedEnvVar parallel("TINYLAMB_DISABLE_PARALLEL_SCAN", nullptr);
+  const ScopedEnvVar worker("TINYLAMB_DISABLE_WORKER_SCAN_FILTER", nullptr);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("scan_thresh_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  const Schema sc("t", {Column("id", ValueType::kInt64,
+                               Constraint(Constraint::kPrimaryKey)),
+                        Column("k", ValueType::kInt64)});
+  const Schema rsc("r", {Column("id", ValueType::kInt64),
+                         Column("t_id", ValueType::kInt64)});
+  {
+    auto w = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, t, db->CreateTable(w, sc));
+    ASSIGN_OR_ASSERT_FAIL(Table, r, db->CreateTable(w, rsc));
+    for (int64_t i = 0; i < 16; ++i) {
+      ASSERT_SUCCESS(
+          t.Insert(w.txn_, Row({Value(i), Value(i % 4)})).GetStatus());
+      ASSERT_SUCCESS(r.Insert(w.txn_, Row({Value(i), Value(i)})).GetStatus());
+    }
+    ASSERT_SUCCESS(
+        db->SetTableForeignKeys(w, "r",
+                                {TableForeignKey{.name = "fk_t",
+                                                 .child_columns = {"t_id"},
+                                                 .parent_table = "t",
+                                                 .parent_columns = {"id"},
+                                                 .enforced = true}}));
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  auto reader = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, reader.GetTable("t"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, rtbl, reader.GetTable("r"));
+  const Expression pred = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("t", "k")), BinaryOperation::kEquals,
+      ConstantValueExp(Value(int64_t{1})));
+
+  // 1. Standalone heap scan with 16 rows (< 1,024) stays on FilterOp.
+  {
+    const auto small_st = TableStatistics(sc).ScaleToRows(16);
+    const auto plan = std::make_shared<SelectionPlan>(
+        std::make_shared<FullScanPlan>(*tbl, small_st), pred, small_st);
+    ASSIGN_OR_ASSERT_FAIL(PipelineGraph, g,
+                          PipelineLowering::Lower(plan, reader));
+    const auto* src = dynamic_cast<const ParallelTableScanSource*>(
+        g.stages.back().source.get());
+    ASSERT_NE(src, nullptr);
+    EXPECT_FALSE(src->HasRowFilter());
+  }
+
+  // 2. Multi-batch heap scan (2,048 rows >= 1,024, still < 8,192) pushes
+  //    row filter even though ExplainAsParallel() is false.
+  {
+    const auto mid_st = TableStatistics(sc).ScaleToRows(2048);
+    const auto plan = std::make_shared<SelectionPlan>(
+        std::make_shared<FullScanPlan>(*tbl, mid_st), pred, mid_st);
+    ASSIGN_OR_ASSERT_FAIL(PipelineGraph, g,
+                          PipelineLowering::Lower(plan, reader));
+    const auto* src = dynamic_cast<const ParallelTableScanSource*>(
+        g.stages.back().source.get());
+    ASSERT_NE(src, nullptr);
+    EXPECT_FALSE(src->ExplainAsParallel());
+    EXPECT_TRUE(src->HasRowFilter());
+  }
+
+  // 3. Small heap join without any Parachute TLCS peer stays on FilterOp; once
+  //    child `r` is compacted to TLCS with Parachute aux, the 16-row parent
+  //    `t` pushes SetRowFilter so AttachParachuteDirection sees its predicates.
+  {
+    const auto small_st = TableStatistics(sc).ScaleToRows(16);
+    const auto rst = TableStatistics(rsc).ScaleToRows(16);
+    const auto sel = std::make_shared<SelectionPlan>(
+        std::make_shared<FullScanPlan>(*tbl, small_st), pred, small_st);
+    const auto rscan = std::make_shared<FullScanPlan>(*rtbl, rst);
+    const auto join = std::make_shared<ProductPlan>(
+        rscan, std::vector<ColumnName>{ColumnName("r", "t_id")}, sel,
+        std::vector<ColumnName>{ColumnName("t", "id")}, HashJoinMode::kInMemory,
+        JoinKind::kInner);
+    ASSIGN_OR_ASSERT_FAIL(PipelineGraph, g,
+                          PipelineLowering::Lower(join, reader));
+    bool found_t_with_filter = false;
+    for (const auto& stage : g.stages) {
+      const auto* src =
+          dynamic_cast<const ParallelTableScanSource*>(stage.source.get());
+      if (src != nullptr && src->TablePtr() != nullptr &&
+          src->TablePtr()->GetSchema().Name() == "t") {
+        found_t_with_filter = src->HasRowFilter();
+      }
+    }
+    EXPECT_FALSE(found_t_with_filter);
+  }
+  ASSERT_SUCCESS(reader.Abort());
+  {
+    auto stx = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(stx, "r", false, true, false));
+    ASSERT_SUCCESS(stx.PreCommit());
+  }
+  auto reader_para = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl_p,
+                        reader_para.GetTable("t"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, rtbl_p,
+                        reader_para.GetTable("r"));
+  ASSERT_NE(rtbl_p->GetBackingTlcsStore(), nullptr);
+  ASSERT_TRUE(
+      rtbl_p->GetBackingTlcsStore()->HasAuxSection(TlcsFile::kAuxTagParachute));
+  {
+    const auto small_st = TableStatistics(sc).ScaleToRows(16);
+    const auto rst = TableStatistics(rsc).ScaleToRows(16);
+    const auto sel = std::make_shared<SelectionPlan>(
+        std::make_shared<FullScanPlan>(*tbl_p, small_st), pred, small_st);
+    const auto rscan = std::make_shared<FullScanPlan>(*rtbl_p, rst);
+    const auto join = std::make_shared<ProductPlan>(
+        rscan, std::vector<ColumnName>{ColumnName("r", "t_id")}, sel,
+        std::vector<ColumnName>{ColumnName("t", "id")}, HashJoinMode::kInMemory,
+        JoinKind::kInner);
+    ASSIGN_OR_ASSERT_FAIL(PipelineGraph, g,
+                          PipelineLowering::Lower(join, reader_para));
+    bool found_t_with_filter = false;
+    for (const auto& stage : g.stages) {
+      const auto* src =
+          dynamic_cast<const ParallelTableScanSource*>(stage.source.get());
+      if (src != nullptr && src->TablePtr() != nullptr &&
+          src->TablePtr()->GetSchema().Name() == "t") {
+        found_t_with_filter = src->HasRowFilter();
+      }
+    }
+    EXPECT_TRUE(found_t_with_filter);
+  }
+
+  // 4. TLCS-backed table below 8,192 rows pushes row filter to unlock ZoneMap
+  //    block pruning.
+  ASSERT_SUCCESS(reader_para.Abort());
+  {
+    auto stx = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(stx, "t", false, true, false));
+    ASSERT_SUCCESS(stx.PreCommit());
+  }
+  auto reader2 = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tlcs_tbl,
+                        reader2.GetTable("t"));
+  ASSERT_NE(tlcs_tbl->GetBackingTlcsStore(), nullptr);
+  {
+    const auto small_st = TableStatistics(sc).ScaleToRows(16);
+    const auto plan = std::make_shared<SelectionPlan>(
+        std::make_shared<FullScanPlan>(*tlcs_tbl, small_st), pred, small_st);
+    ASSIGN_OR_ASSERT_FAIL(PipelineGraph, g,
+                          PipelineLowering::Lower(plan, reader2));
+    const auto* src = dynamic_cast<const ParallelTableScanSource*>(
+        g.stages.back().source.get());
+    ASSERT_NE(src, nullptr);
+    EXPECT_FALSE(src->ExplainAsParallel());
+    EXPECT_TRUE(src->HasRowFilter());
+  }
+  ASSERT_SUCCESS(reader2.Abort());
+}
+
+TEST(PipelineP3aTest,
+     ChooseVectorSearchStrategyFactorsDimTlcsZoneMapSecondaryIndexAndDop) {
+  const ScopedEnvVar parallel("TINYLAMB_DISABLE_PARALLEL_SCAN", nullptr);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("vec_strat_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+
+  auto make_vec_table = [&](const std::string& name, uint16_t dim,
+                            bool add_sec_index) {
+    Column vcol("emb", ValueType::kBytes);
+    vcol.SetVectorDimension(dim);
+    const Schema sc(name, {Column("id", ValueType::kInt64),
+                           Column("cat", ValueType::kInt64), vcol});
+    auto w = db->BeginContext();
+    EXPECT_SUCCESS(db->CreateTable(w, sc).GetStatus());
+    EXPECT_SUCCESS(db->CreateVectorIndex(
+        w, name, IndexSchema("vidx", {2}, {}, IndexMode::kNonUnique)));
+    if (add_sec_index) {
+      EXPECT_SUCCESS(db->CreateIndex(w, name, IndexSchema("idx_cat", {1})));
+    }
+    EXPECT_SUCCESS(w.PreCommit());
+    return sc;
+  };
+  auto make_stats = [](const Schema& sc, size_t rows, size_t cat_ndv) {
+    TableStatistics ts(sc);
+    ts.Assign(rows, {ColumnStats::FromRawParts(ValueType::kInt64, rows, 0, rows,
+                                               {}, {}, {}, {}, 0.0),
+                     ColumnStats::FromRawParts(ValueType::kInt64, rows, 0,
+                                               cat_ndv, {}, {}, {}, {}, 0.0),
+                     ColumnStats::FromRawParts(ValueType::kBytes, rows, 0, rows,
+                                               {}, {}, {}, {}, 0.0)});
+    return ts;
+  };
+
+  const Schema sc_low = make_vec_table("v_low", 16, false);
+  const Schema sc_high = make_vec_table("v_high", 1536, false);
+  const Schema sc_unidx = make_vec_table("v_unidx", 128, false);
+  const Schema sc_idx = make_vec_table("v_idx", 128, true);
+
+  // Build a 2-block TLCS table (35,000 rows > 32,768) where block 0 has
+  // cat in [1..19] and block 1 has cat == 0, so `cat = 0` skips block 0 via
+  // TLCS ZoneMaps (default dim=128 matches `v_unidx` for a direct A/B check).
+  const Schema sc_tlcs("v_tlcs", {Column("id", ValueType::kInt64),
+                                  Column("cat", ValueType::kInt64),
+                                  Column("emb", ValueType::kBytes)});
+  {
+    auto w = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, t, db->CreateTable(w, sc_tlcs));
+    for (int64_t i = 0; i < 35000; ++i) {
+      const int64_t cat = (i < 32768) ? (1 + (i % 19)) : 0;
+      ASSERT_SUCCESS(
+          t.Insert(w.txn_, Row({Value(i), Value(cat), Value()})).GetStatus());
+    }
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  {
+    auto stx = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(stx, "v_tlcs", false, true, false));
+    ASSERT_SUCCESS(stx.PreCommit());
+  }
+
+  auto r = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, t_low, r.GetTable("v_low"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, t_high, r.GetTable("v_high"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, t_unidx, r.GetTable("v_unidx"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, t_idx, r.GetTable("v_idx"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, t_tlcs, r.GetTable("v_tlcs"));
+  ASSERT_NE(t_tlcs->GetBackingTlcsStore(), nullptr);
+  ASSERT_GT(t_tlcs->GetBackingTlcsStore()->BlockCount(), 1U);
+
+  auto cat_eq = [](const std::string& tbl_name, int64_t val) {
+    return BinaryExpressionExp(ColumnValueExp(ColumnName(tbl_name, "cat")),
+                               BinaryOperation::kEquals,
+                               ConstantValueExp(Value(val)));
+  };
+
+  // 1. Vector dimensionality: at N=10k, sel=0.05 (500 matches), ef=200,
+  //    low-dim (16) prefers PostFilter HNSW whereas high-dim (1536) prefers
+  //    PreFilter because HNSW's extra distance ops outweigh the scan.
+  const TableStatistics st_low = make_stats(sc_low, 10000, 20);
+  const TableStatistics st_high = make_stats(sc_high, 10000, 20);
+  EXPECT_EQ(ChooseVectorSearchStrategy(*t_low, &st_low, "vidx",
+                                       cat_eq("v_low", 1), 5, 200, 1),
+            VectorSearchStrategy::kPostFilter);
+  EXPECT_EQ(ChooseVectorSearchStrategy(*t_high, &st_high, "vidx",
+                                       cat_eq("v_high", 1), 5, 200, 1),
+            VectorSearchStrategy::kPreFilter);
+
+  // 2. Secondary index availability: at N=50k, sel=0.02 (1,000 matches),
+  //    ef=500, unindexed table prefers PostFilter while secondary index on
+  //    `cat` flips to PreFilter.
+  const TableStatistics st_unidx = make_stats(sc_unidx, 50000, 50);
+  const TableStatistics st_idx = make_stats(sc_idx, 50000, 50);
+  EXPECT_EQ(ChooseVectorSearchStrategy(*t_unidx, &st_unidx, "vidx",
+                                       cat_eq("v_unidx", 1), 5, 500, 1),
+            VectorSearchStrategy::kPostFilter);
+  EXPECT_EQ(ChooseVectorSearchStrategy(*t_idx, &st_idx, "vidx",
+                                       cat_eq("v_idx", 1), 5, 500, 1),
+            VectorSearchStrategy::kPreFilter);
+
+  // 3. TLCS ZoneMap pruning: at N=35k, sel=0.05, ef=250, heap prefers
+  //    PostFilter, whereas TLCS with `cat = 0` skipping block 0 flips to
+  //    PreFilter.
+  const TableStatistics st_heap_35k = make_stats(sc_unidx, 35000, 20);
+  const TableStatistics st_tlcs_35k = make_stats(sc_tlcs, 35000, 20);
+  EXPECT_EQ(ChooseVectorSearchStrategy(*t_unidx, &st_heap_35k, "vidx",
+                                       cat_eq("v_unidx", 0), 5, 250, 1),
+            VectorSearchStrategy::kPostFilter);
+  EXPECT_EQ(ChooseVectorSearchStrategy(*t_tlcs, &st_tlcs_35k, "vidx",
+                                       cat_eq("v_tlcs", 0), 5, 250, 1),
+            VectorSearchStrategy::kPreFilter);
+
+  // 4. Parallel DOP: at N=20k, sel=0.10, ef=200, DOP=1 prefers PostFilter
+  //    while DOP=8 parallelizes PreFilter scan+distance and flips to
+  //    PreFilter.
+  const TableStatistics st_20k = make_stats(sc_unidx, 20000, 10);
+  EXPECT_EQ(ChooseVectorSearchStrategy(*t_unidx, &st_20k, "vidx",
+                                       cat_eq("v_unidx", 1), 5, 200, 1),
+            VectorSearchStrategy::kPostFilter);
+  EXPECT_EQ(ChooseVectorSearchStrategy(*t_unidx, &st_20k, "vidx",
+                                       cat_eq("v_unidx", 1), 5, 200, 8),
+            VectorSearchStrategy::kPreFilter);
+
+  ASSERT_SUCCESS(r.Abort());
 }
 
 }  // namespace
