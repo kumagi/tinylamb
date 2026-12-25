@@ -5724,9 +5724,11 @@ std::unique_ptr<LambOp> LambExecutionFrame::Instantiate(
   return instance;
 }
 
-Status HighLowering::LowerHigh(const HighQuery& query, TransactionContext& ctx,
-                               PipelineGraph* graph,
-                               const LambExecutionFrame* frame) {
+namespace {
+
+Status LowerHighImpl(const HighQuery& query, TransactionContext& ctx,
+                     PipelineGraph* graph, const LambExecutionFrame* frame,
+                     UnprunedFactCollector* unpruned_facts) {
   if (frame && (!frame->bind || !query.CanRetain()))
     return Status::kInvalidArgument;
   if (!graph) return Status::kInvalidArgument;
@@ -5845,6 +5847,37 @@ Status HighLowering::LowerHigh(const HighQuery& query, TransactionContext& ctx,
         }
       }
     }
+    if (unpruned_facts != nullptr && !graph->state_plan &&
+        xfer.source != nullptr && *edge.input < high.Instructions().size()) {
+      const bool targeted_by_prior_transfer = rg::any_of(
+          standalone_sinks,
+          [&](const auto& pair) { return pair.second->target == edge.source; });
+      const LambOp& xfer_ins = high.Instructions()[*edge.input];
+      const bool is_peek_scan = xfer_ins.op == HighOp::kScan &&
+                                xfer_ins.Scan() &&
+                                !xfer_ins.Scan()->peek.empty();
+      if (!targeted_by_prior_transfer && xfer_ins.resource_id != 0 &&
+          !is_peek_scan &&
+          !unpruned_facts->pre_rf_transfer_counters.contains(
+              xfer_ins.resource_id)) {
+        PipelineOperator* anchor_op = nullptr;
+        for (auto oit = xfer.operators.rbegin(); oit != xfer.operators.rend();
+             ++oit) {
+          if (*oit != nullptr && !(*oit)->IsPassThrough()) {
+            anchor_op = oit->get();
+            break;
+          }
+        }
+        auto* slot = anchor_op != nullptr
+                         ? anchor_op->MutableRuntimeFactCounter()
+                         : xfer.source->MutableRuntimeFactCounter();
+        if (*slot == nullptr) {
+          *slot = make_shared<RuntimeFactCounter>();
+        }
+        unpruned_facts->pre_rf_transfer_counters.emplace(xfer_ins.resource_id,
+                                                         *slot);
+      }
+    }
     vector<size_t> key_est_ndv(edge.src_key_slots.size(), 0);
     const size_t src_est_rows = high.Cardinality(*edge.input).rows.value_or(0);
     for (size_t ki = 0; ki < edge.src_key_slots.size(); ++ki) {
@@ -5953,6 +5986,95 @@ Status HighLowering::LowerHigh(const HighQuery& query, TransactionContext& ctx,
       }
     }
   }
+  if (unpruned_facts != nullptr && !graph->state_plan &&
+      !standalone_sinks.empty()) {
+    const auto code = high.Instructions();
+    const bool has_limit_or_topn = rg::any_of(code, [](const LambOp& op) {
+      return op.op == HighOp::kSlice || op.op == HighOp::kTopN;
+    });
+    if (!has_limit_or_topn) {
+      // Transitive closure of standalone RPT transfer edges: for every leaf
+      // `target`, `rpt_sources_of[target]` holds all source leaves whose
+      // semijoin filter can prune `target` (directly or via transfer chains).
+      std::unordered_map<uint64_t, std::unordered_set<uint64_t>> rpt_sources_of;
+      for (const auto& [sink, edge] : standalone_sinks) {
+        (void)sink;
+        if (edge->source != 0 && edge->target != 0) {
+          rpt_sources_of[edge->target].insert(edge->source);
+        }
+      }
+      bool changed = true;
+      while (changed) {
+        changed = false;
+        for (auto& [tgt, srcs] : rpt_sources_of) {
+          std::vector<uint64_t> to_add;
+          for (uint64_t s : srcs) {
+            if (const auto sit = rpt_sources_of.find(s);
+                sit != rpt_sources_of.end()) {
+              for (uint64_t upstream : sit->second) {
+                if (!srcs.contains(upstream)) to_add.push_back(upstream);
+              }
+            }
+          }
+          for (uint64_t u : to_add) {
+            if (srcs.insert(u).second) changed = true;
+          }
+        }
+      }
+      // Collect per-instruction subtree resource_ids and leaf resource_ids.
+      vector<std::unordered_set<uint64_t>> sub_rids(code.size());
+      vector<std::unordered_set<uint64_t>> sub_leaves(code.size());
+      for (size_t i = 0; i < code.size(); ++i) {
+        if (code[i].resource_id != 0) {
+          sub_rids[i].insert(code[i].resource_id);
+          if (IsStreamingLeaf(code[i].op)) {
+            sub_leaves[i].insert(code[i].resource_id);
+          }
+        }
+        for (const auto& in_edge : code[i].inputs) {
+          if (in_edge.producer < i) {
+            sub_rids[i].insert(sub_rids[in_edge.producer].begin(),
+                               sub_rids[in_edge.producer].end());
+            sub_leaves[i].insert(sub_leaves[in_edge.producer].begin(),
+                                 sub_leaves[in_edge.producer].end());
+          }
+        }
+      }
+      for (size_t i = 0; i < code.size(); ++i) {
+        const uint64_t rid = code[i].resource_id;
+        if (rid == 0 || sub_leaves[i].size() < 2) continue;
+        bool any_standalone_rpt_in_sub = false;
+        bool all_internal = true;
+        for (uint64_t leaf : sub_leaves[i]) {
+          const auto sit = rpt_sources_of.find(leaf);
+          if (sit == rpt_sources_of.end()) continue;
+          any_standalone_rpt_in_sub = true;
+          for (uint64_t src : sit->second) {
+            if (!sub_leaves[i].contains(src)) {
+              all_internal = false;
+              break;
+            }
+          }
+          if (!all_internal) break;
+        }
+        if (!any_standalone_rpt_in_sub || !all_internal) continue;
+        UnprunedFactCollector::InternalRptNodeCheck chk;
+        chk.subtree_rids = sub_rids[i];
+        for (uint64_t leaf : sub_leaves[i]) {
+          if (const auto mit = tracker.main_leaf_sources.find(leaf);
+              mit != tracker.main_leaf_sources.end()) {
+            for (const auto& src : mit->second) {
+              if (src != nullptr &&
+                  *src->MutableRuntimeFactCounter() != nullptr) {
+                chk.leaf_counters.push_back(*src->MutableRuntimeFactCounter());
+              }
+            }
+          }
+        }
+        unpruned_facts->internal_rpt_checks.try_emplace(rid, std::move(chk));
+      }
+    }
+  }
   for (const HighTransfer& edge : query.transfers) {
     if (!edge.build) continue;
     const auto jb_it = tracker.join_builds.find(edge.build);
@@ -6009,7 +6131,7 @@ Status HighLowering::LowerHigh(const HighQuery& query, TransactionContext& ctx,
             std::move(output.operators), nullptr);
   graph->output_schema = std::move(output.schema);
   FinalizePartitionChains(graph, chain_stages);
-  FinalizeGraphPasses(query.memory, graph);
+  HighLowering::FinalizeGraphPasses(query.memory, graph);
   // Re-evaluate the scalar grant exception against each new activation.
   // Pure ungrouped scalar aggregates without DISTINCT/collection state hold
   // O(1) state per worker and do not need a pre-reserved query grant, whether
@@ -6032,6 +6154,20 @@ Status HighLowering::LowerHigh(const HighQuery& query, TransactionContext& ctx,
     graph->min_grant_bytes = 0;
   }
   return Status::kSuccess;
+}
+
+}  // namespace
+
+Status HighLowering::LowerHigh(const HighQuery& query, TransactionContext& ctx,
+                               PipelineGraph* graph,
+                               const LambExecutionFrame* frame) {
+  return LowerHighImpl(query, ctx, graph, frame, /*unpruned_facts=*/nullptr);
+}
+
+Status PipelineLowering::LowerHighWithUnprunedFacts(
+    const HighQuery& query, TransactionContext& ctx, PipelineGraph* graph,
+    UnprunedFactCollector* unpruned_facts, const LambExecutionFrame* frame) {
+  return LowerHighImpl(query, ctx, graph, frame, unpruned_facts);
 }
 
 void HighLowering::FinalizeGraphPasses(const HighMemory& memory,

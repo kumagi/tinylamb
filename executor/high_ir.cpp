@@ -417,7 +417,12 @@ StatusOr<PipelineGraph> PipelineLowering::Lower(
     graph.SetAutoDop(query.memory);
   else
     graph.requested_dop = options.requested_dop;
-  RETURN_IF_FAIL(LowerHigh(query, ctx, &graph));
+  if (options.unpruned_facts != nullptr) {
+    RETURN_IF_FAIL(LowerHighWithUnprunedFacts(query, ctx, &graph,
+                                              options.unpruned_facts.get()));
+  } else {
+    RETURN_IF_FAIL(LowerHigh(query, ctx, &graph));
+  }
   if (prepared && query.CanRetain()) prepared->emplace(std::move(query));
   return graph;
 }

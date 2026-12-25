@@ -1316,7 +1316,7 @@ TEST(PipelineRuntimeFactsSqlTest,
 }
 
 TEST(PipelineRuntimeFactsSqlTest,
-     CeFeedbackSkipsBoundedIndexScanEvenUnderSelection) {
+     CeFeedbackRecordsVerifiedBoundedIndexScanAndRejectsEcDerived) {
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
                         Database::Create("p3a_ixfb_" + RandomString()));
   SqlEngine engine(*db);
@@ -1343,6 +1343,8 @@ TEST(PipelineRuntimeFactsSqlTest,
   engine.CeFeedback().Clear();
   ctx = db->BeginContext();
 
+  // Direct predicate on indexed ix_a.x: seek bounds are implied solely by
+  // ScanPredicate(), so standalone ix_a feedback IS safely recorded.
   const auto explain_rows = exec_all(
       "EXPLAIN SELECT ix_a.p FROM ix_a JOIN ix_b ON ix_a.x = ix_b.y "
       "WHERE ix_a.x = 7 AND ix_a.p > 0");
@@ -1359,7 +1361,95 @@ TEST(PipelineRuntimeFactsSqlTest,
   }
   EXPECT_NE(explain_text.find("IndexScan"), std::string::npos) << explain_text;
   EXPECT_EQ(run_rows.size(), 1U);
-  EXPECT_EQ(remaining_ix_a, 0U);
+  EXPECT_EQ(remaining_ix_a, 1U);
+
+  // Ranged IndexScan (BETWEEN) also records safely.
+  engine.CeFeedback().Clear();
+  const auto range_rows = exec_all(
+      "SELECT ix_a.p FROM ix_a JOIN ix_b ON ix_a.x = ix_b.y "
+      "WHERE ix_a.x BETWEEN 5 AND 10");
+  (void)engine.CeFeedback().InvalidateTable("ix_b");
+  EXPECT_EQ(range_rows.size(), 6U);
+  EXPECT_EQ(engine.CeFeedback().Size(), 1U);
+
+  // EC-derived seek bound on ix_a (ix_a.x = 7 inferred from ix_b.y = 7 via
+  // ix_a.x = ix_b.y) must NOT record under standalone ix_a (`ix_a.p > 0`).
+  engine.CeFeedback().Clear();
+  const auto ec_rows = exec_all(
+      "SELECT ix_a.p FROM ix_a JOIN ix_b ON ix_a.x = ix_b.y "
+      "WHERE ix_b.y = 7 AND ix_a.p > 0");
+  (void)engine.CeFeedback().InvalidateTable("ix_b");
+  EXPECT_EQ(ec_rows.size(), 1U);
+  EXPECT_EQ(engine.CeFeedback().Size(), 0U);
+  ASSERT_EQ(ctx.Abort(), Status::kSuccess);
+}
+
+TEST(PipelineRuntimeFactsSqlTest,
+     CeFeedbackTemplateGeneralizesCorrelatedPredicatesToUnseenLiterals) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("p3a_tmpl_" + RandomString()));
+  SqlEngine engine(*db);
+  auto ctx = db->BeginContext();
+  const auto exec_all = [&](std::string_view sql) -> std::vector<Row> {
+    auto res = engine.Execute(ctx, sql);
+    EXPECT_TRUE(res.HasValue()) << sql << ": " << res.GetStatus();
+    if (!res.HasValue()) return {};
+    auto rows = res.Value().Collect();
+    EXPECT_EQ(res.Value().GetStatus(), Status::kSuccess) << sql;
+    return rows;
+  };
+  exec_all("CREATE TABLE corr_t (id INT64 NOT NULL, a INT64 NOT NULL)");
+  exec_all("CREATE TABLE corr_u (id INT64 NOT NULL, b INT64 NOT NULL)");
+  // Cross-table correlated predicates: every row with corr_t.a = k joins with
+  // the exact same id in corr_u having corr_u.b = k. Single-table stats and
+  // reservoir samples cannot observe this cross-table correlation, so cold
+  // join estimation predicts 40 * 40 / 2000 = 0.8 (~1 row) while actual is 40.
+  exec_all(
+      "INSERT INTO corr_t SELECT n, MOD(n, 50) "
+      "FROM UNNEST(GENERATE_ARRAY(0, 1999)) AS n");
+  exec_all(
+      "INSERT INTO corr_u SELECT n, MOD(n, 50) "
+      "FROM UNNEST(GENERATE_ARRAY(0, 1999)) AS n");
+  exec_all("ANALYZE corr_t");
+  exec_all("ANALYZE corr_u");
+  ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  engine.CeFeedback().Clear();
+  ctx = db->BeginContext();
+
+  const auto explain_root_est = [&](std::string_view sql) -> double {
+    const auto rows = exec_all(sql);
+    std::string text;
+    for (const Row& r : rows) {
+      text.append(r[0].AsStringView());
+      text.push_back('\n');
+    }
+    const size_t pos = text.find("est_rows=");
+    if (pos == std::string::npos) return -1.0;
+    return std::stod(text.substr(pos + 9));
+  };
+  const double cold_est_11 = explain_root_est(
+      "EXPLAIN SELECT corr_t.id FROM corr_t "
+      "JOIN corr_u ON corr_t.id = corr_u.id "
+      "WHERE corr_t.a = 11 AND corr_u.b = 11");
+  const auto rows_10 = exec_all(
+      "SELECT corr_t.id FROM corr_t JOIN corr_u ON corr_t.id = corr_u.id "
+      "WHERE corr_t.a = 10 AND corr_u.b = 10");
+  const uint64_t tmpl_hits_before = engine.CeFeedback().TemplateHitCount();
+  const double warm_est_11 = explain_root_est(
+      "EXPLAIN SELECT corr_t.id FROM corr_t "
+      "JOIN corr_u ON corr_t.id = corr_u.id "
+      "WHERE corr_t.a = 11 AND corr_u.b = 11");
+
+  EXPECT_EQ(rows_10.size(), 40U);
+  EXPECT_GE(engine.CeFeedback().TemplateSize(), 1U);
+  EXPECT_GT(engine.CeFeedback().TemplateHitCount(), tmpl_hits_before);
+  EXPECT_GT(cold_est_11, 0.0);
+  EXPECT_GT(warm_est_11, cold_est_11 * 2.0)
+      << "cold=" << cold_est_11 << " warm=" << warm_est_11;
+  // Shared catalog stats must remain unchanged.
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, stats,
+                        ctx.GetStats("corr_t"));
+  EXPECT_EQ(stats->Rows(), 2000U);
   ASSERT_EQ(ctx.Abort(), Status::kSuccess);
 }
 

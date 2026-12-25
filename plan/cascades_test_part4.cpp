@@ -4446,6 +4446,124 @@ TEST(CascadesTest, CeFeedbackCacheScopesByLayoutGenerationAndBoundsLru) {
       cache.Lookup({.plan_signature = 1, .layout_generation = 10}).has_value());
 }
 
+TEST(CascadesTest,
+     CeFeedbackTemplateGeneralizesAcrossLiteralsWithShrinkageAndSnapshot) {
+  const std::vector<feedback::RelationInstance> inst{
+      {.alias = "t", .physical_table = "orders", .layout_generation = 42}};
+  const auto eq_int = [](std::string_view col, int64_t v) {
+    return BinaryExpressionExp(ColumnValueExp(std::string(col)),
+                               BinaryOperation::kEquals,
+                               ConstantValueExp(Value(v)));
+  };
+
+  // Same literal shape (`t.a = <INT64>`) produces identical template keys.
+  const std::vector<Expression> p10{eq_int("t.a", 10)};
+  const std::vector<Expression> p11{eq_int("t.a", 11)};
+  const auto t10 = feedback::BuildTemplateFeedbackKey(
+      static_cast<uint8_t>(LogicalOperator::kScan), inst, p10);
+  const auto t11 = feedback::BuildTemplateFeedbackKey(
+      static_cast<uint8_t>(LogicalOperator::kScan), inst, p11);
+  ASSERT_TRUE(t10.has_value());
+  ASSERT_TRUE(t11.has_value());
+  EXPECT_EQ(*t10, *t11);
+
+  // Literal-free predicates return nullopt (exact key already generalizes).
+  const std::vector<Expression> empty_preds{};
+  EXPECT_FALSE(
+      feedback::BuildTemplateFeedbackKey(
+          static_cast<uint8_t>(LogicalOperator::kScan), inst, empty_preds)
+          .has_value());
+
+  // NULL, NaN vs finite double, and collation domains stay distinct.
+  const std::vector<Expression> p_null{
+      BinaryExpressionExp(ColumnValueExp("t.a"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value()))};
+  EXPECT_FALSE(feedback::BuildTemplateFeedbackKey(
+                   static_cast<uint8_t>(LogicalOperator::kScan), inst, p_null)
+                   .has_value());
+  Value ci_str("abc");
+  ci_str.SetCollation(2);
+  const std::vector<Expression> p_bin_str{
+      BinaryExpressionExp(ColumnValueExp("t.s"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value("abc")))};
+  const std::vector<Expression> p_ci_str{
+      BinaryExpressionExp(ColumnValueExp("t.s"), BinaryOperation::kEquals,
+                          ConstantValueExp(ci_str))};
+  const auto tbin = feedback::BuildTemplateFeedbackKey(
+      static_cast<uint8_t>(LogicalOperator::kScan), inst, p_bin_str);
+  const auto tci = feedback::BuildTemplateFeedbackKey(
+      static_cast<uint8_t>(LogicalOperator::kScan), inst, p_ci_str);
+  ASSERT_TRUE(tbin.has_value());
+  ASSERT_TRUE(tci.has_value());
+  EXPECT_NE(*tbin, *tci);
+  const std::vector<Expression> p_dbl{
+      BinaryExpressionExp(ColumnValueExp("t.d"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value(1.5)))};
+  const std::vector<Expression> p_nan{BinaryExpressionExp(
+      ColumnValueExp("t.d"), BinaryOperation::kEquals,
+      ConstantValueExp(Value(std::numeric_limits<double>::quiet_NaN())))};
+  const auto tdbl = feedback::BuildTemplateFeedbackKey(
+      static_cast<uint8_t>(LogicalOperator::kScan), inst, p_dbl);
+  const auto tnan = feedback::BuildTemplateFeedbackKey(
+      static_cast<uint8_t>(LogicalOperator::kScan), inst, p_nan);
+  ASSERT_TRUE(tdbl.has_value());
+  ASSERT_TRUE(tnan.has_value());
+  EXPECT_NE(*tdbl, *tnan);
+
+  // Bounded damping/shrinkage, noise deadzone, table invalidation, snapshot.
+  feedback::CeFeedbackCache cache(/*max_entries=*/4);
+  cache.SyncSchemaEpoch(7);
+  const std::vector<std::string> tbls{"orders"};
+  // Underestimated 10x (est=10, obs=100): first sample shrinks smoothly.
+  cache.RecordTemplate(*t10, 10.0, 100.0, feedback::ObservationKind::kComplete,
+                       tbls);
+  EXPECT_EQ(cache.TemplateSize(), 1U);
+  const auto m1 = cache.LookupTemplateMultiplier(*t11);
+  ASSERT_TRUE(m1.has_value());
+  EXPECT_GT(*m1, 2.5);
+  EXPECT_LT(*m1, 4.0);  // Bayesian shrinkage (w=0.5) dampens single sample.
+  // Second consistent observation increases confidence toward full ratio.
+  cache.RecordTemplate(*t11, 10.0, 100.0, feedback::ObservationKind::kComplete,
+                       tbls);
+  const auto m2 = cache.LookupTemplateMultiplier(*t11);
+  ASSERT_TRUE(m2.has_value());
+  EXPECT_GT(*m2, *m1);
+  EXPECT_LT(*m2, 10.0);
+
+  // Noise deadzone suppresses trivial <33% jitter.
+  cache.RecordTemplate(*tdbl, 100.0, 110.0,
+                       feedback::ObservationKind::kComplete, tbls);
+  EXPECT_FALSE(cache.LookupTemplateMultiplier(*tdbl).has_value());
+
+  // ExportSnapshot / ImportSnapshot preserves both exact and template entries
+  // and enforces SchemaEpoch compatibility.
+  const auto exact10 = feedback::BuildCanonicalFeedbackKey(
+      static_cast<uint8_t>(LogicalOperator::kScan), inst, p10);
+  ASSERT_TRUE(exact10.has_value());
+  cache.Record(*exact10, 10.0, 100.0, feedback::ObservationKind::kComplete,
+               tbls);
+  const feedback::CeFeedbackSnapshot snap = cache.ExportSnapshot();
+
+  feedback::CeFeedbackCache restored(/*max_entries=*/4);
+  restored.SyncSchemaEpoch(7);
+  EXPECT_TRUE(restored.ImportSnapshot(snap));
+  ASSERT_TRUE(restored.Peek(*exact10).has_value());
+  EXPECT_DOUBLE_EQ(restored.Peek(*exact10)->observed_rows, 100.0);
+  ASSERT_TRUE(restored.PeekTemplateMultiplier(*t11).has_value());
+  EXPECT_DOUBLE_EQ(*restored.PeekTemplateMultiplier(*t11), *m2);
+
+  feedback::CeFeedbackCache wrong_epoch(/*max_entries=*/4);
+  wrong_epoch.SyncSchemaEpoch(8);
+  EXPECT_FALSE(wrong_epoch.ImportSnapshot(snap));
+  EXPECT_EQ(wrong_epoch.Size(), 0U);
+  EXPECT_EQ(wrong_epoch.TemplateSize(), 0U);
+
+  // Table invalidation removes both exact and template entries together.
+  EXPECT_TRUE(restored.InvalidateTable("orders"));
+  EXPECT_EQ(restored.Size(), 0U);
+  EXPECT_EQ(restored.TemplateSize(), 0U);
+}
+
 TEST(CascadesTest, DpHypSolverStarChainRehashAndDisconnectedGoo) {
   using join_order::detail::RelBitSetToMask64;
   join_order::RelHyperGraph star;

@@ -8,6 +8,8 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "common/status_or.hpp"
@@ -41,6 +43,61 @@ enum class VectorSearchStrategy : uint8_t {
     const std::string& index_name, const Expression& pushed_where, size_t top_k,
     size_t ef_search, size_t effective_dop = 0);
 
+// Optional CE-feedback sidecar populated during PipelineLowering::Lower when
+// `collect_runtime_facts` is enabled. Captures:
+//   1. Exact pre-RF output rows from unpruned standalone forward RPT transfer
+//      scans (so a leaf scan whose main-plan copy is later pruned by a backward
+//      transfer or join DF still yields a clean standalone cardinality).
+//   2. Join/subtree nodes whose only attached standalone RPT transfers
+//   originate
+//      strictly inside their own subtree (verified at EOF against runtime
+//      `rf_writers` so external join DFs still fail closed).
+struct UnprunedFactCollector {
+  struct InternalRptNodeCheck {
+    std::unordered_set<uint64_t> subtree_rids;
+    std::vector<std::shared_ptr<RuntimeFactCounter>> leaf_counters;
+  };
+
+  std::unordered_map<uint64_t, std::shared_ptr<RuntimeFactCounter>>
+      pre_rf_transfer_counters;
+  std::unordered_map<uint64_t, InternalRptNodeCheck> internal_rpt_checks;
+
+  [[nodiscard]] std::optional<uint64_t> FindUnprunedTransferRows(
+      uint64_t rid) const noexcept {
+    const auto it = pre_rf_transfer_counters.find(rid);
+    if (it == pre_rf_transfer_counters.end() || it->second == nullptr) {
+      return std::nullopt;
+    }
+    const RuntimeFactCounter& c = *it->second;
+    if (!c.complete.load(std::memory_order_acquire) ||
+        c.reset_invalidated.load(std::memory_order_acquire) ||
+        c.rf_attach_count.load(std::memory_order_acquire) != 0) {
+      return std::nullopt;
+    }
+    return c.output_rows.load(std::memory_order_relaxed);
+  }
+
+  [[nodiscard]] bool IsInternalOnlyRptNode(uint64_t rid) const {
+    const auto it = internal_rpt_checks.find(rid);
+    if (it == internal_rpt_checks.end()) {
+      return false;
+    }
+    const InternalRptNodeCheck& chk = it->second;
+    for (const auto& c : chk.leaf_counters) {
+      if (c == nullptr) {
+        continue;
+      }
+      std::lock_guard<std::mutex> lock(c->rf_mu);
+      for (uint64_t writer : c->rf_writers) {
+        if (!chk.subtree_rids.contains(writer)) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+};
+
 struct PipelineLoweringOptions {
   bool apply_post_distinct{false};
   // Positional key columns for post-distinct; empty means the whole row.
@@ -55,6 +112,8 @@ struct PipelineLoweringOptions {
   bool capture_explain{false};
   // True when the caller wants per-plan-node RuntimeFacts (e.g. CE feedback).
   bool collect_runtime_facts{false};
+  // Optional pre-RF / internal-RPT collector for CE feedback.
+  std::shared_ptr<UnprunedFactCollector> unpruned_facts;
   // SQL requests sizing after the last estimate-changing rewrite. Direct
   // callers can still pin the maximum worker count explicitly.
   static constexpr size_t kAutoDop = 0;
@@ -66,6 +125,10 @@ struct PipelineLoweringOptions {
 // Import optimizer decisions once. LowerHigh consumes only bound instructions.
 class PipelineLowering : public HighLowering {
  public:
+  [[nodiscard]] static Status LowerHighWithUnprunedFacts(
+      const HighQuery& query, TransactionContext& ctx, PipelineGraph* graph,
+      UnprunedFactCollector* unpruned_facts,
+      const LambExecutionFrame* frame = nullptr);
   [[nodiscard]] static HighProgram::Tail BindOutput(
       const Plan& plan, const PipelineLoweringOptions& options);
   [[nodiscard]] static StatusOr<PipelineGraph> Lower(

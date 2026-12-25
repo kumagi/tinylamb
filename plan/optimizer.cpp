@@ -3488,6 +3488,7 @@ join_order::JoinCardinalityFn BuildDphypCardinalityCallback(
         all_known = false;
       }
     });
+    Opt<double> template_mult;
     if (all_known && ctx->cardinality_oracle) {
       Strs rels;
       rels.reserve(all.PopCount());
@@ -3498,7 +3499,9 @@ join_order::JoinCardinalityFn BuildDphypCardinalityCallback(
         return *ov;
       }
     } else if (all_known && ctx->ce_feedback != nullptr && !ctx->has_samples &&
-               in.kind == JoinKind::kInner && ctx->ce_feedback->Size() > 0) {
+               in.kind == JoinKind::kInner &&
+               (ctx->ce_feedback->Size() > 0 ||
+                ctx->ce_feedback->TemplateSize() > 0)) {
       std::vector<feedback::RelationInstance> instances;
       instances.reserve(all.PopCount());
       bool all_tables = true;
@@ -3516,12 +3519,20 @@ join_order::JoinCardinalityFn BuildDphypCardinalityCallback(
             conjs.push_back(dc.expr);
           }
         }
-        if (const auto key = feedback::BuildCanonicalFeedbackKey(
-                static_cast<uint8_t>(Op::kJoin), instances, conjs)) {
-          if (const auto obs = ctx->ce_feedback->Lookup(*key);
-              obs.has_value() && std::isfinite(obs->observed_rows) &&
-              obs->observed_rows >= 0.0) {
-            return obs->observed_rows;
+        if (ctx->ce_feedback->Size() > 0) {
+          if (const auto key = feedback::BuildCanonicalFeedbackKey(
+                  static_cast<uint8_t>(Op::kJoin), instances, conjs)) {
+            if (const auto obs = ctx->ce_feedback->Lookup(*key);
+                obs.has_value() && std::isfinite(obs->observed_rows) &&
+                obs->observed_rows >= 0.0) {
+              return obs->observed_rows;
+            }
+          }
+        }
+        if (ctx->ce_feedback->TemplateSize() > 0) {
+          if (const auto tkey = feedback::BuildTemplateFeedbackKey(
+                  static_cast<uint8_t>(Op::kJoin), instances, conjs)) {
+            template_mult = ctx->ce_feedback->LookupTemplateMultiplier(*tkey);
           }
         }
       }
@@ -3566,6 +3577,7 @@ join_order::JoinCardinalityFn BuildDphypCardinalityCallback(
     double est = std::max(1.0, join_order::detail::SafeExp(
                                    join_order::detail::EstimateJoinLogRows(
                                        log_l, log_r, log_s, in.kind)));
+    Opt<double> lp_bound;
     if (all_known && in.kind == JoinKind::kInner && ctx->ce_cache != nullptr) {
       const JoinCeOutcome outcome = EvalCachedJoinCeAndLpBound(
           *ctx->ce_cache, all, /*want_ce=*/true, ctx->want_lp);
@@ -3575,7 +3587,15 @@ join_order::JoinCardinalityFn BuildDphypCardinalityCallback(
       }
       if (ctx->want_lp && outcome.lp_bound.has_value() &&
           std::isfinite(*outcome.lp_bound) && *outcome.lp_bound >= 0.0) {
-        est = std::min(est, std::max(1.0, *outcome.lp_bound));
+        lp_bound = std::max(1.0, *outcome.lp_bound);
+        est = std::min(est, *lp_bound);
+      }
+    }
+    if (template_mult.has_value() && std::isfinite(*template_mult) &&
+        *template_mult > 0.0) {
+      est = std::max(1.0, est * *template_mult);
+      if (lp_bound.has_value()) {
+        est = std::min(est, *lp_bound);
       }
     }
     return est;

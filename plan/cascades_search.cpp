@@ -4728,6 +4728,97 @@ std::optional<double> LookupExternalCardinalityOverride(
   return std::nullopt;
 }
 
+std::optional<double> LookupExternalTemplateMultiplier(const Memo& memo,
+                                                       const Group& mg,
+                                                       const RuleContext& ctx) {
+  if (ctx.cardinality_oracle || ctx.ce_feedback == nullptr ||
+      ctx.ce_feedback->TemplateSize() == 0 || mg.sample_barrier ||
+      mg.relations.empty()) {
+    return std::nullopt;
+  }
+  const bool base_card = mg.HasBaseCardinality();
+  bool has_scan = false, has_join = false;
+  std::vector<const LE*> sels;
+  for (const LE& e : mg.expressions) {
+    if (e.operation == LO::kScan && base_card && mg.relations.size() == 1) {
+      has_scan = true;
+    } else if (e.operation == LO::kJoin && base_card && e.join_type == 0) {
+      has_join = true;
+    } else if (e.operation == LO::kSelection && mg.tag != "having" &&
+               mg.tag != "qualify") {
+      sels.push_back(&e);
+    }
+  }
+  if (!has_scan && !has_join && sels.empty()) {
+    return std::nullopt;
+  }
+  std::vector<feedback::RelationInstance> instances;
+  instances.reserve(mg.relations.size());
+  for (const std::string& rel : mg.relations) {
+    const auto tit = ctx.tables.find(rel);
+    if (tit == ctx.tables.end() || tit->second == nullptr) {
+      return std::nullopt;
+    }
+    instances.push_back(feedback::RelationInstance{
+        .alias = rel,
+        .physical_table = std::string(tit->second->GetSchema().Name()),
+        .layout_generation = tit->second->LayoutGeneration(),
+    });
+  }
+  const auto lookup =
+      [&](LO op, const std::vector<Expr>& preds) -> std::optional<double> {
+    std::vector<Expr> conjs;
+    for (const Expr& p : preds) {
+      if (!p) continue;
+      for (const Expr& c : SplitConjuncts(p)) {
+        if (c) conjs.push_back(c);
+      }
+    }
+    const auto tkey = feedback::BuildTemplateFeedbackKey(
+        static_cast<uint8_t>(op), instances, conjs);
+    if (!tkey.has_value()) {
+      return std::nullopt;
+    }
+    return ctx.ce_feedback->LookupTemplateMultiplier(*tkey);
+  };
+  if (has_scan) {
+    if (const auto hit = lookup(LO::kScan, {mg.filter})) {
+      return hit;
+    }
+  }
+  if (has_join) {
+    if (const auto hit = lookup(LO::kJoin, memo.ConjunctsWithin(mg.rel_bits))) {
+      return hit;
+    }
+  }
+  if (!sels.empty()) {
+    std::vector<std::pair<feedback::FeedbackKey, double>> sel_hits;
+    for (const LE* se : sels) {
+      std::vector<Expr> conjs;
+      if (se->predicate.has_value() && *se->predicate) {
+        for (const Expr& c : SplitConjuncts(*se->predicate)) {
+          if (c) conjs.push_back(c);
+        }
+      }
+      const auto tkey = feedback::BuildTemplateFeedbackKey(
+          static_cast<uint8_t>(LO::kSelection), instances, conjs);
+      if (tkey.has_value()) {
+        if (const auto mult = ctx.ce_feedback->LookupTemplateMultiplier(*tkey);
+            mult.has_value() && std::isfinite(*mult) && *mult > 0.0) {
+          sel_hits.emplace_back(*tkey, *mult);
+        }
+      }
+    }
+    if (!sel_hits.empty()) {
+      rg::sort(sel_hits, [](const auto& a, const auto& b) {
+        return a.first.plan_signature < b.first.plan_signature;
+      });
+      return sel_hits.front().second;
+    }
+  }
+  return std::nullopt;
+}
+
 // GroupId-independent canonical expression rank so GroupCardinality is
 // deterministic regardless of rule exploration or insertion order (e.g.
 // (A ⋈ B) ⋈ C vs A ⋈ (B ⋈ C)).
@@ -6175,6 +6266,20 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
               !mg.expressions.empty()) {
             if (auto leaf_gc = ::tinylamb::EstimateLogicalLeafCardinality(
                     memo_, f.g, mg.expressions[canon_idx], ctx)) {
+              if (const auto mult =
+                      LookupExternalTemplateMultiplier(memo_, mg, ctx)) {
+                double scaled = leaf_gc->rows * *mult;
+                if (mg.relations.size() == 1) {
+                  if (const auto sit = ctx.statistics.find(mg.relations[0]);
+                      sit != ctx.statistics.end() && sit->second != nullptr &&
+                      sit->second->IsMeasured() && sit->second->Rows() > 0) {
+                    scaled = std::min(scaled,
+                                      static_cast<double>(sit->second->Rows()));
+                  }
+                }
+                leaf_gc->rows = scaled;
+                leaf_gc->template_adjusted = true;
+              }
               leaf_gc->rows = ClampLogicalRows(leaf_gc->rows, mg, false);
               f.gc = *leaf_gc;
               StoreGroupCardinality(f.g, *f.gc);
@@ -7096,6 +7201,32 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
               ::tinylamb::EstimateLogicalOperatorCardinality(memo_, f.g, e,
                                                              f.kids, ctx);
           if (est_gc && std::isfinite(est_gc->rows)) {
+            if (const auto mult =
+                    LookupExternalTemplateMultiplier(memo_, mg, ctx)) {
+              double scaled = est_gc->rows * *mult;
+              if (e.operation == LO::kSelection && !f.kids.empty() &&
+                  std::isfinite(f.kids[0].estimated_rows) &&
+                  f.kids[0].estimated_rows >= 0.0) {
+                scaled = std::min(scaled, f.kids[0].estimated_rows);
+              } else if (e.operation == LO::kJoin && f.kids.size() == 2) {
+                if (std::isfinite(f.kids[0].estimated_rows) &&
+                    std::isfinite(f.kids[1].estimated_rows) &&
+                    f.kids[0].estimated_rows >= 0.0 &&
+                    f.kids[1].estimated_rows >= 0.0) {
+                  scaled = std::min(scaled, f.kids[0].estimated_rows *
+                                                f.kids[1].estimated_rows);
+                }
+                if (ctx.ce_cache != nullptr) {
+                  if (const auto ub =
+                          EvalCachedLpBoundSubset(ctx.ce_cache, mg.rel_bits);
+                      ub.has_value() && std::isfinite(*ub) && *ub >= 0.0) {
+                    scaled = std::min(scaled, *ub);
+                  }
+                }
+              }
+              est_gc->rows = scaled;
+              est_gc->template_adjusted = true;
+            }
             est_gc->rows = ClampLogicalRows(est_gc->rows, mg, false);
             f.gc = *est_gc;
             StoreGroupCardinality(f.g, *f.gc);

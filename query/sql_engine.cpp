@@ -1378,6 +1378,7 @@ struct SqlEngine::PrecomputedTemplateArg {
 struct CeFeedbackNodeTarget {
   uint64_t resource_id{0};
   feedback::FeedbackKey key{};
+  optional<feedback::FeedbackKey> template_key;
   double estimated_rows{0.0};
   vector<string> tables;
 };
@@ -1390,15 +1391,19 @@ class CeFeedbackObserverExecutor final : public ExecutorBase {
       uint64_t expected_generation,
       std::shared_ptr<const std::atomic<bool>> cancel_signal,
       vector<string> tables = {},
-      vector<CeFeedbackNodeTarget> node_targets = {})
+      vector<CeFeedbackNodeTarget> node_targets = {},
+      optional<feedback::FeedbackKey> template_key = nullopt,
+      std::shared_ptr<UnprunedFactCollector> unpruned_facts = nullptr)
       : inner_(std::move(inner)),
         cache_(std::move(cache)),
         key_(key),
+        template_key_(template_key),
         estimated_rows_(estimated_rows),
         expected_generation_(expected_generation),
         cancel_signal_(std::move(cancel_signal)),
         tables_(std::move(tables)),
-        node_targets_(std::move(node_targets)) {}
+        node_targets_(std::move(node_targets)),
+        unpruned_facts_(std::move(unpruned_facts)) {}
 
   size_t NextBatch(DataChunk* dst, size_t max_rows) override {
     const size_t n = inner_->NextBatch(dst, max_rows);
@@ -1444,32 +1449,59 @@ class CeFeedbackObserverExecutor final : public ExecutorBase {
         cur = w->Inner();
       }
       const auto* pipe = dynamic_cast<const PipelineExecutor*>(cur);
-      if (pipe == nullptr || !pipe->RootExternallyRuntimeFilterPruned()) {
+      const bool root_ext_pruned =
+          pipe != nullptr && pipe->RootExternallyRuntimeFilterPruned();
+      if (!root_ext_pruned) {
         cache_->RecordIfGeneration(
             key_, estimated_rows_, static_cast<double>(observed_rows_),
             expected_generation_, feedback::ObservationKind::kComplete,
             tables_);
+        if (template_key_.has_value()) {
+          cache_->RecordTemplateIfGeneration(
+              *template_key_, estimated_rows_,
+              static_cast<double>(observed_rows_), expected_generation_,
+              feedback::ObservationKind::kComplete, tables_);
+        }
       }
       if (!node_targets_.empty() && pipe != nullptr) {
         const auto facts = pipe->CollectRuntimeFacts();
-        if (!facts.empty()) {
-          unordered_map<uint64_t, const RuntimeFacts*> by_rid;
-          by_rid.reserve(facts.size());
-          for (const RuntimeFacts& f : facts) {
-            by_rid.emplace(f.plan_resource_id, &f);
-          }
-          for (const CeFeedbackNodeTarget& t : node_targets_) {
-            const auto it = by_rid.find(t.resource_id);
-            if (it == by_rid.end()) continue;
+        unordered_map<uint64_t, const RuntimeFacts*> by_rid;
+        by_rid.reserve(facts.size());
+        for (const RuntimeFacts& f : facts) {
+          by_rid.emplace(f.plan_resource_id, &f);
+        }
+        for (const CeFeedbackNodeTarget& t : node_targets_) {
+          optional<uint64_t> unpruned_rows;
+          const auto it = by_rid.find(t.resource_id);
+          if (it != by_rid.end()) {
             const RuntimeFacts& f = *it->second;
-            if (f.kind != feedback::ObservationKind::kComplete ||
-                f.pruned_by_external_runtime_filter) {
-              continue;
+            if (f.kind == feedback::ObservationKind::kComplete) {
+              if (!f.pruned_by_external_runtime_filter) {
+                unpruned_rows = f.output_rows;
+              } else if (!root_ext_pruned && unpruned_facts_ != nullptr &&
+                         unpruned_facts_->IsInternalOnlyRptNode(
+                             t.resource_id)) {
+                unpruned_rows = f.output_rows;
+              }
             }
-            cache_->RecordIfGeneration(
-                t.key, t.estimated_rows, static_cast<double>(f.output_rows),
-                expected_generation_, feedback::ObservationKind::kComplete,
-                t.tables);
+          }
+          if (!unpruned_rows.has_value() && !root_ext_pruned &&
+              unpruned_facts_ != nullptr) {
+            unpruned_rows =
+                unpruned_facts_->FindUnprunedTransferRows(t.resource_id);
+          }
+          if (!unpruned_rows.has_value()) {
+            continue;
+          }
+          cache_->RecordIfGeneration(
+              t.key, t.estimated_rows, static_cast<double>(*unpruned_rows),
+              expected_generation_, feedback::ObservationKind::kComplete,
+              t.tables);
+          if (t.template_key.has_value()) {
+            cache_->RecordTemplateIfGeneration(
+                *t.template_key, t.estimated_rows,
+                static_cast<double>(*unpruned_rows), expected_generation_,
+                feedback::ObservationKind::kComplete, t.tables);
           }
         }
       }
@@ -1479,11 +1511,13 @@ class CeFeedbackObserverExecutor final : public ExecutorBase {
   Executor inner_;
   std::shared_ptr<feedback::CeFeedbackCache> cache_;
   feedback::FeedbackKey key_{};
+  optional<feedback::FeedbackKey> template_key_;
   double estimated_rows_{0.0};
   uint64_t expected_generation_{0};
   std::shared_ptr<const std::atomic<bool>> cancel_signal_;
   vector<string> tables_;
   vector<CeFeedbackNodeTarget> node_targets_;
+  std::shared_ptr<UnprunedFactCollector> unpruned_facts_;
   size_t observed_rows_{0};
   bool recorded_{false};
   bool aborted_{false};
@@ -1570,7 +1604,8 @@ optional<feedback::FeedbackKey> TryBuildCeFeedbackKey(
     const QueryData& query, TxnCtx& ctx, const OptimizerOptions& opt_options,
     const unordered_map<string, Plan>& inherited_shared_ctes,
     optional<CompiledPlan::SelectShape::CeFeedbackSpec>* spec_out = nullptr,
-    vector<string>* phys_tables_out = nullptr) {
+    vector<string>* phys_tables_out = nullptr,
+    optional<feedback::FeedbackKey>* template_key_out = nullptr) {
   if (query.from_.empty()) {
     return nullopt;
   }
@@ -1694,6 +1729,10 @@ optional<feedback::FeedbackKey> TryBuildCeFeedbackKey(
   if (!key.has_value()) {
     return nullopt;
   }
+  if (template_key_out != nullptr) {
+    *template_key_out =
+        feedback::BuildTemplateFeedbackKey(root_op, instances, kept_conjuncts);
+  }
   if (phys_tables_out != nullptr) {
     *phys_tables_out = std::move(canon_phys_tables);
   }
@@ -1719,7 +1758,8 @@ optional<feedback::FeedbackKey> TryBuildCeFeedbackKey(
 
 optional<feedback::FeedbackKey> TryBuildReplayedCeFeedbackKey(
     const CompiledPlan::SelectShape::CeFeedbackSpec& spec, TxnCtx& ctx,
-    const optional<LambExecutionFrame>& frame, size_t param_count) {
+    const optional<LambExecutionFrame>& frame, size_t param_count,
+    optional<feedback::FeedbackKey>* template_key_out = nullptr) {
   if (spec.aliases.empty() || spec.aliases.size() != spec.phys_tables.size()) {
     return nullopt;
   }
@@ -1764,6 +1804,10 @@ optional<feedback::FeedbackKey> TryBuildReplayedCeFeedbackKey(
     }
     bound_conjuncts.push_back(bound);
   }
+  if (template_key_out != nullptr) {
+    *template_key_out = feedback::BuildTemplateFeedbackKey(
+        spec.root_op, instances, bound_conjuncts);
+  }
   return feedback::BuildCanonicalFeedbackKey(spec.root_op, instances,
                                              bound_conjuncts);
 }
@@ -1779,7 +1823,8 @@ struct CeFeedbackRelEntry {
 // and root observations.
 optional<feedback::FeedbackKey> BuildCeFeedbackKeyFromParts(
     uint8_t op_tag, std::span<const CeFeedbackRelEntry> rels,
-    std::span<const Expr> conjuncts, vector<string>* lower_tables_out) {
+    std::span<const Expr> conjuncts, vector<string>* lower_tables_out,
+    optional<feedback::FeedbackKey>* template_key_out = nullptr) {
   vector<feedback::RelationInstance> instances;
   instances.reserve(rels.size());
   for (const CeFeedbackRelEntry& r : rels) {
@@ -1793,6 +1838,10 @@ optional<feedback::FeedbackKey> BuildCeFeedbackKeyFromParts(
                                                  &canon_phys);
   if (!key.has_value()) {
     return nullopt;
+  }
+  if (template_key_out != nullptr) {
+    *template_key_out =
+        feedback::BuildTemplateFeedbackKey(op_tag, instances, conjuncts);
   }
   if (lower_tables_out != nullptr) {
     lower_tables_out->clear();
@@ -2055,12 +2104,14 @@ vector<CeFeedbackNodeTarget> CollectIntermediateCeFeedbackTargets(
         sub_rels.size() == 1 ? cascades::LogicalOperator::kScan
                              : cascades::LogicalOperator::kJoin);
     vector<string> lower_tbls;
-    const optional<feedback::FeedbackKey> key =
-        BuildCeFeedbackKeyFromParts(op_tag, sub_rels, exp_exprs, &lower_tbls);
+    optional<feedback::FeedbackKey> tkey;
+    const optional<feedback::FeedbackKey> key = BuildCeFeedbackKeyFromParts(
+        op_tag, sub_rels, exp_exprs, &lower_tbls, &tkey);
     if (key.has_value() && seen_keys.insert(*key).second) {
       targets.push_back(CeFeedbackNodeTarget{
           .resource_id = p.ResourceId(),
           .key = *key,
+          .template_key = tkey,
           .estimated_rows = node_est_rows(p),
           .tables = std::move(lower_tbls),
       });
@@ -2125,24 +2176,116 @@ vector<CeFeedbackNodeTarget> CollectIntermediateCeFeedbackTargets(
         const auto rid = resolve_scan_rel(*p, active_rel);
         if (!rid.has_value()) return {};
         const bool is_idx = p->NodeKind() == PlanKind::kIndexScan;
-        const bool has_bounds =
-            is_idx
-                ? (!static_cast<const IndexScanPlan&>(*p).BeginKey().empty() ||
-                   !static_cast<const IndexScanPlan&>(*p).EndKey().empty() ||
-                   !static_cast<const IndexScanPlan&>(*p).PointRanges().empty())
-                : (!static_cast<const IndexOnlyScanPlan&>(*p)
-                        .BeginKey()
-                        .empty() ||
-                   !static_cast<const IndexOnlyScanPlan&>(*p).EndKey().empty());
-        // Seek bounds may carry EC-derived predicates absent from
-        // ScanPredicate(); stay monotonically ineligible when bounded.
-        if (has_bounds) return {};
-        SubtreeInfo info;
-        info.eligible = true;
-        info.rel_ids = {*rid};
+        const Index& idx =
+            is_idx ? static_cast<const IndexScanPlan&>(*p).GetIndex()
+                   : static_cast<const IndexOnlyScanPlan&>(*p).GetIndex();
+        const auto& beg =
+            is_idx ? static_cast<const IndexScanPlan&>(*p).BeginKey()
+                   : static_cast<const IndexOnlyScanPlan&>(*p).BeginKey();
+        const auto& end =
+            is_idx ? static_cast<const IndexScanPlan&>(*p).EndKey()
+                   : static_cast<const IndexOnlyScanPlan&>(*p).EndKey();
+        const auto& pts =
+            is_idx ? static_cast<const IndexScanPlan&>(*p).PointRanges()
+                   : static_cast<const IndexOnlyScanPlan&>(*p).PointRanges();
+        const size_t skip_prefix =
+            is_idx ? static_cast<const IndexScanPlan&>(*p).SkipPrefixCols() : 0;
         const Expr& scan_pred =
             is_idx ? static_cast<const IndexScanPlan&>(*p).ScanPredicate()
                    : static_cast<const IndexOnlyScanPlan&>(*p).ScanPredicate();
+        const bool has_bounds =
+            !beg.empty() || !end.empty() || !pts.empty() || skip_prefix > 0;
+        // Verify that any non-empty seek bounds are strictly implied by
+        // ScanPredicate() (fail closed if seek bounds carry extra out-of-band
+        // or EC-derived constraints absent from ScanPredicate()).
+        if (has_bounds) {
+          if (!scan_pred || feedback::detail::IsConstTrueLiteral(scan_pred)) {
+            return {};
+          }
+          const Schema& sc = rel_schemas[*rid];
+          const Expr phys_pred = sr::MapExpression(
+              scan_pred, [](const Expr&) { return true; },
+              [&](const Expr& node) -> Expr {
+                if (node && node->Type() == TT::kColumnValue) {
+                  const CN& cn = AsCol(node);
+                  if (!cn.schema.empty() &&
+                      IdentifierEquals(cn.schema, rels[*rid].alias)) {
+                    return ColumnValueExp(CN(string(sc.Name()), cn.name));
+                  }
+                }
+                return node;
+              });
+          unordered_map<slot_t, vector<Value>> pt_sets;
+          vector<Expr> disjs, rpreds;
+          const plan_detail::FilterRangeMap ranges =
+              plan_detail::ExtractFilterBounds(phys_pred, sc, &pt_sets, &disjs,
+                                               &rpreds);
+          const auto vals_exact_eq = [](const vector<Value>& a,
+                                        const vector<Value>& b) -> bool {
+            if (a.size() != b.size()) return false;
+            for (size_t i = 0; i < a.size(); ++i) {
+              if (a[i].IsNull() != b[i].IsNull()) return false;
+              if (a[i].IsNull()) continue;
+              if (a[i].type != b[i].type ||
+                  a[i].IsUnsigned() != b[i].IsUnsigned() ||
+                  a[i].Collation() != b[i].Collation()) {
+                return false;
+              }
+              if (CompareForOrderBy(a[i], b[i]) != 0) return false;
+            }
+            return true;
+          };
+          const auto ranges_exact_eq =
+              [&](const vector<pair<vector<Value>, vector<Value>>>& a,
+                  const vector<pair<vector<Value>, vector<Value>>>& b) {
+                if (a.size() != b.size()) return false;
+                for (size_t i = 0; i < a.size(); ++i) {
+                  if (!vals_exact_eq(a[i].first, b[i].first) ||
+                      !vals_exact_eq(a[i].second, b[i].second)) {
+                    return false;
+                  }
+                }
+                return true;
+              };
+          bool bounds_verified = false;
+          if (!pts.empty()) {
+            if (beg.empty() && end.empty() && skip_prefix == 0) {
+              const auto exp_pts_false = plan_detail::BuildIndexPointRanges(
+                  idx, ranges, pt_sets, /*allow_range_overlap=*/false);
+              const auto exp_pts_true = plan_detail::BuildIndexPointRanges(
+                  idx, ranges, pt_sets, /*allow_range_overlap=*/true);
+              bounds_verified = ranges_exact_eq(pts, exp_pts_false) ||
+                                ranges_exact_eq(pts, exp_pts_true);
+            }
+          } else if (skip_prefix == 0) {
+            vector<Value> exp_beg, exp_end;
+            for (const slot_t s : idx.sc_.key_) {
+              const auto rit = ranges.find(s);
+              if (rit == ranges.end() ||
+                  (!rit->second.min && !rit->second.max && exp_beg.empty())) {
+                break;
+              }
+              if (rit->second.min) exp_beg.push_back(*rit->second.min);
+              if (rit->second.max) exp_end.push_back(*rit->second.max);
+              if (!rit->second.IsEq()) break;
+            }
+            bounds_verified =
+                vals_exact_eq(beg, exp_beg) && vals_exact_eq(end, exp_end);
+          } else if (skip_prefix == 1 && idx.sc_.key_.size() >= 2) {
+            const auto rit = ranges.find(idx.sc_.key_[1]);
+            if (rit != ranges.end()) {
+              vector<Value> exp_beg, exp_end;
+              if (rit->second.min) exp_beg.push_back(*rit->second.min);
+              if (rit->second.max) exp_end.push_back(*rit->second.max);
+              bounds_verified =
+                  vals_exact_eq(beg, exp_beg) && vals_exact_eq(end, exp_end);
+            }
+          }
+          if (!bounds_verified) return {};
+        }
+        SubtreeInfo info;
+        info.eligible = true;
+        info.rel_ids = {*rid};
         if (!add_expr_preds(scan_pred, *rid, &info.applied)) return {};
         maybe_emit(*p, info);
         return info;
@@ -4153,8 +4296,8 @@ StatusOr<Executor> LowerSelectPlanExecutor(
     bool capture_explain = false, SubqFn subquery_executor = {},
     const vector<Expr>& distinct_on = {}, bool wrap_as_struct = false,
     const vector<string>& as_struct_names = {}, Plan* output = nullptr,
-    optional<HighQuery>* prepared = nullptr,
-    bool collect_runtime_facts = false) {
+    optional<HighQuery>* prepared = nullptr, bool collect_runtime_facts = false,
+    std::shared_ptr<UnprunedFactCollector> unpruned_facts = nullptr) {
   if (rg::any_of(order_expressions, [](const Expr& expr) { return !expr; }) ||
       rg::any_of(sort_keys, [](const auto& key) { return !key.expression; })) {
     return StatusError(SC::kInvalidArgument,
@@ -4174,6 +4317,7 @@ StatusOr<Executor> LowerSelectPlanExecutor(
                            std::move(subquery_executor), MakeGroupedBinder(),
                            keep_plan_explain_text);
   opts.collect_runtime_facts = collect_runtime_facts;
+  opts.unpruned_facts = std::move(unpruned_facts);
   if (!distinct_on.empty()) {
     if (need_sort && !sort_keys.empty()) {
       vector<SortKey> skeys;
@@ -10898,6 +11042,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
               : static_cast<double>(logical_plan->EmitRowCount());
       struct LocalLogicalPendingCeFeedback {
         feedback::FeedbackKey key{};
+        optional<feedback::FeedbackKey> template_key;
         double estimated_rows{0.0};
         uint64_t generation{0};
         vector<string> tables;
@@ -10916,9 +11061,10 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
           fb_opt_opts.expression_rules.Remove("inner_join_not_null_inference");
           optional<CompiledPlan::SelectShape::CeFeedbackSpec> local_spec;
           vector<string> fb_phys_tables;
-          if (auto key = TryBuildCeFeedbackKey(fb_query, ctx, fb_opt_opts,
-                                               inherited_shared_ctes_,
-                                               &local_spec, &fb_phys_tables)) {
+          optional<feedback::FeedbackKey> fb_template_key;
+          if (auto key = TryBuildCeFeedbackKey(
+                  fb_query, ctx, fb_opt_opts, inherited_shared_ctes_,
+                  &local_spec, &fb_phys_tables, &fb_template_key)) {
             vector<string> lower_tbls;
             lower_tbls.reserve(fb_phys_tables.size());
             for (const string& t : fb_phys_tables) {
@@ -10940,6 +11086,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
             }
             pending_ce_feedback = LocalLogicalPendingCeFeedback{
                 .key = *key,
+                .template_key = fb_template_key,
                 .estimated_rows = logical_est_rows,
                 .generation = ce_feedback_->Generation(),
                 .tables = std::move(lower_tbls),
@@ -10952,10 +11099,15 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
         installed_slots =
             InstallPlanSlots(logical_plan, plan_cache_parameters_);
       }
+      std::shared_ptr<UnprunedFactCollector> logical_unpruned_facts;
       POpts pipe_opts =
           MakePipeOpts(POpts::kAutoDop, capture_pipeline_explain_,
                        MakeSubqueryExecutor(), MakeGroupedBinder());
       pipe_opts.collect_runtime_facts = !intermediate_ce_targets.empty();
+      if (pipe_opts.collect_runtime_facts) {
+        logical_unpruned_facts = make_shared<UnprunedFactCollector>();
+        pipe_opts.unpruned_facts = logical_unpruned_facts;
+      }
       optional<HighQuery> prepared_logical;
       auto exec_or = PipelineLowering::LowerToExecutor(
           logical_plan, ctx, std::move(pipe_opts),
@@ -10996,7 +11148,9 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
             pending_ce_feedback->estimated_rows,
             pending_ce_feedback->generation, ctx.txn_.CancelSignal(),
             std::move(pending_ce_feedback->tables),
-            std::move(intermediate_ce_targets));
+            std::move(intermediate_ce_targets),
+            pending_ce_feedback->template_key,
+            std::move(logical_unpruned_facts));
       }
       if (can_cache_logical && prepared_logical &&
           IsCatalogClean(ctx, *database_)) {
@@ -14167,6 +14321,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
   }
   struct LocalPendingCeFeedback {
     feedback::FeedbackKey key{};
+    optional<feedback::FeedbackKey> template_key;
     double estimated_rows{0.0};
     uint64_t generation{0};
     vector<string> tables;
@@ -14193,9 +14348,10 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
   if (ce_feedback_eligible) {
     optional<CompiledPlan::SelectShape::CeFeedbackSpec> local_spec;
     vector<string> fb_phys_tables;
+    optional<feedback::FeedbackKey> fb_template_key;
     if (auto key = TryBuildCeFeedbackKey(query, ctx, opt_options,
                                          inherited_shared_ctes_, &local_spec,
-                                         &fb_phys_tables)) {
+                                         &fb_phys_tables, &fb_template_key)) {
       const auto& info_est = plan->ExplainInfo().estimated_rows;
       const double est_rows =
           (info_est.has_value() && std::isfinite(*info_est) && *info_est >= 0.0)
@@ -14221,6 +14377,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       }
       pending_ce_feedback = LocalPendingCeFeedback{
           .key = *key,
+          .template_key = fb_template_key,
           .estimated_rows = est_rows,
           .generation = ce_feedback_->Generation(),
           .tables = std::move(lower_tbls),
@@ -14260,6 +14417,10 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
        (!dml_fold_applied_ && allow_snapshot_proof_scans_ &&
         distinct_on_exprs.empty() && !wrap_as_struct &&
         !plan->ContainsParameterSlots() && !sel.ForUpdate()));
+  std::shared_ptr<UnprunedFactCollector> select_unpruned_facts;
+  if (!intermediate_ce_targets.empty()) {
+    select_unpruned_facts = make_shared<UnprunedFactCollector>();
+  }
   optional<HighQuery> prepared_select;
   ASSIGN_OR_RETURN(
       Executor, executor,
@@ -14271,7 +14432,8 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
           MakeSubqueryExecutor(), distinct_on_exprs, wrap_as_struct,
           result_column_names_, derived_plan_out,
           can_cache_select_plan ? &prepared_select : nullptr,
-          /*collect_runtime_facts=*/!intermediate_ce_targets.empty()));
+          /*collect_runtime_facts=*/!intermediate_ce_targets.empty(),
+          select_unpruned_facts));
   if (wrap_as_struct) {
     result_column_names_ = {""};
     result_column_types_ = {VT::kStruct};
@@ -14318,7 +14480,8 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
         std::move(executor), ce_feedback_, pending_ce_feedback->key,
         pending_ce_feedback->estimated_rows, pending_ce_feedback->generation,
         ctx.txn_.CancelSignal(), std::move(pending_ce_feedback->tables),
-        std::move(intermediate_ce_targets));
+        std::move(intermediate_ce_targets), pending_ce_feedback->template_key,
+        std::move(select_unpruned_facts));
   }
   const bool explain_root_rows_exact =
       !(needs_distinct && !plan->EnforcesDistinct()) &&
@@ -14710,8 +14873,9 @@ optional<Executor> SqlEngine::ServeFromPlanCache(
               compiled->select_shape->ce_feedback.has_value() &&
               (compiled->parameter_slots.empty() || frame.has_value())) {
             const auto& fb_spec = *compiled->select_shape->ce_feedback;
+            optional<feedback::FeedbackKey> fb_template_key;
             if (auto fb_key = TryBuildReplayedCeFeedbackKey(
-                    fb_spec, ctx, frame, parameters.size())) {
+                    fb_spec, ctx, frame, parameters.size(), &fb_template_key)) {
               vector<string> lower_tbls;
               lower_tbls.reserve(fb_spec.phys_tables.size());
               for (const string& t : fb_spec.phys_tables) {
@@ -14736,7 +14900,8 @@ optional<Executor> SqlEngine::ServeFromPlanCache(
               out_exec = make_shared<CeFeedbackObserverExecutor>(
                   std::move(out_exec), ce_feedback_, *fb_key,
                   fb_spec.estimated_rows, ce_feedback_->Generation(),
-                  ctx.txn_.CancelSignal(), std::move(lower_tbls));
+                  ctx.txn_.CancelSignal(), std::move(lower_tbls),
+                  vector<CeFeedbackNodeTarget>{}, fb_template_key);
             }
           }
           return finish_replay(make_shared<TimedSelectReuse>(

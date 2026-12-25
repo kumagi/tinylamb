@@ -995,7 +995,8 @@ class ImplementationRuleSet;
 struct GroupCardinality {
   double rows{0.0};
   uint64_t filter_version{0};
-  bool overridden{false};  // From cardinality_oracle or ce_feedback.
+  bool overridden{false};  // From cardinality_oracle or exact ce_feedback.
+  bool template_adjusted{false};  // Adjusted via LEO-style template multiplier.
 };
 
 struct ActiveCteState {
