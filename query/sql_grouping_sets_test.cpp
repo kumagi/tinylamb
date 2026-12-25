@@ -1328,4 +1328,90 @@ TEST_F(SqlGroupingSetsTest,
   EXPECT_EQ(hav_grp[1][3], Value(int64_t{0}));
 }
 
+TEST_F(SqlGroupingSetsTest, NonFullKeyGroupingSetsUseVirtualSupersetLattice) {
+  Run("CREATE TABLE gset3 (a INT64, b INT64, c INT64, x INT64)");
+  Run("INSERT INTO gset3 VALUES "
+      "(1, 10, 100, 5), (1, 10, 200, 15), (1, NULL, 100, 20), "
+      "(2, 10, NULL, 30), (NULL, 20, 100, 40), (1, 10, 100, NULL)");
+
+  const std::string q =
+      "SELECT a, b, c, COUNT(*) AS cnt, COUNT(x) AS cx, SUM(x) AS sx, "
+      "AVG(x) AS ax, GROUPING(a, b, c) AS gmask "
+      "FROM gset3 "
+      "GROUP BY GROUPING SETS ((a, b), (b, c), (a, c)) "
+      "ORDER BY gmask, a NULLS LAST, b NULLS LAST, c NULLS LAST";
+
+  const std::string ref =
+      "SELECT a, b, NULL AS c, COUNT(*) AS cnt, COUNT(x) AS cx, SUM(x) AS sx, "
+      "AVG(x) AS ax, 1 AS gmask FROM gset3 GROUP BY a, b "
+      "UNION ALL "
+      "SELECT NULL AS a, b, c, COUNT(*) AS cnt, COUNT(x) AS cx, SUM(x) AS sx, "
+      "AVG(x) AS ax, 4 AS gmask FROM gset3 GROUP BY b, c "
+      "UNION ALL "
+      "SELECT a, NULL AS b, c, COUNT(*) AS cnt, COUNT(x) AS cx, SUM(x) AS sx, "
+      "AVG(x) AS ax, 2 AS gmask FROM gset3 GROUP BY a, c "
+      "ORDER BY gmask, a NULLS LAST, b NULLS LAST, c NULLS LAST";
+
+  auto explain_rows = Run("EXPLAIN " + q);
+  std::ostringstream plan_oss;
+  for (const Row& r : explain_rows) {
+    plan_oss << r[0].value.varchar_value << "\n";
+  }
+  const std::string plan = plan_oss.str();
+  EXPECT_NE(plan.find("__tinylamb_gset_lat_0"), std::string::npos) << plan;
+  size_t scan_op_count = 0;
+  size_t shared_cte_count = 0;
+  std::istringstream plan_iss(plan);
+  std::string line;
+  while (std::getline(plan_iss, line)) {
+    if (line.find("op=scan") != std::string::npos) {
+      ++scan_op_count;
+    }
+    if (line.find("SharedCteScan") != std::string::npos) {
+      ++shared_cte_count;
+    }
+  }
+  EXPECT_EQ(scan_op_count, 1U) << plan;
+  EXPECT_EQ(shared_cte_count, 3U) << plan;
+
+  const auto got = Run(q);
+  const auto want = Run(ref);
+  ASSERT_EQ(got.size(), want.size());
+  for (size_t i = 0; i < got.size(); ++i) {
+    for (size_t c = 0; c < want[i].Count(); ++c) {
+      if (want[i][c].IsNull()) {
+        EXPECT_TRUE(got[i][c].IsNull()) << "row=" << i << " col=" << c;
+      } else if (want[i][c].type == ValueType::kDouble) {
+        ASSERT_EQ(got[i][c].type, ValueType::kDouble);
+        EXPECT_NEAR(got[i][c].value.double_value, want[i][c].value.double_value,
+                    1e-9);
+      } else {
+        EXPECT_EQ(got[i][c], want[i][c]) << "row=" << i << " col=" << c;
+      }
+    }
+  }
+
+  // Empty table must return 0 rows for non-empty grouping sets.
+  Run("CREATE TABLE gset3_empty (a INT64, b INT64, c INT64, x INT64)");
+  const auto empty_got =
+      Run("SELECT a, b, c, COUNT(*) AS cnt, SUM(x) AS sx, AVG(x) AS ax, "
+          "GROUPING(a, b, c) AS gmask FROM gset3_empty "
+          "GROUP BY GROUPING SETS ((a, b), (b, c), (a, c))");
+  EXPECT_TRUE(empty_got.empty());
+
+  // With grand total () included, empty table returns one NULL-padded row.
+  const auto empty_with_grand =
+      Run("SELECT a, b, c, COUNT(*) AS cnt, SUM(x) AS sx, AVG(x) AS ax, "
+          "GROUPING(a, b, c) AS gmask FROM gset3_empty "
+          "GROUP BY GROUPING SETS ((a, b), (b, c), (a, c), ())");
+  ASSERT_EQ(empty_with_grand.size(), 1U);
+  EXPECT_TRUE(empty_with_grand[0][0].IsNull());
+  EXPECT_TRUE(empty_with_grand[0][1].IsNull());
+  EXPECT_TRUE(empty_with_grand[0][2].IsNull());
+  EXPECT_EQ(empty_with_grand[0][3], Value(int64_t{0}));
+  EXPECT_TRUE(empty_with_grand[0][4].IsNull());
+  EXPECT_TRUE(empty_with_grand[0][5].IsNull());
+  EXPECT_EQ(empty_with_grand[0][6], Value(int64_t{7}));
+}
+
 }  // namespace tinylamb

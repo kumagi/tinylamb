@@ -1691,10 +1691,8 @@ bool TryBuildGroupingSetLattice(
     }
   }
 
-  const uint64_t full_mask = (uint64_t{1} << keys.size()) - 1;
   std::vector<uint64_t> branch_masks;
   branch_masks.reserve(index_sets.size());
-  bool has_full = false;
   for (const auto& set : index_sets) {
     uint64_t mask = 0;
     for (size_t idx : set) {
@@ -1703,13 +1701,7 @@ bool TryBuildGroupingSetLattice(
       }
       mask |= uint64_t{1} << idx;
     }
-    if (mask == full_mask) {
-      has_full = true;
-    }
     branch_masks.push_back(mask);
-  }
-  if (!has_full) {
-    return false;
   }
 
   struct AggEntry {
@@ -1844,6 +1836,26 @@ bool TryBuildGroupingSetLattice(
     const int pb = std::popcount(b);
     return pa != pb ? pa > pb : a > b;
   });
+  bool has_virtual_root = false;
+  uint64_t union_mask = 0;
+  for (uint64_t m : distinct_masks) {
+    union_mask |= m;
+  }
+  const bool covered_by_top = std::ranges::all_of(
+      distinct_masks, [&](uint64_t m) { return (distinct_masks[0] & m) == m; });
+  if (!covered_by_top) {
+    const int max_branch_pop = std::popcount(distinct_masks[0]);
+    const int union_pop = std::popcount(union_mask);
+    const int extra_keys = union_pop - max_branch_pop;
+    const bool beneficial =
+        union_pop <= 6 && ((extra_keys == 1 && distinct_masks.size() >= 2) ||
+                           (extra_keys == 2 && distinct_masks.size() >= 3));
+    if (!beneficial) {
+      return false;
+    }
+    distinct_masks.insert(distinct_masks.begin(), union_mask);
+    has_virtual_root = true;
+  }
   mask_to_distinct.clear();
   for (size_t d = 0; d < distinct_masks.size(); ++d) {
     mask_to_distinct.emplace(distinct_masks[d], d);
@@ -1976,7 +1988,7 @@ bool TryBuildGroupingSetLattice(
                                        ae.elem_type, /*for_final=*/false);
       }
       cte_sel.emplace_back(ae.col_name, std::move(cte_agg));
-      if (finalize_in_cte && ae.is_partial) {
+      if (finalize_in_cte && ae.is_partial && !(d == 0 && has_virtual_root)) {
         Expression cte_fin =
             d == 0
                 ? ae.expr
