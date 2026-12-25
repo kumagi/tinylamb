@@ -220,6 +220,32 @@ _EXPLAIN_FANOUT_GROUPS_RE = re.compile(r"\bfanout_groups=(\d+)\b")
 _EXPLAIN_FANOUT_BRANCHES_RE = re.compile(r"\bfanout_branches=(\d+)\b")
 _EXPLAIN_MORSEL_REFILLS_RE = re.compile(r"\bmorsel_refills=(\d+)/(\d+)\b")
 _EXPLAIN_PARTITION_CHAINS_RE = re.compile(r"\bpartition_chains=(\d+)/(\d+)\b")
+_EXPLAIN_LAMB_FUSED_BATCHES_RE = re.compile(r"\blamb_fused_jit_batches=(\d+)\b")
+_EXPLAIN_LAMB_SELECT_BATCHES_RE = re.compile(r"\blamb_select_jit_batches=(\d+)\b")
+_EXPLAIN_LAMB_PROJECT_BATCHES_RE = re.compile(
+    r"\blamb_project_jit_batches=(\d+)\b"
+)
+_EXPLAIN_LAMB_GROUP_BATCHES_RE = re.compile(r"\blamb_group_jit_batches=(\d+)\b")
+_EXPLAIN_JIT_COMPILES_RE = re.compile(r"\bjit_compiles=(\d+)\b")
+_EXPLAIN_JIT_COMPILE_MS_RE = re.compile(
+    r"\bjit_compile_ms=([0-9]+(?:\.[0-9]+)?)\b"
+)
+_ALIAS_SCOPE_MD_RE = re.compile(r"!alias\.scope\b")
+_NUMERIC_IR_RE = re.compile(
+    r"@Tinylamb(?:StoreNumericParts|Numeric|Decimal)\b|\bi128\b"
+)
+_PTRTOINT_ASSIGN_RE = re.compile(r"^\s*(%[A-Za-z0-9_.$]+)\s*=\s*ptrtoint\b")
+_ALIGN_OR_RE = re.compile(
+    r"^\s*(%[A-Za-z0-9_.$]+)\s*=\s*or\s+(?:disjoint\s+)?i64\s+"
+    r"(%[A-Za-z0-9_.$]+),\s*(%[A-Za-z0-9_.$]+)"
+)
+_ALIGN_AND_MASK_RE = re.compile(
+    r"^\s*(%[A-Za-z0-9_.$]+)\s*=\s*and\s+i64\s+(%[A-Za-z0-9_.$]+),\s*(?:15|31|63)\b"
+)
+_DEAD_LOOP_ALLOWED_OP_RE = re.compile(
+    r"^(?:%[A-Za-z0-9_.$]+\s*=\s*(?:phi|add|sub|icmp)\b|br\b)"
+)
+SINGLE_FN_MODULE_KINDS = ("reduce", "group_agg", "window", "ht_probe")
 _EXPLAIN_BLOCKING_SINK_KINDS = frozenset({
     "HashAggregate",
     "GroupAgg",
@@ -508,6 +534,175 @@ def _count_reduce_sel_scalar_fallback(tag: str, post_ir: str) -> int:
   return hits
 
 
+def _classify_module_kind(tag: str) -> str:
+  """Map a dump tag / kernel tag to a canonical module kind."""
+  t = tag.strip()
+  if t.startswith("tinylamb_reduce_stage"):
+    return "reduce"
+  if t.startswith("tinylamb_group_agg"):
+    return "group_agg"
+  if t.startswith("tinylamb_window"):
+    return "window"
+  if _HT_PROBE_KERNEL_TAG_RE.match(t) or t.startswith("tinylamb_ht_"):
+    return "ht_probe"
+  if t.startswith("tinylamb_scalar_stage"):
+    return "scalar_stage"
+  if t.startswith("tinylamb_encoded") or t.startswith("tinylamb_enc_"):
+    return "encoded"
+  if t.startswith("tinylamb_sort"):
+    return "sort"
+  return "other"
+
+
+def _count_dead_empty_loops(body: str) -> int:
+  """Detect empty 1-block or 2-block induction-only loops (e.g. COUNT(*) bug).
+
+  Flags loops whose blocks contain exclusively `phi`, `add`/`sub`, `icmp`, and
+  `br` instructions (zero loads, stores, calls, or payload arithmetic) with a
+  backedge branch.
+  """
+  blocks = _split_basic_blocks(body)
+  if not blocks:
+    return 0
+  label_to_idx = {lbl: idx for idx, (lbl, _) in enumerate(blocks)}
+
+  def _block_insts(lines: list[str]) -> list[str]:
+    out: list[str] = []
+    for ln in lines:
+      s = ln.split(";", 1)[0].strip()
+      if s:
+        out.append(s)
+    return out
+
+  def _is_overhead_only(insts: list[str]) -> bool:
+    return bool(insts) and all(_DEAD_LOOP_ALLOWED_OP_RE.match(s) for s in insts)
+
+  dead = 0
+  counted: set[int] = set()
+  for idx, (lbl, lines) in enumerate(blocks):
+    insts = _block_insts(lines)
+    if not _is_overhead_only(insts):
+      continue
+    term = insts[-1]
+    if not term.startswith("br "):
+      continue
+    targets = _BR_TARGET_RE.findall(term)
+    has_phi = any("= phi " in s for s in insts)
+    has_icmp = any("= icmp " in s for s in insts)
+    # 1-block self-loop: `lbl` branches conditionally back to `lbl`.
+    if lbl in targets and len(targets) >= 2 and has_phi and has_icmp:
+      dead += 1
+      counted.add(idx)
+      continue
+    # 2-block trivial loop: header `A` -> latch `B` -> `A` with overhead only.
+    for tgt in targets:
+      t_idx = label_to_idx.get(tgt)
+      if t_idx is None or t_idx >= idx or t_idx in counted or idx in counted:
+        continue
+      if idx - t_idx != 1:
+        continue
+      hdr_insts = _block_insts(blocks[t_idx][1])
+      if not _is_overhead_only(hdr_insts):
+        continue
+      hdr_targets = _BR_TARGET_RE.findall(hdr_insts[-1]) if hdr_insts[-1].startswith("br ") else []
+      if lbl in hdr_targets and (
+          has_phi or any("= phi " in s for s in hdr_insts)
+      ) and (
+          has_icmp or any("= icmp " in s for s in hdr_insts)
+      ):
+        dead += 1
+        counted.add(t_idx)
+        counted.add(idx)
+        break
+  return dead
+
+
+def _count_non_align_ptrtoint(body: str) -> int:
+  """Count `ptrtoint` instructions in `body` that are NOT entry align checks.
+
+  The `align 64` versioning prologue emits `ptrtoint ptr %p to i64` outside
+  loops feeding only `or i64` -> `and i64 ..., 15|31|63`. Any `ptrtoint` inside
+  a backedge loop or used for anything else (e.g. storing/passing pointer bits)
+  is counted as non-alignment `ptrtoint`.
+  """
+  blocks = _split_basic_blocks(body)
+  if not blocks:
+    return 0
+  label_to_idx = {lbl: idx for idx, (lbl, _) in enumerate(blocks)}
+  in_loop: set[int] = set()
+  for idx, (_lbl, lines) in enumerate(blocks):
+    for ln in lines:
+      if not ln.lstrip().startswith("br "):
+        continue
+      for tgt in _BR_TARGET_RE.findall(ln):
+        t_idx = label_to_idx.get(tgt)
+        if t_idx is not None and t_idx <= idx:
+          in_loop.update(range(t_idx, idx + 1))
+
+  non_align = 0
+  for idx, (_lbl, lines) in enumerate(blocks):
+    ptis: list[str] = []
+    for ln in lines:
+      pm = _PTRTOINT_ASSIGN_RE.match(ln)
+      if pm:
+        ptis.append(pm.group(1))
+    if not ptis:
+      continue
+    if idx in in_loop:
+      non_align += len(ptis)
+      continue
+    # Collect variables that only propagate alignment bits via `or` -> `and 15|31|63`.
+    or_edges: dict[str, list[str]] = defaultdict(list)
+    masked_vars: set[str] = set()
+    all_lines = [ln.split(";", 1)[0].strip() for ln in lines if ln.split(";", 1)[0].strip()]
+    for ln in all_lines:
+      om = _ALIGN_OR_RE.match(ln)
+      if om:
+        dst, a, b = om.group(1), om.group(2), om.group(3)
+        or_edges[a].append(dst)
+        or_edges[b].append(dst)
+        continue
+      am = _ALIGN_AND_MASK_RE.match(ln)
+      if am:
+        masked_vars.add(am.group(2))
+
+    def _is_align_only(var: str) -> bool:
+      # Check every instruction in the entire function referencing `var`.
+      tok_re = re.compile(rf"(?<![A-Za-z0-9_.$-]){re.escape(var)}(?![A-Za-z0-9_.$-])")
+      stack = [var]
+      seen: set[str] = set()
+      reached_mask = False
+      while stack:
+        cur = stack.pop()
+        if cur in seen:
+          continue
+        seen.add(cur)
+        cur_re = re.compile(rf"(?<![A-Za-z0-9_.$-]){re.escape(cur)}(?![A-Za-z0-9_.$-])")
+        for _bidx, (_blbl, blines) in enumerate(blocks):
+          for bln in blines:
+            s = bln.split(";", 1)[0].strip()
+            if not s or not cur_re.search(s):
+              continue
+            # Skip defining instruction of `cur`.
+            if s.startswith(f"{cur} ="):
+              continue
+            am = _ALIGN_AND_MASK_RE.match(s)
+            if am and am.group(2) == cur:
+              reached_mask = True
+              continue
+            om = _ALIGN_OR_RE.match(s)
+            if om and (om.group(2) == cur or om.group(3) == cur):
+              stack.append(om.group(1))
+              continue
+            return False
+      return reached_mask and bool(tok_re)
+
+    for v in ptis:
+      if not _is_align_only(v):
+        non_align += 1
+  return non_align
+
+
 def parse_explain_materialization_boundaries(
     explain_paths: Iterable[Path],
 ) -> dict[str, Any]:
@@ -523,6 +718,13 @@ def parse_explain_materialization_boundaries(
   morsel_refill_tiles_coalesced = 0
   partition_chains_wired = 0
   partition_chain_partitions = 0
+  lamb_fused_jit_batches = 0
+  lamb_select_jit_batches = 0
+  lamb_project_jit_batches = 0
+  lamb_group_jit_batches = 0
+  jit_compiles = 0
+  jit_compile_ms = 0.0
+  jit_compile_ms_seen = False
   files_read = 0
   for p in sorted(set(explain_paths)):
     if not p.is_file():
@@ -547,6 +749,24 @@ def parse_explain_materialization_boundaries(
     for pm in _EXPLAIN_PARTITION_CHAINS_RE.finditer(text):
       partition_chains_wired += int(pm.group(1))
       partition_chain_partitions += int(pm.group(2))
+    lamb_fused_jit_batches += sum(
+        int(m.group(1)) for m in _EXPLAIN_LAMB_FUSED_BATCHES_RE.finditer(text)
+    )
+    lamb_select_jit_batches += sum(
+        int(m.group(1)) for m in _EXPLAIN_LAMB_SELECT_BATCHES_RE.finditer(text)
+    )
+    lamb_project_jit_batches += sum(
+        int(m.group(1)) for m in _EXPLAIN_LAMB_PROJECT_BATCHES_RE.finditer(text)
+    )
+    lamb_group_jit_batches += sum(
+        int(m.group(1)) for m in _EXPLAIN_LAMB_GROUP_BATCHES_RE.finditer(text)
+    )
+    jit_compiles += sum(
+        int(m.group(1)) for m in _EXPLAIN_JIT_COMPILES_RE.finditer(text)
+    )
+    for jm in _EXPLAIN_JIT_COMPILE_MS_RE.finditer(text):
+      jit_compile_ms_seen = True
+      jit_compile_ms += float(jm.group(1))
     rt_matches = list(_EXPLAIN_RUNTIME_PIPELINE_LINE_RE.finditer(text))
     if rt_matches:
       for m in rt_matches:
@@ -587,6 +807,13 @@ def parse_explain_materialization_boundaries(
       "morsel_refill_tiles_coalesced": morsel_refill_tiles_coalesced,
       "partition_chains_wired": partition_chains_wired,
       "partition_chain_partitions": partition_chain_partitions,
+      "lamb_fused_jit_batches": lamb_fused_jit_batches,
+      "lamb_select_jit_batches": lamb_select_jit_batches,
+      "lamb_project_jit_batches": lamb_project_jit_batches,
+      "lamb_group_jit_batches": lamb_group_jit_batches,
+      "jit_compiles": jit_compiles,
+      "jit_compile_ms": round(jit_compile_ms, 4),
+      "jit_compile_ms_seen": jit_compile_ms_seen,
   }
 
 
@@ -693,7 +920,13 @@ def parse_ir_module(
   encoded_read_fns = 0
   window_stage_fns = 0
   sort_stage_fns = 0
+  defined_fns = 0
+  dead_empty_loops = 0
+  non_align_ptrtoint = 0
   for fn_name, _hdr, body in _iter_ir_functions_with_header(post_ir):
+    defined_fns += 1
+    dead_empty_loops += _count_dead_empty_loops(body)
+    non_align_ptrtoint += _count_non_align_ptrtoint(body)
     base_name = _MANGLE_SUFFIX_RE.sub("", fn_name)
     if _HT_PROBE_FN_RE.match(base_name):
       ht_probe_fns += 1
@@ -709,12 +942,25 @@ def parse_ir_module(
       window_stage_fns += 1
     if _SORT_STAGE_FN_RE.match(base_name):
       sort_stage_fns += 1
+  module_kind = _classify_module_kind(tag)
+  has_alias_scope = bool(_ALIAS_SCOPE_MD_RE.search(post_ir))
+  is_numeric_module = bool(_NUMERIC_IR_RE.search(post_ir))
+  scalar_stage_non_align_ptrtoint = (
+      non_align_ptrtoint
+      if module_kind == "scalar_stage" and not is_numeric_module
+      else 0
+  )
+  scalar_stage_numeric_ptrtoint = (
+      non_align_ptrtoint
+      if module_kind == "scalar_stage" and is_numeric_module
+      else 0
+  )
   is_encoded_read_module = (
       tag in ("tinylamb_encoded_stage", "tinylamb_encoded_codec_stage")
       or encoded_read_fns > 0
   )
   is_window_stage_module = (
-      tag == "tinylamb_window_stage" or window_stage_fns > 0
+      module_kind == "window" or window_stage_fns > 0
   )
   is_sort_stage_module = tag == "tinylamb_sort_stage" or sort_stage_fns > 0
   narrow_lane_vecs = sum(
@@ -845,6 +1091,13 @@ def parse_ir_module(
       "sort_stage_fns": sort_stage_fns,
       "is_sort_stage_module": is_sort_stage_module,
       "narrow_lane_vecs": narrow_lane_vecs,
+      "module_kind": module_kind,
+      "defined_fns": defined_fns,
+      "dead_empty_loops": dead_empty_loops,
+      "has_alias_scope": has_alias_scope,
+      "is_numeric_module": is_numeric_module,
+      "scalar_stage_non_align_ptrtoint": scalar_stage_non_align_ptrtoint,
+      "scalar_stage_numeric_ptrtoint": scalar_stage_numeric_ptrtoint,
   }
 
 
@@ -1194,13 +1447,23 @@ def _load_jit_stats_full(
   compile_overall = _summarize_compile_ms(kernels)
   compile_by_tier = {t: _summarize_compile_ms(rs) for t, rs in sorted(by_tier.items())}
   ht_probe_kernels = []
+  by_kind_non_d: dict[str, list[dict[str, Any]]] = defaultdict(list)
+  executed_by_kind: Counter[str] = Counter()
   for k in kernels:
     ktag = str(k.get("tag") or "").strip()
     kname = str(k.get("name") or "").strip()
     name_prefix = re.sub(r"-\d+$", "", kname)
+    kind = _classify_module_kind(ktag or name_prefix)
+    executed_by_kind[kind] += int(k.get("executed", 0))
+    raw_tier = str(k.get("tier") or "").strip().upper()
+    if raw_tier != "D":
+      by_kind_non_d[kind].append(k)
     if _HT_PROBE_KERNEL_TAG_RE.match(ktag) or _HT_PROBE_KERNEL_TAG_RE.match(name_prefix):
       ht_probe_kernels.append(k)
   ht_probe_compile_ms = _summarize_compile_ms(ht_probe_kernels)
+  compile_ms_by_kind = {
+      kind: _summarize_compile_ms(rs) for kind, rs in sorted(by_kind_non_d.items())
+  }
 
   # Q13b indicator: Tier A verifyModule > 20% of total AND > 0.3 ms (mean or p50).
   tier_a = compile_by_tier.get("A")
@@ -1225,6 +1488,8 @@ def _load_jit_stats_full(
       "dead_compiles": dead_kernels,
       "compile_ms": compile_overall,
       "compile_ms_by_tier": compile_by_tier,
+      "compile_ms_by_kind": compile_ms_by_kind,
+      "executed_by_kind": dict(sorted(executed_by_kind.items())),
       "ht_probe_compile_ms": ht_probe_compile_ms,
       "q13b_verify_relax_candidate": q13b_relax_candidate,
       "stage_opt_present": stage_opt_present,
@@ -1314,6 +1579,7 @@ def analyze_dump_dir(
 
   by_tag: dict[str, Counter[str]] = defaultdict(Counter)
   totals: Counter[str] = Counter()
+  max_fns_per_module_by_kind: dict[str, int] = {}
   has_avx512f = False
   target_cpu = ""
   hot_fns: list[dict[str, Any]] = []
@@ -1440,6 +1706,27 @@ def analyze_dump_dir(
       totals["reduce_sel_scalar_fallback_count"] += ir_m[
           "reduce_sel_scalar_fallback"
       ]
+      kind = ir_m["module_kind"]
+      max_fns_per_module_by_kind[kind] = max(
+          max_fns_per_module_by_kind.get(kind, 0), int(ir_m["defined_fns"])
+      )
+      totals["dead_empty_loops"] += int(ir_m["dead_empty_loops"])
+      totals["scalar_stage_non_align_ptrtoint"] += int(
+          ir_m["scalar_stage_non_align_ptrtoint"]
+      )
+      totals["scalar_stage_numeric_ptrtoint"] += int(
+          ir_m["scalar_stage_numeric_ptrtoint"]
+      )
+      if kind == "ht_probe":
+        if ir_m["has_alias_scope"]:
+          totals["ht_probe_alias_scope_mods"] += 1
+        else:
+          totals["ht_probe_missing_alias_scope_mods"] += 1
+      elif kind == "window":
+        if ir_m["has_alias_scope"]:
+          totals["window_alias_scope_mods"] += 1
+        else:
+          totals["window_missing_alias_scope_mods"] += 1
 
     mod_obj_simd: bool | None = None
     if obj_path.is_file():
@@ -1637,6 +1924,7 @@ def analyze_dump_dir(
       ),
       "const_div_ir_idiv": const_div_ir_idiv,
       "deref_drop_pct": deref_drop_pct,
+      "max_fns_per_module_by_kind": dict(sorted(max_fns_per_module_by_kind.items())),
       "totals": {
           k: totals[k]
           for k in (
@@ -1669,6 +1957,13 @@ def analyze_dump_dir(
               "window_stage_modules", "window_stage_rows_executed",
               "sort_stage_modules", "sort_stage_rows_executed",
               "narrow_lane_modules",
+              "dead_empty_loops",
+              "scalar_stage_non_align_ptrtoint",
+              "scalar_stage_numeric_ptrtoint",
+              "ht_probe_alias_scope_mods",
+              "ht_probe_missing_alias_scope_mods",
+              "window_alias_scope_mods",
+              "window_missing_alias_scope_mods",
           )
       },
       "by_tag": tag_summary,
@@ -1701,6 +1996,10 @@ def evaluate_gate(
     require_zero_probe_fallback: bool = False,
     require_lazy_ht_probe: bool = False,
     max_ht_probe_compile_ms: float = 50.0,
+    max_fns_per_module: int = 2,
+    max_module_compile_ms: float = 30.0,
+    require_ht_window_alias_scope: bool = False,
+    forbid_numeric_ptrtoint: bool = False,
 ) -> tuple[list[str], list[str]]:
   """Evaluate plan §7.2 thresholds for `gate` (`G0`..`G5`).
 
@@ -2025,6 +2324,97 @@ def evaluate_gate(
             f"(r.sel fell back to scalar tinylamb_reduce_stage_gen; "
             f"must be 0 at {gate})"
         )
+      # P3-2(b): Dead empty induction-only loops (e.g. COUNT(*) empty loop).
+      dead_loops = int(t.get("dead_empty_loops", 0))
+      if dead_loops > 0:
+        failures.append(
+            f"[{label}] dead_empty_loops={dead_loops} "
+            f"(empty induction-only loop with no payload; must be 0 at {gate})"
+        )
+      # P3-2(e): EXPLAIN lamb_*_jit_batches & jit_compile_ms vs jit_stats cross-check.
+      em_c = c.get("explain_materialization") or {}
+      if int(em_c.get("files_read", 0)) > 0 and js.get("files_read", 0) > 0:
+        ex_stage_batches = (
+            int(em_c.get("lamb_fused_jit_batches", 0))
+            + int(em_c.get("lamb_select_jit_batches", 0))
+            + int(em_c.get("lamb_project_jit_batches", 0))
+        )
+        ex_by_kind = js.get("executed_by_kind") or {}
+        stats_ss_exec = int(ex_by_kind.get("scalar_stage", 0))
+        if ex_stage_batches > 0 and stats_ss_exec == 0:
+          failures.append(
+              f"[{label}] EXPLAIN reports lamb_stage_jit_batches={ex_stage_batches} "
+              f"(fused={em_c.get('lamb_fused_jit_batches', 0)}, "
+              f"select={em_c.get('lamb_select_jit_batches', 0)}, "
+              f"project={em_c.get('lamb_project_jit_batches', 0)}) while "
+              f"jit_stats scalar_stage executed=0 (silent Tier C0 fallback / "
+              f"fake batch telemetry)"
+          )
+        stats_tot_ms = float(
+            (js.get("compile_ms") or {})
+            .get("stages_ms", {})
+            .get("total", {})
+            .get("sum", 0.0)
+        )
+        if (
+            (em_c.get("jit_compile_ms_seen") or ex_stage_batches > 0)
+            and stats_tot_ms > 1.0
+            and float(em_c.get("jit_compile_ms", 0.0)) <= 0.0
+        ):
+          failures.append(
+              f"[{label}] EXPLAIN reports jit_compile_ms=0 while jit_stats "
+              f"compiled {stats_tot_ms:.2f}ms (unaccounted lazy JIT compile)"
+          )
+
+    # P3-2(a),(c),(d): G5 per-module-kind max_fns/mod, all-kind compile_ms
+    # ceilings, scalar_stage non-align ptrtoint, and opt-in !alias.scope /
+    # NUMERIC ptrtoint gates.
+    if g >= 5:
+      if max_fns_per_module > 0:
+        mf_by_kind = c.get("max_fns_per_module_by_kind") or {}
+        for kind in SINGLE_FN_MODULE_KINDS:
+          mf = int(mf_by_kind.get(kind, 0))
+          if mf > max_fns_per_module:
+            failures.append(
+                f"[{label}] {kind} max_fns/mod={mf} > {max_fns_per_module} "
+                f"(split kernels lazily into single-function modules at {gate})"
+            )
+      if max_module_compile_ms > 0.0:
+        cm_by_kind = js.get("compile_ms_by_kind") or {}
+        for kind, cm_k in sorted(cm_by_kind.items()):
+          if int(cm_k.get("count", 0)) <= 0:
+            continue
+          kmax = float(
+              (cm_k.get("stages_ms") or {}).get("total", {}).get("max", 0.0)
+          )
+          if kmax > max_module_compile_ms:
+            failures.append(
+                f"[{label}] {kind} compile max={kmax:.2f}ms > "
+                f"{max_module_compile_ms:.2f}ms "
+                f"(per-module compile latency exceeded budget at {gate})"
+            )
+      non_align_pti = int(t.get("scalar_stage_non_align_ptrtoint", 0))
+      if non_align_pti > 0:
+        failures.append(
+            f"[{label}] scalar_stage_non_align_ptrtoint={non_align_pti} "
+            f"(non-alignment ptrtoint in non-NUMERIC scalar_stage must be 0 at {gate})"
+        )
+
+    if require_ht_window_alias_scope:
+      miss_ht = int(t.get("ht_probe_missing_alias_scope_mods", 0))
+      miss_win = int(t.get("window_missing_alias_scope_mods", 0))
+      if miss_ht + miss_win > 0:
+        failures.append(
+            f"[{label}] missing !alias.scope metadata on ht_probe={miss_ht} "
+            f"window={miss_win} (--require-ht-window-alias-scope)"
+        )
+    if forbid_numeric_ptrtoint:
+      num_pti = int(t.get("scalar_stage_numeric_ptrtoint", 0))
+      if num_pti > 0:
+        failures.append(
+            f"[{label}] scalar_stage_numeric_ptrtoint={num_pti} "
+            "(--forbid-numeric-ptrtoint)"
+        )
 
     # Track AVX-512 vpcompress across filter-bearing corpora.
     if eff_scope in ("sql", "jit_test", "all") and c["scalar_stage_files"] > 0 and c["obj_files_parsed"] > 0:
@@ -2268,8 +2658,39 @@ def format_summary(report: dict[str, Any]) -> str:
         f"enc_mods={t.get('encoded_read_modules', 0)} "
         f"win_mods={t.get('window_stage_modules', 0)} "
         f"sort_mods={t.get('sort_stage_modules', 0)} "
-        f"narrow_mods={t.get('narrow_lane_modules', 0)}{probe_ex_s}"
+        f"narrow_mods={t.get('narrow_lane_modules', 0)} "
+        f"dead_loops={t.get('dead_empty_loops', 0)} "
+        f"pti={t.get('scalar_stage_non_align_ptrtoint', 0)}"
+        f"(num={t.get('scalar_stage_numeric_ptrtoint', 0)})"
+        f"{probe_ex_s}"
     )
+    mf_by_kind = c.get("max_fns_per_module_by_kind") or {}
+    cm_by_kind = js.get("compile_ms_by_kind") or {}
+    if mf_by_kind or cm_by_kind:
+      kind_parts: list[str] = []
+      for k in sorted(set(mf_by_kind) | set(cm_by_kind)):
+        mf = mf_by_kind.get(k)
+        cmk = cm_by_kind.get(k, {})
+        kmax = (cmk.get("stages_ms") or {}).get("total", {}).get("max")
+        bits: list[str] = []
+        if mf is not None:
+          bits.append(f"fns<={mf}")
+        if kmax is not None and cmk.get("count", 0) > 0:
+          bits.append(f"max={kmax:.1f}ms")
+        if bits:
+          kind_parts.append(f"{k}({','.join(bits)})")
+      ht_as = int(t.get("ht_probe_alias_scope_mods", 0))
+      ht_tot = ht_as + int(t.get("ht_probe_missing_alias_scope_mods", 0))
+      win_as = int(t.get("window_alias_scope_mods", 0))
+      win_tot = win_as + int(t.get("window_missing_alias_scope_mods", 0))
+      as_bits: list[str] = []
+      if ht_tot > 0:
+        as_bits.append(f"ht={ht_as}/{ht_tot}")
+      if win_tot > 0:
+        as_bits.append(f"win={win_as}/{win_tot}")
+      as_s = f" alias_scope[{','.join(as_bits)}]" if as_bits else ""
+      if kind_parts or as_s:
+        lines.append(f"    by_kind: {' '.join(kind_parts)}{as_s}")
     cm = js.get("compile_ms", {})
     if cm.get("count", 0) > 0:
       st = cm["stages_ms"]
@@ -2429,12 +2850,37 @@ def main(argv: list[str] | None = None) -> int:
       "or with --require-lazy-ht-probe (default: 50.0; 0 disables).",
   )
   parser.add_argument(
+      "--max-fns-per-module",
+      type=int,
+      default=2,
+      help="Maximum defined functions per non-Tier-D module for "
+      "reduce/group_agg/window/ht_probe at G5 (default: 2; 0 disables).",
+  )
+  parser.add_argument(
+      "--max-module-compile-ms",
+      type=float,
+      default=30.0,
+      help="Maximum per-module compile latency in ms across ALL non-Tier-D "
+      "module kinds at G5 (default: 30.0; 0 disables).",
+  )
+  parser.add_argument(
+      "--require-ht-window-alias-scope",
+      action="store_true",
+      help="Require !alias.scope metadata on all non-Tier-D ht_probe and "
+      "window modules (Wave 7 P2-1/P2-3 readiness).",
+  )
+  parser.add_argument(
+      "--forbid-numeric-ptrtoint",
+      action="store_true",
+      help="Also forbid non-alignment ptrtoint in NUMERIC scalar_stage "
+      "modules (Wave 7 P2-2 readiness).",
+  )
+  parser.add_argument(
       "--explain-log",
       action="append",
-      type=Path,
       default=[],
-      help="Optional EXPLAIN [ANALYZE] output file(s) to report "
-      "materialization_boundaries_per_pipeline.",
+      help="Optional EXPLAIN [ANALYZE] output file(s), as `<path>` or "
+      "`<label>=<path>` for multi-corpus runs.",
   )
   parser.add_argument(
       "--json",
@@ -2469,6 +2915,15 @@ def main(argv: list[str] | None = None) -> int:
     else:
       extra_stats.append(sp)
 
+  explain_by_label: dict[str, list[Path]] = defaultdict(list)
+  unlabeled_explains: list[Path] = []
+  for raw_exp in args.explain_log:
+    if "=" in raw_exp and not Path(raw_exp).exists():
+      elabel, epath = raw_exp.split("=", 1)
+      explain_by_label[elabel.strip()].append(Path(epath))
+    else:
+      unlabeled_explains.append(Path(raw_exp))
+
   corpora: dict[str, dict[str, Any]] = {}
   for raw in args.dump_dir:
     label, dpath = _parse_dump_dir_arg(raw)
@@ -2478,6 +2933,9 @@ def main(argv: list[str] | None = None) -> int:
     if label in corpora:
       print(f"jit-ir-gate error: duplicate dump-dir label {label!r}", file=sys.stderr)
       return 2
+    corpus_explains = list(explain_by_label.get(label, ()))
+    if len(args.dump_dir) == 1:
+      corpus_explains.extend(unlabeled_explains)
     corpora[label] = analyze_dump_dir(
         label,
         dpath,
@@ -2485,7 +2943,7 @@ def main(argv: list[str] | None = None) -> int:
         mca_bin=mca_bin,
         mca_limit=args.mca_limit,
         extra_stats_paths=extra_stats if len(args.dump_dir) == 1 else (),
-        explain_paths=args.explain_log if len(args.dump_dir) == 1 else (),
+        explain_paths=corpus_explains,
     )
 
   mem_effects = None if args.skip_source_scan else scan_memory_effects_unknown(args.root)
@@ -2516,6 +2974,10 @@ def main(argv: list[str] | None = None) -> int:
         require_zero_probe_fallback=args.require_zero_probe_fallback,
         require_lazy_ht_probe=args.require_lazy_ht_probe,
         max_ht_probe_compile_ms=args.max_ht_probe_compile_ms,
+        max_fns_per_module=args.max_fns_per_module,
+        max_module_compile_ms=args.max_module_compile_ms,
+        require_ht_window_alias_scope=args.require_ht_window_alias_scope,
+        forbid_numeric_ptrtoint=args.forbid_numeric_ptrtoint,
     )
 
   report = {

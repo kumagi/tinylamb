@@ -1079,7 +1079,15 @@ entry:
       root = Path(td)
       d = root / "dump"
       d.mkdir()
-      (d / "tinylamb_ht_probe_stage-0.ll").write_text(ht_ir, encoding="utf-8")
+      (d / "tinylamb_ht_probe_first_hit-0.ll").write_text(
+          ht_ir.split("define void @tinylamb_ht_build_flat16")[0],
+          encoding="utf-8",
+      )
+      (d / "tinylamb_ht_build_flat16-4.ll").write_text(
+          "define void @tinylamb_ht_build_flat16"
+          + ht_ir.split("define void @tinylamb_ht_build_flat16", 1)[1],
+          encoding="utf-8",
+      )
       (d / "tinylamb_encoded_stage-1.ll").write_text(enc_ir, encoding="utf-8")
       (d / "tinylamb_window_stage-2.ll").write_text(win_ir, encoding="utf-8")
       (d / "tinylamb_sort_stage-3.ll").write_text(sort_ir, encoding="utf-8")
@@ -1087,7 +1095,8 @@ entry:
           json.dumps({
               "schema": 1,
               "kernels": [
-                  {"name": "tinylamb_ht_probe_stage-0", "tag": "tinylamb_ht_probe_stage", "tier": "B", "compiled": 1, "executed": 4, "rows": 4096},
+                  {"name": "tinylamb_ht_probe_first_hit-0", "tag": "tinylamb_ht_probe_first_hit", "tier": "B", "compiled": 1, "executed": 3, "rows": 3072},
+                  {"name": "tinylamb_ht_build_flat16-4", "tag": "tinylamb_ht_build_flat16", "tier": "B", "compiled": 1, "executed": 1, "rows": 1024},
                   {"name": "tinylamb_encoded_stage-1", "tag": "tinylamb_encoded_stage", "tier": "B", "compiled": 1, "executed": 2, "rows": 2048},
                   {"name": "tinylamb_window_stage-2", "tag": "tinylamb_window_stage", "tier": "B", "compiled": 1, "executed": 1, "rows": 1024},
                   {"name": "tinylamb_sort_stage-3", "tag": "tinylamb_sort_stage", "tier": "A", "compiled": 1, "executed": 1, "rows": 1024},
@@ -1303,6 +1312,225 @@ entry:
     self.assertTrue(any("ht_probe_max_fns_per_module=2 > 1" in e for e in f_mono))
     self.assertIn("ht_probe_compile_ms (n=1, p50=6.80ms", summary)
     self.assertIn("stage4=fanout:2/5,refill:11/37,pchain:1/8", summary)
+
+  def test_p32_max_fns_compile_budget_dead_loop_ptrtoint_alias_and_explain_crosscheck(self):
+    # 1. Dead empty COUNT(*) loop detection (1-block self-loop & 2-block loop).
+    dead_count_ir = """
+define i64 @tinylamb_reduce_stage(ptr readonly %0, i64 %1, i64 %2) {
+entry:
+  br label %r.cnt.b
+r.cnt.b:
+  %i = phi i64 [ %1, %entry ], [ %nxt, %r.cnt.b ]
+  %nxt = add nuw i64 %i, 1
+  %cmp = icmp ult i64 %nxt, %2
+  br i1 %cmp, label %r.cnt.b, label %done
+done:
+  ret i64 %2
+}
+"""
+    clean_count_ir = """
+define i64 @tinylamb_reduce_stage(ptr readonly %0, i64 %1, i64 %2) {
+entry:
+  %d = sub i64 %2, %1
+  ret i64 %d
+}
+"""
+    m_dead = jg.parse_ir_module("tinylamb_reduce_stage", dead_count_ir)
+    m_clean = jg.parse_ir_module("tinylamb_reduce_stage", clean_count_ir)
+    self.assertEqual(m_dead["dead_empty_loops"], 1)
+    self.assertEqual(m_clean["dead_empty_loops"], 0)
+
+    # 2. Entry align-64 ptrtoint allowed; in-loop / non-align ptrtoint caught;
+    # NUMERIC ptrtoint separated behind --forbid-numeric-ptrtoint.
+    align_pti_ir = """
+define i64 @tinylamb_scalar_stage(ptr readonly %0, ptr %1, i64 %2) {
+entry:
+  %p0 = ptrtoint ptr %0 to i64
+  %p1 = ptrtoint ptr %1 to i64
+  %or = or i64 %p0, %p1
+  %m = and i64 %or, 63
+  %ok = icmp eq i64 %m, 0
+  br i1 %ok, label %v, label %u
+v:
+  %x = load <8 x i64>, ptr %0, align 64, !alias.scope !0
+  store <8 x i64> %x, ptr %1, align 64
+  ret i64 %2
+u:
+  ret i64 0
+}
+"""
+    bad_pti_ir = """
+define i64 @tinylamb_scalar_stage(ptr readonly %0, ptr %1, i64 %2) {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %n, %loop ]
+  %pi = ptrtoint ptr %0 to i64
+  store i64 %pi, ptr %1, align 8
+  %n = add i64 %i, 1
+  %c = icmp ult i64 %n, %2
+  br i1 %c, label %loop, label %done
+done:
+  ret i64 %2
+}
+"""
+    num_pti_ir = """
+define i64 @tinylamb_scalar_stage(ptr readonly %0, ptr %1, i64 %2) {
+entry:
+  %p = call ptr @TinylambStoreNumericParts(ptr %0, i64 0, i64 0, i64 2)
+  %pi = ptrtoint ptr %p to i64
+  store i64 %pi, ptr %1, align 8
+  ret i64 %2
+}
+"""
+    self.assertEqual(
+        jg.parse_ir_module("tinylamb_scalar_stage", align_pti_ir)[
+            "scalar_stage_non_align_ptrtoint"
+        ],
+        0,
+    )
+    self.assertEqual(
+        jg.parse_ir_module("tinylamb_scalar_stage", bad_pti_ir)[
+            "scalar_stage_non_align_ptrtoint"
+        ],
+        1,
+    )
+    m_num = jg.parse_ir_module("tinylamb_scalar_stage", num_pti_ir)
+    self.assertEqual(m_num["scalar_stage_non_align_ptrtoint"], 0)
+    self.assertEqual(m_num["scalar_stage_numeric_ptrtoint"], 1)
+
+    # 3. Full v3-style multi-module corpus: pass vs violations (max_fns/mod > 2,
+    # compile_ms > 30ms, dead empty loop, fake lamb_fused_jit_batches, missing
+    # jit_compile_ms, and opt-in !alias.scope / NUMERIC ptrtoint).
+    mono_reduce_ir = """
+define i64 @tinylamb_reduce_stage(ptr %0) {
+entry:
+  ret i64 0
+}
+define i64 @tinylamb_reduce_stage_warm(ptr %0) {
+entry:
+  ret i64 0
+}
+define i64 @tinylamb_reduce_stage_gen(ptr %0) {
+entry:
+  ret i64 0
+}
+"""
+    ht_no_as_ir = """
+define i64 @tinylamb_ht_probe_direct(ptr readonly %0) {
+entry:
+  call void @llvm.prefetch.p0(ptr %0, i32 0, i32 1, i32 1)
+  ret i64 0
+}
+"""
+    win_no_as_ir = """
+define void @tinylamb_win_boundary_mask(ptr readonly %0) {
+entry:
+  %v = load <16 x i8>, ptr %0, align 1
+  ret void
+}
+"""
+    with tempfile.TemporaryDirectory() as td:
+      root = Path(td)
+      d_ok = root / "v3_ok"
+      d_bad = root / "v3_bad"
+      d_fake = root / "v3_fake"
+      for d in (d_ok, d_bad, d_fake):
+        d.mkdir()
+
+      # Clean v3-style corpus.
+      (d_ok / "tinylamb_scalar_stage-0.ll").write_text(align_pti_ir, encoding="utf-8")
+      (d_ok / "tinylamb_scalar_stage-1.ll").write_text(num_pti_ir, encoding="utf-8")
+      (d_ok / "tinylamb_reduce_stage-2.ll").write_text(clean_count_ir, encoding="utf-8")
+      (d_ok / "tinylamb_ht_probe_direct-3.ll").write_text(ht_no_as_ir, encoding="utf-8")
+      (d_ok / "tinylamb_window_boundary-4.ll").write_text(win_no_as_ir, encoding="utf-8")
+      (d_ok / "jit_stats-1.json").write_text(
+          json.dumps({
+              "schema": 1,
+              "kernels": [
+                  {"name": "tinylamb_scalar_stage-0", "tag": "tinylamb_scalar_stage", "tier": "A", "compiled": 1, "executed": 41, "rows": 36000, "compile_us": {"total": 14000}},
+                  {"name": "tinylamb_scalar_stage-1", "tag": "tinylamb_scalar_stage", "tier": "A", "compiled": 1, "executed": 41, "rows": 36000, "compile_us": {"total": 10000}},
+                  {"name": "tinylamb_reduce_stage-2", "tag": "tinylamb_reduce_stage", "tier": "A", "compiled": 1, "executed": 10, "rows": 5768, "compile_us": {"total": 2000}},
+                  {"name": "tinylamb_ht_probe_direct-3", "tag": "tinylamb_ht_probe_direct", "tier": "A", "compiled": 1, "executed": 11, "rows": 9300, "compile_us": {"total": 6000}},
+                  {"name": "tinylamb_window_boundary-4", "tag": "tinylamb_window_boundary", "tier": "A", "compiled": 1, "executed": 1, "rows": 3600, "compile_us": {"total": 13500}},
+              ],
+              "stage_opt": {"unchecked_guarded": 4, "pow2_hints": 2},
+          }),
+          encoding="utf-8",
+      )
+      exp_ok = root / "exp_ok.txt"
+      exp_ok.write_text(
+          "lamb_fused_jit_batches=41\n"
+          "Pipeline: Stage 0 (Output): FullScan -> Projection -> Output "
+          "dop=4 jit_compiles=5 jit_compile_ms=45.5\n",
+          encoding="utf-8",
+      )
+
+      # Violation corpus: 3-fn reduce module, 52.9ms compile, dead loop, bad ptrtoint.
+      (d_bad / "tinylamb_reduce_stage-0.ll").write_text(mono_reduce_ir, encoding="utf-8")
+      (d_bad / "tinylamb_reduce_stage-1.ll").write_text(dead_count_ir, encoding="utf-8")
+      (d_bad / "tinylamb_scalar_stage-2.ll").write_text(bad_pti_ir, encoding="utf-8")
+      (d_bad / "jit_stats-1.json").write_text(
+          json.dumps({
+              "schema": 1,
+              "kernels": [
+                  {"name": "tinylamb_reduce_stage-0", "tag": "tinylamb_reduce_stage", "tier": "A", "compiled": 1, "executed": 2, "rows": 1024, "compile_us": {"total": 52900}},
+                  {"name": "tinylamb_reduce_stage-1", "tag": "tinylamb_reduce_stage", "tier": "A", "compiled": 1, "executed": 1, "rows": 1024, "compile_us": {"total": 3000}},
+                  {"name": "tinylamb_scalar_stage-2", "tag": "tinylamb_scalar_stage", "tier": "A", "compiled": 1, "executed": 1, "rows": 1024, "compile_us": {"total": 5000}},
+              ],
+              "stage_opt": {"unchecked_guarded": 1},
+          }),
+          encoding="utf-8",
+      )
+
+      # Silent Tier C0 fallback / fake batches + jit_compile_ms=0 corpus (E1 pre-P0-3).
+      (d_fake / "tinylamb_reduce_stage-0.ll").write_text(clean_count_ir, encoding="utf-8")
+      (d_fake / "jit_stats-1.json").write_text(
+          json.dumps({
+              "schema": 1,
+              "kernels": [
+                  {"name": "tinylamb_reduce_stage-0", "tag": "tinylamb_reduce_stage", "tier": "A", "compiled": 1, "executed": 5, "rows": 5000, "compile_us": {"total": 12000}},
+              ],
+          }),
+          encoding="utf-8",
+      )
+      exp_fake = root / "exp_fake.txt"
+      exp_fake.write_text(
+          "lamb_fused_jit_batches=41\n"
+          "Pipeline: Stage 0 (Output): FullScan -> Selection -> Projection -> Output "
+          "dop=4 jit_compiles=0 jit_compile_ms=0.0\n",
+          encoding="utf-8",
+      )
+
+      c_ok = jg.analyze_dump_dir("v3", d_ok, explain_paths=[exp_ok])
+      c_bad = jg.analyze_dump_dir("v3", d_bad)
+      c_fake = jg.analyze_dump_dir("v3", d_fake, explain_paths=[exp_fake])
+
+    for c in (c_ok, c_bad, c_fake):
+      c["obj_files_seen"] = 1
+      c["obj_files_parsed"] = 1
+      c["totals"]["vpcompress"] = 1
+    me_ok = {"total": 0, "unjustified": 0}
+
+    f_ok, _ = jg.evaluate_gate("G5", {"v3": c_ok}, me_ok)
+    f_as, _ = jg.evaluate_gate(
+        "G5", {"v3": c_ok}, me_ok, require_ht_window_alias_scope=True
+    )
+    f_num, _ = jg.evaluate_gate(
+        "G5", {"v3": c_ok}, me_ok, forbid_numeric_ptrtoint=True
+    )
+    f_bad, _ = jg.evaluate_gate("G5", {"v3": c_bad}, me_ok)
+    f_fake, _ = jg.evaluate_gate("G5", {"v3": c_fake}, me_ok)
+
+    self.assertEqual(f_ok, [])
+    self.assertTrue(any("missing !alias.scope" in e for e in f_as))
+    self.assertTrue(any("scalar_stage_numeric_ptrtoint=1" in e for e in f_num))
+    self.assertTrue(any("reduce max_fns/mod=3 > 2" in e for e in f_bad))
+    self.assertTrue(any("reduce compile max=52.90ms > 30.00ms" in e for e in f_bad))
+    self.assertTrue(any("dead_empty_loops=1" in e for e in f_bad))
+    self.assertTrue(any("scalar_stage_non_align_ptrtoint=1" in e for e in f_bad))
+    self.assertTrue(any("silent Tier C0 fallback" in e for e in f_fake))
+    self.assertTrue(any("jit_compile_ms=0" in e for e in f_fake))
 
 
 if __name__ == "__main__":
