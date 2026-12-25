@@ -26,22 +26,7 @@
 
 namespace tinylamb {
 
-class Table;
-class TableStatistics;
 class TransactionContext;
-
-enum class VectorSearchStrategy : uint8_t {
-  kPostFilter,  // HNSW graph traversal with post-filtering (approx=true).
-  kPreFilter,   // Canonical FullScan -> Selection -> TopN exact path.
-};
-
-// Cost- and recall-aware filter strategy selection for VECTOR_SEARCH(),
-// factoring in vector dimensionality, TLCS ZoneMap pruning, secondary index
-// availability, and parallel DOP (`effective_dop == 0` queries runtime DOP).
-[[nodiscard]] VectorSearchStrategy ChooseVectorSearchStrategy(
-    const Table& table, const TableStatistics* stats,
-    const std::string& index_name, const Expression& pushed_where, size_t top_k,
-    size_t ef_search, size_t effective_dop = 0);
 
 // Optional CE-feedback sidecar populated during PipelineLowering::Lower when
 // `collect_runtime_facts` is enabled. Captures:
