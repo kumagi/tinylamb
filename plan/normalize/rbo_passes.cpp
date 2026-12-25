@@ -1629,6 +1629,116 @@ bool ShouldDeferCrossToInnerForPushdown(const Memo& m, const LogicalNode& cj,
 using SnapshotFkProofFn =
     std::function<bool(const Str&, const Str&, const Str&, const Str&)>;
 
+// `child.col = parent.col` equalities of a join predicate between the single
+// base relation `pnode` (unfiltered scan) and one relation of `cnode`.
+struct FkEqualities {
+  Str c_rel;
+  Str p_rel;
+  Str p_phys;
+  std::vector<std::pair<Col, Col>> pairs;  // (child col, parent col)
+};
+
+std::optional<FkEqualities> CollectFkEqualities(
+    const Memo& m, const LogicalNode& cnode, const LogicalNode& pnode,
+    const std::vector<Expr>& conjs) {
+  if (pnode.expr.operation != LO::kScan || pnode.scan_filter ||
+      rd::HasPred(pnode.expr) ||
+      (pnode.expr.demand_guard && *pnode.expr.demand_guard) ||
+      pnode.sample_barrier || pnode.relations.size() != 1 || conjs.empty()) {
+    return std::nullopt;
+  }
+  FkEqualities out;
+  out.p_rel = pnode.relations[0];
+  const StrSet crels = rd::RelSet(cnode.relations);
+  if (crels.contains(out.p_rel)) {
+    return std::nullopt;
+  }
+  out.pairs.reserve(conjs.size());
+  for (const Expr& c : conjs) {
+    const auto eq = rd::MatchColEq(c);
+    if (!eq || eq->first.schema.empty() || eq->second.schema.empty()) {
+      return std::nullopt;
+    }
+    Col ccol;
+    Col pcol;
+    if (eq->second.schema == out.p_rel && crels.contains(eq->first.schema)) {
+      ccol = eq->first;
+      pcol = eq->second;
+    } else if (eq->first.schema == out.p_rel &&
+               crels.contains(eq->second.schema)) {
+      ccol = eq->second;
+      pcol = eq->first;
+    } else {
+      return std::nullopt;
+    }
+    if (out.c_rel.empty()) {
+      out.c_rel = ccol.schema;
+    } else if (out.c_rel != ccol.schema) {
+      return std::nullopt;
+    }
+    if (!SingleJoinRhsDomainCompatible(m, pcol, ColumnValueExp(ccol), crels,
+                                       /*is_null_safe=*/false)) {
+      return std::nullopt;
+    }
+    out.pairs.emplace_back(std::move(ccol), std::move(pcol));
+  }
+  if (out.c_rel.empty() ||
+      !RelationValuesDirectFromBaseScan(cnode, out.c_rel)) {
+    return std::nullopt;
+  }
+  if (const auto sit = m.GetTableSchemas().find(out.p_rel);
+      sit != m.GetTableSchemas().end() && !sit->second.Name().empty()) {
+    out.p_phys = Str(sit->second.Name());
+  } else if (!pnode.expr.output_schema.Name().empty()) {
+    out.p_phys = Str(pnode.expr.output_schema.Name());
+  } else {
+    out.p_phys = pnode.expr.table;
+  }
+  if (out.p_phys.empty()) {
+    return std::nullopt;
+  }
+  return out;
+}
+
+// Enforced FKs of `eqs.c_rel` onto `eqs.p_phys` whose column pairs are exactly
+// `eqs.pairs` (in any order); child columns are returned in FK order.
+std::vector<std::vector<Str>> MatchingEnforcedFks(const Memo& m,
+                                                  const FkEqualities& eqs) {
+  std::vector<std::vector<Str>> out;
+  const auto fk_it = m.GetTableForeignKeys().find(eqs.c_rel);
+  if (fk_it == m.GetTableForeignKeys().end()) {
+    return out;
+  }
+  for (const TableForeignKey& fk : fk_it->second) {
+    if (!fk.enforced || fk.child_columns.empty() ||
+        fk.child_columns.size() != fk.parent_columns.size() ||
+        !IdentifierEquals(fk.parent_table, eqs.p_phys)) {
+      continue;
+    }
+    std::vector<bool> matched(fk.child_columns.size(), false);
+    bool all_conjs_match_fk = true;
+    for (const auto& [ccol, pcol] : eqs.pairs) {
+      bool pair_hit = false;
+      for (size_t k = 0; k < fk.child_columns.size(); ++k) {
+        if (IdentifierEquals(ccol.name, fk.child_columns[k]) &&
+            IdentifierEquals(pcol.name, fk.parent_columns[k])) {
+          matched[k] = true;
+          pair_hit = true;
+          break;
+        }
+      }
+      if (!pair_hit) {
+        all_conjs_match_fk = false;
+        break;
+      }
+    }
+    if (all_conjs_match_fk && rg::all_of(matched, [](bool v) { return v; })) {
+      out.push_back(fk.child_columns);
+    }
+  }
+  return out;
+}
+
 size_t SimplifySelAndJoinsRec(
     const Memo& m, PropCache& props,
     NodePtr& node,  // NOLINT(misc-no-recursion)
@@ -2001,130 +2111,46 @@ size_t SimplifySelAndJoinsRec(
         const size_t child_idx = 1U - parent_idx;
         const LogicalNode& pnode = *node->kids[parent_idx];
         const LogicalNode& cnode = *node->kids[child_idx];
-        if (pnode.expr.operation != LO::kScan || pnode.scan_filter ||
-            rd::HasPred(pnode.expr) ||
-            (pnode.expr.demand_guard && *pnode.expr.demand_guard) ||
-            pnode.sample_barrier || pnode.relations.size() != 1 ||
-            conjs.empty()) {
+        const auto eqs = CollectFkEqualities(m, cnode, pnode, conjs);
+        if (!eqs.has_value()) {
           continue;
         }
-        const Str& prel = pnode.relations[0];
-        const StrSet crels = rd::RelSet(cnode.relations);
-        if (crels.contains(prel)) {
-          continue;
-        }
+        const Str& prel = eqs->p_rel;
+        const Str& c_rel = eqs->c_rel;
         const StrSet prels{prel};
         if (!AncestorsDropRelations(m, ancestors, prels)) {
           continue;
         }
-        Str c_rel;
-        std::vector<std::pair<Col, Col>> eq_pairs;
-        eq_pairs.reserve(conjs.size());
-        bool all_fk_eqs = true;
-        for (const Expr& c : conjs) {
-          const auto eq = rd::MatchColEq(c);
-          if (!eq || eq->first.schema.empty() || eq->second.schema.empty()) {
-            all_fk_eqs = false;
-            break;
-          }
-          Col ccol;
-          Col pcol;
-          if (eq->second.schema == prel && crels.contains(eq->first.schema)) {
-            ccol = eq->first;
-            pcol = eq->second;
-          } else if (eq->first.schema == prel &&
-                     crels.contains(eq->second.schema)) {
-            ccol = eq->second;
-            pcol = eq->first;
-          } else {
-            all_fk_eqs = false;
-            break;
-          }
-          if (c_rel.empty()) {
-            c_rel = ccol.schema;
-          } else if (c_rel != ccol.schema) {
-            all_fk_eqs = false;
-            break;
-          }
-          if (!SingleJoinRhsDomainCompatible(m, pcol, ColumnValueExp(ccol),
-                                             crels, /*is_null_safe=*/false)) {
-            all_fk_eqs = false;
-            break;
-          }
-          eq_pairs.emplace_back(std::move(ccol), std::move(pcol));
-        }
-        if (!all_fk_eqs || c_rel.empty() ||
-            !RelationValuesDirectFromBaseScan(cnode, c_rel)) {
-          continue;
-        }
-        const auto fk_it = m.GetTableForeignKeys().find(c_rel);
         const bool has_snap_proof = !sample_safe &&
                                     snapshot_fk_proof != nullptr &&
                                     static_cast<bool>(*snapshot_fk_proof);
-        if (fk_it == m.GetTableForeignKeys().end() && !has_snap_proof) {
-          continue;
-        }
-        Str p_phys;
-        if (const auto sit = m.GetTableSchemas().find(prel);
-            sit != m.GetTableSchemas().end() && !sit->second.Name().empty()) {
-          p_phys = Str(sit->second.Name());
-        } else if (!pnode.expr.output_schema.Name().empty()) {
-          p_phys = Str(pnode.expr.output_schema.Name());
-        } else {
-          p_phys = pnode.expr.table;
-        }
-        if (p_phys.empty()) {
+        const std::vector<std::vector<Str>> fks = MatchingEnforcedFks(m, *eqs);
+        if (fks.empty() && !has_snap_proof) {
           continue;
         }
         const LP& clp = props.Get(cnode);
         const LP& plp = props.Get(pnode);
         bool fk_eliminable = false;
-        if (fk_it != m.GetTableForeignKeys().end()) {
-          for (const TableForeignKey& fk : fk_it->second) {
-            if (!fk.enforced || fk.child_columns.empty() ||
-                fk.child_columns.size() != fk.parent_columns.size() ||
-                !IdentifierEquals(fk.parent_table, p_phys)) {
-              continue;
-            }
-            std::vector<bool> matched(fk.child_columns.size(), false);
-            bool all_conjs_match_fk = true;
-            for (const auto& [ccol, pcol] : eq_pairs) {
-              bool pair_hit = false;
-              for (size_t k = 0; k < fk.child_columns.size(); ++k) {
-                if (IdentifierEquals(ccol.name, fk.child_columns[k]) &&
-                    IdentifierEquals(pcol.name, fk.parent_columns[k])) {
-                  matched[k] = true;
-                  pair_hit = true;
-                  break;
-                }
-              }
-              if (!pair_hit) {
-                all_conjs_match_fk = false;
-                break;
-              }
-            }
-            if (!all_conjs_match_fk ||
-                !rg::all_of(matched, [](bool v) { return v; })) {
-              continue;
-            }
-            StrSet pkey_set;
-            bool all_child_not_null = true;
-            for (size_t k = 0; k < fk.child_columns.size(); ++k) {
-              if (!clp.IsNotNull(c_rel + "." + fk.child_columns[k])) {
-                all_child_not_null = false;
-                break;
-              }
-              pkey_set.insert(prel + "." + fk.parent_columns[k]);
-            }
-            if (all_child_not_null &&
-                plp.IsUniqueOn(pkey_set, /*null_rejecting=*/true)) {
-              fk_eliminable = true;
+        for (const std::vector<Str>& child_cols : fks) {
+          StrSet pkey_set;
+          bool all_child_not_null = true;
+          for (const Str& cc : child_cols) {
+            if (!clp.IsNotNull(c_rel + "." + cc)) {
+              all_child_not_null = false;
               break;
             }
           }
+          for (const auto& [ccol, pcol] : eqs->pairs) {
+            pkey_set.insert(prel + "." + pcol.name);
+          }
+          if (all_child_not_null &&
+              plp.IsUniqueOn(pkey_set, /*null_rejecting=*/true)) {
+            fk_eliminable = true;
+            break;
+          }
         }
-        if (!fk_eliminable && has_snap_proof && eq_pairs.size() == 1) {
-          const auto& [ccol, pcol] = eq_pairs[0];
+        if (!fk_eliminable && has_snap_proof && eqs->pairs.size() == 1) {
+          const auto& [ccol, pcol] = eqs->pairs[0];
           const StrSet pkey_set{prel + "." + pcol.name};
           if (plp.IsUniqueOn(pkey_set, /*null_rejecting=*/true) &&
               (*snapshot_fk_proof)(c_rel, ccol.name, prel, pcol.name)) {
@@ -2140,6 +2166,71 @@ size_t SimplifySelAndJoinsRec(
           props.Invalidate();
           return rw + 1;
         }
+      }
+    }
+    // fk_semi_anti_elimination: for C ⋉ P / C ▷ P (NOT EXISTS anti) whose
+    // predicate is exactly `c.k_i = p.k'_i` against an unfiltered base scan P,
+    // every row of C whose keys are all non-NULL has a partner in P when
+    //  - an enforced FK (MATCH SIMPLE) maps C's keys onto P's, or
+    //  - P scans C's own table and each pair compares a column with itself
+    //    (the row is its own partner; DOUBLE is excluded since NaN != NaN),
+    // because both scans read the same statement snapshot and C's key values
+    // come unmodified from its base scan. So the semi-join keeps exactly the
+    // rows with all keys non-NULL and the anti-join exactly the others.
+    if ((node->expr.operation == LO::kSemiJoin ||
+         (node->expr.operation == LO::kAntiJoin &&
+          node->expr.join_type == 0)) &&
+        node->kids.size() == 2 && rd::HasPred(node->expr) &&
+        node->expr.target_list.empty() &&
+        node->expr.output_schema.ColumnCount() == 0 &&
+        rd::SafePlannerExpression(m, *node->expr.predicate)) {
+      const auto conjs = SplitConjuncts(*node->expr.predicate);
+      const auto eqs =
+          CollectFkEqualities(m, *node->kids[0], *node->kids[1], conjs);
+      bool eliminable = false;
+      if (eqs.has_value()) {
+        eliminable = !MatchingEnforcedFks(m, *eqs).empty();
+        if (!eliminable) {
+          const auto cit = m.GetTableSchemas().find(eqs->c_rel);
+          const bool same_table =
+              cit != m.GetTableSchemas().end() && !cit->second.Name().empty() &&
+              IdentifierEquals(Str(cit->second.Name()), eqs->p_phys);
+          eliminable =
+              same_table &&
+              rg::all_of(eqs->pairs, [&](const std::pair<Col, Col>& pr) {
+                return IdentifierEquals(pr.first.name, pr.second.name) &&
+                       rd::ResolveMemoColumnType(m, pr.first) != VT::kDouble;
+              });
+        }
+        if (!eliminable && eqs->pairs.size() == 1 && !sample_safe &&
+            snapshot_fk_proof != nullptr &&
+            static_cast<bool>(*snapshot_fk_proof)) {
+          const auto& [ccol, pcol] = eqs->pairs[0];
+          eliminable = (*snapshot_fk_proof)(eqs->c_rel, ccol.name, eqs->p_rel,
+                                            pcol.name);
+        }
+      }
+      if (eliminable) {
+        const bool semi = node->expr.operation == LO::kSemiJoin;
+        std::vector<Expr> key_tests;
+        key_tests.reserve(eqs->pairs.size());
+        for (const auto& [ccol, pcol] : eqs->pairs) {
+          key_tests.push_back(UnaryExpressionExp(
+              ColumnValueExp(ccol), semi ? UO::kIsNotNull : UO::kIsNull));
+        }
+        Expr pred = key_tests.front();
+        for (size_t i = 1; i < key_tests.size(); ++i) {
+          pred = BinaryExpressionExp(std::move(pred), semi ? BO::kAnd : BO::kOr,
+                                     key_tests[i]);
+        }
+        const bool bl = node->branch_local;
+        const bool sb = node->sample_barrier;
+        node = MakeSelNode(std::move(node->kids[0]), std::move(pred),
+                           semi ? "fk_semi_elim" : "fk_anti_elim", bl);
+        PropagateFlags(*node, bl, sb);
+        RefreshAncestorRelations(ancestors);
+        props.Invalidate();
+        return rw + 1;
       }
     }
     // self_join_elimination

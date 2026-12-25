@@ -404,6 +404,56 @@ TEST_F(LogicalSubqueryEntryTest, TopOnePerKeyUnnestsWithoutDomainSelfJoin) {
   EXPECT_EQ(exists_plan.find("djoin"), std::string::npos) << exists_plan;
 }
 
+TEST_F(LogicalSubqueryEntryTest, ForeignKeyAndSelfSemiAntiJoinsEliminate) {
+  ctx_ = std::make_unique<TransactionContext>(db_->BeginContext());
+  for (const char* sql : {
+           "CREATE TABLE fk_dim (id INT64 PRIMARY KEY, name STRING);",
+           "CREATE TABLE fk_fact (fid INT64 PRIMARY KEY, "
+           "did INT64 REFERENCES fk_dim(id), amt INT64);",
+           "INSERT INTO fk_dim VALUES (1, 'a'), (2, 'b'), (3, 'c');",
+           "INSERT INTO fk_fact VALUES (10, 1, 5), (11, 2, 6), (12, NULL, 7), "
+           "(13, 1, 8);",
+       }) {
+    auto r = engine_->Execute(*ctx_, sql);
+    ASSERT_TRUE(r.HasValue()) << engine_->LastError();
+    r.Value().Drain();
+    ASSERT_EQ(r.Value().GetStatus(), Status::kSuccess);
+  }
+  ASSERT_EQ(ctx_->txn_.PreCommit(), Status::kSuccess);
+  ctx_ = std::make_unique<TransactionContext>(db_->BeginReadOnlyContext());
+  const std::string fk_semi =
+      "SELECT fid FROM fk_fact f WHERE EXISTS (SELECT 1 FROM fk_dim d "
+      "WHERE d.id = f.did) ORDER BY fid";
+  const std::string fk_anti =
+      "SELECT fid FROM fk_fact f WHERE NOT EXISTS (SELECT 1 FROM fk_dim d "
+      "WHERE d.id = f.did) ORDER BY fid";
+  const std::string self_semi =
+      "SELECT fid FROM fk_fact f WHERE EXISTS (SELECT 1 FROM fk_fact g "
+      "WHERE g.did = f.did) ORDER BY fid";
+  const std::string self_anti =
+      "SELECT fid FROM fk_fact f WHERE NOT EXISTS (SELECT 1 FROM fk_fact g "
+      "WHERE g.did = f.did) ORDER BY fid";
+
+  const std::string fk_semi_rows = Rows(fk_semi);
+  const std::string fk_anti_rows = Rows(fk_anti);
+  const std::string self_semi_rows = Rows(self_semi);
+  const std::string self_anti_rows = Rows(self_anti);
+
+  EXPECT_EQ(fk_semi_rows, "10;11;13");
+  EXPECT_EQ(fk_anti_rows, "12");
+  EXPECT_EQ(self_semi_rows, "10;11;13");
+  EXPECT_EQ(self_anti_rows, "12");
+  for (const std::string& sql : {fk_semi, fk_anti}) {
+    const std::string plan = Explain(sql);
+    EXPECT_EQ(plan.find("fk_dim"), std::string::npos) << plan;
+  }
+  for (const std::string& sql : {self_semi, self_anti}) {
+    const std::string plan = Explain(sql);
+    EXPECT_EQ(plan.find("Semi"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("Anti"), std::string::npos) << plan;
+  }
+}
+
 }  // namespace
 
 }  // namespace tinylamb

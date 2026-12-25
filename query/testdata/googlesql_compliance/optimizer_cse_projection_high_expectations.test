@@ -197,7 +197,10 @@ ARRAY<STRUCT<id INT64>>[{1}, {2}, {3}, {4}]
 ==
 
 [mode=explain]
-[plan_contains=SemiHashJoin]
+# DISTINCT inside EXISTS drops first, exposing an unfiltered self semi-join on
+# non-DOUBLE column `keep`, which simplifies to an IS NOT NULL filter on `o`.
+[plan_contains=Selection: (IS NOT NULL opt_metrics.keep)]
+[plan_not_contains=SemiHashJoin]
 [plan_not_contains=Distinct]
 [name=exists_build_does_not_deduplicate_explicitly]
 SELECT id FROM opt_metrics o
