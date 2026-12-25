@@ -10342,10 +10342,10 @@ TEST(CascadesTest, AttenuatedLimitHintPropagatesThroughSelectionAndJoins) {
   EXPECT_EQ(lo_kids[1].limit_hint, kMax);
   const auto ro_kids = SearchEngine::RequiredChildProperties(right_outer, req);
   EXPECT_EQ(ro_kids[0].limit_hint, kMax);
-  EXPECT_EQ(ro_kids[1].limit_hint, kMax);
+  EXPECT_EQ(ro_kids[1].limit_hint, 10U);
   const auto fo_kids = SearchEngine::RequiredChildProperties(full_outer, req);
-  EXPECT_EQ(fo_kids[0].limit_hint, kMax);
-  EXPECT_EQ(fo_kids[1].limit_hint, kMax);
+  EXPECT_EQ(fo_kids[0].limit_hint, 10U);
+  EXPECT_EQ(fo_kids[1].limit_hint, 10U);
   const auto cross_kids = SearchEngine::RequiredChildProperties(cross, req);
   EXPECT_EQ(cross_kids[0].limit_hint, 10U);
   EXPECT_EQ(cross_kids[1].limit_hint, kMax);

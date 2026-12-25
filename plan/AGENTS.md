@@ -62,7 +62,7 @@ Wave 10, resolving V4 layering debt).
   child) and its historical "Sort" rendering, so existing
   `dynamic_pointer_cast<SortPlan>` callers keep working. The only per-shape
   logical information is `SortMemoryPolicy{memory_budget_bytes,
-  merge_window_rows}`; `SortRowCapacity(policy)` turns the budget into a row
+  estimated_row_bytes}`; `SortRowCapacity(policy)` turns the budget into a row
   count and `MakeSortPlan(child, keys, estimated_rows, policy)` is the single
   place the choice is encoded. The single `sort` implementation rule (which
   absorbs former `sort_external_merge`) runs `PrepareSortShape` and
@@ -79,9 +79,8 @@ Wave 10, resolving V4 layering debt).
   unique by construction) plus its historical per-strategy rendering, so
   `dynamic_pointer_cast<AggregationPlan>` and the keyless scalar callers keep
   working. `AggregateMemoryPolicy` is the only per-shape logical information:
-  `AggregateGroupCapacity` turns the budget into groups and
-  `AggregateSpillPartitionCount` into partitions, which is what makes the
-  memory decision decidable from an estimate. The two shapes differ in the
+  `AggregateGroupCapacity` turns the budget into groups, which is what makes
+  the memory decision decidable from an estimate. The two shapes differ in the
   *order they promise*: `HashAggregatePlan` promises none (ordered consumers
   over an unordered input get a `Sort` enforcer), and `StreamAggregatePlan`
   promises the group-key order (ascending, NULLS first) under its input-order
@@ -94,7 +93,7 @@ Wave 10, resolving V4 layering debt).
   group-key order (`ChildDeliversGroupKeyOrder`). `HashAggregatePlan` prices
   its spill with `EstimateMemorySpillCost` (`O(N * log_F(N / M))` over
   `AggregateMemoryPolicy`, zero while estimated groups fit
-  `AggregateGroupCapacity()`) and exposes `SpillPartitionCount()`.
+  `AggregateGroupCapacity()`).
   Test: `./build/aggregate_shape_test`.
 - `cascades.{hpp,cpp}` — `Memo/Group/LogicalExpression/Pattern/Rule/RuleSet/
   SearchEngine/PhysicalProperties/ImplementationRule/BestPlan`. Groups are
