@@ -34,7 +34,10 @@ Entry points for CLI, server and benchmarks are `SqlEngine::Execute(ctx, sql)`
   subqueries) and `ORDER BY` subqueries; `INNER JOIN ... ON` subquery conjuncts
   (as WHERE conjuncts when no later `RIGHT`/`FULL` join or `LATERAL` source exists); `LATERAL` /
   correlated derived tables (correlated subtree joined by an INNER/LEFT
-  `kApply`, columns exposed under bare `__lat<n>_<i>` names)). Current fallback
+  `kApply`, columns exposed under bare `__lat<n>_<i>` names)). Basic
+  `COUNT/SUM/AVG/MIN/MAX([DISTINCT] x) FILTER (WHERE p)` normalizes to
+  `AGG([DISTINCT] CASE WHEN p THEN x END)` (`COUNT(*)` counts `CASE WHEN p
+  THEN 1 END`); other filtered aggregates keep `FILTER` and fall back. Current fallback
   boundaries (`Status::kNotImplemented`): `DISTINCT ON`, `AS STRUCT`, `GROUP BY
   ALL`, `GROUPING SETS`/`ROLLUP`/`CUBE`, `FOR UPDATE`, `WITH RECURSIVE`, `BY
   NAME`/`CORRESPONDING` set-ops, `TABLESAMPLE`/`UNNEST`/`USING`/`VECTOR_SEARCH`

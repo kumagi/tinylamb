@@ -114,6 +114,74 @@ class AggregateFilterTest : public ::testing::Test {
   std::unique_ptr<SqlEngine> engine_;
 };
 
+TEST_F(AggregateFilterTest, GlobalFilterAggregatesPushDisjunctionBelow) {
+  const std::string sql =
+      "SELECT COUNT(*) FILTER (WHERE x > 0), SUM(y) FILTER (WHERE x > 5) "
+      "FROM t";
+
+  const std::string rows = Rows(sql);
+  const std::string plan = Explain(sql);
+
+  EXPECT_EQ(rows, "2|40");
+  EXPECT_FALSE(Has(plan, "GroupedPipeline")) << plan;
+  EXPECT_TRUE(Has(plan, "COUNT(CASE WHEN (t.x > 0) THEN 1 END)")) << plan;
+  EXPECT_TRUE(Has(plan, kPushedMarker)) << plan;
+}
+
+TEST_F(AggregateFilterTest, GlobalFilterAggregatesOverEmptyInput) {
+  EXPECT_EQ(Rows("SELECT COUNT(*) FILTER (WHERE x > 0), SUM(y) FILTER "
+                 "(WHERE x > 0), MIN(y) FILTER (WHERE x > 0) FROM e"),
+            "0|NULL|NULL");
+  EXPECT_EQ(Rows("SELECT COUNT(*) FILTER (WHERE x > 100), SUM(y) FILTER "
+                 "(WHERE x > 100) FROM t"),
+            "0|NULL");
+}
+
+TEST_F(AggregateFilterTest, GroupedFilterKeepsGroupsWithoutMatchingRows) {
+  const std::string sql =
+      "SELECT k, COUNT(*) FILTER (WHERE x > 0), SUM(y) FILTER (WHERE x > 5) "
+      "FROM t GROUP BY k ORDER BY k";
+
+  const std::string rows = Rows(sql);
+  const std::string plan = Explain(sql);
+
+  EXPECT_EQ(rows, "1|1|NULL;2|0|NULL;3|1|40;4|0|NULL");
+  EXPECT_FALSE(Has(plan, "GroupedPipeline")) << plan;
+  EXPECT_FALSE(Has(plan, kPushedMarker)) << plan;
+}
+
+TEST_F(AggregateFilterTest, HavingRejectingEmptyGroupsPushesDisjunction) {
+  const std::string sql =
+      "SELECT k, COUNT(*) FILTER (WHERE x > 0) AS c, SUM(y) FILTER (WHERE x "
+      "> 5) AS s FROM t GROUP BY k HAVING COUNT(*) FILTER (WHERE x > 0) > 0 "
+      "ORDER BY k";
+
+  const std::string rows = Rows(sql);
+  const std::string plan = Explain(sql);
+
+  EXPECT_EQ(rows, "1|1|NULL;3|1|40");
+  EXPECT_TRUE(Has(plan, kPushedMarker)) << plan;
+}
+
+TEST_F(AggregateFilterTest, HavingAcceptingEmptyGroupsKeepsInput) {
+  const std::string is_null =
+      "SELECT k, SUM(y) FILTER (WHERE x > 0) FROM t GROUP BY k HAVING "
+      "SUM(y) FILTER (WHERE x > 0) IS NULL ORDER BY k";
+  const std::string zero =
+      "SELECT k FROM t GROUP BY k HAVING COUNT(*) FILTER (WHERE x > 0) = 0 "
+      "ORDER BY k";
+  const std::string key_ref =
+      "SELECT k FROM t GROUP BY k HAVING COUNT(*) FILTER (WHERE x > 0) > 0 "
+      "OR k = 2 ORDER BY k";
+
+  EXPECT_EQ(Rows(is_null), "2|NULL;4|NULL");
+  EXPECT_EQ(Rows(zero), "2;4");
+  EXPECT_EQ(Rows(key_ref), "1;2;3");
+  EXPECT_FALSE(Has(Explain(is_null), "Selection: (t.x > 0)"));
+  EXPECT_FALSE(Has(Explain(zero), "Selection: (t.x > 0)"));
+  EXPECT_FALSE(Has(Explain(key_ref), "Selection: (t.x > 0)"));
+}
+
 TEST_F(AggregateFilterTest, CaseWhenWithoutElseIsARowCondition) {
   const std::string sql =
       "SELECT SUM(CASE WHEN x > 0 THEN y END), MAX(CASE WHEN x > 5 THEN y "
@@ -139,6 +207,51 @@ TEST_F(AggregateFilterTest, CaseGroupedNeedsHavingThatRejectsEmptyGroups) {
   EXPECT_FALSE(Has(Explain(plain), "Selection: (t.x > 0)"));
   EXPECT_EQ(Rows(having), "1|1;3|1");
   EXPECT_TRUE(Has(Explain(having), "Selection: (t.x > 0)"));
+}
+
+TEST_F(AggregateFilterTest, ArgumentIsEvaluatedOnlyWhenFilterIsTrue) {
+  EXPECT_EQ(Rows("SELECT COUNT(100 / x) FILTER (WHERE x <> 0), COUNT(100 / x) "
+                 "FILTER (WHERE x > 0) FROM t"),
+            "4|2");
+  EXPECT_EQ(Rows("SELECT k, COUNT(100 / x) FILTER (WHERE x <> 0) FROM t GROUP "
+                 "BY k ORDER BY k"),
+            "1|2;2|0;3|1;4|1");
+  EXPECT_EQ(Rows("SELECT COUNT(*) FILTER (WHERE 100 / x > 1) FROM t"), "ERROR");
+  EXPECT_EQ(Rows("SELECT SUM(100 / x) FILTER (WHERE x >= 0) FROM t"), "ERROR");
+}
+
+TEST_F(AggregateFilterTest, DistinctAndNullPredicateSemantics) {
+  EXPECT_EQ(Rows("SELECT COUNT(DISTINCT k) FILTER (WHERE x > 0), "
+                 "AVG(y) FILTER (WHERE x IS NULL), COUNT(x) FILTER (WHERE "
+                 "y >= 20) FROM t"),
+            "2|50|2");
+  EXPECT_EQ(Rows("SELECT COUNT(*) FILTER (WHERE x > 0), COUNT(*) FILTER "
+                 "(WHERE NOT (x > 0)), COUNT(*) FROM t"),
+            "2|3|6");
+}
+
+TEST_F(AggregateFilterTest, NonBasicAggregatesKeepTheirFilter) {
+  EXPECT_EQ(Rows("SELECT COUNTIF(y > 15) FILTER (WHERE x > 0), "
+                 "COUNTIF(y > 30) FILTER (WHERE x < 0) FROM t"),
+            "1|0");
+  EXPECT_EQ(Rows("SELECT k, STRING_AGG(CAST(y AS STRING), ',') FILTER (WHERE "
+                 "x > 0) FROM t GROUP BY k ORDER BY k"),
+            "1|\"10\";2|NULL;3|\"40\";4|NULL");
+}
+
+TEST_F(AggregateFilterTest, CorrelatedSubqueryWithFilterAggregate) {
+  EXPECT_EQ(Rows("SELECT id, (SELECT COUNT(*) FILTER (WHERE t.x > 0) FROM t "
+                 "WHERE t.k = o.k) FROM o ORDER BY id"),
+            "1|1;2|0;3|0;4|0");
+  EXPECT_EQ(Rows("SELECT id, (SELECT SUM(t.y) FILTER (WHERE t.x < 0) FROM t "
+                 "WHERE t.k = o.k) FROM o ORDER BY id"),
+            "1|20;2|NULL;3|NULL;4|NULL");
+}
+
+TEST_F(AggregateFilterTest, LiteralsRebindAcrossTemplateReplays) {
+  EXPECT_EQ(Rows("SELECT COUNT(*) FILTER (WHERE x > 0) FROM t"), "2");
+  EXPECT_EQ(Rows("SELECT COUNT(*) FILTER (WHERE x > 5) FROM t"), "1");
+  EXPECT_EQ(Rows("SELECT COUNT(*) FILTER (WHERE x > -5) FROM t"), "5");
 }
 
 }  // namespace

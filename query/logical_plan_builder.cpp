@@ -505,6 +505,42 @@ std::string SetOpTag(SetOperationKind kind) {
   return "setop";
 }
 
+// `COUNT/SUM/AVG/MIN/MAX([DISTINCT] x) FILTER (WHERE p)` ->
+// `AGG([DISTINCT] CASE WHEN p THEN x END)` (`COUNT(*)` counts `CASE WHEN p
+// THEN 1 END`). The CASE arm evaluates `x` only for rows where `p` is TRUE and
+// yields NULL otherwise, which these NULL-ignoring aggregates skip exactly
+// like the filter does, so values, empty-group results and error behavior
+// match. Every other aggregate (COUNTIF, ARRAY_AGG, STRING_AGG, statistics,
+// modifiers, partial modes) keeps its FILTER.
+Expression NormalizeAggregateFilterToCase(const Expression& expr) {
+  const auto& agg = expr->AsAggregateExpression();
+  const AggregationType t = agg.GetType();
+  if (!agg.HasWhereFilter() ||
+      (t != AggregationType::kCount && t != AggregationType::kSum &&
+       t != AggregationType::kAvg && t != AggregationType::kMin &&
+       t != AggregationType::kMax) ||
+      agg.NeedsGroupContext() || !agg.InnerGroupBy().empty() ||
+      agg.SecondaryArg() != nullptr || !agg.TrailingArgs().empty() ||
+      agg.GetNullHandling() != NullHandling::kDefault ||
+      agg.GetPartialMode() != PartialAggMode::kNone ||
+      !agg.ArrayElementSqlType().empty()) {
+    return expr;
+  }
+  const bool star = agg.Child() == nullptr ||
+                    (agg.Child()->Type() == TypeTag::kColumnValue &&
+                     agg.Child()->AsColumnValue().GetColumnName().name == "*");
+  if (star && (t != AggregationType::kCount || agg.Distinct())) {
+    return expr;
+  }
+  Expression arm = star ? ConstantValueExp(Value(int64_t{1})) : agg.Child();
+  std::vector<std::pair<Expression, Expression>> whens;
+  whens.emplace_back(agg.WhereFilter(), std::move(arm));
+  auto out = std::make_shared<AggregateExpression>(
+      t, std::make_shared<CaseExpression>(std::move(whens), Expression{}),
+      agg.Distinct());
+  return out;
+}
+
 bool IsSupportedLogicalDistinctAgg(const AggregateExpression& agg) {
   const AggregationType t = agg.GetType();
   if (!agg.Distinct() || agg.Child() == nullptr || agg.NeedsGroupContext() ||
@@ -3507,7 +3543,23 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
         ok = false;
         return {};
       }
-      const auto& agg = expr->AsAggregateExpression();
+      // `AGG(x) FILTER (WHERE p)` over a NULL-ignoring basic aggregate is
+      // normalized to `AGG(CASE WHEN p THEN x END)` (COUNT(*) counts the
+      // `1` sentinel): both skip rows where `p` is not TRUE, evaluate `x`
+      // only when `p` is TRUE, and agree on empty groups, while the CASE form
+      // keeps every filter-blind aggregate rule and executor fast path.
+      Expression norm_expr = expr;
+      if (const auto& src = expr->AsAggregateExpression();
+          src.HasWhereFilter()) {
+        if (ExpressionContainsQuery(src.WhereFilter()) ||
+            ExprContainsAggregate(src.WhereFilter()) ||
+            ExprContainsWindow(src.WhereFilter())) {
+          ok = false;
+          return {};
+        }
+        norm_expr = NormalizeAggregateFilterToCase(expr);
+      }
+      const auto& agg = norm_expr->AsAggregateExpression();
       const bool partial_ok = agg.GetPartialMode() != PartialAggMode::kNone &&
                               (agg.GetType() == AggregationType::kSum ||
                                agg.GetType() == AggregationType::kAvg);
@@ -3517,8 +3569,8 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
                                 partial_ok ||
                                 agg.ArrayElementSqlType() == "UINT64";
       if ((agg.Distinct() && !distinct_ok) || agg.NeedsGroupContext() ||
-          agg.HasWhereFilter() || !agg.InnerGroupBy().empty() ||
-          !agg.InnerOrderBy().empty() || agg.InnerLimit().has_value() ||
+          !agg.InnerGroupBy().empty() || !agg.InnerOrderBy().empty() ||
+          agg.InnerLimit().has_value() ||
           agg.Having() != AggregateHavingModifier::kNone ||
           !agg.TrailingArgs().empty() || agg.SecondaryArg() != nullptr ||
           !elem_type_ok || agg.GetNullHandling() != NullHandling::kDefault ||
@@ -3526,9 +3578,10 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
         ok = false;
         return {};
       }
-      Expression qagg = expr;
-      if (agg.Child() != nullptr) {
-        Expression qch = QualifyInputExpr(
+      Expression qagg = norm_expr;
+      Expression qch = agg.Child();
+      if (qch != nullptr) {
+        qch = QualifyInputExpr(
             agg.Child(), sources,
             /*allow_star=*/agg.GetType() == AggregationType::kCount &&
                 !agg.Distinct(),
@@ -3536,15 +3589,26 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
         if (!ok) {
           return {};
         }
-        if (qch != agg.Child()) {
-          auto rebuilt = std::make_shared<AggregateExpression>(
-              agg.GetType(), std::move(qch), agg.Distinct());
-          rebuilt->SetPartialMode(agg.GetPartialMode());
-          if (!agg.ArrayElementSqlType().empty()) {
-            rebuilt->SetArrayElementSqlType(agg.ArrayElementSqlType());
-          }
-          qagg = std::move(rebuilt);
+      }
+      Expression qfilter = agg.WhereFilter();
+      if (qfilter != nullptr) {
+        qfilter = QualifyInputExpr(qfilter, sources, /*allow_star=*/false, &ok);
+        if (!ok || !qfilter) {
+          ok = false;
+          return {};
         }
+      }
+      if (qch != agg.Child() || qfilter != agg.WhereFilter()) {
+        auto rebuilt = std::make_shared<AggregateExpression>(
+            agg.GetType(), std::move(qch), agg.Distinct());
+        rebuilt->SetPartialMode(agg.GetPartialMode());
+        if (!agg.ArrayElementSqlType().empty()) {
+          rebuilt->SetArrayElementSqlType(agg.ArrayElementSqlType());
+        }
+        if (qfilter != nullptr) {
+          rebuilt->SetWhereFilter(std::move(qfilter));
+        }
+        qagg = std::move(rebuilt);
       }
       const std::string key =
           qagg->ToString() + "#" +
