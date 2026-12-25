@@ -66,6 +66,7 @@
 #include "plan/sort_plan.hpp"
 #include "plan/unnest_plan.hpp"
 #include "plan/values_plan.hpp"
+#include "plan/vector_search_plan.hpp"
 #include "plan/window_plan.hpp"
 #include "table/table.hpp"
 #include "table/table_statistics.hpp"
@@ -9387,8 +9388,12 @@ TEST_F(ImplementationRulesTest,
                          .vector_search = spec};
     const auto alts = FindRule("vector_search")
                           .Apply(memo, g, le, {}, PhysicalProperties{}, rctx);
-    ASSERT_EQ(alts.size(), 1U);
-    EXPECT_TRUE(has_node_kind(alts[0].plan.get(), PlanKind::kVectorSearch));
+    ASSERT_EQ(alts.size(), 2U);
+    const auto best =
+        std::ranges::min_element(alts, [](const auto& a, const auto& b) {
+          return a.local_cost < b.local_cost;
+        });
+    EXPECT_TRUE(has_node_kind(best->plan.get(), PlanKind::kVectorSearch));
   }
 
   ASSERT_SUCCESS(ctx.Abort());
@@ -9776,6 +9781,368 @@ TEST_F(ImplementationRulesTest, GroupJoinFuseExcludesNonCompactAggregates) {
   }
   EXPECT_DOUBLE_EQ(agg_cost(hj_mem, seventeen_keys, sum_compact),
                    agg_cost(hj_hyb, seventeen_keys, sum_compact));
+}
+
+TEST_F(ImplementationRulesTest,
+       VectorSearchDistanceStatsAndPostFilterSelectivity) {
+  const std::string suffix = RandomString();
+  const std::string tname = "vs_dist_" + suffix;
+  Column vec_col("v", ValueType::kVarChar, Constraint(Constraint::kNotNull));
+  vec_col.SetVectorDimension(4);
+  const Schema sc(
+      tname, {Column("id", ValueType::kInt64, Constraint(Constraint::kNotNull)),
+              std::move(vec_col)});
+  {
+    TransactionContext tx = db_->BeginContext();
+    ASSERT_SUCCESS(db_->CreateTable(tx, sc).GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_->GetTable(tx, tname));
+    for (int64_t i = 0; i < 200; ++i) {
+      const std::array<float, 4> vec{1.0F, static_cast<float>(i) * 0.01F, 0.0F,
+                                     0.0F};
+      std::string payload;
+      ASSERT_SUCCESS(EncodeVectorPayload(vec, &payload));
+      ASSERT_SUCCESS(
+          tbl.Insert(tx.txn_,
+                     Row({Value(i), Value::VectorFromPayload(payload)}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(db_->CreateVectorIndex(
+        tx, tname, IndexSchema("idx_v", {1}, {}, IndexMode::kNonUnique)));
+    ASSERT_SUCCESS(db_->RefreshStatistics(tx, tname));
+    ASSERT_SUCCESS(tx.PreCommit());
+  }
+
+  TransactionContext rtx = db_->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, rtx.GetTable(tname));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, st,
+                        rtx.GetStats(tname));
+  const std::array<float, 4> qv{1.0F, 0.0F, 0.0F, 0.0F};
+  std::string q_payload;
+  ASSERT_SUCCESS(EncodeVectorPayload(qv, &q_payload));
+  const Value query_val = Value::VectorFromPayload(q_payload);
+
+  // 1. VectorSearchPlan::GetStats() models `distance` as continuous [0.0, 2.0]
+  //    rather than constant 0.0 with NDV=1.
+  const VectorSearchPlan vs(*tbl, *st, tname, "idx_v", "v", 1, query_val,
+                            /*top_k=*/100, /*ef_search=*/100);
+  const Schema& vsc = vs.GetSchema();
+  const TableStatistics& vst = vs.GetStats();
+  ASSERT_EQ(vsc.ColumnCount(), 3U);
+  const ColumnStats& dist_cs = vst.Column(2);
+  EXPECT_TRUE(dist_cs.IsMeasured());
+  EXPECT_EQ(dist_cs.NonNullCount(), 100U);
+  EXPECT_EQ(dist_cs.Distinct(), 100U);
+  ASSERT_TRUE(dist_cs.MinMax().has_value());
+  EXPECT_DOUBLE_EQ(dist_cs.MinMax()->min_value.value.double_value, 0.0);
+  EXPECT_DOUBLE_EQ(dist_cs.MinMax()->max_value.value.double_value, 2.0);
+
+  const Expression dist_lt_03 = BinaryExpressionExp(
+      ColumnValueExp(ColumnName(tname, "distance")), BinaryOperation::kLessThan,
+      ConstantValueExp(Value(0.3)));
+  const Expression dist_lt_16 = BinaryExpressionExp(
+      ColumnValueExp(ColumnName(tname, "distance")), BinaryOperation::kLessThan,
+      ConstantValueExp(Value(1.6)));
+  const Expression dist_gt_15 = BinaryExpressionExp(
+      ColumnValueExp(ColumnName(tname, "distance")),
+      BinaryOperation::kGreaterThan, ConstantValueExp(Value(1.5)));
+  const Expression dist_eq_0 = BinaryExpressionExp(
+      ColumnValueExp(ColumnName(tname, "distance")), BinaryOperation::kEquals,
+      ConstantValueExp(Value(0.0)));
+  const double sel_lt_03 = vst.EstimateSelectivity(vsc, dist_lt_03);
+  const double sel_lt_16 = vst.EstimateSelectivity(vsc, dist_lt_16);
+  const double sel_gt_15 = vst.EstimateSelectivity(vsc, dist_gt_15);
+  const double sel_eq_0 = vst.EstimateSelectivity(vsc, dist_eq_0);
+  EXPECT_GT(sel_lt_03, 0.05);
+  EXPECT_LT(sel_lt_03, 0.25);
+  EXPECT_GT(sel_lt_16, 0.65);
+  EXPECT_LT(sel_lt_16, 0.90);
+  EXPECT_GT(sel_gt_15, 0.15);
+  EXPECT_LT(sel_gt_15, 0.35);
+  EXPECT_LT(sel_eq_0, 0.10);
+
+  // 2. Both EstimateLogicalLeafCardinality and ImplVectorSearch use
+  //    Selectivity() on post_filter instead of hardcoded 0.25.
+  RuleContext rctx;
+  rctx.transaction = &rtx;
+  rctx.tables = {{tname, tbl}};
+  rctx.statistics = {{tname, st}};
+  auto spec = std::make_shared<cascades::VectorSearchLogicalSpec>(
+      cascades::VectorSearchLogicalSpec{.table = tname,
+                                        .index_name = "idx_v",
+                                        .vector_column = "v",
+                                        .vector_col_idx = 1,
+                                        .query_vector = query_val,
+                                        .top_k = 100,
+                                        .ef_search = 100});
+  auto eval_post_filter = [&](const Expression& pf) {
+    Memo memo;
+    const GroupId g = memo.Build({tname});
+    memo.MergeScanFilter(g, pf);
+    LogicalExpression le{.operation = LogicalOperator::kVectorSearch,
+                         .table = tname,
+                         .vector_search = spec};
+    const auto gc = EstimateLogicalLeafCardinality(memo, g, le, rctx);
+    const auto alts = FindRule("vector_search")
+                          .Apply(memo, g, le, {}, PhysicalProperties{}, rctx);
+    EXPECT_TRUE(gc.has_value());
+    EXPECT_FALSE(alts.empty());
+    return std::pair{gc ? gc->rows : -1.0,
+                     alts.empty() ? -1.0 : alts[0].estimated_rows};
+  };
+
+  const auto [gc_03, alt_03] = eval_post_filter(dist_lt_03);
+  const auto [gc_16, alt_16] = eval_post_filter(dist_lt_16);
+  const auto [gc_false, alt_false] =
+      eval_post_filter(ConstantValueExp(Value(int64_t{0})));
+  EXPECT_NEAR(gc_03, 100.0 * sel_lt_03, 1e-6);
+  EXPECT_NEAR(alt_03, 100.0 * sel_lt_03, 1e-6);
+  EXPECT_NEAR(gc_16, 100.0 * sel_lt_16, 1e-6);
+  EXPECT_NEAR(alt_16, 100.0 * sel_lt_16, 1e-6);
+  EXPECT_LT(gc_03 * 3.0, gc_16);
+  EXPECT_DOUBLE_EQ(gc_false, 0.0);
+  EXPECT_DOUBLE_EQ(alt_false, 0.0);
+}
+
+TEST_F(ImplementationRulesTest,
+       VectorSearchCalibrationExactUnfilteredAndIndexScanNoParallelDfac) {
+  const std::string suffix = RandomString();
+  const std::string small_t = "vs_small_" + suffix;
+  const std::string unmeas_t = "vs_unmeas_" + suffix;
+  const std::string big_t = "vs_big_" + suffix;
+  auto make_table = [&](const std::string& name, size_t dim, int64_t rows,
+                        bool analyze, bool add_cat_idx) {
+    Column vec_col("v", ValueType::kVarChar, Constraint(Constraint::kNotNull));
+    vec_col.SetVectorDimension(static_cast<uint32_t>(dim));
+    Schema sc(
+        name,
+        {Column("id", ValueType::kInt64, Constraint(Constraint::kNotNull)),
+         Column("cat", ValueType::kInt64, Constraint(Constraint::kNotNull)),
+         std::move(vec_col)});
+    TransactionContext tx = db_->BeginContext();
+    ASSERT_SUCCESS(db_->CreateTable(tx, sc).GetStatus());
+    if (add_cat_idx) {
+      ASSERT_SUCCESS(db_->CreateIndex(
+          tx, name, IndexSchema("idx_cat", {1}, {}, IndexMode::kNonUnique)));
+    }
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_->GetTable(tx, name));
+    for (int64_t i = 0; i < rows; ++i) {
+      std::vector<float> vec(dim, 0.0F);
+      vec[0] = 1.0F;
+      vec[1] = static_cast<float>(i % 17) * 0.05F;
+      std::string payload;
+      ASSERT_SUCCESS(EncodeVectorPayload(vec, &payload));
+      ASSERT_SUCCESS(
+          tbl.Insert(tx.txn_, Row({Value(i), Value(i % 100),
+                                   Value::VectorFromPayload(payload)}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(db_->CreateVectorIndex(
+        tx, name, IndexSchema("idx_v", {2}, {}, IndexMode::kNonUnique)));
+    if (analyze) {
+      ASSERT_SUCCESS(db_->RefreshStatistics(tx, name));
+    }
+    ASSERT_SUCCESS(tx.PreCommit());
+  };
+
+  make_table(small_t, /*dim=*/4, /*rows=*/40, /*analyze=*/true, false);
+  make_table(unmeas_t, /*dim=*/4, /*rows=*/4, /*analyze=*/false, false);
+  make_table(big_t, /*dim=*/256, /*rows=*/100, /*analyze=*/true, true);
+
+  auto make_qval = [](size_t dim) {
+    std::vector<float> qv(dim, 0.0F);
+    qv[0] = 1.0F;
+    std::string payload;
+    EXPECT_TRUE(EncodeVectorPayload(qv, &payload).ok());
+    return Value::VectorFromPayload(payload);
+  };
+  auto has_kind = [](const PlanBase* root, PlanKind target) {
+    bool found = false;
+    auto walk = [&](auto&& self, const PlanBase* p) -> void {
+      if (!p || found) {
+        return;
+      }
+      if (p->NodeKind() == target) {
+        found = true;
+        return;
+      }
+      for (const PlanBase* c : p->PlanChildren()) {
+        self(self, c);
+      }
+    };
+    walk(walk, root);
+    return found;
+  };
+
+  TransactionContext rtx = db_->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl_small,
+                        rtx.GetTable(small_t));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, st_small,
+                        rtx.GetStats(small_t));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl_unmeas,
+                        rtx.GetTable(unmeas_t));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, st_unmeas,
+                        rtx.GetStats(unmeas_t));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl_big, rtx.GetTable(big_t));
+
+  // 1. Small measured unfiltered table: both HNSW and Exact compete, and Exact
+  //    wins on cost. Also Alt 1 breakdown is calibrated (not 50/50) and
+  //    cpu/rand_io scales with vector dimension.
+  {
+    RuleContext rctx;
+    rctx.transaction = &rtx;
+    rctx.tables = {{small_t, tbl_small}};
+    rctx.statistics = {{small_t, st_small}};
+    auto spec = std::make_shared<cascades::VectorSearchLogicalSpec>(
+        cascades::VectorSearchLogicalSpec{.table = small_t,
+                                          .index_name = "idx_v",
+                                          .vector_column = "v",
+                                          .vector_col_idx = 2,
+                                          .query_vector = make_qval(4),
+                                          .top_k = 5,
+                                          .ef_search = 32});
+    Memo memo;
+    const GroupId g = memo.Build({small_t});
+    LogicalExpression le{.operation = LogicalOperator::kVectorSearch,
+                         .table = small_t,
+                         .vector_search = spec};
+    const auto alts = FindRule("vector_search")
+                          .Apply(memo, g, le, {}, PhysicalProperties{}, rctx);
+    ASSERT_EQ(alts.size(), 2U);
+    EXPECT_TRUE(has_kind(alts[0].plan.get(), PlanKind::kVectorSearch));
+    EXPECT_TRUE(has_kind(alts[1].plan.get(), PlanKind::kTopN));
+    EXPECT_LT(alts[1].local_cost, alts[0].local_cost);
+    EXPECT_GT(alts[0].cost_breakdown.cpu, alts[0].cost_breakdown.rand_io);
+    EXPECT_NEAR(alts[0].cost_breakdown.cpu + alts[0].cost_breakdown.rand_io,
+                alts[0].local_cost, 1e-6);
+
+    // Compare dim=4 vs dim=256 Alt 1 cpu/rand_io ratio.
+    const double ratio_dim4 =
+        alts[0].cost_breakdown.cpu / alts[0].cost_breakdown.rand_io;
+    auto st_big_256 = std::make_shared<TableStatistics>(tbl_big->GetSchema());
+    st_big_256->Assign(
+        20000, {ColumnStats::FromRawParts(ValueType::kInt64, 20000, 0, 20000,
+                                          {}, {}, {}, {}, 0.0),
+                ColumnStats::FromRawParts(ValueType::kInt64, 20000, 0, 1000, {},
+                                          {}, {}, {}, 0.0),
+                ColumnStats::FromRawParts(ValueType::kVarChar, 20000, 0, 20000,
+                                          {}, {}, {}, {}, 0.0)});
+    RuleContext rctx_big;
+    rctx_big.transaction = &rtx;
+    rctx_big.tables = {{big_t, tbl_big}};
+    rctx_big.statistics = {{big_t, st_big_256}};
+    auto spec_256 = std::make_shared<cascades::VectorSearchLogicalSpec>(
+        cascades::VectorSearchLogicalSpec{.table = big_t,
+                                          .index_name = "idx_v",
+                                          .vector_column = "v",
+                                          .vector_col_idx = 2,
+                                          .query_vector = make_qval(256),
+                                          .top_k = 5,
+                                          .ef_search = 32});
+    Memo memo_big;
+    const GroupId gb = memo_big.Build({big_t});
+    LogicalExpression le_big{.operation = LogicalOperator::kVectorSearch,
+                             .table = big_t,
+                             .vector_search = spec_256};
+    const auto alts_big =
+        FindRule("vector_search")
+            .Apply(memo_big, gb, le_big, {}, PhysicalProperties{}, rctx_big);
+    ASSERT_EQ(alts_big.size(), 1U);
+    const double ratio_dim256 =
+        alts_big[0].cost_breakdown.cpu / alts_big[0].cost_breakdown.rand_io;
+    EXPECT_GT(ratio_dim256, ratio_dim4 * 1.4);
+  }
+
+  // 2. Unmeasured small unfiltered table keeps HNSW-only (preserves unanalyzed
+  //    EXPLAIN behavior).
+  {
+    RuleContext rctx;
+    rctx.transaction = &rtx;
+    rctx.tables = {{unmeas_t, tbl_unmeas}};
+    rctx.statistics = {{unmeas_t, st_unmeas}};
+    auto spec = std::make_shared<cascades::VectorSearchLogicalSpec>(
+        cascades::VectorSearchLogicalSpec{.table = unmeas_t,
+                                          .index_name = "idx_v",
+                                          .vector_column = "v",
+                                          .vector_col_idx = 2,
+                                          .query_vector = make_qval(4),
+                                          .top_k = 2,
+                                          .ef_search = 32});
+    Memo memo;
+    const GroupId g = memo.Build({unmeas_t});
+    LogicalExpression le{.operation = LogicalOperator::kVectorSearch,
+                         .table = unmeas_t,
+                         .vector_search = spec};
+    const auto alts = FindRule("vector_search")
+                          .Apply(memo, g, le, {}, PhysicalProperties{}, rctx);
+    ASSERT_EQ(alts.size(), 1U);
+    EXPECT_TRUE(has_kind(alts[0].plan.get(), PlanKind::kVectorSearch));
+  }
+
+  // 3. Alt 2 parallel DOP guard + breakdown preservation on a 20,000-row table:
+  //    - Selective `cat = 0` picks single-threaded IndexScan: DOP=8 must NOT
+  //      discount cost vs DOP=1, and base scan's cpu + rand_io are preserved.
+  //    - Non-indexed `id >= 0` picks parallel FullScan: DOP=8 IS strictly
+  //      cheaper than DOP=1.
+  {
+    auto st_big = std::make_shared<TableStatistics>(tbl_big->GetSchema());
+    st_big->Assign(
+        20000, {ColumnStats::FromRawParts(ValueType::kInt64, 20000, 0, 20000,
+                                          {}, {}, {}, {}, 0.0),
+                ColumnStats::FromRawParts(ValueType::kInt64, 20000, 0, 1000, {},
+                                          {}, {}, {}, 0.0),
+                ColumnStats::FromRawParts(ValueType::kVarChar, 20000, 0, 20000,
+                                          {}, {}, {}, {}, 0.0)});
+    auto eval_exact = [&](const Expression& pushed_where, size_t dop) {
+      RuleContext rctx;
+      rctx.transaction = &rtx;
+      rctx.tables = {{big_t, tbl_big}};
+      rctx.statistics = {{big_t, st_big}};
+      rctx.effective_dop = dop;
+      auto spec = std::make_shared<cascades::VectorSearchLogicalSpec>(
+          cascades::VectorSearchLogicalSpec{.table = big_t,
+                                            .index_name = "idx_v",
+                                            .vector_column = "v",
+                                            .vector_col_idx = 2,
+                                            .query_vector = make_qval(256),
+                                            .top_k = 5,
+                                            .ef_search = 32,
+                                            .pushed_where = pushed_where});
+      Memo memo;
+      const GroupId g = memo.Build({big_t});
+      LogicalExpression le{.operation = LogicalOperator::kVectorSearch,
+                           .table = big_t,
+                           .vector_search = spec};
+      const auto alts = FindRule("vector_search")
+                            .Apply(memo, g, le, {}, PhysicalProperties{}, rctx);
+      auto it = std::ranges::find_if(alts, [&](const PlanAlternative& alt) {
+        return has_kind(alt.plan.get(), PlanKind::kTopN);
+      });
+      EXPECT_NE(it, alts.end());
+      return *it;
+    };
+
+    const Expression idx_pred = BinaryExpressionExp(
+        ColumnValueExp(ColumnName(big_t, "cat")), BinaryOperation::kEquals,
+        ConstantValueExp(Value(int64_t{0})));
+    const PlanAlternative idx_dop1 = eval_exact(idx_pred, 1);
+    const PlanAlternative idx_dop8 = eval_exact(idx_pred, 8);
+    EXPECT_TRUE(has_kind(idx_dop1.plan.get(), PlanKind::kIndexScan));
+    EXPECT_DOUBLE_EQ(idx_dop1.local_cost, idx_dop8.local_cost);
+    EXPECT_DOUBLE_EQ(idx_dop1.cost_breakdown.cpu, idx_dop8.cost_breakdown.cpu);
+    EXPECT_GT(idx_dop1.cost_breakdown.rand_io, 0.0);
+    EXPECT_GT(idx_dop1.cost_breakdown.cpu, 0.0);
+
+    const Expression fs_pred =
+        BinaryExpressionExp(ColumnValueExp(ColumnName(big_t, "id")),
+                            BinaryOperation::kGreaterThanEquals,
+                            ConstantValueExp(Value(int64_t{0})));
+    const PlanAlternative fs_dop1 = eval_exact(fs_pred, 1);
+    const PlanAlternative fs_dop8 = eval_exact(fs_pred, 8);
+    EXPECT_TRUE(has_kind(fs_dop1.plan.get(), PlanKind::kFullScan));
+    EXPECT_LT(fs_dop8.local_cost, fs_dop1.local_cost);
+    EXPECT_LT(fs_dop8.cost_breakdown.cpu, fs_dop1.cost_breakdown.cpu);
+    EXPECT_GT(fs_dop1.cost_breakdown.seq_io, 0.0);
+  }
 }
 
 }  // namespace

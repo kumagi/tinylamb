@@ -79,6 +79,12 @@ class VectorSearchPlan final : public PlanBase {
     return pushed_where_;
   }
 
+  [[nodiscard]] static Schema BuildOutputSchema(
+      const Schema& base_schema, const std::string& relation_alias);
+  [[nodiscard]] static TableStatistics BuildOutputStats(
+      const TableStatistics& base_stats, const Schema& base_schema,
+      const Schema& output_schema, size_t emit_rows);
+
  private:
   const Table& table_;
   std::string relation_alias_;

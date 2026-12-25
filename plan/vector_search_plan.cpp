@@ -14,22 +14,6 @@
 namespace tinylamb {
 namespace {
 
-Schema BuildVectorSearchSchema(const Schema& base_schema,
-                               const std::string& relation_alias) {
-  const std::string rel =
-      relation_alias.empty() ? std::string(base_schema.Name()) : relation_alias;
-  std::vector<Column> cols;
-  cols.reserve(base_schema.ColumnCount() + 1);
-  for (size_t i = 0; i < base_schema.ColumnCount(); ++i) {
-    Column col = base_schema.GetColumn(i);
-    col.Name() = ColumnName(rel, col.Name().name);
-    cols.push_back(std::move(col));
-  }
-  cols.emplace_back(ColumnName(rel, "distance"), ValueType::kDouble,
-                    Constraint(Constraint::kNotNull));
-  return Schema(rel, std::move(cols));
-}
-
 bool IsDistanceColumnExpr(const Expression& expr,
                           const Schema& output_schema) noexcept {
   if (!expr || expr->Type() != TypeTag::kColumnValue) {
@@ -44,6 +28,71 @@ bool IsDistanceColumnExpr(const Expression& expr,
 
 }  // namespace
 
+Schema VectorSearchPlan::BuildOutputSchema(const Schema& base_schema,
+                                           const std::string& relation_alias) {
+  const std::string rel =
+      relation_alias.empty() ? std::string(base_schema.Name()) : relation_alias;
+  std::vector<Column> cols;
+  cols.reserve(base_schema.ColumnCount() + 1);
+  for (size_t i = 0; i < base_schema.ColumnCount(); ++i) {
+    Column col = base_schema.GetColumn(i);
+    col.Name() = ColumnName(rel, col.Name().name);
+    cols.push_back(std::move(col));
+  }
+  cols.emplace_back(ColumnName(rel, "distance"), ValueType::kDouble,
+                    Constraint(Constraint::kNotNull));
+  return Schema(rel, std::move(cols));
+}
+
+TableStatistics VectorSearchPlan::BuildOutputStats(
+    const TableStatistics& base_stats, const Schema& base_schema,
+    const Schema& output_schema, size_t emit_rows) {
+  TableStatistics scaled =
+      base_stats.ScaleCardinality(emit_rows, /*is_subset=*/true);
+  std::vector<ColumnStats> cols;
+  cols.reserve(output_schema.ColumnCount());
+  for (size_t i = 0; i < base_schema.ColumnCount(); ++i) {
+    if (i < scaled.Columns()) {
+      cols.push_back(scaled.Column(i));
+    } else {
+      const Column& c = base_schema.GetColumn(i);
+      ColumnStats cs(c.Type());
+      cs.SetTypeFlags(c.IsUnsigned(), /*is_json=*/false, c.IsBool());
+      cols.push_back(std::move(cs));
+    }
+  }
+  // Cosine distance `1 - cos(u, v)` is continuous on [0.0, 2.0] and emitted
+  // in ascending distance order (correlation = 1.0, never constant 0.0).
+  ColumnStats dist_cs;
+  if (emit_rows == 0) {
+    dist_cs = ColumnStats::FromRawParts(ValueType::kDouble, 0, 0, 0, {}, {}, {},
+                                        {}, /*correlation=*/1.0, 0.0, 0.0, 8.0,
+                                        0, /*norms_exact_upper=*/false,
+                                        /*is_measured=*/true);
+  } else {
+    std::vector<HistogramBucket> hist;
+    if (emit_rows > 1) {
+      hist.push_back(
+          HistogramBucket{Value(0.0), Value(2.0), emit_rows, emit_rows, 1});
+    }
+    dist_cs = ColumnStats::FromRawParts(
+        ValueType::kDouble, emit_rows, 0, emit_rows, std::move(hist),
+        {ValueFrequency{Value(0.0), 0, false}},
+        {ValueFrequency{Value(2.0), 0, false}}, {}, /*correlation=*/1.0, 0.0,
+        0.0, 8.0, 0, /*norms_exact_upper=*/false, /*is_measured=*/true);
+    dist_cs.SetMinMax(ColumnMinMax{.min_value = Value(0.0),
+                                   .max_value = Value(2.0),
+                                   .min_exact = false,
+                                   .max_exact = false});
+  }
+  cols.push_back(std::move(dist_cs));
+  TableStatistics out(output_schema);
+  out.Assign(emit_rows, std::move(cols), /*layout_generation=*/0,
+             base_stats.IsMeasured() || emit_rows > 0, /*row_sample=*/nullptr,
+             base_stats.FunctionalDepsPtr());
+  return out;
+}
+
 VectorSearchPlan::VectorSearchPlan(
     const Table& table, TableStatistics base_stats, std::string relation_alias,
     std::string index_name, std::string vector_column, size_t vector_col_idx,
@@ -57,8 +106,7 @@ VectorSearchPlan::VectorSearchPlan(
       top_k_(top_k),
       ef_search_(ef_search),
       pushed_where_(std::move(pushed_where)),
-      output_schema_(
-          BuildVectorSearchSchema(table.GetSchema(), relation_alias_)),
+      output_schema_(BuildOutputSchema(table.GetSchema(), relation_alias_)),
       stats_(output_schema_) {
   const Schema& base_schema = table_.GetSchema();
   const size_t base_rows =
@@ -86,17 +134,8 @@ VectorSearchPlan::VectorSearchPlan(
       std::max<size_t>(base_rows, emit_rows_),
       static_cast<size_t>(std::ceil(log_n * static_cast<double>(eff_ef))));
 
-  // Construct output statistics aligned with `output_schema_` (`base + dist`).
-  std::vector<NamedExpression> proj_items;
-  proj_items.reserve(output_schema_.ColumnCount());
-  for (size_t i = 0; i < base_schema.ColumnCount(); ++i) {
-    const std::string& cname = base_schema.GetColumn(i).Name().name;
-    proj_items.emplace_back(cname, ColumnValueExp(ColumnName("", cname)));
-  }
-  proj_items.emplace_back("distance", ConstantValueExp(Value(0.0)));
-  TableStatistics scaled = base_stats.ScaleCardinality(emit_rows_);
-  stats_ = plan_detail::ProjectedStats(scaled, base_schema, proj_items,
-                                       output_schema_);
+  stats_ =
+      BuildOutputStats(base_stats, base_schema, output_schema_, emit_rows_);
 }
 
 bool VectorSearchPlan::ContainsParameterSlots() const {

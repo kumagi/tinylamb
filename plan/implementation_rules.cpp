@@ -11583,7 +11583,22 @@ Alts ImplVectorSearch(const RuleArgs& a) {
       a.ctx.group_rows.value_or(pre_post_filter_rows));
   if (post_filter && !a.ctx.cardinality_override.has_value() &&
       !a.ctx.group_rows.has_value()) {
-    out_rows = pre_post_filter_rows * 0.25;
+    if (IsConstFalseOrNull(post_filter)) {
+      out_rows = 0.0;
+    } else if (pre_post_filter_rows > 0.0) {
+      const Schema vs_sc = VectorSearchPlan::BuildOutputSchema(sc, out_rel);
+      const size_t emit_rows = std::max<size_t>(
+          1U, static_cast<size_t>(std::ceil(pre_post_filter_rows)));
+      const TS vs_st =
+          VectorSearchPlan::BuildOutputStats(st, sc, vs_sc, emit_rows);
+      Expr pf = RewriteQualifiers(post_filter, sc.Name(), vs_sc.Name());
+      pf = RewriteQualifiers(pf, rel, vs_sc.Name());
+      const double pf_sel =
+          std::clamp(Selectivity(vs_st, vs_sc, pf, &a.ctx), 0.0, 1.0);
+      out_rows = pre_post_filter_rows * pf_sel;
+    } else {
+      out_rows = 0.0;
+    }
   }
 
   const size_t dim = (entry != nullptr && entry->dim > 0)
@@ -11598,11 +11613,13 @@ Alts ImplVectorSearch(const RuleArgs& a) {
                                st.Rows() > 0 &&
                                (ToD(eff_ef) * sel < ToD(spec.top_k) * 2.0);
 
-  auto wrap_post_filter = [&](Plan p, double* cost_io) -> Plan {
+  auto wrap_post_filter = [&](Plan p, double* cpu_io, double* cost_io) -> Plan {
     if (post_filter) {
       p = make_shared<SelectionPlan>(std::move(p), post_filter, p->GetStats());
-      *cost_io +=
+      const double pf_cpu =
           pre_post_filter_rows * cost_model::kDefaultWeights.expr_eval_unit;
+      *cpu_io += pf_cpu;
+      *cost_io += pf_cpu;
     }
     return p;
   };
@@ -11617,30 +11634,40 @@ Alts ImplVectorSearch(const RuleArgs& a) {
         tbl, st, out_rel, spec.index_name, spec.vector_column,
         spec.vector_col_idx, spec.query_vector, spec.top_k, spec.ef_search,
         pushed_where);
-    double post_cost =
-        std::max(1.0, std::log2(std::max(2.0, base_rows))) * ToD(eff_ef) *
-        (d_cost + (cost_model::kDefaultWeights.random_heap_fetch * 0.25));
-    vs_plan = wrap_post_filter(std::move(vs_plan), &post_cost);
+    const double visited =
+        std::max(1.0, std::log2(std::max(2.0, base_rows))) * ToD(eff_ef);
+    const double hnsw_cpu = visited * d_cost;
+    const double hnsw_rand_io =
+        visited * (cost_model::kDefaultWeights.random_heap_fetch * 0.25);
+    double post_cpu = hnsw_cpu;
+    double post_cost = hnsw_cpu + hnsw_rand_io;
+    vs_plan = wrap_post_filter(std::move(vs_plan), &post_cpu, &post_cost);
     Alt alt = MkAlt(std::move(vs_plan), post_cost, out_rows);
     alt.startup_cost = post_cost;
     alt.has_startup_cost = true;
     alt.cost_breakdown = {.startup = post_cost,
                           .total = post_cost,
-                          .cpu = post_cost * 0.5,
-                          .rand_io = post_cost * 0.5};
+                          .cpu = post_cpu,
+                          .rand_io = hnsw_rand_io};
     out.push_back(std::move(alt));
   }
 
   // Alternative 2: Pre-filter exact pipeline via Cascades `ScanAlternatives`
   // (competing secondary IndexScan / IndexOnlyScan / BitmapScan / TLCS ZoneMap
   // FullScan + parallel DOP -> NULL-vector filter -> cosine_distance -> NaN
-  // filter -> TopN(distance ASC[, pk ASC], top_k)).
-  if (pushed_where != nullptr) {
+  // filter -> TopN(distance ASC[, pk ASC], top_k)). Also allowed on small
+  // measured unfiltered tables so exact scan can beat HNSW graph traversal.
+  const bool allow_exact =
+      pushed_where != nullptr ||
+      (st.IsMeasured() &&
+       base_rows <= std::max<double>(ToD(eff_ef) * 16.0, 4096.0));
+  if (allow_exact) {
     const bool filter_safe_before_vec_nn =
-        vec_col.IsNotNull() || !SummarizeEffects(pushed_where, &sc).may_throw;
+        pushed_where == nullptr || vec_col.IsNotNull() ||
+        !SummarizeEffects(pushed_where, &sc).may_throw;
     c::Memo scan_memo;
     const GroupId sg = scan_memo.Build({rel});
-    if (filter_safe_before_vec_nn) {
+    if (pushed_where != nullptr && filter_safe_before_vec_nn) {
       scan_memo.MergeScanFilter(sg, pushed_where);
     }
     LE scan_le{.operation = LO::kScan, .table = rel};
@@ -11650,9 +11677,10 @@ Alts ImplVectorSearch(const RuleArgs& a) {
     scan_ctx.group_rows = filter_safe_before_vec_nn
                               ? std::optional<double>(est_matches)
                               : std::optional<double>(base_rows);
-    Alts base_scans = ScanAlternatives(scan_memo, sg, scan_le, PP{}, scan_ctx,
-                                       /*inc_idx=*/filter_safe_before_vec_nn,
-                                       /*inc_fs=*/true);
+    Alts base_scans = ScanAlternatives(
+        scan_memo, sg, scan_le, PP{}, scan_ctx,
+        /*inc_idx=*/pushed_where != nullptr && filter_safe_before_vec_nn,
+        /*inc_fs=*/true);
     if (!base_scans.empty()) {
       const auto best_it =
           rg::min_element(base_scans, [](const Alt& x, const Alt& y) {
@@ -11671,7 +11699,7 @@ Alts ImplVectorSearch(const RuleArgs& a) {
             UnaryExpressionExp(vec_col_exp, UnaryOperation::kIsNotNull),
             scan->GetStats());
       }
-      if (!filter_safe_before_vec_nn) {
+      if (pushed_where != nullptr && !filter_safe_before_vec_nn) {
         const Expr rw_pushed =
             RewriteQualifiers(pushed_where, sc.Name(), scan_rel);
         scan = make_shared<SelectionPlan>(std::move(scan), rw_pushed,
@@ -11723,24 +11751,51 @@ Alts ImplVectorSearch(const RuleArgs& a) {
           ", top_k=" + std::to_string(spec.top_k) + ", ef_search=" +
           std::to_string(spec.ef_search) + ", strategy=pre, approx=false)");
       exact = RenameToRelation(std::move(topn), out_rel, "");
-      const size_t dop = EffectivePlannerDop(
-          a.ctx, base_rows, base_rows >= ToD(kParallelScanMinRows));
+      const PlanBase* leaf_scan = best_it->plan.get();
+      while (leaf_scan != nullptr) {
+        if (leaf_scan->NodeKind() == PlanKind::kSelection) {
+          leaf_scan = static_cast<const SelectionPlan*>(leaf_scan)->Src().get();
+        } else if (leaf_scan->NodeKind() == PlanKind::kRelationRename) {
+          leaf_scan = static_cast<const RelationRenamePlan*>(leaf_scan)
+                          ->GetSource()
+                          .get();
+        } else if (leaf_scan->NodeKind() == PlanKind::kProjection) {
+          leaf_scan =
+              static_cast<const ProjectionPlan*>(leaf_scan)->GetSource().get();
+        } else {
+          break;
+        }
+      }
+      bool scan_is_parallel = false;
+      if (leaf_scan != nullptr &&
+          leaf_scan->NodeKind() == PlanKind::kFullScan) {
+        const auto* fs = static_cast<const FullScanPlan*>(leaf_scan);
+        scan_is_parallel =
+            !fs->LockRows() && !fs->EmitRowPosition() &&
+            fs->MaxRows() == std::numeric_limits<size_t>::max() &&
+            !fs->ReportsClusteredOrder() && !fs->SearchIndex().has_value() &&
+            base_rows >= ToD(kParallelScanMinRows) &&
+            !platform::EnvTruthy("TINYLAMB_DISABLE_PARALLEL_SCAN");
+      }
+      const size_t dop =
+          EffectivePlannerDop(a.ctx, base_rows, scan_is_parallel);
       const double dfac =
           dop <= 1 ? 1.0 : (1.0 / cost_model::ParallelSpeedup(dop, 0.85));
       const double dist_cpu = est_matches * d_cost * dfac;
       const double topn_cpu = est_matches *
                               std::log2(std::max(2.0, ToD(spec.top_k))) *
                               cost_model::kDefaultWeights.sort_compare * dfac;
-      double pre_cost = base_scan_cost + dist_cpu + topn_cpu;
-      exact = wrap_post_filter(std::move(exact), &pre_cost);
+      double exact_extra_cpu = dist_cpu + topn_cpu;
+      double pre_cost = base_scan_cost + exact_extra_cpu;
+      exact = wrap_post_filter(std::move(exact), &exact_extra_cpu, &pre_cost);
       Alt alt = MkAlt(std::move(exact), pre_cost, out_rows);
       alt.startup_cost = pre_cost;
       alt.has_startup_cost = true;
-      alt.cost_breakdown = {.startup = pre_cost,
-                            .total = pre_cost,
-                            .cpu = dist_cpu + topn_cpu,
-                            .seq_io = best_it->cost_breakdown.seq_io,
-                            .rand_io = best_it->cost_breakdown.rand_io};
+      cost_model::PlanCost exact_bd = best_it->cost_breakdown;
+      exact_bd.cpu += exact_extra_cpu;
+      exact_bd.startup = pre_cost;
+      exact_bd.total = pre_cost;
+      alt.cost_breakdown = exact_bd;
       out.push_back(std::move(alt));
     }
   }
@@ -12307,29 +12362,54 @@ std::optional<cascades::GroupCardinality> EstimateLogicalLeafCardinality(
         return std::nullopt;
       }
       const std::string rel = ResolveScanRelation(grp, expr.table, context);
+      const std::string& out_rel =
+          (grp.relations.size() == 1 && !grp.relations[0].empty())
+              ? grp.relations[0]
+              : rel;
       double est = ToD(expr.vector_search->top_k);
+      const Table* tbl = nullptr;
+      const TS* st = nullptr;
       if (!rel.empty()) {
-        const Table& tbl = *context.tables.at(rel);
-        const TS& st = *context.statistics.at(rel);
-        const Schema& sc = tbl.GetSchema();
+        tbl = context.tables.at(rel).get();
+        st = context.statistics.at(rel).get();
+        const Schema& sc = tbl->GetSchema();
         const double base =
-            st.IsMeasured()
-                ? ToD(st.Rows())
-                : (st.Rows() > 0
-                       ? ToD(st.Rows())
-                       : ToD(plan_detail::EstimateUnmeasuredTableRows(tbl)));
+            st->IsMeasured()
+                ? ToD(st->Rows())
+                : (st->Rows() > 0
+                       ? ToD(st->Rows())
+                       : ToD(plan_detail::EstimateUnmeasuredTableRows(*tbl)));
         double filtered = base;
         if (expr.vector_search->pushed_where &&
             !IsConstTrue(expr.vector_search->pushed_where)) {
           filtered =
               base *
-              Selectivity(st, sc, expr.vector_search->pushed_where, &context);
+              Selectivity(*st, sc, expr.vector_search->pushed_where, &context);
         }
         est = std::min(est, std::max(0.0, filtered));
       }
       if (grp.filter && !IsConstTrue(grp.filter) &&
           !relational_detail::ContainsQuery(grp.filter)) {
-        est = est > 0.0 ? std::max(1.0, est * 0.25) : 0.0;
+        if (IsConstFalseOrNull(grp.filter)) {
+          est = 0.0;
+        } else if (est > 0.0 && tbl != nullptr && st != nullptr) {
+          const Schema& base_sc = tbl->GetSchema();
+          const Schema vs_sc =
+              VectorSearchPlan::BuildOutputSchema(base_sc, out_rel);
+          const size_t emit_rows =
+              std::max<size_t>(1U, static_cast<size_t>(std::ceil(est)));
+          const TS vs_st = VectorSearchPlan::BuildOutputStats(*st, base_sc,
+                                                              vs_sc, emit_rows);
+          Expr pf = RewriteQualifiers(grp.filter, base_sc.Name(), vs_sc.Name());
+          if (!rel.empty()) {
+            pf = RewriteQualifiers(pf, rel, vs_sc.Name());
+          }
+          const double pf_sel =
+              std::clamp(Selectivity(vs_st, vs_sc, pf, &context), 0.0, 1.0);
+          est *= pf_sel;
+        } else if (est > 0.0) {
+          est *= 0.25;
+        }
       }
       return c::GroupCardinality{.rows = est,
                                  .filter_version = grp.filter_version,
