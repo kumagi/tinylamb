@@ -3422,5 +3422,100 @@ TEST(StageOptTest, B3ParameterizedC14WpGuardOverFrameSlots) {
   EXPECT_EQ(opt_fp.facts[4].unchecked, FactStrength::kGuarded);
 }
 
+TEST(StageOptTest, StageProgramLoopFusableOpsAndBuildReduce) {
+  using OK = StageProgram::OpKind;
+  using BM = StageProgram::BarrierMode;
+
+  const LambScalar filt({{Kind::kInput, 0},
+                         {Kind::kImm, 0},
+                         {Kind::kBinary, 0, 1, Op::kGreaterThan}},
+                        {}, {}, {}, {0});
+  const LambScalar proj(
+      {{Kind::kInput, 0}, {Kind::kImm, 0}, {Kind::kBinary, 0, 1, Op::kAdd}}, {},
+      {}, {}, {1});
+  const LambScalar* projs[] = {&proj};
+  const size_t in_cols[] = {0, 1};
+  const uint32_t agg_exprs[] = {0U, UINT32_MAX};
+
+  const StageProgram ungrouped = StageProgram::BuildReduce(
+      &filt, projs, agg_exprs, /*grouped=*/false, in_cols);
+  const StageProgram grouped = StageProgram::BuildReduce(
+      &filt, projs, agg_exprs, /*grouped=*/true, in_cols, /*key_count=*/2);
+
+  StageProgram with_mask_compact = StageProgram::Build(&filt, projs, in_cols);
+  auto barrier = with_mask_compact.ops.back();
+  with_mask_compact.ops.pop_back();
+  with_mask_compact.ops.push_back(StageProgram::Op{
+      .kind = OK::kMaskOp,
+      .domain_in = 1,
+      .domain_out = 1,
+      .aux = static_cast<uint32_t>(StageProgram::MaskSubOp::kAnd),
+  });
+  with_mask_compact.ops.push_back(StageProgram::Op{
+      .kind = OK::kCompact,
+      .domain_in = 1,
+      .domain_out = 1,
+  });
+  with_mask_compact.ops.push_back(StageProgram::Op{
+      .kind = OK::kOutStore,
+      .domain_in = 1,
+      .domain_out = 1,
+      .scalar_id = 0,
+  });
+  with_mask_compact.ops.push_back(barrier);
+
+  StageProgram call_row_per_lane = StageProgram::Build(nullptr, projs, in_cols);
+  call_row_per_lane.ops.pop_back();
+  call_row_per_lane.ops.push_back(StageProgram::Op{
+      .kind = OK::kCallRow,
+      .domain_in = 0,
+      .domain_out = 0,
+      .scalar_id = 0,
+      .aux = 1,
+  });
+  call_row_per_lane.ops.push_back(StageProgram::Op{
+      .kind = OK::kErrorBarrier,
+      .domain_in = 0,
+      .domain_out = 0,
+      .aux = static_cast<uint32_t>(BM::kPerLane),
+  });
+
+  StageProgram call_row_post_loop = call_row_per_lane;
+  call_row_post_loop.ops.back().aux = static_cast<uint32_t>(BM::kPostLoop);
+
+  StageProgram bad_key_order = grouped;
+  for (auto& op : bad_key_order.ops) {
+    if (op.kind == OK::kKeyPack) {
+      op.kind = OK::kHash;
+    } else if (op.kind == OK::kHtUpsertHit) {
+      op.kind = OK::kKeyPack;
+      break;
+    }
+  }
+
+  EXPECT_TRUE(StageProgram::IsLoopFusable(OK::kMaskOp));
+  EXPECT_TRUE(StageProgram::IsLoopFusable(OK::kCompact));
+  EXPECT_TRUE(StageProgram::IsLoopFusable(OK::kKeyPack));
+  EXPECT_TRUE(StageProgram::IsLoopFusable(OK::kHash));
+  EXPECT_TRUE(StageProgram::IsLoopFusable(OK::kHtUpsertHit));
+  EXPECT_TRUE(StageProgram::IsLoopFusable(OK::kAggUpdate));
+  EXPECT_TRUE(StageProgram::IsLoopFusable(OK::kCallRow));
+  EXPECT_FALSE(StageProgram::IsLoopFusable(OK::kDomainExpand));
+  EXPECT_FALSE(StageProgram::IsLoopFusable(OK::kGuardAssume));
+  EXPECT_FALSE(StageProgram::IsLoopFusable(OK::kSwcScatter));
+
+  EXPECT_TRUE(ungrouped.ValidFor(&filt, projs, /*agg_count=*/2, false));
+  EXPECT_TRUE(grouped.ValidFor(&filt, projs, /*agg_count=*/2, true));
+  EXPECT_NE(grouped.Explain().find(",key=2,hash=1,upsert=1,agg=2,"),
+            std::string::npos)
+      << grouped.Explain();
+  EXPECT_TRUE(with_mask_compact.ValidFor(&filt, projs));
+  EXPECT_NE(with_mask_compact.Explain().find(",compact=1,"), std::string::npos)
+      << with_mask_compact.Explain();
+  EXPECT_TRUE(call_row_per_lane.ValidFor(nullptr, projs));
+  EXPECT_FALSE(call_row_post_loop.ValidFor(nullptr, projs));
+  EXPECT_FALSE(bad_key_order.ValidFor(&filt, projs, /*agg_count=*/2, true));
+}
+
 }  // namespace
 }  // namespace tinylamb

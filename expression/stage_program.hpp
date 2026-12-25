@@ -217,6 +217,47 @@ struct StageProgram {
            passthrough == other.passthrough;
   }
 
+  // Core loop-fusable StageProgram OpKinds executable inside EmitLoopRegion<W>.
+  // Non-fusable ops (1:N expansion, weighted RLE domain, stateful sink-build /
+  // scatter / heap, and prologue WP guard assertions) stay rejected by
+  // `ValidFor` until their dedicated bindings land.
+  [[nodiscard]] static constexpr bool IsLoopFusable(OpKind kind) noexcept {
+    using enum OpKind;
+    switch (kind) {
+      case kScanCol:
+      case kDecode:
+      case kGather:
+      case kMaskOp:
+      case kFilter:
+      case kCompact:
+      case kConst:
+      case kProject:
+      case kKeyPack:
+      case kKeyNorm:
+      case kHash:
+      case kRfApply:
+      case kHtProbe:
+      case kHtUpsertHit:
+      case kAggUpdate:
+      case kAggFinalize:
+      case kTopnFence:
+      case kOutStore:
+      case kCallTile:
+      case kCallRow:
+      case kErrorBarrier:
+        return true;
+      case kDomainWeight:
+      case kDomainExpand:
+      case kRfInsert:
+      case kHtInsertBuild:
+      case kTopnOffer:
+      case kSwcScatter:
+      case kGuardAssume:
+        return false;
+    }
+    return false;
+  }
+
   // Builds a canonical StageProgram for a filter, projection, fused
   // filter+project, or reduce child-expression stage.
   [[nodiscard]] static StageProgram Build(
@@ -224,6 +265,14 @@ struct StageProgram {
       std::span<const size_t> input_cols = {},
       std::span<const size_t> output_slots = {},
       std::span<const Passthrough> passthrough = {},
+      ErrorRegime regime = ErrorRegime::kStrict);
+
+  // Builds a canonical fused Filter -> Map/Project -> [KeyPack -> Hash ->
+  // HtUpsertHit] -> AggUpdate* -> ErrorBarrier StageProgram.
+  [[nodiscard]] static StageProgram BuildReduce(
+      const LambScalar* filter, std::span<const LambScalar* const> projections,
+      std::span<const uint32_t> agg_expr_indices, bool grouped = false,
+      std::span<const size_t> input_cols = {}, size_t key_count = 0,
       ErrorRegime regime = ErrorRegime::kStrict);
 
   // Structural validation independent of the backing LambScalar frames.

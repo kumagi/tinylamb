@@ -178,6 +178,62 @@ StageProgram StageProgram::Build(const LambScalar* filter,
   return stage;
 }
 
+StageProgram StageProgram::BuildReduce(
+    const LambScalar* filter, std::span<const LambScalar* const> projections,
+    std::span<const uint32_t> agg_expr_indices, bool grouped,
+    std::span<const size_t> in_cols, size_t key_count, ErrorRegime regime) {
+  StageProgram stage = Build(filter, projections, in_cols, {}, {}, regime);
+  if (stage.domains.empty() || stage.ops.empty()) return stage;
+  const uint32_t cur_dom = static_cast<uint32_t>(stage.domains.size() - 1U);
+  Op barrier = stage.ops.back();
+  stage.ops.pop_back();
+  if (grouped) {
+    if (filter == nullptr && projections.empty()) {
+      barrier.aux = static_cast<uint32_t>(BarrierMode::kPerLane);
+    }
+    if (key_count > 0) {
+      const uint32_t key_aux = static_cast<uint32_t>(
+          std::min<size_t>(key_count, std::numeric_limits<uint32_t>::max()));
+      stage.ops.push_back(Op{
+          .kind = OpKind::kKeyPack,
+          .regime = regime,
+          .domain_in = cur_dom,
+          .domain_out = cur_dom,
+          .scalar_id = 0,
+          .aux = key_aux,
+      });
+      stage.ops.push_back(Op{
+          .kind = OpKind::kHash,
+          .regime = regime,
+          .domain_in = cur_dom,
+          .domain_out = cur_dom,
+          .scalar_id = 0,
+          .aux = key_aux,
+      });
+    }
+    stage.ops.push_back(Op{
+        .kind = OpKind::kHtUpsertHit,
+        .regime = regime,
+        .domain_in = cur_dom,
+        .domain_out = cur_dom,
+        .scalar_id = 0,
+        .aux = 0,
+    });
+  }
+  for (size_t a = 0; a < agg_expr_indices.size(); ++a) {
+    stage.ops.push_back(Op{
+        .kind = OpKind::kAggUpdate,
+        .regime = regime,
+        .domain_in = cur_dom,
+        .domain_out = cur_dom,
+        .scalar_id = static_cast<uint32_t>(a),
+        .aux = agg_expr_indices[a],
+    });
+  }
+  stage.ops.push_back(barrier);
+  return stage;
+}
+
 bool StageProgram::Valid() const noexcept {
   if (domains.empty() || domains.size() > UINT32_MAX || ops.empty() ||
       input_cols.size() > UINT32_MAX)
@@ -376,14 +432,29 @@ bool StageProgram::ValidFor(const LambScalar* filter,
   const uint32_t frame_base = filter != nullptr ? 1U : 0U;
   bool saw_filter = false;
   bool saw_upsert = false;
+  bool saw_agg_finalize = false;
+  bool saw_call_row = false;
   bool any_post_loop = false;
   size_t proj_idx = 0;
   size_t agg_ops = 0;
   for (const Op& op : ops) {
     if (op.regime != ErrorRegime::kStrict) return false;
+    if (!IsLoopFusable(op.kind)) return false;
     switch (op.kind) {
       case OpKind::kScanCol:
       case OpKind::kCallTile:
+      case OpKind::kConst:
+      case OpKind::kGather:
+      case OpKind::kMaskOp:
+      case OpKind::kCompact:
+      case OpKind::kRfApply:
+        break;
+      case OpKind::kDecode:
+        if (!input_cols.empty() && op.scalar_id >= input_cols.size())
+          return false;
+        break;
+      case OpKind::kCallRow:
+        saw_call_row = true;
         break;
       case OpKind::kFilter:
         if (filter == nullptr || op.aux != filter->code.size() - 1U)
@@ -397,6 +468,17 @@ bool StageProgram::ValidFor(const LambScalar* filter,
           return false;
         ++proj_idx;
         break;
+      case OpKind::kKeyPack:
+      case OpKind::kHash:
+        if (saw_upsert || agg_ops != 0) return false;
+        break;
+      case OpKind::kKeyNorm:
+      case OpKind::kTopnFence:
+        if (grouped || agg_ops != 0) return false;
+        break;
+      case OpKind::kHtProbe:
+        if (grouped) return false;
+        break;
       case OpKind::kErrorBarrier:
         if (op.aux == static_cast<uint32_t>(BarrierMode::kPostLoop)) {
           any_post_loop = true;
@@ -408,33 +490,27 @@ bool StageProgram::ValidFor(const LambScalar* filter,
         saw_upsert = true;
         break;
       case OpKind::kAggUpdate:
-        if (agg_count == 0 || (grouped && !saw_upsert) ||
+        if (agg_count == 0 || saw_agg_finalize || (grouped && !saw_upsert) ||
             op.scalar_id != agg_ops)
           return false;
         ++agg_ops;
         break;
+      case OpKind::kAggFinalize:
+        if (agg_count == 0 || agg_ops != agg_count || saw_agg_finalize)
+          return false;
+        saw_agg_finalize = true;
+        break;
+      case OpKind::kOutStore:
+        if (!output_slots.empty() && op.scalar_id >= output_slots.size())
+          return false;
+        break;
       case OpKind::kGuardAssume:
-      case OpKind::kDecode:
-      case OpKind::kGather:
-      case OpKind::kMaskOp:
       case OpKind::kDomainWeight:
       case OpKind::kDomainExpand:
-      case OpKind::kCompact:
-      case OpKind::kConst:
-      case OpKind::kKeyPack:
-      case OpKind::kKeyNorm:
-      case OpKind::kHash:
-      case OpKind::kRfApply:
       case OpKind::kRfInsert:
-      case OpKind::kHtProbe:
       case OpKind::kHtInsertBuild:
-      case OpKind::kAggFinalize:
-      case OpKind::kTopnFence:
       case OpKind::kTopnOffer:
       case OpKind::kSwcScatter:
-      case OpKind::kOutStore:
-      case OpKind::kCallRow:
-        // Non-scalar pipeline ops require full fused-stage binding (2-J/3-J).
         return false;
     }
   }
@@ -443,6 +519,7 @@ bool StageProgram::ValidFor(const LambScalar* filter,
     return false;
 
   if (any_post_loop || CanSinkErrors()) {
+    if (saw_call_row) return false;
     if (filter != nullptr && !filter->CanSinkErrors()) return false;
     for (const LambScalar* proj : projections)
       if (!proj->CanSinkErrors()) return false;
@@ -465,6 +542,12 @@ std::string StageProgram::Explain() const {
   size_t filters = 0;
   size_t projects = 0;
   size_t call_tiles = 0;
+  size_t call_rows = 0;
+  size_t compacts = 0;
+  size_t keys = 0;
+  size_t hashes = 0;
+  size_t upserts = 0;
+  size_t aggs = 0;
   size_t roots = 0;
   size_t other_ops = 0;
   ErrorRegime regime = ErrorRegime::kStrict;
@@ -483,6 +566,24 @@ std::string StageProgram::Explain() const {
       case OpKind::kCallTile:
         ++call_tiles;
         break;
+      case OpKind::kCallRow:
+        ++call_rows;
+        break;
+      case OpKind::kCompact:
+        ++compacts;
+        break;
+      case OpKind::kKeyPack:
+        keys += op.aux > 0 ? op.aux : 1U;
+        break;
+      case OpKind::kHash:
+        ++hashes;
+        break;
+      case OpKind::kHtUpsertHit:
+        ++upserts;
+        break;
+      case OpKind::kAggUpdate:
+        ++aggs;
+        break;
       case OpKind::kErrorBarrier:
         regime = op.regime;
         break;
@@ -491,23 +592,17 @@ std::string StageProgram::Explain() const {
       case OpKind::kMaskOp:
       case OpKind::kDomainWeight:
       case OpKind::kDomainExpand:
-      case OpKind::kCompact:
       case OpKind::kConst:
-      case OpKind::kKeyPack:
       case OpKind::kKeyNorm:
-      case OpKind::kHash:
       case OpKind::kRfApply:
       case OpKind::kRfInsert:
       case OpKind::kHtProbe:
-      case OpKind::kHtUpsertHit:
       case OpKind::kHtInsertBuild:
-      case OpKind::kAggUpdate:
       case OpKind::kAggFinalize:
       case OpKind::kTopnFence:
       case OpKind::kTopnOffer:
       case OpKind::kSwcScatter:
       case OpKind::kOutStore:
-      case OpKind::kCallRow:
       case OpKind::kGuardAssume:
         ++other_ops;
         break;
@@ -525,9 +620,33 @@ std::string StageProgram::Explain() const {
     out += ",project=";
     out += std::to_string(roots);
   }
+  if (compacts > 0) {
+    out += ",compact=";
+    out += std::to_string(compacts);
+  }
+  if (keys > 0) {
+    out += ",key=";
+    out += std::to_string(keys);
+  }
+  if (hashes > 0) {
+    out += ",hash=";
+    out += std::to_string(hashes);
+  }
+  if (upserts > 0) {
+    out += ",upsert=";
+    out += std::to_string(upserts);
+  }
+  if (aggs > 0) {
+    out += ",agg=";
+    out += std::to_string(aggs);
+  }
   if (call_tiles > 0) {
     out += ",call_tile=";
     out += std::to_string(call_tiles);
+  }
+  if (call_rows > 0) {
+    out += ",call_row=";
+    out += std::to_string(call_rows);
   }
   if (other_ops > 0) {
     out += ",other=";

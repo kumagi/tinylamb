@@ -3506,6 +3506,138 @@ class CodegenBuilder {
       span<const JitInt64Kernels::Impl::DerivedShapeSpec> shape_specs = {});
 
  private:
+  // Unified lane-width-parameterized loop region emitter (Lamb-IR Stage 2
+  // `EmitLoopRegion<W>`, W ∈ {1, 2, 4, 8}). Shared across scalar, SIMD,
+  // packed-selection, reduce, and grouped-aggregate stages so every loop
+  // inherits identical NUW-step, Word64 block strip-mining, and cache-aware
+  // tile clamping semantics.
+  template <unsigned W, typename BodyFn>
+  vector<Val*> EmitLoopRegion(LFn* fn, Val* begin, Val* end,
+                              llvm::ArrayRef<Val*> inits, string_view tag,
+                              BodyFn&& body, bool nuw_step = true,
+                              bool disable_vec_unroll = false) {
+    static_assert(W == 1U || W == 2U || W == 4U || W == 8U);
+    return u.ForLoop(fn, begin, end, u.I64(W), inits, nullptr, string(tag),
+                     std::forward<BodyFn>(body), nuw_step, disable_vec_unroll);
+  }
+
+  template <typename BodyFn>
+  vector<Val*> DispatchLoopRegion(unsigned width, LFn* fn, Val* begin, Val* end,
+                                  llvm::ArrayRef<Val*> inits, string_view tag,
+                                  BodyFn&& body, bool nuw_step = true,
+                                  bool disable_vec_unroll = false) {
+    switch (width) {
+      case 8U:
+        return EmitLoopRegion<8U>(fn, begin, end, inits, tag,
+                                  std::forward<BodyFn>(body), nuw_step,
+                                  disable_vec_unroll);
+      case 4U:
+        return EmitLoopRegion<4U>(fn, begin, end, inits, tag,
+                                  std::forward<BodyFn>(body), nuw_step,
+                                  disable_vec_unroll);
+      case 2U:
+        return EmitLoopRegion<2U>(fn, begin, end, inits, tag,
+                                  std::forward<BodyFn>(body), nuw_step,
+                                  disable_vec_unroll);
+      default:
+        return EmitLoopRegion<1U>(fn, begin, end, inits, tag,
+                                  std::forward<BodyFn>(body), nuw_step,
+                                  disable_vec_unroll);
+    }
+  }
+
+  template <unsigned W, typename TileBodyFn>
+  vector<Val*> EmitTiledLoopRegion(LFn* fn, Val* begin, Val* end,
+                                   uint32_t tile_rows,
+                                   llvm::ArrayRef<Val*> inits, string_view tag,
+                                   TileBodyFn&& tile_body,
+                                   bool nuw_step = false,
+                                   bool disable_vec_unroll = false) {
+    static_assert(W == 1U || W == 2U || W == 4U || W == 8U);
+    CHECK_MSG(tile_rows > 0 && (tile_rows % W) == 0,
+              "tile_rows must be a positive multiple of W");
+    return u.ForLoop(
+        fn, begin, end, u.I64(tile_rows), inits, nullptr, string(tag),
+        [&](Val* tile_start, const auto& st) -> vector<Val*> {
+          Val* rem = u.Sub(end, tile_start);
+          Val* tile_len =
+              u.Sel(u.Ult(rem, u.I64(tile_rows)), rem, u.I64(tile_rows));
+          Val* tile_end = u.b.CreateAdd(tile_start, tile_len, "",
+                                        /*HasNUW=*/true, /*HasNSW=*/false);
+          return tile_body(tile_start, tile_end, tile_len, st);
+        },
+        nuw_step, disable_vec_unroll);
+  }
+
+  template <typename TileBodyFn>
+  vector<Val*> DispatchTiledLoopRegion(unsigned width, LFn* fn, Val* begin,
+                                       Val* end, uint32_t tile_rows,
+                                       llvm::ArrayRef<Val*> inits,
+                                       string_view tag, TileBodyFn&& tile_body,
+                                       bool nuw_step = false,
+                                       bool disable_vec_unroll = false) {
+    switch (width) {
+      case 8U:
+        return EmitTiledLoopRegion<8U>(fn, begin, end, tile_rows, inits, tag,
+                                       std::forward<TileBodyFn>(tile_body),
+                                       nuw_step, disable_vec_unroll);
+      case 4U:
+        return EmitTiledLoopRegion<4U>(fn, begin, end, tile_rows, inits, tag,
+                                       std::forward<TileBodyFn>(tile_body),
+                                       nuw_step, disable_vec_unroll);
+      case 2U:
+        return EmitTiledLoopRegion<2U>(fn, begin, end, tile_rows, inits, tag,
+                                       std::forward<TileBodyFn>(tile_body),
+                                       nuw_step, disable_vec_unroll);
+      default:
+        return EmitTiledLoopRegion<1U>(fn, begin, end, tile_rows, inits, tag,
+                                       std::forward<TileBodyFn>(tile_body),
+                                       nuw_step, disable_vec_unroll);
+    }
+  }
+
+  template <unsigned W, typename WordBodyFn>
+  vector<Val*> EmitWord64LoopRegion(LFn* fn, Val* begin, Val* full_end,
+                                    llvm::ArrayRef<Val*> inits, string_view tag,
+                                    WordBodyFn&& word_body,
+                                    bool nuw_step = true) {
+    static_assert(W == 1U || W == 2U || W == 4U || W == 8U);
+    static_assert(64U % W == 0U);
+    return u.ForLoop(
+        fn, begin, full_end, u.I64(64), inits, nullptr, string(tag),
+        [&](Val* blk, const auto& st) -> vector<Val*> {
+          Val* word_idx = u.LShr(blk, u.I64(6));
+          return word_body(blk, word_idx, st);
+        },
+        nuw_step);
+  }
+
+  template <typename WordBodyFn>
+  vector<Val*> DispatchWord64LoopRegion(unsigned width, LFn* fn, Val* begin,
+                                        Val* full_end,
+                                        llvm::ArrayRef<Val*> inits,
+                                        string_view tag, WordBodyFn&& word_body,
+                                        bool nuw_step = true) {
+    switch (width) {
+      case 8U:
+        return EmitWord64LoopRegion<8U>(fn, begin, full_end, inits, tag,
+                                        std::forward<WordBodyFn>(word_body),
+                                        nuw_step);
+      case 4U:
+        return EmitWord64LoopRegion<4U>(fn, begin, full_end, inits, tag,
+                                        std::forward<WordBodyFn>(word_body),
+                                        nuw_step);
+      case 2U:
+        return EmitWord64LoopRegion<2U>(fn, begin, full_end, inits, tag,
+                                        std::forward<WordBodyFn>(word_body),
+                                        nuw_step);
+      default:
+        return EmitWord64LoopRegion<1U>(fn, begin, full_end, inits, tag,
+                                        std::forward<WordBodyFn>(word_body),
+                                        nuw_step);
+    }
+  }
+
   struct AliasTag {
     llvm::MDNode* scope;
     llvm::MDNode* noalias;
@@ -5231,27 +5363,26 @@ OptK JitInt64Kernels::Impl::Compile(
       return std::nullopt;
     }
   } else {
-    owned_stage = StageProgram::Build(filter, programs);
     if (is_reduce) {
-      const uint32_t cur_dom =
-          static_cast<uint32_t>(owned_stage.domains.size() - 1U);
-      const auto barrier = owned_stage.ops.back();
-      owned_stage.ops.pop_back();
-      for (size_t a = 0; a < reduce_aggs.size(); ++a) {
-        owned_stage.ops.push_back(StageProgram::Op{
-            .kind = StageProgram::OpKind::kAggUpdate,
-            .regime = ErrorRegime::kStrict,
-            .domain_in = cur_dom,
-            .domain_out = cur_dom,
-            .scalar_id = static_cast<uint32_t>(a),
-            .aux = reduce_aggs[a].expr_index,
-        });
+      vector<uint32_t> agg_expr_indices;
+      agg_expr_indices.reserve(reduce_aggs.size());
+      for (const auto& a : reduce_aggs) {
+        agg_expr_indices.push_back(a.expr_index);
       }
-      owned_stage.ops.push_back(barrier);
+      owned_stage =
+          StageProgram::BuildReduce(filter, programs, agg_expr_indices,
+                                    /*grouped=*/false);
+    } else {
+      owned_stage = StageProgram::Build(filter, programs);
     }
     if (!owned_stage.ValidFor(filter, programs, reduce_aggs.size()))
       return std::nullopt;
     stage_ir = &owned_stage;
+  }
+  if (!std::ranges::all_of(stage_ir->ops, [](const StageProgram::Op& op) {
+        return StageProgram::IsLoopFusable(op.kind);
+      })) {
+    return std::nullopt;
   }
   // U4d + E10 + E18: every pure, error-sinkable fixed-width/StringSlice stage,
   // packed Dec64 fixed-output stage, speculative ASCII LOWER/UPPER slice stage
@@ -12951,9 +13082,9 @@ void CodegenBuilder::EmitStage(
                                 const std::string& tag, bool bounds_checked,
                                 bool disable_vec_unroll) -> vector<Val*> {
       if (is_packed_edge || layouts.size() > 16) {
-        return u.ForLoop(fn, begin_val, end_val, u.I64(1), loop_inits, nullptr,
-                         tag, make_body(bounds_checked), /*nuw_step=*/true,
-                         disable_vec_unroll);
+        return EmitLoopRegion<1U>(fn, begin_val, end_val, loop_inits, tag,
+                                  make_body(bounds_checked), /*nuw_step=*/true,
+                                  disable_vec_unroll);
       }
       // Check all column null pointers once in the prologue so all-nonnull
       // scalar packed loops skip per-row `col.nulls == nullptr` checks even
@@ -12970,16 +13101,16 @@ void CodegenBuilder::EmitStage(
       CBr(u, all_pk_nn, nn_bb, null_bb, u.LikelyWeights());
       SetIP(u, nn_bb);
       auto nn_end =
-          u.ForLoop(fn, begin_val, end_val, u.I64(1), loop_inits, nullptr,
-                    tag + ".nn", make_body(bounds_checked, nullptr, {}, true),
-                    /*nuw_step=*/true, disable_vec_unroll);
+          EmitLoopRegion<1U>(fn, begin_val, end_val, loop_inits, tag + ".nn",
+                             make_body(bounds_checked, nullptr, {}, true),
+                             /*nuw_step=*/true, disable_vec_unroll);
       BB* nn_exit = u.b.GetInsertBlock();
       Br(u, done_bb);
       SetIP(u, null_bb);
-      auto null_end = u.ForLoop(fn, begin_val, end_val, u.I64(1), loop_inits,
-                                nullptr, tag + ".null",
-                                make_body(bounds_checked, nullptr, {}, false),
-                                /*nuw_step=*/true, disable_vec_unroll);
+      auto null_end =
+          EmitLoopRegion<1U>(fn, begin_val, end_val, loop_inits, tag + ".null",
+                             make_body(bounds_checked, nullptr, {}, false),
+                             /*nuw_step=*/true, disable_vec_unroll);
       BB* null_exit = u.b.GetInsertBlock();
       Br(u, done_bb);
       SetIP(u, done_bb);
@@ -13065,10 +13196,9 @@ void CodegenBuilder::EmitStage(
         return words;
       };
       Val* full_end = u.And(count_arg, u.I64(~uint64_t{63}));
-      auto full_res = u.ForLoop(
-          fn, u.I64(0), full_end, u.I64(64), inits, nullptr, loop_tag + ".w64",
-          [&](Val* blk, const auto& ost) -> vector<Val*> {
-            Val* wi = u.LShr(blk, u.I64(6));
+      auto full_res = EmitWord64LoopRegion<1U>(
+          fn, u.I64(0), full_end, inits, loop_tag + ".w64",
+          [&](Val* blk, Val* wi, const auto& ost) -> vector<Val*> {
             const auto bm_words = load_blk_bm_words(wi);
             Val* blk_end = u.b.CreateAdd(blk, u.I64(64), "", /*HasNUW=*/true,
                                          /*HasNSW=*/false);
@@ -13077,8 +13207,8 @@ void CodegenBuilder::EmitStage(
             if (sink_errors) inner_inits.push_back(ost[0]);
             for (size_t k = 0; k < output_count; ++k)
               inner_inits.push_back(u.I64(0));
-            auto inner_end = u.ForLoop(
-                fn, blk, blk_end, u.I64(1), inner_inits, nullptr, loop_tag,
+            auto inner_end = EmitLoopRegion<1U>(
+                fn, blk, blk_end, inner_inits, loop_tag,
                 make_body(/*bounds_checked=*/true, blk, bm_words),
                 /*nuw_step=*/true);
             for (size_t k = 0; k < output_count; ++k)
@@ -13098,11 +13228,10 @@ void CodegenBuilder::EmitStage(
       tail_inits.reserve(nw_base + output_count);
       if (sink_errors) tail_inits.push_back(full_res[0]);
       for (size_t k = 0; k < output_count; ++k) tail_inits.push_back(u.I64(0));
-      auto tail_end =
-          u.ForLoop(fn, full_end, count_arg, u.I64(1), tail_inits, nullptr,
-                    loop_tag + ".t",
-                    make_body(/*bounds_checked=*/true, full_end, tail_bm_words),
-                    /*nuw_step=*/true, /*disable_vec_unroll=*/true);
+      auto tail_end = EmitLoopRegion<1U>(
+          fn, full_end, count_arg, tail_inits, loop_tag + ".t",
+          make_body(/*bounds_checked=*/true, full_end, tail_bm_words),
+          /*nuw_step=*/true, /*disable_vec_unroll=*/true);
       for (size_t k = 0; k < output_count; ++k)
         store_null_word(tail_end[nw_base + k], bindings[k], tail_wi);
       BB* tail_exit = u.b.GetInsertBlock();
@@ -13122,10 +13251,9 @@ void CodegenBuilder::EmitStage(
                       loop_begin, count_arg, inits, loop_tag,
                       /*bounds_checked=*/true,
                       /*disable_vec_unroll=*/!is_dense || start_arg != nullptr)
-                : u.ForLoop(
-                      fn, loop_begin, count_arg, u.I64(1), inits, nullptr,
-                      loop_tag, make_body(/*bounds_checked=*/true),
-                      /*nuw_step=*/true,
+                : EmitLoopRegion<1U>(
+                      fn, loop_begin, count_arg, inits, loop_tag,
+                      make_body(/*bounds_checked=*/true), /*nuw_step=*/true,
                       /*disable_vec_unroll=*/!is_dense || start_arg != nullptr);
     }
     Val* out_count = filter ? end[0] : count_arg;
@@ -16658,8 +16786,8 @@ void CodegenBuilder::EmitStage(
       Val* cur_out = nullptr;
       Val* any_err = BFalse(u);
       if (all_unchecked_pk) {
-        auto res = u.ForLoop(
-            fn, u.I64(0), vec_end, u.I64(W), {u.I64(0)}, nullptr, "packed.simd",
+        auto res = DispatchLoopRegion(
+            W, fn, u.I64(0), vec_end, {u.I64(0)}, "packed.simd",
             [&](Val* lane, const auto& st) -> vector<Val*> {
               auto [nc, _e, _r] =
                   decode_and_step(lane, st[0], vi1(false), vi1(false));
@@ -16668,9 +16796,9 @@ void CodegenBuilder::EmitStage(
             /*nuw_step=*/true);
         cur_out = res[0];
       } else {
-        auto res = u.ForLoop(
-            fn, u.I64(0), vec_end, u.I64(W), {u.I64(0), vi1(false), vi1(false)},
-            nullptr, "packed.simd",
+        auto res = DispatchLoopRegion(
+            W, fn, u.I64(0), vec_end, {u.I64(0), vi1(false), vi1(false)},
+            "packed.simd",
             [&](Val* lane, const auto& st) -> vector<Val*> {
               auto [nc, ne, nr] = decode_and_step(lane, st[0], st[1], st[2]);
               return {nc, ne, nr};
@@ -17120,8 +17248,8 @@ void CodegenBuilder::EmitStage(
           // count_arg) in one loop via full <W x i32> load on interior chunks
           // and masked <W x i32> load on the final < W remainder (zero scalar
           // fallback to tinylamb_reduce_stage_gen).
-          return u.ForLoop(
-              fn, start_arg, count_arg, u.I64(W), zero_state, nullptr, tag,
+          return DispatchLoopRegion(
+              W, fn, start_arg, count_arg, zero_state, tag,
               [&](Val* idx, const auto& st) -> vector<Val*> {
                 Val* rem = u.Sub(count_arg, idx);
                 Val* is_full = u.b.CreateICmpUGE(rem, u.I64(W));
@@ -17206,8 +17334,8 @@ void CodegenBuilder::EmitStage(
               /*nuw_step=*/true);
         }
         if (!filter) {
-          return u.ForLoop(
-              fn, start_arg, count_arg, u.I64(W), zero_state, nullptr, tag,
+          return DispatchLoopRegion(
+              W, fn, start_arg, count_arg, zero_state, tag,
               [&](Val* lb, const auto& st) -> vector<Val*> {
                 return step_vec_aggs(lb, u.And(lb, u.I64(63)), vi1(true),
                                      /*all_pass=*/true, reduce_all_nn,
@@ -17217,13 +17345,13 @@ void CodegenBuilder::EmitStage(
         }
         const uint64_t w_mask =
             (W == 64U) ? ~uint64_t{0} : ((uint64_t{1} << W) - 1U);
-        return u.ForLoop(
-            fn, start_arg, count_arg, u.I64(64), zero_state, nullptr,
+        return DispatchWord64LoopRegion(
+            W, fn, start_arg, count_arg, zero_state,
             reduce_all_nn ? "simd.w64.nn" : "simd.w64",
-            [&](Val* blk, const auto& st) -> vector<Val*> {
-              auto fv = u.ForLoop(
-                  fn, u.I64(0), u.I64(64), u.I64(W), {u.I64(0), BFalse(u)},
-                  nullptr, reduce_all_nn ? "simd.flt.nn" : "simd.flt",
+            [&](Val* blk, Val*, const auto& st) -> vector<Val*> {
+              auto fv = DispatchLoopRegion(
+                  W, fn, u.I64(0), u.I64(64), {u.I64(0), BFalse(u)},
+                  reduce_all_nn ? "simd.flt.nn" : "simd.flt",
                   [&](Val* off, const auto& fs) -> vector<Val*> {
                     Val* verr = vi1(false);
                     Val* vrep = vi1(false);
@@ -17661,8 +17789,8 @@ void CodegenBuilder::EmitStage(
             [&](unsigned vec_align,
                 const char* tag) -> std::tuple<Val*, Val*, Val*> {
           if (all_frames_unchecked) {
-            auto res = u.ForLoop(
-                fn, u.I64(0), full_end, u.I64(W), {u.I64(0)}, nullptr, tag,
+            auto res = DispatchLoopRegion(
+                W, fn, u.I64(0), full_end, {u.I64(0)}, tag,
                 [&](Val* lane_base, const auto& st) -> vector<Val*> {
                   auto [nc, _e, _r] =
                       step_flt(lane_base, u.I64(0), empty_bm_words, st[0],
@@ -17672,9 +17800,9 @@ void CodegenBuilder::EmitStage(
                 /*nuw_step=*/true);
             return {res[0], BFalse(u), BFalse(u)};
           }
-          auto res = u.ForLoop(
-              fn, u.I64(0), full_end, u.I64(W),
-              {u.I64(0), vi1(false), vi1(false)}, nullptr, tag,
+          auto res = DispatchLoopRegion(
+              W, fn, u.I64(0), full_end, {u.I64(0), vi1(false), vi1(false)},
+              tag,
               [&](Val* lane_base, const auto& st) -> vector<Val*> {
                 auto [nc, ne, nr] =
                     step_flt(lane_base, u.I64(0), empty_bm_words, st[0], st[1],
@@ -17713,18 +17841,17 @@ void CodegenBuilder::EmitStage(
               emit_flt_hot_loop(alignof(int64_t), "simd.flt.hot");
         }
       } else {
-        auto res = u.ForLoop(
-            fn, u.I64(0), full_end, u.I64(64),
-            {u.I64(0), vi1(false), vi1(false)}, nullptr, "simd.w64",
-            [&](Val* blk, const auto& st) -> vector<Val*> {
-              Val* word_idx = u.LShr(blk, u.I64(6));
+        auto res = DispatchWord64LoopRegion(
+            W, fn, u.I64(0), full_end, {u.I64(0), vi1(false), vi1(false)},
+            "simd.w64",
+            [&](Val* blk, Val* word_idx, const auto& st) -> vector<Val*> {
               std::unordered_map<Val*, Val*> bmw;
               for (Val* bm : unique_bitmaps) {
                 bmw.emplace(bm, load_bm_word(bm, word_idx));
               }
-              return u.ForLoop(
-                  fn, u.I64(0), u.I64(64), u.I64(W), {st[0], st[1], st[2]},
-                  nullptr, "simd.flt.warm",
+              return DispatchLoopRegion(
+                  W, fn, u.I64(0), u.I64(64), {st[0], st[1], st[2]},
+                  "simd.flt.warm",
                   [&](Val* off, const auto& fs) -> vector<Val*> {
                     Val* lb = u.b.CreateAdd(blk, off, "", true, false);
                     auto [nc, ne, nr] =
@@ -17763,8 +17890,8 @@ void CodegenBuilder::EmitStage(
         for (const auto& grp : mr_groups) {
           if (elide_simd_nulls) {
             if (grp.unchecked && !any_dec_deopt) {
-              (void)u.ForLoop(
-                  fn, u.I64(0), full_end, u.I64(W), {}, nullptr, "simd.hot",
+              (void)DispatchLoopRegion(
+                  W, fn, u.I64(0), full_end, {}, "simd.hot",
                   [&](Val* lane_base, const auto&) -> vector<Val*> {
                     Val* ve = vi1(false);
                     Val* vr = vi1(false);
@@ -17782,9 +17909,9 @@ void CodegenBuilder::EmitStage(
                   },
                   /*nuw_step=*/true);
             } else {
-              auto res = u.ForLoop(
-                  fn, u.I64(0), full_end, u.I64(W), {vi1(false), vi1(false)},
-                  nullptr, "simd.hot",
+              auto res = DispatchLoopRegion(
+                  W, fn, u.I64(0), full_end, {vi1(false), vi1(false)},
+                  "simd.hot",
                   [&](Val* lane_base, const auto& st) -> vector<Val*> {
                     Val* verr = st[0];
                     Val* vrep = st[1];
@@ -17816,11 +17943,9 @@ void CodegenBuilder::EmitStage(
               }
             }
             const size_t grp_nw_cnt = grp.roots.size();
-            auto res = u.ForLoop(
-                fn, u.I64(0), full_end, u.I64(64), {vi1(false), vi1(false)},
-                nullptr, "simd.w64",
-                [&](Val* blk, const auto& st) -> vector<Val*> {
-                  Val* word_idx = u.LShr(blk, u.I64(6));
+            auto res = DispatchWord64LoopRegion(
+                W, fn, u.I64(0), full_end, {vi1(false), vi1(false)}, "simd.w64",
+                [&](Val* blk, Val* word_idx, const auto& st) -> vector<Val*> {
                   std::unordered_map<Val*, Val*> bmw;
                   for (Val* bm : grp_bms) {
                     bmw.emplace(bm, load_bm_word(bm, word_idx));
@@ -17831,8 +17956,8 @@ void CodegenBuilder::EmitStage(
                   pv_inits.push_back(st[1]);
                   for (size_t k = 0; k < grp_nw_cnt; ++k)
                     pv_inits.push_back(u.I64(0));
-                  auto pv = u.ForLoop(
-                      fn, u.I64(0), u.I64(64), u.I64(W), pv_inits, nullptr,
+                  auto pv = DispatchLoopRegion(
+                      W, fn, u.I64(0), u.I64(64), pv_inits,
                       simd_all_nn ? "simd.hot" : "simd.warm",
                       [&](Val* off, const auto& ps) -> vector<Val*> {
                         Val* verr = ps[0];
@@ -17876,8 +18001,8 @@ void CodegenBuilder::EmitStage(
         auto emit_proj_hot_loop =
             [&](unsigned vec_align, const char* tag) -> std::pair<Val*, Val*> {
           if (all_frames_unchecked) {
-            (void)u.ForLoop(
-                fn, u.I64(0), full_end, u.I64(W), {}, nullptr, tag,
+            (void)DispatchLoopRegion(
+                W, fn, u.I64(0), full_end, {}, tag,
                 [&](Val* lane_base, const auto&) -> vector<Val*> {
                   for (size_t i = 0; i < programs.size(); ++i) {
                     Val* ve = vi1(false);
@@ -17904,9 +18029,8 @@ void CodegenBuilder::EmitStage(
                 /*nuw_step=*/true);
             return {BFalse(u), BFalse(u)};
           }
-          auto res = u.ForLoop(
-              fn, u.I64(0), full_end, u.I64(W), {vi1(false), vi1(false)},
-              nullptr, tag,
+          auto res = DispatchLoopRegion(
+              W, fn, u.I64(0), full_end, {vi1(false), vi1(false)}, tag,
               [&](Val* lane_base, const auto& st) -> vector<Val*> {
                 Val* verr = st[0];
                 Val* vrep = st[1];
@@ -17959,11 +18083,9 @@ void CodegenBuilder::EmitStage(
               emit_proj_hot_loop(alignof(int64_t), "simd.hot");
         }
       } else {
-        auto res = u.ForLoop(
-            fn, u.I64(0), full_end, u.I64(64), {vi1(false), vi1(false)},
-            nullptr, "simd.w64",
-            [&](Val* blk, const auto& st) -> vector<Val*> {
-              Val* word_idx = u.LShr(blk, u.I64(6));
+        auto res = DispatchWord64LoopRegion(
+            W, fn, u.I64(0), full_end, {vi1(false), vi1(false)}, "simd.w64",
+            [&](Val* blk, Val* word_idx, const auto& st) -> vector<Val*> {
               std::unordered_map<Val*, Val*> bmw;
               for (Val* bm : unique_bitmaps) {
                 bmw.emplace(bm, load_bm_word(bm, word_idx));
@@ -17974,8 +18096,8 @@ void CodegenBuilder::EmitStage(
               pv_inits.push_back(st[1]);
               for (size_t k = 0; k < output_count; ++k)
                 pv_inits.push_back(u.I64(0));
-              auto pv = u.ForLoop(
-                  fn, u.I64(0), u.I64(64), u.I64(W), pv_inits, nullptr,
+              auto pv = DispatchLoopRegion(
+                  W, fn, u.I64(0), u.I64(64), pv_inits,
                   simd_all_nn ? "simd.hot" : "simd.warm",
                   [&](Val* off, const auto& ps) -> vector<Val*> {
                     Val* verr = ps[0];
@@ -18033,18 +18155,17 @@ void CodegenBuilder::EmitStage(
       inits.push_back(vi1(false));
       inits.push_back(vi1(false));
       for (size_t k = 0; k < simd_nw_cnt; ++k) inits.push_back(u.I64(0));
-      auto end = u.ForLoop(
-          fn, u.I64(0), full_end, u.I64(64), inits, nullptr, "simd.w64",
-          [&](Val* blk, const auto& st) -> vector<Val*> {
+      auto end = DispatchWord64LoopRegion(
+          W, fn, u.I64(0), full_end, inits, "simd.w64",
+          [&](Val* blk, Val* word_idx, const auto& st) -> vector<Val*> {
             Val* cursor = st[0];
-            Val* word_idx = u.LShr(blk, u.I64(6));
             std::unordered_map<Val*, Val*> bmw;
             for (Val* bm : unique_bitmaps) {
               bmw.emplace(bm, load_bm_word(bm, word_idx));
             }
-            auto f_vec = u.ForLoop(
-                fn, u.I64(0), u.I64(64), u.I64(W), {u.I64(0), st[1], st[2]},
-                nullptr, "simd.flt",
+            auto f_vec = DispatchLoopRegion(
+                W, fn, u.I64(0), u.I64(64), {u.I64(0), st[1], st[2]},
+                "simd.flt",
                 [&](Val* off, const auto& fs) -> vector<Val*> {
                   Val* verr = fs[1];
                   Val* vrep = fs[2];
@@ -18093,9 +18214,8 @@ void CodegenBuilder::EmitStage(
             pv_inits.push_back(f_vrep);
             for (size_t k = 0; k < simd_nw_cnt; ++k)
               pv_inits.push_back(u.I64(0));
-            auto pv = u.ForLoop(
-                fn, u.I64(0), u.I64(64), u.I64(W), pv_inits, nullptr,
-                "simd.prj",
+            auto pv = DispatchLoopRegion(
+                W, fn, u.I64(0), u.I64(64), pv_inits, "simd.prj",
                 [&](Val* off, const auto& ps) -> vector<Val*> {
                   Val* verr = ps[0];
                   Val* vrep = ps[1];
@@ -18185,8 +18305,8 @@ void CodegenBuilder::EmitStage(
             mid_inits.push_back(f_verr);
             mid_inits.push_back(f_vrep);
             for (Val* w : pending) mid_inits.push_back(w);
-            auto mv = u.ForLoop(
-                fn, u.I64(0), u.I64(64), u.I64(W), mid_inits, nullptr, "s7.vec",
+            auto mv = DispatchLoopRegion(
+                W, fn, u.I64(0), u.I64(64), mid_inits, "s7.vec",
                 [&](Val* off, const auto& ms) -> vector<Val*> {
                   Val* mcur = ms[0];
                   Val* verr = ms[1];
@@ -18483,8 +18603,8 @@ void CodegenBuilder::EmitStage(
       Val* v = sh == 0 ? st[wi] : u.LShr(st[wi], u.I64(sh));
       return u.And(v, u.I64(0xFFFFU));
     };
-    auto row_res = u.ForLoop(
-        fn, start_arg, count_arg, u.I64(1), zst, nullptr, "rs.row",
+    auto row_res = EmitLoopRegion<1U>(
+        fn, start_arg, count_arg, zst, "rs.row",
         [&](Val* idx, const auto& st) -> vector<Val*> {
           Val* sel_p = load_rdesc(u.ptr, offsetof(ReduceDesc, selection));
           Val* lane = u.IfElse(
@@ -19658,21 +19778,17 @@ bool CodegenBuilder::EmitGroupedAggStage(span<const JitGroupAggSpec> specs,
           llvm::ModRefInfo::ModRef);
       BB* k5b_oom = u.BB(fn, "ga.k5b.oom");
       Val* full_vec_count = u.And(count, u.I64(~uint64_t{W - 1U}));
-      auto tot_res = u.ForLoop(
-          fn, u.I64(0), full_vec_count, u.I64(ExactF64Sum::kWindowMaxRows),
-          {init_cnt[0]}, nullptr, "ga.k5b.tile",
-          [&](Val* tile_start, const auto& ts) -> vector<Val*> {
-            Val* rem_t = u.Sub(full_vec_count, tile_start);
-            Val* tile_len =
-                u.Sel(u.Ult(rem_t, u.I64(ExactF64Sum::kWindowMaxRows)), rem_t,
-                      u.I64(ExactF64Sum::kWindowMaxRows));
-            Val* tile_end =
-                u.b.CreateAdd(tile_start, tile_len, "", true, false);
-            auto pv = u.ForLoop(
-                fn, tile_start, tile_end, u.I64(W),
+      auto tot_res = DispatchTiledLoopRegion(
+          W, fn, u.I64(0), full_vec_count,
+          static_cast<uint32_t>(ExactF64Sum::kWindowMaxRows), {init_cnt[0]},
+          "ga.k5b.tile",
+          [&](Val* tile_start, Val* tile_end, Val*,
+              const auto& ts) -> vector<Val*> {
+            auto pv = DispatchLoopRegion(
+                W, fn, tile_start, tile_end,
                 {u.I64(0), z_k5b.l0, z_k5b.l1, z_k5b.l2, z_k5b.seen, z_k5b.nnz,
                  z_k5b.oow},
-                nullptr, "ga.k5b.vec",
+                "ga.k5b.vec",
                 [&](Val* idx, const auto& ps) -> vector<Val*> {
                   Val* row = u.Add(idx, offset);
                   Val* p = u.b.CreateInBoundsGEP(u.i64, col_vals[0], row);
@@ -20007,8 +20123,8 @@ bool CodegenBuilder::EmitGroupedAggStage(span<const JitGroupAggSpec> specs,
     };
     vector<Val*> cur = tile_inits;
     if (interleave) {
-      cur = u.ForLoop(
-          fn, tile_start, pair_end, u.I64(2), cur, nullptr, "single.k2",
+      cur = EmitLoopRegion<2U>(
+          fn, tile_start, pair_end, cur, "single.k2",
           [&](Val* j, const auto& phis) {
             vector<Val*> st(phis.begin(), phis.end());
             step_lane(j, false, st);
@@ -20039,8 +20155,8 @@ bool CodegenBuilder::EmitGroupedAggStage(span<const JitGroupAggSpec> specs,
         cur[i] = u.Phi2(cur[i]->getType(), cur[i], k1_h, tail_st[i], k1_b_end);
       }
     } else {
-      cur = u.ForLoop(
-          fn, pair_end, tile_end, u.I64(1), cur, nullptr, "single.k1",
+      cur = EmitLoopRegion<1U>(
+          fn, pair_end, tile_end, cur, "single.k1",
           [&](Val* j, const auto& phis) {
             vector<Val*> st(phis.begin(), phis.end());
             step_lane(j, false, st);
@@ -20078,9 +20194,8 @@ bool CodegenBuilder::EmitGroupedAggStage(span<const JitGroupAggSpec> specs,
         BB* fast_bb = u.b.GetInsertBlock();
         CBr(u, cur[ti.ovf], ovf_bb, join_bb, u.UnlikelyWeights());
         SetIP(u, ovf_bb);
-        auto rep = u.ForLoop(
-            fn, tile_start, tile_end, u.I64(1), {run_phis[ri.tot]}, nullptr,
-            "k5a.replay",
+        auto rep = EmitLoopRegion<1U>(
+            fn, tile_start, tile_end, {run_phis[ri.tot]}, "k5a.replay",
             [&](Val* j, const auto& phis) -> vector<Val*> {
               Val* row = row_for(j, spec.logical);
               Val* valid = spec.nullable ? u.Not(IsNull(col_nulls[a], row))
@@ -21525,34 +21640,14 @@ optional<JitInt64Kernels> JitInt64Kernels::CompileGroupedAggStage(
   auto impl = group_agg_cache.GetOrCompile(
       key,
       [&]() -> KernelImplPtr {
-        StageProgram stage = StageProgram::Build(nullptr, {});
-        if (stage.domains.empty() || stage.ops.empty()) return nullptr;
-        const uint32_t cur_dom =
-            static_cast<uint32_t>(stage.domains.size() - 1U);
-        auto barrier = stage.ops.back();
-        stage.ops.pop_back();
-        barrier.aux =
-            static_cast<uint32_t>(StageProgram::BarrierMode::kPerLane);
-        stage.ops.push_back(StageProgram::Op{
-            .kind = StageProgram::OpKind::kHtUpsertHit,
-            .regime = ErrorRegime::kStrict,
-            .domain_in = cur_dom,
-            .domain_out = cur_dom,
-            .scalar_id = 0,
-            .aux = 0,
-        });
-        for (size_t a = 0; a < specs.size(); ++a) {
-          stage.ops.push_back(StageProgram::Op{
-              .kind = StageProgram::OpKind::kAggUpdate,
-              .regime = ErrorRegime::kStrict,
-              .domain_in = cur_dom,
-              .domain_out = cur_dom,
-              .scalar_id = static_cast<uint32_t>(a),
-              .aux = StageAggBinding::kDirectInput,
-          });
-        }
-        stage.ops.push_back(barrier);
-        if (!stage.ValidFor(nullptr, {}, specs.size(), /*grouped=*/true)) {
+        vector<uint32_t> direct_exprs(specs.size(),
+                                      StageAggBinding::kDirectInput);
+        StageProgram stage = StageProgram::BuildReduce(
+            nullptr, {}, direct_exprs, /*grouped=*/true);
+        if (!stage.ValidFor(nullptr, {}, specs.size(), /*grouped=*/true) ||
+            !std::ranges::all_of(stage.ops, [](const StageProgram::Op& op) {
+              return StageProgram::IsLoopFusable(op.kind);
+            })) {
           return nullptr;
         }
         const AggStateLayout layout = AggStateLayout::Build(specs);
