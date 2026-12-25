@@ -7367,11 +7367,26 @@ TEST(HighProgramTest, ProjectionRebindsSelectionAndBuffersAfterGuardFailure) {
   EXPECT_EQ(out.RowAt(0)[0], Value(5));
   EXPECT_EQ(ctx.lamb_project_jit_batches.load(), jit ? 2U : 0U);
 
+  // C3 encoded-domain LambLoop now compiles kConst inputs directly.
   in.ColumnAt(0).SetConstant(Value(21), 2);
   ASSERT_SUCCESS(TestProcessChunk(op, &ctx, in, &out, &exhausted));
   ASSERT_EQ(out.Size(), 1U);
   EXPECT_EQ(out.RowAt(0)[0], Value(22));
-  EXPECT_EQ(ctx.lamb_project_jit_batches.load(), jit ? 2U : 0U);
+  EXPECT_EQ(ctx.lamb_project_jit_batches.load(), jit ? 3U : 0U);
+  EXPECT_EQ(ctx.lamb_encoded_jit_batches.load(), jit ? 1U : 0U);
+
+  // Oversized batch (> kDefaultVectorSize) trips the JIT vector-width guard
+  // and falls back cleanly without advancing lamb_project_jit_batches.
+  DataChunk big(schema);
+  for (size_t i = 0; i < kDefaultVectorSize + 1U; ++i) {
+    big.Append(Row({Value(static_cast<int64_t>(i))}));
+  }
+  ASSERT_SUCCESS(TestProcessChunk(op, &ctx, big, &out, &exhausted));
+  ASSERT_EQ(out.Size(), kDefaultVectorSize + 1U);
+  EXPECT_EQ(out.RowAt(0)[0], Value(1));
+  EXPECT_EQ(out.RowAt(kDefaultVectorSize)[0],
+            Value(static_cast<int64_t>(kDefaultVectorSize + 1U)));
+  EXPECT_EQ(ctx.lamb_project_jit_batches.load(), jit ? 3U : 0U);
 
   in = DataChunk(schema);
   in.Append(Row({Value()}));
@@ -7380,7 +7395,7 @@ TEST(HighProgramTest, ProjectionRebindsSelectionAndBuffersAfterGuardFailure) {
   ASSERT_EQ(out.Size(), 2U);
   EXPECT_TRUE(out.RowAt(0)[0].IsNull());
   EXPECT_EQ(out.RowAt(1)[0], Value(-6));
-  EXPECT_EQ(ctx.lamb_project_jit_batches.load(), jit ? 3U : 0U);
+  EXPECT_EQ(ctx.lamb_project_jit_batches.load(), jit ? 4U : 0U);
 }
 
 TEST(HighProgramTest, DirectProjectionFromLambChecksOverflowBeforeCommit) {
