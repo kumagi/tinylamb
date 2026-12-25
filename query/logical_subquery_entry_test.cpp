@@ -238,6 +238,68 @@ TEST_F(LogicalSubqueryEntryTest, InListElementsAfterFirstAreDemandEvaluated) {
   EXPECT_EQ(raising_rows, "1");
 }
 
+TEST_F(LogicalSubqueryEntryTest, HavingSubqueriesUnnestAfterAggregation) {
+  const std::string scalar_sql =
+      "SELECT k, COUNT(*) AS c FROM i GROUP BY k "
+      "HAVING COUNT(*) >= (SELECT COUNT(*) FROM o WHERE o.k = i.k) "
+      "ORDER BY k";
+  const std::string exists_sql =
+      "SELECT k, SUM(w) FROM i GROUP BY k "
+      "HAVING NOT EXISTS(SELECT 1 FROM o WHERE o.k = i.k AND o.v IS NULL) "
+      "ORDER BY k";
+  const std::string in_sql =
+      "SELECT k FROM i GROUP BY k HAVING MAX(w) > 150 "
+      "OR k IN (SELECT k FROM o WHERE v = 5) ORDER BY k";
+
+  const std::string scalar_rows = Rows(scalar_sql);
+  const std::string exists_rows = Rows(exists_sql);
+  const std::string in_rows = Rows(in_sql);
+
+  EXPECT_EQ(scalar_rows, "10|2;20|1;30|1");
+  EXPECT_TRUE(Unnested(scalar_sql)) << Explain(scalar_sql);
+  EXPECT_EQ(exists_rows, "10|201;30|50");
+  EXPECT_TRUE(Unnested(exists_sql)) << Explain(exists_sql);
+  EXPECT_EQ(in_rows, "10;20");
+  EXPECT_TRUE(Unnested(in_sql)) << Explain(in_sql);
+}
+
+TEST_F(LogicalSubqueryEntryTest, HavingFiltersBeforeSelectListSubqueries) {
+  // Group k=10 would make the select-list scalar subquery see two rows, but
+  // HAVING rejects it first.
+  const std::string sql =
+      "SELECT k, (SELECT w FROM i AS i2 WHERE i2.k = i.k) FROM i GROUP BY k "
+      "HAVING COUNT(*) < (SELECT COUNT(*) + 1 FROM o WHERE o.k = i.k) "
+      "ORDER BY k";
+
+  const std::string rows = Rows(sql);
+
+  EXPECT_EQ(rows, "20|200;30|50");
+  EXPECT_TRUE(Unnested(sql)) << Explain(sql);
+}
+
+TEST_F(LogicalSubqueryEntryTest, OrderBySubqueriesUnnestForPlainAndGrouped) {
+  const std::string plain_sql =
+      "SELECT id FROM o ORDER BY (SELECT COUNT(*) FROM i WHERE i.k = o.k) "
+      "DESC, id";
+  const std::string topn_sql =
+      "SELECT id, v FROM o ORDER BY (SELECT MAX(w) FROM i WHERE i.k = o.k) "
+      "NULLS FIRST LIMIT 2";
+  const std::string grouped_sql =
+      "SELECT k, COUNT(*) FROM i GROUP BY k "
+      "ORDER BY (SELECT MAX(v) FROM o WHERE o.k = i.k) NULLS LAST, k";
+
+  const std::string plain_rows = Rows(plain_sql);
+  const std::string topn_rows = Rows(topn_sql);
+  const std::string grouped_rows = Rows(grouped_sql);
+
+  EXPECT_EQ(plain_rows, "1;2;3;4");
+  EXPECT_TRUE(Unnested(plain_sql)) << Explain(plain_sql);
+  EXPECT_EQ(topn_rows, "4|1;3|7");
+  EXPECT_TRUE(Unnested(topn_sql)) << Explain(topn_sql);
+  EXPECT_EQ(grouped_rows, "10|2;30|1;20|1");
+  EXPECT_TRUE(Unnested(grouped_sql)) << Explain(grouped_sql);
+}
+
 }  // namespace
 
 }  // namespace tinylamb

@@ -1051,13 +1051,19 @@ bool PureExistsProjection(const normalize::LogicalNode& node) {
 // Stops at kAggregateExp because aggregate arguments bind to input FROM
 // columns rather than SELECT-list aliases. Outside aggregates, bare aliases
 // match legacy subst_having (query/sql_engine.cpp) precedence.
+// With `keep_queries`, subqueries are kept verbatim (their bare names bind in
+// their own scope or to outer FROM columns, never to SELECT-list aliases).
 Expression ExpandBareAliases(  // NOLINT(misc-no-recursion)
     const Expression& expr,
-    const std::unordered_map<std::string, Expression>& aliases, bool* ok) {
+    const std::unordered_map<std::string, Expression>& aliases, bool* ok,
+    bool keep_queries = false) {
   if (!*ok || !expr) {
     return expr;
   }
   if (expr->Type() == TypeTag::kQueryExp) {
+    if (keep_queries) {
+      return expr;
+    }
     *ok = false;
     return {};
   }
@@ -1068,7 +1074,7 @@ Expression ExpandBareAliases(  // NOLINT(misc-no-recursion)
     return RewriteWindowChildren(
         expr->AsWindowFunctionCallExpression(),
         [&](const Expression& sub) {
-          return ExpandBareAliases(sub, aliases, ok);
+          return ExpandBareAliases(sub, aliases, ok, keep_queries);
         },
         ok);
   }
@@ -1085,7 +1091,7 @@ Expression ExpandBareAliases(  // NOLINT(misc-no-recursion)
   std::vector<Expression> kids = ExpressionChildren(expr);
   bool changed = false;
   for (Expression& k : kids) {
-    Expression nk = ExpandBareAliases(k, aliases, ok);
+    Expression nk = ExpandBareAliases(k, aliases, ok, keep_queries);
     if (!*ok) {
       return {};
     }
@@ -2975,8 +2981,28 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
       std::ranges::any_of(expanded_select, [](const NamedExpression& ne) {
         return select_rewrite_detail::ContainsQueryExpression(ne.expression);
       });
-  const bool defer_select_subquery_post_agg = has_select_subquery && has_agg;
-  if (has_select_subquery) {
+  // ORDER BY terms carrying their own subquery (not an ordinal of a select
+  // item) are lowered like select-list subqueries: before projection when the
+  // statement is ungrouped, after aggregation otherwise. HAVING subqueries
+  // are lowered after aggregation, ahead of any select-list subquery, so rows
+  // HAVING rejects never evaluate (or raise from) select-list subqueries.
+  std::vector<Expression> order_exprs;
+  order_exprs.reserve(select.OrderBy().size());
+  bool has_order_subquery = false;
+  for (const SelectStatement::OrderByTerm& t : select.OrderBy()) {
+    order_exprs.push_back(t.expression);
+    if (t.expression && !t.ordinal_resolved &&
+        select_rewrite_detail::ContainsQueryExpression(t.expression)) {
+      has_order_subquery = true;
+    }
+  }
+  const bool has_having_subquery =
+      select.Having() != nullptr &&
+      select_rewrite_detail::ContainsQueryExpression(select.Having());
+  const bool any_post_from_subquery =
+      has_select_subquery || has_order_subquery || has_having_subquery;
+  const bool defer_select_subquery_post_agg = any_post_from_subquery && has_agg;
+  if (any_post_from_subquery) {
     if (!lopts.allow_subquery) {
       return Status::kNotImplemented;
     }
@@ -2993,6 +3019,20 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
           return Status::kNotImplemented;
         }
         ne.expression = std::move(rewritten_ne);
+      }
+      for (size_t oi = 0; oi < order_exprs.size(); ++oi) {
+        if (select.OrderBy()[oi].ordinal_resolved ||
+            !select_rewrite_detail::ContainsQueryExpression(order_exprs[oi])) {
+          continue;
+        }
+        ASSIGN_OR_RETURN(Expression, rewritten_ord,
+                         lower_expr_with_subqueries(
+                             lower_expr_with_subqueries, order_exprs[oi], {},
+                             /*in_short_circuit=*/false));
+        if (!ok || !rewritten_ord) {
+          return Status::kNotImplemented;
+        }
+        order_exprs[oi] = std::move(rewritten_ord);
       }
     }
   }
@@ -3205,12 +3245,13 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
 
   Expression having_expr;
   if (select.Having() != nullptr) {
-    Expression expanded =
-        ExpandBareAliases(select.Having(), orig_nonwin_aliases, &ok);
+    Expression expanded = ExpandBareAliases(
+        select.Having(), orig_nonwin_aliases, &ok, has_having_subquery);
     if (!ok || !expanded) {
       return Status::kNotImplemented;
     }
-    having_expr = rewrite_post_agg(rewrite_post_agg, expanded);
+    having_expr =
+        rewrite_post_agg(rewrite_post_agg, expanded, has_having_subquery);
     if (!ok || !having_expr || ExprContainsWindow(having_expr)) {
       return Status::kNotImplemented;
     }
@@ -3341,7 +3382,8 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
     }
     sort_keys.emplace_back("", std::move(key_expr));
   };
-  for (const SelectStatement::OrderByTerm& term : select.OrderBy()) {
+  for (size_t term_idx = 0; term_idx < select.OrderBy().size(); ++term_idx) {
+    const SelectStatement::OrderByTerm& term = select.OrderBy()[term_idx];
     if (!term.expression) {
       return Status::kNotImplemented;
     }
@@ -3401,7 +3443,9 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
       }
     }
     {
-      Expression post = rewrite_post_agg(rewrite_post_agg, term.expression);
+      Expression post =
+          rewrite_post_agg(rewrite_post_agg, order_exprs[term_idx],
+                           defer_select_subquery_post_agg);
       if (!ok || !post) {
         return Status::kNotImplemented;
       }
@@ -3589,7 +3633,7 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
     }
     post_agg_schema_cache = probe->GetSchema();
     const Schema& post_agg_schema = post_agg_schema_cache;
-    if (having_expr != nullptr) {
+    if (having_expr != nullptr && !has_having_subquery) {
       const Schema having_sc = append_outer_frames(post_agg_schema);
       ASSIGN_OR_RETURN(
           Expression, rw_having,
@@ -3645,14 +3689,14 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
     current = builder.Project(std::move(current), std::move(key_proj_items),
                               "group_keys");
     current = builder.Distinct(std::move(current), "group_distinct");
-    if (having_expr != nullptr) {
+    if (having_expr != nullptr && !has_having_subquery) {
       current =
           builder.Select(std::move(current), std::move(having_expr), "having");
     }
   } else if (has_agg) {
     current = builder.Aggregate(std::move(current), std::move(group_keys),
                                 std::move(agg_targets), "aggregation");
-    if (having_expr != nullptr) {
+    if (having_expr != nullptr && !has_having_subquery) {
       current =
           builder.Select(std::move(current), std::move(having_expr), "having");
     }
@@ -3732,6 +3776,22 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
     scope_schema = post_agg_schema_cache;
     combined_schema = post_agg_schema_cache;
     synth_cols.clear();
+    if (has_having_subquery) {
+      ASSIGN_OR_RETURN(
+          Expression, lowered_having,
+          lower_expr_with_subqueries(lower_expr_with_subqueries, having_expr,
+                                     {}, /*in_short_circuit=*/false));
+      if (!ok || !lowered_having) {
+        return Status::kNotImplemented;
+      }
+      ASSIGN_OR_RETURN(
+          Expression, rw_having,
+          rewrite_predicate(lowered_having, append_outer_frames(scope_schema),
+                            /*trust_nn=*/false));
+      track_safe(rw_having, scope_schema);
+      current =
+          builder.Select(std::move(current), std::move(rw_having), "having");
+    }
     for (NamedExpression& pi : proj_items) {
       if (!select_rewrite_detail::ContainsQueryExpression(pi.expression)) {
         continue;

@@ -30,9 +30,11 @@ Entry points for CLI, server and benchmarks are `SqlEngine::Execute(ctx, sql)`
   subqueries under demand-evaluated arms
   (`IF`/`IFNULL`/`COALESCE`/`CASE`/`AND`/`OR`/`__between`, lowered under the
   guard that selects the arm; IN-list elements after the first only when
-  non-raising)). Current fallback boundaries (`Status::kNotImplemented`):
-  `DISTINCT ON`, `AS STRUCT`, `GROUP BY ALL`, `GROUPING SETS`/`ROLLUP`/`CUBE`,
-  `FOR UPDATE`, `WITH RECURSIVE`, `BY NAME`/`CORRESPONDING` set-ops,
+  non-raising); `HAVING` subqueries (after aggregation, before select-list
+  subqueries) and `ORDER BY` subqueries). Current fallback boundaries
+  (`Status::kNotImplemented`): `DISTINCT ON`, `AS STRUCT`, `GROUP BY ALL`,
+  `GROUPING SETS`/`ROLLUP`/`CUBE`, `FOR UPDATE`, `WITH RECURSIVE`, `BY
+  NAME`/`CORRESPONDING` set-ops,
   `TABLESAMPLE`/`UNNEST`/`LATERAL`/`USING`/`VECTOR_SEARCH` sources,
   `ARRAY(SELECT ...)`, volatile subqueries/group keys, UDF (`kUnknown`) calls
   wrapping subqueries, a raising subquery under an error-catching call
