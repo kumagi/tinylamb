@@ -601,6 +601,17 @@ class JitEncodedStage {
 //    (`tinylamb_win_rows_invertible`)
 class JitWindowStage {
  public:
+  // Per-kernel lazy single-module compilation under Tier A (mirrors
+  // `JitHtProbeStage` so queries only compile the exact window kernel invoked).
+  enum class Kernel : uint8_t {
+    kBoundary = 0,
+    kRank = 1,
+    kNav = 2,
+    kFixedRows = 3,
+    kCount = 4,
+  };
+  static constexpr size_t kKernelCount = static_cast<size_t>(Kernel::kCount);
+
   [[nodiscard]] static std::optional<JitWindowStage> Acquire() noexcept;
 
   void ComputeBoundaryMask(const uint8_t* keys, const uint32_t* order, size_t n,
@@ -631,19 +642,8 @@ class JitWindowStage {
   using DescStateRetFn = uint64_t (*)(const void*, void*);
 
  private:
-  JitWindowStage(std::shared_ptr<const jit_detail::CompiledModuleHandle> pin,
-                 DescVoidFn boundary, DescStateVoidFn rank, DescVoidFn nav,
-                 DescStateRetFn fixed_rows) noexcept
-      : pin_(std::move(pin)),
-        boundary_(boundary),
-        rank_(rank),
-        nav_(nav),
-        fixed_rows_(fixed_rows) {}
-  std::shared_ptr<const jit_detail::CompiledModuleHandle> pin_;
-  DescVoidFn boundary_{nullptr};
-  DescStateVoidFn rank_{nullptr};
-  DescVoidFn nav_{nullptr};
-  DescStateRetFn fixed_rows_{nullptr};
+  struct Tag {};
+  explicit JitWindowStage(Tag) noexcept {}
 };
 
 }  // namespace tinylamb

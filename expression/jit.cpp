@@ -3150,6 +3150,45 @@ struct JitInt64Kernels::Impl : std::enable_shared_from_this<Impl> {
   };
   // Executes a single tile [start, end) with end - start <= kWindowMaxRows.
   using ReduceFn = uint64_t (*)(const ReduceExecDesc*, uint64_t, uint64_t);
+  // Per-variant single-function lazy ReduceStage modules (5 variants x {3L,2L})
+  // so queries only compile the exact dense/sel x non-null/nullable variant
+  // actually executed (1 fn/mod instead of 3 fns / 5 copies).
+  enum class ReduceVariant : uint8_t {
+    kDenseHot = 0,
+    kDenseWarm = 1,
+    kSelHot = 2,
+    kSelWarm = 3,
+    kGen = 4,
+    kCount = 5,
+  };
+  static constexpr size_t kReduceVariantCount =
+      static_cast<size_t>(ReduceVariant::kCount);
+  static constexpr size_t kReduceSlotCount = kReduceVariantCount * 2U;
+  static constexpr size_t ReduceSlot(ReduceVariant v, bool two_limb) noexcept {
+    return (two_limb ? kReduceVariantCount : 0U) + static_cast<size_t>(v);
+  }
+  static constexpr const char* ReduceSymName(ReduceVariant v,
+                                             bool two_limb) noexcept {
+    switch (v) {
+      case ReduceVariant::kDenseHot:
+        return two_limb ? "tinylamb_reduce_stage_2l" : "tinylamb_reduce_stage";
+      case ReduceVariant::kDenseWarm:
+        return two_limb ? "tinylamb_reduce_stage_2l_warm"
+                        : "tinylamb_reduce_stage_warm";
+      case ReduceVariant::kSelHot:
+        return two_limb ? "tinylamb_reduce_stage_2l_sel"
+                        : "tinylamb_reduce_stage_sel";
+      case ReduceVariant::kSelWarm:
+        return two_limb ? "tinylamb_reduce_stage_2l_sel_warm"
+                        : "tinylamb_reduce_stage_sel_warm";
+      case ReduceVariant::kGen:
+        return two_limb ? "tinylamb_reduce_stage_2l_gen"
+                        : "tinylamb_reduce_stage_gen";
+      case ReduceVariant::kCount:
+        break;
+    }
+    return "tinylamb_reduce_stage";
+  }
   static OptK Compile(span<const LambScalar* const> programs,
                       const LambScalar* filter,
                       span<const JitPackedLayout> layouts,
@@ -3172,8 +3211,9 @@ struct JitInt64Kernels::Impl : std::enable_shared_from_this<Impl> {
       span<const DerivedShapeSpec> shape_specs,
       shared_ptr<const jit_detail::CompiledModuleHandle>* out_jit,
       bool* out_over_budget, bool wp_override = false) noexcept;
-  ReduceFn EnsureReduceFn(bool two_limb, bool block_if_busy = false) noexcept;
-  bool ScheduleReduceAsync(bool two_limb) noexcept;
+  ReduceFn EnsureReduceFn(ReduceVariant v, bool two_limb,
+                          bool block_if_busy = false) noexcept;
+  bool ScheduleReduceAsync(ReduceVariant v, bool two_limb) noexcept;
   void ScheduleVariantAsync(Variant v) noexcept;
 #endif
   struct SameFrameAlias {
@@ -3200,12 +3240,13 @@ struct JitInt64Kernels::Impl : std::enable_shared_from_this<Impl> {
   vector<LambScalar::Dominance::Alias> aliases;
   vector<SameFrameAlias> same_frame_aliases;
   PackedFn packed_selection{};
-  array<std::atomic<ReduceFn>, 2> reduce_fns{};  // 0 = 3-limb, 1 = 2-limb
-  array<std::atomic<uint64_t>, 2> reduce_failed_epoch{};
-  array<std::atomic<bool>, 2> reduce_in_flight{};
-  array<std::atomic<uint8_t>, 2> reduce_submit_retries{};
+  array<std::atomic<ReduceFn>, kReduceSlotCount> reduce_fns{};
+  array<std::atomic<uint64_t>, kReduceSlotCount> reduce_failed_epoch{};
+  array<std::atomic<bool>, kReduceSlotCount> reduce_in_flight{};
+  array<std::atomic<uint8_t>, kReduceSlotCount> reduce_submit_retries{};
 #ifdef TINYLAMB_HAS_LLVM
-  array<shared_ptr<const jit_detail::CompiledModuleHandle>, 2> reduce_jits{};
+  array<shared_ptr<const jit_detail::CompiledModuleHandle>, kReduceSlotCount>
+      reduce_jits{};
 #endif
   vector<StageAggBinding> reduce_aggs;
   AggStateLayout reduce_layout;
@@ -3214,6 +3255,7 @@ struct JitInt64Kernels::Impl : std::enable_shared_from_this<Impl> {
   bool reduce_all_sum_double{false};
   bool reduce_any_sum_double{false};
   bool reduce_default_two_limb{false};
+  bool reduce_can_simd_sel{false};
   array<JitPackedLayout, kMaxJitCols> layouts{};
   size_t column_count{};
   size_t cache_charged_bytes{};
@@ -3577,9 +3619,12 @@ class CodegenBuilder {
     kSingleWarm = 3,
     kSingleGen = 4,
     kPackedEdge = 5,
-    kReduceSel = 6,
-    kReduceSelSimd = 7,
-    kEscapeRegion = 8,
+    kReduceDenseHot = 6,
+    kReduceDenseWarm = 7,
+    kReduceSelHot = 8,
+    kReduceSelWarm = 9,
+    kReduceGen = 10,
+    kEscapeRegion = 11,
   };
   enum class GroupAggMode : uint8_t {
     kEntry = 0,
@@ -3614,7 +3659,8 @@ class CodegenBuilder {
   bool EmitHtInsertBuildStage(const StageProgram& stage, string_view fn_name,
                               jit_detail::JitCompileTier tier);
   bool EmitEncodedCodecStages(jit_detail::JitCompileTier tier);
-  bool EmitWindowStages(jit_detail::JitCompileTier tier);
+  bool EmitWindowKernel(JitWindowStage::Kernel kernel,
+                        jit_detail::JitCompileTier tier);
   bool EmitEncodedStage(const LambScalar& program,
                         span<const StageProgram::EncodedReadSpec> read_specs,
                         bool is_filter, string_view fn_name,
@@ -6486,39 +6532,44 @@ OptK JitInt64Kernels::Impl::Compile(
                                effective_guards, emit_wp_unchecked,
                                &rec->filter_opt, &rec->proj_opts);
           }
+          auto collect_reduce_inputs = [&](uint32_t frame,
+                                           const LambScalar& p) {
+            for (const auto& inst : p.code) {
+              if (inst.kind == LambScalar::Kind::kInput) {
+                impl->input_slots.push_back({frame, inst.lhs});
+              }
+            }
+          };
+          if (rec->filter) collect_reduce_inputs(0U, *rec->filter);
+          for (size_t i = 0; i < rec->programs.size(); ++i) {
+            collect_reduce_inputs(static_cast<uint32_t>(i + 1U),
+                                  rec->programs[i]);
+          }
+          std::sort(impl->input_slots.begin(), impl->input_slots.end());
+          impl->input_slots.erase(
+              std::unique(impl->input_slots.begin(), impl->input_slots.end()),
+              impl->input_slots.end());
+          auto has_slice_or_num_input = [](const LambScalar* p) {
+            if (!p) return false;
+            for (const auto& inst : p->code) {
+              if (inst.kind == LambScalar::Kind::kInput &&
+                  (LambScalar::SliceInput(inst.type) ||
+                   inst.type == ValueType::kNumeric)) {
+                return true;
+              }
+            }
+            return false;
+          };
+          impl->reduce_can_simd_sel = !has_slice_or_num_input(filter);
+          for (const LambScalar* p : programs) {
+            impl->reduce_can_simd_sel &= !has_slice_or_num_input(p);
+          }
           const size_t meta_bytes =
               rec->EstimateBytes() + impl->cache_key.capacity() +
-              impl->reduce_aggs.capacity() * sizeof(StageAggBinding);
+              impl->reduce_aggs.capacity() * sizeof(StageAggBinding) +
+              impl->input_slots.capacity() * sizeof(StageInputSlot);
           if (!impl->output_charge.TryAdd(meta_bytes)) return nullptr;
           impl->recipe = std::move(rec);
-          if (!jit_detail::CanRunAsyncJit()) {
-            const bool init_2l = impl->reduce_default_two_limb;
-            const size_t slot = init_2l ? 1U : 0U;
-            const char* sym =
-                init_2l ? "tinylamb_reduce_stage_2l" : "tinylamb_reduce_stage";
-            const LambScalar* flt =
-                impl->recipe->filter ? &*impl->recipe->filter : nullptr;
-            const StageOptResult* flt_opt =
-                (use_opt_facts && flt) ? &impl->recipe->filter_opt : nullptr;
-            const span<const StageOptResult> p_opts =
-                use_opt_facts
-                    ? span<const StageOptResult>{impl->recipe->proj_opts}
-                    : span<const StageOptResult>{};
-            IrUnit unit(sym);
-            CodegenBuilder(unit).EmitStage(
-                impl->recipe->program_ptrs, flt, {}, {}, impl->recipe->links,
-                {}, impl->recipe->stage_ir, simd_width, use_opt_facts, nullptr,
-                {}, CodegenBuilder::StageVariant::kEntry, nullptr,
-                emit_wp_unchecked, flt_opt, p_opts, impl->reduce_aggs, init_2l);
-            ApplyPreferVectorWidth(*unit.mod, tier, prefer_w);
-            auto jit = unit.Compile(sym, tier);
-            if (!jit) return nullptr;
-            ReduceFn rfn = jit->Lookup<ReduceFn>(sym);
-            if (!rfn) return nullptr;
-            initial_jit_bytes = jit->ChargedBytes();
-            impl->reduce_jits[slot] = std::move(jit);
-            impl->reduce_fns[slot].store(rfn, std::memory_order_release);
-          }
         } else {
           const auto sym = "tinylamb_scalar_stage";
           IrUnit unit(sym);
@@ -7108,6 +7159,187 @@ bool DrainK5bMissBuf(ExactF64MissBuf* buf, ExactF64Sum* const* dst_exact,
   buf->count = 0;
   return true;
 }
+#ifdef TINYLAMB_HAS_LLVM
+uint64_t RunReduceStageTailC0(const JitInt64Kernels::Impl& impl,
+                              const JitInt64Kernels::ReduceStageArgs& args,
+                              span<const int32_t> w0_arr, bool want_two_limb,
+                              uint8_t* dst_state, ExactF64Sum* const* dst_es,
+                              ExactF64MissBuf* usable_miss,
+                              uint32_t* miss_counts, int32_t* first_miss_w0,
+                              bool* saw_in_win_nz, uint64_t t0, uint64_t t1,
+                              bool drain_miss) noexcept {
+  using enum JitStageAggKind;
+  if (t0 >= t1) return 0;
+  const uint64_t tlen = t1 - t0;
+  if (tlen > 64ULL || t1 > UINT32_MAX || !impl.recipe) return UINT64_MAX;
+  const auto& rec = *impl.recipe;
+  const auto& layout = impl.reduce_layout;
+  const size_t na = impl.reduce_aggs.size();
+
+  array<uint32_t, 64> matched_rows{};
+  uint64_t matched = tlen;
+  if (rec.filter) {
+    matched = RunStageTierC0({}, &*rec.filter, {}, nullptr, t0, t1,
+                             args.filter_inputs, args.filter_literals,
+                             matched_rows.data(), nullptr, {}, nullptr, 0);
+    if (matched == UINT64_MAX || matched > tlen) return UINT64_MAX;
+  } else {
+    for (uint64_t k = 0; k < tlen; ++k) {
+      matched_rows[k] = static_cast<uint32_t>(t0 + k);
+    }
+  }
+  if (matched == 0) {
+    if (drain_miss && usable_miss != nullptr && usable_miss->count > 0 &&
+        !DrainK5bMissBuf(usable_miss, dst_es, miss_counts, first_miss_w0)) {
+      return UINT64_MAX;
+    }
+    return 0;
+  }
+
+  array<array<int64_t, 64>, kMaxReduceStageAggs> expr_vals{};
+  array<uint64_t, kMaxReduceStageAggs> expr_nulls{};
+  array<size_t, kMaxReduceStageAggs> expr_slot_base{};
+  size_t next_slot = 0;
+  for (size_t e = 0; e < rec.programs.size(); ++e) {
+    const auto& prog = rec.programs[e];
+    const size_t nout = prog.outputs.empty() ? 1U : prog.outputs.size();
+    if (next_slot + nout > kMaxReduceStageAggs) return UINT64_MAX;
+    expr_slot_base[e] = next_slot;
+    array<LambScalar::Output, kMaxReduceStageAggs> outs{};
+    const LambScalar::Input* ein =
+        args.expr_inputs != nullptr ? args.expr_inputs[e] : nullptr;
+    const int64_t* elit =
+        args.expr_literals != nullptr ? args.expr_literals[e] : nullptr;
+    for (size_t r = 0; r < nout; ++r) {
+      expr_nulls[next_slot + r] = 0ULL;
+      outs[r] = {ein, elit, expr_vals[next_slot + r].data(),
+                 &expr_nulls[next_slot + r]};
+    }
+    const LambScalar* p_ptr = &prog;
+    const uint64_t er = RunStageTierC0(
+        span<const LambScalar* const>(&p_ptr, 1), nullptr,
+        span<const LambScalar::Output>(outs.data(), nout), matched_rows.data(),
+        0, matched, nullptr, nullptr, nullptr, nullptr, {}, nullptr, 0);
+    if (er != matched) return UINT64_MAX;
+    next_slot += nout;
+  }
+
+  const uint32_t win_span = want_two_limb ? 31U : 63U;
+  for (uint64_t k = 0; k < matched; ++k) {
+    const uint32_t row = matched_rows[k];
+    for (size_t a = 0; a < na; ++a) {
+      const auto& ab = impl.reduce_aggs[a];
+      const auto& f = layout.fields[a];
+      bool valid = true;
+      int64_t raw = 0;
+      if (ab.spec.kind != kCountStar) {
+        if (ab.expr_index == StageAggBinding::kDirectInput) {
+          if (ab.spec.nullable && args.direct_nulls != nullptr &&
+              args.direct_nulls[a] != nullptr) {
+            valid = ((args.direct_nulls[a][row >> 6] >> (row & 63U)) & 1ULL) ==
+                    0ULL;
+          }
+          if (ab.spec.kind != kCountExpr && valid) {
+            raw = args.direct_vals[a][row];
+          }
+        } else {
+          const size_t slot = expr_slot_base[ab.expr_index] + ab.root_index;
+          valid = ((expr_nulls[slot] >> k) & 1ULL) == 0ULL;
+          if (ab.spec.kind != kCountExpr && valid) {
+            raw = expr_vals[slot][k];
+          }
+        }
+      }
+      if (!valid) continue;
+      if (f.has_count && dst_state != nullptr) {
+        const int64_t c0 = AggStateLayout::LoadI64(dst_state, f.count_offset);
+        int64_t nc = 0;
+        if (__builtin_add_overflow(c0, int64_t{1}, &nc)) return UINT64_MAX;
+        AggStateLayout::StoreI64(dst_state, f.count_offset, nc);
+        const bool was_empty = c0 == 0;
+        if (ab.spec.kind == kSumInt64) {
+          const auto p128 = was_empty
+                                ? platform::Int128{0}
+                                : AggStateLayout::LoadInt128(dst_state, f);
+          AggStateLayout::StoreInt128(
+              dst_state, f, p128 + static_cast<platform::Int128>(raw));
+        } else if (ab.spec.kind == kMinInt64 || ab.spec.kind == kMaxInt64) {
+          const int64_t pv = AggStateLayout::LoadI64(dst_state, f.value_offset);
+          const bool take =
+              was_empty || (ab.spec.kind == kMinInt64 ? raw < pv : raw > pv);
+          if (take) AggStateLayout::StoreI64(dst_state, f.value_offset, raw);
+        } else if (ab.spec.kind == kMinDouble || ab.spec.kind == kMaxDouble) {
+          const double d = std::bit_cast<double>(raw);
+          if (std::isnan(d)) return UINT64_MAX;
+          const double pd = std::bit_cast<double>(
+              AggStateLayout::LoadI64(dst_state, f.value_offset));
+          const bool take =
+              was_empty || (ab.spec.kind == kMinDouble ? d < pd : d > pd);
+          if (take) AggStateLayout::StoreI64(dst_state, f.value_offset, raw);
+        }
+      } else if (ab.spec.kind != kSumDouble && ab.spec.kind != kCountStar &&
+                 ab.spec.kind != kCountExpr) {
+        const bool was_empty = !AggStateLayout::TestBit(
+            dst_state, layout.non_empty_offset, f.non_empty_bit);
+        if (ab.spec.kind == kSumInt64) {
+          const auto p128 = was_empty
+                                ? platform::Int128{0}
+                                : AggStateLayout::LoadInt128(dst_state, f);
+          AggStateLayout::StoreInt128(
+              dst_state, f, p128 + static_cast<platform::Int128>(raw));
+        } else if (ab.spec.kind == kMinInt64 || ab.spec.kind == kMaxInt64) {
+          const int64_t pv = AggStateLayout::LoadI64(dst_state, f.value_offset);
+          const bool take =
+              was_empty || (ab.spec.kind == kMinInt64 ? raw < pv : raw > pv);
+          if (take) AggStateLayout::StoreI64(dst_state, f.value_offset, raw);
+        } else if (ab.spec.kind == kMinDouble || ab.spec.kind == kMaxDouble) {
+          const double d = std::bit_cast<double>(raw);
+          if (std::isnan(d)) return UINT64_MAX;
+          const double pd = std::bit_cast<double>(
+              AggStateLayout::LoadI64(dst_state, f.value_offset));
+          const bool take =
+              was_empty || (ab.spec.kind == kMinDouble ? d < pd : d > pd);
+          if (take) AggStateLayout::StoreI64(dst_state, f.value_offset, raw);
+        }
+        if (f.needs_non_empty_bit) {
+          AggStateLayout::SetBit(dst_state, layout.non_empty_offset,
+                                 f.non_empty_bit);
+        }
+      }
+      if (ab.spec.kind == kSumDouble) {
+        if (dst_state != nullptr && !f.has_count && f.needs_non_empty_bit) {
+          AggStateLayout::SetBit(dst_state, layout.non_empty_offset,
+                                 f.non_empty_bit);
+        }
+        const auto bits = static_cast<uint64_t>(raw);
+        const bool is_zero = (bits & 0x7FFFFFFFFFFFFFFFULL) == 0ULL;
+        const uint32_t exp = static_cast<uint32_t>((bits >> 52) & 0x7FFULL);
+        const uint32_t base_exp = static_cast<uint32_t>(w0_arr[a] << 5) + 1U;
+        const bool in_win = (exp - base_exp) <= win_span;
+        if (!is_zero && !in_win) {
+          if (usable_miss == nullptr ||
+              usable_miss->count >= usable_miss->capacity) {
+            return UINT64_MAX;
+          }
+          usable_miss->bits[usable_miss->count] = bits;
+          usable_miss->agg_idx[usable_miss->count] = static_cast<uint16_t>(a);
+          ++usable_miss->count;
+        } else {
+          if (ExactF64Sum::TryAddBits(dst_es[a], bits, 1) == 0) {
+            return UINT64_MAX;
+          }
+          if (!is_zero) saw_in_win_nz[a] = true;
+        }
+      }
+    }
+  }
+  if (drain_miss && usable_miss != nullptr && usable_miss->count > 0 &&
+      !DrainK5bMissBuf(usable_miss, dst_es, miss_counts, first_miss_w0)) {
+    return UINT64_MAX;
+  }
+  return matched;
+}
+#endif  // TINYLAMB_HAS_LLVM
 }  // namespace
 
 TINYLAMB_JIT_CALL_BOUNDARY
@@ -7140,6 +7372,17 @@ uint64_t JitInt64Kernels::RunReduceStage(
   size_t na_f64 = 0;
   bool any_wants_3 = false;
   bool any_wants_2 = false;
+  bool any_null_bm = false;
+  bool any_null_ptr = false;
+  for (const auto& s : impl_->input_slots) {
+    const LambScalar::Input* ins =
+        s.frame == 0
+            ? args.filter_inputs
+            : (args.expr_inputs != nullptr ? args.expr_inputs[s.frame - 1U]
+                                           : nullptr);
+    if (ins == nullptr || ins[s.slot].values == nullptr) any_null_ptr = true;
+    if (ins != nullptr && ins[s.slot].nulls != nullptr) any_null_bm = true;
+  }
   for (size_t a = 0; a < na; ++a) {
     const auto& binding = impl_->reduce_aggs[a];
     const auto& spec = binding.spec;
@@ -7150,6 +7393,10 @@ uint64_t JitInt64Kernels::RunReduceStage(
     const uint64_t* dnull = (is_direct && args.direct_nulls != nullptr)
                                 ? args.direct_nulls[a]
                                 : nullptr;
+    if (is_direct && spec.nullable && spec.kind != kCountStar &&
+        dnull != nullptr) {
+      any_null_bm = true;
+    }
     if (is_direct && spec.kind != kCountStar && spec.kind != kCountExpr &&
         dval == nullptr) {
       return UINT64_MAX;
@@ -7210,28 +7457,48 @@ uint64_t JitInt64Kernels::RunReduceStage(
     }
   }
 
-  const size_t slot = want_two_limb ? 1U : 0U;
-  Impl::ReduceFn fn = impl_->reduce_fns[slot].load(std::memory_order_acquire);
-#ifdef TINYLAMB_HAS_LLVM
-  if (!fn) {
-    const uint64_t failed_ep =
-        impl_->reduce_failed_epoch[slot].load(std::memory_order_acquire);
-    if (failed_ep == UINT64_MAX ||
-        (failed_ep != 0 && failed_ep == jit_detail::g_jit_reclaim_epoch.load(
-                                            std::memory_order_acquire))) {
-      return UINT64_MAX;
+  const bool is_simd_dense = args.selection == nullptr &&
+                             impl_->simd_width >= 2U && !any_null_ptr &&
+                             args.count <= UINT32_MAX;
+  const uint64_t dense_align =
+      impl_->filtered ? 64ULL : uint64_t{impl_->simd_width};
+  const bool use_c0_only = is_simd_dense && args.count < dense_align;
+  Impl::ReduceVariant rvar = Impl::ReduceVariant::kGen;
+  if (args.selection != nullptr) {
+    if (impl_->simd_width >= 2U && impl_->reduce_can_simd_sel &&
+        !any_null_ptr) {
+      rvar = any_null_bm ? Impl::ReduceVariant::kSelWarm
+                         : Impl::ReduceVariant::kSelHot;
     }
-    if (impl_->reduce_in_flight[slot].load(std::memory_order_acquire)) {
-      return kReducePending;
-    }
-    if (jit_detail::CanRunAsyncJit()) {
-      return impl_->ScheduleReduceAsync(want_two_limb) ? kReducePending
-                                                       : UINT64_MAX;
-    }
-    fn = impl_->EnsureReduceFn(want_two_limb);
+  } else if (is_simd_dense) {
+    rvar = any_null_bm ? Impl::ReduceVariant::kDenseWarm
+                       : Impl::ReduceVariant::kDenseHot;
   }
+  const size_t slot = Impl::ReduceSlot(rvar, want_two_limb);
+  Impl::ReduceFn fn = nullptr;
+  if (!use_c0_only) {
+    fn = impl_->reduce_fns[slot].load(std::memory_order_acquire);
+#ifdef TINYLAMB_HAS_LLVM
+    if (!fn) {
+      const uint64_t failed_ep =
+          impl_->reduce_failed_epoch[slot].load(std::memory_order_acquire);
+      if (failed_ep == UINT64_MAX ||
+          (failed_ep != 0 && failed_ep == jit_detail::g_jit_reclaim_epoch.load(
+                                              std::memory_order_acquire))) {
+        return UINT64_MAX;
+      }
+      if (impl_->reduce_in_flight[slot].load(std::memory_order_acquire)) {
+        return kReducePending;
+      }
+      if (jit_detail::CanRunAsyncJit()) {
+        return impl_->ScheduleReduceAsync(rvar, want_two_limb) ? kReducePending
+                                                               : UINT64_MAX;
+      }
+      fn = impl_->EnsureReduceFn(rvar, want_two_limb, /*block_if_busy=*/true);
+    }
 #endif
-  if (!fn) return UINT64_MAX;
+    if (!fn) return UINT64_MAX;
+  }
 
   array<uint32_t, kMaxReduceStageAggs> miss_counts{};
   array<int32_t, kMaxReduceStageAggs> first_miss_w0{};
@@ -7269,8 +7536,10 @@ uint64_t JitInt64Kernels::RunReduceStage(
   }
 
 #ifdef TINYLAMB_HAS_LLVM
-  if (impl_->reduce_jits[slot]) {
-    impl_->reduce_jits[slot]->RecordExecution(args.count);
+  if (!use_c0_only && impl_->reduce_jits[slot]) {
+    const uint64_t llvm_rows =
+        is_simd_dense ? (args.count & ~(dense_align - 1ULL)) : args.count;
+    if (llvm_rows > 0) impl_->reduce_jits[slot]->RecordExecution(llvm_rows);
   }
 #endif
 
@@ -7329,11 +7598,9 @@ uint64_t JitInt64Kernels::RunReduceStage(
     return UINT64_MAX;
   };
 
-  const bool is_simd_dense =
-      args.selection == nullptr && impl_->simd_width >= 2U;
   const bool single_call =
-      args.count <= ExactF64Sum::kWindowMaxRows &&
-      (!is_simd_dense || args.count < 64U || (args.count & 63U) == 0U);
+      !use_c0_only && args.count <= ExactF64Sum::kWindowMaxRows &&
+      (!is_simd_dense || (args.count & (dense_align - 1ULL)) == 0U);
   // Direct in-place commit is atomic iff there is no `ExactF64Sum` allocation
   // after `fn()` writes `state_buf`, or there is a single `TryAddWindow3` call
   // (which leaves `*dst` untouched on Wide OOM) with no `state_buf`/`miss_buf`.
@@ -7351,10 +7618,8 @@ uint64_t JitInt64Kernels::RunReduceStage(
 
   // Staged commit for: (a) single-segment calls that could otherwise partially
   // commit `state_buf` or `dst_exact[0..a-1]` on Wide OOM, and (b) L20
-  // multi-tile (> 1024 rows) or dense+tail splits (64-aligned SIMD body plus
-  // < 64 scalar tail). Caller state is mutated only after every fallible step
-  // (SQL errors, count overflow, miss-buf capacity, and Wide allocations)
-  // succeeds.
+  // multi-tile (> 1024 rows) or dense+tail splits (aligned SIMD body plus
+  // `< dense_align` Tier C0 tail without compiling a separate `_gen` module).
   array<uint64_t, 64> stack_state{};
   uint8_t* local_state = nullptr;
   vector<uint64_t> heap_state;
@@ -7391,15 +7656,27 @@ uint64_t JitInt64Kernels::RunReduceStage(
       const uint64_t t1 =
           std::min<uint64_t>(t0 + ExactF64Sum::kWindowMaxRows, args.count);
       const uint64_t tlen = t1 - t0;
-      if (is_simd_dense && tlen >= 64U && (tlen & 63U) != 0U) {
-        const uint64_t tfull = t0 + (tlen & ~uint64_t{63});
-        const uint64_t m0 = run_seg(local_state, local_exact_ptrs.data(), t0,
-                                    tfull, /*drain_miss=*/false);
-        if (m0 == UINT64_MAX) return fail_reset();
-        const uint64_t m1 = run_seg(local_state, local_exact_ptrs.data(), tfull,
-                                    t1, /*drain_miss=*/true);
-        if (m1 == UINT64_MAX) return fail_reset();
-        matched += m0 + m1;
+      if (is_simd_dense) {
+        const uint64_t tfull = t0 + (tlen & ~(dense_align - 1ULL));
+        if (tfull > t0) {
+          const uint64_t m0 = run_seg(local_state, local_exact_ptrs.data(), t0,
+                                      tfull, /*drain_miss=*/(tfull == t1));
+          if (m0 == UINT64_MAX) return fail_reset();
+          matched += m0;
+        }
+        if (tfull < t1) {
+#ifdef TINYLAMB_HAS_LLVM
+          const uint64_t m1 = RunReduceStageTailC0(
+              *impl_, args, w0_arr, want_two_limb, local_state,
+              local_exact_ptrs.data(), usable_miss, miss_counts.data(),
+              first_miss_w0.data(), saw_in_win_nz.data(), tfull, t1,
+              /*drain_miss=*/true);
+          if (m1 == UINT64_MAX) return fail_reset();
+          matched += m1;
+#else
+          return fail_reset();
+#endif
+        }
       } else {
         const uint64_t m = run_seg(local_state, local_exact_ptrs.data(), t0, t1,
                                    /*drain_miss=*/true);
@@ -9590,8 +9867,15 @@ void CodegenBuilder::EmitStage(
   };
   const bool packed = !layouts.empty();
   const bool is_reduce = !reduce_aggs.empty();
-  const bool is_reduce_sel = variant == StageVariant::kReduceSel;
-  const bool is_reduce_sel_simd = variant == StageVariant::kReduceSelSimd;
+  const bool is_reduce_dense_hot = variant == StageVariant::kReduceDenseHot;
+  const bool is_reduce_dense_warm = variant == StageVariant::kReduceDenseWarm;
+  const bool is_reduce_sel_hot = variant == StageVariant::kReduceSelHot;
+  const bool is_reduce_sel_warm = variant == StageVariant::kReduceSelWarm;
+  const bool is_reduce_gen = variant == StageVariant::kReduceGen;
+  const bool is_reduce_sel_simd = is_reduce_sel_hot || is_reduce_sel_warm;
+  const bool is_reduce_simd =
+      is_reduce_dense_hot || is_reduce_dense_warm || is_reduce_sel_simd;
+  const bool reduce_assume_nn = is_reduce_dense_hot || is_reduce_sel_hot;
   const bool is_single_hot = variant == StageVariant::kSingleHot;
   const bool is_single_warm = variant == StageVariant::kSingleWarm;
   const bool is_single_gen = variant == StageVariant::kSingleGen;
@@ -9657,8 +9941,17 @@ void CodegenBuilder::EmitStage(
   LFn* outer = precreated_outer;
   if (outer == nullptr) {
     if (is_reduce) {
-      const char* rsym = reduce_two_limb ? "tinylamb_reduce_stage_2l"
-                                         : "tinylamb_reduce_stage";
+      using RV = JitInt64Kernels::Impl::ReduceVariant;
+      const RV rv =
+          is_reduce_dense_hot
+              ? RV::kDenseHot
+              : (is_reduce_dense_warm
+                     ? RV::kDenseWarm
+                     : (is_reduce_sel_hot
+                            ? RV::kSelHot
+                            : (is_reduce_sel_warm ? RV::kSelWarm : RV::kGen)));
+      const char* rsym =
+          JitInt64Kernels::Impl::ReduceSymName(rv, reduce_two_limb);
       outer = u.CreateFn(u.i64, {u.ptr, u.i64, u.i64}, rsym,
                          LFn::ExternalLinkage, {0}, {0}, {}, outer_nc);
     } else if (packed) {
@@ -9794,7 +10087,8 @@ void CodegenBuilder::EmitStage(
   // Hoist Input {values, nulls} descriptors once in the outer entry block when
   // they fit in GPRs, or record `inputs_base` + `col_idx` for deferred loads.
   const bool hoist_nonnull_inputs =
-      is_single_hot || (is_escape_region && escape_assume_nonnull);
+      is_single_hot || (is_escape_region && escape_assume_nonnull) ||
+      reduce_assume_nn;
   auto load_inputs = [&](const LambScalar& program, Val* inputs_ptr,
                          span<const uint32_t> sources,
                          span<const LambScalar::DecimalInput> dec_specs,
@@ -9839,8 +10133,6 @@ void CodegenBuilder::EmitStage(
                        : nullptr;
   Val* init_cursor_arg = is_packed_edge ? outer->getArg(4) : nullptr;
   LFn* packed_edge_fn = nullptr;
-  LFn* reduce_sel_fn = nullptr;
-  LFn* reduce_sel_simd_fn = nullptr;
   LFn* escape_fn = nullptr;
   bool escape_elide_nulls_for_child = false;
   Val* reduce_desc = is_reduce ? outer->getArg(0) : nullptr;
@@ -9849,12 +10141,13 @@ void CodegenBuilder::EmitStage(
                           u.b.CreateInBoundsGEP(u.i8, reduce_desc, u.I64(off)));
   };
   Val* selection_arg =
-      is_reduce ? static_cast<Val*>(
-                      load_rdesc_raw(u.ptr, offsetof(ReduceDesc, selection)))
-                : ((!packed && (is_single_gen ||
-                                (is_escape_region && escape_has_selection)))
-                       ? static_cast<Val*>(outer->getArg(1))
-                       : nullptr);
+      (is_reduce && (is_reduce_sel_simd || is_reduce_gen))
+          ? static_cast<Val*>(
+                load_rdesc_raw(u.ptr, offsetof(ReduceDesc, selection)))
+          : ((!packed &&
+              (is_single_gen || (is_escape_region && escape_has_selection)))
+                 ? static_cast<Val*>(outer->getArg(1))
+                 : nullptr);
   Val* logical_rows_arg =
       is_reduce
           ? nullptr
@@ -17720,7 +18013,7 @@ void CodegenBuilder::EmitStage(
         const auto& ab = reduce_aggs[a];
         if (hoist_reduce_ptrs &&
             ab.expr_index == StageAggBinding::kDirectInput) {
-          if (ab.spec.nullable) {
+          if (ab.spec.nullable && !reduce_assume_nn) {
             hoisted_dnulls[a] = load_rdesc(
                 u.ptr, offsetof(ReduceDesc, dnulls) + a * sizeof(void*));
           }
@@ -17734,22 +18027,6 @@ void CodegenBuilder::EmitStage(
               load_rdesc(u.i32, offsetof(ReduceDesc, w0) + a * sizeof(int32_t)),
               u.i64);
         }
-      }
-      Val* all_reduce_nn = hoist_reduce_ptrs ? static_cast<Val*>(BTrue(u))
-                                             : static_cast<Val*>(BFalse(u));
-      if (hoist_reduce_ptrs) {
-        auto check_bm = [&](Val* bm) {
-          if (bm == nullptr) return;
-          Val* is_null_bm = u.b.CreateIsNull(bm);
-          all_reduce_nn = (all_reduce_nn == BTrue(u))
-                              ? is_null_bm
-                              : u.And(all_reduce_nn, is_null_bm);
-        };
-        for (const auto& c : filter_cols) check_bm(c.bitmap);
-        for (const auto& b : bindings) {
-          for (const auto& c : b.cols) check_bm(c.bitmap);
-        }
-        for (Val* bm : hoisted_dnulls) check_bm(bm);
       }
       auto step_vec_aggs = [&](Val* lane_base, Val* bit_off, Val* keep_v,
                                bool all_pass, bool reduce_all_nn,
@@ -18086,31 +18363,8 @@ void CodegenBuilder::EmitStage(
             },
             /*nuw_step=*/true);
       };
-      vector<Val*> res;
-      if (all_reduce_nn == BTrue(u)) {
-        res = emit_reduce_body(/*reduce_all_nn=*/true, "r.vec");
-      } else if (all_reduce_nn == BFalse(u)) {
-        res = emit_reduce_body(/*reduce_all_nn=*/false, "r.vec");
-      } else {
-        BB* nn_bb = u.BB(fn, "r.nn");
-        BB* null_bb = u.BB(fn, "r.null");
-        BB* merge_bb = u.BB(fn, "r.m");
-        CBr(u, all_reduce_nn, nn_bb, null_bb, u.LikelyWeights());
-        SetIP(u, nn_bb);
-        auto res_nn = emit_reduce_body(/*reduce_all_nn=*/true, "r.vec");
-        BB* nn_end = u.b.GetInsertBlock();
-        Br(u, merge_bb);
-        SetIP(u, null_bb);
-        auto res_null = emit_reduce_body(/*reduce_all_nn=*/false, "r.vec.n");
-        BB* null_end = u.b.GetInsertBlock();
-        Br(u, merge_bb);
-        SetIP(u, merge_bb);
-        res.resize(nslots);
-        for (size_t k = 0; k < nslots; ++k) {
-          res[k] = u.Phi2(zero_state[k]->getType(), res_nn[k], nn_end,
-                          res_null[k], null_end);
-        }
-      }
+      vector<Val*> res =
+          emit_reduce_body(/*reduce_all_nn=*/reduce_assume_nn, "r.vec");
       Val* flags_v = u.b.CreateOrReduce(res[0]);
       BB* ok_err = u.BB(fn, "r.ok");
       CBr(u, u.Ne(u.And(flags_v, u.I64(kErrBit)), u.I64(0)), overflow, ok_err,
@@ -19831,72 +20085,8 @@ void CodegenBuilder::EmitStage(
     emit_loop(selection_arg, escape_assume_nonnull, "stage_escape");
   } else if (is_packed_edge) {
     emit_loop(nullptr, /*assume_nonnull=*/false, "packed.edge");
-  } else if (is_reduce && simd_width >= 2U && is_reduce_sel_simd) {
+  } else if (is_reduce && is_reduce_simd && simd_width >= 2U) {
     emit_simd_dense();
-  } else if (is_reduce && simd_width >= 2U && !is_reduce_sel) {
-    auto has_slice_or_num_input = [](const LambScalar* p) {
-      if (!p) return false;
-      for (const auto& inst : p->code) {
-        if (inst.kind == LambScalar::Kind::kInput &&
-            (LambScalar::SliceInput(inst.type) ||
-             inst.type == ValueType::kNumeric)) {
-          return true;
-        }
-      }
-      return false;
-    };
-    bool can_simd_sel = !has_slice_or_num_input(filter);
-    for (const LambScalar* p : programs) {
-      can_simd_sel &= !has_slice_or_num_input(p);
-    }
-    reduce_sel_fn =
-        u.CreateFn(u.i64, {u.ptr, u.i64, u.i64}, "tinylamb_reduce_stage_gen",
-                   LFn::InternalLinkage, {0}, {0}, {}, {0});
-    reduce_sel_fn->addFnAttr(llvm::Attribute::NoInline);
-    reduce_sel_fn->addFnAttr(llvm::Attribute::NoUnwind);
-    reduce_sel_fn->addFnAttr(llvm::Attribute::WillReturn);
-    Val* unaligned =
-        u.Ne(u.And(u.Or(start_arg, count_arg), u.I64(63)), u.I64(0));
-    if (can_simd_sel) {
-      reduce_sel_simd_fn =
-          u.CreateFn(u.i64, {u.ptr, u.i64, u.i64}, "tinylamb_reduce_stage_sel",
-                     LFn::InternalLinkage, {0}, {0}, {}, {0});
-      reduce_sel_simd_fn->addFnAttr(llvm::Attribute::NoInline);
-      reduce_sel_simd_fn->addFnAttr(llvm::Attribute::NoUnwind);
-      reduce_sel_simd_fn->addFnAttr(llvm::Attribute::WillReturn);
-      BB* sel_bb = u.BB(fn, "r.sel");
-      BB* nosel_bb = u.BB(fn, "r.nosel");
-      BB* tail_bb = u.BB(fn, "r.tail");
-      BB* dns_bb = u.BB(fn, "r.dns");
-      CBr(u, u.b.CreateIsNotNull(selection_arg), sel_bb, nosel_bb,
-          u.UnlikelyWeights());
-      SetIP(u, sel_bb);
-      auto* tc_sel = u.b.CreateCall(reduce_sel_simd_fn,
-                                    {reduce_desc, start_arg, count_arg});
-      tc_sel->setTailCallKind(llvm::CallInst::TCK_Tail);
-      Ret(u, tc_sel);
-      SetIP(u, nosel_bb);
-      CBr(u, unaligned, tail_bb, dns_bb, u.UnlikelyWeights());
-      SetIP(u, tail_bb);
-      auto* tc_tail =
-          u.b.CreateCall(reduce_sel_fn, {reduce_desc, start_arg, count_arg});
-      tc_tail->setTailCallKind(llvm::CallInst::TCK_Tail);
-      Ret(u, tc_tail);
-      SetIP(u, dns_bb);
-      emit_simd_dense();
-    } else {
-      Val* need_gen = u.Or(u.b.CreateIsNotNull(selection_arg), unaligned);
-      BB* sel_bb = u.BB(fn, "r.sel");
-      BB* dns_bb = u.BB(fn, "r.dns");
-      CBr(u, need_gen, sel_bb, dns_bb, u.UnlikelyWeights());
-      SetIP(u, sel_bb);
-      auto* tc =
-          u.b.CreateCall(reduce_sel_fn, {reduce_desc, start_arg, count_arg});
-      tc->setTailCallKind(llvm::CallInst::TCK_Tail);
-      Ret(u, tc);
-      SetIP(u, dns_bb);
-      emit_simd_dense();
-    }
   } else if (is_reduce) {
     using enum JitStageAggKind;
     const size_t na = reduce_aggs.size();
@@ -20455,19 +20645,6 @@ void CodegenBuilder::EmitStage(
     EmitStage(programs, filter, layouts, input_columns, links, decimal_inputs,
               stage_ir, /*simd_width=*/0, use_opt_facts, guards, frame_columns,
               StageVariant::kPackedEdge, packed_edge_fn, wp_all_unchecked);
-  }
-  if (reduce_sel_fn != nullptr) {
-    EmitStage(programs, filter, {}, {}, links, {}, stage_ir, /*simd_width=*/0,
-              use_opt_facts, guards, frame_columns, StageVariant::kReduceSel,
-              reduce_sel_fn, wp_all_unchecked, precomputed_filter_opt,
-              precomputed_proj_opts, reduce_aggs, reduce_two_limb);
-  }
-  if (reduce_sel_simd_fn != nullptr) {
-    EmitStage(programs, filter, {}, {}, links, {}, stage_ir, simd_width,
-              use_opt_facts, guards, frame_columns,
-              StageVariant::kReduceSelSimd, reduce_sel_simd_fn,
-              wp_all_unchecked, precomputed_filter_opt, precomputed_proj_opts,
-              reduce_aggs, reduce_two_limb);
   }
   if (escape_fn != nullptr) {
     const LambScalar::Dominance empty_links{};
@@ -24232,8 +24409,9 @@ void JitInt64Kernels::Impl::ScheduleVariantAsync(Variant v) noexcept {
   }
 }
 
-bool JitInt64Kernels::Impl::ScheduleReduceAsync(bool two_limb) noexcept {
-  const size_t slot = two_limb ? 1U : 0U;
+bool JitInt64Kernels::Impl::ScheduleReduceAsync(ReduceVariant var,
+                                                bool two_limb) noexcept {
+  const size_t slot = ReduceSlot(var, two_limb);
   if (!recipe || !is_reduce) return false;
   const uint64_t epoch_before =
       jit_detail::g_jit_reclaim_epoch.load(std::memory_order_acquire);
@@ -24281,9 +24459,9 @@ bool JitInt64Kernels::Impl::ScheduleReduceAsync(bool two_limb) noexcept {
   bool submitted = false;
   try {
     submitted = jit_detail::SubmitAsyncJitTask(
-        [self = std::move(self), two_limb, slot]() noexcept {
+        [self = std::move(self), var, two_limb, slot]() noexcept {
           if (!jit_detail::IsJitProcessExiting()) {
-            (void)self->EnsureReduceFn(two_limb, /*block_if_busy=*/true);
+            (void)self->EnsureReduceFn(var, two_limb, /*block_if_busy=*/true);
           }
           self->reduce_in_flight[slot].store(false, std::memory_order_release);
         });
@@ -24312,8 +24490,8 @@ bool JitInt64Kernels::Impl::ScheduleReduceAsync(bool two_limb) noexcept {
 }
 
 JitInt64Kernels::Impl::ReduceFn JitInt64Kernels::Impl::EnsureReduceFn(
-    bool two_limb, bool block_if_busy) noexcept {
-  const size_t slot = two_limb ? 1U : 0U;
+    ReduceVariant var, bool two_limb, bool block_if_busy) noexcept {
+  const size_t slot = ReduceSlot(var, two_limb);
   if (!recipe || !is_reduce) return nullptr;
   const auto failed_is_suppressed = [](uint64_t failed_ep) noexcept {
     return failed_ep == UINT64_MAX ||
@@ -24344,8 +24522,18 @@ JitInt64Kernels::Impl::ReduceFn JitInt64Kernels::Impl::EnsureReduceFn(
   try {
     InitializeLlvm();
     const StageRecipe& r = *recipe;
-    const char* sym =
-        two_limb ? "tinylamb_reduce_stage_2l" : "tinylamb_reduce_stage";
+    const char* sym = ReduceSymName(var, two_limb);
+    using SV = CodegenBuilder::StageVariant;
+    const SV sv =
+        var == ReduceVariant::kDenseHot
+            ? SV::kReduceDenseHot
+            : (var == ReduceVariant::kDenseWarm
+                   ? SV::kReduceDenseWarm
+                   : (var == ReduceVariant::kSelHot
+                          ? SV::kReduceSelHot
+                          : (var == ReduceVariant::kSelWarm ? SV::kReduceSelWarm
+                                                            : SV::kReduceGen)));
+    const unsigned v_simd_w = (var == ReduceVariant::kGen) ? 0U : simd_width;
     const LambScalar* flt = r.filter ? &*r.filter : nullptr;
     const StageOptResult* flt_opt =
         (r.use_opt_facts && flt) ? &r.filter_opt : nullptr;
@@ -24353,10 +24541,10 @@ JitInt64Kernels::Impl::ReduceFn JitInt64Kernels::Impl::EnsureReduceFn(
         r.use_opt_facts ? span<const StageOptResult>{r.proj_opts}
                         : span<const StageOptResult>{};
     IrUnit unit(sym);
-    CodegenBuilder(unit).EmitStage(
-        r.program_ptrs, flt, {}, {}, r.links, {}, r.stage_ir, simd_width,
-        r.use_opt_facts, nullptr, {}, CodegenBuilder::StageVariant::kEntry,
-        nullptr, r.wp_all_unchecked, flt_opt, p_opts, r.reduce_aggs, two_limb);
+    CodegenBuilder(unit).EmitStage(r.program_ptrs, flt, {}, {}, r.links, {},
+                                   r.stage_ir, v_simd_w, r.use_opt_facts,
+                                   nullptr, {}, sv, nullptr, r.wp_all_unchecked,
+                                   flt_opt, p_opts, r.reduce_aggs, two_limb);
     ApplyPreferVectorWidth(*unit.mod, tier, r.prefer_vector_width);
     auto handle = unit.Compile(sym, tier);
     if (!handle) {
@@ -33534,25 +33722,145 @@ constexpr const char* kWinRankSym = "tinylamb_win_rank";
 constexpr const char* kWinNavSym = "tinylamb_win_nav";
 constexpr const char* kWinFixedRowsSym = "tinylamb_win_rows_invertible";
 
-using WinStageCache = jit_detail::SingleflightJitCache<uint8_t, CompiledModPtr>;
+constexpr const char* WindowKernelSym(JitWindowStage::Kernel k) noexcept {
+  switch (k) {
+    case JitWindowStage::Kernel::kBoundary:
+      return kWinBoundarySym;
+    case JitWindowStage::Kernel::kRank:
+      return kWinRankSym;
+    case JitWindowStage::Kernel::kNav:
+      return kWinNavSym;
+    case JitWindowStage::Kernel::kFixedRows:
+      return kWinFixedRowsSym;
+    case JitWindowStage::Kernel::kCount:
+      break;
+  }
+  return kWinBoundarySym;
+}
+
+constexpr const char* WindowKernelTag(JitWindowStage::Kernel k) noexcept {
+  switch (k) {
+    case JitWindowStage::Kernel::kBoundary:
+      return "tinylamb_window_boundary";
+    case JitWindowStage::Kernel::kRank:
+      return "tinylamb_window_rank";
+    case JitWindowStage::Kernel::kNav:
+      return "tinylamb_window_nav";
+    case JitWindowStage::Kernel::kFixedRows:
+      return "tinylamb_window_rows";
+    case JitWindowStage::Kernel::kCount:
+      break;
+  }
+  return "tinylamb_window_boundary";
+}
+
+using WinStageCache =
+    jit_detail::SingleflightJitCache<uint16_t, CompiledModPtr>;
 WinStageCache& WindowStageJitCache() {
   // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
-  static auto* const cache = new WinStageCache(8, size_t{4} << 20);
+  static auto* const cache = new WinStageCache(32, size_t{4} << 20);
   return *cache;
 }
-std::atomic<uint8_t> g_win_stage_inflight{0};
-std::atomic<uint8_t> g_win_stage_failed{0};
+std::array<std::atomic<uint8_t>, JitWindowStage::kKernelCount>
+    g_win_stage_inflight{};
+std::array<std::atomic<uint8_t>, JitWindowStage::kKernelCount>
+    g_win_stage_failed{};
 
-CompiledModPtr EmitWindowStageModule(jit_detail::JitCompileTier tier) {
+CompiledModPtr EmitWindowKernelModule(JitWindowStage::Kernel kernel,
+                                      jit_detail::JitCompileTier tier) {
   InitializeLlvm();
-  IrUnit u("tinylamb_window_stage");
+  const char* tag = WindowKernelTag(kernel);
+  IrUnit u(tag);
   CodegenBuilder cb(u);
-  if (!cb.EmitWindowStages(tier)) return nullptr;
-  return u.Compile("tinylamb_window_stage", tier);
+  if (!cb.EmitWindowKernel(kernel, tier)) return nullptr;
+  return u.Compile(tag, tier);
+}
+
+void* AcquireWindowKernel(JitWindowStage::Kernel kernel,
+                          CompiledModPtr* out_pin) noexcept {
+  if (!JitInt64Kernels::Available() || jit_detail::IsJitProcessExiting()) {
+    return nullptr;
+  }
+  const auto kidx = static_cast<size_t>(kernel);
+  if (kidx >= JitWindowStage::kKernelCount) return nullptr;
+  const char* sym = WindowKernelSym(kernel);
+  try {
+    const auto tier =
+        jit_detail::ResolveJitCompileTier(jit_detail::JitCompileTier::kTierA);
+    const auto subkey =
+        static_cast<uint8_t>((static_cast<unsigned>(tier) << 1U) |
+                             (jit_detail::IsJitOptDisabled() ? 1U : 0U));
+    const auto key =
+        static_cast<uint16_t>((static_cast<uint16_t>(kidx) << 4U) | subkey);
+    const auto bit = static_cast<uint8_t>(1U << subkey);
+    CompiledModPtr handle = WindowStageJitCache().Lookup(key);
+    if (!handle) {
+      if ((g_win_stage_failed[kidx].load(std::memory_order_acquire) & bit) !=
+          0U) {
+        return nullptr;
+      }
+      const auto& mem_budget = ProcessMemoryBudget::Global();
+      const size_t col_limit = mem_budget.ColumnarPoolLimit();
+      if ((col_limit != 0 &&
+           col_limit < jit_detail::JitCacheRegistry::kMinGlobalBudgetBytes) ||
+          (mem_budget.Limit() != 0 &&
+           mem_budget.Limit() <
+               jit_detail::JitCacheRegistry::kMinGlobalBudgetBytes)) {
+        return nullptr;
+      }
+      auto compile = [kernel, kidx, key, bit, tier, sym]() -> CompiledModPtr {
+        auto h = WindowStageJitCache().GetOrCompile(
+            key,
+            [kernel, tier] { return EmitWindowKernelModule(kernel, tier); },
+            [](const CompiledModPtr& m) noexcept {
+              return m ? m->ChargedBytes() : size_t{0};
+            });
+        if (!h || h->Lookup<void*>(sym) == nullptr) {
+          if (!jit_detail::IsJitProcessExiting()) {
+            g_win_stage_failed[kidx].fetch_or(bit, std::memory_order_acq_rel);
+          }
+          return nullptr;
+        }
+        return h;
+      };
+      if (jit_detail::CanRunAsyncJit()) {
+        if ((g_win_stage_inflight[kidx].fetch_or(bit,
+                                                 std::memory_order_acq_rel) &
+             bit) == 0U) {
+          const bool ok =
+              jit_detail::SubmitAsyncJitTask([compile, kidx, bit]() noexcept {
+                try {
+                  if (!jit_detail::IsJitProcessExiting()) (void)compile();
+                } catch (...) {
+                }
+                g_win_stage_inflight[kidx].fetch_and(static_cast<uint8_t>(~bit),
+                                                     std::memory_order_acq_rel);
+              });
+          if (!ok) {
+            g_win_stage_inflight[kidx].fetch_and(static_cast<uint8_t>(~bit),
+                                                 std::memory_order_acq_rel);
+          } else if (auto* submits = ThreadStatementAsyncTierSubmits();
+                     submits != nullptr) {
+            submits->fetch_add(1, std::memory_order_relaxed);
+          }
+        }
+        return nullptr;
+      }
+      handle = compile();
+      if (!handle) return nullptr;
+    }
+    void* fn = handle->Lookup<void*>(sym);
+    if (!fn) return nullptr;
+    if (out_pin) *out_pin = std::move(handle);
+    return fn;
+  } catch (...) {
+    return nullptr;
+  }
 }
 }  // namespace
 
-bool CodegenBuilder::EmitWindowStages(jit_detail::JitCompileTier /*tier*/) {
+bool CodegenBuilder::EmitWindowKernel(JitWindowStage::Kernel kernel,
+                                      jit_detail::JitCompileTier /*tier*/) {
   auto* null_ptr =
       llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(u.ptr));
   auto* i16_ty = llvm::Type::getInt16Ty(*u.ctx);
@@ -33562,373 +33870,376 @@ bool CodegenBuilder::EmitWindowStages(jit_detail::JitCompileTier /*tier*/) {
   const unsigned w64 = feats_opt ? jit_detail::SimdLaneWidth64(*feats_opt) : 1U;
   auto* pf_fn = u.Intrinsic(llvm::Intrinsic::prefetch, {u.ptr});
 
-  // Private NoInline <16 x i8> SIMD byte-slice inequality helper for arbitrary
-  // cmp_width in `tinylamb_win_boundary_mask`.
-  LFn* key_neq_fn =
-      u.CreateFn(u.i8, {u.ptr, u.ptr, u.i64}, "tinylamb_win_key_neq",
-                 LFn::InternalLinkage, /*noalias=*/{}, /*readonly=*/{0, 1},
-                 /*writeonly=*/{}, /*nocapture=*/{0, 1});
-  key_neq_fn->addFnAttr(llvm::Attribute::NoUnwind);
-  key_neq_fn->addFnAttr(llvm::Attribute::WillReturn);
-  {
-    auto* it = key_neq_fn->arg_begin();
-    Val *pa = it++, *pb = it++, *len = it++;
-    u.Entry(key_neq_fn);
-    auto* ret1 = u.BB(key_neq_fn, "kn.ne");
-    auto* vhdr = u.BB(key_neq_fn, "kn.vhdr");
-    auto* vbody = u.BB(key_neq_fn, "kn.vbody");
-    auto* vlat = u.BB(key_neq_fn, "kn.vlat");
-    auto* tail8 = u.BB(key_neq_fn, "kn.t8");
-    Val* vec_lim = u.And(len, u.I64(~uint64_t{15}));
-    auto* pre = u.b.GetInsertBlock();
-    u.b.CreateBr(vhdr);
-
-    u.b.SetInsertPoint(vhdr);
-    auto* off_phi = llvm::PHINode::Create(u.i64, 2, "kn.off", vhdr);
-    off_phi->addIncoming(u.I64(0), pre);
-    u.b.CreateCondBr(u.Ult(off_phi, vec_lim), vbody, tail8);
-
-    u.b.SetInsertPoint(vbody);
-    auto* lda =
-        u.b.CreateLoad(v16i8_ty, u.b.CreateInBoundsGEP(u.i8, pa, off_phi));
-    lda->setAlignment(llvm::Align(1));
-    auto* ldb =
-        u.b.CreateLoad(v16i8_ty, u.b.CreateInBoundsGEP(u.i8, pb, off_phi));
-    ldb->setAlignment(llvm::Align(1));
-    Val* eq16 = u.b.CreateICmpEQ(lda, ldb);
-    Val* m16 = u.b.CreateBitCast(eq16, i16_ty);
-    u.b.CreateCondBr(u.Ne(m16, llvm::ConstantInt::get(i16_ty, 0xffffU)), ret1,
-                     vlat);
-
-    u.b.SetInsertPoint(vlat);
-    Val* next_off = u.b.CreateAdd(off_phi, u.I64(16), "", true, true);
-    off_phi->addIncoming(next_off, vlat);
-    u.b.CreateBr(vhdr);
-
-    u.b.SetInsertPoint(tail8);
-    auto* do8 = u.BB(key_neq_fn, "kn.d8");
-    auto* tail4 = u.BB(key_neq_fn, "kn.t4");
-    u.b.CreateCondBr(u.Ule(u.Add(off_phi, u.I64(8)), len), do8, tail4);
-
-    u.b.SetInsertPoint(do8);
-    Val* wa = u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, pa, off_phi), 1);
-    Val* wb = u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, pb, off_phi), 1);
-    Val* off8 = u.Add(off_phi, u.I64(8));
-    u.b.CreateCondBr(u.Ne(wa, wb), ret1, tail4);
-
-    u.b.SetInsertPoint(tail4);
-    Val* off_a4 = u.Phi2(u.i64, off_phi, tail8, off8, do8);
-    auto* do4 = u.BB(key_neq_fn, "kn.d4");
-    auto* tail1 = u.BB(key_neq_fn, "kn.t1");
-    u.b.CreateCondBr(u.Ule(u.Add(off_a4, u.I64(4)), len), do4, tail1);
-
-    u.b.SetInsertPoint(do4);
-    Val* qa = u.Load(u.i32, u.b.CreateInBoundsGEP(u.i8, pa, off_a4), 1);
-    Val* qb = u.Load(u.i32, u.b.CreateInBoundsGEP(u.i8, pb, off_a4), 1);
-    Val* off4 = u.Add(off_a4, u.I64(4));
-    u.b.CreateCondBr(u.Ne(qa, qb), ret1, tail1);
-
-    u.b.SetInsertPoint(tail1);
-    Val* off_a1 = u.Phi2(u.i64, off_a4, tail4, off4, do4);
-    auto* bhdr = u.BB(key_neq_fn, "kn.bhdr");
-    auto* bbody = u.BB(key_neq_fn, "kn.bbody");
-    auto* blat = u.BB(key_neq_fn, "kn.blat");
-    auto* ret0 = u.BB(key_neq_fn, "kn.eq");
-    u.b.CreateBr(bhdr);
-
-    u.b.SetInsertPoint(bhdr);
-    auto* bp = llvm::PHINode::Create(u.i64, 2, "kn.b", bhdr);
-    bp->addIncoming(off_a1, tail1);
-    u.b.CreateCondBr(u.Ult(bp, len), bbody, ret0);
-
-    u.b.SetInsertPoint(bbody);
-    Val* ba = u.Load(u.i8, u.b.CreateInBoundsGEP(u.i8, pa, bp), 1);
-    Val* bb_v = u.Load(u.i8, u.b.CreateInBoundsGEP(u.i8, pb, bp), 1);
-    u.b.CreateCondBr(u.Ne(ba, bb_v), ret1, blat);
-
-    u.b.SetInsertPoint(blat);
-    Val* nb = u.b.CreateAdd(bp, u.I64(1), "", true, true);
-    bp->addIncoming(nb, blat);
-    u.b.CreateBr(bhdr);
-
-    u.b.SetInsertPoint(ret0);
-    u.b.CreateRet(u.b.getInt8(0));
-    u.b.SetInsertPoint(ret1);
-    u.b.CreateRet(u.b.getInt8(1));
-  }
-
-  // Cold helper for arbitrary cmp_width (!= 0, 8, 16) so the hot SIMD
-  // boundary-mask paths stay leaf functions with no call-clobber spills.
-  LFn* bnd_gen_fn =
-      u.CreateFn(u.b.getVoidTy(), {u.ptr}, "tinylamb_win_boundary_gen",
-                 LFn::InternalLinkage, /*noalias=*/{},
-                 /*readonly=*/{0}, /*writeonly=*/{},
-                 /*nocapture=*/{0});
-  bnd_gen_fn->addFnAttr(llvm::Attribute::NoUnwind);
-  bnd_gen_fn->addFnAttr(llvm::Attribute::WillReturn);
-  bnd_gen_fn->addFnAttr(llvm::Attribute::NoInline);
-  jit_detail::SetParamNonNullAlignDeref(bnd_gen_fn, 0, alignof(void*),
-                                        sizeof(WinBoundaryDesc));
-  {
-    Val* desc = bnd_gen_fn->arg_begin();
-    u.Entry(bnd_gen_fn);
-    Val* keys = u.Load(u.ptr, desc, 8);
-    Val* order = u.Load(u.ptr, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(8)), 8);
-    Val* n = u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(16)), 8);
-    Val* stride =
-        u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(24)), 8);
-    Val* cmp_w = u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(32)), 8);
-    Val* out_mask =
-        u.Load(u.ptr, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(40)), 8);
-    Val* has_order = u.Ne(order, null_ptr);
-    auto kp_at = [&](Val* idx) -> Val* {
-      Val* row = u.IfElse(
-          has_order, "wbg.ord",
-          [&] { return u.Z64(u.LoadAt(u.i32, order, idx, 4)); },
-          [&] { return idx; });
-      return u.b.CreateGEP(u.i8, keys, u.Mul(row, stride));
-    };
-    Val* p0_g = kp_at(u.I64(0));
-    (void)EmitLoopRegion<1U>(
-        bnd_gen_fn, u.I64(1), n, {p0_g}, "wbg",
-        [&](Val* i, const vector<llvm::PHINode*>& phis) -> vector<Val*> {
-          Val* curp = kp_at(i);
-          Val* neq = u.b.CreateCall(key_neq_fn, {phis[0], curp, cmp_w});
-          u.StoreAt(u.i8, neq, out_mask, i, 1);
-          return {curp};
-        },
-        /*nuw_step=*/true, /*disable_vec_unroll=*/true);
-    u.b.CreateRetVoid();
-  }
-
-  // 1. tinylamb_win_boundary_mask(const WinBoundaryDesc* desc)
-  {
-    LFn* fn = u.CreateFn(u.b.getVoidTy(), {u.ptr}, kWinBoundarySym,
-                         LFn::ExternalLinkage, /*noalias=*/{},
-                         /*readonly=*/{0}, /*writeonly=*/{},
-                         /*nocapture=*/{0});
-    fn->addFnAttr(llvm::Attribute::NoUnwind);
-    fn->addFnAttr(llvm::Attribute::WillReturn);
-    jit_detail::SetParamNonNullAlignDeref(fn, 0, alignof(void*),
+  if (kernel == JitWindowStage::Kernel::kBoundary) {
+    // Cold helper for arbitrary cmp_width (!= 0, 8, 16) with inlined <16 x i8>
+    // SIMD byte-slice inequality so the hot SIMD boundary-mask paths stay leaf
+    // functions with no call-clobber spills and the module stays <= 2 fns.
+    LFn* bnd_gen_fn =
+        u.CreateFn(u.b.getVoidTy(), {u.ptr}, "tinylamb_win_boundary_gen",
+                   LFn::InternalLinkage, /*noalias=*/{},
+                   /*readonly=*/{0}, /*writeonly=*/{},
+                   /*nocapture=*/{0});
+    bnd_gen_fn->addFnAttr(llvm::Attribute::NoUnwind);
+    bnd_gen_fn->addFnAttr(llvm::Attribute::WillReturn);
+    bnd_gen_fn->addFnAttr(llvm::Attribute::NoInline);
+    jit_detail::SetParamNonNullAlignDeref(bnd_gen_fn, 0, alignof(void*),
                                           sizeof(WinBoundaryDesc));
-    Val* desc = fn->arg_begin();
-    u.Entry(fn);
-    Val* keys = u.Load(u.ptr, desc, 8);
-    Val* order = u.Load(u.ptr, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(8)), 8);
-    Val* n = u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(16)), 8);
-    Val* stride =
-        u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(24)), 8);
-    Val* cmp_w = u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(32)), 8);
-    Val* out_mask =
-        u.Load(u.ptr, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(40)), 8);
-    auto* done_bb = u.BB(fn, "wb.done");
-    auto* nz_bb = u.BB(fn, "wb.nz");
-    u.b.CreateCondBr(u.Eq(n, u.I64(0)), done_bb, nz_bb);
+    {
+      Val* desc = bnd_gen_fn->arg_begin();
+      u.Entry(bnd_gen_fn);
+      Val* keys = u.Load(u.ptr, desc, 8);
+      Val* order =
+          u.Load(u.ptr, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(8)), 8);
+      Val* n = u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(16)), 8);
+      Val* stride =
+          u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(24)), 8);
+      Val* cmp_w =
+          u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(32)), 8);
+      Val* out_mask =
+          u.Load(u.ptr, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(40)), 8);
+      Val* has_order = u.Ne(order, null_ptr);
+      Val* vec_lim = u.And(cmp_w, u.I64(~uint64_t{15}));
+      auto kp_at = [&](Val* idx) -> Val* {
+        Val* row = u.IfElse(
+            has_order, "wbg.ord",
+            [&] { return u.Z64(u.LoadAt(u.i32, order, idx, 4)); },
+            [&] { return idx; });
+        return u.b.CreateGEP(u.i8, keys, u.Mul(row, stride));
+      };
+      Val* p0_g = kp_at(u.I64(0));
+      (void)EmitLoopRegion<1U>(
+          bnd_gen_fn, u.I64(1), n, {p0_g}, "wbg",
+          [&](Val* i, const vector<llvm::PHINode*>& phis) -> vector<Val*> {
+            Val* pa = phis[0];
+            Val* curp = kp_at(i);
+            auto* kn_ne = u.BB(bnd_gen_fn, "kn.ne");
+            auto* kn_eq = u.BB(bnd_gen_fn, "kn.eq");
+            auto* kn_done = u.BB(bnd_gen_fn, "kn.done");
+            auto* vhdr = u.BB(bnd_gen_fn, "kn.vhdr");
+            auto* vbody = u.BB(bnd_gen_fn, "kn.vbody");
+            auto* vlat = u.BB(bnd_gen_fn, "kn.vlat");
+            auto* tail8 = u.BB(bnd_gen_fn, "kn.t8");
+            auto* pre = u.b.GetInsertBlock();
+            u.b.CreateBr(vhdr);
 
-    u.b.SetInsertPoint(nz_bb);
-    u.StoreAt(u.i8, u.b.getInt8(1), out_mask, u.I64(0), 1);
-    auto* gt1_bb = u.BB(fn, "wb.gt1");
-    u.b.CreateCondBr(u.Ule(n, u.I64(1)), done_bb, gt1_bb);
+            u.b.SetInsertPoint(vhdr);
+            auto* off_phi = llvm::PHINode::Create(u.i64, 2, "kn.off", vhdr);
+            off_phi->addIncoming(u.I64(0), pre);
+            u.b.CreateCondBr(u.Ult(off_phi, vec_lim), vbody, tail8);
 
-    u.b.SetInsertPoint(gt1_bb);
-    auto* cw0_bb = u.BB(fn, "wb.cw0");
-    auto* cwnz_bb = u.BB(fn, "wb.cwnz");
-    u.b.CreateCondBr(u.Eq(cmp_w, u.I64(0)), cw0_bb, cwnz_bb);
+            u.b.SetInsertPoint(vbody);
+            auto* lda = u.b.CreateLoad(
+                v16i8_ty, u.b.CreateInBoundsGEP(u.i8, pa, off_phi));
+            lda->setAlignment(llvm::Align(1));
+            auto* ldb = u.b.CreateLoad(
+                v16i8_ty, u.b.CreateInBoundsGEP(u.i8, curp, off_phi));
+            ldb->setAlignment(llvm::Align(1));
+            Val* eq16 = u.b.CreateICmpEQ(lda, ldb);
+            Val* m16 = u.b.CreateBitCast(eq16, i16_ty);
+            u.b.CreateCondBr(u.Ne(m16, llvm::ConstantInt::get(i16_ty, 0xffffU)),
+                             kn_ne, vlat);
 
-    u.b.SetInsertPoint(cw0_bb);
-    (void)EmitLoopRegion<1U>(
-        fn, u.I64(1), n, {}, "wb.z",
-        [&](Val* i, const vector<llvm::PHINode*>&) -> vector<Val*> {
-          u.StoreAt(u.i8, u.b.getInt8(0), out_mask, i, 1);
-          return {};
-        },
-        /*nuw_step=*/true);
-    u.b.CreateBr(done_bb);
+            u.b.SetInsertPoint(vlat);
+            Val* next_off = u.b.CreateAdd(off_phi, u.I64(16), "", true, true);
+            off_phi->addIncoming(next_off, vlat);
+            u.b.CreateBr(vhdr);
 
-    u.b.SetInsertPoint(cwnz_bb);
-    Val* has_order = u.Ne(order, null_ptr);
-    auto key_ptr_at = [&](Val* idx) -> Val* {
-      Val* row = u.IfElse(
-          has_order, "wb.ord",
-          [&] { return u.Z64(u.LoadAt(u.i32, order, idx, 4)); },
-          [&] { return idx; });
-      return u.b.CreateGEP(u.i8, keys, u.Mul(row, stride));
-    };
+            u.b.SetInsertPoint(tail8);
+            auto* do8 = u.BB(bnd_gen_fn, "kn.d8");
+            auto* tail4 = u.BB(bnd_gen_fn, "kn.t4");
+            u.b.CreateCondBr(u.Ule(u.Add(off_phi, u.I64(8)), cmp_w), do8,
+                             tail4);
 
-    auto* w8_bb = u.BB(fn, "wb.w8");
-    auto* chk16_bb = u.BB(fn, "wb.c16");
-    u.b.CreateCondBr(u.Eq(cmp_w, u.I64(8)), w8_bb, chk16_bb);
+            u.b.SetInsertPoint(do8);
+            Val* wa =
+                u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, pa, off_phi), 1);
+            Val* wb =
+                u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, curp, off_phi), 1);
+            Val* off8 = u.Add(off_phi, u.I64(8));
+            u.b.CreateCondBr(u.Ne(wa, wb), kn_ne, tail4);
 
-    // Path A: cmp_width == 8 -> SIMD <w64 x i64> adjacent compare + <w64 x i8>
-    // mask store (direct contiguous path when order==nullptr && stride==8,
-    // gathered + L7-prefetched path when order!=nullptr).
-    u.b.SetInsertPoint(w8_bb);
-    if (w64 >= 2U) {
-      auto* v64_ty = llvm::FixedVectorType::get(u.i64, w64);
-      auto* v8_ty = llvm::FixedVectorType::get(u.i8, w64);
-      Val* vec_end = u.Add(
-          u.I64(1),
-          u.And(u.Sub(n, u.I64(1)), u.I64(~static_cast<uint64_t>(w64 - 1U))));
-      auto* dir_bb = u.BB(fn, "wb.w8dir");
-      auto* ind_chk = u.BB(fn, "wb.w8ic");
-      auto* ind_bb = u.BB(fn, "wb.w8ind");
-      auto* str_bb = u.BB(fn, "wb.w8str");
-      auto* w8_tail = u.BB(fn, "wb.w8t");
-      Val* is_dir = u.And(u.Not(has_order), u.Eq(stride, u.I64(8)));
-      u.b.CreateCondBr(is_dir, dir_bb, ind_chk);
+            u.b.SetInsertPoint(tail4);
+            Val* off_a4 = u.Phi2(u.i64, off_phi, tail8, off8, do8);
+            auto* do4 = u.BB(bnd_gen_fn, "kn.d4");
+            auto* tail1 = u.BB(bnd_gen_fn, "kn.t1");
+            u.b.CreateCondBr(u.Ule(u.Add(off_a4, u.I64(4)), cmp_w), do4, tail1);
 
-      u.b.SetInsertPoint(ind_chk);
-      u.b.CreateCondBr(has_order, ind_bb, str_bb);
+            u.b.SetInsertPoint(do4);
+            Val* qa = u.Load(u.i32, u.b.CreateInBoundsGEP(u.i8, pa, off_a4), 1);
+            Val* qb =
+                u.Load(u.i32, u.b.CreateInBoundsGEP(u.i8, curp, off_a4), 1);
+            Val* off4 = u.Add(off_a4, u.I64(4));
+            u.b.CreateCondBr(u.Ne(qa, qb), kn_ne, tail1);
 
-      u.b.SetInsertPoint(dir_bb);
-      (void)DispatchLoopRegion(
-          w64, fn, u.I64(1), vec_end, {}, "wb.dv8",
+            u.b.SetInsertPoint(tail1);
+            Val* off_a1 = u.Phi2(u.i64, off_a4, tail4, off4, do4);
+            auto* bhdr = u.BB(bnd_gen_fn, "kn.bhdr");
+            auto* bbody = u.BB(bnd_gen_fn, "kn.bbody");
+            auto* blat = u.BB(bnd_gen_fn, "kn.blat");
+            u.b.CreateBr(bhdr);
+
+            u.b.SetInsertPoint(bhdr);
+            auto* bp = llvm::PHINode::Create(u.i64, 2, "kn.b", bhdr);
+            bp->addIncoming(off_a1, tail1);
+            u.b.CreateCondBr(u.Ult(bp, cmp_w), bbody, kn_eq);
+
+            u.b.SetInsertPoint(bbody);
+            Val* ba = u.Load(u.i8, u.b.CreateInBoundsGEP(u.i8, pa, bp), 1);
+            Val* bb_v = u.Load(u.i8, u.b.CreateInBoundsGEP(u.i8, curp, bp), 1);
+            u.b.CreateCondBr(u.Ne(ba, bb_v), kn_ne, blat);
+
+            u.b.SetInsertPoint(blat);
+            Val* nb = u.b.CreateAdd(bp, u.I64(1), "", true, true);
+            bp->addIncoming(nb, blat);
+            u.b.CreateBr(bhdr);
+
+            u.b.SetInsertPoint(kn_eq);
+            u.b.CreateBr(kn_done);
+            u.b.SetInsertPoint(kn_ne);
+            u.b.CreateBr(kn_done);
+            u.b.SetInsertPoint(kn_done);
+            Val* neq =
+                u.Phi2(u.i8, u.b.getInt8(0), kn_eq, u.b.getInt8(1), kn_ne);
+            u.StoreAt(u.i8, neq, out_mask, i, 1);
+            return {curp};
+          },
+          /*nuw_step=*/true, /*disable_vec_unroll=*/true);
+      u.b.CreateRetVoid();
+    }
+
+    // 1. tinylamb_win_boundary_mask(const WinBoundaryDesc* desc)
+    {
+      LFn* fn = u.CreateFn(u.b.getVoidTy(), {u.ptr}, kWinBoundarySym,
+                           LFn::ExternalLinkage, /*noalias=*/{},
+                           /*readonly=*/{0}, /*writeonly=*/{},
+                           /*nocapture=*/{0});
+      fn->addFnAttr(llvm::Attribute::NoUnwind);
+      fn->addFnAttr(llvm::Attribute::WillReturn);
+      jit_detail::SetParamNonNullAlignDeref(fn, 0, alignof(void*),
+                                            sizeof(WinBoundaryDesc));
+      Val* desc = fn->arg_begin();
+      u.Entry(fn);
+      Val* keys = u.Load(u.ptr, desc, 8);
+      Val* order =
+          u.Load(u.ptr, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(8)), 8);
+      Val* n = u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(16)), 8);
+      Val* stride =
+          u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(24)), 8);
+      Val* cmp_w =
+          u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(32)), 8);
+      Val* out_mask =
+          u.Load(u.ptr, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(40)), 8);
+      auto* done_bb = u.BB(fn, "wb.done");
+      auto* nz_bb = u.BB(fn, "wb.nz");
+      u.b.CreateCondBr(u.Eq(n, u.I64(0)), done_bb, nz_bb);
+
+      u.b.SetInsertPoint(nz_bb);
+      u.StoreAt(u.i8, u.b.getInt8(1), out_mask, u.I64(0), 1);
+      auto* gt1_bb = u.BB(fn, "wb.gt1");
+      u.b.CreateCondBr(u.Ule(n, u.I64(1)), done_bb, gt1_bb);
+
+      u.b.SetInsertPoint(gt1_bb);
+      auto* cw0_bb = u.BB(fn, "wb.cw0");
+      auto* cwnz_bb = u.BB(fn, "wb.cwnz");
+      u.b.CreateCondBr(u.Eq(cmp_w, u.I64(0)), cw0_bb, cwnz_bb);
+
+      u.b.SetInsertPoint(cw0_bb);
+      (void)EmitLoopRegion<1U>(
+          fn, u.I64(1), n, {}, "wb.z",
           [&](Val* i, const vector<llvm::PHINode*>&) -> vector<Val*> {
-            auto* lp = u.b.CreateLoad(
-                v64_ty, u.b.CreateInBoundsGEP(u.i64, keys, u.Sub(i, u.I64(1))));
-            lp->setAlignment(llvm::Align(1));
-            auto* lc =
-                u.b.CreateLoad(v64_ty, u.b.CreateInBoundsGEP(u.i64, keys, i));
-            lc->setAlignment(llvm::Align(1));
-            Val* neq = u.b.CreateICmpNE(lp, lc);
-            Val* z8 = u.b.CreateZExt(neq, v8_ty);
-            auto* st =
-                u.b.CreateStore(z8, u.b.CreateInBoundsGEP(u.i8, out_mask, i));
-            st->setAlignment(llvm::Align(1));
+            u.StoreAt(u.i8, u.b.getInt8(0), out_mask, i, 1);
             return {};
           },
           /*nuw_step=*/true);
-      Val* dir_prev = u.Load(
-          u.i64, u.b.CreateInBoundsGEP(u.i64, keys, u.Sub(vec_end, u.I64(1))),
-          1);
-      auto* dir_end = u.b.GetInsertBlock();
-      u.b.CreateBr(w8_tail);
+      u.b.CreateBr(done_bb);
 
-      u.b.SetInsertPoint(ind_bb);
-      Val* r0 = u.Z64(u.LoadAt(u.i32, order, u.I64(0), 4));
-      Val* init_prev =
-          u.Load(u.i64, u.b.CreateGEP(u.i8, keys, u.Mul(r0, stride)), 1);
-      llvm::SmallVector<int, 16> shift_idx;
-      shift_idx.push_back(
-          static_cast<int>(w64));  // lane 0 comes from prev_last
-      for (unsigned l = 0; l + 1U < w64; ++l) {
-        shift_idx.push_back(static_cast<int>(l));
+      u.b.SetInsertPoint(cwnz_bb);
+      Val* has_order = u.Ne(order, null_ptr);
+      auto key_ptr_at = [&](Val* idx) -> Val* {
+        Val* row = u.IfElse(
+            has_order, "wb.ord",
+            [&] { return u.Z64(u.LoadAt(u.i32, order, idx, 4)); },
+            [&] { return idx; });
+        return u.b.CreateGEP(u.i8, keys, u.Mul(row, stride));
+      };
+
+      auto* w8_bb = u.BB(fn, "wb.w8");
+      auto* chk16_bb = u.BB(fn, "wb.c16");
+      u.b.CreateCondBr(u.Eq(cmp_w, u.I64(8)), w8_bb, chk16_bb);
+
+      // Path A: cmp_width == 8 -> SIMD <w64 x i64> adjacent compare + <w64 x
+      // i8> mask store (direct contiguous path when order==nullptr &&
+      // stride==8, gathered + L7-prefetched path when order!=nullptr).
+      u.b.SetInsertPoint(w8_bb);
+      if (w64 >= 2U) {
+        auto* v64_ty = llvm::FixedVectorType::get(u.i64, w64);
+        auto* v8_ty = llvm::FixedVectorType::get(u.i8, w64);
+        Val* vec_end = u.Add(
+            u.I64(1),
+            u.And(u.Sub(n, u.I64(1)), u.I64(~static_cast<uint64_t>(w64 - 1U))));
+        auto* dir_bb = u.BB(fn, "wb.w8dir");
+        auto* ind_chk = u.BB(fn, "wb.w8ic");
+        auto* ind_bb = u.BB(fn, "wb.w8ind");
+        auto* str_bb = u.BB(fn, "wb.w8str");
+        auto* w8_tail = u.BB(fn, "wb.w8t");
+        Val* is_dir = u.And(u.Not(has_order), u.Eq(stride, u.I64(8)));
+        u.b.CreateCondBr(is_dir, dir_bb, ind_chk);
+
+        u.b.SetInsertPoint(ind_chk);
+        u.b.CreateCondBr(has_order, ind_bb, str_bb);
+
+        u.b.SetInsertPoint(dir_bb);
+        (void)DispatchLoopRegion(
+            w64, fn, u.I64(1), vec_end, {}, "wb.dv8",
+            [&](Val* i, const vector<llvm::PHINode*>&) -> vector<Val*> {
+              auto* lp = u.b.CreateLoad(
+                  v64_ty,
+                  u.b.CreateInBoundsGEP(u.i64, keys, u.Sub(i, u.I64(1))));
+              lp->setAlignment(llvm::Align(1));
+              auto* lc =
+                  u.b.CreateLoad(v64_ty, u.b.CreateInBoundsGEP(u.i64, keys, i));
+              lc->setAlignment(llvm::Align(1));
+              Val* neq = u.b.CreateICmpNE(lp, lc);
+              Val* z8 = u.b.CreateZExt(neq, v8_ty);
+              auto* st =
+                  u.b.CreateStore(z8, u.b.CreateInBoundsGEP(u.i8, out_mask, i));
+              st->setAlignment(llvm::Align(1));
+              return {};
+            },
+            /*nuw_step=*/true);
+        Val* dir_prev = u.Load(
+            u.i64, u.b.CreateInBoundsGEP(u.i64, keys, u.Sub(vec_end, u.I64(1))),
+            1);
+        auto* dir_end = u.b.GetInsertBlock();
+        u.b.CreateBr(w8_tail);
+
+        u.b.SetInsertPoint(ind_bb);
+        Val* r0 = u.Z64(u.LoadAt(u.i32, order, u.I64(0), 4));
+        Val* init_prev =
+            u.Load(u.i64, u.b.CreateGEP(u.i8, keys, u.Mul(r0, stride)), 1);
+        llvm::SmallVector<int, 16> shift_idx;
+        shift_idx.push_back(
+            static_cast<int>(w64));  // lane 0 comes from prev_last
+        for (unsigned l = 0; l + 1U < w64; ++l) {
+          shift_idx.push_back(static_cast<int>(l));
+        }
+        auto ires = DispatchLoopRegion(
+            w64, fn, u.I64(1), vec_end, {init_prev}, "wb.iv8",
+            [&](Val* i, const vector<llvm::PHINode*>& phis) -> vector<Val*> {
+              Val* prev_last = phis[0];
+              Val* pf_i = u.Add(i, u.I64(w64 + 8U));
+              auto* pfb = u.BB(fn, "wb.pf");
+              auto* pfd = u.BB(fn, "wb.pfd");
+              u.b.CreateCondBr(u.Ult(pf_i, n), pfb, pfd);
+              u.b.SetInsertPoint(pfb);
+              Val* pf_row = u.Z64(u.LoadAt(u.i32, order, pf_i, 4));
+              Val* pf_ptr = u.b.CreateGEP(u.i8, keys, u.Mul(pf_row, stride));
+              u.b.CreateCall(pf_fn, {pf_ptr, u.I32(0), u.I32(3), u.I32(1)});
+              u.b.CreateBr(pfd);
+              u.b.SetInsertPoint(pfd);
+
+              Val* cur_vec = llvm::PoisonValue::get(v64_ty);
+              Val* last_k = prev_last;
+              for (unsigned lane = 0; lane < w64; ++lane) {
+                Val* idx = u.Add(i, u.I64(lane));
+                Val* row = u.Z64(u.LoadAt(u.i32, order, idx, 4));
+                Val* kp = u.b.CreateGEP(u.i8, keys, u.Mul(row, stride));
+                Val* kv = u.Load(u.i64, kp, 1);
+                cur_vec = u.b.CreateInsertElement(cur_vec, kv, u.I32(lane));
+                last_k = kv;
+              }
+              Val* prev_ins = u.b.CreateInsertElement(
+                  llvm::PoisonValue::get(v64_ty), prev_last, u.I32(0));
+              Val* prev_vec =
+                  u.b.CreateShuffleVector(cur_vec, prev_ins, shift_idx);
+              Val* neq = u.b.CreateICmpNE(prev_vec, cur_vec);
+              Val* z8 = u.b.CreateZExt(neq, v8_ty);
+              auto* st =
+                  u.b.CreateStore(z8, u.b.CreateInBoundsGEP(u.i8, out_mask, i));
+              st->setAlignment(llvm::Align(1));
+              return {last_k};
+            },
+            /*nuw_step=*/true, /*disable_vec_unroll=*/true);
+        auto* ind_end = u.b.GetInsertBlock();
+        u.b.CreateBr(w8_tail);
+
+        u.b.SetInsertPoint(str_bb);
+        Val* str_prev = u.Load(u.i64, keys, 1);
+        auto* str_end = u.b.GetInsertBlock();
+        u.b.CreateBr(w8_tail);
+
+        u.b.SetInsertPoint(w8_tail);
+        auto* tail_start = llvm::PHINode::Create(u.i64, 3, "wb.ts", w8_tail);
+        tail_start->addIncoming(vec_end, dir_end);
+        tail_start->addIncoming(vec_end, ind_end);
+        tail_start->addIncoming(u.I64(1), str_end);
+        auto* tail_prev = llvm::PHINode::Create(u.i64, 3, "wb.tp", w8_tail);
+        tail_prev->addIncoming(dir_prev, dir_end);
+        tail_prev->addIncoming(ires[0], ind_end);
+        tail_prev->addIncoming(str_prev, str_end);
+        (void)EmitLoopRegion<1U>(
+            fn, tail_start, n, {tail_prev}, "wb.t8",
+            [&](Val* i, const vector<llvm::PHINode*>& phis) -> vector<Val*> {
+              Val* cur = u.Load(u.i64, key_ptr_at(i), 1);
+              u.StoreAt(u.i8, u.Z8(u.Ne(phis[0], cur)), out_mask, i, 1);
+              return {cur};
+            },
+            /*nuw_step=*/true, /*disable_vec_unroll=*/true);
+      } else {
+        Val* p0 = u.Load(u.i64, key_ptr_at(u.I64(0)), 1);
+        (void)EmitLoopRegion<1U>(
+            fn, u.I64(1), n, {p0}, "wb.s8",
+            [&](Val* i, const vector<llvm::PHINode*>& phis) -> vector<Val*> {
+              Val* cur = u.Load(u.i64, key_ptr_at(i), 1);
+              u.StoreAt(u.i8, u.Z8(u.Ne(phis[0], cur)), out_mask, i, 1);
+              return {cur};
+            },
+            /*nuw_step=*/true, /*disable_vec_unroll=*/true);
       }
-      auto ires = DispatchLoopRegion(
-          w64, fn, u.I64(1), vec_end, {init_prev}, "wb.iv8",
-          [&](Val* i, const vector<llvm::PHINode*>& phis) -> vector<Val*> {
-            Val* prev_last = phis[0];
-            Val* pf_i = u.Add(i, u.I64(w64 + 8U));
-            auto* pfb = u.BB(fn, "wb.pf");
-            auto* pfd = u.BB(fn, "wb.pfd");
-            u.b.CreateCondBr(u.Ult(pf_i, n), pfb, pfd);
-            u.b.SetInsertPoint(pfb);
-            Val* pf_row = u.Z64(u.LoadAt(u.i32, order, pf_i, 4));
-            Val* pf_ptr = u.b.CreateGEP(u.i8, keys, u.Mul(pf_row, stride));
-            u.b.CreateCall(pf_fn, {pf_ptr, u.I32(0), u.I32(3), u.I32(1)});
-            u.b.CreateBr(pfd);
-            u.b.SetInsertPoint(pfd);
+      u.b.CreateBr(done_bb);
 
-            Val* cur_vec = llvm::PoisonValue::get(v64_ty);
-            Val* last_k = prev_last;
-            for (unsigned lane = 0; lane < w64; ++lane) {
-              Val* idx = u.Add(i, u.I64(lane));
-              Val* row = u.Z64(u.LoadAt(u.i32, order, idx, 4));
-              Val* kp = u.b.CreateGEP(u.i8, keys, u.Mul(row, stride));
-              Val* kv = u.Load(u.i64, kp, 1);
-              cur_vec = u.b.CreateInsertElement(cur_vec, kv, u.I32(lane));
-              last_k = kv;
-            }
-            Val* prev_ins = u.b.CreateInsertElement(
-                llvm::PoisonValue::get(v64_ty), prev_last, u.I32(0));
-            Val* prev_vec =
-                u.b.CreateShuffleVector(cur_vec, prev_ins, shift_idx);
-            Val* neq = u.b.CreateICmpNE(prev_vec, cur_vec);
-            Val* z8 = u.b.CreateZExt(neq, v8_ty);
-            auto* st =
-                u.b.CreateStore(z8, u.b.CreateInBoundsGEP(u.i8, out_mask, i));
-            st->setAlignment(llvm::Align(1));
-            return {last_k};
-          },
-          /*nuw_step=*/true, /*disable_vec_unroll=*/true);
-      auto* ind_end = u.b.GetInsertBlock();
-      u.b.CreateBr(w8_tail);
+      // Path B: cmp_width == 16 -> <16 x i8> branchless SIMD compare per row.
+      u.b.SetInsertPoint(chk16_bb);
+      auto* w16_bb = u.BB(fn, "wb.w16");
+      auto* gen_bb = u.BB(fn, "wb.gen");
+      u.b.CreateCondBr(u.Eq(cmp_w, u.I64(16)), w16_bb, gen_bb);
 
-      u.b.SetInsertPoint(str_bb);
-      Val* str_prev = u.Load(u.i64, keys, 1);
-      auto* str_end = u.b.GetInsertBlock();
-      u.b.CreateBr(w8_tail);
-
-      u.b.SetInsertPoint(w8_tail);
-      auto* tail_start = llvm::PHINode::Create(u.i64, 3, "wb.ts", w8_tail);
-      tail_start->addIncoming(vec_end, dir_end);
-      tail_start->addIncoming(vec_end, ind_end);
-      tail_start->addIncoming(u.I64(1), str_end);
-      auto* tail_prev = llvm::PHINode::Create(u.i64, 3, "wb.tp", w8_tail);
-      tail_prev->addIncoming(dir_prev, dir_end);
-      tail_prev->addIncoming(ires[0], ind_end);
-      tail_prev->addIncoming(str_prev, str_end);
+      u.b.SetInsertPoint(w16_bb);
+      Val* p0_16 = key_ptr_at(u.I64(0));
       (void)EmitLoopRegion<1U>(
-          fn, tail_start, n, {tail_prev}, "wb.t8",
+          fn, u.I64(1), n, {p0_16}, "wb.l16",
           [&](Val* i, const vector<llvm::PHINode*>& phis) -> vector<Val*> {
-            Val* cur = u.Load(u.i64, key_ptr_at(i), 1);
-            u.StoreAt(u.i8, u.Z8(u.Ne(phis[0], cur)), out_mask, i, 1);
-            return {cur};
+            Val* curp = key_ptr_at(i);
+            auto* la = u.b.CreateLoad(v16i8_ty, phis[0]);
+            la->setAlignment(llvm::Align(1));
+            auto* lb = u.b.CreateLoad(v16i8_ty, curp);
+            lb->setAlignment(llvm::Align(1));
+            Val* eq16 = u.b.CreateICmpEQ(la, lb);
+            Val* m16 = u.b.CreateBitCast(eq16, i16_ty);
+            Val* neq = u.Ne(m16, llvm::ConstantInt::get(i16_ty, 0xffffU));
+            u.StoreAt(u.i8, u.Z8(neq), out_mask, i, 1);
+            return {curp};
           },
           /*nuw_step=*/true, /*disable_vec_unroll=*/true);
-    } else {
-      Val* p0 = u.Load(u.i64, key_ptr_at(u.I64(0)), 1);
-      (void)EmitLoopRegion<1U>(
-          fn, u.I64(1), n, {p0}, "wb.s8",
-          [&](Val* i, const vector<llvm::PHINode*>& phis) -> vector<Val*> {
-            Val* cur = u.Load(u.i64, key_ptr_at(i), 1);
-            u.StoreAt(u.i8, u.Z8(u.Ne(phis[0], cur)), out_mask, i, 1);
-            return {cur};
-          },
-          /*nuw_step=*/true, /*disable_vec_unroll=*/true);
+      u.b.CreateBr(done_bb);
+
+      // Path C: arbitrary cmp_width via cold NoInline helper (tail-called so
+      // hot SIMD Paths A/B remain call-free leaf code).
+      u.b.SetInsertPoint(gen_bb);
+      auto* gcall = u.b.CreateCall(bnd_gen_fn, {desc});
+      gcall->setTailCallKind(llvm::CallInst::TCK_Tail);
+      u.b.CreateRetVoid();
+
+      u.b.SetInsertPoint(done_bb);
+      u.b.CreateRetVoid();
     }
-    u.b.CreateBr(done_bb);
-
-    // Path B: cmp_width == 16 -> <16 x i8> branchless SIMD compare per row.
-    u.b.SetInsertPoint(chk16_bb);
-    auto* w16_bb = u.BB(fn, "wb.w16");
-    auto* gen_bb = u.BB(fn, "wb.gen");
-    u.b.CreateCondBr(u.Eq(cmp_w, u.I64(16)), w16_bb, gen_bb);
-
-    u.b.SetInsertPoint(w16_bb);
-    Val* p0_16 = key_ptr_at(u.I64(0));
-    (void)EmitLoopRegion<1U>(
-        fn, u.I64(1), n, {p0_16}, "wb.l16",
-        [&](Val* i, const vector<llvm::PHINode*>& phis) -> vector<Val*> {
-          Val* curp = key_ptr_at(i);
-          auto* la = u.b.CreateLoad(v16i8_ty, phis[0]);
-          la->setAlignment(llvm::Align(1));
-          auto* lb = u.b.CreateLoad(v16i8_ty, curp);
-          lb->setAlignment(llvm::Align(1));
-          Val* eq16 = u.b.CreateICmpEQ(la, lb);
-          Val* m16 = u.b.CreateBitCast(eq16, i16_ty);
-          Val* neq = u.Ne(m16, llvm::ConstantInt::get(i16_ty, 0xffffU));
-          u.StoreAt(u.i8, u.Z8(neq), out_mask, i, 1);
-          return {curp};
-        },
-        /*nuw_step=*/true, /*disable_vec_unroll=*/true);
-    u.b.CreateBr(done_bb);
-
-    // Path C: arbitrary cmp_width via cold NoInline helper (tail-called so
-    // hot SIMD Paths A/B remain call-free leaf code).
-    u.b.SetInsertPoint(gen_bb);
-    auto* gcall = u.b.CreateCall(bnd_gen_fn, {desc});
-    gcall->setTailCallKind(llvm::CallInst::TCK_Tail);
-    u.b.CreateRetVoid();
-
-    u.b.SetInsertPoint(done_bb);
-    u.b.CreateRetVoid();
+    return true;
   }
 
   // 2. tinylamb_win_rank(const WinRankDesc* desc, WindowRankState* state)
   //    100% branchless ROW_NUMBER / RANK / DENSE_RANK / whole-partition
   //    COUNT(*).
-  {
+  if (kernel == JitWindowStage::Kernel::kRank) {
     LFn* fn = u.CreateFn(u.b.getVoidTy(), {u.ptr, u.ptr}, kWinRankSym,
                          LFn::ExternalLinkage, /*noalias=*/{0, 1},
                          /*readonly=*/{0}, /*writeonly=*/{},
@@ -34023,11 +34334,12 @@ bool CodegenBuilder::EmitWindowStages(jit_detail::JitCompileTier /*tier*/) {
 
     u.b.SetInsertPoint(done_bb);
     u.b.CreateRetVoid();
+    return true;
   }
 
   // 3. tinylamb_win_nav(const WinNavDesc* desc)
   //    Branchless LAG/LEAD over TupleRowLayout 8B columns.
-  {
+  if (kernel == JitWindowStage::Kernel::kNav) {
     LFn* fn =
         u.CreateFn(u.b.getVoidTy(), {u.ptr}, kWinNavSym, LFn::ExternalLinkage,
                    /*noalias=*/{}, /*readonly=*/{0}, /*writeonly=*/{},
@@ -34097,7 +34409,8 @@ bool CodegenBuilder::EmitWindowStages(jit_detail::JitCompileTier /*tier*/) {
         },
         /*nuw_step=*/true, /*disable_vec_unroll=*/true);
 
-    // Branchless signed offset delta (`-nav_off` for LAG, `+nav_off` for LEAD).
+    // Branchless signed offset delta (`-nav_off` for LAG, `+nav_off` for
+    // LEAD).
     Val* signed_off = u.Sel(is_lag, u.Sub(u.I64(0), nav_off), nav_off);
     (void)EmitLoopRegion<1U>(
         fn, in_lo, in_hi, {}, "wn.in",
@@ -34118,14 +34431,15 @@ bool CodegenBuilder::EmitWindowStages(jit_detail::JitCompileTier /*tier*/) {
 
     u.b.SetInsertPoint(done_bb);
     u.b.CreateRetVoid();
+    return true;
   }
 
   // 4. Fixed ROWS frame O(1) circular-buffer interior loop in exact i128:
-  //    `tinylamb_win_rows_invertible(desc, state) -> uint64_t` (1=ok, 0=bail).
-  //    Boundary prefix/suffix and span>65536 no-ring fallback are handled by
-  //    EvalWindowFixedRowsInvertibleTierC0 in the wrapper so this hot loop
-  //    stays compact and within GPR budget (~12 live values).
-  {
+  //    `tinylamb_win_rows_invertible(desc, state) -> uint64_t` (1=ok,
+  //    0=bail). Boundary prefix/suffix and span>65536 no-ring fallback are
+  //    handled by EvalWindowFixedRowsInvertibleTierC0 in the wrapper so this
+  //    hot loop stays compact and within GPR budget (~12 live values).
+  if (kernel == JitWindowStage::Kernel::kFixedRows) {
     LFn* fn = u.CreateFn(u.i64, {u.ptr, u.ptr}, kWinFixedRowsSym,
                          LFn::ExternalLinkage, /*noalias=*/{0, 1},
                          /*readonly=*/{0}, /*writeonly=*/{},
@@ -34275,9 +34589,10 @@ bool CodegenBuilder::EmitWindowStages(jit_detail::JitCompileTier /*tier*/) {
 
     u.b.SetInsertPoint(bail_bb);
     u.b.CreateRet(u.I64(0));
+    return true;
   }
 
-  return true;
+  return false;
 }
 
 std::optional<JitEncodedCodecStage> JitEncodedCodecStage::Acquire() noexcept {
@@ -34448,78 +34763,7 @@ std::optional<JitWindowStage> JitWindowStage::Acquire() noexcept {
   if (!JitInt64Kernels::Available() || jit_detail::IsJitProcessExiting()) {
     return std::nullopt;
   }
-  try {
-    const auto tier =
-        jit_detail::ResolveJitCompileTier(jit_detail::JitCompileTier::kTierB);
-    const auto key =
-        static_cast<uint8_t>((static_cast<unsigned>(tier) << 1U) |
-                             (jit_detail::IsJitOptDisabled() ? 1U : 0U));
-    const auto bit = static_cast<uint8_t>(1U << key);
-    CompiledModPtr handle = WindowStageJitCache().Lookup(key);
-    if (!handle) {
-      if ((g_win_stage_failed.load(std::memory_order_acquire) & bit) != 0U) {
-        return std::nullopt;
-      }
-      const auto& mem_budget = ProcessMemoryBudget::Global();
-      const size_t col_limit = mem_budget.ColumnarPoolLimit();
-      if ((col_limit != 0 &&
-           col_limit < jit_detail::JitCacheRegistry::kMinGlobalBudgetBytes) ||
-          (mem_budget.Limit() != 0 &&
-           mem_budget.Limit() <
-               jit_detail::JitCacheRegistry::kMinGlobalBudgetBytes)) {
-        return std::nullopt;
-      }
-      auto compile = [key, bit, tier]() -> CompiledModPtr {
-        auto h = WindowStageJitCache().GetOrCompile(
-            key, [tier] { return EmitWindowStageModule(tier); },
-            [](const CompiledModPtr& m) noexcept {
-              return m ? m->ChargedBytes() : size_t{0};
-            });
-        if (!h || h->Lookup<DescVoidFn>(kWinBoundarySym) == nullptr ||
-            h->Lookup<DescStateVoidFn>(kWinRankSym) == nullptr ||
-            h->Lookup<DescVoidFn>(kWinNavSym) == nullptr ||
-            h->Lookup<DescStateRetFn>(kWinFixedRowsSym) == nullptr) {
-          if (!jit_detail::IsJitProcessExiting()) {
-            g_win_stage_failed.fetch_or(bit, std::memory_order_acq_rel);
-          }
-          return nullptr;
-        }
-        return h;
-      };
-      if (jit_detail::CanRunAsyncJit()) {
-        if ((g_win_stage_inflight.fetch_or(bit, std::memory_order_acq_rel) &
-             bit) == 0U) {
-          const bool ok =
-              jit_detail::SubmitAsyncJitTask([compile, bit]() noexcept {
-                try {
-                  if (!jit_detail::IsJitProcessExiting()) (void)compile();
-                } catch (...) {
-                }
-                g_win_stage_inflight.fetch_and(static_cast<uint8_t>(~bit),
-                                               std::memory_order_acq_rel);
-              });
-          if (!ok) {
-            g_win_stage_inflight.fetch_and(static_cast<uint8_t>(~bit),
-                                           std::memory_order_acq_rel);
-          } else if (auto* submits = ThreadStatementAsyncTierSubmits();
-                     submits != nullptr) {
-            submits->fetch_add(1, std::memory_order_relaxed);
-          }
-        }
-        return std::nullopt;
-      }
-      handle = compile();
-      if (!handle) return std::nullopt;
-    }
-    auto boundary = handle->Lookup<DescVoidFn>(kWinBoundarySym);
-    auto rank = handle->Lookup<DescStateVoidFn>(kWinRankSym);
-    auto nav = handle->Lookup<DescVoidFn>(kWinNavSym);
-    auto fixed_rows = handle->Lookup<DescStateRetFn>(kWinFixedRowsSym);
-    if (!boundary || !rank || !nav || !fixed_rows) return std::nullopt;
-    return JitWindowStage(std::move(handle), boundary, rank, nav, fixed_rows);
-  } catch (...) {
-    return std::nullopt;
-  }
+  return JitWindowStage(Tag{});
 }
 #else
 std::optional<JitEncodedCodecStage> JitEncodedCodecStage::Acquire() noexcept {
@@ -34686,17 +34930,20 @@ void JitWindowStage::ComputeBoundaryMask(const uint8_t* keys,
                                          uint8_t* out_mask) const noexcept {
   if (n == 0 || out_mask == nullptr) return;
 #ifdef TINYLAMB_HAS_LLVM
-  if (boundary_ != nullptr &&
-      (cmp_width == 0 || (keys != nullptr && stride >= cmp_width))) {
-    pin_->RecordExecution(n);
-    const WinBoundaryDesc desc{keys,
-                               order,
-                               static_cast<uint64_t>(n),
-                               static_cast<uint64_t>(stride),
-                               static_cast<uint64_t>(cmp_width),
-                               out_mask};
-    CallJit(boundary_, &desc);
-    return;
+  if (cmp_width == 0 || (keys != nullptr && stride >= cmp_width)) {
+    CompiledModPtr pin;
+    if (auto boundary = reinterpret_cast<DescVoidFn>(
+            AcquireWindowKernel(Kernel::kBoundary, &pin))) {
+      pin->RecordExecution(n);
+      const WinBoundaryDesc desc{keys,
+                                 order,
+                                 static_cast<uint64_t>(n),
+                                 static_cast<uint64_t>(stride),
+                                 static_cast<uint64_t>(cmp_width),
+                                 out_mask};
+      CallJit(boundary, &desc);
+      return;
+    }
   }
 #endif
   ComputeIndexedKeyBoundaryMask(keys, order, n, stride, cmp_width, out_mask);
@@ -34713,8 +34960,10 @@ void JitWindowStage::EvalRank(WindowRankMode mode, const uint32_t* order,
     return;
   }
 #ifdef TINYLAMB_HAS_LLVM
-  if (rank_ != nullptr) {
-    pin_->RecordExecution(hi - lo);
+  CompiledModPtr pin;
+  if (auto rank = reinterpret_cast<DescStateVoidFn>(
+          AcquireWindowKernel(Kernel::kRank, &pin))) {
+    pin->RecordExecution(hi - lo);
     const uint64_t mf = static_cast<uint64_t>(mode) |
                         (first_preinit ? uint64_t{256} : uint64_t{0});
     const WinRankDesc desc{order,
@@ -34725,7 +34974,7 @@ void JitWindowStage::EvalRank(WindowRankMode mode, const uint32_t* order,
                            mf,
                            out_ints,
                            out_nulls};
-    CallJit(rank_, &desc, static_cast<void*>(state));
+    CallJit(rank, &desc, static_cast<void*>(state));
     return;
   }
 #endif
@@ -34745,8 +34994,10 @@ void JitWindowStage::EvalNav(const uint8_t* const* row_ptrs,
     return;
   }
 #ifdef TINYLAMB_HAS_LLVM
-  if (nav_ != nullptr) {
-    pin_->RecordExecution(hi - lo);
+  CompiledModPtr pin;
+  if (auto nav = reinterpret_cast<DescVoidFn>(
+          AcquireWindowKernel(Kernel::kNav, &pin))) {
+    pin->RecordExecution(hi - lo);
     const uint64_t fl = (is_lag ? uint64_t{1} : uint64_t{0}) |
                         (default_null ? uint64_t{2} : uint64_t{0});
     const WinNavDesc desc{row_ptrs,
@@ -34762,7 +35013,7 @@ void JitWindowStage::EvalNav(const uint8_t* const* row_ptrs,
                           default_bits,
                           out_bits,
                           out_nulls};
-    CallJit(nav_, &desc);
+    CallJit(nav, &desc);
     return;
   }
 #endif
@@ -34783,7 +35034,7 @@ bool JitWindowStage::EvalFixedRowsInvertible(
     return true;
   }
 #ifdef TINYLAMB_HAS_LLVM
-  if (fixed_rows_ != nullptr && ring != nullptr && start_delta <= end_delta) {
+  if (ring != nullptr && start_delta <= end_delta) {
     const __int128 rlo128 = static_cast<__int128>(rel_lo);
     const __int128 rhi128 = static_cast<__int128>(rel_hi);
     const __int128 m128 = static_cast<__int128>(m);
@@ -34813,8 +35064,13 @@ bool JitWindowStage::EvalFixedRowsInvertible(
         dhi128 <= INT32_MAX && ring_mask <= 0xffffULL &&
         col_off <= 0xffffffULL && null_bit_idx <= 0x7ffffULL &&
         static_cast<uint64_t>(kind) <= 2ULL;
-    if (fit) {
-      pin_->RecordExecution(ihi - ilo);
+    CompiledModPtr pin;
+    DescStateRetFn fixed_rows =
+        fit ? reinterpret_cast<DescStateRetFn>(
+                  AcquireWindowKernel(Kernel::kFixedRows, &pin))
+            : nullptr;
+    if (fit && fixed_rows != nullptr) {
+      pin->RecordExecution(ihi - ilo);
       const uint64_t dpair =
           static_cast<uint64_t>(
               static_cast<uint32_t>(static_cast<int32_t>(dlo128))) |
@@ -34835,7 +35091,7 @@ bool JitWindowStage::EvalFixedRowsInvertible(
                                   static_cast<uint64_t>(ihi),
                                   dpair,
                                   meta};
-      if (CallJit(fixed_rows_, &desc, static_cast<void*>(state)) == 0ULL) {
+      if (CallJit(fixed_rows, &desc, static_cast<void*>(state)) == 0ULL) {
         return false;
       }
       state->win_lo = static_cast<size_t>(ihi128 + sd128 - __int128{1});

@@ -17087,9 +17087,8 @@ TEST(JitTest, ReduceStageErrorsEdgeValuesWideOomAndIrInvariants) {
                                         pn_aggs[2].spec, pn_aggs[3].spec};
     const auto pnk = JitInt64Kernels::CompileReduceStage(pn_aggs);
     ASSERT_TRUE(pnk);
-    ASSERT_EQ(dump.ReadMatching("tinylamb_reduce_stage_2l-", ".pre.ll").size(),
-              1U);
-    ASSERT_TRUE(dump.ReadMatching("tinylamb_reduce_stage-", ".pre.ll").empty());
+    // Recipe-only CompileReduceStage emits 0 modules until RunReduceStage runs.
+    ASSERT_TRUE(dump.ReadMatching("tinylamb_reduce_stage", ".pre.ll").empty());
 
     AggStateBuf st(AggStateLayout::Build(pn_specs), 1);
     std::vector<int64_t> ones(64, bits(1.0));
@@ -17104,6 +17103,9 @@ TEST(JitTest, ReduceStageErrorsEdgeValuesWideOomAndIrInvariants) {
                                    .window_hints = h2,
                                    .count = 64}),
               64U);
+    ASSERT_EQ(dump.ReadMatching("tinylamb_reduce_stage_2l-", ".pre.ll").size(),
+              1U);
+    ASSERT_TRUE(dump.ReadMatching("tinylamb_reduce_stage-", ".pre.ll").empty());
     ASSERT_TRUE(st.layout.fields[3].has_nan_bit);
     AggStateLayout::SetBit(st.data(), st.layout.nan_offset,
                            st.layout.fields[3].nan_bit);
@@ -17126,6 +17128,15 @@ TEST(JitTest, ReduceStageErrorsEdgeValuesWideOomAndIrInvariants) {
         {.spec = {.kind = Agg::kSumDouble}, .expr_index = 0}};
     const auto lk = JitInt64Kernels::CompileReduceStage(l_aggs, l_exprs);
     ASSERT_TRUE(lk);
+    std::vector<double> lv(64, 1.0);
+    const LambScalar::Input lin{lv.data(), nullptr};
+    const LambScalar::Input* leins[] = {&lin};
+    ExactF64Sum ls;
+    ExactF64Sum* les[] = {&ls};
+    ASSERT_EQ(lk->RunReduceStage(
+                  {.expr_inputs = leins, .exact_sums = les, .count = 64}),
+              64U);
+    EXPECT_EQ(bits(ls.Round()), bits(64.0 * 1.375));
     const auto pre = dump.ReadMatching("tinylamb_reduce_stage-", ".pre.ll");
     const auto opt = dump.ReadMatching("tinylamb_reduce_stage-", ".ll");
     ASSERT_EQ(pre.size(), 1U);
@@ -17141,28 +17152,18 @@ TEST(JitTest, ReduceStageErrorsEdgeValuesWideOomAndIrInvariants) {
     };
     const std::string dns_fn =
         ExtractIrFunction(pre[0], "tinylamb_reduce_stage");
-    const std::string sel_fn =
-        ExtractIrFunction(pre[0], "tinylamb_reduce_stage_sel");
     ASSERT_FALSE(dns_fn.empty());
-    ASSERT_FALSE(sel_fn.empty());
+    // Lazy single-function splitting: dense module contains ONLY
+    // `tinylamb_reduce_stage` (no `_sel` or `_gen` compiled eagerly).
+    EXPECT_TRUE(ExtractIrFunction(pre[0], "tinylamb_reduce_stage_sel").empty());
+    EXPECT_TRUE(ExtractIrFunction(pre[0], "tinylamb_reduce_stage_gen").empty());
     EXPECT_EQ(count_add_reduces(dns_fn), 3U);
-    EXPECT_EQ(count_add_reduces(sel_fn), 3U);
     EXPECT_EQ(pre[0].find("@Tinylamb"), std::string::npos);
     EXPECT_EQ(opt[0].find("@Tinylamb"), std::string::npos);
     EXPECT_FALSE(HasForbiddenFastMath(pre[0]));
     EXPECT_FALSE(HasForbiddenFastMath(opt[0]));
     EXPECT_EQ(pre[0].find(" nsz "), std::string::npos);
     EXPECT_EQ(opt[0].find(" nsz "), std::string::npos);
-
-    std::vector<double> lv(64, 1.0);
-    const LambScalar::Input lin{lv.data(), nullptr};
-    const LambScalar::Input* leins[] = {&lin};
-    ExactF64Sum ls;
-    ExactF64Sum* les[] = {&ls};
-    ASSERT_EQ(lk->RunReduceStage(
-                  {.expr_inputs = leins, .exact_sums = les, .count = 64}),
-              64U);
-    EXPECT_EQ(bits(ls.Round()), bits(64.0 * 1.375));
   }
 }
 
@@ -21682,28 +21683,16 @@ TEST(JitTest, E4ReduceStageSelectionPreservingSimd) {
     check_case(*k_filt, true, true, sel);
   }
 
-  // Verify IR: `r.sel` dispatches to SIMD `@tinylamb_reduce_stage_sel` with
-  // `llvm.masked.gather` (ZERO scalar fallback to
-  // `@tinylamb_reduce_stage_gen`).
-  const auto irs = dump.ReadMatching("tinylamb_reduce_stage", ".ll");
+  // Verify IR: lazy single-function SIMD selection modules (`_sel` /
+  // `_sel_warm`) contain `llvm.masked.gather` and ZERO dense or scalar `_gen`
+  // functions.
+  const auto irs = dump.ReadMatching("tinylamb_reduce_stage_sel", ".ll");
   ASSERT_GE(irs.size(), 2U);
   for (const auto& ir : irs) {
-    const auto outer_fn = ExtractIrFunction(ir, "tinylamb_reduce_stage");
-    const auto sel_fn = ExtractIrFunction(ir, "tinylamb_reduce_stage_sel");
-    ASSERT_FALSE(outer_fn.empty());
-    ASSERT_FALSE(sel_fn.empty());
-    for (const auto& blk : ParseIrBlocks(outer_fn)) {
-      if (blk.label == "r.sel") {
-        EXPECT_NE(blk.body.find("@tinylamb_reduce_stage_sel"),
-                  std::string::npos)
-            << blk.body;
-        EXPECT_EQ(blk.body.find("@tinylamb_reduce_stage_gen"),
-                  std::string::npos)
-            << blk.body;
-      }
-    }
-    EXPECT_NE(sel_fn.find("llvm.masked.gather"), std::string::npos) << sel_fn;
+    EXPECT_NE(ir.find("llvm.masked.gather"), std::string::npos) << ir;
+    EXPECT_EQ(ir.find("@tinylamb_reduce_stage_gen"), std::string::npos) << ir;
   }
+  EXPECT_TRUE(dump.ReadMatching("tinylamb_reduce_stage_gen", ".ll").empty());
 }
 
 TEST(JitTest, B1LikeConstantNullLhsAndLongStringsParity) {
@@ -23101,7 +23090,7 @@ TEST(JitTest, F5K6CompiledWindowStageAndSimdSortNormFourWayParity) {
   }
   const ScopedEnvVar sync_env("TINYLAMB_JIT_SYNC", "1");
 
-  // 1. JitWindowStage (Tier B and Tier D) vs Tier C0 reference across:
+  // 1. JitWindowStage (Tier A, Tier B, and Tier D) vs Tier C0 reference across:
   //    - ComputeBoundaryMask (cmp_width 0, 1, 8 contiguous & indexed, 9, 16,
   //      23, 40)
   //    - EvalRank (ROW_NUMBER / RANK / DENSE_RANK / whole COUNT(*), multi-part
@@ -23110,7 +23099,7 @@ TEST(JitTest, F5K6CompiledWindowStageAndSimdSortNormFourWayParity) {
   //    - EvalFixedRowsInvertible (COUNT/SUM/AVG across negative/straddling/
   //      positive/zero frames, with & without ring buffer, chunked state, and
   //      overflow / |sum|>2^53 bailouts)
-  for (const char* tier_str : {"B", "D"}) {
+  for (const char* tier_str : {"A", "B", "D"}) {
     const ScopedEnvVar tier_env("TINYLAMB_JIT_TIER", tier_str);
     const auto wjit = JitWindowStage::Acquire();
     ASSERT_TRUE(wjit.has_value()) << "tier=" << tier_str;
