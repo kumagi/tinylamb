@@ -1510,4 +1510,214 @@ TEST_F(GroupByBugfixRegressionTest, QualifyUngroupedColumnErrorLabel_39147) {
   EXPECT_DOUBLE_EQ(valid_qualify.Value()[0][1].value.double_value, 4.0);
 }
 
+namespace {
+
+class LateralSetOpRegressionTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    if (!GoogleSqlFrontend::Available()) {
+      GTEST_SKIP() << "execute_query unavailable";
+    }
+    db_ = Database::Create("lateral_setop_" + RandomString()).MoveValue();
+    ctx_ = std::make_unique<TransactionContext>(db_->BeginContext());
+    SqlEngine engine(*db_);
+    for (const char* sql : {
+             "CREATE TABLE o (id INT64, k INT64)",
+             "INSERT INTO o VALUES (1, 10), (2, 20), (3, 30)",
+             "CREATE TABLE i (k INT64, w INT64)",
+             "INSERT INTO i VALUES (15, 100), (25, 200), (25, 200)",
+         }) {
+      StatusOr<QueryResult> res = engine.Execute(*ctx_, sql);
+      ASSERT_TRUE(res.HasValue()) << sql << ": " << engine.LastError();
+      (void)res.Value().Drain();
+    }
+  }
+
+  void TearDown() override {
+    ctx_.reset();
+    if (db_ != nullptr) {
+      db_->DeleteAll();
+    }
+  }
+
+  StatusOr<std::vector<std::vector<int64_t>>> RunIntRows(
+      const std::string& sql, std::string* error_out = nullptr) {
+    SqlEngine engine(*db_);
+    StatusOr<QueryResult> res = engine.Execute(*ctx_, sql);
+    if (!res.HasValue()) {
+      if (error_out != nullptr) {
+        *error_out = engine.LastError();
+      }
+      return res.GetStatus();
+    }
+    std::vector<Row> rows = res.Value().Collect();
+    if (res.Value().GetStatus() != Status::kSuccess) {
+      if (error_out != nullptr) {
+        std::ostringstream reason;
+        reason << res.Value().GetStatus() << " " << engine.LastError();
+        *error_out = reason.str();
+      }
+      return res.Value().GetStatus();
+    }
+    std::vector<std::vector<int64_t>> out;
+    out.reserve(rows.size());
+    for (const Row& row : rows) {
+      std::vector<int64_t> vals;
+      vals.reserve(row.values_.size());
+      for (const Value& v : row.values_) {
+        vals.push_back(v.IsNull() ? -9999 : v.value.int_value);
+      }
+      out.push_back(std::move(vals));
+    }
+    return out;
+  }
+
+  std::unique_ptr<Database> db_;
+  std::unique_ptr<TransactionContext> ctx_;
+};
+
+}  // namespace
+
+TEST_F(LateralSetOpRegressionTest, LateralHeadAndTailSetOperations) {
+  using Rows = std::vector<std::vector<int64_t>>;
+  std::string err;
+
+  auto union_all_head = RunIntRows(
+      "SELECT o.id, l.w FROM o, LATERAL (SELECT w FROM i WHERE i.k > o.k) l "
+      "UNION ALL SELECT 1, 2 ORDER BY 1, 2",
+      &err);
+  ASSERT_TRUE(union_all_head.HasValue()) << err;
+  EXPECT_EQ(union_all_head.Value(),
+            (Rows{{1, 2}, {1, 100}, {1, 200}, {1, 200}, {2, 200}, {2, 200}}));
+
+  auto union_distinct_head = RunIntRows(
+      "SELECT o.id, l.w FROM o, LATERAL (SELECT w FROM i WHERE i.k > o.k) l "
+      "UNION DISTINCT SELECT 1, 100 UNION DISTINCT SELECT 9, 999 ORDER BY 1, 2",
+      &err);
+  ASSERT_TRUE(union_distinct_head.HasValue()) << err;
+  EXPECT_EQ(union_distinct_head.Value(),
+            (Rows{{1, 100}, {1, 200}, {2, 200}, {9, 999}}));
+
+  auto intersect_head = RunIntRows(
+      "SELECT o.id, l.w FROM o, LATERAL (SELECT w FROM i WHERE i.k > o.k) l "
+      "INTERSECT DISTINCT SELECT 1, 200 ORDER BY 1, 2",
+      &err);
+  ASSERT_TRUE(intersect_head.HasValue()) << err;
+  EXPECT_EQ(intersect_head.Value(), (Rows{{1, 200}}));
+
+  auto intersect_all_head = RunIntRows(
+      "SELECT o.id, l.w FROM o, LATERAL (SELECT w FROM i WHERE i.k > o.k) l "
+      "INTERSECT ALL (SELECT 1, 200 UNION ALL SELECT 1, 200) ORDER BY 1, 2",
+      &err);
+  ASSERT_TRUE(intersect_all_head.HasValue()) << err;
+  EXPECT_EQ(intersect_all_head.Value(), (Rows{{1, 200}, {1, 200}}));
+
+  auto except_head = RunIntRows(
+      "SELECT o.id, l.w FROM o, LATERAL (SELECT w FROM i WHERE i.k > o.k) l "
+      "EXCEPT DISTINCT SELECT 1, 200 ORDER BY 1, 2",
+      &err);
+  ASSERT_TRUE(except_head.HasValue()) << err;
+  EXPECT_EQ(except_head.Value(), (Rows{{1, 100}, {2, 200}}));
+
+  auto except_all_head = RunIntRows(
+      "SELECT o.id, l.w FROM o, LATERAL (SELECT w FROM i WHERE i.k > o.k) l "
+      "EXCEPT ALL SELECT 1, 200 ORDER BY 1, 2",
+      &err);
+  ASSERT_TRUE(except_all_head.HasValue()) << err;
+  EXPECT_EQ(except_all_head.Value(),
+            (Rows{{1, 100}, {1, 200}, {2, 200}, {2, 200}}));
+
+  auto union_all_tail = RunIntRows(
+      "SELECT 1, 2 UNION ALL "
+      "SELECT o.id, l.w FROM o, LATERAL (SELECT w FROM i WHERE i.k > o.k) l "
+      "ORDER BY 1, 2",
+      &err);
+  ASSERT_TRUE(union_all_tail.HasValue()) << err;
+  EXPECT_EQ(union_all_tail.Value(),
+            (Rows{{1, 2}, {1, 100}, {1, 200}, {1, 200}, {2, 200}, {2, 200}}));
+
+  auto union_all_both = RunIntRows(
+      "SELECT o.id, l.w FROM o, LATERAL (SELECT w FROM i WHERE i.k > o.k) l "
+      "UNION ALL "
+      "SELECT o.id + 10, l.w FROM o, LATERAL (SELECT w FROM i WHERE i.k > o.k) "
+      "l "
+      "ORDER BY 1, 2",
+      &err);
+  ASSERT_TRUE(union_all_both.HasValue()) << err;
+  EXPECT_EQ(union_all_both.Value().size(), 10U);
+}
+
+TEST_F(LateralSetOpRegressionTest,
+       LateralSetOpWithOrderLimitLeftWithAndDerived) {
+  using Rows = std::vector<std::vector<int64_t>>;
+  std::string err;
+
+  auto limited = RunIntRows(
+      "SELECT o.id, l.w FROM o, LATERAL (SELECT w FROM i WHERE i.k > o.k) l "
+      "UNION ALL SELECT 1, 2 ORDER BY 1, 2 LIMIT 3 OFFSET 1",
+      &err);
+  ASSERT_TRUE(limited.HasValue()) << err;
+  EXPECT_EQ(limited.Value(), (Rows{{1, 100}, {1, 200}, {1, 200}}));
+
+  auto left_lat = RunIntRows(
+      "SELECT o.id, l.w FROM o "
+      "LEFT JOIN LATERAL (SELECT w FROM i WHERE i.k > o.k) l ON TRUE "
+      "UNION ALL SELECT 4, 400 ORDER BY 1, 2",
+      &err);
+  ASSERT_TRUE(left_lat.HasValue()) << err;
+  EXPECT_EQ(left_lat.Value(), (Rows{{1, 100},
+                                    {1, 200},
+                                    {1, 200},
+                                    {2, 200},
+                                    {2, 200},
+                                    {3, -9999},
+                                    {4, 400}}));
+
+  auto with_cte = RunIntRows(
+      "WITH x AS (SELECT id, k FROM o WHERE id <= 2) "
+      "SELECT x.id, l.w FROM x, LATERAL (SELECT w FROM i WHERE i.k > x.k) l "
+      "UNION ALL SELECT 9, 9 ORDER BY 1, 2",
+      &err);
+  ASSERT_TRUE(with_cte.HasValue()) << err;
+  EXPECT_EQ(with_cte.Value(),
+            (Rows{{1, 100}, {1, 200}, {1, 200}, {2, 200}, {2, 200}, {9, 9}}));
+
+  auto derived = RunIntRows(
+      "SELECT s.id, s.w FROM ("
+      "  SELECT o.id, l.w FROM o, LATERAL (SELECT w FROM i WHERE i.k > o.k) l "
+      "  UNION ALL SELECT 1, 2"
+      ") s ORDER BY 1, 2",
+      &err);
+  ASSERT_TRUE(derived.HasValue()) << err;
+  EXPECT_EQ(derived.Value(),
+            (Rows{{1, 2}, {1, 100}, {1, 200}, {1, 200}, {2, 200}, {2, 200}}));
+
+  auto lateral_grouped = RunIntRows(
+      "SELECT o.id, COUNT(*) AS cnt FROM o, "
+      "LATERAL (SELECT w FROM i WHERE i.k > o.k) l "
+      "GROUP BY o.id UNION ALL SELECT 99, 0 ORDER BY 1, 2",
+      &err);
+  ASSERT_TRUE(lateral_grouped.HasValue()) << err;
+  EXPECT_EQ(lateral_grouped.Value(), (Rows{{1, 3}, {2, 2}, {99, 0}}));
+}
+
+TEST_F(LateralSetOpRegressionTest, LateralWithRollup) {
+  using Rows = std::vector<std::vector<int64_t>>;
+  std::string err;
+
+  auto rollup = RunIntRows(
+      "SELECT o.id, l.w, COUNT(*) AS cnt FROM o, "
+      "LATERAL (SELECT w FROM i WHERE i.k > o.k) l "
+      "GROUP BY ROLLUP(o.id, l.w)",
+      &err);
+  ASSERT_TRUE(rollup.HasValue()) << err;
+  std::sort(rollup.Value().begin(), rollup.Value().end());
+  EXPECT_EQ(rollup.Value(), (Rows{{-9999, -9999, 5},
+                                  {1, -9999, 3},
+                                  {1, 100, 1},
+                                  {1, 200, 2},
+                                  {2, -9999, 2},
+                                  {2, 200, 2}}));
+}
+
 }  // namespace tinylamb

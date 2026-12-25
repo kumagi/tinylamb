@@ -9134,6 +9134,11 @@ Schema InferUnnestOutputSchema(const SelSrc& source, TxnCtx& ctx) {
 StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(const SelStmt& select,
                                                   TxnCtx& ctx,
                                                   Plan* derived_plan_out) {
+  if (HasSetOps(select)) {
+    return StatusError(
+        SC::kNotImplemented,
+        "set operations are not supported in ExecuteUnnestSelect");
+  }
   vector<string> table_relations;
   table_relations.reserve(select.Sources().size());
   unordered_map<string, string> table_aliases;
@@ -11504,8 +11509,9 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       return std::move(*res);
     }
   }
-  const bool sources_setop_safe =
-      rg::all_of(sel.Sources(), [](const SelSrc& s) { return !s.is_lateral; });
+  const bool has_setop =
+      !sel.UnionAll().empty() || (sel.GetSetOperationTree() != nullptr &&
+                                  sel.GetSetOperationTree()->grouped);
   const bool had_union_all =
       !sel.UnionAll().empty() &&
       (sel.SetOperationKinds().size() < sel.UnionAll().size() ||
@@ -11522,13 +11528,18 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
        rg::all_of(sel.WithQueries(), [&](const auto& kv) {
          return static_cast<bool>(kv.second);
        }));
-  if (!sel.UnionAll().empty() && setop_with_ok && sources_setop_safe) {
+  if (has_setop && setop_with_ok) {
     if (!tried_logical_select || merged_union_branches) {
       if (auto res = try_optimize_logical_select(); res.has_value()) {
         return std::move(*res);
       }
     }
     return ExecuteSetOperation(sel, ctx, derived_plan_out);
+  }
+  if (has_setop) {
+    return FailCode(&last_error_, Status::kNotImplemented,
+                    "set operation with this clause combination is not "
+                    "supported");
   }
   if (has_vector_search) {
     // Fallback only when a non-VECTOR_SEARCH construct in the enclosing SELECT
