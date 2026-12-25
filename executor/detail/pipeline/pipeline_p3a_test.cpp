@@ -8861,5 +8861,87 @@ TEST(PipelineP3aTest,
   ASSERT_SUCCESS(r.Abort());
 }
 
+TEST(PipelineP3aTest, SingleWorkerTlcsRuntimeFilterCapsFullScanFallbackAt64K) {
+  const std::string db_name = "tlcs_rf_cap_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  const Schema small_sc("t_small", {Column("k", ValueType::kInt64),
+                                    Column("v", ValueType::kInt64)});
+  const Schema big_sc("t_big", {Column("k", ValueType::kInt64),
+                                Column("v", ValueType::kInt64)});
+  constexpr int64_t kSmallRows = 2000;
+  constexpr int64_t kBigRows = 70000;
+  {
+    auto w = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, ts, db->CreateTable(w, small_sc));
+    ASSIGN_OR_ASSERT_FAIL(Table, tb, db->CreateTable(w, big_sc));
+    for (int64_t i = 0; i < kSmallRows; ++i) {
+      ASSERT_SUCCESS(
+          ts.Insert(w.txn_, Row({Value(i), Value(i * 3)})).GetStatus());
+    }
+    for (int64_t i = 0; i < kBigRows; ++i) {
+      ASSERT_SUCCESS(
+          tb.Insert(w.txn_, Row({Value(i), Value(i * 3)})).GetStatus());
+    }
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  {
+    auto stx = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(stx, "t_small", false, true, false));
+    ASSERT_SUCCESS(db->CompactTableToTlcs(stx, "t_big", false, true, false));
+    ASSERT_SUCCESS(stx.PreCommit());
+  }
+
+  RuntimeFilterBuilder rf_builder;
+  for (int64_t k = 100; k < 200; ++k) rf_builder.Observe(k);
+  const auto rf = rf_builder.Build();
+  ASSERT_NE(rf, nullptr);
+
+  auto reader = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, ts, reader.GetTable("t_small"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tb, reader.GetTable("t_big"));
+  ASSERT_NE(ts->GetBackingTlcsStore(), nullptr);
+  ASSERT_NE(tb->GetBackingTlcsStore(), nullptr);
+
+  auto run_scan = [&](Table* tbl, const Schema& sc, std::string* explain_out) {
+    ParallelTableScanSource scan(tbl, sc);
+    EXPECT_TRUE(scan.AttachRuntimeFilter(rf, 0, ValueType::kInt64));
+    PipelineContext ctx(&reader, QueryMemoryGrant{}, /*dop=*/1);
+    EXPECT_SUCCESS(scan.OpenParallel(&ctx, 1));
+    std::ostringstream oss;
+    scan.DumpExplain(oss, 0);
+    *explain_out = oss.str();
+    size_t count = 0;
+    int64_t sum = 0;
+    DataChunk chunk;
+    while (true) {
+      auto more = TestNextChunkParallel(scan, &ctx, 0, &chunk, 1024);
+      EXPECT_SUCCESS(more.GetStatus());
+      if (!more.HasValue() || !more.Value()) break;
+      for (size_t r = 0; r < chunk.Size(); ++r) {
+        ++count;
+        sum += chunk.RowAt(r)[1].AsInt64();
+      }
+    }
+    return std::pair<size_t, int64_t>{count, sum};
+  };
+
+  std::string small_explain;
+  std::string big_explain;
+  const auto [small_cnt, small_sum] =
+      run_scan(ts.get(), small_sc, &small_explain);
+  const auto [big_cnt, big_sum] = run_scan(tb.get(), big_sc, &big_explain);
+
+  EXPECT_NE(small_explain.find("0 morsels)"), std::string::npos)
+      << small_explain;
+  EXPECT_EQ(big_explain.find("0 morsels)"), std::string::npos) << big_explain;
+  EXPECT_EQ(small_cnt, 100U);
+  EXPECT_EQ(big_cnt, 100U);
+  EXPECT_EQ(small_sum, big_sum);
+  EXPECT_EQ(big_sum, 44850);
+  ASSERT_SUCCESS(reader.Abort());
+}
+
 }  // namespace
 }  // namespace tinylamb

@@ -3477,20 +3477,24 @@ Status ParallelTableScanSource::OpenParallel(PipelineContext* ctx,
       table_->GetBackingTlcsStore() != nullptr &&
       (!runtime_filters_.empty() || !composite_runtime_filters_.empty()) &&
       row_filter_ == nullptr) {
-    TableScanOptions opts;
-    opts.projection = projection_;
-    opts.peek_compares = peek_compares_.empty() ? nullptr : &peek_compares_;
-    opts.typed_batches_only = false;
-    opts.grant = &ctx->grant;
-    active_workers_ = 1;
-    workers_.clear();
-    workers_.resize(1);
-    Iterator& it =
-        workers_[0].iter.emplace(table_->BeginFullScan(ctx->txn->txn_, opts));
-    AttachFiltersToIterator(&it);
-    use_full_scan_tlcs_ = true;
-    opened_ = true;
-    return Status::kSuccess;
+    if (const auto rows =
+            relational_detail::SnapshotRowCount(*table_, ctx->txn->txn_);
+        rows && *rows < 65536) {
+      TableScanOptions opts;
+      opts.projection = projection_;
+      opts.peek_compares = peek_compares_.empty() ? nullptr : &peek_compares_;
+      opts.typed_batches_only = false;
+      opts.grant = &ctx->grant;
+      active_workers_ = 1;
+      workers_.clear();
+      workers_.resize(1);
+      Iterator& it =
+          workers_[0].iter.emplace(table_->BeginFullScan(ctx->txn->txn_, opts));
+      AttachFiltersToIterator(&it);
+      use_full_scan_tlcs_ = true;
+      opened_ = true;
+      return Status::kSuccess;
+    }
   }
   if (composite_runtime_filters_.empty() && ctx != nullptr &&
       ctx->txn != nullptr) {
