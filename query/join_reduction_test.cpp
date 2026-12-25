@@ -9,6 +9,7 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "common/random_string.hpp"
@@ -55,6 +56,10 @@ std::unique_ptr<SelectStatement> ParseSelect(const std::string& sql) {
   return std::unique_ptr<SelectStatement>(
       dynamic_cast<SelectStatement*>(statement.release()));
 }
+
+// EXPLAIN never prints the logical join kind; a surviving FULL OUTER join is
+// visible only as its physical operator label (`HashJoinKindName`).
+constexpr std::string_view kFullJoinLabel = "FullHashJoin";
 
 class JoinReductionExplainTest : public ::testing::Test {
  protected:
@@ -207,7 +212,7 @@ TEST_F(JoinReductionExplainTest, FullNonRejectingFilterKeepsFullJoin) {
       "ON c.customer_id = o.customer_id "
       "WHERE COALESCE(o.amount, 0) = 0");
   EXPECT_EQ(plan.find("rbo:outer_join_reduce_tree"), std::string::npos) << plan;
-  EXPECT_NE(plan.find("FullOuter"), std::string::npos) << plan;
+  EXPECT_NE(plan.find(kFullJoinLabel), std::string::npos) << plan;
 }
 
 TEST_F(JoinReductionExplainTest, ComplexNullAcceptingFilterKeepsLeftJoin) {
@@ -401,7 +406,7 @@ TEST_F(JoinReductionExplainTest, FullJoinDemotesToLeftRightOrInnerBySide) {
     EXPECT_EQ(plan.find("rbo:outer_join_reduce_tree") != std::string::npos,
               tc.expect_reduced)
         << plan;
-    EXPECT_EQ(plan.find("FullOuter") != std::string::npos, tc.expect_full)
+    EXPECT_EQ(plan.find(kFullJoinLabel) != std::string::npos, tc.expect_full)
         << plan;
   }
 }
@@ -439,7 +444,7 @@ TEST_F(JoinReductionExplainTest, NestedJoinGroupCascadesNullRejection) {
     EXPECT_EQ(plan.find("rbo:outer_join_reduce_tree") != std::string::npos,
               tc.expect_reduced)
         << plan;
-    EXPECT_EQ(plan.find("FullOuter") != std::string::npos, tc.expect_full)
+    EXPECT_EQ(plan.find(kFullJoinLabel) != std::string::npos, tc.expect_full)
         << plan;
   }
 }
