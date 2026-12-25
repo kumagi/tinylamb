@@ -1234,15 +1234,26 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
           }
           set_checked_err(f, child_err, child_err_s, f.unchecked);
           if (li.type == ValueType::kInt64 && ri.type == ValueType::kInt64) {
+            auto singleton_int =
+                [&](uint32_t id,
+                    const ScalarInstFacts& sf) -> std::optional<int64_t> {
+              if (auto iv = Int64ImmValue(program, id)) return iv;
+              if (sf.range_strength != FactStrength::kNone &&
+                  !sf.int_range.is_empty &&
+                  sf.int_range.lo == sf.int_range.hi) {
+                return sf.int_range.lo;
+              }
+              return std::nullopt;
+            };
             if (inst.op == BinaryOperation::kMultiply) {
-              if (auto rv = Int64ImmValue(program, inst.rhs))
+              if (auto rv = singleton_int(inst.rhs, rf))
                 f.pow2_shift = PositivePow2Shift(*rv);
               if (f.pow2_shift == ScalarInstFacts::kNoPow2Shift) {
-                if (auto lv = Int64ImmValue(program, inst.lhs))
+                if (auto lv = singleton_int(inst.lhs, lf))
                   f.pow2_shift = PositivePow2Shift(*lv);
               }
             } else if (inst.op == BinaryOperation::kModulo) {
-              if (auto rv = Int64ImmValue(program, inst.rhs)) {
+              if (auto rv = singleton_int(inst.rhs, rf)) {
                 f.pow2_shift = PositivePow2Shift(*rv);
               }
             }
@@ -1396,6 +1407,10 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
           set_checked_err(f, child_err, child_err_s, f.unchecked);
           if (auto rv = Int64ImmValue(program, inst.rhs)) {
             f.pow2_shift = PositivePow2Shift(*rv);
+          } else if (rf.range_strength != FactStrength::kNone &&
+                     !rf.int_range.is_empty &&
+                     rf.int_range.lo == rf.int_range.hi) {
+            f.pow2_shift = PositivePow2Shift(rf.int_range.lo);
           }
           break;
         }

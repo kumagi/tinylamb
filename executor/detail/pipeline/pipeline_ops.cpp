@@ -3900,6 +3900,187 @@ void UpdateIntZoneMap(ZoneMap* zone, ValueType type, bool is_unsigned,
   }
 }
 
+void UpdateDoubleZoneMap(ZoneMap* zone, const double* values,
+                         const uint8_t* nulls, size_t count) {
+  if (zone == nullptr || count == 0) {
+    return;
+  }
+  double mn = std::numeric_limits<double>::infinity();
+  double mx = -std::numeric_limits<double>::infinity();
+  bool has_bounds = false;
+  bool saw_nan = false;
+  size_t null_cnt = 0;
+  size_t non_null = 0;
+  for (size_t i = 0; i < count; ++i) {
+    if (nulls != nullptr && nulls[i] != 0U) {
+      ++null_cnt;
+    } else {
+      const double v = values[i];
+      if (std::isnan(v)) {
+        saw_nan = true;
+      } else {
+        if (!has_bounds) {
+          mn = mx = v;
+          has_bounds = true;
+        } else {
+          if (v < mn) mn = v;
+          if (v > mx) mx = v;
+        }
+      }
+      ++non_null;
+    }
+  }
+  if (null_cnt > 0) {
+    zone->AddNulls(null_cnt);
+  }
+  if (non_null > 0) {
+    zone->AddDoubleRange(mn, mx, has_bounds, saw_nan, non_null);
+  }
+}
+
+Status PreserveMonotoneZoneMaps(const TileView& src,
+                                std::span<const size_t> col_map,
+                                TileArena& arena, TileView* dst) {
+  if (!TileHasZoneMaps(src) || dst == nullptr || dst->Empty()) {
+    return Status::kSuccess;
+  }
+  const size_t out_cols = dst->ColumnCount();
+  std::vector<const ZoneMap*> out_zms(out_cols, nullptr);
+  bool any_zm = false;
+  for (size_t c = 0; c < out_cols; ++c) {
+    const size_t sc = col_map.empty() ? c : col_map[c];
+    if (sc >= src.ColumnCount()) continue;
+    const ZoneMap* zm = src.ZoneMapAt(sc);
+    if (!zm || !zm->EnvelopeTrusted() || zm->ValueCount() == 0 ||
+        !zm->Minimum() || !zm->Maximum() ||
+        zm->Minimum()->type != zm->Maximum()->type) {
+      continue;
+    }
+    const ValueType vt = zm->Minimum()->type;
+    if (vt == ValueType::kInt64 || vt == ValueType::kDate ||
+        vt == ValueType::kTime) {
+      if (zm->Minimum()->IsUnsigned() || zm->Maximum()->IsUnsigned()) continue;
+    } else if (vt == ValueType::kDouble) {
+      if (zm->HasNan() || !std::isfinite(zm->Minimum()->value.double_value) ||
+          !std::isfinite(zm->Maximum()->value.double_value)) {
+        continue;
+      }
+    } else {
+      continue;
+    }
+    const TileColumnView& dcol = dst->Col(c);
+    const size_t n = dst->PhysicalSize();
+    const size_t out_nulls = (zm->NullCount() == 0 || !dcol.HasNulls())
+                                 ? 0U
+                                 : std::min<size_t>(dcol.null_count, n);
+    const size_t out_vals = n - out_nulls;
+    ASSIGN_OR_RETURN(ZoneMap*, oz, arena.AllocZoneMaps(1));
+    if (out_nulls > 0) oz->AddNulls(out_nulls);
+    if (out_vals > 0) {
+      if (vt == ValueType::kDate) {
+        oz->AddDateRange(zm->Minimum()->value.int_value,
+                         zm->Maximum()->value.int_value, out_vals);
+      } else if (vt == ValueType::kDouble) {
+        oz->AddDoubleRange(zm->Minimum()->value.double_value,
+                           zm->Maximum()->value.double_value,
+                           /*has_bounds=*/true, /*saw_nan=*/false, out_vals);
+      } else {
+        oz->AddIntRange(zm->Minimum()->value.int_value,
+                        zm->Maximum()->value.int_value, out_vals);
+      }
+    }
+    out_zms[c] = oz;
+    any_zm = true;
+  }
+  if (any_zm) {
+    dst->SetZoneMaps(std::move(out_zms));
+  }
+  return Status::kSuccess;
+}
+
+Status AttachNumericZoneMaps(TileArena& arena, TileView* tile) {
+  if (tile == nullptr || tile->PhysicalSize() == 0 || TileHasZoneMaps(*tile)) {
+    return Status::kSuccess;
+  }
+  const uint32_t phys_n = tile->PhysicalSize();
+  const size_t ncols = tile->ColumnCount();
+  std::vector<const ZoneMap*> zms(ncols, nullptr);
+  bool any_zm = false;
+  for (size_t c = 0; c < ncols; ++c) {
+    const TileColumnView& col = tile->Col(c);
+    if (col.encoding != TileEncoding::kFlat || col.data == nullptr) continue;
+    const ValueType vt = col.logical_type;
+    const bool is_int = (vt == ValueType::kInt64 || vt == ValueType::kDate ||
+                         vt == ValueType::kTime) &&
+                        !col.IsUnsigned() &&
+                        col.phys_type.kind == PhysTypeKind::kI64;
+    const bool is_dbl =
+        (vt == ValueType::kDouble && col.phys_type.kind == PhysTypeKind::kF64);
+    if (!is_int && !is_dbl) continue;
+    ASSIGN_OR_RETURN(ZoneMap*, oz, arena.AllocZoneMaps(1));
+    const bool has_nulls = col.HasNulls();
+    if (is_int) {
+      const auto* vals = col.As<int64_t>();
+      int64_t mn = std::numeric_limits<int64_t>::max();
+      int64_t mx = std::numeric_limits<int64_t>::min();
+      size_t null_cnt = 0;
+      size_t non_null = 0;
+      for (uint32_t r = 0; r < phys_n; ++r) {
+        if (has_nulls && col.IsNullPhysical(r)) {
+          ++null_cnt;
+        } else {
+          mn = std::min(mn, vals[r]);
+          mx = std::max(mx, vals[r]);
+          ++non_null;
+        }
+      }
+      if (null_cnt > 0) oz->AddNulls(null_cnt);
+      if (non_null > 0) {
+        if (vt == ValueType::kDate) {
+          oz->AddDateRange(mn, mx, non_null);
+        } else {
+          oz->AddIntRange(mn, mx, non_null);
+        }
+      }
+    } else {
+      const auto* vals = col.As<double>();
+      double mn = std::numeric_limits<double>::infinity();
+      double mx = -std::numeric_limits<double>::infinity();
+      bool has_bounds = false;
+      bool saw_nan = false;
+      size_t null_cnt = 0;
+      size_t non_null = 0;
+      for (uint32_t r = 0; r < phys_n; ++r) {
+        if (has_nulls && col.IsNullPhysical(r)) {
+          ++null_cnt;
+        } else {
+          const double v = vals[r];
+          if (std::isnan(v)) {
+            saw_nan = true;
+          } else if (!has_bounds) {
+            mn = mx = v;
+            has_bounds = true;
+          } else {
+            if (v < mn) mn = v;
+            if (v > mx) mx = v;
+          }
+          ++non_null;
+        }
+      }
+      if (null_cnt > 0) oz->AddNulls(null_cnt);
+      if (non_null > 0) {
+        oz->AddDoubleRange(mn, mx, has_bounds, saw_nan, non_null);
+      }
+    }
+    zms[c] = oz;
+    any_zm = true;
+  }
+  if (any_zm) {
+    tile->SetZoneMaps(std::move(zms));
+  }
+  return Status::kSuccess;
+}
+
 }  // namespace
 
 struct ParallelTableScanSource::ScanTileWriter {
@@ -3946,7 +4127,8 @@ struct ParallelTableScanSource::ScanTileWriter {
       c.collation = static_cast<Collation>(sc.GetCollation());
       c.is_bool = (t == ValueType::kInt64) && sc.IsBool();
       c.is_unsigned = is_u;
-      c.want_zone = (t == ValueType::kInt64 || t == ValueType::kDate);
+      c.want_zone = (t == ValueType::kInt64 || t == ValueType::kDate ||
+                     t == ValueType::kDouble);
       cols_.push_back(std::move(c));
     }
     positions_ = nullptr;
@@ -4210,6 +4392,10 @@ struct ParallelTableScanSource::ScanTileWriter {
         }
       }
     }
+    if (c.want_zone) {
+      RETURN_IF_FAIL(EnsureZone(c));
+      UpdateDoubleZoneMap(c.zone, dst, nulls, count);
+    }
     return Status::kSuccess;
   }
 
@@ -4433,14 +4619,46 @@ struct ParallelTableScanSource::ScanTileWriter {
         double* dst = c.writer.DataAs<double>() + rows_;
         const bool flat = scol.encoding == TileEncoding::kFlat;
         const double* raw = flat ? scol.As<double>() : nullptr;
+        double mn = std::numeric_limits<double>::infinity();
+        double mx = -std::numeric_limits<double>::infinity();
+        bool has_bounds = false;
+        bool saw_nan = false;
+        size_t null_cnt = 0;
+        size_t non_null = 0;
+        if (c.want_zone) {
+          RETURN_IF_FAIL(EnsureZone(c));
+        }
         for (uint32_t i = 0; i < n; ++i) {
           const uint32_t pr = src.MapRow(sel[i]);
           if (pr == kNullRowIndex || (has_nulls && scol.IsNullPhysical(pr))) {
             tile_detail::SetNullBit(bm, rows_ + i);
             dst[i] = 0.0;
             ++c.null_count;
+            ++null_cnt;
           } else {
-            dst[i] = flat ? raw[pr] : tile_detail::ReadDoublePhysical(scol, pr);
+            const double v =
+                flat ? raw[pr] : tile_detail::ReadDoublePhysical(scol, pr);
+            dst[i] = v;
+            if (c.want_zone) {
+              if (std::isnan(v)) {
+                saw_nan = true;
+              } else if (!has_bounds) {
+                mn = mx = v;
+                has_bounds = true;
+              } else {
+                if (v < mn) mn = v;
+                if (v > mx) mx = v;
+              }
+              ++non_null;
+            }
+          }
+        }
+        if (c.want_zone) {
+          if (null_cnt > 0) {
+            c.zone->AddNulls(null_cnt);
+          }
+          if (non_null > 0) {
+            c.zone->AddDoubleRange(mn, mx, has_bounds, saw_nan, non_null);
           }
         }
       } else {
@@ -4821,6 +5039,10 @@ Status ParallelTableScanSource::PackTypedBatchToTile(TypedCellBatch* batch,
           }
         }
       }
+      ASSIGN_OR_RETURN(ZoneMap*, zm, arena.AllocZoneMaps(1));
+      UpdateDoubleZoneMap(zm, dst, null_ptr, count);
+      zone_maps[col] = zm;
+      any_zone = true;
       cols.push_back(writer.Commit(count_u32, null_count));
     } else {
       const bool is_unsigned =
@@ -8248,32 +8470,53 @@ StatusOr<bool> ParallelTableScanSource::NextTileTlcsPinFast(
           (*zm_holder)[oc].AddNulls(null_count);
         } else if ((col_type == ValueType::kInt64 ||
                     col_type == ValueType::kTime) &&
-                   !sc.IsUnsigned() && chunk.has_min_max &&
-                   chunk.min_int <= chunk.max_int) {
+                   !sc.IsUnsigned()) {
           RETURN_IF_FAIL(ensure_zm(oc));
-          if (null_count > 0) {
-            (*zm_holder)[oc].AddNulls(null_count);
-          }
-          (*zm_holder)[oc].AddIntRange(chunk.min_int, chunk.max_int, non_null);
-        } else if (col_type == ValueType::kDate && chunk.has_min_max &&
-                   chunk.min_int <= chunk.max_int) {
-          RETURN_IF_FAIL(ensure_zm(oc));
-          if (null_count > 0) {
-            (*zm_holder)[oc].AddNulls(null_count);
-          }
-          (*zm_holder)[oc].AddDateRange(chunk.min_int, chunk.max_int, non_null);
-        } else if (col_type == ValueType::kDouble && chunk.has_double_min_max) {
-          const bool has_bounds = !std::isnan(chunk.min_double) &&
-                                  !std::isnan(chunk.max_double) &&
-                                  chunk.min_double <= chunk.max_double;
-          if (has_bounds || chunk.has_nan) {
-            RETURN_IF_FAIL(ensure_zm(oc));
+          if (chunk.has_min_max && chunk.min_int <= chunk.max_int) {
             if (null_count > 0) {
               (*zm_holder)[oc].AddNulls(null_count);
             }
-            (*zm_holder)[oc].AddDoubleRange(chunk.min_double, chunk.max_double,
-                                            has_bounds, chunk.has_nan,
-                                            non_null);
+            (*zm_holder)[oc].AddIntRange(chunk.min_int, chunk.max_int,
+                                         non_null);
+          } else {
+            UpdateIntZoneMap(
+                &(*zm_holder)[oc], col_type, /*is_unsigned=*/false,
+                chunk.int_cells.data() + r0,
+                chunk.has_null ? (chunk.nulls.data() + r0) : nullptr, take);
+          }
+        } else if (col_type == ValueType::kDate) {
+          RETURN_IF_FAIL(ensure_zm(oc));
+          if (chunk.has_min_max && chunk.min_int <= chunk.max_int) {
+            if (null_count > 0) {
+              (*zm_holder)[oc].AddNulls(null_count);
+            }
+            (*zm_holder)[oc].AddDateRange(chunk.min_int, chunk.max_int,
+                                          non_null);
+          } else {
+            UpdateIntZoneMap(
+                &(*zm_holder)[oc], col_type, /*is_unsigned=*/false,
+                chunk.int_cells.data() + r0,
+                chunk.has_null ? (chunk.nulls.data() + r0) : nullptr, take);
+          }
+        } else if (col_type == ValueType::kDouble) {
+          if (chunk.has_double_min_max) {
+            const bool has_bounds = !std::isnan(chunk.min_double) &&
+                                    !std::isnan(chunk.max_double) &&
+                                    chunk.min_double <= chunk.max_double;
+            if (has_bounds || chunk.has_nan) {
+              RETURN_IF_FAIL(ensure_zm(oc));
+              if (null_count > 0) {
+                (*zm_holder)[oc].AddNulls(null_count);
+              }
+              (*zm_holder)[oc].AddDoubleRange(chunk.min_double,
+                                              chunk.max_double, has_bounds,
+                                              chunk.has_nan, non_null);
+            }
+          } else {
+            RETURN_IF_FAIL(ensure_zm(oc));
+            UpdateDoubleZoneMap(
+                &(*zm_holder)[oc], static_cast<const double*>(cv.data),
+                chunk.has_null ? (chunk.nulls.data() + r0) : nullptr, take);
           }
         }
       }
@@ -8454,6 +8697,7 @@ StatusOr<bool> ParallelTableScanSource::NextTileWorker(
     RETURN_IF_FAIL(TileView::GatherInto(
         w.pending_tile, std::span<const uint32_t>(idx.data(), take), arena, out,
         {}, /*copy_strings=*/true, /*preserve_dict=*/true));
+    RETURN_IF_FAIL(PreserveMonotoneZoneMaps(w.pending_tile, {}, arena, out));
     w.pending_tile_cursor += take;
     if (w.pending_tile_cursor >= total) {
       w.pending_tile_cursor = 0;
@@ -8476,6 +8720,8 @@ StatusOr<bool> ParallelTableScanSource::NextTileWorker(
                         /*release=*/w.eof);
           return fst;
         }
+        RETURN_IF_FAIL(
+            AttachNumericZoneMaps(w.pending_tile_arena, &w.pending_tile));
       }
     }
     return drain_pending_tile(limit);
@@ -8486,6 +8732,9 @@ StatusOr<bool> ParallelTableScanSource::NextTileWorker(
     ASSIGN_OR_RETURN(size_t, committed,
                      w.pending_rows.Flush(arena, out, max_rows, &pending_schema,
                                           capture_positions_, &ctx->grant));
+    if (committed > 0) {
+      RETURN_IF_FAIL(AttachNumericZoneMaps(arena, out));
+    }
     return committed > 0;
   }
   if ((w.pending_tile_builder.Active() && !w.pending_tile_builder.Empty()) ||
@@ -8639,6 +8888,9 @@ StatusOr<bool> ParallelTableScanSource::NextTileWorker(
           size_t, committed,
           w.pending_rows.Flush(arena, out, batch_cap, &EmitSchema(),
                                capture_positions_, &ctx->grant));
+      if (committed > 0) {
+        RETURN_IF_FAIL(AttachNumericZoneMaps(arena, out));
+      }
       return committed > 0;
     }
     w.pending_rows.Release();
@@ -8801,6 +9053,8 @@ StatusOr<bool> ParallelTableScanSource::NextTileWorker(
                   w.typed_tile, w.filter_sel, arena, out, {},
                   /*copy_strings=*/true, /*preserve_dict=*/true);
               if (gst.ok()) {
+                RETURN_IF_FAIL(
+                    PreserveMonotoneZoneMaps(w.typed_tile, {}, arena, out));
                 full_swap = true;
               } else {
                 if (stash_selected(/*projected=*/true).ok() &&
@@ -10262,12 +10516,21 @@ Status InterpretNumericRoots(const TileView& input,
 }
 
 namespace {
-bool BatchSatisfiesGuardedStage(const TileView& input,
-                                std::span<const size_t> slot_inputs,
-                                const GuardedStageKernel& gs) {
-  if (gs.bounds.size() != slot_inputs.size()) return false;
-  for (size_t s = 0; s < gs.bounds.size(); ++s) {
-    const auto& sb = gs.bounds[s];
+bool BatchSatisfiesSlotBounds(
+    const TileView& input, std::span<const size_t> slot_inputs,
+    std::span<const int64_t> literals,
+    std::span<const GuardedStageKernel::SlotBound> bounds,
+    std::span<const int64_t> expected_literals) {
+  if (bounds.size() != slot_inputs.size()) return false;
+  if (!expected_literals.empty()) {
+    if (literals.size() < expected_literals.size() ||
+        !std::equal(expected_literals.begin(), expected_literals.end(),
+                    literals.begin())) {
+      return false;
+    }
+  }
+  for (size_t s = 0; s < bounds.size(); ++s) {
+    const auto& sb = bounds[s];
     if (!sb.active) continue;
     const ZoneMap* zm = input.ZoneMapAt(slot_inputs[s]);
     if (!zm || !zm->EnvelopeTrusted() || (sb.no_null && zm->NullCount() != 0))
@@ -10289,6 +10552,150 @@ bool BatchSatisfiesGuardedStage(const TileView& input,
   }
   return true;
 }
+}  // namespace
+
+bool BatchSatisfiesGuardedStage(const TileView& input,
+                                std::span<const size_t> slot_inputs,
+                                std::span<const int64_t> literals,
+                                const GuardedStageKernel& gs) {
+  return BatchSatisfiesSlotBounds(input, slot_inputs, literals, gs.bounds,
+                                  gs.frame_literals);
+}
+
+bool BatchSatisfiesFrameGuards(
+    const TileView& input,
+    std::span<const std::span<const size_t>> frame_inputs,
+    std::span<const std::span<const int64_t>> frame_literals,
+    std::span<const GuardedStageKernel::FrameGuardSpec> specs) {
+  if (frame_inputs.size() != specs.size() ||
+      frame_literals.size() != specs.size()) {
+    return false;
+  }
+  for (size_t fi = 0; fi < specs.size(); ++fi) {
+    if (!BatchSatisfiesSlotBounds(input, frame_inputs[fi], frame_literals[fi],
+                                  specs[fi].bounds, specs[fi].frame_literals)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool CollectFrameInputGuards(const TileView& input,
+                             const LambProjectionStage::Bound& bound,
+                             bool is_selection,
+                             std::vector<ZoneMap>* zm_storage,
+                             std::vector<Guard<const ZoneMap*>>* g_zms,
+                             GuardedStageKernel::FrameGuardSpec* spec,
+                             StageInputGuards* guard_out,
+                             bool* unlocks_fact_out) {
+  *unlocks_fact_out = false;
+  const size_t nslots = bound.stage.inputs.size();
+  zm_storage->clear();
+  zm_storage->resize(nslots);
+  g_zms->clear();
+  g_zms->reserve(nslots);
+  spec->bounds.assign(nslots, {});
+  spec->frame_literals.clear();
+  bool any_zm = false;
+  constexpr int64_t kSafeInt30 = int64_t{1} << 30;
+  constexpr int64_t kSafeIntQuarter = std::numeric_limits<int64_t>::max() / 4;
+  constexpr double kSafeDbl = 1e100;
+  for (size_t s = 0; s < nslots; ++s) {
+    const ZoneMap* zm = input.ZoneMapAt(bound.stage.inputs[s]);
+    const ZoneMap* active_zm = nullptr;
+    if (zm && zm->EnvelopeTrusted() && zm->ValueCount() > 0 && zm->Minimum() &&
+        zm->Maximum() && zm->Minimum()->type == zm->Maximum()->type) {
+      const ValueType vt = zm->Minimum()->type;
+      if (vt == ValueType::kInt64 || vt == ValueType::kDate ||
+          vt == ValueType::kTime) {
+        if (!zm->Minimum()->IsUnsigned() && !zm->Maximum()->IsUnsigned()) {
+          int64_t lo = zm->Minimum()->value.int_value;
+          int64_t hi = zm->Maximum()->value.int_value;
+          if (vt == ValueType::kDate) {
+            if (lo >= kDateMinDays && hi <= kDateMaxDays) {
+              lo = kDateMinDays;
+              hi = kDateMaxDays;
+            }
+          } else if (vt == ValueType::kInt64) {
+            if (lo >= 0 && hi <= 1) {
+              // Keep [0, 1] exact so bool_canonical can fire.
+            } else if (lo >= 0 && hi <= kSafeInt30) {
+              lo = 0;
+              hi = kSafeInt30;
+            } else if (lo >= -kSafeInt30 && hi <= kSafeInt30) {
+              lo = -kSafeInt30;
+              hi = kSafeInt30;
+            } else if (lo >= 0 && hi <= kSafeIntQuarter) {
+              lo = 0;
+              hi = kSafeIntQuarter;
+            }
+          }
+          // Include a dummy null in the widened synthetic ZoneMap so stage_opt
+          // never latches `kNotNull` from tile 0 (kHot gets non-null directly
+          // from `in.nulls == nullptr`), avoiding guard misses on later tiles.
+          ZoneMap& wz = (*zm_storage)[s];
+          wz.AddNulls(1);
+          if (vt == ValueType::kDate) {
+            wz.AddDateRange(lo, hi, 1);
+          } else {
+            wz.AddIntRange(lo, hi, 1);
+          }
+          spec->bounds[s] = {
+              .type = vt, .lo = lo, .hi = hi, .no_null = false, .active = true};
+          active_zm = &wz;
+          any_zm = true;
+        }
+      } else if (vt == ValueType::kDouble && !zm->HasNan() &&
+                 std::isfinite(zm->Minimum()->value.double_value) &&
+                 std::isfinite(zm->Maximum()->value.double_value)) {
+        double dlo = zm->Minimum()->value.double_value;
+        double dhi = zm->Maximum()->value.double_value;
+        if (dlo >= 0.0 && dhi <= kSafeDbl) {
+          dlo = 0.0;
+          dhi = kSafeDbl;
+        } else if (dlo >= -kSafeDbl && dhi <= kSafeDbl) {
+          dlo = -kSafeDbl;
+          dhi = kSafeDbl;
+        }
+        ZoneMap& wz = (*zm_storage)[s];
+        wz.AddNulls(1);
+        wz.AddDoubleRange(dlo, dhi, /*has_bounds=*/true, /*saw_nan=*/false, 1);
+        spec->bounds[s] = {.type = vt,
+                           .dlo = dlo,
+                           .dhi = dhi,
+                           .no_null = false,
+                           .active = true};
+        active_zm = &wz;
+        any_zm = true;
+      }
+    }
+    g_zms->emplace_back(active_zm);
+  }
+  const size_t nframe = std::min<size_t>(bound.literals.words.size(),
+                                         bound.stage.program.num_frame_slots);
+  if (nframe > 0) {
+    spec->frame_literals.assign(
+        bound.literals.words.begin(),
+        bound.literals.words.begin() + static_cast<std::ptrdiff_t>(nframe));
+  }
+  *guard_out = StageInputGuards{
+      .zone_maps = *g_zms,
+      .frame_literals = spec->frame_literals,
+  };
+  if (!any_zm) return false;
+  const auto analysis = AnalyzeLambScalar(
+      bound.stage.program, {.root_true_only = is_selection}, *guard_out);
+  *unlocks_fact_out =
+      analysis.used_zone_map_guard &&
+      std::ranges::any_of(analysis.facts, [](const auto& f) {
+        return f.unchecked == FactStrength::kGuarded ||
+               f.date_range_check_free == FactStrength::kGuarded ||
+               f.date_clamp_redundant == FactStrength::kGuarded ||
+               (f.range_strength == FactStrength::kGuarded &&
+                (!f.int_range.IsFull() || f.double_range.IsFiniteNoNan()));
+      });
+  return true;
+}
 
 void TryBuildGuardedStage(const TileView& input,
                           const LambProjectionStage::Bound& stage,
@@ -10296,56 +10703,16 @@ void TryBuildGuardedStage(const TileView& input,
                           bool compile_on_miss, const JitCompileSink& sink,
                           std::optional<GuardedStageKernel>* out) {
   if (platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT")) return;
-  const size_t nslots = stage.stage.inputs.size();
-  std::vector<const ZoneMap*> zms(nslots, nullptr);
+  std::vector<ZoneMap> zms;
   std::vector<Guard<const ZoneMap*>> g_zms;
-  std::vector<GuardedStageKernel::SlotBound> bounds(nslots);
-  bool any_zm = false;
-  g_zms.reserve(nslots);
-  for (size_t s = 0; s < nslots; ++s) {
-    const ZoneMap* zm = input.ZoneMapAt(stage.stage.inputs[s]);
-    if (zm && zm->EnvelopeTrusted() && zm->ValueCount() > 0 && zm->Minimum() &&
-        zm->Maximum() && zm->Minimum()->type == zm->Maximum()->type) {
-      const ValueType vt = zm->Minimum()->type;
-      if (vt == ValueType::kInt64 || vt == ValueType::kDate ||
-          vt == ValueType::kTime) {
-        if (zm->Minimum()->IsUnsigned() || zm->Maximum()->IsUnsigned()) {
-          g_zms.emplace_back(nullptr);
-          continue;
-        }
-        bounds[s] = {.type = vt,
-                     .lo = zm->Minimum()->value.int_value,
-                     .hi = zm->Maximum()->value.int_value,
-                     .no_null = zm->NullCount() == 0,
-                     .active = true};
-        zms[s] = zm;
-        any_zm = true;
-      } else if (vt == ValueType::kDouble && !zm->HasNan() &&
-                 std::isfinite(zm->Minimum()->value.double_value) &&
-                 std::isfinite(zm->Maximum()->value.double_value)) {
-        bounds[s] = {.type = vt,
-                     .dlo = zm->Minimum()->value.double_value,
-                     .dhi = zm->Maximum()->value.double_value,
-                     .no_null = zm->NullCount() == 0,
-                     .active = true};
-        zms[s] = zm;
-        any_zm = true;
-      }
-    }
-    g_zms.emplace_back(zms[s]);
+  GuardedStageKernel::FrameGuardSpec spec;
+  StageInputGuards guards;
+  bool guard_unlocks_fact = false;
+  if (!CollectFrameInputGuards(input, stage, is_selection, &zms, &g_zms, &spec,
+                               &guards, &guard_unlocks_fact) ||
+      !guard_unlocks_fact) {
+    return;
   }
-  if (!any_zm) return;
-  StageInputGuards guards{.zone_maps = g_zms};
-  const auto analysis = AnalyzeLambScalar(
-      stage.stage.program, {.root_true_only = is_selection}, guards);
-  const bool guard_unlocks_fact =
-      analysis.used_zone_map_guard &&
-      std::ranges::any_of(analysis.facts, [](const auto& f) {
-        return f.unchecked == FactStrength::kGuarded ||
-               f.date_range_check_free == FactStrength::kGuarded ||
-               f.date_clamp_redundant == FactStrength::kGuarded;
-      });
-  if (!guard_unlocks_fact) return;
   const LambScalar* prog_ptr = &stage.stage.program;
   auto gk = is_selection
                 ? (compile_on_miss ? JitInt64Kernels::CompileSelection(
@@ -10360,9 +10727,13 @@ void TryBuildGuardedStage(const TileView& input,
                              nullptr, {}, {}, sp, &guards));
   if (gk) {
     if (compile_on_miss) sink.RecordIfFresh(gk);
-    out->emplace(GuardedStageKernel{std::move(bounds), std::move(*gk)});
+    out->emplace(GuardedStageKernel{std::move(spec.bounds),
+                                    std::move(spec.frame_literals),
+                                    std::move(*gk)});
   }
 }
+
+namespace {
 
 bool TryBindEncodedStageInputs(
     const TileView& input, const LambProjectionStage::Item& stage,
@@ -12065,25 +12436,70 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
       filter->compiled_->threshold != SIZE_MAX) {
     if (filter->fused_project_.lock() == compiled_ &&
         filter->fused_decimals_ == flat_decimals) {
-      if (filter->fused_) native = true;
+      if (filter->fused_ || filter->fused_guarded_) native = true;
     } else if (filter->fused_lookup_project_.lock() != compiled_ ||
                filter->fused_lookup_decimals_ != flat_decimals) {
       filter->fused_lookup_project_ = compiled_;
       filter->fused_lookup_decimals_ = flat_decimals;
       if (!platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT")) {
-        auto cached = bind([&](const auto& programs, const auto& columns) {
-          const auto fused_sp = BuildPlannedStage(
-              &stage->stage.program, programs, {}, {}, {},
-              FilterSelectivityEstimate(filter->compiled_->estimate));
-          return JitInt64Kernels::LookupStage(programs, &stage->stage.program,
-                                              columns, decimal_frames,
-                                              &fused_sp);
-        });
-        if (cached) {
-          filter->fused_ = std::move(cached);
-          filter->fused_project_ = compiled_;
-          filter->fused_decimals_ = flat_decimals;
-          native = true;
+        if (flat_decimals.empty() && TileHasZoneMaps(input)) {
+          std::vector<const LambProjectionStage::Bound*> fused_frames;
+          fused_frames.push_back(stage);
+          if (projection.dag) {
+            fused_frames.push_back(&*projection.dag);
+          } else {
+            for (const auto& b : projection.outputs) {
+              if (auto* it = std::get_if<LambProjectionStage::Bound>(&b)) {
+                fused_frames.push_back(it);
+              }
+            }
+          }
+          const size_t nf = fused_frames.size();
+          std::vector<std::vector<ZoneMap>> zms(nf);
+          std::vector<std::vector<Guard<const ZoneMap*>>> g_zms(nf);
+          std::vector<GuardedStageKernel::FrameGuardSpec> specs(nf);
+          std::vector<StageInputGuards> frame_guards(nf);
+          bool any_unlocked = false;
+          for (size_t fi = 0; fi < nf; ++fi) {
+            bool unlocked = false;
+            (void)CollectFrameInputGuards(
+                input, *fused_frames[fi], /*is_selection=*/fi == 0, &zms[fi],
+                &g_zms[fi], &specs[fi], &frame_guards[fi], &unlocked);
+            any_unlocked |= unlocked;
+          }
+          if (any_unlocked) {
+            auto gcached = bind([&](const auto& programs, const auto& columns) {
+              const auto fused_sp = BuildPlannedStage(
+                  &stage->stage.program, programs, {}, {}, {},
+                  FilterSelectivityEstimate(filter->compiled_->estimate));
+              return JitInt64Kernels::LookupStage(
+                  programs, &stage->stage.program, columns, decimal_frames,
+                  &fused_sp, nullptr, frame_guards);
+            });
+            if (gcached) {
+              filter->fused_guarded_.emplace(MultiFrameGuardedKernel{
+                  std::move(specs), std::move(*gcached)});
+              filter->fused_project_ = compiled_;
+              filter->fused_decimals_ = flat_decimals;
+              native = true;
+            }
+          }
+        }
+        if (!native) {
+          auto cached = bind([&](const auto& programs, const auto& columns) {
+            const auto fused_sp = BuildPlannedStage(
+                &stage->stage.program, programs, {}, {}, {},
+                FilterSelectivityEstimate(filter->compiled_->estimate));
+            return JitInt64Kernels::LookupStage(programs, &stage->stage.program,
+                                                columns, decimal_frames,
+                                                &fused_sp);
+          });
+          if (cached) {
+            filter->fused_ = std::move(cached);
+            filter->fused_project_ = compiled_;
+            filter->fused_decimals_ = flat_decimals;
+            native = true;
+          }
         }
       }
     }
@@ -12425,18 +12841,84 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
   } else {
     const JitInt64Kernels* kernel = nullptr;
     if (filter) {
+      std::vector<const LambProjectionStage::Bound*> fused_frames;
+      std::vector<std::span<const size_t>> fused_inputs;
+      std::vector<std::span<const int64_t>> fused_lits;
+      if (flat_decimals.empty() && TileHasZoneMaps(input)) {
+        fused_frames.push_back(stage);
+        if (projection.dag) {
+          fused_frames.push_back(&*projection.dag);
+        } else {
+          for (const auto& b : projection.outputs) {
+            if (auto* it = std::get_if<LambProjectionStage::Bound>(&b)) {
+              fused_frames.push_back(it);
+            }
+          }
+        }
+        fused_inputs.reserve(fused_frames.size());
+        fused_lits.reserve(fused_frames.size());
+        for (const auto* f : fused_frames) {
+          fused_inputs.push_back(f->stage.inputs);
+          fused_lits.push_back(f->literals.words);
+        }
+      }
       if (allow_compile && (filter->fused_project_.lock() != compiled_ ||
                             filter->fused_decimals_ != flat_decimals)) {
+        filter->fused_.reset();
+        filter->fused_guarded_.reset();
         if (!platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT")) {
-          filter->fused_ = compile();
-          sink.RecordIfFresh(filter->fused_);
-        } else {
-          filter->fused_.reset();
+          bool built_guarded = false;
+          if (!fused_frames.empty()) {
+            const size_t nf = fused_frames.size();
+            std::vector<std::vector<ZoneMap>> zms(nf);
+            std::vector<std::vector<Guard<const ZoneMap*>>> g_zms(nf);
+            std::vector<GuardedStageKernel::FrameGuardSpec> specs(nf);
+            std::vector<StageInputGuards> frame_guards(nf);
+            bool any_unlocked = false;
+            for (size_t fi = 0; fi < nf; ++fi) {
+              bool unlocked = false;
+              (void)CollectFrameInputGuards(
+                  input, *fused_frames[fi], /*is_selection=*/fi == 0, &zms[fi],
+                  &g_zms[fi], &specs[fi], &frame_guards[fi], &unlocked);
+              any_unlocked |= unlocked;
+            }
+            if (any_unlocked) {
+              auto gk = bind([&](const auto& programs, const auto& columns) {
+                const auto fused_sp = BuildPlannedStage(
+                    &stage->stage.program, programs, {}, {}, {},
+                    FilterSelectivityEstimate(filter->compiled_->estimate));
+                return JitInt64Kernels::CompileStage(
+                    programs, &stage->stage.program, columns, decimal_frames,
+                    &fused_sp, nullptr, frame_guards);
+              });
+              if (gk) {
+                sink.RecordIfFresh(gk);
+                filter->fused_guarded_.emplace(
+                    MultiFrameGuardedKernel{std::move(specs), std::move(*gk)});
+                built_guarded = true;
+              }
+            }
+          }
+          if (!built_guarded) {
+            filter->fused_ = compile();
+            sink.RecordIfFresh(filter->fused_);
+          }
         }
         filter->fused_project_ = compiled_;
         filter->fused_decimals_ = flat_decimals;
       }
-      kernel = filter->fused_ ? &*filter->fused_ : nullptr;
+      if (filter->fused_guarded_ && !fused_frames.empty() &&
+          BatchSatisfiesFrameGuards(input, fused_inputs, fused_lits,
+                                    filter->fused_guarded_->frames)) {
+        kernel = &filter->fused_guarded_->kernel;
+      } else {
+        if (!filter->fused_ && allow_compile &&
+            !platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT")) {
+          filter->fused_ = compile();
+          sink.RecordIfFresh(filter->fused_);
+        }
+        kernel = filter->fused_ ? &*filter->fused_ : nullptr;
+      }
     } else if (flat_decimals.empty()) {
       const LambProjectionStage::Bound* single =
           projection.dag ? &*projection.dag
@@ -12458,6 +12940,7 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
         });
         if (projection.guarded_stage &&
             BatchSatisfiesGuardedStage(input, single->stage.inputs,
+                                       single->literals.words,
                                        *projection.guarded_stage)) {
           kernel = &projection.guarded_stage->kernel;
         }
@@ -12579,6 +13062,20 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
   RETURN_IF_FAIL(check());
   TileView batch;
   batch.SetColumns(count_u32, std::move(cols));
+  if (TileHasZoneMaps(input) && count_u32 > 0) {
+    std::vector<size_t> col_map(projection.outputs.size(), SIZE_MAX);
+    bool any_pass = false;
+    for (size_t i = 0; i < projection.outputs.size(); ++i) {
+      if (const auto* slot = std::get_if<size_t>(&projection.outputs[i])) {
+        col_map[i] = *slot;
+        any_pass = true;
+      }
+    }
+    if (any_pass) {
+      RETURN_IF_FAIL(
+          PreserveMonotoneZoneMaps(input, col_map, out_arena, &batch));
+    }
+  }
   if (out_pos != nullptr) {
     batch.SetPositions(out_pos);
   }
@@ -12622,18 +13119,21 @@ Status FilterOp::EvaluateSelection(PipelineContext* ctx,
       });
       if (compiled_->guarded_ready.load(std::memory_order_acquire) &&
           BatchSatisfiesGuardedStage(input, filter.stage.inputs,
+                                     filter.literals.words,
                                      *compiled_->guarded_stage)) {
         guarded_kernel = &compiled_->guarded_stage->kernel;
       }
     } else if (compiled_->guarded_ready.load(std::memory_order_acquire) &&
                BatchSatisfiesGuardedStage(input, filter.stage.inputs,
+                                          filter.literals.words,
                                           *compiled_->guarded_stage)) {
       guarded_kernel = &compiled_->guarded_stage->kernel;
     } else {
       TryBuildGuardedStage(input, filter, sp, /*is_selection=*/true,
                            /*compile_on_miss=*/false, sink, &hit_guarded);
-      if (hit_guarded && BatchSatisfiesGuardedStage(input, filter.stage.inputs,
-                                                    *hit_guarded)) {
+      if (hit_guarded &&
+          BatchSatisfiesGuardedStage(input, filter.stage.inputs,
+                                     filter.literals.words, *hit_guarded)) {
         guarded_kernel = &hit_guarded->kernel;
       }
     }
@@ -12778,6 +13278,7 @@ Status FilterOp::ProcessTilePassThrough(PipelineContext* ctx,
     RETURN_IF_FAIL(TileView::GatherInto(input, rows, arena, output, {},
                                         /*copy_strings=*/false,
                                         /*preserve_dict=*/true));
+    RETURN_IF_FAIL(PreserveMonotoneZoneMaps(input, {}, arena, output));
   }
   RecordBatch(input.Size(), *passed_through ? input.Size() : output->Size());
   return Status::kSuccess;
@@ -13123,8 +13624,10 @@ Status ProjectOp::ProcessTile(PipelineContext* ctx, const TileView& input,
       *output = std::move(projected);
       return Status::kSuccess;
     }
-    return projected.CompactInto(arena, output, /*copy_strings=*/false,
-                                 /*preserve_dict=*/true);
+    RETURN_IF_FAIL(projected.CompactInto(arena, output, /*copy_strings=*/false,
+                                         /*preserve_dict=*/true));
+    return PreserveMonotoneZoneMaps(input, compiled_->direct_cols, arena,
+                                    output);
   }
   if (!compiled_->outputs.empty() && TileHasLayout(input, input_schema_)) {
     return EvaluateColumns(ctx, input, arena, output);

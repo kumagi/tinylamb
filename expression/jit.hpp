@@ -117,7 +117,8 @@ class JitInt64Kernels {
       const LambScalar* filter = nullptr, LambScalar::Columns columns = {},
       LambScalar::DecimalInputs decimal_inputs = {},
       const StageProgram* stage = nullptr,
-      const StageInputGuards* guards = nullptr);
+      const StageInputGuards* guards = nullptr,
+      std::span<const StageInputGuards> frame_guards = {});
   // Non-compiling, non-blocking cache-hit lookups (R4b). Return a pinned
   // handle and refresh LRU only if a matching kernel is already resident;
   // never start or wait on LLVM compilation.
@@ -138,7 +139,8 @@ class JitInt64Kernels {
       const LambScalar* filter = nullptr, LambScalar::Columns columns = {},
       LambScalar::DecimalInputs decimal_inputs = {},
       const StageProgram* stage = nullptr,
-      const StageInputGuards* guards = nullptr);
+      const StageInputGuards* guards = nullptr,
+      std::span<const StageInputGuards> frame_guards = {});
   // Bind one Output per compiled projection in program order. A single
   // multi-root program binds one Output per root in declared order and
   // takes its row and literal inputs only from the first descriptor.
@@ -223,11 +225,13 @@ class JitInt64Kernels {
   [[nodiscard]] static std::optional<JitInt64Kernels> CompileReduceStage(
       std::span<const StageAggBinding> aggs,
       std::span<const LambScalar* const> exprs = {},
-      const LambScalar* filter = nullptr, const StageProgram* stage = nullptr);
+      const LambScalar* filter = nullptr, const StageProgram* stage = nullptr,
+      std::span<const StageInputGuards> frame_guards = {});
   [[nodiscard]] static std::optional<JitInt64Kernels> LookupReduceStage(
       std::span<const StageAggBinding> aggs,
       std::span<const LambScalar* const> exprs = {},
-      const LambScalar* filter = nullptr, const StageProgram* stage = nullptr);
+      const LambScalar* filter = nullptr, const StageProgram* stage = nullptr,
+      std::span<const StageInputGuards> frame_guards = {});
   // Sentinel returned by `RunReduceStage` while an async M12 compile is in
   // flight or queued (distinct from `UINT64_MAX` runtime bailout).
   static constexpr uint64_t kReducePending =

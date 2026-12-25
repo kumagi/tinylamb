@@ -3230,7 +3230,8 @@ struct JitInt64Kernels::Impl : std::enable_shared_from_this<Impl> {
                       bool compile_on_miss = true,
                       const StageProgram* stage = nullptr,
                       const StageInputGuards* guards = nullptr,
-                      span<const StageAggBinding> reduce_aggs = {});
+                      span<const StageAggBinding> reduce_aggs = {},
+                      span<const StageInputGuards> frame_guards = {});
 #ifdef TINYLAMB_HAS_LLVM
   StageFn CompileVariantUnlocked(
       Variant v, shared_ptr<const jit_detail::CompiledModuleHandle>* out_jit,
@@ -4024,9 +4025,11 @@ OptK JitInt64Kernels::CompileStage(span<const LambScalar* const> programs,
                                    LambScalar::Columns columns,
                                    LambScalar::DecimalInputs decimal_inputs,
                                    const StageProgram* stage,
-                                   const StageInputGuards* guards) {
+                                   const StageInputGuards* guards,
+                                   span<const StageInputGuards> frame_guards) {
   return Impl::Compile(programs, filter, {}, {}, columns, decimal_inputs,
-                       /*compile_on_miss=*/true, stage, guards);
+                       /*compile_on_miss=*/true, stage, guards, {},
+                       frame_guards);
 }
 namespace {
 bool ValidatePackedSelection(const LambScalar& predicate,
@@ -4091,9 +4094,11 @@ OptK JitInt64Kernels::LookupStage(span<const LambScalar* const> programs,
                                   LambScalar::Columns columns,
                                   LambScalar::DecimalInputs decimal_inputs,
                                   const StageProgram* stage,
-                                  const StageInputGuards* guards) {
+                                  const StageInputGuards* guards,
+                                  span<const StageInputGuards> frame_guards) {
   return Impl::Compile(programs, filter, {}, {}, columns, decimal_inputs,
-                       /*compile_on_miss=*/false, stage, guards);
+                       /*compile_on_miss=*/false, stage, guards, {},
+                       frame_guards);
 }
 OptK JitInt64Kernels::LookupPackedSelection(const LambScalar& predicate,
                                             span<const JitPackedLayout> layouts,
@@ -4962,28 +4967,31 @@ namespace {
   return true;
 }
 }  // namespace
-OptK JitInt64Kernels::CompileReduceStage(span<const StageAggBinding> aggs,
-                                         span<const LambScalar* const> exprs,
-                                         const LambScalar* filter,
-                                         const StageProgram* stage) {
+OptK JitInt64Kernels::CompileReduceStage(
+    span<const StageAggBinding> aggs, span<const LambScalar* const> exprs,
+    const LambScalar* filter, const StageProgram* stage,
+    span<const StageInputGuards> frame_guards) {
   if (!ValidReduceStageArgs(aggs, exprs, filter)) return std::nullopt;
   return Impl::Compile(exprs, filter, {}, {}, {}, {},
-                       /*compile_on_miss=*/true, stage, nullptr, aggs);
+                       /*compile_on_miss=*/true, stage, nullptr, aggs,
+                       frame_guards);
 }
-OptK JitInt64Kernels::LookupReduceStage(span<const StageAggBinding> aggs,
-                                        span<const LambScalar* const> exprs,
-                                        const LambScalar* filter,
-                                        const StageProgram* stage) {
+OptK JitInt64Kernels::LookupReduceStage(
+    span<const StageAggBinding> aggs, span<const LambScalar* const> exprs,
+    const LambScalar* filter, const StageProgram* stage,
+    span<const StageInputGuards> frame_guards) {
   if (!ValidReduceStageArgs(aggs, exprs, filter)) return std::nullopt;
   return Impl::Compile(exprs, filter, {}, {}, {}, {},
-                       /*compile_on_miss=*/false, stage, nullptr, aggs);
+                       /*compile_on_miss=*/false, stage, nullptr, aggs,
+                       frame_guards);
 }
 #ifndef TINYLAMB_HAS_LLVM
 OptK JitInt64Kernels::Impl::Compile(
     span<const LambScalar* const>, const LambScalar*,
     span<const JitPackedLayout>, span<const uint8_t>, LambScalar::Columns,
     LambScalar::DecimalInputs, bool, const StageProgram*,
-    const StageInputGuards*, span<const StageAggBinding>) {
+    const StageInputGuards*, span<const StageAggBinding>,
+    span<const StageInputGuards>) {
   return std::nullopt;
 }
 #else
@@ -5275,8 +5283,8 @@ void AnalyzeStageFrames(const LambScalar* filter,
                         span<const LambScalar* const> programs, bool packed,
                         span<const uint8_t> input_columns,
                         LambScalar::Columns frame_columns,
-                        const StageInputGuards* guards, bool wp_all_unchecked,
-                        StageOptResult* filter_opt,
+                        span<const StageInputGuards> frame_guards,
+                        bool wp_all_unchecked, StageOptResult* filter_opt,
                         vector<StageOptResult>* proj_opts) {
   const size_t filter_offset = filter ? 1U : 0U;
   const bool single_frame = (filter != nullptr && programs.empty()) ||
@@ -5293,7 +5301,7 @@ void AnalyzeStageFrames(const LambScalar* filter,
                                          : span<const size_t>{});
     *filter_opt = AnalyzeLambScalar(
         *filter, {.root_true_only = true, .input_columns = f_cols},
-        (single_frame && guards) ? *guards : empty_guards);
+        !frame_guards.empty() ? frame_guards[0] : empty_guards);
     jit_detail::JitStatsRegistry::Global().RecordStageOpt(filter_opt->stats);
   }
   proj_opts->resize(programs.size());
@@ -5303,7 +5311,9 @@ void AnalyzeStageFrames(const LambScalar* filter,
                                           : span<const size_t>{};
     (*proj_opts)[i] = AnalyzeLambScalar(
         *programs[i], {.root_true_only = false, .input_columns = p_cols},
-        (single_frame && guards) ? *guards : empty_guards);
+        (filter_offset + i < frame_guards.size())
+            ? frame_guards[filter_offset + i]
+            : empty_guards);
     jit_detail::JitStatsRegistry::Global().RecordStageOpt(
         (*proj_opts)[i].stats);
   }
@@ -5676,7 +5686,8 @@ OptK JitInt64Kernels::Impl::Compile(
     span<const JitPackedLayout> layouts, span<const uint8_t> input_columns,
     LambScalar::Columns columns, LambScalar::DecimalInputs decimal_inputs,
     bool compile_on_miss, const StageProgram* stage,
-    const StageInputGuards* guards, span<const StageAggBinding> reduce_aggs) {
+    const StageInputGuards* guards, span<const StageAggBinding> reduce_aggs,
+    span<const StageInputGuards> frame_guards) {
   const bool is_reduce = !reduce_aggs.empty();
   if ((!filter && programs.empty() && !is_reduce) ||
       (filter && (!filter->outputs.empty() || !filter->Valid() ||
@@ -5704,14 +5715,17 @@ OptK JitInt64Kernels::Impl::Compile(
   }
   const bool single_frame = (filter != nullptr && programs.empty()) ||
                             (filter == nullptr && programs.size() == 1);
-  // StageInputGuards is indexed by a single frame's kInput slot ordinal
-  // (filter and each projection have independent slot spaces; a single
-  // multi-root DAG already satisfies single_frame).
-  if (guards != nullptr && !single_frame) return std::nullopt;
+  const size_t filter_offset = filter ? 1U : 0U;
+  const size_t total_frames = filter_offset + programs.size();
+  // StageInputGuards (`guards`) is indexed by a single frame's kInput slot
+  // ordinal; multi-frame stages supply per-frame `frame_guards`.
+  if (guards != nullptr && (!single_frame || !frame_guards.empty()))
+    return std::nullopt;
+  if (!frame_guards.empty() && frame_guards.size() != total_frames)
+    return std::nullopt;
   if (stage != nullptr &&
       !stage->ValidFor(filter, programs, reduce_aggs.size()))
     return std::nullopt;
-  const size_t filter_offset = filter ? 1U : 0U;
   auto frame_decimals =
       [&](size_t frame) -> span<const LambScalar::DecimalInput> {
     return decimal_inputs.empty() ? span<const LambScalar::DecimalInput>{}
@@ -6100,185 +6114,224 @@ OptK JitInt64Kernels::Impl::Compile(
   //       overflow checks directly from `StageWpGuard::SatisfiedBy`).
   // Cap each stage at kMaxVersionsPerStage (8: 1 general + 7 specialized),
   // falling back to the unguarded version when the budget is full.
-  const StageInputGuards* effective_guards = nullptr;
+  const span<const StageInputGuards> req_frame_guards =
+      !frame_guards.empty()
+          ? frame_guards
+          : (guards != nullptr ? span<const StageInputGuards>(guards, 1)
+                               : span<const StageInputGuards>{});
+  span<const StageInputGuards> effective_frame_guards{};
   string guard_bits;
   uint8_t guard_tag = 0;
   bool wp_all_unchecked = false;
   bool emit_wp_unchecked = false;
-  if (use_opt_facts && guards != nullptr) {
-    const LambScalar& gp = filter ? *filter : *programs[0];
-    const StageWpGuard wp = ComputeStageWpGuard(gp);
-    wp_all_unchecked = wp.covers_all_checks && wp.SatisfiedBy(*guards);
-    const bool has_date = std::any_of(
-        gp.code.begin(), gp.code.end(),
-        [](const auto& inst) { return inst.type == ValueType::kDate; });
-    const size_t gn = gp.code.size();
-    vector<uint8_t> op_role(gn, 0);
-    // Operand-role bitmask so `pack_bits` only encodes guard-sensitive facts at
-    // instructions/operands where codegen actually reads them (keeping
-    // check-free stages like `x == c` deduplicated onto unguarded key 0).
+  if (use_opt_facts && !req_frame_guards.empty()) {
     constexpr uint8_t kRoleNarrow = 1U << 0;  // mul operand or div/mod LHS
     constexpr uint8_t kRoleNonNeg = 1U << 1;  // abs / div-mod LHS
     constexpr uint8_t kRoleShift = 1U << 2;   // shift RHS
     constexpr uint8_t kRoleFp = 1U << 3;      // is_inf/is_nan/fp arith
     constexpr uint8_t kRoleBool = 1U << 4;    // bool-canonical consumer
     constexpr uint8_t kRoleErr = 1U << 5;     // err_never consumer
-    bool has_role_op = false;
-    for (size_t i = 0; i < gn; ++i) {
-      using enum LambScalar::Kind;
-      using SF = ScalarFunctionId;
-      const auto& inst = gp.code[i];
-      if (inst.kind == kBinary) {
-        if (inst.type == ValueType::kInt64 && inst.op == BO::kMultiply) {
-          op_role[inst.lhs] |= kRoleNarrow;
-          op_role[inst.rhs] |= kRoleNarrow;
-        } else if (inst.type == ValueType::kInt64 &&
-                   (inst.op == BO::kDivide || inst.op == BO::kModulo)) {
-          op_role[inst.lhs] |= kRoleNarrow | kRoleNonNeg;
-        } else if (inst.type == ValueType::kInt64 &&
-                   (inst.op == BO::kShiftLeft || inst.op == BO::kShiftRight)) {
-          op_role[inst.rhs] |= kRoleShift;
-        } else if (inst.type == ValueType::kDouble &&
-                   (inst.op == BO::kAdd || inst.op == BO::kSubtract ||
-                    inst.op == BO::kMultiply || inst.op == BO::kDivide)) {
-          op_role[inst.lhs] |= kRoleFp;
-          op_role[inst.rhs] |= kRoleFp;
-          op_role[i] |= kRoleFp;
-        } else if (inst.op == BO::kAnd || inst.op == BO::kOr ||
-                   inst.op == BO::kXor) {
-          op_role[inst.lhs] |= kRoleBool;
-          op_role[inst.rhs] |= kRoleBool;
-          if (inst.op == BO::kAnd) op_role[inst.rhs] |= kRoleErr;
-        } else if (filter != nullptr &&
-                   (inst.op == BO::kEquals || inst.op == BO::kNotEquals ||
-                    inst.op == BO::kLessThan ||
-                    inst.op == BO::kLessThanEquals ||
-                    inst.op == BO::kGreaterThan ||
-                    inst.op == BO::kGreaterThanEquals) &&
+    auto compute_op_role = [&](const LambScalar& gp, bool is_flt,
+                               bool* has_role_out) {
+      const size_t gn = gp.code.size();
+      vector<uint8_t> op_role(gn, 0);
+      for (size_t i = 0; i < gn; ++i) {
+        using enum LambScalar::Kind;
+        using SF = ScalarFunctionId;
+        const auto& inst = gp.code[i];
+        if (inst.kind == kBinary) {
+          if (inst.type == ValueType::kInt64 && inst.op == BO::kMultiply) {
+            op_role[inst.lhs] |= kRoleNarrow;
+            op_role[inst.rhs] |= kRoleNarrow;
+          } else if (inst.type == ValueType::kInt64 &&
+                     (inst.op == BO::kDivide || inst.op == BO::kModulo)) {
+            op_role[inst.lhs] |= kRoleNarrow | kRoleNonNeg;
+          } else if (inst.type == ValueType::kInt64 &&
+                     (inst.op == BO::kShiftLeft ||
+                      inst.op == BO::kShiftRight)) {
+            op_role[inst.rhs] |= kRoleShift;
+          } else if (inst.type == ValueType::kDouble &&
+                     (inst.op == BO::kAdd || inst.op == BO::kSubtract ||
+                      inst.op == BO::kMultiply || inst.op == BO::kDivide)) {
+            op_role[inst.lhs] |= kRoleFp;
+            op_role[inst.rhs] |= kRoleFp;
+            op_role[i] |= kRoleFp;
+          } else if (inst.op == BO::kAnd || inst.op == BO::kOr ||
+                     inst.op == BO::kXor) {
+            op_role[inst.lhs] |= kRoleBool;
+            op_role[inst.rhs] |= kRoleBool;
+            if (inst.op == BO::kAnd) op_role[inst.rhs] |= kRoleErr;
+          } else if (is_flt &&
+                     (inst.op == BO::kEquals || inst.op == BO::kNotEquals ||
+                      inst.op == BO::kLessThan ||
+                      inst.op == BO::kLessThanEquals ||
+                      inst.op == BO::kGreaterThan ||
+                      inst.op == BO::kGreaterThanEquals) &&
+                     (gp.code[inst.lhs].type == ValueType::kInt64 ||
+                      gp.code[inst.lhs].type == ValueType::kDate ||
+                      gp.code[inst.lhs].type == ValueType::kTime)) {
+            op_role[inst.lhs] |= kRoleNarrow;
+            op_role[inst.rhs] |= kRoleNarrow;
+          }
+        } else if (inst.kind == kInRange && is_flt &&
                    (gp.code[inst.lhs].type == ValueType::kInt64 ||
                     gp.code[inst.lhs].type == ValueType::kDate ||
                     gp.code[inst.lhs].type == ValueType::kTime)) {
           op_role[inst.lhs] |= kRoleNarrow;
-          op_role[inst.rhs] |= kRoleNarrow;
-        }
-      } else if (inst.kind == kInRange && filter != nullptr &&
-                 (gp.code[inst.lhs].type == ValueType::kInt64 ||
-                  gp.code[inst.lhs].type == ValueType::kDate ||
-                  gp.code[inst.lhs].type == ValueType::kTime)) {
-        op_role[inst.lhs] |= kRoleNarrow;
-      } else if (inst.kind == kUnary) {
-        if (inst.unary == UO::kNot || inst.unary == UO::kIsTrue ||
-            inst.unary == UO::kIsNotTrue || inst.unary == UO::kIsFalse ||
-            inst.unary == UO::kIsNotFalse) {
+        } else if (inst.kind == kUnary) {
+          if (inst.unary == UO::kNot || inst.unary == UO::kIsTrue ||
+              inst.unary == UO::kIsNotTrue || inst.unary == UO::kIsFalse ||
+              inst.unary == UO::kIsNotFalse) {
+            op_role[inst.lhs] |= kRoleBool;
+          }
+        } else if (inst.kind == kCheckBool) {
           op_role[inst.lhs] |= kRoleBool;
-        }
-      } else if (inst.kind == kCheckBool) {
-        op_role[inst.lhs] |= kRoleBool;
-      } else if (inst.kind == kIfError || inst.kind == kIsError ||
-                 inst.kind == kNullIfError) {
-        op_role[inst.lhs] |= kRoleErr;
-        op_role[i] |= kRoleErr;
-      } else if (inst.kind == kCoalesce) {
-        op_role[i] |= kRoleErr;
-      } else if (inst.kind == kCallBuiltin) {
-        if ((inst.builtin == SF::kDiv || inst.builtin == SF::kMod) &&
-            inst.arity == 2) {
-          op_role[inst.lhs] |= kRoleNarrow | kRoleNonNeg;
-        } else if (inst.builtin == SF::kAbs && inst.type == ValueType::kInt64) {
-          op_role[inst.lhs] |= kRoleNonNeg;
-        } else if ((inst.builtin == SF::kInternalShiftLeft ||
-                    inst.builtin == SF::kInternalShiftRight) &&
-                   inst.arity == 2) {
-          op_role[gp.CallArg(i, 1)] |= kRoleShift;
-        } else if (inst.builtin == SF::kIsInf || inst.builtin == SF::kIsNan) {
-          op_role[inst.lhs] |= kRoleFp;
-        } else if ((inst.builtin == SF::kSafeAdd ||
-                    inst.builtin == SF::kSafeSubtract ||
-                    inst.builtin == SF::kSafeMultiply ||
-                    inst.builtin == SF::kSafeDivide) &&
-                   inst.arity == 2 && inst.type == ValueType::kDouble) {
-          op_role[inst.lhs] |= kRoleFp;
-          op_role[gp.CallArg(i, 1)] |= kRoleFp;
+        } else if (inst.kind == kIfError || inst.kind == kIsError ||
+                   inst.kind == kNullIfError) {
+          op_role[inst.lhs] |= kRoleErr;
+          op_role[i] |= kRoleErr;
+        } else if (inst.kind == kCoalesce) {
+          op_role[i] |= kRoleErr;
+        } else if (inst.kind == kCallBuiltin) {
+          if ((inst.builtin == SF::kDiv || inst.builtin == SF::kMod) &&
+              inst.arity == 2) {
+            op_role[inst.lhs] |= kRoleNarrow | kRoleNonNeg;
+          } else if (inst.builtin == SF::kAbs &&
+                     inst.type == ValueType::kInt64) {
+            op_role[inst.lhs] |= kRoleNonNeg;
+          } else if ((inst.builtin == SF::kInternalShiftLeft ||
+                      inst.builtin == SF::kInternalShiftRight) &&
+                     inst.arity == 2) {
+            op_role[gp.CallArg(i, 1)] |= kRoleShift;
+          } else if (inst.builtin == SF::kIsInf || inst.builtin == SF::kIsNan) {
+            op_role[inst.lhs] |= kRoleFp;
+          } else if ((inst.builtin == SF::kSafeAdd ||
+                      inst.builtin == SF::kSafeSubtract ||
+                      inst.builtin == SF::kSafeMultiply ||
+                      inst.builtin == SF::kSafeDivide) &&
+                     inst.arity == 2 && inst.type == ValueType::kDouble) {
+            op_role[inst.lhs] |= kRoleFp;
+            op_role[gp.CallArg(i, 1)] |= kRoleFp;
+          }
         }
       }
-    }
-    for (uint8_t r : op_role) has_role_op |= (r != 0);
-    const auto is_true = [](const Proven<bool>& b) noexcept { return b.value; };
-    const bool has_proven_guard =
-        std::any_of(guards->bool_canonical.begin(),
-                    guards->bool_canonical.end(), is_true) ||
-        std::any_of(guards->not_null.begin(), guards->not_null.end(), is_true);
-    if (wp_all_unchecked && !has_date && !has_proven_guard && !has_role_op) {
-      if (!wp.slots.empty() || !wp.frame_slots.empty() ||
-          !wp.param_guards.empty()) {
-        guard_tag = 2;
-        emit_wp_unchecked = true;
+      if (has_role_out != nullptr) {
+        bool any = false;
+        for (uint8_t r : op_role) any |= (r != 0);
+        *has_role_out = any;
+      }
+      return op_role;
+    };
+    auto pack_bits = [&](const LambScalar& gp, span<const uint8_t> op_role,
+                         const StageOptResult& r, bool promote_wp) {
+      string out;
+      out.reserve(r.facts.size() * 2U + 1U);
+      for (size_t i = 0; i < r.facts.size(); ++i) {
+        const auto& f = r.facts[i];
+        const auto& inst = gp.code[i];
+        const uint8_t role = op_role[i];
+        const bool date_add_sub =
+            inst.type == ValueType::kDate &&
+            inst.kind == LambScalar::Kind::kBinary &&
+            (inst.op == BO::kAdd || inst.op == BO::kSubtract);
+        const bool has_rng =
+            f.range_strength != FactStrength::kNone && !f.int_range.is_empty;
+        const uint16_t narrow_bucket =
+            ((role & kRoleNarrow) != 0 && f.narrow_signed_bits > 0 &&
+             f.narrow_signed_bits <= 32 &&
+             f.range_strength != FactStrength::kNone)
+                ? static_cast<uint16_t>(
+                      f.narrow_signed_bits <= 8U
+                          ? 3U
+                          : (f.narrow_signed_bits <= 16U ? 2U : 1U))
+                : uint16_t{0};
+        const bool nonneg =
+            (role & kRoleNonNeg) != 0 && has_rng && f.int_range.lo >= 0;
+        const bool sh_in_0_63 =
+            (role & kRoleShift) != 0 && has_rng && f.int_range.Within(0, 63);
+        const bool fp_fin = (role & kRoleFp) != 0 &&
+                            f.double_range.IsFiniteNoNan() &&
+                            f.range_strength != FactStrength::kNone;
+        const bool bool_c =
+            (role & kRoleBool) != 0 && f.bool_canonical != FactStrength::kNone;
+        const bool err_never = f.error_state == ErrorState::kNever &&
+                               f.error_strength != FactStrength::kNone;
+        const uint16_t bits = static_cast<uint16_t>(
+            ((promote_wp || f.unchecked != FactStrength::kNone) ? 1U : 0U) |
+            (((promote_wp && date_add_sub) ||
+              f.date_range_check_free != FactStrength::kNone)
+                 ? 2U
+                 : 0U) |
+            (f.date_clamp_redundant != FactStrength::kNone ? 4U : 0U) |
+            ((narrow_bucket & 1U) ? 8U : 0U) | (nonneg ? 16U : 0U) |
+            (sh_in_0_63 ? 32U : 0U) | (fp_fin ? 64U : 0U) |
+            (bool_c ? 128U : 0U) | (err_never ? 256U : 0U) |
+            ((narrow_bucket & 2U) ? 512U : 0U));
+        out.push_back(static_cast<char>(bits & 0xFFU));
+        out.push_back(static_cast<char>((bits >> 8U) & 0xFFU));
+      }
+      out.push_back(
+          static_cast<char>((promote_wp || r.all_unchecked) ? 1U : 0U));
+      return out;
+    };
+    if (single_frame) {
+      const LambScalar& gp = filter ? *filter : *programs[0];
+      const StageInputGuards& fg = req_frame_guards[0];
+      const StageWpGuard wp = ComputeStageWpGuard(gp);
+      wp_all_unchecked = wp.covers_all_checks && wp.SatisfiedBy(fg);
+      const bool has_date = std::any_of(
+          gp.code.begin(), gp.code.end(),
+          [](const auto& inst) { return inst.type == ValueType::kDate; });
+      bool has_role_op = false;
+      const vector<uint8_t> op_role =
+          compute_op_role(gp, filter != nullptr, &has_role_op);
+      const auto is_true = [](const Proven<bool>& b) noexcept {
+        return b.value;
+      };
+      const bool has_proven_guard =
+          std::any_of(fg.bool_canonical.begin(), fg.bool_canonical.end(),
+                      is_true) ||
+          std::any_of(fg.not_null.begin(), fg.not_null.end(), is_true);
+      if (wp_all_unchecked && !has_date && !has_proven_guard && !has_role_op) {
+        if (!wp.slots.empty() || !wp.frame_slots.empty() ||
+            !wp.param_guards.empty()) {
+          guard_tag = 2;
+          emit_wp_unchecked = true;
+        }
+      } else {
+        const StageOptOptions g_opts{.root_true_only = filter != nullptr};
+        const string base_bits = pack_bits(
+            gp, op_role, AnalyzeLambScalar(gp, g_opts), /*promote_wp=*/false);
+        string cand_bits =
+            pack_bits(gp, op_role, AnalyzeLambScalar(gp, g_opts, fg),
+                      /*promote_wp=*/wp_all_unchecked);
+        if (cand_bits != base_bits) {
+          guard_tag = 1;
+          guard_bits = std::move(cand_bits);
+          effective_frame_guards = req_frame_guards;
+          emit_wp_unchecked = wp_all_unchecked;
+        }
       }
     } else {
-      auto pack_bits = [&](const StageOptResult& r, bool promote_wp) {
-        string out;
-        out.reserve(r.facts.size() * 2U + 1U);
-        for (size_t i = 0; i < r.facts.size(); ++i) {
-          const auto& f = r.facts[i];
-          const auto& inst = gp.code[i];
-          const uint8_t role = op_role[i];
-          const bool date_add_sub =
-              inst.type == ValueType::kDate &&
-              inst.kind == LambScalar::Kind::kBinary &&
-              (inst.op == BO::kAdd || inst.op == BO::kSubtract);
-          const bool has_rng =
-              f.range_strength != FactStrength::kNone && !f.int_range.is_empty;
-          const uint16_t narrow_bucket =
-              ((role & kRoleNarrow) != 0 && f.narrow_signed_bits > 0 &&
-               f.narrow_signed_bits <= 32 &&
-               f.range_strength != FactStrength::kNone)
-                  ? static_cast<uint16_t>(
-                        f.narrow_signed_bits <= 8U
-                            ? 3U
-                            : (f.narrow_signed_bits <= 16U ? 2U : 1U))
-                  : uint16_t{0};
-          const bool nonneg =
-              (role & kRoleNonNeg) != 0 && has_rng && f.int_range.lo >= 0;
-          const bool sh_in_0_63 =
-              (role & kRoleShift) != 0 && has_rng && f.int_range.Within(0, 63);
-          const bool fp_fin = (role & kRoleFp) != 0 &&
-                              f.double_range.IsFiniteNoNan() &&
-                              f.range_strength != FactStrength::kNone;
-          const bool bool_c = (role & kRoleBool) != 0 &&
-                              f.bool_canonical != FactStrength::kNone;
-          // Encode `err_never` unconditionally for every instruction (not gated
-          // on `kRoleErr`) because `eval_vec` and FP-chain deferral read
-          // `is_err_never` directly (e.g. `kCoalesce`).
-          const bool err_never = f.error_state == ErrorState::kNever &&
-                                 f.error_strength != FactStrength::kNone;
-          const uint16_t bits = static_cast<uint16_t>(
-              ((promote_wp || f.unchecked != FactStrength::kNone) ? 1U : 0U) |
-              (((promote_wp && date_add_sub) ||
-                f.date_range_check_free != FactStrength::kNone)
-                   ? 2U
-                   : 0U) |
-              (f.date_clamp_redundant != FactStrength::kNone ? 4U : 0U) |
-              ((narrow_bucket & 1U) ? 8U : 0U) | (nonneg ? 16U : 0U) |
-              (sh_in_0_63 ? 32U : 0U) | (fp_fin ? 64U : 0U) |
-              (bool_c ? 128U : 0U) | (err_never ? 256U : 0U) |
-              ((narrow_bucket & 2U) ? 512U : 0U));
-          out.push_back(static_cast<char>(bits & 0xFFU));
-          out.push_back(static_cast<char>((bits >> 8U) & 0xFFU));
-        }
-        out.push_back(
-            static_cast<char>((promote_wp || r.all_unchecked) ? 1U : 0U));
-        return out;
-      };
-      const StageOptOptions g_opts{.root_true_only = filter != nullptr};
-      const string base_bits =
-          pack_bits(AnalyzeLambScalar(gp, g_opts), /*promote_wp=*/false);
-      string cand_bits = pack_bits(AnalyzeLambScalar(gp, g_opts, *guards),
-                                   /*promote_wp=*/wp_all_unchecked);
-      if (cand_bits != base_bits) {
+      bool any_changed = false;
+      string all_bits;
+      for (size_t fi = 0; fi < total_frames; ++fi) {
+        const bool is_flt = (filter != nullptr && fi == 0);
+        const LambScalar& gp = is_flt ? *filter : *programs[fi - filter_offset];
+        const vector<uint8_t> op_role = compute_op_role(gp, is_flt, nullptr);
+        const StageOptOptions g_opts{.root_true_only = is_flt};
+        const string base_bits = pack_bits(
+            gp, op_role, AnalyzeLambScalar(gp, g_opts), /*promote_wp=*/false);
+        const string cand_bits = pack_bits(
+            gp, op_role, AnalyzeLambScalar(gp, g_opts, req_frame_guards[fi]),
+            /*promote_wp=*/false);
+        if (cand_bits != base_bits) any_changed = true;
+        all_bits.append(cand_bits);
+      }
+      if (any_changed) {
         guard_tag = 1;
-        guard_bits = std::move(cand_bits);
-        effective_guards = guards;
-        emit_wp_unchecked = wp_all_unchecked;
+        guard_bits = std::move(all_bits);
+        effective_frame_guards = req_frame_guards;
       }
     }
   }
@@ -6294,7 +6347,7 @@ OptK JitInt64Kernels::Impl::Compile(
                                                wp_all_unchecked)) {
       key.resize(base_len);
       key.push_back(0);
-      effective_guards = nullptr;
+      effective_frame_guards = {};
       emit_wp_unchecked = false;
     }
   } else {
@@ -6413,7 +6466,7 @@ OptK JitInt64Kernels::Impl::Compile(
           }
           if (use_opt_facts) {
             AnalyzeStageFrames(filter, programs, /*packed=*/false, {}, columns,
-                               effective_guards, emit_wp_unchecked,
+                               effective_frame_guards, emit_wp_unchecked,
                                &rec->filter_opt, &rec->proj_opts);
           }
           if (rec->filter && rec->programs.empty() &&
@@ -6580,7 +6633,7 @@ OptK JitInt64Kernels::Impl::Compile(
           rec->prefer_vector_width = prefer_w;
           if (use_opt_facts) {
             AnalyzeStageFrames(filter, programs, /*packed=*/false, {}, columns,
-                               effective_guards, emit_wp_unchecked,
+                               effective_frame_guards, emit_wp_unchecked,
                                &rec->filter_opt, &rec->proj_opts);
           }
           auto collect_reduce_inputs = [&](uint32_t frame,
@@ -6626,8 +6679,11 @@ OptK JitInt64Kernels::Impl::Compile(
           IrUnit unit(sym);
           CodegenBuilder(unit).EmitStage(
               programs, filter, layouts, input_columns, links, decimal_inputs,
-              *stage_ir, simd_width, use_opt_facts, effective_guards, columns,
-              CodegenBuilder::StageVariant::kEntry, nullptr, emit_wp_unchecked);
+              *stage_ir, simd_width, use_opt_facts,
+              effective_frame_guards.empty() ? nullptr
+                                             : &effective_frame_guards[0],
+              columns, CodegenBuilder::StageVariant::kEntry, nullptr,
+              emit_wp_unchecked);
           ApplyPreferVectorWidth(*unit.mod, tier, prefer_w);
           auto jit = unit.Compile(sym, tier);
           if (!jit) return nullptr;
@@ -8167,7 +8223,8 @@ SsaLane EmitBinarySsa(IrUnit& u, BO op, const SsaLane& l, const SsaLane& r,
 }
 SsaLane EmitUnaryDoubleSsa(IrUnit& u, UO op, const SsaLane& c);
 SsaLane EmitBinaryDoubleSsa(IrUnit& u, BO op, const SsaLane& l,
-                            const SsaLane& r, Val** err);
+                            const SsaLane& r, Val** err,
+                            bool unchecked = false);
 // A borrowed slice remains valid only for the current stage invocation.
 static std::string_view StageTextView(const void* data, bool literal) noexcept {
   return literal ? LambScalar::LiteralText(static_cast<const int64_t*>(data))
@@ -10886,7 +10943,9 @@ void CodegenBuilder::EmitStage(
                        precomputed_proj_opts.end());
     } else {
       AnalyzeStageFrames(filter, programs, packed, input_columns, frame_columns,
-                         guards, wp_all_unchecked, &filter_opt, &proj_opts);
+                         guards ? span<const StageInputGuards>(guards, 1)
+                                : span<const StageInputGuards>{},
+                         wp_all_unchecked, &filter_opt, &proj_opts);
     }
   }
   auto const_shift_width = [](const LambScalar& program,
@@ -13515,8 +13574,11 @@ void CodegenBuilder::EmitStage(
             }
           }
           if (!handled_arith) {
+            const bool dbl_unchecked = floating && sf != nullptr &&
+                                       sf->unchecked != FactStrength::kNone;
             value = floating
-                        ? EmitBinaryDoubleSsa(u, inst.op, lhs, rhs, &failed)
+                        ? EmitBinaryDoubleSsa(u, inst.op, lhs, rhs, &failed,
+                                              dbl_unchecked)
                         : EmitBinarySsa(u, inst.op, lhs, rhs, true, &failed);
           }
           if (inst.type == ValueType::kDate && !date_in_range) {
@@ -19199,9 +19261,19 @@ void CodegenBuilder::EmitStage(
           flt_start = n_end;
           flt_init_cur = nres[0];
         }
+        const auto has_double_inst = [](const LambScalar& p) noexcept {
+          return std::ranges::any_of(p.code, [](const LambScalar::Inst& ins) {
+            return ins.type == ValueType::kDouble;
+          });
+        };
+        const bool any_double_frame =
+            (filter != nullptr && has_double_inst(*filter)) ||
+            std::ranges::any_of(programs, [&](const LambScalar* p) {
+              return p != nullptr && has_double_inst(*p);
+            });
         vector<Val*> align_ptrs;
         const bool do_align_spec =
-            all_frames_unchecked && !any_dec_deopt &&
+            (all_frames_unchecked || any_double_frame) && !any_dec_deopt &&
             !filter_slice_frame.has_slice && narrow_flt_bits == 0U &&
             collect_aligned_ptrs(/*include_outputs=*/false, &align_ptrs);
         auto emit_flt_hot_loop =
@@ -19462,9 +19534,19 @@ void CodegenBuilder::EmitStage(
           body_deopt = tile_res[1];
         }
       } else if (elide_simd_nulls) {
+        const auto has_double_inst = [](const LambScalar& p) noexcept {
+          return std::ranges::any_of(p.code, [](const LambScalar::Inst& ins) {
+            return ins.type == ValueType::kDouble;
+          });
+        };
+        const bool any_double_frame =
+            std::ranges::any_of(programs, [&](const LambScalar* p) {
+              return p != nullptr && has_double_inst(*p);
+            });
         vector<Val*> align_ptrs;
         const bool do_align_spec =
-            all_frames_unchecked && !any_dec_deopt && !any_proj_slice_deopt &&
+            (all_frames_unchecked || any_double_frame) && !any_dec_deopt &&
+            !any_proj_slice_deopt &&
             collect_aligned_ptrs(/*include_outputs=*/true, &align_ptrs);
         auto emit_proj_hot_loop =
             [&](unsigned vec_align, const char* tag) -> std::pair<Val*, Val*> {
@@ -20828,7 +20910,7 @@ SsaLane EmitUnaryDoubleSsa(IrUnit& u, UO op, const SsaLane& c) {
   return {u.b.CreateBitCast(neg, u.i64), c.is_null, true};
 }
 SsaLane EmitBinaryDoubleSsa(IrUnit& u, BO op, const SsaLane& l,
-                            const SsaLane& r, Val** err) {
+                            const SsaLane& r, Val** err, bool unchecked) {
   using enum BO;
   Ty* f64 = u.b.getDoubleTy();
   Val *en = u.Or(l.is_null, r.is_null), *nn = u.Not(en);
@@ -20887,6 +20969,10 @@ SsaLane EmitBinaryDoubleSsa(IrUnit& u, BO op, const SsaLane& l,
     return {u.I64(0), BTrue(u), true};
   }
   Val* db = u.b.CreateBitCast(d, u.i64);
+  if (unchecked && op != kDivide) {
+    *err = BFalse(u);
+    return {db, en, true};
+  }
   Val* ovf = u.And(u.And(EmitIsFiniteBits(u, lfb), EmitIsFiniteBits(u, rfb)),
                    EmitIsInfBits(u, db));
   *err = u.And(nn, u.Or(div_zero, ovf));

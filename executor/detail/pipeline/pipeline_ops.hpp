@@ -312,9 +312,49 @@ struct GuardedStageKernel {
     bool no_null{false};
     bool active{false};
   };
+  struct FrameGuardSpec {
+    std::vector<SlotBound> bounds;
+    std::vector<int64_t> frame_literals;
+  };
   std::vector<SlotBound> bounds;
+  std::vector<int64_t> frame_literals;
   JitInt64Kernels kernel;
 };
+
+struct MultiFrameGuardedKernel {
+  std::vector<GuardedStageKernel::FrameGuardSpec> frames;
+  JitInt64Kernels kernel;
+};
+
+[[nodiscard]] inline bool TileHasZoneMaps(const TileView& tile) noexcept {
+  for (size_t c = 0; c < tile.ColumnCount(); ++c) {
+    if (tile.ZoneMapAt(c) != nullptr) return true;
+  }
+  return false;
+}
+
+[[nodiscard]] bool BatchSatisfiesGuardedStage(
+    const TileView& input, std::span<const size_t> slot_inputs,
+    std::span<const int64_t> literals, const GuardedStageKernel& gs);
+
+[[nodiscard]] bool BatchSatisfiesFrameGuards(
+    const TileView& input,
+    std::span<const std::span<const size_t>> frame_inputs,
+    std::span<const std::span<const int64_t>> frame_literals,
+    std::span<const GuardedStageKernel::FrameGuardSpec> specs);
+
+void TryBuildGuardedStage(const TileView& input,
+                          const LambProjectionStage::Bound& stage,
+                          const StageProgram* sp, bool is_selection,
+                          bool compile_on_miss, const JitCompileSink& sink,
+                          std::optional<GuardedStageKernel>* out);
+
+[[nodiscard]] bool CollectFrameInputGuards(
+    const TileView& input, const LambProjectionStage::Bound& bound,
+    bool is_selection, std::vector<ZoneMap>* zm_storage,
+    std::vector<Guard<const ZoneMap*>>* g_zms,
+    GuardedStageKernel::FrameGuardSpec* spec, StageInputGuards* guard_out,
+    bool* unlocks_fact_out);
 
 // Success returns whether the stage kernel ran (native LLVM or Tier C0). Both
 // modes produce logical positions; `*ran_native_out` is set true only when
@@ -933,6 +973,7 @@ class FilterOp final : public PipelineOperator {
   Status EvaluateSelection(PipelineContext* ctx, const TileView& input);
   bool worker_{};
   std::optional<JitInt64Kernels> fused_;
+  std::optional<MultiFrameGuardedKernel> fused_guarded_;
   std::weak_ptr<const void> fused_project_;
   std::vector<LambScalar::DecimalInput> fused_decimals_;
   std::weak_ptr<const void> fused_lookup_project_;

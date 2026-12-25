@@ -23826,4 +23826,105 @@ TEST(JitTest, P03DenseScalarLikeNativeAndRanLlvmTruthfulness) {
   EXPECT_FALSE(small_ran_llvm);
 }
 
+TEST(JitTest, P05GuardedReduceStageAndDoubleAlign64) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  const ScopedEnvVar sync("TINYLAMB_JIT_SYNC", "1");
+  (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
+
+  using enum LambScalar::Kind;
+  using enum BinaryOperation;
+  using VT = ValueType;
+
+  // 1. Guarded multi-expr ReduceStage: SUM(price * disc), SUM(qty * 2 + 1)
+  const LambScalar fp_mul({
+      {kInput, 0, 0, kAdd, VT::kDouble},
+      {kInput, 1, 0, kAdd, VT::kDouble},
+      {kBinary, 0, 1, kMultiply, VT::kDouble},
+  });
+  const LambScalar qty_expr(
+      {
+          {kInput, 0, 0, kAdd, VT::kInt64},
+          {kImm, 0, 0, kAdd, VT::kInt64},
+          {kBinary, 0, 1, kMultiply, VT::kInt64},
+          {kImm, 1, 0, kAdd, VT::kInt64},
+          {kBinary, 2, 3, kAdd, VT::kInt64},
+      },
+      {}, {}, {}, {2, 1});
+  const std::array<const LambScalar*, 2> progs{&fp_mul, &qty_expr};
+  std::array<StageAggBinding, 2> aggs{};
+  aggs[0].spec.kind = JitStageAggKind::kSumDouble;
+  aggs[0].spec.lazy_exact_f64 = true;
+  aggs[0].expr_index = 0;
+  aggs[1].spec.kind = JitStageAggKind::kSumInt64;
+  aggs[1].expr_index = 1;
+
+  ZoneMap zm_p, zm_d, zm_q;
+  zm_p.AddDoubleRange(0.0, 1e100, true, false, 128);
+  zm_d.AddDoubleRange(0.0, 1e100, true, false, 128);
+  zm_q.AddIntRange(0, int64_t{1} << 30, 128);
+  const std::array<Guard<const ZoneMap*>, 2> z0{Guard<const ZoneMap*>{&zm_p},
+                                                Guard<const ZoneMap*>{&zm_d}};
+  const std::array<Guard<const ZoneMap*>, 1> z1{Guard<const ZoneMap*>{&zm_q}};
+  const std::array<StageInputGuards, 2> fg{StageInputGuards{.zone_maps = z0},
+                                           StageInputGuards{.zone_maps = z1}};
+
+  IrDumpCapture dump;
+  auto kernel =
+      JitInt64Kernels::CompileReduceStage(aggs, progs, nullptr, nullptr, fg);
+  ASSERT_TRUE(kernel);
+
+  constexpr size_t kN = 128;
+  std::vector<double> prices(kN, 2.5), discs(kN, 0.5);
+  std::vector<int64_t> qtys(kN, 10);
+  const std::array<LambScalar::Input, 2> in0 = {
+      LambScalar::Input{prices.data(), nullptr},
+      LambScalar::Input{discs.data(), nullptr}};
+  const std::array<LambScalar::Input, 1> in1 = {
+      LambScalar::Input{qtys.data(), nullptr}};
+  const std::array<const LambScalar::Input*, 2> expr_ins{in0.data(),
+                                                         in1.data()};
+  const std::array<const int64_t*, 2> expr_lits{nullptr, nullptr};
+  const std::array<const int64_t*, 2> direct_vals{nullptr, nullptr};
+  const std::array<const uint64_t*, 2> direct_nulls{nullptr, nullptr};
+  std::array<JitGroupAggSpec, 2> specs{aggs[0].spec, aggs[1].spec};
+  const AggStateLayout layout = AggStateLayout::Build(specs);
+  std::vector<uint8_t> state(layout.record_bytes, 0);
+  ExactF64Sum sum_p;
+  std::array<ExactF64Sum*, 2> exact_ptrs{&sum_p, nullptr};
+  JitInt64Kernels::ReduceStageArgs args{};
+  args.expr_inputs = expr_ins.data();
+  args.expr_literals = expr_lits.data();
+  args.direct_vals = direct_vals.data();
+  args.direct_nulls = direct_nulls.data();
+  args.state_buf = state.data();
+  args.exact_sums = exact_ptrs.data();
+  args.count = kN;
+
+  ASSERT_EQ(kernel->RunReduceStage(args), kN);
+  EXPECT_DOUBLE_EQ(sum_p.Round(), 128.0 * 1.25);
+  EXPECT_EQ(
+      AggStateLayout::LoadI64(state.data(), layout.fields[1].value_offset),
+      static_cast<int64_t>(kN * 21));
+
+  const auto lls = dump.ReadMatching("tinylamb_reduce_stage", ".ll");
+  ASSERT_FALSE(lls.empty());
+  EXPECT_EQ(lls[0].find("call <8 x double> @llvm.fabs"), std::string::npos);
+  EXPECT_EQ(lls[0].find("call <4 x double> @llvm.fabs"), std::string::npos);
+  EXPECT_EQ(lls[0].find("sadd.with.overflow"), std::string::npos);
+
+  // 2. Unguarded DOUBLE scalar_stage still emits align 64 versioning.
+  IrDumpCapture dump2;
+  auto dbl_stage = JitInt64Kernels::CompileStage(fp_mul);
+  ASSERT_TRUE(dbl_stage);
+  std::vector<double> out_d(kN, 0.0);
+  std::vector<uint64_t> out_n((kN + 63) / 64, 0);
+  ASSERT_EQ(dbl_stage->RunStage(in0.data(), nullptr, nullptr, kN,
+                                reinterpret_cast<int64_t*>(out_d.data()),
+                                out_n.data()),
+            kN);
+  const auto dlls = dump2.ReadMatching("tinylamb_scalar_stage", ".ll");
+  ASSERT_FALSE(dlls.empty());
+  EXPECT_NE(dlls[0].find("align 64"), std::string::npos);
+}
+
 }  // namespace tinylamb

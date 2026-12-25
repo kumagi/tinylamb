@@ -4009,10 +4009,29 @@ struct OocGroupAggSink::ChildStages {
   std::vector<std::unique_ptr<CondAggPlan>> cond_plans;
   std::vector<LambScalar::DecimalInput> declared_decimals;
   std::vector<std::pair<size_t, size_t>> declared_decimal_ranges;
+  struct GuardedGroupKeyEntry {
+    Child bound;
+    StageProgram stage_program;
+    mutable std::atomic<size_t> rows_seen{0};
+    mutable std::once_flag init_guarded;
+    mutable std::atomic<bool> guarded_ready{false};
+    mutable std::optional<GuardedStageKernel> guarded;
+  };
+  struct GuardedReduceEntry {
+    std::vector<StageAggBinding> bindings;
+    std::optional<MultiFrameGuardedKernel> guarded;
+  };
   mutable std::atomic<size_t> rows_seen{0};
   mutable R4bSlot<JitInt64Kernels> kernel_slot;
+  mutable std::once_flag init_guarded;
+  mutable std::atomic<bool> guarded_ready{false};
+  mutable std::optional<MultiFrameGuardedKernel> guarded_kernel;
   mutable std::once_flag init_decimal;
   mutable std::unique_ptr<LambDecimalKernelCache> decimal_kernels;
+  mutable std::vector<std::unique_ptr<GuardedGroupKeyEntry>> group_keys;
+  mutable std::mutex reduce_guarded_mu;
+  mutable std::shared_ptr<const GuardedReduceEntry> guarded_reduce;
+  mutable bool reduce_guarded_attempted{false};
 
   template <typename Fn>
   auto WithProgramsAndFrames(std::span<const LambScalar::DecimalInput> decimals,
@@ -4032,11 +4051,67 @@ struct OocGroupAggSink::ChildStages {
     return fn(programs, frames);
   }
 
-  const JitInt64Kernels* EnsureKernel(size_t rows, size_t threshold,
+  const JitInt64Kernels* EnsureKernel(const TileView& input, size_t rows,
+                                      size_t threshold,
                                       JitCompileSink sink) const {
     if (!want_jit || !JitInt64Kernels::Available()) return nullptr;
-    return R4bGate::Resolve(
-        rows_seen, kernel_slot, rows, threshold,
+    const bool reached = R4bGate::ObserveRows(rows_seen, rows, threshold);
+    if (declared_decimals.empty() && TileHasZoneMaps(input) &&
+        threshold != SIZE_MAX) {
+      std::vector<const Child*> frames_vec;
+      if (dag)
+        frames_vec.push_back(&*dag);
+      else
+        for (const auto& child : unique) frames_vec.push_back(&child);
+      if (!frames_vec.empty()) {
+        std::vector<std::span<const size_t>> f_ins;
+        std::vector<std::span<const int64_t>> f_lits;
+        f_ins.reserve(frames_vec.size());
+        f_lits.reserve(frames_vec.size());
+        for (const auto* f : frames_vec) {
+          f_ins.push_back(f->stage.inputs);
+          f_lits.push_back(f->literals.words);
+        }
+        if (reached) {
+          std::call_once(init_guarded, [&] {
+            const size_t nf = frames_vec.size();
+            std::vector<std::vector<ZoneMap>> zms(nf);
+            std::vector<std::vector<Guard<const ZoneMap*>>> g_zms(nf);
+            std::vector<GuardedStageKernel::FrameGuardSpec> specs(nf);
+            std::vector<StageInputGuards> fg(nf);
+            bool any_unlocked = false;
+            for (size_t fi = 0; fi < nf; ++fi) {
+              bool unlocked = false;
+              (void)CollectFrameInputGuards(
+                  input, *frames_vec[fi], /*is_selection=*/false, &zms[fi],
+                  &g_zms[fi], &specs[fi], &fg[fi], &unlocked);
+              any_unlocked |= unlocked;
+            }
+            if (!any_unlocked) return;
+            auto gk = WithProgramsAndFrames(
+                declared_decimals, declared_decimal_ranges,
+                [&](const auto& programs, const auto& frames) {
+                  return JitInt64Kernels::CompileStage(programs, nullptr, {},
+                                                       frames, &stage_program,
+                                                       nullptr, fg);
+                });
+            if (gk) {
+              sink.RecordIfFresh(gk);
+              guarded_kernel.emplace(
+                  MultiFrameGuardedKernel{std::move(specs), std::move(*gk)});
+              guarded_ready.store(true, std::memory_order_release);
+            }
+          });
+        }
+        if (guarded_ready.load(std::memory_order_acquire) && guarded_kernel &&
+            BatchSatisfiesFrameGuards(input, f_ins, f_lits,
+                                      guarded_kernel->frames)) {
+          return &guarded_kernel->kernel;
+        }
+      }
+    }
+    return R4bGate::ResolveWithDecision(
+        reached, kernel_slot, rows, threshold,
         [&] {
           return WithProgramsAndFrames(
               declared_decimals, declared_decimal_ranges,
@@ -4746,7 +4821,7 @@ struct OocGroupAggSink::ChildBatch {
               decimal_ranges.clear();
             }
             if (decimals == stages.declared_decimals) {
-              active_kernel = stages.EnsureKernel(n, threshold, sink);
+              active_kernel = stages.EnsureKernel(input, n, threshold, sink);
             } else {
               std::call_once(stages.init_decimal, [&] {
                 stages.decimal_kernels =
@@ -10139,7 +10214,30 @@ Status OocGroupAggSink::InitSingleWorker(PipelineContext* ctx,
       group_key_programs_.resize(group_keys_.size());
     const auto& program =
         group_key_programs_[ki].emplace(group_keys_[ki], input_schema_, ki);
-    if (program.Empty()) compact_capable_ = false;
+    if (program.Empty()) {
+      compact_capable_ = false;
+    } else if (stage_jit_enabled_) {
+      LambLiteralFrame lits;
+      if (auto item = LambProjectionStage::Match(0, group_keys_[ki],
+                                                 input_schema_, &lits);
+          item && !HasNumericStageInput(item->program)) {
+        if (!child_stages_) {
+          auto st = std::make_shared<ChildStages>();
+          st->keys.assign(aggregates_.size(), SIZE_MAX);
+          st->outputs.assign(aggregates_.size(), SIZE_MAX);
+          child_stages_ = std::move(st);
+        }
+        if (child_stages_->group_keys.size() < group_keys_.size()) {
+          child_stages_->group_keys.resize(group_keys_.size());
+        }
+        auto entry = std::make_unique<ChildStages::GuardedGroupKeyEntry>();
+        entry->bound.stage = std::move(*item);
+        entry->bound.literals = std::move(lits);
+        const LambScalar* p = &entry->bound.stage.program;
+        entry->stage_program = StageProgram::Build(nullptr, {&p, 1});
+        child_stages_->group_keys[ki] = std::move(entry);
+      }
+    }
   }
   for (size_t ai = 0; ai < aggregates_.size(); ++ai) {
     const AggregateExpression* agg = aggregates_[ai];
@@ -11086,30 +11184,101 @@ Status OocGroupAggSink::TryRunUngroupedReduceStage(PipelineContext* ctx,
     reduce_stage_attempted_ =
         AggStateLayout::Build({specs.data(), width}) != sl;
   }
-  if (!reduce_stage_jit_ && !reduce_stage_attempted_) {
-    if (!reduce_stage_rows_) {
-      reduce_stage_rows_ = std::make_shared<std::atomic<size_t>>(0);
-    }
-    const bool reached =
-        R4bGate::ObserveRows(*reduce_stage_rows_, n, batch_threshold_);
-    if (reached) {
-      if (!ensure_group_grant()) {
-        return DemoteCompactToAggTable();
+  if (!reduce_stage_rows_) {
+    reduce_stage_rows_ = std::make_shared<std::atomic<size_t>>(0);
+  }
+  const bool reduce_reached =
+      R4bGate::ObserveRows(*reduce_stage_rows_, n, batch_threshold_);
+  std::shared_ptr<const ChildStages::GuardedReduceEntry> pinned_reduce;
+  const JitInt64Kernels* active_reduce_jit = nullptr;
+  if (child_stages_ && !expr_progs.empty() && TileHasZoneMaps(input) &&
+      batch_threshold_ != SIZE_MAX) {
+    std::vector<const Child*> r_frames;
+    if (use_dag)
+      r_frames.push_back(&*child_stages_->dag);
+    else
+      for (const auto& child : child_stages_->unique)
+        r_frames.push_back(&child);
+    if (r_frames.size() == expr_progs.size()) {
+      std::vector<std::span<const size_t>> f_ins;
+      std::vector<std::span<const int64_t>> f_lits;
+      f_ins.reserve(r_frames.size());
+      f_lits.reserve(r_frames.size());
+      for (const auto* f : r_frames) {
+        f_ins.push_back(f->stage.inputs);
+        f_lits.push_back(f->literals.words);
       }
-      reduce_stage_attempted_ = true;
-      reduce_stage_jit_ = JitInt64Kernels::CompileReduceStage(
-          binding_span, expr_progs, nullptr);
-      if (ctx) ctx->JitSink().RecordIfFresh(reduce_stage_jit_);
-    } else if (!reduce_stage_lookup_done_) {
-      reduce_stage_lookup_done_ = true;
-      if (auto cached = JitInt64Kernels::LookupReduceStage(
-              binding_span, expr_progs, nullptr)) {
-        reduce_stage_jit_ = std::move(cached);
-        reduce_stage_attempted_ = true;
+      std::unique_lock rlk(child_stages_->reduce_guarded_mu);
+      if (child_stages_->guarded_reduce &&
+          !std::ranges::equal(child_stages_->guarded_reduce->bindings,
+                              binding_span)) {
+        child_stages_->guarded_reduce.reset();
+        child_stages_->reduce_guarded_attempted = false;
+      }
+      if (!child_stages_->guarded_reduce &&
+          !child_stages_->reduce_guarded_attempted && reduce_reached) {
+        child_stages_->reduce_guarded_attempted = true;
+        const size_t nf = r_frames.size();
+        std::vector<std::vector<ZoneMap>> zms(nf);
+        std::vector<std::vector<Guard<const ZoneMap*>>> g_zms(nf);
+        std::vector<GuardedStageKernel::FrameGuardSpec> specs(nf);
+        std::vector<StageInputGuards> fg(nf);
+        bool any_unlocked = false;
+        for (size_t fi = 0; fi < nf; ++fi) {
+          bool unlocked = false;
+          (void)CollectFrameInputGuards(input, *r_frames[fi],
+                                        /*is_selection=*/false, &zms[fi],
+                                        &g_zms[fi], &specs[fi], &fg[fi],
+                                        &unlocked);
+          any_unlocked |= unlocked;
+        }
+        if (any_unlocked && ensure_group_grant()) {
+          auto gk = JitInt64Kernels::CompileReduceStage(
+              binding_span, expr_progs, nullptr, nullptr, fg);
+          if (gk) {
+            if (ctx) ctx->JitSink().RecordIfFresh(gk);
+            child_stages_->guarded_reduce =
+                std::make_shared<ChildStages::GuardedReduceEntry>(
+                    ChildStages::GuardedReduceEntry{
+                        std::vector<StageAggBinding>(binding_span.begin(),
+                                                     binding_span.end()),
+                        MultiFrameGuardedKernel{std::move(specs),
+                                                std::move(*gk)}});
+          }
+        }
+      }
+      if (child_stages_->guarded_reduce &&
+          child_stages_->guarded_reduce->guarded &&
+          BatchSatisfiesFrameGuards(
+              input, f_ins, f_lits,
+              child_stages_->guarded_reduce->guarded->frames)) {
+        pinned_reduce = child_stages_->guarded_reduce;
+        active_reduce_jit = &pinned_reduce->guarded->kernel;
       }
     }
   }
-  if (!reduce_stage_jit_) {
+  if (!active_reduce_jit) {
+    if (!reduce_stage_jit_ && !reduce_stage_attempted_) {
+      if (reduce_reached) {
+        if (!ensure_group_grant()) {
+          return DemoteCompactToAggTable();
+        }
+        reduce_stage_attempted_ = true;
+        reduce_stage_jit_ = JitInt64Kernels::CompileReduceStage(
+            binding_span, expr_progs, nullptr);
+        if (ctx) ctx->JitSink().RecordIfFresh(reduce_stage_jit_);
+      } else if (!reduce_stage_lookup_done_) {
+        reduce_stage_lookup_done_ = true;
+        if (auto cached = JitInt64Kernels::LookupReduceStage(
+                binding_span, expr_progs, nullptr)) {
+          reduce_stage_jit_ = std::move(cached);
+          reduce_stage_attempted_ = true;
+        }
+      }
+    }
+    if (reduce_stage_jit_) active_reduce_jit = &*reduce_stage_jit_;
+  }
+  if (!active_reduce_jit) {
     return Status::kSuccess;
   }
   if (!ensure_group_grant()) {
@@ -11157,7 +11326,7 @@ Status OocGroupAggSink::TryRunUngroupedReduceStage(PipelineContext* ctx,
   args.window_hints = any_sum_double ? reduce_window_hints_.data() : nullptr;
   args.miss_buf = any_sum_double ? &miss_buf : nullptr;
   args.count = n;
-  const uint64_t matched = reduce_stage_jit_->RunReduceStage(args);
+  const uint64_t matched = active_reduce_jit->RunReduceStage(args);
   ++lamb_agg_jit_attempts_;
   if (matched > n) {
     if (matched == JitInt64Kernels::kReducePending) {
@@ -11894,9 +12063,39 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     if (input_has_sel || k >= group_key_programs_.size() ||
         !group_key_programs_[k])
       return demote();
-    auto result = group_key_programs_[k]->Evaluate(
-        input, input_schema_, batch_threshold_, batch_early_threshold_,
-        key_jit_batches_, ctx ? ctx->JitSink() : JitCompileSink{});
+    bool used_guarded_key = false;
+    StatusOr<ColumnVector> result(Status::kSuccess);
+    if (child_stages_ && k < child_stages_->group_keys.size() &&
+        child_stages_->group_keys[k] && TileHasZoneMaps(input) &&
+        JitInt64Kernels::Available() && batch_threshold_ != SIZE_MAX) {
+      auto& gk = *child_stages_->group_keys[k];
+      const JitCompileSink sink = ctx ? ctx->JitSink() : JitCompileSink{};
+      const bool reached =
+          R4bGate::ObserveRows(gk.rows_seen, phys_n, batch_early_threshold_);
+      if (reached) {
+        std::call_once(gk.init_guarded, [&] {
+          TryBuildGuardedStage(input, gk.bound, &gk.stage_program,
+                               /*is_selection=*/false,
+                               /*compile_on_miss=*/true, sink, &gk.guarded);
+          gk.guarded_ready.store(gk.guarded.has_value(),
+                                 std::memory_order_release);
+        });
+      }
+      if (gk.guarded_ready.load(std::memory_order_acquire) && gk.guarded &&
+          BatchSatisfiesGuardedStage(input, gk.bound.stage.inputs,
+                                     gk.bound.literals.words, *gk.guarded)) {
+        bool attempted = false;
+        result = gk.bound.Evaluate(input, input_schema_, &attempted,
+                                   &gk.guarded->kernel, sink);
+        used_guarded_key = true;
+        if (result.HasValue() && attempted) ++key_jit_batches_;
+      }
+    }
+    if (!used_guarded_key) {
+      result = group_key_programs_[k]->Evaluate(
+          input, input_schema_, batch_threshold_, batch_early_threshold_,
+          key_jit_batches_, ctx ? ctx->JitSink() : JitCompileSink{});
+    }
     if (!result.HasValue()) {
       if (BatchExpression::MustAbort(result.GetStatus()))
         return result.GetStatus();

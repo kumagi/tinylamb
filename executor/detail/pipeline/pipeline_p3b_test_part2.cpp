@@ -24269,5 +24269,59 @@ TEST(PipelineP3bTest, P03LikeFusedStageRunsNativeAndReportsCompileMs) {
   ASSERT_SUCCESS(r.PreCommit());
 }
 
+TEST(PipelineP3bTest, P05DoubleZoneMapAndMonotoneFilterPropagation) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("p05_zm_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  const Schema schema("t", {Column("g2", ValueType::kInt64),
+                            Column("price", ValueType::kDouble),
+                            Column("disc", ValueType::kDouble)});
+  auto w = db->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, table, db->CreateTable(w, schema));
+  for (int64_t i = 0; i < 128; ++i) {
+    ASSERT_SUCCESS(
+        table
+            .Insert(w.txn_, Row({Value(i % 64),
+                                 Value(static_cast<double>(i + 1) * 1.25),
+                                 Value(static_cast<double>(i % 10) * 0.01)}))
+            .GetStatus());
+  }
+  ASSERT_SUCCESS(w.PreCommit());
+
+  auto r = db->BeginReadOnlyContext();
+  PipelineContext ctx(&r, QueryMemoryGrant{}, 1);
+  ParallelTableScanSource scan(&table, schema);
+  ASSERT_SUCCESS(scan.Open(&ctx));
+  TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+  TileView scanned;
+  ASSIGN_OR_ASSERT_FAIL(bool, got, scan.NextTile(&ctx, arena, &scanned, 128));
+  ASSERT_TRUE(got);
+  ASSERT_EQ(scanned.Size(), 128U);
+  ASSERT_NE(scanned.ZoneMapAt(0), nullptr);
+  ASSERT_NE(scanned.ZoneMapAt(1), nullptr);
+  ASSERT_NE(scanned.ZoneMapAt(2), nullptr);
+  EXPECT_TRUE(scanned.ZoneMapAt(1)->EnvelopeTrusted());
+  EXPECT_FALSE(scanned.ZoneMapAt(1)->HasNan());
+  EXPECT_DOUBLE_EQ(scanned.ZoneMapAt(1)->Minimum()->AsDouble(), 1.25);
+
+  const Expression pred =
+      BinaryExpressionExp(ColumnValueExp("g2"), BinaryOperation::kLessThan,
+                          ConstantValueExp(Value(int64_t{32})));
+  FilterOp filter(pred, schema, LambFilterStage::Match(pred, schema));
+  ASSERT_SUCCESS(filter.Open(&ctx));
+  TileView filtered;
+  bool exhausted = false;
+  ASSERT_SUCCESS(
+      filter.ProcessTile(&ctx, scanned, arena, &filtered, &exhausted));
+  ASSERT_EQ(filtered.Size(), 64U);
+  ASSERT_NE(filtered.ZoneMapAt(0), nullptr);
+  ASSERT_NE(filtered.ZoneMapAt(1), nullptr);
+  ASSERT_NE(filtered.ZoneMapAt(2), nullptr);
+  EXPECT_EQ(filtered.ZoneMapAt(0)->ValueCount(), 64U);
+  EXPECT_EQ(filtered.ZoneMapAt(1)->ValueCount(), 64U);
+  EXPECT_FALSE(filtered.ZoneMapAt(1)->HasNan());
+  ASSERT_SUCCESS(r.PreCommit());
+}
+
 }  // namespace
 }  // namespace tinylamb

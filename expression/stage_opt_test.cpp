@@ -3709,5 +3709,66 @@ TEST(StageOptTest, A5MultiConsumerFanoutLiftsSingleUserBarrier) {
   EXPECT_EQ(groups[0].consumers, (std::vector<uint32_t>{1U, 2U, 3U}));
 }
 
+TEST(StageOptTest, P05FrameLiteralPow2ModAndDoubleZoneMapUnchecked) {
+  using Kind = LambScalar::Kind;
+  using Op = BinaryOperation;
+  using VT = ValueType;
+
+  // MOD(g2, 4) with kFrameSlot RHS = 4 and ZoneMap g2 in [0, 63]
+  const LambScalar mod_prog({
+      {Kind::kInput, 0, 0, Op::kAdd, VT::kInt64},
+      {Kind::kFrameSlot, 0, 0, Op::kAdd, VT::kInt64},
+      {Kind::kCallBuiltin,
+       0,
+       1,
+       Op::kAdd,
+       VT::kInt64,
+       {},
+       ScalarFunctionId::kMod,
+       2},
+  });
+  ASSERT_TRUE(mod_prog.Valid());
+  ZoneMap zm_g2;
+  zm_g2.AddIntRange(0, 63, 64);
+  const std::array<Guard<const ZoneMap*>, 1> zms_mod{
+      Guard<const ZoneMap*>{&zm_g2}};
+  const std::array<int64_t, 1> lits_mod{4};
+  const StageInputGuards guards_mod{.zone_maps = zms_mod,
+                                    .frame_literals = lits_mod};
+
+  const auto mod_res = AnalyzeLambScalar(mod_prog, {}, guards_mod);
+
+  EXPECT_TRUE(mod_res.used_zone_map_guard);
+  EXPECT_EQ(mod_res.facts[0].range_strength, FactStrength::kGuarded);
+  EXPECT_EQ(mod_res.facts[0].int_range.lo, 0);
+  EXPECT_EQ(mod_res.facts[2].unchecked, FactStrength::kGuarded);
+  EXPECT_EQ(mod_res.facts[2].pow2_shift, 2U);
+
+  // price * (1.0 - disc) with DOUBLE ZoneMaps and kFrameSlot 1.0
+  const LambScalar fp_prog({
+      {Kind::kInput, 0, 0, Op::kAdd, VT::kDouble},
+      {Kind::kFrameSlot, 0, 0, Op::kAdd, VT::kDouble},
+      {Kind::kInput, 1, 0, Op::kAdd, VT::kDouble},
+      {Kind::kBinary, 1, 2, Op::kSubtract, VT::kDouble},
+      {Kind::kBinary, 0, 3, Op::kMultiply, VT::kDouble},
+  });
+  ASSERT_TRUE(fp_prog.Valid());
+  ZoneMap zm_price, zm_disc;
+  zm_price.AddDoubleRange(0.0, 1e100, true, false, 64);
+  zm_disc.AddDoubleRange(0.0, 1e100, true, false, 64);
+  const std::array<Guard<const ZoneMap*>, 2> zms_fp{
+      Guard<const ZoneMap*>{&zm_price}, Guard<const ZoneMap*>{&zm_disc}};
+  const std::array<int64_t, 1> lits_fp{std::bit_cast<int64_t>(1.0)};
+  const StageInputGuards guards_fp{.zone_maps = zms_fp,
+                                   .frame_literals = lits_fp};
+
+  const auto fp_res = AnalyzeLambScalar(fp_prog, {}, guards_fp);
+
+  EXPECT_TRUE(fp_res.used_zone_map_guard);
+  EXPECT_EQ(fp_res.facts[3].unchecked, FactStrength::kGuarded);
+  EXPECT_EQ(fp_res.facts[4].unchecked, FactStrength::kGuarded);
+  EXPECT_TRUE(fp_res.facts[4].double_range.IsFiniteNoNan());
+}
+
 }  // namespace
 }  // namespace tinylamb
