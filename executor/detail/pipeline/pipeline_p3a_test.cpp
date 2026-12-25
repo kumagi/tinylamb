@@ -8422,8 +8422,8 @@ TEST(PipelineP3aTest, WorkerScanRowFilterPushdownUnifiedThresholdAndTlcsJoin) {
     EXPECT_TRUE(found_t_with_filter);
   }
 
-  // 4. TLCS-backed table below 8,192 rows pushes row filter to unlock ZoneMap
-  //    block pruning.
+  // 4a. Tiny 1-block TLCS table (16 rows < 1,024) stays on FilterOp so small
+  //     ANALYZE'd tables keep explicit Selection nodes in EXPLAIN.
   ASSERT_SUCCESS(reader_para.Abort());
   {
     auto stx = db->BeginContext();
@@ -8444,9 +8444,44 @@ TEST(PipelineP3aTest, WorkerScanRowFilterPushdownUnifiedThresholdAndTlcsJoin) {
         g.stages.back().source.get());
     ASSERT_NE(src, nullptr);
     EXPECT_FALSE(src->ExplainAsParallel());
-    EXPECT_TRUE(src->HasRowFilter());
+    EXPECT_FALSE(src->HasRowFilter());
   }
   ASSERT_SUCCESS(reader2.Abort());
+
+  // 4b. Multi-batch TLCS-backed table (1,200 rows >= 1,024, still < 8,192)
+  //     pushes row filter even with stale low planner stats to unlock ZoneMap
+  //     block pruning.
+  {
+    auto w = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tw, w.GetTable("t"));
+    for (int64_t i = 16; i < 1200; ++i) {
+      ASSERT_SUCCESS(
+          tw->Insert(w.txn_, Row({Value(i), Value(i % 4)})).GetStatus());
+    }
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  {
+    auto stx = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(stx, "t", false, true, false));
+    ASSERT_SUCCESS(stx.PreCommit());
+  }
+  auto reader3 = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tlcs_big,
+                        reader3.GetTable("t"));
+  ASSERT_NE(tlcs_big->GetBackingTlcsStore(), nullptr);
+  {
+    const auto stale_st = TableStatistics(sc).ScaleToRows(16);
+    const auto plan = std::make_shared<SelectionPlan>(
+        std::make_shared<FullScanPlan>(*tlcs_big, stale_st), pred, stale_st);
+    ASSIGN_OR_ASSERT_FAIL(PipelineGraph, g,
+                          PipelineLowering::Lower(plan, reader3));
+    const auto* src = dynamic_cast<const ParallelTableScanSource*>(
+        g.stages.back().source.get());
+    ASSERT_NE(src, nullptr);
+    EXPECT_FALSE(src->ExplainAsParallel());
+    EXPECT_TRUE(src->HasRowFilter());
+  }
+  ASSERT_SUCCESS(reader3.Abort());
 }
 
 TEST(PipelineP3aTest,

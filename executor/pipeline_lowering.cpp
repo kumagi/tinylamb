@@ -2581,8 +2581,10 @@ bool HasDownstreamParachuteJoin(std::span<const LambOp> code, size_t start_id) {
 // Unified scan row-filter pushdown decision (decoupled from ExplainAsParallel's
 // `kParallelScanMinRows = 8,192` multi-worker threshold):
 // - Always push on parallel scans (`>= kParallelScanMinRows`)
-// - Always push on persistent TLCS-backed scans (unlocks ZoneMap block pruning
-//   below 8,192 rows and on unanalyzed TLCS tables)
+// - Push on persistent TLCS-backed scans that span multiple blocks or at least
+//   one full batch (`>= kRowFilterPushdownMinHeapRows`) so ZoneMap block
+//   pruning unlocks below 8,192 rows and on stale/missing planner stats without
+//   rewriting tiny 1-block ANALYZE'd tables into ParallelScan worker-filter
 // - Always push on scans feeding a join in a Parachute-enabled query (unlocks
 //   Parachute FK parent-filter extraction via `RowFilterConjuncts()` on small
 //   dimension tables without changing EXPLAIN on non-Parachute small heap
@@ -2594,9 +2596,13 @@ bool ShouldPushWorkerScanFilter(const ParallelTableScanSource& ptss,
   if (ptss.ExplainAsParallel()) {
     return true;
   }
-  if (const Table* tbl = ptss.TablePtr();
-      tbl != nullptr && tbl->GetBackingTlcsStore() != nullptr) {
-    return true;
+  if (const Table* tbl = ptss.TablePtr(); tbl != nullptr) {
+    if (const auto tlcs = tbl->GetBackingTlcsStore();
+        tlcs != nullptr &&
+        (tlcs->BlockCount() > 1 ||
+         tlcs->TotalRows() >= kRowFilterPushdownMinHeapRows)) {
+      return true;
+    }
   }
   const auto code = high.Instructions();
   if (HasDownstreamParachuteJoin(code, filter_id)) {

@@ -9445,8 +9445,10 @@ Alts MakeTopNAlt(Plan child, const std::vector<SortKey>& skeys, const LE& le,
     // with all-column sort keys and a signed INT64/DATE/TIME leading key with
     // binary collation filters rows at scan time using an atomic fence,
     // reducing heap updates to O(K * (1 + ln(N / K))) and enabling TLCS
-    // ZoneMap block skipping when K << N.
-    if (cap > 0.0 && in_rows > 0.0 && cap < in_rows * 0.25 && !skeys.empty()) {
+    // ZoneMap block skipping when K << N. Require > 1 vector batch (1,024 rows)
+    // because the fence only tightens after the first batch enters OocSortSink.
+    if (cap > 0.0 && in_rows > 1024.0 && cap < in_rows * 0.25 &&
+        !skeys.empty()) {
       const PlanBase* unwrapped = child.get();
       while (unwrapped != nullptr &&
              unwrapped->NodeKind() == PlanKind::kRelationRename) {
