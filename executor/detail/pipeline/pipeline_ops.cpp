@@ -1290,6 +1290,42 @@ void ApplyDictCodeOkFilterU8(const uint8_t* codes, const uint64_t* null_bm,
           cur_sel->clear();
         }
       }
+    } else if (cur_first && n >= 256U && StageEvalEnabled() &&
+               JitInt64Kernels::Available() &&
+               !platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT") &&
+               (!has_nulls || null_bm != nullptr)) {
+      // Fallback to legacy wrapper only when `JitEncodedCodecStage` is
+      // unavailable (e.g. async warmup/budget); P1-1 delegates this wrapper to
+      // `kDictFilterU8` so `integrator-2` may delete it alongside
+      // jit.{hpp,cpp}.
+      std::array<uint8_t, 32> bs32{};
+      for (uint32_t c = 0; c < dict_size; ++c) {
+        if (code_ok[c] != 0U) {
+          bs32[c >> 3U] |= static_cast<uint8_t>(1U << (c & 7U));
+        }
+      }
+      std::optional<jit_detail::ScopedThreadJitCompileSink> compile_scope;
+      if (ctx != nullptr &&
+          !jit_detail::ScopedThreadJitCompileSink::HasActiveSink()) {
+        compile_scope.emplace(&ctx->jit_compile_ns, &ctx->jit_compiles);
+      }
+      try {
+        cur_sel->resize(n);
+        if (const std::optional<uint64_t> kept =
+                JitInt64Kernels::FilterDictCodesU8(
+                    codes, has_nulls ? null_bm : nullptr, bs32.data(), n,
+                    cur_sel->data());
+            kept.has_value() && *kept <= n) {
+          cur_sel->resize(static_cast<size_t>(*kept));
+          if (ctx != nullptr) {
+            ctx->lamb_dict_jit_batches.fetch_add(1, std::memory_order_relaxed);
+          }
+          return;
+        }
+        cur_sel->clear();
+      } catch (const std::bad_alloc&) {
+        cur_sel->clear();
+      }
     }
   }
   FilterIndices(n, cur_first, cur_sel, [&](size_t r) noexcept {
