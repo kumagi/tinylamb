@@ -362,6 +362,24 @@ TEST_F(LogicalSubqueryEntryTest, CorrelatedDerivedTableInsideSubquery) {
   EXPECT_TRUE(Unnested(sql)) << Explain(sql);
 }
 
+TEST_F(LogicalSubqueryEntryTest, NonRaisingMinMaxArmNeedsNoDemandGuard) {
+  // MIN/MAX over one column cannot raise, so the CASE arm needs no demand
+  // guard and unnests to a plain LEFT JOIN against the grouped aggregate
+  // instead of a guarded magic-set domain.
+  const std::string sql =
+      "SELECT id, CASE WHEN v > 4 THEN (SELECT MAX(w) FROM i "
+      "WHERE i.k = o.k) END, CASE WHEN v IS NULL THEN (SELECT MIN(w) FROM i "
+      "WHERE i.k = o.k) END FROM o ORDER BY id";
+
+  const std::string rows = Rows(sql);
+  const std::string plan = Explain(sql);
+
+  EXPECT_EQ(rows, "1|101|NULL;2|NULL|200;3|50|NULL;4|NULL|NULL");
+  EXPECT_TRUE(Unnested(sql)) << plan;
+  EXPECT_EQ(plan.find("djoin"), std::string::npos) << plan;
+  EXPECT_EQ(plan.find("magic"), std::string::npos) << plan;
+}
+
 }  // namespace
 
 }  // namespace tinylamb

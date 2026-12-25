@@ -3704,14 +3704,16 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
         agg.GetNullHandling() != NullHandling::kDefault) {
       return false;
     }
-    if (agg.GetType() == AggregationType::kAvg) {
-      // Non-distinct AVG over a unique DOUBLE column accumulates in ExactF64Sum
-      // and divides in IEEE 754 double without an overflow/Inf throw (only the
-      // unreachable count == INT64_MAX guard matches kCount below).
+    // Type of the unique schema column a bare-column aggregate argument names
+    // (kNull when the argument is not such a column).
+    auto plain_column_arg_type = [&]() -> ValueType {
       if (agg.GetPartialMode() != PartialAggMode::kNone ||
           !agg.ArrayElementSqlType().empty() || agg.Child() == nullptr ||
-          agg.Child()->Type() != TypeTag::kColumnValue) {
-        return false;
+          agg.Child()->Type() != TypeTag::kColumnValue ||
+          agg.SecondaryArg() != nullptr || !agg.TrailingArgs().empty() ||
+          !agg.InnerOrderBy().empty() || agg.InnerLimit().has_value() ||
+          agg.Having() != AggregateHavingModifier::kNone) {
+        return ValueType::kNull;
       }
       const ColumnName& cn = agg.Child()->AsColumnValue().GetColumnName();
       int matches = 0;
@@ -3722,7 +3724,33 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
           ++matches;
         }
       }
-      return matches == 1 && col_type == ValueType::kDouble;
+      return matches == 1 ? col_type : ValueType::kNull;
+    };
+    if (agg.GetType() == AggregationType::kAvg) {
+      // Non-distinct AVG over a unique DOUBLE column accumulates in ExactF64Sum
+      // and divides in IEEE 754 double without an overflow/Inf throw (only the
+      // unreachable count == INT64_MAX guard matches kCount below).
+      return plain_column_arg_type() == ValueType::kDouble;
+    }
+    if (agg.GetType() == AggregationType::kMin ||
+        agg.GetType() == AggregationType::kMax) {
+      // MIN/MAX of one column only compare values of that column's single
+      // scalar type (and collation); NULLs are skipped and NaN orders
+      // without error, so no input can make them raise.
+      switch (plain_column_arg_type()) {
+        case ValueType::kInt64:
+        case ValueType::kVarChar:
+        case ValueType::kDouble:
+        case ValueType::kDate:
+        case ValueType::kBytes:
+        case ValueType::kNumeric:
+        case ValueType::kTimestamp:
+        case ValueType::kDatetime:
+        case ValueType::kTime:
+          return true;
+        default:
+          return false;
+      }
     }
     if (agg.GetType() != AggregationType::kCount &&
         agg.GetType() != AggregationType::kAnyValue) {
