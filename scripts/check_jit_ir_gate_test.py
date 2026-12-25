@@ -1162,6 +1162,148 @@ entry:
     self.assertIn("enc_mods=1 win_mods=1 sort_mods=1", summary)
     self.assertIn("probe_explain=llvm:4096/cpp_fb:0", summary)
 
+  def test_stage4_lazy_ht_probe_latency_single_fn_and_explain_metrics(self):
+    single_fn_ir = """
+define i64 @tinylamb_ht_probe_pairs$tl0(ptr readonly %0) {
+entry:
+  call void @llvm.prefetch.p0(ptr %0, i32 0, i32 1, i32 1)
+  ret i64 0
+}
+"""
+    mono_fn_ir = single_fn_ir + """
+define void @tinylamb_ht_probe_heads$tl0(ptr readonly %0) {
+entry:
+  call void @llvm.prefetch.p0(ptr %0, i32 0, i32 1, i32 1)
+  ret void
+}
+"""
+    with tempfile.TemporaryDirectory() as td:
+      root = Path(td)
+      d_lazy = root / "lazy"
+      d_slow = root / "slow"
+      d_mono = root / "mono"
+      for d in (d_lazy, d_slow, d_mono):
+        d.mkdir()
+
+      (d_lazy / "tinylamb_ht_probe_pairs-0.ll").write_text(
+          single_fn_ir, encoding="utf-8"
+      )
+      (d_lazy / "jit_stats-1.json").write_text(
+          json.dumps({
+              "schema": 1,
+              "kernels": [{
+                  "name": "tinylamb_ht_probe_pairs-0",
+                  "tag": "tinylamb_ht_probe_pairs",
+                  "tier": "A",
+                  "compiled": 1,
+                  "executed": 3,
+                  "rows": 3072,
+                  "compile_us": {"total": 6800},
+              }],
+          }),
+          encoding="utf-8",
+      )
+
+      (d_slow / "tinylamb_ht_probe_pairs-0.ll").write_text(
+          single_fn_ir, encoding="utf-8"
+      )
+      (d_slow / "jit_stats-1.json").write_text(
+          json.dumps({
+              "schema": 1,
+              "kernels": [{
+                  "name": "tinylamb_ht_probe_pairs-0",
+                  "tag": "tinylamb_ht_probe_pairs",
+                  "tier": "A",
+                  "compiled": 1,
+                  "executed": 1,
+                  "rows": 1024,
+                  "compile_us": {"total": 138800},
+              }],
+          }),
+          encoding="utf-8",
+      )
+
+      (d_mono / "tinylamb_ht_probe_stage-0.ll").write_text(
+          mono_fn_ir, encoding="utf-8"
+      )
+      (d_mono / "jit_stats-1.json").write_text(
+          json.dumps({
+              "schema": 1,
+              "kernels": [{
+                  "name": "tinylamb_ht_probe_stage-0",
+                  "tag": "tinylamb_ht_probe_stage",
+                  "tier": "B",
+                  "compiled": 1,
+                  "executed": 1,
+                  "rows": 1024,
+                  "compile_us": {"total": 12000},
+              }],
+          }),
+          encoding="utf-8",
+      )
+
+      exp_s4 = root / "explain_s4.txt"
+      exp_s4.write_text(
+          "Pipeline: Stage 0 (Fanout): FullScan -> Fanout dop=4 "
+          "fanout_groups=2 fanout_branches=5 morsel_refills=11/37 "
+          "partition_chains=1/8\n"
+          "  ht_probe_llvm_rows=3072\n",
+          encoding="utf-8",
+      )
+
+      c_lazy = jg.analyze_dump_dir("sql", d_lazy, explain_paths=[exp_s4])
+      c_slow = jg.analyze_dump_dir("sql", d_slow)
+      c_mono = jg.analyze_dump_dir("sql", d_mono)
+
+    for c in (c_lazy, c_slow, c_mono):
+      c["obj_files_seen"] = 1
+      c["obj_files_parsed"] = 1
+      c["totals"]["vpcompress"] = 1
+    me_ok = {"total": 0, "unjustified": 0}
+
+    f_lazy, _ = jg.evaluate_gate(
+        "G5", {"sql": c_lazy}, me_ok, require_ht_probe=True,
+        require_lazy_ht_probe=True, max_ht_probe_compile_ms=50.0,
+    )
+    f_slow, _ = jg.evaluate_gate(
+        "G5", {"sql": c_slow}, me_ok, require_lazy_ht_probe=True,
+        max_ht_probe_compile_ms=50.0,
+    )
+    f_mono, _ = jg.evaluate_gate(
+        "G5", {"sql": c_mono}, me_ok, require_lazy_ht_probe=True,
+        max_ht_probe_compile_ms=50.0,
+    )
+    summary = jg.format_summary({
+        "gate": "G5",
+        "ok": not f_lazy,
+        "corpora": {"sql": c_lazy},
+        "notes": [],
+        "failures": f_lazy,
+    })
+
+    self.assertEqual(f_lazy, [])
+    self.assertEqual(c_lazy["totals"]["ht_probe_max_fns_per_module"], 1)
+    self.assertAlmostEqual(
+        c_lazy["jit_stats"]["ht_probe_compile_ms"]["stages_ms"]["total"]["p50"],
+        6.8,
+    )
+    self.assertEqual(c_lazy["explain_materialization"]["fanout_groups"], 2)
+    self.assertEqual(c_lazy["explain_materialization"]["fanout_branches"], 5)
+    self.assertEqual(c_lazy["explain_materialization"]["morsel_refill_flushes"], 11)
+    self.assertEqual(
+        c_lazy["explain_materialization"]["morsel_refill_tiles_coalesced"], 37
+    )
+    self.assertEqual(
+        c_lazy["explain_materialization"]["partition_chains_wired"], 1
+    )
+    self.assertEqual(
+        c_lazy["explain_materialization"]["partition_chain_partitions"], 8
+    )
+    self.assertTrue(any("138.80ms > 50.00ms" in e for e in f_slow))
+    self.assertTrue(any("ht_probe_max_fns_per_module=2 > 1" in e for e in f_mono))
+    self.assertIn("ht_probe_compile_ms (n=1, p50=6.80ms", summary)
+    self.assertIn("stage4=fanout:2/5,refill:11/37,pchain:1/8", summary)
+
 
 if __name__ == "__main__":
   unittest.main()

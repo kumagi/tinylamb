@@ -114,6 +114,16 @@ _HT_PROBE_FN_RE = re.compile(
     r"swiss16|star_step(?:_(?:direct|bitset|singleton))?)|"
     r"tinylamb_ht_build_flat16|tinylamb_enc_dict_probe)$"
 )
+_HT_PROBE_STAGE_FN_RE = re.compile(
+    r"^(?:tinylamb_ht_probe_(?:heads|pairs|first_hit|direct|bitset|singleton|"
+    r"swiss16|star_step(?:_(?:direct|bitset|singleton))?)|"
+    r"tinylamb_ht_build_flat16)$"
+)
+_HT_PROBE_KERNEL_TAG_RE = re.compile(
+    r"^(?:tinylamb_ht_probe_(?:stage|heads|pairs|first_hit|direct|bitset|"
+    r"singleton|swiss16|star_step(?:_(?:direct|bitset|singleton))?)|"
+    r"tinylamb_ht_build_flat16)$"
+)
 _HT_PROBE_PREFETCH_REQ_RE = re.compile(
     r"^(?:tinylamb_ht_probe_(?:heads|pairs|first_hit|direct|swiss16|star_step)"
     r"|tinylamb_ht_build_flat16)$"
@@ -206,6 +216,10 @@ _EXPLAIN_HT_PROBE_LLVM_ROWS_RE = re.compile(r"\bht_probe_llvm_rows=(\d+)\b")
 _EXPLAIN_HT_PROBE_CPP_FB_ROWS_RE = re.compile(
     r"\bht_probe_cpp_fallback_rows=(\d+)\b"
 )
+_EXPLAIN_FANOUT_GROUPS_RE = re.compile(r"\bfanout_groups=(\d+)\b")
+_EXPLAIN_FANOUT_BRANCHES_RE = re.compile(r"\bfanout_branches=(\d+)\b")
+_EXPLAIN_MORSEL_REFILLS_RE = re.compile(r"\bmorsel_refills=(\d+)/(\d+)\b")
+_EXPLAIN_PARTITION_CHAINS_RE = re.compile(r"\bpartition_chains=(\d+)/(\d+)\b")
 _EXPLAIN_BLOCKING_SINK_KINDS = frozenset({
     "HashAggregate",
     "GroupAgg",
@@ -503,6 +517,12 @@ def parse_explain_materialization_boundaries(
   fused_reduce_stages = 0
   ht_probe_llvm_rows = 0
   ht_probe_cpp_fallback_rows = 0
+  fanout_groups = 0
+  fanout_branches = 0
+  morsel_refill_flushes = 0
+  morsel_refill_tiles_coalesced = 0
+  partition_chains_wired = 0
+  partition_chain_partitions = 0
   files_read = 0
   for p in sorted(set(explain_paths)):
     if not p.is_file():
@@ -515,6 +535,18 @@ def parse_explain_materialization_boundaries(
     ht_probe_cpp_fallback_rows += sum(
         int(m.group(1)) for m in _EXPLAIN_HT_PROBE_CPP_FB_ROWS_RE.finditer(text)
     )
+    fanout_groups += sum(
+        int(m.group(1)) for m in _EXPLAIN_FANOUT_GROUPS_RE.finditer(text)
+    )
+    fanout_branches += sum(
+        int(m.group(1)) for m in _EXPLAIN_FANOUT_BRANCHES_RE.finditer(text)
+    )
+    for mm in _EXPLAIN_MORSEL_REFILLS_RE.finditer(text):
+      morsel_refill_flushes += int(mm.group(1))
+      morsel_refill_tiles_coalesced += int(mm.group(2))
+    for pm in _EXPLAIN_PARTITION_CHAINS_RE.finditer(text):
+      partition_chains_wired += int(pm.group(1))
+      partition_chain_partitions += int(pm.group(2))
     rt_matches = list(_EXPLAIN_RUNTIME_PIPELINE_LINE_RE.finditer(text))
     if rt_matches:
       for m in rt_matches:
@@ -549,6 +581,12 @@ def parse_explain_materialization_boundaries(
       "materialization_boundaries_per_pipeline": ratio,
       "ht_probe_llvm_rows": ht_probe_llvm_rows,
       "ht_probe_cpp_fallback_rows": ht_probe_cpp_fallback_rows,
+      "fanout_groups": fanout_groups,
+      "fanout_branches": fanout_branches,
+      "morsel_refill_flushes": morsel_refill_flushes,
+      "morsel_refill_tiles_coalesced": morsel_refill_tiles_coalesced,
+      "partition_chains_wired": partition_chains_wired,
+      "partition_chain_partitions": partition_chain_partitions,
   }
 
 
@@ -648,6 +686,7 @@ def parse_ir_module(
       or (pre_ir is not None and _HOT_PROJ_LOOP_RE.search(pre_ir))
   )
   ht_probe_fns = 0
+  ht_probe_stage_fns = 0
   ht_probe_prefetch_req_fns = 0
   ht_probe_prefetch_fns = 0
   ht_probe_helper_calls = 0
@@ -658,6 +697,8 @@ def parse_ir_module(
     base_name = _MANGLE_SUFFIX_RE.sub("", fn_name)
     if _HT_PROBE_FN_RE.match(base_name):
       ht_probe_fns += 1
+      if _HT_PROBE_STAGE_FN_RE.match(base_name):
+        ht_probe_stage_fns += 1
       if _HT_PROBE_PREFETCH_REQ_RE.match(base_name):
         ht_probe_prefetch_req_fns += 1
         ht_probe_prefetch_fns += int(bool(_PREFETCH_CALL_RE.search(body)))
@@ -793,6 +834,7 @@ def parse_ir_module(
       "not_null_memset_count": not_null_memset_count,
       "reduce_sel_scalar_fallback": reduce_sel_scalar_fallback,
       "ht_probe_fns": ht_probe_fns,
+      "ht_probe_stage_fns": ht_probe_stage_fns,
       "ht_probe_prefetch_req_fns": ht_probe_prefetch_req_fns,
       "ht_probe_prefetch_fns": ht_probe_prefetch_fns,
       "ht_probe_helper_calls": ht_probe_helper_calls,
@@ -1151,6 +1193,14 @@ def _load_jit_stats_full(
 
   compile_overall = _summarize_compile_ms(kernels)
   compile_by_tier = {t: _summarize_compile_ms(rs) for t, rs in sorted(by_tier.items())}
+  ht_probe_kernels = []
+  for k in kernels:
+    ktag = str(k.get("tag") or "").strip()
+    kname = str(k.get("name") or "").strip()
+    name_prefix = re.sub(r"-\d+$", "", kname)
+    if _HT_PROBE_KERNEL_TAG_RE.match(ktag) or _HT_PROBE_KERNEL_TAG_RE.match(name_prefix):
+      ht_probe_kernels.append(k)
+  ht_probe_compile_ms = _summarize_compile_ms(ht_probe_kernels)
 
   # Q13b indicator: Tier A verifyModule > 20% of total AND > 0.3 ms (mean or p50).
   tier_a = compile_by_tier.get("A")
@@ -1175,6 +1225,7 @@ def _load_jit_stats_full(
       "dead_compiles": dead_kernels,
       "compile_ms": compile_overall,
       "compile_ms_by_tier": compile_by_tier,
+      "ht_probe_compile_ms": ht_probe_compile_ms,
       "q13b_verify_relax_candidate": q13b_relax_candidate,
       "stage_opt_present": stage_opt_present,
       "stage_opt": dict(sorted(stage_opt_totals.items())),
@@ -1372,6 +1423,10 @@ def analyze_dump_dir(
       if ir_m["ht_probe_fns"] > 0:
         totals["ht_probe_modules"] += 1
         totals["ht_probe_rows_executed"] += rows_by_name.get(stem, 0)
+      if ir_m["ht_probe_stage_fns"] > 0:
+        totals["ht_probe_max_fns_per_module"] = max(
+            totals["ht_probe_max_fns_per_module"], ir_m["ht_probe_stage_fns"]
+        )
       if ir_m["is_encoded_read_module"]:
         totals["encoded_read_modules"] += 1
         totals["encoded_read_rows_executed"] += rows_by_name.get(stem, 0)
@@ -1609,7 +1664,7 @@ def analyze_dump_dir(
               "executed_rows_total", "simd_executed_rows",
               "ht_probe_modules", "ht_probe_fns", "ht_probe_prefetch_req_fns",
               "ht_probe_prefetch_fns", "ht_probe_helper_calls",
-              "ht_probe_rows_executed",
+              "ht_probe_rows_executed", "ht_probe_max_fns_per_module",
               "encoded_read_modules", "encoded_read_rows_executed",
               "window_stage_modules", "window_stage_rows_executed",
               "sort_stage_modules", "sort_stage_rows_executed",
@@ -1644,6 +1699,8 @@ def evaluate_gate(
     require_window_stage: bool = False,
     require_sort_stage: bool = False,
     require_zero_probe_fallback: bool = False,
+    require_lazy_ht_probe: bool = False,
+    max_ht_probe_compile_ms: float = 50.0,
 ) -> tuple[list[str], list[str]]:
   """Evaluate plan §7.2 thresholds for `gate` (`G0`..`G5`).
 
@@ -1978,13 +2035,36 @@ def evaluate_gate(
   # 14. Stage 3 LambLoop gates (F1/F2/L7 join probe/build, C3/S1-S5 encoded
   #   reads, C4 narrow lanes, F5 window stage, K15 sort/TopN stage, and
   #   zero C++ `ProbeFlatAoS16Batch` hot-path fallback on EXPLAIN ANALYZE):
-  ht_fns = ht_rows = narrow_mods = 0
+  ht_fns = ht_rows = ht_mods = ht_max_fns_per_mod = narrow_mods = 0
+  ht_compile_count = 0
+  ht_compile_max_ms = 0.0
   enc_mods = win_mods = sort_mods = 0
   explain_files = explain_probe_llvm_rows = explain_probe_cpp_fb_rows = 0
   for label, c in sorted(corpora.items()):
     t = c["totals"]
+    ht_mods += int(t.get("ht_probe_modules", 0))
     ht_fns += int(t.get("ht_probe_fns", 0))
     ht_rows += int(t.get("ht_probe_rows_executed", 0))
+    mod_max_fns = int(t.get("ht_probe_max_fns_per_module", 0))
+    ht_max_fns_per_mod = max(ht_max_fns_per_mod, mod_max_fns)
+    ht_cm = (c.get("jit_stats") or {}).get("ht_probe_compile_ms") or {}
+    if int(ht_cm.get("count", 0)) > 0:
+      ht_compile_count += int(ht_cm["count"])
+      mod_max_ms = float(ht_cm.get("stages_ms", {}).get("total", {}).get("max", 0.0))
+      ht_compile_max_ms = max(ht_compile_max_ms, mod_max_ms)
+      if (g >= 5 or require_lazy_ht_probe) and max_ht_probe_compile_ms > 0.0:
+        if mod_max_ms > max_ht_probe_compile_ms:
+          failures.append(
+              f"[{label}] ht_probe compile max={mod_max_ms:.2f}ms > "
+              f"{max_ht_probe_compile_ms:.2f}ms "
+              "(per-layout lazy JitHtProbeStage compile latency exceeded budget)"
+          )
+    if require_lazy_ht_probe and mod_max_fns > 1:
+      failures.append(
+          f"[{label}] ht_probe_max_fns_per_module={mod_max_fns} > 1 "
+          "(--require-lazy-ht-probe: each JitHtProbeStage module must compile "
+          "a single lazily requested layout)"
+      )
     narrow_mods += int(t.get("narrow_lane_modules", 0))
     enc_mods += int(t.get("encoded_read_modules", 0))
     win_mods += int(t.get("window_stage_modules", 0))
@@ -2011,6 +2091,17 @@ def evaluate_gate(
         f"compiled ht_probe fns={ht_fns} executed_rows={ht_rows} "
         "(--require-ht-probe: the LLVM probe stage must replace the C++ hot loop)"
     )
+  if require_lazy_ht_probe:
+    if ht_mods == 0 or ht_fns == 0:
+      failures.append(
+          f"ht_probe_modules={ht_mods} ht_probe_fns={ht_fns} "
+          "(--require-lazy-ht-probe: no lazy single-function ht_probe module emitted)"
+      )
+    elif max_ht_probe_compile_ms > 0.0 and ht_compile_count == 0:
+      failures.append(
+          "ht_probe_compile_ms count=0 "
+          "(--require-lazy-ht-probe requires jit_stats compile_us for ht_probe kernels)"
+      )
   if require_narrow_lanes and narrow_mods == 0:
     failures.append(
         "narrow_lane_modules=0 (--require-narrow-lanes: no <N x i8/i16/i32> "
@@ -2135,6 +2226,23 @@ def format_summary(report: dict[str, Any]) -> str:
           f" probe_explain=llvm:{int(em.get('ht_probe_llvm_rows', 0))}/"
           f"cpp_fb:{int(em.get('ht_probe_cpp_fallback_rows', 0))}"
       )
+      s4_parts: list[str] = []
+      if int(em.get("fanout_groups", 0)) > 0:
+        s4_parts.append(
+            f"fanout:{int(em['fanout_groups'])}/{int(em.get('fanout_branches', 0))}"
+        )
+      if int(em.get("morsel_refill_flushes", 0)) > 0:
+        s4_parts.append(
+            f"refill:{int(em['morsel_refill_flushes'])}/"
+            f"{int(em.get('morsel_refill_tiles_coalesced', 0))}"
+        )
+      if int(em.get("partition_chains_wired", 0)) > 0:
+        s4_parts.append(
+            f"pchain:{int(em['partition_chains_wired'])}/"
+            f"{int(em.get('partition_chain_partitions', 0))}"
+        )
+      if s4_parts:
+        probe_ex_s += " stage4=" + ",".join(s4_parts)
     lines.append(
         f"  [{label}] mods={t['modules']} obj={c['obj_files_parsed']} "
         f"ss_vec={vp} ({c['scalar_stage_vec_files']}/{c['scalar_stage_files']}) "
@@ -2172,6 +2280,15 @@ def format_summary(report: dict[str, Any]) -> str:
       lines.append(
           f"    compile_ms (n={cm['count']}, total p50={st['total']['p50']:.2f}ms "
           f"p90={st['total']['p90']:.2f}ms): {parts}"
+      )
+    ht_cm = js.get("ht_probe_compile_ms", {})
+    if ht_cm.get("count", 0) > 0:
+      ht_st = ht_cm["stages_ms"]["total"]
+      lines.append(
+          f"    ht_probe_compile_ms (n={ht_cm['count']}, "
+          f"p50={ht_st['p50']:.2f}ms p90={ht_st['p90']:.2f}ms "
+          f"max={ht_st['max']:.2f}ms, "
+          f"max_fns/mod={t.get('ht_probe_max_fns_per_module', 0)})"
       )
   for note in report.get("notes", []):
     lines.append(f"  note: {note}")
@@ -2299,6 +2416,19 @@ def main(argv: list[str] | None = None) -> int:
       "ht_probe_cpp_fallback_rows == 0.",
   )
   parser.add_argument(
+      "--require-lazy-ht-probe",
+      action="store_true",
+      help="Require per-layout lazy single-function JitHtProbeStage modules "
+      "(<=1 fn/module) and compile latency <= --max-ht-probe-compile-ms.",
+  )
+  parser.add_argument(
+      "--max-ht-probe-compile-ms",
+      type=float,
+      default=50.0,
+      help="Maximum per-module JitHtProbeStage compile latency in ms at G5 "
+      "or with --require-lazy-ht-probe (default: 50.0; 0 disables).",
+  )
+  parser.add_argument(
       "--explain-log",
       action="append",
       type=Path,
@@ -2384,6 +2514,8 @@ def main(argv: list[str] | None = None) -> int:
         require_window_stage=args.require_window_stage,
         require_sort_stage=args.require_sort_stage,
         require_zero_probe_fallback=args.require_zero_probe_fallback,
+        require_lazy_ht_probe=args.require_lazy_ht_probe,
+        max_ht_probe_compile_ms=args.max_ht_probe_compile_ms,
     )
 
   report = {
