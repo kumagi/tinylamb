@@ -50,10 +50,13 @@
 #include "executor/values.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
+#include "expression/case_expression.hpp"
 #include "expression/cast_expression.hpp"
 #include "expression/collation.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
+#include "expression/function_call_expression.hpp"
+#include "expression/in_expression.hpp"
 #include "expression/jit.hpp"
 #include "expression/parameter_slot.hpp"
 #include "expression/query_expression.hpp"
@@ -2531,11 +2534,77 @@ StatusOr<Executor> OpenVectorScan(const HighScan& scan, const string& label,
       label, schema, std::move(search_rows), std::move(search_charge)));
 }
 
-// Minimum estimated rows for pushing a row filter into a heap-only
+// Minimum estimated rows for pushing a simple row filter into a heap-only
 // ParallelTableScanSource (one vector batch; below one batch a standalone
 // FilterOp adds negligible overhead unless columnar/Parachute pushdown
 // applies).
 constexpr size_t kRowFilterPushdownMinHeapRows = kDefaultVectorSize;
+// Predicates up to this AST node count compile cheaply in worker-filter setup;
+// larger predicates (e.g. wide multi-branch OR-of-ANDs) require proportionally
+// more scan rows to amortize CompileScanFilter + BatchExpression::Bind / JIT
+// compilation on single-block scans.
+constexpr size_t kSimpleWorkerFilterMaxOps = 24;
+constexpr size_t kWorkerFilterMinRowsPerComplexOp = 128;
+
+size_t CountPredicateOps(const Expression& expr, size_t cap = 256) noexcept {
+  if (!expr || cap == 0) {
+    return 0;
+  }
+  size_t count = 0;
+  const ExpressionBase* stack[64];
+  size_t sp = 0;
+  stack[sp++] = expr.get();
+  while (sp > 0 && count < cap) {
+    const ExpressionBase* cur = stack[--sp];
+    if (cur == nullptr) {
+      continue;
+    }
+    ++count;
+    auto push = [&](const Expression& child) {
+      if (child && sp < std::size(stack)) {
+        stack[sp++] = child.get();
+      }
+    };
+    switch (cur->Type()) {
+      case TypeTag::kBinaryExp: {
+        const auto& b = cur->AsBinaryExpression();
+        push(b.Right());
+        push(b.Left());
+        break;
+      }
+      case TypeTag::kUnaryExp:
+        push(cur->AsUnaryExpression().Child());
+        break;
+      case TypeTag::kCastExp:
+        push(cur->AsCastExpression().Child());
+        break;
+      case TypeTag::kInExp: {
+        const auto& in = cur->AsInExpression();
+        push(in.child_);
+        count = std::min(cap, count + in.list_.size());
+        break;
+      }
+      case TypeTag::kCaseExp: {
+        const auto& c = cur->AsCaseExpression();
+        for (const auto& [cond, res] : c.when_clauses_) {
+          push(cond);
+          push(res);
+        }
+        push(c.else_clause_);
+        break;
+      }
+      case TypeTag::kFunctionCallExp: {
+        for (const Expression& arg : cur->AsFunctionCallExpression().Args()) {
+          push(arg);
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  }
+  return count;
+}
 
 bool HasDownstreamParachuteJoin(std::span<const LambOp> code, size_t start_id) {
   const bool any_parachute_scan = rg::any_of(code, [](const LambOp& op) {
@@ -2592,25 +2661,28 @@ bool HasDownstreamParachuteJoin(std::span<const LambOp> code, size_t start_id) {
 // - Push on multi-batch heap/LSTable scans (`>= kRowFilterPushdownMinHeapRows`)
 bool ShouldPushWorkerScanFilter(const ParallelTableScanSource& ptss,
                                 const HighProgram& high, size_t filter_id,
-                                size_t input_id) {
-  if (ptss.ExplainAsParallel()) {
-    return true;
-  }
-  if (const Table* tbl = ptss.TablePtr(); tbl != nullptr) {
-    if (const auto tlcs = tbl->GetBackingTlcsStore();
-        tlcs != nullptr &&
-        (tlcs->BlockCount() > 1 ||
-         tlcs->TotalRows() >= kRowFilterPushdownMinHeapRows)) {
-      return true;
-    }
-  }
+                                size_t input_id, const Expression& predicate) {
   const auto code = high.Instructions();
   if (HasDownstreamParachuteJoin(code, filter_id)) {
     return true;
   }
   const auto& card = high.Cardinality(input_id);
-  const size_t est_rows = card.rows.value_or(card.access_rows.value_or(0));
-  return est_rows >= kRowFilterPushdownMinHeapRows;
+  size_t eff_rows = card.rows.value_or(card.access_rows.value_or(0));
+  bool multi_block_tlcs = false;
+  if (const Table* tbl = ptss.TablePtr(); tbl != nullptr) {
+    if (const auto tlcs = tbl->GetBackingTlcsStore(); tlcs != nullptr) {
+      multi_block_tlcs = tlcs->BlockCount() > 1;
+      eff_rows = std::max(eff_rows, static_cast<size_t>(tlcs->TotalRows()));
+    }
+  }
+  if (multi_block_tlcs) {
+    return true;
+  }
+  const size_t pred_ops = CountPredicateOps(predicate);
+  if (pred_ops > kSimpleWorkerFilterMaxOps) {
+    return eff_rows >= pred_ops * kWorkerFilterMinRowsPerComplexOp;
+  }
+  return ptss.ExplainAsParallel() || eff_rows >= kRowFilterPushdownMinHeapRows;
 }
 
 }  // namespace
@@ -3677,7 +3749,8 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
       } else if (auto* ptss = Dyn<ParallelTableScanSource>(out->source.get());
                  ptss != nullptr &&
                  ShouldPushWorkerScanFilter(*ptss, high, id,
-                                            ins.inputs.front().producer) &&
+                                            ins.inputs.front().producer,
+                                            ins.predicate) &&
                  !EnvOff("TINYLAMB_DISABLE_WORKER_SCAN_FILTER") &&
                  !ContainsQuery(ins.predicate) && StageEvalEnabled()) {
         // Only LambEditor can prove a redundant filter. An existing worker

@@ -20741,5 +20741,93 @@ TEST(HighProgramTest, L12PartitionChainBindsJoinToReduceAndDistinct) {
   }
   EXPECT_FALSE(VerifyLamb(bad, inner_left.Output()).ok());
 }
+
+TEST(HighProgramTest, ComplexPredicateOnSmallScanSkipsWorkerFilterPushdown) {
+  if (!StageEvalEnabled()) GTEST_SKIP();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("wf_complex_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  const Schema sc(
+      "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64),
+            Column("c", ValueType::kInt64)});
+  {
+    auto w = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(w, sc));
+    for (int64_t i = 0; i < 40; ++i) {
+      ASSERT_SUCCESS(
+          tbl.Insert(w.txn_, Row({Value(i % 8), Value(i % 5), Value(i % 3)}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  auto ro = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "t"));
+
+  // Build an 8-branch OR-of-ANDs predicate (> 24 AST nodes).
+  Expression complex_pred;
+  for (int64_t br = 0; br < 8; ++br) {
+    const Expression eq_a =
+        BinaryExpressionExp(ColumnValueExp("t.a"), BinaryOperation::kEquals,
+                            ConstantValueExp(Value(br)));
+    const Expression eq_b =
+        BinaryExpressionExp(ColumnValueExp("t.b"), BinaryOperation::kEquals,
+                            ConstantValueExp(Value(br % 3)));
+    const Expression eq_c =
+        BinaryExpressionExp(ColumnValueExp("t.c"), BinaryOperation::kEquals,
+                            ConstantValueExp(Value(br % 2)));
+    const Expression branch = BinaryExpressionExp(
+        BinaryExpressionExp(eq_a, BinaryOperation::kAnd, eq_b),
+        BinaryOperation::kAnd, eq_c);
+    complex_pred = complex_pred
+                       ? BinaryExpressionExp(std::move(complex_pred),
+                                             BinaryOperation::kOr, branch)
+                       : branch;
+  }
+  const Expression simple_pred =
+      BinaryExpressionExp(ColumnValueExp("t.a"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value(int64_t{3})));
+
+  auto has_worker_filter = [&](size_t est_rows, const Expression& pred,
+                               size_t* out_rows) {
+    const Plan scan = std::make_shared<FullScanPlan>(
+        tbl, TableStatistics(sc).ScaleToRows(est_rows));
+    const Plan sel =
+        std::make_shared<SelectionPlan>(scan, pred, scan->GetStats());
+    PipelineLoweringOptions opts;
+    opts.requested_dop = 2;
+    auto graph_or = PipelineLowering::Lower(sel, ro, opts);
+    EXPECT_TRUE(graph_or.HasValue());
+    if (!graph_or.HasValue()) return false;
+    std::ostringstream src_exp;
+    graph_or.Value().stages[0].source->DumpExplain(src_exp, 0);
+    const bool pushed =
+        src_exp.str().find("worker-filter") != std::string::npos;
+    if (out_rows != nullptr) {
+      PipelineExecutor exec(&ro, std::move(graph_or.Value()));
+      DataChunk ch;
+      size_t cnt = 0;
+      while (exec.NextBatch(&ch) > 0) cnt += ch.Size();
+      EXPECT_TRUE(exec.GetStatus().ok());
+      *out_rows = cnt;
+    }
+    return pushed;
+  };
+
+  size_t small_complex_rows = 0;
+  size_t large_complex_rows = 0;
+  const bool small_complex_pushed =
+      has_worker_filter(1200, complex_pred, &small_complex_rows);
+  const bool small_simple_pushed =
+      has_worker_filter(1200, simple_pred, nullptr);
+  const bool large_complex_pushed =
+      has_worker_filter(30000, complex_pred, &large_complex_rows);
+
+  EXPECT_FALSE(small_complex_pushed);
+  EXPECT_TRUE(small_simple_pushed);
+  EXPECT_TRUE(large_complex_pushed);
+  EXPECT_GT(small_complex_rows, 0U);
+  EXPECT_EQ(small_complex_rows, large_complex_rows);
+  ASSERT_SUCCESS(ro.Abort());
+}
 }  // namespace
 }  // namespace tinylamb
