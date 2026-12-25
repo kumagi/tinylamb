@@ -2974,6 +2974,92 @@ TEST(CascadesTest, MemoCdcEmitsNonTautologicalEdgeLocalConflictRules) {
   EXPECT_TRUE(res.root->right->rels.Test(2));
 }
 
+TEST(CascadesTest, MemoCdcSplitsSafeAndOnUpperInnerAboveLeftOuter) {
+  // ((a LEFT JOIN b ON a.id = b.a_id) INNER JOIN d ON a.d_id = d.id)
+  //   INNER JOIN c ON a.c_id = c.id AND d.c_id = c.id AND b.tag = c.tag
+  Memo memo;
+  const std::vector<std::string> rels{"a", "b", "c", "d"};
+  memo.SetTableSchemas({
+      {"a", Schema("a", {Column("id", ValueType::kInt64),
+                         Column("d_id", ValueType::kInt64),
+                         Column("c_id", ValueType::kInt64)})},
+      {"b", Schema("b", {Column("a_id", ValueType::kInt64),
+                         Column("tag", ValueType::kInt64)})},
+      {"c", Schema("c", {Column("id", ValueType::kInt64),
+                         Column("tag", ValueType::kInt64)})},
+      {"d", Schema("d", {Column("id", ValueType::kInt64),
+                         Column("c_id", ValueType::kInt64)})},
+  });
+  memo.SetRelationRows({{"a", 1000.0}, {"b", 200.0}, {"c", 50.0}, {"d", 80.0}});
+  ASSERT_TRUE(memo.TryBuild(rels, {}).HasValue());
+  const GroupId ga = memo.EnsureGroup({"a"});
+  const GroupId gb = memo.EnsureGroup({"b"});
+  const GroupId gc = memo.EnsureGroup({"c"});
+  const GroupId gd = memo.EnsureGroup({"d"});
+  auto eq = [](const char* l, const char* r) {
+    return BinaryExpressionExp(ColumnValueExp(l), BinaryOperation::kEquals,
+                               ColumnValueExp(r));
+  };
+  const GroupId gab = memo.EnsureDerivedGroup({"a", "b"}, "lo_ab");
+  ASSERT_TRUE(
+      memo.TryAddExpression(
+              gab, LogicalExpression{.operation = LogicalOperator::kOuterJoin,
+                                     .children = {ga, gb},
+                                     .predicate = eq("a.id", "b.a_id"),
+                                     .join_type = 0})
+          .HasValue());
+  const GroupId gabd = memo.EnsureDerivedGroup({"a", "b", "d"}, "in_abd");
+  ASSERT_TRUE(
+      memo.TryAddExpression(
+              gabd, LogicalExpression{.operation = LogicalOperator::kJoin,
+                                      .children = {gab, gd},
+                                      .predicate = eq("a.d_id", "d.id")})
+          .HasValue());
+  const Expression top_pred = BinaryExpressionExp(
+      BinaryExpressionExp(eq("a.c_id", "c.id"), BinaryOperation::kAnd,
+                          eq("d.c_id", "c.id")),
+      BinaryOperation::kAnd, eq("b.tag", "c.tag"));
+  const GroupId root = memo.EnsureDerivedGroup(rels, "in_top");
+  ASSERT_TRUE(
+      memo.TryAddExpression(
+              root, LogicalExpression{.operation = LogicalOperator::kJoin,
+                                      .children = {gabd, gc},
+                                      .predicate = top_pred})
+          .HasValue());
+
+  std::vector<Expression> preds;
+  const auto cdc = memo.GenerateCdcForRoot(root, rels, {}, &preds);
+
+  ASSERT_TRUE(cdc.has_value());
+  ASSERT_EQ(cdc->size(), 5U);
+  bool saw_ac_binary = false;
+  bool saw_dc_binary = false;
+  bool saw_bc_anchored_a = false;
+  for (const join_order::CdcEdge& ce : *cdc) {
+    if (ce.kind != JoinKind::kInner) {
+      continue;
+    }
+    if (ce.ses.PopCount() == 2 && ce.ses.Test(0) && ce.ses.Test(2)) {
+      EXPECT_EQ(ce.tes.PopCount(), 2U);
+      saw_ac_binary = true;
+    } else if (ce.ses.PopCount() == 2 && ce.ses.Test(3) && ce.ses.Test(2)) {
+      EXPECT_EQ(ce.tes.PopCount(), 2U);
+      saw_dc_binary = true;
+    } else if (ce.ses.PopCount() == 2 && ce.ses.Test(1) && ce.ses.Test(2)) {
+      plan_ir::RelBitSet bc;
+      bc.Set(1);
+      bc.Set(2);
+      const bool blocked =
+          ce.tes.Test(0) || !join_order::ConflictRulesSatisfied(bc, ce.rules);
+      EXPECT_TRUE(blocked);
+      saw_bc_anchored_a = true;
+    }
+  }
+  EXPECT_TRUE(saw_ac_binary);
+  EXPECT_TRUE(saw_dc_binary);
+  EXPECT_TRUE(saw_bc_anchored_a);
+}
+
 TEST(CascadesTest, WaveE1MemoReviewRegressionSuite) {
   // 1. Unbounded kLimit (limit_count=nullopt, limit_offset=0) is NOT empty,
   // whereas explicit LIMIT 0 (limit_count=0) IS empty and max_1_row.
@@ -6280,8 +6366,9 @@ TEST(CascadesTest,
   }
 
   // 2. Non-inner descendant `(a LEFT JOIN b) INNER JOIN c ON a.x=c.x AND
-  //    b.y=c.y` does NOT split the inner conjuncts so `b.y=c.y` can never be
-  //    dropped by reordering `a` with `c` before `LEFT JOIN b`.
+  //    b.y=c.y` splits the safe inner conjuncts with per-conjunct CD-C TES:
+  //    `b.y=c.y` absorbs `a` into its TES so `b` cannot join `c` before
+  //    `LEFT JOIN b`, and `SolveJoinOrder` never drops `b.y=c.y`.
   {
     const Schema sa(
         "a", {Column("k", ValueType::kInt64), Column("x", ValueType::kInt64)});
@@ -6307,7 +6394,18 @@ TEST(CascadesTest,
 
     const auto cdc = m.GenerateCdcForRoot(gtop, {"a", "b", "c"});
     ASSERT_TRUE(cdc.has_value());
-    EXPECT_EQ(cdc->size(), 2U);
+    EXPECT_EQ(cdc->size(), 3U);
+    bool saw_bc_anchored = false;
+    for (const join_order::CdcEdge& ce : *cdc) {
+      if (ce.kind == JoinKind::kInner && ce.ses.Test(1) && ce.ses.Test(2)) {
+        EXPECT_TRUE(ce.tes.Test(0));
+        saw_bc_anchored = true;
+      }
+    }
+    EXPECT_TRUE(saw_bc_anchored);
+    const auto solved = m.SolveJoinOrder({"a", "b", "c"}, 1000, &*cdc);
+    ASSERT_NE(solved.root, nullptr);
+    EXPECT_EQ(solved.root->kind, JoinKind::kInner);
   }
 
   // 3. SolveAndEmitDphypCuts keeps JoinCardinalityCallback active when a leaf

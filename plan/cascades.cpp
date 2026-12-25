@@ -4015,6 +4015,21 @@ struct CdcJoinBlock {
     // Non-splittable conjuncts of the node; see join_order::CdcEdge::residual.
     bool residual{false};
   };
+  struct SplitDescOp {
+    size_t pred_id{0};
+    JoinKind kind{JoinKind::kInner};
+    plan_ir::RelBitSet left_rels;
+    plan_ir::RelBitSet right_rels;
+    bool unsafe_strict{false};
+  };
+  struct SplitInnerGroup {
+    std::vector<SplitInnerEdge> edges;
+    plan_ir::RelBitSet left_leaf_bits;
+    plan_ir::RelBitSet right_leaf_bits;
+    bool has_non_inner{false};
+    std::vector<SplitDescOp> left_desc_ops;
+    std::vector<SplitDescOp> right_desc_ops;
+  };
   std::vector<GroupId> leaf_groups;
   std::vector<StrVec> leaf_rels;
   std::vector<uint8_t> leaf_in_root_rels;
@@ -4024,7 +4039,7 @@ struct CdcJoinBlock {
   std::vector<Expr> preds;
   std::vector<MarkMeta> pred_mark_meta;
   std::vector<StrVec> pred_scopes;
-  FlatHashMap<size_t, std::vector<SplitInnerEdge>> split_inner_edges;
+  FlatHashMap<size_t, SplitInnerGroup> split_inner_edges;
   StrVec all_rels;
   bool has_non_inner{false};
   bool has_any_pred{false};
@@ -4271,6 +4286,9 @@ std::optional<CdcJoinBlock> ExtractCdcJoinBlock(
       subtree_leaf_bits;
   std::unordered_map<const join_order::CdcNode*, bool> subtree_non_inner;
   std::unordered_map<const join_order::CdcNode*,
+                     std::vector<CdcJoinBlock::SplitDescOp>>
+      subtree_desc_ops;
+  std::unordered_map<const join_order::CdcNode*,
                      FlatHashMap<std::string, std::optional<size_t>>>
       subtree_marks;
 
@@ -4443,17 +4461,17 @@ std::optional<CdcJoinBlock> ExtractCdcJoinBlock(
                                    node_has_non_inner(rec.node->left.get()) ||
                                    node_has_non_inner(rec.node->right.get());
 
-    // Split conjunctive AND predicates on pure inner-join subtrees into
-    // individual binary edges so `{A, B} <-> {C}` does not block reordering
-    // (while keeping the full combined TES on `rec.node` so any ancestor outer
-    // join still receives complete conflict rules). Conjuncts that cannot
-    // become a binary edge (impure / may throw, or not exactly one leaf on
-    // each side) stay together as one residual edge whose TES is this whole
-    // subtree: it is applied at the cut that first covers the subtree, i.e.
-    // only on tuples of the original subtree's join that also pass every
-    // safe conjunct, never on tuples the written join order would not have
-    // evaluated it on.
-    if (!cur_has_non_inner && pred && rec.node->required_pred_ids.empty()) {
+    // Split conjunctive AND predicates on INNER JOIN nodes into individual
+    // binary edges so `{A, B} <-> {C}` does not block reordering (while keeping
+    // the full combined TES on `rec.node` so any ancestor outer join still
+    // receives complete conflict rules). When a non-inner join sits below this
+    // INNER JOIN, require the whole predicate to be pure/non-throwing (never
+    // move unsafe evaluations across a non-inner join) and record descendant
+    // non-inner/unsafe operators so `ExpandSplitInnerCdcEdges` computes exact
+    // per-conjunct CD-C conflict rules and TES (never inheriting a weaker TES).
+    if (rec.node->kind == JoinKind::kInner && pred &&
+        rec.node->required_pred_ids.empty() &&
+        (!cur_has_non_inner || !rec.node->unsafe_pred)) {
       const auto conjs = SplitConjuncts(pred);
       if (conjs.size() >= 2) {
         struct PendingSplit {
@@ -4550,15 +4568,74 @@ std::optional<CdcJoinBlock> ExtractCdcJoinBlock(
                 .selectivity = sel,
                 .residual = true,
             });
-            rec.node->unsafe_isolated_in_residual =
-                SummarizeEffects(blk.preds[r_pid]).IsPure();
+            if (!cur_has_non_inner) {
+              rec.node->unsafe_isolated_in_residual =
+                  SummarizeEffects(blk.preds[r_pid]).IsPure();
+            }
           }
-          blk.split_inner_edges.emplace(pid, std::move(splits));
+          CdcJoinBlock::SplitInnerGroup sgrp;
+          sgrp.edges = std::move(splits);
+          sgrp.left_leaf_bits = left_leaf_bits;
+          sgrp.right_leaf_bits = right_leaf_bits;
+          sgrp.has_non_inner = cur_has_non_inner;
+          if (cur_has_non_inner) {
+            if (const auto lit = subtree_desc_ops.find(rec.node->left.get());
+                lit != subtree_desc_ops.end()) {
+              sgrp.left_desc_ops = lit->second;
+            }
+            if (const auto rit = subtree_desc_ops.find(rec.node->right.get());
+                rit != subtree_desc_ops.end()) {
+              sgrp.right_desc_ops = rit->second;
+            }
+          }
+          blk.split_inner_edges.emplace(pid, std::move(sgrp));
         }
       }
     }
     subtree_leaf_bits.emplace(rec.node, left_leaf_bits.Union(right_leaf_bits));
     subtree_non_inner.emplace(rec.node, cur_has_non_inner);
+    {
+      const bool cur_unsafe_strict =
+          rec.node->unsafe_pred && !(rec.node->kind == JoinKind::kInner &&
+                                     rec.node->unsafe_isolated_in_residual);
+      std::vector<CdcJoinBlock::SplitDescOp> dops;
+      size_t total_dops =
+          (rec.node->kind != JoinKind::kInner || cur_unsafe_strict) ? 1U : 0U;
+      const auto lit = subtree_desc_ops.find(rec.node->left.get());
+      const auto rit = subtree_desc_ops.find(rec.node->right.get());
+      if (lit != subtree_desc_ops.end()) {
+        total_dops += lit->second.size();
+      }
+      if (rit != subtree_desc_ops.end()) {
+        total_dops += rit->second.size();
+      }
+      if (total_dops > 0) {
+        dops.reserve(total_dops);
+        if (lit != subtree_desc_ops.end()) {
+          dops.insert(dops.end(), lit->second.begin(), lit->second.end());
+        }
+        if (rit != subtree_desc_ops.end()) {
+          dops.insert(dops.end(), rit->second.begin(), rit->second.end());
+        }
+        if (rec.node->kind != JoinKind::kInner || cur_unsafe_strict) {
+          JoinKind ck = rec.node->kind;
+          plan_ir::RelBitSet cl = left_leaf_bits;
+          plan_ir::RelBitSet cr = right_leaf_bits;
+          if (ck == JoinKind::kRightOuter) {
+            ck = JoinKind::kLeftOuter;
+            std::swap(cl, cr);
+          }
+          dops.push_back(CdcJoinBlock::SplitDescOp{
+              .pred_id = pid,
+              .kind = ck,
+              .left_rels = std::move(cl),
+              .right_rels = std::move(cr),
+              .unsafe_strict = cur_unsafe_strict,
+          });
+        }
+        subtree_desc_ops.emplace(rec.node, std::move(dops));
+      }
+    }
 
     // Propagate output-visible kMark columns only (semi/anti/mark hide RHS).
     // Fail closed if two visible kMark joins share an output column name,
@@ -4658,26 +4735,147 @@ void ExpandSplitInnerCdcEdges(const CdcJoinBlock& blk,
   if (blk.split_inner_edges.empty() || edges == nullptr) {
     return;
   }
+  FlatHashMap<size_t, plan_ir::RelBitSet> pred_to_tes;
+  pred_to_tes.reserve(edges->size());
+  for (const join_order::CdcEdge& ce : *edges) {
+    pred_to_tes.emplace(ce.pred_id, ce.tes);
+  }
+  auto append_unique_rule = [](std::vector<join_order::RelConflictRule>* rules,
+                               plan_ir::RelBitSet trigger,
+                               plan_ir::RelBitSet required) {
+    if (trigger.Empty() || required.Empty() ||
+        (trigger.PopCount() == 1 && required.IsSubsetOf(trigger))) {
+      return;
+    }
+    join_order::RelConflictRule cand{.trigger = std::move(trigger),
+                                     .required = std::move(required)};
+    if (rg::find(*rules, cand) == rules->end()) {
+      rules->push_back(std::move(cand));
+    }
+  };
+  auto required_anchor = [](const plan_ir::RelBitSet& side,
+                            const plan_ir::RelBitSet& oa_tes,
+                            bool strict_barrier) -> plan_ir::RelBitSet {
+    if (strict_barrier) {
+      return side;
+    }
+    plan_ir::RelBitSet inter = side.Intersect(oa_tes);
+    return inter.Empty() ? side : inter;
+  };
   std::vector<join_order::CdcEdge> expanded;
   expanded.reserve(edges->size() + blk.split_inner_edges.size());
   for (join_order::CdcEdge& ce : *edges) {
-    if (ce.kind == JoinKind::kInner && ce.rules.empty()) {
+    if (ce.kind == JoinKind::kInner) {
       if (const auto it = blk.split_inner_edges.find(ce.pred_id);
-          it != blk.split_inner_edges.end() && !it->second.empty()) {
-        for (const CdcJoinBlock::SplitInnerEdge& sp : it->second) {
-          expanded.push_back(join_order::CdcEdge{
-              .pred_id = sp.pred_id,
-              .kind = JoinKind::kInner,
-              .ses = sp.ses,
-              .tes = sp.ses,
-              .left = sp.left,
-              .right = sp.right,
-              .rules = {},
-              .selectivity = sp.selectivity,
-              .residual = sp.residual,
-          });
+          it != blk.split_inner_edges.end() && !it->second.edges.empty()) {
+        const CdcJoinBlock::SplitInnerGroup& sgrp = it->second;
+        if (!sgrp.has_non_inner) {
+          if (ce.rules.empty()) {
+            for (const CdcJoinBlock::SplitInnerEdge& sp : sgrp.edges) {
+              expanded.push_back(join_order::CdcEdge{
+                  .pred_id = sp.pred_id,
+                  .kind = JoinKind::kInner,
+                  .ses = sp.ses,
+                  .tes = sp.ses,
+                  .left = sp.left,
+                  .right = sp.right,
+                  .rules = {},
+                  .selectivity = sp.selectivity,
+                  .residual = sp.residual,
+              });
+            }
+            continue;
+          }
+        } else {
+          // For an INNER JOIN above non-inner/unsafe descendants, recompute
+          // exact per-conjunct conflict rules and TES using the same CD-C
+          // identities as `GenerateCdc` (for `ob == kInner`, associativity and
+          // asscom never depend on null-rejection of `ob`).
+          std::vector<join_order::RelConflictRule> raw_rules;
+          for (const CdcJoinBlock::SplitDescOp& oa : sgrp.left_desc_ops) {
+            const auto tit = pred_to_tes.find(oa.pred_id);
+            const plan_ir::RelBitSet oa_tes =
+                tit != pred_to_tes.end() ? tit->second
+                                         : oa.left_rels.Union(oa.right_rels);
+            if (oa.unsafe_strict ||
+                !join_order::CanAssociate(oa.kind, JoinKind::kInner, false,
+                                          false)) {
+              append_unique_rule(
+                  &raw_rules, oa.right_rels,
+                  required_anchor(oa.left_rels, oa_tes, oa.unsafe_strict));
+            }
+            if (oa.unsafe_strict ||
+                !join_order::CanLeftAsscom(oa.kind, JoinKind::kInner, false,
+                                           false)) {
+              append_unique_rule(
+                  &raw_rules, oa.left_rels,
+                  required_anchor(oa.right_rels, oa_tes, oa.unsafe_strict));
+            }
+          }
+          for (const CdcJoinBlock::SplitDescOp& oa : sgrp.right_desc_ops) {
+            const auto tit = pred_to_tes.find(oa.pred_id);
+            const plan_ir::RelBitSet oa_tes =
+                tit != pred_to_tes.end() ? tit->second
+                                         : oa.left_rels.Union(oa.right_rels);
+            if (oa.unsafe_strict ||
+                !join_order::CanAssociate(JoinKind::kInner, oa.kind, false,
+                                          false)) {
+              append_unique_rule(
+                  &raw_rules, oa.left_rels,
+                  required_anchor(oa.right_rels, oa_tes, oa.unsafe_strict));
+            }
+            if (oa.unsafe_strict ||
+                !join_order::CanRightAsscom(JoinKind::kInner, oa.kind, false,
+                                            false)) {
+              append_unique_rule(
+                  &raw_rules, oa.right_rels,
+                  required_anchor(oa.left_rels, oa_tes, oa.unsafe_strict));
+            }
+          }
+          for (const CdcJoinBlock::SplitInnerEdge& sp : sgrp.edges) {
+            plan_ir::RelBitSet sp_tes = sp.ses;
+            bool changed = true;
+            while (changed) {
+              changed = false;
+              for (const join_order::RelConflictRule& rule : raw_rules) {
+                if (sp_tes.Intersects(rule.trigger) &&
+                    !rule.required.IsSubsetOf(sp_tes)) {
+                  sp_tes = sp_tes.Union(rule.required);
+                  changed = true;
+                }
+              }
+              if (sp_tes.Disjoint(sgrp.left_leaf_bits)) {
+                sp_tes = sp_tes.Union(sgrp.left_leaf_bits);
+                changed = true;
+              }
+              if (sp_tes.Disjoint(sgrp.right_leaf_bits)) {
+                sp_tes = sp_tes.Union(sgrp.right_leaf_bits);
+                changed = true;
+              }
+            }
+            std::vector<join_order::RelConflictRule> pruned;
+            for (const join_order::RelConflictRule& rule : raw_rules) {
+              plan_ir::RelBitSet req = rule.required;
+              req.AndNot(sp_tes);
+              append_unique_rule(&pruned, rule.trigger, std::move(req));
+            }
+            plan_ir::RelBitSet sp_left = sp_tes.Intersect(sgrp.left_leaf_bits);
+            plan_ir::RelBitSet sp_right =
+                sp_tes.Intersect(sgrp.right_leaf_bits);
+            expanded.push_back(join_order::CdcEdge{
+                .pred_id = sp.pred_id,
+                .kind = JoinKind::kInner,
+                .ses = sp.ses,
+                .tes = std::move(sp_tes),
+                .left = std::move(sp_left),
+                .right = std::move(sp_right),
+                .rules = std::move(pruned),
+                .selectivity = sp.selectivity,
+                .residual = sp.residual,
+            });
+          }
+          continue;
         }
-        continue;
       }
     }
     expanded.push_back(std::move(ce));
@@ -5080,11 +5278,90 @@ join_order::RelDpHypResult Memo::SolveJoinOrder(
       }
     }
   }
+  // Precompute leading-index probe eligibility per local leaf so DPhyp can
+  // recognize IndexJoin-favorable shapes (especially for k > 10 where only top
+  // seed trees reach Memo physical exploration) alongside HashJoin.
+  std::vector<plan_ir::RelBitSet> indexed_from(hg.num_relations);
+  std::vector<double> leaf_index_base_rows(hg.num_relations, 1.0);
+  if (const RuleContext* rc = ActiveRuleContext();
+      rc != nullptr && !rc->tables.empty()) {
+    FlatHashMap<std::string, size_t> rel_to_local;
+    std::vector<std::unordered_set<std::string>> lead_keys(hg.num_relations);
+    bool any_indexed = false;
+    for (size_t i = 0; i < hg.num_relations; ++i) {
+      std::string rname;
+      if (leaf_rels != nullptr && leaf_rels->size() == hg.num_relations) {
+        if ((*leaf_rels)[i].size() == 1) {
+          rname = (*leaf_rels)[i][0];
+        }
+      } else if (leaf_payload_bytes == nullptr &&
+                 rels.size() == hg.num_relations) {
+        rname = rels[i];
+      }
+      if (rname.empty()) {
+        continue;
+      }
+      rel_to_local.emplace(rname, i);
+      const auto tit = rc->tables.find(rname);
+      if (tit == rc->tables.end() || tit->second == nullptr ||
+          tit->second->IndexCount() == 0) {
+        continue;
+      }
+      const Schema& tsc = tit->second->GetSchema();
+      for (size_t io = 0; io < tit->second->IndexCount(); ++io) {
+        const Index& idx = tit->second->GetIndex(io);
+        if (!idx.sc_.key_.empty() && idx.sc_.key_[0] < tsc.ColumnCount()) {
+          lead_keys[i].insert(
+              AsciiToLower(tsc.GetColumn(idx.sc_.key_[0]).Name().name));
+        }
+      }
+      if (!lead_keys[i].empty()) {
+        any_indexed = true;
+        double brows = i < hg.base_rows.size() ? hg.base_rows[i] : 1.0;
+        if (const auto sit = rc->statistics.find(rname);
+            sit != rc->statistics.end() && sit->second != nullptr &&
+            sit->second->Rows() > 0) {
+          brows = std::max(brows, static_cast<double>(sit->second->Rows()));
+        }
+        leaf_index_base_rows[i] = std::max(1.0, brows);
+      }
+    }
+    if (any_indexed) {
+      for (const Expr& conj : conjuncts_) {
+        const auto eq = MatchColEq(conj);
+        if (!eq) {
+          continue;
+        }
+        const auto iu = rel_to_local.find(eq->first.schema);
+        const auto iv = rel_to_local.find(eq->second.schema);
+        if (iu == rel_to_local.end() || iv == rel_to_local.end() ||
+            iu->second == iv->second) {
+          continue;
+        }
+        const Column* c1 = LookupMemoCol(*this, eq->first);
+        const Column* c2 = LookupMemoCol(*this, eq->second);
+        if (c1 != nullptr && c2 != nullptr &&
+            (c1->Type() != c2->Type() || c1->IsUnsigned() != c2->IsUnsigned() ||
+             c1->GetCollation() != c2->GetCollation())) {
+          continue;
+        }
+        if (lead_keys[iv->second].contains(AsciiToLower(eq->second.name))) {
+          indexed_from[iv->second].Set(iu->second);
+        }
+        if (lead_keys[iu->second].contains(AsciiToLower(eq->first.name))) {
+          indexed_from[iu->second].Set(iv->second);
+        }
+      }
+    }
+  }
   const double mem_budget = static_cast<double>(
       join_cost_mem_bytes_ > 0 ? join_cost_mem_bytes_
                                : DefaultPlannerOperatorMemoryBudgetBytes(1));
   const size_t dop = join_cost_dop_;
-  opts.cost_fn = [rel_payload_bytes = std::move(rel_payload_bytes), mem_budget,
+  opts.cost_fn = [rel_payload_bytes = std::move(rel_payload_bytes),
+                  indexed_from = std::move(indexed_from),
+                  leaf_index_base_rows = std::move(leaf_index_base_rows),
+                  mem_budget,
                   dop](const join_order::JoinCostInput& in) -> double {
     const double lr = std::max(0.0, in.lhs_rows);
     const double rr = std::max(0.0, in.rhs_rows);
@@ -5159,7 +5436,39 @@ join_order::RelDpHypResult Memo::SolveJoinOrder(
         }
       }
     }
-    return cpu + spill;
+    double best_cost = cpu + spill;
+    if (in.lhs_rels != nullptr && in.rhs_rels != nullptr) {
+      const auto try_index_join =
+          [&](const plan_ir::RelBitSet* outer_rels, double outer_rows,
+              const plan_ir::RelBitSet* inner_rels, double inner_bytes) {
+            if (inner_rels->PopCount() != 1) {
+              return;
+            }
+            const size_t j = *inner_rels->MinBit();
+            if (j >= indexed_from.size() ||
+                !outer_rels->Intersects(indexed_from[j])) {
+              return;
+            }
+            const double inner_base = std::max(2.0, leaf_index_base_rows[j]);
+            const double probe_depth = (std::log2(inner_base) * 0.5) + 1.0;
+            const double per_probe =
+                (probe_depth * w.sort_compare * 2.0) +
+                (w.random_heap_fetch *
+                 std::sqrt(std::max(1.0, inner_bytes / 128.0)));
+            const double ij = (outer_rows * per_probe) + emit_work;
+            if (std::isfinite(ij) && ij < best_cost) {
+              best_cost = ij;
+            }
+          };
+      if (in.kind == JoinKind::kInner) {
+        try_index_join(in.lhs_rels, lr, in.rhs_rels, rb);
+        try_index_join(in.rhs_rels, rr, in.lhs_rels, lb);
+      } else if (OneOf(in.kind, JoinKind::kLeftOuter, JoinKind::kSemi,
+                       JoinKind::kAnti)) {
+        try_index_join(in.lhs_rels, lr, in.rhs_rels, rb);
+      }
+    }
+    return best_cost;
   };
   opts.deadline_fn = MemoDeadlineExpired;
   join_order::RelDpHypSolver solver(hg, std::move(opts));
@@ -5660,7 +5969,8 @@ void SolveAndEmitDphypCuts(
     const std::vector<double>* leaf_payload_bytes,
     const std::vector<CdcJoinBlock::MarkMeta>* cdc_mark_meta = nullptr) {
   constexpr size_t kMemoEmitPairCap = 512;
-  constexpr size_t kTopAltRootCuts = 4;
+  const size_t top_alt_root_cuts = k > 10 ? 8U : 4U;
+  constexpr size_t kTopProbeAltRootCuts = 2;
 
   struct RecordedCut {
     uint64_t l_mask{0};
@@ -5679,7 +5989,9 @@ void SolveAndEmitDphypCuts(
   std::vector<RecordedCut> cuts;
   bool cuts_overflow = false;
   std::vector<AltRootCut> alt_roots;
-  alt_roots.reserve(kTopAltRootCuts + 2);
+  alt_roots.reserve(top_alt_root_cuts + 2);
+  std::vector<AltRootCut> probe_alt_roots;
+  probe_alt_roots.reserve(kTopProbeAltRootCuts + 1);
 
   const auto cheaper_alt_node = [](const join_order::RelDpJoinNode& a,
                                    const join_order::RelDpJoinNode& b) {
@@ -5719,29 +6031,39 @@ void SolveAndEmitDphypCuts(
       if ((lm | rm) == full_mask) {
         const uint64_t cl = comm ? std::min(lm, rm) : lm;
         const uint64_t cr = comm ? std::max(lm, rm) : rm;
-        for (AltRootCut& existing : alt_roots) {
-          if (existing.canon_l == cl && existing.canon_r == cr &&
-              existing.kind == cand->kind) {
-            if (cheaper_alt_node(*cand, *existing.node)) {
-              existing.node = cand;
-            }
-            return;
-          }
-        }
-        if (alt_roots.size() < kTopAltRootCuts + 1) {
-          alt_roots.push_back(AltRootCut{
-              .canon_l = cl, .canon_r = cr, .kind = cand->kind, .node = cand});
-        } else {
-          size_t worst = 0;
-          for (size_t i = 1; i < alt_roots.size(); ++i) {
-            if (cheaper_alt_node(*alt_roots[worst].node, *alt_roots[i].node)) {
-              worst = i;
+        auto record_alt = [&](std::vector<AltRootCut>& pool, size_t cap) {
+          for (AltRootCut& existing : pool) {
+            if (existing.canon_l == cl && existing.canon_r == cr &&
+                existing.kind == cand->kind) {
+              if (cheaper_alt_node(*cand, *existing.node)) {
+                existing.node = cand;
+              }
+              return;
             }
           }
-          if (cheaper_alt_node(*cand, *alt_roots[worst].node)) {
-            alt_roots[worst] = AltRootCut{
-                .canon_l = cl, .canon_r = cr, .kind = cand->kind, .node = cand};
+          if (pool.size() < cap) {
+            pool.push_back(AltRootCut{.canon_l = cl,
+                                      .canon_r = cr,
+                                      .kind = cand->kind,
+                                      .node = cand});
+          } else {
+            size_t worst = 0;
+            for (size_t i = 1; i < pool.size(); ++i) {
+              if (cheaper_alt_node(*pool[worst].node, *pool[i].node)) {
+                worst = i;
+              }
+            }
+            if (cheaper_alt_node(*cand, *pool[worst].node)) {
+              pool[worst] = AltRootCut{.canon_l = cl,
+                                       .canon_r = cr,
+                                       .kind = cand->kind,
+                                       .node = cand};
+            }
           }
+        };
+        record_alt(alt_roots, top_alt_root_cuts + 1);
+        if (k > 10 && (std::popcount(lm) == 1 || std::popcount(rm) == 1)) {
+          record_alt(probe_alt_roots, kTopProbeAltRootCuts);
         }
       }
     };
@@ -5877,10 +6199,14 @@ void SolveAndEmitDphypCuts(
   EmitJoinTreeIterative(m, root_group, rels, res.root, cdc_edges, cdc_preds,
                         claim_sub, leaf_groups, leaf_rels, leaf_in_root_rels,
                         cdc_mark_meta);
-  if (!res.root || alt_roots.empty() || (k > 10 && m.GroupCount() >= 200)) {
+  if (!res.root || (alt_roots.empty() && probe_alt_roots.empty()) ||
+      (k > 10 && m.GroupCount() >= 240)) {
     return;
   }
   rg::sort(alt_roots, [&](const AltRootCut& a, const AltRootCut& b) {
+    return cheaper_alt_node(*a.node, *b.node);
+  });
+  rg::sort(probe_alt_roots, [&](const AltRootCut& a, const AltRootCut& b) {
     return cheaper_alt_node(*a.node, *b.node);
   });
   uint64_t best_cl = 0;
@@ -5894,20 +6220,32 @@ void SolveAndEmitDphypCuts(
     best_cl = bcomm ? std::min(bl, br) : bl;
     best_cr = bcomm ? std::max(bl, br) : br;
   }
-  size_t emitted_alts = 0;
-  for (const AltRootCut& alt : alt_roots) {
-    if (emitted_alts >= kTopAltRootCuts || (k > 10 && m.GroupCount() >= 224)) {
-      break;
-    }
-    if (alt.canon_l == best_cl && alt.canon_r == best_cr &&
-        alt.kind == res.root->kind) {
-      continue;
-    }
-    EmitJoinTreeIterative(m, root_group, rels, alt.node, cdc_edges, cdc_preds,
-                          claim_sub, leaf_groups, leaf_rels, leaf_in_root_rels,
-                          cdc_mark_meta);
-    ++emitted_alts;
+  std::vector<std::tuple<uint64_t, uint64_t, JoinKind>> emitted_keys;
+  if (res.root->left && res.root->right) {
+    emitted_keys.emplace_back(best_cl, best_cr, res.root->kind);
   }
+  size_t emitted_alts = 0;
+  auto emit_pool = [&](const std::vector<AltRootCut>& pool, size_t max_add) {
+    size_t added = 0;
+    for (const AltRootCut& alt : pool) {
+      if (added >= max_add || (k > 10 && m.GroupCount() >= 264)) {
+        break;
+      }
+      const auto key = std::tuple{alt.canon_l, alt.canon_r, alt.kind};
+      if (rg::find(emitted_keys, key) != emitted_keys.end()) {
+        continue;
+      }
+      emitted_keys.push_back(key);
+      EmitJoinTreeIterative(m, root_group, rels, alt.node, cdc_edges, cdc_preds,
+                            claim_sub, leaf_groups, leaf_rels,
+                            leaf_in_root_rels, cdc_mark_meta);
+      ++added;
+      ++emitted_alts;
+    }
+  };
+  emit_pool(alt_roots, top_alt_root_cuts);
+  emit_pool(probe_alt_roots, kTopProbeAltRootCuts);
+  (void)emitted_alts;
 }
 
 void EnumerateMixedJoinGroup(Memo& m, GroupId g, const LE& e) {

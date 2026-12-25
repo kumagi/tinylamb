@@ -5602,6 +5602,91 @@ TEST_F(OptimizerTest, CompoundCheckAndCrossJoinCheckPropagation) {
   EXPECT_EQ(join_ok[0][1], Value(int64_t{2}));
 }
 
+TEST_F(OptimizerTest, DphypCostFnModelsIndexJoinAndNonInnerMixedJoinsRun) {
+  (void)ExecSqlRows(*rs_,
+                    "CREATE TABLE dp_tiny (id INT64 PRIMARY KEY, k INT64);");
+  (void)ExecSqlRows(
+      *rs_, "CREATE TABLE dp_big (id INT64 PRIMARY KEY, k INT64, v INT64);");
+  (void)ExecSqlRows(*rs_, "CREATE INDEX dp_big_k ON dp_big (k);");
+  (void)ExecSqlRows(*rs_, "INSERT INTO dp_tiny VALUES (1, 1), (2, 2);");
+  std::string ins = "INSERT INTO dp_big VALUES ";
+  for (int i = 0; i < 40; ++i) {
+    if (i > 0) ins += ", ";
+    ins += "(" + std::to_string(i) + ", " + std::to_string(i) + ", " +
+           std::to_string(i * 10) + ")";
+  }
+  (void)ExecSqlRows(*rs_, ins + ";");
+
+  TransactionContext ctx = rs_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, t_tiny,
+                        ctx.GetTable("dp_tiny"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, t_big, ctx.GetTable("dp_big"));
+  auto st_tiny = std::make_shared<TableStatistics>(t_tiny->GetSchema());
+  st_tiny->Assign(10,
+                  {ColumnStats::FromRawParts(ValueType::kInt64, 10, 0, 10, {},
+                                             {}, {}, {}, 0.0),
+                   ColumnStats::FromRawParts(ValueType::kInt64, 10, 0, 10, {},
+                                             {}, {}, {}, 0.0)},
+                  0, true);
+  auto st_big = std::make_shared<TableStatistics>(t_big->GetSchema());
+  st_big->Assign(1000000,
+                 {ColumnStats::FromRawParts(ValueType::kInt64, 1000000, 0,
+                                            1000000, {}, {}, {}, {}, 0.0),
+                  ColumnStats::FromRawParts(ValueType::kInt64, 1000000, 0,
+                                            1000000, {}, {}, {}, {}, 0.0),
+                  ColumnStats::FromRawParts(ValueType::kInt64, 1000000, 0, 100,
+                                            {}, {}, {}, {}, 0.0)},
+                 0, true);
+  cascades::Memo m;
+  m.SetTableSchemas(
+      {{"dp_tiny", t_tiny->GetSchema()}, {"dp_big", t_big->GetSchema()}});
+  m.SetRelationRows({{"dp_tiny", 10.0}, {"dp_big", 1000000.0}});
+  const Expression eq =
+      BinaryExpressionExp(ColumnValueExp("dp_tiny.k"), BinaryOperation::kEquals,
+                          ColumnValueExp("dp_big.k"));
+  ASSERT_TRUE(m.TryBuild({"dp_tiny", "dp_big"}, {{eq, {"dp_tiny", "dp_big"}}})
+                  .HasValue());
+  m.SetJoinCardinalityCallback(
+      [](const join_order::JoinCardinalityInput&) { return 10.0; });
+  const auto hj_only = m.SolveJoinOrder({"dp_tiny", "dp_big"});
+  cascades::RuleContext rctx;
+  rctx.tables = {{"dp_tiny", t_tiny}, {"dp_big", t_big}};
+  rctx.statistics = {{"dp_tiny", st_tiny}, {"dp_big", st_big}};
+  m.SetActiveRuleContext(&rctx);
+  const auto with_idx = m.SolveJoinOrder({"dp_tiny", "dp_big"});
+  m.SetActiveRuleContext(nullptr);
+
+  ASSERT_NE(hj_only.root, nullptr);
+  ASSERT_NE(with_idx.root, nullptr);
+  EXPECT_LT(with_idx.root->cost * 100.0, hj_only.root->cost);
+  ASSERT_SUCCESS(ctx.PreCommit());
+
+  // Mixed LEFT/SEMI/ANTI joins with analyzed tables and upper INNER AND
+  // conjuncts execute cleanly with exact results.
+  (void)ExecSqlRows(*rs_, "ANALYZE TABLE dp_tiny;");
+  (void)ExecSqlRows(*rs_, "ANALYZE TABLE dp_big;");
+  (void)ExecSqlRows(*rs_,
+                    "CREATE TABLE dp_mid (id INT64 PRIMARY KEY, k INT64);");
+  (void)ExecSqlRows(*rs_, "INSERT INTO dp_mid VALUES (1, 1), (3, 3);");
+  (void)ExecSqlRows(*rs_, "ANALYZE TABLE dp_mid;");
+  const auto rows = ExecSqlRows(
+      *rs_,
+      "SELECT t.id, m.id FROM (dp_tiny t LEFT JOIN dp_mid m ON t.k = m.k) "
+      "JOIN dp_big b ON t.k = b.k AND (m.k IS NULL OR m.k = b.k) "
+      "ORDER BY t.id;");
+  ASSERT_EQ(rows.size(), 2U);
+  EXPECT_EQ(rows[0][0], Value(int64_t{1}));
+  EXPECT_EQ(rows[0][1], Value(int64_t{1}));
+  EXPECT_EQ(rows[1][0], Value(int64_t{2}));
+  EXPECT_TRUE(rows[1][1].IsNull());
+  const auto anti_rows =
+      ExecSqlRows(*rs_,
+                  "SELECT t.id FROM dp_tiny t WHERE NOT EXISTS "
+                  "(SELECT 1 FROM dp_mid m WHERE m.k = t.k) ORDER BY t.id;");
+  ASSERT_EQ(anti_rows.size(), 1U);
+  EXPECT_EQ(anti_rows[0][0], Value(int64_t{2}));
+}
+
 TEST_F(OptimizerTest, CollatedSingletonStringNotInRetainsIn) {
   (void)ExecSqlRows(*rs_,
                     "CREATE TABLE coll_in_t (id INT64 PRIMARY KEY, "
