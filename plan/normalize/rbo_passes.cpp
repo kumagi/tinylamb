@@ -804,11 +804,21 @@ std::optional<JoinKind> ClassifyMarkSelectionConjunct(const Expr& conj,
   return std::nullopt;
 }
 
+// True when SQL `=` on two non-NULL values of this column type is guaranteed
+// reflexive and two-valued (excludes NULL, DOUBLE due to NaN, ARRAY/STRUCT due
+// to nested NULL/NaN 3VL equality, and VECTOR embeddings).
+bool IsReflexiveScalarEqColumn(const Column* col) noexcept {
+  return col != nullptr &&
+         !rd::OneOf(col->Type(), VT::kNull, VT::kDouble, VT::kArray,
+                    VT::kStruct) &&
+         !col->IsVector();
+}
+
 bool SingleJoinRhsDomainCompatible(const Memo& m, const Col& rcol,
                                    const Expr& other, const StrSet& lrels,
                                    bool is_null_safe) {
   const Column* rmeta = rd::LookupMemoCol(m, rcol);
-  if (rmeta == nullptr || rmeta->Type() == VT::kDouble) {
+  if (!IsReflexiveScalarEqColumn(rmeta)) {
     return false;
   }
   if (other && other->Type() == TT::kConstantValue) {
@@ -821,6 +831,10 @@ bool SingleJoinRhsDomainCompatible(const Memo& m, const Col& rcol,
     }
     if (cv.IsNull()) {
       return true;
+    }
+    if (cv.IsJson() || cv.IsVector() ||
+        rd::OneOf(cv.type, VT::kNull, VT::kDouble, VT::kArray, VT::kStruct)) {
+      return false;
     }
     return rmeta->Type() == cv.type && rmeta->IsUnsigned() == cv.IsUnsigned() &&
            rmeta->GetCollation() == cv.Collation() &&
@@ -835,7 +849,7 @@ bool SingleJoinRhsDomainCompatible(const Memo& m, const Col& rcol,
     return false;
   }
   const Column* lmeta = rd::LookupMemoCol(m, lcol);
-  if (lmeta == nullptr) {
+  if (!IsReflexiveScalarEqColumn(lmeta)) {
     return false;
   }
   return lmeta->Type() == rmeta->Type() &&
@@ -846,8 +860,9 @@ bool SingleJoinRhsDomainCompatible(const Memo& m, const Col& rcol,
            rmeta->NumericScale() != Column::kUnspecifiedNumericScale));
 }
 
-bool NullAwareAntiPredAlwaysTwoValued(const Expr& pred, const LP& lp,
-                                      const LP& rp, const StrSet& lrels,
+bool NullAwareAntiPredAlwaysTwoValued(const Memo& m, const Expr& pred,
+                                      const LP& lp, const LP& rp,
+                                      const StrSet& lrels,
                                       const StrSet& rrels) {
   if (!pred) {
     return false;
@@ -863,6 +878,14 @@ bool NullAwareAntiPredAlwaysTwoValued(const Expr& pred, const LP& lp,
     const bool in_l = lrels.contains(c.schema);
     const bool in_r = rrels.contains(c.schema);
     if (in_l == in_r) {
+      return false;
+    }
+    // ARRAY/STRUCT comparisons can evaluate to NULL even when both columns are
+    // declared NOT NULL (e.g. `STRUCT(NULL) = STRUCT(1)` or `[1, NULL] = [1,
+    // 2]`), so only non-composite scalar columns guarantee two-valued results.
+    const Column* meta = rd::LookupMemoCol(m, c);
+    if (meta == nullptr ||
+        rd::OneOf(meta->Type(), VT::kNull, VT::kArray, VT::kStruct)) {
       return false;
     }
     return in_l ? lp.IsNotNull(c.ToString()) : rp.IsNotNull(c.ToString());
@@ -893,8 +916,12 @@ bool NullAwareAntiPredAlwaysTwoValued(const Expr& pred, const LP& lp,
           if (rd::IsCol(e)) {
             return col_not_null(rd::ColOf(e));
           }
-          return e && e->Type() == TT::kConstantValue &&
-                 !e->AsConstantValue().GetValue().IsNull();
+          if (!e || e->Type() != TT::kConstantValue) {
+            return false;
+          }
+          const Value& cv = e->AsConstantValue().GetValue();
+          return !cv.IsNull() &&
+                 !rd::OneOf(cv.type, VT::kNull, VT::kArray, VT::kStruct);
         };
         if (operand_non_null(b.Left()) && operand_non_null(b.Right())) {
           continue;
@@ -1368,12 +1395,7 @@ Str ResolvePhysicalTableName(const Memo& m, const LogicalNode& scan_node,
 
 bool SelfJoinKeyColValid(const Memo& m, const Col& col) {
   const Column* cm = rd::LookupMemoCol(m, col);
-  if (cm == nullptr) {
-    return false;
-  }
-  return cm->GetCollation() == 0 &&
-         !rd::OneOf(cm->Type(), VT::kNull, VT::kDouble, VT::kArray,
-                    VT::kStruct);
+  return IsReflexiveScalarEqColumn(cm) && cm->GetCollation() == 0;
 }
 
 std::optional<Expr> RemapRelationInExpr(  // NOLINT(misc-no-recursion)
@@ -2175,8 +2197,8 @@ size_t SimplifySelAndJoinsRec(
     const LP& rp = props.Get(*node->kids[1]);
     const StrSet lrels = rd::RelSet(node->kids[0]->relations);
     const StrSet rrels = rd::RelSet(node->kids[1]->relations);
-    if (NullAwareAntiPredAlwaysTwoValued(*node->expr.predicate, lp, rp, lrels,
-                                         rrels)) {
+    if (NullAwareAntiPredAlwaysTwoValued(m, *node->expr.predicate, lp, rp,
+                                         lrels, rrels)) {
       node->expr.join_type = 0;
       node->is_base_group = false;
       node->tag_hint = "naa_to_anti:";
@@ -2417,7 +2439,8 @@ size_t SimplifySelAndJoinsRec(
               same_table &&
               rg::all_of(eqs->pairs, [&](const std::pair<Col, Col>& pr) {
                 return IdentifierEquals(pr.first.name, pr.second.name) &&
-                       rd::ResolveMemoColumnType(m, pr.first) != VT::kDouble;
+                       IsReflexiveScalarEqColumn(
+                           rd::LookupMemoCol(m, pr.first));
               });
         }
         if (!eliminable && eqs->pairs.size() == 1 && !sample_safe &&
@@ -2477,7 +2500,7 @@ size_t SimplifySelAndJoinsRec(
                 : std::nullopt;
         const bool no_r2_ref =
             uk && rd::ColumnIsDeclaredNonNull(m, r1, Col("", *uk)) &&
-            rd::ResolveMemoColumnType(m, Col(r1, *uk)) != VT::kDouble &&
+            IsReflexiveScalarEqColumn(rd::LookupMemoCol(m, Col(r1, *uk))) &&
             rg::none_of(node->expr.target_list, [&](const NE& t) {
               return t.expression &&
                      rg::any_of(
@@ -5249,7 +5272,7 @@ std::optional<Str> ResolveStrictKeyCol(const Memo& m, const LogicalNode& child,
     col.schema = child.relations[0];
   }
   const Column* meta = rd::LookupMemoCol(m, col);
-  if (meta == nullptr || meta->Type() == VT::kDouble ||
+  if (!IsReflexiveScalarEqColumn(meta) ||
       meta->GetCollation() ==
           static_cast<uint8_t>(Collation::kCaseInsensitive)) {
     return std::nullopt;
@@ -8624,8 +8647,7 @@ size_t SimplifyWindowsRec(const Memo& m,
           if (col.schema.empty() && rels.size() == 1) {
             col.schema = rels[0];
           }
-          const auto ct = rd::ResolveMemoColumnType(m, col);
-          if (!ct || *ct == VT::kDouble) {
+          if (!IsReflexiveScalarEqColumn(rd::LookupMemoCol(m, col))) {
             continue;
           }
           const Str cs = col.ToString();
@@ -9388,7 +9410,7 @@ size_t OptimizeCteAnchorNode(const Memo& m,
           for (size_t i = 0; i < sc->ColumnCount(); ++i) {
             const Column& col = sc->GetColumn(i);
             if (col.GetConstraint().ctype == Constraint::kPrimaryKey &&
-                col.Type() != VT::kDouble && col.GetCollation() == 0) {
+                IsReflexiveScalarEqColumn(&col) && col.GetCollation() == 0) {
               if (pk_name.has_value()) {
                 pk_name.reset();
                 break;

@@ -2660,5 +2660,95 @@ TEST(DecorrelateTest, EquiBoundDomainLeafKeepsDomainWhenUnsound) {
   EXPECT_GE(CountScansOf(*guarded.root, "o"), 2U) << "demand_guard";
 }
 
+TEST(DecorrelateTest,
+     CompositeKeysBlockedFromSelfSemiAntiSingleAndNullAwareReductions) {
+  cascades::Memo memo;
+  Column id_col("id", ValueType::kInt64, Constraint(Constraint::kPrimaryKey));
+  Column st_col("s", ValueType::kStruct, Constraint(Constraint::kUnique));
+  st_col.SetNotNull(true);
+  Column arr_col("a", ValueType::kArray, Constraint(Constraint::kUnique));
+  arr_col.SetNotNull(true);
+  Column null_col("n", ValueType::kNull, Constraint(Constraint::kUnique));
+  null_col.SetNotNull(true);
+  Column vec_col("v", ValueType::kBytes, Constraint(Constraint::kUnique));
+  vec_col.SetVectorDimension(4);
+  vec_col.SetNotNull(true);
+  Schema sc("t", {id_col, st_col, arr_col, null_col, vec_col});
+  memo.SetTableSchemas({{"a", sc}, {"b", sc}});
+
+  auto make_scan = [&](const std::string& alias) {
+    return MakeLogicalNode(LE{.operation = LO::kScan, .table = "t"}, {},
+                           {alias}, "scan:" + alias);
+  };
+
+  for (const char* col_name : {"s", "a", "n", "v"}) {
+    for (LO op : {LO::kSemiJoin, LO::kAntiJoin}) {
+      std::vector<std::unique_ptr<LogicalNode>> kids;
+      kids.push_back(make_scan("a"));
+      kids.push_back(make_scan("b"));
+      LogicalTree tree{.root = MakeLogicalNode(
+                           LE{.operation = op,
+                              .predicate = EqCol("a", col_name, "b", col_name)},
+                           std::move(kids), {"a", "b"}),
+                       .context_memo = &memo};
+
+      ASSERT_SUCCESS(NormalizeLogicalTree(tree).GetStatus());
+
+      EXPECT_EQ(tree.root->expr.operation, op) << col_name;
+    }
+
+    std::vector<std::unique_ptr<LogicalNode>> skids;
+    skids.push_back(make_scan("a"));
+    skids.push_back(make_scan("b"));
+    LogicalTree single_tree{
+        .root = MakeLogicalNode(
+            LE{.operation = LO::kJoin,
+               .predicate = EqCol("a", col_name, "b", col_name),
+               .join_type = static_cast<uint8_t>(JoinKind::kSingle)},
+            std::move(skids), {"a", "b"}),
+        .context_memo = &memo};
+
+    ASSERT_SUCCESS(NormalizeLogicalTree(single_tree).GetStatus());
+
+    EXPECT_EQ(single_tree.root->expr.operation, LO::kJoin) << col_name;
+    EXPECT_EQ(single_tree.root->expr.join_type,
+              static_cast<uint8_t>(JoinKind::kSingle))
+        << col_name;
+  }
+
+  for (const char* col_name : {"s", "a", "n"}) {
+    std::vector<std::unique_ptr<LogicalNode>> kids;
+    kids.push_back(make_scan("a"));
+    kids.push_back(make_scan("b"));
+    LogicalTree naa_tree{
+        .root = MakeLogicalNode(
+            LE{.operation = LO::kAntiJoin,
+               .predicate = EqCol("a", col_name, "b", col_name),
+               .join_type = static_cast<uint8_t>(JoinKind::kNullAwareAnti)},
+            std::move(kids), {"a", "b"}),
+        .context_memo = &memo};
+
+    ASSERT_SUCCESS(NormalizeLogicalTree(naa_tree).GetStatus());
+
+    EXPECT_EQ(naa_tree.root->expr.operation, LO::kAntiJoin) << col_name;
+    EXPECT_EQ(naa_tree.root->expr.join_type,
+              static_cast<uint8_t>(JoinKind::kNullAwareAnti))
+        << col_name;
+  }
+
+  std::vector<std::unique_ptr<LogicalNode>> ikids;
+  ikids.push_back(make_scan("a"));
+  ikids.push_back(make_scan("b"));
+  LogicalTree int_semi{
+      .root = MakeLogicalNode(LE{.operation = LO::kSemiJoin,
+                                 .predicate = EqCol("a", "id", "b", "id")},
+                              std::move(ikids), {"a", "b"}),
+      .context_memo = &memo};
+
+  ASSERT_SUCCESS(NormalizeLogicalTree(int_semi).GetStatus());
+
+  EXPECT_NE(int_semi.root->expr.operation, LO::kSemiJoin);
+}
+
 }  // namespace
 }  // namespace tinylamb::normalize

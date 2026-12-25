@@ -1614,9 +1614,28 @@ bool MarkColumnIsNullAware(const LambOp& ins) noexcept {
          !ins.schema.GetColumn(ins.schema.ColumnCount() - 1).IsNotNull();
 }
 
+bool IsCompositeJoinKeySlot(const Schema& sc, slot_t slot) noexcept {
+  if (slot >= sc.ColumnCount()) return false;
+  const ValueType vt = sc.GetColumn(slot).Type();
+  return vt == ValueType::kArray || vt == ValueType::kStruct;
+}
+
 // Mirrors ooc_hash_join_sink.cpp ValidateMarkSingleSpec so unsupported 3VL
-// mark key shapes fall back to OocLazyCrossJoinSource instead of failing.
+// mark / null-aware anti key shapes (including ARRAY/STRUCT single plain keys,
+// where `probe = build` can be FALSE or UNKNOWN per-pair) fall back to
+// OocLazyCrossJoinSource instead of failing.
 bool CanHashMarkNullAware(const OocHashJoinSpec& spec) noexcept {
+  const auto has_composite_key0 = [&]() noexcept {
+    return (!spec.left_cols.empty() &&
+            IsCompositeJoinKeySlot(spec.left_schema, spec.left_cols[0])) ||
+           (!spec.right_cols.empty() &&
+            IsCompositeJoinKeySlot(spec.right_schema, spec.right_cols[0]));
+  };
+  if (spec.kind == JK::kNullAwareAnti) {
+    const bool safe0 = !spec.key_null_safe.empty() && spec.key_null_safe[0];
+    return spec.left_cols.size() == 1 && !safe0 && !spec.residual_predicate &&
+           !spec.build_left && !has_composite_key0();
+  }
   if (!spec.mark_null_aware) return true;
   if (spec.kind != JK::kMark) return false;
   const size_t keys = spec.left_cols.size();
@@ -1625,8 +1644,9 @@ bool CanHashMarkNullAware(const OocHashJoinSpec& spec) noexcept {
   };
   bool all_safe = keys > 0;
   for (size_t i = 0; i < keys; ++i) all_safe = all_safe && safe(i);
-  const bool single_plain_key =
-      keys == 1 && !safe(0) && !spec.residual_predicate;
+  const bool single_plain_key = keys == 1 && !safe(0) &&
+                                !spec.residual_predicate &&
+                                !has_composite_key0();
   return all_safe || single_plain_key;
 }
 

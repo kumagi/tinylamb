@@ -987,6 +987,107 @@ TEST_F(SqlBugfixRegressionTest, BytesTypeAndToJsonConsistencyAcrossSources) {
   }
 }
 
+TEST_F(SqlBugfixRegressionTest,
+       CompositeStructArrayNullAndNanJoinSubquerySemantics) {
+  Exec("CREATE TABLE t_struct (id INT64, s STRUCT<a INT64>)");
+  Exec("INSERT INTO t_struct VALUES (1, STRUCT(10)), (2, STRUCT(NULL))");
+  Exec("CREATE TABLE t_nested (id INT64, s STRUCT<inner_s STRUCT<a INT64>>)");
+  Exec(
+      "INSERT INTO t_nested VALUES "
+      "(1, STRUCT(STRUCT(10))), (2, STRUCT(STRUCT(NULL)))");
+  Exec("CREATE TABLE t_arr (id INT64, a ARRAY<INT64>)");
+  Exec(
+      "INSERT INTO t_arr VALUES "
+      "(1, [1, 2]), (2, [1, NULL]), (3, [2, 3]), (4, [NULL])");
+  Exec("CREATE TABLE t_struct_nan (id INT64, s STRUCT<x FLOAT64>)");
+  Exec(
+      "INSERT INTO t_struct_nan VALUES "
+      "(1, STRUCT(1.5)), (2, STRUCT(CAST('NaN' AS FLOAT64)))");
+  Exec("CREATE TABLE t_struct2 (id INT64, s STRUCT<a INT64, b INT64>)");
+  Exec(
+      "INSERT INTO t_struct2 VALUES "
+      "(1, STRUCT(1, 2)), (2, STRUCT(1, NULL)), (3, STRUCT(2, NULL))");
+  Exec("CREATE TABLE t_struct_nn (id INT64, s STRUCT<a INT64> NOT NULL)");
+  Exec("INSERT INTO t_struct_nn VALUES (1, STRUCT(10)), (2, STRUCT(NULL))");
+
+  EXPECT_EQ(Query("SELECT id FROM t_struct a WHERE EXISTS "
+                  "(SELECT 1 FROM t_struct b WHERE a.s = b.s) ORDER BY id"),
+            (std::vector<std::string>{"1"}));
+  EXPECT_EQ(Query("SELECT id FROM t_struct a WHERE NOT EXISTS "
+                  "(SELECT 1 FROM t_struct b WHERE a.s = b.s) ORDER BY id"),
+            (std::vector<std::string>{"2"}));
+  EXPECT_EQ(Query("SELECT id FROM t_nested a WHERE EXISTS "
+                  "(SELECT 1 FROM t_nested b WHERE a.s = b.s) ORDER BY id"),
+            (std::vector<std::string>{"1"}));
+  EXPECT_EQ(Query("SELECT id FROM t_nested a WHERE NOT EXISTS "
+                  "(SELECT 1 FROM t_nested b WHERE a.s = b.s) ORDER BY id"),
+            (std::vector<std::string>{"2"}));
+  EXPECT_EQ(Query("SELECT id FROM t_arr a WHERE EXISTS "
+                  "(SELECT 1 FROM t_arr b WHERE a.a = b.a) ORDER BY id"),
+            (std::vector<std::string>{"1", "3"}));
+  EXPECT_EQ(Query("SELECT id FROM t_arr a WHERE NOT EXISTS "
+                  "(SELECT 1 FROM t_arr b WHERE a.a = b.a) ORDER BY id"),
+            (std::vector<std::string>{"2", "4"}));
+  EXPECT_EQ(Query("SELECT id FROM t_struct_nan a WHERE EXISTS "
+                  "(SELECT 1 FROM t_struct_nan b WHERE a.s = b.s) ORDER BY id"),
+            (std::vector<std::string>{"1"}));
+  EXPECT_EQ(Query("SELECT id FROM t_struct_nan a WHERE NOT EXISTS "
+                  "(SELECT 1 FROM t_struct_nan b WHERE a.s = b.s) ORDER BY id"),
+            (std::vector<std::string>{"2"}));
+
+  EXPECT_EQ(Query("SELECT id FROM t_struct WHERE s IN "
+                  "(SELECT s FROM t_struct) ORDER BY id"),
+            (std::vector<std::string>{"1"}));
+  EXPECT_EQ(Query("SELECT id FROM t_arr WHERE a IN "
+                  "(SELECT a FROM t_arr) ORDER BY id"),
+            (std::vector<std::string>{"1", "3"}));
+  EXPECT_EQ(Query("SELECT id FROM t_arr WHERE a NOT IN "
+                  "(SELECT a FROM t_arr WHERE id = 2) ORDER BY id"),
+            (std::vector<std::string>{"3", "4"}));
+  EXPECT_EQ(Query("SELECT id FROM t_struct2 WHERE s NOT IN "
+                  "(SELECT s FROM t_struct2 WHERE id = 2) ORDER BY id"),
+            (std::vector<std::string>{"3"}));
+  EXPECT_EQ(Query("SELECT id FROM t_struct_nn WHERE s NOT IN "
+                  "(SELECT s FROM t_struct_nn WHERE id = 2) ORDER BY id"),
+            (std::vector<std::string>{}));
+
+  EXPECT_EQ(Query("SELECT a.id FROM t_struct a JOIN t_struct b "
+                  "ON a.s = b.s ORDER BY a.id"),
+            (std::vector<std::string>{"1"}));
+  EXPECT_EQ(Query("SELECT a.id, b.id FROM t_struct a LEFT JOIN t_struct b "
+                  "ON a.s = b.s ORDER BY a.id"),
+            (std::vector<std::string>{"1,1", "2,NULL"}));
+  EXPECT_EQ(Query("SELECT a.id FROM t_arr a JOIN t_arr b "
+                  "ON a.a = b.a ORDER BY a.id"),
+            (std::vector<std::string>{"1", "3"}));
+  EXPECT_EQ(Query("SELECT a.id, b.id FROM t_arr a LEFT JOIN t_arr b "
+                  "ON a.a = b.a ORDER BY a.id"),
+            (std::vector<std::string>{"1,1", "2,NULL", "3,3", "4,NULL"}));
+  EXPECT_EQ(Query("SELECT a.id FROM t_struct_nan a JOIN t_struct_nan b "
+                  "ON a.s = b.s ORDER BY a.id"),
+            (std::vector<std::string>{"1"}));
+  EXPECT_EQ(Query("SELECT a.id FROM t_nested a JOIN t_nested b "
+                  "ON a.s = b.s ORDER BY a.id"),
+            (std::vector<std::string>{"1"}));
+
+  EXPECT_EQ(Query("SELECT a.id FROM t_struct a JOIN t_struct b "
+                  "ON a.s IS NOT DISTINCT FROM b.s ORDER BY a.id"),
+            (std::vector<std::string>{"1", "2"}));
+  EXPECT_EQ(Query("SELECT a.id FROM t_nested a JOIN t_nested b "
+                  "ON a.s IS NOT DISTINCT FROM b.s ORDER BY a.id"),
+            (std::vector<std::string>{"1", "2"}));
+  EXPECT_EQ(Query("SELECT a.id FROM t_arr a JOIN t_arr b "
+                  "ON a.a IS NOT DISTINCT FROM b.a ORDER BY a.id"),
+            (std::vector<std::string>{"1", "2", "3", "4"}));
+  EXPECT_EQ(Query("SELECT a.id FROM t_struct_nan a JOIN t_struct_nan b "
+                  "ON a.s IS NOT DISTINCT FROM b.s ORDER BY a.id"),
+            (std::vector<std::string>{"1", "2"}));
+
+  EXPECT_EQ(Query("SELECT a.id FROM (SELECT 1 AS id, STRUCT(10 AS x) AS s) a "
+                  "JOIN (SELECT 1 AS id, STRUCT(10 AS y) AS s) b ON a.s = b.s"),
+            (std::vector<std::string>{"1"}));
+}
+
 // Name-resolution errors must be reported on BOTH evaluator routes (default
 // lowering and the forced relational fallback).  Regressions for griffin_fuzz
 // GRIFFIN-RELATIONAL-PATH MISMATCH findings, where the default route ran

@@ -6026,5 +6026,148 @@ TEST(PipelineP3bTest, F5CompiledWindowInvertibleDabaAndFusedQualifyProject) {
   EXPECT_EQ(par_got, serial_got);
 }
 
+TEST(PipelineP3bTest, HashJoinCompositeKeyThreeValuedEqualityAndSpill) {
+  const Schema s_sc(
+      "t", {Column("id", ValueType::kInt64), Column("s", ValueType::kStruct)});
+  const Schema a_sc(
+      "t", {Column("id", ValueType::kInt64), Column("a", ValueType::kArray)});
+  const double qnan = std::numeric_limits<double>::quiet_NaN();
+  const Value st_ok = Value::Struct({{"x", Value(int64_t{10})}});
+  const Value st_ok_renamed = Value::Struct({{"y", Value(int64_t{10})}});
+  const Value st_null = Value::Struct({{"x", Value()}});
+  const Value st_nested_null = Value::Struct({{"outer", st_null}});
+  const Value st_nan = Value::Struct({{"x", Value(qnan)}});
+  const Value arr_ok =
+      Value::Array({Value(int64_t{1}), Value(int64_t{2})}, "INT64");
+  const Value arr_null = Value::Array({Value(int64_t{1}), Value()}, "INT64");
+  const Value arr_only_null = Value::Array({Value()}, "INT64");
+  const Value arr_nan = Value::Array({Value(qnan)}, "FLOAT64");
+
+  auto run_join = [&](const Schema& sc, const std::vector<Row>& left_rows,
+                      const std::vector<Row>& right_rows, JoinKind kind,
+                      bool null_safe, bool build_left, bool force_spill) {
+    OocHashJoinSpec spec;
+    spec.left_schema = sc;
+    spec.right_schema = sc;
+    spec.left_cols = {1};
+    spec.right_cols = {1};
+    spec.kind = kind;
+    spec.key_null_safe = {null_safe};
+    spec.build_left = build_left;
+    auto jc = std::make_shared<OocHashJoinContext>(std::move(spec));
+    PipelineContext ctx(nullptr, QueryMemoryGrant{}, 1);
+    OocHashBuildSink build(jc, "CompBuild");
+    EXPECT_SUCCESS(build.Init(&ctx, 1));
+    DataChunk bchunk(sc, 16);
+    for (const Row& r : (build_left ? left_rows : right_rows)) {
+      bchunk.Append(r);
+    }
+    EXPECT_SUCCESS(TestConsumeChunk(build, &ctx, 0, bchunk));
+    if (force_spill) {
+      EXPECT_SUCCESS(build.OnSpillRequested(&ctx));
+    }
+    auto fin = build.Finalize(&ctx);
+    EXPECT_SUCCESS(fin.GetStatus());
+    EXPECT_EQ(jc->spilled, force_spill);
+
+    DataChunk pchunk(sc, 16);
+    for (const Row& r : (build_left ? right_rows : left_rows)) {
+      pchunk.Append(r);
+    }
+    auto probe_src = MakeTestTileSource(
+        std::vector<DataChunk>{std::move(pchunk)}, "CompProbe");
+    OocAdaptiveHashProbeSource probe(jc, probe_src, {}, "CompJoin");
+    EXPECT_SUCCESS(probe.Open(&ctx));
+    std::vector<int64_t> ids;
+    DataChunk out;
+    for (;;) {
+      auto more = TestNextChunk(probe, &ctx, &out, 64);
+      EXPECT_SUCCESS(more.GetStatus());
+      if (!more.HasValue() || !more.Value()) break;
+      for (size_t r = 0; r < out.Size(); ++r) {
+        ids.push_back(out.RowAt(r)[0].AsInt64());
+      }
+    }
+    std::ranges::sort(ids);
+    return ids;
+  };
+
+  const std::vector<Row> st_left = {
+      Row({Value(int64_t{1}), st_ok}),
+      Row({Value(int64_t{2}), st_null}),
+      Row({Value(int64_t{3}), st_nested_null}),
+      Row({Value(int64_t{4}), st_nan}),
+  };
+  const std::vector<Row> st_right = {
+      Row({Value(int64_t{101}), st_ok_renamed}),
+      Row({Value(int64_t{102}), st_null}),
+      Row({Value(int64_t{103}), st_nested_null}),
+      Row({Value(int64_t{104}), st_nan}),
+  };
+  const std::vector<Row> arr_rows = {
+      Row({Value(int64_t{1}), arr_ok}),
+      Row({Value(int64_t{2}), arr_null}),
+      Row({Value(int64_t{3}), arr_only_null}),
+      Row({Value(int64_t{4}), arr_nan}),
+  };
+
+  for (const bool spill : {false, true}) {
+    SCOPED_TRACE(spill ? "spilled" : "resident");
+
+    EXPECT_EQ(run_join(s_sc, st_left, st_right, JoinKind::kInner, false, false,
+                       spill),
+              (std::vector<int64_t>{1}));
+    EXPECT_EQ(
+        run_join(s_sc, st_left, st_right, JoinKind::kSemi, false, false, spill),
+        (std::vector<int64_t>{1}));
+    EXPECT_EQ(
+        run_join(s_sc, st_left, st_right, JoinKind::kSemi, false, true, spill),
+        (std::vector<int64_t>{1}));
+    EXPECT_EQ(
+        run_join(s_sc, st_left, st_right, JoinKind::kAnti, false, false, spill),
+        (std::vector<int64_t>{2, 3, 4}));
+    EXPECT_EQ(
+        run_join(s_sc, st_left, st_right, JoinKind::kAnti, false, true, spill),
+        (std::vector<int64_t>{2, 3, 4}));
+    EXPECT_EQ(
+        run_join(s_sc, st_left, st_right, JoinKind::kInner, true, false, spill),
+        (std::vector<int64_t>{1, 2, 3, 4}));
+
+    EXPECT_EQ(run_join(a_sc, arr_rows, arr_rows, JoinKind::kInner, false, false,
+                       spill),
+              (std::vector<int64_t>{1}));
+    EXPECT_EQ(run_join(a_sc, arr_rows, arr_rows, JoinKind::kAnti, false, false,
+                       spill),
+              (std::vector<int64_t>{2, 3, 4}));
+    EXPECT_EQ(run_join(a_sc, arr_rows, arr_rows, JoinKind::kInner, true, false,
+                       spill),
+              (std::vector<int64_t>{1, 2, 3, 4}));
+  }
+
+  for (const Schema& sc : {s_sc, a_sc}) {
+    PipelineContext ctx(nullptr, QueryMemoryGrant{}, 1);
+    OocHashJoinSpec naa;
+    naa.left_schema = sc;
+    naa.right_schema = sc;
+    naa.left_cols = {1};
+    naa.right_cols = {1};
+    naa.kind = JoinKind::kNullAwareAnti;
+    OocHashBuildSink naa_build(
+        std::make_shared<OocHashJoinContext>(std::move(naa)), "NaaComp");
+    EXPECT_EQ(naa_build.Init(&ctx, 1).GetCode(), StatusCode::kInvalidArgument);
+
+    OocHashJoinSpec mk;
+    mk.left_schema = sc;
+    mk.right_schema = sc;
+    mk.left_cols = {1};
+    mk.right_cols = {1};
+    mk.kind = JoinKind::kMark;
+    mk.mark_null_aware = true;
+    OocHashBuildSink mk_build(
+        std::make_shared<OocHashJoinContext>(std::move(mk)), "MkComp");
+    EXPECT_EQ(mk_build.Init(&ctx, 1).GetCode(), StatusCode::kInvalidArgument);
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

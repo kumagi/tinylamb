@@ -766,15 +766,48 @@ Status ReservePairs(Vec& pairs, size_t n) {
 }
 uint64_t HashInt64Key(int64_t k) noexcept { return HashInt64(k); }
 uint64_t HashBytesKey(std::string_view k) noexcept { return HashBytes64(k); }
-bool ContainsUnmatchableNaN(const Value& v) {
+// True when a non-null-safe SQL `=` comparison on `v` can NEVER evaluate to
+// TRUE against any value: top-level or nested NULL inside ARRAY/STRUCT
+// (`STRUCT(NULL) = STRUCT(NULL)` -> NULL, `[1, NULL] = [1, NULL]` -> NULL)
+// or NaN at any nesting depth (`NaN = NaN` -> FALSE).
+bool ContainsUnmatchableKeyPart(const Value& v) {
+  if (v.IsNull()) {
+    return true;
+  }
   if (v.type == Vt::kDouble) {
     return std::isnan(v.value.double_value);
   }
-  return v.type == Vt::kArray &&
-         std::ranges::any_of(v.ArrayElements(), ContainsUnmatchableNaN);
+  if (v.type == Vt::kArray) {
+    return std::ranges::any_of(v.ArrayElements(), ContainsUnmatchableKeyPart);
+  }
+  if (v.type == Vt::kStruct) {
+    return std::ranges::any_of(v.StructFields(), [](const auto& field) {
+      return ContainsUnmatchableKeyPart(field.second);
+    });
+  }
+  return false;
+}
+
+bool ContainsCaseInsensitiveValue(const Value& v) noexcept {
+  if (v.IsNull()) {
+    return false;
+  }
+  if (v.IsCaseInsensitive()) {
+    return true;
+  }
+  if (v.type == Vt::kArray) {
+    return std::ranges::any_of(v.ArrayElements(), ContainsCaseInsensitiveValue);
+  }
+  if (v.type == Vt::kStruct) {
+    return std::ranges::any_of(v.StructFields(), [](const auto& field) {
+      return ContainsCaseInsensitiveValue(field.second);
+    });
+  }
+  return false;
 }
 
 uint64_t BSwap64(uint64_t v) { return __builtin_bswap64(v); }
+uint32_t BSwap32(uint32_t v) { return __builtin_bswap32(v); }
 
 void AppendMemcomparableBytes(char tag, std::string_view s, std::string* out) {
   out->push_back(tag);
@@ -806,6 +839,13 @@ void AppendJoinComparableVarCharBytes(std::string_view s, std::string* out,
   AppendMemcomparableBytes(static_cast<char>(ValueType::kVarChar), s, out);
 }
 
+void AppendBe32(uint32_t v, std::string* out) {
+  const uint32_t be = BSwap32(v);
+  std::array<char, 4> buf{};
+  std::memcpy(buf.data(), &be, buf.size());
+  out->append(buf.data(), buf.size());
+}
+
 void AppendBe64(uint64_t be, std::string* out, uint8_t xor_byte0 = 0) {
   std::array<char, 8> buf{};
   std::memcpy(buf.data(), &be, buf.size());
@@ -831,8 +871,8 @@ void AppendJoinComparableValue(const Value& v, std::string* out,
                                        force_ci || v.IsCaseInsensitive());
       break;
     case ValueType::kBytes:
-      AppendMemcomparableBytes(static_cast<char>(8), v.value.varchar_value,
-                               out);
+      AppendMemcomparableBytes(static_cast<char>(v.IsVector() ? 9 : 8),
+                               v.value.varchar_value, out);
       break;
     case ValueType::kDouble: {
       out->push_back(static_cast<char>(ValueType::kDouble));
@@ -845,8 +885,41 @@ void AppendJoinComparableValue(const Value& v, std::string* out,
       AppendBe64((0 <= d) ? (be | 0x80) : ~be, out);
       break;
     }
-    case ValueType::kArray:
-    case ValueType::kStruct:
+    case ValueType::kArray: {
+      out->push_back(static_cast<char>(ValueType::kArray));
+      const auto& elems = v.ArrayElements();
+      AppendBe32(static_cast<uint32_t>(elems.size()), out);
+      const std::string type_enc =
+          Value::Array({}, v.ArrayElementSqlType()).EncodeMemcomparableFormat();
+      AppendBe32(static_cast<uint32_t>(type_enc.size()), out);
+      out->append(type_enc);
+      for (const Value& elem : elems) {
+        if (elem.IsNull()) {
+          out->push_back('\0');
+        } else {
+          out->push_back('\1');
+          AppendJoinComparableValue(elem, out, force_ci);
+        }
+      }
+      break;
+    }
+    case ValueType::kStruct: {
+      // Tag 10 matches kMemcomparableStruct (distinct from kInterval tag 7).
+      // SQL STRUCT equality is positional: ignore field names and recursively
+      // normalize each field value.
+      out->push_back(static_cast<char>(10));
+      const auto& fields = v.StructFields();
+      AppendBe32(static_cast<uint32_t>(fields.size()), out);
+      for (const auto& [_, field] : fields) {
+        if (field.IsNull()) {
+          out->push_back('\0');
+        } else {
+          out->push_back('\1');
+          AppendJoinComparableValue(field, out, force_ci);
+        }
+      }
+      break;
+    }
     case ValueType::kNumeric:
     case ValueType::kTimestamp:
     case ValueType::kDatetime:
@@ -903,8 +976,9 @@ ExtractedJoinKey ExtractJoinKey(
       }
       continue;
     }
-    // Keep scanning after NaN so a later non-safe NULL is still recorded.
-    if (!safe && ContainsUnmatchableNaN(v)) {
+    // Keep scanning after an unmatchable NaN or composite nested NULL/NaN so a
+    // later non-safe top-level NULL is still recorded.
+    if (!safe && ContainsUnmatchableKeyPart(v)) {
       saw_nan = true;
       continue;
     }
@@ -1027,10 +1101,10 @@ void ComputeJoinTilePartitionHashes(const TileView& tile, const Slots& cols,
         continue;
       }
       if (build_key_ci_out != nullptr && i < build_key_ci_out->size() &&
-          v.IsCaseInsensitive()) {
+          ContainsCaseInsensitiveValue(v)) {
         (*build_key_ci_out)[i] = 1;
       }
-      if (!safe && ContainsUnmatchableNaN(v)) {
+      if (!safe && ContainsUnmatchableKeyPart(v)) {
         saw_nan = true;
         continue;
       }
@@ -1132,6 +1206,14 @@ bool KeepBuildUnmatched(const Spec& s) noexcept {
 // the hash bucket is the group and the residual's UNKNOWN is observed per
 // candidate; with one non-null-safe key and no residual the group is the
 // whole build and its NULL-key flag is global.
+bool IsCompositeJoinKeyCol(const Schema& sc, slot_t slot) noexcept {
+  if (slot >= sc.ColumnCount()) {
+    return false;
+  }
+  const ValueType vt = sc.GetColumn(slot).Type();
+  return vt == ValueType::kArray || vt == ValueType::kStruct;
+}
+
 Status ValidateMarkSingleSpec(const Spec& s) {
   if (s.mark_null_aware && s.kind != JoinKind::kMark) {
     return StatusError(StatusCode::kInvalidArgument,
@@ -1145,6 +1227,13 @@ Status ValidateMarkSingleSpec(const Spec& s) {
           StatusCode::kInvalidArgument,
           "HashJoin null-aware anti join needs one plain key without a "
           "residual, building right");
+    }
+    if (IsCompositeJoinKeyCol(s.left_schema, s.left_cols[0]) ||
+        (!s.right_cols.empty() &&
+         IsCompositeJoinKeyCol(s.right_schema, s.right_cols[0]))) {
+      return StatusError(
+          StatusCode::kInvalidArgument,
+          "HashJoin null-aware anti join does not support ARRAY/STRUCT keys");
     }
     return Status::kSuccess;
   }
@@ -1188,6 +1277,14 @@ Status ValidateMarkSingleSpec(const Spec& s) {
     return StatusError(StatusCode::kInvalidArgument,
                        "HashJoin three-valued mark needs all null-safe keys, "
                        "or one plain key without a residual");
+  }
+  if (!all_safe && single_plain_key &&
+      (IsCompositeJoinKeyCol(s.left_schema, s.left_cols[0]) ||
+       (!s.right_cols.empty() &&
+        IsCompositeJoinKeyCol(s.right_schema, s.right_cols[0])))) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "HashJoin three-valued mark join with plain key does "
+                       "not support ARRAY/STRUCT keys");
   }
   return Status::kSuccess;
 }
@@ -4811,7 +4908,7 @@ void ObserveRowBuildKeyMeta(const Row& row, const Slots& build_cols,
     const slot_t c = build_cols[i];
     if (c >= row.Count() || row[c].IsNull()) {
       has_null_key = has_null_key || !any_null_safe;
-    } else if (row[c].IsCaseInsensitive()) {
+    } else if (ContainsCaseInsensitiveValue(row[c])) {
       key_ci[i] = 1;
     }
   }
@@ -4918,7 +5015,7 @@ Status MaybePromoteRowCiAndRebuild(const Ctx* ctx, const JoinSide& s,
   for (size_t i = 0; i < pcols.size() && i < s.ci->size(); ++i) {
     const slot_t c = pcols[i];
     if ((*s.ci)[i] == 0U && c < probe_row.Count() && !probe_row[c].IsNull() &&
-        probe_row[c].IsCaseInsensitive()) {
+        ContainsCaseInsensitiveValue(probe_row[c])) {
       (*s.ci)[i] = 1;
       promoted = true;
     }
