@@ -1670,10 +1670,13 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
   bool used_outer = false;
   bool ok = true;
   std::vector<Expression> on_subq_conjs;
+  // Block hoisting an INNER JOIN ON subquery past a later RIGHT/FULL join or
+  // potentially-throwing LATERAL source.
   std::optional<size_t> last_right_or_full_src;
   for (size_t si = 0; si < select.Sources().size(); ++si) {
-    const JoinType jt = select.Sources()[si].join_type;
-    if (jt == JoinType::kRight || jt == JoinType::kFull) {
+    const SelectSource& src = select.Sources()[si];
+    if (src.join_type == JoinType::kRight || src.join_type == JoinType::kFull ||
+        src.is_lateral) {
       last_right_or_full_src = si;
     }
   }

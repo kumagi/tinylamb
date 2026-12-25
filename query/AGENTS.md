@@ -32,7 +32,7 @@ Entry points for CLI, server and benchmarks are `SqlEngine::Execute(ctx, sql)`
   guard that selects the arm; IN-list elements after the first only when
   non-raising); `HAVING` subqueries (after aggregation, before select-list
   subqueries) and `ORDER BY` subqueries; `INNER JOIN ... ON` subquery conjuncts
-  (as WHERE conjuncts when no later `RIGHT`/`FULL` join exists); `LATERAL` /
+  (as WHERE conjuncts when no later `RIGHT`/`FULL` join or `LATERAL` source exists); `LATERAL` /
   correlated derived tables (correlated subtree joined by an INNER/LEFT
   `kApply`, columns exposed under bare `__lat<n>_<i>` names)). Current fallback
   boundaries (`Status::kNotImplemented`): `DISTINCT ON`, `AS STRUCT`, `GROUP BY
@@ -42,7 +42,7 @@ Entry points for CLI, server and benchmarks are `SqlEngine::Execute(ctx, sql)`
   calls wrapping subqueries, a raising subquery under an error-catching call
   (`IFERROR`/`ISERROR`/`NULLIFERROR`), a demand-evaluated raising subquery whose
   guard is not safe to re-evaluate, and subqueries in outer-join `ON` (or in an
-  `INNER` `ON` before a later `RIGHT`/`FULL` join). Live SQL coverage:
+  `INNER` `ON` before a later `RIGHT`/`FULL` join or `LATERAL` source). Live SQL coverage:
   `query/logical_subquery_entry_test.cpp`.
 - `grouped_pipeline_lowering.{hpp,cpp}` — lowers grouped SELECT pipelines onto
   the OOC pipeline runtime.
