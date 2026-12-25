@@ -1659,6 +1659,14 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
   bool may_throw = false;
   bool used_outer = false;
   bool ok = true;
+  std::vector<Expression> on_subq_conjs;
+  std::optional<size_t> last_right_or_full_src;
+  for (size_t si = 0; si < select.Sources().size(); ++si) {
+    const JoinType jt = select.Sources()[si].join_type;
+    if (jt == JoinType::kRight || jt == JoinType::kFull) {
+      last_right_or_full_src = si;
+    }
+  }
 
   for (size_t si = 0; si < select.Sources().size(); ++si) {
     const SelectSource& src = select.Sources()[si];
@@ -1764,13 +1772,48 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
         {alias, internal_alias, std::move(leaf_schema),
          src.join_type == JoinType::kLeft || src.join_type == JoinType::kFull});
     Expression qualified_on;
-    if (src.join_condition != nullptr) {
+    Expression on_cond = src.join_condition;
+    if (on_cond != nullptr && src.join_type == JoinType::kInner &&
+        lopts.allow_subquery &&
+        select_rewrite_detail::ContainsQueryExpression(on_cond)) {
+      // An INNER join's ON conjuncts filter like WHERE conjuncts as long as
+      // no later RIGHT/FULL join can re-introduce the rows they reject, so
+      // subquery conjuncts join the WHERE subquery (kApply) pipeline below.
+      if (last_right_or_full_src.has_value() && *last_right_or_full_src > si) {
+        return Status::kNotImplemented;
+      }
+      std::vector<Expression> plain_on;
+      std::vector<Expression> stack{on_cond};
+      while (!stack.empty()) {
+        Expression e = std::move(stack.back());
+        stack.pop_back();
+        if (e->Type() == TypeTag::kBinaryExp &&
+            e->AsBinaryExpression().Op() == BinaryOperation::kAnd) {
+          stack.push_back(e->AsBinaryExpression().Right());
+          stack.push_back(e->AsBinaryExpression().Left());
+          continue;
+        }
+        if (select_rewrite_detail::ContainsQueryExpression(e)) {
+          on_subq_conjs.push_back(std::move(e));
+        } else {
+          plain_on.push_back(std::move(e));
+        }
+      }
+      on_cond.reset();
+      for (Expression& p : plain_on) {
+        on_cond = on_cond
+                      ? BinaryExpressionExp(std::move(on_cond),
+                                            BinaryOperation::kAnd, std::move(p))
+                      : std::move(p);
+      }
+    }
+    if (on_cond != nullptr) {
       if (src.join_type == JoinType::kLeft ||
           src.join_type == JoinType::kRight ||
           src.join_type == JoinType::kFull) {
         has_outer_join = true;
       }
-      qualified_on = QualifyInputExpr(src.join_condition, sources,
+      qualified_on = QualifyInputExpr(on_cond, sources,
                                       /*allow_star=*/false, &ok);
       if (!ok || !qualified_on) {
         return Status::kNotImplemented;
@@ -1961,7 +2004,7 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
   };
 
   std::vector<ScopedConjunct> where_conjs;
-  std::vector<Expression> subq_where_conjs;
+  std::vector<Expression> subq_where_conjs = std::move(on_subq_conjs);
   if (select.WhereClause() != nullptr) {
     std::vector<Expression> raw_flat;
     split_and(split_and, select.WhereClause(), &raw_flat);

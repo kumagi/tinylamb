@@ -300,6 +300,33 @@ TEST_F(LogicalSubqueryEntryTest, OrderBySubqueriesUnnestForPlainAndGrouped) {
   EXPECT_TRUE(Unnested(grouped_sql)) << Explain(grouped_sql);
 }
 
+TEST_F(LogicalSubqueryEntryTest, InnerJoinOnSubqueriesUnnestLikeWhere) {
+  const std::string scalar_sql =
+      "SELECT o.id, i.w FROM o JOIN i ON o.k = i.k AND "
+      "i.w = (SELECT MAX(w) FROM i AS i2 WHERE i2.k = o.k) ORDER BY o.id";
+  const std::string exists_sql =
+      "SELECT o.id, i.w FROM o JOIN i ON o.k = i.k AND "
+      "EXISTS(SELECT 1 FROM o AS o2 WHERE o2.k = i.k AND o2.v > 5) "
+      "ORDER BY o.id";
+  // A LEFT JOIN after the inner join preserves exactly the inner join's rows,
+  // so the ON subquery may still be evaluated above it.
+  const std::string left_after_sql =
+      "SELECT o.id, i.w, o3.v FROM o JOIN i ON o.k = i.k AND "
+      "i.w IN (SELECT MAX(w) FROM i AS i3 GROUP BY k) "
+      "LEFT JOIN o AS o3 ON o3.id = o.id + 1 ORDER BY o.id";
+
+  const std::string scalar_rows = Rows(scalar_sql);
+  const std::string exists_rows = Rows(exists_sql);
+  const std::string left_after_rows = Rows(left_after_sql);
+
+  EXPECT_EQ(scalar_rows, "1|101;2|200;3|50");
+  EXPECT_TRUE(Unnested(scalar_sql)) << Explain(scalar_sql);
+  EXPECT_EQ(exists_rows, "3|50");
+  EXPECT_TRUE(Unnested(exists_sql)) << Explain(exists_sql);
+  EXPECT_EQ(left_after_rows, "1|101|NULL;2|200|7;3|50|1");
+  EXPECT_TRUE(Unnested(left_after_sql)) << Explain(left_after_sql);
+}
+
 }  // namespace
 
 }  // namespace tinylamb
