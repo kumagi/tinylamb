@@ -9425,5 +9425,58 @@ TEST(PipelineP3aTest, C3EncodedMixedInt64DoubleCaseProjectParity) {
   }
 }
 
+TEST(PipelineP3aTest,
+     FastStarStepSmallBuildCountsNullVsNonNullDynamicFilterRejections) {
+  for (const char* disable_jit : {"0", "1"}) {
+    SCOPED_TRACE(disable_jit);
+    const ScopedEnvVar jit_env("TINYLAMB_DISABLE_STAGE_JIT", disable_jit);
+    const ScopedEnvVar sync_env("TINYLAMB_JIT_SYNC", "1");
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create("df_null_rej_" + RandomString()));
+    const ScopeExit cleanup([&] { db->DeleteAll(); });
+    SqlEngine eng(*db);
+    {
+      TransactionContext tx = db->BeginContext();
+      for (const char* stmt : {
+               "CREATE TABLE small_dim (k INT64, v INT64)",
+               "CREATE TABLE probe_t (id INT64, fk INT64)",
+               "INSERT INTO small_dim VALUES (10, 1), (20, 2), (30, 3)",
+               "INSERT INTO probe_t VALUES "
+               "(1, 10), (2, NULL), (3, 99), (4, 20), (5, 88), (6, NULL)",
+               "ANALYZE small_dim",
+               "ANALYZE probe_t",
+           }) {
+        auto r = eng.Execute(tx, stmt);
+        ASSERT_TRUE(r.HasValue()) << stmt << ": " << eng.LastError();
+        r.Value().Drain();
+      }
+      ASSERT_SUCCESS(tx.PreCommit());
+    }
+    TransactionContext rtx = db->BeginReadOnlyContext();
+    auto explain_res =
+        eng.Execute(rtx,
+                    "EXPLAIN ANALYZE SELECT p.id, d.v FROM probe_t p "
+                    "JOIN small_dim d ON p.fk = d.k");
+    ASSERT_TRUE(explain_res.HasValue()) << eng.LastError();
+    const std::vector<Row> rows = explain_res.Value().Collect();
+    std::string dump;
+    for (const Row& r : rows) {
+      if (!r.values_.empty()) dump += r[0].AsString() + "\n";
+    }
+    EXPECT_NE(dump.find("HashJoin actual_build_rows=3 actual_probe_rows=6"),
+              std::string::npos)
+        << dump;
+    EXPECT_NE(dump.find("RuntimeFilter type=exact_set keys=3"),
+              std::string::npos)
+        << dump;
+    EXPECT_NE(dump.find("probe_rows_rejected=4"), std::string::npos) << dump;
+    EXPECT_NE(dump.find("probe_rows_null_rejected=2"), std::string::npos)
+        << dump;
+    if (JitInt64Kernels::Available() && std::string_view(disable_jit) == "0") {
+      EXPECT_NE(dump.find("ht_probe_llvm_rows=6"), std::string::npos) << dump;
+    }
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

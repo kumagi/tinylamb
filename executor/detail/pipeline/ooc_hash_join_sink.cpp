@@ -2601,6 +2601,42 @@ Status BuildDictCodeJoinIndex(PipelineContext* ctx, OocHashJoinContext& jc,
   return Status::kSuccess;
 }
 
+[[nodiscard]] uint64_t CountNullProbeKeys(const uint64_t* null_bm,
+                                          const uint32_t* row_map,
+                                          const uint16_t* active_in,
+                                          size_t start_pos,
+                                          size_t count) noexcept {
+  if (count == 0 || (null_bm == nullptr && row_map == nullptr)) return 0;
+  if (row_map == nullptr && active_in == nullptr) {
+    uint64_t nulls = 0;
+    size_t pos = start_pos;
+    const size_t end = start_pos + count;
+    while (pos < end) {
+      const size_t w = pos >> 6U;
+      const unsigned bit = static_cast<unsigned>(pos & 63U);
+      const size_t take = std::min<size_t>(64U - bit, end - pos);
+      uint64_t word = null_bm[w] >> bit;
+      if (take < 64U) word &= (uint64_t{1} << take) - 1U;
+      nulls += static_cast<uint64_t>(std::popcount(word));
+      pos += take;
+    }
+    return nulls;
+  }
+  uint64_t nulls = 0;
+  for (size_t i = 0; i < count; ++i) {
+    const uint32_t logical =
+        active_in != nullptr ? static_cast<uint32_t>(active_in[start_pos + i])
+                             : static_cast<uint32_t>(start_pos + i);
+    const uint32_t pr = row_map != nullptr ? row_map[logical] : logical;
+    if (pr == kNullRowIndex ||
+        (null_bm != nullptr &&
+         ((null_bm[pr >> 6U] >> (pr & 63U)) & 1ULL) != 0ULL)) {
+      ++nulls;
+    }
+  }
+  return nulls;
+}
+
 StatusOr<bool> TryProbeDictCodeBatch(
     const JoinCtx& jc, const TileView& probe_chunk, const Slots& probe_cols,
     size_t max_rows, size_t* rcur, size_t* ccur, std::vector<uint32_t>* psel,
@@ -2817,7 +2853,14 @@ StatusOr<bool> TryProbeDictCodeBatch(
     psel->resize(out_n);
     r = start_r + take;
     matched_count = out_n;
-    if (count_small && is_semi) df_rej = take - out_n;
+    if (count_small && is_semi) {
+      const uint64_t null_cnt =
+          CountNullProbeKeys(col_has_nulls ? pcol.null_bm : nullptr, probe_sel,
+                             nullptr, start_r, take);
+      const uint64_t total_rej = static_cast<uint64_t>(take - out_n);
+      df_null_rej = null_cnt;
+      df_rej = total_rej > null_cnt ? total_rej - null_cnt : 0;
+    }
   } else if (!encode && !is_probe_outer && cur_entry == kTupleNil && !is_semi &&
              !is_anti) {
     // Compiled first-hit dict-code probe + 1:N chain continuation.
@@ -2872,8 +2915,16 @@ StatusOr<bool> TryProbeDictCodeBatch(
           break;
         }
       }
+      const size_t win_r = r;
       r += consumed;
-      if (count_small && consumed >= hits) df_rej += consumed - hits;
+      if (count_small && consumed >= hits) {
+        const uint64_t null_cnt =
+            CountNullProbeKeys(col_has_nulls ? pcol.null_bm : nullptr,
+                               probe_sel, nullptr, win_r, consumed);
+        const uint64_t total_rej = static_cast<uint64_t>(consumed - hits);
+        df_null_rej += null_cnt;
+        df_rej += total_rej > null_cnt ? total_rej - null_cnt : 0;
+      }
       if (cur_entry != kTupleNil) break;
     }
   } else {
@@ -3913,7 +3964,11 @@ StatusOr<bool> TryProbeInt64Batch(
     *rcur = start_r + take;
     actual_probe = take;
     if (count_small && !is_anti) {
-      df_rej = take - psel->size();
+      const uint64_t null_cnt =
+          CountNullProbeKeys(key_nulls, probe_sel, nullptr, start_r, take);
+      const uint64_t total_rej = static_cast<uint64_t>(take - psel->size());
+      df_null_rej = null_cnt;
+      df_rej = total_rej > null_cnt ? total_rej - null_cnt : 0;
     }
   }
 
@@ -13029,12 +13084,15 @@ StatusOr<bool> OocAdaptiveHashProbeSource::PullStarProbeTile(
   std::vector<std::array<uint32_t, kStarChunk>> dim_rows(K);
 
   auto record_step_stats = [&](size_t k, size_t in_n, size_t out_n,
-                               bool used_llvm) {
+                               bool used_llvm, uint64_t null_rej,
+                               uint64_t non_null_rej) {
     OocHashProbeStats& st =
         parallel ? (k + 1 == K ? pw->stats : pw->star_step_stats[k])
                  : chain.steps[k].jc->probe_stats;
     st.actual_probe_rows += in_n;
     st.join_matches += out_n;
+    st.dynamic_filter_null_rejected += null_rej;
+    st.dynamic_filter_rejected += non_null_rej;
     if (used_llvm) st.ht_probe_llvm_rows += in_n;
     if (chain.steps[k].layout == StageProgram::HtLayout::kFlatAoS16 &&
         in_n > 0) {
@@ -13103,6 +13161,9 @@ StatusOr<bool> OocAdaptiveHashProbeSource::PullStarProbeTile(
               const auto& src = pw->star_step_stats[k];
               dst.actual_probe_rows += src.actual_probe_rows;
               dst.join_matches += src.join_matches;
+              dst.dynamic_filter_null_rejected +=
+                  src.dynamic_filter_null_rejected;
+              dst.dynamic_filter_rejected += src.dynamic_filter_rejected;
               dst.ht_probe_llvm_rows += src.ht_probe_llvm_rows;
               dst.jit_probe_batches += src.jit_probe_batches;
               dst.star_chain_fused_steps = K;
@@ -13210,6 +13271,8 @@ StatusOr<bool> OocAdaptiveHashProbeSource::PullStarProbeTile(
       size_t new_n = 0;
       uint16_t* out_surv = (k == 0) ? active_fact.data() : surv_pos.data();
       uint32_t* out_build = step.need_build_rows ? dim_rows[k].data() : nullptr;
+      const bool count_step_small =
+          !step.is_anti && ShouldCountSmallBuildRf(*chain.steps[k].jc);
       if (all_null) {
         if (step.is_anti) {
           for (size_t p = 0; p < in_n; ++p) {
@@ -13219,7 +13282,9 @@ StatusOr<bool> OocAdaptiveHashProbeSource::PullStarProbeTile(
         } else {
           new_n = 0;
         }
-        record_step_stats(k, in_n, new_n, /*used_llvm=*/false);
+        record_step_stats(k, in_n, new_n, /*used_llvm=*/false,
+                          count_step_small ? static_cast<uint64_t>(in_n) : 0,
+                          0);
       } else {
         new_n =
             ht_jit
@@ -13231,7 +13296,17 @@ StatusOr<bool> OocAdaptiveHashProbeSource::PullStarProbeTile(
                                       step.param1, step.entries_ptr, keys_ptr,
                                       nulls_ptr, row_map_ptr, active_in_ptr,
                                       in_n, step.is_anti, out_surv, out_build);
-        record_step_stats(k, in_n, new_n, ht_jit.has_value());
+        uint64_t step_null_rej = 0;
+        uint64_t step_non_null_rej = 0;
+        if (count_step_small) {
+          step_null_rej = CountNullProbeKeys(nulls_ptr, row_map_ptr,
+                                             active_in_ptr, 0, in_n);
+          const uint64_t tot_rej = static_cast<uint64_t>(in_n - new_n);
+          step_non_null_rej =
+              tot_rej > step_null_rej ? tot_rej - step_null_rej : 0;
+        }
+        record_step_stats(k, in_n, new_n, ht_jit.has_value(), step_null_rej,
+                          step_non_null_rej);
       }
       if (new_n == 0) {
         active_n = 0;
