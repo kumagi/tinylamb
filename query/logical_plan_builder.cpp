@@ -3679,13 +3679,12 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
   return out;
 }
 
-StatusOr<Plan> FinalizeLoweredRootSelect(const SelectStatement& select,
-                                         LogicalPlanBuilder& builder,
-                                         LoweredSelect lowered,
-                                         const Database* database,
-                                         feedback::CeFeedbackCache* ce_feedback,
-                                         TransactionContext& ctx,
-                                         const OptimizerOptions& opts) {
+StatusOr<Plan> FinalizeLoweredRootSelect(
+    const SelectStatement& select, LogicalPlanBuilder& builder,
+    LoweredSelect lowered, const Database* database,
+    feedback::CeFeedbackCache* ce_feedback, TransactionContext& ctx,
+    const OptimizerOptions& opts,
+    const std::unordered_set<std::string>* builder_expr_rules = nullptr) {
   if (!lowered.node) {
     return Status::kNotImplemented;
   }
@@ -3725,6 +3724,33 @@ StatusOr<Plan> FinalizeLoweredRootSelect(const SelectStatement& select,
   Plan plan = std::move(res.plan);
   if (plan == nullptr) {
     return Status::kNotImplemented;
+  }
+  if (builder_expr_rules != nullptr && !builder_expr_rules->empty()) {
+    PlanExplainInfo info = plan->ExplainInfo();
+    std::vector<std::string> parts;
+    size_t pos = 0;
+    while (pos < info.applied_rules.size()) {
+      const size_t comma = info.applied_rules.find(',', pos);
+      const size_t end =
+          comma == std::string::npos ? info.applied_rules.size() : comma;
+      if (end > pos) {
+        parts.push_back(info.applied_rules.substr(pos, end - pos));
+      }
+      pos = comma == std::string::npos ? info.applied_rules.size() : comma + 1;
+    }
+    for (const std::string& er : *builder_expr_rules) {
+      parts.push_back("expr:" + er);
+    }
+    std::ranges::sort(parts);
+    parts.erase(std::ranges::unique(parts).begin(), parts.end());
+    info.applied_rules.clear();
+    for (size_t i = 0; i < parts.size(); ++i) {
+      if (i > 0) {
+        info.applied_rules.push_back(',');
+      }
+      info.applied_rules += parts[i];
+    }
+    plan->SetExplainInfo(std::move(info));
   }
   if (lowered.needs_trim) {
     const Schema& psc = plan->GetSchema();
@@ -3766,11 +3792,16 @@ StatusOr<Plan> TryOptimizeGroupedWindowSelect(
   lopts.require_agg_and_window = true;
   lopts.is_root = true;
   lopts.derived_plans = &derived_plans;
+  std::unordered_set<std::string> builder_expr_rules;
+  std::optional<ScopedExpressionRuleTrace> builder_trace(std::in_place,
+                                                         &builder_expr_rules);
   ASSIGN_OR_RETURN(
       LoweredSelect, lowered,
       LowerSelectToLogicalNode(select, {}, lopts, &state, /*depth=*/0));
+  builder_trace.reset();
   return FinalizeLoweredRootSelect(select, builder, std::move(lowered),
-                                   database, ce_feedback, ctx, opts);
+                                   database, ce_feedback, ctx, opts,
+                                   &builder_expr_rules);
 }
 
 StatusOr<Plan> TryOptimizeLogicalSelect(const SelectStatement& select,
@@ -3788,11 +3819,16 @@ StatusOr<Plan> TryOptimizeLogicalSelect(const SelectStatement& select,
   lopts.allow_distinct_agg = true;
   lopts.allow_subquery = true;
   lopts.is_root = true;
+  std::unordered_set<std::string> builder_expr_rules;
+  std::optional<ScopedExpressionRuleTrace> builder_trace(std::in_place,
+                                                         &builder_expr_rules);
   ASSIGN_OR_RETURN(
       LoweredSelect, lowered,
       LowerSelectToLogicalNode(select, {}, lopts, &state, /*depth=*/0));
+  builder_trace.reset();
   return FinalizeLoweredRootSelect(select, builder, std::move(lowered),
-                                   database, ce_feedback, ctx, opts);
+                                   database, ce_feedback, ctx, opts,
+                                   &builder_expr_rules);
 }
 
 }  // namespace tinylamb

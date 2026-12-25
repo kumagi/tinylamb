@@ -429,6 +429,26 @@ TEST_F(
   auto run_traced = [&](TransactionContext& ctx, std::string_view sql,
                         std::unordered_set<std::string>* fired) {
     fired->clear();
+    {
+      ScopedExpressionRuleTrace trace(fired);
+      StatusOr<Executor> exp_res =
+          engine_->Prepare(ctx, "EXPLAIN " + std::string(sql));
+      if (exp_res.HasValue()) {
+        ExplainCapture cap;
+        Row row;
+        while (exp_res.Value()->Next(&row, nullptr)) {
+          if (row.Size() > 0 && row[0].type == ValueType::kVarChar) {
+            CollectRulesFromExplain(row[0].AsString(), &cap);
+          }
+          row = Row();
+        }
+        for (const std::string& r : cap.applied_rules) {
+          if (r.starts_with("expr:")) {
+            fired->insert(r.substr(5));
+          }
+        }
+      }
+    }
     ScopedExpressionRuleTrace trace(fired);
     StatusOr<Executor> res = engine_->Prepare(ctx, sql);
     EXPECT_EQ(res.GetStatus(), Status::kSuccess) << sql << "\n"

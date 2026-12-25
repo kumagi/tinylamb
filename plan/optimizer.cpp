@@ -5707,6 +5707,23 @@ size_t HoistImplicitCse(std::unique_ptr<normalize::LogicalNode>& root,
   if (!root || rel_to_phys == nullptr || schemas == nullptr) {
     return 0;
   }
+  // Fast exit: hoisting a CSE requires at least two disjoint scans of the same
+  // physical table; skip tree/signature walks when every physical table is
+  // referenced at most once.
+  {
+    StrSet seen_phys;
+    seen_phys.reserve(rel_to_phys->size());
+    bool has_dup_phys = false;
+    for (const auto& [_, phys] : *rel_to_phys) {
+      if (!seen_phys.insert(AsciiToLower(phys)).second) {
+        has_dup_phys = true;
+        break;
+      }
+    }
+    if (!has_dup_phys) {
+      return 0;
+    }
+  }
   constexpr size_t kMaxImplicitCseGroups = 8;
   constexpr size_t kMaxMultiTableCseRels = 8;
 

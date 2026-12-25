@@ -1247,7 +1247,15 @@ std::vector<std::vector<PP>> CandidateChildProps(const Memo& m, GroupId grp_id,
                                   std::vector<bool>(plen, true),
                                   std::vector<std::optional<bool>>(plen, true),
                                   std::move(probe_colls), base[0]);
-            add_cand(std::move(ij));
+            // Skip emitting a duplicate left-ordered candidate when MergeJoin
+            // or an earlier candidate already explores the exact same left
+            // probe properties (IndexJoin bypasses the right child via
+            // child_cost_override and already sees that ordered left child).
+            if (!rg::any_of(sets, [&](const std::vector<PP>& existing) {
+                  return !existing.empty() && existing[0] == ij[0];
+                })) {
+              add_cand(std::move(ij));
+            }
           }
         }
       }
