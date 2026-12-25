@@ -1348,19 +1348,22 @@ const PipelineExecutor* AdaptiveWaveBoundaryExecutor::ActivePipeline()
 
 std::vector<RuntimeFacts> AdaptiveWaveBoundaryExecutor::CollectRuntimeFacts()
     const {
-  std::vector<RuntimeFacts> out = upstream_facts_;
-  if (downstream_exec_ != nullptr) {
-    auto w2 = downstream_exec_->CollectRuntimeFacts();
-    out.reserve(out.size() + w2.size());
-    for (RuntimeFacts& f : w2) {
-      if (const auto it = rid_remap_.find(f.plan_resource_id);
-          it != rid_remap_.end()) {
-        f.plan_resource_id = it->second;
-      }
-      out.push_back(std::move(f));
+  if (downstream_exec_ == nullptr) {
+    if (static_explain_exec_ != nullptr) {
+      return static_explain_exec_->CollectRuntimeFacts();
     }
-  } else if (static_explain_exec_ != nullptr) {
-    return static_explain_exec_->CollectRuntimeFacts();
+    return upstream_facts_;
+  }
+  auto w2 = downstream_exec_->CollectRuntimeFacts();
+  std::vector<RuntimeFacts> out;
+  out.reserve(upstream_facts_.size() + w2.size());
+  out.insert(out.end(), upstream_facts_.begin(), upstream_facts_.end());
+  for (RuntimeFacts& f : w2) {
+    if (const auto it = rid_remap_.find(f.plan_resource_id);
+        it != rid_remap_.end()) {
+      f.plan_resource_id = it->second;
+    }
+    out.push_back(std::move(f));
   }
   return out;
 }
