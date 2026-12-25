@@ -185,7 +185,9 @@ after clearing null-supplying columns via `Column::Projected`.
   `ExpressionRuleSet::Default`: folding, boolean identity, De Morgan,
   comparison canonicalization, `sarg_simplify`, and SARGability rewrites),
   `sarg_set.{hpp,cpp}` (`SargDomain`/`SargInterval`/`SargSet` sorted disjoint
-  interval algebra over exact non-coercing scalar domains),
+  interval algebra over exact non-coercing scalar domains, including INTERVAL
+  as a dense domain under the evaluator's field-wise (months, days, nanos)
+  order),
   `proto_text.*`/`proto_schema.*`
   (serialization + `ScopedComplianceEnumOrdering`), `expr_simplify_oracle.*`
   (fuzz oracle).

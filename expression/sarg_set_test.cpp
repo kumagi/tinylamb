@@ -10,6 +10,7 @@
 #include "gtest/gtest.h"
 #include "type/collation.hpp"
 #include "type/date.hpp"
+#include "type/interval.hpp"
 #include "type/numeric.hpp"
 
 namespace tinylamb {
@@ -30,7 +31,6 @@ SargSet Cmp(SargDomain d, BO op, const Value& v) {
 
 TEST(SargSetTest, UnsupportedAndMismatchedDomainsFailClosed) {
   const SargDomain dbl{VT::kDouble};
-  const SargDomain iv{VT::kInterval};
   const SargDomain i64{VT::kInt64, false};
   const SargDomain u64{VT::kInt64, true};
   const SargDomain dt{VT::kDate};
@@ -38,7 +38,6 @@ TEST(SargSetTest, UnsupportedAndMismatchedDomainsFailClosed) {
   const SargDomain bin{VT::kVarChar, false, Collation::kBinary};
 
   EXPECT_FALSE(dbl.IsSupported());
-  EXPECT_FALSE(iv.IsSupported());
   EXPECT_FALSE(SargSet::FromComparison(dbl, BO::kEquals, Value(1.0)));
   EXPECT_FALSE(SargSet::FromComparison(i64, BO::kEquals, Value()));
   EXPECT_FALSE(SargSet::FromComparison(i64, BO::kEquals,
@@ -161,6 +160,74 @@ TEST(SargSetTest, DatePreservesOpenBoundsAndNonDiscreteTypesWork) {
       n_set.Contains(Value::Numeric(Numeric128::Parse("2.5").MoveValue())));
   EXPECT_FALSE(
       n_set.Contains(Value::Numeric(Numeric128::Parse("3.1").MoveValue())));
+}
+
+TEST(SargSetTest, IntervalUsesEvaluatorFieldWiseOrderAndStaysDense) {
+  const SargDomain iv{VT::kInterval};
+  const auto ivl = [](int64_t months, int64_t days, int64_t nanos) {
+    return Value::Interval(
+        IntervalValue{.months = months, .days = days, .nanos = nanos});
+  };
+  constexpr int64_t kDayNanos = int64_t{86400} * 1000000000;
+  const std::vector<Value> samples = {
+      ivl(0, 0, 0),      ivl(0, 0, -1),        ivl(0, 0, 1),
+      ivl(0, 1, 0),      ivl(0, 0, kDayNanos), ivl(0, 30, 0),
+      ivl(1, 0, 0),      ivl(1, -40, 0),       ivl(-1, 400, 0),
+      ivl(0, 1, 1),      ivl(kI64Max, 0, 0),   ivl(kI64Min, kI64Min, 0),
+      ivl(0, 0, kI64Max)};
+
+  const SargSet month =
+      SargSet::Intersect(Cmp(iv, BO::kGreaterThanEquals, ivl(0, 1, 0)),
+                         Cmp(iv, BO::kLessThan, ivl(1, 0, 0)));
+  const SargSet gap =
+      SargSet::Intersect(Cmp(iv, BO::kGreaterThan, ivl(0, 1, 0)),
+                         Cmp(iv, BO::kLessThan, ivl(0, 1, 1)));
+  const SargSet point =
+      SargSet::Intersect(Cmp(iv, BO::kGreaterThanEquals, ivl(0, 30, 0)),
+                         Cmp(iv, BO::kLessThanEquals, ivl(0, 30, 0)));
+  const SargSet empty =
+      SargSet::Intersect(Cmp(iv, BO::kGreaterThan, ivl(0, 30, 0)),
+                         Cmp(iv, BO::kLessThanEquals, ivl(0, 30, 0)));
+
+  EXPECT_TRUE(iv.IsSupported());
+  EXPECT_FALSE(iv.IsDiscrete());
+  EXPECT_FALSE((SargDomain{VT::kInterval, true}).IsSupported());
+  EXPECT_FALSE((SargDomain{VT::kInterval, false, Collation::kCaseInsensitive})
+                   .IsSupported());
+  EXPECT_FALSE(SargSet::FromComparison(iv, BO::kEquals, Value(int64_t{30})));
+  EXPECT_FALSE(
+      SargSet::FromComparison(iv, BO::kEquals, Value(std::string("1 day"))));
+  EXPECT_FALSE(SargSet::FromComparison(iv, BO::kEquals, Value()));
+  EXPECT_FALSE(SargSet::FromComparison(SargDomain{VT::kInt64, false},
+                                       BO::kEquals, ivl(0, 1, 0)));
+  // Field-wise order: 30 DAY != 1 MONTH and 24 HOUR != 1 DAY.
+  EXPECT_TRUE(month.Contains(ivl(0, 30, 0)));
+  EXPECT_TRUE(month.Contains(ivl(0, 400, 0)));
+  EXPECT_FALSE(month.Contains(ivl(1, 0, 0)));
+  EXPECT_FALSE(month.Contains(ivl(0, 0, kDayNanos)));
+  // Dense: (1 DAY, 1 DAY + 1ns) is never claimed empty.
+  EXPECT_FALSE(gap.IsEmpty());
+  EXPECT_FALSE(gap.TryExtractPoints(4).has_value());
+  EXPECT_TRUE(empty.IsEmpty());
+  const auto pts = point.TryExtractPoints(1);
+  ASSERT_TRUE(pts.has_value());
+  ASSERT_EQ(pts->size(), 1U);
+  EXPECT_EQ(pts->front(), ivl(0, 30, 0));
+  EXPECT_TRUE(SargSet::Union(month, month.Complement()).IsAll());
+  for (const BO op :
+       {BO::kEquals, BO::kNotEquals, BO::kLessThan, BO::kLessThanEquals,
+        BO::kGreaterThan, BO::kGreaterThanEquals}) {
+    for (const Value& rhs : samples) {
+      const SargSet s = Cmp(iv, op, rhs);
+      for (const Value& lhs : samples) {
+        const StatusOr<Value> want = TryEvaluateBinary(op, lhs, rhs);
+        ASSERT_TRUE(want.HasValue());
+        EXPECT_EQ(s.Contains(lhs), want.Value().Truthy())
+            << lhs.AsString() << " op=" << static_cast<int>(op) << " "
+            << rhs.AsString();
+      }
+    }
+  }
 }
 
 TEST(SargSetTest, TryExtractPointsRespectsCap) {

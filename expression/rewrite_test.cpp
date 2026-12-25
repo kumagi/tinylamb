@@ -6,13 +6,18 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <stdexcept>
+#include <string>
 #include <tuple>
 #include <utility>
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/random_string.hpp"
 #include "common/value_type.hpp"
+#include "database/database.hpp"
+#include "database/transaction_context.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/array_expression.hpp"
 #include "expression/binary_expression.hpp"
@@ -31,6 +36,7 @@
 #include "expression/unary_expression.hpp"
 #include "expression/window_function_expression.hpp"
 #include "gtest/gtest.h"
+#include "query/sql_engine.hpp"
 #include "type/collation.hpp"
 #include "type/column.hpp"
 #include "type/column_name.hpp"
@@ -7674,6 +7680,160 @@ TEST(ExpressionRewriteTest, ScopedExpressionRuleTraceNestsAndRestoresCleanly) {
   EXPECT_FALSE(inner_trace.contains("fold_constant_op"));
   EXPECT_FALSE(inner_trace.contains("double_negation"));
   EXPECT_EQ(outer_trace.size(), outer_after);
+}
+
+namespace {
+
+// Minimal SqlEngine harness: one throwaway database per test.
+class RewriteSql {
+ public:
+  RewriteSql() {
+    auto db = Database::Create("rewrite_test_sql-" + RandomString());
+    EXPECT_TRUE(db.HasValue());
+    if (db.HasValue()) {
+      db_ = db.MoveValue();
+    }
+  }
+
+  void Exec(const std::string& sql) {
+    TransactionContext ctx = db_->BeginContext();
+    SqlEngine engine(*db_);
+    StatusOr<QueryResult> r = engine.Execute(ctx, sql);
+    ASSERT_TRUE(r.HasValue()) << sql << " -> " << r.GetStatus().GetMessage();
+    r.Value().ForEach([](const Row&) {});
+    ASSERT_EQ(r.Value().GetStatus(), Status::kSuccess) << sql;
+    ASSERT_EQ(ctx.txn_.PreCommit(), Status::kSuccess) << sql;
+  }
+
+  std::vector<Row> Query(const std::string& sql) {
+    TransactionContext ctx = db_->BeginContext();
+    SqlEngine engine(*db_);
+    std::vector<Row> rows;
+    StatusOr<QueryResult> r = engine.Execute(ctx, sql);
+    EXPECT_TRUE(r.HasValue()) << sql << " -> " << r.GetStatus().GetMessage();
+    if (r.HasValue()) {
+      r.Value().ForEach([&](const Row& row) { rows.push_back(row); });
+      EXPECT_EQ(r.Value().GetStatus(), Status::kSuccess) << sql;
+    }
+    EXPECT_EQ(ctx.txn_.Abort(), Status::kSuccess);
+    return rows;
+  }
+
+  // True iff `sql` executes and drains without error.
+  bool Succeeds(const std::string& sql) {
+    TransactionContext ctx = db_->BeginContext();
+    SqlEngine engine(*db_);
+    StatusOr<QueryResult> r = engine.Execute(ctx, sql);
+    bool ok = r.HasValue();
+    if (ok) {
+      r.Value().ForEach([](const Row&) {});
+      ok = r.Value().GetStatus() == Status::kSuccess;
+    }
+    EXPECT_EQ(ctx.txn_.Abort(), Status::kSuccess);
+    return ok;
+  }
+
+  int64_t Count(const std::string& where) {
+    const std::vector<Row> rows =
+        Query("SELECT COUNT(*) FROM t WHERE " + where);
+    if (rows.size() != 1 || rows[0].values_.empty()) {
+      ADD_FAILURE() << where;
+      return -1;
+    }
+    return rows[0].values_[0].value.int_value;
+  }
+
+  std::string Explain(const std::string& where) {
+    std::string text;
+    for (const Row& row : Query("EXPLAIN SELECT * FROM t WHERE " + where)) {
+      for (const Value& v : row.values_) {
+        text += v.AsString();
+        text += "\n";
+      }
+    }
+    return text;
+  }
+
+ private:
+  std::unique_ptr<Database> db_;
+};
+
+}  // namespace
+
+TEST(ExpressionRewriteTest, SargSimplifyMergesIntervalBoundsFieldWise) {
+  using BO = BinaryOperation;
+  const Schema schema("t", {Column("iv", ValueType::kInterval)});
+  ExpressionRewriter rw(ExpressionRuleSet::Default());
+  rw.set_schema(&schema);
+  const Expression iv = ColumnValueExp("iv");
+  const auto ivv = [](int64_t months, int64_t days, int64_t nanos) {
+    return Value::Interval(
+        IntervalValue{.months = months, .days = days, .nanos = nanos});
+  };
+  const auto ivl = [&](int64_t months, int64_t days, int64_t nanos) {
+    return ConstantValueExp(ivv(months, days, nanos));
+  };
+  const auto both = [](const Expression& l, const Expression& r) {
+    return BinaryExpressionExp(l, BO::kAnd, r);
+  };
+  const Expression two_lo =
+      both(BinaryExpressionExp(iv, BO::kGreaterThanEquals, ivl(0, 1, 0)),
+           BinaryExpressionExp(iv, BO::kGreaterThanEquals, ivl(0, 2, 0)));
+  // Field-wise order: 1 MONTH > 30 DAY, so this conjunction is empty.
+  const Expression empty =
+      both(BinaryExpressionExp(iv, BO::kGreaterThan, ivl(1, 0, 0)),
+           BinaryExpressionExp(iv, BO::kLessThan, ivl(0, 30, 0)));
+  const Expression pruned_in =
+      both(InExpressionExp(iv, {ivl(0, 1, 0), ivl(0, 45, 0), ivl(2, 0, 0)}),
+           BinaryExpressionExp(iv, BO::kLessThan, ivl(1, 0, 0)));
+  // SQL `INTERVAL n unit` literals arrive as constant IntervalExp nodes.
+  const Expression lit_empty = both(
+      BinaryExpressionExp(IntervalExpressionExp(1, "month"), BO::kLessThan, iv),
+      BinaryExpressionExp(iv, BO::kLessThan, IntervalExpressionExp(30, "day")));
+  std::vector<Row> rows = {Row({Value()})};
+  for (const Value& v :
+       {ivv(0, 0, 0), ivv(0, 1, 0), ivv(0, 2, 0), ivv(0, 30, 0), ivv(0, 45, 0),
+        ivv(1, 0, 0), ivv(1, -40, 0), ivv(2, 0, 0), ivv(0, 1, -1)}) {
+    rows.push_back(Row({v}));
+  }
+
+  const Expression two_lo_rw = rw.Rewrite(two_lo, RewriteContext::kPredicate);
+  const Expression empty_rw = rw.Rewrite(empty, RewriteContext::kPredicate);
+  const Expression pruned_rw =
+      rw.Rewrite(pruned_in, RewriteContext::kPredicate);
+  const Expression lit_empty_rw =
+      rw.Rewrite(lit_empty, RewriteContext::kPredicate);
+
+  EXPECT_EQ(two_lo_rw->ToString(),
+            BinaryExpressionExp(iv, BO::kGreaterThanEquals, ivl(0, 2, 0))
+                ->ToString());
+  ASSERT_EQ(empty_rw->Type(), TypeTag::kConstantValue);
+  EXPECT_FALSE(empty_rw->AsConstantValue().GetValue().Truthy());
+  ASSERT_EQ(pruned_rw->Type(), TypeTag::kInExp);
+  EXPECT_EQ(pruned_rw->AsInExpression().list_.size(), 2U);
+  ExpectPredParity(two_lo, two_lo_rw, schema, rows);
+  ExpectPredParity(empty, empty_rw, schema, rows);
+  ExpectPredParity(pruned_in, pruned_rw, schema, rows);
+  ASSERT_EQ(lit_empty_rw->Type(), TypeTag::kConstantValue);
+  ExpectPredParity(lit_empty, lit_empty_rw, schema, rows);
+  EXPECT_EQ(rw.Rewrite(two_lo, RewriteContext::kValue)->ToString(),
+            two_lo->ToString());
+}
+
+TEST(ExpressionRewriteTest, SargIntervalOverSqlEngine) {
+  RewriteSql sql;
+  sql.Exec("CREATE TABLE t (id INT64 NOT NULL PRIMARY KEY, iv INTERVAL);");
+  sql.Exec(
+      "INSERT INTO t VALUES (1, INTERVAL 1 DAY), (2, INTERVAL 2 DAY), "
+      "(3, INTERVAL 30 DAY), (4, INTERVAL 1 MONTH), (5, INTERVAL 40 DAY), "
+      "(6, NULL);");
+
+  EXPECT_EQ(sql.Count("iv >= INTERVAL 1 DAY AND iv >= INTERVAL 2 DAY"), 4);
+  EXPECT_EQ(sql.Count("iv > INTERVAL 1 MONTH AND iv < INTERVAL 30 DAY"), 0);
+  EXPECT_EQ(sql.Count("iv > INTERVAL 1 DAY AND iv <= INTERVAL 40 DAY"), 3);
+  const std::string plan =
+      sql.Explain("iv > INTERVAL 1 MONTH AND iv < INTERVAL 30 DAY AND id > 0");
+  EXPECT_EQ(plan.find("INTERVAL"), std::string::npos) << plan;
 }
 
 }  // namespace tinylamb

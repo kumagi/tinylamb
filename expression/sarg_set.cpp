@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "type/date.hpp"
+#include "type/interval.hpp"
 #include "type/numeric.hpp"
 
 namespace tinylamb {
@@ -273,13 +274,13 @@ bool SargDomain::IsSupported() const noexcept {
     case VT::kDatetime:
     case VT::kNumeric:
     case VT::kBytes:
+    case VT::kInterval:
       return (type == VT::kInt64 || !is_unsigned) &&
              collation == Collation::kNone;
     case VT::kVarChar:
       return !is_unsigned && !HasComplianceEnumRanks();
     case VT::kNull:
     case VT::kDouble:
-    case VT::kInterval:
     case VT::kArray:
     case VT::kStruct:
       return false;
@@ -309,6 +310,7 @@ bool SargDomain::IsValidValue(const Value& v) const noexcept {
       return v.AsDatetime().IsValid();
     case VT::kNumeric:
     case VT::kBytes:
+    case VT::kInterval:
       return true;
     case VT::kVarChar: {
       const Collation vc = CollationOf(v);
@@ -335,6 +337,8 @@ int SargDomain::Compare(const Value& a, const Value& b) const noexcept {
       return ThreeWay(a.AsDatetime(), b.AsDatetime());
     case VT::kNumeric:
       return Numeric128::Compare(a.AsNumeric(), b.AsNumeric());
+    case VT::kInterval:
+      return ThreeWay(a.AsInterval(), b.AsInterval());
     case VT::kBytes:
       return ThreeWay(std::string_view(a.value.varchar_value),
                       std::string_view(b.value.varchar_value));

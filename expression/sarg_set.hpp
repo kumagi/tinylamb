@@ -15,8 +15,11 @@
 namespace tinylamb {
 
 // Exact, non-coercing scalar domain over which SargSet performs interval
-// algebra. Excludes DOUBLE (NaN, -0.0, 2^53 rounding), JSON, VECTOR, INTERVAL,
-// NULL, ARRAY, STRUCT, and VARCHAR while compliance ENUM ranks are enabled.
+// algebra. Excludes DOUBLE (NaN, -0.0, 2^53 rounding), JSON, VECTOR, NULL,
+// ARRAY, STRUCT, and VARCHAR while compliance ENUM ranks are enabled. INTERVAL
+// is a dense (non-discrete) domain ordered by the same exact field-wise
+// (months, days, nanos) total order `IntervalValue::operator<=>` that
+// INTERVAL = / < comparisons evaluate with (no 30-day-month justification).
 struct SargDomain {
   ValueType type{ValueType::kNull};
   bool is_unsigned{false};

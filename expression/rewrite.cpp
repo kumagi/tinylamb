@@ -5995,6 +5995,35 @@ std::optional<SargAtom> ParseSargAtom(const E& expr, const Schema& schema) {
     atom.is_neq = (op == BO::kNotEquals);
     return atom;
   }
+  // `target <op> INTERVAL n unit`: SQL INTERVAL literals stay IntervalExp
+  // nodes; a parameter-free, column-free one is an exact constant INTERVAL.
+  if (HasType(expr, TT::kBinaryExp) && IsComparison(AsBin(expr).Op())) {
+    const auto& bin = AsBin(expr);
+    const bool lit_right = HasType(bin.Right(), TT::kIntervalExp);
+    const E& tgt = lit_right ? bin.Left() : bin.Right();
+    const E& ivx = lit_right ? bin.Right() : bin.Left();
+    if (!HasType(ivx, TT::kIntervalExp) || HasType(tgt, TT::kIntervalExp) ||
+        HasParam(ivx) || !ivx->TouchedColumns().empty()) {
+      return std::nullopt;
+    }
+    const SOV v = Eval0(ivx);
+    if (!v.HasValue() || v.Value().type != VT::kInterval) {
+      return std::nullopt;
+    }
+    const BO op = lit_right ? bin.Op() : FlipComparison(bin.Op());
+    const auto dom = ResolveSargDomain(tgt, schema);
+    if (!dom || dom->type != VT::kInterval) {
+      return std::nullopt;
+    }
+    auto ss = SargSet::FromComparison(*dom, op, v.Value());
+    if (!ss) {
+      return std::nullopt;
+    }
+    SargAtom atom(tgt, *dom, std::move(*ss));
+    atom.is_eq = (op == BO::kEquals);
+    atom.is_neq = (op == BO::kNotEquals);
+    return atom;
+  }
   if (HasType(expr, TT::kInExp)) {
     return ParseSargInList(AsIn(expr), false, schema);
   }
