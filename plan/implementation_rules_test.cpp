@@ -8817,7 +8817,7 @@ TEST_F(ImplementationRulesTest,
   rctx.effective_dop = 1;
   rctx.operator_memory_budget_bytes = size_t{1} << 20;  // 1 MiB.
 
-  // Small group count (500) fitting in 1 MiB => SpillPartitionCount() == 1.
+  // Small group count (500) fitting in 1 MiB => no spill cost.
   const Plan fit_leaf = make_leaf(500, 500);
   const auto fit_alts =
       FindRule("aggregation")
@@ -8829,9 +8829,13 @@ TEST_F(ImplementationRulesTest,
   const auto* fit_agg =
       dynamic_cast<const HashAggregatePlan*>(fit_alts[0].plan.get());
   ASSERT_NE(fit_agg, nullptr);
-  EXPECT_EQ(fit_agg->SpillPartitionCount(), 1U);
+  EXPECT_LE(fit_agg->EstimatedGroups(),
+            static_cast<double>(fit_agg->RowCapacity()));
+  EXPECT_DOUBLE_EQ(fit_alts[0].cost_breakdown.spill_io, 0.0);
 
-  // Large group count (200k) exceeding 64 KiB => power-of-2 in [4, 64].
+  // Large group count (200k) exceeding 64 KiB => positive spill cost; runtime
+  // OocGroupAggSink derives radix partition count from EstimatedGroups() and
+  // its live QueryMemoryGrant.
   rctx.operator_memory_budget_bytes = size_t{64} << 10;  // 64 KiB.
   const Plan spill_leaf = make_leaf(200000, 200000);
   const auto spill_alts = FindRule("aggregation")
@@ -8844,10 +8848,9 @@ TEST_F(ImplementationRulesTest,
   const auto* spill_agg =
       dynamic_cast<const HashAggregatePlan*>(spill_alts[0].plan.get());
   ASSERT_NE(spill_agg, nullptr);
-  const size_t parts = spill_agg->SpillPartitionCount();
-  EXPECT_GE(parts, 4U);
-  EXPECT_LE(parts, 64U);
-  EXPECT_EQ(parts & (parts - 1U), 0U);
+  EXPECT_GT(spill_agg->EstimatedGroups(),
+            static_cast<double>(spill_agg->RowCapacity()));
+  EXPECT_GT(spill_alts[0].cost_breakdown.spill_io, 0.0);
 }
 
 TEST_F(ImplementationRulesTest,

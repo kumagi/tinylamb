@@ -855,7 +855,6 @@ TEST_F(AggregateShapeTest, TheStreamShapesOrderIsACollatedOne) {
 TEST_F(AggregateShapeTest, ThePolicyDefinesTheGroupCapacityOfEachShape) {
   AggregateMemoryPolicy memory;
   memory.memory_budget_bytes = 64 * kAggregateEstimatedRowBytes;  // 64 groups
-  memory.spill_partition_count = 8;
 
   AggregatePayload spilled = GroupedPayload();
   spilled.memory = memory;
@@ -866,25 +865,19 @@ TEST_F(AggregateShapeTest, ThePolicyDefinesTheGroupCapacityOfEachShape) {
   EXPECT_EQ(hash.RowCapacity(), 64U);
   // The streaming shape keeps one group, so it has no group table to overflow.
   EXPECT_EQ(stream.RowCapacity(), 1U);
-  EXPECT_EQ(hash.SpillPartitionCount(), 8U);
   EXPECT_EQ(hash.Memory().memory_budget_bytes,
             64U * kAggregateEstimatedRowBytes);
   // The default policy is the optimizer's memory budget expressed in groups.
   const AggregateMemoryPolicy defaults;
   EXPECT_EQ(defaults.memory_budget_bytes, kAggregateDefaultMemoryBudgetBytes);
-  EXPECT_EQ(defaults.spill_partition_count, kAggregateDefaultSpillPartitions);
   EXPECT_EQ(AggregateGroupCapacity(),
             defaults.memory_budget_bytes / kAggregateEstimatedRowBytes);
-  EXPECT_EQ(AggregateSpillPartitionCount(), defaults.spill_partition_count);
   EXPECT_EQ(defaults.estimated_row_bytes, kAggregateEstimatedRowBytes);
-  // A zero budget is the unbounded policy: no division by zero, and a single
-  // partition is still a legal (if degenerate) spill shape.
+  // A zero budget is the unbounded policy: no division by zero.
   AggregateMemoryPolicy unbounded;
   unbounded.memory_budget_bytes = 0;
-  unbounded.spill_partition_count = 0;
   EXPECT_EQ(AggregateGroupCapacity(unbounded),
             std::numeric_limits<size_t>::max());
-  EXPECT_EQ(AggregateSpillPartitionCount(unbounded), 1U);
   // A budget narrower than one estimated group still admits one group.
   AggregateMemoryPolicy tiny;
   tiny.memory_budget_bytes = 1;
@@ -897,7 +890,6 @@ TEST_F(AggregateShapeTest, ThePolicyDefinesTheGroupCapacityOfEachShape) {
 TEST_F(AggregateShapeTest, ExplainNamesTheShapeItsKeysAndItsMemoryContract) {
   AggregateMemoryPolicy memory;
   memory.memory_budget_bytes = 320;  // 5 groups of the estimated width
-  memory.spill_partition_count = 4;
   AggregatePayload budgeted = GroupedPayload();
   budgeted.memory = memory;
   const Plan hash = std::make_shared<HashAggregatePlan>(Leaf(), budgeted);
@@ -1203,7 +1195,6 @@ TEST_F(AggregateShapeTest, EachShapeEmitsItsOwnOperator) {
   TransactionContext ctx = database_->BeginContext();
   AggregateMemoryPolicy memory;
   memory.memory_budget_bytes = 8 * kAggregateEstimatedRowBytes;
-  memory.spill_partition_count = 4;
 
   AggregatePayload budgeted = GroupedPayload();
   budgeted.memory = memory;
@@ -1215,7 +1206,6 @@ TEST_F(AggregateShapeTest, EachShapeEmitsItsOwnOperator) {
   EXPECT_EQ(hash_plan->Strategy(), AggregationStrategy::kHash);
   EXPECT_EQ(hash_plan->Memory().memory_budget_bytes,
             memory.memory_budget_bytes);
-  EXPECT_EQ(hash_plan->SpillPartitionCount(), memory.spill_partition_count);
   EXPECT_EQ(hash_plan->RowCapacity(), 8U);
   EXPECT_EQ(stream_plan->Strategy(), AggregationStrategy::kStream);
   EXPECT_TRUE(stream_plan->RequiresOrderedInput());
@@ -1292,13 +1282,11 @@ TEST_F(AggregateShapeTest, EachShapeEmitsItsOwnStrategySettings) {
   TransactionContext ctx = database_->BeginContext();
   AggregateMemoryPolicy memory;
   memory.memory_budget_bytes = 8 * kAggregateEstimatedRowBytes;
-  memory.spill_partition_count = 4;
   AggregatePayload budgeted = GroupedPayload();
   budgeted.memory = memory;
 
   const auto hash_plan = std::make_shared<HashAggregatePlan>(
       std::make_shared<ManyRowLeafPlan>(), budgeted);
-  EXPECT_EQ(hash_plan->SpillPartitionCount(), memory.spill_partition_count);
   EXPECT_EQ(hash_plan->RowCapacity(), 8U);
   EXPECT_FALSE(hash_plan->IsOrderedBy({K()}, {true}));
   const Executor hash_executor = hash_plan->EmitExecutor(ctx);
