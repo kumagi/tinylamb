@@ -1050,10 +1050,126 @@ void WarnOnUnexpectedOptimizerFailure(const Status& status,
 
 }  // namespace
 
+namespace {
+
+using SharedCeMetaMap =
+    std::unordered_map<std::string, std::tuple<page_id_t, uint64_t, uint64_t>>;
+
+void ExportCeFeedbackToDatabase(
+    Database* db, const feedback::CeFeedbackCache* cache,
+    const std::unordered_map<
+        std::string, std::tuple<page_id_t, uint64_t, uint64_t>>& metas) {
+  if (db == nullptr || cache == nullptr) {
+    return;
+  }
+  const feedback::CeFeedbackSnapshot src = cache->ExportSnapshot();
+  if (src.exact_entries.empty() && src.template_entries.empty()) {
+    return;
+  }
+  Database::SharedCeFeedbackSnapshot dst;
+  dst.has_schema_epoch = true;
+  dst.schema_epoch =
+      src.has_schema_epoch ? src.schema_epoch : db->SchemaEpoch();
+  dst.table_metas.reserve(metas.size());
+  for (const auto& [name, info] : metas) {
+    dst.table_metas.push_back(
+        Database::SharedCeFeedbackTableMeta{.table = name,
+                                            .first_pid = std::get<0>(info),
+                                            .layout_epoch = std::get<1>(info),
+                                            .stats_epoch = std::get<2>(info)});
+  }
+  dst.exact_entries.reserve(src.exact_entries.size());
+  for (const auto& e : src.exact_entries) {
+    dst.exact_entries.push_back(Database::SharedCeFeedbackExactEntry{
+        .plan_signature = e.key.plan_signature,
+        .layout_generation = e.key.layout_generation,
+        .observed_rows = e.obs.observed_rows,
+        .estimated_rows = e.obs.estimated_rows,
+        .sample_count = e.obs.sample_count,
+        .tables = e.tables});
+  }
+  dst.template_entries.reserve(src.template_entries.size());
+  for (const auto& e : src.template_entries) {
+    dst.template_entries.push_back(Database::SharedCeFeedbackTemplateEntry{
+        .plan_signature = e.key.plan_signature,
+        .layout_generation = e.key.layout_generation,
+        .log_ratio_ema = e.obs.log_ratio_ema,
+        .sample_count = e.obs.sample_count,
+        .tables = e.tables});
+  }
+  db->MergeSharedCeFeedback(dst);
+}
+
+}  // namespace
+
 // Caches are keyed by Database + epoch, so keep them alive across short-lived
 // SqlEngine wrappers; stale entries are evicted lazily on lookup.
 SqlEngine::SqlEngine(Database& database) : database_(&database) {
   EnsureExprStatCompilerRegistered(*database_);
+  (void)ce_feedback_->SyncSchemaEpoch(database_->SchemaEpoch());
+  const Database::SharedCeFeedbackSnapshot shared =
+      database_->ExportSharedCeFeedback();
+  if (!shared.exact_entries.empty() || !shared.template_entries.empty()) {
+    feedback::CeFeedbackSnapshot dst;
+    dst.has_schema_epoch = shared.has_schema_epoch;
+    dst.schema_epoch = shared.schema_epoch;
+    dst.exact_entries.reserve(shared.exact_entries.size());
+    for (const auto& e : shared.exact_entries) {
+      dst.exact_entries.push_back(feedback::CeFeedbackSnapshot::ExactEntry{
+          .key = feedback::FeedbackKey{e.plan_signature, e.layout_generation},
+          .obs = feedback::CardinalityObservation{
+              .observed_rows = e.observed_rows,
+              .estimated_rows = e.estimated_rows,
+              .sample_count = e.sample_count},
+          .tables = e.tables});
+    }
+    dst.template_entries.reserve(shared.template_entries.size());
+    for (const auto& e : shared.template_entries) {
+      dst.template_entries.push_back(
+          feedback::CeFeedbackSnapshot::TemplateEntry{
+              .key =
+                  feedback::FeedbackKey{e.plan_signature, e.layout_generation},
+              .obs = feedback::TemplateObservation{
+                  .log_ratio_ema = e.log_ratio_ema,
+                  .sample_count = e.sample_count},
+              .tables = e.tables});
+    }
+    if (ce_feedback_->ImportSnapshot(dst)) {
+      std::scoped_lock lock(*ce_feedback_meta_mu_);
+      for (const auto& m : shared.table_metas) {
+        (*ce_feedback_table_metas_)[m.table] =
+            std::make_tuple(m.first_pid, m.layout_epoch, m.stats_epoch);
+      }
+    }
+  }
+}
+
+SqlEngine::SqlEngine(
+    Database& database,
+    std::shared_ptr<feedback::CeFeedbackCache> shared_ce_feedback)
+    : database_(&database),
+      ce_feedback_(std::move(shared_ce_feedback)),
+      ce_feedback_owner_(false) {
+  EnsureExprStatCompilerRegistered(*database_);
+}
+
+SqlEngine::~SqlEngine() {
+  if (ce_feedback_owner_ && !suppress_ce_feedback_record_ &&
+      ce_feedback_dirty_txns_->load(std::memory_order_acquire) == 0) {
+    FlushCeFeedbackToDatabase();
+  }
+}
+
+void SqlEngine::FlushCeFeedbackToDatabase() const {
+  if (database_ == nullptr || ce_feedback_ == nullptr) {
+    return;
+  }
+  SharedCeMetaMap copy;
+  {
+    std::scoped_lock lock(*ce_feedback_meta_mu_);
+    copy = *ce_feedback_table_metas_;
+  }
+  ExportCeFeedbackToDatabase(database_, ce_feedback_.get(), copy);
 }
 
 void SqlEngine::SetCompliancePrimaryKeyMode(bool enabled) {
@@ -1562,10 +1678,19 @@ class CeFeedbackAbortClearHook final : public TransactionFinishHook {
  public:
   explicit CeFeedbackAbortClearHook(
       std::weak_ptr<feedback::CeFeedbackCache> cache,
+      std::weak_ptr<std::atomic<uint64_t>> dirty_txns = {},
       vector<string> tables_only = {})
-      : cache_(std::move(cache)), tables_only_(std::move(tables_only)) {}
+      : cache_(std::move(cache)),
+        dirty_txns_(std::move(dirty_txns)),
+        tables_only_(std::move(tables_only)) {}
 
   void OnTransactionFinished(TransactionStatus status) noexcept override {
+    if (auto dt = dirty_txns_.lock()) {
+      const uint64_t cur = dt->load(std::memory_order_relaxed);
+      if (cur > 0) {
+        dt->fetch_sub(1, std::memory_order_release);
+      }
+    }
     if (status != TransactionStatus::kCommitted) {
       if (auto c = cache_.lock()) {
         if (tables_only_.empty()) {
@@ -1581,7 +1706,53 @@ class CeFeedbackAbortClearHook final : public TransactionFinishHook {
 
  private:
   std::weak_ptr<feedback::CeFeedbackCache> cache_;
+  std::weak_ptr<std::atomic<uint64_t>> dirty_txns_;
   vector<string> tables_only_;
+};
+
+class CeFeedbackCommitFlushHook final : public TransactionFinishHook {
+ public:
+  CeFeedbackCommitFlushHook(
+      Database* db, std::weak_ptr<feedback::CeFeedbackCache> cache,
+      std::weak_ptr<std::unordered_map<
+          std::string, std::tuple<page_id_t, uint64_t, uint64_t>>>
+          metas,
+      std::weak_ptr<std::mutex> meta_mu,
+      std::weak_ptr<std::atomic<uint64_t>> dirty_txns)
+      : db_(db),
+        cache_(std::move(cache)),
+        metas_(std::move(metas)),
+        meta_mu_(std::move(meta_mu)),
+        dirty_txns_(std::move(dirty_txns)) {}
+
+  void OnTransactionFinished(TransactionStatus status) noexcept override {
+    if (status != TransactionStatus::kCommitted || db_ == nullptr) {
+      return;
+    }
+    if (auto dt = dirty_txns_.lock();
+        dt != nullptr && dt->load(std::memory_order_acquire) != 0) {
+      return;
+    }
+    auto c = cache_.lock();
+    auto m = metas_.lock();
+    auto mu = meta_mu_.lock();
+    if (!c || !m || !mu) {
+      return;
+    }
+    SharedCeMetaMap copy;
+    {
+      std::scoped_lock lock(*mu);
+      copy = *m;
+    }
+    ExportCeFeedbackToDatabase(db_, c.get(), copy);
+  }
+
+ private:
+  Database* db_;
+  std::weak_ptr<feedback::CeFeedbackCache> cache_;
+  std::weak_ptr<SharedCeMetaMap> metas_;
+  std::weak_ptr<std::mutex> meta_mu_;
+  std::weak_ptr<std::atomic<uint64_t>> dirty_txns_;
 };
 
 void InvalidateCeFeedbackForTable(feedback::CeFeedbackCache* cache,
@@ -4690,9 +4861,8 @@ Schema SqlEngine::InferRecursiveCteAnchorSchema(
       }
     }
   }
-  SqlEngine anchor_engine(*database_);
+  SqlEngine anchor_engine(*database_, nullptr);
   anchor_engine.allow_snapshot_proof_scans_ = false;
-  anchor_engine.ce_feedback_ = nullptr;
   anchor_engine.inherited_shared_ctes_ = preplanned_ctes;
   anchor_engine.inherited_shared_ctes_.erase(cte_name);
   const bool has_star = sr::SelectListHasStarOrModifiers(*anchor);
@@ -4753,9 +4923,8 @@ Schema SqlEngine::InferRecursiveCteAnchorSchema(
         continue;
       }
       auto br_copy = make_unique<SelStmt>(*br);
-      SqlEngine rec_engine(*database_);
+      SqlEngine rec_engine(*database_, nullptr);
       rec_engine.allow_snapshot_proof_scans_ = false;
-      rec_engine.ce_feedback_ = nullptr;
       rec_engine.inherited_shared_ctes_ = base_env;
       Plan br_plan;
       if (!rec_engine.BuildSelectPlan(ctx, std::move(br_copy), &br_plan).ok() ||
@@ -6017,7 +6186,8 @@ StatusOr<Executor> SqlEngine::PrepareImpl(
           const string lower = AsciiToLower(affected);
           (void)ce_feedback_->InvalidateTable(lower);
           ctx.txn_.AddFinishHook(make_shared<CeFeedbackAbortClearHook>(
-              ce_feedback_, vector<string>{lower}));
+              ce_feedback_, std::weak_ptr<std::atomic<uint64_t>>{},
+              vector<string>{lower}));
           analyze_invalidation_handled = true;
         }
         return executed;
@@ -6062,7 +6232,8 @@ StatusOr<Executor> SqlEngine::PrepareImpl(
             ce_feedback_->Clear();
           } else {
             ctx.txn_.AddFinishHook(make_shared<CeFeedbackAbortClearHook>(
-                ce_feedback_, lower_tables));
+                ce_feedback_, std::weak_ptr<std::atomic<uint64_t>>{},
+                lower_tables));
           }
           if (database_ != nullptr) {
             (void)ce_feedback_->SyncSchemaEpoch(database_->SchemaEpoch());
@@ -6435,9 +6606,8 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
           }
         }
       }
-      SqlEngine cte_engine(*database_);
+      SqlEngine cte_engine(*database_, ce_feedback_);
       cte_engine.allow_snapshot_proof_scans_ = allow_snapshot_proof_scans_;
-      cte_engine.ce_feedback_ = ce_feedback_;
       cte_engine.inherited_shared_ctes_ = preplanned_ctes;
       Plan cte_plan;
       if (cte_engine.BuildSelectPlan(ctx, std::move(body_copy), &cte_plan)
@@ -6521,9 +6691,8 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
     }
     // Bind every operand before importing any of them. All branches share
     // the enclosing statement's CTE identities and execute under one graph.
-    SqlEngine branch_engine(*database_);
+    SqlEngine branch_engine(*database_, ce_feedback_);
     branch_engine.allow_snapshot_proof_scans_ = allow_snapshot_proof_scans_;
-    branch_engine.ce_feedback_ = ce_feedback_;
     branch_engine.inherited_shared_ctes_ = preplanned_ctes;
     for (const auto& [wn, body] : select.WithQueries()) {
       if (preplanned_ctes.contains(wn))
@@ -11090,15 +11259,49 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       if ((pending_ce_feedback.has_value() ||
            !intermediate_ce_targets.empty()) &&
           exec) {
+        if (database_ != nullptr && ce_feedback_owner_) {
+          auto record_meta = [&](const string& tname) {
+            const string lower = AsciiToLower(tname);
+            auto tbl_or = ctx.GetTable(lower);
+            if (!tbl_or.HasValue() || tbl_or.Value() == nullptr) {
+              return;
+            }
+            std::scoped_lock lock(*ce_feedback_meta_mu_);
+            (*ce_feedback_table_metas_)[lower] =
+                std::make_tuple(tbl_or.Value()->FirstPageId(),
+                                tbl_or.Value()->LayoutGeneration(),
+                                database_->TableStatsEpoch(lower));
+          };
+          if (pending_ce_feedback.has_value()) {
+            for (const string& t : pending_ce_feedback->tables) {
+              record_meta(t);
+            }
+          }
+          for (const CeFeedbackNodeTarget& tgt : intermediate_ce_targets) {
+            for (const string& t : tgt.tables) {
+              record_meta(t);
+            }
+          }
+        }
+        const txn_id_t tid = ctx.txn_.ID();
         if (ctx.txn_.WriteEpoch() != 0 || ctx.txn_.IsCatalogDirty() ||
             ctx.txn_.IsStatsDirty()) {
-          const txn_id_t tid = ctx.txn_.ID();
           if (tid == 0 || ce_feedback_abort_hook_txn_ != tid) {
-            ctx.txn_.AddFinishHook(
-                make_shared<CeFeedbackAbortClearHook>(ce_feedback_));
+            ce_feedback_dirty_txns_->fetch_add(1, std::memory_order_release);
+            ctx.txn_.AddFinishHook(make_shared<CeFeedbackAbortClearHook>(
+                ce_feedback_, ce_feedback_dirty_txns_));
             if (tid != 0) {
               ce_feedback_abort_hook_txn_ = tid;
             }
+          }
+        } else if (ce_feedback_owner_ && database_ != nullptr &&
+                   !suppress_ce_feedback_record_ &&
+                   (tid == 0 || ce_feedback_flush_hook_txn_ != tid)) {
+          ctx.txn_.AddFinishHook(make_shared<CeFeedbackCommitFlushHook>(
+              database_, ce_feedback_, ce_feedback_table_metas_,
+              ce_feedback_meta_mu_, ce_feedback_dirty_txns_));
+          if (tid != 0) {
+            ce_feedback_flush_hook_txn_ = tid;
           }
         }
         exec = make_shared<CeFeedbackObserverExecutor>(

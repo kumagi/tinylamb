@@ -7430,4 +7430,119 @@ TEST_F(DatabaseExtraTest,
   }
 }
 
+TEST_F(DatabaseExtraTest,
+       SharedCeFeedbackPersistsAcrossReopenAndInvalidatesOnDmlAnalyzeDdl) {
+  const std::string path = "cefb_persist_" + RandomString(12);
+  page_id_t first_pid = 0;
+  uint64_t layout_epoch = 1;
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(path));
+    {
+      TransactionContext ctx = db->BeginContext();
+      const Schema sc("ce_t", {Column("id", ValueType::kInt64)});
+      ASSIGN_OR_ASSERT_FAIL(Table, t, db->CreateTable(ctx, sc));
+      ASSERT_SUCCESS(t.Insert(ctx.txn_, Row({Value(int64_t{1})})).GetStatus());
+      first_pid = t.FirstPageId();
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+    {
+      TransactionContext ro = db->BeginReadOnlyContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, t, db->GetTable(ro, "ce_t"));
+      layout_epoch = t.LayoutGeneration();
+      ASSERT_SUCCESS(ro.PreCommit());
+    }
+
+    Database::SharedCeFeedbackSnapshot snap;
+    snap.has_schema_epoch = true;
+    snap.schema_epoch = db->SchemaEpoch();
+    snap.table_metas.push_back(Database::SharedCeFeedbackTableMeta{
+        .table = "ce_t",
+        .first_pid = first_pid,
+        .layout_epoch = layout_epoch,
+        .stats_epoch = db->TableStatsEpoch("ce_t")});
+    snap.exact_entries.push_back(
+        Database::SharedCeFeedbackExactEntry{.plan_signature = 0x12345ULL,
+                                             .layout_generation = 0x99ULL,
+                                             .observed_rows = 42.0,
+                                             .estimated_rows = 5.0,
+                                             .sample_count = 2,
+                                             .tables = {"ce_t"}});
+    snap.template_entries.push_back(
+        Database::SharedCeFeedbackTemplateEntry{.plan_signature = 0x67890ULL,
+                                                .layout_generation = 0x99ULL,
+                                                .log_ratio_ema = 1.5,
+                                                .sample_count = 3,
+                                                .tables = {"ce_t"}});
+    db->MergeSharedCeFeedback(snap);
+    ASSERT_SUCCESS(
+        db->WriteCheckpoint(/*allow_auto_compaction=*/false).GetStatus());
+  }
+
+  // Reopen loads persisted CE feedback.
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(path));
+    const auto loaded = db->ExportSharedCeFeedback();
+    ASSERT_EQ(loaded.exact_entries.size(), 1U);
+    ASSERT_EQ(loaded.template_entries.size(), 1U);
+    EXPECT_DOUBLE_EQ(loaded.exact_entries[0].observed_rows, 42.0);
+    EXPECT_DOUBLE_EQ(loaded.template_entries[0].log_ratio_ema, 1.5);
+
+    // DML invalidates table feedback.
+    db->RecordTableDmlCommitted("ce_t", 1);
+    const auto after_dml = db->ExportSharedCeFeedback();
+    EXPECT_TRUE(after_dml.exact_entries.empty());
+    EXPECT_TRUE(after_dml.template_entries.empty());
+
+    // Re-seed then verify DDL BumpSchemaEpoch clears feedback.
+    Database::SharedCeFeedbackSnapshot snap2;
+    snap2.has_schema_epoch = true;
+    snap2.schema_epoch = db->SchemaEpoch();
+    snap2.table_metas.push_back(Database::SharedCeFeedbackTableMeta{
+        .table = "ce_t",
+        .first_pid = first_pid,
+        .layout_epoch = layout_epoch,
+        .stats_epoch = db->TableStatsEpoch("ce_t")});
+    snap2.exact_entries.push_back(
+        Database::SharedCeFeedbackExactEntry{.plan_signature = 0x54321ULL,
+                                             .layout_generation = 0x99ULL,
+                                             .observed_rows = 10.0,
+                                             .estimated_rows = 2.0,
+                                             .sample_count = 1,
+                                             .tables = {"ce_t"}});
+    db->MergeSharedCeFeedback(snap2);
+    ASSERT_EQ(db->ExportSharedCeFeedback().exact_entries.size(), 1U);
+    db->BumpSchemaEpoch();
+    EXPECT_TRUE(db->ExportSharedCeFeedback().exact_entries.empty());
+    db->DeleteAll();
+  }
+}
+
+TEST_F(DatabaseExtraTest, SharedCeFeedbackFailsClosedOnCorruptSidecar) {
+  const std::string path = "cefb_corrupt_" + RandomString(12);
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(path));
+    ASSERT_SUCCESS(
+        db->WriteCheckpoint(/*allow_auto_compaction=*/false).GetStatus());
+  }
+  const std::string cefb_path = path + ".db.cefb";
+  {
+    std::FILE* fp = std::fopen(cefb_path.c_str(), "wb");
+    ASSERT_NE(fp, nullptr);
+    const char garbage[] = "TLCEFB99corrupt_payload_bytes";
+    ASSERT_EQ(std::fwrite(garbage, 1, sizeof(garbage) - 1, fp),
+              sizeof(garbage) - 1);
+    ASSERT_EQ(std::fclose(fp), 0);
+  }
+  auto reopened = Database::Create(path);
+  EXPECT_FALSE(reopened.HasValue());
+  EXPECT_EQ(reopened.GetStatus().GetCode(), StatusCode::kCorrupt);
+  std::filesystem::remove(cefb_path);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, clean,
+                        Database::Create(path));
+  clean->DeleteAll();
+}
+
 }  // namespace tinylamb

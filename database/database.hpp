@@ -259,6 +259,48 @@ class Database final : public CatalogReader {
     return pending_auto_analyze_hint_.load(std::memory_order_relaxed) > 0;
   }
 
+  // Database-scoped, bounded, LayoutGeneration-validated CE feedback sharing
+  // and sidecar persistence (<db>.cefb, fail-closed per ADR-0011). Shared
+  // catalog TableStatistics remain strictly immutable (docs/ir/74-lambir.md
+  // §4.12). Pure data types keep database/ free of executor/detail/ edges.
+  static constexpr size_t kMaxSharedCeFeedbackEntries = 4096;
+  static constexpr size_t kMaxSharedCeFeedbackTablesPerEntry = 64;
+  struct SharedCeFeedbackTableMeta {
+    std::string table;  // lowercase canonical
+    page_id_t first_pid{0};
+    uint64_t layout_epoch{1};
+    uint64_t stats_epoch{0};
+  };
+  struct SharedCeFeedbackExactEntry {
+    uint64_t plan_signature{0};
+    uint64_t layout_generation{0};
+    double observed_rows{0.0};
+    double estimated_rows{0.0};
+    uint64_t sample_count{0};
+    std::vector<std::string> tables;
+  };
+  struct SharedCeFeedbackTemplateEntry {
+    uint64_t plan_signature{0};
+    uint64_t layout_generation{0};
+    double log_ratio_ema{0.0};
+    uint64_t sample_count{0};
+    std::vector<std::string> tables;
+  };
+  struct SharedCeFeedbackSnapshot {
+    bool has_schema_epoch{false};
+    uint64_t schema_epoch{0};
+    std::vector<SharedCeFeedbackTableMeta> table_metas;
+    std::vector<SharedCeFeedbackExactEntry> exact_entries;
+    std::vector<SharedCeFeedbackTemplateEntry> template_entries;
+  };
+  [[nodiscard]] SharedCeFeedbackSnapshot ExportSharedCeFeedback() const;
+  void MergeSharedCeFeedback(const SharedCeFeedbackSnapshot& snap);
+  void InvalidateSharedCeFeedbackTable(std::string_view canonical);
+  void InvalidateSharedCeFeedbackTables(std::span<const std::string> tables);
+  void ClearSharedCeFeedback();
+  Status PersistSharedCeFeedback();
+  Status LoadSharedCeFeedback();
+
   StatusOr<bool> TableExists(TransactionContext& ctx,
                              std::string_view name) override;
   StatusOr<Table> GetTable(TransactionContext& ctx,
@@ -363,9 +405,7 @@ class Database final : public CatalogReader {
                std::memory_order_relaxed)) {
     }
   }
-  uint64_t BumpSchemaEpoch() noexcept {
-    return schema_epoch_.fetch_add(1, std::memory_order_acq_rel) + 1;
-  }
+  uint64_t BumpSchemaEpoch() noexcept;
   uint64_t BumpStatsPublishEpoch() noexcept {
     return stats_publish_epoch_.fetch_add(1, std::memory_order_acq_rel) + 1;
   }
@@ -629,6 +669,19 @@ class Database final : public CatalogReader {
   std::atomic<bool> auto_analyze_running_{false};
   std::atomic<bool> auto_analyze_enabled_{true};
   std::atomic<bool> shutting_down_{false};
+
+  mutable std::mutex shared_ce_feedback_mu_;
+  uint64_t shared_ce_feedback_schema_epoch_{0};
+  bool shared_ce_feedback_dirty_{false};
+  std::list<SharedCeFeedbackExactEntry> shared_ce_exact_lru_;
+  std::unordered_map<uint64_t, std::list<SharedCeFeedbackExactEntry>::iterator>
+      shared_ce_exact_index_;
+  std::list<SharedCeFeedbackTemplateEntry> shared_ce_template_lru_;
+  std::unordered_map<uint64_t,
+                     std::list<SharedCeFeedbackTemplateEntry>::iterator>
+      shared_ce_template_index_;
+  std::unordered_map<std::string, SharedCeFeedbackTableMeta>
+      shared_ce_table_metas_;
 
   std::unique_ptr<PageStorage> storage_;
 

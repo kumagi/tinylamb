@@ -2,10 +2,12 @@
 #ifndef TINYLAMB_SQL_ENGINE_HPP
 #define TINYLAMB_SQL_ENGINE_HPP
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <ostream>
 #include <string>
@@ -103,6 +105,11 @@ class QueryResult {
 class SqlEngine {
  public:
   explicit SqlEngine(Database& database);
+  ~SqlEngine();
+  SqlEngine(const SqlEngine&) = delete;
+  SqlEngine& operator=(const SqlEngine&) = delete;
+  SqlEngine(SqlEngine&&) = delete;
+  SqlEngine& operator=(SqlEngine&&) = delete;
 
   StatusOr<QueryResult> Execute(TransactionContext& ctx, std::string_view sql);
   StatusOr<Executor> Prepare(TransactionContext& ctx, std::string_view sql);
@@ -116,6 +123,7 @@ class SqlEngine {
   [[nodiscard]] static uint64_t ThreadExecutionCount();
   static void SetThreadRuntimeProfiling(bool enabled);
   [[nodiscard]] static SqlRuntimeStats ThreadRuntimeStats();
+  void FlushCeFeedbackToDatabase() const;
   [[nodiscard]] feedback::CeFeedbackCache& CeFeedback() noexcept {
     return *ce_feedback_;
   }
@@ -186,6 +194,8 @@ class SqlEngine {
   void SetForUpdateWaitMode(ForUpdateWaitMode m) { for_update_wait_mode_ = m; }
 
  private:
+  SqlEngine(Database& database,
+            std::shared_ptr<feedback::CeFeedbackCache> shared_ce_feedback);
   Executor MaybeWrapDmlFreshnessTracker(TransactionContext& ctx, Executor exec);
   StatusOr<Executor> PrepareStatement(TransactionContext& ctx,
                                       std::unique_ptr<Statement> statement);
@@ -376,9 +386,20 @@ class SqlEngine {
   std::vector<std::string> disabled_relational_rules_for_test_;
 
   ForUpdateWaitMode for_update_wait_mode_{ForUpdateWaitMode::kWait};
+  using CeFeedbackTableMetaMap =
+      std::unordered_map<std::string,
+                         std::tuple<page_id_t, uint64_t, uint64_t>>;
   std::shared_ptr<feedback::CeFeedbackCache> ce_feedback_ =
       std::make_shared<feedback::CeFeedbackCache>(512);
+  std::shared_ptr<CeFeedbackTableMetaMap> ce_feedback_table_metas_ =
+      std::make_shared<CeFeedbackTableMetaMap>();
+  std::shared_ptr<std::mutex> ce_feedback_meta_mu_ =
+      std::make_shared<std::mutex>();
+  std::shared_ptr<std::atomic<uint64_t>> ce_feedback_dirty_txns_ =
+      std::make_shared<std::atomic<uint64_t>>(0);
+  bool ce_feedback_owner_{true};
   std::optional<txn_id_t> ce_feedback_abort_hook_txn_;
+  std::optional<txn_id_t> ce_feedback_flush_hook_txn_;
 
   static auto TieStmtState(SqlEngine& e) {
     return std::tie(e.last_statement_type_, e.last_query_is_literal_constant_,

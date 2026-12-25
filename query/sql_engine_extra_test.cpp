@@ -11107,4 +11107,71 @@ TEST_F(SqlEngineExtraTest, LpBoundRemainsActiveAndSoundAfterUnanalyzedDml) {
   *context_ = database_->BeginContext();
 }
 
+TEST_F(SqlEngineExtraTest,
+       CeFeedbackPersistsAcrossSessionsAndReopenAndResetsOnAnalyze) {
+  const std::string path = "sql_cefb_reopen_" + RandomString(12);
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(path));
+    {
+      SqlEngine s1(*db);
+      auto ctx = db->BeginContext();
+      RunSql(&s1, &ctx, "CREATE TABLE cfp_t (id INT64, v INT64)");
+      RunSql(&s1, &ctx,
+             "INSERT INTO cfp_t VALUES (1, 10), (2, 20), (3, 30), (4, 40)");
+      ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+
+      auto ro = db->BeginReadOnlyContext();
+      const auto r1 = RunSql(&s1, &ro, "SELECT id, v FROM cfp_t WHERE v >= 20");
+      ASSERT_EQ(r1.size(), 3U);
+      EXPECT_GE(s1.CeFeedback().Size(), 1U);
+      ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
+    }
+
+    // New session on the same Database inherits flushed CE feedback.
+    {
+      SqlEngine s2(*db);
+      EXPECT_GE(s2.CeFeedback().Size(), 1U);
+      const uint64_t hits_before = s2.CeFeedback().HitCount();
+      auto ro = db->BeginReadOnlyContext();
+      const auto r2 = RunSql(&s2, &ro, "SELECT id FROM cfp_t WHERE v >= 20");
+      ASSERT_EQ(r2.size(), 3U);
+      EXPECT_GT(s2.CeFeedback().HitCount(), hits_before);
+      ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
+    }
+  }
+
+  // Reopen persists CE feedback across restarts and resets cleanly on ANALYZE.
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db2,
+                          Database::Create(path));
+    {
+      SqlEngine s3(*db2);
+      EXPECT_GE(s3.CeFeedback().Size(), 1U);
+      const uint64_t hits_before = s3.CeFeedback().HitCount();
+      auto ro = db2->BeginReadOnlyContext();
+      const auto r3 = RunSql(&s3, &ro, "SELECT v FROM cfp_t WHERE v >= 20");
+      ASSERT_EQ(r3.size(), 3U);
+      EXPECT_GT(s3.CeFeedback().HitCount(), hits_before);
+      ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
+
+      auto an_ctx = db2->BeginContext();
+      RunSql(&s3, &an_ctx, "ANALYZE cfp_t");
+      ASSERT_EQ(an_ctx.PreCommit(), Status::kSuccess);
+      EXPECT_EQ(s3.CeFeedback().Size(), 0U);
+    }
+    SqlEngine s4(*db2);
+    EXPECT_EQ(s4.CeFeedback().Size(), 0U);
+  }
+
+  // After ANALYZE cleared feedback and closed, reopen starts clean.
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db3,
+                          Database::Create(path));
+    SqlEngine s5(*db3);
+    EXPECT_EQ(s5.CeFeedback().Size(), 0U);
+    db3->DeleteAll();
+  }
+}
+
 }  // namespace tinylamb
