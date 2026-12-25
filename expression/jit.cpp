@@ -573,6 +573,36 @@ bool PopulateLambDerivedFrame(const LambScalar& program,
 
 namespace jit_detail {
 namespace {
+thread_local std::atomic<uint64_t>* g_tls_jit_compile_ns{nullptr};
+thread_local std::atomic<uint64_t>* g_tls_jit_compiles{nullptr};
+}  // namespace
+
+ScopedThreadJitCompileSink::ScopedThreadJitCompileSink(
+    std::atomic<uint64_t>* compile_ns, std::atomic<uint64_t>* compiles) noexcept
+    : prev_ns_(g_tls_jit_compile_ns), prev_compiles_(g_tls_jit_compiles) {
+  g_tls_jit_compile_ns = compile_ns;
+  g_tls_jit_compiles = compiles;
+}
+
+ScopedThreadJitCompileSink::~ScopedThreadJitCompileSink() noexcept {
+  g_tls_jit_compile_ns = prev_ns_;
+  g_tls_jit_compiles = prev_compiles_;
+}
+
+void ScopedThreadJitCompileSink::RecordCompileNs(uint64_t ns) noexcept {
+  if (g_tls_jit_compiles != nullptr) {
+    g_tls_jit_compiles->fetch_add(1, std::memory_order_relaxed);
+  }
+  if (g_tls_jit_compile_ns != nullptr && ns > 0) {
+    g_tls_jit_compile_ns->fetch_add(ns, std::memory_order_relaxed);
+  }
+}
+
+bool ScopedThreadJitCompileSink::HasActiveSink() noexcept {
+  return g_tls_jit_compile_ns != nullptr || g_tls_jit_compiles != nullptr;
+}
+
+namespace {
 #ifdef TINYLAMB_HAS_LLVM
 namespace fs = std::filesystem;
 using std::make_unique;
@@ -2284,6 +2314,7 @@ std::shared_ptr<const CompiledModuleHandle> SharedOrcJitEngine::CompileModule(
   if (stats_entry) {
     JitStatsRegistry::Global().Add(std::move(stats_entry));
   }
+  ScopedThreadJitCompileSink::RecordCompileNs(compile_us.total * 1000ULL);
   total_compiles_.fetch_add(1, kRelaxed);
   compiles_by_tier_[static_cast<size_t>(tier)].fetch_add(1, kRelaxed);
   return handle;
@@ -2979,11 +3010,12 @@ struct JitInt64Kernels::Impl : std::enable_shared_from_this<Impl> {
     return p ? OptK(JitInt64Kernels(std::move(p), cache_hit)) : std::nullopt;
   }
   enum class Variant : uint8_t {
-    kHot = 0,   // Dense, no input null bitmaps
-    kWarm = 1,  // Dense, at least one input null bitmap
-    kGen = 2,   // Selected-row
+    kHot = 0,          // Dense, no input null bitmaps (explicit SIMD)
+    kWarm = 1,         // Dense, at least one input null bitmap (explicit SIMD)
+    kGen = 2,          // Selected-row (scalar)
+    kDenseScalar = 3,  // Dense scalar LLVM for non-SIMD derived shapes (LIKE)
   };
-  static constexpr size_t kVariantCount = 3;
+  static constexpr size_t kVariantCount = 4;
   [[nodiscard]] static constexpr Variant SelectVariant(
       const uint32_t* selection, bool any_input_null_bitmap) noexcept {
     if (selection != nullptr) return Variant::kGen;
@@ -6781,25 +6813,24 @@ uint64_t JitInt64Kernels::RunSelection(const LambScalar::Input* inputs,
                                        const int64_t* literals,
                                        const uint32_t* selection,
                                        uint64_t count, uint32_t* logical_rows,
-                                       LambStageArena* arena) const noexcept {
+                                       LambStageArena* arena,
+                                       bool* ran_llvm) const noexcept {
   CHECK_MSG(impl_ && impl_->is_stage && impl_->output_bindings.empty(),
             "not a selection kernel");
   return RunStage(span<const LambScalar::Output>{}, selection, count, inputs,
-                  literals, logical_rows, arena);
+                  literals, logical_rows, arena, ran_llvm);
 }
 
-uint64_t JitInt64Kernels::RunStage(const LambScalar::Input* inputs,
-                                   const int64_t* literals,
-                                   const uint32_t* selection, uint64_t count,
-                                   int64_t* output, uint64_t* output_nulls,
-                                   const LambScalar::Input* filter_inputs,
-                                   const int64_t* filter_literals,
-                                   uint32_t* logical_rows,
-                                   LambStageArena* arena) const noexcept {
+uint64_t JitInt64Kernels::RunStage(
+    const LambScalar::Input* inputs, const int64_t* literals,
+    const uint32_t* selection, uint64_t count, int64_t* output,
+    uint64_t* output_nulls, const LambScalar::Input* filter_inputs,
+    const int64_t* filter_literals, uint32_t* logical_rows,
+    LambStageArena* arena, bool* ran_llvm) const noexcept {
   const LambScalar::Output outputs[] = {
       {inputs, literals, output, output_nulls}};
   return RunStage(outputs, selection, count, filter_inputs, filter_literals,
-                  logical_rows, arena);
+                  logical_rows, arena, ran_llvm);
 }
 
 TINYLAMB_JIT_CALL_BOUNDARY
@@ -6808,7 +6839,9 @@ uint64_t JitInt64Kernels::RunStage(span<const LambScalar::Output> outputs,
                                    const LambScalar::Input* filter_inputs,
                                    const int64_t* filter_literals,
                                    uint32_t* logical_rows,
-                                   LambStageArena* arena) const noexcept {
+                                   LambStageArena* arena,
+                                   bool* ran_llvm) const noexcept {
+  if (ran_llvm != nullptr) *ran_llvm = false;
   CHECK_MSG(impl_ && impl_->is_stage, "not a scalar stage kernel");
   if (outputs.size() != impl_->output_bindings.size() ||
       (impl_->needs_arena && !arena) || count >= UINT64_MAX - 1ULL ||
@@ -6851,7 +6884,68 @@ uint64_t JitInt64Kernels::RunStage(span<const LambScalar::Output> outputs,
   if (impl_->input_slots.empty() && v == Impl::Variant::kWarm) {
     v = Impl::Variant::kHot;
   }
-  const bool simd_dense = impl_->simd_width >= 2U && v != Impl::Variant::kGen;
+  bool bad_derived_err = false;
+  bool needs_scalar_llvm = false;
+  if (v != Impl::Variant::kGen && !impl_->s8_derived_refs.empty()) {
+    using DK = LambScalar::DerivedKind;
+    for (const auto& ref : impl_->s8_derived_refs) {
+      const int64_t* lits =
+          ref.frame == 0 ? filter_literals : outputs[ref.frame - 1U].literals;
+      if (lits == nullptr) continue;
+      if (ref.kind == DK::kDivMagicI64) {
+        const DivClass dc =
+            ClassifyDivMagic(static_cast<uint64_t>(lits[ref.word_off + 1U]));
+        if (dc == DivClass::kZero || dc == DivClass::kReplay) {
+          bad_derived_err = true;
+          break;
+        }
+        if (dc == DivClass::kPosOne || dc == DivClass::kNegOne) {
+          needs_scalar_llvm = true;
+        }
+      } else if (ref.kind == DK::kLikeDesc) {
+        const uint64_t w0 = static_cast<uint64_t>(lits[ref.word_off]);
+        const uint64_t w1 = static_cast<uint64_t>(lits[ref.word_off + 1U]);
+        const int64_t pat_off = lits[ref.src_slot];
+        const uint64_t pat_len =
+            pat_off >= 0 ? static_cast<uint64_t>(lits[pat_off]) : UINT64_MAX;
+        const LikeShape ls = ClassifyLikeDesc(w0, w1, pat_len);
+        if (ls == LikeShape::kInvalid) {
+          bad_derived_err = true;
+          break;
+        }
+        const bool fast_shape = ls == LikeShape::kExact ||
+                                ls == LikeShape::kPrefix ||
+                                ls == LikeShape::kSuffix ||
+                                (ls == LikeShape::kContains &&
+                                 (w1 & kLikeDescAsciiLiteral) != 0ULL);
+        if (!fast_shape) needs_scalar_llvm = true;
+      } else if (ref.kind == DK::kInSetDesc) {
+        const bool valid =
+            lits[ref.word_off + 1U] == 0 && lits[ref.word_off] != 0;
+        if (!valid) {
+          bad_derived_err = true;
+          break;
+        }
+        const auto* set =
+            std::bit_cast<const CompiledInConstantSet*>(lits[ref.word_off]);
+        const bool is_str = set->domain_type == ValueType::kVarChar;
+        const InTier in_tier =
+            ClassifyInTier(set->physical_view.kind, is_str, true);
+        const bool inline_ok =
+            is_str ? (std::endian::native == std::endian::little &&
+                      in_tier == InTier::kSmallStr)
+                   : (in_tier == InTier::kInline1To8 ||
+                      in_tier == InTier::kMask64 || in_tier == InTier::kBitset);
+        if (!inline_ok) needs_scalar_llvm = true;
+      }
+    }
+  }
+  if (!bad_derived_err && needs_scalar_llvm && impl_->simd_width >= 2U &&
+      v != Impl::Variant::kGen) {
+    v = Impl::Variant::kDenseScalar;
+  }
+  const bool simd_dense = impl_->simd_width >= 2U && v != Impl::Variant::kGen &&
+                          v != Impl::Variant::kDenseScalar;
   const bool hot_nulls_elided = (v == Impl::Variant::kHot) &&
                                 impl_->all_outputs_nonnull_hot &&
                                 (simd_dense || !impl_->filtered);
@@ -6912,56 +7006,7 @@ uint64_t JitInt64Kernels::RunStage(span<const LambScalar::Output> outputs,
       return UINT64_MAX;
     }
   };
-  if (v != Impl::Variant::kGen && !impl_->s8_derived_refs.empty()) {
-    using DK = LambScalar::DerivedKind;
-    for (const auto& ref : impl_->s8_derived_refs) {
-      const int64_t* lits =
-          ref.frame == 0 ? filter_literals : outputs[ref.frame - 1U].literals;
-      if (lits == nullptr) continue;
-      bool bad = false;
-      if (ref.kind == DK::kDivMagicI64) {
-        const DivClass dc =
-            ClassifyDivMagic(static_cast<uint64_t>(lits[ref.word_off + 1U]));
-        bad = dc == DivClass::kZero || dc == DivClass::kReplay ||
-              dc == DivClass::kPosOne || dc == DivClass::kNegOne;
-      } else if (ref.kind == DK::kLikeDesc) {
-        const uint64_t w0 = static_cast<uint64_t>(lits[ref.word_off]);
-        const uint64_t w1 = static_cast<uint64_t>(lits[ref.word_off + 1U]);
-        const int64_t pat_off = lits[ref.src_slot];
-        const uint64_t pat_len =
-            pat_off >= 0 ? static_cast<uint64_t>(lits[pat_off]) : UINT64_MAX;
-        const LikeShape ls = ClassifyLikeDesc(w0, w1, pat_len);
-        if (ls == LikeShape::kInvalid) {
-          bad = true;
-        } else if (simd_dense) {
-          const bool fast_shape = ls == LikeShape::kExact ||
-                                  ls == LikeShape::kPrefix ||
-                                  ls == LikeShape::kSuffix ||
-                                  (ls == LikeShape::kContains &&
-                                   (w1 & kLikeDescAsciiLiteral) != 0ULL);
-          if (!fast_shape) bad = true;
-        }
-      } else if (ref.kind == DK::kInSetDesc) {
-        const bool valid =
-            lits[ref.word_off + 1U] == 0 && lits[ref.word_off] != 0;
-        bad = !valid;
-        if (!bad && simd_dense) {
-          const auto* set =
-              std::bit_cast<const CompiledInConstantSet*>(lits[ref.word_off]);
-          const bool is_str = set->domain_type == ValueType::kVarChar;
-          const InTier tier =
-              ClassifyInTier(set->physical_view.kind, is_str, true);
-          const bool inline_ok =
-              is_str ? (std::endian::native == std::endian::little &&
-                        tier == InTier::kSmallStr)
-                     : (tier == InTier::kInline1To8 ||
-                        tier == InTier::kMask64 || tier == InTier::kBitset);
-          if (!inline_ok) bad = true;
-        }
-      }
-      if (bad) return run_c0(0ULL, 0ULL);
-    }
-  }
+  if (bad_derived_err) return run_c0(0ULL, 0ULL);
   if (v == Impl::Variant::kHot && rec.is_hot_iota_filter && !any_null_ptr &&
       logical_rows != nullptr) {
     for (uint64_t i = 0; i < count; ++i) {
@@ -6974,7 +7019,8 @@ uint64_t JitInt64Kernels::RunStage(span<const LambScalar::Output> outputs,
   if (use_hot_remap && any_null_ptr) {
     return run_c0(0ULL, 0ULL);
   }
-  if (simd_dense && (count < 64ULL || any_null_ptr)) {
+  if ((simd_dense && (count < 64ULL || any_null_ptr)) ||
+      (v == Impl::Variant::kDenseScalar && any_null_ptr)) {
     return run_c0(0ULL, 0ULL);
   }
   const auto vidx = static_cast<size_t>(v);
@@ -7074,7 +7120,7 @@ uint64_t JitInt64Kernels::RunStage(span<const LambScalar::Output> outputs,
       if (jit_detail::CanRunAsyncJit()) {
         impl_->ScheduleVariantAsync(v);
       } else {
-        fn = impl_->EnsureVariant(v);
+        fn = impl_->EnsureVariant(v, /*block_if_busy=*/true);
       }
       if (fn == nullptr) return run_c0(0ULL, 0ULL);
     }
@@ -7101,6 +7147,7 @@ uint64_t JitInt64Kernels::RunStage(span<const LambScalar::Output> outputs,
   if (simd_dense && ret == UINT64_MAX - 1ULL) {
     return run_c0(0ULL, 0ULL);
   }
+  if (ran_llvm != nullptr) *ran_llvm = true;
   if (hot_nulls_elided && ret != UINT64_MAX) {
     const size_t zero_bytes =
         static_cast<size_t>((ret + 63ULL) >> 6U) * sizeof(uint64_t);
@@ -10396,7 +10443,7 @@ void CodegenBuilder::EmitStage(
   const bool s8_hoist = !is_escape_region && !is_reduce && !packed &&
                         use_opt_facts && has_s8_derived;
   const bool derived_err_free = s8_hoist && (is_single_hot || is_single_warm);
-  const bool dm_normal_only = derived_err_free;
+  const bool dm_normal_only = derived_err_free && simd_width >= 2U;
 
   AggStateLayout reduce_layout;
   bool reduce_any_sum_double = false;
@@ -23566,14 +23613,23 @@ JitInt64Kernels::Impl::StageFn JitInt64Kernels::Impl::CompileVariantUnlocked(
   const StageRecipe& r = *recipe;
   CodegenBuilder::StageVariant sv = CodegenBuilder::StageVariant::kSingleHot;
   const char* sym = "tinylamb_scalar_stage";
+  const char* dump_tag = sym;
   if (v == Variant::kWarm) {
     sv = CodegenBuilder::StageVariant::kSingleWarm;
     sym = "tinylamb_scalar_stage_warm";
+    dump_tag = sym;
   } else if (v == Variant::kGen) {
     sv = CodegenBuilder::StageVariant::kSingleGen;
     sym = "tinylamb_scalar_stage_gen";
+    dump_tag = sym;
+  } else if (v == Variant::kDenseScalar) {
+    sv = CodegenBuilder::StageVariant::kSingleWarm;
+    sym = "tinylamb_scalar_stage_warm";
+    dump_tag = "tinylamb_scalar_stage_dense_scalar";
   }
-  const unsigned v_simd_w = v == Variant::kGen ? 0U : simd_width;
+  const unsigned v_simd_w =
+      (v == Variant::kGen || v == Variant::kDenseScalar) ? 0U : simd_width;
+  const auto v_tier = tier;
   const bool has_shapes = !shape_specs.empty() || wp_override;
   const bool use_hot_cache = v == Variant::kHot && !r.hot_cache_key.empty();
   const LambScalar* flt = use_hot_cache && r.hot_filter
@@ -23619,13 +23675,13 @@ JitInt64Kernels::Impl::StageFn JitInt64Kernels::Impl::CompileVariantUnlocked(
           : p_opts;
   const bool eff_wp = r.wp_all_unchecked || wp_override;
   auto compile_mod = [&]() -> CompiledModPtr {
-    IrUnit unit(sym);
+    IrUnit unit(dump_tag);
     CodegenBuilder(unit).EmitStage(progs, flt, {}, {}, r.links, r.decimal_spans,
                                    r.stage_ir, v_simd_w, r.use_opt_facts,
                                    nullptr, {}, sv, nullptr, eff_wp, flt_opt,
                                    eff_p_opts, {}, false, shape_specs);
-    ApplyPreferVectorWidth(*unit.mod, tier, r.prefer_vector_width);
-    return unit.Compile(sym, tier);
+    ApplyPreferVectorWidth(*unit.mod, v_tier, r.prefer_vector_width);
+    return unit.Compile(dump_tag, v_tier);
   };
   CompiledModPtr handle;
   if (has_shapes && !shape_cache_suffix.empty()) {

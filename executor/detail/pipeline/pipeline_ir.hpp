@@ -37,6 +37,7 @@
 #include "executor/detail/r4b_gate.hpp"
 #include "executor/executor_base.hpp"
 #include "expression/jit_batch.hpp"
+#include "expression/jit_runtime.hpp"
 #include "expression/stage_opt.hpp"
 #include "expression/tile_view.hpp"
 #include "type/collation.hpp"
@@ -393,6 +394,9 @@ class PipelineContext {
   std::atomic<uint64_t> morsel_refill_tiles_coalesced{0};
   std::atomic<uint64_t> partition_chain_partitions{0};
   [[nodiscard]] JitCompileSink JitSink() noexcept {
+    if (jit_detail::ScopedThreadJitCompileSink::HasActiveSink()) {
+      return {};
+    }
     return {&jit_compile_ns, &jit_compiles};
   }
   // Optional subquery/CTE executor injected by upper layers (e.g. SqlEngine).

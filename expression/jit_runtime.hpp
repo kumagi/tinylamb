@@ -74,6 +74,26 @@ inline bool IsJitProcessExiting() noexcept {
   return JitProcessExitingFlag().load(std::memory_order_acquire);
 }
 
+// Thread-local sink that captures actual LLVM compile duration and count from
+// `SharedOrcJitEngine::CompileModule` (including lazy variant compiles on
+// Stage / Reduce / GroupAgg / Window / HtProbe) directly into a statement's
+// `PipelineContext::{jit_compile_ns, jit_compiles}`.
+class ScopedThreadJitCompileSink {
+ public:
+  ScopedThreadJitCompileSink(std::atomic<uint64_t>* compile_ns,
+                             std::atomic<uint64_t>* compiles) noexcept;
+  ~ScopedThreadJitCompileSink() noexcept;
+  ScopedThreadJitCompileSink(const ScopedThreadJitCompileSink&) = delete;
+  ScopedThreadJitCompileSink& operator=(const ScopedThreadJitCompileSink&) =
+      delete;
+  static void RecordCompileNs(uint64_t ns) noexcept;
+  [[nodiscard]] static bool HasActiveSink() noexcept;
+
+ private:
+  std::atomic<uint64_t>* prev_ns_{nullptr};
+  std::atomic<uint64_t>* prev_compiles_{nullptr};
+};
+
 // Process-wide coordinator for bounded JIT caches (64 MiB default cap).
 class JitCacheRegistry {
  public:

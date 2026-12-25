@@ -151,10 +151,12 @@ class JitInt64Kernels {
   // elements. A filter writes the input logical ordinals of true lanes
   // (count <= UINT32_MAX), preserving order and multiplicity. Return the
   // output count or UINT64_MAX on error, discarding all output for replay.
-  [[nodiscard]] uint64_t RunSelection(
-      const LambScalar::Input* inputs, const int64_t* literals,
-      const uint32_t* selection, uint64_t count, uint32_t* logical_rows,
-      LambStageArena* arena = nullptr) const noexcept;
+  [[nodiscard]] uint64_t RunSelection(const LambScalar::Input* inputs,
+                                      const int64_t* literals,
+                                      const uint32_t* selection, uint64_t count,
+                                      uint32_t* logical_rows,
+                                      LambStageArena* arena = nullptr,
+                                      bool* ran_llvm = nullptr) const noexcept;
   // Codes start at row zero of the packed region, even for a slice.
   // The optional LSB-first uint64_t null bitmap (offset by `null_offset`) and
   // returned ordinals are slice-relative.
@@ -176,14 +178,14 @@ class JitInt64Kernels {
       const uint32_t* selection, uint64_t count, int64_t* output,
       uint64_t* output_nulls, const LambScalar::Input* filter_inputs = nullptr,
       const int64_t* filter_literals = nullptr,
-      uint32_t* logical_rows = nullptr,
-      LambStageArena* arena = nullptr) const noexcept;
+      uint32_t* logical_rows = nullptr, LambStageArena* arena = nullptr,
+      bool* ran_llvm = nullptr) const noexcept;
   [[nodiscard]] uint64_t RunStage(
       std::span<const LambScalar::Output> outputs, const uint32_t* selection,
       uint64_t count, const LambScalar::Input* filter_inputs = nullptr,
       const int64_t* filter_literals = nullptr,
-      uint32_t* logical_rows = nullptr,
-      LambStageArena* arena = nullptr) const noexcept;
+      uint32_t* logical_rows = nullptr, LambStageArena* arena = nullptr,
+      bool* ran_llvm = nullptr) const noexcept;
 
   // Arguments for `RunReduceStage` (96 bytes; passed via `const&` as 1 GPR).
   struct ReduceStageArgs {

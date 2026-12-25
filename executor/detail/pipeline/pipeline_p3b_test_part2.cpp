@@ -15823,8 +15823,10 @@ TEST(PipelineP3bTest, R4bGateZeroAndOneRowNoCompileSharedWorkersAndTelemetry) {
 
   {
     (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
+    const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
     DataChunk one_in(proj_in, 1);
     one_in.Append(Row({Value(int64_t{2})}));
+    one_in.SetSelection(std::array<uint32_t, 1>{0});
     {
       const ScopedEnvVar eager_thresh("TINYLAMB_JIT_THRESHOLD_ROWS", "1");
       PipelineContext ctx(nullptr, QueryMemoryGrant{});
@@ -22517,6 +22519,7 @@ TEST(PipelineP3bTest, PullStreamTileCapsWideStringWireBatches) {
 
 TEST(PipelineP3bTest, FilterOpGuardedSelectionFallsBackOnBoundViolation) {
   if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
   const ScopedEnvVar thr("TINYLAMB_JIT_THRESHOLD_ROWS", "1");
   const Schema schema("t", {Column("x", ValueType::kInt64)});
   const Expression x = ColumnValueExp(ColumnName("t", "x"));
@@ -22545,7 +22548,9 @@ TEST(PipelineP3bTest, FilterOpGuardedSelectionFallsBackOnBoundViolation) {
   TileArena a1(nullptr, TileArenaBilling::kExternallyAccounted);
   ZoneMap zm1;
   TileView t1, out1;
-  make_tile({1, 5, 6, 10}, a1, &zm1, &t1);
+  std::vector<std::optional<int64_t>> vals1{1, 5, 6, 10};
+  vals1.resize(64, int64_t{0});
+  make_tile(vals1, a1, &zm1, &t1);
   PipelineContext ctx1(nullptr, QueryMemoryGrant{}, 1);
   ASSERT_SUCCESS(op.ProcessTile(&ctx1, t1, a1, &out1, &exhausted));
 
@@ -24212,6 +24217,56 @@ TEST(PipelineP3bTest, A4L12JoinPartitionChainAndConsecutiveBlockingChainE2E) {
   EXPECT_FALSE(
       gj_agg->DescribePartitionChainParticipant(other_jc.get()).has_value());
   EXPECT_TRUE(gj_agg->DescribePartitionChainParticipant(jc.get()).has_value());
+}
+
+TEST(PipelineP3bTest, P03LikeFusedStageRunsNativeAndReportsCompileMs) {
+  if (!JitInt64Kernels::Available() || !StageEvalEnabled()) GTEST_SKIP();
+  const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
+  const ScopedEnvVar thr("TINYLAMB_JIT_THRESHOLD_ROWS", "64");
+  (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
+
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("p03_like_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  const Schema schema("t", {Column("tag", ValueType::kVarChar),
+                            Column("qty", ValueType::kInt64)});
+  auto w = db->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, table, db->CreateTable(w, schema));
+  for (int64_t i = 0; i < 256; ++i) {
+    const char* tag = (i % 4 == 0) ? "tagX10" : "other";
+    ASSERT_SUCCESS(
+        table.Insert(w.txn_, Row({Value(tag), Value(i % 10)})).GetStatus());
+  }
+  ASSERT_SUCCESS(w.PreCommit());
+
+  auto r = db->BeginReadOnlyContext();
+  const auto stats = TableStatistics(schema).ScaleToRows(256);
+  const auto scan = std::make_shared<FullScanPlan>(table, stats);
+  const Expression pred = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp("tag"), BinaryOperation::kLike,
+                          ConstantValueExp(Value("tag_1%"))),
+      BinaryOperation::kAnd,
+      BinaryExpressionExp(ColumnValueExp("qty"), BinaryOperation::kGreaterThan,
+                          ConstantValueExp(Value(int64_t{5}))));
+  const auto sel = std::make_shared<SelectionPlan>(scan, pred, stats);
+  const std::vector<NamedExpression> outs{
+      {"q1", BinaryExpressionExp(ColumnValueExp("qty"), BinaryOperation::kAdd,
+                                 ConstantValueExp(Value(int64_t{1})))}};
+  const auto plan = std::make_shared<ProjectionPlan>(sel, outs);
+  ASSIGN_OR_ASSERT_FAIL(PipelineGraph, graph, PipelineLowering::Lower(plan, r));
+  PipelineExecutor exec(&r, std::move(graph));
+  const auto rows = DrainExecutor(&exec);
+  ASSERT_SUCCESS(exec.GetStatus());
+
+  size_t expected = 0;
+  for (int64_t i = 0; i < 256; ++i) {
+    if ((i % 4 == 0) && (i % 10 > 5)) ++expected;
+  }
+  EXPECT_EQ(rows.size(), expected);
+  EXPECT_GT(exec.Metrics().lamb_fused_jit_batches, 0U);
+  EXPECT_GT(exec.Metrics().jit_compiles, 0U);
+  EXPECT_GT(exec.Metrics().jit_compile_ms, 0.0);
+  ASSERT_SUCCESS(r.PreCommit());
 }
 
 }  // namespace

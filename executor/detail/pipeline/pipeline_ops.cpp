@@ -10493,8 +10493,10 @@ StatusOr<bool> SelectStageRows(PipelineContext* ctx, const TileView& input,
                                LambSelectionKernel& binding, size_t threshold,
                                std::vector<uint32_t>& rows,
                                const StageProgram* stage_program,
-                               const JitInt64Kernels* precompiled_kernel) {
+                               const JitInt64Kernels* precompiled_kernel,
+                               bool* ran_native_out) {
   rows.clear();
+  if (ran_native_out != nullptr) *ran_native_out = false;
   const size_t n = input.Size();
   if (input.ColumnCount() != schema.ColumnCount() ||
       !TileSelectionInBounds(input)) {
@@ -10507,6 +10509,11 @@ StatusOr<bool> SelectStageRows(PipelineContext* ctx, const TileView& input,
       arena.emplace(&ctx->grant);
     else
       arena.emplace();
+  }
+  std::optional<jit_detail::ScopedThreadJitCompileSink> compile_scope;
+  if (ctx != nullptr &&
+      !jit_detail::ScopedThreadJitCompileSink::HasActiveSink()) {
+    compile_scope.emplace(&ctx->jit_compile_ns, &ctx->jit_compiles);
   }
   const bool has_numeric = HasNumericStageInput(filter.stage.program);
   std::vector<LambScalar::Input> views;
@@ -10553,15 +10560,17 @@ StatusOr<bool> SelectStageRows(PipelineContext* ctx, const TileView& input,
     }
     if (kernel) {
       rows.resize(n);
+      bool ran_llvm = false;
       const auto count = kernel->RunSelection(
           views.data(), filter.literals.data(), input.SelectionData(), n,
-          rows.data(), arena ? &*arena : nullptr);
+          rows.data(), arena ? &*arena : nullptr, &ran_llvm);
       const auto status = arena ? arena->GetStatus() : Status::kSuccess;
       const auto checked = ctx ? ctx->CheckCancelled()
                                : Transaction::CheckThreadStatementTimeout();
       if (status.ok() && checked.ok() && count <= n) {
         rows.resize(count);
-        if (ctx)
+        if (ran_native_out != nullptr) *ran_native_out = ran_llvm;
+        if (ctx && ran_llvm)
           ctx->lamb_select_jit_batches.fetch_add(1, std::memory_order_relaxed);
         return true;
       }
@@ -10676,6 +10685,7 @@ StatusOr<bool> SelectStageRows(PipelineContext* ctx, const TileView& input,
                     input.SelectionData(), bitset.data(), dsz, n, rows.data());
                 if (out_n <= n) {
                   rows.resize(out_n);
+                  if (ran_native_out != nullptr) *ran_native_out = true;
                   if (ctx) {
                     ctx->lamb_select_jit_batches.fetch_add(
                         1, std::memory_order_relaxed);
@@ -10713,6 +10723,7 @@ StatusOr<bool> SelectStageRows(PipelineContext* ctx, const TileView& input,
                          nullptr, &out_n) &&
             out_n <= n) {
           rows.resize(out_n);
+          if (ran_native_out != nullptr) *ran_native_out = true;
           if (ctx) {
             ctx->lamb_select_jit_batches.fetch_add(1,
                                                    std::memory_order_relaxed);
@@ -10875,11 +10886,14 @@ StatusOr<std::optional<bool>> BatchExpression::RowEvaluator::Match(
   return std::nullopt;
 }
 
-StatusOr<ColumnVector> LambProjectionStage::Bound::Evaluate(
-    const TileView& input, const Schema& schema, bool* attempted,
-    const JitInt64Kernels* override_kernel, JitCompileSink jit_sink) const {
+namespace {
+StatusOr<ColumnVector> EvaluateBoundStage(
+    const LambProjectionStage::Bound& bound, const TileView& input,
+    const Schema& schema, bool* attempted, bool* ran_llvm_out,
+    const JitInt64Kernels* override_kernel, JitCompileSink jit_sink) {
   *attempted = false;
-  if (!stage.program.outputs.empty()) return Status::kInvalidArgument;
+  if (ran_llvm_out != nullptr) *ran_llvm_out = false;
+  if (!bound.stage.program.outputs.empty()) return Status::kInvalidArgument;
   RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
   if (input.ColumnCount() != schema.ColumnCount() ||
       !TileSelectionInBounds(input)) {
@@ -10887,34 +10901,38 @@ StatusOr<ColumnVector> LambProjectionStage::Bound::Evaluate(
   }
   const uint32_t* rows = input.SelectionData();
   std::optional<LambStageArena> arena;
-  if (stage.program.NeedsArena()) arena.emplace();
+  if (bound.stage.program.NeedsArena()) arena.emplace();
   const JitInt64Kernels* base_kernel =
-      override_kernel ? override_kernel : (kernel ? &*kernel : nullptr);
-  const bool has_numeric = base_kernel && HasNumericStageInput(stage.program);
+      override_kernel ? override_kernel
+                      : (bound.kernel ? &*bound.kernel : nullptr);
+  const bool has_numeric =
+      base_kernel && HasNumericStageInput(bound.stage.program);
   std::vector<LambScalar::Input> views;
   std::vector<LambScalar::DecimalInput> decimals;
   if (base_kernel && !input.Empty() && input.Size() <= kDefaultVectorSize &&
       TileHasLayout(input, schema) &&
-      BindStageInputs(input, stage, views, has_numeric ? &decimals : nullptr)) {
+      BindStageInputs(input, bound.stage, views,
+                      has_numeric ? &decimals : nullptr)) {
     if (!HasPackedDecimal(decimals)) decimals.clear();
     const JitInt64Kernels* active = nullptr;
     std::optional<JitInt64Kernels> local_kernel;
     if (override_kernel != nullptr) {
       active = override_kernel;
-    } else if (decimals == kernel_decimals) {
-      active = &*kernel;
+    } else if (decimals == bound.kernel_decimals) {
+      active = &*bound.kernel;
     } else if (!platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT")) {
       auto compile = [&] {
         const std::span<const LambScalar::DecimalInput> frame(decimals);
         const LambScalar::DecimalInputs frames =
             decimals.empty() ? LambScalar::DecimalInputs{}
                              : LambScalar::DecimalInputs(&frame, 1);
-        const StageProgram sp = BuildSinglePlannedStage(stage);
-        return JitInt64Kernels::CompileStage(stage.program, nullptr, frames,
-                                             &sp);
+        const StageProgram sp = BuildSinglePlannedStage(bound.stage);
+        return JitInt64Kernels::CompileStage(bound.stage.program, nullptr,
+                                             frames, &sp);
       };
-      if (decimal_kernels) {
-        active = decimal_kernels->GetOrCompile(decimals, compile, jit_sink);
+      if (bound.decimal_kernels) {
+        active =
+            bound.decimal_kernels->GetOrCompile(decimals, compile, jit_sink);
       } else {
         local_kernel = compile();
         jit_sink.RecordIfFresh(local_kernel);
@@ -10924,25 +10942,36 @@ StatusOr<ColumnVector> LambProjectionStage::Bound::Evaluate(
     if (active) {
       std::array<int64_t, kDefaultVectorSize> scratch;
       std::array<uint64_t, (kDefaultVectorSize + 63U) / 64U> nulls{};
-      auto count = active->RunStage(
-          views.data(), literals.data(), rows, input.Size(), scratch.data(),
-          nulls.data(), nullptr, nullptr, nullptr, arena ? &*arena : nullptr);
+      bool ran_llvm = false;
+      auto count = active->RunStage(views.data(), bound.literals.data(), rows,
+                                    input.Size(), scratch.data(), nulls.data(),
+                                    nullptr, nullptr, nullptr,
+                                    arena ? &*arena : nullptr, &ran_llvm);
       *attempted = true;
+      if (ran_llvm_out != nullptr) *ran_llvm_out = ran_llvm;
       if (arena) RETURN_IF_FAIL(arena->GetStatus());
       if (count == input.Size()) {
-        return StageResult(stage.program.code.back().type, scratch.data(),
+        return StageResult(bound.stage.program.code.back().type, scratch.data(),
                            nulls.data(), count);
       }
       if (arena) arena->Reset();
     }
   }
-  ColumnVector col(stage.program.code.back().type, input.Size());
-  RETURN_IF_FAIL(InterpretStageRows(*this, input, arena ? &*arena : nullptr,
+  ColumnVector col(bound.stage.program.code.back().type, input.Size());
+  RETURN_IF_FAIL(InterpretStageRows(bound, input, arena ? &*arena : nullptr,
                                     [&](size_t, std::span<const Value> values) {
                                       col.Append(values.back());
                                       return Status::kSuccess;
                                     }));
   return col;
+}
+}  // namespace
+
+StatusOr<ColumnVector> LambProjectionStage::Bound::Evaluate(
+    const TileView& input, const Schema& schema, bool* attempted,
+    const JitInt64Kernels* override_kernel, JitCompileSink jit_sink) const {
+  return EvaluateBoundStage(*this, input, schema, attempted, nullptr,
+                            override_kernel, jit_sink);
 }
 
 namespace {
@@ -12014,6 +12043,11 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
     return consume(programs, columns);
   };
   const bool allow_compile = native;
+  std::optional<jit_detail::ScopedThreadJitCompileSink> compile_scope;
+  if (ctx != nullptr &&
+      !jit_detail::ScopedThreadJitCompileSink::HasActiveSink()) {
+    compile_scope.emplace(&ctx->jit_compile_ns, &ctx->jit_compiles);
+  }
   const JitCompileSink sink = ctx ? ctx->JitSink() : JitCompileSink{};
   auto lookup_wide = [&] {
     return bind([&](const auto& programs, const auto& columns) {
@@ -12348,6 +12382,7 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
   std::vector<TileColumnWriter> direct_writers;
   std::vector<uint8_t> is_direct;
   uint64_t count = 0;
+  bool ran_llvm = false;
   if (!native) {
     std::vector<const LambProjectionStage::Bound*> maps_to_run;
     if (projection.dag)
@@ -12483,14 +12518,14 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
     count = kernel->RunStage(
         results, input.SelectionData(), n, predicates.data(),
         stage ? stage->literals.data() : nullptr,
-        stage ? logical.data() : nullptr, arena ? &*arena : nullptr);
+        stage ? logical.data() : nullptr, arena ? &*arena : nullptr, &ran_llvm);
     if (arena) RETURN_IF_FAIL(arena->GetStatus());
   }
-  if (!filter && ctx)
+  if (!filter && ctx && ran_llvm)
     ctx->lamb_project_jit_batches.fetch_add(1, std::memory_order_relaxed);
   RETURN_IF_FAIL(check());
   if (count > n) return false;  // Includes the checked overflow sentinel.
-  if (ran_native) *ran_native = native;
+  if (ran_native) *ran_native = ran_llvm;
   const auto count_u32 = static_cast<uint32_t>(count);
   for (uint32_t i = 0; i < count_u32; ++i) {
     if (!filter) logical[i] = i;
@@ -12603,11 +12638,12 @@ Status FilterOp::EvaluateSelection(PipelineContext* ctx,
       }
     }
   }
-  const auto selected = SelectStageRows(ctx, input, input_schema_, filter,
-                                        compiled_->flat, compiled_->threshold,
-                                        selection_vector_, sp, guarded_kernel);
+  bool ran_native = false;
+  const auto selected = SelectStageRows(
+      ctx, input, input_schema_, filter, compiled_->flat, compiled_->threshold,
+      selection_vector_, sp, guarded_kernel, &ran_native);
   if (selected.HasValue()) {
-    if (selected.Value())
+    if (selected.Value() && ran_native)
       compiled_->direct_batches.fetch_add(1, std::memory_order_relaxed);
     return Status::kSuccess;
   }
@@ -13099,6 +13135,7 @@ Status ProjectOp::ProcessTile(PipelineContext* ctx, const TileView& input,
     const auto& binary = expressions_.front().expression->AsBinaryExpression();
     const auto& guard = compiled_->call_guard;
     bool attempted = false;
+    bool ran_llvm = false;
     auto* stage = std::get_if<LambProjectionStage::Bound>(&guard);
     const JitCompileSink sink = ctx ? ctx->JitSink() : JitCompileSink{};
     const bool reached = R4bGate::ObserveRows(
@@ -13106,9 +13143,9 @@ Status ProjectOp::ProcessTile(PipelineContext* ctx, const TileView& input,
     const JitInt64Kernels* guard_kernel = ResolveBoundStageKernel(
         *stage, input, input_schema_, compiled_->call_guard_jit, reached,
         compiled_->threshold, sink);
-    auto left =
-        stage->Evaluate(input, input_schema_, &attempted, guard_kernel, sink);
-    if (attempted && ctx)
+    auto left = EvaluateBoundStage(*stage, input, input_schema_, &attempted,
+                                   &ran_llvm, guard_kernel, sink);
+    if (ran_llvm && ctx)
       ctx->lamb_project_jit_batches.fetch_add(1, std::memory_order_relaxed);
     // Guard failures must go through the original row order. No call has run
     // yet.
@@ -13208,15 +13245,16 @@ Status ProjectOp::EvaluateColumns(PipelineContext* ctx, const TileView& input,
     }
     if (const auto* map = std::get_if<LambProjectionStage::Bound>(&binding)) {
       bool attempted = false;
+      bool ran_llvm = false;
       const JitInt64Kernels* map_kernel =
           compiled_->output_jit
               ? ResolveBoundStageKernel(*map, input, input_schema_,
                                         compiled_->output_jit[i], reached,
                                         compiled_->threshold, sink)
               : nullptr;
-      auto result =
-          map->Evaluate(input, input_schema_, &attempted, map_kernel, sink);
-      if (attempted && ctx)
+      auto result = EvaluateBoundStage(*map, input, input_schema_, &attempted,
+                                       &ran_llvm, map_kernel, sink);
+      if (ran_llvm && ctx)
         ctx->lamb_project_jit_batches.fetch_add(1, std::memory_order_relaxed);
       if (!result.HasValue()) return result.GetStatus();
       ASSIGN_OR_RETURN(TileColumnView, tv_col,

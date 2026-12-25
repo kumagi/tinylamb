@@ -215,6 +215,7 @@ TEST(HighProgramTest, ExecutionFrameBorrowsSlotFreeInstructions) {
 }
 
 TEST(HighProgramTest, SelectionPromotionCountsAllWorkersOfOneActivation) {
+  const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
   const Schema schema("t", {Column("k", ValueType::kInt64)});
   const auto predicate =
       BinaryExpressionExp(ColumnValueExp("t.k"), BinaryOperation::kLessThan,
@@ -572,6 +573,7 @@ TEST(HighProgramTest, SliceLiteralResultsOutliveReboundFrames) {
 
 TEST(HighProgramTest, FusedSelectionProjectsOnlyPassingLogicalRows) {
   if (JitDefaultThresholdRows() > 1000000) GTEST_SKIP();
+  const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
                         Database::Create("pair_" + RandomString()));
   const ScopeExit cleanup([&] { db->DeleteAll(); });
@@ -647,6 +649,7 @@ TEST(HighProgramTest, FusedSelectionProjectsOnlyPassingLogicalRows) {
 
 TEST(HighProgramTest, FilterProjectResumesAtPullBoundariesAndStopsOnce) {
   if (JitDefaultThresholdRows() > 1000000) GTEST_SKIP();
+  const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
                         Database::Create("pull_pair_" + RandomString()));
   const ScopeExit cleanup([&] { db->DeleteAll(); });
@@ -680,14 +683,17 @@ TEST(HighProgramTest, FilterProjectResumesAtPullBoundariesAndStopsOnce) {
       ASSERT_EQ(exec.NextBatch(&out, kDefaultVectorSize), kDefaultVectorSize);
     const auto before = exec.Metrics().lamb_fused_jit_batches;
 
-    // An entirely rejected batch must not look like EOF.
+    // An entirely rejected batch must not look like EOF. Small (<64-row)
+    // dense pulls execute in Tier C0 rather than SIMD LLVM, so they must not
+    // inflate lamb_fused_jit_batches beyond the warmed full-batch count.
+    if (jit) EXPECT_GT(before, 0U);
     ASSERT_EQ(exec.NextBatch(&out, 2), 2U);
     EXPECT_EQ(out.RowAt(0)[0], Value(4));
     EXPECT_EQ(out.RowAt(1)[0], Value(6));
     ASSERT_EQ(exec.NextBatch(&out, 1), 1U);
     EXPECT_EQ(out.RowAt(0)[0], Value(8));
     ASSERT_SUCCESS(exec.GetStatus());
-    EXPECT_EQ(exec.Metrics().lamb_fused_jit_batches, before + (jit ? 3 : 0));
+    EXPECT_EQ(exec.Metrics().lamb_fused_jit_batches, before);
 
     // Overflow must discard the passing prefix when the pair falls back.
     if (!overflow) {
@@ -705,13 +711,13 @@ TEST(HighProgramTest, FilterProjectResumesAtPullBoundariesAndStopsOnce) {
     EXPECT_EQ(exec.NextBatch(&out, 1), 0U);
     EXPECT_TRUE(out.Empty());
     EXPECT_EQ(exec.GetStatus().GetCode(), status.GetCode());
-    EXPECT_EQ(exec.Metrics().lamb_fused_jit_batches,
-              before + (jit ? (overflow ? 3 : 4) : 0));
+    EXPECT_EQ(exec.Metrics().lamb_fused_jit_batches, before);
     ASSERT_SUCCESS(tx.PreCommit());
   }
 }
 
 TEST(HighProgramTest, SharedDecimalIntermediatesStayInsideOneLane) {
+  const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
   const ScopedEnvVar eager_jit("TINYLAMB_JIT_THRESHOLD_ROWS", "1");
   if (!StageEvalEnabled()) GTEST_SKIP();
   using enum BinaryOperation;
@@ -941,6 +947,7 @@ TEST(HighProgramTest, DecimalDagRebasesTextAndDecimalBodiesIndependently) {
 }
 
 TEST(HighProgramTest, SharedNumericRootsReplayInProjectionOrder) {
+  const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
   const ScopedEnvVar eager_jit("TINYLAMB_JIT_THRESHOLD_ROWS", "1");
   if (!StageEvalEnabled()) GTEST_SKIP();
   using enum BinaryOperation;
@@ -1012,6 +1019,7 @@ TEST(HighProgramTest, SharedNumericRootsReplayInProjectionOrder) {
 }
 
 TEST(HighProgramTest, SharedPredicatesKeepNullsAndEagerBooleanDomains) {
+  const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
   const ScopedEnvVar eager_jit("TINYLAMB_JIT_THRESHOLD_ROWS", "1");
   if (!StageEvalEnabled()) GTEST_SKIP();
   using enum BinaryOperation;
@@ -1113,6 +1121,7 @@ TEST(HighProgramTest, SharedPredicatesKeepNullsAndEagerBooleanDomains) {
 }
 
 TEST(HighProgramTest, SharedNumericCastsPreserveRecoveryAndUnaryIdentity) {
+  const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
   const ScopedEnvVar eager_jit("TINYLAMB_JIT_THRESHOLD_ROWS", "1");
   if (!StageEvalEnabled()) GTEST_SKIP();
   const Schema schema("t", {Column("d", ValueType::kDouble)});
@@ -1138,6 +1147,7 @@ TEST(HighProgramTest, SharedNumericCastsPreserveRecoveryAndUnaryIdentity) {
   DataChunk input(schema), bad(schema);
   input.Append(Row({Value(-2.5)}));
   input.Append(Row({Value()}));
+  input.SetSelection(std::array<uint32_t, 2>{0, 1});
   bad.Append(Row({Value(1e100)}));
   PipelineContext ctx(nullptr, QueryMemoryGrant{});
   bool exhausted = false;
@@ -1167,6 +1177,7 @@ TEST(HighProgramTest, SharedNumericCastsPreserveRecoveryAndUnaryIdentity) {
 }
 
 TEST(HighProgramTest, SharedBuiltinCallsKeepFunctionArityAndOperandOrder) {
+  const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
   const ScopedEnvVar eager_jit("TINYLAMB_JIT_THRESHOLD_ROWS", "1");
   if (!StageEvalEnabled()) GTEST_SKIP();
   const Schema schema(
@@ -1291,6 +1302,7 @@ TEST(HighProgramTest, SharedScalarDefinitionsKeepQuerySlotsIndependent) {
 
 TEST(HighProgramTest, FilterProductFeedsSharedProjectionRootsOnPassingRows) {
   if (!StageEvalEnabled()) GTEST_SKIP();
+  const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
   ScopedEnvVar threshold("TINYLAMB_JIT_THRESHOLD_ROWS", "64");
   using enum BinaryOperation;
   const Schema schema(
@@ -1376,6 +1388,7 @@ TEST(HighProgramTest, FilterProductFeedsSharedProjectionRootsOnPassingRows) {
 
 TEST(HighProgramTest, PassingRowsReuseOnlyDemandedShortCircuitOperands) {
   if (!StageEvalEnabled()) GTEST_SKIP();
+  const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
   ScopedEnvVar threshold("TINYLAMB_JIT_THRESHOLD_ROWS", "64");
   using enum BinaryOperation;
   const Schema schema(
@@ -1459,6 +1472,7 @@ TEST(HighProgramTest, PassingRowsReuseOnlyDemandedShortCircuitOperands) {
   other.Append(Row({Value(0), Value(3)}));
   other.Append(Row({Value(2), Value(5)}));
   other.Append(Row({Value(2), Value()}));
+  other.SetSelection(std::array<uint32_t, 3>{0, 1, 2});
   run(disjunction, other,
       {Row({Value(0), Value(9)}), Row({Value(4), Value(25)}),
        Row({Value(4), Value()})});
@@ -1513,6 +1527,7 @@ TEST(HighProgramTest, PassingRowReplayReportsLaterFilterFailureFirst) {
 
 TEST(HighProgramTest, FusedProjectionCommitsMixedOutputsTogether) {
   if (JitDefaultThresholdRows() > 1000000) GTEST_SKIP();
+  const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
   const Schema schema(
       "t", {Column("k", ValueType::kInt64), Column("n", ValueType::kInt64),
             Column("d", ValueType::kDouble), Column("s", ValueType::kVarChar)});
@@ -1704,6 +1719,7 @@ TEST(HighProgramTest, NestedLogicalStagesShortCircuitInSelectionOrder) {
   };
   const auto quotient = BinaryExpressionExp(ConstantValueExp(Value(12)),
                                             kDivide, ColumnValueExp("t.d"));
+  const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
   for (const auto outer : {kAnd, kOr}) {
     SCOPED_TRACE(outer == kAnd ? "AND/OR" : "OR/AND");
     const auto inner = outer == kAnd ? kOr : kAnd;
@@ -3605,6 +3621,7 @@ TEST(HighProgramTest, InSetRebindsDenseAndSparseKeysWithCopiedFrames) {
 TEST(HighProgramTest,
      ComputedSlicesSurvivePassingRowsAndDistinctThirdOperands) {
   if (!StageEvalEnabled()) GTEST_SKIP();
+  const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
   ScopedEnvVar threshold("TINYLAMB_JIT_THRESHOLD_ROWS", "64");
   const Schema schema(
       "t", {Column("s", ValueType::kVarChar), Column("p", ValueType::kVarChar),
@@ -3685,6 +3702,7 @@ TEST(HighProgramTest,
 
 TEST(HighProgramTest, PassingDecimalSumFeedsRetainedAndNullableRoots) {
   if (!StageEvalEnabled()) GTEST_SKIP();
+  const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
   ScopedEnvVar threshold("TINYLAMB_JIT_THRESHOLD_ROWS", "64");
   using enum BinaryOperation;
   const Schema schema("t", {Column("n", ValueType::kNumeric)});
@@ -3766,6 +3784,7 @@ TEST(HighProgramTest, PassingDecimalSumFeedsRetainedAndNullableRoots) {
 
 TEST(HighProgramTest, BorrowedSliceInputsFeedSharedPassingRows) {
   if (!StageEvalEnabled()) GTEST_SKIP();
+  const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
   ScopedEnvVar threshold("TINYLAMB_JIT_THRESHOLD_ROWS", "64");
   const Schema schema(
       "t", {Column("s", ValueType::kVarChar), Column("b", ValueType::kBytes)});
@@ -6951,6 +6970,7 @@ TEST(HighProgramTest, BuiltinStageCatchesCheckedArithmeticWithoutReplay) {
 
 TEST(HighProgramTest, UnaryFilterSkipsInvalidBoolOnlyOnDecisiveLanes) {
   if (!StageEvalEnabled() || JitDefaultThresholdRows() > 1000000) GTEST_SKIP();
+  const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
   const Schema schema("t", {Column("v", ValueType::kInt64)});
   const auto v = ColumnValueExp("t.v");
   const auto skip = BinaryExpressionExp(v, BinaryOperation::kEquals,
@@ -7080,6 +7100,7 @@ TEST(HighProgramTest, NumericBranchesEvaluateOnlySelectedArms) {
 
 TEST(HighProgramTest, SelectionEvaluatesBothScalarOperandsInLogicalOrder) {
   if (!StageEvalEnabled() || JitDefaultThresholdRows() > 1000000) GTEST_SKIP();
+  const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
   const Schema schema(
       "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
   auto make = [](int c) {
@@ -7203,6 +7224,7 @@ TEST(HighProgramTest,
 
 TEST(HighProgramTest, SelectedFilterTracksLogicalRowsAndKeepsPhysicalIds) {
   if (!StageEvalEnabled()) GTEST_SKIP();
+  const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
   const Schema schema("t", {Column("k", ValueType::kInt64)});
   const auto predicate =
       BinaryExpressionExp(ColumnValueExp("t.k"), BinaryOperation::kLessThan,
@@ -7315,6 +7337,7 @@ TEST(HighProgramTest, FilterObservationRequiresActualEofAfterWorkersFinish) {
 }
 
 TEST(HighProgramTest, ProjectionBindsPhysicalSlotsWithoutAnAttachedStage) {
+  const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
   const ScopedEnvVar eager_jit("TINYLAMB_JIT_THRESHOLD_ROWS", "1");
   const Schema schema("t", {Column("k", ValueType::kInt64)});
   const auto expr = BinaryExpressionExp(
@@ -7339,6 +7362,7 @@ TEST(HighProgramTest, ProjectionBindsPhysicalSlotsWithoutAnAttachedStage) {
 }
 
 TEST(HighProgramTest, ProjectionRebindsSelectionAndBuffersAfterGuardFailure) {
+  const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
   const ScopedEnvVar eager_jit("TINYLAMB_JIT_THRESHOLD_ROWS", "1");
   const Schema schema("t", {Column("k", ValueType::kInt64)});
   const auto expr = BinaryExpressionExp(
@@ -7392,6 +7416,7 @@ TEST(HighProgramTest, ProjectionRebindsSelectionAndBuffersAfterGuardFailure) {
   in = DataChunk(schema);
   in.Append(Row({Value()}));
   in.Append(Row({Value(-7)}));
+  in.SetSelection(std::array<uint32_t, 2>{0, 1});
   ASSERT_SUCCESS(TestProcessChunk(op, &ctx, in, &out, &exhausted));
   ASSERT_EQ(out.Size(), 2U);
   EXPECT_TRUE(out.RowAt(0)[0].IsNull());
@@ -7400,6 +7425,7 @@ TEST(HighProgramTest, ProjectionRebindsSelectionAndBuffersAfterGuardFailure) {
 }
 
 TEST(HighProgramTest, DirectProjectionFromLambChecksOverflowBeforeCommit) {
+  const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
   const ScopedEnvVar eager_jit("TINYLAMB_JIT_THRESHOLD_ROWS", "1");
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
                         Database::Create("project_" + RandomString()));
@@ -7465,7 +7491,8 @@ TEST(HighProgramTest, DirectProjectionFromLambChecksOverflowBeforeCommit) {
   EXPECT_FALSE(exec.NextBatch(&batch));
   ASSERT_SUCCESS(exec.GetStatus());
   const bool jit = JitInt64Kernels::Available() && StageEvalEnabled();
-  EXPECT_EQ(exec.Metrics().lamb_project_jit_batches, jit ? 1U : 0U);
+  // Dense 2-row ValuesPlan executes in Tier C0 (<64-row SIMD cutoff).
+  EXPECT_EQ(exec.Metrics().lamb_project_jit_batches, 0U);
 
   ProjectOp op(columns, schema, stage);
   PipelineContext ctx(nullptr, QueryMemoryGrant{}, 1);
@@ -7473,6 +7500,7 @@ TEST(HighProgramTest, DirectProjectionFromLambChecksOverflowBeforeCommit) {
   DataChunk input(schema);
   input.Append(Row({Value(1)}));
   input.Append(Row({Value()}));
+  input.SetSelection(std::array<uint32_t, 2>{0, 1});
   ASSERT_SUCCESS(TestProcessChunk(op, &ctx, input, &batch, &exhausted));
   EXPECT_TRUE(batch.RowAt(1)[0].IsNull());
   EXPECT_TRUE(batch.RowAt(1)[1].IsNull());
@@ -7502,6 +7530,7 @@ TEST(HighProgramTest, DirectProjectionFromLambChecksOverflowBeforeCommit) {
     DataChunk overflow(schema);
     overflow.Append(Row({Value(1)}));
     overflow.Append(Row({Value(value)}));
+    overflow.SetSelection(std::array<uint32_t, 2>{0, 1});
     EXPECT_NE(TestProcessChunk(op, &ctx, overflow, &batch, &exhausted),
               Status::kSuccess);
     EXPECT_TRUE(batch.Empty());
@@ -7513,6 +7542,7 @@ TEST(HighProgramTest, DirectProjectionFromLambChecksOverflowBeforeCommit) {
 
 TEST(HighProgramTest,
      StandaloneProjectionSharesOneAttemptAndReplaysInColumnOrder) {
+  const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
   const ScopedEnvVar eager_jit("TINYLAMB_JIT_THRESHOLD_ROWS", "1");
   const Schema schema(
       "t", {Column("n", ValueType::kInt64), Column("d", ValueType::kInt64),
@@ -7640,6 +7670,7 @@ TEST(HighProgramTest, ScalarStageKeepsOperandOrderAndReplaysLiveErrors) {
 }
 
 TEST(HighProgramTest, CheckedMultiplyAddPreservesIntermediateOverflow) {
+  const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
   const ScopedEnvVar eager_jit("TINYLAMB_JIT_THRESHOLD_ROWS", "1");
   const Schema schema("t", {Column("k", ValueType::kInt64)});
   auto with_literal = [](Expression input, BinaryOperation op, int64_t n) {
@@ -7690,6 +7721,7 @@ TEST(HighProgramTest, CheckedMultiplyAddPreservesIntermediateOverflow) {
     DataChunk failing(schema);
     failing.Append(Row({Value(2)}));
     failing.Append(Row({Value(n)}));
+    failing.SetSelection(std::array<uint32_t, 2>{0, 1});
     const auto expected =
         columns.front().expression->TryEvaluate(failing.RowAt(1), schema);
     ASSERT_FALSE(expected.HasValue());
@@ -7702,6 +7734,7 @@ TEST(HighProgramTest, CheckedMultiplyAddPreservesIntermediateOverflow) {
 }
 
 TEST(HighProgramTest, DirectSelectionRunsFromLambThroughPipelineExecutor) {
+  const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
                         Database::Create("direct_" + RandomString()));
   const ScopeExit cleanup([&] { db->DeleteAll(); });
@@ -9246,6 +9279,7 @@ TEST(HighProgramTest, MaskedCallUsesBoundRegionOnlyForLiveRows) {
 }
 
 TEST(HighProgramTest, MaskedCallPreservesSelectionAndFirstError) {
+  const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
   const ScopedEnvVar eager_jit("TINYLAMB_JIT_THRESHOLD_ROWS", "1");
   struct Calls : EvaluationContext {
     std::vector<int64_t> seen;
@@ -15807,6 +15841,7 @@ TEST(HighProgramTest, ReduceWorkingSetBoundsSmallGroupsNotInputRows) {
 
 TEST(HighProgramTest, PackedDecimalInputTransitionsAcrossJitStages) {
   if (!StageEvalEnabled() || !JitInt64Kernels::Available()) GTEST_SKIP();
+  const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
   const ScopedEnvVar clear_disable("TINYLAMB_DISABLE_STAGE_JIT", nullptr);
   const ScopedEnvVar eager_jit("TINYLAMB_JIT_THRESHOLD_ROWS", "1");
 
@@ -15816,7 +15851,7 @@ TEST(HighProgramTest, PackedDecimalInputTransitionsAcrossJitStages) {
   decl_x.SetNumericParameters(10, 2);
   const Schema declared_schema("t", {decl_x});
 
-  auto make_chunk = [&](std::initializer_list<Value> vals) {
+  auto make_chunk = [&](const std::vector<Value>& vals) {
     DataChunk c(schema, vals.size());
     for (const Value& v : vals) c.Append(Row({v}));
     return c;
@@ -15830,17 +15865,24 @@ TEST(HighProgramTest, PackedDecimalInputTransitionsAcrossJitStages) {
   ASSIGN_OR_ASSERT_FAIL(Numeric128, hi_neg,
                         Numeric128::Parse("-3.000000000001", 38, 12));
 
-  // kDec64(s=2) -> kDec64(s=4) -> kDec128(s=4) -> kNone(boxed, mixed/s=12)
-  // -> kNone(uncommitted all-NULL, nullptr payload) -> kDec64(s=2, selected).
+  // kDec64(s=2, 64 rows for dense SIMD) -> kDec64(s=4, 64 rows) ->
+  // kDec128(s=4) -> kNone(boxed, mixed/s=12) -> kNone(all-NULL) ->
+  // kDec64(s=2, selected).
+  auto repeat16 = [](std::initializer_list<Value> pat) {
+    std::vector<Value> out;
+    out.reserve(pat.size() * 16);
+    for (int i = 0; i < 16; ++i) out.insert(out.end(), pat.begin(), pat.end());
+    return out;
+  };
   std::vector<DataChunk> chunks;
   chunks.push_back(
-      make_chunk({Value::Numeric(Decimal64ToNumeric(125, 2)), Value{},
-                  Value::Numeric(Decimal64ToNumeric(-250, 2)),
-                  Value::Numeric(Decimal64ToNumeric(1000, 2))}));
-  chunks.push_back(
-      make_chunk({Value::Numeric(Decimal64ToNumeric(12500, 4)),
-                  Value::Numeric(Decimal64ToNumeric(30005, 4)), Value{},
-                  Value::Numeric(Decimal64ToNumeric(-5000, 4))}));
+      make_chunk(repeat16({Value::Numeric(Decimal64ToNumeric(125, 2)), Value{},
+                           Value::Numeric(Decimal64ToNumeric(-250, 2)),
+                           Value::Numeric(Decimal64ToNumeric(1000, 2))})));
+  chunks.push_back(make_chunk(
+      repeat16({Value::Numeric(Decimal64ToNumeric(12500, 4)),
+                Value::Numeric(Decimal64ToNumeric(30005, 4)), Value{},
+                Value::Numeric(Decimal64ToNumeric(-5000, 4))})));
   chunks.push_back(
       make_chunk({Value::Numeric(wide_pos), Value{}, Value::Numeric(wide_neg),
                   Value::Numeric(Decimal64ToNumeric(50000, 4))}));

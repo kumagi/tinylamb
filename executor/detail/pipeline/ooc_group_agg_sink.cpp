@@ -14641,6 +14641,11 @@ StatusOr<bool> OocGroupAggSink::TryConsumeWeightedTile(
 
 Status OocGroupAggSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
                                     const TileView& raw_input) {
+  std::optional<jit_detail::ScopedThreadJitCompileSink> compile_scope;
+  if (ctx != nullptr &&
+      !jit_detail::ScopedThreadJitCompileSink::HasActiveSink()) {
+    compile_scope.emplace(&ctx->jit_compile_ns, &ctx->jit_compiles);
+  }
   if (!workers_.empty()) {
     if (raw_input.Empty()) {
       return Status::kSuccess;

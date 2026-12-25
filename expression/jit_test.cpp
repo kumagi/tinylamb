@@ -23724,4 +23724,106 @@ TEST(JitTest, GroupedAggSoaSingleFunctionModuleZeroHelpers) {
   EXPECT_NE(lls[0].find("@tinylamb_group_agg_soa("), std::string::npos);
 }
 
+TEST(JitTest, P03DenseScalarLikeNativeAndRanLlvmTruthfulness) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  const ScopedEnvVar sync("TINYLAMB_JIT_SYNC", "1");
+  (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
+
+  // Build `tag LIKE 'tag_1%' AND qty > 5` with general `_` wildcard (kGeneral
+  // LIKE shape) + projection `qty + 1` on a SIMD-eligible stage.
+  using enum LambScalar::Kind;
+  using enum BinaryOperation;
+  using DK = LambScalar::DerivedKind;
+  const LambScalar flt(
+      {LambScalar::Inst::MakeDerived(DK::kLikeDesc, 0, 0, ValueType::kVarChar),
+       {kInput, 0, 0, kAdd, ValueType::kVarChar},
+       {kFrameSlot, 0, 0, kAdd, ValueType::kVarChar},
+       {kBinary, 1, 2, kLike, ValueType::kInt64},
+       {kInput, 1, 0, kAdd, ValueType::kInt64},
+       {kFrameSlot, 1, 0, kAdd, ValueType::kInt64},
+       {kBinary, 4, 5, kGreaterThan, ValueType::kInt64},
+       {kBinary, 3, 6, kAnd, ValueType::kInt64}});
+  ASSERT_TRUE(flt.Valid());
+
+  const LambScalar proj({{kInput, 0, 0, kAdd, ValueType::kInt64},
+                         {kImm, 0, 0, kAdd, ValueType::kInt64},
+                         {kBinary, 0, 1, kAdd, ValueType::kInt64}},
+                        {}, {}, {}, {1});
+
+  const LambScalar* progs[] = {&proj};
+  StageProgram sp = StageProgram::Build(&flt, progs);
+  PlanStageRegions(sp);
+
+  IrDumpCapture dump;
+  auto kernel = JitInt64Kernels::CompileStage(proj, &flt, {}, &sp);
+  ASSERT_TRUE(kernel);
+
+  // Frame: [0]=pat_off(4), [1]=5, [2..3]=kLikeDesc, [4]=len(6), [5]=bytes
+  const std::string pat = "tag_1%";
+  std::vector<int64_t> flt_lits(6, 0);
+  flt_lits[0] = 4;
+  flt_lits[1] = 5;
+  flt_lits[4] = static_cast<int64_t>(pat.size());
+  std::memcpy(&flt_lits[5], pat.data(), pat.size());
+  ASSERT_TRUE(PopulateLambDerivedFrame(flt, flt_lits));
+
+  constexpr size_t kN = 128;
+  std::vector<std::string> tag_strs(kN);
+  std::vector<StringSlice> tag_slices(kN);
+  std::vector<int64_t> qtys(kN);
+  for (size_t i = 0; i < kN; ++i) {
+    tag_strs[i] = (i % 4 == 0) ? "tagX199" : "other99";
+    tag_slices[i] = StringSlice::MakeInline(tag_strs[i]);
+    qtys[i] = static_cast<int64_t>(i % 10);
+  }
+  const LambScalar::Input flt_ins[2] = {
+      {tag_slices.data(), nullptr},
+      {qtys.data(), nullptr},
+  };
+  const LambScalar::Input proj_ins[1] = {{qtys.data(), nullptr}};
+  std::vector<int64_t> out_vals(kN, 0);
+  std::vector<uint64_t> out_nulls((kN + 63) / 64, 0);
+  std::vector<uint32_t> logical(kN, 0);
+  LambStageArena arena;
+
+  std::atomic<uint64_t> compile_ns{0};
+  std::atomic<uint64_t> compiles{0};
+  bool ran_llvm = false;
+  uint64_t out_n = 0;
+  {
+    jit_detail::ScopedThreadJitCompileSink sink(&compile_ns, &compiles);
+    out_n = kernel->RunStage(proj_ins, nullptr, nullptr, kN, out_vals.data(),
+                             out_nulls.data(), flt_ins, flt_lits.data(),
+                             logical.data(), &arena, &ran_llvm);
+  }
+
+  ASSERT_NE(out_n, UINT64_MAX);
+  EXPECT_TRUE(ran_llvm);
+  EXPECT_GE(compiles.load(), 1U);
+  EXPECT_GT(compile_ns.load(), 0U);
+  EXPECT_FALSE(
+      dump.ReadMatching("tinylamb_scalar_stage_dense_scalar", ".ll").empty());
+  size_t expected = 0;
+  for (size_t i = 0; i < kN; ++i) {
+    if ((i % 4 == 0) && (i % 10 > 5)) {
+      ASSERT_LT(expected, out_n);
+      EXPECT_EQ(logical[expected], static_cast<uint32_t>(i));
+      EXPECT_EQ(out_vals[expected], qtys[i] + 1);
+      ++expected;
+    }
+  }
+  EXPECT_EQ(out_n, expected);
+
+  // Verify honest ran_llvm == false when a dense SIMD stage falls back to C0
+  // on a < 64-row batch.
+  auto simd_proj = JitInt64Kernels::CompileStage(proj, nullptr, {}, nullptr);
+  ASSERT_TRUE(simd_proj);
+  bool small_ran_llvm = true;
+  EXPECT_EQ(simd_proj->RunStage(proj_ins, nullptr, nullptr, 4, out_vals.data(),
+                                out_nulls.data(), nullptr, nullptr, nullptr,
+                                nullptr, &small_ran_llvm),
+            4U);
+  EXPECT_FALSE(small_ran_llvm);
+}
+
 }  // namespace tinylamb

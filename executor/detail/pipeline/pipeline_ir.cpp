@@ -3043,6 +3043,8 @@ Status PipelineRunner::ExecuteBlockingStages(
     if (!single && !frame.pending) enqueue(frame.open);
   }
   ScopedStatementAsyncTierSubmits submits_scope(&ctx_->async_tier_submits);
+  jit_detail::ScopedThreadJitCompileSink jit_compile_scope(
+      &ctx_->jit_compile_ns, &ctx_->jit_compiles);
   std::optional<OocQueryScope> single_scope;
   if (single) EnterStage(single_scope, first);
   // Single-stage finalize may itself use the worker pool. Keep it outside
@@ -3056,6 +3058,8 @@ Status PipelineRunner::ExecuteBlockingStages(
     Transaction::ScopedThreadStatementDeadline deadline_guard(deadline);
     ScopedStatementAsyncTierSubmits worker_submits_guard(
         &ctx_->async_tier_submits);
+    jit_detail::ScopedThreadJitCompileSink worker_jit_compile_guard(
+        &ctx_->jit_compile_ns, &ctx_->jit_compiles);
     OocQueryScope scope(&ctx_->ooc_metrics, &ctx_->grant);
     for (;;) {
       StageWork* job;
@@ -5011,6 +5015,8 @@ Status PipelineRunner::Initialize() {
   if (!frame_ && ctx_->permitted_dop == graph_.requested_dop)
     ctx_->auto_dop_minimum = graph_.auto_dop_minimum;
   ScopedStatementAsyncTierSubmits submits_scope(&ctx_->async_tier_submits);
+  jit_detail::ScopedThreadJitCompileSink jit_compile_scope(
+      &ctx_->jit_compile_ns, &ctx_->jit_compiles);
   OocQueryScope ooc_scope(&ctx_->ooc_metrics, &ctx_->grant);
 
   if (stages_.empty()) {
@@ -6646,6 +6652,8 @@ size_t PipelineRunner::PullTile(TileView* destination, size_t max_rows,
 
         ScopedStatementAsyncTierSubmits submits_scope(
             &ctx_->async_tier_submits);
+        jit_detail::ScopedThreadJitCompileSink jit_compile_scope(
+            &ctx_->jit_compile_ns, &ctx_->jit_compiles);
         OocQueryScope ooc_scope(&ctx_->ooc_metrics, &ctx_->grant);
         std::optional<OocQueryScope> root_scope;
         EnterStage(root_scope, stages_.size() - 1);
@@ -6700,6 +6708,9 @@ size_t PipelineRunner::PullTile(TileView* destination, size_t max_rows,
                       deadline_ns);
                   ScopedStatementAsyncTierSubmits worker_submits_guard(
                       &ctx_->async_tier_submits);
+                  jit_detail::ScopedThreadJitCompileSink
+                      worker_jit_compile_guard(&ctx_->jit_compile_ns,
+                                               &ctx_->jit_compiles);
                   OocQueryScope worker_ooc_scope(&ctx_->ooc_metrics,
                                                  &ctx_->grant);
                   TileArena worker_arena = MakePipelineWireArena();

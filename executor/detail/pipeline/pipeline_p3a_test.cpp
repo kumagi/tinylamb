@@ -1264,6 +1264,7 @@ TEST(PipelineP3aTest, TupleResidualLeavesSliceGatherAfterProbe) {
 
 TEST(PipelineP3aTest, TupleScalarResidualPreservesStrictOnAndGrantReplay) {
   if (!StageEvalEnabled()) GTEST_SKIP();
+  const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
   using enum BinaryOperation;
   const Schema left("l", {Column("lk", ValueType::kVarChar),
                           Column("payload", ValueType::kInt64),
@@ -1276,16 +1277,19 @@ TEST(PipelineP3aTest, TupleScalarResidualPreservesStrictOnAndGrantReplay) {
   probe.Append(Row({Value("a"), Value(7), Value(2)}));
   probe.Append(Row({Value("a"), Value(8), Value()}));
   probe.Append(Row({Value("a"), Value(9), Value(3)}));
-  probe.SetSelection(std::array<uint32_t, 4>{2, 1, 0, 2});
+  probe.Append(Row({Value("a"), Value(0), Value(99)}));
+  std::vector<uint32_t> probe_sel{2, 1, 0, 2};
+  probe_sel.resize(32, 3);
+  probe.SetSelection(probe_sel);
   auto rv = ColumnValueExp("rv");
   auto safe = BinaryExpressionExp(rv, kGreaterThan, ConstantValueExp(Value(0)));
   auto matches = BinaryExpressionExp(FunctionCallExp("sqrt", {rv}), kEquals,
                                      ColumnValueExp("lv"));
-  // The first four candidates run cold at threshold eight. Later batches
+  // The first 64 candidates run cold at threshold 128. Later batches
   // promote the same predicate, even when a previous pair failed to match.
   // Run coldest threshold first so R4b cache-hit promotion from an earlier
-  // iteration does not mask the cold warmup checks at 1000 and 8.
-  for (const char* limit : {"1000", "8", "1"}) {
+  // iteration does not mask the cold warmup checks at 1000 and 128.
+  for (const char* limit : {"1000", "128", "1"}) {
     ScopedEnvVar threshold("TINYLAMB_JIT_THRESHOLD_ROWS", limit);
     SCOPED_TRACE(limit);
     for (bool exhaust : {false, true}) {
@@ -1320,7 +1324,7 @@ TEST(PipelineP3aTest, TupleScalarResidualPreservesStrictOnAndGrantReplay) {
         const auto before = ctx.grant.UsedBytes();
 
         DataChunk out;
-        auto next = TestNextChunk(source, &ctx, &out, 4);
+        auto next = TestNextChunk(source, &ctx, &out, 64);
 
         EXPECT_EQ(ctx.grant.UsedBytes(), before);
         const bool native = guarded && !exhaust && JitInt64Kernels::Available();
@@ -1334,7 +1338,7 @@ TEST(PipelineP3aTest, TupleScalarResidualPreservesStrictOnAndGrantReplay) {
           while (next.HasValue() && next.Value()) {
             for (size_t i = 0; i < out.Size(); ++i)
               payload.push_back(out.RowAt(i)[0].AsInt64());
-            next = TestNextChunk(source, &ctx, &out, 4);
+            next = TestNextChunk(source, &ctx, &out, 64);
           }
           ASSERT_SUCCESS(next.GetStatus());
           EXPECT_EQ(ctx.lamb_select_jit_batches.load() > 0,
@@ -3046,7 +3050,8 @@ TEST(PipelineP3aTest, WorkerScanAcceptsScalarResidualWithoutBytecode) {
 TEST(PipelineP3aTest,
      WorkerScanPromotesNumericFiltersAndReplaysConjunctErrors) {
   if (!StageEvalEnabled()) GTEST_SKIP();
-  ScopedEnvVar threshold("TINYLAMB_JIT_THRESHOLD_ROWS", "4");
+  const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
+  ScopedEnvVar threshold("TINYLAMB_JIT_THRESHOLD_ROWS", "128");
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
                         Database::Create("scan_filter_" + RandomString()));
   const ScopeExit cleanup([&] { db->DeleteAll(); });
@@ -3058,6 +3063,11 @@ TEST(PipelineP3aTest,
   for (auto d : {Value(2), Value(0), Value(), Value(4), Value(-2), Value(1)}) {
     ASSERT_EQ(table.Insert(writer.txn_, Row({Value(key++), d})).GetStatus(),
               Status::kSuccess);
+  }
+  for (int64_t pad = 0; pad < 186; ++pad) {
+    ASSERT_EQ(
+        table.Insert(writer.txn_, Row({Value(key++), Value(-1)})).GetStatus(),
+        Status::kSuccess);
   }
   ASSERT_EQ(writer.PreCommit(), Status::kSuccess);
   auto reader = db->BeginReadOnlyContext();
@@ -3090,10 +3100,10 @@ TEST(PipelineP3aTest,
   install({BinaryExpressionExp(BinaryExpressionExp(k, kAdd, number(1)),
                                kGreaterThan, number(0))});
   for (size_t i = 0; i < 3; ++i) {
-    ASSIGN_OR_ASSERT_FAIL(bool, got, TestNextChunk(scan, &ctx, &batch, 2));
+    ASSIGN_OR_ASSERT_FAIL(bool, got, TestNextChunk(scan, &ctx, &batch, 64));
 
     ASSERT_TRUE(got);
-    ASSERT_EQ(batch.Size(), 2U);
+    ASSERT_EQ(batch.Size(), 64U);
     EXPECT_EQ(ctx.lamb_select_jit_batches.load(), jit ? i : 0U);
   }
 
@@ -3138,7 +3148,7 @@ TEST(PipelineP3aTest,
         bool, got, TestNextChunk(scan, &ctx, &batch, kDefaultVectorSize));
 
     ASSERT_TRUE(got);
-    ASSERT_EQ(batch.Size(), 3U);
+    ASSERT_EQ(batch.Size(), 96U);
     for (size_t i = 0; i < batch.Size(); ++i)
       EXPECT_EQ(batch.RowAt(i)[0], Value(static_cast<int64_t>(i * 2)));
     EXPECT_EQ(select_batches(), before + jit);
@@ -3200,6 +3210,7 @@ TEST(PipelineP3aTest,
   ASSERT_TRUE(stage && stage->predicate);
   ASSERT_TRUE(stage->predicate->program.NeedsArena());
 
+  const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
   for (const char* threshold : {"1000", "1"}) {
     SCOPED_TRACE(threshold);
     ScopedEnvVar limit("TINYLAMB_JIT_THRESHOLD_ROWS", threshold);
@@ -5307,10 +5318,12 @@ TEST(PipelineP3aTest, R4bCacheHitSkipsWarmupAndRespectsSizeMaxDisable) {
   if (!StageEvalEnabled() || !JitInt64Kernels::Available()) GTEST_SKIP();
   using enum BinaryOperation;
   const std::string kDisable = std::to_string(SIZE_MAX);
+  const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
   const Schema schema("t", {Column("x", ValueType::kInt64)});
   const auto x = ColumnValueExp("t.x");
-  DataChunk input(schema, 5);
+  DataChunk input(schema, 64);
   for (int64_t i = 0; i < 5; ++i) input.Append(Row({Value(i)}));
+  for (int64_t i = 0; i < 59; ++i) input.Append(Row({Value(int64_t{0})}));
 
   // 1. LookupSelection (FilterOp and SelectStageRows).
   {
@@ -7803,6 +7816,7 @@ TEST(PipelineP3aTest, R13R14R15EmptySingletonDedupAndMarkMask) {
 TEST(PipelineP3aTest, LowerBatchFusesFilterProjectAcrossPassThroughAndSpans) {
   if (!StageEvalEnabled()) GTEST_SKIP();
   using enum BinaryOperation;
+  const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
   ScopedEnvVar threshold_env("TINYLAMB_JIT_THRESHOLD_ROWS", "1");
   ScopedEnvVar stage_env("TINYLAMB_DISABLE_STAGE_JIT", "0");
   const bool jit = JitInt64Kernels::Available();
@@ -7843,16 +7857,18 @@ TEST(PipelineP3aTest, LowerBatchFusesFilterProjectAcrossPassThroughAndSpans) {
   constexpr LambOrigin kOrigin0{11, 1};
   constexpr LambOrigin kOrigin2{11, 2};
 
-  DataChunk input(sx, 6);
+  DataChunk input(sx, 67);
   for (const Value& v :
        {Value(int64_t{0}), Value(int64_t{1}), Value(), Value(int64_t{3}),
         Value(int64_t{4}), Value(int64_t{5})}) {
     input.Append(Row({v}));
   }
-  DataChunk no_match(sx, 3);
+  for (int i = 0; i < 61; ++i) input.Append(Row({Value(int64_t{2})}));
+  DataChunk no_match(sx, 64);
   for (const Value& v : {Value(int64_t{-2}), Value(int64_t{-1}), Value()}) {
     no_match.Append(Row({v}));
   }
+  for (int i = 0; i < 61; ++i) no_match.Append(Row({Value(int64_t{-1})}));
 
   auto run_chain =
       [&](PipelineContext& ctx,
@@ -7963,6 +7979,9 @@ TEST(PipelineP3aTest, LowerBatchFusesFilterProjectAcrossPassThroughAndSpans) {
     ASSIGN_OR_ASSERT_FAIL(Table, table, db->CreateTable(writer, schema));
     for (const Value& v : {Value(0), Value(), Value(4), Value(9)}) {
       ASSERT_SUCCESS(table.Insert(writer.txn_, Row({v})).GetStatus());
+    }
+    for (int i = 0; i < 60; ++i) {
+      ASSERT_SUCCESS(table.Insert(writer.txn_, Row({Value(0)})).GetStatus());
     }
     ASSERT_SUCCESS(writer.PreCommit());
     auto reader = db->BeginReadOnlyContext();
