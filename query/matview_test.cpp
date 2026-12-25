@@ -1302,11 +1302,11 @@ TEST_F(MaterializedViewTest, SpjViewBackJoinsExtraTables) {
   }
   Run(ins + ";");
   ins = "INSERT INTO mvb_extra VALUES ";
-  for (int i = 0; i < 40; ++i) {
+  for (int i = 0; i < 280; ++i) {
     if (i > 0) ins += ", ";
     // Several extra rows per fact row, some unmatched, some NULL keys.
     ins += "(" + std::to_string(i) + ", " +
-           (i % 10 == 9 ? std::string("NULL") : std::to_string((i * 7) % 60)) +
+           (i % 10 == 9 ? std::string("NULL") : std::to_string((i * 7) % 199)) +
            ", " + std::to_string(i) + ")";
   }
   Run(ins + ";");
@@ -1363,6 +1363,8 @@ TEST_F(MaterializedViewTest, SpjViewBackJoinsExtraTables) {
   Run("CREATE MATERIALIZED VIEW mvb_nokey AS SELECT f.d_id, f.amt, "
       "d.id AS did, d.region FROM mvb_fact f JOIN mvb_dim d ON f.d_id = d.id "
       "WHERE d.region >= 2;");
+  Run("ANALYZE TABLE mvb_spj;");
+  Run("ANALYZE TABLE mvb_nokey;");
   ASSERT_EQ(context_->PreCommit(), Status::kSuccess);
   context_ = std::make_unique<TransactionContext>(database_->BeginContext());
 
