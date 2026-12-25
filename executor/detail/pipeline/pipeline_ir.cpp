@@ -4551,7 +4551,8 @@ class JoinPartitionChainSource final : public PipelineSource {
 }  // namespace
 
 std::optional<PartitionChainParticipant>
-PipelineSink::DescribePartitionChainParticipant() const {
+PipelineSink::DescribePartitionChainParticipant(
+    const OocHashJoinContext* /*absorbed_join_ctx*/) const {
   return std::nullopt;
 }
 
@@ -5716,7 +5717,7 @@ Status PipelineRunner::AutoWirePartitionChains(
     }
 
     std::optional<PartitionChainParticipant> part =
-        stages_[p].sink->DescribePartitionChainParticipant();
+        stages_[p].sink->DescribePartitionChainParticipant(&jc);
     if (!part.has_value() || part->in_keys.empty() || !part->factory) continue;
 
     std::vector<PartitionKeyColumn> mapped_keys;

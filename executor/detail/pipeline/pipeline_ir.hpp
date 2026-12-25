@@ -711,6 +711,9 @@ class PipelineOperator {
 };
 
 // Pipeline-breaking sink: Init -> Consume* -> Combine -> Finalize -> source.
+struct OocHashJoinContext;
+struct PartitionChainParticipant;
+
 class PipelineSink {
  public:
   PipelineSink() = default;
@@ -772,8 +775,9 @@ class PipelineSink {
   }
   virtual void ApplyPartitionCountHint(size_t /*parts*/) noexcept {}
   virtual void SetBypassOptionalFilter(bool /*bypass*/) noexcept {}
-  [[nodiscard]] virtual std::optional<struct PartitionChainParticipant>
-  DescribePartitionChainParticipant() const;
+  [[nodiscard]] virtual std::optional<PartitionChainParticipant>
+  DescribePartitionChainParticipant(
+      const OocHashJoinContext* absorbed_join_ctx = nullptr) const;
   [[nodiscard]] virtual std::string Describe() const = 0;
   virtual void DumpExplain(std::ostream& out, int indent) const {
     out << std::string(static_cast<size_t>(std::max(0, indent)), ' ')

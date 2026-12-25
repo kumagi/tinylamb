@@ -2240,7 +2240,8 @@ OocDistinctSink::OocDistinctSink(Schema input_schema, SlotVec key_cols,
       preserve_input_order_(preserve_input_order) {}
 
 std::optional<PartitionChainParticipant>
-OocDistinctSink::DescribePartitionChainParticipant() const {
+OocDistinctSink::DescribePartitionChainParticipant(
+    const OocHashJoinContext* /*absorbed_join_ctx*/) const {
   if (preserve_input_order_ || !distinct_on_exprs_.empty() ||
       input_schema_.ColumnCount() == 0) {
     return std::nullopt;

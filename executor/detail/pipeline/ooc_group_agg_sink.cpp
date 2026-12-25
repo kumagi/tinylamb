@@ -8952,9 +8952,13 @@ OocGroupAggSink::OocGroupAggSink(Schema input_schema,
 }
 
 std::optional<PartitionChainParticipant>
-OocGroupAggSink::DescribePartitionChainParticipant() const {
+OocGroupAggSink::DescribePartitionChainParticipant(
+    const OocHashJoinContext* absorbed_join_ctx) const {
   if (group_keys_.empty() || output_limit_.has_value() ||
-      topk_hint_.has_value() || input_schema_.ColumnCount() == 0 ||
+      topk_hint_.has_value() || surrogate_join_ctx_ != nullptr ||
+      (group_join_ctx_ != nullptr &&
+       group_join_ctx_.get() != absorbed_join_ctx) ||
+      input_schema_.ColumnCount() == 0 ||
       group_keys_.size() + aggregates_.size() != output_schema_.ColumnCount()) {
     return std::nullopt;
   }

@@ -24141,6 +24141,42 @@ TEST(PipelineP3bTest, A4L12JoinPartitionChainAndConsecutiveBlockingChainE2E) {
       << manual_explain;
   EXPECT_NE(manual_explain.find("PartitionWiseChain("), std::string::npos)
       << manual_explain;
+
+  // Fail-closed guard: OocGroupAggSink with SurrogateDim or GroupJoin bindings
+  // must decline DescribePartitionChainParticipant().
+  auto make_plain_agg = [&]() {
+    return std::make_unique<OocGroupAggSink>(
+        in_s, std::vector<Expression>{ColumnValueExp("k")},
+        std::vector<Expression>{
+            AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("v"))},
+        agg_s, "GroupAgg");
+  };
+  OocHashJoinSpec jspec;
+  jspec.left_cols = {0};
+  jspec.right_cols = {0};
+  jspec.left_schema = in_s;
+  jspec.right_schema = in_s;
+  auto jc = std::make_shared<OocHashJoinContext>(jspec);
+  auto other_jc = std::make_shared<OocHashJoinContext>(jspec);
+  auto probe = std::make_shared<OocAdaptiveHashProbeSource>(
+      jc, std::make_shared<RowVectorSource>(input_rows),
+      std::vector<std::shared_ptr<PipelineOperator>>{});
+
+  auto plain_agg = make_plain_agg();
+  auto surr_agg = make_plain_agg();
+  surr_agg->SetSurrogateDimSource(jc, probe);
+  auto gj_agg = make_plain_agg();
+  gj_agg->SetGroupJoinSource(jc, probe, {0}, /*is_inner=*/true,
+                             /*allow_null_pad=*/false);
+
+  EXPECT_TRUE(plain_agg->DescribePartitionChainParticipant().has_value());
+  EXPECT_FALSE(surr_agg->DescribePartitionChainParticipant().has_value());
+  EXPECT_FALSE(
+      surr_agg->DescribePartitionChainParticipant(jc.get()).has_value());
+  EXPECT_FALSE(gj_agg->DescribePartitionChainParticipant().has_value());
+  EXPECT_FALSE(
+      gj_agg->DescribePartitionChainParticipant(other_jc.get()).has_value());
+  EXPECT_TRUE(gj_agg->DescribePartitionChainParticipant(jc.get()).has_value());
 }
 
 }  // namespace
