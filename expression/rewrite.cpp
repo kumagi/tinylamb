@@ -6240,8 +6240,10 @@ std::optional<SargSet> TryParseSingleTargetSarg(const E& expr, const E& target,
 // without a case-insensitive collation; DOUBLE is not a SargDomain), `x < y`,
 // `x <= y` and `x = y` are edges of a strict / non-strict order (`!=` is not).
 // The transitive closure (a) folds the conjunction to FALSE on a strict cycle
-// or when a derived constant bound empties a column's SargSet, (b) replaces a
-// direct `a <= b AND b <= a` pair with `a = b`, and (c) appends constant
+// or when a derived constant bound empties a column's SargSet, (b) replaces
+// every weak cycle (a strongly connected component of the <=/= graph with at
+// least one non-`=` edge, e.g. `a <= b AND b <= c AND c <= a`) by the
+// spanning equality chain `a = b AND a = c`, and (c) appends constant
 // bounds implied through the chain (`x < y AND y <= 10` -> `x < 10`) only when
 // they strictly shrink the column's existing SargSet, so a second pass is a
 // no-op and growth is bounded by 2 * kMaxOrderTerms^2 conjuncts per pass. Every
@@ -6366,21 +6368,61 @@ E SargInequalityClosure(const VE& conjs,
   }
   VE out(conjs.begin(), conjs.end());
   std::vector<bool> dropped(conjs.size(), false);
-  std::vector<bool> used(edges.size(), false);
+  std::vector<VE> inject(conjs.size());
   bool changed = false;
-  for (size_t x = 0; x < edges.size(); ++x) {
-    const Edge& ex = edges[x];
-    for (size_t y = x + 1; y < edges.size() && !used[x]; ++y) {
-      const Edge& ey = edges[y];
-      if (used[y] || ex.strict || ey.strict || ex.eq || ey.eq ||
-          ex.from != ey.to || ex.to != ey.from) {
-        continue;
+  // Weak cycles: after the closure, distinct terms with rel set both ways lie
+  // in one strongly connected component of the <=/= graph (strict cycles were
+  // folded to FALSE above), so on every TRUE row they are all non-NULL and
+  // equal. A component carrying at least one non-`=` edge has every conjunct
+  // inside it replaced by the spanning chain `rep = t_k`; members are ordered
+  // by first appearance as an edge endpoint, so a second pass (only `=` edges
+  // remain) is a no-op.
+  std::vector<size_t> order;
+  std::vector<bool> seen(n, false);
+  for (const Edge& e : edges) {
+    for (const size_t t : {e.from, e.to}) {
+      if (!seen[t]) {
+        seen[t] = true;
+        order.push_back(t);
       }
-      out[ex.conj] = Bin(terms[ex.from].expr, BO::kEquals, terms[ex.to].expr);
-      dropped[ey.conj] = true;
-      used[x] = used[y] = true;
-      changed = true;
     }
+  }
+  std::vector<bool> assigned(n, false);
+  for (size_t oi = 0; oi < order.size(); ++oi) {
+    const size_t t = order[oi];
+    if (assigned[t]) {
+      continue;
+    }
+    std::vector<size_t> members = {t};
+    std::vector<bool> in_comp(n, false);
+    in_comp[t] = true;
+    for (size_t oj = oi + 1; oj < order.size(); ++oj) {
+      const size_t u = order[oj];
+      if (rel[(t * n) + u] != 0 && rel[(u * n) + t] != 0) {
+        members.push_back(u);
+        in_comp[u] = true;
+      }
+    }
+    for (const size_t mbr : members) {
+      assigned[mbr] = true;
+    }
+    if (members.size() < 2 || !AnyOf(edges, [&](const Edge& e) {
+          return !e.eq && in_comp[e.from] && in_comp[e.to];
+        })) {
+      continue;
+    }
+    size_t anchor = conjs.size();
+    for (const Edge& e : edges) {
+      if (in_comp[e.from] && in_comp[e.to]) {
+        dropped[e.conj] = true;
+        anchor = std::min(anchor, e.conj);
+      }
+    }
+    for (size_t k = 1; k < members.size(); ++k) {
+      inject[anchor].push_back(Bin(terms[members.front()].expr, BO::kEquals,
+                                   terms[members[k]].expr));
+    }
+    changed = true;
   }
   // Appends `t op v` when it strictly shrinks t's SargSet; false if emptied.
   const auto tighten = [&](size_t t, BO op, const Value& v) {
@@ -6427,6 +6469,11 @@ E SargInequalityClosure(const VE& conjs,
   VE kept;
   kept.reserve(out.size());
   for (size_t i = 0; i < out.size(); ++i) {
+    if (i < inject.size()) {
+      for (E& eq : inject[i]) {
+        kept.push_back(std::move(eq));
+      }
+    }
     if (i >= dropped.size() || !dropped[i]) {
       kept.push_back(std::move(out[i]));
     }

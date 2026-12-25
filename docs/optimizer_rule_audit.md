@@ -345,7 +345,7 @@ stack trace を有効にしておらず、発生箇所・原因を特定でき�
 24. `coalesce_and_nullif_simplification`
 25. `contradiction_from_null_eq`
 26. `flatten_associative_call`
-27. `sarg_simplify` (`predicate_only`) *(同一 `SargDomain` の列間 `<`/`<=`/`=` 推移閉包: 定数境界導出・`a <= b AND b <= a` → `a = b`・矛盾 → FALSE)*
+27. `sarg_simplify` (`predicate_only`) *(同一 `SargDomain` の列間 `<`/`<=`/`=` 推移閉包: 定数境界導出・弱サイクル (`<=`/`=` グラフの非 `=` 辺を含む SCC、例 `a <= b AND b <= c AND c <= a`) → 全域等号鎖 `a = b AND a = c`・矛盾 → FALSE)*
 28. `not_in_null_semantics`
 29. `array_flatten_optimization`
 30. `simplify_cast`

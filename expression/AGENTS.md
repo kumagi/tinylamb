@@ -197,8 +197,10 @@ after clearing null-supplying columns via `Column::Projected`.
   `ExpressionRuleSet::Default`: folding, boolean identity, De Morgan,
   comparison canonicalization, `sarg_simplify` (which also closes
   column-vs-column `<`/`<=`/`=` chains inside an all-non-throwing predicate
-  conjunction: derived constant bounds, `a <= b AND b <= a` -> `a = b`, strict
-  cycles / emptied ranges -> FALSE), and SARGability rewrites),
+  conjunction: derived constant bounds, every weak cycle (an SCC of the
+  `<=`/`=` graph with a non-`=` edge, e.g. `a <= b AND b <= c AND c <= a`) ->
+  the spanning chain `a = b AND a = c`, strict cycles / emptied ranges ->
+  FALSE), and SARGability rewrites),
   `sarg_set.{hpp,cpp}` (`SargDomain`/`SargInterval`/`SargSet` sorted disjoint
   interval algebra over exact non-coercing scalar domains, including INTERVAL
   as a dense domain under the evaluator's field-wise (months, days, nanos)
