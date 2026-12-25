@@ -2724,10 +2724,25 @@ double FindCompositeUniqueBaseRows(const BP& side, const ColPairs& eqs,
 struct LpShape {
   bool unexpanded{false};
   bool layout_fresh{false};
+  std::optional<uint64_t> delta_rows{};
   const Table* base_table{nullptr};
   const TS* base_stats{nullptr};
   std::vector<Expr> filter_conjs;
 };
+
+double RoundUpAdd(double a, double b) noexcept {
+  const long double sum =
+      static_cast<long double>(a) + static_cast<long double>(b);
+  if (!std::isfinite(sum) ||
+      sum > static_cast<long double>(std::numeric_limits<double>::max())) {
+    return std::numeric_limits<double>::infinity();
+  }
+  double out = static_cast<double>(sum);
+  if (static_cast<long double>(out) < sum) {
+    out = std::nextafter(out, std::numeric_limits<double>::infinity());
+  }
+  return out;
+}
 
 void CollectFilterConjuncts(const Expr& pred, std::vector<Expr>* out) {
   if (!pred || IsConstTrue(pred)) {
@@ -2808,11 +2823,13 @@ LpShape AnalyzeLpSubtree(const BP& side, const RC* ctx, const Memo* memo) {
       }
       const uint64_t gen =
           (bst != nullptr && tbl != nullptr) ? bst->LayoutGeneration() : 0;
-      const bool fresh =
-          tbl != nullptr && bst != nullptr && bst->IsMeasured() && gen != 0 &&
-          gen == tbl->LayoutGeneration() && !tbl->RowsRewrittenInPlace();
+      const std::optional<uint64_t> delta =
+          (tbl != nullptr && bst != nullptr && bst->IsMeasured() && gen != 0)
+              ? tbl->UnanalyzedMutationUpperBound(gen)
+              : std::nullopt;
       return {.unexpanded = true,
-              .layout_fresh = fresh,
+              .layout_fresh = delta.has_value(),
+              .delta_rows = delta,
               .base_table = tbl,
               .base_stats = bst,
               .filter_conjs = std::move(filters)};
@@ -2998,9 +3015,10 @@ double SoundL4Upper(const ColumnStats& base_col, double base_l1,
 
 // Tightens non-null-key sound L_p norms (l1, l2, l4, linf) using Stats v9
 // TLSTEXT9 ConditionalLpNorms entries whose `exact_flags != 0` and whose
-// conditioning predicate is implied by `filter_conjs` (equality or IS NULL).
-// Caller MUST guarantee `bst` matches a fresh, un-rewritten, unsampled layout
-// of `tbl` and the join key is non-null-safe (`=`).
+// conditioning predicate is implied by `filter_conjs` (equality or IS NULL),
+// relaxed via Minkowski delta for bounded unanalyzed mutations.
+// Caller MUST guarantee `bst` is unsampled and measured and the join key is
+// non-null-safe (`=`).
 void TightenNormsFromConditionalLp(const Table& tbl, const TS& bst,
                                    uint16_t key_slot,
                                    const std::vector<Expr>& filter_conjs,
@@ -3009,11 +3027,15 @@ void TightenNormsFromConditionalLp(const Table& tbl, const TS& bst,
                                    bool* linf_exact) {
   if (filter_conjs.empty() || bst.ExtendedStats() == nullptr ||
       bst.ExtendedStats()->empty() || bst.IsSampled() ||
-      bst.LayoutGeneration() == 0 ||
-      bst.LayoutGeneration() != tbl.LayoutGeneration() ||
-      tbl.RowsRewrittenInPlace()) {
+      bst.LayoutGeneration() == 0) {
     return;
   }
+  const std::optional<uint64_t> delta_opt =
+      tbl.UnanalyzedMutationUpperBound(bst.LayoutGeneration());
+  if (!delta_opt.has_value()) {
+    return;
+  }
+  const double delta_rows = static_cast<double>(*delta_opt);
   const Schema& phys = tbl.GetSchema();
   auto min_pos = [](double* dst, double v) {
     if (!std::isfinite(v) || v < 0.0) {
@@ -3027,7 +3049,21 @@ void TightenNormsFromConditionalLp(const Table& tbl, const TS& bst,
     if (b.exact_flags == 0 || !std::isfinite(b.l1) || b.l1 < 0.0) {
       return;
     }
-    if (b.l1 == 0.0) {
+    const stats::JoinKeyNorms raw{
+        .l1 = b.l1,
+        .l2 = b.l2,
+        .linf = b.linf,
+        .exact_upper = (b.exact_flags & 0x01U) != 0,
+        .l4 = b.l4,
+        .linf_exact_upper = (b.exact_flags & 0x03U) != 0,
+    };
+    const stats::JoinKeyNorms relaxed =
+        stats::RelaxJoinKeyNormsForDelta(raw, delta_rows);
+    if ((!relaxed.exact_upper && !relaxed.linf_exact_upper) ||
+        !std::isfinite(relaxed.l1) || relaxed.l1 < 0.0) {
+      return;
+    }
+    if (relaxed.l1 == 0.0) {
       *l1 = 0.0;
       *l2 = 0.0;
       *l4 = 0.0;
@@ -3036,20 +3072,20 @@ void TightenNormsFromConditionalLp(const Table& tbl, const TS& bst,
       *linf_exact = true;
       return;
     }
-    if (b.l1 < *l1) {
-      *l1 = b.l1;
+    if (relaxed.l1 < *l1) {
+      *l1 = relaxed.l1;
       if (*l2 > *l1) *l2 = *l1;
       if (*l4 > *l1) *l4 = *l1;
       if (*linf > *l1) *linf = *l1;
     }
-    if ((b.exact_flags & 0x01U) != 0) {
-      min_pos(l2, b.l2);
-      min_pos(l4, b.l4);
-      min_pos(linf, b.linf);
+    if (relaxed.exact_upper) {
+      min_pos(l2, relaxed.l2);
+      min_pos(l4, relaxed.l4);
+      min_pos(linf, relaxed.linf);
       *norms_exact = true;
       *linf_exact = true;
-    } else if ((b.exact_flags & 0x02U) != 0) {
-      min_pos(linf, b.linf);
+    } else if (relaxed.linf_exact_upper) {
+      min_pos(linf, relaxed.linf);
       *linf_exact = true;
     }
   };
@@ -3155,11 +3191,15 @@ bool LookupCompositeLpNorms(const Table& tbl, const TS& bst,
                             const std::vector<uint16_t>& sorted_slots,
                             stats::JoinKeyNorms* out) {
   if (sorted_slots.size() < 2 || bst.IsSampled() ||
-      bst.LayoutGeneration() == 0 ||
-      bst.LayoutGeneration() != tbl.LayoutGeneration() ||
-      tbl.RowsRewrittenInPlace()) {
+      bst.LayoutGeneration() == 0) {
     return false;
   }
+  const std::optional<uint64_t> delta_opt =
+      tbl.UnanalyzedMutationUpperBound(bst.LayoutGeneration());
+  if (!delta_opt.has_value()) {
+    return false;
+  }
+  const double delta_rows = static_cast<double>(*delta_opt);
   const Schema& phys = tbl.GetSchema();
   bool found = false;
   stats::JoinKeyNorms best;
@@ -3228,7 +3268,12 @@ bool LookupCompositeLpNorms(const Table& tbl, const TS& bst,
     }
   }
   if (found) {
-    *out = best;
+    const stats::JoinKeyNorms relaxed =
+        stats::RelaxJoinKeyNormsForDelta(best, delta_rows);
+    if (!relaxed.exact_upper && !relaxed.linf_exact_upper) {
+      return false;
+    }
+    *out = relaxed;
   }
   return found;
 }
@@ -5189,29 +5234,56 @@ double JoinCardinality(const BP& left, const BP& right, const ColPairs& eqs,
       if (ns && (!l_exact || !r_exact)) {
         continue;
       }
-      double l1l = l_exact ? ToD(lb->NonNullCount()) : 0.0;
-      double l1r = r_exact ? ToD(rb->NonNullCount()) : 0.0;
+      const double l_delta = static_cast<double>(ls.delta_rows.value_or(0));
+      const double r_delta = static_cast<double>(rs.delta_rows.value_or(0));
+      const double base_l1l = l_exact ? ToD(lb->NonNullCount()) : 0.0;
+      const double base_l1r = r_exact ? ToD(rb->NonNullCount()) : 0.0;
+      double l1l = l_exact ? RoundUpAdd(base_l1l, l_delta) : 0.0;
+      double l1r = r_exact ? RoundUpAdd(base_l1r, r_delta) : 0.0;
       if (!ns && ((l_exact && l1l == 0.0) || (r_exact && l1r == 0.0))) {
         lp = 0.0;
         continue;
       }
-      if (!l_exact || !r_exact || lb->Type() != rb->Type() ||
+      if (!l_exact || !r_exact || !std::isfinite(l1l) || !std::isfinite(l1r) ||
+          lb->Type() != rb->Type() ||
           CollationOf(lb->CollationId()) != CollationOf(rb->CollationId()) ||
           !MergeJoinCollationCompatible(left.plan->GetSchema(), eqs[k].first,
                                         right.plan->GetSchema(),
                                         eqs[k].second)) {
         continue;
       }
-      double lil = SoundLinfUpper(*lb, l1l, ls, l_uniq);
-      double lir = SoundLinfUpper(*rb, l1r, rs, r_uniq);
-      double l2l = SoundL2Upper(*lb, l1l, ls, l_uniq);
-      double l2r = SoundL2Upper(*rb, l1r, rs, r_uniq);
-      double l4l = SoundL4Upper(*lb, l1l, ls, l_uniq);
-      double l4r = SoundL4Upper(*rb, l1r, rs, r_uniq);
-      bool l_ne = lb->NormsExactUpper() || l_uniq;
-      bool r_ne = rb->NormsExactUpper() || r_uniq;
-      bool l_le = l_ne || lb->LinfExactUpper();
-      bool r_le = r_ne || rb->LinfExactUpper();
+      const stats::JoinKeyNorms base_l{
+          .l1 = base_l1l,
+          .l2 = SoundL2Upper(*lb, base_l1l, ls, l_uniq),
+          .linf = SoundLinfUpper(*lb, base_l1l, ls, l_uniq),
+          .exact_upper = lb->NormsExactUpper() || l_uniq,
+          .l4 = SoundL4Upper(*lb, base_l1l, ls, l_uniq),
+          .linf_exact_upper =
+              lb->NormsExactUpper() || l_uniq || lb->LinfExactUpper(),
+      };
+      const stats::JoinKeyNorms base_r{
+          .l1 = base_l1r,
+          .l2 = SoundL2Upper(*rb, base_l1r, rs, r_uniq),
+          .linf = SoundLinfUpper(*rb, base_l1r, rs, r_uniq),
+          .exact_upper = rb->NormsExactUpper() || r_uniq,
+          .l4 = SoundL4Upper(*rb, base_l1r, rs, r_uniq),
+          .linf_exact_upper =
+              rb->NormsExactUpper() || r_uniq || rb->LinfExactUpper(),
+      };
+      const stats::JoinKeyNorms rel_l =
+          stats::RelaxJoinKeyNormsForDelta(base_l, l_delta);
+      const stats::JoinKeyNorms rel_r =
+          stats::RelaxJoinKeyNormsForDelta(base_r, r_delta);
+      double lil = rel_l.linf;
+      double lir = rel_r.linf;
+      double l2l = rel_l.l2;
+      double l2r = rel_r.l2;
+      double l4l = rel_l.l4;
+      double l4r = rel_r.l4;
+      bool l_ne = rel_l.exact_upper;
+      bool r_ne = rel_r.exact_upper;
+      bool l_le = rel_l.linf_exact_upper;
+      bool r_le = rel_r.linf_exact_upper;
       if (!ns && lslot.has_value() && ls.base_table != nullptr &&
           ls.base_stats != nullptr) {
         TightenNormsFromConditionalLp(*ls.base_table, *ls.base_stats, *lslot,
@@ -5233,8 +5305,9 @@ double JoinCardinality(const BP& left, const BP& right, const ColPairs& eqs,
       };
       if (const auto bound = stats::ComputeExactLpUpperBound(norms);
           bound.has_value()) {
-        const double np =
-            ns ? (ToD(lb->NullCount()) * ToD(rb->NullCount())) : 0.0;
+        const double np = ns ? (RoundUpAdd(ToD(lb->NullCount()), l_delta) *
+                                RoundUpAdd(ToD(rb->NullCount()), r_delta))
+                             : 0.0;
         lp = std::min(lp, *bound + np);
       }
     }
@@ -12913,6 +12986,7 @@ std::optional<LpBoundSnapshot> BuildLpBoundSnapshot(
   rel_to_idx.reserve(rels.size() * 2);
   std::vector<const Table*> tbls(rels.size(), nullptr);
   std::vector<const TS*> sts(rels.size(), nullptr);
+  std::vector<std::optional<uint64_t>> deltas(rels.size());
   std::vector<std::vector<Expr>> rel_filters(rels.size());
   for (const std::string& rel : rels) {
     if (!memo.ContainsRelation({rel})) {
@@ -12942,14 +13016,22 @@ std::optional<LpBoundSnapshot> BuildLpBoundSnapshot(
       const Table& tbl = *tit->second;
       const TS& bst = *sit->second;
       const uint64_t gen = bst.LayoutGeneration();
-      if (bst.IsMeasured() && !bst.IsSampled() && gen != 0 &&
-          gen == tbl.LayoutGeneration() && !tbl.RowsRewrittenInPlace()) {
-        rs.valid = true;
-        rs.base_rows = ToD(bst.Rows());
-        tbls[idx] = &tbl;
-        sts[idx] = &bst;
-        if (sgrp.filter) {
-          CollectFilterConjuncts(sgrp.filter, &rel_filters[idx]);
+      if (bst.IsMeasured() && !bst.IsSampled() && gen != 0) {
+        const std::optional<uint64_t> delta_opt =
+            tbl.UnanalyzedMutationUpperBound(gen);
+        if (delta_opt.has_value()) {
+          const double base_rows =
+              RoundUpAdd(ToD(bst.Rows()), static_cast<double>(*delta_opt));
+          if (std::isfinite(base_rows)) {
+            rs.valid = true;
+            rs.base_rows = base_rows;
+            tbls[idx] = &tbl;
+            sts[idx] = &bst;
+            deltas[idx] = delta_opt;
+            if (sgrp.filter) {
+              CollectFilterConjuncts(sgrp.filter, &rel_filters[idx]);
+            }
+          }
         }
       }
     }
@@ -13043,8 +13125,11 @@ std::optional<LpBoundSnapshot> BuildLpBoundSnapshot(
     }
     rg::sort(used_slots);
     used_slots.erase(rg::unique(used_slots).begin(), used_slots.end());
+    const std::optional<uint64_t> delta_opt = deltas[i];
+    const double delta_rows = static_cast<double>(delta_opt.value_or(0));
     const LpShape sh{.unexpanded = true,
-                     .layout_fresh = true,
+                     .layout_fresh = delta_opt.has_value(),
+                     .delta_rows = delta_opt,
                      .base_table = &tbl,
                      .base_stats = &bst,
                      .filter_conjs = {}};
@@ -13065,12 +13150,45 @@ std::optional<LpBoundSnapshot> BuildLpBoundSnapshot(
           }
         }
       }
-      double l1 = ToD(cs.NonNullCount());
-      double l2 = SoundL2Upper(cs, l1, sh, uniq);
-      double l4 = SoundL4Upper(cs, l1, sh, uniq);
-      double linf = SoundLinfUpper(cs, l1, sh, uniq);
-      bool ne = cs.NormsExactUpper() || uniq;
-      bool le = ne || cs.LinfExactUpper();
+      double l1 = RoundUpAdd(ToD(cs.NonNullCount()), delta_rows);
+      double l2 = 0.0;
+      double l4 = 0.0;
+      double linf = 0.0;
+      bool ne = false;
+      bool le = false;
+      const stats::JoinKeyNorms ext =
+          bst.ExtractSoundJoinKeyNorms(slot, tbl, delta_opt);
+      if (ext.exact_upper || ext.linf_exact_upper) {
+        l1 = std::min(l1, ext.l1);
+        linf = ext.linf;
+        le = ext.linf_exact_upper;
+        if (ext.exact_upper) {
+          l2 = ext.l2;
+          l4 = ext.l4;
+          ne = true;
+        }
+      }
+      if (uniq) {
+        const double base_l1 = ToD(cs.NonNullCount());
+        const stats::JoinKeyNorms uniq_base{
+            .l1 = base_l1,
+            .l2 = SoundL2Upper(cs, base_l1, sh, /*proven_unique=*/true),
+            .linf = SoundLinfUpper(cs, base_l1, sh, /*proven_unique=*/true),
+            .exact_upper = true,
+            .l4 = SoundL4Upper(cs, base_l1, sh, /*proven_unique=*/true),
+            .linf_exact_upper = true,
+        };
+        const stats::JoinKeyNorms ur =
+            stats::RelaxJoinKeyNormsForDelta(uniq_base, delta_rows);
+        if (ur.exact_upper) {
+          l1 = std::min(l1, ur.l1);
+          l2 = (ne && l2 > 0.0) ? std::min(l2, ur.l2) : ur.l2;
+          l4 = (ne && l4 > 0.0) ? std::min(l4, ur.l4) : ur.l4;
+          linf = (le && linf > 0.0) ? std::min(linf, ur.linf) : ur.linf;
+          ne = true;
+          le = true;
+        }
+      }
       TightenNormsFromConditionalLp(tbl, bst, slot, rel_filters[i], &l1, &l2,
                                     &l4, &linf, &ne, &le);
       snap.rels[i].cols.push_back(

@@ -970,10 +970,12 @@ class TableStatistics {
   }
   void SetAnalyzedAtMs(int64_t ms) { analyzed_at_ms_ = ms; }
   void SetModificationCount(uint64_t mods) { modification_count_ = mods; }
-  // Verified upper bound on cumulative unanalyzed row mutations (inserts +
-  // in-place rewrites + historical MVCC pre-images) relative to
-  // `layout_generation_`, populated from `TableIncarnation` when bounded.
-  // Empty (std::nullopt) fails closed for Minkowski LpBound relaxation.
+  // GetStatistics-time snapshot of the verified upper bound on cumulative
+  // unanalyzed row mutations (inserts + in-place rewrites + historical MVCC
+  // pre-images) relative to `layout_generation_`. Empty (std::nullopt) fails
+  // closed for Minkowski LpBound relaxation. Callers holding a `Table` should
+  // query `Table::UnanalyzedMutationUpperBound(stats.LayoutGeneration())`
+  // directly so uncommitted/in-flight writes are always reflected.
   [[nodiscard]] std::optional<uint64_t> UnanalyzedDeltaUpper() const noexcept {
     return layout_generation_ != 0 ? unanalyzed_delta_upper_ : std::nullopt;
   }

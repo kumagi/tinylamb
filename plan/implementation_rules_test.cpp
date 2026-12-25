@@ -4275,6 +4275,113 @@ TEST_F(ImplementationRulesTest,
   db->DeleteAll();
 }
 
+TEST_F(ImplementationRulesTest,
+       BuildLpBoundSnapshotRelaxesWithMinkowskiDeltaAndFailsClosed) {
+  const std::string path = "lp_snap_delta_" + RandomString(12);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(path));
+  const Schema sc_a("a", {Column("k", ValueType::kInt64)});
+  const Schema sc_b("b", {Column("k", ValueType::kInt64)});
+  RowPosition pos_update;
+  RowPosition pos_delete;
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, ta, db->CreateTable(ctx, sc_a));
+    ASSIGN_OR_ASSERT_FAIL(Table, tb, db->CreateTable(ctx, sc_b));
+    for (int64_t i = 0; i < 100; ++i) {
+      // Skewed key k = 0 appears 20 times on both sides; keys 1..80 once each.
+      const int64_t k = (i < 20) ? 0 : (i - 19);
+      ASSIGN_OR_ASSERT_FAIL(RowPosition, pa,
+                            ta.Insert(ctx.txn_, Row({Value(k)})));
+      ASSERT_SUCCESS(tb.Insert(ctx.txn_, Row({Value(k)})).GetStatus());
+      if (i == 20) pos_update = pa;
+      if (i == 21) pos_delete = pa;
+    }
+    ASSERT_SUCCESS(db->RefreshStatistics(ctx, "a"));
+    ASSERT_SUCCESS(db->RefreshStatistics(ctx, "b"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  const auto eval_snap = [&](TransactionContext& ctx,
+                             std::shared_ptr<TableStatistics> override_sa =
+                                 nullptr) {
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, ta, ctx.GetTable("a"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tb, ctx.GetTable("b"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, sa,
+                          ctx.GetStats("a"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, sb,
+                          ctx.GetStats("b"));
+    const Expression eq = BinaryExpressionExp(
+        ColumnValueExp("a.k"), BinaryOperation::kEquals, ColumnValueExp("b.k"));
+    cascades::Memo memo;
+    EXPECT_SUCCESS(memo.TryBuild({"a", "b"}, {{eq, {"a", "b"}}}).GetStatus());
+    cascades::RuleContext rctx;
+    rctx.tables = {{"a", ta}, {"b", tb}};
+    rctx.statistics = {{"a", override_sa ? override_sa : sa}, {"b", sb}};
+    const auto snap = BuildLpBoundSnapshot(memo, {"a", "b"}, {eq}, rctx);
+    EXPECT_TRUE(snap.has_value());
+    std::pair<std::optional<double>, std::optional<double>> out;
+    if (snap.has_value() && !snap->rels.empty() && snap->rels[0].valid) {
+      out.first = snap->rels[0].base_rows;
+    }
+    if (snap.has_value()) {
+      out.second = EvalLpBoundSnapshotSubset(*snap, memo.RelBits({"a", "b"}));
+    }
+    return out;
+  };
+
+  // Fresh snapshot: actual = 20*20 + 80*1 = 480; cross = 10,000.
+  double fresh_ub = 0.0;
+  {
+    TransactionContext ro = db->BeginReadOnlyContext();
+    const auto [base_a, ub] = eval_snap(ro);
+    ASSERT_TRUE(base_a.has_value());
+    ASSERT_TRUE(ub.has_value());
+    EXPECT_DOUBLE_EQ(*base_a, 100.0);
+    EXPECT_GE(*ub, 480.0);
+    EXPECT_LT(*ub, 10000.0);
+    fresh_ub = *ub;
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+
+  // Apply UPDATE (to heavy key k = 0), DELETE, and 3 INSERTs (all on k = 0)
+  // without re-ANALYZE. Actual join size becomes (20 + 1 + 3)*20 + 78*1 = 558.
+  {
+    TransactionContext dml = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, ta, dml.GetTable("a"));
+    ASSERT_SUCCESS(
+        ta->Update(dml.txn_, pos_update, Row({Value(int64_t{0})})).GetStatus());
+    ASSERT_SUCCESS(ta->Delete(dml.txn_, pos_delete));
+    for (int i = 0; i < 3; ++i) {
+      ASSERT_SUCCESS(
+          ta->Insert(dml.txn_, Row({Value(int64_t{0})})).GetStatus());
+    }
+    ASSERT_SUCCESS(dml.PreCommit());
+  }
+  {
+    TransactionContext ro = db->BeginReadOnlyContext();
+    const auto [base_a, ub] = eval_snap(ro);
+    ASSERT_TRUE(base_a.has_value());
+    ASSERT_TRUE(ub.has_value());
+    EXPECT_GT(*base_a, 100.0);
+    EXPECT_GE(*ub, 558.0);
+    EXPECT_GT(*ub, fresh_ub);
+    EXPECT_LT(*ub, 10000.0);
+
+    // Unanchored LayoutGeneration must fail closed (no valid rel / no bound).
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, sa,
+                          ro.GetStats("a"));
+    TableStatistics unanchored = *sa;
+    unanchored.Assign(sa->Rows(), {sa->Column(0)}, 999999ULL,
+                      /*is_measured=*/true);
+    const auto [bad_base, bad_ub] =
+        eval_snap(ro, std::make_shared<TableStatistics>(unanchored));
+    EXPECT_FALSE(bad_base.has_value());
+    EXPECT_FALSE(bad_ub.has_value());
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+  db->DeleteAll();
+}
+
 TEST_F(ImplementationRulesTest, FreeJoinLpCacheAndCyclicityMemo) {
   auto make_snap = [](bool cyclic) {
     LpBoundSnapshot snap;

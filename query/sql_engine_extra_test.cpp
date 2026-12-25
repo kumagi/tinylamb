@@ -11036,4 +11036,75 @@ TEST_F(SqlEngineExtraTest, WarmThreadOorExtrapolationReflectsCommittedInsert) {
   *context_ = database_->BeginContext();
 }
 
+TEST_F(SqlEngineExtraTest, LpBoundRemainsActiveAndSoundAfterUnanalyzedDml) {
+  database_->SetAutoAnalyzeEnabled(false);
+  const ScopeExit restore_aa([&] { database_->SetAutoAnalyzeEnabled(true); });
+  {
+    TransactionContext setup = database_->BeginContext();
+    (void)RunSql(engine_.get(), &setup,
+                 "CREATE TABLE lpe_a (id INT64 PRIMARY KEY, k INT64 NOT NULL)");
+    (void)RunSql(engine_.get(), &setup,
+                 "CREATE TABLE lpe_b (id INT64 PRIMARY KEY, k INT64 NOT NULL)");
+    (void)RunSql(engine_.get(), &setup,
+                 "INSERT INTO lpe_a SELECT n, IF(n < 20, 0, n) "
+                 "FROM UNNEST(GENERATE_ARRAY(0, 199)) AS n");
+    (void)RunSql(engine_.get(), &setup,
+                 "INSERT INTO lpe_b SELECT n, IF(n < 20, 0, n) "
+                 "FROM UNNEST(GENERATE_ARRAY(0, 199)) AS n");
+    (void)RunSql(engine_.get(), &setup, "ANALYZE lpe_a");
+    (void)RunSql(engine_.get(), &setup, "ANALYZE lpe_b");
+    ASSERT_SUCCESS(setup.PreCommit());
+  }
+
+  const auto explain_join_est = [&](TransactionContext* ctx) -> double {
+    const auto rows = RunSql(engine_.get(), ctx,
+                             "EXPLAIN SELECT lpe_a.id FROM lpe_a "
+                             "JOIN lpe_b ON lpe_a.k = lpe_b.k");
+    std::string text;
+    for (const Row& r : rows) {
+      text.append(r[0].AsStringView());
+      text.push_back('\n');
+    }
+    const size_t pos = text.find("est_rows=");
+    EXPECT_NE(pos, std::string::npos) << text;
+    return pos == std::string::npos ? -1.0 : std::stod(text.substr(pos + 9));
+  };
+
+  double fresh_est = 0.0;
+  {
+    TransactionContext ro = database_->BeginReadOnlyContext();
+    fresh_est = explain_join_est(&ro);
+    EXPECT_GT(fresh_est, 0.0);
+    EXPECT_LT(fresh_est, 40000.0);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+
+  // Perform in-place UPDATE, DELETE, and INSERT on heavy key k = 0 without
+  // re-ANALYZE.
+  {
+    TransactionContext dml = database_->BeginContext();
+    (void)RunSql(engine_.get(), &dml, "UPDATE lpe_a SET k = 0 WHERE id = 20");
+    (void)RunSql(engine_.get(), &dml, "DELETE FROM lpe_a WHERE id = 21");
+    (void)RunSql(engine_.get(), &dml,
+                 "INSERT INTO lpe_a VALUES (200, 0), (201, 0), (202, 0)");
+    ASSERT_SUCCESS(dml.PreCommit());
+  }
+
+  {
+    TransactionContext ro = database_->BeginReadOnlyContext();
+    const auto actual_rows = RunSql(engine_.get(), &ro,
+                                    "SELECT lpe_a.id FROM lpe_a "
+                                    "JOIN lpe_b ON lpe_a.k = lpe_b.k");
+    // Actual = (20 + 1 + 3)*20 + 178*1 = 658.
+    EXPECT_EQ(actual_rows.size(), 658U);
+    const double post_dml_est = explain_join_est(&ro);
+    EXPECT_GT(post_dml_est, 0.0);
+    EXPECT_LT(post_dml_est, 40000.0);
+    EXPECT_GE(post_dml_est, static_cast<double>(actual_rows.size()))
+        << "fresh_est=" << fresh_est << " post_dml_est=" << post_dml_est;
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+  *context_ = database_->BeginContext();
+}
+
 }  // namespace tinylamb
