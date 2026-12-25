@@ -3958,6 +3958,8 @@ struct CdcJoinBlock {
     plan_ir::RelBitSet left;
     plan_ir::RelBitSet right;
     double selectivity{0.1};
+    // Non-splittable conjuncts of the node; see join_order::CdcEdge::residual.
+    bool residual{false};
   };
   std::vector<GroupId> leaf_groups;
   std::vector<StrVec> leaf_rels;
@@ -4382,9 +4384,14 @@ std::optional<CdcJoinBlock> ExtractCdcJoinBlock(
     // Split conjunctive AND predicates on pure inner-join subtrees into
     // individual binary edges so `{A, B} <-> {C}` does not block reordering
     // (while keeping the full combined TES on `rec.node` so any ancestor outer
-    // join still receives complete conflict rules).
-    if (!cur_has_non_inner && !rec.node->unsafe_pred && pred &&
-        rec.node->required_pred_ids.empty()) {
+    // join still receives complete conflict rules). Conjuncts that cannot
+    // become a binary edge (impure / may throw, or not exactly one leaf on
+    // each side) stay together as one residual edge whose TES is this whole
+    // subtree: it is applied at the cut that first covers the subtree, i.e.
+    // only on tuples of the original subtree's join that also pass every
+    // safe conjunct, never on tuples the written join order would not have
+    // evaluated it on.
+    if (!cur_has_non_inner && pred && rec.node->required_pred_ids.empty()) {
       const auto conjs = SplitConjuncts(pred);
       if (conjs.size() >= 2) {
         struct PendingSplit {
@@ -4396,9 +4403,10 @@ std::optional<CdcJoinBlock> ExtractCdcJoinBlock(
         };
         std::vector<PendingSplit> pending;
         pending.reserve(conjs.size());
+        std::vector<Expr> residual;
         bool can_split = true;
         for (const Expr& c : conjs) {
-          if (!c || IsUnsafeCdcPredicate(m, c, scope)) {
+          if (!c) {
             can_split = false;
             break;
           }
@@ -4424,17 +4432,15 @@ std::optional<CdcJoinBlock> ExtractCdcJoinBlock(
             }
             c_ses.Set(*leaf);
           }
-          if (!can_split || c_ses.PopCount() != 2 ||
-              c_ses.Disjoint(left_leaf_bits) ||
-              c_ses.Disjoint(right_leaf_bits)) {
-            can_split = false;
+          if (!can_split) {
             break;
           }
           const plan_ir::RelBitSet c_left = c_ses.Intersect(left_leaf_bits);
           const plan_ir::RelBitSet c_right = c_ses.Intersect(right_leaf_bits);
-          if (c_left.PopCount() != 1 || c_right.PopCount() != 1) {
-            can_split = false;
-            break;
+          if (c_ses.PopCount() != 2 || c_left.PopCount() != 1 ||
+              c_right.PopCount() != 1 || IsUnsafeCdcPredicate(m, c, scope)) {
+            residual.push_back(c);
+            continue;
           }
           const size_t li = *c_left.MinBit();
           const size_t ri = *c_right.MinBit();
@@ -4450,9 +4456,10 @@ std::optional<CdcJoinBlock> ExtractCdcJoinBlock(
               .selectivity = EstimateEdgeSelectivity(m, c, cl_rows, cr_rows),
           });
         }
-        if (can_split && pending.size() >= 2) {
+        if (can_split && !pending.empty() &&
+            (pending.size() >= 2 || !residual.empty())) {
           std::vector<CdcJoinBlock::SplitInnerEdge> splits;
-          splits.reserve(pending.size());
+          splits.reserve(pending.size() + 1);
           for (PendingSplit& sp : pending) {
             const size_t sp_pid = blk.preds.size();
             blk.preds.push_back(std::move(sp.expr));
@@ -4464,6 +4471,22 @@ std::optional<CdcJoinBlock> ExtractCdcJoinBlock(
                 .left = std::move(sp.left),
                 .right = std::move(sp.right),
                 .selectivity = sp.selectivity,
+            });
+          }
+          if (!residual.empty()) {
+            Expr rest = CanonicalizeConjuncts(CombineConjuncts(residual));
+            const double sel = EstimateEdgeSelectivity(m, rest, lrows, rrows);
+            const size_t r_pid = blk.preds.size();
+            blk.preds.push_back(std::move(rest));
+            blk.pred_mark_meta.push_back(CdcJoinBlock::MarkMeta{});
+            blk.pred_scopes.push_back(scope);
+            splits.push_back(CdcJoinBlock::SplitInnerEdge{
+                .pred_id = r_pid,
+                .ses = left_leaf_bits.Union(right_leaf_bits),
+                .left = left_leaf_bits,
+                .right = right_leaf_bits,
+                .selectivity = sel,
+                .residual = true,
             });
           }
           blk.split_inner_edges.emplace(pid, std::move(splits));
@@ -4587,6 +4610,7 @@ void ExpandSplitInnerCdcEdges(const CdcJoinBlock& blk,
               .right = sp.right,
               .rules = {},
               .selectivity = sp.selectivity,
+              .residual = sp.residual,
           });
         }
         continue;
@@ -5229,6 +5253,14 @@ Expr ResolveCdcCutPredicate(const plan_ir::RelBitSet& lhs,
   for (const join_order::CdcEdge& ce : *cdc_edges) {
     if (ce.kind != kind || ce.pred_id >= cdc_preds->size() ||
         !(*cdc_preds)[ce.pred_id]) {
+      continue;
+    }
+    if (ce.residual) {
+      // Exactly the cut that first covers the residual's whole subtree.
+      if (ce.tes.IsSubsetOf(lhs.Union(rhs)) && !ce.tes.IsSubsetOf(lhs) &&
+          !ce.tes.IsSubsetOf(rhs)) {
+        matched.push_back((*cdc_preds)[ce.pred_id]);
+      }
       continue;
     }
     const bool fwd = ce.left.IsSubsetOf(lhs) && ce.right.IsSubsetOf(rhs);

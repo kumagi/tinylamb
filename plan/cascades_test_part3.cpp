@@ -2313,6 +2313,92 @@ TEST(CascadesTest, TopNPushThroughJoinRejectsFailedSnapshotInclusionProof) {
   EXPECT_FALSE(fixture.HasPushedTopN(fixture.memo));
 }
 
+TEST(CascadesTest,
+     MixedJoinEnumerationSplitsSafeConjunctsAroundUnsafeResidual) {
+  // (a JOIN b ON a.k = b.k) JOIN c ON b.k = c.k AND a.k = c.k
+  //                                 AND a.x + c.y > 3
+  // The INT64 addition may overflow, so it must never run on a x c pairs
+  // that b would have rejected. The two safe equalities still become binary
+  // edges, so {a, c} may join first; the residual keeps the whole {a, b, c}
+  // TES and lands only on the cut that completes the subtree.
+  const Schema a_schema(
+      "a", {Column("k", ValueType::kInt64), Column("x", ValueType::kInt64)});
+  const Schema b_schema("b", {Column("k", ValueType::kInt64)});
+  const Schema c_schema(
+      "c", {Column("k", ValueType::kInt64), Column("y", ValueType::kInt64)});
+  Memo memo;
+  memo.SetTableSchemas({{"a", a_schema}, {"b", b_schema}, {"c", c_schema}});
+  (void)memo.Build({"a", "b", "c"});
+  const auto scan = [&](const char* rel, const Schema& schema) {
+    const GroupId g = memo.EnsureGroup({rel});
+    memo.AddExpression(g, LogicalExpression{.operation = LogicalOperator::kScan,
+                                            .table = rel,
+                                            .output_schema = schema});
+    return g;
+  };
+  const GroupId ga = scan("a", a_schema);
+  const GroupId gb = scan("b", b_schema);
+  const GroupId gc = scan("c", c_schema);
+  const auto col_eq = [](const char* l, const char* r) {
+    return BinaryExpressionExp(ColumnValueExp(l), BinaryOperation::kEquals,
+                               ColumnValueExp(r));
+  };
+  const Expression residual = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp("a.x"), BinaryOperation::kAdd,
+                          ColumnValueExp("c.y")),
+      BinaryOperation::kGreaterThan, ConstantValueExp(Value(int64_t{3})));
+  const GroupId g_ab = memo.EnsureDerivedGroup({"a", "b"}, "ab_written");
+  memo.AddExpression(g_ab, memo.NewJoin(ga, gb, col_eq("a.k", "b.k")));
+  const GroupId g_top = memo.EnsureDerivedGroup({"a", "b", "c"}, "abc_written");
+  memo.AddExpression(
+      g_top, memo.NewJoin(g_ab, gc,
+                          CombineConjuncts({col_eq("b.k", "c.k"),
+                                            col_eq("a.k", "c.k"), residual})));
+  const std::string residual_text = residual->ToString();
+  const auto carries_residual = [&](const LogicalExpression& e) {
+    return e.predicate.has_value() &&
+           std::ranges::any_of(SplitConjuncts(*e.predicate),
+                               [&](const Expression& c) {
+                                 return c && c->ToString() == residual_text;
+                               });
+  };
+  const auto rel_set = [](const Group& g) {
+    return std::set<std::string>(g.relations.begin(), g.relations.end());
+  };
+  const std::set<std::string> ac{"a", "c"};
+  const std::set<std::string> b_only{"b"};
+
+  SearchEngine search(std::move(memo), RuleSet::Default());
+  search.ExploreForTest(g_top);
+
+  const Memo& out = search.GetMemo();
+  bool ac_first = false;
+  bool residual_on_every_ac_first_cut = true;
+  for (const LogicalExpression& e : out.Get(out.FindGroup(g_top)).expressions) {
+    if (e.operation != LogicalOperator::kJoin || e.children.size() != 2) {
+      continue;
+    }
+    const auto l = rel_set(out.Get(out.FindGroup(e.children[0])));
+    const auto r = rel_set(out.Get(out.FindGroup(e.children[1])));
+    if ((l == ac && r == b_only) || (l == b_only && r == ac)) {
+      ac_first = true;
+      residual_on_every_ac_first_cut &= carries_residual(e);
+    }
+  }
+  bool residual_below_root = false;
+  for (GroupId g = 0; g < out.GroupCount(); ++g) {
+    if (out.FindGroup(g) != g || out.Get(g).relations.size() >= 3) {
+      continue;
+    }
+    for (const LogicalExpression& e : out.Get(g).expressions) {
+      residual_below_root |= carries_residual(e);
+    }
+  }
+  EXPECT_TRUE(ac_first);
+  EXPECT_TRUE(residual_on_every_ac_first_cut);
+  EXPECT_FALSE(residual_below_root);
+}
+
 TEST(CascadesTest, InListToSemiJoinRejectsCaseInsensitiveColumn) {
   Column ci_col("s", ValueType::kVarChar);
   ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));

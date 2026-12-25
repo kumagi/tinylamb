@@ -63,6 +63,10 @@ struct CdcEdge {
   plan_ir::RelBitSet right;  // TES endpoint on the canonical right side
   std::vector<RelConflictRule> rules;
   double selectivity{0.1};
+  // Inner-only: the conjuncts of a split pure-inner node that could not become
+  // binary edges. `tes` is that node's whole subtree; the predicate belongs to
+  // whichever cut first covers `tes` (not to cuts matching `left`/`right`).
+  bool residual{false};
 };
 
 // Returns true iff `(e1 oa_{p12} e2) ob_{p23} e3 == e1 oa_{p12} (e2 ob_{p23}
