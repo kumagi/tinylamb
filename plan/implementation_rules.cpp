@@ -7882,7 +7882,8 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
     Plan p =
         wrap_cross_sel ? WrapSel(std::move(pp), pred) : Plan(std::move(pp));
     if (wrap_cross_sel) {
-      if (const auto* sel = dynamic_cast<const SelectionPlan*>(p.get())) {
+      if (const auto* sel = dynamic_cast<const SelectionPlan*>(p.get());
+          sel != nullptr && !ExpressionContainsQuery(sel->Predicate())) {
         raw_pp->SetJoinNotes({}, sel->Predicate());
       }
     } else if (pred) {
@@ -8413,7 +8414,8 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
     Plan p =
         wrap_inner_res ? WrapSel(std::move(pp), residual) : Plan(std::move(pp));
     if (wrap_inner_res) {
-      if (const auto* sel = dynamic_cast<const SelectionPlan*>(p.get())) {
+      if (const auto* sel = dynamic_cast<const SelectionPlan*>(p.get());
+          sel != nullptr && !ExpressionContainsQuery(sel->Predicate())) {
         raw_pp->SetJoinNotes(eq.null_safe, sel->Predicate());
       } else {
         raw_pp->SetJoinNotes(eq.null_safe, Expr{});
@@ -9308,7 +9310,8 @@ Alts BatchNestedLoopFor(const OptExpr& cond, const BP& left, const BP& right,
   raw_pp->PreferBatchNestedLoop();
   Plan p = wrap_bnl_sel ? WrapSel(std::move(pp), pred) : Plan(std::move(pp));
   if (wrap_bnl_sel) {
-    if (const auto* sel = dynamic_cast<const SelectionPlan*>(p.get())) {
+    if (const auto* sel = dynamic_cast<const SelectionPlan*>(p.get());
+        sel != nullptr && !ExpressionContainsQuery(sel->Predicate())) {
       raw_pp->SetJoinNotes({}, sel->Predicate());
     }
   } else {

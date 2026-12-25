@@ -59,14 +59,16 @@ Expression SelectionPlan::ChildScanPredicate() const {
   if (const auto* scan = dynamic_cast<const IndexOnlyScanPlan*>(src_.get())) {
     return scan->ScanPredicate();
   }
-  // Inner ProductPlans enforce ResidualNote() directly (via packed tuple
-  // residual / in-loop BNL evaluation or a single post-probe FilterOp).
+  // Inner ProductPlans enforce non-subquery ResidualNote() directly (via packed
+  // tuple residual / in-loop BNL evaluation or a single post-probe FilterOp).
   // Non-inner joins (LEFT/RIGHT/FULL OUTER) apply ResidualNote() inside ON,
-  // which does not filter unmatched NULL-padded rows, so never elide an outer
-  // SelectionPlan above them.
+  // which does not filter unmatched NULL-padded rows, and subquery predicates
+  // stay on the wrapping SelectionPlan so ApplyCache/SelectionStats run once
+  // without a duplicate subquery region.
   if (const auto* prod = dynamic_cast<const ProductPlan*>(src_.get());
       prod != nullptr && prod->Kind() == JoinKind::kInner &&
-      prod->ResidualNote() && !ContainsVolatileCall(prod->ResidualNote())) {
+      prod->ResidualNote() && !ContainsVolatileCall(prod->ResidualNote()) &&
+      !ExpressionContainsQuery(prod->ResidualNote())) {
     return prod->ResidualNote();
   }
   return nullptr;
