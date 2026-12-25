@@ -9,6 +9,7 @@
 #include <list>
 #include <mutex>
 #include <new>
+#include <numeric>
 #include <sstream>
 
 #include "common/constants.hpp"
@@ -387,6 +388,8 @@ PipelineExecutionMetrics PipelineContext::Snapshot() const noexcept {
       lamb_agg_fused_batches.load(std::memory_order_relaxed);
   m.lamb_group_jit_batches =
       lamb_group_jit_batches.load(std::memory_order_relaxed);
+  m.fused_filter_reduce_batches =
+      fused_filter_reduce_batches.load(std::memory_order_relaxed);
   m.effective_dop = effective_dop;
   // A published input may have received a higher local admission.
   m.permitted_dop = std::max(permitted_dop, effective_dop);
@@ -604,6 +607,65 @@ struct ParallelReclaimSignal {
   }
 };
 
+// P1-2(a) Filter -> Reduce fusion: maps each input column of the sink fed by
+// `ops` back to the input of the FilterOp at `slot` when every operator after
+// it is a pass-through or a pure column projection, i.e. the filter's
+// surviving rows reach the sink with unchanged values. Returns nullopt when
+// the filter has no compiled LambIR predicate or anything after it computes.
+std::optional<std::vector<size_t>> ReduceFilterColumnMap(
+    std::span<const OpPtr> ops, size_t slot) {
+  if (slot >= ops.size()) return std::nullopt;
+  const auto* filter = dynamic_cast<const FilterOp*>(ops[slot].get());
+  if (filter == nullptr || !filter->HasCompiledStage() ||
+      !filter->IsParallelSafe() || ContainsVolatileCall(filter->Predicate())) {
+    return std::nullopt;
+  }
+  // nullopt: identity over the output of the operator after the cursor.
+  std::optional<std::vector<size_t>> map;
+  for (size_t i = ops.size(); i-- > slot + 1;) {
+    const PipelineOperator* op = ops[i].get();
+    if (op == nullptr) return std::nullopt;
+    if (op->IsPassThrough()) continue;
+    const auto* project = dynamic_cast<const ProjectOp*>(op);
+    if (project == nullptr) return std::nullopt;
+    const auto& exprs = project->Expressions();
+    const Schema& in = project->InputSchema();
+    const size_t width = map ? map->size() : exprs.size();
+    std::vector<size_t> next;
+    next.reserve(width);
+    for (size_t c = 0; c < width; ++c) {
+      const size_t out_slot = map ? (*map)[c] : c;
+      if (out_slot >= exprs.size()) return std::nullopt;
+      const Expression& e = exprs[out_slot].expression;
+      if (!e || e->Type() != TypeTag::kColumnValue ||
+          ContainsParameterSlot(e)) {
+        return std::nullopt;
+      }
+      const int off = in.Offset(e->AsColumnValue().GetColumnName());
+      if (off < 0 || static_cast<size_t>(off) >= in.ColumnCount()) {
+        return std::nullopt;
+      }
+      next.push_back(static_cast<size_t>(off));
+    }
+    map = std::move(next);
+  }
+  if (!map) {
+    map.emplace(filter->InputSchema().ColumnCount());
+    std::iota(map->begin(), map->end(), size_t{0});
+  }
+  return map;
+}
+
+// Index of the last FilterOp in `ops` eligible for Filter -> Reduce fusion.
+std::optional<size_t> FusibleReduceFilterSlot(std::span<const OpPtr> ops) {
+  for (size_t i = ops.size(); i-- > 0;) {
+    if (dynamic_cast<const FilterOp*>(ops[i].get()) == nullptr) continue;
+    if (!ReduceFilterColumnMap(ops, i)) return std::nullopt;
+    return i;
+  }
+  return std::nullopt;
+}
+
 struct BatchFrame {
   PipelineContext* ctx;
   std::span<const OpPtr> ops;
@@ -633,6 +695,12 @@ struct BatchFrame {
   ParallelReclaimSignal* reclaim_signal{};
   uint64_t* handled_spill_epoch{};
   PipelineWeights* weights{};
+  // Fused Filter -> Reduce consumer when it is not `sink` itself (fanout
+  // branches publish to their branch sink after the frame runs).
+  OocGroupAggSink* reduce_sink{};
+  // Lazily resolved ReduceFilterColumnMap for `reduce_filter_slot`.
+  std::optional<std::optional<std::vector<size_t>>> reduce_filter_map{};
+  uint32_t reduce_filter_slot{UINT32_MAX};
 
   StatusOr<bool> Begin(uint32_t) {
     if (stop && stop->load(std::memory_order_acquire)) return false;
@@ -701,11 +769,38 @@ struct BatchFrame {
     }
     return static_cast<uint64_t>(batch->Size());
   }
+  // P1-2(a): offers the unfiltered batch to an ungrouped reduce sink, which
+  // evaluates the predicate inside its reduce kernel. Zero means the sink
+  // declined without consuming anything.
+  StatusOr<int32_t> TryFilteredReduce(uint32_t slot, FilterOp& filter) {
+    auto* agg = reduce_sink != nullptr ? reduce_sink
+                                       : dynamic_cast<OocGroupAggSink*>(sink);
+    if (agg == nullptr || batch->Empty()) return 0;
+    if (!reduce_filter_map || reduce_filter_slot != slot) {
+      reduce_filter_map.emplace(ReduceFilterColumnMap(ops, slot));
+      reduce_filter_slot = slot;
+    }
+    if (!*reduce_filter_map) return 0;
+    const size_t in_rows = batch->Size();
+    ASSIGN_OR_RETURN(
+        std::optional<size_t>, matched,
+        agg->TryConsumeFilteredTile(ctx, worker, *batch, filter.Predicate(),
+                                    filter.InputSchema(), **reduce_filter_map));
+    if (!matched) return 0;
+    filter.RecordFusedBatch(in_rows, *matched);
+    for (size_t k = slot; k < ops.size(); ++k) {
+      ops[k]->RecordObservedRows(*matched);
+    }
+    batch->Reset();
+    return static_cast<int32_t>(ops.size() - slot);
+  }
   StatusOr<int32_t> TryStage(uint32_t slot) {
     // A reusable frame can have different bindings from the prototype.
-    if (weights || slot + 1 >= ops.size()) return 0;
+    if (weights || slot >= ops.size()) return 0;
     auto* filter = dynamic_cast<FilterOp*>(ops[slot].get());
     if (!filter) return 0;
+    ASSIGN_OR_RETURN(int32_t, fused, TryFilteredReduce(slot, *filter));
+    if (fused != 0 || slot + 1 >= ops.size()) return fused;
     size_t next = slot + 1;
     while (next < ops.size() && ops[next]->IsPassThrough()) ++next;
     if (next >= ops.size() || next - slot >= static_cast<size_t>(INT32_MAX))
@@ -938,6 +1033,14 @@ JitBatchKernel LowerBatch(std::span<const OpPtr> ops, bool pull, bool dense,
       }
     }
   }
+  // P1-2(a): the last FilterOp feeding an ungrouped reduce sink through pure
+  // column projections becomes a fusion point (`TryFilteredReduce`).
+  if (has_reduce_sink) {
+    if (const auto slot = FusibleReduceFilterSlot(ops);
+        slot && inputs[*slot] != Input::kPassThrough) {
+      inputs[*slot] = Input::kStage;
+    }
+  }
   if (fused_reduce_spans_out != nullptr) {
     *fused_reduce_spans_out = fused_reduce_spans;
   }
@@ -1134,6 +1237,8 @@ Status FanoutPipelineSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
                           branch_tile.HasSelection()))) {
       BatchFrame frame{ctx,          ops,         &ws.arena,
                        &branch_tile, &ws.scratch, &branch_exhausted};
+      frame.worker = worker_id;
+      frame.reduce_sink = dynamic_cast<OocGroupAggSink*>(b.spec.sink.get());
       b.kernel->Run(&frame, kBatchCalls);
       if (!frame.status.ok()) {
         branch_tile.Reset();
@@ -7135,6 +7240,9 @@ std::string PipelineRunner::ExplainPipeline() const {
       << " lamb_group_jit_batches=" << m.lamb_group_jit_batches
       << " fused_reduce_stages=" << m.fused_reduce_stages
       << " interpreted_stages=" << m.interpreted_stages;
+  if (m.fused_filter_reduce_batches > 0) {
+    oss << " fused_filter_reduce_batches=" << m.fused_filter_reduce_batches;
+  }
   if (m.multi_consumer_fanout_groups > 0) {
     oss << " fanout_groups=" << m.multi_consumer_fanout_groups
         << " fanout_branches=" << m.multi_consumer_fanout_branches;
@@ -7252,6 +7360,9 @@ void PipelineRunner::Dump(std::ostream& output, int indent) const {
          << " lamb_group_jit_batches=" << m.lamb_group_jit_batches
          << " fused_reduce_stages=" << m.fused_reduce_stages
          << " interpreted_stages=" << m.interpreted_stages;
+  if (m.fused_filter_reduce_batches > 0) {
+    output << " fused_filter_reduce_batches=" << m.fused_filter_reduce_batches;
+  }
   if (m.multi_consumer_fanout_groups > 0) {
     output << " fanout_groups=" << m.multi_consumer_fanout_groups
            << " fanout_branches=" << m.multi_consumer_fanout_branches;

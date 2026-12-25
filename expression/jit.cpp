@@ -18448,83 +18448,53 @@ void CodegenBuilder::EmitStage(
               },
               /*nuw_step=*/true);
         }
-        const uint64_t w_mask =
-            (W == 64U) ? ~uint64_t{0} : ((uint64_t{1} << W) - 1U);
-        return DispatchWord64LoopRegion(
+        // P1-2(a) Filter -> Reduce: one contiguous pass evaluates the
+        // predicate on W lanes and feeds the lane mask straight into the
+        // masked aggregate update (no Word64 mask buffer, no selection
+        // vector, no gathers); all-false chunks skip the aggregate body. Any
+        // predicate error latches kErrBit, so the batch is replayed unfused.
+        return DispatchLoopRegion(
             W, fn, start_arg, count_arg, zero_state,
-            reduce_all_nn ? "simd.w64.nn" : "simd.w64",
-            [&](Val* blk, Val*, const auto& st) -> vector<Val*> {
-              auto fv = DispatchLoopRegion(
-                  W, fn, u.I64(0), u.I64(64), {u.I64(0), BFalse(u)},
-                  reduce_all_nn ? "simd.flt.nn" : "simd.flt",
-                  [&](Val* off, const auto& fs) -> vector<Val*> {
-                    Val* verr = vi1(false);
-                    Val* vrep = vi1(false);
-                    auto vals = eval_vec(
-                        *filter, filter_cols, filter_literals, filter_derived,
-                        empty_bmw, u.b.CreateAdd(blk, off, "", true, false),
-                        off, /*all_nn=*/reduce_all_nn, &verr, &vrep,
-                        use_opt_facts ? &filter_opt : nullptr, {}, {}, {},
-                        nullptr,
-                        filter_slice_frame.has_slice ? &filter_slice_frame
-                                                     : nullptr);
-                    const auto& t = vals.back().value;
-                    Val* kv = u.b.CreateLogicalAnd(
-                        u.b.CreateNot(t.is_null),
-                        u.b.CreateICmpNE(as_i64(t), vi64(0)));
-                    Val* e_any = u.b.CreateOr(verr, vrep);
-                    Val* fe = is_i1_false(e_any)
-                                  ? static_cast<Val*>(fs[1])
-                                  : u.Or(fs[1], u.b.CreateOrReduce(e_any));
-                    return {u.Or(fs[0], u.Shl(pack_mask(kv), off)), fe};
-                  },
-                  /*nuw_step=*/true);
-              Val* f_err = fv[1];
-              Val* pw = u.Sel(f_err, u.I64(0), fv[0]);
-              vector<Val*> cur(st.begin(), st.end());
-              cur[0] = u.b.CreateSelect(
-                  f_err, u.b.CreateOr(cur[0], vi64(kErrBit)), cur[0]);
-              Val* pop =
-                  u.b.CreateCall(u.Intrinsic(Intr::ctpop, {u.i64}), {pw});
-              cur[matched_slot] =
-                  u.b.CreateAdd(cur[matched_slot], pop, "", true, false);
-              // Single W-aligned cttz SIMD loop: skips empty 64-row blocks
-              // and empty W-lane chunks in O(active chunks) without
-              // duplicating the aggregate body or spilling on scalar extracts.
-              BB* pre_bb = u.b.GetInsertBlock();
-              BB* hdr_bb = u.BB(fn, "r.vh");
-              BB* body_bb = u.BB(fn, "r.vb");
-              BB* done_bb = u.BB(fn, "r.vd");
-              Br(u, hdr_bb);
-              SetIP(u, hdr_bb);
-              auto* mw = u.b.CreatePHI(u.i64, 2);
-              mw->addIncoming(pw, pre_bb);
-              vector<Phi*> vph(nslots);
-              for (size_t k = 0; k < nslots; ++k) {
-                vph[k] = u.b.CreatePHI(cur[k]->getType(), 2);
-                vph[k]->addIncoming(cur[k], pre_bb);
-              }
-              CBr(u, u.Ne(mw, u.I64(0)), body_bb, done_bb);
-              SetIP(u, body_bb);
-              Val* off = u.And(u.b.CreateCall(u.Intrinsic(Intr::cttz, {u.i64}),
-                                              {mw, u.b.getTrue()}),
-                               u.I64(~static_cast<uint64_t>(W - 1U)));
-              Val* sub = u.And(u.LShr(mw, off), u.I64(w_mask));
-              Val* nmw = u.And(mw, u.b.CreateNot(u.Shl(u.I64(w_mask), off)));
+            reduce_all_nn ? "rflt.nn" : "rflt",
+            [&](Val* lb, const auto& st) -> vector<Val*> {
+              Val* off = u.And(lb, u.I64(63));
+              Val* verr = vi1(false);
+              Val* vrep = vi1(false);
+              auto vals = eval_vec(
+                  *filter, filter_cols, filter_literals, filter_derived,
+                  empty_bmw, lb, off, /*all_nn=*/reduce_all_nn, &verr, &vrep,
+                  use_opt_facts ? &filter_opt : nullptr, {}, {}, {}, nullptr,
+                  filter_slice_frame.has_slice ? &filter_slice_frame : nullptr);
+              const auto& t = vals.back().value;
               Val* kv =
-                  u.b.CreateBitCast(u.b.CreateTrunc(sub, mask_int_ty), v1);
-              vector<Val*> bcur(vph.begin(), vph.end());
-              auto bnxt = step_vec_aggs(
-                  u.b.CreateAdd(blk, off, "", true, false), off, kv,
-                  /*all_pass=*/false, reduce_all_nn, std::move(bcur));
-              BB* latch_bb = u.b.GetInsertBlock();
-              mw->addIncoming(nmw, latch_bb);
-              for (size_t k = 0; k < nslots; ++k) {
-                vph[k]->addIncoming(bnxt[k], latch_bb);
+                  u.b.CreateLogicalAnd(u.b.CreateNot(t.is_null),
+                                       u.b.CreateICmpNE(as_i64(t), vi64(0)));
+              vector<Val*> cur(st.begin(), st.end());
+              Val* e_any = u.b.CreateOr(verr, vrep);
+              if (!is_i1_false(e_any)) {
+                Val* f_err = u.b.CreateOrReduce(e_any);
+                cur[0] = u.b.CreateSelect(
+                    f_err, u.b.CreateOr(cur[0], vi64(kErrBit)), cur[0]);
+                kv = u.b.CreateSelect(f_err, vi1(false), kv);
               }
-              Br(u, hdr_bb);
-              SetIP(u, done_bb);
-              return vector<Val*>(vph.begin(), vph.end());
+              cur[matched_slot] = u.b.CreateAdd(
+                  cur[matched_slot], popcnt_mask(kv), "", true, false);
+              BB* pre_agg = u.b.GetInsertBlock();
+              BB* do_agg = u.BB(fn, "rflt.agg");
+              BB* done_agg = u.BB(fn, "rflt.d");
+              CBr(u, u.Ne(pack_mask(kv), u.I64(0)), do_agg, done_agg);
+              SetIP(u, do_agg);
+              auto nxt = step_vec_aggs(lb, off, kv, /*all_pass=*/false,
+                                       reduce_all_nn, cur);
+              BB* agg_end = u.b.GetInsertBlock();
+              Br(u, done_agg);
+              SetIP(u, done_agg);
+              vector<Val*> out(nslots);
+              for (size_t k = 0; k < nslots; ++k) {
+                out[k] =
+                    u.Phi2(cur[k]->getType(), cur[k], pre_agg, nxt[k], agg_end);
+              }
+              return out;
             },
             /*nuw_step=*/true);
       };

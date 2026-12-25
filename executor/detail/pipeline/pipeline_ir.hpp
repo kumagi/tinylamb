@@ -134,6 +134,8 @@ struct PipelineExecutionMetrics {
       lamb_encoded_jit_batches{}, lamb_project_jit_batches{},
       lamb_fused_jit_batches{}, lamb_agg_batches{}, lamb_agg_jit_attempts{},
       lamb_agg_fused_batches{}, lamb_group_jit_batches{};
+  // P1-2(a): batches whose FilterOp predicate ran inside the reduce kernel.
+  uint64_t fused_filter_reduce_batches{};
   uint64_t l1a_plan_generation{1};
   std::vector<L1aReoptRecord> l1a_records;
   OocTelemetrySnapshot ooc;
@@ -385,6 +387,7 @@ class PipelineContext {
       lamb_encoded_jit_batches{}, lamb_project_jit_batches{},
       lamb_fused_jit_batches{}, lamb_agg_batches{}, lamb_agg_jit_attempts{},
       lamb_agg_fused_batches{}, lamb_group_jit_batches{};
+  std::atomic<uint64_t> fused_filter_reduce_batches{0};
   std::atomic<uint64_t> legacy_source_ns{0};
   std::atomic<uint64_t> jit_compile_ns{0};
   std::atomic<uint64_t> jit_compiles{0};

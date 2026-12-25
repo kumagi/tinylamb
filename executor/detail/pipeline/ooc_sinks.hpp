@@ -389,6 +389,24 @@ class OocGroupAggSink final : public PipelineSink {
   StatusOr<bool> TryConsumeWeightedTile(
       PipelineContext* ctx, size_t worker_id, const TileView& input,
       std::span<const uint32_t> weights) override;
+  // P1-2(a) Filter -> Reduce fusion. `pre` is the tile *before* a trailing
+  // `FilterOp` (`predicate` over `pre_schema`) whose output reaches this sink
+  // only through pure column projections (`col_map[i]` is the `pre` column
+  // feeding sink input column `i`). In ungrouped compact reduce mode the
+  // predicate is evaluated inside the reduce kernel's Word64 mask loop over
+  // contiguous rows (no selection vector, no masked gathers) and the number
+  // of passing rows is returned. Returns nullopt without consuming anything
+  // whenever the fused kernel cannot commit the whole batch (ineligible,
+  // still compiling, SQL error, bailout); the caller then runs the filter and
+  // `ConsumeTile` unchanged, preserving error order and every fallback path.
+  [[nodiscard]] StatusOr<std::optional<size_t>> TryConsumeFilteredTile(
+      PipelineContext* ctx, size_t worker_id, const TileView& pre,
+      const Expression& predicate, const Schema& pre_schema,
+      std::span<const size_t> col_map);
+  // Batches consumed through `TryConsumeFilteredTile` (merged at Combine).
+  [[nodiscard]] uint64_t FusedFilterBatches() const noexcept {
+    return fused_filter_batches_;
+  }
   void BindReduction(HighRows rows, HighMultiplicity multiplicity,
                      std::shared_ptr<const StateBindings> bindings,
                      std::span<const LambProjectionStage::Item> children = {},
@@ -647,10 +665,12 @@ class OocGroupAggSink final : public PipelineSink {
   [[nodiscard]] Status TryRunUngroupedFactoredAggs(PipelineContext* ctx,
                                                    const TileView& input,
                                                    bool* handled);
-  [[nodiscard]] Status TryRunUngroupedReduceStage(PipelineContext* ctx,
-                                                  const TileView& input,
-                                                  bool* handled,
-                                                  size_t* matched_out);
+  // `filter`/`filter_inputs` (P1-2(a)) fuse a predicate over the same rows
+  // into the reduce kernel; `matched_out` then counts the passing rows.
+  [[nodiscard]] Status TryRunUngroupedReduceStage(
+      PipelineContext* ctx, const TileView& input, bool* handled,
+      size_t* matched_out, const LambProjectionStage::Bound* filter = nullptr,
+      const LambScalar::Input* filter_inputs = nullptr);
   [[nodiscard]] Status FlushPartialTableToPartitioner();
   [[nodiscard]] Status FlushPartialTableInto(RecursivePartitioner* target);
   [[nodiscard]] Status TransitionNonCombinableToSpill(PipelineContext* ctx);
@@ -698,12 +718,26 @@ class OocGroupAggSink final : public PipelineSink {
   std::shared_ptr<std::atomic<size_t>> group_agg_jit_rows_;
   bool group_agg_jit_attempted_{false};
   bool group_agg_jit_lookup_done_{false};
-  std::optional<JitInt64Kernels> reduce_stage_jit_;
-  std::vector<StageAggBinding> reduce_stage_bindings_;
+  struct ReduceKernelSlot {
+    std::optional<JitInt64Kernels> jit;
+    std::vector<StageAggBinding> bindings;
+    const LambScalar* filter{nullptr};  // fused predicate program identity
+    bool attempted{false};
+    bool lookup_done{false};
+  };
+  // [0]: selection-driven reduce kernel, [1]: P1-2(a) fused-filter kernel.
+  std::array<ReduceKernelSlot, 2> reduce_slots_{};
   std::shared_ptr<std::atomic<size_t>> reduce_stage_rows_;
-  bool reduce_stage_attempted_{false};
-  bool reduce_stage_lookup_done_{false};
   bool reduce_stage_pending_{false};
+  // P1-2(a) bound predicate of the upstream FilterOp absorbed by
+  // `TryConsumeFilteredTile` (keyed by the shared predicate expression).
+  struct FusedReduceFilter {
+    Expression predicate;
+    std::vector<size_t> col_map;
+    std::optional<LambProjectionStage::Bound> bound;  // nullopt: not fusible
+  };
+  std::optional<FusedReduceFilter> fused_filter_;
+  uint64_t fused_filter_batches_{0};
   std::array<K5bWindowHint, kMaxReduceStageAggs> reduce_window_hints_{};
   size_t folded_rows_{};
   uint64_t represented_rows_{}, representative_rows_{};

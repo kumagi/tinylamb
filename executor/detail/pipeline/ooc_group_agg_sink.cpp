@@ -10317,6 +10317,7 @@ Status OocGroupAggSink::InitSingleWorker(PipelineContext* ctx,
   total_input_rows_ = 0;
   lamb_agg_batches_ = lamb_agg_jit_attempts_ = 0;
   group_agg_jit_batches_ = fused_child_batches_ = shared_key_reads_ = 0;
+  fused_filter_batches_ = 0;
   group_agg_jit_.reset();
   group_agg_jit_specs_.clear();
   group_agg_jit_attempted_ = false;
@@ -10324,11 +10325,9 @@ Status OocGroupAggSink::InitSingleWorker(PipelineContext* ctx,
   if (!group_agg_jit_rows_) {
     group_agg_jit_rows_ = std::make_shared<std::atomic<size_t>>(0);
   }
-  reduce_stage_jit_.reset();
+  for (auto& slot : reduce_slots_) slot = ReduceKernelSlot{};
   reduce_stage_pending_ = false;
-  reduce_stage_bindings_.clear();
-  reduce_stage_attempted_ = false;
-  reduce_stage_lookup_done_ = false;
+  fused_filter_.reset();
   reduce_window_hints_.fill(K5bWindowHint{});
   if (!reduce_stage_rows_) {
     reduce_stage_rows_ = std::make_shared<std::atomic<size_t>>(0);
@@ -10525,6 +10524,7 @@ Status OocGroupAggSink::Combine(PipelineContext* ctx) {
     child_jit_batches_ += workers_[wi]->child_jit_batches_;
     group_agg_jit_batches_ += workers_[wi]->group_agg_jit_batches_;
     fused_child_batches_ += workers_[wi]->fused_child_batches_;
+    fused_filter_batches_ += workers_[wi]->fused_filter_batches_;
     shared_key_reads_ += workers_[wi]->shared_key_reads_;
     lamb_agg_batches_ += workers_[wi]->lamb_agg_batches_;
     lamb_agg_jit_attempts_ += workers_[wi]->lamb_agg_jit_attempts_;
@@ -10545,6 +10545,9 @@ Status OocGroupAggSink::Combine(PipelineContext* ctx) {
   if (group_agg_jit_batches_)
     ctx->lamb_group_jit_batches.fetch_add(group_agg_jit_batches_,
                                           std::memory_order_relaxed);
+  if (fused_filter_batches_)
+    ctx->fused_filter_reduce_batches.fetch_add(fused_filter_batches_,
+                                               std::memory_order_relaxed);
   if (lamb_agg_batches_) {
     ctx->lamb_agg_fused_batches.fetch_add(fused_child_batches_,
                                           std::memory_order_relaxed);
@@ -10934,10 +10937,10 @@ Status OocGroupAggSink::TransitionNonCombinableToSpill(PipelineContext* ctx) {
   return Status::kSuccess;
 }
 
-Status OocGroupAggSink::TryRunUngroupedReduceStage(PipelineContext* ctx,
-                                                   const TileView& input,
-                                                   bool* handled,
-                                                   size_t* matched_out) {
+Status OocGroupAggSink::TryRunUngroupedReduceStage(
+    PipelineContext* ctx, const TileView& input, bool* handled,
+    size_t* matched_out, const Child* filter,
+    const LambScalar::Input* filter_inputs) {
   *handled = false;
   *matched_out = 0;
   reduce_stage_pending_ = false;
@@ -11177,15 +11180,19 @@ Status OocGroupAggSink::TryRunUngroupedReduceStage(PipelineContext* ctx,
   };
   const auto binding_span =
       std::span<const StageAggBinding>(bindings.data(), width);
-  if (!std::ranges::equal(reduce_stage_bindings_, binding_span)) {
-    reduce_stage_bindings_.assign(binding_span.begin(), binding_span.end());
-    reduce_stage_jit_.reset();
+  // Slot 1 holds the P1-2(a) kernel with the fused filter predicate; slot 0
+  // the plain selection-driven kernel, so alternating batches never thrash.
+  const LambScalar* filter_prog = filter ? &filter->stage.program : nullptr;
+  ReduceKernelSlot& rslot = reduce_slots_[filter ? 1U : 0U];
+  if (!std::ranges::equal(rslot.bindings, binding_span) ||
+      rslot.filter != filter_prog) {
+    rslot = ReduceKernelSlot{};
+    rslot.bindings.assign(binding_span.begin(), binding_span.end());
+    rslot.filter = filter_prog;
     reduce_stage_pending_ = false;
-    reduce_stage_lookup_done_ = false;
     std::array<JitGroupAggSpec, kMaxReduceStageAggs> specs{};
     for (size_t s = 0; s < width; ++s) specs[s] = bindings[s].spec;
-    reduce_stage_attempted_ =
-        AggStateLayout::Build({specs.data(), width}) != sl;
+    rslot.attempted = AggStateLayout::Build({specs.data(), width}) != sl;
   }
   if (!reduce_stage_rows_) {
     reduce_stage_rows_ = std::make_shared<std::atomic<size_t>>(0);
@@ -11194,8 +11201,8 @@ Status OocGroupAggSink::TryRunUngroupedReduceStage(PipelineContext* ctx,
       R4bGate::ObserveRows(*reduce_stage_rows_, n, batch_threshold_);
   std::shared_ptr<const ChildStages::GuardedReduceEntry> pinned_reduce;
   const JitInt64Kernels* active_reduce_jit = nullptr;
-  if (child_stages_ && !expr_progs.empty() && TileHasZoneMaps(input) &&
-      batch_threshold_ != SIZE_MAX) {
+  if (filter == nullptr && child_stages_ && !expr_progs.empty() &&
+      TileHasZoneMaps(input) && batch_threshold_ != SIZE_MAX) {
     std::vector<const Child*> r_frames;
     if (use_dag)
       r_frames.push_back(&*child_stages_->dag);
@@ -11261,25 +11268,25 @@ Status OocGroupAggSink::TryRunUngroupedReduceStage(PipelineContext* ctx,
     }
   }
   if (!active_reduce_jit) {
-    if (!reduce_stage_jit_ && !reduce_stage_attempted_) {
+    if (!rslot.jit && !rslot.attempted) {
       if (reduce_reached) {
         if (!ensure_group_grant()) {
           return DemoteCompactToAggTable();
         }
-        reduce_stage_attempted_ = true;
-        reduce_stage_jit_ = JitInt64Kernels::CompileReduceStage(
-            binding_span, expr_progs, nullptr);
-        if (ctx) ctx->JitSink().RecordIfFresh(reduce_stage_jit_);
-      } else if (!reduce_stage_lookup_done_) {
-        reduce_stage_lookup_done_ = true;
+        rslot.attempted = true;
+        rslot.jit = JitInt64Kernels::CompileReduceStage(
+            binding_span, expr_progs, filter_prog);
+        if (ctx) ctx->JitSink().RecordIfFresh(rslot.jit);
+      } else if (!rslot.lookup_done) {
+        rslot.lookup_done = true;
         if (auto cached = JitInt64Kernels::LookupReduceStage(
-                binding_span, expr_progs, nullptr)) {
-          reduce_stage_jit_ = std::move(cached);
-          reduce_stage_attempted_ = true;
+                binding_span, expr_progs, filter_prog)) {
+          rslot.jit = std::move(cached);
+          rslot.attempted = true;
         }
       }
     }
-    if (reduce_stage_jit_) active_reduce_jit = &*reduce_stage_jit_;
+    if (rslot.jit) active_reduce_jit = &*rslot.jit;
   }
   if (!active_reduce_jit) {
     return Status::kSuccess;
@@ -11321,8 +11328,8 @@ Status OocGroupAggSink::TryRunUngroupedReduceStage(PipelineContext* ctx,
   args.expr_literals = expr_literals.empty() ? nullptr : expr_literals.data();
   args.direct_vals = direct_vals.data();
   args.direct_nulls = direct_nulls.data();
-  args.filter_inputs = nullptr;
-  args.filter_literals = nullptr;
+  args.filter_inputs = filter ? filter_inputs : nullptr;
+  args.filter_literals = filter ? filter->literals.data() : nullptr;
   args.selection = input.HasSelection() ? input.SelectionData() : nullptr;
   args.state_buf = reinterpret_cast<uint8_t*>(local_state.data());
   args.exact_sums = any_sum_double ? exact_ptrs.data() : nullptr;
@@ -11423,6 +11430,77 @@ Status OocGroupAggSink::TryRunUngroupedReduceStage(PipelineContext* ctx,
   *matched_out = static_cast<size_t>(matched);
   *handled = true;
   return Status::kSuccess;
+}
+
+StatusOr<std::optional<size_t>> OocGroupAggSink::TryConsumeFilteredTile(
+    PipelineContext* ctx, size_t worker_id, const TileView& pre,
+    const Expression& predicate, const Schema& pre_schema,
+    std::span<const size_t> col_map) {
+  const std::optional<size_t> not_fused;
+  if (!workers_.empty()) {
+    if (worker_id >= workers_.size()) return not_fused;
+    if (workers_[worker_id] == nullptr) {
+      RETURN_IF_FAIL(EnsureWorkerInitialized(ctx, worker_id));
+    }
+    return workers_[worker_id]->TryConsumeFilteredTile(ctx, 0, pre, predicate,
+                                                       pre_schema, col_map);
+  }
+  // Only the combinable compact ungrouped reduce path is fused. Everything
+  // ConsumeTile would route elsewhere (group join, surrogate keys, factored
+  // affine/conditional aggregates, forced spill, NULL-extended rows) keeps
+  // running through the unfused filter + ConsumeTile.
+  if (!all_combinable_ || !compact_active_ || compact_ == nullptr ||
+      compact_->ng != 0 || group_join_active_ || surrogate_active_ ||
+      !predicate || pre.Empty() ||
+      col_map.size() != input_schema_.ColumnCount() ||
+      (child_stages_ &&
+       (child_stages_->has_affine || child_stages_->has_cond)) ||
+      ProcessMemoryBudget::Global().AlwaysSpillEnabled() ||
+      HasUnresolvedRowRef(pre) || SelectionHasOutOfRangeRow(pre) ||
+      SelectionHasNullRow(pre)) {
+    return not_fused;
+  }
+  for (const size_t c : col_map) {
+    if (c >= pre.ColumnCount()) return not_fused;
+  }
+  if (!fused_filter_ || fused_filter_->predicate.get() != predicate.get() ||
+      !std::ranges::equal(fused_filter_->col_map, col_map)) {
+    fused_filter_.emplace();
+    fused_filter_->predicate = predicate;
+    fused_filter_->col_map.assign(col_map.begin(), col_map.end());
+    LambLiteralFrame literals;
+    if (StageEvalEnabled()) {
+      if (auto fs = LambFilterStage::Match(predicate, pre_schema, &literals);
+          fs && fs->predicate && fs->predicate->program.Valid() &&
+          !fs->predicate->program.NeedsArena() &&
+          !HasNumericStageInput(fs->predicate->program)) {
+        fused_filter_->bound.emplace(*fs->predicate, std::move(literals),
+                                     std::nullopt);
+      }
+    }
+  }
+  if (!fused_filter_->bound) return not_fused;
+  std::vector<LambScalar::Input> filter_views;
+  if (!BindStageInputs(pre, fused_filter_->bound->stage, filter_views,
+                       nullptr)) {
+    return not_fused;
+  }
+  const TileView view = pre.Project(col_map);
+  bool handled = false;
+  size_t matched = 0;
+  RETURN_IF_FAIL(TryRunUngroupedReduceStage(ctx, view, &handled, &matched,
+                                            &*fused_filter_->bound,
+                                            filter_views.data()));
+  if (!handled) return not_fused;
+  // Same cooperative-timeout cadence as ConsumeTile over the rows the
+  // aggregate actually received.
+  const size_t prev_input_bucket = total_input_rows_ >> 12;
+  total_input_rows_ += matched;
+  if ((total_input_rows_ >> 12) != prev_input_bucket) {
+    RETURN_IF_FAIL(CheckOocCancel(ctx));
+  }
+  ++fused_filter_batches_;
+  return std::optional<size_t>{matched};
 }
 
 Status OocGroupAggSink::TryRunUngroupedFactoredAggs(PipelineContext* ctx,
@@ -17937,6 +18015,8 @@ void OocGroupAggSink::DumpExplain(std::ostream& out, int indent) const {
     if (child_stages_ && child_stages_->dag)
       out << " [lamb_agg_dag_defs="
           << child_stages_->dag->stage.program.code.size() << "]";
+    if (fused_filter_batches_)
+      out << " [fused_filter_batches=" << fused_filter_batches_ << "]";
     if (fused_child_batches_)
       out << " [lamb_agg_fused_batches=" << fused_child_batches_ << " outputs="
           << (child_stages_ ? child_stages_->unique.size() : aggregates_.size())

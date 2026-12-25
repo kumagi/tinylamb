@@ -1024,6 +1024,8 @@ LLVM 無効時、混在型、定数列、符号の不一致、ビットマップ
 
 **選択と複数出力の射影の融合。** `RunLambPipeline` は数値述語の唯一の利用者が直後の射影で、出力が一つ以上の SSA 計算列とゼロ個以上の直接参照列からなり、どちらも共有 CTE や子領域を持たない場合、射影の `stage_program` に `OpKind::kFilter` を含めて記録し（旧 `filter_origin` は廃止、`LambProjectionStage::HasFusedFilter()` で判定）、`VerifyLamb` で入力辺と照合する。EXPLAIN の `select_project=%N.1` は融合候補を示す。走査に吸収された比較は融合しない。実行時にも `ProjectOp::CanFuseFilter` / `TryRunFusedStage` で隣接する `FilterOp` と `ProjectOp` の束縛済みの式と入力スキーマを照合する。
 
+**選択と非グループ集約の融合（P1-2a）。** 末尾の `FilterOp` の後ろが素通し演算子か純粋な列参照の `ProjectOp` だけで非グループ `OocGroupAggSink` に届く場合、`LowerBatch` はその `FilterOp` を `kStage` とし、`BatchFrame::TryFilteredReduce` が未選択のタイルと列対応表を `OocGroupAggSink::TryConsumeFilteredTile` に渡す。シンクは述語を `LambFilterStage::Match` で `LambScalar` に束縛し、`CompileReduceStage` のフィルタ枠に入れて縮約カーネル内で評価する（W レーンの連続ロードとマスク付き更新、選択ベクトルと `masked.gather` なし）。不適格・非同期コンパイル中・SQL エラー・退避のいずれでもバッチを消費せずに辞退し、通常の `FilterOp` と `ConsumeTile` が同じ誤り順序で再実行する。`FilterOp::RecordFusedBatch` が観測行数を保ち、EXPLAIN ANALYZE は `fused_filter_reduce_batches=N` を示す。
+
 INT64 と DOUBLE の相互変換は `CAST` と `SAFE_CAST` を区別する。DOUBLE から整数へは端数がちょうど半分ならゼロから遠い側に丸め、範囲外・NaN・無限大を LLVM の整数変換に渡さない。`SAFE_CAST` が NULL にするのは変換自体のエラーに限り、入力式の失敗は外側に伝える。
 
 P5d のエラー処理では数値式の `ISERROR`、`NULLIFERROR`、数値の `IFERROR` をステージ内で扱う。JIT はレーンごとの NULL と失敗を別々に伝え、未処理のエラーだけで通常評価に戻る。

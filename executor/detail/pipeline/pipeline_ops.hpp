@@ -894,6 +894,13 @@ class FilterOp final : public PipelineOperator {
   [[nodiscard]] size_t FusedJitBatches() const {
     return compiled_->fused_batches.load(std::memory_order_relaxed);
   }
+  // P1-2(a): records a batch whose predicate a downstream consumer evaluated
+  // inside its own fused kernel (`OocGroupAggSink::TryConsumeFilteredTile`),
+  // keeping observations / CE feedback identical to an unfused batch.
+  void RecordFusedBatch(size_t input, size_t output) {
+    compiled_->fused_batches.fetch_add(1, std::memory_order_relaxed);
+    RecordBatch(input, output);
+  }
 
   Status ProcessTile(PipelineContext* ctx, const TileView& input,
                      TileArena& arena, TileView* output,
