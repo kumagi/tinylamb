@@ -8916,9 +8916,10 @@ TEST_F(ImplementationRulesTest,
       FunctionCallExp("random", {}), BinaryOperation::kGreaterThan,
       ConstantValueExp(Value(-1.0)));
 
-  // 1. Inner hash join with unsafe residual wraps SelectionPlan and leaves
-  //    ProductPlan::ResidualNote() null so HighIr/PipelineLowering does not
-  //    evaluate the unsafe residual twice.
+  // 1. Inner hash join with unsafe residual wraps SelectionPlan while keeping
+  //    ProductPlan::ResidualNote() aligned with SelectionPlan::Predicate() so
+  //    in-join tuple residuals stay active AND ChildAppliesPredicate() is true
+  //    (eliminating the duplicate post-join FilterOp).
   {
     LogicalExpression le = memo.Get(root).expressions.front();
     le.operation = LogicalOperator::kJoin;
@@ -8931,11 +8932,13 @@ TEST_F(ImplementationRulesTest,
     ASSERT_NE(sel, nullptr);
     const auto* prod = dynamic_cast<const ProductPlan*>(sel->Src().get());
     ASSERT_NE(prod, nullptr);
-    EXPECT_EQ(prod->ResidualNote(), nullptr);
+    EXPECT_EQ(prod->ResidualNote(), sel->Predicate());
+    EXPECT_TRUE(sel->ChildAppliesPredicate());
   }
 
-  // 2. Inner batch nested loop with unsafe residual wraps SelectionPlan and
-  //    leaves ProductPlan::ResidualNote() null.
+  // 2. Inner batch nested loop with unsafe residual wraps SelectionPlan while
+  //    keeping ProductPlan::ResidualNote() for in-loop BNL filtering AND
+  //    marking ChildAppliesPredicate() true.
   {
     LogicalExpression le = memo.Get(root).expressions.front();
     le.operation = LogicalOperator::kJoin;
@@ -8948,11 +8951,14 @@ TEST_F(ImplementationRulesTest,
     ASSERT_NE(sel, nullptr);
     const auto* prod = dynamic_cast<const ProductPlan*>(sel->Src().get());
     ASSERT_NE(prod, nullptr);
-    EXPECT_EQ(prod->ResidualNote(), nullptr);
+    EXPECT_EQ(prod->ResidualNote(), sel->Predicate());
+    EXPECT_TRUE(sel->ChildAppliesPredicate());
   }
 
   // 3. Volatile inner residual and non-inner outer residual are NOT wrapped
-  //    and keep ProductPlan::ResidualNote() populated.
+  //    and keep ProductPlan::ResidualNote() populated; a manual SelectionPlan
+  //    above a LEFT OUTER join with the same predicate pointer must NOT report
+  //    ChildAppliesPredicate() (ON != WHERE for outer joins).
   {
     LogicalExpression le = memo.Get(root).expressions.front();
     le.operation = LogicalOperator::kJoin;
@@ -8965,6 +8971,8 @@ TEST_F(ImplementationRulesTest,
     const auto* prod = dynamic_cast<const ProductPlan*>(alts[0].plan.get());
     ASSERT_NE(prod, nullptr);
     EXPECT_NE(prod->ResidualNote(), nullptr);
+    const SelectionPlan manual_volatile_sel(alts[0].plan, prod->ResidualNote());
+    EXPECT_FALSE(manual_volatile_sel.ChildAppliesPredicate());
   }
   {
     LogicalExpression le = memo.Get(root).expressions.front();
@@ -8978,6 +8986,8 @@ TEST_F(ImplementationRulesTest,
     const auto* prod = dynamic_cast<const ProductPlan*>(alts[0].plan.get());
     ASSERT_NE(prod, nullptr);
     EXPECT_NE(prod->ResidualNote(), nullptr);
+    const SelectionPlan outer_where_sel(alts[0].plan, prod->ResidualNote());
+    EXPECT_FALSE(outer_where_sel.ChildAppliesPredicate());
   }
 }
 

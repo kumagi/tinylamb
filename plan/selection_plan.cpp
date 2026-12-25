@@ -8,11 +8,14 @@
 #include <string>
 
 #include "common/constants.hpp"
+#include "common/join_kind.hpp"
 #include "expression/expression.hpp"
 #include "expression/parameter_slot.hpp"
+#include "expression/rewrite.hpp"
 #include "plan.hpp"
 #include "plan/index_only_scan_plan.hpp"
 #include "plan/index_scan_plan.hpp"
+#include "plan/product_plan.hpp"
 #include "table/table_statistics.hpp"
 
 namespace tinylamb {
@@ -55,6 +58,16 @@ Expression SelectionPlan::ChildScanPredicate() const {
   }
   if (const auto* scan = dynamic_cast<const IndexOnlyScanPlan*>(src_.get())) {
     return scan->ScanPredicate();
+  }
+  // Inner ProductPlans enforce ResidualNote() directly (via packed tuple
+  // residual / in-loop BNL evaluation or a single post-probe FilterOp).
+  // Non-inner joins (LEFT/RIGHT/FULL OUTER) apply ResidualNote() inside ON,
+  // which does not filter unmatched NULL-padded rows, so never elide an outer
+  // SelectionPlan above them.
+  if (const auto* prod = dynamic_cast<const ProductPlan*>(src_.get());
+      prod != nullptr && prod->Kind() == JoinKind::kInner &&
+      prod->ResidualNote() && !ContainsVolatileCall(prod->ResidualNote())) {
+    return prod->ResidualNote();
   }
   return nullptr;
 }

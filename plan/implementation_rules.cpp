@@ -7872,17 +7872,22 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
     if (kind == JK::kMark) {
       pp->SetMarkMetadata(mark_column, mark_null_aware);
     }
+    ProductPlan* raw_pp = pp.get();
     const bool wrap_cross_sel =
         pred && kind == JK::kInner && !ContainsVolatileCall(pred);
-    if (pred && !wrap_cross_sel) {
-      pp->SetJoinNotes({}, pred);
-    }
     if (!wrap_cross_sel && (kind != JK::kInner || pred)) {
-      pp->ApplyJoinCardinality(cje.out_rows, cje.unmatched_left,
-                               cje.unmatched_right, false, false);
+      raw_pp->ApplyJoinCardinality(cje.out_rows, cje.unmatched_left,
+                                   cje.unmatched_right, false, false);
     }
     Plan p =
         wrap_cross_sel ? WrapSel(std::move(pp), pred) : Plan(std::move(pp));
+    if (wrap_cross_sel) {
+      if (const auto* sel = dynamic_cast<const SelectionPlan*>(p.get())) {
+        raw_pp->SetJoinNotes({}, sel->Predicate());
+      }
+    } else if (pred) {
+      raw_pp->SetJoinNotes({}, pred);
+    }
     const double rows = ToD(cje.out_rows);
     const double pairs = CrossWorkRows(left) * CrossWorkRows(right);
     const double u_quad =
@@ -8180,7 +8185,7 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
       hspill = EstimateHashJoinSpillCost(br, bsc, pr, psc, ctx, budget);
       hover = hspill + (br * 0.05);
     }
-    pp->SetJoinNotes(eq.null_safe, wrap_inner_res ? Expr{} : residual);
+    pp->SetJoinNotes(eq.null_safe, residual);
     if (kind == JK::kInner) {
       if (jce.left_unique || jce.right_unique) {
         pp->ApplyJoinCardinality(*equi_rows, std::nullopt, std::nullopt,
@@ -8404,8 +8409,16 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
         !pp->PrefersDynamicFilter() && !pp->PrefersSemiReduction() &&
         !pp->PrefersBatchNestedLoop();
     pp->SetAllowBuildSideFlip(allow_build_side_flip);
+    ProductPlan* raw_pp = pp.get();
     Plan p =
         wrap_inner_res ? WrapSel(std::move(pp), residual) : Plan(std::move(pp));
+    if (wrap_inner_res) {
+      if (const auto* sel = dynamic_cast<const SelectionPlan*>(p.get())) {
+        raw_pp->SetJoinNotes(eq.null_safe, sel->Predicate());
+      } else {
+        raw_pp->SetJoinNotes(eq.null_safe, Expr{});
+      }
+    }
     if (JoinCardinalityDebug()) {
       std::ostringstream ld, rd;
       lchild->Dump(ld, 0);
@@ -9286,14 +9299,21 @@ Alts BatchNestedLoopFor(const OptExpr& cond, const BP& left, const BP& right,
                                               *kind)
                    : make_shared<ProductPlan>(left.plan, right.plan, *kind,
                                               RowEstimate(jce.inner_full)));
+  ProductPlan* raw_pp = pp.get();
   const bool wrap_bnl_sel = wrap_sel && !ContainsVolatileCall(pred);
-  pp->SetJoinNotes({}, wrap_bnl_sel ? Expr{} : pred);
   if (!wrap_bnl_sel) {
-    pp->ApplyJoinCardinality(jce.out_rows, jce.unmatched_left,
-                             jce.unmatched_right, false, false);
+    raw_pp->ApplyJoinCardinality(jce.out_rows, jce.unmatched_left,
+                                 jce.unmatched_right, false, false);
   }
-  pp->PreferBatchNestedLoop();
+  raw_pp->PreferBatchNestedLoop();
   Plan p = wrap_bnl_sel ? WrapSel(std::move(pp), pred) : Plan(std::move(pp));
+  if (wrap_bnl_sel) {
+    if (const auto* sel = dynamic_cast<const SelectionPlan*>(p.get())) {
+      raw_pp->SetJoinNotes({}, sel->Predicate());
+    }
+  } else {
+    raw_pp->SetJoinNotes({}, pred);
+  }
   const double pairs = CrossWorkRows(left) * CrossWorkRows(right);
   const double u_quad =
       (ctx == nullptr || ctx->cardinality_override.has_value())
