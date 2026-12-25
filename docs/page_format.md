@@ -320,14 +320,16 @@ Catalog entries for `<table>` use disjoint 1-byte-tagged subkeys under
   `IndexStats[]` (iff `has_index_stats`): `index_count` (`u16`, `1..256`),
   sorted strictly by `index_name` (no duplicates), each `{index_name: string
   (1..256 B), kind: u8 (0=LSM, 1=bigram search, 2=HNSW), idx_flags: u8 (bit 0
-  is_unique, bit 1 has_prefix_ndv [must be 0 when kind != 0]; bits 2–7 = 0),
+  is_unique, bit 1 has_prefix_ndv [must be 0 when kind != 0], bit 2
+  has_clustering_stats [must be 0 when kind != 0]; bits 3–7 = 0),
   root_pid: u64 (0 iff kind == 2; != 0 && != UINT64_MAX for kind in {0, 1}),
   entry_count: u64 (inclusive of tombstones), live_entries: u64
   (<= entry_count), tombstone_count: u64 (<= entry_count), run_count: u32,
   level_count: u16, size_bytes: u64, prefix_len: u16 (0..32; 0 iff
   !has_prefix_ndv), prefix_ndv: u64[prefix_len] (non-decreasing, each
-  <= row_count)}`. `CreateTable` writes `flags = 0`, `sample_rate = 0.0`,
-  `ext_count = 0`.
+  <= row_count), [iff has_clustering_stats: leaf_pages: u64,
+  clustering_factor: f64 in [0.0, 1.0]]}`. `CreateTable` writes `flags = 0`,
+  `sample_rate = 0.0`, `ext_count = 0`.
 - **`<table>\0C<u16_be col>` — column (`TLSTCOL9`, `0x544C5354434F4C39`,
   `<= 2 MiB`)**:
   `magic` (`u64`), `type` (`ValueType` `u8`), `flags` (`u16`: bit 0

@@ -272,11 +272,24 @@ struct IndexStats {
   uint16_t level_count{0};
   uint64_t size_bytes{0};
   std::vector<uint64_t> prefix_ndv;  // 0..32; empty when kind != kLsm.
+  // Physical clustering correlation magnitude in [0.0, 1.0] (1.0 = clustered
+  // with physical scan order, 0.0 = uncorrelated/scattered) and leaf page
+  // count for kLsm indexes.
+  bool has_clustering_stats{false};
+  uint64_t leaf_page_count{0};
+  double clustering_factor_val{0.0};
 
   [[nodiscard]] double BloatRatio() const noexcept {
     return static_cast<double>(entry_count) /
            static_cast<double>(live_entries > 0 ? live_entries : 1ULL);
   }
+  [[nodiscard]] bool has_clustering_factor() const noexcept {
+    return has_clustering_stats;
+  }
+  [[nodiscard]] double clustering_factor() const noexcept {
+    return clustering_factor_val;
+  }
+  [[nodiscard]] uint64_t leaf_pages() const noexcept { return leaf_page_count; }
   bool operator==(const IndexStats&) const = default;
 };
 

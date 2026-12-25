@@ -130,6 +130,8 @@ class LsmIndex {
   [[nodiscard]] uint64_t ApproximateEntryCount(const PageManager& pm) const;
   // O(1) number of flushed immutable SSTable runs for this index tree.
   [[nodiscard]] size_t RunCount(const PageManager& pm) const;
+  // O(1) estimated leaf page count across memtables and flushed SSTable runs.
+  [[nodiscard]] uint64_t EstimateLeafPages(const PageManager& pm) const;
 
   [[nodiscard]] StatusOr<std::string> ReadVisible(Transaction& txn,
                                                   std::string_view key) const;

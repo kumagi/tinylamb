@@ -956,7 +956,10 @@ TEST(StatsV9CodecTest, MetaBigramCompositeExtendedAndEqualityCompleteness) {
                      .run_count = 2,
                      .level_count = 1,
                      .size_bytes = 4096,
-                     .prefix_ndv = {10, 100}},
+                     .prefix_ndv = {10, 100},
+                     .has_clustering_stats = true,
+                     .leaf_page_count = 3,
+                     .clustering_factor_val = 0.875},
           IndexStats{.index_name = "b_search",
                      .kind = IndexStatKind::kBigramSearch,
                      .root_pid = 12,
@@ -978,6 +981,12 @@ TEST(StatsV9CodecTest, MetaBigramCompositeExtendedAndEqualityCompleteness) {
                         DecodeStatsMetaV9(meta_enc));
   EXPECT_EQ(meta_dec, meta);
   EXPECT_DOUBLE_EQ(meta_dec.index_stats[0].BloatRatio(), 1.2);
+  EXPECT_TRUE(meta_dec.index_stats[0].has_clustering_factor());
+  EXPECT_EQ(meta_dec.index_stats[0].leaf_pages(), 3U);
+  EXPECT_DOUBLE_EQ(meta_dec.index_stats[0].clustering_factor(), 0.875);
+  EXPECT_FALSE(meta_dec.index_stats[1].has_clustering_factor());
+  EXPECT_EQ(meta_dec.index_stats[1].leaf_pages(), 0U);
+  EXPECT_DOUBLE_EQ(meta_dec.index_stats[1].clustering_factor(), 0.0);
   std::string meta_v8 = meta_enc;
   meta_v8[7] = '8';
   EXPECT_EQ(DecodeStatsMetaV9(meta_v8).GetStatus().GetCode(),
@@ -992,6 +1001,23 @@ TEST(StatsV9CodecTest, MetaBigramCompositeExtendedAndEqualityCompleteness) {
     EXPECT_FALSE(EncodeStatsMetaV9(bad).HasValue());
     bad = meta;
     bad.index_stats[1].prefix_ndv = {5};
+    EXPECT_FALSE(EncodeStatsMetaV9(bad).HasValue());
+    bad = meta;
+    bad.index_stats[1].has_clustering_stats = true;
+    EXPECT_FALSE(EncodeStatsMetaV9(bad).HasValue());
+    bad = meta;
+    bad.index_stats[0].clustering_factor_val = 1.5;
+    EXPECT_FALSE(EncodeStatsMetaV9(bad).HasValue());
+    bad = meta;
+    bad.index_stats[0].clustering_factor_val = -0.1;
+    EXPECT_FALSE(EncodeStatsMetaV9(bad).HasValue());
+    bad = meta;
+    bad.index_stats[0].clustering_factor_val =
+        std::numeric_limits<double>::quiet_NaN();
+    EXPECT_FALSE(EncodeStatsMetaV9(bad).HasValue());
+    bad = meta;
+    bad.index_stats[0].has_clustering_stats = false;
+    bad.index_stats[0].leaf_page_count = 2;
     EXPECT_FALSE(EncodeStatsMetaV9(bad).HasValue());
     bad = meta;
     bad.physical->cold_page_count = 6;
@@ -5142,6 +5168,149 @@ TEST(StatsV9CollectionTest, LpBoundMinkowskiDeltaRelaxationSoundness) {
     ASSERT_SUCCESS(ro.PreCommit());
   }
   db->DeleteAll();
+}
+
+TEST(StatsV9CollectionTest, SecondaryIndexClusteringFactorAndLeafPages) {
+  ScopedEnvVar disable_auto_tlcs("TINYLAMB_ANALYZE_AUTO_TLCS", "0");
+  const std::string path = "idx_cluster_v9_" + RandomString(12);
+  const Schema sc(
+      "ic",
+      {Column("id", ValueType::kInt64), Column("rev_id", ValueType::kInt64),
+       Column("grp", ValueType::kInt64), Column("sub", ValueType::kInt64),
+       Column("scat_a", ValueType::kInt64), Column("scat_b", ValueType::kInt64),
+       Column("wide_k", ValueType::kVarChar)});
+
+  auto find_idx = [](const TableStatistics& st,
+                     std::string_view name) -> const IndexStats* {
+    if (st.Indexes() == nullptr) {
+      return nullptr;
+    }
+    for (const IndexStats& is : *st.Indexes()) {
+      if (is.index_name == name) {
+        return &is;
+      }
+    }
+    return nullptr;
+  };
+
+  TableStatistics saved_tlcs(sc);
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(path));
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, sc));
+      ASSERT_SUCCESS(db->CreateIndex(
+          ctx, "ic", IndexSchema("idx_id", {0}, {}, IndexMode::kUnique)));
+      ASSERT_SUCCESS(db->CreateIndex(
+          ctx, "ic", IndexSchema("idx_rev", {1}, {}, IndexMode::kNonUnique)));
+      ASSERT_SUCCESS(db->CreateIndex(
+          ctx, "ic",
+          IndexSchema("idx_comp_cl", {2, 3}, {}, IndexMode::kNonUnique)));
+      ASSERT_SUCCESS(db->CreateIndex(
+          ctx, "ic",
+          IndexSchema("idx_comp_sc", {4, 5}, {}, IndexMode::kNonUnique)));
+      ASSERT_SUCCESS(db->CreateIndex(
+          ctx, "ic", IndexSchema("idx_wide", {6}, {}, IndexMode::kNonUnique)));
+      ASSIGN_OR_ASSERT_FAIL(Table, t2, db->GetTable(ctx, "ic"));
+      for (int64_t i = 0; i < 400; ++i) {
+        const int64_t grp = i / 20;
+        const int64_t sub = i % 20;
+        const int64_t scat_a = (i * 37) % 97;
+        const int64_t scat_b = (i * 53) % 89;
+        char prefix[16];
+        std::snprintf(prefix, sizeof(prefix), "k%06lld_",
+                      static_cast<long long>(i));
+        std::string wide = std::string(prefix) + std::string(280, 'w');
+        ASSERT_SUCCESS(
+            t2.Insert(ctx.txn_, Row({Value(i), Value(400 - i), Value(grp),
+                                     Value(sub), Value(scat_a), Value(scat_b),
+                                     Value(std::move(wide))}))
+                .GetStatus());
+      }
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSERT_SUCCESS(db->RefreshStatistics(ctx, "ic"));
+      ASSIGN_OR_ASSERT_FAIL(TableStatistics, st, db->GetStatistics(ctx, "ic"));
+      const IndexStats* s_id = find_idx(st, "idx_id");
+      const IndexStats* s_rev = find_idx(st, "idx_rev");
+      const IndexStats* s_cl = find_idx(st, "idx_comp_cl");
+      const IndexStats* s_sc = find_idx(st, "idx_comp_sc");
+      const IndexStats* s_wide = find_idx(st, "idx_wide");
+      ASSERT_NE(s_id, nullptr);
+      ASSERT_NE(s_rev, nullptr);
+      ASSERT_NE(s_cl, nullptr);
+      ASSERT_NE(s_sc, nullptr);
+      ASSERT_NE(s_wide, nullptr);
+
+      EXPECT_TRUE(s_id->has_clustering_factor());
+      EXPECT_GE(s_id->leaf_pages(), 1U);
+      EXPECT_NEAR(s_id->clustering_factor(), 1.0, 1e-6);
+
+      EXPECT_TRUE(s_rev->has_clustering_factor());
+      EXPECT_GE(s_rev->leaf_pages(), 1U);
+      EXPECT_NEAR(s_rev->clustering_factor(), 1.0, 1e-6);
+
+      EXPECT_TRUE(s_cl->has_clustering_factor());
+      EXPECT_GE(s_cl->leaf_pages(), 1U);
+      EXPECT_NEAR(s_cl->clustering_factor(), 1.0, 1e-6);
+
+      EXPECT_TRUE(s_sc->has_clustering_factor());
+      EXPECT_GE(s_sc->leaf_pages(), 1U);
+      EXPECT_LT(s_sc->clustering_factor(), 0.25);
+
+      // Wide VARCHAR key column (>256 B) is elided in row_sample_, exercising
+      // the bounded direct LSM walk fallback and multi-page leaf_pages count.
+      EXPECT_TRUE(s_wide->has_clustering_factor());
+      EXPECT_GE(s_wide->leaf_pages(), 3U);
+      EXPECT_NEAR(s_wide->clustering_factor(), 1.0, 1e-6);
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+
+    // Compact to TLCS and re-run ANALYZE (TLCS shortcut path).
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSERT_SUCCESS(db->CompactTableToTlcs(ctx, "ic", true, false));
+      ASSERT_SUCCESS(db->RefreshStatistics(ctx, "ic"));
+      ASSIGN_OR_ASSERT_FAIL(TableStatistics, st, db->GetStatistics(ctx, "ic"));
+      const IndexStats* s_cl = find_idx(st, "idx_comp_cl");
+      const IndexStats* s_sc = find_idx(st, "idx_comp_sc");
+      ASSERT_NE(s_cl, nullptr);
+      ASSERT_NE(s_sc, nullptr);
+      EXPECT_TRUE(s_cl->has_clustering_factor());
+      EXPECT_NEAR(s_cl->clustering_factor(), 1.0, 1e-6);
+      EXPECT_TRUE(s_sc->has_clustering_factor());
+      EXPECT_LT(s_sc->clustering_factor(), 0.25);
+      saved_tlcs = std::move(st);
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+    ASSERT_SUCCESS(
+        db->WriteCheckpoint(/*allow_auto_compaction=*/false).GetStatus());
+  }
+
+  // Reopen confirms TLSTMET9 persistence of clustering_factor() & leaf_pages().
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, reopened,
+                          Database::Create(path));
+    {
+      TransactionContext ro = reopened->BeginReadOnlyContext();
+      ASSIGN_OR_ASSERT_FAIL(TableStatistics, after,
+                            reopened->GetStatistics(ro, "ic"));
+      EXPECT_EQ(after, saved_tlcs);
+      const IndexStats* s_cl = find_idx(after, "idx_comp_cl");
+      const IndexStats* s_wide = find_idx(after, "idx_wide");
+      ASSERT_NE(s_cl, nullptr);
+      ASSERT_NE(s_wide, nullptr);
+      EXPECT_TRUE(s_cl->has_clustering_factor());
+      EXPECT_NEAR(s_cl->clustering_factor(), 1.0, 1e-6);
+      EXPECT_GE(s_wide->leaf_pages(), 3U);
+      ASSERT_SUCCESS(ro.PreCommit());
+    }
+    reopened->DeleteAll();
+  }
 }
 
 }  // namespace tinylamb

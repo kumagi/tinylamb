@@ -47,6 +47,7 @@
 #include "expression/expression.hpp"
 #include "expression/in_expression.hpp"
 #include "expression/unary_expression.hpp"
+#include "index/lsm_index.hpp"
 #include "page/page_manager.hpp"
 #include "table/iterator.hpp"
 #include "table/lstable_bridge.hpp"
@@ -10674,6 +10675,9 @@ struct SampledRow {
   // Non-sticky per-row truncation bitset (empty when no cell was truncated);
   // evicted together with `row` when replaced in the reservoir.
   std::vector<uint8_t> trunc_mask;
+  // Monotonic physical scan ordinal used to order finalized sample rows in
+  // physical table scan order (zero extra I/O for composite index clustering).
+  uint64_t phys_ord{0};
 };
 
 void ClearMaskBit(std::vector<uint8_t>* mask, size_t col) noexcept {
@@ -10787,6 +10791,9 @@ std::shared_ptr<const RowSampleData> FinalizeRowSample(
       }
     }
   }
+  // Preserve physical scan order so composite-index clustering correlation can
+  // be measured directly from the uniform row sample without extra I/O.
+  std::ranges::stable_sort(sampled, {}, &SampledRow::phys_ord);
   auto trunc_bytes_for = [&](size_t nrows, bool any_t) noexcept -> size_t {
     if (!any_t || nrows == 0) {
       return 0;
@@ -10817,7 +10824,7 @@ std::shared_ptr<const RowSampleData> FinalizeRowSample(
     row_has_trunc.push_back(has_t ? uint8_t{1} : uint8_t{0});
     total_bytes += scratch.size();
   }
-  auto fits_budget = [&](size_t count) -> bool {
+  auto fits_budget = [&](std::span<const size_t> order, size_t count) -> bool {
     if (count == 0) {
       return false;
     }
@@ -10827,8 +10834,9 @@ std::shared_ptr<const RowSampleData> FinalizeRowSample(
     bool cur_any_trunc = false;
     size_t flushed_total = 0;
     for (size_t i = 0; i < count; ++i) {
-      const size_t rb = row_bytes[i];
-      const bool rt = row_has_trunc[i] != 0;
+      const size_t idx = order[i];
+      const size_t rb = row_bytes[idx];
+      const bool rt = row_has_trunc[idx] != 0;
       const bool next_any = cur_any_trunc || rt;
       const size_t next_rt = trunc_bytes_for(cur_rows + 1, next_any);
       if (cur_rows > 0 &&
@@ -10855,16 +10863,17 @@ std::shared_ptr<const RowSampleData> FinalizeRowSample(
            last_sz <= kMaxRowSampleChunkBytes &&
            flushed_total <= kMaxRowSampleTotalBytes - last_sz;
   };
-  if (!fits_budget(sampled.size())) {
+  std::vector<size_t> order(sampled.size());
+  std::iota(order.begin(), order.end(), size_t{0});
+  if (!fits_budget(order, order.size())) {
     // Uniformly shuffle once, then downsample by shrinking target count
-    // (never skipping individual wide rows) to preserve unbiasedness.
-    for (size_t i = sampled.size(); i > 1; --i) {
+    // (never skipping individual wide rows) to preserve unbiasedness, and
+    // restore physical scan order across the surviving subset.
+    for (size_t i = order.size(); i > 1; --i) {
       const auto j =
           static_cast<size_t>(platform::UniformInt<uint64_t>(*rng, 0, i - 1));
       if (j != i - 1) {
-        std::swap(sampled[i - 1], sampled[j]);
-        std::swap(row_bytes[i - 1], row_bytes[j]);
-        std::swap(row_has_trunc[i - 1], row_has_trunc[j]);
+        std::swap(order[i - 1], order[j]);
       }
     }
     const size_t usable =
@@ -10873,29 +10882,36 @@ std::shared_ptr<const RowSampleData> FinalizeRowSample(
             : 0;
     size_t keep =
         total_bytes > 0
-            ? std::min(sampled.size() - 1, static_cast<size_t>(std::floor(
-                                               Dbl(sampled.size()) *
-                                               Dbl(usable) / Dbl(total_bytes))))
+            ? std::min(order.size() - 1,
+                       static_cast<size_t>(std::floor(
+                           Dbl(order.size()) * Dbl(usable) / Dbl(total_bytes))))
             : 0;
-    while (keep > 0 && !fits_budget(keep)) {
+    while (keep > 0) {
+      std::vector<size_t> sorted_keep(
+          order.begin(), order.begin() + static_cast<ptrdiff_t>(keep));
+      std::ranges::sort(sorted_keep);
+      if (fits_budget(sorted_keep, sorted_keep.size())) {
+        order = std::move(sorted_keep);
+        break;
+      }
       keep = (keep * 7) / 8;
     }
     if (keep == 0) {
       return nullptr;
     }
-    sampled.resize(keep);
   }
   auto data = std::make_shared<RowSampleData>();
-  data->rows.reserve(sampled.size());
-  for (size_t r = 0; r < sampled.size(); ++r) {
-    if (row_has_trunc[r] != 0) {
+  data->rows.reserve(order.size());
+  for (size_t r = 0; r < order.size(); ++r) {
+    const size_t idx = order[r];
+    if (row_has_trunc[idx] != 0) {
       for (size_t c = 0; c < col_count; ++c) {
-        if (IsMaskBitSet(sampled[r].trunc_mask, c)) {
+        if (IsMaskBitSet(sampled[idx].trunc_mask, c)) {
           data->MarkCellTruncated(r, c, col_count);
         }
       }
     }
-    data->rows.push_back(std::move(sampled[r].row));
+    data->rows.push_back(std::move(sampled[idx].row));
   }
   data->elided_col_mask = std::move(elided_mask);
   data->NormalizeMask();
@@ -11285,6 +11301,144 @@ uint64_t EstimatePrefixNdvFromSample(const RowSampleData& sample,
       hashes.size(), distinct, singletons, repeats));
 }
 
+double SpearmanAbsFromRanks(std::span<const size_t> phys_ranks) noexcept {
+  const size_t n = phys_ranks.size();
+  if (n < 2) {
+    return 1.0;
+  }
+  long double sum_d2 = 0.0L;
+  for (size_t i = 0; i < n; ++i) {
+    const long double diff =
+        static_cast<long double>(i) - static_cast<long double>(phys_ranks[i]);
+    sum_d2 += diff * diff;
+  }
+  const long double dn = static_cast<long double>(n);
+  const long double denom = dn * ((dn * dn) - 1.0L);
+  if (!(denom > 0.0L)) {
+    return 1.0;
+  }
+  const long double rho = 1.0L - ((6.0L * sum_d2) / denom);
+  return std::isfinite(rho)
+             ? std::clamp(std::fabs(static_cast<double>(rho)), 0.0, 1.0)
+             : 0.0;
+}
+
+double ComputeIndexClusteringFactor(
+    Transaction& txn, const Index& idx, const RowSampleData* row_sample,
+    size_t col_count, uint64_t row_count,
+    const FlatHashMap<page_id_t, uint32_t>& page_order) {
+  if (row_count <= 1 || idx.sc_.key_.empty()) {
+    return 1.0;
+  }
+  // Primary zero-I/O path: compute exact composite-key Spearman |rho| over the
+  // physical-order uniform row sample (works for both heap and TLCS tables).
+  if (row_sample != nullptr && row_sample->rows.size() >= 2) {
+    bool all_cols_ok = true;
+    for (const slot_t kc : idx.sc_.key_) {
+      if (kc >= col_count || row_sample->IsColumnElided(kc)) {
+        all_cols_ok = false;
+        break;
+      }
+    }
+    if (all_cols_ok) {
+      const bool any_trunc = row_sample->HasAnyCellTruncated();
+      std::vector<std::pair<std::string, size_t>> keyed;
+      keyed.reserve(row_sample->rows.size());
+      bool width_ok = true;
+      for (size_t r = 0; r < row_sample->rows.size(); ++r) {
+        const Row& row = row_sample->rows[r];
+        if (row.Count() < col_count) {
+          width_ok = false;
+          break;
+        }
+        bool row_trunc = false;
+        if (any_trunc) {
+          for (const slot_t kc : idx.sc_.key_) {
+            if (row_sample->IsCellTruncated(r, kc, col_count)) {
+              row_trunc = true;
+              break;
+            }
+          }
+        }
+        if (row_trunc) {
+          continue;
+        }
+        keyed.emplace_back(idx.GenerateKey(row), keyed.size());
+      }
+      if (width_ok && keyed.size() >= 2 &&
+          keyed.size() * 2 >= row_sample->rows.size()) {
+        std::ranges::sort(keyed);
+        std::vector<size_t> phys_ranks;
+        phys_ranks.reserve(keyed.size());
+        for (const auto& [k, pr] : keyed) {
+          phys_ranks.push_back(pr);
+        }
+        return SpearmanAbsFromRanks(phys_ranks);
+      }
+    }
+  }
+  // Bounded fallback walk on the LSM index when key columns were elided or
+  // truncated in `row_sample` (e.g. wide VARCHAR keys > 256 B).
+  constexpr size_t kMaxDirectClusterWalkEntries = 4096;
+  LsmIndex lsm(idx.Root());
+  LsmIndexIterator it = lsm.Begin(txn);
+  std::vector<uint64_t> phys_keys;
+  phys_keys.reserve(std::min<size_t>(static_cast<size_t>(row_count),
+                                     kMaxDirectClusterWalkEntries));
+  for (size_t walked = 0; walked < kMaxDirectClusterWalkEntries && it.IsValid();
+       ++walked, ++it) {
+    RowPosition pos;
+    bool got_pos = false;
+    if (!idx.StoresSingleValue()) {
+      const std::string_view kv = it.KeyView();
+      if (kv.size() >= 1 + RowPosition::Size() &&
+          static_cast<uint8_t>(kv[kv.size() - 1 - RowPosition::Size()]) ==
+              LsmIndex::kSqlCompositePosTag) {
+        got_pos = LsmIndex::DecodeSqlCompositePos(
+            kv.substr(kv.size() - 1 - RowPosition::Size()), &pos);
+      }
+      if (!got_pos) {
+        std::string ignored;
+        got_pos = LsmIndex::DecodeNonUniqueKey(kv, &ignored, &pos);
+      }
+    } else {
+      const std::string_view val =
+          it.HasCachedEntry() ? it.CachedValue(it.idx_) : std::string_view{};
+      std::string owned;
+      std::string_view raw = val;
+      if (raw.empty()) {
+        owned = it.Value();
+        raw = owned;
+      }
+      if (raw.size() >= RowPosition::Size()) {
+        pos.Deserialize(raw.data());
+        got_pos = true;
+      }
+    }
+    if (!got_pos) {
+      continue;
+    }
+    uint64_t pseq = pos.page_id;
+    if (const auto pit = page_order.find(pos.page_id);
+        pit != page_order.end()) {
+      pseq = pit->second;
+    }
+    phys_keys.push_back((pseq << 16U) | static_cast<uint64_t>(pos.slot));
+  }
+  if (phys_keys.size() < 2) {
+    return 1.0;
+  }
+  std::vector<size_t> by_phys(phys_keys.size());
+  std::iota(by_phys.begin(), by_phys.end(), size_t{0});
+  std::ranges::stable_sort(
+      by_phys, [&](size_t a, size_t b) { return phys_keys[a] < phys_keys[b]; });
+  std::vector<size_t> phys_ranks(phys_keys.size());
+  for (size_t rank = 0; rank < by_phys.size(); ++rank) {
+    phys_ranks[by_phys[rank]] = rank;
+  }
+  return SpearmanAbsFromRanks(phys_ranks);
+}
+
 Status PopulatePhysicalIndexAndSynopsisStats(
     Transaction& txn, const Table& target,
     const std::vector<Table::ScanMorsel>* prebuilt_morsels,
@@ -11298,10 +11452,13 @@ Status PopulatePhysicalIndexAndSynopsisStats(
   PageManager* pm = txn.GetPageManager();
   PhysicalTableStats phys;
   bool has_non_stub_rows = false;
+  FlatHashMap<page_id_t, uint32_t> page_order;
+  uint32_t next_page_seq = 0;
   auto inspect_pid = [&](page_id_t pid) {
     if (pid == 0 || pm == nullptr) {
       return;
     }
+    page_order.try_emplace(pid, next_page_seq++);
     if (pm->IsPageEvicted(pid)) {
       ++phys.heap_page_count;
       ++phys.cold_page_count;
@@ -11539,6 +11696,11 @@ Status PopulatePhysicalIndexAndSynopsisStats(
       ndv = std::clamp<uint64_t>(std::max(ndv, col_ndv), floor_ndv, row_count);
       is.prefix_ndv.push_back(ndv);
     }
+    is.has_clustering_stats = true;
+    is.leaf_page_count =
+        pm != nullptr ? LsmIndex(idx.Root()).EstimateLeafPages(*pm) : 0;
+    is.clustering_factor_val = ComputeIndexClusteringFactor(
+        txn, idx, row_sample, col_count, row_count, page_order);
     idx_stats.push_back(std::move(is));
   }
   for (size_t i = 0; i < target.SearchIndexCount(); ++i) {
@@ -13467,6 +13629,7 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
     uint64_t row_sample_seen{0};
     std::mt19937_64 row_rng{kStatsRngSeed ^ 0x517CC1B727220A95ULL};
     StatsMemoryTracker mem;
+    size_t worker_idx{0};
     size_t scanned_rows{0};
     Status status{Status::kSuccess};
 
@@ -13683,6 +13846,7 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
   for (size_t w = 0; w < nworkers; ++w) {
     const uint64_t salt = U64(w) * 0xBF58476D1CE4E5B9ULL;
     workers[w].mem = StatsMemoryTracker(effective_grant);
+    workers[w].worker_idx = w;
     workers[w].row_rng.seed(kStatsRngSeed ^ 0x517CC1B727220A95ULL ^ salt);
     workers[w].collectors.reserve(col_count);
     workers[w].vector_reservoirs.resize(col_count);
@@ -13728,8 +13892,12 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
         // compact cells on acceptance and record truncated columns.
         if (row_sample_cap > 0) {
           ++ws.row_sample_seen;
+          const uint64_t phys_ord =
+              (static_cast<uint64_t>(ws.worker_idx) << 40U) |
+              static_cast<uint64_t>(ws.scanned_rows);
           if (ws.row_sample.size() < row_sample_cap) {
             SampledRow compacted = CompactRowForSample(row, is_vector_col);
+            compacted.phys_ord = phys_ord;
             ws.row_sample_mem_bytes += EstimateSampleRowMemoryBytes(compacted);
             ws.row_sample.push_back(std::move(compacted));
           } else {
@@ -13740,6 +13908,7 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
               const size_t old_b =
                   EstimateSampleRowMemoryBytes(ws.row_sample[idx]);
               SampledRow compacted = CompactRowForSample(row, is_vector_col);
+              compacted.phys_ord = phys_ord;
               const size_t new_b = EstimateSampleRowMemoryBytes(compacted);
               ws.row_sample_mem_bytes = (ws.row_sample_mem_bytes >= old_b
                                              ? ws.row_sample_mem_bytes - old_b
@@ -16058,12 +16227,20 @@ StatusOr<std::string> EncodeStatsMetaV9(const StatisticsMetaV9& meta) {
             ? (idx.root_pid == 0)
             : (idx.root_pid != 0 &&
                idx.root_pid != std::numeric_limits<uint64_t>::max());
+    const bool cluster_ok =
+        idx.has_clustering_stats
+            ? (idx.kind == IndexStatKind::kLsm &&
+               std::isfinite(idx.clustering_factor_val) &&
+               idx.clustering_factor_val >= 0.0 &&
+               idx.clustering_factor_val <= 1.0)
+            : (idx.leaf_page_count == 0 && idx.clustering_factor_val == 0.0);
     if (idx.index_name.empty() || idx.index_name.size() > 256 ||
         (i > 0 && idx.index_name <= meta.index_stats[i - 1].index_name) ||
         kind_u > 2 || !pid_ok || idx.live_entries > idx.entry_count ||
         idx.tombstone_count > idx.entry_count ||
         idx.prefix_ndv.size() > kMaxIndexPrefixLen ||
-        (idx.kind != IndexStatKind::kLsm && !idx.prefix_ndv.empty())) {
+        (idx.kind != IndexStatKind::kLsm && !idx.prefix_ndv.empty()) ||
+        !cluster_ok) {
       return StatusError(StatusCode::kInvalidArgument,
                          "TLSTMET9 invalid IndexStats entry");
     }
@@ -16100,6 +16277,7 @@ StatusOr<std::string> EncodeStatsMetaV9(const StatisticsMetaV9& meta) {
       uint8_t idx_flags = 0;
       if (idx.is_unique) idx_flags |= 0x01U;
       if (!idx.prefix_ndv.empty()) idx_flags |= 0x02U;
+      if (idx.has_clustering_stats) idx_flags |= 0x04U;
       enc << std::string_view(idx.index_name) << static_cast<uint8_t>(idx.kind)
           << idx_flags << idx.root_pid << idx.entry_count << idx.live_entries
           << idx.tombstone_count << idx.run_count
@@ -16107,6 +16285,9 @@ StatusOr<std::string> EncodeStatsMetaV9(const StatisticsMetaV9& meta) {
           << static_cast<slot_t>(idx.prefix_ndv.size());
       for (const uint64_t ndv : idx.prefix_ndv) {
         enc << ndv;
+      }
+      if (idx.has_clustering_stats) {
+        enc << idx.leaf_page_count << idx.clustering_factor_val;
       }
     }
   }
@@ -16187,13 +16368,14 @@ StatusOr<StatisticsMetaV9> DecodeStatsMetaV9(std::string_view encoded) {
             idx.index_name.size() > 256 ||
             (!m.index_stats.empty() &&
              idx.index_name <= m.index_stats.back().index_name) ||
-            kind_u > 2 || (idx_flags & ~uint8_t{0x03U}) != 0) {
+            kind_u > 2 || (idx_flags & ~uint8_t{0x07U}) != 0) {
           return StatusError(StatusCode::kCorrupt,
                              "TLSTMET9 invalid IndexStats header");
         }
         idx.kind = static_cast<IndexStatKind>(kind_u);
         idx.is_unique = (idx_flags & 0x01U) != 0;
         const bool has_prefix = (idx_flags & 0x02U) != 0;
+        const bool has_cluster = (idx_flags & 0x04U) != 0;
         idx.level_count = level_u;
         const bool pid_ok =
             idx.kind == IndexStatKind::kHnsw
@@ -16203,6 +16385,7 @@ StatusOr<StatisticsMetaV9> DecodeStatsMetaV9(std::string_view encoded) {
         if (!pid_ok || idx.live_entries > idx.entry_count ||
             idx.tombstone_count > idx.entry_count ||
             (has_prefix && idx.kind != IndexStatKind::kLsm) ||
+            (has_cluster && idx.kind != IndexStatKind::kLsm) ||
             (prefix_len == 0) == has_prefix ||
             prefix_len > kMaxIndexPrefixLen) {
           return StatusError(StatusCode::kCorrupt,
@@ -16218,6 +16401,16 @@ StatusOr<StatisticsMetaV9> DecodeStatsMetaV9(std::string_view encoded) {
                                "TLSTMET9 invalid IndexStats prefix_ndv");
           }
           idx.prefix_ndv.push_back(ndv);
+        }
+        if (has_cluster) {
+          dec >> idx.leaf_page_count >> idx.clustering_factor_val;
+          if (dec.Failed() || !std::isfinite(idx.clustering_factor_val) ||
+              idx.clustering_factor_val < 0.0 ||
+              idx.clustering_factor_val > 1.0) {
+            return StatusError(StatusCode::kCorrupt,
+                               "TLSTMET9 invalid IndexStats clustering stats");
+          }
+          idx.has_clustering_stats = true;
         }
         m.index_stats.push_back(std::move(idx));
       }
@@ -17514,14 +17707,16 @@ void StreamingStatsCollector::AddRow(const Row& row) {
   if (impl_->row_sample_cap > 0 && row.Count() == impl_->collectors.size()) {
     ++impl_->row_sample_seen;
     if (impl_->row_sample.size() < impl_->row_sample_cap) {
-      impl_->StoreSampleRow(impl_->row_sample.size(),
-                            CompactRowForSample(row, impl_->is_vector_col));
+      SampledRow compacted = CompactRowForSample(row, impl_->is_vector_col);
+      compacted.phys_ord = impl_->row_count;
+      impl_->StoreSampleRow(impl_->row_sample.size(), std::move(compacted));
     } else {
       const uint64_t slot = platform::UniformInt<uint64_t>(
           impl_->row_rng, 0, impl_->row_sample_seen - 1);
       if (slot < impl_->row_sample_cap) {
-        impl_->StoreSampleRow(static_cast<size_t>(slot),
-                              CompactRowForSample(row, impl_->is_vector_col));
+        SampledRow compacted = CompactRowForSample(row, impl_->is_vector_col);
+        compacted.phys_ord = impl_->row_count;
+        impl_->StoreSampleRow(static_cast<size_t>(slot), std::move(compacted));
       }
     }
   }
@@ -17586,7 +17781,8 @@ void StreamingStatsCollector::EndRow() {
   impl_->StoreSampleRow(
       impl_->pending_sample_slot,
       SampledRow{.row = Row(std::move(impl_->pending_sample_cells)),
-                 .trunc_mask = std::move(impl_->pending_sample_trunc)});
+                 .trunc_mask = std::move(impl_->pending_sample_trunc),
+                 .phys_ord = impl_->row_count});
   impl_->pending_sample_cells.clear();
   impl_->pending_sample_trunc.clear();
 }
