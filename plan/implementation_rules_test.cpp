@@ -2187,11 +2187,12 @@ TEST_F(ImplementationRulesTest,
   const BestPlan ch{.plan = leaf, .cost = 1000.0, .estimated_rows = 10000.0};
   const Expression k = ColumnValueExp(ColumnName("t", "k"));
   const Expression v = ColumnValueExp(ColumnName("t", "v"));
-  auto make_le = [&](GroupId gl, PartialAggMode mode) {
+  auto make_le = [&](GroupId gl, PartialAggMode mode,
+                     const std::string& elem_type = "FLOAT64") {
     auto sum =
         std::make_shared<AggregateExpression>(AggregationType::kSum, v, false);
     sum->SetPartialMode(mode);
-    sum->SetArrayElementSqlType("FLOAT64");
+    sum->SetArrayElementSqlType(elem_type);
     return LogicalExpression{
         .operation = LogicalOperator::kAggregation,
         .children = {gl},
@@ -2218,14 +2219,139 @@ TEST_F(ImplementationRulesTest,
   const auto fin = FindRule("aggregation")
                        .Apply(m, ga, make_le(gl, PartialAggMode::kFinal), {ch},
                               PhysicalProperties{}, rctx);
+  const auto bignum =
+      FindRule("aggregation")
+          .Apply(m, ga, make_le(gl, PartialAggMode::kPartial, "BIGNUMERIC"),
+                 {ch}, PhysicalProperties{}, rctx);
 
   ASSERT_FALSE(plain.empty());
   ASSERT_FALSE(partial.empty());
   ASSERT_FALSE(combine.empty());
   ASSERT_FALSE(fin.empty());
-  EXPECT_GE(partial[0].local_cost, plain[0].local_cost * 3.0);
-  EXPECT_DOUBLE_EQ(combine[0].local_cost, partial[0].local_cost);
-  EXPECT_GE(fin[0].local_cost, plain[0].local_cost * 3.0);
+  ASSERT_FALSE(bignum.empty());
+  // Compact PartialAggMode executes natively on CompactState without a 4x
+  // penalty, retaining only small codec/decode overhead above plain kNone.
+  EXPECT_GE(partial[0].local_cost, plain[0].local_cost);
+  EXPECT_LT(partial[0].local_cost, plain[0].local_cost * 1.25);
+  EXPECT_GE(combine[0].local_cost, partial[0].local_cost);
+  EXPECT_LT(combine[0].local_cost, plain[0].local_cost * 1.25);
+  EXPECT_GE(fin[0].local_cost, plain[0].local_cost);
+  EXPECT_LT(fin[0].local_cost, plain[0].local_cost * 1.25);
+  // Non-compact PartialAggMode (e.g. BIGNUMERIC) still pays fallback pricing.
+  EXPECT_GE(bignum[0].local_cost, plain[0].local_cost * 3.0);
+}
+
+TEST_F(ImplementationRulesTest,
+       EagerAggWinsForSumAndAvgOn300xReducingPkFkStarJoin) {
+  auto make_stats = [](const Schema& sc, size_t rows,
+                       const std::vector<size_t>& ndvs) {
+    TableStatistics ts(sc);
+    std::vector<ColumnStats> cols;
+    cols.reserve(sc.ColumnCount());
+    for (size_t i = 0; i < sc.ColumnCount(); ++i) {
+      const ValueType vt = sc.GetColumn(i).Type();
+      cols.push_back(
+          ColumnStats::FromRawParts(vt, rows, 0, ndvs[i], {}, {}, {}, {}, 0.0));
+    }
+    ts.Assign(rows, std::move(cols));
+    return std::make_shared<TableStatistics>(std::move(ts));
+  };
+
+  auto optimize_star = [&](AggregationType agg_type, size_t fact_rows,
+                           size_t dim_rows, size_t fact_fk_ndv) -> Plan {
+    const std::string suffix = RandomString();
+    TransactionContext tx = db_->BeginContext();
+    const Schema fact_sc(
+        "fact_" + suffix,
+        {Column("dim_id", ValueType::kInt64, Constraint(Constraint::kNotNull)),
+         Column("val", ValueType::kDouble, Constraint(Constraint::kNotNull))});
+    const Schema dim_sc(
+        "dim_" + suffix,
+        {Column("id", ValueType::kInt64, Constraint(Constraint::kPrimaryKey)),
+         Column("cat", ValueType::kInt64, Constraint(Constraint::kNotNull))});
+    auto ft = db_->CreateTable(tx, fact_sc);
+    auto dt = db_->CreateTable(tx, dim_sc);
+    EXPECT_SUCCESS(ft.GetStatus());
+    EXPECT_SUCCESS(dt.GetStatus());
+    EXPECT_SUCCESS(tx.PreCommit());
+
+    auto fact_tbl = std::make_shared<Table>(ft.Value());
+    auto dim_tbl = std::make_shared<Table>(dt.Value());
+    auto fact_st = make_stats(fact_sc, fact_rows, {fact_fk_ndv, fact_rows});
+    auto dim_st = make_stats(dim_sc, dim_rows,
+                             {dim_rows, std::min<size_t>(dim_rows, 10)});
+
+    const Expression join_pred = BinaryExpressionExp(
+        ColumnValueExp(ColumnName("f", "dim_id")), BinaryOperation::kEquals,
+        ColumnValueExp(ColumnName("d", "id")));
+    Memo memo;
+    const GroupId gj = memo.Build({"f", "d"}, {{join_pred, {"f", "d"}}});
+    memo.SetTableSchemas({{"f", fact_sc}, {"d", dim_sc}});
+    memo.SetTableUniqueKeys({{"d", {{"d.id"}}}});
+    const GroupId root = memo.EnsureDerivedGroup({"f", "d"}, "agg");
+    auto agg_expr = std::make_shared<AggregateExpression>(
+        agg_type, ColumnValueExp(ColumnName("f", "val")), /*distinct=*/false);
+    memo.AddExpression(
+        root,
+        LogicalExpression{
+            .operation = LogicalOperator::kAggregation,
+            .children = {gj},
+            .target_list = {
+                NamedExpression("cat", ColumnValueExp(ColumnName("d", "cat"))),
+                NamedExpression("m", std::move(agg_expr))},
+            .grouping_sets = {ColumnValueExp(ColumnName("d", "cat"))}});
+
+    RuleContext rctx;
+    rctx.tables = {{"f", fact_tbl}, {"d", dim_tbl}};
+    rctx.statistics = {{"f", fact_st}, {"d", dim_st}};
+    rctx.effective_dop = 4;
+    rctx.operator_memory_budget_bytes = size_t{64} << 20;
+
+    const auto rules = cascades::RuleSet::Default();
+    const auto impl_rules = DefaultImplementationRules();
+    cascades::SearchEngine search(std::move(memo), rules);
+    auto best = search.Optimize(root, PhysicalProperties{}, impl_rules, rctx);
+    EXPECT_TRUE(best.has_value());
+    return best.has_value() ? best->plan : nullptr;
+  };
+
+  auto contains_partial_and_final = [](const Plan& plan) {
+    if (!plan) return false;
+    std::ostringstream oss;
+    plan->Dump(oss, 0);
+    const std::string text = oss.str();
+    return text.find("PARTIAL") != std::string::npos &&
+           text.find("FINAL") != std::string::npos;
+  };
+
+  // 300x-reducing PK-FK star join (300,000 fact rows -> 1,000 dim PKs):
+  // EagerAgg(SUM) and EagerAgg(AVG) must both win!
+  const Plan sum_300x =
+      optimize_star(AggregationType::kSum, 300000, 1000, 1000);
+  const Plan avg_300x =
+      optimize_star(AggregationType::kAvg, 300000, 1000, 1000);
+  ASSERT_NE(sum_300x, nullptr);
+  ASSERT_NE(avg_300x, nullptr);
+  EXPECT_TRUE(contains_partial_and_final(sum_300x)) << [&] {
+    std::ostringstream oss;
+    sum_300x->Dump(oss, 0);
+    return oss.str();
+  }();
+  EXPECT_TRUE(contains_partial_and_final(avg_300x)) << [&] {
+    std::ostringstream oss;
+    avg_300x->Dump(oss, 0);
+    return oss.str();
+  }();
+
+  // Non-reducing 1:1 join (10,000 fact rows -> 10,000 distinct dim PKs):
+  // EagerAgg must NOT trigger spuriously.
+  const Plan sum_1x = optimize_star(AggregationType::kSum, 10000, 10000, 10000);
+  ASSERT_NE(sum_1x, nullptr);
+  EXPECT_FALSE(contains_partial_and_final(sum_1x)) << [&] {
+    std::ostringstream oss;
+    sum_1x->Dump(oss, 0);
+    return oss.str();
+  }();
 }
 
 TEST_F(ImplementationRulesTest,

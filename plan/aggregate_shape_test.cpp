@@ -1646,4 +1646,103 @@ TEST_F(AggregateShapeTest, SumPreservesUnsignedAndPartialAggSchemaTypes) {
   EXPECT_EQ(out.GetColumn(15).Type(), ValueType::kNumeric);
 }
 
+TEST_F(AggregateShapeTest, EagerAggStarJoinSumAvgExactnessAndOocSpill) {
+  TransactionContext setup = database_->BeginContext();
+  SqlEngine engine(*database_);
+  auto run = [&](TransactionContext& ctx, const std::string& sql) {
+    std::vector<Row> out;
+    StatusOr<Executor> exec = engine.Prepare(ctx, sql);
+    EXPECT_TRUE(exec.HasValue()) << sql << " -> " << engine.LastError();
+    if (!exec.HasValue()) return out;
+    Row row;
+    while (exec.Value()->Next(&row, nullptr)) {
+      out.push_back(row);
+      row = Row();
+    }
+    EXPECT_EQ(exec.Value()->GetStatus(), Status::kSuccess) << sql;
+    return out;
+  };
+  (void)run(setup,
+            "CREATE TABLE ea_dim (id INT64 PRIMARY KEY, cat INT64 NOT NULL);");
+  (void)run(setup,
+            "CREATE TABLE ea_fact (dim_id INT64 NOT NULL, xi INT64, "
+            "xd FLOAT64);");
+  for (int64_t d = 0; d < 10; ++d) {
+    (void)run(setup, "INSERT INTO ea_dim VALUES (" + std::to_string(d) + ", " +
+                         std::to_string(d % 3) + ");");
+  }
+  // 3,000 fact rows across 10 dim PKs (300x reduction) with ExactF64Sum
+  // cancellation (1e16 + 1.0 - 1e16 = 1.0) and NULL values.
+  {
+    ASSIGN_OR_ASSERT_FAIL(Table, ft, database_->GetTable(setup, "ea_fact"));
+    for (int64_t i = 0; i < 3000; ++i) {
+      const int64_t dim_id = i % 10;
+      const int64_t rep = i / 10;
+      Value xi = (rep == 0) ? Value() : Value(rep);
+      Value xd;
+      if (rep == 0) {
+        xd = Value(1e16);
+      } else if (rep == 1) {
+        xd = Value(1.0);
+      } else if (rep == 2) {
+        xd = Value(-1e16);
+      } else if (rep == 3) {
+        xd = Value();
+      } else {
+        xd = Value(0.0);
+      }
+      ASSERT_SUCCESS(
+          ft.Insert(setup.txn_, Row({Value(dim_id), xi, xd})).GetStatus());
+    }
+  }
+  (void)run(setup, "ANALYZE TABLE ea_dim;");
+  (void)run(setup, "ANALYZE TABLE ea_fact;");
+  ASSERT_SUCCESS(setup.PreCommit());
+
+  const std::string sql =
+      "SELECT d.cat, SUM(f.xi), AVG(f.xi), SUM(f.xd), AVG(f.xd), COUNT(*) "
+      "FROM ea_fact f JOIN ea_dim d ON f.dim_id = d.id "
+      "GROUP BY d.cat ORDER BY d.cat;";
+
+  TransactionContext ro = database_->BeginReadOnlyContext();
+  std::string explain;
+  for (const Row& r : run(ro, "EXPLAIN " + sql)) {
+    explain += r[0].AsString() + "\n";
+  }
+  EXPECT_NE(explain.find("PARTIAL"), std::string::npos) << explain;
+  EXPECT_NE(explain.find("FINAL"), std::string::npos) << explain;
+
+  const auto mem_rows = run(ro, sql);
+  std::vector<Row> spill_rows;
+  {
+    struct AlwaysSpillGuard {
+      bool prev{ProcessMemoryBudget::Global().AlwaysSpillEnabled()};
+      AlwaysSpillGuard() {
+        ProcessMemoryBudget::Global().SetTestAlwaysSpill(true);
+      }
+      ~AlwaysSpillGuard() {
+        ProcessMemoryBudget::Global().SetTestAlwaysSpill(prev);
+      }
+    } spill_guard;
+    spill_rows = run(ro, sql);
+  }
+  ASSERT_EQ(mem_rows.size(), 3U);
+  ASSERT_EQ(spill_rows.size(), 3U);
+  // cat 0 has 4 dims (0,3,6,9), cat 1 has 3 dims (1,4,7), cat 2 has 3 dims.
+  // Per dim: 299 non-null xi summing 1..299 = 44850; 299 non-null xd summing 1.
+  const std::array<int64_t, 3> dims_per_cat = {4, 3, 3};
+  for (size_t c = 0; c < 3; ++c) {
+    const int64_t dc = dims_per_cat[c];
+    for (const auto& rows : {mem_rows, spill_rows}) {
+      EXPECT_EQ(rows[c][0], Value(static_cast<int64_t>(c)));
+      EXPECT_EQ(rows[c][1], Value(dc * 44850));
+      EXPECT_DOUBLE_EQ(rows[c][2].AsDouble(), 150.0);
+      EXPECT_DOUBLE_EQ(rows[c][3].AsDouble(), static_cast<double>(dc));
+      EXPECT_DOUBLE_EQ(rows[c][4].AsDouble(), 1.0 / 299.0);
+      EXPECT_EQ(rows[c][5], Value(dc * 300));
+    }
+  }
+  ASSERT_SUCCESS(ro.Abort());
+}
+
 }  // namespace tinylamb

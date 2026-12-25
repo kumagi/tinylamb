@@ -9308,8 +9308,10 @@ Alts ImplAggregation(const RuleArgs& a) {
   pl.memory = MakeAggMem(csc, a.ctx);
   double carg = 0.0;
   bool has_partial_mode = false;
+  bool has_noncompact_partial_mode = false;
   bool has_distinct_agg = false;
   size_t partial_state_aggs = 0;
+  size_t partial_consume_aggs = 0;
   double distinct_state_rows = 0.0;
   for (const auto& t : targets) {
     if (t.expression && t.expression->Type() == TT::kAggregateExp) {
@@ -9327,9 +9329,26 @@ Alts ImplAggregation(const RuleArgs& a) {
       }
       if (ag.GetPartialMode() != PartialAggMode::kNone) {
         has_partial_mode = true;
-        if (ag.GetPartialMode() == PartialAggMode::kPartial ||
-            ag.GetPartialMode() == PartialAggMode::kCombine) {
+        const PartialAggMode pm = ag.GetPartialMode();
+        const AggregationType at = ag.GetType();
+        if (pm == PartialAggMode::kPartial || pm == PartialAggMode::kCombine) {
           ++partial_state_aggs;
+        }
+        if (pm == PartialAggMode::kCombine || pm == PartialAggMode::kFinal) {
+          ++partial_consume_aggs;
+        }
+        const bool compact_partial_ok =
+            gkeys.size() <= 16 && !ag.Distinct() && !ag.HasWhereFilter() &&
+            !ag.NeedsGroupContext() && !ag.HasInnerGroupBy() &&
+            (at == AggregationType::kSum || at == AggregationType::kAvg) &&
+            ag.ArrayElementSqlType() != "BIGNUMERIC" &&
+            (pm == PartialAggMode::kPartial
+                 ? (ag.Child() != nullptr &&
+                    !ExpressionContainsQuery(ag.Child()) &&
+                    !ContainsVolatileCall(ag.Child()))
+                 : (ColOff(ag.Child(), csc) >= 0));
+        if (!compact_partial_ok) {
+          has_noncompact_partial_mode = true;
         }
       }
     }
@@ -9354,21 +9373,27 @@ Alts ImplAggregation(const RuleArgs& a) {
           AggregationType::kCount &&
       targets[0].expression->AsAggregateExpression().Distinct() &&
       ColOff(targets[0].expression->AsAggregateExpression().Child(), csc) == 0;
-  // LambAggregateTraits::Simple rejects PartialAggMode != kNone and
-  // AggregateExpression::Distinct(), routing the aggregate off the
-  // columnar/JIT ooc_group_agg_sink paths into row-based AggregateAccumulator
-  // (plus kBytes state serialization or per-group distinct hash sets).
-  const double row_unit =
-      (has_partial_mode || (has_distinct_agg && !index_distinct_keys_eligible))
-          ? 4.0
-          : 1.0;
-  const double state_codec = ToD(partial_state_aggs) * orows * 0.5;
+  // Compact PartialAggMode (SUM/AVG kPartial/kCombine/kFinal over <= 16 keys)
+  // executes natively on OocGroupAggSink's columnar CompactState + flat kBytes
+  // writer + CompactLeafMerger spill path; only non-compact PartialAggMode
+  // shapes (e.g. BIGNUMERIC, filtered, >16 keys) and DISTINCT aggregates fall
+  // back to row-based AggregateAccumulator.
+  const double row_unit = (has_noncompact_partial_mode ||
+                           (has_distinct_agg && !index_distinct_keys_eligible))
+                              ? 4.0
+                              : 1.0;
+  const double state_codec = ToD(partial_state_aggs) * orows *
+                             (has_noncompact_partial_mode ? 0.5 : 0.05);
+  const double partial_decode = has_noncompact_partial_mode
+                                    ? 0.0
+                                    : (ToD(partial_consume_aggs) * rows * 0.05);
   const size_t agg_dop = EffectivePlannerDop(a.ctx, rows, rows >= 1024.0);
   const double agg_dfac =
       agg_dop <= 1 ? 1.0 : (1.0 / cost_model::ParallelSpeedup(agg_dop, 0.85));
   const double agg_spill =
       SpillStreamCost(std::max(orows, distinct_state_rows), pl.memory);
-  const double agg_cpu = (((rows * row_unit) + state_codec) * agg_dfac) + carg;
+  const double agg_cpu =
+      (((rows * row_unit) + state_codec + partial_decode) * agg_dfac) + carg;
   const double hcost = agg_cpu + agg_spill;
   auto hash_plan = make_shared<HashAggregatePlan>(in, pl);
   const double emit_rows =
@@ -9383,7 +9408,8 @@ Alts ImplAggregation(const RuleArgs& a) {
                                   gkeys, &stream_dfsa_proven) &&
        lowering_admission::CanLowerStreamAggTargets(targets, gkeys, csc))) {
     const double scost =
-        (((rows * 0.8 * row_unit) + state_codec) * agg_dfac) + carg;
+        (((rows * 0.8 * row_unit) + state_codec + partial_decode) * agg_dfac) +
+        carg;
     Alt salt =
         MkAlt(make_shared<StreamAggregatePlan>(in, pl, stream_dfsa_proven),
               scost, emit_rows);
