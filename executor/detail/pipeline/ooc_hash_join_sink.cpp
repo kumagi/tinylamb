@@ -41,6 +41,7 @@
 #include "executor/detail/scan_filter.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/column_value.hpp"
+#include "expression/jit.hpp"
 #include "expression/stage_opt.hpp"
 #include "expression/unary_expression.hpp"
 #include "table/pax_chunk/pax_chunk.hpp"
@@ -3328,14 +3329,23 @@ StatusOr<bool> TryProbeInt64Batch(
   const bool use_amac = can_batch && index.AllocatedBytes() > kAmacLlcBytes;
   const bool native = can_batch && !use_amac;
   const bool batched = native || use_amac;
+  // F1/L7: the compiled probe stage (16-row group prefetch beyond L2) replaces
+  // both C++ hot loops; Tier C0 `ProbeFlatAoS16Batch` / AMAC serve LLVM-OFF
+  // builds and the async tier-up window.
+  const std::optional<JitHtProbeStage> ht_jit =
+      batched ? JitHtProbeStage::Acquire() : std::nullopt;
   auto find = [&](size_t r) {
     if (batched && r >= end) {
       begin = r;
       if (!may_skip) {
         end = r + std::min(n - r, matches.size());
         const size_t cnt = end - begin;
-        HashInt64Batch(flat_ints + begin, cnt, hashes.data());
-        if (use_amac) {
+        if (ht_jit) {
+          ht_jit->ProbeHeads(slots.slots, slots.mask, flat_ints + begin, cnt,
+                             matches.data());
+          stats.ht_probe_llvm_rows += cnt;
+        } else if (HashInt64Batch(flat_ints + begin, cnt, hashes.data());
+                   use_amac) {
           ProbeInt64Amac(slots, flat_ints + begin, hashes.data(), cnt,
                          matches.data());
         } else {
@@ -3363,8 +3373,12 @@ StatusOr<bool> TryProbeInt64Batch(
           ++live_count;
         }
         end = j;
-        HashInt64Batch(live_keys.data(), live_count, hashes.data());
-        if (use_amac) {
+        if (ht_jit) {
+          ht_jit->ProbeHeads(slots.slots, slots.mask, live_keys.data(),
+                             live_count, matches.data());
+          stats.ht_probe_llvm_rows += live_count;
+        } else if (HashInt64Batch(live_keys.data(), live_count, hashes.data());
+                   use_amac) {
           ProbeInt64Amac(slots, live_keys.data(), hashes.data(), live_count,
                          matches.data());
         } else {
@@ -3557,6 +3571,14 @@ StatusOr<bool> TryProbeInt64Batch(
           bs[out_n] = srow;
           ++out_n;
         }
+      }
+    } else if (ht_jit) {
+      out_n = ht_jit->ProbePairs(slots.slots, slots.mask, flat_ints, start_r,
+                                 take, index.EntriesData(), ps, bs);
+      stats.ht_probe_llvm_rows += take;
+      if (native) {
+        stats.jit_probe_batches +=
+            (take + kProbeBatchSize - 1U) / kProbeBatchSize;
       }
     } else {
       for (size_t off = 0; off < take; off += kProbeBatchSize) {
@@ -5559,6 +5581,8 @@ void RenderHashJoinNode(std::ostream& out, int indent, bool is_dump,
   }
   if (stats.jit_probe_batches)
     out << cpad << "jit_probe_batches=" << stats.jit_probe_batches << "\n";
+  if (stats.ht_probe_llvm_rows)
+    out << cpad << "ht_probe_llvm_rows=" << stats.ht_probe_llvm_rows << "\n";
   if (stats.dict_code_probe_batches) {
     out << cpad << "dict_join_batches=" << stats.dict_code_probe_batches;
     if (stats.dict_code_direct_batches) {
@@ -12109,6 +12133,7 @@ void OocAdaptiveHashProbeSource::RenderTree(std::ostream& out, int indent,
   for (const auto& worker : parallel_workers_) {
     stats.actual_probe_rows += worker->stats.actual_probe_rows;
     stats.jit_probe_batches += worker->stats.jit_probe_batches;
+    stats.ht_probe_llvm_rows += worker->stats.ht_probe_llvm_rows;
     stats.dict_code_probe_batches += worker->stats.dict_code_probe_batches;
     stats.dict_code_direct_batches += worker->stats.dict_code_direct_batches;
     stats.join_matches += worker->stats.join_matches;

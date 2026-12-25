@@ -906,6 +906,11 @@ class PipelineJoinHashIndex {
   }
   [[nodiscard]] bool HasUniqueKeys() const noexcept { return unique_keys_; }
   [[nodiscard]] Int64Slots ViewInt64Slots() const;
+  // Chain entries addressed by `FlatAoS16Slot::head` (`RowIndex(e) ==
+  // EntriesData()[e].row` whenever `ViewDirectInt64().mode == kNone`).
+  [[nodiscard]] const LowProbe::Entry* EntriesData() const noexcept {
+    return entries_.data();
+  }
   [[nodiscard]] DirectInt64View ViewDirectInt64() const noexcept;
   [[nodiscard]] std::optional<SingletonInt64> ViewSingletonInt64()
       const noexcept;
@@ -1019,6 +1024,8 @@ struct GraceBloom {
 
 struct OocHashProbeStats {
   size_t jit_probe_batches{0};
+  // Probe keys answered by the compiled `JitHtProbeStage` (F1/L7).
+  size_t ht_probe_llvm_rows{0};
   size_t dict_code_probe_batches{0};
   size_t dict_code_direct_batches{0};
   size_t actual_probe_rows{0};

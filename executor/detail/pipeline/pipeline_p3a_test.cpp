@@ -16,6 +16,7 @@
 #include <map>
 #include <memory>
 #include <random>
+#include <set>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -7271,6 +7272,89 @@ TEST(PipelineP3aTest, SelectStageRowsUsesTierC0AndPropagatesRowErrors) {
   EXPECT_TRUE(rows.empty());
   EXPECT_FALSE(err.HasValue());
   EXPECT_NE(err.GetStatus().GetCode(), StatusCode::kSuccess);
+}
+
+TEST(PipelineP3aTest, F1CompiledHtProbeMatchesNaiveUniqueAndChainJoins) {
+  const Schema sc(
+      "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  const bool llvm = JitInt64Kernels::Available();
+  if (llvm && !JitHtProbeStage::Acquire().has_value()) {
+    DrainBackgroundTasksForTest();
+    ASSERT_TRUE(JitHtProbeStage::Acquire().has_value());
+  }
+  // Sparse keys (span > kMaxDirectArraySpan) keep the FlatAoS16 path.
+  auto key_of = [](int64_t i) { return i * (int64_t{1} << 31) - 12345; };
+  auto run = [&](bool dup_build, size_t max_rows) {
+    std::vector<Row> build_rows;
+    for (int64_t i = 0; i < 3000; ++i) {
+      build_rows.push_back(Row({Value(key_of(i)), Value(i)}));
+      if (dup_build && i % 3 == 0) {
+        build_rows.push_back(Row({Value(key_of(i)), Value(i + 100000)}));
+      }
+    }
+    std::vector<Row> probe_rows;
+    for (int64_t i = 0; i < 7000; ++i) {
+      const int64_t k = (i % 5 == 4) ? key_of(i) + 1 : key_of((i * 7) % 4500);
+      probe_rows.push_back(Row({Value(k), Value(i)}));
+    }
+    std::multiset<std::pair<int64_t, int64_t>> want;
+    std::map<int64_t, std::vector<int64_t>> by_key;
+    for (const Row& b : build_rows)
+      by_key[b[0].AsInt64()].push_back(b[1].AsInt64());
+    for (const Row& p : probe_rows) {
+      const auto it = by_key.find(p[0].AsInt64());
+      if (it == by_key.end()) continue;
+      for (const int64_t bv : it->second) want.insert({p[1].AsInt64(), bv});
+    }
+
+    OocHashJoinSpec spec;
+    spec.kind = JoinKind::kInner;
+    spec.left_schema = spec.right_schema = sc;
+    spec.left_cols = spec.right_cols = {0};
+    auto jc = std::make_shared<OocHashJoinContext>(std::move(spec));
+    auto grant_or =
+        QueryMemoryCoordinator::Global().AcquireGrant(8U << 20, 8U << 20);
+    EXPECT_SUCCESS(grant_or.GetStatus());
+    PipelineContext ctx(nullptr, std::move(grant_or.Value()), 1);
+    OocHashBuildSink sink(jc, "F1Build");
+    EXPECT_SUCCESS(sink.Init(&ctx, 1));
+    DataChunk bc(sc, build_rows.size());
+    for (const Row& r : build_rows) bc.Append(r);
+    EXPECT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, bc));
+    EXPECT_SUCCESS(sink.Combine(&ctx));
+    EXPECT_SUCCESS(sink.Finalize(&ctx).GetStatus());
+    EXPECT_EQ(jc->hash_index.ViewDirectInt64().mode,
+              PipelineJoinHashIndex::DirectMode::kNone);
+    EXPECT_EQ(jc->HasUniqueBuildKeys(), !dup_build);
+
+    DataChunk pc(sc, probe_rows.size());
+    for (const Row& r : probe_rows) pc.Append(r);
+    OocAdaptiveHashProbeSource probe(jc, MakeTestTileSource({pc}), {},
+                                     "F1Probe");
+    EXPECT_SUCCESS(probe.Open(&ctx));
+    TileArena wire = MakePipelineWireArena();
+    std::multiset<std::pair<int64_t, int64_t>> got;
+    for (;;) {
+      wire.Reset();
+      TileView tile;
+      auto more = probe.NextTile(&ctx, wire, &tile, max_rows);
+      EXPECT_SUCCESS(more.GetStatus());
+      if (!more.HasValue() || !more.Value()) break;
+      DataChunk dc;
+      EXPECT_SUCCESS(MaterializeTileToDataChunk(tile, &dc));
+      for (size_t r = 0; r < dc.Size(); ++r) {
+        const Row row = dc.RowAt(r);
+        EXPECT_EQ(row[0].AsInt64(), row[2].AsInt64());
+        got.insert({row[1].AsInt64(), row[3].AsInt64()});
+      }
+    }
+    EXPECT_EQ(got, want) << "dup=" << dup_build << " max_rows=" << max_rows;
+    EXPECT_EQ(jc->probe_stats.ht_probe_llvm_rows > 0, llvm)
+        << "dup=" << dup_build;
+  };
+  for (const bool dup : {false, true}) {
+    for (const size_t max_rows : {size_t{7}, size_t{1024}}) run(dup, max_rows);
+  }
 }
 
 TEST(PipelineP3aTest, R13R14R15EmptySingletonDedupAndMarkMask) {
