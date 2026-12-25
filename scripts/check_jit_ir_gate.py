@@ -107,11 +107,29 @@ _FMF_ATTR_RE = re.compile(
 )
 _LLVM_FMA_RE = re.compile(r"@llvm\.(?:fma|fmuladd)\.")
 _CALL_OR_INVOKE_RE = re.compile(r"\b(?:call|invoke)\b")
-# F1/L7 compiled join probe (`JitHtProbeStage`) entry points and the calls a
-# fully inlined probe loop may still contain (LLVM intrinsics only).
-_HT_PROBE_FN_RE = re.compile(r"^tinylamb_ht_probe_(?:heads|pairs)$")
+# F1/F2/L7 compiled join probe/build (`JitHtProbeStage` + `tinylamb_enc_dict_probe`)
+# entry points and the subset requiring L7 software prefetch (`@llvm.prefetch`).
+_HT_PROBE_FN_RE = re.compile(
+    r"^(?:tinylamb_ht_probe_(?:heads|pairs|first_hit|direct|bitset|singleton|"
+    r"swiss16|star_step)|tinylamb_ht_build_flat16|tinylamb_enc_dict_probe)$"
+)
+_HT_PROBE_PREFETCH_REQ_RE = re.compile(
+    r"^(?:tinylamb_ht_probe_(?:heads|pairs|first_hit|direct|swiss16|star_step)"
+    r"|tinylamb_ht_build_flat16)$"
+)
 _PREFETCH_CALL_RE = re.compile(r"\bcall\s+void\s+@llvm\.prefetch")
 _NON_INTRINSIC_CALL_RE = re.compile(r"\b(?:call|invoke)\b[^@\n]*@(?!llvm\.)")
+# C3/S1-S5 encoded-read, F5 window, and K15 sort stage entry points.
+_ENCODED_READ_FN_RE = re.compile(
+    r"^(?:tinylamb_encoded_stage|tinylamb_enc_(?:dict_filter_u8|"
+    r"dict_filter_u16_u32|dict_probe|forbp_unpack_fl|rowref_gather))$"
+)
+_WINDOW_STAGE_FN_RE = re.compile(
+    r"^tinylamb_win_(?:boundary_mask|rank|nav|rows_invertible)$"
+)
+_SORT_STAGE_FN_RE = re.compile(
+    r"^tinylamb_sort_(?:norm_cols|norm_rows|fence_cols|cmp_rows)$"
+)
 # C4 narrow-width lanes kept in-loop: >= 8-lane i8/i16/i32 vectors.
 _NARROW_VEC_RE = re.compile(r"<(\d+) x i(8|16|32)>")
 
@@ -183,6 +201,10 @@ _EXPLAIN_STAGE_HDR_RE = re.compile(r"\bStage\s+\d+\s*\(([^)]+)\)")
 _EXPLAIN_EXPLICIT_MAT_RE = re.compile(r"\b(?:Materialize|StageMaterialize)\b")
 _EXPLAIN_FUSED_REDUCE_RE = re.compile(r"\bfused_reduce_stages=(\d+)\b")
 _EXPLAIN_SEL_COMPACT_RE = re.compile(r"\bselection_compactions=(\d+)\b")
+_EXPLAIN_HT_PROBE_LLVM_ROWS_RE = re.compile(r"\bht_probe_llvm_rows=(\d+)\b")
+_EXPLAIN_HT_PROBE_CPP_FB_ROWS_RE = re.compile(
+    r"\bht_probe_cpp_fallback_rows=(\d+)\b"
+)
 _EXPLAIN_BLOCKING_SINK_KINDS = frozenset({
     "HashAggregate",
     "GroupAgg",
@@ -478,12 +500,20 @@ def parse_explain_materialization_boundaries(
   pipelines = 0
   boundaries = 0
   fused_reduce_stages = 0
+  ht_probe_llvm_rows = 0
+  ht_probe_cpp_fallback_rows = 0
   files_read = 0
   for p in sorted(set(explain_paths)):
     if not p.is_file():
       continue
     files_read += 1
     text = p.read_text(encoding="utf-8", errors="replace")
+    ht_probe_llvm_rows += sum(
+        int(m.group(1)) for m in _EXPLAIN_HT_PROBE_LLVM_ROWS_RE.finditer(text)
+    )
+    ht_probe_cpp_fallback_rows += sum(
+        int(m.group(1)) for m in _EXPLAIN_HT_PROBE_CPP_FB_ROWS_RE.finditer(text)
+    )
     rt_matches = list(_EXPLAIN_RUNTIME_PIPELINE_LINE_RE.finditer(text))
     if rt_matches:
       for m in rt_matches:
@@ -516,6 +546,8 @@ def parse_explain_materialization_boundaries(
       "materialization_boundaries": boundaries,
       "fused_reduce_stages": fused_reduce_stages,
       "materialization_boundaries_per_pipeline": ratio,
+      "ht_probe_llvm_rows": ht_probe_llvm_rows,
+      "ht_probe_cpp_fallback_rows": ht_probe_cpp_fallback_rows,
   }
 
 
@@ -615,13 +647,34 @@ def parse_ir_module(
       or (pre_ir is not None and _HOT_PROJ_LOOP_RE.search(pre_ir))
   )
   ht_probe_fns = 0
+  ht_probe_prefetch_req_fns = 0
   ht_probe_prefetch_fns = 0
   ht_probe_helper_calls = 0
+  encoded_read_fns = 0
+  window_stage_fns = 0
+  sort_stage_fns = 0
   for fn_name, _hdr, body in _iter_ir_functions_with_header(post_ir):
-    if _HT_PROBE_FN_RE.match(fn_name):
+    base_name = _MANGLE_SUFFIX_RE.sub("", fn_name)
+    if _HT_PROBE_FN_RE.match(base_name):
       ht_probe_fns += 1
-      ht_probe_prefetch_fns += int(bool(_PREFETCH_CALL_RE.search(body)))
+      if _HT_PROBE_PREFETCH_REQ_RE.match(base_name):
+        ht_probe_prefetch_req_fns += 1
+        ht_probe_prefetch_fns += int(bool(_PREFETCH_CALL_RE.search(body)))
       ht_probe_helper_calls += len(_NON_INTRINSIC_CALL_RE.findall(body))
+    if _ENCODED_READ_FN_RE.match(base_name):
+      encoded_read_fns += 1
+    if _WINDOW_STAGE_FN_RE.match(base_name):
+      window_stage_fns += 1
+    if _SORT_STAGE_FN_RE.match(base_name):
+      sort_stage_fns += 1
+  is_encoded_read_module = (
+      tag in ("tinylamb_encoded_stage", "tinylamb_encoded_codec_stage")
+      or encoded_read_fns > 0
+  )
+  is_window_stage_module = (
+      tag == "tinylamb_window_stage" or window_stage_fns > 0
+  )
+  is_sort_stage_module = tag == "tinylamb_sort_stage" or sort_stage_fns > 0
   narrow_lane_vecs = sum(
       1 for m in _NARROW_VEC_RE.finditer(post_ir) if int(m.group(1)) >= 8
   )
@@ -739,8 +792,15 @@ def parse_ir_module(
       "not_null_memset_count": not_null_memset_count,
       "reduce_sel_scalar_fallback": reduce_sel_scalar_fallback,
       "ht_probe_fns": ht_probe_fns,
+      "ht_probe_prefetch_req_fns": ht_probe_prefetch_req_fns,
       "ht_probe_prefetch_fns": ht_probe_prefetch_fns,
       "ht_probe_helper_calls": ht_probe_helper_calls,
+      "encoded_read_fns": encoded_read_fns,
+      "is_encoded_read_module": is_encoded_read_module,
+      "window_stage_fns": window_stage_fns,
+      "is_window_stage_module": is_window_stage_module,
+      "sort_stage_fns": sort_stage_fns,
+      "is_sort_stage_module": is_sort_stage_module,
       "narrow_lane_vecs": narrow_lane_vecs,
   }
 
@@ -1305,11 +1365,21 @@ def analyze_dump_dir(
         ]
       totals["not_null_memset_count"] += ir_m["not_null_memset_count"]
       totals["ht_probe_fns"] += ir_m["ht_probe_fns"]
+      totals["ht_probe_prefetch_req_fns"] += ir_m["ht_probe_prefetch_req_fns"]
       totals["ht_probe_prefetch_fns"] += ir_m["ht_probe_prefetch_fns"]
       totals["ht_probe_helper_calls"] += ir_m["ht_probe_helper_calls"]
       if ir_m["ht_probe_fns"] > 0:
         totals["ht_probe_modules"] += 1
         totals["ht_probe_rows_executed"] += rows_by_name.get(stem, 0)
+      if ir_m["is_encoded_read_module"]:
+        totals["encoded_read_modules"] += 1
+        totals["encoded_read_rows_executed"] += rows_by_name.get(stem, 0)
+      if ir_m["is_window_stage_module"]:
+        totals["window_stage_modules"] += 1
+        totals["window_stage_rows_executed"] += rows_by_name.get(stem, 0)
+      if ir_m["is_sort_stage_module"]:
+        totals["sort_stage_modules"] += 1
+        totals["sort_stage_rows_executed"] += rows_by_name.get(stem, 0)
       totals["narrow_lane_modules"] += int(ir_m["narrow_lane_vecs"] > 0)
       totals["reduce_sel_scalar_fallback_count"] += ir_m[
           "reduce_sel_scalar_fallback"
@@ -1536,8 +1606,12 @@ def analyze_dump_dir(
               "hot_loop_invariant_reloads_stage",
               "not_null_memset_count", "reduce_sel_scalar_fallback_count",
               "executed_rows_total", "simd_executed_rows",
-              "ht_probe_modules", "ht_probe_fns", "ht_probe_prefetch_fns",
-              "ht_probe_helper_calls", "ht_probe_rows_executed",
+              "ht_probe_modules", "ht_probe_fns", "ht_probe_prefetch_req_fns",
+              "ht_probe_prefetch_fns", "ht_probe_helper_calls",
+              "ht_probe_rows_executed",
+              "encoded_read_modules", "encoded_read_rows_executed",
+              "window_stage_modules", "window_stage_rows_executed",
+              "sort_stage_modules", "sort_stage_rows_executed",
               "narrow_lane_modules",
           )
       },
@@ -1565,6 +1639,10 @@ def evaluate_gate(
     strict_per_fn_rsp: bool = False,
     require_ht_probe: bool = False,
     require_narrow_lanes: bool = False,
+    require_encoded_reads: bool = False,
+    require_window_stage: bool = False,
+    require_sort_stage: bool = False,
+    require_zero_probe_fallback: bool = False,
 ) -> tuple[list[str], list[str]]:
   """Evaluate plan §7.2 thresholds for `gate` (`G0`..`G5`).
 
@@ -1896,19 +1974,27 @@ def evaluate_gate(
         any_avx512_filter = True
       total_vpcompress += t["vpcompress"]
 
-  # 14. F1/L7 compiled join probe (G1+): every emitted `tinylamb_ht_probe_*`
-  #   loop carries the L7 software prefetch and calls no out-of-line helper;
-  #   `--require-ht-probe` additionally requires >= 1 probe module that
-  #   executed rows (i.e. the C++ `ProbeFlatAoS16Batch` hot loop was replaced).
-  #   `--require-narrow-lanes` requires >= 1 module with C4 narrow lanes.
+  # 14. Stage 3 LambLoop gates (F1/F2/L7 join probe/build, C3/S1-S5 encoded
+  #   reads, C4 narrow lanes, F5 window stage, K15 sort/TopN stage, and
+  #   zero C++ `ProbeFlatAoS16Batch` hot-path fallback on EXPLAIN ANALYZE):
   ht_fns = ht_rows = narrow_mods = 0
+  enc_mods = win_mods = sort_mods = 0
+  explain_files = explain_probe_llvm_rows = explain_probe_cpp_fb_rows = 0
   for label, c in sorted(corpora.items()):
     t = c["totals"]
     ht_fns += int(t.get("ht_probe_fns", 0))
     ht_rows += int(t.get("ht_probe_rows_executed", 0))
     narrow_mods += int(t.get("narrow_lane_modules", 0))
+    enc_mods += int(t.get("encoded_read_modules", 0))
+    win_mods += int(t.get("window_stage_modules", 0))
+    sort_mods += int(t.get("sort_stage_modules", 0))
+    em = c.get("explain_materialization") or {}
+    explain_files += int(em.get("files_read", 0))
+    explain_probe_llvm_rows += int(em.get("ht_probe_llvm_rows", 0))
+    explain_probe_cpp_fb_rows += int(em.get("ht_probe_cpp_fallback_rows", 0))
     if g >= 1 and int(t.get("ht_probe_fns", 0)) > 0:
-      missing_pf = int(t["ht_probe_fns"]) - int(t.get("ht_probe_prefetch_fns", 0))
+      pf_req = int(t.get("ht_probe_prefetch_req_fns", t["ht_probe_fns"]))
+      missing_pf = max(0, pf_req - int(t.get("ht_probe_prefetch_fns", 0)))
       if missing_pf > 0:
         failures.append(
             f"[{label}] ht_probe fns without llvm.prefetch={missing_pf} "
@@ -1929,6 +2015,33 @@ def evaluate_gate(
         "narrow_lane_modules=0 (--require-narrow-lanes: no <N x i8/i16/i32> "
         "lanes kept in-loop)"
     )
+  if require_encoded_reads and enc_mods == 0:
+    failures.append(
+        "encoded_read_modules=0 (--require-encoded-reads: no encoded-domain "
+        "LambLoop modules emitted)"
+    )
+  if require_window_stage and win_mods == 0:
+    failures.append(
+        "window_stage_modules=0 (--require-window-stage: no compiled Window "
+        "stage modules emitted)"
+    )
+  if require_sort_stage and sort_mods == 0:
+    failures.append(
+        "sort_stage_modules=0 (--require-sort-stage: no compiled Sort/TopN "
+        "stage modules emitted)"
+    )
+  if require_zero_probe_fallback:
+    if explain_files == 0:
+      failures.append(
+          "explain_files=0 (--require-zero-probe-fallback requires --explain-log)"
+      )
+    elif explain_probe_cpp_fb_rows > 0 or explain_probe_llvm_rows == 0:
+      failures.append(
+          f"explain ht_probe_llvm_rows={explain_probe_llvm_rows} "
+          f"ht_probe_cpp_fallback_rows={explain_probe_cpp_fb_rows} "
+          "(--require-zero-probe-fallback: ProbeFlatAoS16Batch hot-path calls "
+          "must be 0 and LLVM probe rows > 0)"
+      )
 
   # 11. vpcompress on AVX-512 filter: required at G1+.
   if g >= 1 and (any_avx512_filter or require_vpcompress) and total_vpcompress == 0:
@@ -2014,6 +2127,13 @@ def format_summary(report: dict[str, Any]) -> str:
     so_rate_s = f"{so_rate:.2f}" if so_rate is not None else "n/a"
     mat_pp = c.get("materialization_boundaries_per_pipeline")
     mat_pp_s = f"{mat_pp:.2f}" if mat_pp is not None else "n/a"
+    em = c.get("explain_materialization") or {}
+    probe_ex_s = ""
+    if int(em.get("files_read", 0)) > 0:
+      probe_ex_s = (
+          f" probe_explain=llvm:{int(em.get('ht_probe_llvm_rows', 0))}/"
+          f"cpp_fb:{int(em.get('ht_probe_cpp_fallback_rows', 0))}"
+      )
     lines.append(
         f"  [{label}] mods={t['modules']} obj={c['obj_files_parsed']} "
         f"ss_vec={vp} ({c['scalar_stage_vec_files']}/{c['scalar_stage_files']}) "
@@ -2036,7 +2156,10 @@ def format_summary(report: dict[str, Any]) -> str:
         f"stage_opt_rate={so_rate_s} mat_bounds={mat_pp_s} "
         f"ht_probe={t.get('ht_probe_fns', 0)}(pf={t.get('ht_probe_prefetch_fns', 0)},"
         f"rows={t.get('ht_probe_rows_executed', 0)}) "
-        f"narrow_mods={t.get('narrow_lane_modules', 0)}"
+        f"enc_mods={t.get('encoded_read_modules', 0)} "
+        f"win_mods={t.get('window_stage_modules', 0)} "
+        f"sort_mods={t.get('sort_stage_modules', 0)} "
+        f"narrow_mods={t.get('narrow_lane_modules', 0)}{probe_ex_s}"
     )
     cm = js.get("compile_ms", {})
     if cm.get("count", 0) > 0:
@@ -2154,6 +2277,27 @@ def main(argv: list[str] | None = None) -> int:
       help="Require >= 1 module keeping C4 narrow <N x i8/i16/i32> lanes.",
   )
   parser.add_argument(
+      "--require-encoded-reads",
+      action="store_true",
+      help="Require >= 1 non-Tier-D encoded-domain LambLoop module (C3/S1-S5).",
+  )
+  parser.add_argument(
+      "--require-window-stage",
+      action="store_true",
+      help="Require >= 1 non-Tier-D compiled Window stage module (F5/K6).",
+  )
+  parser.add_argument(
+      "--require-sort-stage",
+      action="store_true",
+      help="Require >= 1 non-Tier-D compiled Sort/TopN stage module (K15).",
+  )
+  parser.add_argument(
+      "--require-zero-probe-fallback",
+      action="store_true",
+      help="Require --explain-log with ht_probe_llvm_rows > 0 and "
+      "ht_probe_cpp_fallback_rows == 0.",
+  )
+  parser.add_argument(
       "--explain-log",
       action="append",
       type=Path,
@@ -2235,6 +2379,10 @@ def main(argv: list[str] | None = None) -> int:
         strict_per_fn_rsp=args.strict_per_fn_rsp,
         require_ht_probe=args.require_ht_probe,
         require_narrow_lanes=args.require_narrow_lanes,
+        require_encoded_reads=args.require_encoded_reads,
+        require_window_stage=args.require_window_stage,
+        require_sort_stage=args.require_sort_stage,
+        require_zero_probe_fallback=args.require_zero_probe_fallback,
     )
 
   report = {

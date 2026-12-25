@@ -1021,6 +1021,147 @@ entry:
         unfused_info["materialization_boundaries_per_pipeline"],
     )
 
+  def test_stage3_encoded_window_sort_and_zero_probe_fallback_gates(self):
+    ht_ir = """
+define i64 @tinylamb_ht_probe_first_hit$tl0(ptr readonly %0) {
+entry:
+  call void @llvm.prefetch.p0(ptr %0, i32 0, i32 1, i32 1)
+  ret i64 0
+}
+define i64 @tinylamb_ht_probe_singleton$tl0(ptr readonly %0) {
+entry:
+  ret i64 0
+}
+define void @tinylamb_ht_build_flat16$tl0(ptr %0) {
+entry:
+  call void @llvm.prefetch.p0(ptr %0, i32 1, i32 1, i32 1)
+  ret void
+}
+"""
+    enc_ir = """
+define i64 @tinylamb_encoded_stage$tl1(ptr readonly %0) {
+entry:
+  %v = load <32 x i8>, ptr %0, align 1
+  ret i64 0
+}
+"""
+    win_ir = """
+define void @tinylamb_win_boundary_mask$tl2(ptr readonly %0) {
+entry:
+  %v = load <16 x i8>, ptr %0, align 1
+  ret void
+}
+"""
+    sort_ir = """
+define void @tinylamb_sort_norm_cols$tl3(ptr readonly %0) {
+entry:
+  %v = add <8 x i64> zeroinitializer, zeroinitializer
+  ret void
+}
+"""
+    m_ht = jg.parse_ir_module("tinylamb_ht_probe_stage", ht_ir)
+    m_enc = jg.parse_ir_module("tinylamb_encoded_stage", enc_ir)
+    m_win = jg.parse_ir_module("tinylamb_window_stage", win_ir)
+    m_sort = jg.parse_ir_module("tinylamb_sort_stage", sort_ir)
+
+    self.assertEqual(m_ht["ht_probe_fns"], 3)
+    self.assertEqual(m_ht["ht_probe_prefetch_req_fns"], 2)
+    self.assertEqual(m_ht["ht_probe_prefetch_fns"], 2)
+    self.assertEqual(m_ht["ht_probe_helper_calls"], 0)
+    self.assertTrue(m_enc["is_encoded_read_module"])
+    self.assertEqual(m_enc["encoded_read_fns"], 1)
+    self.assertTrue(m_win["is_window_stage_module"])
+    self.assertEqual(m_win["window_stage_fns"], 1)
+    self.assertTrue(m_sort["is_sort_stage_module"])
+    self.assertEqual(m_sort["sort_stage_fns"], 1)
+
+    with tempfile.TemporaryDirectory() as td:
+      root = Path(td)
+      d = root / "dump"
+      d.mkdir()
+      (d / "tinylamb_ht_probe_stage-0.ll").write_text(ht_ir, encoding="utf-8")
+      (d / "tinylamb_encoded_stage-1.ll").write_text(enc_ir, encoding="utf-8")
+      (d / "tinylamb_window_stage-2.ll").write_text(win_ir, encoding="utf-8")
+      (d / "tinylamb_sort_stage-3.ll").write_text(sort_ir, encoding="utf-8")
+      (d / "jit_stats-1.json").write_text(
+          json.dumps({
+              "schema": 1,
+              "kernels": [
+                  {"name": "tinylamb_ht_probe_stage-0", "tag": "tinylamb_ht_probe_stage", "tier": "B", "compiled": 1, "executed": 4, "rows": 4096},
+                  {"name": "tinylamb_encoded_stage-1", "tag": "tinylamb_encoded_stage", "tier": "B", "compiled": 1, "executed": 2, "rows": 2048},
+                  {"name": "tinylamb_window_stage-2", "tag": "tinylamb_window_stage", "tier": "B", "compiled": 1, "executed": 1, "rows": 1024},
+                  {"name": "tinylamb_sort_stage-3", "tag": "tinylamb_sort_stage", "tier": "A", "compiled": 1, "executed": 1, "rows": 1024},
+              ],
+          }),
+          encoding="utf-8",
+      )
+      exp_ok = root / "explain_ok.txt"
+      exp_ok.write_text(
+          "Pipeline: Stage 0 (HashJoinBuild): FullScan -> HashJoinBuild dop=4\n"
+          "  ht_probe_llvm_rows=4096\n",
+          encoding="utf-8",
+      )
+      exp_fb = root / "explain_fb.txt"
+      exp_fb.write_text(
+          "  ht_probe_llvm_rows=4096\n"
+          "  ht_probe_cpp_fallback_rows=128\n",
+          encoding="utf-8",
+      )
+
+      c_ok = jg.analyze_dump_dir("sql", d, explain_paths=[exp_ok])
+      c_fb = jg.analyze_dump_dir("sql", d, explain_paths=[exp_fb])
+
+    c_ok["obj_files_seen"] = 1
+    c_ok["obj_files_parsed"] = 1
+    c_ok["totals"]["vpcompress"] = 1
+    c_fb["obj_files_seen"] = 1
+    c_fb["obj_files_parsed"] = 1
+    c_fb["totals"]["vpcompress"] = 1
+    me_ok = {"total": 0, "unjustified": 0}
+
+    f_pass, _ = jg.evaluate_gate(
+        "G5",
+        {"sql": c_ok},
+        me_ok,
+        require_ht_probe=True,
+        require_narrow_lanes=True,
+        require_encoded_reads=True,
+        require_window_stage=True,
+        require_sort_stage=True,
+        require_zero_probe_fallback=True,
+    )
+    f_fb, _ = jg.evaluate_gate(
+        "G5",
+        {"sql": c_fb},
+        me_ok,
+        require_zero_probe_fallback=True,
+    )
+    f_missing, _ = jg.evaluate_gate(
+        "G5",
+        {"sql": _make_corpus()},
+        me_ok,
+        require_encoded_reads=True,
+        require_window_stage=True,
+        require_sort_stage=True,
+        require_zero_probe_fallback=True,
+    )
+    summary = jg.format_summary({
+        "gate": "G5",
+        "ok": not f_pass,
+        "corpora": {"sql": c_ok},
+        "notes": [],
+        "failures": f_pass,
+    })
+
+    self.assertEqual(f_pass, [])
+    self.assertTrue(any("ht_probe_cpp_fallback_rows=128" in e for e in f_fb))
+    self.assertTrue(any("--require-encoded-reads" in e for e in f_missing))
+    self.assertTrue(any("--require-window-stage" in e for e in f_missing))
+    self.assertTrue(any("--require-sort-stage" in e for e in f_missing))
+    self.assertTrue(any("--require-zero-probe-fallback" in e for e in f_missing))
+    self.assertIn("enc_mods=1 win_mods=1 sort_mods=1", summary)
+    self.assertIn("probe_explain=llvm:4096/cpp_fb:0", summary)
+
 
 if __name__ == "__main__":
   unittest.main()

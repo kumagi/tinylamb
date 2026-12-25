@@ -63,10 +63,18 @@ after clearing null-supplying columns via `Column::Projected`.
   `ProbeFlatAoS16Batch` over `FlatAoS16Slot` in `state_ir.hpp`, replacing
   `ProbeInlineInt64Batch` (`de2b050f`), which also works under LLVM-OFF;
   `JitProbe(kBytes)` and `CompileCallTile`/`RunCallTile` were deleted in
-  Phase 0). Since Wave 3 W3-B the canonical join probe is `JitHtProbeStage`,
-  the `EmitLoopRegion<W>` lowering of `StageProgram::BuildHtProbe` (one
-  process-cached module per tier), with `ProbeFlatAoS16Batch` /
-  `ProbeFlatAoS16PairsTierC0` kept as its Tier C0 reference.
+  Phase 0). Since Wave 3 W3-B the canonical join probe/build is `JitHtProbeStage`
+  (`EmitLoopRegion<W>` lowering of `StageProgram::BuildHtProbe` / `kHtInsertBuild`
+  across `FlatAoS16`, `DirectArray`, `Bitset`, `Singleton`, `Swiss16`, L15
+  first-hit expand, and star-join `u16[]` ROF steps), with `ProbeFlatAoS16Batch`
+  / `ProbeFlatAoS16PairsTierC0` kept as its Tier C0 reference. Encoded-domain
+  execution and narrow-width SIMD (`<64 x i8>`/`<32 x i16>`/`<16 x i32>`) run
+  through `JitEncodedStage` and `JitEncodedCodecStage` across all 6 read kinds
+  (`Flat`/`Const`/`Dict`/`ForBp`/`Rle`/`RowRef`, FastLanes 1024-value unpack,
+  dictionary-domain filter/probe, S1–S5 scheduling); compiled Window execution
+  (`boundary_mask`, branchless `ROW_NUMBER`/`RANK`/`DENSE_RANK`/`LAG`/`LEAD`,
+  and circular-buffer fixed-`ROWS` invertible frames) runs through
+  `JitWindowStage` with `EvalWindow*TierC0` as its Tier C0 reference.
   `CompileFusedSumDouble` is **deleted** (replaced by unified
   `CompileReduceStage` / `RunReduceStage` in Phase 2-J Slice A) and standalone
   `JitGroupAggKernel` / `EmitGroupAgg` is **deleted** (absorbed into unified
