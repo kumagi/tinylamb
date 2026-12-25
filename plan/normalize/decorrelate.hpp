@@ -30,8 +30,8 @@ struct DecorrelateOptions {
   // When true, allow cost-based Magic Set semi-join domain injection for
   // simple correlated equi-aggregations when |D| << |inner|.
   bool enable_cost_based_magic_sets{true};
-  // Estimated outer domain cardinality / inner cardinality / inner compute cost
-  // hints (optional; 0 auto-estimates from Memo::TryRelationRows when
+  // Estimated outer domain cardinality / inner cardinality / inner
+  // aggregation cost hints (optional; 0 auto-estimates from Memo when
   // available, or disables cost-based injection unless demand_guard or
   // HAVING-empty-group requires D).
   double domain_rows_hint{0.0};
@@ -45,7 +45,11 @@ struct DecorrelateOptions {
 };
 
 // Cost-based check deciding whether inserting a Magic Set semi-join domain
-// `D -> inner` beats evaluating the inner aggregation/scan directly.
+// `D -> inner` beats aggregating the inner input directly. `inner_cost` is the
+// aggregation work over `inner_rows` (what the semi-join shrinks to the
+// matching share); the magic plan is charged the outer re-scan into
+// DISTINCT(D), the D build and one probe per inner row with the physical hash
+// weights of cost_model::kDefaultWeights. There is no fixed selectivity cutoff.
 [[nodiscard]] bool ShouldUseMagicSetDomain(double domain_rows,
                                            double inner_rows, double inner_cost,
                                            bool inner_volatile = false,

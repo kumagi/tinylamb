@@ -209,7 +209,9 @@ TEST(DecorrelateTest, MarkNullAwareWrapsCorrelationConjunctsInIsTrue) {
   EXPECT_EQ(tree_3vl.root->expr.join_type,
             static_cast<uint8_t>(JoinKind::kMark));
   EXPECT_TRUE(tree_3vl.root->expr.mark_null_aware);
-  EXPECT_TRUE(ContainsOp(*tree_3vl.root, LO::kDistinct));
+  // Equi-bound domain elimination drops DISTINCT(o.c) while keeping the
+  // null-safe kMark hash join on o.c <=> __dj_*.
+  EXPECT_FALSE(ContainsOp(*tree_3vl.root, LO::kDistinct));
   ASSERT_TRUE(tree_3vl.root->expr.predicate.has_value());
   EXPECT_NE(
       (*tree_3vl.root->expr.predicate)->ToString().find("IS NOT DISTINCT FROM"),
@@ -335,9 +337,16 @@ TEST(DecorrelateTest, CorrelatedLimitUsesRowNumberWindowWithRankingLimit) {
 }
 
 TEST(DecorrelateTest, CostBasedMagicSetsSelectivityGate) {
-  EXPECT_TRUE(ShouldUseMagicSetDomain(10.0, 10000.0, 50000.0, false));
-  EXPECT_FALSE(ShouldUseMagicSetDomain(8000.0, 10000.0, 50000.0, false));
-  EXPECT_FALSE(ShouldUseMagicSetDomain(10.0, 10000.0, 50000.0, true));
+  // `inner_cost` is the aggregation work over the inner rows (10000 rows at
+  // hash_build_row = 1.5).
+  EXPECT_TRUE(ShouldUseMagicSetDomain(10.0, 10000.0, 15000.0, false));
+  EXPECT_FALSE(ShouldUseMagicSetDomain(8000.0, 10000.0, 15000.0, false));
+  EXPECT_FALSE(ShouldUseMagicSetDomain(10.0, 10000.0, 15000.0, true));
+  // No fixed selectivity cutoff: a 30%-selective domain still pays off when
+  // the aggregation per inner row is expensive relative to one probe...
+  EXPECT_TRUE(ShouldUseMagicSetDomain(30.0, 10000.0, 100000.0, false, 100.0));
+  // ...but a 60%-selective domain over a plain hash insert does not.
+  EXPECT_FALSE(ShouldUseMagicSetDomain(30.0, 10000.0, 15000.0, false, 50.0));
 }
 
 TEST(DecorrelateTest, Stage1bApplyDecorrelateInvokesNeumannKemperPass) {
@@ -566,7 +575,10 @@ TEST(DecorrelateTest, PushDependentJoinCoversJoinWindowSortTopNSetOpUnnest) {
   // 1. Inner Join with left-only correlation pushes D into left arm only.
   {
     auto b_sel = MakeUnaryLogicalNode(
-        LE{.operation = LO::kSelection, .predicate = EqCol("b", "k", "a", "k")},
+        LE{.operation = LO::kSelection,
+           .predicate = BinaryExpressionExp(
+               ColumnValueExp(ColumnName("b", "k")), BO::kLessThan,
+               ColumnValueExp(ColumnName("a", "k")))},
         MakeScan("b"));
     std::vector<std::unique_ptr<LogicalNode>> jkids;
     jkids.push_back(std::move(b_sel));
@@ -586,10 +598,16 @@ TEST(DecorrelateTest, PushDependentJoinCoversJoinWindowSortTopNSetOpUnnest) {
   // 2. Inner Join with both-sides correlation joins dl <=> dr.
   {
     auto b_sel = MakeUnaryLogicalNode(
-        LE{.operation = LO::kSelection, .predicate = EqCol("b", "k", "a", "k")},
+        LE{.operation = LO::kSelection,
+           .predicate = BinaryExpressionExp(
+               ColumnValueExp(ColumnName("b", "k")), BO::kLessThan,
+               ColumnValueExp(ColumnName("a", "k")))},
         MakeScan("b"));
     auto c_sel = MakeUnaryLogicalNode(
-        LE{.operation = LO::kSelection, .predicate = EqCol("c", "k", "a", "k")},
+        LE{.operation = LO::kSelection,
+           .predicate = BinaryExpressionExp(
+               ColumnValueExp(ColumnName("c", "k")), BO::kLessThan,
+               ColumnValueExp(ColumnName("a", "k")))},
         MakeScan("c"));
     std::vector<std::unique_ptr<LogicalNode>> jkids;
     jkids.push_back(std::move(b_sel));
@@ -883,8 +901,8 @@ TEST(DecorrelateTest, WrappedGlobalAggAndCollationVolatileSafetyGuards) {
 }
 
 TEST(DecorrelateTest, CostBasedMagicSetsNdvAndMemoRelationRows) {
-  EXPECT_TRUE(ShouldUseMagicSetDomain(10.0, 10000.0, 50000.0, false, 1000.0));
-  EXPECT_FALSE(ShouldUseMagicSetDomain(10.0, 10000.0, 50000.0, false, 20.0));
+  EXPECT_TRUE(ShouldUseMagicSetDomain(10.0, 10000.0, 15000.0, false, 1000.0));
+  EXPECT_FALSE(ShouldUseMagicSetDomain(10.0, 10000.0, 15000.0, false, 20.0));
   EXPECT_FALSE(ShouldUseMagicSetDomain(10.0, 10000.0, 5000.0, false, 1000.0));
   EXPECT_FALSE(ShouldUseMagicSetDomain(std::numeric_limits<double>::quiet_NaN(),
                                        10000.0, 50000.0, false));
@@ -931,9 +949,10 @@ TEST(DecorrelateTest, CostBasedMagicSetsNdvAndMemoRelationRows) {
   EXPECT_FALSE(ContainsOp(*t_big.root, LO::kSemiJoin));
 
   // Multi-table inner join: outer=40 rows, fact=100k rows, dim=50 rows.
-  // Correlating on dim.k infers inner_ndv=50 (40/50 = 0.8 >= 0.25 -> skips
-  // Magic Set), while correlating on fact.k infers inner_ndv=100k (40/100k <
-  // 0.25 -> enables Magic Set).
+  // Correlating on dim.k infers inner_ndv=50 (the domain matches 80% of the
+  // rows, so probing every inner row costs more than it saves -> no Magic
+  // Set), while correlating on fact.k infers inner_ndv=100k (the domain
+  // matches 0.04% -> Magic Set).
   auto build_join_inner_apply = [&](const char* corr_rel) {
     std::vector<std::unique_ptr<LogicalNode>> jkids;
     jkids.push_back(MakeScan("fact"));
@@ -2496,6 +2515,149 @@ TEST(DecorrelateTest,
   EXPECT_EQ(t.root->expr.operation, LO::kApply);
   EXPECT_EQ(count_anchors(count_anchors, *t.root->kids[0]), 0U);
   EXPECT_EQ(count_anchors(count_anchors, *t.root->kids[1]), 1U);
+}
+
+size_t CountScansOf(const LogicalNode& n, const std::string& table) {
+  size_t cnt = n.expr.operation == LO::kScan && n.expr.table == table ? 1U : 0U;
+  for (const auto& k : n.kids) {
+    if (k) {
+      cnt += CountScansOf(*k, table);
+    }
+  }
+  return cnt;
+}
+
+// Correlated `SELECT r.v FROM r WHERE r.<key> = o.<key> ORDER BY v DESC LIMIT
+// 1` with the outer rename Projection so it enters TryPushDependentJoin.
+std::unique_ptr<LogicalNode> TopOnePerKeyInner(const std::string& key,
+                                               Expression extra_pred = {}) {
+  Expression pred = EqCol("r", key, "o", key);
+  if (extra_pred) {
+    pred =
+        BinaryExpressionExp(std::move(pred), BO::kAnd, std::move(extra_pred));
+  }
+  auto sel = MakeUnaryLogicalNode(
+      LE{.operation = LO::kSelection, .predicate = std::move(pred)},
+      MakeScan("r"));
+  auto inner_proj =
+      MakeUnaryLogicalNode(LE{.operation = LO::kProjection,
+                              .target_list = {NamedExpression(
+                                  "v", ColumnValueExp(ColumnName("r", "v")))}},
+                           std::move(sel));
+  auto topn =
+      MakeUnaryLogicalNode(LE{.operation = LO::kTopN,
+                              .target_list = {NamedExpression(
+                                  "v", ColumnValueExp(ColumnName("", "v")))},
+                              .sort_ascending = {false},
+                              .limit_count = 1,
+                              .limit_offset = 0},
+                           std::move(inner_proj));
+  return MakeUnaryLogicalNode(
+      LE{.operation = LO::kProjection,
+         .target_list = {
+             NamedExpression("__sq_0", ColumnValueExp(ColumnName("", "v")))}},
+      std::move(topn));
+}
+
+TEST(DecorrelateTest, MagicDomainSkipsDistinctOnUniqueOuterKey) {
+  auto build = [](cascades::Memo* memo) {
+    auto sel = MakeUnaryLogicalNode(
+        LE{.operation = LO::kSelection, .predicate = EqCol("r", "k", "o", "k")},
+        MakeScan("r"));
+    LogicalTree tree{.root =
+                         MakeApply(MakeScan("o"), std::move(sel),
+                                   static_cast<uint8_t>(JoinKind::kSingle))};
+    DecorrelateOptions opts{.demand_guard = BinaryExpressionExp(
+                                ColumnValueExp(ColumnName("o", "flag")),
+                                BO::kEquals,
+                                ConstantValueExp(Value(int64_t{1})))};
+    EXPECT_EQ(DecorrelateTree(tree.root, memo, opts), 1U);
+    EXPECT_SUCCESS(VerifyLogicalTree(tree));
+    return tree;
+  };
+  cascades::Memo plain_memo = MakeSchemaMemo();
+  cascades::Memo pk_memo = MakeSchemaMemo();
+  auto schemas = pk_memo.GetTableSchemas();
+  schemas.at("o") = Schema(
+      "o", {Column("k", ValueType::kInt64, Constraint(Constraint::kPrimaryKey)),
+            Column("c", ValueType::kInt64), Column("x", ValueType::kInt64),
+            Column("flag", ValueType::kInt64)});
+  pk_memo.SetTableSchemas(std::move(schemas));
+
+  const LogicalTree plain = build(&plain_memo);
+  const LogicalTree pk = build(&pk_memo);
+
+  // The guarded domain D = pi_k(sigma_flag(o)) still feeds the semi-join, but
+  // a primary-key projection needs no DISTINCT.
+  EXPECT_TRUE(ContainsOp(*plain.root, LO::kDistinct));
+  EXPECT_TRUE(ContainsOp(*pk.root, LO::kSemiJoin));
+  EXPECT_FALSE(ContainsOp(*pk.root, LO::kDistinct));
+}
+
+TEST(DecorrelateTest, EquiBoundDomainLeafDropsMagicDomainSelfJoin) {
+  cascades::Memo memo = MakeSchemaMemo();
+  LogicalTree t{.root = MakeApply(MakeScan("o"), TopOnePerKeyInner("k"),
+                                  static_cast<uint8_t>(JoinKind::kSingle))};
+
+  ASSERT_EQ(DecorrelateTree(t.root, &memo), 1U);
+
+  EXPECT_SUCCESS(VerifyLogicalTree(t));
+  EXPECT_FALSE(ContainsOp(*t.root, LO::kApply));
+  // The domain D = DISTINCT(o.k) is gone: `o` is scanned once (the outer
+  // side) and the per-key TopN window runs directly over `r` filtered to
+  // non-NULL keys.
+  EXPECT_EQ(CountScansOf(*t.root, "o"), 1U);
+  EXPECT_FALSE(ContainsOp(*t.root, LO::kDistinct));
+  EXPECT_TRUE(ContainsOp(*t.root, LO::kWindow));
+}
+
+TEST(DecorrelateTest, EquiBoundDomainLeafKeepsDomainWhenUnsound) {
+  cascades::Memo memo = MakeSchemaMemo();
+  auto schemas = memo.GetTableSchemas();
+  schemas.at("o") = Schema(
+      "o", {Column("k", ValueType::kInt64), Column("c", ValueType::kInt64),
+            Column("x", ValueType::kInt64), Column("flag", ValueType::kInt64),
+            Column("dk", ValueType::kDouble)});
+  schemas.at("r") = Schema(
+      "r", {Column("k", ValueType::kInt64), Column("c", ValueType::kInt64),
+            Column("y", ValueType::kInt64), Column("v", ValueType::kInt64),
+            Column("dk", ValueType::kDouble)});
+  memo.SetTableSchemas(std::move(schemas));
+  // DOUBLE keys: `-0.0 = 0.0` and NaN make equality differ from identity.
+  LogicalTree dbl{.root = MakeApply(MakeScan("o"), TopOnePerKeyInner("dk"),
+                                    static_cast<uint8_t>(JoinKind::kSingle))};
+  // A raising filter above the leaf must not see keys outside D.
+  LogicalTree raising{
+      .root = MakeApply(
+          MakeScan("o"),
+          TopOnePerKeyInner(
+              "k", BinaryExpressionExp(
+                       BinaryExpressionExp(
+                           ColumnValueExp(ColumnName("r", "v")), BO::kDivide,
+                           ColumnValueExp(ColumnName("r", "y"))),
+                       BO::kGreaterThan, ConstantValueExp(Value(int64_t{1})))),
+          static_cast<uint8_t>(JoinKind::kSingle))};
+  // A demand guard restricts D to the guarded outer rows.
+  LogicalTree guarded{.root =
+                          MakeApply(MakeScan("o"), TopOnePerKeyInner("k"),
+                                    static_cast<uint8_t>(JoinKind::kSingle))};
+  guarded.root->expr.demand_guard = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("o", "flag")), BO::kGreaterThan,
+      ConstantValueExp(Value(int64_t{0})));
+
+  const size_t dbl_rw = DecorrelateTree(dbl.root, &memo);
+  const size_t raising_rw = DecorrelateTree(raising.root, &memo);
+  const size_t guarded_rw = DecorrelateTree(guarded.root, &memo);
+
+  ASSERT_EQ(dbl_rw, 1U);
+  EXPECT_SUCCESS(VerifyLogicalTree(dbl));
+  EXPECT_GE(CountScansOf(*dbl.root, "o"), 2U) << "double key";
+  ASSERT_EQ(raising_rw, 1U);
+  EXPECT_SUCCESS(VerifyLogicalTree(raising));
+  EXPECT_GE(CountScansOf(*raising.root, "o"), 2U) << "raising filter";
+  ASSERT_EQ(guarded_rw, 1U);
+  EXPECT_SUCCESS(VerifyLogicalTree(guarded));
+  EXPECT_GE(CountScansOf(*guarded.root, "o"), 2U) << "demand_guard";
 }
 
 }  // namespace

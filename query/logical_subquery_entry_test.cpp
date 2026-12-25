@@ -380,6 +380,30 @@ TEST_F(LogicalSubqueryEntryTest, NonRaisingMinMaxArmNeedsNoDemandGuard) {
   EXPECT_EQ(plan.find("magic"), std::string::npos) << plan;
 }
 
+TEST_F(LogicalSubqueryEntryTest, TopOnePerKeyUnnestsWithoutDomainSelfJoin) {
+  // `ORDER BY ... LIMIT 1` per outer key: the equality binds the domain
+  // column to i.k, so the plan ranks i per key directly instead of joining
+  // i with DISTINCT(o.k) and re-joining o.
+  const std::string sql =
+      "SELECT id, (SELECT w FROM i WHERE i.k = o.k ORDER BY w DESC LIMIT 1) "
+      "FROM o ORDER BY id";
+  const std::string exists_sql =
+      "SELECT id FROM o WHERE EXISTS (SELECT 1 FROM (SELECT w FROM i "
+      "WHERE i.k = o.k) AS d WHERE d.w > 150) ORDER BY id";
+
+  const std::string rows = Rows(sql);
+  const std::string plan = Explain(sql);
+  const std::string exists_rows = Rows(exists_sql);
+  const std::string exists_plan = Explain(exists_sql);
+
+  EXPECT_EQ(rows, "1|101;2|200;3|50;4|NULL");
+  EXPECT_TRUE(Unnested(sql)) << plan;
+  EXPECT_EQ(plan.find("djoin"), std::string::npos) << plan;
+  EXPECT_EQ(plan.find("Distinct"), std::string::npos) << plan;
+  EXPECT_EQ(exists_rows, "2");
+  EXPECT_EQ(exists_plan.find("djoin"), std::string::npos) << exists_plan;
+}
+
 }  // namespace
 
 }  // namespace tinylamb
