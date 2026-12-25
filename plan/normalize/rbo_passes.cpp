@@ -6087,7 +6087,8 @@ size_t PushAggregateRowConditionDisjunction(const Memo& m, LogicalNode& agg,
     return 0;
   }
   std::vector<Expr> pulled;
-  CollectPulledUpPredicates(m, *agg.kids[0], &pulled);
+  PulledColMetas metas;
+  CollectPulledUpPredicates(m, *agg.kids[0], &pulled, 0, &metas);
   for (const Expr& g : pulled) {
     if (rg::all_of(SplitDisjuncts(g), [&](const Expr& d) {
           return d && seen.contains(rd::ExpressionIdentity(d));
@@ -6095,7 +6096,27 @@ size_t PushAggregateRowConditionDisjunction(const Memo& m, LogicalNode& agg,
       return 0;
     }
   }
-  agg.kids[0] = MakeSelNode(std::move(agg.kids[0]), CombineDisjuncts(conds),
+  Expr disj = CombineDisjuncts(conds);
+  // Also skip when the child already guarantees a single-column disjunction
+  // by SargSet containment (predicate_pullup_redundancy would otherwise drop
+  // a re-inserted selection every round).
+  const auto meta_of = [&](const Col& c) {
+    return ResolvePulledColMeta(m, metas, c);
+  };
+  if (const auto want = ParseColumnSargPredicate(disj, meta_of)) {
+    std::optional<SargSet> have;
+    for (const Expr& g : pulled) {
+      const auto at = ParseColumnSargPredicate(g, meta_of);
+      if (at && PulledColKey(at->column) == PulledColKey(want->column) &&
+          at->domain == want->domain) {
+        have = have ? SargSet::Intersect(*have, at->set) : at->set;
+      }
+    }
+    if (have && SargSet::Intersect(*have, want->set.Complement()).IsEmpty()) {
+      return 0;
+    }
+  }
+  agg.kids[0] = MakeSelNode(std::move(agg.kids[0]), std::move(disj),
                             "agg_row_condition", agg.branch_local);
   agg.is_base_group = false;
   return 1;

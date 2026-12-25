@@ -128,6 +128,18 @@ TEST_F(AggregateFilterTest, GlobalFilterAggregatesPushDisjunctionBelow) {
   EXPECT_TRUE(Has(plan, kPushedMarker)) << plan;
 }
 
+TEST_F(AggregateFilterTest, ImpliedDisjunctionIsNotReinserted) {
+  const std::string sql =
+      "SELECT COUNT(*) FILTER (WHERE x > 0), SUM(y) FILTER (WHERE x > 0) "
+      "FROM t WHERE x >= 1";
+
+  const std::string rows = Rows(sql);
+  const std::string plan = Explain(sql);
+
+  EXPECT_EQ(rows, "2|50");
+  EXPECT_FALSE(Has(plan, "Selection: (t.x > 0)")) << plan;
+}
+
 TEST_F(AggregateFilterTest, GlobalFilterAggregatesOverEmptyInput) {
   EXPECT_EQ(Rows("SELECT COUNT(*) FILTER (WHERE x > 0), SUM(y) FILTER "
                  "(WHERE x > 0), MIN(y) FILTER (WHERE x > 0) FROM e"),
