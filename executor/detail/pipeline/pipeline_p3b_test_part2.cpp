@@ -23461,6 +23461,41 @@ TEST(PipelineP3bTest, A5SqlEndToEndMultiBranchCteRollupAndSharedScan) {
       nullptr);
   EXPECT_EQ(rollup_rows, rollup_oracle);
   EXPECT_NE(rollup_exp.find("fanout_groups="), std::string::npos) << rollup_exp;
+
+  // 4. Unordered UNION ALL over shared CTE (E5 shape, no ORDER BY): must
+  // promote OnDemand branch bindings into FanoutPipelineSink and eliminate
+  // SharedCteMaterialize.
+  std::string e5_exp;
+  const auto e5_rows = query_rows_and_explain(
+      "WITH base AS (SELECT a, b, v FROM a5_t WHERE v > 10) "
+      "SELECT SUM(v) AS s FROM base WHERE b < 2 "
+      "UNION ALL "
+      "SELECT SUM(CAST(a AS DOUBLE)) AS s FROM base WHERE b >= 2",
+      &e5_exp);
+  EXPECT_NE(e5_exp.find("fanout_groups=1"), std::string::npos) << e5_exp;
+  EXPECT_NE(e5_exp.find("fanout_branches=2"), std::string::npos) << e5_exp;
+  EXPECT_NE(e5_exp.find("-> Fanout(2)"), std::string::npos) << e5_exp;
+  EXPECT_EQ(e5_exp.find("-> SharedCteMaterialize"), std::string::npos)
+      << e5_exp;
+  const auto e5_oracle = query_rows_and_explain(
+      "SELECT SUM(v) AS s FROM a5_t WHERE v > 10 AND b < 2 "
+      "UNION ALL "
+      "SELECT SUM(CAST(a AS DOUBLE)) AS s FROM a5_t WHERE v > 10 AND b >= 2",
+      nullptr);
+  ASSERT_EQ(e5_rows.size(), 2U);
+  EXPECT_EQ(e5_rows, e5_oracle);
+
+  // 5. LIMIT 1 over unordered UNION ALL with a failing second branch must keep
+  // OnDemand lazy evaluation so the second branch's error is not triggered.
+  const auto lim_rows = query_rows_and_explain(
+      "WITH base AS (SELECT a, b, v FROM a5_t WHERE v > 10) "
+      "SELECT SUM(v) AS s FROM base WHERE b < 2 "
+      "UNION ALL "
+      "SELECT SUM(DIV(a, 0)) AS s FROM base WHERE b >= 2 "
+      "LIMIT 1",
+      nullptr);
+  ASSERT_EQ(lim_rows.size(), 1U);
+  EXPECT_EQ(lim_rows[0], e5_oracle[0]);
 }
 
 TEST(PipelineP3bTest, L20TileRefillBufferTypesNullsPositionsAndPinOwnership) {

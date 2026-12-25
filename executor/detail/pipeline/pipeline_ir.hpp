@@ -869,6 +869,7 @@ class DeferredPipelineSource final : public PipelineSource {
     return Status::kSuccess;
   }
   void DeferUntilOpen() noexcept { on_demand_ = true; }
+  void ClearOnDemand() noexcept { on_demand_ = false; }
   [[nodiscard]] bool OnDemand() const noexcept { return on_demand_; }
   void SetUpstreamStageId(size_t stage_id) noexcept {
     upstream_stage_id_ = stage_id;

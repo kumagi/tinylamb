@@ -5212,11 +5212,24 @@ void PipelineRunner::WireMultiConsumerFanout(
     }
   };
 
+  // Promoting UNION ALL `OnDemand` branch sinks into eager fanout is sound
+  // when no stage in the graph has a `LimitOp` and we are not inside a
+  // sub-frame (e.g. EXISTS) that may stop pulling before opening later
+  // branches.
+  const bool graph_has_limit_op =
+      std::ranges::any_of(stages_, [](const PipelineStageState& st) {
+        return std::ranges::any_of(st.operators, [](const OpPtr& op) {
+          return dynamic_cast<const LimitOp*>(op.get()) != nullptr;
+        });
+      });
+  const bool allow_on_demand_promote = !frame_ && !graph_has_limit_op;
+
   auto is_consumer_eligible = [&](size_t idx) -> bool {
     if (idx >= blocking_end) return false;
     const auto& st = stages_[idx];
     if (st.inherited || st.completed || st.sink == nullptr ||
-        (st.output_binding && st.output_binding->OnDemand())) {
+        (!allow_on_demand_promote && st.output_binding &&
+         st.output_binding->OnDemand())) {
       return false;
     }
     if (IsInActivePartitionChain(graph_.partition_chains, chain_active, idx)) {
@@ -5245,8 +5258,12 @@ void PipelineRunner::WireMultiConsumerFanout(
     const PipelineStage* layout = stages_[consumer_idx].layout;
     if (layout != nullptr) {
       for (const auto& pub : layout->publications) {
+        const bool writer_on_demand =
+            pub.writer < stages_.size() &&
+            stages_[pub.writer].output_binding != nullptr &&
+            stages_[pub.writer].output_binding->OnDemand();
         const bool ok_writer =
-            pub.writer < target_idx ||
+            (pub.writer < target_idx && !writer_on_demand) ||
             (allow_target_as_writer && pub.writer == target_idx) ||
             (pub.writer < stages_.size() && stages_[pub.writer].completed);
         if (!ok_writer) return false;
@@ -5280,6 +5297,7 @@ void PipelineRunner::WireMultiConsumerFanout(
   for (size_t p = 0; p < blocking_end; ++p) {
     auto& prod = stages_[p];
     if (prod.inherited || prod.completed || prod.source == nullptr ||
+        (prod.output_binding && prod.output_binding->OnDemand()) ||
         IsInActivePartitionChain(graph_.partition_chains, chain_active, p) ||
         rf_targets.contains(prod.source.get())) {
       continue;
@@ -5322,6 +5340,7 @@ void PipelineRunner::WireMultiConsumerFanout(
     for (const size_t c : consumers) {
       capture_absorbed_explain(c);
       auto& cst = stages_[c];
+      if (cst.output_binding) cst.output_binding->ClearOnDemand();
       if (auto* cte_src = dynamic_cast<OocSharedCteSource*>(cst.source.get())) {
         cte_src->MarkDone();
       }
@@ -5385,6 +5404,7 @@ void PipelineRunner::WireMultiConsumerFanout(
         const size_t c = selected[m];
         capture_absorbed_explain(c);
         auto& cst = stages_[c];
+        if (cst.output_binding) cst.output_binding->ClearOnDemand();
         branches.push_back(FanoutPipelineSink::Branch{
             .name = cst.layout ? cst.layout->name : std::string("FanoutBranch"),
             .prefix_filter = nullptr,
@@ -5540,6 +5560,7 @@ void PipelineRunner::WireMultiConsumerFanout(
         if (!ptss->EmitSlots().empty()) {
           post_proj = ptss->EmitSlots();
         }
+        if (cst.output_binding) cst.output_binding->ClearOnDemand();
         branches.push_back(FanoutPipelineSink::Branch{
             .name = cst.layout ? cst.layout->name : std::string("FanoutBranch"),
             .prefix_filter = std::move(prefix_filter),
