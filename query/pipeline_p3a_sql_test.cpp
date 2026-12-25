@@ -1617,6 +1617,66 @@ TEST(
   ASSERT_EQ(ctx.Abort(), Status::kSuccess);
 }
 
+TEST(PipelineRuntimeFactsSqlTest,
+     L1bWaveBoundaryReoptTriggersOnStaleStatsSqlAndMatchesExactReference) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("p3a_l1b_" + RandomString()));
+  SqlEngine engine(*db);
+  auto ctx = db->BeginContext();
+  const auto exec_all = [&](std::string_view sql) -> std::vector<Row> {
+    auto res = engine.Execute(ctx, sql);
+    EXPECT_TRUE(res.HasValue()) << sql << ": " << res.GetStatus();
+    if (!res.HasValue()) return {};
+    auto rows = res.Value().Collect();
+    EXPECT_EQ(res.Value().GetStatus(), Status::kSuccess) << sql;
+    return rows;
+  };
+  exec_all("CREATE TABLE l1b_a (k INT64, pad INT64)");
+  exec_all("CREATE TABLE l1b_b (k INT64, val INT64)");
+  // Freeze stale stats on l1b_a at 2 rows, analyze l1b_b at 120 rows, then
+  // grow l1b_a to 602 distinct keys so Wave-1 GROUP BY diverges >100x.
+  exec_all("INSERT INTO l1b_a VALUES (1, 10), (2, 20)");
+  exec_all("ANALYZE l1b_a");
+  exec_all(
+      "INSERT INTO l1b_b SELECT n, n * 7 "
+      "FROM UNNEST(GENERATE_ARRAY(1, 120)) AS n");
+  exec_all("ANALYZE l1b_b");
+  exec_all(
+      "INSERT INTO l1b_a SELECT n + 2, n "
+      "FROM UNNEST(GENERATE_ARRAY(1, 600)) AS n");
+  ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+
+  ctx = db->BeginReadOnlyContext();
+  const std::string sql =
+      "SELECT sub.k, l1b_b.val "
+      "FROM (SELECT k, COUNT(*) AS c FROM l1b_a GROUP BY k) AS sub "
+      "INNER JOIN l1b_b ON sub.k = l1b_b.k "
+      "ORDER BY sub.k";
+
+  const uint64_t before_trig = PipelineLowering::L1bStats().triggered;
+  const auto explain_rows = exec_all("EXPLAIN ANALYZE " + sql);
+  std::string explain_text;
+  for (const Row& r : explain_rows) {
+    explain_text += r[0].AsString();
+    explain_text += '\n';
+  }
+  EXPECT_NE(explain_text.find("L1bWaveReopt("), std::string::npos)
+      << explain_text;
+  EXPECT_NE(explain_text.find("triggered=true"), std::string::npos)
+      << explain_text;
+  EXPECT_NE(explain_text.find("actual=602"), std::string::npos) << explain_text;
+  EXPECT_GT(PipelineLowering::L1bStats().triggered, before_trig);
+
+  const auto rows = exec_all(sql);
+  ASSERT_EQ(rows.size(), 120U);
+  for (size_t i = 0; i < 120U; ++i) {
+    const int64_t k = static_cast<int64_t>(i + 1);
+    EXPECT_EQ(rows[i][0], Value(k));
+    EXPECT_EQ(rows[i][1], Value(k * 7));
+  }
+  ASSERT_EQ(ctx.Abort(), Status::kSuccess);
+}
+
 }  // namespace
 }  // namespace tinylamb
 

@@ -1201,6 +1201,25 @@ const PlannedExplainExecutor* FindPlannedExplain(const ExecutorBase* exec) {
   }
   return nullptr;
 }
+const AdaptiveWaveBoundaryExecutor* FindAdaptiveWaveBoundary(
+    const ExecutorBase* exec) {
+  while (exec != nullptr) {
+    if (const auto* l1b =
+            dynamic_cast<const AdaptiveWaveBoundaryExecutor*>(exec)) {
+      return l1b;
+    }
+    if (const auto* w = dynamic_cast<const PlannedExplainExecutor*>(exec)) {
+      exec = w->Inner().get();
+      continue;
+    }
+    if (const ExecutorBase* inner = UnwrapCeFeedbackObserver(exec)) {
+      exec = inner;
+      continue;
+    }
+    break;
+  }
+  return nullptr;
+}
 const PipelineExecutor* UnwrapPipeline(const ExecutorBase* exec) {
   while (exec != nullptr) {
     if (const auto* w = dynamic_cast<const PlannedExplainExecutor*>(exec)) {
@@ -1210,6 +1229,10 @@ const PipelineExecutor* UnwrapPipeline(const ExecutorBase* exec) {
     if (const ExecutorBase* inner = UnwrapCeFeedbackObserver(exec)) {
       exec = inner;
       continue;
+    }
+    if (const auto* l1b =
+            dynamic_cast<const AdaptiveWaveBoundaryExecutor*>(exec)) {
+      return l1b->ActivePipeline();
     }
     break;
   }
@@ -6440,12 +6463,17 @@ ExecOr SqlEngine::ExecuteExplain(
   }
   const PlannedExplainExecutor* planned_explain =
       FindPlannedExplain(prepared.Value().get());
+  const AdaptiveWaveBoundaryExecutor* l1b_exec =
+      explain.analyze ? FindAdaptiveWaveBoundary(prepared.Value().get())
+                      : nullptr;
   const auto* pipe = (explain.analyze || explain.pipeline || explain.ir)
                          ? UnwrapPipeline(prepared.Value().get())
                          : nullptr;
   if (explain.analyze && planned_explain != nullptr) {
     planned_explain->SetObservedRootRows(rows);
-    if (pipe != nullptr) {
+    if (l1b_exec != nullptr) {
+      planned_explain->SetObservedNodeFacts(l1b_exec->CollectRuntimeFacts());
+    } else if (pipe != nullptr) {
       planned_explain->SetObservedNodeFacts(pipe->CollectRuntimeFacts());
     }
   }

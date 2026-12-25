@@ -1448,9 +1448,14 @@ class CeFeedbackObserverExecutor final : public ExecutorBase {
                  dynamic_cast<const CeFeedbackObserverExecutor*>(cur)) {
         cur = w->Inner();
       }
-      const auto* pipe = dynamic_cast<const PipelineExecutor*>(cur);
+      const auto* l1b = dynamic_cast<const AdaptiveWaveBoundaryExecutor*>(cur);
+      const auto* pipe = l1b != nullptr
+                             ? l1b->ActivePipeline()
+                             : dynamic_cast<const PipelineExecutor*>(cur);
       const bool root_ext_pruned =
-          pipe != nullptr && pipe->RootExternallyRuntimeFilterPruned();
+          l1b != nullptr
+              ? l1b->RootExternallyRuntimeFilterPruned()
+              : (pipe != nullptr && pipe->RootExternallyRuntimeFilterPruned());
       if (!root_ext_pruned) {
         cache_->RecordIfGeneration(
             key_, estimated_rows_, static_cast<double>(observed_rows_),
@@ -1463,8 +1468,9 @@ class CeFeedbackObserverExecutor final : public ExecutorBase {
               feedback::ObservationKind::kComplete, tables_);
         }
       }
-      if (!node_targets_.empty() && pipe != nullptr) {
-        const auto facts = pipe->CollectRuntimeFacts();
+      if (!node_targets_.empty() && (l1b != nullptr || pipe != nullptr)) {
+        const auto facts = l1b != nullptr ? l1b->CollectRuntimeFacts()
+                                          : pipe->CollectRuntimeFacts();
         unordered_map<uint64_t, const RuntimeFacts*> by_rid;
         by_rid.reserve(facts.size());
         for (const RuntimeFacts& f : facts) {
@@ -10717,6 +10723,14 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       if (pipe_opts.collect_runtime_facts) {
         logical_unpruned_facts = make_shared<UnprunedFactCollector>();
         pipe_opts.unpruned_facts = logical_unpruned_facts;
+      }
+      if (can_cache_logical && !plan_cache_fingerprint_.empty()) {
+        pipe_opts.on_l1b_triggered = [fp = plan_cache_fingerprint_,
+                                      opt_bits = CurrentPlanOptToggleBits(),
+                                      mem = PlanMemorySettings::Current()] {
+          ForgetThreadCompiledPlan(fp, opt_bits, mem);
+          PreparedPlanCache::Instance().Erase(fp, opt_bits, mem);
+        };
       }
       optional<HighQuery> prepared_logical;
       auto exec_or = PipelineLowering::LowerToExecutor(

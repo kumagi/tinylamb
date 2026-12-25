@@ -20,6 +20,7 @@
 #include "common/scope_exit.hpp"
 #include "common/test_util.hpp"
 #include "database/database.hpp"
+#include "executor/detail/hash_join_mode.hpp"
 #include "executor/detail/high_access.hpp"
 #include "executor/detail/high_utils.hpp"
 #include "executor/detail/lowering_admission.hpp"
@@ -20827,6 +20828,192 @@ TEST(HighProgramTest, ComplexPredicateOnSmallScanSkipsWorkerFilterPushdown) {
   EXPECT_TRUE(large_complex_pushed);
   EXPECT_GT(small_complex_rows, 0U);
   EXPECT_EQ(small_complex_rows, large_complex_rows);
+  ASSERT_SUCCESS(ro.Abort());
+}
+
+TEST(HighProgramTest,
+     L1bWaveBoundaryReoptsOnTenXUnderAndOverEstimationAndPreservesSnapshot) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("l1b_wave_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  const Schema sc_a(
+      "wa", {Column("k", ValueType::kInt64), Column("g", ValueType::kInt64)});
+  const Schema sc_b(
+      "wb", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  {
+    auto w = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, ta, db->CreateTable(w, sc_a));
+    ASSIGN_OR_ASSERT_FAIL(Table, tb, db->CreateTable(w, sc_b));
+    for (int64_t i = 0; i < 500; ++i) {
+      ASSERT_SUCCESS(
+          ta.Insert(w.txn_, Row({Value(i), Value(i % 10)})).GetStatus());
+    }
+    for (int64_t i = 0; i < 120; ++i) {
+      ASSERT_SUCCESS(
+          tb.Insert(w.txn_, Row({Value(i), Value(i * 3)})).GetStatus());
+    }
+    ASSERT_SUCCESS(db->RefreshStatistics(w, "wa"));
+    ASSERT_SUCCESS(db->RefreshStatistics(w, "wb"));
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+
+  auto ro = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, ta, db->GetTable(ro, "wa"));
+  ASSIGN_OR_ASSERT_FAIL(Table, tb, db->GetTable(ro, "wb"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, st_a,
+                        ro.GetStats("wa"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, st_b,
+                        ro.GetStats("wb"));
+
+  auto drain_rows = [](Executor& exec) {
+    std::vector<Row> rows;
+    DataChunk ch;
+    while (exec->NextBatch(&ch) > 0) {
+      for (size_t i = 0; i < ch.Size(); ++i) {
+        rows.push_back(ch.RowAt(i));
+      }
+    }
+    EXPECT_TRUE(exec->GetStatus().ok()) << exec->GetStatus();
+    return rows;
+  };
+
+  // Case 1: 100x underestimation on Wave-1 HashAggregate (est=5, actual=500)
+  // feeding HashJoin with 120-row wb -> triggers L1b and flips build side.
+  {
+    Plan scan_a = std::make_shared<FullScanPlan>(ta, *st_a);
+    AggregatePayload p1{
+        .group_keys = {NamedExpression("k", ColumnValueExp("wa.k"))},
+        .aggregates = {NamedExpression(
+            "cnt", std::make_shared<AggregateExpression>(
+                       AggregationType::kCount, ConstantValueExp(Value(1))))},
+        .estimated_groups = 5.0,
+    };
+    Plan wave1 = std::make_shared<HashAggregatePlan>(scan_a, std::move(p1));
+    Plan scan_b = std::make_shared<FullScanPlan>(tb, *st_b);
+    auto join = std::make_shared<ProductPlan>(
+        wave1, std::vector<ColumnName>{ColumnName("", "k")}, scan_b,
+        std::vector<ColumnName>{ColumnName("wb", "k")}, HashJoinMode::kInMemory,
+        JoinKind::kInner);
+    ASSERT_TRUE(join->BuildLeft());
+
+    PipelineLoweringOptions opts;
+    opts.capture_explain = true;
+    opts.requested_dop = 2;
+    ASSIGN_OR_ASSERT_FAIL(Executor, exec,
+                          PipelineLowering::LowerToExecutor(join, ro, opts));
+    auto* l1b = dynamic_cast<AdaptiveWaveBoundaryExecutor*>(exec.get());
+    ASSERT_NE(l1b, nullptr);
+    const auto rows = drain_rows(exec);
+    EXPECT_EQ(rows.size(), 120U);
+    EXPECT_EQ(l1b->LastStats().triggered, 1U);
+    EXPECT_EQ(l1b->LastStats().flipped_joins, 1U);
+    EXPECT_EQ(l1b->ActualWaveRows(), 500U);
+    std::ostringstream exp;
+    exec->Explain(exp, 0);
+    EXPECT_NE(exp.str().find("L1bWaveReopt("), std::string::npos) << exp.str();
+    EXPECT_NE(exp.str().find("triggered=true"), std::string::npos) << exp.str();
+    EXPECT_NE(exp.str().find("flipped_joins=1"), std::string::npos)
+        << exp.str();
+  }
+
+  // Case 2: 200x overestimation on Wave-1 HashAggregate (est=2000, actual=10)
+  // feeding a downstream HashAggregate -> triggers L1b and adapts agg sizing.
+  {
+    Plan scan_a = std::make_shared<FullScanPlan>(ta, *st_a);
+    AggregatePayload p1{
+        .group_keys = {NamedExpression("g", ColumnValueExp("wa.g"))},
+        .aggregates = {NamedExpression(
+            "c1", std::make_shared<AggregateExpression>(
+                      AggregationType::kCount, ConstantValueExp(Value(1))))},
+        .estimated_groups = 2000.0,
+    };
+    Plan wave1 = std::make_shared<HashAggregatePlan>(scan_a, std::move(p1));
+    AggregatePayload p2{
+        .group_keys = {NamedExpression("g", ColumnValueExp("g"))},
+        .aggregates = {NamedExpression(
+            "c2", std::make_shared<AggregateExpression>(AggregationType::kSum,
+                                                        ColumnValueExp("c1")))},
+        .estimated_groups = 1000.0,
+    };
+    Plan root = std::make_shared<HashAggregatePlan>(wave1, std::move(p2));
+
+    ASSIGN_OR_ASSERT_FAIL(Executor, exec,
+                          PipelineLowering::LowerToExecutor(root, ro));
+    auto* l1b = dynamic_cast<AdaptiveWaveBoundaryExecutor*>(exec.get());
+    ASSERT_NE(l1b, nullptr);
+    const auto rows = drain_rows(exec);
+    EXPECT_EQ(rows.size(), 10U);
+    EXPECT_EQ(l1b->LastStats().triggered, 1U);
+    EXPECT_EQ(l1b->LastStats().adapted_aggs, 1U);
+    EXPECT_EQ(l1b->ActualWaveRows(), 10U);
+  }
+
+  // Case 3: Accurate estimate (< 10x) must NOT trigger re-optimization.
+  {
+    Plan scan_a = std::make_shared<FullScanPlan>(ta, *st_a);
+    AggregatePayload p1{
+        .group_keys = {NamedExpression("k", ColumnValueExp("wa.k"))},
+        .aggregates = {NamedExpression(
+            "cnt", std::make_shared<AggregateExpression>(
+                       AggregationType::kCount, ConstantValueExp(Value(1))))},
+        .estimated_groups = 400.0,
+    };
+    Plan wave1 = std::make_shared<HashAggregatePlan>(scan_a, std::move(p1));
+    Plan scan_b = std::make_shared<FullScanPlan>(tb, *st_b);
+    auto join = std::make_shared<ProductPlan>(
+        wave1, std::vector<ColumnName>{ColumnName("", "k")}, scan_b,
+        std::vector<ColumnName>{ColumnName("wb", "k")}, HashJoinMode::kInMemory,
+        JoinKind::kInner);
+
+    ASSIGN_OR_ASSERT_FAIL(Executor, exec,
+                          PipelineLowering::LowerToExecutor(join, ro));
+    auto* l1b = dynamic_cast<AdaptiveWaveBoundaryExecutor*>(exec.get());
+    ASSERT_NE(l1b, nullptr);
+    const auto rows = drain_rows(exec);
+    EXPECT_EQ(rows.size(), 120U);
+    EXPECT_EQ(l1b->LastStats().triggered, 0U);
+    EXPECT_EQ(l1b->LastStats().flipped_joins, 0U);
+  }
+
+  // Case 4: MVCC snapshot isolation across Wave 1 -> Wave 2 and cooperative
+  // timeout cancellation.
+  {
+    auto w2 = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tb2, db->GetTable(w2, "wb"));
+    ASSERT_SUCCESS(
+        tb2.Insert(w2.txn_, Row({Value(int64_t{499}), Value(int64_t{9999})}))
+            .GetStatus());
+    ASSERT_SUCCESS(w2.PreCommit());
+
+    Plan scan_a = std::make_shared<FullScanPlan>(ta, *st_a);
+    AggregatePayload p1{
+        .group_keys = {NamedExpression("k", ColumnValueExp("wa.k"))},
+        .aggregates = {NamedExpression(
+            "cnt", std::make_shared<AggregateExpression>(
+                       AggregationType::kCount, ConstantValueExp(Value(1))))},
+        .estimated_groups = 5.0,
+    };
+    Plan wave1 = std::make_shared<HashAggregatePlan>(scan_a, std::move(p1));
+    Plan scan_b = std::make_shared<FullScanPlan>(tb, *st_b);
+    auto join = std::make_shared<ProductPlan>(
+        wave1, std::vector<ColumnName>{ColumnName("", "k")}, scan_b,
+        std::vector<ColumnName>{ColumnName("wb", "k")}, HashJoinMode::kInMemory,
+        JoinKind::kInner);
+
+    ASSIGN_OR_ASSERT_FAIL(Executor, exec,
+                          PipelineLowering::LowerToExecutor(join, ro));
+    const auto rows = drain_rows(exec);
+    EXPECT_EQ(rows.size(), 120U);
+
+    // Expired cooperative deadline must cancel cleanly before Wave 1 runs.
+    Transaction::ScopedThreadStatementDeadline expired(/*deadline_ns=*/1);
+    ASSIGN_OR_ASSERT_FAIL(Executor, exec_to,
+                          PipelineLowering::LowerToExecutor(join, ro));
+    DataChunk ch;
+    EXPECT_EQ(exec_to->NextBatch(&ch), 0U);
+    EXPECT_EQ(exec_to->GetStatus().GetCode(), StatusCode::kQueryCanceled);
+  }
+
   ASSERT_SUCCESS(ro.Abort());
 }
 }  // namespace

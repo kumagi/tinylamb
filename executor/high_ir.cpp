@@ -2,23 +2,32 @@
 #include "executor/high_ir.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <limits>
 #include <sstream>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 #include "common/join_kind.hpp"
+#include "common/memory_budget.hpp"
 #include "common/platform/process.hpp"
+#include "database/transaction_context.hpp"
+#include "executor/detail/expression_eval.hpp"
 #include "executor/detail/hash_join_mode.hpp"
 #include "executor/detail/high_access.hpp"
 #include "executor/detail/high_utils.hpp"
 #include "executor/detail/lowering_admission.hpp"
+#include "executor/detail/query_memory.hpp"
+#include "executor/detail/subquery_runtime.hpp"
 #include "executor/pipeline_lowering.hpp"
+#include "executor/values.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/collation.hpp"
 #include "expression/column_value.hpp"
 #include "expression/rewrite.hpp"
+#include "expression/scalar_utils.hpp"
 #include "expression/statement.hpp"
 #include "plan/aggregation_plan.hpp"
 #include "plan/apply_plan.hpp"
@@ -427,10 +436,990 @@ StatusOr<PipelineGraph> PipelineLowering::Lower(
   return graph;
 }
 
+namespace {
+
+struct AtomicL1bStats {
+  std::atomic<uint64_t> candidates{0};
+  std::atomic<uint64_t> triggered{0};
+  std::atomic<uint64_t> flipped_joins{0};
+  std::atomic<uint64_t> adapted_aggs{0};
+  std::atomic<uint64_t> reassociated_joins{0};
+};
+
+AtomicL1bStats& GlobalL1bStats() noexcept {
+  static AtomicL1bStats stats;
+  return stats;
+}
+
+bool L1bExprUnsafe(const Expression& expr) {
+  return expr != nullptr &&
+         (ContainsVolatileCall(expr) || ExpressionContainsQuery(expr));
+}
+
+bool L1bNamedExprsUnsafe(const std::vector<NamedExpression>& items) {
+  return rg::any_of(items, [](const NamedExpression& ne) {
+    return L1bExprUnsafe(ne.expression);
+  });
+}
+
+// Validates that `root` is a single-use tree with no parameter slots, locking
+// scans, shared CTEs, subqueries, volatiles, or unsupported boundary operators.
+bool PlanTreeEligibleForL1b(const Plan& root) {
+  if (!root || root->ContainsParameterSlots()) {
+    return false;
+  }
+  std::unordered_set<const PlanBase*> seen;
+  bool ok = true;
+  auto walk = [&](auto&& self, const PlanBase* p) -> void {
+    if (!p || !ok) {
+      return;
+    }
+    if (!seen.insert(p).second) {
+      ok = false;
+      return;
+    }
+    switch (p->NodeKind()) {
+      case PK::kApply:
+      case PK::kRecursiveCte:
+      case PK::kSample:
+      case PK::kFreeJoin:
+      case PK::kMergeJoin:
+      case PK::kBandJoin:
+      case PK::kLateMaterializationJoin:
+      case PK::kGroupBy:
+      case PK::kSetOperation:
+      case PK::kUnnest:
+      case PK::kOther:
+        ok = false;
+        return;
+      case PK::kFullScan: {
+        const auto& fs = *As<FullScanPlan>(p);
+        if (fs.LockRows() || fs.EmitRowPosition()) {
+          ok = false;
+          return;
+        }
+        break;
+      }
+      case PK::kSelection:
+        if (L1bExprUnsafe(As<SelectionPlan>(p)->Predicate())) {
+          ok = false;
+          return;
+        }
+        break;
+      case PK::kProjection:
+        if (L1bNamedExprsUnsafe(As<ProjectionPlan>(p)->Columns())) {
+          ok = false;
+          return;
+        }
+        break;
+      case PK::kRelationRename:
+        if (As<RelationRenamePlan>(p)->IsSharedCte()) {
+          ok = false;
+          return;
+        }
+        break;
+      case PK::kProduct: {
+        const auto& prod = *As<ProductPlan>(p);
+        if (L1bExprUnsafe(prod.ResidualNote())) {
+          ok = false;
+          return;
+        }
+        break;
+      }
+      case PK::kAggregation: {
+        const auto& agg = *As<AggregationPlan>(p);
+        if (L1bNamedExprsUnsafe(agg.GroupKeys()) ||
+            L1bNamedExprsUnsafe(agg.Aggregates()) ||
+            L1bExprUnsafe(agg.Having())) {
+          ok = false;
+          return;
+        }
+        break;
+      }
+      default:
+        break;
+    }
+    for (const PlanBase* child : p->PlanChildren()) {
+      self(self, child);
+    }
+  };
+  walk(walk, root.get());
+  return ok;
+}
+
+enum class BlockingWaveKind : uint8_t {
+  kNone,
+  kCompactBreaker,  // Aggregation / Distinct / Sort / TopN / Window
+  kHashJoin,        // Equi HashJoin (ProductPlan)
+};
+
+BlockingWaveKind ClassifyWaveSubtree(const Plan& p) {
+  const PlanBase* cur = p.get();
+  for (size_t depth = 0; cur != nullptr && depth < 16; ++depth) {
+    switch (cur->NodeKind()) {
+      case PK::kRelationRename:
+        cur = As<RelationRenamePlan>(cur)->GetSource().get();
+        continue;
+      case PK::kProjection:
+        cur = As<ProjectionPlan>(cur)->GetSource().get();
+        continue;
+      case PK::kSelection:
+        cur = As<SelectionPlan>(cur)->Src().get();
+        continue;
+      case PK::kAggregation:
+      case PK::kDistinct:
+      case PK::kSortDistinct:
+      case PK::kSort:
+      case PK::kTopN:
+      case PK::kWindow:
+        return BlockingWaveKind::kCompactBreaker;
+      case PK::kProduct: {
+        const auto& prod = *As<ProductPlan>(cur);
+        if (prod.Right() != nullptr && !prod.LeftKeys().empty() &&
+            !prod.PrefersBatchNestedLoop()) {
+          return BlockingWaveKind::kHashJoin;
+        }
+        return BlockingWaveKind::kNone;
+      }
+      default:
+        return BlockingWaveKind::kNone;
+    }
+  }
+  return BlockingWaveKind::kNone;
+}
+
+struct L1bBoundaryCandidate {
+  Plan cut_plan;
+  size_t planned_rows{0};
+  int priority{0};
+};
+
+// Finds a blocking wave boundary where an upstream blocking subtree feeds an
+// unstarted downstream hash join or grouped hash aggregation, respecting
+// early-stop LIMITs and order-dependent downstream operators.
+optional<L1bBoundaryCandidate> FindL1bWaveBoundary(const Plan& root) {
+  if (!PlanTreeEligibleForL1b(root)) {
+    return std::nullopt;
+  }
+  optional<L1bBoundaryCandidate> best;
+  auto consider = [&](const Plan& cut, int priority) {
+    if (!cut || cut->GetSchema().ColumnCount() == 0) {
+      return;
+    }
+    if (!best.has_value() || priority > best->priority) {
+      best = L1bBoundaryCandidate{
+          .cut_plan = cut,
+          .planned_rows = cut->EmitRowCount(),
+          .priority = priority,
+      };
+    }
+  };
+  auto visit = [&](auto&& self, const Plan& node, bool has_small_limit,
+                   bool order_required) -> void {
+    if (!node || has_small_limit || order_required) {
+      return;
+    }
+    switch (node->NodeKind()) {
+      case PK::kLimit: {
+        const auto& lim = *As<LimitPlan>(node.get());
+        const bool small =
+            lim.LimitCountOpt().has_value() && *lim.LimitCountOpt() <= 64;
+        self(self, lim.Src(), has_small_limit || small, order_required);
+        return;
+      }
+      case PK::kTopN: {
+        const auto& topn = *As<TopNPlan>(node.get());
+        self(self, topn.Child(), has_small_limit, order_required);
+        return;
+      }
+      case PK::kSort:
+        self(self, As<SortPlan>(node.get())->Child(), has_small_limit,
+             order_required);
+        return;
+      case PK::kIncrementalSort:
+      case PK::kSortDistinct:
+        // Child order is required; never interpose an unordered published cut.
+        return;
+      case PK::kDistinct:
+        self(self, As<DistinctPlan>(node.get())->Child(), has_small_limit,
+             order_required);
+        return;
+      case PK::kWindow:
+        self(self, As<WindowPlan>(node.get())->GetSource(), has_small_limit,
+             order_required);
+        return;
+      case PK::kProjection:
+        self(self, As<ProjectionPlan>(node.get())->GetSource(), has_small_limit,
+             order_required);
+        return;
+      case PK::kSelection:
+        self(self, As<SelectionPlan>(node.get())->Src(), has_small_limit,
+             order_required);
+        return;
+      case PK::kRelationRename:
+        self(self, As<RelationRenamePlan>(node.get())->GetSource(),
+             has_small_limit, order_required);
+        return;
+      case PK::kAggregation: {
+        const auto& agg = *As<AggregationPlan>(node.get());
+        if (agg.Strategy() == AggregationStrategy::kStream &&
+            !agg.GroupKeys().empty()) {
+          return;
+        }
+        const Plan& child = agg.Child();
+        if (agg.Strategy() == AggregationStrategy::kHash &&
+            !agg.GroupKeys().empty() && child != nullptr) {
+          const BlockingWaveKind bk = ClassifyWaveSubtree(child);
+          if (bk == BlockingWaveKind::kCompactBreaker) {
+            consider(child, /*priority=*/20);
+          } else if (bk == BlockingWaveKind::kHashJoin &&
+                     child->EmitRowCount() <= 50000U) {
+            consider(child, /*priority=*/10);
+          }
+        }
+        self(self, child, has_small_limit, order_required);
+        return;
+      }
+      case PK::kProduct: {
+        const auto& prod = *As<ProductPlan>(node.get());
+        if (prod.Right() == nullptr || prod.LeftKeys().empty() ||
+            prod.PrefersBatchNestedLoop()) {
+          return;
+        }
+        const bool build_left = prod.BuildLeft();
+        const bool df = prod.PrefersDynamicFilter();
+        const bool df_left = prod.DynamicFilterBuildsLeft();
+        auto check_side = [&](const Plan& side, const Plan& other,
+                              bool is_left) {
+          const BlockingWaveKind bk = ClassifyWaveSubtree(side);
+          if (bk == BlockingWaveKind::kNone) {
+            return;
+          }
+          const bool side_is_build = (is_left == build_left);
+          const bool other_pushes_df_to_side = df && (df_left != is_left);
+          if (bk == BlockingWaveKind::kCompactBreaker) {
+            if (!other_pushes_df_to_side || side_is_build) {
+              consider(side, side_is_build ? 40 : 35);
+            }
+            return;
+          }
+          // Upstream HashJoin feeding downstream HashJoin:
+          // - If `side` is already the planned build side, it was going to be
+          //   fully materialized anyway; observing exact rows first protects
+          //   against 10x+ build-side blowups with minimal extra overhead.
+          // - If `side` is the probe side without an incoming dynamic filter
+          //   from `other`, cut only when `other` is non-tiny (>= 256) and
+          //   `side` is moderate (<= 50k) so a >=10x drop can flip build side.
+          if (side_is_build) {
+            consider(side, /*priority=*/30);
+          } else if (!other_pushes_df_to_side &&
+                     other->EmitRowCount() >= 256U &&
+                     side->EmitRowCount() <= 50000U) {
+            consider(side, /*priority=*/25);
+          }
+        };
+        check_side(prod.Left(), prod.Right(), /*is_left=*/true);
+        check_side(prod.Right(), prod.Left(), /*is_left=*/false);
+        // Recurse into both sides to see if an even higher-priority inner
+        // wave boundary exists.
+        self(self, prod.Left(), has_small_limit, order_required);
+        self(self, prod.Right(), has_small_limit, order_required);
+        return;
+      }
+      default:
+        return;
+    }
+  };
+  visit(visit, root, /*has_small_limit=*/false, /*order_required=*/false);
+  return best;
+}
+
+size_t EstimatePlanFootprintBytes(const Plan& side) {
+  if (!side) {
+    return 0;
+  }
+  const size_t rows = side->EmitRowCount();
+  const size_t row_bytes = plan_detail::EstimatePlanRowBytes(
+      side->GetSchema(), &side->GetStats(), /*floor_bytes=*/1);
+  if (rows > 0 && row_bytes > std::numeric_limits<size_t>::max() / rows) {
+    return std::numeric_limits<size_t>::max();
+  }
+  return rows * row_bytes;
+}
+
+bool AllJoinKeysNotNullSafe(const std::vector<bool>& ns) {
+  return rg::none_of(ns, [](bool v) { return v; });
+}
+
+void ConfigureAdaptedHashJoin(ProductPlan* prod, const ProductPlan& orig,
+                              const Plan& left, const Plan& right,
+                              size_t op_budget, bool diverged,
+                              L1bWaveReoptStats* stats) {
+  prod->SetJoinNotes(orig.KeyNullSafe(), orig.ResidualNote());
+  prod->SetAllowBuildSideFlip(orig.AllowBuildSideFlip());
+  if (orig.Kind() == JoinKind::kMark) {
+    prod->SetMarkMetadata(orig.MarkColumn(), orig.MarkNullAware());
+  }
+  const size_t l_rows = left->EmitRowCount();
+  const size_t r_rows = right->EmitRowCount();
+  const size_t est_out = EstimatedJoinRowCount(orig.Kind(), l_rows, r_rows);
+  prod->ApplyJoinCardinality(est_out, std::nullopt, std::nullopt, false, false);
+
+  if (!diverged) {
+    prod->SetHashJoinMode(orig.GetHashJoinMode());
+    if (orig.PrefersBatchNestedLoop()) {
+      prod->PreferBatchNestedLoop();
+    }
+    if (orig.PrefersSemiReduction()) {
+      prod->PreferSemiReduction();
+    }
+    if (orig.PrefersDynamicFilter()) {
+      prod->PreferDynamicFilter(orig.DynamicFilterBuildsLeft());
+    } else if (orig.BuildLeft() && !prod->BuildLeft()) {
+      if (prod->CanBuildLeftForExistence()) {
+        prod->PreferBuildLeft();
+      } else {
+        prod->SetBuildSideRowHints(0, 1);
+      }
+    } else if (!orig.BuildLeft() && prod->BuildLeft()) {
+      prod->SetBuildSideRowHints(1, 0);
+    }
+    return;
+  }
+
+  prod->SetBuildSideRowHints(l_rows, r_rows);
+  const bool can_flip =
+      !orig.HasPinnedBuildSide() && !orig.PrefersBatchNestedLoop() &&
+      (orig.Kind() == JoinKind::kInner || orig.Kind() == JoinKind::kLeftOuter ||
+       orig.Kind() == JoinKind::kRightOuter ||
+       orig.Kind() == JoinKind::kFullOuter ||
+       (orig.Kind() == JoinKind::kSemi && prod->CanBuildLeftForExistence()));
+  if (!can_flip) {
+    prod->SetHashJoinMode(orig.GetHashJoinMode());
+    if (orig.PrefersBatchNestedLoop()) {
+      prod->PreferBatchNestedLoop();
+    }
+    if (orig.PrefersSemiReduction()) {
+      prod->PreferSemiReduction();
+    }
+    if (orig.PrefersDynamicFilter()) {
+      prod->PreferDynamicFilter(orig.DynamicFilterBuildsLeft());
+    }
+    return;
+  }
+
+  const size_t l_bytes = EstimatePlanFootprintBytes(left);
+  const size_t r_bytes = EstimatePlanFootprintBytes(right);
+  const bool want_build_left = (l_bytes < r_bytes);
+  if (want_build_left != orig.BuildLeft()) {
+    ++stats->flipped_joins;
+  }
+  const size_t build_bytes = want_build_left ? l_bytes : r_bytes;
+  const size_t build_rows = want_build_left ? l_rows : r_rows;
+  const size_t probe_rows = want_build_left ? r_rows : l_rows;
+  const HashJoinMode mode =
+      (op_budget > 0 && build_bytes > (op_budget * 3U) / 4U)
+          ? HashJoinMode::kHybrid
+          : HashJoinMode::kInMemory;
+  prod->SetHashJoinMode(mode);
+  if (want_build_left && !prod->BuildLeft() &&
+      prod->CanBuildLeftForExistence()) {
+    prod->PreferBuildLeft();
+  }
+  const bool df_kind_ok =
+      orig.Kind() == JoinKind::kInner ||
+      (orig.Kind() == JoinKind::kSemi && !want_build_left) ||
+      (orig.Kind() == JoinKind::kLeftOuter && !want_build_left) ||
+      (orig.Kind() == JoinKind::kRightOuter && want_build_left);
+  if (mode == HashJoinMode::kInMemory && df_kind_ok &&
+      AllJoinKeysNotNullSafe(orig.KeyNullSafe()) &&
+      (orig.PrefersDynamicFilter() ||
+       (probe_rows >= 256U && build_rows * 4U <= probe_rows))) {
+    prod->PreferDynamicFilter(want_build_left);
+  }
+}
+
+// Attempts bounded 2-join unstarted inner re-association:
+// ((X ⋈ Y) ⋈ Z) -> Projection(orig_order)((X ⋈ Z) ⋈ Y)
+// when X is the newly published Wave-1 output, top join keys connect X and Z
+// (independent of Y), and Z is significantly smaller than Y.
+Plan TryReassociateInnerJoinChain(const ProductPlan& top, const Plan& new_left,
+                                  const Plan& new_right,
+                                  const Plan& published_plan, size_t op_budget,
+                                  L1bWaveReoptStats* stats) {
+  if (top.Kind() != JoinKind::kInner || top.HasPinnedBuildSide() ||
+      top.PrefersBatchNestedLoop() || top.ResidualNote() != nullptr ||
+      !AllJoinKeysNotNullSafe(top.KeyNullSafe()) || new_left == nullptr ||
+      new_right == nullptr || new_left->NodeKind() != PK::kProduct) {
+    return nullptr;
+  }
+  const auto& inner = *As<ProductPlan>(new_left.get());
+  if (inner.Kind() != JoinKind::kInner || inner.Right() == nullptr ||
+      inner.LeftKeys().empty() || inner.PrefersBatchNestedLoop() ||
+      inner.ResidualNote() != nullptr ||
+      !AllJoinKeysNotNullSafe(inner.KeyNullSafe())) {
+    return nullptr;
+  }
+  const bool x_is_inner_left = inner.Left().get() == published_plan.get();
+  const bool x_is_inner_right = inner.Right().get() == published_plan.get();
+  if (!x_is_inner_left && !x_is_inner_right) {
+    return nullptr;
+  }
+  const Plan& x = published_plan;
+  const Plan& y = x_is_inner_left ? inner.Right() : inner.Left();
+  const Plan& z = new_right;
+  if (x->EmitRowCount() < 256U || y->EmitRowCount() < 256U ||
+      z->EmitRowCount() * 4U >= y->EmitRowCount()) {
+    return nullptr;
+  }
+  const Schema& x_sc = x->GetSchema();
+  for (const ColumnName& lk : top.LeftKeys()) {
+    if (x_sc.Offset(lk) < 0) {
+      return nullptr;
+    }
+  }
+  auto xz = make_shared<ProductPlan>(x, top.LeftKeys(), z, top.RightKeys(),
+                                     HashJoinMode::kInMemory, JoinKind::kInner);
+  ConfigureAdaptedHashJoin(xz.get(), top, x, z, op_budget, /*diverged=*/true,
+                           stats);
+  const auto& xy_x_keys =
+      x_is_inner_left ? inner.LeftKeys() : inner.RightKeys();
+  const auto& xy_y_keys =
+      x_is_inner_left ? inner.RightKeys() : inner.LeftKeys();
+  auto xzy = make_shared<ProductPlan>(
+      xz, xy_x_keys, y, xy_y_keys, HashJoinMode::kInMemory, JoinKind::kInner);
+  ConfigureAdaptedHashJoin(xzy.get(), inner, xz, y, op_budget,
+                           /*diverged=*/true, stats);
+
+  // Restore the exact original column order and names so ancestors above `top`
+  // see an identical schema.
+  const Schema& orig_sc = top.GetSchema();
+  const Schema& reord_sc = xzy->GetSchema();
+  if (orig_sc.ColumnCount() != reord_sc.ColumnCount()) {
+    return nullptr;
+  }
+  std::vector<NamedExpression> proj;
+  proj.reserve(orig_sc.ColumnCount());
+  for (size_t i = 0; i < orig_sc.ColumnCount(); ++i) {
+    const ColumnName& cn = orig_sc.GetColumn(i).Name();
+    int found = -1;
+    size_t matches = 0;
+    for (size_t j = 0; j < reord_sc.ColumnCount(); ++j) {
+      if (reord_sc.GetColumn(j).Name() == cn) {
+        found = static_cast<int>(j);
+        ++matches;
+      }
+    }
+    if (found < 0 || matches != 1) {
+      return nullptr;
+    }
+    proj.emplace_back(cn.name, ColumnValueExp(cn));
+  }
+  ++stats->reassociated_joins;
+  return make_shared<ProjectionPlan>(std::move(xzy), std::move(proj));
+}
+
+struct AdaptedPlanResult {
+  Plan plan;
+  bool replaced{false};
+};
+
+AdaptedPlanResult AdaptDownstreamPlanForL1b(
+    const Plan& node, const PlanBase* cut_target, const Plan& published_plan,
+    size_t op_budget, bool diverged, L1bWaveReoptStats* stats,
+    std::unordered_map<uint64_t, uint64_t>* rid_remap) {
+  if (!node) {
+    return {nullptr, false};
+  }
+  if (node.get() == cut_target) {
+    if (rid_remap != nullptr && published_plan != nullptr) {
+      (*rid_remap)[published_plan->ResourceId()] = node->ResourceId();
+    }
+    return {published_plan, true};
+  }
+  auto bind_rid = [&](const Plan& rebuilt) {
+    if (rid_remap != nullptr && rebuilt != nullptr) {
+      (*rid_remap)[rebuilt->ResourceId()] = node->ResourceId();
+    }
+  };
+  switch (node->NodeKind()) {
+    case PK::kProduct: {
+      const auto& prod = *As<ProductPlan>(node.get());
+      auto l =
+          AdaptDownstreamPlanForL1b(prod.Left(), cut_target, published_plan,
+                                    op_budget, diverged, stats, rid_remap);
+      auto r =
+          AdaptDownstreamPlanForL1b(prod.Right(), cut_target, published_plan,
+                                    op_budget, diverged, stats, rid_remap);
+      if (!l.replaced && !r.replaced) {
+        return {node, false};
+      }
+      if (diverged && l.replaced && !r.replaced) {
+        if (Plan reassoc = TryReassociateInnerJoinChain(
+                prod, l.plan, r.plan, published_plan, op_budget, stats)) {
+          bind_rid(reassoc);
+          return {std::move(reassoc), true};
+        }
+      }
+      auto rebuilt = make_shared<ProductPlan>(
+          l.plan, prod.LeftKeys(), r.plan, prod.RightKeys(),
+          prod.GetHashJoinMode(), prod.Kind());
+      ConfigureAdaptedHashJoin(rebuilt.get(), prod, l.plan, r.plan, op_budget,
+                               diverged, stats);
+      bind_rid(rebuilt);
+      return {std::move(rebuilt), true};
+    }
+    case PK::kAggregation: {
+      const auto& agg = *As<AggregationPlan>(node.get());
+      auto ch =
+          AdaptDownstreamPlanForL1b(agg.Child(), cut_target, published_plan,
+                                    op_budget, diverged, stats, rid_remap);
+      if (!ch.replaced) {
+        return {node, false};
+      }
+      AggregatePayload payload{
+          .group_keys = agg.GroupKeys(),
+          .aggregates = agg.Aggregates(),
+          .having = agg.Having(),
+          .estimated_groups = agg.EstimatedGroups(),
+          .memory = agg.Memory(),
+      };
+      if (diverged && agg.Strategy() == AggregationStrategy::kHash &&
+          !agg.GroupKeys().empty()) {
+        const double old_in =
+            std::max(1.0, static_cast<double>(agg.Child()->EmitRowCount()));
+        const double new_in = static_cast<double>(ch.plan->EmitRowCount());
+        if (new_in == 0.0) {
+          payload.estimated_groups = 0.0;
+        } else {
+          const double ratio =
+              std::clamp(agg.EstimatedGroups() / old_in, 0.0, 1.0);
+          payload.estimated_groups =
+              std::clamp(new_in * ratio, 1.0, std::max(1.0, new_in));
+        }
+        ++stats->adapted_aggs;
+      }
+      Plan rebuilt;
+      if (agg.Strategy() == AggregationStrategy::kStream) {
+        const auto& sa = *As<StreamAggregatePlan>(node.get());
+        rebuilt = make_shared<StreamAggregatePlan>(
+            std::move(ch.plan), std::move(payload), sa.OrderProvenByPlanner());
+      } else {
+        rebuilt = make_shared<HashAggregatePlan>(std::move(ch.plan),
+                                                 std::move(payload));
+      }
+      bind_rid(rebuilt);
+      return {std::move(rebuilt), true};
+    }
+    case PK::kSelection: {
+      const auto& sel = *As<SelectionPlan>(node.get());
+      auto ch =
+          AdaptDownstreamPlanForL1b(sel.Src(), cut_target, published_plan,
+                                    op_budget, diverged, stats, rid_remap);
+      if (!ch.replaced) {
+        return {node, false};
+      }
+      auto rebuilt = make_shared<SelectionPlan>(ch.plan, sel.Predicate(),
+                                                ch.plan->GetStats());
+      bind_rid(rebuilt);
+      return {std::move(rebuilt), true};
+    }
+    case PK::kProjection: {
+      const auto& proj = *As<ProjectionPlan>(node.get());
+      auto ch = AdaptDownstreamPlanForL1b(proj.GetSource(), cut_target,
+                                          published_plan, op_budget, diverged,
+                                          stats, rid_remap);
+      if (!ch.replaced) {
+        return {node, false};
+      }
+      auto rebuilt =
+          make_shared<ProjectionPlan>(std::move(ch.plan), proj.Columns());
+      bind_rid(rebuilt);
+      return {std::move(rebuilt), true};
+    }
+    case PK::kRelationRename: {
+      const auto& ren = *As<RelationRenamePlan>(node.get());
+      auto ch =
+          AdaptDownstreamPlanForL1b(ren.GetSource(), cut_target, published_plan,
+                                    op_budget, diverged, stats, rid_remap);
+      if (!ch.replaced) {
+        return {node, false};
+      }
+      auto rebuilt = make_shared<RelationRenamePlan>(
+          std::move(ch.plan), ren.RelationName(), ren.PhysicalName());
+      bind_rid(rebuilt);
+      return {std::move(rebuilt), true};
+    }
+    case PK::kLimit: {
+      const auto& lim = *As<LimitPlan>(node.get());
+      auto ch =
+          AdaptDownstreamPlanForL1b(lim.Src(), cut_target, published_plan,
+                                    op_budget, diverged, stats, rid_remap);
+      if (!ch.replaced) {
+        return {node, false};
+      }
+      auto rebuilt =
+          make_shared<LimitPlan>(std::move(ch.plan), lim.LimitCountOpt(),
+                                 lim.LimitOffset(), lim.PriorOffset());
+      bind_rid(rebuilt);
+      return {std::move(rebuilt), true};
+    }
+    case PK::kSort: {
+      const auto& srt = *As<SortPlan>(node.get());
+      auto ch =
+          AdaptDownstreamPlanForL1b(srt.Child(), cut_target, published_plan,
+                                    op_budget, diverged, stats, rid_remap);
+      if (!ch.replaced) {
+        return {node, false};
+      }
+      const size_t rows = ch.plan->EmitRowCount();
+      Plan rebuilt =
+          MakeSortPlan(std::move(ch.plan), srt.Keys(), rows, srt.Memory());
+      bind_rid(rebuilt);
+      return {std::move(rebuilt), true};
+    }
+    case PK::kTopN: {
+      const auto& topn = *As<TopNPlan>(node.get());
+      auto ch =
+          AdaptDownstreamPlanForL1b(topn.Child(), cut_target, published_plan,
+                                    op_budget, diverged, stats, rid_remap);
+      if (!ch.replaced) {
+        return {node, false};
+      }
+      auto rebuilt = make_shared<TopNPlan>(std::move(ch.plan), topn.Keys(),
+                                           topn.LimitOpt(), topn.Offset(),
+                                           topn.WithTies(), topn.PriorOffset());
+      if (!topn.ExplainLabel().empty()) {
+        rebuilt->SetExplainLabel(topn.ExplainLabel());
+      }
+      bind_rid(rebuilt);
+      return {std::move(rebuilt), true};
+    }
+    case PK::kDistinct: {
+      const auto& dist = *As<DistinctPlan>(node.get());
+      auto ch =
+          AdaptDownstreamPlanForL1b(dist.Child(), cut_target, published_plan,
+                                    op_budget, diverged, stats, rid_remap);
+      if (!ch.replaced) {
+        return {node, false};
+      }
+      auto rebuilt =
+          make_shared<DistinctPlan>(std::move(ch.plan), dist.DistinctOn());
+      bind_rid(rebuilt);
+      return {std::move(rebuilt), true};
+    }
+    case PK::kWindow: {
+      const auto& win = *As<WindowPlan>(node.get());
+      auto ch =
+          AdaptDownstreamPlanForL1b(win.GetSource(), cut_target, published_plan,
+                                    op_budget, diverged, stats, rid_remap);
+      if (!ch.replaced) {
+        return {node, false};
+      }
+      auto rebuilt =
+          make_shared<WindowPlan>(std::move(ch.plan), win.WindowOutputs(),
+                                  win.Memory(), win.RankingLimit());
+      bind_rid(rebuilt);
+      return {std::move(rebuilt), true};
+    }
+    default:
+      return {node, false};
+  }
+}
+
+}  // namespace
+
+AdaptiveWaveBoundaryExecutor::AdaptiveWaveBoundaryExecutor(
+    TransactionContext& ctx, Plan full_plan, Plan cut_plan,
+    size_t planned_wave_rows, PipelineLoweringOptions options,
+    std::shared_ptr<PipelineExecutor> static_explain_exec)
+    : ctx_(ctx),
+      full_plan_(std::move(full_plan)),
+      cut_plan_(std::move(cut_plan)),
+      planned_wave_rows_(planned_wave_rows),
+      options_(std::move(options)),
+      static_explain_exec_(std::move(static_explain_exec)) {
+  local_stats_.candidates = 1;
+  GlobalL1bStats().candidates.fetch_add(1, std::memory_order_relaxed);
+}
+
+AdaptiveWaveBoundaryExecutor::~AdaptiveWaveBoundaryExecutor() {
+  ReleaseWaveState();
+}
+
+void AdaptiveWaveBoundaryExecutor::ReleaseWaveState() noexcept {
+  downstream_exec_.reset();
+  if (published_state_ != nullptr) {
+    published_state_->ReleasePayload();
+  }
+  upstream_runner_.reset();
+  static_explain_exec_.reset();
+}
+
+Status AdaptiveWaveBoundaryExecutor::ExecuteWave1AndPrepareWave2() {
+  RETURN_IF_FAIL(ctx_.txn_.CheckStatementTimeout());
+  PipelineLoweringOptions w1_opts;
+  w1_opts.requested_dop = options_.requested_dop;
+  w1_opts.capture_explain = options_.capture_explain;
+  w1_opts.collect_runtime_facts =
+      options_.collect_runtime_facts || options_.capture_explain;
+  w1_opts.unpruned_facts = options_.unpruned_facts;
+  w1_opts.bind_high = options_.bind_high;
+  w1_opts.subquery_executor = options_.subquery_executor;
+  w1_opts.enable_l1b = false;
+
+  ASSIGN_OR_RETURN(PipelineGraph, w1_graph,
+                   PipelineLowering::Lower(cut_plan_, ctx_, w1_opts));
+  if (w1_graph.stages.empty() || w1_graph.state_plan != nullptr) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "L1b wave boundary requires direct pipeline graph");
+  }
+  published_state_ =
+      std::make_shared<OocSharedCteState>(cut_plan_->GetSchema());
+  published_state_->PinForCalls();
+
+  PipelineStage& mat_stage = w1_graph.stages.back();
+  mat_stage.name = "L1bWaveBoundaryMaterialize";
+  mat_stage.sink = std::make_shared<OocSharedCteSink>(
+      published_state_, "L1bWaveBoundaryMaterialize");
+  // Keep a 2-row sentinel root stage and pull only 1 row so PipelineRunner
+  // completes all Wave-1 stages and publishes `published_state_` while keeping
+  // its PipelineContext (SpillStore + QueryMemoryGrant) alive for Wave 2.
+  auto sentinel_exec = std::make_shared<ValuesExecutor>(
+      std::vector<Row>{Row({Value(int64_t{1})}), Row({Value(int64_t{2})})});
+  auto sentinel_src = std::make_shared<StreamingExecutorSource>(
+      std::move(sentinel_exec), "L1bWaveBoundaryBarrier");
+  w1_graph.stages.push_back(PipelineStage{
+      .id = w1_graph.stages.size(),
+      .name = "L1bWaveBoundaryBarrier",
+      .source = std::move(sentinel_src),
+      .operators = {},
+      .sink = nullptr,
+  });
+  w1_graph.output_schema =
+      Schema("__l1b_barrier", {Column("b", ValueType::kInt64)});
+  if (w1_graph.estimated_grant_bytes == 0) {
+    w1_graph.estimated_grant_bytes =
+        PipelineGrantRequestBytes(kUnknownCardinalityGrantFloor);
+  }
+  w1_graph.min_grant_bytes =
+      std::max<size_t>(w1_graph.min_grant_bytes, size_t{64} << 10);
+
+  upstream_runner_ =
+      std::make_unique<PipelineRunner>(&ctx_, std::move(w1_graph));
+  TileView sentinel_tile;
+  (void)upstream_runner_->NextTile(&sentinel_tile, /*max_rows=*/1);
+  sentinel_tile.Reset();
+  RETURN_IF_FAIL(upstream_runner_->GetStatus());
+  RETURN_IF_FAIL(ctx_.txn_.CheckStatementTimeout());
+  if (!published_state_->published.load(std::memory_order_acquire)) {
+    return StatusError(StatusCode::kRuntimeError,
+                       "L1b wave boundary did not publish state");
+  }
+  actual_wave_rows_ = published_state_->total_rows;
+  if (options_.collect_runtime_facts || options_.capture_explain) {
+    upstream_facts_ = upstream_runner_->CollectRuntimeFacts();
+  }
+
+  const double est = std::max(1.0, static_cast<double>(planned_wave_rows_));
+  const double act = static_cast<double>(actual_wave_rows_);
+  const bool diverged = std::max(est, act) >= 64.0 &&
+                        (act >= est * 10.0 || (act == 0.0 && est >= 64.0) ||
+                         (act > 0.0 && est >= act * 10.0));
+
+  ASSIGN_OR_RETURN(LambOp, pub_leaf,
+                   MakePublishedInput("L1bPublished", published_state_));
+  Plan published_plan = BindHighInput({}, {std::move(pub_leaf)});
+
+  const size_t op_override =
+      ProcessMemoryBudget::Global().OpMemoryOverrideBytes();
+  const size_t op_budget = op_override > 0 ? op_override : (size_t{64} << 20);
+  rid_remap_.clear();
+  AdaptedPlanResult adapted = AdaptDownstreamPlanForL1b(
+      full_plan_, cut_plan_.get(), published_plan, op_budget, diverged,
+      &local_stats_, &rid_remap_);
+  if (!adapted.replaced || !adapted.plan) {
+    return StatusError(StatusCode::kRuntimeError,
+                       "L1b wave boundary failed to substitute cut target");
+  }
+
+  if (diverged) {
+    local_stats_.triggered = 1;
+    GlobalL1bStats().triggered.fetch_add(1, std::memory_order_relaxed);
+    GlobalL1bStats().flipped_joins.fetch_add(local_stats_.flipped_joins,
+                                             std::memory_order_relaxed);
+    GlobalL1bStats().adapted_aggs.fetch_add(local_stats_.adapted_aggs,
+                                            std::memory_order_relaxed);
+    GlobalL1bStats().reassociated_joins.fetch_add(
+        local_stats_.reassociated_joins, std::memory_order_relaxed);
+    if (options_.on_l1b_triggered) {
+      options_.on_l1b_triggered();
+    }
+  }
+
+  PipelineLoweringOptions w2_opts = options_;
+  w2_opts.enable_l1b = false;
+  w2_opts.on_l1b_triggered = {};
+  ASSIGN_OR_RETURN(Executor, exec2,
+                   PipelineLowering::LowerToExecutor(adapted.plan, ctx_,
+                                                     std::move(w2_opts)));
+  downstream_exec_ = std::dynamic_pointer_cast<PipelineExecutor>(exec2);
+  if (!downstream_exec_) {
+    return StatusError(StatusCode::kRuntimeError,
+                       "L1b Wave 2 did not lower to PipelineExecutor");
+  }
+  return Status::kSuccess;
+}
+
+size_t AdaptiveWaveBoundaryExecutor::NextBatch(DataChunk* destination,
+                                               size_t max_rows) {
+  destination->Reset();
+  if (max_rows == 0 || finished_ || GetStatus() != Status::kSuccess) {
+    return 0;
+  }
+  if (!initialized_) {
+    initialized_ = true;
+    const Status st = ExecuteWave1AndPrepareWave2();
+    if (!st.ok()) {
+      finished_ = true;
+      ReleaseWaveState();
+      FailWith(st);
+      return 0;
+    }
+  }
+  const size_t n = downstream_exec_->NextBatch(destination, max_rows);
+  if (const Status st = downstream_exec_->GetStatus(); !st.ok()) {
+    finished_ = true;
+    FailWith(st);
+    return 0;
+  }
+  if (n == 0) {
+    finished_ = true;
+    // `downstream_exec_` already closed its OocSharedCteSource readers inside
+    // its EOF cleanup; release published payload promptly if all readers
+    // closed.
+    if (published_state_ != nullptr && published_state_->remaining_readers.load(
+                                           std::memory_order_acquire) == 0) {
+      published_state_->ReleasePayload();
+      upstream_runner_.reset();
+    }
+  }
+  return n;
+}
+
+void AdaptiveWaveBoundaryExecutor::AppendL1bTelemetry(std::ostream& output,
+                                                      int indent) const {
+  if (!initialized_) {
+    return;
+  }
+  output << "\n"
+         << std::string(static_cast<size_t>(std::max(indent, 0)), ' ')
+         << "L1bWaveReopt(candidates=" << local_stats_.candidates
+         << ", triggered=" << (local_stats_.triggered > 0 ? "true" : "false")
+         << ", est=" << planned_wave_rows_ << ", actual=" << actual_wave_rows_
+         << ", flipped_joins=" << local_stats_.flipped_joins
+         << ", adapted_aggs=" << local_stats_.adapted_aggs
+         << ", reassociated_joins=" << local_stats_.reassociated_joins << ")";
+}
+
+void AdaptiveWaveBoundaryExecutor::Dump(std::ostream& output,
+                                        int indent) const {
+  if (const PipelineExecutor* p = ActivePipeline()) {
+    p->Dump(output, indent);
+  }
+  AppendL1bTelemetry(output, indent);
+}
+
+void AdaptiveWaveBoundaryExecutor::Explain(std::ostream& output,
+                                           int indent) const {
+  if (const PipelineExecutor* p = ActivePipeline()) {
+    p->Explain(output, indent);
+  }
+  AppendL1bTelemetry(output, indent);
+}
+
+const PipelineExecutor* AdaptiveWaveBoundaryExecutor::ActivePipeline()
+    const noexcept {
+  if (downstream_exec_ != nullptr) {
+    return downstream_exec_.get();
+  }
+  return static_explain_exec_.get();
+}
+
+std::vector<RuntimeFacts> AdaptiveWaveBoundaryExecutor::CollectRuntimeFacts()
+    const {
+  std::vector<RuntimeFacts> out = upstream_facts_;
+  if (downstream_exec_ != nullptr) {
+    auto w2 = downstream_exec_->CollectRuntimeFacts();
+    out.reserve(out.size() + w2.size());
+    for (RuntimeFacts& f : w2) {
+      if (const auto it = rid_remap_.find(f.plan_resource_id);
+          it != rid_remap_.end()) {
+        f.plan_resource_id = it->second;
+      }
+      out.push_back(std::move(f));
+    }
+  } else if (static_explain_exec_ != nullptr) {
+    return static_explain_exec_->CollectRuntimeFacts();
+  }
+  return out;
+}
+
+bool AdaptiveWaveBoundaryExecutor::RootExternallyRuntimeFilterPruned()
+    const noexcept {
+  const PipelineExecutor* p = ActivePipeline();
+  return p != nullptr && p->RootExternallyRuntimeFilterPruned();
+}
+
+L1bWaveReoptStats PipelineLowering::L1bStats() noexcept {
+  const auto& g = GlobalL1bStats();
+  return L1bWaveReoptStats{
+      .candidates = g.candidates.load(std::memory_order_relaxed),
+      .triggered = g.triggered.load(std::memory_order_relaxed),
+      .flipped_joins = g.flipped_joins.load(std::memory_order_relaxed),
+      .adapted_aggs = g.adapted_aggs.load(std::memory_order_relaxed),
+      .reassociated_joins =
+          g.reassociated_joins.load(std::memory_order_relaxed),
+  };
+}
+
+void PipelineLowering::ResetL1bStatsForTest() noexcept {
+  auto& g = GlobalL1bStats();
+  g.candidates.store(0, std::memory_order_relaxed);
+  g.triggered.store(0, std::memory_order_relaxed);
+  g.flipped_joins.store(0, std::memory_order_relaxed);
+  g.adapted_aggs.store(0, std::memory_order_relaxed);
+  g.reassociated_joins.store(0, std::memory_order_relaxed);
+}
+
 StatusOr<Executor> PipelineLowering::LowerToExecutor(
     const Plan& plan, TransactionContext& ctx,
     const PipelineLoweringOptions& options,
     std::optional<HighQuery>* prepared) {
+  if (options.enable_l1b && plan != nullptr) {
+    if (auto cand = FindL1bWaveBoundary(plan); cand.has_value()) {
+      if (prepared) {
+        prepared->reset();
+        auto tail = BindOutput(plan, options);
+        auto query = Bind(plan, ctx, options.bind_high, std::move(tail),
+                          options.subquery_executor);
+        if (query.CanRetain()) {
+          prepared->emplace(std::move(query));
+        }
+      }
+      std::shared_ptr<PipelineExecutor> static_explain;
+      if (options.capture_explain) {
+        PipelineLoweringOptions static_opts = options;
+        static_opts.enable_l1b = false;
+        static_opts.on_l1b_triggered = {};
+        ASSIGN_OR_RETURN(PipelineGraph, sg, Lower(plan, ctx, static_opts));
+        static_explain = make_shared<PipelineExecutor>(&ctx, std::move(sg));
+      }
+      return Executor(make_shared<AdaptiveWaveBoundaryExecutor>(
+          ctx, plan, std::move(cand->cut_plan), cand->planned_rows, options,
+          std::move(static_explain)));
+    }
+  }
   ASSIGN_OR_RETURN(PipelineGraph, graph, Lower(plan, ctx, options, prepared));
   return Executor(make_shared<PipelineExecutor>(&ctx, std::move(graph)));
 }

@@ -112,6 +112,13 @@ struct PipelineLoweringOptions {
   bool capture_explain{false};
   // True when the caller wants per-plan-node RuntimeFacts (e.g. CE feedback).
   bool collect_runtime_facts{false};
+  // True to enable L1b wave-boundary adaptive re-optimization on blocking
+  // multi-wave plans (>= 10x cardinality divergence). Disabled automatically
+  // on Wave 1 / Wave 2 inner lowerings (max 1 L1b cut per statement).
+  bool enable_l1b{true};
+  // Optional callback fired when L1b triggers at a wave boundary (e.g. so
+  // SqlEngine can evict a stale static CompiledPlan cache entry).
+  std::function<void()> on_l1b_triggered{};
   // Optional pre-RF / internal-RPT collector for CE feedback.
   std::shared_ptr<UnprunedFactCollector> unpruned_facts;
   // SQL requests sizing after the last estimate-changing rewrite. Direct
@@ -122,9 +129,83 @@ struct PipelineLoweringOptions {
   PipelineContext::SubqueryExecuteFn subquery_executor{};
 };
 
+struct L1bWaveReoptStats {
+  uint64_t candidates{0};
+  uint64_t triggered{0};
+  uint64_t flipped_joins{0};
+  uint64_t adapted_aggs{0};
+  uint64_t reassociated_joins{0};
+};
+
+// Wave-boundary L1b adaptive executor: runs an upstream blocking wave into an
+// OOC-safe `OocSharedCteState`, measures exact emitted rows, and when actual
+// rows diverge by >= 10x from the planner estimate, adapts the remaining
+// unstarted downstream join/aggregation plan before lowering Wave 2 under the
+// same MVCC snapshot, QueryMemoryGrant, and cooperative statement deadline.
+class AdaptiveWaveBoundaryExecutor final : public ExecutorBase {
+ public:
+  AdaptiveWaveBoundaryExecutor(
+      TransactionContext& ctx, Plan full_plan, Plan cut_plan,
+      size_t planned_wave_rows, PipelineLoweringOptions options,
+      std::shared_ptr<PipelineExecutor> static_explain_exec = nullptr);
+  ~AdaptiveWaveBoundaryExecutor() override;
+
+  AdaptiveWaveBoundaryExecutor(const AdaptiveWaveBoundaryExecutor&) = delete;
+  AdaptiveWaveBoundaryExecutor& operator=(const AdaptiveWaveBoundaryExecutor&) =
+      delete;
+  AdaptiveWaveBoundaryExecutor(AdaptiveWaveBoundaryExecutor&&) = delete;
+  AdaptiveWaveBoundaryExecutor& operator=(AdaptiveWaveBoundaryExecutor&&) =
+      delete;
+
+  size_t NextBatch(DataChunk* destination,
+                   size_t max_rows = kDefaultVectorSize) override;
+  void Dump(std::ostream& output, int indent) const override;
+  void Explain(std::ostream& output, int indent) const override;
+
+  [[nodiscard]] const PipelineExecutor* ActivePipeline() const noexcept;
+  [[nodiscard]] std::vector<RuntimeFacts> CollectRuntimeFacts() const;
+  [[nodiscard]] bool RootExternallyRuntimeFilterPruned() const noexcept;
+  [[nodiscard]] const L1bWaveReoptStats& LastStats() const noexcept {
+    return local_stats_;
+  }
+  [[nodiscard]] uint64_t ActualWaveRows() const noexcept {
+    return actual_wave_rows_;
+  }
+  [[nodiscard]] size_t PlannedWaveRows() const noexcept {
+    return planned_wave_rows_;
+  }
+
+ private:
+  void ReleaseWaveState() noexcept;
+  Status ExecuteWave1AndPrepareWave2();
+  void AppendL1bTelemetry(std::ostream& output, int indent) const;
+
+  TransactionContext& ctx_;
+  Plan full_plan_;
+  Plan cut_plan_;
+  size_t planned_wave_rows_{0};
+  PipelineLoweringOptions options_;
+  std::shared_ptr<PipelineExecutor> static_explain_exec_;
+  // Destruction order is load-bearing: `downstream_exec_` closes readers,
+  // `published_state_->ReleasePayload()` frees spill segments/grant charges
+  // against `upstream_runner_`'s still-live PipelineContext, then
+  // `upstream_runner_` destroys its SpillStore and returns its grant.
+  std::unique_ptr<PipelineRunner> upstream_runner_;
+  std::shared_ptr<OocSharedCteState> published_state_;
+  std::shared_ptr<PipelineExecutor> downstream_exec_;
+  std::vector<RuntimeFacts> upstream_facts_;
+  std::unordered_map<uint64_t, uint64_t> rid_remap_;
+  L1bWaveReoptStats local_stats_{};
+  uint64_t actual_wave_rows_{0};
+  bool initialized_{false};
+  bool finished_{false};
+};
+
 // Import optimizer decisions once. LowerHigh consumes only bound instructions.
 class PipelineLowering : public HighLowering {
  public:
+  [[nodiscard]] static L1bWaveReoptStats L1bStats() noexcept;
+  static void ResetL1bStatsForTest() noexcept;
   [[nodiscard]] static Status LowerHighWithUnprunedFacts(
       const HighQuery& query, TransactionContext& ctx, PipelineGraph* graph,
       UnprunedFactCollector* unpruned_facts,
