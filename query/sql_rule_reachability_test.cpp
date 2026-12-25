@@ -226,6 +226,8 @@ TEST_F(SqlRuleReachabilityTest, DefaultStackCoversLogicalRboAndPhysicalRules) {
       "WHERE COALESCE(u.k, -1) > 0",
       "SELECT t.id, w.id FROM t JOIN w ON t.k = w.k "
       "WHERE EXISTS (SELECT 1 FROM u WHERE u.k = t.k)",
+      "SELECT t.id FROM t WHERE EXISTS "
+      "(SELECT 1 FROM u WHERE u.id = t.id AND u.v > 20)",
       "SELECT t.id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.k = t.k) "
       "AND EXISTS (SELECT 1 FROM w WHERE w.k = t.k)",
       "SELECT t.id FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.k = t.k)",
@@ -286,8 +288,7 @@ TEST_F(SqlRuleReachabilityTest, DefaultStackCoversLogicalRboAndPhysicalRules) {
       "SELECT k, COUNT(*) FROM (SELECT k, v FROM t UNION ALL "
       "SELECT k, v FROM u) s GROUP BY k",
       "SELECT t.id, t.v FROM t JOIN "
-      "(WITH base AS (SELECT k, v FROM t) "
-      "SELECT k, AVG(v) AS avg_v FROM base GROUP BY k) d "
+      "(SELECT k, AVG(v) AS avg_v FROM t GROUP BY k) d "
       "ON t.k = d.k WHERE t.v > d.avg_v",
       "SELECT id FROM t WHERE k IN (1, 2, 3, 4)",
   };
@@ -324,14 +325,12 @@ TEST_F(SqlRuleReachabilityTest, DefaultStackCoversLogicalRboAndPhysicalRules) {
       << "): " << ::testing::PrintToString(missing_cbo);
 
   // Stage 1b passes currently shadowed before NormalizeLogicalTree sees them
-  // (by query/sql_normalizer.cpp, query/join_reduction.cpp, or Stage 1a).
+  // (by query/join_reduction.cpp).
   const std::set<std::string> kShadowedStage1b = {
       "outer_join_reduce_tree",
       "tree_equivalence_propagate",
-      "simplify_projections",
-      "simplify_sorts_and_limits",
   };
-  ASSERT_EQ(kShadowedStage1b.size(), 4U);
+  ASSERT_EQ(kShadowedStage1b.size(), 2U);
 
   const auto& rbo_names = normalize::DefaultLogicalRboPassNames();
   ASSERT_EQ(rbo_names.size(), 17U);
@@ -348,21 +347,10 @@ TEST_F(SqlRuleReachabilityTest, DefaultStackCoversLogicalRboAndPhysicalRules) {
       << "Missing Stage 1b RBO passes (" << missing_rbo.size()
       << "): " << ::testing::PrintToString(missing_rbo);
 
-  const std::vector<std::string> kStage1aPasses = {
-      "outer_join_reduce",          "unused_join_elim",
-      "scalar_and_filter_simplify", "equivalence_class_propagate",
-      "order_by_normalize",         "outer_join_on_pushdown",
-      "disjunctive_envelope",
-  };
-  std::vector<std::string> missing_s1a;
-  for (const std::string& name : kStage1aPasses) {
-    if (!capture.applied_rules.contains("rbo:" + name)) {
-      missing_s1a.push_back(name);
-    }
-  }
-  EXPECT_TRUE(missing_s1a.empty())
-      << "Missing Stage 1a RBO passes (" << missing_s1a.size()
-      << "): " << ::testing::PrintToString(missing_s1a);
+  // Plain SELECT/JOIN/GROUP BY now runs on the unified OptimizeLogical path
+  // (Stage 1b RBO), so legacy Stage 1a passes only execute on fallback shapes.
+  EXPECT_TRUE(capture.applied_rules.contains("rbo:simplify_projections"));
+  EXPECT_TRUE(capture.applied_rules.contains("rbo:simplify_sorts_and_limits"));
 
   ASSERT_EQ(DefaultImplementationRules().Rules().size(), 26U);
   EXPECT_TRUE(DefaultImplementationRules().Contains("scan"));
@@ -797,11 +785,11 @@ TEST_F(SqlRuleReachabilityTest,
   EXPECT_EQ(agg_union_rows[0][0], Value(int64_t{1}));
   EXPECT_EQ(agg_union_rows[0][1], Value(int64_t{16}));
 
-  // 2) self_join_agg_to_window fires from live SQL and returns exact rows.
+  // 2) self_join_agg_to_window fires from plain live SQL and returns exact
+  //    rows.
   const std::string_view self_win_sql =
       "SELECT t.id, t.v FROM t JOIN "
-      "(WITH base AS (SELECT k, v FROM t) "
-      "SELECT k, AVG(v) AS avg_v FROM base GROUP BY k) d "
+      "(SELECT k, AVG(v) AS avg_v FROM t GROUP BY k) d "
       "ON t.k = d.k WHERE t.v > d.avg_v ORDER BY t.id";
   ExplainCapture self_win_cap;
   Explain(ctx, self_win_sql, &self_win_cap);

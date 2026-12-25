@@ -10059,4 +10059,71 @@ TEST(CascadesTest, SelfJoinAggToWindowMatchesDirectJoinAndCteWrapper) {
   EXPECT_TRUE(found_win_alt);
 }
 
+TEST(CascadesTest, SafePlannerPushdownExpressionAllowsTypedParamSlotsInJoin) {
+  Memo memo;
+  const Schema sx(
+      "x", {Column("id", ValueType::kInt64), Column("a", ValueType::kInt64),
+            Column("d", ValueType::kDate)});
+  const Schema sy(
+      "y", {Column("id", ValueType::kInt64), Column("b", ValueType::kInt64)});
+  (void)memo.Build({"x", "y"});
+  memo.SetTableSchemas({{"x", sx}, {"y", sy}});
+
+  const Expression safe_eq = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("x", "a")), BinaryOperation::kEquals,
+      std::make_shared<ParameterSlot>(0, Value(int64_t{7})));
+  const Expression unsafe_div = BinaryExpressionExp(
+      BinaryExpressionExp(
+          ConstantValueExp(Value(int64_t{1})), BinaryOperation::kDivide,
+          std::make_shared<ParameterSlot>(1, Value(int64_t{1}))),
+      BinaryOperation::kEquals, ConstantValueExp(Value(int64_t{1})));
+  const Expression unsafe_date_str = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("x", "d")), BinaryOperation::kEquals,
+      std::make_shared<ParameterSlot>(2, Value("2020-01-01")));
+
+  EXPECT_FALSE(rule_detail::SafePlannerExpression(memo, safe_eq));
+  EXPECT_TRUE(rule_detail::SafePlannerPushdownExpression(memo, safe_eq));
+  EXPECT_FALSE(rule_detail::SafePlannerPushdownExpression(memo, unsafe_div));
+  EXPECT_FALSE(
+      rule_detail::SafePlannerPushdownExpression(memo, unsafe_date_str));
+
+  auto sx_node = normalize::MakeLogicalNode(
+      LogicalExpression{.operation = LogicalOperator::kScan, .table = "x"}, {},
+      {"x"});
+  auto sy_node = normalize::MakeLogicalNode(
+      LogicalExpression{.operation = LogicalOperator::kScan, .table = "y"}, {},
+      {"y"});
+  std::vector<std::unique_ptr<normalize::LogicalNode>> jkids;
+  jkids.push_back(std::move(sx_node));
+  jkids.push_back(std::move(sy_node));
+  auto jnode = normalize::MakeLogicalNode(
+      LogicalExpression{
+          .operation = LogicalOperator::kJoin,
+          .predicate = BinaryExpressionExp(
+              ColumnValueExp(ColumnName("x", "id")), BinaryOperation::kEquals,
+              ColumnValueExp(ColumnName("y", "id")))},
+      std::move(jkids), {"x", "y"});
+  const Expression sel_pred = BinaryExpressionExp(
+      safe_eq, BinaryOperation::kAnd,
+      BinaryExpressionExp(
+          ColumnValueExp(ColumnName("y", "b")), BinaryOperation::kEquals,
+          std::make_shared<ParameterSlot>(3, Value(int64_t{9}))));
+  auto root = normalize::MakeUnaryLogicalNode(
+      LogicalExpression{.operation = LogicalOperator::kSelection,
+                        .predicate = sel_pred},
+      std::move(jnode));
+  normalize::LogicalTree tree{.root = std::move(root), .context_memo = &memo};
+  ASSIGN_OR_ASSERT_FAIL(std::vector<normalize::PassStats>, rbo_stats,
+                        normalize::NormalizeLogicalTree(tree));
+  (void)rbo_stats;
+
+  ASSERT_NE(tree.root, nullptr);
+  EXPECT_EQ(tree.root->expr.operation, LogicalOperator::kJoin);
+  ASSERT_EQ(tree.root->kids.size(), 2U);
+  ASSERT_NE(tree.root->kids[0]->scan_filter, nullptr);
+  ASSERT_NE(tree.root->kids[1]->scan_filter, nullptr);
+  EXPECT_TRUE(ContainsParameterSlot(tree.root->kids[0]->scan_filter));
+  EXPECT_TRUE(ContainsParameterSlot(tree.root->kids[1]->scan_filter));
+}
+
 }  // namespace tinylamb::cascades

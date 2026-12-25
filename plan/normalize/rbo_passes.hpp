@@ -3,6 +3,7 @@
 #define TINYLAMB_PLAN_NORMALIZE_RBO_PASSES_HPP
 
 #include <cstddef>
+#include <functional>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -29,6 +30,13 @@ struct RboOptions {
   // Optional mutable CTE registry so decorrelation can share D across multiple
   // instantiation sites via kCteAnchor/kCteProducer/kCteConsumer.
   plan_ir::CteRegistry* cte_registry{nullptr};
+  // Optional callback proving single-column inclusion `child.col ⊆ parent.col`
+  // (with non-null child values and unique parent key) from the active
+  // transaction snapshot when no enforced catalog FK is declared.
+  std::function<bool(const std::string& child_rel, const std::string& child_col,
+                     const std::string& parent_rel,
+                     const std::string& parent_col)>
+      snapshot_fk_proof{};
 };
 
 // Canonical ordered list of Stage 1b LogicalTree RBO pass names.

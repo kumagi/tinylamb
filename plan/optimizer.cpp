@@ -4705,6 +4705,138 @@ void FactorDisjunctivePredicatesInTree(
   }
 }
 
+bool LogicalSubtreeHasNullableSource(
+    const normalize::LogicalNode* node) {  // NOLINT(misc-no-recursion)
+  if (!node) {
+    return false;
+  }
+  const Op op = node->expr.operation;
+  if (rd::OneOf(op, Op::kOuterJoin, Op::kApply, Op::kCteConsumer,
+                Op::kDerivedPlan, Op::kValues, Op::kUnnest,
+                Op::kRecursiveCte) ||
+      rd::IsSetOp(op)) {
+    return true;
+  }
+  return rg::any_of(node->kids, [](const auto& k) {
+    return LogicalSubtreeHasNullableSource(k.get());
+  });
+}
+
+void SimplifyLogicalTreeExpressions(
+    normalize::LogicalNode* node,  // NOLINT(misc-no-recursion)
+    const Schema& search_sc, const ExpressionRuleSet& base_rules,
+    bool inside_nullable, const ExpressionRuleSet& val_rules,
+    const ExpressionRuleSet& pred_rules,
+    Opt<ExpressionRuleSet>* pred_no_not_cmp) {
+  if (!node || node->sample_barrier || node->expr.operation == Op::kEmpty) {
+    return;
+  }
+  const Op op = node->expr.operation;
+  const bool local_nullable =
+      inside_nullable || LogicalSubtreeHasNullableSource(node);
+  const bool trust_nn = !local_nullable;
+
+  const auto all_cols_in_schema = [&](const Expr& e) {
+    if (!e) {
+      return false;
+    }
+    for (const Col& c : e->TouchedColumns()) {
+      if (c.name == "*" || search_sc.Offset(c) < 0) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  const auto rewrite_value_expr = [&](Expr& e) {
+    if (!e || ExpressionContainsQuery(e) || rd::TreeContainsWindowCall(e) ||
+        rd::ContainsAggregate(e) || !all_cols_in_schema(e)) {
+      return;
+    }
+    const ScopedActiveRewriteSchema guard(&search_sc, trust_nn);
+    ExpressionRewriter val_rw(val_rules);
+    val_rw.set_schema(&search_sc, trust_nn);
+    auto rw1 = val_rw.TryRewrite(e, RewriteContext::kValue);
+    if (!rw1.HasValue() || !rw1.Value()) {
+      return;
+    }
+    Expr typed1 = RewriteTypedArithmetic(rw1.Value(), search_sc);
+    if (!typed1) {
+      return;
+    }
+    if (typed1.get() != rw1.Value().get()) {
+      auto rw2 = val_rw.TryRewrite(typed1, RewriteContext::kValue);
+      if (rw2.HasValue() && rw2.Value()) {
+        Expr typed2 = RewriteTypedArithmetic(rw2.Value(), search_sc);
+        if (typed2) {
+          typed1 = std::move(typed2);
+        }
+      }
+    }
+    if (typed1.get() != e.get()) {
+      e = std::move(typed1);
+      node->is_base_group = false;
+    }
+  };
+
+  const auto rewrite_pred_expr = [&](Expr& e, bool pred_trust_nn) {
+    if (!e || ExpressionContainsQuery(e) || rd::TreeContainsWindowCall(e) ||
+        rd::ContainsAggregate(e) || !all_cols_in_schema(e)) {
+      return;
+    }
+    const ScopedActiveRewriteSchema guard(&search_sc, pred_trust_nn);
+    const ExpressionRuleSet* active_rules = &pred_rules;
+    if (ContainsNotOfOrderedDoubleComparison(e, search_sc) &&
+        pred_rules.Contains("not_comparison")) {
+      if (!pred_no_not_cmp->has_value()) {
+        *pred_no_not_cmp = pred_rules;
+        (*pred_no_not_cmp)->Remove("not_comparison");
+      }
+      active_rules = &**pred_no_not_cmp;
+    }
+    ExpressionRewriter pred_rw(*active_rules);
+    pred_rw.set_schema(&search_sc, pred_trust_nn);
+    auto rw_or = pred_rw.TryRewrite(e, RewriteContext::kPredicate);
+    if (!rw_or.HasValue() || !rw_or.Value()) {
+      return;
+    }
+    Expr typed = RewriteTypedArithmetic(rw_or.Value(), search_sc);
+    if (!typed) {
+      return;
+    }
+    Expr simp = SimplifyFilter(typed, search_sc);
+    if (simp && simp.get() != e.get()) {
+      e = std::move(simp);
+      node->is_base_group = false;
+    }
+  };
+
+  const bool pred_trust_nn = trust_nn && op != Op::kOuterJoin;
+  if (node->scan_filter) {
+    rewrite_pred_expr(node->scan_filter, pred_trust_nn);
+  }
+  if (node->expr.predicate && *node->expr.predicate &&
+      rd::OneOf(op, Op::kSelection, Op::kJoin, Op::kOuterJoin, Op::kSemiJoin,
+                Op::kAntiJoin)) {
+    rewrite_pred_expr(*node->expr.predicate, pred_trust_nn);
+  }
+  if (rd::OneOf(op, Op::kProjection, Op::kSort, Op::kTopN)) {
+    for (Named& t : node->expr.target_list) {
+      rewrite_value_expr(t.expression);
+    }
+  }
+  for (size_t i = 0; i < node->kids.size(); ++i) {
+    const bool kid_nullable =
+        inside_nullable ||
+        (op == Op::kOuterJoin &&
+         ((node->expr.join_type == 0 && i == 1) ||
+          (node->expr.join_type == 1 && i == 0) || node->expr.join_type == 2));
+    SimplifyLogicalTreeExpressions(node->kids[i].get(), search_sc, base_rules,
+                                   kid_nullable, val_rules, pred_rules,
+                                   pred_no_not_cmp);
+  }
+}
+
 StatusOr<size_t>
 FoldCheckConstraintContradictions(  // NOLINT(misc-no-recursion)
     std::unique_ptr<normalize::LogicalNode>* node_ptr,
@@ -5559,38 +5691,71 @@ void BuildLogicalScanProjections(const normalize::LogicalNode& root,
   std::unordered_map<plan_ir::CteId, std::vector<plan_ir::CteId>> cte_feeds_cte;
   std::unordered_map<Str, std::vector<plan_ir::CteId>> rel_passthrough_ctes;
   std::unordered_map<Str, StrSet> rel_extra_aliases;
-  const auto touch = [&](const Expr& e) {
-    if (!e || abort_narrow) {
-      return;
-    }
-    if (ExpressionContainsQuery(e)) {
+  const auto touch_col = [&](const Col& c) {
+    if (c.name == "*") {
       abort_narrow = true;
       return;
     }
-    for (const Col& c : e->TouchedColumns()) {
-      if (c.name == "*") {
-        abort_narrow = true;
+    touched.insert(c);
+    if (const size_t dot = c.name.find('.'); dot != Str::npos) {
+      touched.insert(Col(c.schema, c.name.substr(0, dot)));
+    }
+    if (const size_t dot = c.schema.find('.'); dot != Str::npos) {
+      // Dotted proto/struct path (e.g. `t.a.b.field` -> `(t, a)` and
+      // unqualified `a.b.field` -> `("", a)`).
+      const Str head = c.schema.substr(0, dot);
+      const Str rest = c.schema.substr(dot + 1);
+      const size_t dot2 = rest.find('.');
+      touched.insert(
+          Col(head, dot2 == Str::npos ? rest : rest.substr(0, dot2)));
+      touched.insert(Col("", head));
+    } else if (!c.schema.empty() && !tables.contains(c.schema)) {
+      // Unqualified `struct_col.field` stores the column name in `schema`.
+      touched.insert(Col("", c.schema));
+    }
+  };
+  auto touch_expr = [&](auto&& self, const Expr& e) -> void {
+    if (!e || abort_narrow) {
+      return;
+    }
+    const TT tt = e->Type();
+    if (tt == TT::kQueryExp) {
+      abort_narrow = true;
+      return;
+    }
+    if (tt == TT::kColumnValue) {
+      touch_col(ColOf(e));
+      return;
+    }
+    if (tt == TT::kAggregateExp) {
+      const auto& a = e->AsAggregateExpression();
+      const bool count_star = a.GetType() == AT::kCount && !a.Distinct() &&
+                              a.Child() != nullptr && IsCol(a.Child()) &&
+                              ColOf(a.Child()).name == "*";
+      if (!count_star) {
+        self(self, a.Child());
+      }
+      self(self, a.SecondaryArg());
+      self(self, a.WhereFilter());
+      for (const Expr& t : a.TrailingArgs()) {
+        self(self, t);
+      }
+      for (const Expr& g : a.InnerGroupBy()) {
+        self(self, g);
+      }
+      for (const auto& o : a.InnerOrderBy()) {
+        self(self, o.expression);
+      }
+      return;
+    }
+    for (const Expr& k : ExpressionChildren(e)) {
+      self(self, k);
+      if (abort_narrow) {
         return;
-      }
-      touched.insert(c);
-      if (const size_t dot = c.name.find('.'); dot != Str::npos) {
-        touched.insert(Col(c.schema, c.name.substr(0, dot)));
-      }
-      if (const size_t dot = c.schema.find('.'); dot != Str::npos) {
-        // Dotted proto/struct path (e.g. `t.a.b.field` -> `(t, a)` and
-        // unqualified `a.b.field` -> `("", a)`).
-        const Str head = c.schema.substr(0, dot);
-        const Str rest = c.schema.substr(dot + 1);
-        const size_t dot2 = rest.find('.');
-        touched.insert(
-            Col(head, dot2 == Str::npos ? rest : rest.substr(0, dot2)));
-        touched.insert(Col("", head));
-      } else if (!c.schema.empty() && !tables.contains(c.schema)) {
-        // Unqualified `struct_col.field` stores the column name in `schema`.
-        touched.insert(Col("", c.schema));
       }
     }
   };
+  const auto touch = [&](const Expr& e) { touch_expr(touch_expr, e); };
   const auto touch_node_exprs = [&](const normalize::LogicalNode& n) {
     touch(n.scan_filter);
     if (n.expr.predicate) {
@@ -5881,6 +6046,32 @@ void BuildLogicalScanProjections(const normalize::LogicalNode& root,
           })) {
         proj.emplace_back(tc);
       }
+    }
+    if (proj.empty() && sc.ColumnCount() > 0) {
+      // Pure row-count / constant scans (e.g. `SELECT COUNT(*) FROM t`):
+      // pick one indexed key column (preferring a single-column index so
+      // IndexOnlyScan + visibility map can cover it) rather than emitting a
+      // zero-column scan schema or falling back to scanning every column.
+      slot_t pick = 0;
+      bool found_single_idx = false;
+      for (size_t ii = 0; ii < tbl->IndexCount(); ++ii) {
+        const Index& idx = tbl->GetIndex(ii);
+        if (idx.sc_.key_.size() == 1 && idx.sc_.key_[0] < sc.ColumnCount()) {
+          pick = idx.sc_.key_[0];
+          found_single_idx = true;
+          break;
+        }
+      }
+      if (!found_single_idx) {
+        for (size_t ii = 0; ii < tbl->IndexCount(); ++ii) {
+          const Index& idx = tbl->GetIndex(ii);
+          if (!idx.sc_.key_.empty() && idx.sc_.key_[0] < sc.ColumnCount()) {
+            pick = idx.sc_.key_[0];
+            break;
+          }
+        }
+      }
+      proj.emplace_back(sc.GetColumn(pick).Name());
     }
     if (!proj.empty()) {
       out->emplace(rel, std::move(proj));
@@ -7016,6 +7207,69 @@ StatusOr<LogicalOptimizeResult> Optimizer::OptimizeLogical(
                                       opts.expression_rules, search_sc,
                                       &lazy_factor_rules, &lazy_factor_rw);
   }
+  if (search_sc.ColumnCount() > 0) {
+    Opt<ExpressionRuleSet> custom_vr;
+    const ExpressionRuleSet* vr = &opts.expression_rules;
+    const bool is_default_rules = rg::equal(
+        opts.expression_rules.Rules(), ExpressionRuleSet::Default().Rules(), {},
+        &ExpressionRule::Name, &ExpressionRule::Name);
+    if (is_default_rules) {
+      vr = &DefaultValueContextRules();
+    } else {
+      custom_vr = opts.expression_rules.FilterValueContext();
+      vr = &*custom_vr;
+    }
+    Opt<ExpressionRuleSet> custom_pred_rules;
+    const ExpressionRuleSet* pr = &opts.expression_rules;
+    if (opts.expression_rules.Contains("inner_join_not_null_inference")) {
+      custom_pred_rules = opts.expression_rules;
+      custom_pred_rules->Remove("inner_join_not_null_inference");
+      pr = &*custom_pred_rules;
+    }
+    Opt<ExpressionRuleSet> pred_no_not_cmp;
+    SimplifyLogicalTreeExpressions(
+        query.tree.root.get(), search_sc, opts.expression_rules,
+        /*inside_nullable=*/false, *vr, *pr, &pred_no_not_cmp);
+  }
+  bool used_snapshot_proof = false;
+  auto make_rbo_opts = [&]() {
+    normalize::RboOptions rbo_opts;
+    rbo_opts.sample_safe = has_samples;
+    rbo_opts.disabled_passes = opts.disabled_rbo_passes;
+    rbo_opts.cte_registry = &memo.MutableCtes();
+    if (opts.allow_snapshot_proof_scans && !has_samples &&
+        !query.root_required.require_row_position) {
+      rbo_opts.snapshot_fk_proof =
+          [&](const Str& child_rel, const Str& child_col, const Str& parent_rel,
+              const Str& parent_col) -> bool {
+        const auto cit = rctx.tables.find(child_rel);
+        const auto pit = rctx.tables.find(parent_rel);
+        if (cit == rctx.tables.end() || pit == rctx.tables.end() ||
+            cit->second == nullptr || pit->second == nullptr) {
+          return false;
+        }
+        int p_off = 0;
+        int c_off = 0;
+        if (!CheckUniqueJoinPair(*pit->second, parent_col, *cit->second,
+                                 child_col, &p_off, &c_off)) {
+          return false;
+        }
+        const Str& c_phys = rel_to_phys.contains(child_rel)
+                                ? rel_to_phys.at(child_rel)
+                                : Str(cit->second->GetSchema().Name());
+        const Str& p_phys = rel_to_phys.contains(parent_rel)
+                                ? rel_to_phys.at(parent_rel)
+                                : Str(pit->second->GetSchema().Name());
+        if (ProvenBySnapshot(*cit->second, c_off, c_phys, *pit->second, p_off,
+                             p_phys, ctx, "join elimination")) {
+          used_snapshot_proof = true;
+          return true;
+        }
+        return false;
+      };
+    }
+    return rbo_opts;
+  };
   const size_t ctes_before_rbo = memo.Ctes().Count();
   std::vector<normalize::PassStats> rbo_stats;
   {
@@ -7023,10 +7277,7 @@ StatusOr<LogicalOptimizeResult> Optimizer::OptimizeLogical(
     if (search_sc.ColumnCount() > 0) {
       rbo_schema_guard.emplace(&search_sc);
     }
-    normalize::RboOptions rbo_opts;
-    rbo_opts.sample_safe = has_samples;
-    rbo_opts.disabled_passes = opts.disabled_rbo_passes;
-    rbo_opts.cte_registry = &memo.MutableCtes();
+    normalize::RboOptions rbo_opts = make_rbo_opts();
     ASSIGN_OR_RETURN(std::vector<normalize::PassStats>, s1b_stats,
                      normalize::NormalizeLogicalTree(query.tree, rbo_opts));
     rbo_stats.insert(rbo_stats.end(), s1b_stats.begin(), s1b_stats.end());
@@ -7052,10 +7303,7 @@ StatusOr<LogicalOptimizeResult> Optimizer::OptimizeLogical(
         if (search_sc.ColumnCount() > 0) {
           rbo_schema_guard.emplace(&search_sc);
         }
-        normalize::RboOptions rbo_opts;
-        rbo_opts.sample_safe = has_samples;
-        rbo_opts.disabled_passes = opts.disabled_rbo_passes;
-        rbo_opts.cte_registry = &memo.MutableCtes();
+        normalize::RboOptions rbo_opts = make_rbo_opts();
         ASSIGN_OR_RETURN(std::vector<normalize::PassStats>, s1b_stats,
                          normalize::NormalizeLogicalTree(query.tree, rbo_opts));
         rbo_stats.insert(rbo_stats.end(), s1b_stats.begin(), s1b_stats.end());
@@ -7454,7 +7702,8 @@ StatusOr<LogicalOptimizeResult> Optimizer::OptimizeLogical(
     }
     return found;
   };
-  if (search.GetMemo().HasSnapshotProof() || any_snapshot_proof(best->plan)) {
+  if (search.GetMemo().HasSnapshotProof() || used_snapshot_proof ||
+      any_snapshot_proof(best->plan)) {
     best->plan->MarkDependsOnSnapshotProof();
   }
   if (search.BudgetExhausted() || search.ExploreLimitReached()) {

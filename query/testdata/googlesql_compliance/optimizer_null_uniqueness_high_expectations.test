@@ -112,7 +112,7 @@ ARRAY<STRUCT<id INT64>>[{2}, {5}]
 ==
 
 [mode=explain]
-[plan_not_contains=EmptyResult]
+[plan_contains=EmptyResult]
 [name=nullable_equality_and_null_test_contradiction]
 SELECT id FROM opt_nullable WHERE x = 10 AND x IS NULL
 --

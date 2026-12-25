@@ -224,12 +224,13 @@ ARRAY<STRUCT<dept_id INT64, sale_id INT64, amount INT64>>[
 ]
 ==
 
-# `sale_id` is a single-column INT64 PRIMARY KEY, so rbo:order_by_normalize
-# elides the redundant trailing key and the clustered scan satisfies ORDER BY
-# with no sort at all (strictly better than IncrementalSort).
+# `sale_id` is a single-column INT64 PRIMARY KEY, so
+# rbo:simplify_sorts_and_limits elides the redundant trailing key and the
+# clustered scan satisfies ORDER BY with no sort at all (strictly better than
+# IncrementalSort).
 [mode=explain]
 [plan_contains=clustered order: sale_id ASC]
-[plan_contains=rbo:order_by_normalize]
+[plan_contains=rbo:simplify_sorts_and_limits]
 [plan_not_contains=IncrementalSort]
 [plan_not_contains=BufferedSort]
 [plan_not_contains=FullSort]

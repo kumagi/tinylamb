@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <iterator>
 #include <limits>
 #include <memory>
@@ -1625,12 +1626,16 @@ bool ShouldDeferCrossToInnerForPushdown(const Memo& m, const LogicalNode& cj,
   return (l_cross && !lpush.empty()) || (r_cross && !rpush.empty());
 }
 
-size_t SimplifySelAndJoinsRec(const Memo& m, PropCache& props,
-                              NodePtr& node,  // NOLINT(misc-no-recursion)
-                              bool sample_safe,
-                              std::vector<AntiAncestor>& ancestors,
-                              bool defer_cross_for_pushdown = false,
-                              const LogicalNode* enclosing_fold = nullptr) {
+using SnapshotFkProofFn =
+    std::function<bool(const Str&, const Str&, const Str&, const Str&)>;
+
+size_t SimplifySelAndJoinsRec(
+    const Memo& m, PropCache& props,
+    NodePtr& node,  // NOLINT(misc-no-recursion)
+    bool sample_safe, std::vector<AntiAncestor>& ancestors,
+    bool defer_cross_for_pushdown = false,
+    const LogicalNode* enclosing_fold = nullptr,
+    const SnapshotFkProofFn* snapshot_fk_proof = nullptr) {
   if (!node || node->expr.operation == LO::kEmpty) {
     return 0;
   }
@@ -1641,9 +1646,9 @@ size_t SimplifySelAndJoinsRec(const Memo& m, PropCache& props,
   size_t rw = 0;
   for (size_t i = 0; i < node->kids.size(); ++i) {
     ancestors.push_back(AntiAncestor{.node = node.get(), .child_idx = i});
-    rw +=
-        SimplifySelAndJoinsRec(m, props, node->kids[i], sample_safe, ancestors,
-                               defer_cross_for_pushdown, child_fold);
+    rw += SimplifySelAndJoinsRec(m, props, node->kids[i], sample_safe,
+                                 ancestors, defer_cross_for_pushdown,
+                                 child_fold, snapshot_fk_proof);
     ancestors.pop_back();
   }
   if (rw > 0) {
@@ -2053,7 +2058,10 @@ size_t SimplifySelAndJoinsRec(const Memo& m, PropCache& props,
           continue;
         }
         const auto fk_it = m.GetTableForeignKeys().find(c_rel);
-        if (fk_it == m.GetTableForeignKeys().end()) {
+        const bool has_snap_proof = !sample_safe &&
+                                    snapshot_fk_proof != nullptr &&
+                                    static_cast<bool>(*snapshot_fk_proof);
+        if (fk_it == m.GetTableForeignKeys().end() && !has_snap_proof) {
           continue;
         }
         Str p_phys;
@@ -2071,46 +2079,56 @@ size_t SimplifySelAndJoinsRec(const Memo& m, PropCache& props,
         const LP& clp = props.Get(cnode);
         const LP& plp = props.Get(pnode);
         bool fk_eliminable = false;
-        for (const TableForeignKey& fk : fk_it->second) {
-          if (!fk.enforced || fk.child_columns.empty() ||
-              fk.child_columns.size() != fk.parent_columns.size() ||
-              !IdentifierEquals(fk.parent_table, p_phys)) {
-            continue;
-          }
-          std::vector<bool> matched(fk.child_columns.size(), false);
-          bool all_conjs_match_fk = true;
-          for (const auto& [ccol, pcol] : eq_pairs) {
-            bool pair_hit = false;
-            for (size_t k = 0; k < fk.child_columns.size(); ++k) {
-              if (IdentifierEquals(ccol.name, fk.child_columns[k]) &&
-                  IdentifierEquals(pcol.name, fk.parent_columns[k])) {
-                matched[k] = true;
-                pair_hit = true;
+        if (fk_it != m.GetTableForeignKeys().end()) {
+          for (const TableForeignKey& fk : fk_it->second) {
+            if (!fk.enforced || fk.child_columns.empty() ||
+                fk.child_columns.size() != fk.parent_columns.size() ||
+                !IdentifierEquals(fk.parent_table, p_phys)) {
+              continue;
+            }
+            std::vector<bool> matched(fk.child_columns.size(), false);
+            bool all_conjs_match_fk = true;
+            for (const auto& [ccol, pcol] : eq_pairs) {
+              bool pair_hit = false;
+              for (size_t k = 0; k < fk.child_columns.size(); ++k) {
+                if (IdentifierEquals(ccol.name, fk.child_columns[k]) &&
+                    IdentifierEquals(pcol.name, fk.parent_columns[k])) {
+                  matched[k] = true;
+                  pair_hit = true;
+                  break;
+                }
+              }
+              if (!pair_hit) {
+                all_conjs_match_fk = false;
                 break;
               }
             }
-            if (!pair_hit) {
-              all_conjs_match_fk = false;
+            if (!all_conjs_match_fk ||
+                !rg::all_of(matched, [](bool v) { return v; })) {
+              continue;
+            }
+            StrSet pkey_set;
+            bool all_child_not_null = true;
+            for (size_t k = 0; k < fk.child_columns.size(); ++k) {
+              if (!clp.IsNotNull(c_rel + "." + fk.child_columns[k])) {
+                all_child_not_null = false;
+                break;
+              }
+              pkey_set.insert(prel + "." + fk.parent_columns[k]);
+            }
+            if (all_child_not_null &&
+                plp.IsUniqueOn(pkey_set, /*null_rejecting=*/true)) {
+              fk_eliminable = true;
               break;
             }
           }
-          if (!all_conjs_match_fk ||
-              !rg::all_of(matched, [](bool v) { return v; })) {
-            continue;
-          }
-          StrSet pkey_set;
-          bool all_child_not_null = true;
-          for (size_t k = 0; k < fk.child_columns.size(); ++k) {
-            if (!clp.IsNotNull(c_rel + "." + fk.child_columns[k])) {
-              all_child_not_null = false;
-              break;
-            }
-            pkey_set.insert(prel + "." + fk.parent_columns[k]);
-          }
-          if (all_child_not_null &&
-              plp.IsUniqueOn(pkey_set, /*null_rejecting=*/true)) {
+        }
+        if (!fk_eliminable && has_snap_proof && eq_pairs.size() == 1) {
+          const auto& [ccol, pcol] = eq_pairs[0];
+          const StrSet pkey_set{prel + "." + pcol.name};
+          if (plp.IsUniqueOn(pkey_set, /*null_rejecting=*/true) &&
+              (*snapshot_fk_proof)(c_rel, ccol.name, prel, pcol.name)) {
             fk_eliminable = true;
-            break;
           }
         }
         if (fk_eliminable) {
@@ -3152,7 +3170,7 @@ bool TryPushFilterOnce(const Memo& m, NodePtr& node) {
       node->expr.predicate = folded_on;
     }
     const Expr& on_pred = *node->expr.predicate;
-    if (rd::SafePlannerExpression(m, on_pred)) {
+    if (rd::SafePlannerPushdownExpression(m, on_pred)) {
       const StrSet lset = rd::RelSet(node->kids[0]->relations);
       const StrSet rset = rd::RelSet(node->kids[1]->relations);
       const bool disjoint =
@@ -3167,7 +3185,7 @@ bool TryPushFilterOnce(const Memo& m, NodePtr& node) {
           const Expr q = QualifyConjunct(m, node->relations, raw);
           const Expr cand = q ? q : raw;
           if (!cand->TouchedColumns().empty() && ReferencesOnly(cand, rset) &&
-              rd::SafePlannerExpression(m, cand)) {
+              rd::SafePlannerPushdownExpression(m, cand)) {
             rpush.push_back(cand);
           } else {
             rem.push_back(raw);
@@ -3207,7 +3225,7 @@ bool TryPushFilterOnce(const Memo& m, NodePtr& node) {
       return false;
     }
     auto rw = rd::RewriteThroughOutputs(pred, child.expr.target_list);
-    if (!rw || !*rw || !rd::SafePlannerExpression(m, *rw)) {
+    if (!rw || !*rw || !rd::SafePlannerPushdownExpression(m, *rw)) {
       return false;
     }
     StrSet anti_rels;
@@ -3318,7 +3336,7 @@ bool TryPushFilterOnce(const Memo& m, NodePtr& node) {
       if (rw && *rw && !rd::ContainsAggregate(*rw) &&
           !ExprTouchesRels(*rw, anti_rels) &&
           !ExprHasNonBinaryCollation(m, arels, *rw) &&
-          rd::SafePlannerExpression(m, *rw)) {
+          rd::SafePlannerPushdownExpression(m, *rw)) {
         pushed.push_back(std::move(*rw));
       } else {
         residual.push_back(c);
@@ -3387,7 +3405,7 @@ bool TryPushFilterOnce(const Memo& m, NodePtr& node) {
         continue;
       }
       const auto tc = c->TouchedColumns();
-      const bool ok = rd::SafePlannerExpression(m, c) &&
+      const bool ok = rd::SafePlannerPushdownExpression(m, c) &&
                       !ExprHasNonBinaryCollation(m, wrels, c) && !tc.empty() &&
                       rg::all_of(tc, [&](const Col& col) {
                         return !outs.contains(AsciiToLower(col.name)) &&
@@ -3415,7 +3433,7 @@ bool TryPushFilterOnce(const Memo& m, NodePtr& node) {
 
   // push_filter_through_distinct
   if (cop == LO::kDistinct && child.kids.size() == 1) {
-    if (!rd::SafePlannerExpression(m, pred)) {
+    if (!rd::SafePlannerPushdownExpression(m, pred)) {
       return false;
     }
     NodePtr dist = std::move(node->kids[0]);
@@ -3514,9 +3532,9 @@ bool TryPushFilterOnce(const Memo& m, NodePtr& node) {
       node->expr.target_list.empty() &&
       node->expr.output_schema.ColumnCount() == 0 &&
       (!child.expr.demand_guard || !*child.expr.demand_guard)) {
-    if (!rd::SafePlannerExpression(m, pred) ||
+    if (!rd::SafePlannerPushdownExpression(m, pred) ||
         (rd::HasPred(child.expr) &&
-         !rd::SafePlannerExpression(m, *child.expr.predicate))) {
+         !rd::SafePlannerPushdownExpression(m, *child.expr.predicate))) {
       return false;
     }
     const StrSet lset = rd::RelSet(child.kids[0]->relations);
@@ -3582,9 +3600,9 @@ bool TryPushFilterOnce(const Memo& m, NodePtr& node) {
       node->expr.output_schema.ColumnCount() == 0 &&
       HasPredicateLessCrossJoin(child);
   if (is_bare_cross || is_join_over_cross) {
-    if (child.kids.size() != 2 || !rd::SafePlannerExpression(m, pred) ||
+    if (child.kids.size() != 2 || !rd::SafePlannerPushdownExpression(m, pred) ||
         (rd::HasPred(child.expr) &&
-         !rd::SafePlannerExpression(m, *child.expr.predicate))) {
+         !rd::SafePlannerPushdownExpression(m, *child.expr.predicate))) {
       return false;
     }
     const StrSet lset = rd::RelSet(child.kids[0]->relations);
@@ -3652,9 +3670,9 @@ bool TryPushFilterOnce(const Memo& m, NodePtr& node) {
   // push_filter_through_left_join_left_side (removes pushed L-only conjuncts)
   if (cop == LO::kOuterJoin && child.kids.size() == 2 &&
       child.expr.join_type == 0) {
-    if (!rd::SafePlannerExpression(m, pred) ||
+    if (!rd::SafePlannerPushdownExpression(m, pred) ||
         (rd::HasPred(child.expr) &&
-         !rd::SafePlannerExpression(m, *child.expr.predicate))) {
+         !rd::SafePlannerPushdownExpression(m, *child.expr.predicate))) {
       return false;
     }
     const StrSet lset = rd::RelSet(child.kids[0]->relations);
@@ -3694,9 +3712,9 @@ bool TryPushFilterOnce(const Memo& m, NodePtr& node) {
       !(child.expr.demand_guard && *child.expr.demand_guard) &&
       node->expr.target_list.empty() &&
       node->expr.output_schema.ColumnCount() == 0) {
-    if (!rd::SafePlannerExpression(m, pred) ||
+    if (!rd::SafePlannerPushdownExpression(m, pred) ||
         (rd::HasPred(child.expr) &&
-         !rd::SafePlannerExpression(m, *child.expr.predicate))) {
+         !rd::SafePlannerPushdownExpression(m, *child.expr.predicate))) {
       return false;
     }
     const StrSet lset = rd::RelSet(child.kids[0]->relations);
@@ -3768,7 +3786,7 @@ bool TryPushFilterOnce(const Memo& m, NodePtr& node) {
 
   // unnest_filter_pushdown
   if (cop == LO::kUnnest && child.kids.size() == 1) {
-    if (!rd::SafePlannerExpression(m, pred)) {
+    if (!rd::SafePlannerPushdownExpression(m, pred)) {
       return false;
     }
     const Str alias =
@@ -3832,7 +3850,7 @@ void PushSingleRelConjunctsIntoJoin(const Memo& m, NodePtr& join,
         touched.insert(x.schema);
       }
       if (touched.size() == 1 && rd::Has(join->relations, *touched.begin()) &&
-          rd::SafePlannerExpression(m, cand)) {
+          rd::SafePlannerPushdownExpression(m, cand)) {
         if (NodePtr* slot = LookupUniqueScanSlot(join, *touched.begin())) {
           const auto res = MergeFilterIntoScanSlot(*slot, cand, bl);
           if (res != MergeScanResult::kRejected) {
@@ -4499,7 +4517,8 @@ size_t MergeProjectionChild(const Memo& m, NodePtr& node) {
       Str out_name = out.name;
       if (out_name.empty() && rd::IsCol(out.expression) &&
           (!rd::IsCol(*mapped) ||
-           rd::ColOf(*mapped) != rd::ColOf(out.expression))) {
+           !IdentifierEquals(rd::ColOf(*mapped).name,
+                             rd::ColOf(out.expression).name))) {
         out_name = rd::ColOf(out.expression).name;
       }
       comp.emplace_back(std::move(out_name), std::move(*mapped));
@@ -5657,14 +5676,14 @@ bool IsSortPrefix(const LE& p, const LE& f) {
   return true;
 }
 
-size_t SimplifySortsAndLimitsRec(const Memo& m,
+size_t SimplifySortsAndLimitsRec(const Memo& m, PropCache& props,
                                  NodePtr& node) {  // NOLINT(misc-no-recursion)
   if (!node || node->expr.operation == LO::kEmpty) {
     return 0;
   }
   size_t rw = 0;
   for (auto& kid : node->kids) {
-    rw += SimplifySortsAndLimitsRec(m, kid);
+    rw += SimplifySortsAndLimitsRec(m, props, kid);
   }
 
   // OrderDemandDrop: eliminate redundant non-limited kSort beneath unordered
@@ -5687,6 +5706,111 @@ size_t SimplifySortsAndLimitsRec(const Memo& m,
 
   if (node->kids.size() != 1) {
     return rw;
+  }
+
+  // Deduplicate repeated sort keys and prune trailing sort keys once a prefix
+  // uniquely determines every row of the child (e.g. `ORDER BY pk, col` ->
+  // `ORDER BY pk` and `ORDER BY id, id` -> `ORDER BY id`), preserving throwing
+  // expressions and WITH TIES tie semantics.
+  if (rd::OneOf(node->expr.operation, LO::kSort, LO::kTopN) &&
+      !node->expr.with_ties && node->expr.target_list.size() > 1 &&
+      node->expr.target_list.size() == node->expr.sort_ascending.size()) {
+    const LE& e = node->expr;
+    const LogicalNode* prop_src = node->kids[0].get();
+    const TVec* proj_map = nullptr;
+    if (prop_src->expr.operation == LO::kProjection &&
+        prop_src->kids.size() == 1 && prop_src->kids[0] != nullptr) {
+      proj_map = &prop_src->expr.target_list;
+      prop_src = prop_src->kids[0].get();
+    }
+    const LP& lp = props.Get(*prop_src);
+    auto resolve_unique_col = [&](const Expr& ke) -> std::optional<Col> {
+      if (!ke || CollationOfExpression(ke) != Collation::kNone) {
+        return std::nullopt;
+      }
+      Expr resolved = ke;
+      if (proj_map != nullptr) {
+        auto mapped = rd::RewriteThroughOutputs(ke, *proj_map);
+        if (!mapped || !*mapped) {
+          return std::nullopt;
+        }
+        resolved = std::move(*mapped);
+      }
+      if (!rd::IsCol(resolved) ||
+          CollationOfExpression(resolved) != Collation::kNone) {
+        return std::nullopt;
+      }
+      Col c = rd::ColOf(resolved);
+      if (c.name.empty() || c.name == "*") {
+        return std::nullopt;
+      }
+      if (c.schema.empty() && prop_src->relations.size() == 1) {
+        c.schema = prop_src->relations[0];
+      }
+      if (c.schema.empty()) {
+        return std::nullopt;
+      }
+      const Column* meta = rd::LookupMemoCol(m, c);
+      if (meta == nullptr ||
+          rd::OneOf(meta->Type(), VT::kNull, VT::kDouble, VT::kArray,
+                    VT::kStruct) ||
+          CollationOf(meta->GetCollation()) != Collation::kNone) {
+        return std::nullopt;
+      }
+      if (!lp.IsNotNull(c.ToString())) {
+        return std::nullopt;
+      }
+      return c;
+    };
+    StrSet seen_exprs;
+    StrSet prefix_cols;
+    std::vector<size_t> keep_idx;
+    keep_idx.reserve(e.target_list.size());
+    bool unique_reached = false;
+    for (size_t i = 0; i < e.target_list.size(); ++i) {
+      const Expr& ke = e.target_list[i].expression;
+      const bool safe = !ke || rd::SafePlannerExpression(m, ke);
+      if (unique_reached && safe) {
+        continue;
+      }
+      const Str txt = ke ? ke->ToString() : Str{};
+      if (!txt.empty() && safe && !seen_exprs.insert(txt).second) {
+        continue;
+      }
+      keep_idx.push_back(i);
+      if (!unique_reached) {
+        if (const auto uc = resolve_unique_col(ke)) {
+          prefix_cols.insert(uc->ToString());
+          if (lp.IsUniqueOn(prefix_cols)) {
+            unique_reached = true;
+          }
+        }
+      }
+    }
+    if (!keep_idx.empty() && keep_idx.size() < e.target_list.size()) {
+      TVec new_tl;
+      std::vector<bool> new_asc;
+      std::vector<std::optional<bool>> new_nf;
+      new_tl.reserve(keep_idx.size());
+      new_asc.reserve(keep_idx.size());
+      if (!e.sort_nulls_first.empty()) {
+        new_nf.reserve(keep_idx.size());
+      }
+      for (const size_t idx : keep_idx) {
+        new_tl.push_back(e.target_list[idx]);
+        new_asc.push_back(e.sort_ascending[idx]);
+        if (!e.sort_nulls_first.empty()) {
+          new_nf.push_back(idx < e.sort_nulls_first.size()
+                               ? e.sort_nulls_first[idx]
+                               : std::nullopt);
+        }
+      }
+      node->expr.target_list = std::move(new_tl);
+      node->expr.sort_ascending = std::move(new_asc);
+      node->expr.sort_nulls_first = std::move(new_nf);
+      node->is_base_group = false;
+      ++rw;
+    }
   }
 
   // sort_merge_of_compatible_orders
@@ -8300,7 +8424,9 @@ bool TryUnwrapSingleRefCteConsumer(const Memo& m,
               ? rd::ColOf(t.expression).name
               : Str{};
       apply(t.expression);
-      if (!orig_col_name.empty() && t.name.empty()) {
+      if (!orig_col_name.empty() && t.name.empty() &&
+          (!rd::IsCol(t.expression) ||
+           !IdentifierEquals(rd::ColOf(t.expression).name, orig_col_name))) {
         t.name = orig_col_name;
       }
     }
@@ -9674,13 +9800,15 @@ PassManager<LogicalTree> BuildLogicalTreePassManager(
   const bool defer_cross_for_pushdown =
       !options.disabled_passes.contains("push_filter_through_ops");
   add("simplify_selections_and_joins",
-      [sample_safe,
-       defer_cross_for_pushdown](LogicalTree& t) -> StatusOr<size_t> {
+      [sample_safe, defer_cross_for_pushdown,
+       snapshot_fk_proof =
+           options.snapshot_fk_proof](LogicalTree& t) -> StatusOr<size_t> {
         const Memo& m = ContextMemo(t);
         PropCache props(t, m);
         std::vector<AntiAncestor> ancestors;
-        return SimplifySelAndJoinsRec(m, props, t.root, sample_safe, ancestors,
-                                      defer_cross_for_pushdown);
+        return SimplifySelAndJoinsRec(
+            m, props, t.root, sample_safe, ancestors, defer_cross_for_pushdown,
+            nullptr, snapshot_fk_proof ? &snapshot_fk_proof : nullptr);
       });
   add("outer_join_reduce_tree", [](LogicalTree& t) -> StatusOr<size_t> {
     return OuterJoinReduceRec(ContextMemo(t), t.root);
@@ -9725,7 +9853,9 @@ PassManager<LogicalTree> BuildLogicalTreePassManager(
     return ElimRedundantDistinctRec(m, props, t.root);
   });
   add("simplify_sorts_and_limits", [](LogicalTree& t) -> StatusOr<size_t> {
-    return SimplifySortsAndLimitsRec(ContextMemo(t), t.root);
+    const Memo& m = ContextMemo(t);
+    PropCache props(t, m);
+    return SimplifySortsAndLimitsRec(m, props, t.root);
   });
   add("push_limit_topn_through_proj", [](LogicalTree& t) -> StatusOr<size_t> {
     return PushLimitTopNThroughProjRec(ContextMemo(t), t.root);

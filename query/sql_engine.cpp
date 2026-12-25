@@ -10686,20 +10686,57 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       return is_simple_scalar_agg_expr(i.expression);
     });
   }();
-  // Route eligible WITH CTEs, derived set-ops/WITHs, DISTINCT aggregates, and
-  // (after MergeCompatibleUnionBranches) root set operations through a single
-  // Cascades Memo via OptimizeLogical without spawning child SqlEngines.
+  // Single canonical entry for standard SELECT / JOIN / GROUP BY / WITH /
+  // derived / subquery / set-operation queries through one Cascades Memo via
+  // OptimizeLogical, with clean fail-closed fallback only for constructs
+  // LowerSelectToLogicalNode does not yet lower.
   auto try_optimize_logical_select = [&]() -> optional<StatusOr<Executor>> {
     if (has_table_sample || for_update || !inherited_shared_ctes_.empty() ||
         database_ == nullptr) {
+      return nullopt;
+    }
+    const uint64_t db_id = database_->CatalogInstanceId();
+    auto has_proto_or_scalar_value_src = [&](auto&& self,
+                                             const SelStmt& st) -> bool {
+      for (const auto& [_, wq] : st.WithQueries()) {
+        if (wq && (!ExtractProtoValueTableTypeFromSelect(*wq, db_id).empty() ||
+                   IsScalarValueTableSelect(*wq) || self(self, *wq))) {
+          return true;
+        }
+      }
+      for (const SelSrc& s : st.Sources()) {
+        if (!s.table.empty() && LookupProtoTypeForTable(db_id, s.table)) {
+          return true;
+        }
+        if (s.query &&
+            (!ExtractProtoValueTableTypeFromSelect(*s.query, db_id).empty() ||
+             IsScalarValueTableSelect(*s.query) || self(self, *s.query))) {
+          return true;
+        }
+        for (const SelSrc& ns : s.nested_sources) {
+          if (!ns.table.empty() && LookupProtoTypeForTable(db_id, ns.table)) {
+            return true;
+          }
+          if (ns.query && self(self, *ns.query)) {
+            return true;
+          }
+        }
+      }
+      for (const auto& br : st.UnionAll()) {
+        if (br && self(self, *br)) {
+          return true;
+        }
+      }
+      return false;
+    };
+    if (has_proto_or_scalar_value_src(has_proto_or_scalar_value_src, sel)) {
       return nullopt;
     }
     bool may_cache_logical =
         derived_plan_out == nullptr && !plan_cache_fingerprint_.empty() &&
         !dml_fold_applied_ && allow_snapshot_proof_scans_ &&
         IsCatalogClean(ctx, *database_) && !HasSessionLocalDefinitions() &&
-        !capture_pipeline_explain_ && !sel.ForUpdate() &&
-        (!plan_cache_source_sql_.empty() || plan_cache_parameters_.empty());
+        !capture_pipeline_explain_ && !sel.ForUpdate();
     const bool ce_feedback_eligible_logical =
         derived_plan_out == nullptr && !suppress_ce_feedback_record_ &&
         ce_feedback_ != nullptr && !dml_fold_applied_ &&
@@ -10906,14 +10943,15 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       vector<CeFeedbackNodeTarget> intermediate_ce_targets;
       if (ce_feedback_eligible_logical) {
         QueryData fb_query;
-        Expr fb_where = active_sel.WhereClause();
+        Expr fb_where = sel.WhereClause();
         string fb_err;
-        if (PopulateFromSources(&fb_query, active_sel, &fb_where, &fb_err)
-                .ok()) {
+        if (PopulateFromSources(&fb_query, sel, &fb_where, &fb_err).ok()) {
           fb_query.where_ = std::move(fb_where);
+          OptimizerOptions fb_opt_opts = logical_opt_opts;
+          fb_opt_opts.expression_rules.Remove("inner_join_not_null_inference");
           optional<CompiledPlan::SelectShape::CeFeedbackSpec> local_spec;
           vector<string> fb_phys_tables;
-          if (auto key = TryBuildCeFeedbackKey(fb_query, ctx, logical_opt_opts,
+          if (auto key = TryBuildCeFeedbackKey(fb_query, ctx, fb_opt_opts,
                                                inherited_shared_ctes_,
                                                &local_spec, &fb_phys_tables)) {
             vector<string> lower_tbls;
@@ -10932,7 +10970,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
                       : (local_spec.has_value() ? &local_spec->conjuncts
                                                 : nullptr);
               intermediate_ce_targets = CollectIntermediateCeFeedbackTargets(
-                  logical_plan, fb_query, ctx, logical_opt_opts,
+                  logical_plan, fb_query, ctx, fb_opt_opts,
                   inherited_shared_ctes_, *key, pre_where);
             }
             pending_ce_feedback = LocalLogicalPendingCeFeedback{
@@ -10963,6 +11001,19 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       Executor exec = exec_or.MoveValue();
       result_column_types_ = SchemaColumnTypes(logical_plan->GetSchema());
       result_columns_ = SchemaColumns(logical_plan->GetSchema());
+      if (result_column_types_.size() == result_column_names_.size()) {
+        const bool same_width =
+            result_column_names_.size() == sel.SelectList().size();
+        for (size_t c = 0; c < result_column_types_.size(); ++c) {
+          if (result_column_types_[c] == VT::kNull) {
+            result_column_types_[c] = declared_cast_type(c);
+          }
+          if (same_width && c < result_columns_.size()) {
+            EnrichColumnFromExpr(sel.SelectList()[c].expression, nullptr,
+                                 &result_columns_[c], &result_column_types_[c]);
+          }
+        }
+      }
       if (pending_ce_feedback.has_value() && exec) {
         if (ctx.txn_.WriteEpoch() != 0 || ctx.txn_.IsCatalogDirty() ||
             ctx.txn_.IsStatsDirty()) {
@@ -11060,7 +11111,47 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
         compiled->retained_tables = CollectMapValues(ctx.tables_);
         compiled->retained_stats = CollectMapValues(ctx.stats_);
         compiled->select_shape = std::move(shape);
-        if (!compiled->parameter_slots.empty() && exec) {
+        // Share immutable bounded column reads and literal-free scalar
+        // aggregates across workers. Each replay reads the current snapshot.
+        const bool plain_single_table_read =
+            !dml_fold_applied_ && compiled->parameter_slots.empty() &&
+            !logical_plan->ContainsParameterSlots() &&
+            sel.Sources().size() == 1 &&
+            logical_plan->ScanSource() != nullptr &&
+            logical_plan->ScanSource()->GetSchema().Name() ==
+                sel.Sources()[0].table &&
+            !sel.Sources()[0].query && !sel.Sources()[0].unnest &&
+            !sel.Sources()[0].sample && !sel.Sources()[0].join_condition &&
+            IsStrictFlat(sel) && !sel.Distinct() && sel.GroupBy().empty() &&
+            (!sel.WhereClause() ||
+             (sel.WhereClause()->Type() == TT::kConstantValue &&
+              AsConst(sel.WhereClause()).Truthy()));
+        const auto bare_col = [](const Expr& e) {
+          return e && e->Type() == TT::kColumnValue;
+        };
+        const auto bare_item = [&](const NamedExpr& i) {
+          return bare_col(i.expression);
+        };
+        const auto bare_order = [&](const SelStmt::OrderByTerm& t) {
+          return bare_col(t.expression);
+        };
+        const bool is_bounded_read = sel.HasLimit() && !sel.OrderBy().empty() &&
+                                     !has_logical_grouping &&
+                                     rg::all_of(sel.SelectList(), bare_item) &&
+                                     rg::all_of(sel.OrderBy(), bare_order);
+        const bool is_scalar_agg =
+            has_logical_grouping && compiled->parameters.empty() &&
+            !sel.HasLimit() && sel.Offset() == 0 && sel.OrderBy().empty() &&
+            sel.Having() == nullptr &&
+            rg::all_of(sel.SelectList(), [&](const auto& i) {
+              return IsImmutableReadExpr(i.expression);
+            });
+        if (reuse == SearchReuse::kComplete && plain_single_table_read &&
+            (is_bounded_read || is_scalar_agg)) {
+          compiled->immutable_exact_read = true;
+          StoreCompiledPlan(plan_cache_fingerprint_, compiled);
+        }
+        if (!compiled->parameter_slots.empty()) {
           exec = RetainCompiledPlan(std::move(exec), compiled);
         }
         StoreCompiledPlanWithPsp(
@@ -11074,37 +11165,28 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
     if (!plan_or.HasValue()) {
       const SC code = plan_or.GetStatus().GetCode();
       if (code == SC::kQueryCanceled || code == SC::kMemoryLimitExceeded ||
-          code == SC::kNoSpace) {
+          code == SC::kNoSpace || code == SC::kInvalidArgument ||
+          code == SC::kAmbiguousQuery) {
+        last_error_ = plan_or.GetStatus().GetMessage();
         return StatusOr<Executor>(plan_or.GetStatus());
       }
     }
     return nullopt;
   };
-  const auto expr_has_distinct_agg = [](const Expr& e) {
-    return AnyExpressionNode(e, [](const Expr& n) {
-      return n && n->Type() == TT::kAggregateExp &&
-             n->AsAggregateExpression().Distinct();
-    });
-  };
-  const bool has_derived_setop_or_with =
-      rg::any_of(sel.Sources(), [](const SelSrc& s) {
-        return s.query != nullptr &&
-               (HasSetOps(*s.query) || !s.query->WithQueries().empty());
+  const bool plain_direct_sources =
+      sel.WithQueries().empty() && !HasSetOps(sel) && !sel.Sources().empty() &&
+      rg::all_of(sel.Sources(), [](const SelSrc& s) {
+        return !s.table.empty() && !s.query && !s.unnest && !s.is_lateral &&
+               s.using_columns.empty() && s.nested_sources.empty();
       });
-  const bool has_distinct_agg =
-      !simple_count_star && !HasSetOps(sel) && !rd::HasWindowFunctions(sel) &&
-      (rg::any_of(sel.SelectList(),
-                  [&](const NamedExpr& ne) {
-                    return expr_has_distinct_agg(ne.expression);
-                  }) ||
-       expr_has_distinct_agg(sel.Having()) ||
-       rg::any_of(sel.OrderBy(), [&](const SelStmt::OrderByTerm& t) {
-         return expr_has_distinct_agg(t.expression);
-       }));
-  const bool has_expr_subquery =
-      (ComputeStatementFeatures(sel) & SF::kHasSubquery) != 0U;
-  if (!sel.WithQueries().empty() || has_derived_setop_or_with ||
-      has_distinct_agg || has_expr_subquery) {
+  if (plain_direct_sources) {
+    if (Status gc = ValidateGroupedSelectColumns(sel, ctx, &lifted, nullptr);
+        !gc.ok()) {
+      last_error_ = gc.GetMessage();
+      return gc;
+    }
+  }
+  if (sel.UnionAll().empty() || !sel.WithQueries().empty()) {
     if (auto res = try_optimize_logical_select(); res.has_value()) {
       return std::move(*res);
     }

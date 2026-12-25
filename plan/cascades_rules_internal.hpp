@@ -260,6 +260,12 @@ bool ValuesColumnCompatible(const Column& branch_col, const Column& first_col,
                             const Value* value);
 bool HavingConjunctRejectsUnmatchedGroup(const Expression& resolved_conjunct);
 bool SafePlannerExpression(const Memo& memo, const Expression& expression);
+// Like SafePlannerExpression, but also permits typed ParameterSlots in pure
+// comparisons/boolean/null-safe expressions that cannot throw for any runtime
+// value matching each slot's validated (ExpectedType, IsUnsigned, IsJson,
+// Collation) invariants. Use only for non-duplicating filter pushdown.
+bool SafePlannerPushdownExpression(const Memo& memo,
+                                   const Expression& expression);
 bool GroupSubtreeHasVolatileOrSample(const Memo& memo, GroupId root);
 // Extracts sound single-relation disjunctive envelope predicates from a
 // cross-relation OR expression (2..64 branches) using exact original

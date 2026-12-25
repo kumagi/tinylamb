@@ -74,9 +74,9 @@ ARRAY<STRUCT<id INT64>>[]
 ==
 
 [mode=explain_analyze]
-# The executor-level empty-build short circuit, preserved through a
-# non-flattenable (grouped) empty build side.
-[plan_contains=EmptyBuildShortCircuit probe_opened=false]
+# Under the unified OptimizeLogical path, a grouped derived build with constant
+# HAVING false folds directly to EmptyResult at compile time (zero probe scan).
+[plan_contains=EmptyResult]
 [plan_contains=Actual Rows: 0]
 [name=empty_grouped_build_skips_probe_scan]
 SELECT p.id FROM opt_probe p

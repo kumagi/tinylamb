@@ -3577,8 +3577,10 @@ StatusOr<bool> Memo::TryAddExpression(GroupId group, LE expr) {
       const auto it = table_schemas_.find(r);
       return it != table_schemas_.end() && it->second.Name() == expr.table;
     };
+    const bool is_self_join_win = tgt.tag.starts_with("self_join_win_base:");
     if (expr.table.empty() || !kids.empty() || expr.predicate ||
-        !rg::all_of(tgt.relations, scans)) {
+        !(is_self_join_win ? rg::any_of(tgt.relations, scans)
+                           : rg::all_of(tgt.relations, scans))) {
       return bad("scan does not belong to memo group");
     }
   } else if (OneOf(op, LO::kJoin, LO::kOuterJoin, LO::kCrossJoin, LO::kApply,
@@ -6226,6 +6228,203 @@ bool SafePlannerExpression(const Memo& m, const Expr& e) {
     return false;
   }
   return !eff.may_throw || !SummarizeEffects(e).may_throw;
+}
+bool SafePlannerPushdownExpression(const Memo& m, const Expr& e) {
+  if (!e) {
+    return false;
+  }
+  if (SafePlannerExpression(m, e)) {
+    return true;
+  }
+  const EffectSummary eff =
+      SummarizeEffects(e, [&](const ColumnName& col) -> const Column* {
+        return col.name == "*" ? nullptr : LookupMemoCol(m, col);
+      });
+  if (!eff.IsPure() || !eff.has_param_slot || eff.has_query ||
+      eff.has_aggregate || eff.has_window || eff.has_lambda) {
+    return false;
+  }
+  struct SafeType {
+    VT type{VT::kNull};
+    bool is_bool{false};
+    bool is_unsigned{false};
+    bool is_json{false};
+    uint32_t collation{0};
+  };
+  const auto is_base_type = [](VT t) {
+    return OneOf(t, VT::kInt64, VT::kDouble, VT::kNumeric, VT::kDate,
+                 VT::kVarChar, VT::kBytes, VT::kTimestamp, VT::kDatetime,
+                 VT::kTime, VT::kInterval);
+  };
+  const auto comparable = [](const SafeType& a, const SafeType& b) {
+    if (a.is_json || b.is_json ||
+        (a.collation != 0 && b.collation != 0 && a.collation != b.collation)) {
+      return false;
+    }
+    const auto is_num = [](VT t) {
+      return OneOf(t, VT::kInt64, VT::kDouble, VT::kNumeric);
+    };
+    return a.type == VT::kNull || b.type == VT::kNull ||
+           (is_num(a.type) && is_num(b.type)) ||
+           (a.type == b.type &&
+            (a.type != VT::kDate || (!a.is_unsigned && !b.is_unsigned)) &&
+            OneOf(a.type, VT::kDate, VT::kTimestamp, VT::kDatetime, VT::kTime,
+                  VT::kInterval, VT::kBytes, VT::kVarChar));
+  };
+  const auto infer = [&](auto& self, const Expr& x,
+                         size_t depth) -> std::optional<SafeType> {
+    if (!x || depth > 64) {
+      return std::nullopt;
+    }
+    switch (x->Type()) {
+      case TT::kConstantValue: {
+        if (const auto* slot = dynamic_cast<const ParameterSlot*>(x.get())) {
+          if (slot->UsesPreparedValues()) {
+            return std::nullopt;
+          }
+          const Value& v = slot->GetValue();
+          if (v.IsNull()) {
+            return SafeType{.type = VT::kNull, .is_bool = true};
+          }
+          if (!is_base_type(v.type) || v.IsVector()) {
+            return std::nullopt;
+          }
+          return SafeType{.type = v.type,
+                          .is_bool = false,
+                          .is_unsigned = v.IsUnsigned(),
+                          .is_json = v.IsJson(),
+                          .collation = v.type == VT::kVarChar && !v.IsJson()
+                                           ? v.Collation()
+                                           : 0U};
+        }
+        const Value& v = ValOf(x);
+        if (v.IsNull()) {
+          return SafeType{.type = VT::kNull, .is_bool = true};
+        }
+        if (!is_base_type(v.type) || v.IsVector()) {
+          return std::nullopt;
+        }
+        const bool is_b = v.type == VT::kInt64 && !v.IsUnsigned() &&
+                          (v.value.int_value == 0 || v.value.int_value == 1);
+        return SafeType{.type = v.type,
+                        .is_bool = is_b,
+                        .is_unsigned = v.IsUnsigned(),
+                        .is_json = v.IsJson(),
+                        .collation = v.type == VT::kVarChar && !v.IsJson()
+                                         ? v.Collation()
+                                         : 0U};
+      }
+      case TT::kColumnValue: {
+        const Col& col = ColOf(x);
+        const Column* c = col.name == "*" ? nullptr : LookupMemoCol(m, col);
+        if (c == nullptr || !is_base_type(c->Type())) {
+          return std::nullopt;
+        }
+        return SafeType{
+            .type = c->Type(),
+            .is_bool = c->IsBool(),
+            .is_unsigned = c->IsUnsigned(),
+            .is_json = false,
+            .collation = c->Type() == VT::kVarChar ? c->GetCollation() : 0U};
+      }
+      case TT::kUnaryExp: {
+        const auto& u = x->AsUnaryExpression();
+        const auto ct = self(self, u.Child(), depth + 1);
+        if (!ct) {
+          return std::nullopt;
+        }
+        if (OneOf(u.Op(), UO::kIsNull, UO::kIsNotNull)) {
+          return SafeType{.type = VT::kInt64, .is_bool = true};
+        }
+        if (OneOf(u.Op(), UO::kNot, UO::kIsTrue, UO::kIsNotTrue, UO::kIsFalse,
+                  UO::kIsNotFalse) &&
+            (ct->is_bool || ct->type == VT::kNull)) {
+          return SafeType{.type = VT::kInt64, .is_bool = true};
+        }
+        return std::nullopt;
+      }
+      case TT::kBinaryExp: {
+        const auto& b = x->AsBinaryExpression();
+        const auto lt = self(self, b.Left(), depth + 1);
+        const auto rt = self(self, b.Right(), depth + 1);
+        if (!lt || !rt) {
+          return std::nullopt;
+        }
+        if (OneOf(b.Op(), BO::kAnd, BO::kOr)) {
+          return (lt->is_bool && rt->is_bool)
+                     ? std::optional(
+                           SafeType{.type = VT::kInt64, .is_bool = true})
+                     : std::nullopt;
+        }
+        if (OneOf(b.Op(), BO::kEquals, BO::kNotEquals, BO::kLessThan,
+                  BO::kLessThanEquals, BO::kGreaterThan, BO::kGreaterThanEquals,
+                  BO::kIsDistinctFrom, BO::kIsNotDistinctFrom) &&
+            comparable(*lt, *rt)) {
+          return SafeType{.type = VT::kInt64, .is_bool = true};
+        }
+        return std::nullopt;
+      }
+      case TT::kInExp: {
+        const auto& in = x->AsInExpression();
+        const auto ct = self(self, in.child_, depth + 1);
+        if (!ct) {
+          return std::nullopt;
+        }
+        for (const Expr& item : in.list_) {
+          const auto it = self(self, item, depth + 1);
+          if (!it || !comparable(*ct, *it)) {
+            return std::nullopt;
+          }
+        }
+        return SafeType{.type = VT::kInt64, .is_bool = true};
+      }
+      case TT::kFunctionCallExp: {
+        const auto& fn = x->AsFunctionCallExpression();
+        const std::string name = AsciiToLower(fn.FuncName());
+        if (fn.Args().size() == 1 &&
+            (name == "lower" || name == "upper" || name == "trim" ||
+             name == "ltrim" || name == "rtrim")) {
+          const auto at = self(self, fn.Args()[0], depth + 1);
+          if (at && !at->is_json &&
+              (at->type == VT::kVarChar || at->type == VT::kNull)) {
+            return SafeType{.type = VT::kVarChar,
+                            .is_bool = false,
+                            .is_unsigned = false,
+                            .is_json = false,
+                            .collation = at->collation};
+          }
+        }
+        if ((name == "coalesce" && !fn.Args().empty()) ||
+            (name == "ifnull" && fn.Args().size() == 2)) {
+          std::optional<SafeType> merged;
+          for (const Expr& arg : fn.Args()) {
+            const auto at = self(self, arg, depth + 1);
+            if (!at) {
+              return std::nullopt;
+            }
+            if (at->type == VT::kNull) {
+              continue;
+            }
+            if (!merged) {
+              merged = *at;
+            } else if (merged->type != at->type ||
+                       merged->is_unsigned != at->is_unsigned ||
+                       merged->is_json != at->is_json ||
+                       merged->collation != at->collation) {
+              return std::nullopt;
+            } else {
+              merged->is_bool &= at->is_bool;
+            }
+          }
+          return merged.value_or(SafeType{.type = VT::kNull, .is_bool = true});
+        }
+        return std::nullopt;
+      }
+      default:
+        return std::nullopt;
+    }
+  };
+  return infer(infer, e, 0).has_value();
 }
 bool GroupSubtreeHasVolatileOrSample(const Memo& m, GroupId root) {
   std::vector<GroupId> stack{root};

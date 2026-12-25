@@ -2452,7 +2452,8 @@ TEST(CascadesTest, TopNPushThroughProvenKeepsJoinPredicatesSeparate) {
 }
 
 TEST(CascadesTest, TopNPushThroughProvenOneToOneJoinSkipsNonLocalKeys) {
-  // TopN keys spanning both sides cannot be evaluated on one side alone.
+  // TopN keys spanning both sides (with a non-unique leading fact key) cannot
+  // be evaluated on one side alone.
   TopNProvenJoinFixture fixture(/*fk=*/true, /*mark=*/false);
   Memo memo = std::move(fixture.memo);
   const GroupId join =
@@ -2472,7 +2473,8 @@ TEST(CascadesTest, TopNPushThroughProvenOneToOneJoinSkipsNonLocalKeys) {
           .operation = LogicalOperator::kTopN,
           .children = {join},
           .target_list = {
-              NamedExpression("", ColumnValueExp(ColumnName("fact", "id"))),
+              NamedExpression("",
+                              ColumnValueExp(ColumnName("fact", "payload"))),
               NamedExpression("", ColumnValueExp(ColumnName("dim", "val")))},
           .sort_ascending = {true, true},
           .sort_nulls_first = {std::nullopt, std::nullopt},
@@ -2496,6 +2498,39 @@ TEST(CascadesTest, TopNPushThroughProvenOneToOneJoinSkipsNonLocalKeys) {
     }
   }
   EXPECT_FALSE(pushed);
+
+  // When the leading key IS a unique PK (`fact.id`), simplify_sorts_and_limits
+  // soundly prunes redundant trailing `dim.val` and
+  // push_limit_topn_through_join pushes the resulting local TopN(fact.id).
+  TopNProvenJoinFixture pk_fixture(/*fk=*/true, /*mark=*/false);
+  Memo pk_memo = std::move(pk_fixture.memo);
+  const GroupId pk_join =
+      pk_memo.EnsureDerivedGroup({"fact", "dim"}, "inner_join_pk_wide");
+  pk_memo.AddExpression(
+      pk_join,
+      LogicalExpression{.operation = LogicalOperator::kJoin,
+                        .children = {pk_fixture.fact, pk_fixture.dim},
+                        .predicate = BinaryExpressionExp(
+                            ColumnValueExp(ColumnName("fact", "dim_id")),
+                            BinaryOperation::kEquals,
+                            ColumnValueExp(ColumnName("dim", "id")))});
+  const GroupId pk_topn =
+      pk_memo.EnsureDerivedGroup({"fact", "dim"}, "topn_pk_wide");
+  pk_memo.AddExpression(
+      pk_topn,
+      LogicalExpression{
+          .operation = LogicalOperator::kTopN,
+          .children = {pk_join},
+          .target_list = {
+              NamedExpression("", ColumnValueExp(ColumnName("fact", "id"))),
+              NamedExpression("", ColumnValueExp(ColumnName("dim", "val")))},
+          .sort_ascending = {true, true},
+          .sort_nulls_first = {std::nullopt, std::nullopt},
+          .limit_count = 5,
+          .limit_offset = 0});
+  const normalize::NormalizedMemoRoot pk_norm = RunRbo(pk_memo, pk_topn);
+  EXPECT_TRUE(RboPassFired(pk_norm, "simplify_sorts_and_limits"));
+  EXPECT_TRUE(RboPassFired(pk_norm, "push_limit_topn_through_join"));
 }
 
 TEST(CascadesTest, OrToUnionSplitsTwoBranchDisjunction) {

@@ -1658,7 +1658,10 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
     if (!IsSupportedGwSource(src, /*allow_derived=*/true)) {
       return Status::kNotImplemented;
     }
-    const std::string alias = select_rewrite_detail::SourceEffectiveName(src);
+    std::string alias = select_rewrite_detail::SourceEffectiveName(src);
+    if (alias.empty() && src.query != nullptr) {
+      alias = "$derived_" + std::to_string(state->cte_seq++);
+    }
     const std::string lower_alias = AsciiToLower(alias);
     if (alias.empty() || !seen_aliases.insert(lower_alias).second) {
       return Status::kNotImplemented;
@@ -3049,11 +3052,22 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
       ++raw_alias_counts[low];
     }
   }
+  auto sources_have_bare_col = [&](std::string_view col_name) {
+    for (const GwSourceSchema& src : sources) {
+      for (size_t ci = 0; ci < src.schema.ColumnCount(); ++ci) {
+        if (IdentifierEquals(src.schema.GetColumn(ci).Name().name, col_name)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
   for (const NamedExpression& ne : expanded_select) {
     if (!ne.name.empty() && ne.expression &&
         !ExprContainsWindow(ne.expression) &&
         !select_rewrite_detail::ContainsQueryExpression(ne.expression) &&
-        raw_alias_counts[AsciiToLower(ne.name)] == 1) {
+        raw_alias_counts[AsciiToLower(ne.name)] == 1 &&
+        !sources_have_bare_col(ne.name)) {
       orig_nonwin_aliases.emplace(AsciiToLower(ne.name), ne.expression);
     }
   }
@@ -3088,7 +3102,7 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
       const std::string key = expr->ToString();
       auto [it, inserted] = win_intern.emplace(key, std::string{});
       if (inserted) {
-        it->second = "__gw_win_" + std::to_string(win_specs.size());
+        it->second = "$win" + std::to_string(win_specs.size());
         win_specs.emplace_back(it->second, expr);
       }
       return ColumnValueExp(ColumnName("", it->second));
@@ -3181,13 +3195,20 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
     }
     return has_empty_out && low.starts_with("$col");
   };
-  const auto bind_vis_slot = [&](size_t idx) {
+  const auto bind_vis_slot = [&](size_t idx,
+                                 const Expression& collate_arg = {}) {
     if (needs_unique_vis(idx)) {
       proj_items[idx].name = "__gw_vis_" + std::to_string(idx);
       renamed_vis = true;
     }
-    sort_keys.emplace_back(
-        "", ColumnValueExp(ColumnName("", proj_items[idx].name)));
+    const std::string& slot_name = !proj_items[idx].name.empty()
+                                       ? proj_items[idx].name
+                                       : orig_out_names[idx];
+    Expression key_expr = ColumnValueExp(ColumnName("", slot_name));
+    if (collate_arg != nullptr) {
+      key_expr = FunctionCallExp("collate", {std::move(key_expr), collate_arg});
+    }
+    sort_keys.emplace_back("", std::move(key_expr));
   };
   for (const SelectStatement::OrderByTerm& term : select.OrderBy()) {
     if (!term.expression) {
@@ -3200,7 +3221,15 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
           term.resolved_ordinal > visible_columns) {
         return Status::kNotImplemented;
       }
-      bind_vis_slot(term.resolved_ordinal - 1);
+      Expression collate_arg;
+      if (term.expression->Type() == TypeTag::kFunctionCallExp) {
+        const auto& fn = term.expression->AsFunctionCallExpression();
+        if (IdentifierEquals(fn.FuncName(), "collate") &&
+            fn.Args().size() == 2 && fn.Args()[1] != nullptr) {
+          collate_arg = fn.Args()[1];
+        }
+      }
+      bind_vis_slot(term.resolved_ordinal - 1, collate_arg);
       continue;
     }
     if (term.expression->Type() == TypeTag::kConstantValue) {
@@ -3214,11 +3243,17 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
       if (cn.schema.empty() && !cn.name.empty()) {
         const std::string low = AsciiToLower(cn.name);
         if (const auto cit = alias_counts.find(low);
-            cit != alias_counts.end() && cit->second == 1) {
-          for (size_t i = 0; i < visible_columns; ++i) {
-            if (IdentifierEquals(orig_out_names[i], cn.name)) {
-              bind_vis_slot(i);
-              goto next_order_term;
+            cit != alias_counts.end()) {
+          if (cit->second > 1) {
+            return StatusError(StatusCode::kInvalidArgument,
+                               "Column name " + cn.name + " is ambiguous");
+          }
+          if (cit->second == 1) {
+            for (size_t i = 0; i < visible_columns; ++i) {
+              if (IdentifierEquals(orig_out_names[i], cn.name)) {
+                bind_vis_slot(i);
+                goto next_order_term;
+              }
             }
           }
         }
@@ -3461,7 +3496,8 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
   std::vector<std::string> internal_vis_names;
   internal_vis_names.reserve(visible_columns);
   for (size_t i = 0; i < visible_columns; ++i) {
-    internal_vis_names.push_back(proj_items[i].name);
+    internal_vis_names.push_back(
+        !proj_items[i].name.empty() ? proj_items[i].name : orig_out_names[i]);
   }
 
   if (key_only_group_by) {
@@ -3649,7 +3685,17 @@ StatusOr<Plan> FinalizeLoweredRootSelect(const SelectStatement& select,
       }
     }
   }
-  if (select.HasLimit() && select.Limit() > 0) {
+  const bool order_has_volatile =
+      !select.OrderBy().empty() &&
+      (std::ranges::any_of(select.OrderBy(),
+                           [](const SelectStatement::OrderByTerm& t) {
+                             return t.expression &&
+                                    ContainsVolatileCall(t.expression);
+                           }) ||
+       std::ranges::any_of(select.SelectList(), [](const NamedExpression& ne) {
+         return ne.expression && ContainsVolatileCall(ne.expression);
+       }));
+  if (select.HasLimit() && select.Limit() > 0 && !order_has_volatile) {
     constexpr size_t kMax = std::numeric_limits<size_t>::max();
     builder.MutableRootRequired().limit_hint =
         select.Offset() > kMax - select.Limit()

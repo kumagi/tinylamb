@@ -236,14 +236,16 @@ TEST_F(SqlClusteredOrderTest, ClusteredPrefixFeedsAnIncrementalSort) {
   Analyze();
   auto ctx = database_->BeginContext();
   // `id` is a single-column PRIMARY KEY (required for FullScanPlan's clustered
-  // order proof), so rbo:order_by_normalize elides the redundant trailing `tag`
-  // key and the clustered scan satisfies ORDER BY id, tag with no sort.
+  // order proof), so rbo:simplify_sorts_and_limits elides the redundant
+  // trailing `tag` key and the clustered scan satisfies ORDER BY id, tag with
+  // no sort.
   const std::string plan = Explain(
       ctx, *database_,
       "EXPLAIN SELECT id, tag FROM clustered WHERE tag LIKE '%ag%' ORDER BY "
       "id, tag;");
   EXPECT_NE(plan.find("FullScan"), std::string::npos) << plan;
-  EXPECT_NE(plan.find("rbo:order_by_normalize"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("rbo:simplify_sorts_and_limits"), std::string::npos)
+      << plan;
   EXPECT_EQ(plan.find("IncrementalSort"), std::string::npos) << plan;
   EXPECT_EQ(plan.find("BufferedSort"), std::string::npos) << plan;
   const std::vector<Row> rows = RunSql(

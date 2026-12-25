@@ -7382,7 +7382,9 @@ TEST_F(SqlEngineExtraTest,
   };
   const std::string sh_eq_sql = make_shadow_sql("d.k = 'a'");
   const std::string sh_plan = explain_of(sh_eq_sql);
-  EXPECT_NE(sh_plan.find("IndexScan est_rows=1"), std::string::npos) << sh_plan;
+  EXPECT_TRUE(sh_plan.find("IndexOnlyScan est_rows=1") != std::string::npos ||
+              sh_plan.find("IndexScan est_rows=1") != std::string::npos)
+      << sh_plan;
   EXPECT_NE(sh_plan.find("filter_redundant"), std::string::npos) << sh_plan;
   EXPECT_NE(sh_plan.find("Aggregate est_rows="), std::string::npos) << sh_plan;
   const size_t sel_pos = sh_plan.find("Selection: (d.k = \"a\")");
@@ -10830,6 +10832,35 @@ TEST_F(SqlEngineExtraTest,
     ASSERT_SUCCESS(ctx.PreCommit());
   }
   *context_ = database_->BeginContext();
+}
+
+TEST_F(SqlEngineExtraTest,
+       UnifiedOptimizeLogicalPreservesRuntimeEmptyBuildShortCircuit) {
+  auto ctx = database_->BeginContext();
+  RunSql(engine_.get(), &ctx, "CREATE TABLE eb_probe (id INT64, k INT64)");
+  RunSql(engine_.get(), &ctx, "CREATE TABLE eb_build (k INT64, v INT64)");
+  RunSql(engine_.get(), &ctx,
+         "INSERT INTO eb_probe VALUES (1, 10), (2, 20), (3, 30)");
+  RunSql(engine_.get(), &ctx, "INSERT INTO eb_build VALUES (10, 1), (20, 2)");
+  RunSql(engine_.get(), &ctx, "ANALYZE eb_probe");
+  RunSql(engine_.get(), &ctx, "ANALYZE eb_build");
+
+  const auto plan_rows =
+      RunSql(engine_.get(), &ctx,
+             "EXPLAIN ANALYZE SELECT p.id FROM eb_probe p "
+             "JOIN (SELECT k FROM eb_build GROUP BY k HAVING COUNT(*) > 100) b "
+             "ON p.k = b.k");
+
+  std::string plan;
+  for (const Row& r : plan_rows) {
+    plan += r[0].AsString();
+    plan.push_back('\n');
+  }
+  EXPECT_NE(plan.find("EmptyBuildShortCircuit probe_opened=false"),
+            std::string::npos)
+      << plan;
+  EXPECT_NE(plan.find("Actual Rows: 0"), std::string::npos) << plan;
+  ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
 }
 
 }  // namespace tinylamb

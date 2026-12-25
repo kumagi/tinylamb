@@ -278,6 +278,33 @@ OptExpr TransformExpr(const Expr& e, const auto& map_col,
   return changed ? WithExpressionChildren(e, std::move(kids)) : e;
 }
 
+bool IsPassThroughColProj(const Memo& m, GId proj_gid, const LE& proj) {
+  if (proj.operation != Op::kProjection || proj.children.size() != 1 ||
+      proj.target_list.empty() || m.Get(proj_gid).filter) {
+    return false;
+  }
+  const GId ch = proj.children[0];
+  if (ch == proj_gid || m.Get(ch).filter ||
+      m.Get(ch).relations != m.Get(proj_gid).relations) {
+    return false;
+  }
+  return rg::all_of(proj.target_list, [](const NE& t) {
+    return IsCol(t.expression) &&
+           (t.name.empty() ||
+            IdentifierEquals(t.name, ColOf(t.expression).name));
+  });
+}
+
+template <class Fn>
+void ForEachAggInputJoin(const Memo& m, GId in_id, Op join_op, Fn&& fn) {
+  ForEachOp<true>(m, in_id, join_op, 2, fn);
+  ForEachOp(m, in_id, Op::kProjection, 1, [&](const LE& proj) {
+    if (IsPassThroughColProj(m, in_id, proj)) {
+      ForEachOp<true>(m, proj.children[0], join_op, 2, fn);
+    }
+  });
+}
+
 void JoinToSemiIdemAgg(const Bindings& bd, Memo& m, GId g, const LE& expr) {
   const GId in_id = bd.at("input");
   if (expr.target_list.empty() || in_id == g ||
@@ -311,7 +338,7 @@ void JoinToSemiIdemAgg(const Bindings& bd, Memo& m, GId g, const LE& expr) {
   }
   const Bld b{m, g};
   const StrVec in_rels = m.Get(in_id).relations;
-  ForEachOp<true>(m, in_id, Op::kJoin, 2, [&](const LE& j) {
+  ForEachAggInputJoin(m, in_id, Op::kJoin, [&](const LE& j) {
     if (j.join_type == 0 && SafePlannerExpression(m, *j.predicate)) {
       const GId l = j.children[0], r = j.children[1];
       const bool on_l = AllIn(schemas, RelSet(m.Get(l).relations));
@@ -611,8 +638,8 @@ void EagerAggOverJoin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
       try_side(j, 1, rv, rr, eqs);
     }
   };
-  ForEachOp<true>(m, in_id, Op::kJoin, 2, visit_join);
-  ForEachOp<true>(m, in_id, Op::kOuterJoin, 2, visit_join);
+  ForEachAggInputJoin(m, in_id, Op::kJoin, visit_join);
+  ForEachAggInputJoin(m, in_id, Op::kOuterJoin, visit_join);
 }
 
 bool HasDisjointUnionTag(const std::vector<Col>& gkeys, const StrVec& ucols,

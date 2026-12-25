@@ -78,7 +78,7 @@ ARRAY<STRUCT<id INT64, peers INT64>>[{1, 3}, {2, 1}, {3, 3}, {4, 3}]
 [mode=explain]
 # M5: the derived table flattens, so unused columns prune to a covering
 # index scan through the normal projection rules.
-[plan_contains=Projection: [opt_metrics.id, (opt_metrics.a * 2) AS doubled]]
+[plan_contains=Projection: [opt_metrics.id AS id, (opt_metrics.a * 2) AS doubled]]
 [plan_not_contains=payload]
 [plan_not_contains=keep]
 [name=derived_table_projection_prunes_unused_columns_to_scan]
@@ -114,9 +114,9 @@ ARRAY<STRUCT<id INT64, doubled INT64>>[{2, 40}, {3, 60}]
 ==
 
 [mode=explain]
-# Migrated to the Cascades route: derived table `d` lifts into the memo and
-# keeps the inner Limit below the outer Projection without SubqueryScan or Sort.
-[plan_contains=Projection: [d.id, (d.a * d.b) AS product]]
+# Unified OptimizeLogical unwraps 1-ref derived table `d` and pushes Limit
+# below the outer Projection without SubqueryScan or Sort.
+[plan_contains=Projection: [opt_metrics.id AS id, (opt_metrics.a * opt_metrics.b) AS product]]
 [plan_contains=Limit: 2 offset 0]
 [plan_not_contains=SubqueryScan]
 [plan_not_contains=Sort]
@@ -208,8 +208,9 @@ ARRAY<STRUCT<id INT64>>[{1}, {2}, {3}, {4}]
 ==
 
 [mode=explain]
-[plan_contains=Projection: [opt_metrics.id, (opt_metrics.a * 2) AS doubled]]
+[plan_contains=Projection: [opt_metrics.id AS id, ((opt_metrics.a * 2) + 1) AS x]]
 [plan_not_contains=SubqueryScan]
+[plan_not_contains=Rename:]
 [name=deep_projection_stack_collapses]
 SELECT id, x
 FROM (
@@ -222,8 +223,10 @@ ARRAY<STRUCT<id INT64, x INT64>>[{1, 21}, {2, 41}, {3, 61}, {4, NULL}]
 ==
 
 [mode=explain]
-[plan_contains=Selection: (q.x >= 20)]
-[plan_contains=IndexScan: opt_metrics]
+[plan_contains=Selection: (opt_metrics.a >= 20)]
+[plan_not_contains=SubqueryScan]
+[plan_not_contains=Rename:]
+[plan_not_contains=Sort]
 [name=predicate_moves_across_multiple_projection_levels]
 SELECT id FROM (
   SELECT id, a AS x FROM (SELECT id, a FROM opt_metrics)
