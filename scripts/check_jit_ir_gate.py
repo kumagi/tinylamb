@@ -169,6 +169,27 @@ _EXPLAIN_MAT_BOUND_RE = re.compile(
     r"\b(?:Materialize|StageMaterialize|HashBuild|HashJoinBuild|HashAggregate|"
     r"GroupAgg|ExternalSort|SortSink|TopNSink|SpillSink|WindowSink)\b"
 )
+_EXPLAIN_RUNTIME_PIPELINE_LINE_RE = re.compile(
+    r"Pipeline:\s+(Stage\s+\d+.*?)\bdop=\d+([^\n\"]*)"
+)
+_EXPLAIN_STAGE_HDR_RE = re.compile(r"\bStage\s+\d+\s*\(([^)]+)\)")
+_EXPLAIN_EXPLICIT_MAT_RE = re.compile(r"\b(?:Materialize|StageMaterialize)\b")
+_EXPLAIN_FUSED_REDUCE_RE = re.compile(r"\bfused_reduce_stages=(\d+)\b")
+_EXPLAIN_SEL_COMPACT_RE = re.compile(r"\bselection_compactions=(\d+)\b")
+_EXPLAIN_BLOCKING_SINK_KINDS = frozenset({
+    "HashAggregate",
+    "GroupAgg",
+    "HashBuild",
+    "HashJoinBuild",
+    "BufferedSort",
+    "ExternalSort",
+    "SortSink",
+    "TopNSink",
+    "SpillSink",
+    "WindowSink",
+    "Materialize",
+    "StageMaterialize",
+})
 
 # ---------------------------------------------------------------------------
 # llvm-objdump regexes
@@ -449,19 +470,44 @@ def parse_explain_materialization_boundaries(
   """Parse EXPLAIN [ANALYZE] logs for materialization boundaries per pipeline."""
   pipelines = 0
   boundaries = 0
+  fused_reduce_stages = 0
   files_read = 0
   for p in sorted(set(explain_paths)):
     if not p.is_file():
       continue
     files_read += 1
     text = p.read_text(encoding="utf-8", errors="replace")
-    pipelines += len(_EXPLAIN_PIPELINE_RE.findall(text))
-    boundaries += len(_EXPLAIN_MAT_BOUND_RE.findall(text))
+    rt_matches = list(_EXPLAIN_RUNTIME_PIPELINE_LINE_RE.finditer(text))
+    if rt_matches:
+      for m in rt_matches:
+        stage_part, metrics_part = m.group(1), m.group(2)
+        stage_kinds = _EXPLAIN_STAGE_HDR_RE.findall(stage_part)
+        if not stage_kinds:
+          continue
+        pipelines += len(stage_kinds)
+        blocking_sinks = sum(
+            1 for k in stage_kinds if k.strip() in _EXPLAIN_BLOCKING_SINK_KINDS
+        )
+        explicit_mat = len(_EXPLAIN_EXPLICIT_MAT_RE.findall(stage_part))
+        fr_m = _EXPLAIN_FUSED_REDUCE_RE.search(metrics_part)
+        fused = int(fr_m.group(1)) if fr_m else 0
+        fused_reduce_stages += fused
+        sc_m = _EXPLAIN_SEL_COMPACT_RE.search(metrics_part)
+        sel_compact = int(sc_m.group(1)) if sc_m else 0
+        boundaries += (
+            max(0, blocking_sinks - fused)
+            + explicit_mat
+            + (1 if sel_compact > 0 else 0)
+        )
+    else:
+      pipelines += len(_EXPLAIN_PIPELINE_RE.findall(text))
+      boundaries += len(_EXPLAIN_MAT_BOUND_RE.findall(text))
   ratio = round(boundaries / pipelines, 4) if pipelines > 0 else None
   return {
       "files_read": files_read,
       "pipelines": pipelines,
       "materialization_boundaries": boundaries,
+      "fused_reduce_stages": fused_reduce_stages,
       "materialization_boundaries_per_pipeline": ratio,
   }
 

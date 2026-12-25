@@ -920,6 +920,46 @@ k5b.ok:
     self.assertIn("stage_opt_rate=7.00", summary)
     self.assertIn("mat_bounds=1.50", summary)
 
+  def test_explain_materialization_boundaries_reflects_fused_reduce_stages(self):
+    fused_q1_q2 = (
+        '["HighIR %2 op=reduce fused_reduce=stage(domains=2,scan=4,filter=1,project=1,agg=1)"]\n'
+        '["Pipeline: Stage 0 (StreamAggregate): FullScan: lineitem -> StreamAggregate | '
+        'Stage 1 (Output): StreamAggregateOutput -> Projection -> Output '
+        'dop=8 fused_reduce_stages=1 selection_compactions=0"]\n'
+        '["Runtime: HashAggregate: [k] {SUM(v)}"]\n'
+        '["Pipeline: Stage 0 (HashAggregate): FullScan: lineitem -> HashAggregate | '
+        'Stage 1 (BufferedSort): HashAggregateOutput -> BufferedSort | '
+        'Stage 2 (Output): BufferedSortOutput -> Projection -> Output '
+        'dop=8 fused_reduce_stages=1 selection_compactions=0"]\n'
+    )
+    unfused_q2 = (
+        '["Pipeline: Stage 0 (HashAggregate): FullScan: lineitem -> HashAggregate | '
+        'Stage 1 (BufferedSort): HashAggregateOutput -> BufferedSort | '
+        'Stage 2 (Output): BufferedSortOutput -> Projection -> Output '
+        'dop=8 fused_reduce_stages=0 selection_compactions=4"]\n'
+    )
+    with tempfile.TemporaryDirectory() as td:
+      root = Path(td)
+      p_fused = root / "fused.txt"
+      p_unfused = root / "unfused.txt"
+      p_fused.write_text(fused_q1_q2, encoding="utf-8")
+      p_unfused.write_text(unfused_q2, encoding="utf-8")
+      fused_info = jg.parse_explain_materialization_boundaries([p_fused])
+      unfused_info = jg.parse_explain_materialization_boundaries([p_unfused])
+
+    self.assertEqual(fused_info["pipelines"], 5)
+    self.assertEqual(fused_info["fused_reduce_stages"], 2)
+    self.assertEqual(fused_info["materialization_boundaries"], 1)
+    self.assertEqual(fused_info["materialization_boundaries_per_pipeline"], 0.2)
+    self.assertEqual(unfused_info["pipelines"], 3)
+    self.assertEqual(unfused_info["fused_reduce_stages"], 0)
+    self.assertEqual(unfused_info["materialization_boundaries"], 3)
+    self.assertEqual(unfused_info["materialization_boundaries_per_pipeline"], 1.0)
+    self.assertLess(
+        fused_info["materialization_boundaries_per_pipeline"],
+        unfused_info["materialization_boundaries_per_pipeline"],
+    )
+
 
 if __name__ == "__main__":
   unittest.main()
