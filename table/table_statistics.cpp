@@ -14412,6 +14412,9 @@ AutoExtendedSpecs BuildAutoExtendedSpecs(
               }
               const HistogramBucket& hb = hist[hi - 1];
               if (hb.upper_truncated || hb.upper.IsNull() ||
+                  hb.upper.type != vt ||
+                  (vt == ValueType::kInt64 &&
+                   hb.upper.IsUnsigned() != ccol.IsUnsigned()) ||
                   (hb.upper.type == ValueType::kVarChar &&
                    (hb.upper.IsJson() ||
                     hb.upper.value.varchar_value.size() > kMaxCondValBytes))) {

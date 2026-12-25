@@ -33,6 +33,12 @@ waiting on an outer one.
     page, index, or transaction lock; may be acquired below
     `TransactionManager::layout_commit_mu_` (2a) via `NotifyStatsCommitted` →
     `InvalidateSharedStatsCache`),
+    `Database::shared_ce_feedback_mu_` (in `database/database.hpp`, guarding
+    the bounded `shared_ce_{exact,template}_{lru,index}_` LRUs and
+    `shared_ce_table_metas_`; strict leaf lock never held across catalog reads,
+    `TableStatsEpoch`, `GetTableLayoutMeta`, file I/O, or any other mutex;
+    may be acquired below `TransactionManager::layout_commit_mu_` (2a) via
+    `NotifyStatsCommitted` → `InvalidateSharedCeFeedbackTables`),
     and `Database::stats_freshness_mu_` (with `stats_freshness_cv_`, in
     `database/database.hpp`, guarding `stats_freshness_` and
     `next_auto_analyze_token_`): leaf locks with respect to

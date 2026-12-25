@@ -143,8 +143,9 @@ void Database::RemoveCreatedDatabaseFiles(
   for (const std::string& name : names) {
     bool all_ok = true;
     for (std::string_view suffix :
-         {".db", ".db.tmp", ".tmp", ".db.ckpt", ".db.ckpt.tmp", ".db.blocks",
-          ".db.lsm", ".blocks", ".lsm", ".log", ".log.meta", ".log.meta.tmp",
+         {".db", ".db.tmp", ".tmp", ".db.ckpt", ".db.ckpt.tmp", ".db.cefb",
+          ".db.cefb.tmp", ".cefb", ".cefb.tmp", ".db.blocks", ".db.lsm",
+          ".blocks", ".lsm", ".log", ".log.meta", ".log.meta.tmp",
           ".last_checkpoint", ".last_checkpoint.tmp"}) {
       all_ok &= RemoveFileLogged(name + std::string(suffix),
                                  "RemoveCreatedDatabaseFiles");

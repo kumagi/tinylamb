@@ -30,6 +30,10 @@ from pathlib import Path
 PATTERNS = (
     "*.db",
     "*.db.tmp",
+    "*.db.cefb",
+    "*.db.cefb.tmp",
+    "*.cefb",
+    "*.cefb.tmp",
     "*.db.blocks*",
     "*.db.lsm*",
     "*.db.tlcs*",

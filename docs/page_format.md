@@ -520,3 +520,19 @@ Catalog entries for `<table>` use disjoint 1-byte-tagged subkeys under
   uncommitted same-txn DML, committed cross-txn DML, and WAL-replay/crash
   recovery all invalidate stale MVs without resetting on `ANALYZE`. Guarded by
   `IsReservedFunctionsCatalogKey`.
+- **Shared CE feedback sidecar (`<db>.cefb`, `TLCEFB01`, v1)**:
+  Atomic temp-and-rename sidecar written on `Database::WriteCheckpoint` and
+  clean `~Database()` (skipped on `EmulateCrash()`) when dirty, and loaded on
+  `Database::Create`. Max size `16 MiB`; deleted automatically when empty or in
+  `Database::TryDeleteAll` / `database_files::RemoveCreatedDatabaseFiles`.
+  Layout (`Encoder`/`Decoder`): 8-byte ASCII magic `"TLCEFB01"`, `version`
+  (`u32 = 1`), `meta_count` (`u32`, `<= 4096`) × `(table: string <= 512 B,
+  first_pid: u64, layout_epoch: u64)`, `exact_count` (`u32`, `<= 4096`) ×
+  `(plan_signature: u64, layout_generation: u64, observed_rows: f64 >= 0,
+  estimated_rows: f64 >= 0, sample_count: u64 >= 1, tables: string[<= 64])`,
+  `template_count` (`u32`, `<= 4096`) × `(plan_signature: u64,
+  layout_generation: u64, log_ratio_ema: f64, sample_count: u64 >= 1, tables:
+  string[<= 64])`, followed by a trailing `u32` CRC32C over the preceding
+  bytes. Fails closed with `Status::kCorrupt` on magic/version/CRC/size/bounds/
+  non-finite/trailing-byte mismatches (ADR-0011); entries whose table `first_pid`
+  or `layout_epoch` no longer matches the live catalog are dropped cleanly.

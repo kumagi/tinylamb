@@ -8657,16 +8657,27 @@ void Database::MergeSharedCeFeedback(const SharedCeFeedbackSnapshot& snap) {
         ex != shared_ce_exact_index_.end() &&
         ex->second->plan_signature == entry.plan_signature &&
         ex->second->layout_generation == entry.layout_generation) {
-      ex->second->observed_rows =
+      const double next_obs =
           0.5 * ex->second->observed_rows + 0.5 * entry.observed_rows;
-      ex->second->estimated_rows = entry.estimated_rows;
-      ex->second->sample_count =
+      const uint64_t next_cnt =
           std::max(ex->second->sample_count, entry.sample_count);
-      ex->second->tables = std::move(entry.tables);
+      if (next_obs != ex->second->observed_rows ||
+          entry.estimated_rows != ex->second->estimated_rows ||
+          next_cnt != ex->second->sample_count ||
+          entry.tables != ex->second->tables) {
+        ex->second->observed_rows = next_obs;
+        ex->second->estimated_rows = entry.estimated_rows;
+        ex->second->sample_count = next_cnt;
+        ex->second->tables = std::move(entry.tables);
+        changed = true;
+      }
       shared_ce_exact_lru_.splice(shared_ce_exact_lru_.begin(),
                                   shared_ce_exact_lru_, ex->second);
     } else {
-      if (shared_ce_exact_lru_.size() >= kMaxSharedCeFeedbackEntries) {
+      if (ex != shared_ce_exact_index_.end()) {
+        shared_ce_exact_lru_.erase(ex->second);
+        shared_ce_exact_index_.erase(ex);
+      } else if (shared_ce_exact_lru_.size() >= kMaxSharedCeFeedbackEntries) {
         const auto& back = shared_ce_exact_lru_.back();
         shared_ce_exact_index_.erase(
             CeFeedbackMapKey(back.plan_signature, back.layout_generation));
@@ -8674,6 +8685,7 @@ void Database::MergeSharedCeFeedback(const SharedCeFeedbackSnapshot& snap) {
       }
       shared_ce_exact_lru_.push_front(std::move(entry));
       shared_ce_exact_index_[mk] = shared_ce_exact_lru_.begin();
+      changed = true;
     }
     for (const std::string& t : shared_ce_exact_lru_.front().tables) {
       if (shared_ce_table_metas_.size() < kMaxCeFeedbackTableMetas ||
@@ -8681,7 +8693,6 @@ void Database::MergeSharedCeFeedback(const SharedCeFeedbackSnapshot& snap) {
         shared_ce_table_metas_.insert_or_assign(t, valid_metas.at(t));
       }
     }
-    changed = true;
   }
   for (auto it = snap.template_entries.rbegin();
        it != snap.template_entries.rend(); ++it) {
@@ -8699,15 +8710,26 @@ void Database::MergeSharedCeFeedback(const SharedCeFeedbackSnapshot& snap) {
         ex != shared_ce_template_index_.end() &&
         ex->second->plan_signature == entry.plan_signature &&
         ex->second->layout_generation == entry.layout_generation) {
-      ex->second->log_ratio_ema =
+      const double next_ema =
           0.5 * ex->second->log_ratio_ema + 0.5 * entry.log_ratio_ema;
-      ex->second->sample_count =
+      const uint64_t next_cnt =
           std::max(ex->second->sample_count, entry.sample_count);
-      ex->second->tables = std::move(entry.tables);
+      if (next_ema != ex->second->log_ratio_ema ||
+          next_cnt != ex->second->sample_count ||
+          entry.tables != ex->second->tables) {
+        ex->second->log_ratio_ema = next_ema;
+        ex->second->sample_count = next_cnt;
+        ex->second->tables = std::move(entry.tables);
+        changed = true;
+      }
       shared_ce_template_lru_.splice(shared_ce_template_lru_.begin(),
                                      shared_ce_template_lru_, ex->second);
     } else {
-      if (shared_ce_template_lru_.size() >= kMaxSharedCeFeedbackEntries) {
+      if (ex != shared_ce_template_index_.end()) {
+        shared_ce_template_lru_.erase(ex->second);
+        shared_ce_template_index_.erase(ex);
+      } else if (shared_ce_template_lru_.size() >=
+                 kMaxSharedCeFeedbackEntries) {
         const auto& back = shared_ce_template_lru_.back();
         shared_ce_template_index_.erase(
             CeFeedbackMapKey(back.plan_signature, back.layout_generation));
@@ -8715,6 +8737,7 @@ void Database::MergeSharedCeFeedback(const SharedCeFeedbackSnapshot& snap) {
       }
       shared_ce_template_lru_.push_front(std::move(entry));
       shared_ce_template_index_[mk] = shared_ce_template_lru_.begin();
+      changed = true;
     }
     for (const std::string& t : shared_ce_template_lru_.front().tables) {
       if (shared_ce_table_metas_.size() < kMaxCeFeedbackTableMetas ||
@@ -8722,7 +8745,6 @@ void Database::MergeSharedCeFeedback(const SharedCeFeedbackSnapshot& snap) {
         shared_ce_table_metas_.insert_or_assign(t, valid_metas.at(t));
       }
     }
-    changed = true;
   }
   if (changed) {
     shared_ce_feedback_dirty_ = true;
