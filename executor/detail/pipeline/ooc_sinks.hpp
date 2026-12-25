@@ -215,6 +215,8 @@ class OocDistinctSink final : public PipelineSink {
   StatusOr<std::shared_ptr<PipelineSource>> Finalize(
       PipelineContext* ctx) override;
   [[nodiscard]] std::string Describe() const override { return label_; }
+  [[nodiscard]] std::optional<PartitionChainParticipant>
+  DescribePartitionChainParticipant() const override;
   void DumpExplain(std::ostream& out, int indent) const override;
   struct DistinctFlatIndex {
     static constexpr uint32_t kEmpty = std::numeric_limits<uint32_t>::max();
@@ -423,6 +425,8 @@ class OocGroupAggSink final : public PipelineSink {
                                const PipelineSource& source,
                                uint64_t* observed_rows_out = nullptr) override;
   [[nodiscard]] std::string Describe() const override { return label_; }
+  [[nodiscard]] std::optional<PartitionChainParticipant>
+  DescribePartitionChainParticipant() const override;
   void SetExplainHeader(std::string header) {
     explain_header_ = std::move(header);
   }

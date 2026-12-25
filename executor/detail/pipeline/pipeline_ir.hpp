@@ -126,6 +126,8 @@ struct PipelineExecutionMetrics {
   size_t multi_consumer_fanout_branches{0};
   uint64_t morsel_refill_flushes{0};
   uint64_t morsel_refill_tiles_coalesced{0};
+  size_t partition_chains_wired{0};
+  uint64_t partition_chain_partitions{0};
   uint64_t lamb_select_jit_batches{}, lamb_for_jit_batches{},
       lamb_dict_jit_batches{}, lamb_rle_jit_batches{},
       lamb_encoded_jit_batches{}, lamb_project_jit_batches{},
@@ -376,6 +378,7 @@ class PipelineContext {
   size_t fused_reduce_stages{0};
   size_t multi_consumer_fanout_groups{0};
   size_t multi_consumer_fanout_branches{0};
+  size_t partition_chains_wired{0};
   std::atomic<uint64_t> lamb_select_jit_batches{}, lamb_for_jit_batches{},
       lamb_dict_jit_batches{}, lamb_rle_jit_batches{},
       lamb_encoded_jit_batches{}, lamb_project_jit_batches{},
@@ -388,6 +391,7 @@ class PipelineContext {
   std::atomic<uint64_t> subquery_cache_hits{0};
   std::atomic<uint64_t> morsel_refill_flushes{0};
   std::atomic<uint64_t> morsel_refill_tiles_coalesced{0};
+  std::atomic<uint64_t> partition_chain_partitions{0};
   [[nodiscard]] JitCompileSink JitSink() noexcept {
     return {&jit_compile_ns, &jit_compiles};
   }
@@ -768,6 +772,8 @@ class PipelineSink {
   }
   virtual void ApplyPartitionCountHint(size_t /*parts*/) noexcept {}
   virtual void SetBypassOptionalFilter(bool /*bypass*/) noexcept {}
+  [[nodiscard]] virtual std::optional<struct PartitionChainParticipant>
+  DescribePartitionChainParticipant() const;
   [[nodiscard]] virtual std::string Describe() const = 0;
   virtual void DumpExplain(std::ostream& out, int indent) const {
     out << std::string(static_cast<size_t>(std::max(0, indent)), ' ')
@@ -1260,6 +1266,16 @@ struct PipelinePartitionChain {
   std::shared_ptr<Telemetry> telemetry;
 };
 
+// Describes a blocking sink eligible for L12 partition-wise chaining
+// (e.g. HashJoin -> GroupAgg/Distinct or GroupAgg -> Distinct).
+struct PartitionChainParticipant {
+  Schema input_schema;
+  std::vector<PartitionKeyColumn> in_keys;
+  std::vector<PartitionKeyColumn> out_keys;
+  size_t estimated_working_set_bytes{0};
+  PipelinePartitionChain::SinkFactory factory;
+};
+
 struct PipelineGraph {
   [[nodiscard]] Status Verify() const;
   [[nodiscard]] size_t WaveEnd(size_t begin) const;
@@ -1413,6 +1429,9 @@ class PipelineRunner final {
   void WireMultiConsumerFanout(
       std::span<const uint8_t> chain_active,
       const std::unordered_set<const PipelineSource*>& rf_targets);
+  [[nodiscard]] Status AutoWirePartitionChains(
+      std::span<const uint8_t> chain_active,
+      std::shared_ptr<PipelineSource>* root_chain_source);
   [[nodiscard]] Status ExecuteBlockingStages(
       std::span<PipelineStageState> group);
   [[nodiscard]] Status EvaluateL1aWaveBoundary(

@@ -32,6 +32,7 @@
 #include "executor/detail/pipeline/ooc_sinks.hpp"
 #include "executor/detail/pipeline/pipeline_ops.hpp"
 #include "executor/detail/scan_filter.hpp"
+#include "expression/collation.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/exact_sum.hpp"
@@ -8948,6 +8949,87 @@ OocGroupAggSink::OocGroupAggSink(Schema input_schema,
       aggregates_.push_back(nullptr);
     }
   }
+}
+
+std::optional<PartitionChainParticipant>
+OocGroupAggSink::DescribePartitionChainParticipant() const {
+  if (group_keys_.empty() || output_limit_.has_value() ||
+      topk_hint_.has_value() || input_schema_.ColumnCount() == 0 ||
+      group_keys_.size() + aggregates_.size() != output_schema_.ColumnCount()) {
+    return std::nullopt;
+  }
+  PartitionChainParticipant part;
+  part.input_schema = input_schema_;
+  part.in_keys.reserve(group_keys_.size());
+  part.out_keys.reserve(group_keys_.size());
+  for (size_t k = 0; k < group_keys_.size(); ++k) {
+    const Expression& expr = group_keys_[k];
+    if (!expr || expr->Type() != TypeTag::kColumnValue ||
+        ContainsParameterSlot(expr)) {
+      return std::nullopt;
+    }
+    const std::optional<slot_t> slot = ResolveColumnSlot(expr, input_schema_);
+    if (!slot.has_value() || *slot >= input_schema_.ColumnCount()) {
+      return std::nullopt;
+    }
+    const Column& in_col = input_schema_.GetColumn(*slot);
+    const Column& out_col = output_schema_.GetColumn(k);
+    if (in_col.Type() != out_col.Type() ||
+        in_col.IsUnsigned() != out_col.IsUnsigned()) {
+      return std::nullopt;
+    }
+    const Collation in_coll = static_cast<Collation>(in_col.GetCollation());
+    const Collation out_coll = static_cast<Collation>(out_col.GetCollation());
+    const Collation eff_coll =
+        (CollationOfExpression(expr) == Collation::kCaseInsensitive ||
+         in_coll == Collation::kCaseInsensitive ||
+         out_coll == Collation::kCaseInsensitive)
+            ? Collation::kCaseInsensitive
+            : in_coll;
+    part.in_keys.push_back(PartitionKeyColumn{
+        .slot = *slot,
+        .type = in_col.Type(),
+        .is_unsigned = in_col.IsUnsigned(),
+        .collation = eff_coll,
+    });
+    part.out_keys.push_back(PartitionKeyColumn{
+        .slot = static_cast<slot_t>(k),
+        .type = out_col.Type(),
+        .is_unsigned = out_col.IsUnsigned(),
+        .collation = eff_coll,
+    });
+  }
+  part.estimated_working_set_bytes = PreferredGrantBytes(1);
+  Schema in_schema = input_schema_;
+  std::vector<Expression> gkeys = group_keys_;
+  std::vector<Expression> agg_owners = aggregate_owners_;
+  std::vector<const AggregateExpression*> agg_ptrs = aggregates_;
+  Schema out_schema = output_schema_;
+  std::string label = label_;
+  Expression having = having_predicate_;
+  std::string explain_hdr = explain_header_;
+  part.factory =
+      [in_schema = std::move(in_schema), gkeys = std::move(gkeys),
+       agg_owners = std::move(agg_owners), agg_ptrs = std::move(agg_ptrs),
+       out_schema = std::move(out_schema), label = std::move(label),
+       having = std::move(having), explain_hdr = std::move(explain_hdr)](
+          PipelineContext* /*ctx*/, size_t /*partition_id*/,
+          bool /*skew_fallback*/) -> StatusOr<std::shared_ptr<PipelineSink>> {
+    std::shared_ptr<OocGroupAggSink> sink =
+        !agg_owners.empty()
+            ? std::make_shared<OocGroupAggSink>(in_schema, gkeys, agg_owners,
+                                                out_schema, label)
+            : std::make_shared<OocGroupAggSink>(in_schema, gkeys, agg_ptrs,
+                                                out_schema, label);
+    if (having) {
+      sink->SetHavingPredicate(having);
+    }
+    if (!explain_hdr.empty()) {
+      sink->SetExplainHeader(explain_hdr);
+    }
+    return std::shared_ptr<PipelineSink>(std::move(sink));
+  };
+  return part;
 }
 
 void OocGroupAggSink::ReleaseCompactMissBuf() noexcept {

@@ -2239,6 +2239,47 @@ OocDistinctSink::OocDistinctSink(Schema input_schema, SlotVec key_cols,
       distinct_on_exprs_(std::move(distinct_on_exprs)),
       preserve_input_order_(preserve_input_order) {}
 
+std::optional<PartitionChainParticipant>
+OocDistinctSink::DescribePartitionChainParticipant() const {
+  if (preserve_input_order_ || !distinct_on_exprs_.empty() ||
+      input_schema_.ColumnCount() == 0) {
+    return std::nullopt;
+  }
+  PartitionChainParticipant part;
+  part.input_schema = input_schema_;
+  const size_t ncols = input_schema_.ColumnCount();
+  const size_t nkeys = key_cols_.empty() ? ncols : key_cols_.size();
+  part.in_keys.reserve(nkeys);
+  part.out_keys.reserve(nkeys);
+  for (size_t i = 0; i < nkeys; ++i) {
+    const slot_t slot =
+        key_cols_.empty() ? static_cast<slot_t>(i) : key_cols_[i];
+    if (slot >= ncols) return std::nullopt;
+    const Column& col = input_schema_.GetColumn(slot);
+    const PartitionKeyColumn pk{
+        .slot = slot,
+        .type = col.Type(),
+        .is_unsigned = col.IsUnsigned(),
+        .collation = static_cast<Collation>(col.GetCollation()),
+    };
+    part.in_keys.push_back(pk);
+    part.out_keys.push_back(pk);
+  }
+  part.estimated_working_set_bytes = size_t{256} << 10;
+  Schema in_schema = input_schema_;
+  SlotVec keys = key_cols_;
+  std::string label = label_;
+  part.factory =
+      [in_schema = std::move(in_schema), keys = std::move(keys),
+       label = std::move(label)](
+          PipelineContext* /*ctx*/, size_t /*partition_id*/,
+          bool /*skew_fallback*/) -> StatusOr<std::shared_ptr<PipelineSink>> {
+    return std::shared_ptr<PipelineSink>(
+        std::make_shared<OocDistinctSink>(in_schema, keys, label));
+  };
+  return part;
+}
+
 OocDistinctSink::~OocDistinctSink() {
   for (WorkerState& w : workers_) {
     w.partitioner.reset();

@@ -20639,5 +20639,107 @@ TEST(HighProgramTest, FusedScanFilterReduceAndGroupAggZeroCompaction) {
   }
   ASSERT_SUCCESS(ro.Abort());
 }
+
+TEST(HighProgramTest, L12PartitionChainBindsJoinToReduceAndDistinct) {
+  const Schema ls(
+      "l", {Column("lk", ValueType::kInt64), Column("lv", ValueType::kInt64)});
+  const Schema rs(
+      "r", {Column("rk", ValueType::kInt64), Column("rv", ValueType::kInt64)});
+  auto make_vals = [](const Schema& sc) {
+    LambOp op;
+    op.op = HighOp::kValues;
+    op.schema = sc;
+    op.attrs = std::make_shared<const std::vector<Row>>(std::vector<Row>{
+        Row({Value(int64_t{1}), Value(int64_t{10})}),
+        Row({Value(int64_t{2}), Value(int64_t{20})}),
+    });
+    return op;
+  };
+  auto build_prog = [&](JoinKind kind, bool null_safe, const std::string& tbl,
+                        const std::string& key_col) {
+    auto hj = std::make_shared<HighJoin>();
+    hj->kind = kind;
+    hj->left_keys = {ColumnName("l", "lk")};
+    hj->right_keys = {ColumnName("r", "rk")};
+    hj->null_safe = {null_safe};
+    LambOp join;
+    join.op = HighOp::kJoin;
+    join.schema = ls + rs;
+    join.inputs = {{0, {}, {}}, {1, {}, {}}};
+    join.attrs = std::shared_ptr<const HighJoin>(std::move(hj));
+
+    auto rspec = std::make_shared<LambReduceSpec>();
+    rspec->groups.emplace_back("k", ColumnValueExp(ColumnName(tbl, key_col)));
+    rspec->outputs.emplace_back(
+        "s", AggregateExpressionExp(AggregationType::kSum,
+                                    ColumnValueExp(ColumnName("l", "lv"))));
+    LambOp red;
+    red.op = HighOp::kReduce;
+    red.schema = Schema(
+        "a", {Column("k", ValueType::kInt64), Column("s", ValueType::kInt64)});
+    red.inputs = {{2, {}, {}}};
+    red.attrs = std::shared_ptr<const LambReduceSpec>(std::move(rspec));
+
+    return HighProgram(
+        {make_vals(ls), make_vals(rs), std::move(join), std::move(red)});
+  };
+
+  const HighProgram inner_left = build_prog(JoinKind::kInner, false, "l", "lk");
+  const HighProgram inner_right =
+      build_prog(JoinKind::kInner, false, "r", "rk");
+  const HighProgram left_outer_left =
+      build_prog(JoinKind::kLeftOuter, false, "l", "lk");
+  const HighProgram left_outer_right =
+      build_prog(JoinKind::kLeftOuter, false, "r", "rk");
+  const HighProgram null_safe_inner =
+      build_prog(JoinKind::kInner, true, "l", "lk");
+
+  ASSERT_SUCCESS(inner_left.GetStatus());
+  ASSERT_SUCCESS(inner_right.GetStatus());
+  ASSERT_SUCCESS(left_outer_left.GetStatus());
+  ASSERT_SUCCESS(left_outer_right.GetStatus());
+  ASSERT_SUCCESS(null_safe_inner.GetStatus());
+
+  auto expect_chained = [](const HighProgram& hp, bool want) {
+    const auto code = hp.Instructions();
+    size_t join_idx = SIZE_MAX;
+    size_t red_idx = SIZE_MAX;
+    for (size_t i = 0; i < code.size(); ++i) {
+      if (code[i].op == HighOp::kJoin) join_idx = i;
+      if (code[i].op == HighOp::kReduce) red_idx = i;
+    }
+    ASSERT_NE(join_idx, SIZE_MAX);
+    ASSERT_NE(red_idx, SIZE_MAX);
+    EXPECT_EQ(code[join_idx].partition_chain.has_value(), want) << hp.Explain();
+    EXPECT_EQ(code[red_idx].partition_chain.has_value(), want) << hp.Explain();
+    if (want) {
+      EXPECT_EQ(code[join_idx].partition_chain->stage_index, 0U);
+      EXPECT_EQ(code[red_idx].partition_chain->stage_index, 1U);
+      EXPECT_EQ(code[join_idx].partition_chain->chain_length, 2U);
+      EXPECT_EQ(code[red_idx].partition_chain->chain_length, 2U);
+      EXPECT_NE(hp.Explain().find("l12_chain=0[0/2](keys=1)"),
+                std::string::npos)
+          << hp.Explain();
+      EXPECT_NE(hp.Explain().find("l12_chain=0[1/2](keys=1)"),
+                std::string::npos)
+          << hp.Explain();
+    }
+  };
+
+  expect_chained(inner_left, true);
+  expect_chained(inner_right, true);
+  expect_chained(left_outer_left, true);
+  expect_chained(left_outer_right, false);
+  expect_chained(null_safe_inner, false);
+
+  HighProgram::Tail bad(inner_left.Instructions().begin(),
+                        inner_left.Instructions().end());
+  for (LambOp& op : bad) {
+    if (op.op == HighOp::kJoin && op.partition_chain.has_value()) {
+      op.partition_chain->stage_index = 1U;
+    }
+  }
+  EXPECT_FALSE(VerifyLamb(bad, inner_left.Output()).ok());
+}
 }  // namespace
 }  // namespace tinylamb

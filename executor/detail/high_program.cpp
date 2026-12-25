@@ -2893,6 +2893,29 @@ struct PartitionKeyInfo {
   LambHashSpec spec;
   std::vector<size_t> in_slots;
   std::vector<size_t> out_slots;
+  // For kInner joins, right-side join key output slots are value-equivalent
+  // to left-side join key output slots (neither can be NULL when !null_safe).
+  std::vector<size_t> alt_out_slots;
+
+  [[nodiscard]] bool MatchesOutSlots(
+      std::span<const size_t> mapped) const noexcept {
+    if (out_slots.size() != mapped.size()) return false;
+    bool exact = true;
+    for (size_t k = 0; k < mapped.size(); ++k) {
+      if (out_slots[k] != mapped[k]) {
+        exact = false;
+        break;
+      }
+    }
+    if (exact) return true;
+    if (alt_out_slots.size() != mapped.size()) return false;
+    for (size_t k = 0; k < mapped.size(); ++k) {
+      if (mapped[k] != out_slots[k] && mapped[k] != alt_out_slots[k]) {
+        return false;
+      }
+    }
+    return true;
+  }
 };
 
 [[nodiscard]] bool RequiresOrderPreservation(const LambOp& n) noexcept {
@@ -3012,9 +3035,51 @@ struct PartitionKeyInfo {
     }
     return info;
   }
-  // Fail closed on kJoin until PipelinePartitionChain models build-side
-  // inputs (inputs[1]), left/right key collations, and outer/mark/single
-  // left-key output slot identity.
+  if (n.op == HighOp::kJoin) {
+    const auto& j = n.Join();
+    if (!j || j->lookup || j->nested_loop || j->semi_reduction ||
+        !j->projection.empty() || n.inputs.size() != 2U ||
+        n.inputs[0].keys.empty() ||
+        n.inputs[0].keys.size() != n.inputs[1].keys.size() ||
+        std::ranges::any_of(j->null_safe, [](bool s) { return s; })) {
+      return std::nullopt;
+    }
+    if (j->kind != JoinKind::kInner && j->kind != JoinKind::kLeftOuter &&
+        j->kind != JoinKind::kSemi && j->kind != JoinKind::kAnti) {
+      return std::nullopt;
+    }
+    const Schema& right_schema = code[n.inputs[1].producer].schema;
+    const size_t left_cols = in_schema.ColumnCount();
+    const bool track_alt =
+        j->kind == JoinKind::kInner &&
+        left_cols + right_schema.ColumnCount() == n.schema.ColumnCount();
+    for (size_t k = 0; k < n.inputs[0].keys.size(); ++k) {
+      const size_t lk = n.inputs[0].keys[k];
+      const size_t rk = n.inputs[1].keys[k];
+      if (lk >= left_cols || rk >= right_schema.ColumnCount()) {
+        return std::nullopt;
+      }
+      const Column& lc = in_schema.GetColumn(lk);
+      const Column& rc = right_schema.GetColumn(rk);
+      if (lc.Type() != rc.Type() || lc.IsUnsigned() != rc.IsUnsigned() ||
+          lc.GetCollation() != rc.GetCollation()) {
+        return std::nullopt;
+      }
+      if (!push_key(info, lk, lk, false)) return std::nullopt;
+      if (track_alt) {
+        const size_t alt_slot = left_cols + rk;
+        if (alt_slot >= n.schema.ColumnCount()) return std::nullopt;
+        const Column& alt_col = n.schema.GetColumn(alt_slot);
+        if (alt_col.Type() != lc.Type() ||
+            alt_col.IsUnsigned() != lc.IsUnsigned() ||
+            alt_col.GetCollation() != lc.GetCollation()) {
+          return std::nullopt;
+        }
+        info.alt_out_slots.push_back(alt_slot);
+      }
+    }
+    return info;
+  }
   return std::nullopt;
 }
 
@@ -3290,6 +3355,8 @@ Status VerifyLamb(std::span<const LambOp> code, const HighInput& output) {
         return invalid("duplicate L12 partition chain stage_index");
       entry.second.push_back(pc.stage_index);
       if (pc.stage_index > 0) {
+        if (n.op == HighOp::kJoin)
+          return invalid("kJoin cannot follow another L12 chain stage");
         auto count_uses = [&](size_t target) {
           size_t uses = output.producer == target ? 1U : 0U;
           for (const auto& consumer : code) {
@@ -3309,7 +3376,7 @@ Status VerifyLamb(std::span<const LambOp> code, const HighInput& output) {
             prev.partition_chain->chain_length != pc.chain_length ||
             prev.partition_chain->stage_index + 1U != pc.stage_index ||
             !prev_info || !prev_info->spec.CompatibleWith(info->spec) ||
-            prev_info->out_slots != link->mapped_in_slots)
+            !prev_info->MatchesOutSlots(link->mapped_in_slots))
           return invalid("invalid L12 partition chain link");
       }
     }
@@ -5205,14 +5272,16 @@ void HighProgram::BindPartitionChains() {
   for (size_t i = 0; i < nodes_.size(); ++i) {
     nodes_[i].partition_chain.reset();
     key_info[i] = ExtractPartitionKeys(nodes_, i);
-    if (!key_info[i] || nodes_[i].inputs.empty()) continue;
+    if (!key_info[i] || nodes_[i].inputs.empty() ||
+        nodes_[i].op == HighOp::kJoin)
+      continue;
     const auto link =
         FindPartitionChainPrev(nodes_, i, user_count, key_info[i]->in_slots);
     if (!link) continue;
     const size_t prev = link->producer;
     if (prev >= i || !key_info[prev]) continue;
     if (!key_info[prev]->spec.CompatibleWith(key_info[i]->spec) ||
-        key_info[prev]->out_slots != link->mapped_in_slots)
+        !key_info[prev]->MatchesOutSlots(link->mapped_in_slots))
       continue;
     if (!nodes_[prev].partition_chain) {
       const auto cid = static_cast<uint32_t>(chains.size());

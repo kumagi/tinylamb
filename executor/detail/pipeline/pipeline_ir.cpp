@@ -24,6 +24,7 @@
 #include "executor/detail/ooc/chunk_codec.hpp"
 #include "executor/detail/ooc/recursive_partitioner.hpp"
 #include "executor/detail/ooc/spillable_store.hpp"
+#include "executor/detail/ooc/swc_buffer.hpp"
 #include "executor/detail/ooc/tile_builder.hpp"
 #include "executor/detail/pipeline/ooc_common.hpp"
 #include "executor/detail/pipeline/ooc_sinks.hpp"
@@ -34,6 +35,8 @@
 #include "executor/detail/relation.hpp"
 #include "executor/detail/subquery_runtime.hpp"
 #include "expression/binary_expression.hpp"
+#include "expression/collation.hpp"
+#include "expression/column_value.hpp"
 #include "expression/evaluation_context.hpp"
 #include "expression/in_expression.hpp"
 #include "expression/parameter_slot.hpp"
@@ -362,6 +365,9 @@ PipelineExecutionMetrics PipelineContext::Snapshot() const noexcept {
       morsel_refill_flushes.load(std::memory_order_relaxed);
   m.morsel_refill_tiles_coalesced =
       morsel_refill_tiles_coalesced.load(std::memory_order_relaxed);
+  m.partition_chains_wired = partition_chains_wired;
+  m.partition_chain_partitions =
+      partition_chain_partitions.load(std::memory_order_relaxed);
   m.lamb_dict_jit_batches =
       lamb_dict_jit_batches.load(std::memory_order_relaxed);
   m.lamb_rle_jit_batches = lamb_rle_jit_batches.load(std::memory_order_relaxed);
@@ -3683,6 +3689,7 @@ class PartitionWiseChainSource final : public PipelineSource {
         UpdateMax(chain_->telemetry->peak_live_partitions, live_partitions_);
         UpdateMax(chain_->telemetry->peak_partition_bytes, leaf_bytes);
       }
+      ctx->partition_chain_partitions.fetch_add(1, std::memory_order_relaxed);
 
       const size_t num_stages = chain_->stage_sinks.size();
       std::shared_ptr<PipelineSource> stage_src;
@@ -3788,7 +3795,765 @@ class PartitionWiseChainSource final : public PipelineSource {
   std::shared_ptr<PipelineSource> active_source_;
 };
 
+// Reads a single columnar spill segment (L23) tile-by-tile, honoring arbitrary
+// `max_rows` and releasing its read buffer immediately on EOF/destruction.
+class TileSegmentReaderSource final : public PipelineSource {
+ public:
+  TileSegmentReaderSource(SpillStore* store, SpillSegmentId seg_id,
+                          uint64_t row_count, uint64_t est_bytes, size_t io_buf)
+      : store_(store),
+        seg_id_(seg_id),
+        row_count_(row_count),
+        est_bytes_(est_bytes),
+        io_buf_(io_buf) {}
+
+  ~TileSegmentReaderSource() override {
+    reader_.reset();
+    leftover_.Reset();
+    std::string().swap(scratch_);
+  }
+
+  Status Open(PipelineContext* /*ctx*/) override {
+    if (opened_) return Status::kSuccess;
+    if (!store_ || seg_id_ == kInvalidSpillSegmentId) {
+      opened_ = true;
+      eof_ = true;
+      return Status::kSuccess;
+    }
+    auto rdr = std::make_unique<SpillSegmentReader>(store_, seg_id_, io_buf_);
+    RETURN_IF_FAIL(rdr->Open());
+    reader_ = std::move(rdr);
+    opened_ = true;
+    return Status::kSuccess;
+  }
+
+  StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena, TileView* out,
+                          size_t max_rows) override {
+    out->Reset();
+    if (max_rows == 0) return false;
+    if (!leftover_.Empty()) {
+      const uint32_t take = static_cast<uint32_t>(
+          std::min<size_t>(max_rows, leftover_.Size() - leftover_pos_));
+      *out = leftover_;
+      RETURN_IF_FAIL(out->SliceInPlace(leftover_pos_, take, arena));
+      leftover_pos_ += take;
+      if (leftover_pos_ >= leftover_.Size()) {
+        leftover_.Reset();
+        leftover_pos_ = 0;
+      }
+      return true;
+    }
+    if (eof_ || !reader_) return false;
+    for (;;) {
+      if (ctx != nullptr) RETURN_IF_FAIL(ctx->CheckCancelled());
+      if (max_rows >= kDefaultVectorSize) {
+        ASSIGN_OR_RETURN(bool, ok,
+                         ReadTile(reader_.get(), arena, out, &scratch_));
+        if (!ok) {
+          eof_ = true;
+          reader_.reset();
+          std::string().swap(scratch_);
+          out->Reset();
+          return false;
+        }
+        if (out->Empty()) continue;
+        if (out->Size() <= max_rows) return true;
+        TileView cloned;
+        RETURN_IF_FAIL(
+            CloneTileToPinned(*out, &cloned, ctx ? &ctx->grant : nullptr));
+        const uint32_t take = static_cast<uint32_t>(max_rows);
+        *out = cloned;
+        RETURN_IF_FAIL(out->SliceInPlace(0, take, arena));
+        leftover_ = std::move(cloned);
+        leftover_pos_ = take;
+        return true;
+      }
+      TileArena tmp = MakePipelineWireArena();
+      TileView decoded;
+      ASSIGN_OR_RETURN(bool, ok,
+                       ReadTile(reader_.get(), tmp, &decoded, &scratch_));
+      if (!ok) {
+        eof_ = true;
+        reader_.reset();
+        std::string().swap(scratch_);
+        out->Reset();
+        return false;
+      }
+      if (decoded.Empty()) continue;
+      ASSIGN_OR_RETURN(BufferPin, pin, tmp.FreezeToPin());
+      if (pin) decoded.AddPin(std::move(pin));
+      if (decoded.Size() <= max_rows) {
+        *out = std::move(decoded);
+        return true;
+      }
+      const uint32_t take = static_cast<uint32_t>(max_rows);
+      *out = decoded;
+      RETURN_IF_FAIL(out->SliceInPlace(0, take, arena));
+      leftover_ = std::move(decoded);
+      leftover_pos_ = take;
+      return true;
+    }
+  }
+
+  [[nodiscard]] std::optional<uint64_t> EstimatedRowCount()
+      const noexcept override {
+    return row_count_;
+  }
+  [[nodiscard]] std::optional<uint64_t> ObservedStateBytes()
+      const noexcept override {
+    return est_bytes_;
+  }
+  [[nodiscard]] std::string Describe() const override {
+    return "TileSegmentReader";
+  }
+
+ private:
+  SpillStore* store_{nullptr};
+  SpillSegmentId seg_id_{kInvalidSpillSegmentId};
+  uint64_t row_count_{0};
+  uint64_t est_bytes_{0};
+  size_t io_buf_{4096};
+  std::unique_ptr<SpillSegmentReader> reader_;
+  std::string scratch_;
+  TileView leftover_;
+  uint32_t leftover_pos_{0};
+  bool opened_{false};
+  bool eof_{false};
+};
+
+// A4 (L12): Co-partitioned HashJoin -> GroupAgg/Distinct chain source.
+// Partitions build and probe streams once via L8b 64B SWC radix scatter into
+// L23 columnar spill segments, then executes each partition p (HashBuild +
+// HashProbe + post-join ops + downstream sink) completely inside L2/LLC cache
+// and releases partition p's segments and state (R10) before opening p + 1.
+class JoinPartitionChainSource final : public PipelineSource {
+ public:
+  JoinPartitionChainSource(
+      OocHashJoinSpec orig_spec, JoinOutputLayout orig_output_layout,
+      bool orig_probe_may_promote_ci,
+      std::shared_ptr<PipelineSource> build_source,
+      std::vector<std::shared_ptr<PipelineOperator>> build_ops,
+      std::shared_ptr<PipelineSource> probe_source,
+      std::vector<std::shared_ptr<PipelineOperator>> probe_ops,
+      std::vector<std::shared_ptr<PipelineOperator>> post_join_ops,
+      std::vector<PartitionKeyColumn> build_key_spec,
+      std::vector<PartitionKeyColumn> probe_key_spec,
+      PipelinePartitionChain::SinkFactory sink_factory, size_t build_stage_id,
+      size_t probe_stage_id,
+      std::shared_ptr<PipelinePartitionChain::Telemetry> telemetry)
+      : orig_spec_(std::move(orig_spec)),
+        orig_output_layout_(std::move(orig_output_layout)),
+        orig_probe_may_promote_ci_(orig_probe_may_promote_ci),
+        build_source_(std::move(build_source)),
+        build_ops_(std::move(build_ops)),
+        probe_source_(std::move(probe_source)),
+        probe_ops_(std::move(probe_ops)),
+        post_join_ops_(std::move(post_join_ops)),
+        build_key_spec_(std::move(build_key_spec)),
+        probe_key_spec_(std::move(probe_key_spec)),
+        sink_factory_(std::move(sink_factory)),
+        build_stage_id_(build_stage_id),
+        probe_stage_id_(probe_stage_id),
+        telemetry_(std::move(telemetry)) {}
+
+  ~JoinPartitionChainSource() override { ReleaseAll(); }
+
+  Status Open(PipelineContext* ctx) override {
+    if (!fatal_error_.ok()) return fatal_error_;
+    if (opened_) return Status::kSuccess;
+    const Status st = OpenImpl(ctx);
+    if (!st.ok()) {
+      fatal_error_ = st;
+      ReleaseAll();
+    }
+    return st;
+  }
+
+  StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena, TileView* out,
+                          size_t max_rows) override {
+    if (!fatal_error_.ok()) {
+      out->Reset();
+      return fatal_error_;
+    }
+    if (!opened_) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "JoinPartitionChainSource used before Open");
+    }
+    out->Reset();
+    for (;;) {
+      if (!active_source_) {
+        const Status open_st = OpenNextPartition(ctx);
+        if (!open_st.ok()) {
+          fatal_error_ = open_st;
+          ReleaseAll();
+          out->Reset();
+          return open_st;
+        }
+        if (!active_source_) return false;
+      }
+      if (const Status cancel_st = ctx->CheckCancelled(); !cancel_st.ok()) {
+        fatal_error_ = cancel_st;
+        ReleaseAll();
+        out->Reset();
+        return cancel_st;
+      }
+      StatusOr<bool> more = active_source_->NextTile(ctx, arena, out, max_rows);
+      if (!more.HasValue()) {
+        fatal_error_ = more.GetStatus();
+        ReleaseAll();
+        out->Reset();
+        return fatal_error_;
+      }
+      if (!more.Value()) {
+        ReleaseActivePartition();
+        continue;
+      }
+      if (!out->Empty()) {
+        RecordObservedRows(out->Size());
+        return true;
+      }
+    }
+  }
+
+  [[nodiscard]] std::string Describe() const override {
+    std::ostringstream out;
+    out << "JoinPartitionChain(stages=[" << build_stage_id_ << ","
+        << probe_stage_id_ << "],parts=" << num_parts_
+        << ",keys=" << build_key_spec_.size();
+    if (telemetry_) {
+      out << ",executed="
+          << telemetry_->partitions_executed.load(std::memory_order_relaxed)
+          << ",released="
+          << telemetry_->partitions_released.load(std::memory_order_relaxed);
+    }
+    out << ")";
+    return out.str();
+  }
+
+ private:
+  static void UpdateMax(std::atomic<uint64_t>& target,
+                        uint64_t value) noexcept {
+    uint64_t cur = target.load(std::memory_order_relaxed);
+    while (cur < value &&
+           !target.compare_exchange_weak(cur, value, std::memory_order_relaxed,
+                                         std::memory_order_relaxed)) {
+    }
+  }
+
+  Status PartitionStreamToSegments(
+      PipelineContext* ctx, std::shared_ptr<PipelineSource>& src,
+      std::vector<std::shared_ptr<PipelineOperator>>& ops,
+      std::span<const PartitionKeyColumn> key_spec,
+      std::vector<SpillSegmentId>* segs_out, std::vector<uint64_t>* counts_out,
+      std::vector<uint64_t>* bytes_out, uint64_t* total_rows_out) {
+    segs_out->assign(num_parts_, kInvalidSpillSegmentId);
+    counts_out->assign(num_parts_, 0);
+    bytes_out->assign(num_parts_, 0);
+    *total_rows_out = 0;
+
+    RETURN_IF_FAIL(src->Open(ctx));
+    for (const auto& op : ops) {
+      RETURN_IF_FAIL(op->Open(ctx));
+    }
+    src->MarkObservedStarted();
+    for (const auto& op : ops) op->MarkObservedStarted();
+
+    std::vector<std::unique_ptr<SpillSegmentWriter>> writers(num_parts_);
+    std::vector<uint64_t> hashes;
+    std::vector<uint32_t> bucket_ids;
+    std::vector<uint32_t> phys_rows;
+    std::vector<uint32_t> scattered;
+    std::vector<size_t> counts(num_parts_ + 1, 0);
+    std::vector<size_t> cursors(num_parts_ + 1, 0);
+    std::string write_scratch;
+    const uint64_t mask = num_parts_ - 1;
+
+    TileArena pull_arena = MakePipelineWireArena();
+    TileView batch;
+    TileView scratch;
+    bool exhausted = false;
+    Status st = Status::kSuccess;
+    while (!exhausted) {
+      st = ctx->CheckCancelled();
+      if (!st.ok()) break;
+      batch.Reset();
+      scratch.Reset();
+      pull_arena.Reset();
+      StatusOr<bool> more =
+          src->NextTile(ctx, pull_arena, &batch, kDefaultVectorSize);
+      if (!more.HasValue()) {
+        st = more.GetStatus();
+        break;
+      }
+      if (!more.Value()) break;
+      src->RecordObservedRows(batch.Size());
+      if (batch.Empty()) continue;
+      const TileView* cur = &batch;
+      if (!ops.empty()) {
+        st = ApplyChainStageOps(ctx, ops, pull_arena, &batch, &scratch, &cur,
+                                &exhausted);
+        if (!st.ok()) break;
+      }
+      if (cur->Empty()) continue;
+      const uint32_t n = cur->Size();
+      for (const auto& key : key_spec) {
+        if (key.slot >= cur->ColumnCount()) {
+          st = StatusError(StatusCode::kInvalidArgument,
+                           "L12 join partition key slot out of range");
+          break;
+        }
+      }
+      if (!st.ok()) break;
+      hashes.resize(n);
+      bucket_ids.resize(n);
+      phys_rows.resize(n);
+      scattered.resize(n);
+      HashPartitionKeyTile(*cur, key_spec, hashes.data());
+      const uint32_t* base_sel = cur->SelectionData();
+      for (uint32_t r = 0; r < n; ++r) {
+        bucket_ids[r] = static_cast<uint32_t>(hashes[r] & mask);
+        phys_rows[r] = base_sel != nullptr ? base_sel[r] : r;
+      }
+      (void)ooc::ScatterRowIndicesWithSwc(num_parts_, bucket_ids, phys_rows,
+                                          &ctx->grant, counts.data(),
+                                          cursors.data(), scattered.data());
+      const uint64_t tile_bytes =
+          std::max<uint64_t>(EstimateTileMemoryBytes(*cur), uint64_t{n} * 16U);
+      for (size_t b = 0; b < num_parts_; ++b) {
+        const size_t start = counts[b];
+        const size_t len = counts[b + 1] - start;
+        if (len == 0) continue;
+        if (!writers[b]) {
+          auto w =
+              std::make_unique<SpillSegmentWriter>(&ctx->spill_store, io_buf_);
+          st = w->EnsureOpen();
+          if (!st.ok()) break;
+          writers[b] = std::move(w);
+        }
+        if (len == n) {
+          st = WriteTile(writers[b].get(), *cur, &write_scratch);
+        } else {
+          TileView sub = *cur;
+          sub.SetSelection(scattered.data() + start,
+                           static_cast<uint32_t>(len));
+          st = WriteTile(writers[b].get(), sub, &write_scratch);
+        }
+        if (!st.ok()) break;
+        (*counts_out)[b] += len;
+        (*bytes_out)[b] += std::max<uint64_t>(1, (tile_bytes * len) / n);
+      }
+      if (!st.ok()) break;
+      *total_rows_out += n;
+    }
+
+    batch.Reset();
+    scratch.Reset();
+    pull_arena.ReleaseAll();
+    if (st.ok() && !exhausted) {
+      src->MarkObservedComplete();
+      for (const auto& op : ops) op->MarkObservedComplete();
+    }
+    for (const auto& op : ops) op->ReleaseScratch();
+    ops.clear();
+    src.reset();
+
+    for (size_t b = 0; b < num_parts_; ++b) {
+      if (!writers[b]) continue;
+      if (st.ok()) {
+        StatusOr<SpillSegmentId> seg = writers[b]->Finish();
+        if (!seg.HasValue()) {
+          st = seg.GetStatus();
+        } else {
+          (*segs_out)[b] = seg.Value();
+        }
+      }
+      writers[b].reset();
+    }
+    return st;
+  }
+
+  Status OpenImpl(PipelineContext* ctx) {
+    if (!ctx || !build_source_ || !probe_source_ || !sink_factory_) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "invalid JoinPartitionChainSource state");
+    }
+    RETURN_IF_FAIL(ctx->CheckCancelled());
+    spill_store_ = &ctx->spill_store;
+    spill_store_alive_ = ctx->spill_store.LifetimeToken();
+
+    const size_t op_budget = ctx->OperatorBudgetBytes();
+    if (op_budget >= (size_t{4} << 20)) {
+      num_parts_ = 16;
+      io_buf_ = size_t{16} << 10;
+    } else if (op_budget >= (size_t{512} << 10)) {
+      num_parts_ = 8;
+      io_buf_ = size_t{8} << 10;
+    } else if (op_budget >= (size_t{64} << 10)) {
+      num_parts_ = 4;
+      io_buf_ = size_t{4} << 10;
+    } else {
+      num_parts_ = 4;
+      io_buf_ = size_t{2} << 10;
+    }
+
+    uint64_t total_build_rows = 0;
+    RETURN_IF_FAIL(PartitionStreamToSegments(
+        ctx, build_source_, build_ops_, build_key_spec_, &build_segs_,
+        &build_counts_, &build_bytes_, &total_build_rows));
+    if (total_build_rows == 0 && (orig_spec_.kind == JoinKind::kInner ||
+                                  orig_spec_.kind == JoinKind::kSemi)) {
+      probe_ops_.clear();
+      probe_source_.reset();
+      post_join_ops_.clear();
+      probe_segs_.assign(num_parts_, kInvalidSpillSegmentId);
+      probe_counts_.assign(num_parts_, 0);
+      probe_bytes_.assign(num_parts_, 0);
+      opened_ = true;
+      return Status::kSuccess;
+    }
+
+    uint64_t total_probe_rows = 0;
+    RETURN_IF_FAIL(PartitionStreamToSegments(
+        ctx, probe_source_, probe_ops_, probe_key_spec_, &probe_segs_,
+        &probe_counts_, &probe_bytes_, &total_probe_rows));
+
+    for (const auto& op : post_join_ops_) {
+      RETURN_IF_FAIL(op->Open(ctx));
+      op->MarkObservedStarted();
+    }
+    opened_ = true;
+    return Status::kSuccess;
+  }
+
+  void DropPartitionSegments(size_t p) noexcept {
+    if (p < build_segs_.size() && build_segs_[p] != kInvalidSpillSegmentId) {
+      SpillStore::DropSegmentIfAlive(spill_store_, spill_store_alive_,
+                                     build_segs_[p]);
+      build_segs_[p] = kInvalidSpillSegmentId;
+    }
+    if (p < probe_segs_.size() && probe_segs_[p] != kInvalidSpillSegmentId) {
+      SpillStore::DropSegmentIfAlive(spill_store_, spill_store_alive_,
+                                     probe_segs_[p]);
+      probe_segs_[p] = kInvalidSpillSegmentId;
+    }
+  }
+
+  void ReleaseActivePartition() noexcept {
+    if (!active_source_) return;
+    active_source_.reset();
+    if (live_partitions_ > 0) --live_partitions_;
+    if (telemetry_) {
+      telemetry_->partitions_released.fetch_add(1, std::memory_order_relaxed);
+    }
+  }
+
+  void ReleaseAll() noexcept {
+    ReleaseActivePartition();
+    live_partitions_ = 0;
+    for (size_t p = 0; p < num_parts_; ++p) {
+      DropPartitionSegments(p);
+    }
+    build_segs_.clear();
+    probe_segs_.clear();
+    for (auto& op : build_ops_) {
+      if (op) op->ReleaseScratch();
+    }
+    for (auto& op : probe_ops_) {
+      if (op) op->ReleaseScratch();
+    }
+    for (auto& op : post_join_ops_) {
+      if (op) op->ReleaseScratch();
+    }
+    build_ops_.clear();
+    probe_ops_.clear();
+    post_join_ops_.clear();
+    build_source_.reset();
+    probe_source_.reset();
+  }
+
+  Status OpenNextPartition(PipelineContext* ctx) {
+    while (next_part_ < num_parts_) {
+      RETURN_IF_FAIL(ctx->CheckCancelled());
+      const size_t p = next_part_++;
+      const uint64_t b_cnt = build_counts_[p];
+      const uint64_t p_cnt = probe_counts_[p];
+      const bool skip_empty_build =
+          b_cnt == 0 && (orig_spec_.kind == JoinKind::kInner ||
+                         orig_spec_.kind == JoinKind::kSemi);
+      const bool skip_empty_probe =
+          p_cnt == 0 && (orig_spec_.kind == JoinKind::kInner ||
+                         orig_spec_.kind == JoinKind::kSemi ||
+                         (!orig_spec_.build_left &&
+                          (orig_spec_.kind == JoinKind::kLeftOuter ||
+                           orig_spec_.kind == JoinKind::kAnti)));
+      if ((b_cnt == 0 && p_cnt == 0) || skip_empty_build || skip_empty_probe) {
+        DropPartitionSegments(p);
+        continue;
+      }
+
+      ctx->partition_chain_partitions.fetch_add(1, std::memory_order_relaxed);
+      if (telemetry_) {
+        telemetry_->partitions_executed.fetch_add(1, std::memory_order_relaxed);
+        ++live_partitions_;
+        UpdateMax(telemetry_->peak_live_partitions, live_partitions_);
+        UpdateMax(telemetry_->peak_partition_bytes,
+                  build_bytes_[p] + probe_bytes_[p]);
+      }
+
+      OocHashJoinSpec local_spec = orig_spec_;
+      local_spec.dynamic_filter = false;
+      local_spec.runtime_filter_probe_target.reset();
+      local_spec.runtime_filter_probe_col.reset();
+      local_spec.runtime_filter_bindings.clear();
+      local_spec.semi_reduction = false;
+      local_spec.semi_build_rf_target.reset();
+      local_spec.surrogate_dim_spec.reset();
+      local_spec.allow_build_side_flip = false;
+      local_spec.repeat.reset();
+      local_spec.estimated_build_bytes = static_cast<size_t>(build_bytes_[p]);
+      local_spec.estimated_probe_rows =
+          static_cast<size_t>(std::max<uint64_t>(1, p_cnt));
+
+      auto local_jc =
+          std::make_shared<OocHashJoinContext>(std::move(local_spec));
+      local_jc->output_layout = orig_output_layout_;
+      local_jc->probe_may_promote_ci = orig_probe_may_promote_ci_;
+      if (local_jc->spec.residual_predicate) {
+        (void)local_jc->TryBindTupleResidual(local_jc->spec.residual_predicate,
+                                             local_jc->spec.residual_schema);
+      }
+
+      {
+        OocHashBuildSink local_build(local_jc, "JoinChainBuild");
+        RETURN_IF_FAIL(local_build.Init(ctx, 1));
+        if (build_segs_[p] != kInvalidSpillSegmentId) {
+          auto brdr = std::make_unique<SpillSegmentReader>(
+              &ctx->spill_store, build_segs_[p], io_buf_);
+          RETURN_IF_FAIL(brdr->Open());
+          TileArena build_arena = MakePipelineWireArena();
+          TileView tile;
+          std::string rscratch;
+          Status feed_st = Status::kSuccess;
+          for (;;) {
+            feed_st = ctx->CheckCancelled();
+            if (!feed_st.ok()) break;
+            tile.Reset();
+            build_arena.Reset();
+            StatusOr<bool> ok =
+                ReadTile(brdr.get(), build_arena, &tile, &rscratch);
+            if (!ok.HasValue()) {
+              feed_st = ok.GetStatus();
+              break;
+            }
+            if (!ok.Value()) break;
+            if (tile.Empty()) continue;
+            feed_st = local_build.ConsumeTile(ctx, 0, tile);
+            if (!feed_st.ok()) break;
+            if (ctx->grant.SpillRequested()) {
+              tile.Reset();
+              build_arena.ReleaseAll();
+              feed_st = local_build.OnSpillRequested(ctx);
+              if (!feed_st.ok()) break;
+            }
+          }
+          tile.Reset();
+          build_arena.ReleaseAll();
+          brdr.reset();
+          // R10: drop build segment p immediately after feeding local build.
+          SpillStore::DropSegmentIfAlive(spill_store_, spill_store_alive_,
+                                         build_segs_[p]);
+          build_segs_[p] = kInvalidSpillSegmentId;
+          RETURN_IF_FAIL(feed_st);
+        }
+        RETURN_IF_FAIL(local_build.Combine(ctx));
+        ASSIGN_OR_RETURN(std::shared_ptr<PipelineSource>, build_done,
+                         local_build.Finalize(ctx));
+        (void)build_done;
+      }
+
+      ASSIGN_OR_RETURN(std::shared_ptr<PipelineSink>, sink,
+                       sink_factory_(ctx, p, /*skew_fallback=*/false));
+      if (!sink) {
+        DropPartitionSegments(p);
+        return StatusError(StatusCode::kInvalidArgument,
+                           "L12 join chain sink factory returned null");
+      }
+      RETURN_IF_FAIL(sink->Init(ctx, 1));
+      {
+        std::shared_ptr<PipelineSource> probe_seg_src =
+            probe_segs_[p] != kInvalidSpillSegmentId
+                ? std::shared_ptr<PipelineSource>(
+                      std::make_shared<TileSegmentReaderSource>(
+                          &ctx->spill_store, probe_segs_[p], p_cnt,
+                          probe_bytes_[p], io_buf_))
+                : std::shared_ptr<PipelineSource>(
+                      std::make_shared<EmptyPipelineSource>());
+        auto local_probe = std::make_shared<OocAdaptiveHashProbeSource>(
+            local_jc, std::move(probe_seg_src),
+            std::vector<std::shared_ptr<PipelineOperator>>{}, "JoinChainProbe");
+        Status probe_st = local_probe->Open(ctx);
+        if (probe_st.ok()) {
+          TileArena feed_arena = MakePipelineWireArena();
+          TileView batch;
+          TileView scratch;
+          bool exhausted = false;
+          while (!exhausted) {
+            probe_st = ctx->CheckCancelled();
+            if (!probe_st.ok()) break;
+            batch.Reset();
+            scratch.Reset();
+            feed_arena.Reset();
+            StatusOr<bool> more = local_probe->NextTile(ctx, feed_arena, &batch,
+                                                        kDefaultVectorSize);
+            if (!more.HasValue()) {
+              probe_st = more.GetStatus();
+              break;
+            }
+            if (!more.Value()) break;
+            if (batch.Empty()) continue;
+            const TileView* cur = &batch;
+            if (!post_join_ops_.empty()) {
+              probe_st = ApplyChainStageOps(ctx, post_join_ops_, feed_arena,
+                                            &batch, &scratch, &cur, &exhausted);
+              if (!probe_st.ok()) break;
+            }
+            if (!cur->Empty()) {
+              probe_st = sink->ConsumeTile(ctx, 0, *cur);
+              if (!probe_st.ok()) break;
+            }
+            if (ctx->grant.SpillRequested()) {
+              batch.Reset();
+              scratch.Reset();
+              feed_arena.ReleaseAll();
+              probe_st = sink->OnSpillRequested(ctx);
+              if (!probe_st.ok()) break;
+            }
+          }
+          batch.Reset();
+          scratch.Reset();
+          feed_arena.ReleaseAll();
+          for (const auto& op : post_join_ops_) op->ReleaseScratch();
+        }
+        // R10: release local probe & hash table + probe segment p before
+        // finalizing the downstream sink.
+        local_probe.reset();
+        local_jc->ReleaseResidentMemory();
+        local_jc.reset();
+        if (probe_segs_[p] != kInvalidSpillSegmentId) {
+          SpillStore::DropSegmentIfAlive(spill_store_, spill_store_alive_,
+                                         probe_segs_[p]);
+          probe_segs_[p] = kInvalidSpillSegmentId;
+        }
+        RETURN_IF_FAIL(probe_st);
+      }
+
+      RETURN_IF_FAIL(sink->Combine(ctx));
+      ASSIGN_OR_RETURN(std::shared_ptr<PipelineSource>, out_src,
+                       sink->Finalize(ctx));
+      sink.reset();
+      if (!out_src) {
+        return StatusError(StatusCode::kRuntimeError,
+                           "L12 join chain Finalize returned null source");
+      }
+      RETURN_IF_FAIL(out_src->Open(ctx));
+      active_source_ = std::move(out_src);
+      return Status::kSuccess;
+    }
+    for (const auto& op : post_join_ops_) op->MarkObservedComplete();
+    return Status::kSuccess;
+  }
+
+  OocHashJoinSpec orig_spec_;
+  JoinOutputLayout orig_output_layout_;
+  bool orig_probe_may_promote_ci_{false};
+  std::shared_ptr<PipelineSource> build_source_;
+  std::vector<std::shared_ptr<PipelineOperator>> build_ops_;
+  std::shared_ptr<PipelineSource> probe_source_;
+  std::vector<std::shared_ptr<PipelineOperator>> probe_ops_;
+  std::vector<std::shared_ptr<PipelineOperator>> post_join_ops_;
+  std::vector<PartitionKeyColumn> build_key_spec_;
+  std::vector<PartitionKeyColumn> probe_key_spec_;
+  PipelinePartitionChain::SinkFactory sink_factory_;
+  size_t build_stage_id_{0};
+  size_t probe_stage_id_{0};
+  std::shared_ptr<PipelinePartitionChain::Telemetry> telemetry_;
+  SpillStore* spill_store_{nullptr};
+  SpillStore::LifetimeTokenHandle spill_store_alive_;
+  size_t num_parts_{0};
+  size_t io_buf_{4096};
+  std::vector<SpillSegmentId> build_segs_;
+  std::vector<uint64_t> build_counts_;
+  std::vector<uint64_t> build_bytes_;
+  std::vector<SpillSegmentId> probe_segs_;
+  std::vector<uint64_t> probe_counts_;
+  std::vector<uint64_t> probe_bytes_;
+  size_t next_part_{0};
+  uint64_t live_partitions_{0};
+  bool opened_{false};
+  Status fatal_error_{Status::kSuccess};
+  std::shared_ptr<PipelineSource> active_source_;
+};
+
+[[nodiscard]] bool MapPartitionKeysBackwardThroughOps(
+    std::span<const std::shared_ptr<PipelineOperator>> ops,
+    std::span<const PartitionKeyColumn> in_keys,
+    std::vector<PartitionKeyColumn>* mapped_out, bool allow_filter) {
+  mapped_out->assign(in_keys.begin(), in_keys.end());
+  for (size_t i = ops.size(); i > 0; --i) {
+    const PipelineOperator* op = ops[i - 1].get();
+    if (op == nullptr) return false;
+    if (op->IsPassThrough()) continue;
+    if (const auto* f = dynamic_cast<const FilterOp*>(op); f != nullptr) {
+      if (!allow_filter || !f->IsParallelSafe() ||
+          ContainsVolatileCall(f->Predicate())) {
+        return false;
+      }
+      continue;
+    }
+    if (const auto* p = dynamic_cast<const ProjectOp*>(op); p != nullptr) {
+      if (!p->IsParallelSafe()) return false;
+      const auto& exprs = p->Expressions();
+      for (const auto& ne : exprs) {
+        if (ne.expression && ContainsVolatileCall(ne.expression)) return false;
+      }
+      const Schema& in_schema = p->InputSchema();
+      for (PartitionKeyColumn& key : *mapped_out) {
+        if (key.slot >= exprs.size()) return false;
+        const Expression& e = exprs[key.slot].expression;
+        if (!e || e->Type() != TypeTag::kColumnValue ||
+            ContainsParameterSlot(e)) {
+          return false;
+        }
+        const int off = in_schema.Offset(e->AsColumnValue().GetColumnName());
+        if (off < 0 || static_cast<size_t>(off) >= in_schema.ColumnCount()) {
+          return false;
+        }
+        const Column& sc = in_schema.GetColumn(static_cast<size_t>(off));
+        if (sc.Type() != key.type || sc.IsUnsigned() != key.is_unsigned) {
+          return false;
+        }
+        const Collation sc_coll = static_cast<Collation>(sc.GetCollation());
+        const Collation ec =
+            (CollationOfExpression(e) == Collation::kCaseInsensitive ||
+             sc_coll == Collation::kCaseInsensitive)
+                ? Collation::kCaseInsensitive
+                : sc_coll;
+        if (ec != key.collation) return false;
+        key.slot = static_cast<slot_t>(off);
+      }
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
 }  // namespace
+
+std::optional<PartitionChainParticipant>
+PipelineSink::DescribePartitionChainParticipant() const {
+  return std::nullopt;
+}
 
 Status PipelineGraph::Verify() const {
   if (state_plan) {
@@ -4143,6 +4908,7 @@ Status PipelineRunner::Initialize() {
     }
   }
 
+  std::shared_ptr<PipelineSource> auto_root_chain_source;
   // R8d: Share any duplicate top-level PipelineSource across sibling stages
   // via a bounded QueryMemoryGrant-billed SharedSnapshotScanHub with solo-scan
   // fallback so concurrent/sequential readers never race or buffer unboundedly.
@@ -4187,6 +4953,12 @@ Status PipelineRunner::Initialize() {
     // materialized source, or base table scan in a single fan-out pass.
     if (!has_transfer_filter_sink) {
       WireMultiConsumerFanout(chain_active, rf_targets);
+    }
+    // A4 (L12): Auto-wire co-partitioned HashJoin -> GroupAgg/Distinct and
+    // consecutive same-HashSpec blocking chains under memory pressure.
+    if (!has_transfer_filter_sink) {
+      RETURN_IF_FAIL(
+          AutoWirePartitionChains(chain_active, &auto_root_chain_source));
     }
     if (!has_transfer_filter_sink) {
       std::map<PipelineSource*, std::vector<size_t>> shared_sources;
@@ -4268,12 +5040,18 @@ Status PipelineRunner::Initialize() {
     return ExecuteBlockingStages({&stage, 1});
   };
   bool handled_root_by_chain = false;
+  if (auto_root_chain_source != nullptr) {
+    root_source_ = std::move(auto_root_chain_source);
+    root_ops_.clear();
+    handled_root_by_chain = true;
+  }
   for (size_t i = 0; i + 1 < stages_.size();) {
     if (const std::optional<size_t> chain_idx =
             FindActivePartitionChain(graph_.partition_chains, chain_active, i);
         chain_idx.has_value()) {
       const auto& chain_sp = graph_.partition_chains[*chain_idx];
       const PipelinePartitionChain* chain = chain_sp.get();
+      ++ctx_->partition_chains_wired;
       std::vector<std::vector<std::shared_ptr<PipelineOperator>>> stage_ops;
       const size_t chain_len = chain->stage_end - chain->stage_begin;
       stage_ops.resize(chain_len);
@@ -4786,6 +5564,387 @@ void PipelineRunner::WireMultiConsumerFanout(
       ctx_->multi_consumer_fanout_branches += k;
     }
   }
+}
+
+Status PipelineRunner::AutoWirePartitionChains(
+    std::span<const uint8_t> chain_active,
+    std::shared_ptr<PipelineSource>* root_chain_source) {
+  if (frame_ || stages_.size() < 2 || !ctx_ || !root_chain_source) {
+    return Status::kSuccess;
+  }
+  auto capture_absorbed_explain = [&](size_t idx) {
+    if (!graph_.capture_explain || idx >= stages_.size()) return;
+    if (idx < stage_descriptions_.size() && stage_descriptions_[idx].empty()) {
+      stage_descriptions_[idx] = FormatStageDescription(stages_[idx]);
+    }
+    if (idx < stage_source_dumps_.size() && stage_source_dumps_[idx].empty()) {
+      ScopedRenderExecutor render_guard(this);
+      std::ostringstream oss;
+      RenderStageTree(idx, oss, /*indent=*/0, /*is_dump=*/true);
+      stage_source_dumps_[idx] = oss.str();
+    }
+  };
+  auto sat_add_bytes = [](size_t a, size_t b) noexcept -> size_t {
+    return a > std::numeric_limits<size_t>::max() - b
+               ? std::numeric_limits<size_t>::max()
+               : a + b;
+  };
+  auto is_constrained = [&](size_t est_ws) noexcept -> bool {
+    if (ctx_->grant.SpillRequested() ||
+        ProcessMemoryBudget::Global().AlwaysSpillEnabled()) {
+      return true;
+    }
+    const size_t op_budget = ctx_->OperatorBudgetBytes();
+    return !ctx_->grant.Unlimited() && op_budget > 0 && est_ws > op_budget;
+  };
+  auto count_deferred_readers =
+      [&](const DeferredPipelineSource* target) -> size_t {
+    if (!target) return 0;
+    size_t n = 0;
+    for (const auto& st : stages_) {
+      if (st.completed) continue;
+      if (st.source.get() == target) ++n;
+      if (const auto* pr =
+              dynamic_cast<const OocAdaptiveHashProbeSource*>(st.source.get());
+          pr != nullptr && pr->ProbeInput() == target) {
+        ++n;
+      }
+    }
+    return n;
+  };
+  auto count_raw_source_uses = [&](const PipelineSource* target) -> size_t {
+    if (!target) return 0;
+    size_t n = 0;
+    for (const auto& st : stages_) {
+      if (st.completed) continue;
+      if (st.source.get() == target) ++n;
+      if (const auto* pr =
+              dynamic_cast<const OocAdaptiveHashProbeSource*>(st.source.get());
+          pr != nullptr && pr->ProbeInput() == target) {
+        ++n;
+      }
+    }
+    return n;
+  };
+  auto is_on_demand_deferred = [](const PipelineSource* src) noexcept -> bool {
+    const auto* d = dynamic_cast<const DeferredPipelineSource*>(src);
+    return d != nullptr && d->OnDemand();
+  };
+
+  // Pass 1: Co-partitioned HashJoin (OocHashBuildSink +
+  // OocAdaptiveHashProbeSource) -> GroupAgg/Distinct when K_join ⊆ K_down.
+  for (size_t b = 0; b + 1 < stages_.size(); ++b) {
+    if (stages_[b].completed || stages_[b].inherited ||
+        stages_[b].output_binding != nullptr || stages_[b].source == nullptr ||
+        is_on_demand_deferred(stages_[b].source.get()) ||
+        IsInActivePartitionChain(graph_.partition_chains, chain_active, b)) {
+      continue;
+    }
+    auto* hb = dynamic_cast<OocHashBuildSink*>(stages_[b].sink.get());
+    if (hb == nullptr || hb->State() == nullptr) continue;
+    const OocHashJoinContext& jc = *hb->State();
+    const OocHashJoinSpec& spec = jc.spec;
+    if (jc.finalized || jc.spilled || jc.probe_opened || jc.any_null_safe ||
+        spec.semi_reduction || spec.surrogate_dim_spec.has_value() ||
+        spec.left_cols.empty() ||
+        spec.left_cols.size() != spec.right_cols.size()) {
+      continue;
+    }
+    if (spec.kind != JoinKind::kInner && spec.kind != JoinKind::kLeftOuter &&
+        spec.kind != JoinKind::kSemi && spec.kind != JoinKind::kAnti) {
+      continue;
+    }
+
+    std::optional<size_t> probe_stage;
+    bool unique_jc_use = true;
+    for (size_t s = 0; s < stages_.size(); ++s) {
+      if (s == b) continue;
+      if (const auto* other_hb =
+              dynamic_cast<const OocHashBuildSink*>(stages_[s].sink.get());
+          other_hb != nullptr && other_hb->State() == &jc) {
+        unique_jc_use = false;
+        break;
+      }
+      if (const auto* pr = dynamic_cast<const OocAdaptiveHashProbeSource*>(
+              stages_[s].source.get());
+          pr != nullptr && pr->State() == &jc) {
+        if (probe_stage.has_value() || s <= b) {
+          unique_jc_use = false;
+          break;
+        }
+        probe_stage = s;
+      }
+    }
+    if (!unique_jc_use || !probe_stage.has_value()) continue;
+    const size_t p = *probe_stage;
+    if (stages_[p].completed || stages_[p].inherited ||
+        stages_[p].sink == nullptr ||
+        IsInActivePartitionChain(graph_.partition_chains, chain_active, p)) {
+      continue;
+    }
+    // Fail closed if any stage other than p waits on b's publication.
+    bool other_waits_on_b = false;
+    for (size_t r = 0; r < stages_.size(); ++r) {
+      if (r == b || r == p || stages_[r].layout == nullptr) continue;
+      for (const auto& pub : stages_[r].layout->publications) {
+        if (pub.writer == b) {
+          other_waits_on_b = true;
+          break;
+        }
+      }
+      if (other_waits_on_b) break;
+    }
+    if (other_waits_on_b) continue;
+
+    if (p + 1 < stages_.size()) {
+      if (!stages_[p].output_binding || stages_[p].output_binding->OnDemand() ||
+          count_deferred_readers(stages_[p].output_binding.get()) > 1) {
+        continue;
+      }
+    } else if (*root_chain_source != nullptr) {
+      continue;
+    }
+
+    auto* probe_src =
+        dynamic_cast<OocAdaptiveHashProbeSource*>(stages_[p].source.get());
+    if (!probe_src || !probe_src->ProbeSourcePtr() ||
+        is_on_demand_deferred(probe_src->ProbeInput()) ||
+        stages_[b].source.get() == probe_src->ProbeInput() ||
+        count_raw_source_uses(stages_[b].source.get()) != 1 ||
+        count_raw_source_uses(probe_src->ProbeInput()) != 1) {
+      continue;
+    }
+
+    std::optional<PartitionChainParticipant> part =
+        stages_[p].sink->DescribePartitionChainParticipant();
+    if (!part.has_value() || part->in_keys.empty() || !part->factory) continue;
+
+    std::vector<PartitionKeyColumn> mapped_keys;
+    if (!MapPartitionKeysBackwardThroughOps(stages_[p].operators, part->in_keys,
+                                            &mapped_keys,
+                                            /*allow_filter=*/true)) {
+      continue;
+    }
+    if (!jc.output_layout.slots.empty()) {
+      bool layout_ok = true;
+      for (PartitionKeyColumn& key : mapped_keys) {
+        if (key.slot >= jc.output_layout.slots.size()) {
+          layout_ok = false;
+          break;
+        }
+        key.slot = static_cast<slot_t>(jc.output_layout.slots[key.slot]);
+      }
+      if (!layout_ok) continue;
+    }
+
+    const size_t left_cols = spec.left_schema.ColumnCount();
+    const size_t right_cols = spec.right_schema.ColumnCount();
+    std::vector<PartitionKeyColumn> build_keys;
+    std::vector<PartitionKeyColumn> probe_keys;
+    build_keys.reserve(spec.left_cols.size());
+    probe_keys.reserve(spec.left_cols.size());
+    bool keys_match = true;
+    for (size_t j = 0; j < spec.left_cols.size(); ++j) {
+      const slot_t lk = spec.left_cols[j];
+      const slot_t rk = spec.right_cols[j];
+      if (lk >= left_cols || rk >= right_cols) {
+        keys_match = false;
+        break;
+      }
+      const Column& lc = spec.left_schema.GetColumn(lk);
+      const Column& rc = spec.right_schema.GetColumn(rk);
+      const Collation lc_coll = static_cast<Collation>(lc.GetCollation());
+      const Collation rc_coll = static_cast<Collation>(rc.GetCollation());
+      if (lc.Type() != rc.Type() || lc.IsUnsigned() != rc.IsUnsigned() ||
+          lc_coll != rc_coll) {
+        keys_match = false;
+        break;
+      }
+      bool covered = false;
+      for (const PartitionKeyColumn& dk : mapped_keys) {
+        const bool slot_matches =
+            dk.slot == lk ||
+            (spec.kind == JoinKind::kInner && dk.slot == left_cols + rk);
+        if (slot_matches && dk.type == lc.Type() &&
+            dk.is_unsigned == lc.IsUnsigned() && dk.collation == lc_coll) {
+          covered = true;
+          break;
+        }
+      }
+      if (!covered) {
+        keys_match = false;
+        break;
+      }
+      const Collation hash_coll =
+          (lc.Type() == ValueType::kVarChar &&
+           (lc_coll == Collation::kCaseInsensitive || jc.probe_may_promote_ci))
+              ? Collation::kCaseInsensitive
+              : lc_coll;
+      const PartitionKeyColumn left_pk{
+          .slot = lk,
+          .type = lc.Type(),
+          .is_unsigned = lc.IsUnsigned(),
+          .collation = hash_coll,
+      };
+      const PartitionKeyColumn right_pk{
+          .slot = rk,
+          .type = rc.Type(),
+          .is_unsigned = rc.IsUnsigned(),
+          .collation = hash_coll,
+      };
+      if (spec.build_left) {
+        build_keys.push_back(left_pk);
+        probe_keys.push_back(right_pk);
+      } else {
+        build_keys.push_back(right_pk);
+        probe_keys.push_back(left_pk);
+      }
+    }
+    if (!keys_match) continue;
+
+    const size_t b_obs = stages_[b].source->ObservedStateBytes().value_or(
+        stages_[b].source->EstimatedRowCount().value_or(0) * size_t{64});
+    const size_t b_bytes = std::max(spec.estimated_build_bytes, b_obs);
+    const size_t p_bytes =
+        std::max<size_t>(part->estimated_working_set_bytes,
+                         spec.estimated_probe_rows * size_t{32});
+    const size_t est_ws = sat_add_bytes(b_bytes, p_bytes);
+    if (!is_constrained(est_ws)) continue;
+
+    capture_absorbed_explain(b);
+    auto tel = std::make_shared<PipelinePartitionChain::Telemetry>();
+    auto chain_src = std::make_shared<JoinPartitionChainSource>(
+        spec, jc.output_layout, jc.probe_may_promote_ci, stages_[b].source,
+        stages_[b].operators, probe_src->ProbeSourcePtr(),
+        probe_src->ProbeOps(), stages_[p].operators, std::move(build_keys),
+        std::move(probe_keys), std::move(part->factory), b, p, std::move(tel));
+    stages_[p].source = chain_src;
+    if (p + 1 < stages_.size()) {
+      RETURN_IF_FAIL(stages_[p].output_binding->Bind(
+          std::move(chain_src),
+          stages_[p].layout ? stages_[p].layout->completion : std::nullopt));
+    } else {
+      if (stages_[p].output_binding != nullptr) {
+        chain_src->SetRuntimeFactCounter(
+            stages_[p].output_binding->RuntimeFactCounterPtr());
+      }
+      *root_chain_source = std::move(chain_src);
+    }
+    stages_[b].completed = true;
+    stages_[p].completed = true;
+    ++ctx_->partition_chains_wired;
+  }
+
+  // Pass 2: Consecutive same-HashSpec blocking stages (e.g. GroupAgg ->
+  // Distinct or GroupAgg -> GroupAgg) not already covered by
+  // graph_.partition_chains.
+  for (size_t s = 0; s + 1 < stages_.size(); ++s) {
+    if (stages_[s].completed || stages_[s].inherited ||
+        stages_[s + 1].completed || stages_[s + 1].inherited ||
+        stages_[s].sink == nullptr || stages_[s + 1].sink == nullptr ||
+        stages_[s].source == nullptr || stages_[s].output_binding == nullptr ||
+        stages_[s].output_binding->OnDemand() ||
+        stages_[s + 1].source != stages_[s].output_binding ||
+        is_on_demand_deferred(stages_[s].source.get()) ||
+        IsInActivePartitionChain(graph_.partition_chains, chain_active, s) ||
+        IsInActivePartitionChain(graph_.partition_chains, chain_active,
+                                 s + 1) ||
+        count_deferred_readers(stages_[s].output_binding.get()) != 1) {
+      continue;
+    }
+    if (stages_[s + 1].layout != nullptr) {
+      if (stages_[s + 1].layout->ready_after &&
+          *stages_[s + 1].layout->ready_after > s + 1) {
+        continue;
+      }
+      bool bad_pub = false;
+      for (const auto& pub : stages_[s + 1].layout->publications) {
+        if (pub.writer >= s && pub.writer != s) {
+          bad_pub = true;
+          break;
+        }
+      }
+      if (bad_pub) continue;
+    }
+    if (s + 2 < stages_.size()) {
+      if (!stages_[s + 1].output_binding ||
+          stages_[s + 1].output_binding->OnDemand() ||
+          count_deferred_readers(stages_[s + 1].output_binding.get()) > 1) {
+        continue;
+      }
+    } else if (*root_chain_source != nullptr) {
+      continue;
+    }
+    auto part0 = stages_[s].sink->DescribePartitionChainParticipant();
+    auto part1 = stages_[s + 1].sink->DescribePartitionChainParticipant();
+    if (!part0.has_value() || !part1.has_value() || part0->in_keys.empty() ||
+        part0->out_keys.empty() || part1->in_keys.empty() || !part0->factory ||
+        !part1->factory) {
+      continue;
+    }
+    bool ops_ok = true;
+    for (const auto& op : stages_[s + 1].operators) {
+      if (!IsAllowedChainStageOp(op.get())) {
+        ops_ok = false;
+        break;
+      }
+    }
+    if (!ops_ok) continue;
+    std::vector<PartitionKeyColumn> mapped1;
+    if (!MapPartitionKeysBackwardThroughOps(stages_[s + 1].operators,
+                                            part1->in_keys, &mapped1,
+                                            /*allow_filter=*/false)) {
+      continue;
+    }
+    // Every output key of stage s must be covered by stage s+1's partition keys
+    // (K_s ⊆ K_{s+1}) so groups/distinct tuples never split across partitions.
+    bool covered_all = true;
+    for (const PartitionKeyColumn& k0 : part0->out_keys) {
+      if (std::ranges::find(mapped1, k0) == mapped1.end()) {
+        covered_all = false;
+        break;
+      }
+    }
+    if (!covered_all) continue;
+    const size_t est_ws = sat_add_bytes(part0->estimated_working_set_bytes,
+                                        part1->estimated_working_set_bytes);
+    if (!is_constrained(est_ws)) continue;
+
+    capture_absorbed_explain(s);
+    auto chain = std::make_shared<PipelinePartitionChain>();
+    chain->stage_begin = s;
+    chain->stage_end = s + 2;
+    chain->input_schema = std::move(part0->input_schema);
+    chain->key_spec = std::move(part0->in_keys);
+    chain->only_when_constrained = false;
+    chain->estimated_working_set_bytes = est_ws;
+    chain->telemetry = std::make_shared<PipelinePartitionChain::Telemetry>();
+    chain->stage_sinks.push_back(std::move(part0->factory));
+    chain->stage_sinks.push_back(std::move(part1->factory));
+
+    std::vector<std::vector<std::shared_ptr<PipelineOperator>>> stage_ops(2);
+    stage_ops[1] = stages_[s + 1].operators;
+    auto chain_src = std::make_shared<PartitionWiseChainSource>(
+        std::move(chain), stages_[s].source, stages_[s].operators,
+        std::move(stage_ops));
+    stages_[s + 1].source = chain_src;
+    if (s + 2 < stages_.size()) {
+      RETURN_IF_FAIL(stages_[s + 1].output_binding->Bind(
+          std::move(chain_src), stages_[s + 1].layout
+                                    ? stages_[s + 1].layout->completion
+                                    : std::nullopt));
+    } else {
+      if (stages_[s + 1].output_binding != nullptr) {
+        chain_src->SetRuntimeFactCounter(
+            stages_[s + 1].output_binding->RuntimeFactCounterPtr());
+      }
+      *root_chain_source = std::move(chain_src);
+    }
+    stages_[s].completed = true;
+    stages_[s + 1].completed = true;
+    ++ctx_->partition_chains_wired;
+  }
+  return Status::kSuccess;
 }
 
 Status PipelineRunner::EvaluateL1aWaveBoundary(
@@ -5930,6 +7089,10 @@ std::string PipelineRunner::ExplainPipeline() const {
     oss << " morsel_refills=" << m.morsel_refill_flushes << "/"
         << m.morsel_refill_tiles_coalesced;
   }
+  if (m.partition_chains_wired > 0) {
+    oss << " partition_chains=" << m.partition_chains_wired << "/"
+        << m.partition_chain_partitions;
+  }
   oss << " legacy_source_ms=" << m.legacy_source_ms
       << " jit_compiles=" << m.jit_compiles
       << " jit_compile_ms=" << m.jit_compile_ms
@@ -6042,6 +7205,10 @@ void PipelineRunner::Dump(std::ostream& output, int indent) const {
   if (m.morsel_refill_flushes > 0) {
     output << " morsel_refills=" << m.morsel_refill_flushes << "/"
            << m.morsel_refill_tiles_coalesced;
+  }
+  if (m.partition_chains_wired > 0) {
+    output << " partition_chains=" << m.partition_chains_wired << "/"
+           << m.partition_chain_partitions;
   }
   output << " legacy_source_ms=" << m.legacy_source_ms
          << " jit_compiles=" << m.jit_compiles

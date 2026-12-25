@@ -23920,5 +23920,228 @@ TEST(PipelineP3bTest, F3L23ColumnarSwcSpillAcrossJoinDistinctAndGroupAgg) {
   }
 }
 
+TEST(PipelineP3bTest, A4L12JoinPartitionChainAndConsecutiveBlockingChainE2E) {
+  const std::string db_name = "p5_a4_l12_join_chain_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  const ScopeExit db_cleanup([&db] { db->DeleteAll(); });
+  SqlEngine eng(*db);
+  auto exec_dml = [&](const std::string& sql) {
+    TransactionContext tx = db->BeginContext();
+    auto ex_or = eng.Prepare(tx, sql);
+    ASSERT_TRUE(ex_or.HasValue()) << sql << ": " << eng.LastError();
+    (void)DrainExecutor(ex_or.Value().get());
+    ASSERT_EQ(ex_or.Value()->GetStatus(), Status::kSuccess) << sql;
+    ASSERT_EQ(tx.PreCommit(), Status::kSuccess) << sql;
+  };
+  exec_dml(
+      "CREATE TABLE a4_l (id INT64 PRIMARY KEY, k INT64, tag STRING, "
+      "v INT64)");
+  exec_dml(
+      "CREATE TABLE a4_r (id INT64 PRIMARY KEY, k INT64, tag STRING, "
+      "w INT64)");
+  exec_dml("CREATE TABLE a4_empty (id INT64 PRIMARY KEY, k INT64, w INT64)");
+  constexpr int kRows = 800;
+  for (int base = 0; base < kRows; base += 200) {
+    std::ostringstream il, ir;
+    il << "INSERT INTO a4_l VALUES ";
+    ir << "INSERT INTO a4_r VALUES ";
+    for (int i = base; i < base + 200; ++i) {
+      if (i > base) {
+        il << ",";
+        ir << ",";
+      }
+      if (i % 37 == 0) {
+        il << "(" << i << ",NULL,'null_tag'," << (i % 13) << ")";
+        ir << "(" << i << ",NULL,'null_tag'," << (i % 7) << ")";
+      } else {
+        // Skewed hot key 0 for 25% of rows + distributed keys -30..79.
+        const int64_t kl = (i % 4 == 0) ? 0 : ((i % 110) - 30);
+        const int64_t kr = (i % 4 == 0) ? 0 : ((i % 90) - 30);
+        il << "(" << i << "," << kl << ",'t" << (i % 7) << "',"
+           << ((i % 23) + 1) << ")";
+        ir << "(" << i << "," << kr << ",'t" << (i % 5) << "',"
+           << ((i % 17) + 1) << ")";
+      }
+    }
+    exec_dml(il.str());
+    exec_dml(ir.str());
+  }
+  exec_dml("ANALYZE TABLE a4_l");
+  exec_dml("ANALYZE TABLE a4_r");
+
+  auto run_q = [&](const std::string& sql, std::string* explain_out = nullptr) {
+    auto ro = db->BeginReadOnlyContext();
+    auto qor = eng.Prepare(ro, sql);
+    EXPECT_TRUE(qor.HasValue()) << sql << ": " << eng.LastError();
+    std::vector<Row> rows;
+    if (qor.HasValue()) {
+      rows = DrainExecutor(qor.Value().get());
+      EXPECT_EQ(qor.Value()->GetStatus(), Status::kSuccess) << sql;
+    }
+    EXPECT_EQ(ro.Abort(), Status::kSuccess);
+    if (explain_out != nullptr) {
+      auto eo = db->BeginReadOnlyContext();
+      auto eor = eng.Prepare(eo, "EXPLAIN ANALYZE " + sql);
+      EXPECT_TRUE(eor.HasValue()) << sql << ": " << eng.LastError();
+      if (eor.HasValue()) {
+        std::ostringstream oss;
+        for (const Row& r : DrainExecutor(eor.Value().get())) {
+          oss << r.ToString() << "\n";
+        }
+        EXPECT_EQ(eor.Value()->GetStatus(), Status::kSuccess) << sql;
+        *explain_out = oss.str();
+      }
+      EXPECT_EQ(eo.Abort(), Status::kSuccess);
+    }
+    return rows;
+  };
+  auto sorted_rows = [](std::vector<Row> rows) {
+    std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) {
+      return a.ToString() < b.ToString();
+    });
+    return rows;
+  };
+
+  struct Case {
+    std::string sql;
+    bool expect_join_chain;
+    bool ordered;
+  };
+  const std::vector<Case> cases = {
+      // Root-stage GroupAgg after INNER JOIN (no ORDER BY).
+      {"SELECT l.k, COUNT(*), SUM(l.v + r.w) FROM a4_l l JOIN a4_r r "
+       "ON l.k = r.k GROUP BY l.k",
+       true, false},
+      // Non-root GroupAgg after INNER JOIN (with ORDER BY + HAVING +
+      // COUNT(DISTINCT ...)).
+      {"SELECT l.k, COUNT(*), SUM(l.v * r.w), COUNT(DISTINCT r.tag) "
+       "FROM a4_l l JOIN a4_r r ON l.k = r.k "
+       "GROUP BY l.k HAVING COUNT(*) > 5 ORDER BY l.k",
+       true, true},
+      // Grouping on the RIGHT join key of an INNER JOIN.
+      {"SELECT r.k, SUM(l.v + r.w) FROM a4_l l JOIN a4_r r "
+       "ON l.k = r.k GROUP BY r.k ORDER BY r.k",
+       true, true},
+      // Superset GROUP BY (K_join ⊂ K_down) with post-join WHERE filter.
+      {"SELECT l.k, l.tag, SUM(l.v + r.w) FROM a4_l l JOIN a4_r r "
+       "ON l.k = r.k WHERE l.v + r.w > 12 "
+       "GROUP BY l.k, l.tag ORDER BY l.k, l.tag",
+       true, true},
+      // LEFT OUTER JOIN grouped by LEFT key (NULL keys + unmatched left rows).
+      {"SELECT l.k, COUNT(*), SUM(COALESCE(r.w, 0)) FROM a4_l l "
+       "LEFT OUTER JOIN a4_r r ON l.k = r.k "
+       "GROUP BY l.k ORDER BY l.k NULLS FIRST",
+       true, true},
+      // LEFT OUTER JOIN grouped by RIGHT key: must fail closed and still match.
+      {"SELECT r.k, COUNT(*), SUM(l.v) FROM a4_l l "
+       "LEFT OUTER JOIN a4_r r ON l.k = r.k "
+       "GROUP BY r.k ORDER BY r.k NULLS FIRST",
+       false, true},
+      // HashJoin -> SELECT DISTINCT (K_join ⊆ K_down).
+      {"SELECT DISTINCT l.k, r.tag FROM a4_l l JOIN a4_r r ON l.k = r.k "
+       "ORDER BY l.k, r.tag",
+       true, true},
+      // Empty build table INNER JOIN (fast short-circuit) and LEFT OUTER JOIN.
+      {"SELECT l.k, COUNT(*) FROM a4_l l JOIN a4_empty r ON l.k = r.k "
+       "GROUP BY l.k ORDER BY l.k",
+       true, true},
+      {"SELECT l.k, COUNT(*), SUM(COALESCE(r.w, 0)) FROM a4_l l "
+       "LEFT OUTER JOIN a4_empty r ON l.k = r.k "
+       "GROUP BY l.k ORDER BY l.k NULLS FIRST",
+       true, true},
+  };
+
+  for (const Case& tc : cases) {
+    const auto mem_rows = run_q(tc.sql);
+    std::string explain_text;
+    std::vector<Row> chain_rows;
+    {
+      TestKnobsGuard spill_guard(size_t{96} << 10, /*always_spill=*/true);
+      chain_rows = run_q(tc.sql, &explain_text);
+    }
+    if (tc.ordered) {
+      EXPECT_EQ(chain_rows, mem_rows) << tc.sql;
+    } else {
+      EXPECT_EQ(sorted_rows(chain_rows), sorted_rows(mem_rows)) << tc.sql;
+    }
+    if (tc.expect_join_chain) {
+      EXPECT_NE(explain_text.find("JoinPartitionChain("), std::string::npos)
+          << tc.sql << "\n"
+          << explain_text;
+      EXPECT_NE(explain_text.find("partition_chains=1/"), std::string::npos)
+          << tc.sql << "\n"
+          << explain_text;
+    } else {
+      EXPECT_EQ(explain_text.find("JoinPartitionChain("), std::string::npos)
+          << tc.sql << "\n"
+          << explain_text;
+    }
+  }
+
+  // Pass 2: Consecutive GroupAgg -> Distinct manual PipelineGraph (without
+  // pre-populated graph.partition_chains) auto-wires under tight memory.
+  const Schema in_s(
+      "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  const Schema agg_s(
+      "a", {Column("k", ValueType::kInt64), Column("s", ValueType::kInt64)});
+  std::vector<Row> input_rows;
+  input_rows.reserve(400);
+  for (int i = 0; i < 400; ++i) {
+    input_rows.emplace_back(
+        std::vector<Value>{Value(static_cast<int64_t>(i % 40)), Value(i)});
+  }
+  auto run_manual_chain = [&](bool constrained, std::string* explain_out) {
+    PipelineGraph g;
+    g.output_schema = agg_s;
+    g.requested_dop = 1;
+    auto def0 = std::make_shared<DeferredPipelineSource>("AggOut");
+    def0->SetUpstreamStageId(0);
+    g.stages.push_back(PipelineStage{
+        .id = 0,
+        .name = "Agg",
+        .source = std::make_shared<RowVectorSource>(input_rows),
+        .operators = {},
+        .sink = std::make_shared<OocGroupAggSink>(
+            in_s, std::vector<Expression>{ColumnValueExp("k")},
+            std::vector<Expression>{AggregateExpressionExp(
+                AggregationType::kSum, ColumnValueExp("v"))},
+            agg_s, "GroupAgg"),
+        .output_binding = def0,
+    });
+    g.stages.push_back(PipelineStage{
+        .id = 1,
+        .name = "Dist",
+        .source = def0,
+        .operators = {},
+        .sink = std::make_shared<OocDistinctSink>(
+            agg_s, std::vector<slot_t>{0, 1}, "Distinct"),
+        .output_binding = nullptr,
+    });
+    auto ro = db->BeginReadOnlyContext();
+    std::optional<TestKnobsGuard> guard;
+    if (constrained) {
+      guard.emplace(size_t{64} << 10, /*always_spill=*/true);
+    }
+    PipelineExecutor exec(&ro, std::move(g));
+    std::vector<Row> out = DrainExecutor(&exec);
+    EXPECT_EQ(exec.GetStatus(), Status::kSuccess);
+    if (explain_out != nullptr) *explain_out = exec.ExplainPipeline();
+    EXPECT_EQ(ro.Abort(), Status::kSuccess);
+    return sorted_rows(std::move(out));
+  };
+
+  const auto manual_mem = run_manual_chain(false, nullptr);
+  std::string manual_explain;
+  const auto manual_chained = run_manual_chain(true, &manual_explain);
+
+  EXPECT_EQ(manual_chained, manual_mem);
+  EXPECT_EQ(manual_chained.size(), 40U);
+  EXPECT_NE(manual_explain.find("partition_chains=1/"), std::string::npos)
+      << manual_explain;
+  EXPECT_NE(manual_explain.find("PartitionWiseChain("), std::string::npos)
+      << manual_explain;
+}
+
 }  // namespace
 }  // namespace tinylamb
