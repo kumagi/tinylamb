@@ -480,6 +480,7 @@ class PipelineSource {
       TileView* out, size_t max_rows = kDefaultVectorSize) {
     return NextTile(ctx, arena, out, max_rows);
   }
+  virtual void ReleaseParallelWorker(size_t /*worker_id*/) noexcept {}
   // Called once after Open and before dispatching any workers. A source
   // can decline without allocating auxiliary state for ordinary readers.
   virtual StatusOr<bool> PrepareMultiplicity(PipelineContext*) { return false; }
@@ -820,6 +821,11 @@ class DeferredPipelineSource final : public PipelineSource {
   StatusOr<bool> NextTileParallel(PipelineContext* ctx, size_t worker_id,
                                   TileArena& arena, TileView* out,
                                   size_t max_rows) override;
+  void ReleaseParallelWorker(size_t worker_id) noexcept override {
+    if (bound_ != nullptr) {
+      bound_->ReleaseParallelWorker(worker_id);
+    }
+  }
   StatusOr<bool> PullTile(PipelineContext* ctx, std::optional<size_t> worker,
                           TileArena& arena, TileView* out, size_t limit,
                           PipelineWeights* weights) override;

@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cassert>
+#include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -1622,6 +1624,7 @@ class OocAdaptiveHashProbeSource final : public PipelineSource {
   StatusOr<bool> NextTileParallel(PipelineContext* ctx, size_t worker_id,
                                   TileArena& arena, TileView* out,
                                   size_t max_rows) override;
+  void ReleaseParallelWorker(size_t worker_id) noexcept override;
   [[nodiscard]] std::optional<size_t> MaxParallelWorkers(
       PipelineContext* ctx) override;
   [[nodiscard]] std::string Describe() const override { return label_; }
@@ -1711,10 +1714,47 @@ class OocAdaptiveHashProbeSource final : public PipelineSource {
   std::vector<uint32_t> serial_surrogate_ids_;
   ActiveProbeRowState active_probe_state_;
   std::string key_scratch_;
+  struct GraceReloadGate {
+    std::mutex mu;
+    std::condition_variable cv;
+    size_t active_slices{0};
+    uint64_t release_epoch{0};
+
+    [[nodiscard]] uint64_t Epoch() noexcept {
+      std::scoped_lock lock(mu);
+      return release_epoch;
+    }
+    void Acquire() noexcept {
+      std::scoped_lock lock(mu);
+      ++active_slices;
+    }
+    void Release() noexcept {
+      {
+        std::scoped_lock lock(mu);
+        if (active_slices > 0) --active_slices;
+        ++release_epoch;
+      }
+      cv.notify_all();
+    }
+    [[nodiscard]] bool WaitIfActive(uint64_t* observed_epoch) {
+      std::unique_lock lock(mu);
+      if (active_slices == 0) return false;
+      const uint64_t target =
+          observed_epoch != nullptr ? *observed_epoch : release_epoch;
+      if (release_epoch == target) {
+        cv.wait_for(lock, std::chrono::milliseconds(5), [&] {
+          return release_epoch != target || active_slices == 0;
+        });
+      }
+      if (observed_epoch != nullptr) *observed_epoch = release_epoch;
+      return true;
+    }
+  };
   Status PublishGrace(PipelineContext* ctx);
   std::mutex grace_producer_mu_;
   std::atomic<bool> grace_published_{false};
   Status grace_error_{Status::kSuccess};
+  GraceReloadGate grace_reload_gate_;
   GraceWork grace_;
   std::unique_ptr<HybridGraceProbeState> hybrid_state_;
   std::unique_ptr<StarProbeChain> star_chain_;

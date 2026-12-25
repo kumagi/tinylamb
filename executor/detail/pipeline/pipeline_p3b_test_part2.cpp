@@ -22754,5 +22754,179 @@ TEST(PipelineP3bTest,
   EXPECT_EQ(u_fin.GetStatus().GetCode(), StatusCode::kIsInfinity);
 }
 
+TEST(PipelineP3bTest, GraceParallelTightGrantFirstRowReservationStress) {
+  const Schema build_schema(
+      "b",
+      {Column("id", ValueType::kInt64), Column("hi_key", ValueType::kInt64),
+       Column("val", ValueType::kInt64), Column("pad", ValueType::kVarChar)});
+  const Schema probe_schema(
+      "p", {Column("id", ValueType::kInt64), Column("pval", ValueType::kInt64),
+            Column("ppad", ValueType::kVarChar)});
+  const Schema join_schema = build_schema + probe_schema;
+  const Schema agg_out_schema("out", {Column("hi_key", ValueType::kInt64),
+                                      Column("cnt", ValueType::kInt64),
+                                      Column("sum_v", ValueType::kInt64)});
+
+  constexpr int64_t kRows = 12000;
+  constexpr int64_t kGroups = 4000;
+  std::vector<Row> build_rows;
+  std::vector<Row> probe_rows;
+  build_rows.reserve(kRows);
+  probe_rows.reserve(kRows);
+  int64_t expected_total_val = 0;
+  for (int64_t i = 0; i < kRows; ++i) {
+    const int64_t gk = i % kGroups;
+    const int64_t bv = (i % 97) + 1;
+    const int64_t pv = (i % 53) + 2;
+    expected_total_val += bv + pv;
+    build_rows.push_back(
+        Row({Value(i), Value(gk), Value(bv),
+             Value(std::string(240, static_cast<char>('a' + (i % 26))))}));
+    probe_rows.push_back(
+        Row({Value(i), Value(pv),
+             Value(std::string(240, static_cast<char>('A' + (i % 26))))}));
+  }
+
+  for (int iter = 0; iter < 3; ++iter) {
+    OocHashJoinSpec spec;
+    spec.left_schema = build_schema;
+    spec.right_schema = probe_schema;
+    spec.left_cols = {0};
+    spec.right_cols = {0};
+    spec.kind = JoinKind::kInner;
+    spec.build_left = true;
+    auto jctx = std::make_shared<OocHashJoinContext>(std::move(spec));
+    auto build_sink = std::make_shared<OocHashBuildSink>(jctx, "StressBuild");
+    auto probe_src = std::make_shared<OocAdaptiveHashProbeSource>(
+        jctx, std::make_shared<RowVectorSource>(probe_rows),
+        std::vector<std::shared_ptr<PipelineOperator>>{}, "StressProbe");
+
+    std::vector<Expression> group_keys;
+    group_keys.push_back(ColumnValueExp("hi_key"));
+    std::vector<Expression> agg_exprs;
+    agg_exprs.push_back(AggregateExpressionExp(
+        AggregationType::kCount, ConstantValueExp(Value(int64_t{1}))));
+    agg_exprs.push_back(AggregateExpressionExp(
+        AggregationType::kSum,
+        BinaryExpressionExp(ColumnValueExp("val"), BinaryOperation::kAdd,
+                            ColumnValueExp("pval"))));
+    auto agg_sink = std::make_shared<OocGroupAggSink>(
+        join_schema, std::move(group_keys), std::move(agg_exprs),
+        agg_out_schema, "StressGroupAgg");
+    auto agg_out = std::make_shared<DeferredPipelineSource>("AggOut");
+
+    PipelineGraph g;
+    g.output_schema = agg_out_schema;
+    g.requested_dop = 8;
+    g.stages.push_back(
+        PipelineStage{.id = 0,
+                      .name = "Build",
+                      .source = std::make_shared<RowVectorSource>(build_rows),
+                      .operators = {},
+                      .sink = build_sink,
+                      .output_binding = nullptr});
+    g.stages.push_back(PipelineStage{.id = 1,
+                                     .name = "ProbeAndAgg",
+                                     .source = probe_src,
+                                     .operators = {},
+                                     .sink = agg_sink,
+                                     .output_binding = agg_out});
+    g.stages.push_back(PipelineStage{.id = 2,
+                                     .name = "Root",
+                                     .source = agg_out,
+                                     .operators = {},
+                                     .sink = nullptr,
+                                     .output_binding = nullptr});
+
+    ProcessMemoryBudget& mb = ProcessMemoryBudget::Global();
+    mb.ResetForTest(32ULL << 20, 32ULL << 20, 32ULL << 20, false);
+    const ScopeExit mb_guard([&mb] { mb.ResetForTest(0); });
+    QueryMemoryCoordinator coord(&mb);
+    // Tight 4 MiB grant under 8 parallel workers forces Grace build spill,
+    // concurrent slice reloads, and concurrent downstream GroupAgg spill.
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          coord.AcquireGrant(4ULL << 20, 256ULL << 10));
+    PipelineRunner runner(nullptr, std::move(g), std::move(grant));
+    std::vector<Row> actual;
+    while (true) {
+      TileView tile;
+      if (runner.NextTile(&tile) == 0) break;
+      for (uint32_t i = 0; i < tile.Size(); ++i) {
+        actual.push_back(tile.RowAt(i));
+      }
+    }
+
+    ASSERT_EQ(runner.GetStatus(), Status::kSuccess) << "iter=" << iter;
+    EXPECT_TRUE(jctx->spilled) << "iter=" << iter;
+    EXPECT_GE(runner.Metrics().effective_dop, 2U) << "iter=" << iter;
+    EXPECT_EQ(actual.size(), static_cast<size_t>(kGroups)) << "iter=" << iter;
+    int64_t total_cnt = 0;
+    int64_t total_val = 0;
+    for (const Row& r : actual) {
+      total_cnt += r[1].AsInt64();
+      total_val += r[2].AsInt64();
+    }
+    EXPECT_EQ(total_cnt, kRows) << "iter=" << iter;
+    EXPECT_EQ(total_val, expected_total_val) << "iter=" << iter;
+  }
+
+  // Also stress 8T tight-grant Grace HashJoin as a parallel root stage.
+  for (int iter = 0; iter < 2; ++iter) {
+    OocHashJoinSpec spec;
+    spec.left_schema = build_schema;
+    spec.right_schema = probe_schema;
+    spec.left_cols = {0};
+    spec.right_cols = {0};
+    spec.kind = JoinKind::kInner;
+    spec.build_left = true;
+    auto jctx = std::make_shared<OocHashJoinContext>(std::move(spec));
+    auto build_sink = std::make_shared<OocHashBuildSink>(jctx, "RootBuild");
+    auto probe_src = std::make_shared<OocAdaptiveHashProbeSource>(
+        jctx, std::make_shared<RowVectorSource>(probe_rows),
+        std::vector<std::shared_ptr<PipelineOperator>>{}, "RootProbe");
+
+    PipelineGraph g;
+    g.output_schema = join_schema;
+    g.requested_dop = 8;
+    g.stages.push_back(
+        PipelineStage{.id = 0,
+                      .name = "Build",
+                      .source = std::make_shared<RowVectorSource>(build_rows),
+                      .operators = {},
+                      .sink = build_sink,
+                      .output_binding = nullptr});
+    g.stages.push_back(PipelineStage{.id = 1,
+                                     .name = "RootProbe",
+                                     .source = probe_src,
+                                     .operators = {},
+                                     .sink = nullptr,
+                                     .output_binding = nullptr});
+
+    ProcessMemoryBudget& mb = ProcessMemoryBudget::Global();
+    mb.ResetForTest(32ULL << 20, 32ULL << 20, 32ULL << 20, false);
+    const ScopeExit mb_guard([&mb] { mb.ResetForTest(0); });
+    QueryMemoryCoordinator coord(&mb);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          coord.AcquireGrant(4ULL << 20, 256ULL << 10));
+    PipelineRunner runner(nullptr, std::move(g), std::move(grant));
+    size_t row_count = 0;
+    int64_t val_sum = 0;
+    while (true) {
+      TileView tile;
+      if (runner.NextTile(&tile) == 0) break;
+      for (uint32_t i = 0; i < tile.Size(); ++i) {
+        const Row r = tile.RowAt(i);
+        ++row_count;
+        val_sum += r[2].AsInt64() + r[5].AsInt64();
+      }
+    }
+
+    ASSERT_EQ(runner.GetStatus(), Status::kSuccess) << "root_iter=" << iter;
+    EXPECT_TRUE(jctx->spilled) << "root_iter=" << iter;
+    EXPECT_EQ(row_count, static_cast<size_t>(kRows)) << "root_iter=" << iter;
+    EXPECT_EQ(val_sum, expected_total_val) << "root_iter=" << iter;
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

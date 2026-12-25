@@ -10486,6 +10486,7 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
   SpillStore::LifetimeTokenHandle spill_store_alive;
   const Spec* spec{nullptr};
   BatchCache* grant_cache{nullptr};
+  GraceReloadGate* reload_gate{nullptr};
   std::vector<SpillSegmentId> build_segs;
   SpillSegmentId probe_seg{kInvalidSeg};
   std::unique_ptr<SpillSegmentReader> build_slice_reader, probe_reader;
@@ -10508,9 +10509,9 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
   KeyMode key_mode{KeyMode::kBytes};
   Vt int_key_type{Vt::kInt64};
   bool any_null_safe{false}, build_has_null_key{false},
-      chunked_skew_mode{false}, build_eof{false}, probe_pass_eof{false},
-      draining_unmatched_build{false}, emitting_unmatched_probe_pass{false},
-      finished{false};
+      chunked_skew_mode{false}, enforce_budget_cap{false}, slice_active{false},
+      build_eof{false}, probe_pass_eof{false}, draining_unmatched_build{false},
+      emitting_unmatched_probe_pass{false}, finished{false};
 
   ooc::PartitionState slice;
   [[nodiscard]] MarkBuildFacts Facts() const noexcept {
@@ -10532,6 +10533,12 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
     FreeContainer(slice_build_matched);
     slice_index = PipelineJoinHashIndex();
     ReleaseCache(grant_cache);
+    if (slice_active) {
+      slice_active = false;
+      if (reload_gate != nullptr) {
+        reload_gate->Release();
+      }
+    }
   }
 
   ~GracePartitionCursor() {
@@ -10659,9 +10666,48 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
           full = true;
           break;
         }
+        if (!chunked_skew_mode && enforce_budget_cap &&
+            !slice_build_rows.empty() &&
+            (WillAdd2Exceed(slice_b, rb, ni, avail) ||
+             need + bm_bytes > budget_bytes)) {
+          if (!KeepProbeUnmatched(*spec) &&
+              (spec->build_left || spec->kind != JoinKind::kSemi)) {
+            chunked_skew_mode = true;
+            full = true;
+            break;
+          }
+          return StatusError(Sc::kMemoryLimitExceeded,
+                             "slice index grant exhausted");
+        }
         if (grant_cache != nullptr && need + bm_bytes > res_b) {
           const size_t d = (need + bm_bytes) - res_b;
-          if (!grant_cache->Reserve(d)) {
+          bool reserved = false;
+          if (slice_build_rows.empty() && reload_gate != nullptr) {
+            uint64_t epoch = reload_gate->Epoch();
+            size_t stalled_waits = 0;
+            while (true) {
+              if (grant_cache->Reserve(d)) {
+                reserved = true;
+                break;
+              }
+              ReleaseCache(grant_cache);
+              RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+              const uint64_t prev_epoch = epoch;
+              if (!reload_gate->WaitIfActive(&epoch)) {
+                break;
+              }
+              if (epoch == prev_epoch) {
+                if (++stalled_waits >= 4U) {
+                  break;
+                }
+              } else {
+                stalled_waits = 0;
+              }
+            }
+          } else {
+            reserved = grant_cache->Reserve(d);
+          }
+          if (!reserved) {
             if (!slice_build_rows.empty()) {
               if (chunked_skew_mode) {
                 full = true;
@@ -10676,6 +10722,10 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
             }
             return StatusError(Sc::kMemoryLimitExceeded,
                                "slice index grant exhausted");
+          }
+          if (!slice_active && reload_gate != nullptr) {
+            slice_active = true;
+            reload_gate->Acquire();
           }
           res_b += d;
         }
@@ -10764,6 +10814,7 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
     build_eof = reached_eof &&
                 (pending_build_row >= pending_build_tile.Size()) &&
                 pending_build_skip_rows == 0;
+    FlushUnusedCache(grant_cache);
     reload.Commit();
     return Status::kSuccess;
   }
@@ -11303,7 +11354,9 @@ Status OocAdaptiveHashProbeSource::OpenNextPartitionPair(PipelineContext* ctx,
     cur->probe_seg = pair.probe_seg;
     cur->probe_row_count = pair.probe_rows;
     cur->chunked_skew_mode = skew;
+    cur->enforce_budget_cap = (work.shares > 1 && budget > 0);
     cur->grant_cache = cache;
+    cur->reload_gate = work.shares > 1 ? &grace_reload_gate_ : nullptr;
     return cur;
   };
   auto detach = [](GracePartitionCursor& cur) {
@@ -11362,11 +11415,39 @@ Status OocAdaptiveHashProbeSource::OpenNextPartitionPair(PipelineContext* ctx,
       const bool unknown_bits =
           spec.mark_null_aware && spec.residual_predicate != nullptr;
       const uint64_t charge = unknown_bits ? mbytes * 2 : mbytes;
-      if (cache != nullptr && charge > 0 &&
-          !cache->Reserve(static_cast<size_t>(charge))) {
-        detach(*cur);
-        return StatusError(StatusCode::kMemoryLimitExceeded,
-                           "OOC hash join: probe match bitmap grant exhausted");
+      if (cache != nullptr && charge > 0) {
+        bool reserved = false;
+        if (work.shares > 1) {
+          uint64_t epoch = grace_reload_gate_.Epoch();
+          size_t stalled_waits = 0;
+          while (true) {
+            if (cache->Reserve(static_cast<size_t>(charge))) {
+              reserved = true;
+              break;
+            }
+            ReleaseCache(cache);
+            RETURN_IF_FAIL(ctx->CheckCancelled());
+            const uint64_t prev_epoch = epoch;
+            if (!grace_reload_gate_.WaitIfActive(&epoch)) {
+              break;
+            }
+            if (epoch == prev_epoch) {
+              if (++stalled_waits >= 4U) {
+                break;
+              }
+            } else {
+              stalled_waits = 0;
+            }
+          }
+        } else {
+          reserved = cache->Reserve(static_cast<size_t>(charge));
+        }
+        if (!reserved) {
+          detach(*cur);
+          return StatusError(
+              StatusCode::kMemoryLimitExceeded,
+              "OOC hash join: probe match bitmap grant exhausted");
+        }
       }
       cur->probe_matched_bits.assign(static_cast<size_t>(mbytes), 0);
       if (unknown_bits) {
@@ -11729,10 +11810,16 @@ std::optional<size_t> OocAdaptiveHashProbeSource::MaxParallelWorkers(
 Status OocAdaptiveHashProbeSource::PublishGrace(PipelineContext* ctx) {
   const size_t owners =
       std::min(parallel_workers_.size(), grace_.pending.size());
+  const size_t share_budget =
+      GraceReloadBudget(ActiveBudget(*join_ctx_, ctx), owners);
+  const size_t refill =
+      owners > 1
+          ? ComputeOocGrantRefillBytes(share_budget, /*min_b=*/4096)
+          : ComputeOocGrantRefillBytes(ctx->OperatorBudgetBytes(), 16384);
   for (size_t w = 0; w < owners; ++w) {
     auto& work = parallel_workers_[w]->grace;
     work.shares = owners;
-    EnsureCache(ctx, work.cache);
+    work.cache.emplace(&ctx->grant, refill);
     RETURN_IF_FAIL(ReservePairs(work.pending,
                                 (grace_.pending.size() + owners - 1) / owners));
   }
@@ -11974,6 +12061,16 @@ StatusOr<bool> OocAdaptiveHashProbeSource::NextTileParallel(
     PipelineContext* ctx, size_t worker_id, TileArena& arena, TileView* out,
     size_t max_rows) {
   return PullTile(ctx, worker_id, arena, out, max_rows, nullptr);
+}
+
+void OocAdaptiveHashProbeSource::ReleaseParallelWorker(
+    size_t worker_id) noexcept {
+  if (worker_id >= parallel_workers_.size() || !parallel_workers_[worker_id]) {
+    return;
+  }
+  GraceWork& work = parallel_workers_[worker_id]->grace;
+  work.cursor.reset();
+  ReleaseCache(CachePtr(work.cache));
 }
 StatusOr<bool> OocAdaptiveHashProbeSource::NextTile(PipelineContext* ctx,
                                                     TileArena& arena,

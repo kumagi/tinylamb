@@ -562,6 +562,35 @@ class ScopedRenderExecutor {
 }  // namespace
 
 namespace {
+struct ParallelReclaimSignal {
+  std::atomic<uint64_t> requested_epoch{0};
+  std::mutex mu;
+  std::condition_variable cv;
+  uint64_t completed_epoch{0};
+
+  uint64_t Request() noexcept {
+    return requested_epoch.fetch_add(1, std::memory_order_acq_rel) + 1;
+  }
+  void NotifyCompleted() noexcept {
+    {
+      std::scoped_lock lock(mu);
+      ++completed_epoch;
+    }
+    cv.notify_all();
+  }
+  uint64_t CompletedEpoch() noexcept {
+    std::scoped_lock lock(mu);
+    return completed_epoch;
+  }
+  void WaitForProgress(uint64_t prev_completed) {
+    std::unique_lock lock(mu);
+    if (completed_epoch == prev_completed) {
+      cv.wait_for(lock, std::chrono::milliseconds(2),
+                  [&] { return completed_epoch != prev_completed; });
+    }
+  }
+};
+
 struct BatchFrame {
   PipelineContext* ctx;
   std::span<const OpPtr> ops;
@@ -586,6 +615,9 @@ struct BatchFrame {
   size_t remaining{};
   bool* retry_pull{};
   bool* grow_retried{};
+  size_t* parallel_pull_retries{};
+  ParallelReclaimSignal* reclaim_signal{};
+  uint64_t* handled_spill_epoch{};
   PipelineWeights* weights{};
 
   StatusOr<bool> Begin(uint32_t) {
@@ -635,6 +667,7 @@ struct BatchFrame {
     }
     if (retry_pull) *retry_pull = false;
     if (grow_retried) *grow_retried = false;
+    if (parallel_pull_retries) *parallel_pull_retries = 0;
     pulled = next.Value();
     source_eof = !pulled && !skipped;
     if (pulled) {
@@ -756,13 +789,23 @@ struct BatchFrame {
   StatusOr<bool> Yield(uint32_t) {
     if (sink) {
       if (*exhausted) stop->store(true, std::memory_order_release);
-      if (!batch->Empty() && ctx->grant.SpillRequested()) {
+      const uint64_t req_epoch =
+          reclaim_signal
+              ? reclaim_signal->requested_epoch.load(std::memory_order_acquire)
+              : 0;
+      const bool peer_spill = reclaim_signal && handled_spill_epoch &&
+                              req_epoch != *handled_spill_epoch;
+      if ((!batch->Empty() && ctx->grant.SpillRequested()) || peer_spill) {
         batch->Reset();
         scratch->Reset();
         arena->ReleaseAll();
         for (const auto& op : ops) op->ReleaseScratch();
         RETURN_IF_FAIL(ctx->Reclaim(
             *sink, source_mu ? std::optional{worker} : std::nullopt));
+        if (peer_spill) {
+          *handled_spill_epoch = req_epoch;
+          reclaim_signal->NotifyCompleted();
+        }
       }
     }
     if (*exhausted) return true;
@@ -1889,6 +1932,8 @@ struct StageTask {
   Status status{Status::kSuccess};
   bool retry_pull{false};
   bool grow_retried{false};
+  size_t parallel_pull_retries{0};
+  uint64_t handled_spill_epoch{0};
   bool source_eof{}, early_stop{};
 };
 
@@ -1903,6 +1948,7 @@ struct StageFrame {
   std::vector<StageTask> tasks;
   std::mutex source_mu;
   std::atomic<bool> stop{};
+  ParallelReclaimSignal reclaim_signal;
   using SharedScalar = PipelineEvaluationContext::SharedScalar;
   using SharedScalarPool = PipelineEvaluationContext::SharedScalarPool;
   std::unique_ptr<SharedScalarPool> shared;
@@ -2067,12 +2113,45 @@ struct StageFrame {
     frame.remaining = 32;
     frame.retry_pull = &task.retry_pull;
     frame.grow_retried = &task.grow_retried;
+    if (dop > 1) {
+      frame.parallel_pull_retries = &task.parallel_pull_retries;
+      frame.reclaim_signal = &reclaim_signal;
+      frame.handled_spill_epoch = &task.handled_spill_epoch;
+    }
     code->Run(&frame, kBatchCalls);
     if (!frame.status.ok()) {
-      // Retry only an uncommitted serial pull. Never replay a consumer.
-      if (!frame.failed_pull || dop != 1 ||
+      // Retry only an uncommitted pull on OOM. Never replay a consumer.
+      if (!frame.failed_pull ||
           frame.status.GetCode() != StatusCode::kMemoryLimitExceeded)
         return frame.status;
+      if (dop > 1) {
+        constexpr size_t kMaxParallelPullRetries = 64;
+        if (task.parallel_pull_retries >= kMaxParallelPullRetries) {
+          return frame.status;
+        }
+        task.batch.Reset();
+        task.scratch.Reset();
+        task.arena.ReleaseAll();
+        if (task.eval) task.eval->ClearCache();
+        for (const auto& op : ops) op->ReleaseScratch();
+        const uint64_t prev_done = reclaim_signal.CompletedEpoch();
+        const uint64_t cur_req =
+            reclaim_signal.requested_epoch.load(std::memory_order_acquire);
+        const uint64_t target_req = (task.parallel_pull_retries == 0 ||
+                                     task.handled_spill_epoch == cur_req)
+                                        ? reclaim_signal.Request()
+                                        : cur_req;
+        RETURN_IF_FAIL(ctx->Reclaim(
+            *stage->sink, id, PipelineContext::ReclaimCause::kFailedPull));
+        task.handled_spill_epoch = target_req;
+        reclaim_signal.NotifyCompleted();
+        ++task.parallel_pull_retries;
+        if (task.parallel_pull_retries > 1) {
+          RETURN_IF_FAIL(ctx->CheckCancelled());
+          reclaim_signal.WaitForProgress(prev_done);
+        }
+        return !stop.load(std::memory_order_acquire);
+      }
       const bool can_grow =
           !task.grow_retried && !task.retry_pull &&
           ctx->grant.AllowAutoGrow() && !ctx->grant.Unlimited() &&
@@ -2369,6 +2448,13 @@ Status PipelineRunner::ExecuteBlockingStages(
         if (!slot.status.ok())
           frame.stop.store(true, std::memory_order_release);
         if (!again) {
+          if (frame.parallel_pull && frame.stage->source) {
+            frame.stage->source->ReleaseParallelWorker(job->lane);
+          }
+          if (frame.dop > 1 && frame.reclaim_signal.requested_epoch.load(
+                                   std::memory_order_relaxed) > 0) {
+            frame.reclaim_signal.NotifyCompleted();
+          }
           slot.batch.Reset();
           slot.scratch.Reset();
           slot.arena.ReleaseAll();
@@ -4366,6 +4452,9 @@ size_t PipelineRunner::PullTile(TileView* destination, size_t max_rows,
                 Transaction::ThreadStatementDeadlineNs();
             std::vector<Status> worker_statuses(root_parallel_dop_,
                                                 Status::kSuccess);
+            std::vector<Status> deferred_oom(root_parallel_dop_,
+                                             Status::kSuccess);
+            std::atomic<bool> any_wave_progress{false};
             std::atomic<bool> stop_wave{false};
             const Status wave_st =
                 RunParallelTasks(root_parallel_dop_, [&](size_t worker_id) {
@@ -4382,30 +4471,67 @@ size_t PipelineRunner::PullTile(TileView* destination, size_t max_rows,
                   TileView batch;
                   TileView scratch;
                   bool exhausted = false;
-                  BatchFrame frame{
-                      ctx_.get(),         root_worker_ops_[worker_id],
-                      &worker_arena,      &batch,
-                      &scratch,           &exhausted,
-                      root_source_.get(), nullptr,
-                      worker_id,          true};
-                  frame.stop = &stop_wave;
-                  frame.output = &root_outputs_[worker_id];
-                  frame.budget = budget;
-                  frame.remaining = kBatchesPerWorkerWave;
-                  root_code_->Run(&frame, kBatchCalls);
-                  if (!frame.pulled || exhausted)
-                    root_workers_[worker_id] = frame.source_eof && !exhausted
-                                                   ? PullState::kEof
-                                                   : PullState::kStopped;
-                  const auto& run_st = frame.status;
-                  if (!run_st.ok()) {
-                    worker_statuses[worker_id] = run_st;
+                  auto run_once = [&]() {
+                    batch.Reset();
+                    scratch.Reset();
+                    worker_arena.Reset();
+                    exhausted = false;
+                    BatchFrame frame{
+                        ctx_.get(),         root_worker_ops_[worker_id],
+                        &worker_arena,      &batch,
+                        &scratch,           &exhausted,
+                        root_source_.get(), nullptr,
+                        worker_id,          true};
+                    frame.stop = &stop_wave;
+                    frame.output = &root_outputs_[worker_id];
+                    frame.budget = budget;
+                    frame.remaining = kBatchesPerWorkerWave;
+                    root_code_->Run(&frame, kBatchCalls);
+                    return frame;
+                  };
+                  BatchFrame frame = run_once();
+                  if (!frame.status.ok() && frame.failed_pull &&
+                      frame.status.GetCode() ==
+                          StatusCode::kMemoryLimitExceeded &&
+                      root_outputs_[worker_id] != nullptr) {
+                    worker_arena.ReleaseAll();
+                    const Status sp = root_outputs_[worker_id]->ForceSpill();
+                    if (sp.ok()) {
+                      frame = run_once();
+                    }
+                  }
+                  if (frame.status.ok()) {
+                    if (frame.pulled ||
+                        (root_outputs_[worker_id] != nullptr &&
+                         root_outputs_[worker_id]->RowCount() > 0)) {
+                      any_wave_progress.store(true, std::memory_order_relaxed);
+                    }
+                    if (!frame.pulled || exhausted) {
+                      root_workers_[worker_id] = frame.source_eof && !exhausted
+                                                     ? PullState::kEof
+                                                     : PullState::kStopped;
+                      if (root_source_) {
+                        root_source_->ReleaseParallelWorker(worker_id);
+                      }
+                      any_wave_progress.store(true, std::memory_order_relaxed);
+                    }
+                  } else if (frame.failed_pull &&
+                             frame.status.GetCode() ==
+                                 StatusCode::kMemoryLimitExceeded) {
+                    deferred_oom[worker_id] = frame.status;
+                  } else {
+                    worker_statuses[worker_id] = frame.status;
                     stop_wave.store(true, std::memory_order_release);
                   }
                 });
             RETURN_IF_FAIL(wave_st);
             for (const Status& st : worker_statuses) {
               RETURN_IF_FAIL(st);
+            }
+            if (!any_wave_progress.load(std::memory_order_relaxed)) {
+              for (const Status& st : deferred_oom) {
+                RETURN_IF_FAIL(st);
+              }
             }
             for (size_t id = 0; id < root_parallel_dop_; ++id) {
               if (root_workers_[id] != PullState::kReading)
