@@ -7963,4 +7963,172 @@ TEST(ExpressionRewriteTest, DivSargableOverSqlEngine) {
   EXPECT_FALSE(sql.Succeeds("SELECT COUNT(*) FROM t WHERE DIV(x, 0) = 1"));
 }
 
+TEST(ExpressionRewriteTest, InequalityClosureDerivesBoundsEqualitiesFalse) {
+  using BO = BinaryOperation;
+  Column ci_col("ci", ValueType::kVarChar);
+  ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  Column cj_col("cj", ValueType::kVarChar);
+  cj_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  Column u_col("u", ValueType::kInt64);
+  u_col.SetUnsigned(true);
+  const Schema schema(
+      "t",
+      {Column("x", ValueType::kInt64), Column("y", ValueType::kInt64),
+       Column("z", ValueType::kInt64), Column("d", ValueType::kDouble),
+       Column("e", ValueType::kDouble), ci_col, cj_col, u_col,
+       Column("s", ValueType::kVarChar), Column("w", ValueType::kVarChar)});
+  ExpressionRewriter rw(ExpressionRuleSet::Default());
+  rw.set_schema(&schema);
+  const Expression x = ColumnValueExp("x");
+  const Expression y = ColumnValueExp("y");
+  const Expression z = ColumnValueExp("z");
+  const auto i64 = [](int64_t v) { return ConstantValueExp(Value(v)); };
+  const auto cmp = [](const Expression& l, BO op, const Expression& r) {
+    return BinaryExpressionExp(l, op, r);
+  };
+  const auto all = [](std::vector<Expression> parts) {
+    Expression acc = parts.front();
+    for (size_t i = 1; i < parts.size(); ++i) {
+      acc = BinaryExpressionExp(acc, BinaryOperation::kAnd, parts[i]);
+    }
+    return acc;
+  };
+  const auto pred = [&](const Expression& e) {
+    return rw.Rewrite(e, RewriteContext::kPredicate);
+  };
+  const auto is_false = [](const Expression& e) {
+    return e->Type() == TypeTag::kConstantValue &&
+           !e->AsConstantValue().GetValue().IsNull() &&
+           !e->AsConstantValue().GetValue().Truthy();
+  };
+  const auto has = [](const Expression& e, const Expression& part) {
+    return e->ToString().find(part->ToString()) != std::string::npos;
+  };
+  std::vector<Row> rows;
+  const std::vector<Value> grid = {
+      Value(),           Value(int64_t{4}),  Value(int64_t{5}),
+      Value(int64_t{9}), Value(int64_t{10}), Value(int64_t{11})};
+  for (const Value& xv : grid) {
+    for (const Value& yv : grid) {
+      for (const Value& zv : grid) {
+        rows.push_back(Row({xv, yv, zv, Value(), Value(), Value(), Value(),
+                            Value(), Value(), Value()}));
+      }
+    }
+  }
+
+  const Expression chain =
+      all({cmp(x, BO::kLessThan, y), cmp(y, BO::kLessThanEquals, i64(10))});
+  const Expression chain3 =
+      all({cmp(x, BO::kLessThanEquals, y), cmp(z, BO::kGreaterThan, y),
+           cmp(z, BO::kLessThanEquals, i64(10)),
+           cmp(x, BO::kGreaterThanEquals, i64(5))});
+  const Expression antisym =
+      all({cmp(x, BO::kLessThanEquals, y), cmp(y, BO::kLessThanEquals, x)});
+  const Expression cycle =
+      all({cmp(x, BO::kLessThan, y), cmp(y, BO::kLessThanEquals, z),
+           cmp(z, BO::kLessThanEquals, x)});
+  const Expression bounds =
+      all({cmp(x, BO::kLessThan, y), cmp(x, BO::kGreaterThanEquals, i64(10)),
+           cmp(y, BO::kLessThanEquals, i64(5))});
+  const Expression eq_const =
+      all({cmp(x, BO::kEquals, y), cmp(y, BO::kEquals, i64(5))});
+
+  const Expression chain_rw = pred(chain);
+  const Expression chain3_rw = pred(chain3);
+  const Expression antisym_rw = pred(antisym);
+  const Expression cycle_rw = pred(cycle);
+  const Expression bounds_rw = pred(bounds);
+  const Expression eq_const_rw = pred(eq_const);
+
+  EXPECT_TRUE(has(chain_rw, cmp(x, BO::kLessThan, i64(10))))
+      << chain_rw->ToString();
+  EXPECT_TRUE(has(chain3_rw, cmp(x, BO::kLessThan, i64(10))))
+      << chain3_rw->ToString();
+  EXPECT_TRUE(has(chain3_rw, cmp(z, BO::kGreaterThan, i64(5))))
+      << chain3_rw->ToString();
+  EXPECT_EQ(antisym_rw->ToString(), cmp(x, BO::kEquals, y)->ToString());
+  EXPECT_TRUE(is_false(cycle_rw)) << cycle_rw->ToString();
+  EXPECT_TRUE(is_false(bounds_rw)) << bounds_rw->ToString();
+  EXPECT_TRUE(has(eq_const_rw, cmp(x, BO::kEquals, i64(5))))
+      << eq_const_rw->ToString();
+  for (const Expression& e :
+       {chain, chain3, antisym, cycle, bounds, eq_const}) {
+    const Expression once = pred(e);
+    ExpectPredParity(e, once, schema, rows);
+    EXPECT_EQ(pred(once)->ToString(), once->ToString()) << e->ToString();
+  }
+  // Value context, DOUBLE (NaN), case-insensitive collation, mixed
+  // signedness, and a possibly-throwing conjunct are left alone.
+  const Expression dbl =
+      all({cmp(ColumnValueExp("d"), BO::kLessThan, ColumnValueExp("e")),
+           cmp(ColumnValueExp("e"), BO::kLessThanEquals,
+               ConstantValueExp(Value(1.0)))});
+  const Expression ci =
+      all({cmp(ColumnValueExp("ci"), BO::kLessThan, ColumnValueExp("cj")),
+           cmp(ColumnValueExp("cj"), BO::kLessThanEquals,
+               ConstantValueExp(Value(std::string("m"))))});
+  const Expression mixed =
+      all({cmp(x, BO::kLessThan, ColumnValueExp("u")),
+           cmp(ColumnValueExp("u"), BO::kLessThanEquals,
+               ConstantValueExp(Value(int64_t{10}).WithUnsigned()))});
+  const Expression throwing =
+      all({cmp(x, BO::kLessThan, y), cmp(y, BO::kLessThanEquals, i64(10)),
+           cmp(FunctionCallExp("div", {i64(1), z}), BO::kEquals, i64(1))});
+  for (const Expression& e : {dbl, ci, mixed, throwing}) {
+    EXPECT_EQ(pred(e)->ToString(), e->ToString());
+  }
+  EXPECT_EQ(rw.Rewrite(chain, RewriteContext::kValue)->ToString(),
+            chain->ToString());
+  // Plain VARCHAR chains are byte-ordered and do derive.
+  const Expression str_chain =
+      all({cmp(ColumnValueExp("s"), BO::kLessThan, ColumnValueExp("w")),
+           cmp(ColumnValueExp("w"), BO::kLessThanEquals,
+               ConstantValueExp(Value(std::string("m"))))});
+  EXPECT_TRUE(
+      has(pred(str_chain), cmp(ColumnValueExp("s"), BO::kLessThan,
+                               ConstantValueExp(Value(std::string("m"))))))
+      << pred(str_chain)->ToString();
+}
+
+TEST(ExpressionRewriteTest, InequalityClosureOverSqlEngine) {
+  RewriteSql sql;
+  sql.Exec("CREATE TABLE t (id INT64 NOT NULL PRIMARY KEY, x INT64, y INT64);");
+  std::vector<std::pair<std::optional<int64_t>, std::optional<int64_t>>> xy;
+  std::string insert = "INSERT INTO t VALUES ";
+  int64_t id = 0;
+  for (int64_t xv = 0; xv <= 15; ++xv) {
+    for (int64_t yv = 0; yv <= 15; ++yv) {
+      const std::optional<int64_t> xo =
+          xv == 15 ? std::nullopt : std::optional<int64_t>(xv);
+      const std::optional<int64_t> yo =
+          yv == 15 ? std::nullopt : std::optional<int64_t>(yv);
+      xy.emplace_back(xo, yo);
+      insert += (id == 0 ? "(" : ", (") + std::to_string(id) + ", " +
+                (xo ? std::to_string(*xo) : std::string("NULL")) + ", " +
+                (yo ? std::to_string(*yo) : std::string("NULL")) + ")";
+      ++id;
+    }
+  }
+  sql.Exec(insert + ";");
+  const auto expect = [&](const std::string& where, auto p) {
+    int64_t want = 0;
+    for (const auto& [xo, yo] : xy) {
+      want += (xo && yo && p(*xo, *yo)) ? 1 : 0;
+    }
+    EXPECT_EQ(sql.Count(where), want) << where;
+  };
+
+  expect("x < y AND y <= 10",
+         [](int64_t a, int64_t b) { return a < b && b <= 10; });
+  expect("x <= y AND y <= x", [](int64_t a, int64_t b) { return a == b; });
+  expect("x < y AND x >= 10 AND y <= 5",
+         [](int64_t, int64_t) { return false; });
+  expect("x > y AND y >= 12",
+         [](int64_t a, int64_t b) { return a > b && b >= 12; });
+
+  const std::string plan = sql.Explain("x < y AND y <= 10");
+  EXPECT_NE(plan.find("x < 10"), std::string::npos) << plan;
+}
+
 }  // namespace tinylamb

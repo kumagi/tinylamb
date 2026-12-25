@@ -6234,6 +6234,206 @@ std::optional<SargSet> TryParseSingleTargetSarg(const E& expr, const E& target,
   return parse_conj(expr);
 }
 
+// Order closure over column-vs-column comparisons in a predicate-context
+// conjunction whose conjuncts are all non-throwing. Within one exact
+// SargDomain (same type and signedness, no implicit coercion; VARCHAR only
+// without a case-insensitive collation; DOUBLE is not a SargDomain), `x < y`,
+// `x <= y` and `x = y` are edges of a strict / non-strict order (`!=` is not).
+// The transitive closure (a) folds the conjunction to FALSE on a strict cycle
+// or when a derived constant bound empties a column's SargSet, (b) replaces a
+// direct `a <= b AND b <= a` pair with `a = b`, and (c) appends constant
+// bounds implied through the chain (`x < y AND y <= 10` -> `x < 10`) only when
+// they strictly shrink the column's existing SargSet, so a second pass is a
+// no-op and growth is bounded by 2 * kMaxOrderTerms^2 conjuncts per pass. Every
+// derived conjunct is TRUE whenever all original conjuncts are TRUE (a TRUE
+// comparison has non-NULL operands), so only TRUE vs {FALSE, NULL} is
+// preserved.
+constexpr size_t kMaxOrderTerms = 16;
+constexpr size_t kMaxOrderEdges = 64;
+
+E SargInequalityClosure(const VE& conjs,
+                        const std::vector<std::optional<SargAtom>>& atoms,
+                        const Schema& schema) {
+  struct Term {
+    E expr;
+    SargDomain dom;
+  };
+  struct Edge {
+    size_t from;
+    size_t to;
+    bool strict;
+    bool eq;
+    size_t conj;
+  };
+  std::vector<Term> terms;
+  std::vector<Edge> edges;
+  const auto term_of = [&](const E& e,
+                           const SargDomain& dom) -> std::optional<size_t> {
+    for (size_t t = 0; t < terms.size(); ++t) {
+      if (Same(terms[t].expr, e)) {
+        return terms[t].dom == dom ? std::optional<size_t>(t) : std::nullopt;
+      }
+    }
+    if (terms.size() >= kMaxOrderTerms) {
+      return std::nullopt;
+    }
+    terms.push_back({e, dom});
+    return terms.size() - 1;
+  };
+  for (size_t i = 0; i < conjs.size() && edges.size() < kMaxOrderEdges; ++i) {
+    if (atoms[i] || !HasType(conjs[i], TT::kBinaryExp)) {
+      continue;
+    }
+    const auto& bin = AsBin(conjs[i]);
+    const BO op = bin.Op();
+    if (!IsComparison(op) || op == BO::kNotEquals) {
+      continue;
+    }
+    const E& l = bin.Left();
+    const E& r = bin.Right();
+    if (!HasType(l, TT::kColumnValue) || !HasType(r, TT::kColumnValue) ||
+        Same(l, r)) {
+      continue;
+    }
+    const auto dl = ResolveSargDomain(l, schema, Collation::kNone, false);
+    const auto dr = ResolveSargDomain(r, schema, Collation::kNone, false);
+    if (!dl || !dr || *dl != *dr) {
+      continue;
+    }
+    const auto tl = term_of(l, *dl);
+    const auto tr = tl ? term_of(r, *dr) : std::nullopt;
+    if (!tl || !tr) {
+      continue;
+    }
+    const bool swap = op == BO::kGreaterThan || op == BO::kGreaterThanEquals;
+    edges.push_back({swap ? *tr : *tl, swap ? *tl : *tr,
+                     op == BO::kLessThan || op == BO::kGreaterThan,
+                     op == BO::kEquals, i});
+  }
+  if (edges.empty()) {
+    return {};
+  }
+  const size_t n = terms.size();
+  // rel[i * n + j]: 0 unknown, 1 terms[i] <= terms[j], 2 terms[i] < terms[j].
+  std::vector<uint8_t> rel(n * n, 0);
+  const auto raise = [&](size_t i, size_t j, uint8_t v) {
+    rel[(i * n) + j] = std::max(rel[(i * n) + j], v);
+  };
+  for (const Edge& e : edges) {
+    raise(e.from, e.to, e.strict ? 2 : 1);
+    if (e.eq) {
+      raise(e.to, e.from, 1);
+    }
+  }
+  for (size_t k = 0; k < n; ++k) {
+    for (size_t i = 0; i < n; ++i) {
+      for (size_t j = 0; j < n; ++j) {
+        if (rel[(i * n) + k] != 0 && rel[(k * n) + j] != 0) {
+          raise(i, j, std::max(rel[(i * n) + k], rel[(k * n) + j]));
+        }
+      }
+    }
+  }
+  for (size_t i = 0; i < n; ++i) {
+    if (rel[(i * n) + i] == 2) {
+      return Lit(Value(false));
+    }
+  }
+  std::vector<std::optional<SargSet>> sets(n);
+  for (const auto& atom : atoms) {
+    if (!atom) {
+      continue;
+    }
+    for (size_t t = 0; t < n; ++t) {
+      if (terms[t].dom == atom->domain && Same(terms[t].expr, atom->target)) {
+        sets[t] = sets[t] ? SargSet::Intersect(*sets[t], atom->set) : atom->set;
+      }
+    }
+  }
+  struct Hull {
+    std::optional<SargBound> lo;
+    std::optional<SargBound> hi;
+  };
+  std::vector<Hull> hull(n);
+  for (size_t t = 0; t < n; ++t) {
+    if (sets[t] && sets[t]->IsEmpty()) {
+      return Lit(Value(false));
+    }
+    if (sets[t]) {
+      hull[t] = {sets[t]->Intervals().front().lo,
+                 sets[t]->Intervals().back().hi};
+    }
+  }
+  VE out(conjs.begin(), conjs.end());
+  std::vector<bool> dropped(conjs.size(), false);
+  std::vector<bool> used(edges.size(), false);
+  bool changed = false;
+  for (size_t x = 0; x < edges.size(); ++x) {
+    const Edge& ex = edges[x];
+    for (size_t y = x + 1; y < edges.size() && !used[x]; ++y) {
+      const Edge& ey = edges[y];
+      if (used[y] || ex.strict || ey.strict || ex.eq || ey.eq ||
+          ex.from != ey.to || ex.to != ey.from) {
+        continue;
+      }
+      out[ex.conj] = Bin(terms[ex.from].expr, BO::kEquals, terms[ex.to].expr);
+      dropped[ey.conj] = true;
+      used[x] = used[y] = true;
+      changed = true;
+    }
+  }
+  // Appends `t op v` when it strictly shrinks t's SargSet; false if emptied.
+  const auto tighten = [&](size_t t, BO op, const Value& v) {
+    const auto d = SargSet::FromComparison(terms[t].dom, op, v);
+    if (!d) {
+      return true;
+    }
+    const SargSet base = sets[t] ? *sets[t] : SargSet::All(terms[t].dom);
+    if (SargSet::Intersect(base, d->Complement()).IsEmpty()) {
+      return true;
+    }
+    sets[t] = SargSet::Intersect(base, *d);
+    out.push_back(Bin(terms[t].expr, op, Lit(v)));
+    changed = true;
+    return !sets[t]->IsEmpty();
+  };
+  for (size_t i = 0; i < n; ++i) {
+    for (size_t j = 0; j < n; ++j) {
+      const uint8_t r = rel[(i * n) + j];
+      if (i == j || r == 0) {
+        continue;
+      }
+      // terms[i] (<|<=) terms[j]: i's lower bound flows up to j, j's upper
+      // bound flows down to i.
+      if (const auto& lo = hull[i].lo;
+          lo && !tighten(j,
+                         (r == 2 || !lo->inclusive) ? BO::kGreaterThan
+                                                    : BO::kGreaterThanEquals,
+                         lo->value)) {
+        return Lit(Value(false));
+      }
+      if (const auto& hi = hull[j].hi;
+          hi && !tighten(i,
+                         (r == 2 || !hi->inclusive) ? BO::kLessThan
+                                                    : BO::kLessThanEquals,
+                         hi->value)) {
+        return Lit(Value(false));
+      }
+    }
+  }
+  if (!changed) {
+    return {};
+  }
+  VE kept;
+  kept.reserve(out.size());
+  for (size_t i = 0; i < out.size(); ++i) {
+    if (i >= dropped.size() || !dropped[i]) {
+      kept.push_back(std::move(out[i]));
+    }
+  }
+  return CombineConjuncts(kept);
+}
+
 E R_SargSimplify(const E& expr) {
   const Schema* schema = NEmpS();
   if (schema == nullptr) {
@@ -6413,7 +6613,8 @@ E R_SargSimplify(const E& expr) {
       }
     }
     if (!changed) {
-      return {};
+      return all_conjs_safe ? SargInequalityClosure(conjs, atoms, *schema)
+                            : E{};
     }
     VE out;
     out.reserve(conjs.size());

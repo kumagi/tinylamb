@@ -562,10 +562,15 @@ FROM t
 GROUP BY r;
 
 -- ===========================================================================
--- sarg-ineq: DIV sargability (expression rewrites)
+-- sarg-ineq: DIV sargability and inequality closure (expression rewrites)
 -- ===========================================================================
 
 -- @query sarg_ineq_div_range tags=sarg,expr
 SELECT COUNT(*), SUM(b)
 FROM t
 WHERE DIV(a, 10) = 42;
+
+-- @query sarg_ineq_closure_bound tags=sarg,expr
+SELECT COUNT(*)
+FROM t
+WHERE b < a AND a <= 100;

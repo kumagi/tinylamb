@@ -183,7 +183,10 @@ after clearing null-supplying columns via `Column::Projected`.
   the batch evaluator uses.
 - `rewrite.{hpp,cpp}` (`ExpressionPattern/Rule/RuleSet/Rewriter`,
   `ExpressionRuleSet::Default`: folding, boolean identity, De Morgan,
-  comparison canonicalization, `sarg_simplify`, and SARGability rewrites),
+  comparison canonicalization, `sarg_simplify` (which also closes
+  column-vs-column `<`/`<=`/`=` chains inside an all-non-throwing predicate
+  conjunction: derived constant bounds, `a <= b AND b <= a` -> `a = b`, strict
+  cycles / emptied ranges -> FALSE), and SARGability rewrites),
   `sarg_set.{hpp,cpp}` (`SargDomain`/`SargInterval`/`SargSet` sorted disjoint
   interval algebra over exact non-coercing scalar domains, including INTERVAL
   as a dense domain under the evaluator's field-wise (months, days, nanos)
