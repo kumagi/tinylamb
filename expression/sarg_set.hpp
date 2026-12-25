@@ -122,6 +122,13 @@ using SargColumnMetaFn = std::function<const Column*(const ColumnName&)>;
 [[nodiscard]] std::optional<ColumnSargAtom> ParseColumnSargAtom(
     const Expression& expr, const SargColumnMetaFn& meta_of);
 
+// Like ParseColumnSargAtom, but also accepts AND / OR trees (at most 32
+// atoms) whose atoms all constrain the same column in the same domain: AND
+// intersects and OR unites the atom sets, which keeps "TRUE exactly when the
+// column is non-NULL and inside `set`" under SQL three-valued logic.
+[[nodiscard]] std::optional<ColumnSargAtom> ParseColumnSargPredicate(
+    const Expression& expr, const SargColumnMetaFn& meta_of);
+
 }  // namespace tinylamb
 
 #endif  // TINYLAMB_EXPRESSION_SARG_SET_HPP

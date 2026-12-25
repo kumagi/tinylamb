@@ -677,4 +677,41 @@ std::optional<ColumnSargAtom> ParseColumnSargAtom(
   return ColumnSargAtom{.column = col, .domain = *dom, .set = std::move(*set)};
 }
 
+namespace {
+
+// NOLINTNEXTLINE(misc-no-recursion)
+std::optional<ColumnSargAtom> ParseSargTree(const Expression& expr,
+                                            const SargColumnMetaFn& meta_of,
+                                            size_t* budget) {
+  if (!expr || *budget == 0) {
+    return std::nullopt;
+  }
+  if (expr->Type() == TypeTag::kBinaryExp) {
+    const auto& b = expr->AsBinaryExpression();
+    if (b.Op() == BO::kAnd || b.Op() == BO::kOr) {
+      auto l = ParseSargTree(b.Left(), meta_of, budget);
+      if (!l) {
+        return std::nullopt;
+      }
+      auto r = ParseSargTree(b.Right(), meta_of, budget);
+      if (!r || !(l->column == r->column) || !(l->domain == r->domain)) {
+        return std::nullopt;
+      }
+      l->set = b.Op() == BO::kAnd ? SargSet::Intersect(l->set, r->set)
+                                  : SargSet::Union(l->set, r->set);
+      return l;
+    }
+  }
+  --*budget;
+  return ParseColumnSargAtom(expr, meta_of);
+}
+
+}  // namespace
+
+std::optional<ColumnSargAtom> ParseColumnSargPredicate(
+    const Expression& expr, const SargColumnMetaFn& meta_of) {
+  size_t budget = 32;
+  return ParseSargTree(expr, meta_of, &budget);
+}
+
 }  // namespace tinylamb

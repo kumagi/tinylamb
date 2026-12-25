@@ -312,5 +312,36 @@ TEST(SargSetTest, ColumnMetaDomainAndAtomParsing) {
   EXPECT_FALSE(unknown.has_value());
 }
 
+TEST(SargSetTest, ColumnPredicateTreeUnitesAndIntersects) {
+  const Column x("x", VT::kInt64);
+  const Column y("y", VT::kInt64);
+  const auto meta_of = [&](const ColumnName& c) -> const Column* {
+    return c.name == "x" ? &x : (c.name == "y" ? &y : nullptr);
+  };
+  const auto cmp = [](const char* col, BO op, int64_t v) {
+    return BinaryExpressionExp(ColumnValueExp(col), op,
+                               ConstantValueExp(Value(v)));
+  };
+  const auto both = [](const Expression& l, BO op, const Expression& r) {
+    return BinaryExpressionExp(l, op, r);
+  };
+
+  const auto disj = ParseColumnSargPredicate(
+      both(cmp("x", BO::kLessThan, 3), BO::kOr,
+           both(cmp("x", BO::kGreaterThan, 8), BO::kAnd,
+                cmp("x", BO::kLessThan, 10))),
+      meta_of);
+  const auto mixed_cols = ParseColumnSargPredicate(
+      both(cmp("x", BO::kLessThan, 3), BO::kOr, cmp("y", BO::kGreaterThan, 8)),
+      meta_of);
+
+  ASSERT_TRUE(disj.has_value());
+  EXPECT_TRUE(disj->set.Contains(Value(int64_t{2})));
+  EXPECT_FALSE(disj->set.Contains(Value(int64_t{5})));
+  EXPECT_TRUE(disj->set.Contains(Value(int64_t{9})));
+  EXPECT_FALSE(disj->set.Contains(Value(int64_t{10})));
+  EXPECT_FALSE(mixed_cols.has_value());
+}
+
 }  // namespace
 }  // namespace tinylamb

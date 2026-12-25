@@ -1765,15 +1765,107 @@ std::vector<std::vector<Str>> MatchingEnforcedFks(const Memo& m,
   return out;
 }
 
+// Declared column metadata for the unqualified output names a pulled-up
+// predicate may reference (projection aliases, UNION ALL outputs), keyed by
+// PulledColKey. Every entry points at the memo metadata of the base column
+// the name passes through unchanged; nullptr marks an ambiguous name.
+using PulledColMetas = std::unordered_map<Str, const Column*>;
+
+Str PulledColKey(const Col& c) {
+  return AsciiToLower(c.schema) + '\x1f' + AsciiToLower(c.name);
+}
+
+// Memo metadata for qualified columns, else the recorded alias metadata;
+// nullptr (fail closed) for anything unresolvable or ambiguous.
+const Column* ResolvePulledColMeta(const Memo& m, const PulledColMetas& metas,
+                                   const Col& c) {
+  if (const Column* meta = rd::LookupMemoCol(m, c)) {
+    return meta;
+  }
+  const auto it = metas.find(PulledColKey(c));
+  return it == metas.end() ? nullptr : it->second;
+}
+
+void NotePulledColMeta(PulledColMetas* metas, const Str& key,
+                       const Column* meta) {
+  if (metas == nullptr) {
+    return;
+  }
+  const auto [it, ins] = metas->emplace(key, meta);
+  if (!ins && it->second != meta) {
+    it->second = nullptr;
+  }
+}
+
+// One predicate over `col` that holds on every row whose value is non-NULL
+// and inside `set`: `=` / `IN` for at most 32 points, an OR of interval
+// conjunctions for at most 16 intervals, else the (weaker) hull bounds.
+// nullptr when nothing narrower than "any value" can be stated.
+Expr SargGuaranteeExpr(const Col& col, const SargDomain& dom,
+                       const SargSet& set) {
+  if (set.IsEmpty() || set.IsAll()) {
+    return {};
+  }
+  const Expr ce = ColumnValueExp(col);
+  if (const auto pts = set.TryExtractPoints(32); pts && !pts->empty()) {
+    if (pts->size() == 1) {
+      return BinaryExpressionExp(ce, BO::kEquals,
+                                 ConstantValueExp(pts->front()));
+    }
+    std::vector<Expr> items;
+    items.reserve(pts->size());
+    for (const Value& v : *pts) {
+      items.push_back(ConstantValueExp(v));
+    }
+    return InExpressionExp(ce, std::move(items));
+  }
+  const auto interval_expr = [&](const std::optional<SargBound>& lo,
+                                 const std::optional<SargBound>& hi) -> Expr {
+    Expr lo_e =
+        lo ? BinaryExpressionExp(
+                 ce, lo->inclusive ? BO::kGreaterThanEquals : BO::kGreaterThan,
+                 ConstantValueExp(lo->value))
+           : Expr{};
+    Expr hi_e =
+        hi ? BinaryExpressionExp(
+                 ce, hi->inclusive ? BO::kLessThanEquals : BO::kLessThan,
+                 ConstantValueExp(hi->value))
+           : Expr{};
+    if (lo_e && hi_e) {
+      return BinaryExpressionExp(std::move(lo_e), BO::kAnd, std::move(hi_e));
+    }
+    return lo_e ? lo_e : hi_e;
+  };
+  const auto& ivs = set.Intervals();
+  if (ivs.size() > 16) {
+    return interval_expr(ivs.front().lo, ivs.back().hi);
+  }
+  Expr acc;
+  for (const SargInterval& iv : ivs) {
+    Expr e = iv.IsSingleton(dom)
+                 ? BinaryExpressionExp(ce, BO::kEquals,
+                                       ConstantValueExp(iv.lo->value))
+                 : interval_expr(iv.lo, iv.hi);
+    acc = acc ? BinaryExpressionExp(std::move(acc), BO::kOr, std::move(e))
+              : std::move(e);
+  }
+  return acc;
+}
+
 // Pulls pure non-throwing predicate conjuncts guaranteed to hold on every
 // output row of `node` (up to `depth` operators), rewriting column references
 // through `kProjection` target aliases and keeping only conjuncts whose columns
 // are exposed as grouping keys of `kAggregation` (or non-null-preserving sides
-// of `kJoin`/`kOuterJoin`/`kSemiJoin`/`kAntiJoin`).
+// of `kJoin`/`kOuterJoin`/`kSemiJoin`/`kAntiJoin`). Filterable leaves
+// (`kScan`, shared-CTE `kDerivedPlan`, leaf `kCteConsumer`) contribute their
+// scan filter; `kUnionAll` contributes, per output column, the union of the
+// branches' SargSets (every branch must constrain that column in one exact
+// domain). `metas` records the declared metadata of unqualified output names
+// so callers can resolve SargDomains (see ResolvePulledColMeta).
 void CollectPulledUpPredicates(
     const Memo& m,
     const LogicalNode& node,  // NOLINT(misc-no-recursion)
-    std::vector<Expr>* out, size_t depth = 0) {
+    std::vector<Expr>* out, size_t depth = 0, PulledColMetas* metas = nullptr) {
   if (depth > 16 || node.sample_barrier) {
     return;
   }
@@ -1792,12 +1884,12 @@ void CollectPulledUpPredicates(
     }
   };
   const LO op = node.expr.operation;
-  if (op == LO::kScan) {
+  if (IsFilterableLeaf(node)) {
     push_pred(node.scan_filter);
     return;
   }
   if (op == LO::kSelection && node.kids.size() == 1 && node.kids[0]) {
-    CollectPulledUpPredicates(m, *node.kids[0], out, depth + 1);
+    CollectPulledUpPredicates(m, *node.kids[0], out, depth + 1, metas);
     if (rd::HasPred(node.expr)) {
       push_pred(*node.expr.predicate);
     }
@@ -1806,12 +1898,14 @@ void CollectPulledUpPredicates(
   if (rd::OneOf(op, LO::kSort, LO::kDistinct, LO::kLimit, LO::kTopN,
                 LO::kWindow) &&
       node.kids.size() == 1 && node.kids[0]) {
-    CollectPulledUpPredicates(m, *node.kids[0], out, depth + 1);
+    CollectPulledUpPredicates(m, *node.kids[0], out, depth + 1, metas);
     return;
   }
   if (op == LO::kProjection && node.kids.size() == 1 && node.kids[0]) {
     std::vector<Expr> child_preds;
-    CollectPulledUpPredicates(m, *node.kids[0], &child_preds, depth + 1);
+    PulledColMetas child_metas;
+    CollectPulledUpPredicates(m, *node.kids[0], &child_preds, depth + 1,
+                              &child_metas);
     if (child_preds.empty()) {
       return;
     }
@@ -1838,8 +1932,14 @@ void CollectPulledUpPredicates(
         continue;
       }
       Col dst = ne.name.empty() ? src : Col("", ne.name);
-      map.emplace(AsciiToLower(src.schema) + '\x1f' + AsciiToLower(src.name),
-                  dst);
+      const bool fresh = map.emplace(AsciiToLower(src.schema) + '\x1f' +
+                                         AsciiToLower(src.name),
+                                     dst)
+                             .second;
+      if (fresh) {
+        NotePulledColMeta(metas, PulledColKey(dst),
+                          ResolvePulledColMeta(m, child_metas, src));
+      }
       if (ne.name.empty() && bare_src_counts[AsciiToLower(src.name)] == 1) {
         map.emplace(Str(1, '\x1f') + AsciiToLower(src.name), src);
       }
@@ -1885,7 +1985,9 @@ void CollectPulledUpPredicates(
   if (op == LO::kAggregation && node.kids.size() == 1 && node.kids[0] &&
       !node.expr.grouping_sets.empty()) {
     std::vector<Expr> child_preds;
-    CollectPulledUpPredicates(m, *node.kids[0], &child_preds, depth + 1);
+    PulledColMetas child_metas;
+    CollectPulledUpPredicates(m, *node.kids[0], &child_preds, depth + 1,
+                              &child_metas);
     if (child_preds.empty()) {
       return;
     }
@@ -1895,7 +1997,9 @@ void CollectPulledUpPredicates(
     for (const Expr& gk : node.expr.grouping_sets) {
       if (gk && rd::IsCol(gk)) {
         const Col& c = rd::ColOf(gk);
-        gkeys.insert(AsciiToLower(c.schema) + '\x1f' + AsciiToLower(c.name));
+        gkeys.insert(PulledColKey(c));
+        NotePulledColMeta(metas, PulledColKey(c),
+                          ResolvePulledColMeta(m, child_metas, c));
       }
     }
     for (const Expr& cp : child_preds) {
@@ -1913,26 +2017,137 @@ void CollectPulledUpPredicates(
     }
     return;
   }
+  if (op == LO::kUnionAll && node.kids.size() >= 2 &&
+      rg::all_of(node.kids, [](const NodePtr& k) { return k != nullptr; })) {
+    const auto names =
+        NodeUnionOutputNames(m, node, /*allow_schema_name_fallback=*/true);
+    if (!names || names->empty()) {
+      return;
+    }
+    std::unordered_map<Str, size_t> name_counts;
+    for (const Str& n : *names) {
+      ++name_counts[AsciiToLower(n)];
+    }
+    struct ColAcc {
+      bool ok{true};
+      std::optional<SargDomain> dom;
+      const Column* meta{nullptr};
+      std::optional<SargSet> set;
+    };
+    std::vector<ColAcc> acc(names->size());
+    for (const NodePtr& k : node.kids) {
+      const auto bo =
+          NodeOutputColumns(m, *k, /*allow_schema_name_fallback=*/true);
+      if (!bo || bo->size() != names->size()) {
+        return;
+      }
+      std::vector<Expr> bpreds;
+      PulledColMetas bmetas;
+      CollectPulledUpPredicates(m, *k, &bpreds, depth + 1, &bmetas);
+      const auto meta_of = [&](const Col& c) {
+        return ResolvePulledColMeta(m, bmetas, c);
+      };
+      std::vector<std::optional<ColumnSargAtom>> atoms;
+      atoms.reserve(bpreds.size());
+      for (const Expr& bp : bpreds) {
+        atoms.push_back(ParseColumnSargPredicate(bp, meta_of));
+      }
+      for (size_t i = 0; i < names->size(); ++i) {
+        ColAcc& a = acc[i];
+        if (!a.ok) {
+          continue;
+        }
+        // The branch scope names output i by its bare source column or by
+        // its output alias.
+        const NE& ne = (*bo)[i];
+        std::vector<Col> refs;
+        if (ne.expression && rd::IsCol(ne.expression)) {
+          refs.push_back(rd::ColOf(ne.expression));
+        }
+        if (!ne.name.empty()) {
+          refs.emplace_back("", ne.name);
+        }
+        const Column* meta = nullptr;
+        for (const Col& r : refs) {
+          if ((meta = meta_of(r)) != nullptr) {
+            break;
+          }
+        }
+        const auto dom = SargDomainOfColumn(meta);
+        std::optional<SargSet> bset;
+        for (const auto& at : atoms) {
+          if (!at || !dom || at->domain != *dom ||
+              !rg::any_of(refs, [&](const Col& r) {
+                return PulledColKey(r) == PulledColKey(at->column);
+              })) {
+            continue;
+          }
+          bset = bset ? SargSet::Intersect(*bset, at->set) : at->set;
+        }
+        if (!bset || (a.dom && *a.dom != *dom)) {
+          a.ok = false;
+          continue;
+        }
+        if (!a.dom) {
+          a.dom = dom;
+          a.meta = meta;
+        }
+        a.set = a.set ? SargSet::Union(*a.set, *bset) : std::move(bset);
+      }
+    }
+    for (size_t i = 0; i < names->size() && out->size() < kMaxPulled; ++i) {
+      const ColAcc& a = acc[i];
+      if (!a.ok || !a.set || (*names)[i].empty() ||
+          name_counts[AsciiToLower((*names)[i])] != 1) {
+        continue;
+      }
+      // The parent scope may name output i bare or qualified by the set
+      // operation's derived-table alias (a qualifier that is none of the
+      // union's own base relations; SQL keeps FROM aliases unique).
+      std::vector<Col> ocs = {Col("", (*names)[i])};
+      if (node.expr.output_schema.ColumnCount() == names->size()) {
+        const Str& q = node.expr.output_schema.GetColumn(i).Name().schema;
+        if (!q.empty() && !rd::Has(node.relations, q)) {
+          ocs.emplace_back(q, (*names)[i]);
+        }
+      }
+      for (const Col& oc : ocs) {
+        if (Expr g = SargGuaranteeExpr(oc, *a.dom, *a.set);
+            g && out->size() < kMaxPulled) {
+          NotePulledColMeta(metas, PulledColKey(oc), a.meta);
+          out->push_back(std::move(g));
+        }
+      }
+    }
+    return;
+  }
   if (node.kids.size() == 2 && node.kids[0] && node.kids[1]) {
-    if (op == LO::kJoin && node.expr.join_type == 0) {
-      CollectPulledUpPredicates(m, *node.kids[0], out, depth + 1);
-      CollectPulledUpPredicates(m, *node.kids[1], out, depth + 1);
-      if (rd::HasPred(node.expr)) {
+    if ((op == LO::kJoin && node.expr.join_type == 0) || op == LO::kCrossJoin) {
+      // Both sides are visible: an unqualified name exposed by both sides is
+      // ambiguous and stays unresolvable.
+      PulledColMetas lm;
+      PulledColMetas rm;
+      CollectPulledUpPredicates(m, *node.kids[0], out, depth + 1, &lm);
+      CollectPulledUpPredicates(m, *node.kids[1], out, depth + 1, &rm);
+      for (const auto& [key, meta] : lm) {
+        NotePulledColMeta(metas, key, rm.contains(key) ? nullptr : meta);
+      }
+      for (const auto& [key, meta] : rm) {
+        NotePulledColMeta(metas, key, lm.contains(key) ? nullptr : meta);
+      }
+      if (op == LO::kJoin && rd::HasPred(node.expr)) {
         push_pred(*node.expr.predicate);
       }
-    } else if (op == LO::kCrossJoin) {
-      CollectPulledUpPredicates(m, *node.kids[0], out, depth + 1);
-      CollectPulledUpPredicates(m, *node.kids[1], out, depth + 1);
     } else if (op == LO::kOuterJoin && node.expr.join_type == 0) {
       // LEFT OUTER preserves left-side predicates; right side may be NULL.
-      CollectPulledUpPredicates(m, *node.kids[0], out, depth + 1);
+      CollectPulledUpPredicates(m, *node.kids[0], out, depth + 1, metas);
     } else if (op == LO::kOuterJoin && node.expr.join_type == 1) {
       // RIGHT OUTER preserves right-side predicates.
-      CollectPulledUpPredicates(m, *node.kids[1], out, depth + 1);
+      CollectPulledUpPredicates(m, *node.kids[1], out, depth + 1, metas);
     } else if (op == LO::kSemiJoin) {
-      CollectPulledUpPredicates(m, *node.kids[0], out, depth + 1);
+      CollectPulledUpPredicates(m, *node.kids[0], out, depth + 1, metas);
     } else if (op == LO::kAntiJoin) {
-      CollectPulledUpPredicates(m, *node.kids[0], out, depth + 1);
+      CollectPulledUpPredicates(m, *node.kids[0], out, depth + 1, metas);
     }
   }
 }
@@ -1996,11 +2211,41 @@ size_t SimplifySelAndJoinsRec(
     }
     // predicate_pullup_redundancy: drop pure non-throwing conjuncts already
     // guaranteed by a descendant filter pulled up through projections, grouped
-    // aggregations, and non-null-supplying join sides.
+    // aggregations, UNION ALL, CTE leaves, and non-null-supplying join sides —
+    // exactly, or by SargSet containment (pulled set of a column inside the
+    // conjunct's set). A conjunct whose set is disjoint from the pulled set is
+    // FALSE on every row, so the selection folds to empty when every conjunct
+    // is non-throwing.
     if (rd::HasPred(node->expr) && node->expr.target_list.empty()) {
       std::vector<Expr> pulled;
-      CollectPulledUpPredicates(m, *node->kids[0], &pulled);
+      PulledColMetas metas;
+      CollectPulledUpPredicates(m, *node->kids[0], &pulled, 0, &metas);
       if (!pulled.empty()) {
+        const auto meta_of = [&](const Col& c) {
+          return ResolvePulledColMeta(m, metas, c);
+        };
+        struct PulledSarg {
+          SargDomain dom;
+          SargSet set;
+          bool ok{true};
+        };
+        std::unordered_map<Str, PulledSarg> sargs;
+        for (const Expr& pe : pulled) {
+          auto at = ParseColumnSargPredicate(pe, meta_of);
+          if (!at) {
+            continue;
+          }
+          const Str key = PulledColKey(at->column);
+          auto it = sargs.find(key);
+          if (it == sargs.end()) {
+            sargs.emplace(
+                key, PulledSarg{.dom = at->domain, .set = std::move(at->set)});
+          } else if (it->second.dom != at->domain) {
+            it->second.ok = false;
+          } else {
+            it->second.set = SargSet::Intersect(it->second.set, at->set);
+          }
+        }
         auto pred_key = [&](const Expr& e) -> Str {
           const Expr canon = rd::CanonicalizeConjuncts(e);
           return rd::ExpressionIdentity(canon ? canon : e);
@@ -2014,13 +2259,40 @@ size_t SimplifySelAndJoinsRec(
         std::vector<Expr> kept;
         kept.reserve(conjs.size());
         size_t dropped = 0;
+        bool contradicted = false;
         for (const Expr& c : conjs) {
           if (c && !ContainsParameterSlot(c) &&
               guaranteed.contains(pred_key(c))) {
             ++dropped;
-          } else {
-            kept.push_back(c);
+            continue;
           }
+          if (const auto at = sargs.empty() || !c
+                                  ? std::nullopt
+                                  : ParseColumnSargPredicate(c, meta_of)) {
+            const auto it = sargs.find(PulledColKey(at->column));
+            if (it != sargs.end() && it->second.ok &&
+                it->second.dom == at->domain) {
+              const SargSet& g = it->second.set;
+              if (SargSet::Intersect(g, at->set.Complement()).IsEmpty()) {
+                ++dropped;
+                continue;
+              }
+              contradicted |= SargSet::Intersect(g, at->set).IsEmpty();
+            }
+          }
+          kept.push_back(c);
+        }
+        if (contradicted &&
+            rg::all_of(conjs,
+                       [&](const Expr& c) {
+                         return c && !ContainsParameterSlot(c) &&
+                                rd::SafePlannerExpression(m, c);
+                       }) &&
+            !EnclosingFoldRefsAnti(m, enclosing_fold, *node)) {
+          node = MakeEmpty(std::move(node->kids[0]), node->branch_local,
+                           node->sample_barrier);
+          props.Invalidate();
+          return rw + 1;
         }
         if (dropped > 0) {
           if (kept.empty()) {

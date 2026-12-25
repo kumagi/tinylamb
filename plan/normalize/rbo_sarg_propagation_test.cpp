@@ -1,7 +1,9 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 // Live SQL regressions for the SargSet-based Stage 1b RBO reasoning:
-// inequality bound transfer across inner joins (`tree_equivalence_propagate`).
+// inequality bound transfer across inner joins (`tree_equivalence_propagate`)
+// and SargSet predicate pull-up redundancy / contradiction
+// (`simplify_selections_and_joins`).
 
 #include <gtest/gtest.h>
 
@@ -179,6 +181,75 @@ TEST(RboSargPropagationTest, InequalityBoundsFailClosed) {
   EXPECT_EQ(c_dbl, Brute([](int64_t x, int64_t y) { return x < y && y <= 5; }));
   EXPECT_EQ(p_left.find("a.id < 5"), std::string::npos) << p_left;
   EXPECT_EQ(p_dbl.find("d.id < 5"), std::string::npos) << p_dbl;
+}
+
+TEST(RboSargPropagationTest, PullUpSargContainmentAndContradiction) {
+  SargSql sql;
+  FillTable(sql, "a", "INT64");
+  FillTable(sql, "b", "INT64");
+  const std::string grouped =
+      "SELECT COUNT(*) FROM (SELECT id, COUNT(*) AS c FROM a WHERE id >= 2 "
+      "AND id <= 6 GROUP BY id) g WHERE id >= 1";
+  const std::string uni =
+      "SELECT COUNT(*) FROM (SELECT id FROM a WHERE id < 3 UNION ALL SELECT "
+      "id FROM b WHERE id > 8) u WHERE id <> 5";
+  const std::string uni_false =
+      "SELECT COUNT(*) FROM (SELECT id FROM a WHERE id < 3 UNION ALL SELECT "
+      "id FROM b WHERE id > 8) u WHERE id IN (5, 6)";
+  const std::string proj_false =
+      "SELECT COUNT(*) FROM (SELECT id FROM a WHERE id < 5) s WHERE id > 7";
+  // One unconstrained branch: nothing is guaranteed for the union output.
+  const std::string uni_open =
+      "SELECT COUNT(*) FROM (SELECT id FROM a WHERE id < 3 UNION ALL SELECT "
+      "id FROM b) u WHERE id <> 5";
+
+  const int64_t c_grouped = sql.Count(grouped);
+  const int64_t c_uni = sql.Count(uni);
+  const int64_t c_uni_false = sql.Count(uni_false);
+  const int64_t c_proj_false = sql.Count(proj_false);
+  const int64_t c_uni_open = sql.Count(uni_open);
+  const std::string p_grouped = sql.Explain(grouped);
+  const std::string p_uni = sql.Explain(uni);
+  const std::string p_uni_false = sql.Explain(uni_false);
+  const std::string p_uni_open = sql.Explain(uni_open);
+
+  int64_t want_uni = 0;
+  int64_t want_open = 0;
+  for (const auto& v : Domain()) {
+    want_uni += (v && *v < 3) ? 1 : 0;
+    want_uni += (v && *v > 8) ? 1 : 0;
+    want_open += (v && *v < 3) ? 1 : 0;
+    want_open += (v && *v != 5) ? 1 : 0;
+  }
+  EXPECT_EQ(c_grouped, 5);
+  EXPECT_EQ(c_uni, want_uni);
+  EXPECT_EQ(c_uni_false, 0);
+  EXPECT_EQ(c_proj_false, 0);
+  EXPECT_EQ(c_uni_open, want_open);
+  EXPECT_EQ(p_grouped.find(">= 1"), std::string::npos) << p_grouped;
+  EXPECT_EQ(p_uni.find("!= 5"), std::string::npos) << p_uni;
+  EXPECT_NE(p_uni_false.find("EmptyResult"), std::string::npos) << p_uni_false;
+  EXPECT_NE(p_uni_open.find("!= 5"), std::string::npos) << p_uni_open;
+}
+
+TEST(RboSargPropagationTest, PullUpFailsClosedOnCaseInsensitiveCollation) {
+  SargSql sql;
+  sql.Exec(
+      "CREATE TABLE c (pk INT64 NOT NULL PRIMARY KEY, s STRING COLLATE "
+      "'und:ci');");
+  sql.Exec("INSERT INTO c VALUES (0, 'abc'), (1, 'ABC'), (2, 'x'), (3, NULL);");
+  const std::string grouped =
+      "SELECT COUNT(*) FROM (SELECT s, COUNT(*) AS n FROM c WHERE s = 'abc' "
+      "GROUP BY s) g WHERE s = 'ABC'";
+  const std::string uni =
+      "SELECT COUNT(*) FROM (SELECT s FROM c WHERE s = 'abc' UNION ALL SELECT "
+      "s FROM c WHERE s = 'x') u WHERE s IN ('ABC', 'X')";
+
+  const int64_t c_grouped = sql.Count(grouped);
+  const int64_t c_uni = sql.Count(uni);
+
+  EXPECT_EQ(c_grouped, 1);
+  EXPECT_EQ(c_uni, 3);
 }
 
 }  // namespace

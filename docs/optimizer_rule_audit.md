@@ -270,7 +270,7 @@ stack trace を有効にしておらず、発生箇所・原因を特定でき�
 ### RBO Stage 1b（`plan/normalize/rbo_passes.cpp`、17 パス）
 
 1. `apply_decorrelate`
-2. `simplify_selections_and_joins`
+2. `simplify_selections_and_joins` *(`predicate_pullup_redundancy`: 引き上げ述語集合と `SargSet` 包含で冗長 conjunct を除去し、互いに素なら（全 conjunct 非 throw 時のみ）空集合化。`kCteConsumer`/共有 CTE 葉の scan filter と `kUnionAll`（出力列ごとに各分岐 `SargSet` の和集合）を貫通。列型はメモ列メタデータ経由のみ、解決不能/曖昧な別名は fail closed)*
 3. `outer_join_reduce_tree`
 4. `normalize_right_outer_join`
 5. `outer_to_anti`
