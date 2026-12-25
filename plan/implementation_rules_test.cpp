@@ -9259,7 +9259,9 @@ TEST_F(ImplementationRulesTest,
   EXPECT_GT(hj_unc[0].local_cost, hj_tight[0].local_cost);
   EXPECT_GT(bnl_unc[0].local_cost, bnl_tight[0].local_cost * 1.5);
 
-  // Exact CE feedback (`cardinality_override`) removes uncertainty penalties.
+  // Exact CE feedback (`cardinality_override`) removes uncertainty penalties,
+  // while a multi-table join without LpBound retains a conservative non-zero
+  // depth floor strictly below the huge LpBound uncertainty premium.
   RuleContext exact_ctx = unc_ctx;
   exact_ctx.cardinality_override = 10.0;
   const auto ij_exact =
@@ -9270,8 +9272,10 @@ TEST_F(ImplementationRulesTest,
           .Apply(memo, root, le_lt, ch, PhysicalProperties{}, exact_ctx);
   ASSERT_FALSE(ij_exact.empty());
   ASSERT_FALSE(bnl_exact.empty());
-  EXPECT_DOUBLE_EQ(ij_exact[0].local_cost, ij_tight[0].local_cost);
-  EXPECT_DOUBLE_EQ(bnl_exact[0].local_cost, bnl_tight[0].local_cost);
+  EXPECT_LT(ij_exact[0].local_cost, ij_tight[0].local_cost);
+  EXPECT_LT(ij_tight[0].local_cost, ij_unc[0].local_cost);
+  EXPECT_LT(bnl_exact[0].local_cost, bnl_tight[0].local_cost);
+  EXPECT_LT(bnl_tight[0].local_cost, bnl_unc[0].local_cost);
   ASSERT_SUCCESS(ctx.Abort());
 }
 
@@ -11035,6 +11039,408 @@ TEST_F(ImplementationRulesTest,
       return -1.0;
     };
     EXPECT_LT(dist_cost(proj_kv), dist_cost(proj_vv));
+  }
+
+  ASSERT_SUCCESS(tx.Abort());
+}
+
+TEST_F(ImplementationRulesTest,
+       W610LimitHintPropagationPreCachedCeBnbAndUncertaintyExtensions) {
+  constexpr size_t kMax = std::numeric_limits<size_t>::max();
+  const std::string sfx = RandomString();
+  TransactionContext tx = db_->BeginContext();
+
+  // 1. RequiredChildProperties: kUnionAll, kMark, kSingle, RIGHT, FULL.
+  {
+    PhysicalProperties req;
+    req.limit_hint = 12;
+    const LogicalExpression mark_e{
+        .operation = LogicalOperator::kJoin,
+        .children = {0, 1},
+        .join_type = static_cast<uint8_t>(JoinKind::kMark)};
+    const LogicalExpression single_e{
+        .operation = LogicalOperator::kJoin,
+        .children = {0, 1},
+        .join_type = static_cast<uint8_t>(JoinKind::kSingle)};
+    const LogicalExpression right_e{.operation = LogicalOperator::kOuterJoin,
+                                    .children = {0, 1},
+                                    .join_type = 1};
+    const LogicalExpression full_e{.operation = LogicalOperator::kOuterJoin,
+                                   .children = {0, 1},
+                                   .join_type = 2};
+    const LogicalExpression uall_e{.operation = LogicalOperator::kUnionAll,
+                                   .children = {0, 1, 2}};
+    const LogicalExpression udist_e{.operation = LogicalOperator::kUnion,
+                                    .children = {0, 1}};
+    EXPECT_EQ(cascades::SearchEngine::RequiredChildProperties(mark_e, req)[0]
+                  .limit_hint,
+              12U);
+    EXPECT_EQ(cascades::SearchEngine::RequiredChildProperties(mark_e, req)[1]
+                  .limit_hint,
+              kMax);
+    EXPECT_EQ(cascades::SearchEngine::RequiredChildProperties(single_e, req)[0]
+                  .limit_hint,
+              12U);
+    EXPECT_EQ(cascades::SearchEngine::RequiredChildProperties(single_e, req)[1]
+                  .limit_hint,
+              kMax);
+    EXPECT_EQ(cascades::SearchEngine::RequiredChildProperties(right_e, req)[0]
+                  .limit_hint,
+              kMax);
+    EXPECT_EQ(cascades::SearchEngine::RequiredChildProperties(right_e, req)[1]
+                  .limit_hint,
+              12U);
+    EXPECT_EQ(cascades::SearchEngine::RequiredChildProperties(full_e, req)[0]
+                  .limit_hint,
+              12U);
+    EXPECT_EQ(cascades::SearchEngine::RequiredChildProperties(full_e, req)[1]
+                  .limit_hint,
+              12U);
+    for (const auto& cp :
+         cascades::SearchEngine::RequiredChildProperties(uall_e, req)) {
+      EXPECT_EQ(cp.limit_hint, 12U);
+    }
+    PhysicalProperties ord_req = req;
+    ord_req.ordering = {ColumnName("t", "a")};
+    for (const auto& cp :
+         cascades::SearchEngine::RequiredChildProperties(uall_e, ord_req)) {
+      EXPECT_EQ(cp.limit_hint, kMax);
+    }
+    for (const auto& cp :
+         cascades::SearchEngine::RequiredChildProperties(udist_e, req)) {
+      EXPECT_EQ(cp.limit_hint, kMax);
+    }
+  }
+
+  // 2. CanShortCircuitUnorderedLimit does not truncate scans inside joins.
+  {
+    const std::string t1 = "w610_j1_" + sfx;
+    const std::string t2 = "w610_j2_" + sfx;
+    const Schema sc1(t1, {Column("k", ValueType::kInt64)});
+    const Schema sc2(t2, {Column("k", ValueType::kInt64)});
+    ASSERT_SUCCESS(db_->CreateTable(tx, sc1).GetStatus());
+    ASSERT_SUCCESS(db_->CreateTable(tx, sc2).GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl1, tx.GetTable(t1));
+    auto ts1 = std::make_shared<TableStatistics>(sc1);
+    ts1->Assign(1000, {ColumnStats::FromRawParts(ValueType::kInt64, 1000, 0,
+                                                 1000, {}, {}, {}, {}, 0.0)});
+    Memo memo;
+    const GroupId g1 = memo.Build({t1});
+    QueryData q_join({t1, t2}, nullptr, {});
+    q_join.limit_count_ = 2;
+    RuleContext rctx;
+    rctx.query = &q_join;
+    rctx.tables = {{t1, tbl1}};
+    rctx.statistics = {{t1, ts1}};
+    PhysicalProperties req;
+    req.limit_hint = 8;
+    const auto alts = FindRule("scan").Apply(
+        memo, g1, memo.Get(g1).expressions[0], {}, req, rctx);
+    ASSERT_FALSE(alts.empty());
+    const auto* fs = dynamic_cast<const FullScanPlan*>(alts[0].plan.get());
+    ASSERT_NE(fs, nullptr);
+    EXPECT_EQ(fs->MaxRows(), kMax);
+  }
+  ASSERT_SUCCESS(tx.Abort());
+
+  // 3. Stage::kInit pre-cached CE yields dynamic join limit_hint attenuation
+  //    (instead of hardcoded 0.25) when JoinCeCache is primed.
+  {
+    const std::string la = "w610_la_" + sfx;
+    const std::string lb = "w610_lb_" + sfx;
+    const Schema sca(la, {Column("k", ValueType::kInt64)});
+    const Schema scb(lb, {Column("k", ValueType::kInt64)});
+    {
+      TransactionContext ins_tx = db_->BeginContext();
+      ASSERT_SUCCESS(db_->CreateTable(ins_tx, sca).GetStatus());
+      ASSERT_SUCCESS(db_->CreateTable(ins_tx, scb).GetStatus());
+      ASSERT_SUCCESS(db_->CreateIndex(
+          ins_tx, la,
+          IndexSchema("idx_la_" + sfx, {0}, {}, IndexMode::kNonUnique)));
+      ASSERT_SUCCESS(db_->CreateIndex(
+          ins_tx, lb,
+          IndexSchema("idx_lb_" + sfx, {0}, {}, IndexMode::kNonUnique)));
+      ASSIGN_OR_ASSERT_FAIL(Table, ta_w, db_->GetTable(ins_tx, la));
+      ASSIGN_OR_ASSERT_FAIL(Table, tb_w, db_->GetTable(ins_tx, lb));
+      for (int64_t i = 0; i < 1000; ++i) {
+        ASSERT_SUCCESS(ta_w.Insert(ins_tx.txn_, Row({Value(i)})).GetStatus());
+      }
+      for (int64_t i = 0; i < 10; ++i) {
+        ASSERT_SUCCESS(tb_w.Insert(ins_tx.txn_, Row({Value(i)})).GetStatus());
+      }
+      ASSERT_SUCCESS(ins_tx.PreCommit());
+    }
+    {
+      TransactionContext st_tx = db_->BeginContext();
+      ASSERT_SUCCESS(db_->RefreshStatistics(st_tx, la));
+      ASSERT_SUCCESS(db_->RefreshStatistics(st_tx, lb));
+      ASSERT_SUCCESS(st_tx.PreCommit());
+    }
+    TransactionContext r_tx = db_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, ta, r_tx.GetTable(la));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tb, r_tx.GetTable(lb));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, sa,
+                          r_tx.GetStats(la));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, sb,
+                          r_tx.GetStats(lb));
+    const Expression eq = MakeEq(la, "k", lb, "k");
+
+    auto run_limit_join = [&](bool use_ce_cache) {
+      Memo memo;
+      const GroupId gj = memo.Build({la, lb}, {{eq, {la, lb}}});
+      const GroupId ga = memo.FindGroup({la});
+      const GroupId gb = memo.FindGroup({lb});
+      memo.SetTableSchemas({{la, sca}, {lb, scb}});
+      const GroupId gl = memo.EnsureDerivedGroup({la, lb}, "lim");
+      EXPECT_TRUE(memo.AddExpression(
+          gl, LogicalExpression{.operation = LogicalOperator::kLimit,
+                                .children = {gj},
+                                .limit_count = 10}));
+      RuleContext rctx;
+      rctx.transaction = &r_tx;
+      rctx.tables = {{la, ta}, {lb, tb}};
+      rctx.statistics = {{la, sa}, {lb, sb}};
+      rctx.effective_dop = 1;
+      if (use_ce_cache) {
+        auto cache = MakeJoinCeCache();
+        EXPECT_TRUE(
+            PrimeJoinCeCache(*cache, memo, {la, lb}, {eq}, rctx, false));
+        rctx.ce_cache = cache;
+      }
+      cascades::ImplementationRuleSet wrap;
+      std::vector<size_t> left_limits;
+      wrap.Add(cascades::ImplementationRule(
+          "obs_scan", cascades::Pattern::Op(LogicalOperator::kScan, {}),
+          [&](GroupId g, const Memo& m, const cascades::Bindings&,
+              const LogicalExpression& e, const std::vector<BestPlan>& ch,
+              const PhysicalProperties& p, const RuleContext& c) {
+            if (g == ga && p.limit_hint != kMax && p.ordering.empty()) {
+              left_limits.push_back(p.limit_hint);
+            }
+            return FindRule("scan").Apply(m, g, e, ch, p, c);
+          }));
+      wrap.Add(FindRule("hash_join"));
+      wrap.Add(FindRule("limit"));
+      (void)gb;
+      rctx.implementation_rules = &wrap;
+      const cascades::RuleSet empty_rules;
+      cascades::SearchEngine eng(memo, empty_rules);
+      (void)eng.Optimize(gl, PhysicalProperties{}, wrap, rctx);
+      return left_limits;
+    };
+    const auto with_cache = run_limit_join(true);
+    const auto without_cache = run_limit_join(false);
+    ASSERT_FALSE(with_cache.empty());
+    ASSERT_FALSE(without_cache.empty());
+    // 10/1000 = 0.01 selectivity => much larger attenuated hint than 0.25.
+    EXPECT_GT(with_cache.front(), without_cache.front());
+    ASSERT_SUCCESS(r_tx.Abort());
+  }
+
+  // 4. B&B under LIMIT: parity with B&B disabled and non-zero pruning on a
+  //    blocking keyless Aggregation group competing with a cheap precomputed
+  //    derived plan under LIMIT.
+  {
+    TransactionContext bnb_tx = db_->BeginContext();
+    const std::string t2 = "w610_bb_" + sfx;
+    const Schema sc2(
+        t2, {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+    ASSERT_SUCCESS(db_->CreateTable(bnb_tx, sc2).GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl2, bnb_tx.GetTable(t2));
+    auto s2 = std::make_shared<TableStatistics>(sc2);
+    s2->Assign(50000, {ColumnStats::FromRawParts(ValueType::kInt64, 50000, 0,
+                                                 50000, {}, {}, {}, {}, 0.0),
+                       ColumnStats::FromRawParts(ValueType::kInt64, 50000, 0,
+                                                 50000, {}, {}, {}, {}, 0.0)});
+    const Schema mv_sc("mv_" + sfx, {Column("c1", ValueType::kInt64),
+                                     Column("c2", ValueType::kInt64)});
+    auto mv_plan = std::make_shared<ValuesPlan>(
+        mv_sc,
+        std::vector<Row>{Row({Value(int64_t{50000}), Value(int64_t{50000})})});
+    PlanExplainInfo mv_info;
+    mv_info.cumulative_cost = 1.0;
+    mv_plan->SetExplainInfo(mv_info);
+
+    auto run_bnb = [&](bool enable_bnb) -> std::pair<double, size_t> {
+      Memo memo;
+      const GroupId g2 = memo.Build({t2});
+      const GroupId gagg = memo.EnsureDerivedGroup({t2}, "kagg");
+      EXPECT_TRUE(memo.AddExpression(
+          gagg, LogicalExpression{.operation = LogicalOperator::kDerivedPlan,
+                                  .derived_plan = mv_plan}));
+      EXPECT_TRUE(memo.AddExpression(
+          gagg,
+          LogicalExpression{
+              .operation = LogicalOperator::kAggregation,
+              .children = {g2},
+              .target_list = {
+                  NamedExpression(
+                      "c1", AggregateExpressionExp(
+                                AggregationType::kCount,
+                                ColumnValueExp(ColumnName(t2, "v")), false)),
+                  NamedExpression("c2", AggregateExpressionExp(
+                                            AggregationType::kCount,
+                                            ColumnValueExp(ColumnName(t2, "k")),
+                                            false))}}));
+      const GroupId gl = memo.EnsureDerivedGroup({t2}, "lim");
+      EXPECT_TRUE(memo.AddExpression(
+          gl, LogicalExpression{.operation = LogicalOperator::kLimit,
+                                .children = {gagg},
+                                .limit_count = 5}));
+      RuleContext rctx;
+      rctx.transaction = &bnb_tx;
+      rctx.tables = {{t2, tbl2}};
+      rctx.statistics = {{t2, s2}};
+      rctx.effective_dop = 1;
+      auto rules = DefaultImplementationRules();
+      rctx.implementation_rules = &rules;
+      const cascades::RuleSet empty_rules;
+      cascades::SearchEngine eng(memo, empty_rules);
+      eng.SetBranchAndBoundForTest(enable_bnb);
+      const auto best = eng.Optimize(gl, PhysicalProperties{}, rules, rctx);
+      EXPECT_TRUE(best.has_value());
+      return {best ? best->cost : -1.0, eng.PrunedBranchesForTest()};
+    };
+    const auto [cost_on, pruned_on] = run_bnb(true);
+    const auto [cost_off, pruned_off] = run_bnb(false);
+    EXPECT_DOUBLE_EQ(cost_on, cost_off);
+    EXPECT_EQ(pruned_off, 0U);
+    EXPECT_GT(pruned_on, 0U);
+    ASSERT_SUCCESS(bnb_tx.Abort());
+  }
+
+  // 5. Uncertainty extensions: IndexScan staleness/unmeasured, MergeJoin and
+  //    HashAggregate spill-cliff penalties on multi-table unprimed/LpBound.
+  {
+    tx = db_->BeginContext();
+    const std::string tname = "w610_us_" + sfx;
+    const Schema sc(tname, {Column("k", ValueType::kInt64),
+                            Column("v", ValueType::kInt64)});
+    ASSERT_SUCCESS(db_->CreateTable(tx, sc).GetStatus());
+    ASSERT_SUCCESS(
+        db_->CreateIndex(tx, tname, IndexSchema("idx_uk_" + sfx, {0})));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, tx.GetTable(tname));
+    auto mk = [&](bool measured, uint64_t mods) {
+      auto ts = std::make_shared<TableStatistics>(sc);
+      ts->Assign(10000,
+                 {ColumnStats::FromRawParts(ValueType::kInt64, 10000, 0, 1000,
+                                            {}, {}, {}, {}, 0.0, 0.0, 10.0, 8.0,
+                                            0, measured, measured),
+                  ColumnStats::FromRawParts(ValueType::kInt64, 10000, 0, 10000,
+                                            {}, {}, {}, {}, 0.0, 0.0, 1.0, 8.0,
+                                            0, measured, measured)},
+                 1, measured);
+      ts->SetModificationCount(mods);
+      return ts;
+    };
+    const Expression pred = BinaryExpressionExp(
+        ColumnValueExp(ColumnName(tname, "k")), BinaryOperation::kEquals,
+        ConstantValueExp(Value(int64_t{3})));
+    auto idx_cost = [&](const std::shared_ptr<TableStatistics>& st) {
+      Memo memo;
+      const GroupId g = memo.Build({tname}, {{pred, {tname}}});
+      RuleContext rctx;
+      rctx.tables = {{tname, tbl}};
+      rctx.statistics = {{tname, st}};
+      rctx.effective_dop = 1;
+      PhysicalProperties req;
+      req.require_row_position = true;
+      for (const auto& alt : FindRule("scan").Apply(
+               memo, g, memo.Get(g).expressions[0], {}, req, rctx)) {
+        if (alt.plan->NodeKind() == PlanKind::kIndexScan) {
+          return alt.local_cost;
+        }
+      }
+      ADD_FAILURE() << "missing index scan";
+      return -1.0;
+    };
+    const double fresh = idx_cost(mk(true, 0));
+    const double stale = idx_cost(mk(true, 50000));
+    const double unmeas = idx_cost(mk(false, 0));
+    EXPECT_GT(stale, fresh);
+    EXPECT_GT(unmeas, fresh);
+
+    // HashAggregate spill-cliff penalty on a multi-table input without LpBound.
+    const std::string t2 = "w610_ua_" + sfx;
+    const Schema sc2(t2, {Column("k", ValueType::kInt64)});
+    ASSERT_SUCCESS(db_->CreateTable(tx, sc2).GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl2, tx.GetTable(t2));
+    auto s_fresh = std::make_shared<TableStatistics>(sc);
+    s_fresh->Assign(900,
+                    {ColumnStats::FromRawParts(ValueType::kInt64, 900, 0, 900,
+                                               {}, {}, {}, {}, 0.0),
+                     ColumnStats::FromRawParts(ValueType::kInt64, 900, 0, 900,
+                                               {}, {}, {}, {}, 0.0)},
+                    1, true);
+    auto s2 = std::make_shared<TableStatistics>(sc2);
+    s2->Assign(900, {ColumnStats::FromRawParts(ValueType::kInt64, 900, 0, 900,
+                                               {}, {}, {}, {}, 0.0)});
+    auto pj = std::make_shared<ProductPlan>(
+        std::make_shared<FullScanPlan>(*tbl, *s_fresh),
+        std::vector<ColumnName>{ColumnName(tname, "k")},
+        std::make_shared<FullScanPlan>(*tbl2, *s2),
+        std::vector<ColumnName>{ColumnName(t2, "k")}, HashJoinMode::kInMemory,
+        JoinKind::kInner, 900);
+    Memo memo;
+    const GroupId gj = memo.Build({tname, t2});
+    const GroupId ga = memo.EnsureDerivedGroup({tname, t2}, "agg");
+    LogicalExpression ale{
+        .operation = LogicalOperator::kAggregation,
+        .children = {gj},
+        .target_list = {
+            NamedExpression("k", ColumnValueExp(ColumnName(tname, "k"))),
+            NamedExpression(
+                "c", AggregateExpressionExp(
+                         AggregationType::kCount,
+                         ColumnValueExp(ColumnName(tname, "v")), false))},
+        .grouping_sets = {ColumnValueExp(ColumnName(tname, "k"))}};
+    RuleContext rctx;
+    rctx.statistics = {{tname, s_fresh}, {t2, s2}};
+    rctx.effective_dop = 1;
+    // Budget fits ~1000 groups (64 KiB / 64 B), so 900 fits in memory while
+    // 900 * 2^(2 * 0.2) ~= 1188 crosses the spill cliff.
+    rctx.operator_memory_budget_bytes = size_t{64} << 10;
+    const auto a_unc =
+        FindRule("aggregation")
+            .Apply(memo, ga, ale,
+                   {BestPlan{.plan = pj, .estimated_rows = 900.0, .group = gj}},
+                   {}, rctx);
+    RuleContext exact_ctx = rctx;
+    exact_ctx.cardinality_override = 900.0;
+    const auto a_exact =
+        FindRule("aggregation")
+            .Apply(memo, ga, ale,
+                   {BestPlan{.plan = pj, .estimated_rows = 900.0, .group = gj}},
+                   {}, exact_ctx);
+    ASSERT_FALSE(a_unc.empty());
+    ASSERT_FALSE(a_exact.empty());
+    EXPECT_GT(a_unc[0].local_cost, a_exact[0].local_cost);
+
+    // MergeJoin spill-cliff penalty on unsorted multi-table input.
+    const std::string t3 = "w610_um_" + sfx;
+    const Schema sc3(t3, {Column("k", ValueType::kInt64)});
+    ASSERT_SUCCESS(db_->CreateTable(tx, sc3).GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl3, tx.GetTable(t3));
+    Memo memo_mj;
+    const GroupId gm = memo_mj.Build({tname, t2, t3});
+    const GroupId gj_mj = memo_mj.EnsureGroup({tname, t2});
+    const GroupId g3 = memo_mj.FindGroup({t3});
+    LogicalExpression mle{.operation = LogicalOperator::kJoin,
+                          .children = {gj_mj, g3},
+                          .predicate = MakeEq(tname, "k", t3, "k")};
+    auto p3 = std::make_shared<FullScanPlan>(*tbl3, *s2);
+    const std::vector<BestPlan> mch{
+        BestPlan{
+            .plan = pj, .cost = 100.0, .estimated_rows = 900.0, .group = gj_mj},
+        BestPlan{
+            .plan = p3, .cost = 100.0, .estimated_rows = 100.0, .group = g3}};
+    const auto m_unc =
+        FindRule("merge_join").Apply(memo_mj, gm, mle, mch, {}, rctx);
+    const auto m_exact =
+        FindRule("merge_join").Apply(memo_mj, gm, mle, mch, {}, exact_ctx);
+    ASSERT_FALSE(m_unc.empty());
+    ASSERT_FALSE(m_exact.empty());
+    EXPECT_GT(m_unc[0].local_cost, m_exact[0].local_cost);
   }
 
   ASSERT_SUCCESS(tx.Abort());

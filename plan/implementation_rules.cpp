@@ -1062,12 +1062,18 @@ bool IsHolistic(const Expr& e) {
   return HasAgg(e) || ContainsExprKind(e, TT::kWindowFunctionExp);
 }
 bool CanShortCircuitUnorderedLimit(const QueryData& q, const PP& req) {
-  return q.limit_count_.has_value() && *q.limit_count_ != 0 && !q.distinct_ &&
-         q.grouping_keys_.empty() && q.order_expressions_.empty() &&
-         q.samples_.empty() && req.limit_hint != kNoLimit &&
-         req.limit_hint != 0 && !IsHolistic(q.qualify_) &&
-         !rg::any_of(q.select_,
-                     [](const auto& o) { return IsHolistic(o.expression); });
+  return q.from_.size() == 1 && q.outer_joins_.empty() &&
+         q.join_tree_ == nullptr && q.lifted_ctes_.recursive.empty() &&
+         q.lifted_ctes_.covered.empty() && !q.lifted_ctes_.fully_covered &&
+         q.derived_plans_.empty() && !q.where_ && !q.having_ && !q.qualify_ &&
+         !q.with_ties_ && q.limit_count_.has_value() && *q.limit_count_ != 0 &&
+         !q.distinct_ && q.grouping_keys_.empty() &&
+         q.order_expressions_.empty() && q.samples_.empty() &&
+         req.limit_hint != kNoLimit && req.limit_hint != 0 &&
+         !rg::any_of(q.select_, [](const auto& o) {
+           return IsHolistic(o.expression) ||
+                  ExpressionContainsQuery(o.expression);
+         });
 }
 
 using FilterRange = plan_detail::FilterRange;
@@ -1284,6 +1290,21 @@ double RangeClusteringPenalty(const TS& st, slot_t s) {
   const double corr =
       s < st.Columns() ? st.Column(s).ClusteringStrength() : 1.0;
   return 1.0 + (kIndexRangeClusteringPenalty * (1.0 - corr));
+}
+
+double EstimateSingleTableFilterUncertainty(const TS& st) {
+  if (!st.IsMeasured()) {
+    return 0.5;
+  }
+  if (st.ModificationCount() == 0) {
+    return 0.0;
+  }
+  const double staleness =
+      ToD(st.ModificationCount()) / std::max(1.0, ToD(st.Rows()));
+  if (staleness <= 0.25) {
+    return 0.0;
+  }
+  return std::clamp(0.25 * std::log2(1.0 + staleness), 0.0, 0.75);
 }
 
 const IndexStats* FindIndexStats(const TS& st, const Index& idx) {
@@ -2332,6 +2353,12 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
           1.0,
           (cost * (cov ? kCoveringIndexCostFactor : 1.0) * bloat) +
               IndexLeafPageIoCost(st, idx, eff_acc, ToD(st.Rows()), bloat));
+      if (!cov && filter && !card_ov.has_value()) {
+        const double u_scan = EstimateSingleTableFilterUncertainty(st);
+        if (u_scan > 0.0) {
+          cost *= 1.0 + (0.20 * u_scan);
+        }
+      }
       const double rows = card_ov.value_or(ToD(p->GetStats().Rows()));
       push(std::move(p), cost, rows, cov);
     }
@@ -7322,13 +7349,12 @@ double EstimateSideUncertainty(const Memo* memo, GroupId gid, const BP& side,
       return 0.0;
     }
     const auto sit = ctx->statistics.find(mg.relations[0]);
-    if (sit != ctx->statistics.end() && sit->second != nullptr &&
-        !sit->second->IsMeasured()) {
-      return 0.5;
+    if (sit != ctx->statistics.end() && sit->second != nullptr) {
+      return EstimateSingleTableFilterUncertainty(*sit->second);
     }
     return 0.0;
   }
-  if (ctx->ce_cache != nullptr) {
+  if (ctx->ce_cache != nullptr && mg.tag.empty()) {
     if (const auto lp_ub = EvalCachedLpBoundSubset(ctx->ce_cache, mg.rel_bits);
         lp_ub.has_value() && std::isfinite(*lp_ub) && *lp_ub >= 0.0) {
       if (lp_ub_out != nullptr) {
@@ -7342,13 +7368,34 @@ double EstimateSideUncertainty(const Memo* memo, GroupId gid, const BP& side,
       return std::clamp(0.35 * std::log2(ratio / 4.0), 0.0, 2.0);
     }
   }
-  const bool any_unmeasured =
-      rg::any_of(mg.relations, [&](const std::string& rel) {
-        const auto sit = ctx->statistics.find(rel);
-        return sit != ctx->statistics.end() && sit->second != nullptr &&
-               !sit->second->IsMeasured();
-      });
-  return any_unmeasured ? 0.5 : 0.0;
+  bool any_unmeasured = false;
+  double max_staleness = 0.0;
+  for (const std::string& rel : mg.relations) {
+    const auto sit = ctx->statistics.find(rel);
+    if (sit == ctx->statistics.end() || sit->second == nullptr) {
+      continue;
+    }
+    const TS& st = *sit->second;
+    if (!st.IsMeasured()) {
+      any_unmeasured = true;
+    } else if (st.ModificationCount() > 0) {
+      max_staleness =
+          std::max(max_staleness,
+                   ToD(st.ModificationCount()) / std::max(1.0, ToD(st.Rows())));
+    }
+  }
+  // Multi-table groups without an applicable LpBound (outer joins, non-equi,
+  // above aggregates, stale layout, or unprimed cache) retain a conservative
+  // depth/staleness uncertainty floor instead of falsely reporting u = 0.
+  const double join_depth = ToD(mg.relations.size() - 1);
+  double u = std::clamp(0.20 * join_depth, 0.0, 1.0);
+  if (any_unmeasured) {
+    u = std::max(u, 0.5) + (0.15 * std::max(0.0, join_depth - 1.0));
+  }
+  if (max_staleness > 0.25) {
+    u += std::clamp(0.25 * std::log2(1.0 + max_staleness), 0.0, 0.5);
+  }
+  return std::clamp(u, 0.0, 1.5);
 }
 
 void AddIndexJoinAlts(const Memo& memo, GroupId rgrp, const Expr& pred,
@@ -9087,6 +9134,39 @@ Alts MergeJoinAlternative(const OptExpr& cond, const BP& left, const BP& right,
       cost += (out - (l_cost_rows + r_cost_rows)) *
               cost_model::kDefaultWeights.seq_row_scan;
     }
+    if (!ctx.cardinality_override.has_value() && (!lo || !ro) &&
+        memo != nullptr) {
+      const auto add_sort_unc = [&](GroupId sg, const BP& side, double s_rows,
+                                    double s_cost) {
+        if (!(s_cost > 0.0) || !std::isfinite(s_cost)) {
+          return;
+        }
+        const SortMemoryPolicy sm = MakeSortMem(side.plan->GetSchema(), ctx);
+        const size_t cap = SortRowCapacity(sm);
+        if (cap == std::numeric_limits<size_t>::max() || s_rows > ToD(cap)) {
+          return;
+        }
+        std::optional<double> lp_ub;
+        const double u = EstimateSideUncertainty(memo, sg, side, &ctx, &lp_ub);
+        if (!(u > 0.0)) {
+          return;
+        }
+        const double worst_rows =
+            lp_ub.value_or(std::max(1.0, s_rows) * std::pow(2.0, 2.0 * u));
+        if (std::isfinite(worst_rows) && worst_rows > ToD(cap)) {
+          const double pen = 0.15 * u * s_cost;
+          if (std::isfinite(pen) && pen > 0.0) {
+            cost += pen;
+          }
+        }
+      };
+      if (!lo) {
+        add_sort_unc(eff_lgrp, left, l_cost_rows, l_sort_cost);
+      }
+      if (!ro) {
+        add_sort_unc(eff_rgrp, right, r_cost_rows, r_sort_cost);
+      }
+    }
     Alt alt = MkAlt(std::move(m), cost, out);
     // Any inline Sort inserted by EnsureOrderedInput blocks until its entire
     // input is consumed and sorted before the first merged row can be emitted.
@@ -10519,6 +10599,31 @@ Alts ImplAggregation(const RuleArgs& a) {
                                   pl.memory.memory_budget_bytes,
                                   pl.memory.estimated_row_bytes, &agg_cpu,
                                   &agg_spill);
+    }
+  }
+  if (!gkeys.empty() && !a.ctx.cardinality_override.has_value() &&
+      agg_spill == 0.0) {
+    const size_t cap = AggregateGroupCapacity(pl.memory);
+    if (cap != std::numeric_limits<size_t>::max()) {
+      const GroupId cg_id =
+          !a.le.children.empty() ? a.le.children[0] : a.ch[0].group;
+      std::optional<double> c_lp;
+      const double u_in =
+          EstimateSideUncertainty(&a.m, cg_id, a.ch[0], &a.ctx, &c_lp);
+      if (u_in > 0.0) {
+        const double est_g =
+            std::max(1.0, std::max(orows, distinct_state_rows));
+        const double est_in = std::max(1.0, rows);
+        const double scale = c_lp.has_value() ? std::max(1.0, *c_lp / est_in)
+                                              : std::pow(2.0, 2.0 * u_in);
+        const double worst_groups = est_g * scale;
+        if (std::isfinite(worst_groups) && worst_groups > ToD(cap)) {
+          const double pen = 0.20 * u_in * agg_cpu;
+          if (std::isfinite(pen) && pen > 0.0) {
+            agg_cpu += pen;
+          }
+        }
+      }
     }
   }
   const double hcost = agg_cpu + agg_spill;
@@ -12595,18 +12700,50 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
       if (!built.has_value()) {
         return {};
       }
-      Alts out = One(std::move(built->plan), built->free_join_cost,
-                     built->estimated_rows);
+      double fj_cost = built->free_join_cost;
+      double fj_cpu = built->cpu_cost;
+      if (!a.ctx.cardinality_override.has_value() &&
+          built->spill_io_cost == 0.0 && fj_budget > 0.0 &&
+          std::isfinite(fj_budget)) {
+        const GroupId lg_id = ResolveChildGroup(a.m, a.ch[0], a.le, 0);
+        const GroupId rg_id = ResolveChildGroup(a.m, a.ch[1], a.le, 1);
+        std::optional<double> l_lp;
+        std::optional<double> r_lp;
+        const double ul =
+            EstimateSideUncertainty(&a.m, lg_id, a.ch[0], &a.ctx, &l_lp);
+        const double ur =
+            EstimateSideUncertainty(&a.m, rg_id, a.ch[1], &a.ctx, &r_lp);
+        const double u_fj = std::max(ul, ur);
+        if (u_fj > 0.0) {
+          const double wl = l_lp.value_or(
+              std::max(1.0, a.ch[0].estimated_rows) * std::pow(2.0, 2.0 * ul));
+          const double wr = r_lp.value_or(
+              std::max(1.0, a.ch[1].estimated_rows) * std::pow(2.0, 2.0 * ur));
+          const double l_rb = ToD(c::EffectiveEstimatedRowBytes(
+              a.ctx, a.ch[0].plan->GetSchema(), 64));
+          const double r_rb = ToD(c::EffectiveEstimatedRowBytes(
+              a.ctx, a.ch[1].plan->GetSchema(), 64));
+          const double worst_bytes = (wl * l_rb) + (wr * r_rb);
+          if (std::isfinite(worst_bytes) && worst_bytes > fj_budget) {
+            const double pen = 0.15 * u_fj * built->free_join_cost;
+            if (std::isfinite(pen) && pen > 0.0) {
+              fj_cost += pen;
+              fj_cpu += pen;
+            }
+          }
+        }
+      }
+      Alts out = One(std::move(built->plan), fj_cost, built->estimated_rows);
       out[0].child_cost_override = built->sum_atom_cost;
       // FreeJoin materializes all input atoms and constructs its hash tries
       // before emitting the first output row (blocking build phase).
-      const double total = built->sum_atom_cost + built->free_join_cost;
+      const double total = built->sum_atom_cost + fj_cost;
       out[0].startup_cost = total;
       out[0].has_startup_cost = true;
       out[0].cost_breakdown = cost_model::PlanCost{
-          .startup = built->free_join_cost,
-          .total = built->free_join_cost,
-          .cpu = built->cpu_cost,
+          .startup = fj_cost,
+          .total = fj_cost,
+          .cpu = fj_cpu,
           .mem_bw = built->mem_bw_cost,
           .spill_io = built->spill_io_cost,
       };

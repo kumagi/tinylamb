@@ -4213,14 +4213,23 @@ std::vector<PP> SearchEngine::RequiredChildProperties(const LE& e,
       return unbounded();
     }
     PP left_req = base_child();
+    PP right_req = base_child();
     if (op == LO::kCrossJoin || (op == LO::kOuterJoin && e.join_type == 0)) {
       left_req.limit_hint = req.limit_hint;
+    } else if (op == LO::kOuterJoin && e.join_type == 1) {
+      right_req.limit_hint = req.limit_hint;
+    } else if (op == LO::kOuterJoin && e.join_type == 2) {
+      left_req.limit_hint = req.limit_hint;
+      right_req.limit_hint = req.limit_hint;
     } else if (op == LO::kJoin) {
+      const auto jk = static_cast<JoinKind>(e.join_type);
       left_req.limit_hint =
-          AttenuateLimitHint(req.limit_hint, kDefaultJoinLimitSelectivity,
-                             kDefaultJoinLimitSelectivity);
+          (jk == JoinKind::kMark || jk == JoinKind::kSingle)
+              ? req.limit_hint
+              : AttenuateLimitHint(req.limit_hint, kDefaultJoinLimitSelectivity,
+                                   kDefaultJoinLimitSelectivity);
     }
-    return {std::move(left_req), base_child()};
+    return {std::move(left_req), std::move(right_req)};
   }
   if (op == LO::kAggregation) {
     return {base_child()};
@@ -4246,7 +4255,11 @@ std::vector<PP> SearchEngine::RequiredChildProperties(const LE& e,
   }
   if (OneOf(op, LO::kUnion, LO::kUnionAll, LO::kIntersect, LO::kIntersectAll,
             LO::kExcept, LO::kExceptAll)) {
-    return std::vector<PP>(e.children.size(), base_child());
+    PP child = base_child();
+    if (op == LO::kUnionAll && (req.ordering.empty() || req.limit_hint == 0)) {
+      child.limit_hint = req.limit_hint;
+    }
+    return std::vector<PP>(e.children.size(), std::move(child));
   }
   if (op == LO::kLimit) {
     PP c = req;
@@ -5324,9 +5337,80 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
             CollationOfSpec(p.collation) == Collation::kBinary);
   };
 
+  auto is_unconstrained_any_ignoring_limit = [](const PP& p) noexcept -> bool {
+    return p.ordering.empty() && !p.ordering_required &&
+           p.sort_collations.empty() && !p.require_row_position &&
+           p.access_method == AccessMethod::kAny &&
+           p.distribution == Distribution::kAny &&
+           p.transfer == TransferMode::kOff && p.bag == BagForm::kRows &&
+           p.forced_inline_ctes.empty() &&
+           (p.collation.empty() ||
+            CollationOfSpec(p.collation) == Collation::kBinary);
+  };
+
+  auto is_leaf_group = [&](GroupId gid) -> bool {
+    if (ctx.implementation_rules == nullptr || gid >= memo_.GroupCount()) {
+      return false;
+    }
+    const Group& cg = memo_.Get(gid);
+    return !cg.expressions.empty() &&
+           rg::all_of(cg.expressions,
+                      [](const LE& ce) { return ce.children.empty(); });
+  };
+
+  auto is_uncond_blocking_group = [&](GroupId gid) -> bool {
+    if (ctx.implementation_rules == nullptr || gid >= memo_.GroupCount()) {
+      return false;
+    }
+    const Group& cg = memo_.Get(gid);
+    return !cg.expressions.empty() &&
+           rg::all_of(cg.expressions, [](const LE& ce) {
+             return ce.operation == LO::kWindow ||
+                    (ce.operation == LO::kAggregation &&
+                     ce.children.size() == 1 && ce.grouping_sets.empty() &&
+                     ce.partition_by.empty() &&
+                     (ce.predicate.has_value() || ce.target_list.size() != 1));
+           });
+  };
+
+  auto lookup_child_startup_lb = [&](GroupId ch_g,
+                                     const PP& ch_props) -> double {
+    ch_g = memo_.FindGroup(ch_g);
+    double lb = 0.0;
+    const GroupPropKey ck = MakeGroupPropKey(ch_g, ch_props);
+    if (const auto it = best_.find(ck);
+        it != best_.end() && it->second.exact && it->second.best &&
+        std::isfinite(it->second.best->startup_cost)) {
+      lb = std::max(lb, it->second.best->startup_cost);
+    }
+    if (is_unconstrained_any_props(ch_props) &&
+        ch_g < group_min_startup_lb_.size() &&
+        std::isfinite(group_min_startup_lb_[ch_g])) {
+      lb = std::max(lb, group_min_startup_lb_[ch_g]);
+    } else if (ch_props.limit_hint != kMaxSize && ch_props.limit_hint != 0 &&
+               is_unconstrained_any_ignoring_limit(ch_props)) {
+      // Only reuse the unbounded startup LB on leaf groups (where child choice
+      // cannot shift from a high-startup to a low-startup plan under LIMIT);
+      // for unconditionally blocking groups (Window / keyless Agg without
+      // MinMax override), every plan pays full child total cost before output.
+      if (is_leaf_group(ch_g) && ch_g < group_min_startup_lb_.size() &&
+          std::isfinite(group_min_startup_lb_[ch_g])) {
+        lb = std::max(lb, group_min_startup_lb_[ch_g]);
+      } else if (is_uncond_blocking_group(ch_g) &&
+                 ch_g < group_min_lb_.size() &&
+                 std::isfinite(group_min_lb_[ch_g])) {
+        lb = std::max(lb, group_min_lb_[ch_g]);
+      }
+    }
+    return std::max(0.0, lb);
+  };
+
   auto lookup_child_lb = [&](GroupId ch_g, const PP& ch_props,
                              bool can_use_uncond_lb) -> double {
     ch_g = memo_.FindGroup(ch_g);
+    if (ch_props.limit_hint != kMaxSize && ch_props.limit_hint != 0) {
+      return can_use_uncond_lb ? lookup_child_startup_lb(ch_g, ch_props) : 0.0;
+    }
     double lb = 0.0;
     bool found_exact_ordered = false;
     if (ch_props.limit_hint == kMaxSize) {
@@ -5350,24 +5434,6 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
         ch_props.bag == BagForm::kRows && ch_g < group_min_lb_.size() &&
         std::isfinite(group_min_lb_[ch_g])) {
       lb = std::max(lb, group_min_lb_[ch_g]);
-    }
-    return std::max(0.0, lb);
-  };
-
-  auto lookup_child_startup_lb = [&](GroupId ch_g,
-                                     const PP& ch_props) -> double {
-    ch_g = memo_.FindGroup(ch_g);
-    double lb = 0.0;
-    const GroupPropKey ck = MakeGroupPropKey(ch_g, ch_props);
-    if (const auto it = best_.find(ck);
-        it != best_.end() && it->second.exact && it->second.best &&
-        std::isfinite(it->second.best->startup_cost)) {
-      lb = std::max(lb, it->second.best->startup_cost);
-    }
-    if (is_unconstrained_any_props(ch_props) &&
-        ch_g < group_min_startup_lb_.size() &&
-        std::isfinite(group_min_startup_lb_[ch_g])) {
-      lb = std::max(lb, group_min_startup_lb_[ch_g]);
     }
     return std::max(0.0, lb);
   };
@@ -5726,14 +5792,66 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
           const double sel = EstimateSelectionLimitSelectivity(memo_, e, ctx);
           base[0].limit_hint = AttenuateLimitHint(
               f.props.limit_hint, sel, kDefaultSelectionLimitSelectivity);
-        } else if (OneOf(e.operation, LO::kJoin, LO::kSemiJoin,
-                         LO::kAntiJoin) &&
-                   e.children.size() == 2 && f.gc.has_value() &&
-                   std::isfinite(f.gc->rows) && f.gc->rows > 0.0) {
-          if (const auto lgc = LookupCachedGroupCardinality(e.children[0]);
-              lgc.has_value() && std::isfinite(lgc->rows) && lgc->rows > 0.0) {
+        } else if (((e.operation == LO::kJoin && e.join_type == 0) ||
+                    OneOf(e.operation, LO::kSemiJoin, LO::kAntiJoin)) &&
+                   e.children.size() == 2) {
+          auto lookup_pre_cached_rows =
+              [&](GroupId gid, bool allow_ce_cache) -> std::optional<double> {
+            gid = memo_.FindGroup(gid);
+            if (const auto gc = LookupCachedGroupCardinality(gid);
+                gc.has_value()) {
+              return (std::isfinite(gc->rows) && gc->rows > 0.0)
+                         ? std::optional<double>(gc->rows)
+                         : std::nullopt;
+            }
+            const Group& cg = memo_.Get(gid);
+            if (const auto ov =
+                    LookupExternalCardinalityOverride(memo_, cg, ctx);
+                ov.has_value()) {
+              return (std::isfinite(*ov) && *ov > 0.0)
+                         ? std::optional<double>(*ov)
+                         : std::nullopt;
+            }
+            if (allow_ce_cache && cg.tag.empty() && cg.relations.size() >= 2 &&
+                ctx.ce_cache != nullptr &&
+                rg::any_of(cg.expressions, [](const LE& ce) {
+                  return ce.operation == LO::kJoin && ce.join_type == 0;
+                })) {
+              const JoinCeOutcome out = ::tinylamb::EvalCachedJoinCeAndLpBound(
+                  *ctx.ce_cache, cg.rel_bits, /*want_ce=*/true,
+                  /*want_lp=*/false);
+              if (out.ce.source != JoinCeSource::kNone &&
+                  std::isfinite(out.ce.rows) && out.ce.rows > 0.0) {
+                return ClampLogicalRows(out.ce.rows, cg, false);
+              }
+            }
+            if (cg.relations.size() == 1 &&
+                ctx.implementation_rules != nullptr &&
+                !cg.expressions.empty()) {
+              if (const auto lgc = ::tinylamb::EstimateLogicalLeafCardinality(
+                      memo_, gid, cg.expressions[0], ctx);
+                  lgc.has_value() && std::isfinite(lgc->rows) &&
+                  lgc->rows > 0.0) {
+                return ClampLogicalRows(lgc->rows, cg, false);
+              }
+            }
+            return std::nullopt;
+          };
+          const bool out_is_inner =
+              e.operation == LO::kJoin && e.join_type == 0;
+          const std::optional<double> out_rows =
+              f.gc.has_value()
+                  ? ((std::isfinite(f.gc->rows) && f.gc->rows > 0.0)
+                         ? std::optional<double>(f.gc->rows)
+                         : std::nullopt)
+                  : lookup_pre_cached_rows(f.g, out_is_inner);
+          const std::optional<double> left_rows =
+              out_rows.has_value() ? lookup_pre_cached_rows(
+                                         e.children[0], /*allow_ce_cache=*/true)
+                                   : std::nullopt;
+          if (out_rows.has_value() && left_rows.has_value()) {
             const double sel =
-                QuantizeJoinLimitSelectivity(f.gc->rows / lgc->rows);
+                QuantizeJoinLimitSelectivity(*out_rows / *left_rows);
             base[0].limit_hint = AttenuateLimitHint(
                 f.props.limit_hint, sel, kDefaultJoinLimitSelectivity);
           }
@@ -6195,11 +6313,16 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
             }
           }
           if (branch_and_bound_active_ && std::isfinite(f.ub) &&
-              f.props.limit_hint == kMaxSize &&
               (ctx.implementation_rules != nullptr ||
                f.props.ordering.empty())) {
-            const double uncond_lb = lookup_child_lb(
-                f.g, f.props, ctx.implementation_rules != nullptr);
+            const double uncond_lb =
+                f.props.limit_hint == kMaxSize
+                    ? lookup_child_lb(f.g, f.props,
+                                      ctx.implementation_rules != nullptr)
+                    : ((ctx.implementation_rules != nullptr &&
+                        f.props.limit_hint != 0)
+                           ? lookup_child_startup_lb(f.g, f.props)
+                           : 0.0);
             if (uncond_lb >= f.ub) {
               ++pruned_branches_;
               deliver_and_pop(OptResult{.best = std::nullopt,
@@ -7017,6 +7140,11 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
         const bool const_sel_may_emit_empty =
             e.operation == LO::kSelection && e.predicate && *e.predicate &&
             (*e.predicate)->TouchedColumns().empty();
+        const bool is_uncond_blocking_op =
+            e.children.size() == 1 &&
+            (e.operation == LO::kWindow ||
+             (e.operation == LO::kAggregation && e.grouping_sets.empty() &&
+              e.partition_by.empty() && !agg_child_may_override));
         const bool startup_prune_safe =
             ctx.implementation_rules != nullptr && !is_empty &&
             !const_sel_may_emit_empty &&
@@ -7185,11 +7313,19 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
               double rem_startup = 0.0;
               for (size_t t = f.child_idx; t < e.children.size(); ++t) {
                 if (!child_may_override(t)) {
-                  rem_startup += lookup_child_startup_lb(
-                      memo_.FindGroup(e.children[t]), item.child_props[t]);
+                  const GroupId tg = memo_.FindGroup(e.children[t]);
+                  rem_startup +=
+                      (is_uncond_blocking_op &&
+                       item.child_props[t].limit_hint == kMaxSize)
+                          ? lookup_child_lb(tg, item.child_props[t],
+                                            can_use_uncond_lb)
+                          : lookup_child_startup_lb(tg, item.child_props[t]);
                 }
               }
-              const double slb = f.cstartup_non_overridden + rem_startup;
+              const double base_startup = is_uncond_blocking_op
+                                              ? f.ccost_non_overridden
+                                              : f.cstartup_non_overridden;
+              const double slb = base_startup + rem_startup;
               if (slb >= cur) {
                 ++pruned_branches_;
                 f.any_pruned = true;
@@ -7201,6 +7337,12 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
                 task_stack.push_back(SearchTask{.kind = TaskKind::kOptimizeExpr,
                                                 .idx = cur_idx});
                 break;
+              }
+              if (is_uncond_blocking_op && !child_may_override(f.child_idx) &&
+                  item.child_props[f.child_idx].limit_hint == kMaxSize &&
+                  (item.child_props[f.child_idx].ordering.empty() ||
+                   item.child_props[f.child_idx].ordering_required)) {
+                cb = std::nextafter(cur - base_startup, kInf);
               }
             }
           }
@@ -7243,15 +7385,16 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
               SearchTask{.kind = TaskKind::kOptimizeExpr, .idx = cur_idx});
           break;
         }
+        const double post_startup_lb = is_uncond_blocking_op
+                                           ? f.ccost_non_overridden
+                                           : f.cstartup_non_overridden;
         if (branch_and_bound_active_ && startup_prune_safe &&
             std::isfinite(pre) && f.props.limit_hint != kMaxSize &&
-            f.cstartup_non_overridden >= pre) {
+            post_startup_lb >= pre) {
           ++pruned_branches_;
           f.any_pruned = true;
-          f.min_pruned_lb =
-              std::min(f.min_pruned_lb, f.cstartup_non_overridden);
-          f.min_skipped_lb =
-              std::min(f.min_skipped_lb, f.cstartup_non_overridden);
+          f.min_pruned_lb = std::min(f.min_pruned_lb, post_startup_lb);
+          f.min_skipped_lb = std::min(f.min_skipped_lb, post_startup_lb);
           unbind_frame_cte(f);
           ++f.task_idx;
           f.stage = Stage::kNextTask;
