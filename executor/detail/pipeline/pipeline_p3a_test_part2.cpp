@@ -3297,18 +3297,34 @@ TEST(PipelineP3aTest,
     const std::string q =
         "SELECT d.region, SUM(f.v), COUNT(*) FROM k8_fact f "
         "JOIN k8_dim d ON f.dk = d.k GROUP BY d.region ORDER BY d.region;";
+    const std::string q_cross =
+        "SELECT d.region, SUM(f.v + d.k), COUNT(*) FROM k8_fact f "
+        "JOIN k8_dim d ON f.dk = d.k GROUP BY d.region ORDER BY d.region;";
     TransactionContext ro = db->BeginReadOnlyContext();
     ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, ex_rows,
                           run_sql(ro, "EXPLAIN ANALYZE " + q));
     ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, got, run_sql(ro, q));
+    ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, ex_cross_rows,
+                          run_sql(ro, "EXPLAIN ANALYZE " + q_cross));
+    ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, got_cross, run_sql(ro, q_cross));
     EXPECT_SUCCESS(ro.Abort());
     std::string explain;
     for (const Row& r : ex_rows) {
       explain += std::string(r[0].AsStringView()) + "\n";
     }
+    std::string explain_cross;
+    for (const Row& r : ex_cross_rows) {
+      explain_cross += std::string(r[0].AsStringView()) + "\n";
+    }
 
-    EXPECT_NE(explain.find("surrogate_dim_rows=200"), std::string::npos)
+    // With columnar PartialAggMode, `q` pre-aggregates 200->4 rows before the
+    // join and still applies SurrogateDim on the outer FINAL agg; `q_cross`
+    // references both sides in SUM(f.v + d.k) so SurrogateDim runs over all
+    // 200 joined rows directly.
+    EXPECT_NE(explain.find("surrogate_dim_rows=4"), std::string::npos)
         << explain;
+    EXPECT_NE(explain_cross.find("surrogate_dim_rows=200"), std::string::npos)
+        << explain_cross;
     ASSERT_EQ(got.size(), 3U);
     EXPECT_EQ(got[0],
               Row({Value("east"), Value(int64_t{300}), Value(int64_t{100})}));
@@ -3316,6 +3332,13 @@ TEST(PipelineP3aTest,
               Row({Value("north"), Value(int64_t{150}), Value(int64_t{50})}));
     EXPECT_EQ(got[2],
               Row({Value("west"), Value(int64_t{150}), Value(int64_t{50})}));
+    ASSERT_EQ(got_cross.size(), 3U);
+    EXPECT_EQ(got_cross[0],
+              Row({Value("east"), Value(int64_t{450}), Value(int64_t{100})}));
+    EXPECT_EQ(got_cross[1],
+              Row({Value("north"), Value(int64_t{350}), Value(int64_t{50})}));
+    EXPECT_EQ(got_cross[2],
+              Row({Value("west"), Value(int64_t{300}), Value(int64_t{50})}));
   }
 }
 
@@ -5085,8 +5108,11 @@ TEST(PipelineP3aTest, DictCodeJoinDirectRemapCollationCorruptionAndSqlE2E) {
       }
       ASSERT_SUCCESS(tx.PreCommit());
     }
+    // Reference both join inputs in SUM(f.amt + d.weight) so the inner join
+    // probes c7_fact's TLCS dictionary codes directly instead of
+    // pre-aggregating c7_fact 100x via EagerAgg before the join.
     const std::string q_inner =
-        "SELECT d.code, COUNT(*), SUM(f.amt) "
+        "SELECT d.code, COUNT(*), SUM(f.amt + d.weight) "
         "FROM c7_fact f JOIN c7_dim d ON f.code = d.code "
         "GROUP BY d.code ORDER BY d.code;";
     const std::string q_left =
