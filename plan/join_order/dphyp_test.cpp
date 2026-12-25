@@ -687,5 +687,75 @@ TEST(DpHypTest, DisconnectedComponentsForwardEmitPairFnWithGlobalIds) {
   EXPECT_TRUE(saw_root_cross);
 }
 
+TEST(DpHypTest, RejectsPairsThatWouldDropTesExtendedEdge) {
+  // TPC-DS q72 core: cs(0) -[item]- inv(1) -[date]- d2(3) -[week]- d1(2), and
+  // cs -[sold_date]- d1 whose TES was extended by CD-C to {cs, inv} | {d1}
+  // (an unsafe cs/inv predicate below it). ((d1 x d2) x inv) x cs first unites
+  // cs and d1 with inv on d1's side, where the edge's TES endpoints cannot
+  // hold, so no later join could evaluate `cs.sold = d1.sk`: such a pair must
+  // never be generated.
+  RelHyperGraph g;
+  g.num_relations = 4;
+  g.base_rows = {25000.0, 59300.0, 365.0, 2191.0};
+  g.edges.push_back(RelHyperEdge{.left = Bits({0}),
+                                 .right = Bits({1}),
+                                 .selectivity = 1.0 / 1200.0,
+                                 .ses = Bits({0, 1})});
+  g.edges.push_back(RelHyperEdge{.left = Bits({1}),
+                                 .right = Bits({3}),
+                                 .selectivity = 1.0 / 2191.0,
+                                 .ses = Bits({1, 3})});
+  g.edges.push_back(RelHyperEdge{.left = Bits({2}),
+                                 .right = Bits({3}),
+                                 .selectivity = 1.0 / 313.0,
+                                 .ses = Bits({2, 3})});
+  g.edges.push_back(RelHyperEdge{.left = Bits({0, 1}),
+                                 .right = Bits({2}),
+                                 .selectivity = 1.0 / 2191.0,
+                                 .ses = Bits({0, 2})});
+  const auto applicable_everywhere = [&](const RelBitSet& s1,
+                                         const RelBitSet& s2) {
+    const RelBitSet both = s1.Union(s2);
+    for (const RelHyperEdge& e : g.edges) {
+      const bool straddles = e.ses.Intersects(s1) && e.ses.Intersects(s2) &&
+                             e.ses.IsSubsetOf(both);
+      const bool fwd = e.left.IsSubsetOf(s1) && e.right.IsSubsetOf(s2);
+      const bool bwd = e.left.IsSubsetOf(s2) && e.right.IsSubsetOf(s1);
+      if (straddles && !fwd && !bwd) {
+        return false;
+      }
+    }
+    return true;
+  };
+  size_t emitted = 0;
+  bool all_valid = true;
+  DpHypOptions opts;
+  opts.emit_pair_fn = [&](const std::shared_ptr<RelDpJoinNode>& cand) {
+    if (cand && cand->left && cand->right) {
+      ++emitted;
+      all_valid = all_valid &&
+                  applicable_everywhere(cand->left->rels, cand->right->rels);
+    }
+  };
+
+  const RelDpHypResult res = RelDpHypSolver(g, opts).Solve();
+
+  ASSERT_NE(res.root, nullptr);
+  EXPECT_EQ(res.root->rels, AllBits(4));
+  EXPECT_GT(emitted, 0U);
+  EXPECT_TRUE(all_valid);
+  std::vector<const RelDpJoinNode*> stack{res.root.get()};
+  while (!stack.empty()) {
+    const RelDpJoinNode* n = stack.back();
+    stack.pop_back();
+    if (n->rel_idx >= 0 || !n->left || !n->right) {
+      continue;
+    }
+    EXPECT_TRUE(applicable_everywhere(n->left->rels, n->right->rels));
+    stack.push_back(n->left.get());
+    stack.push_back(n->right.get());
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb::join_order

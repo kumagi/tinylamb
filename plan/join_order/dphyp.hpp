@@ -55,6 +55,14 @@ struct RelHyperEdge {
   std::vector<RelConflictRule> rules{};
   double selectivity{0.1};
   int32_t equiv_class{-1};
+  // Optional syntactic eligibility set (relations the predicate references).
+  // When set, a pair whose two sides first unite all of `ses` must apply this
+  // edge (TES endpoints satisfied); otherwise no later join could evaluate
+  // the predicate and the pair is rejected. Empty = no such check.
+  plan_ir::RelBitSet ses{};
+  // CD-C residual edge: applied at the first cut covering its TES, so it is
+  // exempt from the `ses` applicability check above.
+  bool residual{false};
 };
 
 struct RelHyperGraph {
@@ -88,6 +96,8 @@ struct RelHyperGraph {
           .kind = ce.kind,
           .rules = ce.rules,
           .selectivity = ce.selectivity,
+          .ses = ce.ses,
+          .residual = ce.residual,
       });
     }
     if (equiv_pairs.size() == cdc_edges.size() && !cdc_edges.empty()) {
@@ -515,6 +525,11 @@ class RelDpHypSolver {
       le.equiv_class = e.equiv_class;
       le.kind = e.kind;
       le.rules = e.rules;
+      if (!e.residual && !e.ses.Empty() && *e.ses.MaxBit() < n) {
+        le.ses = e.ses;
+        non_inner_or_hyper =
+            non_inner_or_hyper || e.ses != e.left.Union(e.right);
+      }
       if (binary) {
         le.left = *e.left.MinBit();
         le.right = *e.right.MinBit();
@@ -547,6 +562,7 @@ class RelDpHypSolver {
   struct FastEdge {
     uint64_t left{0};
     uint64_t right{0};
+    uint64_t ses{0};
     JoinKind kind{JoinKind::kInner};
     double log_sel{0.0};
     int32_t equiv_class{-1};
@@ -635,6 +651,9 @@ class RelDpHypSolver {
       FastEdge fe;
       fe.left = detail::RelBitSetToMask64(e.left);
       fe.right = detail::RelBitSetToMask64(e.right);
+      if (!e.residual && !e.ses.Empty() && *e.ses.MaxBit() < n) {
+        fe.ses = detail::RelBitSetToMask64(e.ses);
+      }
       fe.kind = e.kind;
       fe.log_sel = std::log(detail::SanitizeSelectivity(e.selectivity));
       fe.equiv_class = e.equiv_class;
@@ -1025,6 +1044,13 @@ class RelDpHypSolver {
       const bool fwd = (e.left & s1) == e.left && (e.right & s2) == e.right;
       const bool bwd = (e.left & s2) == e.left && (e.right & s1) == e.right;
       if (!fwd && !bwd) {
+        // This pair first unites every relation the predicate references, so
+        // it is the only join that can still evaluate it; an unsatisfied TES
+        // endpoint here would silently drop the predicate from the plan.
+        if (e.ses != 0 && (e.ses & s1) != 0 && (e.ses & s2) != 0 &&
+            (e.ses & ~both) == 0) {
+          return nullptr;
+        }
         continue;
       }
       if (bwd && !detail::IsCommutativeJoin(e.kind)) {
