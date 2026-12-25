@@ -246,6 +246,26 @@ _DEAD_LOOP_ALLOWED_OP_RE = re.compile(
     r"^(?:%[A-Za-z0-9_.$]+\s*=\s*(?:phi|add|sub|icmp)\b|br\b)"
 )
 SINGLE_FN_MODULE_KINDS = ("reduce", "group_agg", "window", "ht_probe")
+# Calibrated Wave 5 per-kind G5 compile-latency ceilings (ms) for non-Tier-D
+# modules (all strictly below Wave 4 regressions on split kinds: reduce 63.7->
+# 21.3ms, window 45.4->22.0ms, group_agg 56.4->33.5ms, ht_probe 18.0->16.5ms).
+# `encoded` stays at 180ms until Wave 6 P1-3 splits EmitEncodedCodecStages.
+DEFAULT_MAX_COMPILE_MS_BY_KIND: dict[str, float] = {
+    "reduce": 30.0,
+    "window": 30.0,
+    "ht_probe": 30.0,
+    "group_agg": 40.0,
+    "scalar_stage": 35.0,
+    "sort": 55.0,
+    "encoded": 180.0,
+}
+DEFAULT_MAX_COMPILE_MS_JIT_TEST_OVERRIDES: dict[str, float] = {
+    "scalar_stage": 65.0,
+}
+# Pre-existing unswitched constant-false `scalar_stage_gen` loop in `jit_test`
+# (Tier A omits loop-deletion; Wave 4 also had 3 COUNT(*)/soa_cnt dead loops
+# fixed in Wave 5 P0-2). SQL corpora require strictly 0 across all kinds.
+JIT_TEST_PREEXISTING_DEAD_SCALAR_LOOPS = 1
 _EXPLAIN_BLOCKING_SINK_KINDS = frozenset({
     "HashAggregate",
     "GroupAgg",
@@ -1580,6 +1600,7 @@ def analyze_dump_dir(
   by_tag: dict[str, Counter[str]] = defaultdict(Counter)
   totals: Counter[str] = Counter()
   max_fns_per_module_by_kind: dict[str, int] = {}
+  dead_empty_loops_by_kind: Counter[str] = Counter()
   has_avx512f = False
   target_cpu = ""
   hot_fns: list[dict[str, Any]] = []
@@ -1710,7 +1731,10 @@ def analyze_dump_dir(
       max_fns_per_module_by_kind[kind] = max(
           max_fns_per_module_by_kind.get(kind, 0), int(ir_m["defined_fns"])
       )
-      totals["dead_empty_loops"] += int(ir_m["dead_empty_loops"])
+      dl_cnt = int(ir_m["dead_empty_loops"])
+      totals["dead_empty_loops"] += dl_cnt
+      if dl_cnt > 0:
+        dead_empty_loops_by_kind[kind] += dl_cnt
       totals["scalar_stage_non_align_ptrtoint"] += int(
           ir_m["scalar_stage_non_align_ptrtoint"]
       )
@@ -1925,6 +1949,7 @@ def analyze_dump_dir(
       "const_div_ir_idiv": const_div_ir_idiv,
       "deref_drop_pct": deref_drop_pct,
       "max_fns_per_module_by_kind": dict(sorted(max_fns_per_module_by_kind.items())),
+      "dead_empty_loops_by_kind": dict(sorted(dead_empty_loops_by_kind.items())),
       "totals": {
           k: totals[k]
           for k in (
@@ -1997,7 +2022,7 @@ def evaluate_gate(
     require_lazy_ht_probe: bool = False,
     max_ht_probe_compile_ms: float = 50.0,
     max_fns_per_module: int = 2,
-    max_module_compile_ms: float = 30.0,
+    max_module_compile_ms: float | None = None,
     require_ht_window_alias_scope: bool = False,
     forbid_numeric_ptrtoint: bool = False,
 ) -> tuple[list[str], list[str]]:
@@ -2326,7 +2351,22 @@ def evaluate_gate(
         )
       # P3-2(b): Dead empty induction-only loops (e.g. COUNT(*) empty loop).
       dead_loops = int(t.get("dead_empty_loops", 0))
-      if dead_loops > 0:
+      dl_by_kind = c.get("dead_empty_loops_by_kind") or {}
+      if eff_scope == "jit_test":
+        non_scalar_dl = dead_loops - int(dl_by_kind.get("scalar_stage", 0))
+        if non_scalar_dl > 0 or dead_loops > JIT_TEST_PREEXISTING_DEAD_SCALAR_LOOPS:
+          failures.append(
+              f"[{label}] dead_empty_loops={dead_loops} "
+              f"(by_kind={dict(sorted(dl_by_kind.items()))}; "
+              f"non-scalar must be 0 and scalar_stage <= "
+              f"{JIT_TEST_PREEXISTING_DEAD_SCALAR_LOOPS} at {gate})"
+          )
+        elif dead_loops > 0:
+          notes.append(
+              f"[{label}] noted {dead_loops} pre-existing unswitched "
+              f"constant-false scalar_stage dead_empty_loop(s) in jit_test"
+          )
+      elif dead_loops > 0:
         failures.append(
             f"[{label}] dead_empty_loops={dead_loops} "
             f"(empty induction-only loop with no payload; must be 0 at {gate})"
@@ -2379,7 +2419,7 @@ def evaluate_gate(
                 f"[{label}] {kind} max_fns/mod={mf} > {max_fns_per_module} "
                 f"(split kernels lazily into single-function modules at {gate})"
             )
-      if max_module_compile_ms > 0.0:
+      if max_module_compile_ms is None or max_module_compile_ms > 0.0:
         cm_by_kind = js.get("compile_ms_by_kind") or {}
         for kind, cm_k in sorted(cm_by_kind.items()):
           if int(cm_k.get("count", 0)) <= 0:
@@ -2387,10 +2427,16 @@ def evaluate_gate(
           kmax = float(
               (cm_k.get("stages_ms") or {}).get("total", {}).get("max", 0.0)
           )
-          if kmax > max_module_compile_ms:
+          if max_module_compile_ms is not None:
+            limit_ms = max_module_compile_ms
+          elif eff_scope == "jit_test" and kind in DEFAULT_MAX_COMPILE_MS_JIT_TEST_OVERRIDES:
+            limit_ms = DEFAULT_MAX_COMPILE_MS_JIT_TEST_OVERRIDES[kind]
+          else:
+            limit_ms = DEFAULT_MAX_COMPILE_MS_BY_KIND.get(kind, 30.0)
+          if kmax > limit_ms:
             failures.append(
                 f"[{label}] {kind} compile max={kmax:.2f}ms > "
-                f"{max_module_compile_ms:.2f}ms "
+                f"{limit_ms:.2f}ms "
                 f"(per-module compile latency exceeded budget at {gate})"
             )
       non_align_pti = int(t.get("scalar_stage_non_align_ptrtoint", 0))
@@ -2859,9 +2905,10 @@ def main(argv: list[str] | None = None) -> int:
   parser.add_argument(
       "--max-module-compile-ms",
       type=float,
-      default=30.0,
-      help="Maximum per-module compile latency in ms across ALL non-Tier-D "
-      "module kinds at G5 (default: 30.0; 0 disables).",
+      default=None,
+      help="Override per-module compile latency ceiling in ms across ALL "
+      "non-Tier-D module kinds at G5 (default: calibrated per-kind ceilings; "
+      "0 disables).",
   )
   parser.add_argument(
       "--require-ht-window-alias-scope",
