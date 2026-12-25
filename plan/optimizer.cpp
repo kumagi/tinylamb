@@ -4592,7 +4592,8 @@ void HydrateLogicalTreeLeaves(  // NOLINT(misc-no-recursion)
       op == Op::kAggregation || op == Op::kWindow || op == Op::kSort ||
       op == Op::kTopN || op == Op::kDistinct || op == Op::kUnion ||
       op == Op::kUnionAll || op == Op::kIntersect || op == Op::kIntersectAll ||
-      op == Op::kExcept || op == Op::kExceptAll || op == Op::kCteProducer) {
+      op == Op::kExcept || op == Op::kExceptAll || op == Op::kCteProducer ||
+      op == Op::kVectorSearch) {
     ++(*blocking_ops);
   }
   if (node.sample_barrier || op == Op::kSample) {
@@ -4644,6 +4645,11 @@ void HydrateLogicalTreeLeaves(  // NOLINT(misc-no-recursion)
     }
     if (node.expr.output_schema.ColumnCount() > 0) {
       inferred_schemas->try_emplace(rel, node.expr.output_schema);
+    }
+  } else if (op == Op::kVectorSearch && node.relations.size() == 1) {
+    if (node.expr.output_schema.ColumnCount() > 0) {
+      inferred_schemas->insert_or_assign(node.relations[0],
+                                         node.expr.output_schema);
     }
   } else if (op == Op::kRecursiveCte && node.relations.size() == 1) {
     const Str& rel = node.relations[0];
@@ -4706,6 +4712,7 @@ void CollectLogicalTreePureInnerBlocks(
     const Op op = n.expr.operation;
     if ((op == Op::kScan || op == Op::kValues || op == Op::kDummyScan ||
          op == Op::kRecursiveCte || op == Op::kDerivedPlan ||
+         op == Op::kVectorSearch ||
          (op == Op::kCteConsumer && n.kids.empty())) &&
         n.relations.size() == 1) {
       ++leaf_counts[n.relations[0]];
@@ -5152,8 +5159,9 @@ void BuildLogicalScanProjections(const normalize::LogicalNode& root,
          op == Op::kCrossJoin || op == Op::kAggregation);
     const bool output_schema_blocks =
         n.expr.output_schema.ColumnCount() > 0 && op != Op::kValues &&
-        op != Op::kDerivedPlan && op != Op::kRecursiveCte &&
-        op != Op::kCteProducer && op != Op::kCteConsumer && op != Op::kScan &&
+        op != Op::kDerivedPlan && op != Op::kVectorSearch &&
+        op != Op::kRecursiveCte && op != Op::kCteProducer &&
+        op != Op::kCteConsumer && op != Op::kScan &&
         !(op == Op::kProjection && !n.expr.target_list.empty()) &&
         !cte_root_passthrough_op;
     const bool local_block =
@@ -5956,10 +5964,11 @@ size_t HoistImplicitCse(std::unique_ptr<normalize::LogicalNode>& root,
     }
     const Op op = n.expr.operation;
     if (op == Op::kSample || op == Op::kApply || op == Op::kRecursiveCte ||
-        op == Op::kDerivedPlan || op == Op::kCteAnchor ||
-        op == Op::kCteProducer || op == Op::kCteConsumer || op == Op::kValues ||
-        op == Op::kDummyScan || op == Op::kEmpty || op == Op::kUnnest ||
-        op == Op::kUnion || op == Op::kUnionAll || op == Op::kIntersect ||
+        op == Op::kDerivedPlan || op == Op::kVectorSearch ||
+        op == Op::kCteAnchor || op == Op::kCteProducer ||
+        op == Op::kCteConsumer || op == Op::kValues || op == Op::kDummyScan ||
+        op == Op::kEmpty || op == Op::kUnnest || op == Op::kUnion ||
+        op == Op::kUnionAll || op == Op::kIntersect ||
         op == Op::kIntersectAll || op == Op::kExcept || op == Op::kExceptAll) {
       return false;
     }
@@ -6492,9 +6501,9 @@ size_t HoistImplicitCse(std::unique_ptr<normalize::LogicalNode>& root,
           const Op aop = anc->expr.operation;
           if (found_boundary) {
             if (aop == Op::kApply || aop == Op::kRecursiveCte ||
-                aop == Op::kDerivedPlan || aop == Op::kSample ||
-                aop == Op::kCteAnchor || aop == Op::kCteProducer ||
-                aop == Op::kCteConsumer) {
+                aop == Op::kDerivedPlan || aop == Op::kVectorSearch ||
+                aop == Op::kSample || aop == Op::kCteAnchor ||
+                aop == Op::kCteProducer || aop == Op::kCteConsumer) {
               // Above a boundary kProjection, only reject if expressions or
               // output_schema still mention the replaced relations.
             }
@@ -6537,12 +6546,12 @@ size_t HoistImplicitCse(std::unique_ptr<normalize::LogicalNode>& root,
             continue;
           }
           if (aop == Op::kApply || aop == Op::kRecursiveCte ||
-              aop == Op::kDerivedPlan || aop == Op::kSample ||
-              aop == Op::kCteAnchor || aop == Op::kCteProducer ||
-              aop == Op::kCteConsumer || aop == Op::kUnion ||
-              aop == Op::kUnionAll || aop == Op::kIntersect ||
-              aop == Op::kIntersectAll || aop == Op::kExcept ||
-              aop == Op::kExceptAll) {
+              aop == Op::kDerivedPlan || aop == Op::kVectorSearch ||
+              aop == Op::kSample || aop == Op::kCteAnchor ||
+              aop == Op::kCteProducer || aop == Op::kCteConsumer ||
+              aop == Op::kUnion || aop == Op::kUnionAll ||
+              aop == Op::kIntersect || aop == Op::kIntersectAll ||
+              aop == Op::kExcept || aop == Op::kExceptAll) {
             ok_occ = false;
             break;
           }

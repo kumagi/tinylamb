@@ -344,9 +344,10 @@ bool SubtreeBlocksScanPush(
   const LO op = node.expr.operation;
   if (rd::OneOf(op, LO::kOuterJoin, LO::kAntiJoin, LO::kWindow,
                 LO::kAggregation, LO::kLimit, LO::kTopN, LO::kSample,
-                LO::kUnion, LO::kUnionAll, LO::kIntersect, LO::kIntersectAll,
-                LO::kExcept, LO::kExceptAll, LO::kRecursiveCte, LO::kApply,
-                LO::kUnnest, LO::kEmpty, LO::kCteAnchor, LO::kCteProducer) ||
+                LO::kVectorSearch, LO::kUnion, LO::kUnionAll, LO::kIntersect,
+                LO::kIntersectAll, LO::kExcept, LO::kExceptAll,
+                LO::kRecursiveCte, LO::kApply, LO::kUnnest, LO::kEmpty,
+                LO::kCteAnchor, LO::kCteProducer) ||
       (op == LO::kCteConsumer && !node.kids.empty()) ||
       (op == LO::kJoin && node.expr.join_type != 0)) {
     return true;
@@ -710,9 +711,9 @@ bool AncestorsAllowDropMarkCol(const std::vector<AntiAncestor>& ancestors,
     const LogicalNode& an = *ancestors[i].node;
     const LE& ae = an.expr;
     const LO op = ae.operation;
-    if (rd::OneOf(op, LO::kDerivedPlan, LO::kApply, LO::kRecursiveCte,
-                  LO::kSample, LO::kCteAnchor, LO::kCteProducer,
-                  LO::kCteConsumer) ||
+    if (rd::OneOf(op, LO::kDerivedPlan, LO::kVectorSearch, LO::kApply,
+                  LO::kRecursiveCte, LO::kSample, LO::kCteAnchor,
+                  LO::kCteProducer, LO::kCteConsumer) ||
         rd::IsSetOp(op)) {
       return false;
     }
@@ -939,7 +940,7 @@ bool NodeMayRefNullRelsOrOpaque(
     const LogicalNode& n,  // NOLINT(misc-no-recursion)
     const StrSet& null_rels) {
   const LE& e = n.expr;
-  if (e.operation == LO::kDerivedPlan ||
+  if (e.operation == LO::kDerivedPlan || e.operation == LO::kVectorSearch ||
       (n.scan_filter && ExprMayRefNullRels(m, n.scan_filter, null_rels)) ||
       (rd::HasPred(e) && ExprMayRefNullRels(m, *e.predicate, null_rels)) ||
       (e.demand_guard && *e.demand_guard &&
@@ -989,9 +990,9 @@ bool SubtreeSafeToDrop(const Memo& m,
   if (op == LO::kEmpty) {
     return true;
   }
-  if (rd::OneOf(op, LO::kDerivedPlan, LO::kSample, LO::kRecursiveCte,
-                LO::kApply, LO::kWindow, LO::kUnnest, LO::kCteAnchor,
-                LO::kCteProducer, LO::kCteConsumer)) {
+  if (rd::OneOf(op, LO::kDerivedPlan, LO::kVectorSearch, LO::kSample,
+                LO::kRecursiveCte, LO::kApply, LO::kWindow, LO::kUnnest,
+                LO::kCteAnchor, LO::kCteProducer, LO::kCteConsumer)) {
     return false;
   }
   if (op == LO::kJoin &&
@@ -1152,9 +1153,9 @@ bool AncestorsDropRelations(const Memo& m,
     const LogicalNode& an = *ancestors[i].node;
     const LE& ae = an.expr;
     const LO op = ae.operation;
-    if (rd::OneOf(op, LO::kDerivedPlan, LO::kSample, LO::kRecursiveCte,
-                  LO::kDistinct, LO::kCteAnchor, LO::kCteProducer,
-                  LO::kCteConsumer) ||
+    if (rd::OneOf(op, LO::kDerivedPlan, LO::kVectorSearch, LO::kSample,
+                  LO::kRecursiveCte, LO::kDistinct, LO::kCteAnchor,
+                  LO::kCteProducer, LO::kCteConsumer) ||
         rd::IsSetOp(op)) {
       return false;
     }
@@ -1429,8 +1430,9 @@ bool ValidateAndRemapSelfJoinAncestors(
     const LE& ae = an.expr;
     const LO op = ae.operation;
     if (found_boundary) {
-      if (rd::OneOf(op, LO::kDerivedPlan, LO::kSample, LO::kRecursiveCte,
-                    LO::kCteAnchor, LO::kCteProducer, LO::kCteConsumer) ||
+      if (rd::OneOf(op, LO::kDerivedPlan, LO::kVectorSearch, LO::kSample,
+                    LO::kRecursiveCte, LO::kCteAnchor, LO::kCteProducer,
+                    LO::kCteConsumer) ||
           rd::IsSetOp(op)) {
         return false;
       }
@@ -1467,9 +1469,10 @@ bool ValidateAndRemapSelfJoinAncestors(
       }
       continue;
     }
-    if (rd::OneOf(op, LO::kApply, LO::kDerivedPlan, LO::kSample,
-                  LO::kRecursiveCte, LO::kCteAnchor, LO::kCteProducer,
-                  LO::kCteConsumer, LO::kUnnest, LO::kValues) ||
+    if (rd::OneOf(op, LO::kApply, LO::kDerivedPlan, LO::kVectorSearch,
+                  LO::kSample, LO::kRecursiveCte, LO::kCteAnchor,
+                  LO::kCteProducer, LO::kCteConsumer, LO::kUnnest,
+                  LO::kValues) ||
         rd::IsSetOp(op)) {
       return false;
     }
@@ -8933,8 +8936,8 @@ bool CollectCteReferencedColumns(  // NOLINT(misc-no-recursion)
     }
     return true;
   }
-  if (rd::OneOf(op, LO::kDerivedPlan, LO::kApply, LO::kSample,
-                LO::kRecursiveCte)) {
+  if (rd::OneOf(op, LO::kDerivedPlan, LO::kVectorSearch, LO::kApply,
+                LO::kSample, LO::kRecursiveCte)) {
     return false;
   }
   const bool exposes_all_cols =
@@ -9339,9 +9342,9 @@ size_t OptimizeCteAnchorNode(const Memo& m,
       if (depth > 64 || n.sample_barrier) {
         return false;
       }
-      if (rd::OneOf(n.expr.operation, LO::kDerivedPlan, LO::kCteAnchor,
-                    LO::kCteProducer, LO::kCteConsumer, LO::kRecursiveCte,
-                    LO::kSample, LO::kApply)) {
+      if (rd::OneOf(n.expr.operation, LO::kDerivedPlan, LO::kVectorSearch,
+                    LO::kCteAnchor, LO::kCteProducer, LO::kCteConsumer,
+                    LO::kRecursiveCte, LO::kSample, LO::kApply)) {
         return false;
       }
       return rg::all_of(n.kids, [&](const NodePtr& k) {

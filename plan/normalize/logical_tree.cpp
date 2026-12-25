@@ -26,7 +26,7 @@ bool IsJoinOp(LO op) {
 
 bool IsLeafOp(LO op) {
   return rd::OneOf(op, LO::kScan, LO::kValues, LO::kDummyScan,
-                   LO::kRecursiveCte, LO::kDerivedPlan);
+                   LO::kRecursiveCte, LO::kDerivedPlan, LO::kVectorSearch);
 }
 
 bool IsSharedCteDerivedPlan(const LE& e) {
@@ -187,8 +187,8 @@ const LE* PickCanonicalExpr(const cascades::Group& grp) {
   const LE* lifted = nullptr;
   const LE* schema_scan = nullptr;
   for (const LE& e : grp.expressions) {
-    if (rd::OneOf(e.operation, LO::kValues, LO::kRecursiveCte,
-                  LO::kDerivedPlan)) {
+    if (rd::OneOf(e.operation, LO::kValues, LO::kRecursiveCte, LO::kDerivedPlan,
+                  LO::kVectorSearch)) {
       lifted = &e;
       break;
     }
@@ -362,8 +362,8 @@ StatusOr<GId> ImportNode(
           RETURN_IF_FAIL(add_missing_scan());
           return finish(bg, true);
         }
-      } else if (rd::OneOf(op, LO::kValues, LO::kRecursiveCte,
-                           LO::kDerivedPlan)) {
+      } else if (rd::OneOf(op, LO::kValues, LO::kRecursiveCte, LO::kDerivedPlan,
+                           LO::kVectorSearch)) {
         if (SameFilter(node.scan_filter, bgrp.filter)) {
           if (rg::any_of(bgrp.expressions, [&](const LE& ex) {
                 return ex.operation == op && ex.StructurallyEquals(le);

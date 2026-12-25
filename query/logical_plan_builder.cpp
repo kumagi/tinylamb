@@ -36,6 +36,7 @@
 #include "plan/window_plan.hpp"
 #include "query/sql_normalizer.hpp"
 #include "table/table.hpp"
+#include "type/vector.hpp"
 
 namespace tinylamb {
 namespace {
@@ -94,6 +95,23 @@ LogicalNodePtr LogicalPlanBuilder::Scan(std::string alias,
   return normalize::MakeLogicalNode(
       LE{.operation = LO::kScan, .table = std::move(table)}, {},
       {std::move(alias)});
+}
+
+LogicalNodePtr LogicalPlanBuilder::VectorSearch(
+    std::string alias, std::string physical,
+    std::shared_ptr<const cascades::VectorSearchLogicalSpec> spec,
+    Schema output_schema) {
+  query_.base_tables.emplace_back(alias, std::move(physical));
+  if (output_schema.ColumnCount() > 0) {
+    query_.aux_relations.insert_or_assign(alias, output_schema);
+  }
+  std::string table = alias;
+  return normalize::MakeLogicalNode(
+      LE{.operation = LO::kVectorSearch,
+         .table = std::move(table),
+         .vector_search = std::move(spec),
+         .output_schema = std::move(output_schema)},
+      {}, {std::move(alias)});
 }
 
 LogicalNodePtr LogicalPlanBuilder::Derived(std::string alias, Plan plan,
@@ -781,8 +799,16 @@ bool ExprContainsAggregate(  // NOLINT(misc-no-recursion)
 bool IsSupportedGwSource(const SelectSource& src, bool allow_derived) {
   if (src.unnest || src.is_lateral || src.from_nested_join ||
       !src.nested_sources.empty() || src.sample.has_value() ||
-      !src.using_columns.empty() || src.vector_search.has_value()) {
+      !src.using_columns.empty()) {
     return false;
+  }
+  if (src.vector_search.has_value()) {
+    return src.join_type == JoinType::kInner ||
+           src.join_type == JoinType::kCross ||
+           ((src.join_type == JoinType::kLeft ||
+             src.join_type == JoinType::kRight ||
+             src.join_type == JoinType::kFull) &&
+            src.join_condition != nullptr);
   }
   if (src.query != nullptr && !allow_derived) {
     return false;
@@ -1659,6 +1685,8 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
     Expression qualified_on;
     LogicalNodePtr leaf;
     bool lateral{false};
+    std::shared_ptr<cascades::VectorSearchLogicalSpec> vector_search_spec;
+    std::string vector_search_phys_table;
   };
   std::vector<GwSourceSchema> sources;
   std::vector<PreparedGwSource> prepared;
@@ -1715,6 +1743,8 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
     LogicalNodePtr leaf;
     Schema leaf_schema;
     std::vector<std::string> bare_names;
+    std::shared_ptr<cascades::VectorSearchLogicalSpec> prepared_vs_spec;
+    std::string prepared_vs_phys;
     if (lateral) {
       OuterScopeFrames lateral_frames;
       if (lopts.outer_frames != nullptr) {
@@ -1814,6 +1844,119 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
       } else {
         return Status::kNotImplemented;
       }
+    } else if (src.vector_search.has_value()) {
+      const VectorSearchSpec& spec = *src.vector_search;
+      ASSIGN_OR_RETURN(std::shared_ptr<Table>, tbl_ptr,
+                       ctx.GetTable(spec.table));
+      const Table& tbl = *tbl_ptr;
+      const Schema& base_sc = tbl.GetSchema();
+      std::optional<size_t> col_idx;
+      for (size_t ci = 0; ci < base_sc.ColumnCount(); ++ci) {
+        if (IdentifierEquals(base_sc.GetColumn(ci).Name().name, spec.column)) {
+          col_idx = ci;
+          break;
+        }
+      }
+      if (!col_idx.has_value()) {
+        return StatusError(StatusCode::kNotExists,
+                           "VECTOR_SEARCH: column not found: " + spec.column);
+      }
+      const Column& vec_col = base_sc.GetColumn(*col_idx);
+      if (!vec_col.IsVector()) {
+        return StatusError(
+            StatusCode::kInvalidArgument,
+            "VECTOR_SEARCH: column is not VECTOR: " + spec.column);
+      }
+      std::string index_name = spec.index_name;
+      if (index_name.empty()) {
+        const auto* found = tbl.FindVectorIndexForColumn(*col_idx);
+        if (found == nullptr) {
+          return StatusError(StatusCode::kNotExists,
+                             "VECTOR_SEARCH: no vector index found on " +
+                                 spec.table + "(" + spec.column + ")");
+        }
+        index_name = found->sc.name_;
+      } else {
+        const auto* found = tbl.FindVectorIndex(index_name);
+        if (found == nullptr) {
+          return StatusError(
+              StatusCode::kNotExists,
+              "VECTOR_SEARCH: vector index not found: " + index_name);
+        }
+        if (found->sc.key_.size() != 1 ||
+            found->sc.key_[0] != static_cast<slot_t>(*col_idx)) {
+          return StatusError(StatusCode::kInvalidArgument,
+                             "VECTOR_SEARCH: vector index " + index_name +
+                                 " does not index column " + spec.column);
+        }
+      }
+      auto eval_vs_const = [&](const Expression& e,
+                               const char* label) -> StatusOr<Value> {
+        try {
+          return e->Evaluate(Row{}, Schema("", {}));
+        } catch (const std::exception& ex) {
+          return StatusError(
+              StatusCode::kInvalidArgument,
+              std::string("VECTOR_SEARCH ") + label + " error: " + ex.what());
+        }
+      };
+      ASSIGN_OR_RETURN(Value, q_val, eval_vs_const(spec.query, "query"));
+      if (q_val.IsNull() || !q_val.IsVector()) {
+        return StatusError(
+            StatusCode::kInvalidArgument,
+            "VECTOR_SEARCH query must evaluate to a non-NULL VECTOR");
+      }
+      uint16_t q_dim = 0;
+      RETURN_IF_FAIL(PeekVectorDimension(q_val.value.varchar_value, &q_dim));
+      if (q_dim != vec_col.VectorDimension()) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "VECTOR_SEARCH query dimension mismatch");
+      }
+      auto eval_vs_int = [&](const Expression& e, const char* label,
+                             int64_t min_val,
+                             const char* msg) -> StatusOr<size_t> {
+        ASSIGN_OR_RETURN(Value, v, eval_vs_const(e, label));
+        if (v.IsNull() || v.type != ValueType::kInt64 ||
+            v.value.int_value < min_val) {
+          return StatusError(StatusCode::kInvalidArgument, msg);
+        }
+        return static_cast<size_t>(v.value.int_value);
+      };
+      ASSIGN_OR_RETURN(
+          size_t, top_k,
+          eval_vs_int(spec.top_k, "top_k", 1,
+                      "VECTOR_SEARCH top_k must be a positive integer"));
+      ASSIGN_OR_RETURN(
+          size_t, ef_search,
+          eval_vs_int(
+              spec.ef_search, "ef_search", 0,
+              "VECTOR_SEARCH ef_search must be a non-negative integer"));
+      std::vector<Column> vs_cols;
+      vs_cols.reserve(base_sc.ColumnCount() + 1);
+      for (size_t ci = 0; ci < base_sc.ColumnCount(); ++ci) {
+        Column col = base_sc.GetColumn(ci);
+        col.Name() = ColumnName(internal_alias, col.Name().name);
+        vs_cols.push_back(std::move(col));
+      }
+      vs_cols.emplace_back(ColumnName(internal_alias, "distance"),
+                           ValueType::kDouble,
+                           Constraint(Constraint::kNotNull));
+      leaf_schema = Schema(internal_alias, std::move(vs_cols));
+      auto vs_spec = std::make_shared<cascades::VectorSearchLogicalSpec>(
+          cascades::VectorSearchLogicalSpec{
+              .table = std::string(base_sc.Name()),
+              .index_name = std::move(index_name),
+              .vector_column = vec_col.Name().name,
+              .vector_col_idx = *col_idx,
+              .query_vector = std::move(q_val),
+              .top_k = top_k,
+              .ef_search = ef_search,
+              .pushed_where = nullptr,
+          });
+      leaf = builder.VectorSearch(internal_alias, spec.table, vs_spec,
+                                  leaf_schema);
+      prepared_vs_spec = std::move(vs_spec);
+      prepared_vs_phys = std::string(base_sc.Name());
     } else if (const auto cit = inner_ctes.find(AsciiToLower(src.table));
                cit != inner_ctes.end()) {
       leaf_schema = cit->second.schema;
@@ -1896,13 +2039,15 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
         return Status::kNotImplemented;
       }
     }
-    prepared.push_back(
-        PreparedGwSource{.alias = internal_alias,
-                         .lower_alias = AsciiToLower(internal_alias),
-                         .join_type = src.join_type,
-                         .qualified_on = std::move(qualified_on),
-                         .leaf = std::move(leaf),
-                         .lateral = lateral && si > 0});
+    prepared.push_back(PreparedGwSource{
+        .alias = internal_alias,
+        .lower_alias = AsciiToLower(internal_alias),
+        .join_type = src.join_type,
+        .qualified_on = std::move(qualified_on),
+        .leaf = std::move(leaf),
+        .lateral = lateral && si > 0,
+        .vector_search_spec = std::move(prepared_vs_spec),
+        .vector_search_phys_table = std::move(prepared_vs_phys)});
   }
 
   Schema combined_schema;
@@ -2158,6 +2303,73 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
     if (prepared[si].join_type == JoinType::kRight ||
         prepared[si].join_type == JoinType::kFull) {
       last_right_or_full = si;
+    }
+  }
+  // Push eligible single-relation, non-`distance` base-table WHERE conjuncts
+  // directly into VECTOR_SEARCH sources so Cascades competes HNSW post-filter
+  // against exact pre-filter (with secondary indexes / TLCS ZoneMaps) in the
+  // main Memo, while preserving error-suppression and outer-join null safety.
+  if (!where_conjs.empty()) {
+    auto expr_refs_distance = [](const Expression& e) -> bool {
+      if (!e) {
+        return false;
+      }
+      for (const ColumnName& cn : e->TouchedColumns()) {
+        if (IdentifierEquals(cn.name, "distance")) {
+          return true;
+        }
+      }
+      return false;
+    };
+    for (size_t si = 0; si < prepared.size(); ++si) {
+      PreparedGwSource& ps = prepared[si];
+      if (!ps.vector_search_spec) {
+        continue;
+      }
+      if (sources[si].nullable_side ||
+          (last_right_or_full.has_value() && si < *last_right_or_full)) {
+        continue;
+      }
+      std::vector<Expression> pushed;
+      bool saw_unpushed_prior = !subq_where_conjs.empty();
+      for (ScopedConjunct& sc : where_conjs) {
+        if (sc.placed) {
+          continue;
+        }
+        const bool single_rel =
+            sc.rels.size() == 1 && sc.rels.contains(ps.lower_alias);
+        const bool can_push =
+            single_rel && !expr_refs_distance(sc.expr) &&
+            !ContainsVolatileCall(sc.expr) &&
+            (!saw_unpushed_prior ||
+             SafeToReduceEvaluationCountWithSchema(sc.expr, scope_schema));
+        if (can_push) {
+          Expression rebased = select_rewrite_detail::MapExpression(
+              sc.expr,
+              [](const Expression& n) {
+                return n->Type() == TypeTag::kQueryExp;
+              },
+              [&](const Expression& n) -> Expression {
+                if (n->Type() != TypeTag::kColumnValue) {
+                  return n;
+                }
+                const ColumnName& cn = n->AsColumnValue().GetColumnName();
+                if (!cn.schema.empty() &&
+                    IdentifierEquals(cn.schema, ps.alias)) {
+                  return ColumnValueExp(
+                      ColumnName(ps.vector_search_phys_table, cn.name));
+                }
+                return n;
+              });
+          pushed.push_back(std::move(rebased));
+          sc.placed = true;
+        } else {
+          saw_unpushed_prior = true;
+        }
+      }
+      if (!pushed.empty()) {
+        ps.vector_search_spec->pushed_where = combine_and(pushed);
+      }
     }
   }
   for (size_t i = 0; i < prepared.size();) {

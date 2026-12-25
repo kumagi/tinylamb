@@ -88,10 +88,22 @@ enum class LogicalOperator : uint8_t {
   kCteAnchor,
   kCteProducer,
   kCteConsumer,
+  kVectorSearch,
 };
 
 inline constexpr size_t kLogicalOperatorCount =
-    static_cast<size_t>(LogicalOperator::kCteConsumer) + 1U;
+    static_cast<size_t>(LogicalOperator::kVectorSearch) + 1U;
+
+struct VectorSearchLogicalSpec {
+  std::string table{};
+  std::string index_name{};
+  std::string vector_column{};
+  size_t vector_col_idx{0};
+  Value query_vector{};
+  size_t top_k{0};
+  size_t ef_search{0};
+  Expression pushed_where{};
+};
 
 struct LogicalExpression {
   LogicalOperator operation{LogicalOperator::kScan};
@@ -111,6 +123,7 @@ struct LogicalExpression {
   uint8_t join_type{0};
   std::shared_ptr<const SelectStatement> relational_statement{};
   Plan derived_plan{};
+  std::shared_ptr<const VectorSearchLogicalSpec> vector_search{};
   Schema output_schema{};
   std::vector<Expression> partition_by{};
   std::vector<Expression> grouping_sets{};
@@ -824,6 +837,9 @@ inline Pattern Values(std::string c = {}) {
 }
 inline Pattern DummyScan(std::string c = {}) {
   return detail::Op0(detail::LO::kDummyScan, std::move(c));
+}
+inline Pattern VectorSearch(std::string c = {}) {
+  return detail::Op0(detail::LO::kVectorSearch, std::move(c));
 }
 inline Pattern Union(std::string c = {}) {
   return detail::Op0(detail::LO::kUnion, std::move(c));

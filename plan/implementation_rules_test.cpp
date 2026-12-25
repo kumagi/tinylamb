@@ -75,6 +75,7 @@
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
+#include "type/vector.hpp"
 
 namespace tinylamb {
 namespace {
@@ -3508,6 +3509,20 @@ TEST_F(ImplementationRulesTest,
                        {bp})
                        ->rows,
                    5.0);
+  auto vs_spec = std::make_shared<cascades::VectorSearchLogicalSpec>(
+      cascades::VectorSearchLogicalSpec{
+          .table = "t",
+          .index_name = "v_idx",
+          .vector_column = "v",
+          .vector_col_idx = 0,
+          .top_k = 7,
+          .ef_search = 16,
+      });
+  EXPECT_DOUBLE_EQ(est({.operation = LogicalOperator::kVectorSearch,
+                        .vector_search = std::move(vs_spec)},
+                       {})
+                       ->rows,
+                   7.0);
 }
 
 TEST_F(ImplementationRulesTest,
@@ -9202,6 +9217,132 @@ TEST_F(ImplementationRulesTest,
   ASSERT_TRUE(hi_built.has_value());
   ASSERT_TRUE(lo_built.has_value());
   EXPECT_LT(hi_built->free_join_cost, lo_built->free_join_cost);
+}
+
+TEST_F(ImplementationRulesTest,
+       VectorSearchCboCompetesSecondaryIndexPreFilterVsHnswPostFilter) {
+  const std::string path = "vs_cbo_idx_" + RandomString(12);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(path));
+  {
+    TransactionContext ctx = db->BeginContext();
+    Column vec_col("v", ValueType::kBytes, Constraint(Constraint::kNotNull));
+    vec_col.SetVectorDimension(4);
+    Schema sc(
+        "vs_idx_t",
+        {Column("id", ValueType::kInt64, Constraint(Constraint::kNotNull)),
+         Column("cat", ValueType::kInt64, Constraint(Constraint::kNotNull)),
+         std::move(vec_col)});
+    ASSERT_SUCCESS(db->CreateTable(ctx, sc).GetStatus());
+    ASSERT_SUCCESS(db->CreateIndex(
+        ctx, "vs_idx_t", IndexSchema("idx_id", {0}, {}, IndexMode::kUnique)));
+    ASSERT_SUCCESS(db->CreateIndex(
+        ctx, "vs_idx_t",
+        IndexSchema("idx_cat", {1}, {}, IndexMode::kNonUnique)));
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ctx, "vs_idx_t"));
+    for (int64_t i = 0; i < 400; ++i) {
+      const float x = (i % 100 == 0) ? 1.0F : 0.1F;
+      const float y = (i % 100 == 0) ? static_cast<float>(i) * 0.001F : 1.0F;
+      const std::array<float, 4> vec{x, y, 0.0F, 0.0F};
+      std::string payload;
+      ASSERT_SUCCESS(EncodeVectorPayload(vec, &payload));
+      ASSERT_SUCCESS(
+          tbl.Insert(ctx.txn_, Row({Value(i), Value(i % 100),
+                                    Value::VectorFromPayload(payload)}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(db->CreateVectorIndex(
+        ctx, "vs_idx_t", IndexSchema("idx_v", {2}, {}, IndexMode::kNonUnique)));
+    ASSERT_SUCCESS(db->RefreshStatistics(ctx, "vs_idx_t"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  TransactionContext ctx = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, ctx.GetTable("vs_idx_t"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, st,
+                        ctx.GetStats("vs_idx_t"));
+  const std::array<float, 4> qv{1.0F, 0.0F, 0.0F, 0.0F};
+  std::string q_payload;
+  ASSERT_SUCCESS(EncodeVectorPayload(qv, &q_payload));
+  const Value query_val = Value::VectorFromPayload(q_payload);
+  RuleContext rctx;
+  rctx.transaction = &ctx;
+  rctx.tables = {{"vs_idx_t", tbl}};
+  rctx.statistics = {{"vs_idx_t", st}};
+
+  auto has_node_kind = [](const PlanBase* root, PlanKind target) {
+    bool found = false;
+    auto walk = [&](auto&& self, const PlanBase* p) -> void {
+      if (!p || found) {
+        return;
+      }
+      if (p->NodeKind() == target) {
+        found = true;
+        return;
+      }
+      for (const PlanBase* c : p->PlanChildren()) {
+        self(self, c);
+      }
+    };
+    walk(walk, root);
+    return found;
+  };
+
+  {
+    auto spec = std::make_shared<cascades::VectorSearchLogicalSpec>(
+        cascades::VectorSearchLogicalSpec{
+            .table = "vs_idx_t",
+            .index_name = "idx_v",
+            .vector_column = "v",
+            .vector_col_idx = 2,
+            .query_vector = query_val,
+            .top_k = 2,
+            .ef_search = 32,
+            .pushed_where = BinaryExpressionExp(
+                ColumnValueExp(ColumnName("vs_idx_t", "cat")),
+                BinaryOperation::kEquals, ConstantValueExp(Value(int64_t{0}))),
+        });
+    cascades::Memo memo;
+    const cascades::GroupId g = memo.Build({"vs_idx_t"});
+    LogicalExpression le{.operation = LogicalOperator::kVectorSearch,
+                         .table = "vs_idx_t",
+                         .vector_search = spec};
+    const auto alts = FindRule("vector_search")
+                          .Apply(memo, g, le, {}, PhysicalProperties{}, rctx);
+    ASSERT_FALSE(alts.empty());
+    const auto best =
+        std::ranges::min_element(alts, [](const auto& a, const auto& b) {
+          return a.local_cost < b.local_cost;
+        });
+    EXPECT_FALSE(has_node_kind(best->plan.get(), PlanKind::kVectorSearch));
+    EXPECT_TRUE(has_node_kind(best->plan.get(), PlanKind::kTopN));
+    EXPECT_TRUE(has_node_kind(best->plan.get(), PlanKind::kIndexScan));
+  }
+
+  {
+    auto spec = std::make_shared<cascades::VectorSearchLogicalSpec>(
+        cascades::VectorSearchLogicalSpec{
+            .table = "vs_idx_t",
+            .index_name = "idx_v",
+            .vector_column = "v",
+            .vector_col_idx = 2,
+            .query_vector = query_val,
+            .top_k = 5,
+            .ef_search = 32,
+            .pushed_where = nullptr,
+        });
+    cascades::Memo memo;
+    const cascades::GroupId g = memo.Build({"vs_idx_t"});
+    LogicalExpression le{.operation = LogicalOperator::kVectorSearch,
+                         .table = "vs_idx_t",
+                         .vector_search = spec};
+    const auto alts = FindRule("vector_search")
+                          .Apply(memo, g, le, {}, PhysicalProperties{}, rctx);
+    ASSERT_EQ(alts.size(), 1U);
+    EXPECT_TRUE(has_node_kind(alts[0].plan.get(), PlanKind::kVectorSearch));
+  }
+
+  ASSERT_SUCCESS(ctx.Abort());
+  db->DeleteAll();
 }
 
 }  // namespace

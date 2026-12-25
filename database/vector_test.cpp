@@ -2428,5 +2428,91 @@ TEST_F(VectorSqlTest,
   db_->DeleteAll();
 }
 
+TEST_F(VectorSqlTest,
+       VectorSearchCboUsesSecondaryIndexPreFilterAndJoinsInMainMemo) {
+  ASSERT_TRUE(
+      Exec("CREATE TABLE vs_sec (id INT64 PRIMARY KEY, cat INT64 NOT NULL, "
+           "v VECTOR(4) NOT NULL)")
+          .HasValue());
+  ASSERT_TRUE(Exec("CREATE TABLE vs_dim (id INT64 PRIMARY KEY, label STRING)")
+                  .HasValue());
+  for (int start = 0; start < 400; start += 100) {
+    std::string sql = "INSERT INTO vs_sec VALUES ";
+    for (int i = start; i < start + 100; ++i) {
+      if (i > start) {
+        sql += ", ";
+      }
+      const int cat = i % 100;
+      const float x = (cat == 0) ? 1.0F : 0.1F;
+      const float y = (cat == 0) ? (static_cast<float>(i) * 0.001F) : 1.0F;
+      sql += "(" + std::to_string(i) + ", " + std::to_string(cat) + ", CAST([" +
+             std::to_string(x) + ", " + std::to_string(y) +
+             ", 0.0, 0.0] AS VECTOR(4)))";
+    }
+    ASSERT_TRUE(Exec(sql).HasValue());
+  }
+  ASSERT_TRUE(Exec("INSERT INTO vs_dim VALUES (0, 'zero'), (100, 'hundred'), "
+                   "(200, 'two_hundred'), (300, 'three_hundred')")
+                  .HasValue());
+  ASSERT_TRUE(Exec("CREATE INDEX idx_vs_sec_cat ON vs_sec (cat)").HasValue());
+  ASSERT_TRUE(
+      Exec("CREATE VECTOR INDEX idx_vs_sec_v ON vs_sec (v)").HasValue());
+  ASSERT_TRUE(Exec("ANALYZE TABLE vs_sec").HasValue());
+  ASSERT_TRUE(Exec("ANALYZE TABLE vs_dim").HasValue());
+
+  auto explain_of = [&](const std::string& sql) {
+    auto res = Exec("EXPLAIN " + sql);
+    EXPECT_TRUE(res.HasValue()) << res.GetStatus();
+    std::string out;
+    if (res.HasValue()) {
+      for (const auto& r : res.Value()) {
+        out += r[0].value.varchar_value;
+        out += "\n";
+      }
+    }
+    return out;
+  };
+
+  const std::string pre_idx_sql =
+      "SELECT id FROM VECTOR_SEARCH(TABLE vs_sec, 'v', "
+      "CAST([1.0, 0.0, 0.0, 0.0] AS VECTOR(4)), top_k => 2) "
+      "WHERE cat = 0 ORDER BY distance ASC, id ASC";
+  const std::string pre_idx_plan = explain_of(pre_idx_sql);
+  EXPECT_NE(pre_idx_plan.find("strategy=pre"), std::string::npos)
+      << pre_idx_plan;
+  EXPECT_NE(pre_idx_plan.find("approx=false"), std::string::npos)
+      << pre_idx_plan;
+  EXPECT_NE(pre_idx_plan.find("IndexScan"), std::string::npos) << pre_idx_plan;
+  EXPECT_EQ(pre_idx_plan.find("VectorIndexScan"), std::string::npos)
+      << pre_idx_plan;
+  EXPECT_EQ(pre_idx_plan.find("DerivedInput"), std::string::npos)
+      << pre_idx_plan;
+
+  auto pre_idx_rows = Exec(pre_idx_sql);
+  ASSERT_TRUE(pre_idx_rows.HasValue()) << pre_idx_rows.GetStatus();
+  ASSERT_EQ(pre_idx_rows.Value().size(), 2U);
+  EXPECT_EQ(pre_idx_rows.Value()[0][0].value.int_value, 0);
+  EXPECT_EQ(pre_idx_rows.Value()[1][0].value.int_value, 100);
+
+  const std::string join_sql =
+      "SELECT v.id, d.label FROM VECTOR_SEARCH(TABLE vs_sec, 'v', "
+      "CAST([1.0, 0.0, 0.0, 0.0] AS VECTOR(4)), top_k => 3) AS v "
+      "INNER JOIN vs_dim AS d ON v.id = d.id "
+      "WHERE v.cat = 0 ORDER BY v.id ASC";
+  const std::string join_plan = explain_of(join_sql);
+  EXPECT_EQ(join_plan.find("DerivedInput"), std::string::npos) << join_plan;
+  EXPECT_NE(join_plan.find("IndexScan"), std::string::npos) << join_plan;
+
+  auto join_rows = Exec(join_sql);
+  ASSERT_TRUE(join_rows.HasValue()) << join_rows.GetStatus();
+  ASSERT_EQ(join_rows.Value().size(), 3U);
+  EXPECT_EQ(join_rows.Value()[0][0].value.int_value, 0);
+  EXPECT_EQ(join_rows.Value()[0][1].value.varchar_value, "zero");
+  EXPECT_EQ(join_rows.Value()[1][0].value.int_value, 100);
+  EXPECT_EQ(join_rows.Value()[1][1].value.varchar_value, "hundred");
+  EXPECT_EQ(join_rows.Value()[2][0].value.int_value, 200);
+  EXPECT_EQ(join_rows.Value()[2][1].value.varchar_value, "two_hundred");
+}
+
 }  // namespace
 }  // namespace tinylamb

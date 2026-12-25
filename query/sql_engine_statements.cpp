@@ -726,6 +726,8 @@ SV PlanNodeExplainLabel(const PlanBase& p) {
       return "MultiIndexCoveringScan";
     case PlanKind::kMinMaxIndex:
       return "MinMaxIndex";
+    case PlanKind::kVectorSearch:
+      return "VectorIndexScan";
     case PlanKind::kValues:
       return "Values";
     case PlanKind::kDummyScan:
@@ -899,6 +901,14 @@ vector<PlanNodeExplain> SnapshotPlanNodes(const PlanBase* root,
     entry.depth = f.depth;
     entry.resource_id = p.ResourceId();
     entry.label = Str(PlanNodeExplainLabel(p));
+    if (kind == PlanKind::kVectorSearch) {
+      entry.label = p.ToString();
+    } else if (kind == PlanKind::kTopN) {
+      const auto& topn = static_cast<const TopNPlan&>(p);
+      if (!topn.ExplainLabel().empty()) {
+        entry.label += " " + topn.ExplainLabel();
+      }
+    }
     entry.est_rows = ExplainEstimatedRows(p);
     entry.local_cost = pi.local_cost;
     entry.cumulative_cost = pi.cumulative_cost;

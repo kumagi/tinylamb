@@ -79,6 +79,7 @@
 #include "type/numeric.hpp"
 #include "unnest_plan.hpp"
 #include "values_plan.hpp"
+#include "vector_search_plan.hpp"
 #include "window_plan.hpp"
 
 namespace tinylamb {
@@ -11768,6 +11769,220 @@ Alts ImplCteAnchor(const RuleArgs& a) {
   return {std::move(alt)};
 }
 
+Alts ImplVectorSearch(const RuleArgs& a) {
+  const LE& le = a.le;
+  if (le.vector_search == nullptr) {
+    return {};
+  }
+  const c::VectorSearchLogicalSpec& spec = *le.vector_search;
+  const auto& grp = a.m.Get(a.g);
+  const std::string rel = ResolveScanRelation(grp, le.table, a.ctx);
+  if (rel.empty()) {
+    return {};
+  }
+  const Table& tbl = *a.ctx.tables.at(rel);
+  const TS& st = *a.ctx.statistics.at(rel);
+  const Schema& sc = tbl.GetSchema();
+  const std::string& out_rel =
+      (grp.relations.size() == 1 && !grp.relations[0].empty())
+          ? grp.relations[0]
+          : rel;
+  if (spec.vector_col_idx >= sc.ColumnCount() || spec.top_k == 0) {
+    return {};
+  }
+  const Column& vec_col = sc.GetColumn(spec.vector_col_idx);
+  const Expr pushed_where = spec.pushed_where && !IsConstTrue(spec.pushed_where)
+                                ? spec.pushed_where
+                                : Expr{};
+  Expr post_filter = RewriteQualifiers(grp.filter, out_rel, out_rel);
+  if (IsConstTrue(post_filter)) {
+    post_filter.reset();
+  }
+  const VectorIndexEntry* entry = tbl.FindVectorIndex(spec.index_name);
+  const size_t base_ef =
+      entry != nullptr ? static_cast<size_t>(entry->params.ef_search) : 32U;
+  const size_t eff_ef = std::max({spec.top_k, spec.ef_search, base_ef});
+  const double base_rows =
+      st.IsMeasured()
+          ? ToD(st.Rows())
+          : (st.Rows() > 0
+                 ? ToD(st.Rows())
+                 : ToD(plan_detail::EstimateUnmeasuredTableRows(tbl)));
+  const double sel =
+      pushed_where
+          ? std::clamp(Selectivity(st, sc, pushed_where, &a.ctx), 0.0, 1.0)
+          : 1.0;
+  const double est_matches = base_rows * sel;
+  const double pre_post_filter_rows =
+      std::min(ToD(spec.top_k), std::max(0.0, est_matches));
+  double out_rows = a.ctx.cardinality_override.value_or(
+      a.ctx.group_rows.value_or(pre_post_filter_rows));
+  if (post_filter && !a.ctx.cardinality_override.has_value() &&
+      !a.ctx.group_rows.has_value()) {
+    out_rows = pre_post_filter_rows * 0.25;
+  }
+
+  const size_t dim = (entry != nullptr && entry->dim > 0)
+                         ? static_cast<size_t>(entry->dim)
+                         : (vec_col.VectorDimension() > 0
+                                ? static_cast<size_t>(vec_col.VectorDimension())
+                                : 128U);
+  const double dim_units = std::max(2.0, ToD(dim) / 16.0);
+  const double d_cost =
+      1.0 + (cost_model::kDefaultWeights.expr_eval_unit * dim_units);
+  const bool recall_collapse = pushed_where != nullptr && st.IsMeasured() &&
+                               st.Rows() > 0 &&
+                               (ToD(eff_ef) * sel < ToD(spec.top_k) * 2.0);
+
+  auto wrap_post_filter = [&](Plan p, double* cost_io) -> Plan {
+    if (post_filter) {
+      p = make_shared<SelectionPlan>(std::move(p), post_filter, p->GetStats());
+      *cost_io +=
+          pre_post_filter_rows * cost_model::kDefaultWeights.expr_eval_unit;
+    }
+    return p;
+  };
+
+  Alts out;
+
+  // Alternative 1: Post-filter HNSW index scan (`VectorSearchPlan`).
+  // Always available when unfiltered; suppressed on severe recall collapse so
+  // selective filtered queries cannot lose recall below `top_k`.
+  if (!recall_collapse) {
+    Plan vs_plan = make_shared<VectorSearchPlan>(
+        tbl, st, out_rel, spec.index_name, spec.vector_column,
+        spec.vector_col_idx, spec.query_vector, spec.top_k, spec.ef_search,
+        pushed_where);
+    double post_cost =
+        std::max(1.0, std::log2(std::max(2.0, base_rows))) * ToD(eff_ef) *
+        (d_cost + (cost_model::kDefaultWeights.random_heap_fetch * 0.25));
+    vs_plan = wrap_post_filter(std::move(vs_plan), &post_cost);
+    Alt alt = MkAlt(std::move(vs_plan), post_cost, out_rows);
+    alt.startup_cost = post_cost;
+    alt.has_startup_cost = true;
+    alt.cost_breakdown = {.startup = post_cost,
+                          .total = post_cost,
+                          .cpu = post_cost * 0.5,
+                          .rand_io = post_cost * 0.5};
+    out.push_back(std::move(alt));
+  }
+
+  // Alternative 2: Pre-filter exact pipeline via Cascades `ScanAlternatives`
+  // (competing secondary IndexScan / IndexOnlyScan / BitmapScan / TLCS ZoneMap
+  // FullScan + parallel DOP -> NULL-vector filter -> cosine_distance -> NaN
+  // filter -> TopN(distance ASC[, pk ASC], top_k)).
+  if (pushed_where != nullptr) {
+    const bool filter_safe_before_vec_nn =
+        vec_col.IsNotNull() || !SummarizeEffects(pushed_where, &sc).may_throw;
+    c::Memo scan_memo;
+    const GroupId sg = scan_memo.Build({rel});
+    if (filter_safe_before_vec_nn) {
+      scan_memo.MergeScanFilter(sg, pushed_where);
+    }
+    LE scan_le{.operation = LO::kScan, .table = rel};
+    RC scan_ctx = a.ctx;
+    scan_ctx.scan_projections.clear();
+    scan_ctx.cardinality_override = std::nullopt;
+    scan_ctx.group_rows = filter_safe_before_vec_nn
+                              ? std::optional<double>(est_matches)
+                              : std::optional<double>(base_rows);
+    Alts base_scans = ScanAlternatives(scan_memo, sg, scan_le, PP{}, scan_ctx,
+                                       /*inc_idx=*/filter_safe_before_vec_nn,
+                                       /*inc_fs=*/true);
+    if (!base_scans.empty()) {
+      const auto best_it =
+          rg::min_element(base_scans, [](const Alt& x, const Alt& y) {
+            return x.local_cost < y.local_cost;
+          });
+      Plan scan = best_it->plan;
+      const double base_scan_cost = best_it->local_cost;
+      const std::string scan_rel = std::string(scan->GetSchema().Name());
+      const Expr vec_col_exp =
+          ColumnValueExp(ColumnName(scan_rel, vec_col.Name().name));
+      // Match Table::VectorSearch: exclude NULL vectors before computing
+      // cosine_distance (and before pushed_where when it may throw).
+      if (!vec_col.IsNotNull()) {
+        scan = make_shared<SelectionPlan>(
+            std::move(scan),
+            UnaryExpressionExp(vec_col_exp, UnaryOperation::kIsNotNull),
+            scan->GetStats());
+      }
+      if (!filter_safe_before_vec_nn) {
+        const Expr rw_pushed =
+            RewriteQualifiers(pushed_where, sc.Name(), scan_rel);
+        scan = make_shared<SelectionPlan>(std::move(scan), rw_pushed,
+                                          scan->GetStats());
+      }
+      NEs with_dist;
+      with_dist.reserve(sc.ColumnCount() + 1);
+      for (size_t i = 0; i < sc.ColumnCount(); ++i) {
+        const std::string& cname = sc.GetColumn(i).Name().name;
+        with_dist.emplace_back(cname,
+                               ColumnValueExp(ColumnName(scan_rel, cname)));
+      }
+      with_dist.emplace_back(
+          "distance",
+          FunctionCallExp("cosine_distance",
+                          {vec_col_exp, ConstantValueExp(spec.query_vector)}));
+      Plan exact =
+          make_shared<ProjectionPlan>(std::move(scan), std::move(with_dist));
+      const Expr dist_col = ColumnValueExp("distance");
+      exact = make_shared<SelectionPlan>(
+          std::move(exact),
+          BinaryExpressionExp(
+              UnaryExpressionExp(dist_col, UnaryOperation::kIsNotNull),
+              BinaryOperation::kAnd,
+              BinaryExpressionExp(dist_col, BinaryOperation::kEquals,
+                                  dist_col)),
+          exact->GetStats());
+      std::vector<TopNKey> topn_keys{TopNKey{
+          .expression = dist_col, .ascending = true, .nulls_first = false}};
+      for (size_t i = 0; i < tbl.IndexCount(); ++i) {
+        const Index& idx = tbl.GetIndex(i);
+        if (idx.IsUnique() && idx.sc_.key_.size() == 1 &&
+            idx.sc_.key_[0] < sc.ColumnCount() &&
+            idx.sc_.key_[0] != static_cast<slot_t>(spec.vector_col_idx)) {
+          const std::string& pk_name =
+              sc.GetColumn(idx.sc_.key_[0]).Name().name;
+          topn_keys.push_back(TopNKey{.expression = ColumnValueExp(pk_name),
+                                      .ascending = true,
+                                      .nulls_first = false});
+          break;
+        }
+      }
+      auto topn = make_shared<TopNPlan>(std::move(exact), std::move(topn_keys),
+                                        spec.top_k, /*offset=*/size_t{0},
+                                        /*with_ties=*/false);
+      topn->SetExplainLabel(
+          "VectorSearchExact(table=" + std::string(sc.Name()) +
+          ", index=" + spec.index_name + ", column=" + spec.vector_column +
+          ", top_k=" + std::to_string(spec.top_k) + ", ef_search=" +
+          std::to_string(spec.ef_search) + ", strategy=pre, approx=false)");
+      exact = RenameToRelation(std::move(topn), out_rel, "");
+      const size_t dop = EffectivePlannerDop(
+          a.ctx, base_rows, base_rows >= ToD(kParallelScanMinRows));
+      const double dfac =
+          dop <= 1 ? 1.0 : (1.0 / cost_model::ParallelSpeedup(dop, 0.85));
+      const double dist_cpu = est_matches * d_cost * dfac;
+      const double topn_cpu = est_matches *
+                              std::log2(std::max(2.0, ToD(spec.top_k))) *
+                              cost_model::kDefaultWeights.sort_compare * dfac;
+      double pre_cost = base_scan_cost + dist_cpu + topn_cpu;
+      exact = wrap_post_filter(std::move(exact), &pre_cost);
+      Alt alt = MkAlt(std::move(exact), pre_cost, out_rows);
+      alt.startup_cost = pre_cost;
+      alt.has_startup_cost = true;
+      alt.cost_breakdown = {.startup = pre_cost,
+                            .total = pre_cost,
+                            .cpu = dist_cpu + topn_cpu,
+                            .seq_io = best_it->cost_breakdown.seq_io,
+                            .rand_io = best_it->cost_breakdown.rand_io};
+      out.push_back(std::move(alt));
+    }
+  }
+  return out;
+}
+
 }  // namespace
 
 const cascades::ImplementationRuleSet& DefaultImplementationRules() {
@@ -11899,6 +12114,7 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
     add("scan", d::Scan(), [](const RA& a) {
       return ScanAlternatives(a.m, a.g, a.le, a.req, a.ctx, true, true);
     });
+    add("vector_search", d::VectorSearch(), ImplVectorSearch);
     add1("selection", d::Selection(), ImplSelection);
     add1("sample", d::Sample(), [](const RA& a) -> Alts {
       const LE& le = a.le;
@@ -12322,6 +12538,39 @@ std::optional<cascades::GroupCardinality> EstimateLogicalLeafCardinality(
                                  .filter_version = grp.filter_version,
                                  .overridden = false};
     }
+    case LO::kVectorSearch: {
+      if (expr.vector_search == nullptr) {
+        return std::nullopt;
+      }
+      const std::string rel = ResolveScanRelation(grp, expr.table, context);
+      double est = ToD(expr.vector_search->top_k);
+      if (!rel.empty()) {
+        const Table& tbl = *context.tables.at(rel);
+        const TS& st = *context.statistics.at(rel);
+        const Schema& sc = tbl.GetSchema();
+        const double base =
+            st.IsMeasured()
+                ? ToD(st.Rows())
+                : (st.Rows() > 0
+                       ? ToD(st.Rows())
+                       : ToD(plan_detail::EstimateUnmeasuredTableRows(tbl)));
+        double filtered = base;
+        if (expr.vector_search->pushed_where &&
+            !IsConstTrue(expr.vector_search->pushed_where)) {
+          filtered =
+              base *
+              Selectivity(st, sc, expr.vector_search->pushed_where, &context);
+        }
+        est = std::min(est, std::max(0.0, filtered));
+      }
+      if (grp.filter && !IsConstTrue(grp.filter) &&
+          !relational_detail::ContainsQuery(grp.filter)) {
+        est = est > 0.0 ? std::max(1.0, est * 0.25) : 0.0;
+      }
+      return c::GroupCardinality{.rows = est,
+                                 .filter_version = grp.filter_version,
+                                 .overridden = false};
+    }
     case LO::kScan: {
       if (grp.sample_barrier) {
         return std::nullopt;
@@ -12379,6 +12628,7 @@ std::optional<cascades::GroupCardinality> EstimateLogicalOperatorCardinality(
     case LO::kValues:
     case LO::kDummyScan:
     case LO::kDerivedPlan:
+    case LO::kVectorSearch:
       return EstimateLogicalLeafCardinality(memo, group, expr, context);
     case LO::kCteAnchor:
       if (children.size() != 2) {

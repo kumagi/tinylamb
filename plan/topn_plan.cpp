@@ -278,11 +278,17 @@ void TopNPlan::Dump(std::ostream& output, int indent) const {
 }
 
 std::string TopNPlan::ToString() const {
-  return "TopN (limit=" +
+  std::string out;
+  if (!explain_label_.empty()) {
+    out += explain_label_;
+    out += " -> ";
+  }
+  out += "TopN (limit=" +
          (limit_.has_value() ? std::to_string(*limit_) : "unlimited") +
          ", offset=" + std::to_string(offset_) +
          (with_ties_ ? ", with ties" : "") + ") [" +
          plan_detail::FormatOrderKeys(keys_) + "]";
+  return out;
 }
 
 bool TopNPlan::ContainsParameterSlots() const {

@@ -1683,14 +1683,14 @@ std::string OuterJoinTypeName(uint8_t jt) {
 
 std::string LogicalOperatorName(LO op) {
   static constexpr std::array<std::string_view, kLogicalOperatorCount> kN{
-      "scan",          "join",         "outer_join",  "cross_join",
-      "semi_join",     "anti_join",    "selection",   "projection",
-      "aggregation",   "sort",         "topn",        "distinct",
-      "union",         "union_all",    "intersect",   "intersect_all",
-      "except",        "except_all",   "limit",       "empty",
-      "values",        "dummy_scan",   "window",      "unnest",
-      "recursive_cte", "apply",        "sample",      "derived_plan",
-      "cte_anchor",    "cte_producer", "cte_consumer"};
+      "scan",          "join",         "outer_join",   "cross_join",
+      "semi_join",     "anti_join",    "selection",    "projection",
+      "aggregation",   "sort",         "topn",         "distinct",
+      "union",         "union_all",    "intersect",    "intersect_all",
+      "except",        "except_all",   "limit",        "empty",
+      "values",        "dummy_scan",   "window",       "unnest",
+      "recursive_cte", "apply",        "sample",       "derived_plan",
+      "cte_anchor",    "cte_producer", "cte_consumer", "vector_search"};
   const auto i = static_cast<size_t>(op);
   return i < kN.size() ? std::string(kN[i])
                        : "unknown:" + std::to_string(static_cast<unsigned>(op));
@@ -2006,6 +2006,24 @@ std::string LogicalExpression::Fingerprint() const {
     } else {
       out << "<null>";
     }
+  } else if (operation == LO::kVectorSearch) {
+    out << "#vs:";
+    if (vector_search) {
+      out.Str(vector_search->table)
+          << ':' << vector_search->vector_col_idx << ':';
+      out.Str(vector_search->index_name) << ':';
+      out.Str(vector_search->vector_column)
+          << ':' << vector_search->top_k << ':' << vector_search->ef_search
+          << ':';
+      out.Val(vector_search->query_vector) << ':';
+      if (vector_search->pushed_where) {
+        out.E(vector_search->pushed_where);
+      } else {
+        out << "<null>";
+      }
+    } else {
+      out << "<null>";
+    }
   } else if (operation == LO::kValues) {
     const auto& rows = ValuesRows();
     out << "#v:" << output_schema.ColumnCount() << ':' << rows.size();
@@ -2159,6 +2177,18 @@ uint64_t LogicalExpression::StructuralHash() const {
   }
   if (operation == LO::kDerivedPlan) {
     sh.U64(derived_plan ? derived_plan->ResourceId() : 0ULL);
+  } else if (operation == LO::kVectorSearch) {
+    sh.Bool(vector_search != nullptr);
+    if (vector_search) {
+      sh.Str(vector_search->table);
+      sh.Str(vector_search->index_name);
+      sh.Str(vector_search->vector_column);
+      sh.U64(vector_search->vector_col_idx);
+      sh.Val(vector_search->query_vector);
+      sh.U64(vector_search->top_k);
+      sh.U64(vector_search->ef_search);
+      sh.E(vector_search->pushed_where);
+    }
   } else if (operation == LO::kValues) {
     const auto& rows = ValuesRows();
     sh.U64(rows.size());
@@ -2276,6 +2306,23 @@ bool LogicalExpression::StructurallyEquals(const LogicalExpression& o) const {
     const uint64_t ida = derived_plan ? derived_plan->ResourceId() : 0ULL;
     const uint64_t idb = o.derived_plan ? o.derived_plan->ResourceId() : 0ULL;
     if (ida != idb) {
+      return false;
+    }
+  } else if (operation == LO::kVectorSearch) {
+    if ((vector_search != nullptr) != (o.vector_search != nullptr)) {
+      return false;
+    }
+    if (vector_search != nullptr &&
+        (vector_search->table != o.vector_search->table ||
+         vector_search->index_name != o.vector_search->index_name ||
+         vector_search->vector_column != o.vector_search->vector_column ||
+         vector_search->vector_col_idx != o.vector_search->vector_col_idx ||
+         vector_search->top_k != o.vector_search->top_k ||
+         vector_search->ef_search != o.vector_search->ef_search ||
+         !ValueStructEq(vector_search->query_vector,
+                        o.vector_search->query_vector) ||
+         !ExprStructEq(vector_search->pushed_where,
+                       o.vector_search->pushed_where))) {
       return false;
     }
   } else if (operation == LO::kValues) {
@@ -2904,7 +2951,8 @@ bool Memo::IsCongruenceEligible(const Group& group, const LE& expr) {
   // kScan is excluded until Group::filter moves into ScanOp::filter because
   // callers may invoke MergeScanFilter after AddExpression(g, kScan).
   if (OneOf(expr.operation, LO::kScan, LO::kSample, LO::kDerivedPlan,
-            LO::kCteAnchor, LO::kCteProducer, LO::kCteConsumer) ||
+            LO::kVectorSearch, LO::kCteAnchor, LO::kCteProducer,
+            LO::kCteConsumer) ||
       expr.relational_statement != nullptr) {
     return false;
   }
@@ -3583,6 +3631,12 @@ StatusOr<bool> Memo::TryAddExpression(GroupId group, LE expr) {
                            : rg::all_of(tgt.relations, scans))) {
       return bad("scan does not belong to memo group");
     }
+  } else if (op == LO::kVectorSearch) {
+    if (!kids.empty() || expr.vector_search == nullptr ||
+        expr.vector_search->index_name.empty() ||
+        expr.vector_search->top_k == 0) {
+      return bad("vector_search requires leaf spec with index and top_k > 0");
+    }
   } else if (OneOf(op, LO::kJoin, LO::kOuterJoin, LO::kCrossJoin, LO::kApply,
                    LO::kRecursiveCte)) {
     const bool rcte = op == LO::kRecursiveCte;
@@ -3981,6 +4035,14 @@ double EstimateLeafGroupRows(const Memo& m, const Group& grp) {
     if (ex.operation == LO::kDerivedPlan && ex.derived_plan != nullptr) {
       return std::max(1.0,
                       static_cast<double>(ex.derived_plan->EmitRowCount()));
+    }
+    if (ex.operation == LO::kVectorSearch && ex.vector_search != nullptr) {
+      const double base =
+          grp.relations.empty()
+              ? static_cast<double>(ex.vector_search->top_k)
+              : std::max(1.0, m.RelationRows(grp.relations.front()));
+      return std::max(
+          1.0, std::min(base, static_cast<double>(ex.vector_search->top_k)));
     }
   }
   double rows = 1.0;
@@ -5191,7 +5253,8 @@ bool IsBaseInnerJoinGroup(const Memo& m, GroupId g) {
     if (expr.operation == LO::kScan ||
         (expr.operation == LO::kJoin && expr.join_type == 0) ||
         expr.operation == LO::kCrossJoin ||
-        expr.operation == LO::kDerivedPlan || expr.operation == LO::kValues ||
+        expr.operation == LO::kDerivedPlan ||
+        expr.operation == LO::kVectorSearch || expr.operation == LO::kValues ||
         expr.operation == LO::kRecursiveCte) {
       has_base_op = true;
       continue;
@@ -6554,7 +6617,8 @@ bool GroupSubtreeHasVolatileOrSample(const Memo& m, GroupId root) {
       return true;
     }
     for (const LE& ce : grp.expressions) {
-      if (OneOf(ce.operation, LO::kSample, LO::kLimit, LO::kApply) ||
+      if (OneOf(ce.operation, LO::kSample, LO::kLimit, LO::kApply,
+                LO::kVectorSearch) ||
           (ce.operation == LO::kTopN && !ce.with_ties) ||
           (ce.operation == LO::kDerivedPlan &&
            (!ce.derived_plan ||
@@ -6908,7 +6972,8 @@ void RulePushProjThroughJoin(const Bindings& b, Memo& m, GroupId g,
       const Group& cg = m.Get(cid);
       if (cg.tag.empty() && !cg.sample_barrier && !rels.empty() &&
           rg::none_of(cg.expressions, [](const LE& ex) {
-            return ex.operation == LO::kDerivedPlan;
+            return ex.operation == LO::kDerivedPlan ||
+                   ex.operation == LO::kVectorSearch;
           })) {
         size_t known_cols = 0;
         bool all_known = true;

@@ -4059,7 +4059,9 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
     ASSIGN_OR_RETURN(vector<KeySpec>, keys,
                      ToSortKeySpecs(ins.OrderKeys(), output_slots));
     const auto& top = *ins.TopN();
-    const char* label = top.with_ties ? "TopNWithTies" : "TopN";
+    const string label = !ins.label.empty()
+                             ? ins.label
+                             : (top.with_ties ? "TopNWithTies" : "TopN");
     auto* scan = Dyn<ParallelTableScanSource>(out->source.get());
     std::shared_ptr<SharedTopKFence> top_k_fence;
     slot_t lead_slot = 0;

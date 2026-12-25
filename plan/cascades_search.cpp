@@ -4402,7 +4402,8 @@ std::vector<PP> SearchEngine::RequiredChildProperties(const LE& e,
     c.forced_inline_ctes = req.forced_inline_ctes;
     return c;
   };
-  if (OneOf(op, LO::kScan, LO::kValues, LO::kDummyScan, LO::kDerivedPlan) ||
+  if (OneOf(op, LO::kScan, LO::kValues, LO::kDummyScan, LO::kDerivedPlan,
+            LO::kVectorSearch) ||
       (op == LO::kRecursiveCte && e.children.empty()) ||
       (op == LO::kCteConsumer && e.children.empty())) {
     return {};
@@ -4598,8 +4599,8 @@ namespace {
 
 bool IsCardTargetOp(const LE& e, const Group& mg) noexcept {
   return OneOf(e.operation, LO::kScan, LO::kJoin, LO::kOuterJoin,
-               LO::kCrossJoin, LO::kSemiJoin, LO::kAntiJoin,
-               LO::kDerivedPlan) ||
+               LO::kCrossJoin, LO::kSemiJoin, LO::kAntiJoin, LO::kDerivedPlan,
+               LO::kVectorSearch) ||
          (e.operation == LO::kSelection && mg.tag != "having" &&
           mg.tag != "qualify");
 }
@@ -4830,6 +4831,7 @@ int CanonicalExprRank(const LE& e) noexcept {
     case LO::kDummyScan:
       return 1;
     case LO::kScan:
+    case LO::kVectorSearch:
       return 2;
     case LO::kCteConsumer:
       return e.children.size() == 1 ? 2 : 3;
@@ -4975,7 +4977,8 @@ std::optional<Schema> TryResolveEmptyGroupSchema(  // NOLINT(misc-no-recursion)
         ce.derived_plan->GetSchema().ColumnCount() > 0) {
       return ce.derived_plan->GetSchema();
     }
-    if (OneOf(ce.operation, LO::kValues, LO::kDummyScan, LO::kProjection) &&
+    if (OneOf(ce.operation, LO::kValues, LO::kDummyScan, LO::kProjection,
+              LO::kVectorSearch) &&
         ce.output_schema.ColumnCount() > 0) {
       return ce.output_schema;
     }
@@ -5634,6 +5637,7 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
         return {1, 0};
       case LO::kScan:
       case LO::kDerivedPlan:
+      case LO::kVectorSearch:
       case LO::kCteConsumer:
         return {req.access_method == AccessMethod::kPreferIndex ? 1 : 2, 0};
       case LO::kCteAnchor:

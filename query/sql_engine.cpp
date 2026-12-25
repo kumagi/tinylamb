@@ -9561,485 +9561,26 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       (void)database_->MaybeTriggerAutoAnalyzeForTables(ctx, aa_tables, 2);
     }
   }
-  auto has_subquery = [](const Expr& e) {
-    bool found = false;
-    sr::VisitExpressionQueryNodes(e, [&](const SelStmt*) { found = true; });
-    return found;
-  };
-  const bool has_direct_vs = sel.Sources().size() == 1 &&
-                             sel.Sources().front().vector_search.has_value();
-  if (has_direct_vs && sel.Sources().front().sample.has_value()) {
-    return Fail(&last_error_, SC::kNotImplemented,
-                "TABLESAMPLE is not valid directly on VECTOR_SEARCH");
-  }
-  const bool has_aggregate_for_vs =
-      has_direct_vs && (AnySelectOrOrderExpr(sel, rd::ContainsAggregate) ||
-                        rd::ContainsAggregate(sel.WhereClause()) ||
-                        rd::ContainsAggregate(sel.Having()));
-  const bool can_run_direct_vs =
-      has_direct_vs && !sel.Distinct() && sel.GroupBy().empty() &&
-      !sel.IsGroupAll() && !sel.IsGroupByAll() && IsStrictFlat(sel) &&
-      !has_aggregate_for_vs && !rd::HasWindowFunctions(sel) &&
-      !has_subquery(sel.WhereClause()) &&
-      !AnySelectOrOrderExpr(sel, has_subquery);
-  if (can_run_direct_vs) {
-    const SelSrc& src = sel.Sources().front();
-    const VectorSearchSpec& spec = *src.vector_search;
-    ASSIGN_OR_RETURN(shared_ptr<Table>, table_ptr, ctx.GetTable(spec.table));
-    const Table& table = *table_ptr;
-    const Schema& base_schema = table.GetSchema();
-    const auto col_opt = FindColumnIdxCi(base_schema, spec.column);
-    auto fail = [&](SC code, string msg) {
-      return Fail(&last_error_, code, std::move(msg));
-    };
-    if (!col_opt) {
-      return fail(SC::kNotExists,
-                  "VECTOR_SEARCH: column not found: " + spec.column);
-    }
-    const size_t col_idx = *col_opt;
-    const Column& vec_col = base_schema.GetColumn(col_idx);
-    if (!vec_col.IsVector()) {
-      return fail(SC::kInvalidArgument,
-                  "VECTOR_SEARCH: column is not VECTOR: " + spec.column);
-    }
-    string index_name = spec.index_name;
-    if (index_name.empty()) {
-      const auto* found = table.FindVectorIndexForColumn(col_idx);
-      if (found == nullptr) {
-        return fail(SC::kNotExists, "VECTOR_SEARCH: no vector index found on " +
-                                        spec.table + "(" + spec.column + ")");
-      }
-      index_name = found->sc.name_;
-    } else {
-      const auto* found = table.FindVectorIndex(index_name);
-      if (found == nullptr) {
-        return fail(SC::kNotExists,
-                    "VECTOR_SEARCH: vector index not found: " + index_name);
-      }
-      if (found->sc.key_.size() != 1 ||
-          found->sc.key_[0] != static_cast<slot_t>(col_idx)) {
-        return fail(SC::kInvalidArgument,
-                    "VECTOR_SEARCH: vector index " + index_name +
-                        " does not index column " + spec.column);
-      }
-    }
-    auto eval_const = [&](const Expr& e, const char* label) -> StatusOr<Value> {
-      try {
-        return e->Evaluate(Row{}, Schema("", {}));
-      } catch (const std::exception& ex) {
-        return fail(SC::kInvalidArgument,
-                    string("VECTOR_SEARCH ") + label + " error: " + ex.what());
-      }
-    };
-    ASSIGN_OR_RETURN(Value, q_val, eval_const(spec.query, "query"));
-    if (q_val.IsNull() || !q_val.IsVector()) {
-      return fail(SC::kInvalidArgument,
-                  "VECTOR_SEARCH query must evaluate to a non-NULL VECTOR");
-    }
-    uint16_t q_dim = 0;
-    RETURN_IF_FAIL(PeekVectorDimension(q_val.value.varchar_value, &q_dim));
-    if (q_dim != vec_col.VectorDimension()) {
-      return fail(SC::kInvalidArgument,
-                  "VECTOR_SEARCH query dimension mismatch");
-    }
-    auto eval_int = [&](const Expr& e, const char* label, int64_t min_val,
-                        const char* msg) -> StatusOr<size_t> {
-      ASSIGN_OR_RETURN(Value, v, eval_const(e, label));
-      if (v.IsNull() || v.type != VT::kInt64 || v.value.int_value < min_val) {
-        return fail(SC::kInvalidArgument, msg);
-      }
-      return static_cast<size_t>(v.value.int_value);
-    };
-    ASSIGN_OR_RETURN(
-        size_t, top_k,
-        eval_int(spec.top_k, "top_k", 1,
-                 "VECTOR_SEARCH top_k must be a positive integer"));
-    ASSIGN_OR_RETURN(
-        size_t, ef_search,
-        eval_int(spec.ef_search, "ef_search", 0,
-                 "VECTOR_SEARCH ef_search must be a non-negative integer"));
-    vector<Column> source_cols = SchemaColumns(base_schema);
-    source_cols.emplace_back("distance", VT::kDouble);
-    Schema source_schema(src.alias.empty() ? spec.table : src.alias,
-                         std::move(source_cols));
-    const bool refs_distance = AnyExpressionNode(
-        sel.WhereClause(),
-        [](const Expr& n) {
-          return n->Type() == TT::kColumnValue &&
-                 EqCi(AsCol(n).name, "distance");
-        },
-        /*descend_query=*/false);
-    const Expr pushed_where = refs_distance ? Expr{} : sel.WhereClause();
-    const Expr post_where = refs_distance ? sel.WhereClause() : Expr{};
-    // Baked-in query vector, top_k, and literal-selectivity strategy choice
-    // must not be reused across different parameter bindings.
-    plan_cache_exact_only_ = true;
-    shared_ptr<TableStatistics> vs_stats;
-    if (auto st_or = ctx.GetStats(spec.table); st_or.HasValue()) {
-      vs_stats = st_or.MoveValue();
-    }
-    const VectorSearchStrategy vs_strategy = ChooseVectorSearchStrategy(
-        table, vs_stats.get(), index_name, pushed_where, top_k, ef_search);
-    const bool is_pre = vs_strategy == VectorSearchStrategy::kPreFilter;
-    Plan root;
-    string vs_explain_header;
-    if (is_pre) {
-      // Lower selective/low-recall filtered VECTOR_SEARCH onto the canonical
-      // exact pipeline (FullScan -> Selection -> Projection -> TopN) so it
-      // inherits parallel scan, TLCS/zone-map pruning, TopN fence/K15 JIT, and
-      // OOC accounting.
-      const TableStatistics scan_stats =
-          vs_stats ? *vs_stats : TableStatistics(base_schema);
-      Plan scan = make_shared<FullScanPlan>(table, scan_stats);
-      const string scan_rel =
-          src.alias.empty() ? string(base_schema.Name()) : src.alias;
-      if (scan_rel != base_schema.Name()) {
-        scan = make_shared<RelationRenamePlan>(std::move(scan), scan_rel,
-                                               string(base_schema.Name()));
-      }
-      const Expr vec_col_exp =
-          ColumnValueExp(CN(scan_rel, vec_col.Name().name));
-      // Match Table::VectorSearch: exclude NULL vectors before evaluating
-      // pushed_where so predicate errors on NULL-vector rows do not fire.
-      scan = make_shared<SelectionPlan>(
-          std::move(scan),
-          UnaryExpressionExp(vec_col_exp, UnaryOperation::kIsNotNull),
-          scan->GetStats());
-      if (pushed_where) {
-        scan = make_shared<SelectionPlan>(std::move(scan), pushed_where,
-                                          scan->GetStats());
-      }
-      vector<NamedExpr> with_dist;
-      with_dist.reserve(base_schema.ColumnCount() + 1);
-      for (size_t i = 0; i < base_schema.ColumnCount(); ++i) {
-        const string& cname = base_schema.GetColumn(i).Name().name;
-        with_dist.emplace_back(cname, ColumnValueExp(CN(scan_rel, cname)));
-      }
-      with_dist.emplace_back(
-          "distance", FunctionCallExp("cosine_distance",
-                                      {vec_col_exp, ConstantValueExp(q_val)}));
-      root = make_shared<ProjectionPlan>(std::move(scan), std::move(with_dist));
-      // Exclude NULL and NaN (zero-vector) distances, matching
-      // Table::VectorSearch.
-      const Expr dist_col = ColumnValueExp("distance");
-      root = make_shared<SelectionPlan>(
-          std::move(root),
-          BinaryExpressionExp(
-              UnaryExpressionExp(dist_col, UnaryOperation::kIsNotNull),
-              BinaryOperation::kAnd,
-              BinaryExpressionExp(dist_col, BinaryOperation::kEquals,
-                                  dist_col)),
-          root->GetStats());
-      vector<TopNKey> topn_keys{TopNKey{
-          .expression = dist_col, .ascending = true, .nulls_first = false}};
-      // Append a single-column unique index key for deterministic tie-breaking
-      // across parallel workers (docs/vector.md).
-      for (size_t i = 0; i < table.IndexCount(); ++i) {
-        const Index& idx = table.GetIndex(i);
-        if (idx.IsUnique() && idx.sc_.key_.size() == 1 &&
-            idx.sc_.key_[0] < base_schema.ColumnCount() &&
-            idx.sc_.key_[0] != static_cast<slot_t>(col_idx)) {
-          const string& pk_name =
-              base_schema.GetColumn(idx.sc_.key_[0]).Name().name;
-          topn_keys.push_back(TopNKey{.expression = ColumnValueExp(pk_name),
-                                      .ascending = true,
-                                      .nulls_first = false});
-          break;
-        }
-      }
-      root = make_shared<TopNPlan>(std::move(root), std::move(topn_keys), top_k,
-                                   /*offset=*/size_t{0}, /*with_ties=*/false);
-      vs_explain_header = "VectorSearchFilter(table=" + spec.table +
-                          ", index=" + index_name + ", column=" + spec.column +
-                          ", top_k=" + to_string(top_k) +
-                          ", ef_search=" + to_string(ef_search) +
-                          ", strategy=pre, approx=false)";
-    } else {
-      auto access = make_shared<HighScan>();
-      access->table = &table;
-      access->where = pushed_where;
-      access->vector_search = HighScan::VectorSearch{
-          index_name, std::move(q_val), top_k, ef_search};
-      LambOp leaf;
-      leaf.op = HighOp::kVectorScan;
-      leaf.attrs = std::move(access);
-      leaf.schema = source_schema;
-      leaf.label = "VectorIndexScan(table=" + spec.table +
-                   ", index=" + index_name + ", column=" + spec.column +
-                   ", top_k=" + to_string(top_k) +
-                   ", ef_search=" + to_string(ef_search) +
-                   ", strategy=post, approx=true)";
-      root = BindHighInput({}, {std::move(leaf)});
-    }
-    if (post_where)
-      root = make_shared<SelectionPlan>(root, post_where, root->GetStats());
-    const auto is_star_item = [&](const NamedExpr& item) {
-      if (!item.expression) {
-        return true;
-      }
-      if (!IsStarColumn(item.expression)) {
-        return false;
-      }
-      const string& q = AsCol(item.expression).schema;
-      return q.empty() || EqCi(q, source_schema.Name()) || EqCi(q, spec.table);
-    };
-    vector<NamedExpr> proj_exprs;
-    ClearResultMeta(result_column_names_, result_column_types_,
-                    result_columns_);
-    const auto push_result_col = [&](const string& name, const Column& c) {
-      result_column_names_.push_back(name);
-      result_column_types_.push_back(c.Type());
-      result_columns_.push_back(c);
-    };
-    const auto append_expanded_source =
-        [&](const NamedExpr* star_item) -> Status {
-      if (star_item && star_item->star_modifiers) {
-        unordered_set<string> res_ex, res_rep;
-        const size_t before = proj_exprs.size();
-        ExpandStarWithModifiers(*star_item, string(source_schema.Name()),
-                                source_schema, &proj_exprs, &res_ex, &res_rep);
-        if (!CheckStarModifiers(*star_item->star_modifiers, res_ex, res_rep,
-                                &last_error_)) {
-          return Status::kInvalidArgument;
-        }
-        for (size_t idx = before; idx < proj_exprs.size(); ++idx) {
-          const string& nm = proj_exprs[idx].name;
-          const Column* fc = FindColumnCi(source_schema, nm);
-          push_result_col(nm, fc ? *fc : Column(nm, VT::kNull));
-        }
-        return Status::kSuccess;
-      }
-      for (size_t i = 0; i < source_schema.ColumnCount(); ++i) {
-        const Column& c = source_schema.GetColumn(i);
-        proj_exprs.emplace_back(c.Name().name);
-        push_result_col(c.Name().name, c);
-      }
-      return Status::kSuccess;
-    };
-    const bool identity_projection =
-        sel.SelectList().empty() || (sel.SelectList().size() == 1 &&
-                                     is_star_item(sel.SelectList().front()) &&
-                                     !sel.SelectList().front().star_modifiers);
-    if (identity_projection) {
-      RETURN_IF_FAIL(append_expanded_source(nullptr));
-    } else {
-      for (const NamedExpr& item : sel.SelectList()) {
-        if (is_star_item(item)) {
-          RETURN_IF_FAIL(append_expanded_source(&item));
-          continue;
-        }
-        proj_exprs.push_back(item);
-        string out_name = item.name;
-        Column out_col(out_name, VT::kNull);
-        if (item.expression->Type() == TT::kColumnValue) {
-          const string& ref = AsCol(item.expression).name;
-          if (out_name.empty()) {
-            out_name = ref;
-          }
-          if (const Column* fc = FindColumnCi(source_schema, ref)) {
-            out_col = *fc;
-          }
-        } else if (auto dim = ExtractCastVectorDimension(item.expression)) {
-          out_col = Column(out_name, VT::kBytes);
-          out_col.SetVectorDimension(*dim);
-        } else {
-          VT vt = VT::kNull;
-          try {
-            vt = TypeTagToValueType(
-                item.expression->ResultType(source_schema).GetType());
-          } catch (const std::exception&) {
-            vt = VT::kNull;
-          }
-          out_col = Column(out_name, vt);
-        }
-        push_result_col(out_name, out_col);
-      }
-    }
-    if (!sel.OrderBy().empty()) {
-      vector<SortKey> keys;
-      keys.reserve(sel.OrderBy().size());
-      for (const auto& ord : sel.OrderBy()) {
-        Expr expr = ord.expression;
-        if (!ord.ordinal_resolved) {
-          if (auto po = ParseOrderByOrdinal(expr)) {
-            if (!po->InRange(proj_exprs.size())) {
-              return FailCode(&last_error_, Status::kInvalidArgument,
-                              "ORDER BY ordinal out of range");
-            }
-            expr = po->Apply(proj_exprs[po->Index()].expression);
-          }
-        }
-        expr = MapExpression(
-            expr,
-            [](const Expr& n) { return n->Type() == TT::kFunctionCallExp; },
-            [&](const Expr& n) -> Expr {
-              if (n->Type() != TT::kColumnValue) {
-                return n;
-              }
-              const CN& cn = AsCol(n);
-              if (!cn.schema.empty() || FindColumnCi(source_schema, cn.name)) {
-                return n;
-              }
-              Expr alias = FindSelectAlias(proj_exprs, cn.name);
-              return alias ? alias : n;
-            });
-        const auto collation = CollationOfExpression(expr);
-        keys.push_back(
-            {std::move(expr), ord.ascending, ord.nulls_first, collation});
-      }
-      root = make_shared<SortPlan>(std::move(root), std::move(keys));
-    }
-    if (!identity_projection)
-      root =
-          make_shared<ProjectionPlan>(std::move(root), std::move(proj_exprs));
-    if (derived_plan_out != nullptr) {
-      if (sel.HasLimit() || sel.Offset() > 0) {
-        root = make_shared<LimitPlan>(
-            std::move(root),
-            sel.HasLimit() ? optional<size_t>(sel.Limit()) : nullopt,
-            sel.Offset());
-      }
-      *derived_plan_out = std::move(root);
-      return Executor{};
-    }
-    auto opts =
-        MakePipeOpts(is_pre ? POpts::kAutoDop : 1, capture_pipeline_explain_,
-                     MakeSubqueryExecutor(), MakeGroupedBinder());
-    if (sel.HasLimit()) opts.post_limit = sel.Limit();
-    opts.post_offset = sel.Offset();
-    last_statement_type_ = ST::kSelect;
-    ASSIGN_OR_RETURN(Executor, exec,
-                     PipelineLowering::LowerToExecutor(root, ctx, opts));
-    if (!is_pre && derived_plan_out == nullptr && !capture_pipeline_explain_) {
-      // #39665: post-filter VECTOR_SEARCH already materialized HNSW hits in
-      // OpenVectorScan during Prepare; drain now while `ctx` is live so the
-      // returned Executor never dereferences `ctx.txn_` after teardown.
-      vector<Row> drained;
-      QueryMemoryCharge drain_charge;
-      const Status drain_st = RunExceptionSafe(
-          [&]() -> Status {
-            RETURN_IF_FAIL(ctx.txn_.CheckStatementTimeout());
-            DataChunk batch;
-            while (exec->NextBatch(&batch, kDefaultVectorSize) > 0) {
-              RETURN_IF_FAIL(ctx.txn_.CheckStatementTimeout());
-              for (size_t i = 0; i < batch.Size(); ++i) {
-                Row row = batch.RowAt(i);
-                if (!drain_charge.TryAdd(EstimateRowBytes(row))) {
-                  return StatusError(
-                      SC::kMemoryLimitExceeded,
-                      "VECTOR_SEARCH result exceeds query memory budget");
-                }
-                drained.push_back(std::move(row));
-              }
-            }
-            RETURN_IF_FAIL(exec->GetStatus());
-            return ctx.txn_.CheckStatementTimeout();
-          },
-          "VECTOR_SEARCH result exceeds query memory budget");
-      if (!drain_st.ok()) {
-        return Fail(&last_error_, drain_st.GetCode(), drain_st.GetMessage());
-      }
-      exec.reset();
-      class MaterializedVectorSearchExecutor final : public ExecutorBase {
-       public:
-        MaterializedVectorSearchExecutor(vector<Row> rows,
-                                         QueryMemoryCharge charge)
-            : inner_(std::move(rows)), charge_(std::move(charge)) {}
-        size_t NextBatch(DataChunk* dst, size_t max_rows) override {
-          const size_t n = inner_.NextBatch(dst, max_rows);
-          if (const Status s = inner_.GetStatus(); s != Status::kSuccess) {
-            FailWith(s);
-          }
-          if (n == 0 && max_rows > 0) {
-            charge_.ReleaseAll();
-          }
-          return n;
-        }
-        void Dump(std::ostream& o, int indent) const override {
-          o << Indent(indent) << "MaterializedVectorSearch";
-        }
-
-       private:
-        ValuesExecutor inner_;
-        QueryMemoryCharge charge_;
-      };
-      return Executor(make_shared<MaterializedVectorSearchExecutor>(
-          std::move(drained), std::move(drain_charge)));
-    }
-    if (is_pre && capture_pipeline_explain_ && !vs_explain_header.empty()) {
-      class ExplainPrefixExecutor final : public ExecutorBase {
-       public:
-        ExplainPrefixExecutor(Executor inner, string header)
-            : inner_(std::move(inner)), header_(std::move(header)) {}
-        size_t NextBatch(DataChunk* dst, size_t max_rows) override {
-          return inner_->NextBatch(dst, max_rows);
-        }
-        [[nodiscard]] Status GetStatus() const override {
-          return inner_->GetStatus();
-        }
-        void Dump(std::ostream& o, int indent) const override {
-          o << Indent(indent) << header_ << "\n";
-          inner_->Dump(o, indent + 2);
-        }
-        void Explain(std::ostream& o, int indent) const override {
-          o << Indent(indent) << header_ << "\n";
-          inner_->Explain(o, indent + 2);
-        }
-
-       private:
-        Executor inner_;
-        string header_;
-      };
-      return Executor(make_shared<ExplainPrefixExecutor>(
-          std::move(exec), std::move(vs_explain_header)));
-    }
-    return exec;
-  }
-  if (StmtContainsVectorSearch(sel)) {
+  const bool has_vector_search = StmtContainsVectorSearch(sel);
+  if (has_vector_search) {
     // Keep baked-in query vectors / top_k out of templated plan reuse.
     plan_cache_exact_only_ = true;
-    // Lift every VECTOR_SEARCH source into a flat derived leaf so joins,
-    // GROUP BY, DISTINCT, windows, CTEs, subqueries, and set operations all
-    // compose through the canonical planner and pipeline paths.
-    bool rewrote_vs = false;
     bool sample_on_vs = false;
-    auto rewrite_vs_src = [&](auto& self, SelSrc& s) -> void {
-      if (s.vector_search.has_value()) {
-        if (s.sample.has_value()) {
-          sample_on_vs = true;
-          return;
-        }
-        const string eff_alias =
-            s.alias.empty() ? s.vector_search->table : s.alias;
-        auto inner = make_shared<SelStmt>();
-        SelSrc inner_src;
-        inner_src.table = s.vector_search->table;
-        inner_src.alias = eff_alias;
-        inner_src.vector_search = std::move(s.vector_search);
-        s.vector_search.reset();
-        inner->SetSources({std::move(inner_src)});
-        inner->SetSelectList(
-            {NamedExpr("", ColumnValueExp(CN(eff_alias, "*")))});
-        s.query = std::move(inner);
-        s.table.clear();
-        s.alias = eff_alias;
-        rewrote_vs = true;
+    auto check_sample_on_vs = [&](auto& self, const SelSrc& s) -> void {
+      if (s.vector_search.has_value() && s.sample.has_value()) {
+        sample_on_vs = true;
         return;
       }
-      for (SelSrc& ns : s.nested_sources) {
+      for (const SelSrc& ns : s.nested_sources) {
         self(self, ns);
       }
     };
-    vector<SelSrc> updated_vs_sources = sel.Sources();
-    for (SelSrc& s : updated_vs_sources) {
-      rewrite_vs_src(rewrite_vs_src, s);
+    for (const SelSrc& s : sel.Sources()) {
+      check_sample_on_vs(check_sample_on_vs, s);
     }
     if (sample_on_vs) {
       return Fail(&last_error_, SC::kNotImplemented,
                   "TABLESAMPLE is not valid directly on VECTOR_SEARCH");
-    }
-    if (rewrote_vs) {
-      sel.SetSources(std::move(updated_vs_sources));
     }
   }
   // FOR UPDATE requires a single base table so every row has a lockable pos.
@@ -10048,7 +9589,8 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
     const SelSrc* only =
         sel.Sources().size() == 1 ? &sel.Sources().front() : nullptr;
     if ((only == nullptr) || only->query || only->unnest || only->is_lateral ||
-        only->table.empty() || only->sample || HasOuterClauses(sel) ||
+        only->table.empty() || only->sample ||
+        only->vector_search.has_value() || HasOuterClauses(sel) ||
         sel.Distinct() || !sel.GroupBy().empty() ||
         HasAnySelectAggregate(sel) || rd::HasWindowFunctions(sel)) {
       return Fail(
@@ -10762,8 +10304,8 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
     }
     const SelSrc& s0 = sel.Sources()[0];
     if (s0.query || s0.unnest || s0.sample || s0.is_lateral ||
-        s0.join_type != JT::kCross || s0.join_condition ||
-        !s0.using_columns.empty() || s0.from_nested_join ||
+        s0.vector_search.has_value() || s0.join_type != JT::kCross ||
+        s0.join_condition || !s0.using_columns.empty() || s0.from_nested_join ||
         inherited_shared_ctes_.contains(s0.table) ||
         !sel.WithQueries().empty() || !sel.GroupBy().empty() ||
         sel.IsGroupAll() || sel.Having() || sel.Qualify() ||
@@ -10800,7 +10342,75 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
   // OptimizeLogical, with clean fail-closed fallback only for constructs
   // LowerSelectToLogicalNode does not yet lower.
   auto try_optimize_logical_select = [&]() -> optional<StatusOr<Executor>> {
-    if (has_table_sample || for_update || !inherited_shared_ctes_.empty() ||
+    auto uses_inherited_cte = [&]() -> bool {
+      if (inherited_shared_ctes_.empty()) {
+        return false;
+      }
+      auto matches_cte = [&](const string& name) -> bool {
+        if (name.empty()) {
+          return false;
+        }
+        for (const auto& [k, _] : inherited_shared_ctes_) {
+          if (IdentifierEquals(k, name)) {
+            return true;
+          }
+        }
+        return false;
+      };
+      auto check_stmt = [&](auto&& self, const SelStmt& st) -> bool {
+        if (ContainsQueryExpression(st.WhereClause()) ||
+            ContainsQueryExpression(st.Having()) ||
+            ContainsQueryExpression(st.Qualify())) {
+          return true;
+        }
+        for (const NamedExpr& ne : st.SelectList()) {
+          if (ContainsQueryExpression(ne.expression)) {
+            return true;
+          }
+        }
+        for (const auto& t : st.OrderBy()) {
+          if (ContainsQueryExpression(t.expression)) {
+            return true;
+          }
+        }
+        for (const auto& [_, wq] : st.WithQueries()) {
+          if (wq && self(self, *wq)) {
+            return true;
+          }
+        }
+        auto check_src = [&](auto&& self_src, const SelSrc& s) -> bool {
+          if (!s.vector_search.has_value() && matches_cte(s.table)) {
+            return true;
+          }
+          if (ContainsQueryExpression(s.join_condition) ||
+              ContainsQueryExpression(s.unnest)) {
+            return true;
+          }
+          if (s.query && self(self, *s.query)) {
+            return true;
+          }
+          for (const SelSrc& ns : s.nested_sources) {
+            if (self_src(self_src, ns)) {
+              return true;
+            }
+          }
+          return false;
+        };
+        for (const SelSrc& s : st.Sources()) {
+          if (check_src(check_src, s)) {
+            return true;
+          }
+        }
+        for (const auto& br : st.UnionAll()) {
+          if (br && self(self, *br)) {
+            return true;
+          }
+        }
+        return false;
+      };
+      return check_stmt(check_stmt, sel);
+    };
+    if (has_table_sample || for_update || uses_inherited_cte() ||
         database_ == nullptr) {
       return nullopt;
     }
@@ -10845,7 +10455,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
         derived_plan_out == nullptr && !plan_cache_fingerprint_.empty() &&
         !dml_fold_applied_ && allow_snapshot_proof_scans_ &&
         IsCatalogClean(ctx, *database_) && !HasSessionLocalDefinitions() &&
-        !capture_pipeline_explain_ && !sel.ForUpdate();
+        !capture_pipeline_explain_ && !sel.ForUpdate() && !has_vector_search;
     const bool ce_feedback_eligible_logical =
         derived_plan_out == nullptr && !suppress_ce_feedback_record_ &&
         ce_feedback_ != nullptr && !dml_fold_applied_ &&
@@ -11116,6 +10726,88 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
         return exec_or;
       }
       Executor exec = exec_or.MoveValue();
+      if (has_vector_search && derived_plan_out == nullptr &&
+          !capture_pipeline_explain_) {
+        bool has_vs_leaf = false;
+        bool has_non_vs_table_leaf = false;
+        auto inspect_leaves = [&](auto&& self, const PlanBase* p) -> void {
+          if (p == nullptr) {
+            return;
+          }
+          if (p->NodeKind() == PlanKind::kVectorSearch) {
+            has_vs_leaf = true;
+            return;
+          }
+          const auto kids = p->PlanChildren();
+          if (kids.empty()) {
+            if (p->ScanSource() != nullptr) {
+              has_non_vs_table_leaf = true;
+            }
+            return;
+          }
+          for (const PlanBase* c : kids) {
+            self(self, c);
+          }
+        };
+        inspect_leaves(inspect_leaves, logical_plan.get());
+        if (has_vs_leaf && !has_non_vs_table_leaf) {
+          // #39665: post-filter VECTOR_SEARCH already materialized HNSW hits in
+          // OpenVectorScan during Prepare; drain now while `ctx` is live so the
+          // returned Executor never dereferences `ctx.txn_` after teardown.
+          vector<Row> drained;
+          QueryMemoryCharge drain_charge;
+          const Status drain_st = RunExceptionSafe(
+              [&]() -> Status {
+                RETURN_IF_FAIL(ctx.txn_.CheckStatementTimeout());
+                DataChunk batch;
+                while (exec->NextBatch(&batch, kDefaultVectorSize) > 0) {
+                  RETURN_IF_FAIL(ctx.txn_.CheckStatementTimeout());
+                  for (size_t i = 0; i < batch.Size(); ++i) {
+                    Row row = batch.RowAt(i);
+                    if (!drain_charge.TryAdd(EstimateRowBytes(row))) {
+                      return StatusError(
+                          SC::kMemoryLimitExceeded,
+                          "VECTOR_SEARCH result exceeds query memory budget");
+                    }
+                    drained.push_back(std::move(row));
+                  }
+                }
+                RETURN_IF_FAIL(exec->GetStatus());
+                return ctx.txn_.CheckStatementTimeout();
+              },
+              "VECTOR_SEARCH result exceeds query memory budget");
+          if (!drain_st.ok()) {
+            return Fail(&last_error_, drain_st.GetCode(),
+                        drain_st.GetMessage());
+          }
+          exec.reset();
+          class MaterializedVectorSearchExecutor final : public ExecutorBase {
+           public:
+            MaterializedVectorSearchExecutor(vector<Row> rows,
+                                             QueryMemoryCharge charge)
+                : inner_(std::move(rows)), charge_(std::move(charge)) {}
+            size_t NextBatch(DataChunk* dst, size_t max_rows) override {
+              const size_t n = inner_.NextBatch(dst, max_rows);
+              if (const Status s = inner_.GetStatus(); s != Status::kSuccess) {
+                FailWith(s);
+              }
+              if (n == 0 && max_rows > 0) {
+                charge_.ReleaseAll();
+              }
+              return n;
+            }
+            void Dump(std::ostream& o, int indent) const override {
+              o << Indent(indent) << "MaterializedVectorSearch";
+            }
+
+           private:
+            ValuesExecutor inner_;
+            QueryMemoryCharge charge_;
+          };
+          exec = Executor(make_shared<MaterializedVectorSearchExecutor>(
+              std::move(drained), std::move(drain_charge)));
+        }
+      }
       result_column_types_ = SchemaColumnTypes(logical_plan->GetSchema());
       result_columns_ = SchemaColumns(logical_plan->GetSchema());
       if (result_column_types_.size() == result_column_names_.size()) {
@@ -11301,7 +10993,8 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       const SC code = plan_or.GetStatus().GetCode();
       if (code == SC::kQueryCanceled || code == SC::kMemoryLimitExceeded ||
           code == SC::kNoSpace || code == SC::kInvalidArgument ||
-          code == SC::kAmbiguousQuery) {
+          code == SC::kAmbiguousQuery ||
+          (has_vector_search && code == SC::kNotExists)) {
         last_error_ = plan_or.GetStatus().GetMessage();
         return StatusOr<Executor>(plan_or.GetStatus());
       }
@@ -11312,7 +11005,8 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       sel.WithQueries().empty() && !HasSetOps(sel) && !sel.Sources().empty() &&
       rg::all_of(sel.Sources(), [](const SelSrc& s) {
         return !s.table.empty() && !s.query && !s.unnest && !s.is_lateral &&
-               s.using_columns.empty() && s.nested_sources.empty();
+               !s.vector_search.has_value() && s.using_columns.empty() &&
+               s.nested_sources.empty();
       });
   if (plain_direct_sources) {
     if (Status gc = ValidateGroupedSelectColumns(sel, ctx, &lifted, nullptr);
@@ -11348,6 +11042,56 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       return std::move(*res);
     }
     return ExecuteSetOperation(sel, ctx, derived_plan_out);
+  }
+  if (has_vector_search) {
+    // Fallback only when a non-VECTOR_SEARCH construct in the enclosing SELECT
+    // was declined by LowerSelectToLogicalNode: lift each VECTOR_SEARCH leaf
+    // into a flat derived subquery so the inner query still optimizes natively
+    // in Cascades. Guard against re-wrapping an already-bare single-source
+    // VECTOR_SEARCH derived subquery.
+    const bool is_bare_single_vs =
+        sel.Sources().size() == 1 &&
+        sel.Sources()[0].vector_search.has_value() &&
+        sel.Sources()[0].nested_sources.empty() && sel.WithQueries().empty() &&
+        !HasSetOps(sel) && !sel.WhereClause() && sel.GroupBy().empty() &&
+        !sel.Having() && !sel.Qualify() && sel.OrderBy().empty() &&
+        !sel.HasLimit() && sel.Offset() == 0 && !sel.Distinct() &&
+        !sel.HasDistinctOn();
+    if (derived_plan_out != nullptr && is_bare_single_vs) {
+      return Fail(&last_error_, SC::kNotImplemented,
+                  "VECTOR_SEARCH lowering failed");
+    }
+    bool rewrote_vs = false;
+    auto rewrite_vs_src = [&](auto& self, SelSrc& s) -> void {
+      if (s.vector_search.has_value()) {
+        const string eff_alias =
+            s.alias.empty() ? s.vector_search->table : s.alias;
+        auto inner = make_shared<SelStmt>();
+        SelSrc inner_src;
+        inner_src.table = s.vector_search->table;
+        inner_src.alias = eff_alias;
+        inner_src.vector_search = std::move(s.vector_search);
+        s.vector_search.reset();
+        inner->SetSources({std::move(inner_src)});
+        inner->SetSelectList(
+            {NamedExpr("", ColumnValueExp(CN(eff_alias, "*")))});
+        s.query = std::move(inner);
+        s.table.clear();
+        s.alias = eff_alias;
+        rewrote_vs = true;
+        return;
+      }
+      for (SelSrc& ns : s.nested_sources) {
+        self(self, ns);
+      }
+    };
+    vector<SelSrc> updated_vs_sources = sel.Sources();
+    for (SelSrc& s : updated_vs_sources) {
+      rewrite_vs_src(rewrite_vs_src, s);
+    }
+    if (rewrote_vs) {
+      sel.SetSources(std::move(updated_vs_sources));
+    }
   }
   const auto is_uncorr_vector_search = [](const SelSrc& s) -> bool {
     if (!s.vector_search.has_value()) {

@@ -53,6 +53,7 @@
 #include "plan/topn_plan.hpp"
 #include "plan/unnest_plan.hpp"
 #include "plan/values_plan.hpp"
+#include "plan/vector_search_plan.hpp"
 #include "plan/window_plan.hpp"
 namespace tinylamb {
 using namespace high_detail;
@@ -458,6 +459,8 @@ HighOp ImportOp(PlanKind kind) {
       return HighOp::kBitmapScan;
     case Kind::kMultiIndexCoveringScan:
       return HighOp::kMultiIndexCoveringScan;
+    case Kind::kVectorSearch:
+      return HighOp::kVectorScan;
     case Kind::kMinMaxIndex:
       return HighOp::kMinMaxIndex;
     case Kind::kValues:
@@ -606,6 +609,14 @@ HighScan ImportScan(const PlanBase& p) {
       const auto& scan = static_cast<const MultiIndexCoveringScanPlan&>(p);
       ranges(scan);
       s.covered = scan.CoveredSlots();
+      break;
+    }
+    case Kind::kVectorSearch: {
+      const auto& scan = static_cast<const VectorSearchPlan&>(p);
+      s.where = scan.PushedWhere();
+      s.vector_search = HighScan::VectorSearch{
+          scan.IndexName(), scan.QueryVector(), scan.TopK(), scan.EfSearch()};
+      capture_stats(scan.GetStats(), scan.GetSchema());
       break;
     }
     default:
@@ -764,6 +775,7 @@ size_t Importer::Add(const Plan& binding) {
     case Kind::kSkipScanDistinct:
     case Kind::kBitmapScan:
     case Kind::kMultiIndexCoveringScan:
+    case Kind::kVectorSearch:
       node.attrs = std::make_shared<HighScan>(ImportScan(*p));
       node.label = p->ToString();
       break;
@@ -842,6 +854,7 @@ size_t Importer::Add(const Plan& binding) {
       top.limit = ins.Limit();
       top.offset = ins.Offset();
       top.with_ties = ins.WithTies();
+      node.label = ins.ExplainLabel();
       input(ins.Child());
       break;
     }
