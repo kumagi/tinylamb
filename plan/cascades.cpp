@@ -783,45 +783,6 @@ SetopEqPlan BuildEqualityOnAllColumns(const Memo& memo, const LE& expr,
   return out;
 }
 
-}  // namespace
-
-std::optional<std::string> SingleUniqueKeyEquality(const Memo& memo,
-                                                   const Expr& pred,
-                                                   const std::string& r1,
-                                                   const std::string& r2,
-                                                   const std::string& urel) {
-  if (!pred) {
-    return std::nullopt;
-  }
-  const auto cs = SplitConjuncts(pred);
-  const auto eq = cs.size() == 1 ? MatchColEq(cs[0]) : std::nullopt;
-  if (!eq) {
-    return std::nullopt;
-  }
-  const auto& [c1, c2] = *eq;
-  const bool fwd = c1.schema == r1 && c2.schema == r2;
-  if ((!fwd && !(c1.schema == r2 && c2.schema == r1)) || c1.name != c2.name) {
-    return std::nullopt;
-  }
-  const Column* uc = FindCol(memo, urel, c1.name);
-  if (uc == nullptr || !uc->GetConstraint().IsUnique()) {
-    return std::nullopt;
-  }
-  const std::string& orel = urel == r1 ? r2 : r1;
-  if (memo.GetTableSchemas().contains(orel)) {
-    const Column* oc = FindCol(memo, orel, c1.name);
-    if (oc == nullptr || uc->Type() != oc->Type() ||
-        uc->IsUnsigned() != oc->IsUnsigned() ||
-        uc->GetCollation() != oc->GetCollation() ||
-        CollationOf(uc->GetCollation()) == Collation::kCaseInsensitive) {
-      return std::nullopt;
-    }
-  }
-  return c1.name;
-}
-
-namespace {
-
 template <typename EmitFn>
 void MatchTransferableFilter(const Expr& c, bool norm_eq_left, EmitFn&& emit) {
   if (!c) {

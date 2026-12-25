@@ -251,11 +251,6 @@ std::optional<Expression> RewriteThroughOutputs(
     const Expression& expr, const std::vector<NamedExpression>& outputs);
 std::optional<Expression> ResolveHavingThroughOutputs(
     const Expression& expr, const std::vector<NamedExpression>& outputs);
-std::optional<std::string> SingleUniqueKeyEquality(const Memo& memo,
-                                                   const Expression& pred,
-                                                   const std::string& r1,
-                                                   const std::string& r2,
-                                                   const std::string& urel);
 bool ValuesColumnCompatible(const Column& branch_col, const Column& first_col,
                             const Value* value);
 bool HavingConjunctRejectsUnmatchedGroup(const Expression& resolved_conjunct);
