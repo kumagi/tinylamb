@@ -3937,8 +3937,8 @@ Status PipelineRunner::EvaluateL1aWaveBoundary(
                 !spec.residual_predicate && jc.tuple_residual == nullptr &&
                 !jc.dynamic_filter_published && !jc.semi_intake_completed &&
                 jc.semi_probe_domain == nullptr && !jc.semi_probe_rescan &&
-                !jc.semi_reduction_active && rf_free &&
-                b_bytes_opt.has_value() && all_row_preserving(st.operators) &&
+                !jc.semi_reduction_active && b_bytes_opt.has_value() &&
+                all_row_preserving(st.operators) &&
                 all_row_preserving(matched_probe->ProbeOps());
             // When an L1a-flippable equi-inner build input turns out >= 2x
             // larger than estimated (or larger than estimated probe rows) and

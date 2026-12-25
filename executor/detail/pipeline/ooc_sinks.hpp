@@ -1586,7 +1586,8 @@ class OocAdaptiveHashProbeSource final : public PipelineSource {
     return emit_build_row_ids_ || emit_surrogate_ids_;
   }
   // L1a sealed equi-inner build-side flip (only before build/probe start and
-  // with no published/bound runtime filters).
+  // before any runtime filter is published; detaches stale DF/RPT bindings on
+  // flip while keeping GroupJoinFuse/SurrogateDim/residuals fail-closed).
   bool FlipSealedEquiInnerBuildSide(
       std::shared_ptr<PipelineSource>& build_src,
       std::vector<std::shared_ptr<PipelineOperator>>& build_ops);

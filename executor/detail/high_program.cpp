@@ -5242,6 +5242,18 @@ void HighProgram::BindPartitionChains() {
 void HighProgram::BindBlockingStages() {
   for (size_t i = 0; i < nodes_.size(); ++i) {
     auto& node = nodes_[i];
+    if (const auto& join = node.Join();
+        join != nullptr && !join->allow_build_side_flip &&
+        join->dynamic_filter && join->kind == JoinKind::kInner &&
+        !join->lookup && !join->nested_loop && !join->semi_reduction &&
+        !node.predicate && node.inputs.size() == 2 &&
+        !node.inputs[0].keys.empty() &&
+        node.inputs[0].keys.size() == node.inputs[1].keys.size() &&
+        std::ranges::none_of(join->null_safe, [](bool safe) { return safe; })) {
+      auto updated = std::make_shared<HighJoin>(*join);
+      updated->allow_build_side_flip = true;
+      node.attrs = std::move(updated);
+    }
     node.singleton_identity = node.inputs.size() == 1 &&
                               Cardinality(node.inputs.front().producer)
                                       .upper_bound.value_or(SIZE_MAX) <= 1 &&

@@ -11583,11 +11583,7 @@ bool OocAdaptiveHashProbeSource::FlipSealedEquiInnerBuildSide(
       spec.kind != JoinKind::kInner || jc.any_null_safe ||
       spec.repeat.has_value() || spec.semi_reduction ||
       spec.surrogate_dim_spec.has_value() || spec.residual_predicate ||
-      jc.tuple_residual != nullptr ||
-      spec.runtime_filter_probe_target != nullptr ||
-      spec.runtime_filter_probe_col.has_value() ||
-      !spec.runtime_filter_bindings.empty() ||
-      spec.semi_build_rf_target != nullptr) {
+      jc.tuple_residual != nullptr) {
     return false;
   }
   const auto& bcols = BuildCols(spec);
@@ -11637,6 +11633,20 @@ bool OocAdaptiveHashProbeSource::FlipSealedEquiInnerBuildSide(
   }
 
   spec.build_left = !spec.build_left;
+  // Detach stale DF/RPT targets bound to the pre-flip orientation so
+  // OocHashBuildSink::Finalize never pushes a mismatched filter to the old
+  // probe scan after the sides are swapped.
+  if (spec.runtime_filter_probe_target != nullptr ||
+      spec.runtime_filter_probe_col.has_value() ||
+      !spec.runtime_filter_bindings.empty() ||
+      spec.semi_build_rf_target != nullptr) {
+    spec.dynamic_filter = false;
+    spec.runtime_filter_probe_target.reset();
+    spec.runtime_filter_probe_col.reset();
+    spec.runtime_filter_bindings.clear();
+    spec.semi_build_rf_target.reset();
+    spec.semi_build_rf_col = 0;
+  }
   if (update_layout) {
     jc.output_layout = std::move(new_layout);
   }

@@ -22928,5 +22928,267 @@ TEST(PipelineP3bTest, GraceParallelTightGrantFirstRowReservationStress) {
   }
 }
 
+TEST(PipelineP3bTest,
+     L1aFlipWithDynamicFilterAndRptBindingsDetachesStaleRfAndMatchesOracle) {
+  struct RfSpySource final : public PipelineSource {
+    size_t attach_calls{0};
+    Status Open(PipelineContext*) override { return Status::kSuccess; }
+    StatusOr<bool> NextTile(PipelineContext*, TileArena&, TileView*,
+                            size_t) override {
+      return false;
+    }
+    bool AttachRuntimeFilter(const std::shared_ptr<const RuntimeFilterGroup>&,
+                             slot_t, ValueType) override {
+      ++attach_calls;
+      return true;
+    }
+    std::string Describe() const override { return "RfSpy"; }
+  };
+
+  const Schema ls(
+      "l", {Column("k", ValueType::kInt64), Column("lv", ValueType::kInt64),
+            Column("pad", ValueType::kVarChar)});
+  const Schema rs(
+      "r", {Column("k", ValueType::kInt64), Column("rv", ValueType::kInt64)});
+  std::vector<Row> left_rows;
+  for (int64_t i = 0; i < 600; ++i) {
+    left_rows.push_back(
+        Row({Value(i), Value(i * 3), Value(std::string(64, 'l'))}));
+  }
+  std::vector<Row> right_rows;
+  for (int64_t i = 0; i < 20; ++i) {
+    right_rows.push_back(Row({Value(i * 10), Value(i * 7)}));
+  }
+  auto by_cols = [](const Row& a, const Row& b) {
+    for (size_t i = 0; i < std::min(a.Size(), b.Size()); ++i) {
+      if (a[i] != b[i]) return a[i] < b[i];
+    }
+    return a.Size() < b.Size();
+  };
+
+  auto run_join = [&](bool allow_flip, bool attach_rf, bool* flipped_out,
+                      std::shared_ptr<RfSpySource>* spy_out,
+                      std::shared_ptr<OocHashJoinContext>* ctx_out) {
+    auto left_done = std::make_shared<DeferredPipelineSource>("LeftSealed");
+    auto right_done = std::make_shared<DeferredPipelineSource>("RightSealed");
+    auto spy = std::make_shared<RfSpySource>();
+    OocHashJoinSpec spec;
+    spec.left_schema = ls;
+    spec.right_schema = rs;
+    spec.left_cols = {0};
+    spec.right_cols = {0};
+    spec.kind = JoinKind::kInner;
+    spec.build_left = true;
+    spec.allow_build_side_flip = allow_flip;
+    spec.dynamic_filter = attach_rf;
+    if (attach_rf) {
+      spec.runtime_filter_probe_target = spy;
+      spec.runtime_filter_probe_col = 0;
+      spec.runtime_filter_bindings.push_back(
+          OocHashJoinSpec::RuntimeFilterBinding{
+              .key_index = 0,
+              .probe_leaf_col = 0,
+              .probe_type = ValueType::kInt64,
+              .probe_target = spy,
+          });
+      spec.semi_build_rf_target = spy;
+      spec.semi_build_rf_col = 0;
+    }
+    auto jctx = std::make_shared<OocHashJoinContext>(std::move(spec));
+    auto build_sink = std::make_shared<OocHashBuildSink>(jctx, "BuildLeft");
+    auto probe_src = std::make_shared<OocAdaptiveHashProbeSource>(
+        jctx, right_done, std::vector<std::shared_ptr<PipelineOperator>>{},
+        "HashJoin");
+    EXPECT_TRUE(probe_src->BindOutputColumns({0, 1, 4}, 5));
+
+    PipelineGraph g;
+    g.output_schema = Schema(
+        "out", {Column("k", ValueType::kInt64), Column("lv", ValueType::kInt64),
+                Column("rv", ValueType::kInt64)});
+    g.requested_dop = 1;
+    g.stages.push_back(
+        PipelineStage{.id = 0,
+                      .name = "SealLeft",
+                      .source = std::make_shared<RowVectorSource>(left_rows),
+                      .operators = {},
+                      .sink = std::make_shared<OocDistinctSink>(
+                          ls, std::vector<slot_t>{}, "DistinctLeft"),
+                      .output_binding = left_done});
+    g.stages.push_back(
+        PipelineStage{.id = 1,
+                      .name = "SealRight",
+                      .source = std::make_shared<RowVectorSource>(right_rows),
+                      .operators = {},
+                      .sink = std::make_shared<OocDistinctSink>(
+                          rs, std::vector<slot_t>{}, "DistinctRight"),
+                      .output_binding = right_done});
+    g.stages.push_back(PipelineStage{.id = 2,
+                                     .name = "Build",
+                                     .source = left_done,
+                                     .operators = {},
+                                     .sink = build_sink,
+                                     .output_binding = nullptr});
+    g.stages.push_back(PipelineStage{.id = 3,
+                                     .name = "Probe",
+                                     .source = probe_src,
+                                     .operators = {},
+                                     .sink = nullptr,
+                                     .output_binding = nullptr});
+    PipelineExecutor exec(nullptr, std::move(g));
+    std::vector<Row> rows = DrainExecutor(&exec);
+    EXPECT_EQ(exec.GetStatus(), Status::kSuccess);
+    std::sort(rows.begin(), rows.end(), by_cols);
+    if (flipped_out) {
+      *flipped_out = std::ranges::any_of(
+          exec.Metrics().l1a_records, [](const L1aReoptRecord& r) {
+            return r.action == "flip_build_side" && r.decision == "adopted";
+          });
+    }
+    if (spy_out) *spy_out = spy;
+    if (ctx_out) *ctx_out = jctx;
+    return rows;
+  };
+
+  bool oracle_flipped = false;
+  const std::vector<Row> oracle =
+      run_join(/*allow_flip=*/false, /*attach_rf=*/false, &oracle_flipped,
+               nullptr, nullptr);
+  EXPECT_FALSE(oracle_flipped);
+
+  bool rf_flipped = false;
+  std::shared_ptr<RfSpySource> spy;
+  std::shared_ptr<OocHashJoinContext> rf_ctx;
+  const std::vector<Row> flipped_rows = run_join(
+      /*allow_flip=*/true, /*attach_rf=*/true, &rf_flipped, &spy, &rf_ctx);
+
+  EXPECT_TRUE(rf_flipped);
+  EXPECT_EQ(flipped_rows, oracle);
+  ASSERT_NE(rf_ctx, nullptr);
+  EXPECT_FALSE(rf_ctx->spec.build_left);
+  EXPECT_FALSE(rf_ctx->spec.dynamic_filter);
+  EXPECT_EQ(rf_ctx->spec.runtime_filter_probe_target, nullptr);
+  EXPECT_TRUE(rf_ctx->spec.runtime_filter_bindings.empty());
+  EXPECT_EQ(rf_ctx->spec.semi_build_rf_target, nullptr);
+  ASSERT_NE(spy, nullptr);
+  EXPECT_EQ(spy->attach_calls, 0U);
+
+  // SurrogateDim and GroupJoinFuse must stay fail-closed even with DF targets.
+  OocHashJoinSpec sdim_spec;
+  sdim_spec.left_schema = ls;
+  sdim_spec.right_schema = rs;
+  sdim_spec.left_cols = {0};
+  sdim_spec.right_cols = {0};
+  sdim_spec.kind = JoinKind::kInner;
+  sdim_spec.build_left = true;
+  sdim_spec.allow_build_side_flip = true;
+  sdim_spec.dynamic_filter = true;
+  sdim_spec.runtime_filter_probe_target = spy;
+  sdim_spec.runtime_filter_probe_col = 0;
+  sdim_spec.surrogate_dim_spec = OocHashJoinSpec::SurrogateDimSpec{};
+  auto sdim_ctx = std::make_shared<OocHashJoinContext>(std::move(sdim_spec));
+  auto sdim_probe = std::make_shared<OocAdaptiveHashProbeSource>(
+      sdim_ctx, std::make_shared<RowVectorSource>(right_rows),
+      std::vector<std::shared_ptr<PipelineOperator>>{}, "SdimJoin");
+  std::shared_ptr<PipelineSource> bsrc =
+      std::make_shared<RowVectorSource>(left_rows);
+  std::vector<std::shared_ptr<PipelineOperator>> bops;
+  EXPECT_FALSE(sdim_probe->FlipSealedEquiInnerBuildSide(bsrc, bops));
+  EXPECT_TRUE(sdim_ctx->spec.build_left);
+  sdim_ctx->spec.surrogate_dim_spec.reset();
+  sdim_probe->EnableSurrogateIdEmission(true);
+  EXPECT_FALSE(sdim_probe->FlipSealedEquiInnerBuildSide(bsrc, bops));
+  EXPECT_TRUE(sdim_ctx->spec.build_left);
+  sdim_probe->EnableSurrogateIdEmission(false);
+  sdim_probe->EnableBuildRowIdEmission(true);
+  EXPECT_FALSE(sdim_probe->FlipSealedEquiInnerBuildSide(bsrc, bops));
+  EXPECT_TRUE(sdim_ctx->spec.build_left);
+}
+
+TEST(PipelineP3bTest, L1aSqlEndToEndFlipWithDynamicFilterMatchesOracle) {
+  const std::string db_name = "p5_l1a_df_sql_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  const ScopeExit db_cleanup([&db] { db->DeleteAll(); });
+  SqlEngine eng(*db);
+  auto run = [&](const std::string& sql) {
+    TransactionContext tx = db->BeginContext();
+    auto exec_or = eng.Prepare(tx, sql);
+    ASSERT_TRUE(exec_or.HasValue()) << sql << ": " << exec_or.GetStatus();
+    (void)DrainExecutor(exec_or.Value().get());
+    ASSERT_EQ(exec_or.Value()->GetStatus(), Status::kSuccess) << sql;
+    ASSERT_EQ(tx.PreCommit(), Status::kSuccess) << sql;
+  };
+  run("CREATE TABLE df_a (id INT64 PRIMARY KEY, k INT64 NOT NULL, "
+      "k1 INT64 NOT NULL, k2 INT64 NOT NULL, v INT64 NOT NULL)");
+  run("CREATE TABLE df_b (id INT64 PRIMARY KEY, k1 INT64 NOT NULL, "
+      "k2 INT64 NOT NULL)");
+  run("CREATE TABLE df_r (id INT64 PRIMARY KEY, k INT64 NOT NULL, "
+      "tag INT64 NOT NULL, w INT64 NOT NULL)");
+  constexpr int kNd = 100;
+  std::ostringstream ins_a;
+  ins_a << "INSERT INTO df_a VALUES ";
+  for (int i = 0; i < 4000; ++i) {
+    if (i > 0) ins_a << ",";
+    ins_a << "(" << i << "," << i << "," << (i % kNd) << "," << (i % kNd) << ","
+          << ((i % 37) + 1) << ")";
+  }
+  run(ins_a.str());
+  std::ostringstream ins_b;
+  ins_b << "INSERT INTO df_b VALUES ";
+  for (int j = 0; j < 200; ++j) {
+    if (j > 0) ins_b << ",";
+    ins_b << "(" << j << "," << (j % kNd) << "," << (j % kNd) << ")";
+  }
+  run(ins_b.str());
+  std::ostringstream ins_r;
+  ins_r << "INSERT INTO df_r VALUES ";
+  for (int j = 0; j < 2000; ++j) {
+    if (j > 0) ins_r << ",";
+    ins_r << "(" << j << "," << j << "," << (j % 2 == 0 ? 1 : 0) << ","
+          << ((j % 23) + 1) << ")";
+  }
+  run(ins_r.str());
+  run("ANALYZE TABLE df_a");
+  run("ANALYZE TABLE df_b");
+  run("ANALYZE TABLE df_r");
+
+  const std::string sql =
+      "SELECT ls.k, ls.sv, rs.sw "
+      "FROM (SELECT a.k, SUM(a.v) AS sv FROM df_a a "
+      "JOIN df_b b ON a.k1 = b.k1 AND a.k2 = b.k2 GROUP BY a.k) ls "
+      "JOIN (SELECT k, SUM(w) AS sw FROM df_r WHERE tag = 1 GROUP BY k) rs "
+      "ON ls.k = rs.k ORDER BY ls.k";
+
+  auto ro = db->BeginReadOnlyContext();
+  auto exp_or = eng.Prepare(ro, "EXPLAIN ANALYZE " + sql);
+  ASSERT_TRUE(exp_or.HasValue()) << exp_or.GetStatus();
+  const auto exp_rows = DrainExecutor(exp_or.Value().get());
+  ASSERT_EQ(exp_or.Value()->GetStatus(), Status::kSuccess);
+  auto res_or = eng.Prepare(ro, sql);
+  ASSERT_TRUE(res_or.HasValue()) << res_or.GetStatus();
+  const auto actual = DrainExecutor(res_or.Value().get());
+  ASSERT_EQ(res_or.Value()->GetStatus(), Status::kSuccess);
+  ASSERT_EQ(ro.Abort(), Status::kSuccess);
+
+  std::string full_explain;
+  for (const auto& r : exp_rows) {
+    if (r.Size() > 0 && !r[0].IsNull()) {
+      full_explain.append(r[0].AsStringView());
+      full_explain.push_back('\n');
+    }
+  }
+  ASSERT_EQ(actual.size(), 1000U);
+  for (int m = 0; m < 1000; ++m) {
+    const int k = m * 2;
+    EXPECT_EQ(actual[m][0].AsInt64(), k);
+    EXPECT_EQ(actual[m][1].AsInt64(), 2 * ((k % 37) + 1));
+    EXPECT_EQ(actual[m][2].AsInt64(), (k % 23) + 1);
+  }
+  EXPECT_NE(full_explain.find("plan_version=2"), std::string::npos)
+      << full_explain;
+  EXPECT_NE(full_explain.find("l1a_reopt[gen=2]"), std::string::npos)
+      << full_explain;
+}
+
 }  // namespace
 }  // namespace tinylamb
