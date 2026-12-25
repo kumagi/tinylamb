@@ -11,7 +11,7 @@
 - 第2部のファイルパスは `part2-rules/<種別>/<rule-name>.md`(表では種別列で省略)。
 - 分類(A〜K など)は暫定。執筆時に前後してもよい(AGENTS.md §11)。
 
-進捗サマリ: 全 186 ファイル（基礎編 7、第 2 部 177、管理文書 2。2026-12-23 Phase 3 `3-C.7` — `opt/unified-v3@a7f3dbab` 照合）の原稿を保持。現行コードの登録数は **16 論理 CBO**（うち 2 本は Wave D 単一 Memo / UNION+AGG 待ち）**+ Stage 1a RBO 7 パス + Stage 1b RBO 17 パス・25 物理・54 式**ルールです（全件一覧と旧名からの統合対応は[ルール監査](../optimizer_rule_audit.md)を参照）。第 2 部の個別章（`part2-rules/`）は統合・撤去前の設計・解説資料を含みます（`batch_nested_loop{,_outer}.md`・`sort_external_merge.md` および `3-C.7` で統合/撤去された旧登録章は retired / 解説資料として保持）。
+進捗サマリ: 全 186 ファイル（基礎編 7、第 2 部 177、管理文書 2。2026-12-23 Phase 3 `3-C.7` — `opt/unified-v3@a7f3dbab` 照合）の原稿を保持。現行コードの登録数は **17 論理 CBO**（うち 2 本は Wave D 単一 Memo / UNION+AGG 待ち）**+ Stage 1a RBO 7 パス + Stage 1b RBO 17 パス・25 物理・54 式**ルールです（全件一覧と旧名からの統合対応は[ルール監査](../optimizer_rule_audit.md)を参照）。第 2 部の個別章（`part2-rules/`）は統合・撤去前の設計・解説資料を含みます（`batch_nested_loop{,_outer}.md`・`sort_external_merge.md` および `3-C.7` で統合/撤去された旧登録章は retired / 解説資料として保持）。
 2026-09-20 に全原稿の日本語を再点検し、敬体の統一、重複の削除、直訳調・冗長表現の修正を実施した。内容とコード引用のレビュー状況は、以下の表にある各章の状態で管理する。
 
 ## 第1部 基礎編(`part1-foundations/`)
@@ -46,7 +46,7 @@
 - [limit_prefix_ordered_window](part2-rules/logical/limit_prefix_ordered_window.md)
 - [json_family_constant_fold](part2-rules/expression/json_family_constant_fold.md)
 
-### 論理 CBO Rule(16 本; Stage 1a 7 パス + Stage 1b 17 パスは [optimizer_rule_audit.md](../optimizer_rule_audit.md) 参照)
+### 論理 CBO Rule(17 本; Stage 1a 7 パス + Stage 1b 17 パスは [optimizer_rule_audit.md](../optimizer_rule_audit.md) 参照)
 
 | Rule 名 | 分類 | 状態 |
 |---|---|---|
@@ -73,6 +73,7 @@
 | `aggregate_union_transpose` | F 集約（Wave D UNION+AGG 待ち；旧 `disjoint_union_group_by_bypass` 統合） | draft |
 | `self_join_agg_to_window` | G ウィンドウ（Wave D 待ち） | [draft](part2-rules/logical/self_join_agg_to_window.md) |
 | `eager_distinct_below_join` | F 集約（旧 `distinct_eager_over_join` + `eager_distinct_fact_keys_before_join` 統合） | draft |
+| `eager_distinct_agg_below_join` | F 集約（W3-A 追加） | 未執筆 |
 
 *(Stage 1a RBO 7 パス（`plan/optimizer.cpp`）: `outer_join_reduce`, `unused_join_elim`, `scalar_and_filter_simplify`, `equivalence_class_propagate`, `order_by_normalize`, `outer_join_on_pushdown`, `disjunctive_envelope`。Stage 1b RBO 17 パス（`plan/normalize/rbo_passes.cpp`）: `apply_decorrelate`, `simplify_selections_and_joins`, `outer_join_reduce_tree`, `normalize_right_outer_join`, `outer_to_anti`, `push_filter_through_ops`, `push_filter_to_scan`, `tree_equivalence_propagate`, `simplify_projections`, `simplify_aggregates`, `eliminate_redundant_distinct`, `simplify_sorts_and_limits`, `push_limit_topn_through_proj`, `push_limit_topn_through_union_all`, `push_limit_topn_through_join`, `simplify_and_schedule_windows`, `simplify_setops_unnest_cte`。旧 62 本の論理 RBO 章 `part2-rules/logical/*.md` は Stage 1b の解説資料として保持。撤去済み: `dynamic_filter_pushdown_join`、`filter_aggregate_pushdown`、スカラー 6 本、CD-C 影の 5 本＋`distinct_and_group_by_interchange`。)*
 

@@ -583,3 +583,9 @@ WHERE b < a AND a <= 100;
 -- @query cr_join_disjunction_union_all tags=cascades,join,or
 SELECT COUNT(*), SUM(t_fk.v)
 FROM dim JOIN t_fk ON dim.k = t_fk.k OR dim.w = t_fk.v;
+
+-- @query cr_eager_distinct_agg_below_join tags=cascades,join,agg,distinct
+SELECT dim.region, COUNT(DISTINCT t.a), MAX(t.b)
+FROM t JOIN dim ON t.k = dim.k
+WHERE dim.w < 600
+GROUP BY dim.region;

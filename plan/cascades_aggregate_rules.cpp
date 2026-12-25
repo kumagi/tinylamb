@@ -1605,6 +1605,117 @@ void EagerDistinctBelowJoin(const Bindings& bd, Memo& m, GId g,
   });
 }
 
+// Columns a DISTINCT below a join may fold without changing what any
+// expression above it observes: no DOUBLE (-0.0 / 0.0 and NaN payloads fold
+// into one representative that `1/x` or a cast can tell apart) and no
+// case-insensitive collation ('a' / 'A' fold, but a binary predicate or
+// MIN / MAX above can tell them apart).
+bool DistinctFoldSafeColumn(const Memo& m, const Col& c) {
+  const auto t = ResolveMemoColumnType(m, c);
+  return t.has_value() && *t != VT::kDouble && *t != VT::kNull &&
+         *t != VT::kArray && *t != VT::kStruct &&
+         !ColumnHasNonBinaryCollation(m, c);
+}
+
+// eager_distinct_agg_below_join: an aggregation whose every aggregate is
+// multiplicity-insensitive (COUNT / SUM / AVG (DISTINCT), MIN, MAX, ...) over
+// an inner-join tree only observes the SET of joined value combinations, so a
+// single-relation leaf may be replaced by DISTINCT over the columns the joins
+// on its path and the aggregation read from it (Yan-Larson eager distinct;
+// the shape of COUNT(DISTINCT x) over a fact-dimension join). Exact for 3VL:
+// DISTINCT keeps one representative per NULL-equal row, every predicate and
+// aggregate argument sees the same value combinations, so the set of
+// evaluated values (and any error) is unchanged; DOUBLE / non-binary columns
+// stay out (see DistinctFoldSafeColumn).
+void EagerDistinctAggBelowJoin(const Bindings& bd, Memo& m, GId g,
+                               const LE& expr) {
+  const GId in_id = bd.at("input");
+  if (in_id == g || expr.target_list.empty() ||
+      Tagged(m, in_id, "eager_distinct_agg_post_j:") ||
+      Tagged(m, in_id, "eager_distinct_agg_post_proj:") ||
+      rg::any_of(expr.target_list, [](const NE& t) { return !t.expression; })) {
+    return;
+  }
+  bool ok = true;
+  AggVec aggs;
+  std::vector<Col> agg_cols;
+  auto visit = [&](const Expr& e) {
+    if (!e) {
+      ok = false;
+      return;
+    }
+    CollectAggregatesAndValidate(e, &aggs, &ok);
+    for (const Col& c : e->TouchedColumns()) {
+      if (c.schema.empty() || c.name.empty() || c.name == "*") {
+        ok = false;
+      } else if (!Has(agg_cols, c)) {
+        agg_cols.push_back(c);
+      }
+    }
+  };
+  rg::for_each(expr.grouping_sets, visit);
+  rg::for_each(expr.partition_by, visit);
+  rg::for_each(expr.target_list, visit, &NE::expression);
+  if (HasPred(expr)) {
+    visit(*expr.predicate);
+  }
+  if (!ok || !rg::all_of(aggs, [](const AggregateExpression* a) {
+        return IsMultiplicityInsensitiveAggregate(*a);
+      })) {
+    return;
+  }
+  const Bld b{m, g};
+  size_t emitted = 0;
+  auto walk_from = [&](GId jroot, const LE* pass_proj) {
+    std::unordered_set<GId> on_path{g};
+    if (jroot != in_id) {
+      on_path.insert(in_id);
+    }
+    WalkInnerJoinLeaves(
+        m, std::move(on_path), jroot, "eager_distinct_agg_post_j:", emitted,
+        [&](const std::vector<JoinStep>& path, GId fid) {
+          if (Tagged(m, fid, "eager_distinct_fact:") ||
+              HasOp(m, fid, Op::kDistinct)) {
+            return;
+          }
+          const Str frel = m.Get(fid).relations[0];
+          auto fkeys = PathJoinColumns(m, path, frel);
+          if (!fkeys) {
+            return;
+          }
+          for (const Col& c : agg_cols) {
+            if (c.schema == frel && !Has(*fkeys, c)) {
+              fkeys->push_back(c);
+            }
+          }
+          if (fkeys->empty() || !rg::all_of(*fkeys, [&](const Col& c) {
+                return DistinctFoldSafeColumn(m, c);
+              })) {
+            return;
+          }
+          GId cur = DistinctLeafAndRejoin(b, m, path, fid, std::move(*fkeys),
+                                          "eager_distinct_agg_post_j:");
+          if (cur != kInvalidGroup && pass_proj != nullptr) {
+            cur =
+                b.Derive(m.Get(in_id).relations,
+                         "eager_distinct_agg_post_proj:" + GroupIdsTag({cur}) +
+                             TargetListFingerprint(pass_proj->target_list),
+                         WithChild(*pass_proj, cur), {in_id}, true);
+          }
+          if (cur != kInvalidGroup) {
+            b.Emit(WithChild(expr, cur));
+            ++emitted;
+          }
+        });
+  };
+  walk_from(in_id, nullptr);
+  ForEachOp(m, in_id, Op::kProjection, 1, [&](const LE& proj) {
+    if (IsPassThroughColProj(m, in_id, proj)) {
+      walk_from(proj.children[0], &proj);
+    }
+  });
+}
+
 }  // namespace
 
 void RegisterAggregateAndDistinctRules(RuleSet& built) {
@@ -1618,6 +1729,7 @@ void RegisterAggregateAndDistinctRules(RuleSet& built) {
   add("aggregate_union_transpose", ai, &AggUnionTranspose);
   add("self_join_agg_to_window", Projection(in), &SelfJoinAggToWin);
   add("eager_distinct_below_join", Distinct(in), &EagerDistinctBelowJoin);
+  add("eager_distinct_agg_below_join", ai, &EagerDistinctAggBelowJoin);
 }
 
 }  // namespace tinylamb::cascades::rule_detail

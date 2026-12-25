@@ -2586,7 +2586,7 @@ TEST(CascadesTest, EliminateTrueSelectionCopiesChildScan) {
 
 TEST(CascadesTest, DefaultRulesIncludePredicateAndProjectionTransforms) {
   const RuleSet& rules = RuleSet::Default();
-  const std::array<const char*, 16> expected_cbo = {
+  const std::array<const char*, 17> expected_cbo = {
       "join_enumeration",
       "join_commutativity",
       "full_outer_join_decomposition",
@@ -2596,6 +2596,7 @@ TEST(CascadesTest, DefaultRulesIncludePredicateAndProjectionTransforms) {
       "join_disjunction_to_union_all",
       "push_projection_through_join",
       "eager_distinct_below_join",
+      "eager_distinct_agg_below_join",
       "eager_aggregation_over_join",
       "inner_join_to_semijoin_idempotent_aggs",
       "aggregate_union_transpose",
@@ -3472,6 +3473,34 @@ TEST_F(CascadesRuleParityTest, JoinDisjunctionToUnionAllKeepsBagSemantics) {
   EXPECT_FALSE(ExpectParity(std::string(kRule),
                             "SELECT p.id, q.id FROM p JOIN q "
                             "ON p.k1 = q.k1 OR p.v > 2"));
+}
+
+TEST_F(CascadesRuleParityTest, EagerDistinctAggBelowJoinKeepsResults) {
+  const std::string rule = "eager_distinct_agg_below_join";
+  for (const std::string& sql : {
+           std::string("SELECT dm.cat, COUNT(DISTINCT fx.v) FROM fx JOIN dm "
+                       "ON fx.k = dm.k GROUP BY dm.cat"),
+           std::string("SELECT dm.region, MIN(fx.v), MAX(fx.r), "
+                       "COUNT(DISTINCT fx.v) FROM fx JOIN dm ON fx.k = dm.k "
+                       "GROUP BY dm.region"),
+           std::string("SELECT COUNT(DISTINCT p.v), SUM(DISTINCT q.w) FROM p "
+                       "JOIN q ON p.k1 = q.k1"),
+           std::string("SELECT q.k2, AVG(DISTINCT p.v) FROM p JOIN q "
+                       "ON p.k1 = q.k1 GROUP BY q.k2"),
+           std::string("SELECT dm.cat, COUNT(DISTINCT p.s) FROM p JOIN q "
+                       "ON p.k1 = q.k1 JOIN dm ON q.k2 = dm.k GROUP BY dm.cat"),
+       }) {
+    EXPECT_TRUE(ExpectParity(rule, sql)) << sql;
+  }
+  // COUNT(*) observes multiplicity; DOUBLE keys fold -0.0 / 0.0 and NaN.
+  for (const std::string& sql : {
+           std::string("SELECT dm.cat, COUNT(*), COUNT(DISTINCT fx.v) FROM fx "
+                       "JOIN dm ON fx.k = dm.k GROUP BY dm.cat"),
+           std::string("SELECT dm.cat, COUNT(DISTINCT fx.x) FROM fx JOIN dm "
+                       "ON fx.k = dm.k GROUP BY dm.cat"),
+       }) {
+    EXPECT_FALSE(ExpectParity(rule, sql)) << sql;
+  }
 }
 
 }  // namespace tinylamb
