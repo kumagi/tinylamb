@@ -2,6 +2,7 @@
 #ifndef TINYLAMB_EXECUTOR_DETAIL_OOC_SWC_BUFFER_HPP
 #define TINYLAMB_EXECUTOR_DETAIL_OOC_SWC_BUFFER_HPP
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -11,6 +12,7 @@
 #include <memory>
 #include <new>
 #include <optional>
+#include <span>
 
 #if defined(__SSE2__)
 #include <emmintrin.h>
@@ -211,6 +213,77 @@ class SwcPartitionScatter {
   std::unique_ptr<Line[]> lines_;
   std::array<uint8_t, kFanout> counts_{};
 };
+
+// Shared L8b 64-byte SWC radix scatter helper over physical row indices for
+// columnar TileView spill (`RecursivePartitioner`, `GraceBucketRef`).
+// Rows with `bucket_ids[i] == kSwcSkipBucket` are skipped (e.g., Grace bloom
+// filter rejections). `counts_out` and `cursor_buf` must each hold at least
+// `fanout + 1` elements; `scattered_out` must hold at least `bucket_ids.size()`
+// elements. Returns total kept rows written into `scattered_out`.
+inline constexpr size_t kMaxSwcRadixFanout = 64;
+inline constexpr size_t kSwcRadixMinRows = 128;
+inline constexpr size_t kSwcRadixNtThresholdBytes = size_t{4} << 20;
+inline constexpr uint32_t kSwcSkipBucket = std::numeric_limits<uint32_t>::max();
+
+[[nodiscard]] inline size_t ScatterRowIndicesWithSwc(
+    size_t fanout, std::span<const uint32_t> bucket_ids,
+    std::span<const uint32_t> phys_rows, QueryMemoryGrant* grant,
+    size_t* counts_out, size_t* cursor_buf, uint32_t* scattered_out,
+    bool* used_swc_out = nullptr) noexcept {
+  if (used_swc_out != nullptr) *used_swc_out = false;
+  if (fanout == 0 || bucket_ids.empty() ||
+      phys_rows.size() < bucket_ids.size() || counts_out == nullptr ||
+      cursor_buf == nullptr || scattered_out == nullptr) {
+    if (counts_out != nullptr && fanout > 0) {
+      std::fill_n(counts_out, fanout + 1, size_t{0});
+    }
+    return 0;
+  }
+  const size_t n = bucket_ids.size();
+  std::fill_n(counts_out, fanout + 1, size_t{0});
+  size_t kept = 0;
+  for (size_t i = 0; i < n; ++i) {
+    const uint32_t b = bucket_ids[i];
+    if (b == kSwcSkipBucket || b >= fanout) continue;
+    ++counts_out[b + 1];
+    ++kept;
+  }
+  if (kept == 0) {
+    return 0;
+  }
+  for (size_t b = 0; b < fanout; ++b) {
+    counts_out[b + 1] += counts_out[b];
+  }
+  std::copy_n(counts_out, fanout + 1, cursor_buf);
+
+  bool used_swc = false;
+  if (fanout <= kMaxSwcRadixFanout && kept >= kSwcRadixMinRows) {
+    std::optional<QueryMemoryGrant::LocalBatchCache> swc_cache;
+    if (SwcPolicy::TryReserve(1, fanout, grant, &swc_cache)) {
+      const bool use_nt = kept * sizeof(uint32_t) >= kSwcRadixNtThresholdBytes;
+      SwcPartitionScatter<uint32_t, kMaxSwcRadixFanout> swc(scattered_out,
+                                                            cursor_buf, use_nt);
+      if (swc.Init()) {
+        for (size_t i = 0; i < n; ++i) {
+          const uint32_t b = bucket_ids[i];
+          if (b == kSwcSkipBucket || b >= fanout) continue;
+          swc.Push(b, phys_rows[i]);
+        }
+        swc.FlushRange(fanout);
+        used_swc = true;
+      }
+    }
+  }
+  if (!used_swc) {
+    for (size_t i = 0; i < n; ++i) {
+      const uint32_t b = bucket_ids[i];
+      if (b == kSwcSkipBucket || b >= fanout) continue;
+      scattered_out[cursor_buf[b]++] = phys_rows[i];
+    }
+  }
+  if (used_swc_out != nullptr) *used_swc_out = used_swc;
+  return kept;
+}
 
 }  // namespace tinylamb::ooc
 

@@ -10644,31 +10644,95 @@ Status OocGroupAggSink::TransitionNonCombinableToSpill(PipelineContext* ctx) {
   opts.spill_store = &ctx->spill_store;
   opts.memory_budget_bytes = budget_bytes_;
   opts.grant = &ctx->grant;
-  auto candidate = std::make_unique<RecursivePartitioner>(
-      opts, [this](const Row& raw) -> uint64_t {
-        Row key;
-        Status st = ExtractCanonicalGroupKeys(raw, &key);
-        if (st != Status::kSuccess) {
-          // The hash functor cannot return Status. Remember the first failure
-          // so Finalize surfaces it instead of producing a wrong grouping.
-          if (partition_key_status_.ok()) {
-            partition_key_status_ = st;
-          }
-          return 0;
-        }
-        return HashGroupKeyRow(key);
+  const bool grant_allows_tile =
+      ctx == nullptr || ctx->grant.Unlimited() ||
+      ctx->grant.GrantedBytes() >= (size_t{64} << 10);
+  const bool can_tile_spill =
+      CanUseTileSpill(budget_bytes_) && grant_allows_tile &&
+      (budget_bytes_ == 0 || budget_bytes_ >= (size_t{64} << 10)) &&
+      input_schema_.ColumnCount() > 0 && !group_keys_.empty() &&
+      group_key_slots_.size() == group_keys_.size() &&
+      std::ranges::all_of(group_key_slots_,
+                          [&](const std::optional<slot_t>& s) {
+                            return s.has_value() &&
+                                   *s < input_schema_.ColumnCount();
+                          }) &&
+      std::ranges::all_of(raw_rows_, [&](const Row& r) {
+        return r.Count() == input_schema_.ColumnCount();
       });
-  size_t spill_iter = 0;
-  for (const Row& r : raw_rows_) {
-    if ((spill_iter++ & 4095U) == 0) {
-      RETURN_IF_FAIL(CheckOocCancel(ctx));
+  std::unique_ptr<RecursivePartitioner> candidate;
+  if (can_tile_spill) {
+    opts.force_spill = true;
+    candidate = std::make_unique<RecursivePartitioner>(
+        opts, [this](const TileView& tile, uint64_t* out_hashes) {
+          const uint32_t n = tile.Size();
+          const size_t ncols = tile.ColumnCount();
+          for (const std::optional<slot_t>& s : group_key_slots_) {
+            if (*s >= ncols) {
+              if (partition_key_status_.ok()) {
+                partition_key_status_ =
+                    StatusError(StatusCode::kInvalidArgument,
+                                "group key column slot out of range");
+              }
+              std::fill_n(out_hashes, n, uint64_t{0});
+              return;
+            }
+          }
+          for (uint32_t r = 0; r < n; ++r) {
+            uint64_t ret = 0x9e3779b97f4a7c15ULL;
+            for (const std::optional<slot_t>& s : group_key_slots_) {
+              const Value cv = CanonicalGroupAggValue(tile.ValueAt(*s, r));
+              ret = (std::rotl(ret, 7) ^ std::hash<Value>()(cv)) *
+                    0x100000001b3ULL;
+            }
+            out_hashes[r] = ret;
+          }
+        });
+    if (!raw_rows_.empty()) {
+      TileArena pack_arena = MakePipelineWireArena();
+      TileView tile;
+      for (size_t off = 0; off < raw_rows_.size(); off += kDefaultVectorSize) {
+        RETURN_IF_FAIL(CheckOocCancel(ctx));
+        pack_arena.Reset();
+        tile.Reset();
+        const size_t take =
+            std::min<size_t>(kDefaultVectorSize, raw_rows_.size() - off);
+        RETURN_IF_FAIL(PackRowSpanToTile(
+            input_schema_, std::span<const Row>(raw_rows_.data() + off, take),
+            pack_arena, &tile));
+        RETURN_IF_FAIL(candidate->AddTile(tile));
+        RETURN_IF_FAIL(partition_key_status_);
+      }
+      tile.Reset();
+      pack_arena.ReleaseAll();
     }
-    // The partitioner's hash functor cannot return Status; it records an
-    // ExtractCanonicalGroupKeys failure in partition_key_status_ and routes
-    // the row to bucket 0. Stop immediately so subsequent rows are not
-    // needlessly spilled into the wrong bucket and the error surfaces here.
-    RETURN_IF_FAIL(partition_key_status_);
-    RETURN_IF_FAIL(candidate->AddRow(r));
+  } else {
+    candidate = std::make_unique<RecursivePartitioner>(
+        opts, [this](const Row& raw) -> uint64_t {
+          Row key;
+          Status st = ExtractCanonicalGroupKeys(raw, &key);
+          if (st != Status::kSuccess) {
+            // The hash functor cannot return Status. Remember the first failure
+            // so Finalize surfaces it instead of producing a wrong grouping.
+            if (partition_key_status_.ok()) {
+              partition_key_status_ = st;
+            }
+            return 0;
+          }
+          return HashGroupKeyRow(key);
+        });
+    size_t spill_iter = 0;
+    for (const Row& r : raw_rows_) {
+      if ((spill_iter++ & 4095U) == 0) {
+        RETURN_IF_FAIL(CheckOocCancel(ctx));
+      }
+      // The partitioner's hash functor cannot return Status; it records an
+      // ExtractCanonicalGroupKeys failure in partition_key_status_ and routes
+      // the row to bucket 0. Stop immediately so subsequent rows are not
+      // needlessly spilled into the wrong bucket and the error surfaces here.
+      RETURN_IF_FAIL(partition_key_status_);
+      RETURN_IF_FAIL(candidate->AddRow(r));
+    }
   }
   RETURN_IF_FAIL(partition_key_status_);
   partitioner_ = std::move(candidate);
@@ -15141,6 +15205,12 @@ Status OocGroupAggSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
   if (!partition_.Partitioned() && always_spill) {
     RETURN_IF_FAIL(TransitionNonCombinableToSpill(ctx));
   }
+  if (partition_.Partitioned() && partitioner_ != nullptr &&
+      partitioner_->IsTileMode()) {
+    RETURN_IF_FAIL(partition_key_status_);
+    RETURN_IF_FAIL(partitioner_->AddTile(input));
+    return partition_key_status_;
+  }
   for (size_t idx = 0; idx < active_rows; ++idx) {
     if (idx > 0 && (idx & 4095U) == 0) {
       RETURN_IF_FAIL(CheckOocCancel(ctx));
@@ -15149,6 +15219,18 @@ Status OocGroupAggSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
     Row row = input.RowAt(r);
     if (partition_.Partitioned()) {
       RETURN_IF_FAIL(partition_key_status_);
+      if (partitioner_->IsTileMode()) {
+        TileView tail = input;
+        if (r > 0) {
+          TileArena slice_arena = MakePipelineWireArena();
+          RETURN_IF_FAIL(tail.SliceInPlace(
+              r, static_cast<uint32_t>(active_rows - idx), slice_arena));
+          RETURN_IF_FAIL(partitioner_->AddTile(tail));
+          return partition_key_status_;
+        }
+        RETURN_IF_FAIL(partitioner_->AddTile(tail));
+        return partition_key_status_;
+      }
       RETURN_IF_FAIL(partitioner_->AddRow(std::move(row)));
       continue;
     }
@@ -15161,6 +15243,18 @@ Status OocGroupAggSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
     if (over_budget || !grant_ok) {
       RETURN_IF_FAIL(TransitionNonCombinableToSpill(ctx));
       RETURN_IF_FAIL(partition_key_status_);
+      if (partitioner_->IsTileMode()) {
+        TileView tail = input;
+        if (r > 0) {
+          TileArena slice_arena = MakePipelineWireArena();
+          RETURN_IF_FAIL(tail.SliceInPlace(
+              r, static_cast<uint32_t>(active_rows - idx), slice_arena));
+          RETURN_IF_FAIL(partitioner_->AddTile(tail));
+          return partition_key_status_;
+        }
+        RETURN_IF_FAIL(partitioner_->AddTile(tail));
+        return partition_key_status_;
+      }
       RETURN_IF_FAIL(partitioner_->AddRow(std::move(row)));
       continue;
     }

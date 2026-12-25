@@ -24,9 +24,7 @@ namespace {
 constexpr size_t kPartitionWriteBatchRows = 128;
 constexpr size_t kPartitionWriteBatchBytes = 16ULL << 10;
 constexpr size_t kPeakReportStepBytes = size_t{64} << 10;
-constexpr size_t kMaxSwcFanout = 64;
-constexpr size_t kSwcMinRows = 256;
-constexpr size_t kSwcNtThresholdBytes = size_t{4} << 20;
+constexpr size_t kMaxSwcFanout = ooc::kMaxSwcRadixFanout;
 
 uint64_t MixHashWithDepth(uint64_t hash, uint64_t depth) noexcept {
   return SplitMix64Finalizer(hash ^ (depth * 0x9e3779b97f4a7c15ULL));
@@ -625,45 +623,19 @@ Status RecursivePartitioner::ScatterTileToBuckets(
         };
 
         auto scatter_range = [&](uint32_t begin, uint32_t end,
-                                 uint32_t* bucket_ids, uint32_t* scattered,
-                                 size_t* counts, size_t* cursor) -> Status {
+                                 uint32_t* bucket_ids, uint32_t* phys_rows,
+                                 uint32_t* scattered, size_t* counts,
+                                 size_t* cursor) -> Status {
           const uint32_t cnt_total = end - begin;
-          std::fill_n(counts, fanout + 1, size_t{0});
           for (uint32_t i = 0; i < cnt_total; ++i) {
-            const uint32_t b =
+            bucket_ids[i] =
                 RadixBucketAtOffset(hashes[begin + i], bit_offset, fanout_bits);
-            bucket_ids[i] = b;
-            ++counts[b + 1];
+            phys_rows[i] = mapped_row(begin + i);
           }
-          for (size_t b = 0; b < fanout; ++b) {
-            counts[b + 1] += counts[b];
-          }
-          std::copy_n(counts, fanout + 1, cursor);
-
-          bool scattered_with_swc = false;
-          if (fanout <= kMaxSwcFanout && cnt_total >= kSwcMinRows) {
-            std::optional<QueryMemoryGrant::LocalBatchCache> swc_cache;
-            if (ooc::SwcPolicy::TryReserve(1, fanout, options_.grant,
-                                           &swc_cache)) {
-              const bool use_nt =
-                  static_cast<size_t>(cnt_total) * sizeof(uint32_t) >=
-                  kSwcNtThresholdBytes;
-              ooc::SwcPartitionScatter<uint32_t, kMaxSwcFanout> swc(
-                  scattered, cursor, use_nt);
-              if (swc.Init()) {
-                for (uint32_t i = 0; i < cnt_total; ++i) {
-                  swc.Push(bucket_ids[i], mapped_row(begin + i));
-                }
-                swc.FlushRange(fanout);
-                scattered_with_swc = true;
-              }
-            }
-          }
-          if (!scattered_with_swc) {
-            for (uint32_t i = 0; i < cnt_total; ++i) {
-              scattered[cursor[bucket_ids[i]]++] = mapped_row(begin + i);
-            }
-          }
+          (void)ooc::ScatterRowIndicesWithSwc(
+              fanout, std::span<const uint32_t>(bucket_ids, cnt_total),
+              std::span<const uint32_t>(phys_rows, cnt_total), options_.grant,
+              counts, cursor, scattered);
 
           for (size_t b = 0; b < fanout; ++b) {
             const size_t b_begin = counts[b];
@@ -700,14 +672,15 @@ Status RecursivePartitioner::ScatterTileToBuckets(
         std::array<size_t, kMaxSwcFanout + 1> cursor_arr{};
         if (n <= kStackChunk && fanout <= kMaxSwcFanout) {
           std::array<uint32_t, kStackChunk> bucket_ids_arr{};
+          std::array<uint32_t, kStackChunk> phys_rows_arr{};
           std::array<uint32_t, kStackChunk> scattered_arr{};
           return scatter_range(0, n, bucket_ids_arr.data(),
-                               scattered_arr.data(), counts_arr.data(),
-                               cursor_arr.data());
+                               phys_rows_arr.data(), scattered_arr.data(),
+                               counts_arr.data(), cursor_arr.data());
         }
 
         const size_t row_scratch_bytes =
-            SaturatedMul(static_cast<size_t>(n), 2 * sizeof(uint32_t));
+            SaturatedMul(static_cast<size_t>(n), 3 * sizeof(uint32_t));
         const size_t fanout_scratch_bytes =
             fanout > kMaxSwcFanout
                 ? SaturatedMul(fanout + 1, 2 * sizeof(size_t))
@@ -734,13 +707,14 @@ Status RecursivePartitioner::ScatterTileToBuckets(
                 "RecursivePartitioner scatter scratch exceeded grant");
           }
           std::array<uint32_t, kStackChunk> bucket_ids_arr{};
+          std::array<uint32_t, kStackChunk> phys_rows_arr{};
           std::array<uint32_t, kStackChunk> scattered_arr{};
           for (uint32_t begin = 0; begin < n; begin += kStackChunk) {
             RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
             const uint32_t end = std::min<uint32_t>(n, begin + kStackChunk);
-            RETURN_IF_FAIL(scatter_range(begin, end, bucket_ids_arr.data(),
-                                         scattered_arr.data(),
-                                         counts_arr.data(), cursor_arr.data()));
+            RETURN_IF_FAIL(scatter_range(
+                begin, end, bucket_ids_arr.data(), phys_rows_arr.data(),
+                scattered_arr.data(), counts_arr.data(), cursor_arr.data()));
           }
           return Status::kSuccess;
         }
@@ -756,9 +730,10 @@ Status RecursivePartitioner::ScatterTileToBuckets(
           cursor = cursor_vec.data();
         }
         std::vector<uint32_t> bucket_ids(n);
+        std::vector<uint32_t> phys_rows(n);
         std::vector<uint32_t> scattered(n);
-        return scatter_range(0, n, bucket_ids.data(), scattered.data(), counts,
-                             cursor);
+        return scatter_range(0, n, bucket_ids.data(), phys_rows.data(),
+                             scattered.data(), counts, cursor);
       },
       "RecursivePartitioner ScatterTileToBuckets out of memory",
       StatusCode::kTooBigData);

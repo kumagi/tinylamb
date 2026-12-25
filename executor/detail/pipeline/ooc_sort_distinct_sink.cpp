@@ -2154,6 +2154,69 @@ std::unique_ptr<RecursivePartitioner> MakeDistinctPartitioner(
       });
 }
 
+std::unique_ptr<RecursivePartitioner> MakeDistinctTilePartitioner(
+    PipelineContext* ctx, size_t budget_bytes, Status* key_status,
+    const SlotVec& key_cols) {
+  RecursivePartitioner::Options opts;
+  opts.spill_store = &ctx->spill_store;
+  opts.memory_budget_bytes = budget_bytes;
+  opts.grant = &ctx->grant;
+  opts.force_spill = true;
+  return std::make_unique<RecursivePartitioner>(
+      opts, [key_status, key_cols](const TileView& tile, uint64_t* out_hashes) {
+        using relational_detail::CanonicalDistinctValue;
+        const uint32_t n = tile.Size();
+        const size_t ncols = tile.ColumnCount();
+        for (const slot_t c : key_cols) {
+          if (c >= ncols) {
+            if (key_status->ok()) {
+              *key_status = InvalidArg("distinct key column out of range");
+            }
+            std::fill_n(out_hashes, n, uint64_t{0});
+            return;
+          }
+        }
+        for (uint32_t r = 0; r < n; ++r) {
+          uint64_t h = kHashSeed;
+          if (key_cols.empty()) {
+            for (size_t c = 0; c < ncols; ++c) {
+              const Value cv = CanonicalDistinctValue(tile.ValueAt(c, r));
+              h = HashCombine64(h, std::hash<Value>()(cv));
+            }
+          } else {
+            for (const slot_t c : key_cols) {
+              const Value cv = CanonicalDistinctValue(tile.ValueAt(c, r));
+              h = HashCombine64(h, std::hash<Value>()(cv));
+            }
+          }
+          out_hashes[r] = h;
+        }
+      });
+}
+
+Status SpillRowsAsTilesToPartitioner(PipelineContext* ctx, const Schema& schema,
+                                     RecursivePartitioner* part,
+                                     const std::vector<Row>& rows,
+                                     const Status& key_status) {
+  if (rows.empty()) return Status::kSuccess;
+  TileArena pack_arena = MakePipelineWireArena();
+  TileView tile;
+  for (size_t off = 0; off < rows.size(); off += kDefaultVectorSize) {
+    RETURN_IF_FAIL(CheckOocCancel(ctx));
+    pack_arena.Reset();
+    tile.Reset();
+    const size_t take = std::min<size_t>(kDefaultVectorSize, rows.size() - off);
+    RETURN_IF_FAIL(
+        PackRowSpanToTile(schema, std::span<const Row>(rows.data() + off, take),
+                          pack_arena, &tile));
+    RETURN_IF_FAIL(part->AddTile(tile));
+    RETURN_IF_FAIL(key_status);
+  }
+  tile.Reset();
+  pack_arena.ReleaseAll();
+  return Status::kSuccess;
+}
+
 Status SpillRowsToPartitioner(PipelineContext* ctx, RecursivePartitioner* part,
                               std::vector<Row>& rows, const Status& key_status,
                               size_t& iter) {
@@ -2301,13 +2364,29 @@ Status OocDistinctSink::TransitionWorkerToSpill(PipelineContext* ctx,
   if (w->spilled) {
     return Status::kSuccess;
   }
-  auto candidate =
-      MakeDistinctPartitioner(ctx, w->budget_bytes, &w->partition_key_status,
-                              [this](const Row& r) { return ExtractKey(r); });
-  size_t iter = 0;
-  for (size_t i = 0; i < w->unique_rows.size(); ++i) {
-    RETURN_IF_FAIL(PollCancel(ctx, iter));
-    RETURN_IF_FAIL(SpillRow(*candidate, w->unique_rows[i], i));
+  const bool can_tile_spill =
+      !preserve_input_order_ && distinct_on_exprs_.empty() &&
+      (w->budget_bytes == 0 || w->budget_bytes >= 4096) &&
+      input_schema_.ColumnCount() > 0 &&
+      std::ranges::all_of(w->unique_rows, [&](const Row& r) {
+        return r.Count() == input_schema_.ColumnCount();
+      });
+  std::unique_ptr<RecursivePartitioner> candidate;
+  if (can_tile_spill) {
+    candidate = MakeDistinctTilePartitioner(
+        ctx, w->budget_bytes, &w->partition_key_status, key_cols_);
+    RETURN_IF_FAIL(
+        SpillRowsAsTilesToPartitioner(ctx, input_schema_, candidate.get(),
+                                      w->unique_rows, w->partition_key_status));
+  } else {
+    candidate =
+        MakeDistinctPartitioner(ctx, w->budget_bytes, &w->partition_key_status,
+                                [this](const Row& r) { return ExtractKey(r); });
+    size_t iter = 0;
+    for (size_t i = 0; i < w->unique_rows.size(); ++i) {
+      RETURN_IF_FAIL(PollCancel(ctx, iter));
+      RETURN_IF_FAIL(SpillRow(*candidate, w->unique_rows[i], i));
+    }
   }
   RETURN_IF_FAIL(w->partition_key_status);
   w->partitioner = std::move(candidate);
@@ -2336,6 +2415,11 @@ Status OocDistinctSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
   EnsureWorkerInitialized(ctx, &w);
   if (!w.spilled && AlwaysSpill()) {
     RETURN_IF_FAIL(TransitionWorkerToSpill(ctx, &w));
+  }
+  if (w.spilled && w.partitioner != nullptr && w.partitioner->IsTileMode()) {
+    RETURN_IF_FAIL(w.partition_key_status);
+    RETURN_IF_FAIL(w.partitioner->AddTile(input));
+    return w.partition_key_status;
   }
   const DistinctKeySpec spec{
       .schema = input_schema_, .cols = key_cols_, .exprs = distinct_on_exprs_};
@@ -2424,7 +2508,21 @@ Status OocDistinctSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
         }
         continue;
       }
-      RETURN_IF_FAIL(TransitionWorkerToSpill(ctx, &w));
+      if (!w.spilled) {
+        RETURN_IF_FAIL(TransitionWorkerToSpill(ctx, &w));
+      }
+    }
+    if (w.partitioner->IsTileMode()) {
+      RETURN_IF_FAIL(w.partition_key_status);
+      TileView tail = input;
+      if (r > 0) {
+        TileArena slice_arena = MakePipelineWireArena();
+        RETURN_IF_FAIL(tail.SliceInPlace(r, input.Size() - r, slice_arena));
+        RETURN_IF_FAIL(w.partitioner->AddTile(tail));
+        return w.partition_key_status;
+      }
+      RETURN_IF_FAIL(w.partitioner->AddTile(tail));
+      return w.partition_key_status;
     }
     RETURN_IF_FAIL(SpillRow(*w.partitioner, std::move(row), w.next_seq));
     w.next_seq += static_cast<uint64_t>(preserve_input_order_);

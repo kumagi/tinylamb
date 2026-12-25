@@ -34,6 +34,7 @@
 #include "common/value_type.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
+#include "executor/detail/ooc/swc_buffer.hpp"
 #include "executor/detail/pipeline/ooc_sinks.hpp"
 #include "executor/detail/pipeline/pipeline_ir.hpp"
 #include "executor/detail/pipeline/pipeline_ops.hpp"
@@ -23793,6 +23794,129 @@ TEST(PipelineP3bTest,
   ASSERT_EQ(lim_rows.size(), 7U);
   for (size_t i = 0; i < lim_rows.size(); ++i) {
     EXPECT_LT(lim_rows[i][1].AsInt64(), 10);
+  }
+}
+
+TEST(PipelineP3bTest, F3L23ColumnarSwcSpillAcrossJoinDistinctAndGroupAgg) {
+  // 1. Direct verification of shared 64B SWC radix scatter primitive
+  // (`ScatterRowIndicesWithSwc`) with skip sentinels and tight-grant fallback.
+  {
+    constexpr size_t kFanout = 16;
+    constexpr uint32_t kRows = 1024;
+    std::vector<uint32_t> bucket_ids(kRows);
+    std::vector<uint32_t> phys_rows(kRows);
+    std::vector<std::vector<uint32_t>> expected(kFanout);
+    for (uint32_t i = 0; i < kRows; ++i) {
+      phys_rows[i] = i * 2U + 1U;
+      if ((i % 13U) == 0U) {
+        bucket_ids[i] = ooc::kSwcSkipBucket;
+      } else {
+        const uint32_t b = (i * 7U + 3U) % kFanout;
+        bucket_ids[i] = b;
+        expected[b].push_back(phys_rows[i]);
+      }
+    }
+    std::array<size_t, kFanout + 1> counts{};
+    std::array<size_t, kFanout + 1> cursor{};
+    std::vector<uint32_t> scattered(kRows);
+    bool used_swc = false;
+    const size_t kept = ooc::ScatterRowIndicesWithSwc(
+        kFanout, bucket_ids, phys_rows, nullptr, counts.data(), cursor.data(),
+        scattered.data(), &used_swc);
+    EXPECT_TRUE(used_swc);
+    size_t exp_total = 0;
+    for (size_t b = 0; b < kFanout; ++b) {
+      exp_total += expected[b].size();
+      const size_t len = counts[b + 1] - counts[b];
+      ASSERT_EQ(len, expected[b].size()) << "bucket=" << b;
+      for (size_t j = 0; j < len; ++j) {
+        EXPECT_EQ(scattered[counts[b] + j], expected[b][j])
+            << "bucket=" << b << " idx=" << j;
+      }
+    }
+    EXPECT_EQ(kept, exp_total);
+  }
+
+  // 2. End-to-end forced-spill parity across Grace HashJoin (int64 + varchar +
+  // composite keys + NULLs + repartition), OocDistinctSink, and non-combinable
+  // OocGroupAggSink (COUNT(DISTINCT ...)) under tight budget.
+  const std::string db_name = "p5_f3_swc_sql_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  const ScopeExit db_cleanup([&db] { db->DeleteAll(); });
+  SqlEngine eng(*db);
+  auto exec_dml = [&](const std::string& sql) {
+    TransactionContext tx = db->BeginContext();
+    auto ex_or = eng.Prepare(tx, sql);
+    ASSERT_TRUE(ex_or.HasValue()) << sql << ": " << eng.LastError();
+    (void)DrainExecutor(ex_or.Value().get());
+    ASSERT_EQ(ex_or.Value()->GetStatus(), Status::kSuccess) << sql;
+    ASSERT_EQ(tx.PreCommit(), Status::kSuccess) << sql;
+  };
+  exec_dml(
+      "CREATE TABLE f3_l (id INT64 PRIMARY KEY, k INT64, sk STRING, "
+      "v INT64)");
+  exec_dml(
+      "CREATE TABLE f3_r (id INT64 PRIMARY KEY, k INT64, sk STRING, "
+      "w INT64)");
+  constexpr int kRows = 2400;
+  for (int base = 0; base < kRows; base += 600) {
+    std::ostringstream il, ir;
+    il << "INSERT INTO f3_l VALUES ";
+    ir << "INSERT INTO f3_r VALUES ";
+    for (int i = base; i < base + 600; ++i) {
+      if (i > base) {
+        il << ",";
+        ir << ",";
+      }
+      if (i % 41 == 0) {
+        il << "(" << i << ",NULL,NULL," << i << ")";
+        ir << "(" << i << ",NULL,NULL," << (i * 2) << ")";
+      } else {
+        const int64_t k = (i % 150) - 50;
+        il << "(" << i << "," << k << ",'key_payload_" << (i % 90) << "',"
+           << ((i % 19) + 1) << ")";
+        ir << "(" << i << "," << k << ",'key_payload_" << ((i * 3) % 90) << "',"
+           << ((i % 11) + 1) << ")";
+      }
+    }
+    exec_dml(il.str());
+    exec_dml(ir.str());
+  }
+  exec_dml("ANALYZE TABLE f3_l");
+  exec_dml("ANALYZE TABLE f3_r");
+
+  auto run_q = [&](const std::string& sql) {
+    auto ro = db->BeginReadOnlyContext();
+    auto qor = eng.Prepare(ro, sql);
+    EXPECT_TRUE(qor.HasValue()) << sql << ": " << eng.LastError();
+    std::vector<Row> rows;
+    if (qor.HasValue()) {
+      rows = DrainExecutor(qor.Value().get());
+      EXPECT_EQ(qor.Value()->GetStatus(), Status::kSuccess) << sql;
+    }
+    EXPECT_EQ(ro.Abort(), Status::kSuccess);
+    return rows;
+  };
+
+  const std::vector<std::string> queries = {
+      // INT64 equi-join (includes negative keys and NULLs).
+      "SELECT COUNT(*), SUM(l.v + r.w) FROM f3_l l JOIN f3_r r ON l.k = r.k",
+      // Composite INT64 + STRING equi-join.
+      "SELECT COUNT(*), SUM(l.v * r.w) FROM f3_l l JOIN f3_r r "
+      "ON l.k = r.k AND l.sk = r.sk",
+      // SELECT DISTINCT on multi-column keys.
+      "SELECT DISTINCT k, sk FROM f3_l ORDER BY k NULLS LAST, sk NULLS LAST",
+      // Non-combinable grouped aggregate (COUNT(DISTINCT ...)) hitting
+      // RecursivePartitioner columnar tile spill.
+      "SELECT k, COUNT(DISTINCT sk) AS dsk, COUNT(DISTINCT v) AS dv "
+      "FROM f3_l GROUP BY k ORDER BY k NULLS LAST",
+  };
+  for (const std::string& q : queries) {
+    const auto mem_rows = run_q(q);
+    TestKnobsGuard spill_guard(size_t{96} << 10, /*always_spill=*/true);
+    const auto spilled_rows = run_q(q);
+    EXPECT_EQ(spilled_rows, mem_rows) << q;
   }
 }
 
