@@ -4078,6 +4078,130 @@ FoldCheckConstraintContradictions(  // NOLINT(misc-no-recursion)
             }
           }
         }
+        // Tautology removal: drop any conjunct `f` of `scan_filter` implied by
+        // an enforced CHECK conjunct `p` (when every column that can make `p`
+        // NULL is declared NOT NULL, or `f` itself holds on those NULL cases,
+        // and `p AND NOT f` is always non-truthy while `f` is non-NULL under
+        // `p`).
+        const auto conjs = SplitConjuncts(node.scan_filter);
+        auto is_always_truthy = [&](const Expr& cond) -> StatusOr<bool> {
+          auto rw_or = rw.TryRewrite(cond, RewriteContext::kPredicate);
+          if (!rw_or.HasValue()) {
+            if (rw_or.GetStatus().GetCode() == StatusCode::kInvalidArgument) {
+              return false;
+            }
+            return rw_or.GetStatus();
+          }
+          const Expr rewritten = rw_or.MoveValue();
+          const Expr simplified =
+              SimplifyFilter(rewritten ? rewritten : cond, rel_sc);
+          const Expr target = simplified ? simplified : rewritten;
+          return target && target->Type() == TT::kConstantValue &&
+                 !ValOf(target).IsNull() && ValOf(target).Truthy();
+        };
+        std::vector<Expr> kept;
+        kept.reserve(conjs.size());
+        size_t dropped = 0;
+        auto touches_double_or_ci = [&](const Expr& e) {
+          for (const Col& cn : e->TouchedColumns()) {
+            const int off = rel_sc.Offset(cn);
+            if (off >= 0) {
+              const Column& c = rel_sc.GetColumn(static_cast<size_t>(off));
+              if (c.Type() == VT::kDouble ||
+                  c.GetCollation() ==
+                      static_cast<uint8_t>(Collation::kCaseInsensitive)) {
+                return true;
+              }
+            }
+          }
+          return false;
+        };
+        for (const Expr& f : conjs) {
+          if (touches_double_or_ci(f)) {
+            kept.push_back(f);
+            continue;
+          }
+          bool tautology = false;
+          for (const CheckConstraintCheck& ck : ck_it->second) {
+            if (!ck.expr || !ExprAllPureNoThrow(ck.expr, phys_sc)) {
+              continue;
+            }
+            for (const Expr& raw_conj : SplitConjuncts(ck.expr)) {
+              const Expr qck = QualifyCheckExprForRel(raw_conj, rel);
+              if (touches_double_or_ci(qck)) {
+                continue;
+              }
+              std::vector<Col> null_cols;
+              if (!CollectNullCauseCols(qck, rel_sc, &null_cols)) {
+                continue;
+              }
+              std::vector<Col> f_null_cols;
+              if (!CollectNullCauseCols(f, rel_sc, &f_null_cols)) {
+                continue;
+              }
+              bool f_null_possible = false;
+              for (const Col& col : f_null_cols) {
+                const int off = rel_sc.Offset(col);
+                if (off >= 0 &&
+                    rel_sc.GetColumn(static_cast<size_t>(off)).IsNotNull()) {
+                  continue;
+                }
+                ASSIGN_OR_RETURN(
+                    bool, p_dead_on_null,
+                    branch_impossible(SubstituteColWithNull(qck, col)));
+                if (!p_dead_on_null) {
+                  f_null_possible = true;
+                  break;
+                }
+              }
+              if (f_null_possible) {
+                continue;
+              }
+              bool null_ok = true;
+              for (const Col& col : null_cols) {
+                const int off = rel_sc.Offset(col);
+                if (off >= 0 &&
+                    rel_sc.GetColumn(static_cast<size_t>(off)).IsNotNull()) {
+                  continue;
+                }
+                ASSIGN_OR_RETURN(
+                    bool, f_true_on_null,
+                    is_always_truthy(SubstituteColWithNull(f, col)));
+                if (!f_true_on_null) {
+                  null_ok = false;
+                  break;
+                }
+              }
+              if (!null_ok) {
+                continue;
+              }
+              // Under `qck` (TRUE), `f` is non-NULL; it is always TRUE iff
+              // `qck AND (NOT f)` is impossible.
+              const Expr neg_f = UnaryExpressionExp(f, UO::kNot);
+              ASSIGN_OR_RETURN(
+                  bool, neg_dead,
+                  branch_impossible(BinaryExpressionExp(qck, BO::kAnd, neg_f)));
+              if (neg_dead) {
+                tautology = true;
+                break;
+              }
+            }
+            if (tautology) {
+              break;
+            }
+          }
+          if (tautology) {
+            ++dropped;
+          } else {
+            kept.push_back(f);
+          }
+        }
+        if (dropped > 0) {
+          node.scan_filter =
+              kept.empty() ? Expr{} : CombineConjuncts(std::move(kept));
+          node.is_base_group = false;
+          return dropped;
+        }
       }
     }
     return size_t{0};

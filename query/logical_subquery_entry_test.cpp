@@ -494,6 +494,37 @@ TEST_F(LogicalSubqueryEntryTest, PredicatePullUpDropsRedundantParentFilter) {
       << agg_plan;
 }
 
+TEST_F(LogicalSubqueryEntryTest, CheckConstraintDropsTautologyRespectsNull) {
+  ctx_ = std::make_unique<TransactionContext>(db_->BeginContext());
+  for (const char* sql : {
+           "CREATE TABLE ck_nn (id INT64 PRIMARY KEY, x INT64 NOT NULL, "
+           "CHECK (x > 0));",
+           "INSERT INTO ck_nn VALUES (1, 10), (2, 20);",
+           "CREATE TABLE ck_null (id INT64 PRIMARY KEY, x INT64, "
+           "CHECK (x > 0));",
+           "INSERT INTO ck_null VALUES (1, 10), (2, NULL);",
+       }) {
+    auto r = engine_->Execute(*ctx_, sql);
+    ASSERT_TRUE(r.HasValue()) << engine_->LastError();
+    r.Value().Drain();
+    ASSERT_EQ(r.Value().GetStatus(), Status::kSuccess);
+  }
+  ASSERT_EQ(ctx_->txn_.PreCommit(), Status::kSuccess);
+  ctx_ = std::make_unique<TransactionContext>(db_->BeginReadOnlyContext());
+  const std::string taut_sql = "SELECT id FROM ck_nn WHERE x >= 0 ORDER BY id";
+  const std::string keep_sql = "SELECT id FROM ck_null WHERE x > 0 ORDER BY id";
+  const std::string null_or_sql =
+      "SELECT id FROM ck_null WHERE x IS NULL OR x >= 0 ORDER BY id";
+
+  EXPECT_EQ(Rows(taut_sql), "1;2");
+  EXPECT_EQ(Rows(keep_sql), "1");
+  EXPECT_EQ(Rows(null_or_sql), "1;2");
+  const std::string taut_plan = Explain(taut_sql);
+  EXPECT_EQ(taut_plan.find("Selection:"), std::string::npos) << taut_plan;
+  const std::string keep_plan = Explain(keep_sql);
+  EXPECT_NE(keep_plan.find("x > 0"), std::string::npos) << keep_plan;
+}
+
 }  // namespace
 
 }  // namespace tinylamb
