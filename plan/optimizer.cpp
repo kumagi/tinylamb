@@ -4715,7 +4715,8 @@ void CollectLogicalTreePureInnerBlocks(
 void BuildLogicalScanProjections(const normalize::LogicalNode& root,
                                  const cascades::PhysicalProperties& req,
                                  const Tables& tables,
-                                 std::unordered_map<Str, Nameds>* out) {
+                                 std::unordered_map<Str, Nameds>* out,
+                                 bool zero_width_untouched = false) {
   if (tables.empty() || req.require_row_position) {
     return;
   }
@@ -5155,8 +5156,9 @@ void BuildLogicalScanProjections(const normalize::LogicalNode& root,
         proj.emplace_back(tc);
       }
     }
-    bool allow_zero_col_count_scan = false;
-    if (proj.empty() && tables.size() == 1 && tbl->IndexCount() == 0) {
+    bool allow_zero_col_count_scan = proj.empty() && zero_width_untouched;
+    if (proj.empty() && !allow_zero_col_count_scan && tables.size() == 1 &&
+        tbl->IndexCount() == 0) {
       const normalize::LogicalNode* cur = &root;
       while (cur != nullptr && cur->kids.size() == 1 &&
              (cur->expr.operation == Op::kProjection ||
@@ -8752,7 +8754,8 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
     cascades::PhysicalProperties scan_req;
     scan_req.require_row_position = q.require_row_position_;
     BuildLogicalScanProjections(*ltree.root, scan_req, rctx.tables,
-                                &rctx.scan_projections);
+                                &rctx.scan_projections,
+                                /*zero_width_untouched=*/true);
   }
   ASSIGN_OR_RETURN(GroupId, imported_root,
                    normalize::ImportLogicalTreeIntoMemo(ltree, memo));
