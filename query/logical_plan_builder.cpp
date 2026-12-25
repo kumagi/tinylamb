@@ -849,7 +849,18 @@ struct GwSourceSchema {
   std::string internal_alias;
   Schema schema;
   bool nullable_side{false};
+  // When non-empty (LATERAL sources), column `ci` is exposed under the bare
+  // synthetic name `bare_names[ci]` instead of `internal_alias.<name>`: a
+  // lateral body is a correlated subtree, not a relation with its own alias.
+  std::vector<std::string> bare_names{};
 };
+
+ColumnName SourceColumnName(const GwSourceSchema& src, size_t ci) {
+  if (!src.bare_names.empty()) {
+    return ColumnName("", src.bare_names[ci]);
+  }
+  return ColumnName(src.internal_alias, src.schema.GetColumn(ci).Name().name);
+}
 
 struct GwScopeFrame {
   std::vector<GwSourceSchema> sources;
@@ -871,9 +882,7 @@ bool ResolveInSourceList(const std::vector<GwSourceSchema>& sources,
     }
     const int off = src.schema.Offset(ColumnName("", col.name));
     if (off >= 0) {
-      found = ColumnName(
-          src.internal_alias,
-          src.schema.GetColumn(static_cast<size_t>(off)).Name().name);
+      found = SourceColumnName(src, static_cast<size_t>(off));
       ++matches;
     }
   }
@@ -1649,6 +1658,7 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
     JoinType join_type{JoinType::kInner};
     Expression qualified_on;
     LogicalNodePtr leaf;
+    bool lateral{false};
   };
   std::vector<GwSourceSchema> sources;
   std::vector<PreparedGwSource> prepared;
@@ -1670,7 +1680,21 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
 
   for (size_t si = 0; si < select.Sources().size(); ++si) {
     const SelectSource& src = select.Sources()[si];
-    if (!IsSupportedGwSource(src, /*allow_derived=*/true)) {
+    // A LATERAL derived table (explicit, or a derived table the frontend
+    // flagged because it references enclosing columns) lowers to a correlated
+    // subtree: at position 0 it only sees enclosing scopes, otherwise it is
+    // joined through a kApply (INNER / LEFT) that decorrelate.cpp unnests.
+    const bool lateral = src.is_lateral && src.query != nullptr &&
+                         lopts.allow_subquery && lopts.derived_plans == nullptr;
+    if (lateral) {
+      SelectSource as_derived = src;
+      as_derived.is_lateral = false;
+      if (!IsSupportedGwSource(as_derived, /*allow_derived=*/true) ||
+          src.join_type == JoinType::kRight ||
+          src.join_type == JoinType::kFull) {
+        return Status::kNotImplemented;
+      }
+    } else if (!IsSupportedGwSource(src, /*allow_derived=*/true)) {
       return Status::kNotImplemented;
     }
     std::string alias = select_rewrite_detail::SourceEffectiveName(src);
@@ -1687,7 +1711,53 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
     const std::string internal_alias = state->AllocateInternalRel(alias);
     LogicalNodePtr leaf;
     Schema leaf_schema;
-    if (src.query != nullptr) {
+    std::vector<std::string> bare_names;
+    if (lateral) {
+      OuterScopeFrames lateral_frames;
+      if (lopts.outer_frames != nullptr) {
+        lateral_frames = *lopts.outer_frames;
+      }
+      if (!sources.empty()) {
+        lateral_frames.push_back(
+            GwScopeFrame{.sources = sources, .shadow_sources = {}});
+      }
+      LowerSelectOptions lat_opts;
+      lat_opts.allow_with = true;
+      lat_opts.allow_inline_derived = true;
+      lat_opts.allow_star = lopts.allow_star;
+      lat_opts.allow_setop = lopts.allow_setop;
+      lat_opts.allow_distinct_agg = lopts.allow_distinct_agg;
+      lat_opts.allow_subquery = true;
+      lat_opts.compute_output_schema = true;
+      lat_opts.outer_frames =
+          lateral_frames.empty() ? nullptr : &lateral_frames;
+      ASSIGN_OR_RETURN(LoweredSelect, sub,
+                       LowerSelectToLogicalNode(*src.query, inner_ctes,
+                                                lat_opts, state, depth + 1));
+      if (!sub.node ||
+          sub.output_schema.ColumnCount() != sub.orig_out_names.size() ||
+          sub.orig_out_names.empty() ||
+          !HasUniqueNonEmptyNames(sub.orig_out_names)) {
+        return Status::kNotImplemented;
+      }
+      may_throw = may_throw || sub.may_throw;
+      used_outer = used_outer || sub.used_outer;
+      const std::string lat_tag = std::to_string(state->sq_seq++);
+      LogicalNodePtr body =
+          TrimLoweredSelectNode(builder, &sub, "lateral_trim_" + lat_tag);
+      std::vector<NamedExpression> rename;
+      rename.reserve(sub.orig_out_names.size());
+      bare_names.reserve(sub.orig_out_names.size());
+      for (size_t j = 0; j < sub.orig_out_names.size(); ++j) {
+        bare_names.push_back("__lat" + lat_tag + "_" + std::to_string(j));
+        rename.emplace_back(bare_names.back(), ColumnValueExp(ColumnName(
+                                                   "", sub.orig_out_names[j])));
+      }
+      leaf_schema =
+          StripSchemaQualifiers(sub.output_schema, sub.orig_out_names, alias);
+      leaf = builder.Project(std::move(body), std::move(rename),
+                             "lateral_" + lat_tag);
+    } else if (src.query != nullptr) {
       if (lopts.derived_plans != nullptr) {
         const auto dit = lopts.derived_plans->find(alias);
         if (internal_alias != alias || dit == lopts.derived_plans->end() ||
@@ -1769,8 +1839,12 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
       }
     }
     sources.push_back(
-        {alias, internal_alias, std::move(leaf_schema),
-         src.join_type == JoinType::kLeft || src.join_type == JoinType::kFull});
+        GwSourceSchema{.user_alias = alias,
+                       .internal_alias = internal_alias,
+                       .schema = std::move(leaf_schema),
+                       .nullable_side = src.join_type == JoinType::kLeft ||
+                                        src.join_type == JoinType::kFull,
+                       .bare_names = std::move(bare_names)});
     Expression qualified_on;
     Expression on_cond = src.join_condition;
     if (on_cond != nullptr && src.join_type == JoinType::kInner &&
@@ -1824,7 +1898,8 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
                          .lower_alias = AsciiToLower(internal_alias),
                          .join_type = src.join_type,
                          .qualified_on = std::move(qualified_on),
-                         .leaf = std::move(leaf)});
+                         .leaf = std::move(leaf),
+                         .lateral = lateral && si > 0});
   }
 
   Schema combined_schema;
@@ -1837,9 +1912,9 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
       Column c = src.schema.GetColumn(ci);
       if (nullable_side) {
         c = plan_ir::ColumnMeta::FromColumn(c).ToColumn(
-            ColumnName(src.internal_alias, c.Name().name));
+            SourceColumnName(src, ci));
       } else {
-        c.Name() = ColumnName(src.internal_alias, c.Name().name);
+        c.Name() = SourceColumnName(src, ci);
       }
       qcols.push_back(std::move(c));
     }
@@ -1861,9 +1936,9 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
           Column c = src.schema.GetColumn(ci);
           if (src.nullable_side) {
             c = plan_ir::ColumnMeta::FromColumn(c).ToColumn(
-                ColumnName(src.internal_alias, c.Name().name));
+                SourceColumnName(src, ci));
           } else {
-            c.Name() = ColumnName(src.internal_alias, c.Name().name);
+            c.Name() = SourceColumnName(src, ci);
           }
           qcols.push_back(std::move(c));
         }
@@ -2083,6 +2158,19 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
     }
   }
   for (size_t i = 0; i < prepared.size();) {
+    if (i > 0 && prepared[i].lateral) {
+      PreparedGwSource& ps = prepared[i];
+      current = builder.Apply(
+          std::move(current), std::move(ps.leaf),
+          ps.join_type == JoinType::kLeft ? JoinKind::kLeftOuter
+                                          : JoinKind::kInner,
+          std::move(ps.qualified_on), {}, /*mark_null_aware=*/false, {},
+          ps.join_type == JoinType::kLeft ? "apply_left_lateral"
+                                          : "apply_lateral");
+      acc_rels.insert(ps.lower_alias);
+      ++i;
+      continue;
+    }
     if (i > 0 && is_outer_join(prepared[i].join_type)) {
       PreparedGwSource& ps = prepared[i];
       const uint8_t jkind = ps.join_type == JoinType::kLeft    ? 0
@@ -2098,7 +2186,8 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
         !last_right_or_full.has_value() || i > *last_right_or_full;
     size_t run_end = i + 1;
     while (run_end < prepared.size() &&
-           !is_outer_join(prepared[run_end].join_type)) {
+           !is_outer_join(prepared[run_end].join_type) &&
+           !prepared[run_end].lateral) {
       ++run_end;
     }
     std::vector<ScopedConjunct> run_on_conjs;

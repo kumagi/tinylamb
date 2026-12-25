@@ -327,6 +327,41 @@ TEST_F(LogicalSubqueryEntryTest, InnerJoinOnSubqueriesUnnestLikeWhere) {
   EXPECT_TRUE(Unnested(left_after_sql)) << Explain(left_after_sql);
 }
 
+TEST_F(LogicalSubqueryEntryTest, LateralDerivedTablesUnnestThroughApply) {
+  const std::string agg_sql =
+      "SELECT o.id, l.mw FROM o, LATERAL (SELECT MAX(w) AS mw FROM i "
+      "WHERE i.k = o.k) AS l WHERE l.mw IS NULL OR l.mw > 60 ORDER BY o.id";
+  const std::string left_topn_sql =
+      "SELECT o.id, l.w FROM o LEFT JOIN LATERAL (SELECT w FROM i "
+      "WHERE i.k = o.k ORDER BY w DESC LIMIT 1) AS l ON TRUE ORDER BY o.id";
+  const std::string inner_on_sql =
+      "SELECT o.id, l.w FROM o JOIN LATERAL (SELECT w FROM i "
+      "WHERE i.k = o.k ORDER BY w LIMIT 2) AS l ON l.w > 60 "
+      "ORDER BY o.id, l.w";
+
+  const std::string agg_rows = Rows(agg_sql);
+  const std::string left_topn_rows = Rows(left_topn_sql);
+  const std::string inner_on_rows = Rows(inner_on_sql);
+
+  EXPECT_EQ(agg_rows, "1|101;2|200;4|NULL");
+  EXPECT_TRUE(Unnested(agg_sql)) << Explain(agg_sql);
+  EXPECT_EQ(left_topn_rows, "1|101;2|200;3|50;4|NULL");
+  EXPECT_TRUE(Unnested(left_topn_sql)) << Explain(left_topn_sql);
+  EXPECT_EQ(inner_on_rows, "1|100;1|101;2|200");
+  EXPECT_TRUE(Unnested(inner_on_sql)) << Explain(inner_on_sql);
+}
+
+TEST_F(LogicalSubqueryEntryTest, CorrelatedDerivedTableInsideSubquery) {
+  const std::string sql =
+      "SELECT id FROM o WHERE EXISTS (SELECT 1 FROM (SELECT w FROM i "
+      "WHERE i.k = o.k) AS d WHERE d.w > 150) ORDER BY id";
+
+  const std::string rows = Rows(sql);
+
+  EXPECT_EQ(rows, "2");
+  EXPECT_TRUE(Unnested(sql)) << Explain(sql);
+}
+
 }  // namespace
 
 }  // namespace tinylamb
