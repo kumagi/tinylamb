@@ -11294,7 +11294,9 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       return gc;
     }
   }
+  bool tried_logical_select = false;
   if (sel.UnionAll().empty() || !sel.WithQueries().empty()) {
+    tried_logical_select = true;
     if (auto res = try_optimize_logical_select(); res.has_value()) {
       return std::move(*res);
     }
@@ -11307,7 +11309,8 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
        rg::any_of(sel.SetOperationKinds(), [](SetOperationKind k) {
          return k == SetOperationKind::kUnionAll;
        }));
-  if (MergeCompatibleUnionBranches(&sel, ctx) && had_union_all) {
+  const bool merged_union_branches = MergeCompatibleUnionBranches(&sel, ctx);
+  if (merged_union_branches && had_union_all) {
     plan_cache_exact_only_ = true;
   }
   const bool setop_with_ok =
@@ -11317,8 +11320,10 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
          return static_cast<bool>(kv.second);
        }));
   if (!sel.UnionAll().empty() && setop_with_ok && sources_setop_safe) {
-    if (auto res = try_optimize_logical_select(); res.has_value()) {
-      return std::move(*res);
+    if (!tried_logical_select || merged_union_branches) {
+      if (auto res = try_optimize_logical_select(); res.has_value()) {
+        return std::move(*res);
+      }
     }
     return ExecuteSetOperation(sel, ctx, derived_plan_out);
   }
