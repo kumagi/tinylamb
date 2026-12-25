@@ -23501,6 +23501,29 @@ TEST(PipelineP3bTest, A5SqlEndToEndMultiBranchCteRollupAndSharedScan) {
       nullptr);
   ASSERT_EQ(lim_rows.size(), 1U);
   EXPECT_EQ(lim_rows[0], e5_oracle[0]);
+
+  // 6. Unordered UNION ALL feeding a downstream blocking stage (Window) must
+  // keep OnDemand branch bindings dormant so all materialized branches do not
+  // hold concurrent ActiveConsumerGuards and shrink the Window grant share.
+  std::string blk_exp;
+  const auto blk_rows = query_rows_and_explain(
+      "WITH base AS (SELECT a, b, v FROM a5_t WHERE v > 10) "
+      "SELECT b, s, RANK() OVER (ORDER BY s DESC) AS rk FROM ("
+      "  SELECT b, SUM(v) AS s FROM base WHERE b < 2 GROUP BY b "
+      "  UNION ALL "
+      "  SELECT CAST(NULL AS INT64) AS b, SUM(v) AS s FROM base WHERE b >= 2"
+      ") u",
+      &blk_exp);
+  const auto blk_oracle = query_rows_and_explain(
+      "SELECT b, s, RANK() OVER (ORDER BY s DESC) AS rk FROM ("
+      "  SELECT b, SUM(v) AS s FROM a5_t WHERE v > 10 AND b < 2 GROUP BY b "
+      "  UNION ALL "
+      "  SELECT CAST(NULL AS INT64) AS b, SUM(v) AS s FROM a5_t "
+      "  WHERE v > 10 AND b >= 2"
+      ") u",
+      nullptr);
+  EXPECT_EQ(blk_rows, blk_oracle);
+  EXPECT_EQ(blk_exp.find("fanout_groups="), std::string::npos) << blk_exp;
 }
 
 TEST(PipelineP3bTest, L20TileRefillBufferTypesNullsPositionsAndPinOwnership) {

@@ -5219,23 +5219,44 @@ void PipelineRunner::WireMultiConsumerFanout(
   };
 
   // Promoting UNION ALL `OnDemand` branch sinks into eager fanout is sound
-  // when no stage in the graph has a `LimitOp` and we are not inside a
-  // sub-frame (e.g. EXISTS) that may stop pulling before opening later
-  // branches.
+  // when we are not inside a sub-frame (e.g. EXISTS) that may stop pulling
+  // before opening later branches, no stage has a `LimitOp`, and the branch
+  // feeds directly into the root streaming `OocConcatSource` rather than a
+  // downstream blocking stage (whose `QueryMemoryGrant::OperatorBudgetBytes()`
+  // share would otherwise be divided across all K eagerly materialized branch
+  // outputs' live `ActiveConsumerGuard`s simultaneously, e.g. ROLLUP ->
+  // Window).
   const bool graph_has_limit_op =
       std::ranges::any_of(stages_, [](const PipelineStageState& st) {
         return std::ranges::any_of(st.operators, [](const OpPtr& op) {
           return dynamic_cast<const LimitOp*>(op.get()) != nullptr;
         });
       });
-  const bool allow_on_demand_promote = !frame_ && !graph_has_limit_op;
+  std::unordered_set<const DeferredPipelineSource*> root_concat_deferred;
+  if (!frame_ && !graph_has_limit_op && stages_.back().sink == nullptr) {
+    auto collect_concat_deferred = [&](auto&& self,
+                                       const PipelineSource* src) -> void {
+      if (const auto* concat = dynamic_cast<const OocConcatSource*>(src)) {
+        for (const auto& input : concat->Inputs()) {
+          if (const auto* def = dynamic_cast<const DeferredPipelineSource*>(
+                  input.source.get())) {
+            root_concat_deferred.insert(def);
+          } else {
+            self(self, input.source.get());
+          }
+        }
+      }
+    };
+    collect_concat_deferred(collect_concat_deferred,
+                            stages_.back().source.get());
+  }
 
   auto is_consumer_eligible = [&](size_t idx) -> bool {
     if (idx >= blocking_end) return false;
     const auto& st = stages_[idx];
     if (st.inherited || st.completed || st.sink == nullptr ||
-        (!allow_on_demand_promote && st.output_binding &&
-         st.output_binding->OnDemand())) {
+        (st.output_binding && st.output_binding->OnDemand() &&
+         !root_concat_deferred.contains(st.output_binding.get()))) {
       return false;
     }
     if (IsInActivePartitionChain(graph_.partition_chains, chain_active, idx)) {

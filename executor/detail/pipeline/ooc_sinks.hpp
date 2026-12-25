@@ -2071,6 +2071,10 @@ class OocConcatSource final : public PipelineSource {
   [[nodiscard]] std::string Describe() const override { return "SetOperation"; }
   void Explain(std::ostream& out, int indent) const override;
   void DumpExplain(std::ostream& out, int indent) const override;
+  [[nodiscard]] const std::vector<OocSetOpInputStream>& Inputs()
+      const noexcept {
+    return inputs_;
+  }
 
  private:
   std::vector<OocSetOpInputStream> inputs_;
