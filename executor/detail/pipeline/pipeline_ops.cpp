@@ -12005,6 +12005,299 @@ bool TryBindEncodedStageInputs(
   }
   return *any_encoded_out;
 }
+// C10 (`RunAlignedIntersection`): sweep-line intersects aligned `kRle` /
+// `kConst` inputs without expanding to flat rows, evaluating `filter` once per
+// common-refinement interval (preserving 3VL NULL semantics via
+// `run_null_bm`/`const_is_null`). Aborts and returns `false` (falling back to
+// flat/per-row evaluation) when average common run length is `< 4`.
+[[nodiscard]] bool TryFilterRunAligned(
+    PipelineContext* ctx, const TileView& input, const Schema& schema,
+    const LambProjectionStage::Bound& filter, LambSelectionKernel& binding,
+    size_t threshold, bool has_numeric, std::vector<uint32_t>* rows,
+    bool* ran_native_out) {
+  const uint32_t n = input.Size();
+  const LambScalar& prog = filter.stage.program;
+  if (input.HasSelection() || n < 4U || n > kDefaultVectorSize ||
+      prog.NeedsArena() || has_numeric || prog.num_inputs == 0U ||
+      prog.num_inputs > 32U || !prog.outputs.empty() ||
+      filter.stage.inputs.size() != prog.num_inputs ||
+      !TileHasLayout(input, schema)) {
+    return false;
+  }
+  std::array<uint8_t, 32> seen{};
+  std::array<uint32_t, 32> rle_in_idx{};
+  std::array<const TileColumnView*, 32> rle_cols{};
+  size_t rle_count = 0U;
+  bool all_jit_eligible = !filter.stage.guard.is_unsigned;
+  for (const auto& inst : prog.code) {
+    if (inst.kind != LambScalar::Kind::kInput) continue;
+    if (inst.lhs >= prog.num_inputs ||
+        filter.stage.inputs[inst.lhs] >= input.ColumnCount() ||
+        inst.predicate_result) {
+      return false;
+    }
+    if (seen[inst.lhs] != 0U) continue;
+    seen[inst.lhs] = 1U;
+    const TileColumnView& col = input.Col(filter.stage.inputs[inst.lhs]);
+    if (col.phys_rows != n || col.is_heterogeneous || col.is_json ||
+        (col.null_bm == nullptr) != (col.null_count == 0U)) {
+      return false;
+    }
+    const bool jit_ty =
+        (inst.type == ValueType::kInt64 || inst.type == ValueType::kDate ||
+         inst.type == ValueType::kTime || inst.type == ValueType::kDouble) &&
+        col.logical_type == inst.type && !col.phys_type.is_unsigned;
+    if (col.encoding == TileEncoding::kRle) {
+      if (col.meta.rle.run_count == 0U || col.meta.rle.run_ends == nullptr ||
+          (col.null_count < n && col.data == nullptr) ||
+          (col.null_count > 0U && col.meta.rle.run_null_bm == nullptr) ||
+          (col.phys_type.kind != PhysTypeKind::kI64 &&
+           col.phys_type.kind != PhysTypeKind::kF64 &&
+           col.phys_type.kind != PhysTypeKind::kSlice16)) {
+        return false;
+      }
+      if (!jit_ty || col.phys_type.kind == PhysTypeKind::kSlice16) {
+        all_jit_eligible = false;
+      }
+      rle_in_idx[rle_count] = inst.lhs;
+      rle_cols[rle_count] = &col;
+      ++rle_count;
+    } else if (col.encoding == TileEncoding::kConst) {
+      if (!col.const_is_null && col.data == nullptr) {
+        return false;
+      }
+      if (!jit_ty || (!col.const_is_null &&
+                      col.phys_type.kind == PhysTypeKind::kSlice16)) {
+        all_jit_eligible = false;
+      }
+    } else {
+      return false;
+    }
+  }
+  if (rle_count == 0U) {
+    return false;
+  }
+  const uint32_t max_runs = n / 4U;
+  std::array<uint32_t, kDefaultVectorSize / 4U> interval_starts{};
+  std::array<uint32_t, kDefaultVectorSize / 4U> interval_ends{};
+  std::array<uint32_t, 32> cursors{};
+  std::vector<uint32_t> rep_runs;
+  try {
+    rep_runs.resize(rle_count * max_runs);
+  } catch (const std::bad_alloc&) {
+    return false;
+  }
+  uint32_t common_runs = 0U;
+  uint32_t pos = 0U;
+  while (pos < n) {
+    if (common_runs >= max_runs) {
+      return false;
+    }
+    uint32_t next_end = n;
+    for (size_t j = 0; j < rle_count; ++j) {
+      const TileColumnView* col = rle_cols[j];
+      const uint32_t cur = cursors[j];
+      if (cur >= col->meta.rle.run_count) {
+        return false;
+      }
+      const uint32_t re = col->meta.rle.run_ends[cur];
+      if (re <= pos || re > n) {
+        return false;
+      }
+      if (re < next_end) {
+        next_end = re;
+      }
+    }
+    interval_starts[common_runs] = pos;
+    interval_ends[common_runs] = next_end;
+    for (size_t j = 0; j < rle_count; ++j) {
+      rep_runs[(j * max_runs) + common_runs] = cursors[j];
+    }
+    ++common_runs;
+    pos = next_end;
+    for (size_t j = 0; j < rle_count; ++j) {
+      if (rle_cols[j]->meta.rle.run_ends[cursors[j]] == pos) {
+        ++cursors[j];
+      }
+    }
+  }
+  if (common_runs == 0U) {
+    rows->clear();
+    return true;
+  }
+  TileArena rep_arena(ctx ? &ctx->grant : nullptr,
+                      TileArenaBilling::kGrantOrGlobal);
+  std::vector<TileColumnView> rep_cols(prog.num_inputs);
+  std::array<int32_t, 32> rle_slot_for_input{};
+  rle_slot_for_input.fill(-1);
+  for (size_t j = 0; j < rle_count; ++j) {
+    rle_slot_for_input[rle_in_idx[j]] = static_cast<int32_t>(j);
+  }
+  for (size_t in_i = 0; in_i < prog.num_inputs; ++in_i) {
+    if (seen[in_i] == 0U) {
+      auto nc = TileColumnView::MakeConstNull(
+          ValueType::kNull, PhysType::FromLogical(ValueType::kNull),
+          common_runs, rep_arena);
+      if (!nc.HasValue()) return false;
+      rep_cols[in_i] = nc.Value();
+      continue;
+    }
+    const TileColumnView& src = input.Col(filter.stage.inputs[in_i]);
+    if (rle_slot_for_input[in_i] >= 0) {
+      const auto j = static_cast<size_t>(rle_slot_for_input[in_i]);
+      const uint32_t* runs = rep_runs.data() + (j * max_runs);
+      const uint64_t* rnull = src.meta.rle.run_null_bm;
+      TileColumnWriter::Options opts;
+      opts.collation = src.collation;
+      opts.precision = src.precision;
+      opts.is_bool = src.is_bool;
+      opts.zero_null_bitmap = true;
+      auto w_or = TileColumnWriter::BeginFlat(
+          rep_arena, src.logical_type, src.phys_type, common_runs,
+          /*may_have_nulls=*/rnull != nullptr, opts);
+      if (!w_or.HasValue()) return false;
+      TileColumnWriter w = std::move(w_or.Value());
+      uint64_t* dst_bm = w.NullBitmap();
+      uint32_t nc = 0U;
+      if (src.phys_type.kind == PhysTypeKind::kSlice16) {
+        const auto* sv = static_cast<const StringSlice*>(src.data);
+        auto* dv = w.DataAs<StringSlice>();
+        for (uint32_t k = 0; k < common_runs; ++k) {
+          const uint32_t ri = runs[k];
+          if (rnull != nullptr &&
+              ((rnull[ri >> 6U] >> (ri & 63U)) & 1ULL) != 0ULL) {
+            tile_detail::SetNullBit(dst_bm, k);
+            dv[k] = StringSlice{};
+            ++nc;
+          } else {
+            dv[k] = sv[ri];
+          }
+        }
+      } else {
+        const auto* sv = static_cast<const uint64_t*>(src.data);
+        auto* dv = w.DataAs<uint64_t>();
+        for (uint32_t k = 0; k < common_runs; ++k) {
+          const uint32_t ri = runs[k];
+          if (rnull != nullptr &&
+              ((rnull[ri >> 6U] >> (ri & 63U)) & 1ULL) != 0ULL) {
+            tile_detail::SetNullBit(dst_bm, k);
+            dv[k] = 0ULL;
+            ++nc;
+          } else {
+            dv[k] = sv[ri];
+          }
+        }
+      }
+      rep_cols[in_i] = w.Commit(common_runs, nc);
+    } else if (src.const_is_null) {
+      auto nc = TileColumnView::MakeConstNull(src.logical_type, src.phys_type,
+                                              common_runs, rep_arena,
+                                              src.repr.alias_set);
+      if (!nc.HasValue()) return false;
+      TileColumnView cv = nc.Value();
+      cv.collation = src.collation;
+      cv.precision = src.precision;
+      cv.is_bool = src.is_bool;
+      rep_cols[in_i] = cv;
+    } else {
+      TileColumnView cv = src;
+      cv.phys_rows = common_runs;
+      cv.null_count = 0U;
+      cv.null_bm = nullptr;
+      rep_cols[in_i] = cv;
+    }
+  }
+  std::array<uint32_t, kDefaultVectorSize / 4U> surv_buf{};
+  const uint32_t* surv_ptr = nullptr;
+  size_t surv_n = 0U;
+  bool evaluated = false;
+  if (all_jit_eligible && StageEvalEnabled() && threshold != SIZE_MAX &&
+      !platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT") &&
+      JitInt64Kernels::Available()) {
+    using EK = StageProgram::EncodedReadKind;
+    std::vector<StageProgram::EncodedReadSpec> enc_specs(prog.num_inputs);
+    std::vector<EncodedColRuntime> enc_cols(prog.num_inputs);
+    for (size_t in_i = 0; in_i < prog.num_inputs; ++in_i) {
+      if (seen[in_i] == 0U) continue;
+      const TileColumnView& rc = rep_cols[in_i];
+      StageProgram::EncodedReadSpec rs;
+      rs.is_f64 = (rc.logical_type == ValueType::kDouble);
+      rs.has_nulls = rc.HasNulls();
+      EncodedColRuntime rt;
+      rt.phys_rows = common_runs;
+      if (rc.encoding == TileEncoding::kConst) {
+        rs.kind = EK::kConst;
+        rs.const_is_null = rc.const_is_null;
+        if (!rc.const_is_null) {
+          std::memcpy(&rt.param0, rc.data, sizeof(int64_t));
+        }
+      } else {
+        rs.kind = EK::kFlat;
+        rt.data = rc.data;
+        rt.null_bm = rc.null_bm;
+      }
+      enc_specs[in_i] = rs;
+      enc_cols[in_i] = rt;
+    }
+    auto enc_jit = JitEncodedStage::Lookup(prog, enc_specs, /*is_filter=*/true);
+    if (!enc_jit && R4bGate::ObserveRows(binding.rows, n, threshold)) {
+      enc_jit = JitEncodedStage::Compile(prog, enc_specs, /*is_filter=*/true);
+    }
+    if (enc_jit &&
+        enc_jit->Run(enc_cols, filter.literals.data(), nullptr, common_runs,
+                     surv_buf.data(), nullptr, nullptr, &surv_n) &&
+        surv_n <= common_runs) {
+      surv_ptr = surv_buf.data();
+      evaluated = true;
+      if (ran_native_out != nullptr) *ran_native_out = true;
+      if (ctx != nullptr) {
+        ctx->lamb_select_jit_batches.fetch_add(1, std::memory_order_relaxed);
+        ctx->lamb_encoded_jit_batches.fetch_add(1, std::memory_order_relaxed);
+        ctx->lamb_rle_jit_batches.fetch_add(1, std::memory_order_relaxed);
+      }
+    }
+  }
+  TierC0Result c0_res;
+  if (!evaluated) {
+    TileView rep_tile;
+    rep_tile.SetColumns(common_runs, std::move(rep_cols));
+    std::array<size_t, 32> id_slots{};
+    for (size_t i = 0; i < prog.num_inputs; ++i) id_slots[i] = i;
+    const StageProgram sp = StageProgram::Build(&prog, {});
+    const TierC0FrameBinding frame{
+        .input_slots =
+            std::span<const size_t>(id_slots.data(), prog.num_inputs),
+        .literals = filter.literals.data(),
+    };
+    const Status st = ExecuteStageTierC0(
+        sp, &prog, {}, rep_tile, std::span<const TierC0FrameBinding>(&frame, 1),
+        rep_arena, &c0_res);
+    if (!st.ok() || c0_res.selected_count > common_runs) {
+      return false;
+    }
+    surv_ptr = c0_res.selected_rows;
+    surv_n = c0_res.selected_count;
+  }
+  size_t total_out = 0U;
+  for (size_t k = 0; k < surv_n; ++k) {
+    const uint32_t ri = surv_ptr[k];
+    total_out += interval_ends[ri] - interval_starts[ri];
+  }
+  rows->clear();
+  try {
+    rows->reserve(total_out);
+  } catch (const std::bad_alloc&) {
+    return false;
+  }
+  for (size_t k = 0; k < surv_n; ++k) {
+    const uint32_t ri = surv_ptr[k];
+    for (uint32_t r = interval_starts[ri]; r < interval_ends[ri]; ++r) {
+      rows->push_back(r);
+    }
+  }
+  return true;
+}
+
 }  // namespace
 
 StatusOr<bool> SelectStageRows(PipelineContext* ctx, const TileView& input,
@@ -12099,6 +12392,17 @@ StatusOr<bool> SelectStageRows(PipelineContext* ctx, const TileView& input,
       RETURN_IF_FAIL(checked);
       if (arena) arena->Reset();
     }
+  }
+  // C10: Run-aligned intersection over `kRle` / `kConst` columns (avg run >=
+  // 4).
+  {
+    bool rle_ran_native = false;
+    if (TryFilterRunAligned(ctx, input, schema, filter, binding, threshold,
+                            has_numeric, &rows, &rle_ran_native)) {
+      if (ran_native_out != nullptr) *ran_native_out = rle_ran_native;
+      return rle_ran_native;
+    }
+    rows.clear();
   }
   // C3/C4: Encoded-domain LLVM execution for non-flat TileColumnViews
   // (`kConst`, `kDict`, `kRle`, `kForBp` incl. FastLanes 1024-value unpack).

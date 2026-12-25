@@ -8648,5 +8648,179 @@ TEST(PipelineP3aTest, C12EncodingPreservingTransferFilterProjectAndGroupAgg) {
   }
 }
 
+TEST(PipelineP3aTest, C10RunAlignedIntersectionMultiRle3VlNullsAndFallback) {
+  const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
+  const ScopedEnvVar thresh("TINYLAMB_JIT_THRESHOLD_ROWS", "1");
+  constexpr uint32_t kN = 200;
+  const Schema sc(
+      "c10", {Column("r1", ValueType::kInt64), Column("r2", ValueType::kInt64),
+              Column("ck", ValueType::kInt64)});
+
+  // Mismatched run boundaries with 3VL NULL runs in both kRle columns:
+  // r1: [0,30)=5, [30,70)=NULL, [70,120)=20, [120,200)=0
+  // r2: [0,50)=2, [50,90)=2, [90,150)=NULL, [150,200)=3
+  // Common refinement has 7 intervals (avg run len 200/7 = 28.5 >= 4).
+  std::vector<int64_t> r1_vals{5, 0, 20, 0};
+  std::vector<uint32_t> r1_ends{30, 70, 120, 200};
+  uint64_t r1_rnull = uint64_t{1} << 1U;
+  std::array<uint64_t, 4> r1_nulls{};
+  for (uint32_t i = 30; i < 70; ++i)
+    r1_nulls[i >> 6U] |= uint64_t{1} << (i & 63U);
+
+  std::vector<int64_t> r2_vals{2, 9, 0, 3};
+  std::vector<uint32_t> r2_ends{50, 90, 150, 200};
+  uint64_t r2_rnull = uint64_t{1} << 2U;
+  std::array<uint64_t, 4> r2_nulls{};
+  for (uint32_t i = 90; i < 150; ++i)
+    r2_nulls[i >> 6U] |= uint64_t{1} << (i & 63U);
+
+  int64_t ck_val = 7;
+
+  TileColumnView c_r1;
+  c_r1.data = r1_vals.data();
+  c_r1.null_bm = r1_nulls.data();
+  c_r1.phys_rows = kN;
+  c_r1.null_count = 40;
+  c_r1.logical_type = ValueType::kInt64;
+  c_r1.phys_type = PhysType::FromLogical(ValueType::kInt64);
+  c_r1.encoding = TileEncoding::kRle;
+  c_r1.repr.alignment = alignof(int64_t);
+  c_r1.meta.rle = TileRleMeta{.run_ends = r1_ends.data(),
+                              .run_null_bm = &r1_rnull,
+                              .run_count = 4,
+                              .run_id = NextTileDictId()};
+
+  TileColumnView c_r2;
+  c_r2.data = r2_vals.data();
+  c_r2.null_bm = r2_nulls.data();
+  c_r2.phys_rows = kN;
+  c_r2.null_count = 60;
+  c_r2.logical_type = ValueType::kInt64;
+  c_r2.phys_type = PhysType::FromLogical(ValueType::kInt64);
+  c_r2.encoding = TileEncoding::kRle;
+  c_r2.repr.alignment = alignof(int64_t);
+  c_r2.meta.rle = TileRleMeta{.run_ends = r2_ends.data(),
+                              .run_null_bm = &r2_rnull,
+                              .run_count = 4,
+                              .run_id = NextTileDictId()};
+
+  TileColumnView c_ck;
+  c_ck.data = &ck_val;
+  c_ck.phys_rows = kN;
+  c_ck.logical_type = ValueType::kInt64;
+  c_ck.phys_type = PhysType::FromLogical(ValueType::kInt64);
+  c_ck.encoding = TileEncoding::kConst;
+  c_ck.repr.alignment = alignof(int64_t);
+
+  TileView rle_tile;
+  rle_tile.SetColumns(kN, {c_r1, c_r2, c_ck});
+  ASSERT_TRUE(rle_tile.Valid());
+
+  TileArena flat_arena;
+  TileView flat_tile;
+  ASSERT_SUCCESS(rle_tile.CompactInto(flat_arena, &flat_tile,
+                                      /*copy_strings=*/true,
+                                      /*preserve_dict=*/false));
+
+  using enum BinaryOperation;
+  const std::vector<Expression> preds{
+      // AND: TRUE AND NULL -> NULL (rejected).
+      BinaryExpressionExp(
+          BinaryExpressionExp(ColumnValueExp("r1"), kGreaterThan,
+                              ConstantValueExp(Value(int64_t{10}))),
+          kAnd,
+          BinaryExpressionExp(ColumnValueExp("r2"), kEquals,
+                              ConstantValueExp(Value(int64_t{9})))),
+      // OR: TRUE OR NULL -> TRUE (kept), FALSE OR NULL -> FALSE.
+      BinaryExpressionExp(
+          BinaryExpressionExp(ColumnValueExp("r1"), kGreaterThan,
+                              ConstantValueExp(Value(int64_t{10}))),
+          kOr,
+          BinaryExpressionExp(ColumnValueExp("r2"), kEquals,
+                              ConstantValueExp(Value(int64_t{2})))),
+      // IS NULL / IS NOT NULL.
+      BinaryExpressionExp(
+          UnaryExpressionExp(ColumnValueExp("r1"), UnaryOperation::kIsNull),
+          kOr,
+          UnaryExpressionExp(ColumnValueExp("r2"), UnaryOperation::kIsNull)),
+      // Mixed kRle + kRle + kConst with IS DISTINCT FROM.
+      BinaryExpressionExp(
+          BinaryExpressionExp(ColumnValueExp("r1"), kIsDistinctFrom,
+                              ConstantValueExp(Value(int64_t{5}))),
+          kAnd,
+          BinaryExpressionExp(ColumnValueExp("ck"), kEquals,
+                              ConstantValueExp(Value(int64_t{7})))),
+  };
+
+  for (const bool disable_jit : {false, true}) {
+    const ScopedEnvVar no_jit("TINYLAMB_DISABLE_STAGE_JIT",
+                              disable_jit ? "1" : nullptr);
+    const bool expect_jit =
+        !disable_jit && StageEvalEnabled() && JitInt64Kernels::Available();
+    for (size_t pi = 0; pi < preds.size(); ++pi) {
+      const auto fstage = LambFilterStage::Match(preds[pi], sc);
+      ASSERT_TRUE(fstage.has_value()) << "pi=" << pi;
+      FilterOp rle_op(preds[pi], sc, fstage);
+      FilterOp flat_op(preds[pi], sc, fstage);
+      PipelineContext rle_ctx(nullptr, QueryMemoryGrant{}, 1);
+      PipelineContext flat_ctx(nullptr, QueryMemoryGrant{}, 1);
+      ASSERT_SUCCESS(rle_op.Open(&rle_ctx));
+      ASSERT_SUCCESS(flat_op.Open(&flat_ctx));
+
+      TileArena ra, fa;
+      TileView ro, fo;
+      bool rex = false;
+      bool fex = false;
+      ASSERT_SUCCESS(rle_op.ProcessTile(&rle_ctx, rle_tile, ra, &ro, &rex));
+      ASSERT_SUCCESS(flat_op.ProcessTile(&flat_ctx, flat_tile, fa, &fo, &fex));
+      ASSERT_EQ(ro.Size(), fo.Size())
+          << "pi=" << pi << " nojit=" << disable_jit;
+      for (uint32_t i = 0; i < ro.Size(); ++i) {
+        EXPECT_EQ(ro.RowAt(i), fo.RowAt(i)) << "pi=" << pi << " i=" << i;
+      }
+      if (expect_jit) {
+        EXPECT_GT(rle_ctx.lamb_rle_jit_batches.load(), 0U) << "pi=" << pi;
+        EXPECT_GT(rle_ctx.lamb_encoded_jit_batches.load(), 0U) << "pi=" << pi;
+      } else {
+        EXPECT_EQ(rle_ctx.lamb_encoded_jit_batches.load(), 0U) << "pi=" << pi;
+      }
+    }
+  }
+
+  // Avg run length < 4 (runs of length 2 -> 100 runs) falls back with parity.
+  std::vector<int64_t> short_vals(100);
+  std::vector<uint32_t> short_ends(100);
+  for (uint32_t i = 0; i < 100; ++i) {
+    short_vals[i] = static_cast<int64_t>(i % 7U);
+    short_ends[i] = (i + 1U) * 2U;
+  }
+  TileColumnView c_short = c_r1;
+  c_short.data = short_vals.data();
+  c_short.null_bm = nullptr;
+  c_short.null_count = 0;
+  c_short.meta.rle = TileRleMeta{.run_ends = short_ends.data(),
+                                 .run_null_bm = nullptr,
+                                 .run_count = 100,
+                                 .run_id = NextTileDictId()};
+  TileView short_tile;
+  short_tile.SetColumns(kN, {c_short, c_r2, c_ck});
+  ASSERT_TRUE(short_tile.Valid());
+  const Expression spred =
+      BinaryExpressionExp(ColumnValueExp("r1"), kGreaterThanEquals,
+                          ConstantValueExp(Value(int64_t{4})));
+  FilterOp sop(spred, sc, LambFilterStage::Match(spred, sc));
+  PipelineContext sctx(nullptr, QueryMemoryGrant{}, 1);
+  ASSERT_SUCCESS(sop.Open(&sctx));
+  TileArena sa;
+  TileView so;
+  bool sex = false;
+  ASSERT_SUCCESS(sop.ProcessTile(&sctx, short_tile, sa, &so, &sex));
+  size_t exp_short = 0;
+  for (uint32_t i = 0; i < kN; ++i) {
+    if (((i / 2U) % 7U) >= 4U) ++exp_short;
+  }
+  EXPECT_EQ(so.Size(), exp_short);
+}
+
 }  // namespace
 }  // namespace tinylamb
