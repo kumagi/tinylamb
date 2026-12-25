@@ -7805,17 +7805,17 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
     if (kind == JK::kMark) {
       pp->SetMarkMetadata(mark_column, mark_null_aware);
     }
-    if (pred) {
+    const bool wrap_cross_sel =
+        pred && kind == JK::kInner && !ContainsVolatileCall(pred);
+    if (pred && !wrap_cross_sel) {
       pp->SetJoinNotes({}, pred);
     }
-    if (kind != JK::kInner || (pred && ContainsVolatileCall(pred))) {
+    if (!wrap_cross_sel && (kind != JK::kInner || pred)) {
       pp->ApplyJoinCardinality(cje.out_rows, cje.unmatched_left,
                                cje.unmatched_right, false, false);
     }
-    Plan p = pp;
-    if (pred && kind == JK::kInner && !ContainsVolatileCall(pred)) {
-      p = WrapSel(std::move(p), pred);
-    }
+    Plan p =
+        wrap_cross_sel ? WrapSel(std::move(pp), pred) : Plan(std::move(pp));
     const double rows = ToD(cje.out_rows);
     const double pairs = CrossWorkRows(left) * CrossWorkRows(right);
     const double ccost = pairs + lr + rr;
@@ -8107,7 +8107,7 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
       hspill = EstimateHashJoinSpillCost(br, bsc, pr, psc, ctx, budget);
       hover = hspill + (br * 0.05);
     }
-    pp->SetJoinNotes(eq.null_safe, residual);
+    pp->SetJoinNotes(eq.null_safe, wrap_inner_res ? Expr{} : residual);
     if (kind == JK::kInner) {
       if (jce.left_unique || jce.right_unique) {
         pp->ApplyJoinCardinality(*equi_rows, std::nullopt, std::nullopt,
@@ -9181,15 +9181,14 @@ Alts BatchNestedLoopFor(const OptExpr& cond, const BP& left, const BP& right,
                                               *kind)
                    : make_shared<ProductPlan>(left.plan, right.plan, *kind,
                                               RowEstimate(jce.inner_full)));
-  pp->SetJoinNotes({}, pred);
-  if (!wrap_sel || ContainsVolatileCall(pred)) {
+  const bool wrap_bnl_sel = wrap_sel && !ContainsVolatileCall(pred);
+  pp->SetJoinNotes({}, wrap_bnl_sel ? Expr{} : pred);
+  if (!wrap_bnl_sel) {
     pp->ApplyJoinCardinality(jce.out_rows, jce.unmatched_left,
                              jce.unmatched_right, false, false);
   }
   pp->PreferBatchNestedLoop();
-  Plan p = (wrap_sel && !ContainsVolatileCall(pred))
-               ? WrapSel(std::move(pp), pred)
-               : Plan(std::move(pp));
+  Plan p = wrap_bnl_sel ? WrapSel(std::move(pp), pred) : Plan(std::move(pp));
   const double pairs = CrossWorkRows(left) * CrossWorkRows(right);
   const double bnl_cost = (pairs * 0.8) + lr + rr;
   Alt alt = MkAlt(std::move(p), bnl_cost, ToD(jce.out_rows));

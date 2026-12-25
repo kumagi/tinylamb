@@ -8872,5 +8872,98 @@ TEST_F(ImplementationRulesTest,
   ASSERT_SUCCESS(rtx.Abort());
 }
 
+TEST_F(ImplementationRulesTest,
+       InnerJoinWrappedSelectionDoesNotDuplicateResidualNote) {
+  auto make_side = [](const std::string& rel) {
+    return std::make_shared<ValuesPlan>(
+        Schema(rel, {Column(ColumnName(rel, "k"), ValueType::kInt64),
+                     Column(ColumnName(rel, "v"), ValueType::kInt64)}),
+        std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{10})}),
+                         Row({Value(int64_t{2}), Value(int64_t{100})})});
+  };
+  const Plan lp = make_side("l");
+  const Plan rp = make_side("r");
+  const std::vector<BestPlan> children{
+      BestPlan{.plan = lp, .estimated_rows = 2.0},
+      BestPlan{.plan = rp, .estimated_rows = 2.0}};
+  Memo memo;
+  const GroupId root = memo.Build({"l", "r"});
+  const Expression equi = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("l", "k")), BinaryOperation::kEquals,
+      ColumnValueExp(ColumnName("r", "k")));
+  const Expression unsafe_res = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("l", "v")), BinaryOperation::kLessThan,
+      BinaryExpressionExp(ColumnValueExp(ColumnName("r", "v")),
+                          BinaryOperation::kMultiply,
+                          ConstantValueExp(Value(int64_t{20}))));
+  const Expression volatile_res = BinaryExpressionExp(
+      FunctionCallExp("random", {}), BinaryOperation::kGreaterThan,
+      ConstantValueExp(Value(-1.0)));
+
+  // 1. Inner hash join with unsafe residual wraps SelectionPlan and leaves
+  //    ProductPlan::ResidualNote() null so HighIr/PipelineLowering does not
+  //    evaluate the unsafe residual twice.
+  {
+    LogicalExpression le = memo.Get(root).expressions.front();
+    le.operation = LogicalOperator::kJoin;
+    le.predicate = BinaryExpressionExp(equi, BinaryOperation::kAnd, unsafe_res);
+    const auto alts = FindRule("hash_join")
+                          .Apply(memo, root, le, children, PhysicalProperties{},
+                                 RuleContext::Empty());
+    ASSERT_FALSE(alts.empty());
+    const auto* sel = dynamic_cast<const SelectionPlan*>(alts[0].plan.get());
+    ASSERT_NE(sel, nullptr);
+    const auto* prod = dynamic_cast<const ProductPlan*>(sel->Src().get());
+    ASSERT_NE(prod, nullptr);
+    EXPECT_EQ(prod->ResidualNote(), nullptr);
+  }
+
+  // 2. Inner batch nested loop with unsafe residual wraps SelectionPlan and
+  //    leaves ProductPlan::ResidualNote() null.
+  {
+    LogicalExpression le = memo.Get(root).expressions.front();
+    le.operation = LogicalOperator::kJoin;
+    le.predicate = unsafe_res;
+    const auto alts = FindRule("nested_loop_join")
+                          .Apply(memo, root, le, children, PhysicalProperties{},
+                                 RuleContext::Empty());
+    ASSERT_FALSE(alts.empty());
+    const auto* sel = dynamic_cast<const SelectionPlan*>(alts[0].plan.get());
+    ASSERT_NE(sel, nullptr);
+    const auto* prod = dynamic_cast<const ProductPlan*>(sel->Src().get());
+    ASSERT_NE(prod, nullptr);
+    EXPECT_EQ(prod->ResidualNote(), nullptr);
+  }
+
+  // 3. Volatile inner residual and non-inner outer residual are NOT wrapped
+  //    and keep ProductPlan::ResidualNote() populated.
+  {
+    LogicalExpression le = memo.Get(root).expressions.front();
+    le.operation = LogicalOperator::kJoin;
+    le.predicate =
+        BinaryExpressionExp(equi, BinaryOperation::kAnd, volatile_res);
+    const auto alts = FindRule("hash_join")
+                          .Apply(memo, root, le, children, PhysicalProperties{},
+                                 RuleContext::Empty());
+    ASSERT_FALSE(alts.empty());
+    const auto* prod = dynamic_cast<const ProductPlan*>(alts[0].plan.get());
+    ASSERT_NE(prod, nullptr);
+    EXPECT_NE(prod->ResidualNote(), nullptr);
+  }
+  {
+    LogicalExpression le = memo.Get(root).expressions.front();
+    le.operation = LogicalOperator::kOuterJoin;
+    le.join_type = 0;
+    le.predicate = BinaryExpressionExp(equi, BinaryOperation::kAnd, unsafe_res);
+    const auto alts = FindRule("hash_join")
+                          .Apply(memo, root, le, children, PhysicalProperties{},
+                                 RuleContext::Empty());
+    ASSERT_FALSE(alts.empty());
+    const auto* prod = dynamic_cast<const ProductPlan*>(alts[0].plan.get());
+    ASSERT_NE(prod, nullptr);
+    EXPECT_NE(prod->ResidualNote(), nullptr);
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb
