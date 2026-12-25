@@ -33,6 +33,7 @@
 #include "plan/full_scan_plan.hpp"
 #include "query/googlesql_ast_visitor.hpp"
 #include "query/grouped_pipeline_lowering.hpp"
+#include "query/plan_cache.hpp"
 #include "query/sql_engine.hpp"
 #include "table/table_statistics.hpp"
 #include "type/column.hpp"
@@ -1451,6 +1452,153 @@ TEST(PipelineRuntimeFactsSqlTest,
                         ctx.GetStats("corr_t"));
   EXPECT_EQ(stats->Rows(), 2000U);
   ASSERT_EQ(ctx.Abort(), Status::kSuccess);
+}
+
+TEST(PipelineRuntimeFactsSqlTest,
+     CeFeedbackAnalyticalAggregateRecordsJoinAndImprovesSiblingLiteral) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("p3a_aggfb_" + RandomString()));
+  SqlEngine engine(*db);
+  auto ctx = db->BeginContext();
+  const auto exec_all = [&](std::string_view sql) -> std::vector<Row> {
+    auto res = engine.Execute(ctx, sql);
+    EXPECT_TRUE(res.HasValue()) << sql << ": " << res.GetStatus();
+    if (!res.HasValue()) return {};
+    auto rows = res.Value().Collect();
+    EXPECT_EQ(res.Value().GetStatus(), Status::kSuccess) << sql;
+    return rows;
+  };
+  exec_all("CREATE TABLE agg_t (id INT64 NOT NULL, a INT64 NOT NULL)");
+  exec_all("CREATE TABLE agg_u (id INT64 NOT NULL, b INT64 NOT NULL)");
+  exec_all(
+      "INSERT INTO agg_t SELECT n, MOD(n, 50) "
+      "FROM UNNEST(GENERATE_ARRAY(0, 1999)) AS n");
+  exec_all(
+      "INSERT INTO agg_u SELECT n, MOD(n, 50) "
+      "FROM UNNEST(GENERATE_ARRAY(0, 1999)) AS n");
+  exec_all("ANALYZE agg_t");
+  exec_all("ANALYZE agg_u");
+  ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  engine.CeFeedback().Clear();
+  ctx = db->BeginContext();
+
+  const auto explain_join_est = [&](std::string_view sql) -> double {
+    const auto rows = exec_all(sql);
+    for (const Row& r : rows) {
+      const std::string_view line = r[0].AsStringView();
+      if (line.find("Join") != std::string_view::npos) {
+        const size_t pos = line.find("est_rows=");
+        if (pos != std::string_view::npos) {
+          return std::stod(std::string(line.substr(pos + 9)));
+        }
+      }
+    }
+    return -1.0;
+  };
+
+  const double cold_join_est = explain_join_est(
+      "EXPLAIN SELECT COUNT(*) FROM agg_t "
+      "JOIN agg_u ON agg_t.id = agg_u.id "
+      "WHERE agg_t.a = 11 AND agg_u.b = 11");
+  ASSERT_GT(cold_join_est, 0.0);
+
+  // Analytical COUNT(*) over join must record intermediate join CE feedback.
+  const auto cnt_rows = exec_all(
+      "SELECT COUNT(*) FROM agg_t JOIN agg_u ON agg_t.id = agg_u.id "
+      "WHERE agg_t.a = 10 AND agg_u.b = 10");
+  ASSERT_EQ(cnt_rows.size(), 1U);
+  EXPECT_EQ(cnt_rows[0][0], Value(int64_t{40}));
+  EXPECT_GE(engine.CeFeedback().Size(), 1U);
+  EXPECT_GE(engine.CeFeedback().TemplateSize(), 1U);
+
+  const uint64_t tmpl_hits_before = engine.CeFeedback().TemplateHitCount();
+  const double warm_join_est = explain_join_est(
+      "EXPLAIN SELECT COUNT(*) FROM agg_t "
+      "JOIN agg_u ON agg_t.id = agg_u.id "
+      "WHERE agg_t.a = 11 AND agg_u.b = 11");
+  EXPECT_GT(engine.CeFeedback().TemplateHitCount(), tmpl_hits_before);
+  EXPECT_GT(warm_join_est, cold_join_est * 2.0)
+      << "cold=" << cold_join_est << " warm=" << warm_join_est;
+
+  // Analytical GROUP BY ... ORDER BY ... LIMIT above blocking aggregation must
+  // also record clean intermediate join observations.
+  engine.CeFeedback().Clear();
+  const auto grp_rows = exec_all(
+      "SELECT agg_t.a, COUNT(*) FROM agg_t JOIN agg_u ON agg_t.id = agg_u.id "
+      "WHERE agg_t.a = 12 AND agg_u.b = 12 "
+      "GROUP BY agg_t.a ORDER BY COUNT(*) DESC LIMIT 5");
+  ASSERT_EQ(grp_rows.size(), 1U);
+  EXPECT_EQ(grp_rows[0][1], Value(int64_t{40}));
+  EXPECT_GE(engine.CeFeedback().Size(), 1U);
+  EXPECT_GE(engine.CeFeedback().TemplateSize(), 1U);
+  ASSERT_EQ(ctx.Abort(), Status::kSuccess);
+}
+
+TEST(PipelineRuntimeFactsSqlTest,
+     CeFeedbackPspReplayDifferentLiteralDoesNotCorruptTemplate) {
+  PreparedPlanCache::Instance().Clear();
+  CurrentCompiledPlans().clear();
+  CurrentPspTemplates().Clear();
+  const ScopeExit cleanup([] {
+    PreparedPlanCache::Instance().Clear();
+    CurrentCompiledPlans().clear();
+    CurrentPspTemplates().Clear();
+  });
+
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("p3a_pspfb_" + RandomString()));
+  SqlEngine engine(*db);
+  auto ctx = db->BeginContext();
+  const auto exec_all = [&](std::string_view sql) -> std::vector<Row> {
+    auto res = engine.Execute(ctx, sql);
+    EXPECT_TRUE(res.HasValue()) << sql << ": " << res.GetStatus();
+    if (!res.HasValue()) return {};
+    auto rows = res.Value().Collect();
+    EXPECT_EQ(res.Value().GetStatus(), Status::kSuccess) << sql;
+    return rows;
+  };
+  exec_all("CREATE TABLE psp_skew (k INT64 NOT NULL, v INT64 NOT NULL)");
+  // k = 1 has 15 rows (1.5%), k = 2 has 95 rows (9.5%) -> both fall in the same
+  // PSP selectivity bucket [1%, 10%] so k = 2 replays k = 1's cached plan while
+  // having a 6.3x different row count.
+  exec_all(
+      "INSERT INTO psp_skew SELECT 1, n "
+      "FROM UNNEST(GENERATE_ARRAY(0, 14)) AS n");
+  exec_all(
+      "INSERT INTO psp_skew SELECT 2, n "
+      "FROM UNNEST(GENERATE_ARRAY(0, 94)) AS n");
+  exec_all(
+      "INSERT INTO psp_skew SELECT 3 + MOD(n, 45), n "
+      "FROM UNNEST(GENERATE_ARRAY(0, 889)) AS n");
+  exec_all("ANALYZE psp_skew");
+  ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+
+  ctx = db->BeginReadOnlyContext();
+  // Fill parameterized compiled plan cache with literal k = 1 (est ~ 15).
+  const auto r1 = exec_all("SELECT v FROM psp_skew WHERE k = 1");
+  ASSERT_EQ(r1.size(), 15U);
+  engine.CeFeedback().Clear();
+  const uint64_t replays_before = PlanCacheStats().replays.load();
+
+  // Cross-parameter PSP replay with k = 2 (95 rows != est(1) ~ 15):
+  // exact observation for k = 2 is recorded under k = 2's own key (preserving
+  // PSP hysteresis without overwriting k = 1), while template feedback MUST
+  // NOT be polluted by 95 / est(1).
+  const auto r2 = exec_all("SELECT v FROM psp_skew WHERE k = 2");
+  ASSERT_EQ(r2.size(), 95U);
+  EXPECT_EQ(PlanCacheStats().replays.load(), replays_before + 1);
+  EXPECT_EQ(engine.CeFeedback().TemplateSize(), 0U);
+  EXPECT_EQ(engine.CeFeedback().Size(), 1U);
+
+  // Exact-parameter replay with k = 1 (same literal as compiled plan):
+  // k = 1 was NOT overwritten by r2 so no spurious PSP eviction occurs, and
+  // raw_estimated_rows matches k = 1 so template recording is permitted.
+  const auto r1_again = exec_all("SELECT v FROM psp_skew WHERE k = 1");
+  ASSERT_EQ(r1_again.size(), 15U);
+  EXPECT_EQ(PlanCacheStats().replays.load(), replays_before + 2);
+  EXPECT_EQ(engine.CeFeedback().TemplateSize(), 1U);
+  EXPECT_EQ(engine.CeFeedback().Size(), 2U);
+  ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
 }
 
 TEST(PipelineRuntimeFactsSqlTest,

@@ -434,6 +434,10 @@ struct CompiledPlan {
       // rebound via frame->bind on replay; never mutated in place).
       std::vector<Expression> conjuncts;
       double estimated_rows{0.0};
+      // Pre-feedback raw base estimate at compile time for
+      // `compiled->parameters`. Used for LEO template ratios on exact-parameter
+      // replays only.
+      std::optional<double> raw_estimated_rows;
     };
     std::optional<CeFeedbackSpec> ce_feedback;
   };

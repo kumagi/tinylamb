@@ -1382,15 +1382,27 @@ struct CeFeedbackNodeTarget {
   feedback::FeedbackKey key{};
   optional<feedback::FeedbackKey> template_key;
   double estimated_rows{0.0};
+  optional<double> raw_estimated_rows;
   vector<string> tables;
 };
+
+// Returns the pre-feedback raw base estimated row count for `p`.
+// Hooked directly into `PlanBase::RawEstimatedRows()` once `w5-search-cost`
+// lands on `opt/unified-v3`.
+optional<double> PlanRawEstimatedRows(const PlanBase& p) noexcept {
+  const auto& est = p.ExplainInfo().estimated_rows;
+  if (est.has_value() && std::isfinite(*est) && *est >= 0.0) {
+    return *est;
+  }
+  return static_cast<double>(p.EmitRowCount());
+}
 
 class CeFeedbackObserverExecutor final : public ExecutorBase {
  public:
   CeFeedbackObserverExecutor(
       Executor inner, std::shared_ptr<feedback::CeFeedbackCache> cache,
-      feedback::FeedbackKey key, double estimated_rows,
-      uint64_t expected_generation,
+      optional<feedback::FeedbackKey> key, double estimated_rows,
+      optional<double> raw_estimated_rows, uint64_t expected_generation,
       std::shared_ptr<const std::atomic<bool>> cancel_signal,
       vector<string> tables = {},
       vector<CeFeedbackNodeTarget> node_targets = {},
@@ -1401,6 +1413,7 @@ class CeFeedbackObserverExecutor final : public ExecutorBase {
         key_(key),
         template_key_(template_key),
         estimated_rows_(estimated_rows),
+        raw_estimated_rows_(raw_estimated_rows),
         expected_generation_(expected_generation),
         cancel_signal_(std::move(cancel_signal)),
         tables_(std::move(tables)),
@@ -1458,14 +1471,14 @@ class CeFeedbackObserverExecutor final : public ExecutorBase {
           l1b != nullptr
               ? l1b->RootExternallyRuntimeFilterPruned()
               : (pipe != nullptr && pipe->RootExternallyRuntimeFilterPruned());
-      if (!root_ext_pruned) {
+      if (key_.has_value() && !root_ext_pruned) {
         cache_->RecordIfGeneration(
-            key_, estimated_rows_, static_cast<double>(observed_rows_),
-            expected_generation_, feedback::ObservationKind::kComplete,
-            tables_);
-        if (template_key_.has_value()) {
+            *key_, raw_estimated_rows_.value_or(estimated_rows_),
+            static_cast<double>(observed_rows_), expected_generation_,
+            feedback::ObservationKind::kComplete, tables_);
+        if (template_key_.has_value() && raw_estimated_rows_.has_value()) {
           cache_->RecordTemplateIfGeneration(
-              *template_key_, estimated_rows_,
+              *template_key_, *raw_estimated_rows_,
               static_cast<double>(observed_rows_), expected_generation_,
               feedback::ObservationKind::kComplete, tables_);
         }
@@ -1502,12 +1515,12 @@ class CeFeedbackObserverExecutor final : public ExecutorBase {
             continue;
           }
           cache_->RecordIfGeneration(
-              t.key, t.estimated_rows, static_cast<double>(*unpruned_rows),
-              expected_generation_, feedback::ObservationKind::kComplete,
-              t.tables);
-          if (t.template_key.has_value()) {
+              t.key, t.raw_estimated_rows.value_or(t.estimated_rows),
+              static_cast<double>(*unpruned_rows), expected_generation_,
+              feedback::ObservationKind::kComplete, t.tables);
+          if (t.template_key.has_value() && t.raw_estimated_rows.has_value()) {
             cache_->RecordTemplateIfGeneration(
-                *t.template_key, t.estimated_rows,
+                *t.template_key, *t.raw_estimated_rows,
                 static_cast<double>(*unpruned_rows), expected_generation_,
                 feedback::ObservationKind::kComplete, t.tables);
           }
@@ -1518,9 +1531,10 @@ class CeFeedbackObserverExecutor final : public ExecutorBase {
 
   Executor inner_;
   std::shared_ptr<feedback::CeFeedbackCache> cache_;
-  feedback::FeedbackKey key_{};
+  optional<feedback::FeedbackKey> key_;
   optional<feedback::FeedbackKey> template_key_;
   double estimated_rows_{0.0};
+  optional<double> raw_estimated_rows_;
   uint64_t expected_generation_{0};
   std::shared_ptr<const std::atomic<bool>> cancel_signal_;
   vector<string> tables_;
@@ -1861,21 +1875,147 @@ optional<feedback::FeedbackKey> BuildCeFeedbackKeyFromParts(
   return key;
 }
 
+// Extracts the preserved-side inner-join base tables and subquery-free
+// predicates touching only those tables so analytical queries (GROUP BY,
+// aggregates, HAVING, DISTINCT, WINDOW, WITH, LEFT OUTER JOIN, WHERE
+// subqueries) can safely collect intermediate Scan/InnerJoin RuntimeFacts.
+bool BuildIntermediateCeFeedbackQuery(
+    const SelStmt& sel, TxnCtx& ctx,
+    const unordered_map<string, Plan>& inherited_shared_ctes,
+    QueryData* out_query) {
+  if (out_query == nullptr || sel.Sources().empty()) {
+    return false;
+  }
+  unordered_set<string> cte_names;
+  for (const auto& [cte_name, _] : sel.WithQueries()) {
+    cte_names.insert(AsciiToLower(cte_name));
+  }
+  for (const SelSrc& src : sel.Sources()) {
+    if (src.from_nested_join || !src.nested_sources.empty() ||
+        src.sample.has_value() || src.vector_search.has_value() ||
+        !src.using_columns.empty() || src.join_type == JT::kRight ||
+        src.join_type == JT::kFull) {
+      return false;
+    }
+  }
+  unordered_set<string> seen_aliases;
+  vector<Expr> join_and_where;
+  for (size_t i = 0; i < sel.Sources().size(); ++i) {
+    const SelSrc& src = sel.Sources()[i];
+    if (i > 0 && src.join_type == JT::kLeft) {
+      break;
+    }
+    if (src.query || src.unnest || src.is_lateral || src.table.empty()) {
+      continue;
+    }
+    const string low_tbl = AsciiToLower(src.table);
+    if (cte_names.contains(low_tbl) ||
+        inherited_shared_ctes.contains(src.table)) {
+      continue;
+    }
+    const string rel = !src.alias.empty() ? src.alias : src.table;
+    if (!seen_aliases.insert(AsciiToLower(rel)).second) {
+      return false;
+    }
+    auto tbl_or = ctx.GetTable(src.table);
+    if (!tbl_or.HasValue() || !tbl_or.Value()) {
+      return false;
+    }
+    out_query->from_.push_back(rel);
+    if (!src.alias.empty() && src.alias != src.table) {
+      out_query->aliases_.emplace(src.alias, src.table);
+    }
+    if (i > 0 && src.join_condition &&
+        !ContainsQueryExpression(src.join_condition)) {
+      for (const Expr& c : SplitConjuncts(src.join_condition)) {
+        if (c && !ContainsQueryExpression(c)) {
+          join_and_where.push_back(c);
+        }
+      }
+    }
+  }
+  if (out_query->from_.empty()) {
+    return false;
+  }
+  vector<Schema> included_schemas;
+  included_schemas.reserve(out_query->from_.size());
+  for (const string& rel : out_query->from_) {
+    const auto ait = out_query->aliases_.find(rel);
+    const string& phys = ait != out_query->aliases_.end() ? ait->second : rel;
+    auto tbl_or = ctx.GetTable(phys);
+    if (!tbl_or.HasValue() || !tbl_or.Value()) {
+      return false;
+    }
+    included_schemas.push_back(tbl_or.Value()->GetSchema());
+  }
+  auto col_in_included = [&](const CN& cn) -> bool {
+    if (!cn.schema.empty()) {
+      return rg::any_of(out_query->from_, [&](const string& r) {
+        return IdentifierEquals(r, cn.schema);
+      });
+    }
+    size_t matches = 0;
+    for (const Schema& sc : included_schemas) {
+      if (sc.Offset(cn) >= 0) {
+        ++matches;
+      }
+    }
+    return matches == 1;
+  };
+  auto expr_only_included = [&](const Expr& c) -> bool {
+    if (!c || ContainsQueryExpression(c)) {
+      return false;
+    }
+    const auto touched = c->TouchedColumns();
+    if (touched.empty()) {
+      return false;
+    }
+    return rg::all_of(touched, col_in_included);
+  };
+  vector<Expr> kept;
+  for (const Expr& c : join_and_where) {
+    if (expr_only_included(c)) {
+      kept.push_back(c);
+    }
+  }
+  if (sel.WhereClause()) {
+    for (const Expr& c : SplitConjuncts(sel.WhereClause())) {
+      if (expr_only_included(c)) {
+        kept.push_back(c);
+      }
+    }
+  }
+  if (!kept.empty()) {
+    Expr combined = kept[0];
+    for (size_t i = 1; i < kept.size(); ++i) {
+      combined = BinaryExpressionExp(std::move(combined), BinaryOperation::kAnd,
+                                     kept[i]);
+    }
+    out_query->where_ = std::move(combined);
+  }
+  return true;
+}
+
 vector<CeFeedbackNodeTarget> CollectIntermediateCeFeedbackTargets(
     const Plan& plan, const QueryData& query, TxnCtx& ctx,
     const OptimizerOptions& opt_options,
     const unordered_map<string, Plan>& inherited_shared_ctes,
-    feedback::FeedbackKey root_key,
-    const vector<Expr>* pre_rewritten_where = nullptr) {
-  if (!plan || query.from_.size() <= 1 || !query.samples_.empty() ||
-      !query.outer_joins_.empty() || query.join_tree_ != nullptr ||
-      !query.derived_plans_.empty() || !query.lifted_ctes_.recursive.empty()) {
+    optional<feedback::FeedbackKey> root_key,
+    const vector<Expr>* pre_rewritten_where = nullptr,
+    bool allow_agg_descent = false, bool allow_limit_above_agg = false) {
+  const bool allow_single_rel = !root_key.has_value();
+  if (!plan || query.from_.empty() ||
+      (!allow_single_rel && query.from_.size() <= 1) ||
+      !query.samples_.empty() || !query.outer_joins_.empty() ||
+      query.join_tree_ != nullptr || !query.derived_plans_.empty() ||
+      !query.lifted_ctes_.recursive.empty()) {
     return {};
   }
   vector<CeFeedbackRelEntry> rels;
   rels.reserve(query.from_.size());
   vector<Schema> rel_schemas;
   rel_schemas.reserve(query.from_.size());
+  unordered_map<string, Schema> rel_schema_map;
   Schema in_sc;
   for (const string& rel : query.from_) {
     const auto ait = query.aliases_.find(rel);
@@ -1897,6 +2037,7 @@ vector<CeFeedbackNodeTarget> CollectIntermediateCeFeedbackTargets(
     rels.push_back(
         {rel, string(tbl.GetSchema().Name()), tbl.LayoutGeneration()});
     rel_schemas.push_back(tbl.GetSchema());
+    rel_schema_map.try_emplace(rel, tbl.GetSchema());
     in_sc = in_sc + rd::QualifySchema(tbl.GetSchema(), rel);
   }
   auto has_disallowed_expr = [](const Expr& e) {
@@ -1990,6 +2131,10 @@ vector<CeFeedbackNodeTarget> CollectIntermediateCeFeedbackTargets(
     if (conjs == nullptr) {
       owned_conjs = rewrite_conjuncts(query.where_);
       if (!owned_conjs.has_value()) return {};
+      for (Expr& eq :
+           normalize::TransitiveEquiJoinClosure(*owned_conjs, rel_schema_map)) {
+        owned_conjs->push_back(std::move(eq));
+      }
       conjs = &*owned_conjs;
     }
     for (const Expr& c : *conjs) {
@@ -2041,7 +2186,8 @@ vector<CeFeedbackNodeTarget> CollectIntermediateCeFeedbackTargets(
         });
   };
   auto add_expr_preds = [&](const Expr& e, optional<size_t> single_rel,
-                            unordered_set<string>* applied) -> bool {
+                            unordered_set<string>* applied,
+                            vector<Expr>* applied_exprs = nullptr) -> bool {
     if (!e) return true;
     const Expr norm = single_rel ? requalify_single(e, *single_rel) : e;
     for (const Expr& piece : SplitConjuncts(norm)) {
@@ -2057,6 +2203,7 @@ vector<CeFeedbackNodeTarget> CollectIntermediateCeFeedbackTargets(
       string raw_txt = piece->ToString();
       if (expected_all.contains(raw_txt)) {
         applied->insert(std::move(raw_txt));
+        if (applied_exprs != nullptr) applied_exprs->push_back(piece);
         continue;
       }
       auto conjs = rewrite_conjuncts(piece);
@@ -2064,6 +2211,7 @@ vector<CeFeedbackNodeTarget> CollectIntermediateCeFeedbackTargets(
       for (const Expr& c : *conjs) {
         if (is_tautological_not_null(c)) continue;
         applied->insert(c->ToString());
+        if (applied_exprs != nullptr) applied_exprs->push_back(c);
       }
     }
     return true;
@@ -2094,17 +2242,39 @@ vector<CeFeedbackNodeTarget> CollectIntermediateCeFeedbackTargets(
     bool eligible{false};
     vector<size_t> rel_ids;
     unordered_set<string> applied;
+    vector<Expr> applied_exprs;
   };
   vector<CeFeedbackNodeTarget> targets;
   unordered_set<feedback::FeedbackKey, feedback::FeedbackKeyHash> seen_keys;
-  seen_keys.insert(root_key);
+  if (root_key.has_value()) {
+    seen_keys.insert(*root_key);
+  }
   auto maybe_emit = [&](const PlanBase& p, const SubtreeInfo& info) {
     if (!info.eligible || info.rel_ids.empty()) {
       return;
     }
     vector<Expr> exp_exprs;
     const auto exp_texts = expected_for(info.rel_ids, &exp_exprs);
-    if (info.applied != exp_texts) return;
+    // For single-table analytical queries (no root key), skip unfiltered base
+    // scans so plain SELECT COUNT(*)/GROUP BY/DISTINCT without WHERE do not
+    // record trivial table-size entries.
+    if (!root_key.has_value() && info.rel_ids.size() == 1 &&
+        exp_exprs.empty()) {
+      return;
+    }
+    bool preds_match = (info.applied == exp_texts);
+    if (!preds_match && info.rel_ids.size() >= 3 &&
+        info.applied.size() < exp_texts.size()) {
+      unordered_set<string> closed = info.applied;
+      for (const Expr& eq : normalize::TransitiveEquiJoinClosure(
+               info.applied_exprs, rel_schema_map)) {
+        if (eq) {
+          closed.insert(eq->ToString());
+        }
+      }
+      preds_match = (closed == exp_texts);
+    }
+    if (!preds_match) return;
     vector<CeFeedbackRelEntry> sub_rels;
     sub_rels.reserve(info.rel_ids.size());
     for (size_t idx : info.rel_ids) sub_rels.push_back(rels[idx]);
@@ -2121,16 +2291,20 @@ vector<CeFeedbackNodeTarget> CollectIntermediateCeFeedbackTargets(
           .key = *key,
           .template_key = tkey,
           .estimated_rows = node_est_rows(p),
+          .raw_estimated_rows = PlanRawEstimatedRows(p),
           .tables = std::move(lower_tbls),
       });
     }
   };
-  auto visit = [&](auto&& self, const PlanBase* p,
-                   optional<size_t> active_rel) -> SubtreeInfo {
+  auto visit = [&](auto&& self, const PlanBase* p, optional<size_t> active_rel,
+                   bool allow_limit_descent) -> SubtreeInfo {
     if (p == nullptr) return {};
     switch (p->NodeKind()) {
       case PlanKind::kRelationRename: {
         const auto& rn = static_cast<const RelationRenamePlan&>(*p);
+        if (rn.IsSharedCte()) {
+          return {};
+        }
         optional<size_t> next_rel = active_rel;
         if (!rn.RelationName().empty()) {
           optional<size_t> matched_rel;
@@ -2145,13 +2319,15 @@ vector<CeFeedbackNodeTarget> CollectIntermediateCeFeedbackTargets(
           }
           next_rel = matched_rel;
         }
-        SubtreeInfo sub = self(self, rn.GetSource().get(), next_rel);
+        SubtreeInfo sub = self(self, rn.GetSource().get(), next_rel,
+                               /*allow_limit_descent=*/false);
         maybe_emit(*p, sub);
         return sub;
       }
       case PlanKind::kProjection: {
         const auto& pr = static_cast<const ProjectionPlan&>(*p);
-        SubtreeInfo sub = self(self, pr.GetSource().get(), active_rel);
+        SubtreeInfo sub =
+            self(self, pr.GetSource().get(), active_rel, allow_limit_descent);
         maybe_emit(*p, sub);
         return sub;
       }
@@ -2300,12 +2476,14 @@ vector<CeFeedbackNodeTarget> CollectIntermediateCeFeedbackTargets(
       }
       case PlanKind::kSelection: {
         const auto& sp = static_cast<const SelectionPlan&>(*p);
-        SubtreeInfo sub = self(self, sp.Src().get(), active_rel);
+        SubtreeInfo sub =
+            self(self, sp.Src().get(), active_rel, allow_limit_descent);
         if (!sub.eligible) return {};
         const optional<size_t> single =
             sub.rel_ids.size() == 1 ? optional<size_t>(sub.rel_ids.front())
                                     : nullopt;
-        if (!add_expr_preds(sp.Predicate(), single, &sub.applied)) {
+        if (!add_expr_preds(sp.Predicate(), single, &sub.applied,
+                            &sub.applied_exprs)) {
           return {};
         }
         maybe_emit(*p, sub);
@@ -2326,22 +2504,22 @@ vector<CeFeedbackNodeTarget> CollectIntermediateCeFeedbackTargets(
         if (jk == JoinKind::kLeftOuter || jk == JoinKind::kSingle ||
             jk == JoinKind::kMark || jk == JoinKind::kSemi ||
             jk == JoinKind::kAnti || jk == JoinKind::kNullAwareAnti) {
-          if (lp != nullptr) (void)self(self, lp, nullopt);
+          if (lp != nullptr) (void)self(self, lp, nullopt, false);
           return {};
         }
         if (jk == JoinKind::kRightOuter) {
-          if (rp != nullptr) (void)self(self, rp, nullopt);
+          if (rp != nullptr) (void)self(self, rp, nullopt, false);
           return {};
         }
         if (jk != JoinKind::kInner || lp == nullptr || rp == nullptr) {
           if (jk == JoinKind::kInner) {
-            if (lp != nullptr) (void)self(self, lp, nullopt);
-            if (rp != nullptr) (void)self(self, rp, nullopt);
+            if (lp != nullptr) (void)self(self, lp, nullopt, false);
+            if (rp != nullptr) (void)self(self, rp, nullopt, false);
           }
           return {};
         }
-        SubtreeInfo left = self(self, lp, nullopt);
-        SubtreeInfo right = self(self, rp, nullopt);
+        SubtreeInfo left = self(self, lp, nullopt, false);
+        SubtreeInfo right = self(self, rp, nullopt, false);
         if (!left.eligible || !right.eligible) {
           return {};
         }
@@ -2357,6 +2535,10 @@ vector<CeFeedbackNodeTarget> CollectIntermediateCeFeedbackTargets(
         joined.eligible = true;
         joined.applied = std::move(left.applied);
         joined.applied.insert(right.applied.begin(), right.applied.end());
+        joined.applied_exprs = std::move(left.applied_exprs);
+        joined.applied_exprs.insert(joined.applied_exprs.end(),
+                                    right.applied_exprs.begin(),
+                                    right.applied_exprs.end());
         const auto& lkeys =
             is_prod ? static_cast<const ProductPlan&>(*p).LeftKeys()
                     : static_cast<const MergeJoinPlan&>(*p).LeftKeys();
@@ -2373,6 +2555,7 @@ vector<CeFeedbackNodeTarget> CollectIntermediateCeFeedbackTargets(
           string raw_txt = eq->ToString();
           if (exp_texts.contains(raw_txt)) {
             joined.applied.insert(std::move(raw_txt));
+            joined.applied_exprs.push_back(eq);
             return true;
           }
           auto conjs = rewrite_conjuncts(eq);
@@ -2380,6 +2563,7 @@ vector<CeFeedbackNodeTarget> CollectIntermediateCeFeedbackTargets(
           string txt = conjs->front()->ToString();
           if (exp_texts.contains(txt)) {
             joined.applied.insert(std::move(txt));
+            joined.applied_exprs.push_back(conjs->front());
             return true;
           }
           return false;
@@ -2397,7 +2581,8 @@ vector<CeFeedbackNodeTarget> CollectIntermediateCeFeedbackTargets(
         const Expr residual =
             is_prod ? static_cast<const ProductPlan&>(*p).ResidualNote()
                     : static_cast<const MergeJoinPlan&>(*p).Residual();
-        if (residual && !add_expr_preds(residual, nullopt, &joined.applied)) {
+        if (residual && !add_expr_preds(residual, nullopt, &joined.applied,
+                                        &joined.applied_exprs)) {
           return {};
         }
         maybe_emit(*p, joined);
@@ -2406,42 +2591,63 @@ vector<CeFeedbackNodeTarget> CollectIntermediateCeFeedbackTargets(
       case PlanKind::kEmpty:
         return {};
       case PlanKind::kLimit:
-      case PlanKind::kTopN:
-        // Outer ce_feedback_eligible queries never carry LIMIT/OFFSET; any
-        // Limit/TopN node belongs to a lifted subquery or truncated subtree.
+      case PlanKind::kTopN: {
+        // Limit/TopN above a blocking outer aggregation does not truncate
+        // Scan/InnerJoin inputs below the aggregation; any Limit/TopN without
+        // an outer aggregation (or beneath an aggregation/subquery) stops.
+        if (allow_limit_descent) {
+          const PlanBase* ch =
+              p->NodeKind() == PlanKind::kLimit
+                  ? static_cast<const LimitPlan&>(*p).Src().get()
+                  : static_cast<const TopNPlan&>(*p).Child().get();
+          (void)self(self, ch, nullopt, /*allow_limit_descent=*/true);
+        }
         return {};
+      }
       case PlanKind::kSort:
         (void)self(self, static_cast<const SortPlan&>(*p).Child().get(),
-                   nullopt);
+                   nullopt, allow_limit_descent);
         return {};
       case PlanKind::kIncrementalSort:
         (void)self(self,
                    static_cast<const IncrementalSortPlan&>(*p).Child().get(),
-                   nullopt);
+                   nullopt, allow_limit_descent);
         return {};
       case PlanKind::kSetOperation:
         for (const Plan& ch :
              static_cast<const SetOperationPlan&>(*p).Children()) {
-          (void)self(self, ch.get(), nullopt);
+          (void)self(self, ch.get(), nullopt, false);
         }
         return {};
-      case PlanKind::kAggregation:
-        // Outer query is ungrouped (ce_feedback_eligible); any nested
-        // Aggregation belongs to a lifted scalar subquery and must not emit
-        // outer-table observations.
+      case PlanKind::kAggregation: {
+        // Descend into the aggregation input only when the outer query itself
+        // aggregates (never into lifted scalar-subquery aggregations); always
+        // return ineligible so post-aggregation joins/HAVING never emit as raw
+        // Scan/Join observations.
+        if (allow_agg_descent) {
+          (void)self(self,
+                     static_cast<const AggregationPlan&>(*p).Child().get(),
+                     nullopt, /*allow_limit_descent=*/false);
+        }
         return {};
+      }
       case PlanKind::kApply:
         (void)self(self, static_cast<const ApplyPlan&>(*p).Child().get(),
-                   nullopt);
+                   nullopt, false);
+        return {};
+      case PlanKind::kDistinct:
+      case PlanKind::kSortDistinct:
+      case PlanKind::kWindow:
+      case PlanKind::kGroupBy:
+        for (const PlanBase* ch : p->PlanChildren()) {
+          (void)self(self, ch, nullopt, false);
+        }
         return {};
       default:
-        for (const PlanBase* ch : p->PlanChildren()) {
-          (void)self(self, ch, nullopt);
-        }
         return {};
     }
   };
-  (void)visit(visit, plan.get(), nullopt);
+  (void)visit(visit, plan.get(), nullopt, allow_limit_above_agg);
   return targets;
 }
 }  // namespace
@@ -10464,27 +10670,41 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
         !dml_fold_applied_ && allow_snapshot_proof_scans_ &&
         IsCatalogClean(ctx, *database_) && !HasSessionLocalDefinitions() &&
         !capture_pipeline_explain_ && !sel.ForUpdate() && !has_vector_search;
-    const bool ce_feedback_eligible_logical =
+    const bool has_outer_agg_or_group_logical =
+        rg::any_of(sel.SelectList(),
+                   [](const NamedExpr& ne) {
+                     return rd::ContainsAggregate(ne.expression);
+                   }) ||
+        !sel.GroupBy().empty() || sel.IsGroupAll() || sel.IsGroupByAll() ||
+        !sel.GroupingSets().empty() || !sel.GroupingSetKeys().empty() ||
+        static_cast<bool>(sel.Having());
+    const bool ce_feedback_base_logical =
         derived_plan_out == nullptr && !suppress_ce_feedback_record_ &&
         ce_feedback_ != nullptr && !dml_fold_applied_ &&
-        !ctx.HasUncommittedStatsUpdate() && !sel.Distinct() &&
-        !sel.HasDistinctOn() && !sel.HasLimit() && sel.Offset() == 0 &&
-        !sel.WithTies() &&
-        rg::none_of(sel.SelectList(),
-                    [](const NamedExpr& ne) {
-                      return rd::ContainsAggregate(ne.expression);
-                    }) &&
-        sel.GroupBy().empty() && !sel.IsGroupAll() && !sel.IsGroupByAll() &&
-        sel.GroupingSets().empty() && sel.GroupingSetKeys().empty() &&
-        !sel.Having() && !sel.Qualify() && !rd::HasWindowFunctions(sel) &&
-        !HasSetOps(sel) && sel.WithQueries().empty() &&
-        !sel.Sources().empty() && !ContainsQueryExpression(sel.WhereClause()) &&
+        !ctx.HasUncommittedStatsUpdate() && !sel.Sources().empty();
+    const bool ce_feedback_eligible_logical =
+        ce_feedback_base_logical && !sel.Distinct() && !sel.HasDistinctOn() &&
+        !sel.HasLimit() && sel.Offset() == 0 && !sel.WithTies() &&
+        !has_outer_agg_or_group_logical && !sel.Qualify() &&
+        !rd::HasWindowFunctions(sel) && !HasSetOps(sel) &&
+        sel.WithQueries().empty() &&
+        !ContainsQueryExpression(sel.WhereClause()) &&
         rg::all_of(sel.Sources(), [](const SelSrc& s) {
           return !s.table.empty() && !s.query && !s.unnest && !s.is_lateral &&
                  !s.sample.has_value() && !s.vector_search.has_value() &&
                  s.using_columns.empty() && !s.from_nested_join &&
                  s.nested_sources.empty() && !IsOuterJoinType(s.join_type) &&
                  !ContainsQueryExpression(s.join_condition);
+        });
+    const bool logical_has_limit =
+        sel.HasLimit() || sel.Offset() != 0 || sel.WithTies();
+    const bool logical_limit_zero = sel.HasLimit() && sel.Limit() == 0;
+    const bool ce_feedback_intermediate_eligible_logical =
+        ce_feedback_base_logical && !logical_limit_zero &&
+        !sel.HasDistinctOn() && !HasSetOps(sel) &&
+        (!logical_has_limit || has_outer_agg_or_group_logical) &&
+        rg::none_of(sel.Sources(), [](const SelSrc& s) {
+          return s.sample.has_value() || s.vector_search.has_value();
         });
     uint64_t logical_fill_catalog_id = 0;
     uint64_t logical_fill_epoch = 0;
@@ -10658,10 +10878,13 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
            *logical_info_est >= 0.0)
               ? *logical_info_est
               : static_cast<double>(logical_plan->EmitRowCount());
+      const optional<double> logical_raw_est_rows =
+          PlanRawEstimatedRows(*logical_plan);
       struct LocalLogicalPendingCeFeedback {
         feedback::FeedbackKey key{};
         optional<feedback::FeedbackKey> template_key;
         double estimated_rows{0.0};
+        optional<double> raw_estimated_rows;
         uint64_t generation{0};
         vector<string> tables;
       };
@@ -10669,11 +10892,13 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       optional<CompiledPlan::SelectShape::CeFeedbackSpec>
           pending_ce_feedback_spec;
       vector<CeFeedbackNodeTarget> intermediate_ce_targets;
+      uint64_t intermediate_ce_generation = 0;
       if (ce_feedback_eligible_logical) {
         QueryData fb_query;
-        Expr fb_where = sel.WhereClause();
+        Expr fb_where = active_sel.WhereClause();
         string fb_err;
-        if (PopulateFromSources(&fb_query, sel, &fb_where, &fb_err).ok()) {
+        if (PopulateFromSources(&fb_query, active_sel, &fb_where, &fb_err)
+                .ok()) {
           fb_query.where_ = std::move(fb_where);
           OptimizerOptions fb_opt_opts = logical_opt_opts;
           fb_opt_opts.expression_rules.Remove("inner_join_not_null_inference");
@@ -10690,6 +10915,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
             }
             if (local_spec.has_value() && can_cache_logical) {
               local_spec->estimated_rows = logical_est_rows;
+              local_spec->raw_estimated_rows = logical_raw_est_rows;
               pending_ce_feedback_spec = std::move(local_spec);
             }
             if (fb_query.from_.size() > 1) {
@@ -10702,13 +10928,31 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
                   logical_plan, fb_query, ctx, fb_opt_opts,
                   inherited_shared_ctes_, *key, pre_where);
             }
+            intermediate_ce_generation = ce_feedback_->Generation();
             pending_ce_feedback = LocalLogicalPendingCeFeedback{
                 .key = *key,
                 .template_key = fb_template_key,
                 .estimated_rows = logical_est_rows,
-                .generation = ce_feedback_->Generation(),
+                .raw_estimated_rows = logical_raw_est_rows,
+                .generation = intermediate_ce_generation,
                 .tables = std::move(lower_tbls),
             };
+          }
+        }
+      } else if (ce_feedback_intermediate_eligible_logical) {
+        QueryData fb_query;
+        if (BuildIntermediateCeFeedbackQuery(
+                active_sel, ctx, inherited_shared_ctes_, &fb_query)) {
+          OptimizerOptions fb_opt_opts = logical_opt_opts;
+          fb_opt_opts.expression_rules.Remove("inner_join_not_null_inference");
+          intermediate_ce_targets = CollectIntermediateCeFeedbackTargets(
+              logical_plan, fb_query, ctx, fb_opt_opts, inherited_shared_ctes_,
+              nullopt, nullptr,
+              /*allow_agg_descent=*/has_outer_agg_or_group_logical,
+              /*allow_limit_above_agg=*/has_outer_agg_or_group_logical &&
+                  !logical_limit_zero);
+          if (!intermediate_ce_targets.empty()) {
+            intermediate_ce_generation = ce_feedback_->Generation();
           }
         }
       }
@@ -10839,7 +11083,9 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
           }
         }
       }
-      if (pending_ce_feedback.has_value() && exec) {
+      if ((pending_ce_feedback.has_value() ||
+           !intermediate_ce_targets.empty()) &&
+          exec) {
         if (ctx.txn_.WriteEpoch() != 0 || ctx.txn_.IsCatalogDirty() ||
             ctx.txn_.IsStatsDirty()) {
           const txn_id_t tid = ctx.txn_.ID();
@@ -10852,12 +11098,25 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
           }
         }
         exec = make_shared<CeFeedbackObserverExecutor>(
-            std::move(exec), ce_feedback_, pending_ce_feedback->key,
-            pending_ce_feedback->estimated_rows,
-            pending_ce_feedback->generation, ctx.txn_.CancelSignal(),
-            std::move(pending_ce_feedback->tables),
+            std::move(exec), ce_feedback_,
+            pending_ce_feedback.has_value()
+                ? optional<feedback::FeedbackKey>(pending_ce_feedback->key)
+                : nullopt,
+            pending_ce_feedback.has_value()
+                ? pending_ce_feedback->estimated_rows
+                : 0.0,
+            pending_ce_feedback.has_value()
+                ? pending_ce_feedback->raw_estimated_rows
+                : nullopt,
+            pending_ce_feedback.has_value() ? pending_ce_feedback->generation
+                                            : intermediate_ce_generation,
+            ctx.txn_.CancelSignal(),
+            pending_ce_feedback.has_value()
+                ? std::move(pending_ce_feedback->tables)
+                : vector<string>{},
             std::move(intermediate_ce_targets),
-            pending_ce_feedback->template_key,
+            pending_ce_feedback.has_value() ? pending_ce_feedback->template_key
+                                            : nullopt,
             std::move(logical_unpruned_facts));
       }
       if (can_cache_logical && prepared_logical &&
@@ -14083,28 +14342,43 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
     feedback::FeedbackKey key{};
     optional<feedback::FeedbackKey> template_key;
     double estimated_rows{0.0};
+    optional<double> raw_estimated_rows;
     uint64_t generation{0};
     vector<string> tables;
   };
   optional<LocalPendingCeFeedback> pending_ce_feedback;
   optional<CompiledPlan::SelectShape::CeFeedbackSpec> pending_ce_feedback_spec;
-  const bool ce_feedback_eligible =
+  const bool select_has_outer_agg_or_group =
+      has_aggregate || !sel.GroupBy().empty() || sel.IsGroupAll() ||
+      static_cast<bool>(sel.Having());
+  const bool ce_feedback_base_select =
       deferred_unsafe_where.empty() && derived_plan_out == nullptr &&
       !suppress_ce_feedback_record_ && ce_feedback_ != nullptr &&
       !dml_fold_applied_ && !ctx.HasUncommittedStatsUpdate() &&
-      !sel.Distinct() && !sel.HasDistinctOn() && !sel.HasLimit() &&
-      sel.Offset() == 0 && !sel.WithTies() && !has_aggregate &&
-      sel.GroupBy().empty() && !sel.IsGroupAll() && !sel.Having() &&
-      !sel.Qualify() && !query.qualify_ && !rd::HasWindowFunctions(sel) &&
       !query.from_.empty() && query.samples_.empty() &&
-      query.outer_joins_.empty() && query.join_tree_ == nullptr &&
-      query.derived_plans_.empty() && query.lifted_ctes_.recursive.empty() &&
+      query.lifted_ctes_.recursive.empty();
+  const bool ce_feedback_eligible =
+      ce_feedback_base_select && !sel.Distinct() && !sel.HasDistinctOn() &&
+      !sel.HasLimit() && sel.Offset() == 0 && !sel.WithTies() &&
+      !select_has_outer_agg_or_group && !sel.Qualify() && !query.qualify_ &&
+      !rd::HasWindowFunctions(sel) && query.outer_joins_.empty() &&
+      query.join_tree_ == nullptr && query.derived_plans_.empty() &&
       rg::all_of(sel.Sources(), [](const SelSrc& s) {
         return !s.table.empty() && !s.query && !s.unnest && !s.is_lateral &&
                !s.sample.has_value() && !s.vector_search.has_value() &&
                !IsOuterJoinType(s.join_type);
       });
+  const bool select_has_limit =
+      sel.HasLimit() || sel.Offset() != 0 || sel.WithTies();
+  const bool select_limit_zero = sel.HasLimit() && sel.Limit() == 0;
+  const bool ce_feedback_intermediate_eligible =
+      ce_feedback_base_select && !select_limit_zero && !sel.HasDistinctOn() &&
+      !HasSetOps(sel) && (!select_has_limit || select_has_outer_agg_or_group) &&
+      rg::none_of(sel.Sources(), [](const SelSrc& s) {
+        return s.sample.has_value() || s.vector_search.has_value();
+      });
   vector<CeFeedbackNodeTarget> intermediate_ce_targets;
+  uint64_t select_intermediate_ce_generation = 0;
   if (ce_feedback_eligible) {
     optional<CompiledPlan::SelectShape::CeFeedbackSpec> local_spec;
     vector<string> fb_phys_tables;
@@ -14117,6 +14391,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
           (info_est.has_value() && std::isfinite(*info_est) && *info_est >= 0.0)
               ? *info_est
               : static_cast<double>(plan->EmitRowCount());
+      const optional<double> raw_est_rows = PlanRawEstimatedRows(*plan);
       vector<string> lower_tbls;
       lower_tbls.reserve(fb_phys_tables.size());
       for (const string& t : fb_phys_tables) {
@@ -14124,6 +14399,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       }
       if (local_spec.has_value() && !plan_cache_fingerprint_.empty()) {
         local_spec->estimated_rows = est_rows;
+        local_spec->raw_estimated_rows = raw_est_rows;
         pending_ce_feedback_spec = std::move(local_spec);
       }
       if (query.from_.size() > 1) {
@@ -14135,13 +14411,29 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
             plan, query, ctx, opt_options, inherited_shared_ctes_, *key,
             pre_where);
       }
+      select_intermediate_ce_generation = ce_feedback_->Generation();
       pending_ce_feedback = LocalPendingCeFeedback{
           .key = *key,
           .template_key = fb_template_key,
           .estimated_rows = est_rows,
-          .generation = ce_feedback_->Generation(),
+          .raw_estimated_rows = raw_est_rows,
+          .generation = select_intermediate_ce_generation,
           .tables = std::move(lower_tbls),
       };
+    }
+  } else if (ce_feedback_intermediate_eligible) {
+    QueryData fb_query;
+    if (BuildIntermediateCeFeedbackQuery(sel, ctx, inherited_shared_ctes_,
+                                         &fb_query)) {
+      intermediate_ce_targets = CollectIntermediateCeFeedbackTargets(
+          plan, fb_query, ctx, opt_options, inherited_shared_ctes_, nullopt,
+          nullptr,
+          /*allow_agg_descent=*/select_has_outer_agg_or_group,
+          /*allow_limit_above_agg=*/select_has_outer_agg_or_group &&
+              !select_limit_zero);
+      if (!intermediate_ce_targets.empty()) {
+        select_intermediate_ce_generation = ce_feedback_->Generation();
+      }
     }
   }
   const bool needs_distinct =
@@ -14224,7 +14516,8 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
   if (derived_plan_out) {
     return Executor{};
   }
-  if (pending_ce_feedback.has_value() && executor) {
+  if ((pending_ce_feedback.has_value() || !intermediate_ce_targets.empty()) &&
+      executor) {
     if (ctx.txn_.WriteEpoch() != 0 || ctx.txn_.IsCatalogDirty() ||
         ctx.txn_.IsStatsDirty()) {
       const txn_id_t tid = ctx.txn_.ID();
@@ -14237,10 +14530,23 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       }
     }
     executor = make_shared<CeFeedbackObserverExecutor>(
-        std::move(executor), ce_feedback_, pending_ce_feedback->key,
-        pending_ce_feedback->estimated_rows, pending_ce_feedback->generation,
-        ctx.txn_.CancelSignal(), std::move(pending_ce_feedback->tables),
-        std::move(intermediate_ce_targets), pending_ce_feedback->template_key,
+        std::move(executor), ce_feedback_,
+        pending_ce_feedback.has_value()
+            ? optional<feedback::FeedbackKey>(pending_ce_feedback->key)
+            : nullopt,
+        pending_ce_feedback.has_value() ? pending_ce_feedback->estimated_rows
+                                        : 0.0,
+        pending_ce_feedback.has_value()
+            ? pending_ce_feedback->raw_estimated_rows
+            : nullopt,
+        pending_ce_feedback.has_value() ? pending_ce_feedback->generation
+                                        : select_intermediate_ce_generation,
+        ctx.txn_.CancelSignal(),
+        pending_ce_feedback.has_value() ? std::move(pending_ce_feedback->tables)
+                                        : vector<string>{},
+        std::move(intermediate_ce_targets),
+        pending_ce_feedback.has_value() ? pending_ce_feedback->template_key
+                                        : nullopt,
         std::move(select_unpruned_facts));
   }
   const bool explain_root_rows_exact =
@@ -14633,9 +14939,17 @@ optional<Executor> SqlEngine::ServeFromPlanCache(
               compiled->select_shape->ce_feedback.has_value() &&
               (compiled->parameter_slots.empty() || frame.has_value())) {
             const auto& fb_spec = *compiled->select_shape->ce_feedback;
+            // Only feed template CE feedback when replaying with the compiled
+            // parameter values (exact raw estimate match); cross-parameter PSP
+            // replays still record exact `observed_rows` for PSP hysteresis
+            // without contaminating template ratios with est(p1) vs obs(p2).
+            const bool same_params = compiled->parameter_slots.empty() ||
+                                     plan_cache_detail::ExactParametersMatch(
+                                         compiled->parameters, parameters);
             optional<feedback::FeedbackKey> fb_template_key;
             if (auto fb_key = TryBuildReplayedCeFeedbackKey(
-                    fb_spec, ctx, frame, parameters.size(), &fb_template_key)) {
+                    fb_spec, ctx, frame, parameters.size(),
+                    same_params ? &fb_template_key : nullptr)) {
               vector<string> lower_tbls;
               lower_tbls.reserve(fb_spec.phys_tables.size());
               for (const string& t : fb_spec.phys_tables) {
@@ -14659,9 +14973,11 @@ optional<Executor> SqlEngine::ServeFromPlanCache(
               }
               out_exec = make_shared<CeFeedbackObserverExecutor>(
                   std::move(out_exec), ce_feedback_, *fb_key,
-                  fb_spec.estimated_rows, ce_feedback_->Generation(),
-                  ctx.txn_.CancelSignal(), std::move(lower_tbls),
-                  vector<CeFeedbackNodeTarget>{}, fb_template_key);
+                  fb_spec.estimated_rows,
+                  same_params ? fb_spec.raw_estimated_rows : nullopt,
+                  ce_feedback_->Generation(), ctx.txn_.CancelSignal(),
+                  std::move(lower_tbls), vector<CeFeedbackNodeTarget>{},
+                  same_params ? fb_template_key : nullopt);
             }
           }
           return finish_replay(make_shared<TimedSelectReuse>(
