@@ -23586,4 +23586,142 @@ TEST(JitTest, C3EncodedStageMixedInt64DoubleCoercionParity) {
   }
 }
 
+TEST(JitTest, CountStarReduceStageEmitsZeroLoopsAndHandlesOverflow) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  IrDumpCapture dump;
+
+  const std::array<StageAggBinding, 1> aggs{StageAggBinding{
+      .spec = JitGroupAggSpec{
+          .kind = JitStageAggKind::kCountStar,
+          .nullable = false,
+          .needs_count = true,
+      },
+      .expr_index = StageAggBinding::kDirectInput,
+  }};
+  auto kernel = JitInt64Kernels::CompileReduceStage(aggs);
+  ASSERT_TRUE(kernel.has_value());
+  const std::array<JitGroupAggSpec, 1> specs{aggs[0].spec};
+  const AggStateLayout layout = AggStateLayout::Build(specs);
+  ASSERT_GT(layout.record_bytes, 0U);
+  std::vector<uint8_t> state(layout.record_bytes, 0);
+
+  JitInt64Kernels::ReduceStageArgs args{};
+  args.state_buf = state.data();
+  args.count = 1024;
+  EXPECT_EQ(kernel->RunReduceStage(args), 1024U);
+
+  int64_t got = 0;
+  std::memcpy(&got, state.data() + layout.fields[0].count_offset, sizeof(got));
+  EXPECT_EQ(got, 1024);
+
+  std::vector<uint32_t> sel(257);
+  for (size_t i = 0; i < sel.size(); ++i) sel[i] = static_cast<uint32_t>(i * 3);
+  args.selection = sel.data();
+  args.count = sel.size();
+  EXPECT_EQ(kernel->RunReduceStage(args), 257U);
+  std::memcpy(&got, state.data() + layout.fields[0].count_offset, sizeof(got));
+  EXPECT_EQ(got, 1024 + 257);
+
+  // Overflow check must bail with UINT64_MAX without mutating state.
+  const int64_t near_max = std::numeric_limits<int64_t>::max() - 10;
+  std::memcpy(state.data() + layout.fields[0].count_offset, &near_max,
+              sizeof(near_max));
+  args.selection = nullptr;
+  args.count = 64;
+  EXPECT_EQ(kernel->RunReduceStage(args), UINT64_MAX);
+  std::memcpy(&got, state.data() + layout.fields[0].count_offset, sizeof(got));
+  EXPECT_EQ(got, near_max);
+
+  const auto lls = dump.ReadMatching("tinylamb_reduce_stage", ".ll");
+  ASSERT_FALSE(lls.empty());
+  for (const auto& ir : lls) {
+    EXPECT_EQ(ir.find("!llvm.loop"), std::string::npos) << ir;
+    EXPECT_EQ(ir.find("r.vec"), std::string::npos) << ir;
+    EXPECT_EQ(ir.find("rs.row"), std::string::npos) << ir;
+  }
+}
+
+TEST(JitTest, GroupedAggSoaSingleFunctionModuleZeroHelpers) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  IrDumpCapture dump;
+
+  const std::array<JitGroupAggSpec, 3> specs{{
+      {.kind = JitStageAggKind::kCountStar,
+       .nullable = false,
+       .needs_count = true},
+      {.kind = JitStageAggKind::kSumInt64,
+       .meta_kind_byte = 1,
+       .nullable = false,
+       .needs_count = true},
+      {.kind = JitStageAggKind::kSumDouble,
+       .meta_kind_byte = 5,
+       .nullable = false,
+       .lazy_exact_f64 = true,
+       .needs_count = true},
+  }};
+  auto kernel = JitInt64Kernels::CompileGroupedAggStage(specs);
+  ASSERT_TRUE(kernel.has_value());
+  const AggStateLayout& layout = kernel->AggLayout();
+
+  constexpr size_t kGroups = 8;
+  constexpr size_t kN = 1024;
+  std::vector<uint32_t> gids(kN);
+  std::vector<int64_t> qty(kN);
+  std::vector<int64_t> price(kN);
+  for (size_t i = 0; i < kN; ++i) {
+    gids[i] = static_cast<uint32_t>(i % kGroups);
+    qty[i] = static_cast<int64_t>((i % 13U) + 1U);
+    price[i] = std::bit_cast<int64_t>(12.34 + static_cast<double>(i % 7U));
+  }
+  std::vector<uint8_t> state(kGroups * layout.record_bytes, 0);
+  std::vector<ExactF64Sum> sums(kGroups);
+  // Start all groups inline so the 64-row probe detects fractional rounding
+  // error and triggers ExactF64Sum promotion without compiling `_inl`.
+  const std::array<const int64_t*, 3> col_vals{nullptr, qty.data(),
+                                               price.data()};
+  const std::array<const uint64_t*, 3> col_nulls{nullptr, nullptr, nullptr};
+
+  JitInt64Kernels::GroupedAggStageArgs args{};
+  args.gids = gids.data();
+  args.col_vals = col_vals.data();
+  args.col_nulls = col_nulls.data();
+  args.state_buf = state.data();
+  args.state_bytes = state.size();
+  args.count = kN;
+
+  // First call hits fractional rounding error in probe and returns early (< 64)
+  // without compiling any `_inl` LLVM module.
+  const size_t first_done = kernel->RunGroupedAggStage(args);
+  EXPECT_LT(first_done, 64U);
+  EXPECT_TRUE(dump.ReadMatching("tinylamb_group_agg", ".ll").empty());
+
+  // Promote all groups to ExactF64Sum* and run full batch on fused K5b SoA.
+  std::fill(state.begin(), state.end(), 0);
+  for (size_t g = 0; g < kGroups; ++g) {
+    uint8_t* rec = state.data() + g * layout.record_bytes;
+    ExactF64Sum* p = &sums[g];
+    std::memcpy(rec + layout.fields[2].value_offset, &p, sizeof(p));
+    if (layout.fields[2].has_tag) {
+      rec[layout.fields[2].tag_offset] = 5U;
+    } else {
+      AggStateLayout::SetBit(rec, layout.exact_offset,
+                             layout.fields[2].exact_bit);
+    }
+  }
+  EXPECT_EQ(kernel->RunGroupedAggStage(args), kN);
+
+  const auto lls = dump.ReadMatching("tinylamb_group_agg", ".ll");
+  ASSERT_EQ(lls.size(), 1U);
+  size_t define_cnt = 0;
+  size_t pos = 0;
+  while ((pos = lls[0].find("\ndefine ", pos)) != std::string::npos) {
+    ++define_cnt;
+    pos += 8;
+  }
+  if (lls[0].starts_with("define ")) ++define_cnt;
+  EXPECT_EQ(define_cnt, 1U) << "GroupedAggSoa must emit 1 function/module";
+  EXPECT_EQ(lls[0].find("tinylamb_soa_"), std::string::npos);
+  EXPECT_NE(lls[0].find("@tinylamb_group_agg_soa("), std::string::npos);
+}
+
 }  // namespace tinylamb
