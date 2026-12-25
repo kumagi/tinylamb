@@ -1,6 +1,7 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #include <bit>
 #include <string_view>
+#include <unordered_set>
 
 #include "common/random_string.hpp"
 #include "common/statement_deadline.hpp"
@@ -334,27 +335,25 @@ TEST(CascadesTest, SetopEmptySimplificationCollapsesEmptyLeftExcept) {
   EXPECT_TRUE(found_empty);
 }
 
-TEST(CascadesTest, SelfJoinEliminationReplacesJoinWithSingleScan) {
-  Memo memo;
-  (void)memo.Build({"t1_1", "t1_2"});
-  // Join elimination is only sound on a proven key: publish the table
-  // schemas with a PRIMARY KEY id column.
-  const Schema keyed("t1", {Column("id", ValueType::kInt64,
-                                   Constraint(Constraint::kPrimaryKey))});
-  memo.SetTableSchemas({{"t1_1", keyed}, {"t1_2", keyed}});
-  const GroupId left_group = memo.EnsureDerivedGroup({"t1_1"}, "left_scan");
-  memo.AddExpression(
+namespace {
+
+// Self-join memo as Stage 1b sees it: each scan names its relation alias and
+// the per-relation schema carries the physical table name `t1`. The join
+// carries its own target list (a fused projection).
+GroupId BuildSelfJoinMemo(Memo* memo, const Schema& schema) {
+  (void)memo->Build({"t1_1", "t1_2"});
+  memo->SetTableSchemas({{"t1_1", schema}, {"t1_2", schema}});
+  const GroupId left_group = memo->EnsureDerivedGroup({"t1_1"}, "left_scan");
+  memo->AddExpression(
       left_group,
-      LogicalExpression{.operation = LogicalOperator::kScan, .table = "t1"});
-
-  const GroupId right_group = memo.EnsureDerivedGroup({"t1_2"}, "right_scan");
-  memo.AddExpression(
+      LogicalExpression{.operation = LogicalOperator::kScan, .table = "t1_1"});
+  const GroupId right_group = memo->EnsureDerivedGroup({"t1_2"}, "right_scan");
+  memo->AddExpression(
       right_group,
-      LogicalExpression{.operation = LogicalOperator::kScan, .table = "t1"});
-
+      LogicalExpression{.operation = LogicalOperator::kScan, .table = "t1_2"});
   const GroupId join_group =
-      memo.EnsureDerivedGroup({"t1_1", "t1_2"}, "self_join");
-  memo.AddExpression(
+      memo->EnsureDerivedGroup({"t1_1", "t1_2"}, "self_join");
+  memo->AddExpression(
       join_group,
       LogicalExpression{.operation = LogicalOperator::kJoin,
                         .children = {left_group, right_group},
@@ -363,102 +362,111 @@ TEST(CascadesTest, SelfJoinEliminationReplacesJoinWithSingleScan) {
                             BinaryOperation::kEquals,
                             ColumnValueExp(ColumnName("t1_2", "id"))),
                         .target_list = {NamedExpression(
-                            "id", ColumnValueExp(ColumnName("t1_1", "id")))}});
+                            "id", ColumnValueExp(ColumnName("t1_2", "id")))}});
+  return join_group;
+}
 
-  const normalize::NormalizedMemoRoot norm = RunRbo(memo, join_group);
-  EXPECT_TRUE(RboPassFired(norm, "simplify_selections_and_joins"));
-
-  const auto& exprs = memo.Get(norm.root).expressions;
-  bool found_scan = false;
-  for (const auto& expr : exprs) {
-    if (expr.operation == LogicalOperator::kScan && expr.table == "t1") {
-      found_scan = true;
-      break;
+// Every logical expression reachable from `root`.
+std::vector<LogicalExpression> ReachableExpressions(const Memo& memo,
+                                                    GroupId root) {
+  std::vector<LogicalExpression> out;
+  std::vector<GroupId> stack{root};
+  std::unordered_set<GroupId> seen;
+  while (!stack.empty()) {
+    const GroupId g = stack.back();
+    stack.pop_back();
+    if (!seen.insert(g).second) {
+      continue;
+    }
+    for (const LogicalExpression& e : memo.Get(g).expressions) {
+      out.push_back(e);
+      stack.insert(stack.end(), e.children.begin(), e.children.end());
     }
   }
-  EXPECT_TRUE(found_scan);
+  return out;
+}
+
+}  // namespace
+
+TEST(CascadesTest, SelfJoinEliminationReplacesJoinWithSingleScan) {
+  // Join elimination is only sound on a proven key: publish the table
+  // schemas with a PRIMARY KEY id column.
+  Memo memo;
+  const Schema keyed("t1", {Column("id", ValueType::kInt64,
+                                   Constraint(Constraint::kPrimaryKey))});
+  const GroupId join_group = BuildSelfJoinMemo(&memo, keyed);
+
+  const normalize::NormalizedMemoRoot norm = RunRbo(memo, join_group);
+
+  EXPECT_TRUE(RboPassFired(norm, "simplify_selections_and_joins"));
+  const auto exprs = ReachableExpressions(memo, norm.root);
+  EXPECT_TRUE(std::ranges::none_of(exprs, [](const auto& e) {
+    return e.operation == LogicalOperator::kJoin;
+  }));
+  EXPECT_EQ(
+      std::ranges::count_if(
+          exprs,
+          [](const auto& e) { return e.operation == LogicalOperator::kScan; }),
+      1);
+  // The join's own target list `t1_2.id` is re-emitted over the kept side.
+  EXPECT_TRUE(std::ranges::any_of(exprs, [](const auto& e) {
+    return e.target_list.size() == 1 && e.target_list[0].name == "id" &&
+           e.target_list[0].expression->ToString() == "t1_1.id";
+  }));
 }
 
 TEST(CascadesTest, SelfJoinEliminationRequiresProvenUniqueKey) {
   // Without a UNIQUE/PRIMARY KEY constraint the join can multiply rows;
   // eliminating it would change results, so the rule must refuse.
   Memo memo;
-  (void)memo.Build({"t1_1", "t1_2"});
   const Schema unkeyed("t1", {Column("id", ValueType::kInt64)});
-  memo.SetTableSchemas({{"t1_1", unkeyed}, {"t1_2", unkeyed}});
-  const GroupId left_group = memo.EnsureDerivedGroup({"t1_1"}, "left_scan");
-  memo.AddExpression(
-      left_group,
-      LogicalExpression{.operation = LogicalOperator::kScan, .table = "t1"});
-
-  const GroupId right_group = memo.EnsureDerivedGroup({"t1_2"}, "right_scan");
-  memo.AddExpression(
-      right_group,
-      LogicalExpression{.operation = LogicalOperator::kScan, .table = "t1"});
-
-  const GroupId join_group =
-      memo.EnsureDerivedGroup({"t1_1", "t1_2"}, "self_join");
-  memo.AddExpression(
-      join_group,
-      LogicalExpression{.operation = LogicalOperator::kJoin,
-                        .children = {left_group, right_group},
-                        .predicate = BinaryExpressionExp(
-                            ColumnValueExp(ColumnName("t1_1", "id")),
-                            BinaryOperation::kEquals,
-                            ColumnValueExp(ColumnName("t1_2", "id"))),
-                        .target_list = {NamedExpression(
-                            "id", ColumnValueExp(ColumnName("t1_1", "id")))}});
+  const GroupId join_group = BuildSelfJoinMemo(&memo, unkeyed);
 
   const normalize::NormalizedMemoRoot norm = RunRbo(memo, join_group);
-  EXPECT_FALSE(RboPassFired(norm, "simplify_selections_and_joins"));
 
-  const auto& exprs = memo.Get(norm.root).expressions;
-  const bool found_scan = std::ranges::any_of(exprs, [](const auto& expr) {
-    return expr.operation == LogicalOperator::kScan && expr.table == "t1";
-  });
-  EXPECT_FALSE(found_scan);
+  EXPECT_FALSE(RboPassFired(norm, "simplify_selections_and_joins"));
+  const auto exprs = ReachableExpressions(memo, norm.root);
+  EXPECT_TRUE(std::ranges::any_of(exprs, [](const auto& e) {
+    return e.operation == LogicalOperator::kJoin;
+  }));
 }
 
-TEST(CascadesTest, SelfJoinEliminationRejectsNullableUniqueKey) {
+TEST(CascadesTest, SelfJoinEliminationKeepsNullRejectionOnNullableUniqueKey) {
   // A nullable UNIQUE column admits duplicate NULLs and NULL-key rows never
-  // match `a.k = b.k`, so the INNER join would drop them while the bare scan
-  // keeps them: the rule must refuse without a NOT NULL/PK declaration.
+  // match `a.k = b.k`: the join is eliminable only if the kept side drops
+  // NULL keys exactly like the INNER join did.
   Memo memo;
-  (void)memo.Build({"t1_1", "t1_2"});
   const Schema nullable_unique(
       "t1", {Column("id", ValueType::kInt64, Constraint(Constraint::kUnique))});
-  memo.SetTableSchemas({{"t1_1", nullable_unique}, {"t1_2", nullable_unique}});
-  const GroupId left_group = memo.EnsureDerivedGroup({"t1_1"}, "left_scan");
-  memo.AddExpression(
-      left_group,
-      LogicalExpression{.operation = LogicalOperator::kScan, .table = "t1"});
-
-  const GroupId right_group = memo.EnsureDerivedGroup({"t1_2"}, "right_scan");
-  memo.AddExpression(
-      right_group,
-      LogicalExpression{.operation = LogicalOperator::kScan, .table = "t1"});
-
-  const GroupId join_group =
-      memo.EnsureDerivedGroup({"t1_1", "t1_2"}, "self_join");
-  memo.AddExpression(
-      join_group,
-      LogicalExpression{.operation = LogicalOperator::kJoin,
-                        .children = {left_group, right_group},
-                        .predicate = BinaryExpressionExp(
-                            ColumnValueExp(ColumnName("t1_1", "id")),
-                            BinaryOperation::kEquals,
-                            ColumnValueExp(ColumnName("t1_2", "id"))),
-                        .target_list = {NamedExpression(
-                            "id", ColumnValueExp(ColumnName("t1_1", "id")))}});
+  const GroupId join_group = BuildSelfJoinMemo(&memo, nullable_unique);
 
   const normalize::NormalizedMemoRoot norm = RunRbo(memo, join_group);
-  EXPECT_FALSE(RboPassFired(norm, "simplify_selections_and_joins"));
 
-  const auto& exprs = memo.Get(norm.root).expressions;
-  const bool found_scan = std::ranges::any_of(exprs, [](const auto& expr) {
-    return expr.operation == LogicalOperator::kScan && expr.table == "t1";
-  });
-  EXPECT_FALSE(found_scan);
+  EXPECT_TRUE(RboPassFired(norm, "simplify_selections_and_joins"));
+  const auto exprs = ReachableExpressions(memo, norm.root);
+  EXPECT_TRUE(std::ranges::none_of(exprs, [](const auto& e) {
+    return e.operation == LogicalOperator::kJoin;
+  }));
+  // The NULL rejection lands either in a selection or, once pushed, in the
+  // kept scan group's filter.
+  std::vector<std::string> preds;
+  for (const auto& e : exprs) {
+    if (e.predicate.has_value() && *e.predicate) {
+      preds.push_back((*e.predicate)->ToString());
+    }
+    for (const GroupId c : e.children) {
+      if (memo.Get(c).filter) {
+        preds.push_back(memo.Get(c).filter->ToString());
+      }
+    }
+  }
+  if (memo.Get(norm.root).filter) {
+    preds.push_back(memo.Get(norm.root).filter->ToString());
+  }
+  EXPECT_TRUE(std::ranges::any_of(preds, [](const std::string& p) {
+    return p.find("IS NOT NULL") != std::string::npos &&
+           p.find("t1_1.id") != std::string::npos;
+  }));
 }
 
 TEST(CascadesTest, UniqueSemiToInnerRewrite) {

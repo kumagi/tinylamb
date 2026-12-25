@@ -626,40 +626,6 @@ std::optional<size_t> ValidTotalLimit(const Memo& m, const LE& e,
 // Pass 2: simplify_selections_and_joins (9 rules)
 // ============================================================================
 
-bool AreFiltersEquivalent(const Memo& m, const Expr& f1, const Str& r1,
-                          const Expr& f2, const Str& r2) {
-  if (!f1 || !f2) {
-    return !f1 && !f2;
-  }
-  if (!rd::SafePlannerExpression(m, f1) || !rd::SafePlannerExpression(m, f2) ||
-      ContainsParameterSlot(f1) || ContainsParameterSlot(f2)) {
-    return false;
-  }
-  auto rebind = [](auto& self, const Expr& e,  // NOLINT(misc-no-recursion)
-                   const Str& from) -> Expr {
-    if (!e) {
-      return e;
-    }
-    if (e->Type() == TT::kColumnValue) {
-      Col c = rd::ColOf(e);
-      if (c.schema == from || (c.schema.empty() && !from.empty())) {
-        c.schema = "$T";
-      }
-      return ColumnValueExp(c);
-    }
-    auto kids = ExpressionChildren(e);
-    if (kids.empty()) {
-      return e;
-    }
-    for (Expr& ch : kids) {
-      ch = self(self, ch, from);
-    }
-    return WithExpressionChildren(e, std::move(kids));
-  };
-  return rd::ExpressionIdentity(rebind(rebind, f1, r1)) ==
-         rd::ExpressionIdentity(rebind(rebind, f2, r2));
-}
-
 bool ExprMayRefNullRels(const Memo& m, const Expr& e, const StrSet& null_rels);
 
 bool EnclosingFoldRefsAnti(const Memo& m, const LogicalNode* enclosing_fold,
@@ -2747,70 +2713,17 @@ size_t SimplifySelAndJoinsRec(
         return rw + 1;
       }
     }
-    // self_join_elimination
+    // self_join_elimination: single- and composite-PK self-join elimination
+    // with column remapping (including arbitrary join/scan filters and
+    // nullable UNIQUE keys). A join carrying its own target list is its own
+    // projection boundary: only that list is remapped and re-emitted by a
+    // projection over the kept side; otherwise the ancestors up to the
+    // nearest projection are remapped.
+    const bool own_tl = !node->expr.target_list.empty();
     if (node->expr.operation == LO::kJoin && node->expr.join_type == 0 &&
-        !node->expr.target_list.empty()) {
-      const LogicalNode& ln = *node->kids[0];
-      const LogicalNode& rn = *node->kids[1];
-      if (ln.expr.operation == LO::kScan && rn.expr.operation == LO::kScan &&
-          !ln.sample_barrier && !rn.sample_barrier &&
-          ln.relations.size() == 1 && rn.relations.size() == 1) {
-        const Str& r1 = ln.relations[0];
-        const Str& r2 = rn.relations[0];
-        const auto phys_of = [&](const LogicalNode& sn, const Str& rel) {
-          if (!sn.expr.table.empty()) {
-            return sn.expr.table;
-          }
-          return rel;
-        };
-        const Str t1 = phys_of(ln, r1);
-        const Str t2 = phys_of(rn, r2);
-        const auto uk =
-            (t1 == t2 &&
-             AreFiltersEquivalent(m, ln.scan_filter, r1, rn.scan_filter, r2))
-                ? rd::SingleUniqueKeyEquality(
-                      m, node->expr.predicate.value_or(Expr{}), r1, r2, r1)
-                : std::nullopt;
-        const bool no_r2_ref =
-            uk && rd::ColumnIsDeclaredNonNull(m, r1, Col("", *uk)) &&
-            IsReflexiveScalarEqColumn(rd::LookupMemoCol(m, Col(r1, *uk))) &&
-            rg::none_of(node->expr.target_list, [&](const NE& t) {
-              return t.expression &&
-                     rg::any_of(
-                         t.expression->TouchedColumns(), [&](const Col& c) {
-                           return (!c.schema.empty() && c.schema == r2) ||
-                                  (c.schema.empty() && !c.name.empty());
-                         });
-            });
-        if (no_r2_ref) {
-          const bool bl = node->branch_local;
-          const bool sb = node->sample_barrier;
-          const Expr lf = ln.scan_filter;
-          TVec tl = std::move(node->expr.target_list);
-          Schema sc = std::move(node->expr.output_schema);
-          LE scan_le{.operation = LO::kScan,
-                     .table = t1,
-                     .target_list = tl,
-                     .output_schema = sc};
-          NodePtr scan_node = MakeLogicalNode(
-              std::move(scan_le), {}, node->relations, "self_join_scan:" + t1);
-          PropagateFlags(*scan_node, bl, sb);
-          if (lf) {
-            node = MakeSelNode(std::move(scan_node), lf, "self_join_sel", bl,
-                               std::move(tl), std::move(sc));
-          } else {
-            node = std::move(scan_node);
-          }
-          return rw + 1;
-        }
-      }
-    }
-    // General single- and composite-PK self-join elimination with column
-    // remapping across ancestors (including arbitrary join/scan filters and
-    // nullable UNIQUE keys).
-    if (node->expr.operation == LO::kJoin && node->expr.join_type == 0 &&
-        rd::HasPred(node->expr) && node->expr.target_list.empty() &&
-        node->expr.output_schema.ColumnCount() == 0 && !node->sample_barrier &&
+        rd::HasPred(node->expr) &&
+        (own_tl || node->expr.output_schema.ColumnCount() == 0) &&
+        !node->sample_barrier &&
         rd::SafePlannerExpression(m, *node->expr.predicate)) {
       const auto conjs = SplitConjuncts(*node->expr.predicate);
       for (size_t drop_idx : {size_t{1}, size_t{0}}) {
@@ -2925,8 +2838,25 @@ size_t SimplifySelAndJoinsRec(
           if (!res_ok) {
             continue;
           }
-          if (!ValidateAndRemapSelfJoinAncestors(m, ancestors, r_drop, r_kept,
-                                                 drop_bare)) {
+          TVec kept_tl;
+          if (own_tl) {
+            kept_tl.reserve(node->expr.target_list.size());
+            for (const NE& t : node->expr.target_list) {
+              auto remapped =
+                  RemapRelationInExpr(t.expression, r_drop, r_kept, drop_bare);
+              if (!remapped || !*remapped) {
+                res_ok = false;
+                break;
+              }
+              NE kept_t = t;
+              kept_t.expression = std::move(*remapped);
+              kept_tl.push_back(std::move(kept_t));
+            }
+            if (!res_ok) {
+              continue;
+            }
+          } else if (!ValidateAndRemapSelfJoinAncestors(m, ancestors, r_drop,
+                                                        r_kept, drop_bare)) {
             continue;
           }
           // Preserve NULL rejection for nullable UNIQUE keys (`NULL = NULL` is
@@ -2947,6 +2877,13 @@ size_t SimplifySelAndJoinsRec(
           if (!extra.empty()) {
             kept_ptr = MakeSelNode(std::move(kept_ptr), rd::Canon(extra),
                                    "self_join_elim:", bl);
+            PropagateFlags(*kept_ptr, bl, sb);
+          }
+          if (own_tl) {
+            kept_ptr = MakeUnaryLogicalNode(
+                rd::MakeLE(LO::kProjection, {}, {}, std::move(kept_tl),
+                           std::move(node->expr.output_schema)),
+                std::move(kept_ptr), "self_join_proj:");
             PropagateFlags(*kept_ptr, bl, sb);
           }
           node = std::move(kept_ptr);
