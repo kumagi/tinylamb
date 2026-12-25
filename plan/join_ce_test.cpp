@@ -221,5 +221,366 @@ TEST(JoinCeRangeConditionalLpTest, TightensBoundForRangeBetweenEqAndDisjoint) {
   db->DeleteAll();
 }
 
+TEST(JoinCeIbjsCompositePrefixTest,
+     ProbesLeadingPrefixOfUniqueAndNonUniqueCompositeIndexes) {
+  ScopedEnvVar disable_auto_tlcs("TINYLAMB_ANALYZE_AUTO_TLCS", "0");
+  const std::string path = "join_ce_ibjs_prefix_" + RandomString(12);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(path));
+
+  const Schema sc_outer("outer_t", {Column("a", ValueType::kInt64),
+                                    Column("b", ValueType::kInt64),
+                                    Column("tag", ValueType::kInt64)});
+  const Schema sc_iu(
+      "inner_u",
+      {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64),
+       Column("c", ValueType::kInt64), Column("payload", ValueType::kInt64)});
+  const Schema sc_inu("inner_nu", {Column("a", ValueType::kInt64),
+                                   Column("b", ValueType::kInt64),
+                                   Column("c", ValueType::kInt64)});
+  {
+    TransactionContext ctx = db->BeginContext();
+    // outer_t has no index so CS2 is skipped and IBJS probes inner's index.
+    ASSIGN_OR_ASSERT_FAIL(Table, to, db->CreateTable(ctx, sc_outer));
+    for (int64_t a = 0; a < 40; ++a) {
+      ASSERT_SUCCESS(
+          to.Insert(ctx.txn_, Row({Value(a), Value(a % 4), Value(a % 2)}))
+              .GetStatus());
+    }
+
+    ASSIGN_OR_ASSERT_FAIL(Table, tiu, db->CreateTable(ctx, sc_iu));
+    ASSERT_SUCCESS(db->CreateIndex(
+        ctx, "inner_u",
+        IndexSchema("idx_u_abc", {0, 1, 2}, {}, IndexMode::kUnique)));
+    ASSIGN_OR_ASSERT_FAIL(Table, tiu2, db->GetTable(ctx, "inner_u"));
+    for (int64_t a = 0; a < 20; ++a) {
+      for (int64_t c = 0; c < 5; ++c) {
+        ASSERT_SUCCESS(tiu2.Insert(ctx.txn_, Row({Value(a), Value(a % 4),
+                                                  Value(c), Value(a + c)}))
+                           .GetStatus());
+      }
+    }
+    // Include one NULL suffix row on a=0 to verify prefix scan counts it too.
+    ASSERT_SUCCESS(
+        tiu2.Insert(ctx.txn_, Row({Value(int64_t{0}), Value(int64_t{0}),
+                                   Value{}, Value(int64_t{999})}))
+            .GetStatus());
+
+    ASSIGN_OR_ASSERT_FAIL(Table, tinu, db->CreateTable(ctx, sc_inu));
+    ASSERT_SUCCESS(db->CreateIndex(
+        ctx, "inner_nu",
+        IndexSchema("idx_nu_abc", {0, 1, 2}, {}, IndexMode::kNonUnique)));
+    ASSIGN_OR_ASSERT_FAIL(Table, tinu2, db->GetTable(ctx, "inner_nu"));
+    for (int64_t a = 0; a < 20; ++a) {
+      for (int64_t c = 0; c < 2; ++c) {
+        for (int64_t dup = 0; dup < 3; ++dup) {
+          ASSERT_SUCCESS(
+              tinu2.Insert(ctx.txn_, Row({Value(a), Value(a % 4), Value(c)}))
+                  .GetStatus());
+        }
+      }
+    }
+
+    ASSERT_SUCCESS(db->RefreshStatistics(ctx, "outer_t"));
+    ASSERT_SUCCESS(db->RefreshStatistics(ctx, "inner_u"));
+    ASSERT_SUCCESS(db->RefreshStatistics(ctx, "inner_nu"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  auto eval_pair = [&](const std::string& inner_name,
+                       const std::vector<Expression>& join_eqs,
+                       const Expression& inner_filter, size_t* probes_out) {
+    TransactionContext ro = db->BeginReadOnlyContext();
+    auto to = ro.GetTable("outer_t").Value();
+    auto ti = ro.GetTable(inner_name).Value();
+    auto so = ro.GetStats("outer_t").Value();
+    auto si = ro.GetStats(inner_name).Value();
+    std::vector<cascades::ConjunctInfo> conjs;
+    for (const Expression& eq : join_eqs) {
+      conjs.push_back({eq, {"outer_t", inner_name}});
+    }
+    if (inner_filter) {
+      conjs.push_back({inner_filter, {inner_name}});
+    }
+    cascades::Memo memo;
+    EXPECT_TRUE(memo.TryBuild({"outer_t", inner_name}, conjs).HasValue());
+    cascades::RuleContext rctx;
+    rctx.tables = {{"outer_t", to}, {inner_name, ti}};
+    rctx.statistics = {{"outer_t", so}, {inner_name, si}};
+    rctx.transaction = &ro;
+    auto cache = MakeJoinCeCache();
+    EXPECT_TRUE(PrimeJoinCeCache(*cache, memo, {"outer_t", inner_name},
+                                 join_eqs, rctx, /*want_lp=*/false));
+    const JoinCeOutcome out = EvalCachedJoinCeAndLpBound(
+        *cache, memo.RelBits({"outer_t", inner_name}), /*want_ce=*/true,
+        /*want_lp=*/false);
+    if (probes_out != nullptr) {
+      *probes_out = cache->ibjs_probes_used;
+    }
+    (void)ro.PreCommit();
+    return out.ce;
+  };
+
+  // 1-col leading prefix of 3-col UNIQUE index: exact = 20*5 + 1 = 101.
+  {
+    const Expression eq_a = BinaryExpressionExp(ColumnValueExp("outer_t.a"),
+                                                BinaryOperation::kEquals,
+                                                ColumnValueExp("inner_u.a"));
+    size_t probes = 0;
+    const JoinCeResult res = eval_pair("inner_u", {eq_a}, nullptr, &probes);
+    EXPECT_EQ(res.source, JoinCeSource::kIbjs);
+    EXPECT_GT(probes, 0U);
+    EXPECT_NEAR(res.rows, 101.0, 18.0);
+  }
+
+  // 2-col leading prefix in reversed order (b, a) on UNIQUE (a, b, c).
+  {
+    const Expression eq_b = BinaryExpressionExp(ColumnValueExp("outer_t.b"),
+                                                BinaryOperation::kEquals,
+                                                ColumnValueExp("inner_u.b"));
+    const Expression eq_a = BinaryExpressionExp(ColumnValueExp("outer_t.a"),
+                                                BinaryOperation::kEquals,
+                                                ColumnValueExp("inner_u.a"));
+    size_t probes = 0;
+    const JoinCeResult res =
+        eval_pair("inner_u", {eq_b, eq_a}, nullptr, &probes);
+    EXPECT_EQ(res.source, JoinCeSource::kIbjs);
+    EXPECT_GT(probes, 0U);
+    EXPECT_NEAR(res.rows, 101.0, 18.0);
+  }
+
+  // Suffix-column filter (inner_u.c >= 3) must NOT be treated as an
+  // inner_key_pred (exact = 20*2 = 40).
+  {
+    const Expression eq_a = BinaryExpressionExp(ColumnValueExp("outer_t.a"),
+                                                BinaryOperation::kEquals,
+                                                ColumnValueExp("inner_u.a"));
+    const Expression filt_c = BinaryExpressionExp(
+        ColumnValueExp("inner_u.c"), BinaryOperation::kGreaterThanEquals,
+        ConstantValueExp(Value(int64_t{3})));
+    size_t probes = 0;
+    const JoinCeResult res = eval_pair("inner_u", {eq_a}, filt_c, &probes);
+    EXPECT_EQ(res.source, JoinCeSource::kIbjs);
+    EXPECT_GT(probes, 0U);
+    EXPECT_NEAR(res.rows, 40.0, 10.0);
+  }
+
+  // 1-col leading prefix of 3-col NON-UNIQUE index: exact = 20*6 = 120.
+  {
+    const Expression eq_a = BinaryExpressionExp(ColumnValueExp("outer_t.a"),
+                                                BinaryOperation::kEquals,
+                                                ColumnValueExp("inner_nu.a"));
+    size_t probes = 0;
+    const JoinCeResult res = eval_pair("inner_nu", {eq_a}, nullptr, &probes);
+    EXPECT_EQ(res.source, JoinCeSource::kIbjs);
+    EXPECT_GT(probes, 0U);
+    EXPECT_NEAR(res.rows, 120.0, 22.0);
+  }
+
+  // Non-leading column b alone cannot use composite index (a, b, c) for IBJS.
+  {
+    const Expression eq_b = BinaryExpressionExp(ColumnValueExp("outer_t.b"),
+                                                BinaryOperation::kEquals,
+                                                ColumnValueExp("inner_nu.b"));
+    size_t probes = 0;
+    const JoinCeResult res = eval_pair("inner_nu", {eq_b}, nullptr, &probes);
+    EXPECT_NE(res.source, JoinCeSource::kIbjs);
+    EXPECT_EQ(probes, 0U);
+  }
+
+  db->DeleteAll();
+}
+
+TEST(JoinCeResidualNonEqTest,
+     PreservesCs2IbjsAndFactorJoinWithResidualPredicates) {
+  ScopedEnvVar disable_auto_tlcs("TINYLAMB_ANALYZE_AUTO_TLCS", "0");
+  const std::string path = "join_ce_residual_neq_" + RandomString(12);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(path));
+
+  // Case A: CS2 correlated residual (ca.k = cb.k AND ca.x < cb.y vs >).
+  const Schema sc_ca(
+      "ca", {Column("k", ValueType::kInt64), Column("x", ValueType::kInt64)});
+  const Schema sc_cb(
+      "cb", {Column("k", ValueType::kInt64), Column("y", ValueType::kInt64)});
+  // Case B: IBJS residual (ia has no index, ib has index on k).
+  const Schema sc_ia(
+      "ia", {Column("k", ValueType::kInt64), Column("x", ValueType::kInt64)});
+  const Schema sc_ib(
+      "ib", {Column("k", ValueType::kInt64), Column("y", ValueType::kInt64),
+             Column("hi", ValueType::kInt64)});
+  // Case C: 3-way FactorJoin residual (no indexes).
+  const Schema sc_fa(
+      "fa", {Column("k1", ValueType::kInt64), Column("x", ValueType::kInt64)});
+  const Schema sc_fb(
+      "fb", {Column("k1", ValueType::kInt64), Column("k2", ValueType::kInt64)});
+  const Schema sc_fc(
+      "fc", {Column("k2", ValueType::kInt64), Column("y", ValueType::kInt64)});
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tca, db->CreateTable(ctx, sc_ca));
+    ASSERT_SUCCESS(db->CreateIndex(
+        ctx, "ca", IndexSchema("idx_ca_k", {0}, {}, IndexMode::kUnique)));
+    ASSIGN_OR_ASSERT_FAIL(Table, tca2, db->GetTable(ctx, "ca"));
+    ASSIGN_OR_ASSERT_FAIL(Table, tcb, db->CreateTable(ctx, sc_cb));
+    ASSERT_SUCCESS(db->CreateIndex(
+        ctx, "cb", IndexSchema("idx_cb_k", {0}, {}, IndexMode::kUnique)));
+    ASSIGN_OR_ASSERT_FAIL(Table, tcb2, db->GetTable(ctx, "cb"));
+    for (int64_t i = 0; i < 200; ++i) {
+      ASSERT_SUCCESS(
+          tca2.Insert(ctx.txn_, Row({Value(i), Value(i)})).GetStatus());
+      ASSERT_SUCCESS(
+          tcb2.Insert(ctx.txn_, Row({Value(i), Value(i + 10)})).GetStatus());
+    }
+
+    ASSIGN_OR_ASSERT_FAIL(Table, tia, db->CreateTable(ctx, sc_ia));
+    ASSIGN_OR_ASSERT_FAIL(Table, tib, db->CreateTable(ctx, sc_ib));
+    ASSERT_SUCCESS(db->CreateIndex(
+        ctx, "ib", IndexSchema("idx_ib_k", {0}, {}, IndexMode::kUnique)));
+    ASSIGN_OR_ASSERT_FAIL(Table, tib2, db->GetTable(ctx, "ib"));
+    for (int64_t i = 0; i < 100; ++i) {
+      ASSERT_SUCCESS(
+          tia.Insert(ctx.txn_, Row({Value(i), Value(i)})).GetStatus());
+      ASSERT_SUCCESS(
+          tib2.Insert(ctx.txn_, Row({Value(i), Value(99 - i), Value(1000 + i)}))
+              .GetStatus());
+    }
+
+    ASSIGN_OR_ASSERT_FAIL(Table, tfa, db->CreateTable(ctx, sc_fa));
+    ASSIGN_OR_ASSERT_FAIL(Table, tfb, db->CreateTable(ctx, sc_fb));
+    ASSIGN_OR_ASSERT_FAIL(Table, tfc, db->CreateTable(ctx, sc_fc));
+    for (int64_t i = 0; i < 120; ++i) {
+      ASSERT_SUCCESS(
+          tfa.Insert(ctx.txn_, Row({Value(i), Value(i)})).GetStatus());
+      ASSERT_SUCCESS(
+          tfb.Insert(ctx.txn_, Row({Value(i), Value(i)})).GetStatus());
+      ASSERT_SUCCESS(
+          tfc.Insert(ctx.txn_, Row({Value(i), Value(i)})).GetStatus());
+    }
+
+    for (const char* name : {"ca", "cb", "ia", "ib", "fa", "fb", "fc"}) {
+      ASSERT_SUCCESS(db->RefreshStatistics(ctx, name));
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  auto eval_join = [&](const std::vector<std::string>& rels,
+                       const std::vector<cascades::ConjunctInfo>& conjs,
+                       const std::vector<Expression>& join_preds) {
+    TransactionContext ro = db->BeginReadOnlyContext();
+    cascades::Memo memo;
+    EXPECT_TRUE(memo.TryBuild(rels, conjs).HasValue());
+    cascades::RuleContext rctx;
+    for (const std::string& r : rels) {
+      rctx.tables.emplace(r, ro.GetTable(r).Value());
+      rctx.statistics.emplace(r, ro.GetStats(r).Value());
+    }
+    rctx.transaction = &ro;
+    auto cache = MakeJoinCeCache();
+    EXPECT_TRUE(PrimeJoinCeCache(*cache, memo, rels, join_preds, rctx,
+                                 /*want_lp=*/false));
+    const JoinCeOutcome out = EvalCachedJoinCeAndLpBound(
+        *cache, memo.RelBits(rels), /*want_ce=*/true, /*want_lp=*/false);
+    (void)ro.PreCommit();
+    return out.ce;
+  };
+
+  // Case A1: CS2 captures exact 100% key-to-residual correlation (x < y).
+  {
+    const Expression eq =
+        BinaryExpressionExp(ColumnValueExp("ca.k"), BinaryOperation::kEquals,
+                            ColumnValueExp("cb.k"));
+    const Expression lt =
+        BinaryExpressionExp(ColumnValueExp("ca.x"), BinaryOperation::kLessThan,
+                            ColumnValueExp("cb.y"));
+    const JoinCeResult res = eval_join(
+        {"ca", "cb"}, {{eq, {"ca", "cb"}}, {lt, {"ca", "cb"}}}, {eq, lt});
+    EXPECT_EQ(res.source, JoinCeSource::kCs2);
+    EXPECT_NEAR(res.rows, 200.0, 1.0);
+  }
+
+  // Case A2: CS2 captures exact 0% correlated residual (x > y).
+  {
+    const Expression eq =
+        BinaryExpressionExp(ColumnValueExp("ca.k"), BinaryOperation::kEquals,
+                            ColumnValueExp("cb.k"));
+    const Expression gt = BinaryExpressionExp(ColumnValueExp("ca.x"),
+                                              BinaryOperation::kGreaterThan,
+                                              ColumnValueExp("cb.y"));
+    const JoinCeResult res = eval_join(
+        {"ca", "cb"}, {{eq, {"ca", "cb"}}, {gt, {"ca", "cb"}}}, {eq, gt});
+    EXPECT_EQ(res.source, JoinCeSource::kCs2);
+    EXPECT_DOUBLE_EQ(res.rows, 0.0);
+  }
+
+  // Case B1: IBJS + sample two-pointer residual (ia.x < ib.y -> ~49.5 rows).
+  {
+    const Expression eq =
+        BinaryExpressionExp(ColumnValueExp("ia.k"), BinaryOperation::kEquals,
+                            ColumnValueExp("ib.k"));
+    const Expression lt =
+        BinaryExpressionExp(ColumnValueExp("ia.x"), BinaryOperation::kLessThan,
+                            ColumnValueExp("ib.y"));
+    const JoinCeResult res = eval_join(
+        {"ia", "ib"}, {{eq, {"ia", "ib"}}, {lt, {"ia", "ib"}}}, {eq, lt});
+    EXPECT_EQ(res.source, JoinCeSource::kIbjs);
+    EXPECT_NEAR(res.rows, 49.5, 5.0);
+  }
+
+  // Case B2: IBJS + general arithmetic residual ((ia.x + ib.y) < 100).
+  {
+    const Expression eq =
+        BinaryExpressionExp(ColumnValueExp("ia.k"), BinaryOperation::kEquals,
+                            ColumnValueExp("ib.k"));
+    const Expression arith = BinaryExpressionExp(
+        BinaryExpressionExp(ColumnValueExp("ia.x"), BinaryOperation::kAdd,
+                            ColumnValueExp("ib.y")),
+        BinaryOperation::kLessThan, ConstantValueExp(Value(int64_t{100})));
+    const JoinCeResult res = eval_join(
+        {"ia", "ib"}, {{eq, {"ia", "ib"}}, {arith, {"ia", "ib"}}}, {eq, arith});
+    EXPECT_EQ(res.source, JoinCeSource::kIbjs);
+    EXPECT_NEAR(res.rows, 50.0, 12.0);
+  }
+
+  // Case B3: IBJS + disjoint MinMax residual (ia.x > ib.hi -> exact 0.0).
+  {
+    const Expression eq =
+        BinaryExpressionExp(ColumnValueExp("ia.k"), BinaryOperation::kEquals,
+                            ColumnValueExp("ib.k"));
+    const Expression gt_hi = BinaryExpressionExp(ColumnValueExp("ia.x"),
+                                                 BinaryOperation::kGreaterThan,
+                                                 ColumnValueExp("ib.hi"));
+    const JoinCeResult res = eval_join(
+        {"ia", "ib"}, {{eq, {"ia", "ib"}}, {gt_hi, {"ia", "ib"}}}, {eq, gt_hi});
+    EXPECT_EQ(res.source, JoinCeSource::kIbjs);
+    EXPECT_DOUBLE_EQ(res.rows, 0.0);
+  }
+
+  // Case C: 3-way FactorJoin preserved with residual non-equi predicate.
+  {
+    const Expression eq1 =
+        BinaryExpressionExp(ColumnValueExp("fa.k1"), BinaryOperation::kEquals,
+                            ColumnValueExp("fb.k1"));
+    const Expression eq2 =
+        BinaryExpressionExp(ColumnValueExp("fb.k2"), BinaryOperation::kEquals,
+                            ColumnValueExp("fc.k2"));
+    const Expression filt_a = BinaryExpressionExp(
+        ColumnValueExp("fa.x"), BinaryOperation::kGreaterThanEquals,
+        ConstantValueExp(Value(int64_t{20})));
+    const Expression res_lt =
+        BinaryExpressionExp(ColumnValueExp("fa.x"), BinaryOperation::kLessThan,
+                            ColumnValueExp("fc.y"));
+    const JoinCeResult res = eval_join({"fa", "fb", "fc"},
+                                       {{eq1, {"fa", "fb"}},
+                                        {eq2, {"fb", "fc"}},
+                                        {filt_a, {"fa"}},
+                                        {res_lt, {"fa", "fc"}}},
+                                       {eq1, eq2, res_lt});
+    EXPECT_EQ(res.source, JoinCeSource::kFactorJoin);
+    EXPECT_GT(res.rows, 15.0);
+    EXPECT_LT(res.rows, 90.0);
+  }
+
+  db->DeleteAll();
+}
+
 }  // namespace
 }  // namespace tinylamb

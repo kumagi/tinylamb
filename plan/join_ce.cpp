@@ -206,10 +206,15 @@ struct JoinCeEq {
   uint16_t c2{0};
 };
 
+struct JoinCeNonEq {
+  uint16_t mask{0};
+  Expression expr;
+};
+
 struct JoinCeSnapshot {
   std::vector<JoinCeRelSnap> rels;
   std::vector<JoinCeEq> eqs;
-  std::vector<uint16_t> non_eq_masks;  // Subset masks of non-equi join conjs.
+  std::vector<JoinCeNonEq> non_eqs;  // Non-equi join conjuncts + subset masks.
   const Transaction* txn{nullptr};
   const PageManager* pm{nullptr};
 };
@@ -772,7 +777,7 @@ std::shared_ptr<JoinCeSnapshot> BuildJoinCeSnapshot(
     }
     const uint16_t mask = expr_rel_mask(c);
     if (std::popcount(mask) >= 2) {
-      snap->non_eq_masks.push_back(mask);
+      snap->non_eqs.push_back(JoinCeNonEq{mask, c});
     }
   }
   return snap;
@@ -883,11 +888,25 @@ const Cs2CorrelatedSample* FindCs2ForKey(
 }
 
 // Estimates an inner join of 2 relations (or >=3 on a single shared 1-col EC)
-// via Stats v9 CS2 correlated samples. Returns nullopt if unsupported/sparse.
-std::optional<double> EstimateSubsetCs2(const JoinCeSnapshot& snap,
-                                        const std::vector<uint8_t>& sub_rels,
-                                        const std::vector<JoinCeEq>& sub_eqs) {
+// via Stats v9 CS2 correlated samples. For binary joins, evaluates safe
+// residual non-equi predicates whose columns are projected in both CS2 samples
+// directly on matched (sr_a, sr_b) pairs to preserve key-to-residual
+// correlation; remaining predicates are appended to `uncovered_non_eqs`.
+std::optional<double> EstimateSubsetCs2(
+    const JoinCeSnapshot& snap, const std::vector<uint8_t>& sub_rels,
+    const std::vector<JoinCeEq>& sub_eqs,
+    std::span<const JoinCeNonEq* const> sub_non_eqs,
+    std::vector<const JoinCeNonEq*>* uncovered_non_eqs) {
+  if (uncovered_non_eqs != nullptr) {
+    uncovered_non_eqs->clear();
+  }
+  auto mark_all_uncovered = [&]() {
+    if (uncovered_non_eqs != nullptr) {
+      uncovered_non_eqs->assign(sub_non_eqs.begin(), sub_non_eqs.end());
+    }
+  };
   if (sub_rels.size() != 2 || sub_eqs.empty()) {
+    mark_all_uncovered();
     // Handle multi-way star/clique on one single-col key EC.
     if (sub_rels.size() < 3 || sub_eqs.empty()) {
       return std::nullopt;
@@ -1111,9 +1130,101 @@ std::optional<double> EstimateSubsetCs2(const JoinCeSnapshot& snap,
       return std::nullopt;
     }
   }
+  // Partition binary non-equi predicates into those evaluable directly on
+  // matched (sr_a, sr_b) CS2 pairs vs. those left for sample-level residual CE.
+  std::vector<Expression> direct_non_eqs;
+  std::vector<uint16_t> direct_touched_a;
+  std::vector<uint16_t> direct_touched_b;
+  Schema combined_cs2_schema;
+  if (!sub_non_eqs.empty()) {
+    const bool elided_a = !cs2_a->elided_proj_mask.empty();
+    const bool elided_b = !cs2_b->elided_proj_mask.empty();
+    for (const JoinCeNonEq* ne : sub_non_eqs) {
+      if (ne == nullptr || !ne->expr) {
+        continue;
+      }
+      bool can_direct =
+          ne->expr->IsSafeForSampleEval() && !ContainsParameterSlot(ne->expr);
+      std::vector<uint16_t> ta;
+      std::vector<uint16_t> tb;
+      if (can_direct) {
+        const auto touched = ne->expr->TouchedColumns();
+        can_direct = !touched.empty();
+        for (const ColumnName& cn : touched) {
+          int off_a = -1;
+          int off_b = -1;
+          if (!cn.schema.empty()) {
+            if (IdentifierEquals(cn.schema, rel_a.alias)) {
+              off_a = rel_a.table->GetSchema().Offset(ColumnName("", cn.name));
+            } else if (IdentifierEquals(cn.schema, rel_b.alias)) {
+              off_b = rel_b.table->GetSchema().Offset(ColumnName("", cn.name));
+            }
+          } else {
+            off_a = rel_a.table->GetSchema().Offset(ColumnName("", cn.name));
+            off_b = rel_b.table->GetSchema().Offset(ColumnName("", cn.name));
+            if (off_a >= 0 && off_b >= 0) {
+              can_direct = false;
+              break;
+            }
+          }
+          if (off_a >= 0) {
+            const int pp = FindProjPos(*cs2_a, static_cast<uint16_t>(off_a));
+            if (pp < 0 ||
+                (elided_a && IsMaskBitOn(cs2_a->elided_proj_mask,
+                                         static_cast<uint64_t>(pp)))) {
+              can_direct = false;
+              break;
+            }
+            ta.push_back(static_cast<uint16_t>(pp));
+          } else if (off_b >= 0) {
+            const int pp = FindProjPos(*cs2_b, static_cast<uint16_t>(off_b));
+            if (pp < 0 ||
+                (elided_b && IsMaskBitOn(cs2_b->elided_proj_mask,
+                                         static_cast<uint64_t>(pp)))) {
+              can_direct = false;
+              break;
+            }
+            tb.push_back(static_cast<uint16_t>(pp));
+          } else {
+            can_direct = false;
+            break;
+          }
+        }
+      }
+      if (can_direct) {
+        direct_non_eqs.push_back(ne->expr);
+        direct_touched_a.insert(direct_touched_a.end(), ta.begin(), ta.end());
+        direct_touched_b.insert(direct_touched_b.end(), tb.begin(), tb.end());
+      } else if (uncovered_non_eqs != nullptr) {
+        uncovered_non_eqs->push_back(ne);
+      }
+    }
+    if (!direct_non_eqs.empty()) {
+      std::ranges::sort(direct_touched_a);
+      direct_touched_a.erase(std::ranges::unique(direct_touched_a).begin(),
+                             direct_touched_a.end());
+      std::ranges::sort(direct_touched_b);
+      direct_touched_b.erase(std::ranges::unique(direct_touched_b).begin(),
+                             direct_touched_b.end());
+      std::vector<Column> comb_cols;
+      comb_cols.reserve(cs2_a->proj_cols.size() + cs2_b->proj_cols.size());
+      for (size_t i = 0; i < fa.proj_schema.ColumnCount(); ++i) {
+        const Column& c = fa.proj_schema.GetColumn(i);
+        comb_cols.push_back(
+            c.Projected(ColumnName(rel_a.alias, c.Name().name)));
+      }
+      for (size_t i = 0; i < fb.proj_schema.ColumnCount(); ++i) {
+        const Column& c = fb.proj_schema.GetColumn(i);
+        comb_cols.push_back(
+            c.Projected(ColumnName(rel_b.alias, c.Name().name)));
+      }
+      combined_cs2_schema = Schema("", std::move(comb_cols));
+    }
+  }
   struct BuildEntry {
     std::array<Value, 2> key;
     long double weight{0.0L};
+    std::vector<size_t> row_indices;
     bool matched{false};
   };
   std::unordered_map<uint64_t, std::vector<BuildEntry>> ht;
@@ -1176,13 +1287,21 @@ std::optional<double> EstimateSubsetCs2(const JoinCeSnapshot& snap,
       }
       if (eq) {
         be.weight += static_cast<long double>(sr.weight);
+        if (!direct_non_eqs.empty()) {
+          be.row_indices.push_back(ri);
+        }
         merged = true;
         break;
       }
     }
     if (!merged) {
-      vec.push_back(BuildEntry{std::move(kv),
-                               static_cast<long double>(sr.weight), false});
+      BuildEntry be;
+      be.key = std::move(kv);
+      be.weight = static_cast<long double>(sr.weight);
+      if (!direct_non_eqs.empty()) {
+        be.row_indices.push_back(ri);
+      }
+      vec.push_back(std::move(be));
       ++dist_a;
     }
   }
@@ -1195,6 +1314,16 @@ std::optional<double> EstimateSubsetCs2(const JoinCeSnapshot& snap,
   size_t ev_b = 0;
   size_t surv_b = 0;
   long double matched_w = 0.0L;
+  long double direct_total_w = 0.0L;
+  long double direct_eval_w = 0.0L;
+  long double direct_pass_w = 0.0L;
+  size_t direct_pair_evals = 0;
+  bool direct_overflow = false;
+  constexpr size_t kMaxCs2ResidualPairEvals = 4096;
+  Row comb_row;
+  if (!direct_non_eqs.empty()) {
+    comb_row.values_.resize(pc_a + pc_b);
+  }
   size_t matched_keys = 0;
   for (size_t ri = 0; ri < cs2_b->rows.size(); ++ri) {
     const Cs2SampleRow& sr = cs2_b->rows[ri];
@@ -1243,6 +1372,16 @@ std::optional<double> EstimateSubsetCs2(const JoinCeSnapshot& snap,
     if (it == ht.end()) {
       continue;
     }
+    bool b_direct_trunc = false;
+    if (!direct_non_eqs.empty() && !direct_overflow && ct_b) {
+      for (const uint16_t s : direct_touched_b) {
+        if (IsMaskBitOn(cs2_b->cell_trunc_mask,
+                        (static_cast<uint64_t>(ri) * pc_b) + s)) {
+          b_direct_trunc = true;
+          break;
+        }
+      }
+    }
     for (BuildEntry& be : it->second) {
       bool eq = true;
       for (size_t i = 0; i < klen; ++i) {
@@ -1252,16 +1391,70 @@ std::optional<double> EstimateSubsetCs2(const JoinCeSnapshot& snap,
         }
       }
       if (eq) {
-        matched_w += be.weight * static_cast<long double>(sr.weight);
+        const long double pair_w =
+            be.weight * static_cast<long double>(sr.weight);
+        matched_w += pair_w;
         if (!be.matched) {
           be.matched = true;
           ++matched_keys;
+        }
+        if (!direct_non_eqs.empty() && !direct_overflow) {
+          direct_total_w += pair_w;
+          if (!b_direct_trunc) {
+            if (direct_pair_evals + be.row_indices.size() >
+                kMaxCs2ResidualPairEvals) {
+              direct_overflow = true;
+            } else {
+              for (size_t j = 0; j < pc_b; ++j) {
+                comb_row.values_[pc_a + j] = sr.values[j];
+              }
+              for (const size_t ari : be.row_indices) {
+                ++direct_pair_evals;
+                bool a_trunc = false;
+                if (ct_a) {
+                  for (const uint16_t s : direct_touched_a) {
+                    if (IsMaskBitOn(cs2_a->cell_trunc_mask,
+                                    (static_cast<uint64_t>(ari) * pc_a) + s)) {
+                      a_trunc = true;
+                      break;
+                    }
+                  }
+                }
+                if (a_trunc) {
+                  continue;
+                }
+                const Cs2SampleRow& sra = cs2_a->rows[ari];
+                for (size_t j = 0; j < pc_a; ++j) {
+                  comb_row.values_[j] = sra.values[j];
+                }
+                const long double w_ab = static_cast<long double>(sra.weight) *
+                                         static_cast<long double>(sr.weight);
+                direct_eval_w += w_ab;
+                const PredMatch pm = EvalPredsOnRow(
+                    comb_row, combined_cs2_schema, direct_non_eqs, {},
+                    [](uint16_t) noexcept { return false; });
+                if (pm == PredMatch::kTrue) {
+                  direct_pass_w += w_ab;
+                }
+              }
+            }
+          }
         }
       }
     }
   }
   if (tot_b > 0 && ev_b == 0) {
     return std::nullopt;
+  }
+  long double eff_matched_w = matched_w;
+  if (!direct_non_eqs.empty()) {
+    if (direct_overflow || (direct_total_w > 0.0L && direct_eval_w == 0.0L)) {
+      mark_all_uncovered();
+    } else if (direct_eval_w > 0.0L) {
+      eff_matched_w = direct_pass_w * (direct_total_w / direct_eval_w);
+    } else {
+      eff_matched_w = 0.0L;
+    }
   }
   const long double scale_a = static_cast<long double>(fa.unverified_sel) *
                               (ev_a > 0 ? static_cast<long double>(tot_a) /
@@ -1274,11 +1467,11 @@ std::optional<double> EstimateSubsetCs2(const JoinCeSnapshot& snap,
   constexpr long double kTwo64 = 18446744073709551616.0L;
   const long double p = (static_cast<long double>(thresh) + 1.0L) / kTwo64;
   if (thresh == std::numeric_limits<uint64_t>::max()) {
-    return static_cast<double>(matched_w * scale_a * scale_b);
+    return static_cast<double>(eff_matched_w * scale_a * scale_b);
   }
   if (matched_keys >= 4 || (matched_w > 0.0L && p >= 0.05L) ||
       (matched_w == 0.0L && p >= 0.25L && dist_a >= 16 && surv_b >= 16)) {
-    return static_cast<double>((matched_w / p) * scale_a * scale_b);
+    return static_cast<double>((eff_matched_w / p) * scale_a * scale_b);
   }
   return std::nullopt;
 }
@@ -1310,19 +1503,26 @@ inline std::optional<double> EstimatePairIbjs(
     if (!full_sample && outer.sample->surviving_rows.size() < 4) {
       return std::nullopt;
     }
-    // Find a full-key LSM index on inner matching all sub_eqs.
+    // Find the best matching LSM index on inner whose leading `sub_eqs.size()`
+    // key columns cover all `sub_eqs` (exact full-key match preferred over
+    // leading prefix of a composite index; unique preferred over non-unique;
+    // shorter composite prefix preferred over longer).
     const Index* chosen = nullptr;
+    bool chosen_is_prefix = false;
+    decltype(snap.pm->LsmApproxStats(0)) approx{};
     std::vector<uint16_t> outer_key_slots;
+    const size_t p = sub_eqs.size();
     for (size_t ii = 0; ii < inner.table->IndexCount(); ++ii) {
       const Index& idx = inner.table->GetIndex(ii);
-      if (idx.IsSearch() || idx.RetainsDeletedEntries() ||
-          (!idx.StoresSingleValue() &&
-           !Table::CompositeNonUniqueIndexWritesEnabled()) ||
-          idx.sc_.key_.size() != sub_eqs.size()) {
+      const size_t klen = idx.sc_.key_.size();
+      const bool is_prefix = klen > p;
+      if (idx.IsSearch() || idx.RetainsDeletedEntries() || klen < p ||
+          ((!idx.StoresSingleValue() || is_prefix) &&
+           !Table::CompositeNonUniqueIndexWritesEnabled())) {
         continue;
       }
-      std::vector<uint16_t> matched_outer(idx.sc_.key_.size(), 0);
-      std::vector<uint8_t> seen(idx.sc_.key_.size(), 0);
+      std::vector<uint16_t> matched_outer(p, 0);
+      std::vector<uint8_t> seen(p, 0);
       bool ok = true;
       for (const JoinCeEq& eq : sub_eqs) {
         const uint16_t oc = eq.r1 == outer_i ? eq.c1 : eq.c2;
@@ -1332,7 +1532,7 @@ inline std::optional<double> EstimatePairIbjs(
           break;
         }
         bool found = false;
-        for (size_t k = 0; k < idx.sc_.key_.size(); ++k) {
+        for (size_t k = 0; k < p; ++k) {
           if (idx.sc_.key_[k] == ic && seen[k] == 0) {
             matched_outer[k] = oc;
             seen[k] = 1;
@@ -1345,20 +1545,37 @@ inline std::optional<double> EstimatePairIbjs(
           break;
         }
       }
-      if (ok && std::ranges::all_of(seen, [](uint8_t v) { return v == 1; })) {
+      if (!ok || !std::ranges::all_of(seen, [](uint8_t v) { return v == 1; })) {
+        continue;
+      }
+      const auto cand_approx = snap.pm->LsmApproxStats(idx.Root());
+      if (cand_approx.run_count > kMaxIbjsIndexRuns ||
+          cand_approx.size_bytes > kMaxIbjsIndexBytes ||
+          (cand_approx.run_count == 0 &&
+           cand_approx.tombstone_count * 4 >
+               cand_approx.approximate_entries + 16)) {
+        continue;
+      }
+      bool better = chosen == nullptr;
+      if (!better) {
+        if (chosen_is_prefix != is_prefix) {
+          better = !is_prefix;
+        } else if (!is_prefix) {
+          better = idx.StoresSingleValue() && !chosen->StoresSingleValue();
+        } else if (klen != chosen->sc_.key_.size()) {
+          better = klen < chosen->sc_.key_.size();
+        } else {
+          better = idx.StoresSingleValue() && !chosen->StoresSingleValue();
+        }
+      }
+      if (better) {
         chosen = &idx;
+        chosen_is_prefix = is_prefix;
+        approx = cand_approx;
         outer_key_slots = std::move(matched_outer);
-        break;
       }
     }
     if (chosen == nullptr) {
-      return std::nullopt;
-    }
-    const auto approx = snap.pm->LsmApproxStats(chosen->Root());
-    if (approx.run_count > kMaxIbjsIndexRuns ||
-        approx.size_bytes > kMaxIbjsIndexBytes ||
-        (approx.run_count == 0 &&
-         approx.tombstone_count * 4 > approx.approximate_entries + 16)) {
       return std::nullopt;
     }
     const size_t avail = probe_budget - *probes_used;
@@ -1367,9 +1584,9 @@ inline std::optional<double> EstimatePairIbjs(
     if (pick == 0) {
       return std::nullopt;
     }
-    // Partition inner conjuncts into pure join-key predicates (evaluated
-    // directly on each probed outer key to avoid double-counting against
-    // outer-side filters) and remaining non-key predicates.
+    // Partition inner conjuncts into pure probed-prefix join-key predicates
+    // (evaluated directly on each probed outer key to avoid double-counting
+    // against outer-side filters) and remaining non-key / suffix predicates.
     const bool key_types_match = std::ranges::all_of(
         std::views::iota(size_t{0}, outer_key_slots.size()), [&](size_t k) {
           const uint16_t oc = outer_key_slots[k];
@@ -1386,6 +1603,8 @@ inline std::optional<double> EstimatePairIbjs(
                  CollationOf(icol.GetCollation()) ==
                      chosen->sc_.KeyCollation(k);
         });
+    const std::span<const slot_t> probed_inner_keys(chosen->sc_.key_.data(),
+                                                    outer_key_slots.size());
     std::vector<Expression> inner_key_preds;
     std::vector<Expression> inner_other_preds;
     if (key_types_match && !inner.filters.empty()) {
@@ -1399,9 +1618,9 @@ inline std::optional<double> EstimatePairIbjs(
           key_only = !touched.empty();
           for (const ColumnName& cn : touched) {
             const int off = ResolveColInSchema(inner.eval_schema, cn);
-            if (off < 0 ||
-                std::ranges::find(chosen->sc_.key_, static_cast<slot_t>(off)) ==
-                    chosen->sc_.key_.end()) {
+            if (off < 0 || std::ranges::find(probed_inner_keys,
+                                             static_cast<slot_t>(off)) ==
+                               probed_inner_keys.end()) {
               key_only = false;
               break;
             }
@@ -1423,7 +1642,10 @@ inline std::optional<double> EstimatePairIbjs(
     }
     const size_t ncols = outer.eval_schema.ColumnCount();
     const bool any_trunc = rsd_ptr->HasAnyCellTruncated();
-    const bool single_val = chosen->StoresSingleValue();
+    // Point-lookup shortcut is valid ONLY for full-key unique indexes; prefix
+    // probes must range-scan [enc, enc + 0xFF] even when the full index is
+    // UNIQUE because multiple rows may share the leading prefix.
+    const bool single_val = chosen->StoresSingleValue() && !chosen_is_prefix;
     double sum_matches = 0.0;
     size_t probed = 0;
     size_t evaluated = 0;
@@ -1491,9 +1713,15 @@ inline std::optional<double> EstimatePairIbjs(
         }
       } else {
         std::string lo = enc;
-        lo.push_back(static_cast<char>(LsmIndex::kSqlCompositePosTag));
-        std::string hi = lo;
-        hi.append(RowPosition::Size(), static_cast<char>(0xFF));
+        std::string hi;
+        if (chosen_is_prefix) {
+          hi = enc;
+          hi.push_back(static_cast<char>(0xFF));
+        } else {
+          lo.push_back(static_cast<char>(LsmIndex::kSqlCompositePosTag));
+          hi = lo;
+          hi.append(RowPosition::Size(), static_cast<char>(0xFF));
+        }
         if (approx.run_count == 0) {
           cnt = snap.pm->LsmEstimateRangeCount(chosen->Root(), lo, hi,
                                                kMaxIbjsStepsPerKey + 1);
@@ -2380,6 +2608,438 @@ double RoundUpLpSum(long double v) noexcept {
   return out;
 }
 
+bool ResolveSnapCol(const JoinCeSnapshot& snap, const Expression& e,
+                    uint8_t* out_r, uint16_t* out_c) {
+  if (!e || e->Type() != TypeTag::kColumnValue) {
+    return false;
+  }
+  const ColumnName& cn = e->AsColumnValue().GetColumnName();
+  if (cn.name.empty() || cn.name == "*") {
+    return false;
+  }
+  if (!cn.schema.empty()) {
+    for (uint8_t i = 0; i < snap.rels.size(); ++i) {
+      if (!snap.rels[i].valid ||
+          !IdentifierEquals(snap.rels[i].alias, cn.schema)) {
+        continue;
+      }
+      const int off =
+          snap.rels[i].table->GetSchema().Offset(ColumnName("", cn.name));
+      if (off < 0) {
+        return false;
+      }
+      *out_r = i;
+      *out_c = static_cast<uint16_t>(off);
+      return true;
+    }
+    return false;
+  }
+  bool found = false;
+  for (uint8_t i = 0; i < snap.rels.size(); ++i) {
+    if (!snap.rels[i].valid) {
+      continue;
+    }
+    const int off =
+        snap.rels[i].table->GetSchema().Offset(ColumnName("", cn.name));
+    if (off >= 0) {
+      if (found) {
+        return false;
+      }
+      *out_r = i;
+      *out_c = static_cast<uint16_t>(off);
+      found = true;
+    }
+  }
+  return found;
+}
+
+// Estimates the combined selectivity of residual non-equi join predicates over
+// surviving base-relation samples (O(K log K) two-pointer pass for col-op-col
+// comparisons, bounded 16x16 grid eval for general safe 2-rel expressions, and
+// histogram/textbook fallback). Always returns a finite value in [0.0, 1.0].
+double EstimateResidualNonEqSelectivity(
+    const JoinCeSnapshot& snap, std::span<const JoinCeNonEq* const> non_eqs) {
+  double total_sel = 1.0;
+  for (const JoinCeNonEq* ne : non_eqs) {
+    if (ne == nullptr || !ne->expr) {
+      continue;
+    }
+    const Expression& expr = ne->expr;
+    std::optional<double> est;
+
+    // Fast path 1: binary column-to-column comparison (r1.c1 <op> r2.c2).
+    if (expr->Type() == TypeTag::kBinaryExp) {
+      const auto& bin = expr->AsBinaryExpression();
+      const BinaryOperation op = bin.Op();
+      const bool cmp_op = op == BinaryOperation::kLessThan ||
+                          op == BinaryOperation::kLessThanEquals ||
+                          op == BinaryOperation::kGreaterThan ||
+                          op == BinaryOperation::kGreaterThanEquals ||
+                          op == BinaryOperation::kNotEquals ||
+                          op == BinaryOperation::kEquals ||
+                          op == BinaryOperation::kIsDistinctFrom ||
+                          op == BinaryOperation::kIsNotDistinctFrom;
+      uint8_t r1 = 0;
+      uint8_t r2 = 0;
+      uint16_t c1 = 0;
+      uint16_t c2 = 0;
+      if (cmp_op && ResolveSnapCol(snap, bin.Left(), &r1, &c1) &&
+          ResolveSnapCol(snap, bin.Right(), &r2, &c2) && r1 != r2) {
+        const JoinCeRelSnap& rel1 = snap.rels[r1];
+        const JoinCeRelSnap& rel2 = snap.rels[r2];
+        const Column& m1 = rel1.table->GetSchema().GetColumn(c1);
+        const Column& m2 = rel2.table->GetSchema().GetColumn(c2);
+        const bool compat =
+            m1.Type() == m2.Type() &&
+            (m1.Type() != ValueType::kInt64 ||
+             m1.IsUnsigned() == m2.IsUnsigned()) &&
+            CollationOf(m1.GetCollation()) == CollationOf(m2.GetCollation());
+        if (compat && c1 < rel1.stats->Columns() &&
+            c2 < rel2.stats->Columns()) {
+          const Collation coll = CollationOf(m1.GetCollation());
+          const ColumnStats& cs1 = rel1.stats->Column(c1);
+          const ColumnStats& cs2 = rel2.stats->Column(c2);
+
+          // Exact MinMax disjointness short-circuit (valid for any subset of
+          // rows because base MinMax bounds all surviving rows).
+          if (const auto& mm1 = cs1.MinMax(); mm1.has_value()) {
+            if (const auto& mm2 = cs2.MinMax(); mm2.has_value()) {
+              const bool no_nulls =
+                  cs1.NullCount() == 0 && cs2.NullCount() == 0;
+              const int cmp_lo1_hi2 =
+                  CompareUnderCollation(mm1->min_value, mm2->max_value, coll);
+              const int cmp_hi1_lo2 =
+                  CompareUnderCollation(mm1->max_value, mm2->min_value, coll);
+              if (op == BinaryOperation::kLessThan) {
+                if (cmp_lo1_hi2 >= 0) {
+                  est = 0.0;
+                } else if (cmp_hi1_lo2 < 0 && no_nulls) {
+                  est = 1.0;
+                }
+              } else if (op == BinaryOperation::kLessThanEquals) {
+                if (cmp_lo1_hi2 > 0) {
+                  est = 0.0;
+                } else if (cmp_hi1_lo2 <= 0 && no_nulls) {
+                  est = 1.0;
+                }
+              } else if (op == BinaryOperation::kGreaterThan) {
+                if (cmp_hi1_lo2 <= 0) {
+                  est = 0.0;
+                } else if (cmp_lo1_hi2 > 0 && no_nulls) {
+                  est = 1.0;
+                }
+              } else if (op == BinaryOperation::kGreaterThanEquals) {
+                if (cmp_hi1_lo2 < 0) {
+                  est = 0.0;
+                } else if (cmp_lo1_hi2 >= 0 && no_nulls) {
+                  est = 1.0;
+                }
+              } else if (op == BinaryOperation::kNotEquals) {
+                if ((cmp_hi1_lo2 < 0 || cmp_lo1_hi2 > 0) && no_nulls) {
+                  est = 1.0;
+                }
+              } else if (op == BinaryOperation::kIsDistinctFrom) {
+                if (cmp_hi1_lo2 < 0 || cmp_lo1_hi2 > 0) {
+                  if (no_nulls) {
+                    est = 1.0;
+                  }
+                }
+              }
+            }
+          }
+
+          // O(K log K) two-pointer sorted sample comparison over surviving
+          // rows.
+          if (!est.has_value()) {
+            EnsureFilteredRowSample(rel1);
+            EnsureFilteredRowSample(rel2);
+            const auto& rsd1 = rel1.stats->RowSampleDataPtr();
+            const auto& rsd2 = rel2.stats->RowSampleDataPtr();
+            if (rel1.sample->usable && rel2.sample->usable && rsd1 != nullptr &&
+                rsd2 != nullptr && !rel1.sample->surviving_rows.empty() &&
+                !rel2.sample->surviving_rows.empty() &&
+                !rsd1->IsColumnElided(c1) && !rsd2->IsColumnElided(c2)) {
+              auto extract_side = [](const JoinCeRelSnap& rel,
+                                     const RowSampleData& rsd, uint16_t slot,
+                                     std::vector<Value>* out_vals,
+                                     size_t* out_nulls, bool* out_has_nan,
+                                     bool* out_exact_all) {
+                constexpr size_t kMaxNonEqSampleSide = 256;
+                const size_t nsurv = rel.sample->surviving_rows.size();
+                const size_t pick = std::min(nsurv, kMaxNonEqSampleSide);
+                const size_t ncols = rel.eval_schema.ColumnCount();
+                const bool any_trunc = rsd.HasAnyCellTruncated();
+                out_vals->reserve(pick);
+                size_t valid = 0;
+                for (size_t t = 0; t < pick; ++t) {
+                  const size_t ri =
+                      rel.sample->surviving_rows[(t * nsurv) / pick];
+                  if (any_trunc && rsd.IsCellTruncated(ri, slot, ncols)) {
+                    continue;
+                  }
+                  const Value& v = rsd.rows[ri][slot];
+                  if (v.IsNull()) {
+                    ++(*out_nulls);
+                    ++valid;
+                    continue;
+                  }
+                  if (v.type == ValueType::kDouble &&
+                      std::isnan(v.value.double_value)) {
+                    *out_has_nan = true;
+                    return size_t{0};
+                  }
+                  out_vals->push_back(v);
+                  ++valid;
+                }
+                *out_exact_all = (rsd.rows.size() == rel.stats->Rows()) &&
+                                 (pick == nsurv) && (valid == nsurv);
+                return valid;
+              };
+              std::vector<Value> v1;
+              std::vector<Value> v2;
+              size_t nulls1 = 0;
+              size_t nulls2 = 0;
+              bool nan1 = false;
+              bool nan2 = false;
+              bool exact1 = false;
+              bool exact2 = false;
+              const size_t n1 =
+                  extract_side(rel1, *rsd1, c1, &v1, &nulls1, &nan1, &exact1);
+              const size_t n2 =
+                  extract_side(rel2, *rsd2, c2, &v2, &nulls2, &nan2, &exact2);
+              if (!nan1 && !nan2 && n1 > 0 && n2 > 0) {
+                std::ranges::sort(v1, [&](const Value& a, const Value& b) {
+                  return CompareUnderCollation(a, b, coll) < 0;
+                });
+                std::ranges::sort(v2, [&](const Value& a, const Value& b) {
+                  return CompareUnderCollation(a, b, coll) < 0;
+                });
+                uint64_t lt_pairs = 0;
+                uint64_t eq_pairs = 0;
+                uint64_t gt_pairs = 0;
+                size_t j_lt = 0;
+                size_t j_le = 0;
+                for (const Value& a : v1) {
+                  while (j_lt < v2.size() &&
+                         CompareUnderCollation(v2[j_lt], a, coll) < 0) {
+                    ++j_lt;
+                  }
+                  if (j_le < j_lt) {
+                    j_le = j_lt;
+                  }
+                  while (j_le < v2.size() &&
+                         CompareUnderCollation(v2[j_le], a, coll) <= 0) {
+                    ++j_le;
+                  }
+                  gt_pairs += static_cast<uint64_t>(j_lt);
+                  eq_pairs += static_cast<uint64_t>(j_le - j_lt);
+                  lt_pairs += static_cast<uint64_t>(v2.size() - j_le);
+                }
+                const uint64_t nn1 = static_cast<uint64_t>(v1.size());
+                const uint64_t nn2 = static_cast<uint64_t>(v2.size());
+                const uint64_t total_pairs =
+                    static_cast<uint64_t>(n1) * static_cast<uint64_t>(n2);
+                const uint64_t both_null = static_cast<uint64_t>(nulls1) *
+                                           static_cast<uint64_t>(nulls2);
+                const uint64_t one_null =
+                    (static_cast<uint64_t>(nulls1) * nn2) +
+                    (nn1 * static_cast<uint64_t>(nulls2));
+                uint64_t matched = 0;
+                switch (op) {
+                  case BinaryOperation::kLessThan:
+                    matched = lt_pairs;
+                    break;
+                  case BinaryOperation::kLessThanEquals:
+                    matched = lt_pairs + eq_pairs;
+                    break;
+                  case BinaryOperation::kGreaterThan:
+                    matched = gt_pairs;
+                    break;
+                  case BinaryOperation::kGreaterThanEquals:
+                    matched = gt_pairs + eq_pairs;
+                    break;
+                  case BinaryOperation::kNotEquals:
+                    matched = lt_pairs + gt_pairs;
+                    break;
+                  case BinaryOperation::kEquals:
+                    matched = eq_pairs;
+                    break;
+                  case BinaryOperation::kIsDistinctFrom:
+                    matched = lt_pairs + gt_pairs + one_null;
+                    break;
+                  case BinaryOperation::kIsNotDistinctFrom:
+                    matched = eq_pairs + both_null;
+                    break;
+                  default:
+                    break;
+                }
+                if (total_pairs > 0) {
+                  double sel = static_cast<double>(matched) /
+                               static_cast<double>(total_pairs);
+                  if (matched == 0 && !(exact1 && exact2)) {
+                    sel =
+                        std::min(0.5 / static_cast<double>(total_pairs), 1e-3);
+                  }
+                  est = std::clamp(sel, 0.0, 1.0);
+                }
+              }
+            }
+          }
+
+          // Histogram/domain fallback when sample is unavailable.
+          if (!est.has_value()) {
+            const double max_ndv =
+                std::max(1.0, std::max(static_cast<double>(cs1.Distinct()),
+                                       static_cast<double>(cs2.Distinct())));
+            if (op == BinaryOperation::kNotEquals ||
+                op == BinaryOperation::kIsDistinctFrom) {
+              est = std::clamp(1.0 - (1.0 / max_ndv), 0.01, 0.99);
+            } else if (op == BinaryOperation::kEquals ||
+                       op == BinaryOperation::kIsNotDistinctFrom) {
+              est = std::clamp(1.0 / max_ndv, 1e-6, 1.0);
+            } else {
+              est = 0.33;
+            }
+          }
+        }
+      }
+    }
+
+    // Fast path 2: general safe 2-relation expression evaluated on a
+    // deterministic strided <= 16x16 grid of surviving base sample rows.
+    if (!est.has_value() && std::popcount(ne->mask) == 2 &&
+        expr->IsSafeForSampleEval() && !ContainsParameterSlot(expr)) {
+      uint8_t r1 = stats::kMaxLpQueryRels;
+      uint8_t r2 = stats::kMaxLpQueryRels;
+      for (uint8_t i = 0; i < snap.rels.size(); ++i) {
+        if ((ne->mask & static_cast<uint16_t>(uint16_t{1} << i)) != 0) {
+          if (r1 == stats::kMaxLpQueryRels) {
+            r1 = i;
+          } else {
+            r2 = i;
+          }
+        }
+      }
+      if (r1 < snap.rels.size() && r2 < snap.rels.size() &&
+          snap.rels[r1].valid && snap.rels[r2].valid) {
+        const JoinCeRelSnap& rel1 = snap.rels[r1];
+        const JoinCeRelSnap& rel2 = snap.rels[r2];
+        EnsureFilteredRowSample(rel1);
+        EnsureFilteredRowSample(rel2);
+        const auto& rsd1 = rel1.stats->RowSampleDataPtr();
+        const auto& rsd2 = rel2.stats->RowSampleDataPtr();
+        if (rel1.sample->usable && rel2.sample->usable && rsd1 != nullptr &&
+            rsd2 != nullptr && !rel1.sample->surviving_rows.empty() &&
+            !rel2.sample->surviving_rows.empty()) {
+          std::vector<uint16_t> t1;
+          std::vector<uint16_t> t2;
+          bool cols_ok = true;
+          for (const ColumnName& cn : expr->TouchedColumns()) {
+            uint8_t rr = 0;
+            uint16_t cc = 0;
+            if (!ResolveSnapCol(snap, ColumnValueExp(cn), &rr, &cc) ||
+                (rr != r1 && rr != r2)) {
+              cols_ok = false;
+              break;
+            }
+            if (rr == r1) {
+              if (rsd1->IsColumnElided(cc)) {
+                cols_ok = false;
+                break;
+              }
+              t1.push_back(cc);
+            } else {
+              if (rsd2->IsColumnElided(cc)) {
+                cols_ok = false;
+                break;
+              }
+              t2.push_back(cc);
+            }
+          }
+          if (cols_ok) {
+            const size_t nc1 = rel1.eval_schema.ColumnCount();
+            const size_t nc2 = rel2.eval_schema.ColumnCount();
+            std::vector<Column> comb_cols;
+            comb_cols.reserve(nc1 + nc2);
+            for (size_t i = 0; i < nc1; ++i) {
+              const Column& c = rel1.eval_schema.GetColumn(i);
+              comb_cols.push_back(
+                  c.Projected(ColumnName(rel1.alias, c.Name().name)));
+            }
+            for (size_t i = 0; i < nc2; ++i) {
+              const Column& c = rel2.eval_schema.GetColumn(i);
+              comb_cols.push_back(
+                  c.Projected(ColumnName(rel2.alias, c.Name().name)));
+            }
+            const Schema comb_sc("", std::move(comb_cols));
+            constexpr size_t kGridSide = 16;
+            const size_t ns1 = rel1.sample->surviving_rows.size();
+            const size_t ns2 = rel2.sample->surviving_rows.size();
+            const size_t p1 = std::min(ns1, kGridSide);
+            const size_t p2 = std::min(ns2, kGridSide);
+            const bool tr1 = rsd1->HasAnyCellTruncated();
+            const bool tr2 = rsd2->HasAnyCellTruncated();
+            Row comb_row;
+            comb_row.values_.resize(nc1 + nc2);
+            size_t eval_pairs = 0;
+            size_t true_pairs = 0;
+            for (size_t i = 0; i < p1; ++i) {
+              const size_t ri1 = rel1.sample->surviving_rows[(i * ns1) / p1];
+              if (tr1 && std::ranges::any_of(t1, [&](uint16_t s) {
+                    return rsd1->IsCellTruncated(ri1, s, nc1);
+                  })) {
+                continue;
+              }
+              const Row& row1 = rsd1->rows[ri1];
+              if (row1.Count() != nc1) {
+                continue;
+              }
+              for (size_t c = 0; c < nc1; ++c) {
+                comb_row.values_[c] = row1[c];
+              }
+              for (size_t j = 0; j < p2; ++j) {
+                const size_t ri2 = rel2.sample->surviving_rows[(j * ns2) / p2];
+                if (tr2 && std::ranges::any_of(t2, [&](uint16_t s) {
+                      return rsd2->IsCellTruncated(ri2, s, nc2);
+                    })) {
+                  continue;
+                }
+                const Row& row2 = rsd2->rows[ri2];
+                if (row2.Count() != nc2) {
+                  continue;
+                }
+                for (size_t c = 0; c < nc2; ++c) {
+                  comb_row.values_[nc1 + c] = row2[c];
+                }
+                ++eval_pairs;
+                const StatusOr<Value> rv = expr->TryEvaluate(comb_row, comb_sc);
+                if (rv.HasValue() && !rv.Value().IsNull() &&
+                    rv.Value().Truthy()) {
+                  ++true_pairs;
+                }
+              }
+            }
+            const bool full_both = (rsd1->rows.size() == rel1.stats->Rows()) &&
+                                   (rsd2->rows.size() == rel2.stats->Rows()) &&
+                                   (p1 == ns1) && (p2 == ns2);
+            if (eval_pairs >= 16 || (full_both && eval_pairs > 0)) {
+              double sel = static_cast<double>(true_pairs) /
+                           static_cast<double>(eval_pairs);
+              if (true_pairs == 0 && !full_both) {
+                sel = std::min(0.5 / static_cast<double>(eval_pairs), 1e-2);
+              }
+              est = std::clamp(sel, 0.0, 1.0);
+            }
+          }
+        }
+      }
+    }
+
+    total_sel *= std::clamp(est.value_or(0.25), 0.0, 1.0);
+  }
+  return std::isfinite(total_sel) ? std::clamp(total_sel, 0.0, 1.0) : 0.25;
+}
+
 // Tightens LpBoundSnapshot per-column norms using Stats v9 TLSTEXT9
 // `ConditionalLpNorms` range buckets (`cond_kind = 1`, as well as range
 // predicates over complete `cond_kind = 0` buckets) via sound Minkowski
@@ -2902,24 +3562,29 @@ JoinCeOutcome EvalCachedJoinCeAndLpBound(JoinCeCache& cache,
   JoinCeResult ce_res;
   size_t probes_used = 0;
   if (need_ce_eval) {
-    const bool has_non_eq = std::ranges::any_of(
-        ce_snap->non_eq_masks,
-        [&](uint16_t m) noexcept { return (m & cmask) == m; });
-    if (!has_non_eq) {
-      std::vector<plan_detail::JoinCeEq> sub_eqs;
-      for (const plan_detail::JoinCeEq& eq : ce_snap->eqs) {
-        const uint16_t em = static_cast<uint16_t>((uint16_t{1} << eq.r1) |
-                                                  (uint16_t{1} << eq.r2));
-        if ((em & cmask) == em) {
-          sub_eqs.push_back(eq);
+    std::vector<plan_detail::JoinCeEq> sub_eqs;
+    for (const plan_detail::JoinCeEq& eq : ce_snap->eqs) {
+      const uint16_t em = static_cast<uint16_t>((uint16_t{1} << eq.r1) |
+                                                (uint16_t{1} << eq.r2));
+      if ((em & cmask) == em) {
+        sub_eqs.push_back(eq);
+      }
+    }
+    if (!sub_eqs.empty()) {
+      std::vector<const plan_detail::JoinCeNonEq*> sub_non_eqs;
+      for (const plan_detail::JoinCeNonEq& ne : ce_snap->non_eqs) {
+        if ((ne.mask & cmask) == ne.mask) {
+          sub_non_eqs.push_back(&ne);
         }
       }
-      if (!sub_eqs.empty()) {
-        if (const auto cs2 =
-                plan_detail::EstimateSubsetCs2(*ce_snap, sub_rels, sub_eqs);
-            cs2.has_value() && std::isfinite(*cs2) && *cs2 >= 0.0) {
-          ce_res = JoinCeResult{*cs2, JoinCeSource::kCs2};
-        } else if (sub_rels.size() == 2 && ibjs_budget > 0) {
+      std::vector<const plan_detail::JoinCeNonEq*> uncovered_non_eqs;
+      if (const auto cs2 = plan_detail::EstimateSubsetCs2(
+              *ce_snap, sub_rels, sub_eqs, sub_non_eqs, &uncovered_non_eqs);
+          cs2.has_value() && std::isfinite(*cs2) && *cs2 >= 0.0) {
+        ce_res = JoinCeResult{*cs2, JoinCeSource::kCs2};
+      } else {
+        uncovered_non_eqs = sub_non_eqs;
+        if (sub_rels.size() == 2 && ibjs_budget > 0) {
           if (const auto ibjs = plan_detail::EstimatePairIbjs(
                   *ce_snap, sub_rels[0], sub_rels[1], sub_eqs, ibjs_budget,
                   &probes_used);
@@ -2933,6 +3598,14 @@ JoinCeOutcome EvalCachedJoinCeAndLpBound(JoinCeCache& cache,
               fj.has_value() && std::isfinite(*fj) && *fj >= 0.0) {
             ce_res = JoinCeResult{*fj, JoinCeSource::kFactorJoin};
           }
+        }
+      }
+      if (ce_res.source != JoinCeSource::kNone && !uncovered_non_eqs.empty()) {
+        const double res_sel = plan_detail::EstimateResidualNonEqSelectivity(
+            *ce_snap, uncovered_non_eqs);
+        const double adj = ce_res.rows * res_sel;
+        if (std::isfinite(adj) && adj >= 0.0) {
+          ce_res.rows = adj;
         }
       }
     }
