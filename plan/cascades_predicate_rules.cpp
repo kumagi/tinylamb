@@ -915,12 +915,46 @@ void JoinDisjunctionToUnionAll(const Bindings& /*bd*/, Memo& m, GId g,
       Tagged(m, g, "join_or_union_branch:")) {
     return;
   }
+  // Zero-alloc pre-check: the rule only fires when a top-level conjunct
+  // splits into >= 2 disjuncts (contains a top-level OR inside the AND tree).
+  {
+    const ExpressionBase* stack[64];
+    size_t sp = 0;
+    bool has_or = false;
+    stack[sp++] = expr.predicate->get();
+    while (sp > 0) {
+      const ExpressionBase* cur = stack[--sp];
+      if (cur == nullptr || cur->Type() != Tag::kBinaryExp) {
+        continue;
+      }
+      const auto& b = cur->AsBinaryExpression();
+      if (b.Op() == BO::kOr) {
+        has_or = true;
+        break;
+      }
+      if (b.Op() == BO::kAnd) {
+        if (sp + 2 > std::size(stack)) {
+          has_or = true;
+          break;
+        }
+        if (b.Right()) {
+          stack[sp++] = b.Right().get();
+        }
+        if (b.Left()) {
+          stack[sp++] = b.Left().get();
+        }
+      }
+    }
+    if (!has_or) {
+      return;
+    }
+  }
   GId l = expr.children[0], r = expr.children[1];
   if (l > r) {
     std::swap(l, r);
   }
-  const StrVec lr = m.Get(l).relations;
-  const StrVec rr = m.Get(r).relations;
+  const StrVec& lr = m.Get(l).relations;
+  const StrVec& rr = m.Get(r).relations;
   if (OneOf(g, l, r) || lr.empty() || rr.empty() || !RelsDisjoint(lr, rr) ||
       GroupSubtreeHasVolatileOrSample(m, l) ||
       GroupSubtreeHasVolatileOrSample(m, r)) {

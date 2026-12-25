@@ -1646,6 +1646,41 @@ void EagerDistinctAggBelowJoin(const Bindings& bd, Memo& m, GId g,
       rg::any_of(expr.target_list, [](const NE& t) { return !t.expression; })) {
     return;
   }
+  // Zero-alloc pre-checks: require an inner join below `in_id` (direct or
+  // through a single-hop projection) and fail fast on any top-level
+  // multiplicity-sensitive aggregate before collecting touched columns.
+  {
+    const auto has_inner_join = [&](GId gid) noexcept {
+      const auto& grp = m.Get(gid);
+      if (grp.relations.size() < 2) {
+        return false;
+      }
+      return rg::any_of(grp.expressions, [](const LE& e) {
+        return e.operation == Op::kJoin && e.join_type == 0 &&
+               e.children.size() == 2;
+      });
+    };
+    bool join_below = has_inner_join(in_id);
+    if (!join_below) {
+      for (const LE& e : m.Get(in_id).expressions) {
+        if (e.operation == Op::kProjection && e.children.size() == 1 &&
+            has_inner_join(e.children[0])) {
+          join_below = true;
+          break;
+        }
+      }
+    }
+    if (!join_below) {
+      return;
+    }
+    for (const NE& t : expr.target_list) {
+      if (t.expression->Type() == Tag::kAggregateExp &&
+          !IsMultiplicityInsensitiveAggregate(
+              t.expression->AsAggregateExpression())) {
+        return;
+      }
+    }
+  }
   bool ok = true;
   AggVec aggs;
   std::vector<Col> agg_cols;
@@ -1778,8 +1813,25 @@ bool UnionMaxLosslessAggregate(const Memo& m, const AggregateExpression& a) {
 void SplitMultiDistinctAgg(const Bindings& bd, Memo& m, GId g, const LE& expr) {
   const GId in_id = bd.at("input");
   if (in_id == g || HasPred(expr) || !expr.partition_by.empty() ||
-      expr.target_list.empty() || Tagged(m, g, "split_distinct_part:") ||
-      GroupSubtreeHasVolatileOrSample(m, in_id)) {
+      expr.target_list.size() < 2 || Tagged(m, g, "split_distinct_part:")) {
+    return;
+  }
+  // Zero-alloc pre-check: require at least 2 top-level DISTINCT COUNT/SUM/AVG
+  // targets (and all targets to be named AggregateExpressions) before walking
+  // the child subtree or allocating grouping-key / name sets.
+  size_t distinct_candidates = 0;
+  for (const NE& t : expr.target_list) {
+    if (!t.expression || t.expression->Type() != Tag::kAggregateExp ||
+        t.name.empty()) {
+      return;
+    }
+    const auto& a = t.expression->AsAggregateExpression();
+    if (a.Distinct() && a.Child() &&
+        OneOf(a.GetType(), AT::kCount, AT::kSum, AT::kAvg)) {
+      ++distinct_candidates;
+    }
+  }
+  if (distinct_candidates < 2 || GroupSubtreeHasVolatileOrSample(m, in_id)) {
     return;
   }
   const auto keys = RematchableGroupKeys(m, expr);
@@ -1985,7 +2037,86 @@ void LazyAggOverUniqueJoin(const Bindings& /*bd*/, Memo& m, GId g,
       Tagged(m, g, "eager_agg_join:") || Tagged(m, g, "lazy_agg_join:")) {
     return;
   }
+  // Zero-alloc pre-checks: at least one child must be a single-relation
+  // unfiltered group containing a direct or 1-hop projection/rename
+  // kAggregation, and every conjunct must be a qualified column equality.
+  const auto has_agg_candidate = [&](GId side) noexcept -> bool {
+    const auto& sg = m.Get(side);
+    if (sg.relations.size() != 1 || sg.filter != nullptr ||
+        Tagged(m, side, "eager_pre_agg:")) {
+      return false;
+    }
+    const auto has_agg_in = [&](GId ag) noexcept {
+      return rg::any_of(m.Get(ag).expressions, [ag](const LE& e) {
+        return e.operation == Op::kAggregation && e.children.size() == 1 &&
+               e.children[0] != ag && !e.grouping_sets.empty() && !HasPred(e) &&
+               e.partition_by.empty();
+      });
+    };
+    const auto has_proj_or_agg = [&](GId pg, bool allow_direct) noexcept {
+      if (allow_direct && has_agg_in(pg)) {
+        return true;
+      }
+      for (const LE& e : m.Get(pg).expressions) {
+        if (e.operation == Op::kProjection && e.children.size() == 1 &&
+            e.children[0] != pg && !e.target_list.empty() &&
+            has_agg_in(e.children[0])) {
+          return true;
+        }
+      }
+      return false;
+    };
+    if (has_proj_or_agg(side, true)) {
+      return true;
+    }
+    for (const LE& e : sg.expressions) {
+      if (e.operation == Op::kCteConsumer && e.children.size() == 1 &&
+          e.children[0] != side && !e.table.empty() &&
+          m.Get(e.children[0]).filter == nullptr &&
+          has_proj_or_agg(e.children[0], false)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  const bool cand0 = has_agg_candidate(expr.children[0]);
+  const bool cand1 = has_agg_candidate(expr.children[1]);
+  if (!cand0 && !cand1) {
+    return;
+  }
+  {
+    const ExpressionBase* stack[64];
+    size_t sp = 0;
+    stack[sp++] = expr.predicate->get();
+    while (sp > 0) {
+      const ExpressionBase* cur = stack[--sp];
+      if (cur == nullptr || cur->Type() != Tag::kBinaryExp) {
+        return;
+      }
+      const auto& b = cur->AsBinaryExpression();
+      if (b.Op() == BO::kAnd) {
+        if (sp + 2 > std::size(stack)) {
+          break;
+        }
+        if (b.Right()) {
+          stack[sp++] = b.Right().get();
+        }
+        if (b.Left()) {
+          stack[sp++] = b.Left().get();
+        }
+      } else if (b.Op() == BO::kEquals) {
+        if (!IsCol(b.Left()) || !IsCol(b.Right())) {
+          return;
+        }
+      } else {
+        return;
+      }
+    }
+  }
   for (int s : {0, 1}) {
+    if ((s == 0 && !cand0) || (s == 1 && !cand1)) {
+      continue;
+    }
     const GId xid = expr.children[static_cast<size_t>(s)];
     const GId did = expr.children[static_cast<size_t>(1 - s)];
     const auto side = ResolveAggSide(m, xid);
