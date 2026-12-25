@@ -1034,16 +1034,13 @@ void SelfJoinAggToWin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
   };
   auto try_agg = [&](const OptExpr& sel_pred, const LE& join, GId sid, GId aid,
                      const Str& sr, const Str& join_br, const Str& agg_br,
-                     const Str& sh, const LE& agg, const LE* mid_proj) {
-    if (HasPred(agg) || agg.grouping_sets.size() != 1 ||
-        !IsCol(agg.grouping_sets[0])) {
+                     const Str& sh, const LE& agg, const LE* mid_proj,
+                     const std::vector<Expr>& outer_filters) {
+    if (HasPred(agg) || agg.grouping_sets.empty()) {
       return;
     }
-    const Expr& gk = agg.grouping_sets[0];
-    const Col& gkc = ColOf(gk);
     const ResolvedAggScan rscan = resolve_agg_scan(agg.children[0], agg_br, sh);
-    if (rscan.scan_gid == kInvalidGroup || gkc.name.empty() ||
-        (!gkc.schema.empty() && !IdentifierEquals(gkc.schema, agg_br))) {
+    if (rscan.scan_gid == kInvalidGroup) {
       return;
     }
     auto resolve_agg_input_col = [&](const Col& c) -> std::optional<Str> {
@@ -1060,32 +1057,74 @@ void SelfJoinAggToWin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
       }
       return c.schema == agg_br ? std::optional<Str>(c.name) : std::nullopt;
     };
-    const auto base_gk_name = resolve_agg_input_col(gkc);
-    if (!base_gk_name.has_value()) {
-      return;
+    if (!agg.partition_by.empty()) {
+      if (agg.partition_by.size() != agg.grouping_sets.size()) {
+        return;
+      }
+      for (size_t i = 0; i < agg.grouping_sets.size(); ++i) {
+        if (!agg.partition_by[i] || !agg.grouping_sets[i] ||
+            ExpressionIdentity(agg.partition_by[i]) !=
+                ExpressionIdentity(agg.grouping_sets[i])) {
+          return;
+        }
+      }
     }
-    const Col sk(sr, *base_gk_name);
-    const auto gkt = ResolveMemoColumnType(m, sk);
-    if ((!agg.partition_by.empty() &&
-         (agg.partition_by.size() != 1 || !agg.partition_by[0] ||
-          ExpressionIdentity(agg.partition_by[0]) != ExpressionIdentity(gk))) ||
-        (gkt && *gkt == VT::kDouble)) {
-      return;
+    struct KeyItem {
+      Col gkc;
+      Col sk;
+      Str join_key_name;
+      bool matched{false};
+    };
+    std::vector<KeyItem> keys;
+    keys.reserve(agg.grouping_sets.size());
+    StrSet seen_sk;
+    StrSet seen_gk;
+    for (const Expr& gk : agg.grouping_sets) {
+      if (!IsCol(gk)) {
+        return;
+      }
+      const Col& gkc = ColOf(gk);
+      if (gkc.name.empty() ||
+          (!gkc.schema.empty() && !IdentifierEquals(gkc.schema, agg_br))) {
+        return;
+      }
+      const auto base_gk_name = resolve_agg_input_col(gkc);
+      if (!base_gk_name.has_value()) {
+        return;
+      }
+      const Col sk(sr, *base_gk_name);
+      const auto gkt = ResolveMemoColumnType(m, sk);
+      if (gkt && OneOf(*gkt, VT::kDouble, VT::kNull, VT::kArray, VT::kStruct)) {
+        return;
+      }
+      if (!seen_sk.insert(AsciiToLower(sk.name)).second ||
+          !seen_gk.insert(AsciiToLower(gkc.name)).second) {
+        return;
+      }
+      keys.push_back(KeyItem{.gkc = gkc, .sk = sk, .join_key_name = gkc.name});
     }
-    Str out_name;
-    const AggregateExpression* single = nullptr;
-    SV fn_name;
-    Expr rebound;
+    struct AggItem {
+      const AggregateExpression* agg{nullptr};
+      Str out_name;
+      SV fn_name;
+      Expr rebound;
+      Str join_agg_name;
+      Str wcol;
+    };
+    std::vector<AggItem> aggs;
+    StrSet seen_agg_out;
     for (const NE& t : agg.target_list) {
-      if (IsCol(t.expression) && ColOf(t.expression) == gkc) {
+      if (IsCol(t.expression) && rg::any_of(keys, [&](const KeyItem& ki) {
+            return ColOf(t.expression) == ki.gkc;
+          })) {
         continue;
       }
       if (!t.expression || t.expression->Type() != Tag::kAggregateExp ||
-          single != nullptr || t.name.empty()) {
+          t.name.empty()) {
         return;
       }
       const auto& a = t.expression->AsAggregateExpression();
-      fn_name = BasicAggName(a.GetType());
+      const SV fn_name = BasicAggName(a.GetType());
       if (a.Distinct() || !SimpleAgg(a) || fn_name.empty() || !a.Child()) {
         return;
       }
@@ -1099,24 +1138,26 @@ void SelfJoinAggToWin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
             return bn ? OptExpr(ColumnValueExp(Col(sr, *bn))) : std::nullopt;
           },
           true);
-      if (!rb || !*rb || !SafePlannerExpression(m, *rb)) {
+      if (!rb || !*rb || !SafePlannerExpression(m, *rb) ||
+          !seen_agg_out.insert(AsciiToLower(t.name)).second) {
         return;
       }
-      single = &a;
-      out_name = t.name;
-      rebound = std::move(*rb);
+      aggs.push_back(AggItem{.agg = &a,
+                             .out_name = t.name,
+                             .fn_name = fn_name,
+                             .rebound = std::move(*rb),
+                             .join_agg_name = t.name});
     }
-    if (single == nullptr || !rebound) {
+    if (aggs.empty()) {
       return;
     }
-    Str join_key_name = gkc.name;
-    Str join_agg_name = out_name;
     if (mid_proj != nullptr) {
       if (mid_proj->target_list.empty()) {
         return;
       }
-      std::optional<Str> mapped_key;
-      std::optional<Str> mapped_agg;
+      std::vector<std::optional<Str>> mapped_keys(keys.size());
+      std::vector<std::optional<Str>> mapped_aggs(aggs.size());
+      StrSet used_dst;
       for (const NE& pt : mid_proj->target_list) {
         if (!IsCol(pt.expression)) {
           return;
@@ -1126,36 +1167,84 @@ void SelfJoinAggToWin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
         if (dst.empty()) {
           return;
         }
-        const bool is_gk =
-            (pc == gkc) ||
-            ((pc.schema.empty() || IdentifierEquals(pc.schema, agg_br)) &&
-             IdentifierEquals(pc.name, gkc.name));
-        const bool is_ag =
-            (pc.schema.empty() || IdentifierEquals(pc.schema, agg_br)) &&
-            IdentifierEquals(pc.name, out_name);
-        if (is_gk && !is_ag) {
-          if (mapped_key.has_value() && !IdentifierEquals(*mapped_key, dst)) {
-            return;
+        const bool schema_ok =
+            pc.schema.empty() || IdentifierEquals(pc.schema, agg_br);
+        int hit_k = -1;
+        for (size_t ki = 0; ki < keys.size(); ++ki) {
+          if (pc == keys[ki].gkc ||
+              (schema_ok && IdentifierEquals(pc.name, keys[ki].gkc.name))) {
+            if (hit_k != -1) {
+              return;
+            }
+            hit_k = static_cast<int>(ki);
           }
-          mapped_key = dst;
-        } else if (is_ag && !is_gk) {
-          if (mapped_agg.has_value() && !IdentifierEquals(*mapped_agg, dst)) {
-            return;
+        }
+        int hit_a = -1;
+        for (size_t ai = 0; ai < aggs.size(); ++ai) {
+          if (schema_ok && IdentifierEquals(pc.name, aggs[ai].out_name)) {
+            if (hit_a != -1) {
+              return;
+            }
+            hit_a = static_cast<int>(ai);
           }
-          mapped_agg = dst;
+        }
+        if ((hit_k != -1) == (hit_a != -1)) {
+          return;
+        }
+        if (hit_k != -1) {
+          auto& slot = mapped_keys[static_cast<size_t>(hit_k)];
+          if (slot.has_value()) {
+            if (!IdentifierEquals(*slot, dst)) {
+              return;
+            }
+          } else {
+            if (!used_dst.insert(AsciiToLower(dst)).second) {
+              return;
+            }
+            slot = dst;
+          }
         } else {
+          auto& slot = mapped_aggs[static_cast<size_t>(hit_a)];
+          if (slot.has_value()) {
+            if (!IdentifierEquals(*slot, dst)) {
+              return;
+            }
+          } else {
+            if (!used_dst.insert(AsciiToLower(dst)).second) {
+              return;
+            }
+            slot = dst;
+          }
+        }
+      }
+      if (rg::any_of(mapped_keys,
+                     [](const auto& s) { return !s.has_value(); }) ||
+          rg::any_of(mapped_aggs,
+                     [](const auto& s) { return !s.has_value(); })) {
+        return;
+      }
+      for (size_t ki = 0; ki < keys.size(); ++ki) {
+        keys[ki].join_key_name = std::move(*mapped_keys[ki]);
+      }
+      for (size_t ai = 0; ai < aggs.size(); ++ai) {
+        aggs[ai].join_agg_name = std::move(*mapped_aggs[ai]);
+      }
+    } else {
+      StrSet used_dst;
+      for (const KeyItem& ki : keys) {
+        if (!used_dst.insert(AsciiToLower(ki.join_key_name)).second) {
           return;
         }
       }
-      if (!mapped_key.has_value() || !mapped_agg.has_value() ||
-          IdentifierEquals(*mapped_key, *mapped_agg)) {
-        return;
+      for (const AggItem& ai : aggs) {
+        if (!used_dst.insert(AsciiToLower(ai.join_agg_name)).second) {
+          return;
+        }
       }
-      join_key_name = std::move(*mapped_key);
-      join_agg_name = std::move(*mapped_agg);
     }
-    const Str wcol = "$self_win_" + join_agg_name;
-    const Expr sk_exp = ColumnValueExp(sk);
+    for (AggItem& ai : aggs) {
+      ai.wcol = "$self_win_" + ai.join_agg_name;
+    }
     auto map_refs = [&](const Expr& e) {
       return TransformExpr(
           e,
@@ -1163,84 +1252,112 @@ void SelfJoinAggToWin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
             if (c.schema == sr) {
               return OptExpr(o);
             }
-            if ((c.schema.empty() || c.schema == join_br) &&
-                IdentifierEquals(c.name, join_agg_name)) {
-              return OptExpr(ColumnValueExp(Col("", wcol)));
+            if (c.schema.empty() || c.schema == join_br) {
+              for (const AggItem& ai : aggs) {
+                if (IdentifierEquals(c.name, ai.join_agg_name)) {
+                  return OptExpr(ColumnValueExp(Col("", ai.wcol)));
+                }
+              }
             }
-            if ((c.schema == join_br || (join_br == agg_br && c == gkc)) &&
-                IdentifierEquals(c.name, join_key_name)) {
-              return OptExpr(sk_exp);
+            for (const KeyItem& ki : keys) {
+              if ((c.schema == join_br || (join_br == agg_br && c == ki.gkc)) &&
+                  IdentifierEquals(c.name, ki.join_key_name)) {
+                return OptExpr(ColumnValueExp(ki.sk));
+              }
             }
             return std::nullopt;
           },
           true);
     };
-    bool found_eq = false;
-    std::vector<Expr> mconjs{
-        UnaryExpressionExp(sk_exp, UnaryOperation::kIsNotNull)};
-    auto is_kp = [&](const Col& s, const Col& bb) {
-      return s == sk && (bb.schema == join_br || bb.schema.empty()) &&
-             IdentifierEquals(bb.name, join_key_name);
+    std::vector<Expr> mconjs;
+    mconjs.reserve(keys.size() + outer_filters.size() + 4);
+    for (const KeyItem& ki : keys) {
+      mconjs.push_back(UnaryExpressionExp(ColumnValueExp(ki.sk),
+                                          UnaryOperation::kIsNotNull));
+    }
+    auto match_key_eq = [&](const Col& s, const Col& bb) -> bool {
+      for (KeyItem& ki : keys) {
+        if (s == ki.sk && (bb.schema == join_br || bb.schema.empty()) &&
+            IdentifierEquals(bb.name, ki.join_key_name)) {
+          ki.matched = true;
+          return true;
+        }
+      }
+      return false;
     };
     std::optional<Schema> win_sc;
     if (const auto sit = schemas.find(sr); sit != schemas.end()) {
-      const Column* src_col = nullptr;
-      if (IsCol(rebound)) {
-        const Col& cc = ColOf(rebound);
-        const int off = sit->second.Offset(Col("", cc.name));
-        if (off >= 0 && static_cast<size_t>(off) < sit->second.ColumnCount()) {
-          src_col = &sit->second.GetColumn(static_cast<size_t>(off));
+      std::vector<Column> agg_cols;
+      agg_cols.reserve(aggs.size());
+      bool all_aggs_typed = true;
+      for (const AggItem& ai : aggs) {
+        const Column* src_col = nullptr;
+        if (IsCol(ai.rebound)) {
+          const Col& cc = ColOf(ai.rebound);
+          const int off = sit->second.Offset(Col("", cc.name));
+          if (off >= 0 &&
+              static_cast<size_t>(off) < sit->second.ColumnCount()) {
+            src_col = &sit->second.GetColumn(static_cast<size_t>(off));
+          }
         }
-      }
-      std::optional<Column> agg_col;
-      switch (single->GetType()) {
-        case AT::kAvg:
-          if (src_col != nullptr) {
-            if (src_col->Type() == VT::kNumeric) {
-              agg_col.emplace(Col(join_br, join_agg_name), VT::kNumeric);
-            } else if (OneOf(src_col->Type(), VT::kInt64, VT::kDouble)) {
-              agg_col.emplace(Col(join_br, join_agg_name), VT::kDouble);
+        std::optional<Column> agg_col;
+        switch (ai.agg->GetType()) {
+          case AT::kAvg:
+            if (src_col != nullptr) {
+              if (src_col->Type() == VT::kNumeric) {
+                agg_col.emplace(Col(join_br, ai.join_agg_name), VT::kNumeric);
+              } else if (OneOf(src_col->Type(), VT::kInt64, VT::kDouble)) {
+                agg_col.emplace(Col(join_br, ai.join_agg_name), VT::kDouble);
+              }
             }
-          }
-          break;
-        case AT::kCount:
-          agg_col.emplace(Col(join_br, join_agg_name), VT::kInt64);
-          break;
-        case AT::kSum:
-          if (src_col != nullptr &&
-              OneOf(src_col->Type(), VT::kInt64, VT::kDouble, VT::kNumeric)) {
-            Column sc(Col(join_br, join_agg_name), src_col->Type());
-            if (src_col->IsUnsigned()) {
-              sc.SetUnsigned(true);
+            break;
+          case AT::kCount:
+            agg_col.emplace(Col(join_br, ai.join_agg_name), VT::kInt64);
+            break;
+          case AT::kSum:
+            if (src_col != nullptr &&
+                OneOf(src_col->Type(), VT::kInt64, VT::kDouble, VT::kNumeric)) {
+              Column sc(Col(join_br, ai.join_agg_name), src_col->Type());
+              if (src_col->IsUnsigned()) {
+                sc.SetUnsigned(true);
+              }
+              agg_col = std::move(sc);
             }
-            agg_col = std::move(sc);
-          }
+            break;
+          case AT::kMin:
+          case AT::kMax:
+            if (src_col != nullptr) {
+              agg_col = src_col->Projected(Col(join_br, ai.join_agg_name));
+            }
+            break;
+          default:
+            break;
+        }
+        if (!agg_col.has_value()) {
+          all_aggs_typed = false;
           break;
-        case AT::kMin:
-        case AT::kMax:
-          if (src_col != nullptr) {
-            agg_col = src_col->Projected(Col(join_br, join_agg_name));
-          }
-          break;
-        default:
-          break;
+        }
+        agg_cols.push_back(std::move(*agg_col));
       }
-      if (agg_col.has_value()) {
+      if (all_aggs_typed) {
         std::vector<Column> cols;
-        cols.reserve(sit->second.ColumnCount() + 2);
-        const Column* key_src_col = nullptr;
+        cols.reserve(sit->second.ColumnCount() + keys.size() + agg_cols.size());
         for (size_t ci = 0; ci < sit->second.ColumnCount(); ++ci) {
           Column c = sit->second.GetColumn(ci);
-          if (IdentifierEquals(c.Name().name, sk.name)) {
-            key_src_col = &sit->second.GetColumn(ci);
-          }
           c.Name() = Col(sr, c.Name().name);
           cols.push_back(std::move(c));
         }
-        if (key_src_col != nullptr) {
-          cols.push_back(key_src_col->Projected(Col(join_br, join_key_name)));
+        for (const KeyItem& ki : keys) {
+          const int off = sit->second.Offset(Col("", ki.sk.name));
+          if (off >= 0 &&
+              static_cast<size_t>(off) < sit->second.ColumnCount()) {
+            cols.push_back(sit->second.GetColumn(static_cast<size_t>(off))
+                               .Projected(Col(join_br, ki.join_key_name)));
+          }
         }
-        cols.push_back(std::move(*agg_col));
+        for (Column& ac : agg_cols) {
+          cols.push_back(std::move(ac));
+        }
         win_sc.emplace("", std::move(cols));
       }
     }
@@ -1263,9 +1380,8 @@ void SelfJoinAggToWin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
           return false;
         }
         if (const auto eq = MatchColEq(c);
-            eq &&
-            (is_kp(eq->first, eq->second) || is_kp(eq->second, eq->first))) {
-          found_eq = true;
+            eq && (match_key_eq(eq->first, eq->second) ||
+                   match_key_eq(eq->second, eq->first))) {
           return true;
         }
         auto mc = map_refs(c);
@@ -1276,9 +1392,35 @@ void SelfJoinAggToWin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
         return true;
       });
     };
+    // Outer-table single-table residual filters are applied ABOVE the
+    // unfiltered window so the aggregate side's full-table partition semantics
+    // stay intact while outer rows are filtered identically.
+    const auto sit_outer = schemas.find(sr);
+    for (const Expr& of : outer_filters) {
+      for (const Expr& c : SplitConjuncts(of)) {
+        auto qual = TransformExpr(
+            c,
+            [&](const Expr& o, const Col& col) -> OptExpr {
+              if (col.schema == sr) {
+                return OptExpr(o);
+              }
+              if (col.schema.empty() && sit_outer != schemas.end() &&
+                  sit_outer->second.Offset(Col("", col.name)) >= 0) {
+                return OptExpr(ColumnValueExp(Col(sr, col.name)));
+              }
+              return std::nullopt;
+            },
+            true);
+        if (!qual || !*qual || !pred_safe(*qual)) {
+          return;
+        }
+        mconjs.push_back(std::move(*qual));
+      }
+    }
     TVec mproj;
     if ((HasPred(join) && !add_pred(*join.predicate)) ||
-        (sel_pred && *sel_pred && !add_pred(*sel_pred)) || !found_eq ||
+        (sel_pred && *sel_pred && !add_pred(*sel_pred)) ||
+        !rg::all_of(keys, &KeyItem::matched) ||
         !rg::all_of(expr.target_list, [&](const NE& pt) {
           auto mp = map_refs(pt.expression);
           if (!mp) {
@@ -1289,21 +1431,31 @@ void SelfJoinAggToWin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
         })) {
       return;
     }
-    Expr wcall =
-        WindowFunctionCallExp(Str(fn_name), {std::move(rebound)}, {sk_exp}, {});
+    std::vector<Expr> part_exprs;
+    part_exprs.reserve(keys.size());
+    for (const KeyItem& ki : keys) {
+      part_exprs.push_back(ColumnValueExp(ki.sk));
+    }
     const StrVec out_rels = m.Get(g).relations;
     const GId wbase =
         b.Derive(out_rels,
                  "self_join_win_base:" + std::to_string(sr.size()) + ":" + sr +
                      ":" + GroupIdsTag({sid, aid}) + sh,
                  {.operation = Op::kScan, .table = sh}, {sid, aid}, true);
-    const Str wtag = "self_join_win:" + GroupIdsTag({wbase}) + wcol + "=" +
-                     wcall->ToString();
+    TVec wtargets;
+    wtargets.reserve(aggs.size());
+    Str wtag = "self_join_win:" + GroupIdsTag({wbase});
+    for (AggItem& ai : aggs) {
+      Expr wcall = WindowFunctionCallExp(
+          Str(ai.fn_name), {std::move(ai.rebound)}, part_exprs, {});
+      wtag += ai.wcol + "=" + wcall->ToString() + ";";
+      wtargets.emplace_back(ai.wcol, std::move(wcall));
+    }
     const GId wg = b.Derive(out_rels, wtag,
                             {.operation = Op::kWindow,
                              .children = {wbase},
-                             .target_list = {NE(wcol, std::move(wcall))},
-                             .partition_by = {sk_exp}},
+                             .target_list = std::move(wtargets),
+                             .partition_by = std::move(part_exprs)},
                             {wbase}, true);
     const GId nsel = b.DeriveSel(out_rels, "self_join_win_sel:", wg,
                                  Canon(mconjs), {wg, wbase}, true);
@@ -1315,17 +1467,46 @@ void SelfJoinAggToWin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
     }
     for (int side : {0, 1}) {
       const GId sid = join.children[side], aid = join.children[1 - side];
-      if (!PlainSingle(m, sid) || !PlainSingle(m, aid)) {
+      const Group& sgrp = m.Get(sid);
+      if (sgrp.relations.size() != 1 || sgrp.sample_barrier ||
+          sgrp.tag.starts_with("self_join_win_") ||
+          sgrp.tag.starts_with("mv_") || !PlainSingle(m, aid)) {
         continue;
       }
-      const Str sr = m.Get(sid).relations[0];
+      const Str sr = sgrp.relations[0];
       const Str join_br = m.Get(aid).relations[0];
       const auto si = schemas.find(sr);
-      if (si == schemas.end() || si->second.Name().empty() ||
-          !scans_shared(sid, Str(si->second.Name()))) {
+      if (si == schemas.end() || si->second.Name().empty()) {
         continue;
       }
       const Str sh(si->second.Name());
+      std::vector<std::vector<Expr>> outer_filter_sets;
+      if (scans_shared(sid, sh)) {
+        std::vector<Expr> fs;
+        if (sgrp.filter) {
+          fs.push_back(sgrp.filter);
+        }
+        outer_filter_sets.push_back(std::move(fs));
+      } else {
+        ForEachOp<true>(m, sid, Op::kSelection, 1, [&](const LE& osel) {
+          const GId og = osel.children[0];
+          if (og != sid && m.Get(og).relations == sgrp.relations &&
+              !m.Get(og).sample_barrier && scans_shared(og, sh)) {
+            std::vector<Expr> fs;
+            if (sgrp.filter) {
+              fs.push_back(sgrp.filter);
+            }
+            fs.push_back(*osel.predicate);
+            if (m.Get(og).filter) {
+              fs.push_back(m.Get(og).filter);
+            }
+            outer_filter_sets.push_back(std::move(fs));
+          }
+        });
+      }
+      if (outer_filter_sets.empty()) {
+        continue;
+      }
       auto dispatch_agg_group = [&](GId agg_gid, const LE* mid_proj) {
         if (!PlainSingle(m, agg_gid)) {
           return;
@@ -1339,8 +1520,10 @@ void SelfJoinAggToWin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
           return;
         }
         ForEachOp(m, agg_gid, Op::kAggregation, 1, [&](const LE& agg) {
-          try_agg(sel_pred, join, sid, aid, sr, join_br, agg_br, sh, agg,
-                  mid_proj);
+          for (const auto& ofs : outer_filter_sets) {
+            try_agg(sel_pred, join, sid, aid, sr, join_br, agg_br, sh, agg,
+                    mid_proj, ofs);
+          }
         });
       };
       auto dispatch_after_cte = [&](GId sub_gid) {
@@ -1629,14 +1812,17 @@ bool DistinctFoldSafeColumn(const Memo& m, const Col& c) {
 
 // eager_distinct_agg_below_join: an aggregation whose every aggregate is
 // multiplicity-insensitive (COUNT / SUM / AVG (DISTINCT), MIN, MAX, ...) over
-// an inner-join tree only observes the SET of joined value combinations, so a
-// single-relation leaf may be replaced by DISTINCT over the columns the joins
-// on its path and the aggregation read from it (Yan-Larson eager distinct;
-// the shape of COUNT(DISTINCT x) over a fact-dimension join). Exact for 3VL:
-// DISTINCT keeps one representative per NULL-equal row, every predicate and
-// aggregate argument sees the same value combinations, so the set of
-// evaluated values (and any error) is unchanged; DOUBLE / non-binary columns
-// stay out (see DistinctFoldSafeColumn).
+// an inner-join tree or LEFT OUTER JOIN only observes the SET of joined value
+// combinations, so a single-relation leaf may be replaced by DISTINCT over the
+// columns the joins on its path and the aggregation read from it (Yan-Larson
+// eager distinct; the shape of COUNT(DISTINCT x) over a fact-dimension join).
+// Exact for 3VL and LEFT OUTER JOIN: deduplicating either side on its join +
+// aggregate columns removes only duplicate (l, r) or (l, NULL) pairs without
+// flipping any matched left row to unmatched; DOUBLE / non-binary columns stay
+// out (see DistinctFoldSafeColumn). Mixed multiplicity-sensitive aggregates
+// (e.g. COUNT(*) or SUM(b) alongside COUNT(DISTINCT a)) remain excluded because
+// collapsing duplicates on any non-unique leaf alters their result (and on an
+// already-unique leaf DISTINCT is a no-op).
 void EagerDistinctAggBelowJoin(const Bindings& bd, Memo& m, GId g,
                                const LE& expr) {
   const GId in_id = bd.at("input");
@@ -1646,25 +1832,25 @@ void EagerDistinctAggBelowJoin(const Bindings& bd, Memo& m, GId g,
       rg::any_of(expr.target_list, [](const NE& t) { return !t.expression; })) {
     return;
   }
-  // Zero-alloc pre-checks: require an inner join below `in_id` (direct or
-  // through a single-hop projection) and fail fast on any top-level
+  // Zero-alloc pre-checks: require an inner or LEFT OUTER join below `in_id`
+  // (direct or through a single-hop projection) and fail fast on any top-level
   // multiplicity-sensitive aggregate before collecting touched columns.
   {
-    const auto has_inner_join = [&](GId gid) noexcept {
+    const auto has_eligible_join = [&](GId gid) noexcept {
       const auto& grp = m.Get(gid);
       if (grp.relations.size() < 2) {
         return false;
       }
       return rg::any_of(grp.expressions, [](const LE& e) {
-        return e.operation == Op::kJoin && e.join_type == 0 &&
-               e.children.size() == 2;
+        return (e.operation == Op::kJoin || e.operation == Op::kOuterJoin) &&
+               e.join_type == 0 && e.children.size() == 2;
       });
     };
-    bool join_below = has_inner_join(in_id);
+    bool join_below = has_eligible_join(in_id);
     if (!join_below) {
       for (const LE& e : m.Get(in_id).expressions) {
         if (e.operation == Op::kProjection && e.children.size() == 1 &&
-            has_inner_join(e.children[0])) {
+            has_eligible_join(e.children[0])) {
           join_below = true;
           break;
         }
@@ -1752,6 +1938,87 @@ void EagerDistinctAggBelowJoin(const Bindings& bd, Memo& m, GId g,
             ++emitted;
           }
         });
+    if (!Tagged(m, jroot, "eager_distinct_agg_post_j:")) {
+      ForEachOp<true>(m, jroot, Op::kOuterJoin, 2, [&](const LE& j) {
+        if (j.join_type != 0 || !SafeScalar(m, *j.predicate)) {
+          return;
+        }
+        for (int s : {0, 1}) {
+          const GId fid = j.children[static_cast<size_t>(s)];
+          const GId sib = j.children[static_cast<size_t>(1 - s)];
+          if (m.Get(fid).relations.size() != 1 ||
+              Tagged(m, fid, "eager_distinct_fact:") ||
+              HasOp(m, fid, Op::kDistinct)) {
+            continue;
+          }
+          const Str frel = m.Get(fid).relations[0];
+          if (Has(m.Get(sib).relations, frel)) {
+            continue;
+          }
+          std::vector<Col> fkeys;
+          bool pred_ok = true;
+          for (const Col& c : (*j.predicate)->TouchedColumns()) {
+            if (c.schema.empty() || c.name == "*") {
+              pred_ok = false;
+              break;
+            }
+            if (c.schema == frel && !Has(fkeys, c)) {
+              fkeys.push_back(c);
+            }
+          }
+          if (!pred_ok) {
+            continue;
+          }
+          for (const Col& c : agg_cols) {
+            if (c.schema == frel && !Has(fkeys, c)) {
+              fkeys.push_back(c);
+            }
+          }
+          if (fkeys.empty() || !rg::all_of(fkeys, [&](const Col& c) {
+                return DistinctFoldSafeColumn(m, c);
+              })) {
+            continue;
+          }
+          m.EnsureLogicalProperties(fid);
+          StrSet key_names;
+          for (const Col& k : fkeys) {
+            InsertColumnMatcherNames(key_names, k);
+          }
+          if (m.Get(fid).logical_properties.IsUniqueOn(key_names)) {
+            continue;
+          }
+          rg::sort(fkeys, {}, &Col::name);
+          TVec tgts;
+          tgts.reserve(fkeys.size());
+          Str ktag;
+          for (const Col& k : fkeys) {
+            tgts.emplace_back(k);
+            ktag += k.name + ",";
+          }
+          const GId fp = b.Derive(
+              {frel}, "eager_distinct_fact_proj:" + GroupIdsTag({fid}) + ktag,
+              MakeLE(Op::kProjection, {fid}, {}, std::move(tgts)), {fid}, true);
+          const GId fd = b.Derive(
+              {frel}, "eager_distinct_fact:" + GroupIdsTag({fp}) + ktag,
+              MakeLE(Op::kDistinct, {fp}), {fp}, true);
+          GId cur = b.DeriveBin(m.Get(jroot).relations,
+                                "eager_distinct_agg_post_j:", Op::kOuterJoin,
+                                s == 0 ? fd : sib, s == 0 ? sib : fd,
+                                j.predicate, {jroot});
+          if (cur != kInvalidGroup && pass_proj != nullptr) {
+            cur =
+                b.Derive(m.Get(in_id).relations,
+                         "eager_distinct_agg_post_proj:" + GroupIdsTag({cur}) +
+                             TargetListFingerprint(pass_proj->target_list),
+                         WithChild(*pass_proj, cur), {in_id}, true);
+          }
+          if (cur != kInvalidGroup) {
+            b.Emit(WithChild(expr, cur));
+            ++emitted;
+          }
+        }
+      });
+    }
   };
   walk_from(in_id, nullptr);
   ForEachOp(m, in_id, Op::kProjection, 1, [&](const LE& proj) {
@@ -1780,10 +2047,11 @@ std::optional<std::vector<Col>> RematchableGroupKeys(const Memo& m,
   return keys;
 }
 
-// An aggregate whose result survives a UNION ALL and a MAX re-aggregation
-// unchanged: COUNT (INT64) or SUM / AVG / MIN / MAX over a plain INT64 /
-// DOUBLE column (SetOperationPlan keeps only name / type / signedness /
-// collation per column, see UnionLosslessColumn).
+// An aggregate whose result survives a UNION ALL and an outer MAX
+// re-aggregation unchanged. SetOperationPlan preserves declared column
+// metadata, while AggregationPlan::GenerateSchema emits plain `ValueType` for
+// the outer MAX (dropping IsBool / IsUnsigned / Collation), so MIN/MAX stay
+// restricted to plain signed/binary columns and SUM stays signed/numeric/float.
 bool UnionMaxLosslessAggregate(const Memo& m, const AggregateExpression& a) {
   if (a.GetType() == AT::kCount) {
     return true;
@@ -1793,8 +2061,19 @@ bool UnionMaxLosslessAggregate(const Memo& m, const AggregateExpression& a) {
     return false;
   }
   const Column* c = LookupMemoCol(m, ColOf(a.Child()));
-  return c != nullptr && OneOf(c->Type(), VT::kInt64, VT::kDouble) &&
-         UnionLosslessColumn(*c);
+  if (c == nullptr || !UnionLosslessColumn(*c)) {
+    return false;
+  }
+  if (OneOf(a.GetType(), AT::kSum, AT::kAvg)) {
+    return !c->IsBool() &&
+           OneOf(c->Type(), VT::kInt64, VT::kDouble, VT::kNumeric) &&
+           !(a.GetType() == AT::kSum && c->IsUnsigned());
+  }
+  return !c->IsBool() && !c->IsUnsigned() && !c->IsVector() &&
+         c->GetCollation() == static_cast<uint8_t>(Collation::kNone) &&
+         OneOf(c->Type(), VT::kInt64, VT::kDouble, VT::kNumeric, VT::kVarChar,
+               VT::kBytes, VT::kDate, VT::kTimestamp, VT::kDatetime, VT::kTime,
+               VT::kInterval);
 }
 
 // split_multi_distinct_aggregate: Agg(keys; f_1(DISTINCT x_1), ...,
@@ -1813,7 +2092,8 @@ bool UnionMaxLosslessAggregate(const Memo& m, const AggregateExpression& a) {
 void SplitMultiDistinctAgg(const Bindings& bd, Memo& m, GId g, const LE& expr) {
   const GId in_id = bd.at("input");
   if (in_id == g || HasPred(expr) || !expr.partition_by.empty() ||
-      expr.target_list.size() < 2 || Tagged(m, g, "split_distinct_part:")) {
+      expr.target_list.size() < 2 || Tagged(m, g, "split_distinct_part:") ||
+      Tagged(m, g, "split_d_body:") || Tagged(m, in_id, "split_d_")) {
     return;
   }
   // Zero-alloc pre-check: require at least 2 top-level DISTINCT COUNT/SUM/AVG
@@ -1925,6 +2205,208 @@ void SplitMultiDistinctAgg(const Bindings& bd, Memo& m, GId g, const LE& expr) {
                                  AT::kMax, ColumnValueExp(Col("", t.name))));
   }
   b.Emit(WithChild(expr, ug, std::move(fin)));
+
+  // Also offer a costed shared-CTE alternative `CteAnchor(CteProducer(in_id),
+  // split_union_over_consumer)` when `in_id` is non-trivial so Cascades can
+  // materialize `in_id` once instead of scanning it `parts.size()` times.
+  const bool trivial_input =
+      rg::any_of(m.Get(in_id).expressions, [](const LE& e) {
+        return (e.operation == Op::kCteConsumer && e.children.empty()) ||
+               OneOf(e.operation, Op::kValues, Op::kDummyScan, Op::kEmpty);
+      });
+  const StrVec in_rels = m.Get(in_id).relations;
+  const Str cte_name = "$split_d_" + IntegerToString(in_id) + "_" +
+                       TargetListFingerprint(expr.target_list);
+  const bool already_anchored =
+      rg::any_of(m.Get(g).expressions, [&](const LE& e) {
+        return e.operation == Op::kCteAnchor && e.cte_name == cte_name;
+      });
+  if (trivial_input || in_rels.empty() || already_anchored) {
+    return;
+  }
+  std::vector<Col> multi_cols;
+  bool multi_ok = true;
+  if (in_rels.size() >= 2) {
+    auto collect = [&](const Expr& e) {
+      if (!e || !multi_ok) {
+        return;
+      }
+      for (const Col& c : e->TouchedColumns()) {
+        if (c.name == "*") {
+          continue;
+        }
+        if (c.schema.empty() || !Has(in_rels, c.schema)) {
+          multi_ok = false;
+          return;
+        }
+        if (!Has(multi_cols, c)) {
+          multi_cols.push_back(c);
+        }
+      }
+    };
+    rg::for_each(expr.grouping_sets, collect);
+    rg::for_each(expr.target_list, collect, &NE::expression);
+  }
+  if (!multi_ok || (in_rels.size() >= 2 && multi_cols.empty())) {
+    return;
+  }
+  auto derive_local = [&](const StrVec& grels, const Str& tag, LE le) -> GId {
+    const GId id = m.EnsureDerivedGroup(grels, tag);
+    if (id == kInvalidGroup || id == m.FindGroup(g) ||
+        id == m.FindGroup(in_id)) {
+      return kInvalidGroup;
+    }
+    m.Get(id).branch_local = true;
+    m.AddExpression(id, std::move(le));
+    return m.FindGroup(id);
+  };
+  GId prod_in = in_id;
+  if (in_rels.size() >= 2) {
+    TVec pre;
+    pre.reserve(multi_cols.size());
+    for (size_t ci = 0; ci < multi_cols.size(); ++ci) {
+      pre.emplace_back("$sd_c" + IntegerToString(ci),
+                       ColumnValueExp(multi_cols[ci]));
+    }
+    prod_in =
+        derive_local(in_rels, "split_d_pre:" + cte_name,
+                     MakeLE(Op::kProjection, {in_id}, {}, std::move(pre)));
+    if (prod_in == kInvalidGroup) {
+      return;
+    }
+  }
+  const plan_ir::CteId cid =
+      m.MutableCtes().Register(plan_ir::CteMeta{.name = cte_name});
+  const GId prod_g = derive_local(in_rels, "split_d_prod:" + cte_name,
+                                  LE{.operation = Op::kCteProducer,
+                                     .children = {prod_in},
+                                     .cte_id = cid,
+                                     .cte_name = cte_name});
+  const Str cons_alias =
+      in_rels.size() == 1 ? in_rels[0] : ("$sd_rel_" + IntegerToString(cid));
+  const GId cons_g = derive_local(rels, "split_d_cons:" + cte_name,
+                                  LE{.operation = Op::kCteConsumer,
+                                     .table = cons_alias,
+                                     .cte_id = cid,
+                                     .cte_name = cte_name});
+  if (prod_g == kInvalidGroup || cons_g == kInvalidGroup) {
+    return;
+  }
+  auto remap_col = [&](const Col& c) -> std::optional<Col> {
+    if (in_rels.size() == 1) {
+      return c;
+    }
+    for (size_t ci = 0; ci < multi_cols.size(); ++ci) {
+      if (multi_cols[ci] == c) {
+        return Col(cons_alias, "$sd_c" + IntegerToString(ci));
+      }
+    }
+    return std::nullopt;
+  };
+  auto remap_expr = [&](const Expr& e) -> OptExpr {
+    if (in_rels.size() == 1) {
+      return e;
+    }
+    return TransformExpr(e, [&](const Expr& o, const Col& c) -> OptExpr {
+      if (c.name == "*") {
+        return o;
+      }
+      auto rc = remap_col(c);
+      return rc ? OptExpr(ColumnValueExp(*rc)) : std::nullopt;
+    });
+  };
+  std::vector<Col> rkeys;
+  rkeys.reserve(keys->size());
+  std::vector<Expr> rgsets;
+  rgsets.reserve(keys->size());
+  for (const Col& k : *keys) {
+    auto rk = remap_col(k);
+    if (!rk) {
+      return;
+    }
+    rgsets.push_back(ColumnValueExp(*rk));
+    rkeys.push_back(std::move(*rk));
+  }
+  const Str sbase = "split_distinct_part:cte:" + cte_name + "|";
+  std::vector<GId> spadded;
+  spadded.reserve(parts.size());
+  for (size_t pi = 0; pi < parts.size(); ++pi) {
+    TVec rtgts;
+    rtgts.reserve(parts[pi].targets.size());
+    for (const NE& t : parts[pi].targets) {
+      auto re = remap_expr(t.expression);
+      if (!re) {
+        return;
+      }
+      rtgts.emplace_back(t.name, std::move(*re));
+    }
+    LE part = LE{.operation = Op::kAggregation,
+                 .children = {cons_g},
+                 .target_list = std::move(rtgts),
+                 .grouping_sets = rgsets};
+    const GId pg =
+        derive_local(rels, sbase + IntegerToString(pi), std::move(part));
+    if (pg == kInvalidGroup) {
+      return;
+    }
+    TVec pad;
+    pad.reserve(rkeys.size() + expr.target_list.size());
+    for (const Col& rk : rkeys) {
+      pad.emplace_back("", ColumnValueExp(rk));
+    }
+    for (const NE& t : expr.target_list) {
+      const bool own = rg::any_of(
+          parts[pi].targets, [&](const NE& pt) { return pt.name == t.name; });
+      pad.emplace_back(t.name, own ? ColumnValueExp(Col("", t.name))
+                                   : ConstantValueExp(Value()));
+    }
+    const GId padg =
+        derive_local(rels, sbase + IntegerToString(pi) + ":pad",
+                     MakeLE(Op::kProjection, {pg}, {}, std::move(pad)));
+    if (padg == kInvalidGroup) {
+      return;
+    }
+    spadded.push_back(padg);
+  }
+  const GId sug = derive_local(rels, sbase + "union",
+                               MakeLE(Op::kUnionAll, std::move(spadded)));
+  if (sug == kInvalidGroup) {
+    return;
+  }
+  TVec sfin;
+  sfin.reserve(expr.target_list.size());
+  for (const NE& t : expr.target_list) {
+    sfin.emplace_back(t.name, AggregateExpressionExp(
+                                  AT::kMax, ColumnValueExp(Col("", t.name))));
+  }
+  GId body_g = derive_local(rels, "split_d_body:" + cte_name,
+                            LE{.operation = Op::kAggregation,
+                               .children = {sug},
+                               .target_list = std::move(sfin),
+                               .grouping_sets = rgsets});
+  if (body_g == kInvalidGroup) {
+    return;
+  }
+  if (in_rels.size() >= 2) {
+    TVec bproj;
+    bproj.reserve(keys->size() + expr.target_list.size());
+    for (size_t ki = 0; ki < keys->size(); ++ki) {
+      bproj.emplace_back((*keys)[ki].ToString(), ColumnValueExp(rkeys[ki]));
+    }
+    for (const NE& t : expr.target_list) {
+      bproj.emplace_back(t.name, ColumnValueExp(Col("", t.name)));
+    }
+    body_g =
+        derive_local(rels, "split_d_body_proj:" + cte_name,
+                     MakeLE(Op::kProjection, {body_g}, {}, std::move(bproj)));
+    if (body_g == kInvalidGroup) {
+      return;
+    }
+  }
+  b.Emit(LE{.operation = Op::kCteAnchor,
+            .children = {prod_g, body_g},
+            .cte_id = cid,
+            .cte_name = cte_name});
 }
 
 // The aggregation below one side of a join, seen through an optional
@@ -2001,7 +2483,7 @@ std::optional<AggSide> ResolveAggSide(const Memo& m, GId side) {
     });
     return found;
   };
-  if (m.Get(side).relations.size() != 1 || m.Get(side).filter ||
+  if (m.Get(side).relations.empty() || m.Get(side).filter ||
       Tagged(m, side, "eager_pre_agg:")) {
     return std::nullopt;
   }
@@ -2042,7 +2524,7 @@ void LazyAggOverUniqueJoin(const Bindings& /*bd*/, Memo& m, GId g,
   // kAggregation, and every conjunct must be a qualified column equality.
   const auto has_agg_candidate = [&](GId side) noexcept -> bool {
     const auto& sg = m.Get(side);
-    if (sg.relations.size() != 1 || sg.filter != nullptr ||
+    if (sg.relations.empty() || sg.filter != nullptr ||
         Tagged(m, side, "eager_pre_agg:")) {
       return false;
     }
@@ -2141,23 +2623,83 @@ void LazyAggOverUniqueJoin(const Bindings& /*bd*/, Memo& m, GId g,
       continue;
     }
     // Behind a relation rename (x = derived table / inlined CTE) the group
-    // speaks for relation `x`: rename the aggregate's single-relation input
-    // to `x` as well, so the pulled-up join partitions this group's
-    // relation set exactly and every column keeps one owner.
+    // speaks for relation `x`. For a single-relation input, rename directly to
+    // `x`; for a multi-table derived subtree, first project its referenced
+    // columns to collision-free names before renaming to `x` so every column
+    // keeps one unambiguous owner.
     const Str& alias = side->alias;
-    if (!alias.empty() &&
-        (irels.size() != 1 || m.Get(xid).relations != StrVec{alias})) {
+    const bool multi_rename = !alias.empty() && irels.size() >= 2;
+    if (!alias.empty() && m.Get(xid).relations != StrVec{alias}) {
       continue;
     }
+    std::vector<Col> multi_cols;
+    bool multi_ok = true;
+    if (multi_rename) {
+      auto collect = [&](const Expr& e) {
+        if (!e || !multi_ok) {
+          return;
+        }
+        for (const Col& c : e->TouchedColumns()) {
+          if (c.name == "*") {
+            continue;
+          }
+          if (c.schema.empty() || !Has(irels, c.schema)) {
+            multi_ok = false;
+            return;
+          }
+          if (!Has(multi_cols, c)) {
+            multi_cols.push_back(c);
+          }
+        }
+      };
+      rg::for_each(side->agg.grouping_sets, collect);
+      rg::for_each(side->agg.target_list, collect, &NE::expression);
+      for (const Expr& oe : side->exprs) {
+        if (!oe || !multi_ok) {
+          continue;
+        }
+        for (const Col& c : oe->TouchedColumns()) {
+          if (c.name == "*" || c.schema.empty()) {
+            continue;
+          }
+          if (Has(irels, c.schema) && !Has(multi_cols, c)) {
+            multi_cols.push_back(c);
+          }
+        }
+      }
+      if (!multi_ok || multi_cols.empty()) {
+        continue;
+      }
+    }
+    auto remap_col = [&](const Col& c) -> std::optional<Col> {
+      if (alias.empty()) {
+        return c;
+      }
+      if (!multi_rename) {
+        return c.schema == irels[0] ? std::optional<Col>(Col(alias, c.name))
+                                    : std::optional<Col>(c);
+      }
+      if (c.schema.empty() || c.name == "*") {
+        return c;
+      }
+      for (size_t ci = 0; ci < multi_cols.size(); ++ci) {
+        if (multi_cols[ci] == c) {
+          return Col(alias, "$lz_c" + IntegerToString(ci));
+        }
+      }
+      return std::nullopt;
+    };
     const auto remap = [&](const Expr& e) -> OptExpr {
       if (alias.empty()) {
         return e;
       }
       // Unqualified names are the aggregate's own outputs; keep them.
       return TransformExpr(e, [&](const Expr& o, const Col& c) -> OptExpr {
-        return c.schema == irels[0]
-                   ? OptExpr(ColumnValueExp(Col(alias, c.name)))
-                   : OptExpr(o);
+        if (c.schema.empty() || c.name == "*") {
+          return OptExpr(o);
+        }
+        auto rc = remap_col(c);
+        return rc ? OptExpr(ColumnValueExp(*rc)) : std::nullopt;
       });
     };
     LE agg = side->agg;
@@ -2174,8 +2716,14 @@ void LazyAggOverUniqueJoin(const Bindings& /*bd*/, Memo& m, GId g,
     std::vector<Expr> out_exprs = side->exprs;
     rg::for_each(out_exprs, remap_in_place);
     std::vector<Col> rkeys;
+    rkeys.reserve(keys->size());
     for (const Col& k : *keys) {
-      rkeys.push_back(alias.empty() ? k : Col(alias, k.name));
+      auto rk = remap_col(k);
+      if (!rk) {
+        ok = false;
+        break;
+      }
+      rkeys.push_back(std::move(*rk));
     }
     if (!ok) {
       continue;
@@ -2189,25 +2737,38 @@ void LazyAggOverUniqueJoin(const Bindings& /*bd*/, Memo& m, GId g,
         ok = false;
         break;
       }
-      const auto key_of = [&](const Col& out) -> std::optional<Col> {
+      const auto key_idx_of = [&](const Col& out) -> std::optional<size_t> {
         for (size_t i = 0; i < side->outputs.size(); ++i) {
-          if (side->outputs[i] == out && IsCol(out_exprs[i]) &&
-              Has(rkeys, ColOf(out_exprs[i]))) {
-            return ColOf(out_exprs[i]);
+          if (side->outputs[i] == out && IsCol(out_exprs[i])) {
+            for (size_t ki = 0; ki < rkeys.size(); ++ki) {
+              if (rkeys[ki] == ColOf(out_exprs[i])) {
+                return ki;
+              }
+            }
           }
         }
         return std::nullopt;
       };
       const bool l_is_d = Has(drels, eq->first.schema);
       const Col& dcol = l_is_d ? eq->first : eq->second;
-      const auto key = key_of(l_is_d ? eq->second : eq->first);
-      if (!key || !Has(drels, dcol.schema)) {
+      const auto kidx = key_idx_of(l_is_d ? eq->second : eq->first);
+      if (!kidx || !Has(drels, dcol.schema)) {
+        ok = false;
+        break;
+      }
+      // Join key columns on D must still be exact binary non-DOUBLE keys so
+      // group-key equality matches join equality verbatim (non-key columns on
+      // D may be DOUBLE / und:ci and are carried via ANY_VALUE below).
+      const Column* dmeta = LookupMemoCol(m, dcol);
+      if (dmeta == nullptr || !DistinctFoldSafeColumn(m, dcol) ||
+          dmeta->GetCollation() != static_cast<uint8_t>(Collation::kNone) ||
+          ColumnsProvenDifferentType(m, (*keys)[*kidx], dcol)) {
         ok = false;
         break;
       }
       InsertColumnMatcherNames(dkey_names, dcol);
-      on.push_back(BinaryExpressionExp(ColumnValueExp(*key), BO::kEquals,
-                                       ColumnValueExp(dcol)));
+      on.push_back(BinaryExpressionExp(ColumnValueExp(rkeys[*kidx]),
+                                       BO::kEquals, ColumnValueExp(dcol)));
     }
     if (!ok || on.empty()) {
       continue;
@@ -2215,21 +2776,35 @@ void LazyAggOverUniqueJoin(const Bindings& /*bd*/, Memo& m, GId g,
     m.EnsureLogicalProperties(did);
     const auto dcols = ResolvePinnedOutputColumns(m, did);
     if (!m.Get(did).logical_properties.IsUniqueOn(dkey_names) || !dcols ||
-        rg::any_of(*dcols, [&](const Column& c) {
-          return c.Name().schema.empty() ||
-                 c.GetCollation() != static_cast<uint8_t>(Collation::kNone) ||
-                 !DistinctFoldSafeColumn(m, c.Name());
-        })) {
+        rg::any_of(*dcols,
+                   [&](const Column& c) { return c.Name().schema.empty(); })) {
       continue;
     }
     const Bld b{m, g};
     GId xin = in_id;
     if (!alias.empty()) {
-      xin = b.Derive(
-          m.Get(xid).relations,
-          "lazy_agg_rename:" + GroupIdsTag({in_id}) + alias,
-          {.operation = Op::kCteConsumer, .children = {in_id}, .table = alias},
-          {g, xid}, true);
+      GId rename_src = in_id;
+      if (multi_rename) {
+        TVec pre;
+        pre.reserve(multi_cols.size());
+        for (size_t ci = 0; ci < multi_cols.size(); ++ci) {
+          pre.emplace_back("$lz_c" + IntegerToString(ci),
+                           ColumnValueExp(multi_cols[ci]));
+        }
+        rename_src =
+            b.Derive(irels, "lazy_agg_pre:" + GroupIdsTag({in_id}) + alias,
+                     MakeLE(Op::kProjection, {in_id}, {}, std::move(pre)),
+                     {g, xid}, true);
+        if (rename_src == kInvalidGroup) {
+          continue;
+        }
+      }
+      xin = b.Derive(m.Get(xid).relations,
+                     "lazy_agg_rename:" + GroupIdsTag({rename_src}) + alias,
+                     {.operation = Op::kCteConsumer,
+                      .children = {rename_src},
+                      .table = alias},
+                     {g, xid}, true);
     }
     if (xin == kInvalidGroup || !RelsDisjoint(m.Get(xin).relations, drels) ||
         UnionRels(NormalizeRels(m.Get(xin).relations), NormalizeRels(drels)) !=
@@ -2248,9 +2823,34 @@ void LazyAggOverUniqueJoin(const Bindings& /*bd*/, Memo& m, GId g,
     for (size_t i = 0; i < side->outputs.size(); ++i) {
       out.emplace_back(side->outputs[i].ToString(), out_exprs[i]);
     }
+    StrSet used_agg_names;
+    for (const Col& rk : rkeys) {
+      used_agg_names.insert(AsciiToLower(rk.name));
+    }
+    for (const NE& t : agg.target_list) {
+      used_agg_names.insert(AsciiToLower(t.name));
+    }
+    size_t any_idx = 0;
     for (const Column& c : *dcols) {
-      agg.grouping_sets.push_back(ColumnValueExp(c.Name()));
-      out.emplace_back("", ColumnValueExp(c.Name()));
+      const bool safe_key =
+          c.GetCollation() == static_cast<uint8_t>(Collation::kNone) &&
+          DistinctFoldSafeColumn(m, c.Name());
+      if (safe_key) {
+        agg.grouping_sets.push_back(ColumnValueExp(c.Name()));
+        out.emplace_back("", ColumnValueExp(c.Name()));
+      } else {
+        // Every row of a group joins with the exact same single row of D, so
+        // ANY_VALUE preserves DOUBLE -0.0 and non-binary collation spelling
+        // (e.g. 'Alice') without GROUP BY canonicalization.
+        Str aname;
+        do {
+          aname = "$lazy_any_" + IntegerToString(any_idx++);
+        } while (!used_agg_names.insert(aname).second);
+        agg.target_list.emplace_back(
+            aname,
+            AggregateExpressionExp(AT::kAnyValue, ColumnValueExp(c.Name())));
+        out.emplace_back(c.Name().ToString(), ColumnValueExp(Col("", aname)));
+      }
     }
     const Str atag = "lazy_agg:" + GroupIdsTag({jg}) +
                      TargetListFingerprint(agg.target_list) + "|" +

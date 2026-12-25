@@ -800,14 +800,16 @@ std::optional<std::vector<Column>> ResolvePinnedColumnsImpl(  // NOLINT
     switch (e.operation) {
       case Op::kScan: {
         if (grp.relations.size() != 1 || grp.sample_barrier ||
-            grp.tag.starts_with("self_join_win_base:")) {
+            grp.tag.starts_with("self_join_win_base:") ||
+            grp.tag.starts_with("mv_")) {
           break;
         }
         const Str& rel = grp.relations[0];
         const RuleContext* rc = m.ActiveRuleContext();
         const auto ts = m.GetTableSchemas().find(rel);
         if (ts == m.GetTableSchemas().end() ||
-            (!e.table.empty() && e.table != rel) ||
+            (!e.table.empty() && e.table != rel &&
+             ts->second.Name() != e.table) ||
             (rc != nullptr && !rc->tables.empty() &&
              !rc->tables.contains(rel))) {
           break;
@@ -831,11 +833,16 @@ std::optional<std::vector<Column>> ResolvePinnedColumnsImpl(  // NOLINT
           }
         }
         if (sp != nullptr) {
+          bool ok = true;
           for (const NE& ne : *sp) {
             if (!ne.name.empty() || !IsCol(ne.expression) ||
                 !add(ColOf(ne.expression).name)) {
-              return std::nullopt;
+              ok = false;
+              break;
             }
+          }
+          if (!ok) {
+            break;
           }
         } else {
           for (size_t i = 0; i < ts->second.ColumnCount(); ++i) {
@@ -846,14 +853,131 @@ std::optional<std::vector<Column>> ResolvePinnedColumnsImpl(  // NOLINT
         return out;
       }
       case Op::kSelection:
+      case Op::kDistinct:
       case Op::kSort:
       case Op::kLimit:
       case Op::kTopN:
         if (unary_child(e) && e.target_list.empty() &&
             e.output_schema.ColumnCount() == 0) {
-          return ResolvePinnedColumnsImpl(m, e.children[0], depth + 1);
+          if (auto ch = ResolvePinnedColumnsImpl(m, e.children[0], depth + 1)) {
+            return ch;
+          }
         }
         break;
+      case Op::kSemiJoin:
+      case Op::kAntiJoin:
+        if (e.children.size() == 2 && m.FindGroup(e.children[0]) != cg &&
+            e.target_list.empty() && e.output_schema.ColumnCount() == 0) {
+          if (auto l = ResolvePinnedColumnsImpl(m, e.children[0], depth + 1)) {
+            return l;
+          }
+        }
+        break;
+      case Op::kCteConsumer: {
+        const Str& rel =
+            !e.table.empty()
+                ? e.table
+                : (grp.relations.size() == 1 ? grp.relations[0] : e.cte_name);
+        if (rel.empty()) {
+          break;
+        }
+        if (unary_child(e)) {
+          if (auto ch = ResolvePinnedColumnsImpl(m, e.children[0], depth + 1)) {
+            StrSet seen;
+            bool unique = true;
+            for (Column& c : *ch) {
+              if (c.Name().name.empty() ||
+                  !seen.insert(AsciiToLower(c.Name().name)).second) {
+                unique = false;
+                break;
+              }
+              c.Name() = Col(rel, c.Name().name);
+            }
+            if (unique && !ch->empty()) {
+              return ch;
+            }
+          }
+        } else if (e.children.empty() && e.cte_id != plan_ir::kInvalidCteId) {
+          if (const auto* meta = m.Ctes().Find(e.cte_id);
+              meta != nullptr && meta->output_schema.ColumnCount() > 0) {
+            std::vector<Column> out;
+            out.reserve(meta->output_schema.ColumnCount());
+            StrSet seen;
+            bool unique = true;
+            for (size_t i = 0; i < meta->output_schema.ColumnCount(); ++i) {
+              Column c = meta->output_schema.GetColumn(i);
+              if (c.Name().name.empty() ||
+                  !seen.insert(AsciiToLower(c.Name().name)).second) {
+                unique = false;
+                break;
+              }
+              c.Name() = Col(rel, c.Name().name);
+              out.push_back(std::move(c));
+            }
+            if (unique && !out.empty()) {
+              return out;
+            }
+          }
+        }
+        break;
+      }
+      case Op::kProjection: {
+        if (!unary_child(e) || e.target_list.empty()) {
+          break;
+        }
+        if (auto ch = ResolvePinnedColumnsImpl(m, e.children[0], depth + 1)) {
+          std::vector<Column> out;
+          out.reserve(e.target_list.size());
+          bool ok = true;
+          for (const NE& ne : e.target_list) {
+            if (!IsCol(ne.expression)) {
+              ok = false;
+              break;
+            }
+            const Col& src = ColOf(ne.expression);
+            if (src.name.empty() || src.name == "*") {
+              ok = false;
+              break;
+            }
+            const Column* found = nullptr;
+            bool ambiguous = false;
+            for (const Column& cc : *ch) {
+              const bool schema_ok =
+                  src.schema.empty() ||
+                  IdentifierEquals(cc.Name().schema, src.schema);
+              if (schema_ok && IdentifierEquals(cc.Name().name, src.name)) {
+                if (found != nullptr) {
+                  ambiguous = true;
+                  break;
+                }
+                found = &cc;
+              }
+            }
+            if (found == nullptr || ambiguous) {
+              ok = false;
+              break;
+            }
+            Col dst = found->Name();
+            if (!ne.name.empty()) {
+              const size_t dot = ne.name.find('.');
+              if (dot != Str::npos) {
+                dst = Col(ne.name.substr(0, dot), ne.name.substr(dot + 1));
+              } else {
+                dst = Col("", ne.name);
+              }
+            }
+            if (dst.name.empty()) {
+              ok = false;
+              break;
+            }
+            out.push_back(found->Projected(dst));
+          }
+          if (ok && !out.empty()) {
+            return out;
+          }
+        }
+        break;
+      }
       case Op::kJoin:
       case Op::kCrossJoin:
       case Op::kOuterJoin: {
@@ -867,7 +991,7 @@ std::optional<std::vector<Column>> ResolvePinnedColumnsImpl(  // NOLINT
         auto r = l ? ResolvePinnedColumnsImpl(m, e.children[1], depth + 1)
                    : std::nullopt;
         if (!r) {
-          return std::nullopt;
+          break;
         }
         l->insert(l->end(), r->begin(), r->end());
         return l;
@@ -961,8 +1085,32 @@ void JoinDisjunctionToUnionAll(const Bindings& /*bd*/, Memo& m, GId g,
     return;
   }
   const auto conjs = SplitConjuncts(*expr.predicate);
-  if (!rg::all_of(conjs,
-                  [&](const Expr& c) { return SafePlannerExpression(m, c); })) {
+  auto lcols = ResolvePinnedOutputColumns(m, l);
+  auto rcols = lcols ? ResolvePinnedOutputColumns(m, r) : std::nullopt;
+  if (!rcols || lcols->empty() || rcols->empty()) {
+    return;
+  }
+  lcols->insert(lcols->end(), rcols->begin(), rcols->end());
+  auto is_safe_conj = [&](const Expr& c) {
+    if (SafePlannerExpression(m, c)) {
+      return true;
+    }
+    const EffectSummary eff =
+        SummarizeEffects(c, [&](const Col& col) -> const Column* {
+          if (col.name == "*" || col.schema.empty()) {
+            return nullptr;
+          }
+          for (const Column& pc : *lcols) {
+            if (IdentifierEquals(pc.Name().schema, col.schema) &&
+                IdentifierEquals(pc.Name().name, col.name)) {
+              return &pc;
+            }
+          }
+          return LookupMemoCol(m, col);
+        });
+    return eff.IsPure() && !eff.has_param_slot && !eff.may_throw;
+  };
+  if (!rg::all_of(conjs, is_safe_conj)) {
     return;
   }
   std::vector<Expr> disj;
@@ -982,12 +1130,6 @@ void JoinDisjunctionToUnionAll(const Bindings& /*bd*/, Memo& m, GId g,
   if (disj.empty()) {
     return;
   }
-  auto lcols = ResolvePinnedOutputColumns(m, l);
-  auto rcols = lcols ? ResolvePinnedOutputColumns(m, r) : std::nullopt;
-  if (!rcols || lcols->empty() || rcols->empty()) {
-    return;
-  }
-  lcols->insert(lcols->end(), rcols->begin(), rcols->end());
   TVec pin;
   pin.reserve(lcols->size());
   for (const Column& c : *lcols) {
@@ -1028,18 +1170,24 @@ std::optional<std::vector<Column>> ResolvePinnedOutputColumns(const Memo& memo,
 }
 
 bool UnionLosslessColumn(const Column& c) {
+  // SetOperationPlan::GenerateSchema preserves declared BOOL, IntegerBits,
+  // DeclaredNumericKind, NumericPrecision/Scale, MaxLength, VectorDimension,
+  // and NestedColumns across matching arms, and UNION ALL (MergeAppend)
+  // forwards values verbatim (including JSON's runtime collation tag on
+  // kVarChar). Only untyped kNull stays excluded.
   switch (c.Type()) {
     case VT::kInt64:
-      return !c.IsBool() && c.IntegerBits() == 64;
     case VT::kDouble:
-      return c.GetDeclaredNumericKind() == DeclaredNumericKind::kNone;
+    case VT::kNumeric:
     case VT::kVarChar:
-      return c.MaxLength() == 0;
+    case VT::kBytes:
     case VT::kDate:
     case VT::kTimestamp:
     case VT::kDatetime:
     case VT::kTime:
     case VT::kInterval:
+    case VT::kArray:
+    case VT::kStruct:
       return true;
     default:
       return false;

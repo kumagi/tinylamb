@@ -3537,6 +3537,42 @@ TEST_F(CascadesRuleParityTest, JoinDisjunctionToUnionAllKeepsBagSemantics) {
   EXPECT_FALSE(ExpectParity(std::string(kRule),
                             "SELECT p.id, q.id FROM p JOIN q "
                             "ON p.k1 = q.k1 OR p.v > 2"));
+  // SetOperationPlan preserves declared metadata, so BOOL, INT32, VARCHAR(N),
+  // NUMERIC(10,2), and BYTES(8) columns stay eligible for UNION ALL splitting.
+  {
+    TransactionContext ctx = database_->BeginContext();
+    Run(on_.get(), &ctx,
+        "CREATE TABLE jt_l (id INT64 PRIMARY KEY, k1 INT64, k2 INT64, "
+        "flag BOOL, n32 INT32, tag VARCHAR(12), amt NUMERIC(10, 2), "
+        "raw BYTES(8))");
+    Run(on_.get(), &ctx,
+        "CREATE TABLE jt_r (id INT64 PRIMARY KEY, k1 INT64, k2 INT64, "
+        "ok BOOL)");
+    Run(on_.get(), &ctx,
+        "INSERT INTO jt_l VALUES "
+        "(1, 1, 10, TRUE, 7, 'alpha', NUMERIC '12.34', b'abcd'), "
+        "(2, 2, 20, FALSE, -3, 'beta', NUMERIC '56.78', b'ef01'), "
+        "(3, NULL, 10, NULL, NULL, NULL, NULL, NULL)");
+    Run(on_.get(), &ctx,
+        "INSERT INTO jt_r VALUES (1, 1, 99, TRUE), (2, 99, 10, FALSE), "
+        "(3, 2, 20, NULL)");
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  EXPECT_TRUE(
+      ExpectParity(std::string(kRule),
+                   "SELECT l.id, l.flag, l.n32, l.tag, l.amt, l.raw, r.ok "
+                   "FROM jt_l l JOIN jt_r r ON l.k1 = r.k1 OR l.k2 = r.k2"));
+  // ResolvePinnedOutputColumns also traverses semi-joins and derived-table
+  // CTE/projection wrappers (using pinned schemas for safety checks).
+  EXPECT_TRUE(
+      ExpectParity(std::string(kRule),
+                   "SELECT p.id, q.id FROM p JOIN q "
+                   "ON (p.k1 = q.k1 OR p.k2 = q.k2) "
+                   "WHERE EXISTS (SELECT 1 FROM dm WHERE dm.k = p.k1)"));
+  EXPECT_TRUE(ExpectParity(std::string(kRule),
+                           "SELECT s.id, q.id FROM "
+                           "(SELECT DISTINCT id, k1, k2 FROM p WHERE v > 0) s "
+                           "JOIN q ON s.k1 = q.k1 OR s.k2 = q.k2"));
 }
 
 TEST_F(CascadesRuleParityTest, EagerDistinctAggBelowJoinKeepsResults) {
@@ -3556,6 +3592,10 @@ TEST_F(CascadesRuleParityTest, EagerDistinctAggBelowJoinKeepsResults) {
        }) {
     EXPECT_TRUE(ExpectParity(rule, sql)) << sql;
   }
+  EXPECT_TRUE(ExpectParity(
+      rule,
+      "SELECT dm.cat, COUNT(DISTINCT fx.v), MIN(fx.v) FROM fx LEFT JOIN dm "
+      "ON fx.k = dm.k GROUP BY dm.cat"));
   // COUNT(*) observes multiplicity; DOUBLE keys fold -0.0 / 0.0 and NaN.
   for (const std::string& sql : {
            std::string("SELECT dm.cat, COUNT(*), COUNT(DISTINCT fx.v) FROM fx "
@@ -3590,17 +3630,38 @@ TEST_F(CascadesRuleParityTest, SplitMultiDistinctAggregateKeepsResults) {
                        "AVG(DISTINCT k1), MAX(id), MIN(v) FROM p GROUP BY k2"),
            std::string("SELECT k, r, COUNT(DISTINCT v), AVG(DISTINCT x), "
                        "SUM(x) FROM fx GROUP BY k, r"),
+           std::string("SELECT k1, COUNT(DISTINCT k2), COUNT(DISTINCT v), "
+                       "MIN(s), MAX(s) FROM p GROUP BY k1"),
        }) {
     EXPECT_TRUE(ExpectParity(rule, sql)) << sql;
   }
-  // One DISTINCT argument, a DOUBLE key, or a STRING result do not split.
+  {
+    TransactionContext ctx = database_->BeginContext();
+    Run(on_.get(), &ctx,
+        "CREATE TABLE sm_num (id INT64 PRIMARY KEY, g INT64, a INT64, "
+        "b INT64, amt NUMERIC(10, 2), label STRING(MAX))");
+    Run(on_.get(), &ctx,
+        "INSERT INTO sm_num VALUES "
+        "(1, 1, 10, 100, NUMERIC '1.25', 'z'), "
+        "(2, 1, 10, 200, NUMERIC '2.50', 'a'), "
+        "(3, 2, 30, NULL, NULL, NULL), "
+        "(4, 2, 30, 300, NUMERIC '4.00', 'm')");
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  EXPECT_TRUE(ExpectParity(
+      rule,
+      "SELECT g, COUNT(DISTINCT a), COUNT(DISTINCT b), SUM(amt), MAX(label) "
+      "FROM sm_num GROUP BY g"));
+  EXPECT_TRUE(
+      ExpectParity(rule,
+                   "SELECT p.k1, COUNT(DISTINCT p.k2), COUNT(DISTINCT q.w) "
+                   "FROM p JOIN q ON p.k1 = q.k1 GROUP BY p.k1"));
+  // One DISTINCT argument or a DOUBLE key do not split.
   for (const std::string& sql : {
            std::string("SELECT k1, COUNT(DISTINCT v), SUM(DISTINCT v) FROM p "
                        "GROUP BY k1"),
            std::string("SELECT x, COUNT(DISTINCT v), COUNT(DISTINCT k) FROM fx "
                        "GROUP BY x"),
-           std::string("SELECT k1, COUNT(DISTINCT k2), COUNT(DISTINCT v), "
-                       "MIN(s) FROM p GROUP BY k1"),
        }) {
     EXPECT_FALSE(ExpectParity(rule, sql)) << sql;
   }
@@ -3640,9 +3701,10 @@ TEST_F(CascadesRuleParityTest, LazyAggregationOverUniqueJoinKeepsResults) {
        }) {
     EXPECT_FALSE(ExpectParity(rule, sql)) << sql;
   }
-  // Dimension columns whose GROUP BY key canonicalization alters observable
-  // values (DOUBLE -0.0 -> +0.0, und:ci 'Alice' -> 'alice') and volatile
-  // projections above the aggregate must not be pulled through GROUP BY.
+  // Dimension columns whose GROUP BY key canonicalization would alter
+  // observable values (DOUBLE -0.0 -> +0.0, und:ci 'Alice' -> 'alice') are
+  // carried through ANY_VALUE instead of GROUP BY keys, so the rule fires with
+  // exact value parity. Volatile projections above the aggregate stay excluded.
   {
     TransactionContext ctx = database_->BeginContext();
     Run(on_.get(), &ctx,
@@ -3654,18 +3716,50 @@ TEST_F(CascadesRuleParityTest, LazyAggregationOverUniqueJoinKeepsResults) {
     Run(on_.get(), &ctx, "INSERT INTO dm_ci VALUES (1, 'Alice'), (2, 'Bob')");
     ASSERT_SUCCESS(ctx.PreCommit());
   }
-  EXPECT_FALSE(ExpectParity(
+  EXPECT_TRUE(ExpectParity(
       rule,
       "SELECT IEEE_DIVIDE(1.0, d.x), x.s FROM (SELECT k, SUM(v) AS s FROM fx "
       "GROUP BY k) x JOIN dm_dbl d ON x.k = d.k"));
-  EXPECT_FALSE(
+  EXPECT_TRUE(
       ExpectParity(rule,
                    "SELECT d.label, x.s FROM (SELECT k, SUM(v) AS s FROM fx "
                    "GROUP BY k) x JOIN dm_ci d ON x.k = d.k"));
+  EXPECT_TRUE(ExpectParity(
+      rule,
+      "SELECT dm.cat, x.s FROM "
+      "(SELECT p.k1 AS k, SUM(q.w) AS s FROM p JOIN q ON p.id = q.id "
+      " GROUP BY p.k1) x JOIN dm ON x.k = dm.k"));
   EXPECT_FALSE(RuleApplied(
       rule,
       "SELECT dm.cat, x.s, x.r FROM (SELECT k, SUM(v) AS s, RAND() AS r "
       "FROM fx GROUP BY k) x JOIN dm ON x.k = dm.k"));
+}
+
+TEST_F(CascadesRuleParityTest, SelfJoinAggToWindowOuterFilterMultiAggMultiKey) {
+  const std::string rule = "self_join_agg_to_window";
+  // Outer-table single-table residual filter applied above the window.
+  EXPECT_TRUE(ExpectParity(
+      rule,
+      "SELECT a.id, a.v, b.s FROM "
+      "(SELECT id, k1, v FROM p WHERE v >= 2) a "
+      "JOIN (SELECT k1, SUM(v) AS s FROM p GROUP BY k1) b ON a.k1 = b.k1"));
+  // Multiple aggregate functions sharing one window.
+  EXPECT_TRUE(
+      ExpectParity(rule,
+                   "SELECT a.id, b.s, b.c, b.mx FROM p a "
+                   "JOIN (SELECT k1, SUM(v) AS s, COUNT(*) AS c, MAX(v) AS mx "
+                   "      FROM p GROUP BY k1) b ON a.k1 = b.k1"));
+  // Multiple group keys (all matched) vs partial-key join (must not fire).
+  EXPECT_TRUE(
+      ExpectParity(rule,
+                   "SELECT a.id, b.s FROM p a "
+                   "JOIN (SELECT k1, k2, SUM(v) AS s FROM p GROUP BY k1, k2) b "
+                   "ON a.k1 = b.k1 AND a.k2 = b.k2 WHERE a.v > 0"));
+  EXPECT_FALSE(
+      ExpectParity(rule,
+                   "SELECT a.id, b.s FROM p a "
+                   "JOIN (SELECT k1, k2, SUM(v) AS s FROM p GROUP BY k1, k2) b "
+                   "ON a.k1 = b.k1"));
 }
 
 }  // namespace tinylamb
