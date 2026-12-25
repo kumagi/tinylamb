@@ -10282,4 +10282,218 @@ TEST_F(OptimizerTest,
   ASSERT_SUCCESS(ctx.PreCommit());
 }
 
+TEST_F(OptimizerTest,
+       HoistImplicitCsePreStage1bMultiTableJoinPrunesColumnsAndPushesDisj) {
+  {
+    TransactionContext setup = rs_->BeginContext();
+    const Schema fact_sc(
+        "cse_mt_fact",
+        {Column("id", ValueType::kInt64), Column("dk", ValueType::kInt64),
+         Column("a", ValueType::kInt64), Column("p1", ValueType::kInt64),
+         Column("p2", ValueType::kInt64), Column("p3", ValueType::kInt64),
+         Column("p4", ValueType::kInt64)});
+    const Schema dim_sc(
+        "cse_mt_dim",
+        {Column("id", ValueType::kInt64), Column("dk", ValueType::kInt64),
+         Column("tag", ValueType::kInt64), Column("q1", ValueType::kInt64),
+         Column("q2", ValueType::kInt64), Column("q3", ValueType::kInt64)});
+    ASSIGN_OR_ASSERT_FAIL(Table, ft, rs_->CreateTable(setup, fact_sc));
+    ASSIGN_OR_ASSERT_FAIL(Table, dt, rs_->CreateTable(setup, dim_sc));
+    for (int64_t i = 0; i < 300; ++i) {
+      ASSERT_SUCCESS(
+          ft.Insert(setup.txn_,
+                    Row({Value(i), Value(i % 20), Value(i % 10), Value(i),
+                         Value(i + 1), Value(i + 2), Value(i + 3)}))
+              .GetStatus());
+    }
+    for (int64_t i = 0; i < 20; ++i) {
+      ASSERT_SUCCESS(
+          dt.Insert(setup.txn_, Row({Value(1000 + i), Value(i), Value(i * 10),
+                                     Value(i), Value(i + 1), Value(i + 2)}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(setup.txn_.PreCommit());
+  }
+  {
+    TransactionContext st_ctx = rs_->BeginContext();
+    ASSERT_SUCCESS(rs_->RefreshStatistics(st_ctx, "cse_mt_fact"));
+    ASSERT_SUCCESS(rs_->RefreshStatistics(st_ctx, "cse_mt_dim"));
+    ASSERT_SUCCESS(st_ctx.PreCommit());
+  }
+
+  auto make_branch = [](const std::string& fa, const std::string& da,
+                        int64_t filter_a) {
+    std::vector<std::unique_ptr<normalize::LogicalNode>> jkids;
+    jkids.push_back(MakeScanNode(fa));
+    jkids.push_back(MakeScanNode(da));
+    auto join = normalize::MakeLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kJoin,
+            .predicate = BinaryExpressionExp(ColumnValueExp(fa + ".dk"),
+                                             BinaryOperation::kEquals,
+                                             ColumnValueExp(da + ".dk"))},
+        std::move(jkids), {fa, da});
+    auto sel = normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kSelection,
+            .predicate = BinaryExpressionExp(
+                ColumnValueExp(fa + ".a"), BinaryOperation::kEquals,
+                ConstantValueExp(Value(filter_a)))},
+        std::move(join));
+    return normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kProjection,
+            .target_list = {
+                NamedExpression("fid", ColumnValueExp(fa + ".id")),
+                NamedExpression("did", ColumnValueExp(da + ".id")),
+                NamedExpression("tag", ColumnValueExp(da + ".tag"))}},
+        std::move(sel));
+  };
+
+  std::vector<std::unique_ptr<normalize::LogicalNode>> ukids;
+  ukids.push_back(make_branch("f1", "d1", 1));
+  ukids.push_back(make_branch("f2", "d2", 2));
+  auto root = normalize::MakeLogicalNode(
+      cascades::LogicalExpression{.operation =
+                                      cascades::LogicalOperator::kUnionAll},
+      std::move(ukids), {"d1", "d2", "f1", "f2"});
+
+  TransactionContext ctx = rs_->BeginContext();
+  LogicalQuery lq;
+  lq.tree.root = std::move(root);
+  lq.base_tables = {{"f1", "cse_mt_fact"},
+                    {"d1", "cse_mt_dim"},
+                    {"f2", "cse_mt_fact"},
+                    {"d2", "cse_mt_dim"}};
+
+  ASSIGN_OR_ASSERT_FAIL(LogicalOptimizeResult, res,
+                        Optimizer::OptimizeLogical(std::move(lq), ctx));
+  const auto cse_stats = InspectSharedCtes(res.plan, ctx);
+  const auto rows = DrainLogicalPlan(res.plan, ctx);
+
+  size_t fact_max_cols = 0;
+  size_t dim_max_cols = 0;
+  bool fact_has_disj_filter = false;
+  auto inspect_scans = [&](auto& self, const PlanBase* node) -> void {
+    if (node == nullptr) {
+      return;
+    }
+    if (const auto* fs = dynamic_cast<const FullScanPlan*>(node)) {
+      const size_t cols = fs->GetSchema().ColumnCount();
+      if (fs->GetSchema().Name() == "cse_mt_fact") {
+        fact_max_cols = std::max(fact_max_cols, cols);
+      } else if (fs->GetSchema().Name() == "cse_mt_dim") {
+        dim_max_cols = std::max(dim_max_cols, cols);
+      }
+    }
+    if (const auto* sp = dynamic_cast<const SelectionPlan*>(node)) {
+      std::ostringstream oss;
+      sp->Dump(oss, 0);
+      const std::string w = oss.str();
+      if (w.find(".a") != std::string::npos &&
+          w.find("1") != std::string::npos &&
+          w.find("2") != std::string::npos) {
+        fact_has_disj_filter = true;
+      }
+    }
+    for (const PlanBase* ch : node->PlanChildren()) {
+      self(self, ch);
+    }
+  };
+  inspect_scans(inspect_scans, res.plan.get());
+
+  EXPECT_EQ(cse_stats.shared_state_count, 1U) << *res.plan;
+  EXPECT_EQ(cse_stats.materialize_stages, 1U) << *res.plan;
+  EXPECT_GT(fact_max_cols, 0U) << *res.plan;
+  EXPECT_LE(fact_max_cols, 3U) << *res.plan;
+  EXPECT_GT(dim_max_cols, 0U) << *res.plan;
+  EXPECT_LE(dim_max_cols, 3U) << *res.plan;
+  EXPECT_TRUE(fact_has_disj_filter) << *res.plan;
+  EXPECT_EQ(rows.size(), 60U);
+
+  // Safety guards: volatile RAND() and throwing division in join predicate
+  // must NOT hoist into a shared CTE.
+  auto make_guarded_lq = [&](bool use_volatile, bool use_throwing,
+                             bool use_sample) {
+    LogicalQuery glq;
+    auto mk = [&](const std::string& fa, const std::string& da) {
+      std::vector<std::unique_ptr<normalize::LogicalNode>> jkids;
+      auto fscan = MakeScanNode(fa);
+      if (use_sample) {
+        TableSampleSpec spec;
+        spec.method = TableSampleMethod::kBernoulli;
+        spec.unit = TableSampleUnit::kPercent;
+        spec.size = ConstantValueExp(Value(100.0));
+        glq.samples.emplace(fa, std::move(spec));
+        fscan = normalize::MakeUnaryLogicalNode(
+            cascades::LogicalExpression{
+                .operation = cascades::LogicalOperator::kSample, .table = fa},
+            std::move(fscan));
+        fscan->sample_barrier = true;
+      }
+      jkids.push_back(std::move(fscan));
+      jkids.push_back(MakeScanNode(da));
+      Expression pred = BinaryExpressionExp(ColumnValueExp(fa + ".dk"),
+                                            BinaryOperation::kEquals,
+                                            ColumnValueExp(da + ".dk"));
+      if (use_volatile) {
+        pred = BinaryExpressionExp(
+            std::move(pred), BinaryOperation::kAnd,
+            BinaryExpressionExp(FunctionCallExp("RAND", {}),
+                                BinaryOperation::kGreaterThanEquals,
+                                ConstantValueExp(Value(0.0))));
+      } else if (use_throwing) {
+        pred = BinaryExpressionExp(
+            std::move(pred), BinaryOperation::kAnd,
+            BinaryExpressionExp(
+                BinaryExpressionExp(
+                    ConstantValueExp(Value(int64_t{10})),
+                    BinaryOperation::kDivide,
+                    BinaryExpressionExp(ColumnValueExp(fa + ".dk"),
+                                        BinaryOperation::kAdd,
+                                        ConstantValueExp(Value(int64_t{1})))),
+                BinaryOperation::kGreaterThanEquals,
+                ConstantValueExp(Value(int64_t{0}))));
+      }
+      auto join = normalize::MakeLogicalNode(
+          cascades::LogicalExpression{
+              .operation = cascades::LogicalOperator::kJoin, .predicate = pred},
+          std::move(jkids), {fa, da});
+      return normalize::MakeUnaryLogicalNode(
+          cascades::LogicalExpression{
+              .operation = cascades::LogicalOperator::kProjection,
+              .target_list = {
+                  NamedExpression("fid", ColumnValueExp(fa + ".id")),
+                  NamedExpression("tag", ColumnValueExp(da + ".tag"))}},
+          std::move(join));
+    };
+    std::vector<std::unique_ptr<normalize::LogicalNode>> kids;
+    kids.push_back(mk("f1", "d1"));
+    kids.push_back(mk("f2", "d2"));
+    glq.tree.root = normalize::MakeLogicalNode(
+        cascades::LogicalExpression{.operation =
+                                        cascades::LogicalOperator::kUnionAll},
+        std::move(kids), {"d1", "d2", "f1", "f2"});
+    glq.base_tables = {{"f1", "cse_mt_fact"},
+                       {"d1", "cse_mt_dim"},
+                       {"f2", "cse_mt_fact"},
+                       {"d2", "cse_mt_dim"}};
+    return glq;
+  };
+
+  for (const auto& [v, t, s] : std::vector<std::tuple<bool, bool, bool>>{
+           {true, false, false}, {false, true, false}, {false, false, true}}) {
+    auto gres_or = Optimizer::OptimizeLogical(make_guarded_lq(v, t, s), ctx);
+    ASSERT_TRUE(gres_or.HasValue())
+        << "v=" << v << " t=" << t << " s=" << s
+        << " status=" << ToString(gres_or.GetStatus()) << " "
+        << gres_or.GetStatus().GetMessage();
+    auto gres = gres_or.MoveValue();
+    const auto gstats = InspectSharedCtes(gres.plan, ctx);
+    EXPECT_EQ(gstats.shared_state_count, 0U) << *gres.plan;
+    EXPECT_EQ(DrainLogicalPlan(gres.plan, ctx).size(), 600U);
+  }
+  ASSERT_SUCCESS(ctx.PreCommit());
+}
+
 }  // namespace tinylamb

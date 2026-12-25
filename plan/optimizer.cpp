@@ -5648,20 +5648,57 @@ void CollectSurvivingCteTemplates(  // NOLINT(misc-no-recursion)
   }
 }
 
-// Detects structurally identical disjoint single-relation non-trivial subtrees
-// (modulo base-scan alias alpha-renaming) and hoists them into candidate Orca
-// kCteAnchor/kCteProducer/kCteConsumer nodes at their LCA so Cascades
-// cost-compares sharing (OocSharedCteSink) against inlining.
-void HoistImplicitCse(std::unique_ptr<normalize::LogicalNode>& root,
-                      cascades::Memo& memo, cascades::RuleContext& rctx,
-                      const std::unordered_map<Str, Str>& rel_to_phys,
-                      std::unordered_map<Str, Schema>* schemas) {
-  if (!root) {
+void RefreshLogicalNodeRelations(  // NOLINT(misc-no-recursion)
+    normalize::LogicalNode& n) {
+  if (n.kids.empty()) {
     return;
   }
-  constexpr size_t kMaxImplicitCseGroups = 8;
+  for (auto& kid : n.kids) {
+    if (kid) {
+      RefreshLogicalNodeRelations(*kid);
+    }
+  }
+  if (n.expr.operation == Op::kCteAnchor && n.kids.size() == 2 && n.kids[1]) {
+    n.relations = n.kids[1]->relations;
+    return;
+  }
+  if (n.expr.operation == Op::kCteConsumer && !n.relations.empty()) {
+    return;
+  }
+  Strs rels;
+  for (const auto& kid : n.kids) {
+    if (kid) {
+      rels.insert(rels.end(), kid->relations.begin(), kid->relations.end());
+    }
+  }
+  rg::sort(rels);
+  const auto dup = rg::unique(rels);
+  rels.erase(dup.begin(), dup.end());
+  n.relations = std::move(rels);
+}
 
-  const auto expr_cse_safe = [&](const Expr& e, const Str& root_rel) -> bool {
+// Detects structurally identical disjoint single-relation or multi-table join
+// subtrees (modulo base-scan alias alpha-renaming) and hoists them into
+// candidate Orca kCteAnchor/kCteProducer/kCteConsumer nodes at their LCA BEFORE
+// Stage 1b so hoisted CTEs benefit from column pruning, disjunctive predicate
+// pushdown, and Cascades cost comparison against inlining.
+size_t HoistImplicitCse(std::unique_ptr<normalize::LogicalNode>& root,
+                        cascades::Memo& memo, cascades::RuleContext& rctx,
+                        std::unordered_map<Str, Str>* rel_to_phys,
+                        std::unordered_map<Str, Schema>* schemas) {
+  if (!root || rel_to_phys == nullptr || schemas == nullptr) {
+    return 0;
+  }
+  constexpr size_t kMaxImplicitCseGroups = 8;
+  constexpr size_t kMaxMultiTableCseRels = 8;
+
+  const auto rel_in_set_ci = [](const StrSet& set, std::string_view rel) {
+    return rg::any_of(set,
+                      [&](const Str& s) { return IdentifierEquals(s, rel); });
+  };
+
+  const auto expr_cse_safe = [&](const Expr& e,
+                                 const StrSet& root_rels) -> bool {
     if (!e) {
       return true;
     }
@@ -5670,24 +5707,28 @@ void HoistImplicitCse(std::unique_ptr<normalize::LogicalNode>& root,
       return false;
     }
     for (const Col& c : e->TouchedColumns()) {
-      if (!c.schema.empty() && !IdentifierEquals(c.schema, root_rel)) {
+      if (c.name == "*") {
+        return false;
+      }
+      if (!c.schema.empty() && !rel_in_set_ci(root_rels, c.schema)) {
         return false;
       }
     }
     if (e->Type() == TT::kAggregateExp) {
       for (const Expr& child : ExpressionChildren(e)) {
-        if (child != nullptr && !ExpressionCannotThrowForPlanner(child)) {
+        if (child != nullptr && !rd::SafePlannerExpression(memo, child)) {
           return false;
         }
       }
       return true;
     }
-    return ExpressionCannotThrowForPlanner(e);
+    return rd::SafePlannerExpression(memo, e);
   };
 
   auto subtree_cse_eligible =
-      [&](auto& self, const normalize::LogicalNode& n, const Str& root_rel,
-          bool* has_nontrivial_work, size_t depth) -> bool {
+      [&](auto& self, const normalize::LogicalNode& n, const StrSet& root_rels,
+          bool* has_nontrivial_work, bool* has_outer_join,
+          double* sum_base_rows, Strs* scan_rels_out, size_t depth) -> bool {
     if (depth > 64 || n.sample_barrier || n.branch_local) {
       return false;
     }
@@ -5695,50 +5736,73 @@ void HoistImplicitCse(std::unique_ptr<normalize::LogicalNode>& root,
     if (op == Op::kSample || op == Op::kApply || op == Op::kRecursiveCte ||
         op == Op::kDerivedPlan || op == Op::kCteAnchor ||
         op == Op::kCteProducer || op == Op::kCteConsumer || op == Op::kValues ||
-        op == Op::kDummyScan || op == Op::kEmpty || op == Op::kUnnest) {
+        op == Op::kDummyScan || op == Op::kEmpty || op == Op::kUnnest ||
+        op == Op::kUnion || op == Op::kUnionAll || op == Op::kIntersect ||
+        op == Op::kIntersectAll || op == Op::kExcept || op == Op::kExceptAll) {
       return false;
     }
     if (op == Op::kScan) {
       if (n.relations.size() != 1 ||
-          !IdentifierEquals(n.relations[0], root_rel) ||
+          !rel_in_set_ci(root_rels, n.relations[0]) ||
           !rctx.tables.contains(n.relations[0]) ||
-          !rel_to_phys.contains(n.relations[0])) {
+          !rel_to_phys->contains(n.relations[0])) {
         return false;
       }
-      if (n.scan_filter != nullptr &&
-          memo.UnfilteredRelationRows(n.relations[0]) >= 256.0) {
+      const double rows = memo.UnfilteredRelationRows(n.relations[0]);
+      *sum_base_rows += rows;
+      scan_rels_out->push_back(n.relations[0]);
+      if (root_rels.size() == 1 && n.scan_filter != nullptr && rows >= 256.0) {
         *has_nontrivial_work = true;
+      }
+    } else if (op == Op::kJoin || op == Op::kOuterJoin ||
+               op == Op::kCrossJoin || op == Op::kSemiJoin ||
+               op == Op::kAntiJoin) {
+      if (n.kids.size() != 2 || !n.kids[0] || !n.kids[1] ||
+          n.kids[0]->relations.empty() || n.kids[1]->relations.empty()) {
+        return false;
+      }
+      const StrSet lset(n.kids[0]->relations.begin(),
+                        n.kids[0]->relations.end());
+      if (rg::any_of(n.kids[1]->relations,
+                     [&](const Str& r) { return rel_in_set_ci(lset, r); })) {
+        return false;
+      }
+      if (op == Op::kOuterJoin) {
+        *has_outer_join = true;
       }
     } else if (op == Op::kAggregation || op == Op::kWindow ||
                op == Op::kDistinct || op == Op::kSort || op == Op::kTopN) {
       *has_nontrivial_work = true;
-    } else if (op == Op::kSelection && n.relations.size() == 1 &&
+    } else if (op == Op::kSelection && root_rels.size() == 1 &&
+               n.relations.size() == 1 &&
                memo.UnfilteredRelationRows(n.relations[0]) >= 256.0) {
       *has_nontrivial_work = true;
     }
-    if (!expr_cse_safe(n.scan_filter, root_rel) ||
-        (n.expr.predicate && !expr_cse_safe(*n.expr.predicate, root_rel)) ||
+    if (!expr_cse_safe(n.scan_filter, root_rels) ||
+        (n.expr.predicate && !expr_cse_safe(*n.expr.predicate, root_rels)) ||
         (n.expr.demand_guard &&
-         !expr_cse_safe(*n.expr.demand_guard, root_rel))) {
+         !expr_cse_safe(*n.expr.demand_guard, root_rels))) {
       return false;
     }
     for (const Named& t : n.expr.target_list) {
-      if (!expr_cse_safe(t.expression, root_rel)) {
+      if (!expr_cse_safe(t.expression, root_rels)) {
         return false;
       }
     }
     for (const Expr& g : n.expr.grouping_sets) {
-      if (!expr_cse_safe(g, root_rel)) {
+      if (!expr_cse_safe(g, root_rels)) {
         return false;
       }
     }
     for (const Expr& p : n.expr.partition_by) {
-      if (!expr_cse_safe(p, root_rel)) {
+      if (!expr_cse_safe(p, root_rels)) {
         return false;
       }
     }
     for (const auto& kid : n.kids) {
-      if (!kid || !self(self, *kid, root_rel, has_nontrivial_work, depth + 1)) {
+      if (!kid ||
+          !self(self, *kid, root_rels, has_nontrivial_work, has_outer_join,
+                sum_base_rows, scan_rels_out, depth + 1)) {
         return false;
       }
     }
@@ -5755,8 +5819,8 @@ void HoistImplicitCse(std::unique_ptr<normalize::LogicalNode>& root,
       sig.push_back('(');
       if (op == Op::kScan && n.relations.size() == 1) {
         const Str& rel = n.relations[0];
-        const auto pit = rel_to_phys.find(rel);
-        if (pit == rel_to_phys.end()) {
+        const auto pit = rel_to_phys->find(rel);
+        if (pit == rel_to_phys->end()) {
           return false;
         }
         auto [it, ins] =
@@ -5854,7 +5918,8 @@ void HoistImplicitCse(std::unique_ptr<normalize::LogicalNode>& root,
     std::unique_ptr<normalize::LogicalNode>* slot{nullptr};
     std::vector<std::unique_ptr<normalize::LogicalNode>*> path{};
     size_t node_count{0};
-    Str rel{};
+    Strs scan_rels{};
+    bool has_outer_join{false};
   };
   auto count_nodes = [](auto& self, const normalize::LogicalNode& n) -> size_t {
     size_t c = 1;
@@ -5876,24 +5941,48 @@ void HoistImplicitCse(std::unique_ptr<normalize::LogicalNode>& root,
     }
     cur_path.push_back(&slot);
     const Op op = slot->expr.operation;
-    if (cur_path.size() > 1 && slot->relations.size() == 1 &&
-        (op == Op::kAggregation || op == Op::kWindow || op == Op::kSelection ||
-         op == Op::kProjection ||
-         (op == Op::kScan && slot->scan_filter != nullptr))) {
+    const bool is_cand_op = op == Op::kAggregation || op == Op::kWindow ||
+                            op == Op::kSelection || op == Op::kProjection ||
+                            op == Op::kJoin || op == Op::kOuterJoin ||
+                            op == Op::kSemiJoin || op == Op::kAntiJoin ||
+                            (op == Op::kScan && slot->scan_filter != nullptr);
+    if (cur_path.size() > 1 && !slot->relations.empty() &&
+        slot->relations.size() <= kMaxMultiTableCseRels && is_cand_op) {
+      const StrSet root_rels(slot->relations.begin(), slot->relations.end());
       bool nontrivial = false;
-      if (subtree_cse_eligible(subtree_cse_eligible, *slot, slot->relations[0],
-                               &nontrivial, 0) &&
-          nontrivial) {
-        Str sig;
-        if (build_canonical_sig(*slot, &sig)) {
-          auto& vec = groups[sig];
-          if (vec.empty()) {
-            group_order.push_back(sig);
+      bool has_oj = false;
+      double sum_rows = 0.0;
+      Strs scan_rels;
+      if (subtree_cse_eligible(subtree_cse_eligible, *slot, root_rels,
+                               &nontrivial, &has_oj, &sum_rows, &scan_rels,
+                               0)) {
+        // Require distinct base scans matching `slot->relations` exactly.
+        StrSet scan_set;
+        bool scans_unique = scan_rels.size() == slot->relations.size();
+        for (const Str& sr : scan_rels) {
+          if (!scan_set.insert(AsciiToLower(sr)).second) {
+            scans_unique = false;
+            break;
           }
-          vec.push_back(CseOcc{.slot = &slot,
-                               .path = cur_path,
-                               .node_count = count_nodes(count_nodes, *slot),
-                               .rel = slot->relations[0]});
+        }
+        // Cost guard for multi-table join subtrees: require either nontrivial
+        // blocking work (agg/window/distinct/sort) or meaningful table size.
+        if (scan_rels.size() >= 2 && sum_rows >= 32.0) {
+          nontrivial = true;
+        }
+        if (scans_unique && nontrivial) {
+          Str sig;
+          if (build_canonical_sig(*slot, &sig)) {
+            auto& vec = groups[sig];
+            if (vec.empty()) {
+              group_order.push_back(sig);
+            }
+            vec.push_back(CseOcc{.slot = &slot,
+                                 .path = cur_path,
+                                 .node_count = count_nodes(count_nodes, *slot),
+                                 .scan_rels = std::move(scan_rels),
+                                 .has_outer_join = has_oj});
+          }
         }
       }
     }
@@ -5915,6 +6004,76 @@ void HoistImplicitCse(std::unique_ptr<normalize::LogicalNode>& root,
   rg::stable_sort(cands, [&](const Str& a, const Str& b) {
     return groups[a].front().node_count > groups[b].front().node_count;
   });
+
+  // Helper to remap columns belonging to a hoisted multi-table join occurrence
+  // onto its new single-alias kCteConsumer. Returns nullopt if any expression
+  // has `*`, ambiguous bare references, or unmapped columns.
+  struct MultiColMap {
+    // key: lower(orig_rel) + "\0" + lower(col_name) -> cte_out_name
+    std::unordered_map<Str, Str> qualified;
+    // key: lower(col_name) -> cte_out_name (only when unambiguous in occ)
+    std::unordered_map<Str, Str> bare_unique;
+    StrSet bare_ambig;
+    StrSet occ_rels_low;
+  };
+  const auto remap_expr_for_multi =
+      [](auto& self, const Expr& e, const MultiColMap& cmap,
+         const Str& cons_rel, bool* touched_occ) -> Opt<Expr> {
+    if (!e) {
+      return e;
+    }
+    if (e->Type() == TT::kColumnValue) {
+      const Col& c = ColOf(e);
+      if (c.name == "*") {
+        return nullopt;
+      }
+      const Str nlow = AsciiToLower(c.name);
+      if (!c.schema.empty()) {
+        const Str slow = AsciiToLower(c.schema);
+        if (!cmap.occ_rels_low.contains(slow)) {
+          return e;
+        }
+        Str k = slow;
+        k.push_back('\0');
+        k += nlow;
+        const auto it = cmap.qualified.find(k);
+        if (it == cmap.qualified.end()) {
+          return nullopt;
+        }
+        if (touched_occ != nullptr) {
+          *touched_occ = true;
+        }
+        return ColumnValueExp(Col(cons_rel, it->second));
+      }
+      if (cmap.bare_ambig.contains(nlow)) {
+        return nullopt;
+      }
+      if (const auto it = cmap.bare_unique.find(nlow);
+          it != cmap.bare_unique.end()) {
+        if (touched_occ != nullptr) {
+          *touched_occ = true;
+        }
+        return ColumnValueExp(Col(cons_rel, it->second));
+      }
+      return e;
+    }
+    auto kids = ExpressionChildren(e);
+    if (kids.empty()) {
+      return e;
+    }
+    bool ch = false;
+    for (Expr& kid : kids) {
+      auto rk = self(self, kid, cmap, cons_rel, touched_occ);
+      if (!rk) {
+        return nullopt;
+      }
+      if (rk->get() != kid.get()) {
+        kid = std::move(*rk);
+        ch = true;
+      }
+    }
+    return ch ? WithExpressionChildren(e, std::move(kids)) : e;
+  };
 
   std::unordered_set<std::unique_ptr<normalize::LogicalNode>*> claimed_slots;
   size_t hoisted = 0;
@@ -5946,13 +6105,269 @@ void HoistImplicitCse(std::unique_ptr<normalize::LogicalNode>& root,
           }
         }
       }
-      if (!overlaps && chosen_rels.insert(occ.rel).second) {
+      if (!overlaps && rg::any_of(occ.scan_rels, [&](const Str& r) {
+            return chosen_rels.contains(AsciiToLower(r));
+          })) {
+        overlaps = true;
+      }
+      if (!overlaps && !chosen.empty() &&
+          occ.scan_rels.size() != chosen[0]->scan_rels.size()) {
+        overlaps = true;
+      }
+      if (!overlaps) {
+        for (const Str& r : occ.scan_rels) {
+          chosen_rels.insert(AsciiToLower(r));
+        }
         chosen.push_back(&occ);
       }
     }
     if (chosen.size() < 2) {
       continue;
     }
+
+    const bool is_multi = chosen[0]->scan_rels.size() >= 2;
+
+    // For multi-table occurrences, pre-validate producer schema uniqueness &
+    // ancestor remappability read-only before mutating any state or CTE IDs.
+    const Schema raw_occ0_sc =
+        InferLogicalNodeSchema(**chosen[0]->slot, *schemas, memo.Ctes());
+    if (is_multi && raw_occ0_sc.ColumnCount() == 0) {
+      continue;
+    }
+    struct MultiColSpec {
+      int scan_idx{-1};  // index into scan_rels, or -1 if unqualified output
+      Str orig_name{};
+      Str out_name{};
+    };
+    std::vector<MultiColSpec> multi_specs;
+    bool need_wrap_proj = false;
+    if (is_multi) {
+      std::unordered_map<Str, size_t> name_cnt;
+      bool schema_ok = true;
+      for (size_t ci = 0; ci < raw_occ0_sc.ColumnCount(); ++ci) {
+        const Col& cn = raw_occ0_sc.GetColumn(ci).Name();
+        if (cn.name.empty()) {
+          schema_ok = false;
+          break;
+        }
+        ++name_cnt[AsciiToLower(cn.name)];
+      }
+      if (!schema_ok) {
+        continue;
+      }
+      const bool already_unique_proj =
+          (*chosen[0]->slot)->expr.operation == Op::kProjection &&
+          rg::all_of(name_cnt, [](const auto& kv) { return kv.second == 1; });
+      need_wrap_proj = !already_unique_proj;
+      StrSet used_out_names;
+      multi_specs.reserve(raw_occ0_sc.ColumnCount());
+      for (size_t ci = 0; ci < raw_occ0_sc.ColumnCount(); ++ci) {
+        const Col& cn = raw_occ0_sc.GetColumn(ci).Name();
+        int sidx = -1;
+        if (!cn.schema.empty()) {
+          for (size_t ri = 0; ri < chosen[0]->scan_rels.size(); ++ri) {
+            if (IdentifierEquals(cn.schema, chosen[0]->scan_rels[ri])) {
+              sidx = static_cast<int>(ri);
+              break;
+            }
+          }
+          if (sidx < 0) {
+            schema_ok = false;
+            break;
+          }
+        }
+        Str out_name = cn.name;
+        if (name_cnt[AsciiToLower(cn.name)] > 1 ||
+            used_out_names.contains(AsciiToLower(out_name))) {
+          const Str pfx = sidx >= 0 ? ("$cse_r" + std::to_string(sidx) + "_")
+                                    : "$cse_c" + std::to_string(ci) + "_";
+          out_name = pfx + cn.name;
+          size_t dup_n = 0;
+          while (used_out_names.contains(AsciiToLower(out_name))) {
+            out_name = pfx + cn.name + "_" + std::to_string(++dup_n);
+          }
+        }
+        used_out_names.insert(AsciiToLower(out_name));
+        multi_specs.push_back(MultiColSpec{
+            .scan_idx = sidx, .orig_name = cn.name, .out_name = out_name});
+      }
+      if (!schema_ok) {
+        continue;
+      }
+    }
+
+    auto build_occ_cmap = [&](const CseOcc& occ) {
+      MultiColMap cmap;
+      for (const Str& r : occ.scan_rels) {
+        cmap.occ_rels_low.insert(AsciiToLower(r));
+      }
+      for (const MultiColSpec& sp : multi_specs) {
+        const Str nlow = AsciiToLower(sp.orig_name);
+        if (sp.scan_idx >= 0) {
+          Str k = AsciiToLower(occ.scan_rels[static_cast<size_t>(sp.scan_idx)]);
+          k.push_back('\0');
+          k += nlow;
+          cmap.qualified.emplace(std::move(k), sp.out_name);
+        }
+        if (cmap.bare_ambig.contains(nlow)) {
+          continue;
+        }
+        if (auto it = cmap.bare_unique.find(nlow);
+            it != cmap.bare_unique.end()) {
+          if (!IdentifierEquals(it->second, sp.out_name)) {
+            cmap.bare_unique.erase(it);
+            cmap.bare_ambig.insert(nlow);
+          }
+        } else {
+          cmap.bare_unique.emplace(nlow, sp.out_name);
+        }
+      }
+      return cmap;
+    };
+
+    // Validate multi-table occurrences' ancestors up to their projection/agg
+    // boundary and verify no ancestor above that boundary mentions occ's rels.
+    struct ValidatedMultiOcc {
+      const CseOcc* occ{nullptr};
+      MultiColMap cmap{};
+      size_t boundary_path_idx{0};
+    };
+    std::vector<ValidatedMultiOcc> valid_multi;
+    if (is_multi) {
+      const auto expr_mentions_occ_rels = [](const Expr& e,
+                                             const StrSet& occ_low) -> bool {
+        if (!e) {
+          return false;
+        }
+        for (const Col& c : e->TouchedColumns()) {
+          if (c.name == "*" ||
+              (!c.schema.empty() && occ_low.contains(AsciiToLower(c.schema)))) {
+            return true;
+          }
+        }
+        return false;
+      };
+      for (const CseOcc* occ : chosen) {
+        MultiColMap cmap = build_occ_cmap(*occ);
+        bool ok_occ = true;
+        bool found_boundary = false;
+        size_t boundary_idx = 0;
+        const Str probe_rel = "$probe";
+        for (size_t pi = occ->path.size() - 1; pi-- > 0;) {
+          const auto* anc = occ->path[pi] ? occ->path[pi]->get() : nullptr;
+          if (anc == nullptr) {
+            ok_occ = false;
+            break;
+          }
+          const Op aop = anc->expr.operation;
+          if (found_boundary) {
+            if (aop == Op::kApply || aop == Op::kRecursiveCte ||
+                aop == Op::kDerivedPlan || aop == Op::kSample ||
+                aop == Op::kCteAnchor || aop == Op::kCteProducer ||
+                aop == Op::kCteConsumer) {
+              // Above a boundary kProjection, only reject if expressions or
+              // output_schema still mention the replaced relations.
+            }
+            if ((anc->scan_filter &&
+                 expr_mentions_occ_rels(anc->scan_filter, cmap.occ_rels_low)) ||
+                (anc->expr.predicate &&
+                 expr_mentions_occ_rels(*anc->expr.predicate,
+                                        cmap.occ_rels_low)) ||
+                (anc->expr.demand_guard &&
+                 expr_mentions_occ_rels(*anc->expr.demand_guard,
+                                        cmap.occ_rels_low)) ||
+                rg::any_of(anc->expr.target_list,
+                           [&](const Named& t) {
+                             return expr_mentions_occ_rels(t.expression,
+                                                           cmap.occ_rels_low);
+                           }) ||
+                rg::any_of(anc->expr.grouping_sets,
+                           [&](const Expr& g) {
+                             return expr_mentions_occ_rels(g,
+                                                           cmap.occ_rels_low);
+                           }) ||
+                rg::any_of(anc->expr.partition_by, [&](const Expr& p) {
+                  return expr_mentions_occ_rels(p, cmap.occ_rels_low);
+                })) {
+              ok_occ = false;
+              break;
+            }
+            for (size_t ci = 0; ci < anc->expr.output_schema.ColumnCount();
+                 ++ci) {
+              const Col& cn = anc->expr.output_schema.GetColumn(ci).Name();
+              if (!cn.schema.empty() &&
+                  cmap.occ_rels_low.contains(AsciiToLower(cn.schema))) {
+                ok_occ = false;
+                break;
+              }
+            }
+            if (!ok_occ) {
+              break;
+            }
+            continue;
+          }
+          if (aop == Op::kApply || aop == Op::kRecursiveCte ||
+              aop == Op::kDerivedPlan || aop == Op::kSample ||
+              aop == Op::kCteAnchor || aop == Op::kCteProducer ||
+              aop == Op::kCteConsumer || aop == Op::kUnion ||
+              aop == Op::kUnionAll || aop == Op::kIntersect ||
+              aop == Op::kIntersectAll || aop == Op::kExcept ||
+              aop == Op::kExceptAll) {
+            ok_occ = false;
+            break;
+          }
+          if (anc->expr.output_schema.ColumnCount() > 0) {
+            for (size_t ci = 0; ci < anc->expr.output_schema.ColumnCount();
+                 ++ci) {
+              const Col& cn = anc->expr.output_schema.GetColumn(ci).Name();
+              if (!cn.schema.empty() &&
+                  cmap.occ_rels_low.contains(AsciiToLower(cn.schema))) {
+                ok_occ = false;
+                break;
+              }
+            }
+            if (!ok_occ) {
+              break;
+            }
+          }
+          auto check_e = [&](const Expr& e) {
+            return remap_expr_for_multi(remap_expr_for_multi, e, cmap,
+                                        probe_rel, nullptr)
+                .has_value();
+          };
+          if (!check_e(anc->scan_filter) ||
+              (anc->expr.predicate && !check_e(*anc->expr.predicate)) ||
+              (anc->expr.demand_guard && !check_e(*anc->expr.demand_guard)) ||
+              !rg::all_of(
+                  anc->expr.target_list,
+                  [&](const Named& t) { return check_e(t.expression); }) ||
+              !rg::all_of(anc->expr.grouping_sets, check_e) ||
+              !rg::all_of(anc->expr.partition_by, check_e)) {
+            ok_occ = false;
+            break;
+          }
+          if (aop == Op::kProjection && !anc->expr.target_list.empty()) {
+            found_boundary = true;
+            boundary_idx = pi;
+          }
+        }
+        if (ok_occ && found_boundary) {
+          valid_multi.push_back(
+              ValidatedMultiOcc{.occ = occ,
+                                .cmap = std::move(cmap),
+                                .boundary_path_idx = boundary_idx});
+        }
+      }
+      if (valid_multi.size() < 2) {
+        continue;
+      }
+      chosen.clear();
+      chosen.reserve(valid_multi.size());
+      for (const ValidatedMultiOcc& vm : valid_multi) {
+        chosen.push_back(vm.occ);
+      }
+    }
+
     // Find LCA slot across all chosen occurrences' paths.
     size_t lca_idx = 0;
     const size_t min_depth = rg::min(chosen, {}, [](const CseOcc* o) {
@@ -5992,32 +6407,75 @@ void HoistImplicitCse(std::unique_ptr<normalize::LogicalNode>& root,
       continue;
     }
 
+    // Clone base relation metadata for every scan inside the hoisted subtree.
+    std::unordered_map<Str, Str> prod_alias_map;
+    Strs prod_scan_rels;
+    prod_scan_rels.reserve(chosen[0]->scan_rels.size());
+    bool cloned_all = true;
+    for (const Str& src_rel : chosen[0]->scan_rels) {
+      const Str prod_rel = AllocateUniquePlanAlias(src_rel + "$cse", &cse_seq,
+                                                   memo, rctx, schemas);
+      if (!memo.CloneBaseRelationMeta(src_rel, prod_rel)) {
+        cloned_all = false;
+        break;
+      }
+      if (const auto tit = rctx.tables.find(src_rel);
+          tit != rctx.tables.end()) {
+        rctx.tables.try_emplace(prod_rel, tit->second);
+      }
+      if (const auto sit = rctx.statistics.find(src_rel);
+          sit != rctx.statistics.end()) {
+        rctx.statistics.try_emplace(prod_rel, sit->second);
+      }
+      if (const auto scit = schemas->find(src_rel); scit != schemas->end()) {
+        schemas->try_emplace(prod_rel, scit->second);
+      }
+      if (const auto pit = rel_to_phys->find(src_rel);
+          pit != rel_to_phys->end()) {
+        rel_to_phys->try_emplace(prod_rel, pit->second);
+      }
+      prod_alias_map.emplace(src_rel, prod_rel);
+      prod_scan_rels.push_back(prod_rel);
+    }
+    if (!cloned_all) {
+      break;
+    }
+
     const plan_ir::CteId cid = memo.MutableCtes().Register(plan_ir::CteMeta{
         .name = "$cse_" + std::to_string(memo.Ctes().Count()),
     });
     const Str cte_name = memo.Ctes().Find(cid)->name;
-    const Str& src_rel = chosen[0]->rel;
-    const Str prod_rel = AllocateUniquePlanAlias(src_rel + "$cse", &cse_seq,
-                                                 memo, rctx, schemas);
-    if (!memo.CloneBaseRelationMeta(src_rel, prod_rel)) {
-      break;
-    }
-    if (const auto tit = rctx.tables.find(src_rel); tit != rctx.tables.end()) {
-      rctx.tables.try_emplace(prod_rel, tit->second);
-    }
-    if (const auto sit = rctx.statistics.find(src_rel);
-        sit != rctx.statistics.end()) {
-      rctx.statistics.try_emplace(prod_rel, sit->second);
-    }
-    if (const auto scit = schemas->find(src_rel); scit != schemas->end()) {
-      schemas->try_emplace(prod_rel, scit->second);
-    }
 
     auto prod_body = CloneLogicalNode(**chosen[0]->slot);
-    RewriteLogicalNodeAliases(*prod_body, {{src_rel, prod_rel}});
-    const bool keeps_scan_keys = prod_body->expr.operation == Op::kScan;
-    const Schema prod_sc =
-        InferLogicalNodeSchema(*prod_body, *schemas, memo.Ctes());
+    RewriteLogicalNodeAliases(*prod_body, prod_alias_map);
+    const bool keeps_scan_keys =
+        !is_multi && prod_body->expr.operation == Op::kScan;
+    Schema prod_sc = InferLogicalNodeSchema(*prod_body, *schemas, memo.Ctes());
+    if (is_multi && need_wrap_proj) {
+      if (prod_sc.ColumnCount() != multi_specs.size()) {
+        continue;
+      }
+      Nameds wrap_tl;
+      std::vector<Column> wrap_cols;
+      wrap_tl.reserve(multi_specs.size());
+      wrap_cols.reserve(multi_specs.size());
+      for (size_t ci = 0; ci < multi_specs.size(); ++ci) {
+        const Column& src_c = prod_sc.GetColumn(ci);
+        Column out_c = src_c.Projected(Col("", multi_specs[ci].out_name));
+        if (chosen[0]->has_outer_join) {
+          out_c = out_c.WithNotNull(false);
+        }
+        wrap_tl.emplace_back(multi_specs[ci].out_name,
+                             ColumnValueExp(src_c.Name()));
+        wrap_cols.push_back(std::move(out_c));
+      }
+      prod_sc = Schema("", std::move(wrap_cols));
+      prod_body = normalize::MakeUnaryLogicalNode(
+          LE{.operation = Op::kProjection,
+             .target_list = std::move(wrap_tl),
+             .output_schema = prod_sc},
+          std::move(prod_body), "cse_join_proj");
+    }
     if (auto* meta = memo.MutableCtes().MutableFind(cid)) {
       if (prod_sc.ColumnCount() > 0) {
         meta->output_schema = prod_sc;
@@ -6031,40 +6489,107 @@ void HoistImplicitCse(std::unique_ptr<normalize::LogicalNode>& root,
                                            .cte_id = cid},
                                         std::move(prod_body), "cse_prod");
 
-    for (const CseOcc* occ : chosen) {
-      claimed_slots.insert(occ->slot);
-      Schema cons_sc;
-      if (prod_sc.ColumnCount() > 0) {
-        cons_sc = BuildRelSchema(prod_sc, occ->rel, true, nullptr);
-        schemas->insert_or_assign(occ->rel, cons_sc);
-        plan_ir::ColumnRegistry& reg = memo.MutableColumns();
-        if (const auto to = reg.FindTableByAlias(occ->rel); to.has_value()) {
-          for (size_t ci = 0; ci < prod_sc.ColumnCount(); ++ci) {
-            const Column& col = prod_sc.GetColumn(ci);
-            if (!col.Name().name.empty()) {
-              (void)reg.RegisterColumn(*to, col.Name().name, occ->rel,
-                                       plan_ir::ColumnMeta::FromColumn(col));
+    if (!is_multi) {
+      for (const CseOcc* occ : chosen) {
+        const Str& rel = occ->scan_rels[0];
+        claimed_slots.insert(occ->slot);
+        Schema cons_sc;
+        if (prod_sc.ColumnCount() > 0) {
+          cons_sc = BuildRelSchema(prod_sc, rel, true, nullptr);
+          schemas->insert_or_assign(rel, cons_sc);
+          plan_ir::ColumnRegistry& reg = memo.MutableColumns();
+          if (const auto to = reg.FindTableByAlias(rel); to.has_value()) {
+            for (size_t ci = 0; ci < prod_sc.ColumnCount(); ++ci) {
+              const Column& col = prod_sc.GetColumn(ci);
+              if (!col.Name().name.empty()) {
+                (void)reg.RegisterColumn(*to, col.Name().name, rel,
+                                         plan_ir::ColumnMeta::FromColumn(col));
+              }
             }
           }
+        } else {
+          schemas->erase(rel);
         }
-      } else {
-        schemas->erase(occ->rel);
+        if (!keeps_scan_keys) {
+          if (uks.erase(rel) > 0) {
+            keys_dirty = true;
+          }
+          if (fks.erase(rel) > 0) {
+            keys_dirty = true;
+          }
+          rctx.statistics.erase(rel);
+        }
+        *occ->slot =
+            normalize::MakeLogicalNode(LE{.operation = Op::kCteConsumer,
+                                          .table = rel,
+                                          .output_schema = cons_sc,
+                                          .cte_name = cte_name,
+                                          .cte_id = cid},
+                                       {}, {rel}, "cse_cons");
       }
-      if (!keeps_scan_keys) {
-        if (uks.erase(occ->rel) > 0) {
-          keys_dirty = true;
+    } else {
+      for (const ValidatedMultiOcc& vm : valid_multi) {
+        const CseOcc* occ = vm.occ;
+        const Str cons_rel = AllocateUniquePlanAlias(
+            occ->scan_rels[0] + "$cse_j", &cse_seq, memo, rctx, schemas);
+        if (!memo.RegisterAuxRelation(cons_rel)) {
+          continue;
         }
-        if (fks.erase(occ->rel) > 0) {
-          keys_dirty = true;
+        claimed_slots.insert(occ->slot);
+        const Schema cons_sc = BuildRelSchema(prod_sc, cons_rel, true, nullptr);
+        schemas->insert_or_assign(cons_rel, cons_sc);
+        // Rewrite expressions on ancestors from occ up to its projection
+        // boundary so every reference to occ's joined relations points to
+        // cons_rel.
+        for (size_t pi = occ->path.size() - 1; pi-- > vm.boundary_path_idx;) {
+          normalize::LogicalNode& an = **occ->path[pi];
+          auto rw = [&](Expr& slot) {
+            if (slot) {
+              slot = *remap_expr_for_multi(remap_expr_for_multi, slot, vm.cmap,
+                                           cons_rel, nullptr);
+            }
+          };
+          rw(an.scan_filter);
+          if (an.expr.predicate) {
+            rw(*an.expr.predicate);
+          }
+          if (an.expr.demand_guard) {
+            rw(*an.expr.demand_guard);
+          }
+          for (Named& t : an.expr.target_list) {
+            if (an.expr.operation == Op::kProjection && t.name.empty() &&
+                IsCol(t.expression) &&
+                vm.cmap.occ_rels_low.contains(
+                    AsciiToLower(ColOf(t.expression).schema))) {
+              t.name = ColOf(t.expression).name;
+            }
+            rw(t.expression);
+          }
+          for (Expr& g : an.expr.grouping_sets) {
+            rw(g);
+          }
+          for (Expr& p : an.expr.partition_by) {
+            rw(p);
+          }
+          an.is_base_group = false;
         }
-        rctx.statistics.erase(occ->rel);
+        for (const Str& old_rel : occ->scan_rels) {
+          if (uks.erase(old_rel) > 0) {
+            keys_dirty = true;
+          }
+          if (fks.erase(old_rel) > 0) {
+            keys_dirty = true;
+          }
+        }
+        *occ->slot =
+            normalize::MakeLogicalNode(LE{.operation = Op::kCteConsumer,
+                                          .table = cons_rel,
+                                          .output_schema = cons_sc,
+                                          .cte_name = cte_name,
+                                          .cte_id = cid},
+                                       {}, {cons_rel}, "cse_cons");
       }
-      *occ->slot = normalize::MakeLogicalNode(LE{.operation = Op::kCteConsumer,
-                                                 .table = occ->rel,
-                                                 .output_schema = cons_sc,
-                                                 .cte_name = cte_name,
-                                                 .cte_id = cid},
-                                              {}, {occ->rel}, "cse_cons");
+      RefreshLogicalNodeRelations(*root);
     }
     claimed_slots.insert(lca_slot);
     Strs lca_rels = (*lca_slot)->relations;
@@ -6078,12 +6603,14 @@ void HoistImplicitCse(std::unique_ptr<normalize::LogicalNode>& root,
     ++hoisted;
   }
   if (hoisted > 0) {
+    RefreshLogicalNodeRelations(*root);
     memo.SetTableSchemas(*schemas);
     if (keys_dirty) {
       memo.SetTableUniqueKeys(std::move(uks));
       memo.SetTableForeignKeys(std::move(fks));
     }
   }
+  return hoisted;
 }
 
 std::unordered_map<Str, double> CollectMeasuredColumnNdvs(
@@ -6339,6 +6866,38 @@ StatusOr<LogicalOptimizeResult> Optimizer::OptimizeLogical(
         query.tree.root.get(), search_sc, opts.expression_rules,
         /*inside_nullable=*/false, *vr, *pr, &pred_no_not_cmp);
   }
+  // Hoist identical disjoint single-relation or multi-table join subtrees into
+  // candidate Orca CTEs BEFORE Stage 1b so hoisted CTEs benefit from column
+  // pruning, disjunctive predicate pushdown, and Cascades sharing vs inlining.
+  const auto run_implicit_cse = [&]() -> size_t {
+    if (has_samples ||
+        opts.disabled_rbo_passes.contains("simplify_setops_unnest_cte")) {
+      return 0;
+    }
+    const size_t hoisted =
+        HoistImplicitCse(query.tree.root, memo, rctx, &rel_to_phys, &schemas);
+    if (hoisted > 0) {
+      SyncMemoColumnRegistry(memo, schemas, rel_to_phys, query.tree.root.get(),
+                             &seen_synth);
+      search_sc = Schema{};
+      Strs sorted_rels;
+      sorted_rels.reserve(schemas.size());
+      for (const auto& [rel, _] : schemas) {
+        sorted_rels.push_back(rel);
+      }
+      rg::sort(sorted_rels);
+      for (const Str& rel : sorted_rels) {
+        const Schema& sc = schemas.at(rel);
+        const bool qualify_base = rctx.tables.contains(rel);
+        Schema rel_sc =
+            qualify_base ? BuildRelSchema(sc, rel, true, nullptr) : sc;
+        search_sc = search_sc.ColumnCount() == 0 ? std::move(rel_sc)
+                                                 : (search_sc + rel_sc);
+      }
+    }
+    return hoisted;
+  };
+  (void)run_implicit_cse();
   bool used_snapshot_proof = false;
   auto make_rbo_opts = [&]() {
     normalize::RboOptions rbo_opts;
@@ -6423,6 +6982,25 @@ StatusOr<LogicalOptimizeResult> Optimizer::OptimizeLogical(
   // Memo table schemas never retain dropped projection columns.
   RefreshPrunedCteMetadata(*query.tree.root, memo, &schemas);
 
+  // If Stage 1b decorrelated Apply subqueries, re-run implicit CSE hoisting to
+  // catch repeated subtrees newly exposed outside kApply barriers, then run
+  // Stage 1b so those hoisted CTEs also benefit from CTE optimization.
+  if (rg::any_of(rbo_stats,
+                 [](const normalize::PassStats& ps) {
+                   return ps.rewrites > 0 && ps.name == "apply_decorrelate";
+                 }) &&
+      run_implicit_cse() > 0) {
+    Opt<ScopedActiveRewriteSchema> rbo_schema_guard;
+    if (search_sc.ColumnCount() > 0) {
+      rbo_schema_guard.emplace(&search_sc);
+    }
+    normalize::RboOptions rbo_opts = make_rbo_opts();
+    ASSIGN_OR_RETURN(std::vector<normalize::PassStats>, s1b_stats,
+                     normalize::NormalizeLogicalTree(query.tree, rbo_opts));
+    rbo_stats.insert(rbo_stats.end(), s1b_stats.begin(), s1b_stats.end());
+    RefreshPrunedCteMetadata(*query.tree.root, memo, &schemas);
+  }
+
   // Register any Orca CTEs newly emitted by Stage 1b RBO (e.g. shared D-join
   // CTEs from S7) without touching pre-existing CTE metadata.
   if (memo.Ctes().Count() > ctes_before_rbo) {
@@ -6434,13 +7012,6 @@ StatusOr<LogicalOptimizeResult> Optimizer::OptimizeLogical(
   // $djoin_*, $magic_d_*).
   RegisterTreeSyntheticColumns(query.tree.root.get(), schemas,
                                &memo.MutableColumns(), &seen_synth);
-
-  // Hoist identical disjoint single-relation subtrees into candidate Orca CTEs
-  // so Cascades cost-compares sharing against independent evaluation.
-  if (!has_samples &&
-      !opts.disabled_rbo_passes.contains("simplify_setops_unnest_cte")) {
-    HoistImplicitCse(query.tree.root, memo, rctx, rel_to_phys, &schemas);
-  }
 
   // Bind per-site Orca CTE inlining callback for surviving multi-ref / CSE
   // kCteAnchor nodes when `cte_inline_consumer` is enabled.
