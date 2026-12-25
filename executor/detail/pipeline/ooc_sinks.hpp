@@ -851,6 +851,8 @@ class PipelineJoinHashIndex {
   struct Int64Slots {
     const FlatAoS16Slot* slots;
     size_t mask;
+    // Non-null when `Swiss16` 16-way H2 tag-match probing is active.
+    const uint8_t* ctrl{nullptr};
   };
   struct DirectInt64View {
     DirectMode mode{DirectMode::kNone};
@@ -929,7 +931,7 @@ class PipelineJoinHashIndex {
   Status BuildIntegers(size_t n, size_t dop, RuntimeFilterBuilder* rf_builder,
                        PipelineContext* ctx, KeyAt key_at, bool existence_only,
                        bool* has_null_out, size_t* distinct_out,
-                       bool reverse_insert);
+                       bool reverse_insert, const int64_t* flat_keys = nullptr);
   [[nodiscard]] bool SlotKeyEquals(size_t slot,
                                    std::string_view byte_key) const;
   void Grow();
@@ -949,6 +951,7 @@ class PipelineJoinHashIndex {
   size_t mask_{0};
   size_t occupied_slots_{0};
   bool unique_keys_{true};
+  bool swiss16_int64_{false};
   std::vector<Entry> entries_;
   std::string arena_;
   std::vector<LowProbe::Slice> slot_byte_keys_;

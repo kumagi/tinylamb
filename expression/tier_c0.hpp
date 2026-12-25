@@ -116,6 +116,66 @@ void ComputeIndexedKeyBoundaryMask(const uint8_t* keys, const uint32_t* order,
                                                uint32_t* out_probe,
                                                uint32_t* out_build) noexcept;
 
+// F1/L15: Tier C0 reference for `StageProgram::BuildHtProbe(kFlatAoS16,
+// kFirstHitExpand)`. Emits the first hit `(i, entries[head].row)` for every
+// matching lane `i` in `[begin, begin + count)` and appends `(i, next)` to
+// `(out_cont_probe, out_cont_next)` whenever `entries[head].next != SIZE_MAX`.
+// Returns the number of first-hit pairs written; sets `*out_cont_count`.
+[[nodiscard]] size_t ProbeFlatAoS16FirstHitTierC0(
+    const FlatAoS16Slot* slots, size_t mask, const int64_t* keys, size_t begin,
+    size_t count, const LowProbe::Entry* entries, uint32_t* out_probe,
+    uint32_t* out_build, uint32_t* out_cont_probe, uint64_t* out_cont_next,
+    size_t* out_cont_count) noexcept;
+
+// F1/L15: Tier C0 reference for `StageProgram::BuildHtProbe(kDirectArray,
+// kPairs | kFirstHitExpand)`. When `entries == nullptr`, `heads[off]` is the
+// unique build row (`*out_cont_count = 0`); when `entries != nullptr`, emits
+// `entries[h].row` and appends `(i, entries[h].next)` when non-empty.
+[[nodiscard]] size_t ProbeDirectArrayPairsTierC0(
+    const uint32_t* heads, int64_t min_key, uint64_t span_minus_1,
+    const int64_t* keys, size_t begin, size_t count,
+    const LowProbe::Entry* entries, uint32_t* out_probe, uint32_t* out_build,
+    uint32_t* out_cont_probe, uint64_t* out_cont_next,
+    size_t* out_cont_count) noexcept;
+
+// F1: Tier C0 reference for `StageProgram::BuildHtProbe(kBitset, kPairs)`.
+// Emits probe ordinals `i` in `[begin, begin + count)` whose bitset membership
+// matches `!invert_anti` (false = Semi, true = Anti).
+[[nodiscard]] size_t ProbeBitsetTierC0(const uint64_t* bits, int64_t min_key,
+                                       uint64_t span_minus_1,
+                                       const int64_t* keys, size_t begin,
+                                       size_t count, bool invert_anti,
+                                       uint32_t* out_probe) noexcept;
+
+// F1: Tier C0 reference for `StageProgram::BuildHtProbe(kSingleton, kPairs)`.
+[[nodiscard]] size_t ProbeSingletonPairsTierC0(int64_t skey, uint32_t srow,
+                                               const int64_t* keys,
+                                               size_t begin, size_t count,
+                                               uint32_t* out_probe,
+                                               uint32_t* out_build) noexcept;
+
+// F1/K12: Tier C0 reference for `StageProgram::BuildHtProbe(kSwiss16, kHeads)`.
+// 16-slot group probing over `SwissGroup16` `ctrl[0..mask]` + `FlatAoS16Slot`.
+[[nodiscard]] size_t ProbeSwiss16OneTierC0(const uint8_t* ctrl,
+                                           const FlatAoS16Slot* slots,
+                                           size_t mask, uint64_t hash,
+                                           int64_t needle) noexcept;
+void ProbeSwiss16HeadsTierC0(const uint8_t* ctrl, const FlatAoS16Slot* slots,
+                             size_t mask, const int64_t* keys, size_t count,
+                             size_t* out_heads) noexcept;
+
+// F2: Tier C0 reference for `StageProgram::BuildHtInsertBuild(kFlatAoS16)`.
+// Links partition entries `[begin, end)` (whose row indices are stored in
+// `entries[i].row`) from `flat_keys` into `slots` with bucket boundary `limit`
+// (`0` = unbounded). Writes newly occupied slot count, duplicate flag, and
+// singly-linked deferred overflow chain head (`SIZE_MAX` if none).
+void InsertBuildFlatAoS16TierC0(FlatAoS16Slot* slots, size_t mask,
+                                LowProbe::Entry* entries,
+                                const int64_t* flat_keys, size_t begin,
+                                size_t end, size_t limit, bool dedup,
+                                size_t* out_occupied, bool* out_duplicate,
+                                size_t* out_deferred_head) noexcept;
+
 }  // namespace tinylamb
 
 #endif  // TINYLAMB_EXPRESSION_TIER_C0_HPP

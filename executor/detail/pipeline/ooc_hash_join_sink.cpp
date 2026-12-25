@@ -43,6 +43,7 @@
 #include "expression/column_value.hpp"
 #include "expression/jit.hpp"
 #include "expression/stage_opt.hpp"
+#include "expression/tier_c0.hpp"
 #include "expression/unary_expression.hpp"
 #include "table/pax_chunk/pax_chunk.hpp"
 #include "transaction/transaction.hpp"
@@ -3332,15 +3333,28 @@ StatusOr<bool> TryProbeInt64Batch(
   // F1/L7: the compiled probe stage (16-row group prefetch beyond L2) replaces
   // both C++ hot loops; Tier C0 `ProbeFlatAoS16Batch` / AMAC serve LLVM-OFF
   // builds and the async tier-up window.
+  const bool want_ht_jit = !all_null_col &&
+                           key_col.encoding != TileEncoding::kConst &&
+                           (batched || use_direct);
   const std::optional<JitHtProbeStage> ht_jit =
-      batched ? JitHtProbeStage::Acquire() : std::nullopt;
+      want_ht_jit ? JitHtProbeStage::Acquire() : std::nullopt;
+  const bool use_swiss16 = slots.ctrl != nullptr;
   auto find = [&](size_t r) {
     if (batched && r >= end) {
       begin = r;
       if (!may_skip) {
         end = r + std::min(n - r, matches.size());
         const size_t cnt = end - begin;
-        if (ht_jit) {
+        if (use_swiss16) {
+          if (ht_jit) {
+            ht_jit->ProbeSwiss16Heads(slots.ctrl, slots.slots, slots.mask,
+                                      flat_ints + begin, cnt, matches.data());
+            stats.ht_probe_llvm_rows += cnt;
+          } else {
+            ProbeSwiss16HeadsTierC0(slots.ctrl, slots.slots, slots.mask,
+                                    flat_ints + begin, cnt, matches.data());
+          }
+        } else if (ht_jit) {
           ht_jit->ProbeHeads(slots.slots, slots.mask, flat_ints + begin, cnt,
                              matches.data());
           stats.ht_probe_llvm_rows += cnt;
@@ -3373,7 +3387,18 @@ StatusOr<bool> TryProbeInt64Batch(
           ++live_count;
         }
         end = j;
-        if (ht_jit) {
+        if (use_swiss16) {
+          if (ht_jit) {
+            ht_jit->ProbeSwiss16Heads(slots.ctrl, slots.slots, slots.mask,
+                                      live_keys.data(), live_count,
+                                      matches.data());
+            stats.ht_probe_llvm_rows += live_count;
+          } else {
+            ProbeSwiss16HeadsTierC0(slots.ctrl, slots.slots, slots.mask,
+                                    live_keys.data(), live_count,
+                                    matches.data());
+          }
+        } else if (ht_jit) {
           ht_jit->ProbeHeads(slots.slots, slots.mask, live_keys.data(),
                              live_count, matches.data());
           stats.ht_probe_llvm_rows += live_count;
@@ -3531,13 +3556,41 @@ StatusOr<bool> TryProbeInt64Batch(
     return true;
   }
 
-  const bool fast_unique_i64 =
-      unique_keys && !is_semi && !is_anti && !is_mark && !encode && !check_rf &&
+  const bool fast_bitset_i64 =
+      direct.mode == PipelineJoinHashIndex::DirectMode::kBitset &&
+      (is_semi || is_anti) && !is_null_aware_anti && !encode && !check_rf &&
       !all_null_col && !col_has_nulls && probe_sel == nullptr && flat_i64 &&
-      *ccur == kNil &&
+      *ccur == kNil;
+  const bool fast_unique_i64 =
+      !fast_bitset_i64 && unique_keys && !is_semi && !is_anti && !is_mark &&
+      !encode && !check_rf && !all_null_col && !col_has_nulls &&
+      probe_sel == nullptr && flat_i64 && *ccur == kNil && !use_swiss16 &&
       (direct.mode == PipelineJoinHashIndex::DirectMode::kArray ||
        use_singleton || batched);
-  if (fast_unique_i64) {
+  // L15 First-Hit Expand split: probe all rows in the compiled loop, emit 1:1
+  // hits inline, and route only 1:N chains (`next != kNil`) to continuation.
+  const bool fast_first_hit_i64 =
+      !fast_bitset_i64 && !fast_unique_i64 && !unique_keys && !is_semi &&
+      !is_anti && !is_mark && !encode && !check_rf && !all_null_col &&
+      !col_has_nulls && probe_sel == nullptr && flat_i64 && *ccur == kNil &&
+      !use_swiss16 &&
+      (direct.mode == PipelineJoinHashIndex::DirectMode::kArray || batched);
+  if (fast_bitset_i64) {
+    const size_t take = std::min(cap, n - start_r);
+    psel->resize(take);
+    const size_t out_n =
+        ht_jit ? ht_jit->ProbeBitset(direct.bits, direct.min_key,
+                                     direct.span_minus_1, flat_ints, start_r,
+                                     take, is_anti, psel->data())
+               : ProbeBitsetTierC0(direct.bits, direct.min_key,
+                                   direct.span_minus_1, flat_ints, start_r,
+                                   take, is_anti, psel->data());
+    if (ht_jit) stats.ht_probe_llvm_rows += take;
+    psel->resize(out_n);
+    *rcur = start_r + take;
+    actual_probe = take;
+    if (count_small && is_semi) df_rej = take - out_n;
+  } else if (fast_unique_i64) {
     const size_t take = std::min(cap, n - start_r);
     psel->resize(take);
     bsel->resize(take);
@@ -3545,33 +3598,24 @@ StatusOr<bool> TryProbeInt64Batch(
     uint32_t* __restrict bs = bsel->data();
     size_t out_n = 0;
     if (direct.mode == PipelineJoinHashIndex::DirectMode::kArray) {
-      const int64_t* __restrict keys = flat_ints + start_r;
-      const uint64_t min_u = static_cast<uint64_t>(direct.min_key);
-      const uint64_t span_m1 = direct.span_minus_1;
-      const uint32_t* __restrict heads = direct.heads;
-      for (size_t i = 0; i < take; ++i) {
-        const uint64_t off = static_cast<uint64_t>(keys[i]) - min_u;
-        if (off <= span_m1) {
-          const uint32_t h = heads[off];
-          if (h != PipelineJoinHashIndex::kDirectNil) {
-            ps[out_n] = static_cast<uint32_t>(start_r + i);
-            bs[out_n] = h;
-            ++out_n;
-          }
-        }
-      }
+      out_n = ht_jit ? ht_jit->ProbeDirectArrayPairs(
+                           direct.heads, direct.min_key, direct.span_minus_1,
+                           flat_ints, start_r, take, nullptr, ps, bs, nullptr,
+                           nullptr, nullptr)
+                     : ProbeDirectArrayPairsTierC0(
+                           direct.heads, direct.min_key, direct.span_minus_1,
+                           flat_ints, start_r, take, nullptr, ps, bs, nullptr,
+                           nullptr, nullptr);
+      if (ht_jit) stats.ht_probe_llvm_rows += take;
     } else if (use_singleton) {
-      const int64_t* __restrict keys = flat_ints + start_r;
-      const int64_t skey = singleton->key;
       const uint32_t srow =
           static_cast<uint32_t>(index.RowIndex(singleton->entry));
-      for (size_t i = 0; i < take; ++i) {
-        if (keys[i] == skey) {
-          ps[out_n] = static_cast<uint32_t>(start_r + i);
-          bs[out_n] = srow;
-          ++out_n;
-        }
-      }
+      out_n = ht_jit
+                  ? ht_jit->ProbeSingletonPairs(singleton->key, srow, flat_ints,
+                                                start_r, take, ps, bs)
+                  : ProbeSingletonPairsTierC0(singleton->key, srow, flat_ints,
+                                              start_r, take, ps, bs);
+      if (ht_jit) stats.ht_probe_llvm_rows += take;
     } else if (ht_jit) {
       out_n = ht_jit->ProbePairs(slots.slots, slots.mask, flat_ints, start_r,
                                  take, index.EntriesData(), ps, bs);
@@ -3608,9 +3652,99 @@ StatusOr<bool> TryProbeInt64Batch(
     *rcur = start_r + take;
     actual_probe = take;
     if (count_small) df_rej = take - out_n;
+  } else if (fast_first_hit_i64) {
+    constexpr size_t kFhWindow = 256;
+    std::array<uint32_t, kFhWindow> fh_p;
+    std::array<uint32_t, kFhWindow> fh_b;
+    std::array<uint32_t, kFhWindow> cont_p;
+    std::array<uint64_t, kFhWindow> cont_next;
+    while (*rcur < n && psel->size() < cap) {
+      const size_t win_start = *rcur;
+      const size_t win =
+          std::min<size_t>({cap - psel->size(), n - win_start, kFhWindow});
+      size_t cont_n = 0;
+      size_t fh_n = 0;
+      if (direct.mode == PipelineJoinHashIndex::DirectMode::kArray) {
+        fh_n = ht_jit ? ht_jit->ProbeDirectArrayPairs(
+                            direct.heads, direct.min_key, direct.span_minus_1,
+                            flat_ints, win_start, win, index.EntriesData(),
+                            fh_p.data(), fh_b.data(), cont_p.data(),
+                            cont_next.data(), &cont_n)
+                      : ProbeDirectArrayPairsTierC0(
+                            direct.heads, direct.min_key, direct.span_minus_1,
+                            flat_ints, win_start, win, index.EntriesData(),
+                            fh_p.data(), fh_b.data(), cont_p.data(),
+                            cont_next.data(), &cont_n);
+      } else {
+        fh_n = ht_jit ? ht_jit->ProbeFirstHitExpand(
+                            slots.slots, slots.mask, flat_ints, win_start, win,
+                            index.EntriesData(), fh_p.data(), fh_b.data(),
+                            cont_p.data(), cont_next.data(), &cont_n)
+                      : ProbeFlatAoS16FirstHitTierC0(
+                            slots.slots, slots.mask, flat_ints, win_start, win,
+                            index.EntriesData(), fh_p.data(), fh_b.data(),
+                            cont_p.data(), cont_next.data(), &cont_n);
+        if (native) {
+          stats.jit_probe_batches +=
+              (win + kProbeBatchSize - 1U) / kProbeBatchSize;
+        }
+      }
+      if (ht_jit) stats.ht_probe_llvm_rows += win;
+      if (cont_n == 0) {
+        // 1:1 path: every matching lane in this window had a single build row.
+        psel->insert(psel->end(), fh_p.data(), fh_p.data() + fh_n);
+        bsel->insert(bsel->end(), fh_b.data(), fh_b.data() + fh_n);
+        *rcur = win_start + win;
+        actual_probe += win;
+        if (count_small) df_rej += win - fh_n;
+        continue;
+      }
+      // 1:N continuation region: preserve exact row order, `cap`, and resume
+      // state (`*rcur`, `*ccur`).
+      size_t ci = 0;
+      size_t consumed_rows = win;
+      size_t matched_in_win = fh_n;
+      for (size_t k = 0; k < fh_n; ++k) {
+        if (psel->size() >= cap) {
+          consumed_rows = static_cast<size_t>(fh_p[k]) - win_start;
+          matched_in_win = k;
+          *rcur = fh_p[k];
+          *ccur = kNil;
+          break;
+        }
+        const uint32_t pr = fh_p[k];
+        psel->push_back(pr);
+        bsel->push_back(fh_b[k]);
+        if (ci < cont_n && cont_p[ci] == pr) {
+          size_t entry = static_cast<size_t>(cont_next[ci++]);
+          while (entry != kNil && psel->size() < cap) {
+            psel->push_back(pr);
+            bsel->push_back(static_cast<uint32_t>(index.RowIndex(entry)));
+            entry = index.ChainNext(entry);
+          }
+          if (entry != kNil) {
+            consumed_rows = static_cast<size_t>(pr) - win_start + 1U;
+            matched_in_win = k + 1U;
+            *rcur = pr;
+            *ccur = entry;
+            break;
+          }
+        }
+      }
+      if (*ccur == kNil && consumed_rows == win) {
+        *rcur = win_start + win;
+      }
+      actual_probe += consumed_rows;
+      if (count_small && consumed_rows >= matched_in_win) {
+        df_rej += consumed_rows - matched_in_win;
+      }
+      if (*ccur != kNil) break;
+    }
   }
 
-  while (!fast_unique_i64 && *rcur < n && psel->size() < cap) {
+  const bool fast_handled =
+      fast_bitset_i64 || fast_unique_i64 || fast_first_hit_i64;
+  while (!fast_handled && *rcur < n && psel->size() < cap) {
     const size_t r = *rcur;
     size_t entry = *ccur;
     if (entry == kNil) {
@@ -5712,6 +5846,7 @@ void PipelineJoinHashIndex::Init(KeyMode mode, size_t expected_entries) {
   mask_ = slots - 1;
   occupied_slots_ = 0;
   unique_keys_ = true;
+  swiss16_int64_ = false;
   entries_.reserve(expected_entries);
 }
 
@@ -5811,14 +5946,17 @@ Status PipelineJoinHashIndex::BuildInt64Parallel(
         return flat_ints != nullptr ? flat_ints[pr]
                                     : tile_detail::ReadIntPhysical(col, pr);
       },
-      existence_only, has_null_out, distinct_out, reverse_insert);
+      existence_only, has_null_out, distinct_out, reverse_insert,
+      (flat_ints != nullptr && sel == nullptr && !has_nulls && !all_null)
+          ? flat_ints
+          : nullptr);
 }
 
 template <class KeyAt>
 Status PipelineJoinHashIndex::BuildIntegers(
     size_t n, size_t dop, RuntimeFilterBuilder* rf_builder,
     PipelineContext* ctx, KeyAt key_at, bool existence_only, bool* has_null_out,
-    size_t* distinct_out, bool reverse_insert) {
+    size_t* distinct_out, bool reverse_insert, const int64_t* flat_keys) {
   RETURN_IF_FAIL(CheckOocCancel(ctx));
   if (distinct_out != nullptr) *distinct_out = 0;
   if (n == 0) {
@@ -6192,6 +6330,67 @@ Status PipelineJoinHashIndex::BuildIntegers(
   }
   Init(KeyMode::kInt64, n);
   const size_t cap = int_slots_.size();
+  // K12 Swiss16 Pareto-dominance path: for large sparse existence-only
+  // (Semi/Anti/Mark) INT64 tables exceeding L2 where DirectBitset/DirectArray
+  // did not fit, 1B/slot control tags let `<16 x i8>` SIMD reject misses
+  // without faulting the 16x-larger `int_slots_` cache lines.
+  if (existence_only && cap >= 4096U) {
+    if (RunAllocSafe([&] {
+          byte_ctrl_.assign(cap, SwissGroup16::kEmpty);
+        }).ok()) {
+      swiss16_int64_ = true;
+      constexpr size_t kGroupMask = ~(SwissGroup16::kWidth - 1U);
+      for (size_t r = 0; r < n; ++r) {
+        RETURN_IF_FAIL(PollCancel(ctx, r));
+        auto key = key_at(r);
+        if (!key) {
+          if (has_null_out != nullptr) *has_null_out = true;
+          if (rf_builder != nullptr) rf_builder->ObserveNull();
+          continue;
+        }
+        const int64_t k = *key;
+        const uint64_t h = HashInt64(k);
+        const uint8_t tag = HashSpec::Tag7(h);
+        const size_t start = HashSpec::Bucket(h, mask_) & kGroupMask;
+        size_t group = start;
+        bool exists = false;
+        size_t dst = SIZE_MAX;
+        for (;;) {
+          uint16_t hits = SwissGroup16::MatchTag(&byte_ctrl_[group], tag);
+          while (hits != 0U) {
+            const size_t idx =
+                group + static_cast<size_t>(std::countr_zero(hits));
+            if (int_slots_[idx].key == k) {
+              exists = true;
+              break;
+            }
+            hits &= static_cast<uint16_t>(hits - 1U);
+          }
+          if (exists) break;
+          const uint16_t emp = SwissGroup16::MatchEmpty(&byte_ctrl_[group]);
+          if (emp != 0U) {
+            dst = group + static_cast<size_t>(std::countr_zero(emp));
+            break;
+          }
+          group = (group + SwissGroup16::kWidth) & mask_;
+          if (group == start) break;
+        }
+        if (exists || dst == SIZE_MAX) continue;
+        const size_t entry = entries_.size();
+        entries_.push_back(Entry{.row = r, .next = kNil});
+        int_slots_[dst] = {.key = k, .head = static_cast<uint64_t>(entry)};
+        byte_ctrl_[dst] = tag;
+        ++occupied_slots_;
+        if (occupied_slots_ == 1) {
+          singleton_key_ = k;
+          singleton_entry_ = entry;
+        }
+        if (rf_builder != nullptr) rf_builder->Observe(k);
+      }
+      if (distinct_out != nullptr) *distinct_out = occupied_slots_;
+      return Status::kSuccess;
+    }
+  }
   constexpr size_t kParts = 64;
   struct Range {
     size_t cursor{}, end{};
@@ -6204,6 +6403,59 @@ Status PipelineJoinHashIndex::BuildIntegers(
   const size_t bytes = workers * sizeof(Writer);
   if (cap < kParts * 16 || workers <= 1 ||
       (ctx && !ctx->grant.TryConsume(bytes))) {
+    if (flat_keys != nullptr && n > 0 && n * 10 < cap * 7) {
+      // F2: 1T compiled `ht.insert_build` over flat non-null INT64 keys
+      // (preserving `reverse_insert` chain order via entry row assignment).
+      entries_.resize(n);
+      for (size_t step = 0; step < n; ++step) {
+        entries_[step] =
+            Entry{.row = reverse_insert ? (n - 1U - step) : step, .next = kNil};
+      }
+      size_t occ = 0;
+      bool dup = false;
+      size_t deferred = kNil;
+      const auto build_jit = JitHtProbeStage::Acquire();
+      constexpr size_t kBuildChunk = 8192;
+      for (size_t off = 0; off < n; off += kBuildChunk) {
+        RETURN_IF_FAIL(CheckOocCancel(ctx));
+        const size_t chunk_end = std::min(n, off + kBuildChunk);
+        size_t chunk_occ = 0;
+        bool chunk_dup = false;
+        size_t chunk_def = kNil;
+        if (build_jit) {
+          build_jit->InsertBuildFlatAoS16(
+              int_slots_.data(), mask_, entries_.data(), flat_keys, off,
+              chunk_end, /*limit=*/0, existence_only, &chunk_occ, &chunk_dup,
+              &chunk_def);
+        } else {
+          InsertBuildFlatAoS16TierC0(int_slots_.data(), mask_, entries_.data(),
+                                     flat_keys, off, chunk_end, /*limit=*/0,
+                                     existence_only, &chunk_occ, &chunk_dup,
+                                     &chunk_def);
+        }
+        occ += chunk_occ;
+        dup |= chunk_dup;
+        if (chunk_def != kNil) deferred = chunk_def;
+      }
+      if (deferred != kNil) return StatusCode::kCorrupt;
+      occupied_slots_ = occ;
+      if (dup && !existence_only) unique_keys_ = false;
+      if (occupied_slots_ == 1 && unique_keys_) {
+        singleton_key_ = flat_keys[entries_[0].row];
+        singleton_entry_ = 0;
+      }
+      if (distinct_out != nullptr) *distinct_out = occupied_slots_;
+      if (rf_builder != nullptr) {
+        rf_builder->Reserve(occupied_slots_);
+        for (size_t s = 0; s < cap; ++s) {
+          RETURN_IF_FAIL(PollCancel(ctx, s));
+          if (int_slots_[s].head != FlatAoS16Slot::kEmpty) {
+            rf_builder->Observe(int_slots_[s].key);
+          }
+        }
+      }
+      return Status::kSuccess;
+    }
     for (size_t step = 0; step < n; ++step) {
       RETURN_IF_FAIL(PollCancel(ctx, step));
       const size_t r = reverse_insert ? (n - 1 - step) : step;
@@ -6308,12 +6560,32 @@ Status PipelineJoinHashIndex::BuildIntegers(
     return LinkInt64Inline(int_slots_.data(), mask_, entries_.data(), i, row,
                            hash, *key, limit, existence_only);
   };
+  // F2: compiled `ht.insert_build` over flat non-null INT64 keys with L7
+  // write-intent prefetch; Tier C0 `InsertBuildFlatAoS16TierC0` serves
+  // LLVM-OFF and async tier-up.
+  const std::optional<JitHtProbeStage> build_jit =
+      flat_keys != nullptr ? JitHtProbeStage::Acquire() : std::nullopt;
   std::atomic<size_t> next_p{0};
   RETURN_IF_FAIL(phase([&](size_t) -> Status {
     for (;;) {
       const size_t p = next_p.fetch_add(1, std::memory_order_relaxed);
       if (p >= kParts) return Status::kSuccess;
+      RETURN_IF_FAIL(CheckOocCancel(ctx));
       auto& owner = owners[p];
+      if (flat_keys != nullptr) {
+        if (build_jit) {
+          build_jit->InsertBuildFlatAoS16(
+              int_slots_.data(), mask_, entries_.data(), flat_keys, base[p],
+              base[p + 1], (p + 1) * part_size, existence_only, &owner.occupied,
+              &owner.duplicate, &owner.deferred);
+        } else {
+          InsertBuildFlatAoS16TierC0(
+              int_slots_.data(), mask_, entries_.data(), flat_keys, base[p],
+              base[p + 1], (p + 1) * part_size, existence_only, &owner.occupied,
+              &owner.duplicate, &owner.deferred);
+        }
+        continue;
+      }
       auto* tail = &owner.deferred;
       for (size_t i = base[p]; i < base[p + 1]; ++i) {
         RETURN_IF_FAIL(PollCancel(ctx, i));
@@ -6384,6 +6656,10 @@ size_t PipelineJoinHashIndex::Find(uint64_t hash, int64_t int_key,
                : kNil;
   }
   if (mode_ == KeyMode::kInt64) {
+    if (swiss16_int64_) {
+      return ProbeSwiss16OneTierC0(byte_ctrl_.data(), int_slots_.data(), mask_,
+                                   hash, int_key);
+    }
     return ProbeFlatAoS16One(int_slots_.data(), mask_, hash, int_key);
   }
   return slots_[Bucket(hash, byte_key)];
@@ -6426,7 +6702,9 @@ size_t PipelineJoinHashIndex::RowIndex(size_t entry) const {
 
 PipelineJoinHashIndex::Int64Slots PipelineJoinHashIndex::ViewInt64Slots()
     const {
-  return {.slots = int_slots_.data(), .mask = mask_};
+  return {.slots = int_slots_.data(),
+          .mask = mask_,
+          .ctrl = swiss16_int64_ ? byte_ctrl_.data() : nullptr};
 }
 
 PipelineJoinHashIndex::DirectInt64View PipelineJoinHashIndex::ViewDirectInt64()

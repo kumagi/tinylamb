@@ -14374,6 +14374,260 @@ TEST(JitTest, F1HtProbeStageMatchesTierC0AcrossTiersSizesAndWrap) {
   }
 }
 
+TEST(JitTest, F1F2L15AllHtLayoutsFirstHitSwiss16AndInsertBuildParity) {
+  using Tier = jit_detail::JitCompileTier;
+  using Layout = StageProgram::HtLayout;
+  using Out = StageProgram::HtProbeOut;
+
+  for (const auto& [layout, out] : std::array<std::pair<Layout, Out>, 7>{{
+           {Layout::kFlatAoS16, Out::kHeads},
+           {Layout::kFlatAoS16, Out::kPairs},
+           {Layout::kFlatAoS16, Out::kFirstHitExpand},
+           {Layout::kDirectArray, Out::kFirstHitExpand},
+           {Layout::kBitset, Out::kPairs},
+           {Layout::kSingleton, Out::kPairs},
+           {Layout::kSwiss16, Out::kHeads},
+       }}) {
+    const StageProgram sp = StageProgram::BuildHtProbe(layout, out);
+    EXPECT_TRUE(sp.Valid());
+  }
+  EXPECT_TRUE(StageProgram::BuildHtInsertBuild(Layout::kFlatAoS16).Valid());
+
+  // 1. F2 InsertBuildFlatAoS16 + L15 ProbeFirstHitExpand (1:1 and 1:N chains).
+  constexpr size_t kCap = 256;
+  constexpr size_t kMask = kCap - 1U;
+  std::vector<int64_t> build_keys(160);
+  for (size_t i = 0; i < build_keys.size(); ++i) {
+    build_keys[i] = (i % 4 == 0)
+                        ? (static_cast<int64_t>(i / 4) * 1000003LL - 500)
+                        : (static_cast<int64_t>(i % 25) * 1000003LL - 500);
+  }
+  build_keys[0] = INT64_MIN;
+  build_keys[1] = INT64_MAX;
+  build_keys[2] = INT64_MIN;  // duplicate INT64_MIN chain
+  std::vector<int64_t> probe_keys(200);
+  std::mt19937_64 rng(2026);
+  for (size_t i = 0; i < probe_keys.size(); ++i) {
+    probe_keys[i] = (i % 3 == 0) ? build_keys[rng() % build_keys.size()]
+                                 : static_cast<int64_t>(rng());
+  }
+  probe_keys[0] = INT64_MIN;
+  probe_keys[1] = INT64_MAX;
+
+  auto run_all = [&](const std::optional<JitHtProbeStage>& jit,
+                     const std::string& label) {
+    // F2 InsertBuild parity (with both limit=0 and bounded limit + dedup).
+    for (const bool dedup : {false, true}) {
+      for (const size_t limit : {size_t{0}, size_t{64}}) {
+        std::vector<FlatAoS16Slot> slots_c0(kCap), slots_jit(kCap);
+        std::vector<LowProbe::Entry> ent_c0(build_keys.size()),
+            ent_jit(build_keys.size());
+        for (size_t i = 0; i < build_keys.size(); ++i) {
+          ent_c0[i] = {.row = i, .next = SIZE_MAX};
+          ent_jit[i] = {.row = i, .next = SIZE_MAX};
+        }
+        size_t occ_c0 = 0, def_c0 = SIZE_MAX;
+        bool dup_c0 = false;
+        InsertBuildFlatAoS16TierC0(slots_c0.data(), kMask, ent_c0.data(),
+                                   build_keys.data(), 0, build_keys.size(),
+                                   limit, dedup, &occ_c0, &dup_c0, &def_c0);
+        if (jit) {
+          size_t occ_j = 0, def_j = SIZE_MAX;
+          bool dup_j = false;
+          jit->InsertBuildFlatAoS16(slots_jit.data(), kMask, ent_jit.data(),
+                                    build_keys.data(), 0, build_keys.size(),
+                                    limit, dedup, &occ_j, &dup_j, &def_j);
+          EXPECT_EQ(occ_j, occ_c0) << label;
+          EXPECT_EQ(dup_j, dup_c0) << label;
+          EXPECT_EQ(def_j, def_c0) << label;
+          for (size_t s = 0; s < kCap; ++s) {
+            EXPECT_EQ(slots_jit[s].key, slots_c0[s].key) << label << " s=" << s;
+            EXPECT_EQ(slots_jit[s].head, slots_c0[s].head)
+                << label << " s=" << s;
+          }
+          for (size_t i = 0; i < ent_c0.size(); ++i) {
+            EXPECT_EQ(ent_jit[i].row, ent_c0[i].row) << label;
+            EXPECT_EQ(ent_jit[i].next, ent_c0[i].next) << label;
+          }
+        }
+        if (limit == 0 && !dedup && jit) {
+          std::vector<uint32_t> wp(probe_keys.size()), wb(probe_keys.size()),
+              wcp(probe_keys.size()), gp(probe_keys.size()),
+              gb(probe_keys.size()), gcp(probe_keys.size());
+          std::vector<uint64_t> wcn(probe_keys.size()), gcn(probe_keys.size());
+          size_t wc = 0, gc = 0;
+          const size_t wn = ProbeFlatAoS16FirstHitTierC0(
+              slots_c0.data(), kMask, probe_keys.data(), 5,
+              probe_keys.size() - 5, ent_c0.data(), wp.data(), wb.data(),
+              wcp.data(), wcn.data(), &wc);
+          const size_t gn = jit->ProbeFirstHitExpand(
+              slots_c0.data(), kMask, probe_keys.data(), 5,
+              probe_keys.size() - 5, ent_c0.data(), gp.data(), gb.data(),
+              gcp.data(), gcn.data(), &gc);
+          ASSERT_EQ(gn, wn) << label;
+          ASSERT_EQ(gc, wc) << label;
+          EXPECT_GT(gc, 0U);
+          for (size_t i = 0; i < gn; ++i) {
+            EXPECT_EQ(gp[i], wp[i]);
+            EXPECT_EQ(gb[i], wb[i]);
+          }
+          for (size_t i = 0; i < gc; ++i) {
+            EXPECT_EQ(gcp[i], wcp[i]);
+            EXPECT_EQ(gcn[i], wcn[i]);
+          }
+        }
+      }
+    }
+
+    // 2. DirectArray (unique + non-unique L15 continuation).
+    constexpr int64_t kMinK = -50;
+    constexpr uint64_t kSpanM1 = 199;
+    std::vector<uint32_t> da_heads(200, UINT32_MAX);
+    std::vector<LowProbe::Entry> da_ent;
+    for (int64_t k = -40; k <= 120; k += 3) {
+      const size_t off = static_cast<size_t>(k - kMinK);
+      const uint32_t e0 = static_cast<uint32_t>(da_ent.size());
+      da_ent.push_back({.row = e0 * 3U + 1U, .next = SIZE_MAX});
+      if (k % 2 == 0) {
+        const uint32_t e1 = static_cast<uint32_t>(da_ent.size());
+        da_ent.push_back({.row = e1 * 3U + 2U, .next = e0});
+        da_heads[off] = e1;
+      } else {
+        da_heads[off] = e0;
+      }
+    }
+    std::vector<int64_t> da_keys(180);
+    for (size_t i = 0; i < da_keys.size(); ++i) {
+      da_keys[i] = static_cast<int64_t>(i) - 60;
+    }
+    da_keys[0] = INT64_MIN;
+    da_keys[1] = INT64_MAX;
+    for (const bool with_ent : {false, true}) {
+      const LowProbe::Entry* ep = with_ent ? da_ent.data() : nullptr;
+      std::vector<uint32_t> wp(da_keys.size()), wb(da_keys.size()),
+          wcp(da_keys.size()), gp(da_keys.size()), gb(da_keys.size()),
+          gcp(da_keys.size());
+      std::vector<uint64_t> wcn(da_keys.size()), gcn(da_keys.size());
+      size_t wc = 0, gc = 0;
+      const size_t wn = ProbeDirectArrayPairsTierC0(
+          da_heads.data(), kMinK, kSpanM1, da_keys.data(), 2,
+          da_keys.size() - 2, ep, wp.data(), wb.data(), wcp.data(), wcn.data(),
+          &wc);
+      if (jit) {
+        const size_t gn = jit->ProbeDirectArrayPairs(
+            da_heads.data(), kMinK, kSpanM1, da_keys.data(), 2,
+            da_keys.size() - 2, ep, gp.data(), gb.data(), gcp.data(),
+            gcn.data(), &gc);
+        ASSERT_EQ(gn, wn) << label;
+        ASSERT_EQ(gc, wc) << label;
+        for (size_t i = 0; i < gn; ++i) {
+          EXPECT_EQ(gp[i], wp[i]);
+          EXPECT_EQ(gb[i], wb[i]);
+        }
+        for (size_t i = 0; i < gc; ++i) {
+          EXPECT_EQ(gcp[i], wcp[i]);
+          EXPECT_EQ(gcn[i], wcn[i]);
+        }
+      }
+    }
+
+    // 3. Bitset (Semi & Anti).
+    std::vector<uint64_t> bs_words(4, 0);
+    for (size_t off = 0; off <= kSpanM1; off += 5) {
+      bs_words[off >> 6U] |= uint64_t{1} << (off & 63U);
+    }
+    for (const bool inv : {false, true}) {
+      std::vector<uint32_t> wp(da_keys.size()), gp(da_keys.size());
+      const size_t wn =
+          ProbeBitsetTierC0(bs_words.data(), kMinK, kSpanM1, da_keys.data(), 1,
+                            da_keys.size() - 1, inv, wp.data());
+      if (jit) {
+        const size_t gn =
+            jit->ProbeBitset(bs_words.data(), kMinK, kSpanM1, da_keys.data(), 1,
+                             da_keys.size() - 1, inv, gp.data());
+        ASSERT_EQ(gn, wn) << label;
+        for (size_t i = 0; i < gn; ++i) EXPECT_EQ(gp[i], wp[i]);
+      }
+    }
+
+    // 4. Singleton (explicit SIMD <W x i64> + scalar tail across edge lengths).
+    std::vector<int64_t> sg_keys(73, 11);
+    for (const size_t idx : {size_t{0}, size_t{3}, size_t{7}, size_t{8},
+                             size_t{15}, size_t{63}, size_t{72}}) {
+      sg_keys[idx] = -42;
+    }
+    for (const size_t n : {size_t{0}, size_t{1}, size_t{7}, size_t{8},
+                           size_t{9}, size_t{17}, size_t{70}}) {
+      std::vector<uint32_t> wp(n), wb(n), gp(n), gb(n);
+      const size_t wn = ProbeSingletonPairsTierC0(-42, 99, sg_keys.data(), 3, n,
+                                                  wp.data(), wb.data());
+      if (jit) {
+        const size_t gn = jit->ProbeSingletonPairs(-42, 99, sg_keys.data(), 3,
+                                                   n, gp.data(), gb.data());
+        ASSERT_EQ(gn, wn) << label << " n=" << n;
+        for (size_t i = 0; i < gn; ++i) {
+          EXPECT_EQ(gp[i], wp[i]);
+          EXPECT_EQ(gb[i], wb[i]);
+        }
+      }
+    }
+
+    // 5. Swiss16 (<16 x i8> SIMD 16-way H2 tag-match across small & >L2
+    // tables).
+    for (const size_t cap : {size_t{32}, size_t{4096}}) {
+      const size_t smask = cap - 1U;
+      constexpr size_t kGroupMask = ~(SwissGroup16::kWidth - 1U);
+      std::vector<uint8_t> ctrl(cap, SwissGroup16::kEmpty);
+      std::vector<FlatAoS16Slot> sslots(cap);
+      auto sw_ins = [&](int64_t k, size_t head) {
+        const uint64_t h = HashInt64(k);
+        const uint8_t tag = HashSpec::Tag7(h);
+        size_t g = HashSpec::Bucket(h, smask) & kGroupMask;
+        for (;;) {
+          const uint16_t emp = SwissGroup16::MatchEmpty(&ctrl[g]);
+          if (emp != 0U) {
+            const size_t idx = g + static_cast<size_t>(std::countr_zero(emp));
+            ctrl[idx] = tag;
+            sslots[idx] = {.key = k, .head = head};
+            return;
+          }
+          g = (g + 16U) & smask;
+        }
+      };
+      sw_ins(INT64_MIN, 11);
+      sw_ins(INT64_MAX, 22);
+      sw_ins(0, 33);
+      for (size_t i = 1; i < cap * 3 / 4; ++i) {
+        sw_ins(static_cast<int64_t>(i) * 97 - 1234, i + 100);
+      }
+      std::vector<size_t> wh(probe_keys.size(), 0xDEAD),
+          gh(probe_keys.size(), 0xBEEF);
+      ProbeSwiss16HeadsTierC0(ctrl.data(), sslots.data(), smask,
+                              probe_keys.data(), probe_keys.size(), wh.data());
+      if (jit) {
+        jit->ProbeSwiss16Heads(ctrl.data(), sslots.data(), smask,
+                               probe_keys.data(), probe_keys.size(), gh.data());
+        EXPECT_EQ(gh, wh) << label << " cap=" << cap;
+      }
+    }
+  };
+
+  if (!JitInt64Kernels::Available()) {
+    run_all(std::nullopt, "c0");
+    return;
+  }
+  for (const Tier tier : {Tier::kTierA, Tier::kTierB, Tier::kTierD}) {
+    const jit_detail::ScopedJitCompileTierForTest scoped(tier);
+    std::optional<JitHtProbeStage> jit = JitHtProbeStage::Acquire();
+    if (!jit.has_value()) {
+      DrainBackgroundTasksForTest();
+      jit = JitHtProbeStage::Acquire();
+    }
+    ASSERT_TRUE(jit.has_value()) << static_cast<int>(tier);
+    run_all(jit, "tier" + std::to_string(static_cast<int>(tier)));
+  }
+}
+
 TEST(JitTest, C14EmptyGuardDedupVersionCapAndReclaimReset) {
   if (!JitInt64Kernels::Available()) GTEST_SKIP();
   using enum LambScalar::Kind;

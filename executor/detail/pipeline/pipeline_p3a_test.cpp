@@ -7357,6 +7357,173 @@ TEST(PipelineP3aTest, F1CompiledHtProbeMatchesNaiveUniqueAndChainJoins) {
   }
 }
 
+TEST(PipelineP3aTest, F1F2L15DirectArrayBitsetSingletonAndSwiss16Joins) {
+  const Schema sc(
+      "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  const bool llvm = JitInt64Kernels::Available();
+  if (llvm && !JitHtProbeStage::Acquire().has_value()) {
+    DrainBackgroundTasksForTest();
+    ASSERT_TRUE(JitHtProbeStage::Acquire().has_value());
+  }
+  auto run_join = [&](JoinKind kind, const std::vector<Row>& build_rows,
+                      const std::vector<Row>& probe_rows, size_t max_rows,
+                      PipelineJoinHashIndex::DirectMode* out_direct,
+                      bool* out_swiss, size_t* out_llvm_rows) {
+    OocHashJoinSpec spec;
+    spec.kind = kind;
+    spec.left_schema = spec.right_schema = sc;
+    spec.left_cols = spec.right_cols = {0};
+    auto jc = std::make_shared<OocHashJoinContext>(std::move(spec));
+    auto grant_or =
+        QueryMemoryCoordinator::Global().AcquireGrant(16U << 20, 16U << 20);
+    EXPECT_SUCCESS(grant_or.GetStatus());
+    PipelineContext ctx(nullptr, std::move(grant_or.Value()), 2);
+    OocHashBuildSink sink(jc, "HtLayoutsBuild");
+    EXPECT_SUCCESS(sink.Init(&ctx, 1));
+    DataChunk bc(sc, build_rows.size());
+    for (const Row& r : build_rows) bc.Append(r);
+    EXPECT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, bc));
+    EXPECT_SUCCESS(sink.Combine(&ctx));
+    EXPECT_SUCCESS(sink.Finalize(&ctx).GetStatus());
+    *out_direct = jc->hash_index.ViewDirectInt64().mode;
+    *out_swiss = jc->hash_index.ViewInt64Slots().ctrl != nullptr;
+
+    DataChunk pc(sc, probe_rows.size());
+    for (const Row& r : probe_rows) pc.Append(r);
+    OocAdaptiveHashProbeSource probe(jc, MakeTestTileSource({pc}), {},
+                                     "HtLayoutsProbe");
+    EXPECT_SUCCESS(probe.Open(&ctx));
+    TileArena wire = MakePipelineWireArena();
+    std::multiset<std::pair<int64_t, int64_t>> got;
+    for (;;) {
+      wire.Reset();
+      TileView tile;
+      auto more = probe.NextTile(&ctx, wire, &tile, max_rows);
+      EXPECT_SUCCESS(more.GetStatus());
+      if (!more.HasValue() || !more.Value()) break;
+      DataChunk dc;
+      EXPECT_SUCCESS(MaterializeTileToDataChunk(tile, &dc));
+      for (size_t r = 0; r < dc.Size(); ++r) {
+        const Row row = dc.RowAt(r);
+        if (kind == JoinKind::kSemi || kind == JoinKind::kAnti) {
+          got.insert({row[1].AsInt64(), 0});
+        } else {
+          EXPECT_EQ(row[0].AsInt64(), row[2].AsInt64());
+          got.insert({row[1].AsInt64(), row[3].AsInt64()});
+        }
+      }
+    }
+    *out_llvm_rows = jc->probe_stats.ht_probe_llvm_rows;
+    return got;
+  };
+
+  // 1. DirectArray (unique + non-unique L15 First-Hit Expand).
+  for (const bool dup : {false, true}) {
+    std::vector<Row> b, p;
+    std::map<int64_t, std::vector<int64_t>> by_k;
+    for (int64_t i = 0; i < 200; ++i) {
+      b.push_back(Row({Value(i * 2), Value(i)}));
+      by_k[i * 2].push_back(i);
+      if (dup && i % 5 == 0) {
+        b.push_back(Row({Value(i * 2), Value(i + 1000)}));
+        by_k[i * 2].push_back(i + 1000);
+      }
+    }
+    std::multiset<std::pair<int64_t, int64_t>> want;
+    for (int64_t i = -20; i < 450; ++i) {
+      p.push_back(Row({Value(i), Value(i + 50)}));
+      if (auto it = by_k.find(i); it != by_k.end()) {
+        for (int64_t bv : it->second) want.insert({i + 50, bv});
+      }
+    }
+    PipelineJoinHashIndex::DirectMode dm{};
+    bool sw = false;
+    size_t lr = 0;
+    const auto got =
+        run_join(JoinKind::kInner, b, p, dup ? 7U : 1024U, &dm, &sw, &lr);
+    EXPECT_EQ(dm, PipelineJoinHashIndex::DirectMode::kArray);
+    EXPECT_EQ(got, want);
+    EXPECT_EQ(lr > 0, llvm);
+  }
+
+  // 2. DirectBitset (Semi & Anti).
+  {
+    std::vector<Row> b, p;
+    std::set<int64_t> bset;
+    for (int64_t i = 0; i < 120; ++i) {
+      b.push_back(Row({Value(i * 3), Value(i)}));
+      bset.insert(i * 3);
+    }
+    std::multiset<std::pair<int64_t, int64_t>> want_semi, want_anti;
+    for (int64_t i = -10; i < 400; ++i) {
+      p.push_back(Row({Value(i), Value(i + 100)}));
+      if (bset.contains(i)) {
+        want_semi.insert({i + 100, 0});
+      } else {
+        want_anti.insert({i + 100, 0});
+      }
+    }
+    for (const JoinKind k : {JoinKind::kSemi, JoinKind::kAnti}) {
+      PipelineJoinHashIndex::DirectMode dm{};
+      bool sw = false;
+      size_t lr = 0;
+      const auto got = run_join(k, b, p, 1024, &dm, &sw, &lr);
+      EXPECT_EQ(dm, PipelineJoinHashIndex::DirectMode::kBitset);
+      EXPECT_EQ(got, k == JoinKind::kSemi ? want_semi : want_anti);
+      EXPECT_EQ(lr > 0, llvm);
+    }
+  }
+
+  // 3. Singleton (explicit SIMD equality + compact).
+  {
+    const std::vector<Row> b{Row({Value(int64_t{777}), Value(int64_t{42})})};
+    std::vector<Row> p;
+    std::multiset<std::pair<int64_t, int64_t>> want;
+    for (int64_t i = 0; i < 100; ++i) {
+      const int64_t k = (i % 13 == 0) ? 777 : i;
+      p.push_back(Row({Value(k), Value(i)}));
+      if (k == 777) want.insert({i, 42});
+    }
+    PipelineJoinHashIndex::DirectMode dm{};
+    bool sw = false;
+    size_t lr = 0;
+    const auto got = run_join(JoinKind::kInner, b, p, 1024, &dm, &sw, &lr);
+    EXPECT_EQ(got, want);
+    EXPECT_EQ(lr > 0, llvm);
+  }
+
+  // 4. Swiss16 (large sparse existence-only Semi & Anti).
+  {
+    auto sparse = [](int64_t i) { return i * (int64_t{1} << 29) + 17; };
+    std::vector<Row> b, p;
+    std::set<int64_t> bset;
+    for (int64_t i = 0; i < 2500; ++i) {
+      b.push_back(Row({Value(sparse(i)), Value(i)}));
+      bset.insert(sparse(i));
+    }
+    std::multiset<std::pair<int64_t, int64_t>> want_semi, want_anti;
+    for (int64_t i = 0; i < 4000; ++i) {
+      const int64_t k = (i % 3 == 0) ? sparse(i % 2500) : sparse(i + 5000);
+      p.push_back(Row({Value(k), Value(i)}));
+      if (bset.contains(k)) {
+        want_semi.insert({i, 0});
+      } else {
+        want_anti.insert({i, 0});
+      }
+    }
+    for (const JoinKind k : {JoinKind::kSemi, JoinKind::kAnti}) {
+      PipelineJoinHashIndex::DirectMode dm{};
+      bool sw = false;
+      size_t lr = 0;
+      const auto got = run_join(k, b, p, 1024, &dm, &sw, &lr);
+      EXPECT_EQ(dm, PipelineJoinHashIndex::DirectMode::kNone);
+      EXPECT_TRUE(sw);
+      EXPECT_EQ(got, k == JoinKind::kSemi ? want_semi : want_anti);
+      EXPECT_EQ(lr > 0, llvm);
+    }
+  }
+}
+
 TEST(PipelineP3aTest, R13R14R15EmptySingletonDedupAndMarkMask) {
   using Index = PipelineJoinHashIndex;
   const Schema i_sc(

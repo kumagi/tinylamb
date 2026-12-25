@@ -243,6 +243,7 @@ struct StageProgram {
       case kRfApply:
       case kHtProbe:
       case kHtUpsertHit:
+      case kHtInsertBuild:
       case kAggUpdate:
       case kAggFinalize:
       case kTopnFence:
@@ -254,7 +255,6 @@ struct StageProgram {
       case kDomainWeight:
       case kDomainExpand:
       case kRfInsert:
-      case kHtInsertBuild:
       case kTopnOffer:
       case kSwcScatter:
       case kGuardAssume:
@@ -280,21 +280,30 @@ struct StageProgram {
       std::span<const size_t> input_cols = {}, size_t key_count = 0,
       ErrorRegime regime = ErrorRegime::kStrict);
 
-  // K12 hash-table state layouts addressed by `kHtProbe` (`Op::aux`).
+  // K12 hash-table state layouts addressed by `kHtProbe` / `kHtInsertBuild`
+  // (`Op::aux`).
   enum class HtLayout : uint32_t {
-    kFlatAoS16 = 0,  // `FlatAoS16Slot` open-addressed INT64 slots.
+    kFlatAoS16 = 0,    // `FlatAoS16Slot` open-addressed INT64 slots.
+    kDirectArray = 1,  // Dense offset `uint32_t heads[]` (DirectArrayJoin).
+    kBitset = 2,       // Dense offset `uint64_t bits[]` (existence/semi/anti).
+    kSingleton = 3,    // Single-key build table (SIMD equality compare).
+    kSwiss16 = 4,      // 16-slot SIMD H2 tag-match (`SwissGroup16` ctrl[]).
   };
   // `kOutStore::aux` of a join-probe stage.
   enum class HtProbeOut : uint32_t {
-    kHeads = 0,  // One head entry per lane (`SIZE_MAX` on miss).
-    kPairs = 1,  // Hit lanes only: (probe ordinal, build row) via `kCompact`.
+    kHeads = 0,           // One head entry per lane (`SIZE_MAX` on miss).
+    kPairs = 1,           // Hit lanes only: (probe ordinal, build row).
+    kFirstHitExpand = 2,  // L15: 1st hit inline; 1:N overflow to continuation.
   };
-  // Builds the canonical F1/L15 first-hit join-probe StageProgram
-  // `kScanCol(key) -> kHash(K14, seed 0) -> kHtProbe(layout) -> [kCompact]
+  // Builds the canonical F1/L15 join-probe StageProgram:
+  // `kScanCol(key) -> [kHash] -> kHtProbe(layout) -> [kCompact]
   // -> kOutStore(out) -> kErrorBarrier(kPerLane)`. 1:N chain expansion is
   // the caller's continuation region (L15 First-Hit Expand split).
   [[nodiscard]] static StageProgram BuildHtProbe(HtLayout layout,
                                                  HtProbeOut out);
+  // Builds the canonical F2 join-build StageProgram:
+  // `kScanCol(key) -> [kHash] -> kHtInsertBuild(layout) -> kErrorBarrier`.
+  [[nodiscard]] static StageProgram BuildHtInsertBuild(HtLayout layout);
 
   // Structural validation independent of the backing LambScalar frames.
   [[nodiscard]] bool Valid() const noexcept;

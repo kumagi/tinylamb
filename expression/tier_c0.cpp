@@ -5667,4 +5667,185 @@ size_t ProbeFlatAoS16PairsTierC0(const FlatAoS16Slot* slots, size_t mask,
   return n;
 }
 
+size_t ProbeFlatAoS16FirstHitTierC0(
+    const FlatAoS16Slot* slots, size_t mask, const int64_t* keys, size_t begin,
+    size_t count, const LowProbe::Entry* entries, uint32_t* out_probe,
+    uint32_t* out_build, uint32_t* out_cont_probe, uint64_t* out_cont_next,
+    size_t* out_cont_count) noexcept {
+  constexpr size_t kChunk = 64;
+  std::array<size_t, kChunk> heads;
+  size_t n = 0;
+  size_t c = 0;
+  for (size_t off = 0; off < count; off += kChunk) {
+    const size_t cnt = std::min(kChunk, count - off);
+    ProbeFlatAoS16Batch(slots, mask, keys, nullptr, 0, begin + off, cnt,
+                        heads.data());
+    for (size_t i = 0; i < cnt; ++i) {
+      const size_t head = heads[i];
+      if (head == SIZE_MAX) continue;
+      const uint32_t pr = static_cast<uint32_t>(begin + off + i);
+      out_probe[n] = pr;
+      out_build[n] = static_cast<uint32_t>(entries[head].row);
+      ++n;
+      const size_t next = entries[head].next;
+      if (next != SIZE_MAX) {
+        out_cont_probe[c] = pr;
+        out_cont_next[c] = static_cast<uint64_t>(next);
+        ++c;
+      }
+    }
+  }
+  if (out_cont_count != nullptr) *out_cont_count = c;
+  return n;
+}
+
+size_t ProbeDirectArrayPairsTierC0(const uint32_t* heads, int64_t min_key,
+                                   uint64_t span_minus_1, const int64_t* keys,
+                                   size_t begin, size_t count,
+                                   const LowProbe::Entry* entries,
+                                   uint32_t* out_probe, uint32_t* out_build,
+                                   uint32_t* out_cont_probe,
+                                   uint64_t* out_cont_next,
+                                   size_t* out_cont_count) noexcept {
+  const uint64_t min_u = static_cast<uint64_t>(min_key);
+  size_t n = 0;
+  size_t c = 0;
+  for (size_t i = 0; i < count; ++i) {
+    const uint64_t off = static_cast<uint64_t>(keys[begin + i]) - min_u;
+    if (off > span_minus_1) continue;
+    const uint32_t h = heads[off];
+    if (h == UINT32_MAX) continue;
+    const uint32_t pr = static_cast<uint32_t>(begin + i);
+    out_probe[n] = pr;
+    if (entries == nullptr) {
+      out_build[n] = h;
+    } else {
+      out_build[n] = static_cast<uint32_t>(entries[h].row);
+      const size_t next = entries[h].next;
+      if (next != SIZE_MAX) {
+        out_cont_probe[c] = pr;
+        out_cont_next[c] = static_cast<uint64_t>(next);
+        ++c;
+      }
+    }
+    ++n;
+  }
+  if (out_cont_count != nullptr) *out_cont_count = c;
+  return n;
+}
+
+size_t ProbeBitsetTierC0(const uint64_t* bits, int64_t min_key,
+                         uint64_t span_minus_1, const int64_t* keys,
+                         size_t begin, size_t count, bool invert_anti,
+                         uint32_t* out_probe) noexcept {
+  const uint64_t min_u = static_cast<uint64_t>(min_key);
+  size_t n = 0;
+  for (size_t i = 0; i < count; ++i) {
+    const uint64_t off = static_cast<uint64_t>(keys[begin + i]) - min_u;
+    const bool hit =
+        off <= span_minus_1 && ((bits[off >> 6U] >> (off & 63U)) & 1ULL) != 0U;
+    if (hit != invert_anti) {
+      out_probe[n++] = static_cast<uint32_t>(begin + i);
+    }
+  }
+  return n;
+}
+
+size_t ProbeSingletonPairsTierC0(int64_t skey, uint32_t srow,
+                                 const int64_t* keys, size_t begin,
+                                 size_t count, uint32_t* out_probe,
+                                 uint32_t* out_build) noexcept {
+  size_t n = 0;
+  for (size_t i = 0; i < count; ++i) {
+    if (keys[begin + i] == skey) {
+      out_probe[n] = static_cast<uint32_t>(begin + i);
+      out_build[n] = srow;
+      ++n;
+    }
+  }
+  return n;
+}
+
+size_t ProbeSwiss16OneTierC0(const uint8_t* ctrl, const FlatAoS16Slot* slots,
+                             size_t mask, uint64_t hash,
+                             int64_t needle) noexcept {
+  constexpr size_t kGroupMask = ~(SwissGroup16::kWidth - 1U);
+  const uint8_t tag = HashSpec::Tag7(hash);
+  const size_t start = HashSpec::Bucket(hash, mask) & kGroupMask;
+  size_t group = start;
+  for (;;) {
+    uint16_t hits = SwissGroup16::MatchTag(&ctrl[group], tag);
+    while (hits != 0U) {
+      const size_t idx = group + static_cast<size_t>(std::countr_zero(hits));
+      if (slots[idx].key == needle) return static_cast<size_t>(slots[idx].head);
+      hits &= static_cast<uint16_t>(hits - 1U);
+    }
+    if (SwissGroup16::MatchEmpty(&ctrl[group]) != 0U) return SIZE_MAX;
+    group = (group + SwissGroup16::kWidth) & mask;
+    if (group == start) return SIZE_MAX;
+  }
+}
+
+void ProbeSwiss16HeadsTierC0(const uint8_t* ctrl, const FlatAoS16Slot* slots,
+                             size_t mask, const int64_t* keys, size_t count,
+                             size_t* out_heads) noexcept {
+  for (size_t i = 0; i < count; ++i) {
+    const int64_t k = keys[i];
+    out_heads[i] = ProbeSwiss16OneTierC0(ctrl, slots, mask, HashInt64(k), k);
+  }
+}
+
+void InsertBuildFlatAoS16TierC0(FlatAoS16Slot* slots, size_t mask,
+                                LowProbe::Entry* entries,
+                                const int64_t* flat_keys, size_t begin,
+                                size_t end, size_t limit, bool dedup,
+                                size_t* out_occupied, bool* out_duplicate,
+                                size_t* out_deferred_head) noexcept {
+  size_t occupied = 0;
+  bool dup = false;
+  size_t deferred_head = SIZE_MAX;
+  size_t* deferred_tail = &deferred_head;
+  for (size_t i = begin; i < end; ++i) {
+    const size_t row = entries[i].row;
+    const int64_t key = flat_keys[row];
+    const size_t start = HashSpec::Bucket(HashInt64(key), mask);
+    size_t pos = start;
+    bool overflow = false;
+    while (slots[pos].head != FlatAoS16Slot::kEmpty && slots[pos].key != key) {
+      if (pos + 1U == limit) {
+        overflow = true;
+        break;
+      }
+      pos = (pos + 1U) & mask;
+      if (pos == start) {
+        overflow = true;
+        break;
+      }
+    }
+    if (overflow) {
+      *deferred_tail = i;
+      deferred_tail = &entries[i].next;
+      continue;
+    }
+    const uint64_t head = slots[pos].head;
+    if (dedup && head != FlatAoS16Slot::kEmpty) {
+      continue;
+    }
+    slots[pos].key = key;
+    entries[i] = {row, head == FlatAoS16Slot::kEmpty
+                           ? SIZE_MAX
+                           : static_cast<size_t>(head)};
+    slots[pos].head = static_cast<uint64_t>(i);
+    if (head == FlatAoS16Slot::kEmpty) {
+      ++occupied;
+    } else if (!dedup) {
+      dup = true;
+    }
+  }
+  *deferred_tail = SIZE_MAX;
+  if (out_occupied != nullptr) *out_occupied = occupied;
+  if (out_duplicate != nullptr) *out_duplicate = dup;
+  if (out_deferred_head != nullptr) *out_deferred_head = deferred_head;
+}
+
 }  // namespace tinylamb

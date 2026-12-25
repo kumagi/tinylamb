@@ -373,6 +373,47 @@ class JitHtProbeStage {
                                   size_t count, const LowProbe::Entry* entries,
                                   uint32_t* out_probe,
                                   uint32_t* out_build) const noexcept;
+  // F1/L15 First-Hit Expand split (`BuildHtProbe(kFlatAoS16,
+  // kFirstHitExpand)`): probes all lanes in the compiled rolling-prefetch loop,
+  // emits first hit `(i, entries[head].row)` inline, and records only 1:N
+  // chains (`entries[head].next != SIZE_MAX`) into `(out_cont_probe,
+  // out_cont_next)`.
+  [[nodiscard]] size_t ProbeFirstHitExpand(
+      const FlatAoS16Slot* slots, size_t mask, const int64_t* keys,
+      size_t begin, size_t count, const LowProbe::Entry* entries,
+      uint32_t* out_probe, uint32_t* out_build, uint32_t* out_cont_probe,
+      uint64_t* out_cont_next, size_t* out_cont_count) const noexcept;
+  // F1/L15 DirectArrayJoin (`BuildHtProbe(kDirectArray, kPairs |
+  // kFirstHitExpand)`).
+  [[nodiscard]] size_t ProbeDirectArrayPairs(
+      const uint32_t* heads, int64_t min_key, uint64_t span_minus_1,
+      const int64_t* keys, size_t begin, size_t count,
+      const LowProbe::Entry* entries, uint32_t* out_probe, uint32_t* out_build,
+      uint32_t* out_cont_probe, uint64_t* out_cont_next,
+      size_t* out_cont_count) const noexcept;
+  // F1 Bitset (`BuildHtProbe(kBitset, kPairs)`): Semi/Anti existence probe.
+  [[nodiscard]] size_t ProbeBitset(const uint64_t* bits, int64_t min_key,
+                                   uint64_t span_minus_1, const int64_t* keys,
+                                   size_t begin, size_t count, bool invert_anti,
+                                   uint32_t* out_probe) const noexcept;
+  // F1 Singleton (`BuildHtProbe(kSingleton, kPairs)`): explicit SIMD `<W x
+  // i64>` equality compare + compaction.
+  [[nodiscard]] size_t ProbeSingletonPairs(int64_t skey, uint32_t srow,
+                                           const int64_t* keys, size_t begin,
+                                           size_t count, uint32_t* out_probe,
+                                           uint32_t* out_build) const noexcept;
+  // F1/K12 Swiss16 (`BuildHtProbe(kSwiss16, kHeads)`): portable `<16 x i8>`
+  // SIMD 16-way H2 tag-match + empty-slot probe with L7 prefetch.
+  void ProbeSwiss16Heads(const uint8_t* ctrl, const FlatAoS16Slot* slots,
+                         size_t mask, const int64_t* keys, size_t count,
+                         size_t* out_heads) const noexcept;
+  // F2 Join build (`BuildHtInsertBuild(kFlatAoS16)`): compiled batch link into
+  // `FlatAoS16Slot` with L7 write-intent prefetch.
+  void InsertBuildFlatAoS16(FlatAoS16Slot* slots, size_t mask,
+                            LowProbe::Entry* entries, const int64_t* flat_keys,
+                            size_t begin, size_t end, size_t limit, bool dedup,
+                            size_t* out_occupied, bool* out_duplicate,
+                            size_t* out_deferred_head) const noexcept;
 
   using HeadsFn = void (*)(const FlatAoS16Slot*, uint64_t, const int64_t*,
                            uint64_t, uint64_t*);
@@ -380,14 +421,33 @@ class JitHtProbeStage {
   using PairsFn = uint64_t (*)(const FlatAoS16Slot*, uint64_t, const int64_t*,
                                uint64_t, uint64_t, const LowProbe::Entry*,
                                uint32_t*, uint32_t*);
+  // 1-GPR descriptor ABI for extended probe/build stages (zero stack args).
+  using DescRetFn = uint64_t (*)(const void*);
+  using DescVoidFn = void (*)(const void*);
 
  private:
   JitHtProbeStage(std::shared_ptr<const jit_detail::CompiledModuleHandle> pin,
-                  HeadsFn heads, PairsFn pairs) noexcept
-      : pin_(std::move(pin)), heads_(heads), pairs_(pairs) {}
+                  HeadsFn heads, PairsFn pairs, DescRetFn first_hit,
+                  DescRetFn direct_arr, DescRetFn bitset, DescRetFn singleton,
+                  DescVoidFn swiss16, DescVoidFn insert_build) noexcept
+      : pin_(std::move(pin)),
+        heads_(heads),
+        pairs_(pairs),
+        first_hit_(first_hit),
+        direct_arr_(direct_arr),
+        bitset_(bitset),
+        singleton_(singleton),
+        swiss16_(swiss16),
+        insert_build_(insert_build) {}
   std::shared_ptr<const jit_detail::CompiledModuleHandle> pin_;
   HeadsFn heads_{nullptr};
   PairsFn pairs_{nullptr};
+  DescRetFn first_hit_{nullptr};
+  DescRetFn direct_arr_{nullptr};
+  DescRetFn bitset_{nullptr};
+  DescRetFn singleton_{nullptr};
+  DescVoidFn swiss16_{nullptr};
+  DescVoidFn insert_build_{nullptr};
 };
 
 }  // namespace tinylamb

@@ -247,10 +247,35 @@ StageProgram StageProgram::BuildHtProbe(HtLayout layout, HtProbeOut out) {
                            .aux = aux});
   };
   push(OpKind::kScanCol, kInputAliasSet);
-  push(OpKind::kHash, 0);  // K14 canonical seed 0 (HashInt64)
+  if (layout == HtLayout::kFlatAoS16 || layout == HtLayout::kSwiss16) {
+    push(OpKind::kHash, 0);  // K14 canonical seed 0 (HashInt64)
+  }
   push(OpKind::kHtProbe, static_cast<uint32_t>(layout));
-  if (out == HtProbeOut::kPairs) push(OpKind::kCompact, 0);
+  if (out == HtProbeOut::kPairs || out == HtProbeOut::kFirstHitExpand) {
+    push(OpKind::kCompact, 0);
+  }
   push(OpKind::kOutStore, static_cast<uint32_t>(out));
+  push(OpKind::kErrorBarrier, static_cast<uint32_t>(BarrierMode::kPerLane));
+  return stage;
+}
+
+StageProgram StageProgram::BuildHtInsertBuild(HtLayout layout) {
+  StageProgram stage;
+  stage.domains.push_back(Domain{0, DomainKind::kBase, LambScalar::kRootMask});
+  stage.input_cols.push_back(0);
+  const auto push = [&](OpKind kind, uint32_t aux) {
+    stage.ops.push_back(Op{.kind = kind,
+                           .regime = ErrorRegime::kStrict,
+                           .domain_in = 0,
+                           .domain_out = 0,
+                           .scalar_id = 0,
+                           .aux = aux});
+  };
+  push(OpKind::kScanCol, kInputAliasSet);
+  if (layout == HtLayout::kFlatAoS16 || layout == HtLayout::kSwiss16) {
+    push(OpKind::kHash, 0);
+  }
+  push(OpKind::kHtInsertBuild, static_cast<uint32_t>(layout));
   push(OpKind::kErrorBarrier, static_cast<uint32_t>(BarrierMode::kPerLane));
   return stage;
 }
@@ -498,6 +523,7 @@ bool StageProgram::ValidFor(const LambScalar* filter,
         if (grouped || agg_ops != 0) return false;
         break;
       case OpKind::kHtProbe:
+      case OpKind::kHtInsertBuild:
         if (grouped) return false;
         break;
       case OpKind::kErrorBarrier:
@@ -529,7 +555,6 @@ bool StageProgram::ValidFor(const LambScalar* filter,
       case OpKind::kDomainWeight:
       case OpKind::kDomainExpand:
       case OpKind::kRfInsert:
-      case OpKind::kHtInsertBuild:
       case OpKind::kTopnOffer:
       case OpKind::kSwcScatter:
         return false;
