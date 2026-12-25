@@ -1057,13 +1057,17 @@ class UniqueReduceOp final : public PipelineOperator {
             (at == AT::kSum || at == AT::kAvg) && !src.is_heterogeneous &&
             ((src.logical_type == VT::kNull || src.IsAllNull()) ||
              (src.logical_type == VT::kBytes &&
-              src.phys_type.kind == PhysTypeKind::kSlice16)) &&
-            (at == AT::kAvg
-                 ? (sc.Type() == VT::kDouble || sc.Type() == VT::kNull)
-                 : sc_signed_i64)) {
-          const VT out_vt = at == AT::kAvg ? VT::kDouble : VT::kInt64;
-          const PhysType out_pt = PhysType::FromLogical(out_vt, false);
+              src.phys_type.kind == PhysTypeKind::kSlice16))) {
+          const bool sc_dbl =
+              sc.Type() == VT::kDouble || sc.Type() == VT::kNull;
+          const bool sc_u64 = sc.Type() == VT::kInt64 && sc.IsUnsigned();
           if (src.logical_type == VT::kNull || src.IsAllNull()) {
+            const VT out_vt =
+                at == AT::kAvg
+                    ? (sc.Type() == VT::kNumeric ? VT::kNumeric : VT::kDouble)
+                    : (sc.Type() == VT::kNull ? VT::kInt64 : sc.Type());
+            const PhysType out_pt = PhysType::FromLogical(
+                out_vt, out_vt == VT::kInt64 && sc.IsUnsigned());
             ASSIGN_OR_RETURN(
                 TileColumnView, cv,
                 TileColumnView::MakeConstNull(out_vt, out_pt, n, arena));
@@ -1078,24 +1082,49 @@ class UniqueReduceOp final : public PipelineOperator {
             flat = flattened;
           }
           const auto* slices = flat.As<StringSlice>();
-          bool all_signed_i64 = slices != nullptr;
+          bool all_signed_i64 =
+              slices != nullptr && (at == AT::kAvg ? sc_dbl : sc_signed_i64);
+          bool all_uint64 = slices != nullptr && at == AT::kSum && sc_u64;
+          bool all_double = slices != nullptr && sc_dbl;
           uint32_t null_count = 0;
-          for (uint32_t r = 0; all_signed_i64 && r < n; ++r) {
+          for (uint32_t r = 0;
+               (all_signed_i64 || all_uint64 || all_double) && r < n; ++r) {
             if (flat.IsNullPhysical(r)) {
               ++null_count;
               continue;
             }
             PartialSumAvgHeader hdr;
-            if (!TryDecodePartialSumAvgHeader(slices[r].View(), &hdr) ||
-                !IsValidSignedInt64Partial(hdr)) {
-              all_signed_i64 = false;
+            if (!TryDecodePartialSumAvgHeader(slices[r].View(), &hdr)) {
+              all_signed_i64 = all_uint64 = all_double = false;
               break;
             }
             if (hdr.count == 0) {
               ++null_count;
+              continue;
+            }
+            if (!IsValidSignedInt64Partial(hdr)) {
+              all_signed_i64 = false;
+            }
+            if (!(hdr.flags == PartialSumAvgHeader::kFlagUint64 &&
+                  hdr.tail.empty() && hdr.int_total >= 0 &&
+                  hdr.int_total <= platform::Int128{UINT64_MAX} * hdr.count)) {
+              all_uint64 = false;
+            }
+            constexpr uint8_t kDblAllowed =
+                PartialSumAvgHeader::kFlagDouble |
+                PartialSumAvgHeader::kFlagInfiniteInput |
+                PartialSumAvgHeader::kFlagHasExact;
+            if (!((hdr.flags & ~kDblAllowed) == 0U &&
+                  (hdr.flags & PartialSumAvgHeader::kFlagHasExact) != 0U &&
+                  hdr.int_total == 0 && hdr.tail.size() >= 3U)) {
+              all_double = false;
             }
           }
-          if (all_signed_i64) {
+          if (all_signed_i64 || all_uint64 || all_double) {
+            const VT out_vt =
+                (all_double || at == AT::kAvg) ? VT::kDouble : VT::kInt64;
+            const bool out_uns = (!all_double && all_uint64 && !all_signed_i64);
+            const PhysType out_pt = PhysType::FromLogical(out_vt, out_uns);
             if (null_count == n) {
               ASSIGN_OR_RETURN(
                   TileColumnView, cv,
@@ -1110,25 +1139,48 @@ class UniqueReduceOp final : public PipelineOperator {
                 TileColumnWriter::BeginFlat(arena, out_vt, out_pt, n,
                                             null_count > 0, opts));
             uint64_t* bm = w.NullBitmap();
-            if (at == AT::kAvg) {
-              double* dst = w.DataAs<double>();
-              for (uint32_t r = 0; r < n; ++r) {
-                if (flat.IsNullPhysical(r)) {
-                  tile_detail::SetNullBit(bm, r);
-                  dst[r] = 0.0;
-                  continue;
+            bool fallback_needed = false;
+            if (all_signed_i64) {
+              if (at == AT::kAvg) {
+                double* dst = w.DataAs<double>();
+                for (uint32_t r = 0; r < n; ++r) {
+                  if (flat.IsNullPhysical(r)) {
+                    tile_detail::SetNullBit(bm, r);
+                    dst[r] = 0.0;
+                    continue;
+                  }
+                  PartialSumAvgHeader hdr;
+                  (void)TryDecodePartialSumAvgHeader(slices[r].View(), &hdr);
+                  if (hdr.count == 0) {
+                    tile_detail::SetNullBit(bm, r);
+                    dst[r] = 0.0;
+                  } else {
+                    dst[r] = relational_detail::FinalizeInt128Avg(hdr.int_total,
+                                                                  hdr.count);
+                  }
                 }
-                PartialSumAvgHeader hdr;
-                (void)TryDecodePartialSumAvgHeader(slices[r].View(), &hdr);
-                if (hdr.count == 0) {
-                  tile_detail::SetNullBit(bm, r);
-                  dst[r] = 0.0;
-                } else {
-                  dst[r] = relational_detail::FinalizeInt128Avg(hdr.int_total,
-                                                                hdr.count);
+              } else {
+                int64_t* dst = w.DataAs<int64_t>();
+                for (uint32_t r = 0; r < n; ++r) {
+                  if (flat.IsNullPhysical(r)) {
+                    tile_detail::SetNullBit(bm, r);
+                    dst[r] = 0;
+                    continue;
+                  }
+                  PartialSumAvgHeader hdr;
+                  (void)TryDecodePartialSumAvgHeader(slices[r].View(), &hdr);
+                  if (hdr.count == 0) {
+                    tile_detail::SetNullBit(bm, r);
+                    dst[r] = 0;
+                  } else {
+                    ASSIGN_OR_RETURN(
+                        Value, fin,
+                        relational_detail::FinalizeInt64Sum(hdr.int_total));
+                    dst[r] = fin.value.int_value;
+                  }
                 }
               }
-            } else {
+            } else if (all_uint64) {
               int64_t* dst = w.DataAs<int64_t>();
               for (uint32_t r = 0; r < n; ++r) {
                 if (flat.IsNullPhysical(r)) {
@@ -1142,16 +1194,60 @@ class UniqueReduceOp final : public PipelineOperator {
                   tile_detail::SetNullBit(bm, r);
                   dst[r] = 0;
                 } else {
-                  ASSIGN_OR_RETURN(
-                      Value, fin,
-                      relational_detail::FinalizeInt64Sum(hdr.int_total));
-                  dst[r] = fin.value.int_value;
+                  if (hdr.int_total > platform::Int128{UINT64_MAX}) {
+                    return StatusError(SC::kIsInfinity,
+                                       "uint64 overflow in SUM");
+                  }
+                  dst[r] = static_cast<int64_t>(
+                      static_cast<uint64_t>(hdr.int_total));
+                }
+              }
+            } else {
+              double* dst = w.DataAs<double>();
+              ExactF64Sum ex;
+              for (uint32_t r = 0; r < n; ++r) {
+                if (flat.IsNullPhysical(r)) {
+                  tile_detail::SetNullBit(bm, r);
+                  dst[r] = 0.0;
+                  continue;
+                }
+                PartialSumAvgHeader hdr;
+                (void)TryDecodePartialSumAvgHeader(slices[r].View(), &hdr);
+                if (hdr.count == 0) {
+                  tile_detail::SetNullBit(bm, r);
+                  dst[r] = 0.0;
+                  continue;
+                }
+                std::string_view rem = hdr.tail;
+                try {
+                  if (!ex.Read(&rem) || !rem.empty()) {
+                    fallback_needed = true;
+                    break;
+                  }
+                } catch (const std::bad_alloc&) {
+                  return Status::kMemoryLimitExceeded;
+                }
+                const double sum = ex.Round();
+                if (at == AT::kAvg) {
+                  dst[r] = sum / static_cast<double>(hdr.count);
+                } else {
+                  const bool inf_in =
+                      (hdr.flags & PartialSumAvgHeader::kFlagInfiniteInput) !=
+                          0U ||
+                      ex.InfiniteInput();
+                  if (!inf_in && std::isinf(sum)) {
+                    return StatusError(SC::kIsInfinity,
+                                       "SUM overflow: result is infinite");
+                  }
+                  dst[r] = sum;
                 }
               }
             }
-            ASSIGN_OR_RETURN(TileColumnView, cv, w.Commit(n, null_count));
-            cols.push_back(cv);
-            continue;
+            if (!fallback_needed) {
+              ASSIGN_OR_RETURN(TileColumnView, cv, w.Commit(n, null_count));
+              cols.push_back(cv);
+              continue;
+            }
           }
         }
       }

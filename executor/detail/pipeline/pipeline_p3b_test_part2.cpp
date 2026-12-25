@@ -22556,5 +22556,187 @@ TEST(PipelineP3bTest, FilterOpGuardedSelectionFallsBackOnBoundViolation) {
   EXPECT_FALSE(st3.ok());
 }
 
+TEST(PipelineP3bTest,
+     CompactPartialAggColumnarUint64NumericWideSpillAndCombinedFinal) {
+  auto make_agg = [](AggregationType at, const char* col, PartialAggMode mode) {
+    auto expr = std::make_shared<AggregateExpression>(at, ColumnValueExp(col),
+                                                      /*distinct=*/false);
+    expr->SetPartialMode(mode);
+    return Expression(std::move(expr));
+  };
+  auto run_stage = [&](const Schema& in_schema, const Schema& out_schema,
+                       const std::vector<Expression>& aggs,
+                       const std::vector<DataChunk>& chunks, size_t dop,
+                       bool force_spill) -> StatusOr<std::vector<Row>> {
+    TestKnobsGuard guard(size_t{4} << 20, force_spill);
+    ASSIGN_OR_RETURN(QueryMemoryGrant, grant,
+                     QueryMemoryCoordinator::Global().AcquireGrant(
+                         size_t{4} << 20, size_t{64} << 10));
+    PipelineContext ctx(nullptr, std::move(grant), dop);
+    OocGroupAggSink sink(in_schema, {ColumnValueExp("k")}, aggs, out_schema);
+    RETURN_IF_FAIL(sink.Init(&ctx, dop));
+    EXPECT_TRUE(sink.CompactCapableForTest());
+    for (size_t i = 0; i < chunks.size(); ++i) {
+      RETURN_IF_FAIL(TestConsumeChunk(sink, &ctx, i % dop, chunks[i]));
+    }
+    RETURN_IF_FAIL(sink.Combine(&ctx));
+    ASSIGN_OR_RETURN(std::shared_ptr<PipelineSource>, src, sink.Finalize(&ctx));
+    RETURN_IF_FAIL(src->Open(&ctx));
+    std::vector<Row> rows;
+    while (true) {
+      DataChunk out;
+      ASSIGN_OR_RETURN(bool, got, TestNextChunk(*src, &ctx, &out, 64));
+      if (!got) break;
+      for (size_t r = 0; r < out.Size(); ++r) {
+        rows.push_back(out.RowAt(r));
+      }
+    }
+    return rows;
+  };
+
+  Column u_col("xu", ValueType::kInt64);
+  u_col.SetUnsigned(true);
+  const Schema raw_schema("r", {Column("k", ValueType::kInt64), u_col,
+                                Column("xn", ValueType::kNumeric),
+                                Column("xd", ValueType::kDouble)});
+  const Schema partial_schema(
+      "p", {Column("k", ValueType::kInt64), Column("su", ValueType::kBytes),
+            Column("sn", ValueType::kBytes), Column("an", ValueType::kBytes),
+            Column("sd", ValueType::kBytes)});
+  Column su_out("su", ValueType::kInt64);
+  su_out.SetUnsigned(true);
+  const Schema final_schema("f", {Column("k", ValueType::kInt64), su_out,
+                                  Column("sn", ValueType::kNumeric),
+                                  Column("an", ValueType::kNumeric),
+                                  Column("sd", ValueType::kDouble)});
+  const Schema dual_schema(
+      "d",
+      {Column("k", ValueType::kInt64), Column("sn_c", ValueType::kBytes),
+       Column("sn_f", ValueType::kNumeric), Column("sd_c", ValueType::kBytes),
+       Column("sd_f", ValueType::kDouble)});
+
+  const auto n_big =
+      Numeric128::Parse("90000000000000000000000000000.000000001").Value();
+  const auto n_neg =
+      Numeric128::Parse("-90000000000000000000000000000.000000001").Value();
+  const auto n_small = Numeric128::Parse("5.25").Value();
+
+  DataChunk c0(raw_schema);
+  c0.Append(Row({Value(int64_t{1}),
+                 Value(static_cast<int64_t>(UINT64_C(9223372036854775808)))
+                     .WithUnsigned(),
+                 Value::Numeric(n_big), Value(1e16)}));
+  c0.Append(Row({Value(int64_t{1}),
+                 Value(static_cast<int64_t>(UINT64_C(5))).WithUnsigned(),
+                 Value::Numeric(n_big), Value(1.0)}));
+  c0.Append(Row({Value(int64_t{2}), Value(), Value(), Value()}));
+  DataChunk c1(raw_schema);
+  c1.Append(Row({Value(int64_t{1}),
+                 Value(static_cast<int64_t>(UINT64_C(7))).WithUnsigned(),
+                 Value::Numeric(n_neg), Value(-1e16)}));
+  c1.Append(Row({Value(int64_t{1}), Value(), Value::Numeric(n_neg), Value()}));
+  c1.Append(Row({Value(int64_t{3}),
+                 Value(static_cast<int64_t>(UINT64_C(11))).WithUnsigned(),
+                 Value::Numeric(n_small), Value(-0.0)}));
+
+  const std::vector<Expression> p_aggs = {
+      make_agg(AggregationType::kSum, "xu", PartialAggMode::kPartial),
+      make_agg(AggregationType::kSum, "xn", PartialAggMode::kPartial),
+      make_agg(AggregationType::kAvg, "xn", PartialAggMode::kPartial),
+      make_agg(AggregationType::kSum, "xd", PartialAggMode::kPartial),
+  };
+  const std::vector<Expression> c_aggs = {
+      make_agg(AggregationType::kSum, "su", PartialAggMode::kCombine),
+      make_agg(AggregationType::kSum, "sn", PartialAggMode::kCombine),
+      make_agg(AggregationType::kAvg, "an", PartialAggMode::kCombine),
+      make_agg(AggregationType::kSum, "sd", PartialAggMode::kCombine),
+  };
+  const std::vector<Expression> f_aggs = {
+      make_agg(AggregationType::kSum, "su", PartialAggMode::kFinal),
+      make_agg(AggregationType::kSum, "sn", PartialAggMode::kFinal),
+      make_agg(AggregationType::kAvg, "an", PartialAggMode::kFinal),
+      make_agg(AggregationType::kSum, "sd", PartialAggMode::kFinal),
+  };
+  const std::vector<Expression> dual_aggs = {
+      make_agg(AggregationType::kSum, "sn", PartialAggMode::kCombine),
+      make_agg(AggregationType::kSum, "sn", PartialAggMode::kFinal),
+      make_agg(AggregationType::kSum, "sd", PartialAggMode::kCombine),
+      make_agg(AggregationType::kSum, "sd", PartialAggMode::kFinal),
+  };
+
+  for (bool spill : {false, true}) {
+    ASSIGN_OR_ASSERT_FAIL(
+        std::vector<Row>, p0,
+        run_stage(raw_schema, partial_schema, p_aggs, {c0}, /*dop=*/2, spill));
+    ASSIGN_OR_ASSERT_FAIL(
+        std::vector<Row>, p1,
+        run_stage(raw_schema, partial_schema, p_aggs, {c1}, /*dop=*/2, spill));
+    DataChunk p0_chunk(partial_schema);
+    for (const Row& r : p0) p0_chunk.Append(r);
+    DataChunk p1_chunk(partial_schema);
+    for (const Row& r : p1) p1_chunk.Append(r);
+
+    // Combine + Final in the same sink shares one CompactState transition slot.
+    ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, dual_rows,
+                          run_stage(partial_schema, dual_schema, dual_aggs,
+                                    {p0_chunk, p1_chunk}, /*dop=*/2, spill));
+    std::unordered_map<int64_t, Row> dual_by_k;
+    for (const Row& r : dual_rows) dual_by_k.emplace(r[0].AsInt64(), r);
+    ASSERT_EQ(dual_by_k.size(), 3U) << "spill=" << spill;
+    EXPECT_EQ(dual_by_k.at(1)[2].AsNumeric().ToString(), "0");
+    EXPECT_DOUBLE_EQ(dual_by_k.at(1)[4].AsDouble(), 1.0);
+    EXPECT_TRUE(dual_by_k.at(2)[1].IsNull());
+    EXPECT_TRUE(dual_by_k.at(2)[2].IsNull());
+    EXPECT_EQ(dual_by_k.at(3)[2].AsNumeric().ToString(), "5.25");
+    EXPECT_DOUBLE_EQ(dual_by_k.at(3)[4].AsDouble(), 0.0);
+    EXPECT_TRUE(std::signbit(dual_by_k.at(3)[4].AsDouble()));
+
+    ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, c_rows,
+                          run_stage(partial_schema, partial_schema, c_aggs,
+                                    {p0_chunk, p1_chunk}, /*dop=*/2, spill));
+    DataChunk c_chunk(partial_schema);
+    for (const Row& r : c_rows) c_chunk.Append(r);
+    ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, f_rows,
+                          run_stage(partial_schema, final_schema, f_aggs,
+                                    {c_chunk}, /*dop=*/2, spill));
+    std::unordered_map<int64_t, Row> by_k;
+    for (const Row& r : f_rows) by_k.emplace(r[0].AsInt64(), r);
+
+    ASSERT_EQ(by_k.size(), 3U) << "spill=" << spill;
+    EXPECT_TRUE(by_k.at(1)[1].IsUnsigned());
+    EXPECT_EQ(static_cast<uint64_t>(by_k.at(1)[1].AsInt64()),
+              UINT64_C(9223372036854775820));
+    EXPECT_EQ(by_k.at(1)[2].AsNumeric().ToString(), "0");
+    EXPECT_EQ(by_k.at(1)[3].AsNumeric().ToString(), "0");
+    EXPECT_DOUBLE_EQ(by_k.at(1)[4].AsDouble(), 1.0);
+    EXPECT_TRUE(by_k.at(2)[1].IsNull());
+    EXPECT_TRUE(by_k.at(2)[2].IsNull());
+    EXPECT_TRUE(by_k.at(2)[3].IsNull());
+    EXPECT_TRUE(by_k.at(2)[4].IsNull());
+    EXPECT_EQ(static_cast<uint64_t>(by_k.at(3)[1].AsInt64()), UINT64_C(11));
+    EXPECT_EQ(by_k.at(3)[2].AsNumeric().ToString(), "5.25");
+    EXPECT_EQ(by_k.at(3)[3].AsNumeric().ToString(), "5.25");
+    EXPECT_DOUBLE_EQ(by_k.at(3)[4].AsDouble(), 0.0);
+    EXPECT_TRUE(std::signbit(by_k.at(3)[4].AsDouble()));
+  }
+
+  // UINT64 SUM overflow must defer through kPartial and fail at kFinal.
+  DataChunk u_ovf_c(raw_schema);
+  u_ovf_c.Append(Row({Value(int64_t{1}),
+                      Value(static_cast<int64_t>(UINT64_MAX)).WithUnsigned(),
+                      Value::Numeric(n_small), Value(1.0)}));
+  u_ovf_c.Append(Row({Value(int64_t{1}),
+                      Value(static_cast<int64_t>(UINT64_C(1))).WithUnsigned(),
+                      Value::Numeric(n_small), Value(1.0)}));
+  ASSIGN_OR_ASSERT_FAIL(
+      std::vector<Row>, u_part,
+      run_stage(raw_schema, partial_schema, p_aggs, {u_ovf_c}, 1, false));
+  DataChunk u_part_chunk(partial_schema);
+  for (const Row& r : u_part) u_part_chunk.Append(r);
+  const auto u_fin =
+      run_stage(partial_schema, final_schema, f_aggs, {u_part_chunk}, 1, false);
+  EXPECT_EQ(u_fin.GetStatus().GetCode(), StatusCode::kIsInfinity);
+}
+
 }  // namespace
 }  // namespace tinylamb
