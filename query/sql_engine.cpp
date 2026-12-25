@@ -7144,7 +7144,18 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
     for (const auto& term : select.OrderBy()) {
       Expr key = term.expression;
       optional<size_t> key_slot;
-      if (auto ord = ParseOrderByOrdinal(key)) {
+      if (term.ordinal_resolved && term.resolved_ordinal >= 1) {
+        if (term.resolved_ordinal > resolved_names.size()) {
+          return StatusError(SC::kInvalidArgument,
+                             "ORDER BY ordinal out of range");
+        }
+        const size_t idx = term.resolved_ordinal - 1;
+        key =
+            ReapplyCollation(ColumnValueExp(CN("", resolved_names[idx])), key);
+        if (CollationOfExpression(key) == Collation::kNone) {
+          key_slot = idx;
+        }
+      } else if (auto ord = ParseOrderByOrdinal(key)) {
         if (!ord->InRange(resolved_names.size())) {
           return StatusError(SC::kInvalidArgument,
                              "ORDER BY ordinal out of range");

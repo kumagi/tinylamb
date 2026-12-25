@@ -1718,6 +1718,40 @@ TEST_F(LateralSetOpRegressionTest, LateralWithRollup) {
                                   {1, 200, 2},
                                   {2, -9999, 2},
                                   {2, 200, 2}}));
+
+  auto rollup_ordered = RunIntRows(
+      "SELECT o.id, l.w, COUNT(*) AS cnt FROM o, "
+      "LATERAL (SELECT w FROM i WHERE i.k > o.k) l "
+      "GROUP BY ROLLUP(o.id, l.w) ORDER BY 1, 2, 3",
+      &err);
+  ASSERT_TRUE(rollup_ordered.HasValue()) << err;
+  EXPECT_EQ(rollup_ordered.Value(), (Rows{{-9999, -9999, 5},
+                                          {1, -9999, 3},
+                                          {1, 100, 1},
+                                          {1, 200, 2},
+                                          {2, -9999, 2},
+                                          {2, 200, 2}}));
+
+  auto rollup_alias_ordered = RunIntRows(
+      "SELECT o.id, l.w, COUNT(*) AS cnt FROM o, "
+      "LATERAL (SELECT w FROM i WHERE i.k > o.k) l "
+      "GROUP BY ROLLUP(o.id, l.w) ORDER BY cnt DESC, 1, 2",
+      &err);
+  ASSERT_TRUE(rollup_alias_ordered.HasValue()) << err;
+  EXPECT_EQ(rollup_alias_ordered.Value(), (Rows{{-9999, -9999, 5},
+                                                {1, -9999, 3},
+                                                {1, 200, 2},
+                                                {2, -9999, 2},
+                                                {2, 200, 2},
+                                                {1, 100, 1}}));
+
+  auto plain_rollup_ordered = RunIntRows(
+      "SELECT o.id, COUNT(*) AS cnt FROM o "
+      "GROUP BY ROLLUP(o.id) ORDER BY 2 DESC, 1",
+      &err);
+  ASSERT_TRUE(plain_rollup_ordered.HasValue()) << err;
+  EXPECT_EQ(plain_rollup_ordered.Value(),
+            (Rows{{-9999, 3}, {1, 1}, {2, 1}, {3, 1}}));
 }
 
 }  // namespace tinylamb
