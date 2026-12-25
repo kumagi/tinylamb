@@ -107,6 +107,13 @@ _FMF_ATTR_RE = re.compile(
 )
 _LLVM_FMA_RE = re.compile(r"@llvm\.(?:fma|fmuladd)\.")
 _CALL_OR_INVOKE_RE = re.compile(r"\b(?:call|invoke)\b")
+# F1/L7 compiled join probe (`JitHtProbeStage`) entry points and the calls a
+# fully inlined probe loop may still contain (LLVM intrinsics only).
+_HT_PROBE_FN_RE = re.compile(r"^tinylamb_ht_probe_(?:heads|pairs)$")
+_PREFETCH_CALL_RE = re.compile(r"\bcall\s+void\s+@llvm\.prefetch")
+_NON_INTRINSIC_CALL_RE = re.compile(r"\b(?:call|invoke)\b[^@\n]*@(?!llvm\.)")
+# C4 narrow-width lanes kept in-loop: >= 8-lane i8/i16/i32 vectors.
+_NARROW_VEC_RE = re.compile(r"<(\d+) x i(8|16|32)>")
 
 # Constant-RHS integer division/remainder in LLVM IR (for spotting const-div
 # modules even without a dedicated --dump-dir const_div=...).
@@ -607,6 +614,17 @@ def parse_ir_module(
       _HOT_PROJ_LOOP_RE.search(post_ir)
       or (pre_ir is not None and _HOT_PROJ_LOOP_RE.search(pre_ir))
   )
+  ht_probe_fns = 0
+  ht_probe_prefetch_fns = 0
+  ht_probe_helper_calls = 0
+  for fn_name, _hdr, body in _iter_ir_functions_with_header(post_ir):
+    if _HT_PROBE_FN_RE.match(fn_name):
+      ht_probe_fns += 1
+      ht_probe_prefetch_fns += int(bool(_PREFETCH_CALL_RE.search(body)))
+      ht_probe_helper_calls += len(_NON_INTRINSIC_CALL_RE.findall(body))
+  narrow_lane_vecs = sum(
+      1 for m in _NARROW_VEC_RE.finditer(post_ir) if int(m.group(1)) >= 8
+  )
   for fn_name, hdr, body in _iter_ir_functions_with_header(post_ir):
     if is_hot_function(fn_name):
       hot_alloca_post += len(_ALLOCA_RE.findall(body))
@@ -720,6 +738,10 @@ def parse_ir_module(
       "hot_loop_invariant_reloads": hot_loop_invariant_reloads,
       "not_null_memset_count": not_null_memset_count,
       "reduce_sel_scalar_fallback": reduce_sel_scalar_fallback,
+      "ht_probe_fns": ht_probe_fns,
+      "ht_probe_prefetch_fns": ht_probe_prefetch_fns,
+      "ht_probe_helper_calls": ht_probe_helper_calls,
+      "narrow_lane_vecs": narrow_lane_vecs,
   }
 
 
@@ -1282,6 +1304,13 @@ def analyze_dump_dir(
             "hot_loop_invariant_reloads"
         ]
       totals["not_null_memset_count"] += ir_m["not_null_memset_count"]
+      totals["ht_probe_fns"] += ir_m["ht_probe_fns"]
+      totals["ht_probe_prefetch_fns"] += ir_m["ht_probe_prefetch_fns"]
+      totals["ht_probe_helper_calls"] += ir_m["ht_probe_helper_calls"]
+      if ir_m["ht_probe_fns"] > 0:
+        totals["ht_probe_modules"] += 1
+        totals["ht_probe_rows_executed"] += rows_by_name.get(stem, 0)
+      totals["narrow_lane_modules"] += int(ir_m["narrow_lane_vecs"] > 0)
       totals["reduce_sel_scalar_fallback_count"] += ir_m[
           "reduce_sel_scalar_fallback"
       ]
@@ -1507,6 +1536,9 @@ def analyze_dump_dir(
               "hot_loop_invariant_reloads_stage",
               "not_null_memset_count", "reduce_sel_scalar_fallback_count",
               "executed_rows_total", "simd_executed_rows",
+              "ht_probe_modules", "ht_probe_fns", "ht_probe_prefetch_fns",
+              "ht_probe_helper_calls", "ht_probe_rows_executed",
+              "narrow_lane_modules",
           )
       },
       "by_tag": tag_summary,
@@ -1531,6 +1563,8 @@ def evaluate_gate(
     check_dead_in_jit_test: bool = False,
     require_vpcompress: bool = False,
     strict_per_fn_rsp: bool = False,
+    require_ht_probe: bool = False,
+    require_narrow_lanes: bool = False,
 ) -> tuple[list[str], list[str]]:
   """Evaluate plan §7.2 thresholds for `gate` (`G0`..`G5`).
 
@@ -1862,6 +1896,40 @@ def evaluate_gate(
         any_avx512_filter = True
       total_vpcompress += t["vpcompress"]
 
+  # 14. F1/L7 compiled join probe (G1+): every emitted `tinylamb_ht_probe_*`
+  #   loop carries the L7 software prefetch and calls no out-of-line helper;
+  #   `--require-ht-probe` additionally requires >= 1 probe module that
+  #   executed rows (i.e. the C++ `ProbeFlatAoS16Batch` hot loop was replaced).
+  #   `--require-narrow-lanes` requires >= 1 module with C4 narrow lanes.
+  ht_fns = ht_rows = narrow_mods = 0
+  for label, c in sorted(corpora.items()):
+    t = c["totals"]
+    ht_fns += int(t.get("ht_probe_fns", 0))
+    ht_rows += int(t.get("ht_probe_rows_executed", 0))
+    narrow_mods += int(t.get("narrow_lane_modules", 0))
+    if g >= 1 and int(t.get("ht_probe_fns", 0)) > 0:
+      missing_pf = int(t["ht_probe_fns"]) - int(t.get("ht_probe_prefetch_fns", 0))
+      if missing_pf > 0:
+        failures.append(
+            f"[{label}] ht_probe fns without llvm.prefetch={missing_pf} "
+            f"(L7 group/rolling prefetch must be present at {gate})"
+        )
+      if int(t.get("ht_probe_helper_calls", 0)) > 0:
+        failures.append(
+            f"[{label}] ht_probe helper calls={t['ht_probe_helper_calls']} "
+            f"(probe loop must be fully inlined at {gate})"
+        )
+  if require_ht_probe and (ht_fns == 0 or ht_rows == 0):
+    failures.append(
+        f"compiled ht_probe fns={ht_fns} executed_rows={ht_rows} "
+        "(--require-ht-probe: the LLVM probe stage must replace the C++ hot loop)"
+    )
+  if require_narrow_lanes and narrow_mods == 0:
+    failures.append(
+        "narrow_lane_modules=0 (--require-narrow-lanes: no <N x i8/i16/i32> "
+        "lanes kept in-loop)"
+    )
+
   # 11. vpcompress on AVX-512 filter: required at G1+.
   if g >= 1 and (any_avx512_filter or require_vpcompress) and total_vpcompress == 0:
     failures.append(
@@ -1965,7 +2033,10 @@ def format_summary(report: dict[str, Any]) -> str:
         f"{t.get('hot_loop_invariant_reloads', 0)} "
         f"nn_memset={t.get('not_null_memset_count', 0)} "
         f"rsel_fb={t.get('reduce_sel_scalar_fallback_count', 0)} "
-        f"stage_opt_rate={so_rate_s} mat_bounds={mat_pp_s}"
+        f"stage_opt_rate={so_rate_s} mat_bounds={mat_pp_s} "
+        f"ht_probe={t.get('ht_probe_fns', 0)}(pf={t.get('ht_probe_prefetch_fns', 0)},"
+        f"rows={t.get('ht_probe_rows_executed', 0)}) "
+        f"narrow_mods={t.get('narrow_lane_modules', 0)}"
     )
     cm = js.get("compile_ms", {})
     if cm.get("count", 0) > 0:
@@ -2073,6 +2144,16 @@ def main(argv: list[str] | None = None) -> int:
       "(%%rsp) < 5%%.",
   )
   parser.add_argument(
+      "--require-ht-probe",
+      action="store_true",
+      help="Require >= 1 executed compiled join-probe module (F1/L7).",
+  )
+  parser.add_argument(
+      "--require-narrow-lanes",
+      action="store_true",
+      help="Require >= 1 module keeping C4 narrow <N x i8/i16/i32> lanes.",
+  )
+  parser.add_argument(
       "--explain-log",
       action="append",
       type=Path,
@@ -2152,6 +2233,8 @@ def main(argv: list[str] | None = None) -> int:
         check_dead_in_jit_test=args.check_dead_in_jit_test,
         require_vpcompress=args.require_vpcompress,
         strict_per_fn_rsp=args.strict_per_fn_rsp,
+        require_ht_probe=args.require_ht_probe,
+        require_narrow_lanes=args.require_narrow_lanes,
     )
 
   report = {

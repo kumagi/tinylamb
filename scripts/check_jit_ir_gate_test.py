@@ -842,6 +842,67 @@ k5b.ok:
     )
     self.assertTrue(any("hot_loop_invariant_reloads=2" in e for e in f_inv))
 
+  def test_f1_ht_probe_prefetch_inlining_and_require_flags(self):
+    good_ir = """
+define i64 @tinylamb_ht_probe_pairs(ptr readonly captures(none) %0, i64 %1) {
+entry:
+  call void @llvm.prefetch.p0(ptr %0, i32 0, i32 1, i32 1)
+  %v = load <16 x i8>, ptr %0, align 1
+  ret i64 0
+}
+define void @tinylamb_ht_probe_heads(ptr %0, i64 %1) {
+entry:
+  call void @llvm.prefetch.p0(ptr %0, i32 0, i32 1, i32 1)
+  ret void
+}
+"""
+    bad_ir = """
+define void @tinylamb_ht_probe_heads(ptr %0, i64 %1) {
+entry:
+  %h = call i64 @tinylamb_hash_helper(i64 %1)
+  ret void
+}
+"""
+    m_good = jg.parse_ir_module("tinylamb_ht_probe_stage", good_ir)
+    m_bad = jg.parse_ir_module("tinylamb_ht_probe_stage", bad_ir)
+    me_ok = {"total": 0, "unjustified": 0}
+
+    self.assertEqual(m_good["ht_probe_fns"], 2)
+    self.assertEqual(m_good["ht_probe_prefetch_fns"], 2)
+    self.assertEqual(m_good["ht_probe_helper_calls"], 0)
+    self.assertEqual(m_good["narrow_lane_vecs"], 1)
+    self.assertEqual(m_bad["ht_probe_fns"], 1)
+    self.assertEqual(m_bad["ht_probe_prefetch_fns"], 0)
+    self.assertEqual(m_bad["ht_probe_helper_calls"], 1)
+    self.assertEqual(m_bad["narrow_lane_vecs"], 0)
+
+    ok = _make_corpus(
+        ht_probe_fns=2, ht_probe_prefetch_fns=2, ht_probe_rows_executed=100,
+        narrow_lane_modules=1,
+    )
+    f_ok, _ = jg.evaluate_gate(
+        "G5", {"sql": ok}, me_ok, require_ht_probe=True,
+        require_narrow_lanes=True,
+    )
+    self.assertFalse([e for e in f_ok if "ht_probe" in e or "narrow" in e])
+    bad = _make_corpus(
+        ht_probe_fns=1, ht_probe_prefetch_fns=0, ht_probe_helper_calls=1
+    )
+    f_bad, _ = jg.evaluate_gate("G1", {"sql": bad}, me_ok)
+    self.assertTrue(any("without llvm.prefetch=1" in e for e in f_bad))
+    self.assertTrue(any("ht_probe helper calls=1" in e for e in f_bad))
+    f_g0, _ = jg.evaluate_gate("G0", {"sql": bad}, me_ok)
+    self.assertFalse([e for e in f_g0 if "ht_probe" in e])
+    none = _make_corpus()
+    f_req, _ = jg.evaluate_gate(
+        "G5", {"sql": none}, me_ok, require_ht_probe=True,
+        require_narrow_lanes=True,
+    )
+    self.assertTrue(any("--require-ht-probe" in e for e in f_req))
+    self.assertTrue(any("--require-narrow-lanes" in e for e in f_req))
+    f_unreq, _ = jg.evaluate_gate("G5", {"sql": none}, me_ok)
+    self.assertFalse([e for e in f_unreq if "ht_probe" in e or "narrow" in e])
+
   def test_g4_stage_opt_fire_rate_simd_rows_and_materialization_boundaries(self):
     vec_ss = (
         "define i64 @tinylamb_scalar_stage(ptr readonly %0) {\n"
