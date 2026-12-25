@@ -144,16 +144,6 @@ class Optimizer {
       const std::vector<NamedExpression>& outputs, TransactionContext& ctx,
       const OptimizerOptions& options = OptimizerOptions::Default(),
       const Expression& having = nullptr, const GroupingTailSpec& tail = {});
-  // Plan UNION ALL with ORDER BY / LIMIT / OFFSET / WITH TIES in a Cascades
-  // Memo (comparing MergeAppend against Sort/TopN with per-key collations).
-  static StatusOr<Plan> OptimizeUnionAllOrdering(
-      const std::vector<Plan>& children,
-      const std::vector<Expression>& order_expressions,
-      const std::vector<bool>& order_ascending,
-      const std::vector<std::optional<bool>>& order_nulls_first,
-      const std::vector<std::string>& order_collations, size_t limit_count,
-      size_t limit_offset, bool with_ties, TransactionContext& ctx,
-      const OptimizerOptions& options = OptimizerOptions::Default());
 };
 
 }  // namespace tinylamb

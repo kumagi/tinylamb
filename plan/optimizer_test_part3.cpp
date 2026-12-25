@@ -3577,32 +3577,10 @@ TEST_F(OptimizerTest,
   ASSERT_SUCCESS(ctx.Abort());
 }
 
-TEST_F(OptimizerTest,
-       OptimizeUnionAllOrderingGroupingDecorrelateAndImplRuleCount) {
+TEST_F(OptimizerTest, GroupingDecorrelateAndImplRuleCount) {
   EXPECT_EQ(DefaultImplementationRules().Rules().size(), 27U);
 
   TransactionContext ctx = rs_->BeginContext();
-  // 2-way and 3-way UNION ALL with swapped/renamed branch columns +
-  // LIMIT/OFFSET.
-  const Schema sa(
-      "a", {Column("x", ValueType::kInt64), Column("y", ValueType::kInt64)});
-  const Schema sb(
-      "b", {Column("y", ValueType::kInt64), Column("x", ValueType::kInt64)});
-  const Schema sc(
-      "c", {Column("p", ValueType::kInt64), Column("q", ValueType::kInt64)});
-  Plan pa = std::make_shared<ValuesPlan>(
-      sa, std::vector<Row>{Row({Value(int64_t{30}), Value(int64_t{1})}),
-                           Row({Value(int64_t{10}), Value(int64_t{2})})});
-  Plan pb = std::make_shared<ValuesPlan>(
-      sb, std::vector<Row>{Row({Value(int64_t{5}), Value(int64_t{999})}),
-                           Row({Value(int64_t{25}), Value(int64_t{0})})});
-  Plan pc = std::make_shared<ValuesPlan>(
-      sc, std::vector<Row>{Row({Value(int64_t{15}), Value(int64_t{7})})});
-  auto u2_or = Optimizer::OptimizeUnionAllOrdering(
-      {pa, pb}, {ColumnValueExp(ColumnName("", "x"))}, {true}, {std::nullopt},
-      {""}, 0, 0, false, ctx);
-  ASSERT_TRUE(u2_or.HasValue()) << u2_or.GetStatus();
-  const Plan u2 = u2_or.MoveValue();
   auto collect_first = [&](const Plan& p) {
     Executor ex = p->EmitExecutor(ctx);
     EXPECT_EQ(ex->GetStatus(), Status::kSuccess);
@@ -3614,87 +3592,6 @@ TEST_F(OptimizerTest,
     EXPECT_EQ(ex->GetStatus(), Status::kSuccess);
     return vals;
   };
-  EXPECT_EQ(collect_first(u2), (std::vector<int64_t>{5, 10, 25, 30}));
-
-  auto u3_or = Optimizer::OptimizeUnionAllOrdering(
-      {pa, pb, pc}, {ColumnValueExp(ColumnName("", "x"))}, {true},
-      {std::nullopt}, {""}, 3, 1, false, ctx);
-  ASSERT_TRUE(u3_or.HasValue()) << u3_or.GetStatus();
-  const Plan u3 = u3_or.MoveValue();
-  EXPECT_EQ(collect_first(u3), (std::vector<int64_t>{10, 15, 25}));
-
-  // Zero-row (unanalyzed) unordered branches must prefer bounded TopN over
-  // two full BufferedSorts under MergeAppend.
-  Plan empty_a = std::make_shared<ValuesPlan>(sa, std::vector<Row>{});
-  Plan empty_b = std::make_shared<ValuesPlan>(sb, std::vector<Row>{});
-  ASSIGN_OR_ASSERT_FAIL(
-      Plan, u_zero,
-      Optimizer::OptimizeUnionAllOrdering(
-          {empty_a, empty_b}, {ColumnValueExp(ColumnName("", "x"))}, {true},
-          {std::nullopt}, {""}, 2, 0, false, ctx));
-  std::ostringstream u_zero_dump;
-  u_zero->Dump(u_zero_dump, 0);
-  EXPECT_NE(u_zero_dump.str().find("TopN (limit=2"), std::string::npos)
-      << u_zero_dump.str();
-  EXPECT_EQ(u_zero_dump.str().find("BufferedSort"), std::string::npos)
-      << u_zero_dump.str();
-
-  // Larger unordered branches with qualified/swapped schemas push TopN(2) into
-  // each branch and merge via MergeAppend without redundant BufferedSorts.
-  std::vector<Row> rows_a, rows_b;
-  for (int64_t i = 0; i < 50; ++i) {
-    rows_a.push_back(Row({Value(100 - (i * 2)), Value(i)}));
-    rows_b.push_back(Row({Value(101 - (i * 2)), Value(i)}));
-  }
-  Plan big_a = std::make_shared<ValuesPlan>(sa, std::move(rows_a));
-  Plan big_b = std::make_shared<ValuesPlan>(sb, std::move(rows_b));
-  ASSIGN_OR_ASSERT_FAIL(
-      Plan, u_big,
-      Optimizer::OptimizeUnionAllOrdering(
-          {big_a, big_b}, {ColumnValueExp(ColumnName("", "x"))}, {true},
-          {std::nullopt}, {""}, 2, 0, false, ctx));
-  std::ostringstream u_big_dump;
-  u_big->Dump(u_big_dump, 0);
-  EXPECT_NE(u_big_dump.str().find("MergeAppend"), std::string::npos)
-      << u_big_dump.str();
-  EXPECT_NE(u_big_dump.str().find("TopN (limit=2"), std::string::npos)
-      << u_big_dump.str();
-  EXPECT_EQ(u_big_dump.str().find("BufferedSort"), std::string::npos)
-      << u_big_dump.str();
-  EXPECT_EQ(collect_first(u_big), (std::vector<int64_t>{2, 3}));
-
-  // Mismatched branch collation declines cleanly so caller keeps post-sort.
-  Column ci_col("s", ValueType::kVarChar);
-  ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
-  Plan pci =
-      std::make_shared<ValuesPlan>(Schema("ci", {ci_col}), std::vector<Row>{});
-  Plan pbin = std::make_shared<ValuesPlan>(
-      Schema("bin", {Column("s", ValueType::kVarChar)}), std::vector<Row>{});
-  const auto mismatch = Optimizer::OptimizeUnionAllOrdering(
-      {pci, pbin}, {ColumnValueExp(ColumnName("", "s"))}, {true},
-      {std::nullopt}, {std::string(CollationName(Collation::kCaseInsensitive))},
-      5, 0, false, ctx);
-  EXPECT_EQ(mismatch.GetStatus(), Status::kNotImplemented);
-
-  // Single-row ValuesPlan branches lift to kValues so values_fold_into_union
-  // collapses them into one Values scan instead of a UnionAll/MergeAppend.
-  Plan one_a = std::make_shared<ValuesPlan>(
-      sa, std::vector<Row>{Row({Value(int64_t{20}), Value(int64_t{1})})});
-  Plan one_b = std::make_shared<ValuesPlan>(
-      sa, std::vector<Row>{Row({Value(int64_t{10}), Value(int64_t{2})})});
-  ASSIGN_OR_ASSERT_FAIL(
-      Plan, u_fold,
-      Optimizer::OptimizeUnionAllOrdering(
-          {one_a, one_b}, {ColumnValueExp(ColumnName("", "x"))}, {true},
-          {std::nullopt}, {""}, 0, 0, false, ctx));
-  std::ostringstream u_fold_dump;
-  u_fold->Dump(u_fold_dump, 0);
-  EXPECT_EQ(u_fold_dump.str().find("UnionAll"), std::string::npos)
-      << u_fold_dump.str();
-  EXPECT_EQ(u_fold_dump.str().find("MergeAppend"), std::string::npos)
-      << u_fold_dump.str();
-  EXPECT_EQ(collect_first(u_fold), (std::vector<int64_t>{10, 20}));
-
   // OptimizeGrouping: duplicate unqualified key names (n1.n_name, n2.n_name),
   // global agg on empty input, and ANY_VALUE preserving und:ci + IsUnsigned.
   {
@@ -5118,16 +5015,49 @@ TEST_F(OptimizerTest, QueryDataRewritePreservesPartialAggMode) {
   ASSERT_SUCCESS(ctx.PreCommit());
 }
 
-TEST_F(OptimizerTest, OptimizeUnionAllOrderingAppliesOptimizerOptions) {
+TEST_F(OptimizerTest, OptimizeLogicalUnionAllOrderingAppliesOptimizerOptions) {
   const Schema sc("u", {Column("k", ValueType::kInt64)});
   std::vector<Row> rows;
   rows.reserve(64);
   for (int64_t i = 64; i >= 1; --i) {
     rows.emplace_back(std::vector<Value>{Value(i)});
   }
-  const Plan b1 = std::make_shared<ValuesPlan>(sc, rows);
-  const Plan b2 = std::make_shared<ValuesPlan>(sc, rows);
-  const std::vector<Expression> ord{ColumnValueExp(ColumnName("", "k"))};
+  const auto shared_rows = std::make_shared<const std::vector<Row>>(rows);
+  auto make_query = [&]() {
+    LogicalQuery lq;
+    lq.aux_relations.emplace("$u0", sc);
+    lq.aux_relations.emplace("$u1", sc);
+    std::vector<std::unique_ptr<normalize::LogicalNode>> kids;
+    kids.push_back(normalize::MakeLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kValues,
+            .shared_values = shared_rows,
+            .output_schema = sc},
+        {}, {"$u0"}, "setop_leaf:0"));
+    kids.push_back(normalize::MakeLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kValues,
+            .shared_values = shared_rows,
+            .output_schema = sc},
+        {}, {"$u1"}, "setop_leaf:1"));
+    auto uall = normalize::MakeLogicalNode(
+        cascades::LogicalExpression{.operation =
+                                        cascades::LogicalOperator::kUnionAll},
+        std::move(kids), {"$u0", "$u1"}, "setop_union_all");
+    lq.tree.root = normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kSort,
+            .target_list = {
+                NamedExpression("", ColumnValueExp(ColumnName("", "k")))},
+            .sort_ascending = {true},
+            .sort_nulls_first = {std::nullopt}},
+        std::move(uall), "setop_sort");
+    lq.root_required.ordering = {ColumnName("", "k")};
+    lq.root_required.sort_ascending = {true};
+    lq.root_required.sort_nulls_first = {std::nullopt};
+    lq.root_required.ordering_required = true;
+    return lq;
+  };
   OptimizerOptions tight = OptimizerOptions::Default();
   tight.operator_memory_budget_bytes = 64;
   tight.effective_dop = 1;
@@ -5136,19 +5066,15 @@ TEST_F(OptimizerTest, OptimizeUnionAllOrderingAppliesOptimizerOptions) {
   wide.effective_dop = 1;
   TransactionContext ctx = rs_->BeginContext();
 
-  ASSIGN_OR_ASSERT_FAIL(
-      Plan, tight_plan,
-      Optimizer::OptimizeUnionAllOrdering({b1, b2}, ord, {true}, {std::nullopt},
-                                          {""}, 0, 0, false, ctx, tight));
-  ASSIGN_OR_ASSERT_FAIL(
-      Plan, wide_plan,
-      Optimizer::OptimizeUnionAllOrdering({b1, b2}, ord, {true}, {std::nullopt},
-                                          {""}, 0, 0, false, ctx, wide));
+  ASSIGN_OR_ASSERT_FAIL(LogicalOptimizeResult, tight_res,
+                        Optimizer::OptimizeLogical(make_query(), ctx, tight));
+  ASSIGN_OR_ASSERT_FAIL(LogicalOptimizeResult, wide_res,
+                        Optimizer::OptimizeLogical(make_query(), ctx, wide));
 
-  ASSERT_TRUE(tight_plan->ExplainInfo().cumulative_cost.has_value());
-  ASSERT_TRUE(wide_plan->ExplainInfo().cumulative_cost.has_value());
-  EXPECT_GT(*tight_plan->ExplainInfo().cumulative_cost,
-            *wide_plan->ExplainInfo().cumulative_cost);
+  ASSERT_TRUE(tight_res.plan->ExplainInfo().cumulative_cost.has_value());
+  ASSERT_TRUE(wide_res.plan->ExplainInfo().cumulative_cost.has_value());
+  EXPECT_GT(*tight_res.plan->ExplainInfo().cumulative_cost,
+            *wide_res.plan->ExplainInfo().cumulative_cost);
   ASSERT_SUCCESS(ctx.PreCommit());
 }
 
