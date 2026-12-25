@@ -4062,6 +4062,7 @@ StatusOr<TableStatistics> Database::GetStatistics(
   uint64_t tbl_ver = 0;
   uint64_t tbl_commit_ts = 0;
   std::optional<TableStatistics> cached_hit;
+  std::string cached_canonical;
   if (cache_eligible) {
     std::scoped_lock cache_lock(shared_stats_cache_mu_);
     cache_gen = shared_stats_cache_gen_;
@@ -4081,6 +4082,7 @@ StatusOr<TableStatistics> Database::GetStatistics(
         shared_stats_cache_lru_.splice(shared_stats_cache_lru_.begin(),
                                        shared_stats_cache_lru_, it->second);
         cached_hit = it->second->stats;
+        cached_canonical = it->second->canonical;
       }
     }
   }
@@ -4090,6 +4092,8 @@ StatusOr<TableStatistics> Database::GetStatistics(
     // next checkpoint flush (planner-only hint; cached entry stays unchanged).
     cached_hit->SetModificationCount(std::max(
         cached_hit->ModificationCount(), TablePendingMutations(lookup_key)));
+    cached_hit->SetUnanalyzedDeltaUpper(TableUnanalyzedDeltaUpper(
+        cached_canonical, cached_hit->LayoutGeneration()));
     return std::move(*cached_hit);
   }
   ASSIGN_OR_RETURN(Table, tbl, GetTable(ctx, schema_name));
@@ -4308,6 +4312,7 @@ StatusOr<TableStatistics> Database::GetStatistics(
           }
           shared_stats_cache_lru_.push_front(
               SharedStatsCacheEntry{.key = cache_key,
+                                    .canonical = canonical,
                                     .stats = ts,
                                     .bytes = entry_bytes,
                                     .commit_ts = cur_ts});
@@ -4322,7 +4327,26 @@ StatusOr<TableStatistics> Database::GetStatistics(
     ts.SetModificationCount(
         std::max(ts.ModificationCount(), TablePendingMutations(lookup_key)));
   }
+  ts.SetUnanalyzedDeltaUpper(
+      tbl.UnanalyzedMutationUpperBound(ts.LayoutGeneration()));
   return ts;
+}
+
+std::optional<uint64_t> Database::TableUnanalyzedDeltaUpper(
+    std::string_view canonical, uint64_t stats_layout_gen) const noexcept {
+  if (canonical.empty() || stats_layout_gen == 0) {
+    return std::nullopt;
+  }
+  std::shared_ptr<TableIncarnation> inc;
+  {
+    std::shared_lock lock(table_incarnations_mu_);
+    if (const auto it = table_incarnations_.find(canonical);
+        it != table_incarnations_.end()) {
+      inc = it->second;
+    }
+  }
+  return inc != nullptr ? inc->UnanalyzedMutationUpperBound(stats_layout_gen)
+                        : std::nullopt;
 }
 
 StatusOr<StatisticsMetaV9> Database::ReadStatisticsMeta(
@@ -4372,6 +4396,9 @@ Status Database::RewriteSameTxnStatsLayoutGen(TransactionContext& ctx,
     return updated;
   }
   ctx.txn_.MarkStatsPreBumped(first_pid, analyzed_gen);
+  if (const auto& inc = tbl_or.Value().IncarnationState(); inc != nullptr) {
+    inc->AliasAnalyzedStatsBaseline(analyzed_gen, next_gen);
+  }
   ctx.EraseCachedRelation(resolved);
   if (published_gen_out != nullptr) {
     *published_gen_out = next_gen;

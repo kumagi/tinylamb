@@ -14882,7 +14882,12 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
   const auto prev_stats = stats_;
   const uint64_t prev_layout_gen = layout_generation_;
   const auto prev_ext = extended_stats_;
+  const auto& target_inc = target.IncarnationState();
   const uint64_t generation = target.LayoutGeneration();
+  const uint64_t start_mutations =
+      target_inc != nullptr ? target_inc->CumulativeMutations() : 0;
+  const uint64_t start_rewrites =
+      target_inc != nullptr ? target_inc->CumulativeRewrites() : 0;
   auto try_load_tlcs_stats = [&](std::string_view encoded, uint64_t total_rows,
                                  Status* err_out) -> bool {
     if (encoded.empty() || generation == 0 || target.RowsRewrittenInPlace()) {
@@ -15405,6 +15410,15 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
     sample_rate_ = is_measured_ ? 1.0 : 0.0;
     layout_generation_ = generation;
     modification_count_ = 0;
+    unanalyzed_delta_upper_.reset();
+    if (target_inc != nullptr && generation != 0 && txn.ID() != 0 &&
+        txn.IsManagerAttached() &&
+        !target_inc->HasOtherActiveWriters(txn.ID())) {
+      const uint64_t preimage_bound =
+          txn.HasAnyPageVersionChains() ? start_rewrites : 0;
+      target_inc->RecordAnalyzedStatsBaseline(generation, start_mutations,
+                                              preimage_bound);
+    }
     analyzed_at_ms_ = std::chrono::duration_cast<std::chrono::milliseconds>(
                           std::chrono::system_clock::now().time_since_epoch())
                           .count();
@@ -16251,8 +16265,16 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
   SetPhysicalStats(std::move(phys));
   SetIndexStats(std::move(idx_stats));
   layout_generation_ = new_layout_gen;
+  unanalyzed_delta_upper_.reset();
   if (new_layout_gen == 0 && (block_sampled || is_subset || generation != 0)) {
     ClearLayoutProofs();
+  } else if (target_inc != nullptr && new_layout_gen != 0 && txn.ID() != 0 &&
+             txn.IsManagerAttached() &&
+             !target_inc->HasOtherActiveWriters(txn.ID())) {
+    const uint64_t preimage_bound =
+        txn.HasAnyPageVersionChains() ? start_rewrites : 0;
+    target_inc->RecordAnalyzedStatsBaseline(new_layout_gen, start_mutations,
+                                            preimage_bound);
   }
   modification_count_ = 0;
   analyzed_at_ms_ = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -17306,6 +17328,7 @@ void TableStatistics::Concat(const TableStatistics& rhs) {
 
 void TableStatistics::ClearLayoutProofs() {
   layout_generation_ = 0;
+  unanalyzed_delta_upper_.reset();
   for (ColumnStats& col : MutableColumns()) {
     col.ClearLayoutProofs();
   }

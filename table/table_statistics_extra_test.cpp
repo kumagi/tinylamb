@@ -5866,4 +5866,168 @@ TEST(StatsV9CollectionTest,
   }
 }
 
+TEST(StatsV9CollectionTest,
+     TableIncarnationUnanalyzedDeltaTrackingAndSoundness) {
+  ScopedEnvVar disable_auto_tlcs("TINYLAMB_ANALYZE_AUTO_TLCS", "0");
+  const std::string path = "inc_delta_v9_" + RandomString(12);
+  const Schema sc("d_t", {Column("k", ValueType::kInt64)});
+
+  RowPosition pos0;
+  RowPosition pos1;
+  RowPosition pos2;
+  uint64_t analyzed_gen = 0;
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(path));
+    // Same-txn INSERT + ANALYZE + COMMIT: pre-bumped layout_gen must stay
+    // anchored so post-ANALYZE mutations track an exact sound delta bound.
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, sc));
+      for (int64_t i = 0; i < 100; ++i) {
+        ASSIGN_OR_ASSERT_FAIL(RowPosition, p,
+                              tbl.Insert(ctx.txn_, Row({Value(i % 10)})));
+        if (i == 0) pos0 = p;
+        if (i == 1) pos1 = p;
+        if (i == 2) pos2 = p;
+      }
+      ASSERT_SUCCESS(db->RefreshStatistics(ctx, "d_t"));
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+    {
+      TransactionContext ro = db->BeginReadOnlyContext();
+      ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, ro.GetTable("d_t"));
+      ASSIGN_OR_ASSERT_FAIL(TableStatistics, st, db->GetStatistics(ro, "d_t"));
+      analyzed_gen = st.LayoutGeneration();
+      ASSERT_NE(analyzed_gen, 0U);
+      const auto delta = tbl->UnanalyzedMutationUpperBound(analyzed_gen);
+      ASSERT_TRUE(delta.has_value());
+      EXPECT_EQ(*delta, 0U);
+      EXPECT_EQ(st.UnanalyzedDeltaUpper(), delta);
+      ASSERT_SUCCESS(ro.PreCommit());
+    }
+
+    // Post-ANALYZE INSERT (3) + in-place UPDATE (2) + DELETE (1) => delta == 6.
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, ctx.GetTable("d_t"));
+      for (int i = 0; i < 3; ++i) {
+        ASSERT_SUCCESS(
+            tbl->Insert(ctx.txn_, Row({Value(int64_t{0})})).GetStatus());
+      }
+      ASSERT_SUCCESS(
+          tbl->Update(ctx.txn_, pos0, Row({Value(int64_t{0})})).GetStatus());
+      ASSERT_SUCCESS(
+          tbl->Update(ctx.txn_, pos1, Row({Value(int64_t{0})})).GetStatus());
+      ASSERT_SUCCESS(tbl->Delete(ctx.txn_, pos2));
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+    {
+      TransactionContext ro = db->BeginReadOnlyContext();
+      ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, ro.GetTable("d_t"));
+      ASSIGN_OR_ASSERT_FAIL(TableStatistics, st, db->GetStatistics(ro, "d_t"));
+      ASSERT_TRUE(tbl->RowsRewrittenInPlace());
+      const auto delta = tbl->UnanalyzedMutationUpperBound(analyzed_gen);
+      ASSERT_TRUE(delta.has_value());
+      EXPECT_EQ(*delta, 6U);
+      EXPECT_EQ(st.UnanalyzedDeltaUpper(), delta);
+
+      const stats::JoinKeyNorms relaxed =
+          st.ExtractSoundJoinKeyNorms(0, *tbl, delta);
+      EXPECT_TRUE(relaxed.exact_upper);
+      EXPECT_DOUBLE_EQ(relaxed.l1, 106.0);
+      EXPECT_DOUBLE_EQ(relaxed.linf, 16.0);
+      // Actual rows with k = 0 grew from 10 to 14 (<= relaxed.linf = 16).
+      EXPECT_GE(relaxed.linf, 14.0);
+      ASSERT_SUCCESS(ro.PreCommit());
+    }
+
+    // Concurrent uncommitted writer during ANALYZE must fail closed (no
+    // anchor).
+    {
+      TransactionContext writer = db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, wtbl,
+                            writer.GetTable("d_t"));
+      ASSERT_SUCCESS(
+          wtbl->Insert(writer.txn_, Row({Value(int64_t{0})})).GetStatus());
+
+      TransactionContext an = db->BeginContext();
+      ASSERT_SUCCESS(db->RefreshStatistics(an, "d_t"));
+      ASSERT_SUCCESS(an.PreCommit());
+
+      ASSIGN_OR_ASSERT_FAIL(TableStatistics, st_conc,
+                            db->GetStatistics(writer, "d_t"));
+      EXPECT_FALSE(
+          wtbl->UnanalyzedMutationUpperBound(st_conc.LayoutGeneration())
+              .has_value());
+      ASSERT_SUCCESS(writer.PreCommit());
+
+      TransactionContext ro = db->BeginReadOnlyContext();
+      ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, ro.GetTable("d_t"));
+      EXPECT_FALSE(tbl->UnanalyzedMutationUpperBound(st_conc.LayoutGeneration())
+                       .has_value());
+      ASSERT_SUCCESS(ro.PreCommit());
+    }
+
+    // Fresh ANALYZE with no concurrent writers re-anchors cleanly; checkpoint
+    // and reopen preserves anchor for clean generation, and fails closed if
+    // unanalyzed DML preceded shutdown.
+    {
+      TransactionContext an = db->BeginContext();
+      ASSERT_SUCCESS(db->RefreshStatistics(an, "d_t"));
+      ASSERT_SUCCESS(an.PreCommit());
+    }
+    ASSERT_SUCCESS(
+        db->WriteCheckpoint(/*allow_auto_compaction=*/false).GetStatus());
+  }
+
+  // Reopen with stats matching initial_layout_gen: post-restart DML relaxes
+  // cleanly from 0.
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(path));
+    uint64_t post_reopen_gen = 0;
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, ctx.GetTable("d_t"));
+      ASSIGN_OR_ASSERT_FAIL(TableStatistics, st, db->GetStatistics(ctx, "d_t"));
+      post_reopen_gen = st.LayoutGeneration();
+      EXPECT_EQ(tbl->UnanalyzedMutationUpperBound(post_reopen_gen),
+                std::optional<uint64_t>(0U));
+      ASSERT_SUCCESS(
+          tbl->Insert(ctx.txn_, Row({Value(int64_t{0})})).GetStatus());
+      ASSERT_SUCCESS(
+          tbl->Insert(ctx.txn_, Row({Value(int64_t{0})})).GetStatus());
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+    {
+      TransactionContext ro = db->BeginReadOnlyContext();
+      ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, ro.GetTable("d_t"));
+      EXPECT_EQ(tbl->UnanalyzedMutationUpperBound(post_reopen_gen),
+                std::optional<uint64_t>(2U));
+      ASSERT_SUCCESS(ro.PreCommit());
+    }
+    // Shut down WITH unanalyzed DML (layout_gen > post_reopen_gen).
+    ASSERT_SUCCESS(
+        db->WriteCheckpoint(/*allow_auto_compaction=*/false).GetStatus());
+  }
+
+  // Reopen after unanalyzed pre-shutdown DML must fail closed (no anchor for
+  // older stats_layout_gen).
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(path));
+    {
+      TransactionContext ro = db->BeginReadOnlyContext();
+      ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, ro.GetTable("d_t"));
+      ASSIGN_OR_ASSERT_FAIL(TableStatistics, st, db->GetStatistics(ro, "d_t"));
+      EXPECT_FALSE(
+          tbl->UnanalyzedMutationUpperBound(st.LayoutGeneration()).has_value());
+      EXPECT_FALSE(st.UnanalyzedDeltaUpper().has_value());
+      ASSERT_SUCCESS(ro.PreCommit());
+    }
+    db->DeleteAll();
+  }
+}
+
 }  // namespace tinylamb

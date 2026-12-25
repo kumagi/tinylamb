@@ -42,12 +42,11 @@ struct JoinKeyNorms {
 // and ||d_0 + e||_p <= ||d_0 + e||_1 <= l1_0 + delta_rows. Deletions only
 // decrease degrees and never violate an upper bound.
 //
-// MVCC precondition: `TableIncarnation::RowsRewrittenInPlace()` is a sticky
-// 1-bit latch without a cumulative rewrite/version-chain count, so callers that
-// observe `RowsRewrittenInPlace() == true` without an explicit upper bound on
-// cumulative rewrites + active historical versions must continue to fail closed
-// (`exact_upper = false, linf_exact_upper = false`). Invalid or negative
-// `delta_rows` also fails closed.
+// MVCC precondition: callers must supply a verified cumulative upper bound on
+// unanalyzed inserts + in-place rewrites + historical MVCC pre-images (e.g.
+// from `Table::UnanalyzedMutationUpperBound(stats.LayoutGeneration())`). When
+// mutations are untracked/unbounded or `delta_rows` is invalid/negative,
+// callers must fail closed (`exact_upper = false, linf_exact_upper = false`).
 [[nodiscard]] inline JoinKeyNorms RelaxJoinKeyNormsForDelta(
     const JoinKeyNorms& base, double delta_rows) noexcept {
   auto fail_closed = [&]() noexcept {

@@ -970,6 +970,16 @@ class TableStatistics {
   }
   void SetAnalyzedAtMs(int64_t ms) { analyzed_at_ms_ = ms; }
   void SetModificationCount(uint64_t mods) { modification_count_ = mods; }
+  // Verified upper bound on cumulative unanalyzed row mutations (inserts +
+  // in-place rewrites + historical MVCC pre-images) relative to
+  // `layout_generation_`, populated from `TableIncarnation` when bounded.
+  // Empty (std::nullopt) fails closed for Minkowski LpBound relaxation.
+  [[nodiscard]] std::optional<uint64_t> UnanalyzedDeltaUpper() const noexcept {
+    return layout_generation_ != 0 ? unanalyzed_delta_upper_ : std::nullopt;
+  }
+  void SetUnanalyzedDeltaUpper(std::optional<uint64_t> delta) noexcept {
+    unanalyzed_delta_upper_ = layout_generation_ != 0 ? delta : std::nullopt;
+  }
   [[nodiscard]] const std::vector<Row>* RowSample() const noexcept {
     return row_sample_ ? &row_sample_->rows : nullptr;
   }
@@ -1068,6 +1078,7 @@ class TableStatistics {
   uint64_t layout_generation_{0};
   int64_t analyzed_at_ms_{0};
   uint64_t modification_count_{0};
+  std::optional<uint64_t> unanalyzed_delta_upper_;
   double sample_rate_{0.0};
   bool is_measured_{false};
   bool is_sampled_{false};

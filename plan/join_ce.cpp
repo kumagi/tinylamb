@@ -3081,11 +3081,15 @@ void TightenLpBoundSnapshotWithRangeConditionalLp(
     const Table& tbl = *tit->second;
     const TableStatistics& bst = *sit->second;
     if (!bst.IsMeasured() || bst.IsSampled() || bst.LayoutGeneration() == 0 ||
-        bst.LayoutGeneration() != tbl.LayoutGeneration() ||
-        tbl.RowsRewrittenInPlace() || bst.ExtendedStats() == nullptr ||
-        bst.ExtendedStats()->empty()) {
+        bst.ExtendedStats() == nullptr || bst.ExtendedStats()->empty()) {
       continue;
     }
+    const std::optional<uint64_t> delta_opt =
+        tbl.UnanalyzedMutationUpperBound(bst.LayoutGeneration());
+    if (!delta_opt.has_value()) {
+      continue;
+    }
+    const double delta_rows = static_cast<double>(*delta_opt);
     const Schema& phys = tbl.GetSchema();
     const size_t ncols = phys.ColumnCount();
     std::vector<ColRange> ranges(ncols);
@@ -3347,21 +3351,40 @@ void TightenLpBoundSnapshotWithRangeConditionalLp(
         if (residual->l1 > 0.0) {
           add_bucket(*residual);
         }
+        stats::JoinKeyNorms cond_base{};
         if (matched == 0) {
-          cn.l1 = 0.0;
-          cn.l2 = 0.0;
-          cn.l4 = 0.0;
-          cn.linf = 0.0;
-          cn.exact_upper = true;
-          cn.linf_exact_upper = true;
+          cond_base.l1 = 0.0;
+          cond_base.l2 = 0.0;
+          cond_base.l4 = 0.0;
+          cond_base.linf = 0.0;
+          cond_base.exact_upper = true;
+          cond_base.linf_exact_upper = true;
+        } else {
+          const double l1_ub = RoundUpLpSum(sum_l1);
+          if (!std::isfinite(l1_ub)) {
+            continue;
+          }
+          cond_base.l1 = l1_ub;
+          if (all_norms_exact) {
+            cond_base.l2 = std::min(l1_ub, RoundUpLpSum(sum_l2));
+            cond_base.l4 = std::min(cond_base.l2, RoundUpLpSum(sum_l4));
+            cond_base.linf = std::min(cond_base.l4, RoundUpLpSum(sum_linf));
+            cond_base.exact_upper = true;
+            cond_base.linf_exact_upper = true;
+          } else if (all_linf_exact) {
+            cond_base.linf = std::min(l1_ub, RoundUpLpSum(sum_linf));
+            cond_base.linf_exact_upper = true;
+          } else {
+            continue;
+          }
+        }
+        const stats::JoinKeyNorms relaxed =
+            stats::RelaxJoinKeyNormsForDelta(cond_base, delta_rows);
+        if (!relaxed.exact_upper && !relaxed.linf_exact_upper) {
           continue;
         }
-        const double l1_ub = RoundUpLpSum(sum_l1);
-        if (!std::isfinite(l1_ub)) {
-          continue;
-        }
-        if (l1_ub < cn.l1) {
-          cn.l1 = l1_ub;
+        if (relaxed.l1 < cn.l1) {
+          cn.l1 = relaxed.l1;
           if (cn.l2 > cn.l1) cn.l2 = cn.l1;
           if (cn.l4 > cn.l1) cn.l4 = cn.l1;
           if (cn.linf > cn.l1) cn.linf = cn.l1;
@@ -3375,14 +3398,14 @@ void TightenLpBoundSnapshotWithRangeConditionalLp(
             *dst = clamped;
           }
         };
-        if (all_norms_exact) {
-          min_pos(&cn.l2, RoundUpLpSum(sum_l2), cn.l1);
-          min_pos(&cn.l4, RoundUpLpSum(sum_l4), cn.l1);
-          min_pos(&cn.linf, RoundUpLpSum(sum_linf), cn.l1);
+        if (relaxed.exact_upper) {
+          min_pos(&cn.l2, relaxed.l2, cn.l1);
+          min_pos(&cn.l4, relaxed.l4, cn.l1);
+          min_pos(&cn.linf, relaxed.linf, cn.l1);
           cn.exact_upper = true;
           cn.linf_exact_upper = true;
-        } else if (all_linf_exact) {
-          min_pos(&cn.linf, RoundUpLpSum(sum_linf), cn.l1);
+        } else if (relaxed.linf_exact_upper) {
+          min_pos(&cn.linf, relaxed.linf, cn.l1);
           cn.linf_exact_upper = true;
         }
       }

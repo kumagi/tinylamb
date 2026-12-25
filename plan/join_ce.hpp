@@ -22,6 +22,10 @@ inline constexpr size_t kMaxIbjsKeysPerJoin = 32;
 struct JoinCeSnapshot;
 struct FilteredSampleCache;
 
+void TightenLpBoundSnapshotWithRangeConditionalLp(
+    const cascades::Memo& memo, const std::vector<std::string>& rels,
+    const cascades::RuleContext& context, LpBoundSnapshot* snap);
+
 }  // namespace plan_detail
 
 // Per-query cache shared between DPhyp and Cascades search. `mu` guards ONLY

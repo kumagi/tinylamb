@@ -468,6 +468,7 @@ class Database final : public CatalogReader {
   static constexpr size_t kMaxSharedStatsTableVersions = 4096;
   struct SharedStatsCacheEntry {
     std::string key;
+    std::string canonical;
     TableStatistics stats;
     size_t bytes{0};
     uint64_t commit_ts{0};
@@ -594,6 +595,8 @@ class Database final : public CatalogReader {
 
   void CompileExtendedStatExprs(
       const Schema& schema, std::vector<ExtendedStatDefinition>* defs) const;
+  [[nodiscard]] std::optional<uint64_t> TableUnanalyzedDeltaUpper(
+      std::string_view canonical, uint64_t stats_layout_gen) const noexcept;
 
   mutable std::mutex expr_compiler_mu_;
   ExprStatCompilerFn expr_stat_compiler_;

@@ -2,6 +2,7 @@
 #define TINYLAMB_INCARNATION_HPP
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <charconv>
 #include <chrono>
@@ -9,8 +10,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -38,6 +41,13 @@ class TableIncarnation {
 
   explicit TableIncarnation(uint64_t initial_layout_gen = 1)
       : layout_gen_(initial_layout_gen == 0 ? 1ULL : initial_layout_gen) {
+    const uint64_t gen = layout_gen_.load(std::memory_order_relaxed);
+    stats_anchors_[0] = StatsDeltaAnchor{
+        .layout_gen = gen,
+        .base_mutations = 0,
+        .preimage_bound = 0,
+    };
+    stats_anchor_next_ = 1;
     std::weak_ptr<Cache> weak = cache_;
     reclaim_hook_ = ScopedReclaimHook(
         ReclaimStage::kColumnar,
@@ -197,6 +207,167 @@ class TableIncarnation {
   }
   void LatchRowRewrite() noexcept {
     rewritten_in_place_.store(true, std::memory_order_release);
+  }
+  void RecordRowMutationStart(bool rewrites_in_place) noexcept {
+    layout_gen_.fetch_add(1, std::memory_order_acq_rel);
+    const uint64_t cur_m =
+        cumulative_mutations_.load(std::memory_order_relaxed);
+    if (cur_m != std::numeric_limits<uint64_t>::max()) {
+      cumulative_mutations_.fetch_add(1, std::memory_order_acq_rel);
+    }
+    if (rewrites_in_place) {
+      rewritten_in_place_.store(true, std::memory_order_release);
+      const uint64_t cur_r =
+          cumulative_rewrites_.load(std::memory_order_relaxed);
+      if (cur_r != std::numeric_limits<uint64_t>::max()) {
+        cumulative_rewrites_.fetch_add(1, std::memory_order_acq_rel);
+      }
+    }
+  }
+  // Registers `txn_id` as an active uncommitted writer on this table. Returns
+  // true iff `txn_id` was newly registered so the caller installs one finish
+  // hook calling FinishWriterTxn(txn_id). `txn_id == 0` marks an untracked
+  // writer so Minkowski delta anchors fail closed.
+  [[nodiscard]] bool RegisterWriterTxn(txn_id_t txn_id) {
+    if (txn_id == 0) {
+      has_untracked_writer_.store(true, std::memory_order_release);
+      return false;
+    }
+    if (fast_writer_txn_.load(std::memory_order_acquire) == txn_id) {
+      return false;
+    }
+    std::scoped_lock lock(delta_mu_);
+    if (!active_writers_.insert(txn_id).second) {
+      return false;
+    }
+    active_writer_count_.fetch_add(1, std::memory_order_release);
+    fast_writer_txn_.store(active_writers_.size() == 1 ? txn_id : txn_id_t{0},
+                           std::memory_order_release);
+    return true;
+  }
+  void FinishWriterTxn(txn_id_t txn_id) noexcept {
+    if (txn_id == 0) {
+      return;
+    }
+    std::scoped_lock lock(delta_mu_);
+    if (active_writers_.erase(txn_id) == 0) {
+      return;
+    }
+    active_writer_count_.fetch_sub(1, std::memory_order_release);
+    const txn_id_t next_fast =
+        active_writers_.size() == 1 ? *active_writers_.begin() : txn_id_t{0};
+    fast_writer_txn_.store(next_fast, std::memory_order_release);
+  }
+  [[nodiscard]] bool HasOtherActiveWriters(
+      txn_id_t self_txn_id) const noexcept {
+    if (has_untracked_writer_.load(std::memory_order_acquire)) {
+      return true;
+    }
+    std::scoped_lock lock(delta_mu_);
+    if (active_writers_.empty()) {
+      return false;
+    }
+    return !(active_writers_.size() == 1 && self_txn_id != 0 &&
+             active_writers_.contains(self_txn_id));
+  }
+  [[nodiscard]] uint64_t CumulativeMutations() const noexcept {
+    return cumulative_mutations_.load(std::memory_order_acquire);
+  }
+  [[nodiscard]] uint64_t CumulativeRewrites() const noexcept {
+    return cumulative_rewrites_.load(std::memory_order_acquire);
+  }
+  void RecordAnalyzedStatsBaseline(uint64_t layout_gen, uint64_t base_mutations,
+                                   uint64_t preimage_bound) noexcept {
+    if (layout_gen == 0 ||
+        base_mutations == std::numeric_limits<uint64_t>::max() ||
+        preimage_bound == std::numeric_limits<uint64_t>::max()) {
+      return;
+    }
+    std::scoped_lock lock(delta_mu_);
+    for (StatsDeltaAnchor& a : stats_anchors_) {
+      if (a.layout_gen == layout_gen) {
+        a.base_mutations = std::min(a.base_mutations, base_mutations);
+        a.preimage_bound = std::max(a.preimage_bound, preimage_bound);
+        return;
+      }
+    }
+    stats_anchors_[stats_anchor_next_ % stats_anchors_.size()] =
+        StatsDeltaAnchor{.layout_gen = layout_gen,
+                         .base_mutations = base_mutations,
+                         .preimage_bound = preimage_bound};
+    ++stats_anchor_next_;
+  }
+  void AliasAnalyzedStatsBaseline(uint64_t from_gen, uint64_t to_gen) noexcept {
+    if (from_gen == 0 || to_gen == 0 || from_gen == to_gen) {
+      return;
+    }
+    std::scoped_lock lock(delta_mu_);
+    const StatsDeltaAnchor* src = nullptr;
+    for (const StatsDeltaAnchor& a : stats_anchors_) {
+      if (a.layout_gen == from_gen) {
+        src = &a;
+        break;
+      }
+    }
+    if (src == nullptr) {
+      return;
+    }
+    const uint64_t base_m = src->base_mutations;
+    const uint64_t pre_b = src->preimage_bound;
+    for (StatsDeltaAnchor& a : stats_anchors_) {
+      if (a.layout_gen == to_gen) {
+        a.base_mutations = std::min(a.base_mutations, base_m);
+        a.preimage_bound = std::max(a.preimage_bound, pre_b);
+        return;
+      }
+    }
+    stats_anchors_[stats_anchor_next_ % stats_anchors_.size()] =
+        StatsDeltaAnchor{.layout_gen = to_gen,
+                         .base_mutations = base_m,
+                         .preimage_bound = pre_b};
+    ++stats_anchor_next_;
+  }
+  // Returns a sound upper bound on cumulative unanalyzed additive degree
+  // perturbations (inserts + in-place rewrites + historical MVCC pre-images)
+  // relative to exact stats measured at `stats_layout_gen`, or std::nullopt
+  // (fail closed) whenever mutations are untracked or unbounded.
+  [[nodiscard]] std::optional<uint64_t> UnanalyzedMutationUpperBound(
+      uint64_t stats_layout_gen) const noexcept {
+    if (stats_layout_gen == 0 ||
+        has_untracked_writer_.load(std::memory_order_acquire)) {
+      return std::nullopt;
+    }
+    if (stats_layout_gen == layout_gen_.load(std::memory_order_acquire) &&
+        !rewritten_in_place_.load(std::memory_order_acquire) &&
+        active_writer_count_.load(std::memory_order_acquire) == 0) {
+      return uint64_t{0};
+    }
+    std::scoped_lock lock(delta_mu_);
+    const StatsDeltaAnchor* match = nullptr;
+    for (const StatsDeltaAnchor& a : stats_anchors_) {
+      if (a.layout_gen == stats_layout_gen) {
+        match = &a;
+        break;
+      }
+    }
+    if (match == nullptr) {
+      return std::nullopt;
+    }
+    const uint64_t cur_m =
+        cumulative_mutations_.load(std::memory_order_acquire);
+    if (cur_m == std::numeric_limits<uint64_t>::max() ||
+        cur_m < match->base_mutations) {
+      return std::nullopt;
+    }
+    const uint64_t since = cur_m - match->base_mutations;
+    if (since > std::numeric_limits<uint64_t>::max() - match->preimage_bound) {
+      return std::nullopt;
+    }
+    const uint64_t total = since + match->preimage_bound;
+    if (total == std::numeric_limits<uint64_t>::max()) {
+      return std::nullopt;
+    }
+    return total;
   }
   [[nodiscard]] bool TlcsProbed() const noexcept {
     return tlcs_probed_.load(std::memory_order_acquire);
@@ -724,6 +895,20 @@ class TableIncarnation {
   std::unordered_map<txn_id_t, size_t> owner_leases_;
   std::atomic<uint64_t> layout_gen_{1};
   std::atomic<bool> rewritten_in_place_{false};
+  std::atomic<uint64_t> cumulative_mutations_{0};
+  std::atomic<uint64_t> cumulative_rewrites_{0};
+  std::atomic<uint64_t> active_writer_count_{0};
+  std::atomic<txn_id_t> fast_writer_txn_{0};
+  std::atomic<bool> has_untracked_writer_{false};
+  struct StatsDeltaAnchor {
+    uint64_t layout_gen{0};
+    uint64_t base_mutations{0};
+    uint64_t preimage_bound{0};
+  };
+  mutable std::mutex delta_mu_;
+  std::unordered_set<txn_id_t> active_writers_;
+  std::array<StatsDeltaAnchor, 8> stats_anchors_{};
+  size_t stats_anchor_next_{0};
   std::atomic<uint64_t> pending_columnar_rows_{0};
   std::atomic<bool> tlcs_probed_{false};
   std::shared_ptr<Cache> cache_{std::make_shared<Cache>()};

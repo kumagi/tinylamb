@@ -582,5 +582,119 @@ TEST(JoinCeResidualNonEqTest,
   db->DeleteAll();
 }
 
+TEST(JoinCeTest, TightenRangeConditionalLpRelaxesByUnanalyzedDelta) {
+  ScopedEnvVar disable_auto_tlcs("TINYLAMB_ANALYZE_AUTO_TLCS", "0");
+  const std::string path = "jce_range_delta_" + RandomString(12);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(path));
+  const Schema sc(
+      "r_lp", {Column("k", ValueType::kInt64), Column("d", ValueType::kInt64)});
+  RowPosition upd_pos;
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_TRUE(db->CreateTable(ctx, sc).HasValue());
+    ASSERT_SUCCESS(db->CreateIndex(
+        ctx, "r_lp", IndexSchema("idx_rlp_k", {0}, {}, IndexMode::kNonUnique)));
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ctx, "r_lp"));
+    for (int64_t i = 0; i < 200; ++i) {
+      ASSIGN_OR_ASSERT_FAIL(
+          RowPosition, p,
+          tbl.Insert(ctx.txn_, Row({Value(i % 5), Value(i % 10)})));
+      if (i == 0) upd_pos = p;
+    }
+    ASSERT_SUCCESS(db->RefreshStatistics(ctx, "r_lp"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  // Post-ANALYZE in-place UPDATE + 2 INSERTs targeting d = 150 (outside prior
+  // range [0..19]), without re-ANALYZE: delta == 3.
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, ctx.GetTable("r_lp"));
+    ASSERT_SUCCESS(tbl->Update(ctx.txn_, upd_pos,
+                               Row({Value(int64_t{0}), Value(int64_t{150})}))
+                       .GetStatus());
+    ASSERT_SUCCESS(
+        tbl->Insert(ctx.txn_, Row({Value(int64_t{0}), Value(int64_t{150})}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        tbl->Insert(ctx.txn_, Row({Value(int64_t{0}), Value(int64_t{150})}))
+            .GetStatus());
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  TransactionContext ro = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, ro.GetTable("r_lp"));
+  ASSIGN_OR_ASSERT_FAIL(TableStatistics, st, db->GetStatistics(ro, "r_lp"));
+  ASSERT_TRUE(tbl->RowsRewrittenInPlace());
+  const auto delta = tbl->UnanalyzedMutationUpperBound(st.LayoutGeneration());
+  ASSERT_EQ(delta, std::optional<uint64_t>(3U));
+  const stats::JoinKeyNorms base_relaxed =
+      st.ExtractSoundJoinKeyNorms(0, *tbl, delta);
+  ASSERT_TRUE(base_relaxed.exact_upper);
+
+  auto run_tighten = [&](const Expression& filter) {
+    cascades::Memo memo;
+    const Status st_build =
+        memo.TryBuild({"r_lp"}, {{filter, {"r_lp"}}}).GetStatus();
+    EXPECT_EQ(st_build, Status::kSuccess);
+    cascades::RuleContext rctx;
+    rctx.tables.emplace("r_lp", tbl);
+    rctx.statistics.emplace("r_lp", std::make_shared<TableStatistics>(st));
+
+    LpBoundSnapshot snap;
+    LpBoundRelSnap rs;
+    rs.rel_bit = *memo.RelBits({"r_lp"}).MinBit();
+    rs.valid = true;
+    rs.base_rows = static_cast<double>(st.Rows() + *delta);
+    rs.cols.push_back(LpBoundRelSnap::ColNorm{
+        .slot = 0,
+        .l1 = base_relaxed.l1,
+        .l2 = base_relaxed.l2,
+        .l4 = base_relaxed.l4,
+        .linf = base_relaxed.linf,
+        .exact_upper = base_relaxed.exact_upper,
+        .linf_exact_upper = base_relaxed.linf_exact_upper});
+    snap.rels.push_back(std::move(rs));
+    plan_detail::TightenLpBoundSnapshotWithRangeConditionalLp(memo, {"r_lp"},
+                                                              rctx, &snap);
+    return snap.rels[0].cols[0];
+  };
+
+  // Range d >= 100 matched 0 rows at ANALYZE time, now matches 3 rows:
+  // Minkowski relaxation must yield l1 == 3.0 (never under-bounding to 0).
+  const auto empty_prior = run_tighten(BinaryExpressionExp(
+      ColumnValueExp("r_lp.d"), BinaryOperation::kGreaterThanEquals,
+      ConstantValueExp(Value(int64_t{100}))));
+  EXPECT_TRUE(empty_prior.exact_upper);
+  EXPECT_DOUBLE_EQ(empty_prior.l1, 3.0);
+  EXPECT_DOUBLE_EQ(empty_prior.linf, 3.0);
+
+  // Range d >= 7 matched 60 rows at ANALYZE time (d in {7, 8, 9}), plus 3
+  // post-ANALYZE rows at d = 150 => actual 63 rows; tightened bound stays
+  // sound (>= 63) and strictly tighter than unfiltered 203.
+  const auto upper_range = run_tighten(BinaryExpressionExp(
+      ColumnValueExp("r_lp.d"), BinaryOperation::kGreaterThanEquals,
+      ConstantValueExp(Value(int64_t{7}))));
+  EXPECT_TRUE(upper_range.exact_upper);
+  EXPECT_GE(upper_range.l1, 63.0);
+  EXPECT_LE(upper_range.l1, 64.0);
+  EXPECT_LT(upper_range.l1, base_relaxed.l1);
+
+  // Logical contradiction (d > 10 AND d < 5) always yields exact 0 regardless
+  // of unanalyzed mutations.
+  const auto contra = run_tighten(BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp("r_lp.d"),
+                          BinaryOperation::kGreaterThan,
+                          ConstantValueExp(Value(int64_t{10}))),
+      BinaryOperation::kAnd,
+      BinaryExpressionExp(ColumnValueExp("r_lp.d"), BinaryOperation::kLessThan,
+                          ConstantValueExp(Value(int64_t{5})))));
+  EXPECT_TRUE(contra.exact_upper);
+  EXPECT_DOUBLE_EQ(contra.l1, 0.0);
+
+  ASSERT_SUCCESS(ro.PreCommit());
+  db->DeleteAll();
+}
+
 }  // namespace
 }  // namespace tinylamb
