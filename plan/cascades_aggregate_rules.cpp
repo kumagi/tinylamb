@@ -1368,6 +1368,117 @@ void SelfJoinAggToWin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
             [&](const LE& join) { visit_join(std::nullopt, join); });
 }
 
+struct JoinStep {
+  GId jid{kInvalidGroup};
+  LE jexpr{};
+  int side{0};
+};
+
+// Enumerates the single-relation leaves of the inner-join tree rooted at
+// `jroot` (bounded depth / walk / emission count) and calls `on_leaf(path,
+// leaf)` with the root-first join path that reaches each leaf. Groups tagged
+// `stop_tag` (an earlier rebuild) and `on_path` ancestors are not re-entered.
+template <class Fn>
+void WalkInnerJoinLeaves(const Memo& m, std::unordered_set<GId> on_path,
+                         GId jroot, SV stop_tag, const size_t& emitted,
+                         Fn&& on_leaf) {
+  constexpr size_t kMaxDepth = 16;
+  constexpr size_t kMaxEmitted = 16;
+  constexpr size_t kMaxWalkSteps = 256;
+  std::vector<JoinStep> path;
+  size_t walk_steps = 0;
+  auto walk = [&](auto& self, GId jid) -> void {
+    if (emitted >= kMaxEmitted || walk_steps >= kMaxWalkSteps ||
+        path.size() >= kMaxDepth || Tagged(m, jid, stop_tag) ||
+        !on_path.insert(jid).second) {
+      return;
+    }
+    ++walk_steps;
+    ForEachOp<true>(m, jid, Op::kJoin, 2, [&](const LE& j) {
+      if (emitted >= kMaxEmitted || walk_steps >= kMaxWalkSteps ||
+          j.join_type != 0 || !SafeScalar(m, *j.predicate)) {
+        return;
+      }
+      for (int s : {0, 1}) {
+        const GId ch = j.children[static_cast<size_t>(s)];
+        path.push_back(JoinStep{jid, j, s});
+        if (m.Get(ch).relations.size() == 1) {
+          if (emitted < kMaxEmitted) {
+            on_leaf(path, ch);
+          }
+        } else {
+          self(self, ch);
+        }
+        path.pop_back();
+      }
+    });
+    on_path.erase(jid);
+  };
+  walk(walk, jroot);
+}
+
+// Columns of `frel` read by the join predicates on `path`; nullopt when a
+// predicate reads an unqualified / star column or a sibling re-reads `frel`.
+std::optional<std::vector<Col>> PathJoinColumns(
+    const Memo& m, const std::vector<JoinStep>& path, const Str& frel) {
+  std::vector<Col> keys;
+  for (const JoinStep& st : path) {
+    const GId sib = st.jexpr.children[static_cast<size_t>(1 - st.side)];
+    if (Has(m.Get(sib).relations, frel)) {
+      return std::nullopt;
+    }
+    for (const Col& c : (*st.jexpr.predicate)->TouchedColumns()) {
+      if (c.schema.empty() || c.name == "*") {
+        return std::nullopt;
+      }
+      if (c.schema == frel && !Has(keys, c)) {
+        keys.push_back(c);
+      }
+    }
+  }
+  return keys;
+}
+
+// Rebuilds the inner-join `path` with its single-relation leaf `fid` replaced
+// by Distinct(Projection(fid; keys)); returns the rebuilt root group or
+// kInvalidGroup. Skips leaves already unique on `keys`.
+GId DistinctLeafAndRejoin(const Bld& b, Memo& m,
+                          const std::vector<JoinStep>& path, GId fid,
+                          std::vector<Col> keys, SV post_tag) {
+  if (path.empty() || keys.empty() || m.Get(fid).relations.size() != 1) {
+    return kInvalidGroup;
+  }
+  const Str frel = m.Get(fid).relations[0];
+  m.EnsureLogicalProperties(fid);
+  StrSet key_names;
+  for (const Col& k : keys) {
+    InsertColumnMatcherNames(key_names, k);
+  }
+  if (m.Get(fid).logical_properties.IsUniqueOn(key_names)) {
+    return kInvalidGroup;
+  }
+  rg::sort(keys, {}, &Col::name);
+  TVec tgts;
+  tgts.reserve(keys.size());
+  Str ktag;
+  for (const Col& k : keys) {
+    tgts.emplace_back(k);
+    ktag += k.name + ",";
+  }
+  const GId fp = b.Derive(
+      {frel}, "eager_distinct_fact_proj:" + GroupIdsTag({fid}) + ktag,
+      MakeLE(Op::kProjection, {fid}, {}, std::move(tgts)), {fid}, true);
+  GId cur = b.Derive({frel}, "eager_distinct_fact:" + GroupIdsTag({fp}) + ktag,
+                     MakeLE(Op::kDistinct, {fp}), {fp}, true);
+  for (size_t k = path.size(); k-- > 0 && cur != kInvalidGroup;) {
+    const JoinStep& st = path[k];
+    const GId sib = st.jexpr.children[static_cast<size_t>(1 - st.side)];
+    cur = DeriveSideJoin(b, m.Get(st.jid).relations, post_tag, st.side, cur,
+                         sib, st.jexpr.predicate, {st.jid});
+  }
+  return cur;
+}
+
 // Unified eager_distinct_below_join:
 // (1) Distinct(Join/LeftJoin(p, o)) when `o` is unique on the equi-join keys;
 // (2) Distinct(Projection(InnerJoinTree)) deduplicating an unprojected
@@ -1446,87 +1557,7 @@ void EagerDistinctBelowJoin(const Bindings& bd, Memo& m, GId g,
   }
 
   // (2) Distinct(Projection(InnerJoinTree)) at arbitrary inner-join depth.
-  struct JoinStep {
-    GId jid{kInvalidGroup};
-    LE jexpr{};
-    int side{0};
-  };
-  constexpr size_t kMaxDepth = 16;
-  constexpr size_t kMaxEmitted = 16;
   size_t emitted = 0;
-  auto emit_fact = [&](const LE& proj, const StrSet& prels,
-                       const std::vector<JoinStep>& path, GId fid) {
-    if (emitted >= kMaxEmitted || path.empty() ||
-        m.Get(fid).relations.size() != 1 ||
-        Tagged(m, fid, "eager_distinct_fact:") ||
-        HasOp(m, fid, Op::kDistinct)) {
-      return;
-    }
-    const Str frel = m.Get(fid).relations[0];
-    if (prels.contains(frel)) {
-      return;
-    }
-    std::vector<Col> fkeys;
-    for (const JoinStep& st : path) {
-      const GId sib = st.jexpr.children[static_cast<size_t>(1 - st.side)];
-      if (Has(m.Get(sib).relations, frel)) {
-        return;
-      }
-      for (const Col& c : (*st.jexpr.predicate)->TouchedColumns()) {
-        if (c.schema.empty() || c.name == "*") {
-          return;
-        }
-        if (c.schema == frel && !Has(fkeys, c)) {
-          fkeys.push_back(c);
-        }
-      }
-    }
-    if (fkeys.empty() || rg::any_of(fkeys, [&](const Col& fk) {
-          return ColumnHasNonBinaryCollation(m, fk);
-        })) {
-      return;
-    }
-    m.EnsureLogicalProperties(fid);
-    StrSet fkey_names;
-    for (const Col& fk : fkeys) {
-      InsertColumnMatcherNames(fkey_names, fk);
-    }
-    if (m.Get(fid).logical_properties.IsUniqueOn(fkey_names)) {
-      return;
-    }
-    rg::sort(fkeys, {}, &Col::name);
-    TVec ftgts;
-    ftgts.reserve(fkeys.size());
-    Str ftag;
-    for (const Col& fk : fkeys) {
-      ftgts.emplace_back(fk);
-      ftag += fk.name + ",";
-    }
-    const GId fp = b.Derive(
-        {frel}, "eager_distinct_fact_proj:" + GroupIdsTag({fid}) + ftag,
-        MakeLE(Op::kProjection, {fid}, {}, std::move(ftgts)), {fid}, true);
-    GId cur =
-        b.Derive({frel}, "eager_distinct_fact:" + GroupIdsTag({fp}) + ftag,
-                 MakeLE(Op::kDistinct, {fp}), {fp}, true);
-    for (size_t k = path.size(); k-- > 0 && cur != kInvalidGroup;) {
-      const JoinStep& st = path[k];
-      const GId sib = st.jexpr.children[static_cast<size_t>(1 - st.side)];
-      cur = DeriveSideJoin(b, m.Get(st.jid).relations,
-                           "eager_distinct_post_j:", st.side, cur, sib,
-                           st.jexpr.predicate, {st.jid});
-    }
-    if (cur == kInvalidGroup) {
-      return;
-    }
-    const GId np = b.Derive(m.Get(in_id).relations,
-                            "eager_distinct_post_proj:" + GroupIdsTag({cur}) +
-                                TargetListFingerprint(proj.target_list),
-                            WithChild(proj, cur), {in_id}, true);
-    if (np != kInvalidGroup) {
-      b.Emit(WithChild(expr, np));
-      ++emitted;
-    }
-  };
   ForEachOp(m, in_id, Op::kProjection, 1, [&](const LE& proj) {
     const GId jroot = proj.children[0];
     StrSet prels;
@@ -1538,37 +1569,39 @@ void EagerDistinctBelowJoin(const Bindings& bd, Memo& m, GId g,
         !rg::all_of(proj.target_list, ok_t, &NE::expression) || prels.empty()) {
       return;
     }
-    std::vector<JoinStep> path;
-    std::unordered_set<GId> on_path{g, in_id};
-    constexpr size_t kMaxWalkSteps = 256;
-    size_t walk_steps = 0;
-    auto walk = [&](auto& self, GId jid) -> void {
-      if (emitted >= kMaxEmitted || walk_steps >= kMaxWalkSteps ||
-          path.size() >= kMaxDepth ||
-          Tagged(m, jid, "eager_distinct_post_j:") ||
-          !on_path.insert(jid).second) {
-        return;
-      }
-      ++walk_steps;
-      ForEachOp<true>(m, jid, Op::kJoin, 2, [&](const LE& j) {
-        if (emitted >= kMaxEmitted || walk_steps >= kMaxWalkSteps ||
-            j.join_type != 0 || !SafeScalar(m, *j.predicate)) {
-          return;
-        }
-        for (int s : {0, 1}) {
-          const GId ch = j.children[static_cast<size_t>(s)];
-          path.push_back(JoinStep{jid, j, s});
-          if (m.Get(ch).relations.size() == 1) {
-            emit_fact(proj, prels, path, ch);
-          } else {
-            self(self, ch);
+    WalkInnerJoinLeaves(
+        m, {g, in_id}, jroot, "eager_distinct_post_j:", emitted,
+        [&](const std::vector<JoinStep>& path, GId fid) {
+          if (Tagged(m, fid, "eager_distinct_fact:") ||
+              HasOp(m, fid, Op::kDistinct)) {
+            return;
           }
-          path.pop_back();
-        }
-      });
-      on_path.erase(jid);
-    };
-    walk(walk, jroot);
+          const Str frel = m.Get(fid).relations[0];
+          if (prels.contains(frel)) {
+            return;
+          }
+          auto fkeys = PathJoinColumns(m, path, frel);
+          if (!fkeys || fkeys->empty() ||
+              rg::any_of(*fkeys, [&](const Col& fk) {
+                return ColumnHasNonBinaryCollation(m, fk);
+              })) {
+            return;
+          }
+          const GId cur = DistinctLeafAndRejoin(
+              b, m, path, fid, std::move(*fkeys), "eager_distinct_post_j:");
+          if (cur == kInvalidGroup) {
+            return;
+          }
+          const GId np =
+              b.Derive(m.Get(in_id).relations,
+                       "eager_distinct_post_proj:" + GroupIdsTag({cur}) +
+                           TargetListFingerprint(proj.target_list),
+                       WithChild(proj, cur), {in_id}, true);
+          if (np != kInvalidGroup) {
+            b.Emit(WithChild(expr, np));
+            ++emitted;
+          }
+        });
   });
 }
 
