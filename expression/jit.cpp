@@ -3213,18 +3213,62 @@ struct JitInt64Kernels::Impl : std::enable_shared_from_this<Impl> {
                 offsetof(GroupAggDenseDesc, miss_rows) == 88 &&
                 offsetof(GroupAggDenseDesc, miss_count) == 96 &&
                 offsetof(GroupAggDenseDesc, miss_cap) == 104);
-  enum class GroupAggVariant : uint8_t {
-    kExec = 0,      // dense unweighted multi-group (tinylamb_group_agg_exec)
-    kWeighted = 1,  // weighted runs (tinylamb_group_agg_exec_weighted_cold)
-    kGen = 2,       // mapped / nullable-gid / fallback
-    kSingle = 3,    // single-group SSA-PHI / K5b
-    kDense = 4,     // 1-pass K2 DenseArray (tinylamb_group_agg_dense)
+  static constexpr size_t kSoaMaxGroups = 256;
+  static constexpr size_t kSoaTileRows = ExactF64Sum::kWindowMaxRows;
+  static constexpr size_t kSoaScratchWords = 32 * 8 * 4;
+  static_assert(kSoaTileRows == 1024);
+  static_assert(kSoaScratchWords == kSoaMaxGroups * 4);
+  // Caller-stack-owned SoA scratch descriptor for D5 low/mid-NDV vectorized
+  // GroupAgg + F1 inline SIMD DenseKey HT.upsert_hit (0 LLVM allocas).
+  struct GroupAggSoaDesc {
+    const int64_t* const* values{nullptr};     // [0]  off 0
+    const uint64_t* const* nulls{nullptr};     // [1]  off 8
+    uint64_t offset{0};                        // [2]  off 16
+    uint64_t num_groups{0};                    // [3]  off 24
+    int64_t* soa_buf{nullptr};                 // [4]  off 32  [1024]: 4xi64/grp
+    int64_t* lane_buf{nullptr};                // [5]  off 40  [4*8]: 256B K5b
+    const uint64_t* w0_per_agg{nullptr};       // [6]  off 48  [32]
+    const uint8_t* agg_mode{nullptr};          // [7]  off 56  [32]
+    uint32_t* tile_gids{nullptr};              // [8]  off 64  [1024]
+    const int64_t* dense_keys{nullptr};        // [9]  off 72
+    const uint64_t* dense_key_nulls{nullptr};  // [10] off 80
+    int64_t dense_base{0};                     // [11] off 88
+    uint64_t dense_span{0};                    // [12] off 96
+    uint64_t dense_null_gid{UINT32_MAX};       // [13] off 104
   };
-  static constexpr size_t kGroupAggVariantCount = 5;
+  static_assert(sizeof(GroupAggSoaDesc) == 112 &&
+                offsetof(GroupAggSoaDesc, values) == 0 &&
+                offsetof(GroupAggSoaDesc, nulls) == 8 &&
+                offsetof(GroupAggSoaDesc, offset) == 16 &&
+                offsetof(GroupAggSoaDesc, num_groups) == 24 &&
+                offsetof(GroupAggSoaDesc, soa_buf) == 32 &&
+                offsetof(GroupAggSoaDesc, lane_buf) == 40 &&
+                offsetof(GroupAggSoaDesc, w0_per_agg) == 48 &&
+                offsetof(GroupAggSoaDesc, agg_mode) == 56 &&
+                offsetof(GroupAggSoaDesc, tile_gids) == 64 &&
+                offsetof(GroupAggSoaDesc, dense_keys) == 72 &&
+                offsetof(GroupAggSoaDesc, dense_key_nulls) == 80 &&
+                offsetof(GroupAggSoaDesc, dense_base) == 88 &&
+                offsetof(GroupAggSoaDesc, dense_span) == 96 &&
+                offsetof(GroupAggSoaDesc, dense_null_gid) == 104);
+  enum class GroupAggVariant : uint8_t {
+    kExec = 0,          // dense unweighted high-NDV multi-group
+    kWeighted = 1,      // weighted runs (tinylamb_group_agg_exec_weighted_cold)
+    kGen = 2,           // mapped / nullable-gid / fallback
+    kSingle = 3,        // single-group SSA-PHI / K5b
+    kDense = 4,         // high-NDV 1-pass K2 DenseArray
+    kSoaTiny = 5,       // D5 tiny-NDV (G <= W) SSA vector-register GroupAgg
+    kSoaMid = 6,        // D5 mid-NDV (W < G <= 256) L1 SoA GroupAgg
+    kDenseSoaTiny = 7,  // D5+F1 SIMD DenseKey HT.upsert_hit + tiny-NDV SSA
+    kDenseSoaMid = 8,   // D5+F1 SIMD DenseKey HT.upsert_hit + mid-NDV L1 SoA
+  };
+  static constexpr size_t kGroupAggVariantCount = 9;
   using GroupAggFn = uint64_t (*)(const uint32_t*, uint64_t,
                                   const GroupAggDesc*, uint8_t*);
   using GroupAggDenseFn = uint64_t (*)(const uint32_t*, uint64_t,
                                        const GroupAggDenseDesc*, uint8_t*);
+  using GroupAggSoaFn = uint64_t (*)(const uint32_t*, uint64_t,
+                                     const GroupAggSoaDesc*, uint8_t*);
   alignas(64) array<std::atomic<void*>, kGroupAggVariantCount> group_agg_fns{};
   array<std::atomic<uint64_t>, kGroupAggVariantCount> group_agg_failed_epoch{};
   std::mutex group_agg_mu_;
@@ -3481,6 +3525,10 @@ class CodegenBuilder {
     kGen = 2,
     kWeighted = 3,
     kDenseKey = 4,
+    kSoaTiny = 5,
+    kSoaMid = 6,
+    kDenseSoaTiny = 7,
+    kDenseSoaMid = 8,
   };
 
   explicit CodegenBuilder(IrUnit& unit) : u(unit) {}
@@ -3488,6 +3536,15 @@ class CodegenBuilder {
                            string_view fn_name, unsigned simd_width = 0,
                            GroupAggMode mode = GroupAggMode::kEntry,
                            LFn* precreated_outer = nullptr);
+  bool EmitGroupedAggSoa(span<const JitGroupAggSpec> specs,
+                         const AggStateLayout& layout, string_view fn_name,
+                         unsigned simd_width, bool is_tiny, bool is_dense_key,
+                         LFn* precreated_outer = nullptr);
+  Val* EmitDenseKeyUpsertHit(unsigned W, LFn* fn, Val* tile_start,
+                             Val* tile_len, Val* offset, Val* dense_gids,
+                             Val* dense_keys, Val* dense_key_nulls,
+                             Val* dense_base, Val* dense_span,
+                             Val* dense_null_gid, Val* tile_gids);
   bool EmitSortStage(span<const JitSortKeySpec> keys,
                      const SortKeyLayout& layout, int only_variant = -1);
   void EmitStage(
@@ -20319,6 +20376,1579 @@ void EmitExactAdd(IrUnit& u, LFn* fn, Val* state, Val* bits, Val* valid) {
   SetIP(u, next);
 }
 
+Val* CodegenBuilder::EmitDenseKeyUpsertHit(
+    unsigned W, LFn* fn, Val* tile_start, Val* tile_len, Val* offset,
+    Val* dense_gids, Val* dense_keys, Val* dense_key_nulls, Val* dense_base,
+    Val* dense_span, Val* dense_null_gid, Val* tile_gids) {
+  // F1: Inline SIMD DenseKey lookup / HT.upsert_hit using portable LLVM
+  // masked.gather (lowers to AVX-512/AVX2 vpgatherqd, scalarized on NEON)
+  // with early exit on first out-of-range key or UINT32_MAX miss.
+  Ty* v64 = llvm::FixedVectorType::get(u.i64, W);
+  Ty* v32 = llvm::FixedVectorType::get(u.i32, W);
+  Ty* v1 = llvm::FixedVectorType::get(u.i1, W);
+  Ty* mask_int_ty = u.b.getIntNTy(W);
+  Val* v_zero64 = llvm::ConstantAggregateZero::get(v64);
+  Val* v_all_true = u.b.CreateVectorSplat(W, BTrue(u));
+  Val* v_base = u.b.CreateVectorSplat(W, dense_base);
+  Val* v_span = u.b.CreateVectorSplat(W, dense_span);
+  Val* v_miss = u.b.CreateVectorSplat(W, u.I32(UINT32_MAX));
+  Val* row_base = u.Add(tile_start, offset);
+  Val* vec_len = u.And(tile_len, u.I64(~uint64_t{W - 1U}));
+  Val* has_key_nulls = u.b.CreateIsNotNull(dense_key_nulls);
+
+  BB* fast_entry = u.BB(fn, "dk.fast");
+  BB* null_entry = u.BB(fn, "dk.null");
+  BB* ret_ok = u.BB(fn, "dk.ok");
+  BB* ret_miss = u.BB(fn, "dk.miss");
+  BB* done_bb = u.BB(fn, "dk.done");
+  CBr(u, has_key_nulls, null_entry, fast_entry, u.UnlikelyWeights());
+
+  // Fast path: dense_key_nulls == nullptr (0 bitmap registers, 5 live GPRs).
+  SetIP(u, fast_entry);
+  Val* keys_base = u.b.CreateInBoundsGEP(u.i64, dense_keys, row_base);
+  BB* fv_h = u.BB(fn, "dk.fv.h");
+  BB* fv_b = u.BB(fn, "dk.fv.b");
+  BB* fv_g = u.BB(fn, "dk.fv.g");
+  BB* fv_st = u.BB(fn, "dk.fv.st");
+  BB* ft_h = u.BB(fn, "dk.ft.h");
+  BB* ft_b = u.BB(fn, "dk.ft.b");
+  BB* ft_in = u.BB(fn, "dk.ft.in");
+  BB* ft_st = u.BB(fn, "dk.ft.st");
+  Br(u, fv_h);
+  SetIP(u, fv_h);
+  auto* fj = u.b.CreatePHI(u.i64, 2, "dk.fj");
+  fj->addIncoming(u.I64(0), fast_entry);
+  CBr(u, u.Ult(fj, vec_len), fv_b, ft_h);
+  SetIP(u, fv_b);
+  auto* fkld = u.b.CreateLoad(v64, u.b.CreateInBoundsGEP(u.i64, keys_base, fj));
+  fkld->setAlignment(llvm::Align(alignof(int64_t)));
+  Val* fkoff = u.b.CreateSub(fkld, v_base);
+  Val* fall_in = u.b.CreateAndReduce(u.b.CreateICmpULT(fkoff, v_span));
+  CBr(u, fall_in, fv_g, ret_miss, u.LikelyWeights());
+  SetIP(u, fv_g);
+  Val* fptrs = u.b.CreateGEP(u.i32, dense_gids, fkoff);
+  Val* fgvec = u.b.CreateMaskedGather(
+      v32, fptrs, llvm::Align(alignof(uint32_t)), v_all_true, v_miss);
+  Val* fany_miss = u.b.CreateOrReduce(u.b.CreateICmpEQ(fgvec, v_miss));
+  CBr(u, fany_miss, ret_miss, fv_st, u.UnlikelyWeights());
+  SetIP(u, fv_st);
+  auto* fgst =
+      u.b.CreateStore(fgvec, u.b.CreateInBoundsGEP(u.i32, tile_gids, fj));
+  fgst->setAlignment(llvm::Align(alignof(uint32_t)));
+  Val* fj_next = u.b.CreateAdd(fj, u.I64(W), "", /*HasNUW=*/true, false);
+  fj->addIncoming(fj_next, fv_st);
+  Br(u, fv_h);
+
+  SetIP(u, ft_h);
+  auto* ftj = u.b.CreatePHI(u.i64, 2, "dk.ftj");
+  ftj->addIncoming(vec_len, fv_h);
+  CBr(u, u.Ult(ftj, tile_len), ft_b, ret_ok);
+  SetIP(u, ft_b);
+  Val* fkey = u.LoadAt(u.i64, keys_base, ftj);
+  Val* ftkoff = u.Sub(fkey, dense_base);
+  CBr(u, u.Ult(ftkoff, dense_span), ft_in, ret_miss, u.LikelyWeights());
+  SetIP(u, ft_in);
+  Val* fg = u.LoadAt(u.i32, dense_gids, ftkoff);
+  CBr(u, u.Eq(fg, u.I32(UINT32_MAX)), ret_miss, ft_st, u.UnlikelyWeights());
+  SetIP(u, ft_st);
+  u.Store(fg, Gep(u, u.i32, tile_gids, ftj));
+  Val* ftj_next = u.b.CreateAdd(ftj, u.I64(1), "", /*HasNUW=*/true, false);
+  ftj->addIncoming(ftj_next, ft_st);
+  Br(u, ft_h);
+
+  // Nullable path: dense_key_nulls != nullptr.
+  SetIP(u, null_entry);
+  Val* null_gid_i32 = u.b.CreateTrunc(dense_null_gid, u.i32);
+  Val* v_null_gid = u.b.CreateVectorSplat(W, null_gid_i32);
+  BB* nv_h = u.BB(fn, "dk.nv.h");
+  BB* nv_b = u.BB(fn, "dk.nv.b");
+  BB* nv_g = u.BB(fn, "dk.nv.g");
+  BB* nv_st = u.BB(fn, "dk.nv.st");
+  BB* nt_h = u.BB(fn, "dk.nt.h");
+  BB* nt_b = u.BB(fn, "dk.nt.b");
+  BB* nt_null = u.BB(fn, "dk.nt.null");
+  BB* nt_nn = u.BB(fn, "dk.nt.nn");
+  BB* nt_in = u.BB(fn, "dk.nt.in");
+  BB* nt_st = u.BB(fn, "dk.nt.st");
+  Br(u, nv_h);
+  SetIP(u, nv_h);
+  auto* nj = u.b.CreatePHI(u.i64, 2, "dk.nj");
+  nj->addIncoming(u.I64(0), null_entry);
+  CBr(u, u.Ult(nj, vec_len), nv_b, nt_h);
+  SetIP(u, nv_b);
+  Val* nrow = u.Add(row_base, nj);
+  Val* wi = u.LShr(nrow, u.I64(6));
+  Val* boff = u.And(nrow, u.I64(63));
+  Val* w_lo = u.LoadAt(u.i64, dense_key_nulls, wi);
+  Val* w_hi = u.IfElse(
+      u.Sgt(boff, u.I64(64U - W)), "dk.vnhi",
+      [&]() -> Val* {
+        return u.LoadAt(u.i64, dense_key_nulls, u.Add(wi, u.I64(1)));
+      },
+      [&]() -> Val* { return u.I64(0); });
+  Val* bits64 =
+      u.b.CreateCall(u.Intrinsic(Intr::fshr, {u.i64}), {w_hi, w_lo, boff});
+  Val* vnull = u.b.CreateBitCast(u.b.CreateTrunc(bits64, mask_int_ty), v1);
+  auto* nkld =
+      u.b.CreateLoad(v64, u.b.CreateInBoundsGEP(u.i64, dense_keys, nrow));
+  nkld->setAlignment(llvm::Align(alignof(int64_t)));
+  Val* nkoff = u.b.CreateSub(nkld, v_base);
+  Val* nlane_ok = u.b.CreateOr(vnull, u.b.CreateICmpULT(nkoff, v_span));
+  CBr(u, u.b.CreateAndReduce(nlane_ok), nv_g, ret_miss, u.LikelyWeights());
+  SetIP(u, nv_g);
+  Val* vvalid = u.b.CreateNot(vnull);
+  Val* safe_koff = u.b.CreateSelect(vvalid, nkoff, v_zero64);
+  Val* nptrs = u.b.CreateGEP(u.i32, dense_gids, safe_koff);
+  Val* ngvec = u.b.CreateMaskedGather(
+      v32, nptrs, llvm::Align(alignof(uint32_t)), vvalid, v_null_gid);
+  Val* nany_miss = u.b.CreateOrReduce(u.b.CreateICmpEQ(ngvec, v_miss));
+  CBr(u, nany_miss, ret_miss, nv_st, u.UnlikelyWeights());
+  SetIP(u, nv_st);
+  auto* ngst =
+      u.b.CreateStore(ngvec, u.b.CreateInBoundsGEP(u.i32, tile_gids, nj));
+  ngst->setAlignment(llvm::Align(alignof(uint32_t)));
+  Val* nj_next = u.b.CreateAdd(nj, u.I64(W), "", /*HasNUW=*/true, false);
+  nj->addIncoming(nj_next, nv_st);
+  Br(u, nv_h);
+
+  SetIP(u, nt_h);
+  auto* ntj = u.b.CreatePHI(u.i64, 2, "dk.ntj");
+  ntj->addIncoming(vec_len, nv_h);
+  CBr(u, u.Ult(ntj, tile_len), nt_b, ret_ok);
+  SetIP(u, nt_b);
+  Val* trow = u.Add(row_base, ntj);
+  CBr(u, IsNull(dense_key_nulls, trow), nt_null, nt_nn, u.UnlikelyWeights());
+  SetIP(u, nt_null);
+  CBr(u, u.Eq(null_gid_i32, u.I32(UINT32_MAX)), ret_miss, nt_st,
+      u.UnlikelyWeights());
+  SetIP(u, nt_nn);
+  Val* ntkoff = u.Sub(u.LoadAt(u.i64, dense_keys, trow), dense_base);
+  CBr(u, u.Ult(ntkoff, dense_span), nt_in, ret_miss, u.LikelyWeights());
+  SetIP(u, nt_in);
+  Val* ntg = u.LoadAt(u.i32, dense_gids, ntkoff);
+  CBr(u, u.Eq(ntg, u.I32(UINT32_MAX)), ret_miss, nt_st, u.UnlikelyWeights());
+  SetIP(u, nt_st);
+  auto* nt_val = u.b.CreatePHI(u.i32, 2, "dk.ntv");
+  nt_val->addIncoming(null_gid_i32, nt_null);
+  nt_val->addIncoming(ntg, nt_in);
+  u.Store(nt_val, Gep(u, u.i32, tile_gids, ntj));
+  Val* ntj_next = u.b.CreateAdd(ntj, u.I64(1), "", /*HasNUW=*/true, false);
+  ntj->addIncoming(ntj_next, nt_st);
+  Br(u, nt_h);
+
+  SetIP(u, ret_ok);
+  Br(u, done_bb);
+  SetIP(u, ret_miss);
+  Br(u, done_bb);
+  SetIP(u, done_bb);
+  auto* res = u.b.CreatePHI(u.i1, 2, "dk.res");
+  res->addIncoming(BTrue(u), ret_ok);
+  res->addIncoming(BFalse(u), ret_miss);
+  return res;
+}
+
+bool CodegenBuilder::EmitGroupedAggSoa(span<const JitGroupAggSpec> specs,
+                                       const AggStateLayout& layout,
+                                       string_view fn_name, unsigned simd_width,
+                                       bool is_tiny, bool is_dense_key,
+                                       LFn* precreated_outer) {
+  if (simd_width < 2U || simd_width > 8U || specs.empty() ||
+      specs.size() > 32U) {
+    return false;
+  }
+  const unsigned W = simd_width;
+  Ty* v64 = llvm::FixedVectorType::get(u.i64, W);
+  Ty* v32 = llvm::FixedVectorType::get(u.i32, W);
+  Ty* vf64 = llvm::FixedVectorType::get(u.b.getDoubleTy(), W);
+  Ty* v1 = llvm::FixedVectorType::get(u.i1, W);
+  Ty* mask_int_ty = u.b.getIntNTy(W);
+  Ty* f64 = u.b.getDoubleTy();
+  Ty* wide = u.b.getInt128Ty();
+  Val* v_zero64 = llvm::ConstantAggregateZero::get(v64);
+  Val* v_all_true = u.b.CreateVectorSplat(W, BTrue(u));
+  Val* v_one64 = u.b.CreateVectorSplat(W, u.I64(1));
+  Val* v_nnz_bit = u.b.CreateVectorSplat(W, u.I64(1ULL << 32));
+  Val* v_nnz_both = u.b.CreateVectorSplat(W, u.I64((1ULL << 32) | 1ULL));
+
+  const auto exact_mem = jit_detail::HelperMemoryEffects(
+      llvm::ModRefInfo::ModRef, llvm::ModRefInfo::ModRef,
+      llvm::ModRefInfo::ModRef);
+
+  auto load_vvalid_fn = [&](Val* col_null, Val* row) -> Val* {
+    Val* wi = u.LShr(row, u.I64(6));
+    Val* boff = u.And(row, u.I64(63));
+    Val* w_lo = u.LoadAt(u.i64, col_null, wi);
+    Val* w_hi = u.IfElse(
+        u.Sgt(boff, u.I64(64U - W)), "soa.bmh",
+        [&]() -> Val* {
+          return u.LoadAt(u.i64, col_null, u.Add(wi, u.I64(1)));
+        },
+        [&]() -> Val* { return u.I64(0); });
+    Val* bits64 =
+        u.b.CreateCall(u.Intrinsic(Intr::fshr, {u.i64}), {w_hi, w_lo, boff});
+    return u.b.CreateNot(
+        u.b.CreateBitCast(u.b.CreateTrunc(bits64, mask_int_ty), v1));
+  };
+  auto tag_helper_alias = [&](LFn* hfn, const vector<Val*>& in_ptrs,
+                              const vector<Val*>& scr_ptrs) {
+    llvm::MDBuilder mdb(*u.ctx);
+    auto* dom = mdb.createAliasScopeDomain("tinylamb.soa_helper");
+    auto* is = mdb.createAliasScope("in", dom);
+    auto* ss = mdb.createAliasScope("scr", dom);
+    std::unordered_map<const Val*, AliasTag> bases;
+    const AliasTag itag{llvm::MDNode::get(*u.ctx, {is}),
+                        llvm::MDNode::get(*u.ctx, {ss})};
+    const AliasTag stag{llvm::MDNode::get(*u.ctx, {ss}),
+                        llvm::MDNode::get(*u.ctx, {is})};
+    for (const Val* p : in_ptrs) {
+      if (p) bases.emplace(p, itag);
+    }
+    for (const Val* p : scr_ptrs) {
+      if (p) bases.emplace(p, stag);
+    }
+    TagUntaggedMemOps(hfn, bases, stag);
+    jit_detail::DisableFnLoopVectorization(*hfn);
+  };
+  auto create_helper = [&](Ty* ret_ty, llvm::ArrayRef<Ty*> arg_tys,
+                           string_view name,
+                           llvm::ArrayRef<unsigned> ro_args = {0, 1},
+                           bool calls_exact = false) -> LFn* {
+    LFn* h = u.CreateFn(ret_ty, arg_tys, name, LFn::InternalLinkage, {},
+                        ro_args, {}, ro_args);
+    h->addFnAttr(llvm::Attribute::NoInline);
+    h->addFnAttr(llvm::Attribute::NoUnwind);
+    h->addFnAttr(llvm::Attribute::WillReturn);
+    if (calls_exact) {
+      jit_detail::SetFunctionMemoryEffects(h, exact_mem);
+    } else {
+      jit_detail::SetFunctionMemoryEffects(
+          h, jit_detail::HelperMemoryEffects(llvm::ModRefInfo::Ref,
+                                             llvm::ModRefInfo::ModRef,
+                                             llvm::ModRefInfo::NoModRef));
+      h->addFnAttr(llvm::Attribute::NoSync);
+      h->addFnAttr(llvm::Attribute::NoFree);
+    }
+    return h;
+  };
+  auto load_soa_base = [&](Val* hdesc, Val* aidx) -> Val* {
+    Val* buf = u.LoadAt(u.ptr, hdesc, u.I64(4));
+    return is_tiny ? Gep(u, u.i64, buf, u.Mul(aidx, u.I64(32))) : buf;
+  };
+  auto rec_at = [&](Val* state_p, Val* g) -> Val* {
+    return Gep(u, u.i8, state_p, u.Mul(g, u.I64(layout.record_bytes)));
+  };
+  auto test_ne_bit = [&](Val* rec, Val* bit_i64) -> Val* {
+    Val* wi = u.LShr(bit_i64, u.I64(6));
+    Val* off = u.Add(u.I64(layout.non_empty_offset), u.Mul(wi, u.I64(8)));
+    Val* w = u.Load(u.i64, Gep(u, u.i8, rec, off));
+    return u.Ne(u.And(w, u.b.CreateShl(u.I64(1), u.And(bit_i64, u.I64(63)))),
+                u.I64(0));
+  };
+  auto set_ne_bit = [&](Val* rec, Val* bit_i64) {
+    Val* wi = u.LShr(bit_i64, u.I64(6));
+    Val* off = u.Add(u.I64(layout.non_empty_offset), u.Mul(wi, u.I64(8)));
+    Val* p = Gep(u, u.i8, rec, off);
+    u.Store(u.Or(u.Load(u.i64, p),
+                 u.b.CreateShl(u.I64(1), u.And(bit_i64, u.I64(63)))),
+            p);
+  };
+
+  bool has_sum_double = false;
+  bool any_nullable_sum_double = false;
+  bool any_k5b_needs_ne_bit = false;
+  bool has_lazy_double = false;
+  bool any_nullable_lazy_double = false;
+  bool has_double_minmax = false;
+  bool has_cnt_only = false;
+  bool any_nullable_cnt = false;
+  bool has_sum_int = false;
+  bool any_nullable_sum_int = false;
+  bool has_ext = false;
+  for (size_t a = 0; a < specs.size(); ++a) {
+    const auto& sp = specs[a];
+    const auto& f = layout.fields[a];
+    if (sp.kind == Agg::kSumDouble) {
+      has_sum_double = true;
+      any_nullable_sum_double |= sp.nullable;
+      any_k5b_needs_ne_bit |= f.needs_non_empty_bit;
+      if (sp.lazy_exact_f64) {
+        has_lazy_double = true;
+        any_nullable_lazy_double |= sp.nullable;
+      }
+    } else if (sp.kind == Agg::kCountStar || sp.kind == Agg::kCountExpr) {
+      has_cnt_only = true;
+      any_nullable_cnt |= (sp.kind == Agg::kCountExpr && sp.nullable);
+    } else if (sp.kind == Agg::kSumInt64) {
+      has_sum_int = true;
+      any_nullable_sum_int |= sp.nullable;
+    } else if (sp.kind == Agg::kMinInt64 || sp.kind == Agg::kMaxInt64 ||
+               sp.kind == Agg::kMinDouble || sp.kind == Agg::kMaxDouble) {
+      has_ext = true;
+      has_double_minmax |=
+          (sp.kind == Agg::kMinDouble || sp.kind == Agg::kMaxDouble);
+    } else {
+      return false;
+    }
+  }
+
+  // 1. F1 Inline SIMD DenseKey HT.upsert_hit helper (3 args, 0 %rsp spills).
+  LFn* dk_probe_fn = nullptr;
+  if (is_dense_key) {
+    dk_probe_fn = create_helper(u.i1, {u.ptr, u.ptr, u.i64},
+                                "tinylamb_soa_dk_probe", {0, 1});
+    auto* a = dk_probe_fn->arg_begin();
+    Val *dgids = a++, *hdesc = a++, *tlen = a++;
+    u.Entry(dk_probe_fn);
+    Val* hoff = u.LoadAt(u.i64, hdesc, u.I64(2));
+    Val* tgids = u.LoadAt(u.ptr, hdesc, u.I64(8));
+    Val* dkeys = u.LoadAt(u.ptr, hdesc, u.I64(9));
+    Val* dknulls = u.LoadAt(u.ptr, hdesc, u.I64(10));
+    Val* dbase = u.LoadAt(u.i64, hdesc, u.I64(11));
+    Val* dspan = u.LoadAt(u.i64, hdesc, u.I64(12));
+    Val* dngid = u.LoadAt(u.i64, hdesc, u.I64(13));
+    Val* ok = EmitDenseKeyUpsertHit(W, dk_probe_fn, u.I64(0), tlen, hoff, dgids,
+                                    dkeys, dknulls, dbase, dspan, dngid, tgids);
+    Ret(u, ok);
+    tag_helper_alias(dk_probe_fn, {dgids, hdesc, dkeys, dknulls}, {tgids});
+  }
+
+  // 2. COUNT(*) / COUNT(expr) helper (writes count into soa_g[g*4 + 3]).
+  LFn* cnt_fn = nullptr;
+  LFn* commit_cnt_fn = nullptr;
+  if (has_cnt_only) {
+    cnt_fn = create_helper(u.b.getVoidTy(), {u.ptr, u.ptr, u.i64, u.i64, u.i64},
+                           "tinylamb_soa_cnt", {0, 1});
+    auto* a = cnt_fn->arg_begin();
+    Val *hgids = a++, *hdesc = a++, *tlen = a++, *aidx = a++, *is_null = a++;
+    u.Entry(cnt_fn);
+    Val* ng = u.LoadAt(u.i64, hdesc, u.I64(3));
+    Val* soa_g = load_soa_base(hdesc, aidx);
+    Val* offset = u.LoadAt(u.i64, hdesc, u.I64(2));
+    Val* col_null =
+        any_nullable_cnt
+            ? u.IfElse(
+                  u.Ne(is_null, u.I64(0)), "cn.ld",
+                  [&]() -> Val* {
+                    return u.LoadAt(u.ptr, u.LoadAt(u.ptr, hdesc, u.I64(1)),
+                                    aidx);
+                  },
+                  [&]() -> Val* {
+                    return llvm::ConstantPointerNull::get(u.b.getPtrTy());
+                  })
+            : static_cast<Val*>(llvm::ConstantPointerNull::get(u.b.getPtrTy()));
+    EmitLoopRegion<1U>(
+        cnt_fn, u.I64(0), ng, {}, "cn.z",
+        [&](Val* g, const auto&) -> vector<Val*> {
+          u.Store(u.I64(0),
+                  Gep(u, u.i64, soa_g, u.Add(u.Mul(g, u.I64(4)), u.I64(3))));
+          return {};
+        },
+        /*nuw_step=*/true);
+
+    auto emit_cnt_body = [&](bool with_null) {
+      if (is_tiny) {
+        Val* vlen = u.And(tlen, u.I64(~uint64_t{W - 1U}));
+        DispatchLoopRegion(
+            W, cnt_fn, u.I64(0), vlen, {}, with_null ? "cn.nv" : "cn.fv",
+            [&](Val* j, const auto&) -> vector<Val*> {
+              Val* vvalid = with_null
+                                ? load_vvalid_fn(col_null, u.Add(offset, j))
+                                : nullptr;
+              auto* gld =
+                  u.b.CreateLoad(v32, u.b.CreateInBoundsGEP(u.i32, hgids, j));
+              gld->setAlignment(llvm::Align(alignof(uint32_t)));
+              EmitLoopRegion<1U>(
+                  cnt_fn, u.I64(0), ng, {}, with_null ? "cn.ng" : "cn.fg",
+                  [&](Val* g, const auto&) -> vector<Val*> {
+                    Val* gv =
+                        u.b.CreateVectorSplat(W, u.b.CreateTrunc(g, u.i32));
+                    Val* km = u.b.CreateICmpEQ(gld, gv);
+                    if (with_null) km = u.b.CreateAnd(km, vvalid);
+                    Val* dc = u.Z64(
+                        u.b.CreateCall(u.Intrinsic(Intr::ctpop, {mask_int_ty}),
+                                       {u.b.CreateBitCast(km, mask_int_ty)}));
+                    Val* p = Gep(u, u.i64, soa_g,
+                                 u.Add(u.Mul(g, u.I64(4)), u.I64(3)));
+                    u.Store(u.Add(u.Load(u.i64, p), dc), p);
+                    return {};
+                  },
+                  /*nuw_step=*/true);
+              return {};
+            },
+            /*nuw_step=*/true);
+        EmitLoopRegion<1U>(
+            cnt_fn, vlen, tlen, {}, with_null ? "cn.nt" : "cn.ft",
+            [&](Val* j, const auto&) -> vector<Val*> {
+              Val* add1 = with_null
+                              ? u.Z64(u.Not(IsNull(col_null, u.Add(offset, j))))
+                              : u.I64(1);
+              Val* g = u.Z64(u.LoadAt(u.i32, hgids, j));
+              Val* p =
+                  Gep(u, u.i64, soa_g, u.Add(u.Mul(g, u.I64(4)), u.I64(3)));
+              u.Store(u.Add(u.Load(u.i64, p), add1), p);
+              return {};
+            },
+            /*nuw_step=*/true);
+      } else {
+        EmitLoopRegion<1U>(
+            cnt_fn, u.I64(0), tlen, {}, with_null ? "cn.mn" : "cn.mf",
+            [&](Val* j, const auto&) -> vector<Val*> {
+              Val* add1 = with_null
+                              ? u.Z64(u.Not(IsNull(col_null, u.Add(offset, j))))
+                              : u.I64(1);
+              Val* g = u.Z64(u.LoadAt(u.i32, hgids, j));
+              Val* p =
+                  Gep(u, u.i64, soa_g, u.Add(u.Mul(g, u.I64(4)), u.I64(3)));
+              u.Store(u.Add(u.Load(u.i64, p), add1), p);
+              return {};
+            },
+            /*nuw_step=*/true);
+      }
+      u.b.CreateRetVoid();
+    };
+    if (any_nullable_cnt) {
+      BB* fbb = u.BB(cnt_fn, "cn.fast");
+      BB* nbb = u.BB(cnt_fn, "cn.null");
+      CBr(u, u.b.CreateIsNull(col_null), fbb, nbb, u.LikelyWeights());
+      SetIP(u, fbb);
+      emit_cnt_body(false);
+      SetIP(u, nbb);
+      emit_cnt_body(true);
+    } else {
+      emit_cnt_body(false);
+    }
+    tag_helper_alias(cnt_fn, {hgids, hdesc, col_null}, {soa_g});
+
+    commit_cnt_fn = create_helper(u.b.getVoidTy(), {u.ptr, u.ptr, u.i64, u.i64},
+                                  "tinylamb_soa_commit_cnt", {0});
+    auto* ca = commit_cnt_fn->arg_begin();
+    Val *cdesc = ca++, *cst = ca++, *caidx = ca++, *cnt_off = ca++;
+    u.Entry(commit_cnt_fn);
+    Val* cng = u.LoadAt(u.i64, cdesc, u.I64(3));
+    Val* csoa = load_soa_base(cdesc, caidx);
+    EmitLoopRegion<1U>(
+        commit_cnt_fn, u.I64(0), cng, {}, "cc.l",
+        [&](Val* g, const auto&) -> vector<Val*> {
+          Val* dc = u.LoadAt(u.i64, csoa, u.Add(u.Mul(g, u.I64(4)), u.I64(3)));
+          Val* p = Gep(u, u.i8, rec_at(cst, g), cnt_off);
+          u.Store(u.Add(u.Load(u.i64, p), dc), p);
+          return {};
+        },
+        /*nuw_step=*/true);
+    u.b.CreateRetVoid();
+    tag_helper_alias(commit_cnt_fn, {cdesc, csoa}, {cst});
+  }
+
+  // 3. Unified SIMD K5b unpack -> L1 lane_buf[4*W] -> branchless O(1)/row
+  //    32B-per-group SoA scatter (works for BOTH Tiny & Mid, 0 %rsp spills!).
+  LFn* k5b_fn = nullptr;
+  LFn* commit_k5b_fn = nullptr;
+  LFn* pre_oow_fn = nullptr;
+  if (has_sum_double) {
+    k5b_fn = create_helper(u.i1, {u.ptr, u.ptr, u.i64, u.i64, u.i64},
+                           "tinylamb_soa_k5b", {0, 1});
+    auto* a = k5b_fn->arg_begin();
+    Val *hgids = a++, *hdesc = a++, *tlen = a++, *aidx = a++, *is_null = a++;
+    u.Entry(k5b_fn);
+    Val* ng = u.LoadAt(u.i64, hdesc, u.I64(3));
+    Val* soa_g = load_soa_base(hdesc, aidx);
+    Val* col_val = u.LoadAt(u.ptr, u.LoadAt(u.ptr, hdesc, u.I64(0)), aidx);
+    Val* offset = u.LoadAt(u.i64, hdesc, u.I64(2));
+    Val* w0 = u.LoadAt(u.i64, u.LoadAt(u.ptr, hdesc, u.I64(6)), aidx);
+    Val* lane_buf = u.LoadAt(u.ptr, hdesc, u.I64(5));
+    Val* col_null =
+        any_nullable_sum_double
+            ? u.IfElse(
+                  u.Ne(is_null, u.I64(0)), "k5.nld",
+                  [&]() -> Val* {
+                    return u.LoadAt(u.ptr, u.LoadAt(u.ptr, hdesc, u.I64(1)),
+                                    aidx);
+                  },
+                  [&]() -> Val* {
+                    return llvm::ConstantPointerNull::get(u.b.getPtrTy());
+                  })
+            : static_cast<Val*>(llvm::ConstantPointerNull::get(u.b.getPtrTy()));
+    EmitLoopRegion<1U>(
+        k5b_fn, u.I64(0), ng, {}, "k5.z",
+        [&](Val* g, const auto&) -> vector<Val*> {
+          Val* p = Gep(u, u.i64, soa_g, u.Mul(g, u.I64(4)));
+          u.Store(u.I64(0), p);
+          u.Store(u.I64(0), Gep(u, u.i64, p, u.I64(1)));
+          u.Store(u.I64(0), Gep(u, u.i64, p, u.I64(2)));
+          u.Store(u.I64(0), Gep(u, u.i64, p, u.I64(3)));
+          return {};
+        },
+        /*nuw_step=*/true);
+
+    auto z_k5b_v = MakeZeroK5bState(u, W);
+    auto z_k5b_1 = MakeZeroK5bState(u, 1U);
+    BB* ret_oow = u.BB(k5b_fn, "k5.oow");
+    auto emit_k5b_path = [&](bool with_null) {
+      Val* col_base = with_null ? nullptr : Gep(u, u.i64, col_val, offset);
+      Val* vlen = u.And(tlen, u.I64(~uint64_t{W - 1U}));
+      BB* pre_v = u.b.GetInsertBlock();
+      BB* vh = u.BB(k5b_fn, with_null ? "k5.nv.h" : "k5.fv.h");
+      BB* vb = u.BB(k5b_fn, with_null ? "k5.nv.b" : "k5.fv.b");
+      BB* vok = u.BB(k5b_fn, with_null ? "k5.nv.ok" : "k5.fv.ok");
+      BB* th = u.BB(k5b_fn, with_null ? "k5.nt.h" : "k5.ft.h");
+      BB* tb = u.BB(k5b_fn, with_null ? "k5.nt.b" : "k5.ft.b");
+      BB* tok = u.BB(k5b_fn, with_null ? "k5.nt.ok" : "k5.ft.ok");
+      Br(u, vh);
+      SetIP(u, vh);
+      auto* j = u.b.CreatePHI(u.i64, 2, "k5.j");
+      j->addIncoming(u.I64(0), pre_v);
+      CBr(u, u.Ult(j, vlen), vb, th);
+      SetIP(u, vb);
+      Val* row = with_null ? u.Add(offset, j) : nullptr;
+      Val* vvalid = with_null ? load_vvalid_fn(col_null, row) : v_all_true;
+      Val* vptr = with_null ? u.b.CreateInBoundsGEP(u.i64, col_val, row)
+                            : u.b.CreateInBoundsGEP(u.i64, col_base, j);
+      auto* vld = u.b.CreateLoad(v64, vptr);
+      vld->setAlignment(llvm::Align(alignof(int64_t)));
+      auto ks = EmitK5bWindow3Step(u, W, vld, vvalid, w0, z_k5b_v);
+      CBr(u, u.b.CreateOrReduce(ks.oow), ret_oow, vok, u.UnlikelyWeights());
+      SetIP(u, vok);
+      auto* s0 = u.b.CreateStore(ks.l0, lane_buf);
+      s0->setAlignment(llvm::Align(alignof(int64_t)));
+      auto* s1 = u.b.CreateStore(ks.l1, Gep(u, u.i64, lane_buf, u.I64(W)));
+      s1->setAlignment(llvm::Align(alignof(int64_t)));
+      auto* s2 =
+          u.b.CreateStore(ks.l2, Gep(u, u.i64, lane_buf, u.I64(2ULL * W)));
+      s2->setAlignment(llvm::Align(alignof(int64_t)));
+      Val* v_meta =
+          with_null
+              ? u.b.CreateOr(u.b.CreateZExt(ks.seen, v64),
+                             u.b.CreateSelect(ks.nnz, v_nnz_bit, v_zero64))
+              : u.b.CreateSelect(ks.nnz, v_nnz_both, v_one64);
+      auto* s3 =
+          u.b.CreateStore(v_meta, Gep(u, u.i64, lane_buf, u.I64(3ULL * W)));
+      s3->setAlignment(llvm::Align(alignof(int64_t)));
+      Val* gbase = u.b.CreateInBoundsGEP(u.i32, hgids, j);
+      EmitLoopRegion<1U>(
+          k5b_fn, u.I64(0), u.I64(W), {}, with_null ? "k5.ns" : "k5.fs",
+          [&](Val* k, const auto&) -> vector<Val*> {
+            Val* g = u.Z64(u.LoadAt(u.i32, gbase, k));
+            Val* p = Gep(u, u.i64, soa_g, u.Mul(g, u.I64(4)));
+            Val* p1 = Gep(u, u.i64, p, u.I64(1));
+            Val* p2 = Gep(u, u.i64, p, u.I64(2));
+            Val* p3 = Gep(u, u.i64, p, u.I64(3));
+            u.Store(u.Add(u.Load(u.i64, p), u.LoadAt(u.i64, lane_buf, k)), p);
+            u.Store(u.Add(u.Load(u.i64, p1),
+                          u.LoadAt(u.i64, lane_buf, u.Add(k, u.I64(W)))),
+                    p1);
+            u.Store(u.Add(u.Load(u.i64, p2),
+                          u.LoadAt(u.i64, lane_buf, u.Add(k, u.I64(2ULL * W)))),
+                    p2);
+            u.Store(u.Add(u.Load(u.i64, p3),
+                          u.LoadAt(u.i64, lane_buf, u.Add(k, u.I64(3ULL * W)))),
+                    p3);
+            return {};
+          },
+          /*nuw_step=*/true);
+      Val* j_next = u.b.CreateAdd(j, u.I64(W), "", /*HasNUW=*/true, false);
+      j->addIncoming(j_next, u.b.GetInsertBlock());
+      Br(u, vh);
+
+      SetIP(u, th);
+      auto* tj = u.b.CreatePHI(u.i64, 2, "k5.tj");
+      tj->addIncoming(vlen, vh);
+      BB* tdone = u.BB(k5b_fn, with_null ? "k5.nd" : "k5.fd");
+      CBr(u, u.Ult(tj, tlen), tb, tdone);
+      SetIP(u, tb);
+      Val* trow = with_null ? u.Add(offset, tj) : nullptr;
+      Val* svalid = with_null ? u.Not(IsNull(col_null, trow)) : BTrue(u);
+      Val* raw = with_null ? u.LoadAt(u.i64, col_val, trow)
+                           : u.LoadAt(u.i64, col_base, tj);
+      auto sks = EmitK5bWindow3Step(u, 1U, raw, svalid, w0, z_k5b_1);
+      CBr(u, sks.oow, ret_oow, tok, u.UnlikelyWeights());
+      SetIP(u, tok);
+      Val* tg = u.Z64(u.LoadAt(u.i32, hgids, tj));
+      Val* tp = Gep(u, u.i64, soa_g, u.Mul(tg, u.I64(4)));
+      Val* tp1 = Gep(u, u.i64, tp, u.I64(1));
+      Val* tp2 = Gep(u, u.i64, tp, u.I64(2));
+      Val* tp3 = Gep(u, u.i64, tp, u.I64(3));
+      u.Store(u.Add(u.Load(u.i64, tp), sks.l0), tp);
+      u.Store(u.Add(u.Load(u.i64, tp1), sks.l1), tp1);
+      u.Store(u.Add(u.Load(u.i64, tp2), sks.l2), tp2);
+      Val* smeta = with_null
+                       ? u.Or(u.Z64(sks.seen),
+                              u.Sel(sks.nnz, u.I64(1ULL << 32), u.I64(0)))
+                       : u.Sel(sks.nnz, u.I64((1ULL << 32) | 1ULL), u.I64(1));
+      u.Store(u.Add(u.Load(u.i64, tp3), smeta), tp3);
+      Val* tj_next = u.b.CreateAdd(tj, u.I64(1), "", /*HasNUW=*/true, false);
+      tj->addIncoming(tj_next, tok);
+      Br(u, th);
+
+      SetIP(u, tdone);
+      Ret(u, BFalse(u));
+    };
+
+    if (any_nullable_sum_double) {
+      BB* fbb = u.BB(k5b_fn, "k5.fast");
+      BB* nbb = u.BB(k5b_fn, "k5.null");
+      CBr(u, u.b.CreateIsNull(col_null), fbb, nbb, u.LikelyWeights());
+      SetIP(u, fbb);
+      emit_k5b_path(false);
+      SetIP(u, nbb);
+      emit_k5b_path(true);
+    } else {
+      emit_k5b_path(false);
+    }
+    SetIP(u, ret_oow);
+    Ret(u, BTrue(u));
+    tag_helper_alias(k5b_fn, {hgids, hdesc, col_val, col_null},
+                     {soa_g, lane_buf});
+
+    // Reusable TinylambExactAddWindow3 commit helper (<=6 callee-saved regs ->
+    // 0 %rsp spills, eliminates duplicated commit loops in outer!).
+    commit_k5b_fn =
+        create_helper(u.i1, {u.ptr, u.ptr, u.i64, u.i64, u.i64},
+                      "tinylamb_soa_commit_k5b", {0}, /*calls_exact=*/true);
+    auto* ca = commit_k5b_fn->arg_begin();
+    Val *cdesc = ca++, *cst = ca++, *caidx = ca++, *off_pack = ca++,
+        *ne_bit = ca++;
+    u.Entry(commit_k5b_fn);
+    Val* cng = u.LoadAt(u.i64, cdesc, u.I64(3));
+    Val* csoa = load_soa_base(cdesc, caidx);
+    Val* csoa_end = Gep(u, u.i64, csoa, u.Mul(cng, u.I64(4)));
+    Val* cw0 = u.b.CreateTrunc(
+        u.LoadAt(u.i64, u.LoadAt(u.ptr, cdesc, u.I64(6)), caidx), u.i32);
+    BB* ck_entry = u.b.GetInsertBlock();
+    BB* ck_h = u.BB(commit_k5b_fn, "ck.h");
+    BB* ck_b = u.BB(commit_k5b_fn, "ck.b");
+    BB* ck_cnt = u.BB(commit_k5b_fn, "ck.cnt");
+    BB* ck_chk = u.BB(commit_k5b_fn, "ck.chk");
+    BB* ck_act = u.BB(commit_k5b_fn, "ck.act");
+    BB* ck_ok = u.BB(commit_k5b_fn, "ck.ok");
+    BB* ck_next = u.BB(commit_k5b_fn, "ck.next");
+    BB* ck_oom = u.BB(commit_k5b_fn, "ck.oom");
+    BB* ck_done = u.BB(commit_k5b_fn, "ck.done");
+    Br(u, ck_h);
+    SetIP(u, ck_h);
+    auto* cp = u.b.CreatePHI(u.ptr, 2, "ck.p");
+    auto* crec = u.b.CreatePHI(u.ptr, 2, "ck.r");
+    cp->addIncoming(csoa, ck_entry);
+    crec->addIncoming(cst, ck_entry);
+    CBr(u, u.Ne(cp, csoa_end), ck_b, ck_done);
+    SetIP(u, ck_b);
+    Val* meta = u.LoadAt(u.i64, cp, u.I64(3));
+    Val* dc = u.And(meta, u.I64(0xFFFFFFFFULL));
+    Val* cnt_off = u.And(off_pack, u.I64(0xFFFFFFFFULL));
+    CBr(u, u.Ne(cnt_off, u.I64(0xFFFFFFFFULL)), ck_cnt, ck_chk);
+    SetIP(u, ck_cnt);
+    Val* c_addr = Gep(u, u.i8, crec, cnt_off);
+    u.Store(u.Add(u.Load(u.i64, c_addr), dc), c_addr);
+    Br(u, ck_chk);
+    SetIP(u, ck_chk);
+    CBr(u, u.Ne(dc, u.I64(0)), ck_act, ck_next, u.LikelyWeights());
+    SetIP(u, ck_act);
+    Val* val_off = u.LShr(off_pack, u.I64(32));
+    Val* dst = u.Load(u.ptr, Gep(u, u.i8, crec, val_off));
+    Val* has_nnz = u.Ne(u.LShr(meta, u.I64(32)), u.I64(0));
+    Val* fl = u.Or(
+        u.I32(ExactF64Sum::kFlagSeen),
+        u.Sel(has_nnz, u.I32(ExactF64Sum::kFlagNonNegativeZero), u.I32(0)));
+    auto* exact_callee =
+        u.DeclareHelper("TinylambExactAddWindow3", u.i64,
+                        {u.ptr, u.i32, u.i64, u.i64, u.i64, u.i32}, exact_mem,
+                        {}, {0}, false, true);
+    Val* ok = u.b.CreateCall(exact_callee, {dst, cw0, u.Load(u.i64, cp),
+                                            u.LoadAt(u.i64, cp, u.I64(1)),
+                                            u.LoadAt(u.i64, cp, u.I64(2)), fl});
+    CBr(u, u.Eq(ok, u.I64(0)), ck_oom, ck_ok, u.UnlikelyWeights());
+    SetIP(u, ck_ok);
+    if (any_k5b_needs_ne_bit) {
+      BB* ck_ne = u.BB(commit_k5b_fn, "ck.ne");
+      CBr(u, u.Ne(ne_bit, u.I64(UINT64_MAX)), ck_ne, ck_next);
+      SetIP(u, ck_ne);
+      set_ne_bit(crec, ne_bit);
+    }
+    Br(u, ck_next);
+    SetIP(u, ck_next);
+    cp->addIncoming(Gep(u, u.i64, cp, u.I64(4)), ck_next);
+    crec->addIncoming(Gep(u, u.i8, crec, u.I64(layout.record_bytes)), ck_next);
+    Br(u, ck_h);
+    SetIP(u, ck_oom);
+    Ret(u, BTrue(u));
+    SetIP(u, ck_done);
+    Ret(u, BFalse(u));
+    jit_detail::DisableFnLoopVectorization(*commit_k5b_fn);
+
+    if (!is_tiny) {
+      pre_oow_fn = create_helper(u.i1, {u.ptr, u.i64, u.i64, u.i64},
+                                 "tinylamb_soa_pre_oow", {0});
+      auto* pa = pre_oow_fn->arg_begin();
+      Val *pdesc = pa++, *ptlen = pa++, *paidx = pa++, *pis_null = pa++;
+      u.Entry(pre_oow_fn);
+      Val* pval = u.LoadAt(u.ptr, u.LoadAt(u.ptr, pdesc, u.I64(0)), paidx);
+      Val* poff = u.LoadAt(u.i64, pdesc, u.I64(2));
+      Val* pw0 = u.LoadAt(u.i64, u.LoadAt(u.ptr, pdesc, u.I64(6)), paidx);
+      Val* pnull =
+          any_nullable_sum_double
+              ? u.IfElse(
+                    u.Ne(pis_null, u.I64(0)), "po.nld",
+                    [&]() -> Val* {
+                      return u.LoadAt(u.ptr, u.LoadAt(u.ptr, pdesc, u.I64(1)),
+                                      paidx);
+                    },
+                    [&]() -> Val* {
+                      return llvm::ConstantPointerNull::get(u.b.getPtrTy());
+                    })
+              : static_cast<Val*>(
+                    llvm::ConstantPointerNull::get(u.b.getPtrTy()));
+      Val* base_exp_1 = u.Add(u.b.CreateShl(pw0, u.I64(5)), u.I64(1));
+      Val* base_exp_v = u.b.CreateVectorSplat(W, base_exp_1);
+      Val* c52 = u.b.CreateVectorSplat(W, u.I64(52));
+      Val* c7ff = u.b.CreateVectorSplat(W, u.I64(0x7FFULL));
+      Val* c63 = u.b.CreateVectorSplat(W, u.I64(63ULL));
+      Val* cabs = u.b.CreateVectorSplat(W, u.I64(0x7FFFFFFFFFFFFFFFULL));
+      Val* vlen = u.And(ptlen, u.I64(~uint64_t{W - 1U}));
+      BB* po_bad = u.BB(pre_oow_fn, "po.bad");
+      auto emit_po = [&](bool with_null) {
+        Val* pbase = with_null ? nullptr : Gep(u, u.i64, pval, poff);
+        BB* pre = u.b.GetInsertBlock();
+        BB* vh = u.BB(pre_oow_fn, with_null ? "po.nv.h" : "po.fv.h");
+        BB* vb = u.BB(pre_oow_fn, with_null ? "po.nv.b" : "po.fv.b");
+        BB* th = u.BB(pre_oow_fn, with_null ? "po.nt.h" : "po.ft.h");
+        BB* tb = u.BB(pre_oow_fn, with_null ? "po.nt.b" : "po.ft.b");
+        BB* ok = u.BB(pre_oow_fn, with_null ? "po.nok" : "po.fok");
+        Br(u, vh);
+        SetIP(u, vh);
+        auto* j = u.b.CreatePHI(u.i64, 2, "po.j");
+        j->addIncoming(u.I64(0), pre);
+        CBr(u, u.Ult(j, vlen), vb, th);
+        SetIP(u, vb);
+        Val* row = with_null ? u.Add(poff, j) : nullptr;
+        Val* vv = with_null ? load_vvalid_fn(pnull, row) : v_all_true;
+        Val* vp = with_null ? u.b.CreateInBoundsGEP(u.i64, pval, row)
+                            : u.b.CreateInBoundsGEP(u.i64, pbase, j);
+        auto* vld = u.b.CreateLoad(v64, vp);
+        vld->setAlignment(llvm::Align(alignof(int64_t)));
+        Val* exp = u.b.CreateAnd(u.b.CreateLShr(vld, c52), c7ff);
+        Val* in_w = u.b.CreateICmpULE(u.b.CreateSub(exp, base_exp_v), c63);
+        Val* is_z = u.b.CreateICmpEQ(u.b.CreateAnd(vld, cabs), v_zero64);
+        Val* oow = u.b.CreateAnd(u.b.CreateNot(is_z), u.b.CreateNot(in_w));
+        if (with_null) oow = u.b.CreateAnd(vv, oow);
+        Val* jn = u.b.CreateAdd(j, u.I64(W), "", /*HasNUW=*/true, false);
+        j->addIncoming(jn, vb);
+        CBr(u, u.b.CreateOrReduce(oow), po_bad, vh, u.UnlikelyWeights());
+        SetIP(u, th);
+        auto* tj = u.b.CreatePHI(u.i64, 2, "po.tj");
+        tj->addIncoming(vlen, vh);
+        CBr(u, u.Ult(tj, ptlen), tb, ok);
+        SetIP(u, tb);
+        Val* trow = with_null ? u.Add(poff, tj) : nullptr;
+        Val* sv = with_null ? u.Not(IsNull(pnull, trow)) : BTrue(u);
+        Val* bits = with_null ? u.LoadAt(u.i64, pval, trow)
+                              : u.LoadAt(u.i64, pbase, tj);
+        Val* sexp = u.And(u.LShr(bits, u.I64(52)), u.I64(0x7FFULL));
+        Val* sinw = u.Ule(u.Sub(sexp, base_exp_1), u.I64(63ULL));
+        Val* sizz = u.Eq(u.And(bits, u.I64(0x7FFFFFFFFFFFFFFFULL)), u.I64(0));
+        Val* soow = u.And(u.Not(sizz), u.Not(sinw));
+        if (with_null) soow = u.And(sv, soow);
+        Val* tjn = u.b.CreateAdd(tj, u.I64(1), "", /*HasNUW=*/true, false);
+        tj->addIncoming(tjn, tb);
+        CBr(u, soow, po_bad, th, u.UnlikelyWeights());
+        SetIP(u, ok);
+        Ret(u, BFalse(u));
+      };
+      if (any_nullable_sum_double) {
+        BB* fbb = u.BB(pre_oow_fn, "po.fast");
+        BB* nbb = u.BB(pre_oow_fn, "po.null");
+        CBr(u, u.b.CreateIsNull(pnull), fbb, nbb, u.LikelyWeights());
+        SetIP(u, fbb);
+        emit_po(false);
+        SetIP(u, nbb);
+        emit_po(true);
+      } else {
+        emit_po(false);
+      }
+      SetIP(u, po_bad);
+      Ret(u, BTrue(u));
+      jit_detail::DisableFnLoopVectorization(*pre_oow_fn);
+    }
+  }
+
+  // 4. Lean L1 scalar Knuth TwoSum helper for inline-lazy SUM(DOUBLE)
+  //    seeded with -0.0 (exact IEEE-754 additive identity -> 0 %rsp spills!).
+  LFn* seed_inl_fn = nullptr;
+  LFn* inl_fn = nullptr;
+  LFn* commit_inl_fn = nullptr;
+  if (has_lazy_double) {
+    seed_inl_fn =
+        create_helper(u.b.getVoidTy(), {u.ptr, u.ptr, u.i64, u.i64, u.i64},
+                      "tinylamb_soa_seed_inl", {0, 1});
+    auto* sa = seed_inl_fn->arg_begin();
+    Val *sdesc = sa++, *sst = sa++, *saidx = sa++, *sval_off = sa++,
+        *sne_pack = sa++;
+    u.Entry(seed_inl_fn);
+    Val* sng = u.LoadAt(u.i64, sdesc, u.I64(3));
+    Val* ssoa = load_soa_base(sdesc, saidx);
+    Val* smode = u.LShr(sne_pack, u.I64(32));
+    Val* soff_or_bit = u.And(sne_pack, u.I64(0xFFFFFFFFULL));
+    EmitLoopRegion<1U>(
+        seed_inl_fn, u.I64(0), sng, {}, "si.seed",
+        [&](Val* g, const auto&) -> vector<Val*> {
+          Val* rec = rec_at(sst, g);
+          Val* ne = u.IfElse(
+              u.Eq(smode, u.I64(0)), "ss.m0",
+              [&]() -> Val* {
+                return u.Ne(u.And(u.Load(u.i8, Gep(u, u.i8, rec, soff_or_bit)),
+                                  I8(u, 7)),
+                            I8(u, 0));
+              },
+              [&]() -> Val* {
+                return u.IfElse(
+                    u.Eq(smode, u.I64(1)), "ss.m1",
+                    [&]() -> Val* {
+                      return u.Ne(u.Load(u.i64, Gep(u, u.i8, rec, soff_or_bit)),
+                                  u.I64(0));
+                    },
+                    [&]() -> Val* { return test_ne_bit(rec, soff_or_bit); });
+              });
+          Val* p = Gep(u, u.i64, ssoa, u.Mul(g, u.I64(4)));
+          Val* prior = u.Load(u.i64, Gep(u, u.i8, rec, sval_off));
+          u.Store(u.Sel(ne, prior, u.I64(0x8000000000000000ULL)), p);
+          u.Store(u.I64(0), Gep(u, u.i64, p, u.I64(3)));
+          return {};
+        },
+        /*nuw_step=*/true);
+    u.b.CreateRetVoid();
+    tag_helper_alias(seed_inl_fn, {sdesc, sst}, {ssoa});
+
+    inl_fn = create_helper(u.i1, {u.ptr, u.ptr, u.i64, u.i64, u.i64},
+                           "tinylamb_soa_inl", {0, 1});
+    auto* a = inl_fn->arg_begin();
+    Val *hgids = a++, *hdesc = a++, *tlen = a++, *aidx = a++, *is_null = a++;
+    u.Entry(inl_fn);
+    Val* col_val = u.LoadAt(u.ptr, u.LoadAt(u.ptr, hdesc, u.I64(0)), aidx);
+    Val* offset = u.LoadAt(u.i64, hdesc, u.I64(2));
+    Val* soa_g = load_soa_base(hdesc, aidx);
+    Val* col_null =
+        any_nullable_lazy_double
+            ? u.IfElse(
+                  u.Ne(is_null, u.I64(0)), "in.nld",
+                  [&]() -> Val* {
+                    return u.LoadAt(u.ptr, u.LoadAt(u.ptr, hdesc, u.I64(1)),
+                                    aidx);
+                  },
+                  [&]() -> Val* {
+                    return llvm::ConstantPointerNull::get(u.b.getPtrTy());
+                  })
+            : static_cast<Val*>(llvm::ConstantPointerNull::get(u.b.getPtrTy()));
+    BB* inl_fail = u.BB(inl_fn, "in.fail");
+    auto emit_inl = [&](bool with_null) {
+      Val* col_base = with_null ? nullptr : Gep(u, u.i64, col_val, offset);
+      BB* pre = u.b.GetInsertBlock();
+      BB* lh = u.BB(inl_fn, with_null ? "in.nh" : "in.fh");
+      BB* lb = u.BB(inl_fn, with_null ? "in.nb" : "in.fb");
+      BB* lstep = with_null ? u.BB(inl_fn, "in.ns") : nullptr;
+      BB* lstore = u.BB(inl_fn, with_null ? "in.nst" : "in.fst");
+      BB* lnext = with_null ? u.BB(inl_fn, "in.nnx") : nullptr;
+      BB* ldone = u.BB(inl_fn, with_null ? "in.nd" : "in.fd");
+      Br(u, lh);
+      SetIP(u, lh);
+      auto* j = u.b.CreatePHI(u.i64, 2, "in.j");
+      j->addIncoming(u.I64(0), pre);
+      CBr(u, u.Ult(j, tlen), lb, ldone);
+      SetIP(u, lb);
+      Val* row = with_null ? u.Add(offset, j) : nullptr;
+      if (with_null) {
+        CBr(u, IsNull(col_null, row), lnext, lstep, u.UnlikelyWeights());
+        SetIP(u, lstep);
+      }
+      Val* raw = with_null ? u.LoadAt(u.i64, col_val, row)
+                           : u.LoadAt(u.i64, col_base, j);
+      Val* g = u.Z64(u.LoadAt(u.i32, hgids, j));
+      Val* p = Gep(u, u.i64, soa_g, u.Mul(g, u.I64(4)));
+      Val* cur_f = u.b.CreateBitCast(u.Load(u.i64, p), f64);
+      Val* x_f = u.b.CreateBitCast(raw, f64);
+      Val* sum_f = u.b.CreateFAdd(cur_f, x_f);
+      Val* bb_f = u.b.CreateFSub(sum_f, cur_f);
+      Val* err_f =
+          u.b.CreateFAdd(u.b.CreateFSub(cur_f, u.b.CreateFSub(sum_f, bb_f)),
+                         u.b.CreateFSub(x_f, bb_f));
+      Val* sum_bits = u.b.CreateBitCast(sum_f, u.i64);
+      Val* ok =
+          u.And(EmitIsFiniteBits(u, sum_bits),
+                u.b.CreateFCmpOEQ(err_f, llvm::ConstantFP::get(f64, 0.0)));
+      CBr(u, ok, lstore, inl_fail, u.LikelyWeights());
+      SetIP(u, lstore);
+      u.Store(sum_bits, p);
+      Val* p3 = Gep(u, u.i64, p, u.I64(3));
+      u.Store(u.Add(u.Load(u.i64, p3), u.I64(1)), p3);
+      if (with_null) {
+        Br(u, lnext);
+        SetIP(u, lnext);
+      }
+      Val* jn = u.b.CreateAdd(j, u.I64(1), "", /*HasNUW=*/true, false);
+      j->addIncoming(jn, u.b.GetInsertBlock());
+      Br(u, lh);
+      SetIP(u, ldone);
+      Ret(u, BFalse(u));
+    };
+    if (any_nullable_lazy_double) {
+      BB* fbb = u.BB(inl_fn, "in.fast");
+      BB* nbb = u.BB(inl_fn, "in.null");
+      CBr(u, u.b.CreateIsNull(col_null), fbb, nbb, u.LikelyWeights());
+      SetIP(u, fbb);
+      emit_inl(false);
+      SetIP(u, nbb);
+      emit_inl(true);
+    } else {
+      emit_inl(false);
+    }
+    SetIP(u, inl_fail);
+    Ret(u, BTrue(u));
+    tag_helper_alias(inl_fn, {hgids, hdesc, col_val, col_null}, {soa_g});
+
+    commit_inl_fn =
+        create_helper(u.b.getVoidTy(), {u.ptr, u.ptr, u.i64, u.i64, u.i64},
+                      "tinylamb_soa_commit_inl", {0});
+    auto* ca = commit_inl_fn->arg_begin();
+    Val *cdesc = ca++, *cst = ca++, *caidx = ca++, *off_pack = ca++,
+        *tag_pack = ca++;
+    u.Entry(commit_inl_fn);
+    Val* cng = u.LoadAt(u.i64, cdesc, u.I64(3));
+    Val* csoa = load_soa_base(cdesc, caidx);
+    Val* val_off = u.LShr(off_pack, u.I64(32));
+    Val* cnt_off = u.And(off_pack, u.I64(0xFFFFFFFFULL));
+    Val* tmode = u.LShr(tag_pack, u.I64(32));
+    Val* toff_or_bit = u.And(tag_pack, u.I64(0xFFFFFFFFULL));
+    EmitLoopRegion<1U>(
+        commit_inl_fn, u.I64(0), cng, {}, "ci.l",
+        [&](Val* g, const auto&) -> vector<Val*> {
+          Val* rec = rec_at(cst, g);
+          Val* p = Gep(u, u.i64, csoa, u.Mul(g, u.I64(4)));
+          Val* dc = u.LoadAt(u.i64, p, u.I64(3));
+          BB* ci_cnt = u.BB(commit_inl_fn, "ci.cnt");
+          BB* ci_chk = u.BB(commit_inl_fn, "ci.chk");
+          BB* ci_act = u.BB(commit_inl_fn, "ci.act");
+          BB* ci_m1 = u.BB(commit_inl_fn, "ci.m1");
+          BB* ci_m2c = u.BB(commit_inl_fn, "ci.m2c");
+          BB* ci_m2 = u.BB(commit_inl_fn, "ci.m2");
+          BB* ci_nx = u.BB(commit_inl_fn, "ci.nx");
+          CBr(u, u.Ne(cnt_off, u.I64(0xFFFFFFFFULL)), ci_cnt, ci_chk);
+          SetIP(u, ci_cnt);
+          Val* cp = Gep(u, u.i8, rec, cnt_off);
+          u.Store(u.Add(u.Load(u.i64, cp), dc), cp);
+          Br(u, ci_chk);
+          SetIP(u, ci_chk);
+          CBr(u, u.Ne(dc, u.I64(0)), ci_act, ci_nx, u.LikelyWeights());
+          SetIP(u, ci_act);
+          u.Store(u.Load(u.i64, p), Gep(u, u.i8, rec, val_off));
+          CBr(u, u.Eq(tmode, u.I64(1)), ci_m1, ci_m2c);
+          SetIP(u, ci_m1);
+          u.Store(I8(u, 3), Gep(u, u.i8, rec, toff_or_bit));
+          Br(u, ci_nx);
+          SetIP(u, ci_m2c);
+          CBr(u, u.Eq(tmode, u.I64(2)), ci_m2, ci_nx);
+          SetIP(u, ci_m2);
+          set_ne_bit(rec, toff_or_bit);
+          Br(u, ci_nx);
+          SetIP(u, ci_nx);
+          return {};
+        },
+        /*nuw_step=*/true);
+    u.b.CreateRetVoid();
+    tag_helper_alias(commit_inl_fn, {cdesc, csoa}, {cst});
+  }
+
+  // 5. Lean 128-bit SUM(INT64) helper (never overflows, 0 %rsp spills!).
+  LFn* si_fn = nullptr;
+  LFn* commit_si_fn = nullptr;
+  if (has_sum_int) {
+    si_fn = create_helper(u.b.getVoidTy(), {u.ptr, u.ptr, u.i64, u.i64, u.i64},
+                          "tinylamb_soa_si", {0, 1});
+    auto* a = si_fn->arg_begin();
+    Val *hgids = a++, *hdesc = a++, *tlen = a++, *aidx = a++, *is_null = a++;
+    u.Entry(si_fn);
+    Val* ng = u.LoadAt(u.i64, hdesc, u.I64(3));
+    Val* soa_g = load_soa_base(hdesc, aidx);
+    Val* col_val = u.LoadAt(u.ptr, u.LoadAt(u.ptr, hdesc, u.I64(0)), aidx);
+    Val* offset = u.LoadAt(u.i64, hdesc, u.I64(2));
+    Val* col_null =
+        any_nullable_sum_int
+            ? u.IfElse(
+                  u.Ne(is_null, u.I64(0)), "si.nld",
+                  [&]() -> Val* {
+                    return u.LoadAt(u.ptr, u.LoadAt(u.ptr, hdesc, u.I64(1)),
+                                    aidx);
+                  },
+                  [&]() -> Val* {
+                    return llvm::ConstantPointerNull::get(u.b.getPtrTy());
+                  })
+            : static_cast<Val*>(llvm::ConstantPointerNull::get(u.b.getPtrTy()));
+    EmitLoopRegion<1U>(
+        si_fn, u.I64(0), ng, {}, "si.z",
+        [&](Val* g, const auto&) -> vector<Val*> {
+          Val* p = Gep(u, u.i64, soa_g, u.Mul(g, u.I64(4)));
+          u.Store(u.I64(0), p);
+          u.Store(u.I64(0), Gep(u, u.i64, p, u.I64(1)));
+          u.Store(u.I64(0), Gep(u, u.i64, p, u.I64(3)));
+          return {};
+        },
+        /*nuw_step=*/true);
+    auto emit_si = [&](bool with_null) {
+      Val* col_base = with_null ? nullptr : Gep(u, u.i64, col_val, offset);
+      EmitLoopRegion<1U>(
+          si_fn, u.I64(0), tlen, {}, with_null ? "si.nl" : "si.fl",
+          [&](Val* j, const auto&) -> vector<Val*> {
+            Val* row = with_null ? u.Add(offset, j) : nullptr;
+            Val* valid = with_null ? u.Not(IsNull(col_null, row)) : nullptr;
+            Val* raw = with_null ? u.LoadAt(u.i64, col_val, row)
+                                 : u.LoadAt(u.i64, col_base, j);
+            Val* x = with_null ? u.Sel(valid, raw, u.I64(0)) : raw;
+            Val* g = u.Z64(u.LoadAt(u.i32, hgids, j));
+            Val* p = Gep(u, u.i64, soa_g, u.Mul(g, u.I64(4)));
+            Val* p1 = Gep(u, u.i64, p, u.I64(1));
+            Val* p3 = Gep(u, u.i64, p, u.I64(3));
+            Val* cur =
+                u.Or(u.b.CreateShl(u.b.CreateZExt(u.Load(u.i64, p1), wide), 64),
+                     u.b.CreateZExt(u.Load(u.i64, p), wide));
+            Val* tot = u.b.CreateAdd(cur, u.b.CreateSExt(x, wide));
+            u.Store(u.b.CreateTrunc(tot, u.i64), p);
+            u.Store(u.b.CreateTrunc(u.b.CreateLShr(tot, 64), u.i64), p1);
+            u.Store(
+                u.Add(u.Load(u.i64, p3), with_null ? u.Z64(valid) : u.I64(1)),
+                p3);
+            return {};
+          },
+          /*nuw_step=*/true);
+      u.b.CreateRetVoid();
+    };
+    if (any_nullable_sum_int) {
+      BB* fbb = u.BB(si_fn, "si.fast");
+      BB* nbb = u.BB(si_fn, "si.null");
+      CBr(u, u.b.CreateIsNull(col_null), fbb, nbb, u.LikelyWeights());
+      SetIP(u, fbb);
+      emit_si(false);
+      SetIP(u, nbb);
+      emit_si(true);
+    } else {
+      emit_si(false);
+    }
+    tag_helper_alias(si_fn, {hgids, hdesc, col_val, col_null}, {soa_g});
+
+    commit_si_fn = create_helper(u.b.getVoidTy(),
+                                 {u.ptr, u.ptr, u.i64, u.i64, u.i64, u.i64},
+                                 "tinylamb_soa_commit_si", {0});
+    auto* ca = commit_si_fn->arg_begin();
+    Val *cdesc = ca++, *cst = ca++, *caidx = ca++, *off_pack = ca++,
+        *hi_tag = ca++, *ne_pack = ca++;
+    u.Entry(commit_si_fn);
+    Val* cng = u.LoadAt(u.i64, cdesc, u.I64(3));
+    Val* csoa = load_soa_base(cdesc, caidx);
+    Val* val_off = u.LShr(off_pack, u.I64(32));
+    Val* cnt_off = u.And(off_pack, u.I64(0xFFFFFFFFULL));
+    Val* hi_off = u.LShr(hi_tag, u.I64(32));
+    Val* meta_b =
+        u.b.CreateTrunc(u.And(u.LShr(hi_tag, u.I64(24)), u.I64(0xFF)), u.i8);
+    Val* tag_off = u.And(hi_tag, u.I64(0xFFFFFFULL));
+    Val* fmode = u.LShr(ne_pack, u.I64(32));
+    Val* needs_ne = u.Ne(u.And(u.LShr(ne_pack, u.I64(16)), u.I64(1)), u.I64(0));
+    Val* ne_bit = u.And(ne_pack, u.I64(0xFFFFULL));
+    EmitLoopRegion<1U>(
+        commit_si_fn, u.I64(0), cng, {}, "cs.l",
+        [&](Val* g, const auto&) -> vector<Val*> {
+          Val* rec = rec_at(cst, g);
+          Val* p = Gep(u, u.i64, csoa, u.Mul(g, u.I64(4)));
+          Val* dc = u.LoadAt(u.i64, p, u.I64(3));
+          Val* has_cnt = u.Ne(cnt_off, u.I64(0xFFFFFFFFULL));
+          Val* prior_cnt = u.IfElse(
+              has_cnt, "cs.cnt",
+              [&]() -> Val* {
+                Val* cp = Gep(u, u.i8, rec, cnt_off);
+                Val* pc = u.Load(u.i64, cp);
+                u.Store(u.Add(pc, dc), cp);
+                return pc;
+              },
+              [&]() -> Val* { return u.I64(0); });
+          BB* act = u.BB(commit_si_fn, "cs.act");
+          BB* nx = u.BB(commit_si_fn, "cs.nx");
+          CBr(u, u.Ne(dc, u.I64(0)), act, nx, u.LikelyWeights());
+          SetIP(u, act);
+          Val* tag_p = Gep(u, u.i8, rec, tag_off);
+          Val* tag_v = u.IfElse(
+              u.Eq(fmode, u.I64(0)), "cs.tv",
+              [&]() -> Val* { return u.Load(u.i8, tag_p); },
+              [&]() -> Val* { return I8(u, 0); });
+          Val* first = u.IfElse(
+              u.Eq(fmode, u.I64(0)), "cs.f0",
+              [&]() -> Val* { return u.Eq(u.And(tag_v, I8(u, 7)), I8(u, 0)); },
+              [&]() -> Val* {
+                return u.IfElse(
+                    u.Eq(fmode, u.I64(1)), "cs.f1",
+                    [&]() -> Val* { return u.Eq(prior_cnt, u.I64(0)); },
+                    [&]() -> Val* { return u.Not(test_ne_bit(rec, ne_bit)); });
+              });
+          Val* vp = Gep(u, u.i8, rec, val_off);
+          Val* hp = Gep(u, u.i8, rec, hi_off);
+          Val* prior =
+              u.Or(u.b.CreateShl(u.b.CreateZExt(u.Load(u.i64, hp), wide), 64),
+                   u.b.CreateZExt(u.Load(u.i64, vp), wide));
+          Val* delta =
+              u.Or(u.b.CreateShl(
+                       u.b.CreateZExt(u.LoadAt(u.i64, p, u.I64(1)), wide), 64),
+                   u.b.CreateZExt(u.Load(u.i64, p), wide));
+          Val* tot = u.b.CreateAdd(
+              u.Sel(first, llvm::ConstantInt::get(wide, 0), prior), delta);
+          u.Store(u.b.CreateTrunc(tot, u.i64), vp);
+          u.Store(u.b.CreateTrunc(u.b.CreateLShr(tot, 64), u.i64), hp);
+          BB* st_tag = u.BB(commit_si_fn, "cs.st");
+          BB* chk_ne = u.BB(commit_si_fn, "cs.cne");
+          BB* st_ne = u.BB(commit_si_fn, "cs.sne");
+          CBr(u, u.And(u.Eq(fmode, u.I64(0)), u.Ne(meta_b, I8(u, 0))), st_tag,
+              chk_ne);
+          SetIP(u, st_tag);
+          u.Store(u.Sel(first, meta_b, tag_v), tag_p);
+          Br(u, nx);
+          SetIP(u, chk_ne);
+          CBr(u, needs_ne, st_ne, nx);
+          SetIP(u, st_ne);
+          set_ne_bit(rec, ne_bit);
+          Br(u, nx);
+          SetIP(u, nx);
+          return {};
+        },
+        /*nuw_step=*/true);
+    u.b.CreateRetVoid();
+    tag_helper_alias(commit_si_fn, {cdesc, csoa}, {cst});
+  }
+
+  // 6. Lean MIN/MAX(INT64/DOUBLE) helper + Mid NaN precheck.
+  LFn* ext_fn = nullptr;
+  LFn* commit_ext_fn = nullptr;
+  LFn* pre_nan_fn = nullptr;
+  if (has_ext) {
+    ext_fn = create_helper(u.i1, {u.ptr, u.ptr, u.i64, u.i64, u.i64},
+                           "tinylamb_soa_ext", {0, 1});
+    auto* a = ext_fn->arg_begin();
+    Val *hgids = a++, *hdesc = a++, *tlen = a++, *aidx = a++, *fpack = a++;
+    u.Entry(ext_fn);
+    Val* ng = u.LoadAt(u.i64, hdesc, u.I64(3));
+    Val* soa_g = load_soa_base(hdesc, aidx);
+    Val* col_val = u.LoadAt(u.ptr, u.LoadAt(u.ptr, hdesc, u.I64(0)), aidx);
+    Val* offset = u.LoadAt(u.i64, hdesc, u.I64(2));
+    Val* col_null = u.IfElse(
+        u.Ne(u.And(fpack, u.I64(1)), u.I64(0)), "ex.nld",
+        [&]() -> Val* {
+          return u.LoadAt(u.ptr, u.LoadAt(u.ptr, hdesc, u.I64(1)), aidx);
+        },
+        [&]() -> Val* {
+          return llvm::ConstantPointerNull::get(u.b.getPtrTy());
+        });
+    Val* is_min = u.Ne(u.And(fpack, u.I64(4)), u.I64(0));
+    Val* is_dbl = u.Ne(u.And(fpack, u.I64(8)), u.I64(0));
+    EmitLoopRegion<1U>(
+        ext_fn, u.I64(0), ng, {}, "ex.z",
+        [&](Val* g, const auto&) -> vector<Val*> {
+          u.Store(u.I64(0),
+                  Gep(u, u.i64, soa_g, u.Add(u.Mul(g, u.I64(4)), u.I64(3))));
+          return {};
+        },
+        /*nuw_step=*/true);
+    BB* ex_entry = u.b.GetInsertBlock();
+    BB* ex_h = u.BB(ext_fn, "ex.h");
+    BB* ex_b = u.BB(ext_fn, "ex.b");
+    BB* ex_ok = u.BB(ext_fn, "ex.ok");
+    BB* ex_nx = u.BB(ext_fn, "ex.nx");
+    BB* ex_fail = u.BB(ext_fn, "ex.fail");
+    BB* ex_done = u.BB(ext_fn, "ex.done");
+    Br(u, ex_h);
+    SetIP(u, ex_h);
+    auto* j = u.b.CreatePHI(u.i64, 2, "ex.j");
+    j->addIncoming(u.I64(0), ex_entry);
+    CBr(u, u.Ult(j, tlen), ex_b, ex_done);
+    SetIP(u, ex_b);
+    Val* row = u.Add(offset, j);
+    Val* valid = u.IfElse(
+        u.b.CreateIsNull(col_null), "ex.v", [&]() -> Val* { return BTrue(u); },
+        [&]() -> Val* { return u.Not(IsNull(col_null, row)); });
+    Val* raw = u.LoadAt(u.i64, col_val, row);
+    Val* rf = u.b.CreateBitCast(raw, f64);
+    Val* is_nan = u.And(valid, u.And(is_dbl, u.b.CreateFCmpUNO(rf, rf)));
+    CBr(u, is_nan, ex_fail, ex_ok, u.UnlikelyWeights());
+    SetIP(u, ex_ok);
+    Val* g = u.Z64(u.LoadAt(u.i32, hgids, j));
+    Val* p = Gep(u, u.i64, soa_g, u.Mul(g, u.I64(4)));
+    Val* p3 = Gep(u, u.i64, p, u.I64(3));
+    Val* cnt = u.Load(u.i64, p3);
+    Val* cur = u.Load(u.i64, p);
+    Val* better_i = u.Sel(is_min, u.Slt(raw, cur), u.Sgt(raw, cur));
+    Val* cf = u.b.CreateBitCast(cur, f64);
+    Val* better_d =
+        u.Sel(is_min, u.b.CreateFCmpOLT(rf, cf), u.b.CreateFCmpOGT(rf, cf));
+    Val* better = u.Sel(is_dbl, better_d, better_i);
+    u.Store(u.Sel(u.And(valid, u.Or(u.Eq(cnt, u.I64(0)), better)), raw, cur),
+            p);
+    u.Store(u.Add(cnt, u.Z64(valid)), p3);
+    Br(u, ex_nx);
+    SetIP(u, ex_nx);
+    Val* jn = u.b.CreateAdd(j, u.I64(1), "", /*HasNUW=*/true, false);
+    j->addIncoming(jn, ex_nx);
+    Br(u, ex_h);
+    SetIP(u, ex_fail);
+    Ret(u, BTrue(u));
+    SetIP(u, ex_done);
+    Ret(u, BFalse(u));
+    tag_helper_alias(ext_fn, {hgids, hdesc, col_val, col_null}, {soa_g});
+
+    commit_ext_fn = create_helper(u.b.getVoidTy(),
+                                  {u.ptr, u.ptr, u.i64, u.i64, u.i64, u.i64},
+                                  "tinylamb_soa_commit_ext", {0});
+    auto* ca = commit_ext_fn->arg_begin();
+    Val *cdesc = ca++, *cst = ca++, *caidx = ca++, *off_pack = ca++,
+        *fl_tag = ca++, *ne_pack = ca++;
+    u.Entry(commit_ext_fn);
+    Val* cng = u.LoadAt(u.i64, cdesc, u.I64(3));
+    Val* csoa = load_soa_base(cdesc, caidx);
+    Val* val_off = u.LShr(off_pack, u.I64(32));
+    Val* cnt_off = u.And(off_pack, u.I64(0xFFFFFFFFULL));
+    Val* cis_min = u.Ne(u.And(u.LShr(fl_tag, u.I64(40)), u.I64(1)), u.I64(0));
+    Val* cis_dbl = u.Ne(u.And(u.LShr(fl_tag, u.I64(32)), u.I64(1)), u.I64(0));
+    Val* meta_b =
+        u.b.CreateTrunc(u.And(u.LShr(fl_tag, u.I64(24)), u.I64(0xFF)), u.i8);
+    Val* tag_off = u.And(fl_tag, u.I64(0xFFFFFFULL));
+    Val* fmode = u.LShr(ne_pack, u.I64(32));
+    Val* needs_ne = u.Ne(u.And(u.LShr(ne_pack, u.I64(16)), u.I64(1)), u.I64(0));
+    Val* ne_bit = u.And(ne_pack, u.I64(0xFFFFULL));
+    EmitLoopRegion<1U>(
+        commit_ext_fn, u.I64(0), cng, {}, "ce.l",
+        [&](Val* g, const auto&) -> vector<Val*> {
+          Val* rec = rec_at(cst, g);
+          Val* p = Gep(u, u.i64, csoa, u.Mul(g, u.I64(4)));
+          Val* dc = u.LoadAt(u.i64, p, u.I64(3));
+          Val* has_cnt = u.Ne(cnt_off, u.I64(0xFFFFFFFFULL));
+          Val* prior_cnt = u.IfElse(
+              has_cnt, "ce.cnt",
+              [&]() -> Val* {
+                Val* cp = Gep(u, u.i8, rec, cnt_off);
+                Val* pc = u.Load(u.i64, cp);
+                u.Store(u.Add(pc, dc), cp);
+                return pc;
+              },
+              [&]() -> Val* { return u.I64(0); });
+          BB* act = u.BB(commit_ext_fn, "ce.act");
+          BB* nx = u.BB(commit_ext_fn, "ce.nx");
+          CBr(u, u.Ne(dc, u.I64(0)), act, nx, u.LikelyWeights());
+          SetIP(u, act);
+          Val* tag_p = Gep(u, u.i8, rec, tag_off);
+          Val* tag_v = u.IfElse(
+              u.Eq(fmode, u.I64(0)), "ce.tv",
+              [&]() -> Val* { return u.Load(u.i8, tag_p); },
+              [&]() -> Val* { return I8(u, 0); });
+          Val* first = u.IfElse(
+              u.Eq(fmode, u.I64(0)), "ce.f0",
+              [&]() -> Val* { return u.Eq(u.And(tag_v, I8(u, 7)), I8(u, 0)); },
+              [&]() -> Val* {
+                return u.IfElse(
+                    u.Eq(fmode, u.I64(1)), "ce.f1",
+                    [&]() -> Val* { return u.Eq(prior_cnt, u.I64(0)); },
+                    [&]() -> Val* { return u.Not(test_ne_bit(rec, ne_bit)); });
+              });
+          Val* vp = Gep(u, u.i8, rec, val_off);
+          Val* old_v = u.Load(u.i64, vp);
+          Val* tv = u.Load(u.i64, p);
+          Val* bi = u.Sel(cis_min, u.Slt(tv, old_v), u.Sgt(tv, old_v));
+          Val* old_f = u.b.CreateBitCast(old_v, f64);
+          Val* tv_f = u.b.CreateBitCast(tv, f64);
+          Val* bd = u.Sel(cis_min, u.b.CreateFCmpOLT(tv_f, old_f),
+                          u.b.CreateFCmpOGT(tv_f, old_f));
+          u.Store(u.Sel(u.Or(first, u.Sel(cis_dbl, bd, bi)), tv, old_v), vp);
+          BB* st_tag = u.BB(commit_ext_fn, "ce.st");
+          BB* chk_ne = u.BB(commit_ext_fn, "ce.cne");
+          BB* st_ne = u.BB(commit_ext_fn, "ce.sne");
+          CBr(u, u.And(u.Eq(fmode, u.I64(0)), u.Ne(meta_b, I8(u, 0))), st_tag,
+              chk_ne);
+          SetIP(u, st_tag);
+          u.Store(u.Sel(first, meta_b, tag_v), tag_p);
+          Br(u, nx);
+          SetIP(u, chk_ne);
+          CBr(u, needs_ne, st_ne, nx);
+          SetIP(u, st_ne);
+          set_ne_bit(rec, ne_bit);
+          Br(u, nx);
+          SetIP(u, nx);
+          return {};
+        },
+        /*nuw_step=*/true);
+    u.b.CreateRetVoid();
+    tag_helper_alias(commit_ext_fn, {cdesc, csoa}, {cst});
+
+    if (!is_tiny && has_double_minmax) {
+      pre_nan_fn = create_helper(u.i1, {u.ptr, u.i64, u.i64, u.i64},
+                                 "tinylamb_soa_pre_nan", {0});
+      auto* pa = pre_nan_fn->arg_begin();
+      Val *pdesc = pa++, *ptlen = pa++, *paidx = pa++, *pis_null = pa++;
+      u.Entry(pre_nan_fn);
+      Val* pval = u.LoadAt(u.ptr, u.LoadAt(u.ptr, pdesc, u.I64(0)), paidx);
+      Val* poff = u.LoadAt(u.i64, pdesc, u.I64(2));
+      Val* pnull = u.IfElse(
+          u.Ne(pis_null, u.I64(0)), "pn.nld",
+          [&]() -> Val* {
+            return u.LoadAt(u.ptr, u.LoadAt(u.ptr, pdesc, u.I64(1)), paidx);
+          },
+          [&]() -> Val* {
+            return llvm::ConstantPointerNull::get(u.b.getPtrTy());
+          });
+      Val* vlen = u.And(ptlen, u.I64(~uint64_t{W - 1U}));
+      auto pv = DispatchLoopRegion(
+          W, pre_nan_fn, u.I64(0), vlen, {BFalse(u)}, "pn.v",
+          [&](Val* j, const auto& phis) -> vector<Val*> {
+            Val* row = u.Add(poff, j);
+            Val* vv = u.IfElse(
+                u.b.CreateIsNull(pnull), "pn.vv",
+                [&]() -> Val* { return v_all_true; },
+                [&]() -> Val* { return load_vvalid_fn(pnull, row); });
+            auto* vld =
+                u.b.CreateLoad(vf64, u.b.CreateInBoundsGEP(u.i64, pval, row));
+            vld->setAlignment(llvm::Align(alignof(int64_t)));
+            return {u.Or(phis[0], u.b.CreateOrReduce(u.b.CreateAnd(
+                                      vv, u.b.CreateFCmpUNO(vld, vld))))};
+          },
+          /*nuw_step=*/true);
+      auto pt = EmitLoopRegion<1U>(
+          pre_nan_fn, vlen, ptlen, {pv[0]}, "pn.t",
+          [&](Val* j, const auto& phis) -> vector<Val*> {
+            Val* row = u.Add(poff, j);
+            Val* sv = u.IfElse(
+                u.b.CreateIsNull(pnull), "pn.sv",
+                [&]() -> Val* { return BTrue(u); },
+                [&]() -> Val* { return u.Not(IsNull(pnull, row)); });
+            Val* xf = u.b.CreateBitCast(u.LoadAt(u.i64, pval, row), f64);
+            return {u.Or(phis[0], u.And(sv, u.b.CreateFCmpUNO(xf, xf)))};
+          },
+          /*nuw_step=*/true);
+      Ret(u, pt[0]);
+      jit_detail::DisableFnLoopVectorization(*pre_nan_fn);
+    }
+  }
+
+  // Outer exported entry function: processes a <= kSoaTileRows chunk in ONE
+  // shot with ZERO loops -> only 4 live values (arg_gids, count, desc,
+  // state_buf) -> 0 %rsp spills!
+  LFn* outer = precreated_outer;
+  if (outer == nullptr) {
+    outer = u.CreateFn(u.i64, {u.ptr, u.i64, u.ptr, u.ptr}, fn_name,
+                       LFn::ExternalLinkage, {3}, {0, 2}, {}, {0, 2, 3});
+    outer->addFnAttr(llvm::Attribute::NoUnwind);
+    outer->addFnAttr(llvm::Attribute::WillReturn);
+    outer->addParamAttr(1, llvm::Attribute::NoUndef);
+    jit_detail::SetParamNonNullAlignDeref(
+        outer, 2, alignof(void*),
+        sizeof(JitInt64Kernels::Impl::GroupAggSoaDesc));
+    jit_detail::SetParamNonNullAlignDeref(outer, 3, /*align_bytes=*/1,
+                                          layout.record_bytes);
+  }
+  auto* it = outer->arg_begin();
+  Val *arg_gids = it++, *count = it++, *desc = it++, *state_buf = it++;
+  u.Entry(outer);
+  LFn* fn = outer;
+
+  if (!has_sum_double) {
+    jit_detail::SetFunctionMemoryEffects(
+        fn, jit_detail::HelperMemoryEffects(llvm::ModRefInfo::ModRef,
+                                            llvm::ModRefInfo::ModRef,
+                                            llvm::ModRefInfo::NoModRef));
+    fn->addFnAttr(llvm::Attribute::NoSync);
+    fn->addFnAttr(llvm::Attribute::NoFree);
+  }
+
+  BB* bail_bb = u.BB(fn, "soa.bail");
+  BB* oom_bb = has_sum_double ? u.BB(fn, "soa.oom") : nullptr;
+  BB* zero_bb = u.BB(fn, "soa.zero");
+  BB* body_bb = u.BB(fn, "soa.body");
+  CBr(u, u.Eq(count, u.I64(0)), zero_bb, body_bb, u.UnlikelyWeights());
+  SetIP(u, body_bb);
+
+  Val* gids_use = arg_gids;
+  if (is_dense_key) {
+    Val* all_hit = u.b.CreateCall(dk_probe_fn, {arg_gids, desc, count});
+    BB* dk_ok = u.BB(fn, "dk.allhit");
+    CBr(u, all_hit, dk_ok, bail_bb, u.LikelyWeights());
+    SetIP(u, dk_ok);
+    gids_use = u.LoadAt(u.ptr, desc, u.I64(8));
+  }
+
+  auto make_off_pack = [&](const AggFieldLayout& f) -> Val* {
+    const uint64_t cnt_o =
+        f.has_count ? uint64_t{f.count_offset} : 0xFFFFFFFFULL;
+    return u.I64((uint64_t{f.value_offset} << 32) | cnt_o);
+  };
+  auto make_first_ne_pack = [&](const AggFieldLayout& f) -> Val* {
+    const uint64_t fmode = f.has_tag ? 0ULL : (f.has_count ? 1ULL : 2ULL);
+    const uint64_t need_ne = f.needs_non_empty_bit ? 1ULL : 0ULL;
+    const uint64_t bit =
+        f.needs_non_empty_bit ? uint64_t{f.non_empty_bit} : 0ULL;
+    return u.I64((fmode << 32) | (need_ne << 16) | bit);
+  };
+  auto emit_acc_one = [&](size_t a) {
+    const auto& spec = specs[a];
+    const auto& f = layout.fields[a];
+    if (spec.kind == Agg::kCountStar || spec.kind == Agg::kCountExpr) {
+      const uint64_t is_n =
+          (spec.kind == Agg::kCountExpr && spec.nullable) ? 1ULL : 0ULL;
+      u.b.CreateCall(cnt_fn, {gids_use, desc, count, u.I64(a), u.I64(is_n)});
+    } else if (spec.kind == Agg::kSumInt64) {
+      u.b.CreateCall(si_fn, {gids_use, desc, count, u.I64(a),
+                             u.I64(spec.nullable ? 1ULL : 0ULL)});
+    } else if (spec.kind == Agg::kMinInt64 || spec.kind == Agg::kMaxInt64 ||
+               spec.kind == Agg::kMinDouble || spec.kind == Agg::kMaxDouble) {
+      const uint64_t ebits =
+          (spec.nullable ? 1ULL : 0ULL) |
+          ((spec.kind == Agg::kMinInt64 || spec.kind == Agg::kMinDouble)
+               ? 4ULL
+               : 0ULL) |
+          ((spec.kind == Agg::kMinDouble || spec.kind == Agg::kMaxDouble)
+               ? 8ULL
+               : 0ULL);
+      Val* fail = u.b.CreateCall(
+          ext_fn, {gids_use, desc, count, u.I64(a), u.I64(ebits)});
+      BB* ok = u.BB(fn, "ex.ok");
+      CBr(u, fail, bail_bb, ok, u.UnlikelyWeights());
+      SetIP(u, ok);
+    } else if (spec.kind == Agg::kSumDouble) {
+      const uint64_t is_n = spec.nullable ? 1ULL : 0ULL;
+      if (spec.lazy_exact_f64 && is_tiny) {
+        Val* mode_b = u.LoadAt(u.i8, u.LoadAt(u.ptr, desc, u.I64(7)), u.I64(a));
+        BB* k5_bb = u.BB(fn, "sd.k5b");
+        BB* in_bb = u.BB(fn, "sd.inl");
+        BB* sd_ok = u.BB(fn, "sd.ok");
+        CBr(u, u.Ne(mode_b, I8(u, 0)), k5_bb, in_bb, u.LikelyWeights());
+        SetIP(u, k5_bb);
+        Val* kf = u.b.CreateCall(
+            k5b_fn, {gids_use, desc, count, u.I64(a), u.I64(is_n)});
+        CBr(u, kf, bail_bb, sd_ok, u.UnlikelyWeights());
+        SetIP(u, in_bb);
+        const uint64_t smode = f.has_tag ? 0ULL : (f.has_count ? 1ULL : 2ULL);
+        const uint64_t soff_b = f.has_tag
+                                    ? uint64_t{f.tag_offset}
+                                    : (f.has_count ? uint64_t{f.count_offset}
+                                                   : uint64_t{f.non_empty_bit});
+        u.b.CreateCall(seed_inl_fn,
+                       {desc, state_buf, u.I64(a), u.I64(f.value_offset),
+                        u.I64((smode << 32) | soff_b)});
+        Val* inf = u.b.CreateCall(
+            inl_fn, {gids_use, desc, count, u.I64(a), u.I64(is_n)});
+        CBr(u, inf, bail_bb, sd_ok, u.UnlikelyWeights());
+        SetIP(u, sd_ok);
+      } else {
+        Val* kf = u.b.CreateCall(
+            k5b_fn, {gids_use, desc, count, u.I64(a), u.I64(is_n)});
+        BB* ok = u.BB(fn, "k5.ok");
+        CBr(u, kf, bail_bb, ok, u.UnlikelyWeights());
+        SetIP(u, ok);
+      }
+    }
+  };
+  auto emit_commit_one = [&](size_t a) {
+    const auto& spec = specs[a];
+    const auto& f = layout.fields[a];
+    if (spec.kind == Agg::kCountStar || spec.kind == Agg::kCountExpr) {
+      u.b.CreateCall(commit_cnt_fn,
+                     {desc, state_buf, u.I64(a), u.I64(f.count_offset)});
+    } else if (spec.kind == Agg::kSumInt64) {
+      const uint64_t toff = f.has_tag ? uint64_t{f.tag_offset} : 0xFFFFFFULL;
+      const uint64_t hi_tag = (uint64_t{f.high_offset} << 32) |
+                              (uint64_t{spec.meta_kind_byte} << 24) | toff;
+      u.b.CreateCall(commit_si_fn, {desc, state_buf, u.I64(a), make_off_pack(f),
+                                    u.I64(hi_tag), make_first_ne_pack(f)});
+    } else if (spec.kind == Agg::kMinInt64 || spec.kind == Agg::kMaxInt64 ||
+               spec.kind == Agg::kMinDouble || spec.kind == Agg::kMaxDouble) {
+      const uint64_t toff = f.has_tag ? uint64_t{f.tag_offset} : 0xFFFFFFULL;
+      const uint64_t is_m =
+          (spec.kind == Agg::kMinInt64 || spec.kind == Agg::kMinDouble) ? 1ULL
+                                                                        : 0ULL;
+      const uint64_t is_d =
+          (spec.kind == Agg::kMinDouble || spec.kind == Agg::kMaxDouble) ? 1ULL
+                                                                         : 0ULL;
+      const uint64_t fl_tag = (is_m << 40) | (is_d << 32) |
+                              (uint64_t{spec.meta_kind_byte} << 24) | toff;
+      u.b.CreateCall(commit_ext_fn,
+                     {desc, state_buf, u.I64(a), make_off_pack(f),
+                      u.I64(fl_tag), make_first_ne_pack(f)});
+    } else if (spec.kind == Agg::kSumDouble) {
+      const uint64_t ne_b =
+          f.needs_non_empty_bit ? uint64_t{f.non_empty_bit} : UINT64_MAX;
+      if (spec.lazy_exact_f64 && is_tiny) {
+        Val* mode_b = u.LoadAt(u.i8, u.LoadAt(u.ptr, desc, u.I64(7)), u.I64(a));
+        BB* cm_k5 = u.BB(fn, "cm.k5");
+        BB* cm_in = u.BB(fn, "cm.in");
+        BB* cm_ok = u.BB(fn, "cm.ok");
+        CBr(u, u.Ne(mode_b, I8(u, 0)), cm_k5, cm_in, u.LikelyWeights());
+        SetIP(u, cm_k5);
+        Val* oom = u.b.CreateCall(
+            commit_k5b_fn,
+            {desc, state_buf, u.I64(a), make_off_pack(f), u.I64(ne_b)});
+        CBr(u, oom, oom_bb, cm_ok, u.UnlikelyWeights());
+        SetIP(u, cm_in);
+        const uint64_t tmode =
+            f.has_tag ? 1ULL : (f.needs_non_empty_bit ? 2ULL : 0ULL);
+        const uint64_t toff_b =
+            f.has_tag
+                ? uint64_t{f.tag_offset}
+                : (f.needs_non_empty_bit ? uint64_t{f.non_empty_bit} : 0ULL);
+        u.b.CreateCall(commit_inl_fn,
+                       {desc, state_buf, u.I64(a), make_off_pack(f),
+                        u.I64((tmode << 32) | toff_b)});
+        Br(u, cm_ok);
+        SetIP(u, cm_ok);
+      } else {
+        Val* oom = u.b.CreateCall(
+            commit_k5b_fn,
+            {desc, state_buf, u.I64(a), make_off_pack(f), u.I64(ne_b)});
+        BB* ok = u.BB(fn, "cm.ok");
+        CBr(u, oom, oom_bb, ok, u.UnlikelyWeights());
+        SetIP(u, ok);
+      }
+    }
+  };
+
+  if (is_tiny) {
+    for (size_t a = 0; a < specs.size(); ++a) emit_acc_one(a);
+    for (size_t a = 0; a < specs.size(); ++a) emit_commit_one(a);
+  } else {
+    // Mid-NDV: pre-validate OOW/NaN first for 100% tile atomicity, then
+    // accumulate + commit each aggregate through shared L1 soa_buf[0..ng*4].
+    for (size_t a = 0; a < specs.size(); ++a) {
+      const auto& spec = specs[a];
+      const uint64_t is_n = spec.nullable ? 1ULL : 0ULL;
+      if (spec.kind == Agg::kSumDouble && pre_oow_fn != nullptr) {
+        Val* bad =
+            u.b.CreateCall(pre_oow_fn, {desc, count, u.I64(a), u.I64(is_n)});
+        BB* ok = u.BB(fn, "po.ok");
+        CBr(u, bad, bail_bb, ok, u.UnlikelyWeights());
+        SetIP(u, ok);
+      } else if ((spec.kind == Agg::kMinDouble ||
+                  spec.kind == Agg::kMaxDouble) &&
+                 pre_nan_fn != nullptr) {
+        Val* bad =
+            u.b.CreateCall(pre_nan_fn, {desc, count, u.I64(a), u.I64(is_n)});
+        BB* ok = u.BB(fn, "pn.ok");
+        CBr(u, bad, bail_bb, ok, u.UnlikelyWeights());
+        SetIP(u, ok);
+      }
+    }
+    for (size_t a = 0; a < specs.size(); ++a) {
+      emit_acc_one(a);
+      emit_commit_one(a);
+    }
+  }
+  Ret(u, count);
+
+  SetIP(u, zero_bb);
+  Ret(u, u.I64(0));
+  SetIP(u, bail_bb);
+  Ret(u, u.I64(0));
+  if (oom_bb != nullptr) {
+    SetIP(u, oom_bb);
+    Ret(u, u.I64(UINT64_MAX));
+  }
+  jit_detail::DisableFnLoopVectorization(*fn);
+  return true;
+}
+
 bool CodegenBuilder::EmitGroupedAggStage(span<const JitGroupAggSpec> specs,
                                          string_view fn_name,
                                          unsigned simd_width, GroupAggMode mode,
@@ -20326,6 +21956,16 @@ bool CodegenBuilder::EmitGroupedAggStage(span<const JitGroupAggSpec> specs,
   const AggStateLayout layout = AggStateLayout::Build(specs);
   if (layout.record_bytes == 0 || layout.fields.size() != specs.size()) {
     return false;
+  }
+  if (mode == GroupAggMode::kSoaTiny || mode == GroupAggMode::kSoaMid ||
+      mode == GroupAggMode::kDenseSoaTiny ||
+      mode == GroupAggMode::kDenseSoaMid) {
+    const bool is_tiny =
+        mode == GroupAggMode::kSoaTiny || mode == GroupAggMode::kDenseSoaTiny;
+    const bool is_dense = mode == GroupAggMode::kDenseSoaTiny ||
+                          mode == GroupAggMode::kDenseSoaMid;
+    return EmitGroupedAggSoa(specs, layout, fn_name, simd_width, is_tiny,
+                             is_dense, precreated_outer);
   }
   const bool is_entry = mode == GroupAggMode::kEntry;
   const bool is_single_mode = mode == GroupAggMode::kSingle;
@@ -20427,18 +22067,15 @@ bool CodegenBuilder::EmitGroupedAggStage(span<const JitGroupAggSpec> specs,
     fn->addFnAttr(llvm::Attribute::NoSync);
     fn->addFnAttr(llvm::Attribute::NoFree);
   }
-  Val* offset = defer_col_loads ? nullptr : u.LoadAt(u.i64, desc, u.I64(4));
-  Val* flags_arg = (defer_col_loads || is_dense_mode)
-                       ? nullptr
-                       : u.LoadAt(u.i64, desc, u.I64(5));
+  Val* offset = u.LoadAt(u.i64, desc, u.I64(4));
+  Val* flags_arg = is_dense_mode ? nullptr : u.LoadAt(u.i64, desc, u.I64(5));
   Val* packed =
       weighted_only
           ? u.And(flags_arg ? flags_arg : u.LoadAt(u.i64, desc, u.I64(5)),
                   u.I64(1))
           : static_cast<Val*>(u.I64(0));
-  Val* enable_pf = (defer_col_loads || is_dense_mode)
-                       ? nullptr
-                       : u.Ne(u.And(flags_arg, u.I64(2)), u.I64(0));
+  Val* enable_pf =
+      is_dense_mode ? nullptr : u.Ne(u.And(flags_arg, u.I64(2)), u.I64(0));
   Val* is_single = (is_entry || is_dense_mode)
                        ? static_cast<Val*>(BFalse(u))
                        : (is_single_mode ? static_cast<Val*>(BTrue(u))
@@ -22370,6 +24007,26 @@ void* JitInt64Kernels::Impl::EnsureGroupAggVariant(GroupAggVariant v) noexcept {
       sym = "tinylamb_group_agg_dense";
       mode = CodegenBuilder::GroupAggMode::kDenseKey;
       break;
+    case GroupAggVariant::kSoaTiny:
+      sym = "tinylamb_group_agg_soa_tiny";
+      mode = CodegenBuilder::GroupAggMode::kSoaTiny;
+      simd_w = group_agg_simd_w;
+      break;
+    case GroupAggVariant::kSoaMid:
+      sym = "tinylamb_group_agg_soa";
+      mode = CodegenBuilder::GroupAggMode::kSoaMid;
+      simd_w = group_agg_simd_w;
+      break;
+    case GroupAggVariant::kDenseSoaTiny:
+      sym = "tinylamb_group_agg_dense_soa_tiny";
+      mode = CodegenBuilder::GroupAggMode::kDenseSoaTiny;
+      simd_w = group_agg_simd_w;
+      break;
+    case GroupAggVariant::kDenseSoaMid:
+      sym = "tinylamb_group_agg_dense_soa";
+      mode = CodegenBuilder::GroupAggMode::kDenseSoaMid;
+      simd_w = group_agg_simd_w;
+      break;
   }
   void* fn = nullptr;
   size_t charged_bytes = 0;
@@ -22404,9 +24061,15 @@ void* JitInt64Kernels::Impl::EnsureGroupAggVariant(GroupAggVariant v) noexcept {
                                          std::memory_order_release);
       return nullptr;
     }
-    fn = v == GroupAggVariant::kDense
-             ? reinterpret_cast<void*>(handle->Lookup<GroupAggDenseFn>(sym))
-             : reinterpret_cast<void*>(handle->Lookup<GroupAggFn>(sym));
+    fn =
+        (v == GroupAggVariant::kDense)
+            ? reinterpret_cast<void*>(handle->Lookup<GroupAggDenseFn>(sym))
+            : ((v == GroupAggVariant::kSoaTiny ||
+                v == GroupAggVariant::kSoaMid ||
+                v == GroupAggVariant::kDenseSoaTiny ||
+                v == GroupAggVariant::kDenseSoaMid)
+                   ? reinterpret_cast<void*>(handle->Lookup<GroupAggSoaFn>(sym))
+                   : reinterpret_cast<void*>(handle->Lookup<GroupAggFn>(sym)));
     if (fn == nullptr) {
       group_agg_failed_epoch[vidx].store(UINT64_MAX, std::memory_order_release);
       return nullptr;
@@ -22484,8 +24147,7 @@ optional<JitInt64Kernels> JitInt64Kernels::CompileGroupedAggStage(
           return nullptr;
         }
         unsigned ga_simd_w = 0;
-        if (tier != jit_detail::JitCompileTier::kTierD && specs.size() == 1 &&
-            specs[0].kind == Agg::kSumDouble) {
+        if (tier != jit_detail::JitCompileTier::kTierD) {
           InitializeLlvm();
           if (const auto feats = jit_detail::TryGetHostTargetFeaturesLE())
             ga_simd_w = jit_detail::SimdLaneWidth64(*feats, prefer_w);
@@ -22507,6 +24169,208 @@ optional<JitInt64Kernels> JitInt64Kernels::CompileGroupedAggStage(
   return Impl::Wrap(std::move(impl), cache_hit);
 }
 #endif
+
+namespace {
+[[nodiscard]] uint64_t PickSoaW0(const int64_t* vals, const uint64_t* nulls,
+                                 size_t offset, size_t count) noexcept {
+  if (vals == nullptr || count == 0) return 31ULL;
+  const size_t lim = std::min<size_t>(count, 64U);
+  for (size_t i = 0; i < lim; ++i) {
+    const size_t row = offset + i;
+    if (nulls != nullptr && ((nulls[row >> 6] >> (row & 63U)) & 1ULL) != 0ULL) {
+      continue;
+    }
+    const auto bits = static_cast<uint64_t>(vals[row]);
+    const uint32_t exp = static_cast<uint32_t>((bits >> 52) & 0x7FFULL);
+    if (exp >= 1U && exp <= 2046U) {
+      return static_cast<uint64_t>(
+          ClampK5bW0(static_cast<int32_t>((exp - 1U) >> 5)));
+    }
+  }
+  return 31ULL;
+}
+
+// 2-phase row-atomic exact fallback for low/mid-NDV SoA tiles (inline-lazy
+// promotion prefix, dense miss tiles, K5b OOW / NaN / Int64-overflow tiles).
+// Returns processed row count in `[0, max_rows]`, or `SIZE_MAX` on OOM.
+[[nodiscard]] size_t RunGroupedAggExactRowFallback(
+    const AggStateLayout& layout, span<const JitGroupAggSpec> specs,
+    const JitInt64Kernels::GroupedAggStageArgs& args, size_t start_pos,
+    size_t max_rows, bool is_dense_key, uint64_t eff_span,
+    uint32_t eff_miss_cap) noexcept {
+  const size_t na = specs.size();
+  array<double, 32> cand_f{};
+  array<uint8_t, 32> row_valid{};
+  array<uint8_t, 32> row_is_exact{};
+  for (size_t k = 0; k < max_rows; ++k) {
+    const size_t idx = start_pos + k;
+    const size_t row = args.offset + idx;
+    uint32_t gid = 0;
+    if (is_dense_key) {
+      const bool key_null =
+          args.dense_key_nulls != nullptr &&
+          ((args.dense_key_nulls[row >> 6] >> (row & 63U)) & 1ULL) != 0ULL;
+      if (key_null) {
+        gid = args.dense_null_gid;
+      } else {
+        const uint64_t koff = static_cast<uint64_t>(args.dense_keys[row]) -
+                              static_cast<uint64_t>(args.dense_base);
+        gid = koff < eff_span ? args.dense_gids[koff] : UINT32_MAX;
+      }
+      if (gid == UINT32_MAX) {
+        if (idx <= UINT16_MAX && eff_miss_cap > 0 &&
+            *args.miss_count < eff_miss_cap) {
+          args.miss_rows[(*args.miss_count)++] = static_cast<uint16_t>(idx);
+          continue;
+        }
+        return k;
+      }
+    } else {
+      gid = args.gids[idx];
+    }
+    uint8_t* rec = args.state_buf + size_t{gid} * layout.record_bytes;
+    // Phase 1: validate all fallible transitions before mutating `rec`.
+    for (size_t a = 0; a < na; ++a) {
+      const auto& spec = specs[a];
+      const auto& f = layout.fields[a];
+      bool valid = true;
+      if (spec.nullable && spec.kind != Agg::kCountStar &&
+          args.col_nulls[a] != nullptr) {
+        valid = ((args.col_nulls[a][row >> 6] >> (row & 63U)) & 1ULL) == 0ULL;
+      }
+      row_valid[a] = valid ? 1U : 0U;
+      if (!valid) continue;
+      int64_t cnt = 0;
+      if (f.has_count) {
+        std::memcpy(&cnt, rec + f.count_offset, sizeof(cnt));
+        if (cnt == std::numeric_limits<int64_t>::max()) return k;
+      }
+      if (spec.kind == Agg::kMinDouble || spec.kind == Agg::kMaxDouble) {
+        const double x = std::bit_cast<double>(args.col_vals[a][row]);
+        const bool prior_nan =
+            f.has_nan_bit
+                ? AggStateLayout::TestBit(rec, layout.nan_offset, f.nan_bit)
+                : (f.has_tag ? ((rec[f.tag_offset] & 7U) == 4U) : false);
+        if (prior_nan || std::isnan(x)) return k;
+      } else if (spec.kind == Agg::kSumDouble) {
+        const bool is_exact =
+            !spec.lazy_exact_f64
+                ? true
+                : (f.has_tag ? ((rec[f.tag_offset] & 7U) == 5U)
+                             : AggStateLayout::TestBit(rec, layout.exact_offset,
+                                                       f.exact_bit));
+        row_is_exact[a] = is_exact ? 1U : 0U;
+        if (!is_exact) {
+          const bool is_empty =
+              f.has_tag
+                  ? ((rec[f.tag_offset] & 7U) == 0U)
+                  : (f.has_count
+                         ? (cnt == 0)
+                         : !AggStateLayout::TestBit(
+                               rec, layout.non_empty_offset, f.non_empty_bit));
+          const double x = std::bit_cast<double>(args.col_vals[a][row]);
+          double cur = 0.0;
+          std::memcpy(&cur, rec + f.value_offset, sizeof(cur));
+          const double sum = cur + x;
+          const double bb = sum - cur;
+          const double err = (cur - (sum - bb)) + (x - bb);
+          const double cand = is_empty ? x : sum;
+          if (!std::isfinite(cand) || (!is_empty && err != 0.0)) return k;
+          cand_f[a] = cand;
+        }
+      }
+    }
+    // Phase 2: commit all validated updates for row `idx`.
+    for (size_t a = 0; a < na; ++a) {
+      if (row_valid[a] == 0U) continue;
+      const auto& spec = specs[a];
+      const auto& f = layout.fields[a];
+      int64_t old_cnt = 0;
+      if (f.has_count) {
+        std::memcpy(&old_cnt, rec + f.count_offset, sizeof(old_cnt));
+        const int64_t next_cnt = old_cnt + 1;
+        std::memcpy(rec + f.count_offset, &next_cnt, sizeof(next_cnt));
+      }
+      if (spec.kind == Agg::kCountStar || spec.kind == Agg::kCountExpr) {
+        continue;
+      }
+      const bool first = f.has_tag
+                             ? ((rec[f.tag_offset] & 7U) == 0U)
+                             : (f.has_count ? (old_cnt == 0)
+                                            : !AggStateLayout::TestBit(
+                                                  rec, layout.non_empty_offset,
+                                                  f.non_empty_bit));
+      if (spec.kind == Agg::kSumInt64) {
+        uint64_t old_lo = 0, old_hi = 0;
+        std::memcpy(&old_lo, rec + f.value_offset, sizeof(old_lo));
+        std::memcpy(&old_hi, rec + f.high_offset, sizeof(old_hi));
+        const platform::Int128 prior =
+            first ? platform::Int128{0}
+                  : static_cast<platform::Int128>(
+                        (static_cast<platform::UInt128>(old_hi) << 64) |
+                        static_cast<platform::UInt128>(old_lo));
+        const platform::Int128 tot =
+            prior + static_cast<platform::Int128>(args.col_vals[a][row]);
+        const auto u128 = static_cast<platform::UInt128>(tot);
+        const uint64_t new_lo = static_cast<uint64_t>(u128);
+        const uint64_t new_hi = static_cast<uint64_t>(u128 >> 64);
+        std::memcpy(rec + f.value_offset, &new_lo, sizeof(new_lo));
+        std::memcpy(rec + f.high_offset, &new_hi, sizeof(new_hi));
+      } else if (spec.kind == Agg::kMinInt64 || spec.kind == Agg::kMaxInt64) {
+        int64_t old_v = 0;
+        std::memcpy(&old_v, rec + f.value_offset, sizeof(old_v));
+        const int64_t raw = args.col_vals[a][row];
+        const bool better =
+            spec.kind == Agg::kMinInt64 ? (raw < old_v) : (raw > old_v);
+        if (first || better) {
+          std::memcpy(rec + f.value_offset, &raw, sizeof(raw));
+        }
+      } else if (spec.kind == Agg::kMinDouble || spec.kind == Agg::kMaxDouble) {
+        int64_t old_bits = 0;
+        std::memcpy(&old_bits, rec + f.value_offset, sizeof(old_bits));
+        const int64_t raw = args.col_vals[a][row];
+        const double xf = std::bit_cast<double>(raw);
+        const double pf = std::bit_cast<double>(old_bits);
+        const bool better =
+            spec.kind == Agg::kMinDouble ? (xf < pf) : (xf > pf);
+        if (first || better) {
+          std::memcpy(rec + f.value_offset, &raw, sizeof(raw));
+        }
+      } else if (spec.kind == Agg::kSumDouble) {
+        if (row_is_exact[a] != 0U) {
+          ExactF64Sum* dst = nullptr;
+          std::memcpy(&dst, rec + f.value_offset, sizeof(dst));
+          if (dst == nullptr ||
+              ExactF64Sum::TryAddBits(
+                  dst, static_cast<uint64_t>(args.col_vals[a][row]), 1) == 0) {
+            return SIZE_MAX;
+          }
+          if (f.needs_non_empty_bit) {
+            AggStateLayout::SetBit(rec, layout.non_empty_offset,
+                                   f.non_empty_bit);
+          }
+        } else {
+          const int64_t cbits = std::bit_cast<int64_t>(cand_f[a]);
+          std::memcpy(rec + f.value_offset, &cbits, sizeof(cbits));
+          if (f.has_tag) {
+            rec[f.tag_offset] = 3U;
+          } else if (f.needs_non_empty_bit) {
+            AggStateLayout::SetBit(rec, layout.non_empty_offset,
+                                   f.non_empty_bit);
+          }
+        }
+        continue;
+      }
+      if (f.has_tag && spec.meta_kind_byte != 0 && first) {
+        rec[f.tag_offset] = spec.meta_kind_byte;
+      } else if (f.needs_non_empty_bit) {
+        AggStateLayout::SetBit(rec, layout.non_empty_offset, f.non_empty_bit);
+      }
+    }
+  }
+  return max_rows;
+}
+}  // namespace
 
 size_t JitInt64Kernels::RunGroupedAggStage(
     const GroupedAggStageArgs& args) const noexcept {
@@ -22555,6 +24419,164 @@ size_t JitInt64Kernels::RunGroupedAggStage(
     (void)rows;
 #endif
   };
+  // D5 + F1: Low/Mid-NDV SoA Vectorized GroupAgg (`1 <= G <= 256`, Tiny-NDV
+  // `G <= W` SSA vector-register promotion, Mid-NDV L1 SoA arrays, and inline
+  // SIMD `DenseKey` `HT.upsert_hit`).
+  const AggStateLayout& layout = impl_->group_agg_layout;
+  const bool is_dense_req = args.dense_keys != nullptr;
+  const bool valid_dense_req =
+      is_dense_req && args.gids == nullptr && args.multiplicities == nullptr &&
+      args.dense_gids != nullptr && args.dense_span > 0;
+  const bool valid_gid_req =
+      !is_dense_req && args.gids != nullptr && args.multiplicities == nullptr;
+  if (impl_->tier != jit_detail::JitCompileTier::kTierD &&
+      impl_->group_agg_simd_w >= 2U && args.mapping == nullptr &&
+      (valid_dense_req || valid_gid_req) &&
+      args.state_bytes >= layout.record_bytes &&
+      (args.state_bytes % layout.record_bytes) == 0) {
+    const size_t num_groups = args.state_bytes / layout.record_bytes;
+    if (num_groups >= 1U && num_groups <= Impl::kSoaMaxGroups) {
+      const uint64_t max_nonwrap =
+          (args.dense_base == std::numeric_limits<int64_t>::min())
+              ? UINT64_MAX
+              : (static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) -
+                 static_cast<uint64_t>(args.dense_base)) +
+                    1ULL;
+      const uint64_t eff_span =
+          is_dense_req ? std::min<uint64_t>(args.dense_span, max_nonwrap)
+                       : 0ULL;
+      const uint32_t eff_miss_cap =
+          (is_dense_req && args.miss_rows != nullptr &&
+           args.miss_count != nullptr)
+              ? args.miss_cap
+              : 0U;
+      const bool is_tiny = num_groups <= impl_->group_agg_simd_w;
+      bool can_soa = true;
+      bool any_mixed_lazy = false;
+      bool any_mid_inline_lazy = false;
+      alignas(64) array<uint8_t, 32> agg_mode{};
+      alignas(64) array<uint64_t, 32> w0_arr{};
+      for (size_t a = 0; a < specs.size() && can_soa; ++a) {
+        const auto& spec = specs[a];
+        const auto& f = layout.fields[a];
+        bool seen_exact = false;
+        bool seen_inline = false;
+        for (size_t g = 0; g < num_groups; ++g) {
+          const uint8_t* rec = args.state_buf + g * layout.record_bytes;
+          if (f.has_count) {
+            int64_t cnt = 0;
+            std::memcpy(&cnt, rec + f.count_offset, sizeof(cnt));
+            if (cnt < 0 ||
+                args.count > static_cast<size_t>(
+                                 std::numeric_limits<int64_t>::max() - cnt)) {
+              can_soa = false;
+              break;
+            }
+          }
+          if (spec.kind == Agg::kMinDouble || spec.kind == Agg::kMaxDouble) {
+            const bool prior_nan =
+                f.has_nan_bit
+                    ? AggStateLayout::TestBit(rec, layout.nan_offset, f.nan_bit)
+                    : (f.has_tag ? ((rec[f.tag_offset] & 7U) == 4U) : false);
+            if (prior_nan) {
+              can_soa = false;
+              break;
+            }
+          } else if (spec.kind == Agg::kSumDouble) {
+            const bool is_exact =
+                !spec.lazy_exact_f64
+                    ? true
+                    : (f.has_tag ? ((rec[f.tag_offset] & 7U) == 5U)
+                                 : AggStateLayout::TestBit(
+                                       rec, layout.exact_offset, f.exact_bit));
+            seen_exact |= is_exact;
+            seen_inline |= !is_exact;
+          }
+        }
+        if (spec.kind == Agg::kSumDouble) {
+          if (seen_exact && seen_inline) {
+            agg_mode[a] = 2U;
+            any_mixed_lazy = true;
+          } else if (seen_exact) {
+            agg_mode[a] = 1U;
+            w0_arr[a] = PickSoaW0(args.col_vals[a],
+                                  spec.nullable ? args.col_nulls[a] : nullptr,
+                                  args.offset, args.count);
+          } else {
+            agg_mode[a] = 0U;
+            if (!is_tiny) any_mid_inline_lazy = true;
+          }
+        }
+      }
+      if (can_soa && any_mixed_lazy) {
+        // Transiently mixed inline/exact groups (e.g. first ~6 rows while
+        // promoting to ExactF64Sum*): handle one bounded slice via exact row
+        // fallback without compiling `kExec` / `kDense`.
+        reset_miss();
+        return RunGroupedAggExactRowFallback(
+            layout, specs, args, 0,
+            std::min<size_t>(args.count, Impl::kSoaTileRows), is_dense_req,
+            eff_span, eff_miss_cap);
+      }
+      if (can_soa && !any_mid_inline_lazy) {
+        const Impl::GroupAggVariant soa_var =
+            is_dense_req ? (is_tiny ? Impl::GroupAggVariant::kDenseSoaTiny
+                                    : Impl::GroupAggVariant::kDenseSoaMid)
+                         : (is_tiny ? Impl::GroupAggVariant::kSoaTiny
+                                    : Impl::GroupAggVariant::kSoaMid);
+        auto soa_fn =
+            reinterpret_cast<Impl::GroupAggSoaFn>(resolve_fn(soa_var));
+        if (soa_fn != nullptr) {
+          reset_miss();
+          alignas(64) array<int64_t, Impl::kSoaScratchWords> soa_buf{};
+          alignas(64) array<int64_t, 4 * 8> lane_buf{};
+          alignas(64) array<uint32_t, Impl::kSoaTileRows> tile_gids{};
+          size_t pos = 0;
+          while (pos < args.count) {
+            const size_t chunk =
+                std::min<size_t>(args.count - pos, Impl::kSoaTileRows);
+            const Impl::GroupAggSoaDesc desc{
+                .values = args.col_vals,
+                .nulls = args.col_nulls,
+                .offset = U64(args.offset + pos),
+                .num_groups = U64(num_groups),
+                .soa_buf = soa_buf.data(),
+                .lane_buf = lane_buf.data(),
+                .w0_per_agg = w0_arr.data(),
+                .agg_mode = agg_mode.data(),
+                .tile_gids = is_dense_req ? tile_gids.data() : nullptr,
+                .dense_keys = args.dense_keys,
+                .dense_key_nulls = args.dense_key_nulls,
+                .dense_base = args.dense_base,
+                .dense_span = eff_span,
+                .dense_null_gid = uint64_t{args.dense_null_gid},
+            };
+            record_exec(soa_var, chunk);
+            const uint32_t* arg0 =
+                is_dense_req ? args.dense_gids : (args.gids + pos);
+            const uint64_t done =
+                CallJit(soa_fn, arg0, U64(chunk), &desc, args.state_buf);
+            if (done == UINT64_MAX) return SIZE_MAX;
+            if (done == chunk) {
+              pos += chunk;
+              continue;
+            }
+            pos += static_cast<size_t>(done);
+            // Exact replay of the failing tile (dense miss, K5b OOW,
+            // TwoSum promotion, NaN, or i64 overflow).
+            const size_t fb_len = chunk - static_cast<size_t>(done);
+            const size_t fb = RunGroupedAggExactRowFallback(
+                layout, specs, args, pos, fb_len, is_dense_req, eff_span,
+                eff_miss_cap);
+            if (fb == SIZE_MAX) return SIZE_MAX;
+            pos += fb;
+            if (fb < fb_len) return pos;
+          }
+          return pos;
+        }
+      }
+    }
+  }
   if (args.dense_keys != nullptr) {
     if (args.gids != nullptr || args.multiplicities != nullptr ||
         (args.dense_span > 0 && args.dense_gids == nullptr)) {

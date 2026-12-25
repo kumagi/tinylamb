@@ -21799,4 +21799,215 @@ TEST(JitTest, StageRegionsCut3CallEscapeCut6VerticalSliceAndCut2Selectivity) {
   }
 }
 
+TEST(JitTest, GroupedAggSoaTinyMidNdvAndDenseKeyUpsertParity) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using Kind = JitStageAggKind;
+
+  auto run_grouped_case = [](size_t num_groups, bool use_dense_key,
+                             bool inject_oow, bool inject_miss) {
+    const std::array<JitGroupAggSpec, 6> specs{{
+        {.kind = Kind::kCountStar, .nullable = false, .needs_count = true},
+        {.kind = Kind::kSumInt64,
+         .meta_kind_byte = 1,
+         .nullable = true,
+         .needs_count = true},
+        {.kind = Kind::kMinInt64,
+         .meta_kind_byte = 1,
+         .nullable = true,
+         .needs_count = false},
+        {.kind = Kind::kMaxDouble,
+         .meta_kind_byte = 3,
+         .nullable = true,
+         .needs_count = false},
+        {.kind = Kind::kSumDouble,
+         .meta_kind_byte = 5,
+         .nullable = true,
+         .lazy_exact_f64 = false,
+         .needs_count = true},
+        {.kind = Kind::kSumDouble,
+         .meta_kind_byte = 3,
+         .nullable = true,
+         .lazy_exact_f64 = true,
+         .needs_count = false},
+    }};
+    auto kernel = JitInt64Kernels::CompileGroupedAggStage(specs);
+    ASSERT_TRUE(kernel.has_value());
+    const AggStateLayout& layout = kernel->AggLayout();
+    ASSERT_GT(layout.record_bytes, 0U);
+
+    constexpr size_t kN = 2107;  // > 2 tiles of 1024 + non-multiple-of-8 tail
+    constexpr size_t kNW = (kN + 63U) / 64U;
+    std::vector<uint32_t> gids(kN);
+    std::vector<int64_t> dkeys(kN);
+    std::vector<int64_t> c_i64(kN), c_min(kN), c_maxd(kN), c_sumd(kN),
+        c_lazy(kN);
+    std::vector<uint64_t> nb_i64(kNW, 0), nb_d(kNW, 0), nb_k(kNW, 0);
+    for (size_t i = 0; i < kN; ++i) {
+      const uint32_t g = static_cast<uint32_t>((i * 7U + 3U) % num_groups);
+      gids[i] = g;
+      dkeys[i] = 100 + static_cast<int64_t>(g);
+      if (use_dense_key && inject_miss && (i == 17U || i == 1100U)) {
+        dkeys[i] = 9999;  // out-of-range miss
+      }
+      // Large INT64 values on Mid-NDV test Int128 accumulation; moderate on
+      // Tiny
+      c_i64[i] = (num_groups > 8U) ? ((i % 2U == 0U) ? (int64_t{1} << 58)
+                                                     : -(int64_t{1} << 57))
+                                   : static_cast<int64_t>(i % 101U) - 50;
+      c_min[i] = static_cast<int64_t>((i * 31U) % 500U) - 250;
+      const double md =
+          (i % 11U == 0U)
+              ? -0.0
+              : ((i % 11U == 1U) ? 0.0 : (static_cast<double>(i % 19U) - 9.5));
+      c_maxd[i] = std::bit_cast<int64_t>(md);
+      double sd = (static_cast<double>(i % 97U) + 0.125) * 0.03;
+      if (inject_oow && i == 1050U) sd = 1e200;
+      if (i % 37U == 0U) sd = -0.0;
+      c_sumd[i] = std::bit_cast<int64_t>(sd);
+      c_lazy[i] = std::bit_cast<int64_t>(static_cast<double>((i % 17U) + 1U));
+      if (i % 13U == 0U) nb_i64[i >> 6] |= (uint64_t{1} << (i & 63U));
+      if (i % 17U == 0U) nb_d[i >> 6] |= (uint64_t{1} << (i & 63U));
+    }
+
+    std::vector<uint8_t> state(num_groups * layout.record_bytes, 0);
+    std::vector<ExactF64Sum> sums(num_groups), ref_sums(num_groups);
+    for (size_t g = 0; g < num_groups; ++g) {
+      ExactF64Sum* p = &sums[g];
+      std::memcpy(state.data() + g * layout.record_bytes +
+                      layout.fields[4].value_offset,
+                  &p, sizeof(p));
+    }
+    std::vector<uint32_t> dense_gids(num_groups);
+    for (size_t g = 0; g < num_groups; ++g) {
+      dense_gids[g] = static_cast<uint32_t>(g);
+    }
+    const std::array<const int64_t*, 6> col_vals{nullptr,       c_i64.data(),
+                                                 c_min.data(),  c_maxd.data(),
+                                                 c_sumd.data(), c_lazy.data()};
+    const std::array<const uint64_t*, 6> col_nulls{nullptr,       nb_i64.data(),
+                                                   nb_i64.data(), nb_d.data(),
+                                                   nb_d.data(),   nb_d.data()};
+
+    std::vector<uint16_t> miss_rows(64, 0);
+    uint32_t miss_count = 0;
+    JitInt64Kernels::GroupedAggStageArgs args{};
+    if (use_dense_key) {
+      args.dense_keys = dkeys.data();
+      args.dense_key_nulls = nb_k.data();
+      args.dense_gids = dense_gids.data();
+      args.dense_base = 100;
+      args.dense_span = num_groups;
+      args.dense_null_gid = UINT32_MAX;
+      args.miss_rows = miss_rows.data();
+      args.miss_cap = static_cast<uint32_t>(miss_rows.size());
+      args.miss_count = &miss_count;
+    } else {
+      args.gids = gids.data();
+    }
+    args.col_vals = col_vals.data();
+    args.col_nulls = col_nulls.data();
+    args.state_buf = state.data();
+    args.state_bytes = state.size();
+    args.count = kN;
+
+    const size_t done = kernel->RunGroupedAggStage(args);
+    ASSERT_EQ(done, kN);
+    if (use_dense_key && inject_miss) {
+      ASSERT_EQ(miss_count, 2U);
+      EXPECT_EQ(miss_rows[0], 17U);
+      EXPECT_EQ(miss_rows[1], 1100U);
+    } else if (use_dense_key) {
+      EXPECT_EQ(miss_count, 0U);
+    }
+
+    // Scalar reference verification across all groups and all 6 aggregates.
+    std::vector<int64_t> ref_cs(num_groups, 0), ref_si_cnt(num_groups, 0),
+        ref_min(num_groups, 0), ref_sd_cnt(num_groups, 0);
+    std::vector<platform::Int128> ref_si(num_groups, 0);
+    std::vector<double> ref_maxd(num_groups, 0.0), ref_lazy(num_groups, 0.0);
+    std::vector<bool> has_min(num_groups, false), has_maxd(num_groups, false),
+        has_lazy(num_groups, false);
+    for (size_t i = 0; i < kN; ++i) {
+      if (use_dense_key && inject_miss && (i == 17U || i == 1100U)) continue;
+      const uint32_t g = gids[i];
+      ++ref_cs[g];
+      const bool n_i = ((nb_i64[i >> 6] >> (i & 63U)) & 1ULL) != 0ULL;
+      const bool n_d = ((nb_d[i >> 6] >> (i & 63U)) & 1ULL) != 0ULL;
+      if (!n_i) {
+        ++ref_si_cnt[g];
+        ref_si[g] += static_cast<platform::Int128>(c_i64[i]);
+        if (!has_min[g] || c_min[i] < ref_min[g]) {
+          ref_min[g] = c_min[i];
+          has_min[g] = true;
+        }
+      }
+      if (!n_d) {
+        const double md = std::bit_cast<double>(c_maxd[i]);
+        if (!has_maxd[g] || md > ref_maxd[g]) {
+          ref_maxd[g] = md;
+          has_maxd[g] = true;
+        }
+        ++ref_sd_cnt[g];
+        ASSERT_NE(ExactF64Sum::TryAddBits(&ref_sums[g],
+                                          static_cast<uint64_t>(c_sumd[i]), 1),
+                  0);
+        const double lv = std::bit_cast<double>(c_lazy[i]);
+        ref_lazy[g] = has_lazy[g] ? (ref_lazy[g] + lv) : lv;
+        has_lazy[g] = true;
+      }
+    }
+    for (size_t g = 0; g < num_groups; ++g) {
+      const uint8_t* rec = state.data() + g * layout.record_bytes;
+      int64_t got_cs = 0, got_si_cnt = 0, got_min = 0, got_sd_cnt = 0;
+      uint64_t got_lo = 0, got_hi = 0;
+      double got_maxd = 0.0, got_lazy = 0.0;
+      std::memcpy(&got_cs, rec + layout.fields[0].count_offset, sizeof(got_cs));
+      std::memcpy(&got_si_cnt, rec + layout.fields[1].count_offset,
+                  sizeof(got_si_cnt));
+      std::memcpy(&got_lo, rec + layout.fields[1].value_offset, sizeof(got_lo));
+      std::memcpy(&got_hi, rec + layout.fields[1].high_offset, sizeof(got_hi));
+      std::memcpy(&got_min, rec + layout.fields[2].value_offset,
+                  sizeof(got_min));
+      std::memcpy(&got_maxd, rec + layout.fields[3].value_offset,
+                  sizeof(got_maxd));
+      std::memcpy(&got_sd_cnt, rec + layout.fields[4].count_offset,
+                  sizeof(got_sd_cnt));
+      std::memcpy(&got_lazy, rec + layout.fields[5].value_offset,
+                  sizeof(got_lazy));
+      const platform::Int128 got_si = static_cast<platform::Int128>(
+          (static_cast<platform::UInt128>(got_hi) << 64) |
+          static_cast<platform::UInt128>(got_lo));
+      EXPECT_EQ(got_cs, ref_cs[g]) << "g=" << g;
+      EXPECT_EQ(got_si_cnt, ref_si_cnt[g]) << "g=" << g;
+      EXPECT_EQ(got_si, ref_si[g]) << "g=" << g;
+      EXPECT_EQ(got_min, ref_min[g]) << "g=" << g;
+      EXPECT_EQ(std::bit_cast<uint64_t>(got_maxd),
+                std::bit_cast<uint64_t>(ref_maxd[g]))
+          << "g=" << g;
+      EXPECT_EQ(got_sd_cnt, ref_sd_cnt[g]) << "g=" << g;
+      EXPECT_EQ(std::bit_cast<uint64_t>(sums[g].Round()),
+                std::bit_cast<uint64_t>(ref_sums[g].Round()))
+          << "g=" << g;
+      EXPECT_EQ(std::bit_cast<uint64_t>(got_lazy),
+                std::bit_cast<uint64_t>(ref_lazy[g]))
+          << "g=" << g;
+    }
+  };
+
+  run_grouped_case(/*num_groups=*/6, /*use_dense_key=*/false,
+                   /*inject_oow=*/false, /*inject_miss=*/false);
+  run_grouped_case(/*num_groups=*/6, /*use_dense_key=*/false,
+                   /*inject_oow=*/true, /*inject_miss=*/false);
+  run_grouped_case(/*num_groups=*/64, /*use_dense_key=*/false,
+                   /*inject_oow=*/false, /*inject_miss=*/false);
+  run_grouped_case(/*num_groups=*/64, /*use_dense_key=*/false,
+                   /*inject_oow=*/true, /*inject_miss=*/false);
+  run_grouped_case(/*num_groups=*/3, /*use_dense_key=*/true,
+                   /*inject_oow=*/false, /*inject_miss=*/false);
+  run_grouped_case(/*num_groups=*/3, /*use_dense_key=*/true,
+                   /*inject_oow=*/false, /*inject_miss=*/true);
+  run_grouped_case(/*num_groups=*/32, /*use_dense_key=*/true,
+                   /*inject_oow=*/false, /*inject_miss=*/true);
+}
+
 }  // namespace tinylamb
