@@ -8303,5 +8303,155 @@ TEST(PipelineP3aTest, TlcsScanEmitsZeroCopyForBpTilesAndPreservesMvccParity) {
   }
 }
 
+TEST(PipelineP3aTest, WorkerFilterEncodedDomainDictForBpAndRleJitAndParity) {
+  const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
+  const ScopedEnvVar thresh("TINYLAMB_JIT_THRESHOLD_ROWS", "64");
+  const ScopedEnvVar mapping("TINYLAMB_TLCS_MMAP_LIMIT_BYTES", "16777216");
+  const std::string db_name = "wf_enc_dom_" + RandomString();
+  const Schema schema("t", {Column("k_for", ValueType::kInt64),
+                            Column("k_rle", ValueType::kInt64),
+                            Column("tag", ValueType::kVarChar)});
+  constexpr int64_t kRows = 2500;
+  std::vector<Row> all_rows;
+  all_rows.reserve(static_cast<size_t>(kRows));
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(db_name));
+    TransactionContext tx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(tx, schema));
+    for (int64_t i = 0; i < kRows; ++i) {
+      const Value kf = (i % 79 == 0) ? Value() : Value(1000 + ((i * 37) % 600));
+      const Value kr = (i % 101 == 0) ? Value() : Value((i / 64) % 5);
+      const Value tg =
+          (i % 53 == 0) ? Value() : Value("tag_" + std::to_string(i % 12));
+      Row r({kf, kr, tg});
+      ASSERT_SUCCESS(tbl.Insert(tx.txn_, r).GetStatus());
+      all_rows.push_back(std::move(r));
+    }
+    ASSERT_SUCCESS(tx.PreCommit());
+    TransactionContext comp = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(comp, "t"));
+    ASSERT_SUCCESS(comp.PreCommit());
+    ASSERT_SUCCESS(
+        db->WriteCheckpoint(/*allow_auto_compaction=*/false).GetStatus());
+  }
+
+  for (const bool disable_stage : {false, true}) {
+    SCOPED_TRACE(disable_stage);
+    const ScopedEnvVar no_jit("TINYLAMB_DISABLE_STAGE_JIT",
+                              disable_stage ? "1" : nullptr);
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(db_name));
+    TransactionContext ro = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "t"));
+    const bool expect_jit =
+        !disable_stage && StageEvalEnabled() && JitInt64Kernels::Available();
+
+    // 1. kDict VARCHAR LIKE + IN via EvalLSTableBlockFilter ->
+    // JitEncodedCodecStage.
+    {
+      const Expression pred =
+          BinaryExpressionExp(ColumnValueExp("tag"), BinaryOperation::kLike,
+                              ConstantValueExp(Value("tag_1%")));
+      auto compiled = relational_detail::CompileScanFilter(
+          {pred}, schema, nullptr, /*compile_residual=*/false);
+      ParallelTableScanSource scan(&tbl, schema);
+      scan.SetRowFilter({pred}, std::move(compiled), {});
+      PipelineContext ctx(&ro, QueryMemoryGrant{});
+      ASSERT_SUCCESS(scan.Open(&ctx));
+      std::vector<Row> got;
+      DataChunk chunk;
+      while (true) {
+        ASSIGN_OR_ASSERT_FAIL(bool, more,
+                              TestNextChunk(scan, &ctx, &chunk, 1024));
+        if (!more) break;
+        for (size_t i = 0; i < chunk.Size(); ++i) got.push_back(chunk.RowAt(i));
+      }
+      size_t expected_n = 0;
+      for (const Row& r : all_rows) {
+        if (!r[2].IsNull() && r[2].AsStringView().starts_with("tag_1")) {
+          ++expected_n;
+        }
+      }
+      EXPECT_EQ(got.size(), expected_n);
+      if (expect_jit) {
+        EXPECT_GT(ctx.lamb_dict_jit_batches.load(), 0U);
+        EXPECT_GT(ctx.lamb_encoded_jit_batches.load(), 0U);
+      } else {
+        EXPECT_EQ(ctx.lamb_encoded_jit_batches.load(), 0U);
+      }
+    }
+
+    // 2. kForBp range predicate via TryFilterPackedColumns -> JitEncodedStage.
+    {
+      const Expression pred = BinaryExpressionExp(
+          ColumnValueExp("k_for"), BinaryOperation::kGreaterThan,
+          ConstantValueExp(Value(int64_t{1300})));
+      auto compiled = relational_detail::CompileScanFilter(
+          {pred}, schema, nullptr, /*compile_residual=*/false);
+      ParallelTableScanSource scan(&tbl, schema);
+      scan.SetRowFilter({pred}, std::move(compiled), {});
+      PipelineContext ctx(&ro, QueryMemoryGrant{});
+      ASSERT_SUCCESS(scan.Open(&ctx));
+      std::vector<Row> got;
+      DataChunk chunk;
+      while (true) {
+        ASSIGN_OR_ASSERT_FAIL(bool, more,
+                              TestNextChunk(scan, &ctx, &chunk, 1024));
+        if (!more) break;
+        for (size_t i = 0; i < chunk.Size(); ++i) got.push_back(chunk.RowAt(i));
+      }
+      size_t expected_n = 0;
+      for (const Row& r : all_rows) {
+        if (!r[0].IsNull() && r[0].AsInt64() > 1300) ++expected_n;
+      }
+      EXPECT_EQ(got.size(), expected_n);
+      if (expect_jit) {
+        EXPECT_GT(ctx.lamb_for_jit_batches.load(), 0U);
+        EXPECT_GT(ctx.lamb_encoded_jit_batches.load(), 0U);
+      } else {
+        EXPECT_EQ(ctx.lamb_encoded_jit_batches.load(), 0U);
+      }
+    }
+
+    // 3. kRle equality/range predicate with NULLs (run-level) via
+    // JitEncodedStage.
+    {
+      const Expression pred = BinaryExpressionExp(
+          ColumnValueExp("k_rle"), BinaryOperation::kGreaterThanEquals,
+          ConstantValueExp(Value(int64_t{3})));
+      auto compiled = relational_detail::CompileScanFilter(
+          {pred}, schema, nullptr, /*compile_residual=*/false);
+      ParallelTableScanSource scan(&tbl, schema);
+      scan.SetRowFilter({pred}, std::move(compiled), {});
+      PipelineContext ctx(&ro, QueryMemoryGrant{});
+      ASSERT_SUCCESS(scan.Open(&ctx));
+      std::vector<Row> got;
+      DataChunk chunk;
+      while (true) {
+        ASSIGN_OR_ASSERT_FAIL(bool, more,
+                              TestNextChunk(scan, &ctx, &chunk, 1024));
+        if (!more) break;
+        for (size_t i = 0; i < chunk.Size(); ++i) got.push_back(chunk.RowAt(i));
+      }
+      size_t expected_n = 0;
+      for (const Row& r : all_rows) {
+        if (!r[1].IsNull() && r[1].AsInt64() >= 3) ++expected_n;
+      }
+      EXPECT_EQ(got.size(), expected_n);
+      if (expect_jit) {
+        EXPECT_GT(ctx.lamb_encoded_jit_batches.load(), 0U);
+      } else {
+        EXPECT_EQ(ctx.lamb_encoded_jit_batches.load(), 0U);
+      }
+    }
+
+    ASSERT_SUCCESS(ro.Abort());
+    if (disable_stage) {
+      db->DeleteAll();
+    }
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

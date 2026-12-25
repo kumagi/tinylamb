@@ -652,7 +652,7 @@ class ParallelTableScanSource final : public PipelineSource {
       uint32_t r0, size_t& take, std::vector<uint32_t>* out_sel) const;
   [[nodiscard]] bool TryFilterLSTableBlockSimple(
       const LSTablePageBlock& block, uint32_t r0, size_t take,
-      std::vector<uint32_t>* out_sel) const;
+      std::vector<uint32_t>* out_sel, PipelineContext* ctx = nullptr) const;
   [[nodiscard]] std::optional<size_t> NextLSTableBlockForWorker(
       WorkerState* w, size_t total_blocks) const noexcept;
   enum class BlockState { kReady, kEnd, kUnsafe };
@@ -726,6 +726,7 @@ class ParallelTableScanSource final : public PipelineSource {
     StageProgram stage_program{};
     size_t threshold{JitDefaultThresholdRows()};
     mutable LambSelectionKernel flat;
+    mutable std::atomic<size_t> encoded_rows{0};
     // Input ordinals are independent of projected and physical column slots.
     std::array<slot_t, kMaxJitCols> slots{};
     size_t slot_count{};

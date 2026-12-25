@@ -1162,40 +1162,126 @@ const std::array<uint8_t, 256>& GetOrBuildDictCodeOk(
   return *local_buf;
 }
 
+// Centralized wrapper for `JitEncodedCodecStage::Acquire()` providing
+// `ScopedThreadJitCompileSink` accounting and single-point rebase onto
+// per-kernel lazy `Acquire(JitEncodedCodecStage::Kernel)` (P1-1).
+[[nodiscard]] std::optional<JitEncodedCodecStage> AcquireEncodedDictFilterCodec(
+    uint8_t code_bytes, PipelineContext* ctx) noexcept {
+  (void)code_bytes;
+  if (!StageEvalEnabled() || !JitInt64Kernels::Available() ||
+      platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT")) {
+    return std::nullopt;
+  }
+  std::optional<jit_detail::ScopedThreadJitCompileSink> compile_scope;
+  if (ctx != nullptr &&
+      !jit_detail::ScopedThreadJitCompileSink::HasActiveSink()) {
+    compile_scope.emplace(&ctx->jit_compile_ns, &ctx->jit_compiles);
+  }
+  return JitEncodedCodecStage::Acquire();
+}
+
+void ApplyDictCodeOkFilterU8(const uint8_t* codes, const uint64_t* null_bm,
+                             const uint8_t* null_bytes, uint32_t dict_size,
+                             const std::array<uint8_t, 256>& code_ok, size_t n,
+                             bool has_nulls, bool cur_first,
+                             std::vector<uint32_t>* cur_sel,
+                             PipelineContext* ctx) {
+  const size_t active_n = cur_first ? n : cur_sel->size();
+  if (active_n >= 64U && n <= kDefaultVectorSize && codes != nullptr &&
+      dict_size > 0U && dict_size <= 256U &&
+      JitDefaultThresholdRows() != SIZE_MAX) {
+    if (const auto codec = AcquireEncodedDictFilterCodec(1U, ctx)) {
+      std::array<uint64_t, (kDefaultVectorSize + 63U) / 64U> stack_bm{};
+      const uint64_t* bm = null_bm;
+      if (has_nulls && bm == nullptr && null_bytes != nullptr) {
+        uint64_t any_null = 0ULL;
+        const size_t words = (n + 63U) / 64U;
+        for (size_t w = 0; w < words; ++w) {
+          const size_t base = w * 64U;
+          const size_t len = std::min<size_t>(64U, n - base);
+          uint64_t word = 0ULL;
+          for (size_t b = 0; b < len; ++b) {
+            word |= static_cast<uint64_t>(null_bytes[base + b] != 0U) << b;
+          }
+          stack_bm[w] = word;
+          any_null |= word;
+        }
+        if (any_null != 0ULL) {
+          bm = stack_bm.data();
+        }
+      }
+      // 32-byte (256-bit) table required for u8 narrow-lane SIMD LUT loads.
+      std::array<uint8_t, 32> bs32{};
+      for (uint32_t c = 0; c < dict_size; ++c) {
+        if (code_ok[c] != 0U) {
+          bs32[c >> 3U] |= static_cast<uint8_t>(1U << (c & 7U));
+        }
+      }
+      try {
+        if (cur_first) {
+          cur_sel->resize(n);
+          const size_t out_n =
+              codec->FilterDictCodes(1U, codes, bm, nullptr, bs32.data(),
+                                     dict_size, n, cur_sel->data());
+          if (out_n <= n) {
+            cur_sel->resize(out_n);
+            if (ctx != nullptr) {
+              ctx->lamb_dict_jit_batches.fetch_add(1,
+                                                   std::memory_order_relaxed);
+              ctx->lamb_encoded_jit_batches.fetch_add(
+                  1, std::memory_order_relaxed);
+            }
+            return;
+          }
+          cur_sel->clear();
+        } else if (active_n <= kDefaultVectorSize) {
+          std::array<uint32_t, kDefaultVectorSize> tmp_idx{};
+          const size_t out_n = codec->FilterDictCodes(
+              1U, codes, bm, cur_sel->data(), bs32.data(), dict_size, active_n,
+              tmp_idx.data());
+          if (out_n <= active_n) {
+            for (size_t k = 0; k < out_n; ++k) {
+              (*cur_sel)[k] = (*cur_sel)[tmp_idx[k]];
+            }
+            cur_sel->resize(out_n);
+            if (ctx != nullptr) {
+              ctx->lamb_dict_jit_batches.fetch_add(1,
+                                                   std::memory_order_relaxed);
+              ctx->lamb_encoded_jit_batches.fetch_add(
+                  1, std::memory_order_relaxed);
+            }
+            return;
+          }
+        }
+      } catch (const std::bad_alloc&) {
+        if (cur_first) {
+          cur_sel->clear();
+        }
+      }
+    }
+  }
+  FilterIndices(n, cur_first, cur_sel, [&](size_t r) noexcept {
+    if (has_nulls) {
+      if (null_bm != nullptr) {
+        if (((null_bm[r >> 6U] >> (r & 63U)) & 1ULL) != 0ULL) {
+          return false;
+        }
+      } else if (null_bytes != nullptr && null_bytes[r] != 0U) {
+        return false;
+      }
+    }
+    return code_ok[codes[r]] != 0U;
+  });
+}
+
 void ApplyDictCodeOkFilter(const TileColumnView& col,
                            const std::array<uint8_t, 256>& code_ok, size_t n,
                            bool lnulls, bool cur_first,
                            std::vector<uint32_t>* cur_sel,
                            PipelineContext* ctx = nullptr) {
-  const auto* codes = col.As<uint8_t>();
-  if (cur_first && n >= 256U) {
-    std::array<uint8_t, 32> bs32{};
-    for (uint32_t c = 0; c < 256U; ++c) {
-      if (code_ok[c] != 0U) {
-        bs32[c >> 3U] |= static_cast<uint8_t>(1U << (c & 7U));
-      }
-    }
-    try {
-      cur_sel->resize(n);
-      if (const std::optional<uint64_t> kept =
-              JitInt64Kernels::FilterDictCodesU8(
-                  codes, col.null_bm, bs32.data(), n, cur_sel->data());
-          kept.has_value()) {
-        cur_sel->resize(static_cast<size_t>(*kept));
-        if (ctx != nullptr) {
-          ctx->lamb_dict_jit_batches.fetch_add(1, std::memory_order_relaxed);
-        }
-        return;
-      }
-      cur_sel->clear();
-    } catch (const std::bad_alloc&) {
-      cur_sel->clear();
-    }
-  }
-  FilterIndices(n, cur_first, cur_sel, [&](size_t r) noexcept {
-    return (!lnulls || !col.IsNullPhysical(static_cast<uint32_t>(r))) &&
-           code_ok[codes[r]] != 0U;
-  });
+  ApplyDictCodeOkFilterU8(col.As<uint8_t>(), col.null_bm, nullptr,
+                          col.meta.dict.dict_size, code_ok, n, lnulls,
+                          cur_first, cur_sel, ctx);
 }
 
 bool TryFilterTypedTileSimple(
@@ -6170,45 +6256,293 @@ StatusOr<bool> ParallelTableScanSource::TryFilterPackedColumns(
     }
     run_level[i] = pred_plan.run_level;
   }
+  constexpr size_t kInlineNullWords = (kDefaultVectorSize + 63U) / 64U;
+  std::array<std::array<uint64_t, kInlineNullWords>, kMaxJitCols>
+      inline_null_words;
+  std::array<std::vector<uint64_t>, kMaxJitCols> overflow_null_words;
+  bool nulls_packed = false;
+  auto pack_nulls = [&]() -> StatusOr<bool> {
+    if (nulls_packed) return true;
+    nulls_packed = true;
+    const size_t null_words = (n + 63U) / 64U;
+    for (size_t i = 0; i < columns.size(); ++i) {
+      const auto& cb = *columns[i];
+      if (!cb.has_null) continue;
+      const std::span<const uint8_t> src = cb.Nulls();
+      if (src.size() < r0 + n) return false;
+      uint64_t* dst = nullptr;
+      if (null_words <= kInlineNullWords) {
+        dst = inline_null_words[i].data();
+      } else {
+        RETURN_IF_FAIL(
+            RunAllocSafe([&] { overflow_null_words[i].resize(null_words); },
+                         "packed filter null bitmap alloc failed"));
+        dst = overflow_null_words[i].data();
+      }
+      uint64_t any_null = 0ULL;
+      for (size_t w = 0; w < null_words; ++w) {
+        const size_t base = w * 64U;
+        const size_t len = std::min<size_t>(64U, n - base);
+        uint64_t word = 0ULL;
+        for (size_t b = 0; b < len; ++b) {
+          word |= static_cast<uint64_t>(src[r0 + base + b] != 0U) << b;
+        }
+        dst[w] = word;
+        any_null |= word;
+      }
+      if (any_null != 0ULL) {
+        inputs[i].nulls = dst;
+        inputs[i].null_offset = 0U;
+      }
+    }
+    return true;
+  };
+  const LambScalar& prog = predicate->cold.stage.program;
+  bool can_try_enc =
+      StageEvalEnabled() && JitInt64Kernels::Available() &&
+      predicate->threshold != SIZE_MAX &&
+      !platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT") &&
+      !prog.NeedsArena() && !predicate->cold.stage.guard.is_unsigned &&
+      prog.outputs.empty() && prog.num_inputs > 0U && prog.num_inputs <= 32U &&
+      predicate->input_columns.size() == prog.num_inputs &&
+      n <= kDefaultVectorSize;
+  if (can_try_enc) {
+    ASSIGN_OR_RETURN(bool, pok, pack_nulls());
+    if (!pok) return false;
+    std::array<std::vector<int64_t>, kMaxJitCols> rle_vals;
+    std::array<std::vector<uint32_t>, kMaxJitCols> rle_ends;
+    std::array<std::vector<uint64_t>, kMaxJitCols> rle_nulls;
+    std::array<bool, kMaxJitCols> rle_has_null{};
+    std::array<StageProgram::EncodedReadSpec, kMaxJitCols> col_specs{};
+    std::array<EncodedColRuntime, kMaxJitCols> col_rt{};
+    using EK = StageProgram::EncodedReadKind;
+    for (size_t i = 0; i < columns.size() && can_try_enc; ++i) {
+      const auto& view = views[i];
+      const bool floating = columns[i]->type == ValueType::kDouble;
+      const uint32_t off = inputs[i].first_row;
+      StageProgram::EncodedReadSpec rs;
+      rs.is_f64 = floating;
+      rs.has_nulls = inputs[i].nulls != nullptr;
+      EncodedColRuntime rt;
+      rt.phys_rows = static_cast<uint32_t>(n);
+      if (!view.runs.empty()) {
+        PaxPackedView cursor = view;
+        const uint32_t end_off = off + static_cast<uint32_t>(n);
+        uint32_t pos = 0;
+        bool rok = true;
+        RETURN_IF_FAIL(RunAllocSafe(
+            [&] {
+              rle_vals[i].reserve(std::min<size_t>(n, 64U));
+              rle_ends[i].reserve(std::min<size_t>(n, 64U));
+              if (inputs[i].nulls != nullptr) {
+                rle_nulls[i].assign((n + 63U) / 64U, 0ULL);
+              }
+            },
+            "packed rle filter alloc failed"));
+        bool prev_null = false;
+        while (pos < end_off) {
+          int64_t rv = 0;
+          uint32_t rlen = 0;
+          if (!cursor.NextRun(&rv, &rlen) || rlen == 0U ||
+              rlen > cursor.row_count - pos) {
+            rok = false;
+            break;
+          }
+          const uint32_t r_end = pos + rlen;
+          if (r_end > off) {
+            const uint32_t rel_b = std::max(pos, off) - off;
+            const uint32_t rel_e = std::min(r_end, end_off) - off;
+            uint32_t sub_p = rel_b;
+            while (sub_p < rel_e) {
+              uint32_t step = rel_e - sub_p;
+              bool is_null = false;
+              if (inputs[i].nulls != nullptr) {
+                is_null = ((inputs[i].nulls[sub_p >> 6U] >> (sub_p & 63U)) &
+                           1ULL) != 0ULL;
+                step = static_cast<uint32_t>(
+                    CountSameNullBits(inputs[i].nulls, sub_p, step));
+              }
+              const uint32_t sub_e = sub_p + step;
+              if (!rle_vals[i].empty() && prev_null == is_null &&
+                  (is_null || rle_vals[i].back() == rv)) {
+                rle_ends[i].back() = sub_e;
+              } else {
+                const size_t ri = rle_vals[i].size();
+                rle_vals[i].push_back(is_null ? 0 : rv);
+                rle_ends[i].push_back(sub_e);
+                if (is_null) {
+                  rle_nulls[i][ri >> 6U] |= uint64_t{1} << (ri & 63U);
+                  rle_has_null[i] = true;
+                }
+                prev_null = is_null;
+              }
+              sub_p = sub_e;
+            }
+          }
+          pos = r_end;
+        }
+        if (!rok || rle_vals[i].empty()) {
+          return false;
+        }
+        rs.kind = EK::kRle;
+        rs.has_nulls = rle_has_null[i];
+        rt.data = rle_vals[i].data();
+        rt.aux_ptr = rle_ends[i].data();
+        rt.null_bm = rle_has_null[i] ? rle_nulls[i].data() : nullptr;
+        rt.param1 = rle_vals[i].size();
+      } else if (!view.dictionary.empty()) {
+        if ((std::endian::native != std::endian::little) || view.msb_first ||
+            (view.bits != 8U && view.bits != 16U && view.bits != 32U) ||
+            (view.dictionary.size() % sizeof(int64_t)) != 0U ||
+            view.dictionary.empty()) {
+          can_try_enc = false;
+          break;
+        }
+        const uint8_t cb_bytes = view.bits / 8U;
+        const size_t byte_off = static_cast<size_t>(off) * cb_bytes;
+        const size_t need = static_cast<size_t>(n) * cb_bytes;
+        if (view.deltas.size() < byte_off + need) {
+          can_try_enc = false;
+          break;
+        }
+        const uint8_t* cptr = view.deltas.data() + byte_off;
+        if ((reinterpret_cast<uintptr_t>(cptr) % cb_bytes) != 0U ||
+            (reinterpret_cast<uintptr_t>(view.dictionary.data()) %
+             alignof(uint64_t)) != 0U) {
+          can_try_enc = false;
+          break;
+        }
+        rs.kind = EK::kDict;
+        rs.width_spec = cb_bytes;
+        rt.data = cptr;
+        rt.null_bm = inputs[i].nulls;
+        rt.aux_ptr = view.dictionary.data();
+        rt.param1 = view.dictionary.size() / sizeof(int64_t);
+      } else if (view.bits == 0U) {
+        if (!rs.has_nulls) {
+          rs.kind = EK::kConst;
+          rs.const_is_null = false;
+          rt.param0 = view.base;
+        } else if (!floating) {
+          rs.kind = EK::kForBp;
+          rs.width_spec = 0U;
+          rt.null_bm = inputs[i].nulls;
+          rt.param0 = view.base;
+          rt.param1 = 1ULL;
+        } else {
+          can_try_enc = false;
+          break;
+        }
+      } else if (floating) {
+        if (view.bits != 64U || view.msb_first ||
+            (std::endian::native != std::endian::little) ||
+            view.deltas.size() < (static_cast<size_t>(off) + n) * 8U) {
+          can_try_enc = false;
+          break;
+        }
+        const uint8_t* fptr =
+            view.deltas.data() + (static_cast<size_t>(off) * 8U);
+        if ((reinterpret_cast<uintptr_t>(fptr) % alignof(uint64_t)) != 0U) {
+          can_try_enc = false;
+          break;
+        }
+        rs.kind = EK::kFlat;
+        rt.data = fptr;
+        rt.null_bm = inputs[i].nulls;
+      } else if (view.bits == 64U && !view.fastlanes && view.base == 0 &&
+                 !view.msb_first &&
+                 (std::endian::native == std::endian::little) &&
+                 view.deltas.size() >= (static_cast<size_t>(off) + n) * 8U &&
+                 (reinterpret_cast<uintptr_t>(view.deltas.data() +
+                                              (static_cast<size_t>(off) * 8U)) %
+                  alignof(uint64_t)) == 0U) {
+        rs.kind = EK::kFlat;
+        rt.data = view.deltas.data() + (static_cast<size_t>(off) * 8U);
+        rt.null_bm = inputs[i].nulls;
+      } else {
+        if (view.fastlanes && off + n > fastlanes::kTileSize) {
+          can_try_enc = false;
+          break;
+        }
+        rs.kind = EK::kForBp;
+        rs.width_spec = view.bits;
+        rs.fastlanes = view.fastlanes;
+        rs.msb_first = view.msb_first;
+        rt.data = view.deltas.data();
+        rt.null_bm = inputs[i].nulls;
+        rt.param0 = view.base;
+        rt.param1 = 1ULL;
+        rt.first_row = off;
+      }
+      col_specs[i] = rs;
+      col_rt[i] = rt;
+    }
+    if (can_try_enc) {
+      std::vector<StageProgram::EncodedReadSpec> enc_specs(prog.num_inputs);
+      std::vector<EncodedColRuntime> enc_cols(prog.num_inputs);
+      for (size_t k = 0; k < prog.num_inputs; ++k) {
+        const size_t ci = predicate->input_columns[k];
+        if (ci >= columns.size()) {
+          can_try_enc = false;
+          break;
+        }
+        enc_specs[k] = col_specs[ci];
+        enc_cols[k] = col_rt[ci];
+      }
+      if (can_try_enc) {
+        std::optional<jit_detail::ScopedThreadJitCompileSink> compile_scope;
+        if (ctx != nullptr &&
+            !jit_detail::ScopedThreadJitCompileSink::HasActiveSink()) {
+          compile_scope.emplace(&ctx->jit_compile_ns, &ctx->jit_compiles);
+        }
+        auto enc_jit =
+            JitEncodedStage::Lookup(prog, enc_specs, /*is_filter=*/true);
+        bool below_threshold = false;
+        if (!enc_jit) {
+          if (R4bGate::ObserveRows(predicate->encoded_rows, n,
+                                   predicate->threshold)) {
+            enc_jit =
+                JitEncodedStage::Compile(prog, enc_specs, /*is_filter=*/true);
+          } else {
+            below_threshold = true;
+          }
+        }
+        if (enc_jit) {
+          RETURN_IF_FAIL(ctx->CheckCancelled());
+          out_sel->resize(n);
+          size_t out_n = 0;
+          if (enc_jit->Run(enc_cols, predicate->cold.literals.data(), nullptr,
+                           n, out_sel->data(), nullptr, nullptr, &out_n) &&
+              out_n <= n) {
+            RETURN_IF_FAIL(ctx->CheckCancelled());
+            take = n;
+            out_sel->resize(out_n);
+            ctx->lamb_encoded_jit_batches.fetch_add(1,
+                                                    std::memory_order_relaxed);
+            if (has_runs)
+              ctx->lamb_rle_jit_batches.fetch_add(1, std::memory_order_relaxed);
+            if (has_dict)
+              ctx->lamb_dict_jit_batches.fetch_add(1,
+                                                   std::memory_order_relaxed);
+            if (has_for)
+              ctx->lamb_for_jit_batches.fetch_add(1, std::memory_order_relaxed);
+            return true;
+          }
+          out_sel->clear();
+        } else if (below_threshold) {
+          return false;
+        }
+      }
+    }
+  }
   const auto* kernel =
       predicate->BindPacked(std::span(layouts).first(columns.size()), n,
                             ctx ? ctx->JitSink() : JitCompileSink{});
   if (!kernel) return false;
   RETURN_IF_FAIL(ctx->CheckCancelled());
-  constexpr size_t kInlineNullWords = (kDefaultVectorSize + 63U) / 64U;
-  std::array<std::array<uint64_t, kInlineNullWords>, kMaxJitCols>
-      inline_null_words;
-  std::array<std::vector<uint64_t>, kMaxJitCols> overflow_null_words;
-  const size_t null_words = (n + 63U) / 64U;
-  for (size_t i = 0; i < columns.size(); ++i) {
-    const auto& cb = *columns[i];
-    if (!cb.has_null) continue;
-    const std::span<const uint8_t> src = cb.Nulls();
-    if (src.size() < r0 + n) return false;
-    uint64_t* dst = nullptr;
-    if (null_words <= kInlineNullWords) {
-      dst = inline_null_words[i].data();
-    } else {
-      RETURN_IF_FAIL(
-          RunAllocSafe([&] { overflow_null_words[i].resize(null_words); },
-                       "packed filter null bitmap alloc failed"));
-      dst = overflow_null_words[i].data();
-    }
-    uint64_t any_null = 0ULL;
-    for (size_t w = 0; w < null_words; ++w) {
-      const size_t base = w * 64U;
-      const size_t len = std::min<size_t>(64U, n - base);
-      uint64_t word = 0ULL;
-      for (size_t b = 0; b < len; ++b) {
-        word |= static_cast<uint64_t>(src[r0 + base + b] != 0U) << b;
-      }
-      dst[w] = word;
-      any_null |= word;
-    }
-    if (any_null != 0ULL) {
-      inputs[i].nulls = dst;
-      inputs[i].null_offset = 0U;
-    }
+  {
+    ASSIGN_OR_RETURN(bool, pok, pack_nulls());
+    if (!pok) return false;
   }
   out_sel->resize(n);
   // A run is a constant (width zero). Each cursor advances independently
@@ -6641,7 +6975,7 @@ bool EvalLSTableBlockFilter(
     const relational_detail::CompiledScanFilter* row_filter,
     const RuntimeFilters& runtime_filters, bool exact_only,
     bool apply_runtime_filters, bool apply_uncovered_peeks, bool& first,
-    std::vector<uint32_t>* out_sel) {
+    std::vector<uint32_t>* out_sel, PipelineContext* ctx = nullptr) {
   const size_t col_count = output_schema.ColumnCount();
   auto is_supported_simple =
       [&](const relational_detail::SimpleComparePredicate& p) -> bool {
@@ -7001,10 +7335,10 @@ bool EvalLSTableBlockFilter(
             code_ok[c] = match_str(cb.dict->StringEntryAt(c)) ? 1U : 0U;
           }
           const uint8_t* codes = cb.dict_codes.data() + r0;
-          FilterIndices(take, cur_first, cur_sel, [&](size_t r) noexcept {
-            return (nulls == nullptr || nulls[r] == 0U) &&
-                   code_ok[codes[r]] != 0U;
-          });
+          const auto dsz =
+              static_cast<uint32_t>(std::min<size_t>(entry_count, 255U));
+          ApplyDictCodeOkFilterU8(codes, nullptr, nulls, dsz, code_ok, take,
+                                  nulls != nullptr, cur_first, cur_sel, ctx);
         } else {
           const std::span<const uint8_t> bytes = cb.VarcharBytes();
           const std::span<const uint32_t> ends = cb.VarcharEnds();
@@ -7070,17 +7404,10 @@ bool EvalLSTableBlockFilter(
             code_ok[c] = (m.negated ? !in_set : in_set) ? 1U : 0U;
           }
           const uint8_t* codes = cb.dict_codes.data() + r0;
-          if (nulls != nullptr) {
-            FilterIndices(take, cur_first, cur_sel,
-                          [codes, nulls, &code_ok](size_t r) noexcept {
-                            return nulls[r] == 0U && code_ok[codes[r]] != 0U;
-                          });
-          } else {
-            FilterIndices(take, cur_first, cur_sel,
-                          [codes, &code_ok](size_t r) noexcept {
-                            return code_ok[codes[r]] != 0U;
-                          });
-          }
+          const auto dsz =
+              static_cast<uint32_t>(std::min<size_t>(entry_count, 255U));
+          ApplyDictCodeOkFilterU8(codes, nullptr, nulls, dsz, code_ok, take,
+                                  nulls != nullptr, cur_first, cur_sel, ctx);
         } else {
           const std::span<const uint8_t> bytes = cb.VarcharBytes();
           const std::span<const uint32_t> ends = cb.VarcharEnds();
@@ -7286,7 +7613,7 @@ bool EvalLSTableBlockFilter(
 
 bool ParallelTableScanSource::TryFilterLSTableBlockSimple(
     const LSTablePageBlock& block, uint32_t r0, size_t take,
-    std::vector<uint32_t>* out_sel) const {
+    std::vector<uint32_t>* out_sel, PipelineContext* ctx) const {
   if (take > kDefaultVectorSize) {
     return false;
   }
@@ -7338,7 +7665,7 @@ bool ParallelTableScanSource::TryFilterLSTableBlockSimple(
           peek_compares_, base_peek_compare_count_, row_filter_.get(),
           runtime_filters_, /*exact_only=*/true,
           /*apply_runtime_filters=*/true,
-          /*apply_uncovered_peeks=*/has_uncovered_peeks, first, out_sel)) {
+          /*apply_uncovered_peeks=*/has_uncovered_peeks, first, out_sel, ctx)) {
     return false;
   }
   for (const auto& vf : varchar_runtime_filters_) {
@@ -7374,9 +7701,10 @@ bool ParallelTableScanSource::TryFilterLSTableBlockSimple(
         code_ok[c] = grp.RejectString(cb.dict->StringEntryAt(c)) ? 0U : 1U;
       }
       const uint8_t* codes = cb.dict_codes.data() + r0;
-      FilterIndices(take, first, out_sel, [&](size_t r) noexcept {
-        return (nulls == nullptr || nulls[r] == 0U) && code_ok[codes[r]] != 0U;
-      });
+      const auto dsz =
+          static_cast<uint32_t>(std::min<size_t>(entry_count, 256U));
+      ApplyDictCodeOkFilterU8(codes, nullptr, nulls, dsz, code_ok, take,
+                              nulls != nullptr, first, out_sel, ctx);
     } else {
       FilterIndices(take, first, out_sel, [&](size_t r) noexcept {
         return (nulls == nullptr || nulls[r] == 0U) &&
@@ -8106,7 +8434,7 @@ StatusOr<bool> ParallelTableScanSource::NextTileLSTableFast(
             peek_compares_, base_peek_compare_count_, /*row_filter=*/nullptr,
             runtime_filters_, /*exact_only=*/true,
             /*apply_runtime_filters=*/true, /*apply_uncovered_peeks=*/false,
-            rf_first, &w.filter_sel);
+            rf_first, &w.filter_sel, ctx);
       } else {
         direct = compressed;
       }
@@ -8114,7 +8442,7 @@ StatusOr<bool> ParallelTableScanSource::NextTileLSTableFast(
     if (!use_parachute_rows && !direct) {
       direct_take = std::min(avail, chunk_cap);
       direct = TryFilterLSTableBlockSimple(blk, w.lstable_row_cursor,
-                                           direct_take, &w.filter_sel);
+                                           direct_take, &w.filter_sel, ctx);
     }
     if (direct) {
       const size_t sel_n = w.filter_sel.size();
@@ -8240,7 +8568,7 @@ StatusOr<bool> ParallelTableScanSource::NextTileLSTableFast(
               peek_compares_, base_peek_compare_count_, row_filter_.get(),
               runtime_filters_, /*exact_only=*/false,
               /*apply_runtime_filters=*/can_prefilter_rf,
-              /*apply_uncovered_peeks=*/false, pre_first, &w.filter_sel);
+              /*apply_uncovered_peeks=*/false, pre_first, &w.filter_sel, ctx);
         }
         if (pre_first || w.filter_sel.size() == take) {
           RETURN_IF_FAIL(AppendLSTableBlockSlice(cur_blk, w.lstable_row_cursor,
@@ -11378,7 +11706,8 @@ StatusOr<bool> SelectStageRows(PipelineContext* ctx, const TileView& input,
             /*sink_spills=*/false);
         if (cplan.boundary_ok && !cplan.pred_plans.empty() &&
             cplan.pred_plans[0].can_push) {
-          if (const auto codec_jit = JitEncodedCodecStage::Acquire()) {
+          if (const auto codec_jit = AcquireEncodedDictFilterCodec(
+                  dcol.meta.dict.code_bytes, ctx)) {
             const StageProgram dict_sp =
                 StageProgram::Build(&filter.stage.program, {});
             const size_t slot0 = 0;
@@ -11458,6 +11787,8 @@ StatusOr<bool> SelectStageRows(PipelineContext* ctx, const TileView& input,
                   if (ctx) {
                     ctx->lamb_select_jit_batches.fetch_add(
                         1, std::memory_order_relaxed);
+                    ctx->lamb_dict_jit_batches.fetch_add(
+                        1, std::memory_order_relaxed);
                     ctx->lamb_encoded_jit_batches.fetch_add(
                         1, std::memory_order_relaxed);
                   }
@@ -11498,6 +11829,24 @@ StatusOr<bool> SelectStageRows(PipelineContext* ctx, const TileView& input,
                                                    std::memory_order_relaxed);
             ctx->lamb_encoded_jit_batches.fetch_add(1,
                                                     std::memory_order_relaxed);
+            bool saw_for = false;
+            bool saw_rle = false;
+            bool saw_dict = false;
+            for (const auto& rs : enc_specs) {
+              saw_for |= (rs.kind == StageProgram::EncodedReadKind::kForBp);
+              saw_rle |= (rs.kind == StageProgram::EncodedReadKind::kRle);
+              saw_dict |= (rs.kind == StageProgram::EncodedReadKind::kDict);
+            }
+            if (saw_for) {
+              ctx->lamb_for_jit_batches.fetch_add(1, std::memory_order_relaxed);
+            }
+            if (saw_rle) {
+              ctx->lamb_rle_jit_batches.fetch_add(1, std::memory_order_relaxed);
+            }
+            if (saw_dict) {
+              ctx->lamb_dict_jit_batches.fetch_add(1,
+                                                   std::memory_order_relaxed);
+            }
           }
           return true;
         }

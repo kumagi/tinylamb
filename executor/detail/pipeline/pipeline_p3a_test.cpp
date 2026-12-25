@@ -3541,12 +3541,15 @@ TEST(PipelineP3aTest, MixedPackedScanBoundsSpecializationsAndReusesLayouts) {
   }
 
   EXPECT_EQ(seen, expected.size());
-  // The fifth layout uses ordinary evaluation. All others, including
-  // the sixth, count once per participating representation per region.
+  // The fifth layout exceeds ScanPredicate's 4-slot packed-layout table, so it
+  // bypasses BindPacked (keeping lamb_dict_jit_batches == 5) and now runs via
+  // SelectStageRows's JitEncodedStage over emitted kForBp + kRle tiles.
   const size_t packed =
       StageEvalEnabled() && JitInt64Kernels::Available() ? regions - 1 : 0;
-  EXPECT_EQ(ctx.lamb_for_jit_batches.load(), packed);
-  EXPECT_EQ(ctx.lamb_rle_jit_batches.load(), packed);
+  const size_t all_regions =
+      StageEvalEnabled() && JitInt64Kernels::Available() ? regions : 0;
+  EXPECT_EQ(ctx.lamb_for_jit_batches.load(), all_regions);
+  EXPECT_EQ(ctx.lamb_rle_jit_batches.load(), all_regions);
   EXPECT_EQ(ctx.lamb_dict_jit_batches.load(), packed);
   ASSERT_SUCCESS(reader.Abort());
 }
