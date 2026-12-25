@@ -792,14 +792,362 @@ TableStatistics SetOperationPlan::GenerateStats() const {
       lo_vec.push_back(ValueFrequency{.value = *union_lo, .count = 0});
       hi_vec.push_back(ValueFrequency{.value = *union_hi, .count = 0});
     }
+    std::vector<HistogramBucket> merged_hist;
+    std::vector<ValueFrequency> merged_mcv;
+    if (is_union && domain_compat && nn_cnt > 0 && !any_trunc) {
+      auto norm_val = [](const Value& v) -> Value {
+        if (v.type == ValueType::kDouble && v.value.double_value == 0.0) {
+          return Value(0.0);
+        }
+        return v;
+      };
+      auto scale_cnt = [](size_t c, double factor, size_t cap) -> size_t {
+        if (c == 0 || cap == 0 || !(factor > 0.0)) {
+          return 0;
+        }
+        return std::min(
+            cap,
+            std::max<size_t>(1, ClampToSize(static_cast<double>(c) * factor)));
+      };
+      bool all_non_empty_have_dist = true;
+      bool any_dist = false;
+      size_t sum_branch_nn = 0;
+      for (const Plan& ch : children_) {
+        const ColumnStats& cs = ch->GetStats().Column(i);
+        if (cs.NonNullCount() == 0) {
+          continue;
+        }
+        sum_branch_nn = plan_detail::SatAdd(sum_branch_nn, cs.NonNullCount());
+        if (cs.MostCommonValues().empty() && cs.Histogram().empty()) {
+          all_non_empty_have_dist = false;
+          break;
+        }
+        any_dist = true;
+      }
+      if (all_non_empty_have_dist && any_dist) {
+        struct TaggedMcv {
+          Value value;
+          size_t count{0};
+          std::vector<size_t> branches;
+        };
+        struct TaggedBucket {
+          size_t branch{0};
+          HistogramBucket b;
+        };
+        std::vector<TaggedMcv> raw_mcvs;
+        std::vector<TaggedBucket> raw_buckets;
+        bool dist_ok = true;
+        for (size_t bi = 0; bi < children_.size() && dist_ok; ++bi) {
+          const ColumnStats& cs = children_[bi]->GetStats().Column(i);
+          if (cs.NonNullCount() == 0) {
+            continue;
+          }
+          const double ds = std::clamp(cs.DistScale(), 0.0, 1.0);
+          const size_t b_nn = cs.NonNullCount();
+          size_t b_mcv_used = 0;
+          for (const ValueFrequency& vf : cs.MostCommonValues()) {
+            if (vf.count == 0) {
+              continue;
+            }
+            if (vf.truncated || vf.value.IsNull() || is_nan(vf.value) ||
+                vf.value.type != vt) {
+              dist_ok = false;
+              break;
+            }
+            const size_t rem = b_nn > b_mcv_used ? (b_nn - b_mcv_used) : 0;
+            const size_t sc = scale_cnt(vf.count, ds, rem);
+            if (sc == 0) {
+              continue;
+            }
+            b_mcv_used += sc;
+            Value nv = norm_val(vf.value);
+            auto it = std::ranges::find_if(raw_mcvs, [&](const TaggedMcv& tm) {
+              return CompareUnderCollation(tm.value, nv, coll) == 0;
+            });
+            if (it != raw_mcvs.end()) {
+              it->count = plan_detail::SatAdd(it->count, sc);
+              if (it->branches.empty() || it->branches.back() != bi) {
+                it->branches.push_back(bi);
+              }
+            } else {
+              raw_mcvs.push_back(TaggedMcv{
+                  .value = std::move(nv), .count = sc, .branches = {bi}});
+            }
+          }
+          if (!dist_ok) {
+            break;
+          }
+          size_t b_hist_rem = b_nn > b_mcv_used ? (b_nn - b_mcv_used) : 0;
+          for (const HistogramBucket& hb : cs.Histogram()) {
+            if (hb.count == 0 || b_hist_rem == 0) {
+              continue;
+            }
+            if (hb.lower_truncated || hb.upper_truncated || hb.lower.IsNull() ||
+                hb.upper.IsNull() || is_nan(hb.lower) || is_nan(hb.upper) ||
+                hb.lower.type != vt || hb.upper.type != vt ||
+                !hb.lower_inclusive || !hb.upper_inclusive) {
+              dist_ok = false;
+              break;
+            }
+            Value lo = norm_val(hb.lower);
+            Value hi = norm_val(hb.upper);
+            if (CompareUnderCollation(lo, hi, coll) > 0) {
+              dist_ok = false;
+              break;
+            }
+            const size_t sc = scale_cnt(hb.count, ds, b_hist_rem);
+            if (sc == 0) {
+              continue;
+            }
+            b_hist_rem -= sc;
+            const size_t sd =
+                hb.distinct > 0
+                    ? std::clamp<size_t>(
+                          ClampToSize(static_cast<double>(hb.distinct) * ds), 1,
+                          sc)
+                    : 1;
+            const size_t sr =
+                hb.repeat_count > 0 ? scale_cnt(hb.repeat_count, ds, sc) : 0;
+            const size_t slr =
+                hb.lower_repeat > 0 ? scale_cnt(hb.lower_repeat, ds, sc) : 0;
+            HistogramBucket nb{std::move(lo), std::move(hi), sc, sd, sr};
+            nb.lower_repeat = slr;
+            raw_buckets.push_back(
+                TaggedBucket{.branch = bi, .b = std::move(nb)});
+          }
+        }
+        if (dist_ok) {
+          // Move mass of cross-branch MCVs out of other branches' histogram
+          // buckets so MCVs and histogram stay disjoint and total mass holds.
+          for (TaggedMcv& tm : raw_mcvs) {
+            for (TaggedBucket& tb : raw_buckets) {
+              if (tb.b.count == 0 ||
+                  std::ranges::binary_search(tm.branches, tb.branch)) {
+                continue;
+              }
+              const int cl = CompareUnderCollation(tm.value, tb.b.lower, coll);
+              const int cu = CompareUnderCollation(tm.value, tb.b.upper, coll);
+              if (cl < 0 || cu > 0) {
+                continue;
+              }
+              size_t taken = 0;
+              if (cl == 0 && cu == 0) {
+                taken = tb.b.count;
+                tb.b.repeat_count = 0;
+                tb.b.lower_repeat = 0;
+              } else if (cu == 0 && tb.b.repeat_count > 0) {
+                taken = std::min(tb.b.repeat_count, tb.b.count);
+                tb.b.repeat_count = 0;
+              } else if (cl == 0 && tb.b.lower_repeat > 0) {
+                taken = std::min(tb.b.lower_repeat, tb.b.count);
+                tb.b.lower_repeat = 0;
+              } else {
+                const size_t den = std::max<size_t>(1, tb.b.distinct);
+                taken = std::min(tb.b.count, tb.b.count / den);
+              }
+              if (taken > 0) {
+                tb.b.count -= taken;
+                tb.b.repeat_count = std::min(tb.b.repeat_count, tb.b.count);
+                tb.b.lower_repeat = std::min(tb.b.lower_repeat, tb.b.count);
+                if (tb.b.count == 0) {
+                  tb.b.distinct = 0;
+                } else if (tb.b.distinct > 1) {
+                  tb.b.distinct = std::min(tb.b.count, tb.b.distinct - 1);
+                }
+                tm.count = plan_detail::SatAdd(tm.count, taken);
+              }
+            }
+          }
+          std::ranges::sort(
+              raw_mcvs, [&](const TaggedMcv& a, const TaggedMcv& b) {
+                if (a.count != b.count) {
+                  return a.count > b.count;
+                }
+                return CompareUnderCollation(a.value, b.value, coll) < 0;
+              });
+          const size_t keep_mcv =
+              std::min(raw_mcvs.size(), kMostCommonValueCount);
+          merged_mcv.reserve(keep_mcv);
+          for (size_t mi = 0; mi < keep_mcv; ++mi) {
+            if (raw_mcvs[mi].count > 0) {
+              merged_mcv.push_back(ValueFrequency{
+                  .value = std::move(raw_mcvs[mi].value),
+                  .count = raw_mcvs[mi].count,
+              });
+            }
+          }
+          std::vector<HistogramBucket> flat_buckets;
+          flat_buckets.reserve(raw_buckets.size() +
+                               (raw_mcvs.size() - keep_mcv));
+          for (TaggedBucket& tb : raw_buckets) {
+            if (tb.b.count > 0) {
+              flat_buckets.push_back(std::move(tb.b));
+            }
+          }
+          for (size_t mi = keep_mcv; mi < raw_mcvs.size(); ++mi) {
+            if (raw_mcvs[mi].count > 0) {
+              HistogramBucket sb{raw_mcvs[mi].value, raw_mcvs[mi].value,
+                                 raw_mcvs[mi].count, 1, raw_mcvs[mi].count};
+              sb.lower_repeat = raw_mcvs[mi].count;
+              flat_buckets.push_back(std::move(sb));
+            }
+          }
+          auto merge_pair = [&](const HistogramBucket& a,
+                                const HistogramBucket& b) -> HistogramBucket {
+            const int cmp_lo = CompareUnderCollation(a.lower, b.lower, coll);
+            const int cmp_hi = CompareUnderCollation(a.upper, b.upper, coll);
+            const int cmp_gap = CompareUnderCollation(a.upper, b.lower, coll);
+            const size_t cnt = plan_detail::SatAdd(a.count, b.count);
+            size_t dist = 1;
+            const size_t sum_d = plan_detail::SatAdd(a.distinct, b.distinct);
+            const size_t max_d = std::max(a.distinct, b.distinct);
+            const size_t min_d = std::min(a.distinct, b.distinct);
+            if (cmp_gap < 0) {
+              dist = sum_d;
+            } else if (cmp_gap == 0) {
+              dist = sum_d > 1 ? (sum_d - 1) : 1;
+            } else if (cmp_lo == 0 && cmp_hi == 0) {
+              dist = max_d;
+            } else {
+              dist = plan_detail::SatAdd(max_d, min_d / 2);
+            }
+            dist = std::clamp<size_t>(dist, std::max<size_t>(1, max_d), cnt);
+            size_t hi_rep = 0;
+            if (cmp_hi == 0) {
+              hi_rep = plan_detail::SatAdd(a.repeat_count, b.repeat_count);
+            } else if (cmp_hi > 0) {
+              hi_rep = a.repeat_count;
+            } else {
+              hi_rep = b.repeat_count;
+            }
+            size_t lo_rep = cmp_lo == 0 ? plan_detail::SatAdd(a.lower_repeat,
+                                                              b.lower_repeat)
+                                        : a.lower_repeat;
+            HistogramBucket out{a.lower, cmp_hi >= 0 ? a.upper : b.upper, cnt,
+                                dist, std::min(hi_rep, cnt)};
+            out.lower_repeat = std::min(lo_rep, cnt);
+            return out;
+          };
+          if (!flat_buckets.empty()) {
+            std::ranges::sort(flat_buckets, [&](const HistogramBucket& a,
+                                                const HistogramBucket& b) {
+              const int cl = CompareUnderCollation(a.lower, b.lower, coll);
+              if (cl != 0) {
+                return cl < 0;
+              }
+              return CompareUnderCollation(a.upper, b.upper, coll) < 0;
+            });
+            merged_hist.reserve(flat_buckets.size());
+            for (const HistogramBucket& fb : flat_buckets) {
+              if (!merged_hist.empty() &&
+                  CompareUnderCollation(merged_hist.back().upper, fb.lower,
+                                        coll) >= 0) {
+                merged_hist.back() = merge_pair(merged_hist.back(), fb);
+              } else {
+                merged_hist.push_back(fb);
+              }
+            }
+            while (merged_hist.size() > kHistogramBucketCount) {
+              size_t best_j = 0;
+              size_t best_sum = plan_detail::SatAdd(merged_hist[0].count,
+                                                    merged_hist[1].count);
+              for (size_t j = 1; j + 1 < merged_hist.size(); ++j) {
+                const size_t s = plan_detail::SatAdd(merged_hist[j].count,
+                                                     merged_hist[j + 1].count);
+                if (s < best_sum) {
+                  best_sum = s;
+                  best_j = j;
+                }
+              }
+              merged_hist[best_j] =
+                  merge_pair(merged_hist[best_j], merged_hist[best_j + 1]);
+              merged_hist.erase(merged_hist.begin() +
+                                static_cast<std::ptrdiff_t>(best_j + 1));
+            }
+          }
+          if (is_distinct) {
+            if (single_col) {
+              for (ValueFrequency& vf : merged_mcv) {
+                vf.count = 1;
+              }
+              for (HistogramBucket& hb : merged_hist) {
+                hb.count = std::max<size_t>(1, hb.distinct);
+                hb.distinct = hb.count;
+                hb.repeat_count = 1;
+                hb.lower_repeat = 1;
+              }
+            } else {
+              const double ratio =
+                  sum_branch_nn > 0
+                      ? std::clamp(static_cast<double>(nn_cnt) /
+                                       static_cast<double>(sum_branch_nn),
+                                   0.0, 1.0)
+                      : 1.0;
+              for (ValueFrequency& vf : merged_mcv) {
+                vf.count = scale_cnt(vf.count, ratio, nn_cnt);
+              }
+              for (HistogramBucket& hb : merged_hist) {
+                hb.count = scale_cnt(hb.count, ratio, nn_cnt);
+                hb.distinct = std::clamp<size_t>(hb.distinct, 1, hb.count);
+                hb.repeat_count = std::min(hb.repeat_count, hb.count);
+                hb.lower_repeat = std::min(hb.lower_repeat, hb.count);
+              }
+            }
+          }
+          // Enforce total MCV + histogram mass <= nn_cnt.
+          size_t mcv_sum = 0;
+          size_t mcv_keep = 0;
+          for (ValueFrequency& vf : merged_mcv) {
+            if (vf.count == 0 || mcv_sum >= nn_cnt) {
+              break;
+            }
+            vf.count = std::min(vf.count, nn_cnt - mcv_sum);
+            mcv_sum += vf.count;
+            ++mcv_keep;
+          }
+          merged_mcv.resize(mcv_keep);
+          const size_t hist_cap = nn_cnt > mcv_sum ? (nn_cnt - mcv_sum) : 0;
+          size_t hist_sum = 0;
+          for (const HistogramBucket& hb : merged_hist) {
+            hist_sum = plan_detail::SatAdd(hist_sum, hb.count);
+          }
+          if (hist_cap == 0) {
+            merged_hist.clear();
+          } else if (hist_sum > hist_cap) {
+            const double hscale =
+                static_cast<double>(hist_cap) / static_cast<double>(hist_sum);
+            size_t used = 0;
+            std::vector<HistogramBucket> trimmed;
+            trimmed.reserve(merged_hist.size());
+            for (HistogramBucket hb : merged_hist) {
+              if (used >= hist_cap) {
+                break;
+              }
+              const size_t nc = scale_cnt(hb.count, hscale, hist_cap - used);
+              if (nc == 0) {
+                continue;
+              }
+              used += nc;
+              hb.count = nc;
+              hb.distinct = std::clamp<size_t>(hb.distinct, 1, nc);
+              hb.repeat_count = std::min(hb.repeat_count, nc);
+              hb.lower_repeat = std::min(hb.lower_repeat, nc);
+              trimmed.push_back(std::move(hb));
+            }
+            merged_hist = std::move(trimmed);
+          }
+        }
+      }
+    }
     const bool unit_est = is_distinct && single_col && nn_cnt == ndv;
     const double linf = unit_est ? (nn_cnt > 0 ? 1.0 : 0.0) : 0.0;
     const double l2 = unit_est ? std::sqrt(static_cast<double>(nn_cnt)) : 0.0;
     // nn_cnt is an estimated cardinality, so sqrt(nn_cnt) is an estimate rather
     // than a proven exact L2 upper bound (Linf=1 is tracked separately in v9).
     cols.push_back(ColumnStats::FromRawParts(
-        vt, nn_cnt, null_cnt, ndv, {}, std::move(lo_vec), std::move(hi_vec), {},
-        0.0, l2, linf, avg_width, ref_coll, /*norms_exact_upper=*/false,
+        vt, nn_cnt, null_cnt, ndv, std::move(merged_hist), std::move(lo_vec),
+        std::move(hi_vec), std::move(merged_mcv), 0.0, l2, linf, avg_width,
+        ref_coll, /*norms_exact_upper=*/false,
         /*is_measured=*/true, /*is_non_decreasing=*/false,
         /*base_domain_ndv=*/0, std::move(out_hll), any_trunc));
   }

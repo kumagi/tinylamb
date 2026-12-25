@@ -2158,6 +2158,75 @@ TEST(PlanExtraTest, SetOperationPlanMergesHllSketchesAndGuardsDomainMismatch) {
   EXPECT_EQ(diff_multi.GetStats().Column(0).Distinct(), 100U);
 }
 
+TEST(PlanExtraTest, SetOperationPlanMergesMcvAndHistogramAcrossUnion) {
+  const Schema sa("a", {Column("k", ValueType::kInt64)});
+  const Schema sb("b", {Column("k", ValueType::kInt64)});
+  const Schema sn("n", {Column("k", ValueType::kInt64)});
+  Table ta(sa, 11), tb(sb, 12), tn(sn, 13);
+  TableStatistics sta(sa), stb(sb), stn(sn);
+  sta.Assign(
+      100,
+      {ColumnStats::FromRawParts(
+          ValueType::kInt64, 90, 10, 11,
+          {HistogramBucket{Value(int64_t{10}), Value(int64_t{19}), 40, 10, 4}},
+          {ValueFrequency{.value = Value(int64_t{1}), .count = 50}},
+          {ValueFrequency{.value = Value(int64_t{19}), .count = 4}},
+          {ValueFrequency{.value = Value(int64_t{1}), .count = 50}}, 0.0, 0.0,
+          0.0, 8.0, 0, false, true)},
+      0, true);
+  stb.Assign(
+      100,
+      {ColumnStats::FromRawParts(
+          ValueType::kInt64, 100, 0, 12,
+          {HistogramBucket{Value(int64_t{15}), Value(int64_t{24}), 50, 10, 5}},
+          {ValueFrequency{.value = Value(int64_t{1}), .count = 30}},
+          {ValueFrequency{.value = Value(int64_t{24}), .count = 5}},
+          {ValueFrequency{.value = Value(int64_t{1}), .count = 30},
+           ValueFrequency{.value = Value(int64_t{12}), .count = 20}},
+          0.0, 0.0, 0.0, 8.0, 0, false, true)},
+      0, true);
+  stn.Assign(
+      25,
+      {ColumnStats::FromRawParts(ValueType::kInt64, 0, 25, 0, {}, {}, {}, {},
+                                 0.0, 0.0, 0.0, 0.0, 0, false, true)},
+      0, true);
+  const Plan pa = std::make_shared<FullScanPlan>(ta, sta);
+  const Plan pb = std::make_shared<FullScanPlan>(tb, stb);
+  const Plan pn = std::make_shared<FullScanPlan>(tn, stn);
+
+  const SetOperationPlan u_all({pa, pb, pn}, SetOperationKind::kUnionAll);
+  const ColumnStats& cs_all = u_all.GetStats().Column(0);
+
+  EXPECT_EQ(cs_all.NonNullCount(), 190U);
+  EXPECT_EQ(cs_all.NullCount(), 35U);
+  ASSERT_EQ(cs_all.MostCommonValues().size(), 2U);
+  EXPECT_EQ(cs_all.MostCommonValues()[0].value, Value(int64_t{1}));
+  EXPECT_EQ(cs_all.MostCommonValues()[0].count, 80U);
+  EXPECT_EQ(cs_all.MostCommonValues()[1].value, Value(int64_t{12}));
+  // 20 from branch b MCV + 4 (40/10) shifted from branch a bucket [10, 19].
+  EXPECT_EQ(cs_all.MostCommonValues()[1].count, 24U);
+  ASSERT_EQ(cs_all.Histogram().size(), 1U);
+  EXPECT_EQ(cs_all.Histogram()[0].lower, Value(int64_t{10}));
+  EXPECT_EQ(cs_all.Histogram()[0].upper, Value(int64_t{24}));
+  EXPECT_EQ(cs_all.Histogram()[0].count, 86U);
+  EXPECT_LE(80U + 24U + cs_all.Histogram()[0].count, cs_all.NonNullCount());
+
+  // UNION (distinct, single-col) caps MCV and bucket multiplicities to 1.
+  const SetOperationPlan u_dist({pa, pb}, SetOperationKind::kUnion);
+  const ColumnStats& cs_dist = u_dist.GetStats().Column(0);
+  ASSERT_FALSE(cs_dist.MostCommonValues().empty());
+  for (const ValueFrequency& vf : cs_dist.MostCommonValues()) {
+    EXPECT_EQ(vf.count, 1U);
+  }
+  size_t total_dist = cs_dist.MostCommonValues().size();
+  for (const HistogramBucket& hb : cs_dist.Histogram()) {
+    EXPECT_EQ(hb.count, hb.distinct);
+    EXPECT_EQ(hb.repeat_count, 1U);
+    total_dist += hb.count;
+  }
+  EXPECT_LE(total_dist, cs_dist.NonNullCount());
+}
+
 TEST(PlanExtraTest, WindowUnnestApplyAndValuesPropagateStats) {
   const Schema sc(
       "t", {Column("i", ValueType::kInt64), Column("s", ValueType::kVarChar),
