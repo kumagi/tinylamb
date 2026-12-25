@@ -1215,6 +1215,17 @@ bool IsCompositeJoinKeyCol(const Schema& sc, slot_t slot) noexcept {
 }
 
 Status ValidateMarkSingleSpec(const Spec& s) {
+  if (s.preserve_probe_order) {
+    const bool kind_ok = s.kind == JoinKind::kInner ||
+                         s.kind == JoinKind::kLeftOuter ||
+                         s.kind == JoinKind::kSemi || s.kind == JoinKind::kAnti;
+    if (!kind_ok || s.build_left || s.semi_reduction ||
+        s.allow_build_side_flip) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "HashJoin preserve_probe_order requires right-built "
+                         "INNER/LEFT/SEMI/ANTI without semi-reduction or flip");
+    }
+  }
   if (s.mark_null_aware && s.kind != JoinKind::kMark) {
     return StatusError(StatusCode::kInvalidArgument,
                        "HashJoin mark_null_aware requires a mark join");
@@ -8522,10 +8533,11 @@ Status OocHashBuildSink::TransitionToSpill(PipelineContext* ctx,
   auto staging = std::make_unique<BatchCache>(&ctx->grant, wbuf);
   const bool columnar =
       jc.build_rows.empty() && (jc.build_tile || jc.build_tuples);
-  bool keep_p0 =
-      allow_hybrid_p0 && !ProcessMemoryBudget::Global().AlwaysSpillEnabled() &&
-      !jc.semi_intake_completed && jc.spec.kind != JoinKind::kNullAwareAnti &&
-      budget >= (size_t{256} << 10) && !ctx->grant.SpillRequested();
+  bool keep_p0 = allow_hybrid_p0 &&
+                 !ProcessMemoryBudget::Global().AlwaysSpillEnabled() &&
+                 !jc.semi_intake_completed && !jc.spec.preserve_probe_order &&
+                 jc.spec.kind != JoinKind::kNullAwareAnti &&
+                 budget >= (size_t{256} << 10) && !ctx->grant.SpillRequested();
   const size_t p0_budget = keep_p0 ? (budget / 2) : 0;
   std::vector<Row> p0_rows;
   std::vector<RowPosition> p0_pos;
@@ -11289,12 +11301,26 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
     bool has_non_safe_null{false};
     bool residual_unknown{false};
     uint64_t gidx{0};
+    int64_t probe_ordinal{0};
     size_t next_entry{kNil};
     Row state_row;
     RowPosition state_pos;
     std::vector<ProbeBitUndo> bit_undo;
     bool valid{false};
   };
+
+  static Status StripTaggedProbeOrdinal(Row* row, size_t expected_left_width,
+                                        int64_t* ord_out) noexcept {
+    if (row->Count() != expected_left_width + 1 ||
+        row->values_.back().IsNull() ||
+        row->values_.back().type != ValueType::kInt64) {
+      return StatusError(Sc::kCorrupt,
+                         "ordered hash join probe row missing ordinal");
+    }
+    *ord_out = row->values_.back().value.int_value;
+    row->values_.pop_back();
+    return Status::kSuccess;
+  }
 
   CursorSnapshot SaveCursor() const {
     CursorSnapshot s;
@@ -11310,6 +11336,7 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
       s.has_non_safe_null = probe_state.has_non_safe_null;
       s.residual_unknown = probe_state.residual_unknown;
       s.gidx = probe_state.gidx;
+      s.probe_ordinal = probe_state.probe_ordinal;
       s.next_entry = probe_state.next_entry;
       s.state_row = probe_state.row;
       s.state_pos = probe_state.pos;
@@ -11342,6 +11369,7 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
       probe_state.has_non_safe_null = s.has_non_safe_null;
       probe_state.residual_unknown = s.residual_unknown;
       probe_state.gidx = s.gidx;
+      probe_state.probe_ordinal = s.probe_ordinal;
       probe_state.next_entry = s.next_entry;
       probe_state.row = std::move(s.state_row);
       probe_state.pos = s.state_pos;
@@ -11351,7 +11379,8 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
   }
 
   Status NextTile(JoinOutTile* out, size_t max_rows,
-                  CursorSnapshot* snap = nullptr) {
+                  CursorSnapshot* snap = nullptr,
+                  std::vector<int64_t>* out_ordinals = nullptr) {
     auto capture = [&]() {
       if (snap != nullptr && out->Empty()) {
         *snap = SaveCursor();
@@ -11382,8 +11411,13 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
           }
           capture();
           const auto ri = static_cast<uint32_t>(probe_row_in_chunk++);
-          const Row prow = active_probe_tile.RowAt(ri);
+          Row prow = active_probe_tile.RowAt(ri);
           const RowPosition ppos = active_probe_tile.PositionAt(ri);
+          int64_t probe_ord = 0;
+          if (spec->preserve_probe_order) {
+            RETURN_IF_FAIL(StripTaggedProbeOrdinal(
+                &prow, spec->left_schema.ColumnCount(), &probe_ord));
+          }
           const uint64_t gidx = probe_global_idx++;
           if (!TestBit(&probe_matched_bits, gidx)) {
             const bool null_aware_anti =
@@ -11403,6 +11437,10 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
                 *spec, prow, ppos, out,
                 MarkIsUnknown(*spec, Facts(), non_safe_null,
                               TestBit(&probe_unknown_bits, gidx))));
+            if (out_ordinals != nullptr) {
+              RETURN_IF_FAIL(
+                  RunAllocSafe([&]() { out_ordinals->push_back(probe_ord); }));
+            }
           }
         }
         continue;
@@ -11450,17 +11488,30 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
           probe_state.row = active_probe_tile.RowAt(ri);
           probe_state.pos = active_probe_tile.PositionAt(ri);
           probe_state.gidx = probe_global_idx++;
+          if (spec->preserve_probe_order) {
+            RETURN_IF_FAIL(StripTaggedProbeOrdinal(
+                &probe_state.row, spec->left_schema.ColumnCount(),
+                &probe_state.probe_ordinal));
+          }
           const JoinSide side = Side();
           RETURN_IF_FAIL(MaybePromoteRowCiAndRebuild(
               nullptr, side, probe_state.row, &key_scratch));
           LookupProbeRow(side, probe_state, &key_scratch);
         }
+        const int64_t cur_ord = probe_state.probe_ordinal;
+        const size_t before_out = out->Size();
         RETURN_IF_FAIL(StepActiveProbeRow(
             *spec, slice_index, slice_build_rows, slice_build_positions,
             &slice_build_matched, chunked_skew_mode, Facts(),
             &probe_matched_bits, &probe_unknown_bits, &probe_state, out,
             max_rows, nullptr, {},
             snap != nullptr ? &snap->bit_undo : nullptr));
+        if (out_ordinals != nullptr && out->Size() > before_out) {
+          const size_t added = out->Size() - before_out;
+          RETURN_IF_FAIL(RunAllocSafe([&]() {
+            out_ordinals->insert(out_ordinals->end(), added, cur_ord);
+          }));
+        }
       }
     }
     return Status::kSuccess;
@@ -11547,6 +11598,7 @@ OocAdaptiveHashProbeSource::OocAdaptiveHashProbeSource(
 }
 
 OocAdaptiveHashProbeSource::~OocAdaptiveHashProbeSource() {
+  probe_order_sorter_.reset();
   star_chain_.reset();
   hybrid_state_.reset();
   for (auto& worker : parallel_workers_) CleanupGracePairs(worker->grace);
@@ -11671,6 +11723,8 @@ Status OocAdaptiveHashProbeSource::PrepareGracePartitions(
   const auto* ns = NullSafePtr(jc.spec, jc.any_null_safe);
   const bool use_bloom = jc.finalized && jc.grace_bloom.words != nullptr;
   const uint32_t fbits = jc.root_fanout_bits;
+  const bool tag_probe_order = jc.spec.preserve_probe_order;
+  int64_t next_probe_ord = 0;
   while (true) {
     RETURN_IF_FAIL(ctx->CheckCancelled());
     RETURN_IF_FAIL(PullNextProbeTile(ctx, batch_arena, &batch));
@@ -11713,8 +11767,49 @@ Status OocAdaptiveHashProbeSource::PrepareGracePartitions(
         bptr[r] = RecursivePartitioner::RadixBucket(hptr[r], 0, fbits);
       }
     }
-    RETURN_IF_FAIL(gb.Ref().AppendTile(
-        ctx, cache, batch, std::span<const uint32_t>(bptr, n), gb.batch_cap));
+    if (tag_probe_order) {
+      TileView base = batch;
+      if (base.HasSelection()) {
+        TileView compacted;
+        RETURN_IF_FAIL(base.CompactInto(batch_arena, &compacted,
+                                        /*copy_strings=*/false,
+                                        /*preserve_dict=*/true));
+        base = std::move(compacted);
+      }
+      ASSIGN_OR_RETURN(
+          TileColumnWriter, ord_w,
+          TileColumnWriter::BeginFlat(batch_arena, ValueType::kInt64,
+                                      PhysType{.kind = PhysTypeKind::kI64}, n,
+                                      /*may_have_nulls=*/false));
+      auto* ord_dst = static_cast<int64_t*>(ord_w.Data());
+      for (uint32_t r = 0; r < n; ++r) {
+        ord_dst[r] = next_probe_ord + static_cast<int64_t>(r);
+      }
+      ASSIGN_OR_RETURN(TileColumnView, ord_col, ord_w.Commit(n));
+      TileView tagged_batch;
+      RETURN_IF_FAIL(RunAllocSafe(
+          [&]() {
+            std::vector<TileColumnView> tagged_cols;
+            tagged_cols.reserve(base.ColumnCount() + 1);
+            for (size_t c = 0; c < base.ColumnCount(); ++c) {
+              tagged_cols.push_back(base.Col(c));
+            }
+            tagged_cols.push_back(ord_col);
+            tagged_batch.SetColumns(n, std::move(tagged_cols));
+            tagged_batch.SetPositions(base.Positions());
+            for (const BufferPin& pin : base.Pins()) {
+              tagged_batch.AddPin(pin);
+            }
+          },
+          "Grace ordered probe tag alloc failed"));
+      next_probe_ord += static_cast<int64_t>(n);
+      RETURN_IF_FAIL(gb.Ref().AppendTile(ctx, cache, tagged_batch,
+                                         std::span<const uint32_t>(bptr, n),
+                                         gb.batch_cap));
+    } else {
+      RETURN_IF_FAIL(gb.Ref().AppendTile(
+          ctx, cache, batch, std::span<const uint32_t>(bptr, n), gb.batch_cap));
+    }
   }
   ResetWireTile(ctx, batch_arena, batch, /*release=*/true);
   RETURN_IF_FAIL(FinishProbeBuckets(ctx, jc, gb.Ref(), cache, 0,
@@ -11723,12 +11818,82 @@ Status OocAdaptiveHashProbeSource::PrepareGracePartitions(
   return Status::kSuccess;
 }
 
-StatusOr<bool> OocAdaptiveHashProbeSource::PullGrace(PipelineContext* ctx,
-                                                     GraceWork& work,
-                                                     TileArena& arena,
-                                                     TileView* out,
-                                                     size_t max_rows) {
+Status OocAdaptiveHashProbeSource::PrepareOrderedGraceOutput(
+    PipelineContext* ctx) {
+  auto& jc = *join_ctx_;
+  const Spec& spec = jc.spec;
+  const size_t out_width =
+      IsExistenceJoin(spec.kind)
+          ? spec.left_schema.ColumnCount()
+          : (spec.left_schema.ColumnCount() + spec.right_schema.ColumnCount());
+  const size_t budget = ActiveBudget(jc, ctx);
+  const size_t sorter_budget = std::max<size_t>(size_t{32} << 10, budget / 2);
+  const bool force_spill = ProcessMemoryBudget::Global().AlwaysSpillEnabled();
+  ExternalSorter::Options sort_opts;
+  sort_opts.spill_store = &ctx->spill_store;
+  sort_opts.memory_budget_bytes = sorter_budget;
+  sort_opts.grant = &ctx->grant;
+  sort_opts.keys = {OocSortKey{
+      .column_index = static_cast<slot_t>(out_width),
+      .ascending = true,
+      .nulls_first = true,
+      .collation = Collation::kNone,
+  }};
+  sort_opts.force_spill = force_spill;
+  sort_opts.register_consumer_guard = false;
+  sort_opts.grant_refill_bytes =
+      ComputeOocGrantRefillBytes(sorter_budget, size_t{4096});
+  probe_order_sorter_ = std::make_unique<ExternalSorter>(std::move(sort_opts));
+
+  TileArena drain_arena = MakePipelineWireArena();
+  TileView drain_tile;
+  std::vector<int64_t> ordinals;
+  const bool grant_limited = ctx->grant.GrantedBytes() > 0;
+  while (true) {
+    RETURN_IF_FAIL(ctx->CheckCancelled());
+    if (grace_.cursor == nullptr && !grace_.pending.empty() &&
+        probe_order_sorter_->TotalRows() > 0 &&
+        (grant_limited || force_spill)) {
+      RETURN_IF_FAIL(probe_order_sorter_->ForceSpillCurrentRun());
+    }
+    drain_tile.Reset();
+    drain_arena.Reset();
+    ordinals.clear();
+    ASSIGN_OR_RETURN(bool, produced,
+                     PullGrace(ctx, grace_, drain_arena, &drain_tile,
+                               kDefaultVectorSize, &ordinals));
+    if (!produced) {
+      break;
+    }
+    if (ordinals.size() != drain_tile.Size()) {
+      return StatusError(Sc::kCorrupt,
+                         "ordered hash join ordinal count mismatch");
+    }
+    for (uint32_t r = 0; r < drain_tile.Size(); ++r) {
+      Row row = drain_tile.RowAt(r);
+      RETURN_IF_FAIL(
+          RunAllocSafe([&]() { row.values_.push_back(Value(ordinals[r])); }));
+      RETURN_IF_FAIL(probe_order_sorter_->AddRow(std::move(row)));
+    }
+  }
+  ResetWireTile(ctx, drain_arena, drain_tile, /*release=*/true);
+  CleanupGracePairs(grace_);
+  grace_.cache.reset();
+  jc.ReleaseResidentMemory();
+  ResetWireTile(ctx, active_probe_arena_, active_probe_tile_,
+                /*release=*/true);
+  RETURN_IF_FAIL(probe_order_sorter_->Finish());
+  ordered_grace_prepared_ = true;
+  return Status::kSuccess;
+}
+
+StatusOr<bool> OocAdaptiveHashProbeSource::PullGrace(
+    PipelineContext* ctx, GraceWork& work, TileArena& arena, TileView* out,
+    size_t max_rows, std::vector<int64_t>* out_ordinals) {
   out->Reset();
+  if (out_ordinals != nullptr) {
+    out_ordinals->clear();
+  }
   JoinOutTile out_b(arena, max_rows);
   while (!work.pending.empty() || work.cursor) {
     RETURN_IF_FAIL(ctx->CheckCancelled());
@@ -11742,7 +11907,11 @@ StatusOr<bool> OocAdaptiveHashProbeSource::PullGrace(PipelineContext* ctx,
         work.cursor->RestoreCursor(snap);
       }
     });
-    RETURN_IF_FAIL(work.cursor->NextTile(&out_b, out_b.Cap(), &snap));
+    if (out_ordinals != nullptr) {
+      out_ordinals->clear();
+    }
+    RETURN_IF_FAIL(
+        work.cursor->NextTile(&out_b, out_b.Cap(), &snap, out_ordinals));
     if (!out_b.Empty()) {
       ASSIGN_OR_RETURN(bool, got, out_b.Finish(out));
       restore_cursor.Release();
@@ -11762,18 +11931,26 @@ Status OocAdaptiveHashProbeSource::OpenNextPartitionPair(PipelineContext* ctx,
                                                          PendingJoinPair pair) {
   BatchCache* cache = CachePtr(work.cache);
   ReleaseCache(cache);
+  const OocHashJoinSpec& spec = join_ctx_->spec;
+  const size_t eff_shares = spec.preserve_probe_order
+                                ? std::max<size_t>(2, work.shares)
+                                : work.shares;
   const size_t op_budget =
-      GraceReloadBudget(ActiveBudget(*join_ctx_, ctx), work.shares);
+      GraceReloadBudget(ActiveBudget(*join_ctx_, ctx), eff_shares);
   size_t budget = op_budget;
   const size_t grant = ctx->grant.GrantedBytes();
   const bool grant_limited = grant > 0;
   if (grant_limited) {
     const size_t avail = grant - std::min(grant, ctx->grant.UsedBytes());
-    budget = budget == 0 ? avail : std::min(budget, avail);
+    const size_t capped_avail =
+        spec.preserve_probe_order
+            ? std::max<size_t>(std::min<size_t>(avail, size_t{16} << 10),
+                               avail / 2)
+            : avail;
+    budget = budget == 0 ? capped_avail : std::min(budget, capped_avail);
   }
   const size_t reader_io =
       GraceSerialIoBufferBytesFor(op_budget, join_ctx_->serial_io_buf_bytes);
-  const OocHashJoinSpec& spec = join_ctx_->spec;
   const bool fits =
       (budget == 0 && !grant_limited) || pair.build_rows == 0 ||
       !WillAddExceedRaw(pair.build_bytes,
@@ -11791,7 +11968,8 @@ Status OocAdaptiveHashProbeSource::OpenNextPartitionPair(PipelineContext* ctx,
     cur->probe_seg = pair.probe_seg;
     cur->probe_row_count = pair.probe_rows;
     cur->chunked_skew_mode = skew;
-    cur->enforce_budget_cap = (work.shares > 1 && budget > 0);
+    cur->enforce_budget_cap =
+        ((work.shares > 1 || spec.preserve_probe_order) && budget > 0);
     cur->grant_cache = cache;
     cur->reload_gate = work.shares > 1 ? &grace_reload_gate_ : nullptr;
     return cur;
@@ -12032,8 +12210,8 @@ bool OocAdaptiveHashProbeSource::FlipSealedEquiInnerBuildSide(
       jc.semi_probe_domain != nullptr || jc.semi_probe_rescan ||
       jc.semi_reduction_active || jc.dynamic_filter_published ||
       jc.probe_opened || jc.published_ready || !spec.allow_build_side_flip ||
-      spec.kind != JoinKind::kInner || jc.any_null_safe ||
-      spec.repeat.has_value() || spec.semi_reduction ||
+      spec.preserve_probe_order || spec.kind != JoinKind::kInner ||
+      jc.any_null_safe || spec.repeat.has_value() || spec.semi_reduction ||
       spec.surrogate_dim_spec.has_value() || spec.residual_predicate ||
       jc.tuple_residual != nullptr) {
     return false;
@@ -12209,6 +12387,9 @@ Status OocAdaptiveHashProbeSource::Open(PipelineContext* ctx) {
   if (jc.spilled) {
     RETURN_IF_FAIL(jc.hybrid_p0_resident ? OpenHybridGraceProbe(ctx)
                                          : PrepareGracePartitions(ctx));
+    if (jc.spec.preserve_probe_order) {
+      RETURN_IF_FAIL(PrepareOrderedGraceOutput(ctx));
+    }
   }
   opened_ = true;
   return Status::kSuccess;
@@ -12216,6 +12397,7 @@ Status OocAdaptiveHashProbeSource::Open(PipelineContext* ctx) {
 
 bool OocAdaptiveHashProbeSource::SupportsParallelPull() const noexcept {
   if (!Published() || !join_ctx_->finalized) return false;
+  if (join_ctx_->spec.preserve_probe_order) return false;
   if (join_ctx_->spilled) {
     // Hybrid partition zero retains a single producer until probe EOF.
     return join_ctx_->build_buckets.size() > 1 &&
@@ -12970,6 +13152,34 @@ StatusOr<bool> OocAdaptiveHashProbeSource::ReadProbeTile(
     if (weights != nullptr) weights->size = 0;
   });
   if (jc.spilled) {
+    if (ordered_grace_prepared_) {
+      rollback_snap.Release();
+      if (probe_order_sorter_ == nullptr) {
+        out_b.Discard();
+        return false;
+      }
+      for (size_t iter = 0; out_b.Size() < row_cap; ++iter) {
+        RETURN_IF_FAIL(PollCancel(ctx, iter));
+        Row row;
+        ASSIGN_OR_RETURN(bool, has, probe_order_sorter_->NextRow(&row));
+        if (!has) {
+          break;
+        }
+        if (row.Count() == 0) {
+          return StatusError(Sc::kCorrupt,
+                             "ordered hash join sorted row missing ordinal");
+        }
+        row.values_.pop_back();
+        RETURN_IF_FAIL(out_b.AppendRow(row, RowPosition()));
+      }
+      if (out_b.Empty()) {
+        out_b.Discard();
+        probe_order_sorter_.reset();
+        consumer_guard_.reset();
+        return false;
+      }
+      return out_b.Finish(out);
+    }
     while (out_b.Size() < row_cap) {
       RETURN_IF_FAIL(ctx->CheckCancelled());
       if (hybrid_state_ != nullptr) {
@@ -13399,7 +13609,8 @@ bool OocAdaptiveHashProbeSource::TryBuildStarProbeChain(PipelineContext* ctx,
     if (node == nullptr || !node->Published() || !node->join_ctx_) return false;
     auto& jc = *node->join_ctx_;
     const auto& spec = jc.spec;
-    if (jc.spilled || IsEmptyBuildShortCircuit(jc) || IsNullAntiEmpty(jc)) {
+    if (jc.spilled || spec.preserve_probe_order ||
+        IsEmptyBuildShortCircuit(jc) || IsNullAntiEmpty(jc)) {
       return false;
     }
     if (!is_root && (node->HasIdEmission() || node->opened_ ||

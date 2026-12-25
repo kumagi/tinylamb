@@ -2455,7 +2455,8 @@ OocScanFallbackFactory MakeFullScanFallbackFactory(
 OocHashJoinSpec BuildRightTableHashSpec(
     const vector<slot_t>& lkeys, const vector<slot_t>& rkeys,
     const Schema& left_schema, const Schema& right_schema, JoinKind kind,
-    const vector<bool>& key_null_safe, const Expression& residual) {
+    const vector<bool>& key_null_safe, const Expression& residual,
+    bool preserve_probe_order = false) {
   OocHashJoinSpec spec;
   spec.left_cols = lkeys;
   spec.right_cols = rkeys;
@@ -2466,6 +2467,7 @@ OocHashJoinSpec BuildRightTableHashSpec(
   spec.residual_predicate = residual;
   spec.residual_schema = left_schema + right_schema;
   spec.build_left = false;
+  spec.preserve_probe_order = preserve_probe_order;
   return spec;
 }
 
@@ -4711,6 +4713,7 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
                             (!second_range_col.has_value() ||
                              *second_range_col < pw);
                         if (!jc.finalized && !jspec.build_left &&
+                            !jspec.preserve_probe_order &&
                             jspec.kind == JK::kInner && !jc.any_null_safe &&
                             !jspec.residual_predicate && !jc.tuple_residual &&
                             !jspec.repeat.has_value() &&
@@ -4741,11 +4744,15 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
                             ? MakeWrappedExplain(header, lsrc, lops)
                             : MakeWrappedExplain(header, explain_lsrc,
                                                  explain_lops);
+                    const bool preserve_left_order =
+                        dhj_state == nullptr &&
+                        (kind == JK::kInner || kind == JK::kLeftOuter ||
+                         kind == JK::kSemi || kind == JK::kAnti);
                     SrcPtr lookup_src = make_shared<LazyAdaptedPipelineSource>(
                         [lkeys, rkeys, kind, key_null_safe, eff_left_schema,
                          probe_left, rtbl, ridx, probe_right, seek,
                          second_range_col, lookup_residual, lsrc, lops,
-                         residual](
+                         residual, preserve_left_order](
                             PipelineContext* pctx) -> StatusOr<Executor> {
                           auto guard = pctx->txn->txn_.AcquireIndexReadGuard(
                               ridx->Root());
@@ -4757,7 +4764,7 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
                                 BuildRightTableHashSpec(
                                     lkeys, rkeys, eff_left_schema,
                                     rtbl->GetSchema(), kind, key_null_safe,
-                                    residual));
+                                    residual, preserve_left_order));
                             auto build_sink = make_shared<OocHashBuildSink>(
                                 join_ctx, "HashBuild");
                             RETURN_IF_FAIL(build_sink->Init(pctx, 1));
@@ -4811,9 +4818,16 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
         }
       }
       if (ok_keys && !lkeys.empty()) {
+        const bool preserve_left_order =
+            prod->index != nullptr && prod->lookup.has_value() &&
+            !prod->nested_loop && !any_ns &&
+            (ins.Join()->kind == JK::kInner ||
+             ins.Join()->kind == JK::kLeftOuter ||
+             ins.Join()->kind == JK::kSemi || ins.Join()->kind == JK::kAnti);
         OocHashJoinSpec spec = BuildRightTableHashSpec(
             lkeys, rkeys, input_schema(), prod->table->GetSchema(),
-            ins.Join()->kind, prod->null_safe, fallback_residual);
+            ins.Join()->kind, prod->null_safe, fallback_residual,
+            preserve_left_order);
         spec.estimated_probe_rows = std::max<size_t>(1, prod->left_rows);
         LoweredStream probe_stream;
         RETURN_IF_FAIL(lower.Input(&probe_stream));
@@ -5329,7 +5343,8 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
       if (has_equi_keys && right_proj.keys_mapped) {
         OocHashJoinSpec spec = BuildRightTableHashSpec(
             lcols, right_proj.rkeys_in_out, input_schema(),
-            right_proj.right_out, JK::kInner, {}, ins.predicate);
+            right_proj.right_out, JK::kInner, {}, ins.predicate,
+            /*preserve_probe_order=*/true);
         LoweredStream probe_stream;
         RETURN_IF_FAIL(lower.Input(&probe_stream));
         auto join_ctx = MakeHashState(graph, std::move(spec));
@@ -5415,7 +5430,8 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
                         auto join_ctx = make_shared<OocHashJoinContext>(
                             BuildRightTableHashSpec(
                                 lcols, right_proj.rkeys_in_out, left_schema,
-                                right_proj.right_out, JK::kInner, {}, pred));
+                                right_proj.right_out, JK::kInner, {}, pred,
+                                /*preserve_probe_order=*/true));
                         auto build_sink = make_shared<OocHashBuildSink>(
                             join_ctx, "HashBuild");
                         RETURN_IF_FAIL(build_sink->Init(pctx, 1));

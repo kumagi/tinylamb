@@ -6169,5 +6169,221 @@ TEST(PipelineP3bTest, HashJoinCompositeKeyThreeValuedEqualityAndSpill) {
   }
 }
 
+TEST(PipelineP3bTest, PreserveProbeOrderAcrossGraceSpillSkewAndTightGrant) {
+  const Schema l_sc(
+      "l", {Column("ord", ValueType::kInt64), Column("k", ValueType::kInt64),
+            Column("pad", ValueType::kVarChar)});
+  const Schema r_sc(
+      "r", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64),
+            Column("rpad", ValueType::kVarChar)});
+
+  std::vector<Row> left_rows;
+  left_rows.reserve(240);
+  for (int64_t i = 0; i < 240; ++i) {
+    const Value key = (i % 19 == 0) ? Value() : Value((i * 37) % 23);
+    left_rows.push_back(Row({Value(i), key, Value(std::string(64, 'L'))}));
+  }
+
+  std::vector<Row> right_rows;
+  for (int64_t k = 0; k < 20; ++k) {
+    const int64_t copies = (k % 4 == 0) ? 3 : ((k % 3 == 0) ? 0 : 1);
+    for (int64_t c = 0; c < copies; ++c) {
+      right_rows.push_back(
+          Row({Value(k), Value((k * 100) + c), Value(std::string(256, 'R'))}));
+    }
+  }
+  right_rows.push_back(Row({Value(), Value(int64_t{-1}), Value("null_key")}));
+
+  auto expected_ords = [&](JoinKind kind) {
+    std::vector<int64_t> out;
+    for (const Row& lr : left_rows) {
+      size_t matches = 0;
+      if (!lr[1].IsNull()) {
+        for (const Row& rr : right_rows) {
+          if (!rr[0].IsNull() && lr[1].AsInt64() == rr[0].AsInt64()) {
+            ++matches;
+            if (kind == JoinKind::kInner || kind == JoinKind::kLeftOuter) {
+              out.push_back(lr[0].AsInt64());
+            }
+          }
+        }
+      }
+      if (kind == JoinKind::kLeftOuter && matches == 0) {
+        out.push_back(lr[0].AsInt64());
+      } else if (kind == JoinKind::kSemi && matches > 0) {
+        out.push_back(lr[0].AsInt64());
+      } else if (kind == JoinKind::kAnti && matches == 0) {
+        out.push_back(lr[0].AsInt64());
+      }
+    }
+    return out;
+  };
+
+  for (const JoinKind kind : {JoinKind::kInner, JoinKind::kLeftOuter,
+                              JoinKind::kSemi, JoinKind::kAnti}) {
+    for (const bool tight_grant : {false, true}) {
+      SCOPED_TRACE(std::string("kind=") +
+                   std::to_string(static_cast<int>(kind)) +
+                   (tight_grant ? " tight" : " forced_spill"));
+      OocHashJoinSpec spec;
+      spec.left_schema = l_sc;
+      spec.right_schema = r_sc;
+      spec.left_cols = {1};
+      spec.right_cols = {0};
+      spec.kind = kind;
+      spec.preserve_probe_order = true;
+      auto jc = std::make_shared<OocHashJoinContext>(std::move(spec));
+
+      QueryMemoryCoordinator coord;
+      ASSIGN_OR_ASSERT_FAIL(
+          QueryMemoryGrant, grant,
+          coord.AcquireGrant(tight_grant ? (size_t{96} << 10)
+                                         : (size_t{2} << 20)));
+      PipelineContext ctx(nullptr, std::move(grant), 1);
+
+      OocHashBuildSink build(jc, "OrdBuild");
+      ASSERT_SUCCESS(build.Init(&ctx, 1));
+      DataChunk bchunk(r_sc, right_rows.size());
+      for (const Row& r : right_rows) bchunk.Append(r);
+      ASSERT_SUCCESS(TestConsumeChunk(build, &ctx, 0, bchunk));
+      if (!tight_grant) {
+        ASSERT_SUCCESS(build.OnSpillRequested(&ctx));
+      }
+      ASSERT_SUCCESS(build.Finalize(&ctx).GetStatus());
+      if (!tight_grant) {
+        EXPECT_TRUE(jc->spilled);
+      }
+
+      DataChunk pchunk(l_sc, left_rows.size());
+      for (const Row& r : left_rows) pchunk.Append(r);
+      auto probe_src = MakeTestTileSource(
+          std::vector<DataChunk>{std::move(pchunk)}, "OrdProbe");
+      std::vector<int64_t> got_ords;
+      {
+        OocAdaptiveHashProbeSource probe(jc, probe_src, {}, "OrdJoin");
+        EXPECT_FALSE(probe.SupportsParallelPull());
+        ASSERT_SUCCESS(probe.Open(&ctx));
+        DataChunk out;
+        for (;;) {
+          ASSIGN_OR_ASSERT_FAIL(bool, more,
+                                TestNextChunk(probe, &ctx, &out, 32));
+          if (!more) break;
+          for (size_t r = 0; r < out.Size(); ++r) {
+            got_ords.push_back(out.RowAt(r)[0].AsInt64());
+          }
+        }
+      }
+
+      EXPECT_EQ(got_ords, expected_ords(kind));
+      EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+      EXPECT_EQ(ctx.spill_store.Stats().live_segments, 0U);
+    }
+  }
+
+  for (const JoinKind bad_kind : {JoinKind::kRightOuter, JoinKind::kFullOuter,
+                                  JoinKind::kMark, JoinKind::kSingle}) {
+    OocHashJoinSpec bad;
+    bad.left_schema = l_sc;
+    bad.right_schema = r_sc;
+    bad.left_cols = {1};
+    bad.right_cols = {0};
+    bad.kind = bad_kind;
+    bad.preserve_probe_order = true;
+    PipelineContext ctx(nullptr, QueryMemoryGrant{}, 1);
+    OocHashBuildSink sink(std::make_shared<OocHashJoinContext>(std::move(bad)),
+                          "BadOrd");
+    EXPECT_EQ(sink.Init(&ctx, 1).GetCode(), StatusCode::kInvalidArgument);
+  }
+}
+
+TEST(PipelineP3bTest, LookupHashFallbackPreservesLeftOrderUnderSpill) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("lookup_fb_ord_" + RandomString()));
+  const ScopeExit cleanup_db([&] { db->DeleteAll(); });
+  const Schema r_sc(
+      "r", {Column("k", ValueType::kInt64), Column("w", ValueType::kInt64)});
+  RowPosition update_pos;
+  {
+    auto w = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, rt, db->CreateTable(w, r_sc));
+    for (int64_t i = 0; i < 160; ++i) {
+      ASSIGN_OR_ASSERT_FAIL(RowPosition, pos,
+                            rt.Insert(w.txn_, Row({Value(i), Value(i * 10)})));
+      if (i == 159) update_pos = pos;
+    }
+    ASSERT_SUCCESS(db->CreateIndex(w, "r", IndexSchema("idx_rk", {0}, {})));
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+
+  const Schema l_sc(
+      "l", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  std::vector<Row> left_rows;
+  left_rows.reserve(120);
+  for (int64_t i = 0; i < 120; ++i) {
+    left_rows.push_back(Row({Value(i), Value(i + 1000)}));
+  }
+
+  auto make_lookup_plan = [&](TransactionContext& tx) {
+    auto rtbl = tx.GetTable("r").MoveValue();
+    auto rst = tx.GetStats("r").MoveValue();
+    Plan left = std::make_shared<ValuesPlan>(l_sc, left_rows);
+    auto ij = std::make_shared<ProductPlan>(
+        left, std::vector<ColumnName>{ColumnName("l", "k")}, *rtbl,
+        rtbl->GetIndex(0), std::vector<ColumnName>{ColumnName("r", "k")}, *rst,
+        l_sc + r_sc, std::nullopt, JoinKind::kInner);
+    EXPECT_TRUE(ij->PreservesLeftOrder());
+    return ij;
+  };
+
+  // Runtime Open()-time LookupHashFallback: lower while index is clean, then
+  // mark the index stale via concurrent uncommitted UPDATE before pulling
+  // under AlwaysSpill.
+  auto reader_runtime = db->BeginContext();
+  Plan plan_runtime = make_lookup_plan(reader_runtime);
+  ASSIGN_OR_ASSERT_FAIL(
+      Executor, exec_runtime,
+      PipelineLowering::LowerToExecutor(plan_runtime, reader_runtime));
+
+  auto writer = db->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, wt, writer.GetTable("r"));
+  ASSERT_SUCCESS(wt->Update(writer.txn_, update_pos,
+                            Row({Value(int64_t{999}), Value(int64_t{9990})}))
+                     .GetStatus());
+  ASSERT_TRUE(reader_runtime.txn_.IndexKeysMayBeStale(wt->GetIndex(0).Root()));
+
+  const bool prev_spill = ProcessMemoryBudget::Global().AlwaysSpillEnabled();
+  ProcessMemoryBudget::Global().SetTestAlwaysSpill(true);
+  const ScopeExit restore_spill(
+      [&] { ProcessMemoryBudget::Global().SetTestAlwaysSpill(prev_spill); });
+
+  std::vector<int64_t> runtime_keys;
+  Row row;
+  while (exec_runtime->Next(&row)) {
+    runtime_keys.push_back(row[0].AsInt64());
+  }
+  EXPECT_EQ(exec_runtime->GetStatus(), Status::kSuccess);
+  ASSERT_EQ(runtime_keys.size(), 120U);
+  for (size_t i = 0; i < 120; ++i) {
+    EXPECT_EQ(runtime_keys[i], static_cast<int64_t>(i)) << "at index " << i;
+  }
+
+  // Lowering-time stale-index fallback under AlwaysSpill.
+  auto reader_lower = db->BeginContext();
+  Plan plan_lower = make_lookup_plan(reader_lower);
+  ASSIGN_OR_ASSERT_FAIL(
+      Executor, exec_lower,
+      PipelineLowering::LowerToExecutor(plan_lower, reader_lower));
+  std::vector<int64_t> lower_keys;
+  while (exec_lower->Next(&row)) {
+    lower_keys.push_back(row[0].AsInt64());
+  }
+  EXPECT_EQ(exec_lower->GetStatus(), Status::kSuccess);
+  EXPECT_EQ(lower_keys, runtime_keys);
+
+  ASSERT_SUCCESS(reader_lower.Abort());
+  ASSERT_SUCCESS(reader_runtime.Abort());
+  ASSERT_SUCCESS(writer.Abort());
+}
+
 }  // namespace
 }  // namespace tinylamb

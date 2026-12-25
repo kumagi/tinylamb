@@ -1015,6 +1015,11 @@ struct OocHashJoinSpec {
   uint64_t join_resource_id{0};
   bool bypass_optional_rf{false};
   bool allow_build_side_flip{false};
+  // When true (`!build_left` and `kind ∈ {kInner, kLeftOuter, kSemi, kAnti}`),
+  // the probe source must preserve exact probe-side arrival order: serial
+  // probe in memory, and probe-arrival-ordinal OOC ExternalSorter restoration
+  // whenever the build side spills via Grace partitioning.
+  bool preserve_probe_order{false};
   size_t partition_count_hint{0};
 };
 
@@ -1548,6 +1553,7 @@ class OocAdaptiveHashProbeSource final : public PipelineSource {
     bool has_non_safe_null{false};
     bool residual_unknown{false};
     uint64_t gidx{0};
+    int64_t probe_ordinal{0};
     size_t next_entry{PipelineJoinHashIndex::kNil};
     Row row;
     RowPosition pos;
@@ -1557,6 +1563,7 @@ class OocAdaptiveHashProbeSource final : public PipelineSource {
       has_non_safe_null = false;
       residual_unknown = false;
       gidx = 0;
+      probe_ordinal = 0;
       next_entry = PipelineJoinHashIndex::kNil;
       row = Row();
       pos = RowPosition();
@@ -1670,7 +1677,8 @@ class OocAdaptiveHashProbeSource final : public PipelineSource {
     size_t shares{1};
   };
   StatusOr<bool> PullGrace(PipelineContext* ctx, GraceWork& work,
-                           TileArena& arena, TileView* out, size_t max_rows);
+                           TileArena& arena, TileView* out, size_t max_rows,
+                           std::vector<int64_t>* out_ordinals = nullptr);
 
   struct HybridGraceProbeState;
   struct ParallelProbeWorkerState;
@@ -1685,6 +1693,7 @@ class OocAdaptiveHashProbeSource final : public PipelineSource {
   [[nodiscard]] Status OpenHybridGraceProbe(PipelineContext* ctx);
   [[nodiscard]] Status FinishHybridGracePartitioning(PipelineContext* ctx);
   [[nodiscard]] Status PrepareGracePartitions(PipelineContext* ctx);
+  [[nodiscard]] Status PrepareOrderedGraceOutput(PipelineContext* ctx);
   [[nodiscard]] Status OpenNextPartitionPair(PipelineContext* ctx,
                                              GraceWork& work,
                                              PendingJoinPair pair);
@@ -1763,6 +1772,8 @@ class OocAdaptiveHashProbeSource final : public PipelineSource {
   Status grace_error_{Status::kSuccess};
   GraceReloadGate grace_reload_gate_;
   GraceWork grace_;
+  std::unique_ptr<ExternalSorter> probe_order_sorter_;
+  bool ordered_grace_prepared_{false};
   std::unique_ptr<HybridGraceProbeState> hybrid_state_;
   std::unique_ptr<StarProbeChain> star_chain_;
   std::vector<std::unique_ptr<ParallelProbeWorkerState>> parallel_workers_;

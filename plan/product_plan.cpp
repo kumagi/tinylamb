@@ -1119,6 +1119,7 @@ bool ProductPlan::BuildLeft() const noexcept {
 bool ProductPlan::PreservesLeftOrder() const noexcept {
   return left_src_ != nullptr && right_tbl_ != nullptr &&
          right_idx_ != nullptr && lookup_seek_.has_value() &&
+         !left_cols_.empty() && left_cols_.size() == right_cols_.size() &&
          !batch_nested_loop_ &&
          (kind_ == JoinKind::kInner || kind_ == JoinKind::kLeftOuter ||
           kind_ == JoinKind::kSemi || kind_ == JoinKind::kAnti) &&

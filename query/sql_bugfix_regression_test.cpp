@@ -15,7 +15,9 @@
 #include <string>
 #include <vector>
 
+#include "common/memory_budget.hpp"
 #include "common/random_string.hpp"
+#include "common/scope_exit.hpp"
 #include "common/status_or.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
@@ -1086,6 +1088,112 @@ TEST_F(SqlBugfixRegressionTest,
   EXPECT_EQ(Query("SELECT a.id FROM (SELECT 1 AS id, STRUCT(10 AS x) AS s) a "
                   "JOIN (SELECT 1 AS id, STRUCT(10 AS y) AS s) b ON a.s = b.s"),
             (std::vector<std::string>{"1"}));
+}
+
+TEST_F(SqlBugfixRegressionTest,
+       LookupJoinStaleIndexSpillPreservesElidedSortAndStreamOrder) {
+  Exec("CREATE TABLE l_ord (k INT64 PRIMARY KEY, v INT64)");
+  Exec("CREATE TABLE r_ord (k INT64, w INT64)");
+  Exec("CREATE INDEX idx_r_ord ON r_ord (k)");
+  Exec("INSERT INTO l_ord SELECT value, value FROM GENERATE_SERIES(1, 200)");
+  Exec(
+      "INSERT INTO r_ord SELECT value, value * 10 FROM GENERATE_SERIES(1, "
+      "200)");
+  ASSERT_EQ(context_->PreCommit(), Status::kSuccess);
+  context_ = std::make_unique<TransactionContext>(database_->BeginContext());
+  Exec("ANALYZE");
+  ASSERT_EQ(context_->PreCommit(), Status::kSuccess);
+  context_ = std::make_unique<TransactionContext>(database_->BeginContext());
+
+  const std::string ordered_sql =
+      "SELECT l_ord.k, r_ord.w FROM l_ord JOIN r_ord ON l_ord.k = r_ord.k "
+      "WHERE l_ord.k <= 60 ORDER BY l_ord.k";
+  std::string explain_text;
+  {
+    ASSIGN_OR_ASSERT_FAIL(
+        QueryResult, exp,
+        engine_->Execute(*context_, "EXPLAIN " + ordered_sql));
+    exp.ForEach([&](const Row& r) {
+      if (r.Count() > 0) explain_text += r[0].AsString() + "\n";
+    });
+    ASSERT_EQ(exp.GetStatus(), Status::kSuccess);
+  }
+  EXPECT_NE(explain_text.find("LookupJoin"), std::string::npos) << explain_text;
+  EXPECT_EQ(explain_text.find("Sort est_rows="), std::string::npos)
+      << explain_text;
+
+  // Prepare on a clean reader BEFORE a concurrent UPDATE marks idx_r_ord stale,
+  // so execution triggers runtime Open()-time LookupHashFallback under spill.
+  TransactionContext clean_reader = database_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(Executor, prepared_runtime_fb,
+                        engine_->Prepare(clean_reader, ordered_sql));
+
+  // Same-transaction DML marks idx_r_ord stale both for `context_` and
+  // `clean_reader`.
+  Exec("UPDATE r_ord SET k = 999 WHERE k = 200");
+
+  const bool prev_spill = ProcessMemoryBudget::Global().AlwaysSpillEnabled();
+  ProcessMemoryBudget::Global().SetTestAlwaysSpill(true);
+  const ScopeExit restore_spill(
+      [&] { ProcessMemoryBudget::Global().SetTestAlwaysSpill(prev_spill); });
+
+  std::vector<int64_t> expected_keys;
+  expected_keys.reserve(60);
+  for (int64_t k = 1; k <= 60; ++k) expected_keys.push_back(k);
+
+  // 1. Runtime Open()-time LookupHashFallback + AlwaysSpill preserves raw
+  //    ORDER BY output sequence without a Sort node.
+  std::vector<int64_t> runtime_keys;
+  Row row;
+  while (prepared_runtime_fb->Next(&row)) {
+    runtime_keys.push_back(row[0].AsInt64());
+  }
+  EXPECT_EQ(prepared_runtime_fb->GetStatus(), Status::kSuccess);
+  EXPECT_EQ(runtime_keys, expected_keys);
+  ASSERT_EQ(clean_reader.Abort(), Status::kSuccess);
+
+  // 2. Lowering-time stale-index fallback + AlwaysSpill preserves raw ORDER BY,
+  //    StreamAggregate grouping, and SortDistinct / UniqueAdjacent semantics.
+  {
+    ASSIGN_OR_ASSERT_FAIL(QueryResult, res,
+                          engine_->Execute(*context_, ordered_sql));
+    std::vector<int64_t> lower_keys;
+    res.ForEach([&](const Row& r) { lower_keys.push_back(r[0].AsInt64()); });
+    EXPECT_EQ(res.GetStatus(), Status::kSuccess);
+    EXPECT_EQ(lower_keys, expected_keys);
+  }
+  {
+    ASSIGN_OR_ASSERT_FAIL(
+        QueryResult, agg_res,
+        engine_->Execute(
+            *context_,
+            "SELECT l_ord.k, COUNT(*) FROM l_ord JOIN r_ord "
+            "ON l_ord.k = r_ord.k WHERE l_ord.k <= 60 GROUP BY l_ord.k"));
+    std::vector<std::pair<int64_t, int64_t>> groups;
+    agg_res.ForEach([&](const Row& r) {
+      groups.emplace_back(r[0].AsInt64(), r[1].AsInt64());
+    });
+    EXPECT_EQ(agg_res.GetStatus(), Status::kSuccess);
+    ASSERT_EQ(groups.size(), 60U);
+    std::ranges::sort(groups);
+    for (int64_t k = 1; k <= 60; ++k) {
+      EXPECT_EQ(groups[static_cast<size_t>(k - 1)],
+                (std::pair<int64_t, int64_t>{k, 1}));
+    }
+  }
+  {
+    ASSIGN_OR_ASSERT_FAIL(
+        QueryResult, dist_res,
+        engine_->Execute(*context_,
+                         "SELECT DISTINCT l_ord.k FROM l_ord JOIN r_ord "
+                         "ON l_ord.k = r_ord.k WHERE l_ord.k <= 60"));
+    std::vector<int64_t> distinct_keys;
+    dist_res.ForEach(
+        [&](const Row& r) { distinct_keys.push_back(r[0].AsInt64()); });
+    EXPECT_EQ(dist_res.GetStatus(), Status::kSuccess);
+    std::ranges::sort(distinct_keys);
+    EXPECT_EQ(distinct_keys, expected_keys);
+  }
 }
 
 // Name-resolution errors must be reported on BOTH evaluator routes (default
