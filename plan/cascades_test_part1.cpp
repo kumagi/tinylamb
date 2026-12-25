@@ -2586,7 +2586,7 @@ TEST(CascadesTest, EliminateTrueSelectionCopiesChildScan) {
 
 TEST(CascadesTest, DefaultRulesIncludePredicateAndProjectionTransforms) {
   const RuleSet& rules = RuleSet::Default();
-  const std::array<const char*, 17> expected_cbo = {
+  const std::array<const char*, 18> expected_cbo = {
       "join_enumeration",
       "join_commutativity",
       "full_outer_join_decomposition",
@@ -2597,6 +2597,7 @@ TEST(CascadesTest, DefaultRulesIncludePredicateAndProjectionTransforms) {
       "push_projection_through_join",
       "eager_distinct_below_join",
       "eager_distinct_agg_below_join",
+      "split_multi_distinct_aggregate",
       "eager_aggregation_over_join",
       "inner_join_to_semijoin_idempotent_aggs",
       "aggregate_union_transpose",
@@ -3498,6 +3499,36 @@ TEST_F(CascadesRuleParityTest, EagerDistinctAggBelowJoinKeepsResults) {
                        "JOIN dm ON fx.k = dm.k GROUP BY dm.cat"),
            std::string("SELECT dm.cat, COUNT(DISTINCT fx.x) FROM fx JOIN dm "
                        "ON fx.k = dm.k GROUP BY dm.cat"),
+       }) {
+    EXPECT_FALSE(ExpectParity(rule, sql)) << sql;
+  }
+}
+
+TEST_F(CascadesRuleParityTest, SplitMultiDistinctAggregateKeepsResults) {
+  const std::string rule = "split_multi_distinct_aggregate";
+  for (const std::string& sql : {
+           std::string("SELECT k1, COUNT(DISTINCT k2), COUNT(DISTINCT v), "
+                       "SUM(v) FROM p GROUP BY k1"),
+           std::string("SELECT COUNT(DISTINCT k2), COUNT(DISTINCT v) FROM p"),
+           std::string("SELECT COUNT(DISTINCT k2), SUM(DISTINCT v), COUNT(*) "
+                       "FROM p WHERE id < 0"),
+           std::string("SELECT k1, COUNT(DISTINCT k2), COUNT(DISTINCT v) "
+                       "FROM p WHERE id < 0 GROUP BY k1"),
+           std::string("SELECT k2, COUNT(DISTINCT v), SUM(DISTINCT v), "
+                       "AVG(DISTINCT k1), MAX(id), MIN(v) FROM p GROUP BY k2"),
+           std::string("SELECT k, r, COUNT(DISTINCT v), AVG(DISTINCT x), "
+                       "SUM(x) FROM fx GROUP BY k, r"),
+       }) {
+    EXPECT_TRUE(ExpectParity(rule, sql)) << sql;
+  }
+  // One DISTINCT argument, a DOUBLE key, or a STRING result do not split.
+  for (const std::string& sql : {
+           std::string("SELECT k1, COUNT(DISTINCT v), SUM(DISTINCT v) FROM p "
+                       "GROUP BY k1"),
+           std::string("SELECT x, COUNT(DISTINCT v), COUNT(DISTINCT k) FROM fx "
+                       "GROUP BY x"),
+           std::string("SELECT k1, COUNT(DISTINCT k2), COUNT(DISTINCT v), "
+                       "MIN(s) FROM p GROUP BY k1"),
        }) {
     EXPECT_FALSE(ExpectParity(rule, sql)) << sql;
   }

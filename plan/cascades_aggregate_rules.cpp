@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <initializer_list>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <string>
@@ -1716,6 +1717,153 @@ void EagerDistinctAggBelowJoin(const Bindings& bd, Memo& m, GId g,
   });
 }
 
+// Grouping keys two aggregates over one input can be re-matched on: plain
+// qualified columns whose NULL-safe equality is exactly the grouping
+// equality (no DOUBLE: NaN never compares equal and -0.0 / 0.0 fold; no
+// case-insensitive collation: each aggregate may pick another spelling as
+// the group's representative).
+std::optional<std::vector<Col>> RematchableGroupKeys(const Memo& m,
+                                                     const LE& agg) {
+  std::vector<Col> keys;
+  for (const Expr& k : agg.grouping_sets) {
+    if (!IsCol(k) || ColOf(k).schema.empty() || ColOf(k).name.empty() ||
+        ColOf(k).name == "*" || Has(keys, ColOf(k)) ||
+        !DistinctFoldSafeColumn(m, ColOf(k))) {
+      return std::nullopt;
+    }
+    keys.push_back(ColOf(k));
+  }
+  return keys;
+}
+
+// An aggregate whose result survives a UNION ALL and a MAX re-aggregation
+// unchanged: COUNT (INT64) or SUM / AVG / MIN / MAX over a plain INT64 /
+// DOUBLE column (SetOperationPlan keeps only name / type / signedness /
+// collation per column, see UnionLosslessColumn).
+bool UnionMaxLosslessAggregate(const Memo& m, const AggregateExpression& a) {
+  if (a.GetType() == AT::kCount) {
+    return true;
+  }
+  if (!OneOf(a.GetType(), AT::kSum, AT::kAvg, AT::kMin, AT::kMax) ||
+      !IsCol(a.Child())) {
+    return false;
+  }
+  const Column* c = LookupMemoCol(m, ColOf(a.Child()));
+  return c != nullptr && OneOf(c->Type(), VT::kInt64, VT::kDouble) &&
+         UnionLosslessColumn(*c);
+}
+
+// split_multi_distinct_aggregate: Agg(keys; f_1(DISTINCT x_1), ...,
+// f_n(DISTINCT x_n), plain aggregates) with n >= 2 different DISTINCT
+// arguments (COUNT / SUM / AVG) gets the cost-based alternative
+//   Agg(keys; MAX(c) per output c)(UNION ALL_j Pad_j(Agg(keys; part_j)))
+// with one part per DISTINCT argument (plus one for the plain aggregates),
+// each of which the implementation can run as DISTINCT + plain aggregate
+// instead of keeping n per-group distinct sets. Every part groups the same
+// input by the same keys, so each holds exactly the same groups (the
+// re-aggregation's grouping is the original NULL-equal grouping, no join
+// re-match); `Pad_j` fills the other parts' outputs with NULL, so MAX over a
+// group sees exactly one non-padded value, the part's own result (NULL
+// stays NULL). A global aggregate yields one row per part even over empty
+// input, so COUNT = 0 / SUM = NULL survive. HAVING stays on the original.
+void SplitMultiDistinctAgg(const Bindings& bd, Memo& m, GId g, const LE& expr) {
+  const GId in_id = bd.at("input");
+  if (in_id == g || HasPred(expr) || !expr.partition_by.empty() ||
+      expr.target_list.empty() || Tagged(m, g, "split_distinct_part:")) {
+    return;
+  }
+  const auto keys = RematchableGroupKeys(m, expr);
+  if (!keys) {
+    return;
+  }
+  struct Part {
+    Str arg_id;
+    TVec targets;
+  };
+  Part plain;
+  std::vector<Part> distinct_parts;
+  StrSet names;
+  for (const Col& k : *keys) {
+    names.insert(AsciiToLower(k.name));
+  }
+  for (const NE& t : expr.target_list) {
+    if (!t.expression || t.expression->Type() != Tag::kAggregateExp ||
+        t.name.empty() || !names.insert(AsciiToLower(t.name)).second) {
+      return;
+    }
+    const auto& a = t.expression->AsAggregateExpression();
+    if (!SimpleAgg(a) || !UnionMaxLosslessAggregate(m, a)) {
+      return;
+    }
+    if (!a.Distinct() || !a.Child() ||
+        !OneOf(a.GetType(), AT::kCount, AT::kSum, AT::kAvg)) {
+      plain.targets.push_back(t);
+      continue;
+    }
+    const Str id = ExpressionIdentity(a.Child());
+    const auto it = rg::find(distinct_parts, id, &Part::arg_id);
+    if (it != distinct_parts.end()) {
+      it->targets.push_back(t);
+    } else {
+      distinct_parts.push_back(Part{.arg_id = id, .targets = {t}});
+    }
+  }
+  if (distinct_parts.size() < 2) {
+    return;
+  }
+  std::vector<Part> parts;
+  if (!plain.targets.empty()) {
+    parts.push_back(std::move(plain));
+  }
+  rg::move(distinct_parts, std::back_inserter(parts));
+  const Bld b{m, g};
+  const StrVec rels = m.Get(g).relations;
+  const Str base_tag = "split_distinct_part:" + GroupIdsTag({in_id}) +
+                       TargetListFingerprint(expr.target_list) + "|";
+  std::vector<GId> padded;
+  padded.reserve(parts.size());
+  for (size_t pi = 0; pi < parts.size(); ++pi) {
+    LE part = WithChild(expr, in_id, parts[pi].targets);
+    part.output_schema = Schema{};
+    const GId pg = b.Derive(rels, base_tag + IntegerToString(pi),
+                            std::move(part), {in_id}, true);
+    if (pg == kInvalidGroup) {
+      return;
+    }
+    TVec pad;
+    pad.reserve(keys->size() + expr.target_list.size());
+    for (const Col& k : *keys) {
+      pad.emplace_back("", ColumnValueExp(k));
+    }
+    for (const NE& t : expr.target_list) {
+      const bool own = rg::any_of(
+          parts[pi].targets, [&](const NE& pt) { return pt.name == t.name; });
+      pad.emplace_back(t.name, own ? ColumnValueExp(Col("", t.name))
+                                   : ConstantValueExp(Value()));
+    }
+    const GId padg = b.Derive(rels, base_tag + IntegerToString(pi) + ":pad",
+                              MakeLE(Op::kProjection, {pg}, {}, std::move(pad)),
+                              {in_id}, true);
+    if (padg == kInvalidGroup) {
+      return;
+    }
+    padded.push_back(padg);
+  }
+  const GId ug =
+      b.Derive(rels, base_tag + "union",
+               MakeLE(Op::kUnionAll, std::move(padded)), {in_id}, true);
+  if (ug == kInvalidGroup) {
+    return;
+  }
+  TVec fin;
+  fin.reserve(expr.target_list.size());
+  for (const NE& t : expr.target_list) {
+    fin.emplace_back(t.name, AggregateExpressionExp(
+                                 AT::kMax, ColumnValueExp(Col("", t.name))));
+  }
+  b.Emit(WithChild(expr, ug, std::move(fin)));
+}
+
 }  // namespace
 
 void RegisterAggregateAndDistinctRules(RuleSet& built) {
@@ -1730,6 +1878,7 @@ void RegisterAggregateAndDistinctRules(RuleSet& built) {
   add("self_join_agg_to_window", Projection(in), &SelfJoinAggToWin);
   add("eager_distinct_below_join", Distinct(in), &EagerDistinctBelowJoin);
   add("eager_distinct_agg_below_join", ai, &EagerDistinctAggBelowJoin);
+  add("split_multi_distinct_aggregate", ai, &SplitMultiDistinctAgg);
 }
 
 }  // namespace tinylamb::cascades::rule_detail

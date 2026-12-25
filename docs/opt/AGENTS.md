@@ -79,7 +79,7 @@ tinylamb の最適化は 3 層の独立した Rule セットで構成される
 | 層 | 定義場所 | 本数 | 役割 |
 |---|---|---|---|
 | 式書き換え `ExpressionRuleSet` | `expression/rewrite.cpp` の `ExpressionRuleSet::Default()` | 54 | 定数畳み込み・比較の正規化・ブール恒等式・SARGable 変換などスカラー式の正規化（`predicate_only` 21、`root_only` 4、`allows_param` 7、値文脈 33） |
-| 論理同値 `cascades::RuleSet` | `plan/cascades.cpp` の `RuleSet::Default()` | 17 CBO | Memo へ同値な論理式を追加(探索; うち 2 本は Wave D 単一 Memo / UNION+AGG 待ち。Stage 1a RBO 7 パス・Stage 1b `LogicalTree` RBO 17 パスは `plan/optimizer.cpp` / `plan/normalize/rbo_passes.cpp`) |
+| 論理同値 `cascades::RuleSet` | `plan/cascades.cpp` の `RuleSet::Default()` | 18 CBO | Memo へ同値な論理式を追加(探索; うち 2 本は Wave D 単一 Memo / UNION+AGG 待ち。Stage 1a RBO 7 パス・Stage 1b `LogicalTree` RBO 17 パスは `plan/optimizer.cpp` / `plan/normalize/rbo_passes.cpp`) |
 | 物理 `cascades::ImplementationRuleSet` | `plan/implementation_rules.cpp` の `DefaultImplementationRules()` | 25 | 論理式を物理プランへ実装(コスト評価の対象) |
 
 第1部で説明すべきインフラ要素:
@@ -235,9 +235,9 @@ docs/opt/
 権威ある一覧はコード。執筆順はこの分類にこだわらず、第1部で必要になる概念から
 先に解説してよい。各 Rule の進捗は 00-index.md のトラッカーで管理する。
 
-### 論理 CBO Rule(17 本)
+### 論理 CBO Rule(18 本)
 
-`join_enumeration`, `join_commutativity`, `push_projection_through_join`, `union_to_union_all_plus_distinct`, `setop_to_existence_join`, `unique_semi_to_inner`, `full_outer_join_decomposition`, `cte_inline_consumer`, `in_list_to_semi_join`, `or_to_union`, `join_disjunction_to_union_all`, `inner_join_to_semijoin_idempotent_aggs`, `eager_aggregation_over_join`, `aggregate_union_transpose`, `self_join_agg_to_window`, `eager_distinct_below_join`, `eager_distinct_agg_below_join`
+`join_enumeration`, `join_commutativity`, `push_projection_through_join`, `union_to_union_all_plus_distinct`, `setop_to_existence_join`, `unique_semi_to_inner`, `full_outer_join_decomposition`, `cte_inline_consumer`, `in_list_to_semi_join`, `or_to_union`, `join_disjunction_to_union_all`, `inner_join_to_semijoin_idempotent_aggs`, `eager_aggregation_over_join`, `aggregate_union_transpose`, `self_join_agg_to_window`, `eager_distinct_below_join`, `eager_distinct_agg_below_join`, `split_multi_distinct_aggregate`
 
 *(Stage 1a RBO 7 パス: `outer_join_reduce`, `unused_join_elim`, `scalar_and_filter_simplify`, `equivalence_class_propagate`, `order_by_normalize`, `outer_join_on_pushdown`, `disjunctive_envelope`。Stage 1b RBO 17 パス: `apply_decorrelate`, `simplify_selections_and_joins`, `outer_join_reduce_tree`, `normalize_right_outer_join`, `outer_to_anti`, `push_filter_through_ops`, `push_filter_to_scan`, `tree_equivalence_propagate`, `simplify_projections`, `simplify_aggregates`, `eliminate_redundant_distinct`, `simplify_sorts_and_limits`, `push_limit_topn_through_proj`, `push_limit_topn_through_union_all`, `push_limit_topn_through_join`, `simplify_and_schedule_windows`, `simplify_setops_unnest_cte`。)*
 

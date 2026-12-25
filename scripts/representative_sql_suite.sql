@@ -589,3 +589,8 @@ SELECT dim.region, COUNT(DISTINCT t.a), MAX(t.b)
 FROM t JOIN dim ON t.k = dim.k
 WHERE dim.w < 600
 GROUP BY dim.region;
+
+-- @query cr_split_multi_distinct_global tags=cascades,agg,distinct
+SELECT COUNT(DISTINCT g), COUNT(DISTINCT b), COUNT(*)
+FROM t
+WHERE a < 100;
