@@ -802,12 +802,18 @@ TEST(CascadesTest, PushFilterThroughLeftJoinLeftSide) {
 
 TEST(CascadesTest, PushProjectionThroughAggregationMovesProjectionBelow) {
   // Prune aggregate inputs while retaining the output projection and aliases.
+  // The aggregate reads a non-base input (here a kDistinct), whose columns
+  // scan projections cannot narrow.
   Memo memo;
   const GroupId scan = memo.Build({"a"});
+  const GroupId dist = memo.EnsureDerivedGroup({"a"}, "dist");
+  ASSERT_TRUE(memo.AddExpression(
+      dist, LogicalExpression{.operation = LogicalOperator::kDistinct,
+                              .children = {scan}}));
   const GroupId agg_group = memo.EnsureDerivedGroup({"a"}, "agg");
   ASSERT_TRUE(memo.AddExpression(
       agg_group, LogicalExpression{.operation = LogicalOperator::kAggregation,
-                                   .children = {scan},
+                                   .children = {dist},
                                    .target_list = {NamedExpression(
                                        "k", ColumnValueExp("a.x"))},
                                    .grouping_sets = {ColumnValueExp("a.x")}}));
@@ -837,7 +843,7 @@ TEST(CascadesTest, PushProjectionThroughAggregationMovesProjectionBelow) {
           for (const auto& child :
                memo.Get(aggregate.children[0]).expressions) {
             if (child.operation == LogicalOperator::kProjection &&
-                child.children == std::vector<GroupId>{scan}) {
+                child.children == std::vector<GroupId>{dist}) {
               return true;
             }
           }
@@ -845,6 +851,43 @@ TEST(CascadesTest, PushProjectionThroughAggregationMovesProjectionBelow) {
         return false;
       });
   EXPECT_TRUE(found);
+}
+
+TEST(CascadesTest, PushProjectionThroughAggregationSkipsBaseScanChild) {
+  // Over a (filtered) base scan, scan projections already narrow the columns,
+  // so no pass-through projection is inserted between the scan and the
+  // aggregate (which would block executor scan->sink fast paths).
+  Memo memo;
+  const GroupId scan = memo.Build({"a"});
+  const GroupId agg_group = memo.EnsureDerivedGroup({"a"}, "agg");
+  ASSERT_TRUE(memo.AddExpression(
+      agg_group, LogicalExpression{.operation = LogicalOperator::kAggregation,
+                                   .children = {scan},
+                                   .target_list = {NamedExpression(
+                                       "k", ColumnValueExp("a.x"))},
+                                   .grouping_sets = {ColumnValueExp("a.x")}}));
+  const GroupId root = memo.EnsureDerivedGroup({"a"}, "proj");
+  ASSERT_TRUE(memo.AddExpression(
+      root, LogicalExpression{
+                .operation = LogicalOperator::kProjection,
+                .children = {agg_group},
+                .target_list = {NamedExpression("k", ColumnValueExp("k"))}}));
+
+  const auto norm = RunRbo(memo, root);
+
+  for (GroupId g = 0; g < memo.GroupCount(); ++g) {
+    for (const auto& expression : memo.Get(g).expressions) {
+      if (expression.operation != LogicalOperator::kAggregation) {
+        continue;
+      }
+      for (const GroupId child : expression.children) {
+        for (const auto& below : memo.Get(child).expressions) {
+          EXPECT_NE(below.operation, LogicalOperator::kProjection);
+        }
+      }
+    }
+  }
+  (void)norm;
 }
 
 TEST(CascadesTest, MergeSelectionsFlattensBothPredicates) {
@@ -1955,6 +1998,10 @@ TEST(CascadesTest, PushProjectionThroughAggregationKeepsHavingColumns) {
   // SUM(t.secret) > 10)` must retain `t.secret` in `proj_below`.
   Memo memo;
   const GroupId scan = memo.Build({"t"});
+  const GroupId dist = memo.EnsureDerivedGroup({"t"}, "dist_t");
+  memo.AddExpression(dist,
+                     LogicalExpression{.operation = LogicalOperator::kDistinct,
+                                       .children = {scan}});
   const GroupId agg = memo.EnsureDerivedGroup({"t"}, "agg_with_having");
   const Expression having = BinaryExpressionExp(
       AggregateExpressionExp(AggregationType::kSum,
@@ -1963,7 +2010,7 @@ TEST(CascadesTest, PushProjectionThroughAggregationKeepsHavingColumns) {
   memo.AddExpression(
       agg, LogicalExpression{
                .operation = LogicalOperator::kAggregation,
-               .children = {scan},
+               .children = {dist},
                .predicate = having,
                .target_list = {
                    NamedExpression("g", ColumnValueExp(ColumnName("t", "g"))),
@@ -1990,7 +2037,7 @@ TEST(CascadesTest, PushProjectionThroughAggregationKeepsHavingColumns) {
     }
     for (const auto& cand_agg : memo.Get(expr.children[0]).expressions) {
       if (cand_agg.operation != LogicalOperator::kAggregation ||
-          cand_agg.children.size() != 1 || cand_agg.children[0] == scan) {
+          cand_agg.children.size() != 1 || cand_agg.children[0] == dist) {
         continue;
       }
       for (const auto& below : memo.Get(cand_agg.children[0]).expressions) {

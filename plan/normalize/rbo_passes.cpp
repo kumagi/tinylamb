@@ -4561,6 +4561,37 @@ size_t MergeAdjacentProjectionsRec(
   return rw;
 }
 
+// True when `n` is a tree of base-table scans combined only by filters and
+// joins. Every column such a tree emits is already narrowed by the scan
+// projections (`BuildLogicalScanProjections`) and by join output pruning, so a
+// bare pass-through projection above it prunes nothing and only adds a
+// pipeline operator between the scan/probe source and the consuming sink.
+bool IsFilteredBaseJoinTree(const LogicalNode& n,  // NOLINT(misc-no-recursion)
+                            size_t depth = 0) {
+  if (depth > 64 || n.sample_barrier) {
+    return false;
+  }
+  switch (n.expr.operation) {
+    case LO::kScan:
+      return n.kids.empty();
+    case LO::kSelection:
+    case LO::kJoin:
+    case LO::kOuterJoin:
+    case LO::kSemiJoin:
+    case LO::kAntiJoin:
+    case LO::kCrossJoin:
+      if (n.kids.empty() || !n.expr.target_list.empty() ||
+          n.expr.output_schema.ColumnCount() != 0) {
+        return false;
+      }
+      return rg::all_of(n.kids, [&](const NodePtr& k) {
+        return k != nullptr && IsFilteredBaseJoinTree(*k, depth + 1);
+      });
+    default:
+      return false;
+  }
+}
+
 size_t SimplifyProjectionsRec(const Memo& m,
                               NodePtr& node) {  // NOLINT(misc-no-recursion)
   if (!node || node->expr.operation == LO::kEmpty) {
@@ -4693,6 +4724,7 @@ size_t SimplifyProjectionsRec(const Memo& m,
       !node->expr.target_list.empty() &&
       (child.rbo_flags & kRboProjBelowAggPushed) == 0 &&
       !child.kids[0]->tag_hint.starts_with("proj_below_agg:") &&
+      !IsFilteredBaseJoinTree(*child.kids[0]) &&
       rg::all_of(node->expr.target_list,
                  [](const NE& t) { return rd::IsCol(t.expression); })) {
     const LE& agg = child.expr;
