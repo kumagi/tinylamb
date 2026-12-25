@@ -733,6 +733,32 @@ class SharedOrcJitEngine {
   return 0U;
 }
 
+// Target-natural explicit SIMD lane width for `elem_bits` in {8, 16, 32, 64}
+// (C4 narrow-width SIMD, AVX2/AVX-512BW/NEON symmetric). Always returns a
+// power-of-2 divisor of 64 matching `EmitLoopRegion<W>`.
+[[nodiscard]] inline unsigned SimdLaneWidthForBits(
+    llvm::StringRef features, uint8_t elem_bits,
+    uint16_t prefer_bits = 0) noexcept {
+  const bool allow_512 = (prefer_bits != 256U);
+  unsigned vec_bits = 128U;
+  if (elem_bits <= 16U) {
+    if (allow_512 && features.contains("+avx512bw")) {
+      vec_bits = 512U;
+    } else if (features.contains("+avx2")) {
+      vec_bits = 256U;
+    }
+  } else {
+    if (allow_512 && features.contains("+avx512f")) {
+      vec_bits = 512U;
+    } else if (features.contains("+avx2")) {
+      vec_bits = 256U;
+    }
+  }
+  const unsigned bits =
+      elem_bits == 8U || elem_bits == 16U || elem_bits == 32U ? elem_bits : 64U;
+  return vec_bits / bits;
+}
+
 inline llvm::Function* IntrinsicDecl(llvm::Module* module,
                                      llvm::Intrinsic::ID id,
                                      llvm::ArrayRef<llvm::Type*> tys) {

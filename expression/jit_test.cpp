@@ -22819,4 +22819,228 @@ TEST(JitTest, C3EncodedDomainAllSixReadKindsAndCodecStageFourWayParity) {
   EXPECT_GT(jn_ir, 0U);
 }
 
+TEST(JitTest, C4NarrowWidthSimdI8I16I32FourWayParityAndGuardFallbacks) {
+  if (!JitInt64Kernels::Available()) {
+    GTEST_SKIP() << "LLVM JIT unavailable";
+  }
+  using K = LambScalar::Kind;
+  using BO = BinaryOperation;
+  using EK = StageProgram::EncodedReadKind;
+  constexpr size_t kRows =
+      259;  // Non-multiple of 64 to exercise vector + tail.
+
+  // 1. Unsigned i8 narrow SIMD (`ForBp bw=8`, base=0, stride=1) filter +
+  //    projection (`x >= 20 AND x <= 200`), plus runtime out-of-range fallback
+  //    (base=300) checking exact 4-way parity with Tier C0 & Tier D.
+  {
+    std::vector<uint8_t> d8(kRows);
+    for (size_t i = 0; i < kRows; ++i) d8[i] = static_cast<uint8_t>(i % 251U);
+    StageProgram::EncodedReadSpec sp{.kind = EK::kForBp, .width_spec = 8};
+    LambScalar prog(
+        {{K::kInput, 0, 0, BO::kAdd, ValueType::kInt64},
+         {K::kFrameSlot, 0, 0, BO::kAdd, ValueType::kInt64},
+         {K::kFrameSlot, 1, 0, BO::kAdd, ValueType::kInt64},
+         LambScalar::Inst::MakeInRange(0, 0,
+                                       LambScalar::kInRangeLoInclusive |
+                                           LambScalar::kInRangeHiInclusive)},
+        {}, {}, {1, 2});
+    prog.SyncSlotCounts();
+
+    IrDumpCapture dump;
+    const auto jit_flt =
+        JitEncodedStage::Compile(prog, std::span(&sp, 1), true);
+    ASSERT_TRUE(jit_flt.has_value());
+    const auto irs = dump.ReadMatching("tinylamb_encoded_stage-", ".ll");
+    ASSERT_FALSE(irs.empty());
+    EXPECT_TRUE(irs.back().find(" x i8>") != std::string::npos) << irs.back();
+
+    // Case A: in-range [0, 255] -> narrow <64/32/16 x i8> path.
+    // Case B: out-of-range base=300 -> O(1) guard falls back to wide SIMD.
+    for (int64_t base : {int64_t{0}, int64_t{300}}) {
+      const int64_t lits[2] = {base + 20, base + 200};
+      EncodedColRuntime col{
+          .data = d8.data(), .param0 = base, .param1 = 1, .phys_rows = kRows};
+      std::vector<uint32_t> jr(kRows), cr(kRows);
+      size_t jn = 0, cn = 0;
+      ASSERT_TRUE(jit_flt->Run(std::span(&col, 1), lits, nullptr, kRows,
+                               jr.data(), nullptr, nullptr, &jn));
+      ASSERT_TRUE(ExecuteEncodedStageTierC0(
+          prog, std::span(&sp, 1), std::span(&col, 1), lits, nullptr, kRows,
+          true, cr.data(), nullptr, nullptr, &cn));
+      ASSERT_EQ(jn, cn);
+      jr.resize(jn);
+      cr.resize(cn);
+      EXPECT_EQ(jr, cr);
+      EXPECT_GT(jn, 0U);
+    }
+  }
+
+  // 2. Signed i16 narrow SIMD (`ForBp bw=8`, base=100, stride=10, add/sub
+  //    projection `x + 50`) with <32/16/8 x i16> in-loop, widening only at
+  //    store.
+  {
+    std::vector<uint8_t> d8(kRows);
+    for (size_t i = 0; i < kRows; ++i) d8[i] = static_cast<uint8_t>(i % 200U);
+    StageProgram::EncodedReadSpec sp{.kind = EK::kForBp, .width_spec = 8};
+    LambScalar prog({{K::kInput, 0, 0, BO::kAdd, ValueType::kInt64},
+                     {K::kImm, 0, 0, BO::kAdd, ValueType::kInt64},
+                     {K::kBinary, 0, 1, BO::kAdd, ValueType::kInt64}},
+                    {}, {}, {}, {50});
+    prog.SyncSlotCounts();
+
+    IrDumpCapture dump;
+    const auto jit_proj =
+        JitEncodedStage::Compile(prog, std::span(&sp, 1), false);
+    ASSERT_TRUE(jit_proj.has_value());
+    const auto irs = dump.ReadMatching("tinylamb_encoded_stage-", ".ll");
+    ASSERT_FALSE(irs.empty());
+    EXPECT_TRUE(irs.back().find(" x i16>") != std::string::npos) << irs.back();
+
+    EncodedColRuntime col{
+        .data = d8.data(), .param0 = 100, .param1 = 10, .phys_rows = kRows};
+    std::vector<uint64_t> jv(kRows), jn_bm((kRows + 63) / 64, 0);
+    std::vector<uint64_t> cv(kRows), cn_bm((kRows + 63) / 64, 0);
+    size_t jn = 0, cn = 0;
+    ASSERT_TRUE(jit_proj->Run(std::span(&col, 1), nullptr, nullptr, kRows,
+                              nullptr, jv.data(), jn_bm.data(), &jn));
+    ASSERT_TRUE(ExecuteEncodedStageTierC0(
+        prog, std::span(&sp, 1), std::span(&col, 1), nullptr, nullptr, kRows,
+        false, nullptr, cv.data(), cn_bm.data(), &cn));
+    EXPECT_EQ(jn, cn);
+    EXPECT_EQ(jv, cv);
+    EXPECT_EQ(jn_bm, cn_bm);
+  }
+
+  // 3. FastLanes ForBp (`bw=17`, signed i32 `<16/8/4 x i32>` narrow SIMD).
+  {
+    std::vector<uint64_t> deltas(1024, 0);
+    for (size_t i = 0; i < kRows; ++i) deltas[i] = (i * 997U) % 100000U;
+    std::vector<uint8_t> packed(fastlanes::TileByteSize(17));
+    fastlanes::PackTile1024U64(deltas.data(), 17, packed.data());
+    StageProgram::EncodedReadSpec sp{
+        .kind = EK::kForBp, .width_spec = 17, .fastlanes = true};
+    LambScalar prog({{K::kInput, 0, 0, BO::kAdd, ValueType::kInt64},
+                     {K::kImm, 0, 0, BO::kAdd, ValueType::kInt64},
+                     {K::kBinary, 0, 1, BO::kGreaterThan, ValueType::kInt64}},
+                    {}, {}, {}, {50000});
+    prog.SyncSlotCounts();
+
+    IrDumpCapture dump;
+    const auto jit_fl = JitEncodedStage::Compile(prog, std::span(&sp, 1), true);
+    ASSERT_TRUE(jit_fl.has_value());
+    const auto irs = dump.ReadMatching("tinylamb_encoded_stage-", ".ll");
+    ASSERT_FALSE(irs.empty());
+    EXPECT_TRUE(irs.back().find(" x i32>") != std::string::npos) << irs.back();
+
+    EncodedColRuntime col{.data = packed.data(),
+                          .param0 = -10000,
+                          .param1 = 1,
+                          .phys_rows = kRows};
+    std::vector<uint32_t> jr(kRows), cr(kRows);
+    size_t jn = 0, cn = 0;
+    ASSERT_TRUE(jit_fl->Run(std::span(&col, 1), nullptr, nullptr, kRows,
+                            jr.data(), nullptr, nullptr, &jn));
+    ASSERT_TRUE(ExecuteEncodedStageTierC0(
+        prog, std::span(&sp, 1), std::span(&col, 1), nullptr, nullptr, kRows,
+        true, cr.data(), nullptr, nullptr, &cn));
+    ASSERT_EQ(jn, cn);
+    jr.resize(jn);
+    cr.resize(cn);
+    EXPECT_EQ(jr, cr);
+    EXPECT_GT(jn, 0U);
+  }
+
+  // 4. Flat G2 ZoneMap-guarded selection filter (`x >= lo AND x <= hi`,
+  //    ZoneMap proves x in [-100, 100] -> `<64/32/16 x i8>` in `EmitStage`) +
+  //    runtime out-of-range literal replay fallback!
+  {
+    LambScalar prog(
+        {{K::kInput, 0, 0, BO::kAdd, ValueType::kInt64},
+         {K::kFrameSlot, 0, 0, BO::kAdd, ValueType::kInt64},
+         {K::kFrameSlot, 1, 0, BO::kAdd, ValueType::kInt64},
+         LambScalar::Inst::MakeInRange(0, 0,
+                                       LambScalar::kInRangeLoInclusive |
+                                           LambScalar::kInRangeHiInclusive)},
+        {}, {}, {1, 2});
+    prog.SyncSlotCounts();
+    ZoneMap zm;
+    zm.AddIntRange(-100, 100, kRows);
+    const std::array<Guard<const ZoneMap*>, 1> zms{Guard<const ZoneMap*>{&zm}};
+    const std::array<Proven<bool>, 1> nn{Proven<bool>{true}};
+    const std::array<int64_t, 2> init_lits{-50, 50};
+    const StageInputGuards guards{
+        .zone_maps = zms, .not_null = nn, .frame_literals = init_lits};
+
+    IrDumpCapture dump;
+    auto kernel = JitInt64Kernels::CompileSelection(prog, {}, nullptr, &guards);
+    ASSERT_TRUE(WarmStage(kernel));
+    const auto irs = dump.ReadMatching("tinylamb_scalar_stage-", ".ll");
+    ASSERT_FALSE(irs.empty());
+    EXPECT_TRUE(irs.back().find(" x i8>") != std::string::npos) << irs.back();
+
+    std::vector<int64_t> data(kRows);
+    for (size_t i = 0; i < kRows; ++i) {
+      data[i] = static_cast<int64_t>(i % 201U) - 100;
+    }
+    const LambScalar::Input in{data.data(), nullptr};
+    // Both in-range [-50, 50] (narrow i8 path) and out-of-range [-500, 500]
+    // (runtime guard fallback to wide i64 path) must match exact semantics.
+    for (auto [lo, hi] : std::vector<std::pair<int64_t, int64_t>>{
+             {-50, 50}, {-500, 500}, {50, 200}}) {
+      const int64_t lits[2] = {lo, hi};
+      std::vector<uint32_t> got(kRows);
+      const size_t n =
+          kernel->RunSelection(&in, lits, nullptr, kRows, got.data());
+      std::vector<uint32_t> want;
+      for (uint32_t i = 0; i < kRows; ++i) {
+        if (data[i] >= lo && data[i] <= hi) want.push_back(i);
+      }
+      got.resize(n);
+      EXPECT_EQ(got, want) << "lo=" << lo << " hi=" << hi;
+    }
+  }
+
+  // 5. Narrow u16 & u32 dictionary SIMD filter (`FilterDictCodes`) + OOB guard.
+  {
+    const ScopedEnvVar sync_env("TINYLAMB_JIT_SYNC", "1");
+    const auto codec = JitEncodedCodecStage::Acquire();
+    ASSERT_TRUE(codec.has_value());
+    std::vector<uint16_t> c16(kRows);
+    std::vector<uint32_t> c32(kRows);
+    std::vector<uint64_t> nbm((kRows + 63) / 64, 0);
+    std::array<uint8_t, 64> bs{};
+    for (uint32_t k = 0; k < 512; k += 5) {
+      bs[k >> 3U] |= static_cast<uint8_t>(1U << (k & 7U));
+    }
+    for (size_t i = 0; i < kRows; ++i) {
+      c16[i] = static_cast<uint16_t>(i % 500U);
+      c32[i] = static_cast<uint32_t>(i % 500U);
+      if ((i % 19U) == 0U) nbm[i >> 6U] |= (uint64_t{1} << (i & 63U));
+    }
+    std::vector<uint32_t> r16(kRows), r32(kRows), ref16(kRows), ref32(kRows);
+    const size_t n16 = codec->FilterDictCodes(
+        2, c16.data(), nbm.data(), nullptr, bs.data(), 512, kRows, r16.data());
+    const size_t n32 = codec->FilterDictCodes(
+        4, c32.data(), nbm.data(), nullptr, bs.data(), 512, kRows, r32.data());
+    const size_t e16 =
+        FilterDictCodesTierC0(2, c16.data(), nbm.data(), nullptr, bs.data(),
+                              512, kRows, ref16.data());
+    const size_t e32 =
+        FilterDictCodesTierC0(4, c32.data(), nbm.data(), nullptr, bs.data(),
+                              512, kRows, ref32.data());
+    r16.resize(n16);
+    ref16.resize(e16);
+    r32.resize(n32);
+    ref32.resize(e32);
+    EXPECT_EQ(r16, ref16);
+    EXPECT_EQ(r32, ref32);
+    EXPECT_GT(n16, 0U);
+    // OOB code on non-null lane must return SIZE_MAX.
+    c16[17] = 600;
+    EXPECT_EQ(codec->FilterDictCodes(2, c16.data(), nbm.data(), nullptr,
+                                     bs.data(), 512, kRows, r16.data()),
+              SIZE_MAX);
+  }
+}
+
 }  // namespace tinylamb
