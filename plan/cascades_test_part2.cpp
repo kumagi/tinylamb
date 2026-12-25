@@ -754,28 +754,59 @@ TEST(CascadesTest, OuterToAntiJoinPreservesLeftResidualConjunct) {
                                        .children = {outer_join_group},
                                        .predicate = residual});
 
+  {
+    Memo iso_memo = memo;
+    normalize::RboOptions iso_opts;
+    iso_opts.disabled_passes = {"push_filter_through_ops"};
+    const normalize::NormalizedMemoRoot norm =
+        RunRbo(iso_memo, sel_group, iso_opts);
+    EXPECT_TRUE(RboPassFired(norm, "outer_to_anti"));
+
+    const auto& exprs = iso_memo.Get(norm.root).expressions;
+    const bool found_bare_anti =
+        std::ranges::any_of(exprs, [](const LogicalExpression& expr) {
+          return expr.operation == LogicalOperator::kAntiJoin;
+        });
+    EXPECT_FALSE(found_bare_anti);
+    const bool found_filtered_anti =
+        std::ranges::any_of(exprs, [&](const LogicalExpression& expr) {
+          if (expr.operation != LogicalOperator::kSelection ||
+              expr.children.size() != 1 || !expr.predicate ||
+              !*expr.predicate) {
+            return false;
+          }
+          return std::ranges::any_of(iso_memo.Get(expr.children[0]).expressions,
+                                     [](const LogicalExpression& child_expr) {
+                                       return child_expr.operation ==
+                                              LogicalOperator::kAntiJoin;
+                                     });
+        });
+    EXPECT_TRUE(found_filtered_anti);
+  }
+
+  // With push_filter_through_ops enabled, the left residual conjunct pushes
+  // below AntiJoin onto the left child (`t1.x = 5`).
   const normalize::NormalizedMemoRoot norm = RunRbo(memo, sel_group);
   EXPECT_TRUE(RboPassFired(norm, "outer_to_anti"));
-
-  const auto& exprs = memo.Get(norm.root).expressions;
-  const bool found_bare_anti =
-      std::ranges::any_of(exprs, [](const LogicalExpression& expr) {
-        return expr.operation == LogicalOperator::kAntiJoin;
-      });
-  EXPECT_FALSE(found_bare_anti);
-  const bool found_filtered_anti =
-      std::ranges::any_of(exprs, [&](const LogicalExpression& expr) {
-        if (expr.operation != LogicalOperator::kSelection ||
-            expr.children.size() != 1 || !expr.predicate || !*expr.predicate) {
+  EXPECT_TRUE(RboPassFired(norm, "push_filter_through_ops"));
+  const bool pushed_below_anti = std::ranges::any_of(
+      memo.Get(norm.root).expressions, [&](const LogicalExpression& expr) {
+        if (expr.operation != LogicalOperator::kAntiJoin ||
+            expr.children.size() != 2) {
           return false;
         }
-        return std::ranges::any_of(memo.Get(expr.children[0]).expressions,
-                                   [](const LogicalExpression& child_expr) {
-                                     return child_expr.operation ==
-                                            LogicalOperator::kAntiJoin;
-                                   });
+        const Group& lg = memo.Get(expr.children[0]);
+        return (lg.filter &&
+                lg.filter->ToString().find("t1.x") != std::string::npos) ||
+               std::ranges::any_of(
+                   lg.expressions, [](const LogicalExpression& le) {
+                     return le.operation == LogicalOperator::kSelection &&
+                            le.predicate && *le.predicate &&
+                            (*le.predicate)->ToString().find("t1.x") !=
+                                std::string::npos;
+                   });
       });
-  EXPECT_TRUE(found_filtered_anti);
+  EXPECT_TRUE(pushed_below_anti);
 }
 
 TEST(CascadesTest, RightToLeftOuterJoinRewrite) {

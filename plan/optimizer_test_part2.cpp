@@ -1060,6 +1060,7 @@ TEST_F(OptimizerTest, FilteredSelfJoinStillPlansThroughTheIndexNestedLoop) {
 
   OptimizerOptions options = OptimizerOptions::Default();
   options.disabled_implementation_rules = {"hash_join", "nested_loop_join"};
+  options.disabled_rbo_passes = {"simplify_selections_and_joins"};
   ASSIGN_OR_ASSERT_FAIL(Plan, plan,
                         Optimizer::Optimize(query, context, options));
   std::ostringstream dump;
@@ -1101,6 +1102,7 @@ TEST_F(OptimizerTest, AliasedSelfJoinCanUseIndexNestedLoop) {
 
   OptimizerOptions options = OptimizerOptions::Default();
   options.disabled_implementation_rules = {"hash_join", "nested_loop_join"};
+  options.disabled_rbo_passes = {"simplify_selections_and_joins"};
   ASSIGN_OR_ASSERT_FAIL(Plan, plan,
                         Optimizer::Optimize(query, context, options));
   std::ostringstream dump;

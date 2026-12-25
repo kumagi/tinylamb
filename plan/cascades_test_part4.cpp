@@ -1332,7 +1332,12 @@ TEST(CascadesTest, OuterJoinRightSelfEqualityDoesNotCertifyLeftCandidateKey) {
                      LogicalExpression{.operation = LogicalOperator::kDistinct,
                                        .children = {proj_group}});
 
-  const auto norm = RunRbo(memo, dist_group);
+  // Keep the unused outer join intact so this test specifically exercises
+  // `oj_group.logical_properties.candidate_keys` and
+  // `eliminate_redundant_distinct` over a fan-out LEFT JOIN.
+  normalize::RboOptions rbo_opts;
+  rbo_opts.disabled_passes = {"simplify_selections_and_joins"};
+  const auto norm = RunRbo(memo, dist_group, rbo_opts);
   EXPECT_FALSE(RboPassFired(norm, "eliminate_redundant_distinct"));
   memo.EnsureLogicalProperties(oj_group);
   SearchEngine search(std::move(memo), RuleSet::Default());
@@ -1462,7 +1467,12 @@ TEST(CascadesTest, DistinctOverGroupByRefusesWhenComputedGroupingKeyDropped) {
                      LogicalExpression{.operation = LogicalOperator::kDistinct,
                                        .children = {agg_group}});
 
-  const auto norm = RunRbo(memo, dist_group);
+  // Keep the unused outer join intact so this test specifically exercises
+  // `oj_group.logical_properties.candidate_keys` and
+  // `eliminate_redundant_distinct` over a fan-out LEFT JOIN.
+  normalize::RboOptions rbo_opts;
+  rbo_opts.disabled_passes = {"simplify_selections_and_joins"};
+  const auto norm = RunRbo(memo, dist_group, rbo_opts);
   EXPECT_FALSE(RboPassFired(norm, "eliminate_redundant_distinct"));
   SearchEngine search(std::move(memo), RuleSet::Default());
   search.ExploreForTest(norm.root);
@@ -4717,7 +4727,13 @@ TEST(CascadesTest, SplitSelectionAndInferJoinPredicatesRespectBarriers) {
                                        BinaryOperation::kEquals,
                                        ColumnValueExp("c.id")),
                    BinaryOperation::kAnd, EqExp("c.id", Value(int64_t{5})))}));
-  const auto onorm = RunRbo(om, top, {}, /*allow_strengthen_base_scans=*/true);
+  // Disable outer_join_reduce_tree so `oj` remains an outer join instead of
+  // being top-down reduced by `b.id = c.id`; infer_join_predicates must not
+  // push across a live outer join barrier.
+  normalize::RboOptions barrier_opts;
+  barrier_opts.disabled_passes = {"outer_join_reduce_tree"};
+  const auto onorm =
+      RunRbo(om, top, barrier_opts, /*allow_strengthen_base_scans=*/true);
   EXPECT_FALSE(RboPassFired(onorm, "tree_equivalence_propagate"));
   EXPECT_EQ(om.Get(gb).filter, nullptr);
 }
@@ -9618,6 +9634,316 @@ TEST(CascadesTest,
   EXPECT_DOUBLE_EQ(cyclic_best->cost, 45.0);
   EXPECT_EQ(cyclic_pruned, 0U);
   ASSERT_SUCCESS(ctx_tx.Abort());
+}
+
+TEST(CascadesTest, Stage1bPushFilterThroughSemiAntiAndLeftJoinOnRhs) {
+  Memo memo;
+  (void)memo.Build({"a", "b"});
+  memo.SetTableSchemas({{"a", Schema("a", {Column("id", ValueType::kInt64),
+                                           Column("v", ValueType::kInt64)})},
+                        {"b", Schema("b", {Column("id", ValueType::kInt64),
+                                           Column("w", ValueType::kInt64)})}});
+
+  // 1) LEFT JOIN ON-clause RHS filter pushes onto right child (`b.w > 10`).
+  {
+    auto tree = normalize::LogicalTree{
+        .root = normalize::MakeLogicalNode(
+            LogicalExpression{
+                .operation = LogicalOperator::kOuterJoin,
+                .predicate = BinaryExpressionExp(
+                    BinaryExpressionExp(ColumnValueExp("a.id"),
+                                        BinaryOperation::kEquals,
+                                        ColumnValueExp("b.id")),
+                    BinaryOperation::kAnd,
+                    BinaryExpressionExp(ColumnValueExp("b.w"),
+                                        BinaryOperation::kGreaterThan,
+                                        ConstantValueExp(Value(int64_t{10})))),
+                .join_type = 0},
+            [] {
+              std::vector<std::unique_ptr<normalize::LogicalNode>> k;
+              k.push_back(normalize::MakeLogicalNode(
+                  LogicalExpression{.operation = LogicalOperator::kScan,
+                                    .table = "a"},
+                  {}, {"a"}));
+              k.push_back(normalize::MakeLogicalNode(
+                  LogicalExpression{.operation = LogicalOperator::kScan,
+                                    .table = "b"},
+                  {}, {"b"}));
+              return k;
+            }(),
+            {"a", "b"}),
+        .context_memo = &memo};
+
+    ASSIGN_OR_ASSERT_FAIL(std::vector<normalize::PassStats>, rbo_stats,
+                          normalize::NormalizeLogicalTree(tree));
+    EXPECT_TRUE(std::ranges::any_of(rbo_stats, [](const auto& ps) {
+      return ps.name == "push_filter_through_ops" && ps.rewrites > 0;
+    }));
+    ASSERT_EQ(tree.root->expr.operation, LogicalOperator::kOuterJoin);
+    ASSERT_TRUE(tree.root->expr.predicate.has_value());
+    EXPECT_EQ((*tree.root->expr.predicate)->ToString().find("b.w"),
+              std::string::npos);
+    ASSERT_TRUE(tree.root->kids[1]->scan_filter != nullptr);
+    EXPECT_NE(tree.root->kids[1]->scan_filter->ToString().find("b.w > 10"),
+              std::string::npos);
+  }
+
+  // 2) Selection L-only filter pushes below SemiJoin, and ON R-only filter
+  //    pushes onto SemiJoin's right child; NullAwareAnti pushes L-only filter
+  //    to left child without touching its ON predicate.
+  for (bool is_naa : {false, true}) {
+    auto join = normalize::MakeLogicalNode(
+        LogicalExpression{
+            .operation = is_naa ? LogicalOperator::kAntiJoin
+                                : LogicalOperator::kSemiJoin,
+            .predicate = BinaryExpressionExp(
+                BinaryExpressionExp(ColumnValueExp("a.id"),
+                                    BinaryOperation::kEquals,
+                                    ColumnValueExp("b.id")),
+                BinaryOperation::kAnd,
+                BinaryExpressionExp(ColumnValueExp("b.w"),
+                                    BinaryOperation::kGreaterThan,
+                                    ConstantValueExp(Value(int64_t{5})))),
+            .join_type = is_naa ? static_cast<uint8_t>(JoinKind::kNullAwareAnti)
+                                : uint8_t{0}},
+        [] {
+          std::vector<std::unique_ptr<normalize::LogicalNode>> k;
+          k.push_back(normalize::MakeLogicalNode(
+              LogicalExpression{.operation = LogicalOperator::kScan,
+                                .table = "a"},
+              {}, {"a"}));
+          k.push_back(normalize::MakeLogicalNode(
+              LogicalExpression{.operation = LogicalOperator::kScan,
+                                .table = "b"},
+              {}, {"b"}));
+          return k;
+        }(),
+        {"a", "b"});
+    auto sel = normalize::MakeUnaryLogicalNode(
+        LogicalExpression{.operation = LogicalOperator::kSelection,
+                          .predicate = BinaryExpressionExp(
+                              ColumnValueExp("a.v"), BinaryOperation::kEquals,
+                              ConstantValueExp(Value(int64_t{7})))},
+        std::move(join));
+    normalize::LogicalTree tree{.root = std::move(sel), .context_memo = &memo};
+
+    ASSIGN_OR_ASSERT_FAIL(std::vector<normalize::PassStats>, rbo_stats,
+                          normalize::NormalizeLogicalTree(tree));
+    (void)rbo_stats;
+    ASSERT_EQ(tree.root->expr.operation,
+              is_naa ? LogicalOperator::kAntiJoin : LogicalOperator::kSemiJoin);
+    ASSERT_TRUE(tree.root->kids[0]->scan_filter != nullptr);
+    EXPECT_NE(tree.root->kids[0]->scan_filter->ToString().find("a.v = 7"),
+              std::string::npos);
+    if (!is_naa) {
+      ASSERT_TRUE(tree.root->kids[1]->scan_filter != nullptr);
+      EXPECT_NE(tree.root->kids[1]->scan_filter->ToString().find("b.w > 5"),
+                std::string::npos);
+    } else {
+      EXPECT_EQ(tree.root->kids[1]->scan_filter, nullptr);
+    }
+  }
+}
+
+TEST(CascadesTest, Stage1bMultiTurnOuterJoinReductionAndTransitiveEdges) {
+  Memo memo;
+  (void)memo.Build({"a", "b", "c"});
+  memo.SetTableSchemas({{"a", Schema("a", {Column("id", ValueType::kInt64),
+                                           Column("k", ValueType::kInt64)})},
+                        {"b", Schema("b", {Column("id", ValueType::kInt64),
+                                           Column("k", ValueType::kInt64)})},
+                        {"c", Schema("c", {Column("k", ValueType::kInt64),
+                                           Column("v", ValueType::kInt64)})}});
+
+  // ((a LEFT JOIN b ON a.id = b.id) LEFT JOIN c ON b.k = c.k) WHERE c.v > 0:
+  // outer WHERE rejects nulls on `c` -> outer LEFT becomes INNER, exposing
+  // `b.k = c.k` which rejects nulls on `b` -> inner LEFT becomes INNER too.
+  {
+    std::vector<std::unique_ptr<normalize::LogicalNode>> ab_kids;
+    ab_kids.push_back(normalize::MakeLogicalNode(
+        LogicalExpression{.operation = LogicalOperator::kScan, .table = "a"},
+        {}, {"a"}));
+    ab_kids.push_back(normalize::MakeLogicalNode(
+        LogicalExpression{.operation = LogicalOperator::kScan, .table = "b"},
+        {}, {"b"}));
+    auto ab = normalize::MakeLogicalNode(
+        LogicalExpression{.operation = LogicalOperator::kOuterJoin,
+                          .predicate = BinaryExpressionExp(
+                              ColumnValueExp("a.id"), BinaryOperation::kEquals,
+                              ColumnValueExp("b.id")),
+                          .join_type = 0},
+        std::move(ab_kids), {"a", "b"});
+    std::vector<std::unique_ptr<normalize::LogicalNode>> abc_kids;
+    abc_kids.push_back(std::move(ab));
+    abc_kids.push_back(normalize::MakeLogicalNode(
+        LogicalExpression{.operation = LogicalOperator::kScan, .table = "c"},
+        {}, {"c"}));
+    auto abc = normalize::MakeLogicalNode(
+        LogicalExpression{.operation = LogicalOperator::kOuterJoin,
+                          .predicate = BinaryExpressionExp(
+                              ColumnValueExp("b.k"), BinaryOperation::kEquals,
+                              ColumnValueExp("c.k")),
+                          .join_type = 0},
+        std::move(abc_kids), {"a", "b", "c"});
+    auto sel = normalize::MakeUnaryLogicalNode(
+        LogicalExpression{
+            .operation = LogicalOperator::kSelection,
+            .predicate = BinaryExpressionExp(
+                ColumnValueExp("c.v"), BinaryOperation::kGreaterThan,
+                ConstantValueExp(Value(int64_t{0})))},
+        std::move(abc));
+    normalize::LogicalTree tree{.root = std::move(sel), .context_memo = &memo};
+
+    ASSIGN_OR_ASSERT_FAIL(std::vector<normalize::PassStats>, rbo_stats,
+                          normalize::NormalizeLogicalTree(tree));
+    EXPECT_TRUE(std::ranges::any_of(rbo_stats, [](const auto& ps) {
+      return ps.name == "outer_join_reduce_tree" && ps.rewrites >= 2;
+    }));
+    ASSERT_EQ(tree.root->expr.operation, LogicalOperator::kJoin);
+    ASSERT_EQ(tree.root->kids[0]->expr.operation, LogicalOperator::kJoin);
+  }
+
+  // Transitive equi-join edge synthesis: (a JOIN b ON a.k = b.k) JOIN c ON
+  // b.k = c.k synthesizes `a.k = c.k` onto the top join.
+  {
+    std::vector<std::unique_ptr<normalize::LogicalNode>> ab_kids;
+    ab_kids.push_back(normalize::MakeLogicalNode(
+        LogicalExpression{.operation = LogicalOperator::kScan, .table = "a"},
+        {}, {"a"}));
+    ab_kids.push_back(normalize::MakeLogicalNode(
+        LogicalExpression{.operation = LogicalOperator::kScan, .table = "b"},
+        {}, {"b"}));
+    auto ab = normalize::MakeLogicalNode(
+        LogicalExpression{.operation = LogicalOperator::kJoin,
+                          .predicate = BinaryExpressionExp(
+                              ColumnValueExp("a.k"), BinaryOperation::kEquals,
+                              ColumnValueExp("b.k"))},
+        std::move(ab_kids), {"a", "b"});
+    std::vector<std::unique_ptr<normalize::LogicalNode>> abc_kids;
+    abc_kids.push_back(std::move(ab));
+    abc_kids.push_back(normalize::MakeLogicalNode(
+        LogicalExpression{.operation = LogicalOperator::kScan, .table = "c"},
+        {}, {"c"}));
+    auto abc = normalize::MakeLogicalNode(
+        LogicalExpression{.operation = LogicalOperator::kJoin,
+                          .predicate = BinaryExpressionExp(
+                              ColumnValueExp("b.k"), BinaryOperation::kEquals,
+                              ColumnValueExp("c.k"))},
+        std::move(abc_kids), {"a", "b", "c"});
+    normalize::LogicalTree tree{.root = std::move(abc), .context_memo = &memo};
+
+    ASSIGN_OR_ASSERT_FAIL(std::vector<normalize::PassStats>, rbo_stats,
+                          normalize::NormalizeLogicalTree(tree));
+    EXPECT_TRUE(std::ranges::any_of(rbo_stats, [](const auto& ps) {
+      return ps.name == "tree_equivalence_propagate" && ps.rewrites > 0;
+    }));
+    ASSERT_EQ(tree.root->expr.operation, LogicalOperator::kJoin);
+    ASSERT_TRUE(tree.root->expr.predicate.has_value());
+    const std::string p = (*tree.root->expr.predicate)->ToString();
+    EXPECT_NE(p.find("a.k = c.k"), std::string::npos) << p;
+  }
+}
+
+TEST(CascadesTest, Stage1bIdempotentOuterJoinElimAndCompositePkSelfJoinRemap) {
+  Memo memo;
+  const Schema comp_sc(
+      "t", {Column("k1", ValueType::kInt64, Constraint(Constraint::kNotNull)),
+            Column("k2", ValueType::kInt64, Constraint(Constraint::kNotNull)),
+            Column("v", ValueType::kInt64)});
+  const Schema dim_sc(
+      "d", {Column("k", ValueType::kInt64), Column("x", ValueType::kInt64)});
+  memo.SetTableSchemas({{"t1", comp_sc}, {"t2", comp_sc}, {"d", dim_sc}});
+  memo.SetTableUniqueKeys({{"t1", {{"k1", "k2"}}}, {"t2", {{"k1", "k2"}}}});
+
+  // 1) Idempotent aggregate (MIN) drops unreferenced non-unique LEFT JOIN;
+  //    non-idempotent aggregate (SUM) preserves it.
+  for (bool idempotent : {true, false}) {
+    std::vector<std::unique_ptr<normalize::LogicalNode>> jkids;
+    jkids.push_back(normalize::MakeLogicalNode(
+        LogicalExpression{.operation = LogicalOperator::kScan, .table = "t1"},
+        {}, {"t1"}));
+    jkids.push_back(normalize::MakeLogicalNode(
+        LogicalExpression{.operation = LogicalOperator::kScan, .table = "d"},
+        {}, {"d"}));
+    auto oj = normalize::MakeLogicalNode(
+        LogicalExpression{.operation = LogicalOperator::kOuterJoin,
+                          .predicate = BinaryExpressionExp(
+                              ColumnValueExp("t1.k1"), BinaryOperation::kEquals,
+                              ColumnValueExp("d.k")),
+                          .join_type = 0},
+        std::move(jkids), {"t1", "d"});
+    auto agg = normalize::MakeUnaryLogicalNode(
+        LogicalExpression{
+            .operation = LogicalOperator::kAggregation,
+            .target_list = {NamedExpression(
+                "m", AggregateExpressionExp(idempotent ? AggregationType::kMin
+                                                       : AggregationType::kSum,
+                                            ColumnValueExp("t1.v"), false))},
+            .grouping_sets = {ColumnValueExp("t1.k1")}},
+        std::move(oj));
+    normalize::LogicalTree tree{.root = std::move(agg), .context_memo = &memo};
+
+    ASSIGN_OR_ASSERT_FAIL(std::vector<normalize::PassStats>, rbo_stats,
+                          normalize::NormalizeLogicalTree(tree));
+    (void)rbo_stats;
+    if (idempotent) {
+      EXPECT_EQ(tree.root->relations, (std::vector<std::string>{"t1"}));
+    } else {
+      EXPECT_EQ(tree.root->relations, (std::vector<std::string>{"d", "t1"}));
+    }
+  }
+
+  // 2) Composite-PK self-join eliminates `t2`, remaps `t2.v` -> `t1.v`, and
+  //    retains `t2`'s scan filter remapped onto `t1`; partial-PK self-join
+  //    stays intact.
+  for (bool full_pk : {true, false}) {
+    auto s1 = normalize::MakeLogicalNode(
+        LogicalExpression{.operation = LogicalOperator::kScan, .table = "t1"},
+        {}, {"t1"});
+    auto s2 = normalize::MakeLogicalNode(
+        LogicalExpression{.operation = LogicalOperator::kScan, .table = "t2"},
+        {}, {"t2"});
+    s2->scan_filter = BinaryExpressionExp(ColumnValueExp("t2.v"),
+                                          BinaryOperation::kGreaterThan,
+                                          ConstantValueExp(Value(int64_t{50})));
+    Expression jpred =
+        BinaryExpressionExp(ColumnValueExp("t1.k1"), BinaryOperation::kEquals,
+                            ColumnValueExp("t2.k1"));
+    if (full_pk) {
+      jpred = BinaryExpressionExp(
+          std::move(jpred), BinaryOperation::kAnd,
+          BinaryExpressionExp(ColumnValueExp("t1.k2"), BinaryOperation::kEquals,
+                              ColumnValueExp("t2.k2")));
+    }
+    std::vector<std::unique_ptr<normalize::LogicalNode>> jkids;
+    jkids.push_back(std::move(s1));
+    jkids.push_back(std::move(s2));
+    auto join = normalize::MakeLogicalNode(
+        LogicalExpression{.operation = LogicalOperator::kJoin,
+                          .predicate = std::move(jpred)},
+        std::move(jkids), {"t1", "t2"});
+    auto proj = normalize::MakeUnaryLogicalNode(
+        LogicalExpression{
+            .operation = LogicalOperator::kProjection,
+            .target_list = {NamedExpression("v2", ColumnValueExp("t2.v"))}},
+        std::move(join));
+    normalize::LogicalTree tree{.root = std::move(proj), .context_memo = &memo};
+
+    ASSIGN_OR_ASSERT_FAIL(std::vector<normalize::PassStats>, rbo_stats,
+                          normalize::NormalizeLogicalTree(tree));
+    (void)rbo_stats;
+    if (full_pk) {
+      EXPECT_EQ(tree.root->relations, (std::vector<std::string>{"t1"}));
+      ASSERT_EQ(tree.root->expr.operation, LogicalOperator::kProjection);
+      EXPECT_EQ(tree.root->expr.target_list[0].expression->ToString(), "t1.v");
+      ASSERT_EQ(tree.root->kids[0]->expr.operation, LogicalOperator::kScan);
+      ASSERT_TRUE(tree.root->kids[0]->scan_filter != nullptr);
+      EXPECT_NE(tree.root->kids[0]->scan_filter->ToString().find("t1.v > 50"),
+                std::string::npos);
+    } else {
+      EXPECT_EQ(tree.root->relations, (std::vector<std::string>{"t1", "t2"}));
+    }
+  }
 }
 
 }  // namespace tinylamb::cascades
