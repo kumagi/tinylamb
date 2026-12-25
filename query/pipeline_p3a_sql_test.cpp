@@ -1453,6 +1453,89 @@ TEST(PipelineRuntimeFactsSqlTest,
   ASSERT_EQ(ctx.Abort(), Status::kSuccess);
 }
 
+TEST(PipelineRuntimeFactsSqlTest,
+     FreeJoinColtCompositeKeyTriangleExecutesWithExactParity) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("p3a_fjcolt_" + RandomString()));
+  SqlEngine engine(*db);
+  auto ctx = db->BeginContext();
+  const auto exec_all = [&](std::string_view sql) -> std::vector<Row> {
+    auto res = engine.Execute(ctx, sql);
+    EXPECT_TRUE(res.HasValue()) << sql << ": " << res.GetStatus();
+    if (!res.HasValue()) return {};
+    auto rows = res.Value().Collect();
+    EXPECT_EQ(res.Value().GetStatus(), Status::kSuccess) << sql;
+    return rows;
+  };
+  exec_all(
+      "CREATE TABLE fj_r (a1 INT64, a2 INT64, b1 INT64, b2 INT64, w INT64)");
+  exec_all(
+      "CREATE TABLE fj_s (b1 INT64, b2 INT64, c1 INT64, c2 INT64, w INT64)");
+  exec_all(
+      "CREATE TABLE fj_t (c1 INT64, c2 INT64, a1 INT64, a2 INT64, w INT64)");
+  // Heavy skew star around (0, 0) plus duplicates and NULLs to verify exact
+  // COLT multi-variable trie execution (NULL-rejecting, duplicate-preserving).
+  std::string ins_r = "INSERT INTO fj_r VALUES ";
+  std::string ins_s = "INSERT INTO fj_s VALUES ";
+  std::string ins_t = "INSERT INTO fj_t VALUES ";
+  for (int i = 0; i < 60; ++i) {
+    if (i > 0) {
+      ins_r += ',';
+      ins_s += ',';
+      ins_t += ',';
+    }
+    const int v = i + 10;
+    ins_r += "(0, 0, " + std::to_string(v) + ", " + std::to_string(v * 10) +
+             ", " + std::to_string(i) + ")";
+    ins_s += "(" + std::to_string(v) + ", " + std::to_string(v * 10) +
+             ", 0, 0, " + std::to_string(i) + ")";
+    ins_t += "(0, 0, " + std::to_string(v) + ", " + std::to_string(v * 10) +
+             ", " + std::to_string(i) + ")";
+  }
+  // Real triangles with duplicates + NULL rows that must not match.
+  ins_r += ",(1, 10, 2, 20, 100),(1, 10, 2, 20, 101),(NULL, 10, 2, 20, 102)";
+  ins_s += ",(2, 20, 3, 30, 200),(2, 20, 3, 30, 201),(2, NULL, 3, 30, 202)";
+  ins_t += ",(3, 30, 1, 10, 300),(3, 30, 1, 10, 301),(3, 30, 1, NULL, 302)";
+  exec_all(ins_r);
+  exec_all(ins_s);
+  exec_all(ins_t);
+  exec_all("ANALYZE fj_r");
+  exec_all("ANALYZE fj_s");
+  exec_all("ANALYZE fj_t");
+  ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  ctx = db->BeginReadOnlyContext();
+
+  const std::string sql =
+      "SELECT fj_r.w, fj_s.w, fj_t.w "
+      "FROM fj_r "
+      "JOIN fj_s ON fj_r.b1 = fj_s.b1 AND fj_r.b2 = fj_s.b2 "
+      "JOIN fj_t ON fj_s.c1 = fj_t.c1 AND fj_s.c2 = fj_t.c2 "
+      "AND fj_t.a1 = fj_r.a1 AND fj_t.a2 = fj_r.a2 "
+      "ORDER BY fj_r.w, fj_s.w, fj_t.w";
+  const auto explain_rows = exec_all("EXPLAIN " + sql);
+  std::string explain_text;
+  for (const Row& r : explain_rows) {
+    explain_text.append(r[0].AsStringView());
+    explain_text.push_back('\n');
+  }
+  const auto rows = exec_all(sql);
+
+  // Only the 2x2x2=8 duplicate triangles on (1,10)-(2,20)-(3,30) match; none
+  // of the skewed star spokes or NULL rows form a closed triangle.
+  if (explain_text.find("FreeJoin(") != std::string::npos) {
+    EXPECT_NE(explain_text.find("vars=6, levels=3"), std::string::npos)
+        << explain_text;
+  }
+  ASSERT_EQ(rows.size(), 8U);
+  EXPECT_EQ(rows.front()[0], Value(int64_t{100}));
+  EXPECT_EQ(rows.front()[1], Value(int64_t{200}));
+  EXPECT_EQ(rows.front()[2], Value(int64_t{300}));
+  EXPECT_EQ(rows.back()[0], Value(int64_t{101}));
+  EXPECT_EQ(rows.back()[1], Value(int64_t{201}));
+  EXPECT_EQ(rows.back()[2], Value(int64_t{301}));
+  ASSERT_EQ(ctx.Abort(), Status::kSuccess);
+}
+
 }  // namespace
 }  // namespace tinylamb
 

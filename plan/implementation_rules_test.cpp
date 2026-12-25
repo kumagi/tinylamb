@@ -9097,5 +9097,112 @@ TEST_F(ImplementationRulesTest,
   ASSERT_SUCCESS(ctx.Abort());
 }
 
+TEST_F(ImplementationRulesTest,
+       FreeJoinColtGroupsCoOccurringVarsAndModelsLazySubTries) {
+  struct StubPlan final : public PlanBase {
+    Schema sc;
+    TableStatistics ts;
+    StubPlan(Schema s, TableStatistics t)
+        : sc(std::move(s)), ts(std::move(t)) {}
+    PlanKind NodeKind() const noexcept override { return PlanKind::kValues; }
+    const Table* ScanSource() const override { return nullptr; }
+    const Schema& GetSchema() const override { return sc; }
+    const TableStatistics& GetStats() const override { return ts; }
+    size_t AccessRowCount() const override { return ts.Rows(); }
+    size_t EmitRowCount() const override { return ts.Rows(); }
+    void Dump(std::ostream& o, int) const override { o << sc.Name(); }
+    std::string ToString() const override { return std::string(sc.Name()); }
+  };
+
+  auto make_composite_edge = [](const char* alias, size_t rows, size_t ndv,
+                                double linf) {
+    Schema sc(
+        alias,
+        {Column("s1", ValueType::kInt64), Column("s2", ValueType::kInt64),
+         Column("d1", ValueType::kInt64), Column("d2", ValueType::kInt64)});
+    TableStatistics ts(sc);
+    std::vector<ColumnStats> cols;
+    for (size_t i = 0; i < 4; ++i) {
+      cols.push_back(ColumnStats::FromRawParts(
+          ValueType::kInt64, rows, 0, ndv, {}, {}, {}, {}, 0.0, 0.0, linf, 8.0,
+          0, /*norms_exact_upper=*/true, /*is_measured=*/true));
+    }
+    ts.Assign(rows, std::move(cols), /*layout_generation=*/1,
+              /*is_measured=*/true);
+    auto p = std::make_shared<StubPlan>(sc, std::move(ts));
+    PlanExplainInfo ei;
+    ei.cumulative_cost = 100.0;
+    p->SetExplainInfo(std::move(ei));
+    return Plan(std::move(p));
+  };
+
+  // Composite-key cyclic triangle: 6 variables across 3 pairs of co-occurring
+  // join keys -> COLT must collapse into 3 two-variable levels instead of 6.
+  const Plan e1 = make_composite_edge("c1", 1000, 200, 200.0);
+  const Plan e2 = make_composite_edge("c2", 1000, 200, 200.0);
+  const Plan e3 = make_composite_edge("c3", 1000, 200, 200.0);
+  const auto e12 = std::make_shared<ProductPlan>(
+      e1,
+      std::vector<ColumnName>{ColumnName("c1", "d1"), ColumnName("c1", "d2")},
+      e2,
+      std::vector<ColumnName>{ColumnName("c2", "s1"), ColumnName("c2", "s2")},
+      HashJoinMode::kInMemory, JoinKind::kInner);
+  e12->ApplyJoinCardinality(40000, std::nullopt, std::nullopt, false, false);
+  const Expression root_pred = BinaryExpressionExp(
+      BinaryExpressionExp(MakeEq("c2", "d1", "c3", "s1"), BinaryOperation::kAnd,
+                          MakeEq("c2", "d2", "c3", "s2")),
+      BinaryOperation::kAnd,
+      BinaryExpressionExp(MakeEq("c3", "d1", "c1", "s1"), BinaryOperation::kAnd,
+                          MakeEq("c3", "d2", "c1", "s2")));
+
+  const auto built = TryBuildFreeJoinPlan(
+      e12, e3, root_pred, 500.0, /*external_full_lp_ub=*/2000.0,
+      /*external_binary_inter_ub=*/40000.0, /*binary_dop_factor=*/1.0, false,
+      std::nullopt, nullptr,
+      /*operator_memory_budget_bytes=*/static_cast<double>(size_t{64} << 20));
+  ASSERT_TRUE(built.has_value());
+  const auto* fj = dynamic_cast<const FreeJoinPlan*>(built->plan.get());
+  ASSERT_NE(fj, nullptr);
+  EXPECT_EQ(fj->NumVars(), 6U);
+  ASSERT_EQ(fj->Levels().size(), 3U) << fj->ToString();
+  for (const FreeJoinLevel& lvl : fj->Levels()) {
+    EXPECT_EQ(lvl.vars.size(), 2U);
+  }
+  EXPECT_NE(fj->ToString().find("vars=6, levels=3"), std::string::npos)
+      << fj->ToString();
+
+  // High-NDV root keys (`ndv=500`, avg bucket=2 <= kColtLinearThreshold) incur
+  // lower lazy sub-trie build cost than low-NDV root keys (`ndv=5`, avg=200).
+  const Plan hi1 = make_composite_edge("c1", 1000, 500, 200.0);
+  const Plan hi2 = make_composite_edge("c2", 1000, 500, 200.0);
+  const Plan hi3 = make_composite_edge("c3", 1000, 500, 200.0);
+  const auto hi12 = std::make_shared<ProductPlan>(
+      hi1,
+      std::vector<ColumnName>{ColumnName("c1", "d1"), ColumnName("c1", "d2")},
+      hi2,
+      std::vector<ColumnName>{ColumnName("c2", "s1"), ColumnName("c2", "s2")},
+      HashJoinMode::kInMemory, JoinKind::kInner);
+  hi12->ApplyJoinCardinality(40000, std::nullopt, std::nullopt, false, false);
+  const Plan lo1 = make_composite_edge("c1", 1000, 5, 200.0);
+  const Plan lo2 = make_composite_edge("c2", 1000, 5, 200.0);
+  const Plan lo3 = make_composite_edge("c3", 1000, 5, 200.0);
+  const auto lo12 = std::make_shared<ProductPlan>(
+      lo1,
+      std::vector<ColumnName>{ColumnName("c1", "d1"), ColumnName("c1", "d2")},
+      lo2,
+      std::vector<ColumnName>{ColumnName("c2", "s1"), ColumnName("c2", "s2")},
+      HashJoinMode::kInMemory, JoinKind::kInner);
+  lo12->ApplyJoinCardinality(40000, std::nullopt, std::nullopt, false, false);
+  const auto hi_built = TryBuildFreeJoinPlan(
+      hi12, hi3, root_pred, 500.0, 2000.0, 40000.0, 1.0, false, std::nullopt,
+      nullptr, static_cast<double>(size_t{64} << 20));
+  const auto lo_built = TryBuildFreeJoinPlan(
+      lo12, lo3, root_pred, 500.0, 2000.0, 40000.0, 1.0, false, std::nullopt,
+      nullptr, static_cast<double>(size_t{64} << 20));
+  ASSERT_TRUE(hi_built.has_value());
+  ASSERT_TRUE(lo_built.has_value());
+  EXPECT_LT(hi_built->free_join_cost, lo_built->free_join_cost);
+}
+
 }  // namespace
 }  // namespace tinylamb

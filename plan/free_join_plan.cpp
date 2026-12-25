@@ -1061,32 +1061,39 @@ std::optional<FreeJoinBuildResult> TryBuildFreeJoinPlan(
     return std::nullopt;
   }
 
-  // Greedy cycle-closing variable order -> `FreeJoinLevel` schedule.
+  // Greedy cycle-closing variable order with COLT multi-variable level
+  // grouping (Wang, Willsey & Suciu, SIGMOD 2023): variables sharing the exact
+  // same participating atom set collapse into a single composite
+  // `FreeJoinLevel` so `OocFreeJoinSource` builds one composite hash-trie group
+  // instead of redundant nested single-variable levels.
+  std::vector<std::vector<size_t>> var_atoms(num_vars);
+  for (size_t a = 0; a < m; ++a) {
+    for (size_t v : atom_vars[a]) {
+      var_atoms[v].push_back(a);
+    }
+  }
   std::vector<uint8_t> var_bound(num_vars, 0);
   std::vector<size_t> var_order;
   var_order.reserve(num_vars);
   std::vector<FreeJoinLevel> levels;
   levels.reserve(num_vars);
-  for (size_t step = 0; step < num_vars; ++step) {
+  while (var_order.size() < num_vars) {
     size_t best_v = num_vars;
     size_t best_bound_inc = 0;
     size_t best_deg = 0;
     double best_min_rows = std::numeric_limits<double>::infinity();
     for (size_t v = 0; v < num_vars; ++v) {
-      if (var_bound[v]) continue;
-      size_t deg = 0;
+      if (var_bound[v] || var_atoms[v].empty()) continue;
+      const size_t deg = var_atoms[v].size();
       size_t bound_inc = 0;
       double min_rows = std::numeric_limits<double>::infinity();
-      for (size_t a = 0; a < m; ++a) {
-        if (std::ranges::find(atom_vars[a], v) == atom_vars[a].end()) continue;
-        ++deg;
+      for (size_t a : var_atoms[v]) {
         min_rows = std::min(
             min_rows, static_cast<double>(st.atom_plans[a]->EmitRowCount()));
         const bool has_bound = std::ranges::any_of(
             atom_vars[a], [&](size_t u) { return var_bound[u] != 0; });
         if (has_bound) ++bound_inc;
       }
-      if (deg == 0) continue;
       if (best_v == num_vars || bound_inc > best_bound_inc ||
           (bound_inc == best_bound_inc && deg > best_deg) ||
           (bound_inc == best_bound_inc && deg == best_deg &&
@@ -1100,12 +1107,15 @@ std::optional<FreeJoinBuildResult> TryBuildFreeJoinPlan(
     if (best_v == num_vars) {
       break;
     }
-    std::vector<size_t> touched;
-    for (size_t a = 0; a < m; ++a) {
-      if (std::ranges::find(atom_vars[a], best_v) != atom_vars[a].end()) {
-        touched.push_back(a);
+    std::vector<size_t> level_vars;
+    level_vars.push_back(best_v);
+    const std::vector<size_t>& target_atoms = var_atoms[best_v];
+    for (size_t u = 0; u < num_vars; ++u) {
+      if (u != best_v && !var_bound[u] && var_atoms[u] == target_atoms) {
+        level_vars.push_back(u);
       }
     }
+    std::vector<size_t> touched = target_atoms;
     auto bound_count = [&](size_t a) {
       size_t c = 0;
       for (size_t u : atom_vars[a]) {
@@ -1123,18 +1133,39 @@ std::optional<FreeJoinBuildResult> TryBuildFreeJoinPlan(
       return a < b;
     });
     FreeJoinLevel lvl;
-    lvl.vars = {best_v};
+    lvl.vars = level_vars;
     lvl.cover_atom = touched.front();
     lvl.probe_atoms.assign(touched.begin() + 1, touched.end());
     levels.push_back(std::move(lvl));
-    var_order.push_back(best_v);
-    var_bound[best_v] = 1;
+    for (size_t v : level_vars) {
+      var_order.push_back(v);
+      var_bound[v] = 1;
+    }
   }
   if (levels.empty()) {
     return std::nullopt;
   }
 
+  // Track per-atom grouped COLT levels and each atom's root-level variables so
+  // the cost model reflects both multi-variable level collapsing and
+  // `OocFreeJoinSource`'s lazy sub-trie threshold (`kFjLinearThreshold = 8`).
+  std::vector<size_t> atom_group_count(m, 0);
+  std::vector<std::vector<size_t>> atom_root_vars(m);
+  for (const FreeJoinLevel& lvl : levels) {
+    auto note_atom = [&](size_t a) {
+      if (atom_group_count[a] == 0) {
+        atom_root_vars[a] = lvl.vars;
+      }
+      ++atom_group_count[a];
+    };
+    note_atom(lvl.cover_atom);
+    for (size_t pa : lvl.probe_atoms) {
+      note_atom(pa);
+    }
+  }
+
   // Order each atom's key columns to match the global trie-level sequence.
+  constexpr double kColtLinearThreshold = 8.0;
   std::vector<FreeJoinAtom> atoms;
   atoms.reserve(m);
   double fj_build_rows = 0.0;
@@ -1144,6 +1175,7 @@ std::optional<FreeJoinBuildResult> TryBuildFreeJoinPlan(
     FreeJoinAtom fa;
     fa.input = st.atom_plans[a];
     const Schema& sc = fa.input->GetSchema();
+    std::vector<size_t> root_key_slots;
     for (size_t v : var_order) {
       const auto it = std::ranges::find(atom_vars[a], v);
       if (it == atom_vars[a].end()) continue;
@@ -1154,20 +1186,38 @@ std::optional<FreeJoinBuildResult> TryBuildFreeJoinPlan(
       fa.key_cols.push_back(col.Name());
       fa.key_types.push_back(col.Type());
       fa.key_is_unsigned.push_back(col.IsUnsigned() ? 1U : 0U);
+      if (std::ranges::find(atom_root_vars[a], v) != atom_root_vars[a].end()) {
+        root_key_slots.push_back(col_idx);
+      }
     }
     const double atom_rows = static_cast<double>(fa.input->EmitRowCount());
-    const double levels_k =
-        static_cast<double>(std::max<size_t>(1, fa.key_vars.size()));
+    const size_t grouped_levels = std::max<size_t>(1, atom_group_count[a]);
+    double effective_levels = 1.0;
+    if (grouped_levels > 1) {
+      double sub_frac = 1.0;
+      const TableStatistics& ast = fa.input->GetStats();
+      if (ast.IsMeasured() && atom_rows > 0.0 && !root_key_slots.empty()) {
+        const double root_ndv = std::clamp(
+            ast.EstimateDistinctRows(root_key_slots), 1.0, atom_rows);
+        const double avg_bucket = atom_rows / root_ndv;
+        sub_frac =
+            avg_bucket <= kColtLinearThreshold
+                ? 0.15
+                : std::clamp((avg_bucket - kColtLinearThreshold) / avg_bucket,
+                             0.15, 1.0);
+      }
+      effective_levels += static_cast<double>(grouped_levels - 1) * sub_frac;
+    }
     const double row_bytes = static_cast<double>(
         plan_detail::EstimatePlanRowBytes(sc, &fa.input->GetStats(), 64));
     const double wscale = std::sqrt(std::max(1.0, row_bytes / 128.0));
-    fj_build_rows += atom_rows * levels_k;
-    fj_build_bw_extra += atom_rows * levels_k * (wscale - 1.0);
+    fj_build_rows += atom_rows * effective_levels;
+    fj_build_bw_extra += atom_rows * effective_levels * (wscale - 1.0);
     // Resident footprint: materialized tuple storage + row pointer index +
-    // per-level hash-trie entry overhead.
+    // lazy COLT hash-trie overhead per materialized level.
     fj_resident_bytes +=
         atom_rows * (row_bytes + static_cast<double>(sizeof(const uint8_t*)) +
-                     (24.0 * levels_k));
+                     (24.0 * effective_levels));
     atoms.push_back(std::move(fa));
   }
 
