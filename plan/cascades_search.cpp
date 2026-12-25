@@ -711,23 +711,12 @@ std::vector<std::vector<PP>> CandidateChildProps(const Memo& m, GroupId grp_id,
                                                  const PP& props) {
   if (ctx.distribution && OneOf(e.operation, LO::kAggregation, LO::kTopN) &&
       base.size() == 1) {
-    PP d;
-    d.forced_inline_ctes = props.forced_inline_ctes;
-    return {{std::move(d)}};
-  }
-  if (ctx.distribution &&
-      OneOf(e.operation, LO::kJoin, LO::kOuterJoin, LO::kCrossJoin,
-            LO::kSemiJoin, LO::kAntiJoin) &&
-      base.size() == 2) {
-    auto dsets = DistributedJoinRequirements(m, e, props, *ctx.distribution);
-    if (!props.forced_inline_ctes.empty()) {
-      for (auto& ds : dsets) {
-        for (PP& dp : ds) {
-          dp.forced_inline_ctes = props.forced_inline_ctes;
-        }
-      }
-    }
-    return dsets;
+    // Allow ordering / limit-hint exploration to proceed jointly below, while
+    // keeping distribution unconstrained (D::kAny) for the reduction input.
+    base[0].distribution = Distribution::kAny;
+    base[0].distribution_key = 0;
+    base[0].transfer = TransferMode::kOff;
+    base[0].bag = BagForm::kRows;
   }
   if (e.operation == LO::kCteAnchor && base.size() == 2 &&
       e.cte_id != plan_ir::kInvalidCteId) {
@@ -1269,6 +1258,66 @@ std::vector<std::vector<PP>> CandidateChildProps(const Memo& m, GroupId grp_id,
                         props.sort_nulls_first, props.sort_collations, base[i]);
     }
     add_cand(std::move(setop));
+  }
+  if (ctx.distribution &&
+      OneOf(e.operation, LO::kJoin, LO::kOuterJoin, LO::kCrossJoin,
+            LO::kSemiJoin, LO::kAntiJoin) &&
+      base.size() == 2) {
+    auto dsets = DistributedJoinRequirements(m, e, props, *ctx.distribution);
+    std::vector<std::vector<PP>> joint;
+    joint.reserve(dsets.size() * 2);
+    auto add_joint = [&](std::vector<PP> cand) {
+      if (!Has(joint, cand)) {
+        joint.push_back(std::move(cand));
+      }
+    };
+    for (auto& ds : dsets) {
+      if (!props.forced_inline_ctes.empty()) {
+        for (PP& dp : ds) {
+          dp.forced_inline_ctes = props.forced_inline_ctes;
+        }
+      }
+      add_joint(ds);
+    }
+    // Compose distribution requirements with ordering / limit-hint candidates
+    // discovered above so distribution and ordering are explored jointly in the
+    // main Memo (bounded by kMaxOrderCands extra combinations).
+    const size_t joint_cap = dsets.size() + kMaxOrderCands;
+    for (const auto& ord_cand : sets) {
+      if (ord_cand.size() != 2 ||
+          (ord_cand[0].ordering.empty() && ord_cand[1].ordering.empty() &&
+           ord_cand[0].limit_hint == kMaxSize &&
+           ord_cand[1].limit_hint == kMaxSize)) {
+        continue;
+      }
+      for (const auto& ds : dsets) {
+        if (joint.size() >= joint_cap) {
+          break;
+        }
+        std::vector<PP> merged = ds;
+        for (size_t side = 0; side < 2; ++side) {
+          if (!props.forced_inline_ctes.empty()) {
+            merged[side].forced_inline_ctes = props.forced_inline_ctes;
+          }
+          if (!ord_cand[side].ordering.empty()) {
+            merged[side].ordering = ord_cand[side].ordering;
+            merged[side].ordering_required = ord_cand[side].ordering_required;
+            merged[side].sort_ascending = ord_cand[side].sort_ascending;
+            merged[side].sort_nulls_first = ord_cand[side].sort_nulls_first;
+            merged[side].sort_collations = ord_cand[side].sort_collations;
+            merged[side].collation = ord_cand[side].collation;
+          }
+          if (ord_cand[side].limit_hint != kMaxSize) {
+            merged[side].limit_hint = ord_cand[side].limit_hint;
+          }
+        }
+        add_joint(std::move(merged));
+      }
+      if (joint.size() >= joint_cap) {
+        break;
+      }
+    }
+    return joint;
   }
   return sets;
 }
@@ -6282,7 +6331,6 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
                   }
                 }
                 leaf_gc->rows = scaled;
-                leaf_gc->template_adjusted = true;
               }
               leaf_gc->rows = ClampLogicalRows(leaf_gc->rows, mg, false);
               f.gc = *leaf_gc;
@@ -7229,7 +7277,6 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
                 }
               }
               est_gc->rows = scaled;
-              est_gc->template_adjusted = true;
             }
             est_gc->rows = ClampLogicalRows(est_gc->rows, mg, false);
             f.gc = *est_gc;

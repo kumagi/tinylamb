@@ -595,6 +595,64 @@ TEST(CascadesTest, DistributedNetworkByteFactorAndMainMemoAndOver64Tables) {
     ASSERT_TRUE(xres.HasValue());
     EXPECT_NE(xres.Value().steps.front().exchange.rule, "shuffle");
   }
+
+  // 6. Joint distribution + ordering search in the main Memo: required sort
+  //    order composes with colocated and shuffled joins, network exchange
+  //    breaks order (forcing sort enforcer cost), and EmitSteps unwraps
+  //    SortPlan cleanly.
+  {
+    auto build_two_way = [&]() {
+      Memo jm;
+      auto pred = BinaryExpressionExp(ColumnValueExp(ColumnName("a", "k")),
+                                      BinaryOperation::kEquals,
+                                      ColumnValueExp(ColumnName("b", "k")));
+      GroupId r = jm.TryBuild({"a", "b"}, {{pred, {"a", "b"}}}).Value();
+      return std::pair{std::move(jm), r};
+    };
+    DistributedStage coloc;
+    coloc.ranks = 4;
+    coloc.inputs = {{"a", "k", Distribution::kHash, 4000, 8, 136},
+                    {"b", "k", Distribution::kHash, 4000, 8, 136}};
+    coloc.edges = {{0, 1, "k", "k", 1000, 1000}};
+
+    PhysicalProperties ord_req;
+    ord_req.ordering = {ColumnName("a", "k")};
+    ord_req.sort_ascending = {true};
+    ord_req.sort_nulls_first = {true};
+    ord_req.ordering_required = true;
+
+    auto [m_unord, r_unord] = build_two_way();
+    auto unord_res =
+        OptimizeDistributedInMemo(std::move(m_unord), r_unord, coloc, {});
+    ASSERT_TRUE(unord_res.HasValue()) << unord_res.GetStatus();
+    auto [m_ord, r_ord] = build_two_way();
+    auto ord_res =
+        OptimizeDistributedInMemo(std::move(m_ord), r_ord, coloc, ord_req);
+    ASSERT_TRUE(ord_res.HasValue()) << ord_res.GetStatus();
+    EXPECT_EQ(ord_res.Value().steps.size(), 1U);
+    EXPECT_EQ(ord_res.Value().steps.front().exchange.rule, "colocated");
+    EXPECT_GT(ord_res.Value().cost, unord_res.Value().cost);
+
+    // Shuffled join + required ordering: Exchange(shuffle) breaks order and
+    // incurs post-exchange sort enforcement cost.
+    DistributedStage shuf;
+    shuf.ranks = 4;
+    shuf.inputs = {{"a", "x", Distribution::kPartitioned, 5000, 8, 136},
+                   {"b", "y", Distribution::kPartitioned, 5000, 8, 136}};
+    shuf.edges = {{0, 1, "k", "k", 1000, 1000}};
+
+    auto [ms_unord, rs_unord] = build_two_way();
+    auto su_res =
+        OptimizeDistributedInMemo(std::move(ms_unord), rs_unord, shuf, {});
+    ASSERT_TRUE(su_res.HasValue()) << su_res.GetStatus();
+    auto [ms_ord, rs_ord] = build_two_way();
+    auto so_res =
+        OptimizeDistributedInMemo(std::move(ms_ord), rs_ord, shuf, ord_req);
+    ASSERT_TRUE(so_res.HasValue()) << so_res.GetStatus();
+    EXPECT_EQ(so_res.Value().steps.size(), 1U);
+    EXPECT_EQ(so_res.Value().steps.front().exchange.rule, "shuffle");
+    EXPECT_GT(so_res.Value().cost, su_res.Value().cost);
+  }
 }
 
 TEST(CascadesTest, ReconsidersParentAfterChildAlternativeAppears) {
