@@ -210,6 +210,10 @@ class PlanBase {
   [[nodiscard]] const PlanExplainInfo& ExplainInfo() const {
     return explain_info_;
   }
+  void SetRawEstimatedRows(double rows) noexcept { raw_estimated_rows_ = rows; }
+  [[nodiscard]] std::optional<double> RawEstimatedRows() const noexcept {
+    return raw_estimated_rows_;
+  }
 
   // True when optimization relied on a revocable snapshot-level data proof;
   // callers must not cache such plans across DML.
@@ -258,6 +262,7 @@ class PlanBase {
   };
 
   PlanExplainInfo explain_info_{};
+  std::optional<double> raw_estimated_rows_{};
   std::unique_ptr<ProvenOrder> proven_order_{};
   bool depends_on_snapshot_proof_{false};
   bool search_incomplete_{false};

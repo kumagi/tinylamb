@@ -11207,4 +11207,233 @@ TEST(CascadesTest, DemandDrivenSearchHandlesMergeGroupsOnActiveFrame) {
   }
 }
 
+TEST(CascadesTest,
+     PreservesRawEstimatedRowsAcrossOverridesAndTemplateMultipliers) {
+  const std::string db_name = "raw_est_rows_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  const Schema sc("Items", {Column("k", ValueType::kInt64),
+                            Column("v", ValueType::kInt64)});
+  {
+    TransactionContext tx = db->BeginContext();
+    ASSERT_SUCCESS(db->CreateTable(tx, sc).GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(tx, "Items"));
+    for (int64_t i = 0; i < 200; ++i) {
+      ASSERT_SUCCESS(
+          tbl.Insert(tx.txn_, Row({Value(i), Value(i % 10)})).GetStatus());
+    }
+    ASSERT_SUCCESS(db->RefreshStatistics(tx, "Items"));
+    ASSERT_SUCCESS(tx.PreCommit());
+  }
+
+  TransactionContext ctx = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, ctx.GetTable("Items"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, stats,
+                        ctx.GetStats("Items"));
+
+  RuleContext base_rc;
+  base_rc.transaction = &ctx;
+  base_rc.tables = {{"it", tbl}};
+  base_rc.statistics = {{"it", stats}};
+
+  auto run_scan = [&](const RuleContext& rc, Expression filter = {},
+                      PhysicalProperties props = {},
+                      std::optional<GroupCardinality>* gc_out = nullptr) {
+    Memo m;
+    const GroupId g = m.Build({"it"});
+    m.SetTableSchemas({{"it", sc}});
+    if (filter) {
+      (void)m.MergeScanFilter(g, std::move(filter));
+    }
+    const RuleSet empty_rules;
+    SearchEngine eng(std::move(m), empty_rules);
+    auto res = eng.Optimize(g, props, DefaultImplementationRules(), rc);
+    if (gc_out != nullptr) {
+      *gc_out = eng.CachedGroupCardinalityForTest(g);
+    }
+    return res;
+  };
+
+  // 1. Leaf kScan: baseline raw estimate vs cardinality_oracle & exact
+  //    ce_feedback overrides & template multiplier & Sort enforcer.
+  const auto plain = run_scan(base_rc);
+  ASSERT_TRUE(plain.has_value());
+  ASSERT_TRUE(plain->plan->RawEstimatedRows().has_value());
+  EXPECT_DOUBLE_EQ(*plain->plan->RawEstimatedRows(), plain->estimated_rows);
+  const double raw_unfiltered = plain->estimated_rows;
+
+  RuleContext oracle_rc = base_rc;
+  oracle_rc.cardinality_oracle = [](const std::vector<std::string>&) {
+    return std::optional<double>(50000.0);
+  };
+  std::optional<GroupCardinality> oracle_gc;
+  const auto with_oracle = run_scan(oracle_rc, {}, {}, &oracle_gc);
+  ASSERT_TRUE(with_oracle.has_value());
+  ASSERT_TRUE(with_oracle->plan->ExplainInfo().estimated_rows.has_value());
+  EXPECT_DOUBLE_EQ(*with_oracle->plan->ExplainInfo().estimated_rows, 50000.0);
+  ASSERT_TRUE(with_oracle->plan->RawEstimatedRows().has_value());
+  EXPECT_DOUBLE_EQ(*with_oracle->plan->RawEstimatedRows(), raw_unfiltered);
+  ASSERT_TRUE(oracle_gc.has_value() && oracle_gc->raw_rows.has_value());
+  EXPECT_DOUBLE_EQ(*oracle_gc->raw_rows, raw_unfiltered);
+
+  const std::vector<feedback::RelationInstance> single_inst{
+      {.alias = "it",
+       .physical_table = "Items",
+       .layout_generation = tbl->LayoutGeneration()}};
+  feedback::CeFeedbackCache cache;
+  const auto scan_key = feedback::BuildCanonicalFeedbackKey(
+      static_cast<uint8_t>(LogicalOperator::kScan), single_inst, {});
+  ASSERT_TRUE(scan_key.has_value());
+  cache.Record(*scan_key, 10.0, 40000.0);
+
+  RuleContext fb_rc = base_rc;
+  fb_rc.ce_feedback = &cache;
+  const auto with_exact_fb = run_scan(fb_rc);
+  ASSERT_TRUE(with_exact_fb.has_value());
+  EXPECT_DOUBLE_EQ(*with_exact_fb->plan->ExplainInfo().estimated_rows, 40000.0);
+  ASSERT_TRUE(with_exact_fb->plan->RawEstimatedRows().has_value());
+  EXPECT_DOUBLE_EQ(*with_exact_fb->plan->RawEstimatedRows(), raw_unfiltered);
+  // Inner scan under RelationRenamePlan also preserves raw estimate.
+  if (with_exact_fb->plan->NodeKind() == PlanKind::kRelationRename) {
+    const auto& rn =
+        static_cast<const RelationRenamePlan&>(*with_exact_fb->plan);
+    ASSERT_TRUE(rn.GetSource()->RawEstimatedRows().has_value());
+    EXPECT_DOUBLE_EQ(*rn.GetSource()->RawEstimatedRows(), raw_unfiltered);
+  }
+
+  // Sort enforcer over feedback-overridden scan preserves raw estimate.
+  PhysicalProperties ord_props;
+  ord_props.ordering = {ColumnName("it", "v")};
+  ord_props.sort_ascending = {true};
+  ord_props.ordering_required = true;
+  const auto with_sort_enforcer = run_scan(fb_rc, {}, ord_props);
+  ASSERT_TRUE(with_sort_enforcer.has_value());
+  EXPECT_EQ(with_sort_enforcer->plan->NodeKind(), PlanKind::kSort);
+  EXPECT_DOUBLE_EQ(*with_sort_enforcer->plan->ExplainInfo().estimated_rows,
+                   40000.0);
+  ASSERT_TRUE(with_sort_enforcer->plan->RawEstimatedRows().has_value());
+  EXPECT_DOUBLE_EQ(*with_sort_enforcer->plan->RawEstimatedRows(),
+                   raw_unfiltered);
+
+  // Leaf kScan template multiplier: different literal hits template multiplier
+  // while preserving pre-multiplier raw_estimated_rows.
+  const Expression filt_rec = EqExp("it.k", Value(int64_t{3}));
+  const Expression filt_query = EqExp("it.k", Value(int64_t{7}));
+  const auto plain_filt = run_scan(base_rc, filt_query);
+  ASSERT_TRUE(plain_filt.has_value());
+  const double raw_filtered = plain_filt->estimated_rows;
+
+  const std::vector<Expression> filt_rec_vec{filt_rec};
+  const auto tmpl_scan_key = feedback::BuildTemplateFeedbackKey(
+      static_cast<uint8_t>(LogicalOperator::kScan), single_inst, filt_rec_vec);
+  ASSERT_TRUE(tmpl_scan_key.has_value());
+  feedback::CeFeedbackCache tmpl_cache;
+  tmpl_cache.RecordTemplate(*tmpl_scan_key, 10.0, 100.0);
+  RuleContext tmpl_rc = base_rc;
+  tmpl_rc.ce_feedback = &tmpl_cache;
+  const auto with_tmpl_scan = run_scan(tmpl_rc, filt_query);
+  ASSERT_TRUE(with_tmpl_scan.has_value());
+  EXPECT_GT(*with_tmpl_scan->plan->ExplainInfo().estimated_rows,
+            raw_filtered * 1.5);
+  ASSERT_TRUE(with_tmpl_scan->plan->RawEstimatedRows().has_value());
+  EXPECT_DOUBLE_EQ(*with_tmpl_scan->plan->RawEstimatedRows(), raw_filtered);
+
+  // 2. Join wrapped by root Projection: both exact override and template
+  //    multiplier preserve raw join estimate on both ProductPlan and root
+  //    ProjectionPlan.
+  const Expression join_eq = BinaryExpressionExp(
+      ColumnValueExp("a.k"), BinaryOperation::kEquals, ColumnValueExp("b.k"));
+  const std::vector<feedback::RelationInstance> join_inst{
+      {.alias = "a",
+       .physical_table = "Items",
+       .layout_generation = tbl->LayoutGeneration()},
+      {.alias = "b",
+       .physical_table = "Items",
+       .layout_generation = tbl->LayoutGeneration()}};
+
+  RuleContext join_base_rc;
+  join_base_rc.transaction = &ctx;
+  join_base_rc.tables = {{"a", tbl}, {"b", tbl}};
+  join_base_rc.statistics = {{"a", stats}, {"b", stats}};
+
+  auto run_proj_join = [&](const RuleContext& rc,
+                           std::vector<ConjunctInfo> conjs) {
+    Memo jm;
+    const GroupId jg = jm.Build({"a", "b"}, conjs);
+    jm.SetTableSchemas({{"a", sc}, {"b", sc}});
+    const GroupId pg = jm.EnsureDerivedGroup({"a", "b"}, "proj_root");
+    (void)jm.AddExpression(
+        pg, LogicalExpression{
+                .operation = LogicalOperator::kProjection,
+                .children = {jg},
+                .target_list = {NamedExpression("ak", ColumnValueExp("a.k")),
+                                NamedExpression("bk", ColumnValueExp("b.k"))}});
+    const RuleSet empty_rules;
+    SearchEngine jeng(std::move(jm), empty_rules);
+    return jeng.Optimize(pg, PhysicalProperties{}, DefaultImplementationRules(),
+                         rc);
+  };
+
+  const auto plain_join = run_proj_join(join_base_rc, {{join_eq, {"a", "b"}}});
+  ASSERT_TRUE(plain_join.has_value());
+  const double raw_join = plain_join->estimated_rows;
+
+  const std::vector<Expression> join_eq_vec{join_eq};
+  const auto join_exact_key = feedback::BuildCanonicalFeedbackKey(
+      static_cast<uint8_t>(LogicalOperator::kJoin), join_inst, join_eq_vec);
+  ASSERT_TRUE(join_exact_key.has_value());
+  feedback::CeFeedbackCache join_exact_cache;
+  join_exact_cache.Record(*join_exact_key, 10.0, 7777.0);
+  RuleContext join_exact_rc = join_base_rc;
+  join_exact_rc.ce_feedback = &join_exact_cache;
+  const auto with_join_exact =
+      run_proj_join(join_exact_rc, {{join_eq, {"a", "b"}}});
+  ASSERT_TRUE(with_join_exact.has_value());
+  EXPECT_EQ(with_join_exact->plan->NodeKind(), PlanKind::kProjection);
+  EXPECT_DOUBLE_EQ(*with_join_exact->plan->ExplainInfo().estimated_rows,
+                   7777.0);
+  ASSERT_TRUE(with_join_exact->plan->RawEstimatedRows().has_value());
+  EXPECT_DOUBLE_EQ(*with_join_exact->plan->RawEstimatedRows(), raw_join);
+  ASSERT_EQ(with_join_exact->plan->PlanChildren().size(), 1U);
+  const PlanBase* join_child = with_join_exact->plan->PlanChildren()[0];
+  ASSERT_TRUE(join_child->RawEstimatedRows().has_value());
+  EXPECT_DOUBLE_EQ(*join_child->RawEstimatedRows(), raw_join);
+
+  const Expression j_pred_rec = BinaryExpressionExp(
+      ColumnValueExp("a.v"), BinaryOperation::kEquals,
+      BinaryExpressionExp(ColumnValueExp("b.v"), BinaryOperation::kAdd,
+                          ConstantValueExp(Value(int64_t{1}))));
+  const Expression j_pred_qry = BinaryExpressionExp(
+      ColumnValueExp("a.v"), BinaryOperation::kEquals,
+      BinaryExpressionExp(ColumnValueExp("b.v"), BinaryOperation::kAdd,
+                          ConstantValueExp(Value(int64_t{2}))));
+  const auto plain_tjoin = run_proj_join(
+      join_base_rc, {{join_eq, {"a", "b"}}, {j_pred_qry, {"a", "b"}}});
+  ASSERT_TRUE(plain_tjoin.has_value());
+  const double raw_tjoin = plain_tjoin->estimated_rows;
+
+  const std::vector<Expression> join_tmpl_vec{join_eq, j_pred_rec};
+  const auto join_tmpl_key = feedback::BuildTemplateFeedbackKey(
+      static_cast<uint8_t>(LogicalOperator::kJoin), join_inst, join_tmpl_vec);
+  ASSERT_TRUE(join_tmpl_key.has_value());
+  feedback::CeFeedbackCache join_tmpl_cache;
+  join_tmpl_cache.RecordTemplate(*join_tmpl_key, 10.0, 100.0);
+  RuleContext join_tmpl_rc = join_base_rc;
+  join_tmpl_rc.ce_feedback = &join_tmpl_cache;
+  const auto with_join_tmpl = run_proj_join(
+      join_tmpl_rc, {{join_eq, {"a", "b"}}, {j_pred_qry, {"a", "b"}}});
+  ASSERT_TRUE(with_join_tmpl.has_value());
+  EXPECT_GT(*with_join_tmpl->plan->ExplainInfo().estimated_rows,
+            raw_tjoin * 1.5);
+  ASSERT_TRUE(with_join_tmpl->plan->RawEstimatedRows().has_value());
+  EXPECT_DOUBLE_EQ(*with_join_tmpl->plan->RawEstimatedRows(), raw_tjoin);
+  ASSERT_EQ(with_join_tmpl->plan->PlanChildren().size(), 1U);
+  const PlanBase* tjoin_child = with_join_tmpl->plan->PlanChildren()[0];
+  ASSERT_TRUE(tjoin_child->RawEstimatedRows().has_value());
+  EXPECT_DOUBLE_EQ(*tjoin_child->RawEstimatedRows(), raw_tjoin);
+
+  ASSERT_SUCCESS(ctx.Abort());
+  db->DeleteAll();
+}
+
 }  // namespace tinylamb::cascades

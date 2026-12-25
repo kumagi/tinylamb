@@ -1018,6 +1018,7 @@ struct GroupCardinality {
   double rows{0.0};
   uint64_t filter_version{0};
   bool overridden{false};  // From cardinality_oracle or exact ce_feedback.
+  std::optional<double> raw_rows{};  // Pre-feedback raw estimate.
 };
 
 struct ActiveCteState {

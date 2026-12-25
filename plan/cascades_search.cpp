@@ -5532,6 +5532,58 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
     }
   };
 
+  auto stamp_raw_estimated_rows = [&](PlanBase* plan, double raw_rows,
+                                      const std::vector<BestPlan>& kids) {
+    if (plan == nullptr || !std::isfinite(raw_rows) || raw_rows < 0.0) {
+      return;
+    }
+    plan->SetRawEstimatedRows(raw_rows);
+    PlanBase* cur = plan;
+    while (cur != nullptr && cur->NodeKind() == PlanKind::kRelationRename) {
+      PlanBase* next = static_cast<RelationRenamePlan*>(cur)->GetSource().get();
+      if (next == nullptr || next->RawEstimatedRows().has_value()) {
+        break;
+      }
+      const bool is_kid = rg::any_of(
+          kids, [&](const BestPlan& kp) { return kp.plan.get() == next; });
+      if (is_kid) {
+        break;
+      }
+      next->SetRawEstimatedRows(raw_rows);
+      cur = next;
+    }
+  };
+
+  auto row_preserving_child_raw =
+      [](const LE& expr,
+         const std::vector<BestPlan>& kids) -> std::optional<double> {
+    const PlanBase* src = nullptr;
+    switch (expr.operation) {
+      case LO::kProjection:
+      case LO::kSort:
+      case LO::kCteProducer:
+      case LO::kCteConsumer:
+        if (kids.size() == 1 && kids[0].plan != nullptr) {
+          src = kids[0].plan.get();
+        }
+        break;
+      case LO::kCteAnchor:
+        if (kids.size() == 2 && kids[1].plan != nullptr) {
+          src = kids[1].plan.get();
+        }
+        break;
+      default:
+        break;
+    }
+    if (src == nullptr) {
+      return std::nullopt;
+    }
+    const auto raw = src->RawEstimatedRows();
+    return (raw.has_value() && std::isfinite(*raw) && *raw >= 0.0)
+               ? raw
+               : std::nullopt;
+  };
+
   auto resolve_frame_group_card = [&](OptFrame& f, const Group& mg) -> size_t {
     f.gc = LookupCachedGroupCardinality(f.g);
     if (!f.gc && mg.preserves_base_cardinality && !mg.tag.empty() &&
@@ -5557,14 +5609,28 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
         })) {
       f.gc = GroupCardinality{.rows = 0.0,
                               .filter_version = mg.filter_version,
-                              .overridden = false};
+                              .overridden = false,
+                              .raw_rows = 0.0};
       StoreGroupCardinality(f.g, *f.gc);
     }
     if (!f.gc) {
       if (const auto ov = LookupExternalCardinalityOverride(memo_, mg, ctx)) {
+        std::optional<double> raw_leaf;
+        if (ctx.implementation_rules != nullptr && !mg.expressions.empty()) {
+          const size_t ov_idx =
+              mg.expressions.size() > 1
+                  ? PickCanonicalExprIndex(memo_, f.g, mg, ctx)
+                  : 0;
+          if (auto leaf_gc = ::tinylamb::EstimateLogicalLeafCardinality(
+                  memo_, f.g, mg.expressions[ov_idx], ctx);
+              leaf_gc && std::isfinite(leaf_gc->rows)) {
+            raw_leaf = ClampLogicalRows(leaf_gc->rows, mg, false);
+          }
+        }
         f.gc = GroupCardinality{.rows = *ov,
                                 .filter_version = mg.filter_version,
-                                .overridden = true};
+                                .overridden = true,
+                                .raw_rows = raw_leaf};
         StoreGroupCardinality(f.g, *f.gc);
       }
     }
@@ -5575,6 +5641,7 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
         !mg.expressions.empty()) {
       if (auto leaf_gc = ::tinylamb::EstimateLogicalLeafCardinality(
               memo_, f.g, mg.expressions[canon_idx], ctx)) {
+        const double raw_leaf = ClampLogicalRows(leaf_gc->rows, mg, false);
         if (const auto mult =
                 LookupExternalTemplateMultiplier(memo_, mg, ctx)) {
           double scaled = leaf_gc->rows * *mult;
@@ -5589,6 +5656,7 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
           leaf_gc->rows = scaled;
         }
         leaf_gc->rows = ClampLogicalRows(leaf_gc->rows, mg, false);
+        leaf_gc->raw_rows = raw_leaf;
         f.gc = *leaf_gc;
         StoreGroupCardinality(f.g, *f.gc);
       }
@@ -6259,6 +6327,11 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
           }
           if (!f.best || enforcer_score < f.best_score) {
             f.best_score = enforcer_score;
+            if (const auto base_raw = base_bp.plan->RawEstimatedRows()) {
+              wrapped->SetRawEstimatedRows(*base_raw);
+            } else if (f.gc && f.gc->raw_rows.has_value()) {
+              wrapped->SetRawEstimatedRows(*f.gc->raw_rows);
+            }
             if (!f.is_root) {
               PlanExplainInfo einfo{
                   .rule_name = rule_name,
@@ -6489,6 +6562,11 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
               }
             }
             f.best->plan->SetExplainInfo(std::move(info));
+            if (f.gc && f.gc->raw_rows.has_value() &&
+                (!f.best_alt_passthrough ||
+                 !f.best->plan->RawEstimatedRows().has_value())) {
+              stamp_raw_estimated_rows(f.best->plan.get(), *f.gc->raw_rows, {});
+            }
             if (budget_exhausted_ || explore_limit_reached_ ||
                 optimize_limit_reached_ || memo_.SearchIncomplete()) {
               f.best->plan->MarkSearchIncomplete();
@@ -7131,6 +7209,10 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
               ::tinylamb::EstimateLogicalOperatorCardinality(memo_, f.g, e,
                                                              f.kids, ctx);
           if (est_gc && std::isfinite(est_gc->rows)) {
+            const std::optional<double> child_raw =
+                row_preserving_child_raw(e, f.kids);
+            const double raw_val =
+                ClampLogicalRows(child_raw.value_or(est_gc->rows), mg, false);
             if (const auto mult =
                     LookupExternalTemplateMultiplier(memo_, mg, ctx)) {
               double scaled = est_gc->rows * *mult;
@@ -7157,7 +7239,20 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
               est_gc->rows = scaled;
             }
             est_gc->rows = ClampLogicalRows(est_gc->rows, mg, false);
+            est_gc->raw_rows = raw_val;
             f.gc = *est_gc;
+            StoreGroupCardinality(f.g, *f.gc);
+          }
+        } else if (f.gc && f.gc->overridden && !f.gc->raw_rows.has_value() &&
+                   ctx.implementation_rules != nullptr) {
+          if (const auto child_raw = row_preserving_child_raw(e, f.kids)) {
+            f.gc->raw_rows = ClampLogicalRows(*child_raw, mg, false);
+            StoreGroupCardinality(f.g, *f.gc);
+          } else if (const auto raw_gc =
+                         ::tinylamb::EstimateLogicalOperatorCardinality(
+                             memo_, f.g, e, f.kids, ctx);
+                     raw_gc && std::isfinite(raw_gc->rows)) {
+            f.gc->raw_rows = ClampLogicalRows(raw_gc->rows, mg, false);
             StoreGroupCardinality(f.g, *f.gc);
           }
         }
@@ -7203,7 +7298,8 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
                   if (!f.gc || !f.gc->overridden) {
                     f.gc = GroupCardinality{.rows = 0.0,
                                             .filter_version = mg.filter_version,
-                                            .overridden = false};
+                                            .overridden = false,
+                                            .raw_rows = 0.0};
                     StoreGroupCardinality(f.g, *f.gc);
                   }
                 } else if (f.gc.has_value()) {
@@ -7212,9 +7308,13 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
                            alt.estimated_rows >= 0.0) {
                   const double clamped =
                       ClampLogicalRows(alt.estimated_rows, mg, false);
+                  const double raw_val = ClampLogicalRows(
+                      row_preserving_child_raw(e, f.kids).value_or(clamped), mg,
+                      false);
                   f.gc = GroupCardinality{.rows = clamped,
                                           .filter_version = mg.filter_version,
-                                          .overridden = false};
+                                          .overridden = false,
+                                          .raw_rows = raw_val};
                   StoreGroupCardinality(f.g, *f.gc);
                   alt.estimated_rows = clamped;
                 }
@@ -7326,6 +7426,10 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
                     node_info.cumulative_cost = cost;
                     node_info.estimated_rows = alt.estimated_rows;
                     alt.plan->SetExplainInfo(std::move(node_info));
+                    if (f.gc && f.gc->raw_rows.has_value()) {
+                      stamp_raw_estimated_rows(alt.plan.get(), *f.gc->raw_rows,
+                                               f.kids);
+                    }
                   }
                 };
                 if (branch_and_bound_active_ && std::isfinite(f.ub) &&
