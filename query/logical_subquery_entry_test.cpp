@@ -476,6 +476,24 @@ TEST_F(LogicalSubqueryEntryTest, ArraySubqueryUnnestsThroughApply) {
   EXPECT_TRUE(Unnested(empty_sql)) << Explain(empty_sql);
 }
 
+TEST_F(LogicalSubqueryEntryTest, PredicatePullUpDropsRedundantParentFilter) {
+  const std::string agg_sql =
+      "SELECT k, COUNT(*) FROM i WHERE k > 10 GROUP BY k HAVING k > 10 "
+      "ORDER BY k";
+  const std::string limit_sql =
+      "SELECT k FROM (SELECT k, w FROM i WHERE k > 10 LIMIT 5) "
+      "WHERE k > 10 ORDER BY k";
+
+  EXPECT_EQ(Rows(agg_sql), "20|1;30|1");
+  EXPECT_EQ(Rows(limit_sql), "20;30");
+  // The HAVING filter should be dropped; only one Selection: remains.
+  const std::string agg_plan = Explain(agg_sql);
+  const size_t first_sel = agg_plan.find("Selection:");
+  EXPECT_NE(first_sel, std::string::npos) << agg_plan;
+  EXPECT_EQ(agg_plan.find("Selection:", first_sel + 1), std::string::npos)
+      << agg_plan;
+}
+
 }  // namespace
 
 }  // namespace tinylamb

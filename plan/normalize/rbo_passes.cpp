@@ -1739,6 +1739,178 @@ std::vector<std::vector<Str>> MatchingEnforcedFks(const Memo& m,
   return out;
 }
 
+// Pulls pure non-throwing predicate conjuncts guaranteed to hold on every
+// output row of `node` (up to `depth` operators), rewriting column references
+// through `kProjection` target aliases and keeping only conjuncts whose columns
+// are exposed as grouping keys of `kAggregation` (or non-null-preserving sides
+// of `kJoin`/`kOuterJoin`/`kSemiJoin`/`kAntiJoin`).
+void CollectPulledUpPredicates(
+    const Memo& m,
+    const LogicalNode& node,  // NOLINT(misc-no-recursion)
+    std::vector<Expr>* out, size_t depth = 0) {
+  if (depth > 16 || node.sample_barrier) {
+    return;
+  }
+  constexpr size_t kMaxPulled = 32;
+  auto push_pred = [&](const Expr& e) {
+    if (!e || out->size() >= kMaxPulled) {
+      return;
+    }
+    for (const Expr& c : SplitConjuncts(e)) {
+      if (out->size() >= kMaxPulled) {
+        return;
+      }
+      if (c && !ContainsParameterSlot(c) && rd::SafePlannerExpression(m, c)) {
+        out->push_back(c);
+      }
+    }
+  };
+  const LO op = node.expr.operation;
+  if (op == LO::kScan) {
+    push_pred(node.scan_filter);
+    return;
+  }
+  if (op == LO::kSelection && node.kids.size() == 1 && node.kids[0]) {
+    CollectPulledUpPredicates(m, *node.kids[0], out, depth + 1);
+    if (rd::HasPred(node.expr)) {
+      push_pred(*node.expr.predicate);
+    }
+    return;
+  }
+  if (rd::OneOf(op, LO::kSort, LO::kDistinct, LO::kLimit, LO::kTopN,
+                LO::kWindow) &&
+      node.kids.size() == 1 && node.kids[0]) {
+    CollectPulledUpPredicates(m, *node.kids[0], out, depth + 1);
+    return;
+  }
+  if (op == LO::kProjection && node.kids.size() == 1 && node.kids[0]) {
+    std::vector<Expr> child_preds;
+    CollectPulledUpPredicates(m, *node.kids[0], &child_preds, depth + 1);
+    if (child_preds.empty()) {
+      return;
+    }
+    // Map each projected bare column to its unambiguous output column name.
+    std::unordered_map<Str, size_t> out_counts;
+    for (const NE& ne : node.expr.target_list) {
+      if (!ne.name.empty()) {
+        ++out_counts[AsciiToLower(ne.name)];
+      }
+    }
+    std::unordered_map<Str, Col> map;
+    std::unordered_map<Str, size_t> bare_src_counts;
+    for (const NE& ne : node.expr.target_list) {
+      if (ne.expression && rd::IsCol(ne.expression)) {
+        ++bare_src_counts[AsciiToLower(rd::ColOf(ne.expression).name)];
+      }
+    }
+    for (const NE& ne : node.expr.target_list) {
+      if (!ne.expression || !rd::IsCol(ne.expression)) {
+        continue;
+      }
+      const Col& src = rd::ColOf(ne.expression);
+      if (!ne.name.empty() && out_counts[AsciiToLower(ne.name)] > 1) {
+        continue;
+      }
+      Col dst = ne.name.empty() ? src : Col("", ne.name);
+      map.emplace(AsciiToLower(src.schema) + '\x1f' + AsciiToLower(src.name),
+                  dst);
+      if (ne.name.empty() && bare_src_counts[AsciiToLower(src.name)] == 1) {
+        map.emplace(Str(1, '\x1f') + AsciiToLower(src.name), src);
+      }
+    }
+    auto remap = [&](auto& self, const Expr& e,
+                     bool* ok) -> Expr {  // NOLINT(misc-no-recursion)
+      if (!*ok || !e) {
+        return e;
+      }
+      if (e->Type() == TT::kColumnValue) {
+        const Col& c = rd::ColOf(e);
+        const auto it =
+            map.find(AsciiToLower(c.schema) + '\x1f' + AsciiToLower(c.name));
+        if (it == map.end()) {
+          *ok = false;
+          return {};
+        }
+        return ColumnValueExp(it->second);
+      }
+      auto kids = ExpressionChildren(e);
+      bool changed = false;
+      for (Expr& ch : kids) {
+        Expr nch = self(self, ch, ok);
+        if (!*ok) {
+          return {};
+        }
+        if (nch.get() != ch.get()) {
+          ch = std::move(nch);
+          changed = true;
+        }
+      }
+      return changed ? WithExpressionChildren(e, std::move(kids)) : e;
+    };
+    for (const Expr& cp : child_preds) {
+      bool ok = true;
+      Expr rp = remap(remap, cp, &ok);
+      if (ok && rp && out->size() < kMaxPulled) {
+        out->push_back(std::move(rp));
+      }
+    }
+    return;
+  }
+  if (op == LO::kAggregation && node.kids.size() == 1 && node.kids[0] &&
+      !node.expr.grouping_sets.empty()) {
+    std::vector<Expr> child_preds;
+    CollectPulledUpPredicates(m, *node.kids[0], &child_preds, depth + 1);
+    if (child_preds.empty()) {
+      return;
+    }
+    // Only grouped aggregations preserve predicates over their grouping keys
+    // (a global agg emits 1 row even on empty input).
+    std::unordered_set<Str> gkeys;
+    for (const Expr& gk : node.expr.grouping_sets) {
+      if (gk && rd::IsCol(gk)) {
+        const Col& c = rd::ColOf(gk);
+        gkeys.insert(AsciiToLower(c.schema) + '\x1f' + AsciiToLower(c.name));
+      }
+    }
+    for (const Expr& cp : child_preds) {
+      const auto touched = cp->TouchedColumns();
+      if (touched.empty()) {
+        continue;
+      }
+      const bool all_keys = rg::all_of(touched, [&](const Col& c) {
+        return gkeys.contains(AsciiToLower(c.schema) + "\0" +
+                              AsciiToLower(c.name));
+      });
+      if (all_keys && out->size() < kMaxPulled) {
+        out->push_back(cp);
+      }
+    }
+    return;
+  }
+  if (node.kids.size() == 2 && node.kids[0] && node.kids[1]) {
+    if (op == LO::kJoin && node.expr.join_type == 0) {
+      CollectPulledUpPredicates(m, *node.kids[0], out, depth + 1);
+      CollectPulledUpPredicates(m, *node.kids[1], out, depth + 1);
+      if (rd::HasPred(node.expr)) {
+        push_pred(*node.expr.predicate);
+      }
+    } else if (op == LO::kCrossJoin) {
+      CollectPulledUpPredicates(m, *node.kids[0], out, depth + 1);
+      CollectPulledUpPredicates(m, *node.kids[1], out, depth + 1);
+    } else if (op == LO::kOuterJoin && node.expr.join_type == 0) {
+      // LEFT OUTER preserves left-side predicates; right side may be NULL.
+      CollectPulledUpPredicates(m, *node.kids[0], out, depth + 1);
+    } else if (op == LO::kOuterJoin && node.expr.join_type == 1) {
+      // RIGHT OUTER preserves right-side predicates.
+      CollectPulledUpPredicates(m, *node.kids[1], out, depth + 1);
+    } else if (op == LO::kSemiJoin) {
+      CollectPulledUpPredicates(m, *node.kids[0], out, depth + 1);
+    } else if (op == LO::kAntiJoin) {
+      CollectPulledUpPredicates(m, *node.kids[0], out, depth + 1);
+    }
+  }
+}
+
 size_t SimplifySelAndJoinsRec(
     const Memo& m, PropCache& props,
     NodePtr& node,  // NOLINT(misc-no-recursion)
@@ -1795,6 +1967,49 @@ size_t SimplifySelAndJoinsRec(
       PropagateFlags(*node, bl, sb);
       props.Invalidate();
       return rw + 1;
+    }
+    // predicate_pullup_redundancy: drop pure non-throwing conjuncts already
+    // guaranteed by a descendant filter pulled up through projections, grouped
+    // aggregations, and non-null-supplying join sides.
+    if (rd::HasPred(node->expr) && node->expr.target_list.empty()) {
+      std::vector<Expr> pulled;
+      CollectPulledUpPredicates(m, *node->kids[0], &pulled);
+      if (!pulled.empty()) {
+        auto pred_key = [&](const Expr& e) -> Str {
+          const Expr canon = rd::CanonicalizeConjuncts(e);
+          return rd::ExpressionIdentity(canon ? canon : e);
+        };
+        std::unordered_set<Str> guaranteed;
+        guaranteed.reserve(pulled.size());
+        for (const Expr& pe : pulled) {
+          guaranteed.insert(pred_key(pe));
+        }
+        const auto conjs = SplitConjuncts(*node->expr.predicate);
+        std::vector<Expr> kept;
+        kept.reserve(conjs.size());
+        size_t dropped = 0;
+        for (const Expr& c : conjs) {
+          if (c && !ContainsParameterSlot(c) &&
+              guaranteed.contains(pred_key(c))) {
+            ++dropped;
+          } else {
+            kept.push_back(c);
+          }
+        }
+        if (dropped > 0) {
+          if (kept.empty()) {
+            const bool bl = node->branch_local;
+            const bool sb = node->sample_barrier;
+            node = std::move(node->kids[0]);
+            PropagateFlags(*node, bl, sb);
+          } else {
+            node->expr.predicate = CombineConjuncts(std::move(kept));
+            node->is_base_group = false;
+          }
+          props.Invalidate();
+          return rw + dropped;
+        }
+      }
     }
     // cross_to_inner_with_predicate: defer when a child still contains a
     // predicate-less kCrossJoin and `pred` has a single-side conjunct heading
