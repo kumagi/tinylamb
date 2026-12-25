@@ -1382,4 +1382,162 @@ TEST_F(MaterializedViewTest, SpjViewBackJoinsExtraTables) {
   EXPECT_FALSE(expected[0].empty());
 }
 
+TEST_F(MaterializedViewTest, FromOrderIndependentSingleTableAndSpjgBackJoin) {
+  Run("CREATE TABLE mv6_dim (id INT64 PRIMARY KEY, grp INT64 NOT NULL);");
+  Run("CREATE TABLE mv6_nonuniq (id INT64, grp INT64 NOT NULL);");
+  Run("CREATE TABLE mv6_fact (id INT64 PRIMARY KEY, d_id INT64 NOT NULL, "
+      "amt INT64);");
+  Run("CREATE TABLE mv6_extra (id INT64 PRIMARY KEY, f_id INT64, x INT64);");
+  Run("INSERT INTO mv6_dim VALUES (0, 10), (1, 10), (2, 20), (3, 30);");
+  Run("INSERT INTO mv6_nonuniq VALUES (0, 10), (0, 10), (1, 20);");
+  std::string ins = "INSERT INTO mv6_fact VALUES ";
+  for (int i = 0; i < 400; ++i) {
+    if (i > 0) ins += ", ";
+    ins += "(" + std::to_string(i) + ", " + std::to_string(i % 5) + ", " +
+           std::to_string((i % 2) == 0 ? 100 + (i % 50) : i % 10) + ")";
+  }
+  Run(ins + ";");
+  ins = "INSERT INTO mv6_extra VALUES ";
+  for (int i = 0; i < 160; ++i) {
+    if (i > 0) ins += ", ";
+    ins += "(" + std::to_string(i) + ", " + std::to_string((i * 2) % 400) +
+           ", " + std::to_string(i) + ")";
+  }
+  Run(ins + ";");
+  Run("ANALYZE TABLE mv6_dim;");
+  Run("ANALYZE TABLE mv6_nonuniq;");
+  Run("ANALYZE TABLE mv6_fact;");
+  Run("ANALYZE TABLE mv6_extra;");
+
+  // (a) FROM order starting with extra table still matches SPJ MV on (f, d).
+  const std::string q_reordered1 =
+      "SELECT f.id, d.grp, e.x FROM mv6_extra e "
+      "JOIN mv6_fact f ON e.f_id = f.id "
+      "JOIN mv6_dim d ON f.d_id = d.id "
+      "WHERE d.grp >= 20 AND f.amt >= 140 ORDER BY f.id, e.x;";
+  const std::string q_reordered2 =
+      "SELECT f.id, d.grp, e.x FROM mv6_dim d "
+      "JOIN mv6_extra e ON e.x >= 0 "
+      "JOIN mv6_fact f ON f.d_id = d.id AND e.f_id = f.id "
+      "WHERE d.grp >= 20 AND f.amt >= 140 ORDER BY f.id, e.x;";
+  // (b) Single-table SPJ MV back-join.
+  const std::string q_single =
+      "SELECT f.id, f.amt, e.x FROM mv6_extra e "
+      "JOIN mv6_fact f ON e.f_id = f.id "
+      "WHERE f.amt >= 130 ORDER BY f.id, e.x;";
+  // (c) SPJG aggregate MV back-join with unique dimension (rollup + exact +
+  // empty global COUNT = 0), and non-unique negative case.
+  const std::string q_spjg_rollup =
+      "SELECT d.grp, SUM(f.amt) AS s, COUNT(*) AS c "
+      "FROM mv6_fact f JOIN mv6_dim d ON f.d_id = d.id "
+      "WHERE d.grp >= 10 GROUP BY d.grp ORDER BY d.grp;";
+  const std::string q_spjg_exact =
+      "SELECT d.id, SUM(f.amt) AS s "
+      "FROM mv6_fact f JOIN mv6_dim d ON f.d_id = d.id "
+      "WHERE d.grp = 20 GROUP BY d.id ORDER BY d.id;";
+  const std::string q_spjg_empty =
+      "SELECT COUNT(*) AS c, SUM(f.amt) AS s "
+      "FROM mv6_fact f JOIN mv6_dim d ON f.d_id = d.id "
+      "WHERE d.grp = 999;";
+  const std::string q_spjg_nonuniq =
+      "SELECT u.grp, SUM(f.amt) AS s, COUNT(*) AS c "
+      "FROM mv6_fact f JOIN mv6_nonuniq u ON f.d_id = u.id "
+      "GROUP BY u.grp ORDER BY u.grp;";
+
+  const auto exp_r1 = Run(q_reordered1);
+  const auto exp_r2 = Run(q_reordered2);
+  const auto exp_single = Run(q_single);
+  const auto exp_rollup = Run(q_spjg_rollup);
+  const auto exp_exact = Run(q_spjg_exact);
+  const auto exp_empty = Run(q_spjg_empty);
+  const auto exp_nonuniq = Run(q_spjg_nonuniq);
+
+  Run("CREATE MATERIALIZED VIEW mv6_spj AS "
+      "SELECT f.id, f.d_id, f.amt, d.id AS did, d.grp "
+      "FROM mv6_fact f JOIN mv6_dim d ON f.d_id = d.id "
+      "WHERE d.grp >= 20 AND f.amt >= 140;");
+  Run("CREATE MATERIALIZED VIEW mv6_hi AS "
+      "SELECT id, d_id, amt FROM mv6_fact WHERE amt >= 120;");
+  Run("CREATE MATERIALIZED VIEW mv6_agg AS "
+      "SELECT d_id, SUM(amt) AS s, COUNT(*) AS c FROM mv6_fact GROUP BY d_id;");
+  Run("ANALYZE TABLE mv6_spj;");
+  Run("ANALYZE TABLE mv6_hi;");
+  Run("ANALYZE TABLE mv6_agg;");
+  ASSERT_EQ(context_->PreCommit(), Status::kSuccess);
+  context_ = std::make_unique<TransactionContext>(database_->BeginContext());
+
+  EXPECT_TRUE(UsesMv(q_reordered1, "mv6_spj")) << Explain(q_reordered1);
+  EXPECT_EQ(Run(q_reordered1), exp_r1);
+  EXPECT_TRUE(UsesMv(q_reordered2, "mv6_spj")) << Explain(q_reordered2);
+  EXPECT_EQ(Run(q_reordered2), exp_r2);
+  EXPECT_TRUE(UsesMv(q_single, "mv6_hi")) << Explain(q_single);
+  EXPECT_EQ(Run(q_single), exp_single);
+  EXPECT_TRUE(UsesMv(q_spjg_rollup, "mv6_agg")) << Explain(q_spjg_rollup);
+  EXPECT_EQ(Run(q_spjg_rollup), exp_rollup);
+  EXPECT_TRUE(UsesMv(q_spjg_exact, "mv6_agg")) << Explain(q_spjg_exact);
+  EXPECT_EQ(Run(q_spjg_exact), exp_exact);
+  EXPECT_TRUE(UsesMv(q_spjg_empty, "mv6_agg")) << Explain(q_spjg_empty);
+  EXPECT_EQ(Run(q_spjg_empty), exp_empty);
+  EXPECT_FALSE(UsesMv(q_spjg_nonuniq, "mv6_agg")) << Explain(q_spjg_nonuniq);
+  EXPECT_EQ(Run(q_spjg_nonuniq), exp_nonuniq);
+}
+
+TEST_F(MaterializedViewTest, MvIndexScanIntervalContainmentAndUnblockedCse) {
+  Run("CREATE TABLE mv6_iv (id INT64 PRIMARY KEY, k INT64 NOT NULL, "
+      "d INTERVAL NOT NULL, v INT64);");
+  std::string ins = "INSERT INTO mv6_iv VALUES ";
+  for (int i = 0; i < 600; ++i) {
+    if (i > 0) ins += ", ";
+    ins += "(" + std::to_string(i) + ", " + std::to_string(i) + ", " +
+           "INTERVAL " + std::to_string(i % 10) + " DAY, " +
+           std::to_string(i * 3) + ")";
+  }
+  Run(ins + ";");
+  Run("ANALYZE TABLE mv6_iv;");
+
+  const std::string q_pt =
+      "SELECT k, s FROM (SELECT k, SUM(v) AS s FROM mv6_iv "
+      "WHERE d >= INTERVAL 5 DAY GROUP BY k) WHERE k = 105;";
+  const std::string q_wide =
+      "SELECT k, SUM(v) AS s FROM mv6_iv "
+      "WHERE d >= INTERVAL 1 DAY AND k = 105 GROUP BY k;";
+  const std::string q_cse =
+      "SELECT a.id, b.v FROM "
+      "(SELECT id, v FROM mv6_iv WHERE k BETWEEN 10 AND 500) a "
+      "JOIN (SELECT id, v FROM mv6_iv WHERE k BETWEEN 10 AND 500) b "
+      "ON a.id = b.id ORDER BY a.id;";
+  const auto exp_pt = Run(q_pt);
+  const auto exp_wide = Run(q_wide);
+  const auto exp_cse = Run(q_cse);
+  const std::string cse_before = Explain(q_cse);
+
+  Run("CREATE MATERIALIZED VIEW mv6_iv_agg AS "
+      "SELECT k, d, SUM(v) AS s FROM mv6_iv "
+      "WHERE d >= INTERVAL 3 DAY GROUP BY k, d;");
+  Run("CREATE INDEX mv6_iv_agg_k_idx ON mv6_iv_agg (k);");
+  Run("ANALYZE TABLE mv6_iv_agg;");
+  ASSERT_EQ(context_->PreCommit(), Status::kSuccess);
+  context_ = std::make_unique<TransactionContext>(database_->BeginContext());
+
+  const std::string ex_pt = Explain(q_pt);
+  EXPECT_NE(ex_pt.find("mv6_iv_agg"), std::string::npos) << ex_pt;
+  EXPECT_NE(ex_pt.find("Index"), std::string::npos) << ex_pt;
+  EXPECT_EQ(Run(q_pt), exp_pt);
+  EXPECT_FALSE(UsesMv(q_wide, "mv6_iv_agg")) << Explain(q_wide);
+  EXPECT_EQ(Run(q_wide), exp_wide);
+
+  // Grouped MV `mv6_iv_agg` cannot match the ungrouped self-join, so implicit
+  // CSE hoisting keeps firing if it fired without the MV.
+  const std::string cse_after = Explain(q_cse);
+  if (cse_before.find("$cse_") != std::string::npos ||
+      cse_before.find("SharedCte") != std::string::npos) {
+    EXPECT_TRUE(cse_after.find("$cse_") != std::string::npos ||
+                cse_after.find("SharedCte") != std::string::npos)
+        << "before:\n"
+        << cse_before << "\nafter:\n"
+        << cse_after;
+  }
+  EXPECT_EQ(Run(q_cse), exp_cse);
+}
+
 }  // namespace tinylamb

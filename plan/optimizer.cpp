@@ -221,6 +221,218 @@ cascades::RuleSet BuildSampleSafeRuleSet(const cascades::RuleSet& base) {
   return safe;
 }
 
+cascades::RuleSet AttachMatViewRule(
+    const cascades::RuleSet& base,
+    const std::vector<plan_ir::MatViewCandidate>* candidates) {
+  using LO = cascades::LogicalOperator;
+  cascades::RuleSet rs = base;
+  rs.Add(cascades::Rule(
+      "matview_match", cascades::Pattern::Any(),
+      [candidates](const cascades::Bindings&, cascades::Memo& m,
+                   cascades::GroupId g, const cascades::LogicalExpression& e) {
+        if (auto* rc = m.ActiveRuleContext(); rc != nullptr) {
+          (void)InjectMatViewAlternativesForExpr(m, g, e, *candidates, *rc);
+        }
+      },
+      {LO::kAggregation, LO::kProjection, LO::kJoin, LO::kScan}));
+  return rs;
+}
+
+// Conservative pre-check used by `HoistImplicitCse`: returns false only when
+// `mv` cannot possibly match any site in `root` (so unrelated queries over the
+// same base table still get implicit CSE hoisting).
+bool MatViewCouldMatchLogicalTree(
+    const plan_ir::MatViewCandidate& mv, const normalize::LogicalNode& root,
+    const std::unordered_map<Str, Str>& rel_to_phys) {
+  using LO = cascades::LogicalOperator;
+  if (mv.mv_name.empty() || mv.base_tables.empty()) {
+    return false;
+  }
+  const Str mv_low = AsciiToLower(mv.mv_name);
+  std::unordered_map<Str, size_t> req_counts;
+  for (const auto& [alias, phys] : mv.base_tables) {
+    (void)alias;
+    ++req_counts[AsciiToLower(phys)];
+  }
+  const auto phys_of = [&](const Str& rel) -> Str {
+    const auto it = rel_to_phys.find(rel);
+    return AsciiToLower(it != rel_to_phys.end() ? it->second : rel);
+  };
+  bool references_mv = false;
+  const auto scan_refs_mv = [&](auto&& self,
+                                const normalize::LogicalNode& n) -> void {
+    if (references_mv) {
+      return;
+    }
+    if (n.expr.operation == LO::kScan && !n.relations.empty() &&
+        phys_of(n.relations[0]) == mv_low) {
+      references_mv = true;
+      return;
+    }
+    for (const auto& k : n.kids) {
+      if (k != nullptr) {
+        self(self, *k);
+      }
+    }
+  };
+  scan_refs_mv(scan_refs_mv, root);
+  if (references_mv) {
+    return false;
+  }
+
+  auto has_agg_type = [&](AggregationType t) {
+    return rg::any_of(mv.agg_outputs,
+                      [&](const auto& o) { return o.agg_type == t; });
+  };
+  auto collect_col_names = [&](auto&& self, const Expr& e,
+                               StrSet* out) -> void {
+    if (!e) {
+      return;
+    }
+    if (e->Type() == TT::kColumnValue) {
+      out->insert(AsciiToLower(e->AsColumnValue().GetColumnName().name));
+      return;
+    }
+    for (const Expr& ch : ExpressionChildren(e)) {
+      self(self, ch, out);
+    }
+  };
+  std::vector<StrSet> mv_pred_cols;
+  mv_pred_cols.reserve(mv.residual_preds.size());
+  for (const Expr& mp : mv.residual_preds) {
+    StrSet cs;
+    collect_col_names(collect_col_names, mp, &cs);
+    mv_pred_cols.push_back(std::move(cs));
+  }
+  const bool single_table_no_eq =
+      mv.base_tables.size() == 1 && mv.equi_join_preds.empty();
+
+  struct SpjSummary {
+    bool is_spj{false};
+    std::unordered_map<Str, size_t> tables;
+    bool has_filter{false};
+    StrSet pred_cols;
+  };
+  auto covers_req = [&](const std::unordered_map<Str, size_t>& got) {
+    for (const auto& [phys, cnt] : req_counts) {
+      const auto it = got.find(phys);
+      if (it == got.end() || it->second < cnt) {
+        return false;
+      }
+    }
+    return true;
+  };
+  auto preds_plausible = [&](const SpjSummary& s) {
+    if (mv.residual_preds.empty()) {
+      return true;
+    }
+    if (!s.has_filter) {
+      return false;
+    }
+    if (single_table_no_eq && s.tables.size() == 1 &&
+        s.tables.begin()->second == 1) {
+      for (const StrSet& req_c : mv_pred_cols) {
+        if (!req_c.empty() && rg::none_of(req_c, [&](const Str& c) {
+              return s.pred_cols.contains(c);
+            })) {
+          return false;
+        }
+      }
+    }
+    return true;
+  };
+
+  bool could_match = false;
+  const auto walk = [&](auto&& self,
+                        const normalize::LogicalNode& n) -> SpjSummary {
+    std::vector<SpjSummary> kids;
+    kids.reserve(n.kids.size());
+    for (const auto& k : n.kids) {
+      kids.push_back(k != nullptr ? self(self, *k) : SpjSummary{});
+    }
+    if (could_match || n.sample_barrier || n.branch_local) {
+      return {};
+    }
+    const LO op = n.expr.operation;
+    if (mv.is_grouped && op == LO::kAggregation && kids.size() == 1 &&
+        kids[0].is_spj && covers_req(kids[0].tables) &&
+        preds_plausible(kids[0]) && (!n.expr.predicate || !*n.expr.predicate) &&
+        !n.expr.target_list.empty()) {
+      bool aggs_ok = true;
+      for (const auto& ne : n.expr.target_list) {
+        if (!ne.expression || ne.expression->Type() != TT::kAggregateExp) {
+          aggs_ok = false;
+          break;
+        }
+        const AggregationType at =
+            ne.expression->AsAggregateExpression().GetType();
+        if (at == AggregationType::kAvg) {
+          if (!has_agg_type(AggregationType::kSum) ||
+              !has_agg_type(AggregationType::kCount)) {
+            aggs_ok = false;
+            break;
+          }
+        } else if (!has_agg_type(at)) {
+          aggs_ok = false;
+          break;
+        }
+      }
+      if (aggs_ok) {
+        could_match = true;
+      }
+      return {};
+    }
+    SpjSummary cur;
+    if (op == LO::kScan && !n.relations.empty()) {
+      cur.is_spj = true;
+      ++cur.tables[phys_of(n.relations[0])];
+      if (n.scan_filter) {
+        cur.has_filter = true;
+        collect_col_names(collect_col_names, n.scan_filter, &cur.pred_cols);
+      }
+    } else if (op == LO::kSelection && kids.size() == 1 && kids[0].is_spj) {
+      cur = std::move(kids[0]);
+      if (n.expr.predicate && *n.expr.predicate) {
+        cur.has_filter = true;
+        collect_col_names(collect_col_names, *n.expr.predicate, &cur.pred_cols);
+      }
+    } else if ((op == LO::kCrossJoin ||
+                (op == LO::kJoin && n.expr.join_type == 0)) &&
+               kids.size() == 2 && kids[0].is_spj && kids[1].is_spj) {
+      cur = std::move(kids[0]);
+      for (const auto& [phys, cnt] : kids[1].tables) {
+        cur.tables[phys] += cnt;
+      }
+      cur.has_filter = cur.has_filter || kids[1].has_filter;
+      cur.pred_cols.insert(kids[1].pred_cols.begin(), kids[1].pred_cols.end());
+      if (n.expr.predicate && *n.expr.predicate) {
+        cur.has_filter = true;
+        collect_col_names(collect_col_names, *n.expr.predicate, &cur.pred_cols);
+      }
+    } else if (op == LO::kProjection && kids.size() == 1 && kids[0].is_spj) {
+      if (!mv.is_grouped && covers_req(kids[0].tables) &&
+          preds_plausible(kids[0])) {
+        could_match = true;
+      }
+      const bool pass_through =
+          !n.expr.target_list.empty() &&
+          rg::all_of(n.expr.target_list, [](const auto& ne) {
+            return ne.expression && ne.expression->Type() == TT::kColumnValue;
+          });
+      if (pass_through) {
+        cur = std::move(kids[0]);
+      }
+    }
+    if (!mv.is_grouped && cur.is_spj && covers_req(cur.tables) &&
+        preds_plausible(cur)) {
+      could_match = true;
+    }
+    return cur;
+  };
+  (void)walk(walk, root);
+  return could_match;
+}
+
 StatusOr<Nameds> ExpandSelect(const QueryData& q, TransactionContext& ctx) {
   if (!rg::any_of(q.select_, IsStar)) {
     return q.select_;
@@ -7725,10 +7937,15 @@ StatusOr<LogicalOptimizeResult> Optimizer::OptimizeLogical(
   // candidate Orca CTEs BEFORE Stage 1b so hoisted CTEs benefit from column
   // pruning, disjunctive predicate pushdown, and Cascades sharing vs inlining.
   StrSet mv_base_tables;
-  for (const plan_ir::MatViewCandidate& mv : opts.matview_candidates) {
-    for (const auto& [alias, phys] : mv.base_tables) {
-      (void)alias;
-      mv_base_tables.insert(AsciiToLower(phys));
+  if (query.tree.root != nullptr) {
+    for (const plan_ir::MatViewCandidate& mv : opts.matview_candidates) {
+      if (!MatViewCouldMatchLogicalTree(mv, *query.tree.root, rel_to_phys)) {
+        continue;
+      }
+      for (const auto& [alias, phys] : mv.base_tables) {
+        (void)alias;
+        mv_base_tables.insert(AsciiToLower(phys));
+      }
     }
   }
   const auto run_implicit_cse = [&]() -> size_t {
@@ -8230,10 +8447,6 @@ StatusOr<LogicalOptimizeResult> Optimizer::OptimizeLogical(
     }
   }
 
-  if (!opts.matview_candidates.empty() && !req.require_row_position) {
-    (void)InjectMatViewAlternatives(memo, root, opts.matview_candidates, rctx);
-  }
-
   const cascades::ImplementationRuleSet* impl = &DefaultImplementationRules();
   cascades::ImplementationRuleSet custom_impl;
   if (!opts.disabled_implementation_rules.empty() ||
@@ -8245,11 +8458,17 @@ StatusOr<LogicalOptimizeResult> Optimizer::OptimizeLogical(
                  [&](const auto& ex) { custom_impl.Add(ex); });
     impl = &custom_impl;
   }
-  const cascades::RuleSet sample_rules =
-      has_samples ? BuildSampleSafeRuleSet(opts.relational_rules)
-                  : cascades::RuleSet{};
-  cascades::SearchEngine search(
-      std::move(memo), has_samples ? sample_rules : opts.relational_rules);
+  const cascades::RuleSet* active_rules = &opts.relational_rules;
+  cascades::RuleSet custom_rules;
+  if (has_samples) {
+    custom_rules = BuildSampleSafeRuleSet(*active_rules);
+    active_rules = &custom_rules;
+  }
+  if (!opts.matview_candidates.empty() && !req.require_row_position) {
+    custom_rules = AttachMatViewRule(*active_rules, &opts.matview_candidates);
+    active_rules = &custom_rules;
+  }
+  cascades::SearchEngine search(std::move(memo), *active_rules);
   search.SetStepBudget(opts.search_step_budget);
   rctx.implementation_rules = impl;
   Opt<ScopedActiveRewriteSchema> search_schema_guard;
@@ -9515,9 +9734,6 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
   ASSIGN_OR_RETURN(GroupId, imported_root,
                    normalize::ImportLogicalTreeIntoMemo(ltree, memo));
   root = imported_root;
-  if (!opts.matview_candidates.empty() && !q.require_row_position_) {
-    (void)InjectMatViewAlternatives(memo, root, opts.matview_candidates, rctx);
-  }
 
   cascades::PhysicalProperties props;
   props.require_row_position = q.require_row_position_;
@@ -9588,12 +9804,17 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
                  [&](const auto& ex) { custom_impl.Add(ex); });
     impl = &custom_impl;
   }
-  const cascades::RuleSet sample_rules =
-      q.samples_.empty() ? cascades::RuleSet{}
-                         : BuildSampleSafeRuleSet(opts.relational_rules);
-  cascades::SearchEngine search(std::move(memo), q.samples_.empty()
-                                                     ? opts.relational_rules
-                                                     : sample_rules);
+  const cascades::RuleSet* active_rules = &opts.relational_rules;
+  cascades::RuleSet custom_rules;
+  if (!q.samples_.empty()) {
+    custom_rules = BuildSampleSafeRuleSet(*active_rules);
+    active_rules = &custom_rules;
+  }
+  if (!opts.matview_candidates.empty() && !q.require_row_position_) {
+    custom_rules = AttachMatViewRule(*active_rules, &opts.matview_candidates);
+    active_rules = &custom_rules;
+  }
+  cascades::SearchEngine search(std::move(memo), *active_rules);
   search.SetStepBudget(opts.search_step_budget);
   rctx.implementation_rules = impl;
   Opt<ScopedActiveRewriteSchema> search_schema_guard;

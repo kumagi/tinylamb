@@ -2595,7 +2595,11 @@ StatusOr<GroupId> Memo::TryBuild(const StrVec& relations,
           const uint64_t nh = e.StructuralHash();
           expr_hashes_[g.id][ei] = nh;
           InsertGroupExpr(g.id, ei, nh);
-          if (IsCongruenceEligible(g, e)) {
+          if (IsCongruenceEligible(g, e) &&
+              rg::none_of(e.children, [&](GroupId ch) {
+                return ch < groups_.size() &&
+                       groups_[ch].tag.starts_with("mv_");
+              })) {
             congruence_table_.Insert(CongruenceHash(g, nh),
                                      ExprLoc{.group = g.id, .index = ei});
           }
@@ -2945,7 +2949,8 @@ void Memo::EraseGroupExpr(GroupId group, size_t index, uint64_t expr_hash) {
                     ExprLoc{.group = group, .index = index});
 }
 bool Memo::IsCongruenceEligible(const Group& group, const LE& expr) {
-  if (group.sample_barrier || group.branch_local) {
+  if (group.sample_barrier || group.branch_local ||
+      group.tag.starts_with("mv_")) {
     return false;
   }
   // kScan is excluded until Group::filter moves into ScanOp::filter because
@@ -3016,7 +3021,10 @@ void Memo::InsertGroupCongruence(GroupId group) {
   }
   const Group& grp = groups_[group];
   for (size_t i = 0; i < grp.expressions.size(); ++i) {
-    if (IsCongruenceEligible(grp, grp.expressions[i])) {
+    if (IsCongruenceEligible(grp, grp.expressions[i]) &&
+        rg::none_of(grp.expressions[i].children, [&](GroupId ch) {
+          return ch < groups_.size() && groups_[ch].tag.starts_with("mv_");
+        })) {
       congruence_table_.Insert(CongruenceHash(grp, expr_hashes_[group][i]),
                                ExprLoc{.group = group, .index = i});
     }
@@ -3097,7 +3105,10 @@ void Memo::RewriteGroupExpressionsForMerge(
     pg.expressions.PushBack(std::move(e));
     expr_hashes_[p].push_back(h);
     InsertGroupExpr(p, new_idx, h);
-    if (IsCongruenceEligible(pg, pg.expressions[new_idx])) {
+    if (IsCongruenceEligible(pg, pg.expressions[new_idx]) &&
+        rg::none_of(pg.expressions[new_idx].children, [&](GroupId ch) {
+          return ch < groups_.size() && groups_[ch].tag.starts_with("mv_");
+        })) {
       const uint64_t ck = CongruenceHash(pg, h);
       const GroupId other =
           FindCongruentGroup(pg, h, pg.expressions[new_idx], ck);
@@ -3190,7 +3201,10 @@ GroupId Memo::MergeGroups(GroupId raw_keep, GroupId raw_drop) {
         ++kg.filter_version;
       }
       for (size_t i = 0; i < kg.expressions.size(); ++i) {
-        if (!IsCongruenceEligible(kg, kg.expressions[i])) {
+        if (!IsCongruenceEligible(kg, kg.expressions[i]) ||
+            rg::any_of(kg.expressions[i].children, [&](GroupId ch) {
+              return ch < groups_.size() && groups_[ch].tag.starts_with("mv_");
+            })) {
           continue;
         }
         const uint64_t h = expr_hashes_[keep][i];
@@ -3248,7 +3262,10 @@ GroupId Memo::MergeGroups(GroupId raw_keep, GroupId raw_drop) {
       expr_hashes_[keep].push_back(h);
       InsertGroupExpr(keep, new_idx, h);
       added_to_keep = true;
-      if (IsCongruenceEligible(kg, kg.expressions[new_idx])) {
+      if (IsCongruenceEligible(kg, kg.expressions[new_idx]) &&
+          rg::none_of(kg.expressions[new_idx].children, [&](GroupId ch) {
+            return ch < groups_.size() && groups_[ch].tag.starts_with("mv_");
+          })) {
         const uint64_t ck = CongruenceHash(kg, h);
         const GroupId other =
             FindCongruentGroup(kg, h, kg.expressions[new_idx], ck);
@@ -3773,7 +3790,9 @@ StatusOr<bool> Memo::TryAddExpression(GroupId group, LE expr) {
     if (!valid(kids[0])) {
       return bad("single-child logical operator child out of range");
     }
-    if (!same_rels(groups_[kids[0]], tgt) &&
+    const bool is_mv_bridge =
+        op == LO::kProjection && groups_[kids[0]].tag.starts_with("mv_");
+    if (!same_rels(groups_[kids[0]], tgt) && !is_mv_bridge &&
         !(is_subset_rels(groups_[kids[0]], tgt) &&
           ValidateSubsetSchemaCompatible(tgt, expr))) {
       return bad("operator must preserve the group's relation set");
@@ -3799,7 +3818,11 @@ StatusOr<bool> Memo::TryAddExpression(GroupId group, LE expr) {
   if (HasGroupExpr(group, expr_hash, expr)) {
     return false;
   }
-  const bool cong_eligible = IsCongruenceEligible(tgt, expr);
+  const bool cong_eligible =
+      IsCongruenceEligible(tgt, expr) &&
+      rg::none_of(expr.children, [&](GroupId ch) {
+        return ch < groups_.size() && groups_[ch].tag.starts_with("mv_");
+      });
   const uint64_t cong_hash =
       cong_eligible ? CongruenceHash(tgt, expr_hash) : 0ULL;
   if (cong_eligible) {
@@ -6411,6 +6434,9 @@ bool TryEmitTreeCuts(Memo& m, GroupId g, const StrVec& rels,
 
 void EnumerateJoinGroup(Memo& m, GroupId g, const LE& e) {
   g = m.FindGroup(g);
+  if (m.Get(g).tag.starts_with("mv_")) {
+    return;
+  }
   const StrVec rels = m.Get(g).relations;
   const size_t n = rels.size();
   const bool is_inner_or_cross =
@@ -7154,7 +7180,7 @@ void RulePushProjThroughJoin(const Bindings& b, Memo& m, GroupId g,
   const GroupId in_id = b.at("input");
   const Group& in = m.Get(in_id);
   if (in.tag.starts_with("join-project-join:") ||
-      in.tag.starts_with("join-project-sel:")) {
+      in.tag.starts_with("join-project-sel:") || in.tag.starts_with("mv_")) {
     return;
   }
   struct JoinCand {
