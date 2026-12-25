@@ -280,6 +280,22 @@ struct StageProgram {
       std::span<const size_t> input_cols = {}, size_t key_count = 0,
       ErrorRegime regime = ErrorRegime::kStrict);
 
+  // K12 hash-table state layouts addressed by `kHtProbe` (`Op::aux`).
+  enum class HtLayout : uint32_t {
+    kFlatAoS16 = 0,  // `FlatAoS16Slot` open-addressed INT64 slots.
+  };
+  // `kOutStore::aux` of a join-probe stage.
+  enum class HtProbeOut : uint32_t {
+    kHeads = 0,  // One head entry per lane (`SIZE_MAX` on miss).
+    kPairs = 1,  // Hit lanes only: (probe ordinal, build row) via `kCompact`.
+  };
+  // Builds the canonical F1/L15 first-hit join-probe StageProgram
+  // `kScanCol(key) -> kHash(K14, seed 0) -> kHtProbe(layout) -> [kCompact]
+  // -> kOutStore(out) -> kErrorBarrier(kPerLane)`. 1:N chain expansion is
+  // the caller's continuation region (L15 First-Hit Expand split).
+  [[nodiscard]] static StageProgram BuildHtProbe(HtLayout layout,
+                                                 HtProbeOut out);
+
   // Structural validation independent of the backing LambScalar frames.
   [[nodiscard]] bool Valid() const noexcept;
 

@@ -340,5 +340,55 @@ class JitInt64Kernels {
   bool cache_hit_{false};
 };
 
+namespace jit_detail {
+class CompiledModuleHandle;
+}  // namespace jit_detail
+
+// F1/L7/L15: compiled join probe. One process-cached module per M5 tier
+// lowers the two `StageProgram::BuildHtProbe(kFlatAoS16, kHeads | kPairs)`
+// stages through `EmitLoopRegion<W>`: inline K14 `HashInt64`, start buckets
+// software-pipelined through loop-carried registers, linear probing over
+// `FlatAoS16Slot`, a rolling `kPrefetchRows`-row L7 prefetch window (selected
+// at run time when `mask >= kPrefetchMinMask`, i.e. tables beyond L2), and a
+// schedule-late `entries[head].row` gather for pairs. Results are
+// bit-identical to the Tier C0 references `ProbeFlatAoS16Batch` /
+// `ProbeFlatAoS16PairsTierC0`, which also serve LLVM-OFF builds and the M12
+// async tier-up window. 1:N chain expansion stays in the caller's
+// continuation loop (L15 First-Hit Expand split).
+class JitHtProbeStage {
+ public:
+  static constexpr size_t kPrefetchMinMask = 4095;  // 64 KiB of slots
+  static constexpr size_t kPrefetchRows = 16;
+
+  // Returns a pinned compiled kernel, or nullopt when LLVM is unavailable,
+  // compilation failed, or an async M12 compile is still in flight.
+  [[nodiscard]] static std::optional<JitHtProbeStage> Acquire() noexcept;
+  // `out_heads[i]` = head entry of the slot whose key equals `keys[i]`, or
+  // `SIZE_MAX` on a miss.
+  void ProbeHeads(const FlatAoS16Slot* slots, size_t mask, const int64_t* keys,
+                  size_t count, size_t* out_heads) const noexcept;
+  // Same contract as `ProbeFlatAoS16PairsTierC0`.
+  [[nodiscard]] size_t ProbePairs(const FlatAoS16Slot* slots, size_t mask,
+                                  const int64_t* keys, size_t begin,
+                                  size_t count, const LowProbe::Entry* entries,
+                                  uint32_t* out_probe,
+                                  uint32_t* out_build) const noexcept;
+
+  using HeadsFn = void (*)(const FlatAoS16Slot*, uint64_t, const int64_t*,
+                           uint64_t, uint64_t*);
+  // (slots, mask, keys, begin, end, entries, out_probe, out_build).
+  using PairsFn = uint64_t (*)(const FlatAoS16Slot*, uint64_t, const int64_t*,
+                               uint64_t, uint64_t, const LowProbe::Entry*,
+                               uint32_t*, uint32_t*);
+
+ private:
+  JitHtProbeStage(std::shared_ptr<const jit_detail::CompiledModuleHandle> pin,
+                  HeadsFn heads, PairsFn pairs) noexcept
+      : pin_(std::move(pin)), heads_(heads), pairs_(pairs) {}
+  std::shared_ptr<const jit_detail::CompiledModuleHandle> pin_;
+  HeadsFn heads_{nullptr};
+  PairsFn pairs_{nullptr};
+};
+
 }  // namespace tinylamb
 #endif

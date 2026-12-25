@@ -5645,4 +5645,26 @@ void ComputeIndexedKeyBoundaryMask(const uint8_t* keys, const uint32_t* order,
   }
 }
 
+size_t ProbeFlatAoS16PairsTierC0(const FlatAoS16Slot* slots, size_t mask,
+                                 const int64_t* keys, size_t begin,
+                                 size_t count, const LowProbe::Entry* entries,
+                                 uint32_t* out_probe,
+                                 uint32_t* out_build) noexcept {
+  constexpr size_t kChunk = 64;
+  std::array<size_t, kChunk> heads;
+  size_t n = 0;
+  for (size_t off = 0; off < count; off += kChunk) {
+    const size_t cnt = std::min(kChunk, count - off);
+    ProbeFlatAoS16Batch(slots, mask, keys, nullptr, 0, begin + off, cnt,
+                        heads.data());
+    for (size_t i = 0; i < cnt; ++i) {
+      if (heads[i] == SIZE_MAX) continue;
+      out_probe[n] = static_cast<uint32_t>(begin + off + i);
+      out_build[n] = static_cast<uint32_t>(entries[heads[i]].row);
+      ++n;
+    }
+  }
+  return n;
+}
+
 }  // namespace tinylamb

@@ -3547,6 +3547,8 @@ class CodegenBuilder {
                              Val* dense_null_gid, Val* tile_gids);
   bool EmitSortStage(span<const JitSortKeySpec> keys,
                      const SortKeyLayout& layout, int only_variant = -1);
+  bool EmitHtProbeStage(const StageProgram& stage, string_view fn_name,
+                        jit_detail::JitCompileTier tier);
   void EmitStage(
       span<const LambScalar* const> programs, const LambScalar* filter,
       span<const JitPackedLayout> layouts, span<const uint8_t> input_columns,
@@ -26900,6 +26902,438 @@ std::optional<uint64_t> JitInt64Kernels::FilterDictCodesU8(const uint8_t*,
   return std::nullopt;
 }
 #endif
+
+#ifdef TINYLAMB_HAS_LLVM
+// F1/L7/L15: lowers `StageProgram::BuildHtProbe` through `EmitLoopRegion<1>`.
+// Every op is consumed by the exhaustive switch (U4a); unsupported layouts or
+// op sequences return false so the caller keeps the Tier C0 reference.
+bool CodegenBuilder::EmitHtProbeStage(const StageProgram& stage,
+                                      string_view fn_name,
+                                      jit_detail::JitCompileTier tier) {
+  using Op = StageProgram::OpKind;
+  if (!stage.Valid() || stage.input_cols.size() != 1U) return false;
+  bool saw_scan = false, saw_hash = false, saw_probe = false;
+  bool saw_compact = false, saw_store = false;
+  auto out_kind = StageProgram::HtProbeOut::kHeads;
+  for (const StageProgram::Op& op : stage.ops) {
+    switch (op.kind) {
+      case Op::kScanCol:
+        if (saw_scan || op.scalar_id != 0) return false;
+        saw_scan = true;
+        break;
+      case Op::kHash:
+        if (!saw_scan || saw_hash || op.aux != 0) return false;
+        saw_hash = true;
+        break;
+      case Op::kHtProbe:
+        if (!saw_hash || saw_probe ||
+            op.aux !=
+                static_cast<uint32_t>(StageProgram::HtLayout::kFlatAoS16)) {
+          return false;
+        }
+        saw_probe = true;
+        break;
+      case Op::kCompact:
+        if (!saw_probe || saw_compact) return false;
+        saw_compact = true;
+        break;
+      case Op::kOutStore:
+        if (!saw_probe || saw_store ||
+            op.aux > static_cast<uint32_t>(StageProgram::HtProbeOut::kPairs)) {
+          return false;
+        }
+        out_kind = static_cast<StageProgram::HtProbeOut>(op.aux);
+        saw_store = true;
+        break;
+      case Op::kErrorBarrier:
+        // Probing is total: no SQL error lanes to sink.
+        if (!saw_store) return false;
+        break;
+      case Op::kFilter:
+      case Op::kProject:
+      case Op::kCallTile:
+      case Op::kDecode:
+      case Op::kGather:
+      case Op::kMaskOp:
+      case Op::kDomainWeight:
+      case Op::kDomainExpand:
+      case Op::kConst:
+      case Op::kKeyPack:
+      case Op::kKeyNorm:
+      case Op::kRfApply:
+      case Op::kRfInsert:
+      case Op::kHtUpsertHit:
+      case Op::kHtInsertBuild:
+      case Op::kAggUpdate:
+      case Op::kAggFinalize:
+      case Op::kTopnFence:
+      case Op::kTopnOffer:
+      case Op::kSwcScatter:
+      case Op::kCallRow:
+      case Op::kGuardAssume:
+        return false;
+    }
+  }
+  const bool pairs = out_kind == StageProgram::HtProbeOut::kPairs;
+  if (!saw_store || pairs != saw_compact) return false;
+
+  const bool tier_d = tier == jit_detail::JitCompileTier::kTierD;
+  LFn* fn = nullptr;
+  if (pairs) {
+    fn = u.CreateFn(u.i64,
+                    {u.ptr, u.i64, u.ptr, u.i64, u.i64, u.ptr, u.ptr, u.ptr},
+                    fn_name);
+  } else {
+    fn = u.CreateFn(u.void_ty, {u.ptr, u.i64, u.ptr, u.i64, u.ptr}, fn_name);
+  }
+  fn->addFnAttr(llvm::Attribute::NoUnwind);
+  fn->addFnAttr(llvm::Attribute::WillReturn);
+  if (!tier_d) {
+    static constexpr std::array<unsigned, 3> kPairsRo{0U, 2U, 5U};
+    static constexpr std::array<unsigned, 2> kHeadsRo{0U, 2U};
+    static constexpr std::array<unsigned, 1> kPairsWo{6U};
+    static constexpr std::array<unsigned, 1> kHeadsWo{4U};
+    const span<const unsigned> ro =
+        pairs ? span<const unsigned>(kPairsRo) : span<const unsigned>(kHeadsRo);
+    const span<const unsigned> wo =
+        pairs ? span<const unsigned>(kPairsWo) : span<const unsigned>(kHeadsWo);
+    for (unsigned i : ro) {
+      jit_detail::AddNoCaptureParamAttr(fn, i);
+      fn->addParamAttr(i, llvm::Attribute::ReadOnly);
+    }
+    for (unsigned i : wo) {
+      jit_detail::AddNoCaptureParamAttr(fn, i);
+      fn->addParamAttr(i, llvm::Attribute::WriteOnly);
+      fn->addParamAttr(i, llvm::Attribute::NoAlias);
+    }
+    if (pairs) {
+      // `out_build` doubles as the head scratch of the late row gather.
+      jit_detail::AddNoCaptureParamAttr(fn, 7U);
+      fn->addParamAttr(7U, llvm::Attribute::NoAlias);
+    }
+  }
+  Val* slots = fn->getArg(0);
+  Val* mask = fn->getArg(1);
+  Val* keys = fn->getArg(2);
+  // Pairs: lanes [begin, end) of `keys`, recorded by absolute ordinal.
+  // Heads: lanes [0, count) with `out_heads` indexed by lane.
+  Val* begin = pairs ? static_cast<Val*>(fn->getArg(3)) : u.I64(0);
+  Val* count = pairs ? fn->getArg(4) : fn->getArg(3);
+  Val* entries = pairs ? fn->getArg(5) : nullptr;
+  Val* out_probe = pairs ? fn->getArg(6) : nullptr;
+  Val* out_build = pairs ? fn->getArg(7) : nullptr;
+  Val* out_heads = pairs ? nullptr : fn->getArg(4);
+
+  u.Entry(fn);
+  constexpr uint64_t kEmpty = FlatAoS16Slot::kEmpty;
+  static_assert(offsetof(FlatAoS16Slot, key) == 0 &&
+                offsetof(FlatAoS16Slot, head) == 8 &&
+                sizeof(FlatAoS16Slot) == 16);
+  static_assert(offsetof(LowProbe::Entry, row) == 0 &&
+                sizeof(LowProbe::Entry) == 16);
+  // kHash: canonical K14 `HashInt64(key, 0)` == SplitMix64Finalizer(key).
+  auto emit_hash = [&](Val* k) -> Val* {
+    Val* z =
+        u.Mul(u.Xor(k, u.LShr(k, u.I64(30))), u.I64(0xBF58476D1CE4E5B9ULL));
+    z = u.Mul(u.Xor(z, u.LShr(z, u.I64(27))), u.I64(0x94D049BB133111EBULL));
+    return u.Xor(z, u.LShr(z, u.I64(31)));
+  };
+  auto slot_ptr = [&](Val* pos) -> Val* {
+    return u.b.CreateInBoundsGEP(u.i8, slots, u.Shl(pos, u.I64(4)));
+  };
+  // kHtProbe over `FlatAoS16Slot` from a precomputed start bucket: identical
+  // control flow to `ProbeFlatAoS16One` (empty head before key compare;
+  // full-wrap miss).
+  auto emit_probe = [&](Val* start, Val* key) -> Val* {
+    auto* pre = u.b.GetInsertBlock();
+    auto* hdr = u.BB(fn, "htp.slot");
+    auto* chk = u.BB(fn, "htp.key");
+    auto* nxt = u.BB(fn, "htp.next");
+    auto* done = u.BB(fn, "htp.done");
+    u.b.CreateBr(hdr);
+    u.b.SetInsertPoint(hdr);
+    auto* pos = u.b.CreatePHI(u.i64, 2, "htp.pos");
+    pos->addIncoming(start, pre);
+    Val* sp = slot_ptr(pos);
+    Val* head = u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, sp, u.I64(8)),
+                       alignof(FlatAoS16Slot) / 2);
+    u.b.CreateCondBr(u.Eq(head, u.I64(kEmpty)), done, chk);
+    u.b.SetInsertPoint(chk);
+    Val* skey = u.Load(u.i64, sp, alignof(FlatAoS16Slot));
+    u.b.CreateCondBr(u.Eq(skey, key), done, nxt);
+    u.b.SetInsertPoint(nxt);
+    Val* pos_next = u.And(u.Add(pos, u.I64(1)), mask);
+    pos->addIncoming(pos_next, nxt);
+    u.b.CreateCondBr(u.Eq(pos_next, start), done, hdr, u.UnlikelyWeights());
+    u.b.SetInsertPoint(done);
+    auto* res = u.b.CreatePHI(u.i64, 3, "htp.res");
+    res->addIncoming(u.I64(kEmpty), hdr);
+    res->addIncoming(head, chk);
+    res->addIncoming(u.I64(kEmpty), nxt);
+    return res;
+  };
+  // kOutStore (+ kCompact for pairs). Returns the next pair count.
+  auto emit_store = [&](Val* i, Val* head, Val* n) -> Val* {
+    if (!pairs) {
+      u.StoreAt(u.i64, head, out_heads, i, alignof(uint64_t), true);
+      return n;
+    }
+    auto* pre = u.b.GetInsertBlock();
+    auto* hit = u.BB(fn, "htp.hit");
+    auto* join = u.BB(fn, "htp.join");
+    u.b.CreateCondBr(u.Ne(head, u.I64(kEmpty)), hit, join);
+    u.b.SetInsertPoint(hit);
+    u.StoreAt(u.i32, u.b.CreateTrunc(i, u.i32), out_probe, n, alignof(uint32_t),
+              true);
+    // Head entry index for now; resolved to its build row after the loop.
+    u.StoreAt(u.i32, u.b.CreateTrunc(head, u.i32), out_build, n,
+              alignof(uint32_t), true);
+    Val* n1 = u.b.CreateAdd(n, u.I64(1), "", /*HasNUW=*/true);
+    u.b.CreateBr(join);
+    u.b.SetInsertPoint(join);
+    return u.Phi2(u.i64, n, pre, n1, hit, "htp.n");
+  };
+  auto* prefetch_fn = u.Intrinsic(Intr::prefetch, {u.ptr});
+  auto* exit_bb = u.BB(fn, "htp.exit");
+  auto* body_bb = u.BB(fn, "htp.body");
+  auto* entry_bb = u.b.GetInsertBlock();
+  u.b.CreateCondBr(u.Ule(count, begin), exit_bb, body_bb);
+  u.b.SetInsertPoint(body_bb);
+  // Clamped lookahead load: lanes at or past `count` re-read lane `base`
+  // (always in range), so no extra tail register stays live in the loop.
+  auto bucket_at = [&](Val* j, Val* base) -> Val* {
+    Val* jj = u.Sel(u.Ult(j, count), j, base);
+    return u.And(emit_hash(u.LoadAt(u.i64, keys, jj, alignof(int64_t), true)),
+                 mask);
+  };
+  // K14 start buckets for rows i..i+kRing-1 rotate through loop-carried SSA
+  // registers (no stack ring), so a hit/miss mispredict on row i never
+  // re-exposes the hash latency of the following rows.
+  constexpr unsigned kRing = 2;
+  vector<Val*> inits{u.I64(0)};
+  for (unsigned k = 0; k < kRing; ++k) {
+    inits.push_back(bucket_at(u.Add(begin, u.I64(k)), begin));
+  }
+  auto emit_main = [&](bool prefetch, string_view tag) -> Val* {
+    constexpr uint64_t kDist = JitHtProbeStage::kPrefetchRows;
+    if (prefetch) {
+      // L7: warm the first kDist buckets, then keep a rolling kDist-row
+      // prefetch window ahead of the probe for states beyond L2.
+      Val* pf_end = u.Add(begin, u.I64(kDist));
+      EmitLoopRegion<1U>(
+          fn, begin, u.Sel(u.Ult(count, pf_end), count, pf_end), {},
+          string(tag) + ".pf0",
+          [&](Val* j, const auto&) -> vector<Val*> {
+            u.b.CreateCall(prefetch_fn, {slot_ptr(bucket_at(j, j)), u.I32(0),
+                                         u.I32(1), u.I32(1)});
+            return {};
+          },
+          /*nuw_step=*/true, /*disable_vec_unroll=*/true);
+    }
+    auto res = EmitLoopRegion<1U>(
+        fn, begin, count, inits, tag,
+        [&](Val* i, const auto& st) -> vector<Val*> {
+          Val* key = u.LoadAt(u.i64, keys, i, alignof(int64_t), true);
+          Val* next = bucket_at(u.Add(i, u.I64(kRing)), i);
+          if (prefetch) {
+            u.b.CreateCall(prefetch_fn,
+                           {slot_ptr(bucket_at(u.Add(i, u.I64(kDist)), i)),
+                            u.I32(0), u.I32(1), u.I32(1)});
+          }
+          Val* head = emit_probe(st[1], key);
+          vector<Val*> out{emit_store(i, head, st[0])};
+          for (unsigned k = 2; k <= kRing; ++k) out.push_back(st[k]);
+          out.push_back(next);
+          return out;
+        },
+        /*nuw_step=*/true, /*disable_vec_unroll=*/true);
+    return res[0];
+  };
+  auto* small_bb = u.BB(fn, "htp.l1");
+  auto* big_bb = u.BB(fn, "htp.l2");
+  u.b.CreateCondBr(u.Ult(mask, u.I64(JitHtProbeStage::kPrefetchMinMask)),
+                   small_bb, big_bb);
+  u.b.SetInsertPoint(small_bb);
+  Val* n_small = emit_main(/*prefetch=*/false, "htp.s");
+  auto* small_end = u.b.GetInsertBlock();
+  u.b.CreateBr(exit_bb);
+  u.b.SetInsertPoint(big_bb);
+  Val* n_big = emit_main(/*prefetch=*/true, "htp.p");
+  auto* big_end = u.b.GetInsertBlock();
+  u.b.CreateBr(exit_bb);
+
+  u.b.SetInsertPoint(exit_bb);
+  auto* n_out = u.b.CreatePHI(u.i64, 3, "htp.out");
+  n_out->addIncoming(u.I64(0), entry_bb);
+  n_out->addIncoming(n_small, small_end);
+  n_out->addIncoming(n_big, big_end);
+  if (pairs) {
+    // Late gather (C6 schedule-late): resolve `entries[head].row` for all hit
+    // lanes in one independent-load loop so chain-entry misses overlap.
+    EmitLoopRegion<1U>(
+        fn, u.I64(0), n_out, {}, "htp.rows",
+        [&](Val* j, const auto&) -> vector<Val*> {
+          Val* head =
+              u.Z64(u.LoadAt(u.i32, out_build, j, alignof(uint32_t), true));
+          Val* row = u.Load(
+              u.i64,
+              u.b.CreateInBoundsGEP(u.i8, entries, u.Shl(head, u.I64(4))),
+              alignof(LowProbe::Entry));
+          u.StoreAt(u.i32, u.b.CreateTrunc(row, u.i32), out_build, j,
+                    alignof(uint32_t), true);
+          return {};
+        },
+        /*nuw_step=*/true);
+  }
+  if (pairs) {
+    u.b.CreateRet(n_out);
+  } else {
+    u.b.CreateRetVoid();
+  }
+  return true;
+}
+
+namespace {
+using HtProbeCache = jit_detail::SingleflightJitCache<uint8_t, CompiledModPtr>;
+constexpr const char* kHtProbeHeadsSym = "tinylamb_ht_probe_heads";
+constexpr const char* kHtProbePairsSym = "tinylamb_ht_probe_pairs";
+
+HtProbeCache& HtProbeJitCache() {
+  // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
+  static auto* const cache = new HtProbeCache(8, size_t{4} << 20);
+  return *cache;
+}
+// Per-key async single-flight and permanent-failure latches (8 keys).
+std::atomic<uint8_t> g_ht_probe_inflight{0};
+std::atomic<uint8_t> g_ht_probe_failed{0};
+
+CompiledModPtr EmitHtProbeModule(jit_detail::JitCompileTier tier) {
+  InitializeLlvm();
+  IrUnit u("tinylamb_ht_probe_stage");
+  CodegenBuilder cb(u);
+  using Out = StageProgram::HtProbeOut;
+  for (const auto& [out, sym] : {std::pair{Out::kHeads, kHtProbeHeadsSym},
+                                 std::pair{Out::kPairs, kHtProbePairsSym}}) {
+    const StageProgram stage =
+        StageProgram::BuildHtProbe(StageProgram::HtLayout::kFlatAoS16, out);
+    if (!cb.EmitHtProbeStage(stage, sym, tier)) return nullptr;
+  }
+  return u.Compile("tinylamb_ht_probe_stage", tier);
+}
+}  // namespace
+
+std::optional<JitHtProbeStage> JitHtProbeStage::Acquire() noexcept {
+  if (!JitInt64Kernels::Available() || jit_detail::IsJitProcessExiting()) {
+    return std::nullopt;
+  }
+  try {
+    const auto tier =
+        jit_detail::ResolveJitCompileTier(jit_detail::JitCompileTier::kTierB);
+    const auto key =
+        static_cast<uint8_t>((static_cast<unsigned>(tier) << 1U) |
+                             (jit_detail::IsJitOptDisabled() ? 1U : 0U));
+    const auto bit = static_cast<uint8_t>(1U << key);
+    CompiledModPtr handle = HtProbeJitCache().Lookup(key);
+    if (!handle) {
+      if ((g_ht_probe_failed.load(std::memory_order_acquire) & bit) != 0U) {
+        return std::nullopt;
+      }
+      const auto& mem_budget = ProcessMemoryBudget::Global();
+      const size_t col_limit = mem_budget.ColumnarPoolLimit();
+      if ((col_limit != 0 &&
+           col_limit < jit_detail::JitCacheRegistry::kMinGlobalBudgetBytes) ||
+          (mem_budget.Limit() != 0 &&
+           mem_budget.Limit() <
+               jit_detail::JitCacheRegistry::kMinGlobalBudgetBytes)) {
+        return std::nullopt;
+      }
+      auto compile = [key, bit, tier]() -> CompiledModPtr {
+        auto h = HtProbeJitCache().GetOrCompile(
+            key, [tier] { return EmitHtProbeModule(tier); },
+            [](const CompiledModPtr& m) noexcept {
+              return m ? m->ChargedBytes() : size_t{0};
+            });
+        if (!h || h->Lookup<HeadsFn>(kHtProbeHeadsSym) == nullptr ||
+            h->Lookup<PairsFn>(kHtProbePairsSym) == nullptr) {
+          g_ht_probe_failed.fetch_or(bit, std::memory_order_acq_rel);
+          return nullptr;
+        }
+        return h;
+      };
+      if (jit_detail::CanRunAsyncJit()) {
+        // M12: Tier C0 serves this batch; pick up the kernel at the next one.
+        if ((g_ht_probe_inflight.fetch_or(bit, std::memory_order_acq_rel) &
+             bit) == 0U) {
+          const bool ok = TrySubmitBackgroundTask([compile, bit]() noexcept {
+            try {
+              if (!jit_detail::IsJitProcessExiting()) (void)compile();
+            } catch (...) {
+            }
+            g_ht_probe_inflight.fetch_and(static_cast<uint8_t>(~bit),
+                                          std::memory_order_acq_rel);
+          });
+          if (!ok) {
+            g_ht_probe_inflight.fetch_and(static_cast<uint8_t>(~bit),
+                                          std::memory_order_acq_rel);
+          } else if (auto* submits = ThreadStatementAsyncTierSubmits();
+                     submits != nullptr) {
+            submits->fetch_add(1, std::memory_order_relaxed);
+          }
+        }
+        return std::nullopt;
+      }
+      handle = compile();
+      if (!handle) return std::nullopt;
+    }
+    auto heads = handle->Lookup<HeadsFn>(kHtProbeHeadsSym);
+    auto pairs = handle->Lookup<PairsFn>(kHtProbePairsSym);
+    if (heads == nullptr || pairs == nullptr) return std::nullopt;
+    return JitHtProbeStage(std::move(handle), heads, pairs);
+  } catch (...) {
+    return std::nullopt;
+  }
+}
+#else
+std::optional<JitHtProbeStage> JitHtProbeStage::Acquire() noexcept {
+  return std::nullopt;
+}
+#endif
+
+void JitHtProbeStage::ProbeHeads(const FlatAoS16Slot* slots, size_t mask,
+                                 const int64_t* keys, size_t count,
+                                 size_t* out_heads) const noexcept {
+  if (count == 0) return;
+#ifdef TINYLAMB_HAS_LLVM
+  if (heads_ != nullptr) {
+    pin_->RecordExecution(count);
+    static_assert(sizeof(size_t) == sizeof(uint64_t));
+    CallJit(heads_, slots, static_cast<uint64_t>(mask), keys,
+            static_cast<uint64_t>(count),
+            reinterpret_cast<uint64_t*>(out_heads));
+    return;
+  }
+#endif
+  ProbeFlatAoS16Batch(slots, mask, keys, nullptr, 0, 0, count, out_heads);
+}
+
+size_t JitHtProbeStage::ProbePairs(const FlatAoS16Slot* slots, size_t mask,
+                                   const int64_t* keys, size_t begin,
+                                   size_t count, const LowProbe::Entry* entries,
+                                   uint32_t* out_probe,
+                                   uint32_t* out_build) const noexcept {
+  if (count == 0) return 0;
+#ifdef TINYLAMB_HAS_LLVM
+  if (pairs_ != nullptr) {
+    pin_->RecordExecution(count);
+    return static_cast<size_t>(CallJit(
+        pairs_, slots, static_cast<uint64_t>(mask), keys,
+        static_cast<uint64_t>(begin), static_cast<uint64_t>(begin + count),
+        entries, out_probe, out_build));
+  }
+#endif
+  return ProbeFlatAoS16PairsTierC0(slots, mask, keys, begin, count, entries,
+                                   out_probe, out_build);
+}
 
 size_t JitDefaultThresholdRows() noexcept {
   return ParseJitRowThresholdEnv("TINYLAMB_JIT_THRESHOLD_ROWS", 1'024);

@@ -17,6 +17,7 @@
 #include <limits>
 #include <numeric>
 #include <optional>
+#include <random>
 #include <span>
 #include <sstream>
 #include <stdexcept>
@@ -14239,6 +14240,138 @@ TEST(JitTest, ProbeFlatAoS16BatchDirectAndPrefetchRingZeroLlvm) {
   EXPECT_EQ(full_out[0], 30U);
   EXPECT_EQ(full_out[1], SIZE_MAX);
   EXPECT_EQ(jit_detail::TotalJitCompilesForTest(), compiles_before);
+}
+
+TEST(JitTest, F1HtProbeStageMatchesTierC0AcrossTiersSizesAndWrap) {
+  using Tier = jit_detail::JitCompileTier;
+  using Out = StageProgram::HtProbeOut;
+  for (const Out out : {Out::kHeads, Out::kPairs}) {
+    const StageProgram stage =
+        StageProgram::BuildHtProbe(StageProgram::HtLayout::kFlatAoS16, out);
+    EXPECT_TRUE(stage.Valid());
+    EXPECT_EQ(stage.ops.size(), out == Out::kPairs ? 6U : 5U);
+    EXPECT_EQ(stage.ops[2].kind, StageProgram::OpKind::kHtProbe);
+  }
+
+  struct Table {
+    std::vector<FlatAoS16Slot> slots;
+    size_t mask{};
+    std::vector<LowProbe::Entry> entries;
+  };
+  // Builds an open-addressed table holding `keys` (heads index `entries`,
+  // whose rows are scrambled so row != head).
+  auto build = [](size_t cap, const std::vector<int64_t>& keys) {
+    Table t;
+    t.mask = cap - 1U;
+    t.slots.assign(cap, FlatAoS16Slot{});
+    for (const int64_t k : keys) {
+      size_t pos = HashSpec::Bucket(HashInt64(k), t.mask);
+      while (t.slots[pos].head != FlatAoS16Slot::kEmpty) {
+        pos = (pos + 1U) & t.mask;
+      }
+      const size_t head = t.entries.size();
+      t.entries.push_back(
+          {.row = (head * 7919U + 13U) % 1000003U, .next = SIZE_MAX});
+      t.slots[pos] = {.key = k, .head = head};
+    }
+    return t;
+  };
+  std::vector<Table> tables;
+  tables.push_back(build(4, {INT64_MIN, INT64_MAX, 0}));
+  {
+    // Completely full: a missing key must terminate after one wrap.
+    tables.push_back(build(8, {1, 2, 3, 4, 5, 6, 7, 8}));
+  }
+  for (const size_t cap : {size_t{64}, size_t{4096}, size_t{1} << 16}) {
+    std::vector<int64_t> keys{INT64_MIN, INT64_MAX, 0, -1};
+    std::mt19937_64 rng(cap);
+    const size_t fill = cap - cap / 8U;  // ~88% load: long probe chains
+    while (keys.size() < fill) {
+      keys.push_back(static_cast<int64_t>(rng() >> (rng() & 31U)));
+    }
+    std::sort(keys.begin(), keys.end());
+    keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+    tables.push_back(build(cap, keys));
+  }
+
+  auto probe_keys_for = [](const Table& t, size_t n) {
+    std::mt19937_64 rng(n * 31U + t.mask);
+    std::vector<int64_t> keys(n);
+    for (size_t i = 0; i < n; ++i) {
+      const auto& s = t.slots[rng() & t.mask];
+      keys[i] = (s.head != FlatAoS16Slot::kEmpty && (rng() & 1U) != 0U)
+                    ? s.key
+                    : static_cast<int64_t>(rng());
+    }
+    if (n > 2) {
+      keys[0] = INT64_MIN;
+      keys[n - 1] = 9;  // missing from the full 8-slot table
+    }
+    return keys;
+  };
+
+  auto check = [&](const std::optional<JitHtProbeStage>& jit,
+                   const std::string& label) {
+    for (const Table& t : tables) {
+      for (const size_t n : {size_t{0}, size_t{1}, size_t{15}, size_t{16},
+                             size_t{17}, size_t{33}, size_t{1000}}) {
+        const std::vector<int64_t> keys = probe_keys_for(t, n);
+        std::vector<size_t> want_heads(n, 0xDEAD);
+        ProbeFlatAoS16Batch(t.slots.data(), t.mask, keys.data(), nullptr, 0, 0,
+                            n, want_heads.data());
+        std::vector<uint32_t> want_p(n, 0xDEAD), want_b(n, 0xDEAD);
+        // Lanes [3, 3 + n) of a padded column report absolute ordinals.
+        std::vector<int64_t> padded(3, INT64_MIN);
+        padded.insert(padded.end(), keys.begin(), keys.end());
+        const size_t want_n = ProbeFlatAoS16PairsTierC0(
+            t.slots.data(), t.mask, padded.data(), 3, n, t.entries.data(),
+            want_p.data(), want_b.data());
+        size_t naive_n = 0;
+        for (size_t i = 0; i < n; ++i) {
+          if (want_heads[i] == SIZE_MAX) continue;
+          EXPECT_NE(t.slots[HashInt64(keys[i]) & t.mask].head,
+                    FlatAoS16Slot::kEmpty);
+          EXPECT_EQ(want_p[naive_n], 3U + i);
+          EXPECT_EQ(want_b[naive_n], t.entries[want_heads[i]].row);
+          ++naive_n;
+        }
+        EXPECT_EQ(want_n, naive_n);
+        if (!jit.has_value()) continue;
+
+        std::vector<size_t> got_heads(n, 0xBEEF);
+        jit->ProbeHeads(t.slots.data(), t.mask, keys.data(), n,
+                        got_heads.data());
+        EXPECT_EQ(got_heads, want_heads)
+            << label << " mask=" << t.mask << " n=" << n;
+        std::vector<uint32_t> got_p(n, 0xBEEF), got_b(n, 0xBEEF);
+        const size_t got_n =
+            jit->ProbePairs(t.slots.data(), t.mask, padded.data(), 3, n,
+                            t.entries.data(), got_p.data(), got_b.data());
+        ASSERT_EQ(got_n, want_n) << label << " mask=" << t.mask << " n=" << n;
+        for (size_t i = 0; i < got_n; ++i) {
+          EXPECT_EQ(got_p[i], want_p[i]) << label << " i=" << i;
+          EXPECT_EQ(got_b[i], want_b[i]) << label << " i=" << i;
+        }
+      }
+    }
+  };
+
+  if (!JitInt64Kernels::Available()) {
+    EXPECT_FALSE(JitHtProbeStage::Acquire().has_value());
+    check(std::nullopt, "c0");
+    return;
+  }
+  for (const Tier tier : {Tier::kTierA, Tier::kTierB, Tier::kTierD}) {
+    const jit_detail::ScopedJitCompileTierForTest scoped(tier);
+    std::optional<JitHtProbeStage> jit = JitHtProbeStage::Acquire();
+    if (!jit.has_value()) {
+      // M12: the first request may only enqueue the async compile.
+      DrainBackgroundTasksForTest();
+      jit = JitHtProbeStage::Acquire();
+    }
+    ASSERT_TRUE(jit.has_value()) << static_cast<int>(tier);
+    check(jit, "tier" + std::to_string(static_cast<int>(tier)));
+  }
 }
 
 TEST(JitTest, C14EmptyGuardDedupVersionCapAndReclaimReset) {

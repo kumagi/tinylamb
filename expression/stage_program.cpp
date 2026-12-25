@@ -234,6 +234,27 @@ StageProgram StageProgram::BuildReduce(
   return stage;
 }
 
+StageProgram StageProgram::BuildHtProbe(HtLayout layout, HtProbeOut out) {
+  StageProgram stage;
+  stage.domains.push_back(Domain{0, DomainKind::kBase, LambScalar::kRootMask});
+  stage.input_cols.push_back(0);
+  const auto push = [&](OpKind kind, uint32_t aux) {
+    stage.ops.push_back(Op{.kind = kind,
+                           .regime = ErrorRegime::kStrict,
+                           .domain_in = 0,
+                           .domain_out = 0,
+                           .scalar_id = 0,
+                           .aux = aux});
+  };
+  push(OpKind::kScanCol, kInputAliasSet);
+  push(OpKind::kHash, 0);  // K14 canonical seed 0 (HashInt64)
+  push(OpKind::kHtProbe, static_cast<uint32_t>(layout));
+  if (out == HtProbeOut::kPairs) push(OpKind::kCompact, 0);
+  push(OpKind::kOutStore, static_cast<uint32_t>(out));
+  push(OpKind::kErrorBarrier, static_cast<uint32_t>(BarrierMode::kPerLane));
+  return stage;
+}
+
 bool StageProgram::Valid() const noexcept {
   if (domains.empty() || domains.size() > UINT32_MAX || ops.empty() ||
       input_cols.size() > UINT32_MAX)

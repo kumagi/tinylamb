@@ -104,6 +104,18 @@ void ComputeIndexedKeyBoundaryMask(const uint8_t* keys, const uint32_t* order,
                                    size_t n, size_t stride, size_t cmp_width,
                                    uint8_t* out_mask) noexcept;
 
+// F1/L15: Tier C0 reference for `StageProgram::BuildHtProbe(kFlatAoS16,
+// kPairs)` (bit-identical to `JitHtProbeStage::ProbePairs`). Probes dense
+// `keys[begin..begin + count)` and, for each hit lane `i` in order, writes
+// `out_probe[n] = i` and `out_build[n] = entries[head].row`. `out_probe` /
+// `out_build` hold `count` elements. Returns `n`.
+[[nodiscard]] size_t ProbeFlatAoS16PairsTierC0(const FlatAoS16Slot* slots,
+                                               size_t mask, const int64_t* keys,
+                                               size_t begin, size_t count,
+                                               const LowProbe::Entry* entries,
+                                               uint32_t* out_probe,
+                                               uint32_t* out_build) noexcept;
+
 }  // namespace tinylamb
 
 #endif  // TINYLAMB_EXPRESSION_TIER_C0_HPP
