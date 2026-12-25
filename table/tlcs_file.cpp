@@ -45,6 +45,7 @@
 #include "page/page_manager.hpp"
 #include "page/page_ref.hpp"
 #include "page/row_page.hpp"
+#include "table/fastlanes_bitpack.hpp"
 #include "table/full_scan_iterator.hpp"
 #include "table/parachute.hpp"
 #include "table/table.hpp"
@@ -3120,6 +3121,50 @@ struct TlcsFile::Helper {
     FillPidLookup(*pids, flat, map);
   }
 
+  struct ChargedByteBuffer {
+    // NOLINTNEXTLINE(modernize-avoid-c-arrays)
+    std::unique_ptr<uint8_t[]> data;
+    size_t charged_bytes{0};
+
+    ChargedByteBuffer() = default;
+    ChargedByteBuffer(const ChargedByteBuffer&) = delete;
+    ChargedByteBuffer& operator=(const ChargedByteBuffer&) = delete;
+    ChargedByteBuffer(ChargedByteBuffer&&) = delete;
+    ChargedByteBuffer& operator=(ChargedByteBuffer&&) = delete;
+    ~ChargedByteBuffer() {
+      if (charged_bytes > 0) {
+        Budget::Global().Release(MemoryPoolKind::kColumnar, charged_bytes);
+      }
+    }
+  };
+
+  static StatusOr<std::shared_ptr<ChargedByteBuffer>> AllocChargedBytes(
+      size_t bytes, const char* oom_msg) {
+    Status reserve_st;
+    if (bytes > 0 && !Budget::Global().TryReserveWithReclaim(
+                         MemoryPoolKind::kColumnar, bytes, &reserve_st)) {
+      return reserve_st;
+    }
+    std::shared_ptr<ChargedByteBuffer> buf;
+    try {
+      buf = std::make_shared<ChargedByteBuffer>();
+    } catch (const std::bad_alloc&) {
+      if (bytes > 0) {
+        Budget::Global().Release(MemoryPoolKind::kColumnar, bytes);
+      }
+      return StatusError(StatusCode::kMemoryLimitExceeded, oom_msg);
+    }
+    buf->charged_bytes = bytes;
+    if (bytes > 0) {
+      // NOLINTNEXTLINE(modernize-avoid-c-arrays)
+      buf->data.reset(new (std::nothrow) uint8_t[bytes]);
+      if (buf->data == nullptr) {
+        return StatusError(StatusCode::kMemoryLimitExceeded, oom_msg);
+      }
+    }
+    return buf;
+  }
+
   struct ChargedDecodedChunk {
     Chunk chunk;
     size_t charged_bytes{0};
@@ -3986,6 +4031,324 @@ StatusOr<TlcsFile::BufferPin> TlcsFile::PinBlockColumn(
     return StatusError(StatusCode::kCorrupt, "tlcs pin decoded empty block");
   }
   return pin;
+}
+
+std::optional<TlcsFile::ForBpSliceView> TlcsFile::PinnedForBpBlock::SliceAt(
+    uint32_t row) const noexcept {
+  if (!IsPinned() || row >= row_count_) {
+    return std::nullopt;
+  }
+  constexpr size_t kTailPadBytes = 64;
+  auto has_tail_64 = [&](const uint8_t* ptr, size_t len) noexcept -> bool {
+    if (ptr == nullptr || raw_.empty()) {
+      return true;
+    }
+    const auto* raw_end = raw_.data() + raw_.size();
+    if (ptr < raw_.data() || ptr > raw_end) {
+      return false;
+    }
+    const auto dist = static_cast<size_t>(raw_end - ptr);
+    if (dist < len) {
+      return false;
+    }
+    const size_t rem = dist - len;
+    return tail_padded_64_ || rem >= kTailPadBytes;
+  };
+  if (encoding_ == Enc::kFor) {
+    if (for_width_ == 0U) {
+      return ForBpSliceView{
+          .data = nullptr,
+          .packed_bytes = 0,
+          .first_row = 0,
+          .available_rows = row_count_ - row,
+          .base = for_base_,
+          .stride = 1,
+          .bit_width = 0,
+          .msb_first = false,
+          .fastlanes = false,
+          .tail_padded_64 = true,
+      };
+    }
+    const uint32_t avail = row_count_ - row;
+    const size_t byte_off = static_cast<size_t>(row) * for_width_;
+    const size_t byte_len = static_cast<size_t>(avail) * for_width_;
+    if (byte_off > raw_.size() || byte_len > raw_.size() - byte_off ||
+        byte_len > UINT32_MAX) {
+      return std::nullopt;
+    }
+    const uint8_t* ptr = raw_.data() + byte_off;
+    return ForBpSliceView{
+        .data = ptr,
+        .packed_bytes = static_cast<uint32_t>(byte_len),
+        .first_row = 0,
+        .available_rows = avail,
+        .base = for_base_,
+        .stride = 1,
+        .bit_width = static_cast<uint8_t>(for_width_ * 8U),
+        .msb_first = false,
+        .fastlanes = false,
+        .tail_padded_64 = has_tail_64(ptr, byte_len),
+    };
+  }
+  if (encoding_ == Enc::kBitPackedFor) {
+    const uint32_t ti = row / fastlanes::kTileSize;
+    const uint32_t local = row % fastlanes::kTileSize;
+    const size_t tb = fastlanes::TileByteSize(bp_bit_width_);
+    if (ti < bp_full_tiles_) {
+      const size_t off = 9U + (static_cast<size_t>(ti) * tb);
+      if (off > raw_.size() || tb > raw_.size() - off || tb > UINT32_MAX) {
+        return std::nullopt;
+      }
+      const uint8_t* ptr = raw_.data() + off;
+      return ForBpSliceView{
+          .data = ptr,
+          .packed_bytes = static_cast<uint32_t>(tb),
+          .first_row = local,
+          .available_rows = fastlanes::kTileSize - local,
+          .base = for_base_,
+          .stride = bp_stride_,
+          .bit_width = bp_bit_width_,
+          .msb_first = false,
+          .fastlanes = true,
+          .tail_padded_64 = has_tail_64(ptr, tb),
+      };
+    }
+    const size_t off = 9U + (static_cast<size_t>(bp_full_tiles_) * tb);
+    const uint32_t rem_r = row_count_ - (bp_full_tiles_ * fastlanes::kTileSize);
+    const size_t rem_b = fastlanes::PackedByteSize(rem_r, bp_bit_width_);
+    if (off > raw_.size() || rem_b > raw_.size() - off || rem_b > UINT32_MAX) {
+      return std::nullopt;
+    }
+    const uint8_t* ptr = raw_.data() + off;
+    return ForBpSliceView{
+        .data = ptr,
+        .packed_bytes = static_cast<uint32_t>(rem_b),
+        .first_row = local,
+        .available_rows = row_count_ - row,
+        .base = for_base_,
+        .stride = bp_stride_,
+        .bit_width = bp_bit_width_,
+        .msb_first = false,
+        .fastlanes = false,
+        .tail_padded_64 = has_tail_64(ptr, rem_b),
+    };
+  }
+  if (encoding_ == Enc::kPaxNativeNumeric) {
+    const auto pv = FindPaxPackedView(raw_, row);
+    if (!pv.has_value() || !pv->dictionary.empty() || !pv->runs.empty() ||
+        row < pv->start_row || pv->bits == 0U ||
+        (pv->bits == 64U && !pv->fastlanes && pv->base == 0) ||
+        pv->deltas.size() > UINT32_MAX) {
+      return std::nullopt;
+    }
+    const uint32_t local = row - pv->start_row;
+    if (local >= pv->row_count ||
+        (pv->fastlanes && pv->row_count > fastlanes::kTileSize)) {
+      return std::nullopt;
+    }
+    return ForBpSliceView{
+        .data = pv->deltas.data(),
+        .packed_bytes = static_cast<uint32_t>(pv->deltas.size()),
+        .first_row = local,
+        .available_rows = pv->row_count - local,
+        .base = pv->base,
+        .stride = 1,
+        .bit_width = pv->bits,
+        .msb_first = pv->msb_first,
+        .fastlanes = pv->fastlanes,
+        .tail_padded_64 = has_tail_64(pv->deltas.data(), pv->deltas.size()),
+    };
+  }
+  return std::nullopt;
+}
+
+StatusOr<std::optional<TlcsFile::PinnedForBpBlock>> TlcsFile::TryPinBlockForBp(
+    uint32_t block_idx, slot_t col, const Schema& schema,
+    MmapReadContext* read_ctx) const {
+  if (col >= column_count_ || col >= schema.ColumnCount()) {
+    return BadArg("tlcs forbp pin column out of range");
+  }
+  const BlkDir* blk_p = nullptr;
+  ASSIGN_OR_RETURN(DirGrpPtr, dg,
+                   Helper::ResolveBlock(this, block_idx, read_ctx, &blk_p));
+  if (col >= blk_p->columns.size()) {
+    return Corrupt("tlcs dir entry missing column");
+  }
+  const uint32_t n = blk_p->row_count;
+  if (n == 0U) {
+    return std::optional<PinnedForBpBlock>{std::nullopt};
+  }
+  const Meta& m = blk_p->columns[col];
+  const Column& sc = schema.GetColumn(col);
+  // Skip kTime and kDec64 because they require per-row domain validation.
+  if (m.type != sc.Type() ||
+      (m.type != ValueType::kInt64 && m.type != ValueType::kDate) ||
+      m.decimal_kind != LSTableDecimalKind::kNone ||
+      m.is_unsigned != sc.IsUnsigned() || m.data_size > UINT32_MAX) {
+    return std::optional<PinnedForBpBlock>{std::nullopt};
+  }
+  if (m.encoding == Enc::kPaxNativeNumeric) {
+    if (m.data_size < 9U) {
+      return std::optional<PinnedForBpBlock>{std::nullopt};
+    }
+  } else if (m.encoding == Enc::kBitPackedFor) {
+    if (m.data_size < 9U) {
+      return Corrupt("tlcs truncated bitpacked for block");
+    }
+  } else if (m.encoding == Enc::kFor) {
+    const bool ok_w =
+        m.for_width == 0U ||
+        (kIsLittleEndian &&
+         (m.for_width == 1U || m.for_width == 2U || m.for_width == 4U));
+    if (!ok_w) {
+      return std::optional<PinnedForBpBlock>{std::nullopt};
+    }
+    if (m.data_size != uint64_t{n} * m.for_width) {
+      return Corrupt("tlcs corrupt for block size");
+    }
+  } else {
+    return std::optional<PinnedForBpBlock>{std::nullopt};
+  }
+  RETURN_IF_FAIL(Require(InWindow(m.data_offset, m.data_size, file_size_),
+                         "tlcs forbp data out of range"));
+  if (m.has_null) {
+    RETURN_IF_FAIL(Require(InWindow(m.nulls_offset, m.nulls_size, file_size_),
+                           "tlcs forbp nulls out of range"));
+  }
+
+  MmapPtr local_mmap_pin;
+  const platform::MemoryMap* mmap = ResolveMmap(read_ctx, &local_mmap_pin);
+  MmapPtr kept_mmap =
+      read_ctx != nullptr ? read_ctx->mmap_pin : std::move(local_mmap_pin);
+
+  constexpr size_t kTailPadBytes = 64;
+  PinnedForBpBlock pin;
+  if (m.data_size > 0U) {
+    if (mmap != nullptr) {
+      RETURN_IF_FAIL(Require(InWindow(m.data_offset, m.data_size, mmap->Size()),
+                             "tlcs forbp mmap out of range"));
+      const auto* ptr = mmap->Data() + m.data_offset;
+      if (m.encoding == Enc::kPaxNativeNumeric) {
+        const auto s0 = static_cast<PaxChunk::Scheme>(ptr[8]);
+        if (s0 != PaxChunk::Scheme::kForBp &&
+            s0 != PaxChunk::Scheme::kBitWeave) {
+          return std::optional<PinnedForBpBlock>{std::nullopt};
+        }
+      }
+      pin.raw_ = {ptr, static_cast<size_t>(m.data_size)};
+      pin.tail_padded_64_ =
+          (mmap->Size() - m.data_offset - m.data_size) >= kTailPadBytes;
+    } else {
+      if (fd_ < 0) {
+        return IoErr("tlcs file descriptor closed");
+      }
+      if (m.encoding == Enc::kPaxNativeNumeric) {
+        std::array<uint8_t, 9> hdr{};
+        RETURN_IF_FAIL(PreadAllFd(fd_, hdr.data(), hdr.size(), m.data_offset));
+        const auto s0 = static_cast<PaxChunk::Scheme>(hdr[8]);
+        if (s0 != PaxChunk::Scheme::kForBp &&
+            s0 != PaxChunk::Scheme::kBitWeave) {
+          return std::optional<PinnedForBpBlock>{std::nullopt};
+        }
+      }
+      const auto payload_len = static_cast<size_t>(m.data_size);
+      const size_t alloc_len = payload_len + kTailPadBytes;
+      ASSIGN_OR_RETURN(std::shared_ptr<Helper::ChargedByteBuffer>, owned,
+                       Helper::AllocChargedBytes(
+                           alloc_len, "out of memory pinning tlcs forbp data"));
+      RETURN_IF_FAIL(
+          PreadAllFd(fd_, owned->data.get(), payload_len, m.data_offset));
+      std::memset(owned->data.get() + payload_len, 0, kTailPadBytes);
+      OocQueryScope::RecordTlcsRead(payload_len, payload_len, false);
+      pin.raw_ = {owned->data.get(), payload_len};
+      pin.owned_bytes_ = std::move(owned);
+      pin.tail_padded_64_ = true;
+    }
+  } else {
+    pin.tail_padded_64_ = true;
+  }
+
+  if (m.encoding == Enc::kBitPackedFor) {
+    const uint8_t bw = pin.raw_[0];
+    const uint64_t stride = ReadLe64(pin.raw_.data() + 1U);
+    if (bw == 0U || bw >= 64U || stride == 0ULL) {
+      return Corrupt("tlcs corrupt bitpacked for header");
+    }
+    const uint32_t ft = n / fastlanes::kTileSize;
+    const uint32_t rem_r = n - (ft * fastlanes::kTileSize);
+    const size_t tb = fastlanes::TileByteSize(bw);
+    const size_t need =
+        (static_cast<size_t>(ft) * tb) + fastlanes::PackedByteSize(rem_r, bw);
+    if (pin.raw_.size() - 9U != need) {
+      return Corrupt("tlcs corrupt bitpacked for payload size");
+    }
+    pin.bp_bit_width_ = bw;
+    pin.bp_stride_ = stride;
+    pin.bp_full_tiles_ = ft;
+  } else if (m.encoding == Enc::kPaxNativeNumeric) {
+    const auto pv = FindPaxPackedView(pin.raw_, 0);
+    if (!pv.has_value()) {
+      return Corrupt("tlcs corrupt pax forbp block");
+    }
+    if (!pv->dictionary.empty() || !pv->runs.empty() || pv->bits == 0U ||
+        (pv->bits == 64U && !pv->fastlanes && pv->base == 0)) {
+      return std::optional<PinnedForBpBlock>{std::nullopt};
+    }
+  }
+
+  if (m.has_null && m.nulls_size > 0U) {
+    U8Span n_span;
+    std::vector<uint8_t> raw_nulls;
+    if (mmap != nullptr) {
+      RETURN_IF_FAIL(
+          Require(InWindow(m.nulls_offset, m.nulls_size, mmap->Size()),
+                  "tlcs forbp nulls mmap out of range"));
+      n_span = {mmap->Data() + m.nulls_offset,
+                static_cast<size_t>(m.nulls_size)};
+    } else {
+      if (fd_ < 0) {
+        return IoErr("tlcs file descriptor closed");
+      }
+      try {
+        raw_nulls.resize(static_cast<size_t>(m.nulls_size));
+      } catch (const std::bad_alloc&) {
+        return StatusError(StatusCode::kMemoryLimitExceeded,
+                           "out of memory reading tlcs forbp nulls");
+      }
+      RETURN_IF_FAIL(
+          PreadAllFd(fd_, raw_nulls.data(), raw_nulls.size(), m.nulls_offset));
+      OocQueryScope::RecordTlcsRead(raw_nulls.size(), raw_nulls.size(), false);
+      n_span = raw_nulls;
+    }
+    if (mmap != nullptr && m.nulls_size == n) {
+      pin.nulls_ = n_span;
+    } else {
+      std::vector<uint8_t> decoded;
+      RETURN_IF_FAIL(DecodeNullBitmap(n_span, n, &decoded));
+      ASSIGN_OR_RETURN(std::shared_ptr<Helper::ChargedByteBuffer>, owned_nulls,
+                       Helper::AllocChargedBytes(
+                           n, "out of memory decoding tlcs forbp nulls"));
+      std::memcpy(owned_nulls->data.get(), decoded.data(), n);
+      pin.nulls_ = {owned_nulls->data.get(), n};
+      pin.owned_nulls_ = std::move(owned_nulls);
+    }
+  } else if (m.has_null) {
+    return Corrupt("tlcs missing forbp nullmap");
+  }
+
+  pin.file_ = shared_from_this();
+  pin.mmap_ = std::move(kept_mmap);
+  pin.dir_group_ = std::move(dg);
+  pin.row_count_ = n;
+  pin.type_ = m.type;
+  pin.encoding_ = m.encoding;
+  pin.for_width_ = m.for_width;
+  pin.has_null_ = m.has_null;
+  pin.has_min_max_ = m.has_min_max;
+  pin.for_base_ = m.for_base;
+  pin.min_int_ = m.min_int;
+  pin.max_int_ = m.max_int;
+  return std::optional<PinnedForBpBlock>{std::move(pin)};
 }
 
 std::optional<TlcsFile::BlockColumnSummary> TlcsFile::SummarizeBlockAllVisible(

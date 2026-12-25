@@ -8180,5 +8180,128 @@ TEST(PipelineP3aTest, DictSurvivesFilterProjectSharedCteAndSpillableStore) {
   }
 }
 
+TEST(PipelineP3aTest, TlcsScanEmitsZeroCopyForBpTilesAndPreservesMvccParity) {
+  ScopedEnvVar force_scheme("TINYLAMB_FORCE_SCHEME", "FOR_BP");
+  const std::string db_name = "tlcs_scan_forbp_" + RandomString();
+  const Schema schema("forbp_t", {Column("id", ValueType::kInt64),
+                                  Column("k", ValueType::kInt64),
+                                  Column("d", ValueType::kDate)});
+  constexpr int64_t kRows = 2500;
+  std::vector<Row> expected;
+  expected.reserve(static_cast<size_t>(kRows));
+  int64_t expected_sum_k = 0;
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(db_name));
+    TransactionContext tx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(tx, schema));
+    for (int64_t i = 0; i < kRows; ++i) {
+      const bool k_null = (i % 67 == 0);
+      const bool d_null = (i % 83 == 0);
+      const int64_t k = 5000 + ((i * 73) % 900);
+      const Value vk = k_null ? Value() : Value(k);
+      const Value vd =
+          d_null ? Value() : Value::DateFromDays(19500 + (i % 365));
+      if (!k_null) {
+        expected_sum_k += k;
+      }
+      Row row({Value(i), vk, vd});
+      ASSERT_SUCCESS(tbl.Insert(tx.txn_, row).GetStatus());
+      expected.push_back(std::move(row));
+    }
+    ASSERT_SUCCESS(tx.PreCommit());
+    TransactionContext comp = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(comp, "forbp_t"));
+    ASSERT_SUCCESS(comp.PreCommit());
+    ASSERT_SUCCESS(
+        db->WriteCheckpoint(/*allow_auto_compaction=*/false).GetStatus());
+  }
+
+  for (const char* mmap_limit : {"16777216", "0"}) {
+    ScopedEnvVar limit_env("TINYLAMB_TLCS_MMAP_LIMIT_BYTES", mmap_limit);
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(db_name));
+    TransactionContext ro = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "forbp_t"));
+    PipelineContext ctx(&ro, QueryMemoryGrant{});
+    ParallelTableScanSource scan(&tbl, schema);
+    scan.SetCapturePositions(false);
+    ASSERT_SUCCESS(scan.Open(&ctx));
+    TileArena arena = MakePipelineWireArena();
+    std::vector<Row> got;
+    bool saw_forbp_k = false;
+    bool saw_forbp_d = false;
+    bool saw_fastlanes = false;
+    bool saw_tail = false;
+    while (true) {
+      TileView tile;
+      ASSIGN_OR_ASSERT_FAIL(bool, more,
+                            scan.NextTile(&ctx, arena, &tile, 1024));
+      if (!more) {
+        break;
+      }
+      ASSERT_TRUE(tile.Valid());
+      if (tile.Col(1).encoding == TileEncoding::kForBp) {
+        saw_forbp_k = true;
+        saw_fastlanes |= tile.Col(1).meta.for_bp.fastlanes;
+        saw_tail |= !tile.Col(1).meta.for_bp.fastlanes;
+      }
+      if (tile.Col(2).encoding == TileEncoding::kForBp) {
+        saw_forbp_d = true;
+      }
+      for (uint32_t r = 0; r < tile.Size(); ++r) {
+        got.push_back(tile.RowAt(r));
+      }
+      arena.Reset();
+    }
+    EXPECT_TRUE(saw_forbp_k) << "mmap=" << mmap_limit;
+    EXPECT_TRUE(saw_forbp_d) << "mmap=" << mmap_limit;
+    EXPECT_TRUE(saw_fastlanes) << "mmap=" << mmap_limit;
+    EXPECT_TRUE(saw_tail) << "mmap=" << mmap_limit;
+    ASSERT_EQ(got.size(), expected.size());
+    std::sort(got.begin(), got.end(), [](const Row& a, const Row& b) {
+      return a[0].AsInt64() < b[0].AsInt64();
+    });
+    EXPECT_EQ(got, expected) << "mmap=" << mmap_limit;
+
+    ASSIGN_OR_ASSERT_FAIL(
+        QueryResult, res,
+        SqlEngine(*db).Execute(
+            ro, "SELECT COUNT(*), SUM(k), COUNT(d) FROM forbp_t;"));
+    const std::vector<Row> sql_rows = res.Collect();
+    ASSERT_SUCCESS(res.GetStatus());
+    ASSERT_EQ(sql_rows.size(), 1U);
+    EXPECT_EQ(sql_rows[0][0], Value(kRows));
+    EXPECT_EQ(sql_rows[0][1], Value(expected_sum_k));
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+
+  // Concurrent MVCC mutation must invalidate the zero-copy TLCS path cleanly.
+  {
+    ScopedEnvVar limit_env("TINYLAMB_TLCS_MMAP_LIMIT_BYTES", "16777216");
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(db_name));
+    TransactionContext writer = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, wtbl, db->GetTable(writer, "forbp_t"));
+    ASSERT_SUCCESS(
+        wtbl.Insert(writer.txn_, Row({Value(kRows), Value(int64_t{777}),
+                                      Value::DateFromDays(20000)}))
+            .GetStatus());
+    ASSERT_SUCCESS(writer.PreCommit());
+
+    TransactionContext ro = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        QueryResult, res,
+        SqlEngine(*db).Execute(ro, "SELECT COUNT(*), SUM(k) FROM forbp_t;"));
+    const std::vector<Row> rows = res.Collect();
+    ASSERT_SUCCESS(res.GetStatus());
+    ASSERT_EQ(rows.size(), 1U);
+    EXPECT_EQ(rows[0][0], Value(kRows + 1));
+    EXPECT_EQ(rows[0][1], Value(expected_sum_k + 777));
+    ASSERT_SUCCESS(ro.PreCommit());
+    db->DeleteAll();
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

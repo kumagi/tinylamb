@@ -52,6 +52,7 @@
 #include "expression/data_chunk.hpp"
 #include "index/index_schema.hpp"
 #include "query/sql_engine.hpp"
+#include "table/fastlanes_bitpack.hpp"
 #include "table/full_scan_iterator.hpp"
 #include "table/iterator.hpp"
 #include "table/lstable_bridge.hpp"
@@ -8256,6 +8257,231 @@ TEST(TlcsFileTest, TlcsV5FastLanesCloseOpenAndCrashRecoveryRoundTrip) {
     ASSERT_NO_FATAL_FAILURE(verify_all(*db, kTlcsRows + kHeapRows));
     db->DeleteAll();
   }
+}
+
+int64_t DecodeForBpSliceValue(const TlcsFile::ForBpSliceView& sl,
+                              uint32_t offset) noexcept {
+  if (sl.bit_width == 0U) {
+    return sl.base;
+  }
+  uint64_t delta = 0;
+  if (sl.fastlanes) {
+    delta = fastlanes::UnpackOneFromTile1024(sl.data, sl.bit_width,
+                                             sl.first_row + offset);
+  } else {
+    const uint64_t bit_pos =
+        static_cast<uint64_t>(sl.first_row + offset) * sl.bit_width;
+    size_t bi = static_cast<size_t>(bit_pos >> 3U);
+    auto bo = static_cast<uint32_t>(bit_pos & 7U);
+    uint32_t rem = sl.bit_width;
+    uint32_t shift = 0;
+    while (rem > 0U) {
+      const uint32_t take = std::min<uint32_t>(rem, 8U - bo);
+      const auto mask = static_cast<uint8_t>((uint32_t{1} << take) - 1U);
+      const uint64_t part = (sl.data[bi] >> bo) & mask;
+      delta |= part << shift;
+      shift += take;
+      rem -= take;
+      ++bi;
+      bo = 0;
+    }
+  }
+  return static_cast<int64_t>(static_cast<uint64_t>(sl.base) +
+                              (delta * sl.stride));
+}
+
+TEST(TlcsFileTest, TryPinBlockForBpCoversPaxForBpBitPackedForAndFor) {
+  Column u_col("u", ValueType::kInt64);
+  u_col.SetUnsigned(true);
+  const Schema schema(
+      "forbp_pin_t",
+      {Column("i", ValueType::kInt64), Column("c", ValueType::kInt64),
+       Column("d", ValueType::kDate), u_col, Column("dbl", ValueType::kDouble),
+       Column("s", ValueType::kVarChar)});
+  constexpr uint32_t kRows = 2500;
+  constexpr uint64_t kUnsignedBase = (uint64_t{1} << 63U) + 12345ULL;
+
+  for (const char* scheme : {"FOR_BP", "BitPackedFor", "FOR"}) {
+    ScopedEnvVar force_scheme("TINYLAMB_FORCE_SCHEME", scheme);
+    const std::string prefix =
+        std::string("tlcs_forbp_") + scheme + "_" + RandomString();
+    page_id_t first_pid = 0;
+    {
+      ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                            Database::Create(prefix));
+      TransactionContext tx = db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(tx, schema));
+      first_pid = tbl.FirstPageId();
+      for (uint32_t r = 0; r < kRows; ++r) {
+        const Value vi =
+            (r % 53U == 0U) ? Value()
+                            : Value(int64_t{10000} +
+                                    static_cast<int64_t>((r * 73U) % 500U) * 7);
+        const Value vc = (r % 97U == 0U) ? Value() : Value(int64_t{42});
+        const Value vd =
+            (r % 71U == 0U)
+                ? Value()
+                : Value::DateFromDays(19000 + static_cast<int64_t>(r % 400U));
+        const Value vu =
+            Value(static_cast<int64_t>(kUnsignedBase + ((r * 19U) % 900U)))
+                .WithUnsigned();
+        ASSERT_SUCCESS(
+            tbl.Insert(tx.txn_, Row({vi, vc, vd, vu, Value(double(r) * 0.5),
+                                     Value("s_" + std::to_string(r % 8U))}))
+                .GetStatus());
+      }
+      ASSERT_SUCCESS(tx.PreCommit());
+      TransactionContext comp = db->BeginContext();
+      ASSERT_SUCCESS(db->CompactTableToTlcs(comp, "forbp_pin_t"));
+      ASSERT_SUCCESS(comp.PreCommit());
+      ASSERT_SUCCESS(
+          db->WriteCheckpoint(/*allow_auto_compaction=*/false).GetStatus());
+    }
+    const std::string path = prefix + ".db.tlcs." + std::to_string(first_pid);
+
+    for (const char* mmap_limit : {"16777216", "0"}) {
+      ScopedEnvVar limit_env("TINYLAMB_TLCS_MMAP_LIMIT_BYTES", mmap_limit);
+      ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, tlcs,
+                            TlcsFile::Open(path, schema));
+      TlcsFile::MmapReadContext rctx;
+      std::optional<TlcsFile::PinnedForBpBlock> surviving_pin;
+      std::vector<int64_t> surviving_expected;
+      bool saw_fastlanes = false;
+      bool saw_tail = false;
+
+      for (uint32_t bi = 0; bi < tlcs->BlockCount(); ++bi) {
+        ASSIGN_OR_ASSERT_FAIL(uint32_t, rc, tlcs->BlockRowCount(bi, &rctx));
+        // DOUBLE and VARCHAR never pin as FOR+BP.
+        ASSIGN_OR_ASSERT_FAIL(std::optional<TlcsFile::PinnedForBpBlock>,
+                              dbl_pin,
+                              tlcs->TryPinBlockForBp(bi, 4, schema, &rctx));
+        EXPECT_FALSE(dbl_pin.has_value());
+        ASSIGN_OR_ASSERT_FAIL(std::optional<TlcsFile::PinnedForBpBlock>,
+                              str_pin,
+                              tlcs->TryPinBlockForBp(bi, 5, schema, &rctx));
+        EXPECT_FALSE(str_pin.has_value());
+
+        for (const slot_t col : {slot_t{0}, slot_t{1}, slot_t{2}, slot_t{3}}) {
+          ASSIGN_OR_ASSERT_FAIL(std::optional<TlcsFile::PinnedForBpBlock>,
+                                fb_opt,
+                                tlcs->TryPinBlockForBp(bi, col, schema, &rctx));
+          ASSIGN_OR_ASSERT_FAIL(TlcsFile::BufferPin, ref_pin,
+                                tlcs->PinBlockColumn(bi, col, schema, &rctx));
+          ASSERT_TRUE(fb_opt.has_value())
+              << "scheme=" << scheme << " mmap=" << mmap_limit << " bi=" << bi
+              << " col=" << col;
+          ASSERT_TRUE(fb_opt->IsPinned());
+          EXPECT_EQ(fb_opt->RowCount(), rc);
+          EXPECT_EQ(fb_opt->Type(), schema.GetColumn(col).Type());
+          uint32_t pos = 0;
+          while (pos < rc) {
+            const auto sl = fb_opt->SliceAt(pos);
+            ASSERT_TRUE(sl.has_value())
+                << "scheme=" << scheme << " col=" << col << " pos=" << pos;
+            if (std::string_view(mmap_limit) == "0") {
+              EXPECT_TRUE(sl->tail_padded_64);
+            }
+            if (col == 0) {
+              saw_fastlanes |= sl->fastlanes;
+              saw_tail |= !sl->fastlanes;
+            }
+            for (uint32_t k = 0; k < sl->available_rows; ++k) {
+              const uint32_t r = pos + k;
+              const bool got_null =
+                  fb_opt->HasNulls() && fb_opt->Nulls()[r] != 0U;
+              EXPECT_EQ(got_null, ref_pin.Chunk()->IsNull(r));
+              if (!got_null) {
+                EXPECT_EQ(DecodeForBpSliceValue(*sl, k),
+                          ref_pin.Chunk()->IntAt(r))
+                    << "scheme=" << scheme << " col=" << col << " r=" << r;
+              }
+            }
+            pos += sl->available_rows;
+          }
+          if (!surviving_pin.has_value() && col == 0) {
+            surviving_pin = std::move(*fb_opt);
+            surviving_expected = ref_pin.Chunk()->int_cells;
+          }
+        }
+      }
+      if (std::string_view(scheme) != "FOR") {
+        EXPECT_TRUE(saw_fastlanes) << "scheme=" << scheme;
+      }
+      EXPECT_TRUE(saw_tail) << "scheme=" << scheme;
+
+      // Verify PinnedForBpBlock remains valid after TlcsFile and rctx drop.
+      rctx = {};
+      tlcs.reset();
+      ASSERT_TRUE(surviving_pin.has_value());
+      const auto sl0 = surviving_pin->SliceAt(1);
+      ASSERT_TRUE(sl0.has_value());
+      EXPECT_EQ(DecodeForBpSliceValue(*sl0, 0), surviving_expected[1]);
+    }
+
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(prefix));
+    db->DeleteAll();
+  }
+}
+
+TEST(TlcsFileTest, TryPinBlockForBpRejectsCorruptBitPackedFor) {
+  ScopedEnvVar force_scheme("TINYLAMB_FORCE_SCHEME", "BitPackedFor");
+  const Schema schema("forbp_bad_t", {Column("i", ValueType::kInt64)});
+  const std::string prefix = "tlcs_forbp_bad_" + RandomString();
+  page_id_t first_pid = 0;
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(prefix));
+    TransactionContext tx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(tx, schema));
+    first_pid = tbl.FirstPageId();
+    for (int64_t r = 0; r < 1200; ++r) {
+      ASSERT_SUCCESS(tbl.Insert(tx.txn_, Row({Value(100 + ((r * 13) % 500))}))
+                         .GetStatus());
+    }
+    ASSERT_SUCCESS(tx.PreCommit());
+    TransactionContext comp = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(comp, "forbp_bad_t"));
+    ASSERT_SUCCESS(comp.PreCommit());
+    ASSERT_SUCCESS(
+        db->WriteCheckpoint(/*allow_auto_compaction=*/false).GetStatus());
+  }
+  const std::string path = prefix + ".db.tlcs." + std::to_string(first_pid);
+  uint64_t data_off = 0;
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, tlcs,
+                          TlcsFile::Open(path, schema));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<const TlcsFile::DirGroup>, dg,
+                          tlcs->GetDirGroup(0));
+    ASSERT_FALSE(dg->blocks.empty());
+    ASSERT_EQ(dg->blocks[0].columns[0].encoding,
+              TlcsColumnEncoding::kBitPackedFor);
+    data_off = dg->blocks[0].columns[0].data_offset;
+  }
+  const std::string bad_path = path + ".corrupt";
+  std::filesystem::copy_file(path, bad_path,
+                             std::filesystem::copy_options::overwrite_existing);
+  const ScopeExit rm_bad([&]() { std::filesystem::remove(bad_path); });
+  {
+    std::fstream fs(bad_path, std::ios::in | std::ios::out | std::ios::binary);
+    ASSERT_TRUE(fs.is_open());
+    fs.seekp(static_cast<std::streamoff>(data_off));
+    const char zero = 0;
+    fs.write(&zero, 1);
+    ASSERT_TRUE(fs.good());
+  }
+
+  ScopedEnvVar paged("TINYLAMB_TLCS_MMAP_LIMIT_BYTES", "0");
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, bad_tlcs,
+                        TlcsFile::Open(bad_path, schema));
+  const auto res = bad_tlcs->TryPinBlockForBp(0, 0, schema);
+
+  EXPECT_FALSE(res.HasValue());
+  EXPECT_EQ(res.GetStatus(), Status::kCorrupt);
+
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(prefix));
+  db->DeleteAll();
 }
 
 }  // namespace

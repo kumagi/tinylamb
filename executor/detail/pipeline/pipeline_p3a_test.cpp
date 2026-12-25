@@ -9063,6 +9063,7 @@ TEST(PipelineP3aTest, F1StarJoinChainFusesProbesOverL1U16Boundary) {
 
 TEST(PipelineP3aTest, C3EncodedTileFilterProjectAndDictSafetyRunInLlvm) {
   const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
+  const ScopedEnvVar thresh("TINYLAMB_JIT_THRESHOLD_ROWS", "1");
   constexpr uint32_t kN = 256;
   const Schema sc(
       "enc",

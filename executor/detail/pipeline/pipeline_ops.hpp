@@ -593,6 +593,7 @@ class ParallelTableScanSource final : public PipelineSource {
     bool has_tlcs_block{false};
     bool tlcs_started{false};
     std::vector<std::shared_ptr<TlcsFile::BufferPin>> tlcs_pins;
+    std::vector<std::shared_ptr<TlcsFile::PinnedForBpBlock>> tlcs_forbp_pins;
     std::vector<uint32_t> parachute_sel;
     std::vector<uint32_t> parachute_intersect;
     bool eof{false};

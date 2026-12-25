@@ -42,6 +42,7 @@
 #include "expression/tier_c0.hpp"
 #include "expression/tile_builtin.hpp"
 #include "expression/unary_expression.hpp"
+#include "table/fastlanes_bitpack.hpp"
 #include "table/tlcs_file.hpp"
 #include "transaction/transaction.hpp"
 #include "type/collation.hpp"
@@ -58,6 +59,15 @@ bool IsSameIntType(VT lt, bool lu, VT rt, bool ru) noexcept {
   return (lt == ValueType::kInt64 && rt == ValueType::kInt64 && lu == ru) ||
          (lt == ValueType::kDate && rt == ValueType::kDate) ||
          (lt == ValueType::kTime && rt == ValueType::kTime);
+}
+
+[[nodiscard]] uint32_t PointerAlignmentUpTo64(const void* ptr) noexcept {
+  if (ptr == nullptr) {
+    return static_cast<uint32_t>(kTileAlignBytes);
+  }
+  const auto addr = reinterpret_cast<uintptr_t>(ptr);
+  const auto tz = static_cast<unsigned>(std::countr_zero(addr));
+  return uint32_t{1} << std::min<unsigned>(tz, 6U);
 }
 
 bool AdjacentTileRowsEqual(const TileView& tile, uint32_t pr1, uint32_t pr2,
@@ -4108,6 +4118,12 @@ struct ParallelTableScanSource::ScanTileWriter {
     uint32_t* rle_ends{nullptr};
     uint32_t rle_count{0};
     uint64_t rle_run_id{0};
+    bool has_for_bp{false};
+    const uint8_t* for_bp_data{nullptr};
+    uint64_t* for_bp_null_bm{nullptr};
+    TileForBpMeta for_bp_meta{};
+    uint32_t for_bp_align{1};
+    uint32_t for_bp_tail_pad{0};
   };
 
   void Init(TileArena& arena, const Schema& schema, uint32_t cap,
@@ -4203,6 +4219,33 @@ struct ParallelTableScanSource::ScanTileWriter {
       c.rle_ends = nullptr;
       c.rle_count = 0;
       c.rle_run_id = 0;
+    } else if (c.has_for_bp) {
+      int64_t* dst = w.DataAs<int64_t>();
+      uint64_t* dst_bm = w.NullBitmap();
+      TileColumnView tmp;
+      tmp.data = c.for_bp_data;
+      tmp.null_bm = c.null_count > 0 ? c.for_bp_null_bm : nullptr;
+      tmp.phys_rows = rows_;
+      tmp.null_count = c.null_count;
+      tmp.logical_type = c.type;
+      tmp.phys_type = c.phys_type;
+      tmp.encoding = TileEncoding::kForBp;
+      tmp.meta.for_bp = c.for_bp_meta;
+      for (uint32_t r = 0; r < rows_; ++r) {
+        if (tmp.null_bm != nullptr &&
+            tile_detail::TestNullBit(tmp.null_bm, r)) {
+          tile_detail::SetNullBit(dst_bm, r);
+          dst[r] = 0;
+        } else {
+          dst[r] = tmp.ForBpValueAt(r);
+        }
+      }
+      c.has_for_bp = false;
+      c.for_bp_data = nullptr;
+      c.for_bp_null_bm = nullptr;
+      c.for_bp_meta = {};
+      c.for_bp_align = 1;
+      c.for_bp_tail_pad = 0;
     } else if (rows_ > 0) {
       tile_detail::SetNullBitRange(w.NullBitmap(), 0, rows_);
       if (c.phys_type.kind == PhysTypeKind::kI64 ||
@@ -4240,7 +4283,7 @@ struct ParallelTableScanSource::ScanTileWriter {
     }
     Col& c = cols_[dc];
     const auto n = static_cast<uint32_t>(count);
-    if (c.rle_count > 0) {
+    if (c.rle_count > 0 || c.has_for_bp) {
       RETURN_IF_FAIL(EnsureWriter(c));
     }
     if (c.dict != nullptr) {
@@ -4308,8 +4351,8 @@ struct ParallelTableScanSource::ScanTileWriter {
       return Status::kSuccess;
     }
     Col& c = cols_[dc];
-    if (!c.writer.Active() && (c.rle_count > 0 || rows_ == 0) &&
-        !c.is_unsigned && !c.is_bool &&
+    if (!c.writer.Active() && !c.has_for_bp &&
+        (c.rle_count > 0 || rows_ == 0) && !c.is_unsigned && !c.is_bool &&
         static_cast<size_t>(c.rle_count) + run_count <= cap_) {
       if (c.rle_vals == nullptr) {
         ASSIGN_OR_RETURN(int64_t*, vals,
@@ -4365,6 +4408,102 @@ struct ParallelTableScanSource::ScanTileWriter {
         c.zone->AddDateRange(mn, mx, total_rows);
       } else {
         c.zone->AddIntRange(mn, mx, total_rows);
+      }
+    }
+    return Status::kSuccess;
+  }
+
+  [[nodiscard]] bool CanAcceptForBp(size_t dc) const noexcept {
+    const Col& c = cols_[dc];
+    return !c.writer.Active() && !c.has_for_bp && c.rle_count == 0 &&
+           c.dict == nullptr && rows_ == 0;
+  }
+
+  [[nodiscard]] Status AppendForBp(size_t dc, const uint8_t* data,
+                                   const TileForBpMeta& meta, uint32_t align,
+                                   uint32_t tail_pad, const BufferPin& pin,
+                                   const uint8_t* nulls, size_t count,
+                                   bool has_bounds, int64_t min_v,
+                                   int64_t max_v) {
+    if (count == 0) {
+      return Status::kSuccess;
+    }
+    Col& c = cols_[dc];
+    if (!CanAcceptForBp(dc)) {
+      return Status::kInvalidArgument;
+    }
+    uint64_t* bm = nullptr;
+    uint32_t nc = 0;
+    if (nulls != nullptr) {
+      for (size_t i = 0; i < count; ++i) {
+        if (nulls[i] != 0U) {
+          if (bm == nullptr) {
+            ASSIGN_OR_RETURN(
+                uint64_t*, allocated_bm,
+                arena_->AllocNullBitmap(static_cast<uint32_t>(count),
+                                        /*zero_init=*/true));
+            bm = allocated_bm;
+          }
+          tile_detail::SetNullBit(bm, static_cast<uint32_t>(i));
+          ++nc;
+        }
+      }
+    }
+    c.has_for_bp = true;
+    c.for_bp_data = data;
+    c.for_bp_null_bm = bm;
+    c.for_bp_meta = meta;
+    c.for_bp_align = align;
+    c.for_bp_tail_pad = tail_pad;
+    c.null_count = nc;
+    if (pin) {
+      pins_.push_back(pin);
+    }
+    if (c.want_zone) {
+      RETURN_IF_FAIL(EnsureZone(c));
+      if (nc > 0) {
+        c.zone->AddNulls(nc);
+      }
+      const size_t non_null = count - nc;
+      if (non_null > 0) {
+        if (!c.is_unsigned && has_bounds && min_v <= max_v) {
+          if (c.type == ValueType::kDate) {
+            c.zone->AddDateRange(min_v, max_v, non_null);
+          } else {
+            c.zone->AddIntRange(min_v, max_v, non_null);
+          }
+        } else {
+          TileColumnView tmp;
+          tmp.data = data;
+          tmp.null_bm = bm;
+          tmp.phys_rows = static_cast<uint32_t>(count);
+          tmp.null_count = nc;
+          tmp.logical_type = c.type;
+          tmp.phys_type = c.phys_type;
+          tmp.encoding = TileEncoding::kForBp;
+          tmp.meta.for_bp = meta;
+          int64_t mn = std::numeric_limits<int64_t>::max();
+          int64_t mx = std::numeric_limits<int64_t>::min();
+          for (uint32_t i = 0; i < count; ++i) {
+            if (bm != nullptr && tile_detail::TestNullBit(bm, i)) {
+              continue;
+            }
+            const int64_t v = tmp.ForBpValueAt(i);
+            if (c.is_unsigned) {
+              c.zone->Add(Value(v).WithUnsigned());
+            } else {
+              mn = std::min(mn, v);
+              mx = std::max(mx, v);
+            }
+          }
+          if (!c.is_unsigned) {
+            if (c.type == ValueType::kDate) {
+              c.zone->AddDateRange(mn, mx, non_null);
+            } else {
+              c.zone->AddIntRange(mn, mx, non_null);
+            }
+          }
+        }
       }
     }
     return Status::kSuccess;
@@ -4758,6 +4897,25 @@ struct ParallelTableScanSource::ScanTileWriter {
             .run_count = c.rle_count,
             .run_id = c.rle_run_id,
         };
+        out_cols.push_back(cv);
+      } else if (c.has_for_bp) {
+        TileColumnView cv;
+        cv.data = c.for_bp_data;
+        cv.null_bm = c.null_count > 0 ? c.for_bp_null_bm : nullptr;
+        cv.phys_rows = rows_;
+        cv.null_count = c.null_count;
+        cv.logical_type = c.type;
+        cv.phys_type = c.phys_type;
+        cv.encoding = TileEncoding::kForBp;
+        cv.collation = c.collation;
+        cv.is_bool = c.is_bool;
+        cv.repr = ReprFacts{
+            .alias_set = ReprFacts::kUnknownAliasSet,
+            .alignment = c.for_bp_align,
+            .tail_padding_bytes = c.for_bp_tail_pad,
+            .slice_zero_padded = false,
+        };
+        cv.meta.for_bp = c.for_bp_meta;
         out_cols.push_back(cv);
       } else if (!c.writer.Active()) {
         auto cv =
@@ -5640,6 +5798,91 @@ Status ParallelTableScanSource::AppendLSTableBlockRows(
                                                 rcnt, count, run_id));
               continue;
             }
+          }
+        }
+        const Column& sc = output_schema_.GetColumn(oc);
+        if (lstable_store_ != nullptr && !sc.IsBool() &&
+            (col_type == ValueType::kInt64 || col_type == ValueType::kDate) &&
+            dst->CanAcceptForBp(dc)) {
+          auto slice_tail_pad =
+              [&](const uint8_t* ptr, size_t len,
+                  std::span<const uint8_t> container) noexcept -> uint32_t {
+            if (ptr == nullptr) {
+              return static_cast<uint32_t>(kTileTailPadBytes);
+            }
+            const auto* cend = container.data() + container.size();
+            if (ptr >= container.data() && ptr <= cend &&
+                static_cast<size_t>(cend - ptr) >= len + kTileTailPadBytes) {
+              return static_cast<uint32_t>(kTileTailPadBytes);
+            }
+            if (lstable_store_->backing_mmap != nullptr &&
+                lstable_store_->backing_mmap->IsValid()) {
+              const auto p = reinterpret_cast<uintptr_t>(ptr);
+              const auto mb = reinterpret_cast<uintptr_t>(
+                  lstable_store_->backing_mmap->Data());
+              const size_t msz = lstable_store_->backing_mmap->Size();
+              if (p >= mb && (p - mb) <= msz &&
+                  (msz - (p - mb)) >= len + kTileTailPadBytes) {
+                return static_cast<uint32_t>(kTileTailPadBytes);
+              }
+            }
+            return 0U;
+          };
+          if (!cb.pax_native_bytes.empty() &&
+              (cb.pax_scheme == PaxChunk::Scheme::kForBp ||
+               cb.pax_scheme == PaxChunk::Scheme::kBitWeave)) {
+            if (const auto pv = FindPaxPackedView(cb.pax_native_bytes, r0);
+                pv.has_value() && pv->dictionary.empty() && pv->runs.empty() &&
+                r0 >= pv->start_row &&
+                (pv->row_count - (r0 - pv->start_row)) >= count &&
+                pv->bits > 0U &&
+                (pv->bits < 64U || pv->fastlanes || pv->base != 0) &&
+                pv->deltas.size() <= UINT32_MAX &&
+                (!pv->fastlanes ||
+                 (r0 - pv->start_row) + count <= fastlanes::kTileSize)) {
+              const TileForBpMeta meta{
+                  .base = pv->base,
+                  .first_row = r0 - pv->start_row,
+                  .packed_bytes = static_cast<uint32_t>(pv->deltas.size()),
+                  .bit_width = pv->bits,
+                  .msb_first = pv->msb_first,
+                  .fastlanes = pv->fastlanes,
+                  .stride = 1,
+              };
+              const uint32_t align = PointerAlignmentUpTo64(pv->deltas.data());
+              const uint32_t tail_pad = slice_tail_pad(
+                  pv->deltas.data(), pv->deltas.size(), cb.pax_native_bytes);
+              RETURN_IF_FAIL(dst->AppendForBp(
+                  dc, pv->deltas.data(), meta, align, tail_pad,
+                  BufferPin::Wrap(lstable_store_), null_ptr, count,
+                  cb.has_min_max && !cb.is_unsigned, cb.min_int, cb.max_int));
+              continue;
+            }
+          } else if (cb.dict == nullptr && !cb.is_unsigned &&
+                     (std::endian::native == std::endian::little) &&
+                     (cb.for_width == 1U || cb.for_width == 2U ||
+                      cb.for_width == 4U) &&
+                     cb.for_bytes.size() >=
+                         static_cast<size_t>(block.row_count) * cb.for_width) {
+            const uint8_t* ptr =
+                cb.for_bytes.data() + (static_cast<size_t>(r0) * cb.for_width);
+            const size_t len = count * cb.for_width;
+            const TileForBpMeta meta{
+                .base = cb.for_base,
+                .first_row = 0,
+                .packed_bytes = static_cast<uint32_t>(len),
+                .bit_width = static_cast<uint8_t>(cb.for_width * 8U),
+                .msb_first = false,
+                .fastlanes = false,
+                .stride = 1,
+            };
+            const uint32_t align = PointerAlignmentUpTo64(ptr);
+            const uint32_t tail_pad = slice_tail_pad(ptr, len, cb.for_bytes);
+            RETURN_IF_FAIL(dst->AppendForBp(
+                dc, ptr, meta, align, tail_pad, BufferPin::Wrap(lstable_store_),
+                null_ptr, count, cb.has_min_max && !cb.is_unsigned, cb.min_int,
+                cb.max_int));
+            continue;
           }
         }
       }
@@ -8148,6 +8391,11 @@ StatusOr<bool> ParallelTableScanSource::NextTileTlcsPinFast(
   Transaction& txn = ctx->txn->txn_;
   const size_t col_count = output_schema_.ColumnCount();
   const uint32_t total_blocks = morsel_tlcs_->BlockCount();
+  auto clear_tlcs_block = [&]() noexcept {
+    w.tlcs_pins.clear();
+    w.tlcs_forbp_pins.clear();
+    w.has_tlcs_block = false;
+  };
   while (true) {
     RETURN_IF_FAIL(ctx->CheckCancelled());
     const bool all_vis =
@@ -8155,8 +8403,7 @@ StatusOr<bool> ParallelTableScanSource::NextTileTlcsPinFast(
             morsel_tlcs_->LayoutGeneration(), morsel_tlcs_->FirstPageId()}
             .AllVisible(*table_, txn);
     if (!all_vis) {
-      w.tlcs_pins.clear();
-      w.has_tlcs_block = false;
+      clear_tlcs_block();
       if (active_workers_ == 1 && !w.tlcs_started) {
         Status ms = Status::kSuccess;
         morsel_tlcs_.reset();
@@ -8178,7 +8425,7 @@ StatusOr<bool> ParallelTableScanSource::NextTileTlcsPinFast(
         const size_t morsel_count = (total_blocks + step - 1) / step;
         const size_t morsel_idx = w.next_morsel;
         if (morsel_idx >= morsel_count) {
-          w.tlcs_pins.clear();
+          clear_tlcs_block();
           w.eof = true;
           return false;
         }
@@ -8237,11 +8484,41 @@ StatusOr<bool> ParallelTableScanSource::NextTileTlcsPinFast(
         }
       }
       std::vector<std::shared_ptr<TlcsFile::BufferPin>> block_pins;
-      RETURN_IF_FAIL(RunAllocSafe([&]() { block_pins.reserve(col_count); },
-                                  "tlcs block pins alloc failed"));
+      std::vector<std::shared_ptr<TlcsFile::PinnedForBpBlock>> block_forbp_pins;
+      RETURN_IF_FAIL(RunAllocSafe(
+          [&]() {
+            block_pins.assign(col_count, nullptr);
+            block_forbp_pins.assign(col_count, nullptr);
+          },
+          "tlcs block pins alloc failed"));
       uint32_t block_rows = 0;
       for (size_t oc = 0; oc < col_count; ++oc) {
         const slot_t tc = TableColumnSlot(oc);
+        const Column& sc = output_schema_.GetColumn(oc);
+        const ValueType ct = sc.Type();
+        if ((ct == ValueType::kInt64 || ct == ValueType::kDate) &&
+            !sc.IsUnsigned() && !sc.IsBool()) {
+          ASSIGN_OR_RETURN(std::optional<TlcsFile::PinnedForBpBlock>, forbp_opt,
+                           morsel_tlcs_->TryPinBlockForBp(
+                               bi, tc, table_->GetSchema(), &w.tlcs_read_ctx));
+          if (forbp_opt.has_value() && forbp_opt->IsPinned()) {
+            const uint32_t rc = forbp_opt->RowCount();
+            if (oc == 0) {
+              block_rows = rc;
+            } else if (rc != block_rows) {
+              return Status::kCorrupt;
+            }
+            std::shared_ptr<TlcsFile::PinnedForBpBlock> shared_forbp;
+            RETURN_IF_FAIL(RunAllocSafe(
+                [&]() {
+                  shared_forbp = std::make_shared<TlcsFile::PinnedForBpBlock>(
+                      std::move(*forbp_opt));
+                },
+                "tlcs forbp pin alloc failed"));
+            block_forbp_pins[oc] = std::move(shared_forbp);
+            continue;
+          }
+        }
         ASSIGN_OR_RETURN(TlcsFile::BufferPin, pin,
                          morsel_tlcs_->PinBlockColumn(
                              bi, tc, table_->GetSchema(), &w.tlcs_read_ctx));
@@ -8260,13 +8537,14 @@ StatusOr<bool> ParallelTableScanSource::NextTileTlcsPinFast(
                   std::make_shared<TlcsFile::BufferPin>(std::move(pin));
             },
             "tlcs buffer pin alloc failed"));
-        block_pins.push_back(std::move(shared_pin));
+        block_pins[oc] = std::move(shared_pin);
       }
       ++w.tlcs_block_next;
       if (block_rows == 0) {
         continue;
       }
       w.tlcs_pins = std::move(block_pins);
+      w.tlcs_forbp_pins = std::move(block_forbp_pins);
       w.tlcs_block_idx = bi;
       w.tlcs_row_cursor = 0;
       w.tlcs_row_count = block_rows;
@@ -8276,9 +8554,41 @@ StatusOr<bool> ParallelTableScanSource::NextTileTlcsPinFast(
 
     const uint32_t r0 = w.tlcs_row_cursor;
     const size_t limit = max_rows == 0 ? kDefaultVectorSize : max_rows;
-    const uint32_t take = static_cast<uint32_t>(
+    uint32_t take = static_cast<uint32_t>(
         std::min<size_t>({limit, kDefaultVectorSize,
                           static_cast<size_t>(w.tlcs_row_count - r0)}));
+    std::vector<std::optional<TlcsFile::ForBpSliceView>> forbp_slices;
+    RETURN_IF_FAIL(
+        RunAllocSafe([&]() { forbp_slices.assign(col_count, std::nullopt); },
+                     "tlcs forbp slices alloc failed"));
+    for (size_t oc = 0; oc < col_count; ++oc) {
+      if (oc >= w.tlcs_forbp_pins.size() || w.tlcs_forbp_pins[oc] == nullptr) {
+        continue;
+      }
+      auto slice = w.tlcs_forbp_pins[oc]->SliceAt(r0);
+      if (slice.has_value() && slice->available_rows > 0U) {
+        take = std::min(take, slice->available_rows);
+        forbp_slices[oc] = slice;
+      } else if (w.tlcs_pins[oc] == nullptr) {
+        // Mixed PAX block switched to a non-FORBP subregion mid-block; decode
+        // this column lazily and fall back to flat for the remainder.
+        const slot_t tc = TableColumnSlot(oc);
+        ASSIGN_OR_RETURN(
+            TlcsFile::BufferPin, pin,
+            morsel_tlcs_->PinBlockColumn(
+                w.tlcs_block_idx, tc, table_->GetSchema(), &w.tlcs_read_ctx));
+        if (!pin.IsPinned() || pin.Chunk() == nullptr ||
+            pin.Chunk()->row_count != w.tlcs_row_count) {
+          return Status::kCorrupt;
+        }
+        RETURN_IF_FAIL(RunAllocSafe(
+            [&]() {
+              w.tlcs_pins[oc] =
+                  std::make_shared<TlcsFile::BufferPin>(std::move(pin));
+            },
+            "tlcs fallback pin alloc failed"));
+      }
+    }
     bool has_parachute_sel = false;
     if (use_parachute && parachute_has_row_codes_ &&
         w.tlcs_block_idx + 1 < parachute_block_row_offsets_.size()) {
@@ -8295,8 +8605,7 @@ StatusOr<bool> ParallelTableScanSource::NextTileTlcsPinFast(
         if (w.parachute_sel.empty()) {
           w.tlcs_row_cursor = r0 + take;
           if (w.tlcs_row_cursor >= w.tlcs_row_count) {
-            w.tlcs_pins.clear();
-            w.has_tlcs_block = false;
+            clear_tlcs_block();
           }
           continue;
         }
@@ -8331,6 +8640,89 @@ StatusOr<bool> ParallelTableScanSource::NextTileTlcsPinFast(
       const Column& sc = output_schema_.GetColumn(oc);
       const ValueType col_type = sc.Type();
       const PhysType phys_type = PhysType::FromLogical(col_type, false);
+      if (forbp_slices[oc].has_value()) {
+        const TlcsFile::PinnedForBpBlock& fb = *w.tlcs_forbp_pins[oc];
+        if (fb.Type() != col_type || fb.RowCount() < r0 + take ||
+            (fb.HasNulls() && fb.Nulls() == nullptr)) {
+          return Status::kCorrupt;
+        }
+        const TlcsFile::ForBpSliceView& sl = *forbp_slices[oc];
+        uint64_t* null_bm = nullptr;
+        uint32_t null_count = 0;
+        if (fb.HasNulls()) {
+          const uint8_t* src_nulls = fb.Nulls() + r0;
+          for (uint32_t i = 0; i < take; ++i) {
+            if (src_nulls[i] != 0U) {
+              if (null_bm == nullptr) {
+                ASSIGN_OR_RETURN(
+                    uint64_t*, bm,
+                    arena.AllocNullBitmap(take, /*zero_init=*/true));
+                null_bm = bm;
+              }
+              tile_detail::SetNullBit(null_bm, i);
+              ++null_count;
+            }
+          }
+        }
+        TileColumnView cv;
+        cv.data = sl.data;
+        cv.null_bm = null_bm;
+        cv.phys_rows = take;
+        cv.null_count = null_count;
+        cv.logical_type = col_type;
+        cv.phys_type = phys_type;
+        cv.encoding = TileEncoding::kForBp;
+        cv.collation = static_cast<Collation>(sc.GetCollation());
+        cv.is_bool = false;
+        cv.repr = ReprFacts{
+            .alias_set = ReprFacts::kUnknownAliasSet,
+            .alignment = PointerAlignmentUpTo64(sl.data),
+            .tail_padding_bytes = sl.tail_padded_64
+                                      ? static_cast<uint32_t>(kTileTailPadBytes)
+                                      : 0U,
+            .slice_zero_padded = false,
+        };
+        cv.meta.for_bp = TileForBpMeta{
+            .base = sl.base,
+            .first_row = sl.first_row,
+            .packed_bytes = sl.packed_bytes,
+            .bit_width = sl.bit_width,
+            .msb_first = sl.msb_first,
+            .fastlanes = sl.fastlanes,
+            .stride = sl.stride,
+        };
+        if (take > 0) {
+          RETURN_IF_FAIL(ensure_zm(oc));
+          const uint32_t non_null = take - null_count;
+          if (null_count > 0) {
+            (*zm_holder)[oc].AddNulls(null_count);
+          }
+          if (non_null > 0) {
+            int64_t mn = fb.MinInt();
+            int64_t mx = fb.MaxInt();
+            if (!fb.HasMinMax() || mn > mx) {
+              mn = std::numeric_limits<int64_t>::max();
+              mx = std::numeric_limits<int64_t>::min();
+              for (uint32_t i = 0; i < take; ++i) {
+                if (null_bm != nullptr &&
+                    tile_detail::TestNullBit(null_bm, i)) {
+                  continue;
+                }
+                const int64_t v = cv.ForBpValueAt(i);
+                mn = std::min(mn, v);
+                mx = std::max(mx, v);
+              }
+            }
+            if (col_type == ValueType::kDate) {
+              (*zm_holder)[oc].AddDateRange(mn, mx, non_null);
+            } else {
+              (*zm_holder)[oc].AddIntRange(mn, mx, non_null);
+            }
+          }
+        }
+        out_cols.push_back(cv);
+        continue;
+      }
       const TlcsFile::DecodedColumnChunk& chunk = *w.tlcs_pins[oc]->Chunk();
       if (chunk.type == ValueType::kNull) {
         ASSIGN_OR_RETURN(
@@ -8604,7 +8996,13 @@ StatusOr<bool> ParallelTableScanSource::NextTileTlcsPinFast(
             out->AddPin(BufferPin::Wrap(zm_holder));
           }
           for (size_t oc = 0; oc < col_count; ++oc) {
-            out->AddPin(BufferPin::Wrap(w.tlcs_pins[oc]));
+            if (w.tlcs_pins[oc] != nullptr) {
+              out->AddPin(BufferPin::Wrap(w.tlcs_pins[oc]));
+            }
+            if (oc < w.tlcs_forbp_pins.size() &&
+                w.tlcs_forbp_pins[oc] != nullptr) {
+              out->AddPin(BufferPin::Wrap(w.tlcs_forbp_pins[oc]));
+            }
           }
         },
         "tlcs output pins alloc failed");
@@ -8615,8 +9013,7 @@ StatusOr<bool> ParallelTableScanSource::NextTileTlcsPinFast(
     rewind_arena.Release();
     w.tlcs_row_cursor = r0 + take;
     if (w.tlcs_row_cursor >= w.tlcs_row_count) {
-      w.tlcs_pins.clear();
-      w.has_tlcs_block = false;
+      clear_tlcs_block();
     }
     return true;
   }
@@ -10954,6 +11351,7 @@ StatusOr<bool> SelectStageRows(PipelineContext* ctx, const TileView& input,
   // C3/C4: Encoded-domain LLVM execution for non-flat TileColumnViews
   // (`kConst`, `kDict`, `kRle`, `kForBp` incl. FastLanes 1024-value unpack).
   if (StageEvalEnabled() && threshold != SIZE_MAX &&
+      !platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT") &&
       JitInt64Kernels::Available() && !filter.stage.program.NeedsArena() &&
       !has_numeric && n > 0 && TileHasLayout(input, schema)) {
     // 1. Schedule-early single-dictionary bitset filter (covers VARCHAR/BYTES
@@ -11081,8 +11479,8 @@ StatusOr<bool> SelectStageRows(PipelineContext* ctx, const TileView& input,
                                   &any_encoded)) {
       std::optional<JitEncodedStage> enc_jit =
           JitEncodedStage::Lookup(filter.stage.program, enc_specs, true);
-      if (!enc_jit && threshold != SIZE_MAX) {
-        (void)R4bGate::ObserveRows(binding.rows, n, threshold);
+      if (!enc_jit && threshold != SIZE_MAX &&
+          R4bGate::ObserveRows(binding.rows, n, threshold)) {
         enc_jit =
             JitEncodedStage::Compile(filter.stage.program, enc_specs, true);
       }
@@ -12530,6 +12928,7 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
   // (flat `native` only promotes on flat batches).
   if (!filter && !projection.dag && !has_numeric && n > 0 &&
       n <= kDefaultVectorSize && projection.threshold != SIZE_MAX &&
+      !platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT") &&
       StageEvalEnabled() && JitInt64Kernels::Available()) {
     bool any_col_encoded = false;
     for (size_t ci = 0; ci < input.ColumnCount(); ++ci) {
