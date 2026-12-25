@@ -1536,6 +1536,87 @@ TEST(PipelineRuntimeFactsSqlTest,
   ASSERT_EQ(ctx.Abort(), Status::kSuccess);
 }
 
+TEST(
+    PipelineRuntimeFactsSqlTest,
+    RptExtendedKeyTypesDefaultOnPreservesDoubleNanNegZeroCiBytesTemporalAndNumeric) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("p3a_rptext_" + RandomString()));
+  SqlEngine engine(*db);
+  auto ctx = db->BeginContext();
+  const auto exec_all = [&](std::string_view sql) -> std::vector<Row> {
+    auto res = engine.Execute(ctx, sql);
+    EXPECT_TRUE(res.HasValue()) << sql << ": " << res.GetStatus();
+    if (!res.HasValue()) return {};
+    auto rows = res.Value().Collect();
+    EXPECT_EQ(res.Value().GetStatus(), Status::kSuccess) << sql;
+    return rows;
+  };
+  exec_all(
+      "CREATE TABLE re_f (id INT64, d FLOAT64, b BYTES, "
+      "ci STRING COLLATE 'und:ci', ts TIMESTAMP, dt DATETIME, "
+      "iv INTERVAL, num NUMERIC)");
+  exec_all(
+      "CREATE TABLE re_d (id INT64, tag INT64, d FLOAT64, b BYTES, "
+      "ci STRING COLLATE 'und:ci', ts TIMESTAMP, dt DATETIME, "
+      "iv INTERVAL, num NUMERIC)");
+  // Insert selective dim rows covering -0.0/+0.0 folding, NaN exclusion,
+  // NULL exclusion, case-insensitive string folding, BYTES, temporal types,
+  // and NUMERIC (excluded from RPT, still exact via HashJoin).
+  exec_all(
+      "INSERT INTO re_d VALUES "
+      "(1, 1, -0.0, b'ab', 'Alpha', TIMESTAMP '2026-01-01 00:00:00+00', "
+      " DATETIME '2026-01-01 12:00:00', INTERVAL 1 DAY, NUMERIC '1.50'),"
+      "(2, 1, CAST('NaN' AS FLOAT64), b'cd', 'Beta', "
+      " TIMESTAMP '2026-01-02 00:00:00+00', DATETIME '2026-01-02 12:00:00', "
+      " INTERVAL 2 DAY, NUMERIC '2.50'),"
+      "(3, 1, NULL, NULL, NULL, NULL, NULL, NULL, NULL),"
+      "(4, 0, 99.5, b'zz', 'Other', TIMESTAMP '2026-01-03 00:00:00+00', "
+      " DATETIME '2026-01-03 12:00:00', INTERVAL 3 DAY, NUMERIC '3.50')");
+  exec_all(
+      "INSERT INTO re_f VALUES "
+      "(10, 0.0, b'ab', 'ALPHA', TIMESTAMP '2026-01-01 00:00:00+00', "
+      " DATETIME '2026-01-01 12:00:00', INTERVAL 1 DAY, NUMERIC '1.5'),"
+      "(11, CAST('NaN' AS FLOAT64), b'cd', 'beta', "
+      " TIMESTAMP '2026-01-02 00:00:00+00', DATETIME '2026-01-02 12:00:00', "
+      " INTERVAL 2 DAY, NUMERIC '2.50'),"
+      "(12, NULL, NULL, NULL, NULL, NULL, NULL, NULL)");
+  exec_all(
+      "INSERT INTO re_f SELECT n + 100, CAST(n AS FLOAT64) + 10.0, b'xx', "
+      "'noise', TIMESTAMP '2026-05-01 00:00:00+00', "
+      "DATETIME '2026-05-01 00:00:00', INTERVAL 9 DAY, NUMERIC '9.0' "
+      "FROM UNNEST(GENERATE_ARRAY(1, 300)) AS n");
+  exec_all("ANALYZE re_f");
+  exec_all("ANALYZE re_d");
+  ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  ctx = db->BeginReadOnlyContext();
+
+  // DOUBLE (-0.0 matches +0.0; NaN != NaN; NULL != NULL).
+  const auto r_dbl = exec_all(
+      "SELECT re_f.id FROM re_f JOIN re_d ON re_f.d = re_d.d "
+      "WHERE re_d.tag = 1");
+  ASSERT_EQ(r_dbl.size(), 1U);
+  EXPECT_EQ(r_dbl[0][0], Value(int64_t{10}));
+
+  // BYTES + und:ci VARCHAR + TIMESTAMP + DATETIME + INTERVAL composite join.
+  const auto r_ext = exec_all(
+      "SELECT re_f.id FROM re_f JOIN re_d "
+      "ON re_f.b = re_d.b AND re_f.ci = re_d.ci AND re_f.ts = re_d.ts "
+      "AND re_f.dt = re_d.dt AND re_f.iv = re_d.iv "
+      "WHERE re_d.tag = 1 ORDER BY re_f.id");
+  ASSERT_EQ(r_ext.size(), 2U);
+  EXPECT_EQ(r_ext[0][0], Value(int64_t{10}));
+  EXPECT_EQ(r_ext[1][0], Value(int64_t{11}));
+
+  // NUMERIC (1.5 == 1.50) stays excluded from RPT and preserves exact parity.
+  const auto r_num = exec_all(
+      "SELECT re_f.id FROM re_f JOIN re_d ON re_f.num = re_d.num "
+      "WHERE re_d.tag = 1 ORDER BY re_f.id");
+  ASSERT_EQ(r_num.size(), 2U);
+  EXPECT_EQ(r_num[0][0], Value(int64_t{10}));
+  EXPECT_EQ(r_num[1][0], Value(int64_t{11}));
+  ASSERT_EQ(ctx.Abort(), Status::kSuccess);
+}
+
 }  // namespace
 }  // namespace tinylamb
 

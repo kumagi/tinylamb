@@ -1147,15 +1147,15 @@ TEST_F(RptTransferPassTest,
   EXPECT_FALSE(nested.edges.empty());
 
   auto ctx = database_->BeginContext();
-  const Column interval_col("iv", ValueType::kInterval);
-  Column ci_col("ci", ValueType::kVarChar);
-  ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const Column numeric_col("num", ValueType::kNumeric);
+  Column uint_col("u", ValueType::kInt64);
+  uint_col.SetUnsigned(true);
   ASSIGN_OR_ASSERT_FAIL(
       Table, lhs_tbl,
-      database_->CreateTable(ctx, Schema("SpecialL", {interval_col, ci_col})));
+      database_->CreateTable(ctx, Schema("SpecialL", {numeric_col, uint_col})));
   ASSIGN_OR_ASSERT_FAIL(
       Table, rhs_tbl,
-      database_->CreateTable(ctx, Schema("SpecialR", {interval_col, ci_col})));
+      database_->CreateTable(ctx, Schema("SpecialR", {numeric_col, uint_col})));
   ASSERT_SUCCESS(ctx.PreCommit());
 
   Plan lhs_plan = std::make_shared<FullScanPlan>(
@@ -1167,11 +1167,11 @@ TEST_F(RptTransferPassTest,
                                       MakeStats(rhs_tbl.GetSchema(), 10));
   Plan special_join = std::make_shared<ProductPlan>(
       lhs_plan,
-      std::vector<ColumnName>{ColumnName("SpecialL", "iv"),
-                              ColumnName("SpecialL", "ci")},
+      std::vector<ColumnName>{ColumnName("SpecialL", "num"),
+                              ColumnName("SpecialL", "u")},
       rhs_filtered,
-      std::vector<ColumnName>{ColumnName("SpecialR", "iv"),
-                              ColumnName("SpecialR", "ci")},
+      std::vector<ColumnName>{ColumnName("SpecialR", "num"),
+                              ColumnName("SpecialR", "u")},
       HashJoinMode::kInMemory, JoinKind::kInner);
 
   const RptTransferPlan excluded =
@@ -1209,11 +1209,20 @@ TEST_F(RptTransferPassTest, ExcludesNativeTemporalKeys) {
           ColumnName("TempR", "tm"), ColumnName("TempR", "iv")},
       HashJoinMode::kInMemory, JoinKind::kInner);
 
-  const RptTransferPlan plan = ExtractRptForwardPlan(ImportHigh(join));
+  const RptTransferPlan default_plan = ExtractRptForwardPlan(ImportHigh(join));
+  RptTransferOptions core_only_opts;
+  core_only_opts.allow_extended_key_types = false;
+  const RptTransferPlan core_only_plan =
+      ExtractRptForwardPlan(ImportHigh(join), core_only_opts);
 
-  EXPECT_EQ(plan.components_analyzed, 1U);
-  ASSERT_EQ(plan.edges.size(), 1U);
-  EXPECT_EQ(plan.edges.front().key_types,
+  EXPECT_EQ(default_plan.components_analyzed, 1U);
+  ASSERT_EQ(default_plan.edges.size(), 1U);
+  EXPECT_EQ(default_plan.edges.front().key_types,
+            (std::vector<ValueType>{ValueType::kTimestamp, ValueType::kDatetime,
+                                    ValueType::kTime, ValueType::kInterval}));
+  EXPECT_EQ(core_only_plan.components_analyzed, 1U);
+  ASSERT_EQ(core_only_plan.edges.size(), 1U);
+  EXPECT_EQ(core_only_plan.edges.front().key_types,
             (std::vector<ValueType>{ValueType::kTime}));
 }
 
@@ -1234,6 +1243,10 @@ TEST_F(RptTransferPassTest, ExtendedKeyTypesRecognizedAndGatedForSink) {
   }
   EXPECT_FALSE(IsTransferableKeyType(Column("num", ValueType::kNumeric)));
   EXPECT_FALSE(SupportsTransferKeyType(Column("num", ValueType::kNumeric)));
+  Column uint_col("u", ValueType::kInt64);
+  uint_col.SetUnsigned(true);
+  EXPECT_FALSE(IsTransferableKeyType(uint_col));
+  EXPECT_FALSE(SupportsTransferKeyType(uint_col));
   EXPECT_TRUE(SupportsTransferKeyType(Column("i", ValueType::kInt64)));
   EXPECT_TRUE(SupportsTransferKeyType(Column("dt", ValueType::kDate)));
   EXPECT_TRUE(SupportsTransferKeyType(Column("tm", ValueType::kTime)));
@@ -1265,14 +1278,16 @@ TEST_F(RptTransferPassTest, ExtendedKeyTypesRecognizedAndGatedForSink) {
       std::make_shared<ProductPlan>(lhs_plan, lkeys, rhs_sel, rkeys,
                                     HashJoinMode::kInMemory, JoinKind::kInner);
 
-  const auto gated = ExtractRptForwardPlan(ImportHigh(join));
-  EXPECT_TRUE(gated.empty());
-
-  RptTransferOptions ext_opts;
-  ext_opts.allow_extended_key_types = true;
-  const auto enabled = ExtractRptForwardPlan(ImportHigh(join), ext_opts);
+  // Extended key types are enabled by default in RptTransferOptions.
+  const auto enabled = ExtractRptForwardPlan(ImportHigh(join));
   ASSERT_EQ(enabled.edges.size(), 1U);
   EXPECT_EQ(enabled.edges.front().key_types.size(), extended_cols.size());
+
+  // Explicitly disabling extended key types still gates them off.
+  RptTransferOptions core_only_opts;
+  core_only_opts.allow_extended_key_types = false;
+  const auto gated = ExtractRptForwardPlan(ImportHigh(join), core_only_opts);
+  EXPECT_TRUE(gated.empty());
 
   // Mixed binary and und:ci VARCHAR columns must remain incompatible even when
   // extended key types are enabled.
@@ -1294,7 +1309,7 @@ TEST_F(RptTransferPassTest, ExtendedKeyTypesRecognizedAndGatedForSink) {
           ConstantValueExp(Value(true)), MakeStats(ci_tbl.GetSchema(), 10)),
       std::vector<ColumnName>{ColumnName("CiT", "ci")}, HashJoinMode::kInMemory,
       JoinKind::kInner);
-  EXPECT_TRUE(ExtractRptForwardPlan(ImportHigh(mixed_join), ext_opts).empty());
+  EXPECT_TRUE(ExtractRptForwardPlan(ImportHigh(mixed_join)).empty());
 }
 
 TEST_F(RptTransferPassTest, MapPassthroughTracksSwappedSlotsAndFilterAboveMap) {

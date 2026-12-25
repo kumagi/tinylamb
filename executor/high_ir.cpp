@@ -330,7 +330,6 @@ HighQuery PipelineLowering::Bind(
   }
   if (!plan || EnvOff("TINYLAMB_DISABLE_RPT")) return query;
   RptTransferOptions options;
-  options.allow_extended_key_types = true;
   if (EnvOff("TINYLAMB_DISABLE_RPT_BACKWARD")) options.enable_backward = false;
   auto rpt = ExtractRptForwardPlan(query.program, options);
   for (auto& edge : rpt.edges) {
