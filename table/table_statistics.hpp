@@ -917,6 +917,13 @@ class TableStatistics {
           std::make_shared<std::vector<ExtendedStatEntry>>(std::move(entries));
     }
   }
+  // Preserves persisted user-declared kExpressionStats entries from `prev` for
+  // any expression stat definition whose `compiled_expr` is null (e.g. when
+  // ANALYZE/Auto-ANALYZE runs in a non-SQL context without a registered
+  // expression compiler), scaling counts to match `row_count_`.
+  void PreserveUncompiledExpressionStats(
+      const TableStatistics& prev,
+      std::span<const ExtendedStatDefinition> defs);
   // Clears layout_generation_ and per-column physical-order / exact-norm proofs
   // (used when publishing snapshot statistics after concurrent DML).
   void ClearLayoutProofs();

@@ -16268,6 +16268,103 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
   return Status::kSuccess;
 }
 
+void TableStatistics::PreserveUncompiledExpressionStats(
+    const TableStatistics& prev, std::span<const ExtendedStatDefinition> defs) {
+  if (prev.extended_stats_ == nullptr || prev.extended_stats_->empty() ||
+      defs.empty()) {
+    return;
+  }
+  std::unordered_set<std::string> uncompiled_names;
+  for (const ExtendedStatDefinition& def : defs) {
+    if (!def.IsExpressionStat() || def.stat_name.empty()) {
+      continue;
+    }
+    const bool has_uncompiled =
+        std::ranges::any_of(def.expr_defs, [](const ExpressionStatDef& ed) {
+          return ed.compiled_expr == nullptr;
+        });
+    if (has_uncompiled) {
+      uncompiled_names.insert(AsciiToLower(def.stat_name));
+    }
+  }
+  if (uncompiled_names.empty()) {
+    return;
+  }
+  std::vector<ExtendedStatEntry> merged;
+  std::unordered_set<std::string> present_names;
+  size_t total_b = 0;
+  if (extended_stats_ != nullptr) {
+    merged = *extended_stats_;
+    for (const ExtendedStatEntry& e : merged) {
+      total_b = SatAddSize(total_b, e.EstimatedMemoryBytes());
+      if (e.user_declared &&
+          std::holds_alternative<ExpressionStats>(e.payload)) {
+        present_names.insert(AsciiToLower(e.stat_name));
+      }
+    }
+  }
+  bool added = false;
+  for (const ExtendedStatEntry& e : *prev.extended_stats_) {
+    if (!e.user_declared ||
+        !std::holds_alternative<ExpressionStats>(e.payload)) {
+      continue;
+    }
+    const std::string lname = AsciiToLower(e.stat_name);
+    if (!uncompiled_names.contains(lname) || present_names.contains(lname)) {
+      continue;
+    }
+    ExtendedStatEntry copy = e;
+    auto& dst = std::get<ExpressionStats>(copy.payload);
+    const double mult = (prev.row_count_ > 0 && row_count_ > 0)
+                            ? (Dbl(row_count_) / Dbl(prev.row_count_))
+                            : 0.0;
+    for (ExpressionStatItem& item : dst.items) {
+      ColumnStats& cs = item.stats;
+      cs.ClearLayoutProofs();
+      if (cs.Unmeasured()) {
+        continue;
+      }
+      if (row_count_ == 0) {
+        cs.non_null_count_ = 0;
+        cs.null_count_ = 0;
+        cs.nan_count_ = 0;
+        cs.distinct_count_ = 0;
+        cs.dist_.reset();
+        cs.hll_.reset();
+      } else if (prev.row_count_ > 0 && row_count_ != prev.row_count_) {
+        const size_t orig_nn = cs.non_null_count_;
+        cs.non_null_count_ = ScaleCount(orig_nn, mult);
+        cs.null_count_ = ScaleCount(cs.null_count_, mult);
+        cs.nan_count_ =
+            std::min(cs.non_null_count_, ScaleCount(cs.nan_count_, mult));
+        cs.distinct_count_ = ScaleDistinctYao(cs.distinct_count_, orig_nn,
+                                              cs.non_null_count_, mult);
+        if (cs.dist_ != nullptr && mult > 0.0 && std::isfinite(mult)) {
+          const double next_scale = cs.dist_scale_ * mult;
+          cs.dist_scale_ = std::isfinite(next_scale)
+                               ? next_scale
+                               : std::numeric_limits<double>::max();
+        }
+        cs.hll_.reset();
+      }
+    }
+    const size_t eb = copy.EstimatedMemoryBytes();
+    if (merged.size() >= kMaxExtendedStatsEntries ||
+        eb > kMaxExtendedStatBytes ||
+        SatAddSize(total_b, eb) > kMaxExtendedStatsTotalBytes) {
+      break;
+    }
+    total_b += eb;
+    present_names.insert(lname);
+    merged.push_back(std::move(copy));
+    added = true;
+  }
+  if (added) {
+    extended_stats_ =
+        std::make_shared<std::vector<ExtendedStatEntry>>(std::move(merged));
+  }
+}
+
 namespace {
 bool CanEvaluateOnRowSample(const RowSampleData& sample, const Schema& schema,
                             const Expression& predicate,

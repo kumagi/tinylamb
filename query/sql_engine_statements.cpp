@@ -3049,14 +3049,17 @@ StatusOr<Expression> CompileAndValidateStatsExpression(
   return expr;
 }
 
+}  // namespace
+
 void EnsureExprStatCompilerRegistered(Database& database) {
+  if (database.HasExprStatCompiler()) {
+    return;
+  }
   database.SetExprStatCompiler(
       [](const Schema& schema, SV expr_sql) -> StatusOr<Expression> {
         return CompileAndValidateStatsExpression(schema, expr_sql);
       });
 }
-
-}  // namespace
 
 optional<CreateDropStatisticsRequest> ParseCreateDropStatistics(SV sql) {
   SV rem = sql;

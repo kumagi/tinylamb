@@ -132,6 +132,8 @@ struct CreateDropStatisticsRequest {
   std::string error;
 };
 
+void EnsureExprStatCompilerRegistered(Database& database);
+
 std::optional<CreateDropStatisticsRequest> ParseCreateDropStatistics(
     std::string_view sql);
 StatusOr<Executor> ExecuteCreateDropStatistics(

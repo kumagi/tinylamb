@@ -10863,4 +10863,106 @@ TEST_F(SqlEngineExtraTest,
   ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
 }
 
+TEST_F(SqlEngineExtraTest,
+       ReopenAutoAnalyzePreservesAndRefreshesExpressionStats) {
+  ScopedEnvVar disable_auto_tlcs("TINYLAMB_ANALYZE_AUTO_TLCS", "0");
+  ASSERT_SUCCESS(context_->PreCommit());
+
+  {
+    TransactionContext ctx = database_->BeginContext();
+    (void)RunSql(engine_.get(), &ctx,
+                 "CREATE TABLE expr_aa_reopen (a BIGINT, b BIGINT, s VARCHAR)");
+    std::string vals = "INSERT INTO expr_aa_reopen VALUES ";
+    for (int i = 0; i < 400; ++i) {
+      if (i > 0) vals += ", ";
+      vals += "(" + std::to_string(i) + ", " + std::to_string(100 - i) +
+              ", 'GRP_" + std::to_string(i % 4) + "')";
+    }
+    (void)RunSql(engine_.get(), &ctx, vals);
+    ASSERT_TRUE(engine_
+                    ->Execute(ctx,
+                              "CREATE STATISTICS st_expr_aa ON expr_aa_reopen "
+                              "((a + b), LOWER(s))")
+                    .HasValue())
+        << engine_->LastError();
+    (void)RunSql(engine_.get(), &ctx, "ANALYZE expr_aa_reopen");
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  ASSERT_SUCCESS(
+      database_->WriteCheckpoint(/*allow_auto_compaction=*/false).GetStatus());
+  engine_.reset();
+  database_.reset();
+
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, reopened,
+                        Database::Create(path_));
+  database_ = std::move(reopened);
+  EXPECT_FALSE(database_->HasExprStatCompiler());
+  engine_ = std::make_unique<SqlEngine>(*database_);
+  EXPECT_TRUE(database_->HasExprStatCompiler());
+
+  {
+    TransactionContext dml = database_->BeginContext();
+    std::string vals = "INSERT INTO expr_aa_reopen VALUES ";
+    for (int i = 0; i < 400; ++i) {
+      if (i > 0) vals += ", ";
+      vals += "(" + std::to_string(i) + ", " + std::to_string(200 - i) +
+              ", 'NEW_GRP')";
+    }
+    (void)RunSql(engine_.get(), &dml, vals);
+    ASSERT_SUCCESS(dml.PreCommit());
+  }
+  ASSERT_TRUE(database_->TableNeedsAutoAnalyze("expr_aa_reopen"));
+
+  // Trigger Auto-ANALYZE via DML + SELECT without any explicit ANALYZE.
+  ASSERT_SUCCESS(database_->RunAutoAnalyzeTable("expr_aa_reopen"));
+  EXPECT_FALSE(database_->TableNeedsAutoAnalyze("expr_aa_reopen"));
+
+  {
+    TransactionContext ro = database_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl,
+                          database_->GetTable(ro, "expr_aa_reopen"));
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, st,
+                          database_->GetStatistics(ro, "expr_aa_reopen"));
+    const Schema& sc = tbl.GetSchema();
+    const Expression sum_e = BinaryExpressionExp(
+        ColumnValueExp("a"), BinaryOperation::kAdd, ColumnValueExp("b"));
+    const Expression lower_e = FunctionCallExp("lower", {ColumnValueExp("s")});
+
+    EXPECT_EQ(st.Rows(), 800U);
+    ASSERT_NE(st.FindExpressionStats(sc, sum_e), nullptr);
+    ASSERT_NE(st.FindExpressionStats(sc, lower_e), nullptr);
+    EXPECT_NEAR(
+        st.EstimateSelectivity(
+            sc, BinaryExpressionExp(sum_e, BinaryOperation::kEquals,
+                                    ConstantValueExp(Value(int64_t{100})))),
+        0.5, 0.05);
+    EXPECT_NEAR(
+        st.EstimateSelectivity(
+            sc, BinaryExpressionExp(sum_e, BinaryOperation::kEquals,
+                                    ConstantValueExp(Value(int64_t{200})))),
+        0.5, 0.05);
+    EXPECT_NEAR(
+        st.EstimateSelectivity(
+            sc, BinaryExpressionExp(lower_e, BinaryOperation::kEquals,
+                                    ConstantValueExp(Value("new_grp")))),
+        0.5, 0.05);
+
+    const auto explain_rows =
+        RunSql(engine_.get(), &ro,
+               "EXPLAIN SELECT a FROM expr_aa_reopen WHERE a + b = 200");
+    std::string explain_text;
+    for (const Row& r : explain_rows) {
+      explain_text.append(r[0].AsStringView());
+      explain_text.push_back('\n');
+    }
+    const size_t pos = explain_text.find("est_rows=");
+    ASSERT_NE(pos, std::string::npos) << explain_text;
+    const double est_rows = std::stod(explain_text.substr(pos + 9));
+    EXPECT_NEAR(est_rows, 400.0, 60.0) << explain_text;
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+  *context_ = database_->BeginContext();
+}
+
 }  // namespace tinylamb

@@ -212,6 +212,9 @@ class Database final : public CatalogReader {
   using ExprStatCompilerFn =
       std::function<StatusOr<Expression>(const Schema&, std::string_view)>;
   void SetExprStatCompiler(ExprStatCompilerFn fn);
+  [[nodiscard]] bool HasExprStatCompiler() const noexcept {
+    return has_expr_stat_compiler_.load(std::memory_order_acquire);
+  }
 
   // 3B statistics freshness tracking & coalesced Auto-ANALYZE.
   void RecordTableDmlCommitted(std::string_view table_name,
@@ -591,6 +594,7 @@ class Database final : public CatalogReader {
 
   mutable std::mutex expr_compiler_mu_;
   ExprStatCompilerFn expr_stat_compiler_;
+  std::atomic<bool> has_expr_stat_compiler_{false};
 
   mutable std::mutex mv_watch_mu_;
   // Conservative superset of immutable first_pids for MVs and MV base tables;

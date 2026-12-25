@@ -4450,8 +4450,21 @@ Status Database::UpdateStatisticsInternal(TransactionContext& ctx,
 
 void Database::SetExprStatCompiler(ExprStatCompilerFn fn) {
   std::scoped_lock lock(expr_compiler_mu_);
+  has_expr_stat_compiler_.store(static_cast<bool>(fn),
+                                std::memory_order_release);
   expr_stat_compiler_ = std::move(fn);
 }
+
+namespace {
+bool HasUncompiledExprStatDef(const std::vector<ExtendedStatDefinition>& defs) {
+  return std::ranges::any_of(defs, [](const ExtendedStatDefinition& def) {
+    return def.IsExpressionStat() &&
+           std::ranges::any_of(def.expr_defs, [](const ExpressionStatDef& ed) {
+             return ed.compiled_expr == nullptr;
+           });
+  });
+}
+}  // namespace
 
 void Database::CompileExtendedStatExprs(
     const Schema& schema, std::vector<ExtendedStatDefinition>* defs) const {
@@ -4542,14 +4555,27 @@ Status Database::RefreshStatistics(TransactionContext& ctx,
   }
   CompileExtendedStatExprs(tbl.GetSchema(), &effective.ext_stats_defs);
   TableStatistics stats(tbl.GetSchema());
-  if (!effective.columns.empty()) {
+  std::optional<TableStatistics> prev_for_uncompiled_exprs;
+  const bool preserve_uncompiled_exprs =
+      !HasExprStatCompiler() &&
+      HasUncompiledExprStatDef(effective.ext_stats_defs);
+  if (!effective.columns.empty() || preserve_uncompiled_exprs) {
     if (auto existing = GetStatistics(ctx, canonical);
         existing.HasValue() && existing.Value().IsMeasured() &&
         existing.Value().Columns() == tbl.GetSchema().ColumnCount()) {
-      stats = existing.MoveValue();
+      if (preserve_uncompiled_exprs) {
+        prev_for_uncompiled_exprs = existing.Value();
+      }
+      if (!effective.columns.empty()) {
+        stats = existing.MoveValue();
+      }
     }
   }
   RETURN_IF_FAIL(stats.Update(ctx.txn_, tbl, nullptr, effective));
+  if (prev_for_uncompiled_exprs.has_value()) {
+    stats.PreserveUncompiledExpressionStats(*prev_for_uncompiled_exprs,
+                                            effective.ext_stats_defs);
+  }
   return UpdateStatistics(ctx, schema_name, stats);
 }
 
@@ -5953,15 +5979,28 @@ Status Database::RunAutoAnalyzeTableWithPolicy(
     if (prior_timeouts >= 2) {
       opts.sample_rate = 0.1;
     }
+    std::optional<TableStatistics> prev_for_uncompiled_exprs;
     if (auto ext_or =
             ListExtendedStatisticsForTable(scan_ctx, captured_schema.Name());
         ext_or.HasValue()) {
       opts.ext_stats_defs = ext_or.MoveValue();
       CompileExtendedStatExprs(captured_schema, &opts.ext_stats_defs);
+      if (!HasExprStatCompiler() &&
+          HasUncompiledExprStatDef(opts.ext_stats_defs)) {
+        if (auto existing = GetStatistics(scan_ctx, captured_schema.Name());
+            existing.HasValue() && existing.Value().IsMeasured() &&
+            existing.Value().Columns() == captured_schema.ColumnCount()) {
+          prev_for_uncompiled_exprs = existing.MoveValue();
+        }
+      }
     }
     collected_stats.emplace(captured_schema);
     const Status collect_st =
         collected_stats->Update(scan_ctx.txn_, tbl, &grant, opts);
+    if (collect_st.ok() && prev_for_uncompiled_exprs.has_value()) {
+      collected_stats->PreserveUncompiledExpressionStats(
+          *prev_for_uncompiled_exprs, opts.ext_stats_defs);
+    }
     (void)scan_ctx.PreCommit();
     if (!collect_st.ok()) {
       const bool canceled =

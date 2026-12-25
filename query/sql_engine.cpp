@@ -1052,7 +1052,9 @@ void WarnOnUnexpectedOptimizerFailure(const Status& status,
 
 // Caches are keyed by Database + epoch, so keep them alive across short-lived
 // SqlEngine wrappers; stale entries are evicted lazily on lookup.
-SqlEngine::SqlEngine(Database& database) : database_(&database) {}
+SqlEngine::SqlEngine(Database& database) : database_(&database) {
+  EnsureExprStatCompilerRegistered(*database_);
+}
 
 void SqlEngine::SetCompliancePrimaryKeyMode(bool enabled) {
   compliance_primary_key_mode = enabled;

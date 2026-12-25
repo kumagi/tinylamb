@@ -7283,4 +7283,95 @@ TEST_F(DatabaseExtraTest,
   }
 }
 
+TEST_F(DatabaseExtraTest,
+       AutoAnalyzeWithoutExprCompilerPreservesPersistedExprStats) {
+  const Schema sc("es_no_comp", {Column("a", ValueType::kInt64),
+                                 Column("b", ValueType::kInt64)});
+  const Expression sum_expr = BinaryExpressionExp(
+      ColumnValueExp("a"), BinaryOperation::kAdd, ColumnValueExp("b"));
+  const auto canon = TableStatistics::CanonicalizeExpressionKey(sc, sum_expr);
+  ASSERT_TRUE(canon.has_value());
+
+  db_->SetExprStatCompiler(
+      [sum_expr](const Schema&, std::string_view) -> StatusOr<Expression> {
+        return sum_expr;
+      });
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_->CreateTable(ctx, sc));
+    for (int64_t i = 0; i < 300; ++i) {
+      const int64_t target = (i < 150) ? 100 : 200;
+      ASSERT_SUCCESS(
+          tbl.Insert(ctx.txn_, Row({Value(i), Value(target - i)})).GetStatus());
+    }
+    ExtendedStatDefinition def;
+    def.stat_name = "st_sum_nocomp";
+    def.table_canonical = "es_no_comp";
+    def.expr_defs.push_back(ExpressionStatDef{
+        .expr_sql = "a + b",
+        .canonical_key = *canon,
+        .ref_cols = {"a", "b"},
+        .compiled_expr = sum_expr,
+    });
+    ASSERT_SUCCESS(db_->CreateExtendedStatistics(ctx, def, false));
+    ASSERT_SUCCESS(db_->RefreshStatistics(ctx, "es_no_comp"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  ASSERT_SUCCESS(
+      db_->WriteCheckpoint(/*allow_auto_compaction=*/false).GetStatus());
+  db_.reset();
+
+  // Reopen without registering an expression compiler (non-SQL context).
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, reopened,
+                        Database::Create(prefix_));
+  db_ = std::move(reopened);
+  ASSERT_FALSE(db_->HasExprStatCompiler());
+
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_->GetTable(ctx, "es_no_comp"));
+    for (int64_t i = 300; i < 600; ++i) {
+      const int64_t target = (i < 450) ? 100 : 200;
+      ASSERT_SUCCESS(
+          tbl.Insert(ctx.txn_, Row({Value(i), Value(target - i)})).GetStatus());
+    }
+    db_->RecordTableDmlOnCommit(ctx, "es_no_comp", 300);
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  ASSERT_TRUE(db_->TableNeedsAutoAnalyze("es_no_comp"));
+
+  ASSERT_SUCCESS(db_->RunAutoAnalyzeTable("es_no_comp"));
+
+  {
+    TransactionContext ro = db_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, st,
+                          db_->GetStatistics(ro, "es_no_comp"));
+    EXPECT_EQ(st.Rows(), 600U);
+    ASSERT_NE(st.FindExpressionStats(sc, sum_expr), nullptr);
+    EXPECT_NEAR(
+        st.EstimateSelectivity(
+            sc, BinaryExpressionExp(sum_expr, BinaryOperation::kEquals,
+                                    ConstantValueExp(Value(int64_t{100})))),
+        0.5, 0.05);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+
+  // Explicit non-SQL RefreshStatistics must also keep persisted expression
+  // stats when no compiler is registered.
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_SUCCESS(db_->RefreshStatistics(ctx, "es_no_comp"));
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, st,
+                          db_->GetStatistics(ctx, "es_no_comp"));
+    ASSERT_NE(st.FindExpressionStats(sc, sum_expr), nullptr);
+    EXPECT_NEAR(
+        st.EstimateSelectivity(
+            sc, BinaryExpressionExp(sum_expr, BinaryOperation::kEquals,
+                                    ConstantValueExp(Value(int64_t{200})))),
+        0.5, 0.05);
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+}
+
 }  // namespace tinylamb
