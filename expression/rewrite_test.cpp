@@ -7836,4 +7836,131 @@ TEST(ExpressionRewriteTest, SargIntervalOverSqlEngine) {
   EXPECT_EQ(plan.find("INTERVAL"), std::string::npos) << plan;
 }
 
+TEST(ExpressionRewriteTest, DivSargableTruncatesTowardZeroAndKeepsErrors) {
+  using BO = BinaryOperation;
+  constexpr int64_t kMin = std::numeric_limits<int64_t>::min();
+  constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
+  Column u_col("u", ValueType::kInt64);
+  u_col.SetUnsigned(true);
+  const Schema schema("t", {Column("a", ValueType::kInt64), u_col});
+  ExpressionRewriter rw(ExpressionRuleSet::Default());
+  rw.set_schema(&schema);
+  const Expression a = ColumnValueExp("a");
+  const auto i64 = [](int64_t v) { return ConstantValueExp(Value(v)); };
+  const auto div_cmp = [&](const Expression& x, int64_t c, BO op, int64_t k) {
+    return BinaryExpressionExp(FunctionCallExp("div", {x, i64(c)}), op, i64(k));
+  };
+  std::vector<Row> rows = {Row({Value(), Value()})};
+  for (const int64_t v :
+       {kMin,         kMin + 1,     kMin + 9,     int64_t{-61}, int64_t{-60},
+        int64_t{-59}, int64_t{-50}, int64_t{-49}, int64_t{-10}, int64_t{-9},
+        int64_t{-3},  int64_t{-1},  int64_t{0},   int64_t{1},   int64_t{3},
+        int64_t{9},   int64_t{10},  int64_t{49},  int64_t{50},  int64_t{59},
+        int64_t{60},  kMax - 9,     kMax - 1,     kMax}) {
+    rows.push_back(Row({Value(v), Value(int64_t{0}).WithUnsigned()}));
+  }
+
+  const Expression eq5 =
+      rw.Rewrite(div_cmp(a, 10, BO::kEquals, 5), RewriteContext::kPredicate);
+  const Expression eq_m5 =
+      rw.Rewrite(div_cmp(a, 10, BO::kEquals, -5), RewriteContext::kPredicate);
+  const Expression eq0 =
+      rw.Rewrite(div_cmp(a, 10, BO::kEquals, 0), RewriteContext::kPredicate);
+  const Expression neg_c = rw.Rewrite(div_cmp(a, -10, BO::kGreaterThan, 4),
+                                      RewriteContext::kPredicate);
+
+  const auto range = [&](int64_t lo, int64_t hi) {
+    return BinaryExpressionExp(
+               BinaryExpressionExp(a, BO::kGreaterThanEquals, i64(lo)),
+               BO::kAnd, BinaryExpressionExp(a, BO::kLessThanEquals, i64(hi)))
+        ->ToString();
+  };
+  EXPECT_EQ(eq5->ToString(), range(50, 59));
+  EXPECT_EQ(eq_m5->ToString(), range(-59, -50));
+  EXPECT_EQ(eq0->ToString(), range(-9, 9));
+  // DIV(a, -10) > 4 <=> DIV(a, 10) < -4 <=> a <= -50.
+  EXPECT_EQ(neg_c->ToString(),
+            BinaryExpressionExp(a, BO::kLessThanEquals, i64(-50))->ToString());
+  for (const int64_t c : {int64_t{10}, int64_t{-10}, int64_t{3}, int64_t{-3},
+                          int64_t{1}, int64_t{2}, kMin, kMax}) {
+    for (const int64_t k : {kMin, int64_t{-6}, int64_t{-5}, int64_t{-1},
+                            int64_t{0}, int64_t{1}, int64_t{5}, kMax}) {
+      for (const BO op :
+           {BO::kEquals, BO::kNotEquals, BO::kLessThan, BO::kLessThanEquals,
+            BO::kGreaterThan, BO::kGreaterThanEquals}) {
+        const Expression orig = div_cmp(a, c, op, k);
+        const Expression got = rw.Rewrite(orig, RewriteContext::kPredicate);
+        EXPECT_EQ(got->ToString().find("div"), std::string::npos)
+            << orig->ToString() << " -> " << got->ToString();
+        ExpectPredParity(orig, got, schema, rows);
+      }
+    }
+  }
+  // DIV(INT64_MIN, -1) raises: refuse c = -1 unless a lower bound excludes it.
+  const Expression neg1 = div_cmp(a, -1, BO::kEquals, 5);
+  EXPECT_EQ(rw.Rewrite(neg1, RewriteContext::kPredicate)->ToString(),
+            neg1->ToString());
+  const Expression guarded = BinaryExpressionExp(
+      BinaryExpressionExp(a, BO::kGreaterThanEquals, i64(-100)), BO::kAnd,
+      div_cmp(a, -1, BO::kLessThan, 5));
+  const Expression guarded_rw = rw.Rewrite(guarded, RewriteContext::kPredicate);
+  EXPECT_EQ(guarded_rw->ToString().find("div"), std::string::npos)
+      << guarded_rw->ToString();
+  ExpectPredParity(guarded, guarded_rw, schema, rows);
+  // Division by zero / NULL divisor, non-constant divisor, unsigned operand,
+  // and value context stay untouched.
+  const Expression by_zero = div_cmp(a, 0, BO::kEquals, 1);
+  const Expression null_div = BinaryExpressionExp(
+      FunctionCallExp("div", {a, ConstantValueExp(Value())}), BO::kEquals,
+      i64(1));
+  const Expression var_div = BinaryExpressionExp(
+      FunctionCallExp("div", {i64(100), a}), BO::kEquals, i64(1));
+  const Expression unsigned_div = BinaryExpressionExp(
+      FunctionCallExp("div", {ColumnValueExp("u"), i64(10)}), BO::kEquals,
+      i64(1));
+  for (const Expression& e : {by_zero, null_div, var_div, unsigned_div}) {
+    EXPECT_NE(rw.Rewrite(e, RewriteContext::kPredicate)->ToString().find("div"),
+              std::string::npos)
+        << e->ToString();
+  }
+  EXPECT_EQ(rw.Rewrite(div_cmp(a, 10, BO::kEquals, 5), RewriteContext::kValue)
+                ->ToString(),
+            div_cmp(a, 10, BO::kEquals, 5)->ToString());
+}
+
+TEST(ExpressionRewriteTest, DivSargableOverSqlEngine) {
+  RewriteSql sql;
+  sql.Exec("CREATE TABLE t (id INT64 NOT NULL PRIMARY KEY, x INT64);");
+  std::vector<std::optional<int64_t>> xs;
+  std::string insert = "INSERT INTO t VALUES ";
+  for (int64_t i = 0; i <= 160; ++i) {
+    const std::optional<int64_t> x =
+        i == 160 ? std::nullopt : std::optional<int64_t>(i - 80);
+    xs.push_back(x);
+    insert += (i == 0 ? "(" : ", (") + std::to_string(i) + ", " +
+              (x ? std::to_string(*x) : std::string("NULL")) + ")";
+  }
+  sql.Exec(insert + ";");
+  const auto expect = [&](const std::string& where, auto pred) {
+    int64_t want = 0;
+    for (const auto& x : xs) {
+      want += (x && pred(*x)) ? 1 : 0;
+    }
+    EXPECT_EQ(sql.Count(where), want) << where;
+  };
+
+  expect("DIV(x, 10) = 5", [](int64_t x) { return x / 10 == 5; });
+  expect("DIV(x, 10) = -5", [](int64_t x) { return x / 10 == -5; });
+  expect("DIV(x, 10) = 0", [](int64_t x) { return x / 10 == 0; });
+  expect("DIV(x, -7) >= 3", [](int64_t x) { return x / -7 >= 3; });
+  expect("DIV(x, 7) < -2", [](int64_t x) { return x / 7 < -2; });
+  expect("DIV(x, 10) <> 1", [](int64_t x) { return x / 10 != 1; });
+
+  const std::string plan = sql.Explain("DIV(x, 10) = -5");
+  EXPECT_EQ(plan.find("div"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("-59"), std::string::npos) << plan;
+  // A constant zero divisor still raises.
+  EXPECT_FALSE(sql.Succeeds("SELECT COUNT(*) FROM t WHERE DIV(x, 0) = 1"));
+}
+
 }  // namespace tinylamb

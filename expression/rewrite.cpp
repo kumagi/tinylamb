@@ -4519,6 +4519,86 @@ E TryRewriteArithCmp(const E& cmp, const Schema& schema,
   return EmitI64RangePred(a, sol, allow_null_collapse);
 }
 
+// DIV(a, c) <op> k for signed INT64 `a` and a non-zero signed INT64 constant
+// `c` (truncation toward zero). For c > 0, q(a) = DIV(a, c) is non-decreasing
+// and q(a) >= k <=> a >= First(k) with First(k) = k * c for k > 0 and
+// k * c - (c - 1) for k <= 0 (e.g. DIV(a, 10) = -5 <=> a in [-59, -50]). For
+// c < 0, DIV(a, c) = -DIV(a, -c), so the op flips and k negates (exact in
+// I128, including c = INT64_MIN). The only DIV error with a constant non-zero
+// divisor, DIV(INT64_MIN, -1), is preserved by refusing c = -1 unless the
+// proven range of `a` excludes INT64_MIN. GoogleSQL `/` returns DOUBLE and is
+// not rewritten here.
+E TryRewriteDivCmp(const E& cmp, const Schema& schema,
+                   std::span<const E> preceding, bool allow_null_collapse) {
+  const E* lhs = nullptr;
+  const E* lit = nullptr;
+  BO op = BO::kEquals;
+  int64_t kv = 0;
+  int64_t cv = 0;
+  if (!MatchExprCmpConst(cmp, &lhs, &op, &lit) || !AsI64C(*lit, &kv) ||
+      !HasType(*lhs, TT::kFunctionCallExp)) {
+    return {};
+  }
+  const auto& fn = AsFn(*lhs);
+  if (!IdEq(fn.FuncName(), "div") || fn.Args().size() != 2 ||
+      !AsI64C(fn.Args()[1], &cv) || cv == 0) {
+    return {};
+  }
+  const E& a = fn.Args()[0];
+  if (!a || IsConst(a) || !SafeDup(a)) {
+    return {};
+  }
+  const OSB sb = ResolveSBType(a, schema);
+  if (!sb || sb->type != VT::kInt64 || sb->is_unsigned || sb->is_boolean) {
+    return {};
+  }
+  const I64Range pr = ProvenInt64Range(a, *sb, schema, preceding);
+  if (pr.empty) {
+    return allow_null_collapse ? Lit(Value(false)) : E{};
+  }
+  if (cv == -1 && pr.lo == kI64Min) {
+    return {};
+  }
+  I128 c = cv;
+  I128 k = kv;
+  if (c < 0) {
+    c = -c;
+    k = -k;
+    op = FlipComparison(op);
+  }
+  const auto first = [c](I128 q) { return q > 0 ? q * c : q * c - (c - 1); };
+  const I64Range eq = ClampI128Range(first(k), first(k + 1) - 1);
+  switch (op) {
+    case BO::kEquals:
+      return EmitI64RangePred(a, eq, allow_null_collapse);
+    case BO::kNotEquals:
+      return EmitI64RangeMinus(a, I64Range{}, eq, allow_null_collapse);
+    case BO::kLessThan:
+      return EmitI64RangePred(a, ClampI128Range(kI64Min, first(k) - 1),
+                              allow_null_collapse);
+    case BO::kLessThanEquals:
+      return EmitI64RangePred(a, ClampI128Range(kI64Min, first(k + 1) - 1),
+                              allow_null_collapse);
+    case BO::kGreaterThan:
+      return EmitI64RangePred(a, ClampI128Range(first(k + 1), kI64Max),
+                              allow_null_collapse);
+    case BO::kGreaterThanEquals:
+      return EmitI64RangePred(a, ClampI128Range(first(k), kI64Max),
+                              allow_null_collapse);
+    default:
+      return {};
+  }
+}
+
+E TryRewriteArithOrDivCmp(const E& cmp, const Schema& schema,
+                          std::span<const E> preceding,
+                          bool allow_null_collapse) {
+  if (E rw = TryRewriteDivCmp(cmp, schema, preceding, allow_null_collapse)) {
+    return rw;
+  }
+  return TryRewriteArithCmp(cmp, schema, preceding, allow_null_collapse);
+}
+
 std::vector<bool> TrailingConjunctsSafe(const VE& conjs) {
   std::vector<bool> safe(conjs.size(), true);
   bool ok = true;
@@ -4535,15 +4615,15 @@ E R_ArithInverseSargable(const E& expr) {
     return {};
   }
   if (AsBin(expr).Op() != BO::kAnd) {
-    return TryRewriteArithCmp(expr, *schema, {}, true);
+    return TryRewriteArithOrDivCmp(expr, *schema, {}, true);
   }
   VE conjs = SplitConjuncts(expr);
   const std::vector<bool> tail_safe = TrailingConjunctsSafe(conjs);
   bool changed = false;
   for (size_t i = 0; i < conjs.size(); ++i) {
-    if (E rw = TryRewriteArithCmp(conjs[i], *schema,
-                                  std::span<const E>(conjs.data(), i),
-                                  tail_safe[i])) {
+    if (E rw = TryRewriteArithOrDivCmp(conjs[i], *schema,
+                                       std::span<const E>(conjs.data(), i),
+                                       tail_safe[i])) {
       conjs[i] = std::move(rw);
       changed = true;
     }

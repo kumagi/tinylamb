@@ -560,3 +560,12 @@ WHERE d.region = 0
 SELECT r, COUNT(DISTINCT k), COUNT(DISTINCT b), SUM(a)
 FROM t
 GROUP BY r;
+
+-- ===========================================================================
+-- sarg-ineq: DIV sargability (expression rewrites)
+-- ===========================================================================
+
+-- @query sarg_ineq_div_range tags=sarg,expr
+SELECT COUNT(*), SUM(b)
+FROM t
+WHERE DIV(a, 10) = 42;

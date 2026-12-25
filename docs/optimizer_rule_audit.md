@@ -355,7 +355,7 @@ stack trace を有効にしておらず、発生箇所・原因を特定でき�
 38. `is_not_distinct_from_to_eq` (`predicate_only`)
 39. `prefix_predicate_to_like`
 40. `temporal_sargable`
-41. `arith_inverse_sargable` (`predicate_only`)
+41. `arith_inverse_sargable` (`predicate_only`) *(`DIV(x, c) <op> k` のゼロ方向切り捨て逆写像を含む)*
 42. `arith_overflow_envelope` (`root_only`, `predicate_only`)
 43. `math_inverse_sargable` (`predicate_only`)
 44. `cast_inverse_sargable` (`predicate_only`)
