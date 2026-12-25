@@ -21019,6 +21019,156 @@ TEST(HighProgramTest,
     EXPECT_EQ(exec_to->GetStatus().GetCode(), StatusCode::kQueryCanceled);
   }
 
+  // Case 5: TryReassociateInnerJoinChain preserves qualified column schemas
+  // with overlapping column names (`k` in X, Y, Z) under outer Selection and
+  // Projection referencing qualified `wy.*` and `wz.*`.
+  {
+    const Schema sc_y(
+        "wy", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+    const Schema sc_z(
+        "wz", {Column("k", ValueType::kInt64), Column("w", ValueType::kInt64)});
+    {
+      auto w3 = db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, ty, db->CreateTable(w3, sc_y));
+      ASSIGN_OR_ASSERT_FAIL(Table, tz, db->CreateTable(w3, sc_z));
+      for (int64_t i = 0; i < 400; ++i) {
+        ASSERT_SUCCESS(
+            ty.Insert(w3.txn_, Row({Value(i), Value(i * 10)})).GetStatus());
+      }
+      for (int64_t i = 0; i < 40; ++i) {
+        ASSERT_SUCCESS(
+            tz.Insert(w3.txn_, Row({Value(i), Value(i * 100)})).GetStatus());
+      }
+      ASSERT_SUCCESS(db->RefreshStatistics(w3, "wy"));
+      ASSERT_SUCCESS(db->RefreshStatistics(w3, "wz"));
+      ASSERT_SUCCESS(w3.PreCommit());
+    }
+    auto ro2 = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, ta2, db->GetTable(ro2, "wa"));
+    ASSIGN_OR_ASSERT_FAIL(Table, ty, db->GetTable(ro2, "wy"));
+    ASSIGN_OR_ASSERT_FAIL(Table, tz, db->GetTable(ro2, "wz"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, sta2,
+                          ro2.GetStats("wa"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, sty,
+                          ro2.GetStats("wy"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, stz,
+                          ro2.GetStats("wz"));
+
+    Plan scan_a = std::make_shared<FullScanPlan>(ta2, *sta2);
+    AggregatePayload p1{
+        .group_keys = {NamedExpression("k", ColumnValueExp("wa.k"))},
+        .aggregates = {NamedExpression(
+            "cnt", std::make_shared<AggregateExpression>(
+                       AggregationType::kCount, ConstantValueExp(Value(1))))},
+        .estimated_groups = 5.0,
+    };
+    Plan wave1 = std::make_shared<HashAggregatePlan>(scan_a, std::move(p1));
+    Plan scan_y = std::make_shared<FullScanPlan>(ty, *sty);
+    Plan scan_z = std::make_shared<FullScanPlan>(tz, *stz);
+    Plan xy = std::make_shared<ProductPlan>(
+        wave1, std::vector<ColumnName>{ColumnName("", "k")}, scan_y,
+        std::vector<ColumnName>{ColumnName("wy", "k")}, HashJoinMode::kInMemory,
+        JoinKind::kInner);
+    Plan xyz = std::make_shared<ProductPlan>(
+        xy, std::vector<ColumnName>{ColumnName("", "k")}, scan_z,
+        std::vector<ColumnName>{ColumnName("wz", "k")}, HashJoinMode::kInMemory,
+        JoinKind::kInner);
+    Expression filt = BinaryExpressionExp(ColumnValueExp("wy.k"),
+                                          BinaryOperation::kGreaterThanEquals,
+                                          ConstantValueExp(Value(int64_t{10})));
+    Plan sel = std::make_shared<SelectionPlan>(xyz, filt, xyz->GetStats());
+    Plan proj = std::make_shared<ProjectionPlan>(
+        sel, std::vector<NamedExpression>{
+                 NamedExpression("yk", ColumnValueExp("wy.k")),
+                 NamedExpression("yv", ColumnValueExp("wy.v")),
+                 NamedExpression("zk", ColumnValueExp("wz.k")),
+                 NamedExpression("zw", ColumnValueExp("wz.w")),
+             });
+
+    ASSIGN_OR_ASSERT_FAIL(Executor, exec,
+                          PipelineLowering::LowerToExecutor(proj, ro2));
+    auto* l1b = dynamic_cast<AdaptiveWaveBoundaryExecutor*>(exec.get());
+    ASSERT_NE(l1b, nullptr);
+    const auto rows = drain_rows(exec);
+    EXPECT_EQ(rows.size(), 30U);
+    EXPECT_EQ(l1b->LastStats().triggered, 1U);
+    EXPECT_EQ(l1b->LastStats().reassociated_joins, 1U);
+    for (const Row& r : rows) {
+      const int64_t k = r[0].AsInt64();
+      EXPECT_GE(k, 10);
+      EXPECT_LT(k, 40);
+      EXPECT_EQ(r[1].AsInt64(), k * 10);
+      EXPECT_EQ(r[2].AsInt64(), k);
+      EXPECT_EQ(r[3].AsInt64(), k * 100);
+    }
+    ASSERT_SUCCESS(ro2.Abort());
+  }
+
+  // Case 6: Tight bounded ProcessMemoryBudget spills Wave-1 published tiles
+  // cleanly so Wave 2 succeeds with 0 OOM; ultra-tiny budget (<= 512 KiB) and
+  // small options.post_limit (<= 64) skip L1b and run as one PipelineExecutor.
+  {
+    Plan scan_a = std::make_shared<FullScanPlan>(ta, *st_a);
+    AggregatePayload p1{
+        .group_keys = {NamedExpression("k", ColumnValueExp("wa.k"))},
+        .aggregates = {NamedExpression(
+            "cnt", std::make_shared<AggregateExpression>(
+                       AggregationType::kCount, ConstantValueExp(Value(1))))},
+        .estimated_groups = 5.0,
+    };
+    Plan wave1 = std::make_shared<HashAggregatePlan>(scan_a, std::move(p1));
+    Plan scan_b = std::make_shared<FullScanPlan>(tb, *st_b);
+    auto join = std::make_shared<ProductPlan>(
+        wave1, std::vector<ColumnName>{ColumnName("", "k")}, scan_b,
+        std::vector<ColumnName>{ColumnName("wb", "k")}, HashJoinMode::kInMemory,
+        JoinKind::kInner);
+
+    // Small options.post_limit skips L1b.
+    {
+      PipelineLoweringOptions lim_opts;
+      lim_opts.post_limit = 16;
+      ASSIGN_OR_ASSERT_FAIL(
+          Executor, exec_lim,
+          PipelineLowering::LowerToExecutor(join, ro, lim_opts));
+      EXPECT_EQ(dynamic_cast<AdaptiveWaveBoundaryExecutor*>(exec_lim.get()),
+                nullptr);
+      const auto rows = drain_rows(exec_lim);
+      EXPECT_EQ(rows.size(), 16U);
+    }
+
+    auto& budget = ProcessMemoryBudget::Global();
+    const size_t prev_limit = budget.Limit();
+    const ScopeExit restore_budget([&] { budget.ResetForTest(prev_limit); });
+
+    // Tight 4 MiB ProcessMemoryBudget: L1b spills Wave 1 to disk and releases
+    // its grant charges/guard before Wave 2 opens, completing with 0 OOM.
+    budget.ResetForTest(size_t{4} << 20);
+    {
+      PipelineLoweringOptions tight_opts;
+      tight_opts.requested_dop = 2;
+      ASSIGN_OR_ASSERT_FAIL(
+          Executor, exec_tight,
+          PipelineLowering::LowerToExecutor(join, ro, tight_opts));
+      auto* l1b = dynamic_cast<AdaptiveWaveBoundaryExecutor*>(exec_tight.get());
+      ASSERT_NE(l1b, nullptr);
+      const auto rows = drain_rows(exec_tight);
+      EXPECT_EQ(rows.size(), 120U);
+      EXPECT_EQ(l1b->LastStats().triggered, 1U);
+      EXPECT_EQ(l1b->LastStats().flipped_joins, 1U);
+    }
+
+    // Ultra-tiny budget (<= 512 KiB): skip L1b and run as a single runner.
+    budget.ResetForTest(size_t{512} << 10);
+    {
+      ASSIGN_OR_ASSERT_FAIL(Executor, exec_tiny,
+                            PipelineLowering::LowerToExecutor(join, ro));
+      EXPECT_EQ(dynamic_cast<AdaptiveWaveBoundaryExecutor*>(exec_tiny.get()),
+                nullptr);
+      const auto rows = drain_rows(exec_tiny);
+      EXPECT_EQ(rows.size(), 120U);
+    }
+  }
+
   ASSERT_SUCCESS(ro.Abort());
 }
 }  // namespace

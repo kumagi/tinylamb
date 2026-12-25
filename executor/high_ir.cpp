@@ -855,15 +855,23 @@ Plan TryReassociateInnerJoinChain(const ProductPlan& top, const Plan& new_left,
     return nullptr;
   }
   const Schema& x_sc = x->GetSchema();
+  const Schema& inner_sc = inner.GetSchema();
+  const size_t x_begin = x_is_inner_left ? 0U : y->GetSchema().ColumnCount();
+  const size_t x_end = x_begin + x_sc.ColumnCount();
   for (const ColumnName& lk : top.LeftKeys()) {
-    if (x_sc.Offset(lk) < 0) {
+    const int x_off = x_sc.Offset(lk);
+    const int inner_off = inner_sc.Offset(lk);
+    if (x_off < 0 || inner_off < 0 ||
+        static_cast<size_t>(inner_off) < x_begin ||
+        static_cast<size_t>(inner_off) >= x_end) {
       return nullptr;
     }
   }
+  L1bWaveReoptStats reassoc_stats;
   auto xz = make_shared<ProductPlan>(x, top.LeftKeys(), z, top.RightKeys(),
                                      HashJoinMode::kInMemory, JoinKind::kInner);
   ConfigureAdaptedHashJoin(xz.get(), top, x, z, op_budget, /*diverged=*/true,
-                           stats);
+                           &reassoc_stats);
   const auto& xy_x_keys =
       x_is_inner_left ? inner.LeftKeys() : inner.RightKeys();
   const auto& xy_y_keys =
@@ -871,10 +879,10 @@ Plan TryReassociateInnerJoinChain(const ProductPlan& top, const Plan& new_left,
   auto xzy = make_shared<ProductPlan>(
       xz, xy_x_keys, y, xy_y_keys, HashJoinMode::kInMemory, JoinKind::kInner);
   ConfigureAdaptedHashJoin(xzy.get(), inner, xz, y, op_budget,
-                           /*diverged=*/true, stats);
+                           /*diverged=*/true, &reassoc_stats);
 
-  // Restore the exact original column order and names so ancestors above `top`
-  // see an identical schema.
+  // Restore the exact original column order and qualifiers so ancestors above
+  // `top` see an identical schema (empty alias preserves ColumnName::schema).
   const Schema& orig_sc = top.GetSchema();
   const Schema& reord_sc = xzy->GetSchema();
   if (orig_sc.ColumnCount() != reord_sc.ColumnCount()) {
@@ -892,13 +900,24 @@ Plan TryReassociateInnerJoinChain(const ProductPlan& top, const Plan& new_left,
         ++matches;
       }
     }
-    if (found < 0 || matches != 1) {
+    if (found < 0 || matches != 1 || reord_sc.Offset(cn) != found) {
       return nullptr;
     }
-    proj.emplace_back(cn.name, ColumnValueExp(cn));
+    proj.emplace_back("", ColumnValueExp(cn));
   }
+  auto projected = make_shared<ProjectionPlan>(std::move(xzy), std::move(proj));
+  const Schema& proj_sc = projected->GetSchema();
+  if (proj_sc.ColumnCount() != orig_sc.ColumnCount()) {
+    return nullptr;
+  }
+  for (size_t i = 0; i < orig_sc.ColumnCount(); ++i) {
+    if (proj_sc.GetColumn(i).Name() != orig_sc.GetColumn(i).Name()) {
+      return nullptr;
+    }
+  }
+  stats->flipped_joins += reassoc_stats.flipped_joins;
   ++stats->reassociated_joins;
-  return make_shared<ProjectionPlan>(std::move(xzy), std::move(proj));
+  return projected;
 }
 
 struct AdaptedPlanResult {
@@ -1202,6 +1221,20 @@ Status AdaptiveWaveBoundaryExecutor::ExecuteWave1AndPrepareWave2() {
   if (options_.collect_runtime_facts || options_.capture_explain) {
     upstream_facts_ = upstream_runner_->CollectRuntimeFacts();
   }
+  // Under a bounded ProcessMemoryBudget, spill resident Wave-1 tiles to
+  // `upstream_runner_`'s SpillStore and release its grant charges/consumer
+  // guard before Wave 2 acquires grant #2 so Wave 2 never stalls waiting on
+  // a parked grant's SpillRequested signal.
+  auto& global_budget = ProcessMemoryBudget::Global();
+  if (!global_budget.Unlimited()) {
+    const size_t pool_max =
+        global_budget.EffectivePoolMaxBytes(MemoryPoolKind::kQuery);
+    const size_t held = published_state_->HeldMemoryBytes();
+    if (held > pool_max / 4 || pool_max <= (size_t{64} << 20) ||
+        global_budget.AlwaysSpillEnabled()) {
+      RETURN_IF_FAIL(published_state_->SpillInMemoryToDisk(&ctx_));
+    }
+  }
 
   const double est = std::max(1.0, static_cast<double>(planned_wave_rows_));
   const double act = static_cast<double>(actual_wave_rows_);
@@ -1381,7 +1414,15 @@ StatusOr<Executor> PipelineLowering::LowerToExecutor(
     const Plan& plan, TransactionContext& ctx,
     const PipelineLoweringOptions& options,
     std::optional<HighQuery>* prepared) {
-  if (options.enable_l1b && plan != nullptr) {
+  const bool small_post_limit =
+      options.post_limit.has_value() && *options.post_limit <= 64U;
+  const auto& global_budget = ProcessMemoryBudget::Global();
+  const bool ultra_tiny_budget =
+      !global_budget.Unlimited() &&
+      global_budget.EffectivePoolMaxBytes(MemoryPoolKind::kQuery) <=
+          (size_t{512} << 10);
+  if (options.enable_l1b && plan != nullptr && !small_post_limit &&
+      !ultra_tiny_budget) {
     if (auto cand = FindL1bWaveBoundary(plan); cand.has_value()) {
       std::optional<HighQuery> bound_query;
       auto ensure_bound = [&]() -> HighQuery& {

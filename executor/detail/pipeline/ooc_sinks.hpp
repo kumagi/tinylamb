@@ -3090,6 +3090,11 @@ struct OocSharedCteState {
   // Releases chunks, spill segments, grant charges, and consumer guard at most
   // once while preserving metadata (schema, total_rows) for Explain.
   void ReleasePayload() noexcept;
+  [[nodiscard]] size_t HeldMemoryBytes() const noexcept;
+  // Spills in-memory tiles to `spill_store` and releases grant charges/guard
+  // so a subsequent wave runner can acquire memory without waiting on this
+  // parked producer grant.
+  Status SpillInMemoryToDisk(TransactionContext* txn = nullptr);
   [[nodiscard]] bool IsPayloadReleased() const noexcept {
     return released.load(std::memory_order_acquire);
   }

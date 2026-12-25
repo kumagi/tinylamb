@@ -6053,6 +6053,57 @@ void OocSharedCteState::ReleasePayload() noexcept {
   guard.reset();
 }
 
+size_t OocSharedCteState::HeldMemoryBytes() const noexcept {
+  size_t total = 0;
+  auto add_sat = [](size_t a, size_t b) noexcept {
+    constexpr size_t kMax = std::numeric_limits<size_t>::max();
+    return b > kMax - a ? kMax : a + b;
+  };
+  for (const auto& c : charges) {
+    total = add_sat(total, add_sat(c.HeldBytes(), c.CachedBytes()));
+  }
+  return total;
+}
+
+Status OocSharedCteState::SpillInMemoryToDisk(TransactionContext* txn) {
+  if (released.load(std::memory_order_acquire)) {
+    return Status::kSuccess;
+  }
+  if (!tiles.empty() && spill_segments.empty()) {
+    if (spill_store == nullptr) {
+      return InvalidArg("OocSharedCteState missing spill store");
+    }
+    SpillSegmentWriter writer(spill_store);
+    RETURN_IF_FAIL(writer.EnsureOpen());
+    std::string codec_buf;
+    for (const TileView& tile : tiles) {
+      if (txn != nullptr) {
+        const Status tst = txn->txn_.CheckStatementTimeout();
+        if (!tst.ok()) {
+          writer.Abort();
+          return tst;
+        }
+      }
+      if (!tile.Empty()) {
+        const Status wst = WriteTile(&writer, tile, &codec_buf);
+        if (!wst.ok()) {
+          writer.Abort();
+          return wst;
+        }
+      }
+    }
+    ASSIGN_OR_RETURN(SpillSegmentId, seg_id, writer.Finish());
+    spill_segments.push_back(seg_id);
+    std::vector<TileView>().swap(tiles);
+  }
+  for (auto& c : charges) {
+    c.ReleaseAll();
+  }
+  charges.clear();
+  guard.reset();
+  return Status::kSuccess;
+}
+
 OocSharedCteState::~OocSharedCteState() { ReleasePayload(); }
 
 OocSharedCteSink::OocSharedCteSink(std::shared_ptr<OocSharedCteState> state,
@@ -6180,9 +6231,9 @@ Status OocSharedCteSink::Combine(PipelineContext* ctx) {
     any_spilled = any_spilled || w.spilled;
   }
   state_->total_rows = total_rows;
+  auto* owner = state_->owner ? state_->owner : ctx;
+  state_->spill_store = &owner->spill_store;
   if (any_spilled) {
-    auto* owner = state_->owner ? state_->owner : ctx;
-    state_->spill_store = &owner->spill_store;
     for (WorkerBuf& w : workers_) {
       if (!w.spilled && !w.tiles.empty()) {
         RETURN_IF_FAIL(SpillWorker(ctx, &w));
