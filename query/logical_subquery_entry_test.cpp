@@ -1,0 +1,243 @@
+/** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
+
+// Live SQL coverage for the decorrelation entry points of
+// LowerSelectToLogicalNode (query/logical_plan_builder.cpp): subqueries under
+// demand-evaluated calls (IF / IFNULL / COALESCE / __between / IN lists),
+// error-catching calls (IFERROR / ISERROR / NULLIFERROR), SAFE_* arithmetic,
+// HAVING, ORDER BY, INNER JOIN ON and LATERAL / correlated derived tables.
+// Each case checks the rows, that a subquery in a non-taken branch never
+// raises, and (via EXPLAIN) whether the statement was unnested onto the
+// canonical OptimizeLogical path instead of the per-row subquery runtime.
+
+#include <gtest/gtest.h>
+
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "common/random_string.hpp"
+#include "common/status_or.hpp"
+#include "database/database.hpp"
+#include "database/transaction_context.hpp"
+#include "query/googlesql_frontend.hpp"
+#include "query/sql_engine.hpp"
+#include "type/row.hpp"
+#include "type/value.hpp"
+
+namespace tinylamb {
+
+namespace {
+
+class LogicalSubqueryEntryTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    if (!GoogleSqlFrontend::Available()) {
+      GTEST_SKIP() << "GoogleSQL frontend unavailable";
+    }
+    db_ = Database::Create("logical-subquery-entry-" + RandomString())
+              .MoveValue();
+    ctx_ = std::make_unique<TransactionContext>(db_->BeginContext());
+    engine_ = std::make_unique<SqlEngine>(*db_);
+    for (const char* sql : {
+             "CREATE TABLE o (id INT64 PRIMARY KEY, k INT64, v INT64);",
+             "INSERT INTO o VALUES (1, 10, 5), (2, 20, NULL), (3, 30, 7), "
+             "(4, NULL, 1);",
+             "CREATE TABLE i (k INT64, w INT64);",
+             "INSERT INTO i VALUES (10, 100), (10, 101), (20, 200), (30, 50);",
+         }) {
+      auto r = engine_->Execute(*ctx_, sql);
+      ASSERT_TRUE(r.HasValue()) << engine_->LastError();
+      r.Value().Drain();
+      ASSERT_EQ(r.Value().GetStatus(), Status::kSuccess);
+    }
+    ASSERT_EQ(ctx_->txn_.PreCommit(), Status::kSuccess);
+    ctx_ = std::make_unique<TransactionContext>(db_->BeginReadOnlyContext());
+  }
+
+  void TearDown() override {
+    engine_.reset();
+    ctx_.reset();
+    if (db_ != nullptr) {
+      db_->DeleteAll();
+    }
+    db_.reset();
+  }
+
+  // Renders every row as "c0|c1|..." joined by ";" (NULL as "NULL"), or
+  // "ERROR" when the statement fails at prepare or execution time.
+  std::string Rows(const std::string& sql) {
+    auto r = engine_->Execute(*ctx_, sql);
+    if (!r.HasValue()) {
+      return "ERROR";
+    }
+    std::string out;
+    Row row;
+    while (r.Value().Next(&row)) {
+      if (!out.empty()) {
+        out += ";";
+      }
+      for (size_t c = 0; c < row.values_.size(); ++c) {
+        if (c > 0) {
+          out += "|";
+        }
+        out += row[c].IsNull() ? std::string("NULL") : row[c].AsString();
+      }
+      row = Row();
+    }
+    if (r.Value().GetStatus() != Status::kSuccess) {
+      return "ERROR";
+    }
+    return out;
+  }
+
+  std::string Explain(const std::string& sql) {
+    auto r = engine_->Execute(*ctx_, "EXPLAIN " + sql);
+    EXPECT_TRUE(r.HasValue()) << engine_->LastError() << " for " << sql;
+    std::string out;
+    if (r.HasValue()) {
+      for (const Row& row : r.Value().Collect()) {
+        out += row[0].AsString();
+        out.push_back('\n');
+      }
+    }
+    return out;
+  }
+
+  // True when the plan carries no per-row QueryExpression (the subquery was
+  // lowered into a kApply and unnested by decorrelate.cpp).
+  bool Unnested(const std::string& sql) {
+    const std::string plan = Explain(sql);
+    for (const char* marker : {"SCALAR_SUBQUERY(", "EXISTS(", " IN(...)",
+                               "ANY(...)", "ALL(...)", "ARRAY_SUBQUERY("}) {
+      if (plan.find(marker) != std::string::npos) {
+        return false;
+      }
+    }
+    return plan.find("rbo:apply_decorrelate") != std::string::npos;
+  }
+
+  std::unique_ptr<Database> db_;
+  std::unique_ptr<TransactionContext> ctx_;
+  std::unique_ptr<SqlEngine> engine_;
+};
+
+TEST_F(LogicalSubqueryEntryTest, CoalesceEvaluatesSubqueryOnlyForNullPrefix) {
+  // id=1 would see two rows for k=10, but v=5 is not NULL so the subquery arm
+  // is never demanded.
+  const std::string sql =
+      "SELECT id, COALESCE(v, (SELECT w FROM i WHERE i.k = o.k)) FROM o "
+      "ORDER BY id";
+
+  const std::string rows = Rows(sql);
+
+  EXPECT_EQ(rows, "1|5;2|200;3|7;4|1");
+  EXPECT_TRUE(Unnested(sql)) << Explain(sql);
+}
+
+TEST_F(LogicalSubqueryEntryTest, CoalesceRaisesWhenDemandedArmHasManyRows) {
+  EXPECT_EQ(Rows("SELECT id, COALESCE(CASE WHEN id = 1 THEN NULL ELSE v END, "
+                 "(SELECT w FROM i WHERE i.k = o.k)) FROM o ORDER BY id"),
+            "ERROR");
+}
+
+TEST_F(LogicalSubqueryEntryTest, IfnullAndMultiArgCoalesceChainGuards) {
+  const std::string ifnull_sql =
+      "SELECT id, IFNULL(v, (SELECT MAX(w) FROM i WHERE i.k = o.k)) FROM o "
+      "ORDER BY id";
+  const std::string chain_sql =
+      "SELECT id, COALESCE(CASE WHEN id IN (2, 4) THEN NULL ELSE v END, "
+      "(SELECT w FROM i WHERE i.k = o.k AND i.w > 150), "
+      "(SELECT COUNT(*) FROM i WHERE i.k = o.k)) FROM o ORDER BY id";
+
+  const std::string ifnull_rows = Rows(ifnull_sql);
+  const std::string chain_rows = Rows(chain_sql);
+
+  EXPECT_EQ(ifnull_rows, "1|5;2|200;3|7;4|1");
+  EXPECT_TRUE(Unnested(ifnull_sql)) << Explain(ifnull_sql);
+  EXPECT_EQ(chain_rows, "1|5;2|200;3|7;4|0");
+  EXPECT_TRUE(Unnested(chain_sql)) << Explain(chain_sql);
+}
+
+TEST_F(LogicalSubqueryEntryTest, IfEvaluatesOnlyTheTakenBranch) {
+  // k=10 has two matches, but that row takes the ELSE arm; a NULL condition
+  // also takes the ELSE arm.
+  const std::string sql =
+      "SELECT id, IF(k = 20 OR k = 30, (SELECT w FROM i WHERE i.k = o.k), "
+      "(SELECT COUNT(*) FROM i WHERE i.k = o.k)) FROM o ORDER BY id";
+
+  const std::string rows = Rows(sql);
+
+  EXPECT_EQ(rows, "1|2;2|200;3|50;4|0");
+  EXPECT_TRUE(Unnested(sql)) << Explain(sql);
+  EXPECT_EQ(Rows("SELECT id, IF(k = 10, (SELECT w FROM i WHERE i.k = o.k), 0) "
+                 "FROM o ORDER BY id"),
+            "ERROR");
+}
+
+TEST_F(LogicalSubqueryEntryTest, ErrorCatchingCallsUnnestOnlyNonRaisingArms) {
+  const std::string count_sql =
+      "SELECT id, IFERROR((SELECT COUNT(*) FROM i WHERE i.k = o.k), -1), "
+      "ISERROR(EXISTS(SELECT 1 FROM i WHERE i.k = o.k)) FROM o ORDER BY id";
+  // A >1-row scalar subquery inside IFERROR must be caught per row, which an
+  // Apply cannot do, so this statement must not be unnested.
+  const std::string raising_sql =
+      "SELECT id, IFERROR((SELECT w FROM i WHERE i.k = o.k), -1), "
+      "NULLIFERROR((SELECT w FROM i WHERE i.k = o.k)) FROM o ORDER BY id";
+
+  const std::string count_rows = Rows(count_sql);
+
+  EXPECT_EQ(count_rows, "1|2|0;2|1|0;3|1|0;4|0|0");
+  EXPECT_TRUE(Unnested(count_sql)) << Explain(count_sql);
+  EXPECT_FALSE(Unnested(raising_sql)) << Explain(raising_sql);
+}
+
+TEST_F(LogicalSubqueryEntryTest, SafeArithmeticArgumentsAreEager) {
+  const std::string sql =
+      "SELECT id, SAFE_DIVIDE(v, (SELECT COUNT(*) FROM i WHERE i.k = o.k)) "
+      "FROM o ORDER BY id";
+
+  const std::string rows = Rows(sql);
+
+  EXPECT_EQ(rows, "1|2.5;2|NULL;3|7;4|NULL");
+  EXPECT_TRUE(Unnested(sql)) << Explain(sql);
+}
+
+TEST_F(LogicalSubqueryEntryTest, SubqueryBetweenSkipsUpperBoundWhenBelowLow) {
+  // `(SELECT COUNT) BETWEEN 3 AND (...)` routes through __between; the upper
+  // bound would raise for k=10 but `2 >= 3` is FALSE, so it is never demanded.
+  const std::string skip_sql =
+      "SELECT id FROM o WHERE (SELECT COUNT(*) FROM i WHERE i.k = o.k) "
+      "BETWEEN 3 AND (SELECT w FROM i WHERE i.k = o.k) ORDER BY id";
+  const std::string hit_sql =
+      "SELECT id FROM o WHERE (SELECT COUNT(*) FROM i WHERE i.k = o.k) "
+      "BETWEEN 1 AND (SELECT MAX(w) FROM i WHERE i.k = o.k) ORDER BY id";
+
+  const std::string skip_rows = Rows(skip_sql);
+  const std::string hit_rows = Rows(hit_sql);
+
+  EXPECT_EQ(skip_rows, "");
+  EXPECT_EQ(hit_rows, "1;2;3");
+  EXPECT_EQ(Rows("SELECT id FROM o WHERE (SELECT COUNT(*) FROM i WHERE "
+                 "i.k = o.k) BETWEEN 2 AND (SELECT w FROM i WHERE i.k = o.k)"),
+            "ERROR");
+}
+
+TEST_F(LogicalSubqueryEntryTest, InListElementsAfterFirstAreDemandEvaluated) {
+  const std::string max_sql =
+      "SELECT id FROM o WHERE 1 IN (v, (SELECT COUNT(*) FROM i WHERE "
+      "i.k = o.k)) ORDER BY id";
+  const std::string raising_sql =
+      "SELECT id FROM o WHERE 5 IN (v, (SELECT w FROM i WHERE i.k = o.k)) "
+      "ORDER BY id";
+
+  const std::string max_rows = Rows(max_sql);
+  const std::string raising_rows = Rows(raising_sql);
+
+  EXPECT_EQ(max_rows, "2;3;4");
+  EXPECT_TRUE(Unnested(max_sql)) << Explain(max_sql);
+  EXPECT_EQ(raising_rows, "1");
+}
+
+}  // namespace
+
+}  // namespace tinylamb

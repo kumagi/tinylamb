@@ -26,14 +26,19 @@ Entry points for CLI, server and benchmarks are `SqlEngine::Execute(ctx, sql)`
 - `logical_plan_builder.{hpp,cpp}` — builds `normalize::LogicalTree` +
   `LogicalQuery` metadata for `Optimizer::OptimizeLogical` (including 2-child
   `LogicalPlanBuilder::Apply`, multi-level outer-scope correlation frames,
-  `RIGHT`/`FULL` outer joins, `GROUP BY expr`, and key-only `GROUP BY`).
-  Current fallback boundaries (`Status::kNotImplemented`): `DISTINCT ON`,
-  `AS STRUCT`, `GROUP BY ALL`, `GROUPING SETS`/`ROLLUP`/`CUBE`, `FOR UPDATE`,
-  `WITH RECURSIVE`, `BY NAME`/`CORRESPONDING` set-ops, `TABLESAMPLE`/`UNNEST`/
-  `LATERAL`/`USING`/`VECTOR_SEARCH` sources, `ARRAY(SELECT ...)` and non-`=`
-  quantified subqueries, volatile subqueries/group keys, and short-circuit or
-  error-catching calls (`IF`, `IFERROR`, `IFNULL`, `ISERROR`, `NULLIFERROR`,
-  `COALESCE`, `SAFE_*`) wrapping subqueries.
+  `RIGHT`/`FULL` outer joins, `GROUP BY expr`, key-only `GROUP BY`, and
+  subqueries under demand-evaluated arms
+  (`IF`/`IFNULL`/`COALESCE`/`CASE`/`AND`/`OR`/`__between`, lowered under the
+  guard that selects the arm; IN-list elements after the first only when
+  non-raising)). Current fallback boundaries (`Status::kNotImplemented`):
+  `DISTINCT ON`, `AS STRUCT`, `GROUP BY ALL`, `GROUPING SETS`/`ROLLUP`/`CUBE`,
+  `FOR UPDATE`, `WITH RECURSIVE`, `BY NAME`/`CORRESPONDING` set-ops,
+  `TABLESAMPLE`/`UNNEST`/`LATERAL`/`USING`/`VECTOR_SEARCH` sources,
+  `ARRAY(SELECT ...)`, volatile subqueries/group keys, UDF (`kUnknown`) calls
+  wrapping subqueries, a raising subquery under an error-catching call
+  (`IFERROR`/`ISERROR`/`NULLIFERROR`), a demand-evaluated raising subquery whose
+  guard is not safe to re-evaluate, and subqueries in `JOIN ... ON`. Live SQL
+  coverage: `query/logical_subquery_entry_test.cpp`.
 - `grouped_pipeline_lowering.{hpp,cpp}` — lowers grouped SELECT pipelines onto
   the OOC pipeline runtime.
 - `googlesql_frontend.{hpp,cpp}` — spawns the pinned external

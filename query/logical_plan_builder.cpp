@@ -2203,6 +2203,11 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
     }
   };
   std::vector<GwSourceSchema> post_agg_shadow_sources;
+  // > 0 while lowering an argument of an error-catching call (IFERROR /
+  // ISERROR / NULLIFERROR). The per-row evaluator would swallow any error the
+  // subquery raises there, but an Apply raises it for the whole statement, so
+  // only subqueries that provably cannot raise may be unnested.
+  size_t error_catch_depth = 0;
   auto lower_query_expr =
       [&](const QueryExpression& qe, const Expression& cur_guard,
           bool in_short_circuit, bool root_where,
@@ -2263,6 +2268,10 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
     const bool need_guard = (!qe.Exists() && qe.Test() == nullptr &&
                              !scalar_at_most_one && !defer_uncorr_scalar) ||
                             sub.may_throw;
+    if (error_catch_depth > 0 && (sub.may_throw || qe.Test() != nullptr ||
+                                  (!qe.Exists() && !scalar_at_most_one))) {
+      return Status::kNotImplemented;
+    }
     Expression eff_guard;
     if (need_guard && in_short_circuit) {
       if (!cur_guard ||
@@ -2426,17 +2435,134 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
                               lopts.outer_frames, &synth_cols, &used_outer);
     }
     if (tt == TypeTag::kFunctionCallExp) {
+      // Mirrors EvalCall (expression/function_call_expression.cpp): IF,
+      // IFNULL/COALESCE and __between evaluate some arguments only on demand,
+      // so a subquery there is lowered under the guard that selects its
+      // argument; IFERROR/ISERROR/NULLIFERROR swallow errors raised by their
+      // arguments. Every other known builtin (including SAFE_* arithmetic)
+      // evaluates all arguments eagerly and propagates their errors.
       const auto& fc = static_cast<const FunctionCallExpression&>(*expr);
       const ScalarFunctionId fid = fc.FuncId();
-      if (fid == ScalarFunctionId::kUnknown || fid == ScalarFunctionId::kIf ||
-          fid == ScalarFunctionId::kIferror ||
-          fid == ScalarFunctionId::kIfnull ||
-          fid == ScalarFunctionId::kIserror ||
-          fid == ScalarFunctionId::kNulliferror ||
-          fid == ScalarFunctionId::kCoalesce ||
-          AsciiToLower(fc.FuncName()).starts_with("safe_")) {
+      const std::vector<Expression>& args = fc.Args();
+      auto lower_arg = [&](const Expression& arg, const Expression& guard,
+                           bool short_circuit,
+                           bool allow_defer) -> StatusOr<Expression> {
+        ASSIGN_OR_RETURN(Expression, lowered,
+                         self(self, arg, guard, short_circuit, allow_defer));
+        if (!ok || !lowered) {
+          return Status::kNotImplemented;
+        }
+        return lowered;
+      };
+      if (fid == ScalarFunctionId::kUnknown) {
         return Status::kNotImplemented;
       }
+      if (fid == ScalarFunctionId::kIf) {
+        if (args.size() != 3 || !args[0] || !args[1] || !args[2]) {
+          return Status::kNotImplemented;
+        }
+        ASSIGN_OR_RETURN(Expression, cond,
+                         lower_arg(args[0], cur_guard, in_short_circuit,
+                                   allow_defer_uncorr_scalar));
+        ASSIGN_OR_RETURN(
+            Expression, then_arg,
+            lower_arg(
+                args[1],
+                combine_guard(cur_guard, UnaryExpressionExp(
+                                             cond, UnaryOperation::kIsTrue)),
+                /*short_circuit=*/true, false));
+        ASSIGN_OR_RETURN(
+            Expression, else_arg,
+            lower_arg(
+                args[2],
+                combine_guard(cur_guard, UnaryExpressionExp(
+                                             cond, UnaryOperation::kIsNotTrue)),
+                /*short_circuit=*/true, false));
+        return WithExpressionChildren(
+            expr, {std::move(cond), std::move(then_arg), std::move(else_arg)});
+      }
+      if (fid == ScalarFunctionId::kIfnull ||
+          fid == ScalarFunctionId::kCoalesce) {
+        std::vector<Expression> lowered_args;
+        lowered_args.reserve(args.size());
+        Expression all_prior_null = cur_guard;
+        for (size_t i = 0; i < args.size(); ++i) {
+          if (!args[i]) {
+            return Status::kNotImplemented;
+          }
+          ASSIGN_OR_RETURN(
+              Expression, la,
+              lower_arg(args[i], all_prior_null, in_short_circuit || i > 0,
+                        i == 0 && allow_defer_uncorr_scalar));
+          all_prior_null = combine_guard(
+              all_prior_null, UnaryExpressionExp(la, UnaryOperation::kIsNull));
+          lowered_args.push_back(std::move(la));
+        }
+        return WithExpressionChildren(expr, std::move(lowered_args));
+      }
+      if (fid == ScalarFunctionId::kInternalBetween) {
+        if (args.size() != 3 || !args[0] || !args[1] || !args[2]) {
+          return Status::kNotImplemented;
+        }
+        ASSIGN_OR_RETURN(Expression, lhs,
+                         lower_arg(args[0], cur_guard, in_short_circuit,
+                                   allow_defer_uncorr_scalar));
+        ASSIGN_OR_RETURN(
+            Expression, lo,
+            lower_arg(args[1], cur_guard, in_short_circuit, false));
+        // The upper bound is skipped once `lhs >= lo` is FALSE.
+        Expression hi_guard = combine_guard(
+            cur_guard, UnaryExpressionExp(
+                           BinaryExpressionExp(
+                               lhs, BinaryOperation::kGreaterThanEquals, lo),
+                           UnaryOperation::kIsNotFalse));
+        ASSIGN_OR_RETURN(
+            Expression, hi,
+            lower_arg(args[2], hi_guard, /*short_circuit=*/true, false));
+        return WithExpressionChildren(
+            expr, {std::move(lhs), std::move(lo), std::move(hi)});
+      }
+      if (fid == ScalarFunctionId::kIferror ||
+          fid == ScalarFunctionId::kIserror ||
+          fid == ScalarFunctionId::kNulliferror) {
+        std::vector<Expression> lowered_args;
+        lowered_args.reserve(args.size());
+        ++error_catch_depth;
+        for (size_t i = 0; i < args.size(); ++i) {
+          if (!args[i]) {
+            --error_catch_depth;
+            return Status::kNotImplemented;
+          }
+          // IFERROR's fallback runs only after its first argument failed;
+          // with no expressible guard, only non-raising subqueries (which
+          // need none) may be lowered there.
+          auto la =
+              lower_arg(args[i], cur_guard, in_short_circuit || i > 0, false);
+          if (!la.HasValue()) {
+            --error_catch_depth;
+            return la.GetStatus();
+          }
+          lowered_args.push_back(la.MoveValue());
+        }
+        --error_catch_depth;
+        return WithExpressionChildren(expr, std::move(lowered_args));
+      }
+    }
+    if (tt == TypeTag::kInExp) {
+      // Linear IN-list membership stops at the first match, so list elements
+      // are demand-evaluated without an expressible guard.
+      std::vector<Expression> kids = ExpressionChildren(expr);
+      for (size_t i = 0; i < kids.size(); ++i) {
+        ASSIGN_OR_RETURN(Expression, nk,
+                         self(self, kids[i], i == 0 ? cur_guard : Expression{},
+                              in_short_circuit || i > 0,
+                              i == 0 && allow_defer_uncorr_scalar));
+        if (!ok || !nk) {
+          return Status::kNotImplemented;
+        }
+        kids[i] = std::move(nk);
+      }
+      return WithExpressionChildren(expr, std::move(kids));
     }
     if (tt == TypeTag::kBinaryExp) {
       const auto& b = expr->AsBinaryExpression();
