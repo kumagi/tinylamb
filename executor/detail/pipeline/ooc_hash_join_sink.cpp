@@ -3051,7 +3051,8 @@ StatusOr<bool> TryProbeDictCodeBatch(
   if (fast_dict_probe) {
     const size_t take = std::min(cap, n - start_r);
     psel->resize(take);
-    const auto codec_jit = JitEncodedCodecStage::Acquire();
+    const auto codec_jit =
+        JitEncodedCodecStage::Acquire(JitEncodedCodecStage::Kernel::kDictProbe);
     const size_t out_n =
         codec_jit
             ? codec_jit->ProbeDictCodes(
@@ -3083,7 +3084,8 @@ StatusOr<bool> TryProbeDictCodeBatch(
     constexpr size_t kDictWin = 256;
     std::array<uint32_t, kDictWin> fh_p;
     std::array<uint32_t, kDictWin> fh_h;
-    const auto codec_jit = JitEncodedCodecStage::Acquire();
+    const auto codec_jit =
+        JitEncodedCodecStage::Acquire(JitEncodedCodecStage::Kernel::kDictProbe);
     while (r < n && psel->size() < cap) {
       const size_t win =
           std::min<size_t>({cap - psel->size(), n - r, kDictWin});

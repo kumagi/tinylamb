@@ -169,9 +169,11 @@ class JitInt64Kernels {
       const int64_t* literals, uint32_t* logical) const noexcept;
   // DI-07 / DI-09: process-cached narrow i8 SIMD (AVX-512BW <64 x i8> /
   // AVX2 <32 x i8> / SSSE3 & NEON <16 x i8>) u8 dictionary-code filter using
-  // vpshufb/tbl1 over a 256-bit code_ok bitset (32 bytes LE). Returns
-  // surviving row count in [0, count], or nullopt when LLVM/SIMD is
-  // unavailable or compilation fails (caller falls back to scalar).
+  // vpshufb/tbl1 over a 256-bit code_ok bitset (32 bytes LE), served by the
+  // shared `JitEncodedCodecStage::Kernel::kDictFilterU8` kernel. Returns
+  // surviving row count in [0, count], or nullopt when LLVM is unavailable,
+  // compilation fails, or the async M12 compile is still in flight (caller
+  // falls back to scalar).
   [[nodiscard]] static std::optional<uint64_t> FilterDictCodesU8(
       const uint8_t* codes, const uint64_t* null_bm, const uint8_t* bitset32,
       uint64_t count, uint32_t* out_rows) noexcept;
@@ -493,15 +495,37 @@ class JitHtProbeStage {
 };
 
 // C3/C4/C6: Process-cached compiled encoded-domain codec primitives lowered
-// through `EmitLoopRegion<W>`:
+// through `EmitLoopRegion<W>`, one lazily compiled single-function module per
+// kernel (mirrors `JitHtProbeStage`, so a query only compiles the exact codec
+// kernel it invokes):
 //  - Dictionary-domain bitset filter (u8 narrow-lane SIMD `vpshufb`/`tbl`,
 //    u16/u32 bitset test) with optional `null_bm` and `sel`.
 //  - Dictionary-domain join probe (`codes -> optional remap -> heads[bcode]`).
 //  - FastLanes 1024-value SIMD FOR unpack (`base + delta * stride`, bw 1..64).
 //  - Schedule-late `kRowRef` gather (`u32`/`u64` refs -> flat 8B target).
+// Each method runs the compiled kernel only when the handle was acquired for
+// the matching `Kernel`; otherwise it serves the call through its Tier C0
+// reference, so a handle's existence is exact LLVM-execution evidence.
 class JitEncodedCodecStage {
  public:
-  [[nodiscard]] static std::optional<JitEncodedCodecStage> Acquire() noexcept;
+  enum class Kernel : uint8_t {
+    kDictFilterU8 = 0,
+    kDictFilterU16U32 = 1,
+    kDictProbe = 2,
+    kForBpUnpackFl = 3,
+    kRowRefGather = 4,
+    kCount = 5,
+  };
+  static constexpr size_t kKernelCount = static_cast<size_t>(Kernel::kCount);
+  [[nodiscard]] static constexpr Kernel DictFilterKernel(
+      uint8_t code_bytes) noexcept {
+    return code_bytes == 1U ? Kernel::kDictFilterU8 : Kernel::kDictFilterU16U32;
+  }
+
+  // Returns a pinned compiled kernel, or nullopt when LLVM is unavailable,
+  // compilation failed, or an async M12 compile is still in flight.
+  [[nodiscard]] static std::optional<JitEncodedCodecStage> Acquire(
+      Kernel kernel) noexcept;
 
   [[nodiscard]] size_t FilterDictCodes(uint8_t code_bytes, const void* codes,
                                        const uint64_t* null_bm,
@@ -535,20 +559,14 @@ class JitEncodedCodecStage {
  private:
   JitEncodedCodecStage(
       std::shared_ptr<const jit_detail::CompiledModuleHandle> pin,
-      DescRetFn dict_u8, DescRetFn dict_u16_u32, DescRetFn dict_probe,
-      DescVoidFn fl_unpack, DescVoidFn rowref_gather) noexcept
-      : pin_(std::move(pin)),
-        dict_u8_(dict_u8),
-        dict_u16_u32_(dict_u16_u32),
-        dict_probe_(dict_probe),
-        fl_unpack_(fl_unpack),
-        rowref_gather_(rowref_gather) {}
+      Kernel kernel, void* fn) noexcept
+      : pin_(std::move(pin)), fn_(fn), kernel_(kernel) {}
+  [[nodiscard]] void* FnFor(Kernel k) const noexcept {
+    return kernel_ == k ? fn_ : nullptr;
+  }
   std::shared_ptr<const jit_detail::CompiledModuleHandle> pin_;
-  DescRetFn dict_u8_{nullptr};
-  DescRetFn dict_u16_u32_{nullptr};
-  DescRetFn dict_probe_{nullptr};
-  DescVoidFn fl_unpack_{nullptr};
-  DescVoidFn rowref_gather_{nullptr};
+  void* fn_{nullptr};
+  Kernel kernel_{Kernel::kDictFilterU8};
 };
 
 // C1-C12 / S1-S5: Per-expression compiled encoded-domain `LambLoop` stage

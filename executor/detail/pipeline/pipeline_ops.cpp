@@ -1162,12 +1162,12 @@ const std::array<uint8_t, 256>& GetOrBuildDictCodeOk(
   return *local_buf;
 }
 
-// Centralized wrapper for `JitEncodedCodecStage::Acquire()` providing
-// `ScopedThreadJitCompileSink` accounting and single-point rebase onto
-// per-kernel lazy `Acquire(JitEncodedCodecStage::Kernel)` (P1-1).
+// Centralized wrappers for the per-kernel lazy
+// `JitEncodedCodecStage::Acquire(Kernel)` providing
+// `ScopedThreadJitCompileSink` accounting; a returned handle means exactly
+// that kernel is compiled.
 [[nodiscard]] std::optional<JitEncodedCodecStage> AcquireEncodedDictFilterCodec(
     uint8_t code_bytes, PipelineContext* ctx) noexcept {
-  (void)code_bytes;
   if (!StageEvalEnabled() || !JitInt64Kernels::Available() ||
       platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT")) {
     return std::nullopt;
@@ -1177,11 +1177,10 @@ const std::array<uint8_t, 256>& GetOrBuildDictCodeOk(
       !jit_detail::ScopedThreadJitCompileSink::HasActiveSink()) {
     compile_scope.emplace(&ctx->jit_compile_ns, &ctx->jit_compiles);
   }
-  return JitEncodedCodecStage::Acquire();
+  return JitEncodedCodecStage::Acquire(
+      JitEncodedCodecStage::DictFilterKernel(code_bytes));
 }
 
-// Rebase marker for P1-1:
-// `Acquire(JitEncodedCodecStage::Kernel::kRowRefGather)`.
 [[nodiscard]] std::optional<JitEncodedCodecStage>
 AcquireEncodedRowRefGatherCodec(PipelineContext* ctx) noexcept {
   if (!StageEvalEnabled() || !JitInt64Kernels::Available() ||
@@ -1193,11 +1192,10 @@ AcquireEncodedRowRefGatherCodec(PipelineContext* ctx) noexcept {
       !jit_detail::ScopedThreadJitCompileSink::HasActiveSink()) {
     compile_scope.emplace(&ctx->jit_compile_ns, &ctx->jit_compiles);
   }
-  return JitEncodedCodecStage::Acquire();
+  return JitEncodedCodecStage::Acquire(
+      JitEncodedCodecStage::Kernel::kRowRefGather);
 }
 
-// Rebase marker for P1-1:
-// `Acquire(JitEncodedCodecStage::Kernel::kForBpUnpackFl)`.
 [[nodiscard]] std::optional<JitEncodedCodecStage>
 AcquireEncodedForBpUnpackCodec(PipelineContext* ctx) noexcept {
   if (!StageEvalEnabled() || !JitInt64Kernels::Available() ||
@@ -1209,7 +1207,8 @@ AcquireEncodedForBpUnpackCodec(PipelineContext* ctx) noexcept {
       !jit_detail::ScopedThreadJitCompileSink::HasActiveSink()) {
     compile_scope.emplace(&ctx->jit_compile_ns, &ctx->jit_compiles);
   }
-  return JitEncodedCodecStage::Acquire();
+  return JitEncodedCodecStage::Acquire(
+      JitEncodedCodecStage::Kernel::kForBpUnpackFl);
 }
 
 void ApplyDictCodeOkFilterU8(const uint8_t* codes, const uint64_t* null_bm,

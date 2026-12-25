@@ -22561,8 +22561,15 @@ TEST(JitTest, C3EncodedDomainAllSixReadKindsAndCodecStageFourWayParity) {
     GTEST_SKIP() << "LLVM JIT disabled";
   }
   const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
-  const auto codec = JitEncodedCodecStage::Acquire();
-  ASSERT_TRUE(codec.has_value());
+  using CK = JitEncodedCodecStage::Kernel;
+  auto acquire = [](CK k) {
+    auto handle = JitEncodedCodecStage::Acquire(k);
+    EXPECT_TRUE(handle.has_value());
+    return handle;
+  };
+  for (size_t k = 0; k < JitEncodedCodecStage::kKernelCount; ++k) {
+    ASSERT_TRUE(acquire(static_cast<CK>(k)).has_value());
+  }
 
   // 1. Dictionary bitset filter (u8 narrow-lane SIMD, u16, u32) + corrupt code
   //    check + selection + null bitmap.
@@ -22590,9 +22597,20 @@ TEST(JitTest, C3EncodedDomainAllSixReadKindsAndCodecStageFourWayParity) {
         cb == 1 ? static_cast<const void*>(codes8.data())
                 : (cb == 2 ? static_cast<const void*>(codes16.data())
                            : static_cast<const void*>(codes32.data()));
+    const auto codec = acquire(JitEncodedCodecStage::DictFilterKernel(cb));
+    ASSERT_TRUE(codec.has_value());
+    // A handle for another kernel serves the call through Tier C0.
+    const auto other = acquire(CK::kDictProbe);
+    ASSERT_TRUE(other.has_value());
     for (bool use_sel : {false, true}) {
       const size_t cnt = use_sel ? sel.size() : kN;
-      std::vector<uint32_t> jr(cnt), cr(cnt);
+      std::vector<uint32_t> jr(cnt), cr(cnt), orows(cnt);
+      EXPECT_EQ(other->FilterDictCodes(cb, ptr, nulls.data(),
+                                       use_sel ? sel.data() : nullptr,
+                                       bitset.data(), 120, cnt, orows.data()),
+                FilterDictCodesTierC0(cb, ptr, nulls.data(),
+                                      use_sel ? sel.data() : nullptr,
+                                      bitset.data(), 120, cnt, cr.data()));
       const size_t jn = codec->FilterDictCodes(
           cb, ptr, nulls.data(), use_sel ? sel.data() : nullptr, bitset.data(),
           120, cnt, jr.data());
@@ -22608,8 +22626,9 @@ TEST(JitTest, C3EncodedDomainAllSixReadKindsAndCodecStageFourWayParity) {
   // Corrupt code detection (non-null row >= dict_size returns SIZE_MAX).
   codes8[1] = 200;
   std::vector<uint32_t> bad_out(kN);
-  EXPECT_EQ(codec->FilterDictCodes(1, codes8.data(), nulls.data(), nullptr,
-                                   bitset.data(), 120, kN, bad_out.data()),
+  EXPECT_EQ(acquire(CK::kDictFilterU8)
+                ->FilterDictCodes(1, codes8.data(), nulls.data(), nullptr,
+                                  bitset.data(), 120, kN, bad_out.data()),
             SIZE_MAX);
   codes8[1] = 7;
 
@@ -22622,9 +22641,11 @@ TEST(JitTest, C3EncodedDomainAllSixReadKindsAndCodecStageFourWayParity) {
   for (uint32_t b = 0; b < 60; b += 3) heads[b] = b + 500;
   for (bool anti : {false, true}) {
     std::vector<uint32_t> jp(kN), jh(kN), cp(kN), ch(kN);
-    const size_t jn = codec->ProbeDictCodes(
-        1, codes8.data(), nulls.data(), nullptr, remap.data(), 120,
-        heads.data(), 60, 0, kN, anti, jp.data(), anti ? nullptr : jh.data());
+    const size_t jn =
+        acquire(CK::kDictProbe)
+            ->ProbeDictCodes(1, codes8.data(), nulls.data(), nullptr,
+                             remap.data(), 120, heads.data(), 60, 0, kN, anti,
+                             jp.data(), anti ? nullptr : jh.data());
     const size_t cn = ProbeDictCodesTierC0(
         1, codes8.data(), nulls.data(), nullptr, remap.data(), 120,
         heads.data(), 60, 0, kN, anti, cp.data(), anti ? nullptr : ch.data());
@@ -22652,8 +22673,9 @@ TEST(JitTest, C3EncodedDomainAllSixReadKindsAndCodecStageFourWayParity) {
         std::max<size_t>(1, fastlanes::TileByteSize(bw)));
     if (bw > 0) fastlanes::PackTile1024U64(deltas.data(), bw, packed.data());
     std::vector<int64_t> out(250);
-    codec->UnpackFastLanesForI64(packed.data(), bw, 16, 1000, 7, 250,
-                                 out.data());
+    acquire(CK::kForBpUnpackFl)
+        ->UnpackFastLanesForI64(packed.data(), bw, 16, 1000, 7, 250,
+                                out.data());
     for (size_t i = 0; i < 250; ++i) {
       EXPECT_EQ(out[i], static_cast<int64_t>(1000 + deltas[16 + i] * 7))
           << "bw=" << int(bw) << " i=" << i;
@@ -22674,9 +22696,10 @@ TEST(JitTest, C3EncodedDomainAllSixReadKindsAndCodecStageFourWayParity) {
   }
   std::vector<uint64_t> jv(sel.size()), jn_bm((sel.size() + 63) / 64, 0);
   std::vector<uint64_t> cv(sel.size()), cn_bm((sel.size() + 63) / 64, 0);
-  codec->GatherRowRefFixed8(4, refs32.data(), nulls.data(), sel.data(),
-                            tgt.data(), tnulls.data(), tgt.size(), sel.size(),
-                            jv.data(), jn_bm.data());
+  acquire(CK::kRowRefGather)
+      ->GatherRowRefFixed8(4, refs32.data(), nulls.data(), sel.data(),
+                           tgt.data(), tnulls.data(), tgt.size(), sel.size(),
+                           jv.data(), jn_bm.data());
   GatherRowRefFixed8TierC0(4, refs32.data(), nulls.data(), sel.data(),
                            tgt.data(), tnulls.data(), tgt.size(), sel.size(),
                            cv.data(), cn_bm.data());
@@ -23044,7 +23067,8 @@ TEST(JitTest, C4NarrowWidthSimdI8I16I32FourWayParityAndGuardFallbacks) {
   // 5. Narrow u16 & u32 dictionary SIMD filter (`FilterDictCodes`) + OOB guard.
   {
     const ScopedEnvVar sync_env("TINYLAMB_JIT_SYNC", "1");
-    const auto codec = JitEncodedCodecStage::Acquire();
+    const auto codec = JitEncodedCodecStage::Acquire(
+        JitEncodedCodecStage::Kernel::kDictFilterU16U32);
     ASSERT_TRUE(codec.has_value());
     std::vector<uint16_t> c16(kRows);
     std::vector<uint32_t> c32(kRows);

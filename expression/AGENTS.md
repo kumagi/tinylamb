@@ -75,6 +75,14 @@ after clearing null-supplying columns via `Column::Projected`.
   (`boundary_mask`, branchless `ROW_NUMBER`/`RANK`/`DENSE_RANK`/`LAG`/`LEAD`,
   and circular-buffer fixed-`ROWS` invertible frames) runs through
   `JitWindowStage` with `EvalWindow*TierC0` as its Tier C0 reference.
+  `JitHtProbeStage`, `JitWindowStage`, and `JitEncodedCodecStage` share one
+  `LazyKernelFamily` (per-(tier, opt, kernel) singleflight cache key, async
+  single-flight + permanent-failure latches, global budget check): every
+  fixed kernel is a lazily compiled single-function module, and
+  `JitEncodedCodecStage::Acquire(Kernel)` returns a handle only when that
+  kernel is compiled (other methods serve Tier C0), so callers' `lamb_*` /
+  `ht_probe_llvm_rows` counters stay exact. `FilterDictCodesU8` runs the
+  shared `kDictFilterU8` kernel.
   `CompileFusedSumDouble` is **deleted** (replaced by unified
   `CompileReduceStage` / `RunReduceStage` in Phase 2-J Slice A) and standalone
   `JitGroupAggKernel` / `EmitGroupAgg` is **deleted** (absorbed into unified

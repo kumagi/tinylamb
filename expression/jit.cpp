@@ -3710,7 +3710,8 @@ class CodegenBuilder {
                         jit_detail::JitCompileTier tier);
   bool EmitHtInsertBuildStage(const StageProgram& stage, string_view fn_name,
                               jit_detail::JitCompileTier tier);
-  bool EmitEncodedCodecStages(jit_detail::JitCompileTier tier);
+  bool EmitEncodedCodecKernel(JitEncodedCodecStage::Kernel kernel,
+                              jit_detail::JitCompileTier tier);
   bool EmitWindowKernel(JitWindowStage::Kernel kernel,
                         jit_detail::JitCompileTier tier);
   bool EmitEncodedStage(const LambScalar& program,
@@ -27323,221 +27324,6 @@ int32_t JitInt64Kernels::CompareSortRows(const uint8_t* lhs,
   return CallJit(reinterpret_cast<Impl::SortCmpRowsFn>(raw_fn), lhs, rhs);
 }
 
-#ifdef TINYLAMB_HAS_LLVM
-namespace {
-using DictFilterU8Fn = uint64_t (*)(const uint8_t*, const uint64_t*,
-                                    const uint8_t*, uint64_t, uint32_t*);
-using DictFilterU8Cache =
-    jit_detail::SingleflightJitCache<uint8_t, CompiledModPtr>;
-
-DictFilterU8Cache& DictFilterU8JitCache() {
-  // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
-  static auto* const cache = new DictFilterU8Cache(8, size_t{4} << 20);
-  return *cache;
-}
-
-CompiledModPtr EmitDictFilterU8Module(jit_detail::JitCompileTier tier) {
-  if constexpr (std::endian::native != std::endian::little) {
-    return nullptr;
-  } else {
-    InitializeLlvm();
-    const auto feats_opt = jit_detail::TryGetHostTargetFeaturesLE();
-    if (!feats_opt.has_value()) {
-      return nullptr;
-    }
-    const std::string_view feats = *feats_opt;
-    const unsigned w = jit_detail::SimdLaneWidth8(feats);
-    if (w != 16U && w != 32U && w != 64U) {
-      return nullptr;
-    }
-    IrUnit u("tinylamb_dict_filter_u8");
-    auto* fty = llvm::FunctionType::get(
-        u.i64, {u.ptr, u.ptr, u.ptr, u.i64, u.ptr}, false);
-    auto* fn = llvm::Function::Create(fty, llvm::Function::ExternalLinkage,
-                                      "tinylamb_dict_filter_u8", *u.mod);
-    fn->addFnAttr(llvm::Attribute::NoUnwind);
-    fn->addFnAttr(llvm::Attribute::WillReturn);
-    if (tier != jit_detail::JitCompileTier::kTierD) {
-      for (unsigned i : {0U, 1U, 2U, 4U}) {
-        jit_detail::AddNoCaptureParamAttr(fn, i);
-      }
-      fn->addParamAttr(0, llvm::Attribute::ReadOnly);
-      fn->addParamAttr(1, llvm::Attribute::ReadOnly);
-      fn->addParamAttr(2, llvm::Attribute::ReadOnly);
-      fn->addParamAttr(4, llvm::Attribute::WriteOnly);
-    }
-    Val* codes = fn->getArg(0);
-    Val* null_bm = fn->getArg(1);
-    Val* bitset32 = fn->getArg(2);
-    Val* count = fn->getArg(3);
-    Val* out_rows = fn->getArg(4);
-
-    auto* entry = u.BB(fn, "entry");
-    auto* vec_hdr = u.BB(fn, "vec.hdr");
-    auto* vec_body = u.BB(fn, "vec.body");
-    auto* vec_null = u.BB(fn, "vec.null");
-    auto* vec_emit = u.BB(fn, "vec.emit");
-    auto* emit_hdr = u.BB(fn, "emit.hdr");
-    auto* emit_body = u.BB(fn, "emit.body");
-    auto* vec_latch = u.BB(fn, "vec.latch");
-    auto* tail_hdr = u.BB(fn, "tail.hdr");
-    auto* tail_body = u.BB(fn, "tail.body");
-    auto* tail_check = u.BB(fn, "tail.check");
-    auto* tail_store = u.BB(fn, "tail.store");
-    auto* tail_next = u.BB(fn, "tail.next");
-    auto* done = u.BB(fn, "done");
-
-    SetIP(u, entry);
-    auto* v16_ty = llvm::FixedVectorType::get(u.i8, 16);
-    auto* vw_ty = llvm::FixedVectorType::get(u.i8, w);
-    auto* mask_ty = w == 64U ? u.i64 : (w == 32U ? u.i32 : u.i16);
-    const unsigned shift_w = w == 64U ? 6U : (w == 32U ? 5U : 4U);
-    const uint64_t all_w_bits = w == 64U ? ~uint64_t{0} : ((1ULL << w) - 1ULL);
-
-    auto bcast16 = [&](Val* v16) -> Val* {
-      if (w == 16U) return v16;
-      std::vector<int> idx;
-      idx.reserve(w);
-      for (unsigned j = 0; j < w; ++j) idx.push_back(static_cast<int>(j & 15U));
-      return u.b.CreateShuffleVector(v16, v16, idx);
-    };
-    auto* tbl0_16 = u.b.CreateAlignedLoad(v16_ty, bitset32, llvm::Align(1));
-    auto* tbl1_16 = u.b.CreateAlignedLoad(
-        v16_ty, u.b.CreateInBoundsGEP(u.i8, bitset32, u.I64(16)),
-        llvm::Align(1));
-    const std::array<uint8_t, 16> pow2_arr = {1, 2, 4, 8, 16, 32, 64, 128,
-                                              1, 2, 4, 8, 16, 32, 64, 128};
-    Val* tbl0 = bcast16(tbl0_16);
-    Val* tbl1 = bcast16(tbl1_16);
-    Val* pow2 = bcast16(llvm::ConstantDataVector::get(*u.ctx, pow2_arr));
-    Val* splat3 = llvm::ConstantVector::getSplat(
-        llvm::ElementCount::getFixed(w), u.b.getInt8(3));
-    Val* splat7 = llvm::ConstantVector::getSplat(
-        llvm::ElementCount::getFixed(w), u.b.getInt8(7));
-    Val* splat16 = llvm::ConstantVector::getSplat(
-        llvm::ElementCount::getFixed(w), u.b.getInt8(16));
-    Val* splat80 = llvm::ConstantVector::getSplat(
-        llvm::ElementCount::getFixed(w), u.b.getInt8(0x80));
-    Val* vzero = llvm::Constant::getNullValue(vw_ty);
-    Val* has_null = u.Ne(null_bm, llvm::ConstantPointerNull::get(u.ptr));
-    Br(u, vec_hdr);
-
-    SetIP(u, vec_hdr);
-    auto* i_vec = u.b.CreatePHI(u.i64, 2, "i.vec");
-    auto* o_vec = u.b.CreatePHI(u.i64, 2, "o.vec");
-    i_vec->addIncoming(u.I64(0), entry);
-    o_vec->addIncoming(u.I64(0), entry);
-    CBr(u, u.Ule(u.Add(i_vec, u.I64(w)), count), vec_body, tail_hdr);
-
-    SetIP(u, vec_body);
-    auto* code_v = u.b.CreateAlignedLoad(
-        vw_ty, u.b.CreateInBoundsGEP(u.i8, codes, i_vec), llvm::Align(1));
-    Val* byte_idx = u.b.CreateLShr(code_v, splat3);
-#if defined(__x86_64__) || defined(_M_X64)
-    Val* idx0 = u.b.CreateSelect(u.b.CreateICmpUGE(byte_idx, splat16), splat80,
-                                 byte_idx);
-#else
-    Val* idx0 = byte_idx;
-#endif
-    Val* idx1 = u.b.CreateSub(byte_idx, splat16);
-    Val* b0 = u.TryEmitSimdByteLutVec(tbl0, idx0, w, feats);
-    Val* b1 = u.TryEmitSimdByteLutVec(tbl1, idx1, w, feats);
-    if (b0 == nullptr || b1 == nullptr) {
-      return nullptr;
-    }
-    Val* byte_val = u.b.CreateOr(b0, b1);
-    Val* bit_mask =
-        u.TryEmitSimdByteLutVec(pow2, u.b.CreateAnd(code_v, splat7), w, feats);
-    if (bit_mask == nullptr) {
-      return nullptr;
-    }
-    Val* hit_v = u.b.CreateICmpNE(u.b.CreateAnd(byte_val, bit_mask), vzero);
-    Val* hit_raw = u.b.CreateBitCast(hit_v, mask_ty);
-    Val* hit_m = u.b.CreateZExt(hit_raw, u.i64);
-    CBr(u, has_null, vec_null, vec_emit);
-
-    SetIP(u, vec_null);
-    Val* nw_ptr =
-        u.b.CreateInBoundsGEP(mask_ty, null_bm, u.LShr(i_vec, u.I64(shift_w)));
-    Val* nw = u.b.CreateZExt(
-        u.b.CreateAlignedLoad(mask_ty, nw_ptr, llvm::Align(w / 8U)), u.i64);
-    Val* masked_m = u.And(hit_m, u.Xor(nw, u.I64(all_w_bits)));
-    Br(u, vec_emit);
-
-    SetIP(u, vec_emit);
-    Val* live_m = u.Phi2(u.i64, hit_m, vec_body, masked_m, vec_null);
-    Br(u, emit_hdr);
-
-    SetIP(u, emit_hdr);
-    auto* m_phi = u.b.CreatePHI(u.i64, 2, "m.phi");
-    auto* o_emit = u.b.CreatePHI(u.i64, 2, "o.emit");
-    m_phi->addIncoming(live_m, vec_emit);
-    o_emit->addIncoming(o_vec, vec_emit);
-    CBr(u, u.Ne(m_phi, u.I64(0)), emit_body, vec_latch);
-
-    SetIP(u, emit_body);
-    Val* bit = u.b.CreateCall(u.Intrinsic(Intr::cttz, {u.i64}),
-                              {m_phi, u.b.getTrue()});
-    Val* row_u32 = u.b.CreateTrunc(u.Add(i_vec, bit), u.i32);
-    auto* st = u.b.CreateStore(row_u32,
-                               u.b.CreateInBoundsGEP(u.i32, out_rows, o_emit));
-    st->setAlignment(llvm::Align(alignof(uint32_t)));
-    m_phi->addIncoming(u.And(m_phi, u.Sub(m_phi, u.I64(1))), emit_body);
-    o_emit->addIncoming(u.Add(o_emit, u.I64(1)), emit_body);
-    Br(u, emit_hdr);
-
-    SetIP(u, vec_latch);
-    i_vec->addIncoming(u.Add(i_vec, u.I64(w)), vec_latch);
-    o_vec->addIncoming(o_emit, vec_latch);
-    Br(u, vec_hdr);
-
-    SetIP(u, tail_hdr);
-    auto* i_tail = u.b.CreatePHI(u.i64, 2, "i.tail");
-    auto* o_tail = u.b.CreatePHI(u.i64, 2, "o.tail");
-    i_tail->addIncoming(i_vec, vec_hdr);
-    o_tail->addIncoming(o_vec, vec_hdr);
-    CBr(u, u.Ult(i_tail, count), tail_body, done);
-
-    SetIP(u, tail_body);
-    auto* t_null_chk = u.BB(fn, "tail.null");
-    CBr(u, has_null, t_null_chk, tail_check);
-
-    SetIP(u, t_null_chk);
-    Val* t_nw = u.LoadAt(u.i64, null_bm, u.LShr(i_tail, u.I64(6)));
-    Val* t_is_null =
-        u.Ne(u.And(u.LShr(t_nw, u.And(i_tail, u.I64(63))), u.I64(1)), u.I64(0));
-    CBr(u, t_is_null, tail_next, tail_check);
-
-    SetIP(u, tail_check);
-    Val* tc = u.Z64(u.LoadAt(u.i8, codes, i_tail));
-    Val* t_byte = u.Z64(u.LoadAt(u.i8, bitset32, u.LShr(tc, u.I64(3))));
-    Val* t_hit =
-        u.Ne(u.And(u.LShr(t_byte, u.And(tc, u.I64(7))), u.I64(1)), u.I64(0));
-    CBr(u, t_hit, tail_store, tail_next);
-
-    SetIP(u, tail_store);
-    auto* tst = u.b.CreateStore(u.b.CreateTrunc(i_tail, u.i32),
-                                u.b.CreateInBoundsGEP(u.i32, out_rows, o_tail));
-    tst->setAlignment(llvm::Align(alignof(uint32_t)));
-    Val* o_inc = u.Add(o_tail, u.I64(1));
-    Br(u, tail_next);
-
-    SetIP(u, tail_next);
-    auto* o_next = u.b.CreatePHI(u.i64, 3, "o.next");
-    o_next->addIncoming(o_tail, t_null_chk);
-    o_next->addIncoming(o_tail, tail_check);
-    o_next->addIncoming(o_inc, tail_store);
-    i_tail->addIncoming(u.Add(i_tail, u.I64(1)), tail_next);
-    o_tail->addIncoming(o_next, tail_next);
-    Br(u, tail_hdr);
-
-    SetIP(u, done);
-    Ret(u, o_tail);
-    return u.Compile("tinylamb_dict_filter_u8", tier);
-  }
-}
-}  // namespace
-
 std::optional<uint64_t> JitInt64Kernels::FilterDictCodesU8(
     const uint8_t* codes, const uint64_t* null_bm, const uint8_t* bitset32,
     uint64_t count, uint32_t* out_rows) noexcept {
@@ -27545,49 +27331,23 @@ std::optional<uint64_t> JitInt64Kernels::FilterDictCodesU8(
     return uint64_t{0};
   }
   if (codes == nullptr || bitset32 == nullptr || out_rows == nullptr ||
-      count > uint64_t{UINT32_MAX} || !Available()) {
+      count > uint64_t{UINT32_MAX}) {
     return std::nullopt;
   }
-  if constexpr (std::endian::native != std::endian::little) {
+  // Shares the lazily compiled codec `kDictFilterU8` kernel; the 256-entry
+  // domain makes its out-of-dictionary check statically dead.
+  const auto codec = JitEncodedCodecStage::Acquire(
+      JitEncodedCodecStage::Kernel::kDictFilterU8);
+  if (!codec) {
     return std::nullopt;
-  } else {
-    try {
-      const auto tier =
-          jit_detail::ResolveJitCompileTier(jit_detail::JitCompileTier::kTierA);
-      const auto key =
-          static_cast<uint8_t>((static_cast<unsigned>(tier) << 1U) |
-                               (jit_detail::IsJitOptDisabled() ? 1U : 0U));
-      auto handle = DictFilterU8JitCache().GetOrCompile(
-          key, [tier] { return EmitDictFilterU8Module(tier); },
-          [](const CompiledModPtr& h) noexcept {
-            return h ? h->ChargedBytes() : size_t{0};
-          });
-      if (!handle) {
-        return std::nullopt;
-      }
-      auto fn = handle->Lookup<DictFilterU8Fn>("tinylamb_dict_filter_u8");
-      if (fn == nullptr) {
-        return std::nullopt;
-      }
-      handle->RecordExecution(count);
-      return CallJit(fn, codes, null_bm, bitset32, count, out_rows);
-    } catch (...) {
-      return std::nullopt;
-    }
   }
-}
-#else
-std::optional<uint64_t> JitInt64Kernels::FilterDictCodesU8(const uint8_t*,
-                                                           const uint64_t*,
-                                                           const uint8_t*,
-                                                           uint64_t count,
-                                                           uint32_t*) noexcept {
-  if (count == 0) {
-    return uint64_t{0};
+  const size_t n = codec->FilterDictCodes(1, codes, null_bm, nullptr, bitset32,
+                                          256, count, out_rows);
+  if (n == SIZE_MAX) {
+    return std::nullopt;
   }
-  return std::nullopt;
+  return uint64_t{n};
 }
-#endif
 
 namespace {
 // 1-GPR descriptor structs shared between `EmitHtProbeStage` /
@@ -29038,7 +28798,128 @@ bool CodegenBuilder::EmitHtInsertBuildStage(const StageProgram& stage,
 }
 
 namespace {
-using HtProbeCache = jit_detail::SingleflightJitCache<uint16_t, CompiledModPtr>;
+// M12 lazy per-kernel single-function module family shared by every
+// process-cached fixed kernel set (`JitHtProbeStage`, `JitWindowStage`,
+// `JitEncodedCodecStage`): one cache key per (tier, opt-disabled, kernel), a
+// per-(tier_opt, kernel) async single-flight latch, and a permanent-failure
+// latch so a query only ever compiles the exact kernel it invokes.
+using LazyKernelEmitFn = CompiledModPtr (*)(uint8_t kernel,
+                                            jit_detail::JitCompileTier tier);
+class LazyKernelFamily {
+ public:
+  LazyKernelFamily(span<const char* const> syms, LazyKernelEmitFn emit,
+                   jit_detail::JitCompileTier default_tier)
+      : syms_(syms),
+        emit_(emit),
+        default_tier_(default_tier),
+        cache_(8U * syms.size(), size_t{4} << 20) {
+    CHECK_MSG(!syms.empty() && syms.size() <= 32U, "invalid kernel family");
+  }
+
+  [[nodiscard]] const char* Sym(uint8_t kernel) const noexcept {
+    return syms_[kernel];
+  }
+
+  // Non-compiling, non-blocking cache-hit lookup (R4b).
+  [[nodiscard]] CompiledModPtr Lookup(uint8_t kernel) noexcept {
+    if (!Usable(kernel)) return nullptr;
+    try {
+      return cache_.Lookup(Key(TierOpt(nullptr), kernel));
+    } catch (...) {
+      return nullptr;
+    }
+  }
+
+  // Returns the pinned single-function module for `kernel`, or nullptr when
+  // LLVM is unavailable, the global JIT budget is too small, compilation
+  // failed, or an async M12 compile was submitted / is still in flight (the
+  // caller serves the batch through its Tier C0 reference).
+  [[nodiscard]] CompiledModPtr Acquire(uint8_t kernel,
+                                       bool allow_async_compile) noexcept {
+    if (!Usable(kernel)) return nullptr;
+    try {
+      jit_detail::JitCompileTier tier = default_tier_;
+      const uint8_t tier_opt = TierOpt(&tier);
+      const uint16_t key = Key(tier_opt, kernel);
+      const uint32_t bit = 1U << kernel;
+      if (CompiledModPtr hit = cache_.Lookup(key)) return hit;
+      if ((failed_[tier_opt].load(std::memory_order_acquire) & bit) != 0U) {
+        return nullptr;
+      }
+      const auto& mem_budget = ProcessMemoryBudget::Global();
+      const size_t col_limit = mem_budget.ColumnarPoolLimit();
+      if ((col_limit != 0 &&
+           col_limit < jit_detail::JitCacheRegistry::kMinGlobalBudgetBytes) ||
+          (mem_budget.Limit() != 0 &&
+           mem_budget.Limit() <
+               jit_detail::JitCacheRegistry::kMinGlobalBudgetBytes)) {
+        return nullptr;
+      }
+      auto compile = [this, key, tier_opt, bit, kernel,
+                      tier]() -> CompiledModPtr {
+        if (jit_detail::IsJitProcessExiting()) return nullptr;
+        auto h = cache_.GetOrCompile(
+            key, [this, kernel, tier] { return emit_(kernel, tier); },
+            [](const CompiledModPtr& m) noexcept {
+              return m ? m->ChargedBytes() : size_t{0};
+            });
+        if (!h || h->Lookup<void*>(syms_[kernel]) == nullptr) {
+          if (!jit_detail::IsJitProcessExiting()) {
+            failed_[tier_opt].fetch_or(bit, std::memory_order_acq_rel);
+          }
+          return nullptr;
+        }
+        return h;
+      };
+      if (!jit_detail::CanRunAsyncJit()) return compile();
+      if (!allow_async_compile) return nullptr;
+      if ((inflight_[tier_opt].fetch_or(bit, std::memory_order_acq_rel) &
+           bit) == 0U) {
+        const bool ok = jit_detail::SubmitAsyncJitTask(
+            [this, compile, tier_opt, bit]() noexcept {
+              try {
+                if (!jit_detail::IsJitProcessExiting()) (void)compile();
+              } catch (...) {
+              }
+              inflight_[tier_opt].fetch_and(~bit, std::memory_order_acq_rel);
+            });
+        if (!ok) {
+          inflight_[tier_opt].fetch_and(~bit, std::memory_order_acq_rel);
+        } else if (auto* submits = ThreadStatementAsyncTierSubmits();
+                   submits != nullptr) {
+          submits->fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+      return nullptr;
+    } catch (...) {
+      return nullptr;
+    }
+  }
+
+ private:
+  [[nodiscard]] bool Usable(uint8_t kernel) const noexcept {
+    return kernel < syms_.size() && JitInt64Kernels::Available() &&
+           !jit_detail::IsJitProcessExiting();
+  }
+  [[nodiscard]] uint8_t TierOpt(
+      jit_detail::JitCompileTier* out_tier) const noexcept {
+    const auto tier = jit_detail::ResolveJitCompileTier(default_tier_);
+    if (out_tier != nullptr) *out_tier = tier;
+    return static_cast<uint8_t>((static_cast<unsigned>(tier) << 1U) |
+                                (jit_detail::IsJitOptDisabled() ? 1U : 0U));
+  }
+  [[nodiscard]] uint16_t Key(uint8_t tier_opt, uint8_t kernel) const noexcept {
+    return static_cast<uint16_t>(tier_opt * syms_.size() + kernel);
+  }
+
+  span<const char* const> syms_;
+  LazyKernelEmitFn emit_;
+  jit_detail::JitCompileTier default_tier_;
+  jit_detail::SingleflightJitCache<uint16_t, CompiledModPtr> cache_;
+  std::array<std::atomic<uint32_t>, 8> inflight_{};
+  std::array<std::atomic<uint32_t>, 8> failed_{};
+};
+
 constexpr const char* kHtProbeHeadsSym = "tinylamb_ht_probe_heads";
 constexpr const char* kHtProbePairsSym = "tinylamb_ht_probe_pairs";
 constexpr const char* kHtProbeFirstHitSym = "tinylamb_ht_probe_first_hit";
@@ -29090,22 +28971,11 @@ constexpr std::array<HtKernelSpec, JitHtProbeStage::kKernelCount>
          StageProgram::HtProbeOut::kStarStep, false, kHtProbeStarSingletonSym},
     }};
 
-HtProbeCache& HtProbeJitCache() {
-  // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
-  static auto* const cache =
-      new HtProbeCache(8U * JitHtProbeStage::kKernelCount, size_t{4} << 20);
-  return *cache;
-}
-// Per-(tier_opt, kernel) async single-flight and permanent-failure latches.
-std::array<std::atomic<uint16_t>, 8> g_ht_probe_inflight{};
-std::array<std::atomic<uint16_t>, 8> g_ht_probe_failed{};
-
-CompiledModPtr EmitHtProbeKernelModule(JitHtProbeStage::Kernel kernel,
+CompiledModPtr EmitHtProbeKernelModule(uint8_t kernel,
                                        jit_detail::JitCompileTier tier) {
   if (jit_detail::IsJitProcessExiting()) return nullptr;
-  const size_t kidx = static_cast<size_t>(kernel);
-  if (kidx >= JitHtProbeStage::kKernelCount) return nullptr;
-  const HtKernelSpec& spec = kHtKernelSpecs[kidx];
+  if (kernel >= JitHtProbeStage::kKernelCount) return nullptr;
+  const HtKernelSpec& spec = kHtKernelSpecs[kernel];
   InitializeLlvm();
   IrUnit u(spec.sym);
   CodegenBuilder cb(u);
@@ -29121,126 +28991,39 @@ CompiledModPtr EmitHtProbeKernelModule(JitHtProbeStage::Kernel kernel,
   return u.Compile(spec.sym, tier);
 }
 
-uint8_t ResolveHtProbeTierOpt(jit_detail::JitCompileTier* out_tier) noexcept {
-  // All HT probe/build kernels are explicit leaf loops (no inlining or
-  // auto-vectorization needed); Tier A reuses CompilerPool's prebuilt MPM and
-  // compiles a single kernel in a few ms instead of O2's ~138ms monolithic
-  // pass.
-  const auto tier =
-      jit_detail::ResolveJitCompileTier(jit_detail::JitCompileTier::kTierA);
-  if (out_tier != nullptr) *out_tier = tier;
-  return static_cast<uint8_t>((static_cast<unsigned>(tier) << 1U) |
-                              (jit_detail::IsJitOptDisabled() ? 1U : 0U));
-}
+constexpr auto kHtKernelSyms = [] {
+  std::array<const char*, JitHtProbeStage::kKernelCount> syms{};
+  for (size_t k = 0; k < syms.size(); ++k) syms[k] = kHtKernelSpecs[k].sym;
+  return syms;
+}();
 
-uint16_t HtProbeCacheKey(uint8_t tier_opt,
-                         JitHtProbeStage::Kernel kernel) noexcept {
-  return static_cast<uint16_t>(static_cast<uint16_t>(tier_opt) *
-                                   JitHtProbeStage::kKernelCount +
-                               static_cast<uint16_t>(kernel));
+// All HT probe/build kernels are explicit leaf loops (no inlining or
+// auto-vectorization needed); Tier A reuses CompilerPool's prebuilt MPM and
+// compiles a single kernel in a few ms instead of O2's ~138ms monolithic pass.
+LazyKernelFamily& HtProbeKernels() {
+  // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
+  static auto* const family =
+      new LazyKernelFamily(kHtKernelSyms, EmitHtProbeKernelModule,
+                           jit_detail::JitCompileTier::kTierA);
+  return *family;
 }
 }  // namespace
 
 std::optional<JitHtProbeStage> JitHtProbeStage::Lookup(Kernel kernel) noexcept {
-  const size_t kidx = static_cast<size_t>(kernel);
-  if (!JitInt64Kernels::Available() || jit_detail::IsJitProcessExiting() ||
-      kidx >= kKernelCount) {
-    return std::nullopt;
-  }
-  try {
-    const uint8_t tier_opt = ResolveHtProbeTierOpt(nullptr);
-    CompiledModPtr handle =
-        HtProbeJitCache().Lookup(HtProbeCacheKey(tier_opt, kernel));
-    if (!handle) return std::nullopt;
-    void* fn = handle->Lookup<void*>(kHtKernelSpecs[kidx].sym);
-    if (fn == nullptr) return std::nullopt;
-    return JitHtProbeStage(std::move(handle), kernel, fn);
-  } catch (...) {
-    return std::nullopt;
-  }
+  const auto k = static_cast<uint8_t>(kernel);
+  CompiledModPtr handle = HtProbeKernels().Lookup(k);
+  void* fn = handle ? handle->Lookup<void*>(HtProbeKernels().Sym(k)) : nullptr;
+  if (fn == nullptr) return std::nullopt;
+  return JitHtProbeStage(std::move(handle), kernel, fn);
 }
 
 std::optional<JitHtProbeStage> JitHtProbeStage::Acquire(
     Kernel kernel, bool allow_async_compile) noexcept {
-  const size_t kidx = static_cast<size_t>(kernel);
-  if (!JitInt64Kernels::Available() || jit_detail::IsJitProcessExiting() ||
-      kidx >= kKernelCount) {
-    return std::nullopt;
-  }
-  try {
-    jit_detail::JitCompileTier tier = jit_detail::JitCompileTier::kTierA;
-    const uint8_t tier_opt = ResolveHtProbeTierOpt(&tier);
-    const uint16_t key = HtProbeCacheKey(tier_opt, kernel);
-    const auto bit = static_cast<uint16_t>(1U << kidx);
-    const char* sym = kHtKernelSpecs[kidx].sym;
-    CompiledModPtr handle = HtProbeJitCache().Lookup(key);
-    if (!handle) {
-      if ((g_ht_probe_failed[tier_opt].load(std::memory_order_acquire) & bit) !=
-          0U) {
-        return std::nullopt;
-      }
-      const auto& mem_budget = ProcessMemoryBudget::Global();
-      const size_t col_limit = mem_budget.ColumnarPoolLimit();
-      if ((col_limit != 0 &&
-           col_limit < jit_detail::JitCacheRegistry::kMinGlobalBudgetBytes) ||
-          (mem_budget.Limit() != 0 &&
-           mem_budget.Limit() <
-               jit_detail::JitCacheRegistry::kMinGlobalBudgetBytes)) {
-        return std::nullopt;
-      }
-      auto compile = [key, tier_opt, bit, kernel, tier,
-                      sym]() -> CompiledModPtr {
-        if (jit_detail::IsJitProcessExiting()) return nullptr;
-        auto h = HtProbeJitCache().GetOrCompile(
-            key,
-            [kernel, tier] { return EmitHtProbeKernelModule(kernel, tier); },
-            [](const CompiledModPtr& m) noexcept {
-              return m ? m->ChargedBytes() : size_t{0};
-            });
-        if (!h || h->Lookup<void*>(sym) == nullptr) {
-          if (!jit_detail::IsJitProcessExiting()) {
-            g_ht_probe_failed[tier_opt].fetch_or(bit,
-                                                 std::memory_order_acq_rel);
-          }
-          return nullptr;
-        }
-        return h;
-      };
-      if (jit_detail::CanRunAsyncJit()) {
-        if (!allow_async_compile) return std::nullopt;
-        // M12: Tier C0 serves this batch; pick up the single-layout kernel at
-        // the next batch boundary.
-        if ((g_ht_probe_inflight[tier_opt].fetch_or(bit,
-                                                    std::memory_order_acq_rel) &
-             bit) == 0U) {
-          const bool ok = jit_detail::SubmitAsyncJitTask(
-              [compile, tier_opt, bit]() noexcept {
-                try {
-                  if (!jit_detail::IsJitProcessExiting()) (void)compile();
-                } catch (...) {
-                }
-                g_ht_probe_inflight[tier_opt].fetch_and(
-                    static_cast<uint16_t>(~bit), std::memory_order_acq_rel);
-              });
-          if (!ok) {
-            g_ht_probe_inflight[tier_opt].fetch_and(static_cast<uint16_t>(~bit),
-                                                    std::memory_order_acq_rel);
-          } else if (auto* submits = ThreadStatementAsyncTierSubmits();
-                     submits != nullptr) {
-            submits->fetch_add(1, std::memory_order_relaxed);
-          }
-        }
-        return std::nullopt;
-      }
-      handle = compile();
-      if (!handle) return std::nullopt;
-    }
-    void* fn = handle->Lookup<void*>(sym);
-    if (fn == nullptr) return std::nullopt;
-    return JitHtProbeStage(std::move(handle), kernel, fn);
-  } catch (...) {
-    return std::nullopt;
-  }
+  const auto k = static_cast<uint8_t>(kernel);
+  CompiledModPtr handle = HtProbeKernels().Acquire(k, allow_async_compile);
+  void* fn = handle ? handle->Lookup<void*>(HtProbeKernels().Sym(k)) : nullptr;
+  if (fn == nullptr) return std::nullopt;
+  return JitHtProbeStage(std::move(handle), kernel, fn);
 }
 #else
 std::optional<JitHtProbeStage> JitHtProbeStage::Lookup(Kernel) noexcept {
@@ -29621,15 +29404,6 @@ struct EncStageCacheKeyHash {
   }
 };
 
-using EncCodecCache = jit_detail::SingleflightJitCache<uint8_t, CompiledModPtr>;
-EncCodecCache& EncodedCodecJitCache() {
-  // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
-  static auto* const cache = new EncCodecCache(8, size_t{4} << 20);
-  return *cache;
-}
-std::atomic<uint8_t> g_enc_codec_inflight{0};
-std::atomic<uint8_t> g_enc_codec_failed{0};
-
 using EncStageCache =
     jit_detail::SingleflightJitCache<EncStageCacheKey, CompiledModPtr,
                                      EncStageCacheKeyHash>;
@@ -29795,7 +29569,9 @@ CodecDesc CodecDescFromReadSpec(const StageProgram::EncodedReadSpec& s,
 }  // namespace
 
 #ifdef TINYLAMB_HAS_LLVM
-bool CodegenBuilder::EmitEncodedCodecStages(jit_detail::JitCompileTier tier) {
+bool CodegenBuilder::EmitEncodedCodecKernel(JitEncodedCodecStage::Kernel kernel,
+                                            jit_detail::JitCompileTier tier) {
+  using CK = JitEncodedCodecStage::Kernel;
   if constexpr (std::endian::native != std::endian::little) {
     return false;
   }
@@ -29829,7 +29605,7 @@ bool CodegenBuilder::EmitEncodedCodecStages(jit_detail::JitCompileTier tier) {
 
   // 1. tinylamb_enc_dict_filter_u8: narrow-lane <16/32/64 x i8> SIMD LUT via
   //    EmitLoopRegion<W8> when sel == nullptr, plus EmitLoopRegion<1> tail/sel.
-  {
+  if (kernel == CK::kDictFilterU8) {
     LFn* fn = make_desc_fn(u.i64, kEncDictU8Sym, sizeof(EncDictFilterDesc));
     Val* d = fn->getArg(0);
     u.Entry(fn);
@@ -30034,7 +29810,7 @@ bool CodegenBuilder::EmitEncodedCodecStages(jit_detail::JitCompileTier tier) {
   }
 
   // 2. tinylamb_enc_dict_filter_u16_u32: EmitLoopRegion<1> for u16/u32 codes.
-  {
+  if (kernel == CK::kDictFilterU16U32) {
     LFn* fn = make_desc_fn(u.i64, kEncDictU16U32Sym, sizeof(EncDictFilterDesc));
     Val* d = fn->getArg(0);
     u.Entry(fn);
@@ -30245,7 +30021,7 @@ bool CodegenBuilder::EmitEncodedCodecStages(jit_detail::JitCompileTier tier) {
   }
 
   // 3. tinylamb_enc_dict_probe: compiled schedule-early dict-code join probe.
-  {
+  if (kernel == CK::kDictProbe) {
     LFn* fn = make_desc_fn(u.i64, kEncDictProbeSym, sizeof(EncDictProbeDesc));
     Val* d = fn->getArg(0);
     u.Entry(fn);
@@ -30382,7 +30158,7 @@ bool CodegenBuilder::EmitEncodedCodecStages(jit_detail::JitCompileTier tier) {
   }
 
   // 4. tinylamb_enc_forbp_unpack_fl: FastLanes 1024-value SIMD FOR unpack.
-  {
+  if (kernel == CK::kForBpUnpackFl) {
     LFn* fn = make_desc_fn(u.void_ty, kEncFlUnpackSym, sizeof(EncFlUnpackDesc));
     Val* d = fn->getArg(0);
     u.Entry(fn);
@@ -30635,7 +30411,7 @@ bool CodegenBuilder::EmitEncodedCodecStages(jit_detail::JitCompileTier tier) {
   }
 
   // 5. tinylamb_enc_rowref_gather: schedule-late kRowRef gather.
-  {
+  if (kernel == CK::kRowRefGather) {
     LFn* fn =
         make_desc_fn(u.void_ty, kEncRowRefSym, sizeof(EncRowRefGatherDesc));
     Val* d = fn->getArg(0);
@@ -33367,12 +33143,30 @@ bool CodegenBuilder::EmitEncodedStage(
 }
 
 namespace {
-CompiledModPtr EmitEncodedCodecModule(jit_detail::JitCompileTier tier) {
+constexpr std::array<const char*, JitEncodedCodecStage::kKernelCount>
+    kEncCodecSyms{kEncDictU8Sym, kEncDictU16U32Sym, kEncDictProbeSym,
+                  kEncFlUnpackSym, kEncRowRefSym};
+
+CompiledModPtr EmitEncodedCodecModule(uint8_t kernel,
+                                      jit_detail::JitCompileTier tier) {
+  if (kernel >= JitEncodedCodecStage::kKernelCount) return nullptr;
   InitializeLlvm();
-  IrUnit u("tinylamb_encoded_codec_stage");
+  const char* sym = kEncCodecSyms[kernel];
+  IrUnit u(sym);
   CodegenBuilder cb(u);
-  if (!cb.EmitEncodedCodecStages(tier)) return nullptr;
-  return u.Compile("tinylamb_encoded_codec_stage", tier);
+  if (!cb.EmitEncodedCodecKernel(
+          static_cast<JitEncodedCodecStage::Kernel>(kernel), tier)) {
+    return nullptr;
+  }
+  return u.Compile(sym, tier);
+}
+
+LazyKernelFamily& EncodedCodecKernels() {
+  // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
+  static auto* const family =
+      new LazyKernelFamily(kEncCodecSyms, EmitEncodedCodecModule,
+                           jit_detail::JitCompileTier::kTierA);
+  return *family;
 }
 
 // F5/K6 window stage descriptors and process cache.
@@ -33480,140 +33274,40 @@ constexpr const char* kWinRankSym = "tinylamb_win_rank";
 constexpr const char* kWinNavSym = "tinylamb_win_nav";
 constexpr const char* kWinFixedRowsSym = "tinylamb_win_rows_invertible";
 
-constexpr const char* WindowKernelSym(JitWindowStage::Kernel k) noexcept {
-  switch (k) {
-    case JitWindowStage::Kernel::kBoundary:
-      return kWinBoundarySym;
-    case JitWindowStage::Kernel::kRank:
-      return kWinRankSym;
-    case JitWindowStage::Kernel::kNav:
-      return kWinNavSym;
-    case JitWindowStage::Kernel::kFixedRows:
-      return kWinFixedRowsSym;
-    case JitWindowStage::Kernel::kCount:
-      break;
-  }
-  return kWinBoundarySym;
-}
+constexpr std::array<const char*, JitWindowStage::kKernelCount> kWinKernelSyms{
+    kWinBoundarySym, kWinRankSym, kWinNavSym, kWinFixedRowsSym};
+constexpr std::array<const char*, JitWindowStage::kKernelCount> kWinKernelTags{
+    "tinylamb_window_boundary", "tinylamb_window_rank", "tinylamb_window_nav",
+    "tinylamb_window_rows"};
 
-constexpr const char* WindowKernelTag(JitWindowStage::Kernel k) noexcept {
-  switch (k) {
-    case JitWindowStage::Kernel::kBoundary:
-      return "tinylamb_window_boundary";
-    case JitWindowStage::Kernel::kRank:
-      return "tinylamb_window_rank";
-    case JitWindowStage::Kernel::kNav:
-      return "tinylamb_window_nav";
-    case JitWindowStage::Kernel::kFixedRows:
-      return "tinylamb_window_rows";
-    case JitWindowStage::Kernel::kCount:
-      break;
-  }
-  return "tinylamb_window_boundary";
-}
-
-using WinStageCache =
-    jit_detail::SingleflightJitCache<uint16_t, CompiledModPtr>;
-WinStageCache& WindowStageJitCache() {
-  // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
-  static auto* const cache = new WinStageCache(32, size_t{4} << 20);
-  return *cache;
-}
-std::array<std::atomic<uint8_t>, JitWindowStage::kKernelCount>
-    g_win_stage_inflight{};
-std::array<std::atomic<uint8_t>, JitWindowStage::kKernelCount>
-    g_win_stage_failed{};
-
-CompiledModPtr EmitWindowKernelModule(JitWindowStage::Kernel kernel,
+CompiledModPtr EmitWindowKernelModule(uint8_t kernel,
                                       jit_detail::JitCompileTier tier) {
+  if (kernel >= JitWindowStage::kKernelCount) return nullptr;
   InitializeLlvm();
-  const char* tag = WindowKernelTag(kernel);
+  const char* tag = kWinKernelTags[kernel];
   IrUnit u(tag);
   CodegenBuilder cb(u);
-  if (!cb.EmitWindowKernel(kernel, tier)) return nullptr;
+  if (!cb.EmitWindowKernel(static_cast<JitWindowStage::Kernel>(kernel), tier))
+    return nullptr;
   return u.Compile(tag, tier);
+}
+
+LazyKernelFamily& WindowKernels() {
+  // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
+  static auto* const family =
+      new LazyKernelFamily(kWinKernelSyms, EmitWindowKernelModule,
+                           jit_detail::JitCompileTier::kTierA);
+  return *family;
 }
 
 void* AcquireWindowKernel(JitWindowStage::Kernel kernel,
                           CompiledModPtr* out_pin) noexcept {
-  if (!JitInt64Kernels::Available() || jit_detail::IsJitProcessExiting()) {
-    return nullptr;
-  }
-  const auto kidx = static_cast<size_t>(kernel);
-  if (kidx >= JitWindowStage::kKernelCount) return nullptr;
-  const char* sym = WindowKernelSym(kernel);
-  try {
-    const auto tier =
-        jit_detail::ResolveJitCompileTier(jit_detail::JitCompileTier::kTierA);
-    const auto subkey =
-        static_cast<uint8_t>((static_cast<unsigned>(tier) << 1U) |
-                             (jit_detail::IsJitOptDisabled() ? 1U : 0U));
-    const auto key =
-        static_cast<uint16_t>((static_cast<uint16_t>(kidx) << 4U) | subkey);
-    const auto bit = static_cast<uint8_t>(1U << subkey);
-    CompiledModPtr handle = WindowStageJitCache().Lookup(key);
-    if (!handle) {
-      if ((g_win_stage_failed[kidx].load(std::memory_order_acquire) & bit) !=
-          0U) {
-        return nullptr;
-      }
-      const auto& mem_budget = ProcessMemoryBudget::Global();
-      const size_t col_limit = mem_budget.ColumnarPoolLimit();
-      if ((col_limit != 0 &&
-           col_limit < jit_detail::JitCacheRegistry::kMinGlobalBudgetBytes) ||
-          (mem_budget.Limit() != 0 &&
-           mem_budget.Limit() <
-               jit_detail::JitCacheRegistry::kMinGlobalBudgetBytes)) {
-        return nullptr;
-      }
-      auto compile = [kernel, kidx, key, bit, tier, sym]() -> CompiledModPtr {
-        auto h = WindowStageJitCache().GetOrCompile(
-            key,
-            [kernel, tier] { return EmitWindowKernelModule(kernel, tier); },
-            [](const CompiledModPtr& m) noexcept {
-              return m ? m->ChargedBytes() : size_t{0};
-            });
-        if (!h || h->Lookup<void*>(sym) == nullptr) {
-          if (!jit_detail::IsJitProcessExiting()) {
-            g_win_stage_failed[kidx].fetch_or(bit, std::memory_order_acq_rel);
-          }
-          return nullptr;
-        }
-        return h;
-      };
-      if (jit_detail::CanRunAsyncJit()) {
-        if ((g_win_stage_inflight[kidx].fetch_or(bit,
-                                                 std::memory_order_acq_rel) &
-             bit) == 0U) {
-          const bool ok =
-              jit_detail::SubmitAsyncJitTask([compile, kidx, bit]() noexcept {
-                try {
-                  if (!jit_detail::IsJitProcessExiting()) (void)compile();
-                } catch (...) {
-                }
-                g_win_stage_inflight[kidx].fetch_and(static_cast<uint8_t>(~bit),
-                                                     std::memory_order_acq_rel);
-              });
-          if (!ok) {
-            g_win_stage_inflight[kidx].fetch_and(static_cast<uint8_t>(~bit),
-                                                 std::memory_order_acq_rel);
-          } else if (auto* submits = ThreadStatementAsyncTierSubmits();
-                     submits != nullptr) {
-            submits->fetch_add(1, std::memory_order_relaxed);
-          }
-        }
-        return nullptr;
-      }
-      handle = compile();
-      if (!handle) return nullptr;
-    }
-    void* fn = handle->Lookup<void*>(sym);
-    if (!fn) return nullptr;
-    if (out_pin) *out_pin = std::move(handle);
-    return fn;
-  } catch (...) {
-    return nullptr;
-  }
+  const auto k = static_cast<uint8_t>(kernel);
+  CompiledModPtr handle =
+      WindowKernels().Acquire(k, /*allow_async_compile=*/true);
+  void* fn = handle ? handle->Lookup<void*>(WindowKernels().Sym(k)) : nullptr;
+  if (fn != nullptr && out_pin != nullptr) *out_pin = std::move(handle);
+  return fn;
 }
 }  // namespace
 
@@ -34353,84 +34047,15 @@ bool CodegenBuilder::EmitWindowKernel(JitWindowStage::Kernel kernel,
   return false;
 }
 
-std::optional<JitEncodedCodecStage> JitEncodedCodecStage::Acquire() noexcept {
-  if (!JitInt64Kernels::Available() || jit_detail::IsJitProcessExiting()) {
-    return std::nullopt;
-  }
-  try {
-    const auto tier =
-        jit_detail::ResolveJitCompileTier(jit_detail::JitCompileTier::kTierB);
-    const auto key =
-        static_cast<uint8_t>((static_cast<unsigned>(tier) << 1U) |
-                             (jit_detail::IsJitOptDisabled() ? 1U : 0U));
-    const auto bit = static_cast<uint8_t>(1U << key);
-    CompiledModPtr handle = EncodedCodecJitCache().Lookup(key);
-    if (!handle) {
-      if ((g_enc_codec_failed.load(std::memory_order_acquire) & bit) != 0U) {
-        return std::nullopt;
-      }
-      const auto& mem_budget = ProcessMemoryBudget::Global();
-      const size_t col_limit = mem_budget.ColumnarPoolLimit();
-      if ((col_limit != 0 &&
-           col_limit < jit_detail::JitCacheRegistry::kMinGlobalBudgetBytes) ||
-          (mem_budget.Limit() != 0 &&
-           mem_budget.Limit() <
-               jit_detail::JitCacheRegistry::kMinGlobalBudgetBytes)) {
-        return std::nullopt;
-      }
-      auto compile = [key, bit, tier]() -> CompiledModPtr {
-        auto h = EncodedCodecJitCache().GetOrCompile(
-            key, [tier] { return EmitEncodedCodecModule(tier); },
-            [](const CompiledModPtr& m) noexcept {
-              return m ? m->ChargedBytes() : size_t{0};
-            });
-        if (!h || h->Lookup<DescRetFn>(kEncDictU8Sym) == nullptr ||
-            h->Lookup<DescRetFn>(kEncDictU16U32Sym) == nullptr ||
-            h->Lookup<DescRetFn>(kEncDictProbeSym) == nullptr ||
-            h->Lookup<DescVoidFn>(kEncFlUnpackSym) == nullptr ||
-            h->Lookup<DescVoidFn>(kEncRowRefSym) == nullptr) {
-          if (!jit_detail::IsJitProcessExiting()) {
-            g_enc_codec_failed.fetch_or(bit, std::memory_order_acq_rel);
-          }
-          return nullptr;
-        }
-        return h;
-      };
-      if (jit_detail::CanRunAsyncJit()) {
-        if ((g_enc_codec_inflight.fetch_or(bit, std::memory_order_acq_rel) &
-             bit) == 0U) {
-          const bool ok =
-              jit_detail::SubmitAsyncJitTask([compile, bit]() noexcept {
-                try {
-                  if (!jit_detail::IsJitProcessExiting()) (void)compile();
-                } catch (...) {
-                }
-                g_enc_codec_inflight.fetch_and(static_cast<uint8_t>(~bit),
-                                               std::memory_order_acq_rel);
-              });
-          if (!ok) {
-            g_enc_codec_inflight.fetch_and(static_cast<uint8_t>(~bit),
-                                           std::memory_order_acq_rel);
-          } else if (auto* submits = ThreadStatementAsyncTierSubmits();
-                     submits != nullptr) {
-            submits->fetch_add(1, std::memory_order_relaxed);
-          }
-        }
-        return std::nullopt;
-      }
-      handle = compile();
-      if (!handle) return std::nullopt;
-    }
-    auto du8 = handle->Lookup<DescRetFn>(kEncDictU8Sym);
-    auto duw = handle->Lookup<DescRetFn>(kEncDictU16U32Sym);
-    auto dpr = handle->Lookup<DescRetFn>(kEncDictProbeSym);
-    auto flu = handle->Lookup<DescVoidFn>(kEncFlUnpackSym);
-    auto rrg = handle->Lookup<DescVoidFn>(kEncRowRefSym);
-    if (!du8 || !duw || !dpr || !flu || !rrg) return std::nullopt;
-    return JitEncodedCodecStage(std::move(handle), du8, duw, dpr, flu, rrg);
-  } catch (...) {
-    return std::nullopt;
-  }
+std::optional<JitEncodedCodecStage> JitEncodedCodecStage::Acquire(
+    Kernel kernel) noexcept {
+  const auto k = static_cast<uint8_t>(kernel);
+  CompiledModPtr handle =
+      EncodedCodecKernels().Acquire(k, /*allow_async_compile=*/true);
+  void* fn =
+      handle ? handle->Lookup<void*>(EncodedCodecKernels().Sym(k)) : nullptr;
+  if (fn == nullptr) return std::nullopt;
+  return JitEncodedCodecStage(std::move(handle), kernel, fn);
 }
 
 std::optional<JitEncodedStage> JitEncodedStage::Lookup(
@@ -34524,7 +34149,8 @@ std::optional<JitWindowStage> JitWindowStage::Acquire() noexcept {
   return JitWindowStage(Tag{});
 }
 #else
-std::optional<JitEncodedCodecStage> JitEncodedCodecStage::Acquire() noexcept {
+std::optional<JitEncodedCodecStage> JitEncodedCodecStage::Acquire(
+    Kernel) noexcept {
   return std::nullopt;
 }
 std::optional<JitEncodedStage> JitEncodedStage::Lookup(
@@ -34548,8 +34174,9 @@ size_t JitEncodedCodecStage::FilterDictCodes(
     size_t count, uint32_t* out_rows) const noexcept {
   if (count == 0) return 0;
 #ifdef TINYLAMB_HAS_LLVM
-  if ((code_bytes == 1U && dict_u8_ != nullptr && dict_size <= 256U) ||
-      ((code_bytes == 2U || code_bytes == 4U) && dict_u16_u32_ != nullptr)) {
+  void* fn = FnFor(DictFilterKernel(code_bytes));
+  if (fn != nullptr && ((code_bytes == 1U && dict_size <= 256U) ||
+                        code_bytes == 2U || code_bytes == 4U)) {
     pin_->RecordExecution(count);
     const EncDictFilterDesc desc{code_bytes,
                                  codes,
@@ -34559,8 +34186,7 @@ size_t JitEncodedCodecStage::FilterDictCodes(
                                  static_cast<uint64_t>(dict_size),
                                  static_cast<uint64_t>(count),
                                  out_rows};
-    auto fn = code_bytes == 1U ? dict_u8_ : dict_u16_u32_;
-    return static_cast<size_t>(CallJit(fn, &desc));
+    return static_cast<size_t>(CallJit(reinterpret_cast<DescRetFn>(fn), &desc));
   }
 #endif
   return FilterDictCodesTierC0(code_bytes, codes, null_bm, sel, bitset,
@@ -34574,7 +34200,8 @@ size_t JitEncodedCodecStage::ProbeDictCodes(
     bool invert_anti, uint32_t* out_probe, uint32_t* out_head) const noexcept {
   if (count == 0) return 0;
 #ifdef TINYLAMB_HAS_LLVM
-  if (dict_probe_ != nullptr &&
+  void* fn = FnFor(Kernel::kDictProbe);
+  if (fn != nullptr &&
       (code_bytes == 1U || code_bytes == 2U || code_bytes == 4U)) {
     pin_->RecordExecution(count);
     const EncDictProbeDesc desc{code_bytes,
@@ -34590,7 +34217,7 @@ size_t JitEncodedCodecStage::ProbeDictCodes(
                                 invert_anti ? uint64_t{1} : uint64_t{0},
                                 out_probe,
                                 out_head};
-    return static_cast<size_t>(CallJit(dict_probe_, &desc));
+    return static_cast<size_t>(CallJit(reinterpret_cast<DescRetFn>(fn), &desc));
   }
 #endif
   return ProbeDictCodesTierC0(code_bytes, codes, null_bm, sel, remap,
@@ -34604,13 +34231,14 @@ void JitEncodedCodecStage::UnpackFastLanesForI64(
     int64_t* out_vals) const noexcept {
   if (count == 0) return;
 #ifdef TINYLAMB_HAS_LLVM
-  if (fl_unpack_ != nullptr && bit_width <= 64U &&
+  void* fn = FnFor(Kernel::kForBpUnpackFl);
+  if (fn != nullptr && bit_width <= 64U &&
       first_row + count <= fastlanes::kTileSize) {
     pin_->RecordExecution(count);
     const EncFlUnpackDesc desc{packed,  bit_width, first_row,
                                base_u,  stride,    static_cast<uint64_t>(count),
                                out_vals};
-    CallJit(fl_unpack_, &desc);
+    CallJit(reinterpret_cast<DescVoidFn>(fn), &desc);
     return;
   }
 #endif
@@ -34634,13 +34262,14 @@ void JitEncodedCodecStage::GatherRowRefFixed8(
     std::fill_n(out_nulls, (count + 63U) / 64U, uint64_t{0});
   }
 #ifdef TINYLAMB_HAS_LLVM
-  if (rowref_gather_ != nullptr && (ref_bytes == 4U || ref_bytes == 8U)) {
+  void* fn = FnFor(Kernel::kRowRefGather);
+  if (fn != nullptr && (ref_bytes == 4U || ref_bytes == 8U)) {
     pin_->RecordExecution(count);
     const EncRowRefGatherDesc desc{
         ref_bytes,   refs,           ref_null_bm, active_rows,
         target_data, target_null_bm, target_rows, static_cast<uint64_t>(count),
         out_vals,    out_nulls};
-    CallJit(rowref_gather_, &desc);
+    CallJit(reinterpret_cast<DescVoidFn>(fn), &desc);
     return;
   }
 #endif
