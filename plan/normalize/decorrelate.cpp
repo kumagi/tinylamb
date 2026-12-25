@@ -3065,7 +3065,10 @@ const Column* LookupRelationColumn(const cascades::Memo* ctx_memo,
 // coercion between differently typed operands).
 bool EqualityIsIdentity(const Column& a, const Column& b) {
   if (a.Type() != b.Type() || a.IsUnsigned() != b.IsUnsigned() ||
-      a.IntegerBits() != b.IntegerBits() || a.IsBool() != b.IsBool()) {
+      a.IntegerBits() != b.IntegerBits() || a.IsBool() != b.IsBool() ||
+      a.IsVector() || b.IsVector() ||
+      a.GetCollation() != static_cast<uint8_t>(Collation::kNone) ||
+      b.GetCollation() != static_cast<uint8_t>(Collation::kNone)) {
     return false;
   }
   switch (a.Type()) {
@@ -3075,12 +3078,8 @@ bool EqualityIsIdentity(const Column& a, const Column& b) {
     case ValueType::kTimestamp:
     case ValueType::kDatetime:
     case ValueType::kTime:
-      return true;
     case ValueType::kVarChar:
-      return a.GetCollation() !=
-                 static_cast<uint8_t>(Collation::kCaseInsensitive) &&
-             b.GetCollation() !=
-                 static_cast<uint8_t>(Collation::kCaseInsensitive);
+      return true;
     default:
       return false;
   }
