@@ -70,6 +70,7 @@
 #include "skip_scan_distinct_plan.hpp"
 #include "sort_distinct_plan.hpp"
 #include "sort_plan.hpp"
+#include "table/parachute.hpp"
 #include "table/stats/lp_bound.hpp"
 #include "table/tlcs_file.hpp"
 #include "topn_plan.hpp"
@@ -6927,6 +6928,454 @@ std::pair<std::string, const TS*> ResolveRightScanStats(const RC& ctx,
   return {rel, stats->second.get()};
 }
 
+bool FlipParachuteCostOp(BO op, BO* out) noexcept {
+  switch (op) {
+    case BO::kEquals:
+    case BO::kNotEquals:
+      *out = op;
+      return true;
+    case BO::kLessThan:
+      *out = BO::kGreaterThan;
+      return true;
+    case BO::kLessThanEquals:
+      *out = BO::kGreaterThanEquals;
+      return true;
+    case BO::kGreaterThan:
+      *out = BO::kLessThan;
+      return true;
+    case BO::kGreaterThanEquals:
+      *out = BO::kLessThanEquals;
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool HasEnforcedParachuteFkEdge(const Table& child_table, slot_t child_fk_col,
+                                const Table& parent_table,
+                                slot_t parent_pk_col) noexcept {
+  const Schema& child_schema = child_table.GetSchema();
+  const Schema& parent_schema = parent_table.GetSchema();
+  if (child_fk_col >= child_schema.ColumnCount() ||
+      parent_pk_col >= parent_schema.ColumnCount() ||
+      child_table.FirstPageId() == parent_table.FirstPageId()) {
+    return false;
+  }
+  const Column& fk_col = child_schema.GetColumn(child_fk_col);
+  const Column& pk_col = parent_schema.GetColumn(parent_pk_col);
+  if (!IsParachuteSupportedType(fk_col.Type()) ||
+      fk_col.Type() != pk_col.Type() || fk_col.IsBool() != pk_col.IsBool() ||
+      fk_col.IsUnsigned() != pk_col.IsUnsigned()) {
+    return false;
+  }
+  const std::string_view parent_name = parent_schema.Name();
+  for (const TableForeignKey& fk : child_table.EnforcedForeignKeys()) {
+    if (!fk.enforced || fk.child_columns.size() != 1 ||
+        fk.parent_columns.size() != 1) {
+      continue;
+    }
+    if (!IdentifierEquals(fk.parent_table, parent_name)) {
+      continue;
+    }
+    if (child_schema.Offset(CN("", fk.child_columns[0])) ==
+            static_cast<int>(child_fk_col) &&
+        parent_schema.Offset(CN("", fk.parent_columns[0])) ==
+            static_cast<int>(parent_pk_col)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool ExtractParachuteCostPred(const Expr& expr, const Plan& parent_plan,
+                              const Table& parent_table, slot_t* attr_col_out,
+                              ParachutePredicate* pred_out) {
+  if (!expr) {
+    return false;
+  }
+  const Schema& tbl_schema = parent_table.GetSchema();
+  auto resolve_col = [&](const Expr& node, slot_t* tcol_out) -> bool {
+    if (!node || !IsCol(node)) {
+      return false;
+    }
+    const Table* tbl = nullptr;
+    int slot = TraceColumnToBaseSlot(parent_plan, AsCol(node), &tbl);
+    if (slot < 0 || tbl != &parent_table) {
+      // Memo group filters may use physical or unqualified column names.
+      slot = tbl_schema.Offset(AsCol(node));
+      if (slot < 0 && !AsCol(node).schema.empty()) {
+        slot = tbl_schema.Offset(CN("", AsCol(node).name));
+      }
+    }
+    if (slot < 0 || ToSz(slot) >= tbl_schema.ColumnCount()) {
+      return false;
+    }
+    *tcol_out = ToSlot(slot);
+    return true;
+  };
+  if (expr->Type() == TT::kUnaryExp) {
+    const auto& unary = expr->AsUnaryExpression();
+    if (unary.Op() != UnaryOperation::kIsNull &&
+        unary.Op() != UnaryOperation::kIsNotNull) {
+      return false;
+    }
+    slot_t tcol = 0;
+    if (!resolve_col(unary.Child(), &tcol)) {
+      return false;
+    }
+    const Column& col = tbl_schema.GetColumn(tcol);
+    if (!IsParachuteSupportedType(col.Type())) {
+      return false;
+    }
+    *attr_col_out = tcol;
+    *pred_out = ParachutePredicate{
+        .kind = unary.Op() == UnaryOperation::kIsNull
+                    ? ParachutePredKind::kIsNull
+                    : ParachutePredKind::kIsNotNull,
+        .op = BO::kEquals,
+        .value = 0,
+        .is_unsigned = col.IsUnsigned(),
+    };
+    return true;
+  }
+  if (expr->Type() != TT::kBinaryExp) {
+    return false;
+  }
+  const auto& bin = expr->AsBinaryExpression();
+  BO dummy = BO::kEquals;
+  if (!FlipParachuteCostOp(bin.Op(), &dummy)) {
+    return false;
+  }
+  slot_t tcol = 0;
+  const Value* lit = nullptr;
+  BO op = bin.Op();
+  if (resolve_col(bin.Left(), &tcol) && bin.Right() &&
+      bin.Right()->Type() == TT::kConstantValue) {
+    lit = &bin.Right()->AsConstantValue().GetValue();
+  } else if (resolve_col(bin.Right(), &tcol) && bin.Left() &&
+             bin.Left()->Type() == TT::kConstantValue &&
+             FlipParachuteCostOp(bin.Op(), &op)) {
+    lit = &bin.Left()->AsConstantValue().GetValue();
+  } else {
+    return false;
+  }
+  if (lit == nullptr || lit->IsNull()) {
+    return false;
+  }
+  const Column& col = tbl_schema.GetColumn(tcol);
+  if (!IsParachuteSupportedType(col.Type()) || lit->type != col.Type() ||
+      lit->IsUnsigned() != col.IsUnsigned() || col.IsBool()) {
+    return false;
+  }
+  *attr_col_out = tcol;
+  *pred_out = ParachutePredicate{
+      .kind = ParachutePredKind::kCompare,
+      .op = op,
+      .value = lit->value.int_value,
+      .is_unsigned = col.IsUnsigned(),
+  };
+  return true;
+}
+
+// Estimates the fraction of child TLCS blocks surviving Parachute FK block
+// pruning from predicates on the parent side. Mirrors
+// `AttachParachuteDirection` in `executor/pipeline_lowering.cpp` and fails
+// closed to 1.0 whenever Parachute metadata is absent, stale, or inapplicable.
+double EstimateParachuteSurvivalOneDir(const Memo& memo, const BP& child_side,
+                                       const Cols& child_cols,
+                                       const BP& parent_side,
+                                       const Cols& parent_cols,
+                                       const Bools& key_null_safe,
+                                       GroupId parent_fallback_grp) {
+  if (!child_side.plan || !parent_side.plan || child_cols.empty() ||
+      parent_cols.empty()) {
+    return 1.0;
+  }
+  const size_t nkeys = std::min(child_cols.size(), parent_cols.size());
+  const Table* child_tbl = nullptr;
+  const PlanBase* child_leaf = nullptr;
+  const Table* parent_tbl = nullptr;
+  const PlanBase* parent_leaf = nullptr;
+  std::vector<std::pair<slot_t, slot_t>> fk_pairs;
+  for (size_t ki = 0; ki < nkeys; ++ki) {
+    if (ki < key_null_safe.size() && key_null_safe[ki]) {
+      continue;
+    }
+    const Table* ctbl = nullptr;
+    const PlanBase* cleaf = nullptr;
+    const int cslot =
+        TraceColumnToBaseSlot(child_side.plan, child_cols[ki], &ctbl, &cleaf);
+    const Table* ptbl = nullptr;
+    const PlanBase* pleaf = nullptr;
+    const int pslot =
+        TraceColumnToBaseSlot(parent_side.plan, parent_cols[ki], &ptbl, &pleaf);
+    if (cslot < 0 || pslot < 0 || ctbl == nullptr || ptbl == nullptr ||
+        cleaf == nullptr || pleaf == nullptr ||
+        cleaf->NodeKind() != PlanKind::kFullScan ||
+        pleaf->NodeKind() != PlanKind::kFullScan || ptbl->FirstPageId() == 0) {
+      continue;
+    }
+    if (!HasEnforcedParachuteFkEdge(*ctbl, ToSlot(cslot), *ptbl,
+                                    ToSlot(pslot))) {
+      continue;
+    }
+    if (child_tbl == nullptr) {
+      child_tbl = ctbl;
+      child_leaf = cleaf;
+      parent_tbl = ptbl;
+      parent_leaf = pleaf;
+    } else if (ctbl != child_tbl || ptbl != parent_tbl) {
+      continue;
+    }
+    fk_pairs.emplace_back(ToSlot(cslot), ToSlot(pslot));
+  }
+  if (fk_pairs.empty() || child_tbl == nullptr || parent_tbl == nullptr ||
+      child_leaf == nullptr || parent_leaf == nullptr) {
+    return 1.0;
+  }
+  const auto tlcs = child_tbl->GetBackingTlcsStore();
+  if (!tlcs || tlcs->BlockCount() == 0 ||
+      !tlcs->HasAuxSection(TlcsFile::kAuxTagParachute)) {
+    return 1.0;
+  }
+  const auto idx_or = tlcs->GetOrDecodeParachute();
+  if (!idx_or.HasValue() || !idx_or.Value() ||
+      idx_or.Value()->entries.empty()) {
+    return 1.0;
+  }
+  const ParachuteIndex& parachute = *idx_or.Value();
+
+  // Gather candidate parent predicates from SelectionPlans above parent_leaf,
+  // FullScanPlan peek compares, and the parent memo group's filter.
+  std::vector<std::pair<slot_t, ParachutePredicate>> parent_preds;
+  for (const PlanBase* cur = parent_side.plan.get(); cur != nullptr;) {
+    if (cur->NodeKind() == PlanKind::kSelection) {
+      const auto* sel = static_cast<const SelectionPlan*>(cur);
+      if (sel->Predicate()) {
+        for (const Expr& conj : SplitConjuncts(sel->Predicate())) {
+          slot_t attr_col = 0;
+          ParachutePredicate pred;
+          if (ExtractParachuteCostPred(conj, parent_side.plan, *parent_tbl,
+                                       &attr_col, &pred)) {
+            parent_preds.emplace_back(attr_col, pred);
+          }
+        }
+      }
+      cur = sel->Src().get();
+    } else if (cur->NodeKind() == PlanKind::kRelationRename) {
+      const auto* rn = static_cast<const RelationRenamePlan*>(cur);
+      if (rn->IsSharedCte()) {
+        return 1.0;
+      }
+      cur = rn->GetSource().get();
+    } else if (cur->NodeKind() == PlanKind::kProjection) {
+      cur = static_cast<const ProjectionPlan*>(cur)->GetSource().get();
+    } else if (cur->NodeKind() == PlanKind::kFullScan) {
+      const auto* fscan = static_cast<const FullScanPlan*>(cur);
+      const Schema& psc = parent_tbl->GetSchema();
+      for (const IntegerPeekCompare& peek : fscan->PeekCompares()) {
+        BO dummy = BO::kEquals;
+        if (peek.column >= psc.ColumnCount() ||
+            !FlipParachuteCostOp(peek.op, &dummy)) {
+          continue;
+        }
+        const Column& acol = psc.GetColumn(peek.column);
+        if (!IsParachuteSupportedType(acol.Type()) || acol.IsUnsigned() ||
+            acol.IsBool()) {
+          continue;
+        }
+        parent_preds.emplace_back(
+            peek.column, ParachutePredicate{.kind = ParachutePredKind::kCompare,
+                                            .op = peek.op,
+                                            .value = peek.constant,
+                                            .is_unsigned = false});
+      }
+      break;
+    } else {
+      break;
+    }
+  }
+  const GroupId eff_parent_grp = (parent_side.group != c::kInvalidGroup &&
+                                  parent_side.group < memo.GroupCount())
+                                     ? parent_side.group
+                                     : parent_fallback_grp;
+  if (eff_parent_grp != c::kInvalidGroup &&
+      eff_parent_grp < memo.GroupCount()) {
+    const auto& pgrp = memo.Get(eff_parent_grp);
+    if (pgrp.filter) {
+      for (const Expr& conj : SplitConjuncts(pgrp.filter)) {
+        slot_t attr_col = 0;
+        ParachutePredicate pred;
+        if (ExtractParachuteCostPred(conj, parent_side.plan, *parent_tbl,
+                                     &attr_col, &pred)) {
+          parent_preds.emplace_back(attr_col, pred);
+        }
+      }
+    }
+  }
+  if (parent_preds.empty()) {
+    return 1.0;
+  }
+
+  const uint64_t parent_gen = parent_tbl->LayoutGeneration();
+  std::vector<std::pair<const ParachuteEntry*, ParachuteCompiledFilter>>
+      compiled;
+  for (const auto& [child_fk_col, parent_pk_col] : fk_pairs) {
+    for (const auto& [attr_col, pred] : parent_preds) {
+      if (attr_col == parent_pk_col) {
+        continue;
+      }
+      const ParachuteEntry* entry = parachute.FindEntry(
+          child_fk_col, parent_tbl->FirstPageId(), parent_pk_col, attr_col);
+      if (entry == nullptr || entry->parent_layout_generation == 0 ||
+          (parent_gen != 0 && entry->parent_layout_generation != parent_gen)) {
+        continue;
+      }
+      const ParachutePredicate single[1] = {pred};
+      ParachuteCompiledFilter cf =
+          ParachuteCompiledFilter::Compile(*entry, single);
+      compiled.emplace_back(entry, std::move(cf));
+    }
+  }
+  if (compiled.empty()) {
+    return 1.0;
+  }
+  const uint32_t blks = tlcs->BlockCount();
+  const uint32_t step = blks <= 64 ? 1 : (blks + 63) / 64;
+  uint32_t sampled = 0;
+  uint32_t matched = 0;
+  for (uint32_t b = 0; b < blks; b += step, ++sampled) {
+    bool keep = true;
+    for (const auto& [entry, cf] : compiled) {
+      if (!cf.MayMatchBlock(*entry, b)) {
+        keep = false;
+        break;
+      }
+    }
+    if (keep) {
+      ++matched;
+    }
+  }
+  if (sampled == 0 || matched >= sampled) {
+    return 1.0;
+  }
+  return std::clamp(ToD(matched) / ToD(sampled), 0.05, 1.0);
+}
+
+bool IsRptTransferableKeyPair(const Schema& bsc, const CN& bc,
+                              const Schema& psc, const CN& pc) noexcept {
+  const Column* b = FindCol(bsc, bc);
+  const Column* p = FindCol(psc, pc);
+  if (b == nullptr || p == nullptr) {
+    return false;
+  }
+  const auto ok_col = [](const Column& c) {
+    const VT t = c.Type();
+    return t != VT::kInterval && t != VT::kArray && t != VT::kStruct &&
+           !IsCi(c);
+  };
+  return ok_col(*b) && ok_col(*p) && b->Type() == p->Type();
+}
+
+// Counts inner/right-built-semi join hops below a probe subtree that can
+// receive transitive RPT / Yannakakis+ semi-join Bloom transfers. Fails closed
+// (returns 0) on sample barriers, shared CTEs, outer/anti/full joins, or
+// blocking operators that break RPT transfer chains.
+size_t CountRptEligibleProbeJoins(const Plan& probe, size_t depth = 0) {
+  if (!probe || depth > 16) {
+    return 0;
+  }
+  switch (probe->NodeKind()) {
+    case PlanKind::kRelationRename: {
+      const auto* rn = static_cast<const RelationRenamePlan*>(probe.get());
+      return rn->IsSharedCte()
+                 ? 0
+                 : CountRptEligibleProbeJoins(rn->GetSource(), depth + 1);
+    }
+    case PlanKind::kProjection:
+      return CountRptEligibleProbeJoins(
+          static_cast<const ProjectionPlan*>(probe.get())->GetSource(),
+          depth + 1);
+    case PlanKind::kSelection:
+      return CountRptEligibleProbeJoins(
+          static_cast<const SelectionPlan*>(probe.get())->Src(), depth + 1);
+    case PlanKind::kProduct: {
+      const auto* prod = static_cast<const ProductPlan*>(probe.get());
+      if (prod->PrefersBatchNestedLoop() || prod->LeftKeys().empty() ||
+          rg::any_of(prod->KeyNullSafe(), std::identity{})) {
+        return 0;
+      }
+      if (prod->Kind() == JK::kInner) {
+        return 1 + CountRptEligibleProbeJoins(prod->Left(), depth + 1) +
+               CountRptEligibleProbeJoins(prod->Right(), depth + 1);
+      }
+      if (prod->Kind() == JK::kSemi && !prod->BuildLeft()) {
+        return 1 + CountRptEligibleProbeJoins(prod->Left(), depth + 1);
+      }
+      return 0;
+    }
+    default:
+      return 0;
+  }
+}
+
+// Estimates the calibrated multi-hop semi-join transfer credit from
+// `plan/rpt_transfer_pass.cpp` (RPT / Yannakakis+) when a selective in-memory
+// build side joins into a multi-join probe subtree (>= 3 relations). Avoids
+// double-counting with single-hop DynamicFilter.
+double EstimateRptTransferCredit(const Memo& memo, const BP& build_bp,
+                                 const Cols& bcols, double b_r,
+                                 const BP& probe_bp, const Cols& pcols,
+                                 double q_r, double cur_cost, double hj_dfac,
+                                 bool df_active) {
+  if (platform::EnvTruthy("TINYLAMB_DISABLE_RPT") || !build_bp.plan ||
+      !probe_bp.plan || bcols.empty() || pcols.empty() || !(b_r >= 1.0) ||
+      !(q_r >= 1.0) || !(cur_cost > 0.0) || !std::isfinite(cur_cost)) {
+    return 0.0;
+  }
+  if (probe_bp.group != c::kInvalidGroup &&
+      probe_bp.group < memo.GroupCount() &&
+      memo.Get(probe_bp.group).sample_barrier) {
+    return 0.0;
+  }
+  const size_t nkeys = std::min(bcols.size(), pcols.size());
+  const Schema& bsc = build_bp.plan->GetSchema();
+  const Schema& psc = probe_bp.plan->GetSchema();
+  for (size_t i = 0; i < nkeys; ++i) {
+    if (!IsRptTransferableKeyPair(bsc, bcols[i], psc, pcols[i])) {
+      return 0.0;
+    }
+  }
+  const size_t probe_hops = CountRptEligibleProbeJoins(probe_bp.plan);
+  if (probe_hops == 0) {
+    return 0.0;
+  }
+  const double deep_rows = std::max(q_r, ToD(probe_bp.plan->AccessRowCount()));
+  if (!(deep_rows > b_r)) {
+    return 0.0;
+  }
+  const double probe_dom = JoinKeyDomainEstimate(probe_bp.plan, pcols);
+  const double build_dom = EffectiveBuildDomain(build_bp.plan, bcols, b_r);
+  if (!(probe_dom >= 1.0) || !std::isfinite(probe_dom) ||
+      !std::isfinite(build_dom)) {
+    return 0.0;
+  }
+  const double surv = std::clamp(build_dom / probe_dom, 0.0, 1.0);
+  if (surv >= 0.75) {
+    return 0.0;
+  }
+  const double transfer_overhead = (b_r * 0.15) + (q_r * 0.08);
+  const double hop_scale = std::min(2.0, 0.5 + (0.35 * ToD(probe_hops)));
+  const double gross_saving =
+      df_active ? (deep_rows * (1.0 - surv) * 0.25 * hop_scale)
+                : (deep_rows * (1.0 - surv) * 0.35 * hop_scale);
+  const double net_saving = (gross_saving - transfer_overhead) * hj_dfac;
+  if (!(net_saving > 0.0) || !std::isfinite(net_saving)) {
+    return 0.0;
+  }
+  return std::min(cur_cost * 0.25, net_saving);
+}
+
 void AddIndexJoinAlts(const Memo& memo, GroupId rgrp, const Expr& pred,
                       const BP& left, const BP& right, const Plan& lchild,
                       const EquiSplit& eq, const Exprs& lpushed,
@@ -7031,9 +7480,11 @@ void AddIndexJoinAlts(const Memo& memo, GroupId rgrp, const Expr& pred,
     auto join = make_shared<ProductPlan>(lchild, eq.lcols, *rtbl, idx, rphys,
                                          *rst, decl_out, irows, kind);
     size_t adopted_count = 0;
+    Cols adopted_range_left_cols;
     for (const auto& r : lranges) {
       if (join->SetLookupRange(plen, r.left_col, r.right_phys, r.op)) {
         ++adopted_count;
+        adopted_range_left_cols.push_back(r.left_col);
         enforced.insert(r.conj->ToString());
       }
     }
@@ -7108,7 +7559,7 @@ void AddIndexJoinAlts(const Memo& memo, GroupId rgrp, const Expr& pred,
     const double heap_fetch = CalibratedHeapFetchCost(ctx, rtbl->GetSchema());
     const double bloat = IndexBloatFactor(*rst, idx);
     constexpr double kIndexProbeCost = 1.5;
-    const double probe_cpu = 12.0 + (l_rows * pfac * kIndexProbeCost * bloat);
+    double probe_cpu = 12.0 + (l_rows * pfac * kIndexProbeCost * bloat);
     const double base_crows =
         std::max(equi_est, std::max(1.0, l_rows) * base_per);
     const double unadopted_fetch = base_crows * heap_fetch;
@@ -7131,6 +7582,58 @@ void AddIndexJoinAlts(const Memo& memo, GroupId rgrp, const Expr& pred,
       }
     }
     const double orows = ToD(lp->EmitRowCount());
+    // Diamond Hardened Joins (DHJ; `executor/pipeline_lowering.cpp`): when an
+    // inner LookupJoin sits directly over a right-built in-memory inner
+    // HashJoin and every lookup/equi/range key originates from the inner
+    // HashJoin's probe (left) side, execution probes the index once per inner
+    // probe row before expanding against the inner build side.
+    if (kind == JK::kInner && lres.empty() && left.plan != nullptr &&
+        left.plan->NodeKind() == PlanKind::kProduct) {
+      const auto* inner_hj = static_cast<const ProductPlan*>(left.plan.get());
+      if (inner_hj->RightIndex() == nullptr && !inner_hj->BuildLeft() &&
+          inner_hj->Kind() == JK::kInner &&
+          !rg::any_of(inner_hj->KeyNullSafe(), std::identity{}) &&
+          !inner_hj->ResidualNote() && !inner_hj->PrefersSemiReduction() &&
+          !inner_hj->PrefersBatchNestedLoop() &&
+          inner_hj->GetHashJoinMode() != HashJoinMode::kHybrid &&
+          inner_hj->Left() != nullptr) {
+        const Schema& inner_probe_sc = inner_hj->Left()->GetSchema();
+        const auto in_probe = [&](const CN& c) {
+          return inner_probe_sc.Offset(c) >= 0;
+        };
+        const double inner_probe_rows = ToD(inner_hj->Left()->EmitRowCount());
+        if (inner_probe_rows >= 1.0 && inner_probe_rows < l_rows &&
+            std::isfinite(l_rows) &&
+            rg::all_of(probe->left_columns, in_probe) &&
+            rg::all_of(eq.lcols, in_probe) &&
+            rg::all_of(adopted_range_left_cols, in_probe)) {
+          const double fanout_ratio = inner_probe_rows / l_rows;
+          const double dhj_probe_cpu =
+              12.0 + (inner_probe_rows * pfac * kIndexProbeCost * bloat) +
+              (std::max(0.0, orows) * 0.05);
+          const double dhj_equi_est = equi_est * fanout_ratio;
+          double dhj_fetch =
+              std::max(dhj_equi_est, inner_probe_rows * base_per) * heap_fetch;
+          if (adopted_count > 0) {
+            const double range_sel =
+                std::pow(1.0 / 3.0, static_cast<double>(adopted_count));
+            const double per = std::max(1.0, base_per * range_sel);
+            const double crows =
+                std::max(dhj_equi_est * range_sel, inner_probe_rows * per);
+            const double adopted_dhj_fetch =
+                crows * heap_fetch * RangeClusteringPenalty(*rst, rslot);
+            if (adopted_dhj_fetch < dhj_fetch) {
+              dhj_fetch = adopted_dhj_fetch;
+            }
+          }
+          if (dhj_probe_cpu + dhj_fetch < cost) {
+            probe_cpu = dhj_probe_cpu;
+            fetch_cost = dhj_fetch;
+            cost = probe_cpu + fetch_cost;
+          }
+        }
+      }
+    }
     Alt alt = MkAlt(std::move(lp), cost, orows, left.cost);
     alt.cost_breakdown = {
         .total = cost, .cpu = probe_cpu, .rand_io = fetch_cost};
@@ -7622,6 +8125,63 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
     const bool offer_left_build = !any_ns && lr * 4.0 < rr && rr >= 256.0 &&
                                   pp->CanBuildLeftForExistence();
     const bool pp_builds_left = df_flipped ? !bl : bl;
+    // Parachute TLCS FK block pruning (`table/parachute.hpp`,
+    // `AttachJoinParachuteFilters`): discount child work when parent-side
+    // filters skip child TLCS blocks, avoiding double-counting with DF.
+    if ((kind == JK::kInner || kind == JK::kSemi) && !any_ns &&
+        !eq.lcols.empty()) {
+      const double spill_floor =
+          (mode == HashJoinMode::kHybrid) ? hover : df_flip_spill;
+      auto apply_parachute = [&](bool child_is_left, double surv) {
+        if (!(surv < 1.0) || !(cost > spill_floor)) {
+          return;
+        }
+        const bool child_is_probe = (child_is_left != pp_builds_left);
+        const bool df_on_child = pp->PrefersDynamicFilter() && child_is_probe;
+        const double child_rows = child_is_left ? lr : rr;
+        const double child_work =
+            (child_is_left == bl) ? build_work : probe_work;
+        const double credit =
+            df_on_child
+                ? ((1.0 - surv) *
+                   ((child_rows * kDynamicFilterProbeMembershipCost * 0.8) +
+                    (child_work * 0.15)) *
+                   hj_dfac)
+                : ((1.0 - surv) * (child_work * 0.65) * hj_dfac);
+        if (credit > 0.0 && std::isfinite(credit)) {
+          const double min_cost =
+              spill_floor + std::max(0.0, (cost - spill_floor) * 0.15);
+          cost = std::max(min_cost, cost - credit);
+        }
+      };
+      const double l_para = EstimateParachuteSurvivalOneDir(
+          memo, left, eq.lcols, right, eq.rcols, eq.null_safe, rgrp);
+      apply_parachute(true, l_para);
+      if (kind == JK::kInner) {
+        const double r_para = EstimateParachuteSurvivalOneDir(
+            memo, right, eq.rcols, left, eq.lcols, eq.null_safe, lgrp);
+        apply_parachute(false, r_para);
+      }
+    }
+    // RPT / Yannakakis+ transitive semi-join Bloom transfers across multi-join
+    // probe subtrees (`plan/rpt_transfer_pass.cpp`).
+    if ((kind == JK::kInner || kind == JK::kSemi) && !any_ns &&
+        mode == HashJoinMode::kInMemory && !eq.lcols.empty()) {
+      const BP& rpt_build = pp_builds_left ? left : right;
+      const BP& rpt_probe = pp_builds_left ? right : left;
+      const Cols& rpt_bcols = pp_builds_left ? eq.lcols : eq.rcols;
+      const Cols& rpt_pcols = pp_builds_left ? eq.rcols : eq.lcols;
+      const double rpt_brows = pp_builds_left ? lr : rr;
+      const double rpt_prows = pp_builds_left ? rr : lr;
+      const double rpt_credit = EstimateRptTransferCredit(
+          memo, rpt_build, rpt_bcols, rpt_brows, rpt_probe, rpt_pcols,
+          rpt_prows, cost, hj_dfac, pp->PrefersDynamicFilter());
+      if (rpt_credit > 0.0 && std::isfinite(rpt_credit)) {
+        const double min_cost =
+            df_flip_spill + std::max(0.0, (cost - df_flip_spill) * 0.20);
+        cost = std::max(min_cost, cost - rpt_credit);
+      }
+    }
     if ((kind == JK::kSemi || kind == JK::kAnti ||
          kind == JK::kNullAwareAnti) &&
         !any_ns && !pp_builds_left &&
@@ -8784,11 +9344,77 @@ Alts MakeTopNAlt(Plan child, const std::vector<SortKey>& skeys, const LE& le,
     const size_t dop = EffectivePlannerDop(ctx, in_rows, in_rows >= 1024.0);
     const double dfac =
         dop <= 1 ? 1.0 : (1.0 / cost_model::ParallelSpeedup(dop, 0.75));
-    const double cpu = in_rows * std::log2(std::max(2.0, cap)) *
-                       cost_model::kDefaultWeights.sort_compare * wscale * dfac;
-    const double mem_bw = ((in_rows * 0.25) + cap) *
-                          cost_model::kDefaultWeights.seq_row_scan * wscale *
-                          dfac;
+    double cpu = in_rows * std::log2(std::max(2.0, cap)) *
+                 cost_model::kDefaultWeights.sort_compare * wscale * dfac;
+    double mem_bw = ((in_rows * 0.25) + cap) *
+                    cost_model::kDefaultWeights.seq_row_scan * wscale * dfac;
+    // SharedTopKFence (`executor/pipeline_lowering.cpp`): direct FullScanPlan
+    // with all-column sort keys and a signed INT64/DATE/TIME leading key with
+    // binary collation filters rows at scan time using an atomic fence,
+    // reducing heap updates to O(K * (1 + ln(N / K))) and enabling TLCS
+    // ZoneMap block skipping when K << N.
+    if (cap > 0.0 && in_rows > 0.0 && cap < in_rows * 0.25 && !skeys.empty()) {
+      const PlanBase* unwrapped = child.get();
+      while (unwrapped != nullptr &&
+             unwrapped->NodeKind() == PlanKind::kRelationRename) {
+        const auto* rn = static_cast<const RelationRenamePlan*>(unwrapped);
+        unwrapped = rn->IsSharedCte() ? nullptr : rn->GetSource().get();
+      }
+      if (unwrapped != nullptr &&
+          unwrapped->NodeKind() == PlanKind::kFullScan) {
+        const auto* fscan = static_cast<const FullScanPlan*>(unwrapped);
+        bool all_direct = true;
+        int lead_off = -1;
+        for (size_t i = 0; i < skeys.size(); ++i) {
+          const int off = ColOff(skeys[i].expression, sc);
+          if (off < 0) {
+            all_direct = false;
+            break;
+          }
+          if (i == 0) {
+            lead_off = off;
+          }
+        }
+        if (all_direct && lead_off >= 0) {
+          const Column& lead_col = sc.GetColumn(ToSz(lead_off));
+          const VT lt = lead_col.Type();
+          if (!lead_col.IsUnsigned() &&
+              skeys[0].collation == Collation::kNone &&
+              (lt == VT::kInt64 || lt == VT::kDate || lt == VT::kTime)) {
+            const double pass_rows = std::min(
+                in_rows, cap * (1.0 + std::log(std::max(1.0, in_rows / cap))));
+            const double reject_rows = std::max(0.0, in_rows - pass_rows);
+            double zm_skip = 1.0;
+            if (const Table* tbl = fscan->ScanSource(); tbl != nullptr) {
+              if (const auto tlcs = tbl->GetBackingTlcsStore();
+                  tlcs != nullptr && tlcs->BlockCount() > 1) {
+                double clustering = 0.0;
+                const TS& fst = fscan->GetStats();
+                if (fst.IsMeasured() && ToSz(lead_off) < fst.Columns()) {
+                  clustering = std::clamp(
+                      fst.Column(ToSz(lead_off)).ClusteringStrength(), 0.0,
+                      1.0);
+                }
+                zm_skip = std::clamp(1.0 - ((0.15 + (0.45 * clustering)) *
+                                            (1.0 - (cap / in_rows))),
+                                     0.35, 1.0);
+              }
+            }
+            const double fenced_cpu =
+                ((pass_rows * std::log2(std::max(2.0, cap))) +
+                 (reject_rows * 0.15 * zm_skip)) *
+                cost_model::kDefaultWeights.sort_compare * wscale * dfac;
+            const double fenced_mem_bw =
+                ((in_rows * 0.25 * zm_skip) + cap) *
+                cost_model::kDefaultWeights.seq_row_scan * wscale * dfac;
+            if (fenced_cpu + fenced_mem_bw < cpu + mem_bw) {
+              cpu = fenced_cpu;
+              mem_bw = fenced_mem_bw;
+            }
+          }
+        }
+      }
+    }
     const double spill_io = SpillStreamCost(cap, m);
     const double total = cpu + mem_bw + spill_io;
     bd = {.startup = total,
@@ -9390,10 +10016,154 @@ Alts ImplAggregation(const RuleArgs& a) {
   const size_t agg_dop = EffectivePlannerDop(a.ctx, rows, rows >= 1024.0);
   const double agg_dfac =
       agg_dop <= 1 ? 1.0 : (1.0 / cost_model::ParallelSpeedup(agg_dop, 0.85));
-  const double agg_spill =
+  double agg_spill =
       SpillStreamCost(std::max(orows, distinct_state_rows), pl.memory);
-  const double agg_cpu =
+  double agg_cpu =
       (((rows * row_unit) + state_codec + partial_decode) * agg_dfac) + carg;
+  // GroupJoinFuse & SurrogateDim (`executor/pipeline_lowering.cpp`): when
+  // HashAggregate sits directly over an in-memory HashJoin and every group key
+  // resolves to a non-nested build-side column with matching collation, the
+  // executor indexes groups by dense build_row_id (GroupJoinFuse, when group
+  // keys equal unique build join keys) or a build-side compact uint32 surrogate
+  // dictionary (SurrogateDim). Applies to HashAggregatePlan only.
+  if (!gkeys.empty() && !has_distinct_agg && !has_noncompact_partial_mode) {
+    const PlanBase* unwrapped = in.get();
+    while (unwrapped != nullptr &&
+           unwrapped->NodeKind() == PlanKind::kRelationRename) {
+      const auto* rn = static_cast<const RelationRenamePlan*>(unwrapped);
+      unwrapped = rn->IsSharedCte() ? nullptr : rn->GetSource().get();
+    }
+    if (unwrapped != nullptr && unwrapped->NodeKind() == PlanKind::kProduct) {
+      const auto* pp = static_cast<const ProductPlan*>(unwrapped);
+      const JK jk = pp->Kind();
+      const bool join_kind_ok = jk == JK::kInner || jk == JK::kLeftOuter ||
+                                jk == JK::kRightOuter || jk == JK::kFullOuter;
+      if (join_kind_ok && pp->RightIndex() == nullptr &&
+          !pp->LeftKeys().empty() && !pp->PrefersBatchNestedLoop() &&
+          !pp->PrefersSemiReduction() &&
+          pp->GetHashJoinMode() != HashJoinMode::kHybrid &&
+          pp->Left() != nullptr && pp->Right() != nullptr) {
+        const bool bl = pp->BuildLeft();
+        const Plan& build_plan = bl ? pp->Left() : pp->Right();
+        const Plan& probe_plan = bl ? pp->Right() : pp->Left();
+        const Schema& bsc = build_plan->GetSchema();
+        const Schema& psc = probe_plan->GetSchema();
+        bool all_build_cols = true;
+        bool has_var_width = false;
+        std::vector<slot_t> gkey_bslots;
+        gkey_bslots.reserve(gkeys.size());
+        for (const Expr& k : gkeys) {
+          if (!IsCol(k)) {
+            all_build_cols = false;
+            break;
+          }
+          const int boff = bsc.Offset(AsCol(k));
+          if (boff < 0) {
+            all_build_cols = false;
+            break;
+          }
+          const Column& cdef = bsc.GetColumn(ToSz(boff));
+          const VT vt = cdef.Type();
+          if (vt == VT::kArray || vt == VT::kStruct) {
+            all_build_cols = false;
+            break;
+          }
+          if (CollationOfExpression(k, csc) !=
+              CollationOf(cdef.GetCollation())) {
+            all_build_cols = false;
+            break;
+          }
+          if (vt == VT::kVarChar || vt == VT::kBytes) {
+            has_var_width = true;
+          }
+          gkey_bslots.push_back(ToSlot(boff));
+        }
+        if (all_build_cols) {
+          const Cols& bkeys = bl ? pp->LeftKeys() : pp->RightKeys();
+          const Cols& pkeys = bl ? pp->RightKeys() : pp->LeftKeys();
+          bool group_join_fuse =
+              !pp->ResidualNote() &&
+              !rg::any_of(pp->KeyNullSafe(), std::identity{}) &&
+              !bkeys.empty() && bkeys.size() == pkeys.size() &&
+              gkeys.size() == bkeys.size();
+          if (group_join_fuse) {
+            std::vector<uint8_t> matched(bkeys.size(), 0);
+            for (size_t gi = 0; gi < gkey_bslots.size(); ++gi) {
+              const slot_t bslot = gkey_bslots[gi];
+              size_t ki = 0;
+              for (; ki < bkeys.size(); ++ki) {
+                if (bsc.Offset(bkeys[ki]) == static_cast<int>(bslot)) {
+                  break;
+                }
+              }
+              if (ki == bkeys.size() || matched[ki] != 0) {
+                group_join_fuse = false;
+                break;
+              }
+              const int poff = psc.Offset(pkeys[ki]);
+              if (poff < 0 ||
+                  CollationOf(psc.GetColumn(ToSz(poff)).GetCollation()) !=
+                      CollationOf(bsc.GetColumn(bslot).GetCollation())) {
+                group_join_fuse = false;
+                break;
+              }
+              matched[ki] = 1;
+            }
+            if (group_join_fuse) {
+              GroupId build_gid = c::kInvalidGroup;
+              const GroupId join_gid = ResolveChildGroup(a.m, ch, a.le, 0);
+              if (join_gid < a.m.GroupCount()) {
+                for (const LE& je : a.m.Get(join_gid).expressions) {
+                  if ((je.operation == LO::kJoin ||
+                       je.operation == LO::kOuterJoin) &&
+                      je.children.size() == 2) {
+                    const GroupId cand_gid =
+                        a.m.FindGroup(je.children[bl ? 0 : 1]);
+                    if (cand_gid < a.m.GroupCount() &&
+                        a.m.Get(cand_gid).logical_properties.IsUniqueOn([&] {
+                          StrSet ks;
+                          for (const CN& bk : bkeys) {
+                            ks.insert(bk.ToString());
+                            if (const int off = bsc.Offset(bk); off >= 0) {
+                              ks.insert(
+                                  bsc.GetColumn(ToSz(off)).Name().ToString());
+                            }
+                          }
+                          return ks;
+                        }())) {
+                      build_gid = cand_gid;
+                      break;
+                    }
+                  }
+                }
+              }
+              const BP build_bp{.plan = build_plan, .group = build_gid};
+              const bool build_unique =
+                  IsSideUniqueOnKeys(build_bp, bkeys, nullptr, &a.m);
+              if (!build_unique) {
+                group_join_fuse = false;
+              }
+            }
+          }
+          const double build_rows = ToD(build_plan->EmitRowCount());
+          const bool multi_or_var = gkeys.size() > 1 || has_var_width;
+          if (group_join_fuse) {
+            agg_cpu *= multi_or_var ? 0.55 : 0.65;
+            if (build_rows <= ToD(AggregateGroupCapacity(pl.memory))) {
+              agg_spill = 0.0;
+            }
+          } else if (build_rows >= 1.0 && build_rows < rows) {
+            const double sd_factor = multi_or_var ? 0.68 : 0.80;
+            const double dict_build = build_rows * 0.35 * agg_dfac;
+            const double cand_cpu = (agg_cpu * sd_factor) + dict_build;
+            if (cand_cpu < agg_cpu) {
+              agg_cpu = cand_cpu;
+            }
+          }
+        }
+      }
+    }
+  }
   const double hcost = agg_cpu + agg_spill;
   auto hash_plan = make_shared<HashAggregatePlan>(in, pl);
   const double emit_rows =

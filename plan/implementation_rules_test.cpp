@@ -16,6 +16,7 @@
 
 #include "common/constants.hpp"
 #include "common/join_kind.hpp"
+#include "common/platform/process.hpp"
 #include "common/random_string.hpp"
 #include "common/status_or.hpp"
 #include "common/test_util.hpp"
@@ -68,6 +69,7 @@
 #include "plan/window_plan.hpp"
 #include "table/table.hpp"
 #include "table/table_statistics.hpp"
+#include "table/tlcs_file.hpp"
 #include "type/column.hpp"
 #include "type/column_name.hpp"
 #include "type/row.hpp"
@@ -8116,6 +8118,503 @@ TEST_F(ImplementationRulesTest,
         static_cast<uint8_t>(JoinKind::kNullAwareAnti), naa_pred, false);
     EXPECT_TRUE(naa_alts.empty());
   }
+}
+
+TEST_F(ImplementationRulesTest,
+       ParachuteCboCostDiscountsTlcsFkBlockPruningAndFailsClosed) {
+  const std::string suffix = RandomString();
+  const std::string p_name = "para_p_" + suffix;
+  const std::string c_name = "para_c_" + suffix;
+  const Schema parent_sc(
+      p_name,
+      {Column("id", ValueType::kInt64, Constraint(Constraint::kPrimaryKey)),
+       Column("grp", ValueType::kInt64, Constraint(Constraint::kNotNull))});
+  const Schema child_sc(
+      c_name,
+      {Column("id", ValueType::kInt64, Constraint(Constraint::kNotNull)),
+       Column("p_id", ValueType::kInt64, Constraint(Constraint::kNotNull))});
+  {
+    TransactionContext wtx = db_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, p, db_->CreateTable(wtx, parent_sc));
+    ASSIGN_OR_ASSERT_FAIL(Table, c, db_->CreateTable(wtx, child_sc));
+    // 100 parents with grp == id / 10 (10 groups: 0..9).
+    for (int64_t i = 0; i < 100; ++i) {
+      ASSERT_SUCCESS(
+          p.Insert(wtx.txn_, Row({Value(i), Value(i / 10)})).GetStatus());
+    }
+    // 35,000 child rows (> RowPage::kMaxColumnarRows = 32,768) => 2 TLCS
+    // blocks: block 0 has grp in [1..9], block 1 has grp == 0, so `grp = 0`
+    // skips block 0 via Parachute block summaries.
+    for (int64_t i = 0; i < 35000; ++i) {
+      const int64_t pid = (i < 32768) ? (10 + (i % 90)) : (i % 10);
+      ASSERT_SUCCESS(
+          c.Insert(wtx.txn_, Row({Value(i), Value(pid)})).GetStatus());
+    }
+    ASSERT_SUCCESS(
+        db_->SetTableForeignKeys(wtx, c_name,
+                                 {TableForeignKey{.name = "fk_p",
+                                                  .child_columns = {"p_id"},
+                                                  .parent_table = p_name,
+                                                  .parent_columns = {"id"},
+                                                  .enforced = true}}));
+    ASSERT_SUCCESS(wtx.PreCommit());
+  }
+  {
+    TransactionContext stx = db_->BeginContext();
+    ASSERT_SUCCESS(db_->RefreshStatistics(stx, p_name));
+    ASSERT_SUCCESS(db_->RefreshStatistics(stx, c_name));
+    ASSERT_SUCCESS(db_->CompactTableToTlcs(stx, c_name, false, true, false));
+    ASSERT_SUCCESS(stx.PreCommit());
+  }
+
+  TransactionContext rtx = db_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, pt, rtx.GetTable(p_name));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, ct, rtx.GetTable(c_name));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, pst,
+                        rtx.GetStats(p_name));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, cst,
+                        rtx.GetStats(c_name));
+  ASSERT_NE(ct->GetBackingTlcsStore(), nullptr);
+  ASSERT_GT(ct->GetBackingTlcsStore()->BlockCount(), 1U);
+  ASSERT_TRUE(
+      ct->GetBackingTlcsStore()->HasAuxSection(TlcsFile::kAuxTagParachute));
+
+  auto hash_cost = [&](const std::shared_ptr<Table>& child_tbl,
+                       const Expression& parent_pred, double parent_rows) {
+    const Expression eq_pred = BinaryExpressionExp(
+        ColumnValueExp(ColumnName(c_name, "p_id")), BinaryOperation::kEquals,
+        ColumnValueExp(ColumnName(p_name, "id")));
+    Memo memo;
+    const GroupId gj =
+        memo.Build({c_name, p_name}, {{eq_pred, {c_name, p_name}}});
+    const GroupId gc = memo.FindGroup({c_name});
+    const GroupId gp = memo.FindGroup({p_name});
+    const Plan c_scan = std::make_shared<FullScanPlan>(*child_tbl, *cst);
+    Plan p_plan = std::make_shared<FullScanPlan>(*pt, *pst);
+    if (parent_pred) {
+      p_plan = std::make_shared<SelectionPlan>(p_plan, parent_pred);
+    }
+    const std::vector<BestPlan> kids{
+        BestPlan{.plan = c_scan, .estimated_rows = 6000.0, .group = gc},
+        BestPlan{.plan = p_plan, .estimated_rows = parent_rows, .group = gp}};
+    RuleContext rctx;
+    rctx.effective_dop = 1;
+    rctx.operator_memory_budget_bytes = size_t{64} << 20;
+    const auto alts =
+        FindRule("hash_join")
+            .Apply(memo, gj,
+                   LogicalExpression{.operation = LogicalOperator::kJoin,
+                                     .children = {gc, gp},
+                                     .predicate = eq_pred},
+                   kids, PhysicalProperties{}, rctx);
+    EXPECT_FALSE(alts.empty());
+    return alts[0].local_cost;
+  };
+
+  const Expression selective_pred = BinaryExpressionExp(
+      ColumnValueExp(ColumnName(p_name, "grp")), BinaryOperation::kEquals,
+      ConstantValueExp(Value(int64_t{0})));
+  const Expression high_sel_skip_pred = BinaryExpressionExp(
+      ColumnValueExp(ColumnName(p_name, "grp")),
+      BinaryOperation::kGreaterThanEquals, ConstantValueExp(Value(int64_t{1})));
+  const Expression broad_pred = BinaryExpressionExp(
+      ColumnValueExp(ColumnName(p_name, "grp")),
+      BinaryOperation::kGreaterThanEquals, ConstantValueExp(Value(int64_t{0})));
+
+  // Drop FK metadata on a shallow copy to confirm fail-closed invariance.
+  auto ct_no_fk = std::make_shared<Table>(*ct);
+  ct_no_fk->SetForeignKeys({});
+
+  // 1. High-selectivity filter (grp = 0): DF fires on both, and Parachute
+  //    block pruning adds calibrated TLCS skip savings on top of DF.
+  const double with_para_and_df = hash_cost(ct, selective_pred, 10.0);
+  const double df_only_no_fk = hash_cost(ct_no_fk, selective_pred, 10.0);
+  // 2. Moderate filter (grp >= 1, 90% rows -> DF off, skips block 1):
+  //    Parachute still discounts block skipping cleanly.
+  const double with_para_no_df = hash_cost(ct, high_sel_skip_pred, 90.0);
+  const double no_para_no_df = hash_cost(ct_no_fk, high_sel_skip_pred, 90.0);
+  // 3. Broad filter (grp >= 0, 0 blocks skipped): Parachute adds 0 credit.
+  const double no_block_skip = hash_cost(ct, broad_pred, 100.0);
+  const double no_block_skip_no_fk = hash_cost(ct_no_fk, broad_pred, 100.0);
+
+  EXPECT_LT(with_para_and_df, df_only_no_fk);
+  EXPECT_LT(with_para_no_df, no_para_no_df);
+  EXPECT_DOUBLE_EQ(no_block_skip, no_block_skip_no_fk);
+  ASSERT_SUCCESS(rtx.Abort());
+}
+
+TEST_F(ImplementationRulesTest,
+       RptTransferCboCostDiscountsMultiJoinProbeSubtreeAndFailsClosed) {
+  auto make_stats = [](const Schema& sc, size_t rows,
+                       const std::vector<size_t>& ndvs) {
+    TableStatistics ts(sc);
+    std::vector<ColumnStats> cols;
+    cols.reserve(sc.ColumnCount());
+    for (size_t i = 0; i < sc.ColumnCount(); ++i) {
+      cols.push_back(ColumnStats::FromRawParts(sc.GetColumn(i).Type(), rows, 0,
+                                               ndvs[i], {}, {}, {}, {}, 0.0));
+    }
+    ts.Assign(rows, std::move(cols));
+    return ts;
+  };
+
+  const Schema sf(
+      "rf", {Column("k1", ValueType::kInt64), Column("k2", ValueType::kInt64),
+             Column("iv", ValueType::kInterval)});
+  const Schema sd1("rd1", {Column("id", ValueType::kInt64)});
+  const Schema sd2("rd2", {Column("id", ValueType::kInt64),
+                           Column("iv", ValueType::kInterval)});
+  std::vector<std::shared_ptr<Table>> owned_tables;
+  auto dummy_scan = [&](const Schema& sc, size_t rows,
+                        const std::vector<size_t>& ndvs) -> Plan {
+    const std::string name = std::string(sc.Name()) + "_" + RandomString();
+    TransactionContext tx = db_->BeginContext();
+    std::vector<Column> cols;
+    cols.reserve(sc.ColumnCount());
+    for (size_t i = 0; i < sc.ColumnCount(); ++i) {
+      cols.push_back(sc.GetColumn(i));
+    }
+    Schema phys(name, std::move(cols));
+    auto t = db_->CreateTable(tx, phys);
+    EXPECT_SUCCESS(t.GetStatus());
+    EXPECT_SUCCESS(tx.PreCommit());
+    auto tbl = std::make_shared<Table>(t.Value());
+    owned_tables.push_back(tbl);
+    auto st = make_stats(phys, rows, ndvs);
+    return std::make_shared<RelationRenamePlan>(
+        std::make_shared<FullScanPlan>(*tbl, st), std::string(sc.Name()), name);
+  };
+
+  const Plan pf = dummy_scan(sf, 100000, {10000, 10000, 10000});
+  const Plan pd1 = dummy_scan(sd1, 10000, {10000});
+  const Plan pd2 = dummy_scan(sd2, 6000, {6000, 6000});
+
+  const Plan inner_join = std::make_shared<ProductPlan>(
+      pf, std::vector<ColumnName>{ColumnName("rf", "k1")}, pd1,
+      std::vector<ColumnName>{ColumnName("rd1", "id")}, HashJoinMode::kInMemory,
+      JoinKind::kInner, size_t{100000});
+
+  auto run_top_join = [&](const Plan& probe_plan, const std::string& pcol,
+                          const std::string& bcol, size_t budget_bytes) {
+    const Expression eq = BinaryExpressionExp(
+        ColumnValueExp(ColumnName("rf", pcol)), BinaryOperation::kEquals,
+        ColumnValueExp(ColumnName("rd2", bcol)));
+    Memo memo;
+    const GroupId gj = memo.Build({"rf", "rd1", "rd2"}, {{eq, {"rf", "rd2"}}});
+    const GroupId gp = memo.EnsureDerivedGroup({"rf", "rd1"}, "inner");
+    const GroupId gb = memo.FindGroup({"rd2"});
+    const std::vector<BestPlan> kids{
+        BestPlan{.plan = probe_plan, .estimated_rows = 100000.0, .group = gp},
+        BestPlan{.plan = pd2, .estimated_rows = 6000.0, .group = gb}};
+    RuleContext rctx;
+    rctx.effective_dop = 1;
+    rctx.operator_memory_budget_bytes = budget_bytes;
+    const auto alts =
+        FindRule("hash_join")
+            .Apply(memo, gj,
+                   LogicalExpression{.operation = LogicalOperator::kJoin,
+                                     .children = {gp, gb},
+                                     .predicate = eq},
+                   kids, PhysicalProperties{}, rctx);
+    EXPECT_FALSE(alts.empty());
+    return alts[0].local_cost;
+  };
+
+  const char* prev_rpt = platform::GetEnv("TINYLAMB_DISABLE_RPT");
+  const std::optional<std::string> saved_rpt =
+      prev_rpt ? std::optional<std::string>(prev_rpt) : std::nullopt;
+  struct RestoreRpt {
+    std::optional<std::string> saved;
+    ~RestoreRpt() {
+      if (saved.has_value()) {
+        platform::SetEnv("TINYLAMB_DISABLE_RPT", saved->c_str(), 1);
+      } else {
+        platform::UnsetEnv("TINYLAMB_DISABLE_RPT");
+      }
+    }
+  } restore_rpt{saved_rpt};
+
+  platform::UnsetEnv("TINYLAMB_DISABLE_RPT");
+  const double with_rpt =
+      run_top_join(inner_join, "k2", "id", size_t{64} << 20);
+  const double interval_with_rpt =
+      run_top_join(inner_join, "iv", "iv", size_t{64} << 20);
+  const double single_hop_with_rpt =
+      run_top_join(pf, "k2", "id", size_t{64} << 20);
+
+  platform::SetEnv("TINYLAMB_DISABLE_RPT", "1", 1);
+  const double without_rpt =
+      run_top_join(inner_join, "k2", "id", size_t{64} << 20);
+  const double interval_without_rpt =
+      run_top_join(inner_join, "iv", "iv", size_t{64} << 20);
+  const double single_hop_without_rpt =
+      run_top_join(pf, "k2", "id", size_t{64} << 20);
+
+  // Multi-join probe subtree receives RPT credit when enabled.
+  EXPECT_LT(with_rpt, without_rpt);
+  // Fail-closed: INTERVAL keys and 2-way (non-multi-join) probes get 0 credit.
+  EXPECT_DOUBLE_EQ(interval_with_rpt, interval_without_rpt);
+  EXPECT_DOUBLE_EQ(single_hop_with_rpt, single_hop_without_rpt);
+}
+
+TEST_F(ImplementationRulesTest,
+       GroupJoinFuseAndSurrogateDimCboCostInImplAggregation) {
+  const std::string suffix = RandomString();
+  TransactionContext tx = db_->BeginContext();
+  const Schema fact_sc(
+      "gj_f_" + suffix,
+      {Column("dim_id", ValueType::kInt64, Constraint(Constraint::kNotNull)),
+       Column("tag", ValueType::kVarChar),
+       Column("val", ValueType::kInt64, Constraint(Constraint::kNotNull))});
+  const Schema dim_sc(
+      "gj_d_" + suffix,
+      {Column("id", ValueType::kInt64, Constraint(Constraint::kPrimaryKey)),
+       Column("cat", ValueType::kVarChar), Column("arr", ValueType::kArray)});
+  ASSIGN_OR_ASSERT_FAIL(Table, ft, db_->CreateTable(tx, fact_sc));
+  ASSIGN_OR_ASSERT_FAIL(Table, dt, db_->CreateTable(tx, dim_sc));
+  ASSERT_SUCCESS(tx.PreCommit());
+
+  auto make_stats = [](const Schema& sc, size_t rows,
+                       const std::vector<size_t>& ndvs) {
+    TableStatistics ts(sc);
+    std::vector<ColumnStats> cols;
+    cols.reserve(sc.ColumnCount());
+    for (size_t i = 0; i < sc.ColumnCount(); ++i) {
+      cols.push_back(ColumnStats::FromRawParts(sc.GetColumn(i).Type(), rows, 0,
+                                               ndvs[i], {}, {}, {}, {}, 0.0));
+    }
+    ts.Assign(rows, std::move(cols));
+    return ts;
+  };
+  const Plan f_scan = std::make_shared<RelationRenamePlan>(
+      std::make_shared<FullScanPlan>(
+          ft, make_stats(fact_sc, 100000, {1000, 1000, 100000})),
+      "f", std::string(fact_sc.Name()));
+  const Plan d_scan = std::make_shared<RelationRenamePlan>(
+      std::make_shared<FullScanPlan>(
+          dt, make_stats(dim_sc, 1000, {1000, 1000, 10})),
+      "d", std::string(dim_sc.Name()));
+
+  auto make_join = [&](HashJoinMode mode) {
+    return std::make_shared<ProductPlan>(
+        f_scan, std::vector<ColumnName>{ColumnName("f", "dim_id")}, d_scan,
+        std::vector<ColumnName>{ColumnName("d", "id")}, mode, JoinKind::kInner,
+        size_t{100000});
+  };
+  const Plan hj_mem = make_join(HashJoinMode::kInMemory);
+  const Plan hj_hyb = make_join(HashJoinMode::kHybrid);
+
+  auto agg_cost = [&](const Plan& child, const ColumnName& gcol,
+                      double in_rows) {
+    Memo memo;
+    const GroupId gj = memo.Build({"f", "d"});
+    const GroupId ga = memo.EnsureDerivedGroup({"f", "d"}, "agg");
+    LogicalExpression le{
+        .operation = LogicalOperator::kAggregation,
+        .children = {gj},
+        .target_list = {
+            NamedExpression("k", ColumnValueExp(gcol)),
+            NamedExpression(
+                "s", AggregateExpressionExp(
+                         AggregationType::kSum,
+                         ColumnValueExp(ColumnName("f", "val")), false))},
+        .grouping_sets = {ColumnValueExp(gcol)}};
+    RuleContext rctx;
+    rctx.effective_dop = 1;
+    rctx.operator_memory_budget_bytes = size_t{64} << 20;
+    const auto alts =
+        FindRule("aggregation")
+            .Apply(memo, ga, le,
+                   {BestPlan{
+                       .plan = child, .estimated_rows = in_rows, .group = gj}},
+                   PhysicalProperties{}, rctx);
+    EXPECT_FALSE(alts.empty());
+    return alts[0].local_cost;
+  };
+
+  // All 3 columns have NDV=1,000 so base HashAgg costs are identical:
+  // - d.id (unique build join key): GroupJoinFuse (0.65x).
+  // - d.cat (build-side VARCHAR non-join key): SurrogateDim (0.68x + build).
+  // - f.tag (probe-side VARCHAR): plain HashAggregate (1.0x).
+  const double fuse_cost = agg_cost(hj_mem, ColumnName("d", "id"), 100000.0);
+  const double surr_cost = agg_cost(hj_mem, ColumnName("d", "cat"), 100000.0);
+  const double probe_cost = agg_cost(hj_mem, ColumnName("f", "tag"), 100000.0);
+  const double hybrid_id_cost =
+      agg_cost(hj_hyb, ColumnName("d", "id"), 100000.0);
+  const double hybrid_cat_cost =
+      agg_cost(hj_hyb, ColumnName("d", "cat"), 100000.0);
+  const double arr_cost = agg_cost(hj_mem, ColumnName("d", "arr"), 100000.0);
+
+  EXPECT_LT(fuse_cost, surr_cost);
+  EXPECT_LT(surr_cost, probe_cost);
+  // Fail-closed: hybrid spilling HashJoin and ARRAY keys receive no discount.
+  EXPECT_DOUBLE_EQ(hybrid_id_cost, probe_cost);
+  EXPECT_DOUBLE_EQ(hybrid_cat_cost, probe_cost);
+  EXPECT_DOUBLE_EQ(arr_cost, probe_cost);
+}
+
+TEST_F(ImplementationRulesTest,
+       TopKFenceCboCostDiscountsDirectIntFullScanAndFailsClosed) {
+  const std::string suffix = RandomString();
+  TransactionContext tx = db_->BeginContext();
+  Column u_col("u", ValueType::kInt64);
+  u_col.SetUnsigned(true);
+  const Schema sc("tkf_" + suffix, {Column("k", ValueType::kInt64), u_col,
+                                    Column("s", ValueType::kVarChar)});
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_->CreateTable(tx, sc));
+  ASSERT_SUCCESS(tx.PreCommit());
+
+  TableStatistics st(sc);
+  st.Assign(100000, {ColumnStats::FromRawParts(ValueType::kInt64, 100000, 0,
+                                               100000, {}, {}, {}, {}, 0.0),
+                     ColumnStats::FromRawParts(ValueType::kInt64, 100000, 0,
+                                               100000, {}, {}, {}, {}, 0.0),
+                     ColumnStats::FromRawParts(ValueType::kVarChar, 100000, 0,
+                                               100000, {}, {}, {}, {}, 0.0)});
+  const Plan fscan = std::make_shared<FullScanPlan>(tbl, st);
+  const Plan filtered = std::make_shared<SelectionPlan>(
+      fscan, BinaryExpressionExp(ColumnValueExp(ColumnName(sc.Name(), "k")),
+                                 BinaryOperation::kGreaterThan,
+                                 ConstantValueExp(Value(int64_t{0}))));
+
+  auto topn_cost = [&](const Plan& child, const std::string& col,
+                       bool with_ties = false) {
+    Memo memo;
+    const GroupId g = memo.Build({std::string(sc.Name())});
+    LogicalExpression le{.operation = LogicalOperator::kTopN,
+                         .children = {g},
+                         .target_list = {NamedExpression(
+                             col, ColumnValueExp(ColumnName(sc.Name(), col)))},
+                         .sort_ascending = {true},
+                         .limit_count = size_t{10},
+                         .with_ties = with_ties};
+    RuleContext rctx;
+    rctx.effective_dop = 1;
+    rctx.operator_memory_budget_bytes = size_t{64} << 20;
+    const auto alts = FindRule("topn").Apply(
+        memo, g, le,
+        {BestPlan{.plan = child, .estimated_rows = 100000.0, .group = g}},
+        PhysicalProperties{}, rctx);
+    EXPECT_FALSE(alts.empty());
+    return alts[0].local_cost;
+  };
+
+  const double direct_int = topn_cost(fscan, "k");
+  const double filtered_int = topn_cost(filtered, "k");
+  const double direct_uint = topn_cost(fscan, "u");
+  const double direct_str = topn_cost(fscan, "s");
+  const double with_ties = topn_cost(fscan, "k", /*with_ties=*/true);
+
+  EXPECT_LT(direct_int, filtered_int);
+  EXPECT_LT(direct_int, direct_uint);
+  EXPECT_LT(direct_int, direct_str);
+  EXPECT_LT(direct_int, with_ties);
+  // Unsigned and filtered fail closed to the exact same unfenced formula.
+  EXPECT_DOUBLE_EQ(filtered_int, direct_uint);
+}
+
+TEST_F(ImplementationRulesTest,
+       DiamondHardenedJoinCboCostUsesInnerProbeRowsOnFanout) {
+  const std::string suffix = RandomString();
+  const std::string a_name = "dhj_a_" + suffix;
+  const std::string b_name = "dhj_b_" + suffix;
+  const std::string c_name = "dhj_c_" + suffix;
+  const Schema sa(a_name, {Column("id", ValueType::kInt64),
+                           Column("bk", ValueType::kInt64)});
+  const Schema sb(b_name, {Column("ak", ValueType::kInt64),
+                           Column("ck", ValueType::kInt64)});
+  const Schema sc(
+      c_name, {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  {
+    TransactionContext tx = db_->BeginContext();
+    ASSERT_SUCCESS(db_->CreateTable(tx, sa).GetStatus());
+    ASSERT_SUCCESS(db_->CreateTable(tx, sb).GetStatus());
+    ASSERT_SUCCESS(db_->CreateTable(tx, sc).GetStatus());
+    ASSERT_SUCCESS(db_->CreateIndex(tx, c_name, IndexSchema("idx_c_k", {0})));
+    ASSERT_SUCCESS(tx.PreCommit());
+  }
+
+  auto make_stats = [](const Schema& s, size_t rows,
+                       const std::vector<size_t>& ndvs) {
+    TableStatistics ts(s);
+    std::vector<ColumnStats> cols;
+    cols.reserve(s.ColumnCount());
+    for (size_t i = 0; i < s.ColumnCount(); ++i) {
+      cols.push_back(ColumnStats::FromRawParts(s.GetColumn(i).Type(), rows, 0,
+                                               ndvs[i], {}, {}, {}, {}, 0.0));
+    }
+    ts.Assign(rows, std::move(cols));
+    return std::make_shared<TableStatistics>(std::move(ts));
+  };
+
+  TransactionContext rtx = db_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, ta, rtx.GetTable(a_name));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tb, rtx.GetTable(b_name));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tc, rtx.GetTable(c_name));
+  const auto sta = make_stats(sa, 1000, {1000, 100});
+  const auto stb = make_stats(sb, 5000, {100, 1000});
+  const auto stc = make_stats(sc, 10000, {10000, 10000});
+
+  const Plan pa = std::make_shared<FullScanPlan>(*ta, *sta);
+  const Plan pb = std::make_shared<FullScanPlan>(*tb, *stb);
+  const Plan pc = std::make_shared<FullScanPlan>(*tc, *stc);
+  // Inner right-built HashJoin expands 1,000 rows of A into 50,000 rows.
+  auto make_inner = [&](HashJoinMode mode) {
+    auto p = std::make_shared<ProductPlan>(
+        pa, std::vector<ColumnName>{ColumnName(a_name, "bk")}, pb,
+        std::vector<ColumnName>{ColumnName(b_name, "ak")}, mode,
+        JoinKind::kInner, size_t{50000});
+    // Force right-build (build B, probe A).
+    p->SetBuildSideRowHints(50000, 5000);
+    return p;
+  };
+  const Plan inner_mem = make_inner(HashJoinMode::kInMemory);
+  const Plan inner_hyb = make_inner(HashJoinMode::kHybrid);
+  ASSERT_FALSE(static_cast<const ProductPlan*>(inner_mem.get())->BuildLeft());
+
+  auto idx_join_cost = [&](const Plan& left_plan, const ColumnName& probe_col) {
+    const Expression eq =
+        BinaryExpressionExp(ColumnValueExp(probe_col), BinaryOperation::kEquals,
+                            ColumnValueExp(ColumnName(c_name, "k")));
+    Memo memo;
+    const GroupId gj = memo.Build({a_name, b_name, c_name},
+                                  {{eq, {probe_col.schema, c_name}}});
+    const GroupId gl = memo.EnsureDerivedGroup({a_name, b_name}, "ab");
+    const GroupId gc = memo.FindGroup({c_name});
+    RuleContext rctx;
+    rctx.effective_dop = 1;
+    rctx.operator_memory_budget_bytes = size_t{64} << 20;
+    rctx.tables = {{c_name, tc}};
+    rctx.statistics = {{c_name, stc}};
+    const auto alts =
+        FindRule("index_join")
+            .Apply(
+                memo, gj,
+                LogicalExpression{.operation = LogicalOperator::kJoin,
+                                  .children = {gl, gc},
+                                  .predicate = eq},
+                {BestPlan{
+                     .plan = left_plan, .estimated_rows = 50000.0, .group = gl},
+                 BestPlan{.plan = pc, .estimated_rows = 10000.0, .group = gc}},
+                PhysicalProperties{}, rctx);
+    EXPECT_FALSE(alts.empty());
+    return alts[0].local_cost;
+  };
+
+  // Probe key from inner probe side (a.id): DHJ probes 1,000 rows instead of
+  // 50,000!
+  const double dhj_cost = idx_join_cost(inner_mem, ColumnName(a_name, "id"));
+  // Probe key from inner build side (b.ck): DHJ inapplicable, probes 50,000.
+  const double non_dhj_build_key =
+      idx_join_cost(inner_mem, ColumnName(b_name, "ck"));
+  // Hybrid inner HashJoin: DHJ inapplicable (fail-closed).
+  const double non_dhj_hybrid =
+      idx_join_cost(inner_hyb, ColumnName(a_name, "id"));
+
+  EXPECT_LT(dhj_cost, non_dhj_build_key * 0.25);
+  EXPECT_LT(dhj_cost, non_dhj_hybrid * 0.25);
+  EXPECT_DOUBLE_EQ(non_dhj_build_key, non_dhj_hybrid);
+  ASSERT_SUCCESS(rtx.Abort());
 }
 
 }  // namespace
