@@ -1400,8 +1400,13 @@ std::optional<std::string> ProjectionOutputName(const NamedExpression& ne) {
   return std::nullopt;
 }
 
-// SPJ views replace a projection over a pure SPJ subtree, recomputing its
-// target list over the view.
+// SPJ views replace (a) a projection over a pure SPJ subtree, recomputing its
+// target list over the view, and (b) an inner-join group covering exactly the
+// view's tables, exposing every column the group's scans would emit
+// (`RuleContext::scan_projections`) under the same `alias.column` names, so
+// any extra tables of the query join above the view (back-join
+// compensation). Single-relation groups are never replaced: their scan filter
+// may still grow after injection and a derived plan ignores group filters.
 bool TryInjectSpjForCandidate(Memo& memo, GroupId gid,
                               const LogicalExpression& le,
                               const MatViewCandidate& cand, RuleContext& rctx) {
@@ -1437,6 +1442,43 @@ bool TryInjectSpjForCandidate(Memo& memo, GroupId gid,
         return false;
       }
       outputs.emplace_back(*name, ne.expression);
+    }
+  } else if (le.operation == LogicalOperator::kJoin) {
+    if (!grp.tag.empty() || grp.relations.size() < 2 ||
+        grp.expressions.empty() ||
+        grp.expressions[0].operation != LogicalOperator::kJoin ||
+        !ExtractSpjgFromGroup(memo, gid, rctx, &q_spjg, &seen_aliases, 0)) {
+      return false;
+    }
+    for (const auto& [alias, phys] : q_spjg.tables) {
+      (void)phys;
+      const auto tit = rctx.tables.find(alias);
+      if (tit == rctx.tables.end() || tit->second == nullptr) {
+        return false;
+      }
+      std::vector<std::string> cols;
+      if (const auto pit = rctx.scan_projections.find(alias);
+          pit != rctx.scan_projections.end()) {
+        for (const NamedExpression& ne : pit->second) {
+          if (!ne.expression ||
+              ne.expression->Type() != TypeTag::kColumnValue) {
+            return false;
+          }
+          cols.push_back(ne.expression->AsColumnValue().GetColumnName().name);
+        }
+      } else {
+        const Schema& sc = tit->second->GetSchema();
+        for (size_t i = 0; i < sc.ColumnCount(); ++i) {
+          cols.push_back(sc.GetColumn(i).Name().name);
+        }
+      }
+      for (const std::string& c : cols) {
+        outputs.emplace_back(alias + "." + c,
+                             ColumnValueExp(ColumnName(alias, c)));
+      }
+    }
+    if (outputs.empty()) {
+      return false;
     }
   } else {
     return false;
@@ -1495,7 +1537,8 @@ size_t InjectMatViewAlternatives(
       for (GroupId ch : le.children) {
         stack.push_back(ch);
       }
-      const bool spj_site = le.operation == LogicalOperator::kProjection;
+      const bool spj_site = le.operation == LogicalOperator::kProjection ||
+                            (ei == 0 && le.operation == LogicalOperator::kJoin);
       for (const MatViewCandidate& cand : candidates) {
         if ((le.operation == LogicalOperator::kAggregation &&
              TryInjectForCandidate(memo, gid, le, cand, rctx)) ||

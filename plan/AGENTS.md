@@ -270,7 +270,14 @@ Wave 10, resolving V4 layering debt).
   Grouped views are injected into `kAggregation` groups (compensating filter
   plus rollup); SPJ views (no GROUP BY / aggregate; their plain column outputs
   are listed in `group_by_cols`) into `kProjection` groups over a pure SPJ
-  subtree, recomputing the target list over the view's columns. Every
+  subtree, recomputing the target list over the view's columns, and into
+  untagged multi-relation inner-join groups covering exactly the view's
+  tables, exposing every column those scans would emit
+  (`RuleContext::scan_projections`) as `alias.column`, so a query's extra
+  tables join above the view (back-join compensation; a view missing a needed
+  join key or column is not used). Single-relation groups are never replaced
+  (their scan filter can still grow, and a derived plan ignores group
+  filters). Every
   query column must resolve to a view column of the identical type,
   signedness, collation and NUMERIC parameters. MV residual containment is exact-expression match or `SargSet` containment
   (query search arguments on the MV column's equi-join class ⊆ the MV range;

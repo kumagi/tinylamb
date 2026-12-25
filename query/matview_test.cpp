@@ -1277,4 +1277,107 @@ TEST_F(MaterializedViewTest, SpjViewMatchesWithCompensation) {
   EXPECT_EQ(Run(probes[0].sql), stale);
 }
 
+// Back-join compensation: a query joining tables beyond an SPJ view's uses the
+// view for the covered join and joins the extra tables above it, provided the
+// view exposes every column the covered scans would emit (join keys
+// included). Bag semantics hold for duplicate extra matches.
+TEST_F(MaterializedViewTest, SpjViewBackJoinsExtraTables) {
+  Run("CREATE TABLE mvb_dim (id INT64 PRIMARY KEY, region INT64 NOT NULL);");
+  Run("CREATE TABLE mvb_fact (id INT64 PRIMARY KEY, d_id INT64 NOT NULL, "
+      "amt INT64);");
+  Run("CREATE TABLE mvb_extra (id INT64 PRIMARY KEY, f_id INT64, x INT64);");
+  std::string ins = "INSERT INTO mvb_dim VALUES ";
+  for (int i = 0; i < 8; ++i) {
+    if (i > 0) ins += ", ";
+    ins += "(" + std::to_string(i) + ", " + std::to_string(i % 4) + ")";
+  }
+  Run(ins + ";");
+  ins = "INSERT INTO mvb_fact VALUES ";
+  for (int i = 0; i < 300; ++i) {
+    if (i > 0) ins += ", ";
+    ins += "(" + std::to_string(i) + ", " + std::to_string(i % 9) + ", " +
+           (i % 11 == 0 ? std::string("NULL") : std::to_string(i % 23)) + ")";
+  }
+  Run(ins + ";");
+  ins = "INSERT INTO mvb_extra VALUES ";
+  for (int i = 0; i < 40; ++i) {
+    if (i > 0) ins += ", ";
+    // Several extra rows per fact row, some unmatched, some NULL keys.
+    ins += "(" + std::to_string(i) + ", " +
+           (i % 10 == 9 ? std::string("NULL") : std::to_string((i * 7) % 60)) +
+           ", " + std::to_string(i) + ")";
+  }
+  Run(ins + ";");
+  Run("ANALYZE TABLE mvb_dim;");
+  Run("ANALYZE TABLE mvb_fact;");
+  Run("ANALYZE TABLE mvb_extra;");
+  struct Probe {
+    std::string mv;
+    std::string sql;
+    bool expect_mv;
+  };
+  const std::string from =
+      "FROM mvb_fact f JOIN mvb_dim d ON f.d_id = d.id "
+      "JOIN mvb_extra e ON e.f_id = f.id ";
+  const std::vector<Probe> probes = {
+      {"mvb_spj",
+       "SELECT f.id, f.amt, d.region, e.x " + from +
+           "WHERE d.region >= 2 ORDER BY f.id, e.x",
+       true},
+      {"mvb_spj",
+       "SELECT d.region, COUNT(*) AS c, SUM(e.x) AS sx " + from +
+           "WHERE d.region >= 1 AND e.x > 3 GROUP BY d.region "
+           "ORDER BY d.region",
+       true},
+      {"mvb_spj",
+       "SELECT f.id, e.x " + from + "WHERE d.region >= 0 ORDER BY f.id, e.x",
+       false},
+      // An aggregate directly over the covered join (no projection between)
+      // uses the view through the replaced join group.
+      {"mvb_spj",
+       "SELECT d.region, SUM(f.amt) AS s, COUNT(*) AS c FROM mvb_fact f "
+       "JOIN mvb_dim d ON f.d_id = d.id WHERE d.region IN (1, 3) "
+       "GROUP BY d.region ORDER BY d.region",
+       true},
+      // The view without f.id cannot feed the join with mvb_extra.
+      {"mvb_nokey",
+       "SELECT f.amt, e.x FROM mvb_fact f JOIN mvb_dim d ON f.d_id = d.id "
+       "JOIN mvb_extra e ON e.x = f.amt WHERE d.region >= 2 "
+       "ORDER BY f.amt, e.x",
+       true},
+      {"mvb_nokey",
+       "SELECT f.amt, e.x " + from + "WHERE d.region >= 2 ORDER BY f.amt, e.x",
+       false},
+  };
+  std::vector<std::vector<Row>> expected;
+  expected.reserve(probes.size());
+  for (const Probe& p : probes) {
+    expected.push_back(Run(p.sql));
+  }
+
+  Run("CREATE MATERIALIZED VIEW mvb_spj AS SELECT f.id, f.d_id, f.amt, "
+      "d.id AS did, d.region FROM mvb_fact f JOIN mvb_dim d ON f.d_id = d.id "
+      "WHERE d.region >= 1;");
+  Run("CREATE MATERIALIZED VIEW mvb_nokey AS SELECT f.d_id, f.amt, "
+      "d.id AS did, d.region FROM mvb_fact f JOIN mvb_dim d ON f.d_id = d.id "
+      "WHERE d.region >= 2;");
+  ASSERT_EQ(context_->PreCommit(), Status::kSuccess);
+  context_ = std::make_unique<TransactionContext>(database_->BeginContext());
+
+  for (size_t i = 0; i < probes.size(); ++i) {
+    const std::string ex = Explain(probes[i].sql);
+    EXPECT_EQ(ex.find(probes[i].mv) != std::string::npos, probes[i].expect_mv)
+        << probes[i].sql << "\n"
+        << ex;
+    if (probes[i].expect_mv) {
+      EXPECT_EQ(ex.find("mvb_fact"), std::string::npos) << ex;
+      EXPECT_EQ(ex.find("mvb_extra") != std::string::npos,
+                probes[i].sql.find("mvb_extra") != std::string::npos)
+          << ex;
+    }
+    EXPECT_EQ(Run(probes[i].sql), expected[i]) << probes[i].sql;
+  }
+  EXPECT_FALSE(expected[0].empty());
+}
+
 }  // namespace tinylamb
