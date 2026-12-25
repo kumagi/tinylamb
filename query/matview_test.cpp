@@ -1110,4 +1110,85 @@ TEST_F(MaterializedViewTest, SargSetContainmentAcrossExactDomains) {
   }
 }
 
+// AVG(x) derives from the MV's SUM(x) / COUNT(x) with native typing (NUMERIC
+// stays NUMERIC, DOUBLE stays DOUBLE), NULL for all-NULL groups and empty
+// global input, and a SUM/COUNT re-aggregation for coarser groupings. INT64
+// (int128-rounded native AVG) and DOUBLE rollups (re-added rounded sums) fail
+// closed.
+TEST_F(MaterializedViewTest, AvgDerivesFromSumAndCount) {
+  Run("CREATE TABLE mva_t (id INT64 PRIMARY KEY, g INT64 NOT NULL, "
+      "h INT64 NOT NULL, n NUMERIC, d DOUBLE, i INT64, nn NUMERIC NOT NULL);");
+  std::string ins = "INSERT INTO mva_t VALUES ";
+  for (int i = 0; i < 60; ++i) {
+    const int g = i % 4;
+    const int h = i % 3;
+    const bool all_null = g == 3 && h == 0;
+    if (i > 0) ins += ", ";
+    ins += "(" + std::to_string(i) + ", " + std::to_string(g) + ", " +
+           std::to_string(h) + ", " +
+           (all_null || i % 5 == 0
+                ? std::string("NULL")
+                : "NUMERIC '" + std::to_string(i * 7) + ".125'") +
+           ", " +
+           (all_null || i % 7 == 0 ? std::string("NULL")
+                                   : std::to_string(i) + ".1") +
+           ", " + std::to_string(i * 1000003) + ", NUMERIC '" +
+           std::to_string(i % 11) + ".3')";
+  }
+  Run(ins + ";");
+  struct Probe {
+    std::string sql;
+    bool expect_mv;
+  };
+  const std::vector<Probe> probes = {
+      {"SELECT g, h, AVG(n) AS an, AVG(d) AS ad FROM mva_t GROUP BY g, h "
+       "ORDER BY g, h",
+       true},
+      {"SELECT g, AVG(n) AS an, SUM(n) AS sn, COUNT(*) AS c FROM mva_t "
+       "GROUP BY g ORDER BY g",
+       true},
+      {"SELECT AVG(n) AS an FROM mva_t", true},
+      {"SELECT AVG(n) AS an, COUNT(*) AS c FROM mva_t WHERE g >= 99", true},
+      {"SELECT g, h, AVG(nn) AS ann FROM mva_t WHERE h >= 1 GROUP BY g, h "
+       "ORDER BY g, h",
+       true},
+      {"SELECT g, AVG(d) AS ad FROM mva_t GROUP BY g ORDER BY g", false},
+      {"SELECT g, h, AVG(i) AS ai FROM mva_t GROUP BY g, h ORDER BY g, h",
+       false},
+  };
+  std::vector<std::vector<Row>> expected;
+  expected.reserve(probes.size());
+  for (const Probe& p : probes) {
+    expected.push_back(Run(p.sql));
+  }
+
+  Run("CREATE MATERIALIZED VIEW mva_mv AS SELECT g, h, SUM(n) AS sn, "
+      "COUNT(n) AS cn, SUM(d) AS sd, COUNT(d) AS cd, SUM(i) AS si, "
+      "COUNT(i) AS ci, SUM(nn) AS snn, COUNT(*) AS c FROM mva_t "
+      "GROUP BY g, h;");
+  ASSERT_EQ(context_->PreCommit(), Status::kSuccess);
+  context_ = std::make_unique<TransactionContext>(database_->BeginContext());
+
+  for (size_t i = 0; i < probes.size(); ++i) {
+    EXPECT_EQ(UsesMv(probes[i].sql, "mva_mv"), probes[i].expect_mv)
+        << probes[i].sql << "\n"
+        << Explain(probes[i].sql);
+    const std::vector<Row> got = Run(probes[i].sql);
+    EXPECT_EQ(got, expected[i]) << probes[i].sql;
+    for (size_t r = 0; r < got.size() && r < expected[i].size(); ++r) {
+      for (size_t c = 0; c < got[r].Count(); ++c) {
+        EXPECT_EQ(got[r][c].type, expected[i][r][c].type)
+            << probes[i].sql << " row " << r << " col " << c;
+      }
+    }
+  }
+  ASSERT_EQ(expected[0].size(), 12U);
+  // The all-NULL (g=3, h=0) group averages to NULL.
+  EXPECT_TRUE(expected[0][9][2].IsNull());
+  EXPECT_EQ(expected[0][1][2].type, ValueType::kNumeric);
+  EXPECT_EQ(expected[0][1][3].type, ValueType::kDouble);
+  ASSERT_EQ(expected[3].size(), 1U);
+  EXPECT_TRUE(expected[3][0][0].IsNull());
+}
+
 }  // namespace tinylamb

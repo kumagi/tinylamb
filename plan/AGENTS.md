@@ -271,7 +271,11 @@ Wave 10, resolving V4 layering debt).
   (query search arguments on the MV column's equi-join class ⊆ the MV range;
   `=`/`<>`/`<`/`<=`/`>`/`>=`/`IN` over INT64/DATE/TIME/TIMESTAMP/DATETIME/
   NUMERIC/BYTES/default-collation STRING). DOUBLE (NaN/-0.0), any explicit
-  collation, BOOL, JSON/VECTOR and coerced literals fail closed. Test:
+  collation, BOOL, JSON/VECTOR and coerced literals fail closed. `AVG(x)`
+  derives as `SUM(x) / CAST(NULLIF(COUNT(x), 0) AS <SUM type>)` (COUNT(*)
+  stands in for a NOT NULL `x`; a rollup re-aggregates SUM and COUNT first)
+  for NUMERIC and, without rollup, DOUBLE; AVG(INT64) never derives because
+  native AVG rounds the int128 total once. Test:
   `./build/matview_test`.
 
 ## Normative doc

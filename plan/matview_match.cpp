@@ -25,6 +25,7 @@
 #include "executor/detail/cost_model.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
+#include "expression/cast_expression.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/expression.hpp"
@@ -71,6 +72,18 @@ bool IsSupportedSpjgAgg(const AggregateExpression& agg) {
     default:
       return false;
   }
+}
+
+// AVG(x) is derivable from the MV's SUM(x) and COUNT(x) under the same
+// modifier restrictions as the directly stored aggregates.
+bool IsSupportedSpjgAvg(const AggregateExpression& agg) {
+  return agg.GetType() == AggregationType::kAvg && !agg.Distinct() &&
+         !agg.NeedsGroupContext() && !agg.HasWhereFilter() &&
+         !agg.HasInnerGroupBy() &&
+         agg.GetPartialMode() == PartialAggMode::kNone && !agg.IgnoreNulls() &&
+         !agg.RespectNulls() && agg.Child() &&
+         !(agg.Child()->Type() == TypeTag::kColumnValue &&
+           agg.Child()->AsColumnValue().GetColumnName().name == "*");
 }
 
 bool IsStarArg(const Expression& child) {
@@ -862,34 +875,21 @@ Plan TryBuildMvPlanForMapping(
                            (q_gkeys.empty() && !comp_filters.empty());
 
   // 5. Match every output/aggregate expression in `agg_expr.target_list`.
-  struct MatchedAgg {
-    std::string out_name;
-    size_t mv_agg_idx{0};
-    AggregationType q_type{AggregationType::kCount};
-  };
-  std::vector<MatchedAgg> matched_aggs;
-  matched_aggs.reserve(agg_expr.target_list.size());
-  for (const auto& ne : agg_expr.target_list) {
-    if (!ne.expression || ne.expression->Type() != TypeTag::kAggregateExp) {
-      return nullptr;
-    }
-    const auto& agg = ne.expression->AsAggregateExpression();
-    if (!IsSupportedSpjgAgg(agg)) {
-      return nullptr;
-    }
-    const bool q_star =
-        agg.GetType() == AggregationType::kCount && IsStarArg(agg.Child());
+  // Finds the MV aggregate output computing `type` over the query argument
+  // `q_child` (nullptr / `*` for COUNT(*)).
+  auto find_mv_agg = [&](AggregationType type, bool q_star,
+                         const Expression& q_child) -> std::optional<size_t> {
     std::optional<std::string> q_arg_key;
     if (!q_star) {
-      const EffectSummary child_eff = SummarizeEffects(agg.Child());
+      const EffectSummary child_eff = SummarizeEffects(q_child);
       if (child_eff.volatility != Volatility::kImmutable ||
           child_eff.has_query || child_eff.has_lambda || child_eff.has_window ||
           child_eff.has_param_slot) {
-        return nullptr;
+        return std::nullopt;
       }
       bool arg_ok = true;
       Expression q_arg_norm = RewriteExprCols(
-          agg.Child(),
+          q_child,
           [&](const ColumnName& c) -> std::optional<Expression> {
             auto r = ResolveColRef(c, q_spjg.tables, rctx);
             if (!r.has_value()) {
@@ -899,17 +899,16 @@ Plan TryBuildMvPlanForMapping(
           },
           &arg_ok);
       if (!arg_ok) {
-        return nullptr;
+        return std::nullopt;
       }
       q_arg_key = ExprNormKey(q_arg_norm);
       if (!q_arg_key.has_value()) {
-        return nullptr;
+        return std::nullopt;
       }
     }
-    std::optional<size_t> hit;
     for (size_t mi = 0; mi < cand.agg_outputs.size(); ++mi) {
       const MatViewAggOutput& mva = cand.agg_outputs[mi];
-      if (mva.agg_type != agg.GetType() || mva.is_star != q_star) {
+      if (mva.agg_type != type || mva.is_star != q_star) {
         continue;
       }
       if (!q_star) {
@@ -931,35 +930,119 @@ Plan TryBuildMvPlanForMapping(
             ExprNormKey(mapped_mv_arg);
         if (!mv_arg_key.has_value() || *mv_arg_key != *q_arg_key) {
           // Allow matching through equi-join equivalence classes for plain col.
-          if (agg.Child()->Type() == TypeTag::kColumnValue && mva.input_expr &&
-              mva.input_expr->Type() == TypeTag::kColumnValue) {
-            auto qc =
-                ResolveColRef(agg.Child()->AsColumnValue().GetColumnName(),
-                              q_spjg.tables, rctx);
-            const ColumnName& mc_raw =
-                mva.input_expr->AsColumnValue().GetColumnName();
-            const ColumnName mc(MapAlias(mc_raw.schema, mv_to_q),
-                                AsciiToLower(mc_raw.name));
-            if (!qc.has_value() ||
-                !uf_q.Connected(CanonicalColKey(*qc), CanonicalColKey(mc)) ||
-                !ColumnsCompatible(LookupColumnMeta(*qc, q_spjg.tables, rctx),
-                                   LookupColumnMeta(mc, q_spjg.tables, rctx))) {
-              continue;
-            }
-          } else {
+          if (q_child->Type() != TypeTag::kColumnValue || !mva.input_expr ||
+              mva.input_expr->Type() != TypeTag::kColumnValue) {
+            continue;
+          }
+          auto qc = ResolveColRef(q_child->AsColumnValue().GetColumnName(),
+                                  q_spjg.tables, rctx);
+          const ColumnName& mc_raw =
+              mva.input_expr->AsColumnValue().GetColumnName();
+          const ColumnName mc(MapAlias(mc_raw.schema, mv_to_q),
+                              AsciiToLower(mc_raw.name));
+          if (!qc.has_value() ||
+              !uf_q.Connected(CanonicalColKey(*qc), CanonicalColKey(mc)) ||
+              !ColumnsCompatible(LookupColumnMeta(*qc, q_spjg.tables, rctx),
+                                 LookupColumnMeta(mc, q_spjg.tables, rctx))) {
             continue;
           }
         }
       }
-      hit = mi;
-      break;
+      return mi;
     }
+    return std::nullopt;
+  };
+  auto mv_output_type = [&](size_t mv_agg_idx) -> std::optional<ValueType> {
+    const int off = cand.mv_schema.Offset(
+        ColumnName("", cand.agg_outputs[mv_agg_idx].output_col));
+    if (off < 0 || static_cast<size_t>(off) >= cand.mv_schema.ColumnCount()) {
+      return std::nullopt;
+    }
+    return cand.mv_schema.GetColumn(static_cast<size_t>(off)).Type();
+  };
+  struct MatchedAgg {
+    std::string out_name;
+    size_t mv_agg_idx{0};
+    AggregationType q_type{AggregationType::kCount};
+    // AVG(x) derived as SUM(x) / COUNT(x): `mv_agg_idx` is the SUM output and
+    // `mv_count_idx` the COUNT output; `avg_type` is NUMERIC or DOUBLE.
+    size_t mv_count_idx{0};
+    ValueType avg_type{ValueType::kNull};
+  };
+  std::vector<MatchedAgg> matched_aggs;
+  matched_aggs.reserve(agg_expr.target_list.size());
+  for (const auto& ne : agg_expr.target_list) {
+    if (!ne.expression || ne.expression->Type() != TypeTag::kAggregateExp) {
+      return nullptr;
+    }
+    const auto& agg = ne.expression->AsAggregateExpression();
+    if (agg.GetType() == AggregationType::kAvg) {
+      if (!IsSupportedSpjgAvg(agg)) {
+        return nullptr;
+      }
+      // Native AVG(INT64) is the correctly rounded int128 total / count; no
+      // expression over the stored INT64 SUM reproduces it once |SUM| > 2^53,
+      // so only NUMERIC (exact Numeric128 division) and DOUBLE (exact-sum
+      // rounding divided by count) derive. A DOUBLE rollup would re-add
+      // already rounded partial sums, so it needs the MV's exact grouping.
+      const std::optional<size_t> s_idx =
+          find_mv_agg(AggregationType::kSum, false, agg.Child());
+      if (!s_idx.has_value()) {
+        return nullptr;
+      }
+      const std::optional<ValueType> s_type = mv_output_type(*s_idx);
+      if (!s_type.has_value() ||
+          (*s_type != ValueType::kNumeric &&
+           (*s_type != ValueType::kDouble || need_rollup))) {
+        return nullptr;
+      }
+      std::optional<size_t> c_idx =
+          find_mv_agg(AggregationType::kCount, false, agg.Child());
+      if (!c_idx.has_value() && agg.Child()->Type() == TypeTag::kColumnValue) {
+        // COUNT(*) equals COUNT(x) for a NOT NULL base column: the MV only
+        // joins with inner joins, so no NULL is ever supplied for it.
+        const auto qc = ResolveColRef(
+            agg.Child()->AsColumnValue().GetColumnName(), q_spjg.tables, rctx);
+        const Column* meta = qc.has_value()
+                                 ? LookupColumnMeta(*qc, q_spjg.tables, rctx)
+                                 : nullptr;
+        if (meta != nullptr && meta->IsNotNull()) {
+          c_idx = find_mv_agg(AggregationType::kCount, true, nullptr);
+        }
+      }
+      if (!c_idx.has_value() || mv_output_type(*c_idx) != ValueType::kInt64) {
+        return nullptr;
+      }
+      matched_aggs.push_back({.out_name = ne.name,
+                              .mv_agg_idx = *s_idx,
+                              .q_type = AggregationType::kAvg,
+                              .mv_count_idx = *c_idx,
+                              .avg_type = *s_type});
+      continue;
+    }
+    if (!IsSupportedSpjgAgg(agg)) {
+      return nullptr;
+    }
+    const bool q_star =
+        agg.GetType() == AggregationType::kCount && IsStarArg(agg.Child());
+    const std::optional<size_t> hit =
+        find_mv_agg(agg.GetType(), q_star, agg.Child());
     if (!hit.has_value()) {
       return nullptr;
     }
     matched_aggs.push_back(
         {.out_name = ne.name, .mv_agg_idx = *hit, .q_type = agg.GetType()});
   }
+  // AVG = SUM / NULLIF(COUNT, 0) in the SUM's type; SUM is NULL exactly when
+  // the count is 0, so the result is NULL there like native AVG.
+  auto derive_avg = [](Expression sum, Expression count, ValueType type) {
+    Expression denom = std::make_shared<CastExpression>(
+        FunctionCallExp(
+            "nullif", {std::move(count), ConstantValueExp(Value(int64_t{0}))}),
+        type == ValueType::kNumeric ? "NUMERIC" : "FLOAT64");
+    return BinaryExpressionExp(std::move(sum), BinaryOperation::kDivide,
+                               std::move(denom));
+  };
 
   // 6. Build executable Plan matching AggregationPlan::GenerateSchema().
   const size_t effective_mv_rows =
@@ -995,9 +1078,16 @@ Plan TryBuildMvPlanForMapping(
               ColumnName("", cand.group_by_output_cols[q_gb_to_mv_idx[i]])));
     }
     for (const auto& ma : matched_aggs) {
-      proj_items.emplace_back(
-          ma.out_name, ColumnValueExp(ColumnName(
-                           "", cand.agg_outputs[ma.mv_agg_idx].output_col)));
+      Expression expr = ColumnValueExp(
+          ColumnName("", cand.agg_outputs[ma.mv_agg_idx].output_col));
+      if (ma.q_type == AggregationType::kAvg) {
+        expr =
+            derive_avg(std::move(expr),
+                       ColumnValueExp(ColumnName(
+                           "", cand.agg_outputs[ma.mv_count_idx].output_col)),
+                       ma.avg_type);
+      }
+      proj_items.emplace_back(ma.out_name, std::move(expr));
     }
   } else {
     AggregatePayload payload;
@@ -1016,6 +1106,7 @@ Plan TryBuildMvPlanForMapping(
       reserved_cols.insert(AsciiToLower(col));
     }
     std::vector<std::string> agg_out_cols;
+    std::vector<std::string> avg_count_cols(matched_aggs.size());
     agg_out_cols.reserve(matched_aggs.size());
     std::string rollup_prefix = "$mv_rollup_";
     while (std::any_of(
@@ -1029,6 +1120,18 @@ Plan TryBuildMvPlanForMapping(
       AggregationType rtype = ma.q_type;
       if (ma.q_type == AggregationType::kCount) {
         rtype = AggregationType::kSum;
+      }
+      if (ma.q_type == AggregationType::kAvg) {
+        // Re-aggregate SUM and COUNT separately, then divide.
+        rtype = AggregationType::kSum;
+        avg_count_cols[i] = rollup_prefix + "c" + std::to_string(i);
+        payload.aggregates.emplace_back(
+            avg_count_cols[i],
+            std::make_shared<AggregateExpression>(
+                AggregationType::kSum,
+                ColumnValueExp(ColumnName(
+                    "", cand.agg_outputs[ma.mv_count_idx].output_col)),
+                false));
       }
       const std::string rname = rollup_prefix + std::to_string(i);
       payload.aggregates.emplace_back(
@@ -1056,6 +1159,10 @@ Plan TryBuildMvPlanForMapping(
         // returns NULL.
         expr = FunctionCallExp(
             "coalesce", {std::move(expr), ConstantValueExp(Value(int64_t{0}))});
+      } else if (ma.q_type == AggregationType::kAvg) {
+        expr = derive_avg(std::move(expr),
+                          ColumnValueExp(ColumnName("", avg_count_cols[i])),
+                          ma.avg_type);
       }
       proj_items.emplace_back(ma.out_name, std::move(expr));
     }
