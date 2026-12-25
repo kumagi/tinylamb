@@ -3553,6 +3553,7 @@ class CodegenBuilder {
   bool EmitHtInsertBuildStage(const StageProgram& stage, string_view fn_name,
                               jit_detail::JitCompileTier tier);
   bool EmitEncodedCodecStages(jit_detail::JitCompileTier tier);
+  bool EmitWindowStages(jit_detail::JitCompileTier tier);
   bool EmitEncodedStage(const LambScalar& program,
                         span<const StageProgram::EncodedReadSpec> read_specs,
                         bool is_filter, string_view fn_name,
@@ -25270,6 +25271,49 @@ Val* EmitDoubleToSortableU64Ir(IrUnit& u, Val* raw) {
   return u.Sel(is_nan, u.I64(0), u.Xor(bits, flip));
 }
 
+Val* EmitSwapBe64Vec(IrUnit& u, Val* v, unsigned w) {
+  if constexpr (std::endian::native == std::endian::little) {
+    auto* vty = llvm::FixedVectorType::get(u.i64, w);
+    return u.b.CreateCall(u.Intrinsic(llvm::Intrinsic::bswap, {vty}), {v});
+  }
+  return v;
+}
+
+Val* EmitSortKeyNorm64Vec(IrUnit& u, Val* raw_vec, const JitSortKeySpec& spec,
+                          unsigned w) {
+  auto splat = [&](uint64_t c) -> Val* {
+    return llvm::ConstantVector::getSplat(llvm::ElementCount::getFixed(w),
+                                          llvm::ConstantInt::get(u.i64, c));
+  };
+  constexpr uint64_t kSign64 = uint64_t{1} << 63U;
+  const uint64_t inv64 = spec.ascending ? uint64_t{0} : ~uint64_t{0};
+  using enum JitSortKeyKind;
+  if (spec.kind == kDouble) {
+    Val* exp_mask = splat(0x7ff0000000000000ULL);
+    Val* mant_mask = splat(0x000fffffffffffffULL);
+    Val* zero = splat(0ULL);
+    Val* is_nan = u.b.CreateAnd(
+        u.b.CreateICmpEQ(u.b.CreateAnd(raw_vec, exp_mask), exp_mask),
+        u.b.CreateICmpNE(u.b.CreateAnd(raw_vec, mant_mask), zero));
+    Val* is_neg_zero = u.b.CreateICmpEQ(raw_vec, splat(0x8000000000000000ULL));
+    Val* bits = u.b.CreateSelect(is_neg_zero, zero, raw_vec);
+    Val* is_neg = u.b.CreateICmpSLT(bits, zero);
+    Val* flip = u.b.CreateSelect(is_neg, splat(~uint64_t{0}), splat(kSign64));
+    Val* sortable = u.b.CreateSelect(is_nan, zero, u.b.CreateXor(bits, flip));
+    return inv64 != 0ULL ? u.b.CreateXor(sortable, splat(inv64)) : sortable;
+  }
+  const uint64_t xor_mask =
+      (spec.kind == kUint64 ? uint64_t{0} : kSign64) ^ inv64;
+  return xor_mask != 0ULL ? u.b.CreateXor(raw_vec, splat(xor_mask)) : raw_vec;
+}
+
+bool IsSimdFixed8SortKey(const JitSortKeySpec& spec) noexcept {
+  if (spec.nullable) return false;
+  using enum JitSortKeyKind;
+  return spec.kind == kInt64 || spec.kind == kDate || spec.kind == kTime ||
+         spec.kind == kDec64 || spec.kind == kUint64 || spec.kind == kDouble;
+}
+
 void EmitSortZeroFill(IrUnit& u, Val* dst, size_t off, size_t n, uint8_t byte) {
   size_t pos = 0;
   const uint64_t b64 = byte == 0 ? 0ULL : ~uint64_t{0};
@@ -26076,6 +26120,12 @@ bool CodegenBuilder::EmitSortStage(span<const JitSortKeySpec> keys,
   const bool hoist_cols = keys.size() <= 2U;
   auto* null_ptr =
       llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(u.ptr));
+  const auto sort_feats = jit_detail::TryGetHostTargetFeaturesLE();
+  const unsigned sort_w64 =
+      sort_feats ? jit_detail::SimdLaneWidth64(*sort_feats) : 1U;
+  const bool simd_1k8 = sort_w64 >= 2U && keys.size() == 1U &&
+                        layout.key_width == 8U && !layout.has_variable_len &&
+                        IsSimdFixed8SortKey(keys[0]);
 
   // 1. tinylamb_sort_norm_cols(count, desc, out_keys) -> uint64_t (needs_tb)
   if (only_variant < 0 || only_variant == 0) {
@@ -26122,8 +26172,39 @@ bool CodegenBuilder::EmitSortStage(span<const JitSortKeySpec> keys,
         }
       }
     }
-    auto res = u.ForLoop(
-        fn, u.I64(0), count, u.I64(1), {u.b.getInt8(0)}, nullptr, "snc",
+    Val* sc_start = u.I64(0);
+    if (simd_1k8) {
+      auto* vec_bb = u.BB(fn, "snc.v");
+      auto* aft_bb = u.BB(fn, "snc.vaft");
+      auto* pre_bb = u.b.GetInsertBlock();
+      Val* can_vec = u.And(u.Not(has_sel), u.Eq(const_mask, u.I64(0)));
+      u.b.CreateCondBr(can_vec, vec_bb, aft_bb);
+
+      u.b.SetInsertPoint(vec_bb);
+      Val* vec_end = u.And(count, u.I64(~static_cast<uint64_t>(sort_w64 - 1U)));
+      auto* vty = llvm::FixedVectorType::get(u.i64, sort_w64);
+      (void)DispatchLoopRegion(
+          sort_w64, fn, u.I64(0), vec_end, {}, "snc.simd",
+          [&](Val* i, const vector<llvm::PHINode*>&) -> vector<Val*> {
+            Val* src_p = u.b.CreateInBoundsGEP(u.i64, h_vals[0], i);
+            auto* ld = u.b.CreateLoad(vty, src_p);
+            ld->setAlignment(llvm::Align(1));
+            Val* norm = EmitSortKeyNorm64Vec(u, ld, keys[0], sort_w64);
+            Val* be = EmitSwapBe64Vec(u, norm, sort_w64);
+            Val* dst_p = u.b.CreateInBoundsGEP(u.i64, out_keys, i);
+            auto* st = u.b.CreateStore(be, dst_p);
+            st->setAlignment(llvm::Align(1));
+            return {};
+          },
+          /*nuw_step=*/true);
+      auto* vec_done_bb = u.b.GetInsertBlock();
+      u.b.CreateBr(aft_bb);
+
+      u.b.SetInsertPoint(aft_bb);
+      sc_start = u.Phi2(u.i64, u.I64(0), pre_bb, vec_end, vec_done_bb);
+    }
+    auto res = EmitLoopRegion<1U>(
+        fn, sc_start, count, {u.b.getInt8(0)}, "snc",
         [&](Val* i, const vector<llvm::PHINode*>& phis) -> vector<Val*> {
           Val* tb = phis[0];
           Val* phys64 = u.IfElse(
@@ -26135,9 +26216,8 @@ bool CodegenBuilder::EmitSortStage(span<const JitSortKeySpec> keys,
           Val* row_dst =
               u.b.CreateGEP(u.i8, out_keys, u.Mul(i, u.I64(layout.key_width)));
           if (use_key_loop) {
-            auto kres = u.ForLoop(
-                fn, u.I64(0), u.I64(keys.size()), u.I64(1), {tb}, nullptr,
-                "snck",
+            auto kres = EmitLoopRegion<1U>(
+                fn, u.I64(0), u.I64(keys.size()), {tb}, "snck",
                 [&](Val* k,
                     const vector<llvm::PHINode*>& kphis) -> vector<Val*> {
                   auto e = load_entry(k);
@@ -26185,8 +26265,52 @@ bool CodegenBuilder::EmitSortStage(span<const JitSortKeySpec> keys,
     Val *count = it++, *row_ptrs = it++, *out_keys = it++;
     u.Entry(fn);
     auto* fail_bb = u.BB(fn, "snr.nullrow");
-    auto res = u.ForLoop(
-        fn, u.I64(0), count, u.I64(1), {u.b.getInt8(0)}, nullptr, "snr",
+    Val* sc_start = u.I64(0);
+    if (simd_1k8) {
+      Val* vec_end = u.And(count, u.I64(~static_cast<uint64_t>(sort_w64 - 1U)));
+      auto* vty = llvm::FixedVectorType::get(u.i64, sort_w64);
+      auto* pf_fn = u.Intrinsic(llvm::Intrinsic::prefetch, {u.ptr});
+      (void)DispatchLoopRegion(
+          sort_w64, fn, u.I64(0), vec_end, {}, "snr.simd",
+          [&](Val* i, const vector<llvm::PHINode*>&) -> vector<Val*> {
+            vector<Val*> ptrs(sort_w64, nullptr);
+            Val* any_null = u.b.getFalse();
+            for (unsigned lane = 0; lane < sort_w64; ++lane) {
+              ptrs[lane] = u.LoadAt(u.ptr, row_ptrs, u.Add(i, u.I64(lane)), 8);
+              any_null = u.Or(any_null, u.Eq(ptrs[lane], null_ptr));
+            }
+            auto* ok_bb = u.BB(fn, "snr.vok");
+            auto* br = u.b.CreateCondBr(any_null, fail_bb, ok_bb);
+            br->setMetadata(llvm::LLVMContext::MD_prof, u.UnlikelyWeights());
+            u.b.SetInsertPoint(ok_bb);
+            Val* pf_i = u.Add(i, u.I64(sort_w64 + 8U));
+            auto* pf_bb = u.BB(fn, "snr.pf");
+            auto* pf_done = u.BB(fn, "snr.pfd");
+            u.b.CreateCondBr(u.Ult(pf_i, count), pf_bb, pf_done);
+            u.b.SetInsertPoint(pf_bb);
+            Val* pf_row = u.LoadAt(u.ptr, row_ptrs, pf_i, 8);
+            u.b.CreateCall(pf_fn, {pf_row, u.I32(0), u.I32(3), u.I32(1)});
+            u.b.CreateBr(pf_done);
+            u.b.SetInsertPoint(pf_done);
+            Val* vec = llvm::PoisonValue::get(vty);
+            for (unsigned lane = 0; lane < sort_w64; ++lane) {
+              Val* cell = u.b.CreateGEP(u.i8, ptrs[lane],
+                                        u.I64(keys[0].row_byte_offset));
+              Val* v = u.Load(u.i64, cell, 1);
+              vec = u.b.CreateInsertElement(vec, v, u.I32(lane));
+            }
+            Val* norm = EmitSortKeyNorm64Vec(u, vec, keys[0], sort_w64);
+            Val* be = EmitSwapBe64Vec(u, norm, sort_w64);
+            Val* dst_p = u.b.CreateInBoundsGEP(u.i64, out_keys, i);
+            auto* st = u.b.CreateStore(be, dst_p);
+            st->setAlignment(llvm::Align(1));
+            return {};
+          },
+          /*nuw_step=*/true);
+      sc_start = vec_end;
+    }
+    auto res = EmitLoopRegion<1U>(
+        fn, sc_start, count, {u.b.getInt8(0)}, "snr",
         [&](Val* i, const vector<llvm::PHINode*>& phis) -> vector<Val*> {
           Val* tb = phis[0];
           Val* row = u.LoadAt(u.ptr, row_ptrs, i, 8);
@@ -26197,9 +26321,8 @@ bool CodegenBuilder::EmitSortStage(span<const JitSortKeySpec> keys,
           Val* row_dst =
               u.b.CreateGEP(u.i8, out_keys, u.Mul(i, u.I64(layout.key_width)));
           if (use_key_loop) {
-            auto kres = u.ForLoop(
-                fn, u.I64(0), u.I64(keys.size()), u.I64(1), {tb}, nullptr,
-                "snrk",
+            auto kres = EmitLoopRegion<1U>(
+                fn, u.I64(0), u.I64(keys.size()), {tb}, "snrk",
                 [&](Val* k,
                     const vector<llvm::PHINode*>& kphis) -> vector<Val*> {
                   auto e = load_entry(k);
@@ -26459,9 +26582,83 @@ bool CodegenBuilder::EmitSortStage(span<const JitSortKeySpec> keys,
             [&] { return null_ptr; });
       }
     }
-    auto res = u.ForLoop(
-        fn, u.I64(0), count, u.I64(1), {u.I64(0), u.b.getInt8(0)}, nullptr,
-        "sf",
+    Val* sf_start = u.I64(0);
+    Val* sf_init_n = u.I64(0);
+    if (simd_1k8 && fence_row_fn == nullptr) {
+      auto* vec_bb = u.BB(fn, "sf.v");
+      auto* aft_bb = u.BB(fn, "sf.vaft");
+      auto* pre_bb = u.b.GetInsertBlock();
+      Val* can_vec = u.And(u.Not(has_sel), u.Eq(const_mask, u.I64(0)));
+      u.b.CreateCondBr(can_vec, vec_bb, aft_bb);
+
+      u.b.SetInsertPoint(vec_bb);
+      Val* vec_end = u.And(count, u.I64(~static_cast<uint64_t>(sort_w64 - 1U)));
+      auto* vty = llvm::FixedVectorType::get(u.i64, sort_w64);
+      auto* mty = llvm::IntegerType::get(*u.ctx, sort_w64);
+      Val* f_host = EmitSwapBe64(u, u.Load(u.i64, fence_key, 1));
+      Val* f_vec = u.b.CreateVectorSplat(sort_w64, f_host);
+      auto* cttz = u.Intrinsic(llvm::Intrinsic::cttz, {u.i64});
+      auto vres = DispatchLoopRegion(
+          sort_w64, fn, u.I64(0), vec_end, {u.I64(0)}, "sf.simd",
+          [&](Val* i, const vector<llvm::PHINode*>& phis) -> vector<Val*> {
+            Val* out_n = phis[0];
+            Val* src_p = u.b.CreateInBoundsGEP(u.i64, h_vals[0], i);
+            auto* ld = u.b.CreateLoad(vty, src_p);
+            ld->setAlignment(llvm::Align(1));
+            Val* norm = EmitSortKeyNorm64Vec(u, ld, keys[0], sort_w64);
+            Val* cmp_lt = u.b.CreateICmpULT(norm, f_vec);
+            Val* cmp_le = u.b.CreateICmpULE(norm, f_vec);
+            Val* cmp = u.Sel(strict_less, cmp_lt, cmp_le);
+            Val* m64 = u.Z64(u.b.CreateBitCast(cmp, mty));
+            auto* hit_bb = u.BB(fn, "sf.vhit");
+            auto* skip_bb = u.BB(fn, "sf.vskip");
+            auto* pre_hit = u.b.GetInsertBlock();
+            u.b.CreateCondBr(u.Ne(m64, u.I64(0)), hit_bb, skip_bb);
+
+            u.b.SetInsertPoint(hit_bb);
+            auto* hloop = u.BB(fn, "sf.vhl");
+            auto* hdone = u.BB(fn, "sf.vhd");
+            u.b.CreateBr(hloop);
+            u.b.SetInsertPoint(hloop);
+            auto* mp = llvm::PHINode::Create(u.i64, 2, "sf.vm", hloop);
+            auto* np = llvm::PHINode::Create(u.i64, 2, "sf.vn", hloop);
+            mp->addIncoming(m64, hit_bb);
+            np->addIncoming(out_n, hit_bb);
+            Val* tz = u.b.CreateCall(cttz, {mp, u.b.getTrue()});
+            Val* row_i = u.Add(i, tz);
+            u.StoreAt(u.i32, u.b.CreateTrunc(row_i, u.i32), out_rows, np, 4);
+            auto* wk_bb = u.BB(fn, "sf.vwk");
+            auto* wk_done = u.BB(fn, "sf.vwkd");
+            u.b.CreateCondBr(has_out_keys, wk_bb, wk_done);
+            u.b.SetInsertPoint(wk_bb);
+            Val* lane_norm = u.b.CreateExtractElement(norm, tz);
+            Val* lane_be = EmitSwapBe64(u, lane_norm);
+            StoreUnaligned(u, lane_be,
+                           u.b.CreateInBoundsGEP(u.i64, out_keys, np));
+            u.b.CreateBr(wk_done);
+            u.b.SetInsertPoint(wk_done);
+            Val* next_n = u.Add(np, u.I64(1));
+            Val* next_m = u.And(mp, u.Sub(mp, u.I64(1)));
+            mp->addIncoming(next_m, wk_done);
+            np->addIncoming(next_n, wk_done);
+            u.b.CreateCondBr(u.Ne(next_m, u.I64(0)), hloop, hdone);
+
+            u.b.SetInsertPoint(hdone);
+            u.b.CreateBr(skip_bb);
+
+            u.b.SetInsertPoint(skip_bb);
+            return {u.Phi2(u.i64, out_n, pre_hit, next_n, hdone)};
+          },
+          /*nuw_step=*/true);
+      auto* vec_done_bb = u.b.GetInsertBlock();
+      u.b.CreateBr(aft_bb);
+
+      u.b.SetInsertPoint(aft_bb);
+      sf_start = u.Phi2(u.i64, u.I64(0), pre_bb, vec_end, vec_done_bb);
+      sf_init_n = u.Phi2(u.i64, u.I64(0), pre_bb, vres[0], vec_done_bb);
+    }
+    auto res = EmitLoopRegion<1U>(
+        fn, sf_start, count, {sf_init_n, u.b.getInt8(0)}, "sf",
         [&](Val* i, const vector<llvm::PHINode*>& phis) -> vector<Val*> {
           Val* out_n = phis[0];
           Val* any_tb = phis[1];
@@ -33055,7 +33252,857 @@ CompiledModPtr EmitEncodedCodecModule(jit_detail::JitCompileTier tier) {
   if (!cb.EmitEncodedCodecStages(tier)) return nullptr;
   return u.Compile("tinylamb_encoded_codec_stage", tier);
 }
+
+// F5/K6 window stage descriptors and process cache.
+struct WinBoundaryDesc {
+  const uint8_t* keys;
+  const uint32_t* order;
+  uint64_t n;
+  uint64_t stride;
+  uint64_t cmp_width;
+  uint8_t* out_mask;
+};
+static_assert(offsetof(WinBoundaryDesc, keys) == 0 &&
+              offsetof(WinBoundaryDesc, order) == 8 &&
+              offsetof(WinBoundaryDesc, n) == 16 &&
+              offsetof(WinBoundaryDesc, stride) == 24 &&
+              offsetof(WinBoundaryDesc, cmp_width) == 32 &&
+              offsetof(WinBoundaryDesc, out_mask) == 40 &&
+              sizeof(WinBoundaryDesc) == 48);
+
+struct WinRankDesc {
+  const uint32_t* order;
+  const uint8_t* part_mask;
+  const uint8_t* peer_mask;
+  uint64_t lo;
+  uint64_t hi;
+  uint64_t mode_flags;
+  int64_t* out_ints;
+  uint8_t* out_nulls;
+};
+static_assert(offsetof(WinRankDesc, order) == 0 &&
+              offsetof(WinRankDesc, part_mask) == 8 &&
+              offsetof(WinRankDesc, peer_mask) == 16 &&
+              offsetof(WinRankDesc, lo) == 24 &&
+              offsetof(WinRankDesc, hi) == 32 &&
+              offsetof(WinRankDesc, mode_flags) == 40 &&
+              offsetof(WinRankDesc, out_ints) == 48 &&
+              offsetof(WinRankDesc, out_nulls) == 56 &&
+              sizeof(WinRankDesc) == 64);
+static_assert(offsetof(WindowRankState, base) == 0 &&
+              offsetof(WindowRankState, head) == 8 &&
+              offsetof(WindowRankState, dense) == 16 &&
+              offsetof(WindowRankState, whole_val) == 24 &&
+              sizeof(WindowRankState) == 32);
+
+struct WinNavDesc {
+  const uint8_t* const* row_ptrs;
+  const uint32_t* order;
+  uint64_t col_off;
+  uint64_t null_bit_idx;
+  uint64_t base;
+  uint64_t part_end;
+  uint64_t lo;
+  uint64_t hi;
+  uint64_t nav_offset;
+  uint64_t flags;
+  uint64_t default_bits;
+  uint64_t* out_bits;
+  uint8_t* out_nulls;
+};
+static_assert(
+    offsetof(WinNavDesc, row_ptrs) == 0 && offsetof(WinNavDesc, order) == 8 &&
+    offsetof(WinNavDesc, col_off) == 16 &&
+    offsetof(WinNavDesc, null_bit_idx) == 24 &&
+    offsetof(WinNavDesc, base) == 32 && offsetof(WinNavDesc, part_end) == 40 &&
+    offsetof(WinNavDesc, lo) == 48 && offsetof(WinNavDesc, hi) == 56 &&
+    offsetof(WinNavDesc, nav_offset) == 64 &&
+    offsetof(WinNavDesc, flags) == 72 &&
+    offsetof(WinNavDesc, default_bits) == 80 &&
+    offsetof(WinNavDesc, out_bits) == 88 &&
+    offsetof(WinNavDesc, out_nulls) == 96 && sizeof(WinNavDesc) == 104);
+
+struct WinFixedRowsDesc {
+  const uint8_t* const* row_ptrs;
+  const uint32_t* order_p;
+  WindowRingSlot* ring;
+  uint64_t* out_bits;
+  uint8_t* out_nulls;
+  uint64_t rel_lo;
+  uint64_t rel_hi;
+  uint64_t dpair;
+  uint64_t meta;
+};
+static_assert(offsetof(WinFixedRowsDesc, row_ptrs) == 0 &&
+              offsetof(WinFixedRowsDesc, order_p) == 8 &&
+              offsetof(WinFixedRowsDesc, ring) == 16 &&
+              offsetof(WinFixedRowsDesc, out_bits) == 24 &&
+              offsetof(WinFixedRowsDesc, out_nulls) == 32 &&
+              offsetof(WinFixedRowsDesc, rel_lo) == 40 &&
+              offsetof(WinFixedRowsDesc, rel_hi) == 48 &&
+              offsetof(WinFixedRowsDesc, dpair) == 56 &&
+              offsetof(WinFixedRowsDesc, meta) == 64 &&
+              sizeof(WinFixedRowsDesc) == 72);
+static_assert(offsetof(WindowFixedRowsState, win_lo) == 0 &&
+              offsetof(WindowFixedRowsState, win_hi) == 8 &&
+              offsetof(WindowFixedRowsState, cnt) == 16 &&
+              offsetof(WindowFixedRowsState, sum_lo) == 24 &&
+              offsetof(WindowFixedRowsState, sum_hi) == 32 &&
+              sizeof(WindowFixedRowsState) == 40);
+static_assert(offsetof(WindowRingSlot, val) == 0 &&
+              offsetof(WindowRingSlot, nn) == 8 &&
+              sizeof(WindowRingSlot) == 16);
+
+constexpr const char* kWinBoundarySym = "tinylamb_win_boundary_mask";
+constexpr const char* kWinRankSym = "tinylamb_win_rank";
+constexpr const char* kWinNavSym = "tinylamb_win_nav";
+constexpr const char* kWinFixedRowsSym = "tinylamb_win_rows_invertible";
+
+using WinStageCache = jit_detail::SingleflightJitCache<uint8_t, CompiledModPtr>;
+WinStageCache& WindowStageJitCache() {
+  // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
+  static auto* const cache = new WinStageCache(8, size_t{4} << 20);
+  return *cache;
+}
+std::atomic<uint8_t> g_win_stage_inflight{0};
+std::atomic<uint8_t> g_win_stage_failed{0};
+
+CompiledModPtr EmitWindowStageModule(jit_detail::JitCompileTier tier) {
+  InitializeLlvm();
+  IrUnit u("tinylamb_window_stage");
+  CodegenBuilder cb(u);
+  if (!cb.EmitWindowStages(tier)) return nullptr;
+  return u.Compile("tinylamb_window_stage", tier);
+}
 }  // namespace
+
+bool CodegenBuilder::EmitWindowStages(jit_detail::JitCompileTier /*tier*/) {
+  auto* null_ptr =
+      llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(u.ptr));
+  auto* i16_ty = llvm::Type::getInt16Ty(*u.ctx);
+  auto* i128_ty = llvm::Type::getInt128Ty(*u.ctx);
+  auto* v16i8_ty = llvm::FixedVectorType::get(u.i8, 16U);
+  const auto feats_opt = jit_detail::TryGetHostTargetFeaturesLE();
+  const unsigned w64 = feats_opt ? jit_detail::SimdLaneWidth64(*feats_opt) : 1U;
+  auto* pf_fn = u.Intrinsic(llvm::Intrinsic::prefetch, {u.ptr});
+
+  // Private NoInline <16 x i8> SIMD byte-slice inequality helper for arbitrary
+  // cmp_width in `tinylamb_win_boundary_mask`.
+  LFn* key_neq_fn =
+      u.CreateFn(u.i8, {u.ptr, u.ptr, u.i64}, "tinylamb_win_key_neq",
+                 LFn::InternalLinkage, /*noalias=*/{}, /*readonly=*/{0, 1},
+                 /*writeonly=*/{}, /*nocapture=*/{0, 1});
+  key_neq_fn->addFnAttr(llvm::Attribute::NoUnwind);
+  key_neq_fn->addFnAttr(llvm::Attribute::WillReturn);
+  {
+    auto* it = key_neq_fn->arg_begin();
+    Val *pa = it++, *pb = it++, *len = it++;
+    u.Entry(key_neq_fn);
+    auto* ret1 = u.BB(key_neq_fn, "kn.ne");
+    auto* vhdr = u.BB(key_neq_fn, "kn.vhdr");
+    auto* vbody = u.BB(key_neq_fn, "kn.vbody");
+    auto* vlat = u.BB(key_neq_fn, "kn.vlat");
+    auto* tail8 = u.BB(key_neq_fn, "kn.t8");
+    Val* vec_lim = u.And(len, u.I64(~uint64_t{15}));
+    auto* pre = u.b.GetInsertBlock();
+    u.b.CreateBr(vhdr);
+
+    u.b.SetInsertPoint(vhdr);
+    auto* off_phi = llvm::PHINode::Create(u.i64, 2, "kn.off", vhdr);
+    off_phi->addIncoming(u.I64(0), pre);
+    u.b.CreateCondBr(u.Ult(off_phi, vec_lim), vbody, tail8);
+
+    u.b.SetInsertPoint(vbody);
+    auto* lda =
+        u.b.CreateLoad(v16i8_ty, u.b.CreateInBoundsGEP(u.i8, pa, off_phi));
+    lda->setAlignment(llvm::Align(1));
+    auto* ldb =
+        u.b.CreateLoad(v16i8_ty, u.b.CreateInBoundsGEP(u.i8, pb, off_phi));
+    ldb->setAlignment(llvm::Align(1));
+    Val* eq16 = u.b.CreateICmpEQ(lda, ldb);
+    Val* m16 = u.b.CreateBitCast(eq16, i16_ty);
+    u.b.CreateCondBr(u.Ne(m16, llvm::ConstantInt::get(i16_ty, 0xffffU)), ret1,
+                     vlat);
+
+    u.b.SetInsertPoint(vlat);
+    Val* next_off = u.b.CreateAdd(off_phi, u.I64(16), "", true, true);
+    off_phi->addIncoming(next_off, vlat);
+    u.b.CreateBr(vhdr);
+
+    u.b.SetInsertPoint(tail8);
+    auto* do8 = u.BB(key_neq_fn, "kn.d8");
+    auto* tail4 = u.BB(key_neq_fn, "kn.t4");
+    u.b.CreateCondBr(u.Ule(u.Add(off_phi, u.I64(8)), len), do8, tail4);
+
+    u.b.SetInsertPoint(do8);
+    Val* wa = u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, pa, off_phi), 1);
+    Val* wb = u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, pb, off_phi), 1);
+    Val* off8 = u.Add(off_phi, u.I64(8));
+    u.b.CreateCondBr(u.Ne(wa, wb), ret1, tail4);
+
+    u.b.SetInsertPoint(tail4);
+    Val* off_a4 = u.Phi2(u.i64, off_phi, tail8, off8, do8);
+    auto* do4 = u.BB(key_neq_fn, "kn.d4");
+    auto* tail1 = u.BB(key_neq_fn, "kn.t1");
+    u.b.CreateCondBr(u.Ule(u.Add(off_a4, u.I64(4)), len), do4, tail1);
+
+    u.b.SetInsertPoint(do4);
+    Val* qa = u.Load(u.i32, u.b.CreateInBoundsGEP(u.i8, pa, off_a4), 1);
+    Val* qb = u.Load(u.i32, u.b.CreateInBoundsGEP(u.i8, pb, off_a4), 1);
+    Val* off4 = u.Add(off_a4, u.I64(4));
+    u.b.CreateCondBr(u.Ne(qa, qb), ret1, tail1);
+
+    u.b.SetInsertPoint(tail1);
+    Val* off_a1 = u.Phi2(u.i64, off_a4, tail4, off4, do4);
+    auto* bhdr = u.BB(key_neq_fn, "kn.bhdr");
+    auto* bbody = u.BB(key_neq_fn, "kn.bbody");
+    auto* blat = u.BB(key_neq_fn, "kn.blat");
+    auto* ret0 = u.BB(key_neq_fn, "kn.eq");
+    u.b.CreateBr(bhdr);
+
+    u.b.SetInsertPoint(bhdr);
+    auto* bp = llvm::PHINode::Create(u.i64, 2, "kn.b", bhdr);
+    bp->addIncoming(off_a1, tail1);
+    u.b.CreateCondBr(u.Ult(bp, len), bbody, ret0);
+
+    u.b.SetInsertPoint(bbody);
+    Val* ba = u.Load(u.i8, u.b.CreateInBoundsGEP(u.i8, pa, bp), 1);
+    Val* bb_v = u.Load(u.i8, u.b.CreateInBoundsGEP(u.i8, pb, bp), 1);
+    u.b.CreateCondBr(u.Ne(ba, bb_v), ret1, blat);
+
+    u.b.SetInsertPoint(blat);
+    Val* nb = u.b.CreateAdd(bp, u.I64(1), "", true, true);
+    bp->addIncoming(nb, blat);
+    u.b.CreateBr(bhdr);
+
+    u.b.SetInsertPoint(ret0);
+    u.b.CreateRet(u.b.getInt8(0));
+    u.b.SetInsertPoint(ret1);
+    u.b.CreateRet(u.b.getInt8(1));
+  }
+
+  // Cold helper for arbitrary cmp_width (!= 0, 8, 16) so the hot SIMD
+  // boundary-mask paths stay leaf functions with no call-clobber spills.
+  LFn* bnd_gen_fn =
+      u.CreateFn(u.b.getVoidTy(), {u.ptr}, "tinylamb_win_boundary_gen",
+                 LFn::InternalLinkage, /*noalias=*/{},
+                 /*readonly=*/{0}, /*writeonly=*/{},
+                 /*nocapture=*/{0});
+  bnd_gen_fn->addFnAttr(llvm::Attribute::NoUnwind);
+  bnd_gen_fn->addFnAttr(llvm::Attribute::WillReturn);
+  bnd_gen_fn->addFnAttr(llvm::Attribute::NoInline);
+  jit_detail::SetParamNonNullAlignDeref(bnd_gen_fn, 0, alignof(void*),
+                                        sizeof(WinBoundaryDesc));
+  {
+    Val* desc = bnd_gen_fn->arg_begin();
+    u.Entry(bnd_gen_fn);
+    Val* keys = u.Load(u.ptr, desc, 8);
+    Val* order = u.Load(u.ptr, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(8)), 8);
+    Val* n = u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(16)), 8);
+    Val* stride =
+        u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(24)), 8);
+    Val* cmp_w = u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(32)), 8);
+    Val* out_mask =
+        u.Load(u.ptr, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(40)), 8);
+    Val* has_order = u.Ne(order, null_ptr);
+    auto kp_at = [&](Val* idx) -> Val* {
+      Val* row = u.IfElse(
+          has_order, "wbg.ord",
+          [&] { return u.Z64(u.LoadAt(u.i32, order, idx, 4)); },
+          [&] { return idx; });
+      return u.b.CreateGEP(u.i8, keys, u.Mul(row, stride));
+    };
+    Val* p0_g = kp_at(u.I64(0));
+    (void)EmitLoopRegion<1U>(
+        bnd_gen_fn, u.I64(1), n, {p0_g}, "wbg",
+        [&](Val* i, const vector<llvm::PHINode*>& phis) -> vector<Val*> {
+          Val* curp = kp_at(i);
+          Val* neq = u.b.CreateCall(key_neq_fn, {phis[0], curp, cmp_w});
+          u.StoreAt(u.i8, neq, out_mask, i, 1);
+          return {curp};
+        },
+        /*nuw_step=*/true, /*disable_vec_unroll=*/true);
+    u.b.CreateRetVoid();
+  }
+
+  // 1. tinylamb_win_boundary_mask(const WinBoundaryDesc* desc)
+  {
+    LFn* fn = u.CreateFn(u.b.getVoidTy(), {u.ptr}, kWinBoundarySym,
+                         LFn::ExternalLinkage, /*noalias=*/{},
+                         /*readonly=*/{0}, /*writeonly=*/{},
+                         /*nocapture=*/{0});
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->addFnAttr(llvm::Attribute::WillReturn);
+    jit_detail::SetParamNonNullAlignDeref(fn, 0, alignof(void*),
+                                          sizeof(WinBoundaryDesc));
+    Val* desc = fn->arg_begin();
+    u.Entry(fn);
+    Val* keys = u.Load(u.ptr, desc, 8);
+    Val* order = u.Load(u.ptr, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(8)), 8);
+    Val* n = u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(16)), 8);
+    Val* stride =
+        u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(24)), 8);
+    Val* cmp_w = u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(32)), 8);
+    Val* out_mask =
+        u.Load(u.ptr, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(40)), 8);
+    auto* done_bb = u.BB(fn, "wb.done");
+    auto* nz_bb = u.BB(fn, "wb.nz");
+    u.b.CreateCondBr(u.Eq(n, u.I64(0)), done_bb, nz_bb);
+
+    u.b.SetInsertPoint(nz_bb);
+    u.StoreAt(u.i8, u.b.getInt8(1), out_mask, u.I64(0), 1);
+    auto* gt1_bb = u.BB(fn, "wb.gt1");
+    u.b.CreateCondBr(u.Ule(n, u.I64(1)), done_bb, gt1_bb);
+
+    u.b.SetInsertPoint(gt1_bb);
+    auto* cw0_bb = u.BB(fn, "wb.cw0");
+    auto* cwnz_bb = u.BB(fn, "wb.cwnz");
+    u.b.CreateCondBr(u.Eq(cmp_w, u.I64(0)), cw0_bb, cwnz_bb);
+
+    u.b.SetInsertPoint(cw0_bb);
+    (void)EmitLoopRegion<1U>(
+        fn, u.I64(1), n, {}, "wb.z",
+        [&](Val* i, const vector<llvm::PHINode*>&) -> vector<Val*> {
+          u.StoreAt(u.i8, u.b.getInt8(0), out_mask, i, 1);
+          return {};
+        },
+        /*nuw_step=*/true);
+    u.b.CreateBr(done_bb);
+
+    u.b.SetInsertPoint(cwnz_bb);
+    Val* has_order = u.Ne(order, null_ptr);
+    auto key_ptr_at = [&](Val* idx) -> Val* {
+      Val* row = u.IfElse(
+          has_order, "wb.ord",
+          [&] { return u.Z64(u.LoadAt(u.i32, order, idx, 4)); },
+          [&] { return idx; });
+      return u.b.CreateGEP(u.i8, keys, u.Mul(row, stride));
+    };
+
+    auto* w8_bb = u.BB(fn, "wb.w8");
+    auto* chk16_bb = u.BB(fn, "wb.c16");
+    u.b.CreateCondBr(u.Eq(cmp_w, u.I64(8)), w8_bb, chk16_bb);
+
+    // Path A: cmp_width == 8 -> SIMD <w64 x i64> adjacent compare + <w64 x i8>
+    // mask store (direct contiguous path when order==nullptr && stride==8,
+    // gathered + L7-prefetched path when order!=nullptr).
+    u.b.SetInsertPoint(w8_bb);
+    if (w64 >= 2U) {
+      auto* v64_ty = llvm::FixedVectorType::get(u.i64, w64);
+      auto* v8_ty = llvm::FixedVectorType::get(u.i8, w64);
+      Val* vec_end = u.Add(
+          u.I64(1),
+          u.And(u.Sub(n, u.I64(1)), u.I64(~static_cast<uint64_t>(w64 - 1U))));
+      auto* dir_bb = u.BB(fn, "wb.w8dir");
+      auto* ind_chk = u.BB(fn, "wb.w8ic");
+      auto* ind_bb = u.BB(fn, "wb.w8ind");
+      auto* str_bb = u.BB(fn, "wb.w8str");
+      auto* w8_tail = u.BB(fn, "wb.w8t");
+      Val* is_dir = u.And(u.Not(has_order), u.Eq(stride, u.I64(8)));
+      u.b.CreateCondBr(is_dir, dir_bb, ind_chk);
+
+      u.b.SetInsertPoint(ind_chk);
+      u.b.CreateCondBr(has_order, ind_bb, str_bb);
+
+      u.b.SetInsertPoint(dir_bb);
+      (void)DispatchLoopRegion(
+          w64, fn, u.I64(1), vec_end, {}, "wb.dv8",
+          [&](Val* i, const vector<llvm::PHINode*>&) -> vector<Val*> {
+            auto* lp = u.b.CreateLoad(
+                v64_ty, u.b.CreateInBoundsGEP(u.i64, keys, u.Sub(i, u.I64(1))));
+            lp->setAlignment(llvm::Align(1));
+            auto* lc =
+                u.b.CreateLoad(v64_ty, u.b.CreateInBoundsGEP(u.i64, keys, i));
+            lc->setAlignment(llvm::Align(1));
+            Val* neq = u.b.CreateICmpNE(lp, lc);
+            Val* z8 = u.b.CreateZExt(neq, v8_ty);
+            auto* st =
+                u.b.CreateStore(z8, u.b.CreateInBoundsGEP(u.i8, out_mask, i));
+            st->setAlignment(llvm::Align(1));
+            return {};
+          },
+          /*nuw_step=*/true);
+      Val* dir_prev = u.Load(
+          u.i64, u.b.CreateInBoundsGEP(u.i64, keys, u.Sub(vec_end, u.I64(1))),
+          1);
+      auto* dir_end = u.b.GetInsertBlock();
+      u.b.CreateBr(w8_tail);
+
+      u.b.SetInsertPoint(ind_bb);
+      Val* r0 = u.Z64(u.LoadAt(u.i32, order, u.I64(0), 4));
+      Val* init_prev =
+          u.Load(u.i64, u.b.CreateGEP(u.i8, keys, u.Mul(r0, stride)), 1);
+      llvm::SmallVector<int, 16> shift_idx;
+      shift_idx.push_back(
+          static_cast<int>(w64));  // lane 0 comes from prev_last
+      for (unsigned l = 0; l + 1U < w64; ++l) {
+        shift_idx.push_back(static_cast<int>(l));
+      }
+      auto ires = DispatchLoopRegion(
+          w64, fn, u.I64(1), vec_end, {init_prev}, "wb.iv8",
+          [&](Val* i, const vector<llvm::PHINode*>& phis) -> vector<Val*> {
+            Val* prev_last = phis[0];
+            Val* pf_i = u.Add(i, u.I64(w64 + 8U));
+            auto* pfb = u.BB(fn, "wb.pf");
+            auto* pfd = u.BB(fn, "wb.pfd");
+            u.b.CreateCondBr(u.Ult(pf_i, n), pfb, pfd);
+            u.b.SetInsertPoint(pfb);
+            Val* pf_row = u.Z64(u.LoadAt(u.i32, order, pf_i, 4));
+            Val* pf_ptr = u.b.CreateGEP(u.i8, keys, u.Mul(pf_row, stride));
+            u.b.CreateCall(pf_fn, {pf_ptr, u.I32(0), u.I32(3), u.I32(1)});
+            u.b.CreateBr(pfd);
+            u.b.SetInsertPoint(pfd);
+
+            Val* cur_vec = llvm::PoisonValue::get(v64_ty);
+            Val* last_k = prev_last;
+            for (unsigned lane = 0; lane < w64; ++lane) {
+              Val* idx = u.Add(i, u.I64(lane));
+              Val* row = u.Z64(u.LoadAt(u.i32, order, idx, 4));
+              Val* kp = u.b.CreateGEP(u.i8, keys, u.Mul(row, stride));
+              Val* kv = u.Load(u.i64, kp, 1);
+              cur_vec = u.b.CreateInsertElement(cur_vec, kv, u.I32(lane));
+              last_k = kv;
+            }
+            Val* prev_ins = u.b.CreateInsertElement(
+                llvm::PoisonValue::get(v64_ty), prev_last, u.I32(0));
+            Val* prev_vec =
+                u.b.CreateShuffleVector(cur_vec, prev_ins, shift_idx);
+            Val* neq = u.b.CreateICmpNE(prev_vec, cur_vec);
+            Val* z8 = u.b.CreateZExt(neq, v8_ty);
+            auto* st =
+                u.b.CreateStore(z8, u.b.CreateInBoundsGEP(u.i8, out_mask, i));
+            st->setAlignment(llvm::Align(1));
+            return {last_k};
+          },
+          /*nuw_step=*/true, /*disable_vec_unroll=*/true);
+      auto* ind_end = u.b.GetInsertBlock();
+      u.b.CreateBr(w8_tail);
+
+      u.b.SetInsertPoint(str_bb);
+      Val* str_prev = u.Load(u.i64, keys, 1);
+      auto* str_end = u.b.GetInsertBlock();
+      u.b.CreateBr(w8_tail);
+
+      u.b.SetInsertPoint(w8_tail);
+      auto* tail_start = llvm::PHINode::Create(u.i64, 3, "wb.ts", w8_tail);
+      tail_start->addIncoming(vec_end, dir_end);
+      tail_start->addIncoming(vec_end, ind_end);
+      tail_start->addIncoming(u.I64(1), str_end);
+      auto* tail_prev = llvm::PHINode::Create(u.i64, 3, "wb.tp", w8_tail);
+      tail_prev->addIncoming(dir_prev, dir_end);
+      tail_prev->addIncoming(ires[0], ind_end);
+      tail_prev->addIncoming(str_prev, str_end);
+      (void)EmitLoopRegion<1U>(
+          fn, tail_start, n, {tail_prev}, "wb.t8",
+          [&](Val* i, const vector<llvm::PHINode*>& phis) -> vector<Val*> {
+            Val* cur = u.Load(u.i64, key_ptr_at(i), 1);
+            u.StoreAt(u.i8, u.Z8(u.Ne(phis[0], cur)), out_mask, i, 1);
+            return {cur};
+          },
+          /*nuw_step=*/true, /*disable_vec_unroll=*/true);
+    } else {
+      Val* p0 = u.Load(u.i64, key_ptr_at(u.I64(0)), 1);
+      (void)EmitLoopRegion<1U>(
+          fn, u.I64(1), n, {p0}, "wb.s8",
+          [&](Val* i, const vector<llvm::PHINode*>& phis) -> vector<Val*> {
+            Val* cur = u.Load(u.i64, key_ptr_at(i), 1);
+            u.StoreAt(u.i8, u.Z8(u.Ne(phis[0], cur)), out_mask, i, 1);
+            return {cur};
+          },
+          /*nuw_step=*/true, /*disable_vec_unroll=*/true);
+    }
+    u.b.CreateBr(done_bb);
+
+    // Path B: cmp_width == 16 -> <16 x i8> branchless SIMD compare per row.
+    u.b.SetInsertPoint(chk16_bb);
+    auto* w16_bb = u.BB(fn, "wb.w16");
+    auto* gen_bb = u.BB(fn, "wb.gen");
+    u.b.CreateCondBr(u.Eq(cmp_w, u.I64(16)), w16_bb, gen_bb);
+
+    u.b.SetInsertPoint(w16_bb);
+    Val* p0_16 = key_ptr_at(u.I64(0));
+    (void)EmitLoopRegion<1U>(
+        fn, u.I64(1), n, {p0_16}, "wb.l16",
+        [&](Val* i, const vector<llvm::PHINode*>& phis) -> vector<Val*> {
+          Val* curp = key_ptr_at(i);
+          auto* la = u.b.CreateLoad(v16i8_ty, phis[0]);
+          la->setAlignment(llvm::Align(1));
+          auto* lb = u.b.CreateLoad(v16i8_ty, curp);
+          lb->setAlignment(llvm::Align(1));
+          Val* eq16 = u.b.CreateICmpEQ(la, lb);
+          Val* m16 = u.b.CreateBitCast(eq16, i16_ty);
+          Val* neq = u.Ne(m16, llvm::ConstantInt::get(i16_ty, 0xffffU));
+          u.StoreAt(u.i8, u.Z8(neq), out_mask, i, 1);
+          return {curp};
+        },
+        /*nuw_step=*/true, /*disable_vec_unroll=*/true);
+    u.b.CreateBr(done_bb);
+
+    // Path C: arbitrary cmp_width via cold NoInline helper (tail-called so
+    // hot SIMD Paths A/B remain call-free leaf code).
+    u.b.SetInsertPoint(gen_bb);
+    auto* gcall = u.b.CreateCall(bnd_gen_fn, {desc});
+    gcall->setTailCallKind(llvm::CallInst::TCK_Tail);
+    u.b.CreateRetVoid();
+
+    u.b.SetInsertPoint(done_bb);
+    u.b.CreateRetVoid();
+  }
+
+  // 2. tinylamb_win_rank(const WinRankDesc* desc, WindowRankState* state)
+  //    100% branchless ROW_NUMBER / RANK / DENSE_RANK / whole-partition
+  //    COUNT(*).
+  {
+    LFn* fn = u.CreateFn(u.b.getVoidTy(), {u.ptr, u.ptr}, kWinRankSym,
+                         LFn::ExternalLinkage, /*noalias=*/{0, 1},
+                         /*readonly=*/{0}, /*writeonly=*/{},
+                         /*nocapture=*/{0, 1});
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->addFnAttr(llvm::Attribute::WillReturn);
+    jit_detail::SetParamNonNullAlignDeref(fn, 0, alignof(void*),
+                                          sizeof(WinRankDesc));
+    jit_detail::SetParamNonNullAlignDeref(fn, 1, alignof(uint64_t),
+                                          sizeof(WindowRankState));
+    auto* it = fn->arg_begin();
+    Val *desc = it++, *st = it++;
+    u.Entry(fn);
+    Val* order = u.Load(u.ptr, desc, 8);
+    Val* part_mask =
+        u.Load(u.ptr, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(8)), 8);
+    Val* peer_mask =
+        u.Load(u.ptr, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(16)), 8);
+    Val* lo = u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(24)), 8);
+    Val* hi = u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(32)), 8);
+    Val* mf = u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(40)), 8);
+    Val* out_ints =
+        u.Load(u.ptr, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(48)), 8);
+    Val* out_nulls =
+        u.Load(u.ptr, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(56)), 8);
+    auto* done_bb = u.BB(fn, "wr.done");
+    auto* run_bb = u.BB(fn, "wr.run");
+    u.b.CreateCondBr(u.b.CreateICmpUGE(lo, hi), done_bb, run_bb);
+
+    u.b.SetInsertPoint(run_bb);
+    Val* mode = u.And(mf, u.I64(3));
+    Val* first_pre = u.Ne(u.And(mf, u.I64(256)), u.I64(0));
+    Val* has_part = u.Ne(part_mask, null_ptr);
+    Val* has_peer = u.Ne(peer_mask, null_ptr);
+    Val* base0 = u.Load(u.i64, st, 8);
+    Val* head0 = u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, st, u.I64(8)), 8);
+    Val* dense0 = u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, st, u.I64(16)), 8);
+    Val* whole_v = u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, st, u.I64(24)), 8);
+
+    auto emit_rank_row = [&](Val* idx, Val* b, Val* h, Val* d) {
+      Val* v_rn = u.Add(u.Sub(idx, b), u.I64(1));
+      Val* v_rk = u.Add(u.Sub(h, b), u.I64(1));
+      Val* v01 = u.Sel(u.Eq(mode, u.I64(0)), v_rn, v_rk);
+      Val* v23 = u.Sel(u.Eq(mode, u.I64(2)), d, whole_v);
+      Val* val = u.Sel(u.Ult(mode, u.I64(2)), v01, v23);
+      Val* dst = u.Z64(u.LoadAt(u.i32, order, idx, 4));
+      u.StoreAt(u.i64, val, out_ints, dst, 8);
+      u.StoreAt(u.i8, u.b.getInt8(0), out_nulls, dst, 1);
+    };
+
+    auto* pre_bb = u.BB(fn, "wr.pre");
+    auto* lp_bb = u.BB(fn, "wr.lp");
+    auto* entry_bb = u.b.GetInsertBlock();
+    u.b.CreateCondBr(first_pre, pre_bb, lp_bb);
+
+    u.b.SetInsertPoint(pre_bb);
+    emit_rank_row(lo, base0, head0, dense0);
+    Val* lo_p1 = u.Add(lo, u.I64(1));
+    u.b.CreateBr(lp_bb);
+
+    u.b.SetInsertPoint(lp_bb);
+    Val* start_i = u.Phi2(u.i64, lo, entry_bb, lo_p1, pre_bb);
+    auto rres = EmitLoopRegion<1U>(
+        fn, start_i, hi, {base0, head0, dense0}, "wr",
+        [&](Val* i, const vector<llvm::PHINode*>& phis) -> vector<Val*> {
+          Val* b = phis[0];
+          Val* h = phis[1];
+          Val* d = phis[2];
+          Val* is_part = u.IfElse(
+              has_part, "wr.pt",
+              [&] {
+                return u.Ne(u.LoadAt(u.i8, part_mask, i, 1), u.b.getInt8(0));
+              },
+              [&] { return u.b.getFalse(); });
+          Val* is_peer = u.IfElse(
+              has_peer, "wr.pr",
+              [&] {
+                return u.Ne(u.LoadAt(u.i8, peer_mask, i, 1), u.b.getInt8(0));
+              },
+              [&] { return u.b.getFalse(); });
+          Val* nb = u.Sel(is_part, i, b);
+          Val* nh = u.Sel(u.Or(is_part, is_peer), i, h);
+          Val* nd = u.Sel(is_part, u.I64(1), u.Add(d, u.Z64(is_peer)));
+          emit_rank_row(i, nb, nh, nd);
+          return {nb, nh, nd};
+        },
+        /*nuw_step=*/true);
+    u.StoreAt(u.i64, rres[0], st, u.I64(0), 8);
+    u.StoreAt(u.i64, rres[1], st, u.I64(1), 8);
+    u.StoreAt(u.i64, rres[2], st, u.I64(2), 8);
+    u.b.CreateBr(done_bb);
+
+    u.b.SetInsertPoint(done_bb);
+    u.b.CreateRetVoid();
+  }
+
+  // 3. tinylamb_win_nav(const WinNavDesc* desc)
+  //    Branchless LAG/LEAD over TupleRowLayout 8B columns.
+  {
+    LFn* fn =
+        u.CreateFn(u.b.getVoidTy(), {u.ptr}, kWinNavSym, LFn::ExternalLinkage,
+                   /*noalias=*/{}, /*readonly=*/{0}, /*writeonly=*/{},
+                   /*nocapture=*/{0});
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->addFnAttr(llvm::Attribute::WillReturn);
+    jit_detail::SetParamNonNullAlignDeref(fn, 0, alignof(void*),
+                                          sizeof(WinNavDesc));
+    Val* desc = fn->arg_begin();
+    u.Entry(fn);
+    Val* row_ptrs = u.Load(u.ptr, desc, 8);
+    Val* order = u.Load(u.ptr, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(8)), 8);
+    Val* col_off =
+        u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(16)), 8);
+    Val* null_bit_idx =
+        u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(24)), 8);
+    Val* base = u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(32)), 8);
+    Val* part_end =
+        u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(40)), 8);
+    Val* lo = u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(48)), 8);
+    Val* hi = u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(56)), 8);
+    Val* nav_off =
+        u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(64)), 8);
+    Val* flags = u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(72)), 8);
+    Val* def_bits =
+        u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(80)), 8);
+    Val* out_bits =
+        u.Load(u.ptr, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(88)), 8);
+    Val* out_nulls =
+        u.Load(u.ptr, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(96)), 8);
+    auto* done_bb = u.BB(fn, "wn.done");
+    auto* run_bb = u.BB(fn, "wn.run");
+    u.b.CreateCondBr(u.b.CreateICmpUGE(lo, hi), done_bb, run_bb);
+
+    u.b.SetInsertPoint(run_bb);
+    Val* is_lag = u.Ne(u.And(flags, u.I64(1)), u.I64(0));
+    Val* def_null = u.Ne(u.And(flags, u.I64(2)), u.I64(0));
+    Val* def_val = u.Sel(def_null, u.I64(0), def_bits);
+    Val* def_null_u8 = u.Z8(def_null);
+    Val* null_byte = u.LShr(null_bit_idx, u.I64(3));
+    Val* null_mask =
+        u.b.CreateTrunc(u.Shl(u.I64(1), u.And(null_bit_idx, u.I64(7))), u.i8);
+
+    Val* lag_avail = u.Sub(hi, base);
+    Val* lag_cand = u.Add(base, nav_off);
+    Val* lag_max = u.Sel(u.b.CreateICmpUGT(lo, lag_cand), lo, lag_cand);
+    Val* lag_split = u.Sel(u.b.CreateICmpUGE(nav_off, lag_avail), hi, lag_max);
+
+    Val* lead_avail = u.Sub(part_end, lo);
+    Val* lead_cand = u.Sub(part_end, nav_off);
+    Val* lead_min = u.Sel(u.Ult(hi, lead_cand), hi, lead_cand);
+    Val* lead_split =
+        u.Sel(u.b.CreateICmpUGE(nav_off, lead_avail), lo, lead_min);
+
+    Val* def_lo = u.Sel(is_lag, lo, lead_split);
+    Val* def_hi = u.Sel(is_lag, lag_split, hi);
+    Val* in_lo = u.Sel(is_lag, lag_split, lo);
+    Val* in_hi = u.Sel(is_lag, hi, lead_split);
+
+    (void)EmitLoopRegion<1U>(
+        fn, def_lo, def_hi, {}, "wn.def",
+        [&](Val* i, const vector<llvm::PHINode*>&) -> vector<Val*> {
+          Val* dst = u.Z64(u.LoadAt(u.i32, order, i, 4));
+          u.StoreAt(u.i64, def_val, out_bits, dst, 8);
+          u.StoreAt(u.i8, def_null_u8, out_nulls, dst, 1);
+          return {};
+        },
+        /*nuw_step=*/true, /*disable_vec_unroll=*/true);
+
+    // Branchless signed offset delta (`-nav_off` for LAG, `+nav_off` for LEAD).
+    Val* signed_off = u.Sel(is_lag, u.Sub(u.I64(0), nav_off), nav_off);
+    (void)EmitLoopRegion<1U>(
+        fn, in_lo, in_hi, {}, "wn.in",
+        [&](Val* i, const vector<llvm::PHINode*>&) -> vector<Val*> {
+          Val* src = u.Add(i, signed_off);
+          Val* dst = u.Z64(u.LoadAt(u.i32, order, i, 4));
+          Val* src_ord = u.Z64(u.LoadAt(u.i32, order, src, 4));
+          Val* rp = u.LoadAt(u.ptr, row_ptrs, src_ord, 8);
+          Val* nb = u.Load(u.i8, u.b.CreateInBoundsGEP(u.i8, rp, null_byte), 1);
+          Val* is_null = u.Ne(u.And(nb, null_mask), u.b.getInt8(0));
+          Val* v = u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, rp, col_off), 1);
+          u.StoreAt(u.i64, u.Sel(is_null, u.I64(0), v), out_bits, dst, 8);
+          u.StoreAt(u.i8, u.Z8(is_null), out_nulls, dst, 1);
+          return {};
+        },
+        /*nuw_step=*/true, /*disable_vec_unroll=*/true);
+    u.b.CreateBr(done_bb);
+
+    u.b.SetInsertPoint(done_bb);
+    u.b.CreateRetVoid();
+  }
+
+  // 4. Fixed ROWS frame O(1) circular-buffer interior loop in exact i128:
+  //    `tinylamb_win_rows_invertible(desc, state) -> uint64_t` (1=ok, 0=bail).
+  //    Boundary prefix/suffix and span>65536 no-ring fallback are handled by
+  //    EvalWindowFixedRowsInvertibleTierC0 in the wrapper so this hot loop
+  //    stays compact and within GPR budget (~12 live values).
+  {
+    LFn* fn = u.CreateFn(u.i64, {u.ptr, u.ptr}, kWinFixedRowsSym,
+                         LFn::ExternalLinkage, /*noalias=*/{0, 1},
+                         /*readonly=*/{0}, /*writeonly=*/{},
+                         /*nocapture=*/{0, 1});
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->addFnAttr(llvm::Attribute::WillReturn);
+    jit_detail::SetParamNonNullAlignDeref(fn, 0, alignof(void*),
+                                          sizeof(WinFixedRowsDesc));
+    jit_detail::SetParamNonNullAlignDeref(fn, 1, alignof(uint64_t),
+                                          sizeof(WindowFixedRowsState));
+    auto* it = fn->arg_begin();
+    Val *desc = it++, *st = it++;
+    u.Entry(fn);
+    Val* row_ptrs = u.Load(u.ptr, desc, 8);
+    Val* order_p =
+        u.Load(u.ptr, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(8)), 8);
+    Val* ring = u.Load(u.ptr, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(16)), 8);
+    Val* out_bits =
+        u.Load(u.ptr, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(24)), 8);
+    Val* out_nulls =
+        u.Load(u.ptr, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(32)), 8);
+    Val* rlo = u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(40)), 8);
+    Val* rhi = u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(48)), 8);
+    Val* dpair = u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(56)), 8);
+    Val* meta = u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(64)), 8);
+    Val* cnt0 = u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, st, u.I64(16)), 8);
+    Val* slo0 = u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, st, u.I64(24)), 8);
+    Val* shi0 = u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, st, u.I64(32)), 8);
+    Val* sum0 = u.Or(u.b.CreateZExt(slo0, i128_ty),
+                     u.b.CreateShl(u.b.CreateZExt(shi0, i128_ty),
+                                   llvm::ConstantInt::get(i128_ty, 64)));
+    Val* dlo = u.b.CreateSExt(u.b.CreateTrunc(dpair, u.i32), u.i64);
+    Val* dhi = u.b.CreateAShr(dpair, u.I64(32));
+    Val* ring_mask = u.And(meta, u.I64(0xffffULL));
+    Val* col_off = u.And(u.LShr(meta, u.I64(16)), u.I64(0xffffffULL));
+    Val* null_bit_idx = u.And(u.LShr(meta, u.I64(40)), u.I64(0x7ffffULL));
+    Val* null_byte = u.LShr(null_bit_idx, u.I64(3));
+    Val* null_mask =
+        u.b.CreateTrunc(u.Shl(u.I64(1), u.And(null_bit_idx, u.I64(7))), u.i8);
+    Val* kind = u.LShr(meta, u.I64(62));
+    Val* need_val = u.Ne(kind, u.I64(0));
+    auto* bail_bb = u.BB(fn, "wrr.bail");
+
+    auto res = EmitLoopRegion<1U>(
+        fn, rlo, rhi, {cnt0, sum0}, "wrr",
+        [&](Val* rel, const vector<llvm::PHINode*>& phis) -> vector<Val*> {
+          Val* cnt = phis[0];
+          Val* sum = phis[1];
+          Val* eslot = u.And(u.Add(rel, dlo), ring_mask);
+          Val* eoff = u.Shl(eslot, u.I64(4));
+          Val* ev = u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, ring, eoff), 8);
+          Val* enn = u.Load(
+              u.i64, u.b.CreateInBoundsGEP(u.i8, ring, u.Add(eoff, u.I64(8))),
+              8);
+          Val* hi_idx = u.Add(rel, dhi);
+          Val* hi_ord = u.Z64(u.LoadAt(u.i32, order_p, hi_idx, 4));
+          Val* rp = u.LoadAt(u.ptr, row_ptrs, hi_ord, 8);
+          Val* nb = u.Load(u.i8, u.b.CreateInBoundsGEP(u.i8, rp, null_byte), 1);
+          Val* is_nn = u.Eq(u.And(nb, null_mask), u.b.getInt8(0));
+          Val* ann = u.Z64(is_nn);
+          // Guard value load by need_val && is_nn so COUNT(col) never reads
+          // past narrow/varlen slots.
+          Val* av = u.IfElse(
+              u.And(need_val, is_nn), "wrr.lv",
+              [&] {
+                return u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, rp, col_off),
+                              1);
+              },
+              [&] { return u.I64(0); });
+          Val* aslot = u.And(hi_idx, ring_mask);
+          Val* aoff = u.Shl(aslot, u.I64(4));
+          u.StoreAt(u.i64, av, u.b.CreateInBoundsGEP(u.i8, ring, aoff),
+                    u.I64(0), 8);
+          u.StoreAt(u.i64, ann,
+                    u.b.CreateInBoundsGEP(u.i8, ring, u.Add(aoff, u.I64(8))),
+                    u.I64(0), 8);
+          Val* cnt2 = u.Add(u.Sub(cnt, enn), ann);
+          Val* sum2 = u.Add(u.Sub(sum, u.b.CreateSExt(ev, i128_ty)),
+                            u.b.CreateSExt(av, i128_ty));
+          Val* dst = u.Z64(u.LoadAt(u.i32, order_p, rel, 4));
+
+          auto* sa_bb = u.BB(fn, "wrr.sa");
+          auto* nn_bb = u.BB(fn, "wrr.nn");
+          auto* sum_bb = u.BB(fn, "wrr.sm");
+          auto* avg_bb = u.BB(fn, "wrr.av");
+          auto* store_bb = u.BB(fn, "wrr.st");
+          auto* pre_store_bb = u.b.GetInsertBlock();
+          u.b.CreateCondBr(need_val, sa_bb, store_bb);
+
+          u.b.SetInsertPoint(sa_bb);
+          u.b.CreateCondBr(u.Eq(cnt2, u.I64(0)), store_bb, nn_bb);
+
+          u.b.SetInsertPoint(nn_bb);
+          u.b.CreateCondBr(u.Eq(kind, u.I64(1)), sum_bb, avg_bb);
+
+          u.b.SetInsertPoint(sum_bb);
+          Val* s64 = u.b.CreateTrunc(sum2, u.i64);
+          Val* s_ext = u.b.CreateSExt(s64, i128_ty);
+          auto* sok_bb = u.BB(fn, "wrr.sok");
+          auto* sbr = u.b.CreateCondBr(u.Ne(s_ext, sum2), bail_bb, sok_bb);
+          sbr->setMetadata(llvm::LLVMContext::MD_prof, u.UnlikelyWeights());
+          u.b.SetInsertPoint(sok_bb);
+          u.b.CreateBr(store_bb);
+
+          u.b.SetInsertPoint(avg_bb);
+          Val* lim = llvm::ConstantInt::getSigned(i128_ty, int64_t{1} << 53);
+          Val* nlim =
+              llvm::ConstantInt::getSigned(i128_ty, -(int64_t{1} << 53));
+          Val* avg_oob =
+              u.Or(u.b.CreateICmpSLT(sum2, nlim), u.b.CreateICmpSGT(sum2, lim));
+          auto* aok_bb = u.BB(fn, "wrr.aok");
+          auto* abr = u.b.CreateCondBr(avg_oob, bail_bb, aok_bb);
+          abr->setMetadata(llvm::LLVMContext::MD_prof, u.UnlikelyWeights());
+          u.b.SetInsertPoint(aok_bb);
+          Val* a64 = u.b.CreateTrunc(sum2, u.i64);
+          Val* favg = u.b.CreateFDiv(u.b.CreateSIToFP(a64, u.b.getDoubleTy()),
+                                     u.b.CreateSIToFP(cnt2, u.b.getDoubleTy()));
+          Val* favg_bits = u.b.CreateBitCast(favg, u.i64);
+          u.b.CreateBr(store_bb);
+
+          u.b.SetInsertPoint(store_bb);
+          auto* out_val = llvm::PHINode::Create(u.i64, 4, "wrr.ov", store_bb);
+          out_val->addIncoming(cnt2, pre_store_bb);
+          out_val->addIncoming(u.I64(0), sa_bb);
+          out_val->addIncoming(s64, sok_bb);
+          out_val->addIncoming(favg_bits, aok_bb);
+          auto* out_is_null =
+              llvm::PHINode::Create(u.i8, 4, "wrr.on", store_bb);
+          out_is_null->addIncoming(u.b.getInt8(0), pre_store_bb);
+          out_is_null->addIncoming(u.b.getInt8(1), sa_bb);
+          out_is_null->addIncoming(u.b.getInt8(0), sok_bb);
+          out_is_null->addIncoming(u.b.getInt8(0), aok_bb);
+          u.StoreAt(u.i64, out_val, out_bits, dst, 8);
+          u.StoreAt(u.i8, out_is_null, out_nulls, dst, 1);
+          return {cnt2, sum2};
+        },
+        /*nuw_step=*/true, /*disable_vec_unroll=*/true);
+
+    u.StoreAt(u.i64, res[0], st, u.I64(2), 8);
+    u.StoreAt(u.i64, u.b.CreateTrunc(res[1], u.i64), st, u.I64(3), 8);
+    u.StoreAt(
+        u.i64,
+        u.b.CreateTrunc(
+            u.b.CreateLShr(res[1], llvm::ConstantInt::get(i128_ty, 64)), u.i64),
+        st, u.I64(4), 8);
+    u.b.CreateRet(u.I64(1));
+
+    u.b.SetInsertPoint(bail_bb);
+    u.b.CreateRet(u.I64(0));
+  }
+
+  return true;
+}
 
 std::optional<JitEncodedCodecStage> JitEncodedCodecStage::Acquire() noexcept {
   if (!JitInt64Kernels::Available() || jit_detail::IsJitProcessExiting()) {
@@ -33217,6 +34264,81 @@ std::optional<JitEncodedStage> JitEncodedStage::Compile(
     return std::nullopt;
   }
 }
+
+std::optional<JitWindowStage> JitWindowStage::Acquire() noexcept {
+  if (!JitInt64Kernels::Available() || jit_detail::IsJitProcessExiting()) {
+    return std::nullopt;
+  }
+  try {
+    const auto tier =
+        jit_detail::ResolveJitCompileTier(jit_detail::JitCompileTier::kTierB);
+    const auto key =
+        static_cast<uint8_t>((static_cast<unsigned>(tier) << 1U) |
+                             (jit_detail::IsJitOptDisabled() ? 1U : 0U));
+    const auto bit = static_cast<uint8_t>(1U << key);
+    CompiledModPtr handle = WindowStageJitCache().Lookup(key);
+    if (!handle) {
+      if ((g_win_stage_failed.load(std::memory_order_acquire) & bit) != 0U) {
+        return std::nullopt;
+      }
+      const auto& mem_budget = ProcessMemoryBudget::Global();
+      const size_t col_limit = mem_budget.ColumnarPoolLimit();
+      if ((col_limit != 0 &&
+           col_limit < jit_detail::JitCacheRegistry::kMinGlobalBudgetBytes) ||
+          (mem_budget.Limit() != 0 &&
+           mem_budget.Limit() <
+               jit_detail::JitCacheRegistry::kMinGlobalBudgetBytes)) {
+        return std::nullopt;
+      }
+      auto compile = [key, bit, tier]() -> CompiledModPtr {
+        auto h = WindowStageJitCache().GetOrCompile(
+            key, [tier] { return EmitWindowStageModule(tier); },
+            [](const CompiledModPtr& m) noexcept {
+              return m ? m->ChargedBytes() : size_t{0};
+            });
+        if (!h || h->Lookup<DescVoidFn>(kWinBoundarySym) == nullptr ||
+            h->Lookup<DescStateVoidFn>(kWinRankSym) == nullptr ||
+            h->Lookup<DescVoidFn>(kWinNavSym) == nullptr ||
+            h->Lookup<DescStateRetFn>(kWinFixedRowsSym) == nullptr) {
+          g_win_stage_failed.fetch_or(bit, std::memory_order_acq_rel);
+          return nullptr;
+        }
+        return h;
+      };
+      if (jit_detail::CanRunAsyncJit()) {
+        if ((g_win_stage_inflight.fetch_or(bit, std::memory_order_acq_rel) &
+             bit) == 0U) {
+          const bool ok = TrySubmitBackgroundTask([compile, bit]() noexcept {
+            try {
+              if (!jit_detail::IsJitProcessExiting()) (void)compile();
+            } catch (...) {
+            }
+            g_win_stage_inflight.fetch_and(static_cast<uint8_t>(~bit),
+                                           std::memory_order_acq_rel);
+          });
+          if (!ok) {
+            g_win_stage_inflight.fetch_and(static_cast<uint8_t>(~bit),
+                                           std::memory_order_acq_rel);
+          } else if (auto* submits = ThreadStatementAsyncTierSubmits();
+                     submits != nullptr) {
+            submits->fetch_add(1, std::memory_order_relaxed);
+          }
+        }
+        return std::nullopt;
+      }
+      handle = compile();
+      if (!handle) return std::nullopt;
+    }
+    auto boundary = handle->Lookup<DescVoidFn>(kWinBoundarySym);
+    auto rank = handle->Lookup<DescStateVoidFn>(kWinRankSym);
+    auto nav = handle->Lookup<DescVoidFn>(kWinNavSym);
+    auto fixed_rows = handle->Lookup<DescStateRetFn>(kWinFixedRowsSym);
+    if (!boundary || !rank || !nav || !fixed_rows) return std::nullopt;
+    return JitWindowStage(std::move(handle), boundary, rank, nav, fixed_rows);
+  } catch (...) {
+    return std::nullopt;
+  }
+}
 #else
 std::optional<JitEncodedCodecStage> JitEncodedCodecStage::Acquire() noexcept {
   return std::nullopt;
@@ -33229,6 +34351,9 @@ std::optional<JitEncodedStage> JitEncodedStage::Lookup(
 std::optional<JitEncodedStage> JitEncodedStage::Compile(
     const LambScalar&, std::span<const StageProgram::EncodedReadSpec>,
     bool) noexcept {
+  return std::nullopt;
+}
+std::optional<JitWindowStage> JitWindowStage::Acquire() noexcept {
   return std::nullopt;
 }
 #endif
@@ -33371,6 +34496,187 @@ bool JitEncodedStage::Run(std::span<const EncodedColRuntime> cols,
   (void)out_rows;
   (void)out_vals;
   return false;
+}
+
+void JitWindowStage::ComputeBoundaryMask(const uint8_t* keys,
+                                         const uint32_t* order, size_t n,
+                                         size_t stride, size_t cmp_width,
+                                         uint8_t* out_mask) const noexcept {
+  if (n == 0 || out_mask == nullptr) return;
+#ifdef TINYLAMB_HAS_LLVM
+  if (boundary_ != nullptr &&
+      (cmp_width == 0 || (keys != nullptr && stride >= cmp_width))) {
+    pin_->RecordExecution(n);
+    const WinBoundaryDesc desc{keys,
+                               order,
+                               static_cast<uint64_t>(n),
+                               static_cast<uint64_t>(stride),
+                               static_cast<uint64_t>(cmp_width),
+                               out_mask};
+    CallJit(boundary_, &desc);
+    return;
+  }
+#endif
+  ComputeIndexedKeyBoundaryMask(keys, order, n, stride, cmp_width, out_mask);
+}
+
+void JitWindowStage::EvalRank(WindowRankMode mode, const uint32_t* order,
+                              const uint8_t* part_mask,
+                              const uint8_t* peer_mask, size_t lo, size_t hi,
+                              bool first_preinit, WindowRankState* state,
+                              int64_t* out_ints,
+                              uint8_t* out_nulls) const noexcept {
+  if (lo >= hi || order == nullptr || state == nullptr || out_ints == nullptr ||
+      out_nulls == nullptr) {
+    return;
+  }
+#ifdef TINYLAMB_HAS_LLVM
+  if (rank_ != nullptr) {
+    pin_->RecordExecution(hi - lo);
+    const uint64_t mf = static_cast<uint64_t>(mode) |
+                        (first_preinit ? uint64_t{256} : uint64_t{0});
+    const WinRankDesc desc{order,
+                           part_mask,
+                           peer_mask,
+                           static_cast<uint64_t>(lo),
+                           static_cast<uint64_t>(hi),
+                           mf,
+                           out_ints,
+                           out_nulls};
+    CallJit(rank_, &desc, static_cast<void*>(state));
+    return;
+  }
+#endif
+  EvalWindowRankTierC0(mode, order, part_mask, peer_mask, lo, hi, first_preinit,
+                       state, out_ints, out_nulls);
+}
+
+void JitWindowStage::EvalNav(const uint8_t* const* row_ptrs,
+                             const uint32_t* order, size_t col_off,
+                             size_t null_bit_idx, size_t base, size_t part_end,
+                             size_t lo, size_t hi, size_t nav_offset,
+                             bool is_lag, uint64_t default_bits,
+                             bool default_null, uint64_t* out_bits,
+                             uint8_t* out_nulls) const noexcept {
+  if (lo >= hi || row_ptrs == nullptr || order == nullptr ||
+      out_bits == nullptr || out_nulls == nullptr) {
+    return;
+  }
+#ifdef TINYLAMB_HAS_LLVM
+  if (nav_ != nullptr) {
+    pin_->RecordExecution(hi - lo);
+    const uint64_t fl = (is_lag ? uint64_t{1} : uint64_t{0}) |
+                        (default_null ? uint64_t{2} : uint64_t{0});
+    const WinNavDesc desc{row_ptrs,
+                          order,
+                          static_cast<uint64_t>(col_off),
+                          static_cast<uint64_t>(null_bit_idx),
+                          static_cast<uint64_t>(base),
+                          static_cast<uint64_t>(part_end),
+                          static_cast<uint64_t>(lo),
+                          static_cast<uint64_t>(hi),
+                          static_cast<uint64_t>(nav_offset),
+                          fl,
+                          default_bits,
+                          out_bits,
+                          out_nulls};
+    CallJit(nav_, &desc);
+    return;
+  }
+#endif
+  EvalWindowNavTierC0(row_ptrs, order, col_off, null_bit_idx, base, part_end,
+                      lo, hi, nav_offset, is_lag, default_bits, default_null,
+                      out_bits, out_nulls);
+}
+
+bool JitWindowStage::EvalFixedRowsInvertible(
+    WindowFixedRowsKind kind, const uint8_t* const* row_ptrs,
+    const uint32_t* order, size_t p_start, size_t m, size_t col_off,
+    size_t null_bit_idx, int64_t start_delta, int64_t end_delta, size_t rel_lo,
+    size_t rel_hi, WindowRingSlot* ring, size_t ring_mask,
+    WindowFixedRowsState* state, uint64_t* out_bits,
+    uint8_t* out_nulls) const noexcept {
+  if (rel_lo >= rel_hi || row_ptrs == nullptr || order == nullptr ||
+      state == nullptr || out_bits == nullptr || out_nulls == nullptr) {
+    return true;
+  }
+#ifdef TINYLAMB_HAS_LLVM
+  if (fixed_rows_ != nullptr && ring != nullptr && start_delta <= end_delta) {
+    const __int128 rlo128 = static_cast<__int128>(rel_lo);
+    const __int128 rhi128 = static_cast<__int128>(rel_hi);
+    const __int128 m128 = static_cast<__int128>(m);
+    const __int128 sd128 = static_cast<__int128>(start_delta);
+    const __int128 ed128 = static_cast<__int128>(end_delta);
+    __int128 ilo128 =
+        std::max(rel_lo == 0 ? __int128{1} : rlo128, __int128{1} - sd128);
+    if (ilo128 > rhi128) ilo128 = rhi128;
+    __int128 ihi128 = std::min(rhi128, m128 - ed128);
+    if (ihi128 < ilo128) ihi128 = ilo128;
+    const auto ilo = static_cast<size_t>(ilo128);
+    const auto ihi = static_cast<size_t>(ihi128);
+    if (rel_lo < ilo && !EvalWindowFixedRowsInvertibleTierC0(
+                            kind, row_ptrs, order, p_start, m, col_off,
+                            null_bit_idx, start_delta, end_delta, rel_lo, ilo,
+                            ring, ring_mask, state, out_bits, out_nulls)) {
+      return false;
+    }
+    const __int128 exp_wlo = ilo128 + sd128 - __int128{1};
+    const __int128 exp_whi = ilo128 + ed128;
+    const __int128 dlo128 = exp_wlo - ilo128;
+    const __int128 dhi128 = exp_whi - ilo128;
+    const bool fit =
+        ilo < ihi && static_cast<__int128>(state->win_lo) == exp_wlo &&
+        static_cast<__int128>(state->win_hi) == exp_whi &&
+        dlo128 >= INT32_MIN && dlo128 <= INT32_MAX && dhi128 >= INT32_MIN &&
+        dhi128 <= INT32_MAX && ring_mask <= 0xffffULL &&
+        col_off <= 0xffffffULL && null_bit_idx <= 0x7ffffULL &&
+        static_cast<uint64_t>(kind) <= 2ULL;
+    if (fit) {
+      pin_->RecordExecution(ihi - ilo);
+      const uint64_t dpair =
+          static_cast<uint64_t>(
+              static_cast<uint32_t>(static_cast<int32_t>(dlo128))) |
+          (static_cast<uint64_t>(
+               static_cast<uint32_t>(static_cast<int32_t>(dhi128)))
+           << 32U);
+      const uint64_t meta =
+          (static_cast<uint64_t>(ring_mask) & 0xffffULL) |
+          ((static_cast<uint64_t>(col_off) & 0xffffffULL) << 16U) |
+          ((static_cast<uint64_t>(null_bit_idx) & 0x7ffffULL) << 40U) |
+          (static_cast<uint64_t>(kind) << 62U);
+      const WinFixedRowsDesc desc{row_ptrs,
+                                  order + p_start,
+                                  ring,
+                                  out_bits,
+                                  out_nulls,
+                                  static_cast<uint64_t>(ilo),
+                                  static_cast<uint64_t>(ihi),
+                                  dpair,
+                                  meta};
+      if (CallJit(fixed_rows_, &desc, static_cast<void*>(state)) == 0ULL) {
+        return false;
+      }
+      state->win_lo = static_cast<size_t>(ihi128 + sd128 - __int128{1});
+      state->win_hi = static_cast<size_t>(ihi128 + ed128);
+      if (ihi < rel_hi) {
+        return EvalWindowFixedRowsInvertibleTierC0(
+            kind, row_ptrs, order, p_start, m, col_off, null_bit_idx,
+            start_delta, end_delta, ihi, rel_hi, ring, ring_mask, state,
+            out_bits, out_nulls);
+      }
+      return true;
+    }
+    if (ilo < rel_hi) {
+      return EvalWindowFixedRowsInvertibleTierC0(
+          kind, row_ptrs, order, p_start, m, col_off, null_bit_idx, start_delta,
+          end_delta, ilo, rel_hi, ring, ring_mask, state, out_bits, out_nulls);
+    }
+    return true;
+  }
+#endif
+  return EvalWindowFixedRowsInvertibleTierC0(
+      kind, row_ptrs, order, p_start, m, col_off, null_bit_idx, start_delta,
+      end_delta, rel_lo, rel_hi, ring, ring_mask, state, out_bits, out_nulls);
 }
 
 size_t JitDefaultThresholdRows() noexcept {

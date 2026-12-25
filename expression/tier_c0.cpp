@@ -6700,4 +6700,229 @@ bool ExecuteEncodedStageTierC0(
   return true;
 }
 
+void EvalWindowRankTierC0(WindowRankMode mode, const uint32_t* order,
+                          const uint8_t* part_mask, const uint8_t* peer_mask,
+                          size_t lo, size_t hi, bool first_preinit,
+                          WindowRankState* state, int64_t* out_ints,
+                          uint8_t* out_nulls) noexcept {
+  if (lo >= hi || order == nullptr || state == nullptr || out_ints == nullptr ||
+      out_nulls == nullptr) {
+    return;
+  }
+  uint64_t base = state->base;
+  uint64_t head = state->head;
+  uint64_t dense = state->dense;
+  const uint64_t whole_val = state->whole_val;
+  auto emit_one = [&](size_t idx) noexcept {
+    int64_t v = 0;
+    switch (mode) {
+      case WindowRankMode::kRowNumber:
+        v = static_cast<int64_t>((static_cast<uint64_t>(idx) - base) + 1ULL);
+        break;
+      case WindowRankMode::kRank:
+        v = static_cast<int64_t>((head - base) + 1ULL);
+        break;
+      case WindowRankMode::kDenseRank:
+        v = static_cast<int64_t>(dense);
+        break;
+      case WindowRankMode::kWholeCountStar:
+        v = static_cast<int64_t>(whole_val);
+        break;
+    }
+    const uint32_t dst = order[idx];
+    out_ints[dst] = v;
+    out_nulls[dst] = 0U;
+  };
+  size_t i = lo;
+  if (first_preinit) {
+    emit_one(i);
+    ++i;
+  }
+  for (; i < hi; ++i) {
+    const bool is_part = part_mask != nullptr && part_mask[i] != 0U;
+    const bool is_peer = peer_mask != nullptr && peer_mask[i] != 0U;
+    base = is_part ? static_cast<uint64_t>(i) : base;
+    head = (is_part || is_peer) ? static_cast<uint64_t>(i) : head;
+    dense = is_part ? uint64_t{1} : (dense + (is_peer ? uint64_t{1} : 0ULL));
+    emit_one(i);
+  }
+  state->base = base;
+  state->head = head;
+  state->dense = dense;
+}
+
+void EvalWindowNavTierC0(const uint8_t* const* row_ptrs, const uint32_t* order,
+                         size_t col_off, size_t null_bit_idx, size_t base,
+                         size_t part_end, size_t lo, size_t hi,
+                         size_t nav_offset, bool is_lag, uint64_t default_bits,
+                         bool default_null, uint64_t* out_bits,
+                         uint8_t* out_nulls) noexcept {
+  if (lo >= hi || row_ptrs == nullptr || order == nullptr ||
+      out_bits == nullptr || out_nulls == nullptr) {
+    return;
+  }
+  const size_t null_byte = null_bit_idx >> 3U;
+  const uint8_t null_mask = static_cast<uint8_t>(1U << (null_bit_idx & 7U));
+  const uint8_t def_null_u8 = default_null ? uint8_t{1} : uint8_t{0};
+  const uint64_t def_val_u64 = default_null ? uint64_t{0} : default_bits;
+  size_t def_lo = lo;
+  size_t def_hi = lo;
+  size_t in_lo = lo;
+  size_t in_hi = lo;
+  if (is_lag) {
+    const size_t avail = hi - base;
+    const size_t split =
+        nav_offset >= avail ? hi : std::max(lo, base + nav_offset);
+    def_lo = lo;
+    def_hi = split;
+    in_lo = split;
+    in_hi = hi;
+  } else {
+    const size_t avail = part_end - lo;
+    const size_t split =
+        nav_offset >= avail ? lo : std::min(hi, part_end - nav_offset);
+    in_lo = lo;
+    in_hi = split;
+    def_lo = split;
+    def_hi = hi;
+  }
+  for (size_t i = def_lo; i < def_hi; ++i) {
+    const uint32_t dst = order[i];
+    out_bits[dst] = def_val_u64;
+    out_nulls[dst] = def_null_u8;
+  }
+  for (size_t i = in_lo; i < in_hi; ++i) {
+    const size_t src = is_lag ? (i - nav_offset) : (i + nav_offset);
+    const uint32_t dst = order[i];
+    const uint8_t* rp = row_ptrs[order[src]];
+    const bool is_null = (rp[null_byte] & null_mask) != 0U;
+    uint64_t bits = 0;
+    std::memcpy(&bits, rp + col_off, sizeof(uint64_t));
+    out_bits[dst] = is_null ? uint64_t{0} : bits;
+    out_nulls[dst] = is_null ? uint8_t{1} : uint8_t{0};
+  }
+}
+
+bool EvalWindowFixedRowsInvertibleTierC0(
+    WindowFixedRowsKind kind, const uint8_t* const* row_ptrs,
+    const uint32_t* order, size_t p_start, size_t m, size_t col_off,
+    size_t null_bit_idx, int64_t start_delta, int64_t end_delta, size_t rel_lo,
+    size_t rel_hi, WindowRingSlot* ring, size_t ring_mask,
+    WindowFixedRowsState* state, uint64_t* out_bits,
+    uint8_t* out_nulls) noexcept {
+  if (rel_lo >= rel_hi || row_ptrs == nullptr || order == nullptr ||
+      state == nullptr || out_bits == nullptr || out_nulls == nullptr) {
+    return true;
+  }
+  const size_t null_byte = null_bit_idx >> 3U;
+  const uint8_t null_mask = static_cast<uint8_t>(1U << (null_bit_idx & 7U));
+  const bool need_val = kind != WindowFixedRowsKind::kCountCol;
+  const bool use_ring = ring != nullptr;
+  auto clamp_bound = [m](size_t rel, int64_t delta,
+                         int64_t extra_hi) noexcept -> size_t {
+    const platform::Int128 v =
+        static_cast<platform::Int128>(rel) + delta + extra_hi;
+    if (v <= 0) return 0U;
+    if (v >= static_cast<platform::Int128>(m)) return m;
+    return static_cast<size_t>(v);
+  };
+  uint64_t win_lo = state->win_lo;
+  uint64_t win_hi = state->win_hi;
+  int64_t cnt = state->cnt;
+  platform::Int128 sum_i = static_cast<platform::Int128>(
+      (static_cast<platform::UInt128>(static_cast<uint64_t>(state->sum_hi))
+       << 64U) |
+      state->sum_lo);
+  constexpr platform::Int128 kI64Min =
+      static_cast<platform::Int128>(std::numeric_limits<int64_t>::min());
+  constexpr platform::Int128 kI64Max =
+      static_cast<platform::Int128>(std::numeric_limits<int64_t>::max());
+  constexpr platform::Int128 kAvgExactLim =
+      static_cast<platform::Int128>(int64_t{1} << 53);
+
+  for (size_t rel = rel_lo; rel < rel_hi; ++rel) {
+    const uint64_t lo = clamp_bound(rel, start_delta, 0);
+    const uint64_t hi = clamp_bound(rel, end_delta, 1);
+    const uint32_t dst = order[p_start + rel];
+    if (lo >= hi) {
+      if (kind == WindowFixedRowsKind::kCountCol) {
+        out_bits[dst] = 0ULL;
+        out_nulls[dst] = 0U;
+      } else {
+        out_bits[dst] = 0ULL;
+        out_nulls[dst] = 1U;
+      }
+      continue;
+    }
+    if (win_hi < lo) {
+      win_lo = win_hi = lo;
+      cnt = 0;
+      sum_i = 0;
+    }
+    while (win_lo < lo) {
+      uint64_t nn = 0;
+      int64_t v = 0;
+      if (use_ring) {
+        const size_t slot = static_cast<size_t>(win_lo) & ring_mask;
+        v = ring[slot].val;
+        nn = ring[slot].nn;
+      } else {
+        const uint8_t* rp = row_ptrs[order[p_start + win_lo]];
+        nn = (rp[null_byte] & null_mask) == 0U ? uint64_t{1} : uint64_t{0};
+        if (nn != 0U && need_val) {
+          std::memcpy(&v, rp + col_off, sizeof(int64_t));
+        }
+      }
+      cnt -= static_cast<int64_t>(nn);
+      if (nn != 0U) sum_i -= v;
+      ++win_lo;
+    }
+    while (win_hi < hi) {
+      const uint8_t* rp = row_ptrs[order[p_start + win_hi]];
+      const uint64_t nn =
+          (rp[null_byte] & null_mask) == 0U ? uint64_t{1} : uint64_t{0};
+      int64_t v = 0;
+      if (nn != 0U && need_val) {
+        std::memcpy(&v, rp + col_off, sizeof(int64_t));
+      }
+      if (use_ring) {
+        const size_t slot = static_cast<size_t>(win_hi) & ring_mask;
+        ring[slot].val = v;
+        ring[slot].nn = nn;
+      }
+      cnt += static_cast<int64_t>(nn);
+      if (nn != 0U) sum_i += v;
+      ++win_hi;
+    }
+    if (kind == WindowFixedRowsKind::kCountCol) {
+      out_bits[dst] = static_cast<uint64_t>(cnt);
+      out_nulls[dst] = 0U;
+    } else if (cnt == 0) {
+      out_bits[dst] = 0ULL;
+      out_nulls[dst] = 1U;
+    } else if (kind == WindowFixedRowsKind::kSumInt) {
+      if (sum_i < kI64Min || sum_i > kI64Max) {
+        return false;
+      }
+      out_bits[dst] = static_cast<uint64_t>(static_cast<int64_t>(sum_i));
+      out_nulls[dst] = 0U;
+    } else {
+      if (sum_i < -kAvgExactLim || sum_i > kAvgExactLim) {
+        return false;
+      }
+      const double avg = static_cast<double>(static_cast<int64_t>(sum_i)) /
+                         static_cast<double>(cnt);
+      out_bits[dst] = std::bit_cast<uint64_t>(avg);
+      out_nulls[dst] = 0U;
+    }
+  }
+  state->win_lo = win_lo;
+  state->win_hi = win_hi;
+  state->cnt = cnt;
+  const platform::UInt128 su = static_cast<platform::UInt128>(sum_i);
+  state->sum_lo = static_cast<uint64_t>(su);
+  state->sum_hi = static_cast<int64_t>(su >> 64U);
+  return true;
+}
+
 }  // namespace tinylamb

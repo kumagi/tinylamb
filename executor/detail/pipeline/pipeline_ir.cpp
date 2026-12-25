@@ -1348,6 +1348,7 @@ void PipelineRunner::ReleaseExecutionState(bool release_grant,
   local_root_code_.reset();
   root_source_.reset();
   root_ops_.clear();
+  fused_root_filter_.reset();
   root_worker_ops_.clear();
   root_outputs_.clear();
   root_batch_scratch_.Reset();
@@ -1833,6 +1834,45 @@ class PipelineEvaluationContext final : public EvaluationContext {
 };
 
 namespace {
+// F5: Fuses a leading QUALIFY/FilterOp and/or ProjectOp column pruning into a
+// uniquely-owned `TupleCollectionSource` (typically produced by
+// `OocWindowSink::TryFinalizeTupleWindow` or `OocSortSink`), so rejected rows
+// skip wide tuple/window gathers and dead columns stay zero-cost placeholders.
+void TryFuseTupleSourceOperators(
+    PipelineSource* raw_source, OpVec& active_ops,
+    std::shared_ptr<PipelineOperator>* absorbed_filter, bool* ops_rewritten) {
+  *ops_rewritten = false;
+  if (raw_source == nullptr || active_ops.empty()) return;
+  PipelineSource* observed_src = raw_source;
+  PipelineSource* target_src = raw_source;
+  if (auto* def = dynamic_cast<DeferredPipelineSource*>(raw_source);
+      def != nullptr && def->Bound() != nullptr) {
+    target_src = def->Bound().get();
+  }
+  auto* tcs = dynamic_cast<TupleCollectionSource*>(target_src);
+  if (tcs == nullptr) return;
+  if (auto* flt = dynamic_cast<FilterOp*>(active_ops[0].get());
+      flt != nullptr &&
+      tcs->TryAttachFusedQualifyFilter(
+          std::static_pointer_cast<FilterOp>(active_ops[0]), observed_src)) {
+    if (absorbed_filter != nullptr) {
+      *absorbed_filter = active_ops[0];
+    }
+    active_ops.erase(active_ops.begin());
+    *ops_rewritten = true;
+  }
+  if (!active_ops.empty()) {
+    if (auto* proj = dynamic_cast<ProjectOp*>(active_ops[0].get());
+        proj != nullptr) {
+      std::vector<size_t> live_cols;
+      if (proj->CollectReferencedInputColumns(&live_cols) &&
+          live_cols.size() < tcs->TotalColumnCount()) {
+        tcs->SetLiveOutputColumns(std::move(live_cols));
+      }
+    }
+  }
+}
+
 // Work links live inside a stable frame or logical slot. Enqueue and
 // retirement never allocate and never transfer a running slot.
 struct StageWork {
@@ -1858,6 +1898,7 @@ struct StageFrame {
   PipelineStageState* stage{};
   std::optional<JitBatchKernel> local;
   const JitBatchKernel* code{};
+  OpVec active_ops;
   std::vector<OpVec> chains;
   std::vector<StageTask> tasks;
   std::mutex source_mu;
@@ -1881,17 +1922,23 @@ struct StageFrame {
     }
   }
 
-  Status Open(const JitBatchKernel* compiled) {
+  Status Open(const JitBatchKernel* compiled, bool unique_source = false) {
     RETURN_IF_FAIL(ctx->CheckCancelled());
     if (!stage->source || !stage->sink)
       return StatusError(StatusCode::kRuntimeError,
                          "blocking pipeline stage missing source or sink");
+    active_ops = stage->operators;
+    bool ops_rewritten = false;
+    if (unique_source) {
+      TryFuseTupleSourceOperators(stage->source.get(), active_ops, nullptr,
+                                  &ops_rewritten);
+    }
     size_t fused_reduce_spans = 0;
-    code = compiled ? compiled
-                    : &local.emplace(LowerBatch(
-                          stage->operators, true,
-                          !stage->sink->SupportsSelectionInput(), false,
-                          stage->sink.get(), &fused_reduce_spans));
+    code = (compiled && !ops_rewritten)
+               ? compiled
+               : &local.emplace(LowerBatch(
+                     active_ops, true, !stage->sink->SupportsSelectionInput(),
+                     false, stage->sink.get(), &fused_reduce_spans));
     const bool has_filter_op =
         std::ranges::any_of(stage->operators, [](const OpPtr& op) {
           return dynamic_cast<const FilterOp*>(op.get()) != nullptr;
@@ -1947,12 +1994,12 @@ struct StageFrame {
                                  : stage->source->Open(ctx));
     stage->source->MarkObservedStarted();
     if (dop == 1) {
-      for (const auto& op : stage->operators) {
+      for (const auto& op : active_ops) {
         RETURN_IF_FAIL(op->Open(ctx));
       }
     } else {
       ASSIGN_OR_RETURN(std::vector<OpVec>, opened,
-                       BuildWorkerOpChains(ctx, stage->operators, dop));
+                       BuildWorkerOpChains(ctx, active_ops, dop));
       chains = std::move(opened);
     }
     for (const auto& op : stage->operators) {
@@ -2000,7 +2047,7 @@ struct StageFrame {
       task.eval =
           std::make_unique<PipelineEvaluationContext>(ctx, shared.get());
     ScopedThreadEvaluationContext eval_guard(task.eval.get());
-    auto& ops = dop == 1 ? stage->operators : chains[id];
+    auto& ops = dop == 1 ? active_ops : chains[id];
     bool exhausted = false;
     BatchFrame frame{ctx,
                      ops,
@@ -2160,8 +2207,14 @@ Status PipelineRunner::ExecuteBlockingStages(
                                                                 : nullptr);
     return RunExceptionSafe(
         [&] {
-          return frame.Open(frame_ ? &graph_.batches[frame.stage->layout->id]
-                                   : nullptr);
+          const PipelineSource* src = frame.stage->source.get();
+          size_t ref_cnt = 0;
+          for (const auto& st : stages_) {
+            if (st.source.get() == src) ++ref_cnt;
+          }
+          return frame.Open(
+              frame_ ? &graph_.batches[frame.stage->layout->id] : nullptr,
+              /*unique_source=*/ref_cnt == 1);
         },
         "opening pipeline stage");
   };
@@ -3543,6 +3596,18 @@ Status PipelineRunner::Initialize() {
     return StatusError(StatusCode::kRuntimeError,
                        "pipeline root stage has null source");
   }
+  bool root_ops_rewritten = false;
+  fused_root_filter_.reset();
+  if (!handled_root_by_chain && root.sink == nullptr && root_source_) {
+    size_t ref_cnt = 0;
+    for (const auto& st : stages_) {
+      if (st.source.get() == root_source_.get()) ++ref_cnt;
+    }
+    if (ref_cnt <= 1) {
+      TryFuseTupleSourceOperators(root_source_.get(), root_ops_,
+                                  &fused_root_filter_, &root_ops_rewritten);
+    }
+  }
   const size_t root_dop = (handled_root_by_chain || root.sink)
                               ? 1
                               : ComputeStageDop(ctx_.get(), root);
@@ -3561,12 +3626,14 @@ Status PipelineRunner::Initialize() {
     }
   }
   root_source_->MarkObservedStarted();
+  if (fused_root_filter_) fused_root_filter_->MarkObservedStarted();
   for (const auto& op : root_ops_) {
     op->MarkObservedStarted();
   }
-  root_code_ = frame_ ? &graph_.batches.back()
-                      : &local_root_code_.emplace(
-                            LowerBatch(root_ops_, true, root_dop == 1));
+  root_code_ = (frame_ && !root_ops_rewritten)
+                   ? &graph_.batches.back()
+                   : &local_root_code_.emplace(
+                         LowerBatch(root_ops_, true, root_dop == 1));
   ++(root_code_->Native() ? ctx_->native_stages : ctx_->interpreted_stages);
   completed_metrics_ = SnapshotMetrics();
   initialized_ = true;
@@ -4359,6 +4426,10 @@ size_t PipelineRunner::PullTile(TileView* destination, size_t max_rows,
               if (std::ranges::find(root_workers_, PullState::kStopped) ==
                   root_workers_.end()) {
                 if (root_source_) root_source_->MarkObservedComplete();
+                if (fused_root_filter_) {
+                  fused_root_filter_->MarkObservedComplete();
+                  fused_root_filter_->OnInputDrained();
+                }
                 for (const auto& op : root_ops_) {
                   op->MarkObservedComplete();
                   op->OnInputDrained();
@@ -4392,6 +4463,10 @@ size_t PipelineRunner::PullTile(TileView* destination, size_t max_rows,
             if (!frame.pulled || exhausted) {
               if (frame.source_eof && !exhausted) {
                 if (root_source_) root_source_->MarkObservedComplete();
+                if (fused_root_filter_) {
+                  fused_root_filter_->MarkObservedComplete();
+                  fused_root_filter_->OnInputDrained();
+                }
                 for (const auto& op : root_ops_) {
                   op->MarkObservedComplete();
                   op->OnInputDrained();

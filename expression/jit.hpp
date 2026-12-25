@@ -567,5 +567,62 @@ class JitEncodedStage {
   bool is_filter_{false};
 };
 
+// F5/K6: Process-cached compiled window kernels lowered through
+// `EmitLoopRegion<W>`:
+//  - SIMD partition/peer boundary mask generation
+//  (`tinylamb_win_boundary_mask`)
+//  - Branchless `ROW_NUMBER`/`RANK`/`DENSE_RANK`/whole `COUNT(*)`
+//    (`tinylamb_win_rank`)
+//  - Branchless `LAG`/`LEAD` over `TupleRowLayout` (`tinylamb_win_nav`)
+//  - Fixed `ROWS` frame circular-buffer O(1) add/sub in exact `i128` for
+//    invertible `COUNT`/`SUM(INT64)`/`AVG(INT64)`
+//    (`tinylamb_win_rows_invertible`)
+class JitWindowStage {
+ public:
+  [[nodiscard]] static std::optional<JitWindowStage> Acquire() noexcept;
+
+  void ComputeBoundaryMask(const uint8_t* keys, const uint32_t* order, size_t n,
+                           size_t stride, size_t cmp_width,
+                           uint8_t* out_mask) const noexcept;
+
+  void EvalRank(WindowRankMode mode, const uint32_t* order,
+                const uint8_t* part_mask, const uint8_t* peer_mask, size_t lo,
+                size_t hi, bool first_preinit, WindowRankState* state,
+                int64_t* out_ints, uint8_t* out_nulls) const noexcept;
+
+  void EvalNav(const uint8_t* const* row_ptrs, const uint32_t* order,
+               size_t col_off, size_t null_bit_idx, size_t base,
+               size_t part_end, size_t lo, size_t hi, size_t nav_offset,
+               bool is_lag, uint64_t default_bits, bool default_null,
+               uint64_t* out_bits, uint8_t* out_nulls) const noexcept;
+
+  [[nodiscard]] bool EvalFixedRowsInvertible(
+      WindowFixedRowsKind kind, const uint8_t* const* row_ptrs,
+      const uint32_t* order, size_t p_start, size_t m, size_t col_off,
+      size_t null_bit_idx, int64_t start_delta, int64_t end_delta,
+      size_t rel_lo, size_t rel_hi, WindowRingSlot* ring, size_t ring_mask,
+      WindowFixedRowsState* state, uint64_t* out_bits,
+      uint8_t* out_nulls) const noexcept;
+
+  using DescVoidFn = void (*)(const void*);
+  using DescStateVoidFn = void (*)(const void*, void*);
+  using DescStateRetFn = uint64_t (*)(const void*, void*);
+
+ private:
+  JitWindowStage(std::shared_ptr<const jit_detail::CompiledModuleHandle> pin,
+                 DescVoidFn boundary, DescStateVoidFn rank, DescVoidFn nav,
+                 DescStateRetFn fixed_rows) noexcept
+      : pin_(std::move(pin)),
+        boundary_(boundary),
+        rank_(rank),
+        nav_(nav),
+        fixed_rows_(fixed_rows) {}
+  std::shared_ptr<const jit_detail::CompiledModuleHandle> pin_;
+  DescVoidFn boundary_{nullptr};
+  DescStateVoidFn rank_{nullptr};
+  DescVoidFn nav_{nullptr};
+  DescStateRetFn fixed_rows_{nullptr};
+};
+
 }  // namespace tinylamb
 #endif

@@ -5829,5 +5829,202 @@ TEST(PipelineP3bTest, GroupJoinNumericAndUInt64StayOnFastPath) {
                             kHighU64, kHighU64, static_cast<double>(kHighU64)));
 }
 
+TEST(PipelineP3bTest, F5CompiledWindowInvertibleDabaAndFusedQualifyProject) {
+  const ScopedEnvVar sync_env("TINYLAMB_JIT_SYNC", "1");
+  const std::string db_name = "p3b_f5_win_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  const ScopeExit db_cleanup([&] {
+    if (db != nullptr) db->DeleteAll();
+  });
+  SqlEngine engine(*db);
+
+  {
+    auto txn = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        QueryResult, cr,
+        engine.Execute(txn,
+                       "CREATE TABLE w (dept INT64, ord INT64, val INT64, "
+                       "dval DOUBLE, payload VARCHAR)"));
+    (void)cr.Collect();
+    ASSERT_SUCCESS(cr.GetStatus());
+    std::ostringstream ins;
+    ins << "INSERT INTO w VALUES ";
+    constexpr int kParts = 16;
+    constexpr int kPerPart = 40;
+    bool first = true;
+    for (int p = 0; p < kParts; ++p) {
+      for (int j = 0; j < kPerPart; ++j) {
+        if (!first) ins << ",";
+        first = false;
+        const int ord = j / 2;  // Ties for RANK / DENSE_RANK.
+        const bool is_null = (j % 9 == 0);
+        ins << "(" << p << "," << ord << ",";
+        if (is_null) {
+          ins << "NULL,NULL,";
+        } else {
+          ins << ((j + 1) * 10) << "," << ((j + 1) * 0.5) << ",";
+        }
+        ins << "'payload_" << p << "_" << j << "')";
+      }
+    }
+    ASSIGN_OR_ASSERT_FAIL(QueryResult, ir, engine.Execute(txn, ins.str()));
+    (void)ir.AffectedRows();
+    ASSERT_SUCCESS(ir.GetStatus());
+    ASSERT_SUCCESS(txn.PreCommit());
+  }
+
+  // 1. Parity of compiled Window (boundary mask, branchless ROW_NUMBER/RANK/
+  //    DENSE_RANK/LAG/LEAD, circular-buffer fixed ROWS SUM/COUNT/AVG, DABA
+  //    MIN/MAX/SUM(DOUBLE)) + fused post-window QUALIFY/Filter/Project vs AST.
+  const std::string q =
+      "SELECT dept, ord, rn, rk, dr, lg, ld, s_win, c_win, a_win, mn_win, "
+      "mx_win, sd_win FROM ("
+      "  SELECT dept, ord, payload, "
+      "    ROW_NUMBER() OVER (PARTITION BY dept ORDER BY ord, val) AS rn, "
+      "    RANK() OVER (PARTITION BY dept ORDER BY ord) AS rk, "
+      "    DENSE_RANK() OVER (PARTITION BY dept ORDER BY ord) AS dr, "
+      "    LAG(val, 2, -99) OVER (PARTITION BY dept ORDER BY ord, val) AS lg, "
+      "    LEAD(val, 1, -1) OVER (PARTITION BY dept ORDER BY ord, val) AS ld, "
+      "    SUM(val) OVER (PARTITION BY dept ORDER BY ord, val "
+      "      ROWS BETWEEN 2 PRECEDING AND 1 FOLLOWING) AS s_win, "
+      "    COUNT(val) OVER (PARTITION BY dept ORDER BY ord, val "
+      "      ROWS BETWEEN 2 PRECEDING AND 1 FOLLOWING) AS c_win, "
+      "    AVG(val) OVER (PARTITION BY dept ORDER BY ord, val "
+      "      ROWS BETWEEN 2 PRECEDING AND 1 FOLLOWING) AS a_win, "
+      "    MIN(val) OVER (PARTITION BY dept ORDER BY ord, val "
+      "      ROWS BETWEEN 2 PRECEDING AND 1 FOLLOWING) AS mn_win, "
+      "    MAX(val) OVER (PARTITION BY dept ORDER BY ord, val "
+      "      ROWS BETWEEN 2 PRECEDING AND 1 FOLLOWING) AS mx_win, "
+      "    SUM(dval) OVER (PARTITION BY dept ORDER BY ord, val "
+      "      ROWS BETWEEN 2 PRECEDING AND 1 FOLLOWING) AS sd_win "
+      "  FROM w"
+      ") t WHERE rn <= 3 ORDER BY dept, rn";
+
+  std::vector<Row> jit_rows;
+  {
+    auto txn = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(QueryResult, res, engine.Execute(txn, q));
+    jit_rows = res.Collect();
+    ASSERT_SUCCESS(res.GetStatus());
+    ASSERT_SUCCESS(txn.PreCommit());
+  }
+  std::vector<Row> ast_rows;
+  {
+    const ScopedEnvVar disable_jit("TINYLAMB_DISABLE_STAGE_JIT", "1");
+    const ScopedEnvVar ast_tier("TINYLAMB_JIT_TIER", "ast");
+    auto txn = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(QueryResult, res, engine.Execute(txn, q));
+    ast_rows = res.Collect();
+    ASSERT_SUCCESS(res.GetStatus());
+    ASSERT_SUCCESS(txn.PreCommit());
+  }
+  ASSERT_EQ(jit_rows.size(), 48U);
+  ASSERT_EQ(jit_rows.size(), ast_rows.size());
+  for (size_t i = 0; i < jit_rows.size(); ++i) {
+    EXPECT_EQ(jit_rows[i], ast_rows[i]) << "row " << i;
+  }
+
+  // 2. Direct TupleCollectionSource QUALIFY filter + live-column pruning check
+  //    in both serial and parallel modes.
+  const Schema t_schema(
+      "t", {Column("id", ValueType::kInt64), Column("p", ValueType::kInt64)});
+  const Schema win_schema(
+      "tw", {Column("id", ValueType::kInt64), Column("p", ValueType::kInt64),
+             Column("rn", ValueType::kInt64)});
+  ooc::TupleRowLayout layout;
+  ASSERT_TRUE(layout.Initialize(t_schema));
+  auto coll = std::make_shared<ooc::TupleDataCollection>(layout);
+  constexpr size_t kRows = 2500;
+  TileArena build_arena(nullptr);
+  {
+    TileColumnWriter::Options opts;
+    ASSIGN_OR_ASSERT_FAIL(
+        TileColumnWriter, id_w,
+        TileColumnWriter::BeginFlat(build_arena, ValueType::kInt64,
+                                    PhysType{.kind = PhysTypeKind::kI64}, kRows,
+                                    false, opts));
+    ASSIGN_OR_ASSERT_FAIL(
+        TileColumnWriter, p_w,
+        TileColumnWriter::BeginFlat(build_arena, ValueType::kInt64,
+                                    PhysType{.kind = PhysTypeKind::kI64}, kRows,
+                                    false, opts));
+    auto* id_d = static_cast<int64_t*>(id_w.Data());
+    auto* p_d = static_cast<int64_t*>(p_w.Data());
+    for (size_t i = 0; i < kRows; ++i) {
+      id_d[i] = static_cast<int64_t>(i);
+      p_d[i] = static_cast<int64_t>(i * 100);
+    }
+    TileView tile;
+    tile.SetColumns(kRows, {id_w.Commit(kRows, 0), p_w.Commit(kRows, 0)});
+    ASSERT_TRUE(coll->AppendTile(tile));
+  }
+  QueryMemoryCoordinator coord;
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        coord.AcquireGrant(size_t{16} << 20));
+  auto txn = db->BeginReadOnlyContext();
+  PipelineContext ctx(&txn, std::move(grant), 2);
+
+  TupleCollectionSource::WindowColumns wc{
+      QueryMemoryGrant::LocalBatchCache(&ctx.grant, 0), {}};
+  TupleCollectionSource::WindowColumns::Column rn_col;
+  rn_col.type = ValueType::kInt64;
+  rn_col.ints.resize(kRows);
+  rn_col.nulls.assign(kRows, 0);
+  for (size_t i = 0; i < kRows; ++i) {
+    rn_col.ints[i] = static_cast<int64_t>((i % 25U) + 1U);
+  }
+  wc.columns.push_back(std::move(rn_col));
+
+  auto src = std::make_shared<TupleCollectionSource>(
+      coll, "Window", std::nullopt, std::nullopt, std::move(wc));
+  Expression pred = BinaryExpressionExp(ColumnValueExp("rn"),
+                                        BinaryOperation::kLessThanEquals,
+                                        ConstantValueExp(Value(int64_t{2})));
+  LambLiteralFrame lits;
+  auto stage = LambFilterStage::Match(pred, win_schema, &lits);
+  ASSERT_TRUE(stage.has_value());
+  auto flt = std::make_shared<FilterOp>(pred, win_schema, stage);
+  ASSERT_TRUE(src->TryAttachFusedQualifyFilter(flt));
+  src->SetLiveOutputColumns({0, 2});  // Drop payload column 1.
+  EXPECT_TRUE(src->HasFusedQualifyFilter());
+
+  ASSERT_SUCCESS(src->Open(&ctx));
+  TileArena pull_arena(nullptr);
+  TileView out;
+  std::vector<std::pair<int64_t, int64_t>> serial_got;
+  while (true) {
+    pull_arena.Reset();
+    ASSIGN_OR_ASSERT_FAIL(bool, got,
+                          src->NextTile(&ctx, pull_arena, &out, 512));
+    if (!got) break;
+    ASSERT_EQ(out.ColumnCount(), 3U);
+    EXPECT_EQ(out.Col(1).encoding, TileEncoding::kConst);
+    for (uint32_t r = 0; r < out.Size(); ++r) {
+      serial_got.emplace_back(out.Col(0).ValueAtPhysical(r).AsInt64(),
+                              out.Col(2).ValueAtPhysical(r).AsInt64());
+    }
+  }
+  EXPECT_EQ(serial_got.size(), 200U);
+  EXPECT_EQ(src->FusedQualifySkippedRows(), kRows - 200U);
+
+  ASSERT_SUCCESS(src->OpenParallel(&ctx, 2));
+  std::vector<std::pair<int64_t, int64_t>> par_got;
+  for (size_t w = 0; w < 2; ++w) {
+    while (true) {
+      pull_arena.Reset();
+      ASSIGN_OR_ASSERT_FAIL(
+          bool, got, src->NextTileParallel(&ctx, w, pull_arena, &out, 512));
+      if (!got) break;
+      for (uint32_t r = 0; r < out.Size(); ++r) {
+        par_got.emplace_back(out.Col(0).ValueAtPhysical(r).AsInt64(),
+                             out.Col(2).ValueAtPhysical(r).AsInt64());
+      }
+    }
+  }
+  std::ranges::sort(par_got);
+  EXPECT_EQ(par_got, serial_got);
+}
+
 }  // namespace
 }  // namespace tinylamb

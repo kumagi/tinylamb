@@ -245,6 +245,77 @@ void GatherRowRefFixed8TierC0(uint8_t ref_bytes, const void* refs,
     const uint32_t* sel, size_t count, bool is_filter, uint32_t* out_rows,
     uint64_t* out_vals, uint64_t* out_nulls, size_t* out_count) noexcept;
 
+// F5/K6: Branchless ordinal window modes (`ROW_NUMBER`, `RANK`, `DENSE_RANK`,
+// and whole-partition `COUNT(*)`), shared between Tier C0 and `JitWindowStage`.
+enum class WindowRankMode : uint8_t {
+  kRowNumber = 0,
+  kRank = 1,
+  kDenseRank = 2,
+  kWholeCountStar = 3,
+};
+
+struct WindowRankState {
+  uint64_t base{0};
+  uint64_t head{0};
+  uint64_t dense{0};
+  uint64_t whole_val{0};
+};
+
+// F5/K6: Tier C0 reference for branchless `ROW_NUMBER`/`RANK`/`DENSE_RANK`/
+// whole-partition `COUNT(*)` over `[lo, hi)` (supporting multi-partition
+// `part_mask`, `peer_mask`, and 4096-row chunking via `*state`).
+void EvalWindowRankTierC0(WindowRankMode mode, const uint32_t* order,
+                          const uint8_t* part_mask, const uint8_t* peer_mask,
+                          size_t lo, size_t hi, bool first_preinit,
+                          WindowRankState* state, int64_t* out_ints,
+                          uint8_t* out_nulls) noexcept;
+
+// F5/K6: Tier C0 reference for branchless `LAG`/`LEAD` over `TupleRowLayout`
+// fixed-width 8-byte columns (`INT64`/`DATE`/`TIME`/`DOUBLE`).
+void EvalWindowNavTierC0(const uint8_t* const* row_ptrs, const uint32_t* order,
+                         size_t col_off, size_t null_bit_idx, size_t base,
+                         size_t part_end, size_t lo, size_t hi,
+                         size_t nav_offset, bool is_lag, uint64_t default_bits,
+                         bool default_null, uint64_t* out_bits,
+                         uint8_t* out_nulls) noexcept;
+
+// F5/K6: Invertible fixed-ROWS sliding-frame aggregate kinds (circular-buffer
+// O(1) add/sub in exact `i128`; non-invertible `MIN`/`MAX`/`ExactF64Sum` stay
+// on DABA two-stack queues).
+enum class WindowFixedRowsKind : uint8_t {
+  kCountCol = 0,
+  kSumInt = 1,
+  kAvgInt = 2,
+};
+
+struct WindowFixedRowsState {
+  uint64_t win_lo{0};
+  uint64_t win_hi{0};
+  int64_t cnt{0};
+  uint64_t sum_lo{0};
+  int64_t sum_hi{0};
+};
+
+struct WindowRingSlot {
+  int64_t val{0};
+  uint64_t nn{0};
+};
+
+// F5/K6: Tier C0 reference for fixed `ROWS BETWEEN start_delta AND end_delta`
+// circular-buffer O(1) add/sub over `[rel_lo, rel_hi)` inside partition
+// `[p_start, p_start + m)`. When `ring != nullptr`, `ring_mask + 1` must be a
+// power of 2 >= `end_delta - start_delta + 1`; when `ring == nullptr`, reads
+// exiting rows directly in O(1) RAM. Returns `false` on `kSumInt` INT64
+// overflow or `kAvgInt` `|sum| > 2^53` (caller falls back to exact
+// overflow/Int128-rounding path).
+[[nodiscard]] bool EvalWindowFixedRowsInvertibleTierC0(
+    WindowFixedRowsKind kind, const uint8_t* const* row_ptrs,
+    const uint32_t* order, size_t p_start, size_t m, size_t col_off,
+    size_t null_bit_idx, int64_t start_delta, int64_t end_delta, size_t rel_lo,
+    size_t rel_hi, WindowRingSlot* ring, size_t ring_mask,
+    WindowFixedRowsState* state, uint64_t* out_bits,
+    uint8_t* out_nulls) noexcept;
+
 }  // namespace tinylamb
 
 #endif  // TINYLAMB_EXPRESSION_TIER_C0_HPP

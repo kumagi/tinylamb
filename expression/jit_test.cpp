@@ -23043,4 +23043,335 @@ TEST(JitTest, C4NarrowWidthSimdI8I16I32FourWayParityAndGuardFallbacks) {
   }
 }
 
+TEST(JitTest, F5K6CompiledWindowStageAndSimdSortNormFourWayParity) {
+  if (!JitInt64Kernels::Available()) {
+    GTEST_SKIP() << "LLVM JIT unavailable";
+  }
+  const ScopedEnvVar sync_env("TINYLAMB_JIT_SYNC", "1");
+
+  // 1. JitWindowStage (Tier B and Tier D) vs Tier C0 reference across:
+  //    - ComputeBoundaryMask (cmp_width 0, 1, 8 contiguous & indexed, 9, 16,
+  //      23, 40)
+  //    - EvalRank (ROW_NUMBER / RANK / DENSE_RANK / whole COUNT(*), multi-part
+  //      and single-part with continuation + small chunking)
+  //    - EvalNav (LAG / LEAD, int64 & double incl. -0.0/NaN, NULLs, defaults)
+  //    - EvalFixedRowsInvertible (COUNT/SUM/AVG across negative/straddling/
+  //      positive/zero frames, with & without ring buffer, chunked state, and
+  //      overflow / |sum|>2^53 bailouts)
+  for (const char* tier_str : {"B", "D"}) {
+    const ScopedEnvVar tier_env("TINYLAMB_JIT_TIER", tier_str);
+    const auto wjit = JitWindowStage::Acquire();
+    ASSERT_TRUE(wjit.has_value()) << "tier=" << tier_str;
+
+    // 1a. ComputeBoundaryMask across widths and direct/indexed layouts.
+    constexpr size_t kN = 137;
+    std::vector<uint32_t> order(kN);
+    for (size_t i = 0; i < kN; ++i) {
+      order[i] = static_cast<uint32_t>((i * 29U + 7U) % kN);
+    }
+    for (size_t cw : {size_t{0}, size_t{1}, size_t{8}, size_t{9}, size_t{16},
+                      size_t{23}, size_t{40}}) {
+      for (bool indexed : {false, true}) {
+        const size_t stride = std::max<size_t>(cw, indexed ? cw + 8U : cw);
+        std::vector<uint8_t> keys(kN * std::max<size_t>(stride, 1U), 0);
+        for (size_t i = 0; i < kN; ++i) {
+          const size_t row = indexed ? order[i] : i;
+          const uint64_t grp = i / 5U;
+          for (size_t b = 0; b < cw; ++b) {
+            keys[row * stride + b] = static_cast<uint8_t>(
+                (grp + (b == cw - 1U && (i % 13U == 0U) ? 1U : 0U) + b * 3U) &
+                0xffU);
+          }
+        }
+        std::vector<uint8_t> got(kN, 0xaa), want(kN, 0xbb);
+        wjit->ComputeBoundaryMask(keys.data(), indexed ? order.data() : nullptr,
+                                  kN, stride, cw, got.data());
+        ComputeIndexedKeyBoundaryMask(keys.data(),
+                                      indexed ? order.data() : nullptr, kN,
+                                      stride, cw, want.data());
+        EXPECT_EQ(got, want)
+            << "tier=" << tier_str << " cw=" << cw << " indexed=" << indexed;
+      }
+    }
+
+    // 1b. Branchless EvalRank (all 4 modes, multi-partition & single-partition
+    //     with continuation, chunked by 17 rows).
+    std::vector<uint8_t> part_m(kN, 0), peer_m(kN, 0);
+    part_m[0] = 1;
+    peer_m[0] = 1;
+    for (size_t i = 1; i < kN; ++i) {
+      part_m[i] = (i % 19U == 0U) ? 1U : 0U;
+      peer_m[i] = (part_m[i] != 0U || (i % 4U == 0U)) ? 1U : 0U;
+    }
+    for (WindowRankMode mode :
+         {WindowRankMode::kRowNumber, WindowRankMode::kRank,
+          WindowRankMode::kDenseRank, WindowRankMode::kWholeCountStar}) {
+      for (bool use_part : {false, true}) {
+        std::vector<int64_t> ji(kN, -1), ci(kN, -1);
+        std::vector<uint8_t> jn(kN, 1), cn(kN, 1);
+        WindowRankState js{.base = use_part ? 0ULL : 3ULL,
+                           .head = use_part ? 0ULL : 1ULL,
+                           .dense = use_part ? 1ULL : 5ULL,
+                           .whole_val = 42ULL};
+        WindowRankState cs = js;
+        constexpr size_t kChunk = 17;
+        for (size_t c = 0; c < kN; c += kChunk) {
+          const size_t ce = std::min(c + kChunk, kN);
+          const bool pre = (c == 0);
+          wjit->EvalRank(mode, order.data(), use_part ? part_m.data() : nullptr,
+                         peer_m.data(), c, ce, pre, &js, ji.data(), jn.data());
+          EvalWindowRankTierC0(
+              mode, order.data(), use_part ? part_m.data() : nullptr,
+              peer_m.data(), c, ce, pre, &cs, ci.data(), cn.data());
+        }
+        EXPECT_EQ(ji, ci) << "tier=" << tier_str
+                          << " mode=" << static_cast<int>(mode);
+        EXPECT_EQ(jn, cn);
+        EXPECT_EQ(js.base, cs.base);
+        EXPECT_EQ(js.head, cs.head);
+        EXPECT_EQ(js.dense, cs.dense);
+      }
+    }
+
+    // 1c. Branchless EvalNav (LAG/LEAD, int64 & double incl. -0.0/NaN/NULL).
+    constexpr size_t kRowW = 24;
+    constexpr size_t kColOff = 8;
+    constexpr size_t kNullBit = 3;
+    std::vector<uint8_t> row_buf(kN * kRowW, 0);
+    std::vector<const uint8_t*> rptrs(kN);
+    for (size_t i = 0; i < kN; ++i) {
+      uint8_t* rp = row_buf.data() + i * kRowW;
+      rptrs[i] = rp;
+      if (i % 7U == 0U) {
+        rp[kNullBit >> 3U] |= static_cast<uint8_t>(1U << (kNullBit & 7U));
+      }
+      int64_t val = (i % 11U == 0U)
+                        ? static_cast<int64_t>(std::bit_cast<uint64_t>(-0.0))
+                        : static_cast<int64_t>(i * 13) - 500;
+      std::memcpy(rp + kColOff, &val, sizeof(int64_t));
+    }
+    for (bool is_lag : {true, false}) {
+      for (size_t nav_off : {size_t{0}, size_t{1}, size_t{5}, size_t{500}}) {
+        for (bool def_null : {true, false}) {
+          std::vector<uint64_t> jb(kN, 0), cb(kN, 0);
+          std::vector<uint8_t> jn(kN, 1), cn(kN, 1);
+          wjit->EvalNav(rptrs.data(), order.data(), kColOff, kNullBit, 10, 120,
+                        15, 115, nav_off, is_lag, 0x12345678ULL, def_null,
+                        jb.data(), jn.data());
+          EvalWindowNavTierC0(rptrs.data(), order.data(), kColOff, kNullBit, 10,
+                              120, 15, 115, nav_off, is_lag, 0x12345678ULL,
+                              def_null, cb.data(), cn.data());
+          EXPECT_EQ(jb, cb)
+              << "tier=" << tier_str << " lag=" << is_lag << " off=" << nav_off;
+          EXPECT_EQ(jn, cn);
+        }
+      }
+    }
+
+    // 1d. Fixed ROWS circular-buffer O(1) add/sub (with & without ring buffer,
+    //     negative/straddling/positive/zero frames, chunked state).
+    std::vector<uint8_t> irow_buf(kN * kRowW, 0);
+    std::vector<const uint8_t*> irptrs(kN);
+    for (size_t i = 0; i < kN; ++i) {
+      uint8_t* rp = irow_buf.data() + i * kRowW;
+      irptrs[i] = rp;
+      if (i % 7U == 0U) {
+        rp[kNullBit >> 3U] |= static_cast<uint8_t>(1U << (kNullBit & 7U));
+      }
+      const int64_t val = static_cast<int64_t>(i * 13) - 500;
+      std::memcpy(rp + kColOff, &val, sizeof(int64_t));
+    }
+    const std::vector<std::pair<int64_t, int64_t>> frames{
+        {-3, -1}, {-2, 2}, {2, 5}, {0, 0}, {-4, 4}, {-50, 50}};
+    for (WindowFixedRowsKind kind :
+         {WindowFixedRowsKind::kCountCol, WindowFixedRowsKind::kSumInt,
+          WindowFixedRowsKind::kAvgInt}) {
+      for (auto [sd, ed] : frames) {
+        for (bool use_ring : {true, false}) {
+          const size_t span = static_cast<size_t>(ed - sd + 1);
+          const size_t rcap = std::bit_ceil(span + 1U);
+          std::vector<WindowRingSlot> jring(use_ring ? rcap : 0U);
+          std::vector<WindowRingSlot> cring(use_ring ? rcap : 0U);
+          std::vector<uint64_t> jb(kN, 0), cb(kN, 0);
+          std::vector<uint8_t> jn(kN, 1), cn(kN, 1);
+          WindowFixedRowsState js, cs;
+          constexpr size_t p_start = 11;
+          constexpr size_t m = 97;
+          constexpr size_t kChunk = 13;
+          for (size_t r = 0; r < m; r += kChunk) {
+            const size_t re = std::min(r + kChunk, m);
+            ASSERT_TRUE(wjit->EvalFixedRowsInvertible(
+                kind, irptrs.data(), order.data(), p_start, m, kColOff,
+                kNullBit, sd, ed, r, re, use_ring ? jring.data() : nullptr,
+                use_ring ? rcap - 1U : 0U, &js, jb.data(), jn.data()));
+            ASSERT_TRUE(EvalWindowFixedRowsInvertibleTierC0(
+                kind, irptrs.data(), order.data(), p_start, m, kColOff,
+                kNullBit, sd, ed, r, re, use_ring ? cring.data() : nullptr,
+                use_ring ? rcap - 1U : 0U, &cs, cb.data(), cn.data()));
+          }
+          EXPECT_EQ(jb, cb)
+              << "tier=" << tier_str << " kind=" << static_cast<int>(kind)
+              << " sd=" << sd << " ed=" << ed << " ring=" << use_ring;
+          EXPECT_EQ(jn, cn);
+        }
+      }
+    }
+
+    // 1e. Overflow bailout for kSumInt and >2^53 bailout for kAvgInt.
+    {
+      std::vector<uint8_t> ovf_buf(4 * kRowW, 0);
+      std::vector<const uint8_t*> ovf_ptrs(4);
+      const std::array<uint32_t, 4> ovf_ord{0, 1, 2, 3};
+      const int64_t big = std::numeric_limits<int64_t>::max() - 10;
+      for (size_t i = 0; i < 4; ++i) {
+        ovf_ptrs[i] = ovf_buf.data() + i * kRowW;
+        std::memcpy(ovf_buf.data() + i * kRowW + kColOff, &big,
+                    sizeof(int64_t));
+      }
+      std::vector<WindowRingSlot> ring(4);
+      std::vector<uint64_t> ob(4, 0);
+      std::vector<uint8_t> on(4, 1);
+      WindowFixedRowsState st;
+      EXPECT_FALSE(wjit->EvalFixedRowsInvertible(
+          WindowFixedRowsKind::kSumInt, ovf_ptrs.data(), ovf_ord.data(), 0, 4,
+          kColOff, kNullBit, -1, 1, 0, 4, ring.data(), 3, &st, ob.data(),
+          on.data()));
+      st = {};
+      EXPECT_FALSE(wjit->EvalFixedRowsInvertible(
+          WindowFixedRowsKind::kAvgInt, ovf_ptrs.data(), ovf_ord.data(), 0, 4,
+          kColOff, kNullBit, -1, 1, 0, 4, ring.data(), 3, &st, ob.data(),
+          on.data()));
+    }
+  }
+
+  // 2. Upgraded EmitSortStage SIMD <W64 x i64> key normalization & Top-N fence
+  //    across INT64, UINT64, DOUBLE (-0.0, +0.0, NaN, +/-inf) vs Tier C0.
+  {
+    constexpr size_t kRows = 131;
+    std::vector<int64_t> i64_col(kRows);
+    std::vector<uint64_t> u64_col(kRows);
+    std::vector<double> f64_col(kRows);
+    for (size_t i = 0; i < kRows; ++i) {
+      i64_col[i] = (i == 0)   ? std::numeric_limits<int64_t>::min()
+                   : (i == 1) ? std::numeric_limits<int64_t>::max()
+                              : static_cast<int64_t>(i * 73) - 4000;
+      u64_col[i] = (i == 0) ? 0ULL
+                   : (i == 1)
+                       ? std::numeric_limits<uint64_t>::max()
+                       : (uint64_t{1} << 63U) + static_cast<uint64_t>(i * 19U);
+      f64_col[i] = (i == 0)   ? -0.0
+                   : (i == 1) ? 0.0
+                   : (i == 2) ? std::numeric_limits<double>::quiet_NaN()
+                   : (i == 3) ? -std::numeric_limits<double>::infinity()
+                   : (i == 4) ? std::numeric_limits<double>::infinity()
+                              : (static_cast<double>(i) - 50.0) * 1.25;
+    }
+
+    for (JitSortKeyKind kind : {JitSortKeyKind::kInt64, JitSortKeyKind::kUint64,
+                                JitSortKeyKind::kDouble}) {
+      for (bool asc : {true, false}) {
+        JitSortKeySpec sp{.kind = kind,
+                          .ascending = asc,
+                          .nulls_first = false,
+                          .nullable = false,
+                          .row_byte_offset = 8};
+        const std::array<JitSortKeySpec, 1> keys{sp};
+        IrDumpCapture dump;
+        const auto sjit = JitInt64Kernels::CompileSortStage(keys);
+        ASSERT_TRUE(sjit.has_value());
+
+        const void* col_ptr =
+            kind == JitSortKeyKind::kInt64
+                ? static_cast<const void*>(i64_col.data())
+                : (kind == JitSortKeyKind::kUint64
+                       ? static_cast<const void*>(u64_col.data())
+                       : static_cast<const void*>(f64_col.data()));
+        std::vector<uint8_t> jk(kRows * 8), ck(kRows * 8);
+        std::array<uint8_t, 8> jd{}, cd{};
+        uint8_t jtb = 0, ctb = 0;
+        const SortColumnArgs cargs{.col_vals = &col_ptr,
+                                   .col_nulls = nullptr,
+                                   .selection = nullptr,
+                                   .const_mask = 0,
+                                   .const_null_mask = 0,
+                                   .count = kRows,
+                                   .out_keys = jk.data(),
+                                   .out_diff_mask = jd.data(),
+                                   .out_needs_tiebreak = &jtb};
+        SortColumnArgs ref_cargs = cargs;
+        ref_cargs.out_keys = ck.data();
+        ref_cargs.out_diff_mask = cd.data();
+        ref_cargs.out_needs_tiebreak = &ctb;
+        ASSERT_TRUE(sjit->EncodeSortKeysColumns(cargs));
+        ASSERT_TRUE(EncodeSortKeysColumnsTierC0(keys, ref_cargs));
+        EXPECT_EQ(jk, ck);
+        EXPECT_EQ(jd, cd);
+
+        // Verify SIMD vectorization emitted in tinylamb_sort_norm_cols.
+        const auto irs = dump.ReadMatching("tinylamb_sort_stage-", ".ll");
+        if (!irs.empty()) {
+          EXPECT_TRUE(irs.back().find(" x i64>") != std::string::npos)
+              << irs.back();
+        }
+
+        // Row-pointer normalization parity (including null-row fail-closed).
+        std::vector<uint8_t> rbuf(kRows * 16, 0);
+        std::vector<const uint8_t*> rptrs(kRows);
+        for (size_t i = 0; i < kRows; ++i) {
+          rptrs[i] = rbuf.data() + i * 16;
+          std::memcpy(rbuf.data() + i * 16 + 8,
+                      static_cast<const uint8_t*>(col_ptr) + i * 8, 8);
+        }
+        std::vector<uint8_t> jrk(kRows * 8), crk(kRows * 8);
+        const SortRowArgs rargs{.row_ptrs = rptrs.data(),
+                                .count = kRows,
+                                .out_keys = jrk.data(),
+                                .out_diff_mask = jd.data(),
+                                .out_needs_tiebreak = &jtb};
+        SortRowArgs ref_rargs = rargs;
+        ref_rargs.out_keys = crk.data();
+        ref_rargs.out_diff_mask = cd.data();
+        ref_rargs.out_needs_tiebreak = &ctb;
+        ASSERT_TRUE(sjit->EncodeSortKeysRows(rargs));
+        ASSERT_TRUE(EncodeSortKeysRowsTierC0(keys, ref_rargs));
+        EXPECT_EQ(jrk, crk);
+
+        // Top-N SIMD fence parity (both allow_equal_skip=true & false, with &
+        // without out_keys).
+        std::array<uint8_t, 8> fence{};
+        std::memcpy(fence.data(), ck.data() + 40 * 8, 8);
+        for (bool strict : {true, false}) {
+          std::vector<uint32_t> jrows(kRows), crows(kRows);
+          std::vector<uint8_t> jfk(kRows * 8, 0), cfk(kRows * 8, 0);
+          uint8_t jftb = 0, cftb = 0;
+          const SortFenceArgs fargs{.col_vals = &col_ptr,
+                                    .col_nulls = nullptr,
+                                    .selection = nullptr,
+                                    .const_mask = 0,
+                                    .const_null_mask = 0,
+                                    .count = kRows,
+                                    .fence_key = fence.data(),
+                                    .allow_equal_skip = strict,
+                                    .out_rows = jrows.data(),
+                                    .out_keys = jfk.data(),
+                                    .out_needs_tiebreak = &jftb};
+          SortFenceArgs ref_fargs = fargs;
+          ref_fargs.out_keys = cfk.data();
+          ref_fargs.out_rows = crows.data();
+          ref_fargs.out_needs_tiebreak = &cftb;
+          const size_t jn = sjit->FilterTopNFenceColumns(fargs);
+          const size_t cn = FilterTopNFenceColumnsTierC0(keys, ref_fargs);
+          ASSERT_EQ(jn, cn) << "strict=" << strict;
+          jrows.resize(jn);
+          crows.resize(cn);
+          jfk.resize(jn * 8);
+          cfk.resize(cn * 8);
+          EXPECT_EQ(jrows, crows);
+          EXPECT_EQ(jfk, cfk);
+        }
+      }
+    }
+  }
+}
+
 }  // namespace tinylamb

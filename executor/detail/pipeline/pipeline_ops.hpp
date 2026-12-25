@@ -177,6 +177,8 @@ class RowVectorSource final : public PipelineSource {
   std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache_;
 };
 
+class FilterOp;
+
 // Immutable input blocks and optional window results share the same original
 // row ordinals. Only the per-reader cursor changes during a pull.
 class TupleCollectionSource final : public PipelineSource {
@@ -197,21 +199,36 @@ class TupleCollectionSource final : public PipelineSource {
       std::string label = "TupleCollection",
       std::optional<QueryMemoryGrant::ActiveConsumerGuard> guard = std::nullopt,
       std::optional<QueryMemoryGrant::LocalBatchCache> charge = std::nullopt,
-      std::optional<WindowColumns> window = std::nullopt)
-      : guard_(std::move(guard)),
-        charge_(std::move(charge)),
-        collection_(std::move(collection)),
-        window_(std::move(window)),
-        label_(std::move(label)) {
-    serial_.block_end = collection_ ? collection_->BlockCount() : 0;
+      std::optional<WindowColumns> window = std::nullopt);
+  ~TupleCollectionSource() override;
+
+  [[nodiscard]] size_t TotalColumnCount() const noexcept {
+    return (collection_ ? collection_->Layout().ColumnCount() : size_t{0}) +
+           (window_ ? window_->columns.size() : size_t{0});
+  }
+  [[nodiscard]] bool HasWindowColumns() const noexcept {
+    return window_.has_value();
+  }
+  // F5: Fuses a downstream post-window/post-sort `FilterOp` (e.g. QUALIFY)
+  // directly into `Pull`, evaluating the predicate on ONLY its referenced
+  // columns before gathering surviving rows from `collection_` and `window_`.
+  [[nodiscard]] bool TryAttachFusedQualifyFilter(
+      std::shared_ptr<FilterOp> filter,
+      PipelineSource* observed_source = nullptr);
+  // F5: Prunes unreferenced columns when a downstream `ProjectOp` reads only a
+  // strict subset of `[0, TotalColumnCount())`, filling dead slots with
+  // zero-cost `kConst` NULL placeholders so downstream slot ordinals stay
+  // exact.
+  void SetLiveOutputColumns(std::vector<size_t> live_cols);
+  [[nodiscard]] uint64_t FusedQualifySkippedRows() const noexcept {
+    return fused_skipped_rows_.load(std::memory_order_relaxed);
+  }
+  [[nodiscard]] bool HasFusedQualifyFilter() const noexcept {
+    return fused_filter_ != nullptr;
   }
 
   [[nodiscard]] bool CanReset() const noexcept override { return true; }
-  Status Open(PipelineContext* /*ctx*/) override {
-    serial_ = {.block_end = collection_ ? collection_->BlockCount() : 0};
-    worker_cursors_.clear();
-    return Status::kSuccess;
-  }
+  Status Open(PipelineContext* ctx) override;
   Status Reset(PipelineContext* ctx) override { return Open(ctx); }
   StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena, TileView* out,
                           size_t max_rows) override;
@@ -245,12 +262,27 @@ class TupleCollectionSource final : public PipelineSource {
     size_t ordinal{0};
   };
   StatusOr<bool> Pull(PipelineContext* ctx, WorkerCursor& cursor,
-                      TileArena& arena, TileView* out, size_t max_rows) const;
+                      FilterOp* active_filter, TileArena& arena, TileView* out,
+                      size_t max_rows) const;
+  Status EmitLiveColumns(std::span<const uint8_t* const> emit_rows, size_t base,
+                         std::span<const uint32_t> rel_sel, bool all_rows,
+                         uint32_t out_rows, TileArena& arena,
+                         TileView* out) const;
 
   std::optional<QueryMemoryGrant::ActiveConsumerGuard> guard_;
   std::optional<QueryMemoryGrant::LocalBatchCache> charge_;
   std::shared_ptr<const ooc::TupleDataCollection> collection_;
   std::optional<WindowColumns> window_;
+  std::shared_ptr<FilterOp> fused_filter_;
+  PipelineSource* observed_source_{nullptr};
+  std::vector<size_t> filter_tuple_cols_;
+  std::vector<size_t> filter_win_cols_;
+  bool has_live_cols_{false};
+  std::vector<size_t> live_tuple_cols_;
+  std::vector<size_t> live_win_cols_;
+  mutable std::atomic<uint64_t> fused_skipped_rows_{0};
+  std::unique_ptr<FilterOp> serial_filter_;
+  std::vector<std::unique_ptr<FilterOp>> worker_filters_;
   WorkerCursor serial_;
   std::vector<WorkerCursor> worker_cursors_;
   std::string label_;
@@ -844,10 +876,21 @@ class FilterOp final : public PipelineOperator {
     return all_pass_batches_;
   }
   [[nodiscard]] size_t EmptyBatches() const noexcept { return empty_batches_; }
+  [[nodiscard]] bool HasCompiledStage() const noexcept {
+    return compiled_ != nullptr && compiled_->stage.has_value() &&
+           !compiled_->has_query && !compiled_->always_true &&
+           !compiled_->always_false;
+  }
+  [[nodiscard]] std::span<const size_t> CompiledStageInputs() const noexcept {
+    return HasCompiledStage()
+               ? std::span<const size_t>(compiled_->stage->stage.inputs)
+               : std::span<const size_t>{};
+  }
   void DumpExplain(std::ostream& out, int indent) const override;
 
  private:
   friend class ProjectOp;
+  friend class TupleCollectionSource;
   struct SharedCompiledFilter {
     std::optional<LambProjectionStage::Bound> stage;
     StageProgram stage_program;
@@ -938,6 +981,8 @@ class ProjectOp final : public PipelineOperator {
                                                 FilterOp& filter,
                                                 TileArena& out_arena,
                                                 TileView* output);
+  [[nodiscard]] bool CollectReferencedInputColumns(
+      std::vector<size_t>* out) const;
   [[nodiscard]] std::unique_ptr<PipelineOperator> CloneForWorker()
       const override;
 

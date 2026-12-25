@@ -1926,92 +1926,349 @@ StatusOr<bool> RowVectorSource::NextTileParallel(PipelineContext* /*ctx*/,
   return true;
 }
 
-StatusOr<bool> TupleCollectionSource::Pull(PipelineContext* ctx,
-                                           WorkerCursor& cursor,
-                                           TileArena& arena, TileView* out,
-                                           size_t max_rows) const {
-  out->Reset();
-  if (max_rows == 0 || !collection_) return false;
-  if (ctx) RETURN_IF_FAIL(ctx->CheckCancelled());
-  while (cursor.block_next < cursor.block_end &&
-         cursor.row_in_block == collection_->RowsInBlock(cursor.block_next)) {
-    ++cursor.block_next;
-    cursor.row_in_block = 0;
-  }
-  if (cursor.block_next == cursor.block_end) return false;
+TupleCollectionSource::TupleCollectionSource(
+    std::shared_ptr<const ooc::TupleDataCollection> collection,
+    std::string label,
+    std::optional<QueryMemoryGrant::ActiveConsumerGuard> guard,
+    std::optional<QueryMemoryGrant::LocalBatchCache> charge,
+    std::optional<WindowColumns> window)
+    : guard_(std::move(guard)),
+      charge_(std::move(charge)),
+      collection_(std::move(collection)),
+      window_(std::move(window)),
+      label_(std::move(label)) {
+  serial_.block_end = collection_ ? collection_->BlockCount() : 0;
+}
 
-  // Gather only the requested slice. Neither a partial pull nor a reset
-  // needs an extra per-worker copy of a whole block.
-  const size_t block = cursor.block_next;
-  const size_t take =
-      std::min({max_rows, kDefaultVectorSize,
-                collection_->RowsInBlock(block) - cursor.row_in_block});
-  const auto take_u32 = static_cast<uint32_t>(take);
-  std::array<const uint8_t*, kDefaultVectorSize> rows;
-  for (size_t i = 0; i < take; ++i)
-    rows[i] = collection_->RowPtr(block, cursor.row_in_block + i);
-  const TileArena::Watermark mark = arena.Mark();
-  bool committed = false;
-  const ScopeExit rollback([&]() noexcept {
-    if (!committed) {
-      out->Reset();
-      arena.Rewind(mark);
+TupleCollectionSource::~TupleCollectionSource() = default;
+
+bool TupleCollectionSource::TryAttachFusedQualifyFilter(
+    std::shared_ptr<FilterOp> filter, PipelineSource* observed_source) {
+  if (!collection_ || !filter || !filter->HasCompiledStage() || fused_filter_) {
+    return false;
+  }
+  const size_t n_tuple = collection_->Layout().ColumnCount();
+  const size_t n_win = window_ ? window_->columns.size() : 0;
+  const size_t n_total = n_tuple + n_win;
+  if (n_total == 0 || filter->InputSchema().ColumnCount() != n_total) {
+    return false;
+  }
+  std::vector<size_t> tcols;
+  std::vector<size_t> wcols;
+  for (const size_t col : filter->CompiledStageInputs()) {
+    if (col >= n_total) return false;
+    if (col < n_tuple) {
+      tcols.push_back(col);
+    } else {
+      wcols.push_back(col - n_tuple);
     }
-  });
-  RETURN_IF_FAIL(collection_->GatherRowsToTile(std::span(rows).first(take),
-                                               arena, out, std::nullopt,
-                                               /*copy_strings=*/false));
-  if (window_) {
-    const auto base = cursor.ordinal;
-    std::vector<TileColumnView> cols;
-    cols.reserve(out->ColumnCount() + window_->columns.size());
-    cols.assign(out->Columns().begin(), out->Columns().end());
-    for (const auto& result : window_->columns) {
-      const bool is_dbl = result.type == ValueType::kDouble;
-      if (result.nulls.size() != collection_->RowCount() ||
-          (is_dbl ? result.dbls.size() : result.ints.size()) !=
-              collection_->RowCount()) {
-        return Status::kInvalidArgument;
+  }
+  std::ranges::sort(tcols);
+  tcols.erase(std::unique(tcols.begin(), tcols.end()), tcols.end());
+  std::ranges::sort(wcols);
+  wcols.erase(std::unique(wcols.begin(), wcols.end()), wcols.end());
+  // Only fuse when pre-filtering avoids gathering at least one column (or when
+  // window columns exist so rejected slices skip wide tuple gathers).
+  if (tcols.size() == n_tuple && wcols.size() == n_win) {
+    return false;
+  }
+  fused_filter_ = std::move(filter);
+  observed_source_ = observed_source;
+  filter_tuple_cols_ = std::move(tcols);
+  filter_win_cols_ = std::move(wcols);
+  return true;
+}
+
+void TupleCollectionSource::SetLiveOutputColumns(
+    std::vector<size_t> live_cols) {
+  if (!collection_) return;
+  const size_t n_tuple = collection_->Layout().ColumnCount();
+  const size_t n_win = window_ ? window_->columns.size() : 0;
+  const size_t n_total = n_tuple + n_win;
+  std::vector<size_t> tcols;
+  std::vector<size_t> wcols;
+  for (const size_t col : live_cols) {
+    if (col >= n_total) return;
+    if (col < n_tuple) {
+      tcols.push_back(col);
+    } else {
+      wcols.push_back(col - n_tuple);
+    }
+  }
+  std::ranges::sort(tcols);
+  tcols.erase(std::unique(tcols.begin(), tcols.end()), tcols.end());
+  std::ranges::sort(wcols);
+  wcols.erase(std::unique(wcols.begin(), wcols.end()), wcols.end());
+  if (tcols.size() == n_tuple && wcols.size() == n_win) {
+    return;
+  }
+  has_live_cols_ = true;
+  live_tuple_cols_ = std::move(tcols);
+  live_win_cols_ = std::move(wcols);
+}
+
+Status TupleCollectionSource::Open(PipelineContext* ctx) {
+  serial_ = {.block_end = collection_ ? collection_->BlockCount() : 0};
+  worker_cursors_.clear();
+  worker_filters_.clear();
+  serial_filter_.reset();
+  if (fused_filter_) {
+    auto cloned = fused_filter_->CloneForWorker();
+    serial_filter_.reset(static_cast<FilterOp*>(cloned.release()));
+    RETURN_IF_FAIL(serial_filter_->Open(ctx));
+  }
+  return Status::kSuccess;
+}
+
+namespace {
+StatusOr<TileColumnView> BuildWindowTileColumn(
+    const TupleCollectionSource::WindowColumns::Column& result,
+    size_t expected_total_rows, size_t base, std::span<const uint32_t> rel_sel,
+    bool all_rows, uint32_t out_rows, TileArena& arena) {
+  const bool is_dbl = result.type == ValueType::kDouble;
+  if (result.nulls.size() != expected_total_rows ||
+      (is_dbl ? result.dbls.size() : result.ints.size()) !=
+          expected_total_rows) {
+    return Status::kInvalidArgument;
+  }
+  const PhysType pt{.kind = is_dbl ? PhysTypeKind::kF64 : PhysTypeKind::kI64};
+  TileColumnWriter::Options opts;
+  opts.zero_null_bitmap = true;
+  ASSIGN_OR_RETURN(TileColumnWriter, writer,
+                   TileColumnWriter::BeginFlat(arena, result.type, pt, out_rows,
+                                               /*may_have_nulls=*/true, opts));
+  uint64_t* bm = writer.NullBitmap();
+  uint32_t null_cnt = 0;
+  if (all_rows) {
+    if (is_dbl) {
+      std::memcpy(writer.Data(), result.dbls.data() + base,
+                  static_cast<size_t>(out_rows) * sizeof(double));
+    } else {
+      std::memcpy(writer.Data(), result.ints.data() + base,
+                  static_cast<size_t>(out_rows) * sizeof(int64_t));
+    }
+    const uint8_t* nulls = result.nulls.data() + base;
+    for (uint32_t i = 0; i < out_rows; ++i) {
+      if (nulls[i] != 0U) {
+        tile_detail::SetNullBit(bm, i);
+        ++null_cnt;
       }
-      const uint8_t* nulls = result.nulls.data() + base;
-      const PhysType pt{.kind =
-                            is_dbl ? PhysTypeKind::kF64 : PhysTypeKind::kI64};
-      TileColumnWriter::Options opts;
-      opts.zero_null_bitmap = true;
-      ASSIGN_OR_RETURN(
-          TileColumnWriter, writer,
-          TileColumnWriter::BeginFlat(arena, result.type, pt, take_u32,
-                                      /*may_have_nulls=*/true, opts));
-      if (is_dbl) {
-        std::memcpy(writer.Data(), result.dbls.data() + base,
-                    take * sizeof(double));
-      } else {
-        std::memcpy(writer.Data(), result.ints.data() + base,
-                    take * sizeof(int64_t));
-      }
-      uint64_t* bm = writer.NullBitmap();
-      uint32_t null_cnt = 0;
-      for (uint32_t i = 0; i < take_u32; ++i) {
-        if (nulls[i] != 0U) {
+    }
+  } else {
+    const uint8_t* nulls = result.nulls.data() + base;
+    if (is_dbl) {
+      auto* dst = static_cast<double*>(writer.Data());
+      const double* src = result.dbls.data() + base;
+      for (uint32_t i = 0; i < out_rows; ++i) {
+        const uint32_t r = rel_sel[i];
+        dst[i] = src[r];
+        if (nulls[r] != 0U) {
           tile_detail::SetNullBit(bm, i);
           ++null_cnt;
         }
       }
-      cols.push_back(writer.Commit(take_u32, null_cnt));
+    } else {
+      auto* dst = static_cast<int64_t*>(writer.Data());
+      const int64_t* src = result.ints.data() + base;
+      for (uint32_t i = 0; i < out_rows; ++i) {
+        const uint32_t r = rel_sel[i];
+        dst[i] = src[r];
+        if (nulls[r] != 0U) {
+          tile_detail::SetNullBit(bm, i);
+          ++null_cnt;
+        }
+      }
     }
-    // SetColumns retains existing StringArena BufferPins and clears positions.
-    out->SetColumns(take_u32, std::move(cols));
   }
-  committed = true;
-  cursor.row_in_block += take;
-  cursor.ordinal += take;
-  return true;
+  return writer.Commit(out_rows, null_cnt);
+}
+}  // namespace
+
+Status TupleCollectionSource::EmitLiveColumns(
+    std::span<const uint8_t* const> emit_rows, size_t base,
+    std::span<const uint32_t> rel_sel, bool all_rows, uint32_t out_rows,
+    TileArena& arena, TileView* out) const {
+  const size_t n_tuple = collection_->Layout().ColumnCount();
+  const size_t n_win = window_ ? window_->columns.size() : 0;
+  const size_t n_total = n_tuple + n_win;
+  if (!has_live_cols_) {
+    RETURN_IF_FAIL(collection_->GatherRowsToTile(
+        emit_rows, arena, out, std::nullopt, /*copy_strings=*/false));
+    if (window_) {
+      std::vector<TileColumnView> cols;
+      cols.reserve(n_total);
+      cols.assign(out->Columns().begin(), out->Columns().end());
+      for (const auto& result : window_->columns) {
+        ASSIGN_OR_RETURN(
+            TileColumnView, wcol,
+            BuildWindowTileColumn(result, collection_->RowCount(), base,
+                                  rel_sel, all_rows, out_rows, arena));
+        cols.push_back(wcol);
+      }
+      out->SetColumns(out_rows, std::move(cols));
+    }
+    return Status::kSuccess;
+  }
+  ASSIGN_OR_RETURN(TileColumnView, dead_col,
+                   TileColumnView::MakeConstNull(
+                       ValueType::kNull, PhysType{.kind = PhysTypeKind::kNull},
+                       out_rows, arena));
+  std::vector<TileColumnView> cols(n_total, dead_col);
+  if (!live_tuple_cols_.empty()) {
+    TileView gathered;
+    RETURN_IF_FAIL(collection_->GatherRowsToTile(
+        emit_rows, arena, &gathered, std::span<const size_t>(live_tuple_cols_),
+        /*copy_strings=*/false));
+    for (size_t k = 0; k < live_tuple_cols_.size(); ++k) {
+      cols[live_tuple_cols_[k]] = gathered.Col(k);
+    }
+    for (const auto& pin : gathered.Pins()) {
+      out->AddPin(pin);
+    }
+  }
+  if (window_) {
+    for (const size_t wi : live_win_cols_) {
+      ASSIGN_OR_RETURN(
+          TileColumnView, wcol,
+          BuildWindowTileColumn(window_->columns[wi], collection_->RowCount(),
+                                base, rel_sel, all_rows, out_rows, arena));
+      cols[n_tuple + wi] = wcol;
+    }
+  }
+  out->SetColumns(out_rows, std::move(cols));
+  return Status::kSuccess;
+}
+
+StatusOr<bool> TupleCollectionSource::Pull(PipelineContext* ctx,
+                                           WorkerCursor& cursor,
+                                           FilterOp* active_filter,
+                                           TileArena& arena, TileView* out,
+                                           size_t max_rows) const {
+  out->Reset();
+  if (max_rows == 0 || !collection_) return false;
+  while (true) {
+    out->Reset();
+    if (ctx) RETURN_IF_FAIL(ctx->CheckCancelled());
+    while (cursor.block_next < cursor.block_end &&
+           cursor.row_in_block == collection_->RowsInBlock(cursor.block_next)) {
+      ++cursor.block_next;
+      cursor.row_in_block = 0;
+    }
+    if (cursor.block_next == cursor.block_end) return false;
+
+    // Gather only the requested slice. Neither a partial pull nor a reset
+    // needs an extra per-worker copy of a whole block.
+    const size_t block = cursor.block_next;
+    const size_t take =
+        std::min({max_rows, kDefaultVectorSize,
+                  collection_->RowsInBlock(block) - cursor.row_in_block});
+    const auto take_u32 = static_cast<uint32_t>(take);
+    const size_t base = cursor.ordinal;
+    std::array<const uint8_t*, kDefaultVectorSize> rows;
+    for (size_t i = 0; i < take; ++i)
+      rows[i] = collection_->RowPtr(block, cursor.row_in_block + i);
+    const TileArena::Watermark mark = arena.Mark();
+    bool committed = false;
+    const ScopeExit rollback([&]() noexcept {
+      if (!committed) {
+        out->Reset();
+        arena.Rewind(mark);
+      }
+    });
+
+    if (active_filter != nullptr) {
+      const size_t n_tuple = collection_->Layout().ColumnCount();
+      const size_t n_win = window_ ? window_->columns.size() : 0;
+      const size_t n_total = n_tuple + n_win;
+      ASSIGN_OR_RETURN(
+          TileColumnView, dead_col,
+          TileColumnView::MakeConstNull(ValueType::kNull,
+                                        PhysType{.kind = PhysTypeKind::kNull},
+                                        take_u32, arena));
+      std::vector<TileColumnView> fcols(n_total, dead_col);
+      TileView filter_tile;
+      if (!filter_tuple_cols_.empty()) {
+        TileView gathered;
+        RETURN_IF_FAIL(collection_->GatherRowsToTile(
+            std::span(rows).first(take), arena, &gathered,
+            std::span<const size_t>(filter_tuple_cols_),
+            /*copy_strings=*/false));
+        for (size_t k = 0; k < filter_tuple_cols_.size(); ++k) {
+          fcols[filter_tuple_cols_[k]] = gathered.Col(k);
+        }
+        for (const auto& pin : gathered.Pins()) {
+          filter_tile.AddPin(pin);
+        }
+      }
+      if (window_) {
+        for (const size_t wi : filter_win_cols_) {
+          ASSIGN_OR_RETURN(
+              TileColumnView, wcol,
+              BuildWindowTileColumn(window_->columns[wi],
+                                    collection_->RowCount(), base, {},
+                                    /*all_rows=*/true, take_u32, arena));
+          fcols[n_tuple + wi] = wcol;
+        }
+      }
+      filter_tile.SetColumns(take_u32, std::move(fcols));
+
+      bool all_pass = false;
+      ASSIGN_OR_RETURN(std::span<const uint32_t>, sel,
+                       active_filter->SelectBatch(ctx, filter_tile, &all_pass));
+      const size_t surv = all_pass ? take : sel.size();
+      active_filter->RecordBatch(take, surv);
+      if (fused_filter_) {
+        fused_filter_->RecordObservedRows(surv);
+      }
+      if (take > surv) {
+        fused_skipped_rows_.fetch_add(take - surv, std::memory_order_relaxed);
+        if (observed_source_ != nullptr) {
+          observed_source_->RecordObservedRows(take - surv);
+        }
+      }
+      cursor.row_in_block += take;
+      cursor.ordinal += take;
+      if (surv == 0) {
+        filter_tile.Reset();
+        arena.Rewind(mark);
+        continue;
+      }
+      std::array<uint32_t, kDefaultVectorSize> sel_copy{};
+      std::array<const uint8_t*, kDefaultVectorSize> surv_rows;
+      if (!all_pass) {
+        for (size_t j = 0; j < surv; ++j) {
+          sel_copy[j] = sel[j];
+          surv_rows[j] = rows[sel[j]];
+        }
+      }
+      filter_tile.Reset();
+      arena.Rewind(mark);
+      const std::span<const uint8_t* const> emit_rows =
+          all_pass ? std::span<const uint8_t* const>(rows).first(take)
+                   : std::span<const uint8_t* const>(surv_rows).first(surv);
+      RETURN_IF_FAIL(EmitLiveColumns(
+          emit_rows, base,
+          all_pass ? std::span<const uint32_t>{}
+                   : std::span<const uint32_t>(sel_copy).first(surv),
+          all_pass, static_cast<uint32_t>(surv), arena, out));
+      committed = true;
+      return true;
+    }
+
+    RETURN_IF_FAIL(
+        EmitLiveColumns(std::span<const uint8_t* const>(rows).first(take), base,
+                        {}, /*all_rows=*/true, take_u32, arena, out));
+    committed = true;
+    cursor.row_in_block += take;
+    cursor.ordinal += take;
+    return true;
+  }
 }
 
 StatusOr<bool> TupleCollectionSource::NextTile(PipelineContext* ctx,
                                                TileArena& arena, TileView* out,
                                                size_t max_rows) {
-  return Pull(ctx, serial_, arena, out, max_rows);
+  return Pull(ctx, serial_, serial_filter_.get(), arena, out, max_rows);
 }
 
 Status TupleCollectionSource::OpenParallel(PipelineContext* ctx,
@@ -2031,6 +2288,16 @@ Status TupleCollectionSource::OpenParallel(PipelineContext* ctx,
       ordinal += collection_->RowsInBlock(block++);
     }
   }
+  if (fused_filter_) {
+    worker_filters_.clear();
+    worker_filters_.reserve(wcount);
+    for (size_t w = 0; w < wcount; ++w) {
+      auto cloned = fused_filter_->CloneForWorker();
+      auto* fp = static_cast<FilterOp*>(cloned.release());
+      RETURN_IF_FAIL(fp->Open(ctx));
+      worker_filters_.emplace_back(fp);
+    }
+  }
   return Status::kSuccess;
 }
 
@@ -2043,7 +2310,10 @@ StatusOr<bool> TupleCollectionSource::NextTileParallel(PipelineContext* ctx,
     return StatusError(StatusCode::kInvalidArgument,
                        "TupleCollectionSource worker_id out of range");
   }
-  return Pull(ctx, worker_cursors_[worker_id], arena, out, max_rows);
+  FilterOp* wf = worker_id < worker_filters_.size()
+                     ? worker_filters_[worker_id].get()
+                     : nullptr;
+  return Pull(ctx, worker_cursors_[worker_id], wf, arena, out, max_rows);
 }
 
 // --- ParallelTableScanSource (`PIPE-02`) ---
@@ -12738,6 +13008,60 @@ std::unique_ptr<PipelineOperator> ProjectOp::CloneForWorker() const {
       new ProjectOp(expressions_, input_schema_, compiled_));
   worker->SetRuntimeFactCounter(RuntimeFactCounterPtr());
   return worker;
+}
+
+namespace {
+bool CollectExprInputColumns(  // NOLINT(misc-no-recursion)
+    const Expression& expr, const Schema& schema, std::vector<size_t>* out) {
+  if (!expr) return false;
+  switch (expr->Type()) {
+    case TypeTag::kColumnValue: {
+      const int off = schema.Offset(expr->AsColumnValue().GetColumnName());
+      if (off < 0 || static_cast<size_t>(off) >= schema.ColumnCount()) {
+        return false;
+      }
+      out->push_back(static_cast<size_t>(off));
+      return true;
+    }
+    case TypeTag::kConstantValue:
+    case TypeTag::kIntervalExp:
+      return true;
+    case TypeTag::kBinaryExp:
+    case TypeTag::kUnaryExp:
+    case TypeTag::kCastExp:
+    case TypeTag::kCaseExp:
+    case TypeTag::kInExp:
+    case TypeTag::kFunctionCallExp:
+    case TypeTag::kArrayExp: {
+      for (const Expression& child : ExpressionChildren(expr)) {
+        if (!CollectExprInputColumns(child, schema, out)) return false;
+      }
+      return true;
+    }
+    default:
+      return false;
+  }
+}
+}  // namespace
+
+bool ProjectOp::CollectReferencedInputColumns(std::vector<size_t>* out) const {
+  if (out == nullptr || compiled_ == nullptr || compiled_->has_query) {
+    return false;
+  }
+  out->clear();
+  if (compiled_->is_direct) {
+    out->assign(compiled_->direct_cols.begin(), compiled_->direct_cols.end());
+  } else {
+    for (const NamedExpression& ne : expressions_) {
+      if (!CollectExprInputColumns(ne.expression, input_schema_, out)) {
+        out->clear();
+        return false;
+      }
+    }
+  }
+  std::ranges::sort(*out);
+  out->erase(std::unique(out->begin(), out->end()), out->end());
+  return true;
 }
 
 Projection* ProjectOp::EnsureProjection() {

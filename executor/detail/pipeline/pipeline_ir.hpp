@@ -1385,6 +1385,7 @@ class PipelineRunner final {
 
   std::shared_ptr<PipelineSource> root_source_;
   std::vector<std::shared_ptr<PipelineOperator>> root_ops_;
+  std::shared_ptr<PipelineOperator> fused_root_filter_;
   size_t root_parallel_dop_{1};
   std::vector<std::vector<std::shared_ptr<PipelineOperator>>> root_worker_ops_;
   enum class PullState : uint8_t { kReading, kStopped, kEof };
