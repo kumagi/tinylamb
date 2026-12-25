@@ -1386,10 +1386,14 @@ struct CeFeedbackNodeTarget {
   vector<string> tables;
 };
 
-// Returns the pre-feedback raw base estimated row count for `p`.
-// Hooked directly into `PlanBase::RawEstimatedRows()` once `w5-search-cost`
-// lands on `opt/unified-v3`.
+// Returns the pre-feedback raw base estimated row count for `p`, preferring
+// `PlanBase::RawEstimatedRows()` populated by Cascades before CE feedback or
+// template-multiplier overrides.
 optional<double> PlanRawEstimatedRows(const PlanBase& p) noexcept {
+  if (const auto raw = p.RawEstimatedRows();
+      raw.has_value() && std::isfinite(*raw) && *raw >= 0.0) {
+    return *raw;
+  }
   const auto& est = p.ExplainInfo().estimated_rows;
   if (est.has_value() && std::isfinite(*est) && *est >= 0.0) {
     return *est;

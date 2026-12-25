@@ -1455,6 +1455,103 @@ TEST(PipelineRuntimeFactsSqlTest,
 }
 
 TEST(PipelineRuntimeFactsSqlTest,
+     CeFeedbackTemplateNoSelfDecayAcrossRepeatedReplays) {
+  PreparedPlanCache::Instance().Clear();
+  CurrentCompiledPlans().clear();
+  CurrentPspTemplates().Clear();
+  const ScopeExit cleanup([] {
+    PreparedPlanCache::Instance().Clear();
+    CurrentCompiledPlans().clear();
+    CurrentPspTemplates().Clear();
+  });
+
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("p3a_nodecay_" + RandomString()));
+  SqlEngine engine(*db);
+  auto ctx = db->BeginContext();
+  const auto exec_all = [&](std::string_view sql) -> std::vector<Row> {
+    auto res = engine.Execute(ctx, sql);
+    EXPECT_TRUE(res.HasValue()) << sql << ": " << res.GetStatus();
+    if (!res.HasValue()) return {};
+    auto rows = res.Value().Collect();
+    EXPECT_EQ(res.Value().GetStatus(), Status::kSuccess) << sql;
+    return rows;
+  };
+  exec_all("CREATE TABLE nd_t (id INT64 NOT NULL, a INT64 NOT NULL)");
+  exec_all("CREATE TABLE nd_u (id INT64 NOT NULL, b INT64 NOT NULL)");
+  exec_all(
+      "INSERT INTO nd_t SELECT n, MOD(n, 50) "
+      "FROM UNNEST(GENERATE_ARRAY(0, 1999)) AS n");
+  exec_all(
+      "INSERT INTO nd_u SELECT n, MOD(n, 50) "
+      "FROM UNNEST(GENERATE_ARRAY(0, 1999)) AS n");
+  exec_all("ANALYZE nd_t");
+  exec_all("ANALYZE nd_u");
+  ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  engine.CeFeedback().Clear();
+  ctx = db->BeginContext();
+
+  const auto explain_root_est = [&](std::string_view sql) -> double {
+    const auto rows = exec_all(sql);
+    std::string text;
+    for (const Row& r : rows) {
+      text.append(r[0].AsStringView());
+      text.push_back('\n');
+    }
+    const size_t pos = text.find("est_rows=");
+    if (pos == std::string::npos) return -1.0;
+    return std::stod(text.substr(pos + 9));
+  };
+  const double cold_est_11 = explain_root_est(
+      "EXPLAIN SELECT nd_t.id FROM nd_t JOIN nd_u ON nd_t.id = nd_u.id "
+      "WHERE nd_t.a = 11 AND nd_u.b = 11");
+  ASSERT_GT(cold_est_11, 0.0);
+
+  // First execution of (a=10, b=10) records exact and template observations
+  // against raw_estimated_rows (~cold_est_11), yielding ~sqrt(R) shrinkage.
+  ASSERT_EQ(exec_all("SELECT nd_t.id FROM nd_t JOIN nd_u ON nd_t.id = nd_u.id "
+                     "WHERE nd_t.a = 10 AND nd_u.b = 10")
+                .size(),
+            40U);
+  const double warm_est_after_1 = explain_root_est(
+      "EXPLAIN SELECT nd_t.id FROM nd_t JOIN nd_u ON nd_t.id = nd_u.id "
+      "WHERE nd_t.a = 11 AND nd_u.b = 11");
+  ASSERT_GT(warm_est_after_1, cold_est_11 * 2.0);
+
+  // Re-executing the exact same query 5 more times MUST NOT decay the template
+  // estimate; because ratios are computed against pre-feedback
+  // PlanBase::RawEstimatedRows(), shrinkage grows past sqrt(R) toward actual.
+  for (int i = 0; i < 5; ++i) {
+    ASSERT_EQ(
+        exec_all("SELECT nd_t.id FROM nd_t JOIN nd_u ON nd_t.id = nd_u.id "
+                 "WHERE nd_t.a = 10 AND nd_u.b = 10")
+            .size(),
+        40U);
+  }
+  const double warm_est_after_6 = explain_root_est(
+      "EXPLAIN SELECT nd_t.id FROM nd_t JOIN nd_u ON nd_t.id = nd_u.id "
+      "WHERE nd_t.a = 11 AND nd_u.b = 11");
+  EXPECT_GT(warm_est_after_6, warm_est_after_1)
+      << "cold=" << cold_est_11 << " after_1=" << warm_est_after_1
+      << " after_6=" << warm_est_after_6;
+
+  // Running distinct sibling literals further converges past sqrt(R).
+  for (int k : {12, 13, 14}) {
+    const std::string q =
+        "SELECT nd_t.id FROM nd_t JOIN nd_u ON nd_t.id = nd_u.id "
+        "WHERE nd_t.a = " +
+        std::to_string(k) + " AND nd_u.b = " + std::to_string(k);
+    ASSERT_EQ(exec_all(q).size(), 40U);
+  }
+  const double warm_est_after_9 = explain_root_est(
+      "EXPLAIN SELECT nd_t.id FROM nd_t JOIN nd_u ON nd_t.id = nd_u.id "
+      "WHERE nd_t.a = 11 AND nd_u.b = 11");
+  EXPECT_GE(warm_est_after_9, warm_est_after_6)
+      << "after_6=" << warm_est_after_6 << " after_9=" << warm_est_after_9;
+  ASSERT_EQ(ctx.Abort(), Status::kSuccess);
+}
+
+TEST(PipelineRuntimeFactsSqlTest,
      CeFeedbackAnalyticalAggregateRecordsJoinAndImprovesSiblingLiteral) {
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
                         Database::Create("p3a_aggfb_" + RandomString()));
