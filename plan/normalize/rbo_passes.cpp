@@ -1878,7 +1878,7 @@ void CollectPulledUpPredicates(
         continue;
       }
       const bool all_keys = rg::all_of(touched, [&](const Col& c) {
-        return gkeys.contains(AsciiToLower(c.schema) + "\0" +
+        return gkeys.contains(AsciiToLower(c.schema) + '\x1f' +
                               AsciiToLower(c.name));
       });
       if (all_keys && out->size() < kMaxPulled) {

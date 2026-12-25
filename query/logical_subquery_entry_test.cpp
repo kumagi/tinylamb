@@ -483,15 +483,23 @@ TEST_F(LogicalSubqueryEntryTest, PredicatePullUpDropsRedundantParentFilter) {
   const std::string limit_sql =
       "SELECT k FROM (SELECT k, w FROM i WHERE k > 10 LIMIT 5) "
       "WHERE k > 10 ORDER BY k";
+  const std::string agg_limit_sql =
+      "SELECT k FROM (SELECT k, COUNT(*) AS c FROM i WHERE k > 10 GROUP BY k "
+      "LIMIT 5) WHERE k > 10 ORDER BY k";
 
   EXPECT_EQ(Rows(agg_sql), "20|1;30|1");
   EXPECT_EQ(Rows(limit_sql), "20;30");
-  // The HAVING filter should be dropped; only one Selection: remains.
-  const std::string agg_plan = Explain(agg_sql);
-  const size_t first_sel = agg_plan.find("Selection:");
-  EXPECT_NE(first_sel, std::string::npos) << agg_plan;
-  EXPECT_EQ(agg_plan.find("Selection:", first_sel + 1), std::string::npos)
-      << agg_plan;
+  EXPECT_EQ(Rows(agg_limit_sql), "20;30");
+  // LIMIT blocks filter pushdown, so dropping the outer filter on agg_limit_sql
+  // requires pulling `k > 10` up through both GROUP BY and LIMIT.
+  for (const std::string& sql : {agg_sql, limit_sql, agg_limit_sql}) {
+    const std::string plan = Explain(sql);
+    const size_t first_sel = plan.find("Selection:");
+    EXPECT_NE(first_sel, std::string::npos) << sql << "\n" << plan;
+    EXPECT_EQ(plan.find("Selection:", first_sel + 1), std::string::npos)
+        << sql << "\n"
+        << plan;
+  }
 }
 
 TEST_F(LogicalSubqueryEntryTest, CheckConstraintDropsTautologyRespectsNull) {
