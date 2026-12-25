@@ -351,6 +351,12 @@ class Memo {
   [[nodiscard]] const Group& Get(GroupId group) const;
   [[nodiscard]] Group& Get(GroupId group);
   [[nodiscard]] size_t GroupCount() const { return groups_.size(); }
+  [[nodiscard]] const std::vector<GroupId>& ParentUsers(
+      GroupId group) const noexcept {
+    static const std::vector<GroupId> kEmpty;
+    group = FindGroup(group);
+    return group < use_list_.size() ? use_list_[group] : kEmpty;
+  }
   [[nodiscard]] size_t RelationCount() const { return relation_index_.size(); }
   [[nodiscard]] size_t ExpressionCount(GroupId group) const;
 

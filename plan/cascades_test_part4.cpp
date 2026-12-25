@@ -10895,4 +10895,316 @@ TEST(CascadesTest, OrderCollationFastPathSafeHandlesProductSampleVectorSearch) {
   db->DeleteAll();
 }
 
+TEST(CascadesTest, DemandDrivenSearchOptimizesNewExpressionAddedToActiveGroup) {
+  const Schema sc("t", {Column("a", ValueType::kInt64)});
+
+  Memo memo;
+  const GroupId g_leaf = memo.Build({"t"});
+  const GroupId root = memo.EnsureDerivedGroup({"t"}, "active_root");
+  const Expression pred = EqExp("t.a", Value(int64_t{1}));
+  ASSERT_TRUE(memo.AddExpression(
+      root, LogicalExpression{.operation = LogicalOperator::kSelection,
+                              .children = {g_leaf},
+                              .predicate = pred}));
+
+  // When `g_leaf` is lazily explored while `root` is active on `frames`, the
+  // leaf rule adds a `kValues` alternative to `g_leaf`, which makes `root`
+  // dirty and triggers `parent_shortcut` to append a strictly cheaper
+  // `kDummyScan` expression directly into the active `root` group.
+  RuleSet rules;
+  rules.Add(
+      Rule("leaf_expand", Pattern::Op(LogicalOperator::kScan, {}),
+           [&](const Bindings&, Memo& m, GroupId g, const LogicalExpression&) {
+             if (g == g_leaf) {
+               m.AddExpression(
+                   g, LogicalExpression{.operation = LogicalOperator::kValues,
+                                        .output_schema = sc});
+             }
+           }));
+  rules.Add(Rule(
+      "parent_shortcut",
+      Pattern::Op(LogicalOperator::kSelection,
+                  {Pattern::Op(LogicalOperator::kValues, {})}),
+      [&](const Bindings&, Memo& m, GroupId g, const LogicalExpression&) {
+        if (g == root) {
+          m.AddExpression(
+              g, LogicalExpression{.operation = LogicalOperator::kDummyScan,
+                                   .output_schema = sc});
+        }
+      }));
+
+  ImplementationRuleSet impl;
+  impl.Add(ImplementationRule(
+      "impl_scan", Pattern::Op(LogicalOperator::kScan, {}),
+      [&](GroupId, const Memo&, const Bindings&, const LogicalExpression&,
+          const std::vector<BestPlan>&, const PhysicalProperties&,
+          const RuleContext&) -> std::vector<PlanAlternative> {
+        return {PlanAlternative{
+            .plan = std::make_shared<ValuesPlan>(sc, std::vector<Row>{}),
+            .local_cost = 50.0,
+            .estimated_rows = 10.0,
+            .rule_name = "scan",
+            .cost_breakdown = {.seq_io = 50.0},
+        }};
+      },
+      LogicalOperator::kScan));
+  impl.Add(ImplementationRule(
+      "impl_values", Pattern::Op(LogicalOperator::kValues, {}),
+      [&](GroupId, const Memo&, const Bindings&, const LogicalExpression&,
+          const std::vector<BestPlan>&, const PhysicalProperties&,
+          const RuleContext&) -> std::vector<PlanAlternative> {
+        return {PlanAlternative{
+            .plan = std::make_shared<ValuesPlan>(sc, std::vector<Row>{}),
+            .local_cost = 40.0,
+            .estimated_rows = 10.0,
+            .rule_name = "values",
+            .cost_breakdown = {.cpu = 40.0},
+        }};
+      },
+      LogicalOperator::kValues));
+  impl.Add(ImplementationRule(
+      "impl_sel", Pattern::Op(LogicalOperator::kSelection, {Pattern::Any()}),
+      [&](GroupId, const Memo&, const Bindings&, const LogicalExpression&,
+          const std::vector<BestPlan>& ch, const PhysicalProperties&,
+          const RuleContext&) -> std::vector<PlanAlternative> {
+        return {PlanAlternative{
+            .plan = ch[0].plan,
+            .local_cost = 10.0,
+            .estimated_rows = 10.0,
+            .rule_name = "sel",
+            .cost_breakdown = {.cpu = 10.0},
+        }};
+      },
+      LogicalOperator::kSelection));
+  impl.Add(ImplementationRule(
+      "impl_dummy", Pattern::Op(LogicalOperator::kDummyScan, {}),
+      [&](GroupId, const Memo&, const Bindings&, const LogicalExpression&,
+          const std::vector<BestPlan>&, const PhysicalProperties&,
+          const RuleContext&) -> std::vector<PlanAlternative> {
+        return {PlanAlternative{
+            .plan = std::make_shared<ValuesPlan>(sc, std::vector<Row>{}),
+            .local_cost = 3.0,
+            .estimated_rows = 10.0,
+            .rule_name = "shortcut",
+            .cost_breakdown = {.cpu = 3.0},
+        }};
+      },
+      LogicalOperator::kDummyScan));
+
+  SearchEngine search(std::move(memo), rules);
+  const auto best =
+      search.Optimize(root, PhysicalProperties{}, impl, RuleContext::Empty());
+
+  ASSERT_TRUE(best.has_value());
+  EXPECT_DOUBLE_EQ(best->cost, 3.0);
+}
+
+TEST(CascadesTest, DemandDrivenSearchInvalidatesAncestorCachesOnChildUpdate) {
+  const Schema sc("t", {Column("a", ValueType::kInt64)});
+
+  // DAG over {"s", "a", "b"}:
+  //   - `parent_p` ({"s"}): Selection(g_shared).
+  //   - `g_ab` ({"a", "b"}): cheap Values (cost 5).
+  //   - `g_sb` ({"s", "b"}): Join(parent_p, g_b).
+  //   - `root` ({"s", "a", "b"}) has two expressions:
+  //       (0) Join(g_ab, parent_p) -- higher promise (larger left_rels = 2),
+  //           so it runs FIRST, caching best_[parent_p] = 105 and
+  //           group_min_lb_[parent_p] = 105 (root cost = 5 + 105 + 1 = 111).
+  //       (1) Join(g_a, g_sb) -- runs SECOND; exploring g_a fires a rule that
+  //           adds a cost-1 Values to `g_shared`, which MUST invalidate cached
+  //           `g_shared`, its inactive ancestor `parent_p`, and active `root`
+  //           so `parent_p` re-optimizes to 6 and `root` converges to 12!
+  Memo memo;
+  (void)memo.Build({"s", "a", "b"});
+  const GroupId g_shared = memo.EnsureGroup({"s"});
+  const GroupId g_a = memo.EnsureGroup({"a"});
+  const GroupId g_b = memo.EnsureGroup({"b"});
+  const GroupId parent_p = memo.EnsureDerivedGroup({"s"}, "parent_p");
+  const GroupId g_ab = memo.EnsureDerivedGroup({"a", "b"}, "ab_fast");
+  const GroupId g_sb = memo.EnsureDerivedGroup({"s", "b"}, "sb_mid");
+  const GroupId root = memo.EnsureDerivedGroup({"s", "a", "b"}, "dag_root");
+  const Expression pred = EqExp("s.a", Value(int64_t{1}));
+  ASSERT_TRUE(memo.AddExpression(
+      parent_p, LogicalExpression{.operation = LogicalOperator::kSelection,
+                                  .children = {g_shared},
+                                  .predicate = pred}));
+  ASSERT_TRUE(memo.AddExpression(
+      g_ab, LogicalExpression{.operation = LogicalOperator::kValues,
+                              .output_schema = sc}));
+  ASSERT_TRUE(memo.AddExpression(
+      g_sb, LogicalExpression{.operation = LogicalOperator::kJoin,
+                              .children = {parent_p, g_b}}));
+  ASSERT_TRUE(memo.AddExpression(
+      root, LogicalExpression{.operation = LogicalOperator::kJoin,
+                              .children = {g_ab, parent_p}}));
+  ASSERT_TRUE(memo.AddExpression(
+      root, LogicalExpression{.operation = LogicalOperator::kJoin,
+                              .children = {g_a, g_sb}}));
+
+  RuleSet rules;
+  rules.Add(Rule(
+      "trigger_improves_shared_child", Pattern::Op(LogicalOperator::kScan, {}),
+      [&](const Bindings&, Memo& m, GroupId g, const LogicalExpression&) {
+        if (g == g_a) {
+          m.AddExpression(
+              g_shared, LogicalExpression{.operation = LogicalOperator::kValues,
+                                          .output_schema = sc});
+        }
+      }));
+
+  ImplementationRuleSet impl;
+  impl.Add(ImplementationRule(
+      "impl_scan", Pattern::Op(LogicalOperator::kScan, {}),
+      [&](GroupId g, const Memo&, const Bindings&, const LogicalExpression&,
+          const std::vector<BestPlan>&, const PhysicalProperties&,
+          const RuleContext&) -> std::vector<PlanAlternative> {
+        const double cost = (g == g_shared) ? 100.0 : 2.0;
+        return {PlanAlternative{
+            .plan = std::make_shared<ValuesPlan>(sc, std::vector<Row>{}),
+            .local_cost = cost,
+            .estimated_rows = 10.0,
+            .rule_name = "scan",
+            .cost_breakdown = {.seq_io = cost},
+        }};
+      },
+      LogicalOperator::kScan));
+  impl.Add(ImplementationRule(
+      "impl_values", Pattern::Op(LogicalOperator::kValues, {}),
+      [&](GroupId g, const Memo&, const Bindings&, const LogicalExpression&,
+          const std::vector<BestPlan>&, const PhysicalProperties&,
+          const RuleContext&) -> std::vector<PlanAlternative> {
+        const double cost = (g == g_ab) ? 5.0 : 1.0;
+        return {PlanAlternative{
+            .plan = std::make_shared<ValuesPlan>(sc, std::vector<Row>{}),
+            .local_cost = cost,
+            .estimated_rows = 10.0,
+            .rule_name = "values",
+            .cost_breakdown = {.cpu = cost},
+        }};
+      },
+      LogicalOperator::kValues));
+  impl.Add(ImplementationRule(
+      "impl_sel", Pattern::Op(LogicalOperator::kSelection, {Pattern::Any()}),
+      [&](GroupId, const Memo&, const Bindings&, const LogicalExpression&,
+          const std::vector<BestPlan>& ch, const PhysicalProperties&,
+          const RuleContext&) -> std::vector<PlanAlternative> {
+        return {PlanAlternative{
+            .plan = ch[0].plan,
+            .local_cost = 5.0,
+            .estimated_rows = 10.0,
+            .rule_name = "sel",
+            .cost_breakdown = {.cpu = 5.0},
+        }};
+      },
+      LogicalOperator::kSelection));
+  impl.Add(ImplementationRule(
+      "impl_join",
+      Pattern::Op(LogicalOperator::kJoin, {Pattern::Any(), Pattern::Any()}),
+      [&](GroupId g, const Memo&, const Bindings&, const LogicalExpression& le,
+          const std::vector<BestPlan>& ch, const PhysicalProperties&,
+          const RuleContext&) -> std::vector<PlanAlternative> {
+        const double local = (g == root && le.children[0] == g_ab) ? 1.0 : 20.0;
+        return {PlanAlternative{
+            .plan = ch[0].plan,
+            .local_cost = local,
+            .estimated_rows = 10.0,
+            .rule_name = "join",
+            .cost_breakdown = {.cpu = local},
+        }};
+      },
+      LogicalOperator::kJoin));
+
+  SearchEngine search(std::move(memo), rules);
+  const auto best =
+      search.Optimize(root, PhysicalProperties{}, impl, RuleContext::Empty());
+
+  ASSERT_TRUE(best.has_value());
+  // Join(g_ab[5], parent_p[1+5=6])[+1] = 12.0 (not stale 111.0).
+  EXPECT_DOUBLE_EQ(best->cost, 12.0);
+}
+
+TEST(CascadesTest, DemandDrivenSearchHandlesMergeGroupsOnActiveFrame) {
+  const Schema sc("t", {Column("a", ValueType::kInt64)});
+
+  for (const bool keep_active_root : {true, false}) {
+    Memo memo;
+    const GroupId g_leaf = memo.Build({"t"});
+    const GroupId root = memo.EnsureDerivedGroup({"t"}, "merge_root");
+    const GroupId other = memo.EnsureDerivedGroup({"t"}, "merge_other");
+    const Expression pred = EqExp("t.a", Value(int64_t{1}));
+    ASSERT_TRUE(memo.AddExpression(
+        root, LogicalExpression{.operation = LogicalOperator::kSelection,
+                                .children = {g_leaf},
+                                .predicate = pred}));
+    ASSERT_TRUE(memo.AddExpression(
+        other, LogicalExpression{.operation = LogicalOperator::kDummyScan,
+                                 .output_schema = sc}));
+
+    RuleSet rules;
+    rules.Add(Rule(
+        "leaf_triggers_merge", Pattern::Op(LogicalOperator::kScan, {}),
+        [&](const Bindings&, Memo& m, GroupId g, const LogicalExpression&) {
+          if (g == g_leaf) {
+            if (keep_active_root) {
+              (void)m.MergeGroups(root, other);
+            } else {
+              (void)m.MergeGroups(other, root);
+            }
+          }
+        }));
+
+    ImplementationRuleSet impl;
+    impl.Add(ImplementationRule(
+        "impl_scan", Pattern::Op(LogicalOperator::kScan, {}),
+        [&](GroupId, const Memo&, const Bindings&, const LogicalExpression&,
+            const std::vector<BestPlan>&, const PhysicalProperties&,
+            const RuleContext&) -> std::vector<PlanAlternative> {
+          return {PlanAlternative{
+              .plan = std::make_shared<ValuesPlan>(sc, std::vector<Row>{}),
+              .local_cost = 80.0,
+              .estimated_rows = 10.0,
+              .rule_name = "scan",
+              .cost_breakdown = {.seq_io = 80.0},
+          }};
+        },
+        LogicalOperator::kScan));
+    impl.Add(ImplementationRule(
+        "impl_sel", Pattern::Op(LogicalOperator::kSelection, {Pattern::Any()}),
+        [&](GroupId, const Memo&, const Bindings&, const LogicalExpression&,
+            const std::vector<BestPlan>& ch, const PhysicalProperties&,
+            const RuleContext&) -> std::vector<PlanAlternative> {
+          return {PlanAlternative{
+              .plan = ch[0].plan,
+              .local_cost = 10.0,
+              .estimated_rows = 10.0,
+              .rule_name = "sel",
+              .cost_breakdown = {.cpu = 10.0},
+          }};
+        },
+        LogicalOperator::kSelection));
+    impl.Add(ImplementationRule(
+        "impl_dummy", Pattern::Op(LogicalOperator::kDummyScan, {}),
+        [&](GroupId, const Memo&, const Bindings&, const LogicalExpression&,
+            const std::vector<BestPlan>&, const PhysicalProperties&,
+            const RuleContext&) -> std::vector<PlanAlternative> {
+          return {PlanAlternative{
+              .plan = std::make_shared<ValuesPlan>(sc, std::vector<Row>{}),
+              .local_cost = 4.0,
+              .estimated_rows = 10.0,
+              .rule_name = "merged_dummy",
+              .cost_breakdown = {.cpu = 4.0},
+          }};
+        },
+        LogicalOperator::kDummyScan));
+
+    SearchEngine search(std::move(memo), rules);
+    const auto best =
+        search.Optimize(root, PhysicalProperties{}, impl, RuleContext::Empty());
+
+    ASSERT_TRUE(best.has_value()) << "keep_active_root=" << keep_active_root;
+    EXPECT_DOUBLE_EQ(best->cost, 4.0)
+        << "keep_active_root=" << keep_active_root;
+  }
+}
+
 }  // namespace tinylamb::cascades

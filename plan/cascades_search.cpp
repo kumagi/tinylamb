@@ -5212,6 +5212,9 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
     std::optional<GroupCardinality> gc{};
     std::vector<TaskItem> tasks{};
     size_t task_idx{0};
+    size_t enqueued_expr_count{0};
+    uint64_t observed_merge_epoch{0};
+    bool needs_full_rebuild{false};
     size_t child_idx{0};
     LE active_expr{};
     std::vector<BestPlan> kids{};
@@ -5402,22 +5405,98 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
 
   std::vector<uint8_t> group_has_best;
 
+  auto erase_group_best = [&](GroupId gid) -> bool {
+    bool cleared = false;
+    if (gid < group_has_best.size() && group_has_best[gid] != 0) {
+      for (auto bit = best_.begin(); bit != best_.end();) {
+        if (bit->first.group == gid) {
+          bit = best_.erase(bit);
+          cleared = true;
+        } else {
+          ++bit;
+        }
+      }
+      group_has_best[gid] = 0;
+    }
+    if (gid < group_min_lb_.size() && group_min_lb_[gid] > 0.0) {
+      group_min_lb_[gid] = 0.0;
+      cleared = true;
+    }
+    if (gid < group_min_startup_lb_.size() &&
+        group_min_startup_lb_[gid] > 0.0) {
+      group_min_startup_lb_[gid] = 0.0;
+      cleared = true;
+    }
+    return cleared;
+  };
+
+  auto mark_active_frames_for_rebuild = [&](GroupId gid,
+                                            bool only_if_progressed) {
+    for (OptFrame& fr : frames) {
+      if (fr.stage == Stage::kInit) {
+        continue;
+      }
+      if (fr.g != gid && memo_.FindGroup(fr.g) != gid) {
+        continue;
+      }
+      if (!only_if_progressed || fr.task_idx > 0 || fr.child_idx > 0 ||
+          !fr.kids.empty() || fr.best.has_value() || fr.any_pruned ||
+          fr.enforcer_phase_done) {
+        fr.needs_full_rebuild = true;
+      }
+    }
+  };
+
+  auto invalidate_ancestors = [&](GroupId seed) {
+    if (seed == kInvalidGroup || seed >= memo_.GroupCount()) {
+      return;
+    }
+    std::vector<GroupId> queue;
+    std::unordered_set<GroupId> visited;
+    visited.insert(seed);
+    queue.push_back(seed);
+    for (size_t qi = 0; qi < queue.size(); ++qi) {
+      const GroupId cur = queue[qi];
+      for (GroupId raw_p : memo_.ParentUsers(cur)) {
+        const GroupId p = memo_.FindGroup(raw_p);
+        if (p == kInvalidGroup || p >= memo_.GroupCount() ||
+            !visited.insert(p).second) {
+          continue;
+        }
+        (void)erase_group_best(p);
+        mark_active_frames_for_rebuild(p, /*only_if_progressed=*/true);
+        queue.push_back(p);
+      }
+    }
+  };
+
   auto drain_memo_events = [&]() {
     for (GroupId inv : memo_.DrainInvalidatedGroups()) {
+      const GroupId cinv = memo_.FindGroup(inv);
+      const bool was_explored =
+          (inv < group_explored_.size() && group_explored_[inv] != 0) ||
+          (cinv < group_explored_.size() && group_explored_[cinv] != 0);
       InvalidateGroupCaches(inv);
       if (inv < group_has_best.size()) {
         group_has_best[inv] = 0;
       }
-      const GroupId cinv = memo_.FindGroup(inv);
       if (cinv != inv) {
         next_expression_.erase(inv);
         dirty_children_.erase(inv);
+        (void)erase_group_best(cinv);
       } else {
         next_expression_[cinv] = 0;
-        if (!optimizing_mode ||
-            (cinv < group_explored_.size() && group_explored_[cinv] != 0)) {
+        if (!optimizing_mode || was_explored) {
           push_explore_group(cinv);
         }
+      }
+      mark_active_frames_for_rebuild(inv, /*only_if_progressed=*/false);
+      if (cinv != inv) {
+        mark_active_frames_for_rebuild(cinv, /*only_if_progressed=*/false);
+      }
+      invalidate_ancestors(cinv);
+      if (cinv != inv) {
+        invalidate_ancestors(inv);
       }
     }
     for (GroupId t : memo_.DrainTouchedGroups()) {
@@ -5434,38 +5513,150 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
       // derived groups stay unexplored until kOptimizeGroup actually demands
       // them (and they survive branch-and-bound pruning). Already-explored
       // groups that receive new expressions are re-queued so rules fire on the
-      // new expressions, and any stale cached best_ for an inactive group is
-      // cleared only if it actually had cached entries.
+      // new expressions, stale cached best_/lower-bounds for `ct` and all its
+      // ancestors are invalidated, and any active frame for `ct` enqueues the
+      // newly appended expressions before finalizing.
       if (!optimizing_mode) {
         push_explore_group(ct);
       } else if (ct < group_explored_.size() && group_explored_[ct] != 0) {
         const auto nit = next_expression_.find(ct);
         const size_t next_e = nit != next_expression_.end() ? nit->second : 0;
         if (next_e < memo_.Get(ct).expressions.size()) {
-          if (ct < group_has_best.size() && group_has_best[ct] != 0) {
-            const bool active_on_stack = rg::any_of(
-                frames, [&](const OptFrame& fr) { return fr.g == ct; });
-            if (!active_on_stack) {
-              for (auto bit = best_.begin(); bit != best_.end();) {
-                if (bit->first.group == ct) {
-                  bit = best_.erase(bit);
-                } else {
-                  ++bit;
-                }
-              }
-              group_has_best[ct] = 0;
-              if (ct < group_min_lb_.size()) {
-                group_min_lb_[ct] = 0.0;
-              }
-              if (ct < group_min_startup_lb_.size()) {
-                group_min_startup_lb_[ct] = 0.0;
-              }
-            }
+          const bool cleared = erase_group_best(ct);
+          if (cleared) {
+            invalidate_ancestors(ct);
           }
           push_explore_group(ct);
         }
       }
     }
+  };
+
+  auto resolve_frame_group_card = [&](OptFrame& f, const Group& mg) -> size_t {
+    f.gc = LookupCachedGroupCardinality(f.g);
+    if (!f.gc && mg.preserves_base_cardinality && !mg.tag.empty() &&
+        !mg.sample_barrier && !mg.branch_local && !mg.relations.empty()) {
+      const GroupId base_g = memo_.FindGroup(mg.relations);
+      if (base_g != kInvalidGroup && base_g != f.g) {
+        const Group& bg = memo_.Get(base_g);
+        const bool same_filter =
+            mg.relations.size() > 1 ||
+            (static_cast<bool>(mg.filter) == static_cast<bool>(bg.filter) &&
+             (!mg.filter || mg.filter->ToString() == bg.filter->ToString()));
+        if (same_filter) {
+          if (auto bgc = LookupCachedGroupCardinality(base_g)) {
+            bgc->filter_version = mg.filter_version;
+            f.gc = *bgc;
+            StoreGroupCardinality(f.g, *f.gc);
+          }
+        }
+      }
+    }
+    if (!f.gc && rg::any_of(mg.expressions, [](const LE& e) {
+          return e.operation == LO::kEmpty;
+        })) {
+      f.gc = GroupCardinality{.rows = 0.0,
+                              .filter_version = mg.filter_version,
+                              .overridden = false};
+      StoreGroupCardinality(f.g, *f.gc);
+    }
+    if (!f.gc) {
+      if (const auto ov = LookupExternalCardinalityOverride(memo_, mg, ctx)) {
+        f.gc = GroupCardinality{.rows = *ov,
+                                .filter_version = mg.filter_version,
+                                .overridden = true};
+        StoreGroupCardinality(f.g, *f.gc);
+      }
+    }
+    const size_t canon_idx = (!f.gc && mg.expressions.size() > 1)
+                                 ? PickCanonicalExprIndex(memo_, f.g, mg, ctx)
+                                 : 0;
+    if (!f.gc && ctx.implementation_rules != nullptr &&
+        !mg.expressions.empty()) {
+      if (auto leaf_gc = ::tinylamb::EstimateLogicalLeafCardinality(
+              memo_, f.g, mg.expressions[canon_idx], ctx)) {
+        if (const auto mult =
+                LookupExternalTemplateMultiplier(memo_, mg, ctx)) {
+          double scaled = leaf_gc->rows * *mult;
+          if (mg.relations.size() == 1) {
+            if (const auto sit = ctx.statistics.find(mg.relations[0]);
+                sit != ctx.statistics.end() && sit->second != nullptr &&
+                sit->second->IsMeasured() && sit->second->Rows() > 0) {
+              scaled =
+                  std::min(scaled, static_cast<double>(sit->second->Rows()));
+            }
+          }
+          leaf_gc->rows = scaled;
+        }
+        leaf_gc->rows = ClampLogicalRows(leaf_gc->rows, mg, false);
+        f.gc = *leaf_gc;
+        StoreGroupCardinality(f.g, *f.gc);
+      }
+    }
+    return canon_idx;
+  };
+
+  auto enqueue_frame_tasks = [&](OptFrame& f, const Group& mg, size_t start_pos,
+                                 size_t canon_idx, bool reorder_canon) {
+    const size_t sort_begin = reorder_canon ? 0 : f.task_idx;
+    const size_t first_idx =
+        (reorder_canon && !f.gc.has_value()) ? canon_idx : 0;
+    for (size_t pos = start_pos; pos < mg.expressions.size(); ++pos) {
+      const size_t idx =
+          reorder_canon
+              ? ((pos == 0) ? first_idx : (pos <= first_idx ? pos - 1 : pos))
+              : pos;
+      const LE& e = mg.expressions[idx];
+      auto base = RequiredChildProperties(e, f.props);
+      if (base.size() != e.children.size()) {
+        continue;
+      }
+      if (f.props.limit_hint != kMaxSize && f.props.limit_hint != 0 &&
+          !base.empty()) {
+        if (e.operation == LO::kSelection && e.children.size() == 1) {
+          const double sel = EstimateSelectionLimitSelectivity(memo_, e, ctx);
+          base[0].limit_hint = AttenuateLimitHint(
+              f.props.limit_hint, sel, kDefaultSelectionLimitSelectivity);
+        } else if (OneOf(e.operation, LO::kJoin, LO::kSemiJoin,
+                         LO::kAntiJoin) &&
+                   e.children.size() == 2 && f.gc.has_value() &&
+                   std::isfinite(f.gc->rows) && f.gc->rows > 0.0) {
+          if (const auto lgc = LookupCachedGroupCardinality(e.children[0]);
+              lgc.has_value() && std::isfinite(lgc->rows) && lgc->rows > 0.0) {
+            const double sel =
+                QuantizeJoinLimitSelectivity(f.gc->rows / lgc->rows);
+            base[0].limit_hint = AttenuateLimitHint(
+                f.props.limit_hint, sel, kDefaultJoinLimitSelectivity);
+          }
+        }
+      }
+      const auto [prom, lrels] = task_promise(e, f.props);
+      bool pin_canon = reorder_canon && !f.gc.has_value() && idx == canon_idx;
+      for (auto& cp :
+           CandidateChildProps(memo_, f.g, e, std::move(base), ctx, f.props)) {
+        f.tasks.push_back(TaskItem{.expr_idx = idx,
+                                   .child_props = std::move(cp),
+                                   .promise = prom,
+                                   .left_rels = lrels,
+                                   .is_canon = pin_canon});
+        pin_canon = false;
+      }
+    }
+    if (sort_begin < f.tasks.size()) {
+      std::stable_sort(
+          f.tasks.begin() + static_cast<std::ptrdiff_t>(sort_begin),
+          f.tasks.end(), [](const TaskItem& a, const TaskItem& b) {
+            if (a.is_canon != b.is_canon) {
+              return a.is_canon;
+            }
+            if (a.promise != b.promise) {
+              return a.promise < b.promise;
+            }
+            return a.left_rels < b.left_rels;
+          });
+    }
+    f.enqueued_expr_count = mg.expressions.size();
+    f.observed_merge_epoch = mg.merge_epoch;
   };
 
   // True top-down demand-driven pre-exploration predicate for optimizing_mode:
@@ -5927,124 +6118,8 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
                           : f.props.sort_ascending;
           memo_.EnsureLogicalProperties(f.g);
           const Group& mg = memo_.Get(f.g);
-
-          f.gc = LookupCachedGroupCardinality(f.g);
-          if (!f.gc && mg.preserves_base_cardinality && !mg.tag.empty() &&
-              !mg.sample_barrier && !mg.branch_local && !mg.relations.empty()) {
-            const GroupId base_g = memo_.FindGroup(mg.relations);
-            if (base_g != kInvalidGroup && base_g != f.g) {
-              const Group& bg = memo_.Get(base_g);
-              const bool same_filter =
-                  mg.relations.size() > 1 ||
-                  (static_cast<bool>(mg.filter) ==
-                       static_cast<bool>(bg.filter) &&
-                   (!mg.filter ||
-                    mg.filter->ToString() == bg.filter->ToString()));
-              if (same_filter) {
-                if (auto bgc = LookupCachedGroupCardinality(base_g)) {
-                  bgc->filter_version = mg.filter_version;
-                  f.gc = *bgc;
-                  StoreGroupCardinality(f.g, *f.gc);
-                }
-              }
-            }
-          }
-          if (!f.gc && rg::any_of(mg.expressions, [](const LE& e) {
-                return e.operation == LO::kEmpty;
-              })) {
-            f.gc = GroupCardinality{.rows = 0.0,
-                                    .filter_version = mg.filter_version,
-                                    .overridden = false};
-            StoreGroupCardinality(f.g, *f.gc);
-          }
-          if (!f.gc) {
-            if (const auto ov =
-                    LookupExternalCardinalityOverride(memo_, mg, ctx)) {
-              f.gc = GroupCardinality{.rows = *ov,
-                                      .filter_version = mg.filter_version,
-                                      .overridden = true};
-              StoreGroupCardinality(f.g, *f.gc);
-            }
-          }
-          const size_t canon_idx =
-              (!f.gc && mg.expressions.size() > 1)
-                  ? PickCanonicalExprIndex(memo_, f.g, mg, ctx)
-                  : 0;
-          if (!f.gc && ctx.implementation_rules != nullptr &&
-              !mg.expressions.empty()) {
-            if (auto leaf_gc = ::tinylamb::EstimateLogicalLeafCardinality(
-                    memo_, f.g, mg.expressions[canon_idx], ctx)) {
-              if (const auto mult =
-                      LookupExternalTemplateMultiplier(memo_, mg, ctx)) {
-                double scaled = leaf_gc->rows * *mult;
-                if (mg.relations.size() == 1) {
-                  if (const auto sit = ctx.statistics.find(mg.relations[0]);
-                      sit != ctx.statistics.end() && sit->second != nullptr &&
-                      sit->second->IsMeasured() && sit->second->Rows() > 0) {
-                    scaled = std::min(scaled,
-                                      static_cast<double>(sit->second->Rows()));
-                  }
-                }
-                leaf_gc->rows = scaled;
-              }
-              leaf_gc->rows = ClampLogicalRows(leaf_gc->rows, mg, false);
-              f.gc = *leaf_gc;
-              StoreGroupCardinality(f.g, *f.gc);
-            }
-          }
-          const size_t first_idx = f.gc.has_value() ? 0 : canon_idx;
-          for (size_t pos = 0; pos < mg.expressions.size(); ++pos) {
-            const size_t idx =
-                (pos == 0) ? first_idx : (pos <= first_idx ? pos - 1 : pos);
-            const LE& e = mg.expressions[idx];
-            auto base = RequiredChildProperties(e, f.props);
-            if (base.size() != e.children.size()) {
-              continue;
-            }
-            if (f.props.limit_hint != kMaxSize && f.props.limit_hint != 0 &&
-                !base.empty()) {
-              if (e.operation == LO::kSelection && e.children.size() == 1) {
-                const double sel =
-                    EstimateSelectionLimitSelectivity(memo_, e, ctx);
-                base[0].limit_hint = AttenuateLimitHint(
-                    f.props.limit_hint, sel, kDefaultSelectionLimitSelectivity);
-              } else if (OneOf(e.operation, LO::kJoin, LO::kSemiJoin,
-                               LO::kAntiJoin) &&
-                         e.children.size() == 2 && f.gc.has_value() &&
-                         std::isfinite(f.gc->rows) && f.gc->rows > 0.0) {
-                if (const auto lgc =
-                        LookupCachedGroupCardinality(e.children[0]);
-                    lgc.has_value() && std::isfinite(lgc->rows) &&
-                    lgc->rows > 0.0) {
-                  const double sel =
-                      QuantizeJoinLimitSelectivity(f.gc->rows / lgc->rows);
-                  base[0].limit_hint = AttenuateLimitHint(
-                      f.props.limit_hint, sel, kDefaultJoinLimitSelectivity);
-                }
-              }
-            }
-            const auto [prom, lrels] = task_promise(e, f.props);
-            bool pin_canon = !f.gc.has_value() && idx == canon_idx;
-            for (auto& cp : CandidateChildProps(memo_, f.g, e, std::move(base),
-                                                ctx, f.props)) {
-              f.tasks.push_back(TaskItem{.expr_idx = idx,
-                                         .child_props = std::move(cp),
-                                         .promise = prom,
-                                         .left_rels = lrels,
-                                         .is_canon = pin_canon});
-              pin_canon = false;
-            }
-          }
-          std::stable_sort(f.tasks.begin(), f.tasks.end(),
-                           [](const TaskItem& a, const TaskItem& b) {
-                             if (a.is_canon != b.is_canon) {
-                               return a.is_canon;
-                             }
-                             if (a.promise != b.promise) {
-                               return a.promise < b.promise;
-                             }
-                             return a.left_rels < b.left_rels;
-                           });
+          const size_t canon_idx = resolve_frame_group_card(f, mg);
+          enqueue_frame_tasks(f, mg, 0, canon_idx, /*reorder_canon=*/true);
           f.stage = Stage::kNextTask;
           task_stack.push_back(
               SearchTask{.kind = TaskKind::kOptimizeExpr, .idx = cur_idx});
@@ -6220,6 +6295,22 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
 
         if (stage == Stage::kAfterEnforcerUnord) {
           OptFrame& f = frames[cur_idx];
+          const GroupId canon_g = memo_.FindGroup(f.g);
+          if (!optimize_limit_reached_ &&
+              (f.needs_full_rebuild || canon_g != f.g ||
+               memo_.Get(canon_g).merge_epoch != f.observed_merge_epoch ||
+               (!f.short_circuit_empty &&
+                memo_.Get(canon_g).expressions.size() >
+                    f.enqueued_expr_count))) {
+            f.has_child_res = false;
+            f.enforcer_phase_done = false;
+            f.enforcer_prefix_lens.clear();
+            f.enforcer_prefix_idx = 0;
+            f.stage = Stage::kNextTask;
+            task_stack.push_back(
+                SearchTask{.kind = TaskKind::kOptimizeExpr, .idx = cur_idx});
+            break;
+          }
           bool unord_pruned_full = false;
           if (f.has_child_res) {
             f.has_child_res = false;
@@ -6292,6 +6383,22 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
         }
         if (stage == Stage::kAfterEnforcerPrefix) {
           OptFrame& f = frames[cur_idx];
+          const GroupId canon_g = memo_.FindGroup(f.g);
+          if (!optimize_limit_reached_ &&
+              (f.needs_full_rebuild || canon_g != f.g ||
+               memo_.Get(canon_g).merge_epoch != f.observed_merge_epoch ||
+               (!f.short_circuit_empty &&
+                memo_.Get(canon_g).expressions.size() >
+                    f.enqueued_expr_count))) {
+            f.has_child_res = false;
+            f.enforcer_phase_done = false;
+            f.enforcer_prefix_lens.clear();
+            f.enforcer_prefix_idx = 0;
+            f.stage = Stage::kNextTask;
+            task_stack.push_back(
+                SearchTask{.kind = TaskKind::kOptimizeExpr, .idx = cur_idx});
+            break;
+          }
           if (f.has_child_res) {
             f.has_child_res = false;
             f.any_cycle |= f.last_child_res.hit_cycle;
@@ -6337,6 +6444,21 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
         }
         // Stage::kFinalize
         OptFrame& f = frames[cur_idx];
+        const GroupId fin_canon_g = memo_.FindGroup(f.g);
+        if (!optimize_limit_reached_ &&
+            (f.needs_full_rebuild || fin_canon_g != f.g ||
+             memo_.Get(fin_canon_g).merge_epoch != f.observed_merge_epoch ||
+             (!f.short_circuit_empty &&
+              memo_.Get(fin_canon_g).expressions.size() >
+                  f.enqueued_expr_count))) {
+          f.enforcer_phase_done = false;
+          f.enforcer_prefix_lens.clear();
+          f.enforcer_prefix_idx = 0;
+          f.stage = Stage::kNextTask;
+          task_stack.push_back(
+              SearchTask{.kind = TaskKind::kOptimizeExpr, .idx = cur_idx});
+          break;
+        }
         if (f.is_root && f.best_alt) {
           const std::optional<double> prev_local =
               (f.best && f.best->plan) ? f.best->plan->ExplainInfo().local_cost
@@ -6450,6 +6572,96 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
       case TaskKind::kOptimizeExpr: {
         const size_t cur_idx = task.idx;
         OptFrame& f = frames[cur_idx];
+        const GroupId canon_g = memo_.FindGroup(f.g);
+        if (!optimize_limit_reached_) {
+          if (!budget_exhausted_ && !explore_limit_reached_ &&
+              !is_group_explored(canon_g)) {
+            task_stack.push_back(
+                SearchTask{.kind = TaskKind::kOptimizeExpr, .idx = cur_idx});
+            push_explore_group(canon_g);
+            break;
+          }
+          const bool group_changed = (canon_g != f.g);
+          const bool epoch_changed =
+              (memo_.Get(canon_g).merge_epoch != f.observed_merge_epoch);
+          if (f.needs_full_rebuild || group_changed || epoch_changed) {
+            if (optimize_steps_ >= lim) {
+              optimize_limit_reached_ = true;
+              f.needs_full_rebuild = false;
+              f.stage = Stage::kFinalize;
+              task_stack.push_back(
+                  SearchTask{.kind = TaskKind::kOptimizeGroup, .idx = cur_idx});
+              break;
+            }
+            ++optimize_steps_;
+            unbind_frame_cte(f);
+            optimizing_.erase(f.key);
+            f.g = canon_g;
+            uint32_t raw_ord_state = OrderDfsa::kAnyOrder;
+            uint32_t red_ord_state = OrderDfsa::kAnyOrder;
+            f.key =
+                MakeGroupPropKey(f.g, f.props, &raw_ord_state, &red_ord_state);
+            f.req_order_state = red_ord_state == OrderDfsa::kAnyOrder
+                                    ? OrderDfsa::kAnyOrder
+                                    : raw_ord_state;
+            f.red_order_state = red_ord_state;
+            if (!f.props.ordering_required && !f.props.ordering.empty() &&
+                red_ord_state != OrderDfsa::kOverflowState &&
+                red_ord_state != raw_ord_state) {
+              PP canon;
+              if (try_reduce_order_props(f.g, f.props, red_ord_state, &canon)) {
+                f.props = std::move(canon);
+                f.req_order_state = red_ord_state;
+              }
+            }
+            if (!optimizing_.emplace(f.key, uint8_t{1}).second) {
+              deliver_and_pop(
+                  OptResult{.best = std::nullopt, .hit_cycle = true});
+              break;
+            }
+            f.needs_full_rebuild = false;
+            f.best.reset();
+            f.best_alt.reset();
+            f.best_alt_passthrough = false;
+            f.best_score = kInf;
+            f.over_ub_best.reset();
+            f.over_ub_score = kInf;
+            f.min_alt_startup = kInf;
+            f.any_cycle = false;
+            f.any_pruned = false;
+            f.min_pruned_lb = kInf;
+            f.min_skipped_lb = kInf;
+            f.short_circuit_empty = false;
+            f.enforcer_phase_done = false;
+            f.enforcer_prefix_lens.clear();
+            f.enforcer_prefix_idx = 0;
+            f.tasks.clear();
+            f.task_idx = 0;
+            f.enqueued_expr_count = 0;
+            f.gc.reset();
+            f.need_ord = !f.props.ordering.empty();
+            f.req_ord = OrderingExprs(f.props.ordering);
+            f.req_asc = f.props.sort_ascending.empty()
+                            ? std::vector<bool>(f.req_ord.size(), true)
+                            : f.props.sort_ascending;
+            memo_.EnsureLogicalProperties(f.g);
+            const Group& rmg = memo_.Get(f.g);
+            const size_t canon_idx = resolve_frame_group_card(f, rmg);
+            enqueue_frame_tasks(f, rmg, 0, canon_idx, /*reorder_canon=*/true);
+          } else if (!f.short_circuit_empty &&
+                     memo_.Get(f.g).expressions.size() >
+                         f.enqueued_expr_count) {
+            memo_.EnsureLogicalProperties(f.g);
+            const Group& emg = memo_.Get(f.g);
+            enqueue_frame_tasks(f, emg, f.enqueued_expr_count, 0,
+                                /*reorder_canon=*/false);
+            if (f.enforcer_phase_done) {
+              f.enforcer_phase_done = false;
+              f.enforcer_prefix_lens.clear();
+              f.enforcer_prefix_idx = 0;
+            }
+          }
+        }
         if (f.short_circuit_empty || f.task_idx >= f.tasks.size()) {
           if (f.need_ord && f.props.ordering_required &&
               !f.enforcer_phase_done && !f.short_circuit_empty) {
@@ -6509,7 +6721,18 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
       case TaskKind::kOptimizeInputs: {
         const size_t cur_idx = task.idx;
         OptFrame& f = frames[cur_idx];
-        f.g = memo_.FindGroup(f.g);
+        const GroupId inp_canon_g = memo_.FindGroup(f.g);
+        if (!optimize_limit_reached_ &&
+            (f.needs_full_rebuild || inp_canon_g != f.g ||
+             memo_.Get(inp_canon_g).merge_epoch != f.observed_merge_epoch)) {
+          unbind_frame_cte(f);
+          f.has_child_res = false;
+          f.stage = Stage::kNextTask;
+          task_stack.push_back(
+              SearchTask{.kind = TaskKind::kOptimizeExpr, .idx = cur_idx});
+          break;
+        }
+        f.g = inp_canon_g;
         const Group& mg = memo_.Get(f.g);
         const TaskItem& item = f.tasks[f.task_idx];
         const LE& e = f.active_expr;
