@@ -594,3 +594,9 @@ GROUP BY dim.region;
 SELECT COUNT(DISTINCT g), COUNT(DISTINCT b), COUNT(*)
 FROM t
 WHERE a < 100;
+
+-- @query cr_lazy_agg_over_unique_join tags=cascades,join,agg
+SELECT dim.cat, x.total, x.n
+FROM (SELECT k, SUM(a) AS total, COUNT(*) AS n FROM t GROUP BY k) x
+JOIN dim ON x.k = dim.k
+WHERE dim.region = 3 AND dim.cat = 'BETA';

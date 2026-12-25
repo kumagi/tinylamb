@@ -222,7 +222,7 @@ stack trace を有効にしておらず、発生箇所・原因を特定でき�
 他ルールの生成する派生形状にも適用します。個別の guard と payload は登録本体が正です。
 物理登録では、単なる候補の生成と最終選択は区別します。
 
-### 論理 CBO（`RuleSet::Default()`、18 本）
+### 論理 CBO（`RuleSet::Default()`、19 本）
 
 `plan/cascades.cpp`（8 本）:
 
@@ -241,7 +241,7 @@ stack trace を有効にしておらず、発生箇所・原因を特定でき�
 10. `or_to_union`
 11. `join_disjunction_to_union_all`
 
-`plan/cascades_aggregate_rules.cpp`（7 本）:
+`plan/cascades_aggregate_rules.cpp`（8 本）:
 
 12. `inner_join_to_semijoin_idempotent_aggs`
 13. `eager_aggregation_over_join`
@@ -250,6 +250,7 @@ stack trace を有効にしておらず、発生箇所・原因を特定でき�
 16. `eager_distinct_below_join`
 17. `eager_distinct_agg_below_join`
 18. `split_multi_distinct_aggregate`
+19. `lazy_aggregation_over_unique_join`
 
 ### RBO Stage 1a（`plan/optimizer.cpp`、7 パス）
 

@@ -293,12 +293,15 @@ TEST_F(SqlRuleReachabilityTest, DefaultStackCoversLogicalRboAndPhysicalRules) {
       "SELECT id FROM t WHERE k IN (1, 2, 3, 4)",
       // join_disjunction_to_union_all,
       // eager_distinct_agg_below_join,
-      // split_multi_distinct_aggregate.
+      // split_multi_distinct_aggregate,
+      // lazy_aggregation_over_unique_join.
       "SELECT t.id, u.id FROM t JOIN u ON t.k = u.k OR t.v = u.v",
       "SELECT u.k, COUNT(DISTINCT t.v) FROM t JOIN u ON t.k = u.id "
       "GROUP BY u.k",
       "SELECT k, COUNT(DISTINCT v), COUNT(DISTINCT s), SUM(id) FROM t "
       "GROUP BY k",
+      "SELECT u.s, x.c FROM (SELECT k, COUNT(*) AS c FROM t GROUP BY k) x "
+      "JOIN u ON x.k = u.id",
   };
   ExplainCapture capture;
   auto ctx = database_->BeginReadOnlyContext();
@@ -316,7 +319,7 @@ TEST_F(SqlRuleReachabilityTest, DefaultStackCoversLogicalRboAndPhysicalRules) {
   ASSERT_EQ(kShadowedByJoinEnumeration.size(), 0U);
 
   const auto cbo_names = cascades::RuleSet::Default().Names();
-  ASSERT_EQ(cbo_names.size(), 18U);
+  ASSERT_EQ(cbo_names.size(), 19U);
   std::vector<std::string> missing_cbo;
   for (const std::string& name : cbo_names) {
     if (kPendingWaveDSingleMemo.contains(name) ||

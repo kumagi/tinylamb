@@ -359,7 +359,7 @@ void EagerAggOverJoin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
       expr.grouping_sets.empty() ? expr.partition_by : expr.grouping_sets;
   if (expr.target_list.empty() || HasPred(expr) || oexprs.empty() ||
       in_id == g || Tagged(m, g, "eager_pre_agg:") ||
-      Tagged(m, in_id, "eager_agg_join:") ||
+      Tagged(m, g, "lazy_agg:") || Tagged(m, in_id, "eager_agg_join:") ||
       Tagged(m, in_id, "eager_agg_left_join:") ||
       Tagged(m, in_id, "idempotent_agg_semi:")) {
     return;
@@ -1864,6 +1864,258 @@ void SplitMultiDistinctAgg(const Bindings& bd, Memo& m, GId g, const LE& expr) {
   b.Emit(WithChild(expr, ug, std::move(fin)));
 }
 
+// The aggregation below one side of a join, seen through an optional
+// relation rename (inlined CTE / derived table) and an optional projection
+// over the aggregate's outputs: `outputs[i]` names a column the side emits
+// and `exprs[i]` computes it from the aggregate's output columns.
+struct AggSide {
+  GId agg_gid{kInvalidGroup};
+  LE agg{};
+  std::vector<Col> outputs{};
+  std::vector<Expr> exprs{};
+  Str alias{};  // The relation rename's alias, if any.
+};
+
+std::optional<AggSide> ResolveAggSide(const Memo& m, GId side) {
+  const auto from_agg = [&](GId agg_gid, const LE* proj,
+                            const Str& alias) -> std::optional<AggSide> {
+    std::optional<AggSide> found;
+    ForEachOp(m, agg_gid, Op::kAggregation, 1, [&](const LE& agg) {
+      if (found || agg.children[0] == agg_gid) {
+        return;
+      }
+      AggSide out{.agg_gid = agg_gid, .agg = agg, .alias = alias};
+      if (proj == nullptr) {
+        for (const Expr& k : agg.grouping_sets) {
+          if (!IsCol(k)) {
+            return;
+          }
+          out.outputs.push_back(ColOf(k));
+          out.exprs.push_back(k);
+        }
+        for (const NE& t : agg.target_list) {
+          if (t.name.empty()) {
+            return;
+          }
+          out.outputs.emplace_back("", t.name);
+          out.exprs.push_back(ColumnValueExp(Col("", t.name)));
+        }
+      } else {
+        const bool named_schema =
+            proj->output_schema.ColumnCount() == proj->target_list.size();
+        for (size_t i = 0; i < proj->target_list.size(); ++i) {
+          const NE& t = proj->target_list[i];
+          if (!t.expression) {
+            return;
+          }
+          Col name = named_schema      ? proj->output_schema.GetColumn(i).Name()
+                     : !t.name.empty() ? Col(t.name)
+                     : IsCol(t.expression) ? ColOf(t.expression)
+                                           : Col();
+          if (name.name.empty()) {
+            return;
+          }
+          if (!alias.empty()) {
+            name.schema = alias;
+          }
+          out.outputs.push_back(std::move(name));
+          out.exprs.push_back(t.expression);
+        }
+      }
+      found = std::move(out);
+    });
+    return found;
+  };
+  const auto from_proj = [&](GId pg, const Str& alias) {
+    std::optional<AggSide> found = from_agg(pg, nullptr, alias);
+    if (found && !alias.empty()) {
+      return std::optional<AggSide>{};  // A rename needs explicit names.
+    }
+    ForEachOp(m, pg, Op::kProjection, 1, [&](const LE& proj) {
+      if (!found && proj.children[0] != pg && !proj.target_list.empty()) {
+        found = from_agg(proj.children[0], &proj, alias);
+      }
+    });
+    return found;
+  };
+  if (m.Get(side).relations.size() != 1 || m.Get(side).filter ||
+      Tagged(m, side, "eager_pre_agg:")) {
+    return std::nullopt;
+  }
+  std::optional<AggSide> found = from_proj(side, "");
+  ForEachOp(m, side, Op::kCteConsumer, 1, [&](const LE& cc) {
+    if (!found && cc.children[0] != side && !cc.table.empty() &&
+        m.Get(cc.children[0]).filter == nullptr) {
+      found = from_proj(cc.children[0], cc.table);
+    }
+  });
+  return found;
+}
+
+// lazy_aggregation_over_unique_join (Yan-Larson lazy aggregation): a join
+// whose one side is an aggregation `A = Agg(keys; aggs)(I)` (through a rename
+// / projection) and whose predicate equates A's grouping keys with columns on
+// which the other side D is unique gets the alternative
+//   Project(Agg(keys + D's columns; aggs)(I JOIN D ON key = d))
+// i.e. the aggregation pulled above the join. Exact: every row of a group
+// carries the group's key values, so a group joins with the same (at most
+// one, D is unique) D row before and after the pull-up, and the group keeps
+// exactly its row multiset; D's columns are constant inside a group, so
+// adding them to the grouping keys splits nothing. The keys must re-match
+// exactly (RematchableGroupKeys: no DOUBLE / case-insensitive keys, where a
+// group's representative and its rows could join differently), the
+// aggregation must have no HAVING / grouping-set context, and the predicate
+// may hold only those key = D-column equalities.
+void LazyAggOverUniqueJoin(const Bindings& /*bd*/, Memo& m, GId g,
+                           const LE& expr) {
+  if (expr.operation != Op::kJoin || expr.join_type != 0 ||
+      expr.children.size() != 2 || !HasPred(expr) ||
+      !expr.target_list.empty() || expr.output_schema.ColumnCount() != 0 ||
+      Tagged(m, g, "eager_agg_join:") || Tagged(m, g, "lazy_agg_join:")) {
+    return;
+  }
+  for (int s : {0, 1}) {
+    const GId xid = expr.children[static_cast<size_t>(s)];
+    const GId did = expr.children[static_cast<size_t>(1 - s)];
+    const auto side = ResolveAggSide(m, xid);
+    if (!side || HasPred(side->agg) || !side->agg.partition_by.empty() ||
+        side->agg.grouping_sets.empty() ||
+        rg::any_of(side->agg.target_list, [](const NE& t) {
+          return !t.expression || TreeContainsWindowCall(t.expression) ||
+                 (t.expression->Type() == Tag::kAggregateExp &&
+                  t.expression->AsAggregateExpression().NeedsGroupContext());
+        })) {
+      continue;
+    }
+    const GId in_id = side->agg.children[0];
+    const auto keys = RematchableGroupKeys(m, side->agg);
+    const StrVec irels = m.Get(in_id).relations;
+    const StrVec drels = m.Get(did).relations;
+    if (!keys || irels.empty() || drels.empty() ||
+        GroupSubtreeHasVolatileOrSample(m, in_id)) {
+      continue;
+    }
+    // Behind a relation rename (x = derived table / inlined CTE) the group
+    // speaks for relation `x`: rename the aggregate's single-relation input
+    // to `x` as well, so the pulled-up join partitions this group's
+    // relation set exactly and every column keeps one owner.
+    const Str& alias = side->alias;
+    if (!alias.empty() &&
+        (irels.size() != 1 || m.Get(xid).relations != StrVec{alias})) {
+      continue;
+    }
+    const auto remap = [&](const Expr& e) -> OptExpr {
+      if (alias.empty()) {
+        return e;
+      }
+      // Unqualified names are the aggregate's own outputs; keep them.
+      return TransformExpr(e, [&](const Expr& o, const Col& c) -> OptExpr {
+        return c.schema == irels[0]
+                   ? OptExpr(ColumnValueExp(Col(alias, c.name)))
+                   : OptExpr(o);
+      });
+    };
+    LE agg = side->agg;
+    bool ok = true;
+    const auto remap_in_place = [&](Expr& e) {
+      auto r = remap(e);
+      ok = ok && r.has_value();
+      if (r) {
+        e = std::move(*r);
+      }
+    };
+    rg::for_each(agg.grouping_sets, remap_in_place);
+    rg::for_each(agg.target_list, remap_in_place, &NE::expression);
+    std::vector<Expr> out_exprs = side->exprs;
+    rg::for_each(out_exprs, remap_in_place);
+    std::vector<Col> rkeys;
+    for (const Col& k : *keys) {
+      rkeys.push_back(alias.empty() ? k : Col(alias, k.name));
+    }
+    if (!ok) {
+      continue;
+    }
+    // Map every conjunct to `key = d_col`.
+    std::vector<Expr> on;
+    StrSet dkey_names;
+    for (const Expr& c : SplitConjuncts(*expr.predicate)) {
+      const auto eq = MatchColEq(c);
+      if (!eq) {
+        ok = false;
+        break;
+      }
+      const auto key_of = [&](const Col& out) -> std::optional<Col> {
+        for (size_t i = 0; i < side->outputs.size(); ++i) {
+          if (side->outputs[i] == out && IsCol(out_exprs[i]) &&
+              Has(rkeys, ColOf(out_exprs[i]))) {
+            return ColOf(out_exprs[i]);
+          }
+        }
+        return std::nullopt;
+      };
+      const bool l_is_d = Has(drels, eq->first.schema);
+      const Col& dcol = l_is_d ? eq->first : eq->second;
+      const auto key = key_of(l_is_d ? eq->second : eq->first);
+      if (!key || !Has(drels, dcol.schema)) {
+        ok = false;
+        break;
+      }
+      InsertColumnMatcherNames(dkey_names, dcol);
+      on.push_back(BinaryExpressionExp(ColumnValueExp(*key), BO::kEquals,
+                                       ColumnValueExp(dcol)));
+    }
+    if (!ok || on.empty()) {
+      continue;
+    }
+    m.EnsureLogicalProperties(did);
+    const auto dcols = ResolvePinnedOutputColumns(m, did);
+    if (!m.Get(did).logical_properties.IsUniqueOn(dkey_names) || !dcols ||
+        rg::any_of(*dcols, [](const Column& c) {
+          return OneOf(c.Type(), VT::kNull, VT::kArray, VT::kStruct) ||
+                 c.Name().schema.empty();
+        })) {
+      continue;
+    }
+    const Bld b{m, g};
+    GId xin = in_id;
+    if (!alias.empty()) {
+      xin = b.Derive(
+          m.Get(xid).relations,
+          "lazy_agg_rename:" + GroupIdsTag({in_id}) + alias,
+          {.operation = Op::kCteConsumer, .children = {in_id}, .table = alias},
+          {g, xid}, true);
+    }
+    if (xin == kInvalidGroup || !RelsDisjoint(m.Get(xin).relations, drels) ||
+        UnionRels(NormalizeRels(m.Get(xin).relations), NormalizeRels(drels)) !=
+            m.Get(g).relations) {
+      continue;
+    }
+    const StrVec jrels = m.Get(g).relations;
+    const GId jg = b.DeriveBin(jrels, "lazy_agg_join:", Op::kJoin, xin, did,
+                               Canon(on), {g, xid});
+    if (jg == kInvalidGroup) {
+      continue;
+    }
+    agg.children = {jg};
+    agg.output_schema = Schema{};
+    TVec out;
+    for (size_t i = 0; i < side->outputs.size(); ++i) {
+      out.emplace_back(side->outputs[i].ToString(), out_exprs[i]);
+    }
+    for (const Column& c : *dcols) {
+      agg.grouping_sets.push_back(ColumnValueExp(c.Name()));
+      out.emplace_back("", ColumnValueExp(c.Name()));
+    }
+    const Str atag = "lazy_agg:" + GroupIdsTag({jg}) +
+                     TargetListFingerprint(agg.target_list) + "|" +
+                     IntegerToString(agg.grouping_sets.size());
+    const GId ag = b.Derive(jrels, atag, std::move(agg), {g, xid}, true);
+    if (ag != kInvalidGroup) {
+      b.Emit(MakeLE(Op::kProjection, {ag}, {}, std::move(out)));
+    }
+  }
+}
+
 }  // namespace
 
 void RegisterAggregateAndDistinctRules(RuleSet& built) {
@@ -1879,6 +2131,8 @@ void RegisterAggregateAndDistinctRules(RuleSet& built) {
   add("eager_distinct_below_join", Distinct(in), &EagerDistinctBelowJoin);
   add("eager_distinct_agg_below_join", ai, &EagerDistinctAggBelowJoin);
   add("split_multi_distinct_aggregate", ai, &SplitMultiDistinctAgg);
+  built.Add(Rule("lazy_aggregation_over_unique_join", Pattern::Any(),
+                 &LazyAggOverUniqueJoin, {Op::kJoin}));
 }
 
 }  // namespace tinylamb::cascades::rule_detail

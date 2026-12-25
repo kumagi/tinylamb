@@ -2586,7 +2586,7 @@ TEST(CascadesTest, EliminateTrueSelectionCopiesChildScan) {
 
 TEST(CascadesTest, DefaultRulesIncludePredicateAndProjectionTransforms) {
   const RuleSet& rules = RuleSet::Default();
-  const std::array<const char*, 18> expected_cbo = {
+  const std::array<const char*, 19> expected_cbo = {
       "join_enumeration",
       "join_commutativity",
       "full_outer_join_decomposition",
@@ -2598,6 +2598,7 @@ TEST(CascadesTest, DefaultRulesIncludePredicateAndProjectionTransforms) {
       "eager_distinct_below_join",
       "eager_distinct_agg_below_join",
       "split_multi_distinct_aggregate",
+      "lazy_aggregation_over_unique_join",
       "eager_aggregation_over_join",
       "inner_join_to_semijoin_idempotent_aggs",
       "aggregate_union_transpose",
@@ -3529,6 +3530,33 @@ TEST_F(CascadesRuleParityTest, SplitMultiDistinctAggregateKeepsResults) {
                        "GROUP BY x"),
            std::string("SELECT k1, COUNT(DISTINCT k2), COUNT(DISTINCT v), "
                        "MIN(s) FROM p GROUP BY k1"),
+       }) {
+    EXPECT_FALSE(ExpectParity(rule, sql)) << sql;
+  }
+}
+
+TEST_F(CascadesRuleParityTest, LazyAggregationOverUniqueJoinKeepsResults) {
+  const std::string rule = "lazy_aggregation_over_unique_join";
+  for (const std::string& sql : {
+           std::string("SELECT dm.cat, x.s FROM (SELECT k, SUM(v) AS s FROM fx "
+                       "GROUP BY k) x JOIN dm ON x.k = dm.k"),
+           std::string("SELECT x.k, x.c, x.mx, dm.region FROM (SELECT k, "
+                       "COUNT(*) AS c, MAX(x) AS mx, AVG(v) AS av FROM fx "
+                       "WHERE r < 2 GROUP BY k) x JOIN dm ON dm.k = x.k"),
+           std::string(
+               "WITH x AS (SELECT k, r, COUNT(DISTINCT v) AS cd FROM fx "
+               "GROUP BY k, r) SELECT dm.cat, x.r, x.cd FROM x JOIN dm "
+               "ON x.k = dm.k"),
+       }) {
+    EXPECT_TRUE(ExpectParity(rule, sql)) << sql;
+  }
+  // The other side must be unique on the join key, and the join must read
+  // only grouping keys.
+  for (const std::string& sql : {
+           std::string("SELECT q.w, x.s FROM (SELECT k1, SUM(v) AS s FROM p "
+                       "GROUP BY k1) x JOIN q ON x.k1 = q.k1"),
+           std::string("SELECT dm.cat FROM (SELECT k, COUNT(*) AS c FROM fx "
+                       "GROUP BY k) x JOIN dm ON x.c = dm.k"),
        }) {
     EXPECT_FALSE(ExpectParity(rule, sql)) << sql;
   }

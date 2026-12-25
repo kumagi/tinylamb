@@ -219,7 +219,7 @@ Wave 10, resolving V4 layering debt).
   SARGable rewrites…) → Stage 1a RBO (`plan/optimizer.cpp`, 7 `PassManager`
   passes) → Stage 1b RBO (`plan/normalize/rbo_passes.cpp`, 17 `LogicalTree`
   passes, incl. `normalize_right_outer_join`) → `cascades::RuleSet::Default`
-  (18 logical CBO rules, incl. `cte_inline_consumer`, 2 pending Wave D single
+  (19 logical CBO rules, incl. `cte_inline_consumer`, 2 pending Wave D single
   Memo, 0 shadowed) → `implementation_rules.{hpp,cpp}`
   (`DefaultImplementationRules`, 26 physical registrations using multi-op
   `ImplementationRule::target_mask_`: single `scan` [Index/Bitmap/FullScan],
