@@ -508,6 +508,89 @@ SelectPtr SubstituteInSelect(const SelectStatement& select,
   return result;
 }
 
+void CollectSelectFromAliases(const Node& select_or_query, StrSet* bound) {
+  const Node* from = select_or_query.Child("FromClause");
+  if (from == nullptr) {
+    return;
+  }
+  CollectFromBoundNames(*from, bound);
+  std::vector<const Node*> stack{from};
+  while (!stack.empty()) {
+    const Node* cur = stack.back();
+    stack.pop_back();
+    if (cur->kind == "TablePathExpression" || cur->kind == "TableSubquery") {
+      if (const Node* a = cur->Child("Alias")) {
+        if (const Node* id = a->Child("Identifier")) {
+          if (auto nm = Identifier(*id); nm.HasValue()) {
+            bound->insert(Lower(nm.Value()));
+          }
+        }
+      } else if (cur->kind == "TablePathExpression") {
+        if (const Node* p = cur->Child("PathExpression")) {
+          if (auto nm = Path(*p); nm.HasValue()) {
+            bound->insert(Lower(nm.Value()));
+          }
+        }
+      }
+      continue;
+    }
+    for (const auto& ch : cur->children) {
+      stack.push_back(ch.get());
+    }
+  }
+}
+
+std::optional<string> FirstWrappedQualifierRef(const Node& node,
+                                               const StrSet& lowered_names) {
+  if (lowered_names.empty() ||
+      In(node.kind, {"StarExceptList", "SimpleType", "SelectAs", "Hint"})) {
+    return std::nullopt;
+  }
+  if (node.kind == "Select" || node.kind == "Query") {
+    StrSet bound;
+    CollectSelectFromAliases(node, &bound);
+    if (!bound.empty()) {
+      StrSet remaining;
+      for (const string& nm : lowered_names) {
+        if (!bound.contains(nm)) {
+          remaining.insert(nm);
+        }
+      }
+      for (const auto& child : node.children) {
+        if (auto hit = FirstWrappedQualifierRef(*child, remaining)) {
+          return hit;
+        }
+      }
+      return std::nullopt;
+    }
+  }
+  if (node.kind == "PathExpression" && node.children.size() >= 2 &&
+      node.children.front()->kind == "Identifier") {
+    if (auto id = Identifier(*node.children.front());
+        id.HasValue() && lowered_names.contains(Lower(id.Value()))) {
+      auto full = Path(node);
+      return full.HasValue() ? full.Value() : id.Value();
+    }
+  }
+  const bool skip_direct_path =
+      node.kind == "TablePathExpression" || node.kind == "TableClause";
+  const Node* callee =
+      (node.kind == "FunctionCall" && !node.children.empty() &&
+       node.children.front()->kind == "PathExpression")
+          ? node.children.front().get()
+          : (node.kind == "TVF" ? node.Child("PathExpression") : nullptr);
+  for (const auto& child : node.children) {
+    if ((skip_direct_path && child->kind == "PathExpression") ||
+        child.get() == callee) {
+      continue;
+    }
+    if (auto hit = FirstWrappedQualifierRef(*child, lowered_names)) {
+      return hit;
+    }
+  }
+  return std::nullopt;
+}
+
 std::unique_ptr<Node> CloneAstNode(const Node& node, SV rebind_from = {},
                                    SV rebind_to = {}) {
   auto clone = std::make_unique<Node>();
@@ -516,14 +599,43 @@ std::unique_ptr<Node> CloneAstNode(const Node& node, SV rebind_from = {},
   clone->start = node.start;
   clone->end = node.end;
   clone->children.reserve(node.children.size());
-  for (const auto& child : node.children) {
-    clone->children.push_back(CloneAstNode(*child, rebind_from, rebind_to));
+  if (rebind_from.empty() ||
+      In(node.kind, {"StarExceptList", "SimpleType", "SelectAs", "Hint"})) {
+    for (const auto& child : node.children) {
+      clone->children.push_back(CloneAstNode(*child));
+    }
+    return clone;
   }
-  if (!rebind_from.empty() && node.kind == "PathExpression" &&
-      !clone->children.empty() &&
-      clone->children.front()->kind == "Identifier" &&
-      clone->children.front()->detail == rebind_from) {
-    clone->children.front()->detail = string(rebind_to);
+  if (node.kind == "Select" || node.kind == "Query") {
+    StrSet bound;
+    CollectSelectFromAliases(node, &bound);
+    if (bound.contains(Lower(rebind_from))) {
+      for (const auto& child : node.children) {
+        clone->children.push_back(CloneAstNode(*child));
+      }
+      return clone;
+    }
+  }
+  const bool skip_direct_path =
+      node.kind == "TablePathExpression" || node.kind == "TableClause";
+  const Node* callee =
+      (node.kind == "FunctionCall" && !node.children.empty() &&
+       node.children.front()->kind == "PathExpression")
+          ? node.children.front().get()
+          : (node.kind == "TVF" ? node.Child("PathExpression") : nullptr);
+  for (const auto& child : node.children) {
+    const bool skip = (skip_direct_path && child->kind == "PathExpression") ||
+                      child.get() == callee;
+    clone->children.push_back(
+        skip ? CloneAstNode(*child)
+             : CloneAstNode(*child, rebind_from, rebind_to));
+  }
+  if (node.kind == "PathExpression" && clone->children.size() >= 2 &&
+      clone->children.front()->kind == "Identifier") {
+    if (auto id = Identifier(*clone->children.front());
+        id.HasValue() && IdentifierEquals(id.Value(), rebind_from)) {
+      clone->children.front()->detail = string(rebind_to);
+    }
   }
   return clone;
 }
@@ -1868,6 +1980,9 @@ StatusOr<SelectPtr> FoldPipeOperators(const Node& query, SelectPtr stmt) {
   // (either `*`, or a 1-to-1 pass-through created by SeparateRepeatedNames and
   // extended with `<rhs>.*` on subsequent PipeJoins), with no blocking clause.
   bool bare_output = IsBareInput(*stmt);
+  // True when a synthetic one-row INNER JOIN gate carries a pre-RIGHT/FULL
+  // WHERE clause and must stay hidden from bare `* EXCEPT/REPLACE`.
+  bool has_hidden_source = false;
   // User-visible range variables of `stmt`'s FROM clause when `bare_output`.
   StrVec in_names;
   if (bare_output) {
@@ -1949,7 +2064,18 @@ StatusOr<SelectPtr> FoldPipeOperators(const Node& query, SelectPtr stmt) {
           plain && std::ranges::all_of(stmt->OrderBy(), [](const auto& term) {
             return ReadsOnlyQualifiedColumns(term.expression);
           });
-      if (is_open() && (stmt->OrderBy().empty() || keeps_order)) {
+      const bool has_bare_star_mod =
+          has_hidden_source &&
+          std::ranges::any_of(items, [](const NamedExpression& item) {
+            return item.star_modifiers != nullptr &&
+                   item.expression != nullptr &&
+                   item.expression->Type() == TypeTag::kColumnValue &&
+                   item.expression->AsColumnValue()
+                       .GetColumnName()
+                       .schema.empty();
+          });
+      if (is_open() && !has_bare_star_mod &&
+          (stmt->OrderBy().empty() || keeps_order)) {
         w = stmt;
       } else {
         w = wrap_input(&next_names);
@@ -1967,6 +2093,7 @@ StatusOr<SelectPtr> FoldPipeOperators(const Node& query, SelectPtr stmt) {
       }
       w->SetSelectList(std::move(projected));
       bare_output = false;
+      has_hidden_source = false;
       in_names.clear();
       next_names.clear();
       wrapped = false;
@@ -2084,14 +2211,86 @@ StatusOr<SelectPtr> FoldPipeOperators(const Node& query, SelectPtr stmt) {
           std::ranges::any_of(in_names, [&](const string& n) {
             return IdentifierEquals(n, rhs_name);
           });
+      const bool has_where = stmt->WhereClause() != nullptr;
+      const bool qualified_where =
+          has_where && !ExpressionContainsQuery(stmt->WhereClause()) &&
+          !ContainsNonImmutableCall(stmt->WhereClause()) &&
+          std::ranges::none_of(
+              stmt->WhereClause()->TouchedColumns(),
+              [](const ColumnName& c) { return c.schema.empty(); });
+      const bool right_or_full =
+          join_type == JoinType::kRight || join_type == JoinType::kFull;
       // WHERE commutes with a join that keeps the rows of its left side.
       const bool keeps_where =
-          !stmt->WhereClause() ||
-          (join_type != JoinType::kRight && join_type != JoinType::kFull &&
-           ReadsOnlyQualifiedColumns(stmt->WhereClause()));
-      const string first_in_name =
-          in_names.empty() ? string{} : in_names.front();
-      if (is_open() && stmt->OrderBy().empty() && keeps_where && !name_taken) {
+          !has_where || (!right_or_full && qualified_where);
+      const auto can_fold_into_tail = [&] {
+        if (!has_where || !right_or_full || !qualified_where ||
+            stmt->Sources().size() < 2) {
+          return false;
+        }
+        const SelectSource& tail = stmt->Sources().back();
+        return (tail.join_type == JoinType::kInner ||
+                tail.join_type == JoinType::kCross) &&
+               tail.using_columns.empty() && !tail.from_nested_join &&
+               tail.nested_sources.empty() && !tail.is_lateral &&
+               !tail.unnest && !tail.sample && !tail.vector_search;
+      };
+      const auto can_insert_where_gate = [&] {
+        if (!has_where || !right_or_full || !qualified_where ||
+            stmt->Sources().size() < 2 || uc != nullptr) {
+          return false;
+        }
+        return std::ranges::all_of(stmt->Sources(), [](const SelectSource& s) {
+          return s.using_columns.empty() && !s.from_nested_join &&
+                 s.nested_sources.empty() && !s.is_lateral && !s.unnest &&
+                 !s.sample && !s.vector_search &&
+                 !(s.alias.empty() && s.table.empty());
+        });
+      };
+      const bool had_pending_alias = !pending_alias.empty();
+      const StrVec prev_in_names = in_names;
+      if (is_open() && stmt->OrderBy().empty() && !name_taken && keeps_where) {
+        w = stmt;
+      } else if (is_open() && stmt->OrderBy().empty() && !name_taken &&
+                 can_fold_into_tail()) {
+        auto folded = stmt->Sources();
+        SelectSource& tail = folded.back();
+        tail.join_type = JoinType::kInner;
+        tail.join_condition =
+            tail.join_condition
+                ? BinaryExpressionExp(std::move(tail.join_condition),
+                                      BinaryOperation::kAnd,
+                                      stmt->WhereClause())
+                : stmt->WhereClause();
+        stmt->SetSources(std::move(folded));
+        stmt->SetWhereClause(nullptr);
+        w = stmt;
+      } else if (is_open() && stmt->OrderBy().empty() && !name_taken &&
+                 can_insert_where_gate()) {
+        if (!stmt->SelectList().empty() &&
+            IsPlainStar(stmt->SelectList().front())) {
+          NamedVec expanded;
+          expanded.reserve(stmt->Sources().size());
+          for (const SelectSource& s : stmt->Sources()) {
+            const string& rel = s.alias.empty() ? s.table : s.alias;
+            expanded.emplace_back("*", ColumnValueExp(ColumnName(rel, "*")));
+          }
+          stmt->SetSelectList(std::move(expanded));
+        }
+        // A one-row NULL projection avoids consuming a SqlTemplate literal slot
+        // while keeping every prior range variable and duplicate column apart.
+        auto one = std::make_shared<SelectStatement>();
+        one->SetSelectList({NamedExpression("$pipe_ok", NullConst())});
+        SelectSource gate;
+        gate.query = std::move(one);
+        gate.alias = "$pipe_w" + std::to_string(pipe_idx);
+        gate.join_type = JoinType::kInner;
+        gate.join_condition = stmt->WhereClause();
+        auto gated = stmt->Sources();
+        gated.push_back(std::move(gate));
+        stmt->SetSources(std::move(gated));
+        stmt->SetWhereClause(nullptr);
+        has_hidden_source = true;
         w = stmt;
       } else {
         w = wrap_input(&next_names, name_taken && pending_alias.empty());
@@ -2100,10 +2299,35 @@ StatusOr<SelectPtr> FoldPipeOperators(const Node& query, SelectPtr stmt) {
       Expression cond;
       StrVec ucols;
       if (on != nullptr && !on->children.empty()) {
-        const auto rebound =
-            CloneAstNode(*on->children.front(), wrapped ? first_in_name : "",
-                         w->Sources().front().alias);
-        RETURN_IF_FAIL(VisitInto(*rebound, &cond));
+        const string& wrap_alias = w->Sources().front().alias;
+        StrSet rebind_targets;
+        if (wrapped && !had_pending_alias) {
+          for (const string& nm : prev_in_names) {
+            if (!IdentifierEquals(nm, rhs_name) &&
+                !IdentifierEquals(nm, wrap_alias)) {
+              rebind_targets.insert(Lower(nm));
+            }
+          }
+        }
+        if (prev_in_names.size() >= 2 && !rebind_targets.empty()) {
+          // A wrapped multi-table star has no catalog schema here, so rewriting
+          // `t2.col` to `$pipeN.col` would silently bind to the first `col`.
+          if (auto hit = FirstWrappedQualifierRef(*on->children.front(),
+                                                  rebind_targets)) {
+            return StatusError(
+                StatusCode::kAmbiguousQuery,
+                "cannot preserve qualified reference " + *hit +
+                    " across a wrapped multi-table pipe input; add |> AS "
+                    "<alias> or |> SELECT explicit columns before joining");
+          }
+          RETURN_IF_FAIL(VisitInto(*on->children.front(), &cond));
+        } else if (rebind_targets.size() == 1) {
+          const auto rebound = CloneAstNode(*on->children.front(),
+                                            prev_in_names.front(), wrap_alias);
+          RETURN_IF_FAIL(VisitInto(*rebound, &cond));
+        } else {
+          RETURN_IF_FAIL(VisitInto(*on->children.front(), &cond));
+        }
       } else if (uc != nullptr) {
         RETURN_IF_FAIL(
             SetFrom(BuildUsingCondition(
@@ -2131,6 +2355,7 @@ StatusOr<SelectPtr> FoldPipeOperators(const Node& query, SelectPtr stmt) {
       w->SetSources(std::move(srcs));
       if (wrapped) {
         bare_output = true;
+        has_hidden_source = false;
         in_names = std::move(next_names);
         wrapped = false;
       }
@@ -2158,6 +2383,7 @@ StatusOr<SelectPtr> FoldPipeOperators(const Node& query, SelectPtr stmt) {
                          {std::move(match)});
       pending_alias.clear();
       bare_output = false;
+      has_hidden_source = false;
       in_names.clear();
     } else if (In(p.kind, {"PipeDrop", "PipeRename", "PipeSet", "PipeExtend",
                            "PipeCall", "PipePivot", "PipeTablesample"})) {
@@ -2168,6 +2394,7 @@ StatusOr<SelectPtr> FoldPipeOperators(const Node& query, SelectPtr stmt) {
     }
     if (wrapped) {
       bare_output = true;
+      has_hidden_source = false;
       in_names = std::move(next_names);
     }
     stmt = std::move(w);

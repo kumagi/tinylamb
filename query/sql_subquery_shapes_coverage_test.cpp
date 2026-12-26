@@ -1389,6 +1389,139 @@ TEST_F(SqlPipeInputTest, SeparatedJoinOutputKeepsRangeVariablesAndDuplicates) {
       Row({Value(10), Value(20)}));
 }
 
+TEST_F(SqlPipeInputTest, WhereBeforeRightAndFullJoinKeepsAllRangeVariables) {
+  Query("CREATE TABLE t1 (id INT64, v INT64)");
+  Query("CREATE TABLE t2 (id INT64, t1_id INT64, v INT64)");
+  Query("CREATE TABLE t3 (id INT64, w INT64)");
+  Query("INSERT INTO t1 VALUES (1, 10), (3, 99)");
+  Query("INSERT INTO t2 VALUES (1, 1, 20), (2, 1, 25), (3, 3, 88)");
+  Query("INSERT INTO t3 VALUES (1, 30), (2, 40), (3, 50)");
+
+  // INNER JOIN + WHERE + RIGHT JOIN preserves `t2` distinct from `t1` (even
+  // when `t1.id != t2.id` and `t1.v != t2.v`) and filters before padding `t3`.
+  ExpectRows(
+      "FROM t1 |> JOIN t2 ON t1.id = t2.t1_id |> WHERE t1.v = 10 "
+      "|> RIGHT JOIN t3 ON t2.id = t3.id |> ORDER BY t3.id",
+      {Row({Value(1), Value(10), Value(1), Value(1), Value(20), Value(1),
+            Value(30)}),
+       Row({Value(1), Value(10), Value(2), Value(1), Value(25), Value(2),
+            Value(40)}),
+       Row({Value(), Value(), Value(), Value(), Value(), Value(3),
+            Value(50)})});
+
+  // Same with FULL JOIN and an unmatched left-side row.
+  Query("CREATE TABLE t4 (id INT64, w INT64)");
+  Query("INSERT INTO t4 VALUES (2, 40), (9, 90)");
+  ExpectRows(
+      "FROM t1 |> JOIN t2 ON t1.id = t2.t1_id |> WHERE t1.v = 10 "
+      "|> FULL JOIN t4 ON t2.id = t4.id |> ORDER BY COALESCE(t2.id, t4.id)",
+      {Row({Value(1), Value(10), Value(1), Value(1), Value(20), Value(),
+            Value()}),
+       Row({Value(1), Value(10), Value(2), Value(1), Value(25), Value(2),
+            Value(40)}),
+       Row({Value(), Value(), Value(), Value(), Value(), Value(9),
+            Value(90)})});
+
+  // Outer-join tail (LEFT JOIN) + WHERE + RIGHT JOIN also keeps `t1` and `t2`
+  // apart without exposing the synthetic gate column.
+  Query("INSERT INTO t1 VALUES (4, 10)");
+  ExpectRows(
+      "FROM t1 |> LEFT JOIN t2 ON t1.id = t2.t1_id "
+      "|> WHERE t1.v = 10 AND t2.id IS NOT NULL "
+      "|> RIGHT JOIN t3 ON t2.id = t3.id |> ORDER BY t3.id",
+      {Row({Value(1), Value(10), Value(1), Value(1), Value(20), Value(1),
+            Value(30)}),
+       Row({Value(1), Value(10), Value(2), Value(1), Value(25), Value(2),
+            Value(40)}),
+       Row({Value(), Value(), Value(), Value(), Value(), Value(3),
+            Value(50)})});
+  // Plain RIGHT JOIN without WHERE keeps `a.v` and `b.v` distinct too.
+  ExpectOnlyRow(
+      "FROM a |> JOIN b ON a.id = b.id |> RIGHT JOIN c ON b.id = c.id",
+      Row({Value(1), Value(999), Value(1), Value(100), Value(1), Value(7)}));
+
+  // Subsequent SELECT can still qualify `t1`, `t2`, `t3` separately.
+  ExpectRows(
+      "FROM t1 |> LEFT JOIN t2 ON t1.id = t2.t1_id |> WHERE t2.id IS NULL "
+      "|> RIGHT JOIN t3 ON t1.id = t3.id "
+      "|> SELECT t1.id, t2.v, t3.w |> ORDER BY w",
+      {Row({Value(), Value(), Value(30)}), Row({Value(), Value(), Value(40)}),
+       Row({Value(), Value(), Value(50)})});
+  ExpectRows(
+      "FROM t1 |> LEFT JOIN t2 ON t1.id = t2.t1_id |> WHERE t2.id IS NULL "
+      "|> RIGHT JOIN t3 ON t1.id = t3.id "
+      "|> ORDER BY t3.id |> SELECT t1.id, t2.v, t3.w",
+      {Row({Value(), Value(), Value(30)}), Row({Value(), Value(), Value(40)}),
+       Row({Value(), Value(), Value(50)})});
+
+  // `SELECT *`, `SELECT *, extra`, and an enclosing `SELECT * EXCEPT` over a
+  // gated RIGHT JOIN do not leak the hidden synthetic gate column.
+  Query("CREATE TABLE g1 (k1 INT64)");
+  Query("CREATE TABLE g2 (k2 INT64)");
+  Query("CREATE TABLE g3 (k3 INT64)");
+  Query("INSERT INTO g1 VALUES (1)");
+  Query("INSERT INTO g2 VALUES (1)");
+  Query("INSERT INTO g3 VALUES (1), (2)");
+  const std::string gated =
+      "FROM g1 |> LEFT JOIN g2 ON g1.k1 = g2.k2 |> WHERE g1.k1 = 1 "
+      "|> RIGHT JOIN g3 ON g2.k2 = g3.k3 ";
+  ExpectRows(gated + "|> SELECT *, 99 AS extra |> ORDER BY 3",
+             {Row({Value(1), Value(1), Value(1), Value(99)}),
+              Row({Value(), Value(), Value(2), Value(99)})});
+  ExpectRows("SELECT * EXCEPT (k2) FROM (" + gated + ") ORDER BY 2",
+             {Row({Value(1), Value(1)}), Row({Value(), Value(2)})});
+
+  // Template-cache replay with a different literal in the gated WHERE does not
+  // shift parameter slots (the gate projects NULL, not a bindable literal).
+  ExpectRows(
+      "SELECT * FROM t1 |> LEFT JOIN t2 ON t1.id = t2.t1_id "
+      "|> WHERE t1.v = 99 |> RIGHT JOIN t3 ON t2.id = t3.id |> ORDER BY t3.id",
+      {Row({Value(), Value(), Value(), Value(), Value(), Value(1), Value(30)}),
+       Row({Value(), Value(), Value(), Value(), Value(), Value(2), Value(40)}),
+       Row({Value(3), Value(99), Value(3), Value(3), Value(88), Value(3),
+            Value(50)})});
+  ExpectRows(
+      "SELECT * FROM t1 |> LEFT JOIN t2 ON t1.id = t2.t1_id "
+      "|> WHERE t1.v = 10 |> RIGHT JOIN t3 ON t2.id = t3.id |> ORDER BY t3.id",
+      {Row({Value(1), Value(10), Value(1), Value(1), Value(20), Value(1),
+            Value(30)}),
+       Row({Value(1), Value(10), Value(2), Value(1), Value(25), Value(2),
+            Value(40)}),
+       Row({Value(), Value(), Value(), Value(), Value(), Value(3),
+            Value(50)})});
+
+  // Wrapping multiple sources across LIMIT refuses a stale qualified ref with
+  // an explicit error instead of silently binding `t2.id` to `t1.id`.
+  const StatusOr<QueryResult> wrapped_err =
+      engine_->Execute(*context_,
+                       "FROM t1 |> JOIN t2 ON t1.id = t2.t1_id |> LIMIT 5 "
+                       "|> RIGHT JOIN t3 ON t2.id = t3.id");
+  EXPECT_FALSE(wrapped_err.HasValue());
+  EXPECT_NE(engine_->LastError().find("t2.id"), std::string::npos)
+      << engine_->LastError();
+  EXPECT_NE(engine_->LastError().find("wrapped multi-table"), std::string::npos)
+      << engine_->LastError();
+
+  // Explicit `|> AS` hides prior range variables and keeps the new alias.
+  const StatusOr<QueryResult> hidden_err =
+      engine_->Execute(*context_,
+                       "FROM t1 |> JOIN t2 ON t1.id = t2.t1_id |> AS p "
+                       "|> RIGHT JOIN t3 ON t2.id = t3.id");
+  EXPECT_FALSE(hidden_err.HasValue());
+
+  // Leading non-pipe FROM join also keeps `t1` and `t2` distinct across
+  // `|> WHERE ... |> RIGHT JOIN`.
+  ExpectRows(
+      "FROM t1 JOIN t2 ON t1.id = t2.t1_id |> WHERE t1.v = 10 "
+      "|> RIGHT JOIN t3 ON t2.id = t3.id |> ORDER BY t3.id",
+      {Row({Value(1), Value(10), Value(1), Value(1), Value(20), Value(1),
+            Value(30)}),
+       Row({Value(1), Value(10), Value(2), Value(1), Value(25), Value(2),
+            Value(40)}),
+       Row({Value(), Value(), Value(), Value(), Value(), Value(3),
+            Value(50)})});
+}
+
 TEST_F(SqlPipeInputTest, LaterOperatorsSeeTheRowsOfEarlierOnes) {
   ExpectRows("FROM a |> ORDER BY v DESC |> LIMIT 1 |> WHERE a.v < 10", {});
   ExpectColumn("FROM a |> LIMIT 5 |> LIMIT 1 |> LIMIT 3", "1");
