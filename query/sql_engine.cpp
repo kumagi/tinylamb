@@ -13799,25 +13799,25 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       bool changed = false;
       for (SelSrc& s : *srcs) {
         changed |= self(self, &s.nested_sources);
+        shared_ptr<SelStmt> body = s.query;
+        string sampled_alias;
         // ExecuteUnnestSelect scans base tables itself and cannot sample them.
         if (s.sample.has_value() && !s.query && !s.table.empty() &&
-            !s.vector_search.has_value() && has_dependent_source) {
-          auto scan = make_shared<SelStmt>();
+            !s.vector_search.has_value() && has_dependent_source &&
+            !derived_plans.contains(SourceEffectiveName(s))) {
           SelSrc sampled;
           sampled.table = s.table;
           sampled.alias = SourceEffectiveName(s);
-          sampled.sample = std::move(s.sample);
-          s.sample.reset();
-          s.alias = sampled.alias;
-          s.table.clear();
+          sampled.sample = s.sample;
+          auto scan = make_shared<SelStmt>();
           scan->SetSelectList(
               {NamedExpr("*", ColumnValueExp(CN(sampled.alias, "*")))});
+          sampled_alias = sampled.alias;
           scan->SetSources({std::move(sampled)});
-          s.query = std::move(scan);
-          changed = true;
-        }
-        if (!s.query || s.alias.empty() || !s.table.empty() || s.unnest ||
-            s.is_lateral || derived_plans.contains(s.alias)) {
+          body = std::move(scan);
+        } else if (!s.query || s.alias.empty() || !s.table.empty() ||
+                   s.unnest || s.is_lateral ||
+                   derived_plans.contains(s.alias)) {
           continue;
         }
         SqlEngine derived_engine(*database_);
@@ -13827,13 +13827,19 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
         derived_engine.inherited_shared_ctes_ = inherited_shared_ctes_;
         Plan inner_plan;
         if (!derived_engine
-                 .BuildSelectPlan(ctx, make_unique<SelStmt>(*s.query),
-                                  &inner_plan)
+                 .BuildSelectPlan(ctx, make_unique<SelStmt>(*body), &inner_plan)
                  .ok() ||
             !inner_plan || inner_plan->GetSchema().ColumnCount() == 0) {
           continue;
         }
-        if (s.sample.has_value()) {
+        if (!sampled_alias.empty()) {
+          // Only a planned body may replace the sampled table.
+          s.sample.reset();
+          s.alias = std::move(sampled_alias);
+          s.table.clear();
+          s.query = std::move(body);
+          changed = true;
+        } else if (s.sample.has_value()) {
           inner_plan =
               make_shared<SamplePlan>(std::move(inner_plan), *s.sample);
           s.sample.reset();
