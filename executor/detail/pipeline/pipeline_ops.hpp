@@ -596,6 +596,8 @@ class ParallelTableScanSource final : public PipelineSource {
     std::vector<std::shared_ptr<TlcsFile::PinnedForBpBlock>> tlcs_forbp_pins;
     std::vector<uint32_t> parachute_sel;
     std::vector<uint32_t> parachute_intersect;
+    size_t last_packed_kept{0};
+    size_t last_packed_taken{0};
     bool eof{false};
   };
 
@@ -725,13 +727,31 @@ class ParallelTableScanSource final : public PipelineSource {
     LambProjectionStage::Bound cold;
     StageProgram stage_program{};
     size_t threshold{JitDefaultThresholdRows()};
+    static constexpr size_t kMaxEncodedInputs = 32;
     mutable LambSelectionKernel flat;
-    mutable std::atomic<size_t> encoded_rows{0};
     // Input ordinals are independent of projected and physical column slots.
     std::array<slot_t, kMaxJitCols> slots{};
     size_t slot_count{};
     std::vector<uint8_t> input_columns;
     // Only specialize observed layouts, with a fixed budget per predicate.
+    struct EncodedBinding {
+      std::once_flag claim;
+      std::array<StageProgram::EncodedReadSpec, kMaxEncodedInputs> specs{};
+      size_t spec_count{0};
+      std::atomic<size_t> rows{0};
+      std::atomic<bool> lookup_done{false};
+      std::atomic<bool> promoted{false};
+      std::once_flag promote;
+      std::optional<JitEncodedStage> kernel;
+    };
+    mutable std::array<EncodedBinding, 4> encoded;
+    struct EncodedLookupResult {
+      const JitEncodedStage* kernel{nullptr};
+      bool below_threshold{false};
+    };
+    EncodedLookupResult BindEncoded(
+        std::span<const StageProgram::EncodedReadSpec> specs, size_t rows,
+        PipelineContext* ctx = nullptr) const;
     struct PackedBinding {
       std::once_flag claim;
       std::array<JitPackedLayout, kMaxJitCols> layouts;

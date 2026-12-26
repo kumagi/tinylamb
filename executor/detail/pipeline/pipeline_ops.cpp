@@ -2858,6 +2858,65 @@ const JitInt64Kernels* ResolveBoundStageKernel(
 
 }  // namespace
 
+ParallelTableScanSource::ScanPredicate::EncodedLookupResult
+ParallelTableScanSource::ScanPredicate::BindEncoded(
+    std::span<const StageProgram::EncodedReadSpec> specs, size_t rows,
+    PipelineContext* ctx) const {
+  if (!JitInt64Kernels::Available() || threshold == SIZE_MAX || specs.empty() ||
+      specs.size() > kMaxEncodedInputs) {
+    return {};
+  }
+  const LambScalar& prog = cold.stage.program;
+  for (auto& binding : encoded) {
+    std::call_once(binding.claim, [&] {
+      binding.spec_count = specs.size();
+      std::ranges::copy(specs, binding.specs.begin());
+    });
+    if (binding.spec_count != specs.size() ||
+        !std::ranges::equal(specs,
+                            std::span(binding.specs).first(specs.size()))) {
+      continue;
+    }
+    if (binding.promoted.load(std::memory_order_acquire)) {
+      return {binding.kernel ? &*binding.kernel : nullptr, false};
+    }
+    if (rows == 0U) {
+      return {nullptr, true};
+    }
+    const bool reached = R4bGate::ObserveRows(binding.rows, rows, threshold);
+    const auto bound_specs = std::span(binding.specs).first(specs.size());
+    if (!reached) {
+      if (!binding.lookup_done.exchange(true, std::memory_order_relaxed)) {
+        if (auto cached =
+                JitEncodedStage::Lookup(prog, bound_specs, /*is_filter=*/true);
+            cached.has_value()) {
+          std::call_once(binding.promote,
+                         [&] { binding.kernel = std::move(cached); });
+          binding.promoted.store(true, std::memory_order_release);
+          return {binding.kernel ? &*binding.kernel : nullptr, false};
+        }
+      }
+      return {nullptr, true};
+    }
+    std::call_once(binding.promote, [&] {
+      std::optional<jit_detail::ScopedThreadJitCompileSink> compile_scope;
+      if (ctx != nullptr &&
+          !jit_detail::ScopedThreadJitCompileSink::HasActiveSink()) {
+        compile_scope.emplace(&ctx->jit_compile_ns, &ctx->jit_compiles);
+      }
+      auto cached =
+          JitEncodedStage::Lookup(prog, bound_specs, /*is_filter=*/true);
+      binding.kernel =
+          cached.has_value()
+              ? std::move(cached)
+              : JitEncodedStage::Compile(prog, bound_specs, /*is_filter=*/true);
+    });
+    binding.promoted.store(true, std::memory_order_release);
+    return {binding.kernel ? &*binding.kernel : nullptr, false};
+  }
+  return {};
+}
+
 const JitInt64Kernels* ParallelTableScanSource::ScanPredicate::BindPacked(
     std::span<const JitPackedLayout> layouts, size_t rows,
     JitCompileSink jit_sink) const {
@@ -6613,8 +6672,9 @@ StatusOr<bool> ParallelTableScanSource::TryFilterPackedColumns(
       col_rt[i] = rt;
     }
     if (can_try_enc) {
-      std::vector<StageProgram::EncodedReadSpec> enc_specs(prog.num_inputs);
-      std::vector<EncodedColRuntime> enc_cols(prog.num_inputs);
+      constexpr size_t kMaxEnc = ScanPredicate::kMaxEncodedInputs;
+      std::array<StageProgram::EncodedReadSpec, kMaxEnc> enc_specs{};
+      std::array<EncodedColRuntime, kMaxEnc> enc_cols{};
       for (size_t k = 0; k < prog.num_inputs; ++k) {
         const size_t ci = predicate->input_columns[k];
         if (ci >= columns.size()) {
@@ -6625,29 +6685,15 @@ StatusOr<bool> ParallelTableScanSource::TryFilterPackedColumns(
         enc_cols[k] = col_rt[ci];
       }
       if (can_try_enc) {
-        std::optional<jit_detail::ScopedThreadJitCompileSink> compile_scope;
-        if (ctx != nullptr &&
-            !jit_detail::ScopedThreadJitCompileSink::HasActiveSink()) {
-          compile_scope.emplace(&ctx->jit_compile_ns, &ctx->jit_compiles);
-        }
-        auto enc_jit =
-            JitEncodedStage::Lookup(prog, enc_specs, /*is_filter=*/true);
-        bool below_threshold = false;
-        if (!enc_jit) {
-          if (R4bGate::ObserveRows(predicate->encoded_rows, n,
-                                   predicate->threshold)) {
-            enc_jit =
-                JitEncodedStage::Compile(prog, enc_specs, /*is_filter=*/true);
-          } else {
-            below_threshold = true;
-          }
-        }
-        if (enc_jit) {
+        const auto [enc_jit, below_threshold] = predicate->BindEncoded(
+            std::span(enc_specs).first(prog.num_inputs), n, ctx);
+        if (enc_jit != nullptr) {
           RETURN_IF_FAIL(ctx->CheckCancelled());
           out_sel->resize(n);
           size_t out_n = 0;
-          if (enc_jit->Run(enc_cols, predicate->cold.literals.data(), nullptr,
-                           n, out_sel->data(), nullptr, nullptr, &out_n) &&
+          if (enc_jit->Run(std::span(enc_cols).first(prog.num_inputs),
+                           predicate->cold.literals.data(), nullptr, n,
+                           out_sel->data(), nullptr, nullptr, &out_n) &&
               out_n <= n) {
             RETURN_IF_FAIL(ctx->CheckCancelled());
             take = n;
@@ -8541,7 +8587,7 @@ StatusOr<bool> ParallelTableScanSource::NextTileLSTableFast(
     }
     const auto avail =
         static_cast<size_t>(w.lstable_row_end - w.lstable_row_cursor);
-    size_t direct_take = std::min({avail, remaining, chunk_cap});
+    size_t direct_take = std::min(avail, chunk_cap);
     bool direct = false;
     const bool has_double_rf = std::ranges::any_of(
         runtime_filters_, [](const IntRuntimeFilterEntry& rf) {
@@ -8553,12 +8599,23 @@ StatusOr<bool> ParallelTableScanSource::NextTileLSTableFast(
                                     !has_double_rf;
     if (const auto cols = CompressedFilterColumns();
         !use_parachute_rows && !cols.empty() && can_packed_with_rf) {
+      // Keep 1024-row FastLanes tiles aligned to first_row == 0 instead of
+      // slicing mid-tile when a partial output batch would likely overflow.
+      if (!out_writer.Empty() && remaining < direct_take &&
+          w.last_packed_taken > 0U &&
+          w.last_packed_kept * direct_take > remaining * w.last_packed_taken) {
+        return finish_out();
+      }
       std::array<const LSTableColumnBlock*, kMaxJitCols> keys;
       for (size_t i = 0; i < cols.size(); ++i) keys[i] = &blk.columns[cols[i]];
       ASSIGN_OR_RETURN(bool, compressed,
                        TryFilterPackedColumns(
                            ctx, std::span(keys).first(cols.size()),
                            w.lstable_row_cursor, direct_take, &w.filter_sel));
+      if (compressed) {
+        w.last_packed_kept = w.filter_sel.size();
+        w.last_packed_taken = direct_take;
+      }
       if (compressed && !runtime_filters_.empty() && !w.filter_sel.empty()) {
         // Apply INT64/DATE/TIME runtime filters to the packed-JIT survivors
         // after row_filter_ so scan-filter error order is preserved.
@@ -12256,8 +12313,8 @@ bool TryBindEncodedStageInputs(
       !platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT") &&
       JitInt64Kernels::Available()) {
     using EK = StageProgram::EncodedReadKind;
-    std::vector<StageProgram::EncodedReadSpec> enc_specs(prog.num_inputs);
-    std::vector<EncodedColRuntime> enc_cols(prog.num_inputs);
+    std::array<StageProgram::EncodedReadSpec, 32> enc_specs_buf{};
+    std::array<EncodedColRuntime, 32> enc_cols_buf{};
     for (size_t in_i = 0; in_i < prog.num_inputs; ++in_i) {
       if (seen[in_i] == 0U) continue;
       const TileColumnView& rc = rep_cols[in_i];
@@ -12277,9 +12334,11 @@ bool TryBindEncodedStageInputs(
         rt.data = rc.data;
         rt.null_bm = rc.null_bm;
       }
-      enc_specs[in_i] = rs;
-      enc_cols[in_i] = rt;
+      enc_specs_buf[in_i] = rs;
+      enc_cols_buf[in_i] = rt;
     }
+    const auto enc_specs = std::span(enc_specs_buf).first(prog.num_inputs);
+    const auto enc_cols = std::span(enc_cols_buf).first(prog.num_inputs);
     auto enc_jit = JitEncodedStage::Lookup(prog, enc_specs, /*is_filter=*/true);
     if (!enc_jit && R4bGate::ObserveRows(binding.rows, n, threshold)) {
       enc_jit = JitEncodedStage::Compile(prog, enc_specs, /*is_filter=*/true);
@@ -14111,7 +14170,11 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
             break;
           }
           auto ej =
-              JitEncodedStage::Compile(bitem.stage.program, enc_specs, false);
+              JitEncodedStage::Lookup(bitem.stage.program, enc_specs, false);
+          if (!ej && allow_compile) {
+            ej =
+                JitEncodedStage::Compile(bitem.stage.program, enc_specs, false);
+          }
           if (!ej) {
             enc_ok = false;
             break;
