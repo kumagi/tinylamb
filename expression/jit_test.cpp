@@ -24361,6 +24361,65 @@ TEST(JitTest, EncodedStageRecordsStageOptStats) {
   EXPECT_EQ(body.find("\"pow2_hints\":0"), std::string::npos) << body;
 }
 
+TEST(JitTest, EncodedStageConsumesStageInputGuards) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using K = LambScalar::Kind;
+  using BO = BinaryOperation;
+  using EK = StageProgram::EncodedReadKind;
+  LambScalar prog({{K::kInput, 0, 0, BO::kAdd, ValueType::kInt64},
+                   {K::kImm, 0, 0, BO::kAdd, ValueType::kInt64},
+                   {K::kBinary, 0, 1, BO::kMultiply, ValueType::kInt64},
+                   {K::kImm, 1, 0, BO::kAdd, ValueType::kInt64},
+                   {K::kBinary, 2, 3, BO::kAdd, ValueType::kInt64}},
+                  {}, {}, {}, {3, 7});
+  prog.SyncSlotCounts();
+  StageProgram::EncodedReadSpec sp{.kind = EK::kFlat, .width_spec = 8};
+  ZoneMap zm;
+  zm.AddIntRange(0, 1000, 64);
+  const std::array<Guard<const ZoneMap*>, 1> zms{Guard<const ZoneMap*>{&zm}};
+  const StageInputGuards guards{.zone_maps = zms};
+
+  (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
+  IrDumpCapture dump;
+  const auto guarded =
+      JitEncodedStage::Compile(prog, std::span(&sp, 1), false, &guards);
+  ASSERT_TRUE(guarded.has_value());
+  EXPECT_FALSE(
+      JitEncodedStage::Lookup(prog, std::span(&sp, 1), false).has_value());
+  EXPECT_TRUE(JitEncodedStage::Lookup(prog, std::span(&sp, 1), false, &guards)
+                  .has_value());
+  const std::array<int64_t, 4> in{0, 10, 100, 1000};
+  std::array<uint64_t, 4> out{};
+  std::array<uint64_t, 1> nulls{};
+  EncodedColRuntime col{.data = in.data(), .phys_rows = 4};
+  size_t out_n = 0;
+  ASSERT_TRUE(guarded->Run(std::span(&col, 1), nullptr, nullptr, 4, nullptr,
+                           out.data(), nulls.data(), &out_n));
+  EXPECT_EQ(out_n, 4U);
+  for (size_t i = 0; i < 4; ++i) {
+    EXPECT_EQ(static_cast<int64_t>(out[i]), in[i] * 3 + 7);
+  }
+  jit_detail::FlushJitStatsForTest();
+  const auto stats_path =
+      dump.dir / ("jit_stats-" + std::to_string(platform::GetPid()) + ".json");
+  ASSERT_TRUE(std::filesystem::exists(stats_path));
+  std::ifstream ifs(stats_path);
+  const std::string body((std::istreambuf_iterator<char>(ifs)),
+                         std::istreambuf_iterator<char>());
+  const auto lls = dump.ReadMatching("tinylamb_encoded_stage-", ".ll");
+  ASSERT_FALSE(lls.empty());
+  const auto unguarded =
+      JitEncodedStage::Compile(prog, std::span(&sp, 1), false);
+  ASSERT_TRUE(unguarded.has_value());
+  const std::array<int64_t, 4> ovf_in{1, INT64_MAX, 2, 3};
+  EncodedColRuntime ovf_col{.data = ovf_in.data(), .phys_rows = 4};
+
+  EXPECT_EQ(body.find("\"unchecked_guarded\":0"), std::string::npos) << body;
+  EXPECT_EQ(lls[0].find("with.overflow"), std::string::npos) << lls[0];
+  EXPECT_FALSE(unguarded->Run(std::span(&ovf_col, 1), nullptr, nullptr, 4,
+                              nullptr, out.data(), nulls.data(), &out_n));
+}
+
 TEST(JitTest, EncodedStageDefaultsTierAAndVectorizesMultiConjunctFastLanes) {
   if (!JitInt64Kernels::Available()) GTEST_SKIP();
   using K = LambScalar::Kind;

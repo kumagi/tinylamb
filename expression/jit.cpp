@@ -3852,7 +3852,9 @@ class CodegenBuilder {
   bool EmitEncodedStage(const LambScalar& program,
                         span<const StageProgram::EncodedReadSpec> read_specs,
                         bool is_filter, string_view fn_name,
-                        jit_detail::JitCompileTier tier);
+                        jit_detail::JitCompileTier tier,
+                        const StageInputGuards* guards = nullptr,
+                        bool wp_all_unchecked = false);
   struct StageGroupedConfig {
     span<const JitInt64Kernels::StageGroupKeyBinding> keys;
     const char* sym_name{"tinylamb_group_agg_fused"};
@@ -5987,17 +5989,29 @@ void AnalyzeStageFrames(const LambScalar* filter,
     // to `kGuarded` (never `kProven`) for the canonical unchecked kernel.
     StageOptResult& opt = filter ? *filter_opt : (*proj_opts)[0];
     const LambScalar& gp = filter ? *filter : *programs[0];
+    const auto meta = gp.Analyze();
+    size_t newly_guarded = 0;
     for (size_t i = 0; i < opt.facts.size(); ++i) {
+      const auto& inst = gp.code[i];
       if (opt.facts[i].unchecked == FactStrength::kNone) {
         opt.facts[i].unchecked = FactStrength::kGuarded;
+        if (i < meta.size() && meta[i].IsLive() &&
+            (meta[i].MayError() || (inst.kind == LambScalar::Kind::kBinary &&
+                                    inst.type == ValueType::kDate))) {
+          ++newly_guarded;
+        }
       }
-      const auto& inst = gp.code[i];
       if (inst.type == ValueType::kDate &&
           inst.kind == LambScalar::Kind::kBinary &&
           (inst.op == BO::kAdd || inst.op == BO::kSubtract) &&
           opt.facts[i].date_range_check_free == FactStrength::kNone) {
         opt.facts[i].date_range_check_free = FactStrength::kGuarded;
       }
+    }
+    if (newly_guarded > 0) {
+      opt.stats.unchecked_guarded += newly_guarded;
+      jit_detail::JitStatsRegistry::Global().RecordStageOpt(
+          {.unchecked_guarded = newly_guarded});
     }
     opt.all_unchecked = true;
   }
@@ -28766,8 +28780,57 @@ struct EncStageCacheKey {
   vector<StageProgram::EncodedReadSpec> specs;
   bool is_filter{false};
   uint8_t tier_opt{0};
+  bool wp_all_unchecked{false};
+  string guard_bits;
   bool operator==(const EncStageCacheKey&) const = default;
 };
+
+void BuildEncodedGuardKey(const LambScalar& program, bool is_filter,
+                          jit_detail::JitCompileTier tier,
+                          const StageInputGuards* guards, string* guard_bits,
+                          bool* wp_all_unchecked) {
+  guard_bits->clear();
+  *wp_all_unchecked = false;
+  if (guards == nullptr || tier == jit_detail::JitCompileTier::kTierD) return;
+  const StageWpGuard wp = ComputeStageWpGuard(program);
+  const bool wp_ok =
+      wp.covers_all_checks && wp.SatisfiedBy(*guards) &&
+      (!wp.slots.empty() || !wp.frame_slots.empty() || !wp.param_guards.empty());
+  auto pack = [](const StageOptResult& r, bool promote_wp) {
+    string out;
+    out.reserve(r.facts.size() + 1U);
+    for (const auto& f : r.facts) {
+      const uint8_t nb =
+          (f.range_strength != FactStrength::kNone && f.narrow_signed_bits > 0 &&
+           f.narrow_signed_bits <= 32)
+              ? static_cast<uint8_t>(f.narrow_signed_bits <= 8U
+                                         ? 3U
+                                         : (f.narrow_signed_bits <= 16U ? 2U
+                                                                        : 1U))
+              : uint8_t{0};
+      const uint8_t b = static_cast<uint8_t>(
+          ((promote_wp || f.unchecked != FactStrength::kNone) ? 1U : 0U) |
+          ((promote_wp || f.date_range_check_free != FactStrength::kNone) ? 2U
+                                                                          : 0U) |
+          (f.bool_canonical != FactStrength::kNone ? 4U : 0U) |
+          ((f.error_state == ErrorState::kNever &&
+            f.error_strength != FactStrength::kNone)
+               ? 8U
+               : 0U) |
+          (nb << 4U));
+      out.push_back(static_cast<char>(b));
+    }
+    out.push_back(static_cast<char>((promote_wp || r.all_unchecked) ? 1U : 0U));
+    return out;
+  };
+  const StageOptOptions opts{.root_true_only = is_filter};
+  const string base = pack(AnalyzeLambScalar(program, opts), false);
+  string cand = pack(AnalyzeLambScalar(program, opts, *guards), wp_ok);
+  if (cand != base || wp_ok) {
+    *guard_bits = std::move(cand);
+    *wp_all_unchecked = wp_ok;
+  }
+}
 
 uint64_t HashEncodedProgram(const LambScalar& prog) noexcept {
   uint64_t h = SplitMix64Finalizer((uint64_t{prog.num_inputs} << 32U) ^
@@ -28793,9 +28856,13 @@ uint64_t HashEncodedProgram(const LambScalar& prog) noexcept {
 
 struct EncStageCacheKeyHash {
   size_t operator()(const EncStageCacheKey& k) const noexcept {
-    uint64_t h = SplitMix64Finalizer(HashEncodedProgram(k.program) ^
-                                     (k.is_filter ? 1ULL : 0ULL) ^
-                                     (uint64_t{k.tier_opt} << 2U));
+    uint64_t h = SplitMix64Finalizer(
+        HashEncodedProgram(k.program) ^ (k.is_filter ? 1ULL : 0ULL) ^
+        (uint64_t{k.tier_opt} << 2U) ^ (k.wp_all_unchecked ? 1ULL << 10U : 0ULL));
+    if (!k.guard_bits.empty()) {
+      h = SplitMix64Finalizer(
+          h ^ static_cast<uint64_t>(std::hash<string_view>{}(k.guard_bits)));
+    }
     for (const auto& s : k.specs) {
       const uint64_t pack = static_cast<uint64_t>(s.kind) |
                             (static_cast<uint64_t>(s.width_spec) << 8U) |
@@ -29360,7 +29427,8 @@ bool CodegenBuilder::EmitEncodedCodecKernel(JitEncodedCodecStage::Kernel kernel,
 bool CodegenBuilder::EmitEncodedStage(
     const LambScalar& program,
     span<const StageProgram::EncodedReadSpec> read_specs, bool is_filter,
-    string_view fn_name, jit_detail::JitCompileTier tier) {
+    string_view fn_name, jit_detail::JitCompileTier tier,
+    const StageInputGuards* guards, bool wp_all_unchecked) {
   if constexpr (std::endian::native != std::endian::little) {
     return false;
   }
@@ -29391,8 +29459,32 @@ bool CodegenBuilder::EmitEncodedStage(
   }
   const CodecStagePlan codec_plan =
       PlanCodecStage(program, codecs, /*sink_spills=*/false);
-  const StageOptResult opt =
-      AnalyzeLambScalar(program, {.root_true_only = is_filter});
+  const bool use_guards = tier != jit_detail::JitCompileTier::kTierD;
+  const StageOptOptions enc_opt_opts{.root_true_only = is_filter};
+  StageOptResult opt = (use_guards && guards != nullptr)
+                           ? AnalyzeLambScalar(program, enc_opt_opts, *guards)
+                           : AnalyzeLambScalar(program, enc_opt_opts);
+  if (use_guards && wp_all_unchecked) {
+    const auto meta = program.Analyze();
+    for (size_t i = 0; i < opt.facts.size(); ++i) {
+      const auto& inst = program.code[i];
+      if (opt.facts[i].unchecked == FactStrength::kNone) {
+        opt.facts[i].unchecked = FactStrength::kGuarded;
+        if (i < meta.size() && meta[i].IsLive() &&
+            (meta[i].MayError() || (inst.kind == LambScalar::Kind::kBinary &&
+                                    inst.type == ValueType::kDate))) {
+          ++opt.stats.unchecked_guarded;
+        }
+      }
+      if (inst.type == ValueType::kDate &&
+          inst.kind == LambScalar::Kind::kBinary &&
+          (inst.op == BO::kAdd || inst.op == BO::kSubtract) &&
+          opt.facts[i].date_range_check_free == FactStrength::kNone) {
+        opt.facts[i].date_range_check_free = FactStrength::kGuarded;
+      }
+    }
+    opt.all_unchecked = true;
+  }
   jit_detail::JitStatsRegistry::Global().RecordStageOpt(opt.stats);
 
   const bool all_const =
@@ -31753,8 +31845,8 @@ std::optional<JitEncodedCodecStage> JitEncodedCodecStage::Acquire(
 
 std::optional<JitEncodedStage> JitEncodedStage::Lookup(
     const LambScalar& program,
-    std::span<const StageProgram::EncodedReadSpec> read_specs,
-    bool is_filter) noexcept {
+    std::span<const StageProgram::EncodedReadSpec> read_specs, bool is_filter,
+    const StageInputGuards* guards) noexcept {
   if (!JitInt64Kernels::Available() || jit_detail::IsJitProcessExiting() ||
       !ValidateEncodedProgram(program, read_specs)) {
     return std::nullopt;
@@ -31762,13 +31854,18 @@ std::optional<JitEncodedStage> JitEncodedStage::Lookup(
   try {
     const auto tier =
         jit_detail::ResolveJitCompileTier(jit_detail::JitCompileTier::kTierA);
+    string guard_bits;
+    bool wp_all_unchecked = false;
+    BuildEncodedGuardKey(program, is_filter, tier, guards, &guard_bits,
+                         &wp_all_unchecked);
     EncStageCacheKey key{
         program,
         vector<StageProgram::EncodedReadSpec>(read_specs.begin(),
                                               read_specs.end()),
         is_filter,
         static_cast<uint8_t>((static_cast<unsigned>(tier) << 1U) |
-                             (jit_detail::IsJitOptDisabled() ? 1U : 0U))};
+                             (jit_detail::IsJitOptDisabled() ? 1U : 0U)),
+        wp_all_unchecked, std::move(guard_bits)};
     auto handle = EncodedStageJitCache().Lookup(key);
     if (!handle) return std::nullopt;
     auto fn = handle->Lookup<DescRetFn>(kEncStageSym);
@@ -31782,8 +31879,8 @@ std::optional<JitEncodedStage> JitEncodedStage::Lookup(
 
 std::optional<JitEncodedStage> JitEncodedStage::Compile(
     const LambScalar& program,
-    std::span<const StageProgram::EncodedReadSpec> read_specs,
-    bool is_filter) noexcept {
+    std::span<const StageProgram::EncodedReadSpec> read_specs, bool is_filter,
+    const StageInputGuards* guards) noexcept {
   if (!JitInt64Kernels::Available() || jit_detail::IsJitProcessExiting() ||
       !ValidateEncodedProgram(program, read_specs)) {
     return std::nullopt;
@@ -31791,13 +31888,20 @@ std::optional<JitEncodedStage> JitEncodedStage::Compile(
   try {
     const auto tier =
         jit_detail::ResolveJitCompileTier(jit_detail::JitCompileTier::kTierA);
+    string guard_bits;
+    bool wp_all_unchecked = false;
+    BuildEncodedGuardKey(program, is_filter, tier, guards, &guard_bits,
+                         &wp_all_unchecked);
+    const StageInputGuards* eff_guards =
+        (!guard_bits.empty() || wp_all_unchecked) ? guards : nullptr;
     EncStageCacheKey key{
         program,
         vector<StageProgram::EncodedReadSpec>(read_specs.begin(),
                                               read_specs.end()),
         is_filter,
         static_cast<uint8_t>((static_cast<unsigned>(tier) << 1U) |
-                             (jit_detail::IsJitOptDisabled() ? 1U : 0U))};
+                             (jit_detail::IsJitOptDisabled() ? 1U : 0U)),
+        wp_all_unchecked, std::move(guard_bits)};
     auto handle = EncodedStageJitCache().Lookup(key);
     if (!handle) {
       const auto& mem_budget = ProcessMemoryBudget::Global();
@@ -31816,7 +31920,8 @@ std::optional<JitEncodedStage> JitEncodedStage::Compile(
             IrUnit u("tinylamb_encoded_stage");
             CodegenBuilder cb(u);
             if (!cb.EmitEncodedStage(program, read_specs, is_filter,
-                                     kEncStageSym, tier)) {
+                                     kEncStageSym, tier, eff_guards,
+                                     wp_all_unchecked)) {
               return nullptr;
             }
             return u.Compile("tinylamb_encoded_stage", tier);
@@ -31847,13 +31952,13 @@ std::optional<JitEncodedCodecStage> JitEncodedCodecStage::Acquire(
   return std::nullopt;
 }
 std::optional<JitEncodedStage> JitEncodedStage::Lookup(
-    const LambScalar&, std::span<const StageProgram::EncodedReadSpec>,
-    bool) noexcept {
+    const LambScalar&, std::span<const StageProgram::EncodedReadSpec>, bool,
+    const StageInputGuards*) noexcept {
   return std::nullopt;
 }
 std::optional<JitEncodedStage> JitEncodedStage::Compile(
-    const LambScalar&, std::span<const StageProgram::EncodedReadSpec>,
-    bool) noexcept {
+    const LambScalar&, std::span<const StageProgram::EncodedReadSpec>, bool,
+    const StageInputGuards*) noexcept {
   return std::nullopt;
 }
 std::optional<JitWindowStage> JitWindowStage::Acquire() noexcept {

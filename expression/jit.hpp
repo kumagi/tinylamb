@@ -731,13 +731,13 @@ class JitEncodedStage {
  public:
   [[nodiscard]] static std::optional<JitEncodedStage> Lookup(
       const LambScalar& program,
-      std::span<const StageProgram::EncodedReadSpec> read_specs,
-      bool is_filter) noexcept;
+      std::span<const StageProgram::EncodedReadSpec> read_specs, bool is_filter,
+      const StageInputGuards* guards = nullptr) noexcept;
 
   [[nodiscard]] static std::optional<JitEncodedStage> Compile(
       const LambScalar& program,
-      std::span<const StageProgram::EncodedReadSpec> read_specs,
-      bool is_filter) noexcept;
+      std::span<const StageProgram::EncodedReadSpec> read_specs, bool is_filter,
+      const StageInputGuards* guards = nullptr) noexcept;
 
   // Evaluates the compiled encoded stage. Returns `true` on success (storing
   // emitted row count into `*out_count`), or `false` on SQL error/corrupt input
