@@ -5959,7 +5959,6 @@ void InstallDphypJoinCardinalityCallback(
       }
       const bool bl = in_branch_local || n.branch_local;
       const Op op = n.expr.operation;
-      const bool next_apply = in_apply || op == Op::kApply;
       if (n.kids.size() == 2 && n.kids[0] && n.kids[1] && n.expr.predicate &&
           *n.expr.predicate) {
         Opt<JoinKind> jk;
@@ -5971,6 +5970,14 @@ void InstallDphypJoinCardinalityCallback(
           jk = JoinKind::kSemi;
         } else if (op == Op::kAntiJoin) {
           jk = JoinKind::kAnti;
+        } else if (op == Op::kApply && !in_apply &&
+                   !(n.expr.demand_guard && *n.expr.demand_guard) &&
+                   !ExpressionContainsQuery(*n.expr.predicate)) {
+          const auto ajk = static_cast<JoinKind>(n.expr.join_type);
+          if (rd::OneOf(ajk, JoinKind::kLeftOuter, JoinKind::kRightOuter,
+                        JoinKind::kSemi, JoinKind::kAnti)) {
+            jk = ajk;
+          }
         }
         if (jk.has_value()) {
           Strs lr;
@@ -5985,7 +5992,11 @@ void InstallDphypJoinCardinalityCallback(
               rr.push_back(r);
             }
           }
-          if (!lr.empty() && !rr.empty()) {
+          const bool closed_in_base =
+              lr.size() == n.kids[0]->relations.size() &&
+              rr.size() == n.kids[1]->relations.size();
+          if (!lr.empty() && !rr.empty() &&
+              (op != Op::kApply || closed_in_base)) {
             non_inner_ce_joins.push_back(NonInnerCeJoin{
                 .kind = *jk,
                 .lhs_rels = std::move(lr),
@@ -6034,9 +6045,10 @@ void InstallDphypJoinCardinalityCallback(
           }
         }
       }
-      for (const auto& kid : n.kids) {
-        if (kid != nullptr) {
-          self(self, *kid, next_apply, bl);
+      for (size_t i = 0; i < n.kids.size(); ++i) {
+        if (n.kids[i] != nullptr) {
+          const bool kid_apply = in_apply || (op == Op::kApply && i == 1);
+          self(self, *n.kids[i], kid_apply, bl);
         }
       }
     };

@@ -11005,4 +11005,106 @@ TEST_F(OptimizerTest, DphypCeCoversRightOuterMixedInnerEcDedupAndQueryData) {
   EXPECT_EQ(qd_exists.size(), 10U);
 }
 
+TEST_F(OptimizerTest, DphypCePreservesOuterMixedInnerAndApplyEdgeUnderApply) {
+  (void)ExecSqlRows(*rs_,
+                    "CREATE TABLE c2p5_a (id INT64 PRIMARY KEY, k INT64);");
+  (void)ExecSqlRows(*rs_,
+                    "CREATE TABLE c2p5_b (id INT64 PRIMARY KEY, k INT64);");
+  (void)ExecSqlRows(*rs_,
+                    "CREATE TABLE c2p5_c (id INT64 PRIMARY KEY, k INT64);");
+  (void)ExecSqlRows(*rs_,
+                    "CREATE TABLE c2p5_d (id INT64 PRIMARY KEY, k INT64);");
+  for (int i = 1; i <= 20; ++i) {
+    const std::string si = std::to_string(i);
+    (void)ExecSqlRows(*rs_,
+                      "INSERT INTO c2p5_a VALUES (" + si + ", " + si + ");");
+    (void)ExecSqlRows(*rs_, "INSERT INTO c2p5_b VALUES (" + si + ", " +
+                                std::to_string(i * 2) + ");");
+    (void)ExecSqlRows(*rs_,
+                      "INSERT INTO c2p5_c VALUES (" + si + ", " + si + ");");
+    (void)ExecSqlRows(*rs_, "INSERT INTO c2p5_d VALUES (" + si + ", " +
+                                std::to_string(i * 2) + ");");
+  }
+  (void)ExecSqlRows(*rs_, "ANALYZE c2p5_a;");
+  (void)ExecSqlRows(*rs_, "ANALYZE c2p5_b;");
+  (void)ExecSqlRows(*rs_, "ANALYZE c2p5_c;");
+  (void)ExecSqlRows(*rs_, "ANALYZE c2p5_d;");
+
+  // Residual kApply(kSemi) over (a LEFT JOIN b) INNER JOIN c must NOT suppress
+  // mixed_inner_conjs on the outer child `kids[0]`, and must register the
+  // base-rel-closed kApply semi edge into non_inner_ce_joins.
+  {
+    TransactionContext ctx = rs_->BeginContext();
+    auto mk_scan = [](const char* alias, const char* tbl) {
+      return normalize::MakeLogicalNode(
+          cascades::LogicalExpression{
+              .operation = cascades::LogicalOperator::kScan, .table = tbl},
+          {}, {alias});
+    };
+    auto eq = [](const char* r1, const char* c1, const char* r2,
+                 const char* c2) {
+      return BinaryExpressionExp(ColumnValueExp(ColumnName(r1, c1)),
+                                 BinaryOperation::kEquals,
+                                 ColumnValueExp(ColumnName(r2, c2)));
+    };
+    std::vector<std::unique_ptr<normalize::LogicalNode>> lkids;
+    lkids.push_back(mk_scan("a", "c2p5_a"));
+    lkids.push_back(mk_scan("b", "c2p5_b"));
+    auto loj = normalize::MakeLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kOuterJoin,
+            .predicate = eq("a", "k", "b", "k"),
+            .join_type = 0},
+        std::move(lkids), {"a", "b"});
+    std::vector<std::unique_ptr<normalize::LogicalNode>> ikids;
+    ikids.push_back(std::move(loj));
+    ikids.push_back(mk_scan("c", "c2p5_c"));
+    auto inner = normalize::MakeLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kJoin,
+            .predicate = eq("a", "k", "c", "k"),
+            .join_type = 0},
+        std::move(ikids), {"a", "b", "c"});
+    std::vector<std::unique_ptr<normalize::LogicalNode>> akids;
+    akids.push_back(std::move(inner));
+    akids.push_back(mk_scan("d", "c2p5_d"));
+    auto apply = normalize::MakeLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kApply,
+            .table = "c2p5_d",
+            .predicate = eq("a", "k", "d", "k"),
+            .join_type = static_cast<uint8_t>(JoinKind::kSemi),
+            .correlated_columns = {ColumnName("a", "k")}},
+        std::move(akids), {"a", "b", "c", "d"});
+
+    LogicalQuery lq;
+    lq.tree.root = std::move(apply);
+    lq.base_tables = {
+        {"a", "c2p5_a"}, {"b", "c2p5_b"}, {"c", "c2p5_c"}, {"d", "c2p5_d"}};
+    OptimizerOptions opts = OptimizerOptions::Default();
+    opts.disabled_rbo_passes.insert("apply_decorrelate");
+    opts.disabled_rbo_passes.insert("outer_join_reduce_tree");
+    std::set<std::vector<std::string>> seen_oracle;
+    opts.cardinality_oracle =
+        [&](const std::vector<std::string>& rels) -> std::optional<double> {
+      seen_oracle.insert(rels);
+      return std::nullopt;
+    };
+
+    auto res = Optimizer::OptimizeLogical(std::move(lq), ctx, opts);
+    ASSERT_TRUE(res.HasValue()) << res.GetStatus().GetMessage();
+    EXPECT_TRUE(seen_oracle.contains({"a", "b", "c"}))
+        << "Expected mixed inner cut {a,b,c} under kApply kids[0] to query CE";
+    ASSERT_SUCCESS(ctx.Abort());
+  }
+
+  // Also check Optimize(QueryData) with LEFT+INNER join and EXISTS subquery.
+  const auto qd_rows =
+      ExecSqlRows(*rs_,
+                  "SELECT DISTINCT ON (a.id) a.id FROM c2p5_a a "
+                  "LEFT JOIN c2p5_b b ON a.k = b.k JOIN c2p5_c c ON a.k = c.k "
+                  "WHERE EXISTS (SELECT 1 FROM c2p5_d d WHERE d.k = a.k);");
+  EXPECT_EQ(qd_rows.size(), 10U);
+}
+
 }  // namespace tinylamb
