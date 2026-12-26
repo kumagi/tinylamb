@@ -879,6 +879,42 @@ std::optional<slot_t> ResolveColumnSlot(const Expression& expr,
   return v;
 }
 
+// Appends the next group key column of `raw` to `canonical`, the only form
+// PipelineGroupTable may hash and store. Once one column needs its source case,
+// `display` (when non-null) receives the full output key.
+void AppendCanonicalGroupKey(const Value& raw, size_t key_count,
+                             std::vector<Value>* canonical,
+                             std::vector<Value>* display, bool* has_display) {
+  Value canon = CanonicalGroupAggValue(raw);
+  if (display != nullptr) {
+    const bool keep_orig = ValueNeedsCasePreservation(raw);
+    if (keep_orig && !*has_display) {
+      *has_display = true;
+      display->reserve(key_count);
+      display->assign(canonical->begin(), canonical->end());
+    }
+    if (*has_display) {
+      display->push_back(keep_orig ? CanonicalDisplayValue(raw) : canon);
+    }
+  }
+  canonical->push_back(std::move(canon));
+}
+
+// Bytes one group retains for its key: the canonical row, plus the display row
+// and its map entry when the group keeps one.
+[[nodiscard]] size_t GroupKeyMemoryBytes(const Row& canonical,
+                                         const Row* display) noexcept {
+  return EstimateRowMemoryBytes(canonical) +
+         (display != nullptr ? EstimateRowMemoryBytes(*display) + 64 : 0);
+}
+
+[[nodiscard]] size_t GroupKeyMemoryBytes(const PipelineGroupTable& table,
+                                         size_t gid) {
+  return GroupKeyMemoryBytes(table.Key(gid), table.HasDisplayKey(gid)
+                                                 ? &table.DisplayKey(gid)
+                                                 : nullptr);
+}
+
 Status ExtractCanonicalKeysImpl(
     const Row& row, const Schema& schema,
     const std::vector<Expression>& group_keys,
@@ -901,23 +937,9 @@ Status ExtractCanonicalKeysImpl(
                        EvalRowExpression(group_keys[i], schema, row));
       v = std::move(eval_val);
     }
-    const bool keep_orig =
-        display_out != nullptr && ValueNeedsCasePreservation(v);
-    Value canon = CanonicalGroupAggValue(v);
-    if (display_out != nullptr) {
-      if (keep_orig && !has_diff) {
-        has_diff = true;
-        display_out->values_.reserve(group_keys.size());
-        for (size_t j = 0; j < i; ++j) {
-          display_out->values_.push_back(canonical_out->values_[j]);
-        }
-      }
-      if (has_diff) {
-        display_out->values_.push_back(keep_orig ? CanonicalDisplayValue(v)
-                                                 : canon);
-      }
-    }
-    canonical_out->values_.push_back(std::move(canon));
+    AppendCanonicalGroupKey(
+        v, group_keys.size(), &canonical_out->values_,
+        display_out != nullptr ? &display_out->values_ : nullptr, &has_diff);
   }
   if (has_display_diff_out != nullptr) {
     *has_display_diff_out = has_diff;
@@ -2656,21 +2678,8 @@ class
     std::vector<Value> display_vals;
     bool has_display = false;
     for (size_t i = 0; i < gcnt; ++i) {
-      const Value& raw_val = packed[i];
-      const bool keep_orig = ValueNeedsCasePreservation(raw_val);
-      Value canon = CanonicalGroupAggValue(raw_val);
-      if (keep_orig && !has_display) {
-        has_display = true;
-        display_vals.reserve(gcnt);
-        for (size_t j = 0; j < i; ++j) {
-          display_vals.push_back(key_vals[j]);
-        }
-      }
-      if (has_display) {
-        display_vals.push_back(keep_orig ? CanonicalDisplayValue(raw_val)
-                                         : canon);
-      }
-      key_vals.push_back(std::move(canon));
+      AppendCanonicalGroupKey(packed[i], gcnt, &key_vals, &display_vals,
+                              &has_display);
     }
     ASSIGN_OR_RETURN(size_t, gid,
                      table->FindOrCreateWithDisplay(
@@ -10737,6 +10746,9 @@ Status OocGroupAggSink::DemoteGroupJoinToAggTable() {
   const size_t na = aggregates_.size();
   size_t new_mem = 0;
   std::vector<Value> key_vals(ng);
+  Row key;
+  Row display_key;
+  std::string merge_blob;
   for (size_t slot = 0; slot < group_join_touched_.size(); ++slot) {
     if (group_join_touched_[slot] == 0) continue;
     if ((slot & 4095U) == 0) {
@@ -10752,16 +10764,48 @@ Status OocGroupAggSink::DemoteGroupJoinToAggTable() {
     } else {
       std::fill(key_vals.begin(), key_vals.end(), Value());
     }
-    ASSIGN_OR_RETURN(size_t, gid, agg_table_->FindOrCreate(key_vals));
+    // Build cells keep their source bytes. Rows that arrive after this
+    // demotion look groups up by the canonical key, so store that form.
+    key.values_.clear();
+    display_key.values_.clear();
+    bool has_display = false;
+    for (size_t k = 0; k < ng; ++k) {
+      Value& raw = key_vals[k];
+      if (raw.type == VT::kVarChar && raw.Collation() == 0 &&
+          group_key_slots_[k].has_value() &&
+          *group_key_slots_[k] < input_schema_.ColumnCount()) {
+        // Join output tiles tag cells with the column collation.
+        (void)raw.SetCollation(
+            input_schema_.GetColumn(*group_key_slots_[k]).GetCollation());
+      }
+      AppendCanonicalGroupKey(raw, ng, &key.values_, &display_key.values_,
+                              &has_display);
+    }
+    const size_t old_groups = agg_table_->size();
+    ASSIGN_OR_RETURN(
+        size_t, gid,
+        agg_table_->FindOrCreateWithDisplay(
+            key.values_, has_display ? &display_key.values_ : nullptr));
+    const bool inserted = agg_table_->size() > old_groups;
     const uint8_t* rec = group_join_state_->GroupPtr(slot);
     for (size_t a = 0; a < na; ++a) {
       if (aggregates_[a] == nullptr) continue;
       ASSIGN_OR_RETURN(AggAcc*, dst, agg_table_->StateFor(gid, a));
+      if (inserted) {
+        RETURN_IF_FAIL(
+            group_join_state_->CopyFieldToAggAcc(rec, a, aggregates_[a], dst));
+        continue;
+      }
+      // Build keys the join index keeps apart can still be one group.
+      AggAcc src(aggregates_[a], shapes_[a]);
       RETURN_IF_FAIL(
-          group_join_state_->CopyFieldToAggAcc(rec, a, aggregates_[a], dst));
+          group_join_state_->CopyFieldToAggAcc(rec, a, aggregates_[a], &src));
+      RETURN_IF_FAIL(MergeAccumulatorDirect(dst, src, shapes_[a], &merge_blob));
     }
-    new_mem += EstimateAggGroupCost(
-        EstimateRowMemoryBytes(agg_table_->Key(gid)), aggregates_, 80);
+    if (inserted) {
+      new_mem += EstimateAggGroupCost(GroupKeyMemoryBytes(*agg_table_, gid),
+                                      aggregates_, 80);
+    }
   }
   ReleaseGroupJoinState();
   if (grant_cache_.has_value() && new_mem > 0 &&
@@ -18331,11 +18375,10 @@ Status OocGroupAggSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
       }
     };
 
+    Row key;
+    Row display_key;
     size_t surrogate_fallback_idx = 0;
     if (surrogate_active_) {
-      const auto* sdim =
-          static_cast<const OocHashJoinContext::SurrogateDimTable*>(
-              surrogate_dim_holder_.get());
       const std::span<const uint32_t> batch_ids =
           surrogate_probe_src_->LastBatchSurrogateIds(surrogate_worker_id_);
       constexpr uint32_t kEmptySlot = std::numeric_limits<uint32_t>::max();
@@ -18360,9 +18403,16 @@ Status OocGroupAggSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
           bool created_new_group = false;
           bool grant_exhausted = false;
           if (gid == kEmptySlot) {
-            const Row& restored_key = sdim->ValueForId(id);
+            // The dictionary stores source bytes of the first build row,
+            // which this join may never have matched. Take the key from the
+            // joined row, exactly as the row path below does.
+            bool has_display = false;
+            RETURN_IF_FAIL(ExtractCanonicalGroupKeys(
+                input.RowAt(static_cast<uint32_t>(idx)), &key, &display_key,
+                &has_display));
             const size_t est_cost = EstimateAggGroupCost(
-                EstimateRowMemoryBytes(restored_key), aggregates_, 64);
+                GroupKeyMemoryBytes(key, has_display ? &display_key : nullptr),
+                aggregates_, 64);
             const bool reserved =
                 !grant_cache_.has_value() || grant_cache_->Reserve(est_cost);
             if ((!reserved || would_exceed_for(est_cost)) &&
@@ -18377,12 +18427,15 @@ Status OocGroupAggSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
               break;
             }
             grant_exhausted = !reserved;
+            const size_t old_groups = agg_table_->size();
             size_t created_gid = 0;
             RETURN_IF_FAIL(RunAllocSafeWithRollback(
                 [&]() -> Status {
                   ASSIGN_OR_RETURN(
                       size_t, cgid,
-                      agg_table_->FindOrCreate(restored_key.values_));
+                      agg_table_->FindOrCreateWithDisplay(
+                          key.values_,
+                          has_display ? &display_key.values_ : nullptr));
                   created_gid = cgid;
                   return Status::kSuccess;
                 },
@@ -18393,10 +18446,14 @@ Status OocGroupAggSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
                 }));
             gid = static_cast<uint32_t>(created_gid);
             surrogate_slot_to_gid_[id] = gid;
-            ChargeMemBytes(est_cost);
-            ++surrogate_groups_created_;
-            created_new_group = true;
-            ObserveOocPeakMemory(mem_bytes_, &last_reported_peak_bytes_);
+            created_new_group = agg_table_->size() > old_groups;
+            if (created_new_group) {
+              ChargeMemBytes(est_cost);
+              ++surrogate_groups_created_;
+              ObserveOocPeakMemory(mem_bytes_, &last_reported_peak_bytes_);
+            } else if (reserved && grant_cache_.has_value()) {
+              grant_cache_->Release(est_cost);
+            }
           }
           const size_t distinct_before = group_distinct_bytes(gid);
           RETURN_IF_FAIL(agg_table_->Accumulate(
@@ -18607,8 +18664,6 @@ Status OocGroupAggSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
       }
     }
 
-    Row key;
-    Row display_key;
     for (size_t idx = surrogate_fallback_idx; idx < active_rows; ++idx) {
       if (idx > 0 && (idx & 4095U) == 0) {
         RETURN_IF_FAIL(CheckOocCancel(ctx));
