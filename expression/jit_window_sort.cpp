@@ -1664,8 +1664,8 @@ bool CodegenBuilder::EmitWindowKernel(JitWindowStage::Kernel kernel,
     const size_t st_bytes =
         is_dbl_scan ? sizeof(WindowDoubleState) : sizeof(WindowDabaState);
     const char* sym = kWinKernelSyms[(is_dbl_scan ? 4U : 8U) + frame_slot];
-    LFn* fn =
-        OpenDescFn(u.i64, sym, is_bounded ? 0U : sizeof(Desc), tier, st_bytes);
+    LFn* fn = OpenDescFn(u.i64, sym, is_bounded ? 0U : sizeof(Desc), tier,
+                         st_bytes, /*deref_state=*/!is_bounded);
     Val* darg = fn->getArg(0);
     Val* st = fn->getArg(1);
     auto field = [&](auto Desc::* m) { return DescField(darg, m); };
@@ -2050,6 +2050,189 @@ bool CodegenBuilder::EmitWindowKernel(JitWindowStage::Kernel kernel,
         u.Store(v, FieldPtr(sp, &WindowRingSlot::val));
         u.Store(c, FieldPtr(sp, &WindowRingSlot::nn));
       };
+      // Outline the active DABA step (`wlo < whi`) into a `noinline` internal
+      // helper returning `{bits, tag}` (`0`=bail, `1`=null, `2`=ok) so the
+      // outer row loop does not spill its induction/bound/descriptor state
+      // across `ws.push` and `ws.pop`, and the step does not carry `rel`.
+      Ty* step_ret_ty =
+          llvm::StructType::get(*u.ctx, {u.i64, u.i64}, /*isPacked=*/false);
+      auto pack_step = [&](Val* bits, Val* tag) {
+        Val* s0 =
+            u.b.CreateInsertValue(llvm::PoisonValue::get(step_ret_ty), bits, 0);
+        return u.b.CreateInsertValue(s0, tag, 1);
+      };
+      LFn* step_fn = u.CreateFn(step_ret_ty, {u.ptr, u.ptr, u.i64, u.i64},
+                                is_dbl_scan ? "ws.dbl.step" : "ws.daba.step");
+      step_fn->setLinkage(llvm::GlobalValue::InternalLinkage);
+      step_fn->setCallingConv(llvm::CallingConv::Fast);
+      step_fn->addFnAttr(Attr::NoInline);
+      step_fn->addFnAttr(Attr::NoUnwind);
+      step_fn->addFnAttr(Attr::WillReturn);
+      if (tier != JitCompileTier::kTierD) {
+        AddNoCaptureParamAttr(step_fn, 0U);
+        step_fn->addParamAttr(0U, Attr::ReadOnly);
+        AddNoCaptureParamAttr(step_fn, 1U);
+        step_fn->addParamAttr(1U, Attr::NoAlias);
+      }
+      {
+        BB* saved_bb = CurBB(u);
+        LFn* saved_fn = fn;
+        BB* saved_bail = bail;
+        Val *saved_darg = darg, *saved_st = st;
+        vector<const Val*> saved_in, saved_front, saved_back, saved_out;
+        in_bases.swap(saved_in);
+        front_bases.swap(saved_front);
+        back_bases.swap(saved_back);
+        out_bits_bases.swap(saved_out);
+        fn = step_fn;
+        darg = step_fn->getArg(0);
+        st = step_fn->getArg(1);
+        Val* swlo = step_fn->getArg(2);
+        Val* swhi = step_fn->getArg(3);
+        u.Entry(step_fn);
+        bail = u.BB(step_fn, "ws.sbail");
+        Val* prev_hi =
+            ld_st(&WindowDoubleState::win_hi, &WindowDabaState::win_hi);
+        EmitIfThen(u, u.Ult(prev_hi, swlo), "ws.jmp", [&] {
+          st_st(swlo, &WindowDoubleState::win_lo, &WindowDabaState::win_lo);
+          st_st(swlo, &WindowDoubleState::win_hi, &WindowDabaState::win_hi);
+          st_st(u.I64(0), &WindowDoubleState::front_len,
+                &WindowDabaState::front_len);
+          st_st(u.I64(0), &WindowDoubleState::back_len,
+                &WindowDabaState::back_len);
+          st_st(u.I64(0), &WindowDoubleState::back_sum_bits,
+                &WindowDabaState::back_bits);
+          st_st(u.I64(0), &WindowDoubleState::back_cnt,
+                &WindowDabaState::has_back);
+        });
+        Val* hi0 = ld_st(&WindowDoubleState::win_hi, &WindowDabaState::win_hi);
+        Val* bl0 =
+            ld_st(&WindowDoubleState::back_len, &WindowDabaState::back_len);
+        Val* bv0 = ld_st(&WindowDoubleState::back_sum_bits,
+                         &WindowDabaState::back_bits);
+        Val* bc0 =
+            ld_st(&WindowDoubleState::back_cnt, &WindowDabaState::has_back);
+        // Scope `vals`/`nulls`/`back`/`front` and mode flags to their
+        // respective sub-loops without carrying `lo0`/`fl0` across `ws.push`.
+        vals = push_v(field(&Desc::vals), in_bases);
+        nulls = push_v(field(&Desc::nulls), in_bases);
+        Val* push_back = ld_back();
+        Val* p_sub = is_dbl_scan ? nullptr : ld_subkind();
+        ext_is_dbl = is_dbl_scan ? nullptr : Uge(u, p_sub, u.I64(2));
+        ext_is_max =
+            is_dbl_scan ? nullptr : u.Ne(u.And(p_sub, u.I64(1)), u.I64(0));
+        const auto pushed = EmitLoopRegion<1U>(
+            fn, hi0, swhi, {bl0, bv0, bc0}, "ws.push",
+            [&](Val* idx, const auto& ps) -> vector<Val*> {
+              auto [ev, ec] = read_elem(idx);
+              if (is_dbl_scan) {
+                Val* ok_fin =
+                    u.Or(u.Eq(ec, u.I64(0)),
+                         u.And(get_allow_ts(), EmitIsFiniteBits(u, ev)));
+                require(ok_fin);
+              }
+              store_slot(push_back, ps[0], ev, ec);
+              auto [nbv, nbc] = merge_lr(ps[1], ps[2], ev, ec);
+              return {u.Add(ps[0], u.I64(1)), nbv, nbc};
+            },
+            /*nuw_step=*/true, /*disable_vec_unroll=*/true);
+        st_st(swhi, &WindowDoubleState::win_hi, &WindowDabaState::win_hi);
+        vals = nullptr;
+        nulls = nullptr;
+        Val* lo0 = ld_st(&WindowDoubleState::win_lo, &WindowDabaState::win_lo);
+        Val* fl0 =
+            ld_st(&WindowDoubleState::front_len, &WindowDabaState::front_len);
+        Val* pop_back = ld_back();
+        Val* b_front = ld_front();
+        const auto popped = EmitLoopRegion<1U>(
+            fn, lo0, swlo, {fl0, pushed[0], pushed[1], pushed[2]}, "ws.pop",
+            [&](Val*, const auto& ps) -> vector<Val*> {
+              BB* pp = CurBB(u);
+              BB* flip_h = u.BB(fn, "ws.fh");
+              BB* flip_b = u.BB(fn, "ws.fb");
+              BB* flip_d = u.BB(fn, "ws.fd");
+              CBr(u, u.Eq(ps[0], u.I64(0)), flip_h, flip_d);
+              SetIP(u, flip_h);
+              auto* ffl = u.b.CreatePHI(u.i64, 2);
+              auto* fbl = u.b.CreatePHI(u.i64, 2);
+              ffl->addIncoming(u.I64(0), pp);
+              fbl->addIncoming(ps[1], pp);
+              CBr(u, u.Ne(fbl, u.I64(0)), flip_b, flip_d);
+              SetIP(u, flip_b);
+              Val* fbl1 = u.Sub(fbl, u.I64(1));
+              auto [cv, cc] = load_slot(pop_back, fbl1);
+              BB* fm_go = u.BB(fn, "ws.fmg");
+              BB* fm_j = u.BB(fn, "ws.fmj");
+              BB* fm_pre = CurBB(u);
+              CBr(u, u.Ne(ffl, u.I64(0)), fm_go, fm_j);
+              SetIP(u, fm_go);
+              auto [fv, fc] = load_slot(b_front, u.Sub(ffl, u.I64(1)));
+              auto [mv, mc] = merge_lr(cv, cc, fv, fc);
+              BB* fm_end = CurBB(u);
+              Br(u, fm_j);
+              SetIP(u, fm_j);
+              Val* sv = u.Phi2(u.i64, cv, fm_pre, mv, fm_end);
+              Val* sc = u.Phi2(u.i64, cc, fm_pre, mc, fm_end);
+              store_slot(b_front, ffl, sv, sc);
+              ffl->addIncoming(u.Add(ffl, u.I64(1)), fm_j);
+              fbl->addIncoming(fbl1, fm_j);
+              Br(u, flip_h);
+              SetIP(u, flip_d);
+              Val* nfl = u.Phi2(u.i64, ps[0], pp, ffl, flip_h);
+              Val* nbl = u.Phi2(u.i64, ps[1], pp, u.I64(0), flip_h);
+              Val* nbv = u.Phi2(u.i64, ps[2], pp, u.I64(0), flip_h);
+              Val* nbc = u.Phi2(u.i64, ps[3], pp, u.I64(0), flip_h);
+              return {u.Sub(nfl, u.I64(1)), nbl, nbv, nbc};
+            },
+            /*nuw_step=*/true, /*disable_vec_unroll=*/true);
+        st_st(swlo, &WindowDoubleState::win_lo, &WindowDabaState::win_lo);
+        st_st(popped[0], &WindowDoubleState::front_len,
+              &WindowDabaState::front_len);
+        st_st(popped[1], &WindowDoubleState::back_len,
+              &WindowDabaState::back_len);
+        st_st(popped[2], &WindowDoubleState::back_sum_bits,
+              &WindowDabaState::back_bits);
+        st_st(popped[3], &WindowDoubleState::back_cnt,
+              &WindowDabaState::has_back);
+        BB* qp = CurBB(u);
+        BB* qf = u.BB(fn, "ws.qf");
+        BB* qj = u.BB(fn, "ws.qj");
+        CBr(u, u.Ne(popped[0], u.I64(0)), qf, qj);
+        SetIP(u, qf);
+        auto [fv, fc] = load_slot(b_front, u.Sub(popped[0], u.I64(1)));
+        auto [mv, mc] = merge_lr(fv, fc, popped[2], popped[3]);
+        BB* qf_end = CurBB(u);
+        Br(u, qj);
+        SetIP(u, qj);
+        allow_ts = nullptr;
+        ext_is_dbl = nullptr;
+        ext_is_max = nullptr;
+        Val* qv = u.Phi2(u.i64, popped[2], qp, mv, qf_end);
+        Val* qc = u.Phi2(u.i64, popped[3], qp, mc, qf_end);
+        auto [abits, anl] = finalize_val(qv, qc, BFalse(u));
+        Ret(u, pack_step(abits, u.Sel(anl, u.I64(1), u.I64(2))));
+        SetIP(u, bail);
+        Ret(u, pack_step(u.I64(0), u.I64(0)));
+        if (tier != JitCompileTier::kTierD) {
+          TagDisjointMemOps(step_fn,
+                            is_dbl_scan ? "tinylamb.win_double.step"
+                                        : "tinylamb.win_daba.step",
+                            {{"desc", {darg}},
+                             {"state", {st}},
+                             {"in", std::move(in_bases)},
+                             {"front", std::move(front_bases)},
+                             {"back", std::move(back_bases)}});
+        }
+        fn = saved_fn;
+        bail = saved_bail;
+        darg = saved_darg;
+        st = saved_st;
+        in_bases.swap(saved_in);
+        front_bases.swap(saved_front);
+        back_bases.swap(saved_back);
+        out_bits_bases.swap(saved_out);
+        SetIP(u, saved_bb);
+      }
       (void)emit_bitmask_loop(
           fn, rel_lo, rel_hi, out_nulls, u.I64(0), {}, "ws.rb",
           [&](Val* rel, const vector<Val*>&) -> pair<Val*, vector<Val*>> {
@@ -2063,121 +2246,12 @@ bool CodegenBuilder::EmitWindowKernel(JitWindowStage::Kernel kernel,
             BB* b_j = u.BB(fn, "ws.dj");
             CBr(u, u.Ult(wlo, whi), b_act, b_j);
             SetIP(u, b_act);
-            Val* prev_lo =
-                ld_st(&WindowDoubleState::win_lo, &WindowDabaState::win_lo);
-            Val* prev_hi =
-                ld_st(&WindowDoubleState::win_hi, &WindowDabaState::win_hi);
-            Val* jump = u.Ult(prev_hi, wlo);
-            Val* lo0 = u.Sel(jump, wlo, prev_lo);
-            Val* hi0 = u.Sel(jump, wlo, prev_hi);
-            Val* fl0 = u.Sel(jump, u.I64(0),
-                             ld_st(&WindowDoubleState::front_len,
-                                   &WindowDabaState::front_len));
-            Val* bl0 = u.Sel(jump, u.I64(0),
-                             ld_st(&WindowDoubleState::back_len,
-                                   &WindowDabaState::back_len));
-            Val* bv0 = u.Sel(jump, u.I64(0),
-                             ld_st(&WindowDoubleState::back_sum_bits,
-                                   &WindowDabaState::back_bits));
-            Val* bc0 = u.Sel(jump, u.I64(0),
-                             ld_st(&WindowDoubleState::back_cnt,
-                                   &WindowDabaState::has_back));
-            // Scope `vals`/`nulls`/`back`/`front` and mode flags to their
-            // respective conditional `b_act` sub-loops (without keeping
-            // `allow_ts` or `back` live across both `ws.push` and `ws.pop`).
-            vals = push_v(field(&Desc::vals), in_bases);
-            nulls = push_v(field(&Desc::nulls), in_bases);
-            Val* push_back = ld_back();
-            Val* p_sub = is_dbl_scan ? nullptr : ld_subkind();
-            ext_is_dbl = is_dbl_scan ? nullptr : Uge(u, p_sub, u.I64(2));
-            ext_is_max =
-                is_dbl_scan ? nullptr : u.Ne(u.And(p_sub, u.I64(1)), u.I64(0));
-            const auto pushed = EmitLoopRegion<1U>(
-                fn, hi0, whi, {bl0, bv0, bc0}, "ws.push",
-                [&](Val* idx, const auto& ps) -> vector<Val*> {
-                  auto [ev, ec] = read_elem(idx);
-                  if (is_dbl_scan) {
-                    Val* ok_fin =
-                        u.Or(u.Eq(ec, u.I64(0)),
-                             u.And(get_allow_ts(), EmitIsFiniteBits(u, ev)));
-                    require(ok_fin);
-                  }
-                  store_slot(push_back, ps[0], ev, ec);
-                  auto [nbv, nbc] = merge_lr(ps[1], ps[2], ev, ec);
-                  return {u.Add(ps[0], u.I64(1)), nbv, nbc};
-                },
-                /*nuw_step=*/true, /*disable_vec_unroll=*/true);
-            vals = nullptr;
-            nulls = nullptr;
-            Val* pop_back = ld_back();
-            Val* b_front = ld_front();
-            const auto popped = EmitLoopRegion<1U>(
-                fn, lo0, wlo, {fl0, pushed[0], pushed[1], pushed[2]}, "ws.pop",
-                [&](Val*, const auto& ps) -> vector<Val*> {
-                  BB* pp = CurBB(u);
-                  BB* flip_h = u.BB(fn, "ws.fh");
-                  BB* flip_b = u.BB(fn, "ws.fb");
-                  BB* flip_d = u.BB(fn, "ws.fd");
-                  CBr(u, u.Eq(ps[0], u.I64(0)), flip_h, flip_d);
-                  SetIP(u, flip_h);
-                  auto* ffl = u.b.CreatePHI(u.i64, 2);
-                  auto* fbl = u.b.CreatePHI(u.i64, 2);
-                  ffl->addIncoming(u.I64(0), pp);
-                  fbl->addIncoming(ps[1], pp);
-                  CBr(u, u.Ne(fbl, u.I64(0)), flip_b, flip_d);
-                  SetIP(u, flip_b);
-                  Val* fbl1 = u.Sub(fbl, u.I64(1));
-                  auto [cv, cc] = load_slot(pop_back, fbl1);
-                  BB* fm_go = u.BB(fn, "ws.fmg");
-                  BB* fm_j = u.BB(fn, "ws.fmj");
-                  BB* fm_pre = CurBB(u);
-                  CBr(u, u.Ne(ffl, u.I64(0)), fm_go, fm_j);
-                  SetIP(u, fm_go);
-                  auto [fv, fc] = load_slot(b_front, u.Sub(ffl, u.I64(1)));
-                  auto [mv, mc] = merge_lr(cv, cc, fv, fc);
-                  BB* fm_end = CurBB(u);
-                  Br(u, fm_j);
-                  SetIP(u, fm_j);
-                  Val* sv = u.Phi2(u.i64, cv, fm_pre, mv, fm_end);
-                  Val* sc = u.Phi2(u.i64, cc, fm_pre, mc, fm_end);
-                  store_slot(b_front, ffl, sv, sc);
-                  ffl->addIncoming(u.Add(ffl, u.I64(1)), fm_j);
-                  fbl->addIncoming(fbl1, fm_j);
-                  Br(u, flip_h);
-                  SetIP(u, flip_d);
-                  Val* nfl = u.Phi2(u.i64, ps[0], pp, ffl, flip_h);
-                  Val* nbl = u.Phi2(u.i64, ps[1], pp, u.I64(0), flip_h);
-                  Val* nbv = u.Phi2(u.i64, ps[2], pp, u.I64(0), flip_h);
-                  Val* nbc = u.Phi2(u.i64, ps[3], pp, u.I64(0), flip_h);
-                  return {u.Sub(nfl, u.I64(1)), nbl, nbv, nbc};
-                },
-                /*nuw_step=*/true, /*disable_vec_unroll=*/true);
-            st_st(wlo, &WindowDoubleState::win_lo, &WindowDabaState::win_lo);
-            st_st(whi, &WindowDoubleState::win_hi, &WindowDabaState::win_hi);
-            st_st(popped[0], &WindowDoubleState::front_len,
-                  &WindowDabaState::front_len);
-            st_st(popped[1], &WindowDoubleState::back_len,
-                  &WindowDabaState::back_len);
-            st_st(popped[2], &WindowDoubleState::back_sum_bits,
-                  &WindowDabaState::back_bits);
-            st_st(popped[3], &WindowDoubleState::back_cnt,
-                  &WindowDabaState::has_back);
-            BB* qp = CurBB(u);
-            BB* qf = u.BB(fn, "ws.qf");
-            BB* qj = u.BB(fn, "ws.qj");
-            CBr(u, u.Ne(popped[0], u.I64(0)), qf, qj);
-            SetIP(u, qf);
-            auto [fv, fc] = load_slot(b_front, u.Sub(popped[0], u.I64(1)));
-            auto [mv, mc] = merge_lr(fv, fc, popped[2], popped[3]);
-            BB* qf_end = CurBB(u);
-            Br(u, qj);
-            SetIP(u, qj);
-            allow_ts = nullptr;
-            ext_is_dbl = nullptr;
-            ext_is_max = nullptr;
-            Val* qv = u.Phi2(u.i64, popped[2], qp, mv, qf_end);
-            Val* qc = u.Phi2(u.i64, popped[3], qp, mc, qf_end);
-            auto [abits, anl] = finalize_val(qv, qc, BFalse(u));
+            auto* call = u.b.CreateCall(step_fn, {darg, st, wlo, whi});
+            call->setCallingConv(llvm::CallingConv::Fast);
+            Val* abits = Ev(u, call, 0);
+            Val* atag = Ev(u, call, 1);
+            require(u.Ne(atag, u.I64(0)));
+            Val* anl = u.Eq(atag, u.I64(1));
             BB* b_act_end = CurBB(u);
             Br(u, b_j);
             SetIP(u, b_j);

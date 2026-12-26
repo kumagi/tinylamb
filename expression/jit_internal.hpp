@@ -1685,7 +1685,8 @@ class CodegenBuilder {
   // Opens a kernel over a read-only descriptor and, when `state_bytes > 0`, a
   // disjoint read-modify-write state record.
   LFn* OpenDescFn(Ty* ret, string_view name, size_t desc_bytes,
-                  JitCompileTier tier, size_t state_bytes = 0);
+                  JitCompileTier tier, size_t state_bytes = 0,
+                  bool deref_state = true);
   // Appends (`row`, `build`) at cursor `n` when `keep`; returns the next
   // cursor. `build_out` is nullptr for no build column, and may be null at run
   // time when `build_optional`.

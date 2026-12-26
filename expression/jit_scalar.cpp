@@ -1702,7 +1702,47 @@ void CodegenBuilder::EmitStage(
           BB* fast_end = CurBB(u);
           CBr(u, fast_ok, join_bb, fb_bb, u.LikelyWeights());
 
+          bool deopt_num_fb =
+              is_num_arith && (is_single_hot || is_single_warm) &&
+              !is_any_agg && !filter && !packed && !is_escape_region;
+          if (deopt_num_fb) {
+            size_t num_arith_ops = 0;
+            for (size_t i = 0; i < program.code.size(); ++i) {
+              if (!needed.empty() && needed[i] == 0U) continue;
+              const auto& ci = program.code[i];
+              if (ci.kind == kBinary && ci.type == VT::kNumeric &&
+                  (ci.op == BO::kAdd || ci.op == BO::kSubtract ||
+                   ci.op == BO::kMultiply)) {
+                ++num_arith_ops;
+              }
+            }
+            deopt_num_fb = num_arith_ops >= 2U;
+          }
           SetIP(u, fb_bb);
+          if (deopt_num_fb) {
+            // Chained Numeric128 arithmetic keeps 6+ GPRs live per inline
+            // fallback; deopt to Tier C0 (UINT64_MAX - 1) on the rare
+            // overflow/wide-scale path instead of spilling in the hot loop.
+            Ret(u, u.I64(UINT64_MAX - 1ULL));
+            SetIP(u, join_bb);
+            Val* b_phi =
+                EmitPhi(u, u.i64, {{u.I64(0), skip_bb}, {fast_bits, fast_end}},
+                        "num.bits");
+            Val* c_phi =
+                EmitPhi(u, u.i64, {{u.I64(3), skip_bb}, {u.I64(0), fast_end}},
+                        "num.code");
+            dec = DecReg{
+                EmitPhi(u, u.i128, {{zero128, skip_bb}, {fast_v128, fast_end}},
+                        "num.v"),
+                EmitPhi(u, u.i64, {{u.I64(0), skip_bb}, {fast_sc, fast_end}},
+                        "num.sc"),
+                std::nullopt, nullptr, nullptr};
+            failed = child_failed;
+            value = {b_phi, u.Eq(c_phi, u.I64(3)), false};
+            note_uncaught(id, failed);
+            values.push_back({value, failed, dec});
+            continue;
+          }
           const auto [l_hi, l_lo, l_sc6] = unpack_dec_args(*ldec);
           const auto [r_hi, r_lo, r_sc6] = unpack_dec_args(*rdec);
           const BO fb_op = (is_num_cmp && LambScalar::IsDistinct(inst.op))
@@ -8074,9 +8114,15 @@ void CodegenBuilder::EmitStage(
         }
       }
     }
-    Val* fg_td = fg_ptr(offsetof(FgDesc, table));
+    // When star-join probes precede aggregation, or a dense key is nullable
+    // (so `table` is only read inside `fg.dn.{t,f}`), defer `table` /
+    // `direct_key` / `dense_{base,span}` loads to avoid spilling in prologue.
+    Val* fg_td = (k_star == 0U && (!grouped->is_dense || fg_assume_nn ||
+                                   !grouped->keys[0].nullable))
+                     ? fg_ptr(offsetof(FgDesc, table))
+                     : nullptr;
     vector<Val*> fg_dk_v(ng, nullptr), fg_dk_n(ng, nullptr);
-    if (grouped->is_dense) {
+    if (k_star == 0U && grouped->is_dense) {
       for (size_t k = 0; k < ng; ++k) {
         if (grouped->keys[k].expr_index ==
             JitInt64Kernels::StageGroupKeyBinding::kDirectInput) {
@@ -8086,7 +8132,8 @@ void CodegenBuilder::EmitStage(
       }
     }
     Val *fg_dense_base = nullptr, *fg_dense_span = nullptr;
-    if (grouped->is_dense && (fg_assume_nn || !grouped->keys[0].nullable)) {
+    if (k_star == 0U && grouped->is_dense &&
+        (fg_assume_nn || !grouped->keys[0].nullable)) {
       fg_dense_base = ld_in(u.i64, fg_td, offsetof(FgTab, dense_base));
       fg_dense_span = ld_in(u.i64, fg_td, offsetof(FgTab, dense_span));
     }
@@ -8283,18 +8330,22 @@ void CodegenBuilder::EmitStage(
             .ht_upsert_hit = [&](const StageProgram::Op&, RegionValueEnv& env) {
               BB* hit_bb = u.BB(fn, "fg.hit");
               BB* miss_bb = u.BB(fn, "fg.miss");
-              Val* td = fg_td;
+              auto get_td = [&] {
+                return fg_td ? fg_td : fg_ptr(offsetof(FgDesc, table));
+              };
               if (grouped->is_dense) {
                 Val* k0 = env.keys[0];
                 Val* is_n = u.Ne(env.key_null_mask, CInt(i16_ty, 0));
                 env.gid = u.IfElse(
                     is_n, "fg.dn",
                     [&]() -> Val* {
-                      return Trunc(
-                          u, ld_in(u.i64, td, offsetof(FgTab, dense_null_gid)),
-                          u.i32);
+                      return Trunc(u,
+                                   ld_in(u.i64, get_td(),
+                                         offsetof(FgTab, dense_null_gid)),
+                                   u.i32);
                     },
                     [&]() -> Val* {
+                      Val* td = get_td();
                       Val* base =
                           fg_dense_base
                               ? fg_dense_base
@@ -8304,8 +8355,7 @@ void CodegenBuilder::EmitStage(
                               ? fg_dense_span
                               : ld_in(u.i64, td, offsetof(FgTab, dense_span));
                       Val* off = u.Sub(k0, base);
-                      Val* in_rng = u.And(u.b.CreateICmpSGE(k0, base),
-                                          u.Ult(off, span_v));
+                      Val* in_rng = u.Ult(off, span_v);
                       return u.IfElse(
                           in_rng, "fg.dr",
                           [&]() -> Val* {
@@ -8319,6 +8369,7 @@ void CodegenBuilder::EmitStage(
                 CBr(u, u.Eq(env.gid, u.I32(UINT32_MAX)), miss_bb, hit_bb,
                     u.UnlikelyWeights());
               } else {
+                Val* td = get_td();
                 Val* buckets = ld_in(u.ptr, td, offsetof(FgTab, buckets));
                 Val* bmask = ld_in(u.i64, td, offsetof(FgTab, bucket_mask));
                 Val* salt = Trunc(u, u.LShr(env.hash, u.I64(32)), i16_ty);

@@ -2379,8 +2379,12 @@ Val* EmitExtremeBetter(IrUnit& u, JitStageAggKind kind, Val* a, Val* b) {
 // Knuth TwoSum step of an inline-lazy SUM(DOUBLE): the raw bits of `cur + x`
 // (or `x` when `is_empty`), and whether they are finite and exact.
 Val* EmitIsFiniteBits(IrUnit& u, Val* bits) {
-  return u.Ne(u.And(bits, LaneC(bits, 0x7FF0000000000000ULL)),
-              LaneC(bits, 0x7FF0000000000000ULL));
+  // Ordered `(x - x) == 0.0` holds iff `x` is finite, keeping the check in FP
+  // registers without an `@llvm.fabs` declaration or `0x7FF0000000000000` GPR.
+  Ty* fty = LaneTy(bits, u.b.getDoubleTy());
+  Val* fv = BCast(u, bits, fty);
+  return u.b.CreateFCmpOEQ(u.b.CreateFSub(fv, fv),
+                           llvm::ConstantFP::get(fty, 0.0));
 }
 pair<Val*, Val*> EmitInlineSumStep(IrUnit& u, Val* cur, Val* x, Val* is_empty) {
   Ty* f64 = u.b.getDoubleTy();
@@ -2939,7 +2943,8 @@ void EmitPrefetch(IrUnit& u, Val* p, bool for_write, unsigned locality) {
 }
 
 LFn* CodegenBuilder::OpenDescFn(Ty* ret, string_view name, size_t desc_bytes,
-                                JitCompileTier tier, size_t state_bytes) {
+                                JitCompileTier tier, size_t state_bytes,
+                                bool deref_state) {
   LFn* fn = state_bytes > 0 ? u.CreateFn(ret, {u.ptr, u.ptr}, name)
                             : u.CreateFn(ret, {u.ptr}, name);
   fn->addFnAttr(Attr::NoUnwind);
@@ -2955,7 +2960,11 @@ LFn* CodegenBuilder::OpenDescFn(Ty* ret, string_view name, size_t desc_bytes,
     if (state_bytes > 0) {
       AddNoCaptureParamAttr(fn, 1U);
       fn->addParamAttr(1U, Attr::NoAlias);
-      SetParamNonNullAlignDeref(fn, 1U, alignof(uint64_t), state_bytes);
+      if (deref_state) {
+        SetParamNonNullAlignDeref(fn, 1U, alignof(uint64_t), state_bytes);
+      } else {
+        SetParamNonNullAlign(fn, 1U, alignof(uint64_t));
+      }
     }
   }
   u.Entry(fn);

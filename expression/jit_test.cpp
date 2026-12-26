@@ -20718,6 +20718,80 @@ TEST(JitTest, DI12NumericRegAbiZeroAllocaAndColdRoundParity) {
   }
 }
 
+TEST(JitTest, ChainedNumericArithDeoptsToTierC0OnWideFallback) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  using BO = BinaryOperation;
+  const ScopedEnvVar sync("TINYLAMB_JIT_SYNC", "1");
+  IrDumpCapture dump;
+
+  const LambScalar prog{{{kInput, 0, 0, {}, ValueType::kNumeric},
+                         {kInput, 1, 0, {}, ValueType::kNumeric},
+                         {kInput, 2, 0, {}, ValueType::kNumeric},
+                         {kBinary, 0, 1, BO::kMultiply, ValueType::kNumeric},
+                         {kBinary, 3, 2, BO::kAdd, ValueType::kNumeric}}};
+  ASSERT_TRUE(prog.Valid());
+  auto k = JitInt64Kernels::CompileStage(prog);
+  ASSERT_TRUE(k);
+
+  auto run_batch = [&](const char* a_s[3], const char* b_s[3],
+                       const char* c_s[3], uint64_t null_bm, bool expect_llvm) {
+    Value a[3] = {Value::Numeric(Numeric128::Parse(a_s[0]).Value()),
+                  Value::Numeric(Numeric128::Parse(a_s[1]).Value()),
+                  Value::Numeric(Numeric128::Parse(a_s[2]).Value())};
+    Value b[3] = {Value::Numeric(Numeric128::Parse(b_s[0]).Value()),
+                  Value::Numeric(Numeric128::Parse(b_s[1]).Value()),
+                  Value::Numeric(Numeric128::Parse(b_s[2]).Value())};
+    Value c[3] = {Value::Numeric(Numeric128::Parse(c_s[0]).Value()),
+                  Value::Numeric(Numeric128::Parse(c_s[1]).Value()),
+                  Value::Numeric(Numeric128::Parse(c_s[2]).Value())};
+    const LambScalar::Input inputs[3] = {
+        {a, nullptr}, {b, null_bm ? &null_bm : nullptr}, {c, nullptr}};
+    const Numeric128* out[3] = {nullptr, nullptr, nullptr};
+    uint64_t out_null = 0;
+    LambStageArena arena;
+    const std::array<LambScalar::Output, 1> outs{{
+        {inputs, nullptr, reinterpret_cast<int64_t*>(out), &out_null},
+    }};
+    bool ran_llvm = !expect_llvm;
+
+    const uint64_t ret = k->RunStage(outs, nullptr, 3, nullptr, nullptr,
+                                     nullptr, &arena, &ran_llvm);
+
+    ASSERT_EQ(ret, 3U);
+    EXPECT_EQ(ran_llvm, expect_llvm);
+    for (size_t i = 0; i < 3; ++i) {
+      const bool expect_null = ((null_bm >> i) & 1ULL) != 0ULL;
+      EXPECT_EQ(((out_null >> i) & 1ULL) != 0ULL, expect_null) << "i=" << i;
+      if (!expect_null) {
+        ASSERT_NE(out[i], nullptr) << "i=" << i;
+        const auto prod = TryEvaluateBinary(BO::kMultiply, a[i], b[i]);
+        ASSERT_TRUE(prod.HasValue()) << "i=" << i;
+        const auto sum = TryEvaluateBinary(BO::kAdd, prod.Value(), c[i]);
+        ASSERT_TRUE(sum.HasValue()) << "i=" << i;
+        EXPECT_EQ(Value::Numeric(*out[i]), sum.Value()) << "i=" << i;
+      }
+    }
+  };
+
+  const char* fa[3] = {"1.25", "-3.50", "10.00"};
+  const char* fb[3] = {"2.00", "4.00", "0.50"};
+  const char* fc[3] = {"0.50", "1.25", "7.00"};
+  run_batch(fa, fb, fc, 0ULL, /*expect_llvm=*/true);
+
+  const char* wa[3] = {"1.25", "12345678901234567890.123456789012345678",
+                       "10.00"};
+  const char* wb[3] = {"2.00", "2.00000000000000000000001", "0.50"};
+  const char* wc[3] = {"0.50", "1.00", "7.00"};
+  run_batch(wa, wb, wc, 0b100ULL, /*expect_llvm=*/false);
+
+  const auto opts = dump.ReadMatching("tinylamb_scalar_stage", ".ll");
+  ASSERT_FALSE(opts.empty());
+  for (const auto& ir : opts) {
+    EXPECT_EQ(ir.find("TinylambNumericOpRegsArith"), std::string::npos);
+  }
+}
+
 TEST(JitTest, DI13SharedHotAndSortColCachesReclaimUnderReleaseCode) {
   if (!JitInt64Kernels::Available()) GTEST_SKIP();
   using enum LambScalar::Kind;

@@ -2395,7 +2395,9 @@ size_t JitInt64Kernels::RunFusedGroupedAggStage(
   const Impl::FusedTableDesc table_desc{
       .dense_gids = args.dense_gids,
       .dense_base = args.dense_base,
-      .dense_span = args.dense_span,
+      .dense_span = args.dense_gids != nullptr
+                        ? ClampDenseSpan(args.dense_base, args.dense_span)
+                        : 0ULL,
       .dense_null_gid = uint64_t{args.dense_null_gid},
       .buckets = args.buckets,
       .bucket_mask = args.bucket_mask,

@@ -3648,7 +3648,7 @@ uint64_t JitInt64Kernels::RunStage(span<const LambScalar::Output> outputs,
   }
   const uint64_t ret = fn(outputs.data(), selection, count, call_filter_inputs,
                           filter_literals, logical_rows, arena);
-  if (simd_dense && ret == UINT64_MAX - 1ULL) {
+  if (ret == UINT64_MAX - 1ULL) {
     return run_c0(0ULL, 0ULL);
   }
   if (ran_llvm != nullptr) *ran_llvm = true;
