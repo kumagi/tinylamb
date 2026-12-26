@@ -1368,6 +1368,15 @@ bool CodegenBuilder::EmitSingleGroupAgg(span<const JitGroupAggSpec> specs,
   }
   CBr(u, eligible, entry, fallback, u.LikelyWeights());
   SetIP(u, entry);
+  if (non_count_star == 0U) {
+    // COUNT(*) alone needs no row: `eligible` already ruled out overflow.
+    for (size_t a = 0; a < specs.size(); ++a) {
+      const auto& f = layout.fields[a];
+      u.Store(u.Add(prior[a].count, count), rec.At(f.count_offset));
+    }
+    Ret(u, count);
+    return finish();
+  }
   if (window_sum) {
     // K5b: accumulate in 3 <W x i64> limb registers per tile and flush once via
     // ExactF64Sum::TryAddWindow3. A tile with an out-of-window value is left to

@@ -27102,6 +27102,51 @@ TEST(JitTest, WideDenseKeyCompactTileResumesAfterPromotion) {
   }
 }
 
+TEST(JitTest, SingleGroupCountStarOnlyKernelHasNoLoop) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  const ScopedEnvVar sync("TINYLAMB_JIT_SYNC", "1");
+  const JitGroupAggSpec star{.kind = JitStageAggKind::kCountStar,
+                             .needs_count = true};
+  IrDumpCapture dump;
+
+  for (const size_t na : {size_t{1}, size_t{2}}) {
+    SCOPED_TRACE(na);
+    const std::vector<JitGroupAggSpec> specs(na, star);
+    const std::vector<const int64_t*> vals(na, nullptr);
+    const std::vector<const uint64_t*> nulls(na, nullptr);
+    const auto kern = JitInt64Kernels::CompileGroupedAggStage(specs);
+    ASSERT_TRUE(kern);
+    AggStateBuf st(kern->AggLayout(), 1);
+    st.SetCount(0, 0, 7);
+    JitInt64Kernels::GroupedAggStageArgs args{};
+    args.col_vals = vals.data();
+    args.col_nulls = nulls.data();
+    args.state_buf = st.data();
+    args.count = 2500;
+
+    EXPECT_EQ(kern->RunGroupedAggStage(args), 2500U);
+
+    EXPECT_EQ(st.Count(0, 0), 2507);
+    EXPECT_EQ(st.Count(0, na - 1), na == 1 ? 2507 : 2500);
+
+    // One row short of overflow: only that row is committed.
+    st.SetCount(0, 0, std::numeric_limits<int64_t>::max() - 1);
+    EXPECT_EQ(kern->RunGroupedAggStage(args), 1U);
+    EXPECT_EQ(st.Count(0, 0), std::numeric_limits<int64_t>::max());
+    EXPECT_EQ(st.Count(0, na - 1),
+              na == 1 ? std::numeric_limits<int64_t>::max() : 2501);
+  }
+
+  size_t kernels = 0;
+  for (const auto& ir : dump.ReadMatching("tinylamb_group_agg-", ".pre.ll")) {
+    const auto fn = ExtractIrFunction(ir, "tinylamb_group_agg_exec_single");
+    if (fn.empty()) continue;
+    ++kernels;
+    EXPECT_EQ(fn.find(" = phi "), std::string::npos) << fn;
+  }
+  EXPECT_EQ(kernels, 2U);
+}
+
 TEST(JitTest, WideReduceStageSplitRestoresMissBufOnError) {
   if (!JitInt64Kernels::Available()) GTEST_SKIP();
   const ScopedEnvVar sync("TINYLAMB_JIT_SYNC", "1");
