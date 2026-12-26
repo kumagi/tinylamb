@@ -11231,4 +11231,56 @@ TEST_F(SqlEngineExtraTest, NonLogicalSelectSharesAndPersistsCeFeedback) {
   }
 }
 
+TEST_F(SqlEngineExtraTest, PlanCacheInvalidatesOnLargeOorDmlWithoutThrashing) {
+  {
+    auto ctx = database_->BeginContext();
+    RunSql(&*engine_, &ctx,
+           "CREATE TABLE pc_oor_t (id INT64 PRIMARY KEY, a INT64)");
+    std::string vals;
+    for (int i = 1; i <= 1000; ++i) {
+      if (i > 1) vals += ", ";
+      vals += "(" + std::to_string(i) + ", " + std::to_string(i) + ")";
+    }
+    RunSql(&*engine_, &ctx, "INSERT INTO pc_oor_t VALUES " + vals);
+    RunSql(&*engine_, &ctx, "ANALYZE pc_oor_t");
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+  const std::string q = "SELECT id FROM pc_oor_t WHERE a = 9999";
+  {
+    auto ro = database_->BeginReadOnlyContext();
+    EXPECT_TRUE(RunSql(&*engine_, &ro, q).empty());
+    ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
+  }
+  const uint64_t inv_before = PlanCacheStats().epoch_invalidations.load();
+  const uint64_t replays_before = PlanCacheStats().replays.load();
+
+  // Trivial 1-row DML must not thrash the cached plan.
+  database_->RecordTableDmlCommitted("pc_oor_t", 1, /*is_delete=*/false);
+  {
+    auto ro = database_->BeginReadOnlyContext();
+    EXPECT_TRUE(RunSql(&*engine_, &ro, q).empty());
+    ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
+  }
+  EXPECT_EQ(PlanCacheStats().epoch_invalidations.load(), inv_before);
+  EXPECT_GT(PlanCacheStats().replays.load(), replays_before);
+
+  // DELETE-only bulk mutations must not trigger OOR invalidation.
+  database_->RecordTableDmlCommitted("pc_oor_t", 500, /*is_delete=*/true);
+  {
+    auto ro = database_->BeginReadOnlyContext();
+    EXPECT_TRUE(RunSql(&*engine_, &ro, q).empty());
+    ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
+  }
+  EXPECT_EQ(PlanCacheStats().epoch_invalidations.load(), inv_before);
+
+  // Large non-delete DML invalidates the stale cached plan.
+  database_->RecordTableDmlCommitted("pc_oor_t", 500, /*is_delete=*/false);
+  {
+    auto ro = database_->BeginReadOnlyContext();
+    EXPECT_TRUE(RunSql(&*engine_, &ro, q).empty());
+    ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
+  }
+  EXPECT_GT(PlanCacheStats().epoch_invalidations.load(), inv_before);
+}
+
 }  // namespace tinylamb
