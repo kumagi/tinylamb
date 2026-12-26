@@ -20534,6 +20534,19 @@ void CodegenBuilder::EmitStage(
         }
       }
     }
+    Val* fg_td = fg_ptr(offsetof(FgDesc, table));
+    Val* fg_dense_gids = nullptr;
+    Val* fg_dense_base = nullptr;
+    Val* fg_dense_span = nullptr;
+    if (grouped->is_dense) {
+      fg_dense_gids = u.Load(
+          u.ptr, Gep(u, u.i8, fg_td, u.I64(offsetof(FgTab, dense_gids))));
+      add_fg_in(fg_dense_gids);
+      fg_dense_base = u.Load(
+          u.i64, Gep(u, u.i8, fg_td, u.I64(offsetof(FgTab, dense_base))));
+      fg_dense_span = u.Load(
+          u.i64, Gep(u, u.i8, fg_td, u.I64(offsetof(FgTab, dense_span))));
+    }
     vector<vector<Checked>> evals(programs.size());
     EmitLoopRegion<1U>(
         fn, u.I64(0), count_arg, {}, "fg.r",
@@ -20786,15 +20799,11 @@ void CodegenBuilder::EmitStage(
           BB* hit_bb = u.BB(fn, "fg.hit");
           BB* miss_bb = u.BB(fn, "fg.miss");
           Val* gid = nullptr;
-          Val* td = fg_ptr(offsetof(FgDesc, table));
+          Val* td = fg_td;
           if (grouped->is_dense) {
-            Val* dense_gids = u.Load(
-                u.ptr, Gep(u, u.i8, td, u.I64(offsetof(FgTab, dense_gids))));
-            add_fg_in(dense_gids);
-            Val* dense_base = u.Load(
-                u.i64, Gep(u, u.i8, td, u.I64(offsetof(FgTab, dense_base))));
-            Val* dense_span = u.Load(
-                u.i64, Gep(u, u.i8, td, u.I64(offsetof(FgTab, dense_span))));
+            Val* dense_gids = fg_dense_gids;
+            Val* dense_base = fg_dense_base;
+            Val* dense_span = fg_dense_span;
             Val* k0 = kvals[0];
             Val* is_n =
                 u.b.CreateICmpNE(null_mask, llvm::ConstantInt::get(i16_ty, 0));
@@ -21476,9 +21485,17 @@ struct AggColumnsIr {
     return specs[a].nullable && specs[a].kind != Agg::kCountStar;
   }
   void Hoist() {
-    val.resize(specs.size());
-    null.resize(specs.size());
+    val.assign(specs.size(), nullptr);
+    null.assign(specs.size(), nullptr);
     for (size_t a = 0; a < specs.size(); ++a) {
+      if (HasNulls(a)) null[a] = Elem(1, a, u.ptr);
+      if (ReadsAggValue(specs[a].kind)) val[a] = Elem(0, a, u.ptr);
+    }
+  }
+  void HoistSubset(span<const size_t> indices) {
+    val.assign(specs.size(), nullptr);
+    null.assign(specs.size(), nullptr);
+    for (const size_t a : indices) {
       if (HasNulls(a)) null[a] = Elem(1, a, u.ptr);
       if (ReadsAggValue(specs[a].kind)) val[a] = Elem(0, a, u.ptr);
     }
@@ -21824,37 +21841,69 @@ bool CodegenBuilder::EmitGroupedAggSoa(span<const JitGroupAggSpec> specs,
                      return {};
                    });
   };
-  vector<vector<size_t>> singles;
-  for (size_t a = 0; a < specs.size(); ++a) singles.push_back({a});
-  Val* vec_end = u.I64(0);
-  if (num_inl == 0U && num_k5b > 0U) {
-    vector<vector<size_t>> batches;
-    if (num_k5b <= 2U && specs.size() <= 4U) {
+  if (hoist_col_ptrs) {
+    vector<vector<size_t>> singles;
+    for (size_t a = 0; a < specs.size(); ++a) singles.push_back({a});
+    Val* vec_end = u.I64(0);
+    if (num_inl == 0U && num_k5b > 0U) {
+      vector<vector<size_t>> batches;
       auto& all = batches.emplace_back();
       for (size_t a = 0; a < specs.size(); ++a) all.push_back(a);
-    } else {
-      // Wide list: one K5b window per batch (COUNT(*) rides on the first), the
-      // rest in batches of four, keeping few vector registers live.
-      vector<size_t> rest;
-      for (size_t a = 0; a < specs.size(); ++a) {
-        if (slots[a].window_sum) {
-          batches.push_back({a});
-        } else if (specs[a].kind != Agg::kCountStar) {
-          rest.push_back(a);
-        }
-      }
-      for (size_t a = 0; a < specs.size(); ++a) {
-        if (specs[a].kind == Agg::kCountStar) batches.front().push_back(a);
-      }
-      for (size_t i = 0; i < rest.size(); ++i) {
-        if (i % 4U == 0U) batches.emplace_back();
-        batches.back().push_back(rest[i]);
-      }
+      vec_end = u.And(count, u.I64(~uint64_t{W - 1U}));
+      accumulate(W, u.I64(0), vec_end, "soa.v", batches);
     }
-    vec_end = u.And(count, u.I64(~uint64_t{W - 1U}));
-    accumulate(W, u.I64(0), vec_end, "soa.v", batches);
+    accumulate(1U, vec_end, count, "soa.s", singles);
+  } else {
+    // Wide aggregate list: partition into column-pointer chunks (<= 3 ptrs,
+    // 1 K5b window per chunk) inside L1-resident tiles over `soa_buf` scratch so
+    // every inner loop has hoisted column pointers (0 invariant reloads) and
+    // low register pressure while remaining atomic on bailout before Phase 3.
+    vector<vector<size_t>> chunks;
+    size_t cur_ptrs = 0;
+    for (size_t a = 0; a < specs.size(); ++a) {
+      const size_t ap = size_t{cols.HasNulls(a)} +
+                        size_t{ReadsAggValue(specs[a].kind)} +
+                        size_t{slots[a].window_sum};
+      if (slots[a].window_sum) {
+        chunks.push_back({a});
+        cur_ptrs = 3U;
+        continue;
+      }
+      if (chunks.empty() || cur_ptrs + ap > 3U) {
+        chunks.emplace_back();
+        cur_ptrs = 0;
+      }
+      chunks.back().push_back(a);
+      cur_ptrs += ap;
+    }
+    constexpr uint32_t kSoaTileRows = 256U;
+    EmitTiledLoopRegion(
+        fn, u.I64(0), count, kSoaTileRows, {}, "soa.tile",
+        [&](Val* t0, Val* t1, Val* tlen, const auto&) -> vector<Val*> {
+          for (const auto& chunk : chunks) {
+            cols.HoistSubset(chunk);
+            std::ranges::fill(w0, nullptr);
+            bool chunk_inl = false;
+            bool chunk_k5b = false;
+            for (const size_t a : chunk) {
+              chunk_inl |= slots[a].inline_sum;
+              chunk_k5b |= slots[a].window_sum;
+              if (slots[a].window_sum) w0[a] = cols.Elem(5, a, u.i64);
+            }
+            Val* cur = t0;
+            if (!chunk_inl && chunk_k5b) {
+              Val* ve = u.Add(t0, u.And(tlen, u.I64(~uint64_t{W - 1U})));
+              const vector<vector<size_t>> vb = {chunk};
+              accumulate(W, t0, ve, "soa.v", vb);
+              cur = ve;
+            }
+            vector<vector<size_t>> sb;
+            for (const size_t a : chunk) sb.push_back({a});
+            accumulate(1U, cur, t1, "soa.s", sb);
+          }
+          return {};
+        });
   }
-  accumulate(1U, vec_end, count, "soa.s", singles);
 
   Val* col_scales_ptr = any_dec64 ? u.LoadAt(u.ptr, desc, u.I64(12)) : nullptr;
   if (col_scales_ptr != nullptr) in_bases.push_back(col_scales_ptr);
@@ -21930,24 +21979,28 @@ bool CodegenBuilder::EmitGroupedAggStage(span<const JitGroupAggSpec> specs,
   Val* mapping = is_entry ? nullptr : desc_word(u.ptr, 2);
   Val* col_scales_ptr =
       any_dec64 ? desc_word(u.ptr, is_dense_mode ? 14U : 6U) : nullptr;
-  // Hoist per-aggregate column pointers once outside the row loop when they fit
-  // in physical GPRs; reload them inside the loop for wider aggregate lists so
-  // RegAllocGreedy does not spill them. `kDenseKey` also holds its key
-  // pointers, so its threshold is lower.
+  const bool any_lazy_sum = std::ranges::any_of(specs, [](const auto& s) {
+    return s.kind == Agg::kSumDouble && s.lazy_exact_f64;
+  });
+  const bool any_fp_extreme = std::ranges::any_of(specs, [](const auto& s) {
+    return AggStateLayout::IsDoubleExtreme(s.kind);
+  });
   AggColumnsIr cols{u, desc, specs, in_bases};
   size_t col_ptrs = 0;
   for (size_t a = 0; a < specs.size(); ++a) {
     col_ptrs += size_t{cols.HasNulls(a)} + size_t{ReadsAggValue(specs[a].kind)};
   }
-  const bool hoist = col_ptrs < (is_dense_mode ? 3U : 4U);
-  if (hoist) cols.Hoist();
+  const bool hoist_all = col_ptrs < (is_dense_mode ? 3U : 4U);
+  const bool tile_split = !hoist_all && !weighted && !is_dense_mode &&
+                          !any_lazy_sum && !any_dec64 && !any_fp_extreme;
+  if (!tile_split) cols.Hoist();
   // kDenseKey descriptor words 6..9: keys, key NULLs, base, span.
   array<Val*, 4> dense_word{};
   auto dense_key_word = [&](size_t i) {
     return dense_word[i] ? dense_word[i]
                          : desc_word(i < 2U ? u.ptr : u.i64, 6U + i);
   };
-  if (is_dense_mode && hoist) {
+  if (is_dense_mode) {
     for (size_t i = 0; i < dense_word.size(); ++i)
       dense_word[i] = dense_key_word(i);
   }
@@ -21968,6 +22021,129 @@ bool CodegenBuilder::EmitGroupedAggStage(span<const JitGroupAggSpec> specs,
         u, layout,
         Gep(u, u.i8, state_buf, u.Mul(gid, u.I64(layout.record_bytes)))};
   };
+
+  if (tile_split) {
+    // Wide non-fallible aggregate list: split into <= 3 column-pointer chunks
+    // inside L1-resident tiles over `gids[]` after verifying tile-level count
+    // headroom (zero invariant reloads inside inner loops, low GPR pressure).
+    vector<vector<size_t>> chunks;
+    size_t cur_ptrs = 0;
+    for (size_t a = 0; a < specs.size(); ++a) {
+      const size_t ap =
+          size_t{cols.HasNulls(a)} + size_t{ReadsAggValue(specs[a].kind)};
+      if (chunks.empty() || cur_ptrs + ap > 3U) {
+        chunks.emplace_back();
+        cur_ptrs = 0;
+      }
+      chunks.back().push_back(a);
+      cur_ptrs += ap;
+    }
+    const bool any_has_cnt = std::ranges::any_of(
+        layout.fields, [](const auto& f) { return f.has_count; });
+    auto load_row_gid = [&](Val* idx) {
+      return u.IfElse(
+          is_single, "gid", [&]() -> Val* { return u.I64(0); },
+          [&] { return u.Z64(u.LoadAt(u.i32, gids, idx)); });
+    };
+    auto load_phys = [&](Val* logical) {
+      return u.IfElse(
+          identity_rows, "row", [&] { return logical; },
+          [&] { return PhysicalRow(mapping, logical); });
+    };
+    constexpr uint32_t kGaTileRows = 256U;
+    EmitTiledLoopRegion(
+        fn, u.I64(0), count, kGaTileRows, {}, "ga.tile",
+        [&](Val* t0, Val* t1, Val* tlen, const auto&) -> vector<Val*> {
+          if (any_has_cnt) {
+            Val* max_ok = u.Sub(u.I64(U64(kI64Max)), tlen);
+            const auto chk = EmitLoopRegion<1U>(
+                fn, t0, t1, {BFalse(u)}, "ga.chk",
+                [&](Val* idx, const auto& st) -> vector<Val*> {
+                  const AggRecordIr rec = record_of(load_row_gid(idx));
+                  Val* bad = st[0];
+                  for (size_t a = 0; a < specs.size(); ++a) {
+                    if (layout.fields[a].has_count) {
+                      bad = u.Or(
+                          bad,
+                          u.Sgt(rec.Load64(layout.fields[a].count_offset),
+                                max_ok));
+                    }
+                  }
+                  return {bad};
+                });
+            BB* rej = u.BB(fn, "ga.tile.rej");
+            BB* ok = u.BB(fn, "ga.tile.ok");
+            CBr(u, chk[0], rej, ok, u.UnlikelyWeights());
+            SetIP(u, rej);
+            Ret(u, t0);
+            SetIP(u, ok);
+          }
+          for (const auto& chunk : chunks) {
+            cols.HoistSubset(chunk);
+            EmitLoopRegion<1U>(
+                fn, t0, t1, {}, "ga.ck",
+                [&](Val* idx, const auto&) -> vector<Val*> {
+                  Val* logical = u.Add(idx, offset);
+                  Val* physical = load_phys(logical);
+                  const AggRecordIr rec = record_of(load_row_gid(idx));
+                  for (const size_t a : chunk) {
+                    const auto& spec = specs[a];
+                    const auto& f = layout.fields[a];
+                    Val* r = spec.logical ? logical : physical;
+                    Val* valid = cols.HasNulls(a)
+                                     ? u.Not(IsNull(cols.Nulls(a), r))
+                                     : static_cast<Val*>(BTrue(u));
+                    Val* cnt = nullptr;
+                    if (f.has_count) {
+                      cnt = rec.Load64(f.count_offset);
+                      u.Store(u.Add(cnt, u.Z64(valid)), rec.At(f.count_offset));
+                    }
+                    if (!ReadsAggValue(spec.kind)) continue;
+                    Val* raw = u.LoadAt(u.i64, cols.Values(a), r);
+                    if (spec.kind == Agg::kSumDouble) {
+                      EmitExactAdd(u, fn, u.Load(u.ptr, rec.At(f.value_offset)),
+                                   raw, valid);
+                      rec.MarkNonEmpty(f, valid);
+                      continue;
+                    }
+                    Val* tag = rec.Tag(f);
+                    Val* first = rec.Empty(f, tag, cnt);
+                    if (spec.kind == Agg::kSumInt64) {
+                      Val* prior = rec.Load128(f);
+                      Val* delta = u.b.CreateSExt(raw, u.i128);
+                      rec.Store128(
+                          f,
+                          u.Sel(valid,
+                                u.b.CreateAdd(
+                                    u.Sel(first,
+                                          llvm::ConstantInt::get(u.i128, 0),
+                                          prior),
+                                    delta),
+                                prior));
+                    } else if (IsAggExtreme(spec.kind)) {
+                      Val* old = rec.Load64(f.value_offset);
+                      u.Store(
+                          u.Sel(u.b.CreateLogicalAnd(
+                                    valid,
+                                    u.b.CreateLogicalOr(
+                                        first, EmitExtremeBetter(u, spec.kind,
+                                                                 raw, old))),
+                                raw, old),
+                          rec.At(f.value_offset));
+                    }
+                    rec.MarkSeen(f, spec.meta_kind_byte, tag, first, valid);
+                  }
+                  return {};
+                });
+          }
+          return {};
+        });
+    Ret(u, count);
+    TagDisjointMemOps(fn, "tinylamb.group_agg",
+                      {{"in", in_bases}, {"state", {state_buf}}},
+                      /*exact_call_group=*/1);
+    return true;
+  }
 
   // Loop over logical rows; weighted runs advance by their weight.
   BB* pre = u.b.GetInsertBlock();
@@ -22088,6 +22264,7 @@ bool CodegenBuilder::EmitGroupedAggStage(span<const JitGroupAggSpec> specs,
                      static_cast<uint64_t>(kNumericUnscaledBound128 >> 64)}))
           : nullptr;
   vector<Val*> inline_sum(specs.size(), nullptr);
+  vector<Val*> phase1_valid(specs.size(), nullptr);
   for (size_t a = 0; a < specs.size(); ++a) {
     const auto& spec = specs[a];
     const auto& f = layout.fields[a];
@@ -22099,6 +22276,7 @@ bool CodegenBuilder::EmitGroupedAggStage(span<const JitGroupAggSpec> specs,
     const bool is_dec64 = IsDec64SumSpec(spec);
     if (!f.has_count && !fp_extreme && !lazy_sum && !is_dec64) continue;
     Val* valid = valid_of(a);
+    phase1_valid[a] = valid;
     Val* cnt = nullptr;
     if (f.has_count) {
       cnt = rec.Load64(f.count_offset);
@@ -22160,7 +22338,7 @@ bool CodegenBuilder::EmitGroupedAggStage(span<const JitGroupAggSpec> specs,
   for (size_t a = 0; a < specs.size(); ++a) {
     const auto& spec = specs[a];
     const auto& f = layout.fields[a];
-    Val* valid = valid_of(a);
+    Val* valid = phase1_valid[a] != nullptr ? phase1_valid[a] : valid_of(a);
     Val* cnt = nullptr;
     if (f.has_count) {
       cnt = rec.Load64(f.count_offset);
