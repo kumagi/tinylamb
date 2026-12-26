@@ -279,12 +279,10 @@ Status CoerceTileToSchema(TileView* tile, TileArena& arena,
     if ((types[c] != ValueType::kNull &&
          (cur.logical_type != types[c] ||
           (cur.is_heterogeneous && !cur.is_json && !cur.IsAllNull()))) ||
-        (cur.logical_type == ValueType::kVarChar &&
+        (cur.logical_type == ValueType::kVarChar && !cur.is_json &&
          c < output_schema.ColumnCount() &&
          output_schema.GetColumn(c).GetCollation() != 0 &&
-         (cur.has_mixed_collation ||
-          static_cast<uint8_t>(cur.collation) !=
-              output_schema.GetColumn(c).GetCollation()))) {
+         (cur.has_mixed_collation || cur.collation == Collation::kNone))) {
       needs_values = true;
       break;
     }
@@ -315,7 +313,8 @@ Status CoerceTileToSchema(TileView* tile, TileArena& arena,
          col < row.values_.size() && col < output_schema.ColumnCount(); ++col) {
       const uint8_t target_coll = output_schema.GetColumn(col).GetCollation();
       if (target_coll != 0 && !row.values_[col].IsNull() &&
-          row.values_[col].type == ValueType::kVarChar) {
+          row.values_[col].type == ValueType::kVarChar &&
+          !row.values_[col].IsJson() && row.values_[col].Collation() == 0) {
         row.values_[col].SetCollation(target_coll);
       }
     }
@@ -1419,6 +1418,64 @@ Status InferCommonTypes(size_t input_count, const SchemaAt& schema_at,
   return Status::kSuccess;
 }
 
+// Resolves each column's order-independent `und:ci` flag across input schemas
+// (true iff at least one input declares `und:ci` and none declares `binary`,
+// falling back to `output_schema` when every input is untagged). When inputs
+// declare conflicting collations (`und:ci` and `binary`), clears the
+// branch-0-inherited collation on `output_schema` so stamping and all-NULL
+// tile metadata never depend on branch order.
+template <typename SchemaAt>
+void ResolveSetSchemaCollations(size_t input_count, const SchemaAt& schema_at,
+                                size_t width, Schema* output_schema,
+                                std::vector<bool>* col_has_ci = nullptr) {
+  if (col_has_ci != nullptr) {
+    col_has_ci->assign(width, false);
+  }
+  std::vector<uint8_t> cleared;
+  bool modified = false;
+  for (size_t c = 0; c < width; ++c) {
+    bool any_ci = false;
+    bool any_bin = false;
+    for (size_t s = 0; s < input_count; ++s) {
+      const Schema& schema = schema_at(s);
+      if (c < schema.ColumnCount()) {
+        const Collation coll = CollationOf(schema.GetColumn(c).GetCollation());
+        any_ci = any_ci || coll == Collation::kCaseInsensitive;
+        any_bin = any_bin || coll == Collation::kBinary;
+      }
+    }
+    if (!any_ci && !any_bin && output_schema != nullptr &&
+        c < output_schema->ColumnCount()) {
+      any_ci = CollationOf(output_schema->GetColumn(c).GetCollation()) ==
+               Collation::kCaseInsensitive;
+    }
+    if (col_has_ci != nullptr) {
+      (*col_has_ci)[c] = any_ci && !any_bin;
+    }
+    if (any_ci && any_bin && output_schema != nullptr &&
+        c < output_schema->ColumnCount() &&
+        output_schema->GetColumn(c).GetCollation() != 0) {
+      if (cleared.empty()) {
+        cleared.assign(output_schema->ColumnCount(), 0);
+      }
+      cleared[c] = 1;
+      modified = true;
+    }
+  }
+  if (modified) {
+    std::vector<Column> cols;
+    cols.reserve(output_schema->ColumnCount());
+    for (size_t c = 0; c < output_schema->ColumnCount(); ++c) {
+      Column col = output_schema->GetColumn(static_cast<slot_t>(c));
+      if (cleared[c] != 0) {
+        col.SetCollation(0);
+      }
+      cols.push_back(std::move(col));
+    }
+    *output_schema = Schema(output_schema->Name(), std::move(cols));
+  }
+}
+
 }  // namespace
 
 // --- 1. OocConcatSource (`UNION ALL`) ---
@@ -1433,6 +1490,12 @@ OocConcatSource::OocConcatSource(std::vector<OocSetOpInputStream> inputs,
       inputs_.size(),
       [&](size_t i) -> const Schema& { return inputs_[i].schema; },
       &common_types_);
+  if (!inputs_.empty()) {
+    ResolveSetSchemaCollations(
+        inputs_.size(),
+        [&](size_t i) -> const Schema& { return inputs_[i].schema; },
+        output_schema_.ColumnCount(), &output_schema_);
+  }
 }
 
 std::optional<size_t> OocConcatSource::MaxParallelWorkers(PipelineContext*) {
@@ -1588,6 +1651,12 @@ OocMergeAppendSource::OocMergeAppendSource(
       inputs.size(),
       [&](size_t i) -> const Schema& { return inputs[i].schema; },
       &common_types_);
+  if (!inputs.empty()) {
+    ResolveSetSchemaCollations(
+        inputs.size(),
+        [&](size_t i) -> const Schema& { return inputs[i].schema; },
+        output_schema_.ColumnCount(), &output_schema_);
+  }
   cursors_.reserve(inputs.size());
   for (OocSetOpInputStream& in : inputs) {
     cursors_.emplace_back().stream = std::move(in);
@@ -2002,14 +2071,13 @@ OocSetOpCoordinator::OocSetOpCoordinator(SetOperationKind operation,
       num_sources_(child_schemas.size()) {
   if (!child_schemas.empty()) {
     width_ = child_schemas[0].ColumnCount();
-    // The declared collation of a set operation column covers its untagged
-    // text. Values never widen it: they compare by their own tags.
-    col_has_ci_.assign(*width_, false);
-    for (size_t c = 0; c < *width_ && c < output_schema_.ColumnCount(); ++c) {
-      col_has_ci_[c] =
-          CollationOf(output_schema_.GetColumn(c).GetCollation()) ==
-          Collation::kCaseInsensitive;
-    }
+    // Stamp untagged text only when inputs agree on und:ci (no binary input);
+    // conflicting schemas keep each value's own tag independent of branch
+    // order.
+    ResolveSetSchemaCollations(
+        child_schemas.size(),
+        [&](size_t i) -> const Schema& { return child_schemas[i]; }, *width_,
+        &output_schema_, &col_has_ci_);
     common_type_status_ = InferCommonTypes(
         child_schemas.size(),
         [&](size_t i) -> const Schema& { return child_schemas[i]; },
@@ -2413,12 +2481,11 @@ Status OocSetOpCoordinator::ConsumeNativeLocked(PipelineContext* ctx,
         if (row[c].IsNull()) {
           continue;
         }
-        // UNION stamps explicit binary too, as UNION ALL does; EXCEPT and
-        // INTERSECT compare it with und:ci and have to report the conflict.
+        // Only untagged text adopts a unanimous und:ci column collation;
+        // explicit binary tags are never overwritten (keeping UNION DISTINCT
+        // commutative across branch order and aligned with DISTINCT/GROUP BY).
         if (col_has_ci_[c] && row[c].type == ValueType::kVarChar &&
-            !row[c].IsJson() &&
-            (row[c].Collation() == 0 ||
-             operation_ == SetOperationKind::kUnion)) {
+            !row[c].IsJson() && row[c].Collation() == 0) {
           row[c].SetCollation(
               static_cast<uint8_t>(Collation::kCaseInsensitive));
         }

@@ -1561,5 +1561,155 @@ TEST(ExecutorDirectCoverageTest,
   ASSERT_SUCCESS(ro.Abort());
 }
 
+TEST(ExecutorDirectCoverageTest,
+     UnionDistinctCommutativeAcrossBinaryAndCiSchemas) {
+  const std::string db_name = "dir_c6_p0_2_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  SqlEngine engine(*db);
+
+  {
+    TransactionContext ctx = db->BeginContext();
+    ExecSql(engine, ctx,
+            "CREATE TABLE t_ci (id INT64, s STRING COLLATE 'und:ci')");
+    ExecSql(engine, ctx, "INSERT INTO t_ci VALUES (1, 'x'), (2, NULL)");
+    ExecSql(engine, ctx,
+            "CREATE TABLE t_bin (id INT64, s STRING COLLATE 'binary')");
+    ExecSql(engine, ctx, "INSERT INTO t_bin VALUES (1, 'X')");
+    ExecSql(
+        engine, ctx,
+        "CREATE TABLE t_ci_s (id INT64, s STRUCT<c STRING COLLATE 'und:ci'>)");
+    ExecSql(engine, ctx,
+            "INSERT INTO t_ci_s VALUES (1, STRUCT('x' AS c)), (2, NULL)");
+    ExecSql(
+        engine, ctx,
+        "CREATE TABLE t_bin_s (id INT64, s STRUCT<c STRING COLLATE 'binary'>)");
+    ExecSql(engine, ctx, "INSERT INTO t_bin_s VALUES (1, STRUCT('X' AS c))");
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  auto& budget = ProcessMemoryBudget::Global();
+  const ScopeExit restore([&]() noexcept { budget.ResetTestKnobs(); });
+  for (const bool spill : {false, true}) {
+    SCOPED_TRACE(spill ? "spill" : "resident");
+    budget.ResetTestKnobs();
+    budget.SetTestAlwaysSpill(spill);
+    if (spill) {
+      budget.SetTestOpMemoryBytes(4096);
+    }
+    TransactionContext ctx = db->BeginContext();
+    const auto collect = [&](const std::string& sql) {
+      std::vector<std::string> out;
+      auto res = engine.Execute(ctx, sql);
+      EXPECT_TRUE(res.HasValue()) << sql << ": " << engine.LastError();
+      if (!res.HasValue()) {
+        return out;
+      }
+      for (const Row& row : res.Value().Collect()) {
+        if (row[0].IsNull()) {
+          out.push_back("<null>");
+        } else if (row[0].type == ValueType::kVarChar) {
+          out.emplace_back(row[0].AsStringView());
+        } else {
+          out.push_back(row[0].AsString());
+        }
+      }
+      EXPECT_EQ(res.Value().GetStatus(), Status::kSuccess) << sql;
+      std::ranges::sort(out);
+      return out;
+    };
+
+    const auto bin_then_ci =
+        collect("SELECT s FROM t_bin UNION DISTINCT SELECT s FROM t_ci");
+    const auto ci_then_bin =
+        collect("SELECT s FROM t_ci UNION DISTINCT SELECT s FROM t_bin");
+    const auto expected_scalar = std::vector<std::string>{"<null>", "X", "x"};
+    EXPECT_EQ(bin_then_ci, expected_scalar);
+    EXPECT_EQ(ci_then_bin, expected_scalar);
+    EXPECT_EQ(collect("SELECT DISTINCT s FROM "
+                      "(SELECT s FROM t_bin UNION ALL SELECT s FROM t_ci)"),
+              expected_scalar);
+    EXPECT_EQ(collect("SELECT DISTINCT s FROM "
+                      "(SELECT s FROM t_ci UNION ALL SELECT s FROM t_bin)"),
+              expected_scalar);
+
+    // Untagged branch paired with a single und:ci branch folds in both orders.
+    EXPECT_EQ(collect("SELECT s FROM t_ci UNION DISTINCT SELECT 'X'").size(),
+              2U);
+    EXPECT_EQ(collect("SELECT 'X' UNION DISTINCT SELECT s FROM t_ci").size(),
+              2U);
+
+    // Dynamic binary value under an und:ci branch schema is never overwritten.
+    EXPECT_EQ(
+        collect("SELECT s FROM t_ci UNION DISTINCT "
+                "SELECT IF(id = 1, COLLATE('X', 'binary'), 'Y') FROM t_bin"),
+        expected_scalar);
+
+    const auto bin_s_then_ci_s =
+        collect("SELECT s FROM t_bin_s UNION DISTINCT SELECT s FROM t_ci_s");
+    const auto ci_s_then_bin_s =
+        collect("SELECT s FROM t_ci_s UNION DISTINCT SELECT s FROM t_bin_s");
+    EXPECT_EQ(bin_s_then_ci_s.size(), 3U);
+    EXPECT_EQ(ci_s_then_bin_s, bin_s_then_ci_s);
+
+    // Direct 3-way coordinator (including skew fallback when spilled):
+    // all 6 permutations of (und:ci, binary, untagged) produce the same set.
+    Column ci_col("s", ValueType::kVarChar);
+    ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+    Column bin_col("s", ValueType::kVarChar);
+    bin_col.SetCollation(static_cast<uint8_t>(Collation::kBinary));
+    const Schema ci_sc("ci", {ci_col});
+    const Schema bin_sc("bin", {bin_col});
+    const Schema raw_sc("raw", {Column("s", ValueType::kVarChar)});
+    const size_t reps = spill ? 400U : 1U;
+    struct Arm {
+      Schema schema;
+      Value val;
+    };
+    const std::array<Arm, 3> arms{
+        Arm{ci_sc, CiText("a")},
+        Arm{bin_sc, BinaryText("b")},
+        Arm{raw_sc, Value("A")},
+    };
+    std::array<size_t, 3> perm{0, 1, 2};
+    do {
+      PipelineContext pctx(nullptr, QueryMemoryGrant{});
+      OocSetOpCoordinator coord(
+          SetOperationKind::kUnion, arms[perm[0]].schema,
+          {arms[perm[0]].schema, arms[perm[1]].schema, arms[perm[2]].schema});
+      for (size_t i = 0; i < 3; ++i) {
+        DataChunk chunk;
+        for (size_t r = 0; r < reps; ++r) {
+          chunk.Append(Row({arms[perm[i]].val}));
+        }
+        TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+        TileView tile;
+        ASSERT_SUCCESS(TileViewFromDataChunk(chunk, arena, &tile));
+        ASSERT_SUCCESS(coord.ConsumeFromSource(&pctx, i, tile));
+      }
+      ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                            coord.Finalize(&pctx));
+      ASSERT_SUCCESS(src->Open(&pctx));
+      std::vector<std::string> got;
+      TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+      for (;;) {
+        TileView tile;
+        ASSIGN_OR_ASSERT_FAIL(bool, has,
+                              src->NextTile(&pctx, arena, &tile, 1024));
+        if (!has) {
+          break;
+        }
+        for (uint32_t r = 0; r < tile.Size(); ++r) {
+          got.push_back(std::string(tile.RowAt(r)[0].AsStringView()));
+        }
+      }
+      std::ranges::sort(got);
+      EXPECT_EQ(got, (std::vector<std::string>{"A", "a", "b"}));
+    } while (std::ranges::next_permutation(perm).found);
+
+    ASSERT_SUCCESS(ctx.Abort());
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb
