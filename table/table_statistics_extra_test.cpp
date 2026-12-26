@@ -6017,6 +6017,161 @@ TEST(StatsV9CollectionTest, BoundedOorRangeMonotonicityAboveAndBelowDomain) {
   db->DeleteAll();
 }
 
+TEST(StatsV9CollectionTest, HalfOpenAndDomainCrossingOorRangeMonotonicity) {
+  ScopedEnvVar disable_auto_tlcs("TINYLAMB_ANALYZE_AUTO_TLCS", "0");
+  const std::string path = "oor_half_open_mono_" + RandomString(12);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(path));
+  db->SetAutoAnalyzeEnabled(false);
+  const Schema sc(
+      "td",
+      {Column("id", ValueType::kInt64, Constraint(Constraint::kPrimaryKey)),
+       Column("a", ValueType::kInt64), Column("asc_a", ValueType::kInt64),
+       Column("d", ValueType::kDouble), Column("asc_d", ValueType::kDouble),
+       Column("s", ValueType::kVarChar)});
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, sc));
+    for (int64_t i = 0; i < 10000; ++i) {
+      const int64_t unif = (i * 37) % 1000 + 1;
+      const int64_t asc = (i / 10) + 1;
+      ASSERT_SUCCESS(
+          tbl.Insert(ctx.txn_,
+                     Row({Value(i), Value(unif), Value(asc),
+                          Value(static_cast<double>(unif)),
+                          Value(static_cast<double>(asc)),
+                          Value(std::string("m") + std::to_string(unif % 25))}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(db->RefreshStatistics(ctx, "td"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  db->RecordTableDmlCommitted("td", 1000, /*is_delete=*/false);
+
+  TransactionContext ro = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(TableStatistics, st, db->GetStatistics(ro, "td"));
+  ASSERT_SUCCESS(ro.PreCommit());
+  auto col_e = [](const char* c) { return ColumnValueExp(ColumnName(c)); };
+  auto est = [&](const Expression& e) {
+    return st.Rows() * st.EstimateSelectivity(sc, e);
+  };
+  auto eq_e = [&](const char* c, const Value& v) {
+    return est(BinaryExpressionExp(col_e(c), BinaryOperation::kEquals,
+                                   ConstantValueExp(v)));
+  };
+  auto rng_e = [&](const char* c, const Value& lo, bool lo_inc, const Value& hi,
+                   bool hi_inc) {
+    return est(BinaryExpressionExp(
+        BinaryExpressionExp(col_e(c),
+                            lo_inc ? BinaryOperation::kGreaterThanEquals
+                                   : BinaryOperation::kGreaterThan,
+                            ConstantValueExp(lo)),
+        BinaryOperation::kAnd,
+        BinaryExpressionExp(col_e(c),
+                            hi_inc ? BinaryOperation::kLessThanEquals
+                                   : BinaryOperation::kLessThan,
+                            ConstantValueExp(hi))));
+  };
+
+  const double d_eq_hi = eq_e("d", Value(1001.0));
+  const double d_ho_hi = rng_e("d", Value(1000.0), false, Value(1001.0), true);
+  const double d_cross_hi = rng_e("d", Value(500.0), true, Value(1001.0), true);
+  const double d_open_hi =
+      rng_e("d", Value(1000.0), false, Value(1001.0), false);
+  const double d_eq_lo = eq_e("d", Value(0.0));
+  const double d_ho_lo = rng_e("d", Value(0.0), true, Value(1.0), false);
+  const double d_cross_lo = rng_e("d", Value(0.0), true, Value(500.0), true);
+  const double d_empty_inv =
+      rng_e("d", Value(1001.0), false, Value(1000.0), false);
+  const double d_empty_pt =
+      rng_e("d", Value(1001.0), false, Value(1001.0), true);
+  const double d_empty_pt2 =
+      rng_e("d", Value(1001.0), true, Value(1001.0), false);
+
+  const double ad_eq_hi = eq_e("asc_d", Value(1001.0));
+  const double ad_ho_hi =
+      rng_e("asc_d", Value(1000.0), false, Value(1001.0), true);
+  const double ad_cross_hi =
+      rng_e("asc_d", Value(500.0), true, Value(1001.0), true);
+  const double ad_both_hi =
+      rng_e("asc_d", Value(1001.0), true, Value(1002.0), true);
+  const double ad_eq_hi2 = eq_e("asc_d", Value(1002.0));
+  const double ad_eq_lo = eq_e("asc_d", Value(0.0));
+  const double ad_ho_lo = rng_e("asc_d", Value(0.0), true, Value(1.0), false);
+
+  const double i_eq_hi = eq_e("a", Value(int64_t{1001}));
+  const double i_ho_hi =
+      rng_e("a", Value(int64_t{1000}), false, Value(int64_t{1001}), true);
+  const double i_ho_hi2 =
+      rng_e("a", Value(int64_t{1001}), true, Value(int64_t{1002}), false);
+  const double i_cross_hi =
+      rng_e("a", Value(int64_t{500}), true, Value(int64_t{1001}), true);
+  const double i_eq_lo = eq_e("a", Value(int64_t{0}));
+  const double i_ho_lo =
+      rng_e("a", Value(int64_t{0}), true, Value(int64_t{1}), false);
+  const double i_cross_lo =
+      rng_e("a", Value(int64_t{0}), true, Value(int64_t{500}), true);
+  const double i_empty =
+      rng_e("a", Value(int64_t{1001}), false, Value(int64_t{1001}), true);
+
+  const double ai_eq_hi = eq_e("asc_a", Value(int64_t{1001}));
+  const double ai_ho_hi =
+      rng_e("asc_a", Value(int64_t{1000}), false, Value(int64_t{1001}), true);
+
+  const double s_eq_hi = eq_e("s", Value(std::string("z1")));
+  const double s_ho_hi = rng_e("s", Value(std::string("m99")), false,
+                               Value(std::string("z1")), true);
+  const double s_cross_hi = rng_e("s", Value(std::string("m10")), true,
+                                  Value(std::string("z1")), true);
+  const double s_eq_lo = eq_e("s", Value(std::string("a1")));
+  const double s_ho_lo = rng_e("s", Value(std::string("a1")), true,
+                               Value(std::string("m0")), false);
+  const double s_cross_lo = rng_e("s", Value(std::string("a1")), true,
+                                  Value(std::string("m10")), true);
+  const double s_empty = rng_e("s", Value(std::string("z1")), false,
+                               Value(std::string("z1")), true);
+
+  EXPECT_GT(d_eq_hi, 10.0);
+  EXPECT_LE(d_eq_hi, d_ho_hi + 1e-6);
+  EXPECT_LE(d_eq_hi, d_cross_hi + 1e-6);
+  EXPECT_LT(d_open_hi, d_eq_hi);
+  EXPECT_GT(d_eq_lo, 10.0);
+  EXPECT_LE(d_eq_lo, d_ho_lo + 1e-6);
+  EXPECT_LE(d_eq_lo, d_cross_lo + 1e-6);
+  EXPECT_DOUBLE_EQ(d_empty_inv, 0.0);
+  EXPECT_DOUBLE_EQ(d_empty_pt, 0.0);
+  EXPECT_DOUBLE_EQ(d_empty_pt2, 0.0);
+
+  EXPECT_GT(ad_eq_hi, 1.0);
+  EXPECT_LE(ad_eq_hi, ad_ho_hi + 1e-6);
+  EXPECT_LE(ad_eq_hi, ad_cross_hi + 1e-6);
+  EXPECT_LE(ad_eq_hi, ad_both_hi + 1e-6);
+  EXPECT_LE(ad_eq_hi2, ad_both_hi + 1e-6);
+  EXPECT_NEAR(ad_eq_lo, 1.0, 1e-6);
+  EXPECT_NEAR(ad_ho_lo, 1.0, 1e-6);
+
+  EXPECT_GT(i_eq_hi, 10.0);
+  EXPECT_LE(i_eq_hi, i_ho_hi + 1e-6);
+  EXPECT_LE(i_eq_hi, i_ho_hi2 + 1e-6);
+  EXPECT_LE(i_eq_hi, i_cross_hi + 1e-6);
+  EXPECT_GT(i_eq_lo, 10.0);
+  EXPECT_LE(i_eq_lo, i_ho_lo + 1e-6);
+  EXPECT_LE(i_eq_lo, i_cross_lo + 1e-6);
+  EXPECT_DOUBLE_EQ(i_empty, 0.0);
+
+  EXPECT_GT(ai_eq_hi, 1.0);
+  EXPECT_LE(ai_eq_hi, ai_ho_hi + 1e-6);
+
+  EXPECT_GT(s_eq_hi, 250.0);
+  EXPECT_LE(s_eq_hi, s_ho_hi + 1e-6);
+  EXPECT_LE(s_eq_hi, s_cross_hi + 1e-6);
+  EXPECT_GT(s_eq_lo, 125.0);
+  EXPECT_LE(s_eq_lo, s_ho_lo + 1e-6);
+  EXPECT_LE(s_eq_lo, s_cross_lo + 1e-6);
+  EXPECT_DOUBLE_EQ(s_empty, 0.0);
+
+  db->DeleteAll();
+}
+
 TEST(StatsV9CollectionTest, DeleteOnlyDmlDoesNotInflateOorExtrapolation) {
   ScopedEnvVar disable_auto_tlcs("TINYLAMB_ANALYZE_AUTO_TLCS", "0");
   const std::string path = "oor_del_only_" + RandomString(12);

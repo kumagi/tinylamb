@@ -4990,7 +4990,8 @@ double ExtrapolateOorRangeRows(const ColumnStats& stats,
     long double b = ext_hi;
     if (upper.has_value()) {
       const long double qu = Position(*upper, 0, 0);
-      if (std::isnan(qu) || qu <= p_hi) {
+      if (std::isnan(qu) ||
+          (qu <= p_hi && CompareUnderCollation(*upper, *dom_hi, coll) <= 0)) {
         return 0.0;
       }
       if (qu < ext_hi) {
@@ -5002,10 +5003,15 @@ double ExtrapolateOorRangeRows(const ColumnStats& stats,
       const double frac = std::clamp(Dbl((b - a) / ext_span), 0.0, 1.0);
       rows = ext_rows * frac;
     }
-    if (lower.has_value() && upper.has_value() && lower_inc &&
-        CompareUnderCollation(*lower, *dom_hi, coll) > 0) {
-      rows = std::max(
-          rows, ExtrapolateOorEqualRows(stats, *lower, mod_count, is_unique));
+    if (lower.has_value() && upper.has_value()) {
+      if (lower_inc && CompareUnderCollation(*lower, *dom_hi, coll) > 0) {
+        rows = std::max(
+            rows, ExtrapolateOorEqualRows(stats, *lower, mod_count, is_unique));
+      }
+      if (upper_inc && CompareUnderCollation(*upper, *dom_hi, coll) > 0) {
+        rows = std::max(
+            rows, ExtrapolateOorEqualRows(stats, *upper, mod_count, is_unique));
+      }
     }
     return rows;
   }
@@ -5049,10 +5055,17 @@ double ExtrapolateOorRangeRows(const ColumnStats& stats,
     } else {
       ext_above = upper.has_value() ? (0.25 * eff_mod) : (0.5 * eff_mod);
     }
-    if (upper.has_value() && lower_inc &&
-        CompareUnderCollation(*lower, *dom_hi, coll) > 0) {
-      ext_above = std::max(ext_above, ExtrapolateOorEqualRows(
-                                          stats, *lower, mod_count, is_unique));
+    if (upper.has_value()) {
+      if (lower_inc && CompareUnderCollation(*lower, *dom_hi, coll) > 0) {
+        ext_above = std::max(
+            ext_above,
+            ExtrapolateOorEqualRows(stats, *lower, mod_count, is_unique));
+      }
+      if (upper_inc && CompareUnderCollation(*upper, *dom_hi, coll) > 0) {
+        ext_above = std::max(
+            ext_above,
+            ExtrapolateOorEqualRows(stats, *upper, mod_count, is_unique));
+      }
     }
   }
   double ext_below = 0.0;
@@ -5092,10 +5105,17 @@ double ExtrapolateOorRangeRows(const ColumnStats& stats,
       } else {
         ext_below = lower.has_value() ? (0.125 * eff_mod) : (0.25 * eff_mod);
       }
-      if (lower.has_value() && upper_inc && u_vs_lo < 0) {
-        ext_below = std::max(
-            ext_below,
-            ExtrapolateOorEqualRows(stats, *upper, mod_count, is_unique));
+      if (lower.has_value()) {
+        if (upper_inc && u_vs_lo < 0) {
+          ext_below = std::max(
+              ext_below,
+              ExtrapolateOorEqualRows(stats, *upper, mod_count, is_unique));
+        }
+        if (lower_inc && CompareUnderCollation(*lower, *dom_lo, coll) < 0) {
+          ext_below = std::max(
+              ext_below,
+              ExtrapolateOorEqualRows(stats, *lower, mod_count, is_unique));
+        }
       }
     }
   }
