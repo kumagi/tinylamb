@@ -3647,11 +3647,13 @@ optional<llvm::CmpInst::Predicate> UCmpPred(BO op) noexcept {
                           : std::nullopt;
 }
 pair<Val*, Val*> EmitOvf(IrUnit& u, Intr::ID id, Val* a, Val* b) {
-  auto* p = u.b.CreateCall(u.Intrinsic(id, {u.i64}), {a, b});
+  auto* p = u.b.CreateCall(u.Intrinsic(id, {a->getType()}), {a, b});
   return {u.b.CreateExtractValue(p, 0), u.b.CreateExtractValue(p, 1)};
 }
 struct SsaLane {
-  Val *bits{nullptr}, *is_null{nullptr};  // i64, i1
+  // Scalar i64/i1, or `<W x iN>`/`<W x i1>` for a W-lane group (U4d). A DOUBLE
+  // payload may also be carried in its floating type.
+  Val *bits{nullptr}, *is_null{nullptr};
   bool is_double{false};
   SsaLane() = default;
   SsaLane(Val* b, Val* n, bool dbl = false) noexcept
@@ -8117,15 +8119,73 @@ SsaLane EmitDictionaryLookup(IrUnit& u, Val* dict, Val* size, Val* code,
     bits = u.b.CreateCall(u.Intrinsic(llvm::Intrinsic::bswap, {u.i64}), {bits});
   return {bits, missing};
 }
+// U4d operator core: every helper derives its integer, mask, and constant types
+// from its operands, so one definition lowers a scalar lane, `<W x i64>`, and
+// narrow `<W x i8/i16/i32>` groups alike.
+Val* LaneC(const Val* like, uint64_t v) {
+  Ty* ty = like->getType();
+  if (ty->isFPOrFPVectorTy()) {
+    ty = ty->getWithNewType(llvm::Type::getInt64Ty(ty->getContext()));
+  }
+  return llvm::ConstantInt::get(
+      ty, llvm::APInt(64, v).trunc(ty->getScalarSizeInBits()));
+}
+Ty* LaneTy(const Val* like, Ty* elem) {
+  return like->getType()->getWithNewType(elem);
+}
+Val* LaneB(const Val* mask_like, bool v) {
+  return llvm::ConstantInt::getBool(mask_like->getType(), v);
+}
+Val* LaneZ(IrUnit& u, Val* mask, const Val* like) {
+  return u.b.CreateZExt(mask, LaneC(like, 0)->getType());
+}
+Val* EmitSignedMulHi64Vec(IrUnit& u, Val* a, Val* b, unsigned width);
+// High 64 bits of the signed product, for a scalar or `<W x i64>` lane group.
+Val* EmitSignedMulHi64(IrUnit& u, Val* a, Val* b) {
+  if (const auto* vt = llvm::dyn_cast<llvm::FixedVectorType>(a->getType())) {
+    return EmitSignedMulHi64Vec(u, a, b, vt->getNumElements());
+  }
+  Val* prod =
+      u.b.CreateMul(u.b.CreateSExt(a, u.i128), u.b.CreateSExt(b, u.i128));
+  return u.b.CreateTrunc(u.b.CreateLShr(prod, 64), u.i64);
+}
+// True on lanes whose payload lies outside [lo, hi].
+Val* EmitOutside(IrUnit& u, Val* bits, int64_t lo, int64_t hi) {
+  return u.Or(u.Slt(bits, LaneC(bits, U64(lo))),
+              u.Sgt(bits, LaneC(bits, U64(hi))));
+}
+// Lanes entering the mask scope opened by `op` on operand `src`.
+Val* EmitMaskCond(IrUnit& u, LambScalar::MaskOp op, const SsaLane& src,
+                  Val* failed) {
+  using MO = LambScalar::MaskOp;
+  Val *ok = u.Not(failed), *z = LaneC(src.bits, 0);
+  switch (op) {
+    case MO::kIsTrue:
+      return u.And(ok, u.And(u.Not(src.is_null), u.Ne(src.bits, z)));
+    case MO::kIsNotTrue:
+    case MO::kOrRight:
+      return u.And(ok, u.Or(src.is_null, u.Eq(src.bits, z)));
+    case MO::kIsNull:
+      return u.And(ok, src.is_null);
+    case MO::kAndRight:
+      return u.And(ok, u.Or(src.is_null, u.Ne(src.bits, z)));
+    case MO::kOnOk:
+      return ok;
+    case MO::kOnError:
+      return failed;
+  }
+  return LaneB(failed, false);
+}
 Val* EmitNonBool(IrUnit& u, const SsaLane& l) {
-  return u.And(u.Not(l.is_null), u.Not(u.Ule(l.bits, u.I64(1))));
+  return u.And(u.Not(l.is_null), u.Not(u.Ule(l.bits, LaneC(l.bits, 1))));
 }
 SsaLane EmitUnarySsa(IrUnit& u, UO op, const SsaLane& c, bool checked,
-                     Val** err) {
+                     Val** err, bool bool_canonical = false) {
   using enum UO;
-  Val *nn = u.Not(c.is_null), *z = u.I64(0);
+  Val *nn = u.Not(c.is_null), *z = LaneC(c.bits, 0);
   if (op == kIsNull || op == kIsNotNull) {
-    return {u.Z64(op == kIsNull ? c.is_null : nn), BFalse(u)};
+    return {LaneZ(u, op == kIsNull ? c.is_null : nn, c.bits),
+            LaneB(c.is_null, false)};
   }
   if (op == kBitwiseNot) {
     return {u.Not(c.bits), c.is_null};
@@ -8138,14 +8198,20 @@ SsaLane EmitUnarySsa(IrUnit& u, UO op, const SsaLane& c, bool checked,
     *err = u.And(nn, o);
     return {v, c.is_null};
   }
-  *err = EmitNonBool(u, c);
-  Val* bt = u.And(u.Ne(c.bits, z), u.Ule(c.bits, u.I64(1)));
+  Val* bt = nullptr;
+  if (bool_canonical) {
+    bt = u.Ne(c.bits, z);
+  } else {
+    *err = EmitNonBool(u, c);
+    bt = u.And(u.Ne(c.bits, z), u.Ule(c.bits, LaneC(c.bits, 1)));
+  }
   if (op == kNot) {
-    return {u.Z64(u.Not(bt)), c.is_null};
+    return {LaneZ(u, u.Not(bt), c.bits), c.is_null};
   }
   Val* hit = u.And(nn, (op == kIsTrue || op == kIsNotTrue) ? bt : u.Not(bt));
-  return {u.Z64((op == kIsNotTrue || op == kIsNotFalse) ? u.Not(hit) : hit),
-          BFalse(u)};
+  return {LaneZ(u, (op == kIsNotTrue || op == kIsNotFalse) ? u.Not(hit) : hit,
+                c.bits),
+          LaneB(c.is_null, false)};
 }
 // SQL distinctness is total. Neither operand's payload is observable
 // when its null bit is set.
@@ -8153,78 +8219,109 @@ SsaLane EmitDistinctSsa(IrUnit& u, BO op, const SsaLane& l, const SsaLane& r,
                         Val* equal) {
   auto* same =
       u.Sel(u.Or(l.is_null, r.is_null), u.And(l.is_null, r.is_null), equal);
-  return {u.Z64(op == BO::kIsNotDistinctFrom ? same : u.Not(same)), BFalse(u)};
+  return {LaneZ(u, op == BO::kIsNotDistinctFrom ? same : u.Not(same), l.bits),
+          LaneB(l.is_null, false)};
 }
 
+// Facts about the operands of an integer/BOOL binary that let the emitter drop
+// checks. All default to "unknown".
+struct LaneOpFacts {
+  bool checked{true};       // Overflow / zero-divisor checks required.
+  bool l_canonical{false};  // BOOL payload is known to be in {0, 1}.
+  bool r_canonical{false};
+  bool true_only{false};       // E1: no consumer tells FALSE from NULL.
+  bool shift_in_range{false};  // Shift amount is known to be in [0, 63].
+  bool unsigned_lanes{false};  // C4: narrow lanes hold zero-extended values.
+};
+
 SsaLane EmitBinarySsa(IrUnit& u, BO op, const SsaLane& l, const SsaLane& r,
-                      bool checked, Val** err) {
+                      const LaneOpFacts& facts, Val** err) {
   using enum BO;
-  Val *en = u.Or(l.is_null, r.is_null), *nn = u.Not(en), *z = u.I64(0);
-  if (const auto pred = CmpPred(op)) {
-    return {u.Z64(u.b.CreateICmp(*pred, l.bits, r.bits)), en};
+  Val *en = u.Or(l.is_null, r.is_null), *nn = u.Not(en), *z = LaneC(l.bits, 0);
+  if (const auto pred = facts.unsigned_lanes ? UCmpPred(op) : CmpPred(op)) {
+    return {LaneZ(u, u.b.CreateICmp(*pred, l.bits, r.bits), l.bits), en};
   }
   if (op == kAnd || op == kOr || op == kXor) {
-    Val *lnz = u.Ne(l.bits, z), *rnz = u.Ne(r.bits, z);
+    Val *no = LaneB(en, false), *lnz = u.Ne(l.bits, z), *rnz = u.Ne(r.bits, z);
+    Val* l_bad = facts.l_canonical ? no : EmitNonBool(u, l);
     if (op == kXor) {
-      *err = u.Or(EmitNonBool(u, l), EmitNonBool(u, r));
-      return {u.Z64(u.Xor(lnz, rnz)), en};
+      *err = u.Or(l_bad, facts.r_canonical ? no : EmitNonBool(u, r));
+      return {LaneZ(u, u.Xor(lnz, rnz), l.bits), en};
     }
     const bool is_and = op == kAnd;
-    Val* rhs_active = u.Or(l.is_null, is_and ? lnz : u.Not(lnz));
-    *err = u.Or(EmitNonBool(u, l),
-                u.Sel(rhs_active, EmitNonBool(u, r), BFalse(u)));
-    if (l.is_null == BFalse(u) && r.is_null == BFalse(u)) {
-      return {u.Z64(is_and ? u.And(lnz, rnz) : u.Or(lnz, rnz)), BFalse(u)};
+    if (facts.r_canonical) {
+      *err = l_bad;
+    } else {
+      Val* rhs_active = u.Or(l.is_null, is_and ? lnz : u.Not(lnz));
+      *err = u.Or(l_bad, u.Sel(rhs_active, EmitNonBool(u, r), no));
+    }
+    if (l.is_null == no && r.is_null == no) {
+      return {LaneZ(u, is_and ? u.And(lnz, rnz) : u.Or(lnz, rnz), l.bits), no};
     }
     Val *lt = u.And(u.Not(l.is_null), lnz), *rt = u.And(u.Not(r.is_null), rnz),
         *rb = is_and ? u.And(lt, rt) : u.Or(lt, rt);
-    return {u.Z64(rb), is_and ? u.Or(u.And(l.is_null, u.Or(r.is_null, rnz)),
-                                     u.And(lt, r.is_null))
-                              : u.And(u.Not(rb), en)};
+    if (facts.true_only) return {LaneZ(u, rb, l.bits), no};
+    return {LaneZ(u, rb, l.bits),
+            is_and ? u.Or(u.And(l.is_null, u.Or(r.is_null, rnz)),
+                          u.And(lt, r.is_null))
+                   : u.And(u.Not(rb), en)};
   }
   if (LambScalar::IsDistinct(op))
     return EmitDistinctSsa(u, op, l, r, u.Eq(l.bits, r.bits));
   if (op == kAdd || op == kSubtract || op == kMultiply) {
-    if (checked) {
-      const Intr::ID id = op == kAdd        ? Intr::sadd_with_overflow
-                          : op == kSubtract ? Intr::ssub_with_overflow
-                                            : Intr::smul_with_overflow;
-      auto [v, o] = EmitOvf(u, id, l.bits, r.bits);
-      *err = u.And(nn, o);
-      return {v, en};
+    if (!facts.checked) {
+      Val* res = op == kAdd        ? u.Add(l.bits, r.bits)
+                 : op == kSubtract ? u.Sub(l.bits, r.bits)
+                                   : u.Mul(l.bits, r.bits);
+      return {res, en};
     }
-    Val* res = op == kAdd        ? u.Add(l.bits, r.bits)
-               : op == kSubtract ? u.Sub(l.bits, r.bits)
-                                 : u.Mul(l.bits, r.bits);
-    return {res, en};
+    if (op == kMultiply && l.bits->getType()->isVectorTy()) {
+      // E19: `smul.with.overflow.vWi64` scalarizes; derive the overflow bit
+      // from the signed high half instead.
+      Val* lo = u.Mul(l.bits, r.bits);
+      Val* hi = EmitSignedMulHi64(u, l.bits, r.bits);
+      *err = u.And(nn, u.Ne(hi, u.b.CreateAShr(lo, LaneC(lo, 63))));
+      return {lo, en};
+    }
+    const Intr::ID id = op == kAdd        ? Intr::sadd_with_overflow
+                        : op == kSubtract ? Intr::ssub_with_overflow
+                                          : Intr::smul_with_overflow;
+    auto [v, o] = EmitOvf(u, id, l.bits, r.bits);
+    *err = u.And(nn, o);
+    return {v, en};
   }
   if (op == kShiftLeft || op == kShiftRight) {
     // LLVM shifts by >= 64 are poison, including on speculative lanes.
     // SQL returns zero for large offsets and rejects negative offsets only
-    // when both operands are present. Right shift always zero-fills.
-    *err = u.And(nn, u.Slt(r.bits, z));
-    Val* amount = u.And(r.bits, u.I64(63));
+    // when both operands are present. Right shift always zero-fills. The
+    // `& 63` also stays on proven-in-range amounts, whose NULL or inactive
+    // lanes may still hold any payload.
+    if (!facts.shift_in_range) *err = u.And(nn, u.Slt(r.bits, z));
+    Val* amount = u.And(r.bits, LaneC(r.bits, 63));
     Val* shifted =
         op == kShiftLeft ? u.Shl(l.bits, amount) : u.LShr(l.bits, amount);
-    return {u.Sel(u.Ult(r.bits, u.I64(64)), shifted, z), en};
+    if (facts.shift_in_range) return {shifted, en};
+    return {u.Sel(u.Ult(r.bits, LaneC(r.bits, 64)), shifted, z), en};
   }
   if (op == kModulo || op == kDivide) {
-    Val* m1 = u.I64(~uint64_t{0});
-    Val* bad = u.Or(u.Eq(r.bits, z),
-                    u.And(u.Eq(l.bits, u.I64(U64(kI64Min))), u.Eq(r.bits, m1)));
-    if (checked) {
+    Val* m1 = LaneC(r.bits, ~uint64_t{0});
+    Val* bad = u.Or(
+        u.Eq(r.bits, z),
+        u.And(u.Eq(l.bits, LaneC(l.bits, U64(kI64Min))), u.Eq(r.bits, m1)));
+    if (facts.checked) {
       *err = u.And(nn, bad);
     }
     // Both sdiv and srem are poison for INT64_MIN / -1 and zero
     // divisors, even on lanes discarded by an enclosing branch.
-    auto* divisor = u.Sel(u.Or(en, bad), u.I64(1), r.bits);
+    auto* divisor = u.Sel(u.Or(en, bad), LaneC(r.bits, 1), r.bits);
     return {op == kModulo ? u.b.CreateSRem(l.bits, divisor)
                           : u.b.CreateSDiv(l.bits, divisor),
             en};
   }
-  *err = BTrue(u);
-  return {z, BTrue(u)};
+  *err = LaneB(en, true);
+  return {z, LaneB(en, true)};
 }
+// DOUBLE results of the two helpers below are returned in their floating type.
 SsaLane EmitUnaryDoubleSsa(IrUnit& u, UO op, const SsaLane& c);
 SsaLane EmitBinaryDoubleSsa(IrUnit& u, BO op, const SsaLane& l,
                             const SsaLane& r, Val** err,
@@ -9679,50 +9776,255 @@ struct CivilPartsIr {
 };
 
 // Neri-Schneider (2022) Euclidean Affine Functions civil_from_days over
-// safe_days in [kDateMinDays - 3, kDateMaxDays + 3]. Works for scalar
-// (vec_width == 0) and SIMD <W x i32>/<W x i64> with zero sdiv/udiv/srem/urem.
-[[nodiscard]] CivilPartsIr EmitNeriSchneiderCivil(IrUnit& u, Val* safe_i64,
-                                                  unsigned vec_width);
+// safe_days in [kDateMinDays - 3, kDateMaxDays + 3], for scalar and
+// `<W x i64>` lanes, with zero sdiv/udiv/srem/urem.
+[[nodiscard]] CivilPartsIr EmitNeriSchneiderCivil(IrUnit& u, Val* safe_i64);
 [[nodiscard]] Val* EmitWeekdayMulhi(IrUnit& u, Val* safe_i64,
-                                    uint32_t epoch_offset, unsigned vec_width);
-[[nodiscard]] Val* EmitDiv7Small(IrUnit& u, Val* v_i64, unsigned vec_width);
+                                    uint32_t epoch_offset);
+[[nodiscard]] Val* EmitDiv7Small(IrUnit& u, Val* v_i64);
 [[nodiscard]] Val* EmitTimePartMulhi(IrUnit& u, Val* safe_ns_i64,
-                                     ScalarFunctionId part, unsigned vec_width);
+                                     ScalarFunctionId part);
 
 Val* EmitLaneToF64(IrUnit& u, const SsaLane& lane);
-SsaLane EmitExtractDatePartSsa(IrUnit& u, ScalarFunctionId part,
-                               const SsaLane& c, Val** err);
+
+// One civil_from_days result shared by every EXTRACT of the same DATE value
+// under the same mask (E13).
+struct CivilDateIr {
+  Val* oob{nullptr};
+  CivilPartsIr cp{};
+  Val* weekday3{nullptr};
+  Val* weekday4{nullptr};
+};
+using CivilCache = std::unordered_map<uint64_t, CivilDateIr>;
+
+// E13 + E17: EXTRACT(part FROM c) for a TIME or DATE lane group. `in_range`
+// means the payload is already proven inside its type's domain.
+SsaLane EmitDatePartSsa(IrUnit& u, ScalarFunctionId part, bool from_time,
+                        const SsaLane& c, bool in_range, uint64_t cache_key,
+                        CivilCache& cache, Val** err) {
+  using enum ScalarFunctionId;
+  Val *nn = u.Not(c.is_null), *zero = LaneC(c.bits, 0);
+  auto outside = [&](int64_t lo, int64_t hi) {
+    Val* oob =
+        in_range ? LaneB(c.is_null, false) : EmitOutside(u, c.bits, lo, hi);
+    *err = u.And(nn, oob);
+    return oob;
+  };
+  auto sanitize = [&](Val* oob) {
+    return u.Sel(u.Or(c.is_null, oob), zero, c.bits);
+  };
+  auto plus = [&](Val* v, uint64_t k) { return u.Add(v, LaneC(v, k)); };
+  if (from_time) {
+    Val* safe = sanitize(outside(kTimeMinNanos, kTimeMaxNanos));
+    return {EmitTimePartMulhi(u, safe, part), c.is_null};
+  }
+  // DATE has midnight clock fields. Keep the input NULL and failure masks.
+  if (LambScalar::IsTimeClockPart(part)) {
+    (void)outside(kDateMinDays, kDateMaxDays);
+    return {zero, c.is_null};
+  }
+  if (part == kExtractIsoyear || part == kExtractIsoweek) {
+    Val* safe = sanitize(outside(kDateMinDays, kDateMaxDays));
+    const CivilPartsIr cp = EmitNeriSchneiderCivil(
+        u, u.Sub(plus(safe, 3), EmitWeekdayMulhi(u, safe, 3U)));
+    return {part == kExtractIsoyear ? cp.y : plus(EmitDiv7Small(u, cp.ord), 1),
+            c.is_null};
+  }
+  auto [it, fresh] = cache.try_emplace(cache_key);
+  if (fresh) {
+    Val* oob = outside(kDateMinDays, kDateMaxDays);
+    Val* safe = sanitize(oob);
+    const CivilPartsIr cp = EmitNeriSchneiderCivil(u, safe);
+    Val* wd3 = EmitWeekdayMulhi(u, safe, 3U);
+    it->second = CivilDateIr{oob, cp, wd3, EmitWeekdayMulhi(u, safe, 4U)};
+  }
+  const CivilDateIr& cv = it->second;
+  *err = u.And(nn, cv.oob);
+  switch (part) {
+    case kExtractYear:
+      return {cv.cp.y, c.is_null};
+    case kExtractMonth:
+      return {cv.cp.m, c.is_null};
+    case kExtractDay:
+      return {cv.cp.d, c.is_null};
+    case kExtractQuarter:
+      return {cv.cp.q, c.is_null};
+    case kExtractDayofyear:
+      return {plus(cv.cp.ord, 1), c.is_null};
+    case kExtractDayofweek:
+      return {plus(cv.weekday4, 1), c.is_null};
+    case kExtractWeekday:
+      return {plus(cv.weekday3, 1), c.is_null};
+    default:
+      return {EmitDiv7Small(u, u.Sub(plus(cv.cp.ord, 7), cv.weekday4)),
+              c.is_null};
+  }
+}
+
+// CAST / SAFE_CAST among BOOL, INT64, DATE, and DOUBLE. A DOUBLE result is
+// returned in its floating type. `in_range` skips the DATE domain check.
+SsaLane EmitFixedCastSsa(IrUnit& u, const LambScalar::Inst& inst,
+                         const LambScalar::Inst& source, const SsaLane& arg,
+                         bool in_range, Val** err) {
+  auto result = [&](Val* bits, Val* invalid) -> SsaLane {
+    if (inst.kind == LambScalar::Kind::kSafeCast) {
+      return {bits, u.Or(arg.is_null, invalid)};
+    }
+    *err = invalid;
+    return {bits, arg.is_null};
+  };
+  if (inst.predicate_result) {
+    // NaN is true. Both signs of floating zero are false.
+    Val* nonzero = nullptr;
+    if (arg.is_double) {
+      Val* f = EmitLaneToF64(u, arg);
+      nonzero = u.b.CreateFCmpUNE(f, llvm::ConstantFP::get(f->getType(), 0.0));
+    } else {
+      nonzero = u.Ne(arg.bits, LaneC(arg.bits, 0));
+    }
+    return {LaneZ(u, nonzero, arg.bits), arg.is_null};
+  }
+  // An explicit BOOL -> INT64 drops the predicate domain but keeps the
+  // physical word, including UNKNOWN's null flag.
+  if (source.type == inst.type ||
+      (LambScalar::Predicate(source) && inst.type == ValueType::kInt64)) {
+    return arg;
+  }
+  if (source.type == ValueType::kDate || inst.type == ValueType::kDate) {
+    // DATE stores signed epoch days. Only the integer-to-DATE direction
+    // requires a positive year (TryFormatDateDays).
+    if (inst.type != ValueType::kDate || in_range) return arg;
+    using namespace std::chrono;
+    constexpr auto first =
+        sys_days{year{1} / January / 1}.time_since_epoch().count();
+    return result(arg.bits,
+                  u.And(u.Not(arg.is_null),
+                        EmitOutside(u, arg.bits, first, kDateMaxDays)));
+  }
+  Val* number = EmitLaneToF64(u, arg);
+  if (inst.type == ValueType::kDouble) return {number, arg.is_null, true};
+  // CastToInteger rounds ties away from zero. Ordered comparisons also reject
+  // NaN. Keep poison out of FPToSI even in skipped arms.
+  Ty* fty = number->getType();
+  Val* zero = llvm::ConstantFP::get(fty, 0.0);
+  Val* rounded = u.b.CreateCall(u.Intrinsic(Intr::round, {fty}),
+                                {u.Sel(arg.is_null, zero, number)});
+  Val* valid =
+      u.And(u.b.CreateFCmpOGE(rounded, llvm::ConstantFP::get(fty, -0x1p63)),
+            u.b.CreateFCmpOLT(rounded, llvm::ConstantFP::get(fty, 0x1p63)));
+  return result(
+      u.b.CreateFPToSI(u.Sel(valid, rounded, zero), LaneTy(number, u.i64)),
+      u.Not(valid));
+}
+
+// E4 + E19: INT64 DIV / MOD by a compile-time constant (`nonneg`: dividend is
+// known >= 0; `fits_i32`: dividend is known to fit in i32).
+SsaLane EmitDivModByImm(IrUnit& u, bool is_mod, int64_t d, const SsaLane& l,
+                        Val* en, bool nonneg, bool fits_i32, Val** err) {
+  Val *x = l.bits, *nn = u.Not(en);
+  auto k = [&](uint64_t v) { return LaneC(x, v); };
+  auto from_quotient = [&](Val* q) -> SsaLane {
+    return {is_mod ? u.Sub(x, u.Mul(q, k(U64(d)))) : q, en};
+  };
+  const SignedDivMagicI64 magic = ComputeSignedDivMagicI64(d);
+  const uint64_t flags = magic.shift_and_flags;
+  const uint64_t s = flags & LambScalar::kDivMagicShiftMask;
+  *err = LaneB(en, false);
+  switch (ClassifyDivMagic(flags)) {
+    case DivClass::kZero:
+      *err = nn;
+      return {k(0), en};
+    case DivClass::kPosOne:
+      return {is_mod ? k(0) : x, en};
+    case DivClass::kNegOne:
+      *err = u.And(nn, u.Eq(x, k(U64(kI64Min))));
+      return {is_mod ? k(0) : u.b.CreateNeg(x), en};
+    case DivClass::kPow2Pos: {
+      if (nonneg) {
+        return {is_mod ? u.And(x, k((uint64_t{2} << s) - 1U))
+                       : u.LShr(x, k(s + 1U)),
+                en};
+      }
+      Val* adj = u.LShr(u.b.CreateAShr(x, k(s)), k(63U - s));
+      Val* q = u.b.CreateAShr(u.Add(x, adj), k(s + 1U));
+      return {is_mod ? u.Sub(x, u.Shl(q, k(s + 1U))) : q, en};
+    }
+    case DivClass::kPow2Neg: {
+      const auto sh =
+          static_cast<unsigned>(std::countr_zero(uint64_t{0} - U64(d)));
+      if (sh == 63U) {
+        Val* is_min = u.Eq(x, k(U64(kI64Min)));
+        return {is_mod ? u.Sel(is_min, k(0), x) : LaneZ(u, is_min, x), en};
+      }
+      if (nonneg) {
+        return {is_mod ? u.And(x, k((uint64_t{1} << sh) - 1U))
+                       : u.b.CreateNeg(u.LShr(x, k(sh))),
+                en};
+      }
+      Val* adj = u.LShr(u.b.CreateAShr(x, k(sh - 1U)), k(64U - sh));
+      Val* q_pos = u.b.CreateAShr(u.Add(x, adj), k(sh));
+      return {is_mod ? u.Sub(x, u.Shl(q_pos, k(sh))) : u.b.CreateNeg(q_pos),
+              en};
+    }
+    case DivClass::kI32Magic:
+      if (fits_i32) {
+        const auto s32 = (flags & LambScalar::kDivMagicI32ShiftMask) >>
+                         LambScalar::kDivMagicI32ShiftOff;
+        const auto mul32 = std::bit_cast<int32_t>(
+            static_cast<uint32_t>(flags >> LambScalar::kDivMagicI32MulOff));
+        Ty* t32 = LaneTy(x, u.i32);
+        Val* x32 = u.b.CreateTrunc(x, t32);
+        Val* prod = u.Mul(u.b.CreateSExt(x32, x->getType()),
+                          k(U64(static_cast<int64_t>(mul32))));
+        Val* q32 = u.b.CreateTrunc(u.LShr(prod, k(32)), t32);
+        if ((flags & LambScalar::kDivMagicI32Add) != 0) q32 = u.Add(q32, x32);
+        if ((flags & LambScalar::kDivMagicI32Sub) != 0) q32 = u.Sub(q32, x32);
+        if (s32 > 0) q32 = u.b.CreateAShr(q32, LaneC(q32, s32));
+        q32 = u.Add(q32, u.LShr(q32, LaneC(q32, 31)));
+        return from_quotient(u.b.CreateSExt(q32, x->getType()));
+      }
+      [[fallthrough]];
+    default: {
+      Val* q = EmitSignedMulHi64(u, x, k(U64(magic.mul)));
+      if ((flags & LambScalar::kDivMagicAdd) != 0) q = u.Add(q, x);
+      if ((flags & LambScalar::kDivMagicSub) != 0) q = u.Sub(q, x);
+      if (s > 0) q = u.b.CreateAShr(q, k(s));
+      return from_quotient(u.Add(q, u.LShr(q, k(63))));
+    }
+  }
+}
 
 // Inputs are already typed by LambScalar. Only errors produced here can be
 // absorbed by SAFE_* functions. The enclosing stage propagates child errors.
+// `checked == false` drops the overflow check of ABS. DOUBLE results are
+// returned in their floating type.
 optional<SsaLane> EmitNumericBuiltin(IrUnit& u, ScalarFunctionId id,
                                      const SsaLane& arg, const SsaLane* right,
-                                     bool floating, Val** failed) {
+                                     bool floating, Val** failed,
+                                     bool checked = true) {
   using enum ScalarFunctionId;
-  auto* zero = u.I64(0);
-  auto safe = [&](SsaLane result, Val* invalid) {
-    result.is_null = u.Or(result.is_null, invalid);
-    return result;
+  Val* zero = LaneC(arg.bits, 0);
+  auto fconst = [](const Val* like, double v) {
+    return llvm::ConstantFP::get(like->getType(), v);
   };
+  auto either_null = [&] { return u.Or(arg.is_null, right->is_null); };
   switch (id) {
     case kGreatest:
     case kLeast: {
       const auto& other = right ? *right : arg;
-      auto* missing = u.Or(arg.is_null, other.is_null);
+      Val* missing = u.Or(arg.is_null, other.is_null);
       if (!floating) {
-        auto* take = id == kGreatest ? u.Sgt(other.bits, arg.bits)
-                                     : u.Slt(other.bits, arg.bits);
+        Val* take = id == kGreatest ? u.Sgt(other.bits, arg.bits)
+                                    : u.Slt(other.bits, arg.bits);
         return SsaLane{u.Sel(take, other.bits, arg.bits), missing};
       }
-      auto* lhs = EmitLaneToF64(u, arg);
-      auto* rhs = EmitLaneToF64(u, other);
-      auto* take = id == kGreatest ? u.b.CreateFCmpOGT(rhs, lhs)
-                                   : u.b.CreateFCmpOLT(rhs, lhs);
-      auto* chosen = u.b.CreateBitCast(u.Sel(take, rhs, lhs), u.i64);
-      auto* nan = u.I64(
-          std::bit_cast<uint64_t>(std::numeric_limits<double>::quiet_NaN()));
-      return SsaLane{u.Sel(u.b.CreateFCmpUNO(lhs, rhs), nan, chosen), missing,
-                     true};
+      Val *lhs = EmitLaneToF64(u, arg), *rhs = EmitLaneToF64(u, other);
+      Val* take = id == kGreatest ? u.b.CreateFCmpOGT(rhs, lhs)
+                                  : u.b.CreateFCmpOLT(rhs, lhs);
+      Val* nan = fconst(lhs, std::numeric_limits<double>::quiet_NaN());
+      return SsaLane{
+          u.Sel(u.b.CreateFCmpUNO(lhs, rhs), nan, u.Sel(take, rhs, lhs)),
+          missing, true};
     }
     case kSafeAdd:
     case kSafeSubtract:
@@ -9732,47 +10034,55 @@ optional<SsaLane> EmitNumericBuiltin(IrUnit& u, ScalarFunctionId id,
                       : id == kSafeSubtract ? BO::kSubtract
                       : id == kSafeMultiply ? BO::kMultiply
                                             : BO::kDivide;
-      Val* invalid = BFalse(u);
-      auto result = floating
-                        ? EmitBinaryDoubleSsa(u, op, arg, *right, &invalid)
-                        : EmitBinarySsa(u, op, arg, *right, true, &invalid);
-      return safe(result, invalid);
+      Val* invalid = LaneB(arg.is_null, false);
+      auto result = floating ? EmitBinaryDoubleSsa(u, op, arg, *right, &invalid)
+                             : EmitBinarySsa(u, op, arg, *right, {}, &invalid);
+      result.is_null = u.Or(result.is_null, invalid);
+      return result;
     }
     case kSafeNegate: {
       if (arg.is_double) return EmitUnaryDoubleSsa(u, UO::kMinus, arg);
-      Val* invalid = BFalse(u);
+      Val* invalid = LaneB(arg.is_null, false);
       auto result = EmitUnarySsa(u, UO::kMinus, arg, true, &invalid);
-      return safe(result, invalid);
+      result.is_null = u.Or(result.is_null, invalid);
+      return result;
     }
     case kAbs:
-      if (arg.is_double)
-        return SsaLane{u.And(arg.bits, u.I64(0x7fffffffffffffffULL)),
-                       arg.is_null, true};
-      *failed = u.And(u.Not(arg.is_null), u.Eq(arg.bits, u.I64(U64(kI64Min))));
+      if (arg.is_double) {
+        Val* x = EmitLaneToF64(u, arg);
+        return SsaLane{
+            u.b.CreateCall(u.Intrinsic(Intr::fabs, {x->getType()}), {x}),
+            arg.is_null, true};
+      }
+      if (checked) {
+        *failed = u.And(u.Not(arg.is_null),
+                        u.Eq(arg.bits, LaneC(arg.bits, U64(kI64Min))));
+      }
       return SsaLane{
           u.Sel(u.Slt(arg.bits, zero), u.b.CreateNeg(arg.bits), arg.bits),
           arg.is_null};
     case kSign: {
-      if (!arg.is_double)
-        return SsaLane{
-            u.Sub(u.Z64(u.Sgt(arg.bits, zero)), u.Z64(u.Slt(arg.bits, zero))),
-            arg.is_null};
-      auto* x = EmitLaneToF64(u, arg);
-      auto* z = llvm::ConstantFP::get(x->getType(), 0.0);
-      auto* v =
-          u.Sel(u.b.CreateFCmpOGT(x, z), u.I64(std::bit_cast<uint64_t>(1.0)),
-                u.Sel(u.b.CreateFCmpOLT(x, z),
-                      u.I64(std::bit_cast<uint64_t>(-1.0)), zero));
-      return SsaLane{u.Sel(u.b.CreateFCmpUNO(x, x), arg.bits, v), arg.is_null,
-                     true};
+      if (!arg.is_double) {
+        return SsaLane{u.Sub(LaneZ(u, u.Sgt(arg.bits, zero), arg.bits),
+                             LaneZ(u, u.Slt(arg.bits, zero), arg.bits)),
+                       arg.is_null};
+      }
+      Val *x = EmitLaneToF64(u, arg), *z = fconst(x, 0.0);
+      Val* v = u.Sel(u.b.CreateFCmpOGT(x, z), fconst(x, 1.0),
+                     u.Sel(u.b.CreateFCmpOLT(x, z), fconst(x, -1.0), z));
+      return SsaLane{u.Sel(u.b.CreateFCmpUNO(x, x), x, v), arg.is_null, true};
     }
     case kIsInf:
     case kIsNan: {
       if (!arg.is_double) return SsaLane{zero, arg.is_null};
-      auto* mag = u.And(arg.bits, u.I64(0x7fffffffffffffffULL));
-      auto* inf = u.I64(0x7ff0000000000000ULL);
-      return SsaLane{u.Z64(id == kIsInf ? u.Eq(mag, inf) : u.Ult(inf, mag)),
-                     arg.is_null};
+      Val* x = EmitLaneToF64(u, arg);
+      Val* hit = id == kIsNan
+                     ? u.b.CreateFCmpUNO(x, x)
+                     : u.b.CreateFCmpOEQ(
+                           u.b.CreateCall(
+                               u.Intrinsic(Intr::fabs, {x->getType()}), {x}),
+                           fconst(x, std::numeric_limits<double>::infinity()));
+      return SsaLane{LaneZ(u, hit, arg.bits), arg.is_null};
     }
     case kRound:
     case kTrunc:
@@ -9783,26 +10093,22 @@ optional<SsaLane> EmitNumericBuiltin(IrUnit& u, ScalarFunctionId id,
       // A supplied precision requires the checked decimal scaling routine.
       if (right) return {};
       if (!arg.is_double) return arg;
-      auto* x = EmitLaneToF64(u, arg);
+      Val* x = EmitLaneToF64(u, arg);
       const auto op = id == kFloor                      ? Intr::floor
                       : id == kRound                    ? Intr::round
                       : id == kTrunc || id == kTruncate ? Intr::trunc
                                                         : Intr::ceil;
-      auto* fn = u.Intrinsic(op, {x->getType()});
-      auto* bits = u.b.CreateBitCast(u.b.CreateCall(fn, {x}), u.i64);
+      Val* res = u.b.CreateCall(u.Intrinsic(op, {x->getType()}), {x});
       if (op == Intr::round || op == Intr::trunc)
-        bits = u.Sel(u.b.CreateFCmpUNO(x, x), arg.bits, bits);
-      return SsaLane{bits, arg.is_null, true};
+        res = u.Sel(u.b.CreateFCmpUNO(x, x), x, res);
+      return SsaLane{res, arg.is_null, true};
     }
     case kInternalBitAnd:
-      return SsaLane{u.And(arg.bits, right->bits),
-                     u.Or(arg.is_null, right->is_null)};
+      return SsaLane{u.And(arg.bits, right->bits), either_null()};
     case kInternalBitOr:
-      return SsaLane{u.Or(arg.bits, right->bits),
-                     u.Or(arg.is_null, right->is_null)};
+      return SsaLane{u.Or(arg.bits, right->bits), either_null()};
     case kInternalBitXor:
-      return SsaLane{u.b.CreateXor(arg.bits, right->bits),
-                     u.Or(arg.is_null, right->is_null)};
+      return SsaLane{u.Xor(arg.bits, right->bits), either_null()};
     case kInternalShiftLeft:
     case kInternalShiftRight:
     case kDiv:
@@ -9812,35 +10118,32 @@ optional<SsaLane> EmitNumericBuiltin(IrUnit& u, ScalarFunctionId id,
                       : id == kMod               ? BO::kModulo
                       : id == kInternalShiftLeft ? BO::kShiftLeft
                                                  : BO::kShiftRight;
-      return EmitBinarySsa(u, op, arg, *right, true, failed);
+      return EmitBinarySsa(u, op, arg, *right, {}, failed);
     }
     case kBitCount: {
-      auto* call =
-          u.b.CreateCall(u.Intrinsic(Intr::ctpop, {u.i64}), {arg.bits});
-      jit_detail::SetSignedRangeMetadata(call, 0, 64);
+      auto* call = u.b.CreateCall(
+          u.Intrinsic(Intr::ctpop, {arg.bits->getType()}), {arg.bits});
+      if (!call->getType()->isVectorTy())
+        jit_detail::SetSignedRangeMetadata(call, 0, 64);
       return SsaLane{call, arg.is_null};
     }
     case kSqrt: {
       if (right) return {};
-      auto* x = EmitLaneToF64(u, arg);
-      auto* z = llvm::ConstantFP::get(x->getType(), 0.0);
-      auto* neg = u.b.CreateFCmpOLT(x, z);
+      Val *x = EmitLaneToF64(u, arg), *z = fconst(x, 0.0);
+      Val* neg = u.b.CreateFCmpOLT(x, z);
       *failed = u.And(u.Not(arg.is_null), neg);
       // llvm.sqrt returns poison for strictly negative operands (< -0.0);
       // -0.0 and NaN are preserved (-0.0 is not < 0.0).
-      auto* safe_x = u.Sel(u.Or(arg.is_null, neg), z, x);
-      auto* res =
-          u.b.CreateCall(u.Intrinsic(Intr::sqrt, {x->getType()}), {safe_x});
-      return SsaLane{u.b.CreateBitCast(res, u.i64), arg.is_null, true};
+      Val* safe_x = u.Sel(u.Or(arg.is_null, neg), z, x);
+      return SsaLane{
+          u.b.CreateCall(u.Intrinsic(Intr::sqrt, {x->getType()}), {safe_x}),
+          arg.is_null, true};
     }
     case kIeeeDivide: {
       if (!right) return {};
-      auto* lhs = EmitLaneToF64(u, arg);
-      auto* rhs = EmitLaneToF64(u, *right);
       // IEEE_DIVIDE follows IEEE-754 directly without raising on 0 or overflow.
-      auto* res = u.b.CreateFDiv(lhs, rhs);
-      return SsaLane{u.b.CreateBitCast(res, u.i64),
-                     u.Or(arg.is_null, right->is_null), true};
+      Val *lhs = EmitLaneToF64(u, arg), *rhs = EmitLaneToF64(u, *right);
+      return SsaLane{u.b.CreateFDiv(lhs, rhs), either_null(), true};
     }
     default:
       return {};
@@ -10997,102 +11300,17 @@ void CodegenBuilder::EmitStage(
       Val* en = u.Or(lv.is_null, rv.is_null);
       Val* nn = u.Not(en);
       if (ri.kind == kImm) {
-        const int64_t d = program.imm_words[ri.lhs];
-        const SignedDivMagicI64 magic = ComputeSignedDivMagicI64(d);
-        const DivClass dc = ClassifyDivMagic(magic.shift_and_flags);
-        if (dc == DivClass::kZero) {
-          *err_out = nn;
-          return SsaLane{u.I64(0), en};
-        }
-        if (dc == DivClass::kPosOne) {
-          *err_out = BFalse(u);
-          return SsaLane{is_mod ? u.I64(0) : lv.bits, en};
-        }
-        if (dc == DivClass::kNegOne) {
-          *err_out = u.And(nn, u.Eq(lv.bits, u.I64(U64(kI64Min))));
-          return SsaLane{is_mod ? u.I64(0) : u.b.CreateNeg(lv.bits), en};
-        }
-        const bool lhs_nn =
-            opt != nullptr && lhs_id < opt->facts.size() &&
-            opt->facts[lhs_id].range_strength != FactStrength::kNone &&
-            !opt->facts[lhs_id].int_range.is_empty &&
-            opt->facts[lhs_id].int_range.lo >= 0;
-        const uint64_t s =
-            magic.shift_and_flags & LambScalar::kDivMagicShiftMask;
-        *err_out = BFalse(u);
-        if (dc == DivClass::kPow2Pos) {
-          if (lhs_nn) {
-            return SsaLane{is_mod
-                               ? u.And(lv.bits, u.I64((uint64_t{2} << s) - 1U))
-                               : u.LShr(lv.bits, u.I64(s + 1U)),
-                           en};
-          }
-          Val* sign = u.b.CreateAShr(lv.bits, u.I64(s));
-          Val* adj = u.LShr(sign, u.I64(63U - s));
-          Val* q = u.b.CreateAShr(u.Add(lv.bits, adj), u.I64(s + 1U));
-          return SsaLane{is_mod ? u.Sub(lv.bits, u.Shl(q, u.I64(s + 1U))) : q,
-                         en};
-        }
-        if (dc == DivClass::kPow2Neg) {
-          const uint64_t ad = uint64_t{0} - U64(d);
-          const auto k = static_cast<unsigned>(std::countr_zero(ad));
-          if (k == 63U) {
-            Val* is_min = u.Eq(lv.bits, u.I64(U64(kI64Min)));
-            return SsaLane{
-                is_mod ? u.Sel(is_min, u.I64(0), lv.bits) : u.Z64(is_min), en};
-          }
-          if (lhs_nn) {
-            Val* q_pos = u.LShr(lv.bits, u.I64(k));
-            return SsaLane{is_mod
-                               ? u.And(lv.bits, u.I64((uint64_t{1} << k) - 1U))
-                               : u.b.CreateNeg(q_pos),
-                           en};
-          }
-          const unsigned sp = k - 1U;
-          Val* sign = u.b.CreateAShr(lv.bits, u.I64(sp));
-          Val* adj = u.LShr(sign, u.I64(63U - sp));
-          Val* q_pos = u.b.CreateAShr(u.Add(lv.bits, adj), u.I64(k));
-          return SsaLane{is_mod ? u.Sub(lv.bits, u.Shl(q_pos, u.I64(k)))
-                                : u.b.CreateNeg(q_pos),
-                         en};
-        }
-        const bool lhs_i32 =
-            opt != nullptr && lhs_id < opt->facts.size() &&
-            opt->facts[lhs_id].narrow_signed_bits > 0 &&
-            opt->facts[lhs_id].narrow_signed_bits <= 32 &&
-            opt->facts[lhs_id].range_strength == FactStrength::kProven;
-        Val* q = nullptr;
-        if (dc == DivClass::kI32Magic && lhs_i32) {
-          const auto s32 = static_cast<uint32_t>(
-              (magic.shift_and_flags & LambScalar::kDivMagicI32ShiftMask) >>
-              LambScalar::kDivMagicI32ShiftOff);
-          const int32_t mul32 = std::bit_cast<int32_t>(static_cast<uint32_t>(
-              magic.shift_and_flags >> LambScalar::kDivMagicI32MulOff));
-          Val* x32 = u.b.CreateTrunc(lv.bits, u.i32);
-          Val* prod = u.b.CreateMul(u.b.CreateSExt(x32, u.i64),
-                                    u.I64(U64(static_cast<int64_t>(mul32))));
-          Val* q32 = u.b.CreateTrunc(u.LShr(prod, u.I64(32)), u.i32);
-          if (magic.shift_and_flags & LambScalar::kDivMagicI32Add)
-            q32 = u.b.CreateAdd(q32, x32);
-          if (magic.shift_and_flags & LambScalar::kDivMagicI32Sub)
-            q32 = u.b.CreateSub(q32, x32);
-          if (s32 > 0) q32 = u.b.CreateAShr(q32, u.b.getInt32(s32));
-          q32 = u.b.CreateAdd(q32, u.b.CreateLShr(q32, u.b.getInt32(31)));
-          q = u.b.CreateSExt(q32, u.i64);
-        } else {
-          Val* prod =
-              u.b.CreateMul(u.b.CreateSExt(lv.bits, u.i128),
-                            llvm::ConstantInt::getSigned(u.i128, magic.mul));
-          q = u.b.CreateTrunc(u.b.CreateLShr(prod, 64), u.i64);
-          if (magic.shift_and_flags & LambScalar::kDivMagicAdd)
-            q = u.Add(q, lv.bits);
-          if (magic.shift_and_flags & LambScalar::kDivMagicSub)
-            q = u.Sub(q, lv.bits);
-          if (s > 0) q = u.b.CreateAShr(q, u.I64(s));
-          q = u.Add(q, u.LShr(q, u.I64(63)));
-        }
-        return SsaLane{is_mod ? u.Sub(lv.bits, u.Mul(q, u.I64(U64(d)))) : q,
-                       en};
+        const ScalarInstFacts* lf = opt != nullptr && lhs_id < opt->facts.size()
+                                        ? &opt->facts[lhs_id]
+                                        : nullptr;
+        const bool lhs_nn = lf != nullptr &&
+                            lf->range_strength != FactStrength::kNone &&
+                            !lf->int_range.is_empty && lf->int_range.lo >= 0;
+        const bool lhs_i32 = lf != nullptr && lf->narrow_signed_bits > 0 &&
+                             lf->narrow_signed_bits <= 32 &&
+                             lf->range_strength == FactStrength::kProven;
+        return EmitDivModByImm(u, is_mod, program.imm_words[ri.lhs], lv, en,
+                               lhs_nn, lhs_i32, err_out);
       }
       if (ri.kind == kFrameSlot) {
         const auto it =
@@ -11183,10 +11401,7 @@ void CodegenBuilder::EmitStage(
       }
     }
     // E13: cache civil_from_days per (mask, DATE SSA ID) inside evaluate().
-    struct CivilDateIr {
-      Val *oob{}, *y{}, *m{}, *d{}, *q{}, *doy{}, *weekday3{}, *weekday4{};
-    };
-    std::unordered_map<uint64_t, CivilDateIr> civil_cache;
+    CivilCache civil_cache;
     vector<Checked> values;
     values.reserve(count);
     vector<Val*> mask_vals(program.masks.empty() ? 0 : count, nullptr);
@@ -12361,144 +12576,27 @@ void CodegenBuilder::EmitStage(
               failed = u.Or(failed, invalid);
             break;
           }
-          if (inst.predicate_result) {
-            // NaN is true. Both signs of floating zero are false.
-            auto* nonzero = arg.is_double
-                                ? u.b.CreateFCmpUNE(EmitLaneToF64(u, arg),
-                                                    llvm::ConstantFP::get(
-                                                        u.b.getDoubleTy(), 0.0))
-                                : u.Ne(arg.bits, u.I64(0));
-            value = {u.Z64(nonzero), arg.is_null};
-            break;
-          }
-          // An explicit BOOL -> INT64 drops the predicate domain but keeps
-          // the physical word, including UNKNOWN's null flag.
-          if (LambScalar::Predicate(source) && inst.type == ValueType::kInt64) {
-            value = arg;
-            break;
-          }
-          if (source.type == ValueType::kDate ||
-              inst.type == ValueType::kDate) {
-            // DATE stores signed epoch days. Only the integer-to-DATE
-            // direction requires a positive year (TryFormatDateDays).
-            value = arg;
-            if (inst.type == ValueType::kDate) {
-              using namespace std::chrono;
-              constexpr auto first =
-                  sys_days{year{1} / January / 1}.time_since_epoch().count();
-              auto* invalid =
-                  u.And(u.Not(arg.is_null),
-                        u.Or(u.Slt(arg.bits, u.I64(U64(first))),
-                             u.Sgt(arg.bits, u.I64(U64(kDateMaxDays)))));
-              if (inst.kind == kSafeCast)
-                value.is_null = u.Or(arg.is_null, invalid);
-              else
-                failed = u.Or(failed, invalid);
-            }
-            break;
-          }
-          auto* number = EmitLaneToF64(u, arg);
-          if (inst.type == ValueType::kDouble) {
-            value = {u.b.CreateBitCast(number, u.i64), arg.is_null, true};
-          } else {
-            // CastToInteger rounds ties away from zero. Ordered comparisons
-            // also reject NaN. Keep poison out of FPToSI even in skipped arms.
-            auto* f64 = u.b.getDoubleTy();
-            auto* zero = llvm::ConstantFP::get(f64, 0.0);
-            auto* rounded =
-                u.b.CreateCall(u.Intrinsic(llvm::Intrinsic::round, {f64}),
-                               {u.Sel(arg.is_null, zero, number)});
-            auto* valid = u.And(
-                u.b.CreateFCmpOGE(rounded, llvm::ConstantFP::get(f64, -0x1p63)),
-                u.b.CreateFCmpOLT(rounded, llvm::ConstantFP::get(f64, 0x1p63)));
-            value = {u.b.CreateFPToSI(u.Sel(valid, rounded, zero), u.i64),
-                     arg.is_null, false};
-            if (inst.kind == kSafeCast)
-              value.is_null = u.Or(arg.is_null, u.Not(valid));
-            else
-              failed = u.Or(failed, u.Not(valid));
-          }
+          Val* cast_err = BFalse(u);
+          const ScalarInstFacts* sf =
+              opt && id < opt->facts.size() ? &opt->facts[id] : nullptr;
+          date_in_range = inst.type == ValueType::kDate && sf != nullptr &&
+                          sf->unchecked != FactStrength::kNone;
+          value =
+              EmitFixedCastSsa(u, inst, source, arg, date_in_range, &cast_err);
+          failed = u.Or(failed, cast_err);
           break;
         }
         case kCallBuiltin: {
           const auto& arg = values[inst.lhs];
           if (IsIntegerDatePart(inst.builtin)) {
-            if (program.code[inst.lhs].type == ValueType::kTime) {
-              Val* nn = u.Not(arg.value.is_null);
-              Val* oob = u.Or(u.Slt(arg.value.bits, u.I64(U64(kTimeMinNanos))),
-                              u.Sgt(arg.value.bits, u.I64(U64(kTimeMaxNanos))));
-              Val* safe_ns =
-                  u.Sel(u.Or(arg.value.is_null, oob), u.I64(0), arg.value.bits);
-              value = {
-                  EmitTimePartMulhi(u, safe_ns, inst.builtin, /*vec_width=*/0),
-                  arg.value.is_null, false};
-              failed = u.Or(arg.failed, u.And(nn, oob));
-              break;
-            }
-            // E13 + E17: reuse cached Neri-Schneider civil_from_days across
-            // multiple EXTRACTs on the same DATE SSA value within one mask.
-            using enum ScalarFunctionId;
-            const bool cacheable =
-                inst.builtin == kExtractYear || inst.builtin == kExtractMonth ||
-                inst.builtin == kExtractDay ||
-                inst.builtin == kExtractQuarter ||
-                inst.builtin == kExtractDayofyear ||
-                inst.builtin == kExtractDayofweek ||
-                inst.builtin == kExtractWeekday || inst.builtin == kExtractWeek;
-            if (cacheable) {
-              const uint64_t ckey =
-                  (static_cast<uint64_t>(program.MaskOf(id)) << 32U) | inst.lhs;
-              auto [it, fresh] = civil_cache.try_emplace(ckey);
-              if (fresh) {
-                Val* oob =
-                    u.Or(u.Slt(arg.value.bits, u.I64(U64(kDateMinDays))),
-                         u.Sgt(arg.value.bits, u.I64(U64(kDateMaxDays))));
-                Val* safe = u.Sel(u.Or(arg.value.is_null, oob), u.I64(0),
-                                  arg.value.bits);
-                const CivilPartsIr cp =
-                    EmitNeriSchneiderCivil(u, safe, /*vec_width=*/0);
-                Val* wd3 = EmitWeekdayMulhi(u, safe, 3U, /*vec_width=*/0);
-                Val* wd4 = EmitWeekdayMulhi(u, safe, 4U, /*vec_width=*/0);
-                it->second =
-                    CivilDateIr{oob, cp.y, cp.m, cp.d, cp.q, cp.ord, wd3, wd4};
-              }
-              const CivilDateIr& cv = it->second;
-              failed =
-                  u.Or(arg.failed, u.And(u.Not(arg.value.is_null), cv.oob));
-              Val* out_v = nullptr;
-              switch (inst.builtin) {
-                case kExtractYear:
-                  out_v = cv.y;
-                  break;
-                case kExtractMonth:
-                  out_v = cv.m;
-                  break;
-                case kExtractDay:
-                  out_v = cv.d;
-                  break;
-                case kExtractQuarter:
-                  out_v = cv.q;
-                  break;
-                case kExtractDayofyear:
-                  out_v = u.Add(cv.doy, u.I64(1));
-                  break;
-                case kExtractDayofweek:
-                  out_v = u.Add(cv.weekday4, u.I64(1));
-                  break;
-                case kExtractWeekday:
-                  out_v = u.Add(cv.weekday3, u.I64(1));
-                  break;
-                default:
-                  out_v = EmitDiv7Small(
-                      u, u.Sub(u.Add(cv.doy, u.I64(7)), cv.weekday4),
-                      /*vec_width=*/0);
-                  break;
-              }
-              value = {out_v, arg.value.is_null, false};
-              break;
-            }
-            // Pure integer mulhi arithmetic on safe day counts.
-            value = EmitExtractDatePartSsa(u, inst.builtin, arg.value, &failed);
+            const ScalarInstFacts* sf =
+                opt && id < opt->facts.size() ? &opt->facts[id] : nullptr;
+            value = EmitDatePartSsa(
+                u, inst.builtin,
+                program.code[inst.lhs].type == ValueType::kTime, arg.value,
+                sf != nullptr && sf->unchecked != FactStrength::kNone,
+                (uint64_t{program.MaskOf(id)} << 32U) | inst.lhs, civil_cache,
+                &failed);
             failed = u.Or(arg.failed, failed);
             break;
           }
@@ -12855,38 +12953,10 @@ void CodegenBuilder::EmitStage(
           continue;
         case kMask: {
           if (!mask_vals.empty()) {
-            using MO = LambScalar::MaskOp;
             const auto& src = values[inst.lhs];
-            Val* ok = u.Not(src.failed);
-            Val* cond = BFalse(u);
-            switch (inst.GetMaskOp()) {
-              case MO::kIsTrue:
-                cond = u.And(ok, u.And(u.Not(src.value.is_null),
-                                       u.Ne(src.value.bits, u.I64(0))));
-                break;
-              case MO::kIsNotTrue:
-                cond = u.And(ok, u.Or(src.value.is_null,
-                                      u.Eq(src.value.bits, u.I64(0))));
-                break;
-              case MO::kIsNull:
-                cond = u.And(ok, src.value.is_null);
-                break;
-              case MO::kAndRight:
-                cond = u.And(ok, u.Or(src.value.is_null,
-                                      u.Ne(src.value.bits, u.I64(0))));
-                break;
-              case MO::kOrRight:
-                cond = u.And(ok, u.Or(src.value.is_null,
-                                      u.Eq(src.value.bits, u.I64(0))));
-                break;
-              case MO::kOnOk:
-                cond = ok;
-                break;
-              case MO::kOnError:
-                cond = src.failed;
-                break;
-            }
-            mask_vals[id] = u.And(mask_of(id), cond);
+            mask_vals[id] =
+                u.And(mask_of(id),
+                      EmitMaskCond(u, inst.GetMaskOp(), src.value, src.failed));
           }
           values.push_back({{u.I64(0), BFalse(u)}, BFalse(u)});
           continue;
@@ -13580,10 +13650,9 @@ void CodegenBuilder::EmitStage(
           if (!handled_arith) {
             const bool dbl_unchecked = floating && sf != nullptr &&
                                        sf->unchecked != FactStrength::kNone;
-            value = floating
-                        ? EmitBinaryDoubleSsa(u, inst.op, lhs, rhs, &failed,
-                                              dbl_unchecked)
-                        : EmitBinarySsa(u, inst.op, lhs, rhs, true, &failed);
+            value = floating ? EmitBinaryDoubleSsa(u, inst.op, lhs, rhs,
+                                                   &failed, dbl_unchecked)
+                             : EmitBinarySsa(u, inst.op, lhs, rhs, {}, &failed);
           }
           if (inst.type == ValueType::kDate && !date_in_range) {
             // A day offset may fit in i64 but exceed the DATE domain.
@@ -13604,6 +13673,10 @@ void CodegenBuilder::EmitStage(
           failed = u.Or(failed, u.Or(values[inst.lhs].failed, right_error));
           break;
         }
+      }
+      // Lanes cross instructions as i64 words in this scalar evaluator.
+      if (value.bits != nullptr && value.bits->getType()->isDoubleTy()) {
+        value.bits = u.b.CreateBitCast(value.bits, u.i64);
       }
       if (inst.kind == kNullIf) apply_nullif();
       // Match Value::DateFromDays for both literal
@@ -14387,6 +14460,15 @@ void CodegenBuilder::EmitStage(
     };
     auto to_vf64 = [&](const VecLane& x) -> Val* {
       return x.is_double ? x.v : u.b.CreateSIToFP(x.v, vf64);
+    };
+    // Bridges to the shared lane-width-agnostic operator core.
+    auto to_ssa = [](const VecLane& x) -> SsaLane {
+      return {x.v, x.is_null, x.is_double};
+    };
+    auto from_ssa = [&](const SsaLane& x) -> VecLane {
+      const bool as_fp = x.is_double && !x.bits->getType()->isFPOrFPVectorTy();
+      return {as_fp ? u.b.CreateBitCast(x.bits, vf64) : x.bits, x.is_null,
+              x.is_double};
     };
     auto as_i64 = [&](const VecLane& x) -> Val* {
       return x.is_double ? u.b.CreateBitCast(x.v, v64) : x.v;
@@ -15345,41 +15427,22 @@ void CodegenBuilder::EmitStage(
 
       vector<VecChecked> vals;
       vals.reserve(n);
-      struct VecCivilCache {
-        Val* oob{nullptr};
-        CivilPartsIr cp{};
-        Val* wd3{nullptr};
-        Val* wd4{nullptr};
-      };
-      std::unordered_map<uint64_t, VecCivilCache> vec_civil_cache;
+      CivilCache vec_civil_cache;
       vector<Val*> masks(program.masks.empty() ? 0 : n, nullptr);
       auto mask_of = [&](size_t id) -> Val* {
         const uint32_t m = program.MaskOf(id);
         return m == LambScalar::kRootMask ? vi1(true) : masks[m - 1];
       };
       Val* replay_v = vi1(false);
-      auto v_nonbool = [&](size_t op_id, const VecLane& x) -> Val* {
-        if (is_bool_canon(op_id)) return vi1(false);
-        return u.b.CreateAnd(u.b.CreateNot(x.is_null),
-                             u.b.CreateICmpUGT(as_i64(x), vi64(1)));
-      };
 
       auto emit_div_magic_i32_v = [&](Val* x64, Val* mul32_64, Val* s32_v,
-                                      Val* add_flag, Val* sub_flag,
-                                      bool const_flags, bool c_add, bool c_sub,
-                                      bool c_shift_nz) -> Val* {
+                                      Val* add_flag, Val* sub_flag) -> Val* {
         Val* x32 = u.b.CreateTrunc(x64, v32);
         Val* prod = u.b.CreateMul(u.b.CreateSExt(x32, v64), mul32_64);
         Val* q32 = u.b.CreateTrunc(u.b.CreateLShr(prod, vi64(32)), v32);
-        if (const_flags) {
-          if (c_add) q32 = u.b.CreateAdd(q32, x32);
-          if (c_sub) q32 = u.b.CreateSub(q32, x32);
-          if (c_shift_nz) q32 = u.b.CreateAShr(q32, s32_v);
-        } else {
-          q32 = u.b.CreateSelect(add_flag, u.b.CreateAdd(q32, x32), q32);
-          q32 = u.b.CreateSelect(sub_flag, u.b.CreateSub(q32, x32), q32);
-          q32 = u.b.CreateAShr(q32, s32_v);
-        }
+        q32 = u.b.CreateSelect(add_flag, u.b.CreateAdd(q32, x32), q32);
+        q32 = u.b.CreateSelect(sub_flag, u.b.CreateSub(q32, x32), q32);
+        q32 = u.b.CreateAShr(q32, s32_v);
         q32 = u.b.CreateAdd(q32, u.b.CreateLShr(q32, vi32(31)));
         return u.b.CreateSExt(q32, v64);
       };
@@ -15393,90 +15456,9 @@ void CodegenBuilder::EmitStage(
         const bool lhs_i32 = is_narrow_i32(lhs_id);
         const bool lhs_nn = is_nonneg(lhs_id);
         if (ri.kind == kImm) {
-          const int64_t d = program.imm_words[ri.lhs];
-          const SignedDivMagicI64 magic = ComputeSignedDivMagicI64(d);
-          const DivClass dc = ClassifyDivMagic(magic.shift_and_flags);
-          if (dc == DivClass::kZero) {
-            *e_out = nn;
-            return VecLane{vi64(0), en, false};
-          }
-          if (dc == DivClass::kPosOne) {
-            *e_out = vi1(false);
-            return VecLane{is_mod ? vi64(0) : lv.v, en, false};
-          }
-          if (dc == DivClass::kNegOne) {
-            *e_out =
-                u.b.CreateAnd(nn, u.b.CreateICmpEQ(lv.v, vi64(U64(kI64Min))));
-            return VecLane{is_mod ? vi64(0) : u.b.CreateNeg(lv.v), en, false};
-          }
-          const uint64_t s =
-              magic.shift_and_flags & LambScalar::kDivMagicShiftMask;
-          *e_out = vi1(false);
-          if (dc == DivClass::kPow2Pos) {
-            if (lhs_nn) {
-              return VecLane{
-                  is_mod ? u.b.CreateAnd(lv.v, vi64((uint64_t{2} << s) - 1U))
-                         : u.b.CreateLShr(lv.v, vi64(s + 1U)),
-                  en, false};
-            }
-            Val* sign = u.b.CreateAShr(lv.v, vi64(s));
-            Val* adj = u.b.CreateLShr(sign, vi64(63U - s));
-            Val* q = u.b.CreateAShr(u.b.CreateAdd(lv.v, adj), vi64(s + 1U));
-            return VecLane{
-                is_mod ? u.b.CreateSub(lv.v, u.b.CreateShl(q, vi64(s + 1U)))
-                       : q,
-                en, false};
-          }
-          if (dc == DivClass::kPow2Neg) {
-            const uint64_t ad = uint64_t{0} - U64(d);
-            const auto k = static_cast<unsigned>(std::countr_zero(ad));
-            if (k == 63U) {
-              Val* is_min = u.b.CreateICmpEQ(lv.v, vi64(U64(kI64Min)));
-              return VecLane{is_mod ? u.b.CreateSelect(is_min, vi64(0), lv.v)
-                                    : u.b.CreateZExt(is_min, v64),
-                             en, false};
-            }
-            if (lhs_nn) {
-              Val* q_pos = u.b.CreateLShr(lv.v, vi64(k));
-              return VecLane{
-                  is_mod ? u.b.CreateAnd(lv.v, vi64((uint64_t{1} << k) - 1U))
-                         : u.b.CreateNeg(q_pos),
-                  en, false};
-            }
-            const unsigned sp = k - 1U;
-            Val* sign = u.b.CreateAShr(lv.v, vi64(sp));
-            Val* adj = u.b.CreateLShr(sign, vi64(63U - sp));
-            Val* q_pos = u.b.CreateAShr(u.b.CreateAdd(lv.v, adj), vi64(k));
-            return VecLane{
-                is_mod ? u.b.CreateSub(lv.v, u.b.CreateShl(q_pos, vi64(k)))
-                       : u.b.CreateNeg(q_pos),
-                en, false};
-          }
-          Val* q = nullptr;
-          if (dc == DivClass::kI32Magic && lhs_i32) {
-            const auto s32 = static_cast<uint32_t>(
-                (magic.shift_and_flags & LambScalar::kDivMagicI32ShiftMask) >>
-                LambScalar::kDivMagicI32ShiftOff);
-            const int32_t mul32 = std::bit_cast<int32_t>(static_cast<uint32_t>(
-                magic.shift_and_flags >> LambScalar::kDivMagicI32MulOff));
-            q = emit_div_magic_i32_v(
-                lv.v, vi64(U64(static_cast<int64_t>(mul32))), vi32(s32),
-                nullptr, nullptr, /*const_flags=*/true,
-                (magic.shift_and_flags & LambScalar::kDivMagicI32Add) != 0,
-                (magic.shift_and_flags & LambScalar::kDivMagicI32Sub) != 0,
-                s32 > 0);
-          } else {
-            q = EmitSignedMulHi64Vec(u, lv.v, vi64(U64(magic.mul)), W);
-            if (magic.shift_and_flags & LambScalar::kDivMagicAdd)
-              q = u.b.CreateAdd(q, lv.v);
-            if (magic.shift_and_flags & LambScalar::kDivMagicSub)
-              q = u.b.CreateSub(q, lv.v);
-            if (s > 0) q = u.b.CreateAShr(q, vi64(s));
-            q = u.b.CreateAdd(q, u.b.CreateLShr(q, vi64(63)));
-          }
-          return VecLane{
-              is_mod ? u.b.CreateSub(lv.v, u.b.CreateMul(q, vi64(U64(d)))) : q,
-              en, false};
+          return from_ssa(EmitDivModByImm(u, is_mod, program.imm_words[ri.lhs],
+                                          to_ssa(lv), en, lhs_nn, lhs_i32,
+                                          e_out));
         }
         if (ri.kind == kFrameSlot) {
           const auto it =
@@ -15533,9 +15515,8 @@ void CodegenBuilder::EmitStage(
                               u.I64(0));
             Val* sub32 = u.Ne(u.And(dm.w1, u.I64(LambScalar::kDivMagicI32Sub)),
                               u.I64(0));
-            Val* q = emit_div_magic_i32_v(
-                lv.v, splat64(mul32_s), splat32(s32_s), add32, sub32,
-                /*const_flags=*/false, false, false, false);
+            Val* q = emit_div_magic_i32_v(lv.v, splat64(mul32_s),
+                                          splat32(s32_s), add32, sub32);
             return is_mod ? u.b.CreateSub(lv.v, u.b.CreateMul(q, rv.v)) : q;
           };
           Val* out_bits = nullptr;
@@ -15580,32 +15561,14 @@ void CodegenBuilder::EmitStage(
         return std::nullopt;
       };
 
-      auto emit_checked_int_bin = [&](BO op, const VecLane& l, const VecLane& r,
-                                      Val* en, Val* nn,
-                                      Val** e_out) -> VecLane {
-        if (op == BO::kMultiply) {
-          Val* lo = u.b.CreateMul(l.v, r.v);
-          Val* hi = EmitSignedMulHi64Vec(u, l.v, r.v, W);
-          Val* ovf = u.b.CreateICmpNE(hi, u.b.CreateAShr(lo, vi64(63)));
-          *e_out = u.b.CreateAnd(nn, ovf);
-          return {lo, en, false};
-        }
-        if (op == BO::kAdd || op == BO::kSubtract) {
-          const Intr::ID oid = op == BO::kAdd ? Intr::sadd_with_overflow
-                                              : Intr::ssub_with_overflow;
-          auto* call = u.b.CreateCall(u.Intrinsic(oid, {v64}), {l.v, r.v});
-          *e_out = u.b.CreateAnd(nn, u.b.CreateExtractValue(call, 1));
-          return {u.b.CreateExtractValue(call, 0), en, false};
-        }
-        Val* bad = u.b.CreateOr(
-            u.b.CreateICmpEQ(r.v, vi64(0)),
-            u.b.CreateAnd(u.b.CreateICmpEQ(l.v, vi64(U64(kI64Min))),
-                          u.b.CreateICmpEQ(r.v, vi64(~uint64_t{0}))));
-        *e_out = u.b.CreateAnd(nn, bad);
-        Val* safe_d = u.b.CreateSelect(u.b.CreateOr(en, bad), vi64(1), r.v);
-        return {op == BO::kModulo ? u.b.CreateSRem(l.v, safe_d)
-                                  : u.b.CreateSDiv(l.v, safe_d),
-                en, false};
+      // Multiplies a Dec64 lane by a rescale factor; an i64 overflow on an
+      // `active` lane requests an exact Tier C0 replay.
+      auto mul_or_replay = [&](Val* v, Val* factor, Val* active) -> Val* {
+        Val* lo = u.b.CreateMul(v, factor);
+        Val* hi = EmitSignedMulHi64Vec(u, v, factor, W);
+        Val* ovf = u.b.CreateICmpNE(hi, u.b.CreateAShr(lo, vi64(63)));
+        replay_v = u.b.CreateOr(replay_v, u.b.CreateAnd(active, ovf));
+        return lo;
       };
 
       auto emit_checked_fp_bin =
@@ -15710,38 +15673,12 @@ void CodegenBuilder::EmitStage(
         }
         if (inst.kind == kMask) {
           if (!masks.empty()) {
-            using MO = LambScalar::MaskOp;
             const auto& src = vals[inst.lhs];
-            Val* ok = u.b.CreateNot(src.failed);
-            Val* nz = u.b.CreateICmpNE(as_i64(src.value), vi64(0));
-            Val* cond = vi1(false);
-            switch (inst.GetMaskOp()) {
-              case MO::kIsTrue:
-                cond = u.b.CreateAnd(
-                    ok, u.b.CreateAnd(u.b.CreateNot(src.value.is_null), nz));
-                break;
-              case MO::kIsNotTrue:
-                cond = u.b.CreateAnd(
-                    ok, u.b.CreateOr(src.value.is_null, u.b.CreateNot(nz)));
-                break;
-              case MO::kIsNull:
-                cond = u.b.CreateAnd(ok, src.value.is_null);
-                break;
-              case MO::kAndRight:
-                cond = u.b.CreateAnd(ok, u.b.CreateOr(src.value.is_null, nz));
-                break;
-              case MO::kOrRight:
-                cond = u.b.CreateAnd(
-                    ok, u.b.CreateOr(src.value.is_null, u.b.CreateNot(nz)));
-                break;
-              case MO::kOnOk:
-                cond = ok;
-                break;
-              case MO::kOnError:
-                cond = src.failed;
-                break;
-            }
-            masks[id] = u.b.CreateAnd(mask_of(id), cond);
+            masks[id] = u.b.CreateAnd(
+                mask_of(id),
+                EmitMaskCond(u, inst.GetMaskOp(),
+                             {as_i64(src.value), src.value.is_null},
+                             src.failed));
           }
           vals.push_back({{vi64(0), vi1(false), false}, vi1(false)});
           continue;
@@ -16167,7 +16104,8 @@ void CodegenBuilder::EmitStage(
               value = in.value;
               failed = in.failed;
             } else {
-              failed = u.b.CreateOr(in.failed, v_nonbool(inst.lhs, in.value));
+              failed =
+                  u.b.CreateOr(in.failed, EmitNonBool(u, to_ssa(in.value)));
               value = {u.b.CreateAnd(in.value.v, vi64(1)), in.value.is_null,
                        false};
             }
@@ -16258,25 +16196,19 @@ void CodegenBuilder::EmitStage(
                 id < dec_frame->ops.size()) {
               const auto& dop = dec_frame->ops[id];
               if (dop.needs_l_mul) {
-                Val* lo = u.b.CreateMul(yv, dop.l_mul_vec);
-                Val* hi = EmitSignedMulHi64Vec(u, yv, dop.l_mul_vec, W);
-                Val* ovf = u.b.CreateICmpNE(hi, u.b.CreateAShr(lo, vi64(63)));
-                Val* act = u.b.CreateAnd(
-                    mask_of(id),
-                    u.b.CreateAnd(take, u.b.CreateNot(yes.value.is_null)));
-                replay_v = u.b.CreateOr(replay_v, u.b.CreateAnd(act, ovf));
-                yv = lo;
+                yv = mul_or_replay(
+                    yv, dop.l_mul_vec,
+                    u.b.CreateAnd(
+                        mask_of(id),
+                        u.b.CreateAnd(take, u.b.CreateNot(yes.value.is_null))));
               }
               if (dop.needs_r_mul) {
-                Val* lo = u.b.CreateMul(nv, dop.r_mul_vec);
-                Val* hi = EmitSignedMulHi64Vec(u, nv, dop.r_mul_vec, W);
-                Val* ovf = u.b.CreateICmpNE(hi, u.b.CreateAShr(lo, vi64(63)));
-                Val* act = u.b.CreateAnd(
-                    mask_of(id),
-                    u.b.CreateAnd(u.b.CreateNot(take),
-                                  u.b.CreateNot(no.value.is_null)));
-                replay_v = u.b.CreateOr(replay_v, u.b.CreateAnd(act, ovf));
-                nv = lo;
+                nv = mul_or_replay(
+                    nv, dop.r_mul_vec,
+                    u.b.CreateAnd(
+                        mask_of(id),
+                        u.b.CreateAnd(u.b.CreateNot(take),
+                                      u.b.CreateNot(no.value.is_null))));
               }
             }
             value = {
@@ -16293,60 +16225,13 @@ void CodegenBuilder::EmitStage(
           case kSafeCast: {
             const auto& src = program.code[inst.lhs];
             const auto& arg = vals[inst.lhs];
-            failed = arg.failed;
-            if (inst.predicate_result) {
-              Val* nonzero = arg.value.is_double
-                                 ? u.b.CreateFCmpUNE(arg.value.v, vf(0.0))
-                                 : u.b.CreateICmpNE(arg.value.v, vi64(0));
-              value = {u.b.CreateZExt(nonzero, v64), arg.value.is_null, false};
-              break;
-            }
-            if (src.type == inst.type || (LambScalar::Predicate(src) &&
-                                          inst.type == ValueType::kInt64)) {
-              value = arg.value;
-              break;
-            }
-            if (src.type == ValueType::kDate || inst.type == ValueType::kDate) {
-              value = arg.value;
-              if (inst.type == ValueType::kDate) {
-                using namespace std::chrono;
-                constexpr auto first =
-                    sys_days{year{1} / January / 1}.time_since_epoch().count();
-                if (sf && sf->unchecked != FactStrength::kNone) {
-                  date_in_range = true;
-                } else {
-                  Val* inv = u.b.CreateAnd(
-                      u.b.CreateNot(arg.value.is_null),
-                      u.b.CreateOr(
-                          u.b.CreateICmpSLT(arg.value.v, vi64(U64(first))),
-                          u.b.CreateICmpSGT(arg.value.v,
-                                            vi64(U64(kDateMaxDays)))));
-                  if (inst.kind == kSafeCast)
-                    value.is_null = u.b.CreateOr(arg.value.is_null, inv);
-                  else
-                    failed = u.b.CreateOr(failed, inv);
-                }
-              }
-              break;
-            }
-            Val* num = to_vf64(arg.value);
-            if (inst.type == ValueType::kDouble) {
-              value = {num, arg.value.is_null, true};
-            } else {
-              Val* zero_f = vf(0.0);
-              Val* rnd = u.b.CreateCall(
-                  u.Intrinsic(llvm::Intrinsic::round, {vf64}),
-                  {u.b.CreateSelect(arg.value.is_null, zero_f, num)});
-              Val* ok = u.b.CreateAnd(u.b.CreateFCmpOGE(rnd, vf(-0x1p63)),
-                                      u.b.CreateFCmpOLT(rnd, vf(0x1p63)));
-              Val* safe_r = u.b.CreateSelect(ok, rnd, zero_f);
-              value = {u.b.CreateFPToSI(safe_r, v64), arg.value.is_null, false};
-              if (inst.kind == kSafeCast)
-                value.is_null =
-                    u.b.CreateOr(arg.value.is_null, u.b.CreateNot(ok));
-              else
-                failed = u.b.CreateOr(failed, u.b.CreateNot(ok));
-            }
+            Val* e = vi1(false);
+            date_in_range = inst.type == ValueType::kDate &&
+                            src.type != ValueType::kDate && sf != nullptr &&
+                            sf->unchecked != FactStrength::kNone;
+            value = from_ssa(EmitFixedCastSsa(u, inst, src, to_ssa(arg.value),
+                                              date_in_range, &e));
+            failed = u.b.CreateOr(arg.failed, e);
             break;
           }
           case kUnary: {
@@ -16354,59 +16239,25 @@ void CodegenBuilder::EmitStage(
             const auto& c = ch.value;
             Val* nn = u.b.CreateNot(c.is_null);
             Val* e = vi1(false);
-            if (inst.unary == UO::kIsNull || inst.unary == UO::kIsNotNull) {
-              value = {u.b.CreateZExt(
-                           inst.unary == UO::kIsNull ? c.is_null : nn, v64),
-                       vi1(false), false};
-            } else if (c.is_double && inst.unary == UO::kMinus) {
-              value = {u.b.CreateFNeg(c.v), c.is_null, true};
-            } else if (inst.unary == UO::kBitwiseNot) {
-              value = {u.b.CreateNot(c.v), c.is_null, false};
-            } else if (inst.unary == UO::kMinus &&
-                       inst.type == ValueType::kNumeric) {
-              auto* fn_ovf = u.Intrinsic(Intr::ssub_with_overflow, {v64});
-              auto* call = u.b.CreateCall(fn_ovf, {vi64(0), c.v});
-              Val* ovf = u.b.CreateAnd(
-                  mask_of(id),
-                  u.b.CreateAnd(nn, u.b.CreateExtractValue(call, 1)));
-              replay_v = u.b.CreateOr(replay_v, ovf);
-              value = {u.b.CreateExtractValue(call, 0), c.is_null, false};
-            } else if (inst.unary == UO::kMinus) {
-              if (sf && sf->unchecked != FactStrength::kNone) {
-                const bool has_nsw =
-                    all_nn &&
-                    program.MaskOf(static_cast<uint32_t>(id)) ==
-                        LambScalar::kRootMask &&
-                    is_i1_false(c.is_null);
-                value = {
-                    u.b.CreateSub(vi64(0), c.v, "", /*HasNUW=*/false, has_nsw),
-                    c.is_null, false};
-              } else {
-                auto* fn_ovf = u.Intrinsic(Intr::ssub_with_overflow, {v64});
-                auto* call = u.b.CreateCall(fn_ovf, {vi64(0), c.v});
-                e = u.b.CreateAnd(nn, u.b.CreateExtractValue(call, 1));
-                value = {u.b.CreateExtractValue(call, 0), c.is_null, false};
-              }
+            if (inst.unary == UO::kMinus && inst.type == ValueType::kNumeric) {
+              auto [neg, ovf] =
+                  EmitOvf(u, Intr::ssub_with_overflow, vi64(0), c.v);
+              replay_v = u.b.CreateOr(
+                  replay_v, u.b.CreateAnd(mask_of(id), u.b.CreateAnd(nn, ovf)));
+              value = {neg, c.is_null, false};
+            } else if (inst.unary == UO::kMinus && !c.is_double &&
+                       sf != nullptr && sf->unchecked != FactStrength::kNone) {
+              const bool has_nsw =
+                  all_nn && program.MaskOf(id) == LambScalar::kRootMask &&
+                  is_i1_false(c.is_null);
+              value = {
+                  u.b.CreateSub(vi64(0), c.v, "", /*HasNUW=*/false, has_nsw),
+                  c.is_null, false};
             } else {
-              e = v_nonbool(inst.lhs, c);
-              Val* bt = is_bool_canon(inst.lhs)
-                            ? u.b.CreateICmpNE(c.v, vi64(0))
-                            : u.b.CreateAnd(u.b.CreateICmpNE(c.v, vi64(0)),
-                                            u.b.CreateICmpULE(c.v, vi64(1)));
-              if (inst.unary == UO::kNot) {
-                value = {u.b.CreateZExt(u.b.CreateNot(bt), v64), c.is_null,
-                         false};
-              } else {
-                Val* hit = u.b.CreateAnd(nn, (inst.unary == UO::kIsTrue ||
-                                              inst.unary == UO::kIsNotTrue)
-                                                 ? bt
-                                                 : u.b.CreateNot(bt));
-                Val* out_b = (inst.unary == UO::kIsNotTrue ||
-                              inst.unary == UO::kIsNotFalse)
-                                 ? u.b.CreateNot(hit)
-                                 : hit;
-                value = {u.b.CreateZExt(out_b, v64), vi1(false), false};
-              }
+              value = from_ssa(
+                  c.is_double ? EmitUnaryDoubleSsa(u, inst.unary, to_ssa(c))
+                              : EmitUnarySsa(u, inst.unary, to_ssa(c), true, &e,
+                                             is_bool_canon(inst.lhs)));
             }
             failed = u.b.CreateOr(ch.failed, e);
             break;
@@ -16461,313 +16312,67 @@ void CodegenBuilder::EmitStage(
               failed = child_f;
               break;
             }
+            const bool unchecked =
+                sf != nullptr && sf->unchecked != FactStrength::kNone;
             if (IsIntegerDatePart(inst.builtin)) {
-              const bool skip_oob =
-                  sf != nullptr && sf->unchecked != FactStrength::kNone;
-              if (program.code[inst.lhs].type == ValueType::kTime) {
-                Val* oob = skip_oob
-                               ? vi1(false)
-                               : u.b.CreateOr(
-                                     u.b.CreateICmpSLT(
-                                         a.value.v, vi64(U64(kTimeMinNanos))),
-                                     u.b.CreateICmpSGT(
-                                         a.value.v, vi64(U64(kTimeMaxNanos))));
-                e = u.b.CreateAnd(u.b.CreateNot(a.value.is_null), oob);
-                Val* safe = u.b.CreateSelect(u.b.CreateOr(a.value.is_null, oob),
-                                             vi64(0), a.value.v);
-                value = {EmitTimePartMulhi(u, safe, inst.builtin, W),
-                         a.value.is_null, false};
-              } else if (LambScalar::IsTimeClockPart(inst.builtin)) {
-                Val* oob =
-                    skip_oob
-                        ? vi1(false)
-                        : u.b.CreateOr(u.b.CreateICmpSLT(
-                                           a.value.v, vi64(U64(kDateMinDays))),
-                                       u.b.CreateICmpSGT(
-                                           a.value.v, vi64(U64(kDateMaxDays))));
-                e = u.b.CreateAnd(u.b.CreateNot(a.value.is_null), oob);
-                value = {vi64(0), a.value.is_null, false};
-              } else {
-                const bool iso = inst.builtin == SF::kExtractIsoyear ||
-                                 inst.builtin == SF::kExtractIsoweek;
-                Val* oob =
-                    skip_oob
-                        ? vi1(false)
-                        : u.b.CreateOr(u.b.CreateICmpSLT(
-                                           a.value.v, vi64(U64(kDateMinDays))),
-                                       u.b.CreateICmpSGT(
-                                           a.value.v, vi64(U64(kDateMaxDays))));
-                e = u.b.CreateAnd(u.b.CreateNot(a.value.is_null), oob);
-                Val* safe = u.b.CreateSelect(u.b.CreateOr(a.value.is_null, oob),
-                                             vi64(0), a.value.v);
-                if (iso) {
-                  Val* wd3 = EmitWeekdayMulhi(u, safe, 3U, W);
-                  Val* iso_days =
-                      u.b.CreateSub(u.b.CreateAdd(safe, vi64(3)), wd3);
-                  const CivilPartsIr cp =
-                      EmitNeriSchneiderCivil(u, iso_days, W);
-                  Val* out_v =
-                      inst.builtin == SF::kExtractIsoyear
-                          ? cp.y
-                          : u.b.CreateAdd(EmitDiv7Small(u, cp.ord, W), vi64(1));
-                  value = {out_v, a.value.is_null, false};
-                } else {
-                  const uint64_t ckey =
-                      (static_cast<uint64_t>(program.MaskOf(id)) << 32U) |
-                      inst.lhs;
-                  auto [it, fresh] = vec_civil_cache.try_emplace(ckey);
-                  if (fresh) {
-                    const CivilPartsIr cp = EmitNeriSchneiderCivil(u, safe, W);
-                    Val* wd3 = EmitWeekdayMulhi(u, safe, 3U, W);
-                    Val* wd4 = EmitWeekdayMulhi(u, safe, 4U, W);
-                    it->second = VecCivilCache{oob, cp, wd3, wd4};
-                  }
-                  const VecCivilCache& cv = it->second;
-                  e = u.b.CreateAnd(u.b.CreateNot(a.value.is_null), cv.oob);
-                  Val* out_v = nullptr;
-                  switch (inst.builtin) {
-                    case SF::kExtractYear:
-                      out_v = cv.cp.y;
-                      break;
-                    case SF::kExtractMonth:
-                      out_v = cv.cp.m;
-                      break;
-                    case SF::kExtractDay:
-                      out_v = cv.cp.d;
-                      break;
-                    case SF::kExtractQuarter:
-                      out_v = cv.cp.q;
-                      break;
-                    case SF::kExtractDayofyear:
-                      out_v = u.b.CreateAdd(cv.cp.ord, vi64(1));
-                      break;
-                    case SF::kExtractDayofweek:
-                      out_v = u.b.CreateAdd(cv.wd4, vi64(1));
-                      break;
-                    case SF::kExtractWeekday:
-                      out_v = u.b.CreateAdd(cv.wd3, vi64(1));
-                      break;
-                    default:
-                      out_v = EmitDiv7Small(
-                          u,
-                          u.b.CreateSub(u.b.CreateAdd(cv.cp.ord, vi64(7)),
-                                        cv.wd4),
-                          W);
-                      break;
-                  }
-                  value = {out_v, a.value.is_null, false};
-                }
-              }
+              value = from_ssa(EmitDatePartSsa(
+                  u, inst.builtin,
+                  program.code[inst.lhs].type == ValueType::kTime,
+                  to_ssa(a.value), unchecked,
+                  (uint64_t{program.MaskOf(id)} << 32U) | inst.lhs,
+                  vec_civil_cache, &e));
             } else if (inst.builtin == SF::kUnixDate) {
               value = {a.value.v, a.value.is_null, false};
             } else if (inst.builtin == SF::kDateFromUnixDate) {
-              Val* oob =
-                  (sf != nullptr && sf->unchecked != FactStrength::kNone)
-                      ? vi1(false)
-                      : u.b.CreateOr(u.b.CreateICmpSLT(a.value.v,
-                                                       vi64(U64(kDateMinDays))),
-                                     u.b.CreateICmpSGT(
-                                         a.value.v, vi64(U64(kDateMaxDays))));
+              Val* oob = unchecked ? vi1(false)
+                                   : EmitOutside(u, a.value.v, kDateMinDays,
+                                                 kDateMaxDays);
               e = u.b.CreateAnd(u.b.CreateNot(a.value.is_null), oob);
               Val* safe = u.b.CreateSelect(u.b.CreateOr(a.value.is_null, oob),
                                            vi64(0), a.value.v);
               value = {safe, a.value.is_null, false};
-            } else if (inst.builtin == SF::kSqrt) {
-              Val* x = to_vf64(a.value);
-              Val* z = vf(0.0);
-              Val* neg = u.b.CreateFCmpOLT(x, z);
-              e = u.b.CreateAnd(u.b.CreateNot(a.value.is_null), neg);
-              Val* safe_x =
-                  u.b.CreateSelect(u.b.CreateOr(a.value.is_null, neg), z, x);
-              Val* res =
-                  u.b.CreateCall(u.Intrinsic(Intr::sqrt, {vf64}), {safe_x});
-              value = {res, a.value.is_null, true};
-            } else if (inst.builtin == SF::kIeeeDivide) {
-              Val* res = u.b.CreateFDiv(to_vf64(a.value), to_vf64(b->value));
-              value = {res, u.b.CreateOr(a.value.is_null, b->value.is_null),
-                       true};
-            } else if (inst.builtin == SF::kBitCount) {
-              value = {
-                  u.b.CreateCall(u.Intrinsic(Intr::ctpop, {v64}), {a.value.v}),
-                  a.value.is_null, false};
-            } else if (inst.builtin == SF::kAbs) {
-              if (inst.type == ValueType::kNumeric) {
-                Val* ovf = u.b.CreateAnd(
-                    mask_of(id),
-                    u.b.CreateAnd(
-                        u.b.CreateNot(a.value.is_null),
-                        u.b.CreateICmpEQ(a.value.v, vi64(U64(kI64Min)))));
-                replay_v = u.b.CreateOr(replay_v, ovf);
-                value = {u.b.CreateSelect(u.b.CreateICmpSLT(a.value.v, vi64(0)),
-                                          u.b.CreateNeg(a.value.v), a.value.v),
-                         a.value.is_null, false};
-              } else if (a.value.is_double) {
-                value = {fabs_v(a.value.v), a.value.is_null, true};
-              } else if (is_nonneg(inst.lhs)) {
-                value = {a.value.v, a.value.is_null, false};
-              } else {
-                if (!(sf && sf->unchecked != FactStrength::kNone)) {
-                  e = u.b.CreateAnd(
+            } else if (inst.builtin == SF::kAbs &&
+                       inst.type == ValueType::kNumeric) {
+              Val* ovf = u.b.CreateAnd(
+                  mask_of(id),
+                  u.b.CreateAnd(
                       u.b.CreateNot(a.value.is_null),
-                      u.b.CreateICmpEQ(a.value.v, vi64(U64(kI64Min))));
-                }
-                value = {u.b.CreateSelect(u.b.CreateICmpSLT(a.value.v, vi64(0)),
-                                          u.b.CreateNeg(a.value.v), a.value.v),
-                         a.value.is_null, false};
-              }
-            } else if (inst.builtin == SF::kSign) {
-              if (!a.value.is_double) {
-                value = {u.b.CreateSub(
-                             u.b.CreateZExt(
-                                 u.b.CreateICmpSGT(a.value.v, vi64(0)), v64),
-                             u.b.CreateZExt(
-                                 u.b.CreateICmpSLT(a.value.v, vi64(0)), v64)),
-                         a.value.is_null, false};
-              } else {
-                Val* x = a.value.v;
-                Val* z = vf(0.0);
-                Val* v = u.b.CreateSelect(
-                    u.b.CreateFCmpOGT(x, z), vf(1.0),
-                    u.b.CreateSelect(u.b.CreateFCmpOLT(x, z), vf(-1.0), z));
-                value = {u.b.CreateSelect(is_nan_f(x), x, v), a.value.is_null,
-                         true};
-              }
-            } else if (inst.builtin == SF::kIsInf ||
-                       inst.builtin == SF::kIsNan) {
-              if (!a.value.is_double || is_known_fin(inst.lhs)) {
-                value = {vi64(0), a.value.is_null, false};
-              } else {
-                Val* pred = inst.builtin == SF::kIsInf ? is_inf_f(a.value.v)
-                                                       : is_nan_f(a.value.v);
-                value = {u.b.CreateZExt(pred, v64), a.value.is_null, false};
-              }
+                      u.b.CreateICmpEQ(a.value.v, vi64(U64(kI64Min)))));
+              replay_v = u.b.CreateOr(replay_v, ovf);
+              value = from_ssa(*EmitNumericBuiltin(
+                  u, inst.builtin, to_ssa(a.value), nullptr, false, &e,
+                  /*checked=*/false));
+            } else if (inst.builtin == SF::kAbs && !a.value.is_double &&
+                       is_nonneg(inst.lhs)) {
+              value = {a.value.v, a.value.is_null, false};
+            } else if ((inst.builtin == SF::kIsInf ||
+                        inst.builtin == SF::kIsNan) &&
+                       is_known_fin(inst.lhs)) {
+              value = {vi64(0), a.value.is_null, false};
             } else if (inst.builtin == SF::kGreatest ||
                        inst.builtin == SF::kLeast) {
-              const bool is_gt = inst.builtin == SF::kGreatest;
-              Val* en = a.value.is_null;
-              if (!flt_ty) {
-                Val* acc = a.value.v;
-                for (uint8_t k = 1; k < inst.arity; ++k) {
-                  const auto& rk = vals[program.CallArg(id, k)];
-                  if (k >= 2) child_f = u.b.CreateOr(child_f, rk.failed);
-                  en = u.b.CreateOr(en, rk.value.is_null);
-                  Val* take = is_gt ? u.b.CreateICmpSGT(rk.value.v, acc)
-                                    : u.b.CreateICmpSLT(rk.value.v, acc);
-                  acc = u.b.CreateSelect(take, rk.value.v, acc);
-                }
-                value = {acc, en, false};
-              } else {
-                Val* acc = to_vf64(a.value);
-                Val* any_nan = is_nan_f(acc);
-                for (uint8_t k = 1; k < inst.arity; ++k) {
-                  const auto& rk = vals[program.CallArg(id, k)];
-                  if (k >= 2) child_f = u.b.CreateOr(child_f, rk.failed);
-                  en = u.b.CreateOr(en, rk.value.is_null);
-                  Val* rf = to_vf64(rk.value);
-                  any_nan = u.b.CreateOr(any_nan, is_nan_f(rf));
-                  Val* take = is_gt ? u.b.CreateFCmpOGT(rf, acc)
-                                    : u.b.CreateFCmpOLT(rf, acc);
-                  acc = u.b.CreateSelect(take, rf, acc);
-                }
-                value = {u.b.CreateSelect(any_nan, vf_nan, acc), en, true};
+              SsaLane acc = to_ssa(a.value);
+              for (uint8_t k = 1; k < inst.arity; ++k) {
+                const auto& rk = vals[program.CallArg(id, k)];
+                if (k >= 2) child_f = u.b.CreateOr(child_f, rk.failed);
+                const SsaLane rv = to_ssa(rk.value);
+                acc =
+                    *EmitNumericBuiltin(u, inst.builtin, acc, &rv, flt_ty, &e);
               }
-            } else if (inst.builtin == SF::kRound ||
-                       inst.builtin == SF::kTrunc ||
-                       inst.builtin == SF::kTruncate ||
-                       inst.builtin == SF::kCeil ||
-                       inst.builtin == SF::kCeiling ||
-                       inst.builtin == SF::kFloor) {
-              if (!a.value.is_double) {
-                value = a.value;
-              } else {
-                const Intr::ID rid = inst.builtin == SF::kFloor   ? Intr::floor
-                                     : inst.builtin == SF::kRound ? Intr::round
-                                     : (inst.builtin == SF::kTrunc ||
-                                        inst.builtin == SF::kTruncate)
-                                         ? Intr::trunc
-                                         : Intr::ceil;
-                Val* res =
-                    u.b.CreateCall(u.Intrinsic(rid, {vf64}), {a.value.v});
-                if (rid == Intr::round || rid == Intr::trunc) {
-                  res = u.b.CreateSelect(is_nan_f(a.value.v), a.value.v, res);
-                }
-                value = {res, a.value.is_null, true};
-              }
-            } else if (inst.builtin == SF::kSafeAdd ||
-                       inst.builtin == SF::kSafeSubtract ||
-                       inst.builtin == SF::kSafeMultiply ||
-                       inst.builtin == SF::kSafeDivide) {
-              const BO sop = inst.builtin == SF::kSafeAdd        ? BO::kAdd
-                             : inst.builtin == SF::kSafeSubtract ? BO::kSubtract
-                             : inst.builtin == SF::kSafeMultiply ? BO::kMultiply
-                                                                 : BO::kDivide;
-              Val* en = u.b.CreateOr(a.value.is_null, b->value.is_null);
-              Val* nn = u.b.CreateNot(en);
-              Val* inv = vi1(false);
-              value = flt_ty ? emit_checked_fp_bin(
-                                   sop, a.value, b->value, en, nn, &inv,
-                                   /*skip_check=*/false, /*defer_check=*/false,
-                                   /*has_deferred_child=*/false,
-                                   is_known_fin(inst.lhs), is_known_fin(rhs_id))
-                             : emit_checked_int_bin(sop, a.value, b->value, en,
-                                                    nn, &inv);
-              value.is_null = u.b.CreateOr(value.is_null, inv);
-            } else if (inst.builtin == SF::kSafeNegate) {
-              if (a.value.is_double) {
-                value = {u.b.CreateFNeg(a.value.v), a.value.is_null, true};
-              } else {
-                Val* is_min = u.b.CreateICmpEQ(a.value.v, vi64(U64(kI64Min)));
-                value = {u.b.CreateNeg(a.value.v),
-                         u.b.CreateOr(a.value.is_null, is_min), false};
-              }
-            } else if (inst.builtin == SF::kInternalBitAnd) {
-              value = {u.b.CreateAnd(a.value.v, b->value.v),
-                       u.b.CreateOr(a.value.is_null, b->value.is_null), false};
-            } else if (inst.builtin == SF::kInternalBitOr) {
-              value = {u.b.CreateOr(a.value.v, b->value.v),
-                       u.b.CreateOr(a.value.is_null, b->value.is_null), false};
-            } else if (inst.builtin == SF::kInternalBitXor) {
-              value = {u.b.CreateXor(a.value.v, b->value.v),
-                       u.b.CreateOr(a.value.is_null, b->value.is_null), false};
-            } else if (inst.builtin == SF::kInternalShiftLeft ||
-                       inst.builtin == SF::kInternalShiftRight) {
-              Val* en = u.b.CreateOr(a.value.is_null, b->value.is_null);
-              const ScalarInstFacts* rf = fact_at(rhs_id);
-              const bool sh_in_0_63 =
-                  rf != nullptr && rf->range_strength != FactStrength::kNone &&
-                  !rf->int_range.is_empty && rf->int_range.Within(0, 63);
-              if (sh_in_0_63) {
-                // Keep `& 63` so NULL or inactive derived lanes outside [0,63]
-                // cannot produce LLVM poison while still eliding the error
-                // check and >= 64 zero-select.
-                Val* amt = u.b.CreateAnd(b->value.v, vi64(63));
-                value = {inst.builtin == SF::kInternalShiftLeft
-                             ? u.b.CreateShl(a.value.v, amt)
-                             : u.b.CreateLShr(a.value.v, amt),
-                         en, false};
-              } else {
-                e = u.b.CreateAnd(u.b.CreateNot(en),
-                                  u.b.CreateICmpSLT(b->value.v, vi64(0)));
-                Val* amt = u.b.CreateAnd(b->value.v, vi64(63));
-                Val* sh = inst.builtin == SF::kInternalShiftLeft
-                              ? u.b.CreateShl(a.value.v, amt)
-                              : u.b.CreateLShr(a.value.v, amt);
-                value = {
-                    u.b.CreateSelect(u.b.CreateICmpULT(b->value.v, vi64(64)),
-                                     sh, vi64(0)),
-                    en, false};
-              }
+              if (flt_ty) acc = {EmitLaneToF64(u, acc), acc.is_null, true};
+              value = from_ssa(acc);
             } else {
-              const bool is_mod = inst.builtin == SF::kMod;
-              if (auto mr = try_div_mod_v(is_mod, inst.lhs, rhs_id, a.value,
-                                          b->value, &e)) {
-                value = *mr;
-              } else {
-                Val* en = u.b.CreateOr(a.value.is_null, b->value.is_null);
-                value = emit_checked_int_bin(is_mod ? BO::kModulo : BO::kDivide,
-                                             a.value, b->value, en,
-                                             u.b.CreateNot(en), &e);
+              optional<VecLane> magic;
+              if (inst.builtin == SF::kDiv || inst.builtin == SF::kMod) {
+                magic = try_div_mod_v(inst.builtin == SF::kMod, inst.lhs,
+                                      rhs_id, a.value, b->value, &e);
               }
+              const SsaLane bv = b != nullptr ? to_ssa(b->value) : SsaLane{};
+              value = magic ? *magic
+                            : from_ssa(*EmitNumericBuiltin(
+                                  u, inst.builtin, to_ssa(a.value),
+                                  b != nullptr ? &bv : nullptr, flt_ty, &e,
+                                  /*checked=*/!unchecked));
             }
             failed = u.b.CreateOr(child_f, e);
             break;
@@ -17175,50 +16780,25 @@ void CodegenBuilder::EmitStage(
                   value = {u.b.CreateZExt(res_c, v64), en, false};
                 }
               } else if (inst.op == BO::kMultiply) {
-                Val* lo = u.b.CreateMul(l.v, r.v);
-                Val* hi = EmitSignedMulHi64Vec(u, l.v, r.v, W);
-                Val* ovf = u.b.CreateICmpNE(hi, u.b.CreateAShr(lo, vi64(63)));
-                replay_v = u.b.CreateOr(replay_v, u.b.CreateAnd(act_nn, ovf));
-                value = {lo, en, false};
+                value = {mul_or_replay(l.v, r.v, act_nn), en, false};
               } else {
                 Val* al = l.v;
                 Val* ar = r.v;
-                if (dop.needs_l_mul) {
-                  Val* lo = u.b.CreateMul(al, dop.l_mul_vec);
-                  Val* hi = EmitSignedMulHi64Vec(u, al, dop.l_mul_vec, W);
-                  Val* ovf = u.b.CreateICmpNE(hi, u.b.CreateAShr(lo, vi64(63)));
+                if (dop.needs_l_mul)
+                  al = mul_or_replay(al, dop.l_mul_vec, act_nn);
+                if (dop.needs_r_mul)
+                  ar = mul_or_replay(ar, dop.r_mul_vec, act_nn);
+                if (inst.op == BO::kAdd || inst.op == BO::kSubtract) {
+                  auto [v, ovf] =
+                      EmitOvf(u,
+                              inst.op == BO::kAdd ? Intr::sadd_with_overflow
+                                                  : Intr::ssub_with_overflow,
+                              al, ar);
                   replay_v = u.b.CreateOr(replay_v, u.b.CreateAnd(act_nn, ovf));
-                  al = lo;
-                }
-                if (dop.needs_r_mul) {
-                  Val* lo = u.b.CreateMul(ar, dop.r_mul_vec);
-                  Val* hi = EmitSignedMulHi64Vec(u, ar, dop.r_mul_vec, W);
-                  Val* ovf = u.b.CreateICmpNE(hi, u.b.CreateAShr(lo, vi64(63)));
-                  replay_v = u.b.CreateOr(replay_v, u.b.CreateAnd(act_nn, ovf));
-                  ar = lo;
-                }
-                if (const auto pred = CmpPred(inst.op)) {
-                  value = {u.b.CreateZExt(u.b.CreateICmp(*pred, al, ar), v64),
-                           en, false};
-                } else if (LambScalar::IsDistinct(inst.op)) {
-                  Val* same =
-                      u.b.CreateSelect(en, u.b.CreateAnd(l.is_null, r.is_null),
-                                       u.b.CreateICmpEQ(al, ar));
-                  value = {u.b.CreateZExt(inst.op == BO::kIsNotDistinctFrom
-                                              ? same
-                                              : u.b.CreateNot(same),
-                                          v64),
-                           vi1(false), false};
+                  value = {v, en, false};
                 } else {
-                  const Intr::ID oid = inst.op == BO::kAdd
-                                           ? Intr::sadd_with_overflow
-                                           : Intr::ssub_with_overflow;
-                  auto* call =
-                      u.b.CreateCall(u.Intrinsic(oid, {v64}), {al, ar});
-                  replay_v = u.b.CreateOr(
-                      replay_v,
-                      u.b.CreateAnd(act_nn, u.b.CreateExtractValue(call, 1)));
-                  value = {u.b.CreateExtractValue(call, 0), en, false};
+                  value = from_ssa(EmitBinarySsa(u, inst.op, {al, l.is_null},
+                                                 {ar, r.is_null}, {}, &e));
                 }
               }
               failed =
@@ -17236,45 +16816,9 @@ void CodegenBuilder::EmitStage(
               }
             }
             if (flt) {
-              Val* lf = to_vf64(l);
-              Val* rf = to_vf64(r);
-              if (LambScalar::IsDistinct(inst.op)) {
-                Val* both_nan = u.b.CreateAnd(is_nan_f(lf), is_nan_f(rf));
-                Val* eq = u.b.CreateOr(u.b.CreateFCmpOEQ(lf, rf), both_nan);
-                Val* same = u.b.CreateSelect(
-                    en, u.b.CreateAnd(l.is_null, r.is_null), eq);
-                value = {u.b.CreateZExt(inst.op == BO::kIsNotDistinctFrom
-                                            ? same
-                                            : u.b.CreateNot(same),
-                                        v64),
-                         vi1(false), false};
-              } else if (IsComparison(inst.op)) {
-                Val* cmp = nullptr;
-                switch (inst.op) {
-                  case BO::kEquals:
-                    cmp = u.b.CreateFCmpOEQ(lf, rf);
-                    break;
-                  case BO::kNotEquals:
-                    cmp = u.b.CreateFCmpUNE(lf, rf);
-                    break;
-                  case BO::kLessThan:
-                    cmp = u.b.CreateFCmpOLT(lf, rf);
-                    break;
-                  case BO::kLessThanEquals:
-                    cmp = u.b.CreateFCmpOLE(lf, rf);
-                    break;
-                  case BO::kGreaterThan:
-                    cmp = u.b.CreateFCmpOGT(lf, rf);
-                    break;
-                  case BO::kGreaterThanEquals:
-                    cmp = u.b.CreateFCmpOGE(lf, rf);
-                    break;
-                  default:
-                    cmp = vi1(false);
-                    e = vi1(true);
-                    break;
-                }
-                value = {u.b.CreateZExt(cmp, v64), en, false};
+              if (LambScalar::IsComparisonPredicate(inst.op)) {
+                value = from_ssa(
+                    EmitBinaryDoubleSsa(u, inst.op, to_ssa(l), to_ssa(r), &e));
               } else {
                 const bool has_def_child = can_defer_fp_ovf[inst.lhs] != 0 ||
                                            can_defer_fp_ovf[inst.rhs] != 0;
@@ -17298,56 +16842,15 @@ void CodegenBuilder::EmitStage(
               };
               const uint8_t ncmp_b =
                   std::max(narrow_bits_of(inst.lhs), narrow_bits_of(inst.rhs));
-              Val* cmp_v = nullptr;
               if (ncmp_b <= 32U) {
                 Ty* net = ncmp_b <= 8U ? u.i8 : (ncmp_b <= 16U ? u.i16 : u.i32);
                 Ty* nvt = llvm::FixedVectorType::get(net, W);
-                cmp_v = u.b.CreateICmp(*pred, u.b.CreateTrunc(l.v, nvt),
-                                       u.b.CreateTrunc(r.v, nvt));
+                Val* cmp_v = u.b.CreateICmp(*pred, u.b.CreateTrunc(l.v, nvt),
+                                            u.b.CreateTrunc(r.v, nvt));
+                value = {u.b.CreateZExt(cmp_v, v64), en, false};
               } else {
-                cmp_v = u.b.CreateICmp(*pred, l.v, r.v);
-              }
-              value = {u.b.CreateZExt(cmp_v, v64), en, false};
-            } else if (LambScalar::IsDistinct(inst.op)) {
-              Val* same =
-                  u.b.CreateSelect(en, u.b.CreateAnd(l.is_null, r.is_null),
-                                   u.b.CreateICmpEQ(l.v, r.v));
-              value = {u.b.CreateZExt(inst.op == BO::kIsNotDistinctFrom
-                                          ? same
-                                          : u.b.CreateNot(same),
-                                      v64),
-                       vi1(false), false};
-            } else if (inst.op == BO::kAnd || inst.op == BO::kOr ||
-                       inst.op == BO::kXor) {
-              Val* lnz = u.b.CreateICmpNE(l.v, vi64(0));
-              Val* rnz = u.b.CreateICmpNE(r.v, vi64(0));
-              if (inst.op == BO::kXor) {
-                e = u.b.CreateOr(v_nonbool(inst.lhs, l),
-                                 v_nonbool(inst.rhs, r));
-                value = {u.b.CreateZExt(u.b.CreateXor(lnz, rnz), v64), en,
-                         false};
-              } else {
-                const bool is_and = inst.op == BO::kAnd;
-                Val* rhs_active =
-                    u.b.CreateOr(l.is_null, is_and ? lnz : u.b.CreateNot(lnz));
-                e = u.b.CreateOr(
-                    v_nonbool(inst.lhs, l),
-                    u.b.CreateSelect(rhs_active, v_nonbool(inst.rhs, r),
-                                     vi1(false)));
-                Val* lt = u.b.CreateAnd(u.b.CreateNot(l.is_null), lnz);
-                Val* rt = u.b.CreateAnd(u.b.CreateNot(r.is_null), rnz);
-                Val* rb = is_and ? u.b.CreateAnd(lt, rt) : u.b.CreateOr(lt, rt);
-                // E1 true_only: stage_opt guarantees no consumer distinguishes
-                // FALSE from NULL (and RHS is error-free when on AND's LHS).
-                Val* rn = (sf && sf->true_only)
-                              ? vi1(false)
-                              : (is_and ? u.b.CreateOr(
-                                              u.b.CreateAnd(
-                                                  l.is_null,
-                                                  u.b.CreateOr(r.is_null, rnz)),
-                                              u.b.CreateAnd(lt, r.is_null))
-                                        : u.b.CreateAnd(u.b.CreateNot(rb), en));
-                value = {u.b.CreateZExt(rb, v64), rn, false};
+                value = {u.b.CreateZExt(u.b.CreateICmp(*pred, l.v, r.v), v64),
+                         en, false};
               }
             } else if (inst.op == BO::kAdd || inst.op == BO::kSubtract ||
                        inst.op == BO::kMultiply) {
@@ -17409,42 +16912,29 @@ void CodegenBuilder::EmitStage(
                   date_in_range = true;
                 }
               } else {
-                value = emit_checked_int_bin(inst.op, l, r, en, nn, &e);
-              }
-            } else if (inst.op == BO::kShiftLeft ||
-                       inst.op == BO::kShiftRight) {
-              const ScalarInstFacts* rf = fact_at(inst.rhs);
-              const bool sh_in_0_63 =
-                  (sf && sf->unchecked != FactStrength::kNone) ||
-                  (rf != nullptr && rf->range_strength != FactStrength::kNone &&
-                   !rf->int_range.is_empty && rf->int_range.Within(0, 63));
-              if (sh_in_0_63) {
-                // Keep `& 63` so NULL or inactive derived lanes outside [0,63]
-                // cannot produce LLVM poison while still eliding the error
-                // check and >= 64 zero-select.
-                Val* amt = u.b.CreateAnd(r.v, vi64(63));
-                value = {inst.op == BO::kShiftLeft ? u.b.CreateShl(l.v, amt)
-                                                   : u.b.CreateLShr(l.v, amt),
-                         en, false};
-              } else {
-                e = u.b.CreateAnd(nn, u.b.CreateICmpSLT(r.v, vi64(0)));
-                Val* amt = u.b.CreateAnd(r.v, vi64(63));
-                Val* sh = inst.op == BO::kShiftLeft ? u.b.CreateShl(l.v, amt)
-                                                    : u.b.CreateLShr(l.v, amt);
-                value = {u.b.CreateSelect(u.b.CreateICmpULT(r.v, vi64(64)), sh,
-                                          vi64(0)),
-                         en, false};
+                value = from_ssa(
+                    EmitBinarySsa(u, inst.op, to_ssa(l), to_ssa(r), {}, &e));
               }
             } else {
-              value = emit_checked_int_bin(inst.op, l, r, en, nn, &e);
+              const ScalarInstFacts* rf = fact_at(inst.rhs);
+              const LaneOpFacts facts{
+                  .l_canonical = is_bool_canon(inst.lhs),
+                  .r_canonical = is_bool_canon(inst.rhs),
+                  .true_only = sf != nullptr && sf->true_only,
+                  .shift_in_range =
+                      (sf != nullptr && sf->unchecked != FactStrength::kNone) ||
+                      (rf != nullptr &&
+                       rf->range_strength != FactStrength::kNone &&
+                       !rf->int_range.is_empty && rf->int_range.Within(0, 63)),
+              };
+              value = from_ssa(
+                  EmitBinarySsa(u, inst.op, to_ssa(l), to_ssa(r), facts, &e));
             }
             if (inst.type == ValueType::kDate && !date_in_range) {
-              Val* lo = vi64(U64(kDateMinDays));
-              Val* hi = vi64(U64(kDateMaxDays));
-              Val* outside = u.b.CreateOr(u.b.CreateICmpSLT(value.v, lo),
-                                          u.b.CreateICmpSGT(value.v, hi));
               e = u.b.CreateOr(
-                  e, u.b.CreateAnd(u.b.CreateNot(value.is_null), outside));
+                  e, u.b.CreateAnd(
+                         u.b.CreateNot(value.is_null),
+                         EmitOutside(u, value.v, kDateMinDays, kDateMaxDays)));
             }
             Val* l_err = vals[inst.lhs].failed;
             Val* r_err = vals[inst.rhs].failed;
@@ -20887,32 +20377,31 @@ void CodegenBuilder::EmitStage(
 }
 
 Val* EmitIsInfBits(IrUnit& u, Val* bits) {
-  return u.Eq(u.And(bits, u.I64(0x7FFFFFFFFFFFFFFFULL)),
-              u.I64(0x7FF0000000000000ULL));
+  return u.Eq(u.And(bits, LaneC(bits, 0x7FFFFFFFFFFFFFFFULL)),
+              LaneC(bits, 0x7FF0000000000000ULL));
 }
 Val* EmitIsFiniteBits(IrUnit& u, Val* bits) {
-  return u.Ne(u.And(bits, u.I64(0x7FF0000000000000ULL)),
-              u.I64(0x7FF0000000000000ULL));
+  return u.Ne(u.And(bits, LaneC(bits, 0x7FF0000000000000ULL)),
+              LaneC(bits, 0x7FF0000000000000ULL));
 }
 Val* EmitLaneToF64(IrUnit& u, const SsaLane& lane) {
-  Ty* f64 = u.b.getDoubleTy();
+  Ty* ty = lane.bits->getType();
+  if (ty->isFPOrFPVectorTy()) return lane.bits;
+  Ty* f64 = ty->getWithNewType(u.b.getDoubleTy());
   return lane.is_double ? u.b.CreateBitCast(lane.bits, f64)
                         : u.b.CreateSIToFP(lane.bits, f64);
 }
 SsaLane EmitUnaryDoubleSsa(IrUnit& u, UO op, const SsaLane& c) {
   using enum UO;
   if (op == kIsNull || op == kIsNotNull) {
-    return {u.Z64(op == kIsNull ? c.is_null : u.Not(c.is_null)), BFalse(u),
-            false};
+    return {LaneZ(u, op == kIsNull ? c.is_null : u.Not(c.is_null), c.bits),
+            LaneB(c.is_null, false), false};
   }
-  Val* f = EmitLaneToF64(u, c);
-  Val* neg = u.b.CreateFNeg(f);
-  return {u.b.CreateBitCast(neg, u.i64), c.is_null, true};
+  return {u.b.CreateFNeg(EmitLaneToF64(u, c)), c.is_null, true};
 }
 SsaLane EmitBinaryDoubleSsa(IrUnit& u, BO op, const SsaLane& l,
                             const SsaLane& r, Val** err, bool unchecked) {
   using enum BO;
-  Ty* f64 = u.b.getDoubleTy();
   Val *en = u.Or(l.is_null, r.is_null), *nn = u.Not(en);
   Val *lf = EmitLaneToF64(u, l), *rf = EmitLaneToF64(u, r);
   if (LambScalar::IsDistinct(op)) {
@@ -20924,35 +20413,18 @@ SsaLane EmitBinaryDoubleSsa(IrUnit& u, BO op, const SsaLane& l,
                            u.Or(u.b.CreateFCmpOEQ(lf, rf), both_nan));
   }
   if (IsComparison(op)) {
-    Val* cmp = nullptr;
-    switch (op) {
-      case kEquals:
-        cmp = u.b.CreateFCmpOEQ(lf, rf);
-        break;
-      case kNotEquals:
-        cmp = u.b.CreateFCmpUNE(lf, rf);
-        break;
-      case kLessThan:
-        cmp = u.b.CreateFCmpOLT(lf, rf);
-        break;
-      case kLessThanEquals:
-        cmp = u.b.CreateFCmpOLE(lf, rf);
-        break;
-      case kGreaterThan:
-        cmp = u.b.CreateFCmpOGT(lf, rf);
-        break;
-      case kGreaterThanEquals:
-        cmp = u.b.CreateFCmpOGE(lf, rf);
-        break;
-      default:
-        *err = BTrue(u);
-        return {u.I64(0), BTrue(u), false};
-    }
-    return {u.Z64(cmp), en, false};
+    using P = llvm::CmpInst::Predicate;
+    static constexpr array<P, 6> kPred = {P::FCMP_OEQ, P::FCMP_UNE,
+                                          P::FCMP_OLT, P::FCMP_OLE,
+                                          P::FCMP_OGT, P::FCMP_OGE};
+    const P pred =
+        kPred[static_cast<size_t>(op) - static_cast<size_t>(kEquals)];
+    return {LaneZ(u, u.b.CreateFCmp(pred, lf, rf), l.bits), en, false};
   }
-  Val *lfb = u.b.CreateBitCast(lf, u.i64), *rfb = u.b.CreateBitCast(rf, u.i64);
+  Ty* ity = LaneC(lf, 0)->getType();
+  Val *lfb = u.b.CreateBitCast(lf, ity), *rfb = u.b.CreateBitCast(rf, ity);
   Val* d = nullptr;
-  Val* div_zero = BFalse(u);
+  Val* div_zero = LaneB(en, false);
   if (op == kAdd) {
     d = u.b.CreateFAdd(lf, rf);
   } else if (op == kSubtract) {
@@ -20960,44 +20432,28 @@ SsaLane EmitBinaryDoubleSsa(IrUnit& u, BO op, const SsaLane& l,
   } else if (op == kMultiply) {
     d = u.b.CreateFMul(lf, rf);
   } else if (op == kDivide) {
-    div_zero = u.b.CreateFCmpOEQ(rf, llvm::ConstantFP::get(f64, 0.0));
-    Val* safe_r =
-        u.Sel(u.Or(en, div_zero), llvm::ConstantFP::get(f64, 1.0), rf);
+    div_zero = u.b.CreateFCmpOEQ(rf, llvm::ConstantFP::get(rf->getType(), 0.0));
+    Val* safe_r = u.Sel(u.Or(en, div_zero),
+                        llvm::ConstantFP::get(rf->getType(), 1.0), rf);
     d = u.b.CreateFDiv(lf, safe_r);
   } else {
-    *err = BTrue(u);
-    return {u.I64(0), BTrue(u), true};
+    *err = LaneB(en, true);
+    return {LaneC(lf, 0), LaneB(en, true), true};
   }
-  Val* db = u.b.CreateBitCast(d, u.i64);
+  Val* db = u.b.CreateBitCast(d, ity);
   if (unchecked && op != kDivide) {
-    *err = BFalse(u);
-    return {db, en, true};
+    *err = LaneB(en, false);
+    return {d, en, true};
   }
   Val* ovf = u.And(u.And(EmitIsFiniteBits(u, lfb), EmitIsFiniteBits(u, rfb)),
                    EmitIsInfBits(u, db));
   *err = u.And(nn, u.Or(div_zero, ovf));
-  return {db, en, true};
+  return {d, en, true};
 }
-CivilPartsIr EmitNeriSchneiderCivil(IrUnit& u, Val* safe_i64,
-                                    unsigned vec_width) {
-  auto* t32 = vec_width > 0 ? static_cast<llvm::Type*>(
-                                  llvm::FixedVectorType::get(u.i32, vec_width))
-                            : static_cast<llvm::Type*>(u.i32);
-  auto* t64 = vec_width > 0 ? static_cast<llvm::Type*>(
-                                  llvm::FixedVectorType::get(u.i64, vec_width))
-                            : static_cast<llvm::Type*>(u.i64);
-  auto c32 = [&](uint32_t v) -> Val* {
-    auto* s = u.I32(v);
-    return vec_width > 0 ? llvm::ConstantVector::getSplat(
-                               llvm::ElementCount::getFixed(vec_width), s)
-                         : static_cast<Val*>(s);
-  };
-  auto c64 = [&](uint64_t v) -> Val* {
-    auto* s = u.I64(v);
-    return vec_width > 0 ? llvm::ConstantVector::getSplat(
-                               llvm::ElementCount::getFixed(vec_width), s)
-                         : static_cast<Val*>(s);
-  };
+CivilPartsIr EmitNeriSchneiderCivil(IrUnit& u, Val* safe_i64) {
+  Ty *t32 = LaneTy(safe_i64, u.i32), *t64 = LaneTy(safe_i64, u.i64);
+  auto c32 = [&](uint32_t v) { return llvm::ConstantInt::get(t32, v); };
+  auto c64 = [&](uint64_t v) { return llvm::ConstantInt::get(t64, v); };
   // Shift by 719468 + 72 * 146097 = 11,238,452 so r0 in [238449, 22238455].
   Val* r0 = u.b.CreateAdd(u.b.CreateTrunc(safe_i64, t32), c32(11238452U));
   Val* n1 = u.b.CreateAdd(u.b.CreateShl(r0, c32(2U)), c32(3U));
@@ -21044,28 +20500,12 @@ CivilPartsIr EmitNeriSchneiderCivil(IrUnit& u, Val* safe_i64,
   };
 }
 
-Val* EmitWeekdayMulhi(IrUnit& u, Val* safe_i64, uint32_t epoch_offset,
-                      unsigned vec_width) {
+Val* EmitWeekdayMulhi(IrUnit& u, Val* safe_i64, uint32_t epoch_offset) {
   constexpr uint32_t kShift7 =
       static_cast<uint32_t>(((-kDateMinDays + 6) / 7) * 7);
-  auto* t32 = vec_width > 0 ? static_cast<llvm::Type*>(
-                                  llvm::FixedVectorType::get(u.i32, vec_width))
-                            : static_cast<llvm::Type*>(u.i32);
-  auto* t64 = vec_width > 0 ? static_cast<llvm::Type*>(
-                                  llvm::FixedVectorType::get(u.i64, vec_width))
-                            : static_cast<llvm::Type*>(u.i64);
-  auto c32 = [&](uint32_t v) -> Val* {
-    auto* s = u.I32(v);
-    return vec_width > 0 ? llvm::ConstantVector::getSplat(
-                               llvm::ElementCount::getFixed(vec_width), s)
-                         : static_cast<Val*>(s);
-  };
-  auto c64 = [&](uint64_t v) -> Val* {
-    auto* s = u.I64(v);
-    return vec_width > 0 ? llvm::ConstantVector::getSplat(
-                               llvm::ElementCount::getFixed(vec_width), s)
-                         : static_cast<Val*>(s);
-  };
+  Ty *t32 = LaneTy(safe_i64, u.i32), *t64 = LaneTy(safe_i64, u.i64);
+  auto c32 = [&](uint32_t v) { return llvm::ConstantInt::get(t32, v); };
+  auto c64 = [&](uint64_t v) { return llvm::ConstantInt::get(t64, v); };
   Val* x = u.b.CreateAdd(u.b.CreateTrunc(safe_i64, t32),
                          c32(kShift7 + epoch_offset));
   Val* q = u.b.CreateTrunc(
@@ -21075,45 +20515,19 @@ Val* EmitWeekdayMulhi(IrUnit& u, Val* safe_i64, uint32_t epoch_offset,
   return u.b.CreateZExt(u.b.CreateSub(x, u.b.CreateMul(q, c32(7U))), t64);
 }
 
-Val* EmitDiv7Small(IrUnit& u, Val* v_i64, unsigned vec_width) {
-  auto* t32 = vec_width > 0 ? static_cast<llvm::Type*>(
-                                  llvm::FixedVectorType::get(u.i32, vec_width))
-                            : static_cast<llvm::Type*>(u.i32);
-  auto* t64 = vec_width > 0 ? static_cast<llvm::Type*>(
-                                  llvm::FixedVectorType::get(u.i64, vec_width))
-                            : static_cast<llvm::Type*>(u.i64);
-  auto c32 = [&](uint32_t v) -> Val* {
-    auto* s = u.I32(v);
-    return vec_width > 0 ? llvm::ConstantVector::getSplat(
-                               llvm::ElementCount::getFixed(vec_width), s)
-                         : static_cast<Val*>(s);
-  };
+Val* EmitDiv7Small(IrUnit& u, Val* v_i64) {
+  Ty *t32 = LaneTy(v_i64, u.i32), *t64 = LaneTy(v_i64, u.i64);
+  auto c32 = [&](uint32_t v) { return llvm::ConstantInt::get(t32, v); };
   Val* v32 = u.b.CreateTrunc(v_i64, t32);
   return u.b.CreateZExt(
       u.b.CreateLShr(u.b.CreateMul(v32, c32(9363U)), c32(16U)), t64);
 }
 
-Val* EmitTimePartMulhi(IrUnit& u, Val* safe_ns_i64, ScalarFunctionId part,
-                       unsigned vec_width) {
+Val* EmitTimePartMulhi(IrUnit& u, Val* safe_ns_i64, ScalarFunctionId part) {
   using enum ScalarFunctionId;
-  auto* t32 = vec_width > 0 ? static_cast<llvm::Type*>(
-                                  llvm::FixedVectorType::get(u.i32, vec_width))
-                            : static_cast<llvm::Type*>(u.i32);
-  auto* t64 = vec_width > 0 ? static_cast<llvm::Type*>(
-                                  llvm::FixedVectorType::get(u.i64, vec_width))
-                            : static_cast<llvm::Type*>(u.i64);
-  auto c32 = [&](uint32_t v) -> Val* {
-    auto* s = u.I32(v);
-    return vec_width > 0 ? llvm::ConstantVector::getSplat(
-                               llvm::ElementCount::getFixed(vec_width), s)
-                         : static_cast<Val*>(s);
-  };
-  auto c64 = [&](uint64_t v) -> Val* {
-    auto* s = u.I64(v);
-    return vec_width > 0 ? llvm::ConstantVector::getSplat(
-                               llvm::ElementCount::getFixed(vec_width), s)
-                         : static_cast<Val*>(s);
-  };
+  Ty *t32 = LaneTy(safe_ns_i64, u.i32), *t64 = LaneTy(safe_ns_i64, u.i64);
+  auto c32 = [&](uint32_t v) { return llvm::ConstantInt::get(t32, v); };
+  auto c64 = [&](uint64_t v) { return llvm::ConstantInt::get(t64, v); };
   // Exact 1-step mulhi division by 10^9 = 2^9 * 1,953,125 over [0, 86400e9-1].
   Val* x = u.b.CreateLShr(safe_ns_i64, c64(9U));
   Val* q0 = u.b.CreateLShr(
@@ -21155,43 +20569,6 @@ Val* EmitTimePartMulhi(IrUnit& u, Val* safe_ns_i64, ScalarFunctionId part,
       c64(34U));
 }
 
-SsaLane EmitExtractDatePartSsa(IrUnit& u, ScalarFunctionId part,
-                               const SsaLane& c, Val** err) {
-  Val* nn = u.Not(c.is_null);
-  Val* oob = u.Or(u.Slt(c.bits, u.I64(U64(kDateMinDays))),
-                  u.Sgt(c.bits, u.I64(U64(kDateMaxDays))));
-  *err = u.And(nn, oob);
-  Val* safe = u.Sel(u.Or(c.is_null, oob), u.I64(0), c.bits);
-  using enum ScalarFunctionId;
-  // DATE has midnight clock fields. Keep the input NULL and failure masks.
-  if (LambScalar::IsTimeClockPart(part)) return {u.I64(0), c.is_null, false};
-
-  if (part == kExtractDayofweek || part == kExtractWeekday) {
-    Val* wd = EmitWeekdayMulhi(u, safe, part == kExtractDayofweek ? 4U : 3U,
-                               /*vec_width=*/0);
-    return {u.Add(wd, u.I64(1)), c.is_null, false};
-  }
-
-  const bool iso = part == kExtractIsoyear || part == kExtractIsoweek;
-  Val* days =
-      iso ? u.Sub(u.Add(safe, u.I64(3)), EmitWeekdayMulhi(u, safe, 3U, 0))
-          : safe;
-  const CivilPartsIr cp = EmitNeriSchneiderCivil(u, days, /*vec_width=*/0);
-  if (part == kExtractMonth) return {cp.m, c.is_null, false};
-  if (part == kExtractDay) return {cp.d, c.is_null, false};
-  if (part == kExtractQuarter) return {cp.q, c.is_null, false};
-  if (part == kExtractYear || part == kExtractIsoyear)
-    return {cp.y, c.is_null, false};
-  if (part == kExtractDayofyear)
-    return {u.Add(cp.ord, u.I64(1)), c.is_null, false};
-  if (part == kExtractIsoweek) {
-    return {u.Add(EmitDiv7Small(u, cp.ord, /*vec_width=*/0), u.I64(1)),
-            c.is_null, false};
-  }
-  Val* wd4 = EmitWeekdayMulhi(u, safe, 4U, /*vec_width=*/0);
-  return {EmitDiv7Small(u, u.Sub(u.Add(cp.ord, u.I64(7)), wd4), 0), c.is_null,
-          false};
-}
 }  // namespace
 #endif  // TINYLAMB_HAS_LLVM
 #undef TINYLAMB_JIT_CALL_BOUNDARY
