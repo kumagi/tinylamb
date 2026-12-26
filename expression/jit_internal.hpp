@@ -105,8 +105,48 @@ using std::vector;
 using BO = BinaryOperation;
 using UO = UnaryOperation;
 using Agg = JitStageAggKind;
+using VT = ValueType;
+using SF = ScalarFunctionId;
+using FS = FactStrength;
+using LK = LambScalar::Kind;
 using OptK = optional<JitInt64Kernels>;
 using Clock = std::chrono::steady_clock;
+constexpr auto kAcq = std::memory_order_acquire;
+constexpr auto kRel = std::memory_order_release;
+constexpr auto kRlx = std::memory_order_relaxed;
+inline bool InstTouchesNumeric(const LambScalar& program, size_t i) noexcept {
+  const auto& inst = program.code[i];
+  return inst.type == VT::kNumeric ||
+         (inst.kind != LK::kInput && inst.kind != LK::kFrameSlot &&
+          inst.kind != LK::kImm && inst.kind != LK::kNull &&
+          inst.kind != LK::kEmptyIn && inst.lhs < i &&
+          program.code[inst.lhs].type == VT::kNumeric) ||
+         ((inst.kind == LK::kBinary || inst.kind == LK::kNullIf) &&
+          inst.rhs < i && program.code[inst.rhs].type == VT::kNumeric);
+}
+inline span<const LambScalar::DecimalInput> FrameDecSpan(
+    LambScalar::DecimalInputs decs, size_t frame) noexcept {
+  return frame < decs.size() ? decs[frame]
+                             : span<const LambScalar::DecimalInput>{};
+}
+inline span<const LambScalar::DecimalInput> ProjOutDecimals(
+    span<const LambScalar* const> programs,
+    span<const LambScalar::DecimalInput> decimal_outputs, size_t i) noexcept {
+  if (decimal_outputs.empty()) return {};
+  if (programs.size() == 1U && programs[0] && !programs[0]->outputs.empty()) {
+    return decimal_outputs;
+  }
+  return i < decimal_outputs.size() ? decimal_outputs.subspan(i, 1U)
+                                    : span<const LambScalar::DecimalInput>{};
+}
+inline uint32_t EffMissCap(const uint16_t* rows, const uint32_t* count,
+                           uint32_t cap) noexcept {
+  return (rows != nullptr && count != nullptr) ? cap : 0U;
+}
+inline size_t ClampIndex64(int64_t x, size_t m) noexcept {
+  return static_cast<size_t>(
+      std::clamp<int64_t>(x, 0, static_cast<int64_t>(m)));
+}
 #ifdef TINYLAMB_HAS_LLVM
 constexpr int64_t kI64Min = std::numeric_limits<int64_t>::min();
 constexpr int64_t kI64Max = std::numeric_limits<int64_t>::max();
@@ -183,14 +223,14 @@ inline StageDiagFrame BuildStageDiagFrame(
     span<const LambScalar::DecimalInput> decimal_inputs = {}) {
   StageDiagFrame frame;
   for (const auto& inst : program.code) {
-    if (inst.kind == LambScalar::Kind::kInput) {
+    if (inst.kind == LK::kInput) {
       if (inst.lhs >= frame.input_elem_bytes.size()) {
         frame.input_elem_bytes.resize(inst.lhs + 1, 0);
       }
       size_t elem = sizeof(int64_t);
       if (LambScalar::SliceInput(inst.type)) {
         elem = sizeof(StringSlice);
-      } else if (inst.type == ValueType::kNumeric) {
+      } else if (inst.type == VT::kNumeric) {
         const DecimalLayout dl = inst.lhs < decimal_inputs.size()
                                      ? decimal_inputs[inst.lhs].layout
                                      : DecimalLayout::kNone;
@@ -200,10 +240,10 @@ inline StageDiagFrame BuildStageDiagFrame(
       }
       frame.input_elem_bytes[inst.lhs] = static_cast<uint8_t>(elem);
     } else if (inst.Binding() == LambScalar::BindingScope::kQuery) {
-      const uint32_t slot = (inst.kind == LambScalar::Kind::kInSet ||
-                             inst.kind == LambScalar::Kind::kDerivedFrame)
-                                ? inst.rhs
-                                : inst.lhs;
+      const uint32_t slot =
+          (inst.kind == LK::kInSet || inst.kind == LK::kDerivedFrame)
+              ? inst.rhs
+              : inst.lhs;
       frame.literal_slots = std::max(frame.literal_slots, slot + 1);
     }
   }
@@ -257,17 +297,14 @@ constexpr platform::UInt128 kNumericUnscaledBound128 =
 constexpr platform::UInt128 kNumericSafePriorBound128 =
     kNumericUnscaledBound128 / 2U;
 [[nodiscard]] constexpr bool IsDec64SumSpec(const JitGroupAggSpec& s) noexcept {
-  return s.kind == JitStageAggKind::kSumInt64 &&
-         s.meta_kind_byte == kAggKindDec64 && s.polymorphic && s.needs_scale &&
-         s.needs_count;
+  return s.kind == Agg::kSumInt64 && s.meta_kind_byte == kAggKindDec64 &&
+         s.polymorphic && s.needs_scale && s.needs_count;
 }
 [[nodiscard]] constexpr bool ReadsAggValue(JitStageAggKind kind) noexcept {
-  return kind != JitStageAggKind::kCountStar &&
-         kind != JitStageAggKind::kCountExpr;
+  return kind != Agg::kCountStar && kind != Agg::kCountExpr;
 }
 [[nodiscard]] constexpr bool IsAggExtreme(JitStageAggKind kind) noexcept {
-  return kind == JitStageAggKind::kMinInt64 ||
-         kind == JitStageAggKind::kMaxInt64 ||
+  return kind == Agg::kMinInt64 || kind == Agg::kMaxInt64 ||
          AggStateLayout::IsDoubleExtreme(kind);
 }
 [[nodiscard]] constexpr platform::UInt128 AbsInt128(
@@ -312,9 +349,7 @@ constexpr platform::UInt128 kNumericSafePriorBound128 =
   const uint64_t max_nonwrap =
       base == std::numeric_limits<int64_t>::min()
           ? UINT64_MAX
-          : (static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) -
-             static_cast<uint64_t>(base)) +
-                1ULL;
+          : (U64(std::numeric_limits<int64_t>::max()) - U64(base)) + 1ULL;
   return span < max_nonwrap ? span : max_nonwrap;
 }
 struct SoaAggSlot {
@@ -343,13 +378,13 @@ template <typename SpecAt>
     r.any_dec64 |= IsDec64SumSpec(sp);
     SoaAggSlot s;
     s.off = r.stride;
-    if (sp.kind == JitStageAggKind::kSumDouble) {
+    if (sp.kind == Agg::kSumDouble) {
       s.count_word = 3;
       s.inline_sum = sp.lazy_exact_f64 && ((inline_mask >> a) & 1U) != 0U;
       s.window_sum = !s.inline_sum;
       ++(s.inline_sum ? r.num_inl : r.num_k5b);
       if (s.window_sum) ++r.col_ptrs;
-    } else if (sp.kind == JitStageAggKind::kSumInt64) {
+    } else if (sp.kind == Agg::kSumInt64) {
       s.count_word = 2;
     } else if (IsAggExtreme(sp.kind)) {
       s.count_word = 1;
@@ -359,7 +394,7 @@ template <typename SpecAt>
     }
     r.stride += s.count_word + 1U;
     if (ReadsAggValue(sp.kind)) ++r.col_ptrs;
-    if (sp.nullable && sp.kind != JitStageAggKind::kCountStar) {
+    if (sp.nullable && sp.kind != Agg::kCountStar) {
       r.any_nullable = true;
       ++r.col_ptrs;
     }
@@ -371,7 +406,7 @@ template <typename SpecAt>
                                             uint32_t mask) noexcept {
   uint32_t expected = 0U;
   return slot.compare_exchange_strong(expected, mask, std::memory_order_acq_rel,
-                                      std::memory_order_acquire)
+                                      kAcq)
              ? mask
              : expected;
 }
@@ -382,9 +417,9 @@ template <typename SpecAt>
                                           bool have_count = false) noexcept {
   if (f.has_tag) return (rec[f.tag_offset] & kAggKindMask) == 0U;
   if (f.has_count) {
-    return (have_count ? prior_count
-                       : static_cast<uint64_t>(AggStateLayout::LoadI64(
-                             rec, f.count_offset))) == 0ULL;
+    return (have_count
+                ? prior_count
+                : U64(AggStateLayout::LoadI64(rec, f.count_offset))) == 0ULL;
   }
   return !AggStateLayout::TestBit(rec, layout.non_empty_offset,
                                   f.non_empty_bit);
@@ -424,20 +459,27 @@ inline void AggFieldStoreInlineSum(const AggStateLayout& layout,
     AggStateLayout::SetBit(rec, layout.non_empty_offset, f.non_empty_bit);
   }
 }
+inline void AggFieldMarkNonEmpty(const AggStateLayout& layout,
+                                 const AggFieldLayout& f,
+                                 uint8_t* rec) noexcept {
+  if (f.needs_non_empty_bit) {
+    AggStateLayout::SetBit(rec, layout.non_empty_offset, f.non_empty_bit);
+  }
+}
 [[nodiscard]] inline bool AggExtremeBetter(JitStageAggKind kind, int64_t cand,
                                            int64_t cur) noexcept {
-  if (kind == JitStageAggKind::kMinInt64) return cand < cur;
-  if (kind == JitStageAggKind::kMaxInt64) return cand > cur;
+  if (kind == Agg::kMinInt64) return cand < cur;
+  if (kind == Agg::kMaxInt64) return cand > cur;
   const double a = std::bit_cast<double>(cand);
   const double b = std::bit_cast<double>(cur);
-  return kind == JitStageAggKind::kMinDouble ? (a < b) : (a > b);
+  return kind == Agg::kMinDouble ? (a < b) : (a > b);
 }
 inline void AggFieldMergeSumOrExtreme(const AggFieldLayout& f,
                                       JitStageAggKind kind, uint8_t* rec,
                                       bool first, int64_t raw_bits,
                                       platform::Int128 delta128 = 0,
                                       bool use_delta128 = false) noexcept {
-  if (kind == JitStageAggKind::kSumInt64) {
+  if (kind == Agg::kSumInt64) {
     const platform::Int128 prior =
         first ? platform::Int128{0} : AggStateLayout::LoadInt128(rec, f);
     const platform::Int128 d =
@@ -462,14 +504,16 @@ constexpr uint32_t kPredicateCast = 1U << 24;
 size_t ParseJitRowThresholdEnv(const char* name, size_t fallback) noexcept;
 [[nodiscard]] int32_t ClampK5bW0(int32_t w0) noexcept;
 [[nodiscard]] int32_t AutoPickW0FromDirect(const int64_t* vals,
-                                           const uint64_t* nulls, size_t offset,
-                                           size_t count) noexcept;
+                                           const uint64_t* nulls,
+                                           const uint32_t* selection,
+                                           uint64_t count,
+                                           uint64_t offset = 0) noexcept;
 extern std::atomic<uint64_t> g_jit_reclaim_epoch;
 bool IsJitOptDisabled() noexcept;
 bool CanRunAsyncJit() noexcept;
 void RecordOverlapViolation() noexcept;
 uint16_t PreferJitVectorWidth() noexcept;
-std::optional<std::string_view> TryGetHostTargetFeaturesLE() noexcept;
+optional<string_view> TryGetHostTargetFeaturesLE() noexcept;
 constexpr uint32_t FixedSignature(ValueType lhs, ValueType rhs,
                                   ValueType result) {
   return static_cast<uint32_t>(lhs) | (static_cast<uint32_t>(rhs) << 8) |
@@ -486,8 +530,7 @@ struct SignedDivMagicI64 {
 }
 [[nodiscard]] inline bool FailedEpochSuppressed(uint64_t failed_ep) noexcept {
   return failed_ep == UINT64_MAX ||
-         (failed_ep != 0 &&
-          failed_ep == g_jit_reclaim_epoch.load(std::memory_order_acquire));
+         (failed_ep != 0 && failed_ep == g_jit_reclaim_epoch.load(kAcq));
 }
 [[nodiscard]] inline bool HasJitCompileBudget() noexcept {
   const auto& b = ProcessMemoryBudget::Global();
@@ -498,7 +541,7 @@ struct SignedDivMagicI64 {
 }
 [[nodiscard]] inline bool IsStatementCanceledOrExpired() noexcept {
   if (const auto* cf = ThreadStatementCancelFlag();
-      cf != nullptr && cf->load(std::memory_order_acquire)) {
+      cf != nullptr && cf->load(kAcq)) {
     return true;
   }
   const int64_t dl = ThreadStatementDeadlineNs();
@@ -508,7 +551,7 @@ struct SignedDivMagicI64 {
 }
 inline void RecordAsyncTierSubmit() noexcept {
   if (auto* submits = ThreadStatementAsyncTierSubmits(); submits != nullptr) {
-    submits->fetch_add(1, std::memory_order_relaxed);
+    submits->fetch_add(1, kRlx);
   }
 }
 inline constexpr auto kChargedBytesOf = [](const auto& m) noexcept -> size_t {
@@ -1133,14 +1176,16 @@ struct JitInt64Kernels::Impl : std::enable_shared_from_this<Impl> {
 namespace jit_detail {
 using jit_detail::IrUnit;
 namespace Intr = llvm::Intrinsic;
+using Attr = llvm::Attribute;
+using Cmp = llvm::CmpInst;
+using MR = llvm::ModRefInfo;
 using BB = llvm::BasicBlock;
 using LFn = llvm::Function;
 using Phi = llvm::PHINode;
 using Ty = llvm::Type;
 using Val = llvm::Value;
 using KernelImplPtr = shared_ptr<JitInt64Kernels::Impl>;
-using Int64KernelCache =
-    jit_detail::SingleflightJitCache<string, KernelImplPtr>;
+using Int64KernelCache = SingleflightJitCache<string, KernelImplPtr>;
 using CompiledModPtr = shared_ptr<const jit_detail::CompiledModuleHandle>;
 using HotStageCache = jit_detail::SingleflightJitCache<string, CompiledModPtr>;
 using GroupAggCache = jit_detail::SingleflightJitCache<string, KernelImplPtr>;
@@ -1157,6 +1202,41 @@ inline void SetIP(IrUnit& u, BB* bb) { u.b.SetInsertPoint(bb); }
 inline Val* Gep(IrUnit& u, Ty* t, Val* p, llvm::ArrayRef<Val*> idx) {
   return u.b.CreateGEP(t, p, idx);
 }
+inline void SetParamNonNullAlign(LFn* fn, unsigned idx, size_t align_bytes) {
+  fn->addParamAttr(idx, Attr::NonNull);
+  fn->addParamAttr(
+      idx, Attr::getWithAlignment(fn->getContext(), llvm::Align(align_bytes)));
+}
+inline Val* EmitClampI64(IrUnit& u, Val* x, Val* hi) {
+  Val* z = u.Sel(u.Slt(x, u.I64(0)), u.I64(0), x);
+  return u.Sel(u.Sgt(z, hi), hi, z);
+}
+inline BB* CurBB(IrUnit& u) { return u.b.GetInsertBlock(); }
+inline Val* Trunc(IrUnit& u, Val* v, Ty* t) { return u.b.CreateTrunc(v, t); }
+inline Val* ZExt(IrUnit& u, Val* v, Ty* t) { return u.b.CreateZExt(v, t); }
+inline Val* SExt(IrUnit& u, Val* v, Ty* t) { return u.b.CreateSExt(v, t); }
+inline Val* BCast(IrUnit& u, Val* v, Ty* t) { return u.b.CreateBitCast(v, t); }
+inline Val* IGep(IrUnit& u, Ty* t, Val* p, llvm::ArrayRef<Val*> idx) {
+  return u.b.CreateInBoundsGEP(t, p, idx);
+}
+inline Ty* VecTy(Ty* t, unsigned w) { return llvm::FixedVectorType::get(t, w); }
+inline Val* Splat(IrUnit& u, unsigned w, Val* v) {
+  return u.b.CreateVectorSplat(w, v);
+}
+inline Val* IsNullP(IrUnit& u, Val* p) { return u.b.CreateIsNull(p); }
+inline Val* IsNotNullP(IrUnit& u, Val* p) { return u.b.CreateIsNotNull(p); }
+inline Val* Uge(IrUnit& u, Val* a, Val* b) { return u.b.CreateICmpUGE(a, b); }
+inline Val* LAnd(IrUnit& u, Val* a, Val* b) {
+  return u.b.CreateLogicalAnd(a, b);
+}
+inline Val* LOr(IrUnit& u, Val* a, Val* b) { return u.b.CreateLogicalOr(a, b); }
+inline Val* AShr(IrUnit& u, Val* a, Val* b) { return u.b.CreateAShr(a, b); }
+inline Val* Neg(IrUnit& u, Val* a) { return u.b.CreateNeg(a); }
+inline Val* OrRed(IrUnit& u, Val* a) { return u.b.CreateOrReduce(a); }
+inline Val* Ev(IrUnit& u, Val* a, unsigned i) {
+  return u.b.CreateExtractValue(a, i);
+}
+inline Val* CInt(Ty* t, uint64_t v) { return llvm::ConstantInt::get(t, v); }
 inline void Ret(IrUnit& u, Val* v) { u.b.CreateRet(v); }
 inline Val* I8(IrUnit& u, uint8_t v) { return u.b.getInt8(v); }
 inline Val* BFalse(IrUnit& u) { return u.b.getFalse(); }
@@ -1164,14 +1244,34 @@ inline Val* BTrue(IrUnit& u) { return u.b.getTrue(); }
 template <typename Body>
 inline void EmitIfThen(IrUnit& u, Val* cond, const char* tag, Body&& body,
                        llvm::MDNode* w = nullptr) {
-  LFn* fn = u.b.GetInsertBlock()->getParent();
+  LFn* fn = CurBB(u)->getParent();
   BB* then_bb = u.BB(fn, tag);
   BB* end_bb = u.BB(fn, string(tag) + ".d");
   CBr(u, cond, then_bb, end_bb, w);
   SetIP(u, then_bb);
   body();
-  if (u.b.GetInsertBlock()->getTerminator() == nullptr) Br(u, end_bb);
+  BB* cur = CurBB(u);
+  if (cur->empty() || !cur->back().isTerminator()) Br(u, end_bb);
   SetIP(u, end_bb);
+}
+template <typename TrueFn, typename FalseFn>
+inline Val* EmitIfElse(IrUnit& u, Val* cond, const char* tag, TrueFn&& t_fn,
+                       FalseFn&& f_fn, llvm::MDNode* w = nullptr) {
+  LFn* fn = u.b.GetInsertBlock()->getParent();
+  BB* tb = u.BB(fn, string(tag) + ".t");
+  BB* fb = u.BB(fn, string(tag) + ".f");
+  BB* mb = u.BB(fn, string(tag) + ".m");
+  CBr(u, cond, tb, fb, w);
+  SetIP(u, tb);
+  Val* vt = t_fn();
+  BB* te = u.b.GetInsertBlock();
+  Br(u, mb);
+  SetIP(u, fb);
+  Val* vf = f_fn();
+  BB* fe = u.b.GetInsertBlock();
+  Br(u, mb);
+  SetIP(u, mb);
+  return u.Phi2(vt->getType(), vt, te, vf, fe);
 }
 inline Phi* EmitPhi(IrUnit& u, Ty* ty,
                     std::initializer_list<pair<Val*, BB*>> in,
@@ -1197,6 +1297,26 @@ inline Val* EmitConstI128(IrUnit& u, platform::UInt128 v) {
                              static_cast<uint64_t>(v >> 64U)};
   return llvm::ConstantInt::get(u.i128, llvm::APInt(128, words));
 }
+inline Val* EmitPackI128(IrUnit& u, Val* lo, Val* hi, bool sext_hi = false) {
+  Val* h = sext_hi ? u.b.CreateSExt(hi, u.i128) : u.b.CreateZExt(hi, u.i128);
+  return u.Or(u.b.CreateShl(h, 64), u.b.CreateZExt(lo, u.i128));
+}
+inline pair<Val*, Val*> EmitUnpackI128(IrUnit& u, Val* v) {
+  return {u.b.CreateTrunc(v, u.i64),
+          u.b.CreateTrunc(u.b.CreateLShr(v, 64), u.i64)};
+}
+inline Val* EmitLaneCount(IrUnit& u, Val* mask, unsigned width) {
+  if (width <= 1U) return u.Z64(mask);
+  Ty* mt = u.b.getIntNTy(width);
+  return u.Z64(u.b.CreateCall(u.Intrinsic(Intr::ctpop, {mt}),
+                              {u.b.CreateBitCast(mask, mt)}));
+}
+Val* EmitHorizontalSum128(IrUnit& u, Val* lo, Val* hi, unsigned width);
+Val* EmitHorizontalExtreme(IrUnit& u, JitStageAggKind kind, Val* v,
+                           unsigned width);
+size_t PromoteWpAllUnchecked(const LambScalar& program, StageOptResult* opt);
+bool CollectInstCone(const LambScalar& program, span<const uint32_t> roots,
+                     bool require_root_mask, vector<uint8_t>* seen);
 Val* EmitLoadPow10I64(IrUnit& u, Val* exp_i64);
 using DescRetFn = uint64_t (*)(const void*);
 using DescVoidFn = void (*)(const void*);
@@ -1232,8 +1352,8 @@ inline FnPtr EnsureCompiledSlot(
     const string& cache_key, const Owner* owner,
     std::atomic<double>* compile_ms = nullptr) noexcept {
   if (IsJitProcessExiting()) return nullptr;
-  if (FnPtr existing = fn_slot.load(std::memory_order_acquire)) return existing;
-  if (FailedEpochSuppressed(failed_slot.load(std::memory_order_acquire))) {
+  if (FnPtr existing = fn_slot.load(kAcq)) return existing;
+  if (FailedEpochSuppressed(failed_slot.load(kAcq))) {
     return nullptr;
   }
   if (check_budget_cancel &&
@@ -1247,11 +1367,9 @@ inline FnPtr EnsureCompiledSlot(
     return nullptr;
   }
   if (IsJitProcessExiting()) return nullptr;
-  if (FnPtr existing = fn_slot.load(std::memory_order_relaxed)) return existing;
-  const uint64_t epoch_before =
-      g_jit_reclaim_epoch.load(std::memory_order_acquire);
-  if (FailedEpochSuppressed(failed_slot.load(std::memory_order_relaxed),
-                            epoch_before)) {
+  if (FnPtr existing = fn_slot.load(kRlx)) return existing;
+  const uint64_t epoch_before = g_jit_reclaim_epoch.load(kAcq);
+  if (FailedEpochSuppressed(failed_slot.load(kRlx), epoch_before)) {
     return nullptr;
   }
   try {
@@ -1259,24 +1377,21 @@ inline FnPtr EnsureCompiledSlot(
     const auto t0 = compile_ms != nullptr ? Clock::now() : Clock::time_point{};
     CompiledSlotResult<FnPtr> res = compile_fn();
     if (!res.fn || !res.handle) {
-      failed_slot.store(res.permanent_error ? UINT64_MAX : epoch_before,
-                        std::memory_order_release);
+      failed_slot.store(res.permanent_error ? UINT64_MAX : epoch_before, kRel);
       return nullptr;
     }
     CompiledModPtr pin = res.charged_bytes > 0 ? res.handle : nullptr;
     jit_slot = std::move(res.handle);
-    fn_slot.store(res.fn, std::memory_order_release);
-    failed_slot.store(0, std::memory_order_release);
+    fn_slot.store(res.fn, kRel);
+    failed_slot.store(0, kRel);
     if (compile_ms != nullptr) {
-      compile_ms->store(
-          compile_ms->load(std::memory_order_relaxed) + ElapsedMs(t0),
-          std::memory_order_relaxed);
+      compile_ms->store(compile_ms->load(kRlx) + ElapsedMs(t0), kRlx);
     }
     lk.unlock();
     ChargeCompiledHandle(cache, cache_key, owner, pin, res.charged_bytes);
     return res.fn;
   } catch (...) {
-    failed_slot.store(UINT64_MAX, std::memory_order_release);
+    failed_slot.store(UINT64_MAX, kRel);
     return nullptr;
   }
 }
@@ -1296,26 +1411,25 @@ inline AsyncScheduleStatus TryScheduleAsyncSlot(
   if (check_exiting && IsJitProcessExiting()) {
     return AsyncScheduleStatus::kBlocked;
   }
-  if (fn_slot.load(std::memory_order_acquire) != nullptr) {
+  if (fn_slot.load(kAcq) != nullptr) {
     return AsyncScheduleStatus::kReady;
   }
-  const uint64_t epoch = g_jit_reclaim_epoch.load(std::memory_order_acquire);
+  const uint64_t epoch = g_jit_reclaim_epoch.load(kAcq);
   SetOpt(out_epoch, epoch);
-  if (FailedEpochSuppressed(failed_slot.load(std::memory_order_acquire),
-                            epoch) ||
+  if (FailedEpochSuppressed(failed_slot.load(kAcq), epoch) ||
       !HasJitCompileBudget() || IsStatementCanceledOrExpired()) {
     return AsyncScheduleStatus::kBlocked;
   }
   if (in_flight_slot.exchange(true, std::memory_order_acq_rel)) {
     return AsyncScheduleStatus::kInFlight;
   }
-  if (fn_slot.load(std::memory_order_acquire) != nullptr) {
-    in_flight_slot.store(false, std::memory_order_release);
+  if (fn_slot.load(kAcq) != nullptr) {
+    in_flight_slot.store(false, kRel);
     return AsyncScheduleStatus::kReady;
   }
   shared_ptr<Owner> self = weak.lock();
   if (!self) {
-    in_flight_slot.store(false, std::memory_order_release);
+    in_flight_slot.store(false, kRel);
     return AsyncScheduleStatus::kBlocked;
   }
   bool submitted = false;
@@ -1324,7 +1438,7 @@ inline AsyncScheduleStatus TryScheduleAsyncSlot(
         SubmitAsyncJitTask([self = std::move(self), &in_flight_slot,
                             run = std::forward<RunFn>(run_fn)]() noexcept {
           if (!IsJitProcessExiting()) run(*self);
-          in_flight_slot.store(false, std::memory_order_release);
+          in_flight_slot.store(false, kRel);
         });
   } catch (...) {
     submitted = false;
@@ -1333,7 +1447,7 @@ inline AsyncScheduleStatus TryScheduleAsyncSlot(
     RecordAsyncTierSubmit();
     return AsyncScheduleStatus::kSubmitted;
   }
-  in_flight_slot.store(false, std::memory_order_release);
+  in_flight_slot.store(false, kRel);
   return AsyncScheduleStatus::kSubmitFailed;
 }
 
@@ -1343,8 +1457,7 @@ GroupAggCache& GroupAggCacheInst();
 SortStageCache& SortStageCacheInst();
 SortColCache& SortColCacheInst();
 SortColCache& GroupAggExecCacheInst();
-void InitializeLlvm();
-inline optional<llvm::CmpInst::Predicate> CmpPred(BO op) noexcept {
+inline optional<Cmp::Predicate> CmpPred(BO op) noexcept {
   using P = llvm::CmpInst;
   static constexpr array<P::Predicate, 6> kP{P::ICMP_EQ,  P::ICMP_NE,
                                              P::ICMP_SLT, P::ICMP_SLE,
@@ -1353,7 +1466,7 @@ inline optional<llvm::CmpInst::Predicate> CmpPred(BO op) noexcept {
                                         static_cast<size_t>(BO::kEquals)])
                           : std::nullopt;
 }
-inline optional<llvm::CmpInst::Predicate> UCmpPred(BO op) noexcept {
+inline optional<Cmp::Predicate> UCmpPred(BO op) noexcept {
   using P = llvm::CmpInst;
   static constexpr array<P::Predicate, 6> kP{P::ICMP_EQ,  P::ICMP_NE,
                                              P::ICMP_ULT, P::ICMP_ULE,
@@ -1428,14 +1541,14 @@ class StageVersionBudget {
  private:
   struct Slot {
     uint64_t base_hash{0};
-    std::array<uint64_t, kMaxSpecialized> versions{};
+    array<uint64_t, kMaxSpecialized> versions{};
     uint8_t count{0};
     bool has_all_unchecked{false};
   };
 
   StageVersionBudget() {
-    jit_detail::JitCacheRegistry::Global().RegisterCache(
-        [this](size_t, jit_detail::JitCacheRegistry::Mode) -> size_t {
+    JitCacheRegistry::Global().RegisterCache(
+        [this](size_t, JitCacheRegistry::Mode) -> size_t {
           std::unique_lock lk(mu_, std::try_to_lock);
           if (!lk.owns_lock()) return 0;
           for (Slot& s : slots_) {
@@ -1447,7 +1560,7 @@ class StageVersionBudget {
   }
 
   std::mutex mu_;
-  std::array<Slot, kBuckets> slots_{};
+  array<Slot, kBuckets> slots_{};
 };
 // Shared per-lane-group SSA environment threaded through `EmitRegion` and
 // `EmitRegionOp` across scalar/SIMD, encoded, probe, and grouped-agg emitters.
@@ -1564,36 +1677,34 @@ class CodegenBuilder {
                              Val* dense_key_nulls, Val* dense_base,
                              Val* dense_span, Val* dense_null_gid,
                              Val* tile_gids);
-  bool EmitSortStage(
-      span<const JitSortKeySpec> keys, const SortKeyLayout& layout,
-      JitInt64Kernels::Impl::SortStageVariant variant,
-      jit_detail::JitCompileTier tier = jit_detail::JitCompileTier::kTierA);
+  bool EmitSortStage(span<const JitSortKeySpec> keys,
+                     const SortKeyLayout& layout,
+                     JitInt64Kernels::Impl::SortStageVariant variant,
+                     JitCompileTier tier = JitCompileTier::kTierA);
   bool EmitSortCompareRows(span<const JitSortKeySpec> keys);
   // Opens a kernel over a read-only descriptor and, when `state_bytes > 0`, a
   // disjoint read-modify-write state record.
   LFn* OpenDescFn(Ty* ret, string_view name, size_t desc_bytes,
-                  jit_detail::JitCompileTier tier, size_t state_bytes = 0);
+                  JitCompileTier tier, size_t state_bytes = 0);
   // Appends (`row`, `build`) at cursor `n` when `keep`; returns the next
   // cursor. `build_out` is nullptr for no build column, and may be null at run
   // time when `build_optional`.
   Val* EmitAppendPair(LFn* fn, Val* keep, Ty* row_ty, Val* row, Val* rows_out,
                       Val* build, Val* build_out, bool build_optional, Val* n);
   bool EmitHtProbeStage(const StageProgram& stage, string_view fn_name,
-                        jit_detail::JitCompileTier tier);
+                        JitCompileTier tier);
   bool EmitHtInsertBuildStage(const StageProgram& stage, string_view fn_name,
-                              jit_detail::JitCompileTier tier);
+                              JitCompileTier tier);
   bool EmitHtProbeCompositeStage(JitHtProbeStage::Kernel kernel,
-                                 string_view fn_name,
-                                 jit_detail::JitCompileTier tier);
+                                 string_view fn_name, JitCompileTier tier);
   bool EmitEncodedCodecKernel(JitEncodedCodecStage::Kernel kernel,
-                              jit_detail::JitCompileTier tier);
-  bool EmitWindowKernel(JitWindowStage::Kernel kernel,
-                        jit_detail::JitCompileTier tier,
+                              JitCompileTier tier);
+  bool EmitWindowKernel(JitWindowStage::Kernel kernel, JitCompileTier tier,
                         uint8_t frame_slot = 0);
   bool EmitEncodedStage(const LambScalar& program,
                         span<const StageProgram::EncodedReadSpec> read_specs,
                         bool is_filter, string_view fn_name,
-                        jit_detail::JitCompileTier tier,
+                        JitCompileTier tier,
                         const StageInputGuards* guards = nullptr,
                         bool wp_all_unchecked = false);
   struct StageGroupedConfig {
@@ -1611,6 +1722,11 @@ class CodegenBuilder {
                          JitStageAggKind kind, Val* valid, Val* raw,
                          const K5bWindowState* k5b, Val* k5b_meta, BB* bail_bb,
                          const char* tag);
+  void EmitSoaCheckAndWindow(LFn* fn, unsigned width, const SoaAggSlot& sl,
+                             JitStageAggKind kind, Val* valid, Val* raw,
+                             Val* w0, BB* bail_bb, const char* ord_tag,
+                             const char* win_tag, K5bWindowState* out_k5b,
+                             Val** out_meta);
   void EmitMissRowAppend(LFn* fn, Val* row_idx, Val* miss_rows, Val* miss_count,
                          Val* miss_cap, BB* bail_bb, BB* cont_bb,
                          const char* tag);
@@ -1866,7 +1982,7 @@ class CodegenBuilder {
   // and exact-sum helper calls with `exact_call_group`.
   void TagDisjointMemOps(LFn* fn, llvm::StringRef domain,
                          const vector<AliasGroup>& groups,
-                         std::optional<size_t> exact_call_group = {}) {
+                         optional<size_t> exact_call_group = {}) {
     vector<string> names;
     for (const auto& g : groups) names.emplace_back(g.name);
     const auto tags = DisjointTags(u, domain, names, nullptr);
@@ -1941,15 +2057,15 @@ class CodegenBuilder {
     if (!rows) return lane;
     auto* ld = u.LoadAt(u.i32, rows, lane, 0, inbounds);
     TagAlias(ld, scope, noalias);
-    return u.b.CreateZExt(ld, u.i64);
+    return u.Z64(ld);
   }
 
   Val* IsNull(Val* bitmap, Val* physical, llvm::MDNode* scope = nullptr,
               llvm::MDNode* noalias = nullptr, bool inbounds = false) {
-    auto* word = u.LoadAt(u.i64, bitmap, u.b.CreateLShr(physical, u.I64(6)), 0,
-                          inbounds);
+    auto* word =
+        u.LoadAt(u.i64, bitmap, u.LShr(physical, u.I64(6)), 0, inbounds);
     TagAlias(word, scope, noalias);
-    auto* bit = u.b.CreateLShr(word, u.b.CreateAnd(physical, u.I64(63)));
+    auto* bit = u.LShr(word, u.And(physical, u.I64(63)));
     return u.b.CreateTrunc(bit, u.i1);
   }
 
@@ -2055,7 +2171,7 @@ void AnalyzeStageFrames(const LambScalar* filter,
     LambScalar::DecimalInputs decimal_inputs, bool allow_speculative_slice,
     bool is_reduce, bool packed,
     span<const LambScalar::DecimalInput> decimal_outputs = {});
-void ApplyPreferVectorWidth(llvm::Module& mod, jit_detail::JitCompileTier tier,
+void ApplyPreferVectorWidth(llvm::Module& mod, JitCompileTier tier,
                             uint16_t prefer_bits);
 [[nodiscard]] bool AllProjOutputsProvenNonNullUnderNonNullInputs(
     span<const LambScalar* const> programs);
@@ -2070,11 +2186,11 @@ uint8_t PreferWidthCacheTag(uint16_t prefer_bits) noexcept;
 // per-(tier_opt, kernel) async single-flight latch, and a permanent-failure
 // latch so a query only ever compiles the exact kernel it invokes.
 using LazyKernelEmitFn = CompiledModPtr (*)(uint8_t kernel,
-                                            jit_detail::JitCompileTier tier);
+                                            JitCompileTier tier);
 class LazyKernelFamily {
  public:
   LazyKernelFamily(span<const char* const> syms, LazyKernelEmitFn emit,
-                   jit_detail::JitCompileTier default_tier)
+                   JitCompileTier default_tier)
       : syms_(syms),
         emit_(emit),
         default_tier_(default_tier),
@@ -2104,12 +2220,12 @@ class LazyKernelFamily {
                                        bool allow_async_compile) noexcept {
     if (!Usable(kernel)) return nullptr;
     try {
-      jit_detail::JitCompileTier tier = default_tier_;
+      JitCompileTier tier = default_tier_;
       const uint8_t tier_opt = TierOpt(&tier);
       const uint16_t key = Key(tier_opt, kernel);
       const uint32_t bit = 1U << kernel;
       if (CompiledModPtr hit = cache_.Lookup(key)) return hit;
-      if ((failed_[tier_opt].load(std::memory_order_acquire) & bit) != 0U ||
+      if ((failed_[tier_opt].load(kAcq) & bit) != 0U ||
           !HasJitCompileBudget()) {
         return nullptr;
       }
@@ -2154,14 +2270,13 @@ class LazyKernelFamily {
  private:
   [[nodiscard]] bool Usable(uint8_t kernel) const noexcept {
     return kernel < syms_.size() && JitInt64Kernels::Available() &&
-           !jit_detail::IsJitProcessExiting();
+           !IsJitProcessExiting();
   }
-  [[nodiscard]] uint8_t TierOpt(
-      jit_detail::JitCompileTier* out_tier) const noexcept {
-    const auto tier = jit_detail::ResolveJitCompileTier(default_tier_);
+  [[nodiscard]] uint8_t TierOpt(JitCompileTier* out_tier) const noexcept {
+    const auto tier = ResolveJitCompileTier(default_tier_);
     if (out_tier != nullptr) *out_tier = tier;
     return static_cast<uint8_t>((static_cast<unsigned>(tier) << 1U) |
-                                (jit_detail::IsJitOptDisabled() ? 1U : 0U));
+                                (IsJitOptDisabled() ? 1U : 0U));
   }
   [[nodiscard]] uint16_t Key(uint8_t tier_opt, uint8_t kernel) const noexcept {
     return static_cast<uint16_t>(tier_opt * syms_.size() + kernel);
@@ -2169,10 +2284,10 @@ class LazyKernelFamily {
 
   span<const char* const> syms_;
   LazyKernelEmitFn emit_;
-  jit_detail::JitCompileTier default_tier_;
-  jit_detail::SingleflightJitCache<uint16_t, CompiledModPtr> cache_;
-  std::array<std::atomic<uint32_t>, 8> inflight_{};
-  std::array<std::atomic<uint32_t>, 8> failed_{};
+  JitCompileTier default_tier_;
+  SingleflightJitCache<uint16_t, CompiledModPtr> cache_;
+  array<std::atomic<uint32_t>, 8> inflight_{};
+  array<std::atomic<uint32_t>, 8> failed_{};
 };
 
 inline bool IsByteAlignedWidth(uint8_t w) noexcept {
@@ -2234,7 +2349,7 @@ Val* EmitContainsExactMatch(IrUnit& u, SliceViewIr text, SliceViewIr needle,
                             Val** non_ascii_out = nullptr);
 Val* EmitMemcmp(IrUnit& u, Val* lhs, Val* rhs, Val* len);
 Val* EmitBytesComparison(IrUnit& u, BO op, SliceViewIr left, SliceViewIr right);
-Val* EmitFixedLenBytesEq(IrUnit& u, SliceViewIr var, std::string_view imm,
+Val* EmitFixedLenBytesEq(IrUnit& u, SliceViewIr var, string_view imm,
                          bool negated);
 // A pre-hashed IN list (`CompiledInPhysicalView`) and the membership test of
 // each of its physical layouts, for a scalar lane or `<W x i64>` alike.
@@ -2344,13 +2459,13 @@ struct InViewIr {
   // Runs the arm whose layout the view has at run time; `arms` are (kind, emit)
   // pairs whose results, like `fallback`'s, share one type.
   Val* Dispatch(
-      std::initializer_list<std::pair<uint64_t, std::function<Val*()>>> arms,
+      std::initializer_list<pair<uint64_t, std::function<Val*()>>> arms,
       const std::function<Val*()>& fallback) const {
     BB* other = u.BB(fn, "pin.fb");
     BB* done = u.BB(fn, "pin.done");
     auto* sw =
         u.b.CreateSwitch(Kind(), other, static_cast<unsigned>(arms.size()));
-    vector<std::pair<Val*, BB*>> results;
+    vector<pair<Val*, BB*>> results;
     auto run = [&](BB* bb, const std::function<Val*()>& emit) {
       SetIP(u, bb);
       Val* v = emit();
@@ -2359,7 +2474,7 @@ struct InViewIr {
     };
     for (const auto& [kind, emit] : arms) {
       BB* bb = u.BB(fn, "pin.arm");
-      sw->addCase(u.b.getInt64(kind), bb);
+      sw->addCase(u.I64(kind), bb);
       run(bb, emit);
     }
     run(other, fallback);
@@ -2496,15 +2611,13 @@ Val* EmitFrameLanes(IrUnit& u, const LambScalar& program,
     const auto& inst = program.code[id];
     const uint32_t mask_id = program.MaskOf(id);
     Val* active = mask_id == LambScalar::kRootMask ? all : masks[mask_id - 1U];
-    const bool fp = inst.type == ValueType::kDouble;
+    const bool fp = inst.type == VT::kDouble;
     const ScalarInstFacts* fact =
         id < opt.facts.size() ? &opt.facts[id] : nullptr;
     const bool unchecked =
-        !shape.checked ||
-        (fact != nullptr && fact->unchecked != FactStrength::kNone);
+        !shape.checked || (fact != nullptr && fact->unchecked != FS::kNone);
     auto canonical = [&](uint32_t c) {
-      return c < opt.facts.size() &&
-             opt.facts[c].bool_canonical != FactStrength::kNone;
+      return c < opt.facts.size() && opt.facts[c].bool_canonical != FS::kNone;
     };
     // Payload of an operand in the result domain (INT64 arms promote).
     auto promoted = [&](const SsaLane& x) {
@@ -2590,9 +2703,8 @@ Val* EmitFrameLanes(IrUnit& u, const LambScalar& program,
       }
       case kBinary:
         out = binary(inst.op, &err);
-        if (inst.type == ValueType::kDate &&
-            !(fact != nullptr &&
-              fact->date_range_check_free != FactStrength::kNone)) {
+        if (inst.type == VT::kDate &&
+            !(fact != nullptr && fact->date_range_check_free != FS::kNone)) {
           err = u.Or(
               err, u.And(u.Not(out.is_null),
                          EmitOutside(u, out.bits, kDateMinDays, kDateMaxDays)));
@@ -2644,13 +2756,15 @@ void EmitK5bWindow3Commit(IrUnit& u, LFn* fn, Val* dst, Val* w0_i64,
 Val* EmitExtremeBetter(IrUnit& u, JitStageAggKind kind, Val* a, Val* b);
 Val* EmitIsFiniteBits(IrUnit& u, Val* bits);
 Val* EmitIsInfBits(IrUnit& u, Val* bits);
-std::pair<Val*, Val*> EmitInlineSumStep(IrUnit& u, Val* cur, Val* x,
-                                        Val* empty_or_null);
+pair<Val*, Val*> EmitInlineSumStep(IrUnit& u, Val* cur, Val* x,
+                                   Val* empty_or_null);
 Val* EmitHashInt64(IrUnit& u, Val* k);
 Val* EmitHashCombine64(IrUnit& u, Val* h1, Val* h2);
 Val* EmitRecord16(IrUnit& u, Val* base, Val* index, uint64_t off = 0);
 void EmitExactAdd(IrUnit& u, LFn* fn, Val* state, Val* bits, Val* valid);
-void EmitPrefetch(IrUnit& u, Val* p, bool for_write);
+llvm::CallInst* EmitCallExactAddBits(IrUnit& u, Val* state, Val* bits,
+                                     bool cold = false);
+void EmitPrefetch(IrUnit& u, Val* p, bool for_write, unsigned locality = 1);
 // Field accessors of one packed aggregate record (`AggStateLayout`).
 struct AggRecordIr {
   IrUnit& u;
@@ -2721,15 +2835,15 @@ struct AggRecordIr {
                          Val* scale_i8 = nullptr, bool is_delta128 = false,
                          Val* weight = nullptr) const {
     const bool cond = valid != nullptr;
-    if (spec.kind == JitStageAggKind::kSumInt64) {
+    if (spec.kind == Agg::kSumInt64) {
       Val* prior = Load128(f);
       Val* delta =
           is_delta128 ? raw_or_delta : u.b.CreateSExt(raw_or_delta, u.i128);
       if (weight != nullptr) {
-        delta = u.b.CreateMul(delta, u.b.CreateZExt(weight, u.i128));
+        delta = u.Mul(delta, u.b.CreateZExt(weight, u.i128));
       }
       Val* base = u.Sel(first, llvm::ConstantInt::get(u.i128, 0), prior);
-      Val* sum = u.b.CreateAdd(base, delta);
+      Val* sum = u.Add(base, delta);
       Store128(f, cond ? u.Sel(valid, sum, prior) : sum);
       if (scale_i8 != nullptr) {
         Val* set_sc = cond ? u.And(valid, first) : first;

@@ -40,7 +40,7 @@ bool JitInt64Kernels::WarmStageVariantForTest(uint8_t variant) const noexcept {
       impl_->recipe->is_hot_iota_filter) {
     return true;
   }
-  if (impl_->variant_fns[vidx].load(std::memory_order_acquire) != nullptr) {
+  if (impl_->variant_fns[vidx].load(kAcq) != nullptr) {
     return true;
   }
   return impl_->EnsureVariant(v, /*block_if_busy=*/true) != nullptr;
@@ -97,19 +97,18 @@ bool ValidatePackedSelection(const LambScalar& predicate,
     if (col >= layouts.size()) return false;
   array<ValueType, kMaxJitCols> used{};
   for (const auto& inst : predicate.code) {
-    if (inst.kind != LambScalar::Kind::kInput) continue;
+    if (inst.kind != LK::kInput) continue;
     if (!JitPackedLayout::SupportsSelection(inst.type) ||
         inst.lhs >= input_columns.size())
       return false;
     const auto column = input_columns[inst.lhs];
-    if (layouts[column].raw_double != (inst.type == ValueType::kDouble))
-      return false;
+    if (layouts[column].raw_double != (inst.type == VT::kDouble)) return false;
     auto& type = used[column];
-    if (type != ValueType::kNull && type != inst.type) return false;
+    if (type != VT::kNull && type != inst.type) return false;
     type = inst.type;
   }
-  return std::find(used.begin(), used.begin() + layouts.size(),
-                   ValueType::kNull) == used.begin() + layouts.size();
+  return std::find(used.begin(), used.begin() + layouts.size(), VT::kNull) ==
+         used.begin() + layouts.size();
 }
 }  // namespace
 OptK JitInt64Kernels::CompilePackedSelection(
@@ -153,10 +152,6 @@ optional<uint8_t> JitInt64Kernels::InferDec64OutputScale(
     span<const LambScalar::DecimalInput> decimal_inputs,
     span<const int64_t> literals) noexcept {
   using enum LambScalar::Kind;
-  using BO = BinaryOperation;
-  using UO = UnaryOperation;
-  using SF = ScalarFunctionId;
-  using VT = ValueType;
   if (root_id >= program.code.size() ||
       program.code[root_id].type != VT::kNumeric) {
     return std::nullopt;
@@ -184,27 +179,32 @@ optional<uint8_t> JitInt64Kernels::InferDec64OutputScale(
     };
     auto align_sc = [](uint8_t ls, uint8_t ln, uint8_t rs, uint8_t rn,
                        uint8_t& out_sc, uint8_t& out_nul) noexcept -> bool {
-      if (ln && rn) {
-        out_sc = 0;
-        out_nul = 1;
+      out_nul = static_cast<uint8_t>(ln && rn);
+      if (ln || rn) {
+        out_sc = (ln && rn) ? 0 : (ln ? rs : ls);
         return true;
       }
-      if (ln) {
-        out_sc = rs;
-        out_nul = 0;
-        return true;
-      }
-      if (rn) {
-        out_sc = ls;
-        out_nul = 0;
-        return true;
-      }
-      const uint8_t d = ls >= rs ? static_cast<uint8_t>(ls - rs)
-                                 : static_cast<uint8_t>(rs - ls);
-      if (d > 18U) return false;
+      if (std::max(ls, rs) - std::min(ls, rs) > 18U) return false;
       out_sc = std::max(ls, rs);
-      out_nul = 0;
       return true;
+    };
+    auto read_dec_imm = [&](size_t dst, span<const int64_t> src,
+                            size_t off) noexcept {
+      if (off + 2U >= src.size()) return;
+      const int64_t hi = src[off];
+      const int64_t lo = src[off + 1U];
+      const auto sc = U64(src[off + 2U]);
+      if (hi == (lo < 0 ? int64_t{-1} : int64_t{0}) && sc <= 18U) {
+        ok[dst] = 1U;
+        scale[dst] = static_cast<uint8_t>(sc);
+      }
+    };
+    auto copy_unary = [&](size_t dst, uint32_t lhs) noexcept {
+      if (lhs < dst && ok[lhs]) {
+        ok[dst] = 1U;
+        scale[dst] = scale[lhs];
+        is_null[dst] = is_null[lhs];
+      }
     };
     for (size_t i = 0; i < n; ++i) {
       const auto& inst = program.code[i];
@@ -219,31 +219,12 @@ optional<uint8_t> JitInt64Kernels::InferDec64OutputScale(
           }
           break;
         case kImm:
-          if (static_cast<size_t>(inst.lhs) + 2U < program.imm_words.size()) {
-            const int64_t hi = program.imm_words[inst.lhs];
-            const int64_t lo = program.imm_words[inst.lhs + 1U];
-            const auto sc =
-                static_cast<uint64_t>(program.imm_words[inst.lhs + 2U]);
-            if (hi == (lo < 0 ? int64_t{-1} : int64_t{0}) && sc <= 18U) {
-              ok[i] = 1U;
-              scale[i] = static_cast<uint8_t>(sc);
-            }
-          }
+          read_dec_imm(i, program.imm_words, inst.lhs);
           break;
         case kFrameSlot:
           if (program.MaskOf(i) == LambScalar::kRootMask &&
-              inst.lhs < literals.size()) {
-            const int64_t off = literals[inst.lhs];
-            if (off >= 0 && static_cast<size_t>(off) + 2U < literals.size()) {
-              const auto uoff = static_cast<size_t>(off);
-              const int64_t hi = literals[uoff];
-              const int64_t lo = literals[uoff + 1U];
-              const auto sc = static_cast<uint64_t>(literals[uoff + 2U]);
-              if (hi == (lo < 0 ? int64_t{-1} : int64_t{0}) && sc <= 18U) {
-                ok[i] = 1U;
-                scale[i] = static_cast<uint8_t>(sc);
-              }
-            }
+              inst.lhs < literals.size() && literals[inst.lhs] >= 0) {
+            read_dec_imm(i, literals, static_cast<size_t>(literals[inst.lhs]));
           }
           break;
         case kNull:
@@ -258,26 +239,14 @@ optional<uint8_t> JitInt64Kernels::InferDec64OutputScale(
           }
           break;
         case kNullIfError:
-          if (inst.lhs < i && ok[inst.lhs]) {
-            ok[i] = 1U;
-            scale[i] = scale[inst.lhs];
-            is_null[i] = is_null[inst.lhs];
-          }
+          copy_unary(i, inst.lhs);
           break;
         case kUnary:
-          if (inst.unary == UO::kMinus && inst.lhs < i && ok[inst.lhs]) {
-            ok[i] = 1U;
-            scale[i] = scale[inst.lhs];
-            is_null[i] = is_null[inst.lhs];
-          }
+          if (inst.unary == UO::kMinus) copy_unary(i, inst.lhs);
           break;
         case kCallBuiltin:
-          if (inst.builtin == SF::kAbs && inst.arity == 1 && inst.lhs < i &&
-              ok[inst.lhs]) {
-            ok[i] = 1U;
-            scale[i] = scale[inst.lhs];
-            is_null[i] = is_null[inst.lhs];
-          }
+          if (inst.builtin == SF::kAbs && inst.arity == 1)
+            copy_unary(i, inst.lhs);
           break;
         case kSelect:
         case kCoalesce:
@@ -344,49 +313,82 @@ OptK JitInt64Kernels::LookupPackedSelection(const LambScalar& predicate,
 #ifdef TINYLAMB_HAS_LLVM
 namespace jit_detail {
 
+size_t PromoteWpAllUnchecked(const LambScalar& program, StageOptResult* opt) {
+  const auto meta = program.Analyze();
+  size_t newly_guarded = 0;
+  for (size_t i = 0; i < opt->facts.size(); ++i) {
+    const auto& inst = program.code[i];
+    if (opt->facts[i].unchecked == FS::kNone) {
+      opt->facts[i].unchecked = FS::kGuarded;
+      if (i < meta.size() && meta[i].IsLive() &&
+          (meta[i].MayError() ||
+           (inst.kind == LK::kBinary && inst.type == VT::kDate))) {
+        ++newly_guarded;
+      }
+    }
+    if (inst.type == VT::kDate && inst.kind == LK::kBinary &&
+        (inst.op == BO::kAdd || inst.op == BO::kSubtract) &&
+        opt->facts[i].date_range_check_free == FS::kNone) {
+      opt->facts[i].date_range_check_free = FS::kGuarded;
+    }
+  }
+  opt->stats.unchecked_guarded += newly_guarded;
+  opt->all_unchecked = true;
+  return newly_guarded;
+}
+
+bool CollectInstCone(const LambScalar& program, span<const uint32_t> roots,
+                     bool require_root_mask, vector<uint8_t>* seen) {
+  const size_t n = program.code.size();
+  seen->assign(n, 0U);
+  vector<uint32_t> stack(roots.begin(), roots.end());
+  while (!stack.empty()) {
+    const uint32_t cur = stack.back();
+    stack.pop_back();
+    if (cur >= n || (*seen)[cur] != 0U) continue;
+    const uint32_t m = program.MaskOf(cur);
+    if (require_root_mask && m != LambScalar::kRootMask) return false;
+    (*seen)[cur] = 1U;
+    program.ForEachOperand(cur, [&](uint32_t child, LambScalar::Mask) {
+      if (child < n && (*seen)[child] == 0U) stack.push_back(child);
+    });
+    if (m != LambScalar::kRootMask && m - 1U < n && (*seen)[m - 1U] == 0U) {
+      stack.push_back(m - 1U);
+    }
+  }
+  return true;
+}
+
 [[nodiscard]] vector<uint8_t> ComputeRootCone(const LambScalar& program,
                                               uint64_t root_mask) {
   const size_t n = program.code.size();
   const size_t nr = program.outputs.empty() ? 1U : program.outputs.size();
   vector<uint8_t> needed(n, 0U);
   if (n == 0 || root_mask == 0ULL) return needed;
-  vector<uint32_t> stack;
+  vector<uint32_t> roots;
   for (size_t ri = 0; ri < nr && ri < 64U; ++ri) {
     if (((root_mask >> ri) & 1ULL) == 0ULL) continue;
-    const uint32_t rid = program.outputs.empty() ? static_cast<uint32_t>(n - 1U)
-                                                 : program.outputs[ri];
-    if (rid < n) stack.push_back(rid);
+    roots.push_back(program.outputs.empty() ? static_cast<uint32_t>(n - 1U)
+                                            : program.outputs[ri]);
   }
-  while (!stack.empty()) {
-    const uint32_t cur = stack.back();
-    stack.pop_back();
-    if (needed[cur] != 0U) continue;
-    needed[cur] = 1U;
-    program.ForEachOperand(cur, [&](uint32_t child, LambScalar::Mask) {
-      if (child < n && needed[child] == 0U) stack.push_back(child);
-    });
-    if (const uint32_t m = program.MaskOf(cur); m != LambScalar::kRootMask) {
-      const uint32_t mid = m - 1U;
-      if (mid < n && needed[mid] == 0U) stack.push_back(mid);
-    }
-  }
+  (void)CollectInstCone(program, roots, /*require_root_mask=*/false, &needed);
   // Include kDerivedFrame descriptors referenced by any needed instruction.
   for (size_t i = 0; i < n; ++i) {
     if (needed[i] == 0U) continue;
     const auto& inst = program.code[i];
-    if (inst.kind == LambScalar::Kind::kInSet) {
+    if (inst.kind == LK::kInSet) {
       for (size_t d = 0; d < n; ++d) {
         const auto& di = program.code[d];
-        if (di.kind == LambScalar::Kind::kDerivedFrame &&
+        if (di.kind == LK::kDerivedFrame &&
             di.GetDerivedKind() == LambScalar::DerivedKind::kInSetDesc &&
             di.rhs == inst.rhs) {
           needed[d] = 1U;
         }
       }
-    } else if (inst.kind == LambScalar::Kind::kFrameSlot) {
+    } else if (inst.kind == LK::kFrameSlot) {
       for (size_t d = 0; d < n; ++d) {
         const auto& di = program.code[d];
-        if (di.kind == LambScalar::Kind::kDerivedFrame && di.rhs == inst.lhs) {
+        if (di.kind == LK::kDerivedFrame && di.rhs == inst.lhs) {
           needed[d] = 1U;
         }
       }
@@ -421,8 +423,6 @@ bool CanEmitSimdProgram(
     span<const LambScalar::DecimalInput> decimal_outputs = {}) noexcept {
   using enum LambScalar::Kind;
   using DK = LambScalar::DerivedKind;
-  using SF = ScalarFunctionId;
-  using VT = ValueType;
   const vector<uint8_t> needed = root_mask != 0ULL
                                      ? ComputeRootCone(program, root_mask)
                                      : vector<uint8_t>{};
@@ -531,14 +531,11 @@ bool CanEmitSimdProgram(
     dec_kind.assign(program.code.size(), 0U);
     dec_scale.assign(program.code.size(), std::nullopt);
   }
-  auto is_dec_i64_or_int = [&](size_t idx) noexcept {
+  auto is_dec_or_int = [&](size_t idx, bool allow_lit = true) noexcept {
     const auto& c = program.code[idx];
-    if (c.type == VT::kNumeric) return dec_kind[idx] == 1U;
-    return c.type == VT::kInt64 && !LambScalar::Predicate(c);
-  };
-  auto is_dec_any_or_int = [&](size_t idx) noexcept {
-    const auto& c = program.code[idx];
-    if (c.type == VT::kNumeric) return dec_kind[idx] != 0U;
+    if (c.type == VT::kNumeric) {
+      return allow_lit ? dec_kind[idx] != 0U : dec_kind[idx] == 1U;
+    }
     return c.type == VT::kInt64 && !LambScalar::Predicate(c);
   };
   auto scale_of = [&](size_t idx) noexcept -> optional<uint8_t> {
@@ -656,12 +653,7 @@ bool CanEmitSimdProgram(
             }
             break;
           }
-          const bool ok_cmp =
-              op == BO::kEquals || op == BO::kNotEquals ||
-              op == BO::kLessThan || op == BO::kLessThanEquals ||
-              op == BO::kGreaterThan || op == BO::kGreaterThanEquals ||
-              op == BO::kIsDistinctFrom || op == BO::kIsNotDistinctFrom;
-          if (!ok_cmp) return false;
+          if (!LambScalar::IsComparisonPredicate(op)) return false;
           const auto& li = program.code[inst.lhs];
           const auto& ri = program.code[inst.rhs];
           if (LambScalar::IsLiteralLeaf(li.kind) &&
@@ -696,15 +688,13 @@ bool CanEmitSimdProgram(
     if (!ok_fixed(inst.type) && !(has_numeric && inst.type == VT::kNumeric)) {
       return false;
     }
-    const bool touches_num =
-        has_numeric &&
-        (inst.type == VT::kNumeric ||
-         (inst.kind != kInput && inst.kind != kFrameSlot && inst.kind != kImm &&
-          inst.kind != kNull && inst.kind != kEmptyIn && inst.lhs < i &&
-          program.code[inst.lhs].type == VT::kNumeric) ||
-         ((inst.kind == kBinary || inst.kind == kNullIf) && inst.rhs < i &&
-          program.code[inst.rhs].type == VT::kNumeric));
-    if (touches_num) {
+    if (has_numeric && InstTouchesNumeric(program, i)) {
+      auto copy_dec1 = [&](uint32_t src) noexcept {
+        if (dec_kind[src] == 0U || dec_kind[src] == 3U) return false;
+        dec_kind[i] = 1U;
+        dec_scale[i] = dec_scale[src];
+        return true;
+      };
       switch (inst.kind) {
         case kInput:
           if (inst.lhs >= decimal_specs.size() ||
@@ -718,12 +708,11 @@ bool CanEmitSimdProgram(
         case kImm: {
           const int64_t hi = program.imm_words[inst.lhs];
           const int64_t lo = program.imm_words[inst.lhs + 1];
-          const auto sc =
-              static_cast<uint64_t>(program.imm_words[inst.lhs + 2]);
+          const auto sc = U64(program.imm_words[inst.lhs + 2]);
           if (sc > Numeric128::kMaxScale) return false;
-          const bool fits64 =
-              (hi == (lo < 0 ? int64_t{-1} : int64_t{0})) && sc <= 18U;
-          dec_kind[i] = fits64 ? 1U : 3U;
+          dec_kind[i] = (hi == (lo < 0 ? int64_t{-1} : int64_t{0}) && sc <= 18U)
+                            ? 1U
+                            : 3U;
           dec_scale[i] = static_cast<uint8_t>(sc);
           break;
         }
@@ -731,20 +720,15 @@ bool CanEmitSimdProgram(
           if (program.MaskOf(i) != LambScalar::kRootMask) return false;
           dec_kind[i] = 2U;
           break;
+        case kPromoteNumeric:
+          if (program.code[inst.lhs].type != VT::kInt64) return false;
+          [[fallthrough]];
         case kNull:
           dec_kind[i] = 1U;
           dec_scale[i] = uint8_t{0};
           break;
-        case kPromoteNumeric:
-          if (program.code[inst.lhs].type != VT::kInt64) return false;
-          dec_kind[i] = 1U;
-          dec_scale[i] = uint8_t{0};
-          break;
         case kNullIfError:
-          if (dec_kind[inst.lhs] == 0U || dec_kind[inst.lhs] == 3U)
-            return false;
-          dec_kind[i] = 1U;
-          dec_scale[i] = dec_scale[inst.lhs];
+          if (!copy_dec1(inst.lhs)) return false;
           break;
         case kIfError:
         case kSelect:
@@ -753,12 +737,10 @@ bool CanEmitSimdProgram(
               inst.kind == kSelect ? program.SelectThen(i) : inst.lhs;
           const uint32_t n_id =
               inst.kind == kSelect ? program.SelectElse(i) : inst.rhs;
-          if (dec_kind[y_id] == 0U || dec_kind[y_id] == 3U ||
-              dec_kind[n_id] == 0U || dec_kind[n_id] == 3U) {
+          if (!copy_dec1(y_id) || !copy_dec1(n_id) ||
+              !check_align(y_id, n_id, dec_scale[i])) {
             return false;
           }
-          if (!check_align(y_id, n_id, dec_scale[i])) return false;
-          dec_kind[i] = 1U;
           break;
         }
         case kCast:
@@ -771,27 +753,21 @@ bool CanEmitSimdProgram(
         case kUnary:
           if (inst.unary == UO::kIsNull || inst.unary == UO::kIsNotNull) {
             if (dec_kind[inst.lhs] == 0U) return false;
-          } else if (inst.unary == UO::kMinus) {
-            if (dec_kind[inst.lhs] == 0U || dec_kind[inst.lhs] == 3U)
-              return false;
-            dec_kind[i] = 1U;
-            dec_scale[i] = dec_scale[inst.lhs];
-          } else {
+          } else if (inst.unary != UO::kMinus || !copy_dec1(inst.lhs)) {
             return false;
           }
           break;
         case kCallBuiltin:
-          if (inst.builtin == SF::kAbs && inst.arity == 1 &&
-              dec_kind[inst.lhs] != 0U && dec_kind[inst.lhs] != 3U) {
-            dec_kind[i] = 1U;
-            dec_scale[i] = dec_scale[inst.lhs];
-            break;
+          if (inst.builtin != SF::kAbs || inst.arity != 1 ||
+              !copy_dec1(inst.lhs)) {
+            return false;
           }
-          return false;
+          break;
         case kNullIf:
         case kBinary: {
-          if (!is_dec_any_or_int(inst.lhs) || !is_dec_any_or_int(inst.rhs))
+          if (!is_dec_or_int(inst.lhs) || !is_dec_or_int(inst.rhs)) {
             return false;
+          }
           if (LambScalar::IsComparisonPredicate(inst.op)) {
             const auto& li = program.code[inst.lhs];
             const auto& ri = program.code[inst.rhs];
@@ -804,12 +780,9 @@ bool CanEmitSimdProgram(
               optional<uint8_t> aligned;
               if (!check_align(inst.lhs, inst.rhs, aligned)) return false;
             }
-            if (inst.kind == kNullIf) {
-              if (li.type == VT::kNumeric) {
-                if (dec_kind[inst.lhs] == 3U) return false;
-                dec_kind[i] = 1U;
-                dec_scale[i] = dec_scale[inst.lhs];
-              }
+            if (inst.kind == kNullIf && li.type == VT::kNumeric &&
+                !copy_dec1(inst.lhs)) {
+              return false;
             }
             break;
           }
@@ -819,10 +792,9 @@ bool CanEmitSimdProgram(
             if ((program.code[inst.lhs].type == VT::kNumeric &&
                  dec_kind[inst.lhs] == 3U) ||
                 (program.code[inst.rhs].type == VT::kNumeric &&
-                 dec_kind[inst.rhs] == 3U)) {
-              return false;
-            }
-            if (!is_dec_i64_or_int(inst.lhs) && !is_dec_i64_or_int(inst.rhs)) {
+                 dec_kind[inst.rhs] == 3U) ||
+                (!is_dec_or_int(inst.lhs, false) &&
+                 !is_dec_or_int(inst.rhs, false))) {
               return false;
             }
             if (inst.op == BO::kMultiply) {
@@ -892,14 +864,10 @@ bool CanEmitSimdProgram(
       case kBinary: {
         const BO op = inst.op;
         const bool ok_op =
-            (op == BO::kAdd || op == BO::kSubtract || op == BO::kMultiply ||
-             op == BO::kDivide || op == BO::kModulo || op == BO::kShiftLeft ||
-             op == BO::kShiftRight || op == BO::kEquals ||
-             op == BO::kNotEquals || op == BO::kLessThan ||
-             op == BO::kLessThanEquals || op == BO::kGreaterThan ||
-             op == BO::kGreaterThanEquals || op == BO::kIsDistinctFrom ||
-             op == BO::kIsNotDistinctFrom || op == BO::kAnd || op == BO::kOr ||
-             op == BO::kXor);
+            op == BO::kAdd || op == BO::kSubtract || op == BO::kMultiply ||
+            op == BO::kDivide || op == BO::kModulo || op == BO::kShiftLeft ||
+            op == BO::kShiftRight || LambScalar::IsComparisonPredicate(op) ||
+            LambScalar::IsLogical(op);
         if (!ok_op) return false;
         break;
       }
@@ -970,22 +938,14 @@ bool CanEmitSimdProgram(
     bool allow_speculative_slice = true,
     span<const LambScalar::DecimalInput> decimal_outputs = {}) noexcept {
   const size_t filter_off = filter ? 1U : 0U;
-  auto fdec = [&](size_t frame) -> span<const LambScalar::DecimalInput> {
-    return frame < decimal_inputs.size()
-               ? decimal_inputs[frame]
-               : span<const LambScalar::DecimalInput>{};
-  };
-  auto p_out_dec = [&](size_t i) -> span<const LambScalar::DecimalInput> {
-    if (decimal_outputs.empty()) return {};
-    if (programs.size() == 1U && programs[0] && !programs[0]->outputs.empty())
-      return decimal_outputs;
-    return i < decimal_outputs.size() ? decimal_outputs.subspan(i, 1U)
-                                      : span<const LambScalar::DecimalInput>{};
+  auto fdec = [&](size_t frame) { return FrameDecSpan(decimal_inputs, frame); };
+  auto p_out_dec = [&](size_t i) {
+    return ProjOutDecimals(programs, decimal_outputs, i);
   };
   auto count_in_set_descs = [](const LambScalar& p) noexcept -> size_t {
     size_t cnt = 0;
     for (const auto& inst : p.code) {
-      if (inst.kind == LambScalar::Kind::kDerivedFrame &&
+      if (inst.kind == LK::kDerivedFrame &&
           inst.GetDerivedKind() == LambScalar::DerivedKind::kInSetDesc) {
         ++cnt;
       }
@@ -1036,28 +996,21 @@ bool CanEmitSimdProgram(
       /*pure_and_light=*/!plan.has_call_escape && !is_reduce, sel_est);
   plan.load_strategy = ChooseLoadStrategy(
       /*is_flat_initialized_inbounds=*/!packed, /*elem_bytes=*/8U, sel_est);
-  if (packed || is_reduce || programs.size() != 1U) {
+  auto clear_masks = [&]() {
     plan.pure_root_mask = 0ULL;
     plan.escape_root_mask = 0ULL;
     return plan;
-  }
+  };
+  if (packed || is_reduce || programs.size() != 1U) return clear_masks();
   const size_t total_roots = StageOutputCount(programs);
   if (total_roots == 0 || total_roots > 64U || plan.escape_root_mask == 0ULL) {
-    plan.pure_root_mask = 0ULL;
-    plan.escape_root_mask = 0ULL;
-    return plan;
+    return clear_masks();
   }
   const size_t filter_off = filter ? 1U : 0U;
-  auto fdec = [&](size_t frame) -> span<const LambScalar::DecimalInput> {
-    return frame < decimal_inputs.size()
-               ? decimal_inputs[frame]
-               : span<const LambScalar::DecimalInput>{};
-  };
+  auto fdec = [&](size_t frame) { return FrameDecSpan(decimal_inputs, frame); };
   if (filter != nullptr &&
       !CanEmitSimdProgram(*filter, fdec(0), allow_speculative_slice)) {
-    plan.pure_root_mask = 0ULL;
-    plan.escape_root_mask = 0ULL;
-    return plan;
+    return clear_masks();
   }
   const uint64_t all_mask =
       total_roots == 64U ? ~uint64_t{0} : ((uint64_t{1} << total_roots) - 1U);
@@ -1082,9 +1035,7 @@ bool CanEmitSimdProgram(
   // Region 0's cone is error-sinkable (or uses SIMD-supported Dec64/LIKE/IN).
   verified_escape |= (all_mask & ~(verified_pure | verified_escape));
   if (verified_escape == 0ULL || (filter == nullptr && verified_pure == 0ULL)) {
-    plan.pure_root_mask = 0ULL;
-    plan.escape_root_mask = 0ULL;
-    return plan;
+    return clear_masks();
   }
   auto cone_simd_barrier_ok = [](const LambScalar& p,
                                  span<const uint8_t> cone) noexcept {
@@ -1092,32 +1043,24 @@ bool CanEmitSimdProgram(
     for (size_t i = 0; i < p.code.size(); ++i) {
       if (!cone.empty() && cone[i] == 0U) continue;
       const auto& inst = p.code[i];
-      if (inst.type == ValueType::kNumeric ||
-          inst.kind == LambScalar::Kind::kInSet ||
-          (inst.kind == LambScalar::Kind::kBinary &&
-           LambScalar::IsLike(inst.op)) ||
-          (inst.kind == LambScalar::Kind::kCallBuiltin &&
-           LambScalar::SliceInput(inst.type) &&
-           (inst.builtin == ScalarFunctionId::kLower ||
-            inst.builtin == ScalarFunctionId::kUpper))) {
+      if (inst.type == VT::kNumeric || inst.kind == LK::kInSet ||
+          (inst.kind == LK::kBinary && LambScalar::IsLike(inst.op)) ||
+          (inst.kind == LK::kCallBuiltin && LambScalar::SliceInput(inst.type) &&
+           (inst.builtin == SF::kLower || inst.builtin == SF::kUpper))) {
         return true;
       }
     }
     return false;
   };
   if (filter != nullptr && !cone_simd_barrier_ok(*filter, {})) {
-    plan.pure_root_mask = 0ULL;
-    plan.escape_root_mask = 0ULL;
-    return plan;
+    return clear_masks();
   }
   if (verified_pure != 0ULL) {
     const auto pcone = ComputeRootCone(prog, verified_pure);
     if (!CanEmitSimdProgram(prog, pdec, allow_speculative_slice, verified_pure,
                             decimal_outputs) ||
         !cone_simd_barrier_ok(prog, pcone)) {
-      plan.pure_root_mask = 0ULL;
-      plan.escape_root_mask = 0ULL;
-      return plan;
+      return clear_masks();
     }
   }
   plan.pure_root_mask = verified_pure;
@@ -1183,29 +1126,28 @@ template <typename ValidSrcFn>
       continue;
     }
     if (has_star && direct_sources[ai] != 0) return false;
-    ValueType vt = ValueType::kNull;
+    ValueType vt = VT::kNull;
     if (!StageRootType(exprs, a.expr_index, a.root_index, &vt)) return false;
     switch (a.spec.kind) {
       case kCountStar:
       case kCountExpr:
         break;
       case kSumInt64:
-        if (is_dec64 ? (vt != ValueType::kNumeric)
-                     : (vt != ValueType::kInt64 && vt != ValueType::kDate)) {
+        if (is_dec64 ? (vt != VT::kNumeric)
+                     : (vt != VT::kInt64 && vt != VT::kDate)) {
           return false;
         }
         break;
       case kMinInt64:
       case kMaxInt64:
-        if (vt != ValueType::kInt64 && vt != ValueType::kDate &&
-            vt != ValueType::kTime) {
+        if (vt != VT::kInt64 && vt != VT::kDate && vt != VT::kTime) {
           return false;
         }
         break;
       case kSumDouble:
       case kMinDouble:
       case kMaxDouble:
-        if (vt != ValueType::kDouble) return false;
+        if (vt != VT::kDouble) return false;
         break;
     }
   }
@@ -1275,16 +1217,15 @@ OptK DispatchFusedGroupedAggStage(
       if (k.root_index != 0 || !valid_src(k.row_source)) return std::nullopt;
       continue;
     }
-    ValueType vt = ValueType::kNull;
+    ValueType vt = VT::kNull;
     if (k.row_source != 0 ||
         !StageRootType(exprs, k.expr_index, k.root_index, &vt)) {
       return std::nullopt;
     }
     const bool ok =
-        k.is_double ? (vt == ValueType::kDouble)
-                    : (vt == ValueType::kInt64 || vt == ValueType::kDate ||
-                       vt == ValueType::kTime || vt == ValueType::kTimestamp ||
-                       vt == ValueType::kDatetime);
+        k.is_double ? (vt == VT::kDouble)
+                    : (vt == VT::kInt64 || vt == VT::kDate || vt == VT::kTime ||
+                       vt == VT::kTimestamp || vt == VT::kDatetime);
     if (!ok) return std::nullopt;
   }
   if (!ValidAggBindings(aggs, exprs, true, direct_agg_sources, valid_src)) {
@@ -1345,9 +1286,9 @@ OptK JitInt64Kernels::Impl::Compile(
 }
 #else
 namespace jit_detail {
-void ApplyPreferVectorWidth(llvm::Module& mod, jit_detail::JitCompileTier tier,
+void ApplyPreferVectorWidth(llvm::Module& mod, JitCompileTier tier,
                             uint16_t prefer_bits) {
-  if (tier == jit_detail::JitCompileTier::kTierD || prefer_bits == 0U) return;
+  if (tier == JitCompileTier::kTierD || prefer_bits == 0U) return;
   const char* val = prefer_bits == 256U ? "256" : "512";
   for (auto& fn : mod) {
     if (!fn.isDeclaration()) fn.addFnAttr("prefer-vector-width", val);
@@ -1357,7 +1298,7 @@ void ApplyPreferVectorWidth(llvm::Module& mod, jit_detail::JitCompileTier tier,
 uint32_t EffectiveNumInputs(const LambScalar& program) noexcept {
   uint32_t max_plus_one = 0;
   for (const auto& inst : program.code) {
-    if (inst.kind == LambScalar::Kind::kInput && inst.lhs >= max_plus_one) {
+    if (inst.kind == LK::kInput && inst.lhs >= max_plus_one) {
       max_plus_one = inst.lhs + 1U;
     }
   }
@@ -1395,7 +1336,7 @@ void AppendLambScalarKey(const LambScalar* program, bool canonicalize_inputs,
   for (const auto& inst : program->code) {
     key->push_back(static_cast<char>(inst.kind));
     key->push_back(static_cast<char>(inst.predicate_result));
-    if (inst.kind == LambScalar::Kind::kCallBuiltin) {
+    if (inst.kind == LK::kCallBuiltin) {
       key->push_back(static_cast<char>(inst.arity));
       key->append(reinterpret_cast<const char*>(&inst.builtin),
                   sizeof(inst.builtin));
@@ -1409,25 +1350,24 @@ void AppendLambScalarKey(const LambScalar* program, bool canonicalize_inputs,
 }
 
 bool IsTriviallyTrueHotExpr(const LambScalar& p, uint32_t root_id) noexcept {
-  std::array<uint32_t, 64> stack{};
+  array<uint32_t, 64> stack{};
   size_t sp = 0;
   stack[sp++] = root_id;
   while (sp > 0) {
     const uint32_t id = stack[--sp];
     if (id >= p.code.size()) return false;
     const auto& inst = p.code[id];
-    if (inst.kind == LambScalar::Kind::kUnary && inst.unary == UO::kIsNotNull &&
-        inst.lhs < p.code.size() &&
-        p.code[inst.lhs].kind == LambScalar::Kind::kInput) {
+    if (inst.kind == LK::kUnary && inst.unary == UO::kIsNotNull &&
+        inst.lhs < p.code.size() && p.code[inst.lhs].kind == LK::kInput) {
       continue;
     }
-    if (inst.kind == LambScalar::Kind::kUnary && inst.unary == UO::kIsTrue &&
+    if (inst.kind == LK::kUnary && inst.unary == UO::kIsTrue &&
         inst.lhs < p.code.size()) {
       if (sp >= stack.size()) return false;
       stack[sp++] = inst.lhs;
       continue;
     }
-    if (inst.kind == LambScalar::Kind::kBinary && inst.op == BO::kAnd) {
+    if (inst.kind == LK::kBinary && inst.op == BO::kAnd) {
       if (sp + 2U > stack.size()) return false;
       stack[sp++] = inst.lhs;
       stack[sp++] = inst.rhs;
@@ -1459,7 +1399,7 @@ bool StripHotIsNotNullFilter(const LambScalar& src, LambScalar* out,
     collapsed_parent.resize(src.code.size() + 1U, 0U);
     for (size_t i = 0; i < src.code.size(); ++i) {
       const auto& inst = src.code[i];
-      if (inst.kind == LambScalar::Kind::kMask &&
+      if (inst.kind == LK::kMask &&
           inst.GetMaskOp() == LambScalar::MaskOp::kAndRight &&
           IsTriviallyTrueHotExpr(src, inst.lhs)) {
         collapsed_parent[i + 1U] = src.MaskOf(i);
@@ -1482,7 +1422,7 @@ bool StripHotIsNotNullFilter(const LambScalar& src, LambScalar* out,
     if (eff_mask(rm) == 0U) return true;
     if (rm == 0U || rm > src.code.size()) return false;
     const auto& minst = src.code[rm - 1U];
-    return minst.kind == LambScalar::Kind::kMask &&
+    return minst.kind == LK::kMask &&
            minst.GetMaskOp() == LambScalar::MaskOp::kAndRight &&
            minst.lhs == lhs_id && eff_mask(src.MaskOf(rm - 1U)) == 0U;
   };
@@ -1498,7 +1438,7 @@ bool StripHotIsNotNullFilter(const LambScalar& src, LambScalar* out,
     const uint32_t id = work.back();
     work.pop_back();
     const auto& inst = src.code[id];
-    if (inst.kind == LambScalar::Kind::kBinary && inst.op == BO::kAnd &&
+    if (inst.kind == LK::kBinary && inst.op == BO::kAnd &&
         eff_mask(src.MaskOf(id)) == 0U &&
         eff_mask(src.MaskOf(inst.lhs)) == 0U &&
         is_and_right_of(inst.rhs, inst.lhs)) {
@@ -1529,7 +1469,7 @@ bool StripHotIsNotNullFilter(const LambScalar& src, LambScalar* out,
       stack.push_back(em - 1U);
     }
     const auto& inst = src.code[id];
-    if (inst.kind == LambScalar::Kind::kCallBuiltin && inst.arity > 2) {
+    if (inst.kind == LK::kCallBuiltin && inst.arity > 2) {
       return false;
     }
     src.ForEachDerivedUse(id, [&](LambScalar::DerivedKind dk, uint32_t slot) {
@@ -1545,7 +1485,7 @@ bool StripHotIsNotNullFilter(const LambScalar& src, LambScalar* out,
                        used_derived.end());
     for (size_t i = 0; i < src.code.size(); ++i) {
       const auto& inst = src.code[i];
-      if (inst.kind != LambScalar::Kind::kDerivedFrame) continue;
+      if (inst.kind != LK::kDerivedFrame) continue;
       const uint64_t dk =
           LambScalar::DerivedUseKey(inst.GetDerivedKind(), inst.rhs);
       if (std::binary_search(used_derived.begin(), used_derived.end(), dk)) {
@@ -1556,7 +1496,7 @@ bool StripHotIsNotNullFilter(const LambScalar& src, LambScalar* out,
   }
   vector<uint32_t> used_slots;
   for (size_t i = 0; i < src.code.size(); ++i) {
-    if (live[i] != 0 && src.code[i].kind == LambScalar::Kind::kInput) {
+    if (live[i] != 0 && src.code[i].kind == LK::kInput) {
       used_slots.push_back(src.code[i].lhs);
     }
   }
@@ -1585,21 +1525,17 @@ bool StripHotIsNotNullFilter(const LambScalar& src, LambScalar* out,
   for (size_t i = 0; i < src.code.size(); ++i) {
     if (live[i] == 0) continue;
     LambScalar::Inst inst = src.code[i];
-    if (inst.kind == LambScalar::Kind::kInput) {
+    if (inst.kind == LK::kInput) {
       const auto it =
           std::lower_bound(used_slots.begin(), used_slots.end(), inst.lhs);
       inst.lhs = static_cast<uint32_t>(it - used_slots.begin());
-    } else if (inst.kind != LambScalar::Kind::kFrameSlot &&
-               inst.kind != LambScalar::Kind::kImm &&
-               inst.kind != LambScalar::Kind::kDerivedFrame &&
-               inst.kind != LambScalar::Kind::kNull &&
-               inst.kind != LambScalar::Kind::kEmptyIn) {
+    } else if (inst.kind != LK::kFrameSlot && inst.kind != LK::kImm &&
+               inst.kind != LK::kDerivedFrame && inst.kind != LK::kNull &&
+               inst.kind != LK::kEmptyIn) {
       inst.lhs = id_map[inst.lhs];
-      if (inst.kind == LambScalar::Kind::kBinary ||
-          inst.kind == LambScalar::Kind::kNullIf ||
-          inst.kind == LambScalar::Kind::kCoalesce ||
-          inst.kind == LambScalar::Kind::kIfError ||
-          (inst.kind == LambScalar::Kind::kCallBuiltin && inst.arity == 2)) {
+      if (inst.kind == LK::kBinary || inst.kind == LK::kNullIf ||
+          inst.kind == LK::kCoalesce || inst.kind == LK::kIfError ||
+          (inst.kind == LK::kCallBuiltin && inst.arity == 2)) {
         inst.rhs = id_map[inst.rhs];
       }
     }
@@ -1614,8 +1550,7 @@ bool StripHotIsNotNullFilter(const LambScalar& src, LambScalar* out,
   for (size_t k = 1; k < kept.size(); ++k) {
     const uint32_t rhs = id_map[kept[k]];
     const uint32_t next_id = static_cast<uint32_t>(stripped.code.size());
-    stripped.code.push_back(
-        {LambScalar::Kind::kBinary, acc, rhs, BO::kAnd, ValueType::kInt64});
+    stripped.code.push_back({LK::kBinary, acc, rhs, BO::kAnd, VT::kInt64});
     if (any_live_mask) stripped.masks.push_back(0U);
     acc = next_id;
   }
@@ -1648,7 +1583,7 @@ void AnalyzeStageFrames(const LambScalar* filter,
     *filter_opt = AnalyzeLambScalar(
         *filter, {.root_true_only = true, .input_columns = f_cols},
         !frame_guards.empty() ? frame_guards[0] : empty_guards);
-    jit_detail::RecordStageOptStats(filter_opt->stats);
+    RecordStageOptStats(filter_opt->stats);
   }
   proj_opts->resize(programs.size());
   for (size_t i = 0; i < programs.size(); ++i) {
@@ -1660,7 +1595,7 @@ void AnalyzeStageFrames(const LambScalar* filter,
         (filter_offset + i < frame_guards.size())
             ? frame_guards[filter_offset + i]
             : empty_guards);
-    jit_detail::RecordStageOptStats((*proj_opts)[i].stats);
+    RecordStageOptStats((*proj_opts)[i].stats);
   }
   if (wp_all_unchecked && single_frame) {
     // C14: caller proved `StageWpGuard::SatisfiedBy` with
@@ -1668,30 +1603,10 @@ void AnalyzeStageFrames(const LambScalar* filter,
     // to `kGuarded` (never `kProven`) for the canonical unchecked kernel.
     StageOptResult& opt = filter ? *filter_opt : (*proj_opts)[0];
     const LambScalar& gp = filter ? *filter : *programs[0];
-    const auto meta = gp.Analyze();
-    size_t newly_guarded = 0;
-    for (size_t i = 0; i < opt.facts.size(); ++i) {
-      const auto& inst = gp.code[i];
-      if (opt.facts[i].unchecked == FactStrength::kNone) {
-        opt.facts[i].unchecked = FactStrength::kGuarded;
-        if (i < meta.size() && meta[i].IsLive() &&
-            (meta[i].MayError() || (inst.kind == LambScalar::Kind::kBinary &&
-                                    inst.type == ValueType::kDate))) {
-          ++newly_guarded;
-        }
-      }
-      if (inst.type == ValueType::kDate &&
-          inst.kind == LambScalar::Kind::kBinary &&
-          (inst.op == BO::kAdd || inst.op == BO::kSubtract) &&
-          opt.facts[i].date_range_check_free == FactStrength::kNone) {
-        opt.facts[i].date_range_check_free = FactStrength::kGuarded;
-      }
+    if (const size_t newly_guarded = PromoteWpAllUnchecked(gp, &opt);
+        newly_guarded > 0) {
+      RecordStageOptStats({.unchecked_guarded = newly_guarded});
     }
-    if (newly_guarded > 0) {
-      opt.stats.unchecked_guarded += newly_guarded;
-      jit_detail::RecordStageOptStats({.unchecked_guarded = newly_guarded});
-    }
-    opt.all_unchecked = true;
   }
 }
 
@@ -1707,7 +1622,7 @@ void AnalyzeStageFrames(const LambScalar* filter,
     auto is_proven_nn = [&](size_t id) {
       return id < hot_opt.facts.size() &&
              hot_opt.facts[id].null_state == NullState::kNotNull &&
-             hot_opt.facts[id].null_strength == FactStrength::kProven;
+             hot_opt.facts[id].null_strength == FS::kProven;
     };
     if (prog->outputs.empty()) {
       if (!is_proven_nn(prog->code.size() - 1)) return false;
@@ -1724,13 +1639,12 @@ void AnalyzeStageFrames(const LambScalar* filter,
 // ONLY to DOUBLE inputs whose `fp_fin` fact was encoded in the cache key.
 [[nodiscard]] bool IsFpRoleInput(const LambScalar& program, size_t id) {
   using enum LambScalar::Kind;
-  using SF = ScalarFunctionId;
   if (id >= program.code.size()) return false;
   const auto& src = program.code[id];
-  if (src.kind != kInput || src.type != ValueType::kDouble) return false;
+  if (src.kind != kInput || src.type != VT::kDouble) return false;
   for (size_t i = id + 1; i < program.code.size(); ++i) {
     const auto& inst = program.code[i];
-    if (inst.kind == kBinary && inst.type == ValueType::kDouble &&
+    if (inst.kind == kBinary && inst.type == VT::kDouble &&
         (inst.op == BO::kAdd || inst.op == BO::kSubtract ||
          inst.op == BO::kMultiply || inst.op == BO::kDivide) &&
         (inst.lhs == id || inst.rhs == id)) {
@@ -1744,7 +1658,7 @@ void AnalyzeStageFrames(const LambScalar* filter,
       if ((inst.builtin == SF::kSafeAdd || inst.builtin == SF::kSafeSubtract ||
            inst.builtin == SF::kSafeMultiply ||
            inst.builtin == SF::kSafeDivide) &&
-          inst.arity == 2 && inst.type == ValueType::kDouble &&
+          inst.arity == 2 && inst.type == VT::kDouble &&
           (inst.lhs == id || program.CallArg(i, 1) == id)) {
         return true;
       }
@@ -1784,7 +1698,6 @@ void AnalyzeStageFrames(const LambScalar* filter,
   }
 
   using Kind = LambScalar::Kind;
-  using SF = ScalarFunctionId;
   const auto meta = prog.Analyze();
   vector<vector<uint8_t>> cones(nr, vector<uint8_t>(n, 0U));
   vector<vector<uint32_t>> root_ins(nr);
@@ -1840,10 +1753,10 @@ void AnalyzeStageFrames(const LambScalar* filter,
   for (size_t id = 0; id < n; ++id) {
     const auto& inst = prog.code[id];
     if (inst.kind == Kind::kInput) {
-      cost[id] = (LambScalar::SliceInput(inst.type) ||
-                  inst.type == ValueType::kNumeric)
-                     ? 8.0
-                     : 1.0;
+      cost[id] =
+          (LambScalar::SliceInput(inst.type) || inst.type == VT::kNumeric)
+              ? 8.0
+              : 1.0;
       continue;
     }
     if (inst.kind == Kind::kImm || inst.kind == Kind::kFrameSlot ||
@@ -1863,7 +1776,7 @@ void AnalyzeStageFrames(const LambScalar* filter,
       } else {
         c = 3.0;
       }
-    } else if (inst.kind == Kind::kInSet || inst.type == ValueType::kNumeric ||
+    } else if (inst.kind == Kind::kInSet || inst.type == VT::kNumeric ||
                (inst.kind == Kind::kBinary &&
                 LambScalar::SliceInput(prog.code[inst.lhs].type))) {
       c = 16.0;
@@ -1915,12 +1828,12 @@ void AnalyzeStageFrames(const LambScalar* filter,
     const bool has_fatal = meta[id].HasFatal();
     const bool can_dup =
         !has_fatal && !LambScalar::SliceInput(inst.type) &&
-        inst.type != ValueType::kNumeric && inst.kind != Kind::kInSet &&
+        inst.type != VT::kNumeric && inst.kind != Kind::kInSet &&
         !(inst.kind == Kind::kCallBuiltin && !prog.IsInlineBuiltin(id));
     const bool opt_err_never =
         opt != nullptr && id < opt->facts.size() &&
         opt->facts[id].error_state == ErrorState::kNever &&
-        opt->facts[id].error_strength != FactStrength::kNone;
+        opt->facts[id].error_strength != FS::kNone;
     const bool error_free =
         !has_fatal && (!meta[id].MayError() || opt_err_never);
     // `eval_vec` is pure, trap-free, and OR-reduces per-root `failed` masks
@@ -2005,10 +1918,9 @@ void AnalyzeStageFrames(const LambScalar* filter,
           if (g.needed[id] == 0U) continue;
           const auto& inst = prog.code[id];
           if (id >= opt->facts.size() || meta[id].HasFatal() ||
-              (meta[id].MayError() &&
-               opt->facts[id].unchecked == FactStrength::kNone) ||
-              (inst.kind == Kind::kBinary && inst.type == ValueType::kDate &&
-               opt->facts[id].date_range_check_free == FactStrength::kNone)) {
+              (meta[id].MayError() && opt->facts[id].unchecked == FS::kNone) ||
+              (inst.kind == Kind::kBinary && inst.type == VT::kDate &&
+               opt->facts[id].date_range_check_free == FS::kNone)) {
             ok = false;
             break;
           }
@@ -2050,11 +1962,10 @@ OptK JitInt64Kernels::Impl::Compile(
   // column aliases before execution-only lowering (E15/E7a).
   auto has_unsupported_variadic = [](const LambScalar& p) noexcept {
     for (const auto& inst : p.code) {
-      if (inst.kind != LambScalar::Kind::kCallBuiltin) continue;
+      if (inst.kind != LK::kCallBuiltin) continue;
       if (inst.arity <= 3) continue;
-      if (inst.builtin != ScalarFunctionId::kConcat &&
-          inst.builtin != ScalarFunctionId::kGreatest &&
-          inst.builtin != ScalarFunctionId::kLeast) {
+      if (inst.builtin != SF::kConcat && inst.builtin != SF::kGreatest &&
+          inst.builtin != SF::kLeast) {
         return true;
       }
     }
@@ -2099,8 +2010,7 @@ OptK JitInt64Kernels::Impl::Compile(
       if (specs.size() != program.num_inputs) return false;
       vector<uint8_t> is_numeric(specs.size(), 0);
       for (const auto& inst : program.code) {
-        if (inst.kind == LambScalar::Kind::kInput &&
-            inst.type == ValueType::kNumeric)
+        if (inst.kind == LK::kInput && inst.type == VT::kNumeric)
           is_numeric[inst.lhs] = 1;
       }
       for (size_t s = 0; s < specs.size(); ++s) {
@@ -2140,7 +2050,7 @@ OptK JitInt64Kernels::Impl::Compile(
       if (spec.layout == DecimalLayout::kNone) {
         if (spec.scale != kUnspecifiedDecimalScale) return std::nullopt;
       } else if (spec.layout == DecimalLayout::kDec64) {
-        if (out_type(oi) != ValueType::kNumeric ||
+        if (out_type(oi) != VT::kNumeric ||
             spec.scale > kDecimal64MaxPrecision) {
           return std::nullopt;
         }
@@ -2162,7 +2072,7 @@ OptK JitInt64Kernels::Impl::Compile(
       if (columns[f].size() != fp.num_inputs) return std::nullopt;
       vector<uint8_t> used(fp.num_inputs, 0);
       for (const auto& inst : fp.code) {
-        if (inst.kind == LambScalar::Kind::kInput && inst.lhs < used.size())
+        if (inst.kind == LK::kInput && inst.lhs < used.size())
           used[inst.lhs] = 1;
       }
       for (uint32_t s = 0; s < columns[f].size(); ++s) {
@@ -2181,8 +2091,7 @@ OptK JitInt64Kernels::Impl::Compile(
   // LinkPassingRows, and cache-key serialization. Skipped on Tier D so the
   // diagnostic reference tier compiles unlowered IR.
   const bool is_tier_d =
-      jit_detail::ResolveJitCompileTier(jit_detail::JitCompileTier::kTierB) ==
-      jit_detail::JitCompileTier::kTierD;
+      ResolveJitCompileTier(JitCompileTier::kTierB) == JitCompileTier::kTierD;
   const bool use_opt_facts = !is_tier_d;
   LambScalar lowered_filter;
   vector<LambScalar> lowered_programs;
@@ -2202,8 +2111,7 @@ OptK JitInt64Kernels::Impl::Compile(
                                   : span<const size_t>{});
       const StageOptStats fstats = LowerLambScalarForExec(
           lowered_filter, {.root_true_only = true, .input_columns = f_cols});
-      if (compile_on_miss)
-        jit_detail::AccumulateStageOptStats(lower_stats, fstats);
+      if (compile_on_miss) AccumulateStageOptStats(lower_stats, fstats);
       if (!lowered_filter.outputs.empty() || !lowered_filter.Valid() ||
           !lowered_filter.IsPredicate()) {
         return std::nullopt;
@@ -2222,8 +2130,7 @@ OptK JitInt64Kernels::Impl::Compile(
         const StageOptStats pstats = LowerLambScalarForExec(
             lowered_programs.back(),
             {.root_true_only = false, .input_columns = p_cols});
-        if (compile_on_miss)
-          jit_detail::AccumulateStageOptStats(lower_stats, pstats);
+        if (compile_on_miss) AccumulateStageOptStats(lower_stats, pstats);
         if (!lowered_programs.back().Valid() ||
             (!lowered_programs.back().outputs.empty() &&
              programs.size() != 1U)) {
@@ -2234,16 +2141,29 @@ OptK JitInt64Kernels::Impl::Compile(
       programs = span<const LambScalar* const>{lowered_ptrs};
     }
   }
+  auto build_stage_ir = [&](const LambScalar* flt,
+                            span<const LambScalar* const> progs) {
+    if (!is_any_agg) return StageProgram::Build(flt, progs);
+    vector<uint32_t> agg_expr_indices;
+    agg_expr_indices.reserve(reduce_aggs.size());
+    for (const auto& a : reduce_aggs) agg_expr_indices.push_back(a.expr_index);
+    return StageProgram::BuildReduce(flt, progs, agg_expr_indices,
+                                     /*grouped=*/is_fused_grouped, {},
+                                     group_keys.size());
+  };
+  auto patch_filter_aux = [](StageProgram& sp, const LambScalar* flt) {
+    for (auto& op : sp.ops) {
+      if (op.kind == StageProgram::OpKind::kFilter) {
+        op.aux = static_cast<uint32_t>(flt->code.size() - 1U);
+      }
+    }
+  };
   StageProgram owned_stage;
   const StageProgram* stage_ir = stage;
   if (stage_ir != nullptr) {
     if (use_opt_facts && filter != nullptr) {
       owned_stage = *stage;
-      for (auto& op : owned_stage.ops) {
-        if (op.kind == StageProgram::OpKind::kFilter) {
-          op.aux = static_cast<uint32_t>(filter->code.size() - 1U);
-        }
-      }
+      patch_filter_aux(owned_stage, filter);
       stage_ir = &owned_stage;
     }
     if (use_opt_facts &&
@@ -2252,18 +2172,7 @@ OptK JitInt64Kernels::Impl::Compile(
       return std::nullopt;
     }
   } else {
-    if (is_any_agg) {
-      vector<uint32_t> agg_expr_indices;
-      agg_expr_indices.reserve(reduce_aggs.size());
-      for (const auto& a : reduce_aggs) {
-        agg_expr_indices.push_back(a.expr_index);
-      }
-      owned_stage = StageProgram::BuildReduce(
-          filter, programs, agg_expr_indices,
-          /*grouped=*/is_fused_grouped, {}, group_keys.size());
-    } else {
-      owned_stage = StageProgram::Build(filter, programs);
-    }
+    owned_stage = build_stage_ir(filter, programs);
     if (!owned_stage.ValidFor(filter, programs, reduce_aggs.size(),
                               is_fused_grouped))
       return std::nullopt;
@@ -2302,40 +2211,21 @@ OptK JitInt64Kernels::Impl::Compile(
   // stage (pure SIMD Region 0 + isolated scalar CallEscape Region 1), and
   // compact <=12-column packed selection emits explicit `<W x T>` SIMD at
   // Tier A.
-  auto prog_has_spec_slice = [](const LambScalar* prog) noexcept {
-    if (!prog) return false;
-    for (const auto& inst : prog->code) {
-      if (inst.kind == LambScalar::Kind::kCallBuiltin &&
-          LambScalar::SliceInput(inst.type) &&
-          (inst.builtin == ScalarFunctionId::kLower ||
-           inst.builtin == ScalarFunctionId::kUpper)) {
-        return true;
-      }
-    }
-    return false;
+  auto any_frame_inst = [&](auto&& pred) noexcept {
+    auto has = [&](const LambScalar* p) noexcept {
+      return p != nullptr && std::ranges::any_of(p->code, pred);
+    };
+    return has(filter) || std::ranges::any_of(programs, has);
   };
-  const bool has_speculative_slice =
-      prog_has_spec_slice(filter) ||
-      std::any_of(programs.begin(), programs.end(), prog_has_spec_slice);
-  auto prog_has_in_set = [](const LambScalar* prog) noexcept {
-    if (!prog) return false;
-    return std::ranges::any_of(prog->code, [](const auto& inst) {
-      return inst.kind == LambScalar::Kind::kInSet;
-    });
-  };
+  const bool has_speculative_slice = any_frame_inst([](const auto& inst) {
+    return inst.kind == LK::kCallBuiltin && LambScalar::SliceInput(inst.type) &&
+           (inst.builtin == SF::kLower || inst.builtin == SF::kUpper);
+  });
   const bool has_in_set =
-      prog_has_in_set(filter) ||
-      std::any_of(programs.begin(), programs.end(), prog_has_in_set);
-  auto prog_has_like = [](const LambScalar* prog) noexcept {
-    if (!prog) return false;
-    return std::ranges::any_of(prog->code, [](const auto& inst) {
-      return inst.kind == LambScalar::Kind::kBinary &&
-             LambScalar::IsLike(inst.op);
-    });
-  };
-  const bool has_like_op =
-      prog_has_like(filter) ||
-      std::any_of(programs.begin(), programs.end(), prog_has_like);
+      any_frame_inst([](const auto& inst) { return inst.kind == LK::kInSet; });
+  const bool has_like_op = any_frame_inst([](const auto& inst) {
+    return inst.kind == LK::kBinary && LambScalar::IsLike(inst.op);
+  });
   const bool simd_stage_ok =
       CanEmitSimdStage(programs, filter, decimal_inputs,
                        /*allow_speculative_slice=*/!is_reduce, eff_dec_outputs);
@@ -2351,15 +2241,14 @@ OptK JitInt64Kernels::Impl::Compile(
   // Only explicit <W x T> SIMD stages and fused grouped-agg stages use the
   // lean Tier A pipeline; non-SIMD scalar loops need Tier B (O2).
   const bool lean_stage = want_simd || is_fused_grouped;
-  const auto tier = jit_detail::ResolveJitCompileTier(
-      lean_stage ? jit_detail::JitCompileTier::kTierA
-                 : jit_detail::JitCompileTier::kTierB);
-  const uint16_t prefer_w = jit_detail::PreferJitVectorWidth();
+  const auto tier = ResolveJitCompileTier(lean_stage ? JitCompileTier::kTierA
+                                                     : JitCompileTier::kTierB);
+  const uint16_t prefer_w = PreferJitVectorWidth();
   unsigned simd_width = 0;
-  if (want_simd && tier != jit_detail::JitCompileTier::kTierD) {
+  if (want_simd && tier != JitCompileTier::kTierD) {
     if (compile_on_miss) InitializeLlvm();
-    if (const auto feats = jit_detail::TryGetHostTargetFeaturesLE()) {
-      simd_width = jit_detail::SimdLaneWidth64(*feats, prefer_w);
+    if (const auto feats = TryGetHostTargetFeaturesLE()) {
+      simd_width = SimdLaneWidth64(*feats, prefer_w);
     } else if (!compile_on_miss) {
       return std::nullopt;
     }
@@ -2528,20 +2417,18 @@ OptK JitInt64Kernels::Impl::Compile(
       vector<uint8_t> op_role(gn, 0);
       for (size_t i = 0; i < gn; ++i) {
         using enum LambScalar::Kind;
-        using SF = ScalarFunctionId;
         const auto& inst = gp.code[i];
         if (inst.kind == kBinary) {
-          if (inst.type == ValueType::kInt64 && inst.op == BO::kMultiply) {
+          if (inst.type == VT::kInt64 && inst.op == BO::kMultiply) {
             op_role[inst.lhs] |= kRoleNarrow;
             op_role[inst.rhs] |= kRoleNarrow;
-          } else if (inst.type == ValueType::kInt64 &&
+          } else if (inst.type == VT::kInt64 &&
                      (inst.op == BO::kDivide || inst.op == BO::kModulo)) {
             op_role[inst.lhs] |= kRoleNarrow | kRoleNonNeg;
-          } else if (inst.type == ValueType::kInt64 &&
-                     (inst.op == BO::kShiftLeft ||
-                      inst.op == BO::kShiftRight)) {
+          } else if (inst.type == VT::kInt64 && (inst.op == BO::kShiftLeft ||
+                                                 inst.op == BO::kShiftRight)) {
             op_role[inst.rhs] |= kRoleShift;
-          } else if (inst.type == ValueType::kDouble &&
+          } else if (inst.type == VT::kDouble &&
                      (inst.op == BO::kAdd || inst.op == BO::kSubtract ||
                       inst.op == BO::kMultiply || inst.op == BO::kDivide)) {
             op_role[inst.lhs] |= kRoleFp;
@@ -2552,22 +2439,18 @@ OptK JitInt64Kernels::Impl::Compile(
             op_role[inst.lhs] |= kRoleBool;
             op_role[inst.rhs] |= kRoleBool;
             if (inst.op == BO::kAnd) op_role[inst.rhs] |= kRoleErr;
-          } else if (is_flt &&
-                     (inst.op == BO::kEquals || inst.op == BO::kNotEquals ||
-                      inst.op == BO::kLessThan ||
-                      inst.op == BO::kLessThanEquals ||
-                      inst.op == BO::kGreaterThan ||
-                      inst.op == BO::kGreaterThanEquals) &&
-                     (gp.code[inst.lhs].type == ValueType::kInt64 ||
-                      gp.code[inst.lhs].type == ValueType::kDate ||
-                      gp.code[inst.lhs].type == ValueType::kTime)) {
+          } else if (is_flt && IsComparison(inst.op) &&
+                     !LambScalar::IsLike(inst.op) &&
+                     (gp.code[inst.lhs].type == VT::kInt64 ||
+                      gp.code[inst.lhs].type == VT::kDate ||
+                      gp.code[inst.lhs].type == VT::kTime)) {
             op_role[inst.lhs] |= kRoleNarrow;
             op_role[inst.rhs] |= kRoleNarrow;
           }
         } else if (inst.kind == kInRange && is_flt &&
-                   (gp.code[inst.lhs].type == ValueType::kInt64 ||
-                    gp.code[inst.lhs].type == ValueType::kDate ||
-                    gp.code[inst.lhs].type == ValueType::kTime)) {
+                   (gp.code[inst.lhs].type == VT::kInt64 ||
+                    gp.code[inst.lhs].type == VT::kDate ||
+                    gp.code[inst.lhs].type == VT::kTime)) {
           op_role[inst.lhs] |= kRoleNarrow;
         } else if (inst.kind == kUnary) {
           if (inst.unary == UO::kNot || inst.unary == UO::kIsTrue ||
@@ -2587,8 +2470,7 @@ OptK JitInt64Kernels::Impl::Compile(
           if ((inst.builtin == SF::kDiv || inst.builtin == SF::kMod) &&
               inst.arity == 2) {
             op_role[inst.lhs] |= kRoleNarrow | kRoleNonNeg;
-          } else if (inst.builtin == SF::kAbs &&
-                     inst.type == ValueType::kInt64) {
+          } else if (inst.builtin == SF::kAbs && inst.type == VT::kInt64) {
             op_role[inst.lhs] |= kRoleNonNeg;
           } else if ((inst.builtin == SF::kInternalShiftLeft ||
                       inst.builtin == SF::kInternalShiftRight) &&
@@ -2600,7 +2482,7 @@ OptK JitInt64Kernels::Impl::Compile(
                       inst.builtin == SF::kSafeSubtract ||
                       inst.builtin == SF::kSafeMultiply ||
                       inst.builtin == SF::kSafeDivide) &&
-                     inst.arity == 2 && inst.type == ValueType::kDouble) {
+                     inst.arity == 2 && inst.type == VT::kDouble) {
             op_role[inst.lhs] |= kRoleFp;
             op_role[gp.CallArg(i, 1)] |= kRoleFp;
           }
@@ -2622,15 +2504,13 @@ OptK JitInt64Kernels::Impl::Compile(
         const auto& inst = gp.code[i];
         const uint8_t role = op_role[i];
         const bool date_add_sub =
-            inst.type == ValueType::kDate &&
-            inst.kind == LambScalar::Kind::kBinary &&
+            inst.type == VT::kDate && inst.kind == LK::kBinary &&
             (inst.op == BO::kAdd || inst.op == BO::kSubtract);
         const bool has_rng =
-            f.range_strength != FactStrength::kNone && !f.int_range.is_empty;
+            f.range_strength != FS::kNone && !f.int_range.is_empty;
         const uint16_t narrow_bucket =
             ((role & kRoleNarrow) != 0 && f.narrow_signed_bits > 0 &&
-             f.narrow_signed_bits <= 32 &&
-             f.range_strength != FactStrength::kNone)
+             f.narrow_signed_bits <= 32 && f.range_strength != FS::kNone)
                 ? static_cast<uint16_t>(
                       f.narrow_signed_bits <= 8U
                           ? 3U
@@ -2642,18 +2522,18 @@ OptK JitInt64Kernels::Impl::Compile(
             (role & kRoleShift) != 0 && has_rng && f.int_range.Within(0, 63);
         const bool fp_fin = (role & kRoleFp) != 0 &&
                             f.double_range.IsFiniteNoNan() &&
-                            f.range_strength != FactStrength::kNone;
+                            f.range_strength != FS::kNone;
         const bool bool_c =
-            (role & kRoleBool) != 0 && f.bool_canonical != FactStrength::kNone;
+            (role & kRoleBool) != 0 && f.bool_canonical != FS::kNone;
         const bool err_never = f.error_state == ErrorState::kNever &&
-                               f.error_strength != FactStrength::kNone;
+                               f.error_strength != FS::kNone;
         const uint16_t bits = static_cast<uint16_t>(
-            ((promote_wp || f.unchecked != FactStrength::kNone) ? 1U : 0U) |
+            ((promote_wp || f.unchecked != FS::kNone) ? 1U : 0U) |
             (((promote_wp && date_add_sub) ||
-              f.date_range_check_free != FactStrength::kNone)
+              f.date_range_check_free != FS::kNone)
                  ? 2U
                  : 0U) |
-            (f.date_clamp_redundant != FactStrength::kNone ? 4U : 0U) |
+            (f.date_clamp_redundant != FS::kNone ? 4U : 0U) |
             ((narrow_bucket & 1U) ? 8U : 0U) | (nonneg ? 16U : 0U) |
             (sh_in_0_63 ? 32U : 0U) | (fp_fin ? 64U : 0U) |
             (bool_c ? 128U : 0U) | (err_never ? 256U : 0U) |
@@ -2665,14 +2545,24 @@ OptK JitInt64Kernels::Impl::Compile(
           static_cast<char>((promote_wp || r.all_unchecked) ? 1U : 0U));
       return out;
     };
+    auto diff_frame_bits = [&](const LambScalar& gp, bool is_flt,
+                               span<const uint8_t> op_role,
+                               const StageInputGuards& fg, bool promote_wp) {
+      const StageOptOptions g_opts{.root_true_only = is_flt};
+      const string base =
+          pack_bits(gp, op_role, AnalyzeLambScalar(gp, g_opts), false);
+      string cand =
+          pack_bits(gp, op_role, AnalyzeLambScalar(gp, g_opts, fg), promote_wp);
+      return pair{cand != base, std::move(cand)};
+    };
     if (single_frame) {
       const LambScalar& gp = filter ? *filter : *programs[0];
       const StageInputGuards& fg = req_frame_guards[0];
       const StageWpGuard wp = ComputeStageWpGuard(gp);
       wp_all_unchecked = wp.covers_all_checks && wp.SatisfiedBy(fg);
-      const bool has_date = std::any_of(
-          gp.code.begin(), gp.code.end(),
-          [](const auto& inst) { return inst.type == ValueType::kDate; });
+      const bool has_date =
+          std::any_of(gp.code.begin(), gp.code.end(),
+                      [](const auto& inst) { return inst.type == VT::kDate; });
       bool has_role_op = false;
       const vector<uint8_t> op_role =
           compute_op_role(gp, filter != nullptr, &has_role_op);
@@ -2690,13 +2580,9 @@ OptK JitInt64Kernels::Impl::Compile(
           emit_wp_unchecked = true;
         }
       } else {
-        const StageOptOptions g_opts{.root_true_only = filter != nullptr};
-        const string base_bits = pack_bits(
-            gp, op_role, AnalyzeLambScalar(gp, g_opts), /*promote_wp=*/false);
-        string cand_bits =
-            pack_bits(gp, op_role, AnalyzeLambScalar(gp, g_opts, fg),
-                      /*promote_wp=*/wp_all_unchecked);
-        if (cand_bits != base_bits) {
+        auto [changed, cand_bits] = diff_frame_bits(
+            gp, filter != nullptr, op_role, fg, wp_all_unchecked);
+        if (changed) {
           guard_tag = 1;
           guard_bits = std::move(cand_bits);
           effective_frame_guards = req_frame_guards;
@@ -2710,13 +2596,9 @@ OptK JitInt64Kernels::Impl::Compile(
         const bool is_flt = (filter != nullptr && fi == 0);
         const LambScalar& gp = is_flt ? *filter : *programs[fi - filter_offset];
         const vector<uint8_t> op_role = compute_op_role(gp, is_flt, nullptr);
-        const StageOptOptions g_opts{.root_true_only = is_flt};
-        const string base_bits = pack_bits(
-            gp, op_role, AnalyzeLambScalar(gp, g_opts), /*promote_wp=*/false);
-        const string cand_bits = pack_bits(
-            gp, op_role, AnalyzeLambScalar(gp, g_opts, req_frame_guards[fi]),
-            /*promote_wp=*/false);
-        if (cand_bits != base_bits) any_changed = true;
+        auto [changed, cand_bits] =
+            diff_frame_bits(gp, is_flt, op_role, req_frame_guards[fi], false);
+        any_changed |= changed;
         all_bits.append(cand_bits);
       }
       if (any_changed) {
@@ -2730,7 +2612,7 @@ OptK JitInt64Kernels::Impl::Compile(
   // masks (e.g. SqlTemplate ParameterSlots sharing the same bound value) and
   // include those pairs in the cache key (bounded by StageVersionBudget) while
   // guarding execution on `lits[a] == lits[b]` in RunStage / RunReduceStage.
-  vector<std::pair<uint32_t, uint32_t>> e16_cand_eqs;
+  vector<pair<uint32_t, uint32_t>> e16_cand_eqs;
   if (use_opt_facts && single_frame && !req_frame_guards.empty() &&
       !req_frame_guards[0].frame_literals.empty()) {
     const LambScalar& gp = filter ? *filter : *programs[0];
@@ -2740,18 +2622,18 @@ OptK JitInt64Kernels::Impl::Compile(
       bool all_le = true;
       vector<uint32_t> pinned;
       for (const auto& ins : gp.code) {
-        if (ins.kind == LambScalar::Kind::kFrameSlot) {
+        if (ins.kind == LK::kFrameSlot) {
           any_nz |= (ins.rhs != 0U);
           all_le &= (ins.rhs <= ins.lhs);
-        } else if (ins.kind == LambScalar::Kind::kDerivedFrame) {
+        } else if (ins.kind == LK::kDerivedFrame) {
           pinned.push_back(ins.rhs);
         }
       }
       const bool use_eq = any_nz && all_le;
-      std::map<std::pair<uint8_t, int64_t>, uint32_t> lit_canon;
+      std::map<pair<uint8_t, int64_t>, uint32_t> lit_canon;
       for (const auto& ins : gp.code) {
-        if (ins.kind != LambScalar::Kind::kFrameSlot ||
-            !LambScalar::FixedWidth(ins.type) || ins.lhs >= flits.size() ||
+        if (ins.kind != LK::kFrameSlot || !LambScalar::FixedWidth(ins.type) ||
+            ins.lhs >= flits.size() ||
             std::ranges::find(pinned, ins.lhs) != pinned.end()) {
           continue;
         }
@@ -2774,16 +2656,15 @@ OptK JitInt64Kernels::Impl::Compile(
     key.push_back(static_cast<char>(guard_tag));
     if (guard_tag == 1) key.append(guard_bits);
     if (!e16_cand_eqs.empty()) {
-      key.push_back('E');
-      const uint32_t neq = static_cast<uint32_t>(e16_cand_eqs.size());
-      key.append(reinterpret_cast<const char*>(&neq), sizeof(neq));
+      kw.B('E');
+      kw.Pod(static_cast<uint32_t>(e16_cand_eqs.size()));
       for (const auto& [a, b] : e16_cand_eqs) {
-        key.append(reinterpret_cast<const char*>(&a), sizeof(a));
-        key.append(reinterpret_cast<const char*>(&b), sizeof(b));
+        kw.Pod(a);
+        kw.Pod(b);
       }
     }
     const uint64_t spec_hash = SplitMix64Finalizer(
-        std::hash<std::string_view>{}(std::string_view(key).substr(base_len)));
+        std::hash<string_view>{}(string_view(key).substr(base_len)));
     if (compile_on_miss && !Int64KernelsCache().Lookup(key) &&
         !StageVersionBudget::Global().TryAdmit(base_hash, spec_hash,
                                                wp_all_unchecked)) {
@@ -2804,7 +2685,7 @@ OptK JitInt64Kernels::Impl::Compile(
       key,
       [&]() -> KernelImplPtr {
         if (use_opt_facts) {
-          jit_detail::RecordStageOptStats(lower_stats);
+          RecordStageOptStats(lower_stats);
         }
         // E16 + C14: only re-run E16 when `emit_wp_unchecked` (keyed in
         // `Int64KernelsCache`) or equal-literal `kFrameSlot` pairs (keyed via
@@ -2815,7 +2696,7 @@ OptK JitInt64Kernels::Impl::Compile(
         LambScalar wp_hoisted_prog;
         const LambScalar* wp_hoisted_ptr = nullptr;
         StageProgram wp_owned_stage;
-        vector<std::pair<uint32_t, uint32_t>> e16_slot_eqs;
+        vector<pair<uint32_t, uint32_t>> e16_slot_eqs;
         LambScalar::Bindings e16_orig_bindings{};
         const LambScalar* e16_pre_filter = filter;
         const span<const LambScalar* const> e16_pre_programs = programs;
@@ -2848,32 +2729,18 @@ OptK JitInt64Kernels::Impl::Compile(
                   filter != nullptr
                       ? programs
                       : span<const LambScalar* const>{&wp_hoisted_ptr, 1};
-              if (stage == nullptr && is_any_agg) {
-                vector<uint32_t> agg_expr_indices;
-                agg_expr_indices.reserve(reduce_aggs.size());
-                for (const auto& a : reduce_aggs) {
-                  agg_expr_indices.push_back(a.expr_index);
-                }
-                wp_owned_stage = StageProgram::BuildReduce(
-                    cand_flt, cand_progs, agg_expr_indices,
-                    /*grouped=*/is_fused_grouped, {}, group_keys.size());
-              } else if (stage == nullptr) {
-                wp_owned_stage = StageProgram::Build(cand_flt, cand_progs);
+              if (stage == nullptr) {
+                wp_owned_stage = build_stage_ir(cand_flt, cand_progs);
               } else {
                 wp_owned_stage = *stage_ir;
                 if (filter != nullptr) {
-                  for (auto& op : wp_owned_stage.ops) {
-                    if (op.kind == StageProgram::OpKind::kFilter) {
-                      op.aux = static_cast<uint32_t>(
-                          wp_hoisted_prog.code.size() - 1U);
-                    }
-                  }
+                  patch_filter_aux(wp_owned_stage, &wp_hoisted_prog);
                 }
               }
               if (wp_owned_stage.ValidFor(cand_flt, cand_progs,
                                           reduce_aggs.size(),
                                           is_fused_grouped)) {
-                jit_detail::RecordStageOptStats(hstats);
+                RecordStageOptStats(hstats);
                 e16_orig_bindings = src.RequiredBindings();
                 filter = cand_flt;
                 programs = cand_progs;
@@ -2896,19 +2763,15 @@ OptK JitInt64Kernels::Impl::Compile(
         impl->simd_width = simd_width;
         if (filter) impl->filter_bindings = filter->RequiredBindings();
         impl->aliases = links.aliases;
-        if (!impl->aliases.empty() &&
-            !impl->output_charge.TryAdd(impl->aliases.capacity() *
-                                        sizeof(LambScalar::Dominance::Alias)))
-          return nullptr;
         impl->same_frame_aliases = std::move(same_frame_aliases);
-        if (!impl->same_frame_aliases.empty() &&
-            !impl->output_charge.TryAdd(impl->same_frame_aliases.capacity() *
-                                        sizeof(SameFrameAlias)))
-          return nullptr;
         impl->output_bindings.resize(StageOutputCount(programs));
-        if (!impl->output_charge.TryAdd(impl->output_bindings.capacity() *
-                                        sizeof(LambScalar::Bindings)))
+        const size_t init_meta =
+            impl->aliases.capacity() * sizeof(LambScalar::Dominance::Alias) +
+            impl->same_frame_aliases.capacity() * sizeof(SameFrameAlias) +
+            impl->output_bindings.capacity() * sizeof(LambScalar::Bindings);
+        if (init_meta > 0 && !impl->output_charge.TryAdd(init_meta)) {
           return nullptr;
+        }
         // All roots of a shared DAG consume the first descriptor's frame.
         for (size_t i = 0; i < programs.size(); ++i)
           impl->output_bindings[i] = programs[i]->RequiredBindings();
@@ -2920,7 +2783,7 @@ OptK JitInt64Kernels::Impl::Compile(
             impl->output_bindings[0] = e16_orig_bindings;
           }
         }
-        if (tier == jit_detail::JitCompileTier::kTierD) {
+        if (tier == JitCompileTier::kTierD) {
           size_t diag_bytes = 0;
           if (filter) {
             impl->diag_filter = BuildStageDiagFrame(*filter, frame_decimals(0));
@@ -2938,16 +2801,21 @@ OptK JitInt64Kernels::Impl::Compile(
         }
         const bool uses_lazy = layouts.empty() && !is_any_agg;
         size_t initial_jit_bytes = 0;
+        auto copy_programs = [](span<const LambScalar* const> src,
+                                vector<LambScalar>& dst,
+                                vector<const LambScalar*>& ptrs) {
+          dst.reserve(src.size());
+          ptrs.reserve(src.size());
+          for (const LambScalar* p : src) {
+            dst.push_back(*p);
+            ptrs.push_back(&dst.back());
+          }
+        };
         auto make_base_recipe = [&](const LambScalar* rec_flt, bool move_links,
                                     bool clear_unused_dec) {
           auto rec = std::make_unique<StageRecipe>();
           if (rec_flt != nullptr) rec->filter = *rec_flt;
-          rec->programs.reserve(programs.size());
-          rec->program_ptrs.reserve(programs.size());
-          for (const LambScalar* p : programs) {
-            rec->programs.push_back(*p);
-            rec->program_ptrs.push_back(&rec->programs.back());
-          }
+          copy_programs(programs, rec->programs, rec->program_ptrs);
           rec->links = move_links ? std::move(links) : links;
           if (has_packed_decimal) {
             rec->decimal_storage.reserve(decimal_inputs.size());
@@ -2966,8 +2834,7 @@ OptK JitInt64Kernels::Impl::Compile(
                 if (fp != nullptr) {
                   vector<uint8_t> used(dst.size(), 0);
                   for (const auto& inst : fp->code) {
-                    if (inst.kind == LambScalar::Kind::kInput &&
-                        inst.lhs < used.size()) {
+                    if (inst.kind == LK::kInput && inst.lhs < used.size()) {
                       used[inst.lhs] = 1;
                     }
                   }
@@ -3020,13 +2887,8 @@ OptK JitInt64Kernels::Impl::Compile(
             if (e16_pre_filter != nullptr) {
               rec->e16_orig_filter = *e16_pre_filter;
             }
-            rec->e16_orig_programs.reserve(e16_pre_programs.size());
-            rec->e16_orig_program_ptrs.reserve(e16_pre_programs.size());
-            for (const LambScalar* p : e16_pre_programs) {
-              rec->e16_orig_programs.push_back(*p);
-              rec->e16_orig_program_ptrs.push_back(
-                  &rec->e16_orig_programs.back());
-            }
+            copy_programs(e16_pre_programs, rec->e16_orig_programs,
+                          rec->e16_orig_program_ptrs);
             if (e16_pre_stage_ir != nullptr) {
               rec->e16_orig_stage_ir = *e16_pre_stage_ir;
             }
@@ -3068,9 +2930,8 @@ OptK JitInt64Kernels::Impl::Compile(
                      !emit_wp_unchecked) {
             const LambScalar& p0 = rec->programs[0];
             const bool uses_input = std::any_of(
-                p0.code.begin(), p0.code.end(), [](const LambScalar::Inst& x) {
-                  return x.kind == LambScalar::Kind::kInput;
-                });
+                p0.code.begin(), p0.code.end(),
+                [](const LambScalar::Inst& x) { return x.kind == LK::kInput; });
             if (!uses_input) {
               LambScalar canon = p0;
               canon.num_inputs = 0;
@@ -3096,10 +2957,9 @@ OptK JitInt64Kernels::Impl::Compile(
                 region_plan.has_call_escape && frame == 1U;
             for (size_t id = 0; id < p.code.size(); ++id) {
               const auto& inst = p.code[id];
-              if (inst.kind == LambScalar::Kind::kInput) {
+              if (inst.kind == LK::kInput) {
                 impl->input_slots.push_back({frame, inst.lhs});
-              } else if (use_opt_facts &&
-                         inst.kind == LambScalar::Kind::kDerivedFrame) {
+              } else if (use_opt_facts && inst.kind == LK::kDerivedFrame) {
                 if (restrict_derived_to_pure &&
                     (pure_proj0_cone.empty() || pure_proj0_cone[id] == 0U)) {
                   continue;
@@ -3117,8 +2977,7 @@ OptK JitInt64Kernels::Impl::Compile(
                     impl->shape_refs.size() < Impl::kMaxShapeRefsPerStage) {
                   impl->shape_refs.push_back(
                       {frame, inst.rhs, woff, dk,
-                       dk == DK::kInSetDesc &&
-                           inst.type == ValueType::kVarChar});
+                       dk == DK::kInSetDesc && inst.type == VT::kVarChar});
                 }
               }
             }
@@ -3143,25 +3002,22 @@ OptK JitInt64Kernels::Impl::Compile(
               AllProjOutputsProvenNonNullUnderNonNullInputs(programs);
           impl->is_stage = true;
         } else if (is_reduce) {
+          auto extract_agg_specs = [&]() {
+            vector<JitGroupAggSpec> specs;
+            specs.reserve(reduce_aggs.size());
+            for (const auto& a : reduce_aggs) specs.push_back(a.spec);
+            return specs;
+          };
           impl->is_reduce = true;
           impl->cache_key = key;
           impl->reduce_expr_count = programs.size();
           impl->reduce_aggs.assign(reduce_aggs.begin(), reduce_aggs.end());
-          vector<JitGroupAggSpec> specs;
-          specs.reserve(reduce_aggs.size());
-          size_t na_f64 = 0;
-          bool all_f64 = true;
-          for (const auto& a : reduce_aggs) {
-            specs.push_back(a.spec);
-            if (a.spec.kind == JitStageAggKind::kSumDouble) {
-              ++na_f64;
-            } else {
-              all_f64 = false;
-            }
-          }
+          const auto specs = extract_agg_specs();
+          const size_t na_f64 = static_cast<size_t>(std::ranges::count(
+              specs, Agg::kSumDouble, &JitGroupAggSpec::kind));
           impl->reduce_layout = AggStateLayout::Build(specs);
           impl->reduce_any_sum_double = na_f64 > 0;
-          impl->reduce_all_sum_double = all_f64;
+          impl->reduce_all_sum_double = na_f64 == specs.size();
           impl->reduce_default_two_limb = na_f64 >= 3U;
           auto rec = make_base_recipe(filter, /*move_links=*/false,
                                       /*clear_unused_dec=*/false);
@@ -3169,10 +3025,10 @@ OptK JitInt64Kernels::Impl::Compile(
           impl->reduce_can_simd_sel = true;
           auto scan_reduce_frame = [&](uint32_t frame, const LambScalar& p) {
             for (const auto& inst : p.code) {
-              if (inst.kind != LambScalar::Kind::kInput) continue;
+              if (inst.kind != LK::kInput) continue;
               impl->input_slots.push_back({frame, inst.lhs});
               if (LambScalar::SliceInput(inst.type) ||
-                  inst.type == ValueType::kNumeric) {
+                  inst.type == VT::kNumeric) {
                 impl->reduce_can_simd_sel = false;
               }
             }
@@ -3201,8 +3057,8 @@ OptK JitInt64Kernels::Impl::Compile(
           bool uses_two_sum = false, any_dec64 = false;
           for (const auto& a : reduce_aggs) {
             specs.push_back(a.spec);
-            uses_two_sum |= (a.spec.kind == JitStageAggKind::kSumDouble &&
-                             a.spec.lazy_exact_f64);
+            uses_two_sum |=
+                (a.spec.kind == Agg::kSumDouble && a.spec.lazy_exact_f64);
             any_dec64 |= IsDec64SumSpec(a.spec);
             stride += Impl::SoaWordsForAgg(a.spec.kind);
           }
@@ -3248,7 +3104,7 @@ OptK JitInt64Kernels::Impl::Compile(
         }
         impl->cache_charged_bytes =
             initial_jit_bytes + impl->output_charge.Bytes();
-        impl->compile_ms.store(ElapsedMs(t0), std::memory_order_relaxed);
+        impl->compile_ms.store(ElapsedMs(t0), kRlx);
         return impl;
       },
       [](const KernelImplPtr& p) { return p->cache_charged_bytes; },
@@ -3308,7 +3164,7 @@ uint64_t JitInt64Kernels::RunPackedSelection(span<const JitPackedInput> columns,
       return UINT64_MAX;
     }
   }
-  if (impl_->tier == jit_detail::JitCompileTier::kTierD &&
+  if (impl_->tier == JitCompileTier::kTierD &&
       !CheckPackedSelectionDisjoint(
           columns, span(impl_->layouts.data(), impl_->column_count), count,
           literals, impl_->diag_filter.literal_slots, logical)) {
@@ -3493,6 +3349,16 @@ uint64_t JitInt64Kernels::RunStage(span<const LambScalar::Output> outputs,
   if (impl_->input_slots.empty() && v == Impl::Variant::kWarm) {
     v = Impl::Variant::kHot;
   }
+  auto classify_like = [](const int64_t* lits, uint32_t src_slot,
+                          uint32_t word_off) noexcept {
+    const int64_t pat_off = lits[src_slot];
+    const uint64_t pat_len = pat_off >= 0 ? U64(lits[pat_off]) : UINT64_MAX;
+    return ClassifyLikeDesc(U64(lits[word_off]), U64(lits[word_off + 1U]),
+                            pat_len);
+  };
+  auto is_valid_inset = [](const int64_t* lits, uint32_t word_off) noexcept {
+    return lits[word_off + 1U] == 0 && lits[word_off] != 0;
+  };
   bool bad_derived_err = false;
   bool needs_scalar_llvm = false;
   if (v != Impl::Variant::kGen && !impl_->s8_derived_refs.empty()) {
@@ -3502,8 +3368,7 @@ uint64_t JitInt64Kernels::RunStage(span<const LambScalar::Output> outputs,
           ref.frame == 0 ? filter_literals : outputs[ref.frame - 1U].literals;
       if (lits == nullptr) continue;
       if (ref.kind == DK::kDivMagicI64) {
-        const DivClass dc =
-            ClassifyDivMagic(static_cast<uint64_t>(lits[ref.word_off + 1U]));
+        const DivClass dc = ClassifyDivMagic(U64(lits[ref.word_off + 1U]));
         if (dc == DivClass::kZero || dc == DivClass::kReplay) {
           bad_derived_err = true;
           break;
@@ -3512,12 +3377,8 @@ uint64_t JitInt64Kernels::RunStage(span<const LambScalar::Output> outputs,
           needs_scalar_llvm = true;
         }
       } else if (ref.kind == DK::kLikeDesc) {
-        const uint64_t w0 = static_cast<uint64_t>(lits[ref.word_off]);
-        const uint64_t w1 = static_cast<uint64_t>(lits[ref.word_off + 1U]);
-        const int64_t pat_off = lits[ref.src_slot];
-        const uint64_t pat_len =
-            pat_off >= 0 ? static_cast<uint64_t>(lits[pat_off]) : UINT64_MAX;
-        const LikeShape ls = ClassifyLikeDesc(w0, w1, pat_len);
+        const uint64_t w1 = U64(lits[ref.word_off + 1U]);
+        const LikeShape ls = classify_like(lits, ref.src_slot, ref.word_off);
         if (ls == LikeShape::kInvalid) {
           bad_derived_err = true;
           break;
@@ -3529,15 +3390,13 @@ uint64_t JitInt64Kernels::RunStage(span<const LambScalar::Output> outputs,
                                  (w1 & kLikeDescAsciiLiteral) != 0ULL);
         if (!fast_shape) needs_scalar_llvm = true;
       } else if (ref.kind == DK::kInSetDesc) {
-        const bool valid =
-            lits[ref.word_off + 1U] == 0 && lits[ref.word_off] != 0;
-        if (!valid) {
+        if (!is_valid_inset(lits, ref.word_off)) {
           bad_derived_err = true;
           break;
         }
         const auto* set =
             std::bit_cast<const CompiledInConstantSet*>(lits[ref.word_off]);
-        const bool is_str = set->domain_type == ValueType::kVarChar;
+        const bool is_str = set->domain_type == VT::kVarChar;
         const InTier in_tier =
             ClassifyInTier(set->physical_view.kind, is_str, true);
         const bool inline_ok =
@@ -3565,7 +3424,7 @@ uint64_t JitInt64Kernels::RunStage(span<const LambScalar::Output> outputs,
       any_out_null_missing = true;
     }
   }
-  if (impl_->tier == jit_detail::JitCompileTier::kTierD &&
+  if (impl_->tier == JitCompileTier::kTierD &&
       !CheckStageDisjoint(outputs, selection, count, impl_->filtered,
                           impl_->diag_filter, impl_->diag_frames, filter_inputs,
                           filter_literals, logical_rows, arena)) {
@@ -3622,30 +3481,26 @@ uint64_t JitInt64Kernels::RunStage(span<const LambScalar::Output> outputs,
   };
   auto run_c0 = [&](uint64_t start_row,
                     uint64_t initial_out_count) noexcept -> uint64_t {
-    if (!any_out_null_missing) {
+    auto call_c0 = [&](span<const LambScalar::Output> eff) noexcept {
       return finish_c0(
-          outputs, initial_out_count,
-          RunStageTierC0(c0_progs, flt, outputs, selection, start_row, count,
+          eff, initial_out_count,
+          RunStageTierC0(c0_progs, flt, eff, selection, start_row, count,
                          filter_inputs, filter_literals, logical_rows, arena,
                          rec.decimal_spans, c0_stage, initial_out_count));
-    }
+    };
+    if (!any_out_null_missing) return call_c0(outputs);
     const size_t nwords = static_cast<size_t>((count + 63ULL) >> 6U);
     constexpr size_t kMaxStackOut = 8;
     constexpr size_t kMaxStackWords = 16;
     if (outputs.size() <= kMaxStackOut && nwords <= kMaxStackWords) {
-      std::array<LambScalar::Output, kMaxStackOut> patched{};
-      std::array<std::array<uint64_t, kMaxStackWords>, kMaxStackOut> scratch{};
+      array<LambScalar::Output, kMaxStackOut> patched{};
+      array<array<uint64_t, kMaxStackWords>, kMaxStackOut> scratch{};
       for (size_t i = 0; i < outputs.size(); ++i) {
         patched[i] = outputs[i];
         if (patched[i].nulls == nullptr) patched[i].nulls = scratch[i].data();
       }
-      const span<const LambScalar::Output> pspan(patched.data(),
-                                                 outputs.size());
-      return finish_c0(
-          pspan, initial_out_count,
-          RunStageTierC0(c0_progs, flt, pspan, selection, start_row, count,
-                         filter_inputs, filter_literals, logical_rows, arena,
-                         rec.decimal_spans, c0_stage, initial_out_count));
+      return call_c0(
+          span<const LambScalar::Output>(patched.data(), outputs.size()));
     }
     try {
       vector<LambScalar::Output> patched(outputs.begin(), outputs.end());
@@ -3655,11 +3510,7 @@ uint64_t JitInt64Kernels::RunStage(span<const LambScalar::Output> outputs,
           patched[i].nulls = scratch.data() + i * nwords;
         }
       }
-      return finish_c0(
-          patched, initial_out_count,
-          RunStageTierC0(c0_progs, flt, patched, selection, start_row, count,
-                         filter_inputs, filter_literals, logical_rows, arena,
-                         rec.decimal_spans, c0_stage, initial_out_count));
+      return call_c0(patched);
     } catch (...) {
       return UINT64_MAX;
     }
@@ -3684,12 +3535,12 @@ uint64_t JitInt64Kernels::RunStage(span<const LambScalar::Output> outputs,
   }
   const auto vidx = static_cast<size_t>(v);
   Impl::StageFn fn = nullptr;
-  shared_ptr<const jit_detail::CompiledModuleHandle> shape_jit;
+  shared_ptr<const CompiledModuleHandle> shape_jit;
   bool use_shape_fn = false;
   bool rt_wp_ok = false;
   if (simd_dense && v == Impl::Variant::kHot && !rec.wp_all_unchecked &&
       rec.frame_only_wp.covers_all_checks &&
-      !impl_->shape_budget_exhausted_.load(std::memory_order_relaxed)) {
+      !impl_->shape_budget_exhausted_.load(kRlx)) {
     const int64_t* wp_lits = rec.filter ? filter_literals : outputs[0].literals;
     if (wp_lits != nullptr) {
       const StageInputGuards rt_guards{.frame_literals = span<const int64_t>(
@@ -3698,10 +3549,10 @@ uint64_t JitInt64Kernels::RunStage(span<const LambScalar::Output> outputs,
     }
   }
   if (simd_dense && (!impl_->shape_refs.empty() || rt_wp_ok) &&
-      !impl_->shape_budget_exhausted_.load(std::memory_order_relaxed)) {
+      !impl_->shape_budget_exhausted_.load(kRlx)) {
     using DK = LambScalar::DerivedKind;
     const size_t nrefs = impl_->shape_refs.size();
-    std::array<Impl::DerivedShapeSpec, Impl::kMaxShapeRefsPerStage> specs{};
+    array<Impl::DerivedShapeSpec, Impl::kMaxShapeRefsPerStage> specs{};
     string tags;
     tags.reserve(2U + nrefs);
     tags.push_back(static_cast<char>(v));
@@ -3718,17 +3569,12 @@ uint64_t JitInt64Kernels::RunStage(span<const LambScalar::Output> outputs,
       uint8_t tag = 0xFFU;
       if (ref.kind == DK::kDivMagicI64) {
         tag = static_cast<uint8_t>(
-            ClassifyDivMagic(static_cast<uint64_t>(lits[ref.word_off + 1U])));
+            ClassifyDivMagic(U64(lits[ref.word_off + 1U])));
       } else if (ref.kind == DK::kLikeDesc) {
-        const uint64_t w0 = static_cast<uint64_t>(lits[ref.word_off]);
-        const uint64_t w1 = static_cast<uint64_t>(lits[ref.word_off + 1U]);
-        const int64_t pat_off = lits[ref.src_slot];
-        const uint64_t pat_len =
-            pat_off >= 0 ? static_cast<uint64_t>(lits[pat_off]) : UINT64_MAX;
-        tag = static_cast<uint8_t>(ClassifyLikeDesc(w0, w1, pat_len));
+        tag = static_cast<uint8_t>(
+            classify_like(lits, ref.src_slot, ref.word_off));
       } else if (ref.kind == DK::kInSetDesc) {
-        const bool valid =
-            lits[ref.word_off + 1U] == 0 && lits[ref.word_off] != 0;
+        const bool valid = is_valid_inset(lits, ref.word_off);
         const uint64_t pk = valid ? std::bit_cast<const CompiledInConstantSet*>(
                                         lits[ref.word_off])
                                         ->physical_view.kind
@@ -3737,7 +3583,7 @@ uint64_t JitInt64Kernels::RunStage(span<const LambScalar::Output> outputs,
       } else if (ref.kind == DK::kSliceHeader8) {
         const int64_t body_off = lits[ref.src_slot];
         const uint64_t byte_len =
-            body_off >= 0 ? static_cast<uint64_t>(lits[body_off]) : UINT64_MAX;
+            body_off >= 0 ? U64(lits[body_off]) : UINT64_MAX;
         tag = static_cast<uint8_t>(ClassifySliceLen(byte_len));
       }
       specs[i] = {ref.frame, ref.src_slot, ref.kind, tag};
@@ -3745,8 +3591,7 @@ uint64_t JitInt64Kernels::RunStage(span<const LambScalar::Output> outputs,
     }
     if (tags_ok) {
       const uint64_t sig = SplitMix64Finalizer(std::hash<string_view>{}(tags));
-      const uint8_t nslots =
-          impl_->shape_count_.load(std::memory_order_acquire);
+      const uint8_t nslots = impl_->shape_count_.load(kAcq);
       for (uint8_t i = 0; i < nslots; ++i) {
         const auto& s = impl_->shape_slots_[i];
         if (s.sig == sig && s.tags == tags) {
@@ -3771,12 +3616,12 @@ uint64_t JitInt64Kernels::RunStage(span<const LambScalar::Output> outputs,
     }
   }
   if (!use_shape_fn) {
-    fn = impl_->variant_fns[vidx].load(std::memory_order_acquire);
+    fn = impl_->variant_fns[vidx].load(kAcq);
     if (fn == nullptr) {
-      if (impl_->variant_in_flight[vidx].load(std::memory_order_acquire)) {
+      if (impl_->variant_in_flight[vidx].load(kAcq)) {
         return run_c0(0ULL, 0ULL);
       }
-      if (jit_detail::CanRunAsyncJit()) {
+      if (CanRunAsyncJit()) {
         impl_->ScheduleVariantAsync(v);
       } else {
         fn = impl_->EnsureVariant(v, /*block_if_busy=*/true);
@@ -3791,7 +3636,7 @@ uint64_t JitInt64Kernels::RunStage(span<const LambScalar::Output> outputs,
     impl_->variant_jits[vidx]->RecordExecution(exec_rows);
   }
   const LambScalar::Input* call_filter_inputs = filter_inputs;
-  std::array<LambScalar::Input, kMaxHotRemapInputs> stack_hot_in{};
+  array<LambScalar::Input, kMaxHotRemapInputs> stack_hot_in{};
   if (use_hot_remap) {
     if (rec.hot_input_map.size() > stack_hot_in.size()) {
       return run_c0(0ULL, 0ULL);
@@ -3842,13 +3687,14 @@ namespace jit_detail {
 [[nodiscard]] int32_t AutoPickW0FromDirect(const int64_t* vals,
                                            const uint64_t* nulls,
                                            const uint32_t* selection,
-                                           uint64_t count) noexcept {
+                                           uint64_t count,
+                                           uint64_t offset) noexcept {
   if (!vals || count == 0) return -1;
   const uint64_t lim = std::min<uint64_t>(count, 64);
   for (uint64_t i = 0; i < lim; ++i) {
-    const uint64_t row = selection != nullptr ? selection[i] : i;
+    const uint64_t row = offset + (selection != nullptr ? selection[i] : i);
     if (BitmapBit(nulls, row)) continue;
-    const auto bits = static_cast<uint64_t>(vals[row]);
+    const auto bits = U64(vals[row]);
     const uint32_t exp = static_cast<uint32_t>((bits >> 52) & 0x7FFULL);
     if (exp >= 1U && exp <= 2046U) {
       return ClampK5bW0(static_cast<int32_t>((exp - 1U) >> 5));
@@ -3975,27 +3821,26 @@ uint64_t RunReduceStageTailC0(const JitInt64Kernels::Impl& impl,
         }
       }
       if (!valid) continue;
+      bool was_empty = false;
       if (f.has_count && dst_state != nullptr) {
         const int64_t c0 = AggStateLayout::LoadI64(dst_state, f.count_offset);
         int64_t nc = 0;
         if (__builtin_add_overflow(c0, int64_t{1}, &nc)) return UINT64_MAX;
         AggStateLayout::StoreI64(dst_state, f.count_offset, nc);
-        if (ReadsAggValue(ab.spec.kind) && ab.spec.kind != kSumDouble) {
-          if (AggStateLayout::IsDoubleExtreme(ab.spec.kind) &&
-              std::isnan(std::bit_cast<double>(raw))) {
-            return UINT64_MAX;
-          }
-          AggFieldMergeSumOrExtreme(f, ab.spec.kind, dst_state, c0 == 0, raw);
-        }
-      } else if (ReadsAggValue(ab.spec.kind) && ab.spec.kind != kSumDouble) {
-        const bool was_empty = !AggStateLayout::TestBit(
-            dst_state, layout.non_empty_offset, f.non_empty_bit);
+        was_empty = c0 == 0;
+      } else if (!f.has_count && ReadsAggValue(ab.spec.kind) &&
+                 ab.spec.kind != kSumDouble) {
+        was_empty = !AggStateLayout::TestBit(dst_state, layout.non_empty_offset,
+                                             f.non_empty_bit);
+      }
+      if (ReadsAggValue(ab.spec.kind) && ab.spec.kind != kSumDouble &&
+          (!f.has_count || dst_state != nullptr)) {
         if (AggStateLayout::IsDoubleExtreme(ab.spec.kind) &&
             std::isnan(std::bit_cast<double>(raw))) {
           return UINT64_MAX;
         }
         AggFieldMergeSumOrExtreme(f, ab.spec.kind, dst_state, was_empty, raw);
-        if (f.needs_non_empty_bit) {
+        if (!f.has_count && f.needs_non_empty_bit) {
           AggStateLayout::SetBit(dst_state, layout.non_empty_offset,
                                  f.non_empty_bit);
         }
@@ -4005,7 +3850,7 @@ uint64_t RunReduceStageTailC0(const JitInt64Kernels::Impl& impl,
           AggStateLayout::SetBit(dst_state, layout.non_empty_offset,
                                  f.non_empty_bit);
         }
-        const auto bits = static_cast<uint64_t>(raw);
+        const auto bits = U64(raw);
         const bool is_zero = (bits & 0x7FFFFFFFFFFFFFFFULL) == 0ULL;
         const uint32_t exp = static_cast<uint32_t>((bits >> 52) & 0x7FFULL);
         const uint32_t base_exp = static_cast<uint32_t>(w0_arr[a] << 5) + 1U;
@@ -4155,9 +4000,7 @@ uint64_t JitInt64Kernels::RunReduceStage(
   // that already holds NaN never triggers a dead compile (executed == 0).
   if (args.state_buf != nullptr) {
     for (size_t a = 0; a < na; ++a) {
-      const auto& f = layout.fields[a];
-      if (f.has_nan_bit && AggStateLayout::TestBit(
-                               args.state_buf, layout.nan_offset, f.nan_bit)) {
+      if (AggFieldSawNan(layout, layout.fields[a], args.state_buf)) {
         return UINT64_MAX;
       }
     }
@@ -4183,20 +4026,16 @@ uint64_t JitInt64Kernels::RunReduceStage(
   const size_t slot = Impl::ReduceSlot(rvar, want_two_limb);
   Impl::ReduceFn fn = nullptr;
   if (!use_c0_only) {
-    fn = impl_->reduce_fns[slot].load(std::memory_order_acquire);
+    fn = impl_->reduce_fns[slot].load(kAcq);
 #ifdef TINYLAMB_HAS_LLVM
     if (!fn) {
-      const uint64_t failed_ep =
-          impl_->reduce_failed_epoch[slot].load(std::memory_order_acquire);
-      if (failed_ep == UINT64_MAX ||
-          (failed_ep != 0 && failed_ep == jit_detail::g_jit_reclaim_epoch.load(
-                                              std::memory_order_acquire))) {
+      if (FailedEpochSuppressed(impl_->reduce_failed_epoch[slot].load(kAcq))) {
         return UINT64_MAX;
       }
-      if (impl_->reduce_in_flight[slot].load(std::memory_order_acquire)) {
+      if (impl_->reduce_in_flight[slot].load(kAcq)) {
         return kReducePending;
       }
-      if (jit_detail::CanRunAsyncJit()) {
+      if (CanRunAsyncJit()) {
         return impl_->ScheduleReduceAsync(rvar, want_two_limb) ? kReducePending
                                                                : UINT64_MAX;
       }
@@ -4470,21 +4309,12 @@ uint64_t JitInt64Kernels::RunReduceStage(
   if (args.state_buf != nullptr) {
     for (size_t a = 0; a < na; ++a) {
       const auto& f = layout.fields[a];
-      const bool loc_ne =
-          f.has_count
-              ? AggStateLayout::LoadI64(local_state, f.count_offset) > 0
-              : AggStateLayout::TestBit(local_state, layout.non_empty_offset,
-                                        f.non_empty_bit);
-      const bool dst_ne =
-          f.has_count
-              ? AggStateLayout::LoadI64(args.state_buf, f.count_offset) > 0
-              : AggStateLayout::TestBit(args.state_buf, layout.non_empty_offset,
-                                        f.non_empty_bit);
+      const bool loc_ne = !AggFieldIsEmpty(layout, f, local_state);
+      const bool dst_ne = !AggFieldIsEmpty(layout, f, args.state_buf);
       if (f.has_count) {
         AggStateLayout::StoreI64(args.state_buf, f.count_offset, merged_cnt[a]);
-      } else if (f.needs_non_empty_bit && loc_ne) {
-        AggStateLayout::SetBit(args.state_buf, layout.non_empty_offset,
-                               f.non_empty_bit);
+      } else if (loc_ne) {
+        AggFieldMarkNonEmpty(layout, f, args.state_buf);
       }
       if (!loc_ne) continue;
       const JitStageAggKind kind = impl_->reduce_aggs[a].spec.kind;
@@ -4504,12 +4334,12 @@ uint64_t JitInt64Kernels::RunReduceStage(
 }
 
 double JitInt64Kernels::CompileMilliseconds() const {
-  return impl_ ? impl_->compile_ms.load(std::memory_order_relaxed) : 0.0;
+  return impl_ ? impl_->compile_ms.load(kRlx) : 0.0;
 }
 
 #ifdef TINYLAMB_HAS_LLVM
 JitInt64Kernels::Impl::StageFn JitInt64Kernels::Impl::CompileVariantUnlocked(
-    Variant v, shared_ptr<const jit_detail::CompiledModuleHandle>* out_jit,
+    Variant v, shared_ptr<const CompiledModuleHandle>* out_jit,
     bool* permanent_error, bool* already_charged,
     span<const DerivedShapeSpec> shape_specs, string_view shape_cache_suffix,
     bool wp_override) const {
@@ -4562,8 +4392,8 @@ JitInt64Kernels::Impl::StageFn JitInt64Kernels::Impl::CompileVariantUnlocked(
   if (wp_override && r.use_opt_facts) {
     auto promote = [](StageOptResult& opt) {
       for (auto& f : opt.facts) {
-        if (f.unchecked == FactStrength::kNone) {
-          f.unchecked = FactStrength::kGuarded;
+        if (f.unchecked == FS::kNone) {
+          f.unchecked = FS::kGuarded;
         }
       }
       opt.all_unchecked = true;
@@ -4601,18 +4431,14 @@ JitInt64Kernels::Impl::StageFn JitInt64Kernels::Impl::CompileVariantUnlocked(
     skey.append("|SC");
     skey.append(shape_cache_suffix);
     bool shape_hit = false;
-    handle = HotStageCacheInst().GetOrCompile(
-        skey, compile_mod,
-        [](const CompiledModPtr& h) { return h ? h->ChargedBytes() : 0; },
-        &shape_hit);
-    if (already_charged != nullptr) *already_charged = true;
+    handle = HotStageCacheInst().GetOrCompile(skey, compile_mod,
+                                              kChargedBytesOf, &shape_hit);
+    SetOpt(already_charged, true);
   } else if (use_hot_cache) {
     bool hot_hit = false;
-    handle = HotStageCacheInst().GetOrCompile(
-        r.hot_cache_key, compile_mod,
-        [](const CompiledModPtr& h) { return h ? h->ChargedBytes() : 0; },
-        &hot_hit);
-    if (already_charged != nullptr) *already_charged = true;
+    handle = HotStageCacheInst().GetOrCompile(r.hot_cache_key, compile_mod,
+                                              kChargedBytesOf, &hot_hit);
+    SetOpt(already_charged, true);
   } else {
     handle = compile_mod();
   }
@@ -4630,8 +4456,8 @@ JitInt64Kernels::Impl::StageFn
 JitInt64Kernels::Impl::LookupOrCompileShapeVariant(
     Variant v, uint64_t sig, string_view tags,
     span<const DerivedShapeSpec> shape_specs,
-    shared_ptr<const jit_detail::CompiledModuleHandle>* out_jit,
-    bool* out_over_budget, bool wp_override) noexcept {
+    shared_ptr<const CompiledModuleHandle>* out_jit, bool* out_over_budget,
+    bool wp_override) noexcept {
   *out_over_budget = false;
   if (IsJitProcessExiting() || !HasJitCompileBudget() ||
       IsStatementCanceledOrExpired()) {
@@ -4641,7 +4467,7 @@ JitInt64Kernels::Impl::LookupOrCompileShapeVariant(
                             string_view t, span<const DerivedShapeSpec> specs,
                             CompiledModPtr* jit_out, bool* ob_out) -> StageFn {
     std::unique_lock lk(self.shape_mu_);
-    const uint8_t cur = self.shape_count_.load(std::memory_order_relaxed);
+    const uint8_t cur = self.shape_count_.load(kRlx);
     for (uint8_t i = 0; i < cur; ++i) {
       if (self.shape_slots_[i].sig == s && self.shape_slots_[i].tags == t) {
         if (jit_out != nullptr) *jit_out = self.shape_slots_[i].jit;
@@ -4652,7 +4478,7 @@ JitInt64Kernels::Impl::LookupOrCompileShapeVariant(
         SplitMix64Finalizer(std::hash<string>{}(self.cache_key));
     if (cur >= kMaxShapeSpecs ||
         !StageVersionBudget::Global().TryAdmit(base_hash, s, wp_ov)) {
-      self.shape_budget_exhausted_.store(true, std::memory_order_relaxed);
+      self.shape_budget_exhausted_.store(true, kRlx);
       SetOpt(ob_out, true);
       return nullptr;
     }
@@ -4662,8 +4488,7 @@ JitInt64Kernels::Impl::LookupOrCompileShapeVariant(
                                              specs, t, wp_ov);
     if (!fn) return nullptr;
     self.shape_slots_[cur] = {s, string(t), fn, handle};
-    self.shape_count_.store(static_cast<uint8_t>(cur + 1U),
-                            std::memory_order_release);
+    self.shape_count_.store(static_cast<uint8_t>(cur + 1U), kRel);
     if (jit_out != nullptr) *jit_out = std::move(handle);
     return fn;
   };
@@ -4682,7 +4507,7 @@ JitInt64Kernels::Impl::LookupOrCompileShapeVariant(
         if (StageFn fn = hit->Lookup<StageFn>(sym)) {
           if (std::unique_lock lk(shape_mu_, std::try_to_lock);
               lk.owns_lock()) {
-            const uint8_t cur = shape_count_.load(std::memory_order_relaxed);
+            const uint8_t cur = shape_count_.load(kRlx);
             bool found = false;
             for (uint8_t i = 0; i < cur && !found; ++i) {
               found =
@@ -4690,8 +4515,7 @@ JitInt64Kernels::Impl::LookupOrCompileShapeVariant(
             }
             if (!found && cur < kMaxShapeSpecs) {
               shape_slots_[cur] = {sig, string(tags), fn, hit};
-              shape_count_.store(static_cast<uint8_t>(cur + 1U),
-                                 std::memory_order_release);
+              shape_count_.store(static_cast<uint8_t>(cur + 1U), kRel);
             }
           }
           *out_jit = std::move(hit);
@@ -4716,12 +4540,12 @@ JitInt64Kernels::Impl::LookupOrCompileShapeVariant(
                 } catch (...) {
                 }
               }
-              self->shape_in_flight_.store(false, std::memory_order_release);
+              self->shape_in_flight_.store(false, kRel);
             });
-        if (!ok) shape_in_flight_.store(false, std::memory_order_release);
+        if (!ok) shape_in_flight_.store(false, kRel);
       }
     } catch (...) {
-      shape_in_flight_.store(false, std::memory_order_release);
+      shape_in_flight_.store(false, kRel);
     }
     return nullptr;
   }
@@ -4774,7 +4598,7 @@ bool JitInt64Kernels::Impl::ScheduleReduceAsync(ReduceVariant var,
       },
       &epoch_before);
   if (st == AsyncScheduleStatus::kSubmitted) {
-    reduce_submit_retries[slot].store(0, std::memory_order_relaxed);
+    reduce_submit_retries[slot].store(0, kRlx);
     return true;
   }
   if (st == AsyncScheduleStatus::kReady ||
@@ -4783,13 +4607,11 @@ bool JitInt64Kernels::Impl::ScheduleReduceAsync(ReduceVariant var,
   }
   if (st == AsyncScheduleStatus::kBlocked) return false;
   constexpr uint8_t kMaxReduceSubmitRetries = 4;
-  const uint8_t failures =
-      reduce_submit_retries[slot].fetch_add(1, std::memory_order_relaxed) + 1U;
+  const uint8_t failures = reduce_submit_retries[slot].fetch_add(1, kRlx) + 1U;
   if (failures >= kMaxReduceSubmitRetries) {
     reduce_failed_epoch[slot].store(
-        epoch_before == 0 ? UINT64_MAX : epoch_before,
-        std::memory_order_release);
-    reduce_submit_retries[slot].store(0, std::memory_order_relaxed);
+        epoch_before == 0 ? UINT64_MAX : epoch_before, kRel);
+    reduce_submit_retries[slot].store(0, kRlx);
     return false;
   }
   return true;

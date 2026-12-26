@@ -110,7 +110,7 @@ static_assert(offsetof(LowProbe::Entry, row) == 0 &&
 // combination without a kernel (Tier C0 handles it).
 bool CodegenBuilder::EmitHtProbeStage(const StageProgram& stage,
                                       string_view fn_name,
-                                      jit_detail::JitCompileTier tier) {
+                                      JitCompileTier tier) {
   using Op = StageProgram::OpKind;
   using Layout = StageProgram::HtLayout;
   using Out = StageProgram::HtProbeOut;
@@ -194,17 +194,17 @@ bool CodegenBuilder::EmitHtProbeStage(const StageProgram& stage,
       (layout == Layout::kSwiss16) ? u.And(p0, u.I64(~uint64_t{15})) : nullptr;
 
   // `(is_null, key)` of lane `p`.
-  auto key_at = [&](Val* p) -> std::pair<Val*, Val*> {
+  auto key_at = [&](Val* p) -> pair<Val*, Val*> {
     auto key_of = [&](Val* row) {
       return u.LoadAt(u.i64, keys, row, alignof(int64_t), true);
     };
     if (!star) return {BFalse(u), key_of(p)};
     Val* logical = u.IfElse(
-        u.b.CreateIsNull(active), "htp.act", [&]() -> Val* { return p; },
+        IsNullP(u, active), "htp.act", [&]() -> Val* { return p; },
         [&]() -> Val* {
           return u.Z64(u.LoadAt(u.i16, active, p, alignof(uint16_t), true));
         });
-    Val* has_map = u.b.CreateIsNotNull(row_map);
+    Val* has_map = IsNotNullP(u, row_map);
     Val* row = u.IfElse(
         has_map, "htp.map",
         [&]() -> Val* {
@@ -227,13 +227,14 @@ bool CodegenBuilder::EmitHtProbeStage(const StageProgram& stage,
 
   // Portable <16 x i8> 16-way H2 tag match.
   auto lookup_swiss = [&](Val* key, Val* hash) -> Val* {
-    auto* v16i8 = llvm::FixedVectorType::get(u.i8, 16);
-    Val* tag = u.b.CreateVectorSplat(
-        16, u.b.CreateTrunc(u.And(u.LShr(hash, u.I64(HashSpec::kSaltShift)),
-                                  u.I64(HashSpec::kTag7Mask)),
-                            u.i8));
+    auto* v16i8 = VecTy(u.i8, 16);
+    Val* tag = Splat(u, 16,
+                     Trunc(u,
+                           u.And(u.LShr(hash, u.I64(HashSpec::kSaltShift)),
+                                 u.I64(HashSpec::kTag7Mask)),
+                           u.i8));
     Val* start = u.And(hash, swiss_mask);
-    BB* pre = u.b.GetInsertBlock();
+    BB* pre = CurBB(u);
     BB* group = u.BB(fn, "sw.grp");
     BB* match = u.BB(fn, "sw.hit");
     BB* check = u.BB(fn, "sw.chk");
@@ -245,9 +246,9 @@ bool CodegenBuilder::EmitHtProbeStage(const StageProgram& stage,
     SetIP(u, group);
     auto* grp = u.b.CreatePHI(u.i64, 2, "sw.g");
     grp->addIncoming(start, pre);
-    Val* ctrl = u.b.CreateAlignedLoad(
-        v16i8, u.b.CreateInBoundsGEP(u.i8, table, grp), llvm::Align(1));
-    Val* tags = u.Z64(u.b.CreateBitCast(u.b.CreateICmpEQ(ctrl, tag), u.i16));
+    Val* ctrl =
+        u.b.CreateAlignedLoad(v16i8, IGep(u, u.i8, table, grp), llvm::Align(1));
+    Val* tags = u.Z64(BCast(u, u.Eq(ctrl, tag), u.i16));
     Br(u, match);
     SetIP(u, match);
     auto* left = u.b.CreatePHI(u.i64, 2, "sw.hm");
@@ -262,19 +263,18 @@ bool CodegenBuilder::EmitHtProbeStage(const StageProgram& stage,
     Val* head = u.Load(u.i64, EmitRecord16(u, swiss_slots, slot, 8), 8);
     Br(u, done);
     SetIP(u, empty);
-    Val* has_empty = u.b.CreateOrReduce(u.b.CreateICmpEQ(
-        ctrl, u.b.CreateVectorSplat(16, I8(u, SwissGroup16::kEmpty))));
+    Val* has_empty =
+        OrRed(u, u.Eq(ctrl, Splat(u, 16, I8(u, SwissGroup16::kEmpty))));
     CBr(u, has_empty, done, next);
     SetIP(u, next);
     Val* wrapped = u.And(u.Add(grp, u.I64(16)), p0);
     grp->addIncoming(wrapped, next);
     CBr(u, u.Eq(wrapped, start), done, group, u.UnlikelyWeights());
     SetIP(u, done);
-    auto* res = u.b.CreatePHI(u.i64, 3, "sw.res");
-    res->addIncoming(head, found);
-    res->addIncoming(u.I64(kEmpty), empty);
-    res->addIncoming(u.I64(kEmpty), next);
-    return res;
+    return EmitPhi(
+        u, u.i64,
+        {{head, found}, {u.I64(kEmpty), empty}, {u.I64(kEmpty), next}},
+        "sw.res");
   };
   auto lookup = [&](Val* key, Val* hash) -> Val* {
     if (layout == Layout::kSwiss16) return lookup_swiss(key, hash);
@@ -287,7 +287,7 @@ bool CodegenBuilder::EmitHtProbeStage(const StageProgram& stage,
   auto append = [&](Val* p, Val* head, Val* n) -> Val* {
     Val* hit = u.Ne(head, u.I64(kEmpty));
     return EmitAppendPair(fn, u.Ne(hit, invert), star ? u.i16 : u.i32, p,
-                          out_probe, u.b.CreateTrunc(head, u.i32),
+                          out_probe, Trunc(u, head, u.i32),
                           layout == Layout::kBitset ? nullptr : out_build,
                           /*build_optional=*/star, n);
   };
@@ -298,16 +298,13 @@ bool CodegenBuilder::EmitHtProbeStage(const StageProgram& stage,
     if (direct) {
       Val* slot = u.Sub(key, p0);
       Val* ok = u.And(u.Not(is_null), u.Ule(slot, p1));
-      EmitPrefetch(
-          u, u.b.CreateInBoundsGEP(u.i32, table, u.Sel(ok, slot, u.I64(0))),
-          false);
+      EmitPrefetch(u, IGep(u, u.i32, table, u.Sel(ok, slot, u.I64(0))), false);
     } else if (flat) {
       EmitPrefetch(u, EmitRecord16(u, table, bucket_of(key)), false);
     } else {
-      EmitPrefetch(u,
-                   u.b.CreateInBoundsGEP(
-                       u.i8, table, u.And(EmitHashInt64(u, key), swiss_mask)),
-                   false);
+      EmitPrefetch(
+          u, IGep(u, u.i8, table, u.And(EmitHashInt64(u, key), swiss_mask)),
+          false);
     }
   };
   // Lanes at or past `end` re-read lane `p`, which is always in range.
@@ -382,52 +379,45 @@ bool CodegenBuilder::EmitHtProbeStage(const StageProgram& stage,
                 u.StoreAt(u.i64, head, out_heads, lane, alignof(uint64_t),
                           true);
               } else if (fused_direct) {
-                BB* pre = u.b.GetInsertBlock();
-                BB* on_hit = u.BB(fn, "da.hit");
-                BB* on_ent = u.BB(fn, "da.ent");
-                BB* on_cont = u.BB(fn, "da.cont");
-                BB* on_raw = u.BB(fn, "da.raw");
-                BB* on_st = u.BB(fn, "da.st");
-                BB* join = u.BB(fn, "da.j");
-                CBr(u, u.Ne(head, u.I64(kEmpty)), on_hit, join);
-                SetIP(u, on_hit);
-                Val* pr32 = u.b.CreateTrunc(lane, u.i32);
-                u.StoreAt(u.i32, pr32, out_probe, n_cur, alignof(uint32_t),
-                          true);
-                CBr(u, u.b.CreateIsNotNull(entries), on_ent, on_raw);
-                SetIP(u, on_ent);
-                Val* brow = u.b.CreateTrunc(
-                    u.Load(u.i64, EmitRecord16(u, entries, head), 16), u.i32);
-                Val* bnext =
-                    u.Load(u.i64, EmitRecord16(u, entries, head, 8), 8);
-                CBr(u, u.Ne(bnext, u.I64(kEmpty)), on_cont, on_st,
-                    u.UnlikelyWeights());
-                SetIP(u, on_cont);
-                Val* occ = field(&Desc::out_cont_count);
-                occ_bases.push_back(occ);
-                Val* cc = u.Load(u.i64, occ, alignof(uint64_t));
-                u.Store(u.b.CreateAdd(cc, u.I64(1), "", true), occ);
-                Val* ocp = field(&Desc::out_cont_probe);
-                ocp_bases.push_back(ocp);
-                u.StoreAt(u.i32, pr32, ocp, cc, alignof(uint32_t), true);
-                Val* ocn = field(&Desc::out_cont_next);
-                ocn_bases.push_back(ocn);
-                u.StoreAt(u.i64, bnext, ocn, cc, alignof(uint64_t), true);
-                Br(u, on_st);
-                SetIP(u, on_raw);
-                Val* raw_row = u.b.CreateTrunc(head, u.i32);
-                Br(u, on_st);
-                SetIP(u, on_st);
-                auto* final_row = u.b.CreatePHI(u.i32, 3);
-                final_row->addIncoming(brow, on_ent);
-                final_row->addIncoming(brow, on_cont);
-                final_row->addIncoming(raw_row, on_raw);
-                u.StoreAt(u.i32, final_row, out_build, n_cur, alignof(uint32_t),
-                          true);
-                Val* n1 = u.b.CreateAdd(n_cur, u.I64(1), "", true);
-                Br(u, join);
-                SetIP(u, join);
-                n_cur = u.Phi2(u.i64, n_cur, pre, n1, on_st, "da.n");
+                Val* is_hit = u.Ne(head, u.I64(kEmpty));
+                EmitIfThen(u, is_hit, "da.hit", [&] {
+                  Val* pr32 = Trunc(u, lane, u.i32);
+                  u.StoreAt(u.i32, pr32, out_probe, n_cur, alignof(uint32_t),
+                            true);
+                  Val* final_row = u.IfElse(
+                      IsNotNullP(u, entries), "da.ent",
+                      [&]() -> Val* {
+                        Val* brow = Trunc(
+                            u,
+                            u.Load(u.i64, EmitRecord16(u, entries, head), 16),
+                            u.i32);
+                        Val* bnext =
+                            u.Load(u.i64, EmitRecord16(u, entries, head, 8), 8);
+                        EmitIfThen(
+                            u, u.Ne(bnext, u.I64(kEmpty)), "da.cont",
+                            [&] {
+                              Val* occ = field(&Desc::out_cont_count);
+                              occ_bases.push_back(occ);
+                              Val* cc = u.Load(u.i64, occ, alignof(uint64_t));
+                              u.Store(u.b.CreateAdd(cc, u.I64(1), "", true),
+                                      occ);
+                              Val* ocp = field(&Desc::out_cont_probe);
+                              ocp_bases.push_back(ocp);
+                              u.StoreAt(u.i32, pr32, ocp, cc, alignof(uint32_t),
+                                        true);
+                              Val* ocn = field(&Desc::out_cont_next);
+                              ocn_bases.push_back(ocn);
+                              u.StoreAt(u.i64, bnext, ocn, cc,
+                                        alignof(uint64_t), true);
+                            },
+                            u.UnlikelyWeights());
+                        return brow;
+                      },
+                      [&]() -> Val* { return Trunc(u, head, u.i32); });
+                  u.StoreAt(u.i32, final_row, out_build, n_cur,
+                            alignof(uint32_t), true);
+                });
+                n_cur = u.Add(n_cur, u.Z64(is_hit));
               } else {
                 n_cur = append(lane, head, n_cur);
               }
@@ -436,7 +426,7 @@ bool CodegenBuilder::EmitHtProbeStage(const StageProgram& stage,
     return out_st[0];
   };
 
-  BB* entry = u.b.GetInsertBlock();
+  BB* entry = CurBB(u);
   BB* body = u.BB(fn, "htp.body");
   BB* exit = u.BB(fn, "htp.exit");
   CBr(u, u.Ult(begin, end), body, exit, u.LikelyWeights());
@@ -444,27 +434,25 @@ bool CodegenBuilder::EmitHtProbeStage(const StageProgram& stage,
   auto* n_out = u.b.CreatePHI(u.i64, 3, "htp.out");
   n_out->addIncoming(u.I64(0), entry);
   auto leave = [&](Val* n) {
-    n_out->addIncoming(n, u.b.GetInsertBlock());
+    n_out->addIncoming(n, CurBB(u));
     Br(u, exit);
   };
   SetIP(u, body);
-  const auto feats = tier != jit_detail::JitCompileTier::kTierD
-                         ? jit_detail::TryGetHostTargetFeaturesLE()
+  const auto feats = tier != JitCompileTier::kTierD
+                         ? TryGetHostTargetFeaturesLE()
                          : std::nullopt;
   if (layout == Layout::kSingleton && !star) {
     // Explicit <W x i64> equality + compaction, then the scalar tail.
-    const unsigned w = feats ? jit_detail::SimdLaneWidth64(
-                                   *feats, jit_detail::PreferJitVectorWidth())
-                             : 1U;
+    const unsigned w =
+        feats ? SimdLaneWidth64(*feats, PreferJitVectorWidth()) : 1U;
     Val *from = begin, *n = u.I64(0);
     if (w >= 2U) {
       from = u.Add(begin, u.And(u.Sub(end, begin), u.I64(~uint64_t{w - 1U})));
-      Val* row = u.b.CreateVectorSplat(w, u.b.CreateTrunc(p1, u.i32));
+      Val* row = Splat(u, w, Trunc(u, p1, u.i32));
       n = EmitLoopRegion(
           w, fn, begin, from, {n}, "htp.v",
           [&](Val* p, const auto& st) -> vector<Val*> {
-            Val* eq = u.Eq(EmitLaneLoad(w, u.i64, keys, p),
-                           u.b.CreateVectorSplat(w, p0));
+            Val* eq = u.Eq(EmitLaneLoad(w, u.i64, keys, p), Splat(u, w, p0));
             EmitCompressStore(u, fn, row, out_build, st[0], eq, w,
                               /*is_64=*/false, *feats);
             return {EmitAppendRows(u, fn, eq, p, out_probe, st[0], w, *feats)};
@@ -490,22 +478,16 @@ bool CodegenBuilder::EmitHtProbeStage(const StageProgram& stage,
 
   SetIP(u, exit);
   auto write_cont_count = [&](Val* conts) {
-    BB* write = u.BB(fn, "htp.wrc");
-    BB* ret = u.BB(fn, "htp.ret");
-    CBr(u, u.b.CreateIsNotNull(out_cont_count), write, ret);
-    SetIP(u, write);
-    u.Store(conts, out_cont_count);
-    Br(u, ret);
-    SetIP(u, ret);
+    EmitIfThen(u, IsNotNullP(u, out_cont_count), "htp.wrc",
+               [&] { u.Store(conts, out_cont_count); });
   };
   if (!fused_direct && (first_hit || (flat && out != Out::kHeads))) {
     BB* gather = u.BB(fn, "htp.rows");
     BB* done = u.BB(fn, "htp.fin");
-    BB* from = u.b.GetInsertBlock();
-    Val* resolve = u.b.CreateIsNotNull(entries);
+    BB* from = CurBB(u);
+    Val* resolve = IsNotNullP(u, entries);
     if (star) {
-      resolve =
-          u.And(resolve, u.And(u.b.CreateIsNotNull(out_build), u.Not(invert)));
+      resolve = u.And(resolve, u.And(IsNotNullP(u, out_build), u.Not(invert)));
     }
     CBr(u, resolve, gather, done, u.LikelyWeights());
     SetIP(u, gather);
@@ -515,25 +497,25 @@ bool CodegenBuilder::EmitHtProbeStage(const StageProgram& stage,
           Val* head =
               u.Z64(u.LoadAt(u.i32, out_build, j, alignof(uint32_t), true));
           Val* row = u.Load(u.i64, EmitRecord16(u, entries, head), 16);
-          u.StoreAt(u.i32, u.b.CreateTrunc(row, u.i32), out_build, j,
+          u.StoreAt(u.i32, Trunc(u, row, u.i32), out_build, j,
                     alignof(uint32_t), true);
           if (!first_hit) return {st[0]};
           Val* next = u.Load(u.i64, EmitRecord16(u, entries, head, 8), 8);
-          BB* pre = u.b.GetInsertBlock();
-          BB* cont = u.BB(fn, "htp.cont");
-          BB* join = u.BB(fn, "htp.cj");
-          CBr(u, u.Ne(next, u.I64(kEmpty)), cont, join, u.UnlikelyWeights());
-          SetIP(u, cont);
-          u.StoreAt(u.i32,
+          Val* has_next = u.Ne(next, u.I64(kEmpty));
+          EmitIfThen(
+              u, has_next, "htp.cont",
+              [&] {
+                u.StoreAt(
+                    u.i32,
                     u.LoadAt(u.i32, out_probe, j, alignof(uint32_t), true),
                     out_cont_probe, st[0], alignof(uint32_t), true);
-          u.StoreAt(u.i64, next, out_cont_next, st[0], alignof(uint64_t), true);
-          Val* n1 = u.b.CreateAdd(st[0], u.I64(1), "", /*HasNUW=*/true);
-          Br(u, join);
-          SetIP(u, join);
-          return {u.Phi2(u.i64, st[0], pre, n1, cont, "htp.cn")};
+                u.StoreAt(u.i64, next, out_cont_next, st[0], alignof(uint64_t),
+                          true);
+              },
+              u.UnlikelyWeights());
+          return {u.Add(st[0], u.Z64(has_next))};
         })[0];
-    BB* gathered = u.b.GetInsertBlock();
+    BB* gathered = CurBB(u);
     Br(u, done);
     SetIP(u, done);
     if (first_hit) {
@@ -541,7 +523,7 @@ bool CodegenBuilder::EmitHtProbeStage(const StageProgram& stage,
     }
   }
   Ret(u, n_out);
-  if (tier != jit_detail::JitCompileTier::kTierD) {
+  if (tier != JitCompileTier::kTierD) {
     TagDisjointMemOps(fn, "tinylamb.ht_probe",
                       {{"desc", {fn->getArg(0)}},
                        {"table", {table}},
@@ -562,7 +544,7 @@ bool CodegenBuilder::EmitHtProbeStage(const StageProgram& stage,
 // `EmitLoopRegion<1>` with L7 write-intent prefetch.
 bool CodegenBuilder::EmitHtInsertBuildStage(const StageProgram& stage,
                                             string_view fn_name,
-                                            jit_detail::JitCompileTier tier) {
+                                            JitCompileTier tier) {
   using Desc = HtInsertBuildDesc;
   if (!stage.Valid() || !(stage == StageProgram::BuildHtInsertBuild(
                                        StageProgram::HtLayout::kFlatAoS16))) {
@@ -610,7 +592,7 @@ bool CodegenBuilder::EmitHtInsertBuildStage(const StageProgram& stage,
             /*for_write=*/true);
         Val* key = key_of(i);
         Val* start = bucket_of(key);
-        BB* pre = u.b.GetInsertBlock();
+        BB* pre = CurBB(u);
         BB* probe = u.BB(fn, "htb.p");
         BB* check = u.BB(fn, "htb.k");
         BB* step = u.BB(fn, "htb.s");
@@ -618,14 +600,9 @@ bool CodegenBuilder::EmitHtInsertBuildStage(const StageProgram& stage,
         BB* dup = u.BB(fn, "htb.ex");
         BB* link_dup = u.BB(fn, "htb.exd");
         BB* full = u.BB(fn, "htb.ovf");
-        BB* first_ovf = u.BB(fn, "htb.ovf1");
-        BB* chain = u.BB(fn, "htb.ovfa");
-        BB* deferred = u.BB(fn, "htb.ovfj");
         BB* join = u.BB(fn, "htb.j");
-        vector<std::pair<BB*, Val*>> exits;
-        auto leave = [&](Val* packed) {
-          exits.emplace_back(u.b.GetInsertBlock(), packed);
-        };
+        vector<pair<BB*, Val*>> exits;
+        auto leave = [&](Val* packed) { exits.emplace_back(CurBB(u), packed); };
         Br(u, probe);
         SetIP(u, probe);
         auto* pos = u.b.CreatePHI(u.i64, 2, "htb.pos");
@@ -661,14 +638,8 @@ bool CodegenBuilder::EmitHtInsertBuildStage(const StageProgram& stage,
         SetIP(u, full);
         Val* om = load_out_meta();
         Val* cur_tail = u.LoadAt(u.i64, om, u.I64(0), alignof(uint64_t), true);
-        CBr(u, u.Eq(cur_tail, u.I64(kEmpty)), first_ovf, chain);
-        SetIP(u, first_ovf);
-        u.StoreAt(u.i64, i, om, u.I64(2), alignof(uint64_t), true);
-        Br(u, deferred);
-        SetIP(u, chain);
-        u.Store(i, next_of(cur_tail));
-        Br(u, deferred);
-        SetIP(u, deferred);
+        u.Store(i, u.Sel(u.Eq(cur_tail, u.I64(kEmpty)),
+                         IGep(u, u.i64, om, u.I64(2)), next_of(cur_tail)));
         u.StoreAt(u.i64, i, om, u.I64(0), alignof(uint64_t), true);
         leave(st[0]);
         Br(u, join);
@@ -694,7 +665,7 @@ bool CodegenBuilder::EmitHtInsertBuildStage(const StageProgram& stage,
   u.StoreAt(u.i64, u.And(res[0], u.I64(1)), out_meta, u.I64(1),
             alignof(uint64_t), true);
   u.b.CreateRetVoid();
-  if (tier != jit_detail::JitCompileTier::kTierD) {
+  if (tier != JitCompileTier::kTierD) {
     TagDisjointMemOps(fn, "tinylamb.ht_build",
                       {{"desc", {fn->getArg(0)}},
                        {"slots", {slots}},
@@ -709,9 +680,9 @@ bool CodegenBuilder::EmitHtInsertBuildStage(const StageProgram& stage,
 // (`kTupleU128`, `kTupleMultiInt64`, `kTupleComposite`) as one single-function
 // kernel per layout with caller-provided scratch (zero allocas), software
 // prefetch, and `!alias.scope` / `!noalias` disjointness tags.
-bool CodegenBuilder::EmitHtProbeCompositeStage(
-    JitHtProbeStage::Kernel kernel, string_view fn_name,
-    jit_detail::JitCompileTier tier) {
+bool CodegenBuilder::EmitHtProbeCompositeStage(JitHtProbeStage::Kernel kernel,
+                                               string_view fn_name,
+                                               JitCompileTier tier) {
   using K = JitHtProbeStage::Kernel;
   using CCol = JitHtProbeStage::CompositeKeyCol;
   const bool is_u128 = kernel == K::kTupleU128;
@@ -770,11 +741,10 @@ bool CodegenBuilder::EmitHtProbeCompositeStage(
                            : nullptr;
 
   constexpr uint32_t kNil32 = std::numeric_limits<uint32_t>::max();
-  Val* nil32 = u.b.getInt32(kNil32);
+  Val* nil32 = u.I32(kNil32);
   Val* nil64 = u.I64(kNil32);
-  Val* has_sel = u.b.CreateIsNotNull(sel);
-  Val* want_pf =
-      u.b.CreateICmpUGE(mask, u.I64(JitHtProbeStage::kPrefetchMinMask));
+  Val* has_sel = IsNotNullP(u, sel);
+  Val* want_pf = Uge(u, mask, u.I64(JitHtProbeStage::kPrefetchMinMask));
 
   BB* corrupt_bb = is_comp ? u.BB(fn, "htc.corrupt") : nullptr;
   if (corrupt_bb != nullptr) {
@@ -801,15 +771,10 @@ bool CodegenBuilder::EmitHtProbeCompositeStage(
     // Initialize `*out_cont_count = 0` once so the probe loop does not carry a
     // `cont_n` PHI across iterations; only cold `htc.ecw` touches it.
     Val* occ0 = track(load_occ(), occ_bases);
-    BB* z_do = u.BB(fn, "htc.zc");
-    BB* z_j = u.BB(fn, "htc.zj");
-    CBr(u, u.b.CreateIsNotNull(occ0), z_do, z_j);
-    SetIP(u, z_do);
-    u.Store(u.I64(0), occ0);
-    Br(u, z_j);
-    SetIP(u, z_j);
+    EmitIfThen(u, IsNotNullP(u, occ0), "htc.zc",
+               [&] { u.Store(u.I64(0), occ0); });
   }
-  auto map_row = [&](Val* r) -> std::pair<Val*, Val*> {
+  auto map_row = [&](Val* r) -> pair<Val*, Val*> {
     Val* pr = u.IfElse(
         has_sel, "htc.sel",
         [&]() -> Val* {
@@ -819,30 +784,36 @@ bool CodegenBuilder::EmitHtProbeCompositeStage(
     return {pr, u.And(has_sel, u.Eq(pr, u.I64(uint64_t{kNullRowIndex})))};
   };
 
+  auto u128_is_null = [&](Val* nr, Val* pr, const char* t0, const char* t1) {
+    Val* n0 = u.IfElse(
+        nr, t0, [&]() -> Val* { return BTrue(u); },
+        [&]() -> Val* { return EmitLaneNulls(1U, null0, pr, true); });
+    return u.IfElse(
+        n0, t1, [&]() -> Val* { return BTrue(u); },
+        [&]() -> Val* { return EmitLaneNulls(1U, null1, pr, true); });
+  };
+  auto u128_load_hash = [&](Val* pr) -> array<Val*, 3> {
+    Val* k0 = u.LoadAt(u.i64, load_col0(), pr, alignof(int64_t), true);
+    Val* k1 = u.LoadAt(u.i64, load_col1(), pr, alignof(int64_t), true);
+    return {k0, k1,
+            EmitHashCombine64(u, EmitHashInt64(u, k0), EmitHashInt64(u, k1))};
+  };
+  auto load_u64_unaligned = [&](Val* base, Val* off) -> Val* {
+    return u.b.CreateAlignedLoad(u.i64, IGep(u, u.i8, base, off),
+                                 llvm::Align(1));
+  };
   auto emit_u128_prefetch = [&](Val* r) {
     Val* q = u.Add(r, u.I64(8));
-    BB* pf_chk = u.BB(fn, "htc.pfc");
-    BB* pf_do = u.BB(fn, "htc.pfd");
-    BB* pf_j = u.BB(fn, "htc.pfj");
-    CBr(u, u.And(want_pf, u.Ult(q, end)), pf_chk, pf_j);
-    SetIP(u, pf_chk);
-    const auto [pr, nr] = map_row(q);
-    Val* n0 = u.IfElse(
-        nr, "htc.pn0", [&]() -> Val* { return BTrue(u); },
-        [&]() -> Val* { return EmitLaneNulls(1U, null0, pr, true); });
-    Val* n1 = u.IfElse(
-        n0, "htc.pn1", [&]() -> Val* { return BTrue(u); },
-        [&]() -> Val* { return EmitLaneNulls(1U, null1, pr, true); });
-    CBr(u, n1, pf_j, pf_do);
-    SetIP(u, pf_do);
-    Val* pk0 = u.LoadAt(u.i64, load_col0(), pr, alignof(int64_t), true);
-    Val* pk1 = u.LoadAt(u.i64, load_col1(), pr, alignof(int64_t), true);
-    Val* pb = u.And(
-        EmitHashCombine64(u, EmitHashInt64(u, pk0), EmitHashInt64(u, pk1)),
-        mask);
-    EmitPrefetch(u, u.b.CreateInBoundsGEP(u.i32, heads, pb), false);
-    Br(u, pf_j);
-    SetIP(u, pf_j);
+    EmitIfThen(u, u.And(want_pf, u.Ult(q, end)), "htc.pfc", [&] {
+      const auto [pr, nr] = map_row(q);
+      EmitIfThen(
+          u, u.Not(u128_is_null(nr, pr, "htc.pn0", "htc.pn1")), "htc.pfd", [&] {
+            const auto [pk0, pk1, ph] = u128_load_hash(pr);
+            (void)pk0;
+            (void)pk1;
+            EmitPrefetch(u, IGep(u, u.i32, heads, u.And(ph, mask)), false);
+          });
+    });
   };
 
   auto emit_body = [&](Val* r, const auto& st) -> vector<Val*> {
@@ -857,28 +828,20 @@ bool CodegenBuilder::EmitHtProbeCompositeStage(
     Val* u_k0 = u.I64(0);
     Val* u_k1 = u.I64(0);
     if (is_u128) {
-      Val* n0 = u.IfElse(
-          is_nr, "htc.n0", [&]() -> Val* { return BTrue(u); },
-          [&]() -> Val* { return EmitLaneNulls(1U, null0, pr, true); });
-      is_null = u.IfElse(
-          n0, "htc.n1", [&]() -> Val* { return BTrue(u); },
-          [&]() -> Val* { return EmitLaneNulls(1U, null1, pr, true); });
+      is_null = u128_is_null(is_nr, pr, "htc.n0", "htc.n1");
       BB* k_load = u.BB(fn, "htc.kl");
       BB* k_done = u.BB(fn, "htc.kd");
-      BB* k_pre = u.b.GetInsertBlock();
+      BB* k_pre = CurBB(u);
       CBr(u, is_null, k_done, k_load, u.UnlikelyWeights());
       SetIP(u, k_load);
-      Val* lk0 = u.LoadAt(u.i64, load_col0(), pr, alignof(int64_t), true);
-      Val* lk1 = u.LoadAt(u.i64, load_col1(), pr, alignof(int64_t), true);
-      Val* lh =
-          EmitHashCombine64(u, EmitHashInt64(u, lk0), EmitHashInt64(u, lk1));
+      const auto [lk0, lk1, lh] = u128_load_hash(pr);
       Br(u, k_done);
       SetIP(u, k_done);
       u_k0 = u.Phi2(u.i64, u.I64(0), k_pre, lk0, k_load);
       u_k1 = u.Phi2(u.i64, u.I64(0), k_pre, lk1, k_load);
       h_val = u.Phi2(u.i64, u.I64(0), k_pre, lh, k_load);
     } else {
-      BB* kl_pre = u.b.GetInsertBlock();
+      BB* kl_pre = CurBB(u);
       BB* kl_hdr = u.BB(fn, "htc.kh");
       BB* kl_step = u.BB(fn, "htc.ks");
       BB* kl_val = u.BB(fn, "htc.kv");
@@ -896,7 +859,7 @@ bool CodegenBuilder::EmitHtProbeCompositeStage(
       Val* k_nbm = nullptr;
       Val* k_col_ptr = nullptr;
       if (is_multi) {
-        Val* has_nulls = u.b.CreateIsNotNull(nulls_arr);
+        Val* has_nulls = IsNotNullP(u, nulls_arr);
         k_nbm = u.IfElse(
             has_nulls, "htc.mnb",
             [&]() -> Val* {
@@ -904,14 +867,13 @@ bool CodegenBuilder::EmitHtProbeCompositeStage(
             },
             [&]() -> Val* { return llvm::ConstantPointerNull::get(u.ptr); });
       } else {
-        k_col_ptr = u.b.CreateInBoundsGEP(u.i8, key_cols,
-                                          u.Mul(ki, u.I64(sizeof(CCol))));
+        k_col_ptr = IGep(u, u.i8, key_cols, u.Mul(ki, u.I64(sizeof(CCol))));
         k_nbm =
             u.Load(u.ptr, FieldPtr(k_col_ptr, &CCol::null_bm), alignof(void*));
       }
       in_ptrs.push_back(k_nbm);
       Val* col_null = EmitLaneNulls(1U, k_nbm, pr, true);
-      BB* kl_null_from = u.b.GetInsertBlock();
+      BB* kl_null_from = CurBB(u);
       CBr(u, col_null, kl_done, kl_val, u.UnlikelyWeights());
       SetIP(u, kl_val);
       Val* elem_v = nullptr;
@@ -935,7 +897,6 @@ bool CodegenBuilder::EmitHtProbeCompositeStage(
         BB* cv_c2 = u.BB(fn, "htc.c2");
         BB* cv_c4 = u.BB(fn, "htc.c4");
         BB* cv_chk = u.BB(fn, "htc.cchk");
-        BB* cv_rm = u.BB(fn, "htc.crm");
         BB* cv_hit = u.BB(fn, "htc.chit");
         BB* cv_join = u.BB(fn, "htc.cj");
         CBr(u, u.Eq(cb, u.I64(8)), cv_i64, cv_dict);
@@ -957,27 +918,23 @@ bool CodegenBuilder::EmitHtProbeCompositeStage(
         Val* d4 = u.Z64(u.LoadAt(u.i32, kdata, pr, 4, true));
         Br(u, cv_chk);
         SetIP(u, cv_chk);
-        auto* raw_c = u.b.CreatePHI(u.i64, 3, "htc.rc");
-        raw_c->addIncoming(d1, cv_c1);
-        raw_c->addIncoming(d2, cv_c2);
-        raw_c->addIncoming(d4, cv_c4);
+        Val* raw_c = EmitPhi(u, u.i64, {{d1, cv_c1}, {d2, cv_c2}, {d4, cv_c4}},
+                             "htc.rc");
         Val* dsz = u.Z64(u.Load(u.i32, FieldPtr(k_col_ptr, &CCol::dict_size),
                                 alignof(uint32_t)));
-        CBr(u, u.b.CreateICmpUGE(raw_c, dsz), corrupt_bb, cv_rm,
-            u.UnlikelyWeights());
-        SetIP(u, cv_rm);
+        EmitBailIf(fn, Uge(u, raw_c, dsz), corrupt_bb, "htc.crm");
         Val* kremap =
             u.Load(u.ptr, FieldPtr(k_col_ptr, &CCol::remap), alignof(void*));
         in_ptrs.push_back(kremap);
         Val* bcode = u.IfElse(
-            u.b.CreateIsNotNull(kremap), "htc.rm",
+            IsNotNullP(u, kremap), "htc.rm",
             [&]() -> Val* {
               return u.Z64(
                   u.LoadAt(u.i32, kremap, raw_c, alignof(uint32_t), true));
             },
             [&]() -> Val* { return raw_c; });
         Val* c_miss = u.Or(km, u.Eq(bcode, nil64));
-        BB* cv_rm_from = u.b.GetInsertBlock();
+        BB* cv_rm_from = CurBB(u);
         CBr(u, c_miss, cv_join, cv_hit);
         SetIP(u, cv_hit);
         Val* kdhash = u.Load(u.ptr, FieldPtr(k_col_ptr, &CCol::dict_hashes),
@@ -986,51 +943,37 @@ bool CodegenBuilder::EmitHtProbeCompositeStage(
         Val* dh = u.LoadAt(u.i64, kdhash, bcode, alignof(uint64_t), true);
         Br(u, cv_join);
         SetIP(u, cv_join);
-        auto* vp = u.b.CreatePHI(u.i64, 3);
-        vp->addIncoming(iv, cv_i64);
-        vp->addIncoming(nil64, cv_rm_from);
-        vp->addIncoming(bcode, cv_hit);
-        auto* hp = u.b.CreatePHI(u.i64, 3);
-        hp->addIncoming(ih, cv_i64);
-        hp->addIncoming(u.I64(0), cv_rm_from);
-        hp->addIncoming(dh, cv_hit);
-        auto* mp = u.b.CreatePHI(u.i1, 3);
-        mp->addIncoming(km, cv_i64);
-        mp->addIncoming(BTrue(u), cv_rm_from);
-        mp->addIncoming(BFalse(u), cv_hit);
-        elem_v = vp;
-        elem_h = hp;
-        next_miss = mp;
+        elem_v = EmitPhi(u, u.i64,
+                         {{iv, cv_i64}, {nil64, cv_rm_from}, {bcode, cv_hit}});
+        elem_h = EmitPhi(u, u.i64,
+                         {{ih, cv_i64}, {u.I64(0), cv_rm_from}, {dh, cv_hit}});
+        next_miss = EmitPhi(
+            u, u.i1,
+            {{km, cv_i64}, {BTrue(u), cv_rm_from}, {BFalse(u), cv_hit}});
       }
       u.StoreAt(u.i64, elem_v, scratch, ki, alignof(uint64_t), true);
       Val* next_h =
           u.Sel(u.Eq(ki, u.I64(0)), elem_h, EmitHashCombine64(u, kh, elem_h));
       Val* ki1 = u.b.CreateAdd(ki, u.I64(1), "", true);
-      BB* kl_back = u.b.GetInsertBlock();
+      BB* kl_back = CurBB(u);
       ki->addIncoming(ki1, kl_back);
       kh->addIncoming(next_h, kl_back);
       km->addIncoming(next_miss, kl_back);
       Br(u, kl_hdr);
       SetIP(u, kl_done);
-      auto* np = u.b.CreatePHI(u.i1, 3);
-      np->addIncoming(BTrue(u), kl_pre);
-      np->addIncoming(BFalse(u), kl_hdr);
-      np->addIncoming(BTrue(u), kl_null_from);
-      auto* mp2 = u.b.CreatePHI(u.i1, 3);
-      mp2->addIncoming(BFalse(u), kl_pre);
-      mp2->addIncoming(km, kl_hdr);
-      mp2->addIncoming(BFalse(u), kl_null_from);
-      auto* hp2 = u.b.CreatePHI(u.i64, 3);
-      hp2->addIncoming(u.I64(0), kl_pre);
-      hp2->addIncoming(kh, kl_hdr);
-      hp2->addIncoming(u.I64(0), kl_null_from);
-      is_null = np;
-      is_miss = mp2;
-      h_val = hp2;
+      is_null = EmitPhi(
+          u, u.i1,
+          {{BTrue(u), kl_pre}, {BFalse(u), kl_hdr}, {BTrue(u), kl_null_from}});
+      is_miss = EmitPhi(
+          u, u.i1,
+          {{BFalse(u), kl_pre}, {km, kl_hdr}, {BFalse(u), kl_null_from}});
+      h_val =
+          EmitPhi(u, u.i64,
+                  {{u.I64(0), kl_pre}, {kh, kl_hdr}, {u.I64(0), kl_null_from}});
     }
 
     // 2. Bucket lookup + chain walk (skipped on NULL or dict miss).
-    BB* p_pre = u.b.GetInsertBlock();
+    BB* p_pre = CurBB(u);
     BB* p_probe = u.BB(fn, "htc.pr");
     BB* p_hdr = u.BB(fn, "htc.ch");
     BB* p_cmp = u.BB(fn, "htc.cc");
@@ -1040,7 +983,7 @@ bool CodegenBuilder::EmitHtProbeCompositeStage(
     SetIP(u, p_probe);
     Val* bucket = u.And(h_val, mask);
     Val* want_salt =
-        u.b.CreateTrunc(u.LShr(h_val, u.I64(HashSpec::kSaltShift)), u.i16);
+        Trunc(u, u.LShr(h_val, u.I64(HashSpec::kSaltShift)), u.i16);
     Val* head32 = u.LoadAt(u.i32, heads, bucket, alignof(uint32_t), true);
     Val* next_p = load_next();
     Val* salt_p = load_salt();
@@ -1052,7 +995,7 @@ bool CodegenBuilder::EmitHtProbeCompositeStage(
     CBr(u, u.Eq(cur32, nil32), p_emit, p_cmp);
     SetIP(u, p_cmp);
     Val* cur64 = u.Z64(cur32);
-    EmitPrefetch(u, u.b.CreateInBoundsGEP(u.ptr, bptrs_p, cur64), false);
+    EmitPrefetch(u, IGep(u, u.ptr, bptrs_p, cur64), false);
     Val* esalt = u.LoadAt(u.i16, salt_p, cur64, alignof(uint16_t), true);
     Val* eq = u.IfElse(
         u.Eq(esalt, want_salt), "htc.eq",
@@ -1063,15 +1006,11 @@ bool CodegenBuilder::EmitHtProbeCompositeStage(
             tuple_ptrs.push_back(bptr);
           }
           if (is_u128) {
-            Val* off0 = fu(&HtTupleU128Desc::off0);
-            Val* off1 = fu(&HtTupleU128Desc::off1);
-            Val* b0 = u.b.CreateAlignedLoad(
-                u.i64, u.b.CreateInBoundsGEP(u.i8, bptr, off0), llvm::Align(1));
-            Val* b1 = u.b.CreateAlignedLoad(
-                u.i64, u.b.CreateInBoundsGEP(u.i8, bptr, off1), llvm::Align(1));
+            Val* b0 = load_u64_unaligned(bptr, fu(&HtTupleU128Desc::off0));
+            Val* b1 = load_u64_unaligned(bptr, fu(&HtTupleU128Desc::off1));
             return u.Eq(u.Or(u.Xor(u_k0, b0), u.Xor(u_k1, b1)), u.I64(0));
           }
-          BB* eq_pre = u.b.GetInsertBlock();
+          BB* eq_pre = CurBB(u);
           BB* eq_hdr = u.BB(fn, "htc.eh");
           BB* eq_step = u.BB(fn, "htc.es");
           BB* eq_done = u.BB(fn, "htc.ed");
@@ -1084,13 +1023,11 @@ bool CodegenBuilder::EmitHtProbeCompositeStage(
           Val* want_v = u.LoadAt(u.i64, scratch, ek, alignof(uint64_t), true);
           Val* got_v = nullptr;
           if (is_multi) {
-            Val* off = u.Z64(
-                u.LoadAt(u.i32, build_offsets, ek, alignof(uint32_t), true));
-            got_v = u.b.CreateAlignedLoad(
-                u.i64, u.b.CreateInBoundsGEP(u.i8, bptr, off), llvm::Align(1));
+            got_v = load_u64_unaligned(
+                bptr, u.Z64(u.LoadAt(u.i32, build_offsets, ek,
+                                     alignof(uint32_t), true)));
           } else {
-            Val* cp = u.b.CreateInBoundsGEP(u.i8, key_cols,
-                                            u.Mul(ek, u.I64(sizeof(CCol))));
+            Val* cp = IGep(u, u.i8, key_cols, u.Mul(ek, u.I64(sizeof(CCol))));
             Val* cb = u.Z64(u.Load(u.i8, FieldPtr(cp, &CCol::code_bytes), 1));
             got_v = u.IfElse(
                 u.Eq(cb, u.I64(8)), "htc.cg",
@@ -1098,11 +1035,9 @@ bool CodegenBuilder::EmitHtProbeCompositeStage(
                   Val* bp = u.LoadAt(u.ptr, load_bptrs(), cur64, alignof(void*),
                                      true);
                   tuple_ptrs.push_back(bp);
-                  Val* off = u.Z64(
-                      u.Load(u.i32, FieldPtr(cp, &CCol::build_offset), 4));
-                  return u.b.CreateAlignedLoad(
-                      u.i64, u.b.CreateInBoundsGEP(u.i8, bp, off),
-                      llvm::Align(1));
+                  return load_u64_unaligned(
+                      bp, u.Z64(u.Load(u.i32, FieldPtr(cp, &CCol::build_offset),
+                                       4)));
                 },
                 [&]() -> Val* {
                   Val* bc = u.Load(u.ptr, FieldPtr(cp, &CCol::build_codes),
@@ -1112,14 +1047,14 @@ bool CodegenBuilder::EmitHtProbeCompositeStage(
                 });
           }
           Val* ek1 = u.b.CreateAdd(ek, u.I64(1), "", true);
-          BB* eq_from = u.b.GetInsertBlock();
+          BB* eq_from = CurBB(u);
           ek->addIncoming(ek1, eq_from);
           CBr(u, u.Eq(want_v, got_v), eq_hdr, eq_done);
           SetIP(u, eq_done);
           return u.Phi2(u.i1, BTrue(u), eq_hdr, BFalse(u), eq_from);
         },
         [&]() -> Val* { return BFalse(u); });
-    BB* p_cmp_from = u.b.GetInsertBlock();
+    BB* p_cmp_from = CurBB(u);
     CBr(u, eq, p_emit, p_nxt);
     SetIP(u, p_nxt);
     Val* nxt32 = u.LoadAt(u.i32, next_p, cur64, alignof(uint32_t), true);
@@ -1129,56 +1064,41 @@ bool CodegenBuilder::EmitHtProbeCompositeStage(
     // 3. Mode-aware emit via bitmask tests on `mode & 7` (0=inner, 1=semi,
     // 2=anti, 3=na_anti, 4=outer) to avoid keeping 4+ boolean flags spilled.
     SetIP(u, p_emit);
-    auto* match32 = u.b.CreatePHI(u.i32, 3, "htc.m");
-    match32->addIncoming(nil32, p_pre);
-    match32->addIncoming(nil32, p_hdr);
-    match32->addIncoming(cur32, p_cmp_from);
+    Val* match32 =
+        EmitPhi(u, u.i32, {{nil32, p_pre}, {nil32, p_hdr}, {cur32, p_cmp_from}},
+                "htc.m");
     Val* m3 = u.And(mode, u.I64(7));
     auto mode_bit = [&](uint64_t bits) {
-      return u.b.CreateTrunc(u.LShr(u.I64(bits), m3), u.i1);
+      return Trunc(u, u.LShr(u.I64(bits), m3), u.i1);
     };
     Val* is_pair = mode_bit(0b10001ULL);
     Val* found = u.Ne(match32, nil32);
-    Val* emit_null = mode_bit(0b10100ULL);
-    Val* emit_nonnull =
-        u.Sel(found, mode_bit(0b10011ULL), mode_bit(0b11100ULL));
-    Val* keep = u.Sel(is_null, emit_null, emit_nonnull);
-    Val* r32 = u.b.CreateTrunc(r, u.i32);
-    BB* em_pre = u.b.GetInsertBlock();
-    BB* em_w = u.BB(fn, "htc.ew");
-    BB* em_b = u.BB(fn, "htc.eb");
-    BB* em_cont = u.BB(fn, "htc.ec");
-    BB* em_cont_w = u.BB(fn, "htc.ecw");
-    BB* em_j = u.BB(fn, "htc.ej");
-    CBr(u, keep, em_w, em_j);
-    SetIP(u, em_w);
-    u.StoreAt(u.i32, r32, load_out_probe(), out_n, alignof(uint32_t), true);
-    Val* out_n1 = u.b.CreateAdd(out_n, u.I64(1), "", true);
-    CBr(u, is_pair, em_b, em_j);
-    SetIP(u, em_b);
-    u.StoreAt(u.i32, match32, load_out_build(), out_n, alignof(uint32_t), true);
-    CBr(u, found, em_cont, em_j);
-    SetIP(u, em_cont);
-    Val* ocp = track(load_ocp(), ocp_bases);
-    Val* cnext = u.LoadAt(u.i32, load_next(), u.Z64(match32), 4, true);
-    CBr(u, u.And(u.b.CreateIsNotNull(ocp), u.Ne(cnext, nil32)), em_cont_w, em_j,
-        u.UnlikelyWeights());
-    SetIP(u, em_cont_w);
-    Val* occ = track(load_occ(), occ_bases);
-    Val* cc = u.Load(u.i64, occ, alignof(uint64_t));
-    u.Store(u.b.CreateAdd(cc, u.I64(1), "", true), occ);
-    u.StoreAt(u.i32, r32, ocp, cc, alignof(uint32_t), true);
-    Val* ocn = track(load_ocn(), ocn_bases);
-    u.StoreAt(u.i32, cnext, ocn, cc, alignof(uint32_t), true);
-    Br(u, em_j);
-    SetIP(u, em_j);
-    auto* np_out = u.b.CreatePHI(u.i64, 5);
-    np_out->addIncoming(out_n, em_pre);
-    np_out->addIncoming(out_n1, em_w);
-    np_out->addIncoming(out_n1, em_b);
-    np_out->addIncoming(out_n1, em_cont);
-    np_out->addIncoming(out_n1, em_cont_w);
-    return {np_out};
+    Val* keep = u.Sel(is_null, mode_bit(0b10100ULL),
+                      u.Sel(found, mode_bit(0b10011ULL), mode_bit(0b11100ULL)));
+    Val* r32 = Trunc(u, r, u.i32);
+    EmitIfThen(u, keep, "htc.ew", [&] {
+      u.StoreAt(u.i32, r32, load_out_probe(), out_n, alignof(uint32_t), true);
+      EmitIfThen(u, is_pair, "htc.eb", [&] {
+        u.StoreAt(u.i32, match32, load_out_build(), out_n, alignof(uint32_t),
+                  true);
+        EmitIfThen(u, found, "htc.ec", [&] {
+          Val* ocp = track(load_ocp(), ocp_bases);
+          Val* cnext = u.LoadAt(u.i32, load_next(), u.Z64(match32), 4, true);
+          EmitIfThen(
+              u, u.And(IsNotNullP(u, ocp), u.Ne(cnext, nil32)), "htc.ecw",
+              [&] {
+                Val* occ = track(load_occ(), occ_bases);
+                Val* cc = u.Load(u.i64, occ, alignof(uint64_t));
+                u.Store(u.b.CreateAdd(cc, u.I64(1), "", true), occ);
+                u.StoreAt(u.i32, r32, ocp, cc, alignof(uint32_t), true);
+                u.StoreAt(u.i32, cnext, track(load_ocn(), ocn_bases), cc,
+                          alignof(uint32_t), true);
+              },
+              u.UnlikelyWeights());
+        });
+      });
+    });
+    return {u.Sel(keep, u.b.CreateAdd(out_n, u.I64(1), "", true), out_n)};
   };
 
   vector<Val*> res =
@@ -1186,7 +1106,7 @@ bool CodegenBuilder::EmitHtProbeCompositeStage(
                          /*nuw_step=*/true, /*disable_vec_unroll=*/true);
   Ret(u, res[0]);
 
-  if (tier != jit_detail::JitCompileTier::kTierD) {
+  if (tier != JitCompileTier::kTierD) {
     vector<AliasGroup> groups{
         {"desc", {darg}},
         {"heads", {heads}},
@@ -1236,43 +1156,41 @@ struct HtKernelSpec {
   const char* sym;
 };
 
-constexpr std::array<HtKernelSpec, JitHtProbeStage::kKernelCount>
-    kHtKernelSpecs{{
-        {StageProgram::HtLayout::kFlatAoS16, StageProgram::HtProbeOut::kHeads,
-         false, kHtProbeHeadsSym},
-        {StageProgram::HtLayout::kFlatAoS16, StageProgram::HtProbeOut::kPairs,
-         false, kHtProbePairsSym},
-        {StageProgram::HtLayout::kFlatAoS16,
-         StageProgram::HtProbeOut::kFirstHitExpand, false, kHtProbeFirstHitSym},
-        {StageProgram::HtLayout::kDirectArray,
-         StageProgram::HtProbeOut::kFirstHitExpand, false, kHtProbeDirectSym},
-        {StageProgram::HtLayout::kBitset, StageProgram::HtProbeOut::kPairs,
-         false, kHtProbeBitsetSym},
-        {StageProgram::HtLayout::kSingleton, StageProgram::HtProbeOut::kPairs,
-         false, kHtProbeSingletonSym},
-        {StageProgram::HtLayout::kSwiss16, StageProgram::HtProbeOut::kHeads,
-         false, kHtProbeSwiss16Sym},
-        {StageProgram::HtLayout::kFlatAoS16, StageProgram::HtProbeOut::kHeads,
-         true, kHtBuildFlat16Sym},
-        {StageProgram::HtLayout::kFlatAoS16,
-         StageProgram::HtProbeOut::kStarStep, false, kHtProbeStarStepSym},
-        {StageProgram::HtLayout::kDirectArray,
-         StageProgram::HtProbeOut::kStarStep, false, kHtProbeStarDirectSym},
-        {StageProgram::HtLayout::kBitset, StageProgram::HtProbeOut::kStarStep,
-         false, kHtProbeStarBitsetSym},
-        {StageProgram::HtLayout::kSingleton,
-         StageProgram::HtProbeOut::kStarStep, false, kHtProbeStarSingletonSym},
-        {StageProgram::HtLayout::kFlatAoS16, StageProgram::HtProbeOut::kPairs,
-         false, kHtProbeTupleU128Sym},
-        {StageProgram::HtLayout::kFlatAoS16, StageProgram::HtProbeOut::kPairs,
-         false, kHtProbeTupleMultiI64Sym},
-        {StageProgram::HtLayout::kFlatAoS16, StageProgram::HtProbeOut::kPairs,
-         false, kHtProbeTupleCompositeSym},
-    }};
+constexpr array<HtKernelSpec, JitHtProbeStage::kKernelCount> kHtKernelSpecs{{
+    {StageProgram::HtLayout::kFlatAoS16, StageProgram::HtProbeOut::kHeads,
+     false, kHtProbeHeadsSym},
+    {StageProgram::HtLayout::kFlatAoS16, StageProgram::HtProbeOut::kPairs,
+     false, kHtProbePairsSym},
+    {StageProgram::HtLayout::kFlatAoS16,
+     StageProgram::HtProbeOut::kFirstHitExpand, false, kHtProbeFirstHitSym},
+    {StageProgram::HtLayout::kDirectArray,
+     StageProgram::HtProbeOut::kFirstHitExpand, false, kHtProbeDirectSym},
+    {StageProgram::HtLayout::kBitset, StageProgram::HtProbeOut::kPairs, false,
+     kHtProbeBitsetSym},
+    {StageProgram::HtLayout::kSingleton, StageProgram::HtProbeOut::kPairs,
+     false, kHtProbeSingletonSym},
+    {StageProgram::HtLayout::kSwiss16, StageProgram::HtProbeOut::kHeads, false,
+     kHtProbeSwiss16Sym},
+    {StageProgram::HtLayout::kFlatAoS16, StageProgram::HtProbeOut::kHeads, true,
+     kHtBuildFlat16Sym},
+    {StageProgram::HtLayout::kFlatAoS16, StageProgram::HtProbeOut::kStarStep,
+     false, kHtProbeStarStepSym},
+    {StageProgram::HtLayout::kDirectArray, StageProgram::HtProbeOut::kStarStep,
+     false, kHtProbeStarDirectSym},
+    {StageProgram::HtLayout::kBitset, StageProgram::HtProbeOut::kStarStep,
+     false, kHtProbeStarBitsetSym},
+    {StageProgram::HtLayout::kSingleton, StageProgram::HtProbeOut::kStarStep,
+     false, kHtProbeStarSingletonSym},
+    {StageProgram::HtLayout::kFlatAoS16, StageProgram::HtProbeOut::kPairs,
+     false, kHtProbeTupleU128Sym},
+    {StageProgram::HtLayout::kFlatAoS16, StageProgram::HtProbeOut::kPairs,
+     false, kHtProbeTupleMultiI64Sym},
+    {StageProgram::HtLayout::kFlatAoS16, StageProgram::HtProbeOut::kPairs,
+     false, kHtProbeTupleCompositeSym},
+}};
 
-CompiledModPtr EmitHtProbeKernelModule(uint8_t kernel,
-                                       jit_detail::JitCompileTier tier) {
-  if (jit_detail::IsJitProcessExiting()) return nullptr;
+CompiledModPtr EmitHtProbeKernelModule(uint8_t kernel, JitCompileTier tier) {
+  if (IsJitProcessExiting()) return nullptr;
   if (kernel >= JitHtProbeStage::kKernelCount) return nullptr;
   const HtKernelSpec& spec = kHtKernelSpecs[kernel];
   InitializeLlvm();
@@ -1296,7 +1214,7 @@ CompiledModPtr EmitHtProbeKernelModule(uint8_t kernel,
 }
 
 constexpr auto kHtKernelSyms = [] {
-  std::array<const char*, JitHtProbeStage::kKernelCount> syms{};
+  array<const char*, JitHtProbeStage::kKernelCount> syms{};
   for (size_t k = 0; k < syms.size(); ++k) syms[k] = kHtKernelSpecs[k].sym;
   return syms;
 }();
@@ -1306,13 +1224,12 @@ constexpr auto kHtKernelSyms = [] {
 // compiles a single kernel in a few ms instead of O2's ~138ms monolithic pass.
 LazyKernelFamily& HtProbeKernels() {
   // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
-  static auto* const family =
-      new LazyKernelFamily(kHtKernelSyms, EmitHtProbeKernelModule,
-                           jit_detail::JitCompileTier::kTierA);
+  static auto* const family = new LazyKernelFamily(
+      kHtKernelSyms, EmitHtProbeKernelModule, JitCompileTier::kTierA);
   return *family;
 }
 }  // namespace
-std::optional<JitHtProbeStage> JitHtProbeStage::Lookup(Kernel kernel) noexcept {
+optional<JitHtProbeStage> JitHtProbeStage::Lookup(Kernel kernel) noexcept {
   const auto k = static_cast<uint8_t>(kernel);
   CompiledModPtr handle = HtProbeKernels().Lookup(k);
   void* fn = handle ? handle->Lookup<void*>(HtProbeKernels().Sym(k)) : nullptr;
@@ -1320,7 +1237,7 @@ std::optional<JitHtProbeStage> JitHtProbeStage::Lookup(Kernel kernel) noexcept {
   return JitHtProbeStage(std::move(handle), kernel, fn);
 }
 
-std::optional<JitHtProbeStage> JitHtProbeStage::Acquire(
+optional<JitHtProbeStage> JitHtProbeStage::Acquire(
     Kernel kernel, bool allow_async_compile) noexcept {
   const auto k = static_cast<uint8_t>(kernel);
   CompiledModPtr handle = HtProbeKernels().Acquire(k, allow_async_compile);
@@ -1329,10 +1246,10 @@ std::optional<JitHtProbeStage> JitHtProbeStage::Acquire(
   return JitHtProbeStage(std::move(handle), kernel, fn);
 }
 #else
-std::optional<JitHtProbeStage> JitHtProbeStage::Lookup(Kernel) noexcept {
+optional<JitHtProbeStage> JitHtProbeStage::Lookup(Kernel) noexcept {
   return std::nullopt;
 }
-std::optional<JitHtProbeStage> JitHtProbeStage::Acquire(Kernel, bool) noexcept {
+optional<JitHtProbeStage> JitHtProbeStage::Acquire(Kernel, bool) noexcept {
   return std::nullopt;
 }
 #endif
@@ -1354,6 +1271,18 @@ bool TryRunProbeDesc(void* fn, bool match, const Pin& pin, size_t rows,
 }
 #endif
 enum class CompositeKeyStatus : uint8_t { kOk, kNull, kMiss, kCorrupt };
+HtTupleCommonDesc MakeTupleCommonDesc(
+    JitHtProbeStage::CompositeMode mode, const uint32_t* heads,
+    const uint32_t* next, const uint16_t* salt,
+    const uint8_t* const* build_ptrs, size_t mask, const uint32_t* sel,
+    size_t begin, size_t count, uint32_t* out_probe, uint32_t* out_build,
+    uint32_t* out_cont_probe, uint32_t* out_cont_next,
+    uint64_t* ccnt) noexcept {
+  return {U64(mode),     heads,     next,      salt,
+          build_ptrs,    mask,      sel,       begin,
+          begin + count, out_probe, out_build, out_cont_probe,
+          out_cont_next, ccnt};
+}
 uint64_t LoadUnalignedU64(const uint8_t* p) noexcept {
   uint64_t v = 0;
   std::memcpy(&v, p, sizeof(v));
@@ -1505,7 +1434,7 @@ size_t JitHtProbeStage::ProbeDirectArrayPairs(
   size_t n = 0;
   if (TryRunProbeDesc(fn_, kernel_ == Kernel::kDirectFirstHit, pin_, count,
                       HtProbeDesc{.table = heads,
-                                  .param0 = static_cast<uint64_t>(min_key),
+                                  .param0 = U64(min_key),
                                   .param1 = span_minus_1,
                                   .entries = entries,
                                   .keys = keys,
@@ -1535,7 +1464,7 @@ size_t JitHtProbeStage::ProbeBitset(const uint64_t* bits, int64_t min_key,
   size_t n = 0;
   if (TryRunProbeDesc(fn_, kernel_ == Kernel::kBitset, pin_, count,
                       HtProbeDesc{.table = bits,
-                                  .param0 = static_cast<uint64_t>(min_key),
+                                  .param0 = U64(min_key),
                                   .param1 = span_minus_1,
                                   .keys = keys,
                                   .begin = begin,
@@ -1557,7 +1486,7 @@ size_t JitHtProbeStage::ProbeSingletonPairs(
 #ifdef TINYLAMB_HAS_LLVM
   size_t n = 0;
   if (TryRunProbeDesc(fn_, kernel_ == Kernel::kSingleton, pin_, count,
-                      HtProbeDesc{.param0 = static_cast<uint64_t>(skey),
+                      HtProbeDesc{.param0 = U64(skey),
                                   .param1 = srow,
                                   .keys = keys,
                                   .begin = begin,
@@ -1608,7 +1537,7 @@ void JitHtProbeStage::InsertBuildFlatAoS16(
 #ifdef TINYLAMB_HAS_LLVM
   if (fn_ != nullptr && kernel_ == Kernel::kInsertBuildFlat16) {
     pin_->RecordExecution(end - begin);
-    std::array<uint64_t, 3> meta{0, 0, SIZE_MAX};
+    array<uint64_t, 3> meta{0, 0, SIZE_MAX};
     const HtInsertBuildDesc desc{slots,      mask, entries, flat_keys,
                                  begin,      end,  limit,   dedup ? 1ULL : 0ULL,
                                  meta.data()};
@@ -1671,20 +1600,9 @@ size_t JitHtProbeStage::ProbeTupleU128(
     return 0;
   }
   uint64_t ccnt = 0;
-  const HtTupleCommonDesc c{static_cast<uint64_t>(mode),
-                            heads,
-                            next,
-                            salt,
-                            build_ptrs,
-                            mask,
-                            sel,
-                            begin,
-                            begin + count,
-                            out_probe,
-                            out_build,
-                            out_cont_probe,
-                            out_cont_next,
-                            &ccnt};
+  const HtTupleCommonDesc c = MakeTupleCommonDesc(
+      mode, heads, next, salt, build_ptrs, mask, sel, begin, count, out_probe,
+      out_build, out_cont_probe, out_cont_next, &ccnt);
 #ifdef TINYLAMB_HAS_LLVM
   size_t n = 0;
   if (TryRunProbeDesc(fn_, kernel_ == Kernel::kTupleU128, pin_, count,
@@ -1700,8 +1618,8 @@ size_t JitHtProbeStage::ProbeTupleU128(
         if (BitmapBit(null0, pr) || BitmapBit(null1, pr)) {
           return CompositeKeyStatus::kNull;
         }
-        k0 = static_cast<uint64_t>(col0[pr]);
-        k1 = static_cast<uint64_t>(col1[pr]);
+        k0 = U64(col0[pr]);
+        k1 = U64(col1[pr]);
         *h = HashCombine64(HashInt64(col0[pr]), HashInt64(col1[pr]));
         return CompositeKeyStatus::kOk;
       },
@@ -1723,22 +1641,11 @@ size_t JitHtProbeStage::ProbeTupleMultiInt64(
     SetOpt(out_cont_count, size_t{0});
     return 0;
   }
-  std::array<uint64_t, kMaxCompositeKeys> scratch{};
+  array<uint64_t, kMaxCompositeKeys> scratch{};
   uint64_t ccnt = 0;
-  const HtTupleCommonDesc c{static_cast<uint64_t>(mode),
-                            heads,
-                            next,
-                            salt,
-                            build_ptrs,
-                            mask,
-                            sel,
-                            begin,
-                            begin + count,
-                            out_probe,
-                            out_build,
-                            out_cont_probe,
-                            out_cont_next,
-                            &ccnt};
+  const HtTupleCommonDesc c = MakeTupleCommonDesc(
+      mode, heads, next, salt, build_ptrs, mask, sel, begin, count, out_probe,
+      out_build, out_cont_probe, out_cont_next, &ccnt);
 #ifdef TINYLAMB_HAS_LLVM
   size_t n = 0;
   if (TryRunProbeDesc(fn_, kernel_ == Kernel::kTupleMultiInt64, pin_, count,
@@ -1756,7 +1663,7 @@ size_t JitHtProbeStage::ProbeTupleMultiInt64(
             return CompositeKeyStatus::kNull;
           }
           const int64_t v = cols[k][pr];
-          scratch[k] = static_cast<uint64_t>(v);
+          scratch[k] = U64(v);
           const uint64_t hk = HashInt64(v);
           *h = k == 0 ? hk : HashCombine64(*h, hk);
         }
@@ -1788,22 +1695,11 @@ size_t JitHtProbeStage::ProbeTupleComposite(
     const uint8_t cb = key_cols[k].code_bytes;
     if (cb != 1 && cb != 2 && cb != 4 && cb != 8) return SIZE_MAX;
   }
-  std::array<uint64_t, kMaxCompositeKeys> scratch{};
+  array<uint64_t, kMaxCompositeKeys> scratch{};
   uint64_t ccnt = 0;
-  const HtTupleCommonDesc c{static_cast<uint64_t>(mode),
-                            heads,
-                            next,
-                            salt,
-                            build_ptrs,
-                            mask,
-                            sel,
-                            begin,
-                            begin + count,
-                            out_probe,
-                            out_build,
-                            out_cont_probe,
-                            out_cont_next,
-                            &ccnt};
+  const HtTupleCommonDesc c = MakeTupleCommonDesc(
+      mode, heads, next, salt, build_ptrs, mask, sel, begin, count, out_probe,
+      out_build, out_cont_probe, out_cont_next, &ccnt);
 #ifdef TINYLAMB_HAS_LLVM
   size_t n = 0;
   if (TryRunProbeDesc(
@@ -1824,7 +1720,7 @@ size_t JitHtProbeStage::ProbeTupleComposite(
           uint64_t ev = 0, eh = 0;
           if (col.code_bytes == 8) {
             const int64_t v = static_cast<const int64_t*>(col.data)[pr];
-            ev = static_cast<uint64_t>(v);
+            ev = U64(v);
             eh = is_miss ? 0ULL : HashInt64(v);
           } else {
             const uint32_t raw =

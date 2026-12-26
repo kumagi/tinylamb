@@ -24,9 +24,8 @@ optional<JitInt64Kernels> JitInt64Kernels::LookupSortStage(
 #else
 namespace {
 
-string BuildSortCacheKey(span<const JitSortKeySpec> keys,
-                         jit_detail::JitCompileTier tier, uint16_t prefer_w,
-                         bool include_row_offsets = true) {
+string BuildSortCacheKey(span<const JitSortKeySpec> keys, JitCompileTier tier,
+                         uint16_t prefer_w, bool include_row_offsets = true) {
   string key = string(include_row_offsets ? "SK;t=" : "SC;t=") + Str(tier) +
                ";no=" + (IsJitOptDisabled() ? '1' : '0') +
                ";pw=" + static_cast<char>('0' + PreferWidthCacheTag(prefer_w)) +
@@ -143,7 +142,7 @@ span<const SortWord> SortWordsOf(JitSortKeyKind kind) {
   return {};
 }
 Val* EmitSortWord(IrUnit& u, const SortWord& w, Val* cell) {
-  Val* p = u.b.CreateInBoundsGEP(u.i8, cell, u.I64(w.offset));
+  Val* p = IGep(u, u.i8, cell, u.I64(w.offset));
   Val* v = u.Load(w.is_i32 ? u.i32 : u.i64, p, 1);
   return w.is_i32 ? v : EmitSortable64(u, w.order, v);
 }
@@ -164,14 +163,13 @@ struct SortKeySink {
     BB* written = u.BB(fn, "sk.sc");
     CBr(u, store, write, written);
     SetIP(u, write);
-    u.b.CreateAlignedStore(EmitBigEndian(u, v),
-                           u.b.CreateInBoundsGEP(u.i8, dst, off),
+    u.b.CreateAlignedStore(EmitBigEndian(u, v), IGep(u, u.i8, dst, off),
                            llvm::Align(1));
     Br(u, written);
     SetIP(u, written);
     if (fence == nullptr) return state;
-    Val* f = EmitBigEndian(
-        u, u.Load(v->getType(), u.b.CreateInBoundsGEP(u.i8, fence, off), 1));
+    Val* f =
+        EmitBigEndian(u, u.Load(v->getType(), IGep(u, u.i8, fence, off), 1));
     Val* cmp =
         u.Sel(u.Ult(v, f), I8(u, 1), u.Sel(u.Ult(f, v), I8(u, 2), I8(u, 0)));
     return u.Sel(u.Eq(state, I8(u, 0)), cmp, state);
@@ -192,11 +190,11 @@ SortKeyStepState EmitSortStepIf(IrUnit& u, LFn* fn, Val* cond, const char* tag,
   CBr(u, cond, tb, fb);
   SetIP(u, tb);
   const SortKeyStepState t = then_fn();
-  BB* t_end = u.b.GetInsertBlock();
+  BB* t_end = CurBB(u);
   Br(u, done);
   SetIP(u, fb);
   const SortKeyStepState f = else_fn();
-  BB* f_end = u.b.GetInsertBlock();
+  BB* f_end = CurBB(u);
   Br(u, done);
   SetIP(u, done);
   return {u.Phi2(u.i8, t.state, t_end, f.state, f_end),
@@ -206,7 +204,7 @@ SortKeyStepState EmitSortStepIf(IrUnit& u, LFn* fn, Val* cond, const char* tag,
 // One key's encoding parameters: constants when the keys are unrolled, loads
 // from the key table when one body serves every key.
 struct SortKeyIr {
-  std::optional<JitSortKeyKind> fixed_kind;
+  optional<JitSortKeyKind> fixed_kind;
   Val *index, *kind, *ascending, *nulls_first, *nullable;
   Val *payload, *stride, *null_bit, *row_off, *key_off;
 
@@ -225,7 +223,7 @@ struct SortKeyIr {
         static_cast<uint32_t>(key_off)};
   }
   template <typename Get>
-  static SortKeyIr From(IrUnit& u, std::optional<JitSortKeyKind> kind, Val* k,
+  static SortKeyIr From(IrUnit& u, optional<JitSortKeyKind> kind, Val* k,
                         Get&& get) {
     auto flag = [&](size_t i) { return u.Ne(get(i), u.I64(0)); };
     return {kind,   k,      get(0), flag(1), flag(2), flag(3),
@@ -245,7 +243,7 @@ SortKeyStepState EmitSortKey(const SortKeySink& sink, const SortKeyIr& key,
   LFn* fn = sink.fn;
   const auto* fixed_payload = llvm::dyn_cast<llvm::ConstantInt>(key.payload);
   auto is_kind = [&](JitSortKeyKind k) {
-    return u.Eq(key.kind, u.I64(static_cast<uint64_t>(k)));
+    return u.Eq(key.kind, u.I64(U64(k)));
   };
   Val* is_var = u.Or(is_kind(kVarChar), is_kind(kBytes));
   st = EmitSortStepIf(
@@ -281,9 +279,9 @@ SortKeyStepState EmitSortKey(const SortKeySink& sink, const SortKeyIr& key,
     const uint64_t n = fixed_payload->getZExtValue();
     for (uint64_t pos = 0; pos < n;) {
       const uint64_t w = std::min<uint64_t>(8U, std::bit_floor(n - pos));
-      s.state = sink.Put(
-          u.b.CreateSExt(pad, u.b.getIntNTy(static_cast<unsigned>(w * 8U))),
-          u.Add(off, u.I64(pos)), s.state);
+      s.state =
+          sink.Put(SExt(u, pad, u.b.getIntNTy(static_cast<unsigned>(w * 8U))),
+                   u.Add(off, u.I64(pos)), s.state);
       pos += w;
     }
     return s;
@@ -304,9 +302,9 @@ SortKeyStepState EmitSortKey(const SortKeySink& sink, const SortKeyIr& key,
     if (fixed_payload != nullptr && fixed_payload->isZero()) return s;
     Val* data = u.IfElse(
         u.Ule(len, u.I64(StringSlice::kInlineLimit)), "sk.sp",
-        [&]() -> Val* { return u.b.CreateInBoundsGEP(u.i8, cell, u.I64(4)); },
+        [&]() -> Val* { return IGep(u, u.i8, cell, u.I64(4)); },
         [&]() -> Val* {
-          return u.Load(u.ptr, u.b.CreateInBoundsGEP(u.i8, cell, u.I64(8)), 1);
+          return u.Load(u.ptr, IGep(u, u.i8, cell, u.I64(8)), 1);
         });
     // Bytes [0, 12) are readable for inline (zero-padded) and heap strings
     // alike.
@@ -316,7 +314,7 @@ SortKeyStepState EmitSortKey(const SortKeySink& sink, const SortKeyIr& key,
     // A byte loop avoids unrolling nested compare/tie-break diamonds.
     return bytes("sk.sl", s, [&](Val* b, SortKeyStepState n) {
       auto load = [&]() -> Val* {
-        return u.Load(u.i8, u.b.CreateInBoundsGEP(u.i8, data, b), 1);
+        return u.Load(u.i8, IGep(u, u.i8, data, b), 1);
       };
       Val* in_range = u.Ult(b, len);
       Val* ch = readable ? load()
@@ -347,18 +345,17 @@ SortKeyStepState EmitSortKey(const SortKeySink& sink, const SortKeyIr& key,
         auto* state = llvm::PHINode::Create(u.i8, 8, "sk.sst", done);
         auto* tb = llvm::PHINode::Create(u.i8, 8, "sk.stb", done);
         auto* sw = u.b.CreateSwitch(key.kind, done, kKinds.size());
-        state->addIncoming(st.state, u.b.GetInsertBlock());
-        tb->addIncoming(st.row_tb, u.b.GetInsertBlock());
+        state->addIncoming(st.state, CurBB(u));
+        tb->addIncoming(st.row_tb, CurBB(u));
         size_t k = 0;
         for (const size_t end : kArmEnd) {
           BB* arm = u.BB(fn, "sk.arm");
           SetIP(u, arm);
           const JitSortKeyKind kind = kKinds[k];
-          for (; k < end; ++k)
-            sw->addCase(u.b.getInt64(static_cast<uint64_t>(kKinds[k])), arm);
+          for (; k < end; ++k) sw->addCase(u.I64(U64(kKinds[k])), arm);
           const SortKeyStepState s = put_value(kind);
-          state->addIncoming(s.state, u.b.GetInsertBlock());
-          tb->addIncoming(s.row_tb, u.b.GetInsertBlock());
+          state->addIncoming(s.state, CurBB(u));
+          tb->addIncoming(s.row_tb, CurBB(u));
           Br(u, done);
         }
         SetIP(u, done);
@@ -374,8 +371,7 @@ bool IsSimdFixed8SortKey(const JitSortKeySpec& spec) noexcept {
 namespace jit_detail {
 bool CodegenBuilder::EmitSortStage(
     span<const JitSortKeySpec> keys, const SortKeyLayout& layout,
-    JitInt64Kernels::Impl::SortStageVariant variant,
-    jit_detail::JitCompileTier tier) {
+    JitInt64Kernels::Impl::SortStageVariant variant, JitCompileTier tier) {
   using enum JitInt64Kernels::Impl::SortStageVariant;
   using Desc = JitInt64Kernels::Impl::SortColDesc;
   if (!layout.Valid() || keys.size() != layout.key_count) return false;
@@ -389,7 +385,7 @@ bool CodegenBuilder::EmitSortStage(
   const bool table_driven = keys.size() >= 3U;
   llvm::GlobalVariable* table = nullptr;
   if (table_driven) {
-    std::vector<llvm::Constant*> rows;
+    vector<llvm::Constant*> rows;
     for (size_t k = 0; k < keys.size(); ++k) {
       const auto enc = SortKeyIr::Encode(keys[k], layout.offsets[k]);
       rows.push_back(llvm::ConstantDataArray::get(*u.ctx, enc));
@@ -406,8 +402,7 @@ bool CodegenBuilder::EmitSortStage(
                            [&](size_t i) -> Val* { return u.I64(enc[i]); });
   };
   auto table_key = [&](Val* k) {
-    Val* row = u.b.CreateInBoundsGEP(u.i32, table,
-                                     u.Mul(k, u.I64(SortKeyIr::kFields)));
+    Val* row = IGep(u, u.i32, table, u.Mul(k, u.I64(SortKeyIr::kFields)));
     return SortKeyIr::From(u, std::nullopt, k, [&](size_t i) -> Val* {
       return u.Z64(u.LoadAt(u.i32, row, u.I64(i), alignof(uint32_t), true));
     });
@@ -432,7 +427,7 @@ bool CodegenBuilder::EmitSortStage(
       src.vals.push_back(u.LoadAt(u.ptr, src.val_arr, u.I64(k), 8));
       src.nulls.push_back(keys[k].nullable
                               ? u.IfElse(
-                                    u.b.CreateIsNull(src.null_arr), "sk.hn",
+                                    IsNullP(u, src.null_arr), "sk.hn",
                                     [&]() -> Val* { return null_ptr; },
                                     [&]() -> Val* {
                                       return u.LoadAt(u.ptr, src.null_arr,
@@ -444,28 +439,24 @@ bool CodegenBuilder::EmitSortStage(
   };
   // `(cell, is_null)` of `key` in physical row `phys`.
   auto resolve = [&](const Source& src, const SortKeyIr& key, Val* phys,
-                     Val* row_null) -> std::pair<Val*, Val*> {
-    Val* untyped =
-        u.Eq(key.kind, u.I64(static_cast<uint64_t>(JitSortKeyKind::kNull)));
+                     Val* row_null) -> pair<Val*, Val*> {
+    Val* untyped = u.Eq(key.kind, u.I64(U64(JitSortKeyKind::kNull)));
     Val* maybe_null = u.And(key.nullable, u.Not(untyped));
     if (src.row != nullptr) {
       Val* bit_null = u.IfElse(
           maybe_null, "sk.rn",
           [&]() -> Val* {
-            Val* byte =
-                u.Load(u.i8,
-                       u.b.CreateInBoundsGEP(u.i8, src.row,
-                                             u.LShr(key.null_bit, u.I64(3))),
-                       1);
-            return u.b.CreateTrunc(
-                u.LShr(u.Z64(byte), u.And(key.null_bit, u.I64(7))), u.i1);
+            Val* byte = u.Load(
+                u.i8, IGep(u, u.i8, src.row, u.LShr(key.null_bit, u.I64(3))),
+                1);
+            return Trunc(u, u.LShr(u.Z64(byte), u.And(key.null_bit, u.I64(7))),
+                         u.i1);
           },
           [&]() -> Val* { return BFalse(u); });
-      return {u.b.CreateGEP(u.i8, src.row, key.row_off),
-              u.Or(untyped, bit_null)};
+      return {Gep(u, u.i8, src.row, key.row_off), u.Or(untyped, bit_null)};
     }
     auto flag = [&](Val* mask) {
-      return u.b.CreateTrunc(u.LShr(mask, key.index), u.i1);
+      return Trunc(u, u.LShr(mask, key.index), u.i1);
     };
     const auto* fixed = llvm::dyn_cast<llvm::ConstantInt>(key.index);
     const bool hoisted = fixed != nullptr && !src.vals.empty();
@@ -478,7 +469,7 @@ bool CodegenBuilder::EmitSortStage(
             bm = src.nulls[fixed->getZExtValue()];
           } else {
             bm = u.IfElse(
-                u.b.CreateIsNull(src.null_arr), "sk.cna",
+                IsNullP(u, src.null_arr), "sk.cna",
                 [&]() -> Val* { return null_ptr; },
                 [&]() -> Val* {
                   return u.LoadAt(u.ptr, src.null_arr, key.index, 8);
@@ -498,23 +489,32 @@ bool CodegenBuilder::EmitSortStage(
         });
     Val* off =
         u.Sel(u.Or(is_const, is_null), u.I64(0), u.Mul(phys, key.stride));
-    return {u.b.CreateGEP(u.i8, base, off), is_null};
+    return {Gep(u, u.i8, base, off), is_null};
   };
   auto step_key = [&](LFn* fn, const Source& src, const SortKeyIr& key,
                       Val* phys, Val* row_null, Val* dst, Val* fence,
                       SortKeyStepState st) {
     const auto [cell, is_null] = resolve(src, key, phys, row_null);
-    const SortKeySink sink{u, fn, dst,
-                           fencing ? u.b.CreateIsNotNull(dst) : nullptr, fence};
+    const SortKeySink sink{u, fn, dst, fencing ? IsNotNullP(u, dst) : nullptr,
+                           fence};
     return EmitSortKey(sink, key, cell, is_null, st, layout.has_variable_len);
   };
-  auto private_fn = [&](const char* name, llvm::ArrayRef<Ty*> args) {
+  auto private_fn = [&](const char* name, llvm::ArrayRef<Ty*> args,
+                        bool preserve_most = false) {
     LFn* fn = u.CreateFn(u.i64, args, name, LFn::PrivateLinkage,
                          /*noalias=*/{}, /*readonly=*/{0}, /*writeonly=*/{1},
                          /*nocapture=*/{0, 1});
-    fn->addFnAttr(llvm::Attribute::NoUnwind);
-    fn->addFnAttr(llvm::Attribute::WillReturn);
-    fn->addFnAttr(llvm::Attribute::NoInline);
+    fn->addFnAttr(Attr::NoUnwind);
+    fn->addFnAttr(Attr::WillReturn);
+    fn->addFnAttr(Attr::NoInline);
+#if defined(__clang__) && (defined(__x86_64__) || defined(__aarch64__))
+    if (preserve_most && tier != JitCompileTier::kTierD) {
+      fn->setCallingConv(llvm::CallingConv::PreserveMost);
+    }
+#else
+    (void)preserve_most;
+    (void)tier;
+#endif
     u.Entry(fn);
     return fn;
   };
@@ -523,14 +523,8 @@ bool CodegenBuilder::EmitSortStage(
   // never compete with the row loop's.
   LFn* key_fn = nullptr;
   if (table_driven) {
-    key_fn = private_fn("tinylamb_sort_enc_key", {u.ptr, u.ptr, u.i64, u.i64});
-#if defined(__clang__) && (defined(__x86_64__) || defined(__aarch64__))
-    if (tier != jit_detail::JitCompileTier::kTierD) {
-      key_fn->setCallingConv(llvm::CallingConv::PreserveMost);
-    }
-#else
-    (void)tier;
-#endif
+    key_fn = private_fn("tinylamb_sort_enc_key", {u.ptr, u.ptr, u.i64, u.i64},
+                        /*preserve_most=*/true);
     Val* packed = key_fn->getArg(3);
     auto bits = [&](uint64_t shift, uint64_t mask) {
       return u.And(u.LShr(packed, u.I64(shift)), u.I64(mask));
@@ -541,8 +535,7 @@ bool CodegenBuilder::EmitSortStage(
         key_fn, src, table_key(bits(0, UINT32_MAX)), key_fn->getArg(2),
         u.Ne(bits(32, 1), u.I64(0)), key_fn->getArg(1),
         fencing ? DescField(key_fn->getArg(0), &Desc::fence_key) : nullptr,
-        {u.b.CreateTrunc(bits(34, 3), u.i8),
-         u.b.CreateTrunc(bits(33, 1), u.i8)});
+        {Trunc(u, bits(34, 3), u.i8), Trunc(u, bits(33, 1), u.i8)});
     Ret(u, u.Or(u.Z64(st.state), u.Shl(u.Z64(st.row_tb), u.I64(8))));
   }
   // Encodes one row. `after_key(k, state)` may leave the function early.
@@ -567,16 +560,16 @@ bool CodegenBuilder::EmitSortStage(
               key_fn, {src.row ? src.row : src.desc, dst, phys, packed});
           call->setCallingConv(key_fn->getCallingConv());
           Val* r = call;
-          const SortKeyStepState n{u.b.CreateTrunc(r, u.i8),
-                                   u.b.CreateTrunc(u.LShr(r, u.I64(8)), u.i8)};
+          const SortKeyStepState n{Trunc(u, r, u.i8),
+                                   Trunc(u, u.LShr(r, u.I64(8)), u.i8)};
           after_key(n);
           return {n.state, n.row_tb};
         });
     return {res[0], res[1]};
   };
 
-  const auto feats = jit_detail::TryGetHostTargetFeaturesLE();
-  const unsigned w = feats ? jit_detail::SimdLaneWidth64(*feats) : 1U;
+  const auto feats = TryGetHostTargetFeaturesLE();
+  const unsigned w = feats ? SimdLaneWidth64(*feats) : 1U;
   const bool simd = w >= 2U && keys.size() == 1U && layout.key_width == 8U &&
                     IsSimdFixed8SortKey(keys[0]);
   auto image_of = [&](Val* raw) {
@@ -592,46 +585,44 @@ bool CodegenBuilder::EmitSortStage(
                                       LFn::ExternalLinkage, /*noalias=*/{2},
                                       /*readonly=*/{1}, /*writeonly=*/{2},
                                       /*nocapture=*/{1, 2});
-    fn->addFnAttr(llvm::Attribute::NoUnwind);
-    fn->addFnAttr(llvm::Attribute::WillReturn);
-    fn->addParamAttr(0, llvm::Attribute::NoUndef);
+    fn->addFnAttr(Attr::NoUnwind);
+    fn->addFnAttr(Attr::WillReturn);
+    fn->addParamAttr(0, Attr::NoUndef);
     if (!from_rows)
-      jit_detail::SetParamNonNullAlignDeref(fn, 1, alignof(void*),
-                                            sizeof(Desc));
+      SetParamNonNullAlignDeref(fn, 1, alignof(void*), sizeof(Desc));
     return fn;
   };
   // `(phys, row_null)` of input row `i`.
-  auto physical = [&](Val* selection, Val* i) -> std::pair<Val*, Val*> {
+  auto physical = [&](Val* selection, Val* i) -> pair<Val*, Val*> {
     Val* phys = u.IfElse(
-        u.b.CreateIsNull(selection), "sk.sel", [&]() -> Val* { return i; },
+        IsNullP(u, selection), "sk.sel", [&]() -> Val* { return i; },
         [&]() -> Val* { return u.Z64(u.LoadAt(u.i32, selection, i, 4)); });
-    return {phys, u.And(u.b.CreateIsNotNull(selection),
+    return {phys, u.And(IsNotNullP(u, selection),
                         u.Eq(phys, u.I64(uint64_t{kNullRowIndex})))};
   };
   // Runs `body(vec_end)` when the only column is dense, returning the first
   // scalar row and `body`'s result (or `init`).
   auto dense_prefix = [&](LFn* fn, Val* count, Val* dense, Val* init,
-                          auto&& body) -> std::pair<Val*, Val*> {
-    BB* pre = u.b.GetInsertBlock();
+                          auto&& body) -> pair<Val*, Val*> {
+    BB* pre = CurBB(u);
     BB* vec = u.BB(fn, "sk.vec");
     BB* rest = u.BB(fn, "sk.rest");
     CBr(u, dense, vec, rest);
     SetIP(u, vec);
     Val* vec_end = u.And(count, u.I64(~uint64_t{w - 1U}));
     Val* r = body(vec_end);
-    BB* vec_done = u.b.GetInsertBlock();
+    BB* vec_done = CurBB(u);
     Br(u, rest);
     SetIP(u, rest);
     return {u.Phi2(u.i64, u.I64(0), pre, vec_end, vec_done),
             u.Phi2(u.i64, init, pre, r, vec_done)};
   };
   auto dense_column = [&](Val* desc) {
-    return u.And(u.b.CreateIsNull(DescField(desc, &Desc::selection)),
+    return u.And(IsNullP(u, DescField(desc, &Desc::selection)),
                  u.Eq(DescField(desc, &Desc::const_mask), u.I64(0)));
   };
   auto store_images = [&](Val* image, Val* out_keys, Val* i) {
-    u.b.CreateAlignedStore(EmitBigEndian(u, image),
-                           u.b.CreateInBoundsGEP(u.i64, out_keys, i),
+    u.b.CreateAlignedStore(EmitBigEndian(u, image), IGep(u, u.i64, out_keys, i),
                            llvm::Align(1));
   };
 
@@ -645,9 +636,7 @@ bool CodegenBuilder::EmitSortStage(
     Val *count = fn->getArg(0), *in = fn->getArg(1), *out_keys = fn->getArg(2);
     BB* bad_row = from_rows ? u.BB(fn, "snr.nullrow") : nullptr;
     auto require_row = [&](Val* missing) {
-      BB* ok = u.BB(fn, "snr.ok");
-      CBr(u, missing, bad_row, ok, u.UnlikelyWeights());
-      SetIP(u, ok);
+      EmitBailIf(fn, missing, bad_row, "snr.ok");
     };
     const Source cols = from_rows ? Source{} : columns_of(in);
     Val* start = u.I64(0);
@@ -668,12 +657,11 @@ bool CodegenBuilder::EmitSortStage(
                                               u.Sel(u.Ult(q, count), q, i), 8),
                                      false);
                         Val* rows = EmitLaneLoad(w, u.ptr, in, i);
-                        require_row(u.b.CreateOrReduce(u.b.CreateIsNull(rows)));
-                        raw = llvm::PoisonValue::get(
-                            llvm::FixedVectorType::get(u.i64, w));
+                        require_row(OrRed(u, IsNullP(u, rows)));
+                        raw = llvm::PoisonValue::get(VecTy(u.i64, w));
                         for (unsigned k = 0; k < w; ++k) {
-                          Val* cell = u.b.CreateGEP(
-                              u.i8, u.b.CreateExtractElement(rows, u.I64(k)),
+                          Val* cell = Gep(
+                              u, u.i8, u.b.CreateExtractElement(rows, u.I64(k)),
                               u.I64(keys[0].row_byte_offset));
                           raw = u.b.CreateInsertElement(
                               raw, u.Load(u.i64, cell, 1), u.I64(k));
@@ -695,13 +683,12 @@ bool CodegenBuilder::EmitSortStage(
           Val *phys = i, *row_null = BFalse(u);
           if (from_rows) {
             src.row = u.LoadAt(u.ptr, in, i, 8);
-            require_row(u.b.CreateIsNull(src.row));
+            require_row(IsNullP(u, src.row));
           } else {
             std::tie(phys, row_null) =
                 physical(DescField(in, &Desc::selection), i);
           }
-          Val* dst =
-              u.b.CreateGEP(u.i8, out_keys, u.Mul(i, u.I64(layout.key_width)));
+          Val* dst = Gep(u, u.i8, out_keys, u.Mul(i, u.I64(layout.key_width)));
           return {encode_row(fn, src, phys, row_null, dst, nullptr, s[0],
                              [](const SortKeyStepState&) {})
                       .row_tb};
@@ -730,7 +717,7 @@ bool CodegenBuilder::EmitSortStage(
   };
   auto emit_fence_row = [&](LFn* fn, const Source& src, const Fence& fence,
                             Val* dst, Val* phys,
-                            Val* row_null) -> std::pair<Val*, Val*> {
+                            Val* row_null) -> pair<Val*, Val*> {
     BB* accept = u.BB(fn, "sf.acc");
     BB* done = u.BB(fn, "sf.done");
     auto* tb = llvm::PHINode::Create(u.i8, 0, "sf.tb", accept);
@@ -741,7 +728,7 @@ bool CodegenBuilder::EmitSortStage(
           // Later keys cannot change a decided comparison.
           BB* undecided = u.BB(fn, "sf.nr");
           BB* next = u.BB(fn, "sf.k");
-          keep->addIncoming(BFalse(u), u.b.GetInsertBlock());
+          keep->addIncoming(BFalse(u), CurBB(u));
           CBr(u, u.Eq(s.state, I8(u, 2)), done, undecided);
           SetIP(u, undecided);
           tb->addIncoming(s.row_tb, undecided);
@@ -751,8 +738,8 @@ bool CodegenBuilder::EmitSortStage(
         });
     Val* before =
         u.Sel(fence.strict, u.Eq(st.state, I8(u, 1)), u.Ne(st.state, I8(u, 2)));
-    tb->addIncoming(st.row_tb, u.b.GetInsertBlock());
-    keep->addIncoming(BFalse(u), u.b.GetInsertBlock());
+    tb->addIncoming(st.row_tb, CurBB(u));
+    keep->addIncoming(BFalse(u), CurBB(u));
     CBr(u, before, accept, done);
     SetIP(u, accept);
     keep->addIncoming(BTrue(u), accept);
@@ -766,15 +753,9 @@ bool CodegenBuilder::EmitSortStage(
   };
   LFn* row_fn = nullptr;
   if (keys.size() >= 2U) {
-    row_fn =
-        private_fn("tinylamb_sort_fence_row", {u.ptr, u.ptr, u.i64, u.i64});
-#if defined(__clang__) && (defined(__x86_64__) || defined(__aarch64__))
-    if (tier != jit_detail::JitCompileTier::kTierD) {
-      row_fn->setCallingConv(llvm::CallingConv::PreserveMost);
-    }
-#endif
-    jit_detail::SetParamNonNullAlignDeref(row_fn, 0, alignof(void*),
-                                          sizeof(Desc));
+    row_fn = private_fn("tinylamb_sort_fence_row", {u.ptr, u.ptr, u.i64, u.i64},
+                        /*preserve_most=*/true);
+    SetParamNonNullAlignDeref(row_fn, 0, alignof(void*), sizeof(Desc));
     const auto [keep, tb] =
         emit_fence_row(row_fn, columns_of(row_fn->getArg(0)),
                        fence_of(row_fn->getArg(0)), row_fn->getArg(1),
@@ -793,22 +774,18 @@ bool CodegenBuilder::EmitSortStage(
   if (simd) {
     std::tie(start, n0) = dense_prefix(
         fn, count, dense_column(desc), u.I64(0), [&](Val* vec_end) -> Val* {
-          Val* bound = u.b.CreateVectorSplat(
-              w, EmitBigEndian(u, u.Load(u.i64, fence.key, 1)));
+          Val* bound =
+              Splat(u, w, EmitBigEndian(u, u.Load(u.i64, fence.key, 1)));
           return EmitLoopRegion(
               w, fn, u.I64(0), vec_end, {u.I64(0)}, "sf.simd",
               [&](Val* i, const auto& s) -> vector<Val*> {
                 Val* image = image_of(EmitLaneLoad(w, u.i64, cols.vals[0], i));
                 Val* keep = u.Sel(fence.strict, u.Ult(image, bound),
                                   u.Ule(image, bound));
-                BB* write = u.BB(fn, "sf.wk");
-                BB* written = u.BB(fn, "sf.wkd");
-                CBr(u, u.b.CreateIsNotNull(out_keys), write, written);
-                SetIP(u, write);
-                EmitCompressStore(u, fn, EmitBigEndian(u, image), out_keys,
-                                  s[0], keep, w, /*is_64=*/true, *feats);
-                Br(u, written);
-                SetIP(u, written);
+                EmitIfThen(u, IsNotNullP(u, out_keys), "sf.wk", [&] {
+                  EmitCompressStore(u, fn, EmitBigEndian(u, image), out_keys,
+                                    s[0], keep, w, /*is_64=*/true, *feats);
+                });
                 return {
                     EmitAppendRows(u, fn, keep, i, out_rows, s[0], w, *feats)};
               })[0];
@@ -818,17 +795,17 @@ bool CodegenBuilder::EmitSortStage(
       fn, start, count, {n0, I8(u, 0)}, "sf",
       [&](Val* i, const auto& s) -> vector<Val*> {
         const auto [phys, row_null] = physical(selection, i);
-        Val* dst = u.Sel(u.b.CreateIsNull(out_keys), null_ptr,
-                         u.b.CreateGEP(u.i8, out_keys,
-                                       u.Mul(s[0], u.I64(layout.key_width))));
+        Val* dst =
+            u.Sel(IsNullP(u, out_keys), null_ptr,
+                  Gep(u, u.i8, out_keys, u.Mul(s[0], u.I64(layout.key_width))));
         Val *keep = nullptr, *tb = nullptr;
         if (row_fn != nullptr) {
           auto* call =
               u.b.CreateCall(row_fn, {desc, dst, phys, u.Z64(row_null)});
           call->setCallingConv(row_fn->getCallingConv());
           Val* r = call;
-          keep = u.b.CreateTrunc(r, u.i1);
-          tb = u.b.CreateTrunc(u.LShr(r, u.I64(1)), u.i8);
+          keep = Trunc(u, r, u.i1);
+          tb = Trunc(u, u.LShr(r, u.I64(1)), u.i8);
         } else {
           std::tie(keep, tb) =
               emit_fence_row(fn, cols, fence, dst, phys, row_null);
@@ -849,39 +826,27 @@ bool CodegenBuilder::EmitSortCompareRows(span<const JitSortKeySpec> keys) {
                        LFn::ExternalLinkage, /*noalias=*/{},
                        /*readonly=*/{0, 1}, /*writeonly=*/{},
                        /*nocapture=*/{0, 1});
-  fn->addFnAttr(llvm::Attribute::NoUnwind);
-  fn->addFnAttr(llvm::Attribute::WillReturn);
+  fn->addFnAttr(Attr::NoUnwind);
+  fn->addFnAttr(Attr::WillReturn);
   u.Entry(fn);
   Val *lhs = fn->getArg(0), *rhs = fn->getArg(1);
   // Returns `less ? -1 : 1` (mirrored when `!forward`) once `differ` holds.
   auto decide = [&](Val* differ, Val* less, bool forward) {
-    BB* out = u.BB(fn, "sc.diff");
-    BB* next = u.BB(fn, "sc.eq");
-    CBr(u, differ, out, next);
-    SetIP(u, out);
-    Val *neg = u.I32(~uint32_t{0}), *pos = u.I32(1);
-    Ret(u, forward ? u.Sel(less, neg, pos) : u.Sel(less, pos, neg));
-    SetIP(u, next);
+    EmitIfThen(u, differ, "sc.diff", [&] {
+      Val *neg = u.I32(~uint32_t{0}), *pos = u.I32(1);
+      Ret(u, forward ? u.Sel(less, neg, pos) : u.Sel(less, pos, neg));
+    });
   };
-  {
-    BB* same = u.BB(fn, "sc.same");
-    BB* start = u.BB(fn, "sc.k0");
-    CBr(u, u.Eq(lhs, rhs), same, start);
-    SetIP(u, same);
-    Ret(u, u.I32(0));
-    SetIP(u, start);
-  }
+  EmitIfThen(u, u.Eq(lhs, rhs), "sc.same", [&] { Ret(u, u.I32(0)); });
   for (const JitSortKeySpec& spec : keys) {
     if (spec.kind == JitSortKeyKind::kNull) continue;
     BB* next = u.BB(fn, "sc.k");
     if (spec.nullable) {
       auto is_null = [&](Val* row) {
         Val* byte = u.Load(
-            u.i8,
-            u.b.CreateInBoundsGEP(u.i8, row, u.I64(spec.null_bit_index >> 3U)),
-            1);
-        return u.b.CreateTrunc(
-            u.LShr(u.Z64(byte), u.I64(spec.null_bit_index & 7U)), u.i1);
+            u.i8, IGep(u, u.i8, row, u.I64(spec.null_bit_index >> 3U)), 1);
+        return Trunc(u, u.LShr(u.Z64(byte), u.I64(spec.null_bit_index & 7U)),
+                     u.i1);
       };
       Val *nl = is_null(lhs), *nr = is_null(rhs);
       decide(u.Ne(nl, nr), nl, spec.nulls_first);
@@ -890,8 +855,7 @@ bool CodegenBuilder::EmitSortCompareRows(span<const JitSortKeySpec> keys) {
       SetIP(u, values);
     }
     auto at = [&](Val* row, uint64_t off) {
-      return u.b.CreateInBoundsGEP(u.i8, row,
-                                   u.I64(spec.row_byte_offset + off));
+      return IGep(u, u.i8, row, u.I64(spec.row_byte_offset + off));
     };
     auto compare = [&](Val* a, Val* b) {
       decide(u.Ne(a, b), u.Ult(a, b), spec.ascending);
@@ -928,7 +892,7 @@ bool CodegenBuilder::EmitSortCompareRows(span<const JitSortKeySpec> keys) {
         Val* p = u.IfElse(
             is_inline(len), "sc.d", [&]() -> Val* { return at(row, 4); },
             [&]() -> Val* { return u.Load(u.ptr, at(row, 8), 1); });
-        return u.b.CreateInBoundsGEP(u.i8, p, u.I64(4));
+        return IGep(u, u.i8, p, u.I64(4));
       };
       Val *dl = data(lhs, ll), *dr = data(rhs, lr);
       Val* mc = EmitMemcmp(u, dl, dr, u.Z64(u.Sub(common, u.I32(4))));
@@ -952,9 +916,8 @@ optional<JitInt64Kernels> JitInt64Kernels::LookupSortStage(
   if (!layout.Valid()) {
     return std::nullopt;
   }
-  const auto tier =
-      jit_detail::ResolveJitCompileTier(jit_detail::JitCompileTier::kTierA);
-  const uint16_t prefer_w = jit_detail::PreferJitVectorWidth();
+  const auto tier = ResolveJitCompileTier(JitCompileTier::kTierA);
+  const uint16_t prefer_w = PreferJitVectorWidth();
   auto impl =
       SortStageCacheInst().Lookup(BuildSortCacheKey(keys, tier, prefer_w));
   return Impl::Wrap(std::move(impl), /*cache_hit=*/true);
@@ -1016,9 +979,8 @@ optional<JitInt64Kernels> JitInt64Kernels::CompileSortStage(
   if (!layout.Valid()) {
     return std::nullopt;
   }
-  const auto tier =
-      jit_detail::ResolveJitCompileTier(jit_detail::JitCompileTier::kTierA);
-  const uint16_t prefer_w = jit_detail::PreferJitVectorWidth();
+  const auto tier = ResolveJitCompileTier(JitCompileTier::kTierA);
+  const uint16_t prefer_w = PreferJitVectorWidth();
   const string key = BuildSortCacheKey(keys, tier, prefer_w);
   bool cache_hit = false;
   auto impl = SortStageCacheInst().GetOrCompile(
@@ -1088,7 +1050,7 @@ bool ValidateSortColInputs(span<const JitSortKeySpec> keys,
 template <typename Fn, JitInt64Kernels::Impl::SortStageVariant kV>
 Fn AcquireSortFn(JitInt64Kernels::Impl& impl, size_t rows) noexcept {
   constexpr auto kIdx = static_cast<size_t>(kV);
-  void* raw = impl.sort_fns[kIdx].load(std::memory_order_acquire);
+  void* raw = impl.sort_fns[kIdx].load(kAcq);
 #ifdef TINYLAMB_HAS_LLVM
   if (raw == nullptr) raw = impl.EnsureSortVariant(kV);
   if (raw != nullptr && impl.sort_jits[kIdx]) {
@@ -1287,7 +1249,7 @@ constexpr const char* kWinFixedRowsSym = "tinylamb_win_rows_invertible";
 //   4..7: double_{rows_u, range_u, whole, bounded}
 //   8..11: daba_{rows_u, range_u, whole, bounded}
 constexpr size_t kWinSlotCount = 12;
-constexpr std::array<const char*, kWinSlotCount> kWinKernelSyms{
+constexpr array<const char*, kWinSlotCount> kWinKernelSyms{
     kWinBoundarySym,
     kWinRankSym,
     kWinNavSym,
@@ -1300,7 +1262,7 @@ constexpr std::array<const char*, kWinSlotCount> kWinKernelSyms{
     "tinylamb_win_daba_range_u",
     "tinylamb_win_daba_whole",
     "tinylamb_win_daba_bounded"};
-constexpr std::array<const char*, kWinSlotCount> kWinKernelTags{
+constexpr array<const char*, kWinSlotCount> kWinKernelTags{
     "tinylamb_window_boundary",      "tinylamb_window_rank",
     "tinylamb_window_nav",           "tinylamb_window_rows",
     "tinylamb_window_double_rows_u", "tinylamb_window_double_range_u",
@@ -1308,8 +1270,7 @@ constexpr std::array<const char*, kWinSlotCount> kWinKernelTags{
     "tinylamb_window_daba_rows_u",   "tinylamb_window_daba_range_u",
     "tinylamb_window_daba_whole",    "tinylamb_window_daba_bounded"};
 
-CompiledModPtr EmitWindowKernelModule(uint8_t slot,
-                                      jit_detail::JitCompileTier tier) {
+CompiledModPtr EmitWindowKernelModule(uint8_t slot, JitCompileTier tier) {
   if (slot >= kWinSlotCount) return nullptr;
   InitializeLlvm();
   const char* tag = kWinKernelTags[slot];
@@ -1327,9 +1288,8 @@ CompiledModPtr EmitWindowKernelModule(uint8_t slot,
 
 LazyKernelFamily& WindowKernels() {
   // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
-  static auto* const family =
-      new LazyKernelFamily(kWinKernelSyms, EmitWindowKernelModule,
-                           jit_detail::JitCompileTier::kTierA);
+  static auto* const family = new LazyKernelFamily(
+      kWinKernelSyms, EmitWindowKernelModule, JitCompileTier::kTierA);
   return *family;
 }
 
@@ -1350,24 +1310,19 @@ void* AcquireWindowKernel(JitWindowStage::Kernel kernel,
 
 namespace jit_detail {
 bool CodegenBuilder::EmitWindowKernel(JitWindowStage::Kernel kernel,
-                                      jit_detail::JitCompileTier tier,
-                                      uint8_t frame_slot) {
+                                      JitCompileTier tier, uint8_t frame_slot) {
   using enum JitWindowStage::Kernel;
   auto load8 = [&](Ty* ty, Val* base, Val* off) {
-    return u.b.CreateAlignedLoad(ty, u.b.CreateInBoundsGEP(u.i8, base, off),
-                                 llvm::Align(1));
+    return u.b.CreateAlignedLoad(ty, IGep(u, u.i8, base, off), llvm::Align(1));
   };
   auto order_at = [&](Val* order, Val* i) -> Val* {
     return u.Z64(u.LoadAt(u.i32, order, i, alignof(uint32_t)));
   };
   // Runs the rest of the function only when `cond` holds.
-  auto return_unless = [&](LFn* fn, Val* cond) {
-    BB* run = u.BB(fn, "win.run");
-    BB* skip = u.BB(fn, "win.skip");
-    CBr(u, cond, run, skip, u.LikelyWeights());
-    SetIP(u, skip);
-    u.b.CreateRetVoid();
-    SetIP(u, run);
+  auto return_unless = [&](LFn* /*fn*/, Val* cond) {
+    EmitIfThen(
+        u, u.Not(cond), "win.skip", [&] { u.b.CreateRetVoid(); },
+        u.UnlikelyWeights());
   };
   // Flat single-level loop that accumulates per-row `i1` bits in an SSA `i64`
   // register and flushes each 64-bit word (or final partial word, zero-padded
@@ -1390,15 +1345,14 @@ bool CodegenBuilder::EmitWindowKernel(JitWindowStage::Kernel kernel,
           Val* w1 = u.Or(st[0], u.Shl(u.Z64(bit), bpos));
           Val* k1 = u.b.CreateAdd(k, u.I64(1), "", true);
           Val* flush = u.Or(u.Eq(bpos, u.I64(63)), u.Eq(k1, count));
-          BB* fl_bb = u.BB(fn, tag + ".fl");
-          BB* fl_j = u.BB(fn, tag + ".fj");
-          CBr(u, flush, fl_bb, fl_j, u.UnlikelyWeights());
-          SetIP(u, fl_bb);
-          u.StoreAt(u.i64, w1, out_mask,
-                    u.Add(out_word_base, u.LShr(k, u.I64(6))),
-                    alignof(uint64_t), true);
-          Br(u, fl_j);
-          SetIP(u, fl_j);
+          EmitIfThen(
+              u, flush, (tag + ".fl").c_str(),
+              [&] {
+                u.StoreAt(u.i64, w1, out_mask,
+                          u.Add(out_word_base, u.LShr(k, u.I64(6))),
+                          alignof(uint64_t), true);
+              },
+              u.UnlikelyWeights());
           vector<Val*> out_st;
           out_st.reserve(nxt_st.size() + 1U);
           out_st.push_back(u.Sel(flush, u.I64(0), w1));
@@ -1422,13 +1376,13 @@ bool CodegenBuilder::EmitWindowKernel(JitWindowStage::Kernel kernel,
     Val* stride = field(&Desc::stride);
     Val* width = field(&Desc::cmp_width);
     Val* out_mask = field(&Desc::out_mask);
-    Val* unordered = u.b.CreateIsNull(order);
+    Val* unordered = IsNullP(u, order);
     return_unless(fn, u.Ne(n, u.I64(0)));
     auto key_ptr = [&](Val* i) -> Val* {
       Val* row = u.IfElse(
           unordered, "wb.ord", [&]() -> Val* { return i; },
           [&]() -> Val* { return order_at(order, i); });
-      return u.b.CreateGEP(u.i8, keys, u.Mul(row, stride));
+      return Gep(u, u.i8, keys, u.Mul(row, stride));
     };
     BB* done = u.BB(fn, "wb.done");
     auto scan = [&](const string& tag, auto&& key_of, auto&& differs) {
@@ -1454,9 +1408,9 @@ bool CodegenBuilder::EmitWindowKernel(JitWindowStage::Kernel kernel,
     BB* pair_bb = u.BB(fn, "wb.w16");
     BB* any_bb = u.BB(fn, "wb.gen");
     auto* sw = u.b.CreateSwitch(width, any_bb, 3);
-    sw->addCase(u.b.getInt64(0), zero_bb);
-    sw->addCase(u.b.getInt64(8), word_bb);
-    sw->addCase(u.b.getInt64(16), pair_bb);
+    sw->addCase(u.I64(0), zero_bb);
+    sw->addCase(u.I64(8), word_bb);
+    sw->addCase(u.I64(16), pair_bb);
 
     SetIP(u, zero_bb);
     u.StoreAt(u.i64, u.I64(1), out_mask, u.I64(0), alignof(uint64_t), true);
@@ -1470,8 +1424,8 @@ bool CodegenBuilder::EmitWindowKernel(JitWindowStage::Kernel kernel,
     Br(u, done);
 
     SetIP(u, word_bb);
-    const auto feats = jit_detail::TryGetHostTargetFeaturesLE();
-    const unsigned w = feats ? jit_detail::SimdLaneWidth64(*feats) : 1U;
+    const auto feats = TryGetHostTargetFeaturesLE();
+    const unsigned w = feats ? SimdLaneWidth64(*feats) : 1U;
     if (w >= 2U && (64U % w) == 0U) {
       BB* dense = u.BB(fn, "wb.w8dir");
       BB* rows = u.BB(fn, "wb.w8t");
@@ -1496,7 +1450,7 @@ bool CodegenBuilder::EmitWindowKernel(JitWindowStage::Kernel kernel,
               Val* cmp =
                   u.Ne(EmitLaneLoad(w, u.i64, keys, u.Sub(pos, u.I64(1))),
                        EmitLaneLoad(w, u.i64, keys, pos));
-              Val* lane_bits = u.Z64(u.b.CreateBitCast(cmp, bits_ty));
+              Val* lane_bits = u.Z64(BCast(u, cmp, bits_ty));
               word =
                   k == 0U ? lane_bits : u.Or(word, u.Shl(lane_bits, u.I64(k)));
             }
@@ -1522,13 +1476,13 @@ bool CodegenBuilder::EmitWindowKernel(JitWindowStage::Kernel kernel,
     scan("wb.t8", as_word, ne);
 
     SetIP(u, pair_bb);
-    auto* v16i8 = llvm::FixedVectorType::get(u.i8, 16U);
+    auto* v16i8 = VecTy(u.i8, 16U);
     scan(
         "wb.l16",
         [&](Val* p) -> Val* {
           return u.b.CreateAlignedLoad(v16i8, p, llvm::Align(1));
         },
-        [&](Val* a, Val* b) { return u.b.CreateOrReduce(u.Ne(a, b)); });
+        [&](Val* a, Val* b) { return OrRed(u, u.Ne(a, b)); });
 
     SetIP(u, any_bb);
     scan("wbg", as_ptr, [&](Val* a, Val* b) -> Val* {
@@ -1555,7 +1509,7 @@ bool CodegenBuilder::EmitWindowKernel(JitWindowStage::Kernel kernel,
 
     SetIP(u, done);
     u.b.CreateRetVoid();
-    if (tier != jit_detail::JitCompileTier::kTierD) {
+    if (tier != JitCompileTier::kTierD) {
       TagDisjointMemOps(
           fn, "tinylamb.win_boundary",
           {{"desc", {darg}}, {"in", {keys, order}}, {"out_mask", {out_mask}}});
@@ -1610,7 +1564,7 @@ bool CodegenBuilder::EmitWindowKernel(JitWindowStage::Kernel kernel,
     u.Store(res[1], FieldPtr(st, &State::head));
     u.Store(res[2], FieldPtr(st, &State::dense));
     u.b.CreateRetVoid();
-    if (tier != jit_detail::JitCompileTier::kTierD) {
+    if (tier != JitCompileTier::kTierD) {
       TagDisjointMemOps(fn, "tinylamb.win_rank",
                         {{"desc", {darg}},
                          {"state", {st}},
@@ -1627,7 +1581,7 @@ bool CodegenBuilder::EmitWindowKernel(JitWindowStage::Kernel kernel,
   };
   auto column = [&](Val* offset, Val* null_bit) -> Column {
     return {offset, u.LShr(null_bit, u.I64(3)),
-            u.b.CreateTrunc(u.Shl(u.I64(1), u.And(null_bit, u.I64(7))), u.i8)};
+            Trunc(u, u.Shl(u.I64(1), u.And(null_bit, u.I64(7))), u.i8)};
   };
   auto is_null_row = [&](const Column& c, Val* row) {
     return u.Ne(u.And(load8(u.i8, row, c.null_byte), c.null_mask), I8(u, 0));
@@ -1682,7 +1636,7 @@ bool CodegenBuilder::EmitWindowKernel(JitWindowStage::Kernel kernel,
           return {nl, {}};
         });
     u.b.CreateRetVoid();
-    if (tier != jit_detail::JitCompileTier::kTierD) {
+    if (tier != JitCompileTier::kTierD) {
       TagDisjointMemOps(fn, "tinylamb.win_nav",
                         {{"desc", {darg}},
                          {"row_ptrs", {row_ptrs}},
@@ -1757,16 +1711,15 @@ bool CodegenBuilder::EmitWindowKernel(JitWindowStage::Kernel kernel,
       return u.And(u.LShr(mfv, u.I64(2)), u.I64(3));
     };
     Val* subkind = is_bounded ? nullptr : ld_subkind();
-    Val* has_order = order_p ? u.b.CreateIsNotNull(order_p) : nullptr;
-    Val* has_peer = is_range ? u.b.CreateIsNotNull(peer_mask) : nullptr;
+    Val* has_order = order_p ? IsNotNullP(u, order_p) : nullptr;
+    Val* has_peer = is_range ? IsNotNullP(u, peer_mask) : nullptr;
     Ty* f64 = u.b.getDoubleTy();
 
     // `kDoubleScan` state pointers/flags; `kDabaExtremum` kind flags.
     Val* is_avg =
         (!is_dbl_scan || is_bounded) ? nullptr : u.Ne(subkind, u.I64(0));
-    Val* ext_is_dbl = (is_dbl_scan || is_bounded)
-                          ? nullptr
-                          : u.b.CreateICmpUGE(subkind, u.I64(2));
+    Val* ext_is_dbl =
+        (is_dbl_scan || is_bounded) ? nullptr : Uge(u, subkind, u.I64(2));
     Val* ext_is_max = (is_dbl_scan || is_bounded)
                           ? nullptr
                           : u.Ne(u.And(subkind, u.I64(1)), u.I64(0));
@@ -1809,21 +1762,16 @@ bool CodegenBuilder::EmitWindowKernel(JitWindowStage::Kernel kernel,
 
     const bool needs_bail = !is_dbl_scan || is_bounded;
     BB* bail = needs_bail ? u.BB(fn, "ws.bail") : nullptr;
-    auto require = [&](Val* ok) {
-      BB* nxt = u.BB(fn, "ws.ok");
-      CBr(u, ok, nxt, bail, u.LikelyWeights());
-      SetIP(u, nxt);
-    };
+    auto require = [&](Val* ok) { EmitBailIf(fn, u.Not(ok), bail, "ws.ok"); };
     auto dst_of = [&](Val* rel) -> Val* {
       Val* op = ld_order_p();
-      Val* ho = has_order ? has_order : u.b.CreateIsNotNull(op);
+      Val* ho = has_order ? has_order : IsNotNullP(u, op);
       return u.IfElse(
           ho, "ws.o", [&]() -> Val* { return order_at(op, rel); },
           [&]() -> Val* { return rel; });
     };
-    auto clamp_m = [&](Val* x, Val* m_val) -> Val* {
-      Val* z = u.Sel(u.Slt(x, u.I64(0)), u.I64(0), x);
-      return u.Sel(u.Sgt(z, m_val), m_val, z);
+    auto clamp_m = [&](Val* x, Val* m_val) {
+      return EmitClampI64(u, x, m_val);
     };
     auto read_elem = [&](Val* idx) -> pair<Val*, Val*> {
       Val* valid =
@@ -1833,7 +1781,7 @@ bool CodegenBuilder::EmitWindowKernel(JitWindowStage::Kernel kernel,
           [&]() -> Val* {
             Val* raw = u.LoadAt(u.i64, ld_vals(), idx, alignof(uint64_t), true);
             if (!is_dbl_scan) {
-              Val* f = u.b.CreateBitCast(raw, f64);
+              Val* f = BCast(u, raw, f64);
               Val* nan = u.And(ext_is_dbl, u.b.CreateFCmpUNO(f, f));
               require(u.Not(nan));
             }
@@ -1843,8 +1791,7 @@ bool CodegenBuilder::EmitWindowKernel(JitWindowStage::Kernel kernel,
       return {v, u.Z64(valid)};
     };
     auto round_exact = [&]() -> Val* {
-      const auto rmem = jit_detail::HelperMemoryEffects(
-          llvm::ModRefInfo::Ref, llvm::ModRefInfo::Ref, llvm::ModRefInfo::Ref);
+      const auto rmem = HelperMemoryEffects(MR::Ref, MR::Ref, MR::Ref);
       auto* callee = u.DeclareHelper("TinylambExactRoundBits", u.i64, {u.ptr},
                                      rmem, {0}, {}, false, true);
       return u.b.CreateCall(callee, {exact_ptr});
@@ -1852,27 +1799,17 @@ bool CodegenBuilder::EmitWindowKernel(JitWindowStage::Kernel kernel,
     // Absorbs one element `(ev, ec)` into monoid `(av, ac, ex)` for modes
     // 0/1/2.
     auto call_exact_add = [&](Val* bits) {
-      const auto emem = jit_detail::HelperMemoryEffects(
-          llvm::ModRefInfo::ModRef, llvm::ModRefInfo::ModRef,
-          llvm::ModRefInfo::ModRef);
-      auto* callee =
-          u.DeclareHelper("TinylambExactAddBits", u.i64, {u.ptr, u.i64, u.i64},
-                          emem, {}, {0}, false, true);
-      Val* ok = u.b.CreateCall(callee, {exact_ptr, bits, u.I64(1)});
-      BB* fail = u.BB(fn, "ws.oom");
-      BB* ok_bb = u.BB(fn, "ws.eok");
-      CBr(u, u.Eq(ok, u.I64(0)), fail, ok_bb, u.UnlikelyWeights());
-      SetIP(u, fail);
-      Ret(u, u.I64(UINT64_MAX));
-      SetIP(u, ok_bb);
+      Val* ok = EmitCallExactAddBits(u, exact_ptr, bits);
+      EmitIfThen(
+          u, u.Eq(ok, u.I64(0)), "ws.oom", [&] { Ret(u, u.I64(UINT64_MAX)); },
+          u.UnlikelyWeights());
     };
     auto ext_better = [&](Val* cand, Val* cur) -> Val* {
       Val* ib = u.Sel(ext_is_max, u.Sgt(cand, cur), u.Slt(cand, cur));
-      Val* fb = u.Sel(ext_is_max,
-                      u.b.CreateFCmpOGT(u.b.CreateBitCast(cand, f64),
-                                        u.b.CreateBitCast(cur, f64)),
-                      u.b.CreateFCmpOLT(u.b.CreateBitCast(cand, f64),
-                                        u.b.CreateBitCast(cur, f64)));
+      Val* fb =
+          u.Sel(ext_is_max,
+                u.b.CreateFCmpOGT(BCast(u, cand, f64), BCast(u, cur, f64)),
+                u.b.CreateFCmpOLT(BCast(u, cand, f64), BCast(u, cur, f64)));
       return u.Sel(ext_is_dbl, fb, ib);
     };
     auto ld_st = [&](auto dm, auto em) -> Val* {
@@ -1888,7 +1825,7 @@ bool CodegenBuilder::EmitWindowKernel(JitWindowStage::Kernel kernel,
         Val* take = u.And(valid, u.Or(u.Eq(ac, u.I64(0)), ext_better(ev, av)));
         return {u.Sel(take, ev, av), u.Or(ac, ec), ex};
       }
-      BB* pre = u.b.GetInsertBlock();
+      BB* pre = CurBB(u);
       BB* on_v = u.BB(fn, "ws.v");
       BB* on_ex = u.BB(fn, "ws.ex");
       BB* on_ts = u.BB(fn, "ws.ts");
@@ -1902,7 +1839,7 @@ bool CodegenBuilder::EmitWindowKernel(JitWindowStage::Kernel kernel,
       CBr(u, ex, on_ex, on_ts, u.UnlikelyWeights());
       SetIP(u, on_ex);
       EmitExactAdd(u, fn, exact_ptr, ev, BTrue(u));
-      BB* ex_end = u.b.GetInsertBlock();
+      BB* ex_end = CurBB(u);
       Br(u, done_b);
       SetIP(u, on_ts);
       auto [nb, ok] = EmitInlineSumStep(u, av, ev, u.Eq(ac, u.I64(0)));
@@ -1914,7 +1851,7 @@ bool CodegenBuilder::EmitWindowKernel(JitWindowStage::Kernel kernel,
       Br(u, on_pr2);
       SetIP(u, on_pr2);
       call_exact_add(ev);
-      BB* pr_end = u.b.GetInsertBlock();
+      BB* pr_end = CurBB(u);
       Br(u, done_b);
       SetIP(u, done_b);
       Val* rv = EmitPhi(
@@ -1943,10 +1880,10 @@ bool CodegenBuilder::EmitWindowKernel(JitWindowStage::Kernel kernel,
             return u.IfElse(
                 get_is_avg(), "ws.fa",
                 [&]() -> Val* {
-                  return u.b.CreateBitCast(
-                      u.b.CreateFDiv(u.b.CreateBitCast(sb, f64),
-                                     u.b.CreateUIToFP(ac, f64)),
-                      u.i64);
+                  return BCast(u,
+                               u.b.CreateFDiv(BCast(u, sb, f64),
+                                              u.b.CreateUIToFP(ac, f64)),
+                               u.i64);
                 },
                 [&]() -> Val* { return sb; });
           });
@@ -1961,7 +1898,7 @@ bool CodegenBuilder::EmitWindowKernel(JitWindowStage::Kernel kernel,
         Val* take_b = u.Or(a_emp, u.And(u.Not(b_emp), ext_better(bv, av)));
         return {u.Sel(take_b, bv, av), u.Or(ac, bc)};
       }
-      BB* pre = u.b.GetInsertBlock();
+      BB* pre = CurBB(u);
       BB* both = u.BB(fn, "ws.mb");
       BB* join = u.BB(fn, "ws.mj");
       Val* one_v = u.Sel(a_emp, bv, av);
@@ -1971,7 +1908,7 @@ bool CodegenBuilder::EmitWindowKernel(JitWindowStage::Kernel kernel,
       auto [nb, ok] = EmitInlineSumStep(u, av, bv, BFalse(u));
       require(u.And(get_allow_ts(), ok));
       Val* nc = u.Add(ac, bc);
-      BB* both_end = u.b.GetInsertBlock();
+      BB* both_end = CurBB(u);
       Br(u, join);
       SetIP(u, join);
       Val* rv = u.Phi2(u.i64, one_v, pre, nb, both_end);
@@ -2013,7 +1950,7 @@ bool CodegenBuilder::EmitWindowKernel(JitWindowStage::Kernel kernel,
           {init_a_val, init_a_cnt, init_exact, rel_lo, u.I64(0), BTrue(u)},
           "ws.rg",
           [&](Val* rel, const vector<Val*>& s) -> pair<Val*, vector<Val*>> {
-            BB* pre = u.b.GetInsertBlock();
+            BB* pre = CurBB(u);
             BB* phdr = u.BB(fn, "ws.ph");
             BB* pchk = u.BB(fn, "ws.pc");
             BB* pfin = u.BB(fn, "ws.pf");
@@ -2040,7 +1977,7 @@ bool CodegenBuilder::EmitWindowKernel(JitWindowStage::Kernel kernel,
                                        false);
                 },
                 [&]() -> Val* { return BFalse(u); });
-            BB* pchk_end = u.b.GetInsertBlock();
+            BB* pchk_end = CurBB(u);
             pi->addIncoming(pi1, pchk_end);
             pav->addIncoming(sp[0], pchk_end);
             pac->addIncoming(sp[1], pchk_end);
@@ -2048,7 +1985,7 @@ bool CodegenBuilder::EmitWindowKernel(JitWindowStage::Kernel kernel,
             CBr(u, is_start, pfin, phdr);
             SetIP(u, pfin);
             auto [fbits, fnl] = finalize_val(sp[0], sp[1], sp[2]);
-            BB* pfin_end = u.b.GetInsertBlock();
+            BB* pfin_end = CurBB(u);
             Br(u, join);
             SetIP(u, join);
             Val* nav = u.Phi2(u.i64, s[0], pre, sp[0], pfin_end);
@@ -2066,11 +2003,9 @@ bool CodegenBuilder::EmitWindowKernel(JitWindowStage::Kernel kernel,
     } else if (frame_slot == 2U) {
       // Frame 2: kWholePartition (accumulate when `win_hi < rel_hi`, emit when
       // `out_bits != nullptr`).
-      BB* pre = u.b.GetInsertBlock();
+      BB* pre = CurBB(u);
       BB* acc_bb = u.BB(fn, "ws.wa");
       BB* after_acc = u.BB(fn, "ws.wae");
-      BB* emit_bb = u.BB(fn, "ws.we");
-      BB* done_bb = u.BB(fn, "ws.wd");
       CBr(u, u.Ult(init_whi, rel_hi), acc_bb, after_acc);
       SetIP(u, acc_bb);
       const auto ar = EmitLoopRegion<1U>(
@@ -2081,7 +2016,7 @@ bool CodegenBuilder::EmitWindowKernel(JitWindowStage::Kernel kernel,
             return absorb_prefix(s[0], s[1], s[2], ev, ec);
           },
           /*nuw_step=*/true, /*disable_vec_unroll=*/true);
-      BB* acc_end = u.b.GetInsertBlock();
+      BB* acc_end = CurBB(u);
       Br(u, after_acc);
       SetIP(u, after_acc);
       Val* av = u.Phi2(u.i64, init_a_val, pre, ar[0], acc_end);
@@ -2089,18 +2024,16 @@ bool CodegenBuilder::EmitWindowKernel(JitWindowStage::Kernel kernel,
       Val* ex = u.Phi2(u.i1, init_exact, pre, ar[2], acc_end);
       Val* nwhi = u.Phi2(u.i64, init_whi, pre, rel_hi, acc_end);
       store_state(nwhi, av, ac, ex);
-      CBr(u, u.b.CreateIsNotNull(out_bits), emit_bb, done_bb);
-      SetIP(u, emit_bb);
-      auto [fbits, fnl] = finalize_val(av, ac, ex);
-      emit_bitmask_loop(
-          fn, rel_lo, rel_hi, out_nulls, u.I64(0), {}, "ws.wel",
-          [&](Val* rel, const vector<Val*>&) -> pair<Val*, vector<Val*>> {
-            u.StoreAt(u.i64, fbits, out_bits, dst_of(rel), alignof(uint64_t),
-                      true);
-            return {fnl, {}};
-          });
-      Br(u, done_bb);
-      SetIP(u, done_bb);
+      EmitIfThen(u, IsNotNullP(u, out_bits), "ws.we", [&] {
+        auto [fbits, fnl] = finalize_val(av, ac, ex);
+        emit_bitmask_loop(
+            fn, rel_lo, rel_hi, out_nulls, u.I64(0), {}, "ws.wel",
+            [&](Val* rel, const vector<Val*>&) -> pair<Val*, vector<Val*>> {
+              u.StoreAt(u.i64, fbits, out_bits, dst_of(rel), alignof(uint64_t),
+                        true);
+              return {fnl, {}};
+            });
+      });
       Ret(u, u.I64(1));
     } else {
       // Frame 3: kRowsBounded (DABA Two-Stack sliding window over
@@ -2125,12 +2058,10 @@ bool CodegenBuilder::EmitWindowKernel(JitWindowStage::Kernel kernel,
             Val* m_val = field(&Desc::m);
             Val* wlo = clamp_m(u.Add(rel, sd), m_val);
             Val* whi = clamp_m(u.Add(u.Add(rel, ed), u.I64(1)), m_val);
-            BB* b_emp = u.BB(fn, "ws.de");
+            BB* b_emp = CurBB(u);
             BB* b_act = u.BB(fn, "ws.da");
             BB* b_j = u.BB(fn, "ws.dj");
-            CBr(u, u.Ult(wlo, whi), b_act, b_emp);
-            SetIP(u, b_emp);
-            Br(u, b_j);
+            CBr(u, u.Ult(wlo, whi), b_act, b_j);
             SetIP(u, b_act);
             Val* prev_lo =
                 ld_st(&WindowDoubleState::win_lo, &WindowDabaState::win_lo);
@@ -2158,8 +2089,7 @@ bool CodegenBuilder::EmitWindowKernel(JitWindowStage::Kernel kernel,
             nulls = push_v(field(&Desc::nulls), in_bases);
             Val* push_back = ld_back();
             Val* p_sub = is_dbl_scan ? nullptr : ld_subkind();
-            ext_is_dbl =
-                is_dbl_scan ? nullptr : u.b.CreateICmpUGE(p_sub, u.I64(2));
+            ext_is_dbl = is_dbl_scan ? nullptr : Uge(u, p_sub, u.I64(2));
             ext_is_max =
                 is_dbl_scan ? nullptr : u.Ne(u.And(p_sub, u.I64(1)), u.I64(0));
             const auto pushed = EmitLoopRegion<1U>(
@@ -2184,7 +2114,7 @@ bool CodegenBuilder::EmitWindowKernel(JitWindowStage::Kernel kernel,
             const auto popped = EmitLoopRegion<1U>(
                 fn, lo0, wlo, {fl0, pushed[0], pushed[1], pushed[2]}, "ws.pop",
                 [&](Val*, const auto& ps) -> vector<Val*> {
-                  BB* pp = u.b.GetInsertBlock();
+                  BB* pp = CurBB(u);
                   BB* flip_h = u.BB(fn, "ws.fh");
                   BB* flip_b = u.BB(fn, "ws.fb");
                   BB* flip_d = u.BB(fn, "ws.fd");
@@ -2200,12 +2130,12 @@ bool CodegenBuilder::EmitWindowKernel(JitWindowStage::Kernel kernel,
                   auto [cv, cc] = load_slot(pop_back, fbl1);
                   BB* fm_go = u.BB(fn, "ws.fmg");
                   BB* fm_j = u.BB(fn, "ws.fmj");
-                  BB* fm_pre = u.b.GetInsertBlock();
+                  BB* fm_pre = CurBB(u);
                   CBr(u, u.Ne(ffl, u.I64(0)), fm_go, fm_j);
                   SetIP(u, fm_go);
                   auto [fv, fc] = load_slot(b_front, u.Sub(ffl, u.I64(1)));
                   auto [mv, mc] = merge_lr(cv, cc, fv, fc);
-                  BB* fm_end = u.b.GetInsertBlock();
+                  BB* fm_end = CurBB(u);
                   Br(u, fm_j);
                   SetIP(u, fm_j);
                   Val* sv = u.Phi2(u.i64, cv, fm_pre, mv, fm_end);
@@ -2232,14 +2162,14 @@ bool CodegenBuilder::EmitWindowKernel(JitWindowStage::Kernel kernel,
                   &WindowDabaState::back_bits);
             st_st(popped[3], &WindowDoubleState::back_cnt,
                   &WindowDabaState::has_back);
-            BB* qp = u.b.GetInsertBlock();
+            BB* qp = CurBB(u);
             BB* qf = u.BB(fn, "ws.qf");
             BB* qj = u.BB(fn, "ws.qj");
             CBr(u, u.Ne(popped[0], u.I64(0)), qf, qj);
             SetIP(u, qf);
             auto [fv, fc] = load_slot(b_front, u.Sub(popped[0], u.I64(1)));
             auto [mv, mc] = merge_lr(fv, fc, popped[2], popped[3]);
-            BB* qf_end = u.b.GetInsertBlock();
+            BB* qf_end = CurBB(u);
             Br(u, qj);
             SetIP(u, qj);
             allow_ts = nullptr;
@@ -2248,7 +2178,7 @@ bool CodegenBuilder::EmitWindowKernel(JitWindowStage::Kernel kernel,
             Val* qv = u.Phi2(u.i64, popped[2], qp, mv, qf_end);
             Val* qc = u.Phi2(u.i64, popped[3], qp, mc, qf_end);
             auto [abits, anl] = finalize_val(qv, qc, BFalse(u));
-            BB* b_act_end = u.b.GetInsertBlock();
+            BB* b_act_end = CurBB(u);
             Br(u, b_j);
             SetIP(u, b_j);
             Val* bits = u.Phi2(u.i64, u.I64(0), b_emp, abits, b_act_end);
@@ -2264,28 +2194,18 @@ bool CodegenBuilder::EmitWindowKernel(JitWindowStage::Kernel kernel,
       SetIP(u, bail);
       Ret(u, u.I64(0));
     }
-    if (tier != jit_detail::JitCompileTier::kTierD) {
-      if (is_dbl_scan) {
-        TagDisjointMemOps(fn, "tinylamb.win_double",
-                          {{"desc", {darg}},
-                           {"state", {st}},
-                           {"exact", {exact_ptr}},
-                           {"in", in_bases},
-                           {"front", front_bases},
-                           {"back", back_bases},
-                           {"out_bits", out_bits_bases},
-                           {"out_nulls", {out_nulls}}},
-                          /*exact_call_group=*/size_t{2});
-      } else {
-        TagDisjointMemOps(fn, "tinylamb.win_daba",
-                          {{"desc", {darg}},
-                           {"state", {st}},
-                           {"in", std::move(in_bases)},
-                           {"front", std::move(front_bases)},
-                           {"back", std::move(back_bases)},
-                           {"out_bits", std::move(out_bits_bases)},
-                           {"out_nulls", {out_nulls}}});
-      }
+    if (tier != JitCompileTier::kTierD) {
+      vector<AliasGroup> groups{{"desc", {darg}},
+                                {"state", {st}},
+                                {"in", std::move(in_bases)},
+                                {"front", std::move(front_bases)},
+                                {"back", std::move(back_bases)},
+                                {"out_bits", std::move(out_bits_bases)},
+                                {"out_nulls", {out_nulls}}};
+      if (is_dbl_scan) groups.push_back({"exact", {exact_ptr}});
+      TagDisjointMemOps(
+          fn, is_dbl_scan ? "tinylamb.win_double" : "tinylamb.win_daba", groups,
+          is_dbl_scan ? optional<size_t>{7} : std::nullopt);
     }
     return true;
   }
@@ -2313,17 +2233,10 @@ bool CodegenBuilder::EmitWindowKernel(JitWindowStage::Kernel kernel,
   Val* end_delta = field(&Desc::end_delta);
   Val* kind = field(&Desc::kind);  // 0: COUNT, 1: SUM, 2: AVG
   Val* reads_value = u.Ne(kind, u.I64(0));
-  Val* has_order = u.b.CreateIsNotNull(order_p);
+  Val* has_order = IsNotNullP(u, order_p);
   BB* bail = u.BB(fn, "wrr.bail");
-  auto require = [&](Val* ok) {
-    BB* next = u.BB(fn, "wrr.ok");
-    CBr(u, ok, next, bail, u.LikelyWeights());
-    SetIP(u, next);
-  };
-  auto clamp_m = [&](Val* x) -> Val* {
-    Val* z = u.Sel(u.Slt(x, u.I64(0)), u.I64(0), x);
-    return u.Sel(u.Sgt(z, m), m, z);
-  };
+  auto require = [&](Val* ok) { EmitBailIf(fn, u.Not(ok), bail, "wrr.ok"); };
+  auto clamp_m = [&](Val* x) { return EmitClampI64(u, x, m); };
   auto read_col = [&](Val* idx) -> pair<Val*, Val*> {
     Val* valid = u.Not(EmitLaneNulls(1U, nulls, idx, /*maybe_absent=*/true));
     Val* v = u.IfElse(
@@ -2334,9 +2247,8 @@ bool CodegenBuilder::EmitWindowKernel(JitWindowStage::Kernel kernel,
         [&]() -> Val* { return u.I64(0); });
     return {valid, v};
   };
-  Val* sum0 = u.Or(
-      u.b.CreateZExt(DescField(st, &State::sum_lo), u.i128),
-      u.b.CreateShl(u.b.CreateZExt(DescField(st, &State::sum_hi), u.i128), 64));
+  Val* sum0 = EmitPackI128(u, DescField(st, &State::sum_lo),
+                           DescField(st, &State::sum_hi));
   const auto res = emit_bitmask_loop(
       fn, rel_lo, rel_hi, out_nulls, u.I64(0),
       {DescField(st, &State::win_lo), DescField(st, &State::win_hi),
@@ -2344,34 +2256,31 @@ bool CodegenBuilder::EmitWindowKernel(JitWindowStage::Kernel kernel,
       "wrr", [&](Val* rel, const vector<Val*>& s) -> pair<Val*, vector<Val*>> {
         Val* wlo = clamp_m(u.Add(rel, start_delta));
         Val* whi = clamp_m(u.Add(u.Add(rel, end_delta), u.I64(1)));
-        BB* b_emp = u.BB(fn, "wrr.e");
+        BB* b_emp = CurBB(u);
         BB* b_act = u.BB(fn, "wrr.a");
         BB* b_j = u.BB(fn, "wrr.j");
-        CBr(u, u.Ult(wlo, whi), b_act, b_emp);
-        SetIP(u, b_emp);
-        Br(u, b_j);
+        CBr(u, u.Ult(wlo, whi), b_act, b_j);
         SetIP(u, b_act);
         Val* jump = u.Ult(s[1], wlo);
         Val* lo0 = u.Sel(jump, wlo, s[0]);
         Val* hi0 = u.Sel(jump, wlo, s[1]);
         Val* cnt0 = u.Sel(jump, u.I64(0), s[2]);
-        Val* sm0 = u.Sel(jump, llvm::ConstantInt::get(u.i128, 0), s[3]);
-        const auto after_add = EmitLoopRegion<1U>(
-            fn, hi0, whi, {cnt0, sm0}, "wrr.add",
-            [&](Val* idx, const auto& a) -> vector<Val*> {
-              auto [valid, v] = read_col(idx);
-              return {u.Add(a[0], u.Z64(valid)),
-                      u.Add(a[1], u.b.CreateSExt(v, u.i128))};
-            },
-            /*nuw_step=*/true, /*disable_vec_unroll=*/true);
-        const auto after_sub = EmitLoopRegion<1U>(
-            fn, lo0, wlo, after_add, "wrr.sub",
-            [&](Val* idx, const auto& a) -> vector<Val*> {
-              auto [valid, v] = read_col(idx);
-              return {u.Sub(a[0], u.Z64(valid)),
-                      u.Sub(a[1], u.b.CreateSExt(v, u.i128))};
-            },
-            /*nuw_step=*/true, /*disable_vec_unroll=*/true);
+        Val* sm0 = u.Sel(jump, CInt(u.i128, 0), s[3]);
+        auto slide = [&](Val* lo, Val* hi, llvm::ArrayRef<Val*> init,
+                         bool is_add, const char* tag) {
+          return EmitLoopRegion<1U>(
+              fn, lo, hi, init, tag,
+              [&](Val* idx, const auto& a) -> vector<Val*> {
+                auto [valid, v] = read_col(idx);
+                Val* v128 = SExt(u, v, u.i128);
+                return {is_add ? u.Add(a[0], u.Z64(valid))
+                               : u.Sub(a[0], u.Z64(valid)),
+                        is_add ? u.Add(a[1], v128) : u.Sub(a[1], v128)};
+              },
+              /*nuw_step=*/true, /*disable_vec_unroll=*/true);
+        };
+        const auto after_add = slide(hi0, whi, {cnt0, sm0}, true, "wrr.add");
+        const auto after_sub = slide(lo0, wlo, after_add, false, "wrr.sub");
         Val* acnt = after_sub[0];
         Val* asum = after_sub[1];
         Val* anull = u.And(reads_value, u.Eq(acnt, u.I64(0)));
@@ -2379,11 +2288,11 @@ bool CodegenBuilder::EmitWindowKernel(JitWindowStage::Kernel kernel,
             u.Or(anull, u.Not(reads_value)), "wrr.agg",
             [&]() -> Val* { return u.Sel(anull, u.I64(0), acnt); },
             [&]() -> Val* {
-              Val* sum64 = u.b.CreateTrunc(asum, u.i64);
+              Val* sum64 = Trunc(u, asum, u.i64);
               return u.IfElse(
                   u.Eq(kind, u.I64(1)), "wrr.sm",
                   [&]() -> Val* {
-                    require(u.Eq(u.b.CreateSExt(sum64, u.i128), asum));
+                    require(u.Eq(SExt(u, sum64, u.i128), asum));
                     return sum64;
                   },
                   [&]() -> Val* {
@@ -2394,13 +2303,13 @@ bool CodegenBuilder::EmitWindowKernel(JitWindowStage::Kernel kernel,
                         u.b.CreateICmpSGE(asum, limit(-(int64_t{1} << 53))),
                         u.b.CreateICmpSLE(asum, limit(int64_t{1} << 53))));
                     Ty* f64 = u.b.getDoubleTy();
-                    return u.b.CreateBitCast(
-                        u.b.CreateFDiv(u.b.CreateSIToFP(sum64, f64),
-                                       u.b.CreateSIToFP(acnt, f64)),
-                        u.i64);
+                    return BCast(u,
+                                 u.b.CreateFDiv(u.b.CreateSIToFP(sum64, f64),
+                                                u.b.CreateSIToFP(acnt, f64)),
+                                 u.i64);
                   });
             });
-        BB* b_act_end = u.b.GetInsertBlock();
+        BB* b_act_end = CurBB(u);
         Br(u, b_j);
         SetIP(u, b_j);
         Val* bits = u.Phi2(u.i64, u.I64(0), b_emp, abits, b_act_end);
@@ -2419,13 +2328,13 @@ bool CodegenBuilder::EmitWindowKernel(JitWindowStage::Kernel kernel,
   u.Store(res[0], FieldPtr(st, &State::win_lo));
   u.Store(res[1], FieldPtr(st, &State::win_hi));
   u.Store(res[2], FieldPtr(st, &State::cnt));
-  u.Store(u.b.CreateTrunc(res[3], u.i64), FieldPtr(st, &State::sum_lo));
-  u.Store(u.b.CreateTrunc(u.b.CreateLShr(res[3], 64), u.i64),
-          FieldPtr(st, &State::sum_hi));
+  const auto [slo, shi] = EmitUnpackI128(u, res[3]);
+  u.Store(slo, FieldPtr(st, &State::sum_lo));
+  u.Store(shi, FieldPtr(st, &State::sum_hi));
   Ret(u, u.I64(1));
   SetIP(u, bail);
   Ret(u, u.I64(0));
-  if (tier != jit_detail::JitCompileTier::kTierD) {
+  if (tier != JitCompileTier::kTierD) {
     TagDisjointMemOps(fn, "tinylamb.win_rows",
                       {{"desc", {darg}},
                        {"state", {st}},
@@ -2437,15 +2346,15 @@ bool CodegenBuilder::EmitWindowKernel(JitWindowStage::Kernel kernel,
 }
 
 }  // namespace jit_detail
-std::optional<JitWindowStage> JitWindowStage::Acquire() noexcept {
-  if (!JitInt64Kernels::Available() || jit_detail::IsJitProcessExiting()) {
+optional<JitWindowStage> JitWindowStage::Acquire() noexcept {
+  if (!JitInt64Kernels::Available() || IsJitProcessExiting()) {
     return std::nullopt;
   }
   return JitWindowStage(Tag{});
 }
 
 #else
-std::optional<JitWindowStage> JitWindowStage::Acquire() noexcept {
+optional<JitWindowStage> JitWindowStage::Acquire() noexcept {
   return std::nullopt;
 }
 
@@ -2461,19 +2370,15 @@ void JitWindowStage::ComputeBoundaryMask(const uint8_t* keys,
     if (auto boundary = reinterpret_cast<DescVoidFn>(
             AcquireWindowKernel(Kernel::kBoundary, &pin))) {
       pin->RecordExecution(n);
-      const WinBoundaryDesc desc{keys,
-                                 order,
-                                 static_cast<uint64_t>(n),
-                                 static_cast<uint64_t>(stride),
-                                 static_cast<uint64_t>(cmp_width),
-                                 out_mask};
+      const WinBoundaryDesc desc{keys,        order,          U64(n),
+                                 U64(stride), U64(cmp_width), out_mask};
       CallJit(boundary, &desc);
       return;
     }
   }
 #endif
   if (n <= 64U) {
-    std::array<uint8_t, 64> tmp{};
+    array<uint8_t, 64> tmp{};
     ComputeIndexedKeyBoundaryMask(keys, order, n, stride, cmp_width,
                                   tmp.data());
     uint64_t w = 0;
@@ -2518,15 +2423,10 @@ void JitWindowStage::EvalRank(WindowRankMode mode, const uint32_t* order,
   if (auto rank = reinterpret_cast<DescStateVoidFn>(
           AcquireWindowKernel(Kernel::kRank, &pin))) {
     pin->RecordExecution(hi - lo);
-    const uint64_t mf = static_cast<uint64_t>(mode) |
-                        (first_preinit ? uint64_t{256} : uint64_t{0});
-    const WinRankDesc desc{order,
-                           part_mask,
-                           peer_mask,
-                           static_cast<uint64_t>(lo),
-                           static_cast<uint64_t>(hi),
-                           mf,
-                           out_ints};
+    const uint64_t mf =
+        U64(mode) | (first_preinit ? uint64_t{256} : uint64_t{0});
+    const WinRankDesc desc{order,   part_mask, peer_mask, U64(lo),
+                           U64(hi), mf,        out_ints};
     CallJit(rank, &desc, static_cast<void*>(state));
     return;
   }
@@ -2535,7 +2435,7 @@ void JitWindowStage::EvalRank(WindowRankMode mode, const uint32_t* order,
     bool small_ord = true;
     for (size_t i = 0; i < hi; ++i) small_ord &= (order[i] < 64U);
     if (small_ord) {
-      std::array<uint8_t, 64> tp{}, tpe{}, tn{};
+      array<uint8_t, 64> tp{}, tpe{}, tn{};
       for (size_t i = 0; i < hi; ++i) {
         tp[i] = BitmapBit(part_mask, i) ? 1U : 0U;
         tpe[i] = BitmapBit(peer_mask, i) ? 1U : 0U;
@@ -2592,19 +2492,10 @@ void JitWindowStage::EvalNav(const uint8_t* const* row_ptrs,
     pin->RecordExecution(hi - lo);
     const uint64_t fl = (is_lag ? uint64_t{1} : uint64_t{0}) |
                         (default_null ? uint64_t{2} : uint64_t{0});
-    const WinNavDesc desc{row_ptrs,
-                          order,
-                          static_cast<uint64_t>(col_off),
-                          static_cast<uint64_t>(null_bit_idx),
-                          static_cast<uint64_t>(base),
-                          static_cast<uint64_t>(part_end),
-                          static_cast<uint64_t>(lo),
-                          static_cast<uint64_t>(hi),
-                          static_cast<uint64_t>(nav_offset),
-                          fl,
-                          default_bits,
-                          out_bits,
-                          out_nulls};
+    const WinNavDesc desc{
+        row_ptrs,      order,    U64(col_off), U64(null_bit_idx), U64(base),
+        U64(part_end), U64(lo),  U64(hi),      U64(nav_offset),   fl,
+        default_bits,  out_bits, out_nulls};
     CallJit(nav, &desc);
     return;
   }
@@ -2613,7 +2504,7 @@ void JitWindowStage::EvalNav(const uint8_t* const* row_ptrs,
     bool small_ord = true;
     for (size_t i = 0; i < hi; ++i) small_ord &= (order[i] < 64U);
     if (small_ord) {
-      std::array<uint8_t, 64> tn{};
+      array<uint8_t, 64> tn{};
       EvalWindowNavTierC0(row_ptrs, order, col_off, null_bit_idx, base,
                           part_end, lo, hi, nav_offset, is_lag, default_bits,
                           default_null, out_bits, tn.data());
@@ -2667,22 +2558,14 @@ bool JitWindowStage::EvalFixedRowsInvertible(
   const int64_t sd = std::clamp(start_delta, -lim, lim);
   const int64_t ed = std::clamp(end_delta, -lim, lim);
 #ifdef TINYLAMB_HAS_LLVM
-  if (static_cast<uint64_t>(kind) <= 2ULL) {
+  if (U64(kind) <= 2ULL) {
     CompiledModPtr pin;
     if (auto fixed_rows = reinterpret_cast<DescStateRetFn>(
             AcquireWindowKernel(Kernel::kFixedRows, &pin))) {
       pin->RecordExecution(rel_hi - rel_lo);
-      const WinFixedRowsDesc desc{vals,
-                                  nulls,
-                                  order_p,
-                                  out_bits,
-                                  out_nulls,
-                                  static_cast<uint64_t>(m),
-                                  static_cast<uint64_t>(rel_lo),
-                                  static_cast<uint64_t>(rel_hi),
-                                  sd,
-                                  ed,
-                                  static_cast<uint64_t>(kind)};
+      const WinFixedRowsDesc desc{vals,      nulls,  order_p,     out_bits,
+                                  out_nulls, U64(m), U64(rel_lo), U64(rel_hi),
+                                  sd,        ed,     U64(kind)};
       return CallJit(fixed_rows, &desc, static_cast<void*>(state)) != 0ULL;
     }
   }
@@ -2692,10 +2575,7 @@ bool JitWindowStage::EvalFixedRowsInvertible(
     return nulls == nullptr ||
            ((nulls[idx >> 6U] >> (idx & 63U)) & 1ULL) == 0ULL;
   };
-  auto clamp_m = [&](int64_t x) noexcept -> size_t {
-    return x <= 0 ? 0U
-                  : (x >= static_cast<int64_t>(m) ? m : static_cast<size_t>(x));
-  };
+  auto clamp_m = [&](int64_t x) noexcept { return ClampIndex64(x, m); };
   size_t cur_lo = static_cast<size_t>(state->win_lo);
   size_t cur_hi = static_cast<size_t>(state->win_hi);
   int64_t cnt = state->cnt;
@@ -2734,11 +2614,11 @@ bool JitWindowStage::EvalFixedRowsInvertible(
         }
         nl = reads_val && cnt == 0;
         if (!reads_val) {
-          bits = static_cast<uint64_t>(cnt);
+          bits = U64(cnt);
         } else if (!nl) {
           if (kind == WindowFixedRowsKind::kSumInt) {
             if (sum < INT64_MIN || sum > INT64_MAX) return false;
-            bits = static_cast<uint64_t>(static_cast<int64_t>(sum));
+            bits = U64(static_cast<int64_t>(sum));
           } else {
             if (sum < -(int64_t{1} << 53) || sum > (int64_t{1} << 53)) {
               return false;
@@ -2758,8 +2638,8 @@ bool JitWindowStage::EvalFixedRowsInvertible(
   state->win_hi = cur_hi;
   state->cnt = cnt;
   const auto usum = static_cast<platform::UInt128>(sum);
-  state->sum_lo = static_cast<uint64_t>(usum);
-  state->sum_hi = static_cast<uint64_t>(usum >> 64U);
+  state->sum_lo = U64(usum);
+  state->sum_hi = U64(usum >> 64U);
   return true;
 }
 
@@ -2799,21 +2679,11 @@ bool EvalWindowScanCommon(uint8_t slot_base, uint64_t mode_extra,
   if (auto scan = reinterpret_cast<DescStateRetFn>(AcquireWindowKernelSlot(
           static_cast<uint8_t>(slot_base + static_cast<uint8_t>(eff)), &pin))) {
     pin->RecordExecution(rel_hi - rel_lo);
-    const WinScanDesc desc{vals,
-                           nulls,
-                           order_p,
-                           peer_mask,
-                           front,
-                           back,
-                           out_bits,
-                           out_nulls,
-                           static_cast<uint64_t>(peer_base),
-                           static_cast<uint64_t>(m),
-                           static_cast<uint64_t>(rel_lo),
-                           static_cast<uint64_t>(rel_hi),
-                           sd,
-                           ed,
-                           static_cast<uint64_t>(eff) | mode_extra};
+    const WinScanDesc desc{vals,      nulls,       order_p,
+                           peer_mask, front,       back,
+                           out_bits,  out_nulls,   U64(peer_base),
+                           U64(m),    U64(rel_lo), U64(rel_hi),
+                           sd,        ed,          U64(eff) | mode_extra};
     const uint64_t rc = CallJit(scan, &desc, static_cast<void*>(state));
     if (rc == UINT64_MAX && out_oom != nullptr) {
       *out_oom = true;
@@ -2825,10 +2695,7 @@ bool EvalWindowScanCommon(uint8_t slot_base, uint64_t mode_extra,
   (void)slot_base;
   (void)mode_extra;
 #endif
-  auto clamp_m = [&](int64_t x) noexcept -> size_t {
-    return static_cast<size_t>(
-        std::clamp<int64_t>(x, 0, static_cast<int64_t>(m)));
-  };
+  auto clamp_m = [&](int64_t x) noexcept { return ClampIndex64(x, m); };
   auto write_row = [&](size_t rel, uint64_t b) noexcept {
     out_bits[order_p != nullptr ? order_p[rel] : rel] = b;
   };
@@ -2921,11 +2788,10 @@ bool EvalWindowScanCommon(uint8_t slot_base, uint64_t mode_extra,
         if (fl == 0) {
           while (bl > 0) {
             const WindowRingSlot cur = back[--bl];
-            uint64_t sv = static_cast<uint64_t>(cur.val);
+            uint64_t sv = U64(cur.val);
             uint64_t sc = cur.nn;
-            if (fl > 0 &&
-                !ops.merge(sv, sc, static_cast<uint64_t>(front[fl - 1U].val),
-                           front[fl - 1U].nn, &sv, &sc)) {
+            if (fl > 0 && !ops.merge(sv, sc, U64(front[fl - 1U].val),
+                                     front[fl - 1U].nn, &sv, &sc)) {
               return false;
             }
             front[fl++] = {static_cast<int64_t>(sv), sc};
@@ -2936,8 +2802,8 @@ bool EvalWindowScanCommon(uint8_t slot_base, uint64_t mode_extra,
         ++clo;
       }
       uint64_t qv = bv, qc = bc;
-      if (fl > 0 && !ops.merge(static_cast<uint64_t>(front[fl - 1U].val),
-                               front[fl - 1U].nn, bv, bc, &qv, &qc)) {
+      if (fl > 0 && !ops.merge(U64(front[fl - 1U].val), front[fl - 1U].nn, bv,
+                               bc, &qv, &qc)) {
         return false;
       }
       write_row(rel, ops.fin_bounded(qv, qc));
@@ -3137,11 +3003,10 @@ bool JitWindowStage::EvalDabaExtremum(
       return qc ? qv : 0ULL;
     }
   };
-  return EvalWindowScanCommon(8U, static_cast<uint64_t>(kind) << 2U, frame,
-                              vals, nulls, order_p, peer_mask, peer_base, m,
-                              start_delta, end_delta, rel_lo, rel_hi, front,
-                              back, state, out_bits, out_nulls, nullptr,
-                              Ops{is_dbl, is_max, av, ac, vals, nulls});
+  return EvalWindowScanCommon(
+      8U, U64(kind) << 2U, frame, vals, nulls, order_p, peer_mask, peer_base, m,
+      start_delta, end_delta, rel_lo, rel_hi, front, back, state, out_bits,
+      out_nulls, nullptr, Ops{is_dbl, is_max, av, ac, vals, nulls});
 }
 
 }  // namespace tinylamb

@@ -91,12 +91,11 @@ struct EncStageCacheKey {
 };
 
 void BuildEncodedGuardKey(const LambScalar& program, bool is_filter,
-                          jit_detail::JitCompileTier tier,
-                          const StageInputGuards* guards, string* guard_bits,
-                          bool* wp_all_unchecked) {
+                          JitCompileTier tier, const StageInputGuards* guards,
+                          string* guard_bits, bool* wp_all_unchecked) {
   guard_bits->clear();
   *wp_all_unchecked = false;
-  if (guards == nullptr || tier == jit_detail::JitCompileTier::kTierD) return;
+  if (guards == nullptr || tier == JitCompileTier::kTierD) return;
   const StageWpGuard wp = ComputeStageWpGuard(program);
   const bool wp_ok = wp.covers_all_checks && wp.SatisfiedBy(*guards) &&
                      (!wp.slots.empty() || !wp.frame_slots.empty() ||
@@ -106,21 +105,19 @@ void BuildEncodedGuardKey(const LambScalar& program, bool is_filter,
     out.reserve(r.facts.size() + 1U);
     for (const auto& f : r.facts) {
       const uint8_t nb =
-          (f.range_strength != FactStrength::kNone &&
-           f.narrow_signed_bits > 0 && f.narrow_signed_bits <= 32)
+          (f.range_strength != FS::kNone && f.narrow_signed_bits > 0 &&
+           f.narrow_signed_bits <= 32)
               ? static_cast<uint8_t>(
                     f.narrow_signed_bits <= 8U
                         ? 3U
                         : (f.narrow_signed_bits <= 16U ? 2U : 1U))
               : uint8_t{0};
       const uint8_t b = static_cast<uint8_t>(
-          ((promote_wp || f.unchecked != FactStrength::kNone) ? 1U : 0U) |
-          ((promote_wp || f.date_range_check_free != FactStrength::kNone)
-               ? 2U
-               : 0U) |
-          (f.bool_canonical != FactStrength::kNone ? 4U : 0U) |
+          ((promote_wp || f.unchecked != FS::kNone) ? 1U : 0U) |
+          ((promote_wp || f.date_range_check_free != FS::kNone) ? 2U : 0U) |
+          (f.bool_canonical != FS::kNone ? 4U : 0U) |
           ((f.error_state == ErrorState::kNever &&
-            f.error_strength != FactStrength::kNone)
+            f.error_strength != FS::kNone)
                ? 8U
                : 0U) |
           (nb << 4U));
@@ -143,19 +140,17 @@ uint64_t HashEncodedProgram(const LambScalar& prog) noexcept {
                                    uint64_t{prog.code.size()} ^
                                    (uint64_t{prog.num_frame_slots} << 16U));
   for (const auto& inst : prog.code) {
-    const uint64_t w0 = static_cast<uint64_t>(inst.kind) |
-                        (static_cast<uint64_t>(inst.op) << 8U) |
-                        (static_cast<uint64_t>(inst.unary) << 16U) |
-                        (static_cast<uint64_t>(inst.type) << 24U) |
-                        (static_cast<uint64_t>(inst.lhs) << 32U);
+    const uint64_t w0 = U64(inst.kind) | (U64(inst.op) << 8U) |
+                        (U64(inst.unary) << 16U) | (U64(inst.type) << 24U) |
+                        (U64(inst.lhs) << 32U);
     h = SplitMix64Finalizer(h ^ w0);
-    h = SplitMix64Finalizer(h ^ static_cast<uint64_t>(inst.rhs));
+    h = SplitMix64Finalizer(h ^ U64(inst.rhs));
   }
   for (const int64_t w : prog.imm_words) {
-    h = SplitMix64Finalizer(h ^ static_cast<uint64_t>(w));
+    h = SplitMix64Finalizer(h ^ U64(w));
   }
   for (const uint32_t e : prog.extra_operands) {
-    h = SplitMix64Finalizer(h ^ static_cast<uint64_t>(e));
+    h = SplitMix64Finalizer(h ^ U64(e));
   }
   return h;
 }
@@ -167,30 +162,23 @@ struct EncStageCacheKeyHash {
                                      (uint64_t{k.tier_opt} << 2U) ^
                                      (k.wp_all_unchecked ? 1ULL << 10U : 0ULL));
     if (!k.guard_bits.empty()) {
-      h = SplitMix64Finalizer(
-          h ^ static_cast<uint64_t>(std::hash<string_view>{}(k.guard_bits)));
+      h = SplitMix64Finalizer(h ^ U64(std::hash<string_view>{}(k.guard_bits)));
     }
     for (const auto& s : k.specs) {
-      const uint64_t pack = static_cast<uint64_t>(s.kind) |
-                            (static_cast<uint64_t>(s.width_spec) << 8U) |
-                            (static_cast<uint64_t>(s.is_f64) << 16U) |
-                            (static_cast<uint64_t>(s.is_slice) << 17U) |
-                            (static_cast<uint64_t>(s.is_unsigned) << 18U) |
-                            (static_cast<uint64_t>(s.fastlanes) << 19U) |
-                            (static_cast<uint64_t>(s.msb_first) << 20U) |
-                            (static_cast<uint64_t>(s.has_nulls) << 21U) |
-                            (static_cast<uint64_t>(s.const_is_null) << 22U) |
-                            (static_cast<uint64_t>(s.unit_stride) << 23U) |
-                            (static_cast<uint64_t>(s.zero_first_row) << 24U);
+      const uint64_t pack =
+          U64(s.kind) | (U64(s.width_spec) << 8U) | (U64(s.is_f64) << 16U) |
+          (U64(s.is_slice) << 17U) | (U64(s.is_unsigned) << 18U) |
+          (U64(s.fastlanes) << 19U) | (U64(s.msb_first) << 20U) |
+          (U64(s.has_nulls) << 21U) | (U64(s.const_is_null) << 22U) |
+          (U64(s.unit_stride) << 23U) | (U64(s.zero_first_row) << 24U);
       h = SplitMix64Finalizer(h ^ (pack + 0x9e3779b97f4a7c15ULL));
     }
     return static_cast<size_t>(h);
   }
 };
 
-using EncStageCache =
-    jit_detail::SingleflightJitCache<EncStageCacheKey, CompiledModPtr,
-                                     EncStageCacheKeyHash>;
+using EncStageCache = SingleflightJitCache<EncStageCacheKey, CompiledModPtr,
+                                           EncStageCacheKeyHash>;
 EncStageCache& EncodedStageJitCache() {
   // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
   static auto* const cache = new EncStageCache(256, size_t{16} << 20);
@@ -215,8 +203,8 @@ bool ValidateEncodedProgram(
       if (inst.GetMaskOp() == LambScalar::MaskOp::kOnError) return false;
       continue;
     }
-    if (inst.type != ValueType::kInt64 && inst.type != ValueType::kDate &&
-        inst.type != ValueType::kTime && inst.type != ValueType::kDouble) {
+    if (inst.type != VT::kInt64 && inst.type != VT::kDate &&
+        inst.type != VT::kTime && inst.type != VT::kDouble) {
       return false;
     }
     switch (inst.kind) {
@@ -236,37 +224,35 @@ bool ValidateEncodedProgram(
         break;
       case K::kSelect: {
         if (inst.rhs + 1U >= prog.extra_operands.size()) return false;
-        if (inst.type != ValueType::kDouble &&
-            (prog.code[prog.SelectThen(i)].type == ValueType::kDouble ||
-             prog.code[prog.SelectElse(i)].type == ValueType::kDouble)) {
+        if (inst.type != VT::kDouble &&
+            (prog.code[prog.SelectThen(i)].type == VT::kDouble ||
+             prog.code[prog.SelectElse(i)].type == VT::kDouble)) {
           return false;
         }
         break;
       }
       case K::kNullIf:
-        if (inst.type != ValueType::kDouble &&
-            prog.code[inst.lhs].type == ValueType::kDouble) {
+        if (inst.type != VT::kDouble &&
+            prog.code[inst.lhs].type == VT::kDouble) {
           return false;
         }
         break;
       case K::kCoalesce:
-        if (inst.type != ValueType::kDouble &&
-            (prog.code[inst.lhs].type == ValueType::kDouble ||
-             prog.code[inst.rhs].type == ValueType::kDouble)) {
+        if (inst.type != VT::kDouble &&
+            (prog.code[inst.lhs].type == VT::kDouble ||
+             prog.code[inst.rhs].type == VT::kDouble)) {
           return false;
         }
         break;
       case K::kCast:
         break;
       case K::kUnary:
-        if ((inst.unary == UnaryOperation::kBitwiseNot ||
-             inst.unary == UnaryOperation::kNot) &&
-            (inst.type == ValueType::kDouble ||
-             prog.code[inst.lhs].type == ValueType::kDouble)) {
+        if ((inst.unary == UO::kBitwiseNot || inst.unary == UO::kNot) &&
+            (inst.type == VT::kDouble ||
+             prog.code[inst.lhs].type == VT::kDouble)) {
           return false;
         }
-        if (inst.type == ValueType::kDate &&
-            inst.unary == UnaryOperation::kMinus) {
+        if (inst.type == VT::kDate && inst.unary == UO::kMinus) {
           return false;
         }
         break;
@@ -289,15 +275,15 @@ bool ValidateEncodedProgram(
           case BO::kIsDistinctFrom:
           case BO::kIsNotDistinctFrom:
             if (inst.op == BO::kModulo &&
-                (inst.type == ValueType::kDouble ||
-                 prog.code[inst.lhs].type == ValueType::kDouble ||
-                 prog.code[inst.rhs].type == ValueType::kDouble)) {
+                (inst.type == VT::kDouble ||
+                 prog.code[inst.lhs].type == VT::kDouble ||
+                 prog.code[inst.rhs].type == VT::kDouble)) {
               return false;
             }
             if (inst.op == BO::kXor &&
-                (inst.type == ValueType::kDouble ||
-                 prog.code[inst.lhs].type == ValueType::kDouble ||
-                 prog.code[inst.rhs].type == ValueType::kDouble)) {
+                (inst.type == VT::kDouble ||
+                 prog.code[inst.lhs].type == VT::kDouble ||
+                 prog.code[inst.rhs].type == VT::kDouble)) {
               return false;
             }
             break;
@@ -355,18 +341,18 @@ CodecDesc CodecDescFromReadSpec(const StageProgram::EncodedReadSpec& s,
 #ifdef TINYLAMB_HAS_LLVM
 namespace jit_detail {
 bool CodegenBuilder::EmitEncodedCodecKernel(JitEncodedCodecStage::Kernel kernel,
-                                            jit_detail::JitCompileTier tier) {
+                                            JitCompileTier tier) {
   using CK = JitEncodedCodecStage::Kernel;
   if constexpr (std::endian::native != std::endian::little) {
     return false;
   }
-  const auto feats_opt = jit_detail::TryGetHostTargetFeaturesLE();
+  const auto feats_opt = TryGetHostTargetFeaturesLE();
   const string_view feats = feats_opt ? string_view(*feats_opt) : string_view{};
   auto lanes_of = [&](unsigned bits) -> unsigned {
     if (!feats_opt) return 1U;
-    if (bits == 8U) return jit_detail::SimdLaneWidth8(feats);
-    if (bits == 64U) return jit_detail::SimdLaneWidth64(feats);
-    return jit_detail::SimdLaneWidthForBits(feats, static_cast<uint8_t>(bits));
+    if (bits == 8U) return SimdLaneWidth8(feats);
+    if (bits == 64U) return SimdLaneWidth64(feats);
+    return SimdLaneWidthForBits(feats, static_cast<uint8_t>(bits));
   };
   LFn* fn = nullptr;
   auto field = [&](auto m) { return DescField(fn->getArg(0), m); };
@@ -374,7 +360,7 @@ bool CodegenBuilder::EmitEncodedCodecKernel(JitEncodedCodecStage::Kernel kernel,
   // null pointers.
   auto row_at = [&](Val* sel, Val* i) -> Val* {
     return u.IfElse(
-        u.b.CreateIsNull(sel), "ec.sel", [&]() -> Val* { return i; },
+        IsNullP(u, sel), "ec.sel", [&]() -> Val* { return i; },
         [&]() -> Val* {
           return u.Z64(u.LoadAt(u.i32, sel, i, alignof(uint32_t), true));
         });
@@ -394,11 +380,7 @@ bool CodegenBuilder::EmitEncodedCodecKernel(JitEncodedCodecStage::Kernel kernel,
   // One arm per code width, selected by the descriptor's `code_bytes`; `emit`
   // returns the arm's result.
   BB* corrupt = nullptr;
-  auto require = [&](Val* ok) {
-    BB* next = u.BB(fn, "ec.ok");
-    CBr(u, ok, next, corrupt, u.LikelyWeights());
-    SetIP(u, next);
-  };
+  auto require = [&](Val* ok) { EmitBailIf(fn, u.Not(ok), corrupt, "ec.ok"); };
   auto for_code_widths = [&](Val* code_bytes, span<const unsigned> widths,
                              auto&& emit) {
     if (widths.size() == 1U) {
@@ -408,7 +390,7 @@ bool CodegenBuilder::EmitEncodedCodecKernel(JitEncodedCodecStage::Kernel kernel,
                                   static_cast<unsigned>(widths.size()));
       for (const unsigned bits : widths) {
         BB* arm = u.BB(fn, "ec.arm" + std::to_string(bits));
-        sw->addCase(u.b.getInt64(bits / 8U), arm);
+        sw->addCase(u.I64(bits / 8U), arm);
         SetIP(u, arm);
         Ret(u, emit(bits));
       }
@@ -456,19 +438,18 @@ bool CodegenBuilder::EmitEncodedCodecKernel(JitEncodedCodecStage::Kernel kernel,
     };
     // `<W x i8>` hits through a 256-bit lookup table held in registers.
     auto lut_hits = [&](unsigned w) {
-      auto* v16 = llvm::FixedVectorType::get(u.i8, 16);
-      std::vector<int> repeat;
+      auto* v16 = VecTy(u.i8, 16);
+      vector<int> repeat;
       for (unsigned j = 0; j < w; ++j)
         repeat.push_back(static_cast<int>(j & 15U));
       auto widen = [&](Val* v) {
         return u.b.CreateShuffleVector(v, v, repeat);
       };
-      const std::array<uint8_t, 16> kPow2{1, 2, 4, 8, 16, 32, 64, 128,
-                                          1, 2, 4, 8, 16, 32, 64, 128};
+      const array<uint8_t, 16> kPow2{1, 2, 4, 8, 16, 32, 64, 128,
+                                     1, 2, 4, 8, 16, 32, 64, 128};
       auto half = [&](uint64_t off) {
         return widen(u.b.CreateAlignedLoad(
-            v16, u.b.CreateInBoundsGEP(u.i8, bitset, u.I64(off)),
-            llvm::Align(1)));
+            v16, IGep(u, u.i8, bitset, u.I64(off)), llvm::Align(1)));
       };
       return [&, w, lo = half(0), hi = half(16),
               pow2 = widen(llvm::ConstantDataVector::get(*u.ctx, kPow2))](
@@ -488,8 +469,8 @@ bool CodegenBuilder::EmitEncodedCodecKernel(JitEncodedCodecStage::Kernel kernel,
         return u.Ne(bits, LaneC(bits, 0));
       };
     };
-    static constexpr std::array<unsigned, 1> kU8{8};
-    static constexpr std::array<unsigned, 2> kWide{16, 32};
+    static constexpr array<unsigned, 1> kU8{8};
+    static constexpr array<unsigned, 2> kWide{16, 32};
     for_code_widths(
         is_u8 ? nullptr : field(&Desc::code_bytes),
         is_u8 ? span<const unsigned>(kU8) : span<const unsigned>(kWide),
@@ -501,12 +482,11 @@ bool CodegenBuilder::EmitEncodedCodecKernel(JitEncodedCodecStage::Kernel kernel,
           // dictionary the lane type cannot bound, goes row by row.
           Ty* lane = u.b.getIntNTy(bits);
           Val* last = u.Sub(dict_size, u.I64(1));
-          Val* vectorizable =
-              u.And(u.b.CreateIsNull(sel),
-                    u.Ule(last, u.I64((uint64_t{1} << bits) - 1U)));
+          Val* vectorizable = u.And(
+              IsNullP(u, sel), u.Ule(last, u.I64((uint64_t{1} << bits) - 1U)));
           Val* vec_end = u.Sel(
               vectorizable, u.And(count, u.I64(~uint64_t{w - 1U})), u.I64(0));
-          Val* limit = u.b.CreateVectorSplat(w, u.b.CreateTrunc(last, lane));
+          Val* limit = Splat(u, w, Trunc(u, last, lane));
           auto body = [&](auto&& append) {
             return EmitLoopRegion(
                 w, fn, u.I64(0), vec_end, {u.I64(0)}, "ec.v",
@@ -514,8 +494,8 @@ bool CodegenBuilder::EmitEncodedCodecKernel(JitEncodedCodecStage::Kernel kernel,
                   Val* code = EmitLaneLoad(w, lane, codes, i);
                   Val* valid = u.Not(EmitLaneNulls(w, null_bm, i,
                                                    /*maybe_absent=*/true));
-                  require(u.Not(u.b.CreateOrReduce(
-                      u.And(valid, u.b.CreateICmpUGT(code, limit)))));
+                  require(u.Not(
+                      OrRed(u, u.And(valid, u.b.CreateICmpUGT(code, limit)))));
                   return {append(i, code, valid, st[0])};
                 })[0];
           };
@@ -563,7 +543,7 @@ bool CodegenBuilder::EmitEncodedCodecKernel(JitEncodedCodecStage::Kernel kernel,
     Val* out_probe = field(&Desc::out_probe);
     Val* out_head = field(&Desc::out_head);
     Val* nil = u.I32(UINT32_MAX);
-    static constexpr std::array<unsigned, 3> kWidths{8, 16, 32};
+    static constexpr array<unsigned, 3> kWidths{8, 16, 32};
     for_code_widths(
         field(&Desc::code_bytes), kWidths, [&](unsigned bits) -> Val* {
           return EmitLoopRegion<1U>(
@@ -577,7 +557,7 @@ bool CodegenBuilder::EmitEncodedCodecKernel(JitEncodedCodecStage::Kernel kernel,
                       Val* code = code_at(bits, codes, row);
                       require(u.Ult(code, dict_size));
                       Val* build = u.IfElse(
-                          u.b.CreateIsNull(remap), "edp.rm",
+                          IsNullP(u, remap), "edp.rm",
                           [&]() -> Val* { return code; },
                           [&]() -> Val* { return code_at(32U, remap, code); });
                       return u.IfElse(
@@ -612,44 +592,39 @@ bool CodegenBuilder::EmitEncodedCodecKernel(JitEncodedCodecStage::Kernel kernel,
     // `codes(width, row)`; transposed layouts read W contiguous lanes only from
     // a W-aligned row.
     auto unpack = [&](Val* cond, bool transposed, auto&& codes) {
-      BB* here = u.BB(fn, "efl.do");
-      BB* next = u.BB(fn, "efl.else");
-      CBr(u, cond, here, next);
-      SetIP(u, here);
-      auto loop = [&](unsigned width, Val* from, Val* to, const char* tag) {
-        EmitLoopRegion(width, fn, from, to, {}, tag,
-                       [&](Val* i, const auto&) -> vector<Val*> {
-                         auto splat = [&](Val* v) {
-                           return width > 1U ? u.b.CreateVectorSplat(width, v)
-                                             : v;
-                         };
-                         Val* code = codes(width, u.Add(first, i));
-                         Val* wide = u.b.CreateZExt(code, LaneTy(code, u.i64));
-                         u.b.CreateAlignedStore(
-                             u.Add(splat(base), u.Mul(wide, splat(stride))),
-                             u.b.CreateInBoundsGEP(u.i64, out_vals, i),
-                             llvm::Align(alignof(int64_t)));
-                         return {};
-                       });
-      };
-      Val* vec_end = u.I64(0);
-      if (w > 1U) {
-        vec_end = u.And(count, u.I64(~uint64_t{w - 1U}));
-        if (transposed) {
-          vec_end = u.Sel(u.Eq(u.And(first, u.I64(w - 1U)), u.I64(0)), vec_end,
-                          u.I64(0));
+      EmitIfThen(u, cond, "efl.do", [&] {
+        auto loop = [&](unsigned width, Val* from, Val* to, const char* tag) {
+          EmitLoopRegion(width, fn, from, to, {}, tag,
+                         [&](Val* i, const auto&) -> vector<Val*> {
+                           auto splat = [&](Val* v) {
+                             return width > 1U ? Splat(u, width, v) : v;
+                           };
+                           Val* code = codes(width, u.Add(first, i));
+                           Val* wide = ZExt(u, code, LaneTy(code, u.i64));
+                           u.b.CreateAlignedStore(
+                               u.Add(splat(base), u.Mul(wide, splat(stride))),
+                               IGep(u, u.i64, out_vals, i),
+                               llvm::Align(alignof(int64_t)));
+                           return {};
+                         });
+        };
+        Val* vec_end = u.I64(0);
+        if (w > 1U) {
+          vec_end = u.And(count, u.I64(~uint64_t{w - 1U}));
+          if (transposed) {
+            vec_end = u.Sel(u.Eq(u.And(first, u.I64(w - 1U)), u.I64(0)),
+                            vec_end, u.I64(0));
+          }
+          loop(w, u.I64(0), vec_end, "efl.v");
         }
-        loop(w, u.I64(0), vec_end, "efl.v");
-      }
-      loop(1U, vec_end, count, "efl.t");
-      Br(u, done);
-      SetIP(u, next);
+        loop(1U, vec_end, count, "efl.t");
+        Br(u, done);
+      });
     };
     auto aligned = [&](Ty* ty) {
       return [&, ty](unsigned width, Val* row) -> Val* {
-        return u.b.CreateAlignedLoad(
-            width > 1U ? llvm::FixedVectorType::get(ty, width) : ty,
-            u.b.CreateInBoundsGEP(ty, packed, row), llvm::Align(1));
+        return u.b.CreateAlignedLoad(width > 1U ? VecTy(ty, width) : ty,
+                                     IGep(u, ty, packed, row), llvm::Align(1));
       };
     };
     auto fastlanes = [&](bool small) {
@@ -658,7 +633,7 @@ bool CodegenBuilder::EmitEncodedCodecKernel(JitEncodedCodecStage::Kernel kernel,
       };
     };
     unpack(u.Eq(bits, u.I64(0)), false, [&](unsigned width, Val*) -> Val* {
-      return width > 1U ? u.b.CreateVectorSplat(width, u.I64(0)) : u.I64(0);
+      return width > 1U ? Splat(u, width, u.I64(0)) : u.I64(0);
     });
     unpack(u.Ult(bits, u.I64(32)), true, fastlanes(/*small=*/true));
     unpack(u.Eq(bits, u.I64(32)), false, aligned(u.i32));
@@ -693,9 +668,7 @@ bool CodegenBuilder::EmitEncodedCodecKernel(JitEncodedCodecStage::Kernel kernel,
               BB* null_bb = u.BB(fn, "errg.null");
               BB* next = u.BB(fn, "errg.next");
               auto null_if = [&](Val* cond) {
-                BB* ok = u.BB(fn, "errg.ok");
-                CBr(u, cond, null_bb, ok);
-                SetIP(u, ok);
+                EmitBailIf(fn, cond, null_bb, "errg.ok");
               };
               Val* row = row_at(active, i);
               null_if(null_at(ref_nulls, row));
@@ -707,7 +680,7 @@ bool CodegenBuilder::EmitEncodedCodecKernel(JitEncodedCodecStage::Kernel kernel,
                            u.Not(u.Ult(ref, target_rows))));
               null_if(bit_or_absent(target_nulls, ref));
               Val* value = code_at(64U, target, ref);
-              BB* value_end = u.b.GetInsertBlock();
+              BB* value_end = CurBB(u);
               Br(u, next);
               SetIP(u, null_bb);
               Br(u, next);
@@ -718,14 +691,10 @@ bool CodegenBuilder::EmitEncodedCodecKernel(JitEncodedCodecStage::Kernel kernel,
               u.StoreAt(u.i64, bits, out_vals, i, alignof(uint64_t), true);
               return {u.Or(st[0], u.Shl(is_null, u.And(i, u.I64(63))))};
             });
-        BB* store = u.BB(fn, "errg.st");
-        BB* stored = u.BB(fn, "errg.std");
-        CBr(u, u.b.CreateIsNotNull(out_nulls), store, stored);
-        SetIP(u, store);
-        u.StoreAt(u.i64, word[0], out_nulls, u.LShr(first, u.I64(6)),
-                  alignof(uint64_t), true);
-        Br(u, stored);
-        SetIP(u, stored);
+        EmitIfThen(u, IsNotNullP(u, out_nulls), "errg.st", [&] {
+          u.StoreAt(u.i64, word[0], out_nulls, u.LShr(first, u.I64(6)),
+                    alignof(uint64_t), true);
+        });
         return {};
       });
   u.b.CreateRetVoid();
@@ -735,8 +704,8 @@ bool CodegenBuilder::EmitEncodedCodecKernel(JitEncodedCodecStage::Kernel kernel,
 bool CodegenBuilder::EmitEncodedStage(
     const LambScalar& program,
     span<const StageProgram::EncodedReadSpec> read_specs, bool is_filter,
-    string_view fn_name, jit_detail::JitCompileTier tier,
-    const StageInputGuards* guards, bool wp_all_unchecked) {
+    string_view fn_name, JitCompileTier tier, const StageInputGuards* guards,
+    bool wp_all_unchecked) {
   if constexpr (std::endian::native != std::endian::little) {
     return false;
   }
@@ -744,7 +713,7 @@ bool CodegenBuilder::EmitEncodedStage(
   using EK = StageProgram::EncodedReadKind;
 
   // The canonical StageProgram of this stage, planned into L5a-sized regions.
-  const std::array<const LambScalar*, 1> frames{&program};
+  const array<const LambScalar*, 1> frames{&program};
   const span<const LambScalar* const> frame_span(frames);
   StageProgram sp = StageProgram::BuildEncoded(
       is_filter ? &program : nullptr,
@@ -754,9 +723,9 @@ bool CodegenBuilder::EmitEncodedStage(
   uint32_t tile_rows = TileSizingOptions::kMaxNarrowTileRows;
   for (const auto& r : sp.regions) tile_rows = std::min(tile_rows, r.tile_rows);
 
-  vector<ValueType> input_types(read_specs.size(), ValueType::kInt64);
+  vector<ValueType> input_types(read_specs.size(), VT::kInt64);
   for (const auto& inst : program.code) {
-    if (inst.kind == LambScalar::Kind::kInput) {
+    if (inst.kind == LK::kInput) {
       input_types[inst.lhs] = inst.type;
     }
   }
@@ -767,33 +736,15 @@ bool CodegenBuilder::EmitEncodedStage(
   }
   const CodecStagePlan codec_plan =
       PlanCodecStage(program, codecs, /*sink_spills=*/false);
-  const bool use_guards = tier != jit_detail::JitCompileTier::kTierD;
+  const bool use_guards = tier != JitCompileTier::kTierD;
   const StageOptOptions enc_opt_opts{.root_true_only = is_filter};
   StageOptResult opt = (use_guards && guards != nullptr)
                            ? AnalyzeLambScalar(program, enc_opt_opts, *guards)
                            : AnalyzeLambScalar(program, enc_opt_opts);
   if (use_guards && wp_all_unchecked) {
-    const auto meta = program.Analyze();
-    for (size_t i = 0; i < opt.facts.size(); ++i) {
-      const auto& inst = program.code[i];
-      if (opt.facts[i].unchecked == FactStrength::kNone) {
-        opt.facts[i].unchecked = FactStrength::kGuarded;
-        if (i < meta.size() && meta[i].IsLive() &&
-            (meta[i].MayError() || (inst.kind == LambScalar::Kind::kBinary &&
-                                    inst.type == ValueType::kDate))) {
-          ++opt.stats.unchecked_guarded;
-        }
-      }
-      if (inst.type == ValueType::kDate &&
-          inst.kind == LambScalar::Kind::kBinary &&
-          (inst.op == BO::kAdd || inst.op == BO::kSubtract) &&
-          opt.facts[i].date_range_check_free == FactStrength::kNone) {
-        opt.facts[i].date_range_check_free = FactStrength::kGuarded;
-      }
-    }
-    opt.all_unchecked = true;
+    (void)PromoteWpAllUnchecked(program, &opt);
   }
-  jit_detail::RecordStageOptStats(opt.stats);
+  RecordStageOptStats(opt.stats);
 
   const bool all_const =
       !read_specs.empty() &&
@@ -806,24 +757,18 @@ bool CodegenBuilder::EmitEncodedStage(
       read_specs.size() == 1U && read_specs[0].kind == EK::kRle;
 
   // Instructions of the cone of `root`, in program order.
-  auto cone_of = [&](uint32_t root) {
-    vector<uint8_t> seen(program.code.size(), 0);
-    vector<uint32_t> stk{root};
-    while (!stk.empty()) {
-      const uint32_t cur = stk.back();
-      stk.pop_back();
-      if (seen[cur]) continue;
-      seen[cur] = 1;
-      if (const uint32_t m = program.MaskOf(cur); m != LambScalar::kRootMask)
-        stk.push_back(m - 1U);
-      program.ForEachOperand(
-          cur, [&](uint32_t ch, LambScalar::Mask) { stk.push_back(ch); });
-    }
+  auto mask_to_order = [](span<const uint8_t> seen) {
     vector<uint32_t> order;
     for (uint32_t id = 0; id < seen.size(); ++id) {
       if (seen[id]) order.push_back(id);
     }
     return order;
+  };
+  auto cone_of = [&](uint32_t root) {
+    vector<uint8_t> seen;
+    CollectInstCone(program, span<const uint32_t>(&root, 1),
+                    /*require_root_mask=*/false, &seen);
+    return mask_to_order(seen);
   };
   // For an all-pure AND conjunct, drop enclosing ancestor masks from the cone
   // when every remaining instruction is strictly total (so a kForBp/kFlat
@@ -850,7 +795,7 @@ bool CodegenBuilder::EmitEncodedStage(
       const bool inst_total =
           cur < opt.facts.size() &&
           opt.facts[cur].error_state == ErrorState::kNever &&
-          ins.type != ValueType::kDouble && [&]() {
+          ins.type != VT::kDouble && [&]() {
             switch (ins.kind) {
               case K::kImm:
               case K::kNull:
@@ -870,7 +815,7 @@ bool CodegenBuilder::EmitEncodedStage(
               case K::kBinary:
                 return IsComparison(ins.op) || LambScalar::IsLogical(ins.op);
               case K::kUnary:
-                return ins.unary != UnaryOperation::kMinus;
+                return ins.unary != UO::kMinus;
               default:
                 return false;
             }
@@ -887,18 +832,14 @@ bool CodegenBuilder::EmitEncodedStage(
           cur, [&](uint32_t ch, LambScalar::Mask) { stk.push_back(ch); });
     }
     if (!total) return cone_of(root);
-    vector<uint32_t> order;
-    for (uint32_t id = 0; id < seen.size(); ++id) {
-      if (seen[id]) order.push_back(id);
-    }
-    return order;
+    return mask_to_order(seen);
   };
   // kFlat/kConst/kForBp conjuncts filter rows BEFORE kDict/kRowRef decodes.
   vector<uint32_t> conjuncts;
   const auto root_id = static_cast<uint32_t>(program.code.size() - 1U);
   auto is_and = [&](uint32_t id) {
-    return program.code[id].kind == LambScalar::Kind::kBinary &&
-           program.code[id].op == BinaryOperation::kAnd;
+    return program.code[id].kind == LK::kBinary &&
+           program.code[id].op == BO::kAnd;
   };
   if (is_filter && is_and(root_id)) {
     conjuncts = PlanConjunctOrder(program, root_id);
@@ -919,14 +860,14 @@ bool CodegenBuilder::EmitEncodedStage(
     const bool all_pure = std::ranges::all_of(conjuncts, [&](uint32_t id) {
       return id < opt.facts.size() &&
              opt.facts[id].error_state == ErrorState::kNever &&
-             program.code[id].type == ValueType::kInt64;
+             program.code[id].type == VT::kInt64;
     });
     if (conjuncts.size() < 2U || !all_pure) conjuncts.clear();
     auto lateness = [&](uint32_t root) {
       int rank = 0;
       for (const uint32_t id : conjunct_cone(root)) {
         const auto& ins = program.code[id];
-        if (ins.kind != LambScalar::Kind::kInput) continue;
+        if (ins.kind != LK::kInput) continue;
         const EK k = read_specs[ins.lhs].kind;
         rank = std::max(rank, k == EK::kRowRef                  ? 2
                               : k == EK::kDict || k == EK::kRle ? 1
@@ -963,12 +904,11 @@ bool CodegenBuilder::EmitEncodedStage(
     vector<size_t> rle;      // Needed RLE columns (loop-carried cursors).
   };
   auto load_field = [&](Val* base, Ty* ty, size_t off, unsigned align = 8) {
-    return u.Load(ty, u.b.CreateInBoundsGEP(u.i8, base, u.I64(off)), align);
+    return u.Load(ty, IGep(u, u.i8, base, u.I64(off)), align);
   };
   auto hoist_col = [&](Val* cols, size_t c) {
     const auto& s = read_specs[c];
-    Val* cp =
-        u.b.CreateInBoundsGEP(u.i8, cols, u.I64(c * sizeof(EncodedColRuntime)));
+    Val* cp = IGep(u, u.i8, cols, u.I64(c * sizeof(EncodedColRuntime)));
     Column h;
     if (s.kind == EK::kConst) {
       if (!s.const_is_null) {
@@ -1005,7 +945,7 @@ bool CodegenBuilder::EmitEncodedStage(
   const llvm::GlobalValue::LinkageTypes kPrivate = LFn::PrivateLinkage;
   // Creates one function over `EncStageRunDesc*` (plus i64 `extra` arguments)
   // with a cold UINT64_MAX error exit; only external functions are inlinable.
-  auto open_fn = [&](const std::string& name,
+  auto open_fn = [&](const string& name,
                      llvm::GlobalValue::LinkageTypes linkage, unsigned extra,
                      vector<uint32_t> order) {
     vector<Ty*> args(1U + extra, u.i64);
@@ -1013,13 +953,13 @@ bool CodegenBuilder::EmitEncodedStage(
     Binding b;
     b.order = std::move(order);
     b.fn = u.CreateFn(u.i64, args, name, linkage);
-    b.fn->addFnAttr(llvm::Attribute::NoUnwind);
-    b.fn->addFnAttr(llvm::Attribute::WillReturn);
-    if (linkage == kPrivate) b.fn->addFnAttr(llvm::Attribute::NoInline);
-    if (tier != jit_detail::JitCompileTier::kTierD) {
-      jit_detail::AddNoCaptureParamAttr(b.fn, 0);
-      b.fn->addParamAttr(0, llvm::Attribute::ReadOnly);
-      b.fn->addParamAttr(0, llvm::Attribute::getWithDereferenceableBytes(
+    b.fn->addFnAttr(Attr::NoUnwind);
+    b.fn->addFnAttr(Attr::WillReturn);
+    if (linkage == kPrivate) b.fn->addFnAttr(Attr::NoInline);
+    if (tier != JitCompileTier::kTierD) {
+      AddNoCaptureParamAttr(b.fn, 0);
+      b.fn->addParamAttr(0, Attr::ReadOnly);
+      b.fn->addParamAttr(0, Attr::getWithDereferenceableBytes(
                                 *u.ctx, sizeof(EncStageRunDesc)));
     }
     BB* entry = u.Entry(b.fn);
@@ -1040,11 +980,10 @@ bool CodegenBuilder::EmitEncodedStage(
     b.lit.assign(program.num_frame_slots, nullptr);
     for (const uint32_t id : b.order) {
       const auto& inst = program.code[id];
-      if (inst.kind == LambScalar::Kind::kInput && !b.needed[inst.lhs]) {
+      if (inst.kind == LK::kInput && !b.needed[inst.lhs]) {
         b.needed[inst.lhs] = 1;
         if (read_specs[inst.lhs].kind == EK::kRle) b.rle.push_back(inst.lhs);
-      } else if (inst.kind == LambScalar::Kind::kFrameSlot &&
-                 b.lit[inst.lhs] == nullptr) {
+      } else if (inst.kind == LK::kFrameSlot && b.lit[inst.lhs] == nullptr) {
         b.lit[inst.lhs] =
             u.LoadAt(u.i64, lits, u.I64(inst.lhs), alignof(int64_t), true);
       }
@@ -1054,7 +993,7 @@ bool CodegenBuilder::EmitEncodedStage(
   // C10: inputs and outputs never overlap, so every memory access is tagged
   // with one of two disjoint alias scopes.
   auto close_fn = [&](const Binding& b) {
-    if (tier == jit_detail::JitCompileTier::kTierD) return;
+    if (tier == JitCompileTier::kTierD) return;
     vector<const Val*> in{b.fn->getArg(0), b.cols, b.sel};
     for (const auto& c : b.col)
       in.insert(in.end(), {c.data, c.null_bm, c.aux_ptr, c.aux_null_bm});
@@ -1069,14 +1008,14 @@ bool CodegenBuilder::EmitEncodedStage(
   };
   auto bit_at = [&](Val* bm, Val* idx) -> Val* {
     if (bm == nullptr) return BFalse(u);
-    return guarded(u.b.CreateIsNotNull(bm), "es.bm", BFalse(u), [&]() -> Val* {
+    return guarded(IsNotNullP(u, bm), "es.bm", BFalse(u), [&]() -> Val* {
       return IsNull(bm, idx, nullptr, nullptr, /*inbounds=*/true);
     });
   };
   // First run whose end is beyond row `pr`.
   auto rle_search = [&](const Column& h, Val* pr) -> Val* {
-    LFn* f = u.b.GetInsertBlock()->getParent();
-    BB* pre = u.b.GetInsertBlock();
+    LFn* f = CurBB(u)->getParent();
+    BB* pre = CurBB(u);
     BB* hdr = u.BB(f, "es.rbh");
     BB* step = u.BB(f, "es.rbb");
     BB* done = u.BB(f, "es.rbd");
@@ -1099,8 +1038,8 @@ bool CodegenBuilder::EmitEncodedStage(
   };
   // Advances a run cursor to the run containing `pr` (rows ascend).
   auto rle_advance = [&](const Column& h, Val* cur, Val* pr) -> Val* {
-    LFn* f = u.b.GetInsertBlock()->getParent();
-    BB* pre = u.b.GetInsertBlock();
+    LFn* f = CurBB(u)->getParent();
+    BB* pre = CurBB(u);
     BB* hdr = u.BB(f, "es.rah");
     BB* cmp = u.BB(f, "es.rcmp");
     BB* step = u.BB(f, "es.ras");
@@ -1129,21 +1068,17 @@ bool CodegenBuilder::EmitEncodedStage(
       if (s.const_is_null) return {u.I64(0), BTrue(u)};
       return {h.param0, BFalse(u)};
     }
-    auto fail_if = [&](Val* bad) {
-      BB* ok = u.BB(b.fn, "es.ok");
-      CBr(u, bad, b.err_bb, ok, u.UnlikelyWeights());
-      SetIP(u, ok);
-    };
+    auto fail_if = [&](Val* bad) { EmitBailIf(b.fn, bad, b.err_bb, "es.ok"); };
     // Emits `read` for non-NULL rows only; NULL rows yield {0, NULL}.
     auto present = [&](Val* absent, const char* tag, auto&& read) -> SsaLane {
       if (absent == BFalse(u)) return read();
-      BB* pre = u.b.GetInsertBlock();
+      BB* pre = CurBB(u);
       BB* go = u.BB(b.fn, tag);
-      BB* join = u.BB(b.fn, std::string(tag) + ".j");
+      BB* join = u.BB(b.fn, string(tag) + ".j");
       CBr(u, absent, join, go);
       SetIP(u, go);
       const SsaLane x = read();
-      BB* end = u.b.GetInsertBlock();
+      BB* end = CurBB(u);
       Br(u, join);
       SetIP(u, join);
       return {u.Phi2(u.i64, u.I64(0), pre, x.bits, end),
@@ -1159,7 +1094,7 @@ bool CodegenBuilder::EmitEncodedStage(
     return present(no_row, "es.row", [&]() -> SsaLane {
       if (s.kind == EK::kRle) {
         if (run == nullptr) run = rle_search(h, pr);
-        fail_if(u.b.CreateICmpUGE(run, h.param1));
+        fail_if(Uge(u, run, h.param1));
         return cell(h.data, h.null_bm, run);
       }
       if (s.kind == EK::kFlat) return cell(h.data, h.null_bm, pr);
@@ -1168,7 +1103,7 @@ bool CodegenBuilder::EmitEncodedStage(
           Val* code = u.Z64(EmitByteAlignedCodes(
               u, h.data, pr, static_cast<uint8_t>(s.width_spec * 8U), 1U,
               /*swap=*/false));
-          fail_if(u.b.CreateICmpUGE(code, h.param1));
+          fail_if(Uge(u, code, h.param1));
           return {u.LoadAt(u.i64, h.aux_ptr, code, alignof(uint64_t), true),
                   BFalse(u)};
         }
@@ -1177,7 +1112,7 @@ bool CodegenBuilder::EmitEncodedStage(
               u, h.data, pr, static_cast<uint8_t>(s.width_spec * 8U), 1U,
               /*swap=*/false));
           Val* bad = u.Or(u.Eq(ref, u.I64(uint64_t{kNullRowIndex})),
-                          u.b.CreateICmpUGE(ref, h.param1));
+                          Uge(u, ref, h.param1));
           return present(bad, "es.ref", [&]() -> SsaLane {
             return cell(h.aux_ptr, h.aux_null_bm, ref);
           });
@@ -1200,18 +1135,18 @@ bool CodegenBuilder::EmitEncodedStage(
     Binding b;
     b.fn = u.CreateFn(dec_ret_ty, {u.ptr, u.i64},
                       "tinylamb_enc_dec_" + std::to_string(c), kPrivate);
-    b.fn->addFnAttr(llvm::Attribute::NoUnwind);
-    b.fn->addFnAttr(llvm::Attribute::WillReturn);
-    b.fn->addFnAttr(llvm::Attribute::NoInline);
+    b.fn->addFnAttr(Attr::NoUnwind);
+    b.fn->addFnAttr(Attr::WillReturn);
+    b.fn->addFnAttr(Attr::NoInline);
 #if defined(__clang__) && (defined(__x86_64__) || defined(__aarch64__))
-    if (tier != jit_detail::JitCompileTier::kTierD) {
+    if (tier != JitCompileTier::kTierD) {
       b.fn->setCallingConv(llvm::CallingConv::PreserveMost);
     }
 #endif
-    if (tier != jit_detail::JitCompileTier::kTierD) {
-      jit_detail::AddNoCaptureParamAttr(b.fn, 0);
-      b.fn->addParamAttr(0, llvm::Attribute::ReadOnly);
-      b.fn->addParamAttr(0, llvm::Attribute::NonNull);
+    if (tier != JitCompileTier::kTierD) {
+      AddNoCaptureParamAttr(b.fn, 0);
+      b.fn->addParamAttr(0, Attr::ReadOnly);
+      b.fn->addParamAttr(0, Attr::NonNull);
     }
     BB* entry = u.Entry(b.fn);
     b.err_bb = u.BB(b.fn, "ed.err");
@@ -1227,11 +1162,10 @@ bool CodegenBuilder::EmitEncodedStage(
     return b.fn;
   };
 
-  const string_view feats =
-      jit_detail::SharedOrcJitEngine::Global().TargetFeatures();
+  const string_view feats = SharedOrcJitEngine::Global().TargetFeatures();
   auto no_lanes = [&](unsigned w) -> Val* {
-    return llvm::ConstantInt::getFalse(
-        w > 1U ? static_cast<Ty*>(llvm::FixedVectorType::get(u.i1, w)) : u.i1);
+    return llvm::ConstantInt::getFalse(w > 1U ? static_cast<Ty*>(VecTy(u.i1, w))
+                                              : u.i1);
   };
   auto passes = [&](const SsaLane& x) {
     return u.And(u.Not(x.is_null), u.Ne(x.bits, LaneC(x.bits, 0)));
@@ -1253,26 +1187,25 @@ bool CodegenBuilder::EmitEncodedStage(
       auto* pair_call = u.b.CreateCall(dec_helpers[c], {b.cols, pr});
       pair_call->setCallingConv(dec_helpers[c]->getCallingConv());
       Val* pair = pair_call;
-      Val* status = u.b.CreateExtractValue(pair, 1);
+      Val* status = Ev(u, pair, 1);
       if (read_specs[c].kind == EK::kDict || read_specs[c].kind == EK::kRle) {
         BB* ok = u.BB(b.fn, "es.dok");
         CBr(u, u.Eq(status, u.I64(2)), b.err_bb, ok, u.UnlikelyWeights());
         SetIP(u, ok);
       }
-      return {u.b.CreateExtractValue(pair, 0), u.Ne(status, u.I64(0))};
+      return {Ev(u, pair, 0), u.Ne(status, u.I64(0))};
     }
     const auto& s = read_specs[c];
     const Column& h = b.col[c];
     if (s.kind == EK::kConst) {
       Val* v = s.const_is_null ? u.I64(0) : h.param0;
-      return {u.b.CreateVectorSplat(sh.width, u.b.CreateTrunc(v, sh.elem)),
+      return {Splat(u, sh.width, Trunc(u, v, sh.elem)),
               s.const_is_null ? u.Not(no_lanes(sh.width)) : no_lanes(sh.width)};
     }
     if (s.kind == EK::kFlat) {
-      auto* v =
-          u.Load(llvm::FixedVectorType::get(u.i64, sh.width),
-                 u.b.CreateInBoundsGEP(u.i64, h.data, pr), alignof(int64_t));
-      return {u.b.CreateTrunc(v, LaneTy(v, sh.elem)), no_lanes(sh.width)};
+      auto* v = u.Load(VecTy(u.i64, sh.width), IGep(u, u.i64, h.data, pr),
+                       alignof(int64_t));
+      return {Trunc(u, v, LaneTy(v, sh.elem)), no_lanes(sh.width)};
     }
     return {EmitForBpLanes(u, s, h.data, h.param0, h.param1,
                            u.Add(h.first_row, pr), sh.width, sh.elem),
@@ -1286,8 +1219,8 @@ bool CodegenBuilder::EmitEncodedStage(
   auto error_barrier = [&](const Binding& b, const Group& g) {
     if (g.err == LaneB(g.err, false)) return;
     BB* ok = u.BB(b.fn, "es.ok");
-    CBr(u, g.err->getType()->isVectorTy() ? u.b.CreateOrReduce(g.err) : g.err,
-        b.err_bb, ok, u.UnlikelyWeights());
+    CBr(u, g.err->getType()->isVectorTy() ? OrRed(u, g.err) : g.err, b.err_bb,
+        ok, u.UnlikelyWeights());
     SetIP(u, ok);
   };
 
@@ -1296,8 +1229,8 @@ bool CodegenBuilder::EmitEncodedStage(
   auto emit_rows =
       [&](const Binding& b, const LaneShape& sh, Val* begin, Val* end,
           Val* cursor, Val* null_word, bool with_sel, bool in_place,
-          uint32_t root, const std::string& tag,
-          span<const uint32_t> extra_roots = {}) -> std::pair<Val*, Val*> {
+          uint32_t root, const string& tag,
+          span<const uint32_t> extra_roots = {}) -> pair<Val*, Val*> {
     const unsigned w = sh.width;
     vector<Val*> inits{is_filter ? cursor : null_word};
     const bool carry_rle = w == 1U && !with_sel && !b.rle.empty();
@@ -1366,48 +1299,37 @@ bool CodegenBuilder::EmitEncodedStage(
               Val* v = u.Sel(x.is_null, LaneC(x.bits, 0), LaneBits(u, x.bits));
               if (w > 1U) {
                 Ty* wide = LaneTy(v, u.i64);
-                v = sh.is_unsigned ? u.b.CreateZExt(v, wide)
-                                   : u.b.CreateSExt(v, wide);
+                v = sh.is_unsigned ? ZExt(u, v, wide) : SExt(u, v, wide);
               }
-              auto* store =
-                  u.b.CreateStore(v, u.b.CreateInBoundsGEP(u.i64, b.vals, row));
+              auto* store = u.b.CreateStore(v, IGep(u, u.i64, b.vals, row));
               store->setAlignment(llvm::Align(alignof(uint64_t)));
               // `Run` pre-zeroes out_nulls, so non-NULL lanes store none.
               if (x.is_null == LaneB(x.is_null, false)) return;
-              Val* bits = w > 1U
-                              ? u.b.CreateBitCast(x.is_null, u.b.getIntNTy(w))
-                              : x.is_null;
+              Val* bits =
+                  w > 1U ? BCast(u, x.is_null, u.b.getIntNTy(w)) : x.is_null;
               Val* off = u.And(row, u.I64(63));
               Val* word = u.Or(env.state[0], u.Shl(u.Z64(bits), off));
-              BB* pre = u.b.GetInsertBlock();
-              BB* flush = u.BB(b.fn, "es.nfl");
-              BB* next = u.BB(b.fn, "es.nfd");
-              CBr(u, u.Eq(off, u.I64(64U - w)), flush, next);
-              SetIP(u, flush);
-              u.StoreAt(u.i64, word, b.nulls, u.LShr(row, u.I64(6)), 8, true);
-              Br(u, next);
-              SetIP(u, next);
-              env.state[0] = u.Phi2(u.i64, word, pre, u.I64(0), flush);
+              Val* is_flush = u.Eq(off, u.I64(64U - w));
+              EmitIfThen(u, is_flush, "es.nfl", [&] {
+                u.StoreAt(u.i64, word, b.nulls, u.LShr(row, u.I64(6)), 8, true);
+              });
+              env.state[0] = u.Sel(is_flush, u.I64(0), word);
             },
             .barrier = [&](const StageProgram::Op&, RegionValueEnv&) {
               error_barrier(b, g);
             },
         });
-    return is_filter ? std::pair<Val*, Val*>{res[0], null_word}
-                     : std::pair<Val*, Val*>{cursor, res[0]};
+    return is_filter ? pair<Val*, Val*>{res[0], null_word}
+                     : pair<Val*, Val*>{cursor, res[0]};
   };
-  auto finish_rows = [&](const Binding& b, std::pair<Val*, Val*> out) {
+  auto finish_rows = [&](const Binding& b, pair<Val*, Val*> out) {
     if (is_filter) {
       Ret(u, out.first);
       return;
     }
-    BB* tail = u.BB(b.fn, "es.tfl");
-    BB* done = u.BB(b.fn, "es.td");
-    CBr(u, u.Ne(u.And(b.count, u.I64(63)), u.I64(0)), tail, done);
-    SetIP(u, tail);
-    u.StoreAt(u.i64, out.second, b.nulls, u.LShr(b.count, u.I64(6)), 8, true);
-    Br(u, done);
-    SetIP(u, done);
+    EmitIfThen(u, u.Ne(u.And(b.count, u.I64(63)), u.I64(0)), "es.tfl", [&] {
+      u.StoreAt(u.i64, out.second, b.nulls, u.LShr(b.count, u.I64(6)), 8, true);
+    });
     Ret(u, b.count);
   };
   // Sets the pre-zeroed null bits of rows [begin, end) when `is_null`.
@@ -1425,7 +1347,7 @@ bool CodegenBuilder::EmitEncodedStage(
           Val* hi = u.Sel(u.Ult(room, u.I64(64)), room, u.I64(64));
           Val* mask = u.Shl(
               u.LShr(u.I64(~uint64_t{0}), u.Sub(u.I64(64), u.Sub(hi, lo))), lo);
-          Val* p = u.b.CreateInBoundsGEP(u.i64, b.nulls, w);
+          Val* p = IGep(u, u.i64, b.nulls, w);
           u.Store(u.Or(u.Load(u.i64, p, 8), mask), p);
           return {};
         });
@@ -1446,16 +1368,14 @@ bool CodegenBuilder::EmitEncodedStage(
 
   // C4: `<W x i64>` lanes when every column in `order` reads contiguously and
   // every op has a trap-free vector form; narrower lanes when ranges allow it.
-  const auto host_feats = jit_detail::TryGetHostTargetFeaturesLE();
+  const auto host_feats = TryGetHostTargetFeaturesLE();
   const unsigned w64 =
-      host_feats ? jit_detail::SimdLaneWidth64(
-                       *host_feats, jit_detail::PreferJitVectorWidth())
-                 : 1U;
+      host_feats ? SimdLaneWidth64(*host_feats, PreferJitVectorWidth()) : 1U;
   auto is_order_simd_ok = [&](span<const uint32_t> order) -> bool {
     if (single_rle || w64 < 2U) return false;
     for (const uint32_t id : order) {
       const auto& ins = program.code[id];
-      if (ins.type == ValueType::kDouble) return false;
+      if (ins.type == VT::kDouble) return false;
       using K = LambScalar::Kind;
       switch (ins.kind) {
         case K::kInput: {
@@ -1505,11 +1425,11 @@ bool CodegenBuilder::EmitEncodedStage(
     bool any_flat = false;
     for (const uint32_t id : order) {
       const auto& ins = program.code[id];
-      if (ins.kind == LambScalar::Kind::kBinary) {
+      if (ins.kind == LK::kBinary) {
         fits &= ins.op != BO::kMultiply;
         add_sub += ins.op == BO::kAdd || ins.op == BO::kSubtract;
       }
-      if (ins.kind != LambScalar::Kind::kInput) continue;
+      if (ins.kind != LK::kInput) continue;
       const auto& s = read_specs[ins.lhs];
       unsigned need = 0U;
       if (s.kind == EK::kForBp && s.fastlanes) {
@@ -1521,7 +1441,7 @@ bool CodegenBuilder::EmitEncodedStage(
       } else if (s.kind == EK::kFlat) {
         any_flat = true;
         const auto* f = id < opt.facts.size() ? &opt.facts[id] : nullptr;
-        fits &= f != nullptr && f->range_strength != FactStrength::kNone &&
+        fits &= f != nullptr && f->range_strength != FS::kNone &&
                 f->narrow_signed_bits != 0U;
         need = f != nullptr ? f->narrow_signed_bits : 64U;
       }
@@ -1534,13 +1454,12 @@ bool CodegenBuilder::EmitEncodedStage(
         return;
       for (const uint32_t id : order) {
         const auto& ins = program.code[id];
-        if (ins.kind != LambScalar::Kind::kImm) continue;
+        if (ins.kind != LK::kImm) continue;
         const int64_t v = program.imm_words[ins.lhs];
         if (v < lo / scale || v > hi / scale) return;
       }
-      unsigned w = jit_detail::SimdLaneWidthForBits(
-          *host_feats, static_cast<uint8_t>(bits),
-          jit_detail::PreferJitVectorWidth());
+      unsigned w = SimdLaneWidthForBits(*host_feats, static_cast<uint8_t>(bits),
+                                        PreferJitVectorWidth());
       if (any_fl) w = std::min(w, 32U);
       if (w <= w64 || w > 64U) return;
       narrow.width = w;
@@ -1558,14 +1477,14 @@ bool CodegenBuilder::EmitEncodedStage(
     try_lane(32U, INT32_MIN, INT32_MAX);
     return narrow;
   };
-  auto emit_simd_range =
-      [&](const Binding& b, Val* begin, Val* end, Val* cursor, uint32_t root,
-          const LaneShape& narrow, int64_t lane_lo, int64_t lane_hi,
-          LFn* narrow_fn, const std::string& pfx,
-          span<const uint32_t> extra_roots = {})
-      -> std::pair<Val*, std::pair<Val*, Val*>> {
+  auto emit_simd_range = [&](const Binding& b, Val* begin, Val* end,
+                             Val* cursor, uint32_t root,
+                             const LaneShape& narrow, int64_t lane_lo,
+                             int64_t lane_hi, LFn* narrow_fn, const string& pfx,
+                             span<const uint32_t> extra_roots = {})
+      -> pair<Val*, pair<Val*, Val*>> {
     Val* start = begin;
-    std::pair<Val*, Val*> at{cursor, u.I64(0)};
+    pair<Val*, Val*> at{cursor, u.I64(0)};
     BB* narrow_bb = nullptr;
     BB* join_bb = nullptr;
     Val* narrow_end = nullptr;
@@ -1617,7 +1536,7 @@ bool CodegenBuilder::EmitEncodedStage(
                       false, root, pfx + ".nv", extra_roots);
         narrow_out = is_filter ? no.first : narrow_end;
       }
-      narrow_bb = u.b.GetInsertBlock();
+      narrow_bb = CurBB(u);
       Br(u, join_bb);
       SetIP(u, wide_bb);
     }
@@ -1637,7 +1556,7 @@ bool CodegenBuilder::EmitEncodedStage(
     at = emit_rows(b, {.width = w64, .elem = u.i64}, begin, start, cursor,
                    u.I64(0), false, false, root, pfx + ".v", extra_roots);
     if (narrow.elem != nullptr) {
-      BB* wide_end = u.b.GetInsertBlock();
+      BB* wide_end = CurBB(u);
       Br(u, join_bb);
       SetIP(u, join_bb);
       start = u.Phi2(u.i64, narrow_end, narrow_bb, start, wide_end);
@@ -1656,7 +1575,7 @@ bool CodegenBuilder::EmitEncodedStage(
     vector<uint8_t> seen_col(read_specs.size(), 0);
     size_t distinct_cols = 0;
     for (const auto& ins : program.code) {
-      if (ins.kind == LambScalar::Kind::kInput && !seen_col[ins.lhs]) {
+      if (ins.kind == LK::kInput && !seen_col[ins.lhs]) {
         seen_col[ins.lhs] = 1;
         ++distinct_cols;
       }
@@ -1690,7 +1609,7 @@ bool CodegenBuilder::EmitEncodedStage(
           if (merged[id]) continue;
           ++add_inst;
           const auto& ins = program.code[id];
-          if (ins.kind == LambScalar::Kind::kInput && !seen_col[ins.lhs]) {
+          if (ins.kind == LK::kInput && !seen_col[ins.lhs]) {
             ++add_col;
           }
         }
@@ -1700,7 +1619,7 @@ bool CodegenBuilder::EmitEncodedStage(
           merged[id] = 1;
           ++merged_cnt;
           const auto& ins = program.code[id];
-          if (ins.kind == LambScalar::Kind::kInput && !seen_col[ins.lhs]) {
+          if (ins.kind == LK::kInput && !seen_col[ins.lhs]) {
             seen_col[ins.lhs] = 1;
             ++distinct_cols;
           }
@@ -1729,7 +1648,7 @@ bool CodegenBuilder::EmitEncodedStage(
       Val* out = b.fn->getArg(3);
       BB* dense = u.BB(b.fn, "ec.d");
       BB* sel = u.BB(b.fn, "ec.s");
-      CBr(u, u.b.CreateIsNotNull(b.sel), sel, dense);
+      CBr(u, IsNotNullP(u, b.sel), sel, dense);
       SetIP(u, dense);
       if (ci == 0U && is_order_simd_ok(b.order)) {
         int64_t clo = 0;
@@ -1770,11 +1689,8 @@ bool CodegenBuilder::EmitEncodedStage(
             end = u.b.CreateCall(conj_fns[ci],
                                  {b.fn->getArg(0), begin, end, st[0]});
             begin = st[0];
-            BB* ok = u.BB(b.fn, "es.ok");
-            CBr(u, u.Eq(end, u.I64(UINT64_MAX)), b.err_bb, ok,
-                u.UnlikelyWeights());
-            SetIP(u, ok);
-            out->addIncoming(end, ok);
+            EmitBailIf(b.fn, u.Eq(end, u.I64(UINT64_MAX)), b.err_bb, "es.ok");
+            out->addIncoming(end, CurBB(u));
             if (ci + 1U == conj_fns.size()) {
               Br(u, done);
               break;
@@ -1792,41 +1708,40 @@ bool CodegenBuilder::EmitEncodedStage(
 
   // Path A: an all-kConst stage is evaluated once in the prologue
   // (FreqScope::kUniform) and broadcast.
+  auto emit_uniform_span = [&](const Binding& b, Val* begin, Val* end,
+                               Val* cursor, const SsaLane& x,
+                               const char* fill_tag, const char* proj_tag) {
+    Val* n = u.Sub(end, begin);
+    if (is_filter) {
+      n = u.Sel(passes(x), n, u.I64(0));
+      EmitLoopRegion<1U>(b.fn, u.I64(0), n, {}, fill_tag,
+                         [&](Val* k, const auto&) -> vector<Val*> {
+                           u.StoreAt(u.i32, Trunc(u, u.Add(begin, k), u.i32),
+                                     b.rows, u.Add(cursor, k), 4, true);
+                           return {};
+                         });
+    } else {
+      Val* v = u.Sel(x.is_null, u.I64(0), LaneBits(u, x.bits));
+      EmitLoopRegion<1U>(b.fn, begin, end, {}, proj_tag,
+                         [&](Val* i, const auto&) -> vector<Val*> {
+                           u.StoreAt(u.i64, v, b.vals, i, 8, true);
+                           return {};
+                         });
+      emit_null_run(b, begin, end, x.is_null);
+    }
+    return n;
+  };
   if (all_const) {
     Binding b = open_fn(string(fn_name), LFn::ExternalLinkage, 0U, full_order);
     hoist_needed(b, /*all=*/true);
-    BB* empty = u.BB(b.fn, "es.cz");
-    BB* some = u.BB(b.fn, "es.cnz");
-    CBr(u, u.Eq(b.count, u.I64(0)), empty, some);
-    SetIP(u, empty);
-    Ret(u, u.I64(0));
-    SetIP(u, some);
+    EmitIfThen(u, u.Eq(b.count, u.I64(0)), "es.cz", [&] { Ret(u, u.I64(0)); });
     Group g;
     for (size_t c = 0; c < read_specs.size(); ++c)
       g.in.push_back(read_col(b, scalar_shape, c, u.I64(0), false, nullptr));
     eval_group(b, scalar_shape, g);
     error_barrier(b, g);
-    const SsaLane& x = g.val.back();
-    if (is_filter) {
-      BB* fill = u.BB(b.fn, "es.cf");
-      CBr(u, passes(x), fill, empty);
-      SetIP(u, fill);
-      EmitLoopRegion<1U>(b.fn, u.I64(0), b.count, {}, "es.cfl",
-                         [&](Val* i, const auto&) -> vector<Val*> {
-                           u.StoreAt(u.i32, u.b.CreateTrunc(i, u.i32), b.rows,
-                                     i, 4, true);
-                           return {};
-                         });
-    } else {
-      Val* v = u.Sel(x.is_null, u.I64(0), LaneBits(u, x.bits));
-      EmitLoopRegion<1U>(b.fn, u.I64(0), b.count, {}, "es.cp",
-                         [&](Val* i, const auto&) -> vector<Val*> {
-                           u.StoreAt(u.i64, v, b.vals, i, 8, true);
-                           return {};
-                         });
-      emit_null_run(b, u.I64(0), b.count, x.is_null);
-    }
-    Ret(u, b.count);
+    Ret(u, emit_uniform_span(b, u.I64(0), b.count, u.I64(0), g.val.back(),
+                             "es.cfl", "es.cp"));
     close_fn(b);
     return true;
   }
@@ -1865,12 +1780,8 @@ bool CodegenBuilder::EmitEncodedStage(
 
   Binding b = open_fn(string(fn_name), LFn::ExternalLinkage, 0U, full_order);
   hoist_needed(b, /*all=*/simd_ok);
-  BB* dense_bb = u.BB(b.fn, "es.dense");
-  BB* sel_bb = u.BB(b.fn, "es.sel");
-  CBr(u, u.b.CreateIsNotNull(b.sel), sel_bb, dense_bb);
-  SetIP(u, sel_bb);
-  Ret(u, u.b.CreateCall(sel_fn.fn, {b.fn->getArg(0)}));
-  SetIP(u, dense_bb);
+  EmitIfThen(u, IsNotNullP(u, b.sel), "es.sel",
+             [&] { Ret(u, u.b.CreateCall(sel_fn.fn, {b.fn->getArg(0)})); });
 
   // Path B: a single RLE column is evaluated once per run (FreqScope::kRun).
   if (single_rle) {
@@ -1880,41 +1791,19 @@ bool CodegenBuilder::EmitEncodedStage(
           Val* begin = st[0];
           Val* raw_end = u.Z64(u.LoadAt(u.i32, b.col[0].aux_ptr, run, 4, true));
           Val* end = u.Sel(u.Ult(raw_end, b.count), raw_end, b.count);
-          BB* pre = u.b.GetInsertBlock();
-          BB* go = u.BB(b.fn, "es.rrun");
-          BB* next = u.BB(b.fn, "es.rskp");
-          CBr(u, u.Ult(begin, end), go, next);
-          SetIP(u, go);
-          Group g;
-          g.in = {read_col(b, scalar_shape, 0, begin, false, run)};
-          eval_group(b, scalar_shape, g);
-          error_barrier(b, g);
-          const SsaLane& x = g.val.back();
-          Val* n = u.Sub(end, begin);
-          if (is_filter) {
-            // A rejected run publishes no row.
-            n = u.Sel(passes(x), n, u.I64(0));
-            EmitLoopRegion<1U>(
-                b.fn, u.I64(0), n, {}, "es.rfill",
-                [&](Val* k, const auto&) -> vector<Val*> {
-                  u.StoreAt(u.i32, u.b.CreateTrunc(u.Add(begin, k), u.i32),
-                            b.rows, u.Add(st[1], k), 4, true);
-                  return {};
-                });
-          } else {
-            Val* v = u.Sel(x.is_null, u.I64(0), LaneBits(u, x.bits));
-            EmitLoopRegion<1U>(b.fn, begin, end, {}, "es.rpf",
-                               [&](Val* i, const auto&) -> vector<Val*> {
-                                 u.StoreAt(u.i64, v, b.vals, i, 8, true);
-                                 return {};
-                               });
-            emit_null_run(b, begin, end, x.is_null);
-          }
-          Val* out = u.Add(st[1], n);
-          BB* go_end = u.b.GetInsertBlock();
-          Br(u, next);
-          SetIP(u, next);
-          return {end, u.Phi2(u.i64, st[1], pre, out, go_end)};
+          Val* next_out = u.IfElse(
+              u.Ult(begin, end), "es.rrun",
+              [&]() -> Val* {
+                Group g;
+                g.in = {read_col(b, scalar_shape, 0, begin, false, run)};
+                eval_group(b, scalar_shape, g);
+                error_barrier(b, g);
+                return u.Add(
+                    st[1], emit_uniform_span(b, begin, end, st[1], g.val.back(),
+                                             "es.rfill", "es.rpf"));
+              },
+              [&]() -> Val* { return st[1]; });
+          return {end, next_out};
         });
     Ret(u, res[1]);
     close_fn(b);
@@ -1923,7 +1812,7 @@ bool CodegenBuilder::EmitEncodedStage(
 
   // Path C: [narrow lanes | <W x i64> lanes] + scalar tail.
   Val* start = u.I64(0);
-  std::pair<Val*, Val*> at{u.I64(0), u.I64(0)};
+  pair<Val*, Val*> at{u.I64(0), u.I64(0)};
   if (simd_ok) {
     std::tie(start, at) =
         emit_simd_range(b, u.I64(0), b.count, u.I64(0), root_id, narrow,
@@ -1937,12 +1826,11 @@ bool CodegenBuilder::EmitEncodedStage(
 
 }  // namespace jit_detail
 namespace {
-constexpr std::array<const char*, JitEncodedCodecStage::kKernelCount>
-    kEncCodecSyms{kEncDictU8Sym, kEncDictU16U32Sym, kEncDictProbeSym,
-                  kEncFlUnpackSym, kEncRowRefSym};
+constexpr array<const char*, JitEncodedCodecStage::kKernelCount> kEncCodecSyms{
+    kEncDictU8Sym, kEncDictU16U32Sym, kEncDictProbeSym, kEncFlUnpackSym,
+    kEncRowRefSym};
 
-CompiledModPtr EmitEncodedCodecModule(uint8_t kernel,
-                                      jit_detail::JitCompileTier tier) {
+CompiledModPtr EmitEncodedCodecModule(uint8_t kernel, JitCompileTier tier) {
   if (kernel >= JitEncodedCodecStage::kKernelCount) return nullptr;
   InitializeLlvm();
   const char* sym = kEncCodecSyms[kernel];
@@ -1957,15 +1845,14 @@ CompiledModPtr EmitEncodedCodecModule(uint8_t kernel,
 
 LazyKernelFamily& EncodedCodecKernels() {
   // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
-  static auto* const family =
-      new LazyKernelFamily(kEncCodecSyms, EmitEncodedCodecModule,
-                           jit_detail::JitCompileTier::kTierA);
+  static auto* const family = new LazyKernelFamily(
+      kEncCodecSyms, EmitEncodedCodecModule, JitCompileTier::kTierA);
   return *family;
 }
 
 optional<pair<CompiledModPtr, DescRetFn>> LookupOrCompileEncodedStage(
     const LambScalar& program,
-    std::span<const StageProgram::EncodedReadSpec> read_specs, bool is_filter,
+    span<const StageProgram::EncodedReadSpec> read_specs, bool is_filter,
     const StageInputGuards* guards, bool compile_on_miss) noexcept {
   if (!JitInt64Kernels::Available() || IsJitProcessExiting() ||
       !ValidateEncodedProgram(program, read_specs)) {
@@ -2014,7 +1901,7 @@ optional<pair<CompiledModPtr, DescRetFn>> LookupOrCompileEncodedStage(
 }
 
 }  // namespace
-std::optional<JitEncodedCodecStage> JitEncodedCodecStage::Acquire(
+optional<JitEncodedCodecStage> JitEncodedCodecStage::Acquire(
     Kernel kernel) noexcept {
   const auto k = static_cast<uint8_t>(kernel);
   CompiledModPtr handle =
@@ -2025,9 +1912,9 @@ std::optional<JitEncodedCodecStage> JitEncodedCodecStage::Acquire(
   return JitEncodedCodecStage(std::move(handle), kernel, fn);
 }
 
-std::optional<JitEncodedStage> JitEncodedStage::Lookup(
+optional<JitEncodedStage> JitEncodedStage::Lookup(
     const LambScalar& program,
-    std::span<const StageProgram::EncodedReadSpec> read_specs, bool is_filter,
+    span<const StageProgram::EncodedReadSpec> read_specs, bool is_filter,
     const StageInputGuards* guards) noexcept {
   auto res = LookupOrCompileEncodedStage(program, read_specs, is_filter, guards,
                                          /*compile_on_miss=*/false);
@@ -2036,9 +1923,9 @@ std::optional<JitEncodedStage> JitEncodedStage::Lookup(
                          program.num_frame_slots, is_filter);
 }
 
-std::optional<JitEncodedStage> JitEncodedStage::Compile(
+optional<JitEncodedStage> JitEncodedStage::Compile(
     const LambScalar& program,
-    std::span<const StageProgram::EncodedReadSpec> read_specs, bool is_filter,
+    span<const StageProgram::EncodedReadSpec> read_specs, bool is_filter,
     const StageInputGuards* guards) noexcept {
   auto res = LookupOrCompileEncodedStage(program, read_specs, is_filter, guards,
                                          /*compile_on_miss=*/true);
@@ -2048,17 +1935,16 @@ std::optional<JitEncodedStage> JitEncodedStage::Compile(
 }
 
 #else
-std::optional<JitEncodedCodecStage> JitEncodedCodecStage::Acquire(
-    Kernel) noexcept {
+optional<JitEncodedCodecStage> JitEncodedCodecStage::Acquire(Kernel) noexcept {
   return std::nullopt;
 }
-std::optional<JitEncodedStage> JitEncodedStage::Lookup(
-    const LambScalar&, std::span<const StageProgram::EncodedReadSpec>, bool,
+optional<JitEncodedStage> JitEncodedStage::Lookup(
+    const LambScalar&, span<const StageProgram::EncodedReadSpec>, bool,
     const StageInputGuards*) noexcept {
   return std::nullopt;
 }
-std::optional<JitEncodedStage> JitEncodedStage::Compile(
-    const LambScalar&, std::span<const StageProgram::EncodedReadSpec>, bool,
+optional<JitEncodedStage> JitEncodedStage::Compile(
+    const LambScalar&, span<const StageProgram::EncodedReadSpec>, bool,
     const StageInputGuards*) noexcept {
   return std::nullopt;
 }
@@ -2074,14 +1960,9 @@ size_t JitEncodedCodecStage::FilterDictCodes(
   if (fn != nullptr && ((code_bytes == 1U && dict_size <= 256U) ||
                         code_bytes == 2U || code_bytes == 4U)) {
     pin_->RecordExecution(count);
-    const EncDictFilterDesc desc{code_bytes,
-                                 codes,
-                                 null_bm,
-                                 sel,
-                                 bitset,
-                                 static_cast<uint64_t>(dict_size),
-                                 static_cast<uint64_t>(count),
-                                 out_rows};
+    const EncDictFilterDesc desc{code_bytes, codes,   null_bm,
+                                 sel,        bitset,  U64(dict_size),
+                                 U64(count), out_rows};
     return static_cast<size_t>(CallJit(reinterpret_cast<DescRetFn>(fn), &desc));
   }
 #endif
@@ -2105,11 +1986,11 @@ size_t JitEncodedCodecStage::ProbeDictCodes(
                                 null_bm,
                                 sel,
                                 remap,
-                                static_cast<uint64_t>(p_dict_size),
+                                U64(p_dict_size),
                                 heads,
-                                static_cast<uint64_t>(heads_size),
-                                static_cast<uint64_t>(begin),
-                                static_cast<uint64_t>(begin + count),
+                                U64(heads_size),
+                                U64(begin),
+                                U64(begin + count),
                                 invert_anti ? uint64_t{1} : uint64_t{0},
                                 out_probe,
                                 out_head};
@@ -2131,9 +2012,8 @@ void JitEncodedCodecStage::UnpackFastLanesForI64(
   if (fn != nullptr && bit_width <= 64U &&
       first_row + count <= fastlanes::kTileSize) {
     pin_->RecordExecution(count);
-    const EncFlUnpackDesc desc{packed,  bit_width, first_row,
-                               base_u,  stride,    static_cast<uint64_t>(count),
-                               out_vals};
+    const EncFlUnpackDesc desc{packed, bit_width,  first_row, base_u,
+                               stride, U64(count), out_vals};
     CallJit(reinterpret_cast<DescVoidFn>(fn), &desc);
     return;
   }
@@ -2162,9 +2042,8 @@ void JitEncodedCodecStage::GatherRowRefFixed8(
   if (fn != nullptr && (ref_bytes == 4U || ref_bytes == 8U)) {
     pin_->RecordExecution(count);
     const EncRowRefGatherDesc desc{
-        ref_bytes,   refs,           ref_null_bm, active_rows,
-        target_data, target_null_bm, target_rows, static_cast<uint64_t>(count),
-        out_vals,    out_nulls};
+        ref_bytes,      refs,        ref_null_bm, active_rows, target_data,
+        target_null_bm, target_rows, U64(count),  out_vals,    out_nulls};
     CallJit(reinterpret_cast<DescVoidFn>(fn), &desc);
     return;
   }
@@ -2174,7 +2053,7 @@ void JitEncodedCodecStage::GatherRowRefFixed8(
                            out_vals, out_nulls);
 }
 
-bool JitEncodedStage::Run(std::span<const EncodedColRuntime> cols,
+bool JitEncodedStage::Run(span<const EncodedColRuntime> cols,
                           const int64_t* literals, const uint32_t* sel,
                           size_t count, uint32_t* out_rows, uint64_t* out_vals,
                           uint64_t* out_nulls,
@@ -2191,9 +2070,8 @@ bool JitEncodedStage::Run(std::span<const EncodedColRuntime> cols,
   if (fn_ != nullptr) {
     if (num_literals_ > 0U && literals == nullptr) return false;
     pin_->RecordExecution(count);
-    const EncStageRunDesc desc{
-        cols.data(), literals, sel,      static_cast<uint64_t>(count),
-        out_rows,    out_vals, out_nulls};
+    const EncStageRunDesc desc{cols.data(), literals, sel,      U64(count),
+                               out_rows,    out_vals, out_nulls};
     const uint64_t rc = CallJit(fn_, &desc);
     if (rc == UINT64_MAX) return false;
     *out_count = static_cast<size_t>(rc);
@@ -2207,7 +2085,7 @@ bool JitEncodedStage::Run(std::span<const EncodedColRuntime> cols,
   return false;
 }
 
-std::optional<uint64_t> JitInt64Kernels::FilterDictCodesU8(
+optional<uint64_t> JitInt64Kernels::FilterDictCodesU8(
     const uint8_t* codes, const uint64_t* null_bm, const uint8_t* bitset32,
     uint64_t count, uint32_t* out_rows) noexcept {
   if (count == 0) {

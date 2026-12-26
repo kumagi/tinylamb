@@ -484,10 +484,10 @@ ScopedThreadJitCompileSink::~ScopedThreadJitCompileSink() noexcept {
 
 void ScopedThreadJitCompileSink::RecordCompileNs(uint64_t ns) noexcept {
   if (g_tls_jit_compiles != nullptr) {
-    g_tls_jit_compiles->fetch_add(1, std::memory_order_relaxed);
+    g_tls_jit_compiles->fetch_add(1, kRlx);
   }
   if (g_tls_jit_compile_ns != nullptr && ns > 0) {
-    g_tls_jit_compile_ns->fetch_add(ns, std::memory_order_relaxed);
+    g_tls_jit_compile_ns->fetch_add(ns, kRlx);
   }
 }
 
@@ -503,7 +503,7 @@ using std::pair;
 using std::string;
 using std::unique_ptr;
 using std::vector;
-inline constexpr auto kRelaxed = std::memory_order_relaxed;
+inline constexpr auto kRelaxed = kRlx;
 #endif
 // Packed atomic state: ((observed_gen + 1) << 8) | value_byte.
 // Adding 1 ensures state == 0 forces an initial lookup when EnvGeneration == 0.
@@ -516,7 +516,7 @@ struct CachedEnvByte {
       : name(n), read(r) {}
   [[nodiscard]] uint8_t Get() noexcept {
     uint64_t gen = platform::EnvGeneration();
-    uint64_t snap = state.load(std::memory_order_acquire);
+    uint64_t snap = state.load(kAcq);
     for (;;) {
       const uint64_t tag = gen + 1ULL;
       if ((snap >> 8) == tag) return static_cast<uint8_t>(snap & 0xFFULL);
@@ -527,9 +527,7 @@ struct CachedEnvByte {
       }
       const uint64_t desired = (tag << 8) | val;
       while ((snap >> 8) < tag) {
-        if (state.compare_exchange_weak(snap, desired,
-                                        std::memory_order_release,
-                                        std::memory_order_acquire)) {
+        if (state.compare_exchange_weak(snap, desired, kRel, kAcq)) {
           return val;
         }
       }
@@ -582,7 +580,7 @@ CachedEnvByte g_jit_tier_env{"TINYLAMB_JIT_TIER", &ReadJitTierEnv};
 uint8_t ReadPreferVectorWidthEnv(const char* name) noexcept {
   const char* raw = platform::GetEnv(name);
   if (raw == nullptr || raw[0] == '\0') return 0;
-  const std::string_view sv(raw);
+  const string_view sv(raw);
   return sv == "256" ? 1U : (sv == "512" ? 2U : 0U);
 }
 CachedEnvByte g_prefer_vector_width_env{"TINYLAMB_JIT_PREFER_VECTOR_WIDTH",
@@ -605,8 +603,7 @@ inline constexpr llvm::StringLiteral kTierAPipeline =
 inline constexpr llvm::StringLiteral kTierDPipeline = "function(mem2reg)";
 
 void DisableLoopVectorization(llvm::Function& fn) {
-  llvm::SmallVector<std::pair<const llvm::BasicBlock*, const llvm::BasicBlock*>,
-                    8>
+  llvm::SmallVector<pair<const llvm::BasicBlock*, const llvm::BasicBlock*>, 8>
       backedges;
   llvm::FindFunctionBackedges(fn, backedges);
   if (backedges.empty()) {
@@ -655,9 +652,8 @@ void StripForDiagnosticTier(llvm::Module& module) {
     RemoveOptionalFnAttrs(&fn);
     RemoveOptionalRetAttrs(&fn);
     for (unsigned i = 0; i < fn.arg_size(); ++i) {
-      const bool keep_align =
-          fn.hasParamAttribute(i, llvm::Attribute::ByVal) ||
-          fn.hasParamAttribute(i, llvm::Attribute::StructRet);
+      const bool keep_align = fn.hasParamAttribute(i, Attr::ByVal) ||
+                              fn.hasParamAttribute(i, Attr::StructRet);
       RemoveOptionalParamAttrs(&fn, i, keep_align);
     }
     if (fn.getMetadata(llvm::LLVMContext::MD_prof) != nullptr) {
@@ -678,7 +674,7 @@ void StripForDiagnosticTier(llvm::Module& module) {
 }  // namespace
 
 JitCompileTier ResolveJitCompileTier(JitCompileTier default_tier) noexcept {
-  const uint8_t test_ov = g_test_tier_override.load(std::memory_order_acquire);
+  const uint8_t test_ov = g_test_tier_override.load(kAcq);
   if (test_ov < kJitCompileTierCount) {
     return static_cast<JitCompileTier>(test_ov);
   }
@@ -695,7 +691,7 @@ ScopedJitCompileTierForTest::ScopedJitCompileTierForTest(
                                           std::memory_order_acq_rel)) {}
 
 ScopedJitCompileTierForTest::~ScopedJitCompileTierForTest() noexcept {
-  g_test_tier_override.store(prev_, std::memory_order_release);
+  g_test_tier_override.store(prev_, kRel);
 }
 JitCacheRegistry& JitCacheRegistry::Global() {
   // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
@@ -709,7 +705,7 @@ void JitCacheRegistry::RegisterCache(ReclaimFn reclaim_fn,
                                      bool is_shared_child) {
   std::scoped_lock lk(mu_);
   auto& target = is_shared_child ? shared_child_reclaim_fns_ : reclaim_fns_;
-  auto next = std::make_shared<std::vector<ReclaimFn>>();
+  auto next = std::make_shared<vector<ReclaimFn>>();
   if (target) *next = *target;
   next->push_back(std::move(reclaim_fn));
   target = std::move(next);
@@ -743,13 +739,13 @@ size_t JitCacheRegistry::Reclaim(size_t target_bytes, Mode mode) noexcept {
     if (target_bytes && freed >= target_bytes) break;
   }
   if (freed > 0) {
-    g_jit_reclaim_epoch.fetch_add(1, std::memory_order_release);
+    g_jit_reclaim_epoch.fetch_add(1, kRel);
   }
   return freed;
 }
 #ifdef TINYLAMB_HAS_LLVM
 CompiledModuleHandle::~CompiledModuleHandle() {
-  if (const size_t ob = orphan_bytes_.load(std::memory_order_relaxed); ob > 0) {
+  if (const size_t ob = orphan_bytes_.load(kRlx); ob > 0) {
     JitCacheRegistry::Global().SubOrphanBytes(ob);
   }
   if (tracker_ != nullptr && !IsJitProcessExiting()) {
@@ -776,8 +772,7 @@ void ArmMainThreadJitExitGuard() noexcept {
       // runs this destructor FIRST: flag exit before joining background
       // workers so queued compiles drop and in-flight compiles bail out at the
       // next phase checkpoint instead of stalling short-lived CLI exit.
-      jit_detail::JitProcessExitingFlag().store(true,
-                                                std::memory_order_release);
+      JitProcessExitingFlag().store(true, kRel);
       StopBackgroundTasksForShutdown();
     }
   };
@@ -787,7 +782,7 @@ void ArmMainThreadJitExitGuard() noexcept {
 }  // namespace
 
 bool SubmitAsyncJitTask(std::function<void()> task) noexcept {
-  if (jit_detail::IsJitProcessExiting()) return false;
+  if (IsJitProcessExiting()) return false;
   ArmMainThreadJitExitGuard();
   return TrySubmitBackgroundTask(std::move(task));
 }
@@ -796,7 +791,7 @@ namespace {
 
 std::atomic<SharedOrcJitEngine*> g_jit_engine_instance{nullptr};
 
-void AppendJsonEscaped(string& out, std::string_view s) {
+void AppendJsonEscaped(string& out, string_view s) {
   for (const unsigned char c : s) {
     if (c == '"' || c == '\\') {
       out.push_back('\\');
@@ -832,7 +827,7 @@ class JitStatsRegistry {
     return *instance;
   }
 
-  void Add(std::shared_ptr<JitKernelStatsEntry> entry) {
+  void Add(shared_ptr<JitKernelStatsEntry> entry) {
     std::scoped_lock lk(mu_);
     entries_.push_back(std::move(entry));
   }
@@ -868,7 +863,7 @@ class JitStatsRegistry {
 
   void Flush() noexcept {
     try {
-      vector<std::shared_ptr<JitKernelStatsEntry>> snapshot;
+      vector<shared_ptr<JitKernelStatsEntry>> snapshot;
       std::unordered_map<string, StageOptStats> opt_snapshot;
       {
         std::scoped_lock lk(mu_);
@@ -876,7 +871,7 @@ class JitStatsRegistry {
         snapshot = entries_;
         opt_snapshot = stage_opt_by_dir_;
       }
-      std::unordered_map<string, vector<std::shared_ptr<JitKernelStatsEntry>>>
+      std::unordered_map<string, vector<shared_ptr<JitKernelStatsEntry>>>
           by_dir;
       for (auto& e : snapshot) {
         by_dir[e->dump_dir].push_back(e);
@@ -978,7 +973,7 @@ class JitStatsRegistry {
 
  private:
   std::mutex mu_;
-  vector<std::shared_ptr<JitKernelStatsEntry>> entries_;
+  vector<shared_ptr<JitKernelStatsEntry>> entries_;
   std::unordered_map<string, StageOptStats> stage_opt_by_dir_;
 };
 
@@ -993,7 +988,7 @@ SharedOrcJitEngine& SharedOrcJitEngine::Global() {
   // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
   static auto* const instance = [] {
     auto* engine = new SharedOrcJitEngine();
-    g_jit_engine_instance.store(engine, std::memory_order_release);
+    g_jit_engine_instance.store(engine, kRel);
     return engine;
   }();
   return *instance;
@@ -1139,7 +1134,7 @@ struct SharedOrcJitEngine::CompilerPool {
       if (idle_ctx_count_ > 0) {
         reused = std::move(idle_ctx_[--idle_ctx_count_]);
         ++reused.uses;
-        ctx_reuses_.fetch_add(1, std::memory_order_relaxed);
+        ctx_reuses_.fetch_add(1, kRlx);
         JitCacheRegistry::Global().SubIdlePoolBytes(kIdleContextEstBytes);
       }
     }
@@ -1165,7 +1160,7 @@ struct SharedOrcJitEngine::CompilerPool {
   }
 
   [[nodiscard]] uint64_t ContextReuses() const noexcept {
-    return ctx_reuses_.load(std::memory_order_relaxed);
+    return ctx_reuses_.load(kRlx);
   }
 
   [[nodiscard]] size_t IdleContexts() const noexcept {
@@ -1174,10 +1169,9 @@ struct SharedOrcJitEngine::CompilerPool {
   }
 
   void ClearIdle() noexcept {
-    std::array<std::array<std::unique_ptr<Entry>, kMaxPerTier>,
-               kJitCompileTierCount>
+    array<array<std::unique_ptr<Entry>, kMaxPerTier>, kJitCompileTierCount>
         victims{};
-    std::array<PooledContext, kMaxContexts> ctx_victims{};
+    array<PooledContext, kMaxContexts> ctx_victims{};
     size_t freed = 0;
     {
       std::unique_lock lk(mu_, std::try_to_lock);
@@ -1202,12 +1196,12 @@ struct SharedOrcJitEngine::CompilerPool {
 
  private:
   struct TierSlot {
-    std::array<std::unique_ptr<Entry>, kMaxPerTier> items{};
+    array<std::unique_ptr<Entry>, kMaxPerTier> items{};
     size_t count{0};
   };
   alignas(64) mutable std::mutex mu_;
-  std::array<TierSlot, kJitCompileTierCount> idle_{};
-  std::array<PooledContext, kMaxContexts> idle_ctx_{};
+  array<TierSlot, kJitCompileTierCount> idle_{};
+  array<PooledContext, kMaxContexts> idle_ctx_{};
   size_t idle_ctx_count_{0};
   std::atomic<uint64_t> ctx_reuses_{0};
 };
@@ -1276,8 +1270,8 @@ class SlabJitLinkMemoryManager final
 #endif
     // Fallback ladder keeps JIT usable under tight RLIMIT_AS containers while
     // staying strictly < 2 GiB and >= 2x kDefaultGlobalBudgetBytes (64 MiB).
-    constexpr std::array<size_t, 3> kCandidates{
-        kDefaultSlabBytes, size_t{512} << 20, size_t{128} << 20};
+    constexpr array<size_t, 3> kCandidates{kDefaultSlabBytes, size_t{512} << 20,
+                                           size_t{128} << 20};
     for (const size_t cand : kCandidates) {
       const size_t cap = cand & ~(page_size - 1U);
       if (cap == 0) continue;
@@ -1460,7 +1454,7 @@ class SlabJitLinkMemoryManager final
     on_allocated(std::unique_ptr<InFlightAlloc>(raw_alloc));
   }
 
-  void deallocate(std::vector<FinalizedAlloc> allocs,
+  void deallocate(vector<FinalizedAlloc> allocs,
                   OnDeallocatedFunction on_deallocated) override {
     llvm::Error err = llvm::Error::success();
     for (auto& fa : llvm::reverse(allocs)) {
@@ -1485,7 +1479,7 @@ class SlabJitLinkMemoryManager final
 
   struct FinalizedAllocInfo {
     Span std_span{};
-    std::vector<llvm::orc::shared::WrapperFunctionCall> dealloc_actions;
+    vector<llvm::orc::shared::WrapperFunctionCall> dealloc_actions;
   };
 
   class SlabInFlightAlloc final : public InFlightAlloc {
@@ -1768,7 +1762,7 @@ class SlabJitLinkMemoryManager final
   size_t capacity_{0};
   size_t page_size_{0};
   mutable std::mutex mu_;
-  std::vector<Span> free_list_;
+  vector<Span> free_list_;
   size_t committed_bytes_{0};
   size_t max_committed_bytes_{0};
   size_t live_spans_{0};
@@ -1786,7 +1780,7 @@ SharedOrcJitEngine::SharedOrcJitEngine() {
     llvm::InitializeNativeTarget();
     llvm::InitializeNativeTargetAsmPrinter();
     (void)std::atexit([] {
-      JitProcessExitingFlag().store(true, std::memory_order_release);
+      JitProcessExitingFlag().store(true, kRel);
       StopBackgroundTasksForShutdown();
       JitStatsRegistry::Global().Flush();
     });
@@ -1857,9 +1851,9 @@ size_t SharedOrcJitEngine::IdleContextsForTest() const noexcept {
   return compiler_pool_ ? compiler_pool_->IdleContexts() : 0;
 }
 
-std::shared_ptr<const CompiledModuleHandle> SharedOrcJitEngine::CompileModule(
+shared_ptr<const CompiledModuleHandle> SharedOrcJitEngine::CompileModule(
     unique_ptr<llvm::Module> input, unique_ptr<llvm::LLVMContext> context,
-    std::string_view dump_tag, JitCompileTier tier, uint64_t ir_build_us,
+    string_view dump_tag, JitCompileTier tier, uint64_t ir_build_us,
     uint32_t context_uses) {
   // All exits must destroy the module before its context, independent of
   // the compiler's parameter destruction order.
@@ -1917,18 +1911,16 @@ std::shared_ptr<const CompiledModuleHandle> SharedOrcJitEngine::CompileModule(
     }
   }
   if (IsJitProcessExiting()) return nullptr;
-  {
+  auto verify_mod = [&]() {
     const auto t_ver = SteadyClock::now();
     const bool bad = llvm::verifyModule(*module, &llvm::errs());
     compile_us.verify += ElapsedUs(t_ver);
-    if (bad) return nullptr;
-  }
+    return !bad;
+  };
+  if (!verify_mod()) return nullptr;
   if (tier == JitCompileTier::kTierD) {
     StripForDiagnosticTier(*module);
-    const auto t_ver = SteadyClock::now();
-    const bool bad = llvm::verifyModule(*module, &llvm::errs());
-    compile_us.verify += ElapsedUs(t_ver);
-    if (bad) return nullptr;
+    if (!verify_mod()) return nullptr;
   }
   if (IsJitProcessExiting()) return nullptr;
   const uint64_t seq = module_seq_.fetch_add(1, kRelaxed);
@@ -1967,11 +1959,7 @@ std::shared_ptr<const CompiledModuleHandle> SharedOrcJitEngine::CompileModule(
     if (IsJitProcessExiting()) return nullptr;
     compiler->RunPipeline(tier, *module);
     compile_us.middle_end = ElapsedUs(t_mid);
-    if (IsJitProcessExiting()) return nullptr;
-    const auto t_ver = SteadyClock::now();
-    const bool bad = llvm::verifyModule(*module, &llvm::errs());
-    compile_us.verify += ElapsedUs(t_ver);
-    if (bad) return nullptr;
+    if (IsJitProcessExiting() || !verify_mod()) return nullptr;
   }
   dump_ir(".ll");
   if (IsJitProcessExiting()) return nullptr;
@@ -2139,7 +2127,7 @@ std::shared_ptr<const CompiledModuleHandle> SharedOrcJitEngine::CompileModule(
   compile_us.total = compile_us.tm + compile_us.ir_build + compile_us.verify +
                      compile_us.middle_end + compile_us.backend +
                      compile_us.jitlink;
-  std::shared_ptr<JitKernelStatsEntry> stats_entry;
+  shared_ptr<JitKernelStatsEntry> stats_entry;
   if (!dump_dir.empty()) {
     stats_entry = std::make_shared<JitKernelStatsEntry>();
     stats_entry->dump_dir = std::move(dump_dir);
@@ -2167,12 +2155,12 @@ void SharedOrcJitEngine::RemoveTracker(
   }
   std::scoped_lock lk(link_mu_);
   llvm::consumeError(tracker->remove());
-  total_removals_.fetch_add(1, std::memory_order_relaxed);
+  total_removals_.fetch_add(1, kRlx);
 }
 #endif  // TINYLAMB_HAS_LLVM
 uint64_t TotalJitCompilesForTest() noexcept {
 #ifdef TINYLAMB_HAS_LLVM
-  const auto* engine = g_jit_engine_instance.load(std::memory_order_acquire);
+  const auto* engine = g_jit_engine_instance.load(kAcq);
   return engine ? engine->TotalCompilesForTest() : 0;
 #else
   return 0;
@@ -2180,7 +2168,7 @@ uint64_t TotalJitCompilesForTest() noexcept {
 }
 uint64_t TotalJitCompilesByTierForTest(JitCompileTier tier) noexcept {
 #ifdef TINYLAMB_HAS_LLVM
-  const auto* engine = g_jit_engine_instance.load(std::memory_order_acquire);
+  const auto* engine = g_jit_engine_instance.load(kAcq);
   return engine ? engine->TotalCompilesByTierForTest(tier) : 0;
 #else
   (void)tier;
@@ -2188,8 +2176,8 @@ uint64_t TotalJitCompilesByTierForTest(JitCompileTier tier) noexcept {
 #endif
 }
 #ifdef TINYLAMB_HAS_LLVM
-std::optional<std::string_view> TryGetHostTargetFeaturesLE() noexcept {
-  const auto* engine = g_jit_engine_instance.load(std::memory_order_acquire);
+optional<string_view> TryGetHostTargetFeaturesLE() noexcept {
+  const auto* engine = g_jit_engine_instance.load(kAcq);
   if (!engine || !engine->Available() ||
       !engine->HostDataLayout().isLittleEndian())
     return std::nullopt;
@@ -2214,21 +2202,21 @@ bool CanRunAsyncJit() noexcept {
 #endif
 uint64_t TotalJitRemovalsForTest() noexcept {
 #ifdef TINYLAMB_HAS_LLVM
-  const auto* engine = g_jit_engine_instance.load(std::memory_order_acquire);
+  const auto* engine = g_jit_engine_instance.load(kAcq);
   return engine ? engine->TotalRemovalsForTest() : 0;
 #else
   return 0;
 #endif
 }
 void RecordOverlapViolation() noexcept {
-  g_overlap_violations.fetch_add(1, std::memory_order_relaxed);
+  g_overlap_violations.fetch_add(1, kRlx);
 }
 uint64_t TotalJitOverlapViolationsForTest() noexcept {
-  return g_overlap_violations.load(std::memory_order_relaxed);
+  return g_overlap_violations.load(kRlx);
 }
 uint64_t TotalJitContextReusesForTest() noexcept {
 #ifdef TINYLAMB_HAS_LLVM
-  const auto* engine = g_jit_engine_instance.load(std::memory_order_acquire);
+  const auto* engine = g_jit_engine_instance.load(kAcq);
   return engine ? engine->ContextReusesForTest() : 0;
 #else
   return 0;
@@ -2236,7 +2224,7 @@ uint64_t TotalJitContextReusesForTest() noexcept {
 }
 size_t IdleJitContextsForTest() noexcept {
 #ifdef TINYLAMB_HAS_LLVM
-  const auto* engine = g_jit_engine_instance.load(std::memory_order_acquire);
+  const auto* engine = g_jit_engine_instance.load(kAcq);
   return engine ? engine->IdleContextsForTest() : 0;
 #else
   return 0;
@@ -2271,7 +2259,7 @@ size_t SharedOrcJitEngine::SetSlabCapForTest(
 #endif
 JitSlabStatsForTest GetJitSlabStatsForTest() noexcept {
 #ifdef TINYLAMB_HAS_LLVM
-  const auto* engine = g_jit_engine_instance.load(std::memory_order_acquire);
+  const auto* engine = g_jit_engine_instance.load(kAcq);
   return engine ? engine->SlabStatsForTest() : JitSlabStatsForTest{};
 #else
   return {};
@@ -2297,7 +2285,7 @@ ScopedJitSlabCapForTest::~ScopedJitSlabCapForTest() noexcept {
   DrainBackgroundTasksForTest();
   if (active_ && !IsJitProcessExiting()) {
     (void)SharedOrcJitEngine::Global().SetSlabCapForTest(prev_);
-    g_jit_reclaim_epoch.fetch_add(1, std::memory_order_release);
+    g_jit_reclaim_epoch.fetch_add(1, kRel);
   }
 #else
   (void)prev_;
@@ -2350,7 +2338,7 @@ bool MakeByteSpan(const void* base, uint64_t start, uint64_t count,
   return true;
 }
 bool FailOverlap() noexcept {
-  jit_detail::RecordOverlapViolation();
+  RecordOverlapViolation();
   return false;
 }
 template <typename OutFn>
@@ -2675,8 +2663,8 @@ Int64KernelCache& Int64KernelsCache() {
         return impl &&
                (impl->variant_fns[static_cast<size_t>(
                                       JitInt64Kernels::Impl::Variant::kHot)]
-                        .load(std::memory_order_acquire) != nullptr ||
-                impl->shape_count_.load(std::memory_order_acquire) > 0);
+                        .load(kAcq) != nullptr ||
+                impl->shape_count_.load(kAcq) > 0);
       }
 #else
       nullptr
@@ -2684,14 +2672,18 @@ Int64KernelCache& Int64KernelsCache() {
   );
   return *cache;
 }
-void InitializeLlvm() { (void)jit_detail::SharedOrcJitEngine::Global(); }
+void InitializeLlvm() { (void)SharedOrcJitEngine::Global(); }
 
-HotStageCache& HotStageCacheInst() {
+template <typename Tag, typename Cache, size_t Cap>
+Cache& SharedChildCacheInst() {
   // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
   static auto* const c =
-      new HotStageCache(256, size_t{8} << 20, /*metadata_bytes=*/0,
-                        /*has_shared_ref=*/nullptr, /*is_shared_child=*/true);
+      new Cache(Cap, size_t{8} << 20, /*metadata_bytes=*/0,
+                /*has_shared_ref=*/nullptr, /*is_shared_child=*/true);
   return *c;
+}
+HotStageCache& HotStageCacheInst() {
+  return SharedChildCacheInst<struct HotStageTag, HotStageCache, 256>();
 }
 GroupAggCache& GroupAggCacheInst() {
   // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
@@ -2702,7 +2694,7 @@ GroupAggCache& GroupAggCacheInst() {
                impl
                        ->group_agg_fns[static_cast<size_t>(
                            JitInt64Kernels::Impl::GroupAggVariant::kExec)]
-                       .load(std::memory_order_acquire) != nullptr;
+                       .load(kAcq) != nullptr;
       });
   return *c;
 }
@@ -2713,26 +2705,18 @@ SortStageCache& SortStageCacheInst() {
       [](const KernelImplPtr& impl) noexcept {
         using SV = JitInt64Kernels::Impl::SortStageVariant;
         return impl &&
-               (impl->sort_fns[static_cast<size_t>(SV::kNormCols)].load(
-                    std::memory_order_acquire) != nullptr ||
+               (impl->sort_fns[static_cast<size_t>(SV::kNormCols)].load(kAcq) !=
+                    nullptr ||
                 impl->sort_fns[static_cast<size_t>(SV::kFenceCols)].load(
-                    std::memory_order_acquire) != nullptr);
+                    kAcq) != nullptr);
       });
   return *c;
 }
 SortColCache& SortColCacheInst() {
-  // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
-  static auto* const c =
-      new SortColCache(128, size_t{8} << 20, /*metadata_bytes=*/0,
-                       /*has_shared_ref=*/nullptr, /*is_shared_child=*/true);
-  return *c;
+  return SharedChildCacheInst<struct SortColTag, SortColCache, 128>();
 }
 SortColCache& GroupAggExecCacheInst() {
-  // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
-  static auto* const c =
-      new SortColCache(128, size_t{8} << 20, /*metadata_bytes=*/0,
-                       /*has_shared_ref=*/nullptr, /*is_shared_child=*/true);
-  return *c;
+  return SharedChildCacheInst<struct GroupAggExecTag, SortColCache, 128>();
 }
 #endif  // TINYLAMB_HAS_LLVM
 }  // namespace jit_detail
