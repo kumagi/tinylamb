@@ -926,4 +926,39 @@ TEST_F(SqlCollationTest, MixedNestedCollationSkewSurvivesGroupBySpill) {
   });
 }
 
+TEST_F(SqlCollationTest, StoredTextTakesTheDeclaredCollation) {
+  TransactionContext ctx = Begin();
+  RunSql(ctx, database(), "CREATE TABLE pm1 (id INT64, s STRUCT<c STRING>);");
+  RunSql(ctx, database(), "CREATE TABLE pm2 (id INT64, s STRING);");
+  RunSql(ctx, database(), "CREATE TABLE pm3 (id INT64, s ARRAY<STRING>);");
+  const std::string text =
+      "COLLATE(CASE WHEN MOD(x, 2) = 0 THEN 'a' ELSE 'B' END, 'und:ci')";
+  const std::string from = " FROM UNNEST(GENERATE_ARRAY(1, 200)) AS x;";
+  RunSql(ctx, database(),
+         "INSERT INTO pm1 SELECT x, STRUCT(" + text + " AS c)" + from);
+  RunSql(ctx, database(), "INSERT INTO pm2 SELECT x, " + text + from);
+  RunSql(ctx, database(), "INSERT INTO pm3 SELECT x, [" + text + "]" + from);
+
+  for (const std::string table : {"pm1", "pm2", "pm3"}) {
+    SCOPED_TRACE(table);
+    RunSql(ctx, database(), "ANALYZE " + table + ";");
+    const std::vector<Row> first =
+        RunSql(ctx, database(),
+               "SELECT id FROM " + table + " ORDER BY s, id LIMIT 1;");
+    const std::vector<Row> distinct =
+        RunSql(ctx, database(),
+               "SELECT COUNT(DISTINCT TO_JSON_STRING(s)) FROM " + table + ";");
+
+    // Binary order: 'B' (odd ids) sorts before 'a'.
+    EXPECT_EQ(IntColumn(first, 0), (std::vector<int64_t>{1}));
+    EXPECT_EQ(Scalar(distinct), 2);
+  }
+  EXPECT_EQ(Scalar(RunSql(ctx, database(),
+                          "SELECT COUNT(*) FROM pm1 WHERE s.c = 'b';")),
+            0);
+  EXPECT_EQ(Scalar(RunSql(ctx, database(),
+                          "SELECT COUNT(*) FROM pm2 WHERE s = 'b';")),
+            0);
+}
+
 }  // namespace tinylamb

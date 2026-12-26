@@ -612,4 +612,35 @@ TEST(ColumnTest, NativeTemporalColumnsRoundTripAndRejectInvalidMetadata) {
   EXPECT_EQ(parsed_st->NestedColumns()[1].Type(), ValueType::kDatetime);
 }
 
+TEST(ColumnTest, DeclaredCollationReplacesTheOneTheValueCarries) {
+  constexpr uint8_t kCi = 2;
+  Column plain("p", ValueType::kVarChar);
+  Column ci("c", ValueType::kVarChar);
+  ci.SetCollation(kCi);
+  Column strct("s", ValueType::kStruct);
+  ASSERT_SUCCESS(strct.SetNestedColumns({plain, ci}));
+  Column elem("", ValueType::kVarChar);
+  const Column array = NestedArrayColumn("a", elem);
+  const Value tagged = Value("Ab").WithCollation(kCi);
+  Value to_plain = tagged;
+  Value to_ci("Ab");
+  Value to_struct = Value::Struct({{"p", tagged}, {"c", Value("Ab")}});
+  Value to_array = Value::Array({tagged, Value()}, "STRING");
+  Value json = Value("{}").WithJson();
+
+  ASSERT_SUCCESS(plain.ValidateAndCoerceValue(&to_plain));
+  ASSERT_SUCCESS(ci.ValidateAndCoerceValue(&to_ci));
+  ASSERT_SUCCESS(strct.ValidateAndCoerceValue(&to_struct));
+  ASSERT_SUCCESS(array.ValidateAndCoerceValue(&to_array));
+  ASSERT_SUCCESS(ci.ValidateAndCoerceValue(&json));
+
+  EXPECT_EQ(to_plain.Collation(), 0);
+  EXPECT_EQ(to_ci.Collation(), kCi);
+  EXPECT_EQ(to_struct.StructFields()[0].second.Collation(), 0);
+  EXPECT_EQ(to_struct.StructFields()[1].second.Collation(), kCi);
+  EXPECT_EQ(to_array.ArrayElements()[0].Collation(), 0);
+  EXPECT_TRUE(to_array.ArrayElements()[1].IsNull());
+  EXPECT_TRUE(json.IsJson());
+}
+
 }  // namespace tinylamb

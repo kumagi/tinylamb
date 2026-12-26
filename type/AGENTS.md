@@ -43,7 +43,9 @@ serializes through here; depends only on `common/`.
   nullopt, corruption is an error), `TryExtract` (checked projection),
   legacy throwing `Extract`/`operator+`
   (join concatenation).
-- `schema.{hpp,cpp}`, `column.{hpp,cpp}` (no legacy catalog decoder; the
+- `schema.{hpp,cpp}`, `column.{hpp,cpp}` (`ValidateAndCoerceValue` stamps the
+  declared collation over whatever tag a VARCHAR carries, top-level and nested;
+  no legacy catalog decoder; the
   retired VARCHAR interval / text-domain / civil-kind bits fail closed, see
   `docs/value_storage.md`), `column_name.{hpp,cpp}` —
   `Schema{name, columns}` owns columns (deep copy; easy dangling diagnosis),
