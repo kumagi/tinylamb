@@ -475,7 +475,9 @@ class OrderDfsa {
           out.column = rep;
         }
         if (out.column.Valid() && ctx.not_null.Test(out.column.value)) {
-          out.nulls_first = true;
+          // Canonicalize NOT NULL keys to the SQL default NULL placement for
+          // their direction (ASC -> NULLS FIRST, DESC -> NULLS LAST).
+          out.nulls_first = out.ascending;
         }
       }
       reduced.push_back(out);

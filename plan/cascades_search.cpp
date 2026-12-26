@@ -599,6 +599,13 @@ size_t GroupMaxOrderPrefix(  // NOLINT(misc-no-recursion)
           }
         }
         best = std::max(best, matched);
+      } else if (ge.operation == LO::kVectorSearch) {
+        const Col& c0 = cols[0];
+        if (IdentifierEquals(c0.name, "distance") &&
+            (c0.schema.empty() || Has(grp.relations, c0.schema) ||
+             (!ge.table.empty() && IdentifierEquals(c0.schema, ge.table)))) {
+          best = std::max<size_t>(best, 1);
+        }
       } else if (OneOf(ge.operation, LO::kSort, LO::kTopN)) {
         size_t matched = 0;
         const size_t limit = std::min(ge.target_list.size(), cols.size());
@@ -2611,10 +2618,12 @@ bool AccumulateLogicalProperties(const Memo& ctx_memo, const StrVec& relations,
       set_flag(props.is_empty, nrows == 0);
     } else if (op == LO::kVectorSearch) {
       const std::string_view rel =
-          !e.table.empty()
-              ? std::string_view(e.table)
-              : (!relations.empty() ? std::string_view(relations[0])
-                                    : std::string_view{});
+          (relations.size() == 1 && !relations[0].empty())
+              ? std::string_view(relations[0])
+              : (!e.table.empty()
+                     ? std::string_view(e.table)
+                     : (!relations.empty() ? std::string_view(relations[0])
+                                           : std::string_view{}));
       const std::string dist_name = !rel.empty()
                                         ? (std::string(rel) + ".distance")
                                         : std::string("distance");
@@ -2632,6 +2641,10 @@ bool AccumulateLogicalProperties(const Memo& ctx_memo, const StrVec& relations,
             e.output_schema.GetColumn(e.output_schema.ColumnCount() - 1);
         if (IdentifierEquals(last.Name().name, "distance")) {
           mark_not_null(last.Name().ToString());
+          if (const auto lcid =
+                  ctx_memo.ResolveColumnId(last.Name(), &relations)) {
+            set_bit(props.not_null_column_ids, *lcid);
+          }
         }
       }
     } else if (op == LO::kUnnest) {
@@ -8180,6 +8193,90 @@ int LookupUnambiguousOffset(const Schema& sc, const Col& col) {
   return off;
 }
 
+bool GroupContainsVectorSearch(const Memo& memo, const Group& grp) {
+  constexpr size_t kMaxDepth = 16;
+  std::vector<std::pair<const Group*, size_t>> stack{{&grp, 0}};
+  std::unordered_set<GroupId> visited;
+  if (grp.id < memo.GroupCount()) {
+    visited.insert(memo.FindGroup(grp.id));
+  }
+  while (!stack.empty()) {
+    const auto [cur, depth] = stack.back();
+    stack.pop_back();
+    for (const LE& e : cur->expressions) {
+      if (e.operation == LO::kVectorSearch && e.vector_search != nullptr) {
+        return true;
+      }
+      if (depth >= kMaxDepth) {
+        continue;
+      }
+      for (const GroupId raw_ch : e.children) {
+        if (raw_ch >= memo.GroupCount()) {
+          continue;
+        }
+        const GroupId ch = memo.FindGroup(raw_ch);
+        if (visited.insert(ch).second) {
+          stack.emplace_back(&memo.Get(ch), depth + 1);
+        }
+      }
+    }
+  }
+  return false;
+}
+
+bool IsVectorSearchExactDistanceColumn(
+    const Memo& memo, const Group& grp, const TopNPlan& tn, const Col& col_name,
+    std::optional<std::string_view> rel_hint) {
+  if (!IdentifierEquals(col_name.name, "distance") ||
+      !tn.ExplainLabel().starts_with("VectorSearchExact(")) {
+    return false;
+  }
+  if (rel_hint.has_value() && !col_name.schema.empty() &&
+      !IdentifierEquals(col_name.schema, *rel_hint)) {
+    return false;
+  }
+  const Schema& tsc = tn.GetSchema();
+  if (tsc.ColumnCount() == 0) {
+    return false;
+  }
+  const int off = LookupUnambiguousOffset(tsc, col_name);
+  if (off < 0 || static_cast<size_t>(off) + 1 != tsc.ColumnCount()) {
+    return false;
+  }
+  const Plan& child = tn.Child();
+  if (!child || child->NodeKind() != PlanKind::kSelection) {
+    return false;
+  }
+  const auto& sel = static_cast<const SelectionPlan&>(*child);
+  if (!sel.Predicate() || !sel.Src() ||
+      sel.Src()->NodeKind() != PlanKind::kProjection) {
+    return false;
+  }
+  const bool filters_dist_not_null =
+      rg::any_of(SplitConjuncts(sel.Predicate()), [](const Expr& conj) {
+        return conj && conj->Type() == TT::kUnaryExp &&
+               conj->AsUnaryExpression().Op() == UnaryOperation::kIsNotNull &&
+               IsCol(conj->AsUnaryExpression().Child()) &&
+               IdentifierEquals(ColOf(conj->AsUnaryExpression().Child()).name,
+                                "distance");
+      });
+  if (!filters_dist_not_null) {
+    return false;
+  }
+  const auto& proj = static_cast<const ProjectionPlan&>(*sel.Src());
+  const auto& pcols = proj.Columns();
+  if (pcols.size() != tsc.ColumnCount() ||
+      !IdentifierEquals(pcols.back().name, "distance") ||
+      !pcols.back().expression ||
+      pcols.back().expression->Type() != TT::kFunctionCallExp ||
+      !IdentifierEquals(
+          pcols.back().expression->AsFunctionCallExpression().FuncName(),
+          "cosine_distance")) {
+    return false;
+  }
+  return GroupContainsVectorSearch(memo, grp);
+}
+
 bool PlanPreservesColumnIdentityRec(  // NOLINT(misc-no-recursion)
     const Memo& memo, const Group& grp, const PlanBase& plan,
     const Col& col_name, plan_ir::ColumnId req_cid,
@@ -8303,9 +8400,14 @@ bool PlanPreservesColumnIdentityRec(  // NOLINT(misc-no-recursion)
       return recurse_single(
           static_cast<const IncrementalSortPlan&>(plan).Child().get(), col_name,
           rel_hint);
-    case PlanKind::kTopN:
-      return recurse_single(static_cast<const TopNPlan&>(plan).Child().get(),
-                            col_name, rel_hint);
+    case PlanKind::kTopN: {
+      const auto& tn = static_cast<const TopNPlan&>(plan);
+      if (IsVectorSearchExactDistanceColumn(memo, grp, tn, col_name,
+                                            rel_hint)) {
+        return leaf_matches();
+      }
+      return recurse_single(tn.Child().get(), col_name, rel_hint);
+    }
     case PlanKind::kSortDistinct:
       return recurse_single(
           static_cast<const SortDistinctPlan&>(plan).Child().get(), col_name,
@@ -8929,13 +9031,25 @@ void PopulateOrderDfsaGroupContext(const Memo& memo, const Group& grp,
     if (e.operation == LO::kVectorSearch) {
       has_vector_search = true;
       const std::string_view rel =
-          !e.table.empty()
-              ? std::string_view(e.table)
-              : (!grp.relations.empty() ? std::string_view(grp.relations[0])
-                                        : std::string_view{});
+          (grp.relations.size() == 1 && !grp.relations[0].empty())
+              ? std::string_view(grp.relations[0])
+              : (!e.table.empty() ? std::string_view(e.table)
+                                  : (!grp.relations.empty()
+                                         ? std::string_view(grp.relations[0])
+                                         : std::string_view{}));
       if (const auto cid = ResolveOrderColumnId(
               memo, grp, Col(std::string(rel), "distance"), rel)) {
         out->not_null.Set(cid->value);
+      }
+      if (e.output_schema.ColumnCount() > 0) {
+        const Column& last =
+            e.output_schema.GetColumn(e.output_schema.ColumnCount() - 1);
+        if (IdentifierEquals(last.Name().name, "distance")) {
+          if (const auto lcid = ResolveOrderColumnId(memo, grp, last.Name(),
+                                                     e.output_schema.Name())) {
+            out->not_null.Set(lcid->value);
+          }
+        }
       }
     }
   }

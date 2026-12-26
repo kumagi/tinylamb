@@ -40,9 +40,12 @@
 #include "plan/search/order_fsm.hpp"
 #include "plan/selection_plan.hpp"
 #include "plan/sort_plan.hpp"
+#include "plan/topn_plan.hpp"
 #include "plan/values_plan.hpp"
 #include "plan/vector_search_plan.hpp"
 #include "plan/window_plan.hpp"
+#include "query/googlesql_frontend.hpp"
+#include "query/sql_engine.hpp"
 #include "table/stats/extended_stats.hpp"
 #include "table/stats/lp_bound.hpp"
 #include "table/table.hpp"
@@ -12666,6 +12669,200 @@ TEST(CascadesTest, SolveJoinOrderLeadIndexPrefersMeasuredOverUnmeasured) {
   }
 
   db->DeleteAll();
+}
+
+TEST(CascadesTest, VectorSearchExactDistanceNotNullOrderAndIdentity) {
+  const Schema base_sc("vec_t", {Column("id", ValueType::kInt64,
+                                        Constraint(Constraint::kPrimaryKey)),
+                                 Column("emb", ValueType::kBytes)});
+  const Schema vs_sc = VectorSearchPlan::BuildOutputSchema(base_sc, "vs");
+  Memo memo;
+  memo.SetTableSchemas({{"vs", vs_sc}});
+  (void)memo.Build({"vs"});
+  const GroupId vg = memo.EnsureDerivedGroup({"vs"}, "vs_leaf_alias");
+  auto spec = std::make_shared<VectorSearchLogicalSpec>(
+      VectorSearchLogicalSpec{.table = "vec_t",
+                              .index_name = "idx_vs",
+                              .vector_column = "emb",
+                              .vector_col_idx = 1,
+                              .query_vector = Value(),
+                              .top_k = 5,
+                              .ef_search = 16});
+  ASSERT_TRUE(memo.AddExpression(
+      vg, LogicalExpression{.operation = LogicalOperator::kVectorSearch,
+                            .table = "vec_t",
+                            .vector_search = spec,
+                            .output_schema = vs_sc}));
+  const GroupId pg = memo.EnsureDerivedGroup({"vs"}, "vs_proj_alias");
+  ASSERT_TRUE(memo.AddExpression(
+      pg, LogicalExpression{
+              .operation = LogicalOperator::kProjection,
+              .children = {vg},
+              .target_list = {
+                  NamedExpression("id", ColumnValueExp(ColumnName("vs", "id"))),
+                  NamedExpression("distance", ColumnValueExp(ColumnName(
+                                                  "vs", "distance")))}}));
+  memo.EnsureLogicalProperties(pg);
+  const auto dist_cid = memo.ResolveColumnId(ColumnName("vs", "distance"));
+  ASSERT_TRUE(dist_cid.has_value());
+  EXPECT_TRUE(memo.Get(vg).logical_properties.IsNotNull("vs.distance"));
+  EXPECT_TRUE(memo.Get(vg).logical_properties.not_null_column_ids.Test(
+      dist_cid->value));
+  EXPECT_TRUE(memo.Get(pg).logical_properties.not_null_column_ids.Test(
+      dist_cid->value));
+
+  const Plan scan = std::make_shared<ValuesPlan>(base_sc, std::vector<Row>{});
+  const Plan inner_proj = std::make_shared<ProjectionPlan>(
+      scan,
+      std::vector<NamedExpression>{
+          NamedExpression("id", ColumnValueExp(ColumnName("vec_t", "id"))),
+          NamedExpression("emb", ColumnValueExp(ColumnName("vec_t", "emb"))),
+          NamedExpression(
+              "distance",
+              FunctionCallExp("cosine_distance",
+                              {ColumnValueExp(ColumnName("vec_t", "emb")),
+                               ConstantValueExp(Value())}))});
+  const Expression dist_col = ColumnValueExp("distance");
+  const Plan inner_sel = std::make_shared<SelectionPlan>(
+      inner_proj,
+      BinaryExpressionExp(
+          UnaryExpressionExp(dist_col, UnaryOperation::kIsNotNull),
+          BinaryOperation::kAnd,
+          BinaryExpressionExp(dist_col, BinaryOperation::kEquals, dist_col)));
+  auto topn = std::make_shared<TopNPlan>(
+      inner_sel,
+      std::vector<TopNKey>{TopNKey{
+          .expression = dist_col, .ascending = true, .nulls_first = true}},
+      size_t{5}, size_t{0});
+  topn->SetExplainLabel(
+      "VectorSearchExact(table=vec_t, index=idx_vs, column=emb, top_k=5)");
+  const Plan renamed = std::make_shared<RelationRenamePlan>(topn, "vs", "");
+  const Plan outer_proj = std::make_shared<ProjectionPlan>(
+      renamed,
+      std::vector<NamedExpression>{
+          NamedExpression("id", ColumnValueExp(ColumnName("vs", "id"))),
+          NamedExpression("distance",
+                          ColumnValueExp(ColumnName("vs", "distance")))});
+  const Plan shadowed_proj = std::make_shared<ProjectionPlan>(
+      renamed,
+      std::vector<NamedExpression>{
+          NamedExpression("id", ColumnValueExp(ColumnName("vs", "id"))),
+          NamedExpression(
+              "distance",
+              FunctionCallExp("cosine_distance",
+                              {ColumnValueExp(ColumnName("vs", "emb")),
+                               ConstantValueExp(Value())}))});
+  auto unlabeled_topn = std::make_shared<TopNPlan>(
+      inner_sel,
+      std::vector<TopNKey>{TopNKey{
+          .expression = dist_col, .ascending = true, .nulls_first = true}},
+      size_t{5}, size_t{0});
+
+  EXPECT_TRUE(topn->IsOrderedBy({dist_col}, {true}, {true}));
+  EXPECT_TRUE(topn->IsOrderedBy({dist_col}, {true}, {false}));
+  EXPECT_FALSE(topn->IsOrderedBy({dist_col}, {false}, {false}));
+  EXPECT_TRUE(SearchEngine::PlanPreservesColumnIdentity(
+      memo, memo.Get(vg), *renamed, ColumnName("vs", "distance"), *dist_cid));
+  EXPECT_TRUE(SearchEngine::PlanPreservesColumnIdentity(
+      memo, memo.Get(pg), *outer_proj, ColumnName("", "distance"), *dist_cid));
+  EXPECT_FALSE(SearchEngine::PlanPreservesColumnIdentity(
+      memo, memo.Get(pg), *shadowed_proj, ColumnName("", "distance"),
+      *dist_cid));
+  EXPECT_FALSE(SearchEngine::PlanPreservesColumnIdentity(
+      memo, memo.Get(vg), *unlabeled_topn, ColumnName("", "distance"),
+      *dist_cid));
+
+  // Nullable TopN key without IS NOT NULL guard must still reject mismatched
+  // NULLS placement.
+  const Schema null_sc("ns", {Column("x", ValueType::kInt64)});
+  const Plan null_scan =
+      std::make_shared<ValuesPlan>(null_sc, std::vector<Row>{});
+  const Expression x_col = ColumnValueExp(ColumnName("ns", "x"));
+  const TopNPlan null_topn(
+      null_scan,
+      std::vector<TopNKey>{
+          TopNKey{.expression = x_col, .ascending = true, .nulls_first = true}},
+      size_t{5}, size_t{0});
+  EXPECT_TRUE(null_topn.IsOrderedBy({x_col}, {true}, {true}));
+  EXPECT_FALSE(null_topn.IsOrderedBy({x_col}, {true}, {false}));
+
+  // End-to-end SqlEngine verification: VECTOR_SEARCH ... ORDER BY distance ASC
+  // NULLS LAST elides redundant Sort/ParallelSort with or without outer
+  // Projection, table alias, or column alias, while keeping Sort for DESC.
+  if (GoogleSqlFrontend::Available()) {
+    auto db = Database::Create("vs_exact_ord_" + RandomString()).MoveValue();
+    SqlEngine engine(*db);
+    engine.SetBypassPlanCache(true);
+    engine.SetBypassTemplateCache(true);
+    TransactionContext tx = db->BeginContext();
+    ASSERT_TRUE(engine
+                    .Execute(tx,
+                             "CREATE TABLE vec_t (id INT64 PRIMARY KEY, "
+                             "emb VECTOR(3))")
+                    .HasValue())
+        << engine.LastError();
+    ASSERT_TRUE(engine
+                    .Execute(tx,
+                             "INSERT INTO vec_t VALUES "
+                             "(1, CAST('[1,0,0]' AS VECTOR(3))), "
+                             "(2, CAST('[0,1,0]' AS VECTOR(3))), "
+                             "(3, CAST('[0.8,0.6,0]' AS VECTOR(3)))")
+                    .HasValue())
+        << engine.LastError();
+    ASSERT_TRUE(
+        engine.Execute(tx, "CREATE VECTOR INDEX idx_vec_t ON vec_t (emb)")
+            .HasValue())
+        << engine.LastError();
+    ASSERT_TRUE(engine.Execute(tx, "ANALYZE TABLE vec_t").HasValue())
+        << engine.LastError();
+    ASSERT_SUCCESS(tx.PreCommit());
+
+    auto explain = [&](const std::string& sql) {
+      TransactionContext ro = db->BeginReadOnlyContext();
+      auto res = engine.Execute(ro, "EXPLAIN " + sql);
+      EXPECT_TRUE(res.HasValue()) << sql << ": " << engine.LastError();
+      std::string out;
+      if (res.HasValue()) {
+        for (const Row& r : res.Value().Collect()) {
+          if (r.Count() > 0) {
+            out += r[0].AsString();
+            out.push_back('\n');
+          }
+        }
+      }
+      return out;
+    };
+    const std::string p_proj = explain(
+        "SELECT id, distance FROM VECTOR_SEARCH("
+        "TABLE vec_t, 'emb', CAST('[1,0,0]' AS VECTOR(3)), top_k => 5) "
+        "ORDER BY distance ASC NULLS LAST");
+    const std::string p_star = explain(
+        "SELECT * FROM VECTOR_SEARCH("
+        "TABLE vec_t, 'emb', CAST('[1,0,0]' AS VECTOR(3)), top_k => 5) "
+        "ORDER BY distance ASC NULLS LAST");
+    const std::string p_alias = explain(
+        "SELECT id, vs.distance AS d FROM VECTOR_SEARCH("
+        "TABLE vec_t, 'emb', CAST('[1,0,0]' AS VECTOR(3)), top_k => 5) AS vs "
+        "ORDER BY d ASC NULLS LAST");
+    const std::string p_talias = explain(
+        "SELECT vs.id, vs.distance FROM VECTOR_SEARCH("
+        "TABLE vec_t, 'emb', CAST('[1,0,0]' AS VECTOR(3)), top_k => 5) AS vs "
+        "ORDER BY vs.distance ASC NULLS LAST");
+    const std::string p_desc = explain(
+        "SELECT id, distance FROM VECTOR_SEARCH("
+        "TABLE vec_t, 'emb', CAST('[1,0,0]' AS VECTOR(3)), top_k => 5) "
+        "ORDER BY distance DESC");
+
+    for (const std::string& p : {p_proj, p_star, p_alias, p_talias}) {
+      EXPECT_NE(p.find("VectorSearchExact"), std::string::npos) << p;
+      EXPECT_EQ(p.find("op=order"), std::string::npos) << p;
+      EXPECT_EQ(p.find("ParallelSort"), std::string::npos) << p;
+      EXPECT_EQ(p.find("BufferedSort"), std::string::npos) << p;
+      EXPECT_EQ(p.find("ExternalMergeSort"), std::string::npos) << p;
+    }
+    EXPECT_NE(p_desc.find("op=order"), std::string::npos) << p_desc;
+    db->DeleteAll();
+  }
 }
 
 }  // namespace tinylamb::cascades

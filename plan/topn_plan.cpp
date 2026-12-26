@@ -15,11 +15,16 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/string_util.hpp"
+#include "expression/binary_expression.hpp"
+#include "expression/column_value.hpp"
 #include "expression/expression.hpp"
 #include "expression/function_call_expression.hpp"
 #include "expression/parameter_slot.hpp"
 #include "expression/rewrite.hpp"
+#include "expression/unary_expression.hpp"
 #include "plan/output_statistics.hpp"
+#include "plan/selection_plan.hpp"
 #include "type/collation.hpp"
 
 namespace tinylamb {
@@ -187,6 +192,101 @@ TableStatistics BuildTopNStats(const Plan& child,
   return scaled;
 }
 
+int ResolveUniqueOffset(const Schema& sc, const ColumnName& cn) {
+  if (cn.name.empty()) {
+    return -1;
+  }
+  const std::string_view sc_name = sc.Name();
+  for (int pass = 0; pass < 2; ++pass) {
+    if (pass == 1 &&
+        (cn.schema.empty() ||
+         (!sc_name.empty() && !IdentifierEquals(sc_name, cn.schema)))) {
+      break;
+    }
+    int found = -1;
+    for (size_t i = 0; i < sc.ColumnCount(); ++i) {
+      const ColumnName& col_name = sc.GetColumn(i).Name();
+      if (!IdentifierEquals(col_name.name, cn.name)) {
+        continue;
+      }
+      const bool matches = cn.schema.empty() ||
+                           IdentifierEquals(col_name.schema, cn.schema) ||
+                           (pass == 1 && col_name.schema.empty());
+      if (!matches) {
+        continue;
+      }
+      if (found >= 0) {
+        return -1;
+      }
+      found = static_cast<int>(i);
+    }
+    if (found >= 0) {
+      return found;
+    }
+  }
+  return -1;
+}
+
+bool PredicateRejectsNullAtOffset(const Expression& pred, const Schema& sc,
+                                  int target_off) {
+  if (!pred || target_off < 0) {
+    return false;
+  }
+  std::vector<const ExpressionBase*> stack{pred.get()};
+  for (size_t visited = 0; !stack.empty() && visited < 64; ++visited) {
+    const ExpressionBase* cur = stack.back();
+    stack.pop_back();
+    if (cur == nullptr) {
+      continue;
+    }
+    if (cur->Type() == TypeTag::kBinaryExp) {
+      const auto& bin = cur->AsBinaryExpression();
+      if (bin.Op() == BinaryOperation::kAnd) {
+        stack.push_back(bin.Left().get());
+        stack.push_back(bin.Right().get());
+      }
+      continue;
+    }
+    if (cur->Type() == TypeTag::kUnaryExp) {
+      const auto& un = cur->AsUnaryExpression();
+      if (un.Op() == UnaryOperation::kIsNotNull && un.Child() &&
+          un.Child()->Type() == TypeTag::kColumnValue &&
+          ResolveUniqueOffset(
+              sc, un.Child()->AsColumnValue().GetColumnName()) == target_off) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool KeyProvenNotNull(const PlanBase& child, const Expression& key_expr) {
+  const ExpressionBase* unwrapped = plan_detail::UnwrapCollateKey(key_expr);
+  if (unwrapped == nullptr || unwrapped->Type() != TypeTag::kColumnValue) {
+    return false;
+  }
+  const Schema& sc = child.GetSchema();
+  const int key_off =
+      ResolveUniqueOffset(sc, unwrapped->AsColumnValue().GetColumnName());
+  if (key_off < 0) {
+    return false;
+  }
+  if (sc.GetColumn(static_cast<size_t>(key_off)).IsNotNull()) {
+    return true;
+  }
+  const PlanBase* cur = &child;
+  for (size_t depth = 0;
+       cur != nullptr && cur->NodeKind() == PlanKind::kSelection && depth < 16;
+       ++depth) {
+    const auto* sel = static_cast<const SelectionPlan*>(cur);
+    if (PredicateRejectsNullAtOffset(sel->Predicate(), sc, key_off)) {
+      return true;
+    }
+    cur = sel->Src().get();
+  }
+  return false;
+}
+
 }  // namespace
 
 TopNPlan::TopNPlan(Plan child, std::vector<TopNKey> keys,
@@ -263,8 +363,33 @@ bool TopNPlan::IsOrderedBy(
     const std::vector<Expression>& expressions,
     const std::vector<bool>& ascending,
     const std::vector<std::optional<bool>>& nulls_first) const {
-  return plan_detail::OrderedKeysMatch(keys_, expressions, ascending,
-                                       nulls_first);
+  if (expressions.size() > keys_.size() ||
+      ascending.size() != expressions.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < expressions.size(); ++i) {
+    const std::optional<bool> req_nf =
+        i < nulls_first.size() ? nulls_first[i] : std::nullopt;
+    if (plan_detail::OrderedKeyMatchesAt(keys_[i], expressions[i], ascending[i],
+                                         req_nf)) {
+      continue;
+    }
+    if (keys_[i].ascending != ascending[i] || !keys_[i].expression ||
+        !expressions[i]) {
+      return false;
+    }
+    const ExpressionBase* key_u =
+        plan_detail::UnwrapCollateKey(keys_[i].expression);
+    const ExpressionBase* req_u = plan_detail::UnwrapCollateKey(expressions[i]);
+    // A strictly NOT NULL key produces identical order under NULLS FIRST and
+    // NULLS LAST for the same sort direction.
+    if (key_u == nullptr || req_u == nullptr ||
+        key_u->ToString() != req_u->ToString() || !child_ ||
+        !KeyProvenNotNull(*child_, keys_[i].expression)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 Collation TopNPlan::OrderCollation() const {
