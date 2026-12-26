@@ -342,8 +342,23 @@ TEST_F(SqlEngineExtraTest, HavingKeepsItsPipelineSelection) {
 
   EXPECT_NE(out.str().find("op=filter"), std::string::npos) << out.str();
   EXPECT_NE(out.str().find("Selection"), std::string::npos) << out.str();
-  EXPECT_EQ(out.str().find(" having="), std::string::npos) << out.str();
+  // R16 pushes an advisory safe scalar HAVING bound into OocGroupAggSink for
+  // finalize-time pruning while keeping the canonical Selection operator in the
+  // downstream pipeline stage.
+  EXPECT_NE(out.str().find("HashAggregateOutput -> Selection -> Projection"),
+            std::string::npos)
+      << out.str();
+  EXPECT_NE(out.str().find(" having=(__gw_agg_0 > 2)"), std::string::npos)
+      << out.str();
   ExpectQuery(sql, {Row({Value("a"), Value(4)})});
+
+  auto unsafe_prepared = engine_->Prepare(
+      *context_, "SELECT s, SUM(k) FROM t GROUP BY s HAVING 10 / SUM(k) > 0");
+  ASSERT_TRUE(unsafe_prepared.HasValue()) << engine_->LastError();
+  std::ostringstream unsafe_out;
+  unsafe_prepared.Value()->Dump(unsafe_out, 0);
+  EXPECT_EQ(unsafe_out.str().find(" having="), std::string::npos)
+      << unsafe_out.str();
 }
 
 TEST_F(SqlEngineExtraTest, SubqueryRegionsUseOneInstructionSpace) {
