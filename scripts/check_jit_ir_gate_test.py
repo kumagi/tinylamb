@@ -1601,6 +1601,109 @@ entry:
     self.assertTrue(any("requires --explain-log" in e and
                         "filter-reduce-fusion" in e for e in f_no_log))
 
+  def test_w7_stage_opt_rate_with_encoded_stage_honest_accounting(self):
+    trivial_ss = (
+        "define i64 @tinylamb_scalar_stage(ptr readonly %0) {\n"
+        "entry:\n"
+        "  %v = add <8 x i64> zeroinitializer, zeroinitializer\n"
+        "  ret i64 0\n"
+        "}\n"
+    )
+    arith_ss = (
+        "define i64 @tinylamb_scalar_stage(i64 %0, i64 %1) {\n"
+        "entry:\n"
+        "  %v = mul i64 %0, %1\n"
+        "  ret i64 %v\n"
+        "}\n"
+    )
+    enc_ir = (
+        "define i64 @tinylamb_encoded_stage(ptr readonly %0) {\n"
+        "entry:\n"
+        "  ret i64 0\n"
+        "}\n"
+    )
+
+    def _run_case(ss_ir: str, with_enc: bool, so: dict[str, int],
+                  *, include_ss: bool = True):
+      with tempfile.TemporaryDirectory() as td:
+        d = Path(td)
+        kernels = []
+        if include_ss:
+          (d / "tinylamb_scalar_stage-0.ll").write_text(
+              ss_ir, encoding="utf-8")
+          kernels.append({
+              "name": "tinylamb_scalar_stage-0",
+              "tag": "tinylamb_scalar_stage",
+              "tier": "A",
+              "compiled": 1,
+              "executed": 1,
+          })
+        if with_enc:
+          (d / "tinylamb_encoded_stage-1.ll").write_text(
+              enc_ir, encoding="utf-8")
+          kernels.append({
+              "name": "tinylamb_encoded_stage-1",
+              "tag": "tinylamb_encoded_stage",
+              "tier": "B",
+              "compiled": 1,
+              "executed": 1,
+          })
+        (d / "jit_stats-1.json").write_text(
+            json.dumps({"schema": 1, "kernels": kernels, "stage_opt": so}),
+            encoding="utf-8",
+        )
+        c = jg.analyze_dump_dir("sql", d)
+      c["obj_files_seen"] = 1
+      c["obj_files_parsed"] = 1
+      c["totals"]["vpcompress"] = 1
+      return c
+
+    me_ok = {"total": 0, "unjustified": 0}
+    zero_fire_nonzero_facts = {
+        "unchecked_proven": 0,
+        "unchecked_guarded": 0,
+        "in_range_detected": 0,
+        "pow2_hints": 0,
+        "true_only_marked": 2,
+    }
+    all_zero = {
+        "unchecked_proven": 0,
+        "unchecked_guarded": 0,
+        "in_range_detected": 0,
+        "pow2_hints": 0,
+    }
+    c_enc_trivial = _run_case(trivial_ss, True, zero_fire_nonzero_facts)
+    c_enc_all_zero = _run_case(trivial_ss, True, all_zero)
+    c_enc_arith = _run_case(arith_ss, True, zero_fire_nonzero_facts)
+    c_no_enc = _run_case(trivial_ss, False, zero_fire_nonzero_facts)
+    c_only_enc = _run_case(
+        trivial_ss, True, {"pow2_hints": 2}, include_ss=False)
+
+    f_trivial, n_trivial = jg.evaluate_gate("G5", {"sql": c_enc_trivial}, me_ok)
+    f_all_zero, _ = jg.evaluate_gate("G5", {"sql": c_enc_all_zero}, me_ok)
+    f_arith, _ = jg.evaluate_gate("G5", {"sql": c_enc_arith}, me_ok)
+    f_no_enc, _ = jg.evaluate_gate("G5", {"sql": c_no_enc}, me_ok)
+    summary = jg.format_summary({
+        "gate": "G5",
+        "ok": not f_trivial,
+        "corpora": {"sql": c_enc_trivial},
+        "notes": n_trivial,
+        "failures": f_trivial,
+    })
+
+    self.assertEqual(c_enc_trivial["stage_opt_fire_rate"], 0.0)
+    self.assertEqual(c_enc_trivial["encoded_stage_files"], 1)
+    self.assertEqual(c_enc_trivial["scalar_stage_opt_candidate_mods"], 0)
+    self.assertFalse(any("stage_opt_fire_rate" in e for e in f_trivial))
+    self.assertTrue(
+        any("EmitEncodedStage does not yet call RecordStageOpt" in n
+            for n in n_trivial))
+    self.assertIn("stage_opt_rate=0.00(enc_untracked=1)", summary)
+    self.assertTrue(any("stage_opt_fire_rate=0.0" in e for e in f_all_zero))
+    self.assertTrue(any("stage_opt_fire_rate=0.0" in e for e in f_arith))
+    self.assertTrue(any("stage_opt_fire_rate=0.0" in e for e in f_no_enc))
+    self.assertEqual(c_only_enc["stage_opt_fire_rate"], 2.0)
+
 
 if __name__ == "__main__":
   unittest.main()

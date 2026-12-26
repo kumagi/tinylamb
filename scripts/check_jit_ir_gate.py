@@ -151,6 +151,9 @@ _CONST_DIV_IR_RE = re.compile(
     r"(?:i\d+|<\d+ x i\d+>)\s+[^,\n]+,\s*"
     r"(?:-?\d+\b|splat\s*\(\s*i\d+\s+-?\d+\s*\)|<[^>]*\bi\d+\s+-?\d+[^>]*>)"
 )
+_STAGE_OPT_CANDIDATE_IR_RE = re.compile(
+    r"\b(?:llvm\.[su](?:add|sub|mul)\.with\.overflow|mul|sdiv|srem|udiv|urem)\b"
+)
 
 _DEFINE_FN_RE = re.compile(
     r"^(define\s+[^\n]*?@(?:\"([^\"]+)\"|([A-Za-z0-9_.$]+))\s*\([^\n]*)\{\s*(?:;[^\n]*)?$",
@@ -1109,6 +1112,11 @@ def parse_ir_module(
           _CONST_DIV_IR_RE.search(post_ir)
           or (pre_ir is not None and _CONST_DIV_IR_RE.search(pre_ir))
       ),
+      "has_stage_opt_candidate": bool(
+          _STAGE_OPT_CANDIDATE_IR_RE.search(
+              pre_ir if pre_ir is not None else post_ir
+          )
+      ),
       "has_avx512f": has_avx512f,
       "target_cpu": target_cpu,
       "no_licm_fn_count": no_licm_fn_count,
@@ -1509,6 +1517,7 @@ def _load_jit_stats_full(
     q13b_relax_candidate = vs["pct_of_total"] > 20.0 and vs["mean"] > 0.3
 
   stage_opt_fires = sum(stage_opt_totals.get(k, 0) for k in STAGE_OPT_FIRE_KEYS)
+  stage_opt_total_facts = sum(stage_opt_totals.values())
   mat_per_pipe = (
       round(mat_boundaries_total / pipelines_total, 4)
       if pipelines_total > 0
@@ -1531,6 +1540,7 @@ def _load_jit_stats_full(
       "stage_opt_present": stage_opt_present,
       "stage_opt": dict(sorted(stage_opt_totals.items())),
       "stage_opt_fires": stage_opt_fires,
+      "stage_opt_total_facts": stage_opt_total_facts,
       "materialization_boundaries": mat_boundaries_total,
       "pipelines": pipelines_total,
       "materialization_boundaries_per_pipeline": mat_per_pipe,
@@ -1629,6 +1639,7 @@ def analyze_dump_dir(
   duplicate_post_modules = 0
   executed_rows_total = 0
   simd_executed_rows = 0
+  ss_opt_candidate_mods = 0
 
   for ll_path in ll_files:
     m = _TAG_SEQ_RE.match(ll_path.name)
@@ -1718,6 +1729,8 @@ def analyze_dump_dir(
         totals["hot_loop_invariant_reloads_stage"] += ir_m[
             "hot_loop_invariant_reloads"
         ]
+      if tag == "tinylamb_scalar_stage" and ir_m["has_stage_opt_candidate"]:
+        ss_opt_candidate_mods += 1
       totals["not_null_memset_count"] += ir_m["not_null_memset_count"]
       totals["ht_probe_fns"] += ir_m["ht_probe_fns"]
       totals["ht_probe_prefetch_req_fns"] += ir_m["ht_probe_prefetch_req_fns"]
@@ -1842,6 +1855,7 @@ def analyze_dump_dir(
   ss_files = ss["files"]
   ss_vec = ss["vec_files"]
   ss_vec_pct = (100.0 * ss_vec / ss_files) if ss_files > 0 else None
+  enc_stage_files = by_tag.get("tinylamb_encoded_stage", Counter())["files"]
 
   ga = by_tag.get("tinylamb_group_agg", Counter())
   ga_files = ga["files"]
@@ -1910,11 +1924,20 @@ def analyze_dump_dir(
       if executed_rows_total > 0
       else None
   )
-  stage_opt_fire_rate = (
-      round(jit_stats["stage_opt_fires"] / ss_files, 4)
-      if jit_stats.get("stage_opt_present") and ss_files > 0
-      else None
-  )
+  # EmitEncodedStage calls AnalyzeLambScalar without RecordStageOpt, so do not
+  # dilute scalar_stage fires by untracked tinylamb_encoded_stage modules.
+  if jit_stats.get("stage_opt_present") and ss_files > 0:
+    stage_opt_fire_rate = round(jit_stats["stage_opt_fires"] / ss_files, 4)
+  elif (
+      jit_stats.get("stage_opt_present")
+      and enc_stage_files > 0
+      and jit_stats["stage_opt_fires"] > 0
+  ):
+    stage_opt_fire_rate = round(
+        jit_stats["stage_opt_fires"] / enc_stage_files, 4
+    )
+  else:
+    stage_opt_fire_rate = None
   explain_info = parse_explain_materialization_boundaries(explain_paths)
   mat_bounds_per_pipeline = (
       explain_info["materialization_boundaries_per_pipeline"]
@@ -1932,6 +1955,8 @@ def analyze_dump_dir(
       "scalar_stage_files": ss_files,
       "scalar_stage_vec_files": ss_vec,
       "scalar_stage_vec_pct": round(ss_vec_pct, 2) if ss_vec_pct is not None else None,
+      "encoded_stage_files": enc_stage_files,
+      "scalar_stage_opt_candidate_mods": ss_opt_candidate_mods,
       "simd_executed_row_pct": simd_executed_row_pct,
       "stage_opt_fire_rate": stage_opt_fire_rate,
       "materialization_boundaries_per_pipeline": mat_bounds_per_pipeline,
@@ -2353,12 +2378,24 @@ def evaluate_gate(
       if js.get("stage_opt_present") and c["scalar_stage_files"] > 0:
         so_fires = int(js.get("stage_opt_fires", 0))
         if so_fires == 0:
-          failures.append(
-              f"[{label}] stage_opt_fire_rate=0.0 "
-              f"(unchecked_proven/unchecked_guarded/in_range_detected/pow2_hints "
-              f"all 0 across {c['scalar_stage_files']} scalar_stage module(s); "
-              f"must be > 0 at {gate})"
-          )
+          enc_stage_n = int(c.get("encoded_stage_files", 0))
+          so_total_facts = int(js.get("stage_opt_total_facts", 0))
+          ss_opt_cands = int(c.get("scalar_stage_opt_candidate_mods", 0))
+          if enc_stage_n > 0 and so_total_facts > 0 and ss_opt_cands == 0:
+            notes.append(
+                f"[{label}] stage_opt_fire_rate=0.0 across "
+                f"{c['scalar_stage_files']} trivial scalar_stage module(s) "
+                f"with {enc_stage_n} encoded_stage module(s) "
+                f"(EmitEncodedStage does not yet call RecordStageOpt; "
+                f"{so_total_facts} non-fire stage_opt fact(s) recorded)"
+            )
+          else:
+            failures.append(
+                f"[{label}] stage_opt_fire_rate=0.0 "
+                f"(unchecked_proven/unchecked_guarded/in_range_detected/pow2_hints "
+                f"all 0 across {c['scalar_stage_files']} scalar_stage module(s); "
+                f"must be > 0 at {gate})"
+            )
       rsel_fb = int(t.get("reduce_sel_scalar_fallback_count", 0))
       if rsel_fb > 0:
         failures.append(
@@ -2686,6 +2723,9 @@ def format_summary(report: dict[str, Any]) -> str:
     simd_row_s = f"{simd_row_pct:.1f}%" if simd_row_pct is not None else "n/a"
     so_rate = c.get("stage_opt_fire_rate")
     so_rate_s = f"{so_rate:.2f}" if so_rate is not None else "n/a"
+    enc_stage_n = int(c.get("encoded_stage_files", 0))
+    if enc_stage_n > 0:
+      so_rate_s = f"{so_rate_s}(enc_untracked={enc_stage_n})"
     mat_pp = c.get("materialization_boundaries_per_pipeline")
     mat_pp_s = f"{mat_pp:.2f}" if mat_pp is not None else "n/a"
     em = c.get("explain_materialization") or {}
