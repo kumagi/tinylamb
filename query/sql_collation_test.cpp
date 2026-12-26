@@ -28,6 +28,7 @@
 #include "executor/executor_base.hpp"
 #include "query/googlesql_frontend.hpp"
 #include "query/sql_engine.hpp"
+#include "type/collation.hpp"
 #include "type/row.hpp"
 #include "type/value.hpp"
 
@@ -959,6 +960,74 @@ TEST_F(SqlCollationTest, StoredTextTakesTheDeclaredCollation) {
   EXPECT_EQ(Scalar(RunSql(ctx, database(),
                           "SELECT COUNT(*) FROM pm2 WHERE s = 'b';")),
             0);
+}
+
+TEST_F(SqlCollationTest, ConditionalCollationGroupsTheSameWhicheverRouteRuns) {
+  {
+    TransactionContext ctx = Begin();
+    RunSql(ctx, database(), "CREATE TABLE dt (id INT64, s STRING);");
+    RunSql(ctx, database(),
+           "INSERT INTO dt SELECT x, CONCAT(IF(MOD(x, 3) = 0, 'k', 'K'), "
+           "CAST(MOD(x, 5) AS STRING)) "
+           "FROM UNNEST(GENERATE_ARRAY(1, 5000)) AS x;");
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  const auto rows_of = [](const std::string& cs) {
+    return "(SELECT " + cs + " AS cs FROM dt)";
+  };
+  // DISTINCT over GROUP BY on the same key, which runs as one partition-wise
+  // chain when it spills: every peer must hash to the same partition.
+  const auto chain_of = [&](const std::string& cs) {
+    return "SELECT DISTINCT cs, n FROM (SELECT cs, COUNT(*) AS n FROM " +
+           rows_of(cs) + " GROUP BY cs)";
+  };
+  const std::string mixed =
+      "CASE WHEN id > 10 THEN COLLATE(s, 'und:ci') ELSE 'X' END";
+  ForResidentAndSpill([&] {
+    for (const std::string& cs :
+         {std::string(
+              "CASE WHEN id > 0 THEN COLLATE(s, 'und:ci') ELSE 'X' END"),
+          std::string("COALESCE(COLLATE(s, 'und:ci'), 'X')"),
+          std::string("IF(id > 0, COLLATE(s, 'und:ci'), 'X')"),
+          std::string("NULLIF(COLLATE(s, 'und:ci'), 'none')"),
+          // The first tile mixes tagged and untagged text, the others do not.
+          mixed}) {
+      SCOPED_TRACE(cs);
+      TransactionContext ctx = Begin();
+      const size_t want = cs == mixed ? 6 : 5;
+      const auto run = [&](const std::string& sql) {
+        return RunSql(ctx, database(), sql);
+      };
+
+      const std::vector<Row> direct =
+          run("SELECT DISTINCT " + cs + " AS cs FROM dt;");
+      const std::vector<Row> grouped =
+          run("SELECT cs, COUNT(*) FROM " + rows_of(cs) + " GROUP BY cs;");
+      const std::vector<Row> chained = run(chain_of(cs) + ";");
+      const std::vector<Row> ordered =
+          run("SELECT cs FROM " + rows_of(cs) + " ORDER BY cs LIMIT 1;");
+
+      EXPECT_EQ(direct.size(), want);
+      EXPECT_EQ(grouped.size(), want);
+      EXPECT_EQ(chained.size(), want);
+      ASSERT_EQ(ordered.size(), 1U);
+      EXPECT_EQ(FoldCaseForCollation(ordered[0][0].AsStringView()), "k0");
+    }
+  });
+
+  // The spilled runs above did take the partition-wise chain.
+  auto& budget = ProcessMemoryBudget::Global();
+  const bool previous = budget.AlwaysSpillEnabled();
+  const ScopeExit restore(
+      [&]() noexcept { budget.SetTestAlwaysSpill(previous); });
+  budget.SetTestAlwaysSpill(true);
+  TransactionContext ctx = Begin();
+  std::string plan;
+  for (const Row& row :
+       RunSql(ctx, database(), "EXPLAIN ANALYZE " + chain_of(mixed) + ";")) {
+    plan += row[0].AsString() + "\n";
+  }
+  EXPECT_NE(plan.find("PartitionWiseChain("), std::string::npos) << plan;
 }
 
 }  // namespace tinylamb

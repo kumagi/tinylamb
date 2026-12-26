@@ -76,7 +76,8 @@ bool AnyValueBranch(const ExpressionBase& expr, Fn&& fn) {
     const auto& call = expr.AsFunctionCallExpression();
     const std::string& name = call.FuncName();
     const auto& args = call.Args();
-    if (name == "coalesce" || name == "ifnull" || name == "iferror") {
+    if (name == "coalesce" || name == "ifnull" || name == "iferror" ||
+        name == "greatest" || name == "least") {
       return std::ranges::any_of(
           args, [&](const Expression& arg) { return fn(arg.get()); });
     }
@@ -143,40 +144,96 @@ Collation ImplicitSchemaCollationImpl(  // NOLINT(misc-no-recursion)
   return conflict ? Collation::kNone : acc;
 }
 
+// Static collation of one value-producing branch. `neutral` marks NULL and
+// untagged string literals: they adopt whatever the other branches agree on.
+struct BranchCollation {
+  Collation collation{Collation::kNone};
+  bool neutral{false};
+};
+
+// Collation every non-literal value of `expression` is guaranteed to carry at
+// runtime. Branches that disagree (und:ci vs binary, but also und:ci vs an
+// uncollated column, which orders as binary) resolve to kNone, leaving the
+// per-value tags to decide or to report the conflict.
+template <typename LookupCollationFn>
+BranchCollation StaticCollationImpl(  // NOLINT(misc-no-recursion)
+    const ExpressionBase* expression, LookupCollationFn&& lookup,
+    size_t depth) {
+  if (expression == nullptr) {
+    return {.neutral = true};
+  }
+  if (depth > 128) {
+    return {};
+  }
+  switch (expression->NodeKind()) {
+    case TypeTag::kColumnValue:
+      return {.collation = lookup(expression->AsColumnValue().GetColumnName())};
+    case TypeTag::kConstantValue: {
+      const Value& value = expression->AsConstantValue().GetValue();
+      if (value.IsNull()) {
+        return {.neutral = true};
+      }
+      if (value.type != ValueType::kVarChar || value.IsJson()) {
+        return {};
+      }
+      const Collation tag = CollationOf(value);
+      return {.collation = tag, .neutral = tag == Collation::kNone};
+    }
+    case TypeTag::kFunctionCallExp: {
+      const auto& call = expression->AsFunctionCallExpression();
+      if (call.FuncName() == "collate" && call.Args().size() == 2) {
+        const std::optional<std::string_view> spec =
+            LiteralCollationSpec(call.Args()[1]);
+        return {.collation = spec.has_value() ? CollationOfSpec(*spec).value_or(
+                                                    Collation::kNone)
+                                              : Collation::kNone};
+      }
+      break;
+    }
+    default:
+      break;
+  }
+  BranchCollation acc{.neutral = true};
+  bool has_branch = false;
+  const bool conflict =
+      AnyValueBranch(*expression, [&](const ExpressionBase* branch) {
+        has_branch = true;
+        const BranchCollation b =
+            StaticCollationImpl(branch, lookup, depth + 1);
+        if (b.neutral) {
+          return false;
+        }
+        if (acc.neutral) {
+          acc = b;
+        }
+        return acc.collation != b.collation;
+      });
+  return (conflict || !has_branch) ? BranchCollation{} : acc;
+}
+
 }  // namespace
 
 Collation CollationOfExpression(const Expression& expression) {
-  const FunctionCallExpression* call = AsCollateCall(expression);
-  if (call == nullptr) {
-    return Collation::kNone;
-  }
-  const std::optional<std::string_view> spec =
-      LiteralCollationSpec(call->Args()[1]);
-  if (!spec.has_value()) {
-    return Collation::kNone;
-  }
-  const auto resolved = CollationOfSpec(*spec);
-  return resolved ? *resolved : Collation::kNone;
+  return StaticCollationImpl(
+             expression.get(),
+             [](const ColumnName&) { return Collation::kNone; }, 0)
+      .collation;
 }
 
 Collation CollationOfExpression(const Expression& expression,
                                 const Schema& schema) {
-  if (expression == nullptr) {
-    return Collation::kNone;
-  }
-  const Collation explicit_collation = CollationOfExpression(expression);
-  if (explicit_collation != Collation::kNone) {
-    return explicit_collation;
-  }
-  if (expression->Type() == TypeTag::kColumnValue) {
-    const int offset =
-        schema.Offset(expression->AsColumnValue().GetColumnName());
-    if (offset >= 0) {
-      return static_cast<Collation>(
-          schema.GetColumn(static_cast<size_t>(offset)).GetCollation());
-    }
-  }
-  return Collation::kNone;
+  return StaticCollationImpl(
+             expression.get(),
+             [&schema](const ColumnName& name) {
+               const int offset = schema.Offset(name);
+               return offset < 0
+                          ? Collation::kNone
+                          : CollationOf(
+                                schema.GetColumn(static_cast<size_t>(offset))
+                                    .GetCollation());
+             },
+             0)
+      .collation;
 }
 
 std::optional<CollatedOrdinal> AsCollatedOrdinal(const Expression& key) {

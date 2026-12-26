@@ -258,8 +258,12 @@ after clearing null-supplying columns via `Column::Projected`.
   serving as the single source of truth for `kPostLoop` vs `kPerLane` error
   sinking and expanding to the 18-family `StageProgram` in Phase 1.
 - `collation.{hpp,cpp}` — the *static* collation an expression asks for:
-  `CollationOfExpression` (a `COLLATE(x, 'spec')` call; everything else is
-  kNone) and `CollationOfOrdering` (one collated key makes the whole ORDER BY
+  `CollationOfExpression` (a `COLLATE(x, 'spec')` call, a tagged literal, a
+  column when a schema is given, and value-returning conditionals
+  `CASE`/`IF`/`COALESCE`/`IFNULL`/`IFERROR`/`NULLIF`/`GREATEST`/`LEAST` whose
+  branches agree — NULL and untagged literals are neutral, any other mix,
+  including `und:ci` with an uncollated column, is kNone; text functions such
+  as `LOWER`/`SUBSTR`/`CONCAT` drop the runtime tag, so they are kNone too) and `CollationOfOrdering` (one collated key makes the whole ORDER BY
   case-insensitive; combine single keys with `ResolveCollation`). The plan
   and the sort operators read the key's collation from here; the
   *value*-resolved collation is

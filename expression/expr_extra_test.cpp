@@ -1334,4 +1334,92 @@ TEST(ExprExtraTest, PlainBraceStringsCompareByBytesAndRejectStructMismatch) {
   EXPECT_FALSE(st_like.HasValue());
 }
 
+TEST(ExprExtraTest, StaticCollationPropagatesOnlyThroughAgreeingBranches) {
+  Column ci_col("ci", ValueType::kVarChar);
+  ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  Column bin_col("bin", ValueType::kVarChar);
+  bin_col.SetCollation(static_cast<uint8_t>(Collation::kBinary));
+  const Schema schema("t", {ci_col, bin_col, Column("s", ValueType::kVarChar)});
+  const Expression ci = ColumnValueExp("ci");
+  const Expression bin = ColumnValueExp("bin");
+  const Expression plain = ColumnValueExp("s");
+  const Expression collated = ApplyCollationSpec(plain, "und:ci");
+  const Expression lit = ConstantValueExp(Value("X"));
+  const Expression null_lit = ConstantValueExp(Value());
+  const Expression tagged_lit = ConstantValueExp(Value("X").WithCollation(2));
+  const Expression cond = ConstantValueExp(Value(int64_t{1}));
+  const auto fn = [](const char* name, std::vector<Expression> args) {
+    return FunctionCallExp(name, std::move(args));
+  };
+  const auto kase = [&](Expression then, Expression other) {
+    return CaseExpressionExp({{cond, std::move(then)}}, std::move(other));
+  };
+  constexpr auto kCi = Collation::kCaseInsensitive;
+  constexpr auto kNone = Collation::kNone;
+
+  // Agreement; NULL, a missing ELSE and untagged literals are neutral.
+  for (const Expression& e :
+       {fn("coalesce", {collated, lit}), fn("coalesce", {ci, null_lit, lit}),
+        fn("ifnull", {ci, collated}), fn("if", {cond, ci, lit}),
+        fn("nullif", {ci, bin}), kase(collated, lit), kase(ci, nullptr),
+        kase(tagged_lit, null_lit), kase(kase(lit, ci), collated)}) {
+    EXPECT_EQ(CollationOfExpression(e, schema), kCi) << *e;
+  }
+  EXPECT_EQ(CollationOfExpression(kase(bin, lit), schema), Collation::kBinary);
+  // A conflict resolves to no collation instead of picking a side. That
+  // includes an uncollated column, which orders as binary.
+  for (const Expression& e :
+       {kase(ci, bin), kase(collated, plain), kase(plain, collated),
+        fn("coalesce", {lit, ci, plain}), fn("if", {collated, lit, plain}),
+        fn("nullif", {plain, ci}), kase(lit, null_lit)}) {
+    EXPECT_EQ(CollationOfExpression(e, schema), kNone) << *e;
+  }
+  // Without a schema a column's collation is unknown.
+  EXPECT_EQ(CollationOfExpression(kase(collated, lit)), kCi);
+  EXPECT_EQ(CollationOfExpression(kase(collated, ci)), kNone);
+  EXPECT_EQ(CollationOfExpression(ci), kNone);
+}
+
+TEST(ExprExtraTest, StaticCollationMatchesTheRuntimeTagOfTextFunctions) {
+  Column ci_col("ci", ValueType::kVarChar);
+  ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const Schema schema("t", {ci_col});
+  const Row row({Value("aBc").WithCollation(2)});
+  const Expression ci = ColumnValueExp("ci");
+  const auto str = [](const char* s) { return ConstantValueExp(Value(s)); };
+  const auto num = [](int64_t n) { return ConstantValueExp(Value(n)); };
+  const std::vector<std::pair<const char*, std::vector<Expression>>> calls = {
+      {"lower", {ci}},
+      {"upper", {ci}},
+      {"substr", {ci, num(1)}},
+      {"trim", {ci}},
+      {"ltrim", {ci}},
+      {"rtrim", {ci}},
+      {"reverse", {ci}},
+      {"replace", {ci, str("q"), str("r")}},
+      {"lpad", {ci, num(5)}},
+      {"rpad", {ci, num(5)}},
+      {"left", {ci, num(3)}},
+      {"right", {ci, num(3)}},
+      {"repeat", {ci, num(1)}},
+      {"concat", {ci, str("")}},
+      {"concat", {ci}},
+      {"initcap", {ci}},
+      {"coalesce", {ci}},
+      {"ifnull", {ci, str("x")}},
+      {"nullif", {ci, str("x")}},
+      {"if", {num(1), ci, str("x")}},
+      {"greatest", {ci, ci}},
+      {"least", {ci, ci}}};
+
+  for (const auto& [name, args] : calls) {
+    const Expression call = FunctionCallExp(name, args);
+    const auto value = call->TryEvaluate(row, schema);
+
+    ASSERT_TRUE(value.HasValue()) << name << value.GetStatus();
+    EXPECT_EQ(CollationOf(value.Value()), CollationOfExpression(call, schema))
+        << name;
+  }
+}
+
 }  // namespace tinylamb
