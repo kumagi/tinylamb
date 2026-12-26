@@ -743,6 +743,36 @@ def _count_dead_empty_loops(body: str) -> int:
   return dead
 
 
+def _may_loop(body: str) -> bool:
+  """Return False only if `body` provably contains no loop.
+
+  That takes an acyclic CFG with understood terminators and no call that could
+  hide a loop in another function; anything else counts as looping.
+  """
+  if _NON_INTRINSIC_CALL_RE.search(body):
+    return True
+  blocks = _split_basic_blocks(body)
+  succs: dict[str, list[str]] = {}
+  for lbl, lines in blocks:
+    code = [ln.split(";", 1)[0].strip() for ln in lines]
+    insts = [ln for ln in code if ln]
+    if not insts or not re.match(r"(?:ret|br|unreachable)\b", insts[-1]):
+      return True
+    succs[lbl] = _BR_TARGET_RE.findall(insts[-1])
+  if not blocks or any(t not in succs for ts in succs.values() for t in ts):
+    return True
+  # Peel blocks whose successors are all peeled; a cycle never peels.
+  peeled: set[str] = set()
+  while len(peeled) < len(succs):
+    ready = [
+        b for b, ts in succs.items() if b not in peeled and peeled.issuperset(ts)
+    ]
+    if not ready:
+      return True
+    peeled.update(ready)
+  return False
+
+
 def _count_non_align_ptrtoint(body: str) -> int:
   """Count `ptrtoint` instructions in `body` that are NOT entry align checks.
 
@@ -1809,15 +1839,12 @@ def analyze_dump_dir(
     tc["pre_files"] += int(ir_m["has_pre"])
     tc["pre_vec_files"] += int(ir_m["pre_vec"])
     tc["vec_files"] += int(ir_m["post_vec"])
-    has_ga_exec_single = (
-        tag == "tinylamb_group_agg"
-        and bool(
-            re.search(
-                r"^define\b[^@\n]*@tinylamb_group_agg_exec_single\b",
-                post_ir,
-                re.M,
-            )
-        )
+    # Loop-free `_exec_single` kernels (O(1) COUNT(*)) have nothing to
+    # vectorize, so only looping ones enter the SIMD ratio.
+    has_ga_exec_single = tag == "tinylamb_group_agg" and any(
+        _MANGLE_SUFFIX_RE.sub("", name) == "tinylamb_group_agg_exec_single"
+        and _may_loop(body)
+        for name, body in _iter_ir_functions(post_ir)
     )
     if has_ga_exec_single:
       tc["single_files"] += 1
@@ -2435,7 +2462,7 @@ def evaluate_gate(
                 f"{bc['const_div_ir_idiv']} -> {cidiv}"
             )
 
-    # 10. tpcds group_agg SIMD: normalize by compiled `_exec_single` modules
+    # 10. tpcds group_agg SIMD: normalize by looping `_exec_single` modules
     # post-DI-10a (lazy single-function compilation) when tracked; fall back to
     # raw counts only for legacy records without `group_agg_single_files`.
     if eff_scope in ("tpcds", "all") and c["group_agg_files"] > 0:
@@ -2483,8 +2510,8 @@ def evaluate_gate(
             )
           else:
             notes.append(
-                f"[{label}] 0/{c['group_agg_files']} group_agg modules defined "
-                "_exec_single (lazy DI-10a split)"
+                f"[{label}] 0/{c['group_agg_files']} group_agg modules defined a "
+                "looping _exec_single (lazy DI-10a split)"
             )
       else:
         if g >= 2 and c["group_agg_simd_files"] == 0:

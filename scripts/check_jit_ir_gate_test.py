@@ -636,6 +636,67 @@ Disassembly of section .ltext:
     self.assertEqual(tiers["tinylamb_scalar_stage-9"], {"D", "UNKNOWN"})
     self.assertTrue(any("0 hot-fn instructions" in e for e in f_all_cold))
 
+  def test_loop_free_exec_single_is_not_expected_to_vectorize(self):
+    me_ok = {"total": 0, "unjustified": 0, "sites": []}
+    fn = "define i64 @tinylamb_group_agg_exec_single$tl{}(ptr %s, i64 %n) {{\n{}}}\n"
+    count_star = (
+        "entry:\n"
+        "  %c = load i64, ptr %s, align 8\n"
+        "  %neg = icmp slt i64 %c, 0\n"
+        "  br i1 %neg, label %fallback, label %single.entry\n"
+        "single.entry:              ; preds = %entry\n"
+        "  %t = add i64 %c, %n\n"
+        "  store i64 %t, ptr %s, align 8\n"
+        "  br label %fallback\n"
+        "fallback:                  ; preds = %entry, %single.entry\n"
+        "  %r = phi i64 [ 0, %entry ], [ %n, %single.entry ]\n"
+        "  ret i64 %r\n"
+    )
+    scalar_loop = (
+        "entry:\n"
+        "  br label %h\n"
+        "h:                         ; preds = %l, %entry\n"
+        "  %i = phi i64 [ 0, %entry ], [ %j, %l ]\n"
+        "  %x = load i64, ptr %s, align 8\n"
+        "  %z = icmp eq i64 %x, 0\n"
+        "  br i1 %z, label %l, label %d\n"
+        "l:                         ; preds = %h\n"
+        "  %j = add i64 %i, 1\n"
+        "  %c = icmp ult i64 %j, %n\n"
+        "  br i1 %c, label %h, label %d\n"
+        "d:                         ; preds = %l, %h\n"
+        "  ret i64 0\n"
+    )
+
+    def analyze(*bodies):
+      with tempfile.TemporaryDirectory() as td:
+        for k, body in enumerate(bodies):
+          (Path(td) / f"tinylamb_group_agg-{k}.ll").write_text(
+              fn.format(k, body), encoding="utf-8")
+        cand = jg.analyze_dump_dir("adv", Path(td))
+      failures, _ = jg.evaluate_gate("G5", {"adv": cand}, me_ok)
+      return cand, [e for e in failures if "group_agg SIMD files" in e]
+
+    only_free, f_free = analyze(count_star)
+    mixed, f_mixed = analyze(count_star, scalar_loop)
+
+    self.assertEqual(only_free["group_agg_files"], 1)
+    self.assertEqual(only_free["group_agg_single_files"], 0)
+    self.assertEqual(f_free, [])
+    self.assertEqual(mixed["group_agg_single_files"], 1)
+    self.assertEqual(len(f_mixed), 1)
+    self.assertIn("SIMD files=0/1", f_mixed[0])
+
+    # Anything the check cannot prove loop-free counts as looping.
+    self.assertFalse(jg._may_loop(count_star))
+    self.assertTrue(jg._may_loop(scalar_loop))
+    self.assertTrue(jg._may_loop(
+        "entry:\n  %r = call i64 @helper(i64 %n)\n  ret i64 %r\n"))
+    self.assertTrue(jg._may_loop(
+        "entry:\n  switch i64 %n, label %a [ i64 0, label %entry ]\n"
+        "a:\n  ret i64 0\n"))
+    self.assertTrue(jg._may_loop("entry:\n  br label %missing\n"))
+
   def test_group_agg_exec_single_normalized_post_di10a(self):
     me_ok = {"total": 0, "unjustified": 0, "sites": []}
     with tempfile.TemporaryDirectory() as td:
@@ -645,8 +706,17 @@ Disassembly of section .ltext:
           encoding="utf-8",
       )
       (d / "tinylamb_group_agg-2.ll").write_text(
-          "define i64 @tinylamb_group_agg_exec_single(ptr %a) {\n"
-          "  %v = add <8 x i64> zeroinitializer, zeroinitializer\n"
+          "define i64 @tinylamb_group_agg_exec_single(ptr %a, i64 %n) {\n"
+          "entry:\n"
+          "  br label %v.h\n"
+          "v.h:                       ; preds = %v.h, %entry\n"
+          "  %i = phi i64 [ 0, %entry ], [ %j, %v.h ]\n"
+          "  %p = getelementptr i64, ptr %a, i64 %i\n"
+          "  %v = load <8 x i64>, ptr %p, align 8\n"
+          "  %j = add i64 %i, 8\n"
+          "  %c = icmp ult i64 %j, %n\n"
+          "  br i1 %c, label %v.h, label %v.d\n"
+          "v.d:                       ; preds = %v.h\n"
           "  ret i64 0\n}\n",
           encoding="utf-8",
       )
