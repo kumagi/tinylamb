@@ -11955,5 +11955,147 @@ TEST_F(ImplementationRulesTest, ImplWindowForwardsRankingLimitSlot) {
   EXPECT_EQ(wp.RankingLimitSlot(), std::optional<size_t>{1});
 }
 
+TEST_F(ImplementationRulesTest,
+       FreeJoinSpillCliffUsesAtomLeavesNotIntermediate) {
+  const std::string sfx = RandomString(8);
+  TransactionContext tx = db_->BeginContext();
+  const std::string rn = "cp12_r_" + sfx;
+  const std::string sn = "cp12_s_" + sfx;
+  const std::string tn = "cp12_t_" + sfx;
+  const Schema scr(
+      rn, {Column("a", ValueType::kInt64), Column("c", ValueType::kInt64)});
+  const Schema scs(
+      sn, {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
+  const Schema sct(
+      tn, {Column("b", ValueType::kInt64), Column("c", ValueType::kInt64)});
+  ASSERT_SUCCESS(db_->CreateTable(tx, scr).GetStatus());
+  ASSERT_SUCCESS(db_->CreateTable(tx, scs).GetStatus());
+  ASSERT_SUCCESS(db_->CreateTable(tx, sct).GetStatus());
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tr, tx.GetTable(rn));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, ts, tx.GetTable(sn));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tt, tx.GetTable(tn));
+
+  auto mk_st = [](const Schema& sc, size_t rows, bool measured) {
+    auto st = std::make_shared<TableStatistics>(sc);
+    st->Assign(rows,
+               {ColumnStats::FromRawParts(ValueType::kInt64, rows, 0, rows, {},
+                                          {}, {}, {}, 0.0, 0.0, 1.0, 8.0, 0,
+                                          measured, measured),
+                ColumnStats::FromRawParts(ValueType::kInt64, rows, 0, rows, {},
+                                          {}, {}, {}, 0.0, 0.0, 1.0, 8.0, 0,
+                                          measured, measured)},
+               1, measured);
+    return st;
+  };
+  const auto str_fresh = mk_st(scr, 100, true);
+  const auto sts_fresh = mk_st(scs, 100, true);
+  const auto stt_fresh = mk_st(sct, 100, true);
+
+  const Expression eq_rs = MakeEq(rn, "a", sn, "a");
+  const Expression eq_st = MakeEq(sn, "b", tn, "b");
+  const Expression eq_rt = MakeEq(rn, "c", tn, "c");
+  const Expression root_pred =
+      BinaryExpressionExp(eq_st, BinaryOperation::kAnd, eq_rt);
+
+  auto eval_fj = [&](const std::shared_ptr<TableStatistics>& sr, bool filter_r,
+                     size_t budget, bool exact_override) {
+    Plan pr = std::make_shared<FullScanPlan>(*tr, *sr);
+    if (filter_r) {
+      TableStatistics sel_st = *sr;
+      pr = std::make_shared<SelectionPlan>(
+          std::move(pr),
+          BinaryExpressionExp(ColumnValueExp(ColumnName(rn, "a")),
+                              BinaryOperation::kGreaterThan,
+                              ConstantValueExp(Value(int64_t{0}))),
+          std::move(sel_st), SelectionPlan::PrecomputedStatsTag{});
+    }
+    Plan ps = std::make_shared<FullScanPlan>(*ts, *sts_fresh);
+    Plan pt = std::make_shared<FullScanPlan>(*tt, *stt_fresh);
+    auto rs_join = std::make_shared<ProductPlan>(
+        pr, std::vector<ColumnName>{ColumnName(rn, "a")}, ps,
+        std::vector<ColumnName>{ColumnName(sn, "a")}, HashJoinMode::kInMemory,
+        JoinKind::kInner, 100);
+    Memo memo;
+    const GroupId root =
+        memo.Build({rn, sn, tn},
+                   {{eq_rs, {rn, sn}}, {eq_st, {sn, tn}}, {eq_rt, {rn, tn}}});
+    const GroupId grs = memo.EnsureGroup({rn, sn});
+    const GroupId gt = memo.FindGroup({tn});
+    if (filter_r) {
+      memo.MergeScanFilter(
+          memo.FindGroup({rn}),
+          BinaryExpressionExp(ColumnValueExp(ColumnName(rn, "a")),
+                              BinaryOperation::kGreaterThan,
+                              ConstantValueExp(Value(int64_t{0}))));
+    }
+
+    // Prime an LpBound snapshot where binary intermediate (r ⋈ s) is huge
+    // (100 * 100000 = 1e7) while the triangle (r ⋈ s ⋈ t) is small (100).
+    LpBoundSnapshot snap;
+    auto mk_rel = [&](size_t bit, double rows, double linf0, double linf1) {
+      LpBoundRelSnap rel;
+      rel.rel_bit = bit;
+      rel.base_rows = rows;
+      rel.valid = true;
+      rel.cols.push_back(
+          {.slot = 0, .l1 = rows, .linf = linf0, .linf_exact_upper = true});
+      rel.cols.push_back(
+          {.slot = 1, .l1 = rows, .linf = linf1, .linf_exact_upper = true});
+      snap.rels.push_back(std::move(rel));
+    };
+    mk_rel(0, static_cast<double>(sr->Rows()), 100000.0, 1.0);
+    mk_rel(1, 100.0, 100000.0, 1.0);
+    mk_rel(2, 100.0, 1.0, 1.0);
+    snap.eqs.push_back({.r1 = 0, .c1 = 0, .r2 = 1, .c2 = 0});
+    snap.eqs.push_back({.r1 = 1, .c1 = 1, .r2 = 2, .c2 = 0});
+    snap.eqs.push_back({.r1 = 0, .c1 = 1, .r2 = 2, .c2 = 1});
+    auto cache = std::make_shared<JoinCeCache>();
+    cache->primed = true;
+    cache->lp_snap = std::make_shared<LpBoundSnapshot>(std::move(snap));
+
+    RuleContext rctx;
+    rctx.tables = {{rn, tr}, {sn, ts}, {tn, tt}};
+    rctx.statistics = {{rn, sr}, {sn, sts_fresh}, {tn, stt_fresh}};
+    rctx.ce_cache = cache;
+    rctx.effective_dop = 1;
+    rctx.operator_memory_budget_bytes = budget;
+    if (exact_override) {
+      rctx.cardinality_override = 100.0;
+    }
+    LogicalExpression le{.operation = LogicalOperator::kJoin,
+                         .children = {grs, gt},
+                         .predicate = root_pred};
+    const std::vector<BestPlan> ch{
+        BestPlan{.plan = rs_join,
+                 .cost = 50.0,
+                 .estimated_rows = 100.0,
+                 .group = grs},
+        BestPlan{
+            .plan = pt, .cost = 20.0, .estimated_rows = 100.0, .group = gt}};
+    const auto alts = FindRule("free_join").Apply(memo, root, le, ch, {}, rctx);
+    EXPECT_EQ(alts.size(), 1U);
+    if (!alts.empty()) {
+      EXPECT_DOUBLE_EQ(alts[0].cost_breakdown.spill_io, 0.0);
+    }
+    return alts.empty() ? -1.0 : alts[0].local_cost;
+  };
+
+  // Fresh 100-row atoms easily fit in 1 MiB despite huge (r ⋈ s) LpBound:
+  // no bogus spill-cliff penalty (unc == exact).
+  EXPECT_DOUBLE_EQ(eval_fj(str_fresh, false, size_t{1} << 20, false),
+                   eval_fj(str_fresh, false, size_t{1} << 20, true));
+
+  // Stale filtered atom (u_r = 0.75 => 2^(1.5) ~= 2.83x) whose nominal
+  // resident bytes fit in 150 KB (~120 KB < 150 KB, spill_io == 0) while
+  // worst-case leaf bytes exceed 150 KB (1000*2.83*64 + 200*64 ~= 194 KB)
+  // triggers the spill-cliff penalty.
+  const auto str_stale = mk_st(scr, 1000, true);
+  str_stale->SetModificationCount(50000);
+  EXPECT_GT(eval_fj(str_stale, true, size_t{150000}, false),
+            eval_fj(str_stale, true, size_t{150000}, true));
+
+  ASSERT_SUCCESS(tx.Abort());
+}
+
 }  // namespace
 }  // namespace tinylamb

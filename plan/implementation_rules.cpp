@@ -12722,32 +12722,146 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
       double fj_cpu = built->cpu_cost;
       if (!a.ctx.cardinality_override.has_value() &&
           built->spill_io_cost == 0.0 && fj_budget > 0.0 &&
-          std::isfinite(fj_budget)) {
-        const GroupId lg_id = ResolveChildGroup(a.m, a.ch[0], a.le, 0);
-        const GroupId rg_id = ResolveChildGroup(a.m, a.ch[1], a.le, 1);
-        std::optional<double> l_lp;
-        std::optional<double> r_lp;
-        const double ul =
-            EstimateSideUncertainty(&a.m, lg_id, a.ch[0], &a.ctx, &l_lp);
-        const double ur =
-            EstimateSideUncertainty(&a.m, rg_id, a.ch[1], &a.ctx, &r_lp);
-        const double u_fj = std::max(ul, ur);
-        if (u_fj > 0.0) {
-          const double wl = l_lp.value_or(
-              std::max(1.0, a.ch[0].estimated_rows) * std::pow(2.0, 2.0 * ul));
-          const double wr = r_lp.value_or(
-              std::max(1.0, a.ch[1].estimated_rows) * std::pow(2.0, 2.0 * ur));
-          const double l_rb = ToD(c::EffectiveEstimatedRowBytes(
-              a.ctx, a.ch[0].plan->GetSchema(), 64));
-          const double r_rb = ToD(c::EffectiveEstimatedRowBytes(
-              a.ctx, a.ch[1].plan->GetSchema(), 64));
-          const double worst_bytes = (wl * l_rb) + (wr * r_rb);
-          if (std::isfinite(worst_bytes) && worst_bytes > fj_budget) {
-            const double pen = 0.15 * u_fj * built->free_join_cost;
-            if (std::isfinite(pen) && pen > 0.0) {
-              fj_cost += pen;
-              fj_cpu += pen;
+          std::isfinite(fj_budget) &&
+          built->plan->NodeKind() == PlanKind::kFreeJoin) {
+        // FreeJoin materializes its leaf atoms (never the binary intermediate
+        // `a.ch[0]`), so sum worst-case bytes across leaf atoms rather than
+        // pulling the binary intermediate's LpBound.
+        const auto& fj_plan = static_cast<const FreeJoinPlan&>(*built->plan);
+        double u_fj = 0.0;
+        double worst_bytes = 0.0;
+        for (const FreeJoinAtom& fa : fj_plan.Atoms()) {
+          if (!fa.input) {
+            continue;
+          }
+          const double atom_rows = ToD(fa.input->EmitRowCount());
+          bool has_filter = false;
+          std::string rel_alias;
+          const PlanBase* cur = fa.input.get();
+          for (size_t d = 0; cur != nullptr && d < 32; ++d) {
+            const PlanKind pk = cur->NodeKind();
+            if (pk == PlanKind::kRelationRename) {
+              const auto* rr = static_cast<const RelationRenamePlan*>(cur);
+              if (rel_alias.empty() && !rr->RelationName().empty()) {
+                rel_alias = rr->RelationName();
+              }
+              if (rr->IsSharedCte()) {
+                break;
+              }
+              cur = rr->GetSource().get();
+            } else if (pk == PlanKind::kSelection) {
+              const auto* sel = static_cast<const SelectionPlan*>(cur);
+              if (sel->Predicate() && !IsConstTrue(sel->Predicate())) {
+                has_filter = true;
+              }
+              cur = sel->Src().get();
+            } else if (pk == PlanKind::kProjection) {
+              cur = static_cast<const ProjectionPlan*>(cur)->GetSource().get();
+            } else if (pk == PlanKind::kLimit) {
+              cur = static_cast<const LimitPlan*>(cur)->Src().get();
+            } else {
+              break;
             }
+          }
+          double u_atom = 0.0;
+          std::optional<double> atom_lp;
+          if (cur != nullptr && IsBaseScanKind(cur->NodeKind())) {
+            if (cur->NodeKind() == PlanKind::kFullScan) {
+              const auto* fs = static_cast<const FullScanPlan*>(cur);
+              if (!fs->PeekCompares().empty() ||
+                  fs->SearchIndex().has_value()) {
+                has_filter = true;
+              }
+            } else if (cur->NodeKind() == PlanKind::kIndexScan ||
+                       cur->NodeKind() == PlanKind::kIndexOnlyScan ||
+                       cur->NodeKind() == PlanKind::kBitmapScan ||
+                       cur->NodeKind() == PlanKind::kMultiIndexCoveringScan) {
+              has_filter = true;
+            }
+            const std::string rel = !rel_alias.empty()
+                                        ? rel_alias
+                                        : std::string(cur->GetSchema().Name());
+            const GroupId ag =
+                !rel.empty() ? a.m.FindGroup(std::vector<std::string>{rel})
+                             : c::kInvalidGroup;
+            if (ag != c::kInvalidGroup && ag < a.m.GroupCount()) {
+              const BP atom_bp{
+                  .plan = fa.input, .estimated_rows = atom_rows, .group = ag};
+              u_atom =
+                  EstimateSideUncertainty(&a.m, ag, atom_bp, &a.ctx, &atom_lp);
+            }
+            if (u_atom == 0.0 && has_filter) {
+              const TS* ast = nullptr;
+              if (const auto sit = a.ctx.statistics.find(rel);
+                  sit != a.ctx.statistics.end() && sit->second != nullptr) {
+                ast = sit->second.get();
+              } else {
+                ast = LookupBaseTableStats(&a.ctx, cur->ScanSource(), &a.m, ag);
+              }
+              if (ast == nullptr) {
+                ast = &cur->GetStats();
+              }
+              u_atom = EstimateSingleTableFilterUncertainty(*ast);
+            }
+          } else {
+            std::vector<std::string> atom_rels;
+            auto collect_rels = [&](auto&& self, const PlanBase* node,
+                                    size_t d) -> void {
+              if (node == nullptr || d >= 32) {
+                return;
+              }
+              if (node->NodeKind() == PlanKind::kRelationRename) {
+                const auto* rr = static_cast<const RelationRenamePlan*>(node);
+                if (!rr->RelationName().empty()) {
+                  if (rg::find(atom_rels, rr->RelationName()) ==
+                      atom_rels.end()) {
+                    atom_rels.push_back(rr->RelationName());
+                  }
+                  return;
+                }
+              }
+              if (IsBaseScanKind(node->NodeKind())) {
+                const std::string_view sn = node->GetSchema().Name();
+                if (!sn.empty() && rg::find(atom_rels, sn) == atom_rels.end()) {
+                  atom_rels.emplace_back(sn);
+                }
+                return;
+              }
+              for (const PlanBase* kid : node->PlanChildren()) {
+                self(self, kid, d + 1);
+              }
+            };
+            collect_rels(collect_rels, fa.input.get(), 0);
+            const GroupId ag = !atom_rels.empty() ? a.m.FindGroup(atom_rels)
+                                                  : c::kInvalidGroup;
+            if (ag != c::kInvalidGroup && ag < a.m.GroupCount()) {
+              const BP atom_bp{
+                  .plan = fa.input, .estimated_rows = atom_rows, .group = ag};
+              u_atom =
+                  EstimateSideUncertainty(&a.m, ag, atom_bp, &a.ctx, &atom_lp);
+            } else if (has_filter) {
+              u_atom =
+                  EstimateSingleTableFilterUncertainty(fa.input->GetStats());
+            }
+          }
+          const double w_atom =
+              atom_lp.value_or(u_atom > 0.0 ? std::max(1.0, atom_rows) *
+                                                  std::pow(2.0, 2.0 * u_atom)
+                                            : atom_rows);
+          // Match `TryBuildFreeJoinPlan` resident footprint (tuple bytes +
+          // row pointer + at least one COLT hash-trie level).
+          const double row_bytes = ToD(plan_detail::EstimatePlanRowBytes(
+              fa.input->GetSchema(), &fa.input->GetStats(), 64));
+          const double atom_rb = row_bytes + ToD(sizeof(const uint8_t*)) + 24.0;
+          worst_bytes += w_atom * atom_rb;
+          u_fj = std::max(u_fj, u_atom);
+        }
+        if (u_fj > 0.0 && std::isfinite(worst_bytes) &&
+            worst_bytes > fj_budget) {
+          const double pen = 0.15 * u_fj * built->free_join_cost;
+          if (std::isfinite(pen) && pen > 0.0) {
+            fj_cost += pen;
+            fj_cpu += pen;
           }
         }
       }
