@@ -9187,9 +9187,12 @@ extern "C" TINYLAMB_JIT_HELPER_CC int32_t TinylambMemcmp(const void* lhs,
 
 extern "C" TINYLAMB_JIT_HELPER_CC int64_t
 TinylambProbeIn(const CompiledInConstantSet* set, int64_t bits) noexcept {
-  if (set->domain_type == ValueType::kVarChar)
-    return set->ProbeString(std::bit_cast<const StringSlice*>(bits)->View());
   return set->ProbeInt64(bits);
+}
+
+extern "C" TINYLAMB_JIT_HELPER_CC int64_t TinylambProbeInSlice(
+    const CompiledInConstantSet* set, const StringSlice* slice) noexcept {
+  return set->ProbeString(slice->View());
 }
 
 extern "C" TINYLAMB_JIT_HELPER_CC const CompiledInPhysicalView*
@@ -10681,9 +10684,11 @@ extern "C" TINYLAMB_JIT_HELPER_CC JitPtrResult TinylambNumericOpRegsArith(
 // 0..15, raw-literal flags in 16..18) and `signature` (high 32 bits) into one
 // register so the call takes 5 GPRs. A NULL slice has a zero word. Absent
 // arguments instead carry the kNull type in the signature.
-extern "C" TINYLAMB_JIT_HELPER_CC JitWordResult
-TinylambFixedBuiltin(uint64_t tag_and_sig, uint64_t lhs, uint64_t rhs,
-                     uint64_t third, LambStageArena* arena) noexcept {
+JitWordResult TinylambFixedBuiltinImpl(uint64_t tag_and_sig, uint64_t lhs,
+                                       uint64_t rhs, uint64_t third,
+                                       const void* p0, const void* p1,
+                                       const void* p2,
+                                       LambStageArena* arena) noexcept {
   const auto tag = static_cast<uint32_t>(tag_and_sig);
   const auto signature = static_cast<uint32_t>(tag_and_sig >> 32);
   const auto id = static_cast<ScalarFunctionId>(tag & 0xffff);
@@ -10699,16 +10704,16 @@ TinylambFixedBuiltin(uint64_t tag_and_sig, uint64_t lhs, uint64_t rhs,
     return {0, 2};
   }
   return FixedResult(result, arena, [&] {
-    auto view = [&](uint64_t word, unsigned i) {
-      return StageTextView(std::bit_cast<const void*>(word),
-                           tag & (1u << (16 + i)));
+    auto view = [&](const void* ptr, unsigned i) {
+      return StageTextView(ptr, tag & (1u << (16 + i)));
     };
     if (LambScalar::SliceInput(first)) {
-      const std::string_view in_sv = view(lhs, 0);
+      const std::string_view in_sv = view(p0, 0);
       if (id == ScalarFunctionId::kRegexpContains &&
           first == ValueType::kVarChar && second == ValueType::kVarChar &&
-          result == ValueType::kInt64 && rhs != 0 && IsValidUtf8Text(in_sv)) {
-        const std::string_view pat = view(rhs, 1);
+          result == ValueType::kInt64 && p1 != nullptr &&
+          IsValidUtf8Text(in_sv)) {
+        const std::string_view pat = view(p1, 1);
         const std::string_view lit = ExtractRequiredRegexLiteral(pat);
         if (!lit.empty() && in_sv.find(lit) == std::string_view::npos) {
           return StatusOr<Value>(Value(false));
@@ -10716,32 +10721,63 @@ TinylambFixedBuiltin(uint64_t tag_and_sig, uint64_t lhs, uint64_t rhs,
       }
       return ExecuteSliceBuiltin(
           id, first == ValueType::kBytes, in_sv,
-          rhs ? view(rhs, 1) : std::string_view{},
+          p1 != nullptr ? view(p1, 1) : std::string_view{},
           last == ValueType::kInt64 ? std::bit_cast<int64_t>(third) : 1);
     }
     if (id == ScalarFunctionId::kDateTrunc && first == ValueType::kDate &&
-        second == ValueType::kVarChar && last == ValueType::kNull && rhs != 0) {
+        second == ValueType::kVarChar && last == ValueType::kNull &&
+        p1 != nullptr) {
       if (auto truncated = TryTruncDateByUnit(
-              std::bit_cast<int64_t>(lhs), ParseDatePartUnit(view(rhs, 1)))) {
+              std::bit_cast<int64_t>(lhs), ParseDatePartUnit(view(p1, 1)))) {
         return StatusOr<Value>(Value::DateFromDays(*truncated));
       }
     }
-    auto read = [&](ValueType type, uint64_t word, unsigned i) {
+    auto read = [&](ValueType type, uint64_t word, const void* ptr,
+                    unsigned i) {
       if (type == ValueType::kNull) return Value();
       if (!LambScalar::SliceInput(type))
         return LambScalar::FixedValue(type, std::bit_cast<int64_t>(word));
-      if (!word) return Value();
-      auto data = view(word, i);
+      if (ptr == nullptr) return Value();
+      auto data = view(ptr, i);
       return type == ValueType::kBytes ? Value::Bytes(data)
                                        : Value(std::string(data));
     };
-    const Value args[] = {read(first, lhs, 0), read(second, rhs, 1),
-                          read(last, third, 2)};
+    const Value args[] = {read(first, lhs, p0, 0), read(second, rhs, p1, 1),
+                          read(last, third, p2, 2)};
     return ExecuteFixedBuiltin(id, {args, last != ValueType::kNull     ? 3U
                                           : second != ValueType::kNull ? 2U
                                                                        : 1U});
   });
 }
+
+// 5-GPR typed trampolines (bit i = 1 iff arg i is a slice pointer) so callers
+// pass `ptr` directly without `ptrtoint` or spilling arguments onto the stack.
+extern "C" TINYLAMB_JIT_HELPER_CC JitWordResult
+TinylambFixedBuiltin(uint64_t ts, uint64_t a0, uint64_t a1, uint64_t a2,
+                     LambStageArena* arena) noexcept {
+  return TinylambFixedBuiltinImpl(ts, a0, a1, a2, nullptr, nullptr, nullptr,
+                                  arena);
+}
+#define TINYLAMB_FB_WRAP(MASK, T0, T1, T2, I0, I1, I2, P0, P1, P2)       \
+  extern "C" TINYLAMB_JIT_HELPER_CC JitWordResult TinylambFixedBuiltinP##\
+      MASK(uint64_t ts, T0 a0, T1 a1, T2 a2,                             \
+           LambStageArena* arena) noexcept {                             \
+    return TinylambFixedBuiltinImpl(ts, I0, I1, I2, P0, P1, P2, arena);  \
+  }
+TINYLAMB_FB_WRAP(1, const void*, uint64_t, uint64_t, 0, a1, a2, a0, nullptr,
+                 nullptr)
+TINYLAMB_FB_WRAP(2, uint64_t, const void*, uint64_t, a0, 0, a2, nullptr, a1,
+                 nullptr)
+TINYLAMB_FB_WRAP(3, const void*, const void*, uint64_t, 0, 0, a2, a0, a1,
+                 nullptr)
+TINYLAMB_FB_WRAP(4, uint64_t, uint64_t, const void*, a0, a1, 0, nullptr,
+                 nullptr, a2)
+TINYLAMB_FB_WRAP(5, const void*, uint64_t, const void*, 0, a1, 0, a0, nullptr,
+                 a2)
+TINYLAMB_FB_WRAP(6, uint64_t, const void*, const void*, a0, 0, 0, nullptr, a1,
+                 a2)
+TINYLAMB_FB_WRAP(7, const void*, const void*, const void*, 0, 0, 0, a0, a1, a2)
+#undef TINYLAMB_FB_WRAP
 
 struct CivilPartsIr {
   Val* y{nullptr};
@@ -14289,22 +14325,35 @@ void CodegenBuilder::EmitStage(
             auto* res = u.IfElse(
                 active, "call_builtin",
                 [&]() -> Val* {
-                  auto* callee = u.DeclareHelper(
-                      "TinylambFixedBuiltin", word_res_ty,
-                      {u.i64, u.i64, u.i64, u.i64, u.ptr},
-                      write_arg_read_other_mem, {}, {4}, false, true);
                   uint32_t tag = static_cast<uint32_t>(inst.builtin);
                   const uint32_t ids[] = {inst.lhs, arg1_id, arg2_id};
                   Val* words[] = {u.I64(0), u.I64(0), u.I64(0)};
+                  Ty* arg_tys[] = {u.i64, u.i64, u.i64};
+                  llvm::SmallVector<unsigned, 3> ro_args;
+                  llvm::SmallVector<unsigned, 4> nc_args{4};
+                  unsigned ptr_mask = 0;
                   for (unsigned i = 0; i < inst.arity; ++i) {
                     const auto& lane = values[ids[i]].value;
                     words[i] = lane.bits;
                     if (!LambScalar::SliceInput(program.code[ids[i]].type))
                       continue;
                     if (raw_literal(ids[i])) tag |= 1u << (16 + i);
-                    words[i] = u.Sel(lane.is_null, u.I64(0),
-                                     u.b.CreatePtrToInt(lane.bits, u.i64));
+                    ptr_mask |= 1u << i;
+                    arg_tys[i] = u.ptr;
+                    ro_args.push_back(i + 1u);
+                    nc_args.push_back(i + 1u);
+                    words[i] = u.Sel(lane.is_null, null_ptr, lane.bits);
                   }
+                  static constexpr const char* kFbNames[8] = {
+                      "TinylambFixedBuiltin",   "TinylambFixedBuiltinP1",
+                      "TinylambFixedBuiltinP2", "TinylambFixedBuiltinP3",
+                      "TinylambFixedBuiltinP4", "TinylambFixedBuiltinP5",
+                      "TinylambFixedBuiltinP6", "TinylambFixedBuiltinP7",
+                  };
+                  auto* callee = u.DeclareHelper(
+                      kFbNames[ptr_mask], word_res_ty,
+                      {u.i64, arg_tys[0], arg_tys[1], arg_tys[2], u.ptr},
+                      write_arg_read_other_mem, ro_args, nc_args, false, true);
                   const auto second = inst.arity >= 2
                                           ? program.code[arg1_id].type
                                           : ValueType::kNull;
@@ -14491,13 +14540,19 @@ void CodegenBuilder::EmitStage(
                   SetIP(u, ok_bb);
                 }
                 auto call_probe = [&]() -> Val* {
+                  if (is_str) {
+                    auto* callee = u.DeclareHelper(
+                        "TinylambProbeInSlice", u.i64, {u.ptr, u.ptr},
+                        read_all_mem, {0, 1}, {0, 1}, /*no_sync_no_free=*/true,
+                        /*preserve_most=*/true);
+                    return u.b.CreateCall(callee,
+                                          {probe_set, child.value.bits});
+                  }
                   auto* callee = u.DeclareHelper(
                       "TinylambProbeIn", u.i64, {u.ptr, u.i64}, read_all_mem,
                       {0}, {0}, /*no_sync_no_free=*/true,
                       /*preserve_most=*/true);
-                  Val* arg = child.value.bits;
-                  if (is_str) arg = u.b.CreatePtrToInt(arg, u.i64);
-                  return u.b.CreateCall(callee, {probe_set, arg});
+                  return u.b.CreateCall(callee, {probe_set, child.value.bits});
                 };
                 Val* res = nullptr;
                 if (view == nullptr) {
@@ -15299,7 +15354,15 @@ void CodegenBuilder::EmitStage(
               const Binding& dest = bindings[out_idx];
               auto result = values[id].value;
               if (LambScalar::SliceInput(program.code[id].type)) {
-                result.bits = u.b.CreatePtrToInt(result.bits, u.i64);
+                Val* stored = u.Sel(result.is_null, null_ptr, result.bits);
+                TagAlias(u.StoreAt(u.ptr, stored, get_out_values(dest), cursor,
+                                   0, /*inbounds=*/true),
+                         dest.val_alias.scope, dest.val_alias.noalias);
+                if (carry_nw) {
+                  nw_io[nw_pos] =
+                      append_null_bit(nw_io[nw_pos], result.is_null, bit_off);
+                }
+                return;
               } else if (program.code[id].type == ValueType::kNumeric) {
                 auto* live = u.Not(result.is_null);
                 const auto& d = values[id].dec;
@@ -23345,6 +23408,7 @@ bool RegisterJitRuntimeSymbols(llvm::orc::LLJIT& jit) {
   add("TinylambPackSliceHeader", &TinylambPackSliceHeader);
   add("TinylambCompareSliceMask", &TinylambCompareSliceMask);
   add("TinylambProbeIn", &TinylambProbeIn);
+  add("TinylambProbeInSlice", &TinylambProbeInSlice);
   add("TinylambInSetView", &TinylambInSetView);
   add("TinylambLiteralSlice", &TinylambLiteralSlice);
   add("TinylambFinishLane", &TinylambFinishLane);
@@ -23364,6 +23428,13 @@ bool RegisterJitRuntimeSymbols(llvm::orc::LLJIT& jit) {
   add("TinylambNumericOpRegs", &TinylambNumericOpRegs);
   add("TinylambNumericOpRegsArith", &TinylambNumericOpRegsArith);
   add("TinylambFixedBuiltin", &TinylambFixedBuiltin);
+  add("TinylambFixedBuiltinP1", &TinylambFixedBuiltinP1);
+  add("TinylambFixedBuiltinP2", &TinylambFixedBuiltinP2);
+  add("TinylambFixedBuiltinP3", &TinylambFixedBuiltinP3);
+  add("TinylambFixedBuiltinP4", &TinylambFixedBuiltinP4);
+  add("TinylambFixedBuiltinP5", &TinylambFixedBuiltinP5);
+  add("TinylambFixedBuiltinP6", &TinylambFixedBuiltinP6);
+  add("TinylambFixedBuiltinP7", &TinylambFixedBuiltinP7);
   add("TinylambExactAddBits", &TinylambExactAddBits);
   add("TinylambExactRoundBits", &TinylambExactRoundBits);
   add("TinylambExactAddWindow3", &TinylambExactAddWindow3);
