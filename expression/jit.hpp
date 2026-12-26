@@ -786,7 +786,7 @@ class JitEncodedStage {
 //  - Branchless `LAG`/`LEAD` over `TupleRowLayout` (`tinylamb_win_nav`)
 //  - Fixed `ROWS` frame circular-buffer O(1) add/sub in exact `i128` for
 //    invertible `COUNT`/`SUM(INT64)`/`AVG(INT64)`
-//    (`tinylamb_win_rows_invertible`)
+//    (`tinylamb_win_rows_{count,sum,avg}[_null]`)
 enum class WindowFrameMode : uint8_t {
   kRowsUnbounded = 0,
   kRangeUnbounded = 1,
