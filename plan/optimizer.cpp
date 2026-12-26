@@ -30,6 +30,7 @@
 #include "expression/in_expression.hpp"
 #include "expression/parameter_slot.hpp"
 #include "expression/query_expression.hpp"
+#include "expression/sarg_set.hpp"
 #include "expression/statement.hpp"
 #include "expression/unary_expression.hpp"
 #include "expression/window_function_expression.hpp"
@@ -4458,7 +4459,8 @@ Expr ReplaceSingleRelCol(const Expr& e, const Col& from,
   return changed ? WithExpressionChildren(e, std::move(kids)) : e;
 }
 
-bool IsSimpleConstCmpOnCol(const Expr& e, const Col& col, ValueType col_vt) {
+bool IsSimpleConstCmpOnCol(const Expr& e, const Col& col,
+                           const Column& col_meta) {
   if (!e || e->Type() != TT::kBinaryExp || ContainsParameterSlot(e)) {
     return false;
   }
@@ -4466,6 +4468,10 @@ bool IsSimpleConstCmpOnCol(const Expr& e, const Col& col, ValueType col_vt) {
   if (!rd::OneOf(b.Op(), BO::kEquals, BO::kNotEquals, BO::kLessThan,
                  BO::kLessThanEquals, BO::kGreaterThan,
                  BO::kGreaterThanEquals)) {
+    return false;
+  }
+  const std::optional<SargDomain> dom = SargDomainOfColumn(&col_meta);
+  if (!dom) {
     return false;
   }
   const auto matches = [&](const Expr& lhs, const Expr& rhs) {
@@ -4476,7 +4482,7 @@ bool IsSimpleConstCmpOnCol(const Expr& e, const Col& col, ValueType col_vt) {
     const Value& v = ValOf(rhs);
     return IdentifierEquals(cn.name, col.name) &&
            (cn.schema.empty() || IdentifierEquals(cn.schema, col.schema)) &&
-           !v.IsNull() && v.type == col_vt;
+           SargLiteralInDomain(v, *dom);
   };
   return matches(b.Left(), b.Right()) || matches(b.Right(), b.Left());
 }
@@ -4790,11 +4796,27 @@ FoldCheckConstraintContradictionsImpl(  // NOLINT(misc-no-recursion)
     }
     return size_t{0};
   }
-  const bool is_inner_join_op =
-      (node.expr.operation == Op::kJoin && node.expr.join_type == 0) ||
-      node.expr.operation == Op::kCrossJoin;
+  const auto is_inner_join_node = [](const normalize::LogicalNode& n) {
+    return (n.expr.operation == Op::kJoin && n.expr.join_type == 0) ||
+           n.expr.operation == Op::kCrossJoin;
+  };
+  const bool is_inner_join_op = is_inner_join_node(node);
+  bool is_top_sel_over_inner = false;
+  if (!inside_inner_block && !node.branch_local &&
+      node.expr.operation == Op::kSelection && node.kids.size() == 1 &&
+      node.kids[0] != nullptr) {
+    const normalize::LogicalNode* cur = node.kids[0].get();
+    while (cur != nullptr && !cur->sample_barrier && !cur->branch_local &&
+           cur->expr.operation == Op::kSelection && cur->kids.size() == 1) {
+      cur = cur->kids[0].get();
+    }
+    is_top_sel_over_inner = cur != nullptr && !cur->sample_barrier &&
+                            !cur->branch_local && is_inner_join_node(*cur);
+  }
+  const bool is_block_root =
+      !inside_inner_block && (is_inner_join_op || is_top_sel_over_inner);
   const bool child_in_inner =
-      is_inner_join_op ||
+      is_inner_join_op || is_top_sel_over_inner ||
       (inside_inner_block && node.expr.operation == Op::kSelection);
   size_t folded = 0;
   for (auto& kid : node.kids) {
@@ -4804,10 +4826,11 @@ FoldCheckConstraintContradictionsImpl(  // NOLINT(misc-no-recursion)
                                               decoded, child_in_inner));
     folded += sub;
   }
-  // At the root of a maximal pure inner-join block, propagate single-column
-  // CHECK bounds and fold contradictions across inner equi-join equivalence
-  // classes (inner `a.x = b.y` rejects NULL on both sides).
-  if (is_inner_join_op && !inside_inner_block && !decoded.empty()) {
+  // At the root of a maximal pure inner-join block (including a top-level
+  // Selection chain over an inner/cross join), propagate single-column CHECK
+  // bounds and fold contradictions across inner equi-join equivalence classes
+  // (inner `a.x = b.y` rejects NULL on both sides).
+  if (is_block_root && !decoded.empty()) {
     struct ScanEntry {
       normalize::LogicalNode* node{nullptr};
       Schema phys_sc;
@@ -5046,7 +5069,7 @@ FoldCheckConstraintContradictionsImpl(  // NOLINT(misc-no-recursion)
             if (ec_conds.size() < kMaxJointCheckConjuncts) {
               ec_conds.push_back(mapped);
             }
-            if (IsSimpleConstCmpOnCol(ci.qck, m, rep_col_meta.Type()) &&
+            if (IsSimpleConstCmpOnCol(ci.qck, m, rep_col_meta) &&
                 simple_check_bounds.size() < kMaxJointCheckConjuncts) {
               simple_check_bounds.emplace_back(m.schema, std::move(mapped));
             }
@@ -5076,7 +5099,12 @@ FoldCheckConstraintContradictionsImpl(  // NOLINT(misc-no-recursion)
           }
         }
         // Propagate simple single-column CHECK bounds to peer scans in the EC
-        // when not already implied by the peer's own CHECKs and scan_filter.
+        // when all block predicates/children are safe (so narrowing a scan
+        // cannot hide an exception in a sibling or enclosing Selection) and the
+        // bound is not already implied by the peer's CHECKs and scan_filter.
+        if (!all_preds_safe) {
+          continue;
+        }
         for (const auto& [src_rel, rep_bound] : simple_check_bounds) {
           for (const Col& dst : members) {
             if (IdentifierEquals(dst.schema, src_rel)) {

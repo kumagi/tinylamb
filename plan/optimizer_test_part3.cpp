@@ -10818,4 +10818,62 @@ TEST_F(OptimizerTest, CheckJoinEmptyPreservesThrowingSiblingSubquery) {
             std::string::npos);
 }
 
+TEST_F(OptimizerTest, CheckPropagationSargDomainAndSelectionCrossJoin) {
+  (void)ExecSqlRows(*rs_, "CREATE TABLE cp20_hi (x INT64, CHECK (x > 10));");
+  (void)ExecSqlRows(*rs_, "CREATE TABLE cp20_lo (x INT64, CHECK (x < 5));");
+  (void)ExecSqlRows(*rs_, "CREATE TABLE cp20_u1 (x UINT64, CHECK (x > 10));");
+  (void)ExecSqlRows(*rs_, "CREATE TABLE cp20_u2 (x UINT64);");
+  (void)ExecSqlRows(*rs_, "INSERT INTO cp20_hi VALUES (20);");
+  (void)ExecSqlRows(*rs_, "INSERT INTO cp20_lo VALUES (1);");
+  (void)ExecSqlRows(*rs_, "INSERT INTO cp20_u1 VALUES (20);");
+  (void)ExecSqlRows(*rs_, "INSERT INTO cp20_u2 VALUES (2), (20);");
+
+  // Top-level Selection -> CrossJoin must collect eq_pairs and fold even when
+  // cross_to_inner_with_predicate (simplify_selections_and_joins) is disabled.
+  {
+    TransactionContext ctx = rs_->BeginContext();
+    std::vector<std::unique_ptr<normalize::LogicalNode>> kids;
+    kids.push_back(normalize::MakeLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kScan, .table = "cp20_hi"},
+        {}, {"a"}));
+    kids.push_back(normalize::MakeLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kScan, .table = "cp20_lo"},
+        {}, {"b"}));
+    auto cross = normalize::MakeLogicalNode(
+        cascades::LogicalExpression{.operation =
+                                        cascades::LogicalOperator::kCrossJoin},
+        std::move(kids), {"a", "b"});
+    LogicalQuery lq;
+    lq.tree.root = normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kSelection,
+            .predicate = BinaryExpressionExp(
+                ColumnValueExp(ColumnName("a", "x")), BinaryOperation::kEquals,
+                ColumnValueExp(ColumnName("b", "x")))},
+        std::move(cross));
+    lq.base_tables = {{"a", "cp20_hi"}, {"b", "cp20_lo"}};
+    OptimizerOptions opts = OptimizerOptions::Default();
+    opts.disabled_rbo_passes.insert("simplify_selections_and_joins");
+    auto res = Optimizer::OptimizeLogical(std::move(lq), ctx, opts);
+    ASSERT_TRUE(res.HasValue()) << res.GetStatus().GetMessage();
+    std::ostringstream os;
+    res.Value().plan->Dump(os, 0);
+    EXPECT_NE(os.str().find("Empty"), std::string::npos) << os.str();
+    EXPECT_TRUE(DrainLogicalPlan(res.Value().plan, ctx).empty());
+    ASSERT_SUCCESS(ctx.Abort());
+  }
+
+  // Comma-join SQL also folds and UINT64 join returns exact rows without
+  // invalid signed-literal propagation.
+  EXPECT_TRUE(
+      ExecSqlRows(*rs_, "SELECT * FROM cp20_hi a, cp20_lo b WHERE a.x = b.x;")
+          .empty());
+  const auto urows = ExecSqlRows(
+      *rs_, "SELECT a.x FROM cp20_u1 a JOIN cp20_u2 b ON a.x = b.x;");
+  ASSERT_EQ(urows.size(), 1U);
+  EXPECT_EQ(urows[0][0].value.int_value, 20);
+}
+
 }  // namespace tinylamb
