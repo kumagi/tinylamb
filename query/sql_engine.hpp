@@ -376,6 +376,8 @@ class SqlEngine {
     std::chrono::steady_clock::time_point start_{};
   };
 
+  void RegisterCeFeedbackMetadataAndHooks(
+      TransactionContext& ctx, const std::vector<std::string>& tables);
   bool dml_fold_applied_{false};
   std::vector<Value> plan_cache_parameters_;
   bool bypass_template_cache_{false};

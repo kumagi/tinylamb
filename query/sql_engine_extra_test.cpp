@@ -11195,4 +11195,40 @@ TEST_F(SqlEngineExtraTest,
   }
 }
 
+TEST_F(SqlEngineExtraTest, NonLogicalSelectSharesAndPersistsCeFeedback) {
+  const std::string path = "sql_cefb_nonlogical_" + RandomString(12);
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(path));
+    {
+      SqlEngine s1(*db);
+      auto ctx = db->BeginContext();
+      RunSql(&s1, &ctx, "CREATE TABLE nlc_t (id INT64, k INT64, v INT64)");
+      RunSql(&s1, &ctx,
+             "INSERT INTO nlc_t VALUES (1, 1, 10), (2, 1, 20), (3, 2, 30), "
+             "(4, 2, 40)");
+      ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+
+      // DISTINCT ON bypasses OptimizeLogical and runs ExecuteSelectImpl.
+      auto ro = db->BeginReadOnlyContext();
+      const auto r1 = RunSql(
+          &s1, &ro,
+          "SELECT DISTINCT ON (k) id, k, v FROM nlc_t WHERE v >= 20 ORDER BY "
+          "k, v");
+      ASSERT_EQ(r1.size(), 2U);
+      EXPECT_GE(s1.CeFeedback().Size(), 1U);
+      ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
+    }
+    SqlEngine s2(*db);
+    EXPECT_GE(s2.CeFeedback().Size(), 1U);
+  }
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db2,
+                          Database::Create(path));
+    SqlEngine s3(*db2);
+    EXPECT_GE(s3.CeFeedback().Size(), 1U);
+    db2->DeleteAll();
+  }
+}
+
 }  // namespace tinylamb

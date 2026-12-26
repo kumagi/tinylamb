@@ -1175,6 +1175,47 @@ void SqlEngine::FlushCeFeedbackToDatabase() const {
   ExportCeFeedbackToDatabase(database_, ce_feedback_.get(), copy);
 }
 
+void SqlEngine::RegisterCeFeedbackMetadataAndHooks(
+    TxnCtx& ctx, const vector<string>& tables) {
+  if (database_ != nullptr && ce_feedback_owner_) {
+    for (const string& tname : tables) {
+      const string lower = AsciiToLower(tname);
+      auto tbl_or = ctx.GetTable(lower);
+      if (!tbl_or.HasValue() || tbl_or.Value() == nullptr) {
+        continue;
+      }
+      const page_id_t fpid = tbl_or.Value()->FirstPageId();
+      const uint64_t layout_ep = database_->TableLayoutEpoch(fpid);
+      const uint64_t stats_ep = database_->TableStatsEpoch(lower);
+      const int64_t analyzed_ms = database_->TablePersistedAnalyzedAtMs(lower);
+      std::scoped_lock lock(*ce_feedback_meta_mu_);
+      (*ce_feedback_table_metas_)[lower] =
+          std::make_tuple(fpid, layout_ep, stats_ep, analyzed_ms);
+    }
+  }
+  const txn_id_t tid = ctx.txn_.ID();
+  if (ctx.txn_.WriteEpoch() != 0 || ctx.txn_.IsCatalogDirty() ||
+      ctx.txn_.IsStatsDirty()) {
+    if (tid == 0 || ce_feedback_abort_hook_txn_ != tid) {
+      ce_feedback_dirty_txns_->fetch_add(1, std::memory_order_release);
+      ctx.txn_.AddFinishHook(make_shared<CeFeedbackAbortClearHook>(
+          ce_feedback_, ce_feedback_dirty_txns_));
+      if (tid != 0) {
+        ce_feedback_abort_hook_txn_ = tid;
+      }
+    }
+  } else if (ce_feedback_owner_ && database_ != nullptr &&
+             !suppress_ce_feedback_record_ &&
+             (tid == 0 || ce_feedback_flush_hook_txn_ != tid)) {
+    ctx.txn_.AddFinishHook(make_shared<CeFeedbackCommitFlushHook>(
+        database_, ce_feedback_, ce_feedback_table_metas_, ce_feedback_meta_mu_,
+        ce_feedback_dirty_txns_));
+    if (tid != 0) {
+      ce_feedback_flush_hook_txn_ = tid;
+    }
+  }
+}
+
 void SqlEngine::SetCompliancePrimaryKeyMode(bool enabled) {
   compliance_primary_key_mode = enabled;
 }
@@ -11285,52 +11326,16 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       if ((pending_ce_feedback.has_value() ||
            !intermediate_ce_targets.empty()) &&
           exec) {
-        if (database_ != nullptr && ce_feedback_owner_) {
-          auto record_meta = [&](const string& tname) {
-            const string lower = AsciiToLower(tname);
-            auto tbl_or = ctx.GetTable(lower);
-            if (!tbl_or.HasValue() || tbl_or.Value() == nullptr) {
-              return;
-            }
-            std::scoped_lock lock(*ce_feedback_meta_mu_);
-            const page_id_t fpid = tbl_or.Value()->FirstPageId();
-            (*ce_feedback_table_metas_)[lower] =
-                std::make_tuple(fpid, database_->TableLayoutEpoch(fpid),
-                                database_->TableStatsEpoch(lower),
-                                database_->TablePersistedAnalyzedAtMs(lower));
-          };
-          if (pending_ce_feedback.has_value()) {
-            for (const string& t : pending_ce_feedback->tables) {
-              record_meta(t);
-            }
-          }
-          for (const CeFeedbackNodeTarget& tgt : intermediate_ce_targets) {
-            for (const string& t : tgt.tables) {
-              record_meta(t);
-            }
-          }
+        vector<string> ce_tables;
+        if (pending_ce_feedback.has_value()) {
+          ce_tables.insert(ce_tables.end(), pending_ce_feedback->tables.begin(),
+                           pending_ce_feedback->tables.end());
         }
-        const txn_id_t tid = ctx.txn_.ID();
-        if (ctx.txn_.WriteEpoch() != 0 || ctx.txn_.IsCatalogDirty() ||
-            ctx.txn_.IsStatsDirty()) {
-          if (tid == 0 || ce_feedback_abort_hook_txn_ != tid) {
-            ce_feedback_dirty_txns_->fetch_add(1, std::memory_order_release);
-            ctx.txn_.AddFinishHook(make_shared<CeFeedbackAbortClearHook>(
-                ce_feedback_, ce_feedback_dirty_txns_));
-            if (tid != 0) {
-              ce_feedback_abort_hook_txn_ = tid;
-            }
-          }
-        } else if (ce_feedback_owner_ && database_ != nullptr &&
-                   !suppress_ce_feedback_record_ &&
-                   (tid == 0 || ce_feedback_flush_hook_txn_ != tid)) {
-          ctx.txn_.AddFinishHook(make_shared<CeFeedbackCommitFlushHook>(
-              database_, ce_feedback_, ce_feedback_table_metas_,
-              ce_feedback_meta_mu_, ce_feedback_dirty_txns_));
-          if (tid != 0) {
-            ce_feedback_flush_hook_txn_ = tid;
-          }
+        for (const CeFeedbackNodeTarget& tgt : intermediate_ce_targets) {
+          ce_tables.insert(ce_tables.end(), tgt.tables.begin(),
+                           tgt.tables.end());
         }
+        RegisterCeFeedbackMetadataAndHooks(ctx, ce_tables);
         exec = make_shared<CeFeedbackObserverExecutor>(
             std::move(exec), ce_feedback_,
             pending_ce_feedback.has_value()
@@ -14763,17 +14768,15 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
   }
   if ((pending_ce_feedback.has_value() || !intermediate_ce_targets.empty()) &&
       executor) {
-    if (ctx.txn_.WriteEpoch() != 0 || ctx.txn_.IsCatalogDirty() ||
-        ctx.txn_.IsStatsDirty()) {
-      const txn_id_t tid = ctx.txn_.ID();
-      if (tid == 0 || ce_feedback_abort_hook_txn_ != tid) {
-        ctx.txn_.AddFinishHook(
-            make_shared<CeFeedbackAbortClearHook>(ce_feedback_));
-        if (tid != 0) {
-          ce_feedback_abort_hook_txn_ = tid;
-        }
-      }
+    vector<string> ce_tables;
+    if (pending_ce_feedback.has_value()) {
+      ce_tables.insert(ce_tables.end(), pending_ce_feedback->tables.begin(),
+                       pending_ce_feedback->tables.end());
     }
+    for (const CeFeedbackNodeTarget& tgt : intermediate_ce_targets) {
+      ce_tables.insert(ce_tables.end(), tgt.tables.begin(), tgt.tables.end());
+    }
+    RegisterCeFeedbackMetadataAndHooks(ctx, ce_tables);
     executor = make_shared<CeFeedbackObserverExecutor>(
         std::move(executor), ce_feedback_,
         pending_ce_feedback.has_value()
