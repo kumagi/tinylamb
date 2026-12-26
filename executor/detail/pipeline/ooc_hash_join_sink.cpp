@@ -91,6 +91,18 @@ struct OocHashJoinContext::DictJoinRemapCache {
   std::vector<std::string_view> probe_views_scratch;
 };
 
+struct OocHashJoinContext::CompositeDictIndex {
+  struct Col {
+    bool is_dict{false};
+    ValueType type{ValueType::kNull};
+    std::vector<std::string> entry_storage;
+    std::vector<std::string_view> entry_views;
+    std::vector<uint64_t> entry_hashes;
+    std::vector<uint32_t> build_codes;
+  };
+  std::vector<Col> cols;
+};
+
 namespace {
 
 using BatchCache = QueryMemoryGrant::LocalBatchCache;
@@ -2141,16 +2153,6 @@ Status ProbeTupleBatch(
   if (*rcur == 0 && *ccur == kNil) {
     *hashes_valid = false;
   }
-  if (!*hashes_valid || cached_hashes->size() != n ||
-      cached_has_null->size() != n) {
-    cached_hashes->resize(n);
-    cached_has_null->resize(n);
-    ooc::HashTupleKeys(probe_chunk, jc.tuple_probe_keys, cached_hashes->data(),
-                       cached_has_null->data());
-    *hashes_valid = true;
-  }
-  const uint64_t* hashes = cached_hashes->data();
-  const uint8_t* has_null = cached_has_null->data();
 
   psel->clear();
   bptrs_out->clear();
@@ -2169,7 +2171,368 @@ Status ProbeTupleBatch(
       (*ccur == kNil) ? kTupleNil : static_cast<uint32_t>(*ccur);
   uint64_t matched_count = 0;
 
-  while (r < n && psel->size() < cap) {
+  // P2-1: compiled composite-key tuple probe (`u128` 2-col int64, multi-col
+  // int64, or mixed int64 + dict-code keys) on initial entries (resumed 1:N
+  // chains and `encode` fall through to the canonical C++ hash+probe loop).
+  const size_t num_keys = jc.tuple_probe_keys.size();
+  const bool comp_mode_ok =
+      !encode && cur_entry == kTupleNil && !jc.any_null_safe &&
+      kind != JoinKind::kMark &&
+      !(kind == JoinKind::kNullAwareAnti && jc.build_has_null_key) &&
+      num_keys >= 1 && num_keys <= JitHtProbeStage::kMaxCompositeKeys &&
+      num_keys == jc.tuple_build_keys.size() && !jc.tuple_ht_heads.empty();
+  auto is_tuple_int64 = [](ValueType vt) noexcept {
+    return vt == ValueType::kInt64 || vt == ValueType::kDate ||
+           vt == ValueType::kTime;
+  };
+  bool all_int = comp_mode_ok;
+  bool use_comp_dict = comp_mode_ok && num_keys >= 2 &&
+                       jc.composite_dict_index != nullptr &&
+                       jc.composite_dict_index->cols.size() == num_keys;
+  for (size_t k = 0; k < num_keys && (all_int || use_comp_dict); ++k) {
+    const TileColumnView& pc = probe_chunk.Col(jc.tuple_probe_keys[k]);
+    const ValueType bt = bl.TypeAt(jc.tuple_build_keys[k]);
+    const bool p_int = is_tuple_int64(pc.logical_type) && is_tuple_int64(bt);
+    if (!p_int) all_int = false;
+    if (use_comp_dict) {
+      const auto& dc = jc.composite_dict_index->cols[k];
+      if (!dc.is_dict) {
+        if (!p_int) use_comp_dict = false;
+      } else {
+        const uint8_t cb = pc.meta.dict.code_bytes;
+        if (pc.encoding != TileEncoding::kDict ||
+            pc.phys_type.kind != PhysTypeKind::kSlice16 ||
+            pc.logical_type != dc.type || pc.collation != Collation::kNone ||
+            pc.is_json || pc.has_mixed_collation || pc.is_heterogeneous ||
+            pc.data == nullptr || pc.meta.dict.values == nullptr ||
+            pc.meta.dict.dict_size == 0 ||
+            pc.meta.dict.dict_size >
+                OocHashJoinContext::DictCodeJoinIndex::kMaxDictEntries ||
+            (cb != 1 && cb != 2 && cb != 4)) {
+          use_comp_dict = false;
+        }
+      }
+    }
+  }
+  if (all_int) use_comp_dict = false;
+  bool jit_done = false;
+  if (all_int || use_comp_dict) {
+    static_assert(kPaxDictCodeMiss == std::numeric_limits<uint32_t>::max());
+    const auto kernel =
+        all_int ? (num_keys == 2 ? JitHtProbeStage::Kernel::kTupleU128
+                                 : JitHtProbeStage::Kernel::kTupleMultiInt64)
+                : JitHtProbeStage::Kernel::kTupleComposite;
+    const auto ht_jit = JitHtProbeStage::Acquire(kernel);
+    if (ht_jit) {
+      using CM = JitHtProbeStage::CompositeMode;
+      const CM cmode =
+          is_semi ? CM::kSemi
+                  : (is_anti ? (kind == JoinKind::kNullAwareAnti
+                                    ? CM::kNullAwareAnti
+                                    : CM::kAnti)
+                             : (is_probe_outer ? CM::kProbeOuter : CM::kInner));
+      std::array<std::vector<uint32_t>, JitHtProbeStage::kMaxCompositeKeys>
+          remaps;
+      BatchCache remap_cache;
+      bool remap_ok = true;
+      if (use_comp_dict) {
+        size_t need_bytes = 0;
+        for (size_t k = 0; k < num_keys; ++k) {
+          if (!jc.composite_dict_index->cols[k].is_dict) continue;
+          const uint32_t dsz =
+              probe_chunk.Col(jc.tuple_probe_keys[k]).meta.dict.dict_size;
+          need_bytes += dsz * (sizeof(uint32_t) + sizeof(std::string_view));
+        }
+        if (ctx != nullptr) {
+          remap_cache = BatchCache(&ctx->grant, 0);
+          remap_ok = remap_cache.Reserve(need_bytes);
+        }
+        if (remap_ok) {
+          std::vector<std::string_view> pviews;
+          const Status rst = RunAllocSafe(
+              [&]() {
+                for (size_t k = 0; k < num_keys; ++k) {
+                  const auto& dc = jc.composite_dict_index->cols[k];
+                  if (!dc.is_dict) continue;
+                  const TileColumnView& pc =
+                      probe_chunk.Col(jc.tuple_probe_keys[k]);
+                  const auto* slices =
+                      static_cast<const StringSlice*>(pc.meta.dict.values);
+                  pviews.resize(pc.meta.dict.dict_size);
+                  for (uint32_t i = 0; i < pc.meta.dict.dict_size; ++i) {
+                    pviews[i] = slices[i].View();
+                  }
+                  bool injective = false;
+                  if (!BuildPaxDictCodeRemap(pviews, dc.entry_views,
+                                             /*case_insensitive=*/false,
+                                             &remaps[k], &injective)) {
+                    remap_ok = false;
+                    break;
+                  }
+                }
+              },
+              "composite dict remap failed");
+          if (!rst.ok()) remap_ok = false;
+        }
+      }
+      if (remap_ok) {
+        bool zero_copy = true;
+        std::array<uint32_t, JitHtProbeStage::kMaxCompositeKeys> boffs{};
+        for (size_t k = 0; k < num_keys; ++k) {
+          boffs[k] = static_cast<uint32_t>(bl.OffsetAt(jc.tuple_build_keys[k]));
+          const TileColumnView& pc = probe_chunk.Col(jc.tuple_probe_keys[k]);
+          if (use_comp_dict && jc.composite_dict_index->cols[k].is_dict) {
+            continue;
+          }
+          if (pc.encoding != TileEncoding::kFlat ||
+              pc.phys_type.kind != PhysTypeKind::kI64 || pc.data == nullptr) {
+            zero_copy = false;
+          }
+        }
+        constexpr size_t kCompWin = 128;
+        std::array<std::array<int64_t, kCompWin>,
+                   JitHtProbeStage::kMaxCompositeKeys>
+            dec_vals;
+        std::array<std::array<uint32_t, kCompWin>,
+                   JitHtProbeStage::kMaxCompositeKeys>
+            dec_codes;
+        std::array<std::array<uint64_t, (kCompWin + 63) / 64>,
+                   JitHtProbeStage::kMaxCompositeKeys>
+            dec_nulls;
+        std::array<const int64_t*, JitHtProbeStage::kMaxCompositeKeys>
+            int_ptrs{};
+        std::array<const uint64_t*, JitHtProbeStage::kMaxCompositeKeys>
+            null_ptrs{};
+        std::array<JitHtProbeStage::CompositeKeyCol,
+                   JitHtProbeStage::kMaxCompositeKeys>
+            comp_cols{};
+        std::array<uint32_t, kCompWin> fh_p;
+        std::array<uint32_t, kCompWin> fh_b;
+        std::array<uint32_t, kCompWin> cp;
+        std::array<uint32_t, kCompWin> cn;
+        const uint32_t* probe_sel = probe_chunk.SelectionData();
+        const uint32_t* heads_p = jc.tuple_ht_heads.data();
+        const uint32_t* next_p = jc.tuple_ht_next.data();
+        const uint16_t* salt_p = jc.tuple_ht_salt.data();
+        const uint8_t* const* bptrs_p = jc.build_tuple_ptrs.data();
+        const bool is_pair = !is_semi && !is_anti;
+        if (zero_copy) {
+          for (size_t k = 0; k < num_keys; ++k) {
+            const TileColumnView& pc = probe_chunk.Col(jc.tuple_probe_keys[k]);
+            if (use_comp_dict && jc.composite_dict_index->cols[k].is_dict) {
+              const auto& dc = jc.composite_dict_index->cols[k];
+              comp_cols[k] = {pc.meta.dict.code_bytes,
+                              pc.data,
+                              pc.HasNulls() ? pc.null_bm : nullptr,
+                              remaps[k].data(),
+                              pc.meta.dict.dict_size,
+                              0,
+                              dc.entry_hashes.data(),
+                              dc.build_codes.data()};
+            } else {
+              int_ptrs[k] = pc.As<int64_t>();
+              null_ptrs[k] = pc.HasNulls() ? pc.null_bm : nullptr;
+              comp_cols[k] = {8, int_ptrs[k], null_ptrs[k], nullptr,
+                              0, boffs[k],    nullptr,      nullptr};
+            }
+          }
+        }
+        auto hash_row = [&](size_t row_idx) noexcept -> uint64_t {
+          uint64_t h = 0;
+          const uint32_t pr =
+              probe_chunk.MapRow(static_cast<uint32_t>(row_idx));
+          for (size_t k = 0; k < num_keys; ++k) {
+            uint64_t hk = 0;
+            if (use_comp_dict && jc.composite_dict_index->cols[k].is_dict) {
+              const TileColumnView& pc =
+                  probe_chunk.Col(jc.tuple_probe_keys[k]);
+              const uint8_t cb = pc.meta.dict.code_bytes;
+              const uint32_t raw =
+                  cb == 1
+                      ? pc.As<uint8_t>()[pr]
+                      : (cb == 2 ? static_cast<uint32_t>(pc.As<uint16_t>()[pr])
+                                 : pc.As<uint32_t>()[pr]);
+              hk =
+                  jc.composite_dict_index->cols[k].entry_hashes[remaps[k][raw]];
+            } else if (zero_copy) {
+              hk = HashInt64(int_ptrs[k][pr]);
+            } else {
+              hk = HashInt64(dec_vals[k][row_idx - r]);
+            }
+            h = k == 0 ? hk : HashCombine64(h, hk);
+          }
+          return h;
+        };
+        auto mark_matched = [&](uint32_t bi) noexcept {
+          if (build_matched != nullptr && !build_matched->empty()) {
+            std::atomic_ref<uint8_t> slot((*build_matched)[bi]);
+            if (slot.load(std::memory_order_relaxed) == 0) {
+              slot.store(1, std::memory_order_relaxed);
+            }
+          }
+        };
+        while (r < n && psel->size() < cap) {
+          const size_t win =
+              std::min<size_t>({cap - psel->size(), n - r, kCompWin});
+          if (!zero_copy) {
+            for (size_t k = 0; k < num_keys; ++k) {
+              const TileColumnView& pc =
+                  probe_chunk.Col(jc.tuple_probe_keys[k]);
+              dec_nulls[k].fill(0);
+              const bool all_null =
+                  pc.logical_type == ValueType::kNull ||
+                  pc.phys_type.kind == PhysTypeKind::kNull ||
+                  (pc.encoding == TileEncoding::kConst && pc.const_is_null);
+              const bool has_n = pc.HasNulls();
+              bool any_n = false;
+              const bool is_d =
+                  use_comp_dict && jc.composite_dict_index->cols[k].is_dict;
+              for (size_t i = 0; i < win; ++i) {
+                const uint32_t pr =
+                    probe_chunk.MapRow(static_cast<uint32_t>(r + i));
+                if (all_null || pr == kNullRowIndex ||
+                    (has_n && pc.IsNullPhysical(pr))) {
+                  dec_nulls[k][i >> 6U] |= (uint64_t{1} << (i & 63U));
+                  any_n = true;
+                  continue;
+                }
+                if (is_d) {
+                  const uint8_t cb = pc.meta.dict.code_bytes;
+                  dec_codes[k][i] =
+                      cb == 1
+                          ? pc.As<uint8_t>()[pr]
+                          : (cb == 2
+                                 ? static_cast<uint32_t>(pc.As<uint16_t>()[pr])
+                                 : pc.As<uint32_t>()[pr]);
+                } else {
+                  dec_vals[k][i] = tile_detail::ReadIntPhysical(pc, pr);
+                }
+              }
+              const uint64_t* nbm = any_n ? dec_nulls[k].data() : nullptr;
+              if (is_d) {
+                const auto& dc = jc.composite_dict_index->cols[k];
+                comp_cols[k] = {4,
+                                dec_codes[k].data(),
+                                nbm,
+                                remaps[k].data(),
+                                pc.meta.dict.dict_size,
+                                0,
+                                dc.entry_hashes.data(),
+                                dc.build_codes.data()};
+              } else {
+                int_ptrs[k] = dec_vals[k].data();
+                null_ptrs[k] = nbm;
+                comp_cols[k] = {8, int_ptrs[k], nbm,     nullptr,
+                                0, boffs[k],    nullptr, nullptr};
+              }
+            }
+          }
+          const uint32_t* call_sel = zero_copy ? probe_sel : nullptr;
+          const size_t call_begin = zero_copy ? r : 0;
+          const uint32_t base_off = zero_copy ? 0U : static_cast<uint32_t>(r);
+          size_t cont_n = 0;
+          uint32_t* out_b = is_pair ? fh_b.data() : nullptr;
+          uint32_t* out_cp = is_pair ? cp.data() : nullptr;
+          uint32_t* out_cn = is_pair ? cn.data() : nullptr;
+          size_t* out_cc = is_pair ? &cont_n : nullptr;
+          size_t fh_n = 0;
+          if (kernel == JitHtProbeStage::Kernel::kTupleU128) {
+            fh_n = ht_jit->ProbeTupleU128(
+                cmode, heads_p, next_p, salt_p, bptrs_p, mask, boffs[0],
+                boffs[1], int_ptrs[0], null_ptrs[0], int_ptrs[1], null_ptrs[1],
+                call_sel, call_begin, win, fh_p.data(), out_b, out_cp, out_cn,
+                out_cc);
+          } else if (kernel == JitHtProbeStage::Kernel::kTupleMultiInt64) {
+            fh_n = ht_jit->ProbeTupleMultiInt64(
+                cmode, heads_p, next_p, salt_p, bptrs_p, mask,
+                static_cast<uint32_t>(num_keys), boffs.data(), int_ptrs.data(),
+                null_ptrs.data(), call_sel, call_begin, win, fh_p.data(), out_b,
+                out_cp, out_cn, out_cc);
+          } else {
+            fh_n = ht_jit->ProbeTupleComposite(
+                cmode, heads_p, next_p, salt_p, bptrs_p, mask, comp_cols.data(),
+                static_cast<uint32_t>(num_keys), call_sel, call_begin, win,
+                fh_p.data(), out_b, out_cp, out_cn, out_cc);
+          }
+          if (fh_n == SIZE_MAX) return Status::kCorrupt;
+          ++stats.jit_probe_batches;
+          if (!is_pair) {
+            for (size_t k = 0; k < fh_n; ++k) {
+              psel->push_back(fh_p[k] + base_off);
+            }
+            matched_count += fh_n;
+            stats.ht_probe_llvm_rows += win;
+            r += win;
+            continue;
+          }
+          size_t consumed = win;
+          size_t ci = 0;
+          for (size_t k = 0; k < fh_n; ++k) {
+            const uint32_t pr = fh_p[k] + base_off;
+            if (psel->size() >= cap) {
+              consumed = static_cast<size_t>(pr) - r;
+              cur_entry = kTupleNil;
+              break;
+            }
+            const uint32_t e0 = fh_b[k];
+            psel->push_back(pr);
+            if (e0 == kTupleNil) {
+              bptrs_out->push_back(nullptr);
+              if (emit_ids) bsel_out->push_back(kNullPadBuildIdx);
+              continue;
+            }
+            bptrs_out->push_back(bptrs_p[e0]);
+            if (emit_ids) bsel_out->push_back(e0);
+            mark_matched(e0);
+            ++matched_count;
+            if (ci < cont_n && (cp[ci] + base_off) == pr) {
+              uint32_t ce = cn[ci++];
+              const uint16_t ws = HashSpec::Salt16(hash_row(pr));
+              while (ce != kTupleNil && psel->size() < cap) {
+                if (salt_p[ce] == ws &&
+                    ooc::TupleRowKeysEqual(bl, bptrs_p[ce], probe_chunk, pr,
+                                           jc.tuple_build_keys,
+                                           jc.tuple_probe_keys)) {
+                  psel->push_back(pr);
+                  bptrs_out->push_back(bptrs_p[ce]);
+                  if (emit_ids) bsel_out->push_back(ce);
+                  mark_matched(ce);
+                  ++matched_count;
+                }
+                ce = next_p[ce];
+              }
+              if (ce != kTupleNil) {
+                consumed = static_cast<size_t>(pr) - r;
+                cur_entry = ce;
+                break;
+              }
+            }
+          }
+          stats.ht_probe_llvm_rows += consumed;
+          r += consumed;
+          if (cur_entry != kTupleNil) break;
+        }
+        jit_done = true;
+      }
+    }
+  }
+
+  const uint64_t* hashes = nullptr;
+  const uint8_t* has_null = nullptr;
+  if (!jit_done) {
+    if (!*hashes_valid || cached_hashes->size() != n ||
+        cached_has_null->size() != n) {
+      cached_hashes->resize(n);
+      cached_has_null->resize(n);
+      ooc::HashTupleKeys(probe_chunk, jc.tuple_probe_keys,
+                         cached_hashes->data(), cached_has_null->data());
+      *hashes_valid = true;
+    }
+    hashes = cached_hashes->data();
+    has_null = cached_has_null->data();
+  }
+
+  while (!jit_done && r < n && psel->size() < cap) {
     if (has_null[r] != 0) {
       if (is_anti) {
         if (kind == JoinKind::kAnti) {
@@ -2858,6 +3221,164 @@ Status BuildDictCodeJoinIndex(PipelineContext* ctx, OocHashJoinContext& jc,
     *mem_bytes = sat_add(*mem_bytes, total_idx_bytes);
   }
   jc.dict_join_index = std::move(idx);
+  return Status::kSuccess;
+}
+
+Status BuildCompositeDictIndex(PipelineContext* ctx, OocHashJoinContext& jc,
+                               size_t* mem_bytes, size_t budget) {
+  if (jc.spilled || jc.any_null_safe || !jc.tuple_index_ready ||
+      !jc.build_tuples.has_value() || jc.build_tuple_ptrs.empty()) {
+    return Status::kSuccess;
+  }
+  const size_t num_keys = jc.tuple_build_keys.size();
+  const size_t bn = jc.build_tuple_ptrs.size();
+  if (num_keys < 2 || num_keys > JitHtProbeStage::kMaxCompositeKeys ||
+      num_keys != jc.tuple_probe_keys.size() ||
+      bn >= static_cast<size_t>(kTupleNil)) {
+    return Status::kSuccess;
+  }
+  const auto& bl = jc.build_tuples->Layout();
+  const Schema& bschema = BuildSchema(jc.spec);
+  const Schema& pschema = ProbeSchema(jc.spec);
+  size_t dict_col_count = 0;
+  for (size_t k = 0; k < num_keys; ++k) {
+    const size_t bc = jc.tuple_build_keys[k];
+    const size_t pc = jc.tuple_probe_keys[k];
+    if (bc >= bl.ColumnCount() || bc >= bschema.ColumnCount() ||
+        pc >= pschema.ColumnCount()) {
+      return Status::kSuccess;
+    }
+    if (!jc.build_key_ci.empty() && k < jc.build_key_ci.size() &&
+        jc.build_key_ci[k] != 0) {
+      return Status::kSuccess;
+    }
+    const ValueType bt = bl.TypeAt(bc);
+    if (bt == ValueType::kVarChar || bt == ValueType::kBytes) {
+      if (CollationOf(bschema.GetColumn(bc).GetCollation()) !=
+              Collation::kNone ||
+          CollationOf(pschema.GetColumn(pc).GetCollation()) !=
+              Collation::kNone) {
+        return Status::kSuccess;
+      }
+      ++dict_col_count;
+    } else if (bt != ValueType::kInt64 && bt != ValueType::kDate &&
+               bt != ValueType::kTime) {
+      return Status::kSuccess;
+    }
+  }
+  if (dict_col_count == 0) return Status::kSuccess;
+
+  constexpr uint32_t kMaxEntries =
+      OocHashJoinContext::DictCodeJoinIndex::kMaxDictEntries;
+  constexpr size_t kMaxEntryBytes =
+      OocHashJoinContext::DictCodeJoinIndex::kMaxCapturedEntryBytes;
+  auto sat_add = [](size_t a, size_t b) noexcept {
+    return a > SIZE_MAX - b ? SIZE_MAX : (a + b);
+  };
+  const size_t cur_mem = mem_bytes != nullptr ? *mem_bytes : 0;
+  size_t total_bytes =
+      sat_add(sizeof(OocHashJoinContext::CompositeDictIndex),
+              num_keys * sizeof(OocHashJoinContext::CompositeDictIndex::Col));
+  const size_t per_dict_codes = bn * sizeof(uint32_t);
+  for (size_t d = 0; d < dict_col_count; ++d) {
+    total_bytes = sat_add(total_bytes, per_dict_codes);
+  }
+  if (budget > 0 && WillAddExceed(cur_mem, total_bytes, budget)) {
+    return Status::kSuccess;
+  }
+  size_t reserved_bytes = 0;
+  ScopeExit release_reserved([&]() noexcept {
+    if (reserved_bytes > 0 && jc.resident_grant_cache != nullptr) {
+      jc.resident_grant_cache->Release(reserved_bytes);
+    }
+  });
+  if (jc.resident_grant_cache != nullptr) {
+    if (!jc.resident_grant_cache->Reserve(total_bytes)) {
+      return Status::kSuccess;
+    }
+    reserved_bytes = total_bytes;
+  }
+
+  std::shared_ptr<OocHashJoinContext::CompositeDictIndex> idx;
+  Status cancel_st = Status::kSuccess;
+  const Status st = RunAllocSafe(
+      [&]() -> Status {
+        idx = std::make_shared<OocHashJoinContext::CompositeDictIndex>();
+        idx->cols.resize(num_keys);
+        for (size_t k = 0; k < num_keys; ++k) {
+          const size_t bc = jc.tuple_build_keys[k];
+          const ValueType bt = bl.TypeAt(bc);
+          if (bt != ValueType::kVarChar && bt != ValueType::kBytes) continue;
+          auto& col = idx->cols[k];
+          col.is_dict = true;
+          col.type = bt;
+          col.build_codes.assign(bn, kTupleNil);
+          const size_t off = bl.OffsetAt(bc);
+          std::unordered_map<std::string, uint32_t> str_to_code;
+          size_t str_bytes = 0;
+          std::string tmp;
+          for (size_t bi = 0; bi < bn; ++bi) {
+            if ((bi & 4095U) == 0 && ctx != nullptr) {
+              const Status cst = ctx->CheckCancelled();
+              if (!cst.ok()) {
+                cancel_st = cst;
+                return cst;
+              }
+            }
+            const uint8_t* ptr = jc.build_tuple_ptrs[bi];
+            if (ooc::TupleRowLayout::IsNullBit(ptr, bc)) continue;
+            StringSlice slice{};
+            std::memcpy(&slice, ptr + off, sizeof(slice));
+            const std::string_view sv = slice.View();
+            if (sv.size() > kMaxEntryBytes) return Status::kInvalidArgument;
+            tmp.assign(sv.data(), sv.size());
+            auto it = str_to_code.find(tmp);
+            if (it == str_to_code.end()) {
+              if (col.entry_storage.size() >= kMaxEntries ||
+                  str_bytes > kMaxEntryBytes - sv.size()) {
+                return Status::kInvalidArgument;
+              }
+              const size_t add_b = sizeof(std::string) +
+                                   sizeof(std::string_view) + sizeof(uint64_t) +
+                                   sv.size();
+              const size_t next_total = sat_add(total_bytes, add_b);
+              if (budget > 0 && WillAddExceed(cur_mem, next_total, budget)) {
+                return Status::kInvalidArgument;
+              }
+              if (jc.resident_grant_cache != nullptr &&
+                  next_total > reserved_bytes) {
+                if (!jc.resident_grant_cache->Reserve(next_total -
+                                                      reserved_bytes)) {
+                  return Status::kInvalidArgument;
+                }
+                reserved_bytes = next_total;
+              }
+              total_bytes = next_total;
+              str_bytes += sv.size();
+              const uint32_t code =
+                  static_cast<uint32_t>(col.entry_storage.size());
+              col.entry_storage.push_back(tmp);
+              col.entry_hashes.push_back(HashBytes64(sv));
+              it = str_to_code.emplace(std::move(tmp), code).first;
+            }
+            col.build_codes[bi] = it->second;
+          }
+          if (col.entry_storage.empty()) return Status::kInvalidArgument;
+          col.entry_views.reserve(col.entry_storage.size());
+          for (const std::string& e : col.entry_storage) {
+            col.entry_views.emplace_back(e);
+          }
+        }
+        return Status::kSuccess;
+      },
+      "composite dict index build failed");
+  if (!cancel_st.ok()) return cancel_st;
+  if (!st.ok()) return Status::kSuccess;
+  release_reserved.Release();
+  if (mem_bytes != nullptr) {
+    *mem_bytes = sat_add(*mem_bytes, total_bytes);
+  }
+  jc.composite_dict_index = std::move(idx);
   return Status::kSuccess;
 }
 
@@ -7510,6 +8031,7 @@ void OocHashJoinContext::ReleaseResidentMemory() noexcept {
   FreeContainer(build_matched);
   FreeContainer(match_counts);
   dict_join_index.reset();
+  composite_dict_index.reset();
   surrogate_dim.reset();
   hash_index = PipelineJoinHashIndex();
   hybrid_p0_resident = false;
@@ -9981,6 +10503,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
       }
       RETURN_IF_FAIL(BuildDictCodeJoinIndex(ctx, jc, &build_dict_, &mem_bytes_,
                                             budget_bytes_));
+      RETURN_IF_FAIL(
+          BuildCompositeDictIndex(ctx, jc, &mem_bytes_, budget_bytes_));
       jc.resident_guard = std::move(consumer_guard_);
       MaybeBuildSurrogateDimTable(ctx, jc);
       return EmptySource("BuildComplete");
@@ -10099,6 +10623,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
   RETURN_IF_FAIL(TryBuildTupleJoinIndex(ctx, jc, mem_bytes_, budget_bytes_));
   RETURN_IF_FAIL(BuildDictCodeJoinIndex(ctx, jc, &build_dict_, &mem_bytes_,
                                         budget_bytes_));
+  RETURN_IF_FAIL(BuildCompositeDictIndex(ctx, jc, &mem_bytes_, budget_bytes_));
   jc.resident_guard = std::move(consumer_guard_);
   MaybeBuildSurrogateDimTable(ctx, jc);
   return EmptySource("BuildComplete");

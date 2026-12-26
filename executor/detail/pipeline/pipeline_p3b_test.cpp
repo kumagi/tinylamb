@@ -6799,5 +6799,181 @@ TEST(PipelineP3bTest, GroupAggR16HavingPruneAndOverflowPreservation) {
   }
 }
 
+TEST(PipelineP3bTest, SqlEngineCompositeKeyHashJoinMatchesOracleAndSpill) {
+  const std::string prefix = "p3b_comp_hj_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(prefix));
+  const ScopeExit db_cleanup([&] { db->DeleteAll(); });
+  SqlEngine eng(*db);
+  TransactionContext txn = db->BeginContext();
+  ASSERT_EQ(eng.Execute(txn,
+                        "CREATE TABLE l (id INT64, a INT64, b INT64, c INT64, "
+                        "s STRING, v INT64);")
+                .GetStatus(),
+            Status::kSuccess);
+  ASSERT_EQ(eng.Execute(txn,
+                        "CREATE TABLE r (id INT64, a INT64, b INT64, c INT64, "
+                        "s STRING, w INT64);")
+                .GetStatus(),
+            Status::kSuccess);
+  const std::array<const char*, 4> tags{"'alpha'", "'beta'", "'gamma'", "NULL"};
+  struct LRow {
+    int a, b, c, s, v;
+  };
+  struct RRow {
+    int a, b, c, s, w;
+  };
+  std::vector<LRow> lrows;
+  std::vector<RRow> rrows;
+  std::string l_sql = "INSERT INTO l VALUES ";
+  for (int i = 0; i < 160; ++i) {
+    const int la = (i % 17 == 0) ? -1 : (i % 7);
+    const int lb = (i % 19 == 0) ? -1 : (i % 5);
+    const int lc = i % 3;
+    const int ls = (i % 4 == 3) ? -1 : (i % 4);
+    lrows.push_back({la, lb, lc, ls, i * 2});
+    if (i > 0) l_sql += ", ";
+    l_sql += "(" + std::to_string(i) + "," +
+             (la < 0 ? "NULL" : std::to_string(la)) + "," +
+             (lb < 0 ? "NULL" : std::to_string(lb)) + "," + std::to_string(lc) +
+             "," + tags[i % 4] + "," + std::to_string(i * 2) + ")";
+  }
+  ASSIGN_OR_ASSERT_FAIL(QueryResult, l_ins, eng.Execute(txn, l_sql + ";"));
+  ASSERT_EQ(l_ins.AffectedRows(), 160);
+  std::string r_sql = "INSERT INTO r VALUES ";
+  for (int i = 0; i < 90; ++i) {
+    const int ra = (i % 13 == 0) ? -1 : (i % 6);
+    const int rb = (i % 23 == 0) ? -1 : (i % 4);
+    const int rc = i % 3;
+    const int rs = (i % 5 == 0) ? 3 : ((i % 4 == 3) ? -1 : (i % 4));
+    rrows.push_back({ra, rb, rc, rs, i * 3});
+    if (i > 0) r_sql += ", ";
+    r_sql += "(" + std::to_string(i) + "," +
+             (ra < 0 ? "NULL" : std::to_string(ra)) + "," +
+             (rb < 0 ? "NULL" : std::to_string(rb)) + "," + std::to_string(rc) +
+             "," + (i % 5 == 0 ? "'delta'" : tags[i % 4]) + "," +
+             std::to_string(i * 3) + ")";
+  }
+  ASSIGN_OR_ASSERT_FAIL(QueryResult, r_ins, eng.Execute(txn, r_sql + ";"));
+  ASSERT_EQ(r_ins.AffectedRows(), 90);
+  ASSERT_EQ(txn.PreCommit(), Status::kSuccess);
+
+  // Compact to TLCS so `s` is dictionary-encoded for the mixed composite path.
+  for (const std::string& tbl : {"l", "r"}) {
+    TransactionContext cctx = db->BeginContext();
+    ASSERT_EQ(db->CompactTableToTlcs(cctx, tbl, /*write_checkpoint=*/false,
+                                     /*refresh_statistics=*/false),
+              Status::kSuccess);
+    ASSERT_EQ(cctx.PreCommit(), Status::kSuccess);
+  }
+
+  // Compute exact brute-force oracle totals for all 7 queries.
+  auto eq = [](int x, int y) { return x >= 0 && y >= 0 && x == y; };
+  int64_t c0 = 0, lv0 = 0, rw0 = 0, c1 = 0, lv1 = 0, rw1 = 0, c2 = 0, lv2 = 0,
+          rw2 = 0, c3 = 0, lv3 = 0, c4 = 0, lv4 = 0, c5 = 0, lv5 = 0, rw5 = 0,
+          c6 = 0, lv6 = 0;
+  for (const auto& l : lrows) {
+    bool hit_ab = false, hit_as = false;
+    for (const auto& r : rrows) {
+      if (eq(l.a, r.a) && eq(l.b, r.b)) {
+        hit_ab = true;
+        ++c0;
+        lv0 += l.v;
+        rw0 += r.w;
+        ++c1;
+        lv1 += l.v;
+        rw1 += r.w;
+        if (eq(l.c, r.c)) {
+          ++c2;
+          lv2 += l.v;
+          rw2 += r.w;
+        }
+      }
+      if (eq(l.a, r.a) && eq(l.s, r.s)) {
+        hit_as = true;
+        ++c5;
+        lv5 += l.v;
+        rw5 += r.w;
+        ++c6;
+        lv6 += l.v;
+      }
+    }
+    if (!hit_ab) {
+      ++c1;
+      lv1 += l.v;
+    }
+    if (hit_ab) {
+      ++c3;
+      lv3 += l.v;
+    } else {
+      ++c4;
+      lv4 += l.v;
+    }
+    if (!hit_as) {
+      ++c6;
+      lv6 += l.v;
+    }
+  }
+  const std::vector<std::pair<std::string, std::vector<int64_t>>> cases{
+      {"SELECT COUNT(*), SUM(l.v), SUM(r.w) FROM l INNER JOIN r ON l.a = r.a "
+       "AND l.b = r.b;",
+       {c0, lv0, rw0}},
+      {"SELECT COUNT(*), SUM(l.v), SUM(r.w) FROM l LEFT JOIN r ON l.a = r.a "
+       "AND l.b = r.b;",
+       {c1, lv1, rw1}},
+      {"SELECT COUNT(*), SUM(l.v), SUM(r.w) FROM l INNER JOIN r ON l.a = r.a "
+       "AND l.b = r.b AND l.c = r.c;",
+       {c2, lv2, rw2}},
+      {"SELECT COUNT(*), SUM(l.v) FROM l WHERE EXISTS (SELECT 1 FROM r WHERE "
+       "l.a = r.a AND l.b = r.b);",
+       {c3, lv3}},
+      {"SELECT COUNT(*), SUM(l.v) FROM l WHERE NOT EXISTS (SELECT 1 FROM r "
+       "WHERE l.a = r.a AND l.b = r.b);",
+       {c4, lv4}},
+      {"SELECT COUNT(*), SUM(l.v), SUM(r.w) FROM l INNER JOIN r ON l.a = r.a "
+       "AND l.s = r.s;",
+       {c5, lv5, rw5}},
+      {"SELECT COUNT(*), SUM(l.v) FROM l LEFT JOIN r ON l.a = r.a AND l.s = "
+       "r.s;",
+       {c6, lv6}},
+  };
+  for (const char* tier : {"A", "D"}) {
+    const ScopedEnvVar te("TINYLAMB_JIT_TIER", tier);
+    const ScopedEnvVar se("TINYLAMB_JIT_SYNC", "1");
+    TransactionContext ro = db->BeginContext();
+    for (const auto& [q, want] : cases) {
+      ASSIGN_OR_ASSERT_FAIL(QueryResult, qr, eng.Execute(ro, q));
+      const auto rows = qr.Collect();
+      ASSERT_EQ(rows.size(), 1U) << q << " tier=" << tier;
+      for (size_t k = 0; k < want.size(); ++k) {
+        EXPECT_EQ(rows[0][k].value.int_value, want[k])
+            << q << " tier=" << tier << " col=" << k;
+      }
+    }
+  }
+  if (JitInt64Kernels::Available()) {
+    const ScopedEnvVar se("TINYLAMB_JIT_SYNC", "1");
+    TransactionContext ro = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        QueryResult, ex,
+        eng.Execute(ro,
+                    "EXPLAIN ANALYZE SELECT SUM(l.v), SUM(r.w) FROM l INNER "
+                    "JOIN r ON l.a = r.a AND l.b = r.b;"));
+    std::string dump;
+    for (const Row& row : ex.Collect()) dump += row.ToString() + "\n";
+    EXPECT_NE(dump.find("ht_probe_llvm_rows="), std::string::npos) << dump;
+  }
+  {
+    const ScopedEnvVar sp("TINYLAMB_FORCE_SPILL", "1");
+    TransactionContext ro = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(QueryResult, qr, eng.Execute(ro, cases[0].first));
+    const auto spilled = qr.Collect();
+    ASSERT_EQ(spilled.size(), 1U);
+    EXPECT_EQ(spilled[0][0].value.int_value, c0);
+    EXPECT_EQ(spilled[0][1].value.int_value, lv0);
+    EXPECT_EQ(spilled[0][2].value.int_value, rw0);
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

@@ -1220,7 +1220,9 @@ struct OocHashJoinContext {
   // compare or BuildPaxDictCodeRemap on TileEncoding::kDict probes.
   struct DictCodeJoinIndex;
   struct DictJoinRemapCache;
+  struct CompositeDictIndex;
   std::shared_ptr<const DictCodeJoinIndex> dict_join_index;
+  std::shared_ptr<const CompositeDictIndex> composite_dict_index;
   // Indexed by chain head. Reserving the optional counts must never
   // displace the resident join itself.
   std::vector<uint32_t> match_counts;

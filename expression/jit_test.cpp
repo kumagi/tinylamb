@@ -24337,20 +24337,21 @@ TEST(JitTest, EncodedStageDefaultsTierAAndVectorizesMultiConjunctFastLanes) {
   fastlanes::PackTile1024U64(d2.data(), 10, p2.data());
 
   // c0 >= l0 AND c0 < l1 AND c1 < l2 AND c2 >= l3 (scan_filter_agg shape).
-  LambScalar prog({{K::kInput, 0, 0, BO::kAdd, ValueType::kInt64},
-                   {K::kInput, 1, 0, BO::kAdd, ValueType::kInt64},
-                   {K::kInput, 2, 0, BO::kAdd, ValueType::kInt64},
-                   {K::kFrameSlot, 0, 0, BO::kAdd, ValueType::kInt64},
-                   {K::kFrameSlot, 1, 0, BO::kAdd, ValueType::kInt64},
-                   {K::kFrameSlot, 2, 0, BO::kAdd, ValueType::kInt64},
-                   {K::kFrameSlot, 3, 0, BO::kAdd, ValueType::kInt64},
-                   {K::kBinary, 0, 3, BO::kGreaterThanEquals, ValueType::kInt64},
-                   {K::kBinary, 0, 4, BO::kLessThan, ValueType::kInt64},
-                   {K::kBinary, 1, 5, BO::kLessThan, ValueType::kInt64},
-                   {K::kBinary, 2, 6, BO::kGreaterThanEquals, ValueType::kInt64},
-                   {K::kBinary, 7, 8, BO::kAnd, ValueType::kInt64},
-                   {K::kBinary, 11, 9, BO::kAnd, ValueType::kInt64},
-                   {K::kBinary, 12, 10, BO::kAnd, ValueType::kInt64}});
+  LambScalar prog(
+      {{K::kInput, 0, 0, BO::kAdd, ValueType::kInt64},
+       {K::kInput, 1, 0, BO::kAdd, ValueType::kInt64},
+       {K::kInput, 2, 0, BO::kAdd, ValueType::kInt64},
+       {K::kFrameSlot, 0, 0, BO::kAdd, ValueType::kInt64},
+       {K::kFrameSlot, 1, 0, BO::kAdd, ValueType::kInt64},
+       {K::kFrameSlot, 2, 0, BO::kAdd, ValueType::kInt64},
+       {K::kFrameSlot, 3, 0, BO::kAdd, ValueType::kInt64},
+       {K::kBinary, 0, 3, BO::kGreaterThanEquals, ValueType::kInt64},
+       {K::kBinary, 0, 4, BO::kLessThan, ValueType::kInt64},
+       {K::kBinary, 1, 5, BO::kLessThan, ValueType::kInt64},
+       {K::kBinary, 2, 6, BO::kGreaterThanEquals, ValueType::kInt64},
+       {K::kBinary, 7, 8, BO::kAnd, ValueType::kInt64},
+       {K::kBinary, 11, 9, BO::kAnd, ValueType::kInt64},
+       {K::kBinary, 12, 10, BO::kAnd, ValueType::kInt64}});
   prog.SyncSlotCounts();
   const std::array<StageProgram::EncodedReadSpec, 3> specs{{
       {.kind = EK::kForBp,
@@ -24380,8 +24381,8 @@ TEST(JitTest, EncodedStageDefaultsTierAAndVectorizesMultiConjunctFastLanes) {
   IrDumpCapture dump;
   const auto stg = JitEncodedStage::Compile(prog, specs, /*is_filter=*/true);
   ASSERT_TRUE(stg.has_value());
-  EXPECT_TRUE(JitEncodedStage::Lookup(prog, specs, /*is_filter=*/true)
-                  .has_value());
+  EXPECT_TRUE(
+      JitEncodedStage::Lookup(prog, specs, /*is_filter=*/true).has_value());
   std::vector<uint32_t> got(kRows), want(kRows);
   size_t got_n = 0, want_n = 0;
   ASSERT_TRUE(stg->Run(cols, lits.data(), nullptr, kRows, got.data(), nullptr,
@@ -24446,9 +24447,8 @@ TEST(JitTest, HtProbeDirectFusedRingAndStarStepDirectPrefetchAndAliasScope) {
       }
     }
     constexpr int64_t kMin = -50;
-    for (const size_t cnt :
-         {size_t{0}, size_t{1}, size_t{2}, size_t{3}, size_t{4}, size_t{5},
-          size_t{137}}) {
+    for (const size_t cnt : {size_t{0}, size_t{1}, size_t{2}, size_t{3},
+                             size_t{4}, size_t{5}, size_t{137}}) {
       std::vector<int64_t> keys(cnt + 3U);
       for (size_t i = 0; i < keys.size(); ++i) {
         keys[i] = (i % 7U == 0U)
@@ -24512,6 +24512,231 @@ TEST(JitTest, HtProbeDirectFusedRingAndStarStepDirectPrefetchAndAliasScope) {
       for (size_t i = 0; i < jn; ++i) {
         EXPECT_EQ(js[i], cs[i]);
         if (!anti) EXPECT_EQ(jb[i], cb[i]);
+      }
+    }
+  }
+}
+
+TEST(JitTest, HtProbeCompositeU128MultiInt64AndDictCodeParity) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using K = JitHtProbeStage::Kernel;
+  using M = JitHtProbeStage::CompositeMode;
+  using CCol = JitHtProbeStage::CompositeKeyCol;
+  constexpr uint32_t kNil = UINT32_MAX;
+  const ScopedEnvVar sync_env("TINYLAMB_JIT_SYNC", "1");
+
+  // Build a small salted tuple table with 32-byte rows holding:
+  //   off 0: int64 k0, off 8: int64 k1, off 16: int64 k2, dict code in
+  //   `bcodes`.
+  // Includes duplicates (1:N chain) and a deliberate bucket/salt collision.
+  const std::vector<std::string_view> bdict{"alpha", "beta", "gamma"};
+  std::vector<uint64_t> dhash(bdict.size());
+  for (size_t i = 0; i < bdict.size(); ++i) dhash[i] = HashBytes64(bdict[i]);
+
+  struct BRow {
+    int64_t k0, k1, k2;
+    uint32_t d;
+  };
+  const std::vector<BRow> brows{
+      {1, 10, 100, 0}, {1, 10, 100, 0}, {2, 20, 200, 1}, {3, 30, 300, 2},
+      {1, 20, 100, 1}, {4, 40, 400, 0}, {-5, 0, 9, 2},
+  };
+  const size_t bn = brows.size();
+  std::vector<uint8_t> rbuf(bn * 24 + 8, 0);
+  std::vector<const uint8_t*> bptrs(bn);
+  std::vector<uint32_t> bcodes(bn);
+  for (size_t i = 0; i < bn; ++i) {
+    // Shift by 1 byte to exercise unaligned tuple loads.
+    uint8_t* p = rbuf.data() + i * 24 + 1;
+    bptrs[i] = p;
+    std::memcpy(p + 0, &brows[i].k0, 8);
+    std::memcpy(p + 8, &brows[i].k1, 8);
+    std::memcpy(p + 16, &brows[i].k2, 8);
+    bcodes[i] = brows[i].d;
+  }
+  auto build_ht = [&](size_t mask, auto hash_fn) {
+    std::vector<uint32_t> heads(mask + 1, kNil), next(bn, kNil);
+    std::vector<uint16_t> salt(bn, 0);
+    for (uint32_t i = 0; i < bn; ++i) {
+      const uint64_t h = hash_fn(i);
+      salt[i] = HashSpec::Salt16(h);
+      const size_t b = h & mask;
+      next[i] = heads[b];
+      heads[b] = i;
+    }
+    return std::tuple{heads, next, salt};
+  };
+
+  constexpr size_t kP = 12;
+  const std::array<int64_t, kP> pk0{1, 2, 1, 9, 3, -5, 1, 4, 2, 99, 1, 3};
+  const std::array<int64_t, kP> pk1{10, 20, 20, 9, 30, 0,
+                                    10, 40, 20, 1, 99, 30};
+  const std::array<int64_t, kP> pk2{100, 200, 100, 9, 300, 9,
+                                    100, 400, 999, 1, 100, 300};
+  const uint64_t n0 = (uint64_t{1} << 6);
+  const uint64_t n1 = (uint64_t{1} << 10);
+  const std::array<uint32_t, 8> sel{0, 1, 2, kNullRowIndex, 4, 5, 6, 3};
+  // Probe dict: 0->"gamma" (2), 1->"missing" (kNil), 2->"alpha" (0), 3->"beta"
+  const std::array<uint32_t, 4> remap{2, kNil, 0, 1};
+  const std::array<uint8_t, kP> pd8{2, 3, 3, 1, 0, 0, 2, 2, 1, 1, 1, 0};
+
+  // Verify !alias.scope and @llvm.prefetch on Tier A for all 3 kernels.
+  {
+    (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
+    IrDumpCapture dump;
+    const auto ku = JitHtProbeStage::Acquire(K::kTupleU128);
+    const auto km = JitHtProbeStage::Acquire(K::kTupleMultiInt64);
+    const auto kc = JitHtProbeStage::Acquire(K::kTupleComposite);
+    ASSERT_TRUE(ku && km && kc);
+    for (const char* pfx :
+         {"tinylamb_ht_probe_u128-", "tinylamb_ht_probe_multi_i64-",
+          "tinylamb_ht_probe_composite-"}) {
+      const auto irs = dump.ReadMatching(pfx, ".ll");
+      ASSERT_FALSE(irs.empty()) << pfx;
+      EXPECT_NE(irs.back().find("!alias.scope"), std::string::npos) << pfx;
+      EXPECT_NE(irs.back().find("@llvm.prefetch"), std::string::npos) << pfx;
+    }
+    // Out-of-range dict code returns SIZE_MAX.
+    auto [ch, cn, cs] = build_ht(15, [&](uint32_t i) {
+      return HashCombine64(dhash[brows[i].d], HashInt64(brows[i].k0));
+    });
+    const uint8_t bad_code = 4;
+    const CCol cols[2]{
+        {1, &bad_code, nullptr, remap.data(), 4, 0, dhash.data(),
+         bcodes.data()},
+        {8, pk0.data(), nullptr, nullptr, 0, 0, nullptr, nullptr},
+    };
+    uint32_t op = 0, ob = 0;
+    size_t cc = 0;
+    EXPECT_EQ(kc->ProbeTupleComposite(
+                  M::kInner, ch.data(), cn.data(), cs.data(), bptrs.data(), 15,
+                  cols, 2, nullptr, 0, 1, &op, &ob, nullptr, nullptr, &cc),
+              SIZE_MAX);
+  }
+
+  for (const char* tier : {"A", "B", "D"}) {
+    const ScopedEnvVar te("TINYLAMB_JIT_TIER", tier);
+    const auto ku = JitHtProbeStage::Acquire(K::kTupleU128);
+    const auto km = JitHtProbeStage::Acquire(K::kTupleMultiInt64);
+    const auto kc = JitHtProbeStage::Acquire(K::kTupleComposite);
+    ASSERT_TRUE(ku && km && kc) << tier;
+
+    // 1. kTupleU128 (both small mask=3 with collisions and large mask=4095).
+    for (const size_t mask : {size_t{3}, size_t{4095}}) {
+      auto [h, nx, s] = build_ht(mask, [&](uint32_t i) {
+        return HashCombine64(HashInt64(brows[i].k0), HashInt64(brows[i].k1));
+      });
+      for (const M mode :
+           {M::kInner, M::kSemi, M::kAnti, M::kNullAwareAnti, M::kProbeOuter}) {
+        const bool pair = mode == M::kInner || mode == M::kProbeOuter;
+        std::array<uint32_t, kP> jp{}, jb{}, jcp{}, jcn{}, rp{}, rb{}, rcp{},
+            rcn{};
+        size_t jcc = 0, rcc = 0;
+        const size_t jn = ku->ProbeTupleU128(
+            mode, h.data(), nx.data(), s.data(), bptrs.data(), mask, 0, 8,
+            pk0.data(), &n0, pk1.data(), &n1, sel.data(), 0, sel.size(),
+            jp.data(), pair ? jb.data() : nullptr, pair ? jcp.data() : nullptr,
+            pair ? jcn.data() : nullptr, pair ? &jcc : nullptr);
+        const size_t rn = km->ProbeTupleU128(
+            mode, h.data(), nx.data(), s.data(), bptrs.data(), mask, 0, 8,
+            pk0.data(), &n0, pk1.data(), &n1, sel.data(), 0, sel.size(),
+            rp.data(), pair ? rb.data() : nullptr, pair ? rcp.data() : nullptr,
+            pair ? rcn.data() : nullptr, pair ? &rcc : nullptr);
+        ASSERT_EQ(jn, rn) << tier << " mask=" << mask;
+        EXPECT_EQ(std::vector(jp.begin(), jp.begin() + jn),
+                  std::vector(rp.begin(), rp.begin() + rn));
+        if (pair) {
+          EXPECT_EQ(std::vector(jb.begin(), jb.begin() + jn),
+                    std::vector(rb.begin(), rb.begin() + rn));
+          ASSERT_EQ(jcc, rcc);
+          EXPECT_EQ(std::vector(jcp.begin(), jcp.begin() + jcc),
+                    std::vector(rcp.begin(), rcp.begin() + rcc));
+          EXPECT_EQ(std::vector(jcn.begin(), jcn.begin() + jcc),
+                    std::vector(rcn.begin(), rcn.begin() + rcc));
+        }
+      }
+    }
+
+    // 2. kTupleMultiInt64 (3 keys).
+    {
+      auto [h, nx, s] = build_ht(3, [&](uint32_t i) {
+        return HashCombine64(
+            HashCombine64(HashInt64(brows[i].k0), HashInt64(brows[i].k1)),
+            HashInt64(brows[i].k2));
+      });
+      const std::array<uint32_t, 3> offs{0, 8, 16};
+      const std::array<const int64_t*, 3> cols{pk0.data(), pk1.data(),
+                                               pk2.data()};
+      const std::array<const uint64_t*, 3> nms{&n0, &n1, nullptr};
+      for (const M mode :
+           {M::kInner, M::kSemi, M::kAnti, M::kNullAwareAnti, M::kProbeOuter}) {
+        const bool pair = mode == M::kInner || mode == M::kProbeOuter;
+        std::array<uint32_t, kP> jp{}, jb{}, jcp{}, jcn{}, rp{}, rb{}, rcp{},
+            rcn{};
+        size_t jcc = 0, rcc = 0;
+        const size_t jn = km->ProbeTupleMultiInt64(
+            mode, h.data(), nx.data(), s.data(), bptrs.data(), 3, 3,
+            offs.data(), cols.data(), nms.data(), nullptr, 0, kP, jp.data(),
+            pair ? jb.data() : nullptr, pair ? jcp.data() : nullptr,
+            pair ? jcn.data() : nullptr, pair ? &jcc : nullptr);
+        const size_t rn = ku->ProbeTupleMultiInt64(
+            mode, h.data(), nx.data(), s.data(), bptrs.data(), 3, 3,
+            offs.data(), cols.data(), nms.data(), nullptr, 0, kP, rp.data(),
+            pair ? rb.data() : nullptr, pair ? rcp.data() : nullptr,
+            pair ? rcn.data() : nullptr, pair ? &rcc : nullptr);
+        ASSERT_EQ(jn, rn) << tier;
+        EXPECT_EQ(std::vector(jp.begin(), jp.begin() + jn),
+                  std::vector(rp.begin(), rp.begin() + rn));
+        if (pair) {
+          EXPECT_EQ(std::vector(jb.begin(), jb.begin() + jn),
+                    std::vector(rb.begin(), rb.begin() + rn));
+          EXPECT_EQ(jcc, rcc);
+        }
+      }
+    }
+
+    // 3. kTupleComposite (dict-code + int64, incl. ('missing', NULL) for
+    //    kNullAwareAnti at row 10!).
+    {
+      auto [h, nx, s] = build_ht(7, [&](uint32_t i) {
+        return HashCombine64(dhash[brows[i].d], HashInt64(brows[i].k1));
+      });
+      const CCol cols[2]{
+          {1, pd8.data(), nullptr, remap.data(), 4, 0, dhash.data(),
+           bcodes.data()},
+          {8, pk1.data(), &n1, nullptr, 0, 8, nullptr, nullptr},
+      };
+      for (const M mode :
+           {M::kInner, M::kSemi, M::kAnti, M::kNullAwareAnti, M::kProbeOuter}) {
+        const bool pair = mode == M::kInner || mode == M::kProbeOuter;
+        std::array<uint32_t, kP> jp{}, jb{}, jcp{}, jcn{}, rp{}, rb{}, rcp{},
+            rcn{};
+        size_t jcc = 0, rcc = 0;
+        const size_t jn = kc->ProbeTupleComposite(
+            mode, h.data(), nx.data(), s.data(), bptrs.data(), 7, cols, 2,
+            nullptr, 0, kP, jp.data(), pair ? jb.data() : nullptr,
+            pair ? jcp.data() : nullptr, pair ? jcn.data() : nullptr,
+            pair ? &jcc : nullptr);
+        const size_t rn = ku->ProbeTupleComposite(
+            mode, h.data(), nx.data(), s.data(), bptrs.data(), 7, cols, 2,
+            nullptr, 0, kP, rp.data(), pair ? rb.data() : nullptr,
+            pair ? rcp.data() : nullptr, pair ? rcn.data() : nullptr,
+            pair ? &rcc : nullptr);
+        ASSERT_EQ(jn, rn) << tier << " mode=" << static_cast<int>(mode);
+        EXPECT_EQ(std::vector(jp.begin(), jp.begin() + jn),
+                  std::vector(rp.begin(), rp.begin() + rn));
+        if (pair) {
+          EXPECT_EQ(std::vector(jb.begin(), jb.begin() + jn),
+                    std::vector(rb.begin(), rb.begin() + rn));
+          EXPECT_EQ(jcc, rcc);
+        }
+        if (mode == M::kNullAwareAnti) {
+          // Row 10 is ('missing', NULL) -> must be excluded by kNullAwareAnti!
+          const std::vector<uint32_t> got(jp.begin(), jp.begin() + jn);
+          EXPECT_EQ(std::ranges::find(got, 10U), got.end()) << tier;
+          // Row 3 is ('missing', 9) -> must be included!
+          EXPECT_NE(std::ranges::find(got, 3U), got.end()) << tier;
+        }
       }
     }
   }

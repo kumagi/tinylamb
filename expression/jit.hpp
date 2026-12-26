@@ -381,9 +381,31 @@ class JitHtProbeStage {
     kStarStepDirect = 9,
     kStarStepBitset = 10,
     kStarStepSingleton = 11,
-    kCount = 12,
+    kTupleU128 = 12,
+    kTupleMultiInt64 = 13,
+    kTupleComposite = 14,
+    kCount = 15,
   };
   static constexpr size_t kKernelCount = static_cast<size_t>(Kernel::kCount);
+  static constexpr size_t kMaxCompositeKeys = 16;
+
+  enum class CompositeMode : uint8_t {
+    kInner = 0,
+    kSemi = 1,
+    kAnti = 2,
+    kNullAwareAnti = 3,
+    kProbeOuter = 4,
+  };
+  struct CompositeKeyCol {
+    uint8_t code_bytes{8};
+    const void* data{nullptr};
+    const uint64_t* null_bm{nullptr};
+    const uint32_t* remap{nullptr};
+    uint32_t dict_size{0};
+    uint32_t build_offset{0};
+    const uint64_t* dict_hashes{nullptr};
+    const uint32_t* build_codes{nullptr};
+  };
   static constexpr size_t kPrefetchMinMask = 4095;  // 64 KiB of slots
   static constexpr size_t kPrefetchRows = 16;
 
@@ -474,6 +496,35 @@ class JitHtProbeStage {
       const uint64_t* key_nulls, const uint32_t* key_row_map,
       const uint16_t* active_in, size_t count, bool invert_anti,
       uint16_t* out_surv_pos, uint32_t* out_build_row) const noexcept;
+  // P2-1 composite-key probes over salted open-chaining tuple tables
+  // (`tuple_ht_heads`/`next`/`salt`/`build_tuple_ptrs`):
+  //  - `ProbeTupleU128`: 2-column 64-bit integer/date/time (`u128` packed)
+  //  - `ProbeTupleMultiInt64`: 1..kMaxCompositeKeys integer/date/time columns
+  //  - `ProbeTupleComposite`: mixed 8B integer + 1/2/4B dict-code columns
+  //    (returns `SIZE_MAX` on an out-of-range dict code).
+  [[nodiscard]] size_t ProbeTupleU128(
+      CompositeMode mode, const uint32_t* heads, const uint32_t* next,
+      const uint16_t* salt, const uint8_t* const* build_ptrs, size_t mask,
+      uint32_t off0, uint32_t off1, const int64_t* col0, const uint64_t* null0,
+      const int64_t* col1, const uint64_t* null1, const uint32_t* sel,
+      size_t begin, size_t count, uint32_t* out_probe, uint32_t* out_build,
+      uint32_t* out_cont_probe, uint32_t* out_cont_next,
+      size_t* out_cont_count) const noexcept;
+  [[nodiscard]] size_t ProbeTupleMultiInt64(
+      CompositeMode mode, const uint32_t* heads, const uint32_t* next,
+      const uint16_t* salt, const uint8_t* const* build_ptrs, size_t mask,
+      uint32_t num_keys, const uint32_t* build_offsets,
+      const int64_t* const* cols, const uint64_t* const* nulls,
+      const uint32_t* sel, size_t begin, size_t count, uint32_t* out_probe,
+      uint32_t* out_build, uint32_t* out_cont_probe, uint32_t* out_cont_next,
+      size_t* out_cont_count) const noexcept;
+  [[nodiscard]] size_t ProbeTupleComposite(
+      CompositeMode mode, const uint32_t* heads, const uint32_t* next,
+      const uint16_t* salt, const uint8_t* const* build_ptrs, size_t mask,
+      const CompositeKeyCol* key_cols, uint32_t num_keys, const uint32_t* sel,
+      size_t begin, size_t count, uint32_t* out_probe, uint32_t* out_build,
+      uint32_t* out_cont_probe, uint32_t* out_cont_next,
+      size_t* out_cont_count) const noexcept;
 
   // 1-GPR descriptor ABI of the probe/build stages (zero stack args).
   using DescRetFn = uint64_t (*)(const void*);
