@@ -140,39 +140,17 @@ bool CodegenBuilder::EmitGroupedAggSoa(span<const JitGroupAggSpec> specs,
   // commits to `state_buf` (tile-atomic with zero pre-scan passes). Word
   // `count_word` of a slot is its tile row count. `inline_mask` picks the
   // TwoSum or the K5b window for each lazy SUM(DOUBLE) at compile time.
-  using Slot = SoaAggSlot;
-  vector<Slot> slots(specs.size());
-  size_t stride = 0;
-  size_t num_k5b = 0;
-  size_t num_inl = 0;
-  size_t col_ptrs = 0;
-  bool any_nullable = false;
-  bool any_dec64 = false;
-  for (size_t a = 0; a < specs.size(); ++a) {
-    const auto& sp = specs[a];
-    any_dec64 |= IsDec64SumSpec(sp);
-    Slot& s = slots[a];
-    s.off = stride;
-    if (sp.kind == Agg::kSumDouble) {
-      s.count_word = 3;  // l0, l1, l2, count | nnz << 32
-      s.inline_sum = sp.lazy_exact_f64 && ((inline_mask >> a) & 1U) != 0U;
-      s.window_sum = !s.inline_sum;
-      ++(s.inline_sum ? num_inl : num_k5b);
-      if (s.window_sum) ++col_ptrs;  // w0
-    } else if (sp.kind == Agg::kSumInt64) {
-      s.count_word = 2;
-    } else if (IsAggExtreme(sp.kind)) {
-      s.count_word = 1;
-    } else if (ReadsAggValue(sp.kind)) {
-      return false;
-    }
-    stride += s.count_word + 1U;
-    if (ReadsAggValue(sp.kind)) ++col_ptrs;
-    if (sp.nullable && sp.kind != Agg::kCountStar) {
-      any_nullable = true;
-      ++col_ptrs;
-    }
-  }
+  vector<SoaAggSlot> slots(specs.size());
+  const SoaSlotLayout sl = BuildSoaAggSlots(
+      specs.size(), [&](size_t a) -> const auto& { return specs[a]; },
+      inline_mask, slots.data());
+  if (!sl.ok) return false;
+  const size_t stride = sl.stride;
+  const size_t num_k5b = sl.num_k5b;
+  const size_t num_inl = sl.num_inl;
+  const size_t col_ptrs = sl.col_ptrs;
+  const bool any_nullable = sl.any_nullable;
+  const bool any_dec64 = sl.any_dec64;
 
   LFn* fn =
       OpenGroupAggFn(fn_name, sizeof(JitInt64Kernels::Impl::GroupAggSoaDesc),
@@ -186,10 +164,7 @@ bool CodegenBuilder::EmitGroupedAggSoa(span<const JitGroupAggSpec> specs,
   BB* bail_bb = u.BB(fn, "soa.bail");
   BB* oom_bb = num_k5b > 0U ? u.BB(fn, "soa.oom") : nullptr;
   auto bail_if = [&](Val* bad, const char* tag) {
-    BB* ok = u.BB(fn, tag);
-    CBr(u, bad->getType()->isVectorTy() ? u.b.CreateOrReduce(bad) : bad,
-        bail_bb, ok, u.UnlikelyWeights());
-    SetIP(u, ok);
+    EmitBailIf(fn, bad, bail_bb, tag);
   };
   bail_if(u.Eq(count, u.I64(0)), "soa.body");
 
@@ -278,79 +253,50 @@ bool CodegenBuilder::EmitGroupedAggSoa(span<const JitGroupAggSpec> specs,
                  ? u.b.CreateExtractElement(v, u.I64(k))
                  : v;
     };
-    auto word = [&](size_t w) {
-      return Gep(u, u.i64, group, u.I64(slots[a].off + w));
-    };
-    auto bump = [&](size_t w, Val* delta) {
-      Val* p = word(w);
-      u.Store(u.Add(u.Load(u.i64, p), delta), p);
-    };
-    const Agg kind = specs[a].kind;
     if (slots[a].window_sum) {
-      bump(0, lane(x.k5b.l0));
-      bump(1, lane(x.k5b.l1));
-      bump(2, lane(x.k5b.l2));
-      bump(3, lane(x.meta));
+      const K5bWindowState sk{lane(x.k5b.l0), lane(x.k5b.l1), lane(x.k5b.l2)};
+      EmitSoaSlotUpdate(fn, group, slots[a], specs[a].kind, nullptr, nullptr,
+                        &sk, lane(x.meta), bail_bb, "soa.sum");
       return;
     }
-    Val *valid = lane(x.valid), *raw = lane(x.raw);
-    Val* one = valid ? u.Z64(valid) : u.I64(1);
-    if (kind == Agg::kSumInt64) {
-      Val* p = word(0);
-      const llvm::Align kAlign(alignof(int64_t));
-      Val* sum = u.b.CreateAdd(
-          u.b.CreateAlignedLoad(u.i128, p, kAlign),
-          u.b.CreateSExt(valid ? u.Sel(valid, raw, u.I64(0)) : raw, u.i128));
-      u.b.CreateAlignedStore(sum, p, kAlign);
-    } else if (IsAggExtreme(kind)) {
-      Val* cur = u.Load(u.i64, word(0));
-      Val* take = u.Or(u.Eq(u.Load(u.i64, word(1)), u.I64(0)),
-                       EmitExtremeBetter(u, kind, raw, cur));
-      u.Store(u.Sel(valid ? u.And(valid, take) : take, raw, cur), word(0));
-    } else if (slots[a].inline_sum) {
-      BB* done = valid ? u.BB(fn, "soa.sum.d") : nullptr;
-      if (valid) {
-        BB* add = u.BB(fn, "soa.sum");
-        CBr(u, valid, add, done, u.LikelyWeights());
-        SetIP(u, add);
-      }
-      const auto [sum, exact] =
-          EmitInlineSumStep(u, u.Load(u.i64, word(0)), raw, nullptr);
-      bail_if(u.Not(exact), "soa.sum.ok");
-      u.Store(sum, word(0));
-      bump(3, u.I64(1));
-      if (done != nullptr) {
-        Br(u, done);
-        SetIP(u, done);
-      }
-      return;
-    }
-    bump(slots[a].count_word, one);
+    EmitSoaSlotUpdate(fn, group, slots[a], specs[a].kind, lane(x.valid),
+                      lane(x.raw), nullptr, nullptr, bail_bb, "soa.sum");
   };
   // Every batch reads its aggregates for `width` rows and then scatters them
   // lane by lane, so only one batch's vectors are live at a time.
+  static constexpr array<StageProgram::Op, 2> kSoaOps{
+      StageProgram::Op{.kind = StageProgram::OpKind::kHtUpsertHit},
+      StageProgram::Op{.kind = StageProgram::OpKind::kAggUpdate},
+  };
   auto accumulate = [&](unsigned width, Val* begin, Val* end, const char* tag,
                         span<const vector<size_t>> batches) {
-    EmitLoopRegion(width, fn, begin, end, {}, tag,
-                   [&](Val* j, const auto&) -> vector<Val*> {
-                     Val* row = folded_offset ? j : u.Add(offset, j);
-                     Val* gid = EmitLaneLoad(width, u.i32, gids, j);
-                     Val* only = width == 1U ? scratch_of(u.Z64(gid)) : nullptr;
-                     for (const auto& batch : batches) {
-                       vector<Lanes> x;
-                       for (const size_t a : batch)
-                         x.push_back(read(a, width, row));
-                       for (unsigned k = 0; k < width; ++k) {
-                         Val* group =
-                             only ? only
-                                  : scratch_of(u.Z64(u.b.CreateExtractElement(
-                                        gid, u.I64(k))));
-                         for (size_t i = 0; i < batch.size(); ++i)
-                           commit(batch[i], x[i], k, group);
-                       }
-                     }
-                     return {};
-                   });
+    EmitRegion(
+        width, fn, kSoaOps, begin, end, {}, tag,
+        RegionHooks{
+            .begin = [&](RegionValueEnv& env) {
+              env.row = folded_offset ? env.lane : u.Add(offset, env.lane);
+            },
+            .ht_upsert_hit = [&](const StageProgram::Op&, RegionValueEnv& env) {
+              env.gid = EmitLaneLoad(width, u.i32, gids, env.lane);
+              env.group_ptr =
+                  width == 1U ? scratch_of(u.Z64(env.gid)) : nullptr;
+            },
+            .agg_update = [&](const StageProgram::Op&, RegionValueEnv& env) {
+              for (const auto& batch : batches) {
+                vector<Lanes> x;
+                for (const size_t a : batch)
+                  x.push_back(read(a, width, env.row));
+                for (unsigned k = 0; k < width; ++k) {
+                  Val* group = env.group_ptr
+                                   ? env.group_ptr
+                                   : scratch_of(u.Z64(u.b.CreateExtractElement(
+                                         env.gid, u.I64(k))));
+                  for (size_t i = 0; i < batch.size(); ++i)
+                    commit(batch[i], x[i], k, group);
+                }
+              }
+            },
+        });
   };
   if (hoist_col_ptrs) {
     vector<vector<size_t>> singles;
@@ -369,24 +315,14 @@ bool CodegenBuilder::EmitGroupedAggSoa(span<const JitGroupAggSpec> specs,
     // 1 K5b window per chunk) inside L1-resident tiles over `soa_buf` scratch
     // so every inner loop has hoisted column pointers (0 invariant reloads) and
     // low register pressure while remaining atomic on bailout before Phase 3.
-    vector<vector<size_t>> chunks;
-    size_t cur_ptrs = 0;
-    for (size_t a = 0; a < specs.size(); ++a) {
-      const size_t ap = size_t{cols.HasNulls(a)} +
-                        size_t{ReadsAggValue(specs[a].kind)} +
-                        size_t{slots[a].window_sum};
-      if (slots[a].window_sum) {
-        chunks.push_back({a});
-        cur_ptrs = 3U;
-        continue;
-      }
-      if (chunks.empty() || cur_ptrs + ap > 3U) {
-        chunks.emplace_back();
-        cur_ptrs = 0;
-      }
-      chunks.back().push_back(a);
-      cur_ptrs += ap;
-    }
+    const vector<vector<size_t>> chunks = PlanAggPointerChunks(
+        specs.size(), 3U,
+        [&](size_t a) {
+          return size_t{cols.HasNulls(a)} +
+                 size_t{ReadsAggValue(specs[a].kind)} +
+                 size_t{slots[a].window_sum};
+        },
+        [&](size_t a) { return slots[a].window_sum; });
     constexpr uint32_t kSoaTileRows = 256U;
     EmitTiledLoopRegion(
         fn, u.I64(0), count, kSoaTileRows, {}, "soa.tile",
@@ -572,18 +508,13 @@ bool CodegenBuilder::EmitGroupedAggStage(span<const JitGroupAggSpec> specs,
     // Wide non-fallible aggregate list: split into <= 3 column-pointer chunks
     // inside L1-resident tiles over `gids[]` after verifying tile-level count
     // headroom (zero invariant reloads inside inner loops, low GPR pressure).
-    vector<vector<size_t>> chunks;
-    size_t cur_ptrs = 0;
-    for (size_t a = 0; a < specs.size(); ++a) {
-      const size_t ap =
-          size_t{cols.HasNulls(a)} + size_t{ReadsAggValue(specs[a].kind)};
-      if (chunks.empty() || cur_ptrs + ap > 3U) {
-        chunks.emplace_back();
-        cur_ptrs = 0;
-      }
-      chunks.back().push_back(a);
-      cur_ptrs += ap;
-    }
+    const vector<vector<size_t>> chunks = PlanAggPointerChunks(
+        specs.size(), 3U,
+        [&](size_t a) {
+          return size_t{cols.HasNulls(a)} +
+                 size_t{ReadsAggValue(specs[a].kind)};
+        },
+        [](size_t) { return false; });
     const bool any_has_cnt = std::ranges::any_of(
         layout.fields, [](const auto& f) { return f.has_count; });
     auto load_row_gid = [&](Val* idx) {
@@ -652,29 +583,8 @@ bool CodegenBuilder::EmitGroupedAggStage(span<const JitGroupAggSpec> specs,
                       continue;
                     }
                     Val* tag = rec.Tag(f);
-                    Val* first = rec.Empty(f, tag, cnt);
-                    if (spec.kind == Agg::kSumInt64) {
-                      Val* prior = rec.Load128(f);
-                      Val* delta = u.b.CreateSExt(raw, u.i128);
-                      rec.Store128(
-                          f, u.Sel(valid,
-                                   u.b.CreateAdd(
-                                       u.Sel(first,
-                                             llvm::ConstantInt::get(u.i128, 0),
-                                             prior),
-                                       delta),
-                                   prior));
-                    } else if (IsAggExtreme(spec.kind)) {
-                      Val* old = rec.Load64(f.value_offset);
-                      u.Store(u.Sel(u.b.CreateLogicalAnd(
-                                        valid, u.b.CreateLogicalOr(
-                                                   first, EmitExtremeBetter(
-                                                              u, spec.kind, raw,
-                                                              old))),
-                                    raw, old),
-                              rec.At(f.value_offset));
-                    }
-                    rec.MarkSeen(f, spec.meta_kind_byte, tag, first, valid);
+                    rec.StoreSumOrExtreme(f, spec, raw, valid, tag,
+                                          rec.Empty(f, tag, cnt));
                   }
                   return {};
                 });
@@ -722,7 +632,6 @@ bool CodegenBuilder::EmitGroupedAggStage(span<const JitGroupAggSpec> specs,
     // `miss_*` fields are loaded strictly inside the cold `dk.miss*` BBs.
     BB* dk_miss = u.BB(fn, "dk.miss");
     BB* dk_mchk = u.BB(fn, "dk.mchk");
-    BB* dk_mst = u.BB(fn, "dk.mst");
     BB* dk_hit = u.BB(fn, "dk.hit");
     Val* key_nulls = dense_key_word(1);
     Val* key_is_null = u.IfElse(
@@ -744,18 +653,13 @@ bool CodegenBuilder::EmitGroupedAggStage(span<const JitGroupAggSpec> specs,
     CBr(u, u.Eq(gid, u.I64(UINT32_MAX)), dk_miss, dk_hit, u.UnlikelyWeights());
     SetIP(u, dk_miss);
     Val* miss_cap = u.LoadAt(u.i64, desc, u.I64(13));
-    CBr(u, u.And(u.Ule(i, u.I64(UINT16_MAX)), u.Ne(miss_cap, u.I64(0))),
-        dk_mchk, error, u.LikelyWeights());
+    CBr(u, u.Ne(miss_cap, u.I64(0)), dk_mchk, error, u.LikelyWeights());
     SetIP(u, dk_mchk);
     Val* miss_count = u.LoadAt(u.ptr, desc, u.I64(12));
-    Val* misses = u.Z64(u.Load(u.i32, miss_count));
-    CBr(u, u.Ult(misses, miss_cap), dk_mst, error, u.LikelyWeights());
-    SetIP(u, dk_mst);
     Val* miss_rows = u.LoadAt(u.ptr, desc, u.I64(11));
     miss_bases = {miss_count, miss_rows};
-    u.Store(u.b.CreateTrunc(i, u.i16), Gep(u, u.i16, miss_rows, misses));
-    u.Store(u.b.CreateTrunc(u.Add(misses, u.I64(1)), u.i32), miss_count);
-    Br(u, latch);
+    EmitMissRowAppend(fn, i, miss_rows, miss_count, miss_cap, error, latch,
+                      "dk.mst");
     SetIP(u, dk_hit);
   } else {
     gid = u.IfElse(
@@ -1021,40 +925,14 @@ bool CodegenBuilder::EmitGroupedAggStage(span<const JitGroupAggSpec> specs,
         SetIP(u, done_bb);
         continue;
       }
-      Val* raw = raw_of(a);
+      if (spec.kind != Agg::kSumInt64 && !IsAggExtreme(spec.kind)) return false;
       Val* tag = rec.Tag(f);
-      Val* first = rec.Empty(f, tag, cnt);
-      if (spec.kind == Agg::kSumInt64) {
-        // The checked count bounds the magnitude by INT64_MAX * 2^63. Preserve
-        // both words across batches, including weighted updates.
-        Val* prior = rec.Load128(f);
-        Val* delta = u.b.CreateSExt(raw, u.i128);
-        if (weighted)
-          delta = u.b.CreateMul(delta, u.b.CreateZExt(weight, u.i128));
-        rec.Store128(
-            f, u.Sel(valid,
-                     u.b.CreateAdd(
-                         u.Sel(first, llvm::ConstantInt::get(u.i128, 0), prior),
-                         delta),
-                     prior));
-        if (IsDec64SumSpec(spec)) {
-          Val* in_sc = u.LoadAt(u.i8, col_scales_ptr, u.I64(a));
-          u.Store(u.Sel(u.And(valid, first), in_sc,
-                        u.Load(u.i8, rec.At(f.scale_offset))),
-                  rec.At(f.scale_offset));
-        }
-      } else if (IsAggExtreme(spec.kind)) {
-        Val* old = rec.Load64(f.value_offset);
-        u.Store(u.Sel(u.b.CreateLogicalAnd(
-                          valid, u.b.CreateLogicalOr(
-                                     first, EmitExtremeBetter(u, spec.kind, raw,
-                                                              old))),
-                      raw, old),
-                rec.At(f.value_offset));
-      } else {
-        return false;
-      }
-      rec.MarkSeen(f, spec.meta_kind_byte, tag, first, valid);
+      Val* in_sc = (spec.kind == Agg::kSumInt64 && IsDec64SumSpec(spec))
+                       ? u.LoadAt(u.i8, col_scales_ptr, u.I64(a))
+                       : nullptr;
+      rec.StoreSumOrExtreme(f, spec, raw_of(a), valid, tag,
+                            rec.Empty(f, tag, cnt), in_sc,
+                            /*is_delta128=*/false, weighted ? weight : nullptr);
     }
     Br(u, latch);
   }
@@ -2004,6 +1882,86 @@ optional<JitInt64Kernels> JitInt64Kernels::CompileGroupedAggStage(
 #endif
 
 namespace {
+struct SoaInspectResult {
+  bool can_soa{true};
+  bool any_mixed_lazy{false};
+  uint32_t inline_mask{0};
+};
+template <typename SpecAt, typename W0Fn>
+[[nodiscard]] SoaInspectResult InspectSoaGroupStates(
+    const AggStateLayout& layout, size_t na, SpecAt&& spec_at,
+    const uint8_t* state_buf, size_t num_groups, size_t count,
+    const uint8_t* col_scales, bool check_tags, W0Fn&& pick_w0,
+    uint64_t* w0_arr) noexcept {
+  SoaInspectResult r;
+  for (size_t a = 0; a < na && r.can_soa; ++a) {
+    const JitGroupAggSpec& sp = spec_at(a);
+    const auto& f = layout.fields[a];
+    const bool is_dec64 = IsDec64SumSpec(sp);
+    if (is_dec64 && count > 1'000'000'000'000'000'000ULL) {
+      r.can_soa = false;
+      break;
+    }
+    const uint8_t dec_sc = is_dec64 ? col_scales[a] : uint8_t{0};
+    bool seen_exact = false, seen_inline = false;
+    for (size_t g = 0; g < num_groups; ++g) {
+      const uint8_t* rec = state_buf + g * layout.record_bytes;
+      if (f.has_count) {
+        const int64_t cnt = AggStateLayout::LoadI64(rec, f.count_offset);
+        if (cnt < 0 || count > static_cast<size_t>(
+                                   std::numeric_limits<int64_t>::max() - cnt)) {
+          r.can_soa = false;
+          break;
+        }
+      }
+      if (is_dec64) {
+        const uint8_t tag = rec[f.tag_offset] & kAggKindMask;
+        if (tag != 0U &&
+            (tag != kAggKindDec64 || rec[f.scale_offset] != dec_sc ||
+             AbsInt128(AggStateLayout::LoadInt128(rec, f)) >=
+                 kNumericSafePriorBound128)) {
+          r.can_soa = false;
+          break;
+        }
+      } else if (AggStateLayout::IsDoubleExtreme(sp.kind)) {
+        const uint8_t tag = f.has_tag ? (rec[f.tag_offset] & kAggKindMask) : 0U;
+        if ((check_tags && f.has_tag && tag != 0U &&
+             tag != sp.meta_kind_byte) ||
+            AggFieldSawNan(layout, f, rec)) {
+          r.can_soa = false;
+          break;
+        }
+      } else if (sp.kind == JitStageAggKind::kSumDouble) {
+        if (check_tags && f.has_tag) {
+          const uint8_t tag = rec[f.tag_offset] & kAggKindMask;
+          if (tag != 0U && tag != 3U && tag != 5U) {
+            r.can_soa = false;
+            break;
+          }
+        }
+        const bool is_exact = AggFieldIsExact(layout, f, sp, rec);
+        seen_exact |= is_exact;
+        seen_inline |= !is_exact;
+      } else if (check_tags && f.has_tag && ReadsAggValue(sp.kind)) {
+        const uint8_t tag = rec[f.tag_offset] & kAggKindMask;
+        if (tag != 0U && tag != sp.meta_kind_byte) {
+          r.can_soa = false;
+          break;
+        }
+      }
+    }
+    if (r.can_soa && sp.kind == JitStageAggKind::kSumDouble) {
+      if (seen_exact && seen_inline) {
+        r.any_mixed_lazy = true;
+      } else if (seen_exact) {
+        w0_arr[a] = pick_w0(a);
+      } else {
+        r.inline_mask |= (uint32_t{1} << a);
+      }
+    }
+  }
+  return r;
+}
 [[nodiscard]] uint64_t PickSoaW0(const int64_t* vals, const uint64_t* nulls,
                                  size_t offset, size_t count) noexcept {
   if (vals == nullptr || count == 0) return 31ULL;
@@ -2040,10 +1998,7 @@ namespace {
     const size_t row = args.offset + idx;
     uint32_t gid = 0;
     if (is_dense_key) {
-      const bool key_null =
-          args.dense_key_nulls != nullptr &&
-          ((args.dense_key_nulls[row >> 6] >> (row & 63U)) & 1ULL) != 0ULL;
-      if (key_null) {
+      if (BitmapBit(args.dense_key_nulls, row)) {
         gid = args.dense_null_gid;
       } else {
         const uint64_t koff = static_cast<uint64_t>(args.dense_keys[row]) -
@@ -2066,35 +2021,25 @@ namespace {
     for (size_t a = 0; a < na; ++a) {
       const auto& spec = specs[a];
       const auto& f = layout.fields[a];
-      bool valid = true;
-      if (spec.nullable && spec.kind != Agg::kCountStar &&
-          args.col_nulls[a] != nullptr) {
-        valid = ((args.col_nulls[a][row >> 6] >> (row & 63U)) & 1ULL) == 0ULL;
-      }
+      const bool valid = !(spec.nullable && spec.kind != Agg::kCountStar &&
+                           BitmapBit(args.col_nulls[a], row));
       row_valid[a] = valid ? 1U : 0U;
       if (!valid) continue;
       int64_t cnt = 0;
       if (f.has_count) {
-        std::memcpy(&cnt, rec + f.count_offset, sizeof(cnt));
+        cnt = AggStateLayout::LoadI64(rec, f.count_offset);
         if (cnt == std::numeric_limits<int64_t>::max()) return k;
       }
       if (IsDec64SumSpec(spec)) {
         if (args.col_scales == nullptr) return k;
-        const uint8_t in_sc = args.col_scales[a];
         const uint8_t tag = rec[f.tag_offset] & kAggKindMask;
-        if (tag != 0U &&
-            (tag != kAggKindDec64 || rec[f.scale_offset] != in_sc)) {
+        if (tag != 0U && (tag != kAggKindDec64 ||
+                          rec[f.scale_offset] != args.col_scales[a])) {
           return k;
         }
-        platform::Int128 prior = 0;
-        if (tag == kAggKindDec64) {
-          uint64_t old_lo = 0, old_hi = 0;
-          std::memcpy(&old_lo, rec + f.value_offset, sizeof(old_lo));
-          std::memcpy(&old_hi, rec + f.high_offset, sizeof(old_hi));
-          prior = static_cast<platform::Int128>(
-              (static_cast<platform::UInt128>(old_hi) << 64) |
-              static_cast<platform::UInt128>(old_lo));
-        }
+        const platform::Int128 prior = tag == kAggKindDec64
+                                           ? AggStateLayout::LoadInt128(rec, f)
+                                           : platform::Int128{0};
         platform::Int128 next = 0;
         if (__builtin_add_overflow(
                 prior, static_cast<platform::Int128>(args.col_vals[a][row]),
@@ -2102,33 +2047,20 @@ namespace {
             AbsInt128(next) >= kNumericUnscaledBound128) {
           return k;
         }
-      } else if (spec.kind == Agg::kMinDouble || spec.kind == Agg::kMaxDouble) {
-        const double x = std::bit_cast<double>(args.col_vals[a][row]);
-        const bool prior_nan =
-            f.has_nan_bit
-                ? AggStateLayout::TestBit(rec, layout.nan_offset, f.nan_bit)
-                : (f.has_tag ? ((rec[f.tag_offset] & kAggKindMask) == 4U)
-                             : false);
-        if (prior_nan || std::isnan(x)) return k;
+      } else if (AggStateLayout::IsDoubleExtreme(spec.kind)) {
+        if (AggFieldSawNan(layout, f, rec) ||
+            std::isnan(std::bit_cast<double>(args.col_vals[a][row]))) {
+          return k;
+        }
       } else if (spec.kind == Agg::kSumDouble) {
-        const bool is_exact =
-            !spec.lazy_exact_f64
-                ? true
-                : (f.has_tag ? ((rec[f.tag_offset] & kAggKindMask) == 5U)
-                             : AggStateLayout::TestBit(rec, layout.exact_offset,
-                                                       f.exact_bit));
+        const bool is_exact = AggFieldIsExact(layout, f, spec, rec);
         row_is_exact[a] = is_exact ? 1U : 0U;
         if (!is_exact) {
-          const bool is_empty =
-              f.has_tag
-                  ? ((rec[f.tag_offset] & kAggKindMask) == 0U)
-                  : (f.has_count
-                         ? (cnt == 0)
-                         : !AggStateLayout::TestBit(
-                               rec, layout.non_empty_offset, f.non_empty_bit));
+          const bool is_empty = AggFieldIsEmpty(
+              layout, f, rec, static_cast<uint64_t>(cnt), /*have_count=*/true);
           const double x = std::bit_cast<double>(args.col_vals[a][row]);
-          double cur = 0.0;
-          std::memcpy(&cur, rec + f.value_offset, sizeof(cur));
+          const double cur = std::bit_cast<double>(
+              AggStateLayout::LoadI64(rec, f.value_offset));
           const double sum = cur + x;
           const double bb = sum - cur;
           const double err = (cur - (sum - bb)) + (x - bb);
@@ -2145,59 +2077,13 @@ namespace {
       const auto& f = layout.fields[a];
       int64_t old_cnt = 0;
       if (f.has_count) {
-        std::memcpy(&old_cnt, rec + f.count_offset, sizeof(old_cnt));
-        const int64_t next_cnt = old_cnt + 1;
-        std::memcpy(rec + f.count_offset, &next_cnt, sizeof(next_cnt));
+        old_cnt = AggStateLayout::LoadI64(rec, f.count_offset);
+        AggStateLayout::StoreI64(rec, f.count_offset, old_cnt + 1);
       }
-      if (spec.kind == Agg::kCountStar || spec.kind == Agg::kCountExpr) {
-        continue;
-      }
-      const bool first = f.has_tag
-                             ? ((rec[f.tag_offset] & kAggKindMask) == 0U)
-                             : (f.has_count ? (old_cnt == 0)
-                                            : !AggStateLayout::TestBit(
-                                                  rec, layout.non_empty_offset,
-                                                  f.non_empty_bit));
-      if (spec.kind == Agg::kSumInt64) {
-        uint64_t old_lo = 0, old_hi = 0;
-        std::memcpy(&old_lo, rec + f.value_offset, sizeof(old_lo));
-        std::memcpy(&old_hi, rec + f.high_offset, sizeof(old_hi));
-        const platform::Int128 prior =
-            first ? platform::Int128{0}
-                  : static_cast<platform::Int128>(
-                        (static_cast<platform::UInt128>(old_hi) << 64) |
-                        static_cast<platform::UInt128>(old_lo));
-        const platform::Int128 tot =
-            prior + static_cast<platform::Int128>(args.col_vals[a][row]);
-        const auto u128 = static_cast<platform::UInt128>(tot);
-        const uint64_t new_lo = static_cast<uint64_t>(u128);
-        const uint64_t new_hi = static_cast<uint64_t>(u128 >> 64);
-        std::memcpy(rec + f.value_offset, &new_lo, sizeof(new_lo));
-        std::memcpy(rec + f.high_offset, &new_hi, sizeof(new_hi));
-        if (IsDec64SumSpec(spec) && first) {
-          rec[f.scale_offset] = args.col_scales[a];
-        }
-      } else if (spec.kind == Agg::kMinInt64 || spec.kind == Agg::kMaxInt64) {
-        int64_t old_v = 0;
-        std::memcpy(&old_v, rec + f.value_offset, sizeof(old_v));
-        const int64_t raw = args.col_vals[a][row];
-        const bool better =
-            spec.kind == Agg::kMinInt64 ? (raw < old_v) : (raw > old_v);
-        if (first || better) {
-          std::memcpy(rec + f.value_offset, &raw, sizeof(raw));
-        }
-      } else if (spec.kind == Agg::kMinDouble || spec.kind == Agg::kMaxDouble) {
-        int64_t old_bits = 0;
-        std::memcpy(&old_bits, rec + f.value_offset, sizeof(old_bits));
-        const int64_t raw = args.col_vals[a][row];
-        const double xf = std::bit_cast<double>(raw);
-        const double pf = std::bit_cast<double>(old_bits);
-        const bool better =
-            spec.kind == Agg::kMinDouble ? (xf < pf) : (xf > pf);
-        if (first || better) {
-          std::memcpy(rec + f.value_offset, &raw, sizeof(raw));
-        }
-      } else if (spec.kind == Agg::kSumDouble) {
+      if (!ReadsAggValue(spec.kind)) continue;
+      const bool first = AggFieldIsEmpty(
+          layout, f, rec, static_cast<uint64_t>(old_cnt), /*have_count=*/true);
+      if (spec.kind == Agg::kSumDouble) {
         if (row_is_exact[a] != 0U) {
           ExactF64Sum* dst = nullptr;
           std::memcpy(&dst, rec + f.value_offset, sizeof(dst));
@@ -2211,22 +2097,16 @@ namespace {
                                    f.non_empty_bit);
           }
         } else {
-          const int64_t cbits = std::bit_cast<int64_t>(cand_f[a]);
-          std::memcpy(rec + f.value_offset, &cbits, sizeof(cbits));
-          if (f.has_tag) {
-            rec[f.tag_offset] = 3U;
-          } else if (f.needs_non_empty_bit) {
-            AggStateLayout::SetBit(rec, layout.non_empty_offset,
-                                   f.non_empty_bit);
-          }
+          AggFieldStoreInlineSum(layout, f, rec,
+                                 std::bit_cast<int64_t>(cand_f[a]));
         }
         continue;
       }
-      if (f.has_tag && spec.meta_kind_byte != 0 && first) {
-        rec[f.tag_offset] = spec.meta_kind_byte;
-      } else if (f.needs_non_empty_bit) {
-        AggStateLayout::SetBit(rec, layout.non_empty_offset, f.non_empty_bit);
-      }
+      AggFieldMergeSumOrExtreme(f, spec.kind, rec, first,
+                                args.col_vals[a][row]);
+      if (IsDec64SumSpec(spec) && first)
+        rec[f.scale_offset] = args.col_scales[a];
+      AggFieldMarkSeen(layout, f, spec.meta_kind_byte, rec, first);
     }
   }
   return max_rows;
@@ -2309,99 +2189,28 @@ size_t JitInt64Kernels::RunGroupedAggStage(
     if (num_groups >= 1U && num_groups <= Impl::kSoaMaxGroups &&
         impl_->group_agg_soa_stride > 0U &&
         num_groups * impl_->group_agg_soa_stride <= Impl::kSoaScratchWords) {
-      const uint64_t max_nonwrap =
-          (args.dense_base == std::numeric_limits<int64_t>::min())
-              ? UINT64_MAX
-              : (static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) -
-                 static_cast<uint64_t>(args.dense_base)) +
-                    1ULL;
       const uint64_t eff_span =
-          is_dense_req ? std::min<uint64_t>(args.dense_span, max_nonwrap)
+          is_dense_req ? ClampDenseSpan(args.dense_base, args.dense_span)
                        : 0ULL;
       const uint32_t eff_miss_cap =
           (is_dense_req && args.miss_rows != nullptr &&
            args.miss_count != nullptr)
               ? args.miss_cap
               : 0U;
-      bool can_soa = true;
-      bool any_mixed_lazy = false;
-      uint32_t inline_mask = 0;
       alignas(64) array<uint64_t, 32> w0_arr{};
-      for (size_t a = 0; a < specs.size() && can_soa; ++a) {
-        const auto& spec = specs[a];
-        const auto& f = layout.fields[a];
-        bool seen_exact = false;
-        bool seen_inline = false;
-        const bool is_dec64 = IsDec64SumSpec(spec);
-        if (is_dec64 && args.count > 1'000'000'000'000'000'000ULL) {
-          can_soa = false;
-          break;
-        }
-        const uint8_t dec_in_sc = is_dec64 ? args.col_scales[a] : uint8_t{0};
-        for (size_t g = 0; g < num_groups; ++g) {
-          const uint8_t* rec = args.state_buf + g * layout.record_bytes;
-          if (f.has_count) {
-            int64_t cnt = 0;
-            std::memcpy(&cnt, rec + f.count_offset, sizeof(cnt));
-            if (cnt < 0 ||
-                args.count > static_cast<size_t>(
-                                 std::numeric_limits<int64_t>::max() - cnt)) {
-              can_soa = false;
-              break;
-            }
-          }
-          if (is_dec64) {
-            const uint8_t tag = rec[f.tag_offset] & kAggKindMask;
-            if (tag != 0U) {
-              if (tag != kAggKindDec64 || rec[f.scale_offset] != dec_in_sc) {
-                can_soa = false;
-                break;
-              }
-              uint64_t lo = 0, hi = 0;
-              std::memcpy(&lo, rec + f.value_offset, sizeof(lo));
-              std::memcpy(&hi, rec + f.high_offset, sizeof(hi));
-              const auto prior = static_cast<platform::Int128>(
-                  (static_cast<platform::UInt128>(hi) << 64) |
-                  static_cast<platform::UInt128>(lo));
-              if (AbsInt128(prior) >= kNumericSafePriorBound128) {
-                can_soa = false;
-                break;
-              }
-            }
-          } else if (spec.kind == Agg::kMinDouble ||
-                     spec.kind == Agg::kMaxDouble) {
-            const bool prior_nan =
-                f.has_nan_bit
-                    ? AggStateLayout::TestBit(rec, layout.nan_offset, f.nan_bit)
-                    : (f.has_tag ? ((rec[f.tag_offset] & kAggKindMask) == 4U)
-                                 : false);
-            if (prior_nan) {
-              can_soa = false;
-              break;
-            }
-          } else if (spec.kind == Agg::kSumDouble) {
-            const bool is_exact =
-                !spec.lazy_exact_f64
-                    ? true
-                    : (f.has_tag ? ((rec[f.tag_offset] & kAggKindMask) == 5U)
-                                 : AggStateLayout::TestBit(
-                                       rec, layout.exact_offset, f.exact_bit));
-            seen_exact |= is_exact;
-            seen_inline |= !is_exact;
-          }
-        }
-        if (spec.kind == Agg::kSumDouble) {
-          if (seen_exact && seen_inline) {
-            any_mixed_lazy = true;
-          } else if (seen_exact) {
-            w0_arr[a] = PickSoaW0(args.col_vals[a],
-                                  spec.nullable ? args.col_nulls[a] : nullptr,
-                                  args.offset, args.count);
-          } else {
-            inline_mask |= (uint32_t{1} << a);
-          }
-        }
-      }
+      const SoaInspectResult insp = InspectSoaGroupStates(
+          layout, specs.size(),
+          [&](size_t a) -> const auto& { return specs[a]; }, args.state_buf,
+          num_groups, args.count, args.col_scales, /*check_tags=*/false,
+          [&](size_t a) {
+            return PickSoaW0(args.col_vals[a],
+                             specs[a].nullable ? args.col_nulls[a] : nullptr,
+                             args.offset, args.count);
+          },
+          w0_arr.data());
+      const bool can_soa = insp.can_soa;
+      const bool any_mixed_lazy = insp.any_mixed_lazy;
+      const uint32_t inline_mask = insp.inline_mask;
       if (can_soa && any_mixed_lazy) {
         // Transiently mixed inline/exact groups (e.g. first ~6 rows while
         // promoting to ExactF64Sum*): handle one bounded slice via exact row
@@ -2434,14 +2243,7 @@ size_t JitInt64Kernels::RunGroupedAggStage(
             if (probe_done < probe_len || probe_done == args.count) {
               return probe_done;
             }
-            uint32_t expected = 0U;
-            if (mask_slot.compare_exchange_strong(expected, inline_mask,
-                                                  std::memory_order_acq_rel,
-                                                  std::memory_order_acquire)) {
-              compiled_mask = inline_mask;
-            } else {
-              compiled_mask = expected;
-            }
+            compiled_mask = CasInlineMask(mask_slot, inline_mask);
             pos = probe_done;
           }
           if (compiled_mask != inline_mask) {
@@ -2521,16 +2323,7 @@ size_t JitInt64Kernels::RunGroupedAggStage(
       reset_miss();
       return 0;
     }
-    // Clamp `dense_span` at `INT64_MAX` so `uint64_t(key) - uint64_t(base)`
-    // cannot wrap `INT64_MIN` into `[0, dense_span)` when `dense_base` sits
-    // near `INT64_MAX`.
-    const uint64_t max_nonwrap =
-        (args.dense_base == std::numeric_limits<int64_t>::min())
-            ? UINT64_MAX
-            : (static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) -
-               static_cast<uint64_t>(args.dense_base)) +
-                  1ULL;
-    const uint64_t eff_span = std::min<uint64_t>(args.dense_span, max_nonwrap);
+    const uint64_t eff_span = ClampDenseSpan(args.dense_base, args.dense_span);
     const uint32_t eff_miss_cap =
         (args.miss_rows != nullptr && args.miss_count != nullptr)
             ? args.miss_cap
@@ -2729,92 +2522,28 @@ size_t JitInt64Kernels::RunFusedGroupedAggStage(
   if (impl_->group_agg_uses_two_sum && !ExactF64Sum::CanUseTwoSum()) {
     return 0;
   }
-  uint32_t inline_mask = 0;
   alignas(64) array<uint64_t, kMaxReduceStageAggs> w0_arr{};
-  const auto cnt_i64 = static_cast<int64_t>(args.count);
-  for (size_t a = 0; a < aggs.size(); ++a) {
-    const auto& sp = aggs[a].spec;
-    const auto& f = layout.fields[a];
-    const bool is_dec64 = IsDec64SumSpec(sp);
-    const uint8_t dec_sc = is_dec64 ? args.agg_col_scales[a] : uint8_t{0};
-    bool seen_exact = false;
-    bool seen_inline = false;
-    for (size_t g = 0; g < args.num_groups; ++g) {
-      const uint8_t* rec = args.state_buf + g * layout.record_bytes;
-      if (f.has_count) {
-        int64_t prior_cnt = 0;
-        std::memcpy(&prior_cnt, rec + f.count_offset, sizeof(prior_cnt));
-        if (prior_cnt > std::numeric_limits<int64_t>::max() - cnt_i64) {
-          return 0;
-        }
-      }
-      if (is_dec64) {
-        const uint8_t tag = rec[f.tag_offset] & kAggKindMask;
-        if (tag != 0U) {
-          if (tag != kAggKindDec64 || rec[f.scale_offset] != dec_sc) return 0;
-          uint64_t lo = 0, hi = 0;
-          std::memcpy(&lo, rec + f.value_offset, sizeof(lo));
-          std::memcpy(&hi, rec + f.high_offset, sizeof(hi));
-          const auto prior = static_cast<platform::Int128>(
-              (static_cast<platform::UInt128>(hi) << 64) |
-              static_cast<platform::UInt128>(lo));
-          if (AbsInt128(prior) >= kNumericSafePriorBound128) return 0;
-        }
-      } else if (AggStateLayout::IsDoubleExtreme(sp.kind)) {
-        const uint8_t tag = f.has_tag ? (rec[f.tag_offset] & kAggKindMask) : 0U;
-        if (f.has_tag && tag != 0U && tag != sp.meta_kind_byte) return 0;
-        const bool prior_nan =
-            f.has_nan_bit
-                ? AggStateLayout::TestBit(rec, layout.nan_offset, f.nan_bit)
-                : (f.has_tag ? ((rec[f.tag_offset] & kAggKindMask) == 4U)
-                             : false);
-        if (prior_nan) return 0;
-      } else if (sp.kind == JitStageAggKind::kSumDouble) {
-        if (f.has_tag) {
-          const uint8_t tag = rec[f.tag_offset] & kAggKindMask;
-          if (tag != 0U && tag != 3U && tag != 5U) return 0;
-        }
-        const bool is_exact =
-            !sp.lazy_exact_f64
-                ? true
-                : (f.has_tag ? ((rec[f.tag_offset] & kAggKindMask) == 5U)
-                             : AggStateLayout::TestBit(rec, layout.exact_offset,
-                                                       f.exact_bit));
-        seen_exact |= is_exact;
-        seen_inline |= !is_exact;
-      } else if (f.has_tag && ReadsAggValue(sp.kind)) {
-        const uint8_t tag = rec[f.tag_offset] & kAggKindMask;
-        if (tag != 0U && tag != sp.meta_kind_byte) return 0;
-      }
-    }
-    if (sp.kind == JitStageAggKind::kSumDouble) {
-      if (seen_exact && seen_inline) return 0;
-      if (seen_exact) {
-        w0_arr[a] =
-            (aggs[a].expr_index == StageAggBinding::kDirectInput &&
-             args.selection == nullptr && star_specs.empty())
-                ? PickSoaW0(args.direct_agg_vals[a],
-                            sp.nullable ? args.direct_agg_nulls[a] : nullptr, 0,
-                            args.count)
-                : 31ULL;
-      } else {
-        inline_mask |= (uint32_t{1} << a);
-      }
-    }
-  }
+  const SoaInspectResult insp = InspectSoaGroupStates(
+      layout, aggs.size(),
+      [&](size_t a) -> const auto& { return aggs[a].spec; }, args.state_buf,
+      args.num_groups, args.count, args.agg_col_scales, /*check_tags=*/true,
+      [&](size_t a) {
+        return (aggs[a].expr_index == StageAggBinding::kDirectInput &&
+                args.selection == nullptr && star_specs.empty())
+                   ? PickSoaW0(args.direct_agg_vals[a],
+                               aggs[a].spec.nullable ? args.direct_agg_nulls[a]
+                                                     : nullptr,
+                               0, args.count)
+                   : 31ULL;
+      },
+      w0_arr.data());
+  if (!insp.can_soa || insp.any_mixed_lazy) return 0;
   uint32_t target_inl_mask = 0;
-  if (inline_mask != 0U) {
+  if (insp.inline_mask != 0U) {
     auto& mask_slot = impl_->fused_group_inl_mask[args.is_dense ? 1U : 0U];
     uint32_t compiled = mask_slot.load(std::memory_order_acquire);
-    if (compiled == 0U) {
-      uint32_t expected = 0U;
-      compiled = mask_slot.compare_exchange_strong(expected, inline_mask,
-                                                   std::memory_order_acq_rel,
-                                                   std::memory_order_acquire)
-                     ? inline_mask
-                     : expected;
-    }
-    if (compiled != inline_mask) return 0;
+    if (compiled == 0U) compiled = CasInlineMask(mask_slot, insp.inline_mask);
+    if (compiled != insp.inline_mask) return 0;
     target_inl_mask = compiled;
   }
   bool all_nonnull = true;
@@ -2876,48 +2605,21 @@ size_t JitInt64Kernels::RunFusedGroupedAggStage(
   const size_t stride = impl_->fused_soa_stride;
   alignas(64) array<uint64_t, Impl::kSoaScratchWords> soa_buf;
   std::memset(soa_buf.data(), 0, args.num_groups * stride * sizeof(uint64_t));
-  array<size_t, kMaxReduceStageAggs> slot_off{};
-  array<size_t, kMaxReduceStageAggs> slot_cnt{};
-  array<uint8_t, kMaxReduceStageAggs> slot_mode{};  // 0=other, 1=inl, 2=win
-  bool any_inline_sum = false;
-  {
-    size_t off = 0;
-    for (size_t a = 0; a < aggs.size(); ++a) {
-      const auto& sp = aggs[a].spec;
-      slot_off[a] = off;
-      if (sp.kind == JitStageAggKind::kSumDouble) {
-        slot_cnt[a] = 3;
-        const bool is_inl =
-            sp.lazy_exact_f64 && ((target_inl_mask >> a) & 1U) != 0U;
-        slot_mode[a] = is_inl ? 1U : 2U;
-        any_inline_sum |= is_inl;
-      } else if (sp.kind == JitStageAggKind::kSumInt64) {
-        slot_cnt[a] = 2;
-      } else if (IsAggExtreme(sp.kind)) {
-        slot_cnt[a] = 1;
-      }
-      off += slot_cnt[a] + 1U;
-    }
-  }
-  if (any_inline_sum) {
+  array<SoaAggSlot, kMaxReduceStageAggs> slots{};
+  const SoaSlotLayout sl = BuildSoaAggSlots(
+      aggs.size(), [&](size_t a) -> const auto& { return aggs[a].spec; },
+      target_inl_mask, slots.data());
+  if (sl.num_inl > 0U) {
     for (size_t g = 0; g < args.num_groups; ++g) {
       uint64_t* p = soa_buf.data() + g * stride;
       const uint8_t* rec = args.state_buf + g * layout.record_bytes;
       for (size_t a = 0; a < aggs.size(); ++a) {
-        if (slot_mode[a] != 1U) continue;
+        if (!slots[a].inline_sum) continue;
         const auto& f = layout.fields[a];
-        const bool empty =
-            f.has_tag
-                ? ((rec[f.tag_offset] & kAggKindMask) == 0U)
-                : (f.has_count
-                       ? (AggStateLayout::LoadI64(rec, f.count_offset) == 0)
-                       : !AggStateLayout::TestBit(rec, layout.non_empty_offset,
-                                                  f.non_empty_bit));
-        if (empty) {
-          p[slot_off[a]] = 0x8000000000000000ULL;
-        } else {
-          std::memcpy(&p[slot_off[a]], rec + f.value_offset, sizeof(uint64_t));
-        }
+        p[slots[a].off] = AggFieldIsEmpty(layout, f, rec)
+                              ? 0x8000000000000000ULL
+                              : static_cast<uint64_t>(AggStateLayout::LoadI64(
+                                    rec, f.value_offset));
       }
     }
   }
@@ -2967,24 +2669,20 @@ size_t JitInt64Kernels::RunFusedGroupedAggStage(
     for (size_t a = 0; a < aggs.size(); ++a) {
       const auto& sp = aggs[a].spec;
       const auto& f = layout.fields[a];
-      const uint64_t* w = scratch + slot_off[a];
-      const uint64_t meta = w[slot_cnt[a]];
-      const uint64_t rows = slot_mode[a] == 2U ? (meta & UINT32_MAX) : meta;
+      const uint64_t* w = scratch + slots[a].off;
+      const uint64_t meta = w[slots[a].count_word];
+      const uint64_t rows = slots[a].window_sum ? (meta & UINT32_MAX) : meta;
       uint64_t prior_count = 0;
       if (f.has_count) {
-        std::memcpy(&prior_count, rec + f.count_offset, sizeof(prior_count));
-        const uint64_t new_count = prior_count + rows;
-        std::memcpy(rec + f.count_offset, &new_count, sizeof(new_count));
+        prior_count =
+            static_cast<uint64_t>(AggStateLayout::LoadI64(rec, f.count_offset));
+        AggStateLayout::StoreI64(rec, f.count_offset,
+                                 static_cast<int64_t>(prior_count + rows));
       }
       if (!ReadsAggValue(sp.kind) || rows == 0ULL) continue;
-      if (slot_mode[a] == 1U) {
-        std::memcpy(rec + f.value_offset, &w[0], sizeof(uint64_t));
-        if (f.has_tag) {
-          rec[f.tag_offset] = 3U;
-        } else if (f.needs_non_empty_bit) {
-          AggStateLayout::SetBit(rec, layout.non_empty_offset, f.non_empty_bit);
-        }
-      } else if (slot_mode[a] == 2U) {
+      if (slots[a].inline_sum) {
+        AggFieldStoreInlineSum(layout, f, rec, static_cast<int64_t>(w[0]));
+      } else if (slots[a].window_sum) {
         const auto flags = static_cast<uint8_t>(
             ExactF64Sum::kFlagSeen |
             ((meta >> 32) != 0ULL ? ExactF64Sum::kFlagNonNegativeZero : 0U));
@@ -3000,61 +2698,16 @@ size_t JitInt64Kernels::RunFusedGroupedAggStage(
           AggStateLayout::SetBit(rec, layout.non_empty_offset, f.non_empty_bit);
         }
       } else {
-        const uint8_t tag = f.has_tag ? rec[f.tag_offset] : 0U;
         const bool first =
-            f.has_tag
-                ? ((tag & kAggKindMask) == 0U)
-                : (f.has_count
-                       ? (prior_count == 0ULL)
-                       : !AggStateLayout::TestBit(rec, layout.non_empty_offset,
-                                                  f.non_empty_bit));
-        if (sp.kind == JitStageAggKind::kSumInt64) {
-          platform::UInt128 delta = 0;
-          std::memcpy(&delta, w, sizeof(delta));
-          platform::UInt128 prior = 0;
-          if (!first) {
-            uint64_t lo = 0, hi = 0;
-            std::memcpy(&lo, rec + f.value_offset, sizeof(lo));
-            std::memcpy(&hi, rec + f.high_offset, sizeof(hi));
-            prior = (static_cast<platform::UInt128>(hi) << 64) | lo;
-          }
-          const platform::UInt128 total = prior + delta;
-          const auto lo = static_cast<uint64_t>(total);
-          const auto hi = static_cast<uint64_t>(total >> 64);
-          std::memcpy(rec + f.value_offset, &lo, sizeof(lo));
-          std::memcpy(rec + f.high_offset, &hi, sizeof(hi));
-          if (IsDec64SumSpec(sp) && first) {
-            rec[f.scale_offset] = args.agg_col_scales[a];
-          }
-        } else {
-          uint64_t old_bits = 0;
-          std::memcpy(&old_bits, rec + f.value_offset, sizeof(old_bits));
-          const uint64_t now_bits = w[0];
-          bool take = first;
-          if (!take) {
-            if (sp.kind == JitStageAggKind::kMinInt64) {
-              take = static_cast<int64_t>(now_bits) <
-                     static_cast<int64_t>(old_bits);
-            } else if (sp.kind == JitStageAggKind::kMaxInt64) {
-              take = static_cast<int64_t>(now_bits) >
-                     static_cast<int64_t>(old_bits);
-            } else {
-              double af = 0.0, bf = 0.0;
-              std::memcpy(&af, &now_bits, sizeof(af));
-              std::memcpy(&bf, &old_bits, sizeof(bf));
-              take = sp.kind == JitStageAggKind::kMinDouble ? (af < bf)
-                                                            : (af > bf);
-            }
-          }
-          if (take) {
-            std::memcpy(rec + f.value_offset, &now_bits, sizeof(now_bits));
-          }
-        }
-        if (f.has_tag && sp.meta_kind_byte != 0U) {
-          if (first) rec[f.tag_offset] = sp.meta_kind_byte;
-        } else if (f.needs_non_empty_bit) {
-          AggStateLayout::SetBit(rec, layout.non_empty_offset, f.non_empty_bit);
-        }
+            AggFieldIsEmpty(layout, f, rec, prior_count, /*have_count=*/true);
+        const bool is_sum = sp.kind == JitStageAggKind::kSumInt64;
+        platform::Int128 delta = 0;
+        if (is_sum) std::memcpy(&delta, w, sizeof(delta));
+        AggFieldMergeSumOrExtreme(f, sp.kind, rec, first,
+                                  static_cast<int64_t>(w[0]), delta, is_sum);
+        if (IsDec64SumSpec(sp) && first)
+          rec[f.scale_offset] = args.agg_col_scales[a];
+        AggFieldMarkSeen(layout, f, sp.meta_kind_byte, rec, first);
       }
     }
   }

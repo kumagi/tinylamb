@@ -245,35 +245,6 @@ bool CodegenBuilder::EmitHtProbeStage(const StageProgram& stage,
   };
   auto bucket_of = [&](Val* key) { return u.And(EmitHashInt64(u, key), p0); };
 
-  // kHtProbe, scalar lane: the head stored under `key`, or kEmpty.
-  auto lookup_flat = [&](Val* key, Val* start) -> Val* {
-    // Same control flow as `ProbeFlatAoS16One`: empty head before key compare,
-    // miss after a full wrap.
-    BB* pre = u.b.GetInsertBlock();
-    BB* slot = u.BB(fn, "htp.slot");
-    BB* check = u.BB(fn, "htp.key");
-    BB* next = u.BB(fn, "htp.next");
-    BB* done = u.BB(fn, "htp.done");
-    Br(u, slot);
-    SetIP(u, slot);
-    auto* pos = u.b.CreatePHI(u.i64, 2, "htp.pos");
-    pos->addIncoming(start, pre);
-    Val* head = u.Load(u.i64, EmitRecord16(u, table, pos, 8), 8);
-    CBr(u, u.Eq(head, u.I64(kEmpty)), done, check);
-    SetIP(u, check);
-    CBr(u, u.Eq(u.Load(u.i64, EmitRecord16(u, table, pos), 16), key), done,
-        next);
-    SetIP(u, next);
-    Val* wrapped = u.And(u.Add(pos, u.I64(1)), p0);
-    pos->addIncoming(wrapped, next);
-    CBr(u, u.Eq(wrapped, start), done, slot, u.UnlikelyWeights());
-    SetIP(u, done);
-    auto* res = u.b.CreatePHI(u.i64, 3, "htp.res");
-    res->addIncoming(u.I64(kEmpty), slot);
-    res->addIncoming(head, check);
-    res->addIncoming(u.I64(kEmpty), next);
-    return res;
-  };
   // Portable <16 x i8> 16-way H2 tag match.
   auto lookup_swiss = [&](Val* key, Val* hash) -> Val* {
     auto* v16i8 = llvm::FixedVectorType::get(u.i8, 16);
@@ -325,36 +296,10 @@ bool CodegenBuilder::EmitHtProbeStage(const StageProgram& stage,
     res->addIncoming(u.I64(kEmpty), next);
     return res;
   };
-  // `load(slot)` when `key` lies in the array's span.
-  auto in_span = [&](Val* key, auto&& load) -> Val* {
-    Val* slot = u.Sub(key, p0);
-    return u.IfElse(
-        u.Ule(slot, p1), "htp.in", [&]() -> Val* { return load(slot); },
-        [&]() -> Val* { return u.I64(kEmpty); });
-  };
   auto lookup = [&](Val* key, Val* hash) -> Val* {
-    switch (layout) {
-      case Layout::kFlatAoS16:
-        return lookup_flat(key, hash);
-      case Layout::kSwiss16:
-        return lookup_swiss(key, hash);
-      case Layout::kDirectArray:
-        return in_span(key, [&](Val* slot) -> Val* {
-          Val* head = u.LoadAt(u.i32, table, slot, alignof(uint32_t), true);
-          // The nil head sign-extends to kEmpty; only the low half of any other
-          // head is stored.
-          static_assert(kEmpty == ~uint64_t{0});
-          return u.b.CreateSExt(head, u.i64);
-        });
-      case Layout::kBitset:
-        return in_span(key, [&](Val* slot) -> Val* {
-          return u.Sel(IsNull(table, slot, nullptr, nullptr, true), u.I64(0),
-                       u.I64(kEmpty));
-        });
-      case Layout::kSingleton:
-        return u.Sel(u.Eq(key, p0), p1, u.I64(kEmpty));
-    }
-    return u.I64(kEmpty);
+    if (layout == Layout::kSwiss16) return lookup_swiss(key, hash);
+    return EmitHtLookupScalar(fn, layout, table, p0, p1, key, hash,
+                              /*inbounds=*/true, /*check_wrap=*/true);
   };
 
   // kOutStore: appends lane `p` at `n` when it survives (kCompact).
@@ -398,21 +343,9 @@ bool CodegenBuilder::EmitHtProbeStage(const StageProgram& stage,
   // extra mask/counter register pressure, and fuse `entries[head]` resolution +
   // 1:N continuation capture directly into the 1st pass.
   constexpr unsigned kRing = 2;
-  constexpr unsigned kDirectRing = 2;
   const bool ring = flat && !star;
-  auto direct_slot_and_pf = [&](Val* p) -> Val* {
-    Val* slot = u.Sub(key_at(p).second, p0);
-    Val* ok = u.Ule(slot, p1);
-    EmitPrefetch(u,
-                 u.b.CreateInBoundsGEP(u.i32, table, u.Sel(ok, slot, u.I64(0))),
-                 false);
-    return u.Sel(ok, slot, u.I64(kEmpty));
-  };
   auto run = [&](Val* from, Val* n0, bool prefetch, const char* tag) -> Val* {
-    // Use plain ahead-prefetch for `fused_direct` instead of keeping 2 extra
-    // rotating slot GPRs live across `da.hit`/`da.cont`.
-    constexpr bool direct_ring = false;
-    if (prefetch && !direct_ring) {
+    if (prefetch) {
       Val* warm = u.Add(from, u.I64(JitHtProbeStage::kPrefetchRows));
       EmitLoopRegion<1U>(
           fn, from, u.Sel(u.Ult(end, warm), end, warm), {},
@@ -423,65 +356,48 @@ bool CodegenBuilder::EmitHtProbeStage(const StageProgram& stage,
           },
           /*nuw_step=*/true, /*disable_vec_unroll=*/true);
     }
-    vector<Val*> state{n0};
+    vector<Val*> init_st{n0};
     for (unsigned k = 0; ring && k < kRing; ++k) {
       Val* q = u.Add(from, u.I64(k));
-      state.push_back(bucket_of(key_at(u.Sel(u.Ult(q, end), q, from)).second));
+      init_st.push_back(
+          bucket_of(key_at(u.Sel(u.Ult(q, end), q, from)).second));
     }
-    if (direct_ring) {
-      for (unsigned k = 0; k < kDirectRing; ++k) {
-        Val* q = u.Add(from, u.I64(k));
-        state.push_back(direct_slot_and_pf(u.Sel(u.Ult(q, end), q, from)));
-      }
-    }
-    Val *lane = nullptr, *is_null = nullptr, *key = nullptr;
-    Val *hash = nullptr, *head = nullptr;
     const auto out_st = EmitRegion(
         1U, fn, stage, 0, static_cast<uint32_t>(stage.ops.size()), from, end,
-        state, tag,
+        init_st, tag,
         RegionHooks{
-            .begin = [&](Val* p, const auto& st) {
-              lane = p;
-              state.assign(st.begin(), st.end());
-              if (prefetch && !direct_ring) {
-                prefetch_lane(ahead(p, JitHtProbeStage::kPrefetchRows));
+            .begin = [&](RegionValueEnv& env) {
+              if (prefetch) {
+                prefetch_lane(ahead(env.lane, JitHtProbeStage::kPrefetchRows));
               }
             },
-            .read = [&](const StageProgram::Op&) {
-              if (!direct_ring) std::tie(is_null, key) = key_at(lane);
+            .read = [&](const StageProgram::Op&, RegionValueEnv& env) {
+              std::tie(env.is_null, env.key) = key_at(env.lane);
             },
-            .hash = [&](const StageProgram::Op&) {
+            .hash = [&](const StageProgram::Op&, RegionValueEnv& env) {
               if (!ring) {
-                hash = flat ? bucket_of(key) : EmitHashInt64(u, key);
+                env.hash =
+                    flat ? bucket_of(env.key) : EmitHashInt64(u, env.key);
                 return;
               }
-              hash = state[1];
-              std::rotate(state.begin() + 1, state.begin() + 2, state.end());
-              state.back() = bucket_of(key_at(ahead(lane, kRing)).second);
+              env.hash = env.state[1];
+              std::rotate(env.state.begin() + 1, env.state.begin() + 2,
+                          env.state.end());
+              env.state.back() =
+                  bucket_of(key_at(ahead(env.lane, kRing)).second);
             },
-            .ht_probe = [&](const StageProgram::Op&) {
-              if (direct_ring) {
-                Val* cur_slot = state[1];
-                std::rotate(state.begin() + 1, state.begin() + 2, state.end());
-                state.back() = direct_slot_and_pf(ahead(lane, kDirectRing));
-                head = u.IfElse(
-                    u.Ne(cur_slot, u.I64(kEmpty)), "htp.in",
-                    [&]() -> Val* {
-                      static_assert(kEmpty == ~uint64_t{0});
-                      return u.b.CreateSExt(u.LoadAt(u.i32, table, cur_slot,
-                                                     alignof(uint32_t), true),
-                                            u.i64);
-                    },
-                    [&]() -> Val* { return u.I64(kEmpty); });
-                return;
-              }
-              head = star ? u.IfElse(
-                                is_null, "htp.n",
-                                [&]() -> Val* { return u.I64(kEmpty); },
-                                [&]() -> Val* { return lookup(key, hash); })
-                          : lookup(key, hash);
+            .ht_probe = [&](const StageProgram::Op&, RegionValueEnv& env) {
+              env.head =
+                  star
+                      ? u.IfElse(
+                            env.is_null, "htp.n",
+                            [&]() -> Val* { return u.I64(kEmpty); },
+                            [&]() -> Val* { return lookup(env.key, env.hash); })
+                      : lookup(env.key, env.hash);
             },
-            .out_store = [&](const StageProgram::Op&) {
+            .out_store = [&](const StageProgram::Op&, RegionValueEnv& env) {
+              Val *lane = env.lane, *head = env.head;
+              Val*& n_cur = env.state[0];
               if (out == Out::kHeads) {
                 u.StoreAt(u.i64, head, out_heads, lane, alignof(uint64_t),
                           true);
@@ -496,7 +412,7 @@ bool CodegenBuilder::EmitHtProbeStage(const StageProgram& stage,
                 CBr(u, u.Ne(head, u.I64(kEmpty)), on_hit, join);
                 SetIP(u, on_hit);
                 Val* pr32 = u.b.CreateTrunc(lane, u.i32);
-                u.StoreAt(u.i32, pr32, out_probe, state[0], alignof(uint32_t),
+                u.StoreAt(u.i32, pr32, out_probe, n_cur, alignof(uint32_t),
                           true);
                 CBr(u, u.b.CreateIsNotNull(entries), on_ent, on_raw);
                 SetIP(u, on_ent);
@@ -526,17 +442,16 @@ bool CodegenBuilder::EmitHtProbeStage(const StageProgram& stage,
                 final_row->addIncoming(brow, on_ent);
                 final_row->addIncoming(brow, on_cont);
                 final_row->addIncoming(raw_row, on_raw);
-                u.StoreAt(u.i32, final_row, out_build, state[0],
-                          alignof(uint32_t), true);
-                Val* n1 = u.b.CreateAdd(state[0], u.I64(1), "", true);
+                u.StoreAt(u.i32, final_row, out_build, n_cur, alignof(uint32_t),
+                          true);
+                Val* n1 = u.b.CreateAdd(n_cur, u.I64(1), "", true);
                 Br(u, join);
                 SetIP(u, join);
-                state[0] = u.Phi2(u.i64, state[0], pre, n1, on_st, "da.n");
+                n_cur = u.Phi2(u.i64, n_cur, pre, n1, on_st, "da.n");
               } else {
-                state[0] = append(lane, head, state[0]);
+                n_cur = append(lane, head, n_cur);
               }
             },
-            .end = [&] { return state; },
         });
     return out_st[0];
   };

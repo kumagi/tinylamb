@@ -301,6 +301,158 @@ constexpr platform::UInt128 kNumericSafePriorBound128 =
          (tr.count_decomposable || tr.self_decomposable ||
           tr.supports_partial_mode);
 }
+[[nodiscard]] constexpr bool BitmapBit(const uint64_t* bm,
+                                       size_t idx) noexcept {
+  return bm != nullptr && ((bm[idx >> 6U] >> (idx & 63U)) & 1ULL) != 0ULL;
+}
+// Clamps `span` at `INT64_MAX` so `uint64_t(key) - uint64_t(base) < eff`
+// cannot wrap `INT64_MIN` into range when `base` sits near `INT64_MAX`.
+[[nodiscard]] constexpr uint64_t ClampDenseSpan(int64_t base,
+                                                uint64_t span) noexcept {
+  const uint64_t max_nonwrap =
+      base == std::numeric_limits<int64_t>::min()
+          ? UINT64_MAX
+          : (static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) -
+             static_cast<uint64_t>(base)) +
+                1ULL;
+  return span < max_nonwrap ? span : max_nonwrap;
+}
+struct SoaAggSlot {
+  size_t off{0};
+  size_t count_word{0};
+  bool inline_sum{false};
+  bool window_sum{false};
+};
+struct SoaSlotLayout {
+  size_t stride{0};
+  size_t num_k5b{0};
+  size_t num_inl{0};
+  size_t col_ptrs{0};
+  bool any_nullable{false};
+  bool any_dec64{false};
+  bool ok{true};
+};
+template <typename SpecAt>
+[[nodiscard]] inline SoaSlotLayout BuildSoaAggSlots(size_t count,
+                                                    SpecAt&& spec_at,
+                                                    uint32_t inline_mask,
+                                                    SoaAggSlot* out_slots) {
+  SoaSlotLayout r;
+  for (size_t a = 0; a < count; ++a) {
+    const JitGroupAggSpec& sp = spec_at(a);
+    r.any_dec64 |= IsDec64SumSpec(sp);
+    SoaAggSlot s;
+    s.off = r.stride;
+    if (sp.kind == JitStageAggKind::kSumDouble) {
+      s.count_word = 3;
+      s.inline_sum = sp.lazy_exact_f64 && ((inline_mask >> a) & 1U) != 0U;
+      s.window_sum = !s.inline_sum;
+      ++(s.inline_sum ? r.num_inl : r.num_k5b);
+      if (s.window_sum) ++r.col_ptrs;
+    } else if (sp.kind == JitStageAggKind::kSumInt64) {
+      s.count_word = 2;
+    } else if (IsAggExtreme(sp.kind)) {
+      s.count_word = 1;
+    } else if (ReadsAggValue(sp.kind)) {
+      r.ok = false;
+      return r;
+    }
+    r.stride += s.count_word + 1U;
+    if (ReadsAggValue(sp.kind)) ++r.col_ptrs;
+    if (sp.nullable && sp.kind != JitStageAggKind::kCountStar) {
+      r.any_nullable = true;
+      ++r.col_ptrs;
+    }
+    if (out_slots != nullptr) out_slots[a] = s;
+  }
+  return r;
+}
+[[nodiscard]] inline uint32_t CasInlineMask(std::atomic<uint32_t>& slot,
+                                            uint32_t mask) noexcept {
+  uint32_t expected = 0U;
+  return slot.compare_exchange_strong(expected, mask, std::memory_order_acq_rel,
+                                      std::memory_order_acquire)
+             ? mask
+             : expected;
+}
+[[nodiscard]] inline bool AggFieldIsEmpty(const AggStateLayout& layout,
+                                          const AggFieldLayout& f,
+                                          const uint8_t* rec,
+                                          uint64_t prior_count = 0,
+                                          bool have_count = false) noexcept {
+  if (f.has_tag) return (rec[f.tag_offset] & kAggKindMask) == 0U;
+  if (f.has_count) {
+    return (have_count ? prior_count
+                       : static_cast<uint64_t>(AggStateLayout::LoadI64(
+                             rec, f.count_offset))) == 0ULL;
+  }
+  return !AggStateLayout::TestBit(rec, layout.non_empty_offset,
+                                  f.non_empty_bit);
+}
+[[nodiscard]] inline bool AggFieldIsExact(const AggStateLayout& layout,
+                                          const AggFieldLayout& f,
+                                          const JitGroupAggSpec& sp,
+                                          const uint8_t* rec) noexcept {
+  if (!sp.lazy_exact_f64) return true;
+  if (f.has_tag) return (rec[f.tag_offset] & kAggKindMask) == 5U;
+  return AggStateLayout::TestBit(rec, layout.exact_offset, f.exact_bit);
+}
+[[nodiscard]] inline bool AggFieldSawNan(const AggStateLayout& layout,
+                                         const AggFieldLayout& f,
+                                         const uint8_t* rec) noexcept {
+  if (f.has_nan_bit) {
+    return AggStateLayout::TestBit(rec, layout.nan_offset, f.nan_bit);
+  }
+  return f.has_tag && (rec[f.tag_offset] & kAggKindMask) == 4U;
+}
+inline void AggFieldMarkSeen(const AggStateLayout& layout,
+                             const AggFieldLayout& f, uint8_t meta_kind_byte,
+                             uint8_t* rec, bool first) noexcept {
+  if (f.has_tag && meta_kind_byte != 0U) {
+    if (first) rec[f.tag_offset] = meta_kind_byte;
+  } else if (f.needs_non_empty_bit) {
+    AggStateLayout::SetBit(rec, layout.non_empty_offset, f.non_empty_bit);
+  }
+}
+inline void AggFieldStoreInlineSum(const AggStateLayout& layout,
+                                   const AggFieldLayout& f, uint8_t* rec,
+                                   int64_t bits) noexcept {
+  AggStateLayout::StoreI64(rec, f.value_offset, bits);
+  if (f.has_tag) {
+    rec[f.tag_offset] = 3U;
+  } else if (f.needs_non_empty_bit) {
+    AggStateLayout::SetBit(rec, layout.non_empty_offset, f.non_empty_bit);
+  }
+}
+[[nodiscard]] inline bool AggExtremeBetter(JitStageAggKind kind, int64_t cand,
+                                           int64_t cur) noexcept {
+  if (kind == JitStageAggKind::kMinInt64) return cand < cur;
+  if (kind == JitStageAggKind::kMaxInt64) return cand > cur;
+  const double a = std::bit_cast<double>(cand);
+  const double b = std::bit_cast<double>(cur);
+  return kind == JitStageAggKind::kMinDouble ? (a < b) : (a > b);
+}
+inline void AggFieldMergeSumOrExtreme(const AggFieldLayout& f,
+                                      JitStageAggKind kind, uint8_t* rec,
+                                      bool first, int64_t raw_bits,
+                                      platform::Int128 delta128 = 0,
+                                      bool use_delta128 = false) noexcept {
+  if (kind == JitStageAggKind::kSumInt64) {
+    const platform::Int128 prior =
+        first ? platform::Int128{0} : AggStateLayout::LoadInt128(rec, f);
+    const platform::Int128 d =
+        use_delta128 ? delta128 : static_cast<platform::Int128>(raw_bits);
+    AggStateLayout::StoreInt128(
+        rec, f,
+        static_cast<platform::Int128>(static_cast<platform::UInt128>(prior) +
+                                      static_cast<platform::UInt128>(d)));
+    return;
+  }
+  if (first || AggExtremeBetter(kind, raw_bits,
+                                AggStateLayout::LoadI64(rec, f.value_offset))) {
+    AggStateLayout::StoreI64(rec, f.value_offset, raw_bits);
+  }
+}
 
 constexpr size_t kMaxPackedSimdCols = 12U;
 constexpr uint32_t kMaxSimdInSets = 4U;
@@ -1105,32 +1257,73 @@ class StageVersionBudget {
   std::mutex mu_;
   std::array<Slot, kBuckets> slots_{};
 };
-// Hooks of `CodegenBuilder::EmitRegion`: `begin(lane, state)` binds one lane
-// group, one hook per op family emits its body, and `end()` returns the next
-// loop-carried state. Families a region does not contain keep `NoRegionOp`.
-struct NoRegionOp {
-  void operator()(const StageProgram::Op&) const noexcept {}
+// Shared per-lane-group SSA environment threaded through `EmitRegion` and
+// `EmitRegionOp` across scalar/SIMD, encoded, probe, and grouped-agg emitters.
+struct RegionValueEnv {
+  unsigned width{1};
+  Val* lane{nullptr};
+  Val* row{nullptr};
+  Val* live{nullptr};
+  Val* key{nullptr};
+  Val* is_null{nullptr};
+  Val* hash{nullptr};
+  Val* head{nullptr};
+  Val* gid{nullptr};
+  Val* group_ptr{nullptr};
+  Val* key_null_mask{nullptr};
+  vector<Val*> state;
+  vector<Val*> keys;
+  vector<Val*> row_for_src;
+  vector<Val*> vnulls;
+  BB* cont_bb{nullptr};
+  BB* miss_bb{nullptr};
+  BB* bail_bb{nullptr};
 };
-template <typename Begin, typename End, typename Read = NoRegionOp,
+struct NoRegionBegin {
+  void operator()(RegionValueEnv&) const noexcept {}
+};
+struct NoRegionOp {
+  void operator()(const StageProgram::Op&, RegionValueEnv&) const noexcept {}
+};
+struct DefaultRegionEnd {
+  vector<Val*> operator()(RegionValueEnv& env) const noexcept {
+    return std::move(env.state);
+  }
+};
+// Hooks of `CodegenBuilder::EmitRegion`: `begin(env)` initializes the lane
+// group after `env.{width,lane,state}` are bound, each op-family hook consumes
+// and updates `env`, and `end(env)` returns the next loop-carried state.
+template <typename Begin = NoRegionBegin, typename Read = NoRegionOp,
           typename Filter = NoRegionOp, typename Project = NoRegionOp,
+          typename KeyPack = NoRegionOp, typename KeyNorm = NoRegionOp,
           typename Hash = NoRegionOp, typename HtProbe = NoRegionOp,
-          typename AggUpdate = NoRegionOp, typename OutStore = NoRegionOp,
-          typename Barrier = NoRegionOp>
+          typename HtUpsertHit = NoRegionOp,
+          typename HtInsertBuild = NoRegionOp, typename TopnFence = NoRegionOp,
+          typename AggUpdate = NoRegionOp, typename AggFinalize = NoRegionOp,
+          typename OutStore = NoRegionOp, typename Barrier = NoRegionOp,
+          typename End = DefaultRegionEnd>
 struct RegionHooks {
-  Begin begin;
+  Begin begin{};
   Read read{};
   Filter filter{};
   Project project{};
+  KeyPack key_pack{};
+  KeyNorm key_norm{};
   Hash hash{};
   HtProbe ht_probe{};
+  HtUpsertHit ht_upsert_hit{};
+  HtInsertBuild ht_insert_build{};
+  TopnFence topn_fence{};
   AggUpdate agg_update{};
+  AggFinalize agg_finalize{};
   OutStore out_store{};
   Barrier barrier{};
-  End end;
+  End end{};
 };
 
 // Emits into the current LLVM module. No independent instruction stream or
 // interpreter is created between the stage declaration and llvm::IRBuilder.
+struct K5bWindowState;
 class CodegenBuilder {
  public:
   enum class StageVariant : uint8_t {
@@ -1221,12 +1414,42 @@ class CodegenBuilder {
     span<const uint8_t> expr_col_sources{};
     span<const uint8_t> direct_agg_sources{};
   };
-  struct SoaAggSlot {
-    size_t off{0};
-    size_t count_word{0};
-    bool inline_sum{false};
-    bool window_sum{false};
-  };
+  void EmitBailIf(LFn* fn, Val* bad, BB* bail_bb, const char* tag);
+  void EmitSoaSlotUpdate(LFn* fn, Val* group, const SoaAggSlot& sl,
+                         JitStageAggKind kind, Val* valid, Val* raw,
+                         const K5bWindowState* k5b, Val* k5b_meta, BB* bail_bb,
+                         const char* tag);
+  void EmitMissRowAppend(LFn* fn, Val* row_idx, Val* miss_rows, Val* miss_count,
+                         Val* miss_cap, BB* bail_bb, BB* cont_bb,
+                         const char* tag);
+  Val* EmitFlatAoS16Lookup(LFn* fn, Val* table, Val* mask, Val* key, Val* start,
+                           bool check_wrap = true);
+  Val* EmitHtLookupScalar(LFn* fn, StageProgram::HtLayout layout, Val* table,
+                          Val* p0, Val* p1, Val* key, Val* start_hash,
+                          bool inbounds = false, bool check_wrap = true);
+  template <typename CostFn, typename SoloFn>
+  static vector<vector<size_t>> PlanAggPointerChunks(size_t count,
+                                                     size_t max_ptrs,
+                                                     CostFn&& ptr_cost,
+                                                     SoloFn&& is_solo) {
+    vector<vector<size_t>> chunks;
+    size_t cur = 0;
+    for (size_t a = 0; a < count; ++a) {
+      if (is_solo(a)) {
+        chunks.push_back({a});
+        cur = max_ptrs;
+        continue;
+      }
+      const size_t ap = ptr_cost(a);
+      if (chunks.empty() || cur + ap > max_ptrs) {
+        chunks.emplace_back();
+        cur = 0;
+      }
+      chunks.back().push_back(a);
+      cur += ap;
+    }
+    return chunks;
+  }
   void EmitSoaInitLoop(LFn* fn, Val* num_groups, Val* soa_buf, Val* state_buf,
                        const AggStateLayout& layout,
                        span<const JitGroupAggSpec> specs,
@@ -1320,68 +1543,91 @@ class CodegenBuilder {
         nuw_step);
   }
 
-  // P1-1 (U4d) region walker: emits ops [op_begin, op_end) of `stage` as one
-  // loop of `width`-lane groups over [begin, end), visiting the ops in program
-  // order for every group. The switch is exhaustive over `OpKind`; everything
-  // physical (column layout, state, output) sits behind `hooks`.
+  // P1-1 (U4d) region walker: emits `ops` as one loop of `width`-lane groups
+  // over [begin, end), threading one shared `RegionValueEnv` through every op.
+  template <typename Hooks>
+  vector<Val*> EmitRegion(unsigned width, LFn* fn,
+                          span<const StageProgram::Op> ops, Val* begin,
+                          Val* end, llvm::ArrayRef<Val*> inits, string_view tag,
+                          Hooks&& hooks) {
+    RegionValueEnv env;
+    env.width = width;
+    return EmitLoopRegion(width, fn, begin, end, inits, tag,
+                          [&](Val* lane, const auto& st) -> vector<Val*> {
+                            env.lane = lane;
+                            env.state.assign(st.begin(), st.end());
+                            hooks.begin(env);
+                            for (const StageProgram::Op& op : ops) {
+                              EmitRegionOp(op, env, hooks);
+                            }
+                            return hooks.end(env);
+                          });
+  }
   template <typename Hooks>
   vector<Val*> EmitRegion(unsigned width, LFn* fn, const StageProgram& stage,
                           uint32_t op_begin, uint32_t op_end, Val* begin,
                           Val* end, llvm::ArrayRef<Val*> inits, string_view tag,
                           Hooks&& hooks) {
-    return EmitLoopRegion(width, fn, begin, end, inits, tag,
-                          [&](Val* lane, const auto& st) -> vector<Val*> {
-                            hooks.begin(lane, st);
-                            for (uint32_t i = op_begin; i < op_end; ++i) {
-                              EmitRegionOp(stage.ops[i], hooks);
-                            }
-                            return hooks.end();
-                          });
+    const span<const StageProgram::Op> ops(stage.ops.data() + op_begin,
+                                           op_end - op_begin);
+    return EmitRegion(width, fn, ops, begin, end, inits, tag,
+                      std::forward<Hooks>(hooks));
   }
   template <typename Hooks>
-  static void EmitRegionOp(const StageProgram::Op& op, Hooks& hooks) {
+  static void EmitRegionOp(const StageProgram::Op& op, RegionValueEnv& env,
+                           Hooks& hooks) {
     using enum StageProgram::OpKind;
     switch (op.kind) {
       case kScanCol:
       case kConst:
       case kDecode:
       case kGather:
-        hooks.read(op);
+        hooks.read(op, env);
         return;
       case kFilter:
-        hooks.filter(op);
+        hooks.filter(op, env);
         return;
       case kProject:
-        hooks.project(op);
+        hooks.project(op, env);
+        return;
+      case kKeyPack:
+        hooks.key_pack(op, env);
+        return;
+      case kKeyNorm:
+        hooks.key_norm(op, env);
         return;
       case kHash:
-        hooks.hash(op);
+        hooks.hash(op, env);
         return;
       case kHtProbe:
-        hooks.ht_probe(op);
+        hooks.ht_probe(op, env);
+        return;
+      case kHtUpsertHit:
+        hooks.ht_upsert_hit(op, env);
+        return;
+      case kHtInsertBuild:
+        hooks.ht_insert_build(op, env);
+        return;
+      case kTopnFence:
+        hooks.topn_fence(op, env);
         return;
       case kAggUpdate:
-        hooks.agg_update(op);
+        hooks.agg_update(op, env);
+        return;
+      case kAggFinalize:
+        hooks.agg_finalize(op, env);
         return;
       case kOutStore:
-        hooks.out_store(op);
+        hooks.out_store(op, env);
         return;
       case kErrorBarrier:
-        hooks.barrier(op);
+        hooks.barrier(op, env);
         return;
       case kCompact:
-        // Compaction is a property of the store that follows it.
       case kCallTile:
-        // Emitted by the frame that contains the call.
         return;
       case kMaskOp:
-      case kKeyPack:
-      case kKeyNorm:
       case kRfApply:
-      case kHtUpsertHit:
-      case kHtInsertBuild:
-      case kAggFinalize:
-      case kTopnFence:
       case kCallRow:
       case kDomainWeight:
       case kDomainExpand:
@@ -1389,8 +1635,6 @@ class CodegenBuilder {
       case kTopnOffer:
       case kSwcScatter:
       case kGuardAssume:
-        // Rejected by `ValidFor` (or lowered by a keyed emitter) before any
-        // region reaches this walker.
         CHECK_MSG(false, "StageProgram op has no region lowering");
         return;
     }
@@ -2290,6 +2534,37 @@ struct AggRecordIr {
     u.Store(u.b.CreateTrunc(total, u.i64), At(f.value_offset));
     u.Store(u.b.CreateTrunc(u.b.CreateLShr(total, 64), u.i64),
             At(f.high_offset));
+  }
+  void StoreSumOrExtreme(const AggFieldLayout& f, const JitGroupAggSpec& spec,
+                         Val* raw_or_delta, Val* valid, Val* tag, Val* first,
+                         Val* scale_i8 = nullptr, bool is_delta128 = false,
+                         Val* weight = nullptr) const {
+    const bool cond = valid != nullptr;
+    if (spec.kind == JitStageAggKind::kSumInt64) {
+      Val* prior = Load128(f);
+      Val* delta =
+          is_delta128 ? raw_or_delta : u.b.CreateSExt(raw_or_delta, u.i128);
+      if (weight != nullptr) {
+        delta = u.b.CreateMul(delta, u.b.CreateZExt(weight, u.i128));
+      }
+      Val* base = u.Sel(first, llvm::ConstantInt::get(u.i128, 0), prior);
+      Val* sum = u.b.CreateAdd(base, delta);
+      Store128(f, cond ? u.Sel(valid, sum, prior) : sum);
+      if (scale_i8 != nullptr) {
+        Val* set_sc = cond ? u.And(valid, first) : first;
+        u.Store(u.Sel(set_sc, scale_i8, u.Load(u.i8, At(f.scale_offset))),
+                At(f.scale_offset));
+      }
+    } else if (IsAggExtreme(spec.kind)) {
+      Val* old = Load64(f.value_offset);
+      Val* better = EmitExtremeBetter(u, spec.kind, raw_or_delta, old);
+      Val* take =
+          cond ? u.b.CreateLogicalAnd(valid, u.b.CreateLogicalOr(first, better))
+               : u.Or(first, better);
+      u.Store(u.Sel(take, raw_or_delta, old), At(f.value_offset));
+    }
+    MarkSeen(f, spec.meta_kind_byte, tag, first,
+             cond ? valid : static_cast<Val*>(BTrue(u)));
   }
 
  private:

@@ -2468,6 +2468,153 @@ Val* EmitRecord16(IrUnit& u, Val* base, Val* index, uint64_t off) {
   return off == 0 ? p : u.b.CreateInBoundsGEP(u.i8, p, u.I64(off));
 }
 
+void CodegenBuilder::EmitBailIf(LFn* fn, Val* bad, BB* bail_bb,
+                                const char* tag) {
+  BB* ok = u.BB(fn, tag);
+  CBr(u, bad->getType()->isVectorTy() ? u.b.CreateOrReduce(bad) : bad, bail_bb,
+      ok, u.UnlikelyWeights());
+  SetIP(u, ok);
+}
+
+void CodegenBuilder::EmitSoaSlotUpdate(LFn* fn, Val* group,
+                                       const SoaAggSlot& sl,
+                                       JitStageAggKind kind, Val* valid,
+                                       Val* raw, const K5bWindowState* k5b,
+                                       Val* k5b_meta, BB* bail_bb,
+                                       const char* tag) {
+  auto word = [&](size_t w) { return Gep(u, u.i64, group, u.I64(sl.off + w)); };
+  auto bump = [&](size_t w, Val* d) {
+    Val* p = word(w);
+    u.Store(u.Add(u.Load(u.i64, p), d), p);
+  };
+  if (sl.window_sum) {
+    bump(0, k5b->l0);
+    bump(1, k5b->l1);
+    bump(2, k5b->l2);
+    bump(3, k5b_meta);
+    return;
+  }
+  if (sl.inline_sum) {
+    BB* done = valid ? u.BB(fn, string(tag) + ".d") : nullptr;
+    if (valid) {
+      BB* add = u.BB(fn, tag);
+      CBr(u, valid, add, done, u.LikelyWeights());
+      SetIP(u, add);
+    }
+    const auto [sum, exact] =
+        EmitInlineSumStep(u, u.Load(u.i64, word(0)), raw, nullptr);
+    EmitBailIf(fn, u.Not(exact), bail_bb, (string(tag) + ".ok").c_str());
+    u.Store(sum, word(0));
+    bump(3, u.I64(1));
+    if (done != nullptr) {
+      Br(u, done);
+      SetIP(u, done);
+    }
+    return;
+  }
+  if (kind == JitStageAggKind::kSumInt64) {
+    Val* p = word(0);
+    const llvm::Align kAlign(alignof(int64_t));
+    Val* sum = u.b.CreateAdd(
+        u.b.CreateAlignedLoad(u.i128, p, kAlign),
+        u.b.CreateSExt(valid ? u.Sel(valid, raw, u.I64(0)) : raw, u.i128));
+    u.b.CreateAlignedStore(sum, p, kAlign);
+  } else if (IsAggExtreme(kind)) {
+    Val* cur = u.Load(u.i64, word(0));
+    Val* take = u.Or(u.Eq(u.Load(u.i64, word(1)), u.I64(0)),
+                     EmitExtremeBetter(u, kind, raw, cur));
+    u.Store(u.Sel(valid ? u.And(valid, take) : take, raw, cur), word(0));
+  }
+  bump(sl.count_word, valid ? u.Z64(valid) : u.I64(1));
+}
+
+void CodegenBuilder::EmitMissRowAppend(LFn* fn, Val* row_idx, Val* miss_rows,
+                                       Val* miss_count, Val* miss_cap,
+                                       BB* bail_bb, BB* cont_bb,
+                                       const char* tag) {
+  Val* mc = u.Load(u.i32, miss_count);
+  Val* mc64 = u.Z64(mc);
+  EmitBailIf(fn,
+             u.Or(u.b.CreateICmpUGE(mc64, miss_cap),
+                  u.b.CreateICmpUGT(row_idx, u.I64(UINT16_MAX))),
+             bail_bb, tag);
+  u.Store(u.b.CreateTrunc(row_idx, u.i16), Gep(u, u.i16, miss_rows, mc64));
+  u.Store(u.b.CreateAdd(mc, u.I32(1)), miss_count);
+  Br(u, cont_bb);
+}
+
+Val* CodegenBuilder::EmitFlatAoS16Lookup(LFn* fn, Val* table, Val* mask,
+                                         Val* key, Val* start,
+                                         bool check_wrap) {
+  static_assert(sizeof(FlatAoS16Slot) == 16 &&
+                offsetof(FlatAoS16Slot, key) == 0 &&
+                offsetof(FlatAoS16Slot, head) == 8);
+  constexpr uint64_t kEmpty = FlatAoS16Slot::kEmpty;
+  BB* pre = u.b.GetInsertBlock();
+  BB* slot = u.BB(fn, "htp.slot");
+  BB* check = u.BB(fn, "htp.key");
+  BB* next = u.BB(fn, "htp.next");
+  BB* done = u.BB(fn, "htp.done");
+  Br(u, slot);
+  SetIP(u, slot);
+  auto* pos = u.b.CreatePHI(u.i64, 2, "htp.pos");
+  pos->addIncoming(start, pre);
+  Val* head = u.Load(u.i64, EmitRecord16(u, table, pos, 8), 8);
+  CBr(u, u.Eq(head, u.I64(kEmpty)), done, check,
+      check_wrap ? nullptr : u.UnlikelyWeights());
+  SetIP(u, check);
+  CBr(u, u.Eq(u.Load(u.i64, EmitRecord16(u, table, pos), 16), key), done, next,
+      check_wrap ? nullptr : u.LikelyWeights());
+  SetIP(u, next);
+  Val* wrapped = u.And(u.Add(pos, u.I64(1)), mask);
+  pos->addIncoming(wrapped, next);
+  if (check_wrap) {
+    CBr(u, u.Eq(wrapped, start), done, slot, u.UnlikelyWeights());
+  } else {
+    Br(u, slot);
+  }
+  SetIP(u, done);
+  auto* res = u.b.CreatePHI(u.i64, check_wrap ? 3 : 2, "htp.res");
+  res->addIncoming(u.I64(kEmpty), slot);
+  res->addIncoming(head, check);
+  if (check_wrap) res->addIncoming(u.I64(kEmpty), next);
+  return res;
+}
+
+Val* CodegenBuilder::EmitHtLookupScalar(LFn* fn, StageProgram::HtLayout layout,
+                                        Val* table, Val* p0, Val* p1, Val* key,
+                                        Val* start_hash, bool inbounds,
+                                        bool check_wrap) {
+  constexpr uint64_t kEmpty = FlatAoS16Slot::kEmpty;
+  static_assert(kEmpty == ~uint64_t{0});
+  using Layout = StageProgram::HtLayout;
+  auto in_span = [&](auto&& load) -> Val* {
+    Val* slot = u.Sub(key, p0);
+    return u.IfElse(
+        u.Ule(slot, p1), "htp.in", [&]() -> Val* { return load(slot); },
+        [&]() -> Val* { return u.I64(kEmpty); });
+  };
+  switch (layout) {
+    case Layout::kFlatAoS16:
+      return EmitFlatAoS16Lookup(fn, table, p0, key, start_hash, check_wrap);
+    case Layout::kDirectArray:
+      return in_span([&](Val* slot) -> Val* {
+        Val* head = u.LoadAt(u.i32, table, slot, alignof(uint32_t), inbounds);
+        return u.b.CreateSExt(head, u.i64);
+      });
+    case Layout::kBitset:
+      return in_span([&](Val* slot) -> Val* {
+        return u.Sel(IsNull(table, slot, nullptr, nullptr, inbounds), u.I64(0),
+                     u.I64(kEmpty));
+      });
+    case Layout::kSingleton:
+      return u.Sel(u.Eq(key, p0), p1 != nullptr ? p1 : u.I64(0), u.I64(kEmpty));
+    case Layout::kSwiss16:
+      return u.I64(kEmpty);
+  }
+  return u.I64(kEmpty);
+}
+
 void CodegenBuilder::EmitSoaInitLoop(LFn* fn, Val* num_groups, Val* soa_buf,
                                      Val* state_buf,
                                      const AggStateLayout& layout,
@@ -2551,28 +2698,18 @@ void CodegenBuilder::EmitSoaCommitLoop(LFn* fn, Val* num_groups, Val* soa_buf,
           } else {
             Val* tag = rec.Tag(f);
             Val* first = rec.Empty(f, tag, prior_count);
-            if (kind == JitStageAggKind::kSumInt64) {
-              Val* delta = u.b.CreateAlignedLoad(
-                  u.i128, Gep(u, u.i64, scratch, u.I64(slots[a].off)),
-                  llvm::Align(alignof(int64_t)));
-              rec.Store128(
-                  f,
-                  u.b.CreateAdd(u.Sel(first, llvm::ConstantInt::get(u.i128, 0),
-                                      rec.Load128(f)),
-                                delta));
-              if (IsDec64SumSpec(specs[a])) {
-                Val* in_sc = u.LoadAt(u.i8, col_scales_ptr, u.I64(a));
-                u.Store(
-                    u.Sel(first, in_sc, u.Load(u.i8, rec.At(f.scale_offset))),
-                    rec.At(f.scale_offset));
-              }
-            } else {
-              Val *old = rec.Load64(f.value_offset), *now = word(0);
-              u.Store(u.Sel(u.Or(first, EmitExtremeBetter(u, kind, now, old)),
-                            now, old),
-                      rec.At(f.value_offset));
-            }
-            rec.MarkSeen(f, specs[a].meta_kind_byte, tag, first, BTrue(u));
+            const bool is_sum = kind == JitStageAggKind::kSumInt64;
+            Val* payload =
+                is_sum
+                    ? u.b.CreateAlignedLoad(
+                          u.i128, Gep(u, u.i64, scratch, u.I64(slots[a].off)),
+                          llvm::Align(alignof(int64_t)))
+                    : word(0);
+            Val* in_sc = (is_sum && IsDec64SumSpec(specs[a]))
+                             ? u.LoadAt(u.i8, col_scales_ptr, u.I64(a))
+                             : nullptr;
+            rec.StoreSumOrExtreme(f, specs[a], payload, nullptr, tag, first,
+                                  in_sc, /*is_delta128=*/is_sum);
           }
           Br(u, next);
           SetIP(u, next);

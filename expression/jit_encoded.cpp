@@ -1314,22 +1314,21 @@ bool CodegenBuilder::EmitEncodedStage(
                                           : rle_search(b.col[c], first));
       }
     }
-    Val* row = nullptr;
-    Val* pr = nullptr;
-    vector<Val*> st;
     Group g;
     auto res = EmitRegion(
         w, b.fn, sp, 0, static_cast<uint32_t>(sp.ops.size()), begin, end, inits,
         tag,
         RegionHooks{
-            .begin = [&](Val* lane, const auto& phis) {
-              st.assign(phis.begin(), phis.end());
+            .begin = [&](RegionValueEnv& env) {
               g.in.assign(read_specs.size(), {});
-              row = in_place ? u.Z64(u.LoadAt(u.i32, b.rows, lane, 4, true))
-                             : lane;
-              pr = with_sel ? u.Z64(u.LoadAt(u.i32, b.sel, row, 4, true)) : row;
+              env.row = in_place
+                            ? u.Z64(u.LoadAt(u.i32, b.rows, env.lane, 4, true))
+                            : env.lane;
+              env.key = with_sel
+                            ? u.Z64(u.LoadAt(u.i32, b.sel, env.row, 4, true))
+                            : env.row;
             },
-            .read = [&](const StageProgram::Op& op) {
+            .read = [&](const StageProgram::Op& op, RegionValueEnv& env) {
               const size_t c = op.scalar_id;
               // A decoded column binds at its decode op, not at its scan.
               if (op.kind == StageProgram::OpKind::kScanCol &&
@@ -1341,21 +1340,27 @@ bool CodegenBuilder::EmitEncodedStage(
                 const size_t k =
                     1U + static_cast<size_t>(std::ranges::find(b.rle, c) -
                                              b.rle.begin());
-                run = st[k] = rle_advance(b.col[c], st[k], pr);
+                run = env.state[k] =
+                    rle_advance(b.col[c], env.state[k], env.key);
               }
-              g.in[c] = read_col(b, sh, c, pr, with_sel, run);
+              g.in[c] = read_col(b, sh, c, env.key, with_sel, run);
             },
-            .filter = [&](const StageProgram::Op&) { eval_group(b, sh, g); },
-            .project = [&](const StageProgram::Op&) { eval_group(b, sh, g); },
-            .out_store = [&](const StageProgram::Op&) {
+            .filter = [&](const StageProgram::Op&, RegionValueEnv&) {
+              eval_group(b, sh, g);
+            },
+            .project = [&](const StageProgram::Op&, RegionValueEnv&) {
+              eval_group(b, sh, g);
+            },
+            .out_store = [&](const StageProgram::Op&, RegionValueEnv& env) {
+              Val* row = env.row;
               const SsaLane& x = g.val[root];
               if (is_filter) {
                 Val* keep = passes(x);
                 for (const uint32_t er : extra_roots) {
                   keep = u.And(keep, passes(g.val[er]));
                 }
-                st[0] =
-                    EmitAppendRows(u, b.fn, keep, row, b.rows, st[0], w, feats);
+                env.state[0] = EmitAppendRows(u, b.fn, keep, row, b.rows,
+                                              env.state[0], w, feats);
                 return;
               }
               Val* v = u.Sel(x.is_null, LaneC(x.bits, 0), LaneBits(u, x.bits));
@@ -1373,7 +1378,7 @@ bool CodegenBuilder::EmitEncodedStage(
                               ? u.b.CreateBitCast(x.is_null, u.b.getIntNTy(w))
                               : x.is_null;
               Val* off = u.And(row, u.I64(63));
-              Val* word = u.Or(st[0], u.Shl(u.Z64(bits), off));
+              Val* word = u.Or(env.state[0], u.Shl(u.Z64(bits), off));
               BB* pre = u.b.GetInsertBlock();
               BB* flush = u.BB(b.fn, "es.nfl");
               BB* next = u.BB(b.fn, "es.nfd");
@@ -1382,10 +1387,11 @@ bool CodegenBuilder::EmitEncodedStage(
               u.StoreAt(u.i64, word, b.nulls, u.LShr(row, u.I64(6)), 8, true);
               Br(u, next);
               SetIP(u, next);
-              st[0] = u.Phi2(u.i64, word, pre, u.I64(0), flush);
+              env.state[0] = u.Phi2(u.i64, word, pre, u.I64(0), flush);
             },
-            .barrier = [&](const StageProgram::Op&) { error_barrier(b, g); },
-            .end = [&] { return st; },
+            .barrier = [&](const StageProgram::Op&, RegionValueEnv&) {
+              error_barrier(b, g);
+            },
         });
     return is_filter ? std::pair<Val*, Val*>{res[0], null_word}
                      : std::pair<Val*, Val*>{cursor, res[0]};

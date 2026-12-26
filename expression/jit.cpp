@@ -3310,15 +3310,7 @@ OptK JitInt64Kernels::Impl::Compile(
             uses_two_sum |= (a.spec.kind == JitStageAggKind::kSumDouble &&
                              a.spec.lazy_exact_f64);
             any_dec64 |= IsDec64SumSpec(a.spec);
-            if (a.spec.kind == JitStageAggKind::kSumDouble) {
-              stride += 4U;
-            } else if (a.spec.kind == JitStageAggKind::kSumInt64) {
-              stride += 3U;
-            } else if (IsAggExtreme(a.spec.kind)) {
-              stride += 2U;
-            } else {
-              stride += 1U;
-            }
+            stride += Impl::SoaWordsForAgg(a.spec.kind);
           }
           impl->group_agg_layout = AggStateLayout::Build(specs);
           impl->group_agg_uses_two_sum = uses_two_sum;
@@ -4121,51 +4113,21 @@ uint64_t RunReduceStageTailC0(const JitInt64Kernels::Impl& impl,
         int64_t nc = 0;
         if (__builtin_add_overflow(c0, int64_t{1}, &nc)) return UINT64_MAX;
         AggStateLayout::StoreI64(dst_state, f.count_offset, nc);
-        const bool was_empty = c0 == 0;
-        if (ab.spec.kind == kSumInt64) {
-          const auto p128 = was_empty
-                                ? platform::Int128{0}
-                                : AggStateLayout::LoadInt128(dst_state, f);
-          AggStateLayout::StoreInt128(
-              dst_state, f, p128 + static_cast<platform::Int128>(raw));
-        } else if (ab.spec.kind == kMinInt64 || ab.spec.kind == kMaxInt64) {
-          const int64_t pv = AggStateLayout::LoadI64(dst_state, f.value_offset);
-          const bool take =
-              was_empty || (ab.spec.kind == kMinInt64 ? raw < pv : raw > pv);
-          if (take) AggStateLayout::StoreI64(dst_state, f.value_offset, raw);
-        } else if (ab.spec.kind == kMinDouble || ab.spec.kind == kMaxDouble) {
-          const double d = std::bit_cast<double>(raw);
-          if (std::isnan(d)) return UINT64_MAX;
-          const double pd = std::bit_cast<double>(
-              AggStateLayout::LoadI64(dst_state, f.value_offset));
-          const bool take =
-              was_empty || (ab.spec.kind == kMinDouble ? d < pd : d > pd);
-          if (take) AggStateLayout::StoreI64(dst_state, f.value_offset, raw);
+        if (ReadsAggValue(ab.spec.kind) && ab.spec.kind != kSumDouble) {
+          if (AggStateLayout::IsDoubleExtreme(ab.spec.kind) &&
+              std::isnan(std::bit_cast<double>(raw))) {
+            return UINT64_MAX;
+          }
+          AggFieldMergeSumOrExtreme(f, ab.spec.kind, dst_state, c0 == 0, raw);
         }
-      } else if (ab.spec.kind != kSumDouble && ab.spec.kind != kCountStar &&
-                 ab.spec.kind != kCountExpr) {
+      } else if (ReadsAggValue(ab.spec.kind) && ab.spec.kind != kSumDouble) {
         const bool was_empty = !AggStateLayout::TestBit(
             dst_state, layout.non_empty_offset, f.non_empty_bit);
-        if (ab.spec.kind == kSumInt64) {
-          const auto p128 = was_empty
-                                ? platform::Int128{0}
-                                : AggStateLayout::LoadInt128(dst_state, f);
-          AggStateLayout::StoreInt128(
-              dst_state, f, p128 + static_cast<platform::Int128>(raw));
-        } else if (ab.spec.kind == kMinInt64 || ab.spec.kind == kMaxInt64) {
-          const int64_t pv = AggStateLayout::LoadI64(dst_state, f.value_offset);
-          const bool take =
-              was_empty || (ab.spec.kind == kMinInt64 ? raw < pv : raw > pv);
-          if (take) AggStateLayout::StoreI64(dst_state, f.value_offset, raw);
-        } else if (ab.spec.kind == kMinDouble || ab.spec.kind == kMaxDouble) {
-          const double d = std::bit_cast<double>(raw);
-          if (std::isnan(d)) return UINT64_MAX;
-          const double pd = std::bit_cast<double>(
-              AggStateLayout::LoadI64(dst_state, f.value_offset));
-          const bool take =
-              was_empty || (ab.spec.kind == kMinDouble ? d < pd : d > pd);
-          if (take) AggStateLayout::StoreI64(dst_state, f.value_offset, raw);
+        if (AggStateLayout::IsDoubleExtreme(ab.spec.kind) &&
+            std::isnan(std::bit_cast<double>(raw))) {
+          return UINT64_MAX;
         }
+        AggFieldMergeSumOrExtreme(f, ab.spec.kind, dst_state, was_empty, raw);
         if (f.needs_non_empty_bit) {
           AggStateLayout::SetBit(dst_state, layout.non_empty_offset,
                                  f.non_empty_bit);
@@ -4668,48 +4630,15 @@ uint64_t JitInt64Kernels::RunReduceStage(
                                f.non_empty_bit);
       }
       if (!loc_ne) continue;
-      switch (impl_->reduce_aggs[a].spec.kind) {
-        case kCountStar:
-        case kCountExpr:
-        case kSumDouble:
-          break;
-        case kSumInt64: {
-          const auto v1 = AggStateLayout::LoadInt128(local_state, f);
-          const auto v0 = dst_ne ? AggStateLayout::LoadInt128(args.state_buf, f)
-                                 : platform::Int128{0};
-          AggStateLayout::StoreInt128(args.state_buf, f, v0 + v1);
-          break;
-        }
-        case kMinInt64:
-        case kMaxInt64: {
-          const int64_t v1 =
-              AggStateLayout::LoadI64(local_state, f.value_offset);
-          const int64_t v0 =
-              AggStateLayout::LoadI64(args.state_buf, f.value_offset);
-          const bool take =
-              !dst_ne ||
-              (impl_->reduce_aggs[a].spec.kind == kMinInt64 ? v1 < v0
-                                                            : v1 > v0);
-          if (take)
-            AggStateLayout::StoreI64(args.state_buf, f.value_offset, v1);
-          break;
-        }
-        case kMinDouble:
-        case kMaxDouble: {
-          const int64_t b1 =
-              AggStateLayout::LoadI64(local_state, f.value_offset);
-          const int64_t b0 =
-              AggStateLayout::LoadI64(args.state_buf, f.value_offset);
-          const double d1 = std::bit_cast<double>(b1);
-          const double d0 = std::bit_cast<double>(b0);
-          const bool take =
-              !dst_ne ||
-              (impl_->reduce_aggs[a].spec.kind == kMinDouble ? d1 < d0
-                                                             : d1 > d0);
-          if (take)
-            AggStateLayout::StoreI64(args.state_buf, f.value_offset, b1);
-          break;
-        }
+      const JitStageAggKind kind = impl_->reduce_aggs[a].spec.kind;
+      if (ReadsAggValue(kind) && kind != kSumDouble) {
+        const bool is_sum = kind == kSumInt64;
+        AggFieldMergeSumOrExtreme(
+            f, kind, args.state_buf, !dst_ne,
+            is_sum ? 0 : AggStateLayout::LoadI64(local_state, f.value_offset),
+            is_sum ? AggStateLayout::LoadInt128(local_state, f)
+                   : platform::Int128{0},
+            is_sum);
       }
     }
   }
