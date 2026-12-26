@@ -179,10 +179,11 @@ Status CoerceValuesToTypes(std::span<Value> vals, const TypeVec& types) {
                v.type == ValueType::kVarChar && !v.IsJson()) {
       ASSIGN_OR_RETURN(Value, tv, TryCastScalarText(v.value.varchar_value, t));
       v = std::move(tv);
-    } else if (t == ValueType::kStruct && v.type == ValueType::kVarChar) {
-      v.type = ValueType::kStruct;
     } else if (t == ValueType::kVarChar && v.type == ValueType::kStruct) {
-      v.type = ValueType::kVarChar;
+      // `TypeTag` has no `kStruct`, so expressions such as conditionals over
+      // `STRUCT(...)` may declare `kVarChar` in a plan schema while yielding a
+      // `Value::Struct`. Preserve the struct instead of overwriting its tag
+      // (which drops the payload and produces an empty string "").
     } else {
       return InvalidArg("set operation value cannot be coerced");
     }
@@ -276,7 +277,10 @@ Status CoerceTileToSchema(TileView* tile, TileArena& arena,
       tile->SetColumn(c, typed);
     }
     const TileColumnView& cur = tile->Col(c);
-    if ((types[c] != ValueType::kNull &&
+    const bool struct_as_varchar = cur.logical_type == ValueType::kStruct &&
+                                   types[c] == ValueType::kVarChar &&
+                                   !cur.is_heterogeneous;
+    if ((types[c] != ValueType::kNull && !struct_as_varchar &&
          (cur.logical_type != types[c] ||
           (cur.is_heterogeneous && !cur.is_json && !cur.IsAllNull()))) ||
         (cur.logical_type == ValueType::kVarChar && !cur.is_json &&
@@ -294,8 +298,14 @@ Status CoerceTileToSchema(TileView* tile, TileArena& arena,
     cols.reserve(types.size());
     for (size_t i = 0; i < types.size(); ++i) {
       Column col = coerced_schema.GetColumn(static_cast<slot_t>(i));
-      if (types[i] != ValueType::kNull && col.Type() != types[i]) {
-        col.SetType(types[i]);
+      const TileColumnView& cur = tile->Col(i);
+      const ValueType desired =
+          (cur.logical_type == ValueType::kStruct &&
+           types[i] == ValueType::kVarChar && !cur.is_heterogeneous)
+              ? ValueType::kStruct
+              : types[i];
+      if (desired != ValueType::kNull && col.Type() != desired) {
+        col.SetType(desired);
       }
       cols.push_back(std::move(col));
     }
@@ -1547,8 +1557,12 @@ StatusOr<bool> OocConcatSource::NextTile(PipelineContext* ctx, TileArena& arena,
           return InvalidArg(kColCountErr);
         }
         for (size_t c = 0; c < common_types_.size(); ++c) {
-          const ValueType bt = batch.Col(c).logical_type;
-          if (bt != ValueType::kNull && common_types_[c] == ValueType::kNull) {
+          const TileColumnView& col = batch.Col(c);
+          const ValueType bt = col.logical_type;
+          if (bt != ValueType::kNull &&
+              (common_types_[c] == ValueType::kNull ||
+               (common_types_[c] == ValueType::kVarChar &&
+                bt == ValueType::kStruct && !col.is_heterogeneous))) {
             common_types_[c] = bt;
           }
         }

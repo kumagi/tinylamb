@@ -25841,5 +25841,162 @@ TEST(PipelineP3bTest, RecursiveCteUnionDistinctPreservesUntaggedMixedCase) {
   }
 }
 
+TEST(PipelineP3bTest, SetOpPreservesStructValuesAcrossConcatMergeAndDistinct) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("p3b_c6_p0_9_" + RandomString()));
+  SqlEngine eng(*db);
+  {
+    TransactionContext ctx = db->BeginContext();
+    for (const char* ddl :
+         {"CREATE TABLE p_raw (id INT64, c STRING)",
+          "INSERT INTO p_raw VALUES (10, 'a'), (20, 'A'), (6000, 'z')"}) {
+      auto res = eng.Execute(ctx, ddl);
+      ASSERT_TRUE(res.HasValue()) << ddl << ": " << eng.LastError();
+      (void)res.Value().Collect();
+      ASSERT_EQ(res.Value().GetStatus(), Status::kSuccess) << ddl;
+    }
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+
+  for (const bool disable_jit : {false, true}) {
+    const ScopedEnvVar no_stage("TINYLAMB_DISABLE_STAGE_JIT",
+                                disable_jit ? "1" : "0");
+    const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", disable_jit ? "0" : "1");
+    const ScopedEnvVar eager_jit("TINYLAMB_JIT_THRESHOLD_ROWS",
+                                 disable_jit ? "100000" : "1");
+    SetStageEvalDisabledForProcess(disable_jit);
+    const ScopeExit restore_stage(
+        [&]() noexcept { SetStageEvalDisabledForProcess(false); });
+    for (const bool spill : {false, true}) {
+      SCOPED_TRACE(std::string(disable_jit ? "jit=off " : "jit=on ") +
+                   (spill ? "spill" : "resident"));
+      const TestKnobsGuard guard(spill ? 4096U : (size_t{64} << 20), spill);
+      TransactionContext ctx = db->BeginContext();
+      const auto run = [&](const std::string& sql) -> std::vector<Row> {
+        auto res = eng.Execute(ctx, sql);
+        EXPECT_TRUE(res.HasValue()) << sql << ": " << eng.LastError();
+        if (!res.HasValue()) {
+          return {};
+        }
+        auto rows = res.Value().Collect();
+        EXPECT_EQ(res.Value().GetStatus(), Status::kSuccess) << sql;
+        return rows;
+      };
+
+      const std::string union_all =
+          "SELECT id, STRUCT(c AS c) AS s FROM p_raw WHERE id <= 5000 "
+          "UNION ALL "
+          "SELECT id, STRUCT(c AS c) AS s FROM p_raw WHERE id > 5000";
+      auto rows = run("SELECT id, s FROM (" + union_all + ") ORDER BY id");
+      ASSERT_EQ(rows.size(), 3U);
+      const std::array<std::pair<int64_t, std::string>, 3> want{
+          {{10, "a"}, {20, "A"}, {6000, "z"}}};
+      for (size_t i = 0; i < 3; ++i) {
+        EXPECT_EQ(rows[i][0].AsInt64(), want[i].first);
+        ASSERT_EQ(rows[i][1].type, ValueType::kStruct)
+            << "row " << i << " got " << rows[i][1].AsString();
+        ASSERT_EQ(rows[i][1].StructFields().size(), 1U);
+        EXPECT_EQ(rows[i][1].StructFields()[0].second.AsStringView(),
+                  want[i].second);
+      }
+
+      // Bare UNION ALL without outer ORDER BY (OocConcatSource directly).
+      auto bare = run(union_all);
+      ASSERT_EQ(bare.size(), 3U);
+      std::ranges::sort(bare, {}, [](const Row& r) { return r[0].AsInt64(); });
+      for (size_t i = 0; i < 3; ++i) {
+        EXPECT_EQ(bare[i][0].AsInt64(), want[i].first);
+        ASSERT_EQ(bare[i][1].type, ValueType::kStruct)
+            << "bare row " << i << " got " << bare[i][1].AsString();
+        ASSERT_EQ(bare[i][1].StructFields().size(), 1U);
+        EXPECT_EQ(bare[i][1].StructFields()[0].second.AsStringView(),
+                  want[i].second);
+      }
+
+      // Outer field read s.c over UNION ALL.
+      auto projected =
+          run("SELECT id, s.c FROM (" + union_all + ") ORDER BY id");
+      ASSERT_EQ(projected.size(), 3U);
+      for (size_t i = 0; i < 3; ++i) {
+        EXPECT_EQ(projected[i][1].AsStringView(), want[i].second);
+      }
+
+      // Conditional wrapping STRUCT (may declare kVarChar because TypeTag has
+      // no kStruct) plus a sibling INT64->DOUBLE widening column that forces
+      // CoerceTileToSchema to rebuild the tile.
+      auto widened =
+          run("SELECT id, s FROM ("
+              "SELECT id, IF(id = 10, STRUCT(c AS c), STRUCT('b' AS c)) AS s "
+              "FROM p_raw WHERE id <= 20 "
+              "UNION ALL "
+              "SELECT CAST(id AS DOUBLE), STRUCT(c AS c) AS s "
+              "FROM p_raw WHERE id > 5000) ORDER BY id");
+      ASSERT_EQ(widened.size(), 3U);
+      EXPECT_EQ(widened[0][1].type, ValueType::kStruct);
+      EXPECT_EQ(widened[0][1].StructFields()[0].second.AsStringView(), "a");
+      EXPECT_EQ(widened[1][1].type, ValueType::kStruct);
+      EXPECT_EQ(widened[1][1].StructFields()[0].second.AsStringView(), "b");
+      EXPECT_EQ(widened[2][1].type, ValueType::kStruct);
+      EXPECT_EQ(widened[2][1].StructFields()[0].second.AsStringView(), "z");
+
+      // NULL + STRUCT in both branch orders.
+      for (const std::string& sql : {
+               std::string("SELECT id, s FROM ("
+                           "SELECT 1 AS id, NULL AS s "
+                           "UNION ALL "
+                           "SELECT id, STRUCT(c AS c) AS s FROM p_raw "
+                           "WHERE id = 10) ORDER BY id"),
+               std::string("SELECT id, s FROM ("
+                           "SELECT id, STRUCT(c AS c) AS s FROM p_raw "
+                           "WHERE id = 10 "
+                           "UNION ALL "
+                           "SELECT 100 AS id, NULL AS s) ORDER BY id"),
+           }) {
+        auto nr = run(sql);
+        ASSERT_EQ(nr.size(), 2U) << sql;
+        const size_t s_idx = nr[0][1].IsNull() ? 1U : 0U;
+        EXPECT_TRUE(nr[1U - s_idx][1].IsNull()) << sql;
+        ASSERT_EQ(nr[s_idx][1].type, ValueType::kStruct) << sql;
+        EXPECT_EQ(nr[s_idx][1].StructFields()[0].second.AsStringView(), "a");
+      }
+
+      // UNION DISTINCT deduplicates duplicates and keeps structs intact.
+      auto distinct =
+          run("SELECT id, s FROM ("
+              "SELECT id, STRUCT(c AS c) AS s FROM p_raw WHERE id <= 20 "
+              "UNION DISTINCT "
+              "SELECT id, STRUCT(c AS c) AS s FROM p_raw WHERE id >= 20"
+              ") ORDER BY id");
+      ASSERT_EQ(distinct.size(), 3U);
+      for (size_t i = 0; i < 3; ++i) {
+        ASSERT_EQ(distinct[i][1].type, ValueType::kStruct);
+        EXPECT_EQ(distinct[i][1].StructFields()[0].second.AsStringView(),
+                  want[i].second);
+      }
+
+      // Genuine STRING vs STRUCT fails closed instead of producing empty
+      // STRUCT().
+      for (const std::string& bad : {
+               std::string("SELECT STRUCT(c AS c) FROM p_raw WHERE id = 10 "
+                           "UNION ALL SELECT 'not_a_struct'"),
+               std::string("SELECT 'not_a_struct' "
+                           "UNION ALL SELECT STRUCT(c AS c) FROM p_raw "
+                           "WHERE id = 10"),
+           }) {
+        auto res = eng.Execute(ctx, bad);
+        Status st = res.GetStatus();
+        if (res.HasValue()) {
+          (void)res.Value().Collect();
+          st = res.Value().GetStatus();
+        }
+        EXPECT_EQ(st.GetCode(), StatusCode::kInvalidArgument)
+            << bad << ": " << st;
+      }
+
+      EXPECT_EQ(ctx.txn_.Abort(), Status::kSuccess);
+    }
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb
