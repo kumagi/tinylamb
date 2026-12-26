@@ -30,9 +30,13 @@ serializes through here; depends only on `common/`.
   plain `VARCHAR` comparisons/sorts incur zero string-prefix checks; tests that
   exercise untagged synthetic ENUM ordering opt in explicitly),
   `CompareWithCollation`/`CompareUnderCollation`/`EqualUnderCollation`
-  (peer equality with DISTINCT's NaN/-0.0 canonicalization) and
+  (peer equality with DISTINCT's NaN/-0.0 canonicalization; all recurse into
+  `STRUCT`/`ARRAY`, where each nested text folds by its **own** tag so mixed
+  tags still give a strict weak ordering that agrees with
+  `CanonicalDistinctValue`, while a scalar pair folds when either side asks) and
   `SortKeyOrder` + `MakeSortKeyOrder` (NULL placement, direction, collation —
-  what every sort-shaped operator resolves its keys through). No locale
+  what every sort-shaped operator resolves its keys through; `Observe` rejects
+  mixed collations per field path, not only at top level). No locale
   collation: a non-`binary` spec folds, non-ASCII keeps byte order.
 - `row.{hpp,cpp}` — `Row{vector<Value>}`: `Serialize`/`Deserialize` (needs a
   `Schema`), `TryPeekInteger` (StatusOr<optional<int64_t>>; NULL/non-integer is

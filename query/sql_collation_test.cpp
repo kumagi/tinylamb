@@ -20,6 +20,7 @@
 
 #include "common/memory_budget.hpp"
 #include "common/random_string.hpp"
+#include "common/scope_exit.hpp"
 #include "common/status_or.hpp"
 #include "common/test_util.hpp"
 #include "database/database.hpp"
@@ -780,6 +781,98 @@ TEST_F(SqlCollationTest, NestedStructAndArrayCollatePersistAndRejectBadJoin) {
     EXPECT_EQ(IntColumn(after_upd_ord, 0), (std::vector<int64_t>{3, 1, 2}));
   }
   db->DeleteAll();
+}
+
+namespace {
+
+// Runs `body` resident and with every OOC operator forced to spill.
+template <typename Fn>
+void ForResidentAndSpill(Fn&& body) {
+  auto& budget = ProcessMemoryBudget::Global();
+  const bool previous = budget.AlwaysSpillEnabled();
+  const ScopeExit restore(
+      [&]() noexcept { budget.SetTestAlwaysSpill(previous); });
+  for (const bool spill : {false, true}) {
+    SCOPED_TRACE(spill ? "spill" : "resident");
+    budget.SetTestAlwaysSpill(spill);
+    body();
+  }
+}
+
+int64_t Scalar(const std::vector<Row>& rows) {
+  return rows.size() == 1 ? rows[0][0].AsInt64() : -1;
+}
+
+}  // namespace
+
+TEST_F(SqlCollationTest, MixedNestedCollationsAreRejectedByOrderBy) {
+  const auto rows_of = [](const char* open, const char* close) {
+    std::string sql;
+    for (const char* text : {"'B'", "COLLATE('b', 'und:ci')", "'a'"}) {
+      sql += sql.empty() ? "SELECT " : " UNION ALL SELECT ";
+      sql += std::string(open) + text + close + " AS s";
+    }
+    return sql;
+  };
+  for (const std::string& rows :
+       {rows_of("STRUCT(", " AS c)"), rows_of("[", "]")}) {
+    ForResidentAndSpill([&] {
+      for (const char* suffix : {"", " LIMIT 2", " LIMIT 2 WITH TIES"}) {
+        TransactionContext ctx = Begin();
+        SqlEngine engine(database());
+        const std::string sql =
+            "SELECT s FROM (" + rows + ") ORDER BY s" + suffix + ";";
+        SCOPED_TRACE(sql);
+
+        auto prepared = engine.Prepare(ctx, sql);
+        Status status = prepared.GetStatus();
+        if (prepared.HasValue()) {
+          Row row;
+          while (prepared.Value()->Next(&row, nullptr)) {
+          }
+          status = prepared.Value()->GetStatus();
+        }
+
+        EXPECT_EQ(status, Status::kInvalidArgument);
+        EXPECT_NE(status.GetMessage().find("collation"), std::string::npos)
+            << status;
+      }
+      // Grouping needs no order: each value folds by its own collation.
+      TransactionContext ctx = Begin();
+      const std::vector<Row> groups = RunSql(
+          ctx, database(),
+          "SELECT COUNT(*) FROM (SELECT s FROM (" + rows + ") GROUP BY s);");
+      EXPECT_EQ(Scalar(groups), 3);
+    });
+  }
+}
+
+TEST_F(SqlCollationTest, MixedNestedCollationSkewSurvivesGroupBySpill) {
+  // 3000 rows over few keys whose nested tags alternate, so partitions stay
+  // skewed and fall back to sorting canonical keys.
+  const std::string rows =
+      "SELECT x, IF(MOD(x, 2) = 0, "
+      "STRUCT(COLLATE(IF(MOD(x, 3) = 0, 'B', 'b'), 'und:ci') AS c), "
+      "STRUCT(IF(MOD(x, 3) = 0, 'B', 'a') AS c)) AS s "
+      "FROM UNNEST(GENERATE_ARRAY(1, 3000)) AS x";
+  ForResidentAndSpill([&] {
+    TransactionContext ctx = Begin();
+
+    const std::vector<Row> counts =
+        RunSql(ctx, database(),
+               "SELECT n FROM (SELECT s, COUNT(*) AS n FROM (" + rows +
+                   ") GROUP BY s) ORDER BY n;");
+    const std::vector<Row> distinct =
+        RunSql(ctx, database(),
+               "SELECT COUNT(*) FROM (SELECT DISTINCT s FROM (" + rows + "));");
+    const std::vector<Row> per_group = RunSql(
+        ctx, database(), "SELECT COUNT(DISTINCT s) FROM (" + rows + ");");
+
+    // ci 'b'/'B' is one group; untagged 'B' and 'a' stay their own.
+    EXPECT_EQ(IntColumn(counts, 0), (std::vector<int64_t>{500, 1000, 1500}));
+    EXPECT_EQ(Scalar(distinct), 3);
+    EXPECT_EQ(Scalar(per_group), 3);
+  });
 }
 
 }  // namespace tinylamb

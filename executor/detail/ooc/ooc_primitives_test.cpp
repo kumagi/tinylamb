@@ -27,6 +27,7 @@
 #include "executor/detail/ooc/swc_buffer.hpp"
 #include "executor/detail/ooc/tile_builder.hpp"
 #include "executor/detail/ooc/tuple_row_layout.hpp"
+#include "executor/detail/pipeline/pipeline_ops.hpp"
 #include "executor/detail/query_memory.hpp"
 #include "expression/data_chunk.hpp"
 #include "expression/jit.hpp"
@@ -6406,4 +6407,113 @@ TEST(OocTilePrimitivesTest, ExternalSorterTopKOrderedDictVarcharFence) {
 }
 
 }  // namespace
+
+TEST(ExternalSorterTest, NestedCollationTagsFollowTheKeyContract) {
+  TempDirGuard dir("ooc_sorter_nested_collation");
+  SpillStore store(SpillStoreOptions{.temp_dir = dir.path});
+  const auto ci = [](const char* s) { return Value(s).WithCollation(2); };
+  const auto s = [](Value v) { return Value::Struct({{"c", std::move(v)}}); };
+  const auto arr = [](Value v) {
+    return Value::Array({std::move(v)}, "STRING");
+  };
+  const auto sort = [&](OocSortKey key, const std::vector<Value>& values,
+                        bool spill, std::vector<int64_t>* ids) -> Status {
+    ExternalSorter sorter(ExternalSorter::Options{
+        .spill_store = &store,
+        .memory_budget_bytes = 4ULL << 20,
+        .keys = {key},
+        .limit = std::nullopt,
+        .force_spill = spill,
+    });
+    for (size_t i = 0; i < values.size(); ++i) {
+      RETURN_IF_FAIL(
+          sorter.AddRow(Row({values[i], Value(static_cast<int64_t>(i + 1))})));
+    }
+    RETURN_IF_FAIL(sorter.Finish());
+    Row row;
+    while (true) {
+      ASSIGN_OR_RETURN(bool, has, sorter.NextRow(&row));
+      if (!has) {
+        return Status::kSuccess;
+      }
+      ids->push_back(row[1].AsInt64());
+    }
+  };
+  for (const bool spill : {false, true}) {
+    for (const bool is_array : {false, true}) {
+      SCOPED_TRACE(testing::Message() << spill << is_array);
+      const auto wrap = [&](Value v) {
+        return is_array ? arr(std::move(v)) : s(std::move(v));
+      };
+      const std::vector<Value> mixed{wrap(ci("b")), wrap(Value("a")),
+                                     wrap(Value("B")), wrap(ci("A")),
+                                     wrap(Value("b"))};
+      std::vector<int64_t> raw, raw_desc, folded, rejected, homogeneous;
+
+      const Status raw_st =
+          sort({.ignore_collation_tags = true}, mixed, spill, &raw);
+      const Status desc_st =
+          sort({.ascending = false, .ignore_collation_tags = true}, mixed,
+               spill, &raw_desc);
+      const Status fold_st =
+          sort({.ignore_collation_tags = true, .fold_ci_values = true}, mixed,
+               spill, &folded);
+      const Status mixed_st = sort({}, mixed, spill, &rejected);
+      const Status ci_st =
+          sort({}, {wrap(ci("b")), wrap(ci("A")), wrap(ci("a"))}, spill,
+               &homogeneous);
+
+      // Raw bytes: 'A' < 'B' < 'a' < 'b' = 'b' (stable).
+      ASSERT_SUCCESS(raw_st);
+      EXPECT_EQ(raw, (std::vector<int64_t>{4, 3, 2, 1, 5}));
+      ASSERT_SUCCESS(desc_st);
+      EXPECT_EQ(raw_desc, (std::vector<int64_t>{1, 5, 2, 3, 4}));
+      // Own-tag folds: 'B' < 'a' = ci 'A' < ci 'b' = 'b'.
+      ASSERT_SUCCESS(fold_st);
+      EXPECT_EQ(folded, (std::vector<int64_t>{3, 2, 4, 1, 5}));
+      EXPECT_EQ(mixed_st, Status::kInvalidArgument);
+      ASSERT_SUCCESS(ci_st);
+      EXPECT_EQ(homogeneous, (std::vector<int64_t>{2, 3, 1}));
+    }
+  }
+}
+
+// StreamDistinct compares neighbours inside a tile and across tiles; both must
+// call STRUCT/ARRAY peers equal the way the preceding sort did.
+TEST(OocTilePrimitivesTest, AdjacentDistinctFoldsNestedCaseInsensitivePeers) {
+  TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+  const auto ci = [](const char* s) { return Value(s).WithCollation(2); };
+  const auto s = [](Value v) { return Value::Struct({{"c", std::move(v)}}); };
+  const auto arr = [](Value v) {
+    return Value::Array({std::move(v)}, "STRING");
+  };
+  const auto make_tile = [&](const std::vector<Value>& cells, TileView* out) {
+    TileBuilder builder;
+    builder.ResetUntyped(arena, 1, static_cast<uint32_t>(cells.size()));
+    for (const Value& cell : cells) {
+      ASSERT_SUCCESS(builder.AppendRow(Row({cell})));
+    }
+    ASSERT_SUCCESS(builder.Finish(out));
+  };
+  const std::vector<std::vector<std::vector<Value>>> inputs{
+      {{s(ci("a")), s(ci("A")), s(ci("b"))}, {s(ci("B")), s(ci("c"))}},
+      {{arr(ci("a")), arr(ci("A")), arr(ci("b"))},
+       {arr(ci("B")), arr(ci("c"))}}};
+  for (const auto& tiles : inputs) {
+    AdjacentDistinctOp op;
+    ASSERT_SUCCESS(op.Open(nullptr));
+    std::vector<uint32_t> kept;
+
+    for (const auto& cells : tiles) {
+      TileView tile, out;
+      ASSERT_NO_FATAL_FAILURE(make_tile(cells, &tile));
+      bool exhausted = false;
+      ASSERT_SUCCESS(op.ProcessTile(nullptr, tile, arena, &out, &exhausted));
+      kept.push_back(out.Size());
+    }
+
+    EXPECT_EQ(kept, (std::vector<uint32_t>{2, 1}));
+  }
+}
+
 }  // namespace tinylamb

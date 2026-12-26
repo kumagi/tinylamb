@@ -6,6 +6,7 @@
 #include <cassert>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <vector>
 
 namespace tinylamb {
@@ -234,15 +235,37 @@ int CompareVarCharForOrderBy(std::string_view left, std::string_view right,
 }
 
 namespace {
+
+// Text whose sides fold independently: compare(canonical(l), canonical(r)).
+int CompareTextFolds(const Value& left, bool left_ci, const Value& right,
+                     bool right_ci) noexcept {
+  const std::string_view l = left.value.varchar_value;
+  const std::string_view r = right.value.varchar_value;
+  if (left_ci && right_ci) {
+    return CompareAsciiCi(l, r);
+  }
+  if (HasComplianceEnumRanks()) [[unlikely]] {
+    // Rank order is not byte order, so keep the two domains apart.
+    return left_ci ? 1 : -1;
+  }
+  return Cmp3(CompareFoldedVarChar(l, left_ci, r, right_ci), 0);
+}
+
+// `lhs_coll` / `rhs_coll` are the collations each side folds under.
 int CompareUnderCollationRec(const Value& left,  // NOLINT(misc-no-recursion)
-                             const Value& right, Collation collation,
-                             size_t depth) {
+                             Collation lhs_coll, const Value& right,
+                             Collation rhs_coll, size_t depth) {
   if (left.IsNull() || right.IsNull()) {
     return (left.IsNull() && right.IsNull()) ? 0 : (left.IsNull() ? -1 : 1);
   }
-  if (collation == Collation::kCaseInsensitive && IsCollatableText(left) &&
-      IsCollatableText(right)) {
-    return CompareAsciiCi(left.value.varchar_value, right.value.varchar_value);
+  if (left.type == ValueType::kVarChar && right.type == ValueType::kVarChar) {
+    const bool lci =
+        lhs_coll == Collation::kCaseInsensitive && IsCollatableText(left);
+    const bool rci =
+        rhs_coll == Collation::kCaseInsensitive && IsCollatableText(right);
+    if (lci || rci) {
+      return CompareTextFolds(left, lci, right, rci);
+    }
   }
   if ((left.type == ValueType::kStruct || left.type == ValueType::kArray) &&
       left.type == right.type && depth <= Value::kMaxArrayNestingDepth) {
@@ -265,8 +288,10 @@ int CompareUnderCollationRec(const Value& left,  // NOLINT(misc-no-recursion)
           is_array ? left.ArrayElements()[i] : left.StructFields()[i].second;
       const Value& r =
           is_array ? right.ArrayElements()[i] : right.StructFields()[i].second;
-      const int c =
-          CompareUnderCollationRec(l, r, ResolveCollation(l, r), depth + 1);
+      // Resolving one collation per pair would not be transitive here: 'B' ~
+      // ci 'b' and 'a' < ci 'b' while 'B' < 'a'.
+      const int c = CompareUnderCollationRec(l, CollationOf(l), r,
+                                             CollationOf(r), depth + 1);
       if (c != 0) {
         return c;
       }
@@ -282,12 +307,16 @@ int CompareWithCollation(const Value& left, const Value& right) {
 }
 int CompareUnderCollation(const Value& left, const Value& right,
                           Collation collation) {
-  return CompareUnderCollationRec(left, right, collation, /*depth=*/0);
+  return CompareUnderCollationRec(left, collation, right, collation,
+                                  /*depth=*/0);
 }
 
 bool EqualUnderCollation(const Value& left, const Value& right) {
   if (left.IsNull() || right.IsNull()) {
     return left.IsNull() && right.IsNull();
+  }
+  if (left.type != right.type) {
+    return left == right;
   }
   if (ResolveCollation(left, right) == Collation::kCaseInsensitive &&
       IsCollatableText(left) && IsCollatableText(right)) {
@@ -295,21 +324,61 @@ bool EqualUnderCollation(const Value& left, const Value& right) {
     const std::string_view r = right.value.varchar_value;
     return l.size() == r.size() && CompareAsciiCi(l, r) == 0;
   }
+  if (left.type == ValueType::kStruct) {
+    return left.StructFields().size() == right.StructFields().size() &&
+           CompareWithCollation(left, right) == 0;
+  }
+  if (left.type == ValueType::kArray) {
+    return left.ArrayElements().size() == right.ArrayElements().size() &&
+           CompareWithCollation(left, right) == 0;
+  }
   return left == right;
 }
 
-Status SortKeyOrder::Observe(const Value& value) {
+Status SortKeyOrder::ObserveAt(  // NOLINT(misc-no-recursion)
+    const Value& value, Collation key, size_t depth, Domain* domain) {
+  if (value.IsNull() || depth > Value::kMaxArrayNestingDepth) {
+    return Status::kSuccess;
+  }
+  if (value.type == ValueType::kStruct) {
+    const auto& fields = value.StructFields();
+    if (domain->parts.size() < fields.size()) {
+      domain->parts.resize(fields.size());
+    }
+    for (size_t i = 0; i < fields.size(); ++i) {
+      RETURN_IF_FAIL(ObserveAt(fields[i].second, Collation::kNone, depth + 1,
+                               &domain->parts[i]));
+    }
+    return Status::kSuccess;
+  }
+  if (value.type == ValueType::kArray) {
+    if (domain->parts.empty()) {
+      domain->parts.resize(1);
+    }
+    for (const Value& element : value.ArrayElements()) {
+      RETURN_IF_FAIL(ObserveAt(element, Collation::kNone, depth + 1,
+                               &domain->parts.front()));
+    }
+    return Status::kSuccess;
+  }
   if (!IsCollatableText(value)) {
     return Status::kSuccess;
   }
-  const Collation effective = EffectiveSortCollation(collation_, value);
-  if ((collation_ != Collation::kNone && effective != collation_) ||
-      (observed_ != Collation::kNone && observed_ != effective)) {
+  const Collation effective = EffectiveSortCollation(key, value);
+  if ((key != Collation::kNone && effective != key) ||
+      (domain->observed != Collation::kNone && domain->observed != effective)) {
     return StatusError(StatusCode::kInvalidArgument,
                        "incompatible collations in ORDER BY key");
   }
-  observed_ = effective;
+  domain->observed = effective;
   return Status::kSuccess;
+}
+
+Status SortKeyOrder::Observe(const Value& value) try {
+  return ObserveAt(value, collation_, /*depth=*/0, &domain_);
+} catch (const std::bad_alloc&) {
+  return StatusError(StatusCode::kMemoryLimitExceeded,
+                     "out of memory observing an ORDER BY key");
 }
 
 int SortKeyOrder::Compare(const Value& left, const Value& right) const {

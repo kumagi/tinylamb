@@ -390,4 +390,129 @@ TEST(CollationTest, JsonIgnoresCaseInsensitiveCollationFolding) {
   EXPECT_EQ(obs_st, Status::kSuccess);
 }
 
+TEST(CollationTest, NestedOrderIsAStrictWeakOrderingForMixedCollations) {
+  const auto s = [](Value v) { return Value::Struct({{"c", std::move(v)}}); };
+  const auto a = [](std::vector<Value> v) {
+    return Value::Array(std::move(v), "STRING");
+  };
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const std::vector<std::vector<Value>> domains = {
+      {Value(), s(Value()), s(Value("B")), s(Value("b")), s(Value("a")),
+       s(Value("A")), s(Ci("b")), s(Ci("B")), s(Ci("a")), s(Bin("b")),
+       s(Bin("B")), s(Value("")), s(Ci("ab")), s(Value("aB"))},
+      {a({}), a({Value("B")}), a({Ci("b")}), a({Value("a")}), a({Ci("A")}),
+       a({Value("B"), Value("a")}), a({Ci("B"), Value("A")}),
+       a({Value(), Ci("x")}), a({Ci("b"), Ci("A")})},
+      {s(Value(nan)), s(Value(-nan)), s(Value(0.0)), s(Value(-0.0)),
+       s(Value(-1.5)), s(Value())},
+      {s(s(Value("B"))), s(s(Ci("b"))), s(s(Value("a"))), s(a({Ci("B")})),
+       s(a({Value("b")})), s(a({Value("A")}))},
+      {s(Value(R"({"K":1})").WithJson()), s(Ci(R"({"k":1})")),
+       s(Value(R"({"k":1})").WithJson()), s(Value("x"))}};
+  const SortKeyOrder asc{true}, desc{false};
+  for (const std::vector<Value>& values : domains) {
+    for (const Value& x : values) {
+      EXPECT_EQ(CompareWithCollation(x, x), 0) << x;
+      for (const Value& y : values) {
+        const int xy = CompareWithCollation(x, y);
+        EXPECT_EQ(xy, -CompareWithCollation(y, x)) << x << " " << y;
+        EXPECT_EQ(EqualUnderCollation(x, y), xy == 0) << x << " " << y;
+        if (!x.IsNull() && !y.IsNull()) {
+          EXPECT_EQ(asc.Compare(x, y), xy) << x << " " << y;
+          EXPECT_EQ(desc.Compare(x, y), -xy) << x << " " << y;
+        }
+        for (const Value& z : values) {
+          const int yz = CompareWithCollation(y, z);
+          if (xy <= 0 && yz <= 0) {
+            const int xz = CompareWithCollation(x, z);
+            EXPECT_LE(xz, 0) << x << " " << y << " " << z;
+            EXPECT_EQ(xz == 0, xy == 0 && yz == 0) << x << " " << y << " " << z;
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST(CollationTest, FixedCollationOrdersMixedScalarsTransitively) {
+  const std::vector<Value> values{
+      Value(),         Value("B"),
+      Ci("b"),         Value("a"),
+      Bin("A"),        Ci("A"),
+      Bin("b"),        Value(""),
+      Value("[b"),     Value(R"({"K":1})").WithJson(),
+      Ci(R"({"k":1})")};
+  for (const Collation coll :
+       {Collation::kNone, Collation::kBinary, Collation::kCaseInsensitive}) {
+    const SortKeyOrder order{true, true, coll};
+    for (const Value& x : values) {
+      for (const Value& y : values) {
+        const int xy = CompareUnderCollation(x, y, coll);
+        const int oxy = order.Compare(x, y);
+        EXPECT_EQ(xy, -CompareUnderCollation(y, x, coll)) << x << " " << y;
+        for (const Value& z : values) {
+          if (xy <= 0 && CompareUnderCollation(y, z, coll) <= 0) {
+            EXPECT_LE(CompareUnderCollation(x, z, coll), 0)
+                << x << " " << y << " " << z;
+          }
+          if (oxy <= 0 && order.Compare(y, z) <= 0) {
+            EXPECT_LE(order.Compare(x, z), 0) << x << " " << y << " " << z;
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST(CollationTest, EqualUnderCollationRecursesIntoContainers) {
+  const auto s = [](Value v) { return Value::Struct({{"c", std::move(v)}}); };
+  const auto arr = [](std::vector<Value> v) {
+    return Value::Array(std::move(v), "STRING");
+  };
+  const Value nan(std::numeric_limits<double>::quiet_NaN());
+
+  EXPECT_TRUE(EqualUnderCollation(s(Ci("a")), s(Ci("A"))));
+  EXPECT_TRUE(EqualUnderCollation(s(s(Ci("a"))), s(s(Ci("A")))));
+  EXPECT_TRUE(
+      EqualUnderCollation(arr({Ci("a"), Value()}), arr({Ci("A"), Value()})));
+  EXPECT_TRUE(EqualUnderCollation(s(nan), s(nan)));
+  EXPECT_TRUE(EqualUnderCollation(s(Value(0.0)), s(Value(-0.0))));
+  EXPECT_TRUE(EqualUnderCollation(s(Value()), s(Value())));
+  EXPECT_FALSE(EqualUnderCollation(s(Value("a")), s(Value("A"))));
+  EXPECT_FALSE(EqualUnderCollation(s(Bin("a")), s(Bin("A"))));
+  EXPECT_FALSE(EqualUnderCollation(s(Value()), Value()));
+  EXPECT_FALSE(EqualUnderCollation(arr({Ci("a")}), arr({Ci("a"), Ci("b")})));
+  EXPECT_FALSE(EqualUnderCollation(arr({}), Value::Array({}, "INT64")));
+}
+
+TEST(CollationTest, SortKeyOrderTracksOneCollationDomainPerNestedPosition) {
+  const auto pair = [](Value x, Value y) {
+    return Value::Struct({{"x", std::move(x)}, {"y", std::move(y)}});
+  };
+  const auto arr = [](std::vector<Value> v) {
+    return Value::Array(std::move(v), "STRING");
+  };
+
+  // Fields own separate domains; NULL fields and containers are neutral.
+  SortKeyOrder fields{true};
+  EXPECT_EQ(fields.Observe(pair(Ci("a"), Value("b"))), Status::kSuccess);
+  EXPECT_EQ(fields.Observe(Value()), Status::kSuccess);
+  EXPECT_EQ(fields.Observe(pair(Value(), Bin("B"))), Status::kSuccess);
+  EXPECT_EQ(fields.Observe(pair(Ci("A"), Value("c"))), Status::kSuccess);
+  EXPECT_EQ(fields.Observe(pair(Value("a"), Value("c"))),
+            Status::kInvalidArgument);
+
+  SortKeyOrder elements{true};
+  EXPECT_EQ(elements.Observe(arr({})), Status::kSuccess);
+  EXPECT_EQ(elements.Observe(arr({Ci("a"), Value(), Ci("b")})),
+            Status::kSuccess);
+  EXPECT_EQ(elements.Observe(arr({Ci("a"), Value("b")})),
+            Status::kInvalidArgument);
+
+  SortKeyOrder deep{true};
+  EXPECT_EQ(deep.Observe(pair(arr({Value("a")}), Value(1))), Status::kSuccess);
+  EXPECT_EQ(deep.Observe(pair(arr({Ci("a")}), Value(1))),
+            Status::kInvalidArgument);
+}
+
 }  // namespace tinylamb

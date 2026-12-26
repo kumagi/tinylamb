@@ -32,10 +32,11 @@ struct OocSortKey {
   bool ascending{true};
   std::optional<bool> nulls_first{std::nullopt};
   Collation collation{Collation::kNone};
-  // Skip ORDER BY mixed-collation validation and compare non-interval VARCHAR
-  // by raw bytes (for CanonicalDistinctValue keys).
+  // Skip ORDER BY mixed-collation validation and compare VARCHAR, including
+  // text nested in STRUCT/ARRAY, by raw bytes (for CanonicalDistinctValue
+  // keys).
   bool ignore_collation_tags{false};
-  // Fold each non-interval VARCHAR iff its own tag is kCaseInsensitive.
+  // Fold each (possibly nested) VARCHAR iff its own tag is kCaseInsensitive.
   bool fold_ci_values{false};
 };
 

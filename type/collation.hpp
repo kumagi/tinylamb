@@ -2,6 +2,7 @@
 #ifndef TINYLAMB_TYPE_COLLATION_HPP
 #define TINYLAMB_TYPE_COLLATION_HPP
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <optional>
@@ -9,6 +10,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include "common/string_util.hpp"
 #include "type/value.hpp"
@@ -103,6 +105,30 @@ enum class Collation : uint8_t {
                                            std::string_view right,
                                            bool case_insensitive) noexcept;
 
+// Byte-wise order in which each side folds ASCII case iff its own flag is set:
+// compare(fold(left), fold(right)), hence a strict weak ordering even when the
+// two sides carry different collations.
+[[nodiscard]] inline int CompareFoldedVarChar(std::string_view left,
+                                              bool left_ci,
+                                              std::string_view right,
+                                              bool right_ci) noexcept {
+  if (!left_ci && !right_ci) {
+    return left.compare(right);
+  }
+  const size_t n = std::min(left.size(), right.size());
+  for (size_t i = 0; i < n; ++i) {
+    const auto lc =
+        static_cast<unsigned char>(left_ci ? AsciiToLower(left[i]) : left[i]);
+    const auto rc = static_cast<unsigned char>(right_ci ? AsciiToLower(right[i])
+                                                        : right[i]);
+    if (lc != rc) {
+      return lc < rc ? -1 : 1;
+    }
+  }
+  return left.size() == right.size() ? 0
+                                     : (left.size() < right.size() ? -1 : 1);
+}
+
 // Optional compliance ENUM rank registry (disabled in production by default).
 [[nodiscard]] inline bool HasComplianceEnumRanks() noexcept {
   return Value::ComplianceEnumOrderingEnabled();
@@ -134,9 +160,17 @@ class ScopedComplianceEnumRanks {
 [[nodiscard]] bool AppendComplianceEnumSortKey(std::string_view value,
                                                std::string* out);
 
+// Scalar text resolves one collation per pair (either side folds), matching the
+// `=` predicate; that is only an ordering within one collation domain, so
+// sorts go through SortKeyOrder. Text nested in STRUCT/ARRAY instead folds each
+// side by its own tag, i.e. orders CanonicalDistinctValue images, which stays a
+// strict weak ordering (and agrees with DISTINCT/GROUP BY) for mixed tags.
 [[nodiscard]] int CompareWithCollation(const Value& left, const Value& right);
+// For a fixed `collation` this is a strict weak ordering over all values.
 [[nodiscard]] int CompareUnderCollation(const Value& left, const Value& right,
                                         Collation collation);
+// Peer equality. Agrees with `CompareWithCollation(left, right) == 0` for
+// operands of one type, recursing into STRUCT/ARRAY.
 [[nodiscard]] bool EqualUnderCollation(const Value& left, const Value& right);
 
 // Full ORDER BY term contract: NULL placement, direction, and collation.
@@ -149,6 +183,9 @@ class SortKeyOrder {
         nulls_first_(nulls_first.value_or(ascending)),
         collation_(collation) {}
 
+  // Records the collation domain of `value` and rejects one that is
+  // incompatible with the key or with an earlier value. STRUCT fields are
+  // tracked per field and ARRAY elements share one domain.
   [[nodiscard]] Status Observe(const Value& value);
   [[nodiscard]] int Compare(const Value& left, const Value& right) const;
   [[nodiscard]] bool Precedes(const Value& left, const Value& right) const {
@@ -159,10 +196,18 @@ class SortKeyOrder {
   [[nodiscard]] Collation KeyCollation() const { return collation_; }
 
  private:
+  // Collation seen at one position of the key type, mirroring its nesting.
+  struct Domain {
+    Collation observed{Collation::kNone};
+    std::vector<Domain> parts;
+  };
+  [[nodiscard]] static Status ObserveAt(const Value& value, Collation key,
+                                        size_t depth, Domain* domain);
+
   bool ascending_{true};
   bool nulls_first_{true};
   Collation collation_{Collation::kNone};
-  Collation observed_{Collation::kNone};
+  Domain domain_;
 };
 
 inline Status ObserveSortKeys(std::span<SortKeyOrder> orders,
