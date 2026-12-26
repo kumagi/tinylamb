@@ -23799,13 +23799,23 @@ TEST(JitTest, F5K6CompiledWindowStageAndSimdSortNormFourWayParity) {
       std::memcpy(&col_vals[r], rp + kColOff, sizeof(uint64_t));
     }
     const auto col_nulls = pack_bits(col_null_b);
+    // Same rows with every NULL bit cleared, for the NULL-free kernels.
+    std::vector<uint8_t> irow_nn = irow_buf;
+    std::vector<const uint8_t*> irptrs_nn(kN);
+    for (size_t i = 0; i < kN; ++i) {
+      uint8_t* rp = irow_nn.data() + i * kRowW;
+      rp[kNullBit >> 3U] &= static_cast<uint8_t>(~(1U << (kNullBit & 7U)));
+      irptrs_nn[i] = rp;
+    }
     const std::vector<std::pair<int64_t, int64_t>> frames{
         {-3, -1}, {-2, 2}, {2, 5}, {0, 0}, {-4, 4}, {-50, 50}};
     for (WindowFixedRowsKind kind :
          {WindowFixedRowsKind::kCountCol, WindowFixedRowsKind::kSumInt,
           WindowFixedRowsKind::kAvgInt}) {
       for (auto [sd, ed] : frames) {
-        for (bool dense_out : {false, true}) {
+        for (int variant = 0; variant < 4; ++variant) {
+          const bool dense_out = (variant & 1) != 0;
+          const bool with_nulls = (variant & 2) != 0;
           const size_t span = static_cast<size_t>(ed - sd + 1);
           const size_t rcap = std::bit_ceil(span + 1U);
           std::vector<WindowRingSlot> cring(rcap);
@@ -23820,19 +23830,20 @@ TEST(JitTest, F5K6CompiledWindowStageAndSimdSortNormFourWayParity) {
                 kind,
                 kind == WindowFixedRowsKind::kCountCol ? nullptr
                                                        : col_vals.data(),
-                col_nulls.data(),
+                with_nulls ? col_nulls.data() : nullptr,
                 dense_out ? nullptr : (order.data() + p_start), m, sd, ed, r,
                 re, &js, jb.data(), jn.data()));
             ASSERT_TRUE(EvalWindowFixedRowsInvertibleTierC0(
-                kind, irptrs.data(), order.data(), p_start, m, kColOff,
-                kNullBit, sd, ed, r, re, cring.data(), rcap - 1U, &cs,
-                cb.data(), cn.data()));
+                kind, (with_nulls ? irptrs : irptrs_nn).data(), order.data(),
+                p_start, m, kColOff, kNullBit, sd, ed, r, re, cring.data(),
+                rcap - 1U, &cs, cb.data(), cn.data()));
             for (size_t k = 0; k < re - r; ++k) {
               const size_t orig = order[p_start + r + k];
               const size_t jidx = dense_out ? (r + k) : orig;
               EXPECT_EQ(jb[jidx], cb[orig])
                   << "tier=" << tier_str << " kind=" << static_cast<int>(kind)
-                  << " sd=" << sd << " ed=" << ed << " r=" << (r + k);
+                  << " nulls=" << with_nulls << " sd=" << sd << " ed=" << ed
+                  << " r=" << (r + k);
               const bool jbit = ((jn[k >> 6U] >> (k & 63U)) & 1ULL) != 0ULL;
               EXPECT_EQ(jbit, cn[orig] != 0U);
             }
@@ -23862,7 +23873,10 @@ TEST(JitTest, F5K6CompiledWindowStageAndSimdSortNormFourWayParity) {
     if (check_alias) {
       for (const char* pfx :
            {"tinylamb_window_boundary-", "tinylamb_window_rank-",
-            "tinylamb_window_nav-", "tinylamb_window_rows-"}) {
+            "tinylamb_window_nav-", "tinylamb_window_rows_count-",
+            "tinylamb_window_rows_count_null-", "tinylamb_window_rows_sum-",
+            "tinylamb_window_rows_sum_null-", "tinylamb_window_rows_avg-",
+            "tinylamb_window_rows_avg_null-"}) {
         const auto irs = dump->ReadMatching(pfx, ".ll");
         ASSERT_FALSE(irs.empty()) << pfx;
         EXPECT_NE(irs.back().find("!alias.scope"), std::string::npos) << pfx;
