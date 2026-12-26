@@ -9807,17 +9807,29 @@ bool ChildDeliversGroupKeyOrder(const Memo& memo, GroupId child_gid,
       OptBools(keys.size(), true), &colls, proven_by_dfsa, ctx);
 }
 
-// Matches `PipelineRunner::AutoWirePartitionChains` (`pipeline_ir.cpp`):
-// returns the upstream HashJoin `ProductPlan` when `down_keys` covers every
-// join key (`K_join ⊆ K_down`) with identical `(Type, IsUnsigned, Collation)`
-// through zero or more single-use `kRelationRename` (non-shared-CTE),
-// `kSelection`, or pure non-volatile column-ref `kProjection` nodes. Fails
-// closed (`nullptr`) whenever ineligible.
-const ProductPlan* FindL12CoPartitionedHashJoin(const Plan& input,
-                                                const Exprs& down_keys,
-                                                const Schema& down_in_schema) {
-  if (!input || down_keys.empty()) {
-    return nullptr;
+struct L12Upstream {
+  const ProductPlan* join{nullptr};
+  const AggregationPlan* agg{nullptr};
+
+  [[nodiscard]] bool Valid() const noexcept {
+    return join != nullptr || agg != nullptr;
+  }
+};
+
+// Matches `PipelineRunner::AutoWirePartitionChains` (Pass 1 HashJoin and Pass 2
+// GroupAgg, `pipeline_ir.cpp`) and `HighProgram::BindPartitionChains`
+// (exact-key GroupAgg -> Window, `high_program.cpp`). Walks backward through
+// zero or more single-use `kRelationRename` (non-shared-CTE), `kSelection`
+// (allowed for Pass 1 join only), or pure non-volatile column-ref
+// `kProjection` nodes. Fails closed whenever ineligible.
+L12Upstream FindL12CoPartitionedUpstream(const Plan& input,
+                                         const Exprs& down_keys,
+                                         const Schema& down_in_schema,
+                                         bool allow_join = true,
+                                         bool allow_agg = true,
+                                         bool require_exact_agg_keys = false) {
+  if (!input || down_keys.empty() || (!allow_join && !allow_agg)) {
+    return {};
   }
   struct KeySlotMeta {
     slot_t slot{0};
@@ -9829,23 +9841,24 @@ const ProductPlan* FindL12CoPartitionedHashJoin(const Plan& input,
   mapped.reserve(down_keys.size());
   for (const Expr& k : down_keys) {
     if (!k || k->Type() != TT::kColumnValue || ContainsParameterSlot(k)) {
-      return nullptr;
+      return {};
     }
     const int off = down_in_schema.Offset(AsCol(k));
     if (off < 0 || ToSz(off) >= down_in_schema.ColumnCount()) {
-      return nullptr;
+      return {};
     }
     const Column& col = down_in_schema.GetColumn(ToSz(off));
     const Collation ccoll = CollationOf(col.GetCollation());
     const Collation ecoll = CollationOfExpression(k, down_in_schema);
     if (ecoll != ccoll) {
-      return nullptr;
+      return {};
     }
     mapped.push_back(KeySlotMeta{.slot = ToSlot(off),
                                  .type = col.Type(),
                                  .is_unsigned = col.IsUnsigned(),
                                  .collation = ccoll});
   }
+  bool saw_selection = false;
   const PlanBase* cur = input.get();
   for (size_t depth = 0; cur != nullptr && depth < 16; ++depth) {
     const PlanKind pk = cur->NodeKind();
@@ -9854,7 +9867,7 @@ const ProductPlan* FindL12CoPartitionedHashJoin(const Plan& input,
       if (rr->IsSharedCte() || !rr->GetSource() ||
           rr->GetSource()->GetSchema().ColumnCount() !=
               rr->GetSchema().ColumnCount()) {
-        return nullptr;
+        return {};
       }
       cur = rr->GetSource().get();
       continue;
@@ -9863,38 +9876,39 @@ const ProductPlan* FindL12CoPartitionedHashJoin(const Plan& input,
       const auto* sel = static_cast<const SelectionPlan*>(cur);
       if (!sel->Src() ||
           (sel->Predicate() && ExpressionContainsQuery(sel->Predicate()))) {
-        return nullptr;
+        return {};
       }
+      saw_selection = true;
       cur = sel->Src().get();
       continue;
     }
     if (pk == PlanKind::kProjection) {
       const auto* pr = static_cast<const ProjectionPlan*>(cur);
       if (!pr->GetSource()) {
-        return nullptr;
+        return {};
       }
       const auto& pcols = pr->Columns();
       if (rg::any_of(pcols, [](const NE& ne) {
             return ne.expression && (ContainsVolatileCall(ne.expression) ||
                                      ExpressionContainsQuery(ne.expression));
           })) {
-        return nullptr;
+        return {};
       }
       const Schema& child_sc = pr->GetSource()->GetSchema();
       for (KeySlotMeta& m : mapped) {
         if (m.slot >= pcols.size() || !pcols[m.slot].expression ||
             pcols[m.slot].expression->Type() != TT::kColumnValue ||
             ContainsParameterSlot(pcols[m.slot].expression)) {
-          return nullptr;
+          return {};
         }
         const int soff = child_sc.Offset(AsCol(pcols[m.slot].expression));
         if (soff < 0 || ToSz(soff) >= child_sc.ColumnCount()) {
-          return nullptr;
+          return {};
         }
         const Column& sc = child_sc.GetColumn(ToSz(soff));
         if (sc.Type() != m.type || sc.IsUnsigned() != m.is_unsigned ||
             CollationOf(sc.GetCollation()) != m.collation) {
-          return nullptr;
+          return {};
         }
         m.slot = ToSlot(soff);
       }
@@ -9903,69 +9917,135 @@ const ProductPlan* FindL12CoPartitionedHashJoin(const Plan& input,
     }
     break;
   }
-  if (cur == nullptr || cur->NodeKind() != PlanKind::kProduct) {
-    return nullptr;
+  if (cur == nullptr) {
+    return {};
   }
-  const auto* pp = static_cast<const ProductPlan*>(cur);
-  const JK jk = pp->Kind();
-  if ((jk != JK::kInner && jk != JK::kLeftOuter && jk != JK::kSemi &&
-       jk != JK::kAnti) ||
-      pp->RightIndex() != nullptr || pp->PrefersBatchNestedLoop() ||
-      pp->PrefersSemiReduction() || pp->LeftKeys().empty() ||
-      pp->LeftKeys().size() != pp->RightKeys().size() ||
-      rg::any_of(pp->KeyNullSafe(), std::identity{}) || pp->Left() == nullptr ||
-      pp->Right() == nullptr || pp->Left().get() == pp->Right().get()) {
-    return nullptr;
-  }
-  auto is_shared_cte = [](const Plan& p) {
-    return p->NodeKind() == PlanKind::kRelationRename &&
-           static_cast<const RelationRenamePlan*>(p.get())->IsSharedCte();
-  };
-  if (is_shared_cte(pp->Left()) || is_shared_cte(pp->Right())) {
-    return nullptr;
-  }
-  const Schema& lsc = pp->Left()->GetSchema();
-  const Schema& rsc = pp->Right()->GetSchema();
-  const size_t left_cols = lsc.ColumnCount();
-  for (size_t j = 0; j < pp->LeftKeys().size(); ++j) {
-    const int lk = lsc.Offset(pp->LeftKeys()[j]);
-    const int rk = rsc.Offset(pp->RightKeys()[j]);
-    if (lk < 0 || rk < 0 || ToSz(lk) >= left_cols ||
-        ToSz(rk) >= rsc.ColumnCount()) {
-      return nullptr;
+  if (allow_join && cur->NodeKind() == PlanKind::kProduct) {
+    const auto* pp = static_cast<const ProductPlan*>(cur);
+    const JK jk = pp->Kind();
+    if ((jk != JK::kInner && jk != JK::kLeftOuter && jk != JK::kSemi &&
+         jk != JK::kAnti) ||
+        pp->RightIndex() != nullptr || pp->PrefersBatchNestedLoop() ||
+        pp->PrefersSemiReduction() || pp->LeftKeys().empty() ||
+        pp->LeftKeys().size() != pp->RightKeys().size() ||
+        rg::any_of(pp->KeyNullSafe(), std::identity{}) ||
+        pp->Left() == nullptr || pp->Right() == nullptr ||
+        pp->Left().get() == pp->Right().get()) {
+      return {};
     }
-    const Column& lc = lsc.GetColumn(ToSz(lk));
-    const Column& rc = rsc.GetColumn(ToSz(rk));
-    const Collation lc_coll = CollationOf(lc.GetCollation());
-    if (lc.Type() != rc.Type() || lc.IsUnsigned() != rc.IsUnsigned() ||
-        lc_coll != CollationOf(rc.GetCollation())) {
-      return nullptr;
+    auto is_shared_cte = [](const Plan& p) {
+      return p->NodeKind() == PlanKind::kRelationRename &&
+             static_cast<const RelationRenamePlan*>(p.get())->IsSharedCte();
+    };
+    if (is_shared_cte(pp->Left()) || is_shared_cte(pp->Right())) {
+      return {};
     }
-    const bool covered = rg::any_of(mapped, [&](const KeySlotMeta& dk) {
-      const bool slot_ok =
-          dk.slot == ToSz(lk) ||
-          (jk == JK::kInner && dk.slot == left_cols + ToSz(rk));
-      return slot_ok && dk.type == lc.Type() &&
-             dk.is_unsigned == lc.IsUnsigned() && dk.collation == lc_coll;
-    });
-    if (!covered) {
-      return nullptr;
+    const Schema& lsc = pp->Left()->GetSchema();
+    const Schema& rsc = pp->Right()->GetSchema();
+    const size_t left_cols = lsc.ColumnCount();
+    for (size_t j = 0; j < pp->LeftKeys().size(); ++j) {
+      const int lk = lsc.Offset(pp->LeftKeys()[j]);
+      const int rk = rsc.Offset(pp->RightKeys()[j]);
+      if (lk < 0 || rk < 0 || ToSz(lk) >= left_cols ||
+          ToSz(rk) >= rsc.ColumnCount()) {
+        return {};
+      }
+      const Column& lc = lsc.GetColumn(ToSz(lk));
+      const Column& rc = rsc.GetColumn(ToSz(rk));
+      const Collation lc_coll = CollationOf(lc.GetCollation());
+      if (lc.Type() != rc.Type() || lc.IsUnsigned() != rc.IsUnsigned() ||
+          lc_coll != CollationOf(rc.GetCollation())) {
+        return {};
+      }
+      const bool covered = rg::any_of(mapped, [&](const KeySlotMeta& dk) {
+        const bool slot_ok =
+            dk.slot == ToSz(lk) ||
+            (jk == JK::kInner && dk.slot == left_cols + ToSz(rk));
+        return slot_ok && dk.type == lc.Type() &&
+               dk.is_unsigned == lc.IsUnsigned() && dk.collation == lc_coll;
+      });
+      if (!covered) {
+        return {};
+      }
     }
+    return L12Upstream{.join = pp};
   }
-  return pp;
+  if (allow_agg && !saw_selection &&
+      cur->NodeKind() == PlanKind::kAggregation) {
+    const auto* agg = static_cast<const AggregationPlan*>(cur);
+    if (agg->Strategy() != AggregationStrategy::kHash ||
+        agg->GroupKeys().empty() || !agg->Child()) {
+      return {};
+    }
+    const Schema& asc = agg->GetSchema();
+    const Schema& in_sc = agg->Child()->GetSchema();
+    const size_t ng = agg->GroupKeys().size();
+    if (ng > asc.ColumnCount()) {
+      return {};
+    }
+    if (require_exact_agg_keys && mapped.size() != ng) {
+      return {};
+    }
+    for (size_t j = 0; j < ng; ++j) {
+      const Expr& gk = agg->GroupKeys()[j].expression;
+      if (!gk || gk->Type() != TT::kColumnValue || ContainsParameterSlot(gk)) {
+        return {};
+      }
+      const Column& ac = asc.GetColumn(j);
+      Collation ac_coll = CollationOf(ac.GetCollation());
+      if (CollationOfExpression(gk, in_sc) == Collation::kCaseInsensitive) {
+        ac_coll = Collation::kCaseInsensitive;
+      }
+      const auto matches_key = [&](const KeySlotMeta& dk) {
+        return dk.slot == ToSlot(j) && dk.type == ac.Type() &&
+               dk.is_unsigned == ac.IsUnsigned() && dk.collation == ac_coll;
+      };
+      if (require_exact_agg_keys) {
+        if (!matches_key(mapped[j])) {
+          return {};
+        }
+      } else if (!rg::any_of(mapped, matches_key)) {
+        return {};
+      }
+    }
+    return L12Upstream{.agg = agg};
+  }
+  return {};
 }
 
-void ApplyL12CoPartitionDiscount(const ProductPlan& pp, double state_rows,
-                                 size_t budget_bytes, size_t row_bytes,
-                                 double* cpu, double* spill) {
-  const double build_rows = ToD(pp.BuildLeft() ? pp.Left()->EmitRowCount()
-                                               : pp.Right()->EmitRowCount());
-  const double probe_rows = ToD(pp.BuildLeft() ? pp.Right()->EmitRowCount()
-                                               : pp.Left()->EmitRowCount());
-  const double est_ws =
-      (build_rows * 64.0) +
-      std::max(std::max(0.0, state_rows) * ToD(std::max<size_t>(1, row_bytes)),
-               probe_rows * 32.0);
+size_t EstimateL12RowBytes(const Schema& sc, const TableStatistics& st,
+                           const RC& ctx, size_t floor_bytes = 64) {
+  if (st.IsMeasured() && st.Columns() >= sc.ColumnCount()) {
+    return plan_detail::EstimatePlanRowBytes(sc, &st, floor_bytes);
+  }
+  return c::EffectiveEstimatedRowBytes(ctx, sc, floor_bytes);
+}
+
+void ApplyL12CoPartitionDiscount(const L12Upstream& up, const RC& ctx,
+                                 double state_rows, size_t budget_bytes,
+                                 size_t row_bytes, double* cpu, double* spill) {
+  const double down_ws =
+      std::max(0.0, state_rows) * ToD(std::max<size_t>(1, row_bytes));
+  double est_ws = 0.0;
+  if (up.join != nullptr) {
+    const ProductPlan& pp = *up.join;
+    const Plan& build_plan = pp.BuildLeft() ? pp.Left() : pp.Right();
+    const Plan& probe_plan = pp.BuildLeft() ? pp.Right() : pp.Left();
+    const double build_rows = ToD(build_plan->EmitRowCount());
+    const double probe_rows = ToD(probe_plan->EmitRowCount());
+    const double build_rb = ToD(EstimateL12RowBytes(
+        build_plan->GetSchema(), build_plan->GetStats(), ctx, 64));
+    est_ws = (build_rows * build_rb) + std::max(down_ws, probe_rows * 32.0);
+  } else if (up.agg != nullptr) {
+    const AggregationPlan& agg = *up.agg;
+    const double up_rows = std::max(0.0, ToD(agg.EmitRowCount()));
+    const size_t up_rb = std::max<size_t>(
+        agg.Memory().estimated_row_bytes,
+        EstimateL12RowBytes(agg.GetSchema(), agg.GetStats(), ctx, 64));
+    est_ws = (up_rows * ToD(up_rb)) + down_ws;
+  } else {
+    return;
+  }
   // Match `PipelineRunner::AutoWirePartitionChains`: activate only when the
   // operator/chain working set exceeds its memory budget (or spills), never
   // merely because a join node carries `HashJoinMode::kHybrid` under an ample
@@ -10726,12 +10806,12 @@ Alts ImplAggregation(const RuleArgs& a) {
     }
   }
   if (!gkeys.empty() && !used_group_join_or_sd) {
-    if (const ProductPlan* l12_pp =
-            FindL12CoPartitionedHashJoin(in, gkeys, csc)) {
-      ApplyL12CoPartitionDiscount(*l12_pp, std::max(orows, distinct_state_rows),
-                                  pl.memory.memory_budget_bytes,
-                                  pl.memory.estimated_row_bytes, &agg_cpu,
-                                  &agg_spill);
+    if (const L12Upstream l12_up = FindL12CoPartitionedUpstream(in, gkeys, csc);
+        l12_up.Valid()) {
+      ApplyL12CoPartitionDiscount(
+          l12_up, a.ctx, std::max(orows, distinct_state_rows),
+          pl.memory.memory_budget_bytes, pl.memory.estimated_row_bytes,
+          &agg_cpu, &agg_spill);
     }
   }
   if (!gkeys.empty() && !a.ctx.cardinality_override.has_value() &&
@@ -12089,6 +12169,17 @@ Alts ImplWindow(const RuleArgs& a) {
       // contiguous partition at a time instead of buffering all rows at once.
       spill = std::min(spill, shared_parts * SpillStreamCost(per_part, pol));
     }
+    if (all_share_partition && !partition_stream_mode &&
+        !unique_specs.empty()) {
+      if (const L12Upstream l12_up = FindL12CoPartitionedUpstream(
+              child_plan, unique_specs[0].part_exprs, csc,
+              /*allow_join=*/false, /*allow_agg=*/true,
+              /*require_exact_agg_keys=*/true);
+          l12_up.Valid()) {
+        ApplyL12CoPartitionDiscount(l12_up, a.ctx, rows, budget_bytes,
+                                    row_bytes, &cmp_cost, &spill);
+      }
+    }
   }
   const double total = cmp_cost + mem_bw + spill;
   const double out_rows =
@@ -12129,9 +12220,10 @@ Alts ImplDistinct(const RuleArgs& a) {
   double cpu = rows * dfac;
   double spill = SpillStreamCost(out, dm);
   if (!cols.empty()) {
-    if (const ProductPlan* l12_pp =
-            FindL12CoPartitionedHashJoin(a.ch[0].plan, cols, sc)) {
-      ApplyL12CoPartitionDiscount(*l12_pp, out, dm.memory_budget_bytes,
+    if (const L12Upstream l12_up =
+            FindL12CoPartitionedUpstream(a.ch[0].plan, cols, sc);
+        l12_up.Valid()) {
+      ApplyL12CoPartitionDiscount(l12_up, a.ctx, out, dm.memory_budget_bytes,
                                   dm.estimated_row_bytes, &cpu, &spill);
     }
   }

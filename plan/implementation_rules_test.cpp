@@ -12412,5 +12412,203 @@ TEST_F(ImplementationRulesTest,
   ASSERT_SUCCESS(tx.Abort());
 }
 
+TEST_F(ImplementationRulesTest,
+       L12UsesActualBuildRowWidthAndModelsPass2GroupAggChains) {
+  const std::string sfx = RandomString(8);
+  TransactionContext tx = db_->BeginContext();
+  const std::string ln = "cp15_l_" + sfx;
+  const std::string rn_narrow = "cp15_rn_" + sfx;
+  const std::string rn_wide = "cp15_rw_" + sfx;
+  const Schema scl(
+      ln, {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  const Schema scr_narrow(rn_narrow, {Column("k", ValueType::kInt64)});
+  const Schema scr_wide(rn_wide, {Column("k", ValueType::kInt64),
+                                  Column("payload", ValueType::kVarChar)});
+  ASSERT_SUCCESS(db_->CreateTable(tx, scl).GetStatus());
+  ASSERT_SUCCESS(db_->CreateTable(tx, scr_narrow).GetStatus());
+  ASSERT_SUCCESS(db_->CreateTable(tx, scr_wide).GetStatus());
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tl, tx.GetTable(ln));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, trn, tx.GetTable(rn_narrow));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, trw, tx.GetTable(rn_wide));
+
+  TableStatistics stl(scl);
+  stl.Assign(
+      1000,
+      {ColumnStats::FromRawParts(ValueType::kInt64, 1000, 0, 500, {}, {}, {},
+                                 {}, 0.0, 0.0, 2.0, 8.0, 0, true, true),
+       ColumnStats::FromRawParts(ValueType::kInt64, 1000, 0, 500, {}, {}, {},
+                                 {}, 0.0, 0.0, 2.0, 8.0, 0, true, true)},
+      1, true);
+  TableStatistics strn(scr_narrow);
+  strn.Assign(
+      1000,
+      {ColumnStats::FromRawParts(ValueType::kInt64, 1000, 0, 1000, {}, {}, {},
+                                 {}, 0.0, 0.0, 1.0, 8.0, 0, true, true)},
+      1, true);
+  TableStatistics strw(scr_wide);
+  strw.Assign(
+      1000,
+      {ColumnStats::FromRawParts(ValueType::kInt64, 1000, 0, 1000, {}, {}, {},
+                                 {}, 0.0, 0.0, 1.0, 8.0, 0, true, true),
+       ColumnStats::FromRawParts(ValueType::kVarChar, 1000, 0, 1000, {}, {}, {},
+                                 {}, 0.0, 0.0, 1.0, 512.0, 0, true, true)},
+      1, true);
+
+  // Build rows = 1000, probe rows = 1000, budget = 250 KiB.
+  // Make both sides of `hj_wide` wide so `BuildLeft()` chooses a wide build
+  // side regardless of orientation: narrow = 1000*64 + 32KB < 250KB (OFF),
+  // wide = 1000*536 + 32KB > 250KB (ON).
+  const std::string ln_wide = "cp15_lw_" + sfx;
+  const Schema scl_wide(
+      ln_wide, {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64),
+                Column("payload", ValueType::kVarChar)});
+  ASSERT_SUCCESS(db_->CreateTable(tx, scl_wide).GetStatus());
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tlw, tx.GetTable(ln_wide));
+  TableStatistics stlw(scl_wide);
+  stlw.Assign(
+      1000,
+      {ColumnStats::FromRawParts(ValueType::kInt64, 1000, 0, 500, {}, {}, {},
+                                 {}, 0.0, 0.0, 2.0, 8.0, 0, true, true),
+       ColumnStats::FromRawParts(ValueType::kInt64, 1000, 0, 500, {}, {}, {},
+                                 {}, 0.0, 0.0, 2.0, 8.0, 0, true, true),
+       ColumnStats::FromRawParts(ValueType::kVarChar, 1000, 0, 1000, {}, {}, {},
+                                 {}, 0.0, 0.0, 1.0, 512.0, 0, true, true)},
+      1, true);
+  auto hj_narrow = std::make_shared<ProductPlan>(
+      std::make_shared<FullScanPlan>(*tl, stl),
+      std::vector<ColumnName>{ColumnName(ln, "k")},
+      std::make_shared<FullScanPlan>(*trn, strn),
+      std::vector<ColumnName>{ColumnName(rn_narrow, "k")},
+      HashJoinMode::kHybrid, JoinKind::kInner, 1000);
+  auto hj_wide = std::make_shared<ProductPlan>(
+      std::make_shared<FullScanPlan>(*tlw, stlw),
+      std::vector<ColumnName>{ColumnName(ln_wide, "k")},
+      std::make_shared<FullScanPlan>(*trw, strw),
+      std::vector<ColumnName>{ColumnName(rn_wide, "k")}, HashJoinMode::kHybrid,
+      JoinKind::kInner, 1000);
+
+  auto eval_agg = [&](const Plan& in, const std::string& lrel,
+                      const ColumnName& gcol, size_t budget) {
+    Memo memo;
+    const GroupId gj = memo.Build({lrel, rn_narrow});
+    const GroupId ga = memo.EnsureDerivedGroup({lrel, rn_narrow}, "agg");
+    LogicalExpression le{
+        .operation = LogicalOperator::kAggregation,
+        .children = {gj},
+        .target_list = {
+            NamedExpression("g", ColumnValueExp(gcol)),
+            NamedExpression("cd",
+                            AggregateExpressionExp(
+                                AggregationType::kArrayAgg,
+                                ColumnValueExp(ColumnName(lrel, "v")), false))},
+        .grouping_sets = {ColumnValueExp(gcol)}};
+    RuleContext rctx;
+    rctx.effective_dop = 1;
+    rctx.operator_memory_budget_bytes = budget;
+    return FindRule("aggregation")
+        .Apply(memo, ga, le,
+               {BestPlan{.plan = in, .estimated_rows = 1000.0, .group = gj}},
+               {}, rctx)[0]
+        .local_cost;
+  };
+  const size_t mid_budget = size_t{250} << 10;
+  // Wide build activates L12 (key k < non-key v); narrow build does not.
+  EXPECT_LT(eval_agg(hj_wide, ln_wide, ColumnName(ln_wide, "k"), mid_budget),
+            eval_agg(hj_wide, ln_wide, ColumnName(ln_wide, "v"), mid_budget));
+  EXPECT_DOUBLE_EQ(eval_agg(hj_narrow, ln, ColumnName(ln, "k"), mid_budget),
+                   eval_agg(hj_narrow, ln, ColumnName(ln, "v"), mid_budget));
+
+  // Pass 2: HashAggregate(GROUP BY k) -> HashAggregate / Distinct / Window.
+  TableStatistics st_big(scl);
+  st_big.Assign(100000,
+                {ColumnStats::FromRawParts(ValueType::kInt64, 100000, 0, 50000,
+                                           {}, {}, {}, {}, 0.0),
+                 ColumnStats::FromRawParts(ValueType::kInt64, 100000, 0, 50000,
+                                           {}, {}, {}, {}, 0.0)},
+                1, true);
+  const Plan big_scan = std::make_shared<FullScanPlan>(*tl, st_big);
+  AggregatePayload up_pl;
+  up_pl.group_keys = {
+      NamedExpression("k", ColumnValueExp(ColumnName(ln, "k")))};
+  up_pl.aggregates = {NamedExpression(
+      "sv",
+      AggregateExpressionExp(AggregationType::kSum,
+                             ColumnValueExp(ColumnName(ln, "v")), false))};
+  up_pl.estimated_groups = 50000.0;
+  const Plan up_agg = std::make_shared<HashAggregatePlan>(big_scan, up_pl);
+  const Plan up_agg_filtered = std::make_shared<SelectionPlan>(
+      up_agg,
+      BinaryExpressionExp(ColumnValueExp(ColumnName("", "sv")),
+                          BinaryOperation::kGreaterThan,
+                          ConstantValueExp(Value(int64_t{0}))),
+      up_agg->GetStats());
+
+  const size_t tight = size_t{64} << 10;
+  Memo memo;
+  const GroupId gu = memo.Build({ln});
+  const GroupId gd = memo.EnsureDerivedGroup({ln}, "down");
+  RuleContext rctx;
+  rctx.effective_dop = 1;
+  rctx.operator_memory_budget_bytes = tight;
+  const BestPlan up_bp{.plan = up_agg, .estimated_rows = 50000.0, .group = gu};
+  const BestPlan up_filt_bp{
+      .plan = up_agg_filtered, .estimated_rows = 50000.0, .group = gu};
+
+  // GroupAgg -> GroupAgg (matching key `k` vs non-key `sv`, and filter blocks
+  // Pass 2).
+  auto agg_over = [&](const BestPlan& bp, const ColumnName& gcol) {
+    LogicalExpression le{
+        .operation = LogicalOperator::kAggregation,
+        .children = {gu},
+        .target_list = {
+            NamedExpression("g", ColumnValueExp(gcol)),
+            NamedExpression("c",
+                            AggregateExpressionExp(
+                                AggregationType::kCount,
+                                ColumnValueExp(ColumnName("", "sv")), false))},
+        .grouping_sets = {ColumnValueExp(gcol)}};
+    return FindRule("aggregation")
+        .Apply(memo, gd, le, {bp}, {}, rctx)[0]
+        .local_cost;
+  };
+  EXPECT_LT(agg_over(up_bp, ColumnName("", "k")),
+            agg_over(up_bp, ColumnName("", "sv")));
+  EXPECT_LT(agg_over(up_bp, ColumnName("", "k")),
+            agg_over(up_filt_bp, ColumnName("", "k")));
+
+  // GroupAgg -> Distinct (covers key `k` vs blocked by filter).
+  LogicalExpression dle{.operation = LogicalOperator::kDistinct,
+                        .children = {gu}};
+  auto dist_over = [&](const BestPlan& bp) {
+    for (const auto& alt :
+         FindRule("distinct").Apply(memo, gd, dle, {bp}, {}, rctx)) {
+      if (alt.plan->NodeKind() == PlanKind::kDistinct) {
+        return alt.local_cost;
+      }
+    }
+    return -1.0;
+  };
+  EXPECT_LT(dist_over(up_bp), dist_over(up_filt_bp));
+
+  // GroupAgg -> Window (PARTITION BY k matches vs PARTITION BY sv).
+  auto win_over = [&](const ColumnName& pcol) {
+    auto wf = std::make_shared<WindowFunctionCallExpression>();
+    wf->function = "ROW_NUMBER";
+    wf->partition_by = {ColumnValueExp(pcol)};
+    wf->order_by = {WindowOrderTerm{
+        .expression = ColumnValueExp(ColumnName("", "sv")), .ascending = true}};
+    LogicalExpression wle{
+        .operation = LogicalOperator::kWindow,
+        .children = {gu},
+        .target_list = {NamedExpression("rn", Expression(wf))}};
+    return FindRule("window")
+        .Apply(memo, gd, wle, {up_bp}, {}, rctx)[0]
+        .local_cost;
+  };
+  EXPECT_LT(win_over(ColumnName("", "k")), win_over(ColumnName("", "sv")));
+
+  ASSERT_SUCCESS(tx.Abort());
+}
+
 }  // namespace
 }  // namespace tinylamb
