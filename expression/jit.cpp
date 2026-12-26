@@ -3665,6 +3665,27 @@ static size_t StageOutputCount(span<const LambScalar* const> programs) {
              : programs.size();
 }
 
+// Hooks of `CodegenBuilder::EmitRegion`: `begin(lane, state)` binds one lane
+// group, one hook per op family emits its body, and `end()` returns the next
+// loop-carried state. Families a region does not contain keep `NoRegionOp`.
+struct NoRegionOp {
+  void operator()(const StageProgram::Op&) const noexcept {}
+};
+template <typename Begin, typename End, typename Read = NoRegionOp,
+          typename Filter = NoRegionOp, typename Project = NoRegionOp,
+          typename AggUpdate = NoRegionOp, typename OutStore = NoRegionOp,
+          typename Barrier = NoRegionOp>
+struct RegionHooks {
+  Begin begin;
+  Read read{};
+  Filter filter{};
+  Project project{};
+  AggUpdate agg_update{};
+  OutStore out_store{};
+  Barrier barrier{};
+  End end;
+};
+
 // Emits into the current LLVM module. No independent instruction stream or
 // interpreter is created between the stage declaration and llvm::IRBuilder.
 class CodegenBuilder {
@@ -3742,70 +3763,40 @@ class CodegenBuilder {
       bool escape_assume_nonnull = false, bool escape_elide_nulls = false);
 
  private:
-  // Unified lane-width-parameterized loop region emitter (Lamb-IR Stage 2/3
-  // `EmitLoopRegion<W>`, W ∈ {1, 2, 4, 8, 16, 32, 64}). Shared across scalar,
-  // wide SIMD, narrow-lane SIMD (C4), packed-selection, encoded-column,
-  // join-probe, window, sort, reduce, and grouped-aggregate stages so every
-  // loop inherits identical NUW-step, Word64 block strip-mining, and
-  // cache-aware tile clamping semantics.
+  // One loop over groups of `width` rows (W in {1, 2, 4, 8, 16, 32, 64}): the
+  // loop primitive under every stage, so all share the same NUW stepping and
+  // vectorizer metadata.
+  template <typename BodyFn>
+  vector<Val*> EmitLoopRegion(unsigned width, LFn* fn, Val* begin, Val* end,
+                              llvm::ArrayRef<Val*> inits, string_view tag,
+                              BodyFn&& body, bool nuw_step = true,
+                              bool disable_vec_unroll = false) {
+    CHECK_MSG(std::has_single_bit(width) && width <= 64U,
+              "lane width must be a power of two <= 64");
+    return u.ForLoop(fn, begin, end, u.I64(width), inits, nullptr, string(tag),
+                     std::forward<BodyFn>(body), nuw_step, disable_vec_unroll);
+  }
   template <unsigned W, typename BodyFn>
   vector<Val*> EmitLoopRegion(LFn* fn, Val* begin, Val* end,
                               llvm::ArrayRef<Val*> inits, string_view tag,
                               BodyFn&& body, bool nuw_step = true,
                               bool disable_vec_unroll = false) {
-    static_assert(W == 1U || W == 2U || W == 4U || W == 8U || W == 16U ||
-                  W == 32U || W == 64U);
-    return u.ForLoop(fn, begin, end, u.I64(W), inits, nullptr, string(tag),
-                     std::forward<BodyFn>(body), nuw_step, disable_vec_unroll);
+    return EmitLoopRegion(W, fn, begin, end, inits, tag,
+                          std::forward<BodyFn>(body), nuw_step,
+                          disable_vec_unroll);
   }
 
-  template <typename BodyFn>
-  vector<Val*> DispatchLoopRegion(unsigned width, LFn* fn, Val* begin, Val* end,
-                                  llvm::ArrayRef<Val*> inits, string_view tag,
-                                  BodyFn&& body, bool nuw_step = true,
-                                  bool disable_vec_unroll = false) {
-    switch (width) {
-      case 64U:
-        return EmitLoopRegion<64U>(fn, begin, end, inits, tag,
-                                   std::forward<BodyFn>(body), nuw_step,
-                                   disable_vec_unroll);
-      case 32U:
-        return EmitLoopRegion<32U>(fn, begin, end, inits, tag,
-                                   std::forward<BodyFn>(body), nuw_step,
-                                   disable_vec_unroll);
-      case 16U:
-        return EmitLoopRegion<16U>(fn, begin, end, inits, tag,
-                                   std::forward<BodyFn>(body), nuw_step,
-                                   disable_vec_unroll);
-      case 8U:
-        return EmitLoopRegion<8U>(fn, begin, end, inits, tag,
-                                  std::forward<BodyFn>(body), nuw_step,
-                                  disable_vec_unroll);
-      case 4U:
-        return EmitLoopRegion<4U>(fn, begin, end, inits, tag,
-                                  std::forward<BodyFn>(body), nuw_step,
-                                  disable_vec_unroll);
-      case 2U:
-        return EmitLoopRegion<2U>(fn, begin, end, inits, tag,
-                                  std::forward<BodyFn>(body), nuw_step,
-                                  disable_vec_unroll);
-      default:
-        return EmitLoopRegion<1U>(fn, begin, end, inits, tag,
-                                  std::forward<BodyFn>(body), nuw_step,
-                                  disable_vec_unroll);
-    }
-  }
-
-  template <unsigned W, typename TileBodyFn>
+  // L5a: steps over [begin, end) in tiles of `tile_rows` rows. Calls
+  // `tile_body(tile_start, tile_end, tile_len, state)`.
+  template <typename TileBodyFn>
   vector<Val*> EmitTiledLoopRegion(LFn* fn, Val* begin, Val* end,
                                    uint32_t tile_rows,
                                    llvm::ArrayRef<Val*> inits, string_view tag,
                                    TileBodyFn&& tile_body,
-                                   bool nuw_step = false,
-                                   bool disable_vec_unroll = false) {
-    static_assert(W == 1U || W == 2U || W == 4U || W == 8U);
-    CHECK_MSG(tile_rows > 0 && (tile_rows % W) == 0,
-              "tile_rows must be a positive multiple of W");
+                                   bool nuw_step = false) {
+    CHECK_MSG(
+        tile_rows > 0 && tile_rows % TileSizingOptions::kTileAlignRows == 0,
+        "tile_rows must be a positive multiple of 64");
     return u.ForLoop(
         fn, begin, end, u.I64(tile_rows), inits, nullptr, string(tag),
         [&](Val* tile_start, const auto& st) -> vector<Val*> {
@@ -3816,43 +3807,16 @@ class CodegenBuilder {
                                         /*HasNUW=*/true, /*HasNSW=*/false);
           return tile_body(tile_start, tile_end, tile_len, st);
         },
-        nuw_step, disable_vec_unroll);
+        nuw_step);
   }
 
-  template <typename TileBodyFn>
-  vector<Val*> DispatchTiledLoopRegion(unsigned width, LFn* fn, Val* begin,
-                                       Val* end, uint32_t tile_rows,
-                                       llvm::ArrayRef<Val*> inits,
-                                       string_view tag, TileBodyFn&& tile_body,
-                                       bool nuw_step = false,
-                                       bool disable_vec_unroll = false) {
-    switch (width) {
-      case 8U:
-        return EmitTiledLoopRegion<8U>(fn, begin, end, tile_rows, inits, tag,
-                                       std::forward<TileBodyFn>(tile_body),
-                                       nuw_step, disable_vec_unroll);
-      case 4U:
-        return EmitTiledLoopRegion<4U>(fn, begin, end, tile_rows, inits, tag,
-                                       std::forward<TileBodyFn>(tile_body),
-                                       nuw_step, disable_vec_unroll);
-      case 2U:
-        return EmitTiledLoopRegion<2U>(fn, begin, end, tile_rows, inits, tag,
-                                       std::forward<TileBodyFn>(tile_body),
-                                       nuw_step, disable_vec_unroll);
-      default:
-        return EmitTiledLoopRegion<1U>(fn, begin, end, tile_rows, inits, tag,
-                                       std::forward<TileBodyFn>(tile_body),
-                                       nuw_step, disable_vec_unroll);
-    }
-  }
-
-  template <unsigned W, typename WordBodyFn>
+  // Word64 strip-mined loop over 64-aligned [begin, full_end). Calls
+  // `word_body(first_row, word_index, state)`.
+  template <typename WordBodyFn>
   vector<Val*> EmitWord64LoopRegion(LFn* fn, Val* begin, Val* full_end,
                                     llvm::ArrayRef<Val*> inits, string_view tag,
                                     WordBodyFn&& word_body,
                                     bool nuw_step = true) {
-    static_assert(W == 1U || W == 2U || W == 4U || W == 8U);
-    static_assert(64U % W == 0U);
     return u.ForLoop(
         fn, begin, full_end, u.I64(64), inits, nullptr, string(tag),
         [&](Val* blk, const auto& st) -> vector<Val*> {
@@ -3862,29 +3826,75 @@ class CodegenBuilder {
         nuw_step);
   }
 
-  template <typename WordBodyFn>
-  vector<Val*> DispatchWord64LoopRegion(unsigned width, LFn* fn, Val* begin,
-                                        Val* full_end,
-                                        llvm::ArrayRef<Val*> inits,
-                                        string_view tag, WordBodyFn&& word_body,
-                                        bool nuw_step = true) {
-    switch (width) {
-      case 8U:
-        return EmitWord64LoopRegion<8U>(fn, begin, full_end, inits, tag,
-                                        std::forward<WordBodyFn>(word_body),
-                                        nuw_step);
-      case 4U:
-        return EmitWord64LoopRegion<4U>(fn, begin, full_end, inits, tag,
-                                        std::forward<WordBodyFn>(word_body),
-                                        nuw_step);
-      case 2U:
-        return EmitWord64LoopRegion<2U>(fn, begin, full_end, inits, tag,
-                                        std::forward<WordBodyFn>(word_body),
-                                        nuw_step);
-      default:
-        return EmitWord64LoopRegion<1U>(fn, begin, full_end, inits, tag,
-                                        std::forward<WordBodyFn>(word_body),
-                                        nuw_step);
+  // P1-1 (U4d) region walker: emits ops [op_begin, op_end) of `stage` as one
+  // loop of `width`-lane groups over [begin, end), visiting the ops in program
+  // order for every group. The switch is exhaustive over `OpKind`; everything
+  // physical (column layout, state, output) sits behind `hooks`.
+  template <typename Hooks>
+  vector<Val*> EmitRegion(unsigned width, LFn* fn, const StageProgram& stage,
+                          uint32_t op_begin, uint32_t op_end, Val* begin,
+                          Val* end, llvm::ArrayRef<Val*> inits, string_view tag,
+                          Hooks&& hooks) {
+    return EmitLoopRegion(width, fn, begin, end, inits, tag,
+                          [&](Val* lane, const auto& st) -> vector<Val*> {
+                            hooks.begin(lane, st);
+                            for (uint32_t i = op_begin; i < op_end; ++i) {
+                              EmitRegionOp(stage.ops[i], hooks);
+                            }
+                            return hooks.end();
+                          });
+  }
+  template <typename Hooks>
+  static void EmitRegionOp(const StageProgram::Op& op, Hooks& hooks) {
+    using enum StageProgram::OpKind;
+    switch (op.kind) {
+      case kScanCol:
+      case kConst:
+      case kDecode:
+      case kGather:
+        hooks.read(op);
+        return;
+      case kFilter:
+        hooks.filter(op);
+        return;
+      case kProject:
+        hooks.project(op);
+        return;
+      case kAggUpdate:
+        hooks.agg_update(op);
+        return;
+      case kOutStore:
+        hooks.out_store(op);
+        return;
+      case kErrorBarrier:
+        hooks.barrier(op);
+        return;
+      case kCompact:
+        // Compaction is a property of the store that follows it.
+      case kCallTile:
+        // Emitted by the frame that contains the call.
+        return;
+      case kMaskOp:
+      case kKeyPack:
+      case kKeyNorm:
+      case kHash:
+      case kRfApply:
+      case kHtProbe:
+      case kHtUpsertHit:
+      case kHtInsertBuild:
+      case kAggFinalize:
+      case kTopnFence:
+      case kCallRow:
+      case kDomainWeight:
+      case kDomainExpand:
+      case kRfInsert:
+      case kTopnOffer:
+      case kSwcScatter:
+      case kGuardAssume:
+        // Rejected by `ValidFor` (or lowered by a keyed emitter) before any
+        // region reaches this walker.
+        CHECK_MSG(false, "StageProgram op has no region lowering");
+        return;
     }
   }
 
@@ -14301,7 +14311,7 @@ void CodegenBuilder::EmitStage(
         return words;
       };
       Val* full_end = u.And(count_arg, u.I64(~uint64_t{63}));
-      auto full_res = EmitWord64LoopRegion<1U>(
+      auto full_res = EmitWord64LoopRegion(
           fn, u.I64(0), full_end, inits, loop_tag + ".w64",
           [&](Val* blk, Val* wi, const auto& ost) -> vector<Val*> {
             const auto bm_words = load_blk_bm_words(wi);
@@ -17035,9 +17045,8 @@ void CodegenBuilder::EmitStage(
       return lane_err;
     };
     auto emit_cttz_loop =
-        [&](Val* init_w, Val* blk_base, Val* init_cur, bool emit_proj,
-            span<Val* const> init_nw,
-            bool all_nn = false) -> std::tuple<Val*, Val*, vector<Val*>> {
+        [&](Val* init_w, Val* blk_base, Val* init_cur, span<Val* const> init_nw,
+            bool all_nn) -> std::tuple<Val*, Val*, vector<Val*>> {
       BB* pre = u.b.GetInsertBlock();
       BB* hdr = u.BB(fn, "l10.h");
       BB* body = u.BB(fn, "l10.b");
@@ -17052,33 +17061,21 @@ void CodegenBuilder::EmitStage(
       err_phi->addIncoming(BFalse(u), pre);
       vector<Phi*> nw_phis;
       vector<Val*> nw_out;
-      if (emit_proj) {
-        nw_phis.reserve(init_nw.size());
-        nw_out.reserve(init_nw.size());
-        for (Val* w : init_nw) {
-          auto* p = u.b.CreatePHI(u.i64, 2, "l10.nw");
-          p->addIncoming(w, pre);
-          nw_phis.push_back(p);
-          nw_out.push_back(p);
-        }
+      for (Val* w : init_nw) {
+        auto* p = u.b.CreatePHI(u.i64, 2, "l10.nw");
+        p->addIncoming(w, pre);
+        nw_phis.push_back(p);
+        nw_out.push_back(p);
       }
       // Guard cttz(w, is_zero_undef=true) so w == 0 never invokes cttz(0).
       CBr(u, u.Ne(w_phi, u.I64(0)), body, done);
       SetIP(u, body);
-      Val* bit = u.b.CreateCall(u.Intrinsic(Intr::cttz, {u.i64}),
-                                {w_phi, u.b.getTrue()});
-      Val* lane = u.b.CreateAdd(blk_base, bit, "", /*HasNUW=*/true, false);
-      Val* step_err = BFalse(u);
-      vector<Val*> step_nw;
-      if (emit_proj) {
-        step_nw.assign(nw_out.begin(), nw_out.end());
-        Val* bo = u.And(cur_phi, u.I64(63));
-        step_err = project_scalar_one(lane, cur_phi, all_nn, bo, step_nw);
-        flush_pending_if_full(cur_phi, bo, step_nw);
-      } else {
-        u.StoreAt(u.i32, u.b.CreateTrunc(lane, u.i32), logical_rows_arg,
-                  cur_phi, 0, /*inbounds=*/true);
-      }
+      Val* lane =
+          u.b.CreateAdd(blk_base, u.Cttz(w_phi), "", /*HasNUW=*/true, false);
+      vector<Val*> step_nw = nw_out;
+      Val* bo = u.And(cur_phi, u.I64(63));
+      Val* step_err = project_scalar_one(lane, cur_phi, all_nn, bo, step_nw);
+      flush_pending_if_full(cur_phi, bo, step_nw);
       Val* next_w = u.And(w_phi, u.Sub(w_phi, u.I64(1)));
       Val* next_cur = u.b.CreateAdd(cur_phi, u.I64(1), "", true, false);
       Val* next_err = u.Or(err_phi, step_err);
@@ -17091,6 +17088,34 @@ void CodegenBuilder::EmitStage(
       Br(u, hdr);
       SetIP(u, done);
       return {cur_phi, err_phi, std::move(nw_out)};
+    };
+    // Loads W selected physical rows at ordinal `idx`, masking the final
+    // partial group: {rows, live lanes, live count}.
+    auto load_selected_rows =
+        [&](Val* rows_ptr, Val* idx, Val* end, AliasTag alias,
+            const std::string& tag) -> std::tuple<Val*, Val*, Val*> {
+      Val* rem = u.Sub(end, idx);
+      Val* is_full = u.b.CreateICmpUGE(rem, u.I64(W));
+      Val* ptr = u.b.CreateInBoundsGEP(u.i32, rows_ptr, idx);
+      BB* full_bb = u.BB(fn, tag + ".f");
+      BB* tail_bb = u.BB(fn, tag + ".t");
+      BB* mg_bb = u.BB(fn, tag + ".m");
+      CBr(u, is_full, full_bb, tail_bb, u.LikelyWeights());
+      SetIP(u, full_bb);
+      auto* full = u.Load(v32, ptr, alignof(uint32_t));
+      TagAlias(full, alias.scope, alias.noalias);
+      Br(u, mg_bb);
+      SetIP(u, tail_bb);
+      Val* tail_mask =
+          u.b.CreateICmpULT(ramp32, splat32(u.b.CreateTrunc(rem, u.i32)));
+      auto* tail = u.b.CreateMaskedLoad(
+          v32, ptr, llvm::Align(alignof(uint32_t)), tail_mask, vi32(0));
+      TagAlias(tail, alias.scope, alias.noalias);
+      Br(u, mg_bb);
+      SetIP(u, mg_bb);
+      Val* rows = u.Phi2(v32, full, full_bb, tail, tail_bb);
+      Val* live = u.Phi2(v1, vi1(true), full_bb, tail_mask, tail_bb);
+      return {u.b.CreateZExt(rows, v64), live, u.Sel(is_full, u.I64(W), rem)};
     };
 
     if (packed) {
@@ -17390,7 +17415,7 @@ void CodegenBuilder::EmitStage(
       Val* cur_out = nullptr;
       Val* any_err = BFalse(u);
       if (all_unchecked_pk) {
-        auto res = DispatchLoopRegion(
+        auto res = EmitLoopRegion(
             W, fn, u.I64(0), vec_end, {u.I64(0)}, "packed.simd",
             [&](Val* lane, const auto& st) -> vector<Val*> {
               auto [nc, _e, _r] =
@@ -17400,7 +17425,7 @@ void CodegenBuilder::EmitStage(
             /*nuw_step=*/true);
         cur_out = res[0];
       } else {
-        auto res = DispatchLoopRegion(
+        auto res = EmitLoopRegion(
             W, fn, u.I64(0), vec_end, {u.I64(0), vi1(false), vi1(false)},
             "packed.simd",
             [&](Val* lane, const auto& st) -> vector<Val*> {
@@ -17872,7 +17897,7 @@ void CodegenBuilder::EmitStage(
           // count_arg) in one loop via full <W x i32> load on interior chunks
           // and masked <W x i32> load on the final < W remainder (zero scalar
           // fallback to tinylamb_reduce_stage_gen).
-          return DispatchLoopRegion(
+          return EmitLoopRegion(
               W, fn, start_arg, count_arg, zero_state, tag,
               [&](Val* idx, const auto& st) -> vector<Val*> {
                 Val* rem = u.Sub(count_arg, idx);
@@ -17958,7 +17983,7 @@ void CodegenBuilder::EmitStage(
               /*nuw_step=*/true);
         }
         if (!filter) {
-          return DispatchLoopRegion(
+          return EmitLoopRegion(
               W, fn, start_arg, count_arg, zero_state, tag,
               [&](Val* lb, const auto& st) -> vector<Val*> {
                 return step_vec_aggs(lb, u.And(lb, u.I64(63)), vi1(true),
@@ -17972,7 +17997,7 @@ void CodegenBuilder::EmitStage(
         // masked aggregate update (no Word64 mask buffer, no selection
         // vector, no gathers); all-false chunks skip the aggregate body. Any
         // predicate error latches kErrBit, so the batch is replayed unfused.
-        return DispatchLoopRegion(
+        return EmitLoopRegion(
             W, fn, start_arg, count_arg, zero_state,
             reduce_all_nn ? "rflt.nn" : "rflt",
             [&](Val* lb, const auto& st) -> vector<Val*> {
@@ -18280,11 +18305,6 @@ void CodegenBuilder::EmitStage(
       }
     }
     Val* full_end = u.And(count_arg, u.I64(~uint64_t{63}));
-    Val* body_cursor = filter ? static_cast<Val*>(u.I64(0)) : full_end;
-    Val* body_err = BFalse(u);
-    Val* body_deopt = BFalse(u);
-    vector<Val*> body_nw(simd_nw_cnt, u.I64(0));
-    const std::unordered_map<Val*, Val*> empty_bm_words;
     const SimdDecFrame* flt_dec_ptr =
         filter_dec_frame.has_numeric ? &filter_dec_frame : nullptr;
     auto proj_dec_ptr = [&](size_t i) -> const SimdDecFrame* {
@@ -18350,6 +18370,271 @@ void CodegenBuilder::EmitStage(
       }
       return u.Eq(u.And(acc, u.I64(full_vec_align - 1U)), u.I64(0));
     };
+
+    // ---- P1-1: region bindings over flat columns ---------------------------
+    // One `<W x T>` lane group of a fused region.
+    using BmWords = std::unordered_map<Val*, Val*>;
+    struct LaneGroup {
+      Val* base{};           // First physical lane.
+      Val* off{};            // Lane offset inside its Word64 block.
+      const BmWords* bmw{};  // Input null-bitmap words of that block.
+      Val* out{};            // Output ordinal of the first stored lane.
+      unsigned align{alignof(int64_t)};
+      Val* rows{};  // Selected physical rows to gather (null: contiguous).
+      Val* live{};  // Lanes whose projection is observed (null: all W).
+      Val* keep{};  // Set by `kFilter`: lanes that pass.
+      span<const uint8_t> needed{};  // L19 slice: instructions of its cone...
+      span<const size_t> roots{};    // ...and the output roots it stores.
+    };
+    enum class LaneStore : uint8_t { kDense, kMasked, kCompress };
+    // Loop-carried values of a region; `FlowShape` selects which become PHIs.
+    struct FlowState {
+      Val* cursor{};
+      Val* err{};
+      Val* rep{};
+      vector<Val*> nw;
+    };
+    struct FlowShape {
+      bool cursor{false};
+      bool errors{true};
+      size_t nulls{0};
+    };
+    const FlowState flow0{u.I64(0), vi1(false), vi1(false),
+                          vector<Val*>(simd_nw_cnt, u.I64(0))};
+    auto pack_flow = [](const FlowShape& sh, const FlowState& fs) {
+      vector<Val*> out;
+      out.reserve(3 + sh.nulls);
+      if (sh.cursor) out.push_back(fs.cursor);
+      if (sh.errors) {
+        out.push_back(fs.err);
+        out.push_back(fs.rep);
+      }
+      out.insert(out.end(), fs.nw.begin(),
+                 fs.nw.begin() + static_cast<ptrdiff_t>(sh.nulls));
+      return out;
+    };
+    auto unpack_flow = [&](const FlowShape& sh, const auto& vals) {
+      FlowState fs = flow0;
+      size_t k = 0;
+      if (sh.cursor) fs.cursor = vals[k++];
+      if (sh.errors) {
+        fs.err = vals[k++];
+        fs.rep = vals[k++];
+      }
+      fs.nw.resize(sh.nulls);
+      for (Val*& w : fs.nw) w = vals[k++];
+      return fs;
+    };
+    // `kFilter`: lanes of `g` passing every conjunct in `conjuncts` (default:
+    // the whole predicate). Errors accumulate in `fs`.
+    const auto flt_root =
+        filter ? static_cast<uint32_t>(filter->code.size() - 1U) : 0U;
+    auto filter_lanes = [&](const LaneGroup& g, FlowState& fs,
+                            span<const uint8_t> cone,
+                            span<const uint32_t> conjuncts) -> Val* {
+      auto vals =
+          eval_vec(*filter, filter_cols, filter_literals, filter_derived,
+                   *g.bmw, g.base, g.off, simd_all_nn, &fs.err, &fs.rep,
+                   use_opt_facts ? &filter_opt : nullptr, {}, cone, {},
+                   flt_dec_ptr, flt_slice_ptr, g.align);
+      Val* keep = nullptr;
+      for (const uint32_t id : conjuncts) {
+        const auto& t = vals[id].value;
+        Val* k = u.b.CreateAnd(u.b.CreateNot(t.is_null),
+                               u.b.CreateICmpNE(as_i64(t), vi64(0)));
+        if (!all_frames_unchecked) {
+          k = u.b.CreateAnd(k, u.b.CreateNot(vals[id].failed));
+        }
+        keep = keep != nullptr ? u.b.CreateAnd(keep, k) : k;
+      }
+      return keep;
+    };
+    // `kProject` + implicit out.store: evaluates frame `i` and stores its roots
+    // at `g.out`, leaving their null lanes in `vnulls` (skipped when elided).
+    auto project_lanes = [&](size_t i, const LaneGroup& g, LaneStore mode,
+                             FlowState& fs, vector<Val*>& vnulls) {
+      const auto& out = bindings[i];
+      const auto& prog = *programs[i];
+      const bool restricted = i == 0 && restrict_proj0;
+      span<const uint8_t> needed = g.needed;
+      span<const size_t> roots = g.roots;
+      if (restricted && needed.empty()) needed = active_proj0_needed;
+      if (restricted && roots.empty() && !prog.outputs.empty())
+        roots = active_out_slots;
+      Val* pe = vi1(false);
+      Val* pr = vi1(false);
+      auto vals = eval_vec(prog, out.cols, out.literals, out.derived, *g.bmw,
+                           g.base, g.off, simd_all_nn, &pe, &pr,
+                           use_opt_facts ? &proj_opts[i] : nullptr, {}, needed,
+                           roots, proj_dec_ptr(i), proj_slice_ptr(i), g.align,
+                           g.rows, g.rows != nullptr ? g.live : nullptr);
+      if (g.live != nullptr) {
+        // Projection errors are observable only on live lanes; `select` (not
+        // `and`) keeps poison on dead lanes out of the OR-reduced branch.
+        pe = u.b.CreateSelect(g.live, pe, vi1(false));
+        pr = u.b.CreateSelect(g.live, pr, vi1(false));
+      }
+      fs.err = u.b.CreateOr(fs.err, pe);
+      fs.rep = u.b.CreateOr(fs.rep, pr);
+      auto store_root = [&](size_t id, size_t out_idx, size_t nw_pos) {
+        const VecLane& x = vals[id].value;
+        const Binding& dst = bindings[out_idx];
+        switch (mode) {
+          case LaneStore::kDense:
+            store_vec_lane(x, dst.values, g.out, g.align);
+            break;
+          case LaneStore::kMasked:
+            TagAlias(u.b.CreateMaskedStore(
+                         as_bits_v(x.v),
+                         u.b.CreateInBoundsGEP(u.i64, dst.values, g.out),
+                         llvm::Align(alignof(int64_t)), g.live),
+                     dst.val_scope, dst.val_noalias);
+            break;
+          case LaneStore::kCompress:
+            emit_compress_val(x, dst.values, g.out, g.live);
+            break;
+        }
+        if (nw_pos < vnulls.size()) vnulls[nw_pos] = x.is_null;
+      };
+      if (prog.outputs.empty()) {
+        if (!restrict_proj0 || is_active_out(i))
+          store_root(vals.size() - 1, i, restrict_proj0 ? 0U : i);
+      } else if (!roots.empty()) {
+        for (size_t k = 0; k < roots.size(); ++k)
+          store_root(prog.outputs[roots[k]], roots[k], k);
+      } else {
+        for (size_t j = 0; j < prog.outputs.size(); ++j)
+          store_root(prog.outputs[j], j, j);
+      }
+    };
+    // Emits ops [op_begin, op_end) of `stage_ir` as one W-lane loop. `open`
+    // binds the group for a lane ordinal; `close` publishes its survivors.
+    const size_t filter_off = filter ? 1U : 0U;
+    const auto first_project = static_cast<uint32_t>(
+        std::ranges::find(stage_ir.ops, StageProgram::OpKind::kProject,
+                          &StageProgram::Op::kind) -
+        stage_ir.ops.begin());
+    const auto all_ops = static_cast<uint32_t>(stage_ir.ops.size());
+    std::function<Val*(const LaneGroup&, FlowState&)> filter_op =
+        [&](const LaneGroup& g, FlowState& fs) {
+          return filter_lanes(g, fs, {}, span<const uint32_t>(&flt_root, 1));
+        };
+    auto run_region = [&](uint32_t op_begin, uint32_t op_end, Val* begin,
+                          Val* end, const FlowShape& shape, const FlowState& in,
+                          string_view tag, LaneStore mode, auto&& open,
+                          auto&& close) -> FlowState {
+      LaneGroup g;
+      FlowState fs;
+      vector<Val*> vnulls;
+      auto res = EmitRegion(W, fn, stage_ir, op_begin, op_end, begin, end,
+                            pack_flow(shape, in), tag,
+                            RegionHooks{
+                                .begin = [&](Val* lane, const auto& st) {
+                                  fs = unpack_flow(shape, st);
+                                  vnulls.assign(shape.nulls, vi1(false));
+                                  g = open(lane, fs);
+                                },
+                                .filter = [&](const StageProgram::Op&) {
+                                  g.keep = filter_op(g, fs);
+                                },
+                                .project = [&](const StageProgram::Op& op) {
+                                  project_lanes(op.scalar_id - filter_off, g,
+                                                mode, fs, vnulls);
+                                },
+                                .end = [&] {
+                                  close(g, fs, vnulls);
+                                  return pack_flow(shape, fs);
+                                },
+                            });
+      return unpack_flow(shape, res);
+    };
+    // Word64 strip-mined outer loop: `body(blk, word_idx, fs)`.
+    auto for_words = [&](Val* begin, Val* end, const FlowShape& shape,
+                         const FlowState& in, string_view tag, auto&& body) {
+      return unpack_flow(shape, EmitWord64LoopRegion(
+                                    fn, begin, end, pack_flow(shape, in), tag,
+                                    [&](Val* blk, Val* word_idx,
+                                        const auto& st) -> vector<Val*> {
+                                      FlowState fs = unpack_flow(shape, st);
+                                      body(blk, word_idx, fs);
+                                      return pack_flow(shape, fs);
+                                    },
+                                    /*nuw_step=*/true));
+    };
+    auto load_bm_words = [&](span<Val* const> bms, Val* word_idx) {
+      BmWords words;
+      for (Val* bm : bms) words.emplace(bm, load_bm_word(bm, word_idx));
+      return words;
+    };
+    const BmWords no_bm_words;
+    auto flat_group = [&](unsigned align) {
+      return [&, align](Val* lane, const FlowState&) {
+        return LaneGroup{.base = lane,
+                         .off = u.I64(0),
+                         .bmw = &no_bm_words,
+                         .out = lane,
+                         .align = align};
+      };
+    };
+    auto word_group = [&](Val* blk, const BmWords& words, Val* out_base) {
+      return [&, blk, out_base](Val* off, const FlowState&) {
+        return LaneGroup{.base = u.b.CreateAdd(blk, off, "", true, false),
+                         .off = off,
+                         .bmw = &words,
+                         .out = u.b.CreateAdd(out_base, off, "", true, false)};
+      };
+    };
+    auto keep_rows = [&](const LaneGroup& g, FlowState& fs,
+                         const vector<Val*>&) {
+      emit_compress_rows(fs.cursor, g.base, g.keep);
+      fs.cursor =
+          u.b.CreateAdd(fs.cursor, popcnt_mask(g.keep), "", true, false);
+    };
+    auto dense_nulls = [&](const LaneGroup& g, FlowState& fs,
+                           const vector<Val*>& vnulls) {
+      for (size_t k = 0; k < fs.nw.size(); ++k)
+        fs.nw[k] = append_vec_null(fs.nw[k], vnulls[k], g.off);
+    };
+    // L4: runs `emit(align, tag)` in an aligned and an unaligned version,
+    // chosen once by the runtime alignment of `ptrs`.
+    auto version_on_align = [&](bool enable, span<Val* const> ptrs,
+                                const std::string& tag,
+                                auto&& emit) -> FlowState {
+      if (!enable) return emit(unsigned{alignof(int64_t)}, tag);
+      BB* al_bb = u.BB(fn, tag + ".a64");
+      BB* un_bb = u.BB(fn, tag + ".u");
+      BB* mg_bb = u.BB(fn, tag + ".m");
+      CBr(u, build_aligned_cond(ptrs), al_bb, un_bb, u.LikelyWeights());
+      SetIP(u, al_bb);
+      const FlowState a = emit(full_vec_align, tag);
+      BB* al_end = u.b.GetInsertBlock();
+      Br(u, mg_bb);
+      SetIP(u, un_bb);
+      const FlowState b = emit(unsigned{alignof(int64_t)}, tag + ".u");
+      BB* un_end = u.b.GetInsertBlock();
+      Br(u, mg_bb);
+      SetIP(u, mg_bb);
+      auto merge = [&](Val* x, Val* y) -> Val* {
+        return x == y ? x : u.Phi2(x->getType(), x, al_end, y, un_end);
+      };
+      return {merge(a.cursor, b.cursor),
+              merge(a.err, b.err),
+              merge(a.rep, b.rep),
+              {}};
+    };
+    const auto has_double_inst = [](const LambScalar* p) noexcept {
+      return p != nullptr &&
+             std::ranges::any_of(p->code, [](const LambScalar::Inst& ins) {
+               return ins.type == ValueType::kDouble;
+             });
+    };
+    const bool any_double_frame =
+        has_double_inst(filter) ||
+        std::ranges::any_of(programs, has_double_inst);
+    const bool may_version_align =
+        (all_frames_unchecked || any_double_frame) && !any_dec_deopt;
+    const FlowShape err_shape{.errors = !all_frames_unchecked};
+    FlowState body = flow0;
 
     if (filter && simd_out_count == 0U) {
       // S1/S2/S4: order pure commutable AND conjuncts by cost/P(stop) and gate
@@ -18417,79 +18702,34 @@ void CodegenBuilder::EmitStage(
           }
         }
       }
-      // Filter-only SIMD: stream-compact matching 32-bit row ordinals with M9
-      // (vpcompressd on AVX-512F/VL). `hot` runs a flat step=W loop with zero
-      // bitmap loads and zero error PHIs when `all_frames_unchecked`.
-      auto step_flt = [&](Val* lane_base, Val* off,
-                          const std::unordered_map<Val*, Val*>& bmw, Val* cur,
-                          Val* verr, Val* vrep,
-                          unsigned vec_align = alignof(
-                              int64_t)) -> std::tuple<Val*, Val*, Val*> {
-        Val* keep = nullptr;
-        if (use_s2_cluster_gate) {
-          auto cheap_vals = eval_vec(
-              *filter, filter_cols, filter_literals, filter_derived, bmw,
-              lane_base, off, simd_all_nn, &verr, &vrep, &filter_opt, {},
-              s2_cheap_cone, {}, flt_dec_ptr, flt_slice_ptr, vec_align);
-          Val* cheap_keep = vi1(true);
-          for (const uint32_t cid : s2_cheap_ids) {
-            const auto& tv = cheap_vals[cid].value;
-            Val* ck = u.b.CreateAnd(u.b.CreateNot(tv.is_null),
-                                    u.b.CreateICmpNE(as_i64(tv), vi64(0)));
-            if (!all_frames_unchecked) {
-              ck = u.b.CreateAnd(ck, u.b.CreateNot(cheap_vals[cid].failed));
-            }
-            cheap_keep = u.b.CreateAnd(cheap_keep, ck);
-          }
+      if (use_s2_cluster_gate) {
+        filter_op = [&](const LaneGroup& g, FlowState& fs) -> Val* {
+          Val* cheap_keep = filter_lanes(g, fs, s2_cheap_cone, s2_cheap_ids);
           BB* pre_bb = u.b.GetInsertBlock();
           BB* heavy_bb = u.BB(fn, "s2.heavy");
           BB* done_bb = u.BB(fn, "s2.done");
           CBr(u, u.Ne(pack_mask(cheap_keep), u.I64(0)), heavy_bb, done_bb);
-
           SetIP(u, heavy_bb);
-          Val* verr_h = vi1(false);
-          Val* vrep_h = vi1(false);
-          auto heavy_vals = eval_vec(
-              *filter, filter_cols, filter_literals, filter_derived, bmw,
-              lane_base, off, simd_all_nn, &verr_h, &vrep_h, &filter_opt, {},
-              s2_heavy_cone, {}, flt_dec_ptr, flt_slice_ptr, vec_align);
-          Val* heavy_keep = cheap_keep;
-          for (const uint32_t hid : s2_heavy_ids) {
-            const auto& tv = heavy_vals[hid].value;
-            Val* hk = u.b.CreateAnd(u.b.CreateNot(tv.is_null),
-                                    u.b.CreateICmpNE(as_i64(tv), vi64(0)));
-            if (!all_frames_unchecked) {
-              hk = u.b.CreateAnd(hk, u.b.CreateNot(heavy_vals[hid].failed));
-            }
-            heavy_keep = u.b.CreateAnd(heavy_keep, hk);
-          }
-          Val* verr_m = u.b.CreateOr(verr, u.b.CreateAnd(verr_h, cheap_keep));
-          Val* vrep_m = u.b.CreateOr(vrep, u.b.CreateAnd(vrep_h, cheap_keep));
+          FlowState hs = flow0;
+          Val* heavy_keep = u.b.CreateAnd(
+              cheap_keep, filter_lanes(g, hs, s2_heavy_cone, s2_heavy_ids));
+          Val* err_m = u.b.CreateOr(fs.err, u.b.CreateAnd(hs.err, cheap_keep));
+          Val* rep_m = u.b.CreateOr(fs.rep, u.b.CreateAnd(hs.rep, cheap_keep));
           BB* heavy_end = u.b.GetInsertBlock();
           Br(u, done_bb);
-
           SetIP(u, done_bb);
-          keep =
+          Val* keep =
               u.Phi2(v1, vi1(false), pre_bb, heavy_keep, heavy_end, "s2.keep");
-          verr = u.Phi2(v1, verr, pre_bb, verr_m, heavy_end, "s2.err");
-          vrep = u.Phi2(v1, vrep, pre_bb, vrep_m, heavy_end, "s2.rep");
-        } else {
-          auto vals =
-              eval_vec(*filter, filter_cols, filter_literals, filter_derived,
-                       bmw, lane_base, off, simd_all_nn, &verr, &vrep,
-                       use_opt_facts ? &filter_opt : nullptr, {}, {}, {},
-                       flt_dec_ptr, flt_slice_ptr, vec_align);
-          const auto& t = vals.back().value;
-          keep = u.b.CreateAnd(u.b.CreateNot(t.is_null),
-                               u.b.CreateICmpNE(as_i64(t), vi64(0)));
-          if (!all_frames_unchecked) {
-            keep = u.b.CreateAnd(keep, u.b.CreateNot(vals.back().failed));
-          }
-        }
-        emit_compress_rows(cur, lane_base, keep);
-        Val* ncur = u.b.CreateAdd(cur, popcnt_mask(keep), "", true, false);
-        return {ncur, verr, vrep};
-      };
+          fs.err = u.Phi2(v1, fs.err, pre_bb, err_m, heavy_end, "s2.err");
+          fs.rep = u.Phi2(v1, fs.rep, pre_bb, rep_m, heavy_end, "s2.rep");
+          return keep;
+        };
+      }
+      // Filter-only SIMD: stream-compact matching 32-bit row ordinals with M9
+      // (vpcompressd on AVX-512F/VL). `hot` runs a flat step=W loop with zero
+      // bitmap loads and zero error PHIs when `all_frames_unchecked`.
+      FlowShape shape = err_shape;
+      shape.cursor = true;
       if (simd_all_nn) {
         // C4: G2-driven wide narrow-lane SIMD filter (`<64/32/16 x i8>`,
         // `<32/16/8 x i16>`, `<16/8/4 x i32>`) when all live filter ops are
@@ -18619,7 +18859,7 @@ void CodegenBuilder::EmitStage(
               u.I64(0));
           Val* nv_zero = llvm::Constant::getNullValue(nv);
           Val* nv_one = nsplat(llvm::ConstantInt::get(net, 1));
-          auto nres = DispatchLoopRegion(
+          auto nres = EmitLoopRegion(
               narrow_flt_w, fn, u.I64(0), n_end, {u.I64(0)}, "simd.flt.nar",
               [&](Val* lane_base, const auto& st) -> vector<Val*> {
                 Val* cur = st[0];
@@ -18751,108 +18991,37 @@ void CodegenBuilder::EmitStage(
           flt_start = n_end;
           flt_init_cur = nres[0];
         }
-        const auto has_double_inst = [](const LambScalar& p) noexcept {
-          return std::ranges::any_of(p.code, [](const LambScalar::Inst& ins) {
-            return ins.type == ValueType::kDouble;
-          });
-        };
-        const bool any_double_frame =
-            (filter != nullptr && has_double_inst(*filter)) ||
-            std::ranges::any_of(programs, [&](const LambScalar* p) {
-              return p != nullptr && has_double_inst(*p);
-            });
         vector<Val*> align_ptrs;
         const bool do_align_spec =
-            (all_frames_unchecked || any_double_frame) && !any_dec_deopt &&
-            !filter_slice_frame.has_slice && narrow_flt_bits == 0U &&
+            may_version_align && !filter_slice_frame.has_slice &&
+            narrow_flt_bits == 0U &&
             collect_aligned_ptrs(/*include_outputs=*/false, &align_ptrs);
-        auto emit_flt_hot_loop =
-            [&](unsigned vec_align,
-                const char* tag) -> std::tuple<Val*, Val*, Val*> {
-          if (all_frames_unchecked) {
-            auto res = DispatchLoopRegion(
-                W, fn, flt_start, full_end, {flt_init_cur}, tag,
-                [&](Val* lane_base, const auto& st) -> vector<Val*> {
-                  auto [nc, _e, _r] =
-                      step_flt(lane_base, u.I64(0), empty_bm_words, st[0],
-                               vi1(false), vi1(false), vec_align);
-                  return {nc};
-                },
-                /*nuw_step=*/true);
-            return {res[0], BFalse(u), BFalse(u)};
-          }
-          auto res = DispatchLoopRegion(
-              W, fn, flt_start, full_end,
-              {flt_init_cur, vi1(false), vi1(false)}, tag,
-              [&](Val* lane_base, const auto& st) -> vector<Val*> {
-                auto [nc, ne, nr] =
-                    step_flt(lane_base, u.I64(0), empty_bm_words, st[0], st[1],
-                             st[2], vec_align);
-                return {nc, ne, nr};
-              },
-              /*nuw_step=*/true);
-          return {res[0], u.b.CreateOrReduce(res[1]),
-                  u.b.CreateOrReduce(res[2])};
-        };
-        if (do_align_spec) {
-          BB* al_bb = u.BB(fn, "simd.flt.a64");
-          BB* un_bb = u.BB(fn, "simd.flt.u");
-          BB* mg_bb = u.BB(fn, "simd.flt.m");
-          CBr(u, build_aligned_cond(align_ptrs), al_bb, un_bb,
-              u.LikelyWeights());
-          SetIP(u, al_bb);
-          auto [c1, e1, d1] = emit_flt_hot_loop(full_vec_align, "simd.flt.hot");
-          BB* al_end = u.b.GetInsertBlock();
-          Br(u, mg_bb);
-          SetIP(u, un_bb);
-          auto [c2, e2, d2] =
-              emit_flt_hot_loop(alignof(int64_t), "simd.flt.hot.u");
-          BB* un_end = u.b.GetInsertBlock();
-          Br(u, mg_bb);
-          SetIP(u, mg_bb);
-          body_cursor = u.Phi2(u.i64, c1, al_end, c2, un_end);
-          body_err = (e1 == BFalse(u) && e2 == BFalse(u))
-                         ? static_cast<Val*>(BFalse(u))
-                         : u.Phi2(u.i1, e1, al_end, e2, un_end);
-          body_deopt = (d1 == BFalse(u) && d2 == BFalse(u))
-                           ? static_cast<Val*>(BFalse(u))
-                           : u.Phi2(u.i1, d1, al_end, d2, un_end);
-        } else {
-          std::tie(body_cursor, body_err, body_deopt) =
-              emit_flt_hot_loop(alignof(int64_t), "simd.flt.hot");
-        }
+        FlowState start = flow0;
+        start.cursor = flt_init_cur;
+        body = version_on_align(do_align_spec, align_ptrs, "simd.flt.hot",
+                                [&](unsigned align, const std::string& tag) {
+                                  return run_region(
+                                      0, first_project, flt_start, full_end,
+                                      shape, start, tag, LaneStore::kDense,
+                                      flat_group(align), keep_rows);
+                                });
       } else {
-        auto res = DispatchWord64LoopRegion(
-            W, fn, u.I64(0), full_end, {u.I64(0), vi1(false), vi1(false)},
-            "simd.w64",
-            [&](Val* blk, Val* word_idx, const auto& st) -> vector<Val*> {
-              std::unordered_map<Val*, Val*> bmw;
-              for (Val* bm : unique_bitmaps) {
-                bmw.emplace(bm, load_bm_word(bm, word_idx));
-              }
-              return DispatchLoopRegion(
-                  W, fn, u.I64(0), u.I64(64), {st[0], st[1], st[2]},
-                  "simd.flt.warm",
-                  [&](Val* off, const auto& fs) -> vector<Val*> {
-                    Val* lb = u.b.CreateAdd(blk, off, "", true, false);
-                    auto [nc, ne, nr] =
-                        step_flt(lb, off, bmw, fs[0], fs[1], fs[2]);
-                    return {nc, ne, nr};
-                  },
-                  /*nuw_step=*/true);
-            },
-            /*nuw_step=*/true);
-        body_cursor = res[0];
-        body_err = u.b.CreateOrReduce(res[1]);
-        body_deopt = u.b.CreateOrReduce(res[2]);
+        shape.errors = true;
+        body = for_words(
+            u.I64(0), full_end, shape, flow0, "simd.w64",
+            [&](Val* blk, Val* word_idx, FlowState& fs) {
+              const BmWords words = load_bm_words(unique_bitmaps, word_idx);
+              fs = run_region(0, first_project, u.I64(0), u.I64(64), shape, fs,
+                              "simd.flt.warm", LaneStore::kDense,
+                              word_group(blk, words, u.I64(0)), keep_rows);
+            });
       }
     } else if (!filter) {
-      // Projection-only SIMD. L3/L14/L19: for wide merged multi-root DAGs
-      // (`programs.size() == 1 && outputs.size() >= 2`), vertically slice roots
-      // across sequential SIMD loops inside L1-resident tiles (`tile_rows` in
-      // `[64, 256]` from `PlanStageRegions`) when live GPRs exceed
-      // `kDefaultMaxLiveGprs`, keeping input columns hot in L1 and only each
-      // slice's cone, bitmaps, and null-word PHIs live.
+      // Projection-only SIMD. L3/L14/L19: wide merged multi-root DAGs
+      // (`programs.size() == 1 && outputs.size() >= 2`) are sliced vertically
+      // into root groups that run as sequential loops inside one L5a tile
+      // (`tile_rows` of the planned region), keeping input columns hot in L1
+      // and only each slice's cone, bitmaps, and null-word PHIs live.
       const vector<MultiRootProjGroup> mr_groups =
           (use_opt_facts && programs.size() == 1U &&
            programs[0]->outputs.size() >= 2U)
@@ -18861,626 +19030,204 @@ void CodegenBuilder::EmitStage(
                                          /*carry_out_nulls=*/!elide_simd_nulls,
                                          active_root_mask)
               : vector<MultiRootProjGroup>{};
+      // Emits one slice (or, with `grp == nullptr`, every root) over
+      // [begin, end) and returns its error/replay accumulators.
+      auto emit_slice = [&](const MultiRootProjGroup* grp, Val* begin, Val* end,
+                            unsigned align,
+                            const std::string& tag) -> FlowState {
+        FlowShape shape = err_shape;
+        if (grp != nullptr) shape.errors = !grp->unchecked || any_dec_deopt;
+        auto sliced = [&](auto open) {
+          return [&, open](Val* lane, const FlowState& fs) {
+            LaneGroup g = open(lane, fs);
+            if (grp != nullptr) {
+              g.needed = grp->needed;
+              g.roots = grp->roots;
+            }
+            return g;
+          };
+        };
+        if (elide_simd_nulls) {
+          return run_region(0, all_ops, begin, end, shape, flow0, tag,
+                            LaneStore::kDense, sliced(flat_group(align)),
+                            dense_nulls);
+        }
+        vector<Val*> bms = unique_bitmaps;
+        if (grp != nullptr) {
+          bms.clear();
+          for (const uint32_t slot : grp->in_slots) {
+            const auto& cols = bindings[0].cols;
+            Val* bm = slot < cols.size() ? cols[slot].bitmap : nullptr;
+            if (!simd_all_nn && bm != nullptr &&
+                std::ranges::find(bms, bm) == bms.end()) {
+              bms.push_back(bm);
+            }
+          }
+        }
+        const span<const size_t> slots =
+            grp != nullptr ? span<const size_t>(grp->roots) : active_out_slots;
+        shape.errors = true;
+        return for_words(
+            begin, end, shape, flow0, "simd.w64",
+            [&](Val* blk, Val* word_idx, FlowState& fs) {
+              const BmWords words = load_bm_words(bms, word_idx);
+              FlowState in = fs;
+              in.nw.assign(slots.size(), u.I64(0));
+              const FlowState res = run_region(
+                  0, all_ops, u.I64(0), u.I64(64), {.nulls = slots.size()}, in,
+                  simd_all_nn ? "simd.hot" : "simd.warm", LaneStore::kDense,
+                  sliced(word_group(blk, words, blk)), dense_nulls);
+              for (size_t k = 0; k < slots.size(); ++k)
+                store_null_word(res.nw[k], bindings[slots[k]], word_idx);
+              fs.err = res.err;
+              fs.rep = res.rep;
+            });
+      };
       if (!mr_groups.empty()) {
-        const auto& out = bindings[0];
-        const auto& prog = *programs[0];
         const uint32_t l1_tile =
             std::clamp<uint32_t>((region_plan.tile_rows & ~63U), 64U, 256U);
-        const bool all_mr_unchecked =
-            elide_simd_nulls && !any_dec_deopt &&
-            std::ranges::all_of(mr_groups, &MultiRootProjGroup::unchecked);
-        if (all_mr_unchecked) {
-          (void)DispatchTiledLoopRegion(
-              W, fn, u.I64(0), full_end, l1_tile, {}, "simd.l19.tile",
-              [&](Val* tile_start, Val* tile_end, Val*,
-                  const auto&) -> vector<Val*> {
-                for (const auto& grp : mr_groups) {
-                  (void)DispatchLoopRegion(
-                      W, fn, tile_start, tile_end, {}, "simd.hot",
-                      [&](Val* lane_base, const auto&) -> vector<Val*> {
-                        Val* ve = vi1(false);
-                        Val* vr = vi1(false);
-                        auto vals =
-                            eval_vec(prog, out.cols, out.literals, out.derived,
-                                     empty_bm_words, lane_base, u.I64(0),
-                                     /*all_nn=*/true, &ve, &vr, &proj_opts[0],
-                                     {}, grp.needed, grp.roots, proj_dec_ptr(0),
-                                     proj_slice_ptr(0));
-                        for (const size_t ri : grp.roots) {
-                          store_vec_lane(vals[prog.outputs[ri]].value,
-                                         bindings[ri].values, lane_base);
-                        }
-                        return {};
-                      },
-                      /*nuw_step=*/true);
-                }
-                return {};
-              },
-              /*nuw_step=*/true);
-        } else {
-          auto tile_res = DispatchTiledLoopRegion(
-              W, fn, u.I64(0), full_end, l1_tile, {BFalse(u), BFalse(u)},
-              "simd.l19.tile",
-              [&](Val* tile_start, Val* tile_end, Val*,
-                  const auto& tst) -> vector<Val*> {
-                Val* t_err = tst[0];
-                Val* t_deopt = tst[1];
-                for (const auto& grp : mr_groups) {
-                  if (elide_simd_nulls) {
-                    if (grp.unchecked && !any_dec_deopt) {
-                      (void)DispatchLoopRegion(
-                          W, fn, tile_start, tile_end, {}, "simd.hot",
-                          [&](Val* lane_base, const auto&) -> vector<Val*> {
-                            Val* ve = vi1(false);
-                            Val* vr = vi1(false);
-                            auto vals = eval_vec(
-                                prog, out.cols, out.literals, out.derived,
-                                empty_bm_words, lane_base, u.I64(0),
-                                /*all_nn=*/true, &ve, &vr, &proj_opts[0], {},
-                                grp.needed, grp.roots, proj_dec_ptr(0),
-                                proj_slice_ptr(0));
-                            for (const size_t ri : grp.roots) {
-                              store_vec_lane(vals[prog.outputs[ri]].value,
-                                             bindings[ri].values, lane_base);
-                            }
-                            return {};
-                          },
-                          /*nuw_step=*/true);
-                    } else {
-                      auto res = DispatchLoopRegion(
-                          W, fn, tile_start, tile_end, {vi1(false), vi1(false)},
-                          "simd.hot",
-                          [&](Val* lane_base, const auto& st) -> vector<Val*> {
-                            Val* verr = st[0];
-                            Val* vrep = st[1];
-                            auto vals = eval_vec(
-                                prog, out.cols, out.literals, out.derived,
-                                empty_bm_words, lane_base, u.I64(0),
-                                /*all_nn=*/true, &verr, &vrep, &proj_opts[0],
-                                {}, grp.needed, grp.roots, proj_dec_ptr(0),
-                                proj_slice_ptr(0));
-                            for (const size_t ri : grp.roots) {
-                              store_vec_lane(vals[prog.outputs[ri]].value,
-                                             bindings[ri].values, lane_base);
-                            }
-                            return {verr, vrep};
-                          },
-                          /*nuw_step=*/true);
-                      t_err = u.Or(t_err, u.b.CreateOrReduce(res[0]));
-                      t_deopt = u.Or(t_deopt, u.b.CreateOrReduce(res[1]));
-                    }
-                  } else {
-                    vector<Val*> grp_bms;
-                    if (!simd_all_nn) {
-                      for (const uint32_t slot : grp.in_slots) {
-                        if (slot < out.cols.size() &&
-                            out.cols[slot].bitmap != nullptr &&
-                            std::ranges::find(grp_bms, out.cols[slot].bitmap) ==
-                                grp_bms.end()) {
-                          grp_bms.push_back(out.cols[slot].bitmap);
-                        }
-                      }
-                    }
-                    const size_t grp_nw_cnt = grp.roots.size();
-                    auto res = DispatchWord64LoopRegion(
-                        W, fn, tile_start, tile_end, {vi1(false), vi1(false)},
-                        "simd.w64",
-                        [&](Val* blk, Val* word_idx,
-                            const auto& st) -> vector<Val*> {
-                          std::unordered_map<Val*, Val*> bmw;
-                          for (Val* bm : grp_bms) {
-                            bmw.emplace(bm, load_bm_word(bm, word_idx));
-                          }
-                          vector<Val*> pv_inits;
-                          pv_inits.reserve(2 + grp_nw_cnt);
-                          pv_inits.push_back(st[0]);
-                          pv_inits.push_back(st[1]);
-                          for (size_t k = 0; k < grp_nw_cnt; ++k)
-                            pv_inits.push_back(u.I64(0));
-                          auto pv = DispatchLoopRegion(
-                              W, fn, u.I64(0), u.I64(64), pv_inits,
-                              simd_all_nn ? "simd.hot" : "simd.warm",
-                              [&](Val* off, const auto& ps) -> vector<Val*> {
-                                Val* verr = ps[0];
-                                Val* vrep = ps[1];
-                                Val* lane_base =
-                                    u.b.CreateAdd(blk, off, "", true, false);
-                                auto vals = eval_vec(
-                                    prog, out.cols, out.literals, out.derived,
-                                    bmw, lane_base, off, simd_all_nn, &verr,
-                                    &vrep, &proj_opts[0], {}, grp.needed,
-                                    grp.roots, proj_dec_ptr(0),
-                                    proj_slice_ptr(0));
-                                vector<Val*> ret;
-                                ret.reserve(2 + grp_nw_cnt);
-                                ret.push_back(verr);
-                                ret.push_back(vrep);
-                                for (size_t k = 0; k < grp_nw_cnt; ++k) {
-                                  const size_t ri = grp.roots[k];
-                                  const auto& rv = vals[prog.outputs[ri]].value;
-                                  store_vec_lane(rv, bindings[ri].values,
-                                                 lane_base);
-                                  ret.push_back(append_vec_null(
-                                      ps[2 + k], rv.is_null, off));
-                                }
-                                return ret;
-                              },
-                              /*nuw_step=*/true);
-                          for (size_t k = 0; k < grp_nw_cnt; ++k) {
-                            store_null_word(pv[2 + k], bindings[grp.roots[k]],
-                                            word_idx);
-                          }
-                          return {pv[0], pv[1]};
-                        },
-                        /*nuw_step=*/true);
-                    t_err = u.Or(t_err, u.b.CreateOrReduce(res[0]));
-                    t_deopt = u.Or(t_deopt, u.b.CreateOrReduce(res[1]));
-                  }
-                }
-                return {t_err, t_deopt};
-              },
-              /*nuw_step=*/true);
-          body_err = tile_res[0];
-          body_deopt = tile_res[1];
-        }
-      } else if (elide_simd_nulls) {
-        const auto has_double_inst = [](const LambScalar& p) noexcept {
-          return std::ranges::any_of(p.code, [](const LambScalar::Inst& ins) {
-            return ins.type == ValueType::kDouble;
-          });
-        };
-        const bool any_double_frame =
-            std::ranges::any_of(programs, [&](const LambScalar* p) {
-              return p != nullptr && has_double_inst(*p);
-            });
+        const FlowShape shape{
+            .errors = !elide_simd_nulls || any_dec_deopt ||
+                      !std::ranges::all_of(mr_groups,
+                                           &MultiRootProjGroup::unchecked)};
+        body = unpack_flow(shape, EmitTiledLoopRegion(
+                                      fn, u.I64(0), full_end, l1_tile,
+                                      pack_flow(shape, flow0), "simd.l19.tile",
+                                      [&](Val* tile_start, Val* tile_end, Val*,
+                                          const auto& st) -> vector<Val*> {
+                                        FlowState fs = unpack_flow(shape, st);
+                                        for (const auto& grp : mr_groups) {
+                                          const FlowState r = emit_slice(
+                                              &grp, tile_start, tile_end,
+                                              alignof(int64_t), "simd.hot");
+                                          fs.err = u.b.CreateOr(fs.err, r.err);
+                                          fs.rep = u.b.CreateOr(fs.rep, r.rep);
+                                        }
+                                        return pack_flow(shape, fs);
+                                      },
+                                      /*nuw_step=*/true));
+      } else {
         vector<Val*> align_ptrs;
         const bool do_align_spec =
-            (all_frames_unchecked || any_double_frame) && !any_dec_deopt &&
-            !any_proj_slice_deopt &&
+            elide_simd_nulls && may_version_align && !any_proj_slice_deopt &&
             collect_aligned_ptrs(/*include_outputs=*/true, &align_ptrs);
-        auto emit_proj_hot_loop =
-            [&](unsigned vec_align, const char* tag) -> std::pair<Val*, Val*> {
-          if (all_frames_unchecked) {
-            (void)DispatchLoopRegion(
-                W, fn, u.I64(0), full_end, {}, tag,
-                [&](Val* lane_base, const auto&) -> vector<Val*> {
-                  for (size_t i = 0; i < programs.size(); ++i) {
-                    Val* ve = vi1(false);
-                    Val* vr = vi1(false);
-                    const auto& out = bindings[i];
-                    const auto& prog = *programs[i];
-                    const span<const uint8_t> needed =
-                        (i == 0 && restrict_proj0)
-                            ? span<const uint8_t>{active_proj0_needed}
-                            : span<const uint8_t>{};
-                    const span<const size_t> only_r =
-                        (i == 0 && restrict_proj0 && !prog.outputs.empty())
-                            ? span<const size_t>{active_out_slots}
-                            : span<const size_t>{};
-                    auto vals = eval_vec(
-                        prog, out.cols, out.literals, out.derived,
-                        empty_bm_words, lane_base, u.I64(0), /*all_nn=*/true,
-                        &ve, &vr, use_opt_facts ? &proj_opts[i] : nullptr, {},
-                        needed, only_r, proj_dec_ptr(i), proj_slice_ptr(i),
-                        vec_align);
-                    auto sv = [&](size_t id, size_t out_idx) {
-                      store_vec_lane(vals[id].value, bindings[out_idx].values,
-                                     lane_base, vec_align);
-                    };
-                    if (prog.outputs.empty()) {
-                      if (!restrict_proj0 || is_active_out(i))
-                        sv(vals.size() - 1, i);
-                    } else if (restrict_proj0) {
-                      for (const size_t ri : active_out_slots)
-                        sv(prog.outputs[ri], ri);
-                    } else {
-                      for (size_t j = 0; j < prog.outputs.size(); ++j)
-                        sv(prog.outputs[j], j);
-                    }
-                  }
-                  return {};
-                },
-                /*nuw_step=*/true);
-            return {BFalse(u), BFalse(u)};
-          }
-          auto res = DispatchLoopRegion(
-              W, fn, u.I64(0), full_end, {vi1(false), vi1(false)}, tag,
-              [&](Val* lane_base, const auto& st) -> vector<Val*> {
-                Val* verr = st[0];
-                Val* vrep = st[1];
-                for (size_t i = 0; i < programs.size(); ++i) {
-                  const auto& out = bindings[i];
-                  const auto& prog = *programs[i];
-                  const span<const uint8_t> needed =
-                      (i == 0 && restrict_proj0)
-                          ? span<const uint8_t>{active_proj0_needed}
-                          : span<const uint8_t>{};
-                  const span<const size_t> only_r =
-                      (i == 0 && restrict_proj0 && !prog.outputs.empty())
-                          ? span<const size_t>{active_out_slots}
-                          : span<const size_t>{};
-                  auto vals = eval_vec(
-                      prog, out.cols, out.literals, out.derived, empty_bm_words,
-                      lane_base, u.I64(0), /*all_nn=*/true, &verr, &vrep,
-                      use_opt_facts ? &proj_opts[i] : nullptr, {}, needed,
-                      only_r, proj_dec_ptr(i), proj_slice_ptr(i), vec_align);
-                  auto sv = [&](size_t id, size_t out_idx) {
-                    store_vec_lane(vals[id].value, bindings[out_idx].values,
-                                   lane_base, vec_align);
-                  };
-                  if (prog.outputs.empty()) {
-                    if (!restrict_proj0 || is_active_out(i))
-                      sv(vals.size() - 1, i);
-                  } else if (restrict_proj0) {
-                    for (const size_t ri : active_out_slots)
-                      sv(prog.outputs[ri], ri);
-                  } else {
-                    for (size_t j = 0; j < prog.outputs.size(); ++j)
-                      sv(prog.outputs[j], j);
-                  }
-                }
-                return {verr, vrep};
-              },
-              /*nuw_step=*/true);
-          return {u.b.CreateOrReduce(res[0]), u.b.CreateOrReduce(res[1])};
-        };
-        if (do_align_spec) {
-          BB* al_bb = u.BB(fn, "simd.hot.a64");
-          BB* un_bb = u.BB(fn, "simd.hot.u");
-          BB* mg_bb = u.BB(fn, "simd.hot.m");
-          CBr(u, build_aligned_cond(align_ptrs), al_bb, un_bb,
-              u.LikelyWeights());
-          SetIP(u, al_bb);
-          auto [e1, d1] = emit_proj_hot_loop(full_vec_align, "simd.hot");
-          BB* al_end = u.b.GetInsertBlock();
-          Br(u, mg_bb);
-          SetIP(u, un_bb);
-          auto [e2, d2] = emit_proj_hot_loop(alignof(int64_t), "simd.hot.u");
-          BB* un_end = u.b.GetInsertBlock();
-          Br(u, mg_bb);
-          SetIP(u, mg_bb);
-          body_err = (e1 == BFalse(u) && e2 == BFalse(u))
-                         ? static_cast<Val*>(BFalse(u))
-                         : u.Phi2(u.i1, e1, al_end, e2, un_end);
-          body_deopt = (d1 == BFalse(u) && d2 == BFalse(u))
-                           ? static_cast<Val*>(BFalse(u))
-                           : u.Phi2(u.i1, d1, al_end, d2, un_end);
-        } else {
-          std::tie(body_err, body_deopt) =
-              emit_proj_hot_loop(alignof(int64_t), "simd.hot");
-        }
-      } else {
-        auto res = DispatchWord64LoopRegion(
-            W, fn, u.I64(0), full_end, {vi1(false), vi1(false)}, "simd.w64",
-            [&](Val* blk, Val* word_idx, const auto& st) -> vector<Val*> {
-              std::unordered_map<Val*, Val*> bmw;
-              for (Val* bm : unique_bitmaps) {
-                bmw.emplace(bm, load_bm_word(bm, word_idx));
-              }
-              vector<Val*> pv_inits;
-              pv_inits.reserve(2 + simd_out_count);
-              pv_inits.push_back(st[0]);
-              pv_inits.push_back(st[1]);
-              for (size_t k = 0; k < simd_out_count; ++k)
-                pv_inits.push_back(u.I64(0));
-              auto pv = DispatchLoopRegion(
-                  W, fn, u.I64(0), u.I64(64), pv_inits,
-                  simd_all_nn ? "simd.hot" : "simd.warm",
-                  [&](Val* off, const auto& ps) -> vector<Val*> {
-                    Val* verr = ps[0];
-                    Val* vrep = ps[1];
-                    vector<Val*> blk_nw(simd_out_count);
-                    for (size_t k = 0; k < simd_out_count; ++k)
-                      blk_nw[k] = ps[2 + k];
-                    Val* lane_base = u.b.CreateAdd(blk, off, "", true, false);
-                    for (size_t i = 0; i < programs.size(); ++i) {
-                      const auto& out = bindings[i];
-                      const auto& prog = *programs[i];
-                      const span<const uint8_t> needed =
-                          (i == 0 && restrict_proj0)
-                              ? span<const uint8_t>{active_proj0_needed}
-                              : span<const uint8_t>{};
-                      const span<const size_t> only_r =
-                          (i == 0 && restrict_proj0 && !prog.outputs.empty())
-                              ? span<const size_t>{active_out_slots}
-                              : span<const size_t>{};
-                      auto vals = eval_vec(
-                          prog, out.cols, out.literals, out.derived, bmw,
-                          lane_base, off, simd_all_nn, &verr, &vrep,
-                          use_opt_facts ? &proj_opts[i] : nullptr, {}, needed,
-                          only_r, proj_dec_ptr(i), proj_slice_ptr(i));
-                      auto sv = [&](size_t id, size_t out_idx, size_t nw_pos) {
-                        store_vec_lane(vals[id].value, bindings[out_idx].values,
-                                       lane_base);
-                        blk_nw[nw_pos] = append_vec_null(
-                            blk_nw[nw_pos], vals[id].value.is_null, off);
-                      };
-                      if (prog.outputs.empty()) {
-                        if (!restrict_proj0 || is_active_out(i))
-                          sv(vals.size() - 1, i, restrict_proj0 ? 0U : i);
-                      } else if (restrict_proj0) {
-                        for (size_t k = 0; k < active_out_slots.size(); ++k) {
-                          const size_t ri = active_out_slots[k];
-                          sv(prog.outputs[ri], ri, k);
-                        }
-                      } else {
-                        for (size_t j = 0; j < prog.outputs.size(); ++j)
-                          sv(prog.outputs[j], j, j);
-                      }
-                    }
-                    vector<Val*> ret;
-                    ret.reserve(2 + simd_out_count);
-                    ret.push_back(verr);
-                    ret.push_back(vrep);
-                    for (Val* w : blk_nw) ret.push_back(w);
-                    return ret;
-                  },
-                  /*nuw_step=*/true);
-              for (size_t k = 0; k < simd_out_count; ++k)
-                store_null_word(pv[2 + k], bindings[active_out_slots[k]],
-                                word_idx);
-              return {pv[0], pv[1]};
-            },
-            /*nuw_step=*/true);
-        body_err = u.b.CreateOrReduce(res[0]);
-        body_deopt = u.b.CreateOrReduce(res[1]);
+        body = version_on_align(do_align_spec, align_ptrs, "simd.hot",
+                                [&](unsigned align, const std::string& tag) {
+                                  return emit_slice(nullptr, u.I64(0), full_end,
+                                                    align, tag);
+                                });
       }
+      body.cursor = full_end;
     } else {
+      const FlowShape shape{.cursor = true, .nulls = simd_nw_cnt};
       // Cut 2 (ROF selectivity-drop compaction + SIMD gather) when planned by
       // `PlanStageRegions` on fixed-width gatherable projections: compact
       // passing rows into `logical_rows` via `vpcompressd` per L1/L2 tile and
       // evaluate the downstream projection ONLY on surviving rows.
       bool can_cut2_gather = region_plan.has_selectivity_cut &&
                              !any_dec_deopt && !any_proj_slice_deopt;
-      if (can_cut2_gather) {
-        for (size_t i = 0; i < programs.size() && can_cut2_gather; ++i) {
-          const auto& prog = *programs[i];
-          for (size_t id = 0; id < prog.code.size(); ++id) {
-            if (i == 0 && restrict_proj0 && active_proj0_needed[id] == 0U)
-              continue;
-            const auto& inst = prog.code[id];
-            if (inst.kind == kInput && (LambScalar::SliceInput(inst.type) ||
-                                        inst.type == ValueType::kNumeric)) {
-              can_cut2_gather = false;
-              break;
-            }
+      for (size_t i = 0; i < programs.size() && can_cut2_gather; ++i) {
+        const auto& prog = *programs[i];
+        for (size_t id = 0; id < prog.code.size(); ++id) {
+          if (i == 0 && restrict_proj0 && active_proj0_needed[id] == 0U)
+            continue;
+          const auto& inst = prog.code[id];
+          if (inst.kind == kInput && (LambScalar::SliceInput(inst.type) ||
+                                      inst.type == ValueType::kNumeric)) {
+            can_cut2_gather = false;
+            break;
           }
         }
       }
       if (can_cut2_gather) {
         const uint32_t cut2_tile =
             std::clamp<uint32_t>((region_plan.tile_rows & ~63U), 64U, 1024U);
-        vector<Val*> tile_inits;
-        tile_inits.reserve(3 + simd_nw_cnt);
-        tile_inits.push_back(u.I64(0));
-        tile_inits.push_back(vi1(false));
-        tile_inits.push_back(vi1(false));
-        for (size_t k = 0; k < simd_nw_cnt; ++k) tile_inits.push_back(u.I64(0));
-        auto end = DispatchTiledLoopRegion(
-            W, fn, u.I64(0), full_end, cut2_tile, tile_inits, "rof.sel.tile",
-            [&](Val* tile_start, Val* tile_end, Val*,
-                const auto& tst) -> vector<Val*> {
-              Val* cur0 = tst[0];
-              // Region 0: SIMD filter + vpcompressd into logical_rows[cur0..).
-              auto flt_res = DispatchWord64LoopRegion(
-                  W, fn, tile_start, tile_end, {cur0, tst[1], tst[2]},
-                  "rof.sel.w64",
-                  [&](Val* blk, Val* word_idx, const auto& st) -> vector<Val*> {
-                    std::unordered_map<Val*, Val*> bmw;
-                    if (!simd_all_nn) {
-                      for (const auto& c : filter_cols) {
-                        if (c.bitmap && !bmw.contains(c.bitmap)) {
-                          bmw.emplace(c.bitmap,
-                                      load_bm_word(c.bitmap, word_idx));
-                        }
-                      }
-                    }
-                    return DispatchLoopRegion(
-                        W, fn, u.I64(0), u.I64(64), {st[0], st[1], st[2]},
-                        "rof.sel.flt",
-                        [&](Val* off, const auto& fs) -> vector<Val*> {
-                          Val* verr = fs[1];
-                          Val* vrep = fs[2];
-                          Val* lb = u.b.CreateAdd(blk, off, "", true, false);
-                          auto vals = eval_vec(
-                              *filter, filter_cols, filter_literals,
-                              filter_derived, bmw, lb, off, simd_all_nn, &verr,
-                              &vrep, use_opt_facts ? &filter_opt : nullptr, {},
-                              {}, {}, flt_dec_ptr, flt_slice_ptr);
-                          const auto& t = vals.back().value;
-                          Val* keep = u.b.CreateAnd(
-                              u.b.CreateNot(t.is_null),
-                              u.b.CreateICmpNE(as_i64(t), vi64(0)));
-                          if (!all_frames_unchecked) {
-                            keep = u.b.CreateAnd(
-                                keep, u.b.CreateNot(vals.back().failed));
-                          }
-                          emit_compress_rows(fs[0], lb, keep);
-                          Val* nc = u.b.CreateAdd(fs[0], popcnt_mask(keep), "",
-                                                  true, false);
-                          return {nc, verr, vrep};
-                        },
-                        /*nuw_step=*/true);
-                  },
-                  /*nuw_step=*/true);
-              Val* cur1 = flt_res[0];
-              Val* f_verr = flt_res[1];
-              Val* f_vrep = flt_res[2];
-              vector<Val*> pend(simd_nw_cnt);
-              for (size_t k = 0; k < simd_nw_cnt; ++k) pend[k] = tst[3 + k];
-              BB* pre_p = u.b.GetInsertBlock();
-              BB* do_p = u.BB(fn, "rof.sel.p");
-              BB* dn_p = u.BB(fn, "rof.sel.d");
-              CBr(u, u.Ult(cur0, cur1), do_p, dn_p);
-              SetIP(u, do_p);
-              // Region 1: SIMD gather projection strictly over [cur0, cur1).
-              vector<Val*> p_inits;
-              p_inits.reserve(2 + simd_nw_cnt);
-              p_inits.push_back(f_verr);
-              p_inits.push_back(f_vrep);
-              for (Val* w : pend) p_inits.push_back(w);
-              auto prj_res = DispatchLoopRegion(
-                  W, fn, cur0, cur1, p_inits, "rof.sel.prj",
-                  [&](Val* k_idx, const auto& ps) -> vector<Val*> {
-                    Val* verr = ps[0];
-                    Val* vrep = ps[1];
-                    vector<Val*> mnw(simd_nw_cnt);
-                    for (size_t j = 0; j < simd_nw_cnt; ++j) mnw[j] = ps[2 + j];
-                    Val* rem = u.Sub(cur1, k_idx);
-                    Val* is_full = u.b.CreateICmpUGE(rem, u.I64(W));
-                    BB* f_bb = u.BB(fn, "rselp.f");
-                    BB* t_bb = u.BB(fn, "rselp.t");
-                    BB* m_bb = u.BB(fn, "rselp.m");
-                    CBr(u, is_full, f_bb, t_bb, u.LikelyWeights());
-                    SetIP(u, f_bb);
-                    auto* ld_f = u.b.CreateLoad(
-                        v32,
-                        u.b.CreateInBoundsGEP(u.i32, logical_rows_arg, k_idx));
-                    ld_f->setAlignment(llvm::Align(alignof(uint32_t)));
-                    TagAlias(ld_f, rows_alias.scope, rows_alias.noalias);
-                    Val* rows_f = u.b.CreateZExt(ld_f, v64);
-                    Br(u, m_bb);
-                    SetIP(u, t_bb);
-                    Val* mask_t = u.b.CreateICmpULT(
-                        ramp32, splat32(u.b.CreateTrunc(rem, u.i32)));
-                    auto* ld_t = u.b.CreateMaskedLoad(
-                        v32,
-                        u.b.CreateInBoundsGEP(u.i32, logical_rows_arg, k_idx),
-                        llvm::Align(alignof(uint32_t)), mask_t, vi32(0));
-                    TagAlias(ld_t, rows_alias.scope, rows_alias.noalias);
-                    Val* rows_t = u.b.CreateZExt(ld_t, v64);
-                    Br(u, m_bb);
-                    SetIP(u, m_bb);
-                    Val* gather_rows = u.Phi2(v64, rows_f, f_bb, rows_t, t_bb);
-                    Val* lane_mask = u.Phi2(v1, vi1(true), f_bb, mask_t, t_bb);
-                    Val* k_cnt = u.Sel(is_full, u.I64(W), rem);
-                    vector<Val*> vnulls(simd_nw_cnt, vi1(false));
-                    for (size_t i = 0; i < programs.size(); ++i) {
-                      const auto& out = bindings[i];
-                      const auto& prog = *programs[i];
-                      const span<const uint8_t> needed =
-                          (i == 0 && restrict_proj0)
-                              ? span<const uint8_t>{active_proj0_needed}
-                              : span<const uint8_t>{};
-                      const span<const size_t> only_r =
-                          (i == 0 && restrict_proj0 && !prog.outputs.empty())
-                              ? span<const size_t>{active_out_slots}
-                              : span<const size_t>{};
-                      Val* pe = vi1(false);
-                      Val* pr = vi1(false);
-                      auto vals = eval_vec(
-                          prog, out.cols, out.literals, out.derived,
-                          empty_bm_words, k_idx, u.I64(0), simd_all_nn, &pe,
-                          &pr, use_opt_facts ? &proj_opts[i] : nullptr, {},
-                          needed, only_r, proj_dec_ptr(i), proj_slice_ptr(i),
-                          alignof(int64_t), gather_rows, lane_mask);
-                      verr = u.b.CreateOr(
-                          verr, u.b.CreateSelect(lane_mask, pe, vi1(false)));
-                      vrep = u.b.CreateOr(
-                          vrep, u.b.CreateSelect(lane_mask, pr, vi1(false)));
-                      auto sv = [&](size_t id, size_t out_idx, size_t nw_pos) {
-                        Val* dst_p = u.b.CreateInBoundsGEP(
-                            u.i64, bindings[out_idx].values, k_idx);
-                        auto* ms = u.b.CreateMaskedStore(
-                            as_bits_v(vals[id].value.v), dst_p,
-                            llvm::Align(alignof(int64_t)), lane_mask);
-                        TagAlias(ms, bindings[out_idx].val_scope,
-                                 bindings[out_idx].val_noalias);
-                        if (!elide_simd_nulls)
-                          vnulls[nw_pos] = vals[id].value.is_null;
-                      };
-                      if (prog.outputs.empty()) {
-                        if (!restrict_proj0 || is_active_out(i))
-                          sv(vals.size() - 1, i, restrict_proj0 ? 0U : i);
-                      } else if (restrict_proj0) {
-                        for (size_t k = 0; k < active_out_slots.size(); ++k) {
-                          const size_t ri = active_out_slots[k];
-                          sv(prog.outputs[ri], ri, k);
-                        }
-                      } else {
-                        for (size_t j = 0; j < prog.outputs.size(); ++j)
-                          sv(prog.outputs[j], j, j);
-                      }
-                    }
-                    append_compacted_nulls(k_idx, k_cnt, pack_mask(lane_mask),
-                                           vnulls, mnw);
-                    vector<Val*> ret;
-                    ret.reserve(2 + simd_nw_cnt);
-                    ret.push_back(verr);
-                    ret.push_back(vrep);
-                    for (Val* w : mnw) ret.push_back(w);
-                    return ret;
-                  },
-                  /*nuw_step=*/true);
-              BB* p_end = u.b.GetInsertBlock();
-              Br(u, dn_p);
-              SetIP(u, dn_p);
-              vector<Val*> out_t;
-              out_t.reserve(3 + simd_nw_cnt);
-              out_t.push_back(cur1);
-              out_t.push_back(u.Phi2(v1, prj_res[0], p_end, f_verr, pre_p));
-              out_t.push_back(u.Phi2(v1, prj_res[1], p_end, f_vrep, pre_p));
-              for (size_t k = 0; k < simd_nw_cnt; ++k) {
-                out_t.push_back(
-                    u.Phi2(u.i64, prj_res[2 + k], p_end, pend[k], pre_p));
-              }
-              return out_t;
-            },
-            /*nuw_step=*/true);
-        body_cursor = end[0];
-        body_err = u.b.CreateOrReduce(end[1]);
-        body_deopt = u.b.CreateOrReduce(end[2]);
-        for (size_t k = 0; k < simd_nw_cnt; ++k) body_nw[k] = end[3 + k];
+        vector<Val*> flt_bms;
+        for (const auto& c : filter_cols) {
+          if (!simd_all_nn && c.bitmap &&
+              std::ranges::find(flt_bms, c.bitmap) == flt_bms.end())
+            flt_bms.push_back(c.bitmap);
+        }
+        auto cut2_body = [&](Val* tile_start, Val* tile_end, Val*,
+                             const auto& tst) -> vector<Val*> {
+          const FlowState at = unpack_flow(shape, tst);
+          // Region 0: SIMD filter + vpcompressd into logical_rows[cur0..).
+          const FlowState sel = for_words(
+              tile_start, tile_end, {.cursor = true}, at, "rof.sel.w64",
+              [&](Val* blk, Val* word_idx, FlowState& fs) {
+                const BmWords words = load_bm_words(flt_bms, word_idx);
+                fs = run_region(0, first_project, u.I64(0), u.I64(64),
+                                {.cursor = true}, fs, "rof.sel.flt",
+                                LaneStore::kDense,
+                                word_group(blk, words, u.I64(0)), keep_rows);
+              });
+          BB* pre_p = u.b.GetInsertBlock();
+          BB* do_p = u.BB(fn, "rof.sel.p");
+          BB* dn_p = u.BB(fn, "rof.sel.d");
+          CBr(u, u.Ult(at.cursor, sel.cursor), do_p, dn_p);
+          SetIP(u, do_p);
+          // Region 1: SIMD gather projection strictly over the new survivors.
+          FlowState in = at;
+          in.err = sel.err;
+          in.rep = sel.rep;
+          Val* live_cnt = nullptr;
+          FlowState prj = run_region(
+              first_project, all_ops, at.cursor, sel.cursor,
+              {.nulls = simd_nw_cnt}, in, "rof.sel.prj", LaneStore::kMasked,
+              [&](Val* k_idx, const FlowState&) {
+                auto [rows, live, cnt] = load_selected_rows(
+                    logical_rows_arg, k_idx, sel.cursor, rows_alias, "rselp");
+                live_cnt = cnt;
+                return LaneGroup{.base = k_idx,
+                                 .off = u.I64(0),
+                                 .bmw = &no_bm_words,
+                                 .out = k_idx,
+                                 .rows = rows,
+                                 .live = live};
+              },
+              [&](const LaneGroup& g, FlowState& fs,
+                  const vector<Val*>& vnulls) {
+                append_compacted_nulls(g.out, live_cnt, pack_mask(g.live),
+                                       vnulls, fs.nw);
+              });
+          BB* p_end = u.b.GetInsertBlock();
+          Br(u, dn_p);
+          SetIP(u, dn_p);
+          prj.cursor = sel.cursor;
+          prj.err = u.Phi2(v1, prj.err, p_end, sel.err, pre_p);
+          prj.rep = u.Phi2(v1, prj.rep, p_end, sel.rep, pre_p);
+          for (size_t k = 0; k < simd_nw_cnt; ++k)
+            prj.nw[k] = u.Phi2(u.i64, prj.nw[k], p_end, at.nw[k], pre_p);
+          return pack_flow(shape, prj);
+        };
+        body = unpack_flow(
+            shape, EmitTiledLoopRegion(fn, u.I64(0), full_end, cut2_tile,
+                                       pack_flow(shape, flow0), "rof.sel.tile",
+                                       cut2_body, /*nuw_step=*/true));
       } else {
         // S7 4-band Word64 for filter + project:
         //   0         -> skip all 64 rows
         //   1..8      -> sparse scalar cttz loop
         //   9..63     -> masked SIMD + M9 compressstore (errors masked by
-        //   keep_v) 64 (~0)   -> dense unmasked SIMD
+        //                keep_v)
+        //   64 (~0)   -> dense unmasked SIMD
         constexpr uint64_t kSparseTau = 8;
-        vector<Val*> inits;
-        inits.reserve(3 + simd_nw_cnt);
-        inits.push_back(u.I64(0));
-        inits.push_back(vi1(false));
-        inits.push_back(vi1(false));
-        for (size_t k = 0; k < simd_nw_cnt; ++k) inits.push_back(u.I64(0));
-        auto end = DispatchWord64LoopRegion(
-            W, fn, u.I64(0), full_end, inits, "simd.w64",
-            [&](Val* blk, Val* word_idx, const auto& st) -> vector<Val*> {
-              Val* cursor = st[0];
-              std::unordered_map<Val*, Val*> bmw;
-              for (Val* bm : unique_bitmaps) {
-                bmw.emplace(bm, load_bm_word(bm, word_idx));
-              }
-              auto f_vec = DispatchLoopRegion(
-                  W, fn, u.I64(0), u.I64(64), {u.I64(0), st[1], st[2]},
-                  "simd.flt",
-                  [&](Val* off, const auto& fs) -> vector<Val*> {
-                    Val* verr = fs[1];
-                    Val* vrep = fs[2];
-                    auto vals = eval_vec(
-                        *filter, filter_cols, filter_literals, filter_derived,
-                        bmw, u.b.CreateAdd(blk, off, "", true, false), off,
-                        simd_all_nn, &verr, &vrep,
-                        use_opt_facts ? &filter_opt : nullptr, {}, {}, {},
-                        flt_dec_ptr, flt_slice_ptr);
-                    const auto& t = vals.back().value;
-                    Val* keep =
-                        u.b.CreateAnd(u.b.CreateNot(t.is_null),
-                                      u.b.CreateICmpNE(as_i64(t), vi64(0)));
-                    if (!all_frames_unchecked) {
-                      keep = u.b.CreateAnd(keep,
-                                           u.b.CreateNot(vals.back().failed));
-                    }
-                    return {u.Or(fs[0], u.Shl(pack_mask(keep), off)), verr,
-                            vrep};
-                  },
-                  /*nuw_step=*/true);
-              Val* pass_word = f_vec[0];
-              Val* f_verr = f_vec[1];
-              Val* f_vrep = f_vec[2];
-              vector<Val*> pending(simd_nw_cnt);
-              for (size_t k = 0; k < simd_nw_cnt; ++k) pending[k] = st[3 + k];
+        body = for_words(
+            u.I64(0), full_end, shape, flow0, "simd.w64",
+            [&](Val* blk, Val* word_idx, FlowState& at) {
+              const BmWords words = load_bm_words(unique_bitmaps, word_idx);
+              FlowState in = at;
+              in.cursor = u.I64(0);  // Accumulates the Word64 pass mask.
+              const FlowState flt = run_region(
+                  0, first_project, u.I64(0), u.I64(64), {.cursor = true}, in,
+                  "simd.flt", LaneStore::kDense,
+                  word_group(blk, words, u.I64(0)),
+                  [&](const LaneGroup& g, FlowState& fs, const vector<Val*>&) {
+                    fs.cursor =
+                        u.Or(fs.cursor, u.Shl(pack_mask(g.keep), g.off));
+                  });
+              Val* pass_word = flt.cursor;
+              Val* cursor = at.cursor;
 
               BB* skip_bb = u.BB(fn, "s7.skip");
               BB* non0_bb = u.BB(fn, "s7.non0");
@@ -19492,88 +19239,35 @@ void CodegenBuilder::EmitStage(
               CBr(u, u.Eq(pass_word, u.I64(0)), skip_bb, non0_bb);
               SetIP(u, skip_bb);
               Br(u, join_bb);
-
               SetIP(u, non0_bb);
               CBr(u, u.Eq(pass_word, u.I64(~uint64_t{0})), all_bb, partial_bb);
 
               // Band 3: all 64 rows pass -> dense unmasked SIMD.
               SetIP(u, all_bb);
-              vector<Val*> pv_inits;
-              pv_inits.reserve(2 + simd_nw_cnt);
-              pv_inits.push_back(f_verr);
-              pv_inits.push_back(f_vrep);
-              for (size_t k = 0; k < simd_nw_cnt; ++k)
-                pv_inits.push_back(u.I64(0));
-              auto pv = DispatchLoopRegion(
-                  W, fn, u.I64(0), u.I64(64), pv_inits, "simd.prj",
-                  [&](Val* off, const auto& ps) -> vector<Val*> {
-                    Val* verr = ps[0];
-                    Val* vrep = ps[1];
-                    vector<Val*> blk_nw(simd_nw_cnt);
-                    for (size_t k = 0; k < simd_nw_cnt; ++k)
-                      blk_nw[k] = ps[2 + k];
-                    Val* lane_base = u.b.CreateAdd(blk, off, "", true, false);
-                    Val* cur_base = u.b.CreateAdd(cursor, off, "", true, false);
-                    for (size_t i = 0; i < programs.size(); ++i) {
-                      const auto& out = bindings[i];
-                      const auto& prog = *programs[i];
-                      const span<const uint8_t> needed =
-                          (i == 0 && restrict_proj0)
-                              ? span<const uint8_t>{active_proj0_needed}
-                              : span<const uint8_t>{};
-                      const span<const size_t> only_r =
-                          (i == 0 && restrict_proj0 && !prog.outputs.empty())
-                              ? span<const size_t>{active_out_slots}
-                              : span<const size_t>{};
-                      auto vals = eval_vec(
-                          prog, out.cols, out.literals, out.derived, bmw,
-                          lane_base, off, simd_all_nn, &verr, &vrep,
-                          use_opt_facts ? &proj_opts[i] : nullptr, {}, needed,
-                          only_r, proj_dec_ptr(i), proj_slice_ptr(i));
-                      auto sv = [&](size_t id, size_t out_idx, size_t nw_pos) {
-                        store_vec_lane(vals[id].value, bindings[out_idx].values,
-                                       cur_base);
-                        if (!elide_simd_nulls) {
-                          blk_nw[nw_pos] = append_vec_null(
-                              blk_nw[nw_pos], vals[id].value.is_null, off);
-                        }
-                      };
-                      if (prog.outputs.empty()) {
-                        if (!restrict_proj0 || is_active_out(i))
-                          sv(vals.size() - 1, i, restrict_proj0 ? 0U : i);
-                      } else if (restrict_proj0) {
-                        for (size_t k = 0; k < active_out_slots.size(); ++k) {
-                          const size_t ri = active_out_slots[k];
-                          sv(prog.outputs[ri], ri, k);
-                        }
-                      } else {
-                        for (size_t j = 0; j < prog.outputs.size(); ++j)
-                          sv(prog.outputs[j], j, j);
-                      }
-                    }
-                    store_vec_rows(cur_base, lane_base);
-                    vector<Val*> ret;
-                    ret.reserve(2 + simd_nw_cnt);
-                    ret.push_back(verr);
-                    ret.push_back(vrep);
-                    for (Val* w : blk_nw) ret.push_back(w);
-                    return ret;
-                  },
-                  /*nuw_step=*/true);
-              vector<Val*> all_nw(simd_nw_cnt);
-              if (!elide_simd_nulls) {
+              FlowState prj_in = flt;
+              prj_in.nw.assign(simd_nw_cnt, u.I64(0));
+              FlowState all =
+                  run_region(first_project, all_ops, u.I64(0), u.I64(64),
+                             {.nulls = simd_nw_cnt}, prj_in, "simd.prj",
+                             LaneStore::kDense, word_group(blk, words, cursor),
+                             [&](const LaneGroup& g, FlowState& fs,
+                                 const vector<Val*>& vnulls) {
+                               dense_nulls(g, fs, vnulls);
+                               store_vec_rows(g.out, g.base);
+                             });
+              if (simd_nw_cnt > 0) {
                 Val* wi = u.LShr(cursor, u.I64(6));
                 Val* bo = u.And(cursor, u.I64(63));
                 Val* bo_zero = u.Eq(bo, u.I64(0));
                 Val* rsh = u.And(u.Sub(u.I64(64), bo), u.I64(63));
                 for (size_t k = 0; k < simd_nw_cnt; ++k) {
-                  Val* bw = pv[2 + k];
-                  store_null_word(u.Or(pending[k], u.Shl(bw, bo)),
+                  Val* bw = all.nw[k];
+                  store_null_word(u.Or(at.nw[k], u.Shl(bw, bo)),
                                   bindings[active_out_slots[k]], wi);
-                  all_nw[k] = u.Sel(bo_zero, u.I64(0), u.LShr(bw, rsh));
+                  all.nw[k] = u.Sel(bo_zero, u.I64(0), u.LShr(bw, rsh));
                 }
               }
-              Val* all_cur = u.b.CreateAdd(cursor, u.I64(64), "", true, false);
+              all.cursor = u.b.CreateAdd(cursor, u.I64(64), "", true, false);
               BB* all_end = u.b.GetInsertBlock();
               Br(u, join_bb);
 
@@ -19594,123 +19288,71 @@ void CodegenBuilder::EmitStage(
               SetIP(u, sparse_bb);
               if (filter_dec_frame.may_deopt_in_loop ||
                   filter_slice_frame.may_deopt_in_loop) {
-                emit_deopt_if(u.b.CreateOrReduce(f_vrep), "s7.sp.ok");
+                emit_deopt_if(u.b.CreateOrReduce(flt.rep), "s7.sp.ok");
               }
               auto [sp_cur, sp_err, sp_nw] =
-                  emit_cttz_loop(pass_word, blk, cursor, /*emit_proj=*/true,
-                                 pending, simd_all_nn);
-              Val* sp_verr = u.b.CreateOr(f_verr, splat1(sp_err));
+                  emit_cttz_loop(pass_word, blk, cursor, at.nw, simd_all_nn);
+              const FlowState sparse{sp_cur,
+                                     u.b.CreateOr(flt.err, splat1(sp_err)),
+                                     flt.rep, std::move(sp_nw)};
               BB* sp_end = u.b.GetInsertBlock();
               Br(u, join_bb);
 
               // Band 2: masked SIMD + M9 compressstore.
               SetIP(u, mid_bb);
-              vector<Val*> mid_inits;
-              mid_inits.reserve(3 + simd_nw_cnt);
-              mid_inits.push_back(cursor);
-              mid_inits.push_back(f_verr);
-              mid_inits.push_back(f_vrep);
-              for (Val* w : pending) mid_inits.push_back(w);
-              auto mv = DispatchLoopRegion(
-                  W, fn, u.I64(0), u.I64(64), mid_inits, "s7.vec",
-                  [&](Val* off, const auto& ms) -> vector<Val*> {
-                    Val* mcur = ms[0];
-                    Val* verr = ms[1];
-                    Val* vrep = ms[2];
-                    vector<Val*> mnw(simd_nw_cnt);
-                    for (size_t k = 0; k < simd_nw_cnt; ++k) mnw[k] = ms[3 + k];
-                    Val* keep_v = bm_slice(pass_word, off);
-                    Val* keep_bits = pack_mask(keep_v);
-                    Val* lane_base = u.b.CreateAdd(blk, off, "", true, false);
-                    vector<Val*> vnulls(simd_nw_cnt, vi1(false));
-                    for (size_t i = 0; i < programs.size(); ++i) {
-                      const auto& out = bindings[i];
-                      const auto& prog = *programs[i];
-                      const span<const uint8_t> needed =
-                          (i == 0 && restrict_proj0)
-                              ? span<const uint8_t>{active_proj0_needed}
-                              : span<const uint8_t>{};
-                      const span<const size_t> only_r =
-                          (i == 0 && restrict_proj0 && !prog.outputs.empty())
-                              ? span<const size_t>{active_out_slots}
-                              : span<const size_t>{};
-                      Val* pe = vi1(false);
-                      Val* pr = vi1(false);
-                      auto vals = eval_vec(
-                          prog, out.cols, out.literals, out.derived, bmw,
-                          lane_base, off, simd_all_nn, &pe, &pr,
-                          use_opt_facts ? &proj_opts[i] : nullptr, {}, needed,
-                          only_r, proj_dec_ptr(i), proj_slice_ptr(i));
-                      // Projection errors are observable only on passing lanes;
-                      // use select (not and) so poison on filtered lanes never
-                      // propagates into the OR-reduce branch.
-                      verr = u.b.CreateOr(
-                          verr, u.b.CreateSelect(keep_v, pe, vi1(false)));
-                      vrep = u.b.CreateOr(
-                          vrep, u.b.CreateSelect(keep_v, pr, vi1(false)));
-                      auto sv = [&](size_t id, size_t out_idx, size_t nw_pos) {
-                        emit_compress_val(vals[id].value,
-                                          bindings[out_idx].values, mcur,
-                                          keep_v);
-                        if (!elide_simd_nulls)
-                          vnulls[nw_pos] = vals[id].value.is_null;
-                      };
-                      if (prog.outputs.empty()) {
-                        if (!restrict_proj0 || is_active_out(i))
-                          sv(vals.size() - 1, i, restrict_proj0 ? 0U : i);
-                      } else if (restrict_proj0) {
-                        for (size_t k = 0; k < active_out_slots.size(); ++k) {
-                          const size_t ri = active_out_slots[k];
-                          sv(prog.outputs[ri], ri, k);
-                        }
-                      } else {
-                        for (size_t j = 0; j < prog.outputs.size(); ++j)
-                          sv(prog.outputs[j], j, j);
-                      }
-                    }
-                    emit_compress_rows(mcur, lane_base, keep_v);
-                    Val* k_cnt = popcnt_mask(keep_v);
-                    append_compacted_nulls(mcur, k_cnt, keep_bits, vnulls, mnw);
-                    Val* next_c = u.b.CreateAdd(mcur, k_cnt, "", true, false);
-                    vector<Val*> ret;
-                    ret.reserve(3 + simd_nw_cnt);
-                    ret.push_back(next_c);
-                    ret.push_back(verr);
-                    ret.push_back(vrep);
-                    for (Val* w : mnw) ret.push_back(w);
-                    return ret;
+              FlowState mid_in = at;
+              mid_in.err = flt.err;
+              mid_in.rep = flt.rep;
+              const FlowState mid = run_region(
+                  first_project, all_ops, u.I64(0), u.I64(64), shape, mid_in,
+                  "s7.vec", LaneStore::kCompress,
+                  [&](Val* off, const FlowState& fs) {
+                    LaneGroup g = word_group(blk, words, u.I64(0))(off, fs);
+                    g.out = fs.cursor;
+                    g.live = bm_slice(pass_word, off);
+                    return g;
                   },
-                  /*nuw_step=*/true);
+                  [&](const LaneGroup& g, FlowState& fs,
+                      const vector<Val*>& vnulls) {
+                    emit_compress_rows(fs.cursor, g.base, g.live);
+                    Val* k_cnt = popcnt_mask(g.live);
+                    append_compacted_nulls(fs.cursor, k_cnt, pack_mask(g.live),
+                                           vnulls, fs.nw);
+                    fs.cursor =
+                        u.b.CreateAdd(fs.cursor, k_cnt, "", true, false);
+                  });
               BB* mid_end = u.b.GetInsertBlock();
               Br(u, join_bb);
 
               SetIP(u, join_bb);
-              auto mk4 = [&](Ty* ty, Val* v0, Val* v1p, Val* v2, Val* v3) {
-                auto* phi = u.b.CreatePHI(ty, 4);
-                phi->addIncoming(v0, skip_bb);
-                phi->addIncoming(v1p, all_end);
-                phi->addIncoming(v2, sp_end);
-                phi->addIncoming(v3, mid_end);
+              FlowState skip = at;
+              skip.err = flt.err;
+              skip.rep = flt.rep;
+              const array<std::pair<const FlowState*, BB*>, 4> preds{
+                  {{&skip, skip_bb},
+                   {&all, all_end},
+                   {&sparse, sp_end},
+                   {&mid, mid_end}}};
+              auto join = [&](auto&& field) {
+                auto* phi = u.b.CreatePHI(field(skip)->getType(), 4);
+                for (const auto& [fs, bb] : preds)
+                  phi->addIncoming(field(*fs), bb);
                 return phi;
               };
-              vector<Val*> ret;
-              ret.reserve(3 + simd_nw_cnt);
-              ret.push_back(mk4(u.i64, cursor, all_cur, sp_cur, mv[0]));
-              ret.push_back(mk4(v1, f_verr, pv[0], sp_verr, mv[1]));
-              ret.push_back(mk4(v1, f_vrep, pv[1], f_vrep, mv[2]));
-              for (size_t k = 0; k < simd_nw_cnt; ++k) {
-                ret.push_back(
-                    mk4(u.i64, pending[k], all_nw[k], sp_nw[k], mv[3 + k]));
-              }
-              return ret;
-            },
-            /*nuw_step=*/true);
-        body_cursor = end[0];
-        body_err = u.b.CreateOrReduce(end[1]);
-        body_deopt = u.b.CreateOrReduce(end[2]);
-        for (size_t k = 0; k < simd_nw_cnt; ++k) body_nw[k] = end[3 + k];
+              at.cursor = join([](const FlowState& f) { return f.cursor; });
+              at.err = join([](const FlowState& f) { return f.err; });
+              at.rep = join([](const FlowState& f) { return f.rep; });
+              for (size_t k = 0; k < simd_nw_cnt; ++k)
+                at.nw[k] = join([k](const FlowState& f) { return f.nw[k]; });
+            });
       }
     }
+    auto any_lane = [&](Val* v) -> Val* {
+      return is_i1_false(v) ? static_cast<Val*>(BFalse(u))
+                            : u.b.CreateOrReduce(v);
+    };
+    Val* body_err = any_lane(body.err);
+    Val* body_deopt = any_lane(body.rep);
 
     // L18 + E10: check deopt before error barrier (RunStage transparently
     // replays on Tier C0 when speculative Dec64 i64 SIMD overflows).
@@ -19724,12 +19366,12 @@ void CodegenBuilder::EmitStage(
       CBr(u, body_err, overflow, ok, u.UnlikelyWeights());
       SetIP(u, ok);
     }
-    Val* out_count = filter ? body_cursor : full_end;
+    Val* out_count = body.cursor;
     if (elide_simd_nulls) {
       // Output null bitmap is elided in hot IR (`outputs[i].nulls` may be
       // nullptr; RunStage zeroes caller-supplied bitmaps in C++).
     } else if (filter && simd_out_count > 0) {
-      flush_pending_tail(out_count, body_nw);
+      flush_pending_tail(out_count, body.nw);
     }
     if (use_call_escape_split) {
       // Cut 3 Region 1: run isolated CallEscape root(s) in a separate register
@@ -21331,7 +20973,7 @@ bool CodegenBuilder::EmitGroupedAggSoa(span<const JitGroupAggSpec> specs,
     // ExtractElement scatter (ZERO `lane_buf` round-trip!) + scalar tail.
     Val* vlen = u.And(count, u.I64(~uint64_t{W - 1U}));
     const bool fuse_all_unrolled = (num_k5b <= 2U && specs.size() <= 4U);
-    DispatchLoopRegion(
+    EmitLoopRegion(
         W, fn, u.I64(0), vlen, {}, "soa.v",
         [&](Val* j, const auto&) -> vector<Val*> {
           Val* row_base = pre_offset_vals ? j : u.Add(offset, j);
@@ -22048,13 +21690,13 @@ bool CodegenBuilder::EmitGroupedAggStage(span<const JitGroupAggSpec> specs,
           llvm::ModRefInfo::ModRef);
       BB* k5b_oom = u.BB(fn, "ga.k5b.oom");
       Val* full_vec_count = u.And(count, u.I64(~uint64_t{W - 1U}));
-      auto tot_res = DispatchTiledLoopRegion(
-          W, fn, u.I64(0), full_vec_count,
+      auto tot_res = EmitTiledLoopRegion(
+          fn, u.I64(0), full_vec_count,
           static_cast<uint32_t>(ExactF64Sum::kWindowMaxRows), {init_cnt[0]},
           "ga.k5b.tile",
           [&](Val* tile_start, Val* tile_end, Val*,
               const auto& ts) -> vector<Val*> {
-            auto pv = DispatchLoopRegion(
+            auto pv = EmitLoopRegion(
                 W, fn, tile_start, tile_end,
                 {u.I64(0), z_k5b.l0, z_k5b.l1, z_k5b.l2, z_k5b.seen, z_k5b.nnz,
                  z_k5b.oow},
@@ -25567,7 +25209,7 @@ bool CodegenBuilder::EmitSortStage(span<const JitSortKeySpec> keys,
       u.b.SetInsertPoint(vec_bb);
       Val* vec_end = u.And(count, u.I64(~static_cast<uint64_t>(sort_w64 - 1U)));
       auto* vty = llvm::FixedVectorType::get(u.i64, sort_w64);
-      (void)DispatchLoopRegion(
+      (void)EmitLoopRegion(
           sort_w64, fn, u.I64(0), vec_end, {}, "snc.simd",
           [&](Val* i, const vector<llvm::PHINode*>&) -> vector<Val*> {
             Val* src_p = u.b.CreateInBoundsGEP(u.i64, h_vals[0], i);
@@ -25654,7 +25296,7 @@ bool CodegenBuilder::EmitSortStage(span<const JitSortKeySpec> keys,
       Val* vec_end = u.And(count, u.I64(~static_cast<uint64_t>(sort_w64 - 1U)));
       auto* vty = llvm::FixedVectorType::get(u.i64, sort_w64);
       auto* pf_fn = u.Intrinsic(llvm::Intrinsic::prefetch, {u.ptr});
-      (void)DispatchLoopRegion(
+      (void)EmitLoopRegion(
           sort_w64, fn, u.I64(0), vec_end, {}, "snr.simd",
           [&](Val* i, const vector<llvm::PHINode*>&) -> vector<Val*> {
             vector<Val*> ptrs(sort_w64, nullptr);
@@ -25982,7 +25624,7 @@ bool CodegenBuilder::EmitSortStage(span<const JitSortKeySpec> keys,
       Val* f_host = EmitSwapBe64(u, u.Load(u.i64, fence_key, 1));
       Val* f_vec = u.b.CreateVectorSplat(sort_w64, f_host);
       auto* cttz = u.Intrinsic(llvm::Intrinsic::cttz, {u.i64});
-      auto vres = DispatchLoopRegion(
+      auto vres = EmitLoopRegion(
           sort_w64, fn, u.I64(0), vec_end, {u.I64(0)}, "sf.simd",
           [&](Val* i, const vector<llvm::PHINode*>& phis) -> vector<Val*> {
             Val* out_n = phis[0];
@@ -27517,7 +27159,7 @@ bool CodegenBuilder::EmitHtProbeStage(const StageProgram& stage,
       auto* vty = llvm::FixedVectorType::get(u.i64, w);
       auto* mty = llvm::IntegerType::get(*u.ctx, w);
       Val* vskey = u.b.CreateVectorSplat(w, skey);
-      auto vres = DispatchLoopRegion(
+      auto vres = EmitLoopRegion(
           w, fn, begin, vec_end, {n_cur}, "sg.v",
           [&](Val* i, const auto& st) -> vector<Val*> {
             Val* n = st[0];
@@ -29101,7 +28743,7 @@ bool CodegenBuilder::EmitEncodedCodecKernel(JitEncodedCodecStage::Kernel kernel,
       Val* splat_dsz =
           u.b.CreateVectorSplat(llvm::ElementCount::getFixed(w8), dsz8);
       Val* vec_end = u.And(count, u.I64(~uint64_t{w8 - 1U}));
-      auto vres = DispatchLoopRegion(
+      auto vres = EmitLoopRegion(
           w8, fn, u.I64(0), vec_end, {u.I64(0)}, "ed8.v",
           [&](Val* i_vec, const auto& st) -> vector<Val*> {
             Val* o_vec = st[0];
@@ -29305,7 +28947,7 @@ bool CodegenBuilder::EmitEncodedCodecKernel(JitEncodedCodecStage::Kernel kernel,
         Val* vec_end =
             u.Sel(can_vec, u.And(count, u.I64(~static_cast<uint64_t>(wc - 1U))),
                   u.I64(0));
-        auto vres = DispatchLoopRegion(
+        auto vres = EmitLoopRegion(
             wc, fn, u.I64(0), vec_end, {u.I64(0)}, string(tag) + ".v",
             [&](Val* i_vec, const auto& st) -> vector<Val*> {
               Val* o = st[0];
@@ -29602,7 +29244,7 @@ bool CodegenBuilder::EmitEncodedCodecKernel(JitEncodedCodecStage::Kernel kernel,
                           u.I64(0))
                   : u.I64(0);
       if (vw > 1U) {
-        DispatchLoopRegion(
+        EmitLoopRegion(
             vw, fn, u.I64(0), vec_end, {}, "efl31.v",
             [&](Val* i, const auto&) -> vector<Val*> {
               Val* row = u.Add(first, i);
@@ -29669,7 +29311,7 @@ bool CodegenBuilder::EmitEncodedCodecKernel(JitEncodedCodecStage::Kernel kernel,
       Val* vec_end =
           vw > 1U ? u.And(count, u.I64(~uint64_t{vw - 1U})) : u.I64(0);
       if (vw > 1U) {
-        DispatchLoopRegion(
+        EmitLoopRegion(
             vw, fn, u.I64(0), vec_end, {}, "efl32.v",
             [&](Val* i, const auto&) -> vector<Val*> {
               Val* w = u.b.CreateAlignedLoad(
@@ -29711,7 +29353,7 @@ bool CodegenBuilder::EmitEncodedCodecKernel(JitEncodedCodecStage::Kernel kernel,
                           u.I64(0))
                   : u.I64(0);
       if (vw > 1U) {
-        DispatchLoopRegion(
+        EmitLoopRegion(
             vw, fn, u.I64(0), vec_end, {}, "efl63.v",
             [&](Val* i, const auto&) -> vector<Val*> {
               Val* row = u.Add(first, i);
@@ -31725,7 +31367,7 @@ bool CodegenBuilder::EmitEncodedStage(
             nv_stride[c] = nsplat(u.b.CreateTrunc(nhc[c].param1, net));
           }
         }
-        auto nres = DispatchLoopRegion(
+        auto nres = EmitLoopRegion(
             w_narrow, narrow_fn, u.I64(0), n_end, {u.I64(0), u.I64(0)}, "es.nv",
             [&](Val* lane, const auto& st) -> vector<Val*> {
               Val* o = st[0];
@@ -32176,7 +31818,7 @@ bool CodegenBuilder::EmitEncodedStage(
       }
       Val* vec_end =
           u.Sel(can_vec, u.And(count, u.I64(~uint64_t{w64 - 1U})), u.I64(0));
-      auto vres = DispatchLoopRegion(
+      auto vres = EmitLoopRegion(
           w64, fn, u.I64(0), vec_end, {u.I64(0), u.I64(0)}, "es.v",
           [&](Val* lane, const auto& st) -> vector<Val*> {
             Val* o = st[0];
@@ -32978,7 +32620,7 @@ bool CodegenBuilder::EmitWindowKernel(JitWindowStage::Kernel kernel,
         u.b.CreateCondBr(has_order, ind_bb, str_bb);
 
         u.b.SetInsertPoint(dir_bb);
-        (void)DispatchLoopRegion(
+        (void)EmitLoopRegion(
             w64, fn, u.I64(1), vec_end, {}, "wb.dv8",
             [&](Val* i, const vector<llvm::PHINode*>&) -> vector<Val*> {
               auto* lp = u.b.CreateLoad(
@@ -33012,7 +32654,7 @@ bool CodegenBuilder::EmitWindowKernel(JitWindowStage::Kernel kernel,
         for (unsigned l = 0; l + 1U < w64; ++l) {
           shift_idx.push_back(static_cast<int>(l));
         }
-        auto ires = DispatchLoopRegion(
+        auto ires = EmitLoopRegion(
             w64, fn, u.I64(1), vec_end, {init_prev}, "wb.iv8",
             [&](Val* i, const vector<llvm::PHINode*>& phis) -> vector<Val*> {
               Val* prev_last = phis[0];
