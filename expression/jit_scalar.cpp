@@ -13,6 +13,150 @@ using namespace jit_detail;
 
 #ifdef TINYLAMB_HAS_LLVM
 namespace jit_detail {
+namespace {
+// Slots of one root paired with the slots an equally shaped root reads in
+// their place.
+using SlotPairs = vector<pair<uint32_t, uint32_t>>;
+struct LeafSlots {
+  SlotPairs inputs;
+  SlotPairs literals;  // kFrameSlot
+};
+// Roots of one multi-root DAG whose cones are equal up to the input columns
+// and literal slots they read; `leaves[k]` maps `roots[0]`'s to `roots[k]`'s.
+struct IsomorphicRoots {
+  vector<size_t> roots;
+  vector<LeafSlots> leaves;
+};
+
+bool PairSlots(uint32_t from, uint32_t to, SlotPairs* pairs) {
+  const auto it =
+      std::ranges::find(*pairs, from, &pair<uint32_t, uint32_t>::first);
+  if (it != pairs->end()) return it->second == to;
+  pairs->emplace_back(from, to);
+  return true;
+}
+
+// Pairs every leaf slot under node `a` with the one node `b` reads in its
+// place, or returns false when the DAGs differ in anything codegen observes.
+bool MatchUpToLeaves(const LambScalar& prog, const StageOptResult& opt,
+                     uint32_t a, uint32_t b, vector<uint32_t>* image,
+                     LeafSlots* leaves) {
+  using enum LambScalar::Kind;
+  if ((*image)[a] != UINT32_MAX) return (*image)[a] == b;
+  (*image)[a] = b;
+  LambScalar::Inst x = prog.code[a];
+  LambScalar::Inst y = prog.code[b];
+  if (x.type == VT::kNumeric || a >= opt.facts.size() ||
+      b >= opt.facts.size() || opt.facts[a] != opt.facts[b]) {
+    return false;
+  }
+  const uint32_t ma = prog.MaskOf(a);
+  const uint32_t mb = prog.MaskOf(b);
+  if ((ma == LambScalar::kRootMask) != (mb == LambScalar::kRootMask) ||
+      (ma != LambScalar::kRootMask &&
+       !MatchUpToLeaves(prog, opt, ma - 1U, mb - 1U, image, leaves))) {
+    return false;
+  }
+  if (x.kind != y.kind) return false;
+  if (x.kind == kInput || x.kind == kFrameSlot) {
+    if (!PairSlots(x.lhs, y.lhs,
+                   x.kind == kInput ? &leaves->inputs : &leaves->literals)) {
+      return false;
+    }
+    // A frame slot's `rhs` is its equal-literal group, which codegen ignores.
+    x.lhs = y.lhs = 0;
+    if (x.kind == kFrameSlot) x.rhs = y.rhs = 0;
+    return x == y;
+  }
+  if (LambScalar::IsLiteralLeaf(x.kind) || x.kind == kNull ||
+      x.kind == kDerivedFrame) {
+    return x == y;
+  }
+  vector<pair<uint32_t, LambScalar::Mask>> xs;
+  vector<pair<uint32_t, LambScalar::Mask>> ys;
+  if (x.kind == kMask) {
+    xs.emplace_back(x.lhs, LambScalar::Mask::kAll);
+    ys.emplace_back(y.lhs, LambScalar::Mask::kAll);
+  } else {
+    prog.ForEachOperand(
+        a, [&](uint32_t c, LambScalar::Mask m) { xs.emplace_back(c, m); });
+    prog.ForEachOperand(
+        b, [&](uint32_t c, LambScalar::Mask m) { ys.emplace_back(c, m); });
+  }
+  if (xs.size() != ys.size()) return false;
+  for (size_t k = 0; k < xs.size(); ++k) {
+    if (xs[k].second != ys[k].second ||
+        !MatchUpToLeaves(prog, opt, xs[k].first, ys[k].first, image, leaves)) {
+      return false;
+    }
+  }
+  // Operand words are matched above; every other word must be equal.
+  x.lhs = y.lhs = 0;
+  if (x.kind == kBinary || x.kind == kNullIf || x.kind == kIfError ||
+      x.kind == kCoalesce || x.kind == kSelect || x.kind == kInRange ||
+      x.kind == kCallBuiltin) {
+    x.rhs = y.rhs = 0;
+  }
+  return x == y;
+}
+
+// Groups `roots` of `prog` into classes of at least `kMinIsomorphicRoots`.
+vector<IsomorphicRoots> GroupIsomorphicRoots(const LambScalar& prog,
+                                             const StageOptResult& opt,
+                                             span<const size_t> roots) {
+  constexpr size_t kMinIsomorphicRoots = 3;
+  vector<IsomorphicRoots> classes;
+  // A literal is re-bound at run time through its slot word and optional
+  // `kSliceHeader8` pair; its other prologue descriptors (`kDerivedFrame`) are
+  // specialized per slot.
+  auto rebindable = [&](const LeafSlots& leaves) {
+    return std::ranges::all_of(leaves.literals, [&](const auto& pr) {
+      if (pr.first == pr.second) return true;
+      bool from_header = false;
+      bool to_header = false;
+      for (const LambScalar::Inst& inst : prog.code) {
+        if (inst.kind != LambScalar::Kind::kDerivedFrame ||
+            (inst.rhs != pr.first && inst.rhs != pr.second)) {
+          continue;
+        }
+        if (inst.GetDerivedKind() != LambScalar::DerivedKind::kSliceHeader8)
+          return false;
+        (inst.rhs == pr.first ? from_header : to_header) = true;
+      }
+      return from_header == to_header;
+    });
+  };
+  for (const size_t ri : roots) {
+    auto match = [&](size_t rep) -> optional<LeafSlots> {
+      vector<uint32_t> image(prog.code.size(), UINT32_MAX);
+      LeafSlots leaves;
+      if (!MatchUpToLeaves(prog, opt, prog.outputs[rep], prog.outputs[ri],
+                           &image, &leaves) ||
+          !rebindable(leaves)) {
+        return std::nullopt;
+      }
+      return leaves;
+    };
+    bool placed = false;
+    for (auto& c : classes) {
+      if (auto leaves = match(c.roots[0])) {
+        c.roots.push_back(ri);
+        c.leaves.push_back(std::move(*leaves));
+        placed = true;
+        break;
+      }
+    }
+    if (placed) continue;
+    if (auto leaves = match(ri))
+      classes.push_back({{ri}, {std::move(*leaves)}});
+  }
+  std::erase_if(classes, [](const IsomorphicRoots& c) {
+    return c.roots.size() < kMinIsomorphicRoots;
+  });
+  return classes;
+}
+}  // namespace
+
 void CodegenBuilder::EmitStage(
     span<const LambScalar* const> programs, const LambScalar* filter,
     span<const JitPackedLayout> layouts, span<const uint8_t> input_columns,
@@ -779,7 +923,13 @@ void CodegenBuilder::EmitStage(
       }
     }
   }
-  Val* const arena_val = arena_arg ? arena_arg : static_cast<Val*>(null_ptr);
+  Val* arena_val = arena_arg ? arena_arg : static_cast<Val*>(null_ptr);
+  // Run-time `literals` words of re-bound frame slots (shared root slices).
+  std::unordered_map<uint32_t, Val*> literal_words;
+  auto literal_word = [&](uint32_t slot) -> Val* {
+    const auto it = literal_words.find(slot);
+    return it != literal_words.end() ? it->second : u.I64(slot);
+  };
   vector<const Val*> deferred_in_ptrs;
   auto load_in = [&](Ty* ty, Val* base, Val* idx, bool inbounds = false) {
     auto* ld = u.LoadAt(ty, base, idx, 0, inbounds);
@@ -2215,9 +2365,10 @@ void CodegenBuilder::EmitStage(
             break;
           }
           if (LambScalar::SliceInput(inst.type)) {
-            Val* body = is_imm ? imm_str_globals[id]
-                               : Gep(u, u.i64, literals,
-                                     load_in(u.i64, literals, u.I64(inst.lhs)));
+            Val* body =
+                is_imm ? imm_str_globals[id]
+                       : Gep(u, u.i64, literals,
+                             load_in(u.i64, literals, literal_word(inst.lhs)));
             value = {body, BFalse(u)};
             if (!meta.empty() && meta[id].NeedsSliceDesc()) {
               auto* active = call_active(value.is_null, failed);
@@ -2244,7 +2395,7 @@ void CodegenBuilder::EmitStage(
           }
           Val* bits = is_imm ? static_cast<Val*>(u.I64(std::bit_cast<uint64_t>(
                                    program.imm_words[inst.lhs])))
-                             : load_in(u.i64, literals, u.I64(inst.lhs));
+                             : load_in(u.i64, literals, literal_word(inst.lhs));
           value = {bits, BFalse(u), inst.type == VT::kDouble};
           break;
         }
@@ -3354,6 +3505,9 @@ void CodegenBuilder::EmitStage(
     if (is_null == BFalse(u)) return cur_word;
     return u.Or(cur_word, u.Shl(u.Z64(is_null), bit_off));
   };
+  // When set, the per-row flush also fires on the last row, so the loop needs
+  // no separate tail flush (and no second use of the NULL-bitmap pointer).
+  Val* null_flush_end = nullptr;
   auto flush_pending_if_full = [&](Val* cur_pos, Val* bo, vector<Val*>& nw,
                                    span<const size_t> slots = {}) {
     if (nw.empty()) return;
@@ -3362,7 +3516,12 @@ void CodegenBuilder::EmitStage(
     BB* pre = CurBB(u);
     BB* fl = u.BB(fn, "nw.flush");
     BB* dn = u.BB(fn, "nw.cont");
-    CBr(u, u.Eq(bo, u.I64(63)), fl, dn, u.UnlikelyWeights());
+    Val* flush = u.Eq(bo, u.I64(63));
+    if (null_flush_end != nullptr) {
+      flush = u.Or(flush, u.Eq(u.b.CreateAdd(cur_pos, u.I64(1), "", true),
+                               null_flush_end));
+    }
+    CBr(u, flush, fl, dn, u.UnlikelyWeights());
     SetIP(u, fl);
     Val* wi = u.LShr(cur_pos, u.I64(6));
     for (size_t k = 0; k < nw.size(); ++k)
@@ -3864,7 +4023,23 @@ void CodegenBuilder::EmitStage(
         vector<MultiRootProjGroup> mr_groups = BuildMultiRootProjGroups(
             *programs[0], &proj_opts[0], /*has_input_bms=*/!assume_nonnull,
             /*carry_out_nulls=*/carry_nw, active_root_mask);
-        if (carry_nw && !mr_groups.empty()) {
+        // Loops around out-of-line helper calls gain nothing from one
+        // specialized copy per root, so roots differing only in their columns
+        // and literals (N x `ROUND(a / b, 2)`, N x `CASE WHEN s = 'lit'`) share
+        // one slice function.
+        vector<IsomorphicRoots> shared;
+        if (any_call && !filter && split_pass == 0 && !mr_groups.empty()) {
+          vector<size_t> roots;
+          for (const auto& g : mr_groups)
+            roots.insert(roots.end(), g.roots.begin(), g.roots.end());
+          shared = GroupIsomorphicRoots(*programs[0], proj_opts[0], roots);
+        }
+        auto is_shared = [&](size_t ri) {
+          return std::ranges::any_of(shared, [&](const auto& c) {
+            return std::ranges::find(c.roots, ri) != c.roots.end();
+          });
+        };
+        if ((carry_nw || !shared.empty()) && !mr_groups.empty()) {
           // Split validated L19 groups to 1 output per slice inside the 256-row
           // L1 tile so only 1 output pointer, 1 deferred null-bitmap pointer,
           // and 1 null-word PHI stay live per scalar loop.
@@ -3872,6 +4047,7 @@ void CodegenBuilder::EmitStage(
           vector<MultiRootProjGroup> single_groups;
           for (const auto& orig : mr_groups) {
             for (const size_t ri : orig.roots) {
+              if (is_shared(ri)) continue;
               MultiRootProjGroup g;
               g.roots.push_back(ri);
               const uint32_t rid = p0.outputs[ri];
@@ -3882,11 +4058,12 @@ void CodegenBuilder::EmitStage(
           }
           mr_groups = std::move(single_groups);
         }
-        if (mr_groups.empty()) return false;
+        if (mr_groups.empty() && shared.empty()) return false;
         const size_t slice_nw_base = sink_errors ? 1U : 0U;
         const bool flush_tail = flat_flush_nw || (carry_nw && split_pass == 2);
-        auto run_slices = [&](Val* lo, Val* hi, Val* cur_err) -> Val* {
-          for (const auto& grp : mr_groups) {
+        auto run_slices = [&](Val* lo, Val* hi, Val* cur_err,
+                              span<const MultiRootProjGroup> groups) -> Val* {
+          for (const auto& grp : groups) {
             vector<Val*> s_inits;
             if (sink_errors) s_inits.push_back(cur_err);
             if (carry_nw) {
@@ -3898,7 +4075,7 @@ void CodegenBuilder::EmitStage(
                           grp.roots, grp.needed, split_pass),
                 /*nuw_step=*/true, /*disable_vec_unroll=*/false);
             if (sink_errors) cur_err = s_end[0];
-            if (flush_tail) {
+            if (flush_tail && null_flush_end == nullptr) {
               flush_pending_tail(hi,
                                  span<Val* const>(s_end).subspan(slice_nw_base),
                                  grp.roots);
@@ -3906,12 +4083,145 @@ void CodegenBuilder::EmitStage(
           }
           return cur_err;
         };
+        // Emits `slice(outputs, words, rows, literals, arena) -> failed` for
+        // `c.roots[0]` with every output, column, and literal word read from
+        // `words`, and calls it once per root.
+        auto emit_shared = [&](const IsomorphicRoots& c) {
+          const LambScalar& prog = *programs[0];
+          const size_t rep = c.roots[0];
+          Binding& frame = bindings[0];
+          auto header_word = [&](uint32_t slot) -> optional<uint64_t> {
+            for (const auto& inst : prog.code) {
+              if (inst.kind == LK::kDerivedFrame && inst.rhs == slot &&
+                  inst.GetDerivedKind() ==
+                      LambScalar::DerivedKind::kSliceHeader8) {
+                return prog.DerivedWordOffset(inst.lhs);
+              }
+            }
+            return std::nullopt;
+          };
+          // Row k: output word, input words, then {slot, header} per literal.
+          vector<uint64_t> words;
+          for (size_t k = 0; k < c.roots.size(); ++k) {
+            words.push_back(4U * c.roots[k] + 2U);
+            for (const auto& [from, to] : c.leaves[k].inputs)
+              words.push_back(uint64_t{2} * to);
+            for (const auto& [from, to] : c.leaves[k].literals) {
+              words.push_back(to);
+              words.push_back(header_word(to).value_or(0U));
+            }
+          }
+          const size_t stride = words.size() / c.roots.size();
+          // Words every root shares stay constants in the slice.
+          auto shared_word = [&](size_t j) {
+            for (size_t k = 1; k < c.roots.size(); ++k)
+              if (words[k * stride + j] != words[j]) return false;
+            return true;
+          };
+          LFn* slice = u.CreateFn(u.i64, {u.ptr, u.ptr, u.i64, u.ptr, u.ptr},
+                                  "tinylamb_scalar_stage_slice",
+                                  LFn::InternalLinkage, {4}, {0, 1, 3});
+          slice->addFnAttr(Attr::NoInline);
+          slice->addFnAttr(Attr::NoUnwind);
+          slice->addFnAttr(Attr::WillReturn);
+          Val* driver_literals =
+              frame.literals ? frame.literals : static_cast<Val*>(null_ptr);
+          Val* driver_arena = arena_val;
+          {
+            const auto saved_ip = u.b.saveIP();
+            LFn* const saved_fn = std::exchange(fn, slice);
+            const Binding saved_frame = frame;
+            const Binding saved_out = bindings[rep];
+            const vector<Checked> saved_consts = precomputed[0];
+            u.Entry(slice);
+            BB* const saved_overflow =
+                std::exchange(overflow, u.BB(slice, "overflow"));
+            Val* outs = slice->getArg(0);
+            arena_val = slice->getArg(4);
+            auto word_at = [&](size_t j) -> Val* {
+              if (shared_word(j)) return u.I64(words[j]);
+              return load_in(u.i64, slice->getArg(1), u.I64(j));
+            };
+            auto out_ptr = [&](Val* word) -> Val* {
+              auto* ld = u.LoadAt(u.ptr, outs, word);
+              TagAlias(ld, in_scope_md, all_out_md);
+              return ld;
+            };
+            size_t j = 1;
+            if (!c.leaves[0].inputs.empty()) {
+              Val* inputs = out_ptr(u.I64(0));
+              for (const auto& [slot, unused] : c.leaves[0].inputs) {
+                Val* word = word_at(j++);
+                InputBinding& col = frame.cols[slot];
+                col.data = load_in(u.ptr, inputs, word);
+                col.bitmap = assume_nonnull ? nullptr
+                                            : load_in(u.ptr, inputs,
+                                                      u.Add(word, u.I64(1)));
+              }
+            }
+            vector<MultiRootProjGroup> body(1);
+            body[0].roots.push_back(rep);
+            (void)CollectInstCone(prog,
+                                  span<const uint32_t>(&prog.outputs[rep], 1),
+                                  false, &body[0].needed);
+            if (frame.literals) {
+              frame.literals = slice->getArg(3);
+              frame.derived = init_derived(prog, frame.literals);
+            }
+            for (const auto& [slot, unused] : c.leaves[0].literals) {
+              literal_words[slot] = word_at(j);
+              if (header_word(slot)) {
+                frame.derived[LambScalar::DerivedUseKey(
+                    LambScalar::DerivedKind::kSliceHeader8, slot)] = {
+                    Gep(u, u.i64, frame.literals, word_at(j + 1U)),
+                    frame.literals};
+              }
+              j += 2U;
+            }
+            precomputed[0] =
+                precompute(prog, frame.literals, &proj_opts[0], body[0].needed);
+            Val* out_word = word_at(0);
+            bindings[rep].values = out_ptr(out_word);
+            if (carry_nw)
+              bindings[rep].nulls = out_ptr(u.Add(out_word, u.I64(1)));
+            null_flush_end = slice->getArg(2);
+            Val* failed = run_slices(u.I64(0), slice->getArg(2),
+                                     sink_errors ? BFalse(u) : nullptr, body);
+            Ret(u, sink_errors ? u.Z64(failed) : u.I64(0));
+            SetIP(u, overflow);
+            Ret(u, u.I64(1));
+            null_flush_end = nullptr;
+            literal_words.clear();
+            precomputed[0] = saved_consts;
+            bindings[rep] = saved_out;
+            frame = saved_frame;
+            arena_val = driver_arena;
+            overflow = saved_overflow;
+            fn = saved_fn;
+            u.b.restoreIP(saved_ip);
+          }
+          Val* table = EmitConstArrayGlobal<uint64_t>(u, "l19.roots", words);
+          EmitLoopRegion<1U>(
+              fn, u.I64(0), u.I64(c.roots.size()), {}, tag + ".iso",
+              [&](Val* k, const auto&) -> vector<Val*> {
+                Val* bad = u.b.CreateCall(
+                    slice, {outer->getArg(0),
+                            Gep(u, u.i64, table, u.Mul(k, u.I64(stride))),
+                            total_rows, driver_literals, driver_arena});
+                EmitBailIf(fn, u.Ne(bad, u.I64(0)), overflow, "iso.ok");
+                return {};
+              },
+              /*nuw_step=*/true, /*disable_vec_unroll=*/true);
+        };
+        for (const IsomorphicRoots& c : shared) emit_shared(c);
+        if (mr_groups.empty()) return true;
         if (split_pass == 2) {
           // Surviving `out_count` rows are already compacted within one batch;
           // omit the extra outer 256-row tile loop so `t0`/`t1`/`t_len` do not
           // compete with `outputs`/`logical_rows` across slices.
-          Val* final_err = run_slices(u.I64(0), total_rows,
-                                      sink_errors ? BFalse(u) : nullptr);
+          Val* final_err =
+              run_slices(u.I64(0), total_rows,
+                         sink_errors ? BFalse(u) : nullptr, mr_groups);
           if (sink_errors) EmitBailIf(fn, final_err, overflow, "stage.ok");
           return true;
         }
@@ -3921,7 +4231,8 @@ void CodegenBuilder::EmitStage(
             fn, u.I64(0), total_rows, 256U, tile_inits, tag + ".l19",
             [&](Val* t0, Val* t1, Val*, const auto& st) -> vector<Val*> {
               Val* cur_err = run_slices(
-                  t0, t1, sink_errors ? static_cast<Val*>(st[0]) : nullptr);
+                  t0, t1, sink_errors ? static_cast<Val*>(st[0]) : nullptr,
+                  mr_groups);
               if (sink_errors) return {cur_err};
               return {};
             });

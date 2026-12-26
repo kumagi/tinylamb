@@ -16257,6 +16257,119 @@ TEST(JitTest, TwoPhaseGroupAggRejectionIsAtomic) {
   }
 }
 
+// Roots equal up to their columns and literals share one slice function; an odd
+// root keeps its own loop, and every root matches the Tier C0 reference.
+TEST(JitTest, IsomorphicCallRootsShareOneSlice) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  using Op = BinaryOperation;
+  using VT = ValueType;
+  using SF = ScalarFunctionId;
+  constexpr size_t kN = 131;
+  constexpr uint32_t kCols = 14;
+  constexpr uint32_t kPairs = kCols / 2;
+  LambScalar dag;
+  for (uint32_t c = 0; c < kCols; ++c)
+    dag.code.push_back({kInput, c, 0, {}, VT::kDouble});
+  for (uint32_t l = 0; l < 4; ++l) dag.code.push_back({kFrameSlot, l, l});
+  auto round = [&](uint32_t x, uint32_t literal) {
+    dag.outputs.push_back(static_cast<uint32_t>(dag.code.size()));
+    dag.code.push_back(
+        {kCallBuiltin, x, kCols + literal, {}, VT::kDouble, {}, SF::kRound, 2});
+  };
+  // 4 x ROUND(a / b, ?0), then 3 x ROUND(a * b, ?k), then ROUND(c0, ?0).
+  for (uint32_t k = 0; k < kPairs; ++k) {
+    const auto x = static_cast<uint32_t>(dag.code.size());
+    dag.code.push_back({kBinary, 2 * k, 2 * k + 1,
+                        k < 4 ? Op::kDivide : Op::kMultiply, VT::kDouble});
+    round(x, k < 4 ? 0 : k - 3);
+  }
+  round(0, 0);
+  dag.SyncSlotCounts();
+  ASSERT_TRUE(dag.Valid());
+  const LambScalar* projs[] = {&dag};
+  const int64_t literals[] = {2, 1, 0, 3};
+  const size_t outs_n = dag.outputs.size();
+  std::vector<std::vector<int64_t>> cols(kCols, std::vector<int64_t>(kN));
+  std::vector<std::array<uint64_t, 3>> bms(kCols);
+  std::vector<LambScalar::Input> dense(kCols), nullable(kCols);
+  for (size_t c = 0; c < kCols; ++c) {
+    for (size_t i = 0; i < kN; ++i) {
+      cols[c][i] = std::bit_cast<int64_t>(
+          static_cast<double>((i * (c + 3)) % 101) * 0.37 + 0.125);
+    }
+    bms[c] = {uint64_t{1} << c, ~uint64_t{0} << (50U + c), uint64_t{c} & 7U};
+    dense[c] = {cols[c].data(), nullptr};
+    nullable[c] = {cols[c].data(), c % 3 == 2 ? nullptr : bms[c].data()};
+  }
+  IrDumpCapture dump;
+  auto kernel = JitInt64Kernels::CompileStage(projs);
+  ASSERT_TRUE(kernel);
+  struct Result {
+    std::vector<std::vector<int64_t>> vals;
+    std::vector<std::array<uint64_t, 3>> nulls;
+    std::vector<LambScalar::Output> outs;
+  };
+  auto make = [&](const std::vector<LambScalar::Input>& in) {
+    Result res;
+    res.vals.assign(outs_n, std::vector<int64_t>(kN, 0));
+    res.nulls.assign(outs_n, {~0ULL, ~0ULL, ~0ULL});
+    for (size_t o = 0; o < outs_n; ++o) {
+      res.outs.push_back({o == 0 ? in.data() : nullptr,
+                          o == 0 ? literals : nullptr, res.vals[o].data(),
+                          res.nulls[o].data()});
+    }
+    return res;
+  };
+
+  for (const auto* in : {&dense, &nullable}) {
+    SCOPED_TRACE(in == &dense ? "hot" : "warm");
+    Result got = make(*in);
+    Result want = make(*in);
+    LambStageArena got_arena, want_arena;
+
+    ASSERT_EQ(kernel->RunStage(got.outs, nullptr, kN, nullptr, nullptr, nullptr,
+                               &got_arena),
+              kN);
+    ASSERT_EQ(RunStageTierC0(projs, nullptr, want.outs, nullptr, 0, kN, nullptr,
+                             nullptr, nullptr, &want_arena),
+              kN);
+
+    for (size_t o = 0; o < outs_n; ++o) {
+      for (size_t i = 0; i < kN; ++i) {
+        const bool null = ((want.nulls[o][i >> 6U] >> (i & 63U)) & 1U) != 0U;
+        ASSERT_EQ(((got.nulls[o][i >> 6U] >> (i & 63U)) & 1U) != 0U, null)
+            << o << "," << i;
+        if (!null) ASSERT_EQ(got.vals[o][i], want.vals[o][i]) << o << "," << i;
+      }
+    }
+  }
+
+  for (const char* prefix :
+       {"tinylamb_scalar_stage-", "tinylamb_scalar_stage_warm-"}) {
+    const auto pres = dump.ReadMatching(prefix, ".pre.ll");
+    ASSERT_EQ(pres.size(), 1U) << prefix;
+    auto count = [&](std::string_view needle) {
+      size_t n = 0;
+      for (size_t pos = pres[0].find(needle); pos != std::string::npos;
+           pos = pres[0].find(needle, pos + 1)) {
+        ++n;
+      }
+      return n;
+    };
+    EXPECT_EQ(count("define internal i64 @tinylamb_scalar_stage_slice"), 2U);
+    EXPECT_EQ(count("} @TinylambFixedBuiltin("), 4U);  // 3 calls + declare.
+  }
+
+  // A division by zero in the last shared root still fails the batch.
+  cols[7][130] = std::bit_cast<int64_t>(0.0);
+  Result bad = make(dense);
+  LambStageArena arena;
+  EXPECT_EQ(kernel->RunStage(bad.outs, nullptr, kN, nullptr, nullptr, nullptr,
+                             &arena),
+            UINT64_MAX);
+}
+
 TEST(JitTest, MultiVarCharCompareUsesCompareTextHelperAndLicmHint) {
   if (!JitInt64Kernels::Available()) GTEST_SKIP();
   using enum LambScalar::Kind;
