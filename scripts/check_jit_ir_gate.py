@@ -174,7 +174,7 @@ _STAGE_OPT_INT_OVF_OR_DIV_IR_RE = re.compile(
     r")"
 )
 _DEC64_STAGE_LABEL_RE = re.compile(
-    r"^dec\.(?:align|lit|cmp|mulsc|outsc)\.(?:ok|bad)$"
+    r"^dec\.(?:align|lit|cmp|mulsc|outsc|mulhi)\.(?:ok|bad)(?:\.?\d+)?$"
 )
 
 

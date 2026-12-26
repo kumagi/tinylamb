@@ -1685,6 +1685,12 @@ entry:
         "define i64 @tinylamb_scalar_stage(<8 x i64> %a, <8 x i64> %b) {\n"
         "dec.mulsc.ok:\n"
         "  %p = mul <8 x i64> %a, %b\n"
+        "  br label %dec.mulhi.ok\n"
+        "dec.mulhi.ok:\n"
+        "  %q = mul <8 x i64> %a, %b\n"
+        "  br label %dec.mulhi.ok1\n"
+        "dec.mulhi.ok1:\n"
+        "  %r = mul <8 x i64> %a, %b\n"
         "  ret i64 0\n"
         "}\n"
     )
