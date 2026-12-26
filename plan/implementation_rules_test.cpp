@@ -12610,5 +12610,176 @@ TEST_F(ImplementationRulesTest,
   ASSERT_SUCCESS(tx.Abort());
 }
 
+TEST_F(ImplementationRulesTest,
+       DistinctModelsR17CompactAndTopNModelsL16WithL12Exclusion) {
+  const std::string sfx = RandomString(8);
+  TransactionContext tx = db_->BeginContext();
+  const std::string tn = "cp17_t_" + sfx;
+  const std::string rn = "cp17_r_" + sfx;
+  const Schema sc_ok(
+      tn, {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  Column ci_k("k", ValueType::kVarChar);
+  ci_k.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const Schema sc_ci("cp17_ci_" + sfx, {ci_k});
+  const Schema sc_arr("cp17_arr_" + sfx, {Column("a", ValueType::kArray)});
+  const Schema sc_r(rn, {Column("k", ValueType::kInt64)});
+  ASSERT_SUCCESS(db_->CreateTable(tx, sc_ok).GetStatus());
+  ASSERT_SUCCESS(db_->CreateTable(tx, sc_ci).GetStatus());
+  ASSERT_SUCCESS(db_->CreateTable(tx, sc_arr).GetStatus());
+  ASSERT_SUCCESS(db_->CreateTable(tx, sc_r).GetStatus());
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, t_ok, tx.GetTable(tn));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, t_ci,
+                        tx.GetTable("cp17_ci_" + sfx));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, t_arr,
+                        tx.GetTable("cp17_arr_" + sfx));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, t_r, tx.GetTable(rn));
+
+  auto mk_st = [](const Schema& sc, size_t rows, size_t ndv) {
+    TableStatistics ts(sc);
+    std::vector<ColumnStats> cols;
+    cols.reserve(sc.ColumnCount());
+    for (size_t i = 0; i < sc.ColumnCount(); ++i) {
+      cols.push_back(ColumnStats::FromRawParts(sc.GetColumn(i).Type(), rows, 0,
+                                               ndv, {}, {}, {}, {}, 0.0));
+    }
+    ts.Assign(rows, std::move(cols), 1, true);
+    return ts;
+  };
+  const Plan p_ok =
+      std::make_shared<FullScanPlan>(*t_ok, mk_st(sc_ok, 10000, 1500));
+  const Plan p_ci =
+      std::make_shared<FullScanPlan>(*t_ci, mk_st(sc_ci, 10000, 1500));
+  const Plan p_arr =
+      std::make_shared<FullScanPlan>(*t_arr, mk_st(sc_arr, 10000, 1500));
+  const Plan p_r =
+      std::make_shared<FullScanPlan>(*t_r, mk_st(sc_r, 10000, 1500));
+
+  auto dist_alt = [&](const Plan& in, size_t budget) {
+    Memo memo;
+    const GroupId g = memo.Build({tn});
+    const GroupId gd = memo.EnsureDerivedGroup({tn}, "dist");
+    RuleContext rctx;
+    rctx.effective_dop = 1;
+    rctx.operator_memory_budget_bytes = budget;
+    LogicalExpression le{.operation = LogicalOperator::kDistinct,
+                         .children = {g}};
+    for (const auto& alt :
+         FindRule("distinct")
+             .Apply(
+                 memo, gd, le,
+                 {BestPlan{.plan = in, .estimated_rows = 10000.0, .group = g}},
+                 {}, rctx)) {
+      if (alt.plan->NodeKind() == PlanKind::kDistinct) {
+        return alt;
+      }
+    }
+    ADD_FAILURE() << "missing hash distinct alt";
+    return PlanAlternative{};
+  };
+  // R17 compact Distinct has lower CPU than collated/ARRAY Distinct, stays
+  // strictly above single-threaded streaming SortDistinct (`0.80 * rows`), and
+  // under a tight 64 KiB budget avoids spilling 1500 1-INT64 rows (1500*24 =
+  // 36 KB vs 1500*64 = 96 KB).
+  const auto d_ok = dist_alt(p_r, size_t{64} << 10);
+  const auto d_ci = dist_alt(p_ci, size_t{64} << 10);
+  const auto d_arr = dist_alt(p_arr, size_t{64} << 10);
+  EXPECT_LT(d_ok.cost_breakdown.cpu, d_ci.cost_breakdown.cpu);
+  EXPECT_LT(d_ok.cost_breakdown.cpu, d_arr.cost_breakdown.cpu);
+  EXPECT_GT(d_ok.cost_breakdown.cpu, 10000.0 * 0.8);
+  EXPECT_DOUBLE_EQ(d_ok.cost_breakdown.spill_io, 0.0);
+  EXPECT_GT(d_ci.cost_breakdown.spill_io, 0.0);
+  EXPECT_GT(d_arr.cost_breakdown.spill_io, 0.0);
+
+  // L16 direct TopN fusion over HashAggregate: limit + offset <= 16384 gets
+  // discounted vs a plain scan of the same schema/rows; > 16384, HAVING, or
+  // L12 chain membership (`HashJoin(k) -> HashAggregate(k)`) disables L16.
+  AggregatePayload pl_plain;
+  pl_plain.group_keys = {
+      NamedExpression("k", ColumnValueExp(ColumnName(tn, "k")))};
+  pl_plain.aggregates = {NamedExpression(
+      "s", AggregateExpressionExp(AggregationType::kSum,
+                                  ColumnValueExp(ColumnName(tn, "v")), false))};
+  pl_plain.estimated_groups = 20000.0;
+  pl_plain.memory.memory_budget_bytes = size_t{64} << 20;
+  pl_plain.memory.estimated_row_bytes = 64;
+  const Plan agg_plain = std::make_shared<HashAggregatePlan>(p_ok, pl_plain);
+
+  AggregatePayload pl_having = pl_plain;
+  pl_having.having = BinaryExpressionExp(ColumnValueExp(ColumnName("", "s")),
+                                         BinaryOperation::kGreaterThan,
+                                         ConstantValueExp(Value(int64_t{0})));
+  const Plan agg_having = std::make_shared<HashAggregatePlan>(p_ok, pl_having);
+
+  const Plan hj_k = std::make_shared<ProductPlan>(
+      p_ok, std::vector<ColumnName>{ColumnName(tn, "k")}, p_r,
+      std::vector<ColumnName>{ColumnName(rn, "k")}, HashJoinMode::kInMemory,
+      JoinKind::kInner, 20000);
+  const Plan agg_chained = std::make_shared<HashAggregatePlan>(hj_k, pl_plain);
+
+  auto topn_cost = [&](const Plan& in, size_t limit, size_t offset) {
+    Memo memo;
+    const GroupId g = memo.Build({tn});
+    const GroupId gt = memo.EnsureDerivedGroup({tn}, "topn");
+    LogicalExpression le{.operation = LogicalOperator::kTopN,
+                         .children = {g},
+                         .target_list = {NamedExpression(
+                             "s", ColumnValueExp(ColumnName("", "s")))},
+                         .sort_ascending = {false},
+                         .limit_count = limit,
+                         .limit_offset = offset};
+    RuleContext rctx;
+    rctx.effective_dop = 1;
+    rctx.operator_memory_budget_bytes = size_t{64} << 20;
+    const auto alts = FindRule("topn").Apply(
+        memo, gt, le,
+        {BestPlan{.plan = in, .estimated_rows = 20000.0, .group = g}}, {},
+        rctx);
+    EXPECT_EQ(alts.size(), 1U);
+    return alts.empty() ? -1.0 : alts[0].local_cost;
+  };
+  EXPECT_LT(topn_cost(agg_plain, 100, 0), topn_cost(agg_having, 100, 0));
+  // Mutual exclusion with L12: chained HashAggregate(k) over HashJoin(k) does
+  // not receive L16 savings.
+  EXPECT_DOUBLE_EQ(topn_cost(agg_chained, 100, 0),
+                   topn_cost(agg_having, 100, 0));
+  // Boundary: 16384 eligible, 16385 (16000 + 385) ineligible.
+  EXPECT_LT(topn_cost(agg_plain, 16000, 384),
+            topn_cost(agg_having, 16000, 384));
+  EXPECT_DOUBLE_EQ(topn_cost(agg_plain, 16000, 385),
+                   topn_cost(agg_having, 16000, 385));
+
+  // L16 also applies to R17 Distinct -> TopN, and is disabled by L12 chaining.
+  const Plan dist_plain = std::make_shared<DistinctPlan>(p_r);
+  const Plan dist_ci = std::make_shared<DistinctPlan>(p_ci);
+  const Plan dist_chained =
+      std::make_shared<DistinctPlan>(std::make_shared<ProjectionPlan>(
+          hj_k, std::vector<NamedExpression>{NamedExpression(
+                    "k", ColumnValueExp(ColumnName(tn, "k")))}));
+  auto dist_topn_cost = [&](const Plan& in) {
+    Memo memo;
+    const GroupId g = memo.Build({tn});
+    const GroupId gt = memo.EnsureDerivedGroup({tn}, "dtopn");
+    LogicalExpression le{.operation = LogicalOperator::kTopN,
+                         .children = {g},
+                         .target_list = {NamedExpression(
+                             "k", ColumnValueExp(ColumnName("", "k")))},
+                         .sort_ascending = {true},
+                         .limit_count = 100};
+    RuleContext rctx;
+    rctx.effective_dop = 1;
+    rctx.operator_memory_budget_bytes = size_t{64} << 20;
+    const auto alts = FindRule("topn").Apply(
+        memo, gt, le,
+        {BestPlan{.plan = in, .estimated_rows = 20000.0, .group = g}}, {},
+        rctx);
+    EXPECT_EQ(alts.size(), 1U);
+    return alts.empty() ? -1.0 : alts[0].local_cost;
+  };
+  EXPECT_LT(dist_topn_cost(dist_plain), dist_topn_cost(dist_ci));
+  EXPECT_LT(dist_topn_cost(dist_plain), dist_topn_cost(dist_chained));
+
+  ASSERT_SUCCESS(tx.Abort());
+}
+
 }  // namespace
 }  // namespace tinylamb

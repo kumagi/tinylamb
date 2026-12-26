@@ -9659,6 +9659,208 @@ bool IsCompactAggregateExpr(const AggregateExpression& ag, size_t num_gkeys,
   return true;
 }
 
+struct L12Upstream {
+  const ProductPlan* join{nullptr};
+  const AggregationPlan* agg{nullptr};
+
+  [[nodiscard]] bool Valid() const noexcept {
+    return join != nullptr || agg != nullptr;
+  }
+};
+
+L12Upstream FindL12CoPartitionedUpstream(const Plan& input,
+                                         const Exprs& down_keys,
+                                         const Schema& down_in_schema,
+                                         bool allow_join = true,
+                                         bool allow_agg = true,
+                                         bool require_exact_agg_keys = false);
+
+// Matches `BuildDistinctGroupAggKeys` (`ooc_sort_distinct_sink.cpp`): R17
+// delegates plain unordered `OocDistinctSink` (<= 16 unique-named scalar
+// non-vector uncollated columns) onto `OocGroupAggSink`'s `CompactState`.
+bool IsDistinctR17CompactEligible(const Schema& sc) {
+  const size_t ncols = sc.ColumnCount();
+  if (ncols == 0 || ncols > 16) {
+    return false;
+  }
+  for (size_t c = 0; c < ncols; ++c) {
+    const Column& col = sc.GetColumn(c);
+    if (col.Name().name.empty() || col.GetCollation() != 0 || col.IsVector()) {
+      return false;
+    }
+    const VT vt = col.Type();
+    if (vt != VT::kInt64 && vt != VT::kDate && vt != VT::kTime &&
+        vt != VT::kDouble && vt != VT::kVarChar && vt != VT::kBytes &&
+        vt != VT::kTimestamp && vt != VT::kDatetime && vt != VT::kInterval &&
+        vt != VT::kNumeric && vt != VT::kNull) {
+      return false;
+    }
+    if (sc.Offset(col.Name()) != static_cast<int>(c)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+size_t ComputeDistinctR17RowBytes(const Schema& sc, const RC& ctx,
+                                  size_t base_row_bytes) {
+  return std::max<size_t>(16,
+                          std::min(c::EffectiveEstimatedRowBytes(ctx, sc, 16),
+                                   (base_row_bytes * 3) / 4));
+}
+
+bool IsL16SortKeyTypeEligible(const Column& col) noexcept {
+  const VT vt = col.Type();
+  if (vt == VT::kInt64) {
+    return !col.IsUnsigned();
+  }
+  return vt == VT::kVarChar || vt == VT::kDate || vt == VT::kTime ||
+         vt == VT::kDouble || vt == VT::kNull;
+}
+
+// Matches L16 direct `GroupAgg/Distinct -> TopN` wiring
+// (`executor/pipeline_lowering.cpp` + `CanFeedDirectTopN` in
+// `ooc_group_agg_sink.cpp`), including mutual exclusion with L12 partition
+// chains (`!in_chain`).
+bool IsTopNChildL16DirectEligible(const Plan& child,
+                                  const std::vector<SortKey>& skeys,
+                                  double in_rows, const RC& ctx) {
+  const PlanBase* unwrapped = child.get();
+  while (unwrapped != nullptr &&
+         unwrapped->NodeKind() == PlanKind::kRelationRename) {
+    const auto* rn = static_cast<const RelationRenamePlan*>(unwrapped);
+    unwrapped = (!rn->IsSharedCte() && rn->RelationName().empty() &&
+                 rn->PhysicalName().empty())
+                    ? rn->GetSource().get()
+                    : nullptr;
+  }
+  if (unwrapped == nullptr || !std::isfinite(in_rows) || in_rows < 0.0) {
+    return false;
+  }
+  const Schema& sc = unwrapped->GetSchema();
+  const size_t ncols = sc.ColumnCount();
+  if (ncols == 0) {
+    return false;
+  }
+  if (unwrapped->NodeKind() == PlanKind::kAggregation) {
+    const auto* agg = static_cast<const AggregationPlan*>(unwrapped);
+    if (agg->Strategy() != AggregationStrategy::kHash ||
+        agg->GroupKeys().empty() || agg->GroupKeys().size() > 16 ||
+        agg->Having() != nullptr || !agg->Child()) {
+      return false;
+    }
+    const size_t ng = agg->GroupKeys().size();
+    const auto& aggs = agg->Aggregates();
+    if (ncols != ng + aggs.size()) {
+      return false;
+    }
+    const Schema& in_sc = agg->Child()->GetSchema();
+    for (const NE& ne : aggs) {
+      if (!ne.expression || ne.expression->Type() != TT::kAggregateExp ||
+          !IsCompactAggregateExpr(ne.expression->AsAggregateExpression(), ng,
+                                  in_sc)) {
+        return false;
+      }
+    }
+    const size_t agg_budget =
+        agg->Memory().memory_budget_bytes > 0
+            ? agg->Memory().memory_budget_bytes
+            : c::EffectiveOperatorMemoryBudgetBytes(
+                  ctx, kAggregateDefaultMemoryBudgetBytes);
+    const size_t agg_rb =
+        std::max<size_t>(1, agg->Memory().estimated_row_bytes);
+    if (agg_budget > 0 && in_rows * ToD(agg_rb) > ToD(agg_budget)) {
+      return false;
+    }
+    for (const SortKey& k : skeys) {
+      if (k.collation != Collation::kNone) {
+        return false;
+      }
+      const int off = ColOff(k.expression, sc);
+      if (off < 0 || ToSz(off) >= ncols) {
+        return false;
+      }
+      const size_t slot = ToSz(off);
+      const Column& col = sc.GetColumn(slot);
+      if (col.GetCollation() != 0 || col.IsVector()) {
+        return false;
+      }
+      if (slot < ng) {
+        if (!IsL16SortKeyTypeEligible(col)) {
+          return false;
+        }
+      } else {
+        const auto& ag = aggs[slot - ng].expression->AsAggregateExpression();
+        const PartialAggMode pm = ag.GetPartialMode();
+        if (pm == PartialAggMode::kPartial || pm == PartialAggMode::kCombine) {
+          return false;
+        }
+        const VT vt = col.Type();
+        if (vt != VT::kInt64 && vt != VT::kDate && vt != VT::kTime &&
+            vt != VT::kDouble && vt != VT::kNumeric && vt != VT::kNull) {
+          return false;
+        }
+      }
+    }
+    Exprs gkeys;
+    gkeys.reserve(ng);
+    for (const NE& gk : agg->GroupKeys()) {
+      gkeys.push_back(gk.expression);
+    }
+    const L12Upstream up = FindL12CoPartitionedUpstream(
+        agg->Child(), gkeys, in_sc, /*allow_join=*/true, /*allow_agg=*/true,
+        /*require_exact_agg_keys=*/true);
+    if (up.agg != nullptr ||
+        (up.join != nullptr && up.join->LeftKeys().size() == ng)) {
+      return false;
+    }
+    return true;
+  }
+  if (unwrapped->NodeKind() == PlanKind::kDistinct) {
+    const auto* dist = static_cast<const DistinctPlan*>(unwrapped);
+    if (!dist->DistinctOn().empty() || !dist->Child() ||
+        !IsDistinctR17CompactEligible(sc)) {
+      return false;
+    }
+    const AggregateMemoryPolicy dm = MakeAggMem(sc, ctx);
+    const size_t compact_rb =
+        ComputeDistinctR17RowBytes(sc, ctx, dm.estimated_row_bytes);
+    if (dm.memory_budget_bytes > 0 &&
+        in_rows * ToD(compact_rb) > ToD(dm.memory_budget_bytes)) {
+      return false;
+    }
+    for (const SortKey& k : skeys) {
+      if (k.collation != Collation::kNone) {
+        return false;
+      }
+      const int off = ColOff(k.expression, sc);
+      if (off < 0 || ToSz(off) >= ncols) {
+        return false;
+      }
+      const Column& col = sc.GetColumn(ToSz(off));
+      if (col.GetCollation() != 0 || col.IsVector() ||
+          !IsL16SortKeyTypeEligible(col)) {
+        return false;
+      }
+    }
+    Exprs all_cols;
+    all_cols.reserve(ncols);
+    for (size_t c = 0; c < ncols; ++c) {
+      all_cols.push_back(ColumnValueExp(sc.GetColumn(c).Name()));
+    }
+    const L12Upstream up = FindL12CoPartitionedUpstream(
+        dist->Child(), all_cols, dist->Child()->GetSchema(),
+        /*allow_join=*/true, /*allow_agg=*/true,
+        /*require_exact_agg_keys=*/true);
+    if (up.agg != nullptr ||
+        (up.join != nullptr && up.join->LeftKeys().size() == ncols)) {
+      return false;
+    }
+    return true;
+  }
+  return false;
+}
+
 Alts MakeTopNAlt(Plan child, const std::vector<SortKey>& skeys, const LE& le,
                  double in_rows, const RC& ctx, std::optional<double> cc = {}) {
   std::vector<TopNKey> keys;
@@ -9690,6 +9892,7 @@ Alts MakeTopNAlt(Plan child, const std::vector<SortKey>& skeys, const LE& le,
     // reducing heap updates to O(K * (1 + ln(N / K))) and enabling TLCS
     // ZoneMap block skipping when K << N. Require > 1 vector batch (1,024 rows)
     // because the fence only tightens after the first batch enters OocSortSink.
+    bool used_shared_topk_fence = false;
     if (cap > 0.0 && in_rows > 1024.0 && cap < in_rows * 0.25 &&
         !skeys.empty() &&
         !platform::EnvTruthy("TINYLAMB_DISABLE_PARALLEL_SCAN")) {
@@ -9758,9 +9961,27 @@ Alts MakeTopNAlt(Plan child, const std::vector<SortKey>& skeys, const LE& le,
             if (fenced_cpu + fenced_mem_bw < cpu + mem_bw) {
               cpu = fenced_cpu;
               mem_bw = fenced_mem_bw;
+              used_shared_topk_fence = true;
             }
           }
         }
+      }
+    }
+    if (!used_shared_topk_fence && le.limit_count.has_value() &&
+        *le.limit_count > 0 && le.limit_offset <= kNoLimit - *le.limit_count &&
+        (*le.limit_count + le.limit_offset) <= 16384 && !skeys.empty() &&
+        IsTopNChildL16DirectEligible(child, skeys, in_rows, ctx)) {
+      // L16: `OocGroupAggSink::FinishTopKToChunks` (also used by R17
+      // `OocDistinctSink`) emits only the top `limit + offset` rows directly
+      // into `OocSortSink`, skipping full output-chunk materialization and
+      // reducing stage-handoff overhead. Mutually exclusive with L12 chains.
+      const double fused_cpu = cpu * 0.85;
+      const double fused_mem_bw = ((in_rows * 0.05) + cap) *
+                                  cost_model::kDefaultWeights.seq_row_scan *
+                                  wscale * dfac;
+      if (fused_cpu + fused_mem_bw < cpu + mem_bw) {
+        cpu = fused_cpu;
+        mem_bw = fused_mem_bw;
       }
     }
     const double spill_io = SpillStreamCost(cap, m);
@@ -9807,15 +10028,6 @@ bool ChildDeliversGroupKeyOrder(const Memo& memo, GroupId child_gid,
       OptBools(keys.size(), true), &colls, proven_by_dfsa, ctx);
 }
 
-struct L12Upstream {
-  const ProductPlan* join{nullptr};
-  const AggregationPlan* agg{nullptr};
-
-  [[nodiscard]] bool Valid() const noexcept {
-    return join != nullptr || agg != nullptr;
-  }
-};
-
 // Matches `PipelineRunner::AutoWirePartitionChains` (Pass 1 HashJoin and Pass 2
 // GroupAgg, `pipeline_ir.cpp`) and `HighProgram::BindPartitionChains`
 // (exact-key GroupAgg -> Window, `high_program.cpp`). Walks backward through
@@ -9825,9 +10037,8 @@ struct L12Upstream {
 L12Upstream FindL12CoPartitionedUpstream(const Plan& input,
                                          const Exprs& down_keys,
                                          const Schema& down_in_schema,
-                                         bool allow_join = true,
-                                         bool allow_agg = true,
-                                         bool require_exact_agg_keys = false) {
+                                         bool allow_join, bool allow_agg,
+                                         bool require_exact_agg_keys) {
   if (!input || down_keys.empty() || (!allow_join && !allow_agg)) {
     return {};
   }
@@ -12216,8 +12427,19 @@ Alts ImplDistinct(const RuleArgs& a) {
   const size_t dop = EffectivePlannerDop(a.ctx, rows, rows >= 1024.0);
   const double dfac =
       dop <= 1 ? 1.0 : (1.0 / cost_model::ParallelSpeedup(dop, 0.85));
-  const auto dm = MakeAggMem(sc, a.ctx);
+  auto dm = MakeAggMem(sc, a.ctx);
   double cpu = rows * dfac;
+  // R17 (`OocDistinctSink` -> `OocGroupAggSink` `CompactState`): flat columnar
+  // hashing with smaller per-group memory footprint (GroupJoinFuse /
+  // SurrogateDim are not wired onto `OocDistinctSink` in pipeline_lowering).
+  // Keep CPU strictly above streaming `ImplSortDistinct` (`0.80 * rows`) so an
+  // already-sorted or same-cardinality `DISTINCT ... ORDER BY` avoids an extra
+  // hash-table build and pipeline breaker on single-threaded ties.
+  if (IsDistinctR17CompactEligible(sc)) {
+    dm.estimated_row_bytes =
+        ComputeDistinctR17RowBytes(sc, a.ctx, dm.estimated_row_bytes);
+    cpu *= 0.85;
+  }
   double spill = SpillStreamCost(out, dm);
   if (!cols.empty()) {
     if (const L12Upstream l12_up =
