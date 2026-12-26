@@ -11402,8 +11402,8 @@ TEST_F(SqlEngineExtraTest,
       RunSql(&eng, &ctx, "DELETE FROM td WHERE k <= 400");
       ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
     }
-    EXPECT_EQ(db->TablePendingMutations("td"), 400U);
-    EXPECT_EQ(db->TablePendingDeletedMutations("td"), 400U);
+    EXPECT_EQ(db->TablePendingMutationCounts("td"),
+              (CatalogReader::PendingMutationCounts{400U, 400U}));
   }
 
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, reopened,

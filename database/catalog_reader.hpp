@@ -44,13 +44,18 @@ class CatalogReader {
     return LastCatalogCommitTimestamp();
   }
   [[nodiscard]] virtual uint64_t DmlMutationEpoch() const noexcept { return 0; }
-  [[nodiscard]] virtual uint64_t TablePendingMutations(
+  struct PendingMutationCounts {
+    uint64_t committed_mutations{0};
+    uint64_t committed_deleted_mutations{0};
+    bool operator==(const PendingMutationCounts&) const = default;
+  };
+  [[nodiscard]] virtual PendingMutationCounts TablePendingMutationCounts(
       std::string_view /*table_name*/) const {
-    return 0;
+    return {};
   }
-  [[nodiscard]] virtual uint64_t TablePendingDeletedMutations(
-      std::string_view /*table_name*/) const {
-    return 0;
+  [[nodiscard]] virtual uint64_t TablePendingMutations(
+      std::string_view table_name) const {
+    return TablePendingMutationCounts(table_name).committed_mutations;
   }
   [[nodiscard]] virtual bool TracksCatalogCommitTimestamp() const noexcept {
     return false;

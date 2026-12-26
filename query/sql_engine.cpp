@@ -980,9 +980,13 @@ class PlanCacheOorTracker {
     entry.dml_epoch = database->DmlMutationEpoch();
     entry.table_oor_mods.reserve(table_stats_epochs.size());
     for (const auto& [tbl, _] : table_stats_epochs) {
-      const uint64_t mods = database->TablePendingMutations(tbl);
-      const uint64_t del = database->TablePendingDeletedMutations(tbl);
-      const uint64_t oor = mods >= del ? (mods - del) : 0;
+      const CatalogReader::PendingMutationCounts pending =
+          database->TablePendingMutationCounts(tbl);
+      const uint64_t oor =
+          pending.committed_mutations >= pending.committed_deleted_mutations
+              ? (pending.committed_mutations -
+                 pending.committed_deleted_mutations)
+              : 0;
       uint64_t base_rows = 0;
       if (auto it = ctx.stats_.find(tbl);
           it != ctx.stats_.end() && it->second != nullptr) {
@@ -1031,9 +1035,13 @@ class PlanCacheOorTracker {
       lru_.splice(lru_.begin(), lru_, it->second);
     }
     for (const auto& [tbl, base_oor, base_rows] : snap.table_oor_mods) {
-      const uint64_t mods = database->TablePendingMutations(tbl);
-      const uint64_t del = database->TablePendingDeletedMutations(tbl);
-      const uint64_t cur_oor = mods >= del ? (mods - del) : 0;
+      const CatalogReader::PendingMutationCounts pending =
+          database->TablePendingMutationCounts(tbl);
+      const uint64_t cur_oor =
+          pending.committed_mutations >= pending.committed_deleted_mutations
+              ? (pending.committed_mutations -
+                 pending.committed_deleted_mutations)
+              : 0;
       if (cur_oor <= base_oor) {
         continue;
       }

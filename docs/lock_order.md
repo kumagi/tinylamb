@@ -47,8 +47,7 @@ waiting on an outer one.
     below `shared_ce_feedback_io_mu_` in `PersistSharedCeFeedback`),
     `PlanCacheOorTracker::mu_` (in `query/sql_engine.cpp`, guarding the bounded
     4096-entry per-`(catalog_instance_id, key)` OOR DML mutation LRU; strict
-    leaf lock released before calling `TablePendingMutations` or
-    `TablePendingDeletedMutations`),
+    leaf lock released before calling `TablePendingMutationCounts`),
     and `Database::stats_freshness_mu_` (with `stats_freshness_cv_`, in
     `database/database.hpp`, guarding `stats_freshness_` and
     `next_auto_analyze_token_`): leaf locks with respect to

@@ -4129,11 +4129,12 @@ StatusOr<TableStatistics> Database::GetStatistics(
     // Overlay unflushed in-memory committed DML count outside
     // shared_stats_cache_mu_ so OOR extrapolation sees live appends before the
     // next checkpoint flush (planner-only hint; cached entry stays unchanged).
-    const uint64_t pending_mods = TablePendingMutations(lookup_key);
-    const uint64_t pending_del = TablePendingDeletedMutations(lookup_key);
-    if (pending_mods >= cached_hit->ModificationCount()) {
-      cached_hit->SetModificationCount(pending_mods);
-      cached_hit->SetDeletedModificationCount(pending_del);
+    const PendingMutationCounts pending =
+        TablePendingMutationCounts(lookup_key);
+    if (pending.committed_mutations >= cached_hit->ModificationCount()) {
+      cached_hit->SetModificationCount(pending.committed_mutations);
+      cached_hit->SetDeletedModificationCount(
+          pending.committed_deleted_mutations);
     }
     cached_hit->SetUnanalyzedDeltaUpper(TableUnanalyzedDeltaUpper(
         cached_canonical, cached_hit->LayoutGeneration()));
@@ -4368,11 +4369,11 @@ StatusOr<TableStatistics> Database::GetStatistics(
     }
   }
   if (!stats_dirty && snapshot >= catalog_commit_ts) {
-    const uint64_t pending_mods = TablePendingMutations(lookup_key);
-    const uint64_t pending_del = TablePendingDeletedMutations(lookup_key);
-    if (pending_mods >= ts.ModificationCount()) {
-      ts.SetModificationCount(pending_mods);
-      ts.SetDeletedModificationCount(pending_del);
+    const PendingMutationCounts pending =
+        TablePendingMutationCounts(lookup_key);
+    if (pending.committed_mutations >= ts.ModificationCount()) {
+      ts.SetModificationCount(pending.committed_mutations);
+      ts.SetDeletedModificationCount(pending.committed_deleted_mutations);
     }
   }
   ts.SetUnanalyzedDeltaUpper(
@@ -5937,20 +5938,24 @@ bool Database::TableNeedsAutoAnalyze(std::string_view table_name) const {
              kAutoAnalyzeStaleAgeMs;
 }
 
-uint64_t Database::TablePendingMutations(std::string_view table_name) const {
-  const std::string key = AsciiToLower(table_name);
-  std::scoped_lock lock(stats_freshness_mu_);
-  const auto it = stats_freshness_.find(key);
-  return it != stats_freshness_.end() ? it->second.committed_mutations : 0;
-}
-
-uint64_t Database::TablePendingDeletedMutations(
+CatalogReader::PendingMutationCounts Database::TablePendingMutationCounts(
     std::string_view table_name) const {
   const std::string key = AsciiToLower(table_name);
   std::scoped_lock lock(stats_freshness_mu_);
   const auto it = stats_freshness_.find(key);
-  return it != stats_freshness_.end() ? it->second.committed_deleted_mutations
-                                      : 0;
+  if (it == stats_freshness_.end()) {
+    return {};
+  }
+  const uint64_t mods = it->second.committed_mutations;
+  return PendingMutationCounts{
+      .committed_mutations = mods,
+      .committed_deleted_mutations =
+          std::min(it->second.committed_deleted_mutations, mods),
+  };
+}
+
+uint64_t Database::TablePendingMutations(std::string_view table_name) const {
+  return TablePendingMutationCounts(table_name).committed_mutations;
 }
 
 uint64_t Database::TableStatsEpoch(std::string_view canonical) const {

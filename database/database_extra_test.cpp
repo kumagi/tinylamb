@@ -7863,4 +7863,75 @@ TEST_F(DatabaseExtraTest, CeFeedbackUniqueTempFilesCleanedByAllDatabasePaths) {
   }
 }
 
+TEST_F(DatabaseExtraTest,
+       TablePendingMutationCountsAtomicUnderConcurrentAnalyze) {
+  db_->SetAutoAnalyzeEnabled(false);
+  const Schema sc("toctou_del", {Column("id", ValueType::kInt64,
+                                        Constraint(Constraint::kPrimaryKey)),
+                                 Column("v", ValueType::kInt64)});
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_->CreateTable(ctx, sc));
+    for (int64_t i = 0; i < 64; ++i) {
+      ASSERT_SUCCESS(
+          tbl.Insert(ctx.txn_, Row({Value(i), Value(i)})).GetStatus());
+    }
+    ASSERT_SUCCESS(db_->RefreshStatistics(ctx, "toctou_del"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  std::atomic<bool> stop{false};
+  std::atomic<uint64_t> torn_counts{0};
+  std::atomic<uint64_t> torn_stats{0};
+  std::atomic<uint64_t> torn_ctx_stats{0};
+  std::atomic<uint64_t> reads{0};
+
+  auto reader = [&] {
+    while (!stop.load(std::memory_order_acquire) ||
+           reads.load(std::memory_order_relaxed) < 2000) {
+      const CatalogReader::PendingMutationCounts c =
+          db_->TablePendingMutationCounts("toctou_del");
+      if (c.committed_mutations != c.committed_deleted_mutations) {
+        torn_counts.fetch_add(1, std::memory_order_relaxed);
+      }
+      TransactionContext ro = db_->BeginReadOnlyContext();
+      if (auto st = db_->GetStatistics(ro, "toctou_del"); st.HasValue()) {
+        if (st.Value().OorModificationCount() != 0U) {
+          torn_stats.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+      if (auto cst = ro.GetStats("toctou_del");
+          cst.HasValue() && cst.Value() != nullptr) {
+        if (cst.Value()->OorModificationCount() != 0U) {
+          torn_ctx_stats.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+      std::ignore = ro.PreCommit();
+      reads.fetch_add(1, std::memory_order_relaxed);
+    }
+  };
+
+  std::thread t1(reader);
+  std::thread t2(reader);
+  const ScopeExit join_readers([&] {
+    stop.store(true, std::memory_order_release);
+    if (t1.joinable()) t1.join();
+    if (t2.joinable()) t2.join();
+  });
+  for (int iter = 0; iter < 80; ++iter) {
+    db_->RecordTableDmlCommitted("toctou_del", 500, /*is_delete=*/true);
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_SUCCESS(db_->RefreshStatistics(ctx, "toctou_del"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  stop.store(true, std::memory_order_release);
+  t1.join();
+  t2.join();
+
+  EXPECT_EQ(torn_counts.load(), 0U);
+  EXPECT_EQ(torn_stats.load(), 0U);
+  EXPECT_EQ(torn_ctx_stats.load(), 0U);
+  EXPECT_GE(reads.load(), 2000U);
+}
+
 }  // namespace tinylamb

@@ -5908,8 +5908,8 @@ TEST(StatsV9CollectionTest, DeleteOnlyDmlDoesNotInflateOorExtrapolation) {
   }
 
   db->RecordTableDmlCommitted("oor_del", 500, /*is_delete=*/true);
-  EXPECT_EQ(db->TablePendingMutations("oor_del"), 500U);
-  EXPECT_EQ(db->TablePendingDeletedMutations("oor_del"), 500U);
+  EXPECT_EQ(db->TablePendingMutationCounts("oor_del"),
+            (CatalogReader::PendingMutationCounts{500U, 500U}));
   EXPECT_TRUE(db->TableNeedsAutoAnalyze("oor_del"));
   {
     TransactionContext ro = db->BeginReadOnlyContext();
@@ -5929,8 +5929,8 @@ TEST(StatsV9CollectionTest, DeleteOnlyDmlDoesNotInflateOorExtrapolation) {
   }
 
   db->RecordTableDmlCommitted("oor_del", 400, /*is_delete=*/false);
-  EXPECT_EQ(db->TablePendingMutations("oor_del"), 900U);
-  EXPECT_EQ(db->TablePendingDeletedMutations("oor_del"), 500U);
+  EXPECT_EQ(db->TablePendingMutationCounts("oor_del"),
+            (CatalogReader::PendingMutationCounts{900U, 500U}));
   {
     TransactionContext ro = db->BeginReadOnlyContext();
     ASSIGN_OR_ASSERT_FAIL(TableStatistics, st,
@@ -5979,8 +5979,8 @@ TEST(StatsV9CollectionTest, DeleteOnlyDmlPersistsAcrossReopenAndCrash) {
   {
     ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
                           Database::Create(path));
-    EXPECT_EQ(db->TablePendingMutations("td"), 300U);
-    EXPECT_EQ(db->TablePendingDeletedMutations("td"), 300U);
+    EXPECT_EQ(db->TablePendingMutationCounts("td"),
+              (CatalogReader::PendingMutationCounts{300U, 300U}));
     {
       TransactionContext ro = db->BeginReadOnlyContext();
       ASSIGN_OR_ASSERT_FAIL(TableStatistics, st, db->GetStatistics(ro, "td"));

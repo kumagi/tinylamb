@@ -545,17 +545,17 @@ StatusOr<std::shared_ptr<TableStatistics>> TransactionContext::GetStats(
     if (const auto* cached = cache.lru.Get(cache_key)) {
       std::shared_ptr<TableStatistics> resolved = cached->stats;
       if (cached->dml_epoch != dml_epoch) {
-        const uint64_t live_mods = catalog_->TablePendingMutations(physical);
-        const uint64_t live_del =
-            catalog_->TablePendingDeletedMutations(physical);
-        if (live_mods > resolved->ModificationCount() ||
-            (live_mods == resolved->ModificationCount() &&
-             live_del > resolved->DeletedModificationCount())) {
+        const CatalogReader::PendingMutationCounts live =
+            catalog_->TablePendingMutationCounts(physical);
+        if (live.committed_mutations > resolved->ModificationCount() ||
+            (live.committed_mutations == resolved->ModificationCount() &&
+             live.committed_deleted_mutations >
+                 resolved->DeletedModificationCount())) {
           // Copy-on-write shallow header copy (histograms/samples stay shared)
           // so concurrent holders never observe in-place mutation.
           TableStatistics updated(*resolved);
-          updated.SetModificationCount(live_mods);
-          updated.SetDeletedModificationCount(live_del);
+          updated.SetModificationCount(live.committed_mutations);
+          updated.SetDeletedModificationCount(live.committed_deleted_mutations);
           resolved = std::make_shared<TableStatistics>(std::move(updated));
         }
         cache.lru.Put(cache_key, ThreadStatsCache::Entry{resolved, dml_epoch});

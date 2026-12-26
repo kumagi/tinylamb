@@ -223,9 +223,9 @@ class Database final : public CatalogReader {
                               std::string_view table_name,
                               uint64_t mutated_rows, bool is_delete = false);
   [[nodiscard]] bool TableNeedsAutoAnalyze(std::string_view table_name) const;
-  [[nodiscard]] uint64_t TablePendingMutations(
+  [[nodiscard]] PendingMutationCounts TablePendingMutationCounts(
       std::string_view table_name) const override;
-  [[nodiscard]] uint64_t TablePendingDeletedMutations(
+  [[nodiscard]] uint64_t TablePendingMutations(
       std::string_view table_name) const override;
   // Per-table statistics epoch (backed by analyze_generation; incremented on
   // commit only, never on rollback). Case-insensitive on `canonical`.
