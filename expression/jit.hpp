@@ -381,6 +381,15 @@ class JitInt64Kernels {
     size_t num_star_steps{0};
     uint64_t* out_step_hits{nullptr};
     uint64_t* out_step_null_rej{nullptr};
+    // Optional all-or-nothing grant-billed allocator for caller-owned
+    // `ExactF64Sum` storage (e.g. `CompactState::sums`). When non-null,
+    // `RunFusedGroupedAggStage` accepts mixed inline/exact (and mask-mismatched
+    // inline) lazy `SUM(DOUBLE)` states by running K5b and promoting only
+    // groups with `rows > 0` before committing; returning `false` leaves
+    // `state_buf` untouched and returns `0` so the caller can fall back/spill.
+    bool (*alloc_exact_sums)(void* ctx, size_t count,
+                             ExactF64Sum** out) noexcept {nullptr};
+    void* alloc_exact_sums_ctx{nullptr};
   };
 
   // P1-2(b)/(c): compiles / looks up a vertically fused grouped aggregation

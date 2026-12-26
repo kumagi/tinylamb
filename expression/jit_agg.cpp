@@ -1698,6 +1698,7 @@ struct SoaInspectResult {
   bool can_soa{true};
   bool any_mixed_lazy{false};
   uint32_t inline_mask{0};
+  uint32_t mixed_mask{0};
 };
 template <typename SpecAt, typename W0Fn>
 [[nodiscard]] SoaInspectResult InspectSoaGroupStates(
@@ -1765,6 +1766,7 @@ template <typename SpecAt, typename W0Fn>
     if (r.can_soa && sp.kind == Agg::kSumDouble) {
       if (seen_exact && seen_inline) {
         r.any_mixed_lazy = true;
+        r.mixed_mask |= (uint32_t{1} << a);
       } else if (seen_exact) {
         w0_arr[a] = pick_w0(a);
       } else {
@@ -1905,6 +1907,26 @@ template <typename SpecAt, typename W0Fn>
   }
   return max_rows;
 }
+#ifdef TINYLAMB_HAS_LLVM
+void AggFieldPromoteExact(const AggStateLayout& layout, const AggFieldLayout& f,
+                          uint8_t* rec, ExactF64Sum* dst) noexcept {
+  std::memcpy(rec + f.value_offset, &dst, sizeof(dst));
+  if (f.has_tag) {
+    rec[f.tag_offset] = 5U;
+    return;
+  }
+  if (f.needs_non_empty_bit) {
+    AggStateLayout::SetBit(rec, layout.non_empty_offset, f.non_empty_bit);
+  }
+  if (f.has_exact_bit) {
+    AggStateLayout::SetBit(rec, layout.exact_offset, f.exact_bit);
+  }
+  if (f.has_nan_bit) {
+    AggStateLayout::ClearBit(rec, layout.nan_offset, f.nan_bit);
+  }
+}
+#endif
+
 }  // namespace
 
 size_t JitInt64Kernels::RunGroupedAggStage(
@@ -2311,28 +2333,41 @@ size_t JitInt64Kernels::RunFusedGroupedAggStage(
     return 0;
   }
   alignas(64) array<uint64_t, kMaxReduceStageAggs> w0_arr{};
+  auto pick_w0 = [&](size_t a) {
+    return (aggs[a].expr_index == StageAggBinding::kDirectInput &&
+            args.selection == nullptr && star_specs.empty())
+               ? PickSoaW0(
+                     args.direct_agg_vals[a],
+                     aggs[a].spec.nullable ? args.direct_agg_nulls[a] : nullptr,
+                     0, args.count)
+               : 31ULL;
+  };
   const SoaInspectResult insp = InspectSoaGroupStates(
       layout, aggs.size(),
       [&](size_t a) -> const auto& { return aggs[a].spec; }, args.state_buf,
       args.num_groups, args.count, args.agg_col_scales, /*check_tags=*/true,
-      [&](size_t a) {
-        return (aggs[a].expr_index == StageAggBinding::kDirectInput &&
-                args.selection == nullptr && star_specs.empty())
-                   ? PickSoaW0(args.direct_agg_vals[a],
-                               aggs[a].spec.nullable ? args.direct_agg_nulls[a]
-                                                     : nullptr,
-                               0, args.count)
-                   : 31ULL;
-      },
-      w0_arr.data());
-  if (!insp.can_soa || insp.any_mixed_lazy) return 0;
+      pick_w0, w0_arr.data());
+  if (!insp.can_soa) return 0;
+  if (insp.any_mixed_lazy && args.alloc_exact_sums == nullptr) return 0;
   uint32_t target_inl_mask = 0;
+  uint32_t promote_mask = insp.mixed_mask;
   if (insp.inline_mask != 0U) {
     auto& mask_slot = impl_->fused_group_inl_mask[args.is_dense ? 1U : 0U];
     uint32_t compiled = mask_slot.load(kAcq);
     if (compiled == 0U) compiled = CasInlineMask(mask_slot, insp.inline_mask);
-    if (compiled != insp.inline_mask) return 0;
-    target_inl_mask = compiled;
+    if (compiled != insp.inline_mask) {
+      if (args.alloc_exact_sums == nullptr) return 0;
+      promote_mask |= insp.inline_mask;
+    } else {
+      target_inl_mask = compiled;
+    }
+  }
+  if (promote_mask != 0U) {
+    for (size_t a = 0; a < aggs.size(); ++a) {
+      if ((promote_mask & (uint32_t{1} << a)) != 0U) {
+        w0_arr[a] = pick_w0(a);
+      }
+    }
   }
   bool all_nonnull = true;
   if (impl_->recipe) {
@@ -2450,6 +2485,70 @@ size_t JitInt64Kernels::RunFusedGroupedAggStage(
     reset_miss();
     return 0;
   }
+  array<ExactF64Sum*, 256> inline_promoted{};
+  vector<ExactF64Sum*> heap_promoted;
+  ExactF64Sum** promoted = nullptr;
+  if (promote_mask != 0U) {
+    size_t need = 0;
+    for (size_t g = 0; g < args.num_groups; ++g) {
+      const uint64_t* scratch = soa_buf.data() + g * stride;
+      const uint8_t* rec = args.state_buf + g * layout.record_bytes;
+      for (size_t a = 0; a < aggs.size(); ++a) {
+        if ((promote_mask & (uint32_t{1} << a)) == 0U) continue;
+        const uint64_t rows =
+            scratch[slots[a].off + slots[a].count_word] & UINT32_MAX;
+        if (rows > 0ULL &&
+            !AggFieldIsExact(layout, layout.fields[a], aggs[a].spec, rec)) {
+          ++need;
+        }
+      }
+    }
+    if (need > 0U) {
+      if (need <= inline_promoted.size()) {
+        promoted = inline_promoted.data();
+      } else {
+        try {
+          heap_promoted.resize(need, nullptr);
+        } catch (const std::bad_alloc&) {
+          reset_miss();
+          return SIZE_MAX;
+        }
+        promoted = heap_promoted.data();
+      }
+      if (!args.alloc_exact_sums(args.alloc_exact_sums_ctx, need, promoted)) {
+        reset_miss();
+        return 0;
+      }
+      size_t pi = 0;
+      for (size_t g = 0; g < args.num_groups; ++g) {
+        const uint64_t* scratch = soa_buf.data() + g * stride;
+        const uint8_t* rec = args.state_buf + g * layout.record_bytes;
+        for (size_t a = 0; a < aggs.size(); ++a) {
+          if ((promote_mask & (uint32_t{1} << a)) == 0U) continue;
+          const auto& f = layout.fields[a];
+          const uint64_t rows =
+              scratch[slots[a].off + slots[a].count_word] & UINT32_MAX;
+          if (rows == 0ULL || AggFieldIsExact(layout, f, aggs[a].spec, rec)) {
+            continue;
+          }
+          ExactF64Sum* dst = promoted[pi++];
+          if (dst == nullptr) {
+            reset_miss();
+            return 0;
+          }
+          if (!AggFieldIsEmpty(layout, f, rec)) {
+            const uint64_t prior_bits =
+                U64(AggStateLayout::LoadI64(rec, f.value_offset));
+            if (ExactF64Sum::TryAddBits(dst, prior_bits, 1) == 0) {
+              reset_miss();
+              return SIZE_MAX;
+            }
+          }
+        }
+      }
+    }
+  }
+  size_t promote_idx = 0;
   for (size_t g = 0; g < args.num_groups; ++g) {
     const uint64_t* scratch = soa_buf.data() + g * stride;
     uint8_t* rec = args.state_buf + g * layout.record_bytes;
@@ -2473,7 +2572,13 @@ size_t JitInt64Kernels::RunFusedGroupedAggStage(
             ExactF64Sum::kFlagSeen |
             ((meta >> 32) != 0ULL ? ExactF64Sum::kFlagNonNegativeZero : 0U));
         ExactF64Sum* dst = nullptr;
-        std::memcpy(&dst, rec + f.value_offset, sizeof(dst));
+        if ((promote_mask & (uint32_t{1} << a)) != 0U &&
+            !AggFieldIsExact(layout, f, sp, rec)) {
+          dst = promoted[promote_idx++];
+          AggFieldPromoteExact(layout, f, rec, dst);
+        } else {
+          std::memcpy(&dst, rec + f.value_offset, sizeof(dst));
+        }
         if (!ExactF64Sum::TryAddWindow3(dst, static_cast<int>(w0_arr[a]),
                                         static_cast<int64_t>(w[0]),
                                         static_cast<int64_t>(w[1]),
