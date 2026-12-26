@@ -142,6 +142,10 @@ in `expression/rewrite.cpp` or `plan/cascades*.cpp` per root
   names fail, NULL keys do not match, and FK NO ACTION edges are enforced.
   MATCHED may read source columns; BY SOURCE may read only target columns.
   `UPDATE ... FROM` desugars into `MERGE`. Tests: `query/merge_test.cpp`.
+- UPDATE/DELETE WHERE subqueries become joins when the optimizer accepts them.
+  `CanDecorrelateWhereClause` only predicts that; `BuildDmlSource` checks the
+  optimized plan and, if a query expression remains, rebuilds the source with
+  the subquery executor attached and does not cache it.
 - TRUNCATE TABLE lowers to unconditional DELETE, retaining MVCC/WAL behavior.
   A dedicated physical chain reset is future work.
   Test: `MergeTest.TruncateTableDropsRowsAndKeepsSchema`.

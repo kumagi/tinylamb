@@ -382,6 +382,20 @@ TEST_F(SqlDmlPathsCoverageTest, AnalyzeRunsUnderQueryMemoryGrantAndCleansUp) {
   EXPECT_EQ(OocQueryScope::CurrentScope(), nullptr);
 }
 
+TEST_F(SqlDmlPathsCoverageTest, NestedDmlAcceptsSubqueryInWhere) {
+  Query("CREATE TABLE na (k INT64, arr ARRAY<INT64>)");
+  Query("CREATE TABLE s (k INT64, z INT64)");
+  Query("INSERT INTO na VALUES (1, [10]), (2, [20])");
+  Query("INSERT INTO s VALUES (1, 1)");
+
+  Query(
+      "UPDATE na SET (INSERT arr VALUES (7)) "
+      "WHERE EXISTS (SELECT 1 FROM s WHERE s.k = na.k AND 1 / s.z > 0)");
+
+  ExpectRows("SELECT k, ARRAY_LENGTH(arr) FROM na ORDER BY k",
+             {Row({Value(1), Value(2)}), Row({Value(2), Value(1)})});
+}
+
 // The collector and the statistics codec must agree on the order of nested
 // values: 'a' < 'B' and 'b' = 'B' under und:ci, but not byte-wise.
 TEST_F(SqlDmlPathsCoverageTest, AnalyzeOrdersNestedCollatedValues) {
@@ -436,6 +450,76 @@ TEST_F(SqlDmlPathsCoverageTest, AnalyzeOrdersNestedCollatedValues) {
     EXPECT_EQ(pairs[0], Row({Value(distinct == 4 ? 10 : 6)}));
   }
   db->DeleteAll();
+}
+
+// Subqueries the optimizer cannot turn into a join run row by row instead of
+// failing with "query expression requires relational evaluation".
+TEST_F(SqlDmlPathsCoverageTest, UndecorrelatedWhereSubqueriesExecute) {
+  const std::vector<std::string> predicates = {
+      "EXISTS (SELECT 1 FROM s WHERE s.k = t.k AND 1 / s.z > 0)",
+      "t.k IN (SELECT s.k FROM s WHERE 1 / s.z > 0)",
+      "t.k IN (SELECT s.k FROM s GROUP BY s.k)",
+      "t.k IN (SELECT DISTINCT ON (s.k) s.k FROM s ORDER BY s.k)",
+      "t.k IN (SELECT s.k FROM s JOIN t t2 USING (k))",
+      "EXISTS (SELECT ROW_NUMBER() OVER () FROM s WHERE s.k = t.k)",
+      "EXISTS (SELECT s.k FROM s WHERE s.k = t.k GROUP BY s.k "
+      "HAVING COUNT(*) > 0)",
+      // Decorrelates; the outcome must be the same.
+      "EXISTS (SELECT 1 FROM s WHERE s.k = t.k AND s.z > 0)",
+      "t.k IN (SELECT s.k FROM s WHERE z > 0)",
+  };
+  Query("CREATE TABLE t (k INT64, v INT64)");
+  Query("CREATE TABLE s (k INT64, z INT64)");
+  Query("INSERT INTO s VALUES (1, 1)");
+  for (const std::string& predicate : predicates) {
+    SCOPED_TRACE(predicate);
+    Query("DELETE FROM t WHERE TRUE");
+    Query("INSERT INTO t VALUES (1, 10), (2, 20)");
+
+    Query("UPDATE t SET v = 99 WHERE " + predicate);
+    ExpectRows("SELECT k, v FROM t ORDER BY k",
+               {Row({Value(1), Value(99)}), Row({Value(2), Value(20)})});
+    Query("DELETE FROM t WHERE " + predicate);
+    ExpectRows("SELECT k, v FROM t ORDER BY k", {Row({Value(2), Value(20)})});
+  }
+  // An ungrouped aggregate yields a row even without input.
+  Query("DELETE FROM t WHERE EXISTS (SELECT MAX(s.k) FROM s WHERE s.k = t.k)");
+  ExpectRows("SELECT COUNT(*) FROM t", {Row({Value(0)})});
+}
+
+TEST_F(SqlDmlPathsCoverageTest, WhereSubqueryStillRaisesOnReachedRows) {
+  Query("CREATE TABLE t (k INT64, v INT64)");
+  Query("CREATE TABLE s (k INT64, z INT64)");
+  Query("INSERT INTO t VALUES (1, 10), (2, 20)");
+  Query("INSERT INTO s VALUES (1, 1), (3, 0)");
+  const std::string exists =
+      "EXISTS (SELECT 1 FROM s WHERE s.k = t.k AND 1 / s.z > 0)";
+  const auto error_of = [&](const std::string& sql) -> std::string {
+    try {
+      Query(sql);
+    } catch (const std::exception& e) {
+      return e.what();
+    }
+    return "";
+  };
+
+  // No row of `t` reaches the zero divisor through EXISTS; IN evaluates every
+  // row of its uncorrelated body, exactly as SELECT does.
+  Query("UPDATE t SET v = 99 WHERE " + exists);
+  ExpectRows("SELECT v FROM t ORDER BY k",
+             {Row({Value(99)}), Row({Value(20)})});
+  const std::string in = "t.k IN (SELECT s.k FROM s WHERE 1 / s.z > 0)";
+  for (const std::string& sql :
+       {"SELECT k FROM t WHERE " + in, "UPDATE t SET v = 0 WHERE " + in,
+        "DELETE FROM t WHERE " + in}) {
+    EXPECT_NE(error_of(sql).find("division by zero"), std::string::npos) << sql;
+  }
+
+  Query("INSERT INTO t VALUES (3, 30)");
+  for (const std::string& sql : {"UPDATE t SET v = 0 WHERE " + exists,
+                                 "DELETE FROM t WHERE " + exists}) {
+    EXPECT_NE(error_of(sql).find("division by zero"), std::string::npos) << sql;
+  }
 }
 
 }  // namespace tinylamb

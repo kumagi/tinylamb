@@ -1301,6 +1301,50 @@ bool ConsumeKeyword(SV* in, SV kw, bool allow_lparen = false) {
   return true;
 }
 
+// Lowers a DML source whose WHERE or projection keeps subqueries: they stay in
+// the same filter/map instructions as SELECT. Only the scan locks rows, and the
+// projection retains their positions.
+ExecOr LowerDmlWithSubqueries(Txn& ctx, const Table& table, const Str& alias,
+                              Expr where, vector<NE> select, bool wait,
+                              PipelineContext::SubqueryExecuteFn subquery) {
+  const Schema& schema = table.GetSchema();
+  Plan scan =
+      make_shared<FullScanPlan>(table, TableStatistics(schema),
+                                std::numeric_limits<size_t>::max(), true, wait);
+  HighProgram::Tail tail;
+  if (where) {
+    auto& filter = tail.emplace_back();
+    filter.op = HighOp::kFilter;
+    filter.predicate = std::move(where);
+    filter.schema = schema;
+  }
+  if (!select.empty()) {
+    auto& map = tail.emplace_back();
+    map.op = HighOp::kMap;
+    map.columns = std::move(select);
+    map.schema = schema;
+  }
+  if (!alias.empty() && !IdEq(alias, schema.Name())) {
+    subquery.outer_alias = schema.WithName(alias);
+  }
+  PipelineGraph graph;
+  graph.subquery_executor = std::move(subquery);
+  auto query = PipelineLowering::Bind(scan, ctx, {}, std::move(tail),
+                                      graph.subquery_executor);
+  RETURN_IF_FAIL(PipelineLowering::LowerHigh(query, ctx, &graph));
+  return Executor(make_shared<PipelineExecutor>(&ctx, std::move(graph)));
+}
+// True when `plan` still holds a query expression, i.e. the optimizer declined
+// to decorrelate a WHERE subquery. Binding is authoritative: every query
+// expression, wherever the plan keeps it, becomes a bound region.
+bool PlanKeepsSubquery(const Plan& plan, Txn& ctx,
+                       const PipelineContext::SubqueryExecuteFn& subquery) {
+  const HighQuery bound = PipelineLowering::Bind(plan, ctx, {}, {}, subquery);
+  return !bound.program.Valid() ||
+         rg::any_of(bound.program.Instructions(),
+                    [](const auto& op) { return !op.regions.empty(); });
+}
+
 ExecOr ExecuteNestedArrayUpdate(
     Txn& ctx, const UpdateStatement& update, Table* table,
     const PipelineContext::SubqueryExecuteFn& subq_exec,
@@ -1325,13 +1369,20 @@ ExecOr ExecuteNestedArrayUpdate(
     resolved.push_back({static_cast<size_t>(off), path.back(),
                         vector<Str>(path.begin() + 1, path.end()), &item});
   }
-  ASSIGN_OR_RETURN(
-      Plan, plan,
-      OptimizeDmlSource(ctx, update.TableName(), update.WhereClause(),
-                        AllColSelect(update.TableName(), schema, true), true,
-                        nullptr, opt_options));
-  ASSIGN_OR_RETURN(Executor, source,
-                   PipelineLowering::LowerToExecutor(plan, ctx, {}));
+  auto build_source = [&]() -> ExecOr {
+    auto select = AllColSelect(update.TableName(), schema, true);
+    if (ContainsQuery(update.WhereClause())) {
+      return LowerDmlWithSubqueries(ctx, *table, update.Alias(),
+                                    update.WhereClause(), std::move(select),
+                                    true, subq_exec);
+    }
+    ASSIGN_OR_RETURN(
+        Plan, plan,
+        OptimizeDmlSource(ctx, update.TableName(), update.WhereClause(),
+                          std::move(select), true, nullptr, opt_options));
+    return PipelineLowering::LowerToExecutor(plan, ctx, {});
+  };
+  ASSIGN_OR_RETURN(Executor, source, build_source());
   // Sibling nested UPDATEs read from `baseline` and reject double-edits.
   struct EditState {
     vector<Value> working, baseline;
@@ -1785,41 +1836,15 @@ ExecOr ExecuteStructFieldUpdate(Txn& ctx, const UpdateStatement& update,
 ExecOr BuildDmlSource(Txn& ctx, const Database* db, const TablePtr& table,
                       const Str& tname, const Str& alias, Expr where,
                       vector<NE> select, bool wait,
-                      PipelineContext::SubqueryExecuteFn subquery,
-                      bool cache_ok, const Str& fp, uint64_t epoch,
-                      const vector<Value>& params, CompiledPlan::Kind kind,
-                      CompiledPlanPtr* cached, Str* err,
-                      const OptimizerOptions& opt_options,
+                      const PipelineContext::SubqueryExecuteFn& subquery,
+                      bool force_subquery, bool cache_ok, const Str& fp,
+                      uint64_t epoch, const vector<Value>& params,
+                      CompiledPlan::Kind kind, CompiledPlanPtr* cached,
+                      Str* err, const OptimizerOptions& opt_options,
                       feedback::CeFeedbackCache* ce_feedback) {
-  if (subquery) {
-    // Keep correlated expressions in the same filter/map instructions as
-    // SELECT. Only the scan locks rows. Projection retains their positions.
-    const auto& schema = table->GetSchema();
-    Plan scan = make_shared<FullScanPlan>(*table, TableStatistics(schema),
-                                          std::numeric_limits<size_t>::max(),
-                                          true, wait);
-    HighProgram::Tail tail;
-    if (where) {
-      auto& filter = tail.emplace_back();
-      filter.op = HighOp::kFilter;
-      filter.predicate = std::move(where);
-      filter.schema = schema;
-    }
-    if (!select.empty()) {
-      auto& map = tail.emplace_back();
-      map.op = HighOp::kMap;
-      map.columns = std::move(select);
-      map.schema = schema;
-    }
-    if (!alias.empty() && !IdEq(alias, schema.Name())) {
-      subquery.outer_alias = schema.WithName(alias);
-    }
-    PipelineGraph graph;
-    graph.subquery_executor = std::move(subquery);
-    auto query = PipelineLowering::Bind(scan, ctx, {}, std::move(tail),
-                                        graph.subquery_executor);
-    RETURN_IF_FAIL(PipelineLowering::LowerHigh(query, ctx, &graph));
-    return Executor(make_shared<PipelineExecutor>(&ctx, std::move(graph)));
+  if (force_subquery) {
+    return LowerDmlWithSubqueries(ctx, *table, alias, std::move(where),
+                                  std::move(select), wait, subquery);
   }
   if (select.empty()) {
     select = AllColSelect(tname, table->GetSchema());
@@ -1875,10 +1900,19 @@ ExecOr BuildDmlSource(Txn& ctx, const Database* db, const TablePtr& table,
       }
     }
   }
+  // DmlWhereNeedsSubqueryExecutor only predicts whether the optimizer
+  // decorrelates every subquery; keep the inputs so a wrong guess can rebuild
+  // the source (uncached) with the subquery executor attached.
+  const Expr orig_where = where_has_subq ? where : Expr{};
+  const vector<NE> orig_select = where_has_subq ? select : vector<NE>{};
   ASSIGN_OR_RETURN(
       Plan, plan,
       OptimizeDmlSource(ctx, tname, std::move(where), std::move(select), wait,
                         err, opt_options));
+  if (where_has_subq && PlanKeepsSubquery(plan, ctx, subquery)) {
+    return LowerDmlWithSubqueries(ctx, *table, alias, orig_where, orig_select,
+                                  wait, subquery);
+  }
   if (cache_ok && !plan->SearchIncomplete() && !plan->OrderIsMeasured() &&
       !plan->DependsOnClusteredOrder() && !plan->DependsOnSnapshotProof()) {
     auto slots = fp.empty() ? vector<Expr>{} : InstallPlanSlots(plan, params);
@@ -5527,8 +5561,7 @@ ExecOr SqlEngine::ExecuteUpdate(
   ASSIGN_OR_RETURN(
       Executor, src,
       BuildDmlSource(ctx, database_, table, tname, alias, std::move(dec_where),
-                     std::move(output), true,
-                     has_subq ? inputs : PipelineContext::SubqueryExecuteFn{},
+                     std::move(output), true, inputs, has_subq,
                      !has_subq && !update.HasAssert() && !dml_fold_applied_ &&
                          !CompliancePrimaryKeyMode(),
                      plan_cache_fingerprint_, fill_epoch,
@@ -5573,13 +5606,13 @@ ExecOr SqlEngine::ExecuteDelete(
   // wait=false: DELETE holds the index read guard; try-lock avoids split stall.
   ASSIGN_OR_RETURN(
       Executor, src,
-      BuildDmlSource(
-          ctx, database_, table, tname, alias, std::move(dec_where), {}, false,
-          has_subq ? inputs : PipelineContext::SubqueryExecuteFn{},
-          !has_subq && !remove.HasAssert() && !dml_fold_applied_,
-          plan_cache_fingerprint_, fill_epoch, plan_cache_parameters_,
-          CompiledPlan::Kind::kDelete, &cached, &last_error_,
-          BuildOptimizerOptions(), ce_feedback_.get()));
+      BuildDmlSource(ctx, database_, table, tname, alias, std::move(dec_where),
+                     {}, false, inputs, has_subq,
+                     !has_subq && !remove.HasAssert() && !dml_fold_applied_,
+                     plan_cache_fingerprint_, fill_epoch,
+                     plan_cache_parameters_, CompiledPlan::Kind::kDelete,
+                     &cached, &last_error_, BuildOptimizerOptions(),
+                     ce_feedback_.get()));
   Executor exec =
       make_shared<DeleteExecutor>(ctx.txn_, *table, std::move(src),
                                   remove.AssertRowsModified(), std::move(refs));

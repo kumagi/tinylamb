@@ -5447,6 +5447,9 @@ Executor RetainCompiledPlan(Executor executor, const CompiledPlanPtr& plan) {
   return make_shared<RetainedExecutor>(std::move(executor), plan);
 }
 
+// Predicts whether TryDecorrelate (plan/optimizer.cpp) turns every WHERE
+// subquery into a join; keep its rejections in sync. A caller that drops its
+// subquery executor on `true` must still verify the optimized plan.
 bool CanDecorrelateWhereClause(const Expr& where_clause,
                                const unordered_set<string>& outer_names,
                                TxnCtx* ctx) {
@@ -5493,11 +5496,17 @@ bool CanDecorrelateWhereClause(const Expr& where_clause,
         sub->Sources().empty() || !sub->WithQueries().empty() ||
         HasSetOps(*sub) || sub->Having() || sub->Qualify() ||
         !sub->GroupingSets().empty() || !sub->GroupingSetKeys().empty() ||
-        !limit_ok || sub->Offset() != 0 ||
-        ContainsQueryExpression(sub->WhereClause()) ||
+        sub->IsGroupAll() || sub->IsGroupByAll() || sub->HasDistinctOn() ||
+        sub->WithTies() || (query.Exists() && query.Test()) ||
+        (!query.Exists() && !sub->GroupBy().empty()) || !limit_ok ||
+        sub->Offset() != 0 || ContainsQueryExpression(sub->WhereClause()) ||
         rg::any_of(sub->SelectList(),
-                   [](const NamedExpr& ne) {
-                     return ContainsQueryExpression(ne.expression);
+                   [&](const NamedExpr& ne) {
+                     return ContainsQueryExpression(ne.expression) ||
+                            ExpressionContainsWindow(ne.expression) ||
+                            // An ungrouped aggregate always yields a row.
+                            (sub->GroupBy().empty() &&
+                             rd::ContainsAggregate(ne.expression));
                    }) ||
         rg::any_of(sub->GroupBy(), ContainsQueryExpression) ||
         rg::any_of(sub->OrderBy(), [](const SelStmt::OrderByTerm& t) {
@@ -5507,17 +5516,21 @@ bool CanDecorrelateWhereClause(const Expr& where_clause,
     }
     unordered_set<string> inner_names;
     vector<string> inner_table_names;
+    vector<string> inner_rel_names;
     vector<Expr> sub_conjs = SplitConjuncts(sub->WhereClause());
     for (const SelSrc& isrc : sub->Sources()) {
       if (isrc.table.empty() || isrc.query || isrc.unnest || isrc.sample ||
           isrc.vector_search.has_value() || isrc.is_lateral ||
+          isrc.from_nested_join || !isrc.nested_sources.empty() ||
+          !isrc.using_columns.empty() ||
           (isrc.join_type != JT::kCross && isrc.join_type != JT::kInner) ||
           (isrc.join_condition &&
            ContainsQueryExpression(isrc.join_condition))) {
         return false;
       }
       inner_table_names.push_back(isrc.table);
-      inner_names.insert(isrc.alias.empty() ? isrc.table : isrc.alias);
+      inner_rel_names.push_back(isrc.alias.empty() ? isrc.table : isrc.alias);
+      inner_names.insert(inner_rel_names.back());
       if (isrc.join_condition) {
         for (Expr& jc : SplitConjuncts(isrc.join_condition)) {
           sub_conjs.push_back(std::move(jc));
@@ -5595,6 +5608,44 @@ bool CanDecorrelateWhereClause(const Expr& where_clause,
                   rg::any_of(ne.expression->TouchedColumns(), is_outer_col);
          }))) {
       return false;
+    }
+    // A join evaluates inner and residual conjuncts on rows the nested-loop
+    // order may never reach, so TryDecorrelate requires them not to raise.
+    vector<Column> pair_columns;
+    const auto add_columns = [&](const vector<shared_ptr<Table>>& tables,
+                                 const vector<string>& names) {
+      for (size_t i = 0; i < tables.size(); ++i) {
+        const Schema& sc = tables[i]->GetSchema();
+        for (size_t c = 0; c < sc.ColumnCount(); ++c) {
+          pair_columns.push_back(sc.GetColumn(c));
+          pair_columns.back().Name().schema = names[i];
+        }
+      }
+    };
+    load_inner_tables();
+    load_outer_tables();
+    if (inner_tables.size() == inner_table_names.size() &&
+        outer_tables.size() == outer_names.size()) {
+      add_columns(inner_tables, inner_rel_names);
+      add_columns(outer_tables, {outer_names.begin(), outer_names.end()});
+      const Schema pair_schema("", std::move(pair_columns));
+      const ScopedActiveRewriteSchema guard(&pair_schema);
+      if (!rg::all_of(sub_conjs, [](const Expr& c) {
+            const auto is_col = [](const Expr& e) {
+              return e && e->Type() == TT::kColumnValue;
+            };
+            // Column equalities become join keys, checked by type below.
+            if (c && c->Type() == TT::kBinaryExp &&
+                c->AsBinaryExpression().Op() == BO::kEquals &&
+                is_col(c->AsBinaryExpression().Left()) &&
+                is_col(c->AsBinaryExpression().Right())) {
+              return true;
+            }
+            return !ContainsVolatileCall(c) &&
+                   ExpressionCannotThrowForPlanner(c);
+          })) {
+        return false;
+      }
     }
     bool correlated = false;
     bool has_correlated_equi = false;
