@@ -2010,6 +2010,12 @@ entry:
         "tinylamb_win_daba_range_u",
         "tinylamb_win_daba_whole",
         "tinylamb_win_daba_bounded",
+        "tinylamb_win_rows_count",
+        "tinylamb_win_rows_count_null",
+        "tinylamb_win_rows_sum",
+        "tinylamb_win_rows_sum_null",
+        "tinylamb_win_rows_avg",
+        "tinylamb_win_rows_avg_null",
     )
     win_ir = "".join(
         f"define i64 @{name}(ptr %0) {{\n  ret i64 0\n}}\n"
@@ -2028,7 +2034,7 @@ entry:
     self.assertEqual(m_ht_no_pf["ht_probe_prefetch_req_fns"], 1)
     self.assertEqual(m_ht_no_pf["ht_probe_prefetch_fns"], 0)
     self.assertTrue(m_win["is_window_stage_module"])
-    self.assertEqual(m_win["window_stage_fns"], 8)
+    self.assertEqual(m_win["window_stage_fns"], len(win_names))
 
     with tempfile.TemporaryDirectory() as td:
       d = Path(td)

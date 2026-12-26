@@ -137,7 +137,8 @@ _ENCODED_READ_FN_RE = re.compile(
     r"dict_filter_u16_u32|dict_probe|forbp_unpack_fl|rowref_gather))$"
 )
 _WINDOW_STAGE_FN_RE = re.compile(
-    r"^tinylamb_win_(?:boundary_mask|rank|nav|rows_invertible|"
+    r"^tinylamb_win_(?:boundary_mask|rank|nav|"
+    r"rows_(?:count|sum|avg)(?:_null)?|"
     r"(?:double|daba)_(?:rows_u|range_u|whole|bounded))$"
 )
 _SORT_STAGE_FN_RE = re.compile(
