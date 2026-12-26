@@ -55,6 +55,7 @@
 #include "common/memory_budget.hpp"
 #include "common/platform/process.hpp"
 #include "common/random_string.hpp"
+#include "common/scope_exit.hpp"
 #include "common/status_or.hpp"
 #include "common/test_util.hpp"
 #include "common/unwind_guard.hpp"
@@ -7726,6 +7727,140 @@ TEST_F(DatabaseExtraTest,
                         Database::Create(path));
   EXPECT_TRUE(reopened->ExportSharedCeFeedback().template_entries.empty());
   reopened->DeleteAll();
+}
+
+TEST_F(DatabaseExtraTest, CeFeedbackUniqueTempFilesCleanedByAllDatabasePaths) {
+  auto touch = [](const std::string& p, std::string_view data = "tmp") {
+    std::ofstream out(p, std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(out.good()) << p;
+    out.write(data.data(), static_cast<std::streamsize>(data.size()));
+    ASSERT_TRUE(out.good()) << p;
+  };
+  const std::filesystem::path dir =
+      std::filesystem::temp_directory_path() /
+      ("tinylamb_cefb_cleanup_w9_" + RandomString(12));
+  ASSERT_TRUE(std::filesystem::create_directories(dir));
+  const ScopeExit cleanup_dir([&] {
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+  });
+
+  // 1. Database::Create corrupt recovery removes unique
+  // .db.cefb.tmp.<pid>.<seq>.
+  {
+    const std::string base = (dir / "corrupt_rec").string();
+    {
+      ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                            Database::Create(base));
+      ASSERT_SUCCESS(
+          db->WriteCheckpoint(/*allow_auto_compaction=*/false).GetStatus());
+    }
+    const std::string cefb = base + ".db.cefb";
+    const std::string legacy_tmp = cefb + ".tmp";
+    const std::string uniq_tmp = cefb + ".tmp.12345.0";
+    const std::string other_tmp = (dir / "other.db.cefb.tmp.12345.0").string();
+    touch(cefb, "TLCEFB99bad");
+    touch(legacy_tmp);
+    touch(uniq_tmp);
+    touch(other_tmp);
+
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, reopened,
+                          Database::Create(base));
+
+    EXPECT_FALSE(std::filesystem::exists(cefb));
+    EXPECT_FALSE(std::filesystem::exists(legacy_tmp));
+    EXPECT_FALSE(std::filesystem::exists(uniq_tmp));
+    EXPECT_TRUE(std::filesystem::exists(other_tmp));
+    std::filesystem::remove(other_tmp);
+    EXPECT_SUCCESS(reopened->TryDeleteAll());
+  }
+
+  // 2. Database::TryDeleteAll removes both .db.cefb.tmp.* and .cefb.tmp.*.
+  {
+    const std::string base = (dir / "try_del").string();
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(base));
+    const std::string db_tmp = base + ".db.cefb.tmp.999.1";
+    const std::string bare_tmp = base + ".cefb.tmp.999.2";
+    const std::string bare_cefb = base + ".cefb";
+    touch(db_tmp);
+    touch(bare_tmp);
+    touch(bare_cefb);
+
+    EXPECT_SUCCESS(db->TryDeleteAll());
+
+    EXPECT_FALSE(std::filesystem::exists(db_tmp));
+    EXPECT_FALSE(std::filesystem::exists(bare_tmp));
+    EXPECT_FALSE(std::filesystem::exists(bare_cefb));
+  }
+
+  // 3. RemoveCompanionStorageFiles & RemoveCreatedDatabaseFiles cover both
+  // forms.
+  {
+    const std::string base = (dir / "reg_del").string();
+    const std::string db_tmp = base + ".db.cefb.tmp.42.7";
+    const std::string bare_tmp = base + ".cefb.tmp.42.8";
+    const std::string db_cefb = base + ".db.cefb";
+    touch(db_tmp);
+    touch(bare_tmp);
+    touch(db_cefb);
+    database_files::RegisterCreated(base);
+
+    Database::RemoveCreatedDatabaseFiles(
+        std::unordered_set<std::string>{prefix_});
+
+    EXPECT_FALSE(std::filesystem::exists(db_tmp));
+    EXPECT_FALSE(std::filesystem::exists(bare_tmp));
+    EXPECT_FALSE(std::filesystem::exists(db_cefb));
+
+    const std::string comp_tmp = base + ".db.cefb.tmp.77.0";
+    touch(comp_tmp);
+    EXPECT_TRUE(database_files::RemoveCompanionStorageFiles(base + ".db"));
+    EXPECT_FALSE(std::filesystem::exists(comp_tmp));
+  }
+
+  // 4. PersistSharedCeFeedback empty-sidecar removal cleans stale
+  // .tmp.<pid>.<seq>.
+  {
+    const std::string base = (dir / "empty_persist").string();
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(base));
+    page_id_t pid = 0;
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(
+          Table, t,
+          db->CreateTable(ctx,
+                          Schema("ep_t", {Column("id", ValueType::kInt64)})));
+      pid = t.FirstPageId();
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+    Database::SharedCeFeedbackSnapshot snap;
+    snap.has_schema_epoch = true;
+    snap.schema_epoch = db->SchemaEpoch();
+    snap.table_metas.push_back(Database::SharedCeFeedbackTableMeta{
+        .table = "ep_t",
+        .first_pid = pid,
+        .layout_epoch = db->TableLayoutEpoch(pid),
+        .stats_epoch = db->TableStatsEpoch("ep_t"),
+        .analyzed_at_ms = db->TablePersistedAnalyzedAtMs("ep_t")});
+    snap.template_entries.push_back(
+        Database::SharedCeFeedbackTemplateEntry{.plan_signature = 1,
+                                                .layout_generation = 1,
+                                                .log_ratio_ema = 1.0,
+                                                .sample_count = 1,
+                                                .tables = {"ep_t"}});
+    db->MergeSharedCeFeedback(snap);
+    ASSERT_EQ(db->ExportSharedCeFeedback().template_entries.size(), 1U);
+    db->ClearSharedCeFeedback();
+    const std::string uniq_tmp = base + ".db.cefb.tmp.555.3";
+    touch(uniq_tmp);
+
+    EXPECT_SUCCESS(db->PersistSharedCeFeedback());
+
+    EXPECT_FALSE(std::filesystem::exists(uniq_tmp));
+    EXPECT_SUCCESS(db->TryDeleteAll());
+  }
 }
 
 }  // namespace tinylamb

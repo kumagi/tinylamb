@@ -77,10 +77,10 @@ bool IsCompanionFilenameForStem(std::string_view fname, std::string_view stem) {
     return false;
   }
   const std::string_view rest = fname.substr(stem.size());
-  return rest == ".tlcs" || rest.starts_with(".blocks.") ||
-         rest.starts_with(".lsm.") || rest.starts_with(".blob.") ||
-         rest.starts_with(".vsplit.") || rest.starts_with(".hnsw.") ||
-         rest.starts_with(".tlcs.");
+  return rest == ".tlcs" || rest == ".cefb" || rest.starts_with(".cefb.tmp") ||
+         rest.starts_with(".blocks.") || rest.starts_with(".lsm.") ||
+         rest.starts_with(".blob.") || rest.starts_with(".vsplit.") ||
+         rest.starts_with(".hnsw.") || rest.starts_with(".tlcs.");
 }
 
 }  // namespace
@@ -120,6 +120,17 @@ bool RemoveCompanionStorageFiles(const std::string& db_file_path) {
                                  return IsCompanionFilenameForStem(fname, stem);
                                });
   return all_ok && scan_ok;
+}
+
+bool RemoveCeFeedbackTempFiles(const std::string& cefb_path) {
+  if (cefb_path.empty()) {
+    return true;
+  }
+  const std::filesystem::path p(cefb_path);
+  const std::string tmp_prefix = p.filename().string() + ".tmp";
+  return RemoveMatchingFilesInDir(
+      ParentOrDot(p), 3, "RemoveCeFeedbackTempFiles",
+      [&](std::string_view fname) { return fname.starts_with(tmp_prefix); });
 }
 }  // namespace database_files
 

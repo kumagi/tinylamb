@@ -33,6 +33,7 @@
 #include "query/googlesql_ast_visitor.hpp"
 #include "query/googlesql_frontend.hpp"
 #include "query/plan_cache.hpp"
+#include "query/scoped_db_fuzzer_util.hpp"
 #include "query/sql_engine.hpp"
 #include "query/sql_engine_internal.hpp"
 #include "query/sql_template.hpp"
@@ -11350,6 +11351,30 @@ TEST_F(SqlEngineExtraTest,
     EXPECT_EQ(rows_scaled.size(), 4U);
     ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
   }
+}
+
+TEST_F(SqlEngineExtraTest, ScopedDbRemoveDbFilesCleansUniqueCeFeedbackTemps) {
+  std::string db_tmp;
+  std::string bare_tmp;
+  std::string bare_cefb;
+  {
+    ScopedDb scoped("w9_cefb_tmp_");
+    db_tmp = scoped.name() + ".db.cefb.tmp.24680.3";
+    bare_tmp = scoped.name() + ".cefb.tmp.24680.4";
+    bare_cefb = scoped.name() + ".cefb";
+    // Simulate a failed reopen / release where db_ is null so ~ScopedDb relies
+    // solely on RemoveDbFiles() rather than Database::DeleteAll().
+    scoped.Close();
+    for (const std::string& p : {db_tmp, bare_tmp, bare_cefb}) {
+      std::ofstream out(p, std::ios::binary | std::ios::trunc);
+      ASSERT_TRUE(out.good()) << p;
+      out << "stale";
+    }
+  }
+
+  EXPECT_FALSE(std::filesystem::exists(db_tmp));
+  EXPECT_FALSE(std::filesystem::exists(bare_tmp));
+  EXPECT_FALSE(std::filesystem::exists(bare_cefb));
 }
 
 }  // namespace tinylamb

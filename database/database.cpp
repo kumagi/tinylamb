@@ -1050,7 +1050,7 @@ StatusOr<std::unique_ptr<Database>> Database::Create(std::string_view dbname,
         CeFeedbackPathForDb(database->storage_->DBName());
     if (!cefb_path.empty()) {
       RemoveSilent(cefb_path);
-      RemoveSilent(cefb_path + ".tmp");
+      std::ignore = database_files::RemoveCeFeedbackTempFiles(cefb_path);
     }
     database->ClearSharedCeFeedback();
   }
@@ -8969,8 +8969,7 @@ Status Database::PersistSharedCeFeedback() {
       return Err(StatusCode::kIOError,
                  "failed to remove empty CE feedback sidecar: " + ec.message());
     }
-    std::error_code tmp_ec;
-    std::filesystem::remove(path + ".tmp", tmp_ec);
+    std::ignore = database_files::RemoveCeFeedbackTempFiles(path);
     mark_persisted();
     return Status::kSuccess;
   }

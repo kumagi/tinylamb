@@ -175,7 +175,8 @@ class ScopedDb {
         const std::string fname = it->path().filename().string();
         if (fname.starts_with(base + ".blocks.") ||
             fname.starts_with(base + ".lsm.") ||
-            fname.starts_with(base + ".tlcs")) {
+            fname.starts_with(base + ".tlcs") || fname == base + ".cefb" ||
+            fname.starts_with(base + ".cefb.tmp")) {
           std::filesystem::remove(it->path(), remove_ec);
         }
       }
