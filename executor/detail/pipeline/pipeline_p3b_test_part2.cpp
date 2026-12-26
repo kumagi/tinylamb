@@ -22132,13 +22132,14 @@ TEST(PipelineP3bTest, SortAndDistinctShareOpBudgetAcrossSkewedWorkers) {
 
   std::vector<Row> worker0_rows;
   std::vector<Row> worker1_rows;
-  // ~2000 rows per worker fits individually under 256 KiB but exceeds it
-  // combined even with the tighter 8 KiB op-budget refill chunk.
-  worker0_rows.reserve(2000);
-  worker1_rows.reserve(2000);
-  for (int64_t i = 0; i < 2000; ++i) {
+  // With R17 CompactState (~42 B/row for two INT64 keys vs ~100 B/row for
+  // materialized Rows), ~4000 rows per worker fits under 256 KiB individually
+  // but exceeds it combined even with the tighter op-budget refill chunk.
+  worker0_rows.reserve(4000);
+  worker1_rows.reserve(4000);
+  for (int64_t i = 0; i < 4000; ++i) {
     worker0_rows.emplace_back(std::vector<Value>{Value(i), Value(i)});
-    worker1_rows.emplace_back(std::vector<Value>{Value(2000 + i), Value(i)});
+    worker1_rows.emplace_back(std::vector<Value>{Value(4000 + i), Value(i)});
   }
   {
     const TestKnobsGuard knobs(kOpBudget);

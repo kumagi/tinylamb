@@ -16,6 +16,7 @@
 #include "executor/detail/pipeline/ooc_common.hpp"
 #include "executor/detail/pipeline/ooc_sinks.hpp"
 #include "executor/detail/pipeline/pipeline_ops.hpp"
+#include "expression/column_value.hpp"
 #include "expression/tier_c0.hpp"
 
 namespace tinylamb {
@@ -2285,6 +2286,51 @@ Status SpillRowsToPartitioner(PipelineContext* ctx, RecursivePartitioner* part,
   return Status::kSuccess;
 }
 
+bool BuildDistinctGroupAggKeys(const Schema& input_schema,
+                               const SlotVec& key_cols,
+                               const ExprVec& distinct_on_exprs,
+                               bool preserve_input_order, ExprVec* out_keys) {
+  if (preserve_input_order || !distinct_on_exprs.empty()) {
+    return false;
+  }
+  const size_t ncols = input_schema.ColumnCount();
+  if (ncols == 0 || ncols > 16) {
+    return false;
+  }
+  if (!key_cols.empty()) {
+    std::vector<uint8_t> covered(ncols, 0);
+    for (const slot_t slot : key_cols) {
+      if (slot >= ncols) return false;
+      covered[slot] = 1;
+    }
+    if (!std::ranges::all_of(covered, [](uint8_t v) { return v != 0; })) {
+      return false;
+    }
+  }
+  out_keys->clear();
+  out_keys->reserve(ncols);
+  for (size_t c = 0; c < ncols; ++c) {
+    const Column& col = input_schema.GetColumn(c);
+    if (col.Name().name.empty() || col.GetCollation() != 0 || col.IsVector()) {
+      return false;
+    }
+    const ValueType vt = col.Type();
+    if (vt != ValueType::kInt64 && vt != ValueType::kDate &&
+        vt != ValueType::kTime && vt != ValueType::kDouble &&
+        vt != ValueType::kVarChar && vt != ValueType::kBytes &&
+        vt != ValueType::kTimestamp && vt != ValueType::kDatetime &&
+        vt != ValueType::kInterval && vt != ValueType::kNumeric &&
+        vt != ValueType::kNull) {
+      return false;
+    }
+    if (input_schema.Offset(col.Name()) != static_cast<int>(c)) {
+      return false;
+    }
+    out_keys->push_back(ColumnValueExp(col.Name()));
+  }
+  return true;
+}
+
 }  // namespace
 
 OocDistinctSink::OocDistinctSink(Schema input_schema, SlotVec key_cols,
@@ -2294,7 +2340,22 @@ OocDistinctSink::OocDistinctSink(Schema input_schema, SlotVec key_cols,
       key_cols_(std::move(key_cols)),
       label_(std::move(label)),
       distinct_on_exprs_(std::move(distinct_on_exprs)),
-      preserve_input_order_(preserve_input_order) {}
+      preserve_input_order_(preserve_input_order) {
+  ExprVec group_keys;
+  if (BuildDistinctGroupAggKeys(input_schema_, key_cols_, distinct_on_exprs_,
+                                preserve_input_order_, &group_keys)) {
+    group_agg_ = std::make_unique<OocGroupAggSink>(
+        input_schema_, std::move(group_keys),
+        std::vector<const AggregateExpression*>{}, input_schema_, label_);
+  }
+}
+
+size_t OocDistinctSink::PreferredGrantBytes(size_t workers) const {
+  if (group_agg_ != nullptr) {
+    return group_agg_->PreferredGrantBytes(workers);
+  }
+  return PipelineSink::PreferredGrantBytes(workers);
+}
 
 std::optional<PartitionChainParticipant>
 OocDistinctSink::DescribePartitionChainParticipant(
@@ -2339,6 +2400,7 @@ OocDistinctSink::DescribePartitionChainParticipant(
 }
 
 OocDistinctSink::~OocDistinctSink() {
+  group_agg_.reset();
   for (WorkerState& w : workers_) {
     w.partitioner.reset();
     SharedOpBudgetLease lease{&shared_mem_bytes_, &w.op_credit_bytes,
@@ -2370,6 +2432,12 @@ Status OocDistinctSink::SpillRow(RecursivePartitioner& partitioner, Row row,
 }
 
 Status OocDistinctSink::Init(PipelineContext* ctx, size_t worker_count) {
+  if (group_agg_ != nullptr) {
+    group_agg_finalized_ = false;
+    worker_count_ = std::max<size_t>(1, worker_count);
+    combined_ = false;
+    return group_agg_->Init(ctx, worker_count_);
+  }
   consumer_guard_.emplace(&ctx->grant);
   budget_bytes_ = ctx->OperatorBudgetBytes();
   worker_count_ = std::max<size_t>(1, worker_count);
@@ -2407,6 +2475,9 @@ void OocDistinctSink::EnsureWorkerInitialized(PipelineContext* ctx,
 }
 
 Status OocDistinctSink::OnSpillRequested(PipelineContext* ctx) {
+  if (group_agg_ != nullptr) {
+    return group_agg_->OnSpillRequested(ctx);
+  }
   for (size_t i = 0; i < workers_.size(); ++i) {
     RETURN_IF_FAIL(OnSpillRequested(ctx, i));
   }
@@ -2415,6 +2486,9 @@ Status OocDistinctSink::OnSpillRequested(PipelineContext* ctx) {
 
 Status OocDistinctSink::OnSpillRequested(PipelineContext* ctx,
                                          size_t worker_id) {
+  if (group_agg_ != nullptr) {
+    return group_agg_->OnSpillRequested(ctx, worker_id);
+  }
   if (worker_id >= workers_.size() || !workers_[worker_id].initialized) {
     return Status::kSuccess;
   }
@@ -2432,6 +2506,11 @@ Status OocDistinctSink::OnSpillRequested(PipelineContext* ctx,
 }
 
 Status OocDistinctSink::Combine(PipelineContext* ctx) {
+  if (group_agg_ != nullptr) {
+    if (combined_) return Status::kSuccess;
+    combined_ = true;
+    return group_agg_->Combine(ctx);
+  }
   if (combined_) {
     return Status::kSuccess;
   }
@@ -2505,6 +2584,9 @@ Status OocDistinctSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
                                     const TileView& input) {
   if (input.Empty()) {
     return Status::kSuccess;
+  }
+  if (group_agg_ != nullptr) {
+    return group_agg_->ConsumeTile(ctx, worker_id, input);
   }
   RETURN_IF_FAIL(CheckOocCancel(ctx));
   if (worker_id >= workers_.size()) {
@@ -2631,6 +2713,10 @@ Status OocDistinctSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
 
 StatusOr<std::shared_ptr<PipelineSource>> OocDistinctSink::Finalize(
     PipelineContext* ctx) {
+  if (group_agg_ != nullptr) {
+    group_agg_finalized_ = true;
+    return group_agg_->Finalize(ctx);
+  }
   if (!combined_) {
     RETURN_IF_FAIL(Combine(ctx));
   }
@@ -2894,7 +2980,11 @@ StatusOr<std::shared_ptr<PipelineSource>> OocDistinctSink::Finalize(
 }
 
 void OocDistinctSink::DumpExplain(std::ostream& out, int indent) const {
-  out << Pad(indent) << "HashDistinct\n";
+  out << Pad(indent) << "HashDistinct";
+  if (group_agg_ != nullptr && group_agg_finalized_) {
+    out << " [r17_group_agg=true]";
+  }
+  out << "\n";
 }
 
 }  // namespace tinylamb

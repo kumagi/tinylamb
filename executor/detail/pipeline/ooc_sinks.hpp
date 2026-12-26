@@ -185,6 +185,8 @@ class OocSortSink final : public PipelineSink {
   std::atomic<uint64_t> batch_fence_skipped_rows_{0};
 };
 
+class OocGroupAggSink;
+
 class OocDistinctSink final : public PipelineSink {
  public:
   OocDistinctSink(Schema input_schema, std::vector<slot_t> key_cols = {},
@@ -206,6 +208,10 @@ class OocDistinctSink final : public PipelineSink {
     return size_t{256} << 10;
   }
   [[nodiscard]] size_t WorkerCount() const noexcept { return worker_count_; }
+  [[nodiscard]] bool UsingGroupAgg() const noexcept {
+    return group_agg_ != nullptr;
+  }
+  [[nodiscard]] size_t PreferredGrantBytes(size_t workers) const override;
   Status Init(PipelineContext* ctx, size_t worker_count) override;
   Status ConsumeTile(PipelineContext* ctx, size_t worker_id,
                      const TileView& input) override;
@@ -269,6 +275,10 @@ class OocDistinctSink final : public PipelineSink {
   std::atomic<size_t> shared_mem_bytes_{0};
   bool combined_{false};
   std::vector<WorkerState> workers_;
+  // R17: full-row unordered DISTINCT delegates to zero-aggregate
+  // OocGroupAggSink (columnar/JIT hashing + OOC spill).
+  std::unique_ptr<OocGroupAggSink> group_agg_;
+  bool group_agg_finalized_{false};
 };
 
 class PipelineGroupTable {
