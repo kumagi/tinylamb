@@ -24317,4 +24317,94 @@ TEST(JitTest, EncodedStageRecordsStageOptStats) {
   EXPECT_EQ(body.find("\"pow2_hints\":0"), std::string::npos) << body;
 }
 
+TEST(JitTest, EncodedStageDefaultsTierAAndVectorizesMultiConjunctFastLanes) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using K = LambScalar::Kind;
+  using BO = BinaryOperation;
+  using EK = StageProgram::EncodedReadKind;
+  constexpr size_t kRows = 1003;
+  std::vector<uint64_t> d0(1024, 0), d1(1024, 0), d2(1024, 0);
+  for (size_t i = 0; i < kRows; ++i) {
+    d0[i] = (i * 19U + 1U) % 10000U;
+    d1[i] = i % 16U;
+    d2[i] = (i * 13U + 5U) % 1000U;
+  }
+  std::vector<uint8_t> p0(fastlanes::TileByteSize(14));
+  std::vector<uint8_t> p1(fastlanes::TileByteSize(4));
+  std::vector<uint8_t> p2(fastlanes::TileByteSize(10));
+  fastlanes::PackTile1024U64(d0.data(), 14, p0.data());
+  fastlanes::PackTile1024U64(d1.data(), 4, p1.data());
+  fastlanes::PackTile1024U64(d2.data(), 10, p2.data());
+
+  // c0 >= l0 AND c0 < l1 AND c1 < l2 AND c2 >= l3 (scan_filter_agg shape).
+  LambScalar prog({{K::kInput, 0, 0, BO::kAdd, ValueType::kInt64},
+                   {K::kInput, 1, 0, BO::kAdd, ValueType::kInt64},
+                   {K::kInput, 2, 0, BO::kAdd, ValueType::kInt64},
+                   {K::kFrameSlot, 0, 0, BO::kAdd, ValueType::kInt64},
+                   {K::kFrameSlot, 1, 0, BO::kAdd, ValueType::kInt64},
+                   {K::kFrameSlot, 2, 0, BO::kAdd, ValueType::kInt64},
+                   {K::kFrameSlot, 3, 0, BO::kAdd, ValueType::kInt64},
+                   {K::kBinary, 0, 3, BO::kGreaterThanEquals, ValueType::kInt64},
+                   {K::kBinary, 0, 4, BO::kLessThan, ValueType::kInt64},
+                   {K::kBinary, 1, 5, BO::kLessThan, ValueType::kInt64},
+                   {K::kBinary, 2, 6, BO::kGreaterThanEquals, ValueType::kInt64},
+                   {K::kBinary, 7, 8, BO::kAnd, ValueType::kInt64},
+                   {K::kBinary, 11, 9, BO::kAnd, ValueType::kInt64},
+                   {K::kBinary, 12, 10, BO::kAnd, ValueType::kInt64}});
+  prog.SyncSlotCounts();
+  const std::array<StageProgram::EncodedReadSpec, 3> specs{{
+      {.kind = EK::kForBp,
+       .width_spec = 14,
+       .fastlanes = true,
+       .unit_stride = true,
+       .zero_first_row = true},
+      {.kind = EK::kForBp,
+       .width_spec = 4,
+       .fastlanes = true,
+       .unit_stride = true,
+       .zero_first_row = true},
+      {.kind = EK::kForBp,
+       .width_spec = 10,
+       .fastlanes = true,
+       .unit_stride = true,
+       .zero_first_row = true},
+  }};
+  const std::array<EncodedColRuntime, 3> cols{{
+      {.data = p0.data(), .param0 = 0, .param1 = 1, .phys_rows = kRows},
+      {.data = p1.data(), .param0 = 0, .param1 = 1, .phys_rows = kRows},
+      {.data = p2.data(), .param0 = 0, .param1 = 1, .phys_rows = kRows},
+  }};
+  const std::array<int64_t, 4> lits{2000, 8000, 12, 10};
+
+  (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
+  IrDumpCapture dump;
+  const auto stg = JitEncodedStage::Compile(prog, specs, /*is_filter=*/true);
+  ASSERT_TRUE(stg.has_value());
+  EXPECT_TRUE(JitEncodedStage::Lookup(prog, specs, /*is_filter=*/true)
+                  .has_value());
+  std::vector<uint32_t> got(kRows), want(kRows);
+  size_t got_n = 0, want_n = 0;
+  ASSERT_TRUE(stg->Run(cols, lits.data(), nullptr, kRows, got.data(), nullptr,
+                       nullptr, &got_n));
+  ASSERT_TRUE(ExecuteEncodedStageTierC0(prog, specs, cols, lits.data(), nullptr,
+                                        kRows, true, want.data(), nullptr,
+                                        nullptr, &want_n));
+  got.resize(got_n);
+  want.resize(want_n);
+  EXPECT_EQ(got, want);
+  EXPECT_GT(got_n, 0U);
+  jit_detail::FlushJitStatsForTest();
+  const auto stats_path =
+      dump.dir / ("jit_stats-" + std::to_string(platform::GetPid()) + ".json");
+  std::ifstream ifs(stats_path);
+  const std::string stats((std::istreambuf_iterator<char>(ifs)),
+                          std::istreambuf_iterator<char>());
+  EXPECT_NE(stats.find("\"tier\":\"A\""), std::string::npos) << stats;
+  const auto lls = dump.ReadMatching("tinylamb_encoded_stage-", ".ll");
+  ASSERT_FALSE(lls.empty());
+  EXPECT_EQ(lls.back().find("tinylamb_enc_conj_0"), std::string::npos)
+      << lls.back();
+  EXPECT_NE(lls.back().find(" x i32>"), std::string::npos) << lls.back();
+}
+
 }  // namespace tinylamb

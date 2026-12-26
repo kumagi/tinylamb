@@ -9247,7 +9247,8 @@ void EmitCompressStore(IrUnit& u, LFn* fn, Val* vec, Val* dst_base, Val* cursor,
   };
   const bool has_avx512f = has_feat("+avx512f");
   const bool has_avx512vl = has_feat("+avx512vl");
-  if (has_avx512f && ((is_64 && width == 8U) || has_avx512vl) &&
+  if (has_avx512f &&
+      ((is_64 ? width == 8U : width == 16U) || has_avx512vl) &&
       ((!is_64 && width >= 4U) || (is_64 && width >= 2U))) {
     // Register-dest `vpcompress{d,q} reg{k1}{z}, reg` + unaligned vector store
     // avoids memory-dest `vpcompress` microcode stalls on Ice Lake-class CPUs.
@@ -10388,8 +10389,11 @@ Val* EmitAppendRows(IrUnit& u, LFn* fn, Val* keep, Val* first_row,
   }
   Ty* mask_ty = u.b.getIntNTy(width);
   Val* mask = u.b.CreateBitCast(keep, mask_ty);
-  if (width <= 8U) {
-    llvm::SmallVector<llvm::Constant*, 8> ramp;
+  const bool use_compress =
+      width <= 8U ||
+      (width == 16U && target_features.find("+avx512f") != string_view::npos);
+  if (use_compress) {
+    llvm::SmallVector<llvm::Constant*, 16> ramp;
     for (unsigned k = 0; k < width; ++k) ramp.push_back(u.I32(k));
     Val* rows =
         u.Add(u.b.CreateVectorSplat(width, u.b.CreateTrunc(first_row, u.i32)),
@@ -26368,6 +26372,226 @@ bool CodegenBuilder::EmitEncodedStage(
   vector<uint32_t> full_order(program.code.size());
   std::iota(full_order.begin(), full_order.end(), uint32_t{0});
 
+  // C4: `<W x i64>` lanes when every column in `order` reads contiguously and
+  // every op has a trap-free vector form; narrower lanes when ranges allow it.
+  const auto host_feats = jit_detail::TryGetHostTargetFeaturesLE();
+  const unsigned w64 =
+      host_feats ? jit_detail::SimdLaneWidth64(
+                       *host_feats, jit_detail::PreferJitVectorWidth())
+                 : 1U;
+  auto is_order_simd_ok = [&](span<const uint32_t> order) -> bool {
+    if (single_rle || w64 < 2U) return false;
+    for (const uint32_t id : order) {
+      const auto& ins = program.code[id];
+      if (ins.type == ValueType::kDouble) return false;
+      using K = LambScalar::Kind;
+      switch (ins.kind) {
+        case K::kInput: {
+          const auto& s = read_specs[ins.lhs];
+          if (s.is_f64 || s.has_nulls) return false;
+          if (s.kind != EK::kFlat && s.kind != EK::kConst &&
+              !(s.kind == EK::kForBp &&
+                (s.fastlanes || s.width_spec == 0U ||
+                 IsByteAlignedWidth(s.width_spec)))) {
+            return false;
+          }
+          break;
+        }
+        case K::kMask:
+        case K::kImm:
+        case K::kNull:
+        case K::kFrameSlot:
+        case K::kInRange:
+        case K::kSelect:
+        case K::kCoalesce:
+          break;
+        case K::kUnary:
+          if (ins.unary == UO::kMinus) return false;
+          break;
+        case K::kBinary:
+          if (!IsComparison(ins.op) && !LambScalar::IsLogical(ins.op) &&
+              ins.op != BO::kAdd && ins.op != BO::kSubtract &&
+              ins.op != BO::kMultiply) {
+            return false;
+          }
+          break;
+        default:
+          return false;
+      }
+    }
+    return true;
+  };
+  auto pick_narrow = [&](span<const uint32_t> order, int64_t* lo_out,
+                         int64_t* hi_out) -> LaneShape {
+    LaneShape narrow{.checked = false};
+    *lo_out = 0;
+    *hi_out = 0;
+    if (order.size() > 48U || !host_feats) return narrow;
+    unsigned add_sub = 0;
+    unsigned col_bits = 8U;
+    bool fits = true;
+    bool any_fl = false;
+    bool any_flat = false;
+    for (const uint32_t id : order) {
+      const auto& ins = program.code[id];
+      if (ins.kind == LambScalar::Kind::kBinary) {
+        fits &= ins.op != BO::kMultiply;
+        add_sub += ins.op == BO::kAdd || ins.op == BO::kSubtract;
+      }
+      if (ins.kind != LambScalar::Kind::kInput) continue;
+      const auto& s = read_specs[ins.lhs];
+      unsigned need = 0U;
+      if (s.kind == EK::kForBp && s.fastlanes) {
+        any_fl = true;
+        fits &= s.width_spec >= 1U && s.width_spec <= 31U;
+        need = s.width_spec + 1U;
+      } else if (s.kind == EK::kForBp) {
+        need = s.width_spec;
+      } else if (s.kind == EK::kFlat) {
+        any_flat = true;
+        const auto* f = id < opt.facts.size() ? &opt.facts[id] : nullptr;
+        fits &= f != nullptr && f->range_strength != FactStrength::kNone &&
+                f->narrow_signed_bits != 0U;
+        need = f != nullptr ? f->narrow_signed_bits : 64U;
+      }
+      col_bits = std::max(col_bits, need);
+    }
+    if (any_fl) col_bits = std::max(col_bits, 16U);
+    const auto scale = static_cast<int64_t>(add_sub + 1U);
+    auto try_lane = [&](unsigned bits, int64_t lo, int64_t hi) {
+      if (narrow.elem != nullptr || !fits || col_bits > bits || add_sub > 3U)
+        return;
+      for (const uint32_t id : order) {
+        const auto& ins = program.code[id];
+        if (ins.kind != LambScalar::Kind::kImm) continue;
+        const int64_t v = program.imm_words[ins.lhs];
+        if (v < lo / scale || v > hi / scale) return;
+      }
+      unsigned w = jit_detail::SimdLaneWidthForBits(
+          *host_feats, static_cast<uint8_t>(bits),
+          jit_detail::PreferJitVectorWidth());
+      if (any_fl) w = std::min(w, 32U);
+      if (w <= w64 || w > 64U) return;
+      narrow.width = w;
+      narrow.elem = u.b.getIntNTy(bits);
+      narrow.is_unsigned = lo == 0;
+      *lo_out = lo / scale;
+      *hi_out = hi / scale;
+    };
+    // For FastLanes filters, prefer native 32-bit lanes (`<8 x i32>` AVX2 /
+    // `<16 x i32>` AVX-512) matching the transposed decode & compress-store.
+    if (is_filter && any_fl) try_lane(32U, INT32_MIN, INT32_MAX);
+    if (add_sub == 0U && !any_flat) try_lane(8U, 0, UINT8_MAX);
+    if (add_sub == 0U) try_lane(8U, INT8_MIN, INT8_MAX);
+    try_lane(16U, INT16_MIN, INT16_MAX);
+    try_lane(32U, INT32_MIN, INT32_MAX);
+    return narrow;
+  };
+  auto emit_simd_range = [&](const Binding& b, Val* begin, Val* end,
+                             Val* cursor, uint32_t root,
+                             const LaneShape& narrow, int64_t lane_lo,
+                             int64_t lane_hi, LFn* narrow_fn,
+                             const std::string& pfx)
+      -> std::pair<Val*, std::pair<Val*, Val*>> {
+    Val* start = begin;
+    std::pair<Val*, Val*> at{cursor, u.I64(0)};
+    BB* narrow_bb = nullptr;
+    BB* join_bb = nullptr;
+    Val* narrow_end = nullptr;
+    Val* narrow_out = nullptr;
+    if (narrow.elem != nullptr) {
+      Val* ok = BTrue(u);
+      auto require = [&](Val* v) {
+        ok = u.And(ok, u.Not(EmitOutside(u, v, lane_lo, lane_hi)));
+      };
+      for (size_t c = 0; c < read_specs.size(); ++c) {
+        const auto& s = read_specs[c];
+        const Column& h = b.col[c];
+        if (!b.needed[c]) continue;
+        if (s.kind == EK::kConst && !s.const_is_null) require(h.param0);
+        if (s.kind != EK::kForBp) continue;
+        if (s.fastlanes) {
+          ok = u.And(ok, u.Eq(u.And(u.Add(h.first_row, begin),
+                                    u.I64(narrow.width - 1U)),
+                              u.I64(0)));
+        }
+        const uint64_t max_code =
+            s.width_spec == 0U ? 0U : (uint64_t{1} << s.width_spec) - 1U;
+        auto [reach, ovf] =
+            EmitOvf(u, Intr::umul_with_overflow, u.I64(max_code), h.param1);
+        auto [top, top_ovf] =
+            EmitOvf(u, Intr::sadd_with_overflow, h.param0, reach);
+        ok = u.And(ok, u.And(u.Not(u.Or(ovf, top_ovf)),
+                             u.Ule(reach, u.I64(INT64_MAX))));
+        require(h.param0);
+        require(top);
+      }
+      for (Val* lit : b.lit) {
+        if (lit != nullptr) require(lit);
+      }
+      const uint64_t step = is_filter ? narrow.width : 64U;
+      Val* span_n = u.And(u.Sub(end, begin), u.I64(~(step - 1U)));
+      narrow_end = u.Add(begin, span_n);
+      ok = u.And(ok, u.Ne(span_n, u.I64(0)));
+      narrow_bb = u.BB(b.fn, pfx + ".nar");
+      join_bb = u.BB(b.fn, pfx + ".aft");
+      BB* wide_bb = u.BB(b.fn, pfx + ".wide");
+      CBr(u, ok, narrow_bb, wide_bb);
+      SetIP(u, narrow_bb);
+      if (narrow_fn != nullptr) {
+        narrow_out = u.b.CreateCall(narrow_fn, {b.fn->getArg(0), narrow_end});
+      } else {
+        const auto no = emit_rows(b, narrow, begin, narrow_end, cursor,
+                                  u.I64(0), false, false, root, pfx + ".nv");
+        narrow_out = is_filter ? no.first : narrow_end;
+      }
+      narrow_bb = u.b.GetInsertBlock();
+      Br(u, join_bb);
+      SetIP(u, wide_bb);
+    }
+    Val* aligned = BTrue(u);
+    for (size_t c = 0; c < read_specs.size(); ++c) {
+      const auto& s = read_specs[c];
+      if (b.needed[c] && s.kind == EK::kForBp && s.fastlanes &&
+          s.width_spec > 0U && s.width_spec != 32U && s.width_spec != 64U) {
+        aligned =
+            u.And(aligned, u.Eq(u.And(u.Add(b.col[c].first_row, begin),
+                                      u.I64(w64 - 1U)),
+                                u.I64(0)));
+      }
+    }
+    Val* wide_len = u.And(u.Sub(end, begin), u.I64(~uint64_t{w64 - 1U}));
+    start = u.Sel(aligned, u.Add(begin, wide_len), begin);
+    at = emit_rows(b, {.width = w64, .elem = u.i64}, begin, start, cursor,
+                   u.I64(0), false, false, root, pfx + ".v");
+    if (narrow.elem != nullptr) {
+      BB* wide_end = u.b.GetInsertBlock();
+      Br(u, join_bb);
+      SetIP(u, join_bb);
+      start = u.Phi2(u.i64, narrow_end, narrow_bb, start, wide_end);
+      at = {u.Phi2(u.i64, narrow_out, narrow_bb, at.first, wide_end),
+            u.Phi2(u.i64, u.I64(0), narrow_bb, at.second, wide_end)};
+    }
+    return {start, at};
+  };
+
+  // Fuse compact all-SIMD multi-conjunct filters (e.g. FastLanes/Flat numeric
+  // predicates over <= 4 columns) into one Path C SIMD pass instead of
+  // materializing `out_rows` between separate scalar conjunct functions.
+  const bool simd_ok = is_order_simd_ok(full_order);
+  if (!all_const && conjuncts.size() >= 2U && simd_ok &&
+      program.num_frame_slots <= 8U && program.code.size() <= 40U) {
+    vector<uint8_t> seen_col(read_specs.size(), 0);
+    size_t distinct_cols = 0;
+    for (const auto& ins : program.code) {
+      if (ins.kind == LambScalar::Kind::kInput && !seen_col[ins.lhs]) {
+        seen_col[ins.lhs] = 1;
+        ++distinct_cols;
+      }
+    }
+    if (distinct_cols <= 4U) conjuncts.clear();
+  }
+
   // Path S1/S2 + L19 vertical slicing + L5a: every pure conjunct of a filter
   // is its own noinline function hoisting only its 1-2 columns. The driver
   // runs them tile by tile, each compacting the tile's survivors in place, so
@@ -26384,13 +26608,26 @@ bool CodegenBuilder::EmitEncodedStage(
       BB* dense = u.BB(b.fn, "ec.d");
       BB* sel = u.BB(b.fn, "ec.s");
       CBr(u, u.b.CreateIsNotNull(b.sel), sel, dense);
-      for (const bool with_sel : {false, true}) {
-        SetIP(u, with_sel ? sel : dense);
-        Ret(u, emit_rows(b, scalar_shape, begin, end, out, u.I64(0), with_sel,
-                         /*in_place=*/ci > 0, conjuncts[ci],
-                         with_sel ? "ec.sl" : "ec.dl")
+      SetIP(u, dense);
+      if (ci == 0U && is_order_simd_ok(b.order)) {
+        int64_t clo = 0;
+        int64_t chi = 0;
+        const LaneShape cnarrow = pick_narrow(b.order, &clo, &chi);
+        const auto [tail, at] =
+            emit_simd_range(b, begin, end, out, conjuncts[0], cnarrow, clo, chi,
+                            nullptr, "ec");
+        Ret(u, emit_rows(b, scalar_shape, tail, end, at.first, u.I64(0), false,
+                         false, conjuncts[0], "ec.dl")
+                   .first);
+      } else {
+        Ret(u, emit_rows(b, scalar_shape, begin, end, out, u.I64(0), false,
+                         /*in_place=*/ci > 0, conjuncts[ci], "ec.dl")
                    .first);
       }
+      SetIP(u, sel);
+      Ret(u, emit_rows(b, scalar_shape, begin, end, out, u.I64(0), true,
+                       /*in_place=*/ci > 0, conjuncts[ci], "ec.sl")
+                 .first);
       close_fn(b);
       conj_fns.push_back(b.fn);
     }
@@ -26485,105 +26722,10 @@ bool CodegenBuilder::EmitEncodedStage(
                                 /*in_place=*/false, root_id, "es.sl"));
   close_fn(sel_fn);
 
-  // C4: `<W x i64>` lanes when every column reads contiguously and every op
-  // has a trap-free vector form; narrower lanes when G2 ranges allow it.
-  const auto host_feats = jit_detail::TryGetHostTargetFeaturesLE();
-  const unsigned w64 =
-      host_feats ? jit_detail::SimdLaneWidth64(*host_feats) : 1U;
-  const bool simd_ok =
-      !single_rle && w64 >= 2U &&
-      std::ranges::all_of(read_specs,
-                          [](const auto& s) {
-                            if (s.is_f64 || s.has_nulls) return false;
-                            return s.kind == EK::kFlat ||
-                                   s.kind == EK::kConst ||
-                                   (s.kind == EK::kForBp &&
-                                    (s.fastlanes || s.width_spec == 0U ||
-                                     IsByteAlignedWidth(s.width_spec)));
-                          }) &&
-      std::ranges::all_of(program.code, [](const auto& ins) {
-        if (ins.type == ValueType::kDouble) return false;
-        using K = LambScalar::Kind;
-        switch (ins.kind) {
-          case K::kMask:
-          case K::kImm:
-          case K::kNull:
-          case K::kFrameSlot:
-          case K::kInput:
-          case K::kInRange:
-          case K::kSelect:
-          case K::kCoalesce:
-            return true;
-          case K::kUnary:
-            return ins.unary != UO::kMinus;
-          case K::kBinary:
-            return IsComparison(ins.op) || LambScalar::IsLogical(ins.op) ||
-                   ins.op == BO::kAdd || ins.op == BO::kSubtract ||
-                   ins.op == BO::kMultiply;
-          default:
-            return false;
-        }
-      });
-  LaneShape narrow{.checked = false};
   int64_t lane_lo = 0;
   int64_t lane_hi = 0;
-  if (simd_ok && program.code.size() <= 48U) {
-    unsigned add_sub = 0;
-    unsigned col_bits = 8U;
-    bool fits = true;
-    bool any_fl = false;
-    bool any_flat = false;
-    for (size_t id = 0; id < program.code.size(); ++id) {
-      const auto& ins = program.code[id];
-      if (ins.kind == LambScalar::Kind::kBinary) {
-        fits &= ins.op != BO::kMultiply;
-        add_sub += ins.op == BO::kAdd || ins.op == BO::kSubtract;
-      }
-      if (ins.kind != LambScalar::Kind::kInput) continue;
-      const auto& s = read_specs[ins.lhs];
-      unsigned need = 0U;
-      if (s.kind == EK::kForBp && s.fastlanes) {
-        any_fl = true;
-        fits &= s.width_spec >= 1U && s.width_spec <= 31U;
-        need = s.width_spec + 1U;
-      } else if (s.kind == EK::kForBp) {
-        need = s.width_spec;
-      } else if (s.kind == EK::kFlat) {
-        any_flat = true;
-        const auto* f = id < opt.facts.size() ? &opt.facts[id] : nullptr;
-        fits &= f != nullptr && f->range_strength != FactStrength::kNone &&
-                f->narrow_signed_bits != 0U;
-        need = f != nullptr ? f->narrow_signed_bits : 64U;
-      }
-      col_bits = std::max(col_bits, need);
-    }
-    if (any_fl) col_bits = std::max(col_bits, 16U);
-    // Every partial sum of up to `add_sub` additions must stay in the lane.
-    const auto scale = static_cast<int64_t>(add_sub + 1U);
-    auto try_lane = [&](unsigned bits, int64_t lo, int64_t hi) {
-      if (narrow.elem != nullptr || !fits || col_bits > bits || add_sub > 3U)
-        return;
-      for (const auto& ins : program.code) {
-        if (ins.kind != LambScalar::Kind::kImm) continue;
-        const int64_t v = program.imm_words[ins.lhs];
-        if (v < lo / scale || v > hi / scale) return;
-      }
-      unsigned w = jit_detail::SimdLaneWidthForBits(
-          *host_feats, static_cast<uint8_t>(bits),
-          jit_detail::PreferJitVectorWidth());
-      if (any_fl) w = std::min(w, 32U);
-      if (w <= w64 || w > 64U) return;
-      narrow.width = w;
-      narrow.elem = u.b.getIntNTy(bits);
-      narrow.is_unsigned = lo == 0;
-      lane_lo = lo / scale;
-      lane_hi = hi / scale;
-    };
-    if (add_sub == 0U && !any_flat) try_lane(8U, 0, UINT8_MAX);
-    if (add_sub == 0U) try_lane(8U, INT8_MIN, INT8_MAX);
-    try_lane(16U, INT16_MIN, INT16_MAX);
-    try_lane(32U, INT32_MIN, INT32_MAX);
-  }
+  const LaneShape narrow =
+      simd_ok ? pick_narrow(full_order, &lane_lo, &lane_hi) : LaneShape{};
   LFn* narrow_fn = nullptr;
   if (narrow.elem != nullptr) {
     Binding nb = open_fn("tinylamb_enc_narrow", kPrivate, 1U, full_order);
@@ -26658,75 +26800,9 @@ bool CodegenBuilder::EmitEncodedStage(
   Val* start = u.I64(0);
   std::pair<Val*, Val*> at{u.I64(0), u.I64(0)};
   if (simd_ok) {
-    BB* narrow_bb = nullptr;
-    BB* join_bb = nullptr;
-    Val* narrow_end = nullptr;
-    Val* narrow_out = nullptr;
-    if (narrow_fn != nullptr) {
-      // O(1) guard: every column's value range and bound literal must fit.
-      Val* ok = BTrue(u);
-      auto require = [&](Val* v) {
-        ok = u.And(ok, u.Not(EmitOutside(u, v, lane_lo, lane_hi)));
-      };
-      for (size_t c = 0; c < read_specs.size(); ++c) {
-        const auto& s = read_specs[c];
-        const Column& h = b.col[c];
-        if (!b.needed[c]) continue;
-        if (s.kind == EK::kConst && !s.const_is_null) require(h.param0);
-        if (s.kind != EK::kForBp) continue;
-        if (s.fastlanes) {
-          ok = u.And(
-              ok, u.Eq(u.And(h.first_row, u.I64(narrow.width - 1U)), u.I64(0)));
-        }
-        const uint64_t max_code =
-            s.width_spec == 0U ? 0U : (uint64_t{1} << s.width_spec) - 1U;
-        auto [reach, ovf] =
-            EmitOvf(u, Intr::umul_with_overflow, u.I64(max_code), h.param1);
-        auto [top, top_ovf] =
-            EmitOvf(u, Intr::sadd_with_overflow, h.param0, reach);
-        ok = u.And(ok, u.And(u.Not(u.Or(ovf, top_ovf)),
-                             u.Ule(reach, u.I64(INT64_MAX))));
-        require(h.param0);
-        require(top);
-      }
-      for (Val* lit : b.lit) {
-        if (lit != nullptr) require(lit);
-      }
-      const uint64_t step = is_filter ? narrow.width : 64U;
-      narrow_end = u.And(b.count, u.I64(~(step - 1U)));
-      ok = u.And(ok, u.Ne(narrow_end, u.I64(0)));
-      narrow_bb = u.BB(b.fn, "es.nar");
-      join_bb = u.BB(b.fn, "es.aft");
-      BB* wide_bb = u.BB(b.fn, "es.wide");
-      CBr(u, ok, narrow_bb, wide_bb);
-      SetIP(u, narrow_bb);
-      narrow_out = u.b.CreateCall(narrow_fn, {b.fn->getArg(0), narrow_end});
-      Br(u, join_bb);
-      SetIP(u, wide_bb);
-    }
-    // FastLanes groups must start on a lane boundary of the transposed layout.
-    Val* aligned = BTrue(u);
-    for (size_t c = 0; c < read_specs.size(); ++c) {
-      const auto& s = read_specs[c];
-      if (b.needed[c] && s.kind == EK::kForBp && s.fastlanes &&
-          s.width_spec > 0U && s.width_spec != 32U && s.width_spec != 64U) {
-        aligned =
-            u.And(aligned,
-                  u.Eq(u.And(b.col[c].first_row, u.I64(w64 - 1U)), u.I64(0)));
-      }
-    }
-    start =
-        u.Sel(aligned, u.And(b.count, u.I64(~uint64_t{w64 - 1U})), u.I64(0));
-    at = emit_rows(b, {.width = w64, .elem = u.i64}, u.I64(0), start, u.I64(0),
-                   u.I64(0), false, false, root_id, "es.v");
-    if (narrow_fn != nullptr) {
-      BB* wide_end = u.b.GetInsertBlock();
-      Br(u, join_bb);
-      SetIP(u, join_bb);
-      start = u.Phi2(u.i64, narrow_end, narrow_bb, start, wide_end);
-      at = {u.Phi2(u.i64, narrow_out, narrow_bb, at.first, wide_end),
-            u.Phi2(u.i64, u.I64(0), narrow_bb, at.second, wide_end)};
-    }
+    std::tie(start, at) =
+        emit_simd_range(b, u.I64(0), b.count, u.I64(0), root_id, narrow,
+                        lane_lo, lane_hi, narrow_fn, "es");
   }
   finish_rows(b, emit_rows(b, scalar_shape, start, b.count, at.first, at.second,
                            false, false, root_id, "es.sc"));
@@ -27252,7 +27328,7 @@ std::optional<JitEncodedStage> JitEncodedStage::Lookup(
   }
   try {
     const auto tier =
-        jit_detail::ResolveJitCompileTier(jit_detail::JitCompileTier::kTierB);
+        jit_detail::ResolveJitCompileTier(jit_detail::JitCompileTier::kTierA);
     EncStageCacheKey key{
         program,
         vector<StageProgram::EncodedReadSpec>(read_specs.begin(),
@@ -27281,7 +27357,7 @@ std::optional<JitEncodedStage> JitEncodedStage::Compile(
   }
   try {
     const auto tier =
-        jit_detail::ResolveJitCompileTier(jit_detail::JitCompileTier::kTierB);
+        jit_detail::ResolveJitCompileTier(jit_detail::JitCompileTier::kTierA);
     EncStageCacheKey key{
         program,
         vector<StageProgram::EncodedReadSpec>(read_specs.begin(),
