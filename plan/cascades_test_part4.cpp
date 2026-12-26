@@ -12995,4 +12995,229 @@ TEST(CascadesTest, PlanPreservesColumnIdentityLeftOnlyForSemiAntiMarkJoins) {
   db->DeleteAll();
 }
 
+TEST(CascadesTest, MakeGroupPropKeyShareHardWalksAllLogicalOperators) {
+  const Schema t1sc(
+      "t1", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64),
+             Column("c", ValueType::kInt64)});
+  const Schema t2sc(
+      "t2", {Column("d", ValueType::kInt64), Column("e", ValueType::kInt64)});
+  const Schema t1_bare(
+      "", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64),
+           Column("c", ValueType::kInt64)});
+  const Plan p_t1 = std::make_shared<ValuesPlan>(t1sc, std::vector<Row>{});
+  const Plan p_t2 = std::make_shared<ValuesPlan>(t2sc, std::vector<Row>{});
+  const Plan p_t1_bare =
+      std::make_shared<ValuesPlan>(t1_bare, std::vector<Row>{});
+  const Plan p_join =
+      std::make_shared<ProductPlan>(p_t1, p_t2, JoinKind::kInner, size_t{10});
+  const Expression const_t1a_t2d = BinaryExpressionExp(
+      EqExp("t1.a", Value(int64_t{1})), BinaryOperation::kAnd,
+      EqExp("t2.d", Value(int64_t{3})));
+  const RuleSet empty_rules;
+
+  // Wraps `inner_g` in a Selection holding `const_pred`, then requests a
+  // 2-key hard order `(const_col, free_col)` where `const_col` is reduced away
+  // by `OrderDfsa::ReduceRequired`. Returning a mock `root_plan` that preserves
+  // both columns means the sort enforcer emits 1 key iff `share_hard` is true
+  // and 2 keys iff `share_hard` fails closed.
+  auto enforcer_key_count =
+      [&](Memo memo, GroupId inner_g, const std::vector<std::string>& rels,
+          const Expression& const_pred, const ColumnName& const_col,
+          const ColumnName& free_col, const Plan& root_plan) -> size_t {
+    const GroupId top_g = memo.EnsureDerivedGroup(rels, "sel_wrap");
+    EXPECT_TRUE(memo.AddExpression(
+        top_g, LogicalExpression{.operation = LogicalOperator::kSelection,
+                                 .children = {inner_g},
+                                 .predicate = const_pred}));
+    SearchEngine engine(std::move(memo), empty_rules);
+    const auto impl_fn =
+        [&](GroupId g, const Memo&, const LogicalExpression& le,
+            const std::vector<BestPlan>&, const PhysicalProperties&,
+            const RuleContext&) -> std::vector<PlanAlternative> {
+      if (g == top_g) {
+        return {PlanAlternative{
+            .plan = root_plan, .local_cost = 1.0, .estimated_rows = 10.0}};
+      }
+      if (le.operation == LogicalOperator::kScan) {
+        return {PlanAlternative{.plan = (le.table == "t2" ? p_t2 : p_t1),
+                                .local_cost = 1.0,
+                                .estimated_rows = 10.0}};
+      }
+      return {PlanAlternative{
+          .plan = root_plan, .local_cost = 1.0, .estimated_rows = 10.0}};
+    };
+    PhysicalProperties req;
+    req.ordering = {const_col, free_col};
+    req.sort_ascending = {true, true};
+    req.sort_nulls_first = {true, true};
+    req.ordering_required = true;
+    const auto best =
+        engine.Optimize(top_g, req, impl_fn, RuleContext::Empty());
+    if (!best.has_value()) {
+      return 0U;
+    }
+    if (best->plan->NodeKind() == PlanKind::kSort) {
+      return static_cast<const SortPlan&>(*best->plan).Keys().size();
+    }
+    if (best->plan->NodeKind() == PlanKind::kIncrementalSort) {
+      const auto& inc = static_cast<const IncrementalSortPlan&>(*best->plan);
+      return inc.PrefixKeys().size() + inc.SuffixKeys().size();
+    }
+    return 0U;
+  };
+
+  auto make_memo = [&](GroupId* out_s1, GroupId* out_s2) {
+    Memo m;
+    m.SetTableSchemas({{"t1", t1sc}, {"t2", t2sc}});
+    (void)m.Build({"t1", "t2"});
+    *out_s1 = m.EnsureGroup({"t1"});
+    if (out_s2 != nullptr) {
+      *out_s2 = m.EnsureGroup({"t2"});
+    }
+    EXPECT_TRUE(m.MergeScanFilter(*out_s1, EqExp("t1.a", Value(int64_t{1}))));
+    return m;
+  };
+
+  // 1. LO::kAggregation: clean grouping keys share; non-key, renamed key, and
+  //    shadowing aggregate fail closed.
+  const Expression const_t1a = EqExp("t1.a", Value(int64_t{1}));
+  const auto run_agg = [&](std::vector<Expression> gkeys,
+                           std::vector<NamedExpression> targets) {
+    GroupId scan = kInvalidGroup;
+    Memo m = make_memo(&scan, nullptr);
+    const GroupId ag = m.EnsureDerivedGroup({"t1"}, "agg");
+    EXPECT_TRUE(m.AddExpression(
+        ag, LogicalExpression{.operation = LogicalOperator::kAggregation,
+                              .children = {scan},
+                              .target_list = std::move(targets),
+                              .grouping_sets = std::move(gkeys)}));
+    return enforcer_key_count(std::move(m), ag, {"t1"}, const_t1a,
+                              ColumnName("t1", "a"), ColumnName("t1", "c"),
+                              p_t1);
+  };
+  const Expression cnt_star =
+      AggregateExpressionExp(AggregationType::kCount, nullptr);
+  EXPECT_EQ(run_agg({ColumnValueExp("t1.a"), ColumnValueExp("t1.c")},
+                    {NamedExpression("cnt", cnt_star)}),
+            1U);
+  EXPECT_EQ(
+      run_agg({ColumnValueExp("t1.a")}, {NamedExpression("cnt", cnt_star)}),
+      2U);
+  EXPECT_EQ(run_agg({ColumnValueExp("t1.a"), ColumnValueExp("t1.c")},
+                    {NamedExpression("x", ColumnValueExp("t1.a")),
+                     NamedExpression("cnt", cnt_star)}),
+            2U);
+  EXPECT_EQ(run_agg({ColumnValueExp("t1.a"), ColumnValueExp("t1.c")},
+                    {NamedExpression("a", cnt_star)}),
+            2U);
+
+  // 2. LO::kJoin: clean children share; renaming left projection or
+  //    unqualified-shadowing right projection fails closed.
+  const auto run_join = [&](bool rename_left, bool rename_right_to_a,
+                            LogicalOperator op, uint8_t join_type,
+                            const ColumnName& mark_col,
+                            const ColumnName& const_col,
+                            const ColumnName& free_col) {
+    GroupId s1 = kInvalidGroup;
+    GroupId s2 = kInvalidGroup;
+    Memo m = make_memo(&s1, &s2);
+    GroupId left = s1;
+    if (rename_left) {
+      left = m.EnsureDerivedGroup({"t1"}, "lp");
+      EXPECT_TRUE(m.AddExpression(
+          left,
+          LogicalExpression{
+              .operation = LogicalOperator::kProjection,
+              .children = {s1},
+              .target_list = {NamedExpression("a", ColumnValueExp("t1.b")),
+                              NamedExpression("real_a", ColumnValueExp("t1.a")),
+                              NamedExpression("c", ColumnValueExp("t1.c"))}}));
+    }
+    GroupId right = s2;
+    if (rename_right_to_a) {
+      right = m.EnsureDerivedGroup({"t2"}, "rp");
+      EXPECT_TRUE(m.AddExpression(
+          right,
+          LogicalExpression{
+              .operation = LogicalOperator::kProjection,
+              .children = {s2},
+              .target_list = {NamedExpression("a", ColumnValueExp("t2.d")),
+                              NamedExpression("e", ColumnValueExp("t2.e"))}}));
+    }
+    const GroupId jg = m.EnsureDerivedGroup({"t1", "t2"}, "j");
+    EXPECT_TRUE(
+        m.AddExpression(jg, LogicalExpression{.operation = op,
+                                              .children = {left, right},
+                                              .join_type = join_type,
+                                              .mark_column = mark_col}));
+    return enforcer_key_count(std::move(m), jg, {"t1", "t2"}, const_t1a_t2d,
+                              const_col, free_col, p_join);
+  };
+  EXPECT_EQ(run_join(false, false, LogicalOperator::kJoin, 0, {},
+                     ColumnName("t1", "a"), ColumnName("t1", "c")),
+            1U);
+  EXPECT_EQ(run_join(true, false, LogicalOperator::kJoin, 0, {},
+                     ColumnName("t1", "a"), ColumnName("t1", "c")),
+            2U);
+  EXPECT_EQ(run_join(false, true, LogicalOperator::kJoin, 0, {},
+                     ColumnName("", "a"), ColumnName("t1", "c")),
+            2U);
+  EXPECT_EQ(run_join(false, true, LogicalOperator::kJoin, 0, {},
+                     ColumnName("t1", "a"), ColumnName("t1", "c")),
+            1U);
+
+  // 3. Semi/Anti/Mark joins ignore right-only renames, reject left renames,
+  //    reject right-side columns, and reject colliding mark column names.
+  EXPECT_EQ(run_join(false, true, LogicalOperator::kSemiJoin, 0, {},
+                     ColumnName("", "a"), ColumnName("", "c")),
+            1U);
+  EXPECT_EQ(run_join(false, true, LogicalOperator::kAntiJoin, 0, {},
+                     ColumnName("", "a"), ColumnName("", "c")),
+            1U);
+  EXPECT_EQ(run_join(true, false, LogicalOperator::kSemiJoin, 0, {},
+                     ColumnName("t1", "a"), ColumnName("t1", "c")),
+            2U);
+  EXPECT_EQ(run_join(false, false, LogicalOperator::kSemiJoin, 0, {},
+                     ColumnName("t2", "d"), ColumnName("t1", "c")),
+            2U);
+  EXPECT_EQ(
+      run_join(false, true, LogicalOperator::kJoin,
+               static_cast<uint8_t>(JoinKind::kMark), ColumnName("", "__mark"),
+               ColumnName("", "a"), ColumnName("", "c")),
+      1U);
+  EXPECT_EQ(run_join(false, false, LogicalOperator::kJoin,
+                     static_cast<uint8_t>(JoinKind::kMark), ColumnName("", "a"),
+                     ColumnName("", "a"), ColumnName("", "c")),
+            2U);
+
+  // 4. Set operations and LO::kUnnest fail closed.
+  for (const LogicalOperator setop :
+       {LogicalOperator::kUnion, LogicalOperator::kUnionAll,
+        LogicalOperator::kIntersect, LogicalOperator::kIntersectAll,
+        LogicalOperator::kExcept, LogicalOperator::kExceptAll}) {
+    GroupId s1 = kInvalidGroup;
+    Memo m = make_memo(&s1, nullptr);
+    const GroupId ug = m.EnsureDerivedGroup({"t1"}, "setop");
+    EXPECT_TRUE(m.AddExpression(
+        ug, LogicalExpression{.operation = setop, .children = {s1, s1}}));
+    EXPECT_EQ(
+        enforcer_key_count(std::move(m), ug, {"t1"}, const_t1a,
+                           ColumnName("", "a"), ColumnName("", "c"), p_t1_bare),
+        2U)
+        << static_cast<int>(setop);
+  }
+  {
+    GroupId s1 = kInvalidGroup;
+    Memo m = make_memo(&s1, nullptr);
+    const GroupId ung = m.EnsureDerivedGroup({"t1"}, "unnest");
+    EXPECT_TRUE(m.AddExpression(
+        ung, LogicalExpression{.operation = LogicalOperator::kUnnest,
+                               .children = {s1}}));
+    EXPECT_EQ(
+        enforcer_key_count(std::move(m), ung, {"t1"}, const_t1a,
+                           ColumnName("t1", "a"), ColumnName("t1", "c"), p_t1),
+        2U);
+  }
+}
+
 }  // namespace tinylamb::cascades

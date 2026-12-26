@@ -5116,16 +5116,127 @@ SearchEngine::GroupPropKey SearchEngine::MakeGroupPropKey(
           const auto raw_span =
               std::span<const OrderAtom>(dst, props.ordering.size());
           const auto red_span = order_dfsa_.Keys(red_s);
-          constexpr size_t kMaxWrapperDepth = 16;
-          std::vector<std::pair<GroupId, size_t>> stack{{group, 0}};
-          std::unordered_set<GroupId> visited{group};
-          share_hard = true;
-          while (!stack.empty() && share_hard) {
-            const auto [cur_g, depth] = stack.back();
-            stack.pop_back();
-            const Group& cur_grp = memo_.Get(cur_g);
-            for (const LE& e : cur_grp.expressions) {
-              if (e.operation == LO::kProjection) {
+          std::vector<plan_ir::ColumnId> init_cids;
+          std::vector<std::string_view> init_names;
+          std::vector<std::string_view> init_quals;
+          uint64_t init_unqual_mask = 0;
+          bool init_ok = true;
+          const auto add_init_cid = [&](plan_ir::ColumnId cid,
+                                        bool unqualified) {
+            if (!cid.Valid()) {
+              init_ok = false;
+              return;
+            }
+            for (size_t i = 0; i < init_cids.size(); ++i) {
+              if (init_cids[i] == cid) {
+                if (unqualified) {
+                  init_unqual_mask |= (uint64_t{1} << i);
+                }
+                return;
+              }
+            }
+            if (init_cids.size() >= 64U) {
+              init_ok = false;
+              return;
+            }
+            const auto* info = memo_.Columns().LookupColumn(cid);
+            if (info == nullptr || info->name.empty()) {
+              init_ok = false;
+              return;
+            }
+            const size_t bit = init_cids.size();
+            init_cids.push_back(cid);
+            init_names.emplace_back(info->name);
+            init_quals.emplace_back(info->qualifier);
+            if (unqualified) {
+              init_unqual_mask |= (uint64_t{1} << bit);
+            }
+          };
+          for (size_t i = 0; i < raw_span.size() && init_ok; ++i) {
+            add_init_cid(raw_span[i].column, props.ordering[i].schema.empty());
+          }
+          for (size_t i = 0; i < red_span.size() && init_ok; ++i) {
+            add_init_cid(red_span[i].column, false);
+          }
+          if (init_ok && !init_cids.empty()) {
+            const uint64_t init_mask =
+                init_cids.size() == 64U
+                    ? ~uint64_t{0}
+                    : ((uint64_t{1} << init_cids.size()) - uint64_t{1});
+            constexpr size_t kMaxWrapperDepth = 16;
+            struct WalkFrame {
+              GroupId g;
+              size_t depth;
+              uint64_t mask;
+              uint64_t sibling_mask;
+            };
+            struct SeenMasks {
+              uint64_t mask{0};
+              uint64_t sibling_mask{0};
+            };
+            std::vector<WalkFrame> stack{{group, 0, init_mask, 0}};
+            std::unordered_map<GroupId, SeenMasks> visited;
+            visited.emplace(group, SeenMasks{init_mask, 0});
+            const auto push_child = [&](GroupId raw_cg, size_t next_depth,
+                                        uint64_t cmask, uint64_t csib) -> bool {
+              if (cmask == 0 && csib == 0) {
+                return true;
+              }
+              if (raw_cg >= memo_.GroupCount() ||
+                  next_depth > kMaxWrapperDepth) {
+                return false;
+              }
+              const GroupId cg = memo_.FindGroup(raw_cg);
+              SeenMasks& sm = visited[cg];
+              const uint64_t new_m = cmask & ~sm.mask;
+              const uint64_t new_s = csib & ~sm.sibling_mask;
+              if (new_m != 0 || new_s != 0) {
+                sm.mask |= new_m;
+                sm.sibling_mask |= new_s;
+                stack.push_back(WalkFrame{cg, next_depth, new_m, new_s});
+              }
+              return true;
+            };
+            const auto cid_in_relations = [&](size_t bit,
+                                              const StrVec& rels) -> bool {
+              if (!init_quals[bit].empty()) {
+                return Has(rels, init_quals[bit]);
+              }
+              const auto resolved = memo_.ResolveColumnId(
+                  Col("", std::string(init_names[bit])), &rels);
+              return resolved.has_value() && *resolved == init_cids[bit];
+            };
+            const auto name_hits_mask = [&](std::string_view name,
+                                            uint64_t mask) -> bool {
+              if (name.empty() || mask == 0) {
+                return false;
+              }
+              for (uint64_t m = mask; m != 0; m &= (m - 1)) {
+                const size_t bit = static_cast<size_t>(__builtin_ctzll(m));
+                if (IdentifierEquals(name, init_names[bit])) {
+                  return true;
+                }
+              }
+              return false;
+            };
+            const auto all_bits = [&](uint64_t mask, auto&& pred) -> bool {
+              for (uint64_t m = mask; m != 0; m &= (m - 1)) {
+                const size_t bit = static_cast<size_t>(__builtin_ctzll(m));
+                if (!pred(bit)) {
+                  return false;
+                }
+              }
+              return true;
+            };
+            share_hard = true;
+            while (!stack.empty() && share_hard) {
+              const WalkFrame wf = stack.back();
+              stack.pop_back();
+              const Group& cur_grp = memo_.Get(wf.g);
+              for (const LE& e : cur_grp.expressions) {
+                if (!share_hard) {
+                  break;
+                }
                 const auto out_name_at = [&](size_t idx) -> std::string_view {
                   const NE& item = e.target_list[idx];
                   if (!item.name.empty()) {
@@ -5139,7 +5250,8 @@ SearchEngine::GroupPropKey SearchEngine::MakeGroupPropKey(
                              ? std::string_view(ColOf(item.expression).name)
                              : std::string_view{};
                 };
-                auto preserves_id = [&](plan_ir::ColumnId target_cid) {
+                const auto target_preserves_id =
+                    [&](plan_ir::ColumnId target_cid) -> bool {
                   for (size_t oi = 0; oi < e.target_list.size(); ++oi) {
                     const NE& out = e.target_list[oi];
                     if (!IsCol(out.expression)) {
@@ -5167,38 +5279,321 @@ SearchEngine::GroupPropKey SearchEngine::MakeGroupPropKey(
                   }
                   return false;
                 };
-                if (rg::any_of(raw_span,
-                               [&](const OrderAtom& a) {
-                                 return !preserves_id(a.column);
-                               }) ||
-                    rg::any_of(red_span, [&](const OrderAtom& a) {
-                      return !preserves_id(a.column);
-                    })) {
-                  share_hard = false;
-                  break;
-                }
-              }
-              std::optional<GroupId> next_child;
-              if (OneOf(e.operation, LO::kSelection, LO::kLimit, LO::kSort,
-                        LO::kTopN, LO::kDistinct, LO::kSample, LO::kWindow,
-                        LO::kCteProducer, LO::kProjection) &&
-                  e.children.size() == 1) {
-                next_child = e.children[0];
-              } else if (e.operation == LO::kCteConsumer &&
-                         e.children.size() == 1) {
-                next_child = e.children[0];
-              } else if (e.operation == LO::kCteAnchor &&
-                         e.children.size() == 2) {
-                next_child = e.children[1];
-              }
-              if (next_child.has_value() && *next_child < memo_.GroupCount()) {
-                if (depth >= kMaxWrapperDepth) {
-                  share_hard = false;
-                  break;
-                }
-                const GroupId cg = memo_.FindGroup(*next_child);
-                if (visited.insert(cg).second) {
-                  stack.emplace_back(cg, depth + 1);
+                const auto target_shadows_sibling = [&]() -> bool {
+                  if (wf.sibling_mask == 0) {
+                    return false;
+                  }
+                  for (size_t oi = 0; oi < e.target_list.size(); ++oi) {
+                    if (name_hits_mask(out_name_at(oi), wf.sibling_mask)) {
+                      return true;
+                    }
+                  }
+                  return false;
+                };
+                const auto walk_left_only_join =
+                    [&](GroupId raw_left, bool has_mark,
+                        const Col& mark_col) -> bool {
+                  if (raw_left >= memo_.GroupCount()) {
+                    return false;
+                  }
+                  if (has_mark) {
+                    const std::string_view mname =
+                        mark_col.name.empty() ? std::string_view("__mark")
+                                              : std::string_view(mark_col.name);
+                    if (name_hits_mask(mname, wf.mask | wf.sibling_mask)) {
+                      return false;
+                    }
+                  }
+                  const Group& lgrp = memo_.Get(memo_.FindGroup(raw_left));
+                  if (!all_bits(wf.mask, [&](size_t bit) {
+                        return cid_in_relations(bit, lgrp.relations);
+                      })) {
+                    return false;
+                  }
+                  return push_child(raw_left, wf.depth + 1, wf.mask,
+                                    wf.sibling_mask);
+                };
+                const auto walk_two_sided_join =
+                    [&](GroupId raw_left, GroupId raw_right) -> bool {
+                  if (raw_left >= memo_.GroupCount() ||
+                      raw_right >= memo_.GroupCount()) {
+                    return false;
+                  }
+                  const Group& lgrp = memo_.Get(memo_.FindGroup(raw_left));
+                  const Group& rgrp = memo_.Get(memo_.FindGroup(raw_right));
+                  uint64_t l_mask = 0;
+                  uint64_t r_mask = 0;
+                  if (!all_bits(wf.mask, [&](size_t bit) {
+                        const bool in_l = cid_in_relations(bit, lgrp.relations);
+                        const bool in_r = cid_in_relations(bit, rgrp.relations);
+                        if (in_l == in_r) {
+                          return false;
+                        }
+                        if (in_l) {
+                          l_mask |= (uint64_t{1} << bit);
+                        } else {
+                          r_mask |= (uint64_t{1} << bit);
+                        }
+                        return true;
+                      })) {
+                    return false;
+                  }
+                  const uint64_t l_sib =
+                      wf.sibling_mask | (r_mask & init_unqual_mask);
+                  const uint64_t r_sib =
+                      wf.sibling_mask | (l_mask & init_unqual_mask);
+                  return push_child(raw_left, wf.depth + 1, l_mask, l_sib) &&
+                         push_child(raw_right, wf.depth + 1, r_mask, r_sib);
+                };
+                switch (e.operation) {
+                  case LO::kScan:
+                  case LO::kEmpty:
+                  case LO::kDummyScan:
+                  case LO::kValues:
+                  case LO::kVectorSearch:
+                    break;
+                  case LO::kProjection:
+                    if (!all_bits(wf.mask,
+                                  [&](size_t bit) {
+                                    return target_preserves_id(init_cids[bit]);
+                                  }) ||
+                        target_shadows_sibling() || e.children.size() != 1 ||
+                        !push_child(e.children[0], wf.depth + 1, wf.mask,
+                                    wf.sibling_mask)) {
+                      share_hard = false;
+                    }
+                    break;
+                  case LO::kAggregation: {
+                    if (e.children.size() != 1) {
+                      share_hard = false;
+                      break;
+                    }
+                    const auto& gkeys = e.grouping_sets.empty()
+                                            ? e.partition_by
+                                            : e.grouping_sets;
+                    const bool has_any_agg =
+                        rg::any_of(e.target_list, [](const NE& t) {
+                          return rule_detail::ContainsAggregate(t.expression);
+                        });
+                    const bool agg_ok = all_bits(wf.mask, [&](size_t bit) {
+                      const plan_ir::ColumnId target_cid = init_cids[bit];
+                      size_t gk_hits = 0;
+                      std::string_view key_name;
+                      for (const Expr& gk : gkeys) {
+                        if (!IsCol(gk)) {
+                          continue;
+                        }
+                        const Col& gcol = ColOf(gk);
+                        const auto gcid =
+                            memo_.ResolveColumnId(gcol, &cur_grp.relations);
+                        if (gcid.has_value() && *gcid == target_cid) {
+                          ++gk_hits;
+                          key_name = gcol.name;
+                        }
+                      }
+                      if (gk_hits != 1 || key_name.empty()) {
+                        return false;
+                      }
+                      size_t gk_name_hits = 0;
+                      for (const Expr& gk : gkeys) {
+                        if (IsCol(gk) &&
+                            IdentifierEquals(ColOf(gk).name, key_name)) {
+                          ++gk_name_hits;
+                        }
+                      }
+                      if (gk_name_hits != 1) {
+                        return false;
+                      }
+                      if (!e.target_list.empty() && !has_any_agg) {
+                        if (!target_preserves_id(target_cid)) {
+                          return false;
+                        }
+                      } else {
+                        size_t same_cid_hits = 0;
+                        for (size_t oi = 0; oi < e.target_list.size(); ++oi) {
+                          const NE& out = e.target_list[oi];
+                          const std::string_view oname = out_name_at(oi);
+                          if (IsCol(out.expression)) {
+                            const Col& src = ColOf(out.expression);
+                            const auto scid =
+                                memo_.ResolveColumnId(src, &cur_grp.relations);
+                            if (scid.has_value() && *scid == target_cid) {
+                              if ((!oname.empty() &&
+                                   !IdentifierEquals(oname, src.name)) ||
+                                  ++same_cid_hits > 1) {
+                                return false;
+                              }
+                              continue;
+                            }
+                          }
+                          if (!oname.empty() &&
+                              IdentifierEquals(oname, key_name)) {
+                            return false;
+                          }
+                        }
+                      }
+                      if (e.output_schema.ColumnCount() > 0) {
+                        size_t os_hits = 0;
+                        for (size_t si = 0; si < e.output_schema.ColumnCount();
+                             ++si) {
+                          if (IdentifierEquals(
+                                  e.output_schema.GetColumn(si).Name().name,
+                                  key_name)) {
+                            ++os_hits;
+                          }
+                        }
+                        if (os_hits != 1) {
+                          return false;
+                        }
+                      }
+                      return true;
+                    });
+                    const bool gk_shadows_sibling =
+                        wf.sibling_mask != 0 &&
+                        rg::any_of(gkeys, [&](const Expr& gk) {
+                          return IsCol(gk) && name_hits_mask(ColOf(gk).name,
+                                                             wf.sibling_mask);
+                        });
+                    if (!agg_ok || gk_shadows_sibling ||
+                        target_shadows_sibling() ||
+                        !push_child(e.children[0], wf.depth + 1, wf.mask,
+                                    wf.sibling_mask)) {
+                      share_hard = false;
+                    }
+                    break;
+                  }
+                  case LO::kDistinct:
+                    if ((!e.target_list.empty() &&
+                         (!all_bits(wf.mask,
+                                    [&](size_t bit) {
+                                      return target_preserves_id(
+                                          init_cids[bit]);
+                                    }) ||
+                          target_shadows_sibling())) ||
+                        e.children.size() != 1 ||
+                        !push_child(e.children[0], wf.depth + 1, wf.mask,
+                                    wf.sibling_mask)) {
+                      share_hard = false;
+                    }
+                    break;
+                  case LO::kWindow: {
+                    const bool win_collides =
+                        rg::any_of(e.target_list, [&](const NE& out) {
+                          return name_hits_mask(out.name,
+                                                wf.mask | wf.sibling_mask);
+                        });
+                    if (win_collides || e.children.size() != 1 ||
+                        !push_child(e.children[0], wf.depth + 1, wf.mask,
+                                    wf.sibling_mask)) {
+                      share_hard = false;
+                    }
+                    break;
+                  }
+                  case LO::kSelection:
+                  case LO::kLimit:
+                  case LO::kSort:
+                  case LO::kTopN:
+                  case LO::kSample:
+                  case LO::kCteProducer:
+                    if (e.children.size() != 1 ||
+                        !push_child(e.children[0], wf.depth + 1, wf.mask,
+                                    wf.sibling_mask)) {
+                      share_hard = false;
+                    }
+                    break;
+                  case LO::kCteAnchor:
+                    if (e.children.size() != 2 ||
+                        !push_child(e.children[1], wf.depth + 1, wf.mask,
+                                    wf.sibling_mask)) {
+                      share_hard = false;
+                    }
+                    break;
+                  case LO::kCteConsumer:
+                    if (e.children.size() == 1) {
+                      if (!e.table.empty() &&
+                          e.children[0] < memo_.GroupCount()) {
+                        const Group& pgrp =
+                            memo_.Get(memo_.FindGroup(e.children[0]));
+                        if (!all_bits(wf.mask, [&](size_t bit) {
+                              return cid_in_relations(bit, pgrp.relations);
+                            })) {
+                          share_hard = false;
+                          break;
+                        }
+                      }
+                      if (!push_child(e.children[0], wf.depth + 1, wf.mask,
+                                      wf.sibling_mask)) {
+                        share_hard = false;
+                      }
+                    } else if (!e.children.empty()) {
+                      share_hard = false;
+                    }
+                    break;
+                  case LO::kSemiJoin:
+                  case LO::kAntiJoin:
+                    if (e.children.size() != 2 ||
+                        !walk_left_only_join(e.children[0], /*has_mark=*/false,
+                                             Col{})) {
+                      share_hard = false;
+                    }
+                    break;
+                  case LO::kJoin: {
+                    if (e.children.size() != 2) {
+                      share_hard = false;
+                      break;
+                    }
+                    const bool is_left_only =
+                        e.join_type < kJoinKindCount &&
+                        (IsSemiOrAntiJoinKind(
+                             static_cast<JoinKind>(e.join_type)) ||
+                         static_cast<JoinKind>(e.join_type) == JoinKind::kMark);
+                    if (is_left_only) {
+                      share_hard = walk_left_only_join(
+                          e.children[0],
+                          static_cast<JoinKind>(e.join_type) == JoinKind::kMark,
+                          e.mark_column);
+                    } else {
+                      share_hard =
+                          walk_two_sided_join(e.children[0], e.children[1]);
+                    }
+                    break;
+                  }
+                  case LO::kOuterJoin:
+                  case LO::kCrossJoin:
+                    if (e.children.size() != 2 ||
+                        !walk_two_sided_join(e.children[0], e.children[1])) {
+                      share_hard = false;
+                    }
+                    break;
+                  case LO::kApply: {
+                    if (e.join_type >= kJoinKindCount || e.children.empty() ||
+                        e.children.size() > 2) {
+                      share_hard = false;
+                      break;
+                    }
+                    const auto jk = static_cast<JoinKind>(e.join_type);
+                    if (IsSemiOrAntiJoinKind(jk) || jk == JoinKind::kMark) {
+                      share_hard = walk_left_only_join(
+                          e.children[0], jk == JoinKind::kMark, e.mark_column);
+                    } else if (e.children.size() == 2) {
+                      share_hard =
+                          walk_two_sided_join(e.children[0], e.children[1]);
+                    } else {
+                      share_hard = false;
+                    }
+                    break;
+                  }
+                  case LO::kUnion:
+                  case LO::kUnionAll:
+                  case LO::kIntersect:
+                  case LO::kIntersectAll:
+                  case LO::kExcept:
+                  case LO::kExceptAll:
+                  case LO::kUnnest:
+                  case LO::kRecursiveCte:
+                  case LO::kDerivedPlan:
+                    share_hard = false;
+                    break;
                 }
               }
             }
