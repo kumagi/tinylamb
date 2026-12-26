@@ -1365,4 +1365,31 @@ TEST_F(UnnestStructFieldTest, BareNamesOfTwoRelationsAreAmbiguous) {
   }
 }
 
+TEST_F(UnnestJoinRoutingTest, HiddenSortColumnsKeepRepeatedOutputNames) {
+  const std::string u =
+      "(SELECT 1 AS n, 5 AS m, 9 AS i UNION ALL SELECT 2, 6, 8) AS s ";
+  ExpectAll({
+      {"SELECT s.n AS q, s.m AS q FROM " + u + "ORDER BY s.i", "2,6;1,5"},
+      {"SELECT s.n, s.m AS n FROM " + u + "ORDER BY i", "2,6;1,5"},
+      {"SELECT s.n, s.m AS n FROM " + u + "ORDER BY s.m DESC", "2,6;1,5"},
+      {"SELECT s.n AS q, s.m AS q FROM " + u + "ORDER BY s.i LIMIT 1", "2,6"},
+      {"SELECT DISTINCT s.n AS q, s.m AS q FROM " + u + "ORDER BY 1",
+       "1,5;2,6"},
+      {"SELECT id AS q, x AS q FROM b, UNNEST(b.arr) AS x ORDER BY -x",
+       "1,20;1,10;2,5"},
+      {"SELECT id AS q, x AS q FROM b, UNNEST(b.arr) AS x ORDER BY -x LIMIT 1",
+       "1,20"},
+      {"SELECT id AS q, x AS q, COUNT(*) FROM b, UNNEST(b.arr) AS x "
+       "GROUP BY id, x ORDER BY -x",
+       "1,20,1;1,10,1;2,5,1"},
+      {"SELECT id AS q, x AS q, RANK() OVER (ORDER BY id) FROM b, "
+       "UNNEST(b.arr) AS x ORDER BY -x",
+       "1,20,1;1,10,1;2,5,3"},
+  });
+  SqlEngine engine(*database_);
+  RunSql(&engine, context_.get(),
+         "SELECT s.n AS q, s.m AS q FROM " + u + "ORDER BY s.i");
+  EXPECT_EQ(engine.ResultColumnNames(), (std::vector<std::string>{"q", "q"}));
+}
+
 }  // namespace tinylamb

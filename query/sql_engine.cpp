@@ -4655,15 +4655,50 @@ shared_ptr<Statement> FindTemplate(const string& fp, uint64_t epoch) {
   return shared_hit;
 }
 
-void AppendVisiblePostProjection(POpts* opts, const Schema& schema,
-                                 size_t visible_columns) {
+// Hidden sort columns are dropped by a projection that reads the visible ones
+// by name, so give each visible item an output name no earlier one has.
+void SeparateVisibleNames(vector<NamedExpr>* items, size_t visible_columns) {
+  unordered_set<string> seen;
+  for (size_t i = 0; i < visible_columns; ++i) {
+    NamedExpr& item = (*items)[i];
+    const string name = sr::ExplicitOrColumnOutputName(item);
+    if (!seen.insert(AsciiToLower(name)).second && !item.name.empty()) {
+      item.name = "$vis" + to_string(i);
+    }
+  }
+}
+
+// Reads the leading columns of `schema`, restoring the written `names` of those
+// that planning renamed.
+vector<NamedExpr> VisibleProjection(const Schema& schema,
+                                    size_t visible_columns,
+                                    const vector<string>& names) {
   const size_t n = std::min<size_t>(visible_columns, schema.ColumnCount());
+  vector<NamedExpr> items;
+  items.reserve(n);
+  for (size_t i = 0; i < n; ++i) {
+    items.emplace_back(schema.GetColumn(i).Name());
+    const CN& column = AsCol(items.back().expression);
+    if (column.schema.empty() && column.name.starts_with('$') &&
+        i < names.size()) {
+      items.back().name = names[i];
+    }
+  }
+  return items;
+}
+
+void AppendVisiblePostProjection(POpts* opts, const Schema& schema,
+                                 size_t visible_columns,
+                                 const vector<string>& names) {
+  opts->post_projection = VisibleProjection(schema, visible_columns, names);
+  const size_t n = opts->post_projection.size();
   vector<Column> cols;
   cols.reserve(n);
-  opts->post_projection.reserve(n);
   for (size_t i = 0; i < n; ++i) {
-    opts->post_projection.emplace_back(schema.GetColumn(i).Name());
     cols.push_back(schema.GetColumn(i));
+    if (const string& name = opts->post_projection[i].name; !name.empty()) {
+      cols.back().Name() = CN(name);
+    }
   }
   opts->post_projection_schema = Schema("", std::move(cols));
 }
@@ -5033,7 +5068,8 @@ NamedExpr* MatchProjectionForOrder(vector<NamedExpr>& items,
     return nullptr;
   }
   if (!it->name.empty() && rg::count_if(items, [&](const auto& item) {
-                             return EqCi(item.name, it->name);
+                             return EqCi(sr::ExplicitOrColumnOutputName(item),
+                                         it->name);
                            }) > 1) {
     it->name = "$sort" + to_string(std::distance(items.begin(), it));
   }
@@ -5191,7 +5227,7 @@ StatusOr<Executor> LowerSelectPlanExecutor(
     size_t final_select_size, bool keep_plan_explain_text = false,
     bool capture_explain = false, SubqFn subquery_executor = {},
     const vector<Expr>& distinct_on = {}, bool wrap_as_struct = false,
-    const vector<string>& as_struct_names = {}, Plan* output = nullptr,
+    const vector<string>& column_names = {}, Plan* output = nullptr,
     optional<HighQuery>* prepared = nullptr, bool collect_runtime_facts = false,
     std::shared_ptr<UnprunedFactCollector> unpruned_facts = nullptr) {
   if (rg::any_of(order_expressions, [](const Expr& expr) { return !expr; }) ||
@@ -5271,10 +5307,11 @@ StatusOr<Executor> LowerSelectPlanExecutor(
   }
   if (wrap_as_struct) {
     opts.post_projection = BuildAsStructProjection(
-        plan->GetSchema(), visible_columns, as_struct_names);
+        plan->GetSchema(), visible_columns, column_names);
     opts.post_projection_schema = Schema("", {Column("", VT::kStruct)});
   } else if (need_proj) {
-    AppendVisiblePostProjection(&opts, plan->GetSchema(), visible_columns);
+    AppendVisiblePostProjection(&opts, plan->GetSchema(), visible_columns,
+                                column_names);
   }
   if (output) {
     // Keep physical projection properties available to the parent optimizer.
@@ -10577,6 +10614,10 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(
   }
 
   const size_t visible_columns = projection_items.size();
+  vector<string> visible_names;
+  for (const NamedExpr& item : projection_items) {
+    visible_names.push_back(sr::ExplicitOrColumnOutputName(item));
+  }
   bool needs_hidden_order_columns = false;
   vector<NamedExpr> sort_keys;
   vector<bool> sort_ascending;
@@ -10619,6 +10660,9 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(
   }
   const bool distinct_over_hidden_order =
       select.Distinct() && needs_hidden_order_columns;
+  if (needs_hidden_order_columns) {
+    SeparateVisibleNames(&projection_items, visible_columns);
+  }
   if (distinct_over_hidden_order) {
     unordered_set<string> used_names;
     for (size_t i = visible_columns; i < projection_items.size(); ++i) {
@@ -10686,11 +10730,8 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(
     }
     Plan base_plan = base_plan_or.Value();
     if (distinct_over_hidden_order) {
-      vector<NamedExpr> vis;
-      vis.reserve(visible_columns);
-      for (size_t i = 0; i < visible_columns; ++i) {
-        vis.emplace_back(base_plan->GetSchema().GetColumn(i).Name());
-      }
+      vector<NamedExpr> vis = VisibleProjection(base_plan->GetSchema(),
+                                                visible_columns, visible_names);
       base_plan =
           make_shared<ProjectionPlan>(std::move(base_plan), std::move(vis));
     }
@@ -10754,11 +10795,8 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(
   }
   if (derived_plan_out != nullptr) {
     if (needs_hidden_order_columns) {
-      vector<NamedExpr> vis;
-      vis.reserve(visible_columns);
-      for (size_t i = 0; i < visible_columns; ++i) {
-        vis.emplace_back(explain_plan->GetSchema().GetColumn(i).Name());
-      }
+      vector<NamedExpr> vis = VisibleProjection(explain_plan->GetSchema(),
+                                                visible_columns, visible_names);
       explain_plan =
           make_shared<ProjectionPlan>(std::move(explain_plan), std::move(vis));
     }
@@ -10768,7 +10806,8 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(
   auto opts = MakePipeOpts(POpts::kAutoDop, capture_pipeline_explain_,
                            MakeSubqueryExecutor());
   if (needs_hidden_order_columns) {
-    AppendVisiblePostProjection(&opts, opt_plan->GetSchema(), visible_columns);
+    AppendVisiblePostProjection(&opts, opt_plan->GetSchema(), visible_columns,
+                                visible_names);
   }
   ASSIGN_OR_RETURN(Executor, executor,
                    PipelineLowering::LowerToExecutor(explain_plan, ctx, opts));
@@ -15322,6 +15361,9 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
         distinct_on_exprs.push_back(ColumnValueExp(CN(hidden)));
       }
     }
+  }
+  if (query.select_.size() > visible_columns) {
+    SeparateVisibleNames(&query.select_, visible_columns);
   }
   // Drop plan-side ordering for bare SELECT-list aliases so Sort is not pushed
   // below the projection that defines the alias; also hide LIMIT in that case
