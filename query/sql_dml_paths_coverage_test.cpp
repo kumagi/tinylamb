@@ -559,6 +559,58 @@ TEST_F(SqlDmlPathsCoverageTest, CtasLeavesMixedNestedCollationsUndeclared) {
              {Row({Value(3)})});
 }
 
+TEST_F(SqlDmlPathsCoverageTest,
+       CtasAndMvStripNestedCollationsOnUndeclaredColumns) {
+  Query(
+      "CREATE TABLE ctas1 AS "
+      "SELECT STRUCT(COLLATE('a', 'und:ci') AS c, CAST(NULL AS INT64) AS n) "
+      "AS s");
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, stored,
+                          context_->GetTable("ctas1"));
+    EXPECT_FALSE(stored->GetSchema().GetColumn(0).HasNestedType());
+  }
+  // Stripped tag means binary equality ('a' != 'A').
+  ExpectRows("SELECT s.c = 'A' FROM ctas1", {Row({Value(0)})});
+  ExpectRows("SELECT s.c = 'a' FROM ctas1", {Row({Value(1)})});
+  Query("INSERT INTO ctas1 VALUES (STRUCT('A', 1))");
+  const auto ordered = Query("SELECT s FROM ctas1 ORDER BY s");
+  ASSERT_EQ(ordered.size(), 2U);
+  ExpectRows("ANALYZE ctas1",
+             {Row({Value("ANALYZE"), Value("ctas1"), Value(2)})});
+
+  Query(
+      "CREATE TABLE ctas_arr_null AS SELECT 1 AS id, [CAST(NULL AS STRING)] AS "
+      "a");
+  Query("INSERT INTO ctas_arr_null VALUES (2, ['A'])");
+  ExpectRows("SELECT id FROM ctas_arr_null ORDER BY a",
+             {Row({Value(1)}), Row({Value(2)})});
+  ExpectRows("ANALYZE ctas_arr_null",
+             {Row({Value("ANALYZE"), Value("ctas_arr_null"), Value(2)})});
+
+  Query("CREATE TABLE ctas_arr_empty AS SELECT 1 AS id, ARRAY<STRING>[] AS a");
+  Query("INSERT INTO ctas_arr_empty VALUES (2, ['A'])");
+  ExpectRows("SELECT id FROM ctas_arr_empty ORDER BY a",
+             {Row({Value(1)}), Row({Value(2)})});
+  ExpectRows("ANALYZE ctas_arr_empty",
+             {Row({Value("ANALYZE"), Value("ctas_arr_empty"), Value(2)})});
+
+  Query(
+      "CREATE MATERIALIZED VIEW mv_null_field AS "
+      "SELECT 1 AS id, "
+      "STRUCT(COLLATE('a', 'und:ci') AS c, CAST(NULL AS INT64) AS n) AS s");
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, stored,
+                          context_->GetTable("mv_null_field"));
+    EXPECT_FALSE(stored->GetSchema().GetColumn(1).HasNestedType());
+  }
+  ExpectRows("SELECT s.c = 'A' FROM mv_null_field", {Row({Value(0)})});
+  ExpectRows("SELECT s.c = 'a' FROM mv_null_field", {Row({Value(1)})});
+  ExpectRows("SELECT id FROM mv_null_field ORDER BY s", {Row({Value(1)})});
+  ExpectRows("ANALYZE mv_null_field",
+             {Row({Value("ANALYZE"), Value("mv_null_field"), Value(1)})});
+}
+
 TEST_F(SqlDmlPathsCoverageTest, MaterializedViewRefreshToleratesRowCollation) {
   Query("CREATE TABLE src (id INT64, v STRING COLLATE 'und:ci')");
   Query(

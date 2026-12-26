@@ -2413,10 +2413,10 @@ struct DerivedTableInput {
           const Column& col = sc.GetColumn(i);
           if (skip_null && (row[i].IsNull() || col.Type() == VT::kNull))
             continue;
-          // Rows that disagree on a nested collation have no common order; an
-          // undeclared column stores them all without one.
+          // An undeclared ARRAY/STRUCT column cannot enforce a nested
+          // collation, so strip nested collation tags unconditionally.
           if (In(col.Type(), VT::kArray, VT::kStruct) && !col.HasNestedType() &&
-              i < facts.size() && facts[i].shape.Mixed()) {
+              !row[i].IsNull()) {
             row[i] = StripNestedCollations(row[i]);
           }
           if (Status st = CoerceColValue(col, &row[i], false, err); st != kOk)
