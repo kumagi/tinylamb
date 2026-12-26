@@ -48,6 +48,10 @@ class CatalogReader {
       std::string_view /*table_name*/) const {
     return 0;
   }
+  [[nodiscard]] virtual uint64_t TablePendingDeletedMutations(
+      std::string_view /*table_name*/) const {
+    return 0;
+  }
   [[nodiscard]] virtual bool TracksCatalogCommitTimestamp() const noexcept {
     return false;
   }

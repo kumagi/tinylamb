@@ -4107,8 +4107,12 @@ StatusOr<TableStatistics> Database::GetStatistics(
     // Overlay unflushed in-memory committed DML count outside
     // shared_stats_cache_mu_ so OOR extrapolation sees live appends before the
     // next checkpoint flush (planner-only hint; cached entry stays unchanged).
-    cached_hit->SetModificationCount(std::max(
-        cached_hit->ModificationCount(), TablePendingMutations(lookup_key)));
+    const uint64_t pending_mods = TablePendingMutations(lookup_key);
+    const uint64_t pending_del = TablePendingDeletedMutations(lookup_key);
+    if (pending_mods >= cached_hit->ModificationCount()) {
+      cached_hit->SetModificationCount(pending_mods);
+      cached_hit->SetDeletedModificationCount(pending_del);
+    }
     cached_hit->SetUnanalyzedDeltaUpper(TableUnanalyzedDeltaUpper(
         cached_canonical, cached_hit->LayoutGeneration()));
     return std::move(*cached_hit);
@@ -4341,8 +4345,12 @@ StatusOr<TableStatistics> Database::GetStatistics(
     }
   }
   if (!stats_dirty && snapshot >= catalog_commit_ts) {
-    ts.SetModificationCount(
-        std::max(ts.ModificationCount(), TablePendingMutations(lookup_key)));
+    const uint64_t pending_mods = TablePendingMutations(lookup_key);
+    const uint64_t pending_del = TablePendingDeletedMutations(lookup_key);
+    if (pending_mods >= ts.ModificationCount()) {
+      ts.SetModificationCount(pending_mods);
+      ts.SetDeletedModificationCount(pending_del);
+    }
   }
   ts.SetUnanalyzedDeltaUpper(
       tbl.UnanalyzedMutationUpperBound(ts.LayoutGeneration()));
@@ -5739,14 +5747,23 @@ void Database::MarkTableStatsPublished(std::string_view canonical_name,
     entry.analyzed_rows = rows;
     if (retain_delta) {
       const uint64_t captured = entry.pending_publish_captured_mods;
+      const uint64_t captured_del = entry.pending_publish_captured_del_mods;
       entry.committed_mutations = entry.committed_mutations >= captured
                                       ? (entry.committed_mutations - captured)
                                       : 0;
+      entry.committed_deleted_mutations =
+          entry.committed_deleted_mutations >= captured_del
+              ? (entry.committed_deleted_mutations - captured_del)
+              : 0;
+      entry.committed_deleted_mutations = std::min(
+          entry.committed_deleted_mutations, entry.committed_mutations);
     } else {
       entry.committed_mutations = 0;
+      entry.committed_deleted_mutations = 0;
     }
     entry.pending_publish_run_token = 0;
     entry.pending_publish_captured_mods = 0;
+    entry.pending_publish_captured_del_mods = 0;
     const bool is_dirty = entry.committed_mutations > 0;
     if (was_dirty && !is_dirty) {
       DecrementPendingHint(dirty_tables_hint_);
@@ -5780,7 +5797,7 @@ void Database::MarkTableStatsPublished(std::string_view canonical_name,
 }
 
 void Database::RecordTableDmlCommitted(std::string_view table_name,
-                                       uint64_t mutated_rows) {
+                                       uint64_t mutated_rows, bool is_delete) {
   if (mutated_rows == 0 || table_name.empty()) {
     return;
   }
@@ -5795,6 +5812,13 @@ void Database::RecordTableDmlCommitted(std::string_view table_name,
                 std::numeric_limits<uint64_t>::max() - mutated_rows
             ? std::numeric_limits<uint64_t>::max()
             : entry.committed_mutations + mutated_rows;
+    if (is_delete) {
+      entry.committed_deleted_mutations =
+          entry.committed_deleted_mutations >
+                  std::numeric_limits<uint64_t>::max() - mutated_rows
+              ? std::numeric_limits<uint64_t>::max()
+              : entry.committed_deleted_mutations + mutated_rows;
+    }
     if (!was_dirty && entry.committed_mutations > 0) {
       dirty_tables_hint_.fetch_add(1, std::memory_order_relaxed);
     }
@@ -5813,7 +5837,7 @@ void Database::RecordTableDmlCommitted(std::string_view table_name,
 
 void Database::RecordTableDmlOnCommit(TransactionContext& ctx,
                                       std::string_view table_name,
-                                      uint64_t mutated_rows) {
+                                      uint64_t mutated_rows, bool is_delete) {
   if (mutated_rows == 0 || table_name.empty()) {
     return;
   }
@@ -5823,10 +5847,11 @@ void Database::RecordTableDmlOnCommit(TransactionContext& ctx,
                                     mutated_rows);
   }
   std::string name = AsciiToLower(table_name);
-  ctx.txn_.AddFinishHook(MakeFinishHook(
-      [this, name = std::move(name), mutated_rows](TransactionStatus status) {
+  ctx.txn_.AddFinishHook(
+      MakeFinishHook([this, name = std::move(name), mutated_rows,
+                      is_delete](TransactionStatus status) {
         if (status == TransactionStatus::kCommitted) {
-          RecordTableDmlCommitted(name, mutated_rows);
+          RecordTableDmlCommitted(name, mutated_rows, is_delete);
         }
       }));
 }
@@ -5853,6 +5878,15 @@ uint64_t Database::TablePendingMutations(std::string_view table_name) const {
   std::scoped_lock lock(stats_freshness_mu_);
   const auto it = stats_freshness_.find(key);
   return it != stats_freshness_.end() ? it->second.committed_mutations : 0;
+}
+
+uint64_t Database::TablePendingDeletedMutations(
+    std::string_view table_name) const {
+  const std::string key = AsciiToLower(table_name);
+  std::scoped_lock lock(stats_freshness_mu_);
+  const auto it = stats_freshness_.find(key);
+  return it != stats_freshness_.end() ? it->second.committed_deleted_mutations
+                                      : 0;
 }
 
 uint64_t Database::TableStatsEpoch(std::string_view canonical) const {
@@ -5920,6 +5954,7 @@ Status Database::RunAutoAnalyzeTableWithPolicy(
     snapshot_mutations = it->second.committed_mutations;
     prior_timeouts = it->second.consecutive_timeouts;
   }
+  const uint64_t snapshot_del_mutations = TablePendingDeletedMutations(key);
   ScopeExit clear_inflight([&] {
     {
       std::scoped_lock lock(stats_freshness_mu_);
@@ -5930,6 +5965,7 @@ Status Database::RunAutoAnalyzeTableWithPolicy(
         it->second.in_flight_token = 0;
         it->second.pending_publish_run_token = 0;
         it->second.pending_publish_captured_mods = 0;
+        it->second.pending_publish_captured_del_mods = 0;
       }
     }
     stats_freshness_cv_.notify_all();
@@ -6126,6 +6162,7 @@ Status Database::RunAutoAnalyzeTableWithPolicy(
   // stats_freshness_mu_) so mutations committing between snapshot capture and
   // pub_ctx commit are never dropped.
   uint64_t during_scan = 0;
+  uint64_t during_scan_del = 0;
   bool ownership_lost = false;
   {
     std::scoped_lock lock(stats_freshness_mu_);
@@ -6138,8 +6175,14 @@ Status Database::RunAutoAnalyzeTableWithPolicy(
       during_scan = it->second.committed_mutations > snapshot_mutations
                         ? it->second.committed_mutations - snapshot_mutations
                         : 0;
+      during_scan_del =
+          it->second.committed_deleted_mutations > snapshot_del_mutations
+              ? it->second.committed_deleted_mutations - snapshot_del_mutations
+              : 0;
+      during_scan_del = std::min(during_scan_del, during_scan);
       it->second.pending_publish_run_token = run_token;
       it->second.pending_publish_captured_mods = snapshot_mutations;
+      it->second.pending_publish_captured_del_mods = snapshot_del_mutations;
     }
   }
   if (ownership_lost) {
@@ -6147,6 +6190,7 @@ Status Database::RunAutoAnalyzeTableWithPolicy(
     return Status::kSuccess;
   }
   stats.SetModificationCount(during_scan);
+  stats.SetDeletedModificationCount(during_scan_del);
   const Status upd_st =
       UpdateStatisticsInternal(pub_ctx, table_name, stats, run_token);
   if (!upd_st.ok()) {

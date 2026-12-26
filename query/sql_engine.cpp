@@ -5737,10 +5737,12 @@ namespace {
 class DmlFreshnessCommitHook final : public TransactionFinishHook {
  public:
   DmlFreshnessCommitHook(Database* db, string table_name,
-                         std::shared_ptr<std::atomic<uint64_t>> pending_rows)
+                         std::shared_ptr<std::atomic<uint64_t>> pending_rows,
+                         bool is_delete = false)
       : db_(db),
         table_name_(std::move(table_name)),
-        pending_rows_(std::move(pending_rows)) {}
+        pending_rows_(std::move(pending_rows)),
+        is_delete_(is_delete) {}
 
   void OnTransactionFinished(TransactionStatus status) noexcept override {
     if (status != TransactionStatus::kCommitted || db_ == nullptr ||
@@ -5749,7 +5751,7 @@ class DmlFreshnessCommitHook final : public TransactionFinishHook {
     }
     const uint64_t rows = pending_rows_->load(std::memory_order_acquire);
     if (rows > 0) {
-      db_->RecordTableDmlCommitted(table_name_, rows);
+      db_->RecordTableDmlCommitted(table_name_, rows, is_delete_);
     }
   }
 
@@ -5757,6 +5759,7 @@ class DmlFreshnessCommitHook final : public TransactionFinishHook {
   Database* db_;
   string table_name_;
   std::shared_ptr<std::atomic<uint64_t>> pending_rows_;
+  bool is_delete_{false};
 };
 
 class DmlFreshnessTrackerExecutor final : public ExecutorBase {
@@ -5765,14 +5768,15 @@ class DmlFreshnessTrackerExecutor final : public ExecutorBase {
       Executor inner, Database* db, TxnCtx* ctx, string table_name,
       std::shared_ptr<feedback::CeFeedbackCache> ce_feedback = nullptr,
       bool has_returning = false,
-      std::weak_ptr<const Insert> returning_insert = {})
+      std::weak_ptr<const Insert> returning_insert = {}, bool is_delete = false)
       : inner_(std::move(inner)),
         db_(db),
         ctx_(ctx),
         table_name_(std::move(table_name)),
         ce_feedback_(std::move(ce_feedback)),
         returning_insert_(std::move(returning_insert)),
-        has_returning_(has_returning) {}
+        has_returning_(has_returning),
+        is_delete_(is_delete) {}
 
   size_t NextBatch(DataChunk* dst,
                    size_t max_rows = kDefaultVectorSize) override {
@@ -5869,7 +5873,7 @@ class DmlFreshnessTrackerExecutor final : public ExecutorBase {
     if (pending_commit_rows_ == nullptr) {
       pending_commit_rows_ = make_shared<std::atomic<uint64_t>>(delta);
       ctx_->txn_.AddFinishHook(make_shared<DmlFreshnessCommitHook>(
-          db_, AsciiToLower(table_name_), pending_commit_rows_));
+          db_, AsciiToLower(table_name_), pending_commit_rows_, is_delete_));
       return;
     }
     constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
@@ -5890,6 +5894,7 @@ class DmlFreshnessTrackerExecutor final : public ExecutorBase {
   bool mv_epoch_bumped_{false};
   Status mv_stale_error_{Status::kSuccess};
   bool has_returning_{false};
+  bool is_delete_{false};
   uint64_t mutated_rows_{0};
   uint64_t recorded_rows_{0};
   size_t batches_seen_{0};
@@ -6006,9 +6011,11 @@ Executor SqlEngine::MaybeWrapDmlFreshnessTracker(TxnCtx& ctx, Executor exec) {
        *last_statement_type_ == StatementType::kUpdate ||
        *last_statement_type_ == StatementType::kDelete ||
        *last_statement_type_ == StatementType::kMerge)) {
+    const bool is_delete = (*last_statement_type_ == StatementType::kDelete);
     return Executor(make_shared<DmlFreshnessTrackerExecutor>(
         std::move(exec), database_, &ctx, AsciiToLower(last_dml_table_),
-        ce_feedback_, last_dml_has_returning_, std::move(returning_insert)));
+        ce_feedback_, last_dml_has_returning_, std::move(returning_insert),
+        is_delete));
   }
   return exec;
 }

@@ -968,8 +968,19 @@ class TableStatistics {
   [[nodiscard]] uint64_t ModificationCount() const {
     return modification_count_;
   }
+  [[nodiscard]] uint64_t DeletedModificationCount() const {
+    return deleted_modification_count_;
+  }
+  [[nodiscard]] uint64_t OorModificationCount() const {
+    return modification_count_ >= deleted_modification_count_
+               ? (modification_count_ - deleted_modification_count_)
+               : 0;
+  }
   void SetAnalyzedAtMs(int64_t ms) { analyzed_at_ms_ = ms; }
   void SetModificationCount(uint64_t mods) { modification_count_ = mods; }
+  void SetDeletedModificationCount(uint64_t del) {
+    deleted_modification_count_ = del;
+  }
   // GetStatistics-time snapshot of the verified upper bound on cumulative
   // unanalyzed row mutations (inserts + in-place rewrites + historical MVCC
   // pre-images) relative to `layout_generation_`. Empty (std::nullopt) fails
@@ -1080,6 +1091,7 @@ class TableStatistics {
   uint64_t layout_generation_{0};
   int64_t analyzed_at_ms_{0};
   uint64_t modification_count_{0};
+  uint64_t deleted_modification_count_{0};
   std::optional<uint64_t> unanalyzed_delta_upper_;
   double sample_rate_{0.0};
   bool is_measured_{false};

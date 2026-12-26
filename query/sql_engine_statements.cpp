@@ -5817,10 +5817,15 @@ ExecOr SqlEngine::ExecuteRefreshMaterializedView(
     };
     RETURN_IF_FAIL(database_->PutMaterializedViewMeta(ctx, name, meta));
   }
-  const uint64_t total_mutated =
-      static_cast<uint64_t>(deleted_rows) + static_cast<uint64_t>(input.rows);
-  if (total_mutated != 0) {
-    database_->RecordTableDmlOnCommit(ctx, name, total_mutated);
+  if (deleted_rows != 0) {
+    database_->RecordTableDmlOnCommit(ctx, name,
+                                      static_cast<uint64_t>(deleted_rows),
+                                      /*is_delete=*/true);
+  }
+  if (input.rows != 0) {
+    database_->RecordTableDmlOnCommit(ctx, name,
+                                      static_cast<uint64_t>(input.rows),
+                                      /*is_delete=*/false);
   }
   if (ce_feedback_ != nullptr) {
     ce_feedback_->InvalidateTable(Low(name));

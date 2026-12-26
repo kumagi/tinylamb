@@ -6587,11 +6587,11 @@ double EstimateColumnConjuncts(const TableStatistics& table,
     }
     double cnt =
         any_range
-            ? std::min(nn,
-                       stats.EstimateRange(lower, lower_inc, upper, upper_inc) +
-                           ExtrapolateOorRangeRows(stats, lower, lower_inc,
-                                                   upper, upper_inc,
-                                                   table.ModificationCount()))
+            ? std::min(
+                  nn, stats.EstimateRange(lower, lower_inc, upper, upper_inc) +
+                          ExtrapolateOorRangeRows(stats, lower, lower_inc,
+                                                  upper, upper_inc,
+                                                  table.OorModificationCount()))
             : nn;
     const std::vector<size_t> distinct_neq =
         FirstDistinctValueIndices(neq_vals, coll);
@@ -7810,13 +7810,13 @@ double EstimatePredicate(const TableStatistics& table,
       const double eq = st.EstimateEqual(cand[i]);
       if (eq > 0.0) {
         total_eq += eq;
-      } else if (table.ModificationCount() > 0) {
+      } else if (table.OorModificationCount() > 0) {
         oor_eq_sum += ExtrapolateOorEqualRows(
-            st, cand[i], table.ModificationCount(), is_unique);
+            st, cand[i], table.OorModificationCount(), is_unique);
       }
     }
     if (oor_eq_sum > 0.0) {
-      total_eq += std::min(oor_eq_sum, Dbl(table.ModificationCount()));
+      total_eq += std::min(oor_eq_sum, Dbl(table.OorModificationCount()));
     }
     if (distinct.empty() && unknown_items == 0) {
       return 0.0;
@@ -8154,7 +8154,7 @@ double EstimatePredicate(const TableStatistics& table,
             st, table.Rows(), BinaryOperation::kEquals, v, nullptr, true,
             static_cast<size_t>(off) < schema.ColumnCount() &&
                 schema.GetColumn(static_cast<size_t>(off)).IsUnsigned(),
-            table.IsSampled(), table.ModificationCount(),
+            table.IsSampled(), table.OorModificationCount(),
             IsUniqueSchemaCol(schema, static_cast<size_t>(off)));
       }
       return is_distinct ? ClampProbability(1.0 - eq_prob)
@@ -8203,7 +8203,7 @@ double EstimatePredicate(const TableStatistics& table,
         is_blind_fallback, true,
         col_idx < schema.ColumnCount() &&
             schema.GetColumn(col_idx).IsUnsigned(),
-        table.IsSampled(), table.ModificationCount(),
+        table.IsSampled(), table.OorModificationCount(),
         IsUniqueSchemaCol(schema, col_idx));
   }
   if (const auto eatom = ExtractExprAtomicPredicate(table, schema, predicate);
@@ -15621,6 +15621,7 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
     sample_rate_ = is_measured_ ? 1.0 : 0.0;
     layout_generation_ = generation;
     modification_count_ = 0;
+    deleted_modification_count_ = 0;
     unanalyzed_delta_upper_.reset();
     if (target_inc != nullptr && generation != 0 && txn.ID() != 0 &&
         txn.IsManagerAttached() &&
@@ -16488,6 +16489,7 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
                                             preimage_bound);
   }
   modification_count_ = 0;
+  deleted_modification_count_ = 0;
   analyzed_at_ms_ = std::chrono::duration_cast<std::chrono::milliseconds>(
                         std::chrono::system_clock::now().time_since_epoch())
                         .count();

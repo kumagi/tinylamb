@@ -5866,6 +5866,65 @@ TEST(StatsV9CollectionTest, NonAscendingOorDecayTightensAtLargeOvershoot) {
   db->DeleteAll();
 }
 
+TEST(StatsV9CollectionTest, DeleteOnlyDmlDoesNotInflateOorExtrapolation) {
+  ScopedEnvVar disable_auto_tlcs("TINYLAMB_ANALYZE_AUTO_TLCS", "0");
+  const std::string path = "oor_del_only_" + RandomString(12);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(path));
+  const Schema sc("oor_del", {Column("id", ValueType::kInt64,
+                                     Constraint(Constraint::kPrimaryKey)),
+                              Column("v", ValueType::kInt64)});
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, sc));
+    for (int64_t i = 0; i < 1000; ++i) {
+      ASSERT_SUCCESS(
+          tbl.Insert(ctx.txn_, Row({Value(i), Value(i % 100)})).GetStatus());
+    }
+    ASSERT_SUCCESS(db->RefreshStatistics(ctx, "oor_del"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  db->RecordTableDmlCommitted("oor_del", 500, /*is_delete=*/true);
+  EXPECT_EQ(db->TablePendingMutations("oor_del"), 500U);
+  EXPECT_EQ(db->TablePendingDeletedMutations("oor_del"), 500U);
+  EXPECT_TRUE(db->TableNeedsAutoAnalyze("oor_del"));
+  {
+    TransactionContext ro = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, st,
+                          db->GetStatistics(ro, "oor_del"));
+    EXPECT_EQ(st.ModificationCount(), 500U);
+    EXPECT_EQ(st.DeletedModificationCount(), 500U);
+    EXPECT_EQ(st.OorModificationCount(), 0U);
+    const double gt_hi =
+        st.Rows() *
+        st.EstimateSelectivity(
+            sc, BinaryExpressionExp(ColumnValueExp(ColumnName("v")),
+                                    BinaryOperation::kGreaterThan,
+                                    ConstantValueExp(Value(int64_t{1000}))));
+    EXPECT_LE(gt_hi, 1.0 + 1e-6);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+
+  db->RecordTableDmlCommitted("oor_del", 400, /*is_delete=*/false);
+  EXPECT_EQ(db->TablePendingMutations("oor_del"), 900U);
+  EXPECT_EQ(db->TablePendingDeletedMutations("oor_del"), 500U);
+  {
+    TransactionContext ro = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, st,
+                          db->GetStatistics(ro, "oor_del"));
+    EXPECT_EQ(st.OorModificationCount(), 400U);
+    const double gt_hi =
+        st.Rows() *
+        st.EstimateSelectivity(
+            sc, BinaryExpressionExp(ColumnValueExp(ColumnName("v")),
+                                    BinaryOperation::kGreaterThan,
+                                    ConstantValueExp(Value(int64_t{1000}))));
+    EXPECT_GT(gt_hi, 10.0);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+  db->DeleteAll();
+}
+
 TEST(StatsV9CollectionTest,
      ExpressionStatsCodecKeyMatchingFilterAndGroupByNdv) {
   ScopedEnvVar disable_auto_tlcs("TINYLAMB_ANALYZE_AUTO_TLCS", "0");

@@ -218,12 +218,14 @@ class Database final : public CatalogReader {
 
   // 3B statistics freshness tracking & coalesced Auto-ANALYZE.
   void RecordTableDmlCommitted(std::string_view table_name,
-                               uint64_t mutated_rows);
+                               uint64_t mutated_rows, bool is_delete = false);
   void RecordTableDmlOnCommit(TransactionContext& ctx,
                               std::string_view table_name,
-                              uint64_t mutated_rows);
+                              uint64_t mutated_rows, bool is_delete = false);
   [[nodiscard]] bool TableNeedsAutoAnalyze(std::string_view table_name) const;
   [[nodiscard]] uint64_t TablePendingMutations(
+      std::string_view table_name) const override;
+  [[nodiscard]] uint64_t TablePendingDeletedMutations(
       std::string_view table_name) const override;
   // Per-table statistics epoch (backed by analyze_generation; incremented on
   // commit only, never on rollback). Case-insensitive on `canonical`.
@@ -561,6 +563,7 @@ class Database final : public CatalogReader {
     page_id_t first_pid{0};
     uint64_t analyzed_rows{0};
     uint64_t committed_mutations{0};
+    uint64_t committed_deleted_mutations{0};
     uint64_t analyze_generation{0};
     uint64_t layout_generation{0};
     // Monotonic (steady_clock) timestamp in ms; may be negative after reopen
@@ -572,6 +575,7 @@ class Database final : public CatalogReader {
     uint64_t in_flight_token{0};
     uint64_t pending_publish_run_token{0};
     uint64_t pending_publish_captured_mods{0};
+    uint64_t pending_publish_captured_del_mods{0};
     uint32_t consecutive_failures{0};
     uint32_t consecutive_timeouts{0};
     std::string last_failure_reason;
