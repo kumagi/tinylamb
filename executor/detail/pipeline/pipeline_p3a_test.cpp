@@ -9391,5 +9391,118 @@ TEST(PipelineP3aTest,
   }
 }
 
+TEST(PipelineP3aTest, C10AndC12CountersAndRulesFiredTelemetry) {
+  if (!StageEvalEnabled()) GTEST_SKIP();
+  constexpr uint32_t kN = 128;
+  const Schema sc(
+      "t", {Column("r", ValueType::kInt64), Column("c", ValueType::kInt64)});
+  const std::array<int64_t, 4> rle_vals{10, 20, 30, 40};
+  const std::array<uint32_t, 4> rle_ends{32, 64, 96, 128};
+  const uint64_t rle_null_bm = uint64_t{1} << 2;  // run 2 [64..96) is NULL
+  const std::array<uint64_t, 2> row_nulls{0ULL, 0x00000000FFFFFFFFULL};
+  const int64_t const_k = 5;
+
+  TileColumnView c_rle;
+  c_rle.data = rle_vals.data();
+  c_rle.null_bm = row_nulls.data();
+  c_rle.phys_rows = kN;
+  c_rle.null_count = 32;
+  c_rle.logical_type = ValueType::kInt64;
+  c_rle.phys_type = PhysType::FromLogical(ValueType::kInt64);
+  c_rle.encoding = TileEncoding::kRle;
+  c_rle.repr = ReprFacts{.alignment = alignof(int64_t)};
+  c_rle.meta.rle.run_ends = rle_ends.data();
+  c_rle.meta.rle.run_null_bm = &rle_null_bm;
+  c_rle.meta.rle.run_count = 4;
+
+  TileColumnView c_const;
+  c_const.data = &const_k;
+  c_const.phys_rows = kN;
+  c_const.logical_type = ValueType::kInt64;
+  c_const.phys_type = PhysType::FromLogical(ValueType::kInt64);
+  c_const.encoding = TileEncoding::kConst;
+  c_const.repr = ReprFacts{.alignment = alignof(int64_t)};
+
+  TileView tile;
+  tile.SetColumns(kN, {c_rle, c_const});
+  ASSERT_TRUE(tile.Valid());
+
+  class OneTileSource final : public PipelineSource {
+   public:
+    explicit OneTileSource(TileView t) : tile_(std::move(t)) {}
+    Status Open(PipelineContext*) override {
+      sent_ = false;
+      return Status::kSuccess;
+    }
+    StatusOr<bool> NextTile(PipelineContext*, TileArena&, TileView* out,
+                            size_t) override {
+      if (sent_) return false;
+      sent_ = true;
+      *out = tile_;
+      return true;
+    }
+    [[nodiscard]] std::string Describe() const override { return "OneTile"; }
+
+   private:
+    TileView tile_;
+    bool sent_{false};
+  };
+
+  const Expression pred = BinaryExpressionExp(
+      ColumnValueExp("r"), BinaryOperation::kGreaterThan,
+      BinaryExpressionExp(ColumnValueExp("c"), BinaryOperation::kAdd,
+                          ConstantValueExp(Value(int64_t{10}))));
+  const auto fstage = LambFilterStage::Match(pred, sc);
+  ASSERT_TRUE(fstage.has_value());
+  PipelineGraph g;
+  PipelineStage stage;
+  stage.name = "C10C12";
+  stage.source = std::make_shared<OneTileSource>(tile);
+  stage.operators.push_back(std::make_shared<FilterOp>(pred, sc, fstage));
+  stage.operators.push_back(std::make_shared<ProjectOp>(
+      std::vector<NamedExpression>{NamedExpression("r", ColumnValueExp("r")),
+                                   NamedExpression("c", ColumnValueExp("c"))},
+      sc));
+  g.stages.push_back(std::move(stage));
+  PipelineExecutor exec(nullptr, std::move(g));
+  std::vector<Row> got;
+  DataChunk chunk;
+  while (exec.NextBatch(&chunk, 1024) > 0) {
+    for (size_t i = 0; i < chunk.Size(); ++i) got.push_back(chunk.RowAt(i));
+  }
+  ASSERT_SUCCESS(exec.GetStatus());
+
+  EXPECT_EQ(got.size(), 64U);  // runs 1 (20) and 3 (40); run 2 is NULL
+  const auto m = exec.Metrics();
+  EXPECT_EQ(m.c10_run_aligned_batches, 1U);
+  EXPECT_EQ(m.c10_run_aligned_runs, 4U);
+  EXPECT_GE(m.c12_encoded_transfer_cols, 2U);
+  const std::string exp = exec.ExplainPipeline();
+  EXPECT_NE(exp.find("c10_run_aligned_batches=1/4"), std::string::npos) << exp;
+  EXPECT_NE(exp.find("c12_encoded_transfer_cols="), std::string::npos) << exp;
+  EXPECT_NE(exp.find("Rules fired: lamb:C10=1,lamb:C12="), std::string::npos)
+      << exp;
+
+  // Flat columns must not inflate C10 or C12 counters.
+  DataChunk flat_dc(sc, kN);
+  for (uint32_t i = 0; i < kN; ++i) {
+    flat_dc.Append(Row({Value(int64_t{i}), Value(int64_t{5})}));
+  }
+  PipelineGraph fg;
+  PipelineStage fstg;
+  fstg.name = "Flat";
+  fstg.source = MakeTestTileSource({flat_dc});
+  fstg.operators.push_back(std::make_shared<FilterOp>(pred, sc, fstage));
+  fg.stages.push_back(std::move(fstg));
+  PipelineExecutor fexec(nullptr, std::move(fg));
+  while (fexec.NextBatch(&chunk, 1024) > 0) {
+  }
+  ASSERT_SUCCESS(fexec.GetStatus());
+  EXPECT_EQ(fexec.Metrics().c10_run_aligned_batches, 0U);
+  EXPECT_EQ(fexec.Metrics().c12_encoded_transfer_cols, 0U);
+  EXPECT_EQ(fexec.ExplainPipeline().find("lamb:C10"), std::string::npos);
+  EXPECT_EQ(fexec.ExplainPipeline().find("lamb:C12"), std::string::npos);
+}
+
 }  // namespace
 }  // namespace tinylamb

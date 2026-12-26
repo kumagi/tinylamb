@@ -390,6 +390,11 @@ PipelineExecutionMetrics PipelineContext::Snapshot() const noexcept {
       lamb_group_jit_batches.load(std::memory_order_relaxed);
   m.fused_filter_reduce_batches =
       fused_filter_reduce_batches.load(std::memory_order_relaxed);
+  m.c10_run_aligned_batches =
+      c10_run_aligned_batches.load(std::memory_order_relaxed);
+  m.c10_run_aligned_runs = c10_run_aligned_runs.load(std::memory_order_relaxed);
+  m.c12_encoded_transfer_cols =
+      c12_encoded_transfer_cols.load(std::memory_order_relaxed);
   m.effective_dop = effective_dop;
   // A published input may have received a higher local admission.
   m.permitted_dop = std::max(permitted_dop, effective_dop);
@@ -7243,6 +7248,13 @@ std::string PipelineRunner::ExplainPipeline() const {
   if (m.fused_filter_reduce_batches > 0) {
     oss << " fused_filter_reduce_batches=" << m.fused_filter_reduce_batches;
   }
+  if (m.c10_run_aligned_batches > 0) {
+    oss << " c10_run_aligned_batches=" << m.c10_run_aligned_batches << "/"
+        << m.c10_run_aligned_runs;
+  }
+  if (m.c12_encoded_transfer_cols > 0) {
+    oss << " c12_encoded_transfer_cols=" << m.c12_encoded_transfer_cols;
+  }
   if (m.multi_consumer_fanout_groups > 0) {
     oss << " fanout_groups=" << m.multi_consumer_fanout_groups
         << " fanout_branches=" << m.multi_consumer_fanout_branches;
@@ -7262,6 +7274,18 @@ std::string PipelineRunner::ExplainPipeline() const {
   ExplainCompaction(oss, m.ooc);
   ExplainStageMovement(oss);
   ExplainL1aRecords(oss, m);
+  if (m.c10_run_aligned_batches > 0 || m.c12_encoded_transfer_cols > 0) {
+    oss << "\nRules fired: ";
+    bool first = true;
+    auto emit_rule = [&](const char* id, uint64_t cnt) {
+      if (cnt == 0U) return;
+      if (!first) oss << ',';
+      oss << "lamb:" << id << '=' << cnt;
+      first = false;
+    };
+    emit_rule("C10", m.c10_run_aligned_batches);
+    emit_rule("C12", m.c12_encoded_transfer_cols);
+  }
   return oss.str();
 }
 
@@ -7363,6 +7387,13 @@ void PipelineRunner::Dump(std::ostream& output, int indent) const {
   if (m.fused_filter_reduce_batches > 0) {
     output << " fused_filter_reduce_batches=" << m.fused_filter_reduce_batches;
   }
+  if (m.c10_run_aligned_batches > 0) {
+    output << " c10_run_aligned_batches=" << m.c10_run_aligned_batches << "/"
+           << m.c10_run_aligned_runs;
+  }
+  if (m.c12_encoded_transfer_cols > 0) {
+    output << " c12_encoded_transfer_cols=" << m.c12_encoded_transfer_cols;
+  }
   if (m.multi_consumer_fanout_groups > 0) {
     output << " fanout_groups=" << m.multi_consumer_fanout_groups
            << " fanout_branches=" << m.multi_consumer_fanout_branches;
@@ -7384,6 +7415,18 @@ void PipelineRunner::Dump(std::ostream& output, int indent) const {
   ExplainL1aRecords(output, m);
   if (m.subquery_cache_hits > 0) {
     output << " correlated_result_cache_hits=" << m.subquery_cache_hits;
+  }
+  if (m.c10_run_aligned_batches > 0 || m.c12_encoded_transfer_cols > 0) {
+    output << '\n' << pad << "Rules fired: ";
+    bool first = true;
+    auto emit_rule = [&](const char* id, uint64_t cnt) {
+      if (cnt == 0U) return;
+      if (!first) output << ',';
+      output << "lamb:" << id << '=' << cnt;
+      first = false;
+    };
+    emit_rule("C10", m.c10_run_aligned_batches);
+    emit_rule("C12", m.c12_encoded_transfer_cols);
   }
 }
 

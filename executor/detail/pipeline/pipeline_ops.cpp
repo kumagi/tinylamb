@@ -8563,6 +8563,12 @@ StatusOr<bool> ParallelTableScanSource::NextTileLSTableFast(
               blk, w.lstable_row_cursor, representatives, starts.data(),
               &out_writer));
           weights->size = representatives;
+          if (ctx != nullptr) {
+            ctx->c10_run_aligned_batches.fetch_add(1,
+                                                   std::memory_order_relaxed);
+            ctx->c10_run_aligned_runs.fetch_add(representatives,
+                                                std::memory_order_relaxed);
+          }
         }
       }
       if (!representatives)
@@ -10629,9 +10635,11 @@ StatusOr<TileColumnView> StageResultTile(ValueType type, const int64_t* bits,
 // `phys_sel`, preserving `kConst`, `kDict` (when `dict_size <= max(count,
 // 256)`), `kRle` (when avg run length >= 4), and contiguous `kForBp` slices.
 // Caller retains `input.Pins()` (and `input`'s arena when borrowing strings).
-StatusOr<TileColumnView> GatherPassthroughColumn(
-    const TileColumnView& src, const uint32_t* phys_sel, uint32_t count,
-    TileArena& arena, PipelineContext* ctx = nullptr) {
+StatusOr<TileColumnView> GatherPassthroughColumnImpl(const TileColumnView& src,
+                                                     const uint32_t* phys_sel,
+                                                     uint32_t count,
+                                                     TileArena& arena,
+                                                     PipelineContext* ctx) {
   if (count == 0U) {
     return TileView::FlattenColumn(src, phys_sel, 0U, arena,
                                    /*copy_strings=*/false, src.repr.alias_set);
@@ -10950,6 +10958,22 @@ StatusOr<TileColumnView> GatherPassthroughColumn(
                                               /*copy_strings=*/false);
 }
 
+StatusOr<TileColumnView> GatherPassthroughColumn(
+    const TileColumnView& src, const uint32_t* phys_sel, uint32_t count,
+    TileArena& arena, PipelineContext* ctx = nullptr,
+    uint64_t* preserved_out = nullptr) {
+  auto res = GatherPassthroughColumnImpl(src, phys_sel, count, arena, ctx);
+  if (count > 0U && res.HasValue() && src.encoding != TileEncoding::kFlat &&
+      res.Value().encoding != TileEncoding::kFlat) {
+    if (preserved_out != nullptr) {
+      ++(*preserved_out);
+    } else if (ctx != nullptr) {
+      ctx->c12_encoded_transfer_cols.fetch_add(1, std::memory_order_relaxed);
+    }
+  }
+  return res;
+}
+
 // C12: dense gather over `rows` (logical by default, or physical when
 // `rows_are_physical` is true; empty `slots` = all columns) preserving
 // `kConst`/`kDict`/`kRle`/contiguous `kForBp` via `input.Pins()`.
@@ -10993,12 +11017,17 @@ Status GatherPreservingEncodingInto(const TileView& input,
   std::vector<TileColumnView> out_cols;
   RETURN_IF_FAIL(RunAllocSafe([&] { out_cols.reserve(out_n); },
                               "gather cols alloc failed"));
+  uint64_t c12_preserved = 0;
   for (size_t i = 0; i < out_n; ++i) {
     const size_t sc = slots.empty() ? i : slots[i];
-    ASSIGN_OR_RETURN(
-        TileColumnView, col,
-        GatherPassthroughColumn(input.Col(sc), phys_sel, count, arena, ctx));
+    ASSIGN_OR_RETURN(TileColumnView, col,
+                     GatherPassthroughColumn(input.Col(sc), phys_sel, count,
+                                             arena, ctx, &c12_preserved));
     out_cols.push_back(col);
+  }
+  if (ctx != nullptr && c12_preserved > 0U) {
+    ctx->c12_encoded_transfer_cols.fetch_add(c12_preserved,
+                                             std::memory_order_relaxed);
   }
   RowPosition* out_pos = nullptr;
   if (input.HasPositions()) {
@@ -12394,6 +12423,10 @@ bool TryBindEncodedStageInputs(
     for (uint32_t r = interval_starts[ri]; r < interval_ends[ri]; ++r) {
       rows->push_back(r);
     }
+  }
+  if (ctx != nullptr) {
+    ctx->c10_run_aligned_batches.fetch_add(1, std::memory_order_relaxed);
+    ctx->c10_run_aligned_runs.fetch_add(common_runs, std::memory_order_relaxed);
   }
   return true;
 }
@@ -13837,13 +13870,18 @@ StatusOr<bool> ProjectOp::TryRunStageTierC0(PipelineContext* ctx,
       }
       const TileColumnView& src = input.Col(*slot);
       if (filter_stage == nullptr && !input.HasSelection()) {
+        if (ctx != nullptr && count_u32 > 0U &&
+            src.encoding != TileEncoding::kFlat) {
+          ctx->c12_encoded_transfer_cols.fetch_add(1,
+                                                   std::memory_order_relaxed);
+        }
         cols.push_back(src);
         keep_input_pins = true;
         continue;
       }
-      ASSIGN_OR_RETURN(
-          TileColumnView, flat,
-          GatherPassthroughColumn(src, physical.data(), count_u32, out_arena));
+      ASSIGN_OR_RETURN(TileColumnView, flat,
+                       GatherPassthroughColumn(src, physical.data(), count_u32,
+                                               out_arena, ctx));
       cols.push_back(flat);
       keep_input_pins = true;
     } else {
@@ -14135,6 +14173,7 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
         std::vector<TileColumnView> out_cols;
         out_cols.reserve(projection.outputs.size());
         bool keep_pins = false;
+        uint64_t enc_c12_preserved = 0;
         for (const auto& ob : projection.outputs) {
           if (const auto* slot = std::get_if<size_t>(&ob)) {
             if (*slot >= input.ColumnCount() ||
@@ -14144,6 +14183,9 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
             }
             const TileColumnView& src = input.Col(*slot);
             if (!input.HasSelection()) {
+              if (n > 0U && src.encoding != TileEncoding::kFlat) {
+                ++enc_c12_preserved;
+              }
               out_cols.push_back(src);
               keep_pins = true;
             } else {
@@ -14152,7 +14194,8 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
                 phys[r] = input.MapRow(static_cast<uint32_t>(r));
               }
               auto flat_or = GatherPassthroughColumn(
-                  src, phys.data(), static_cast<uint32_t>(n), out_arena);
+                  src, phys.data(), static_cast<uint32_t>(n), out_arena, ctx,
+                  &enc_c12_preserved);
               if (!flat_or.HasValue()) {
                 enc_ok = false;
                 break;
@@ -14207,6 +14250,10 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
           out_cols.push_back(writer.Commit(static_cast<uint32_t>(n), nc));
         }
         if (enc_ok) {
+          if (ctx != nullptr && enc_c12_preserved > 0U) {
+            ctx->c12_encoded_transfer_cols.fetch_add(enc_c12_preserved,
+                                                     std::memory_order_relaxed);
+          }
           TileView batch;
           batch.SetColumns(static_cast<uint32_t>(n), std::move(out_cols));
           if (input.HasPositions()) {
@@ -14604,13 +14651,18 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
     if (const auto* slot = std::get_if<size_t>(&binding)) {
       const TileColumnView& src = input.Col(*slot);
       if (!filter && !input.HasSelection()) {
+        if (ctx != nullptr && count_u32 > 0U &&
+            src.encoding != TileEncoding::kFlat) {
+          ctx->c12_encoded_transfer_cols.fetch_add(1,
+                                                   std::memory_order_relaxed);
+        }
         cols.push_back(src);
         keep_input_pins = true;
         continue;
       }
-      ASSIGN_OR_RETURN(
-          TileColumnView, flat,
-          GatherPassthroughColumn(src, physical.data(), count_u32, out_arena));
+      ASSIGN_OR_RETURN(TileColumnView, flat,
+                       GatherPassthroughColumn(src, physical.data(), count_u32,
+                                               out_arena, ctx));
       cols.push_back(flat);
       keep_input_pins = true;
     } else if (index < direct_writers.size() && is_direct[index]) {
@@ -15200,6 +15252,18 @@ Status ProjectOp::ProcessTile(PipelineContext* ctx, const TileView& input,
     RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
     TileView projected = input.Project(compiled_->direct_cols);
     if (!projected.HasSelection()) {
+      if (ctx != nullptr && !projected.Empty()) {
+        uint64_t c12_preserved = 0;
+        for (size_t ci = 0; ci < projected.ColumnCount(); ++ci) {
+          if (projected.Col(ci).encoding != TileEncoding::kFlat) {
+            ++c12_preserved;
+          }
+        }
+        if (c12_preserved > 0U) {
+          ctx->c12_encoded_transfer_cols.fetch_add(c12_preserved,
+                                                   std::memory_order_relaxed);
+        }
+      }
       *output = std::move(projected);
       return Status::kSuccess;
     }
@@ -15317,11 +15381,15 @@ Status ProjectOp::EvaluateColumns(PipelineContext* ctx, const TileView& input,
     if (const auto* slot = std::get_if<size_t>(&binding)) {
       const TileColumnView& src = input.Col(*slot);
       if (input.HasSelection()) {
-        ASSIGN_OR_RETURN(
-            TileColumnView, flat,
-            GatherPassthroughColumn(src, input.SelectionData(), n, out_arena));
+        ASSIGN_OR_RETURN(TileColumnView, flat,
+                         GatherPassthroughColumn(src, input.SelectionData(), n,
+                                                 out_arena, ctx));
         cols[i] = flat;
       } else {
+        if (ctx != nullptr && n > 0U && src.encoding != TileEncoding::kFlat) {
+          ctx->c12_encoded_transfer_cols.fetch_add(1,
+                                                   std::memory_order_relaxed);
+        }
         cols[i] = src;
       }
       keep_input_pins = true;
@@ -15661,6 +15729,18 @@ Status ProjectOp::ProcessTileInPlaceSelection(PipelineContext* ctx,
   if (!tile->Empty()) {
     RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
     tile->ProjectSlotsInPlace(compiled_->direct_cols);
+    if (ctx != nullptr) {
+      uint64_t c12_preserved = 0;
+      for (size_t ci = 0; ci < tile->ColumnCount(); ++ci) {
+        if (tile->Col(ci).encoding != TileEncoding::kFlat) {
+          ++c12_preserved;
+        }
+      }
+      if (c12_preserved > 0U) {
+        ctx->c12_encoded_transfer_cols.fetch_add(c12_preserved,
+                                                 std::memory_order_relaxed);
+      }
+    }
   }
   *handled = true;
   return Status::kSuccess;
