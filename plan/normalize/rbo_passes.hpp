@@ -88,6 +88,13 @@ struct NormalizedMemoRoot {
     const cascades::Memo& memo, const Expression& expr,
     const std::string& cons_alias, const LogicalNode& prod_body);
 
+// Returns true when `node` and its entire subtree contain only pure,
+// deterministic, non-throwing operators/expressions (no sample barriers,
+// opaque derived/CTE/window/apply/unnest/kSingle nodes, or throwing
+// expressions), so replacing it with an empty node cannot suppress an error.
+[[nodiscard]] bool LogicalSubtreeSafeToDrop(const cascades::Memo& memo,
+                                            const LogicalNode& node);
+
 }  // namespace tinylamb::normalize
 
 #endif  // TINYLAMB_PLAN_NORMALIZE_RBO_PASSES_HPP

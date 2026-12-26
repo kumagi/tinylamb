@@ -323,5 +323,33 @@ TEST(RboSargPropagationTest, HavingFilterPushdownPreservesLeftToRightErrors) {
       << safe_plan;
 }
 
+TEST(RboSargPropagationTest, PullUpContradictionPreservesInnerSubtreeErrors) {
+  SargSql sql;
+  sql.Exec("CREATE TABLE pt (id INT64 PRIMARY KEY, a INT64);");
+  sql.Exec("INSERT INTO pt VALUES (1, 6), (2, 7);");
+
+  const std::string lim_sql =
+      "SELECT * FROM (SELECT id, a FROM pt WHERE a > 5 AND 1 / (a - 6) > 0 "
+      "LIMIT 10) s WHERE s.a < 2";
+  EXPECT_FALSE(sql.TryQuery(lim_sql).HasValue()) << sql.Explain(lim_sql);
+
+  const std::string grp_sql =
+      "SELECT * FROM (SELECT a, COUNT(1 / (a - 6)) AS c FROM pt WHERE a > 5 "
+      "GROUP BY a LIMIT 10) s WHERE s.a < 2";
+  EXPECT_FALSE(sql.TryQuery(grp_sql).HasValue()) << sql.Explain(grp_sql);
+
+  const std::string win_sql =
+      "SELECT * FROM (SELECT a, SUM(1 / (a - 6)) OVER () AS w FROM pt "
+      "WHERE a > 5) s WHERE s.a < 2";
+  EXPECT_FALSE(sql.TryQuery(win_sql).HasValue()) << sql.Explain(win_sql);
+
+  const std::string safe_sql =
+      "SELECT * FROM (SELECT id, a FROM pt WHERE a > 5 LIMIT 10) s "
+      "WHERE s.a < 2";
+  EXPECT_TRUE(sql.Query(safe_sql).empty());
+  EXPECT_NE(sql.Explain(safe_sql).find("EmptyResult"), std::string::npos)
+      << sql.Explain(safe_sql);
+}
+
 }  // namespace
 }  // namespace tinylamb

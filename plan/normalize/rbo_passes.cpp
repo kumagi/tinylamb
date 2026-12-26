@@ -986,7 +986,8 @@ bool SubtreeSafeToDrop(const Memo& m,
   }
   if (rd::OneOf(op, LO::kDerivedPlan, LO::kVectorSearch, LO::kSample,
                 LO::kRecursiveCte, LO::kApply, LO::kWindow, LO::kUnnest,
-                LO::kCteAnchor, LO::kCteProducer, LO::kCteConsumer)) {
+                LO::kCteAnchor, LO::kCteProducer, LO::kCteConsumer) ||
+      e.relational_statement != nullptr) {
     return false;
   }
   if (op == LO::kJoin &&
@@ -2254,6 +2255,7 @@ size_t SimplifySelAndJoinsRec(
                          return c && !ContainsParameterSlot(c) &&
                                 rd::SafePlannerExpression(m, c);
                        }) &&
+            SubtreeSafeToDrop(m, *node->kids[0]) &&
             !EnclosingFoldRefsAnti(m, enclosing_fold, *node)) {
           node = MakeEmpty(std::move(node->kids[0]), node->branch_local,
                            node->sample_barrier);
@@ -11401,6 +11403,11 @@ Expression TranslateCteConsumerExprToProducer(const cascades::Memo& memo,
                                               const std::string& cons_alias,
                                               const LogicalNode& prod_body) {
   return TranslateConsumerExprToProducer(memo, expr, cons_alias, prod_body);
+}
+
+bool LogicalSubtreeSafeToDrop(const cascades::Memo& memo,
+                              const LogicalNode& node) {
+  return SubtreeSafeToDrop(memo, node);
 }
 
 }  // namespace tinylamb::normalize
