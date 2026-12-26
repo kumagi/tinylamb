@@ -2313,106 +2313,160 @@ bool CodegenBuilder::EmitWindowKernel(JitWindowStage::Kernel kernel,
   Val* start_delta = field(&Desc::start_delta);
   Val* end_delta = field(&Desc::end_delta);
   Val* kind = field(&Desc::kind);  // 0: COUNT, 1: SUM, 2: AVG
-  Val* reads_value = u.Ne(kind, u.I64(0));
   Val* has_order = IsNotNullP(u, order_p);
   BB* bail = u.BB(fn, "wrr.bail");
   auto require = [&](Val* ok) { EmitBailIf(fn, u.Not(ok), bail, "wrr.ok"); };
   auto clamp_m = [&](Val* x) { return EmitClampI64(u, x, m); };
-  auto read_col = [&](Val* idx) -> pair<Val*, Val*> {
-    Val* valid = u.Not(EmitLaneNulls(1U, nulls, idx, /*maybe_absent=*/true));
-    Val* v = u.IfElse(
-        u.And(reads_value, valid), "wrr.lv",
-        [&]() -> Val* {
-          return u.LoadAt(u.i64, vals, idx, alignof(uint64_t), true);
-        },
-        [&]() -> Val* { return u.I64(0); });
-    return {valid, v};
-  };
-  Val* sum0 = EmitPackI128(u, DescField(st, &State::sum_lo),
-                           DescField(st, &State::sum_hi));
-  const auto res = emit_bitmask_loop(
-      fn, rel_lo, rel_hi, out_nulls, u.I64(0),
-      {DescField(st, &State::win_lo), DescField(st, &State::win_hi),
-       DescField(st, &State::cnt), sum0},
-      "wrr", [&](Val* rel, const vector<Val*>& s) -> pair<Val*, vector<Val*>> {
-        Val* wlo = clamp_m(u.Add(rel, start_delta));
-        Val* whi = clamp_m(u.Add(u.Add(rel, end_delta), u.I64(1)));
-        BB* b_emp = CurBB(u);
-        BB* b_act = u.BB(fn, "wrr.a");
-        BB* b_j = u.BB(fn, "wrr.j");
-        CBr(u, u.Ult(wlo, whi), b_act, b_j);
-        SetIP(u, b_act);
-        Val* jump = u.Ult(s[1], wlo);
-        Val* lo0 = u.Sel(jump, wlo, s[0]);
-        Val* hi0 = u.Sel(jump, wlo, s[1]);
-        Val* cnt0 = u.Sel(jump, u.I64(0), s[2]);
-        Val* sm0 = u.Sel(jump, CInt(u.i128, 0), s[3]);
-        auto slide = [&](Val* lo, Val* hi, llvm::ArrayRef<Val*> init,
-                         bool is_add, const char* tag) {
-          return EmitLoopRegion<1U>(
-              fn, lo, hi, init, tag,
-              [&](Val* idx, const auto& a) -> vector<Val*> {
-                auto [valid, v] = read_col(idx);
-                Val* v128 = SExt(u, v, u.i128);
-                return {is_add ? u.Add(a[0], u.Z64(valid))
-                               : u.Sub(a[0], u.Z64(valid)),
-                        is_add ? u.Add(a[1], v128) : u.Sub(a[1], v128)};
-              },
-              /*nuw_step=*/true, /*disable_vec_unroll=*/true);
-        };
-        const auto after_add = slide(hi0, whi, {cnt0, sm0}, true, "wrr.add");
-        const auto after_sub = slide(lo0, wlo, after_add, false, "wrr.sub");
-        Val* acnt = after_sub[0];
-        Val* asum = after_sub[1];
-        Val* anull = u.And(reads_value, u.Eq(acnt, u.I64(0)));
-        Val* abits = u.IfElse(
-            u.Or(anull, u.Not(reads_value)), "wrr.agg",
-            [&]() -> Val* { return u.Sel(anull, u.I64(0), acnt); },
-            [&]() -> Val* {
-              Val* sum64 = Trunc(u, asum, u.i64);
-              return u.IfElse(
-                  u.Eq(kind, u.I64(1)), "wrr.sm",
-                  [&]() -> Val* {
-                    require(u.Eq(SExt(u, sum64, u.i128), asum));
-                    return sum64;
+  // Fold `rel_lo` into the frame deltas and output pointers so the row loops
+  // step one zero-based index.
+  Val* rows = u.Sub(rel_hi, rel_lo);
+  Val* lo_base = u.Add(rel_lo, start_delta);
+  Val* hi_base = u.Add(u.Add(rel_lo, end_delta), u.I64(1));
+  Val* order_rows = Gep(u, u.i32, order_p, u.Sel(has_order, rel_lo, u.I64(0)));
+  Val* out_rows = Gep(u, u.i64, out_bits, u.Sel(has_order, u.I64(0), rel_lo));
+  Val* win_lo0 = DescField(st, &State::win_lo);
+  Val* win_hi0 = DescField(st, &State::win_hi);
+  // Versioned once on `nulls == nullptr` and COUNT vs SUM/AVG so each row loop
+  // keeps only its own columns and accumulators live. Without NULLs the count
+  // is the frame width, so COUNT needs no slide loop at all and SUM/AVG slide
+  // only the value.
+  auto emit_rows = [&](bool has_nulls, bool reads_value) {
+    vector<Val*> inits{win_lo0, win_hi0};
+    if (has_nulls) inits.push_back(DescField(st, &State::cnt));
+    if (reads_value) {
+      inits.push_back(EmitPackI128(u, DescField(st, &State::sum_lo),
+                                   DescField(st, &State::sum_hi)));
+    }
+    const size_t sum_at = has_nulls ? 3U : 2U;
+    const auto res = emit_bitmask_loop(
+        fn, u.I64(0), rows, out_nulls, u.I64(0), inits, "wrr",
+        [&](Val* row, const vector<Val*>& s) -> pair<Val*, vector<Val*>> {
+          Val* wlo = clamp_m(u.Add(row, lo_base));
+          Val* whi = clamp_m(u.Add(row, hi_base));
+          BB* b_emp = CurBB(u);
+          BB* b_act = u.BB(fn, "wrr.a");
+          BB* b_j = u.BB(fn, "wrr.j");
+          CBr(u, u.Ult(wlo, whi), b_act, b_j);
+          SetIP(u, b_act);
+          // Running {count, sum}: rows entering at the head, then leaving at
+          // the tail. A gap past the previous frame restarts from empty.
+          Val* cnt = u.Sub(whi, wlo);
+          Val* sum = nullptr;
+          if (has_nulls || reads_value) {
+            Val* jump = u.Ult(s[1], wlo);
+            Val* lo0 = u.Sel(jump, wlo, s[0]);
+            Val* hi0 = u.Sel(jump, wlo, s[1]);
+            vector<Val*> acc;
+            for (size_t k = 2; k < s.size(); ++k)
+              acc.push_back(u.Sel(jump, CInt(s[k]->getType(), 0), s[k]));
+            auto slide = [&](Val* lo, Val* hi, const vector<Val*>& init,
+                             bool is_add, const char* tag) {
+              auto step = [&](Val* x, Val* delta) {
+                return is_add ? u.Add(x, delta) : u.Sub(x, delta);
+              };
+              return EmitLoopRegion<1U>(
+                  fn, lo, hi, init, tag,
+                  [&](Val* idx, const auto& a) -> vector<Val*> {
+                    vector<Val*> next;
+                    Val* valid = nullptr;
+                    if (has_nulls) {
+                      valid = u.Not(IsNull(nulls, idx));
+                      next.push_back(step(a[0], u.Z64(valid)));
+                    }
+                    if (reads_value) {
+                      auto load = [&]() -> Val* {
+                        return u.LoadAt(u.i64, vals, idx, alignof(uint64_t),
+                                        true);
+                      };
+                      Val* v =
+                          valid == nullptr
+                              ? load()
+                              : u.IfElse(valid, "wrr.lv", load,
+                                         [&]() -> Val* { return u.I64(0); });
+                      next.push_back(step(a[next.size()], SExt(u, v, u.i128)));
+                    }
+                    return next;
                   },
-                  [&]() -> Val* {
-                    const auto limit = [&](int64_t v) {
-                      return llvm::ConstantInt::getSigned(u.i128, v);
-                    };
-                    require(u.And(
-                        u.b.CreateICmpSGE(asum, limit(-(int64_t{1} << 53))),
-                        u.b.CreateICmpSLE(asum, limit(int64_t{1} << 53))));
-                    Ty* f64 = u.b.getDoubleTy();
-                    return BCast(u,
-                                 u.b.CreateFDiv(u.b.CreateSIToFP(sum64, f64),
-                                                u.b.CreateSIToFP(acnt, f64)),
-                                 u.i64);
-                  });
-            });
-        BB* b_act_end = CurBB(u);
-        Br(u, b_j);
-        SetIP(u, b_j);
-        Val* bits = u.Phi2(u.i64, u.I64(0), b_emp, abits, b_act_end);
-        Val* nl = u.Phi2(u.i1, reads_value, b_emp, anull, b_act_end);
-        Val* nlo = u.Phi2(u.i64, s[0], b_emp, wlo, b_act_end);
-        Val* nhi = u.Phi2(u.i64, s[1], b_emp, whi, b_act_end);
-        Val* ncnt = u.Phi2(u.i64, s[2], b_emp, acnt, b_act_end);
-        Val* nsum = u.Phi2(u.i128, s[3], b_emp, asum, b_act_end);
-        Val* dst = u.IfElse(
-            has_order, "wrr.o",
-            [&]() -> Val* { return order_at(order_p, rel); },
-            [&]() -> Val* { return rel; });
-        u.StoreAt(u.i64, bits, out_bits, dst, alignof(uint64_t), true);
-        return {nl, {nlo, nhi, ncnt, nsum}};
-      });
-  u.Store(res[0], FieldPtr(st, &State::win_lo));
-  u.Store(res[1], FieldPtr(st, &State::win_hi));
-  u.Store(res[2], FieldPtr(st, &State::cnt));
-  const auto [slo, shi] = EmitUnpackI128(u, res[3]);
-  u.Store(slo, FieldPtr(st, &State::sum_lo));
-  u.Store(shi, FieldPtr(st, &State::sum_hi));
-  Ret(u, u.I64(1));
+                  /*nuw_step=*/true, /*disable_vec_unroll=*/true);
+            };
+            const auto added = slide(hi0, whi, acc, true, "wrr.add");
+            const auto after = slide(lo0, wlo, added, false, "wrr.sub");
+            if (has_nulls) cnt = after[0];
+            if (reads_value) sum = after.back();
+          }
+          Val* is_null = BFalse(u);
+          Val* value = cnt;
+          if (reads_value) {
+            if (has_nulls) is_null = u.Eq(cnt, u.I64(0));
+            value = u.IfElse(
+                is_null, "wrr.agg", [&]() -> Val* { return u.I64(0); },
+                [&]() -> Val* {
+                  Val* sum64 = Trunc(u, sum, u.i64);
+                  return u.IfElse(
+                      u.Eq(kind, u.I64(1)), "wrr.sm",
+                      [&]() -> Val* {
+                        require(u.Eq(SExt(u, sum64, u.i128), sum));
+                        return sum64;
+                      },
+                      [&]() -> Val* {
+                        const auto limit = [&](int64_t v) {
+                          return llvm::ConstantInt::getSigned(u.i128, v);
+                        };
+                        require(u.And(
+                            u.b.CreateICmpSGE(sum, limit(-(int64_t{1} << 53))),
+                            u.b.CreateICmpSLE(sum, limit(int64_t{1} << 53))));
+                        Ty* f64 = u.b.getDoubleTy();
+                        return BCast(
+                            u,
+                            u.b.CreateFDiv(u.b.CreateSIToFP(sum64, f64),
+                                           u.b.CreateSIToFP(cnt, f64)),
+                            u.i64);
+                      });
+                });
+          }
+          BB* b_act_end = CurBB(u);
+          Br(u, b_j);
+          SetIP(u, b_j);
+          vector<Val*> now{wlo, whi};
+          if (has_nulls) now.push_back(cnt);
+          if (reads_value) now.push_back(sum);
+          for (size_t k = 0; k < now.size(); ++k)
+            now[k] = u.Phi2(s[k]->getType(), s[k], b_emp, now[k], b_act_end);
+          Val* bits = u.Phi2(u.i64, u.I64(0), b_emp, value, b_act_end);
+          Val* nl = reads_value
+                        ? u.Phi2(u.i1, BTrue(u), b_emp, is_null, b_act_end)
+                        : static_cast<Val*>(BFalse(u));
+          Val* dst = u.IfElse(
+              IsNotNullP(u, order_rows), "wrr.o",
+              [&]() -> Val* { return order_at(order_rows, row); },
+              [&]() -> Val* { return row; });
+          u.StoreAt(u.i64, bits, out_rows, dst, alignof(uint64_t), true);
+          return {nl, now};
+        });
+    u.Store(res[0], FieldPtr(st, &State::win_lo));
+    u.Store(res[1], FieldPtr(st, &State::win_hi));
+    u.Store(has_nulls ? res[2] : u.Sub(res[1], res[0]),
+            FieldPtr(st, &State::cnt));
+    if (reads_value) {
+      const auto [slo, shi] = EmitUnpackI128(u, res[sum_at]);
+      u.Store(slo, FieldPtr(st, &State::sum_lo));
+      u.Store(shi, FieldPtr(st, &State::sum_hi));
+    }
+    Ret(u, u.I64(1));
+  };
+  BB* value_bb = u.BB(fn, "wrr.val");
+  BB* count_bb = u.BB(fn, "wrr.cnt");
+  CBr(u, u.Ne(kind, u.I64(0)), value_bb, count_bb);
+  for (const bool reads_value : {true, false}) {
+    SetIP(u, reads_value ? value_bb : count_bb);
+    BB* dense_bb = u.BB(fn, "wrr.nn");
+    BB* null_bb = u.BB(fn, "wrr.nl");
+    CBr(u, IsNullP(u, nulls), dense_bb, null_bb);
+    SetIP(u, dense_bb);
+    emit_rows(/*has_nulls=*/false, reads_value);
+    SetIP(u, null_bb);
+    emit_rows(/*has_nulls=*/true, reads_value);
+  }
   SetIP(u, bail);
   Ret(u, u.I64(0));
   if (tier != JitCompileTier::kTierD) {
