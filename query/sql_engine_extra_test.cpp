@@ -11675,4 +11675,109 @@ TEST_F(SqlEngineExtraTest,
   }
 }
 
+TEST_F(SqlEngineExtraTest,
+       PlanCacheReplaySharesCeFeedbackAndIsolatesDirtyTransactions) {
+  const std::string path = "sql_pc_cefb_share_" + RandomString(12);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(path));
+  db->SetAutoAnalyzeEnabled(false);
+  uint64_t committed_epoch = 0;
+  {
+    SqlEngine init(*db);
+    auto ctx = db->BeginContext();
+    RunSql(&init, &ctx, "CREATE TABLE pc_cf (id INT64, a INT64)");
+    RunSql(&init, &ctx,
+           "INSERT INTO pc_cf VALUES (1, 10), (2, 10), (3, 20), (4, 20), "
+           "(5, 20)");
+    RunSql(&init, &ctx, "ANALYZE pc_cf");
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+    auto ro = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, ro.GetTable("pc_cf"));
+    committed_epoch = ro.TableLayoutEpoch(*tbl);
+    ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
+  }
+  auto make_key = [&](int64_t val) {
+    const std::vector<feedback::RelationInstance> insts{
+        {.alias = "pc_cf",
+         .physical_table = "pc_cf",
+         .layout_generation = committed_epoch}};
+    const std::vector<Expression> preds{BinaryExpressionExp(
+        ColumnValueExp(ColumnName("pc_cf.a")), BinaryOperation::kEquals,
+        ConstantValueExp(Value(val)))};
+    return feedback::BuildCanonicalFeedbackKey(
+        static_cast<uint8_t>(cascades::LogicalOperator::kScan), insts, preds);
+  };
+
+  SqlEngine s1(*db);
+  // 1. Prime PlanCache on a = 10, then clear feedback so only the replay can
+  //    populate and flush a = 20.
+  {
+    auto ro = db->BeginReadOnlyContext();
+    ASSERT_EQ(RunSql(&s1, &ro, "SELECT id FROM pc_cf WHERE a = 10").size(), 2U);
+    ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
+  }
+  s1.CeFeedback().Clear();
+  db->ClearSharedCeFeedback();
+
+  const uint64_t replays_before = PlanCacheStats().replays.load();
+  {
+    auto ro = db->BeginReadOnlyContext();
+    ASSERT_EQ(RunSql(&s1, &ro, "SELECT id FROM pc_cf WHERE a = 20").size(), 3U);
+    ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
+  }
+  EXPECT_GT(PlanCacheStats().replays.load(), replays_before);
+
+  // While s1 is still alive, a new session sees the flushed replay feedback.
+  const auto key_20 = make_key(20);
+  ASSERT_TRUE(key_20.has_value());
+  {
+    SqlEngine s2(*db);
+    const auto peek = s2.CeFeedback().Peek(*key_20);
+    ASSERT_TRUE(peek.has_value());
+    EXPECT_DOUBLE_EQ(peek->observed_rows, 3.0);
+  }
+
+  // 2. Dirty-txn isolation: replay inside an uncommitted write transaction must
+  //    block shared export until the dirty transaction finishes and clear on
+  //    abort, while not leaving ce_feedback_dirty_txns_ stuck > 0.
+  s1.CeFeedback().Clear();
+  db->ClearSharedCeFeedback();
+  {
+    auto dirty = db->BeginContext();
+    RunSql(&s1, &dirty, "INSERT INTO pc_cf VALUES (6, 20), (7, 20)");
+    const uint64_t dirty_replays = PlanCacheStats().replays.load();
+    ASSERT_EQ(RunSql(&s1, &dirty, "SELECT id FROM pc_cf WHERE a = 20").size(),
+              5U);
+    EXPECT_GT(PlanCacheStats().replays.load(), dirty_replays);
+
+    // A concurrent clean commit on the same session must not flush while dirty
+    // is active.
+    {
+      auto ro = db->BeginReadOnlyContext();
+      ASSERT_EQ(RunSql(&s1, &ro, "SELECT id FROM pc_cf WHERE a = 10").size(),
+                2U);
+      ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
+    }
+    EXPECT_TRUE(db->ExportSharedCeFeedback().exact_entries.empty());
+
+    ASSERT_EQ(dirty.Abort(), Status::kSuccess);
+    EXPECT_EQ(s1.CeFeedback().Size(), 0U);
+  }
+
+  // After abort, dirty_txns counter is back to 0 and clean replay flushes.
+  {
+    auto ro = db->BeginReadOnlyContext();
+    ASSERT_EQ(RunSql(&s1, &ro, "SELECT id FROM pc_cf WHERE a = 10").size(), 2U);
+    ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
+  }
+  const auto key_10 = make_key(10);
+  ASSERT_TRUE(key_10.has_value());
+  {
+    SqlEngine s3(*db);
+    const auto peek = s3.CeFeedback().Peek(*key_10);
+    ASSERT_TRUE(peek.has_value());
+    EXPECT_DOUBLE_EQ(peek->observed_rows, 2.0);
+  }
+  db->DeleteAll();
+}
+
 }  // namespace tinylamb

@@ -15382,17 +15382,7 @@ optional<Executor> SqlEngine::ServeFromPlanCache(
                 }
                 lower_tbls.push_back(std::move(lower));
               }
-              if (ctx.txn_.WriteEpoch() != 0 || ctx.txn_.IsCatalogDirty() ||
-                  ctx.txn_.IsStatsDirty()) {
-                const txn_id_t tid = ctx.txn_.ID();
-                if (tid == 0 || ce_feedback_abort_hook_txn_ != tid) {
-                  ctx.txn_.AddFinishHook(
-                      make_shared<CeFeedbackAbortClearHook>(ce_feedback_));
-                  if (tid != 0) {
-                    ce_feedback_abort_hook_txn_ = tid;
-                  }
-                }
-              }
+              RegisterCeFeedbackMetadataAndHooks(ctx, lower_tbls);
               out_exec = make_shared<CeFeedbackObserverExecutor>(
                   std::move(out_exec), ce_feedback_, *fb_key,
                   fb_spec.estimated_rows,
