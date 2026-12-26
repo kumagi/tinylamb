@@ -208,6 +208,16 @@ the dependency-ordered relational route, which is why
 `ExecuteUnnestSelect` consults `RecursiveCteLiftable` before minting a
 work-table leaf.
 
+A CTE hides a base table of the same name, and WITH names match
+case-insensitively. `ExecuteSelectImpl` first runs `CteNameCanonicalizer`:
+references take the declared spelling, and a CTE whose name exists in the
+catalog is renamed (`dim$cte0`, with the written name kept as the alias), so a
+later `GetTable(name)` cannot reach the hidden table. The optimizer has the same
+guard: `QueryData::shadowed_cte_names_` carries every CTE in scope, and a rule
+that resolves a subquery FROM item against the catalog must check
+`IsShadowedCte()`. Tests: `SqlCteShadowingTest.*`,
+`OptimizerTest.ShadowedCteNamesNeverResolveToBaseTables`.
+
 CTE execution strategy is decided before the plan is built, in
 `PrepareStatement`, and the order is load-bearing: `InlineSingleUseCtes`
 (non-recursive entry with exactly one reference becomes a derived source, so

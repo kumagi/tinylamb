@@ -3460,6 +3460,268 @@ void BindOuterScopeInStatement(  // NOLINT(misc-no-recursion)
   }
 }
 
+// WITH names are case-insensitive identifiers, but every CTE map downstream is
+// keyed by exact spelling and many schema lookups probe the catalog by name.
+// Respell each reference as its declaration, and rename a CTE that hides a
+// catalog relation (its references keep the written name as their alias), so
+// no later lookup can reach the hidden base table.
+class CteNameCanonicalizer {
+ public:
+  explicit CteNameCanonicalizer(TxnCtx& ctx) : ctx_(ctx) {}
+
+  void Run(SelStmt* root) {
+    if (NeedsRewrite(*root, {})) {
+      Rewrite(root, {});
+    }
+  }
+
+ private:
+  // Lowercase name -> spelling in the rewritten statement.
+  using Scope = unordered_map<string, string>;
+
+  // Returns the scope of `stmt`'s main body and records declared -> new names.
+  Scope Enter(const SelStmt& stmt, const Scope& outer, Scope* declared) {
+    Scope scope = outer;
+    unordered_set<string> seen;
+    for (const auto& [name, _] : stmt.WithQueries()) {
+      const string lower = AsciiToLower(name);
+      string target = name;
+      if (ctx_.GetTable(name).HasValue()) {
+        do {
+          target = name + "$cte" + to_string(next_id_++);
+        } while (ctx_.GetTable(target).HasValue());
+      }
+      if (!seen.insert(lower).second) {
+        scope.erase(lower);  // Ambiguous duplicate: keep exact spellings.
+        target = name;
+      } else {
+        scope[lower] = target;
+      }
+      declared->emplace(name, std::move(target));
+    }
+    return scope;
+  }
+
+  // A non-recursive body does not see its own name, only an enclosing one.
+  static Scope BodyScope(const SelStmt& stmt, const string& name,
+                         const Scope& inner, const Scope& outer) {
+    Scope scope = inner;
+    if (!stmt.IsRecursiveWith(name)) {
+      const string lower = AsciiToLower(name);
+      scope.erase(lower);
+      if (auto it = outer.find(lower); it != outer.end()) {
+        scope.insert(*it);
+      }
+    }
+    return scope;
+  }
+
+  static const string* Respelled(const SelSrc& s, const Scope& scope) {
+    if (scope.empty() || s.table.empty() || s.query || s.unnest ||
+        s.vector_search.has_value()) {
+      return nullptr;
+    }
+    const auto it = scope.find(AsciiToLower(s.table));
+    return it != scope.end() && it->second != s.table ? &it->second : nullptr;
+  }
+
+  // NOLINTNEXTLINE(misc-no-recursion)
+  bool NeedsRewrite(const SelStmt& stmt, const Scope& outer) {
+    Scope declared;
+    const Scope scope = Enter(stmt, outer, &declared);
+    if (rg::any_of(declared,
+                   [](const auto& kv) { return kv.first != kv.second; })) {
+      return true;
+    }
+    for (const auto& [name, body] : stmt.WithQueries()) {
+      if (body && NeedsRewrite(*body, BodyScope(stmt, name, scope, outer))) {
+        return true;
+      }
+    }
+    bool found = false;
+    const auto visit_expr = [&](const Expr& e) {
+      sr::VisitExpressionQueryNodes(e, [&](const SelStmt* q) {
+        found = found || NeedsRewrite(*q, scope);
+      });
+    };
+    const auto visit_sources = [&](auto& self,
+                                   const vector<SelSrc>& srcs) -> void {
+      for (const SelSrc& s : srcs) {
+        found = found || Respelled(s, scope) != nullptr;
+        visit_expr(s.join_condition);
+        visit_expr(s.unnest);
+        self(self, s.nested_sources);
+      }
+    };
+    visit_sources(visit_sources, stmt.Sources());
+    sr::VisitStatementClauses(stmt, visit_expr);
+    sr::ForEachDirectChildStatement(
+        stmt, /*include_with=*/false, [&](const SelStmt& child) {
+          found = found || NeedsRewrite(child, scope);
+        });
+    return found;
+  }
+
+  // NOLINTNEXTLINE(misc-no-recursion)
+  shared_ptr<SelStmt> Copy(const shared_ptr<SelStmt>& stmt,
+                           const Scope& scope) {
+    if (!stmt) {
+      return stmt;
+    }
+    auto copy = make_shared<SelStmt>(*stmt);
+    Rewrite(copy.get(), scope);
+    return copy;
+  }
+
+  Expr RewriteExpr(const Expr& e,  // NOLINT(misc-no-recursion)
+                   const Scope& scope) {
+    if (!e || !ContainsQueryExpression(e)) {
+      return e;
+    }
+    if (e->Type() == TT::kQueryExp) {
+      const auto& qe = e->AsQueryExpression();
+      auto cloned = make_shared<QueryExpression>(
+          Copy(qe.Query(), scope), RewriteExpr(qe.Test(), scope), qe.Exists(),
+          qe.Negated(), qe.Op(), qe.Mode());
+      if (qe.ArrayResult()) {
+        cloned->SetArrayResult(true);
+        cloned->SetArrayElementSqlType(qe.ArrayElementSqlType());
+      }
+      return cloned;
+    }
+    vector<Expr> kids = ExpressionChildren(e);
+    for (Expr& k : kids) {
+      k = RewriteExpr(k, scope);
+    }
+    return WithExpressionChildren(e, std::move(kids));
+  }
+
+  void RewriteSources(vector<SelSrc>* srcs,  // NOLINT(misc-no-recursion)
+                      const Scope& scope) {
+    for (SelSrc& s : *srcs) {
+      if (const string* target = Respelled(s, scope)) {
+        if (s.alias.empty()) {
+          s.alias = s.table;
+        }
+        s.table = *target;
+      }
+      s.query = Copy(s.query, scope);
+      s.join_condition = RewriteExpr(s.join_condition, scope);
+      s.unnest = RewriteExpr(s.unnest, scope);
+      RewriteSources(&s.nested_sources, scope);
+    }
+  }
+
+  // NOLINTNEXTLINE(misc-no-recursion)
+  void Rewrite(SelStmt* stmt, const Scope& outer) {
+    Scope declared;
+    const Scope scope = Enter(*stmt, outer, &declared);
+    if (!stmt->WithQueries().empty()) {
+      const SelStmt orig = *stmt;
+      stmt->ClearWithQueries();
+      for (const string& name : orig.WithQueryOrder()) {
+        const auto it = orig.WithQueries().find(name);
+        if (it == orig.WithQueries().end()) {
+          continue;
+        }
+        auto body = Copy(it->second, BodyScope(orig, name, scope, outer));
+        const string& target = declared.at(name);
+        if (orig.IsRecursiveWith(name)) {
+          stmt->AddRecursiveWithQuery(target, std::move(body));
+        } else {
+          stmt->AddWithQuery(target, std::move(body));
+        }
+        if (const auto* depth = orig.RecursiveDepthOf(name)) {
+          stmt->SetRecursiveDepth(target, *depth);
+        }
+      }
+    }
+    const auto rewrite_all = [&](vector<Expr> exprs) {
+      for (Expr& e : exprs) {
+        e = RewriteExpr(e, scope);
+      }
+      return exprs;
+    };
+    if (!stmt->Sources().empty()) {
+      vector<SelSrc> srcs = stmt->Sources();
+      RewriteSources(&srcs, scope);
+      stmt->SetSources(std::move(srcs));
+    }
+    if (rg::any_of(stmt->SelectList(), [](const NamedExpr& ne) {
+          return ContainsQueryExpression(ne.expression);
+        })) {
+      vector<NamedExpr> items = stmt->SelectList();
+      for (NamedExpr& ne : items) {
+        ne.expression = RewriteExpr(ne.expression, scope);
+      }
+      stmt->SetSelectList(std::move(items));
+    }
+    if (ContainsQueryExpression(stmt->WhereClause())) {
+      stmt->SetWhereClause(RewriteExpr(stmt->WhereClause(), scope));
+    }
+    if (ContainsQueryExpression(stmt->Having())) {
+      stmt->SetHaving(RewriteExpr(stmt->Having(), scope));
+    }
+    if (ContainsQueryExpression(stmt->Qualify())) {
+      stmt->SetQualify(RewriteExpr(stmt->Qualify(), scope));
+    }
+    if (rg::any_of(stmt->DistinctOn(), ContainsQueryExpression)) {
+      stmt->SetDistinctOn(rewrite_all(stmt->DistinctOn()));
+    }
+    if (rg::any_of(stmt->GroupBy(), ContainsQueryExpression)) {
+      stmt->SetGroupBy(rewrite_all(stmt->GroupBy()));
+    }
+    if (rg::any_of(stmt->OrderBy(), [](const SelStmt::OrderByTerm& t) {
+          return ContainsQueryExpression(t.expression);
+        })) {
+      vector<SelStmt::OrderByTerm> terms = stmt->OrderBy();
+      for (auto& t : terms) {
+        t.expression = RewriteExpr(t.expression, scope);
+      }
+      stmt->SetOrderBy(std::move(terms));
+    }
+    RewriteSetOperations(stmt, scope);
+  }
+
+  void RewriteSetOperations(SelStmt* stmt,  // NOLINT(misc-no-recursion)
+                            const Scope& scope) {
+    const shared_ptr<SetOperationTree> tree = stmt->GetSetOperationTree();
+    if (stmt->UnionAll().empty() && tree == nullptr) {
+      return;
+    }
+    // The flat branch list and the tree share operand nodes; keep them shared.
+    unordered_map<const SelStmt*, shared_ptr<SelStmt>> copies;
+    const auto copy_once = [&](const shared_ptr<SelStmt>& operand) {
+      auto [it, inserted] = copies.try_emplace(operand.get());
+      if (inserted) {
+        it->second = Copy(operand, scope);
+      }
+      return it->second;
+    };
+    const auto branches = stmt->UnionAll();
+    const auto kinds = stmt->SetOperationKinds();
+    const auto matches = stmt->Matches();
+    stmt->ClearUnionAll();
+    for (size_t i = 0; i < branches.size(); ++i) {
+      stmt->AddSetOperation(
+          i < kinds.size() ? kinds[i] : SetOperationKind::kUnionAll,
+          copy_once(branches[i]),
+          i < matches.size() ? matches[i] : SetOperationMatch{});
+    }
+    if (tree != nullptr) {
+      auto copied = make_shared<SetOperationTree>(*tree);
+      copied->first = copy_once(copied->first);
+      for (auto& branch : copied->branches) {
+        branch = copy_once(branch);
+      }
+      stmt->SetSetOperationTree(std::move(copied));
+    }
+  }
+
+  TxnCtx& ctx_;
+  size_t next_id_{0};
+};
+
 }  // namespace
 
 SubqFn SqlEngine::MakeSubqueryExecutor(
@@ -4481,6 +4743,24 @@ Expr FindSelectAlias(const vector<NamedExpr>& items, string_view name) {
     }
   }
   return nullptr;
+}
+
+// Tells the optimizer which subquery FROM names are CTEs, not catalog tables.
+void RecordShadowedCtes(const SelStmt& stmt,
+                        const unordered_map<string, Plan>& inherited,
+                        const LiftedCtes* lifted, QueryData* q) {
+  auto& names = q->shadowed_cte_names_;
+  for (const auto& [name, _] : inherited) {
+    names.insert(AsciiToLower(name));
+  }
+  for (const auto& [name, _] : stmt.WithQueries()) {
+    names.insert(AsciiToLower(name));
+  }
+  if (lifted != nullptr) {
+    for (const string& name : lifted->covered) {
+      names.insert(AsciiToLower(name));
+    }
+  }
 }
 
 Status PopulateFromSources(
@@ -8655,6 +8935,7 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
   }
   const SelStmt& select = use_group_slots ? work_select : raw_select;
   QueryData core;
+  RecordShadowedCtes(select, inherited_shared_ctes_, lifted, &core);
   if (lifted != nullptr) {
     core.lifted_ctes_ = *lifted;
   }
@@ -10130,6 +10411,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
     return StatusError(SC::kInvalidArgument,
                        "ORDER BY item requires an expression");
   }
+  CteNameCanonicalizer(ctx).Run(select_statement.get());
   {
     const Status cycle = rd::ValidateCteDependencies(*select_statement);
     if (cycle != Status::kSuccess) {
@@ -12429,38 +12711,55 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
     sel.SetSources({std::move(dual)});
     clear_plan_cache_candidate();
   }
-  // Bind any FROM references to inherited Shared-CTE plans passed from a
-  // parent statement (multi-stage CTEs or nested derived tables over CTEs).
-  // Skip when ExecuteUnnestSelect will resolve inherited CTEs directly.
-  if (!inherited_shared_ctes_.empty() && !HasSetOps(sel) && !has_table_sample &&
-      !for_update && !has_unnest && !has_lateral) {
+  // Binds FROM references to CTEs in `ctes` to their shared plans.
+  const auto bind_cte_sources = [&](auto& self,
+                                    const unordered_map<string, Plan>& ctes,
+                                    vector<SelSrc>* srcs) -> bool {
     bool bound_any = false;
-    vector<SelSrc> updated_sources = sel.Sources();
-    for (SelSrc& s : updated_sources) {
-      if (s.query || s.unnest || s.is_lateral || s.sample ||
-          !s.using_columns.empty() || s.from_nested_join || s.table.empty()) {
+    for (SelSrc& s : *srcs) {
+      // Operands of a parenthesized join are references like any other.
+      bound_any |= self(self, ctes, &s.nested_sources);
+      if (s.query || s.unnest || s.is_lateral || s.table.empty()) {
         continue;
       }
-      if (sel.WithQueries().contains(s.table)) {
+      const auto it = ctes.find(s.table);
+      if (it == ctes.end() || !it->second) {
         continue;
       }
-      auto it = inherited_shared_ctes_.find(s.table);
-      if (it == inherited_shared_ctes_.end() || !it->second) {
+      const auto local = sel.WithQueries().find(s.table);
+      if (&ctes == &inherited_shared_ctes_ &&
+          local != sel.WithQueries().end()) {
         continue;
       }
       const string eff = s.alias.empty() ? s.table : s.alias;
       if (derived_plans.contains(eff)) {
         continue;
       }
-      auto rp = make_shared<RelationRenamePlan>(it->second, eff, "");
-      rp->SetSharedCte(true);
-      derived_plans.emplace(eff, std::move(rp));
-      s.query = make_shared<SelStmt>();
+      auto shared = make_shared<RelationRenamePlan>(it->second, eff, "");
+      shared->SetSharedCte(true);
+      Plan bound = std::move(shared);
+      if (s.sample.has_value()) {
+        bound = make_shared<RelationRenamePlan>(
+            make_shared<SamplePlan>(std::move(bound), *s.sample), eff, "");
+        s.sample.reset();
+      }
+      derived_plans.emplace(eff, std::move(bound));
+      s.query = local != sel.WithQueries().end() ? local->second
+                                                 : make_shared<SelStmt>();
       s.alias = eff;
       s.table.clear();
       bound_any = true;
     }
-    if (bound_any) {
+    return bound_any;
+  };
+  // Bind any FROM references to inherited Shared-CTE plans passed from a
+  // parent statement (multi-stage CTEs or nested derived tables over CTEs).
+  // Skip when ExecuteUnnestSelect will resolve inherited CTEs directly.
+  if (!inherited_shared_ctes_.empty() && !HasSetOps(sel) && !for_update &&
+      ((!has_unnest && !has_lateral) || unnest_join_needs_relational)) {
+    vector<SelSrc> updated_sources = sel.Sources();
+    if (bind_cte_sources(bind_cte_sources, inherited_shared_ctes_,
+                         &updated_sources)) {
       sel.SetSources(std::move(updated_sources));
       clear_plan_cache_candidate();
     }
@@ -12951,7 +13250,18 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
     if (can_lazy_share && !cte_names.empty() &&
         !stmt_expr_uses_cte(stmt_expr_uses_cte, candidate)) {
       unordered_set<string> site_aliases;
+      const auto names_cte = [&](auto& self, const SelSrc& s) -> bool {
+        return cte_names.contains(s.table) ||
+               rg::any_of(s.nested_sources,
+                          [&](const SelSrc& ns) { return self(self, ns); });
+      };
       for (const SelSrc& s : candidate.Sources()) {
+        if (rg::any_of(s.nested_sources, [&](const SelSrc& ns) {
+              return names_cte(names_cte, ns);
+            })) {
+          can_lazy_share = false;
+          break;
+        }
         if (!s.table.empty() && cte_names.contains(s.table)) {
           if (s.query || s.unnest || s.is_lateral || s.sample ||
               !s.using_columns.empty() || s.from_nested_join) {
@@ -13048,8 +13358,8 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       }
     }
   }
-  if (!sel.WithQueries().empty() && !HasSetOps(sel) && !has_table_sample &&
-      !for_update && database_ != nullptr) {
+  if (!sel.WithQueries().empty() && !HasSetOps(sel) && !for_update &&
+      database_ != nullptr) {
     unordered_set<string> cte_names;
     vector<string> decl_order;
     for (const string& name : sel.WithQueryOrder()) {
@@ -13143,26 +13453,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       shared_cte_guard.active = derived_plan_out == nullptr;
       inherited_shared_ctes_ = std::move(planned_ctes);
       vector<SelSrc> updated_sources = sel.Sources();
-      for (SelSrc& s : updated_sources) {
-        if (s.query || s.unnest || s.is_lateral || s.sample ||
-            s.from_nested_join || s.table.empty()) {
-          continue;
-        }
-        auto pit = local_planned.find(s.table);
-        if (pit == local_planned.end()) {
-          continue;
-        }
-        const string eff = s.alias.empty() ? s.table : s.alias;
-        if (derived_plans.contains(eff)) {
-          continue;
-        }
-        auto rp = make_shared<RelationRenamePlan>(pit->second, eff, "");
-        rp->SetSharedCte(true);
-        derived_plans.emplace(eff, std::move(rp));
-        s.query = sel.WithQueries().at(s.table);
-        s.alias = eff;
-        s.table.clear();
-      }
+      (void)bind_cte_sources(bind_cte_sources, local_planned, &updated_sources);
       sel.SetSources(std::move(updated_sources));
       sel.ClearWithQueries();
       plan_cache_exact_only_ = true;
@@ -13779,15 +14070,20 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
         agg_engine.allow_snapshot_proof_scans_ = allow_snapshot_proof_scans_;
         agg_engine.ce_feedback_ = ce_feedback_;
         agg_engine.inherited_shared_ctes_ = inherited_shared_ctes_;
+        // Bind under a name no SQL identifier can spell: a derived alias is
+        // not in scope for the FROM clause of an expression subquery.
+        const auto derived_name = [](const string& alias) {
+          return "$derived$" + alias;
+        };
         for (const auto& [da, dp] : derived_plans) {
           if (dp) {
-            agg_engine.inherited_shared_ctes_[da] = dp;
+            agg_engine.inherited_shared_ctes_[derived_name(da)] = dp;
           }
         }
         vector<SelSrc> agg_srcs = inner_agg.Sources();
         for (SelSrc& s : agg_srcs) {
           if (s.query && !s.alias.empty() && derived_plans.contains(s.alias)) {
-            s.table = s.alias;
+            s.table = derived_name(s.alias);
             s.query.reset();
           }
         }
@@ -13914,6 +14210,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       select_has_agg || rd::ContainsAggregate(sel.Having());
 
   QueryData query;
+  RecordShadowedCtes(sel, inherited_shared_ctes_, &lifted, &query);
   query.require_row_position_ = for_update;
   if (for_update) {
     query.wait_for_write_intent_ =

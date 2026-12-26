@@ -943,6 +943,11 @@ std::string ExtractProtoValueTableTypeFromSelect(
   return {};
 }
 
+bool QueryData::IsShadowedCte(std::string_view table) const {
+  return !shadowed_cte_names_.empty() &&
+         shadowed_cte_names_.contains(AsciiToLower(table));
+}
+
 bool IsScalarValueTableSelect(const SelectStatement& select) {
   const SelectStatement* target = &select;
   if (select.GetSetOperationTree() != nullptr &&

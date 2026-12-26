@@ -11390,4 +11390,50 @@ TEST_F(OptimizerTest, ScalarSubqueryPushdownStopsAtThrowingAncestorPredicate) {
   EXPECT_EQ(throwing_inner.find("$usq_"), std::string::npos) << throwing_inner;
 }
 
+TEST_F(OptimizerTest, ShadowedCteNamesNeverResolveToBaseTables) {
+  (void)ExecSqlRows(*rs_, "CREATE TABLE p03_f (k INT64, v INT64);");
+  (void)ExecSqlRows(*rs_, "CREATE TABLE p03_b (k INT64, v INT64);");
+  (void)ExecSqlRows(*rs_, "CREATE TABLE p03_dim (m INT64);");
+  (void)ExecSqlRows(*rs_, "INSERT INTO p03_f VALUES (1, 1), (2, 2);");
+  (void)ExecSqlRows(*rs_, "INSERT INTO p03_b VALUES (1, 1), (2, 2);");
+  (void)ExecSqlRows(*rs_, "INSERT INTO p03_dim VALUES (2);");
+  const auto plan_with = [&](const Expression& predicate, bool shadowed) {
+    TransactionContext ctx = rs_->BeginContext();
+    QueryData q{
+        {"p03_f", "p03_b"},
+        BinaryExpressionExp(
+            Compare("p03_f", "k", BinaryOperation::kEquals, "p03_b", "k"),
+            BinaryOperation::kAnd, predicate),
+        {NamedExpression("k", ColumnName("p03_f", "k"))}};
+    if (shadowed) {
+      q.shadowed_cte_names_.insert("p03_dim");
+    }
+    EXPECT_EQ(q.Rewrite(ctx), Status::kSuccess);
+    auto plan = Optimizer::Optimize(q, ctx);
+    EXPECT_TRUE(plan.HasValue());
+    std::string text = plan.HasValue() ? PlanText(plan.Value()) : "";
+    EXPECT_EQ(ctx.Abort(), Status::kSuccess);
+    return text;
+  };
+  const Expression scalar = AtLeastScalarSubquery("p03_f", "k", "P03_Dim");
+  auto exists_sub = std::make_shared<SelectStatement>();
+  exists_sub->SetSources({SelectSource("P03_Dim", "x")});
+  exists_sub->SetSelectList(
+      {NamedExpression("", ConstantValueExp(Value(int64_t{1})))});
+  exists_sub->SetWhereClause(
+      Compare("x", "m", BinaryOperation::kEquals, "p03_f", "k"));
+  const Expression exists = std::make_shared<QueryExpression>(
+      std::move(exists_sub), nullptr, /*exists=*/true, /*negated=*/false);
+
+  const std::string scalar_base = plan_with(scalar, false);
+  const std::string scalar_cte = plan_with(scalar, true);
+  const std::string exists_base = plan_with(exists, false);
+  const std::string exists_cte = plan_with(exists, true);
+
+  EXPECT_NE(scalar_base.find("$usq_"), std::string::npos) << scalar_base;
+  EXPECT_EQ(scalar_cte.find("$usq_"), std::string::npos) << scalar_cte;
+  EXPECT_NE(exists_base.find("$sub_"), std::string::npos) << exists_base;
+  EXPECT_EQ(exists_cte.find("$sub_"), std::string::npos) << exists_cte;
+}
+
 }  // namespace tinylamb

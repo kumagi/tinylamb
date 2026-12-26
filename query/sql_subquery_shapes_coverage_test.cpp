@@ -639,4 +639,137 @@ TEST_F(SqlCorrelatedCallArgumentTest, PerRowCallOverIndexScanDecodesCaptures) {
   ExpectColumn(filter_sql, "1,2");
 }
 
+// A CTE hides a base table of the same name for the whole statement, however
+// the reference is spelled and wherever it stands.
+class SqlCteShadowingTest : public SqlSubqueryShapesCoverageTest {
+ protected:
+  void SetUp() override {
+    SqlSubqueryShapesCoverageTest::SetUp();
+    if (IsSkipped()) {
+      return;
+    }
+    Query("CREATE TABLE dim (d_sk INT64, m INT64)");
+    Query("CREATE TABLE other_dim (d_sk INT64, m INT64)");
+    Query("CREATE TABLE fact (d_sk INT64, v INT64)");
+    Query("INSERT INTO dim VALUES (1, 100)");
+    Query("INSERT INTO other_dim VALUES (1, 100), (2, 200)");
+    Query("INSERT INTO fact VALUES (1, 10), (2, 20)");
+  }
+  // The base table `dim` would select d_sk 1; every CTE below selects 2.
+  void ExpectOnlyRow(const std::string& sql, const Row& expected) {
+    SCOPED_TRACE(sql);
+    const auto rows = Query(sql);
+    ASSERT_EQ(rows.size(), 1U);
+    EXPECT_EQ(rows[0], expected);
+  }
+};
+
+TEST_F(SqlCteShadowingTest, ScalarSubqueryBoundsReadTheCte) {
+  const std::string where =
+      " FROM fact f, other_dim d WHERE f.d_sk = d.d_sk "
+      "AND d.m >= (SELECT m FROM dim) AND d.m <= (SELECT m + 2 FROM dim)";
+
+  ExpectOnlyRow("WITH dim AS (SELECT 200 AS m) SELECT f.d_sk, f.v" + where,
+                Row({Value(2), Value(20)}));
+  ExpectOnlyRow("WITH dim AS (SELECT 200 AS m) SELECT f.d_sk, SUM(f.v)" +
+                    where + " GROUP BY f.d_sk",
+                Row({Value(2), Value(20)}));
+}
+
+TEST_F(SqlCteShadowingTest, DecorrelatedExistsReadsTheCte) {
+  const std::string where =
+      " FROM fact f WHERE EXISTS (SELECT 1 FROM dim WHERE dim.d_sk = f.d_sk) "
+      "AND EXISTS (SELECT 1 FROM dim WHERE dim.d_sk = f.d_sk)";
+
+  ExpectOnlyRow("WITH dim AS (SELECT 2 AS d_sk) SELECT f.d_sk" + where,
+                Row({Value(2)}));
+  ExpectOnlyRow("WITH dim AS (SELECT 2 AS d_sk) SELECT f.d_sk, COUNT(*)" +
+                    where + " GROUP BY f.d_sk",
+                Row({Value(2), Value(1)}));
+  ExpectOnlyRow(
+      "WITH RECURSIVE dim AS (SELECT 2 AS d_sk UNION ALL "
+      "SELECT d_sk + 1 FROM dim WHERE d_sk < 3) SELECT f.d_sk" +
+          where,
+      Row({Value(2)}));
+}
+
+TEST_F(SqlCteShadowingTest, NameMatchingIgnoresCase) {
+  ExpectOnlyRow(
+      "WITH Dim AS (SELECT 200 AS m) SELECT f.d_sk, SUM(f.v) "
+      "FROM fact f, other_dim d WHERE f.d_sk = d.d_sk "
+      "AND d.m >= (SELECT m FROM DIM) AND d.m <= (SELECT m + 2 FROM dim) "
+      "GROUP BY f.d_sk",
+      Row({Value(2), Value(20)}));
+  ExpectOnlyRow(
+      "WITH DIM AS (SELECT 2 AS d_sk) SELECT f.d_sk FROM fact f "
+      "WHERE EXISTS (SELECT 1 FROM dim WHERE dim.d_sk = f.d_sk) "
+      "AND EXISTS (SELECT 1 FROM Dim WHERE dim.d_sk = f.d_sk)",
+      Row({Value(2)}));
+  ExpectOnlyRow("WITH DIM AS (SELECT 2 AS d_sk) SELECT dim.d_sk FROM dim",
+                Row({Value(2)}));
+  // No base table is involved: the spelling alone must not matter.
+  ExpectOnlyRow(
+      "WITH Bounds AS (SELECT 2 AS lo) SELECT f.d_sk FROM fact f "
+      "WHERE f.d_sk = (SELECT lo FROM bounds) AND f.d_sk IN "
+      "(SELECT lo FROM BOUNDS)",
+      Row({Value(2)}));
+}
+
+TEST_F(SqlCteShadowingTest, NestedScopesResolveToTheInnermostName) {
+  // A non-recursive body still reads the base table it shadows.
+  ExpectOnlyRow(
+      "WITH dim AS (SELECT d_sk + 1 AS d_sk FROM dim) "
+      "SELECT a.d_sk FROM dim a, dim b",
+      Row({Value(2)}));
+  ExpectOnlyRow(
+      "WITH dim AS (SELECT 2 AS d_sk) SELECT f.d_sk FROM fact f "
+      "WHERE f.d_sk IN (SELECT d_sk FROM dim) AND f.d_sk > "
+      "(WITH dim AS (SELECT 1 AS d_sk) SELECT d_sk FROM dim) "
+      "AND EXISTS (SELECT 1 FROM dim WHERE dim.d_sk = f.d_sk)",
+      Row({Value(2)}));
+  // Another CTE and a nested EXISTS reach the CTE as well.
+  ExpectOnlyRow(
+      "WITH dim AS (SELECT 2 AS d_sk), c AS (SELECT f.d_sk FROM fact f "
+      "WHERE EXISTS (SELECT 1 FROM dim WHERE dim.d_sk = f.d_sk) "
+      "AND EXISTS (SELECT 1 FROM dim WHERE dim.d_sk = f.d_sk)) "
+      "SELECT a.d_sk FROM c a, c b",
+      Row({Value(2)}));
+  ExpectOnlyRow(
+      "WITH dim AS (SELECT 2 AS d_sk) SELECT f.d_sk FROM fact f "
+      "WHERE EXISTS (SELECT 1 FROM other_dim o WHERE o.d_sk = f.d_sk "
+      "AND EXISTS (SELECT 1 FROM dim WHERE dim.d_sk = o.d_sk)) "
+      "AND EXISTS (SELECT 1 FROM dim WHERE dim.d_sk = f.d_sk)",
+      Row({Value(2)}));
+}
+
+TEST_F(SqlCteShadowingTest, EveryFromPositionReadsTheCte) {
+  const std::string with = "WITH dim AS (SELECT 2 AS d_sk, 5 AS m) ";
+
+  ExpectOnlyRow(with +
+                    "SELECT f.d_sk, x.m, y.m FROM fact f LEFT JOIN "
+                    "(dim x JOIN dim y ON x.d_sk = y.d_sk) "
+                    "ON f.d_sk = x.d_sk WHERE f.d_sk = 2",
+                Row({Value(2), Value(5), Value(5)}));
+  ExpectOnlyRow(with +
+                    "SELECT q.m, dim.m FROM (SELECT d_sk, dim.m FROM fact "
+                    "JOIN dim USING (d_sk)) q, dim",
+                Row({Value(5), Value(5)}));
+  ExpectOnlyRow(with +
+                    "SELECT f.d_sk, dim.m FROM fact f TABLESAMPLE BERNOULLI "
+                    "(100 PERCENT), dim WHERE f.d_sk = 2",
+                Row({Value(2), Value(5)}));
+  ExpectOnlyRow(with +
+                    "SELECT f.d_sk, SUM(COUNT(*)) OVER () AS w "
+                    "FROM fact f, dim g WHERE EXISTS (SELECT 1 FROM dim "
+                    "WHERE dim.d_sk = f.d_sk) GROUP BY f.d_sk",
+                Row({Value(2), Value(1)}));
+  // A derived alias is not a CTE: the subquery reads the base table.
+  ExpectOnlyRow(
+      "SELECT dim.d_sk, SUM(COUNT(*)) OVER () AS w "
+      "FROM (SELECT d_sk, v FROM fact LIMIT 5) dim "
+      "WHERE EXISTS (SELECT 1 FROM dim z WHERE z.d_sk = dim.d_sk) "
+      "GROUP BY dim.d_sk",
+      Row({Value(1), Value(1)}));
+}
+
 }  // namespace tinylamb
