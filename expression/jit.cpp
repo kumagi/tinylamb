@@ -20714,13 +20714,20 @@ void CodegenBuilder::EmitStage(
       }
     }
     Val* fg_td = fg_ptr(offsetof(FgDesc, table));
-    Val* fg_dense_gids = nullptr;
+    vector<Val*> fg_dk_v(ng, nullptr);
+    vector<Val*> fg_dk_n(ng, nullptr);
+    if (grouped->is_dense) {
+      for (size_t k = 0; k < ng; ++k) {
+        if (grouped->keys[k].expr_index ==
+            JitInt64Kernels::StageGroupKeyBinding::kDirectInput) {
+          fg_dk_v[k] = get_dk_v(k);
+          fg_dk_n[k] = get_dk_n(k);
+        }
+      }
+    }
     Val* fg_dense_base = nullptr;
     Val* fg_dense_span = nullptr;
-    if (grouped->is_dense) {
-      fg_dense_gids = u.Load(
-          u.ptr, Gep(u, u.i8, fg_td, u.I64(offsetof(FgTab, dense_gids))));
-      add_fg_in(fg_dense_gids);
+    if (grouped->is_dense && (fg_assume_nn || !grouped->keys[0].nullable)) {
       fg_dense_base = u.Load(
           u.i64, Gep(u, u.i8, fg_td, u.I64(offsetof(FgTab, dense_base))));
       fg_dense_span = u.Load(
@@ -20956,8 +20963,10 @@ void CodegenBuilder::EmitStage(
               is_null = ln.is_null;
             } else {
               Val* kr = (k_star > 0U) ? row_for_src[kb.row_source] : row;
-              bits = u.LoadAt(u.i64, get_dk_v(k), kr);
-              is_null = read_bm_null(get_dk_n(k), kr);
+              Val* dkv = fg_dk_v[k] != nullptr ? fg_dk_v[k] : get_dk_v(k);
+              Val* dkn = fg_dk_v[k] != nullptr ? fg_dk_n[k] : get_dk_n(k);
+              bits = u.LoadAt(u.i64, dkv, kr);
+              is_null = read_bm_null(dkn, kr);
             }
             if (kb.is_double) {
               Val* mag = u.And(bits, u.I64(0x7FFFFFFFFFFFFFFFULL));
@@ -20980,15 +20989,9 @@ void CodegenBuilder::EmitStage(
           Val* gid = nullptr;
           Val* td = fg_td;
           if (grouped->is_dense) {
-            Val* dense_gids = fg_dense_gids;
-            Val* dense_base = fg_dense_base;
-            Val* dense_span = fg_dense_span;
             Val* k0 = kvals[0];
             Val* is_n =
                 u.b.CreateICmpNE(null_mask, llvm::ConstantInt::get(i16_ty, 0));
-            Val* off = u.Sub(k0, dense_base);
-            Val* in_rng = u.And(u.b.CreateICmpSGE(k0, dense_base),
-                                u.Ult(off, dense_span));
             gid = u.IfElse(
                 is_n, "fg.dn",
                 [&]() -> Val* {
@@ -20999,9 +21002,28 @@ void CodegenBuilder::EmitStage(
                       u.i32);
                 },
                 [&]() -> Val* {
+                  Val* dense_base =
+                      fg_dense_base != nullptr
+                          ? fg_dense_base
+                          : u.Load(u.i64,
+                                   Gep(u, u.i8, td,
+                                       u.I64(offsetof(FgTab, dense_base))));
+                  Val* dense_span =
+                      fg_dense_span != nullptr
+                          ? fg_dense_span
+                          : u.Load(u.i64,
+                                   Gep(u, u.i8, td,
+                                       u.I64(offsetof(FgTab, dense_span))));
+                  Val* off = u.Sub(k0, dense_base);
+                  Val* in_rng = u.And(u.b.CreateICmpSGE(k0, dense_base),
+                                      u.Ult(off, dense_span));
                   return u.IfElse(
                       in_rng, "fg.dr",
                       [&]() -> Val* {
+                        Val* dense_gids = u.Load(
+                            u.ptr, Gep(u, u.i8, td,
+                                       u.I64(offsetof(FgTab, dense_gids))));
+                        add_fg_in(dense_gids);
                         return u.LoadAt(u.i32, dense_gids, off);
                       },
                       [&]() -> Val* { return u.I32(UINT32_MAX); });
