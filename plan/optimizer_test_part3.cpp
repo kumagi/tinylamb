@@ -7690,7 +7690,13 @@ TEST_F(OptimizerTest, OrcaCteCostBasedPartialInlineSpoolAndSoundness) {
             .target_list = {NamedExpression("id", ColumnValueExp("p.id")),
                             NamedExpression("k", ColumnValueExp("p.k")),
                             NamedExpression("v", ColumnValueExp("p.v"))}},
-        MakeScanNode("p"));
+        normalize::MakeUnaryLogicalNode(
+            cascades::LogicalExpression{
+                .operation = cascades::LogicalOperator::kSelection,
+                .predicate = BinaryExpressionExp(
+                    ColumnValueExp("p.k"), BinaryOperation::kLessThanEquals,
+                    ConstantValueExp(Value(int64_t{2})))},
+            MakeScanNode("p")));
     auto c1_sel = normalize::MakeUnaryLogicalNode(
         cascades::LogicalExpression{
             .operation = cascades::LogicalOperator::kSelection,
@@ -8631,7 +8637,6 @@ TEST_F(OptimizerTest, OrcaCteNestedImplicitCseScaleAndNits) {
   {
     const Schema agg_out(
         "", {Column("id", ValueType::kInt64, Constraint(Constraint::kNotNull)),
-             Column("v", ValueType::kInt64, Constraint(Constraint::kNotNull)),
              Column("c", ValueType::kInt64, Constraint(Constraint::kNotNull))});
     auto make_agg_id = [&](const std::string& rel) {
       return normalize::MakeUnaryLogicalNode(
@@ -8639,13 +8644,11 @@ TEST_F(OptimizerTest, OrcaCteNestedImplicitCseScaleAndNits) {
               .operation = cascades::LogicalOperator::kAggregation,
               .target_list = {
                   NamedExpression("id", ColumnValueExp(rel + ".k")),
-                  NamedExpression("v", ColumnValueExp(rel + ".v")),
                   NamedExpression("c", AggregateExpressionExp(
                                            AggregationType::kCount,
                                            ColumnValueExp(rel + ".v"), false))},
               .output_schema = agg_out,
-              .grouping_sets = {ColumnValueExp(rel + ".k"),
-                                ColumnValueExp(rel + ".v")}},
+              .grouping_sets = {ColumnValueExp(rel + ".k")}},
           MakeScanNode(rel));
     };
     auto make_id_proj = [&](const std::string& rel, const std::string& out) {
@@ -8680,7 +8683,7 @@ TEST_F(OptimizerTest, OrcaCteNestedImplicitCseScaleAndNits) {
     const auto drows = DrainLogicalPlan(dres.plan, ctx);
 
     EXPECT_EQ(dstats.shared_state_count, 1U) << dres.plan;
-    EXPECT_EQ(drows.size(), 300U) << dres.plan;
+    EXPECT_EQ(drows.size(), 10U) << dres.plan;
   }
 
   ASSERT_SUCCESS(ctx.PreCommit());
@@ -10131,7 +10134,7 @@ TEST_F(OptimizerTest,
          Column("p3", ValueType::kInt64), Column("p4", ValueType::kInt64)});
     ASSIGN_OR_ASSERT_FAIL(Table, wt, rs_->CreateTable(setup, wide_sc));
     for (int64_t i = 0; i < 400; ++i) {
-      const Value flt = (i % 2 == 0) ? Value(i) : Value();
+      const Value flt = (i % 10 == 0) ? Value(i) : Value();
       ASSERT_SUCCESS(
           wt.Insert(setup.txn_, Row({Value(i), flt, Value(i * 2), Value(i * 3),
                                      Value(i), Value(i), Value(i), Value(i)}))
@@ -10235,10 +10238,10 @@ TEST_F(OptimizerTest,
   EXPECT_LE(wide_scan_max_cols, 4U) << *res.plan;
   EXPECT_GT(other_scan_max_cols, 0U) << *res.plan;
   EXPECT_LE(other_scan_max_cols, 2U) << *res.plan;
-  ASSERT_EQ(rows.size(), 20U);
+  ASSERT_EQ(rows.size(), 4U);
   for (const Row& r : rows) {
     const int64_t k = r[0].value.int_value;
-    EXPECT_EQ(k % 2, 0);
+    EXPECT_EQ(k % 10, 0);
     EXPECT_EQ(r[1], Value(k * 2));
     EXPECT_EQ(r[2], Value(k * 3));
     EXPECT_EQ(r[3], Value(k + 100));
@@ -10475,7 +10478,7 @@ TEST_F(OptimizerTest,
                 ColumnValueExp(fa + ".a"), BinaryOperation::kEquals,
                 ConstantValueExp(Value(filter_a)))},
         std::move(join));
-    return normalize::MakeUnaryLogicalNode(
+    auto proj = normalize::MakeUnaryLogicalNode(
         cascades::LogicalExpression{
             .operation = cascades::LogicalOperator::kProjection,
             .target_list = {
@@ -10483,6 +10486,10 @@ TEST_F(OptimizerTest,
                 NamedExpression("did", ColumnValueExp(da + ".id")),
                 NamedExpression("tag", ColumnValueExp(da + ".tag"))}},
         std::move(sel));
+    return normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{.operation =
+                                        cascades::LogicalOperator::kDistinct},
+        std::move(proj));
   };
 
   std::vector<std::unique_ptr<normalize::LogicalNode>> ukids;
