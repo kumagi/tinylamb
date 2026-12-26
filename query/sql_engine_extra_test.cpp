@@ -30,6 +30,8 @@
 #include "expression/query_expression.hpp"
 #include "expression/statement.hpp"
 #include "plan/cascades.hpp"
+#include "plan/full_scan_plan.hpp"
+#include "plan/set_operation_plan.hpp"
 #include "query/googlesql_ast_visitor.hpp"
 #include "query/googlesql_frontend.hpp"
 #include "query/plan_cache.hpp"
@@ -11419,6 +11421,177 @@ TEST_F(SqlEngineExtraTest,
     ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
   }
   reopened->DeleteAll();
+}
+
+TEST_F(SqlEngineExtraTest,
+       SetOperationDistScaleCapsDistinctAndPreservesBucketInvariants) {
+  const Schema sc("so_inv", {Column("tag", ValueType::kInt64)});
+  const Schema sc2("so_inv2", {Column("tag", ValueType::kInt64)});
+  Table t1;
+  Table t2;
+  {
+    auto ctx = database_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, c1, database_->CreateTable(ctx, sc));
+    ASSIGN_OR_ASSERT_FAIL(Table, c2, database_->CreateTable(ctx, sc2));
+    t1 = std::move(c1);
+    t2 = std::move(c2);
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+  auto assert_bucket_invariants = [](const ColumnStats& cs) {
+    for (const HistogramBucket& b : cs.Histogram()) {
+      EXPECT_GT(b.count, 0U);
+      EXPECT_GE(b.distinct, 1U);
+      EXPECT_LE(b.distinct, b.count);
+      const int cmp = CompareUnderCollation(b.lower, b.upper, Collation::kNone);
+      EXPECT_LE(cmp, 0);
+      if (cmp == 0) {
+        EXPECT_EQ(b.distinct, 1U);
+        EXPECT_EQ(b.repeat_count, b.count);
+        EXPECT_EQ(b.lower_repeat, b.count);
+      } else {
+        EXPECT_LE(b.repeat_count, b.count);
+        EXPECT_LE(b.lower_repeat, b.count - b.repeat_count);
+      }
+    }
+  };
+
+  // 1. 1:N join-expanded branch (ds = 50.0) with a multi-point bucket [1..500]
+  //    and a single-point bucket [700, 700].
+  {
+    HistogramBucket b_multi{Value(int64_t{1}), Value(int64_t{500}), 500, 500,
+                            1};
+    b_multi.lower_repeat = 1;
+    HistogramBucket b_pt{Value(int64_t{700}), Value(int64_t{700}), 1, 1, 1};
+    b_pt.lower_repeat = 1;
+    ColumnStats c_left = ColumnStats::FromRawParts(
+        ValueType::kInt64, 501, 0, 501, {b_multi, b_pt},
+        {{Value(int64_t{1}), 1}}, {{Value(int64_t{700}), 1}}, {}, 0.0);
+    c_left.SetCounts(501 * 50, 0, 501);
+    c_left.ClipToRange(Value(int64_t{0}), true, Value(int64_t{800}), true);
+    ASSERT_NEAR(c_left.DistScale(), 50.0, 1e-6);
+
+    HistogramBucket b_other{Value(int64_t{1001}), Value(int64_t{1500}), 500,
+                            500, 1};
+    b_other.lower_repeat = 1;
+    ColumnStats c_right = ColumnStats::FromRawParts(
+        ValueType::kInt64, 500, 0, 500, {b_other}, {{Value(int64_t{1001}), 1}},
+        {{Value(int64_t{1500}), 1}}, {}, 0.0);
+
+    TableStatistics ts1(sc);
+    ts1.Assign(501 * 50, {c_left}, 0, true);
+    TableStatistics ts2(sc2);
+    ts2.Assign(500, {c_right}, 0, true);
+    auto p1 = std::make_shared<FullScanPlan>(t1, ts1);
+    auto p2 = std::make_shared<FullScanPlan>(t2, ts2);
+
+    SetOperationPlan uall({p1, p2}, SetOperationKind::kUnionAll);
+    const ColumnStats& uall_col = uall.GetStats().Column(0);
+    assert_bucket_invariants(uall_col);
+    // Non-MCV equality in [1..500] stays ~50 rows, not 1.
+    EXPECT_NEAR(uall_col.EstimateEqual(Value(int64_t{250})), 50.0, 1e-6);
+    // Single-point bucket [700, 700] scales count to 50 with distinct == 1.
+    EXPECT_NEAR(uall_col.EstimateEqual(Value(int64_t{700})), 50.0, 1e-6);
+
+    // Single-column UNION DISTINCT preserves bucket distinct counts without
+    // inflating mass by ds = 50.
+    SetOperationPlan udist({p1, p2}, SetOperationKind::kUnion);
+    const ColumnStats& udist_col = udist.GetStats().Column(0);
+    assert_bucket_invariants(udist_col);
+    const double rng_250 = udist_col.EstimateRange(Value(int64_t{1}), true,
+                                                   Value(int64_t{250}), true);
+    EXPECT_NEAR(rng_250, 250.0, 5.0);
+  }
+
+  // 2. Heavily shrunk branch where cmp_lohi < 0 and sc == 1:
+  //    lower_repeat + repeat_count must remain <= sc.
+  {
+    HistogramBucket b_wide{Value(int64_t{10}), Value(int64_t{20}), 100, 10, 5};
+    b_wide.lower_repeat = 5;
+    ColumnStats c_left = ColumnStats::FromRawParts(
+        ValueType::kInt64, 100, 0, 10, {b_wide}, {{Value(int64_t{10}), 5}},
+        {{Value(int64_t{20}), 5}}, {}, 0.0);
+    c_left.SetCounts(1, 0, 1);
+    c_left.ClipToRange(Value(int64_t{0}), true, Value(int64_t{100}), true);
+    ASSERT_NEAR(c_left.DistScale(), 0.01, 1e-6);
+
+    HistogramBucket b_right{Value(int64_t{100}), Value(int64_t{110}), 10, 10,
+                            1};
+    b_right.lower_repeat = 1;
+    ColumnStats c_right = ColumnStats::FromRawParts(
+        ValueType::kInt64, 10, 0, 10, {b_right}, {{Value(int64_t{100}), 1}},
+        {{Value(int64_t{110}), 1}}, {}, 0.0);
+
+    TableStatistics ts1(sc);
+    ts1.Assign(1, {c_left}, 0, true);
+    TableStatistics ts2(sc2);
+    ts2.Assign(10, {c_right}, 0, true);
+    auto p1 = std::make_shared<FullScanPlan>(t1, ts1);
+    auto p2 = std::make_shared<FullScanPlan>(t2, ts2);
+
+    SetOperationPlan uall({p1, p2}, SetOperationKind::kUnionAll);
+    assert_bucket_invariants(uall.GetStats().Column(0));
+    SetOperationPlan udist({p1, p2}, SetOperationKind::kUnion);
+    assert_bucket_invariants(udist.GetStats().Column(0));
+  }
+}
+
+TEST_F(SqlEngineExtraTest, SetOperationUnionAllJoinEstimateMatchesTrueRows) {
+  {
+    auto ctx = database_->BeginContext();
+    RunSql(&*engine_, &ctx,
+           "CREATE TABLE so_dim (k INT64 PRIMARY KEY, tag INT64)");
+    RunSql(&*engine_, &ctx,
+           "CREATE TABLE so_fact (id INT64 PRIMARY KEY, k INT64)");
+    RunSql(&*engine_, &ctx, "CREATE TABLE so_other (tag INT64 PRIMARY KEY)");
+    RunSql(&*engine_, &ctx, "CREATE TABLE so_probe (tag INT64 PRIMARY KEY)");
+    std::string vd, vo;
+    for (int i = 1; i <= 200; ++i) {
+      if (i > 1) {
+        vd += ", ";
+        vo += ", ";
+      }
+      vd += "(" + std::to_string(i) + ", " + std::to_string(i) + ")";
+      vo += "(" + std::to_string(1000 + i) + ")";
+    }
+    RunSql(&*engine_, &ctx, "INSERT INTO so_dim VALUES " + vd);
+    RunSql(&*engine_, &ctx, "INSERT INTO so_other VALUES " + vo);
+    RunSql(&*engine_, &ctx, "INSERT INTO so_probe VALUES (100)");
+    for (int batch = 0; batch < 10; ++batch) {
+      std::string vf;
+      for (int i = 0; i < 1000; ++i) {
+        const int id = batch * 1000 + i + 1;
+        const int k = (id % 200) + 1;
+        if (i > 0) vf += ", ";
+        vf += "(" + std::to_string(id) + ", " + std::to_string(k) + ")";
+      }
+      RunSql(&*engine_, &ctx, "INSERT INTO so_fact VALUES " + vf);
+    }
+    RunSql(&*engine_, &ctx, "ANALYZE so_dim");
+    RunSql(&*engine_, &ctx, "ANALYZE so_fact");
+    RunSql(&*engine_, &ctx, "ANALYZE so_other");
+    RunSql(&*engine_, &ctx, "ANALYZE so_probe");
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+  auto ro = database_->BeginReadOnlyContext();
+  const auto cnt = RunSql(&*engine_, &ro,
+                          "SELECT COUNT(*) FROM ("
+                          "SELECT d.tag FROM so_dim d JOIN so_fact f "
+                          "ON d.k = f.k "
+                          "UNION ALL SELECT o.tag FROM so_other o"
+                          ") u JOIN so_probe p ON u.tag = p.tag");
+  ASSERT_EQ(cnt.size(), 1U);
+  EXPECT_EQ(cnt[0][0].value.int_value, 50);
+  const std::string ex =
+      ExplainText(&*engine_, &ro,
+                  "EXPLAIN SELECT COUNT(*) FROM ("
+                  "SELECT d.tag FROM so_dim d JOIN so_fact f "
+                  "ON d.k = f.k "
+                  "UNION ALL SELECT o.tag FROM so_other o"
+                  ") u JOIN so_probe p ON u.tag = p.tag");
+  // Previously collapsed to est_rows=1 on the outer join because ds=50 inflated
+  // hb.distinct; ensure the join estimate reflects the 50x fan-out.
+  EXPECT_EQ(ex.find("Join (est_rows=1,"), std::string::npos) << ex;
+  ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
 }
 
 }  // namespace tinylamb

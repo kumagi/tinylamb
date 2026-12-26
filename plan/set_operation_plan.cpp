@@ -809,6 +809,27 @@ TableStatistics SetOperationPlan::GenerateStats() const {
             cap,
             std::max<size_t>(1, ClampToSize(static_cast<double>(c) * factor)));
       };
+      auto normalize_bucket = [&](HistogramBucket& hb) {
+        if (hb.count == 0) {
+          hb.distinct = 0;
+          hb.repeat_count = 0;
+          hb.lower_repeat = 0;
+          return;
+        }
+        if (CompareUnderCollation(hb.lower, hb.upper, coll) == 0) {
+          hb.distinct = 1;
+          hb.repeat_count = hb.count;
+          hb.lower_repeat = hb.count;
+        } else {
+          hb.distinct = std::clamp<size_t>(hb.distinct, 1, hb.count);
+          hb.repeat_count =
+              hb.upper_inclusive ? std::min(hb.repeat_count, hb.count) : 0;
+          hb.lower_repeat =
+              hb.lower_inclusive
+                  ? std::min(hb.lower_repeat, hb.count - hb.repeat_count)
+                  : 0;
+        }
+      };
       bool all_non_empty_have_dist = true;
       bool any_dist = false;
       size_t sum_branch_nn = 0;
@@ -905,20 +926,25 @@ TableStatistics SetOperationPlan::GenerateStats() const {
               continue;
             }
             b_hist_rem -= sc;
+            const double distinct_ds = std::min(ds, 1.0);
             const size_t sd =
                 hb.distinct > 0
                     ? std::clamp<size_t>(
-                          ClampToSize(static_cast<double>(hb.distinct) * ds), 1,
-                          sc)
+                          ClampToSize(static_cast<double>(hb.distinct) *
+                                      distinct_ds),
+                          1, sc)
                     : 1;
-            const size_t sr =
-                hb.repeat_count > 0 ? scale_cnt(hb.repeat_count, ds, sc) : 0;
-            const size_t slr =
-                hb.lower_repeat > 0 ? scale_cnt(hb.lower_repeat, ds, sc) : 0;
+            const size_t sr = (hb.upper_inclusive && hb.repeat_count > 0)
+                                  ? scale_cnt(hb.repeat_count, ds, sc)
+                                  : 0;
+            const size_t slr = (hb.lower_inclusive && hb.lower_repeat > 0)
+                                   ? scale_cnt(hb.lower_repeat, ds, sc - sr)
+                                   : 0;
             HistogramBucket nb{std::move(lo), std::move(hi), sc, sd, sr};
             nb.lower_repeat = slr;
             nb.lower_inclusive = hb.lower_inclusive;
             nb.upper_inclusive = hb.upper_inclusive;
+            normalize_bucket(nb);
             raw_buckets.push_back(
                 TaggedBucket{.branch = bi, .b = std::move(nb)});
           }
@@ -955,13 +981,10 @@ TableStatistics SetOperationPlan::GenerateStats() const {
               }
               if (taken > 0) {
                 tb.b.count -= taken;
-                tb.b.repeat_count = std::min(tb.b.repeat_count, tb.b.count);
-                tb.b.lower_repeat = std::min(tb.b.lower_repeat, tb.b.count);
-                if (tb.b.count == 0) {
-                  tb.b.distinct = 0;
-                } else if (tb.b.distinct > 1) {
+                if (tb.b.count > 0 && tb.b.distinct > 1) {
                   tb.b.distinct = std::min(tb.b.count, tb.b.distinct - 1);
                 }
+                normalize_bucket(tb.b);
                 tm.count = plan_detail::SatAdd(tm.count, taken);
               }
             }
@@ -1043,6 +1066,7 @@ TableStatistics SetOperationPlan::GenerateStats() const {
                 cmp_hi == 0
                     ? (a.upper_inclusive || b.upper_inclusive)
                     : (cmp_hi > 0 ? a.upper_inclusive : b.upper_inclusive);
+            normalize_bucket(out);
             return out;
           };
           if (!flat_buckets.empty()) {
@@ -1103,6 +1127,7 @@ TableStatistics SetOperationPlan::GenerateStats() const {
                 hb.distinct = hb.count;
                 hb.repeat_count = hb.upper_inclusive ? 1 : 0;
                 hb.lower_repeat = hb.lower_inclusive ? 1 : 0;
+                normalize_bucket(hb);
               }
             } else {
               const double ratio =
@@ -1116,10 +1141,11 @@ TableStatistics SetOperationPlan::GenerateStats() const {
               }
               for (HistogramBucket& hb : merged_hist) {
                 hb.count = scale_cnt(hb.count, ratio, nn_cnt);
-                hb.distinct = std::clamp<size_t>(hb.distinct, 1, hb.count);
-                hb.repeat_count = std::min(hb.repeat_count, hb.count);
-                hb.lower_repeat = std::min(hb.lower_repeat, hb.count);
+                normalize_bucket(hb);
               }
+              std::erase_if(merged_hist, [](const HistogramBucket& hb) {
+                return hb.count == 0;
+              });
             }
           }
           // Enforce total MCV + histogram mass <= nn_cnt.
@@ -1157,9 +1183,7 @@ TableStatistics SetOperationPlan::GenerateStats() const {
               }
               used += nc;
               hb.count = nc;
-              hb.distinct = std::clamp<size_t>(hb.distinct, 1, nc);
-              hb.repeat_count = std::min(hb.repeat_count, nc);
-              hb.lower_repeat = std::min(hb.lower_repeat, nc);
+              normalize_bucket(hb);
               trimmed.push_back(std::move(hb));
             }
             merged_hist = std::move(trimmed);
