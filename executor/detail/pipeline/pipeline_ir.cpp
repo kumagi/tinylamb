@@ -3591,8 +3591,11 @@ void HashPartitionKeyTile(const TileView& tile,
   };
   for (const auto& key : spec) {
     const TileColumnView& col = tile.Col(key.slot);
+    // A tile whose cells disagree on type or collation is boxed and reports
+    // logical type kNull; its rows are not NULL. Treating them as such would
+    // send a key to another partition than the same key in a uniform tile.
     const bool all_null =
-        col.logical_type == ValueType::kNull ||
+        (col.logical_type == ValueType::kNull && !col.is_heterogeneous) ||
         col.phys_type.kind == PhysTypeKind::kNull ||
         (col.encoding == TileEncoding::kConst && col.const_is_null);
     const bool has_nulls = col.HasNulls();
