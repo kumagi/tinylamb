@@ -398,6 +398,7 @@ class OnlineColumnDict {
     }
   }
   [[nodiscard]] bool Overflowed() const noexcept { return overflowed_; }
+  void MarkOverflow() noexcept { overflowed_ = true; }
 
   bool TryEncodeNumeric(bool is_double, const int64_t* vals,
                         const uint8_t* nulls, size_t n, bool has_null,
@@ -1036,9 +1037,45 @@ Status EncodeAndWriteColumn(BufferedSeqWriter& w, WriterColBuf& col, uint32_t n,
                                    st.decimal.kind);
   auto allow = [&](Enc e) { return !opts.forced || *opts.forced == e; };
 
-  if (!force_pax_scheme && !IsTimestampType(col.type) &&
-      col.type != ValueType::kNumeric && allow(Enc::kNarrowDict) &&
+  // Prefer PAX-native RLE over per-row kNarrowDict codes when an auto-selected
+  // integer block has long contiguous runs (avg run >= 16, at least 2 runs;
+  // single-run blocks already emit 0-byte kNarrowDict const codes). Mark the
+  // online dictionary overflowed so mixed blocks never claim kCompleteNarrow.
+  bool prefer_rle_over_dict = false;
+  if (!force_pax_scheme && !opts.disable_comp && !opts.disable_pax &&
+      !opts.forced && !IsByteStringType(col.type) &&
+      !IsTimestampType(col.type) && col.type != ValueType::kNumeric &&
+      col.type != ValueType::kDouble && !col.is_unsigned && n >= 256U &&
       !st.dict.Overflowed()) {
+    uint32_t runs = 1;
+    bool prev_null = col.has_null && col.nulls[0] != 0;
+    int64_t prev_val = prev_null ? 0 : col.ints[0];
+    const uint32_t max_runs = n / 16U;
+    for (uint32_t r = 1; r < n; ++r) {
+      const bool is_null = col.has_null && col.nulls[r] != 0;
+      const int64_t val = is_null ? 0 : col.ints[r];
+      if (is_null != prev_null || (!is_null && val != prev_val)) {
+        if (++runs > max_runs) break;
+        prev_null = is_null;
+        prev_val = val;
+      }
+    }
+    if (runs >= 2U && runs <= max_runs) {
+      const uint64_t rle_span = static_cast<uint64_t>(col.max_int) -
+                                static_cast<uint64_t>(col.min_int);
+      const unsigned bw = rle_span == 0 ? 0U : std::bit_width(rle_span);
+      const uint64_t forbp_est = 8ULL + (uint64_t{n} * bw + 7ULL) / 8ULL;
+      const uint64_t rle_est = 4ULL + 12ULL * runs;
+      if (rle_est < forbp_est) {
+        st.dict.MarkOverflow();
+        prefer_rle_over_dict = true;
+      }
+    }
+  }
+
+  if (!prefer_rle_over_dict && !force_pax_scheme &&
+      !IsTimestampType(col.type) && col.type != ValueType::kNumeric &&
+      allow(Enc::kNarrowDict) && !st.dict.Overflowed()) {
     const bool ok =
         IsByteStringType(col.type)
             ? st.dict.TryEncodeBlockVarChar(col.vbytes.data(), col.vends.data(),
@@ -1178,11 +1215,16 @@ Status EncodeAndWriteColumn(BufferedSeqWriter& w, WriterColBuf& col, uint32_t n,
       best_enc = raw_enc;
       best_sz = uint64_t{n} * fw;
       const bool auto_comp = !opts.disable_comp && !opts.forced;
+      PaxColumnSchemeHint rle_hint{.valid = true,
+                                   .scheme = PaxChunk::Scheme::kRle,
+                                   .blocks_since_probe = 0};
+      PaxColumnSchemeHint* pax_hint =
+          (auto_comp && prefer_rle_over_dict) ? &rle_hint : &st.pax_hint;
       if (((auto_comp && !opts.disable_pax) ||
            opts.forced == Enc::kPaxNativeNumeric) &&
           SerializePaxNativeBlock(
               EncodePaxNativeNumericBlock(col.type, is_int && col.is_unsigned,
-                                          col.ints, col.nulls, &st.pax_hint),
+                                          col.ints, col.nulls, pax_hint),
               &s2)) {
         pick(Enc::kPaxNativeNumeric, is_int);
       }

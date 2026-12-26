@@ -6946,6 +6946,117 @@ StatusOr<bool> ParallelTableScanSource::TryFilterPackedColumns(
         enc_cols[k] = col_rt[ci];
       }
       if (can_try_enc) {
+        // C10: when every predicate column is RLE or non-null const and the
+        // common-refinement has < n / 4 intervals, evaluate the encoded JIT
+        // stage over one representative row per interval and expand matches.
+        bool all_rle_or_const = has_runs && n >= 4U;
+        for (size_t i = 0; i < columns.size() && all_rle_or_const; ++i) {
+          all_rle_or_const =
+              col_specs[i].kind == EK::kRle || col_specs[i].kind == EK::kConst;
+        }
+        if (all_rle_or_const) {
+          constexpr size_t kMaxRepRuns = kDefaultVectorSize / 4U;
+          const size_t max_runs = std::min<size_t>(n / 4U, kMaxRepRuns);
+          std::array<uint32_t, kMaxRepRuns> seg_starts;
+          std::array<uint32_t, kMaxRepRuns> seg_ends;
+          std::array<size_t, kMaxJitCols> cur_ri{};
+          std::array<std::array<int64_t, kMaxRepRuns>, kMaxJitCols> rep_vals;
+          std::array<std::array<uint64_t, (kMaxRepRuns + 63U) / 64U>,
+                     kMaxJitCols>
+              rep_nulls{};
+          size_t common_runs = 0;
+          uint32_t pos = 0;
+          bool refine_ok = true;
+          while (pos < n) {
+            if (common_runs >= max_runs) {
+              refine_ok = false;
+              break;
+            }
+            uint32_t next_pos = static_cast<uint32_t>(n);
+            for (size_t i = 0; i < columns.size(); ++i) {
+              if (col_specs[i].kind != EK::kRle) continue;
+              while (cur_ri[i] < rle_ends[i].size() &&
+                     rle_ends[i][cur_ri[i]] <= pos) {
+                ++cur_ri[i];
+              }
+              if (cur_ri[i] >= rle_ends[i].size()) {
+                refine_ok = false;
+                break;
+              }
+              next_pos = std::min(next_pos, rle_ends[i][cur_ri[i]]);
+            }
+            if (!refine_ok) break;
+            seg_starts[common_runs] = pos;
+            seg_ends[common_runs] = next_pos;
+            for (size_t i = 0; i < columns.size(); ++i) {
+              if (col_specs[i].kind != EK::kRle) continue;
+              const size_t ri = cur_ri[i];
+              rep_vals[i][common_runs] = rle_vals[i][ri];
+              if (rle_has_null[i] &&
+                  ((rle_nulls[i][ri >> 6U] >> (ri & 63U)) & 1ULL) != 0ULL) {
+                rep_nulls[i][common_runs >> 6U] |= uint64_t{1}
+                                                   << (common_runs & 63U);
+              }
+            }
+            ++common_runs;
+            pos = next_pos;
+          }
+          if (refine_ok && pos == n && common_runs > 0U &&
+              common_runs < max_runs) {
+            std::array<StageProgram::EncodedReadSpec, kMaxEnc> rep_specs{};
+            std::array<EncodedColRuntime, kMaxEnc> rep_cols{};
+            for (size_t k = 0; k < prog.num_inputs; ++k) {
+              const size_t ci = predicate->input_columns[k];
+              if (col_specs[ci].kind == EK::kRle) {
+                rep_specs[k].kind = EK::kFlat;
+                rep_specs[k].is_f64 = col_specs[ci].is_f64;
+                rep_specs[k].has_nulls = rle_has_null[ci];
+                rep_cols[k].data = rep_vals[ci].data();
+                rep_cols[k].null_bm =
+                    rle_has_null[ci] ? rep_nulls[ci].data() : nullptr;
+                rep_cols[k].phys_rows = static_cast<uint32_t>(common_runs);
+              } else {
+                rep_specs[k] = col_specs[ci];
+                rep_cols[k] = col_rt[ci];
+                rep_cols[k].phys_rows = static_cast<uint32_t>(common_runs);
+              }
+            }
+            const auto [rep_jit, rep_below] = predicate->BindEncoded(
+                std::span(rep_specs).first(prog.num_inputs), n, ctx);
+            if (rep_jit != nullptr) {
+              RETURN_IF_FAIL(ctx->CheckCancelled());
+              std::array<uint32_t, kMaxRepRuns> rep_sel{};
+              size_t rep_out_n = 0;
+              if (rep_jit->Run(std::span(rep_cols).first(prog.num_inputs),
+                               predicate->cold.literals.data(), nullptr,
+                               common_runs, rep_sel.data(), nullptr, nullptr,
+                               &rep_out_n) &&
+                  rep_out_n <= common_runs) {
+                RETURN_IF_FAIL(ctx->CheckCancelled());
+                out_sel->clear();
+                out_sel->reserve(n);
+                for (size_t j = 0; j < rep_out_n; ++j) {
+                  const uint32_t si = rep_sel[j];
+                  for (uint32_t r = seg_starts[si]; r < seg_ends[si]; ++r) {
+                    out_sel->push_back(r);
+                  }
+                }
+                take = n;
+                ctx->lamb_encoded_jit_batches.fetch_add(
+                    1, std::memory_order_relaxed);
+                ctx->lamb_rle_jit_batches.fetch_add(1,
+                                                    std::memory_order_relaxed);
+                ctx->c10_run_aligned_batches.fetch_add(
+                    1, std::memory_order_relaxed);
+                ctx->c10_run_aligned_runs.fetch_add(common_runs,
+                                                    std::memory_order_relaxed);
+                return true;
+              }
+            } else if (rep_below) {
+              return false;
+            }
+          }
+        }
         const auto [enc_jit, below_threshold] = predicate->BindEncoded(
             std::span(enc_specs).first(prog.num_inputs), n, ctx);
         if (enc_jit != nullptr) {
@@ -6990,6 +7101,8 @@ StatusOr<bool> ParallelTableScanSource::TryFilterPackedColumns(
   // A run is a constant (width zero). Each cursor advances independently
   // in its own subregion; split at the earliest run end across all keys.
   size_t count = 0;
+  size_t rle_intervals = 0;
+  bool used_row_level = false;
   for (size_t done = 0; done < n;) {
     size_t part = n - done;
     for (size_t i = 0; i < columns.size(); ++i) {
@@ -7014,6 +7127,7 @@ StatusOr<bool> ParallelTableScanSource::TryFilterPackedColumns(
     if (all_const_cols && part > 1) {
       size_t sub_done = 0;
       while (sub_done < part) {
+        ++rle_intervals;
         size_t sub = part - sub_done;
         for (size_t i = 0; i < columns.size(); ++i) {
           const uint64_t* nulls = inputs[i].nulls;
@@ -7043,6 +7157,11 @@ StatusOr<bool> ParallelTableScanSource::TryFilterPackedColumns(
       done += part;
       continue;
     }
+    if (has_runs && all_const_cols && part == 1) {
+      ++rle_intervals;
+    } else {
+      used_row_level = true;
+    }
     const auto kept = kernel->RunPackedSelection(
         std::span(inputs).first(columns.size()), part,
         predicate->cold.literals.data(), out_sel->data() + count);
@@ -7066,8 +7185,14 @@ StatusOr<bool> ParallelTableScanSource::TryFilterPackedColumns(
   RETURN_IF_FAIL(ctx->CheckCancelled());
   take = n;
   out_sel->resize(count);
-  if (has_runs)
+  if (has_runs) {
     ctx->lamb_rle_jit_batches.fetch_add(1, std::memory_order_relaxed);
+    if (!used_row_level && rle_intervals > 0 && rle_intervals * 4U <= n) {
+      ctx->c10_run_aligned_batches.fetch_add(1, std::memory_order_relaxed);
+      ctx->c10_run_aligned_runs.fetch_add(rle_intervals,
+                                          std::memory_order_relaxed);
+    }
+  }
   if (has_dict)
     ctx->lamb_dict_jit_batches.fetch_add(1, std::memory_order_relaxed);
   if (has_for)

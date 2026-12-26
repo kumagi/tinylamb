@@ -8825,5 +8825,72 @@ TEST(PipelineP3aTest, C10RunAlignedIntersectionMultiRle3VlNullsAndFallback) {
   EXPECT_EQ(so.Size(), exp_short);
 }
 
+TEST(PipelineP3aTest, C10RunAlignedPredicateFiresOnReopenedTlcsSql) {
+  const ScopedEnvVar eager_jit("TINYLAMB_JIT_THRESHOLD_ROWS", "64");
+  const ScopedEnvVar eager_early("TINYLAMB_JIT_EARLY_PROMOTION_ROWS", "64");
+  const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
+  const std::string prefix = "p3a_c10_sql_" + RandomString();
+  auto run_sql = [](Database& db, TransactionContext& tx,
+                    const std::string& sql) -> StatusOr<std::vector<Row>> {
+    SqlEngine eng(db);
+    ASSIGN_OR_RETURN(Executor, exec, eng.Prepare(tx, sql));
+    std::vector<Row> out;
+    Row row;
+    RowPosition pos;
+    while (exec->Next(&row, &pos)) out.push_back(std::move(row));
+    RETURN_IF_FAIL(exec->GetStatus());
+    return out;
+  };
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(prefix));
+    TransactionContext tx = db->BeginContext();
+    ASSERT_SUCCESS(run_sql(*db, tx,
+                           "CREATE TABLE rle_t(rle_grp INT64, rle_flag INT64, "
+                           "v INT64);")
+                       .GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(tx, "rle_t"));
+    for (int64_t i = 0; i < 32768; ++i) {
+      const Value g =
+          (i >= 5000 && i < 5250) ? Value() : Value((i / 250) % 200);
+      const Value f = (i >= 5100 && i < 5300) ? Value() : Value((i / 125) % 4);
+      ASSERT_SUCCESS(
+          tbl.Insert(tx.txn_, Row({g, f, Value(i % 17)})).GetStatus());
+    }
+    ASSERT_SUCCESS(tx.PreCommit());
+    TransactionContext ctx_compact = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(ctx_compact, "rle_t"));
+    ASSERT_SUCCESS(ctx_compact.PreCommit());
+  }
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(prefix));
+  const ScopeExit cleanup([&]() { db->DeleteAll(); });
+  for (const char* q : {
+           "SELECT COUNT(*), SUM(v) FROM rle_t WHERE rle_grp >= 10 AND "
+           "rle_grp < 120 AND rle_flag = 1",
+           "SELECT COUNT(*), SUM(v) FROM rle_t WHERE rle_grp >= 10 AND "
+           "rle_grp < 120 AND rle_flag IN (1, 2)",
+       }) {
+    TransactionContext ro = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, got,
+                          run_sql(*db, ro, std::string(q) + ";"));
+    ASSIGN_OR_ASSERT_FAIL(
+        std::vector<Row>, ex,
+        run_sql(*db, ro, std::string("EXPLAIN ANALYZE ") + q + ";"));
+    const ScopedEnvVar no_stage("TINYLAMB_DISABLE_STAGE_JIT", "1");
+    ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, ref,
+                          run_sql(*db, ro, std::string(q) + ";"));
+    EXPECT_EQ(ro.Abort(), Status::kSuccess);
+    EXPECT_EQ(got, ref) << q;
+    std::string explain;
+    for (const Row& r : ex) explain += std::string(r[0].AsStringView()) + "\n";
+    if (StageEvalEnabled() && JitInt64Kernels::Available()) {
+      EXPECT_NE(explain.find("c10_run_aligned_batches="), std::string::npos)
+          << q << "\n"
+          << explain;
+    }
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb
