@@ -1695,11 +1695,24 @@ entry:
         "  ret i64 0\n"
         "}\n"
     )
+    dec64_plus_int_mul_ss = (
+        "define i64 @tinylamb_scalar_stage(<8 x i64> %va, <8 x i64> %vb, "
+        "i64 %a, i64 %b) {\n"
+        "dec.mulsc.ok:\n"
+        "  %vp = mul <8 x i64> %va, %vb\n"
+        "  br label %int.body\n"
+        "int.body:\n"
+        "  %p = mul i64 %a, %b\n"
+        "  ret i64 %p\n"
+        "}\n"
+    )
     c_enc_trivial = _run_case(trivial_ss, True, zero_fire_nonzero_facts)
     c_enc_i128 = _run_case(i128_decl_comment_ss, True, zero_fire_nonzero_facts)
     c_enc_dec64 = _run_case(dec64_simd_ss, True, zero_fire_nonzero_facts)
     c_enc_dec64_ovf = _run_case(
         dec64_plus_int_ovf_ss, True, zero_fire_nonzero_facts)
+    c_enc_dec64_mul = _run_case(
+        dec64_plus_int_mul_ss, True, zero_fire_nonzero_facts)
     c_enc_all_zero = _run_case(trivial_ss, True, all_zero)
     c_enc_arith = _run_case(arith_ss, True, zero_fire_nonzero_facts)
     c_no_enc = _run_case(trivial_ss, False, zero_fire_nonzero_facts)
@@ -1710,6 +1723,7 @@ entry:
     f_i128, n_i128 = jg.evaluate_gate("G5", {"sql": c_enc_i128}, me_ok)
     f_dec64, n_dec64 = jg.evaluate_gate("G5", {"sql": c_enc_dec64}, me_ok)
     f_dec64_ovf, _ = jg.evaluate_gate("G5", {"sql": c_enc_dec64_ovf}, me_ok)
+    f_dec64_mul, _ = jg.evaluate_gate("G5", {"sql": c_enc_dec64_mul}, me_ok)
     f_all_zero, _ = jg.evaluate_gate("G5", {"sql": c_enc_all_zero}, me_ok)
     f_arith, _ = jg.evaluate_gate("G5", {"sql": c_enc_arith}, me_ok)
     f_no_enc, _ = jg.evaluate_gate("G5", {"sql": c_no_enc}, me_ok)
@@ -1727,10 +1741,12 @@ entry:
     self.assertEqual(c_enc_i128["scalar_stage_opt_candidate_mods"], 0)
     self.assertEqual(c_enc_dec64["scalar_stage_opt_candidate_mods"], 0)
     self.assertEqual(c_enc_dec64_ovf["scalar_stage_opt_candidate_mods"], 1)
+    self.assertEqual(c_enc_dec64_mul["scalar_stage_opt_candidate_mods"], 1)
     self.assertFalse(any("stage_opt_fire_rate" in e for e in f_trivial))
     self.assertFalse(any("stage_opt_fire_rate" in e for e in f_i128))
     self.assertFalse(any("stage_opt_fire_rate" in e for e in f_dec64))
     self.assertTrue(any("stage_opt_fire_rate=0.0" in e for e in f_dec64_ovf))
+    self.assertTrue(any("stage_opt_fire_rate=0.0" in e for e in f_dec64_mul))
     self.assertTrue(
         any("no integer overflow/div stage_opt fire candidates" in n
             for n in n_i128))

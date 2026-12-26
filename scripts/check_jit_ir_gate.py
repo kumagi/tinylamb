@@ -172,7 +172,7 @@ _STAGE_OPT_INT_OVF_OR_DIV_IR_RE = re.compile(
     r")"
 )
 _DEC64_STAGE_LABEL_RE = re.compile(
-    r"^dec\.(?:align|lit|cmp|mulsc|outsc)\.(?:ok|bad):(?:\s*;.*)?$", re.M
+    r"^dec\.(?:align|lit|cmp|mulsc|outsc)\.(?:ok|bad)$"
 )
 
 
@@ -180,24 +180,31 @@ def _has_stage_opt_candidate(ir: str) -> bool:
   """Return True if non-declare, non-comment IR has non-i128 integer ops.
 
   Unboxed kDec64 SIMD scalar_stage modules emit plain `mul` partial products
-  for 64x64->128 overflow checks (not INT64 StageOpt candidates); in those
-  modules still require absence of checked integer overflow intrinsics and
-  integer div/rem.
+  for 64x64->128 overflow checks (not INT64 StageOpt candidates). Only exempt
+  plain `mul` inside `dec.*` basic blocks so mixed kDec64 + INT64 modules
+  still report INT64 `mul` outside `dec.*` as StageOpt candidates; inside
+  `dec.*` blocks still require absence of checked integer overflow intrinsics
+  and integer div/rem.
   """
-  pattern = (
-      _STAGE_OPT_INT_OVF_OR_DIV_IR_RE
-      if _DEC64_STAGE_LABEL_RE.search(ir)
-      else _STAGE_OPT_CANDIDATE_IR_RE
-  )
+  in_dec64_bb = False
   for raw in ir.splitlines():
     code = raw.split(";", 1)[0].strip()
-    if (
-        not code
-        or code.startswith("declare ")
-        or code.startswith("target ")
-        or code.endswith(":")
-    ):
+    if not code or code.startswith("declare ") or code.startswith("target "):
       continue
+    if code.startswith("define ") or code == "}":
+      in_dec64_bb = False
+      continue
+    if code.endswith(":"):
+      lbl_m = _BB_LABEL_RE.match(code)
+      in_dec64_bb = bool(
+          lbl_m and _DEC64_STAGE_LABEL_RE.match(lbl_m.group(1))
+      )
+      continue
+    pattern = (
+        _STAGE_OPT_INT_OVF_OR_DIV_IR_RE
+        if in_dec64_bb
+        else _STAGE_OPT_CANDIDATE_IR_RE
+    )
     if pattern.search(code):
       return True
   return False
