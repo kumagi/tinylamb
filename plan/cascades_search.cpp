@@ -8327,7 +8327,28 @@ bool PlanPreservesColumnIdentityRec(  // NOLINT(misc-no-recursion)
       if (rr.IsSharedCte()) {
         return true;
       }
-      return recurse_single(rr.GetSource().get(), col_name, rr.RelationName());
+      const Plan& src = rr.GetSource();
+      if (!src) {
+        return false;
+      }
+      // `RelationRenamePlan` overwrites every output column's qualifier with
+      // `rr.RelationName()`. Strip it back to the unique bare child column name
+      // so wrapped projections exposing physical qualifiers (e.g. projected
+      // aliased IndexScan) still resolve their slot without relaxing `schema`
+      // matching for unrelated relations or duplicate bare names.
+      const Schema& rsc = rr.GetSchema();
+      const int off =
+          LookupRangeOffset(rsc, 0, rsc.ColumnCount(), rsc.Name(), col_name,
+                            /*allow_bare_fallback=*/false);
+      if (off == kColLookupAmbiguous) {
+        return false;
+      }
+      Col next_col = col_name;
+      const Schema& ssc = src->GetSchema();
+      if (off >= 0 && static_cast<size_t>(off) < ssc.ColumnCount()) {
+        next_col = Col("", ssc.GetColumn(static_cast<size_t>(off)).Name().name);
+      }
+      return recurse_single(src.get(), next_col, rr.RelationName());
     }
     case PlanKind::kAggregation: {
       const auto& agg = static_cast<const AggregationPlan&>(plan);

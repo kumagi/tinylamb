@@ -11517,6 +11517,41 @@ TEST(CascadesTest, LateMatOrderExtractionAndExhaustiveColumnIdentity) {
   EXPECT_TRUE(SearchEngine::PlanPreservesColumnIdentity(
       memo, grp, *lm_shadow, ColumnName("l", "k"), *lk_cid));
 
+  Memo rename_memo;
+  rename_memo.SetTableSchemas({{"p", rsc}});
+  const GroupId pg = rename_memo.Build({"p"});
+  const Group& pgrp = rename_memo.Get(pg);
+  const auto pk_cid = rename_memo.ResolveColumnId(ColumnName("p", "k"));
+  ASSERT_TRUE(pk_cid.has_value());
+  const Schema rsc_qual(
+      "r", {Column(ColumnName("r", "k"), ValueType::kInt64),
+            Column(ColumnName("r", "payload"), ValueType::kInt64)});
+  const Plan r_scan_qual =
+      std::make_shared<ValuesPlan>(rsc_qual, std::vector<Row>{});
+  const Plan r_proj_qual = std::make_shared<ProjectionPlan>(
+      r_scan_qual, std::vector<ColumnName>{ColumnName("r", "k")});
+  const Plan r_renamed =
+      std::make_shared<RelationRenamePlan>(r_proj_qual, "p", "r");
+  const Plan r_proj_shadow = std::make_shared<ProjectionPlan>(
+      r_scan,
+      std::vector<NamedExpression>{
+          NamedExpression("k", ConstantValueExp(Value(int64_t{7}))),
+          NamedExpression("k_real", ColumnValueExp(ColumnName("r", "k")))});
+  const Plan r_renamed_shadow =
+      std::make_shared<RelationRenamePlan>(r_proj_shadow, "p", "r");
+  const Plan r_proj_dup = std::make_shared<ProjectionPlan>(
+      r_scan, std::vector<NamedExpression>{
+                  NamedExpression("k", ColumnValueExp(ColumnName("r", "k"))),
+                  NamedExpression("k", ConstantValueExp(Value(int64_t{7})))});
+  const Plan r_renamed_dup =
+      std::make_shared<RelationRenamePlan>(r_proj_dup, "p", "r");
+  EXPECT_TRUE(SearchEngine::PlanPreservesColumnIdentity(
+      rename_memo, pgrp, *r_renamed, ColumnName("p", "k"), *pk_cid));
+  EXPECT_FALSE(SearchEngine::PlanPreservesColumnIdentity(
+      rename_memo, pgrp, *r_renamed_shadow, ColumnName("p", "k"), *pk_cid));
+  EXPECT_FALSE(SearchEngine::PlanPreservesColumnIdentity(
+      rename_memo, pgrp, *r_renamed_dup, ColumnName("p", "k"), *pk_cid));
+
   db->DeleteAll();
 }
 
