@@ -497,5 +497,52 @@ TEST(RboSargPropagationTest, WindowRankingLimitSlotPropagatesForMixedRanking) {
   EXPECT_EQ(rk_rows.size(), 6U);
 }
 
+TEST(RboSargPropagationTest, GroupedCteRankMinusOnePromotesToEquiJoinKey) {
+  SargSql sql;
+  sql.Exec("CREATE TABLE sales_rn (k INT64, m INT64, v INT64);");
+  sql.Exec(
+      "INSERT INTO sales_rn VALUES (1, 1, 10), (1, 1, 5), (1, 2, 20), "
+      "(1, 3, 30), (2, 1, 7), (2, 2, 9);");
+
+  const std::string q_sql =
+      "WITH v1 AS ("
+      "  SELECT k, m, SUM(v) AS s, "
+      "         RANK() OVER (PARTITION BY k ORDER BY m) AS rn "
+      "  FROM sales_rn GROUP BY k, m"
+      ") "
+      "SELECT a.k, a.s, b.s FROM v1 a JOIN v1 b "
+      "ON a.k = b.k AND a.rn = b.rn - 1 "
+      "ORDER BY a.k, a.s";
+  const std::string plan = sql.Explain(q_sql);
+  const auto rows = sql.Query(q_sql);
+  EXPECT_NE(plan.find("$ejk_"), std::string::npos) << plan;
+  ASSERT_EQ(rows.size(), 3U);
+  EXPECT_EQ(rows[0].values_[0], Value(int64_t{1}));
+  EXPECT_EQ(rows[0].values_[1], Value(int64_t{15}));
+  EXPECT_EQ(rows[0].values_[2], Value(int64_t{20}));
+  EXPECT_EQ(rows[1].values_[0], Value(int64_t{1}));
+  EXPECT_EQ(rows[1].values_[1], Value(int64_t{20}));
+  EXPECT_EQ(rows[1].values_[2], Value(int64_t{30}));
+  EXPECT_EQ(rows[2].values_[0], Value(int64_t{2}));
+  EXPECT_EQ(rows[2].values_[1], Value(int64_t{7}));
+  EXPECT_EQ(rows[2].values_[2], Value(int64_t{9}));
+
+  // Materialized/derived CTE path (q47/q57 shape: outer v2 CTE + ordinal ORDER
+  // BY + LIMIT) also preserves RANK() >= 1 through LO::kDerivedPlan.
+  const std::string q_mat =
+      "WITH v1 AS ("
+      "  SELECT k, m, SUM(v) AS s, "
+      "         RANK() OVER (PARTITION BY k ORDER BY m) AS rn "
+      "  FROM sales_rn GROUP BY k, m"
+      "), v2 AS ("
+      "  SELECT a.k, a.s AS sa, b.s AS sb FROM v1 a, v1 b "
+      "  WHERE a.k = b.k AND a.rn = b.rn - 1"
+      ") "
+      "SELECT * FROM v2 ORDER BY sb - sa, 1 LIMIT 10";
+  const std::string plan_mat = sql.Explain(q_mat);
+  EXPECT_NE(plan_mat.find("$ejk_"), std::string::npos) << plan_mat;
+  EXPECT_EQ(sql.Query(q_mat).size(), 3U);
+}
+
 }  // namespace
 }  // namespace tinylamb

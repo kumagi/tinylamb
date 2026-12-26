@@ -43,7 +43,9 @@
 #include "expression/window_function_expression.hpp"
 #include "plan/cascades_rules_internal.hpp"
 #include "plan/normalize/decorrelate.hpp"
+#include "plan/projection_plan.hpp"
 #include "plan/relation_rename_plan.hpp"
+#include "plan/window_plan.hpp"
 #include "type/collation.hpp"
 #include "type/column.hpp"
 #include "type/column_name.hpp"
@@ -5572,6 +5574,89 @@ struct EquiSideCol {
 
 using CteBodyMap = std::unordered_map<plan_ir::CteId, const LogicalNode*>;
 
+// Recovers proven signed-INT64 lower bounds (e.g. RANK()/ROW_NUMBER() >= 1)
+// across pure, positional physical Plan wrappers for materialized/derived CTE
+// leaves (LO::kDerivedPlan).
+std::optional<int64_t> PlanOutputColMinInt(
+    const PlanBase* plan, size_t col_idx,  // NOLINT(misc-no-recursion)
+    size_t depth = 0) {
+  if (plan == nullptr || depth > 32) {
+    return std::nullopt;
+  }
+  const Schema& sc = plan->GetSchema();
+  if (col_idx >= sc.ColumnCount()) {
+    return std::nullopt;
+  }
+  const Column& out_col = sc.GetColumn(col_idx);
+  if (out_col.Type() != VT::kInt64 || out_col.IsUnsigned() ||
+      out_col.IsBool()) {
+    return std::nullopt;
+  }
+  const auto same_int = [&](const Column& src_col) {
+    return src_col.Type() == out_col.Type() &&
+           src_col.IsUnsigned() == out_col.IsUnsigned() &&
+           src_col.IsBool() == out_col.IsBool() &&
+           src_col.IntegerBits() == out_col.IntegerBits();
+  };
+  const PlanKind kind = plan->NodeKind();
+  if (rd::OneOf(kind, PlanKind::kRelationRename, PlanKind::kSelection,
+                PlanKind::kLimit, PlanKind::kSort, PlanKind::kIncrementalSort,
+                PlanKind::kTopN, PlanKind::kDistinct,
+                PlanKind::kSortDistinct)) {
+    const auto kids = plan->PlanChildren();
+    if (kids.size() != 1 || kids[0] == nullptr) {
+      return std::nullopt;
+    }
+    const Schema& csc = kids[0]->GetSchema();
+    if (col_idx >= csc.ColumnCount() || !same_int(csc.GetColumn(col_idx))) {
+      return std::nullopt;
+    }
+    return PlanOutputColMinInt(kids[0], col_idx, depth + 1);
+  }
+  if (kind == PlanKind::kProjection) {
+    const auto* proj = static_cast<const ProjectionPlan*>(plan);
+    const auto& cols = proj->Columns();
+    if (col_idx >= cols.size() || !cols[col_idx].expression ||
+        !rd::IsCol(cols[col_idx].expression) || !proj->GetSource()) {
+      return std::nullopt;
+    }
+    const Schema& csc = proj->GetSource()->GetSchema();
+    const int off = csc.Offset(rd::ColOf(cols[col_idx].expression));
+    if (off < 0 || std::cmp_greater_equal(off, csc.ColumnCount()) ||
+        !same_int(csc.GetColumn(static_cast<size_t>(off)))) {
+      return std::nullopt;
+    }
+    return PlanOutputColMinInt(proj->GetSource().get(),
+                               static_cast<size_t>(off), depth + 1);
+  }
+  if (kind == PlanKind::kWindow) {
+    const auto* win = static_cast<const WindowPlan*>(plan);
+    if (!win->GetSource()) {
+      return std::nullopt;
+    }
+    const Schema& csc = win->GetSource()->GetSchema();
+    if (col_idx < csc.ColumnCount()) {
+      return same_int(csc.GetColumn(col_idx))
+                 ? PlanOutputColMinInt(win->GetSource().get(), col_idx,
+                                       depth + 1)
+                 : std::nullopt;
+    }
+    const size_t widx = col_idx - csc.ColumnCount();
+    const auto& wouts = win->WindowOutputs();
+    if (widx >= wouts.size() || !wouts[widx].expression ||
+        wouts[widx].expression->Type() != TT::kWindowFunctionExp) {
+      return std::nullopt;
+    }
+    const auto& call = wouts[widx].expression->AsWindowFunctionCallExpression();
+    const Str fn = AsciiToUpper(call.function);
+    if (rd::OneOf(SV(fn), "ROW_NUMBER", "RANK", "DENSE_RANK", "NTILE") &&
+        call.where_filter == nullptr && !call.distinct && !call.ignore_nulls) {
+      return int64_t{1};
+    }
+  }
+  return std::nullopt;
+}
+
 std::optional<std::vector<EquiSideCol>> CollectEquiSideCols(
     const Memo& m, const LogicalNode& node,  // NOLINT(misc-no-recursion)
     const CteBodyMap& cte_bodies, size_t depth = 0) {
@@ -5622,14 +5707,32 @@ std::optional<std::vector<EquiSideCol>> CollectEquiSideCols(
   if ((op == LO::kScan || op == LO::kValues || op == LO::kDerivedPlan) &&
       node.relations.size() == 1) {
     const Str& rel = node.relations[0];
+    std::optional<std::vector<EquiSideCol>> out;
     if (e.output_schema.ColumnCount() > 0) {
-      return from_schema(e.output_schema, rel);
+      out = from_schema(e.output_schema, rel);
+    } else if (op == LO::kDerivedPlan && e.derived_plan != nullptr) {
+      out = from_schema(e.derived_plan->GetSchema(), rel);
+    } else {
+      const auto& schemas = m.GetTableSchemas();
+      if (const auto it = schemas.find(rel); it != schemas.end()) {
+        out = from_schema(it->second, rel);
+      }
     }
-    const auto& schemas = m.GetTableSchemas();
-    if (const auto it = schemas.find(rel); it != schemas.end()) {
-      return from_schema(it->second, rel);
+    if (out && op == LO::kDerivedPlan && e.derived_plan != nullptr &&
+        e.derived_plan->GetSchema().ColumnCount() == out->size()) {
+      const Schema& psc = e.derived_plan->GetSchema();
+      for (size_t i = 0; i < out->size(); ++i) {
+        const Column& pc = psc.GetColumn(i);
+        if ((*out)[i].meta && pc.Type() == (*out)[i].meta->Type() &&
+            pc.IsUnsigned() == (*out)[i].meta->IsUnsigned() &&
+            pc.IsBool() == (*out)[i].meta->IsBool() &&
+            pc.IntegerBits() == (*out)[i].meta->IntegerBits()) {
+          (*out)[i].min_int =
+              PlanOutputColMinInt(e.derived_plan.get(), i, /*depth=*/0);
+        }
+      }
     }
-    return std::nullopt;
+    return out;
   }
   if (op == LO::kCteAnchor && node.kids.size() == 2 && node.kids[1]) {
     if (node.kids[0] && node.kids[0]->expr.operation == LO::kCteProducer &&
@@ -5759,6 +5862,124 @@ std::optional<std::vector<EquiSideCol>> CollectEquiSideCols(
             item.min_int.reset();
           }
           item.meta = oc;
+        }
+      }
+      out.push_back(std::move(item));
+    }
+    return out;
+  }
+  if (op == LO::kAggregation && node.kids.size() == 1 && node.kids[0]) {
+    if (e.output_schema.ColumnCount() > 0) {
+      return from_schema(e.output_schema, {});
+    }
+    const auto child =
+        CollectEquiSideCols(m, *node.kids[0], cte_bodies, depth + 1);
+    const auto& gkeys =
+        e.grouping_sets.empty() ? e.partition_by : e.grouping_sets;
+    const bool has_agg = rg::any_of(e.target_list, [](const NE& t) {
+      return t.expression && rd::ContainsAggregate(t.expression);
+    });
+    const auto lookup_meta = [&](const Col& ec, const Col& out_name,
+                                 bool keep_min, EquiSideCol* dst) {
+      if (child) {
+        if (const EquiSideCol* src = find_unique(*child, ec)) {
+          if (src->meta) {
+            dst->meta = src->meta->Projected(out_name);
+          }
+          if (keep_min) {
+            dst->min_int = src->min_int;
+          }
+        }
+      }
+      if (!dst->meta) {
+        if (const Column* mc = rd::LookupMemoCol(m, ec)) {
+          dst->meta = mc->Projected(out_name);
+        }
+      }
+    };
+    if (!has_agg) {
+      // Mirrors ImplAggregation's key-only DistinctPlan(targets) path.
+      if (gkeys.empty() || e.target_list.empty() ||
+          (e.predicate && *e.predicate) || !child) {
+        return std::nullopt;
+      }
+      StrSet gset;
+      for (const Expr& k : gkeys) {
+        if (!k) {
+          return std::nullopt;
+        }
+        gset.insert(k->ToString());
+      }
+      StrSet tset;
+      std::vector<EquiSideCol> out;
+      out.reserve(e.target_list.size());
+      for (const NE& ne : e.target_list) {
+        if (!ne.expression) {
+          return std::nullopt;
+        }
+        tset.insert(ne.expression->ToString());
+        EquiSideCol item;
+        if (ne.name.empty()) {
+          if (!rd::IsCol(ne.expression)) {
+            return std::nullopt;
+          }
+          item.col = rd::ColOf(ne.expression);
+          if (const EquiSideCol* src = find_unique(*child, item.col)) {
+            item.col = src->col;
+            item.meta = src->meta;
+            item.min_int = src->min_int;
+          }
+        } else {
+          item.col = Col("", ne.name);
+        }
+        if (rd::IsCol(ne.expression)) {
+          lookup_meta(rd::ColOf(ne.expression), item.col, /*keep_min=*/true,
+                      &item);
+        }
+        out.push_back(std::move(item));
+      }
+      return gset == tset ? std::optional(std::move(out)) : std::nullopt;
+    }
+    // Mirrors ImplAggregation + AggregationPlan::GenerateSchema(): group keys
+    // first, followed by target_list aggregate outputs.
+    std::vector<EquiSideCol> out;
+    out.reserve(gkeys.size() + e.target_list.size());
+    for (size_t i = 0; i < gkeys.size(); ++i) {
+      const Expr& k = gkeys[i];
+      if (!k) {
+        return std::nullopt;
+      }
+      EquiSideCol item;
+      if (rd::IsCol(k)) {
+        const Col& ec = rd::ColOf(k);
+        if (ec.name.empty() || ec.name == "*") {
+          return std::nullopt;
+        }
+        item.col = ec;
+        lookup_meta(ec, item.col, /*keep_min=*/true, &item);
+      } else {
+        item.col = Col("", "group_key_" + std::to_string(i));
+      }
+      out.push_back(std::move(item));
+    }
+    const bool grouped = !gkeys.empty();
+    for (const NE& ne : e.target_list) {
+      if (!ne.expression || ne.name.empty()) {
+        return std::nullopt;
+      }
+      EquiSideCol item{.col = Col("", ne.name)};
+      if (rd::IsCol(ne.expression)) {
+        lookup_meta(rd::ColOf(ne.expression), item.col, grouped, &item);
+      } else if (ne.expression->Type() == TT::kAggregateExp) {
+        const auto& agg = ne.expression->AsAggregateExpression();
+        if (agg.GetPartialMode() == PartialAggMode::kNone) {
+          if (agg.GetType() == AT::kCount) {
+            item.meta = Column(item.col, VT::kInt64);
+            item.min_int = int64_t{0};
+          } else if (agg.GetType() == AT::kAnyValue && agg.Child() &&
+                     rd::IsCol(agg.Child())) {
+            lookup_meta(rd::ColOf(agg.Child()), item.col, grouped, &item);
+          }
         }
       }
       out.push_back(std::move(item));
