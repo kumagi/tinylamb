@@ -4271,36 +4271,54 @@ bool ApplyNestedMaskRec(  // NOLINT(misc-no-recursion)
   return false;
 }
 
+NestedCollationMask BuildObservedNestedCollationMask(const ColumnStats& st) {
+  NestedCollationMask mask;
+  const ValueType type = st.Type();
+  if (type != ValueType::kStruct && type != ValueType::kArray) {
+    return mask;
+  }
+  if (st.MinMax().has_value()) {
+    const ColumnMinMax& mm = *st.MinMax();
+    if (!mm.min_truncated && mm.min_value.type == type) {
+      ObserveNestedValue(mm.min_value, &mask, 0);
+    }
+    if (!mm.max_truncated && mm.max_value.type == type) {
+      ObserveNestedValue(mm.max_value, &mask, 0);
+    }
+  }
+  for (const ValueFrequency& f : st.MostCommonValues()) {
+    if (!f.truncated && f.count > 0 && f.value.type == type) {
+      ObserveNestedValue(f.value, &mask, 0);
+    }
+  }
+  for (const ValueFrequency& f : st.LowestValues()) {
+    if (!f.truncated && f.value.type == type) {
+      ObserveNestedValue(f.value, &mask, 0);
+    }
+  }
+  for (const ValueFrequency& f : st.HighestValues()) {
+    if (!f.truncated && f.value.type == type) {
+      ObserveNestedValue(f.value, &mask, 0);
+    }
+  }
+  for (const HistogramBucket& b : st.Histogram()) {
+    if (!b.lower_truncated && b.lower.type == type) {
+      ObserveNestedValue(b.lower, &mask, 0);
+    }
+    if (!b.upper_truncated && b.upper.type == type) {
+      ObserveNestedValue(b.upper, &mask, 0);
+    }
+  }
+  return mask;
+}
+
 Value NormalizeNestedLiteralForStats(const ColumnStats& st, const Value& raw) {
   if (raw.IsNull() ||
       (st.Type() != ValueType::kStruct && st.Type() != ValueType::kArray) ||
       raw.type != st.Type() || !HasUntaggedNestedVarCharRec(raw, 0)) {
     return raw;
   }
-  NestedCollationMask mask;
-  for (const ValueFrequency& f : st.MostCommonValues()) {
-    if (!f.truncated && f.count > 0 && f.value.type == st.Type()) {
-      ObserveNestedValue(f.value, &mask, 0);
-    }
-  }
-  for (const ValueFrequency& f : st.LowestValues()) {
-    if (!f.truncated && f.value.type == st.Type()) {
-      ObserveNestedValue(f.value, &mask, 0);
-    }
-  }
-  for (const ValueFrequency& f : st.HighestValues()) {
-    if (!f.truncated && f.value.type == st.Type()) {
-      ObserveNestedValue(f.value, &mask, 0);
-    }
-  }
-  for (const HistogramBucket& b : st.Histogram()) {
-    if (!b.lower_truncated && b.lower.type == st.Type()) {
-      ObserveNestedValue(b.lower, &mask, 0);
-    }
-    if (!b.upper_truncated && b.upper.type == st.Type()) {
-      ObserveNestedValue(b.upper, &mask, 0);
-    }
-  }
+  const NestedCollationMask mask = BuildObservedNestedCollationMask(st);
   if (!mask.children_init || mask.children_ambiguous) {
     return raw;
   }

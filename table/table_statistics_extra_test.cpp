@@ -7033,4 +7033,26 @@ TEST(StatsV9CollectionTest, ArrayLiteralExpressionPredicatesMatchStoredStats) {
   db->DeleteAll();
 }
 
+TEST(StatsV9CollectionTest, MinMaxInformsNestedCollationNormalization) {
+  const Value v_A = Value::Struct({{"c", Value("A")}});
+  const Value v_B = Value::Struct({{"c", Value("B")}});
+  const Value v_ci_B = Value::Struct(
+      {{"c", Value("B").WithCollation(
+                 static_cast<uint8_t>(Collation::kCaseInsensitive))}});
+  // C5-P2-8: MinMax alone informs NormalizeNestedLiteralForStats.
+  const Value v_ci_b =
+      Value::Struct({{"c", Value("b").WithCollation(static_cast<uint8_t>(
+                               Collation::kCaseInsensitive))}});
+  ColumnStats minmax_only = ColumnStats::FromRawParts(
+      ValueType::kStruct, 100, 0, 1, {}, {}, {}, {}, 0.0);
+  minmax_only.SetMinMax(ColumnMinMax{.min_value = v_ci_B,
+                                     .max_value = v_ci_b,
+                                     .min_exact = true,
+                                     .max_exact = true});
+  EXPECT_EQ(minmax_only.EstimateRange(v_A, true, v_B, true), 25.0);
+  EXPECT_GT(minmax_only.EstimateRange(
+                std::nullopt, false, Value::Struct({{"c", Value("c")}}), false),
+            0.0);
+}
+
 }  // namespace tinylamb
