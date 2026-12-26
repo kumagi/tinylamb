@@ -711,7 +711,7 @@ bool CodegenBuilder::EmitHtProbeCompositeStage(JitHtProbeStage::Kernel kernel,
   auto fm = [&](auto HtTupleMultiInt64Desc::* m) { return DescField(darg, m); };
   auto fc = [&](auto HtTupleCompositeDesc::* m) { return DescField(darg, m); };
   vector<const Val*> ocp_bases, ocn_bases, occ_bases;
-  vector<const Val*> heads_bases, scratch_bases, in_ptrs, tuple_ptrs;
+  vector<const Val*> heads_bases, sel_bases, scratch_bases, in_ptrs, tuple_ptrs;
   vector<const Val*> next_bases, salt_bases, bptrs_bases, out_probe_bases,
       out_build_bases;
   auto track = [](Val* v, vector<const Val*>& dst) -> Val* {
@@ -736,7 +736,7 @@ bool CodegenBuilder::EmitHtProbeCompositeStage(JitHtProbeStage::Kernel kernel,
   Val* mode = defer_desc ? nullptr : load_mode();
   Val* heads = defer_desc ? nullptr : track(f(&CDesc::heads), heads_bases);
   Val* mask = defer_desc ? nullptr : f(&CDesc::mask);
-  Val* sel = defer_desc ? nullptr : f(&CDesc::sel);
+  Val* sel = defer_desc ? nullptr : track(f(&CDesc::sel), sel_bases);
   Val* begin = f(&CDesc::begin);
   Val* end = f(&CDesc::end);
 
@@ -746,7 +746,7 @@ bool CodegenBuilder::EmitHtProbeCompositeStage(JitHtProbeStage::Kernel kernel,
   Val* key_cols = nullptr;
   Val* scratch = nullptr;
 
-  auto load_sel = [&] { return sel ? sel : f(&CDesc::sel); };
+  auto load_sel = [&] { return sel ? sel : track(f(&CDesc::sel), sel_bases); };
 
   auto load_heads = [&] {
     return heads ? heads : track(f(&CDesc::heads), heads_bases);
@@ -937,8 +937,6 @@ bool CodegenBuilder::EmitHtProbeCompositeStage(JitHtProbeStage::Kernel kernel,
       // while avoiding invariant reloads inside the inner `htc.kh` loop).
       SetIP(u, kl_go);
       Val* nk_k = load_num_keys();
-      Val* na_k = nullptr;
-      Val* ca_k = nullptr;
       Val* kc_k = load_key_cols();
       Val* sc_k = load_scratch();
       Br(u, kl_hdr);
@@ -951,101 +949,78 @@ bool CodegenBuilder::EmitHtProbeCompositeStage(JitHtProbeStage::Kernel kernel,
       km->addIncoming(BFalse(u), kl_go);
       CBr(u, u.Ult(ki, nk_k), kl_step, kl_done);
       SetIP(u, kl_step);
-      Val* k_nbm = nullptr;
-      Val* k_col_ptr = nullptr;
-      if (is_multi) {
-        Val* has_nulls = IsNotNullP(u, na_k);
-        k_nbm = u.IfElse(
-            has_nulls, "htc.mnb",
-            [&]() -> Val* {
-              return u.LoadAt(u.ptr, na_k, ki, alignof(void*), true);
-            },
-            [&]() -> Val* { return llvm::ConstantPointerNull::get(u.ptr); });
-      } else {
-        k_col_ptr = IGep(u, u.i8, kc_k, u.Mul(ki, u.I64(sizeof(CCol))));
-        k_nbm =
-            u.Load(u.ptr, FieldPtr(k_col_ptr, &CCol::null_bm), alignof(void*));
-      }
+      Val* k_col_ptr = IGep(u, u.i8, kc_k, u.Mul(ki, u.I64(sizeof(CCol))));
+      Val* k_nbm =
+          u.Load(u.ptr, FieldPtr(k_col_ptr, &CCol::null_bm), alignof(void*));
       in_ptrs.push_back(k_nbm);
       Val* col_null = EmitLaneNulls(1U, k_nbm, pr, true);
       BB* kl_null_from = CurBB(u);
       CBr(u, col_null, kl_done, kl_val, u.UnlikelyWeights());
       SetIP(u, kl_val);
-      Val* elem_v = nullptr;
-      Val* elem_h = nullptr;
-      Val* next_miss = km;
-      if (is_multi) {
-        Val* ck = u.LoadAt(u.ptr, ca_k, ki, alignof(void*), true);
-        in_ptrs.push_back(ck);
-        elem_v = u.LoadAt(u.i64, ck, pr, alignof(int64_t), true);
-        elem_h = EmitHashInt64(u, elem_v);
-      } else {
-        Val* cb = u.Z64(u.Load(u.i8, FieldPtr(k_col_ptr, &CCol::code_bytes),
-                               alignof(uint8_t)));
-        Val* kdata =
-            u.Load(u.ptr, FieldPtr(k_col_ptr, &CCol::data), alignof(void*));
-        in_ptrs.push_back(kdata);
-        BB* cv_i64 = u.BB(fn, "htc.ci64");
-        BB* cv_dict = u.BB(fn, "htc.cd");
-        BB* cv_c1 = u.BB(fn, "htc.c1");
-        BB* cv_c24 = u.BB(fn, "htc.c24");
-        BB* cv_c2 = u.BB(fn, "htc.c2");
-        BB* cv_c4 = u.BB(fn, "htc.c4");
-        BB* cv_chk = u.BB(fn, "htc.cchk");
-        BB* cv_hit = u.BB(fn, "htc.chit");
-        BB* cv_join = u.BB(fn, "htc.cj");
-        CBr(u, u.Eq(cb, u.I64(8)), cv_i64, cv_dict);
-        SetIP(u, cv_i64);
-        Val* iv = u.LoadAt(u.i64, kdata, pr, alignof(int64_t), true);
-        Val* ih = u.Sel(km, u.I64(0), EmitHashInt64(u, iv));
-        Br(u, cv_join);
-        SetIP(u, cv_dict);
-        CBr(u, u.Eq(cb, u.I64(1)), cv_c1, cv_c24);
-        SetIP(u, cv_c1);
-        Val* d1 = u.Z64(u.LoadAt(u.i8, kdata, pr, 1, true));
-        Br(u, cv_chk);
-        SetIP(u, cv_c24);
-        CBr(u, u.Eq(cb, u.I64(2)), cv_c2, cv_c4);
-        SetIP(u, cv_c2);
-        Val* d2 = u.Z64(u.LoadAt(u.i16, kdata, pr, 2, true));
-        Br(u, cv_chk);
-        SetIP(u, cv_c4);
-        Val* d4 = u.Z64(u.LoadAt(u.i32, kdata, pr, 4, true));
-        Br(u, cv_chk);
-        SetIP(u, cv_chk);
-        Val* raw_c = EmitPhi(u, u.i64, {{d1, cv_c1}, {d2, cv_c2}, {d4, cv_c4}},
-                             "htc.rc");
-        Val* dsz = u.Z64(u.Load(u.i32, FieldPtr(k_col_ptr, &CCol::dict_size),
-                                alignof(uint32_t)));
-        EmitBailIf(fn, Uge(u, raw_c, dsz), corrupt_bb, "htc.crm");
-        Val* kremap =
-            u.Load(u.ptr, FieldPtr(k_col_ptr, &CCol::remap), alignof(void*));
-        in_ptrs.push_back(kremap);
-        Val* bcode = u.IfElse(
-            IsNotNullP(u, kremap), "htc.rm",
-            [&]() -> Val* {
-              return u.Z64(
-                  u.LoadAt(u.i32, kremap, raw_c, alignof(uint32_t), true));
-            },
-            [&]() -> Val* { return raw_c; });
-        Val* c_miss = u.Or(km, u.Eq(bcode, nil64));
-        BB* cv_rm_from = CurBB(u);
-        CBr(u, c_miss, cv_join, cv_hit);
-        SetIP(u, cv_hit);
-        Val* kdhash = u.Load(u.ptr, FieldPtr(k_col_ptr, &CCol::dict_hashes),
-                             alignof(void*));
-        in_ptrs.push_back(kdhash);
-        Val* dh = u.LoadAt(u.i64, kdhash, bcode, alignof(uint64_t), true);
-        Br(u, cv_join);
-        SetIP(u, cv_join);
-        elem_v = EmitPhi(u, u.i64,
-                         {{iv, cv_i64}, {nil64, cv_rm_from}, {bcode, cv_hit}});
-        elem_h = EmitPhi(u, u.i64,
-                         {{ih, cv_i64}, {u.I64(0), cv_rm_from}, {dh, cv_hit}});
-        next_miss = EmitPhi(
-            u, u.i1,
-            {{km, cv_i64}, {BTrue(u), cv_rm_from}, {BFalse(u), cv_hit}});
-      }
+      Val* cb = u.Z64(u.Load(u.i8, FieldPtr(k_col_ptr, &CCol::code_bytes),
+                             alignof(uint8_t)));
+      Val* kdata =
+          u.Load(u.ptr, FieldPtr(k_col_ptr, &CCol::data), alignof(void*));
+      in_ptrs.push_back(kdata);
+      BB* cv_i64 = u.BB(fn, "htc.ci64");
+      BB* cv_dict = u.BB(fn, "htc.cd");
+      BB* cv_c1 = u.BB(fn, "htc.c1");
+      BB* cv_c24 = u.BB(fn, "htc.c24");
+      BB* cv_c2 = u.BB(fn, "htc.c2");
+      BB* cv_c4 = u.BB(fn, "htc.c4");
+      BB* cv_chk = u.BB(fn, "htc.cchk");
+      BB* cv_hit = u.BB(fn, "htc.chit");
+      BB* cv_join = u.BB(fn, "htc.cj");
+      CBr(u, u.Eq(cb, u.I64(8)), cv_i64, cv_dict);
+      SetIP(u, cv_i64);
+      Val* iv = u.LoadAt(u.i64, kdata, pr, alignof(int64_t), true);
+      Val* ih = u.Sel(km, u.I64(0), EmitHashInt64(u, iv));
+      Br(u, cv_join);
+      SetIP(u, cv_dict);
+      CBr(u, u.Eq(cb, u.I64(1)), cv_c1, cv_c24);
+      SetIP(u, cv_c1);
+      Val* d1 = u.Z64(u.LoadAt(u.i8, kdata, pr, 1, true));
+      Br(u, cv_chk);
+      SetIP(u, cv_c24);
+      CBr(u, u.Eq(cb, u.I64(2)), cv_c2, cv_c4);
+      SetIP(u, cv_c2);
+      Val* d2 = u.Z64(u.LoadAt(u.i16, kdata, pr, 2, true));
+      Br(u, cv_chk);
+      SetIP(u, cv_c4);
+      Val* d4 = u.Z64(u.LoadAt(u.i32, kdata, pr, 4, true));
+      Br(u, cv_chk);
+      SetIP(u, cv_chk);
+      Val* raw_c =
+          EmitPhi(u, u.i64, {{d1, cv_c1}, {d2, cv_c2}, {d4, cv_c4}}, "htc.rc");
+      Val* dsz = u.Z64(u.Load(u.i32, FieldPtr(k_col_ptr, &CCol::dict_size),
+                              alignof(uint32_t)));
+      EmitBailIf(fn, Uge(u, raw_c, dsz), corrupt_bb, "htc.crm");
+      Val* kremap =
+          u.Load(u.ptr, FieldPtr(k_col_ptr, &CCol::remap), alignof(void*));
+      in_ptrs.push_back(kremap);
+      Val* bcode = u.IfElse(
+          IsNotNullP(u, kremap), "htc.rm",
+          [&]() -> Val* {
+            return u.Z64(
+                u.LoadAt(u.i32, kremap, raw_c, alignof(uint32_t), true));
+          },
+          [&]() -> Val* { return raw_c; });
+      Val* c_miss = u.Or(km, u.Eq(bcode, nil64));
+      BB* cv_rm_from = CurBB(u);
+      CBr(u, c_miss, cv_join, cv_hit);
+      SetIP(u, cv_hit);
+      Val* kdhash = u.Load(u.ptr, FieldPtr(k_col_ptr, &CCol::dict_hashes),
+                           alignof(void*));
+      in_ptrs.push_back(kdhash);
+      Val* dh = u.LoadAt(u.i64, kdhash, bcode, alignof(uint64_t), true);
+      Br(u, cv_join);
+      SetIP(u, cv_join);
+      Val* elem_v = EmitPhi(
+          u, u.i64, {{iv, cv_i64}, {nil64, cv_rm_from}, {bcode, cv_hit}});
+      Val* elem_h = EmitPhi(
+          u, u.i64, {{ih, cv_i64}, {u.I64(0), cv_rm_from}, {dh, cv_hit}});
+      Val* next_miss = EmitPhi(
+          u, u.i1, {{km, cv_i64}, {BTrue(u), cv_rm_from}, {BFalse(u), cv_hit}});
       u.StoreAt(u.i64, elem_v, sc_k, ki, alignof(uint64_t), true);
       Val* next_h =
           u.Sel(u.Eq(ki, u.I64(0)), elem_h, EmitHashCombine64(u, kh, elem_h));
@@ -1245,7 +1220,7 @@ bool CodegenBuilder::EmitHtProbeCompositeStage(JitHtProbeStage::Kernel kernel,
         {"next", std::move(next_bases)},
         {"salt", std::move(salt_bases)},
         {"build_ptrs", std::move(bptrs_bases)},
-        {"sel", {sel}},
+        {"sel", std::move(sel_bases)},
         {"in", std::move(in_ptrs)},
         {"build_tuple", std::move(tuple_ptrs)},
         {"out_probe", std::move(out_probe_bases)},

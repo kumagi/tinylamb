@@ -24765,13 +24765,56 @@ TEST(JitTest, HtProbeCompositeU128MultiInt64AndDictCodeParity) {
     const auto km = JitHtProbeStage::Acquire(K::kTupleMultiInt64);
     const auto kc = JitHtProbeStage::Acquire(K::kTupleComposite);
     ASSERT_TRUE(ku && km && kc);
+    // Verify !alias.scope and @llvm.prefetch on Tier A for all 3 kernels,
+    // including every load/store (and specifically deferred `htc.sel.t`).
     for (const char* pfx :
          {"tinylamb_ht_probe_u128-", "tinylamb_ht_probe_multi_i64-",
           "tinylamb_ht_probe_composite-"}) {
       const auto irs = dump.ReadMatching(pfx, ".ll");
       ASSERT_FALSE(irs.empty()) << pfx;
-      EXPECT_NE(irs.back().find("!alias.scope"), std::string::npos) << pfx;
-      EXPECT_NE(irs.back().find("@llvm.prefetch"), std::string::npos) << pfx;
+      const std::string& ir = irs.back();
+      EXPECT_NE(ir.find("!alias.scope"), std::string::npos) << pfx;
+      EXPECT_NE(ir.find("@llvm.prefetch"), std::string::npos) << pfx;
+      const bool check_sel_bb =
+          std::string_view(pfx) != "tinylamb_ht_probe_u128-";
+      bool in_fn = false;
+      bool in_sel_t = false;
+      bool saw_sel_load = false;
+      std::istringstream iss(ir);
+      std::string line;
+      while (std::getline(iss, line)) {
+        if (line.rfind("define ", 0) == 0) {
+          in_fn = true;
+          in_sel_t = false;
+          continue;
+        }
+        if (in_fn && line == "}") {
+          in_fn = false;
+          in_sel_t = false;
+          continue;
+        }
+        if (!in_fn || line.empty()) continue;
+        if (line[0] != ' ') {
+          in_sel_t = line.rfind("htc.sel.t:", 0) == 0;
+          continue;
+        }
+        const std::string code = line.substr(0, line.find(';'));
+        const bool is_load = code.find(" = load ") != std::string::npos;
+        const bool is_store = code.rfind("  store ", 0) == 0;
+        if (is_load || is_store) {
+          EXPECT_NE(code.find("!alias.scope"), std::string::npos)
+              << pfx << ": " << line;
+          EXPECT_NE(code.find("!noalias"), std::string::npos)
+              << pfx << ": " << line;
+        }
+        if (in_sel_t && is_load &&
+            code.find("load i32,") != std::string::npos) {
+          saw_sel_load = true;
+        }
+      }
+      if (check_sel_bb) {
+        EXPECT_TRUE(saw_sel_load) << pfx;
+      }
     }
     // Out-of-range dict code returns SIZE_MAX.
     auto [ch, cn, cs] = build_ht(15, [&](uint32_t i) {
