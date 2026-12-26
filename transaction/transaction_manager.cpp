@@ -1058,6 +1058,7 @@ Status TransactionManager::PreCommit(Transaction& txn,
       page_id_t first_pid{0};
       uint64_t layout_epoch{0};
       uint64_t mutation_delta{0};
+      uint64_t deleted_mutation_delta{0};
       uint16_t flags{0};
       lsn_t lsn{0};
     };
@@ -1085,6 +1086,7 @@ Status TransactionManager::PreCommit(Transaction& txn,
             uint16_t flags = 0;
             uint64_t epoch = 0;
             uint64_t delta = 0;
+            uint64_t deleted_delta = 0;
             if (entry.dropped) {
               flags = LogRecord::kLayoutMetaDrop;
             } else {
@@ -1138,6 +1140,7 @@ Status TransactionManager::PreCommit(Transaction& txn,
               }
               epoch = std::max({uint64_t{1}, post_gen, entry.stats_gen});
               delta = entry.mutation_delta;
+              deleted_delta = std::min(entry.deleted_mutation_delta, delta);
               if (keep_analyzed_gen) {
                 skip_commit_bump.push_back(std::move(inc));
               }
@@ -1145,9 +1148,9 @@ Status TransactionManager::PreCommit(Transaction& txn,
             lsn_t meta_lsn = 0;
             append_st = AppendTerminatorLogLocked(
                 txn,
-                LogRecord::TableLayoutMetaLogRecord(txn.prev_lsn_, txn.txn_id_,
-                                                    entry.first_pid, epoch,
-                                                    delta, flags),
+                LogRecord::TableLayoutMetaLogRecord(
+                    txn.prev_lsn_, txn.txn_id_, entry.first_pid, epoch, delta,
+                    flags, deleted_delta),
                 &meta_lsn, nullptr);
             if (!append_st.ok()) {
               break;
@@ -1156,6 +1159,7 @@ Status TransactionManager::PreCommit(Transaction& txn,
                 .first_pid = entry.first_pid,
                 .layout_epoch = epoch,
                 .mutation_delta = delta,
+                .deleted_mutation_delta = deleted_delta,
                 .flags = flags,
                 .lsn = meta_lsn,
             });
@@ -1231,9 +1235,9 @@ Status TransactionManager::PreCommit(Transaction& txn,
       }
       if (page_manager_ != nullptr) {
         for (const LoggedLayoutMeta& m : logged_layout_meta) {
-          page_manager_->ApplyTableLayoutMeta(m.first_pid, m.layout_epoch,
-                                              m.mutation_delta, m.flags, m.lsn,
-                                              own_end, /*is_replay=*/false);
+          page_manager_->ApplyTableLayoutMeta(
+              m.first_pid, m.layout_epoch, m.mutation_delta, m.flags, m.lsn,
+              own_end, /*is_replay=*/false, m.deleted_mutation_delta);
         }
       }
       txn.pending_table_layout_meta_.clear();

@@ -18521,6 +18521,11 @@ StatusOr<std::string> EncodeStatsMetaV9(const StatisticsMetaV9& meta) {
     return StatusError(StatusCode::kInvalidArgument,
                        "TLSTMET9 header field out of range");
   }
+  if (meta.deleted_modification_count > meta.modification_count) {
+    return StatusError(
+        StatusCode::kInvalidArgument,
+        "TLSTMT10 deleted_modification_count exceeds modification_count");
+  }
   if (meta.physical.has_value() &&
       meta.physical->cold_page_count > meta.physical->heap_page_count) {
     return StatusError(StatusCode::kInvalidArgument,
@@ -18568,10 +18573,11 @@ StatusOr<std::string> EncodeStatsMetaV9(const StatisticsMetaV9& meta) {
   std::string out;
   out.reserve(128);
   Encoder enc(out);
-  enc << kStatsMetaMagicV9 << flags << meta.column_count << meta.row_count
+  enc << kStatsMetaMagicV10 << flags << meta.column_count << meta.row_count
       << meta.layout_generation << meta.analyzed_at_ms
-      << meta.modification_count << meta.sample_rate << meta.sample_rows
-      << meta.sample_chunks << meta.fd_count << meta.ext_count;
+      << meta.modification_count << meta.deleted_modification_count
+      << meta.sample_rate << meta.sample_rows << meta.sample_chunks
+      << meta.fd_count << meta.ext_count;
   if (meta.physical.has_value()) {
     const PhysicalTableStats& p = *meta.physical;
     enc << p.heap_page_count << p.stub_page_count << p.cold_page_count
@@ -18619,11 +18625,12 @@ StatusOr<StatisticsMetaV9> DecodeStatsMetaV9(std::string_view encoded) {
     StatisticsMetaV9 m;
     dec >> magic >> flags >> m.column_count >> m.row_count >>
         m.layout_generation >> m.analyzed_at_ms >> m.modification_count >>
-        m.sample_rate >> m.sample_rows >> m.sample_chunks >> m.fd_count >>
-        m.ext_count;
-    if (dec.Failed() || magic != kStatsMetaMagicV9 ||
-        (flags & ~slot_t{0x000FU}) != 0) {
-      return StatusError(StatusCode::kCorrupt, "TLSTMET9 invalid header");
+        m.deleted_modification_count >> m.sample_rate >> m.sample_rows >>
+        m.sample_chunks >> m.fd_count >> m.ext_count;
+    if (dec.Failed() || magic != kStatsMetaMagicV10 ||
+        (flags & ~slot_t{0x000FU}) != 0 ||
+        m.deleted_modification_count > m.modification_count) {
+      return StatusError(StatusCode::kCorrupt, "TLSTMT10 invalid header");
     }
     m.is_measured = (flags & 0x0001U) != 0;
     m.is_sampled = (flags & 0x0002U) != 0;

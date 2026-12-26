@@ -100,9 +100,9 @@ TEST(LogRecordBatchTest, RejectsMalformedBatches) {
 }
 
 TEST(LogRecordBatchTest, RejectsTheOldVersion) {
-  EXPECT_EQ(LogRecord::kCurrentVersion, 11U);
+  EXPECT_EQ(LogRecord::kCurrentVersion, 12U);
   for (const uint16_t old_version :
-       {uint16_t{7}, uint16_t{8}, uint16_t{9}, uint16_t{10}}) {
+       {uint16_t{7}, uint16_t{8}, uint16_t{9}, uint16_t{10}, uint16_t{11}}) {
     std::string bytes = Batch({"a"}).Serialize();
     std::memcpy(bytes.data() + 2, &old_version, sizeof(old_version));
     const uint32_t crc = Crc32C(bytes.data(), bytes.size() - sizeof(uint32_t));
@@ -121,12 +121,28 @@ TEST(LogRecordBatchTest, TableLayoutMetaRoundTripAndValidation) {
       /*mutation_delta=*/9,
       LogRecord::kLayoutMetaMutate | LogRecord::kLayoutMetaResetMutations);
   const std::string wire = valid.Serialize();
-  EXPECT_EQ(wire.size(), 56U);
+  EXPECT_EQ(wire.size(), 60U);
 
   LogRecord decoded;
   EXPECT_EQ(decoded.Deserialize(wire.data(), wire.size()), wire.size());
   EXPECT_EQ(decoded, valid);
+  uint64_t decoded_del = 99;
+  EXPECT_TRUE(decoded.DecodeTableLayoutMetaDeletedDelta(&decoded_del));
+  EXPECT_EQ(decoded_del, 0U);
   EXPECT_STREQ(LogTypeName(LogType::kTableLayoutMeta), "kTableLayoutMeta");
+
+  const LogRecord with_del = LogRecord::TableLayoutMetaLogRecord(
+      /*prev=*/128, /*txn=*/7, /*first_pid=*/11, /*layout_epoch=*/42,
+      /*mutation_delta=*/9, LogRecord::kLayoutMetaMutate,
+      /*deleted_mutation_delta=*/5);
+  const std::string del_wire = with_del.Serialize();
+  EXPECT_EQ(del_wire.size(), 68U);
+  LogRecord del_decoded;
+  EXPECT_EQ(del_decoded.Deserialize(del_wire.data(), del_wire.size()),
+            del_wire.size());
+  EXPECT_EQ(del_decoded, with_del);
+  EXPECT_TRUE(del_decoded.DecodeTableLayoutMetaDeletedDelta(&decoded_del));
+  EXPECT_EQ(decoded_del, 5U);
 
   const LogRecord drop = LogRecord::TableLayoutMetaLogRecord(
       0, 8, 11, 0, 0, LogRecord::kLayoutMetaDrop);
@@ -160,6 +176,16 @@ TEST(LogRecordBatchTest, TableLayoutMetaRoundTripAndValidation) {
   LogRecord bad_flag = valid;
   bad_flag.lsm_had_prev = true;
   EXPECT_TRUE(is_rejected(bad_flag));
+  EXPECT_TRUE(is_rejected(LogRecord::TableLayoutMetaLogRecord(
+      0, 1, 11, 1, 5, LogRecord::kLayoutMetaMutate, 6)));
+  EXPECT_TRUE(is_rejected(LogRecord::TableLayoutMetaLogRecord(
+      0, 1, 11, 0, 0, LogRecord::kLayoutMetaDrop, 1)));
+  LogRecord bad_zero_del = valid;
+  bad_zero_del.redo_data.assign(sizeof(uint64_t), '\0');
+  EXPECT_TRUE(is_rejected(bad_zero_del));
+  LogRecord bad_len_del = valid;
+  bad_len_del.redo_data = "abc";
+  EXPECT_TRUE(is_rejected(bad_len_del));
 }
 
 }  // namespace

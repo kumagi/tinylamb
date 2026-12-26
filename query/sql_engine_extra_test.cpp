@@ -11377,4 +11377,48 @@ TEST_F(SqlEngineExtraTest, ScopedDbRemoveDbFilesCleansUniqueCeFeedbackTemps) {
   EXPECT_FALSE(std::filesystem::exists(bare_cefb));
 }
 
+TEST_F(SqlEngineExtraTest,
+       SqlDeleteOnlyPersistsZeroOorModificationAcrossReopen) {
+  const std::string path = "sql_del_oor_reopen_" + RandomString(12);
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(path));
+    db->SetAutoAnalyzeEnabled(false);
+    SqlEngine eng(*db);
+    {
+      auto ctx = db->BeginContext();
+      RunSql(&eng, &ctx, "CREATE TABLE td (k INT64 PRIMARY KEY, v INT64)");
+      std::string vals;
+      for (int i = 1; i <= 1000; ++i) {
+        if (i > 1) vals += ", ";
+        vals += "(" + std::to_string(i) + ", " + std::to_string(i % 200) + ")";
+      }
+      RunSql(&eng, &ctx, "INSERT INTO td VALUES " + vals);
+      RunSql(&eng, &ctx, "ANALYZE td");
+      ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+    }
+    {
+      auto ctx = db->BeginContext();
+      RunSql(&eng, &ctx, "DELETE FROM td WHERE k <= 400");
+      ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+    }
+    EXPECT_EQ(db->TablePendingMutations("td"), 400U);
+    EXPECT_EQ(db->TablePendingDeletedMutations("td"), 400U);
+  }
+
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, reopened,
+                        Database::Create(path));
+  reopened->SetAutoAnalyzeEnabled(false);
+  {
+    auto ro = reopened->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, st,
+                          reopened->GetStatistics(ro, "td"));
+    EXPECT_EQ(st.ModificationCount(), 400U);
+    EXPECT_EQ(st.DeletedModificationCount(), 400U);
+    EXPECT_EQ(st.OorModificationCount(), 0U);
+    ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
+  }
+  reopened->DeleteAll();
+}
+
 }  // namespace tinylamb

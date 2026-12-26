@@ -5859,8 +5859,10 @@ Status PageManager::WriteFuzzyCheckpoint(
   }
   writer.Write(static_cast<uint32_t>(layout_meta->size()));
   for (const auto& [first_pid, meta] : *layout_meta) {
-    writer.Write(first_pid, meta.layout_epoch, meta.committed_mutations,
-                 meta.last_lsn);
+    writer.Write(
+        first_pid, meta.layout_epoch, meta.committed_mutations,
+        std::min(meta.committed_deleted_mutations, meta.committed_mutations),
+        meta.last_lsn);
   }
   RETURN_IF_FAIL(writer.Finalize());
   RETURN_IF_FAIL(DataSyncChecked(ctx.tmp_fd, "checkpoint"));
@@ -6271,7 +6273,7 @@ Status PageManager::LoadFuzzyCheckpoint(lsn_t* replay_start_lsn_out,
                                      &lsm_gen_sizes, &loaded_lsm_gens));
   std::string ool_dir;
   uint32_t layout_meta_count = 0;
-  constexpr size_t kLayoutMetaEntryBytes = sizeof(uint64_t) * 4;
+  constexpr size_t kLayoutMetaEntryBytes = sizeof(uint64_t) * 5;
   if (!reader.ReadString(&ool_dir) || !reader.Read(&layout_meta_count) ||
       layout_meta_count > reader.Remaining() / kLayoutMetaEntryBytes) {
     return Status::kCorrupt;
@@ -6283,9 +6285,10 @@ Status PageManager::LoadFuzzyCheckpoint(lsn_t* replay_start_lsn_out,
     page_id_t first_pid = 0;
     TableLayoutMeta meta;
     if (!reader.Read(&first_pid, &meta.layout_epoch, &meta.committed_mutations,
-                     &meta.last_lsn) ||
+                     &meta.committed_deleted_mutations, &meta.last_lsn) ||
         first_pid == 0 || first_pid == kMaxPid || first_pid <= prev_meta_pid ||
-        meta.layout_epoch == 0) {
+        meta.layout_epoch == 0 ||
+        meta.committed_deleted_mutations > meta.committed_mutations) {
       return Status::kCorrupt;
     }
     prev_meta_pid = first_pid;
@@ -6395,14 +6398,17 @@ Status PageManager::ReplayCommittedRecord(lsn_t lsn, const LogRecord& r) {
       return ool_store_.SealRecoveryValue(r.owner, id, total_len, chunk_size,
                                           chunk_count, whole_crc);
     }
-    case LogType::kTableLayoutMeta:
+    case LogType::kTableLayoutMeta: {
+      uint64_t deleted_delta = 0;
       if (!LogRecord::IsValidTableLayoutMeta(r.pid, r.redo_pid, r.undo_pid,
-                                             r.slot)) {
+                                             r.slot, r.redo_data) ||
+          !r.DecodeTableLayoutMetaDeletedDelta(&deleted_delta)) {
         return Status::kCorrupt;
       }
       ApplyTableLayoutMeta(r.pid, r.redo_pid, r.undo_pid, r.slot, lsn, 0,
-                           /*is_replay=*/true);
+                           /*is_replay=*/true, deleted_delta);
       break;
+    }
     case LogType::kSystemAllocPage:
       RETURN_IF_FAIL(with_recovery_page(r.pid, false, true, true, [&](Page& p) {
         InitCommittedAllocPageLocked(p, lsn, false);
@@ -6904,7 +6910,8 @@ void PageManager::ApplyTableLayoutMeta(page_id_t first_pid,
                                        uint64_t layout_epoch,
                                        uint64_t mutation_delta,
                                        uint16_t meta_flags, lsn_t record_lsn,
-                                       lsn_t commit_end_lsn, bool is_replay) {
+                                       lsn_t commit_end_lsn, bool is_replay,
+                                       uint64_t deleted_mutation_delta) {
   if (first_pid == 0 || first_pid == kMaxPid) {
     return;
   }
@@ -6934,10 +6941,12 @@ void PageManager::ApplyTableLayoutMeta(page_id_t first_pid,
     }
     return;
   }
+  const uint64_t clamped_del = std::min(deleted_mutation_delta, mutation_delta);
   if ((meta_flags & LogRecord::kLayoutMetaCreate) != 0) {
     table_layout_meta_[first_pid] = TableLayoutMeta{
         .layout_epoch = std::max<uint64_t>(1, layout_epoch),
         .committed_mutations = mutation_delta,
+        .committed_deleted_mutations = clamped_del,
         .last_lsn = record_lsn,
     };
     return;
@@ -6957,9 +6966,13 @@ void PageManager::ApplyTableLayoutMeta(page_id_t first_pid,
   }
   if ((meta_flags & LogRecord::kLayoutMetaResetMutations) != 0) {
     entry.committed_mutations = mutation_delta;
+    entry.committed_deleted_mutations = clamped_del;
   } else {
     entry.committed_mutations =
         sat_add(entry.committed_mutations, mutation_delta);
+    entry.committed_deleted_mutations =
+        std::min(sat_add(entry.committed_deleted_mutations, clamped_del),
+                 entry.committed_mutations);
   }
   entry.last_lsn = merge_lsn(entry.last_lsn, record_lsn);
 }

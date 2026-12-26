@@ -76,8 +76,8 @@ inline constexpr uint16_t kUnconditionalLpCondCol = 0xFFFFU;
 
 // Stats v9 wire-format magic tags (ADR-0011: fail closed on mismatch, incl.
 // v8).
-inline constexpr uint64_t kStatsMetaMagicV9 =
-    0x544C53544D455439ULL;  // "TLSTMET9"
+inline constexpr uint64_t kStatsMetaMagicV10 =
+    0x544C53544D543130ULL;  // "TLSTMT10"
 inline constexpr uint64_t kStatsColMagicV9 =
     0x544C5354434F4C39ULL;  // "TLSTCOL9"
 inline constexpr uint64_t kStatsFdMagicV9 =
@@ -404,6 +404,7 @@ struct StatisticsMetaV9 {
   uint64_t layout_generation{0};
   int64_t analyzed_at_ms{0};
   uint64_t modification_count{0};
+  uint64_t deleted_modification_count{0};
   double sample_rate{0.0};
   uint32_t sample_rows{0};
   slot_t sample_chunks{0};

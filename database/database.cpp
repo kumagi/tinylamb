@@ -932,6 +932,7 @@ StatusOr<std::unique_ptr<Database>> Database::Create(std::string_view dbname,
       page_id_t first_pid{0};
       uint64_t rows{0};
       uint64_t mods{0};
+      uint64_t del_mods{0};
       int64_t analyzed_at_ms{0};
       uint64_t layout_generation{0};
     };
@@ -946,6 +947,7 @@ StatusOr<std::unique_ptr<Database>> Database::Create(std::string_view dbname,
         uint32_t expected_cols = 0;
         bool has_tbl = false;
         uint64_t pm_mods = 0;
+        uint64_t pm_del = 0;
         // Read catalog_ directly (avoiding GetTable's TLCS attach) and decode
         // only TLSTMET9; column/FD/sample/ext subkeys stay lazy until the first
         // GetStatistics() call.
@@ -964,6 +966,7 @@ StatusOr<std::unique_ptr<Database>> Database::Create(std::string_view dbname,
                     database->storage_->pm_->GetTableLayoutMeta(first_pid);
                 lmeta.has_value()) {
               pm_mods = lmeta->committed_mutations;
+              pm_del = lmeta->committed_deleted_mutations;
             }
           }
         } else if (cat_or.GetStatus() != Status::kNotExists) {
@@ -980,11 +983,22 @@ StatusOr<std::unique_ptr<Database>> Database::Create(std::string_view dbname,
         if (has_tbl && meta.column_count != expected_cols) {
           return Status::kCorrupt;
         }
+        const uint64_t mods = std::max(meta.modification_count, pm_mods);
+        uint64_t del_mods = 0;
+        if (pm_mods > meta.modification_count) {
+          del_mods = pm_del;
+        } else if (meta.modification_count > pm_mods) {
+          del_mods = meta.deleted_modification_count;
+        } else {
+          del_mods = std::max(meta.deleted_modification_count, pm_del);
+        }
+        del_mods = std::min(del_mods, mods);
         loaded.push_back(PersistedFreshness{
             .key = AsciiToLower(tname),
             .first_pid = first_pid,
             .rows = meta.row_count,
-            .mods = std::max(meta.modification_count, pm_mods),
+            .mods = mods,
+            .del_mods = del_mods,
             .analyzed_at_ms = meta.analyzed_at_ms,
             .layout_generation = meta.layout_generation,
         });
@@ -999,6 +1013,7 @@ StatusOr<std::unique_ptr<Database>> Database::Create(std::string_view dbname,
       entry.first_pid = s.first_pid;
       entry.analyzed_rows = s.rows;
       entry.committed_mutations = s.mods;
+      entry.committed_deleted_mutations = s.del_mods;
       if (!was_dirty && s.mods > 0) {
         database->dirty_tables_hint_.fetch_add(1, std::memory_order_relaxed);
       } else if (was_dirty && s.mods == 0) {
@@ -1485,6 +1500,8 @@ Status WriteSplitStatistics(BPlusTree& tree, Transaction& txn,
       .layout_generation = stats.LayoutGeneration(),
       .analyzed_at_ms = stats.AnalyzedAtMs(),
       .modification_count = stats.ModificationCount(),
+      .deleted_modification_count =
+          std::min(stats.DeletedModificationCount(), stats.ModificationCount()),
       .sample_rate = sample_rate,
       .sample_rows = sample_rows,
       .sample_chunks = static_cast<slot_t>(encoded_chunks.size()),
@@ -4284,6 +4301,7 @@ StatusOr<TableStatistics> Database::GetStatistics(
   ts.SetIndexStats(std::move(meta.index_stats));
   ts.SetAnalyzedAtMs(meta.analyzed_at_ms);
   ts.SetModificationCount(meta.modification_count);
+  ts.SetDeletedModificationCount(meta.deleted_modification_count);
 
   if (cache_eligible && SchemaEpoch() == epoch &&
       LastCatalogCommitTimestamp() == catalog_commit_ts) {
@@ -4492,9 +4510,9 @@ Status Database::UpdateStatisticsInternal(TransactionContext& ctx,
     // dirty rather than calling MarkCatalogMutated so global SchemaEpoch stays
     // stable for unrelated tables while stats caches remain MVCC-isolated.
     ctx.txn_.MarkStatsDirty(lower_canonical);
-    ctx.txn_.NoteTableStatsReset(tbl.FirstPageId(), tbl.IncarnationState(),
-                                 to_write->LayoutGeneration(),
-                                 to_write->ModificationCount());
+    ctx.txn_.NoteTableStatsReset(
+        tbl.FirstPageId(), tbl.IncarnationState(), to_write->LayoutGeneration(),
+        to_write->ModificationCount(), to_write->DeletedModificationCount());
     ctx.EraseCachedRelation(canonical);
     if (schema_name != canonical) {
       ctx.EraseCachedRelation(schema_name);
@@ -5889,8 +5907,8 @@ void Database::RecordTableDmlOnCommit(TransactionContext& ctx,
   }
   if (auto tbl_or = ctx.GetTable(table_name);
       tbl_or.HasValue() && tbl_or.Value() != nullptr) {
-    ctx.txn_.NoteTableMutationDelta(tbl_or.Value()->FirstPageId(),
-                                    mutated_rows);
+    ctx.txn_.NoteTableMutationDelta(tbl_or.Value()->FirstPageId(), mutated_rows,
+                                    is_delete ? mutated_rows : 0);
   }
   std::string name = AsciiToLower(table_name);
   ctx.txn_.AddFinishHook(
@@ -6423,6 +6441,7 @@ void Database::FlushPendingStatsModificationCounts() {
           // a concurrent ANALYZE that reset committed_mutations before we
           // acquired catalog_mu_ is never overwritten with a stale count.
           uint64_t mods = 0;
+          uint64_t del = 0;
           {
             std::scoped_lock lock(stats_freshness_mu_);
             const auto it = stats_freshness_.find(name);
@@ -6431,6 +6450,7 @@ void Database::FlushPendingStatsModificationCounts() {
               continue;
             }
             mods = it->second.committed_mutations;
+            del = std::min(it->second.committed_deleted_mutations, mods);
           }
           auto tbl_or = GetTable(flush_ctx, name);
           if (!tbl_or.HasValue()) {
@@ -6439,11 +6459,13 @@ void Database::FlushPendingStatsModificationCounts() {
           const std::string canonical(tbl_or.Value().GetSchema().Name());
           auto meta_or = ReadStatisticsMeta(flush_ctx, canonical);
           if (!meta_or.HasValue() ||
-              meta_or.Value().modification_count == mods) {
+              (meta_or.Value().modification_count == mods &&
+               meta_or.Value().deleted_modification_count == del)) {
             continue;
           }
           StatisticsMetaV9 meta = meta_or.MoveValue();
           meta.modification_count = mods;
+          meta.deleted_modification_count = del;
           auto enc_or = EncodeStatsMetaV9(meta);
           if (!enc_or.HasValue() ||
               !UpsertStatistics(statistics_, flush_ctx.txn_, canonical,

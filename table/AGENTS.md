@@ -58,9 +58,9 @@ and removed).
   block-samples non-vector heap tables above 4,096 morsels (1,024 morsels,
   disabling exact proofs). `Update()` stamps `LayoutGeneration()` (dropped on
   concurrent mutation, block sampling, or any derived estimate). Payload format
-  is stats v9 (`TLSTMET9`/`TLSTCOL9`/`TLSTFD09`/`TLSTSMP9`/`TLSTEXT9` in
+  is stats v9 (`TLSTMT10` meta + `TLSTCOL9`/`TLSTFD09`/`TLSTSMP9`/`TLSTEXT9` in
   `Database`, `TLCSST09` with trailing CRC32C and Zstd inner subtag `0x09` in
-  `.tlcs` directories; see `docs/page_format.md`); legacy stats v8,
+  `.tlcs` directories; see `docs/page_format.md`); legacy `TLSTMET9`, stats v8,
   `TLSTATS` v7, `TLSTMET7`, and `kTlcsStatsNormsMagic` are retired and rejected
   fail-closed per ADR-0011 (`TINYLAMB_DISABLE_SUBLIME_SKETCH` disables transient
   `SublimeSketch` collection).
@@ -111,8 +111,9 @@ and removed).
   rewrite leaves a pre-image an older snapshot can resolve, and MVCC versions
   are in-memory only, so no measurement of current images speaks for it).
   Generations start at `1` on table creation and are persisted per `first_pid`
-  (alongside `committed_mutations`) via WAL v11 `kTableLayoutMeta` records and
-  `<db>.db` snapshot v7 (`PageManager::TableLayoutMeta`), so `Database` restores
+  (alongside `committed_mutations` and `committed_deleted_mutations`) via WAL
+  v12 `kTableLayoutMeta` records and `<db>.db` snapshot v8
+  (`PageManager::TableLayoutMeta`), so `Database` restores
   each table's `LayoutGeneration()` across clean shutdown and crash recovery
   without per-startup re-seeding (preserving `TLSTMET9`, TLCS, clustered-order,
   and `LpBound` proofs while advancing past any committed mutation).

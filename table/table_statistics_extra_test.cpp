@@ -933,6 +933,7 @@ TEST(StatsV9CodecTest, MetaBigramCompositeExtendedAndEqualityCompleteness) {
       .layout_generation = 7,
       .analyzed_at_ms = 123456,
       .modification_count = 4,
+      .deleted_modification_count = 2,
       .sample_rate = 1.0,
       .sample_rows = 10,
       .sample_chunks = 1,
@@ -987,6 +988,10 @@ TEST(StatsV9CodecTest, MetaBigramCompositeExtendedAndEqualityCompleteness) {
   EXPECT_FALSE(meta_dec.index_stats[1].has_clustering_factor());
   EXPECT_EQ(meta_dec.index_stats[1].leaf_pages(), 0U);
   EXPECT_DOUBLE_EQ(meta_dec.index_stats[1].clustering_factor(), 0.0);
+  std::string meta_v9 = meta_enc;
+  meta_v9.replace(0, 8, "TLSTMET9");
+  EXPECT_EQ(DecodeStatsMetaV9(meta_v9).GetStatus().GetCode(),
+            StatusCode::kCorrupt);
   std::string meta_v8 = meta_enc;
   meta_v8[7] = '8';
   EXPECT_EQ(DecodeStatsMetaV9(meta_v8).GetStatus().GetCode(),
@@ -1004,6 +1009,9 @@ TEST(StatsV9CodecTest, MetaBigramCompositeExtendedAndEqualityCompleteness) {
     EXPECT_FALSE(EncodeStatsMetaV9(bad).HasValue());
     bad = meta;
     bad.index_stats[1].has_clustering_stats = true;
+    EXPECT_FALSE(EncodeStatsMetaV9(bad).HasValue());
+    bad = meta;
+    bad.deleted_modification_count = bad.modification_count + 1;
     EXPECT_FALSE(EncodeStatsMetaV9(bad).HasValue());
     bad = meta;
     bad.index_stats[0].clustering_factor_val = 1.5;
@@ -5938,6 +5946,101 @@ TEST(StatsV9CollectionTest, DeleteOnlyDmlDoesNotInflateOorExtrapolation) {
     ASSERT_SUCCESS(ro.PreCommit());
   }
   db->DeleteAll();
+}
+
+TEST(StatsV9CollectionTest, DeleteOnlyDmlPersistsAcrossReopenAndCrash) {
+  ScopedEnvVar disable_auto_tlcs("TINYLAMB_ANALYZE_AUTO_TLCS", "0");
+  const std::string path = "oor_del_persist_" + RandomString(12);
+  const Schema sc("td", {Column("k", ValueType::kInt64,
+                                Constraint(Constraint::kPrimaryKey)),
+                         Column("v", ValueType::kInt64)});
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(path));
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, sc));
+      for (int64_t i = 0; i < 1000; ++i) {
+        ASSERT_SUCCESS(
+            tbl.Insert(ctx.txn_, Row({Value(i), Value(i % 100)})).GetStatus());
+      }
+      ASSERT_SUCCESS(db->RefreshStatistics(ctx, "td"));
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+    {
+      TransactionContext ctx = db->BeginContext();
+      db->RecordTableDmlOnCommit(ctx, "td", 300, /*is_delete=*/true);
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+    // Close without checkpoint (WAL-only recovery).
+  }
+
+  // Reopen without checkpoint: delete-only delta stays OOR == 0.
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(path));
+    EXPECT_EQ(db->TablePendingMutations("td"), 300U);
+    EXPECT_EQ(db->TablePendingDeletedMutations("td"), 300U);
+    {
+      TransactionContext ro = db->BeginReadOnlyContext();
+      ASSIGN_OR_ASSERT_FAIL(TableStatistics, st, db->GetStatistics(ro, "td"));
+      EXPECT_EQ(st.ModificationCount(), 300U);
+      EXPECT_EQ(st.DeletedModificationCount(), 300U);
+      EXPECT_EQ(st.OorModificationCount(), 0U);
+      const double gt_hi =
+          st.Rows() *
+          st.EstimateSelectivity(
+              sc, BinaryExpressionExp(ColumnValueExp(ColumnName("v")),
+                                      BinaryOperation::kGreaterThan,
+                                      ConstantValueExp(Value(int64_t{1000}))));
+      EXPECT_LE(gt_hi, 1.0 + 1e-6);
+      ASSERT_SUCCESS(ro.PreCommit());
+    }
+    // Checkpoint (flushes TLSTMT10 + snapshot v8), then delete 100 more and
+    // crash without another checkpoint.
+    db->SetAutoAnalyzeEnabled(false);
+    ASSERT_SUCCESS(
+        db->WriteCheckpoint(/*allow_auto_compaction=*/false).GetStatus());
+    {
+      TransactionContext ctx = db->BeginContext();
+      db->RecordTableDmlOnCommit(ctx, "td", 100, /*is_delete=*/true);
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+    db->EmulateCrash();
+  }
+
+  // Reopen after checkpoint + WAL delete + crash: 400 total, 400 deleted.
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(path));
+    {
+      TransactionContext ro = db->BeginReadOnlyContext();
+      ASSIGN_OR_ASSERT_FAIL(TableStatistics, st, db->GetStatistics(ro, "td"));
+      EXPECT_EQ(st.ModificationCount(), 400U);
+      EXPECT_EQ(st.DeletedModificationCount(), 400U);
+      EXPECT_EQ(st.OorModificationCount(), 0U);
+      ASSERT_SUCCESS(ro.PreCommit());
+    }
+    // Same-txn mixed DELETE (50) + INSERT (200) -> 650 total, 450 deleted.
+    {
+      TransactionContext ctx = db->BeginContext();
+      db->RecordTableDmlOnCommit(ctx, "td", 50, /*is_delete=*/true);
+      db->RecordTableDmlOnCommit(ctx, "td", 200, /*is_delete=*/false);
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+  }
+
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(path));
+    TransactionContext ro = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, st, db->GetStatistics(ro, "td"));
+    EXPECT_EQ(st.ModificationCount(), 650U);
+    EXPECT_EQ(st.DeletedModificationCount(), 450U);
+    EXPECT_EQ(st.OorModificationCount(), 200U);
+    ASSERT_SUCCESS(ro.PreCommit());
+    db->DeleteAll();
+  }
 }
 
 TEST(StatsV9CollectionTest,

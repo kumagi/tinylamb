@@ -1717,7 +1717,8 @@ void Transaction::NoteMutatedTableIncarnation(
   }
 }
 
-void Transaction::NoteTableMutationDelta(page_id_t first_pid, uint64_t delta) {
+void Transaction::NoteTableMutationDelta(page_id_t first_pid, uint64_t delta,
+                                         uint64_t deleted_delta) {
   if (delta == 0 || first_pid == 0 ||
       first_pid == std::numeric_limits<page_id_t>::max()) {
     return;
@@ -1727,15 +1728,23 @@ void Transaction::NoteTableMutationDelta(page_id_t first_pid, uint64_t delta) {
     return;
   }
   entry.mutated_after_stats_reset = true;
+  const uint64_t clamped_del = std::min(deleted_delta, delta);
   entry.mutation_delta =
       entry.mutation_delta > std::numeric_limits<uint64_t>::max() - delta
           ? std::numeric_limits<uint64_t>::max()
           : entry.mutation_delta + delta;
+  const uint64_t next_del =
+      entry.deleted_mutation_delta >
+              std::numeric_limits<uint64_t>::max() - clamped_del
+          ? std::numeric_limits<uint64_t>::max()
+          : entry.deleted_mutation_delta + clamped_del;
+  entry.deleted_mutation_delta = std::min(next_del, entry.mutation_delta);
 }
 
 void Transaction::NoteTableStatsReset(
     page_id_t first_pid, const std::shared_ptr<TableIncarnation>& inc,
-    uint64_t stats_gen, uint64_t initial_mutations) {
+    uint64_t stats_gen, uint64_t initial_mutations,
+    uint64_t initial_deleted_mutations) {
   if (first_pid == 0 || first_pid == std::numeric_limits<page_id_t>::max()) {
     return;
   }
@@ -1748,6 +1757,8 @@ void Transaction::NoteTableStatsReset(
   entry.expected_pre_bump_gen = 0;
   entry.stats_gen = std::max(entry.stats_gen, stats_gen);
   entry.mutation_delta = initial_mutations;
+  entry.deleted_mutation_delta =
+      std::min(initial_deleted_mutations, initial_mutations);
   if (inc != nullptr) {
     entry.incarnation = inc;
   }

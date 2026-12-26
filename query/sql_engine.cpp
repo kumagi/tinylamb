@@ -6060,7 +6060,8 @@ class DmlFreshnessTrackerExecutor final : public ExecutorBase {
       }
     }
     if (first_pid_ != 0) {
-      ctx_->txn_.NoteTableMutationDelta(first_pid_, delta);
+      ctx_->txn_.NoteTableMutationDelta(first_pid_, delta,
+                                        is_delete_ ? delta : 0);
     }
     if (pending_commit_rows_ == nullptr) {
       pending_commit_rows_ = make_shared<std::atomic<uint64_t>>(delta);
