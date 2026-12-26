@@ -128,6 +128,7 @@ struct LogicalExpression {
   std::vector<Expression> partition_by{};
   std::vector<Expression> grouping_sets{};
   std::optional<size_t> ranking_limit{std::nullopt};
+  std::optional<size_t> ranking_limit_slot{std::nullopt};
   std::string unnest_alias{};
   std::string offset_alias{};
   std::string cte_name{};

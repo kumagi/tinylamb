@@ -12294,4 +12294,35 @@ TEST(CascadesTest, LimitHintBuildLeftCteConsumerAndEmptyStartupPruneGuards) {
   db->DeleteAll();
 }
 
+TEST(CascadesTest, LogicalExpressionRankingLimitSlotAffectsHashAndEquality) {
+  Memo memo;
+  const GroupId scan_g = memo.Build({"t"});
+  const GroupId wg = memo.EnsureDerivedGroup({"t"}, "win_rls");
+
+  LogicalExpression base{.operation = LogicalOperator::kWindow,
+                         .children = {scan_g},
+                         .ranking_limit = 5};
+  EXPECT_FALSE(base.ranking_limit_slot.has_value());
+  LogicalExpression slot0 = base;
+  slot0.ranking_limit_slot = 0;
+  LogicalExpression slot1 = base;
+  slot1.ranking_limit_slot = 1;
+  LogicalExpression slot0_copy = slot0;
+
+  EXPECT_TRUE(slot0.StructurallyEquals(slot0_copy));
+  EXPECT_EQ(slot0.StructuralHash(), slot0_copy.StructuralHash());
+  EXPECT_EQ(slot0.Fingerprint(), slot0_copy.Fingerprint());
+
+  EXPECT_FALSE(base.StructurallyEquals(slot0));
+  EXPECT_FALSE(slot0.StructurallyEquals(slot1));
+  EXPECT_NE(base.Fingerprint(), slot0.Fingerprint());
+  EXPECT_NE(slot0.Fingerprint(), slot1.Fingerprint());
+
+  ASSERT_TRUE(memo.AddExpression(wg, base));
+  ASSERT_TRUE(memo.AddExpression(wg, slot0));
+  ASSERT_TRUE(memo.AddExpression(wg, slot1));
+  EXPECT_FALSE(memo.AddExpression(wg, slot0_copy));
+  EXPECT_EQ(memo.Get(wg).expressions.size(), 3U);
+}
+
 }  // namespace tinylamb::cascades

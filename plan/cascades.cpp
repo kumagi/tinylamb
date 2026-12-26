@@ -2060,6 +2060,9 @@ std::string LogicalExpression::Fingerprint() const {
   if (ranking_limit.has_value()) {
     out << "#rl:" << *ranking_limit;
   }
+  if (ranking_limit_slot.has_value()) {
+    out << "#rls:" << *ranking_limit_slot;
+  }
   if (!unnest_alias.empty()) {
     (out << "#u:").Str(unnest_alias);
   }
@@ -2179,6 +2182,7 @@ uint64_t LogicalExpression::StructuralHash() const {
   sh.List(partition_by);
   sh.List(grouping_sets);
   sh.OptSize(ranking_limit);
+  sh.OptSize(ranking_limit_slot);
   sh.Str(unnest_alias);
   sh.Str(offset_alias);
   sh.Str(cte_name);
@@ -2216,9 +2220,11 @@ bool LogicalExpression::StructurallyEquals(const LogicalExpression& o) const {
       table != o.table || target_list.size() != o.target_list.size() ||
       sort_ascending != o.sort_ascending ||
       sort_nulls_first != o.sort_nulls_first ||
-      ranking_limit != o.ranking_limit || unnest_alias != o.unnest_alias ||
-      offset_alias != o.offset_alias || cte_name != o.cte_name ||
-      cte_id != o.cte_id || depth_limit != o.depth_limit ||
+      ranking_limit != o.ranking_limit ||
+      ranking_limit_slot != o.ranking_limit_slot ||
+      unnest_alias != o.unnest_alias || offset_alias != o.offset_alias ||
+      cte_name != o.cte_name || cte_id != o.cte_id ||
+      depth_limit != o.depth_limit ||
       output_schema.ColumnCount() != o.output_schema.ColumnCount() ||
       correlated_columns.size() != o.correlated_columns.size() ||
       depth_spec.has_value() != o.depth_spec.has_value() ||
