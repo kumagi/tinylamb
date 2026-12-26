@@ -3554,6 +3554,160 @@ TEST(PipelineP3aTest, MixedPackedScanBoundsSpecializationsAndReusesLayouts) {
   ASSERT_SUCCESS(reader.Abort());
 }
 
+TEST(PipelineP3aTest, BindEncodedGuardsSafeAndFallsBackOnOutOfRange) {
+  if (!JitInt64Kernels::Available()) {
+    GTEST_SKIP() << "LLVM JIT disabled";
+  }
+  const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
+  const ScopedEnvVar thresh("TINYLAMB_JIT_THRESHOLD_ROWS", "4");
+  const ScopedEnvVar max_threads("TINYLAMB_MAX_THREADS", "1");
+  const ScopedEnvVar force_tier("TINYLAMB_JIT_TIER", "a");
+
+  const Schema sc("t", {Column("a", ValueType::kInt64)});
+  const Expression pred_expr = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp("a"), BinaryOperation::kAdd,
+                          ConstantValueExp(Value(int64_t{137}))),
+      BinaryOperation::kGreaterThan, ConstantValueExp(Value(int64_t{177})));
+  LambLiteralFrame lits;
+  const auto fstage = LambFilterStage::Match(pred_expr, sc, &lits);
+  ASSERT_TRUE(fstage.has_value());
+  ASSERT_NE(fstage->predicate, nullptr);
+  const LambScalar& prog = fstage->predicate->program;
+
+  StageProgram::EncodedReadSpec rep_spec;
+  rep_spec.kind = StageProgram::EncodedReadKind::kFlat;
+  rep_spec.is_f64 = false;
+  rep_spec.has_nulls = false;
+  const std::array<StageProgram::EncodedReadSpec, 1> rep_specs{rep_spec};
+
+  ZoneMap safe_zm;
+  safe_zm.AddNulls(1);
+  safe_zm.AddIntRange(0, int64_t{1} << 30, 1);
+  const std::array<Guard<const ZoneMap*>, 1> safe_g{
+      Guard<const ZoneMap*>(&safe_zm)};
+  const size_t nframe =
+      std::min<size_t>(lits.words.size(), prog.num_frame_slots);
+  const StageInputGuards safe_guards{
+      .zone_maps = safe_g,
+      .frame_literals = std::span(lits.words).first(nframe)};
+
+  // Use a unique literal (137, 177) so pre-scan guarded lookup is cold.
+  ASSERT_FALSE(
+      JitEncodedStage::Lookup(prog, rep_specs, /*is_filter=*/true, &safe_guards)
+          .has_value());
+
+  constexpr int64_t kRows = PaxChunk::kRowGroupSize;
+  auto make_rle_block_db = [&](const std::string& prefix, bool include_oob,
+                               std::unique_ptr<Database>* db_out) {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(prefix + RandomString()));
+    auto writer = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(writer, sc));
+    for (int64_t i = 0; i < kRows; ++i) {
+      int64_t v = (i < kRows / 2) ? 50 : 100;
+      if (include_oob && i == kRows - 1) {
+        v = std::numeric_limits<int64_t>::max();
+      }
+      ASSERT_SUCCESS(tbl.Insert(writer.txn_, Row({Value(v)})).GetStatus());
+    }
+    ASSERT_SUCCESS(writer.PreCommit());
+    auto compact = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(compact, "t"));
+    ASSERT_SUCCESS(compact.PreCommit());
+    *db_out = std::move(db);
+  };
+
+  std::unique_ptr<Database> db0;
+  std::unique_ptr<Database> db1;
+  const ScopeExit cleanup([&] {
+    if (db1) db1->DeleteAll();
+    if (db0) db0->DeleteAll();
+  });
+  ASSERT_NO_FATAL_FAILURE(
+      make_rle_block_db("bind_enc_safe_", /*include_oob=*/false, &db0));
+  ASSERT_NO_FATAL_FAILURE(
+      make_rle_block_db("bind_enc_oob_", /*include_oob=*/true, &db1));
+
+  auto r0 = db0->BeginReadOnlyContext();
+  auto r1 = db1->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, t0, db0->GetTable(r0, "t"));
+  ASSIGN_OR_ASSERT_FAIL(Table, t1, db1->GetTable(r1, "t"));
+  const auto s0 = GetOrBuildLSTableStore(r0.txn_, t0, true, nullptr, false);
+  const auto s1 = GetOrBuildLSTableStore(r1.txn_, t1, true, nullptr, false);
+  ASSERT_NE(s0, nullptr);
+  ASSERT_NE(s1, nullptr);
+  ASSERT_EQ(s0->blocks.size(), 1U);
+  ASSERT_EQ(s1->blocks.size(), 1U);
+  const auto v0 =
+      FindPaxPackedView(s0->blocks[0].columns[0].pax_native_bytes, 0);
+  const auto v1 =
+      FindPaxPackedView(s1->blocks[0].columns[0].pax_native_bytes, 0);
+  ASSERT_TRUE(v0.has_value() && v1.has_value());
+  ASSERT_FALSE(v0->runs.empty());
+  ASSERT_FALSE(v1->runs.empty());
+
+  auto filter =
+      relational_detail::CompileScanFilter({pred_expr}, sc, nullptr, false);
+
+  // (a) Safe single-block scan compiles and caches a guarded encoded kernel.
+  {
+    PipelineContext ctx(&r0, QueryMemoryGrant{}, 1);
+    ParallelTableScanSource scan(&t0, sc);
+    scan.SetRowFilter({pred_expr}, std::move(filter), {});
+    ASSERT_SUCCESS(scan.Open(&ctx));
+    DataChunk batch;
+    size_t matched = 0;
+    for (;;) {
+      ASSIGN_OR_ASSERT_FAIL(bool, more,
+                            TestNextChunk(scan, &ctx, &batch, kRows));
+      if (!more) break;
+      matched += batch.Size();
+    }
+    EXPECT_EQ(matched, static_cast<size_t>(kRows));
+    EXPECT_GT(ctx.lamb_encoded_jit_batches.load(), 0U);
+    EXPECT_TRUE(JitEncodedStage::Lookup(prog, rep_specs, /*is_filter=*/true,
+                                        &safe_guards)
+                    .has_value());
+  }
+
+  // (b) Combined 2-block scan (safe Block 0 followed by out-of-range Block 1
+  //     with identical RLE EncodedReadSpec) must NOT reuse Block 0's guarded
+  //     kernel on Block 1 and must report the INT64_MAX + 137 overflow.
+  auto combined = std::make_shared<LSTableStore>();
+  combined->layout_generation.store(t0.LayoutGeneration());
+  combined->first_pid = s0->first_pid;
+  combined->total_rows = s0->total_rows + s1->total_rows;
+  combined->blocks = {s0->blocks[0], s1->blocks[0]};
+  combined->page_ids = {s0->blocks[0].page_id, s1->blocks[0].page_id + 1};
+  combined->column_owners = s0->column_owners;
+  combined->column_owners.insert(combined->column_owners.end(),
+                                 s1->column_owners.begin(),
+                                 s1->column_owners.end());
+  t0.SetLSTableStore(combined);
+
+  auto filter2 =
+      relational_detail::CompileScanFilter({pred_expr}, sc, nullptr, false);
+  PipelineContext ctx2(&r0, QueryMemoryGrant{}, 1);
+  ParallelTableScanSource scan2(&t0, sc);
+  scan2.SetRowFilter({pred_expr}, std::move(filter2), {});
+  ASSERT_SUCCESS(scan2.Open(&ctx2));
+  DataChunk batch2;
+  Status scan_status = Status::kSuccess;
+  for (;;) {
+    auto more = TestNextChunk(scan2, &ctx2, &batch2, kRows);
+    if (!more.HasValue()) {
+      scan_status = more.GetStatus();
+      break;
+    }
+    if (!more.Value()) break;
+  }
+  EXPECT_FALSE(scan_status.ok());
+
+  t0.SetLSTableStore(s0);
+  ASSERT_SUCCESS(r1.Abort());
+  ASSERT_SUCCESS(r0.Abort());
+}
+
 TEST(PipelineP3aTest, DateSelectionMatchesAstAcrossPackedBlocks) {
   CheckProjectedPackedScan("for", false, true);
   CheckProjectedPackedScan("BITWEAVE", true, true);

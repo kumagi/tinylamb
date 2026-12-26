@@ -3073,12 +3073,198 @@ const JitInt64Kernels* ResolveBoundStageKernel(
       sink);
 }
 
+bool ZoneMapSatisfiesSlotBound(const ZoneMap* zm,
+                               const GuardedStageKernel::SlotBound& sb) {
+  if (!zm || !zm->EnvelopeTrusted() || (sb.no_null && zm->NullCount() != 0)) {
+    return false;
+  }
+  if (zm->ValueCount() == 0) return true;
+  if (!zm->Minimum() || !zm->Maximum() || zm->Minimum()->type != sb.type ||
+      zm->Maximum()->type != sb.type) {
+    return false;
+  }
+  if (sb.type == ValueType::kDouble) {
+    return !zm->HasNan() && zm->Minimum()->value.double_value >= sb.dlo &&
+           zm->Maximum()->value.double_value <= sb.dhi;
+  }
+  return !zm->Minimum()->IsUnsigned() && !zm->Maximum()->IsUnsigned() &&
+         zm->Minimum()->value.int_value >= sb.lo &&
+         zm->Maximum()->value.int_value <= sb.hi;
+}
+
+bool GuardsSatisfyFrameGuardSpec(
+    const StageInputGuards& guards,
+    const GuardedStageKernel::FrameGuardSpec& spec) {
+  if (!guards.not_null.empty() || !guards.bool_canonical.empty() ||
+      guards.zone_maps.size() != spec.bounds.size()) {
+    return false;
+  }
+  if (!spec.frame_literals.empty()) {
+    if (guards.frame_literals.size() < spec.frame_literals.size() ||
+        !std::equal(spec.frame_literals.begin(), spec.frame_literals.end(),
+                    guards.frame_literals.begin())) {
+      return false;
+    }
+  }
+  for (size_t s = 0; s < spec.bounds.size(); ++s) {
+    if (spec.bounds[s].active &&
+        !ZoneMapSatisfiesSlotBound(guards.zone_maps[s].value, spec.bounds[s])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool BuildFrameGuardSpecFromGuards(const StageInputGuards& guards,
+                                   GuardedStageKernel::FrameGuardSpec* out) {
+  if (!guards.not_null.empty() || !guards.bool_canonical.empty()) {
+    return false;
+  }
+  out->bounds.assign(guards.zone_maps.size(), {});
+  out->frame_literals.assign(guards.frame_literals.begin(),
+                             guards.frame_literals.end());
+  bool any_active = false;
+  for (size_t s = 0; s < guards.zone_maps.size(); ++s) {
+    const ZoneMap* zm = guards.zone_maps[s].value;
+    if (!zm || !zm->EnvelopeTrusted() || zm->ValueCount() == 0 ||
+        !zm->Minimum() || !zm->Maximum() ||
+        zm->Minimum()->type != zm->Maximum()->type) {
+      continue;
+    }
+    const ValueType vt = zm->Minimum()->type;
+    const bool no_null = (zm->NullCount() == 0);
+    if (vt == ValueType::kInt64 || vt == ValueType::kDate ||
+        vt == ValueType::kTime) {
+      if (!zm->Minimum()->IsUnsigned() && !zm->Maximum()->IsUnsigned()) {
+        out->bounds[s] = {.type = vt,
+                          .lo = zm->Minimum()->value.int_value,
+                          .hi = zm->Maximum()->value.int_value,
+                          .no_null = no_null,
+                          .active = true};
+        any_active = true;
+      }
+    } else if (vt == ValueType::kDouble && !zm->HasNan() &&
+               std::isfinite(zm->Minimum()->value.double_value) &&
+               std::isfinite(zm->Maximum()->value.double_value)) {
+      out->bounds[s] = {.type = vt,
+                        .dlo = zm->Minimum()->value.double_value,
+                        .dhi = zm->Maximum()->value.double_value,
+                        .no_null = no_null,
+                        .active = true};
+      any_active = true;
+    }
+  }
+  return any_active;
+}
+
+const ZoneMap* BuildWidenedZoneMapGuard(const ZoneMap* zm, ZoneMap* wz_out,
+                                        GuardedStageKernel::SlotBound* sb_out) {
+  constexpr int64_t kSafeInt30 = int64_t{1} << 30;
+  constexpr int64_t kSafeIntQuarter = std::numeric_limits<int64_t>::max() / 4;
+  constexpr double kSafeDbl = 1e100;
+  if (!zm || !zm->EnvelopeTrusted() || zm->ValueCount() == 0 ||
+      !zm->Minimum() || !zm->Maximum() ||
+      zm->Minimum()->type != zm->Maximum()->type) {
+    return nullptr;
+  }
+  const ValueType vt = zm->Minimum()->type;
+  if (vt == ValueType::kInt64 || vt == ValueType::kDate ||
+      vt == ValueType::kTime) {
+    if (zm->Minimum()->IsUnsigned() || zm->Maximum()->IsUnsigned()) {
+      return nullptr;
+    }
+    int64_t lo = zm->Minimum()->value.int_value;
+    int64_t hi = zm->Maximum()->value.int_value;
+    if (vt == ValueType::kDate) {
+      if (lo >= kDateMinDays && hi <= kDateMaxDays) {
+        lo = kDateMinDays;
+        hi = kDateMaxDays;
+      }
+    } else if (vt == ValueType::kInt64) {
+      if (lo >= 0 && hi <= 1) {
+        // Keep [0, 1] exact so bool_canonical can fire.
+      } else if (lo >= 0 && hi <= kSafeInt30) {
+        lo = 0;
+        hi = kSafeInt30;
+      } else if (lo >= -kSafeInt30 && hi <= kSafeInt30) {
+        lo = -kSafeInt30;
+        hi = kSafeInt30;
+      } else if (lo >= 0 && hi <= kSafeIntQuarter) {
+        lo = 0;
+        hi = kSafeIntQuarter;
+      }
+    }
+    // Include a dummy null in the widened synthetic ZoneMap so stage_opt
+    // never latches `kNotNull` from tile 0 (kHot gets non-null directly
+    // from `in.nulls == nullptr`), avoiding guard misses on later tiles.
+    *wz_out = ZoneMap{};
+    wz_out->AddNulls(1);
+    if (vt == ValueType::kDate) {
+      wz_out->AddDateRange(lo, hi, 1);
+    } else {
+      wz_out->AddIntRange(lo, hi, 1);
+    }
+    *sb_out = {
+        .type = vt, .lo = lo, .hi = hi, .no_null = false, .active = true};
+    return wz_out;
+  }
+  if (vt == ValueType::kDouble && !zm->HasNan() &&
+      std::isfinite(zm->Minimum()->value.double_value) &&
+      std::isfinite(zm->Maximum()->value.double_value)) {
+    double dlo = zm->Minimum()->value.double_value;
+    double dhi = zm->Maximum()->value.double_value;
+    if (dlo >= 0.0 && dhi <= kSafeDbl) {
+      dlo = 0.0;
+      dhi = kSafeDbl;
+    } else if (dlo >= -kSafeDbl && dhi <= kSafeDbl) {
+      dlo = -kSafeDbl;
+      dhi = kSafeDbl;
+    }
+    *wz_out = ZoneMap{};
+    wz_out->AddNulls(1);
+    wz_out->AddDoubleRange(dlo, dhi, /*has_bounds=*/true, /*saw_nan=*/false, 1);
+    *sb_out = {
+        .type = vt, .dlo = dlo, .dhi = dhi, .no_null = false, .active = true};
+    return wz_out;
+  }
+  return nullptr;
+}
+
+bool StageGuardUnlocksFact(const LambScalar& program, bool is_selection,
+                           const StageInputGuards& guards) {
+  const auto analysis =
+      AnalyzeLambScalar(program, {.root_true_only = is_selection}, guards);
+  return analysis.used_zone_map_guard &&
+         std::ranges::any_of(analysis.facts, [](const auto& f) {
+           return f.unchecked == FactStrength::kGuarded ||
+                  f.date_range_check_free == FactStrength::kGuarded ||
+                  f.date_clamp_redundant == FactStrength::kGuarded ||
+                  (f.range_strength == FactStrength::kGuarded &&
+                   (!f.int_range.IsFull() || f.double_range.IsFiniteNoNan()));
+         });
+}
+
+bool TryCollectUnlockedEncodedGuards(const TileView& input,
+                                     const LambProjectionStage::Bound& bound,
+                                     bool is_selection,
+                                     std::vector<ZoneMap>* zms,
+                                     std::vector<Guard<const ZoneMap*>>* g_zms,
+                                     GuardedStageKernel::FrameGuardSpec* spec,
+                                     StageInputGuards* guards_out) {
+  if (!TileHasZoneMaps(input)) return false;
+  bool unlocks = false;
+  return CollectFrameInputGuards(input, bound, is_selection, zms, g_zms, spec,
+                                 guards_out, &unlocks) &&
+         unlocks;
+}
+
 }  // namespace
 
 ParallelTableScanSource::ScanPredicate::EncodedLookupResult
 ParallelTableScanSource::ScanPredicate::BindEncoded(
     std::span<const StageProgram::EncodedReadSpec> specs, size_t rows,
-    PipelineContext* ctx) const {
+    PipelineContext* ctx, const StageInputGuards* guards,
+    const GuardedStageKernel::FrameGuardSpec* guard_spec) const {
   if (!JitInt64Kernels::Available() || threshold == SIZE_MAX || specs.empty() ||
       specs.size() > kMaxEncodedInputs) {
     return {};
@@ -3094,6 +3280,74 @@ ParallelTableScanSource::ScanPredicate::BindEncoded(
                             std::span(binding.specs).first(specs.size()))) {
       continue;
     }
+    const auto bound_specs = std::span(binding.specs).first(specs.size());
+    // Guarded kernels are cached alongside their FrameGuardSpec and always
+    // re-validated against the current block's ZoneMaps and frame literals so
+    // an out-of-range block never reuses an unchecked kernel.
+    const bool can_use_guards = guards != nullptr && guards->not_null.empty() &&
+                                guards->bool_canonical.empty() &&
+                                guards->zone_maps.size() == specs.size();
+    if (can_use_guards) {
+      if (binding.guarded_promoted.load(std::memory_order_acquire)) {
+        if (binding.guarded_kernel &&
+            GuardsSatisfyFrameGuardSpec(*guards, binding.guard_spec)) {
+          return {&*binding.guarded_kernel, false};
+        }
+      } else if (rows == 0U) {
+        return {nullptr, true};
+      } else {
+        GuardedStageKernel::FrameGuardSpec cand_spec;
+        const GuardedStageKernel::FrameGuardSpec* active_spec = guard_spec;
+        if (active_spec == nullptr &&
+            BuildFrameGuardSpecFromGuards(*guards, &cand_spec)) {
+          active_spec = &cand_spec;
+        }
+        if (active_spec != nullptr &&
+            GuardsSatisfyFrameGuardSpec(*guards, *active_spec)) {
+          const bool reached =
+              R4bGate::ObserveRows(binding.rows, rows, threshold);
+          if (!reached) {
+            if (!binding.guarded_lookup_done.exchange(
+                    true, std::memory_order_relaxed)) {
+              if (auto cached = JitEncodedStage::Lookup(
+                      prog, bound_specs, /*is_filter=*/true, guards);
+                  cached.has_value()) {
+                std::call_once(binding.promote_guarded, [&] {
+                  binding.guard_spec = *active_spec;
+                  binding.guarded_kernel = std::move(cached);
+                });
+                binding.guarded_promoted.store(true, std::memory_order_release);
+                if (binding.guarded_kernel &&
+                    GuardsSatisfyFrameGuardSpec(*guards, binding.guard_spec)) {
+                  return {&*binding.guarded_kernel, false};
+                }
+              }
+            }
+            return {nullptr, true};
+          }
+          std::call_once(binding.promote_guarded, [&] {
+            std::optional<jit_detail::ScopedThreadJitCompileSink> compile_scope;
+            if (ctx != nullptr &&
+                !jit_detail::ScopedThreadJitCompileSink::HasActiveSink()) {
+              compile_scope.emplace(&ctx->jit_compile_ns, &ctx->jit_compiles);
+            }
+            binding.guard_spec = *active_spec;
+            auto cached = JitEncodedStage::Lookup(prog, bound_specs,
+                                                  /*is_filter=*/true, guards);
+            binding.guarded_kernel =
+                cached.has_value()
+                    ? std::move(cached)
+                    : JitEncodedStage::Compile(prog, bound_specs,
+                                               /*is_filter=*/true, guards);
+          });
+          binding.guarded_promoted.store(true, std::memory_order_release);
+          if (binding.guarded_kernel &&
+              GuardsSatisfyFrameGuardSpec(*guards, binding.guard_spec)) {
+            return {&*binding.guarded_kernel, false};
+          }
+        }
+      }
+    }
     if (binding.promoted.load(std::memory_order_acquire)) {
       return {binding.kernel ? &*binding.kernel : nullptr, false};
     }
@@ -3101,7 +3355,6 @@ ParallelTableScanSource::ScanPredicate::BindEncoded(
       return {nullptr, true};
     }
     const bool reached = R4bGate::ObserveRows(binding.rows, rows, threshold);
-    const auto bound_specs = std::span(binding.specs).first(specs.size());
     if (!reached) {
       if (!binding.lookup_done.exchange(true, std::memory_order_relaxed)) {
         if (auto cached =
@@ -6946,6 +7199,58 @@ StatusOr<bool> ParallelTableScanSource::TryFilterPackedColumns(
         enc_cols[k] = col_rt[ci];
       }
       if (can_try_enc) {
+        std::array<ZoneMap, kMaxEnc> enc_zm_storage{};
+        std::vector<Guard<const ZoneMap*>> enc_g_zms;
+        enc_g_zms.assign(prog.num_inputs, Guard<const ZoneMap*>(nullptr));
+        GuardedStageKernel::FrameGuardSpec enc_guard_spec;
+        enc_guard_spec.bounds.assign(prog.num_inputs, {});
+        bool any_enc_zm = false;
+        for (size_t k = 0; k < prog.num_inputs; ++k) {
+          const auto& cb = *columns[predicate->input_columns[k]];
+          ZoneMap raw_zm;
+          if (!cb.is_unsigned && cb.has_min_max &&
+              (cb.type == ValueType::kInt64 || cb.type == ValueType::kDate ||
+               cb.type == ValueType::kTime) &&
+              cb.min_int <= cb.max_int) {
+            if (cb.type == ValueType::kDate) {
+              raw_zm.AddDateRange(cb.min_int, cb.max_int, 1);
+            } else {
+              raw_zm.AddIntRange(cb.min_int, cb.max_int, 1);
+            }
+          } else if (cb.type == ValueType::kDouble && cb.has_double_min_max &&
+                     !cb.has_nan && std::isfinite(cb.min_double) &&
+                     std::isfinite(cb.max_double) &&
+                     cb.min_double <= cb.max_double) {
+            raw_zm.AddDoubleRange(cb.min_double, cb.max_double,
+                                  /*has_bounds=*/true, /*saw_nan=*/false, 1);
+          } else {
+            continue;
+          }
+          if (const ZoneMap* wz = BuildWidenedZoneMapGuard(
+                  &raw_zm, &enc_zm_storage[k], &enc_guard_spec.bounds[k])) {
+            enc_g_zms[k] = Guard<const ZoneMap*>(wz);
+            any_enc_zm = true;
+          }
+        }
+        const size_t nframe = std::min<size_t>(
+            predicate->cold.literals.words.size(), prog.num_frame_slots);
+        if (nframe > 0) {
+          enc_guard_spec.frame_literals.assign(
+              predicate->cold.literals.words.begin(),
+              predicate->cold.literals.words.begin() +
+                  static_cast<std::ptrdiff_t>(nframe));
+        }
+        const StageInputGuards enc_guards{
+            .zone_maps = std::span(enc_g_zms).first(prog.num_inputs),
+            .frame_literals = enc_guard_spec.frame_literals,
+        };
+        const bool use_enc_guards =
+            any_enc_zm &&
+            StageGuardUnlocksFact(prog, /*is_selection=*/true, enc_guards);
+        const StageInputGuards* enc_guards_ptr =
+            use_enc_guards ? &enc_guards : nullptr;
+        const GuardedStageKernel::FrameGuardSpec* enc_spec_ptr =
+            use_enc_guards ? &enc_guard_spec : nullptr;
         // C10: when every predicate column is RLE or non-null const and the
         // common-refinement has < n / 4 intervals, evaluate the encoded JIT
         // stage over one representative row per interval and expand matches.
@@ -7022,7 +7327,8 @@ StatusOr<bool> ParallelTableScanSource::TryFilterPackedColumns(
               }
             }
             const auto [rep_jit, rep_below] = predicate->BindEncoded(
-                std::span(rep_specs).first(prog.num_inputs), n, ctx);
+                std::span(rep_specs).first(prog.num_inputs), n, ctx,
+                enc_guards_ptr, enc_spec_ptr);
             if (rep_jit != nullptr) {
               RETURN_IF_FAIL(ctx->CheckCancelled());
               std::array<uint32_t, kMaxRepRuns> rep_sel{};
@@ -7057,8 +7363,9 @@ StatusOr<bool> ParallelTableScanSource::TryFilterPackedColumns(
             }
           }
         }
-        const auto [enc_jit, below_threshold] = predicate->BindEncoded(
-            std::span(enc_specs).first(prog.num_inputs), n, ctx);
+        const auto [enc_jit, below_threshold] =
+            predicate->BindEncoded(std::span(enc_specs).first(prog.num_inputs),
+                                   n, ctx, enc_guards_ptr, enc_spec_ptr);
         if (enc_jit != nullptr) {
           RETURN_IF_FAIL(ctx->CheckCancelled());
           out_sel->resize(n);
@@ -12333,22 +12640,8 @@ bool BatchSatisfiesSlotBounds(
   for (size_t s = 0; s < bounds.size(); ++s) {
     const auto& sb = bounds[s];
     if (!sb.active) continue;
-    const ZoneMap* zm = input.ZoneMapAt(slot_inputs[s]);
-    if (!zm || !zm->EnvelopeTrusted() || (sb.no_null && zm->NullCount() != 0))
+    if (!ZoneMapSatisfiesSlotBound(input.ZoneMapAt(slot_inputs[s]), sb)) {
       return false;
-    if (zm->ValueCount() == 0) continue;
-    if (!zm->Minimum() || !zm->Maximum() || zm->Minimum()->type != sb.type ||
-        zm->Maximum()->type != sb.type)
-      return false;
-    if (sb.type == ValueType::kDouble) {
-      if (zm->HasNan() || zm->Minimum()->value.double_value < sb.dlo ||
-          zm->Maximum()->value.double_value > sb.dhi)
-        return false;
-    } else {
-      if (zm->Minimum()->IsUnsigned() || zm->Maximum()->IsUnsigned() ||
-          zm->Minimum()->value.int_value < sb.lo ||
-          zm->Maximum()->value.int_value > sb.hi)
-        return false;
     }
   }
   return true;
@@ -12398,78 +12691,11 @@ bool CollectFrameInputGuards(const TileView& input,
   spec->bounds.assign(nslots, {});
   spec->frame_literals.clear();
   bool any_zm = false;
-  constexpr int64_t kSafeInt30 = int64_t{1} << 30;
-  constexpr int64_t kSafeIntQuarter = std::numeric_limits<int64_t>::max() / 4;
-  constexpr double kSafeDbl = 1e100;
   for (size_t s = 0; s < nslots; ++s) {
-    const ZoneMap* zm = input.ZoneMapAt(bound.stage.inputs[s]);
-    const ZoneMap* active_zm = nullptr;
-    if (zm && zm->EnvelopeTrusted() && zm->ValueCount() > 0 && zm->Minimum() &&
-        zm->Maximum() && zm->Minimum()->type == zm->Maximum()->type) {
-      const ValueType vt = zm->Minimum()->type;
-      if (vt == ValueType::kInt64 || vt == ValueType::kDate ||
-          vt == ValueType::kTime) {
-        if (!zm->Minimum()->IsUnsigned() && !zm->Maximum()->IsUnsigned()) {
-          int64_t lo = zm->Minimum()->value.int_value;
-          int64_t hi = zm->Maximum()->value.int_value;
-          if (vt == ValueType::kDate) {
-            if (lo >= kDateMinDays && hi <= kDateMaxDays) {
-              lo = kDateMinDays;
-              hi = kDateMaxDays;
-            }
-          } else if (vt == ValueType::kInt64) {
-            if (lo >= 0 && hi <= 1) {
-              // Keep [0, 1] exact so bool_canonical can fire.
-            } else if (lo >= 0 && hi <= kSafeInt30) {
-              lo = 0;
-              hi = kSafeInt30;
-            } else if (lo >= -kSafeInt30 && hi <= kSafeInt30) {
-              lo = -kSafeInt30;
-              hi = kSafeInt30;
-            } else if (lo >= 0 && hi <= kSafeIntQuarter) {
-              lo = 0;
-              hi = kSafeIntQuarter;
-            }
-          }
-          // Include a dummy null in the widened synthetic ZoneMap so stage_opt
-          // never latches `kNotNull` from tile 0 (kHot gets non-null directly
-          // from `in.nulls == nullptr`), avoiding guard misses on later tiles.
-          ZoneMap& wz = (*zm_storage)[s];
-          wz.AddNulls(1);
-          if (vt == ValueType::kDate) {
-            wz.AddDateRange(lo, hi, 1);
-          } else {
-            wz.AddIntRange(lo, hi, 1);
-          }
-          spec->bounds[s] = {
-              .type = vt, .lo = lo, .hi = hi, .no_null = false, .active = true};
-          active_zm = &wz;
-          any_zm = true;
-        }
-      } else if (vt == ValueType::kDouble && !zm->HasNan() &&
-                 std::isfinite(zm->Minimum()->value.double_value) &&
-                 std::isfinite(zm->Maximum()->value.double_value)) {
-        double dlo = zm->Minimum()->value.double_value;
-        double dhi = zm->Maximum()->value.double_value;
-        if (dlo >= 0.0 && dhi <= kSafeDbl) {
-          dlo = 0.0;
-          dhi = kSafeDbl;
-        } else if (dlo >= -kSafeDbl && dhi <= kSafeDbl) {
-          dlo = -kSafeDbl;
-          dhi = kSafeDbl;
-        }
-        ZoneMap& wz = (*zm_storage)[s];
-        wz.AddNulls(1);
-        wz.AddDoubleRange(dlo, dhi, /*has_bounds=*/true, /*saw_nan=*/false, 1);
-        spec->bounds[s] = {.type = vt,
-                           .dlo = dlo,
-                           .dhi = dhi,
-                           .no_null = false,
-                           .active = true};
-        active_zm = &wz;
-        any_zm = true;
-      }
-    }
+    const ZoneMap* active_zm =
+        BuildWidenedZoneMapGuard(input.ZoneMapAt(bound.stage.inputs[s]),
+                                 &(*zm_storage)[s], &spec->bounds[s]);
+    if (active_zm != nullptr) any_zm = true;
     g_zms->emplace_back(active_zm);
   }
   const size_t nframe = std::min<size_t>(bound.literals.words.size(),
@@ -12484,17 +12710,8 @@ bool CollectFrameInputGuards(const TileView& input,
       .frame_literals = spec->frame_literals,
   };
   if (!any_zm) return false;
-  const auto analysis = AnalyzeLambScalar(
-      bound.stage.program, {.root_true_only = is_selection}, *guard_out);
   *unlocks_fact_out =
-      analysis.used_zone_map_guard &&
-      std::ranges::any_of(analysis.facts, [](const auto& f) {
-        return f.unchecked == FactStrength::kGuarded ||
-               f.date_range_check_free == FactStrength::kGuarded ||
-               f.date_clamp_redundant == FactStrength::kGuarded ||
-               (f.range_strength == FactStrength::kGuarded &&
-                (!f.int_range.IsFull() || f.double_range.IsFiniteNoNan()));
-      });
+      StageGuardUnlocksFact(bound.stage.program, is_selection, *guard_out);
   return true;
 }
 
@@ -12895,9 +13112,20 @@ bool TryBindEncodedStageInputs(
     }
     const auto enc_specs = std::span(enc_specs_buf).first(prog.num_inputs);
     const auto enc_cols = std::span(enc_cols_buf).first(prog.num_inputs);
-    auto enc_jit = JitEncodedStage::Lookup(prog, enc_specs, /*is_filter=*/true);
+    std::vector<ZoneMap> zms;
+    std::vector<Guard<const ZoneMap*>> g_zms;
+    GuardedStageKernel::FrameGuardSpec gspec;
+    StageInputGuards guards;
+    const StageInputGuards* guards_ptr =
+        TryCollectUnlockedEncodedGuards(input, filter, /*is_selection=*/true,
+                                        &zms, &g_zms, &gspec, &guards)
+            ? &guards
+            : nullptr;
+    auto enc_jit = JitEncodedStage::Lookup(prog, enc_specs, /*is_filter=*/true,
+                                           guards_ptr);
     if (!enc_jit && R4bGate::ObserveRows(binding.rows, n, threshold)) {
-      enc_jit = JitEncodedStage::Compile(prog, enc_specs, /*is_filter=*/true);
+      enc_jit = JitEncodedStage::Compile(prog, enc_specs, /*is_filter=*/true,
+                                         guards_ptr);
     }
     if (enc_jit &&
         enc_jit->Run(enc_cols, filter.literals.data(), nullptr, common_runs,
@@ -13196,12 +13424,21 @@ StatusOr<bool> SelectStageRows(PipelineContext* ctx, const TileView& input,
     bool any_encoded = false;
     if (TryBindEncodedStageInputs(input, filter.stage, &enc_specs, &enc_cols,
                                   &any_encoded)) {
-      std::optional<JitEncodedStage> enc_jit =
-          JitEncodedStage::Lookup(filter.stage.program, enc_specs, true);
+      std::vector<ZoneMap> zms;
+      std::vector<Guard<const ZoneMap*>> g_zms;
+      GuardedStageKernel::FrameGuardSpec gspec;
+      StageInputGuards guards;
+      const StageInputGuards* guards_ptr =
+          TryCollectUnlockedEncodedGuards(input, filter, /*is_selection=*/true,
+                                          &zms, &g_zms, &gspec, &guards)
+              ? &guards
+              : nullptr;
+      std::optional<JitEncodedStage> enc_jit = JitEncodedStage::Lookup(
+          filter.stage.program, enc_specs, true, guards_ptr);
       if (!enc_jit && threshold != SIZE_MAX &&
           R4bGate::ObserveRows(binding.rows, n, threshold)) {
-        enc_jit =
-            JitEncodedStage::Compile(filter.stage.program, enc_specs, true);
+        enc_jit = JitEncodedStage::Compile(filter.stage.program, enc_specs,
+                                           true, guards_ptr);
       }
       if (enc_jit) {
         rows.resize(n);
@@ -14774,11 +15011,21 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
             enc_ok = false;
             break;
           }
-          auto ej =
-              JitEncodedStage::Lookup(bitem.stage.program, enc_specs, false);
+          std::vector<ZoneMap> zms;
+          std::vector<Guard<const ZoneMap*>> g_zms;
+          GuardedStageKernel::FrameGuardSpec gspec;
+          StageInputGuards guards;
+          const StageInputGuards* guards_ptr =
+              TryCollectUnlockedEncodedGuards(input, bitem,
+                                              /*is_selection=*/false, &zms,
+                                              &g_zms, &gspec, &guards)
+                  ? &guards
+                  : nullptr;
+          auto ej = JitEncodedStage::Lookup(bitem.stage.program, enc_specs,
+                                            false, guards_ptr);
           if (!ej && allow_compile) {
-            ej =
-                JitEncodedStage::Compile(bitem.stage.program, enc_specs, false);
+            ej = JitEncodedStage::Compile(bitem.stage.program, enc_specs, false,
+                                          guards_ptr);
           }
           if (!ej) {
             enc_ok = false;

@@ -777,6 +777,11 @@ class ParallelTableScanSource final : public PipelineSource {
       std::atomic<bool> promoted{false};
       std::once_flag promote;
       std::optional<JitEncodedStage> kernel;
+      std::atomic<bool> guarded_lookup_done{false};
+      std::atomic<bool> guarded_promoted{false};
+      std::once_flag promote_guarded;
+      GuardedStageKernel::FrameGuardSpec guard_spec;
+      std::optional<JitEncodedStage> guarded_kernel;
     };
     mutable std::array<EncodedBinding, 4> encoded;
     struct EncodedLookupResult {
@@ -785,7 +790,9 @@ class ParallelTableScanSource final : public PipelineSource {
     };
     EncodedLookupResult BindEncoded(
         std::span<const StageProgram::EncodedReadSpec> specs, size_t rows,
-        PipelineContext* ctx = nullptr) const;
+        PipelineContext* ctx = nullptr,
+        const StageInputGuards* guards = nullptr,
+        const GuardedStageKernel::FrameGuardSpec* guard_spec = nullptr) const;
     struct PackedBinding {
       std::once_flag claim;
       std::array<JitPackedLayout, kMaxJitCols> layouts;
