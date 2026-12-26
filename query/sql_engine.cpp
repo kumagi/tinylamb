@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <ctime>
+#include <deque>
 #include <exception>
 #include <functional>
 #include <iostream>
@@ -3272,6 +3273,13 @@ void BindOuterScopeInStatement(  // NOLINT(misc-no-recursion)
     }
     stmt->SetSelectList(std::move(sl));
   }
+  if (stmt->HasDistinctOn()) {
+    vector<Expr> on = stmt->DistinctOn();
+    for (Expr& e : on) {
+      e = bind_expr(bind_expr, e);
+    }
+    stmt->SetDistinctOn(std::move(on));
+  }
   if (!stmt->GroupBy().empty()) {
     vector<Expr> gb = stmt->GroupBy();
     for (Expr& g : gb) {
@@ -4586,6 +4594,9 @@ auto WithLocalTemplate(TemplateCacheState& state, Fn&& fn,
   LocalTemplateOpGuard guard(state, local);
   return guard.active ? fn(local.map) : std::move(fallback);
 }
+
+// Evaluated per row of the FROM items before it.
+bool IsDependentSource(const SelSrc* s) { return s->unnest || s->is_lateral; }
 
 bool IsBareCol(const Expr& e) noexcept {
   return IsCol(e) && AsCol(e).schema.empty();
@@ -9706,6 +9717,30 @@ Schema InferUnnestOutputSchema(const SelSrc& source, TxnCtx& ctx) {
   }
   return {rel_name, std::move(cols)};
 }
+
+string DependentSourceName(const SelSrc& src) {
+  if (!src.alias.empty()) {
+    return src.alias;
+  }
+  return src.unnest ? "unnest" : "subquery";
+}
+
+// Columns of an UNNEST or LATERAL source, qualified by its relation name.
+Schema DependentSourceSchema(const SelSrc& src, TxnCtx& ctx) {
+  const string rel = DependentSourceName(src);
+  if (!src.unnest) {
+    return MakeQualifiedNullSchema(rel, src.query->SelectList());
+  }
+  Schema shape = InferUnnestOutputSchema(src, ctx);
+  if (shape.ColumnCount() > 0) {
+    return shape;
+  }
+  vector<Column> cols{Column(CN(rel, rel), VT::kNull)};
+  if (!src.offset_alias.empty()) {
+    cols.emplace_back(CN(rel, src.offset_alias), VT::kInt64);
+  }
+  return {rel, std::move(cols)};
+}
 }  // namespace
 
 StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(
@@ -9725,148 +9760,279 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(
     const auto it = derived_plans.find(src.alias);
     return it != derived_plans.end() ? it->second : nullptr;
   };
-  vector<string> table_relations;
-  table_relations.reserve(select.Sources().size());
-  unordered_map<string, string> table_aliases;
-  unordered_map<string, Plan> planned_relations;
-  for (const SelSrc& src : select.Sources()) {
-    if (src.sample.has_value()) {
+  const auto relation_name = [](const SelSrc& src) {
+    return src.unnest || src.query ? DependentSourceName(src)
+                                   : SourceEffectiveName(src);
+  };
+  // Columns each FROM leaf contributes to `*`, qualified by its relation.
+  const auto leaf_schema = [&](const SelSrc& src) -> Schema {
+    const string rel = relation_name(src);
+    if (const Plan planned = planned_source(src)) {
+      return rd::QualifySchema(planned->GetSchema(), rel);
+    }
+    if (src.unnest || src.query) {
+      return DependentSourceSchema(src, ctx);
+    }
+    if (select.IsRecursiveWith(src.table)) {
+      const auto it = select.WithQueries().find(src.table);
+      return it == select.WithQueries().end()
+                 ? Schema(rel, {})
+                 : MakeQualifiedNullSchema(rel, it->second->SelectList(),
+                                           select.RecursiveDepthOf(src.table));
+    }
+    const auto found = ctx.GetTable(src.table);
+    return found.HasValue() ? rd::QualifySchema(found.Value()->GetSchema(), rel)
+                            : Schema(rel, {});
+  };
+  const vector<const SelSrc*> leaves = LeafSources(select);
+  vector<Schema> leaf_schemas;
+  leaf_schemas.reserve(leaves.size());
+  unordered_set<string> seen_relations;
+  for (const SelSrc* leaf : leaves) {
+    if (leaf->sample.has_value()) {
       return StatusError(SC::kNotImplemented,
                          "TABLESAMPLE on this source is not supported in a "
                          "query with UNNEST or LATERAL");
     }
-    const Plan planned = planned_source(src);
-    if (!planned && (src.unnest || src.query || src.table.empty() ||
-                     select.IsRecursiveWith(src.table))) {
-      continue;
-    }
-    if (IsOuterJoinType(src.join_type) || src.from_nested_join ||
-        !src.using_columns.empty()) {
-      return StatusError(
-          SC::kNotImplemented,
-          "UNNEST with outer, nested, or USING table join is not supported");
-    }
-    if (planned) {
-      table_relations.push_back(src.alias);
-      planned_relations.emplace(src.alias, planned);
-      continue;
-    }
-    if (select.WithQueries().contains(src.table)) {
-      return StatusError(
-          SC::kNotImplemented,
-          "non-recursive CTE " + src.table + " needs the relational route");
-    }
-    table_relations.push_back(SourceEffectiveName(src));
-    if (!src.alias.empty() && src.alias != src.table) {
-      table_aliases.emplace(src.alias, src.table);
-    }
-  }
-
-  LogicalPlanBuilder builder;
-  LogicalNodePtr current;
-  unordered_set<string> seen_relations;
-  for (const string& rel : table_relations) {
-    if (!seen_relations.insert(rel).second) {
+    // Unaliased UNNESTs all go by "unnest"; only naming one is ambiguous.
+    const string rel = relation_name(*leaf);
+    if (!seen_relations.insert(AsciiToLower(rel)).second &&
+        !(leaf->unnest && EqCi(rel, "unnest"))) {
       return StatusError(SC::kAmbiguousQuery,
                          "duplicate relation identity: " + rel);
     }
-    LogicalNodePtr leaf;
-    if (const auto pit = planned_relations.find(rel);
-        pit != planned_relations.end()) {
-      leaf = builder.Derived(rel, pit->second);
-    } else {
-      const auto ait = table_aliases.find(rel);
-      leaf = builder.Scan(rel, ait == table_aliases.end() ? rel : ait->second);
-    }
-    current = current ? builder.CrossJoin(std::move(current), std::move(leaf))
-                      : std::move(leaf);
+    leaf_schemas.push_back(leaf_schema(*leaf));
   }
-  const auto ensure_dummy = [&] {
-    if (!current) {
-      current = builder.DummyScan();
-    }
-  };
 
+  LogicalPlanBuilder builder;
   size_t unnest_idx = 0, apply_idx = 0, rec_cte_idx = 0;
-  for (const SelSrc& src : select.Sources()) {
+  // Relations readable without a row of the preceding FROM items.
+  const auto is_plain_leaf = [&](const SelSrc& src) {
+    return !src.unnest && (!src.query || planned_source(src)) &&
+           !select.IsRecursiveWith(src.table);
+  };
+  const auto build_plain_leaf = [&](const SelSrc& src) -> LogicalNodePtr {
+    const string rel = relation_name(src);
+    if (const Plan planned = planned_source(src)) {
+      return builder.Derived(rel, planned);
+    }
+    return builder.Scan(rel, src.table);
+  };
+  // Appends a source that is evaluated per row of `current`.
+  const auto append_dependent =
+      [&](LogicalNodePtr current,
+          const SelSrc& src) -> StatusOr<LogicalNodePtr> {
+    const string rel = relation_name(src);
     if (src.unnest) {
-      if (src.join_type == JT::kRight || src.join_type == JT::kFull ||
-          (src.join_type == JT::kLeft && src.join_condition != nullptr) ||
-          src.from_nested_join || !src.using_columns.empty()) {
-        return StatusError(
-            SC::kNotImplemented,
-            "UNNEST with unsupported outer, nested, or USING join");
-      }
       if (!select.WithQueries().empty() && rd::ContainsQuery(src.unnest)) {
         return StatusError(SC::kNotImplemented,
-                           "UNNEST subquery with outer CTEs needs the "
-                           "relational route");
+                           "UNNEST subquery over an unplanned CTE");
       }
-      ensure_dummy();
-      current = builder.Unnest(
-          std::move(current), src.unnest, src.join_type == JT::kLeft,
-          src.alias.empty() ? "unnest" : src.alias, src.offset_alias,
-          InferUnnestOutputSchema(src, ctx),
-          "unnest_" + to_string(unnest_idx++));
-    } else if (src.query && !planned_source(src)) {
-      if (src.from_nested_join || !src.using_columns.empty()) {
+      if (IsRightOrFull(src.join_type)) {
         return StatusError(SC::kNotImplemented,
-                           "derived source with nested or USING join in UNNEST "
-                           "is unsupported");
+                           "RIGHT/FULL JOIN of a correlated UNNEST");
       }
-      // ApplyExecutor runs with an empty CTE map; keep outer CTEs relational.
+      if (!current) {
+        current = builder.DummyScan();
+      }
+      if (src.join_type == JT::kLeft && src.join_condition) {
+        // The condition selects elements before NULL extension.
+        SelSrc elements = src;
+        elements.alias = rel;
+        elements.join_type = JT::kCross;
+        elements.join_condition = nullptr;
+        auto body = make_shared<SelStmt>();
+        vector<NamedExpr> items{NamedExpr(rel, ColumnValueExp(CN(rel, rel)))};
+        if (!src.offset_alias.empty()) {
+          items.emplace_back(src.offset_alias,
+                             ColumnValueExp(CN(rel, src.offset_alias)));
+        }
+        Schema output = MakeQualifiedNullSchema(rel, items);
+        body->SetSelectList(std::move(items));
+        body->SetSources({std::move(elements)});
+        return builder.Apply(std::move(current), rel, JoinKind::kLeftOuter,
+                             src.join_condition, std::move(body),
+                             std::move(output),
+                             "apply_" + to_string(apply_idx++));
+      }
+      return builder.Unnest(std::move(current), src.unnest,
+                            src.join_type == JT::kLeft, rel, src.offset_alias,
+                            InferUnnestOutputSchema(src, ctx),
+                            "unnest_" + to_string(unnest_idx++));
+    }
+    if (src.query) {
+      // ApplyExecutor runs with an empty CTE map.
       if (!select.WithQueries().empty()) {
         return StatusError(SC::kNotImplemented,
-                           "derived source with outer CTEs needs the "
-                           "relational route");
+                           "derived source over an unplanned CTE");
       }
-      ensure_dummy();
+      if (!current) {
+        current = builder.DummyScan();
+      }
       const JoinKind jk = src.join_type == JT::kLeft    ? JoinKind::kLeftOuter
                           : src.join_type == JT::kRight ? JoinKind::kRightOuter
                           : src.join_type == JT::kFull  ? JoinKind::kFullOuter
                                                         : JoinKind::kInner;
-      const string alias = src.alias.empty() ? "subquery" : src.alias;
-      current = builder.Apply(
-          std::move(current), alias, jk, src.join_condition, src.query,
-          MakeQualifiedNullSchema(alias, src.query->SelectList()),
+      return builder.Apply(
+          std::move(current), rel, jk, src.join_condition, src.query,
+          MakeQualifiedNullSchema(rel, src.query->SelectList()),
           "apply_" + to_string(apply_idx++));
-    } else if (select.IsRecursiveWith(src.table)) {
-      const string& cte_name = src.table;
-      const string alias = SourceEffectiveName(src);
-      const auto it = select.WithQueries().find(cte_name);
-      if (it == select.WithQueries().end()) {
-        return Status::kUnknown;
+    }
+    const string& cte_name = src.table;
+    const auto it = select.WithQueries().find(cte_name);
+    if (it == select.WithQueries().end()) {
+      return Status::kUnknown;
+    }
+    if (current != nullptr || !RecursiveCteLiftable(select, cte_name)) {
+      return StatusError(
+          SC::kNotImplemented,
+          "recursive CTE " + cte_name + " needs the dependency-ordered route");
+    }
+    const RecursiveDepthSpec* depth = select.RecursiveDepthOf(cte_name);
+    return builder.RecursiveCte(
+        rel, cte_name, it->second,
+        InferRecursiveCteAnchorSchema(ctx, cte_name, rel, *it->second, depth,
+                                      inherited_shared_ctes_,
+                                      &select.WithQueries(), &select),
+        depth != nullptr ? optional<RecursiveDepthSpec>(*depth) : nullopt,
+        "rec_cte_" + to_string(rec_cte_idx++));
+  };
+  // Qualifies the bare columns of an ON condition over leaves [first, last).
+  const auto qualify_on = [&](const Expr& on, size_t first, size_t last) {
+    return MapExpression(
+        on, [](const Expr&) { return true; },
+        [&](const Expr& n) -> Expr {
+          if (!IsBareCol(n)) {
+            return n;
+          }
+          const string& name = AsCol(n).name;
+          optional<CN> owner;
+          for (size_t i = first; i < last; ++i) {
+            if (const Column* col = FindColumnCi(leaf_schemas[i], name)) {
+              if (owner.has_value()) {
+                return n;
+              }
+              owner = col->Name();
+            }
+          }
+          return owner.has_value() ? ColumnValueExp(*owner) : n;
+        });
+  };
+  // Joins a FROM list left to right, as its text associates.
+  size_t next_leaf = 0;
+  const auto build_in_order =
+      [&](auto& self, const vector<SelSrc>& srcs) -> StatusOr<LogicalNodePtr> {
+    const size_t first_leaf = next_leaf;
+    LogicalNodePtr current;
+    for (const SelSrc& src : srcs) {
+      const bool nested = !src.nested_sources.empty();
+      if (!nested && !is_plain_leaf(src)) {
+        ++next_leaf;
+        StatusOr<LogicalNodePtr> appended =
+            append_dependent(std::move(current), src);
+        if (!appended.HasValue()) {
+          return appended.GetStatus();
+        }
+        current = appended.MoveValue();
+        if (src.unnest && src.join_type != JT::kLeft && src.join_condition) {
+          current = builder.Select(
+              std::move(current),
+              qualify_on(src.join_condition, first_leaf, next_leaf));
+        }
+        continue;
       }
-      if (!RecursiveCteLiftable(select, cte_name)) {
-        return StatusError(SC::kNotImplemented,
-                           "recursive CTE " + cte_name +
-                               " needs the dependency-ordered route");
+      LogicalNodePtr right;
+      if (nested) {
+        StatusOr<LogicalNodePtr> built = self(self, src.nested_sources);
+        if (!built.HasValue()) {
+          return built.GetStatus();
+        }
+        right = built.MoveValue();
+      } else {
+        ++next_leaf;
+        right = build_plain_leaf(src);
       }
-      if (current != nullptr) {
-        return StatusError(SC::kNotImplemented,
-                           "recursive CTE " + cte_name +
-                               " joined with other sources needs the "
-                               "relational route");
+      if (!current) {
+        current = std::move(right);
+        continue;
       }
-      const RecursiveDepthSpec* depth = select.RecursiveDepthOf(cte_name);
-      current = builder.RecursiveCte(
-          alias, cte_name, it->second,
-          InferRecursiveCteAnchorSchema(ctx, cte_name, alias, *it->second,
-                                        depth, inherited_shared_ctes_,
-                                        &select.WithQueries(), &select),
-          depth != nullptr ? optional<RecursiveDepthSpec>(*depth) : nullopt,
-          "rec_cte_" + to_string(rec_cte_idx++));
+      const Expr on = qualify_on(src.join_condition, first_leaf, next_leaf);
+      if (IsOuterJoinType(src.join_type)) {
+        current = builder.Join(std::move(current), std::move(right),
+                               cascades::LogicalOperator::kOuterJoin,
+                               OuterJoinKindCode(src.join_type),
+                               on ? on : ConstantValueExp(Value(true)));
+      } else if (on) {
+        current = builder.Join(std::move(current), std::move(right),
+                               cascades::LogicalOperator::kJoin, 0, on);
+      } else {
+        current = builder.CrossJoin(std::move(current), std::move(right));
+      }
+    }
+    return current;
+  };
+
+  bool has_using = false;
+  sr::ForEachSource(select.Sources(), [&](const SelSrc& src) {
+    has_using |= !src.using_columns.empty();
+  });
+  if (has_using) {
+    return StatusError(SC::kNotImplemented,
+                       "USING join over this UNNEST or LATERAL shape");
+  }
+  for (const SelSrc* leaf : leaves) {
+    if (is_plain_leaf(*leaf) && !planned_source(*leaf) &&
+        select.WithQueries().contains(leaf->table)) {
+      return StatusError(SC::kNotImplemented,
+                         "CTE " + leaf->table + " could not be planned");
     }
   }
-  ensure_dummy();
-
+  // Inner joins commute with the dependent sources that follow them, so join
+  // the plain relations first and leave their ON conditions to the filter,
+  // where join enumeration sees them. Other shapes keep the written order.
+  const bool written_order =
+      rg::any_of(select.Sources(), [&](const SelSrc& src) {
+        return !src.nested_sources.empty() || IsRightOrFull(src.join_type) ||
+               (src.join_type == JT::kLeft && is_plain_leaf(src));
+      });
+  LogicalNodePtr current;
   Expr filter_pred = select.WhereClause();
-  for (const SelSrc& src : select.Sources()) {
-    if (src.join_condition && (!src.query || planned_source(src))) {
-      filter_pred = filter_pred ? BinaryExpressionExp(filter_pred, BO::kAnd,
-                                                      src.join_condition)
-                                : src.join_condition;
+  if (written_order) {
+    StatusOr<LogicalNodePtr> built =
+        build_in_order(build_in_order, select.Sources());
+    if (!built.HasValue()) {
+      return built.GetStatus();
     }
+    current = built.MoveValue();
+  } else {
+    for (const SelSrc* leaf : leaves) {
+      if (is_plain_leaf(*leaf)) {
+        LogicalNodePtr node = build_plain_leaf(*leaf);
+        current = current
+                      ? builder.CrossJoin(std::move(current), std::move(node))
+                      : std::move(node);
+      }
+    }
+    for (const SelSrc* leaf : leaves) {
+      if (!is_plain_leaf(*leaf)) {
+        StatusOr<LogicalNodePtr> appended =
+            append_dependent(std::move(current), *leaf);
+        if (!appended.HasValue()) {
+          return appended.GetStatus();
+        }
+        current = appended.MoveValue();
+      }
+      const bool applied_on =
+          leaf->unnest ? leaf->join_type == JT::kLeft : !is_plain_leaf(*leaf);
+      if (leaf->join_condition && !applied_on) {
+        filter_pred = filter_pred ? BinaryExpressionExp(filter_pred, BO::kAnd,
+                                                        leaf->join_condition)
+                                  : leaf->join_condition;
+      }
+    }
+  }
+  if (!current) {
+    current = builder.DummyScan();
   }
   if (filter_pred) {
     current =
@@ -9929,6 +10095,113 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(
     return FailCode(&last_error_, Status::kNotImplemented, fallback_msg);
   };
 
+  // Rewrites `alias.field` references into UNNEST struct/proto element columns.
+  struct UnnestAliasInfo {
+    string alias;
+    string offset_alias;
+    vector<string> direct_columns;
+    bool has_flattened_struct{false};
+  };
+  vector<UnnestAliasInfo> unnest_aliases;
+  for (const SelSrc* src : leaves) {
+    if (!src->unnest) {
+      continue;
+    }
+    UnnestAliasInfo info{.alias = relation_name(*src),
+                         .offset_alias = src->offset_alias,
+                         .direct_columns = {},
+                         .has_flattened_struct = false};
+    const Schema shape = InferUnnestOutputSchema(*src, ctx);
+    bool has_dotted = false, has_field = false;
+    for (size_t i = 0; i < shape.ColumnCount(); ++i) {
+      const string& col = shape.GetColumn(i).Name().name;
+      info.direct_columns.push_back(col);
+      if (col.find('.') != kNpos) {
+        has_dotted = true;
+      } else if (!EqCi(col, info.alias) &&
+                 (info.offset_alias.empty() || !EqCi(col, info.offset_alias))) {
+        has_field = true;
+      }
+    }
+    info.has_flattened_struct = !has_dotted && has_field;
+    unnest_aliases.push_back(std::move(info));
+  }
+  const auto rewrite_unnest_fields = [&](const Expr& expr) {
+    return MapExpression(
+        expr, [](const Expr&) { return true; },
+        [&](const Expr& n) -> Expr {
+          if (n->Type() != TT::kColumnValue) {
+            return n;
+          }
+          const CN& c = AsCol(n);
+          if (c.schema.empty() || c.schema == "*" || c.name == "*") {
+            return n;
+          }
+          for (const UnnestAliasInfo& info : unnest_aliases) {
+            if (!EqCi(info.alias, c.schema) || EqCi(info.alias, c.name) ||
+                (!info.offset_alias.empty() &&
+                 EqCi(info.offset_alias, c.name)) ||
+                rg::any_of(info.direct_columns,
+                           [&](const auto& d) { return EqCi(d, c.name); })) {
+              continue;
+            }
+            // Flattened STRUCTs error on missing fields; dynamic/proto stay
+            // NULL.
+            return FunctionCallExp(
+                info.has_flattened_struct ? "get_field" : "__get_field_safe",
+                {ColumnValueExp(CN(c.schema, c.schema)),
+                 ConstantValueExp(Value(string(c.name)))});
+          }
+          return n;
+        });
+  };
+
+  // Expand `*` and `rel.*` in FROM order; other items keep their places.
+  vector<NamedExpr> select_items;
+  if (rg::none_of(select.SelectList(), [](const NamedExpr& i) {
+        return IsStarColumn(i.expression);
+      })) {
+    select_items = select.SelectList();
+  } else {
+    for (const NamedExpr& item : select.SelectList()) {
+      if (!IsStarColumn(item.expression)) {
+        select_items.push_back(item);
+        continue;
+      }
+      const string& qualifier = AsCol(item.expression).schema;
+      unordered_set<string> resolved_except, resolved_replace;
+      for (size_t i = 0; i < leaves.size(); ++i) {
+        if (!qualifier.empty() && !EqCi(relation_name(*leaves[i]), qualifier) &&
+            !SourceMatchesQualifier(*leaves[i], qualifier)) {
+          continue;
+        }
+        if (item.star_modifiers) {
+          ExpandStarWithModifiers(item, relation_name(*leaves[i]),
+                                  leaf_schemas[i], &select_items,
+                                  &resolved_except, &resolved_replace);
+          continue;
+        }
+        for (size_t c = 0; c < leaf_schemas[i].ColumnCount(); ++c) {
+          const CN& name = leaf_schemas[i].GetColumn(c).Name();
+          select_items.emplace_back(name.name, ColumnValueExp(name));
+        }
+      }
+      if (item.star_modifiers &&
+          !CheckStarModifiers(*item.star_modifiers, resolved_except,
+                              resolved_replace, &last_error_)) {
+        return Status::kInvalidArgument;
+      }
+    }
+    ClearResultMeta(result_column_names_, result_column_types_,
+                    result_columns_);
+    result_column_names_.reserve(select_items.size());
+    for (const NamedExpr& item : select_items) {
+      result_column_names_.push_back(item.name.empty() && item.expression
+                                         ? item.expression->ToString()
+                                         : item.name);
+    }
+  }
+
   if (rd::HasWindowFunctions(select) || select.Qualify() != nullptr ||
       select.HasDistinctOn()) {
     const StatusOr<Plan> core_plan_or = optimize_logical();
@@ -9937,23 +10210,149 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(
                            "cascades unnest core optimization failed");
     }
     const Plan& core_plan = core_plan_or.Value();
-    const string core_alias =
-        select.Sources().size() == 1
-            ? (select.Sources()[0].alias.empty()
-                   ? (select.Sources()[0].unnest
-                          ? "unnest"
-                          : SourceEffectiveName(select.Sources()[0]))
-                   : select.Sources()[0].alias)
-            : "__tinylamb_unnest_core";
+    const Schema& core_schema = core_plan->GetSchema();
+    string core_alias = "__tinylamb_unnest_core";
+    while (inherited_shared_ctes_.contains(core_alias)) {
+      core_alias.push_back('_');
+    }
+    // The core becomes a single relation, so columns that shared a name across
+    // FROM items need distinct ones; references are respelled to match.
+    unordered_map<string, size_t> name_uses;
+    for (size_t i = 0; i < core_schema.ColumnCount(); ++i) {
+      ++name_uses[AsciiToLower(core_schema.GetColumn(i).Name().name)];
+    }
+    vector<string> core_names;
+    core_names.reserve(core_schema.ColumnCount());
+    vector<NamedExpr> core_items;
+    core_items.reserve(core_schema.ColumnCount());
+    unordered_set<string> projected;
+    for (size_t i = 0; i < core_schema.ColumnCount(); ++i) {
+      const CN& cn = core_schema.GetColumn(i).Name();
+      core_names.push_back(name_uses[AsciiToLower(cn.name)] > 1
+                               ? cn.name + "$" + to_string(i)
+                               : cn.name);
+      // No reference can tell two columns of one full name apart.
+      if (projected.insert(AsciiToLower(cn.ToString())).second) {
+        core_items.emplace_back(core_names.back(), ColumnValueExp(cn));
+      }
+    }
+    const bool has_duplicate_names =
+        name_uses.size() < core_schema.ColumnCount();
+    const auto count_core_matches = [&](const CN& c, size_t* hit) {
+      size_t matches = 0;
+      for (size_t i = 0; i < core_schema.ColumnCount(); ++i) {
+        const CN& cn = core_schema.GetColumn(i).Name();
+        if (EqCi(cn.name, c.name) &&
+            (c.schema.empty() ||
+             EqCi(cn.schema.empty() ? core_schema.Name() : cn.schema,
+                  c.schema))) {
+          *hit = i;
+          ++matches;
+        }
+      }
+      return matches;
+    };
+    const OuterCapture core_column = [&](const CN& c, Expr* out) {
+      size_t hit = 0;
+      if (count_core_matches(c, &hit) != 1) {
+        return false;
+      }
+      *out = ColumnValueExp(CN(core_alias, core_names[hit]));
+      return true;
+    };
+    string ambiguous;
+    const auto respell = [&](const Expr& root, bool sees_aliases) -> Expr {
+      const auto visit = [&](auto& self, const Expr& e) -> Expr {
+        return MapExpression(
+            e, [](const Expr&) { return true; },
+            [&](const Expr& n) -> Expr {
+              if (n->Type() == TT::kQueryExp) {
+                const auto& q = n->AsQueryExpression();
+                auto body = q.Query() ? make_shared<SelStmt>(*q.Query())
+                                      : shared_ptr<SelStmt>();
+                BindOuterScopeInStatement(ctx, body.get(), core_column, {}, {},
+                                          &inherited_shared_ctes_);
+                auto bound = make_shared<QueryExpression>(
+                    std::move(body), self(self, q.Test()), q.Exists(),
+                    q.Negated(), q.Op(), q.Mode());
+                bound->SetArrayResult(q.ArrayResult());
+                bound->SetArrayElementSqlType(q.ArrayElementSqlType());
+                return bound;
+              }
+              if (n->Type() != TT::kColumnValue || AsCol(n).name == "*") {
+                return n;
+              }
+              const CN& c = AsCol(n);
+              if (c.schema.empty() && c.name.find('.') == kNpos) {
+                size_t hit = 0;
+                if (count_core_matches(c, &hit) > 1 &&
+                    (!sees_aliases ||
+                     !FindSelectAlias(select.SelectList(), c.name))) {
+                  ambiguous = c.name;
+                }
+                return n;
+              }
+              const Expr bound = BindOuterColumn(c, core_column);
+              return bound ? bound : n;
+            });
+      };
+      return visit(visit, rewrite_unnest_fields(root));
+    };
+
     SelStmt outer(select);
+    // Name items before respelling them so output names stay as written.
+    const bool display_names =
+        derived_plan_out == nullptr &&
+        result_column_names_.size() == select_items.size();
+    for (size_t i = 0; i < select_items.size(); ++i) {
+      NamedExpr& item = select_items[i];
+      if (item.name.empty()) {
+        item.name = display_names ? result_column_names_[i]
+                                  : sr::ExplicitOrColumnOutputName(item);
+      }
+      item.expression = respell(item.expression, false);
+    }
+    outer.SetSelectList(std::move(select_items));
     outer.SetWhereClause(nullptr);
+    outer.SetHaving(respell(select.Having(), true));
+    outer.SetQualify(respell(select.Qualify(), true));
+    const auto respell_all = [&](vector<Expr> exprs) {
+      for (Expr& e : exprs) {
+        e = respell(e, true);
+      }
+      return exprs;
+    };
+    if (!select.GroupBy().empty()) {
+      outer.SetGroupBy(respell_all(select.GroupBy()));
+      outer.SetGroupByOrdinals(select.GroupByOrdinals());
+    }
+    if (!select.GroupingSetKeys().empty()) {
+      outer.SetGroupingSets(respell_all(select.GroupingSetKeys()),
+                            select.GroupingSets());
+    }
+    if (select.HasDistinctOn()) {
+      outer.SetDistinctOn(respell_all(select.DistinctOn()));
+    }
+    auto order_by = select.OrderBy();
+    for (auto& term : order_by) {
+      term.expression = respell(term.expression, true);
+    }
+    outer.SetOrderBy(std::move(order_by));
+    if (!ambiguous.empty()) {
+      return StatusError(SC::kAmbiguousQuery, "ambiguous column " + ambiguous);
+    }
     SelSrc core_src;
     core_src.table = core_alias;
     core_src.alias = core_alias;
     outer.SetSources({std::move(core_src)});
+    ClearResultMeta(result_column_names_, result_column_types_,
+                    result_columns_);
     auto prev_ctes = inherited_shared_ctes_;
-    inherited_shared_ctes_[core_alias] =
-        make_shared<RelationRenamePlan>(core_plan, core_alias, "");
+    inherited_shared_ctes_[core_alias] = make_shared<RelationRenamePlan>(
+        has_duplicate_names
+            ? make_shared<ProjectionPlan>(core_plan, std::move(core_items))
+            : core_plan,
+        core_alias, "");
     StatusOr<Executor> res = ExecuteSelectImpl(
         ctx, make_unique<SelStmt>(std::move(outer)), derived_plan_out);
     inherited_shared_ctes_ = std::move(prev_ctes);
@@ -9968,31 +10367,8 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(
                            "cascades unnest core optimization failed");
     }
     const Plan& core_plan = core_plan_or.Value();
-    const Schema& core_sc = core_plan->GetSchema();
     SelStmt gb_stmt(select);
-    bool expanded_star = false;
-    vector<NamedExpr> gb_sel;
-    gb_sel.reserve(select.SelectList().size());
-    for (const NamedExpr& item : select.SelectList()) {
-      if (item.expression && item.star_modifiers == nullptr &&
-          IsStarColumn(item.expression)) {
-        const string& qual = AsCol(item.expression).schema;
-        for (slot_t c = 0; c < core_sc.ColumnCount(); ++c) {
-          const CN& cn = core_sc.GetColumn(c).Name();
-          if (!qual.empty() && !EqCi(cn.schema, qual) &&
-              !EqCi(core_sc.Name(), qual)) {
-            continue;
-          }
-          gb_sel.emplace_back(cn.name, ColumnValueExp(cn));
-        }
-        expanded_star = true;
-      } else {
-        gb_sel.push_back(item);
-      }
-    }
-    if (expanded_star) {
-      gb_stmt.SetSelectList(std::move(gb_sel));
-    }
+    gb_stmt.SetSelectList(std::move(select_items));
     vector<string> gb_names = result_column_names_;
     if (gb_names.size() != gb_stmt.SelectList().size()) {
       gb_names.clear();
@@ -10042,142 +10418,15 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(
                         &result_columns_);
   }
 
-  const bool has_star = rg::any_of(select.SelectList(), [](const NamedExpr& i) {
-    return IsStarColumn(i.expression);
-  });
-  vector<NamedExpr> projection_items;
-  if (has_star) {
-    auto add_col = [&](const string& rel, const string& name) {
-      projection_items.emplace_back(name, ColumnValueExp(CN(rel, name)));
-    };
-    for (const SelSrc& src : select.Sources()) {
-      if (src.unnest) {
-        const string name = src.alias.empty() ? "unnest" : src.alias;
-        if (Schema shape = InferUnnestOutputSchema(src, ctx);
-            shape.ColumnCount() > 0) {
-          for (size_t i = 0; i < shape.ColumnCount(); ++i) {
-            add_col(name, shape.GetColumn(i).Name().name);
-          }
-        } else {
-          add_col(name, name);
-          if (!src.offset_alias.empty()) {
-            add_col(name, src.offset_alias);
-          }
-        }
-      } else if (const Plan planned = planned_source(src)) {
-        const Schema& sc = planned->GetSchema();
-        for (size_t i = 0; i < sc.ColumnCount(); ++i) {
-          add_col(src.alias, sc.GetColumn(i).Name().name);
-        }
-      } else if (select.IsRecursiveWith(src.table)) {
-        const string rel = SourceEffectiveName(src);
-        if (auto it = select.WithQueries().find(src.table);
-            it != select.WithQueries().end()) {
-          for (const auto& q : it->second->SelectList()) {
-            add_col(rel, q.name);
-          }
-          if (const auto* d = select.RecursiveDepthOf(src.table)) {
-            add_col(rel, d->column);
-          }
-        }
-      } else if (!src.table.empty()) {
-        const string rel = SourceEffectiveName(src);
-        const auto it = table_aliases.find(rel);
-        const string& phys = it == table_aliases.end() ? rel : it->second;
-        if (auto found = ctx.GetTable(phys); found.HasValue()) {
-          const Schema& s = found.Value()->GetSchema();
-          for (size_t i = 0; i < s.ColumnCount(); ++i) {
-            add_col(rel, s.GetColumn(i).Name().name);
-          }
-        }
-      } else if (src.query) {
-        const string rel = src.alias.empty() ? "subquery" : src.alias;
-        for (const auto& q : src.query->SelectList()) {
-          add_col(rel, q.name);
-        }
-      }
-    }
-    ClearResultMeta(result_column_names_, result_column_types_,
-                    result_columns_);
-    result_column_names_.reserve(projection_items.size());
-    for (const auto& item : projection_items) {
-      result_column_names_.push_back(item.name);
-    }
-  } else {
-    projection_items = select.SelectList();
-  }
-
-  // Rewrite `alias.field` references into UNNEST struct/proto element columns.
+  vector<NamedExpr> projection_items = std::move(select_items);
   vector<Expr> rewritten_order_expressions;
-  {
-    struct UnnestAliasInfo {
-      string alias;
-      string offset_alias;
-      vector<string> direct_columns;
-      bool has_flattened_struct{false};
-    };
-    vector<UnnestAliasInfo> unnest_aliases;
-    for (const SelSrc& src : select.Sources()) {
-      if (!src.unnest) {
-        continue;
-      }
-      UnnestAliasInfo info{.alias = src.alias.empty() ? "unnest" : src.alias,
-                           .offset_alias = src.offset_alias,
-                           .direct_columns = {},
-                           .has_flattened_struct = false};
-      const Schema shape = InferUnnestOutputSchema(src, ctx);
-      bool has_dotted = false, has_field = false;
-      for (size_t i = 0; i < shape.ColumnCount(); ++i) {
-        const string& col = shape.GetColumn(i).Name().name;
-        info.direct_columns.push_back(col);
-        if (col.find('.') != kNpos) {
-          has_dotted = true;
-        } else if (!EqCi(col, info.alias) && (info.offset_alias.empty() ||
-                                              !EqCi(col, info.offset_alias))) {
-          has_field = true;
-        }
-      }
-      info.has_flattened_struct = !has_dotted && has_field;
-      unnest_aliases.push_back(std::move(info));
+  if (!unnest_aliases.empty()) {
+    for (NamedExpr& item : projection_items) {
+      item.expression = rewrite_unnest_fields(item.expression);
     }
-    if (!unnest_aliases.empty()) {
-      const auto rewrite = [&](const Expr& expr) {
-        return MapExpression(
-            expr, [](const Expr&) { return true; },
-            [&](const Expr& n) -> Expr {
-              if (n->Type() != TT::kColumnValue) {
-                return n;
-              }
-              const CN& c = AsCol(n);
-              if (c.schema.empty() || c.schema == "*" || c.name == "*") {
-                return n;
-              }
-              for (const UnnestAliasInfo& info : unnest_aliases) {
-                if (!EqCi(info.alias, c.schema) || EqCi(info.alias, c.name) ||
-                    (!info.offset_alias.empty() &&
-                     EqCi(info.offset_alias, c.name)) ||
-                    rg::any_of(info.direct_columns, [&](const auto& d) {
-                      return EqCi(d, c.name);
-                    })) {
-                  continue;
-                }
-                // Flattened STRUCTs error on missing fields; dynamic/proto stay
-                // NULL.
-                return FunctionCallExp(
-                    info.has_flattened_struct ? "get_field"
-                                              : "__get_field_safe",
-                    {ColumnValueExp(CN(c.schema, c.schema)),
-                     ConstantValueExp(Value(string(c.name)))});
-              }
-              return n;
-            });
-      };
-      for (auto& item : projection_items) {
-        item.expression = rewrite(item.expression);
-      }
-      for (const auto& ord : select.OrderBy()) {
-        rewritten_order_expressions.push_back(rewrite(ord.expression));
-      }
+    for (const auto& ord : select.OrderBy()) {
+      rewritten_order_expressions.push_back(
+          rewrite_unnest_fields(ord.expression));
     }
   }
 
@@ -11078,11 +11327,11 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
   {
     vector<SelSrc> unnest_srcs = sel.Sources();
     bool rewrote_left_unnest_on = false;
-    for (SelSrc& s : unnest_srcs) {
+    sr::ForEachSource(unnest_srcs, [&](const SelSrc& src) {
+      SelSrc& s = const_cast<SelSrc&>(src);
       if (!s.unnest || s.join_type != JT::kLeft ||
-          s.join_condition == nullptr || !s.using_columns.empty() ||
-          s.from_nested_join) {
-        continue;
+          s.join_condition == nullptr || !s.using_columns.empty()) {
+        return;
       }
       const string u_alias = s.alias.empty() ? "unnest" : s.alias;
       bool refs_unnest = false;
@@ -11106,7 +11355,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
         s.join_condition.reset();
         rewrote_left_unnest_on = true;
       }
-    }
+    });
     if (rewrote_left_unnest_on) {
       sel.SetSources(std::move(unnest_srcs));
       clear_plan_cache_candidate();
@@ -11127,7 +11376,8 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
           for (const auto& [wn, _] : st.WithQueries()) {
             sub_rels.insert(AsciiToLower(wn));
           }
-          for (const SelSrc& ss : st.Sources()) {
+          for (const SelSrc* leaf : LeafSources(st)) {
+            const SelSrc& ss = *leaf;
             if (!ss.alias.empty()) {
               sub_rels.insert(AsciiToLower(ss.alias));
             } else if (!ss.table.empty()) {
@@ -11207,18 +11457,13 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
           for (const auto& t : st.OrderBy()) {
             check_expr(t.expression);
           }
-          for (const SelSrc& ss : st.Sources()) {
+          sr::ForEachSource(st.Sources(), [&](const SelSrc& ss) {
             check_expr(ss.unnest);
             check_expr(ss.join_condition);
-            if (ss.query) {
-              self_s(self_s, *ss.query);
-            }
-          }
-          for (const auto& br : st.UnionAll()) {
-            if (br) {
-              self_s(self_s, *br);
-            }
-          }
+          });
+          sr::ForEachDirectChildStatement(
+              st, /*include_with=*/true,
+              [&](const SelStmt& child) { self_s(self_s, child); });
         };
         check_stmt(check_stmt, *s.query);
         if (!correlated) {
@@ -11226,64 +11471,42 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
           cleared_uncorr_lat = true;
         }
       }
-      if (!s.alias.empty()) {
-        prev_rels.insert(AsciiToLower(s.alias));
-      } else if (!s.table.empty()) {
-        prev_rels.insert(AsciiToLower(s.table));
-      }
-      if (!s.table.empty()) {
-        if (auto tbl = ctx.GetTable(s.table); tbl.HasValue() && tbl.Value()) {
-          const Schema& sc = tbl.Value()->GetSchema();
-          for (slot_t c = 0; c < sc.ColumnCount(); ++c) {
-            prev_cols.insert(AsciiToLower(sc.GetColumn(c).Name().name));
+      sr::ForEachSource({s}, [&](const SelSrc& prev) {
+        if (!prev.alias.empty()) {
+          prev_rels.insert(AsciiToLower(prev.alias));
+        } else if (!prev.table.empty()) {
+          prev_rels.insert(AsciiToLower(prev.table));
+        }
+        if (!prev.table.empty()) {
+          if (auto tbl = ctx.GetTable(prev.table);
+              tbl.HasValue() && tbl.Value()) {
+            const Schema& sc = tbl.Value()->GetSchema();
+            for (slot_t c = 0; c < sc.ColumnCount(); ++c) {
+              prev_cols.insert(AsciiToLower(sc.GetColumn(c).Name().name));
+            }
           }
         }
-      }
-      if (s.query) {
-        for (const NamedExpr& ne : s.query->SelectList()) {
-          if (!ne.name.empty()) {
-            prev_cols.insert(AsciiToLower(ne.name));
+        if (prev.unnest) {
+          prev_cols.insert(
+              AsciiToLower(prev.alias.empty() ? "unnest" : prev.alias));
+          if (!prev.offset_alias.empty()) {
+            prev_cols.insert(AsciiToLower(prev.offset_alias));
           }
         }
-      }
+        if (prev.query) {
+          for (const NamedExpr& ne : prev.query->SelectList()) {
+            if (!ne.name.empty()) {
+              prev_cols.insert(AsciiToLower(ne.name));
+            }
+          }
+        }
+      });
     }
     if (cleared_uncorr_lat) {
       sel.SetSources(std::move(lat_srcs));
       clear_plan_cache_candidate();
     }
   }
-  bool has_unnest = rg::any_of(sel.Sources(), [](const SelSrc& s) {
-    return static_cast<bool>(s.unnest);
-  });
-  const bool has_lateral =
-      rg::any_of(sel.Sources(), [](const SelSrc& s) { return s.is_lateral; });
-  const bool has_recursive_cte =
-      rg::any_of(sel.WithQueries(),
-                 [&](const auto& kv) { return sel.IsRecursiveWith(kv.first); });
-  const auto compute_unnest_join_needs_relational =
-      [](bool any_unnest, const vector<SelSrc>& sources) {
-        return any_unnest && rg::any_of(sources, [](const SelSrc& s) {
-                 if (s.unnest && s.join_type == JT::kLeft &&
-                     s.join_condition == nullptr && s.using_columns.empty() &&
-                     !s.from_nested_join) {
-                   return false;
-                 }
-                 return IsOuterJoinType(s.join_type) || s.from_nested_join ||
-                        !s.using_columns.empty();
-               });
-      };
-  bool unnest_join_needs_relational =
-      compute_unnest_join_needs_relational(has_unnest, sel.Sources());
-  const bool lateral_or_rec_needs_relational =
-      (has_lateral || has_recursive_cte) &&
-      rg::any_of(sel.Sources(), [](const SelSrc& s) {
-        if (s.is_lateral && s.query && !s.from_nested_join &&
-            s.using_columns.empty()) {
-          return false;
-        }
-        return IsOuterJoinType(s.join_type) || !s.using_columns.empty() ||
-               s.from_nested_join || s.join_condition != nullptr;
-      });
   const bool simple_count_star = [&] {
     if (derived_plan_out != nullptr || sel.Sources().size() != 1 ||
         sel.SelectList().empty()) {
@@ -13570,14 +13793,15 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       }
       return named_any;
     };
+    const bool has_dependent_source =
+        rg::any_of(LeafSources(sel), IsDependentSource);
     const auto plan_derived = [&](auto& self, vector<SelSrc>* srcs) -> bool {
       bool changed = false;
       for (SelSrc& s : *srcs) {
         changed |= self(self, &s.nested_sources);
         // ExecuteUnnestSelect scans base tables itself and cannot sample them.
         if (s.sample.has_value() && !s.query && !s.table.empty() &&
-            !s.vector_search.has_value() && (has_unnest || has_lateral) &&
-            !unnest_join_needs_relational) {
+            !s.vector_search.has_value() && has_dependent_source) {
           auto scan = make_shared<SelStmt>();
           SelSrc sampled;
           sampled.table = s.table;
@@ -13626,23 +13850,39 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
     if (plan_derived(plan_derived, &planned_srcs) || named_any) {
       sel.SetSources(std::move(planned_srcs));
     }
-    // Lift uncorrelated UNNEST sources with outer/USING joins into derived
-    // UnnestPlan nodes so Cascades + USING rewrite handles LEFT/RIGHT/FULL
-    // array joins natively.
-    if (unnest_join_needs_relational) {
+    // An uncorrelated UNNEST under an outer or USING join is a relation of its
+    // own; lift it so every join type applies to it.
+    bool lift_unnest = false;
+    sr::ForEachSource(sel.Sources(), [&](const SelSrc& s) {
+      lift_unnest |= !s.using_columns.empty() || IsRightOrFull(s.join_type) ||
+                     (s.join_type == JT::kLeft &&
+                      (!s.unnest || s.join_condition != nullptr));
+    });
+    if (lift_unnest) {
       vector<SelSrc> u_srcs = sel.Sources();
       bool lifted_any_unnest = false;
-      for (size_t ui = 0; ui < u_srcs.size(); ++ui) {
-        SelSrc& s = u_srcs[ui];
-        if (!s.unnest || s.from_nested_join ||
-            !s.unnest->TouchedColumns().empty()) {
-          continue;
+      size_t ui = 0;
+      sr::ForEachSource(u_srcs, [&](const SelSrc& src) {
+        const size_t index = ui++;
+        // A LEFT JOIN without ON has no predicate an ordinary join could
+        // carry, and a subquery may be correlated; both stay dependent unless
+        // the join type rules that out.
+        const bool dependent_form =
+            !IsRightOrFull(src.join_type) && src.using_columns.empty() &&
+            src.unnest &&
+            (rd::ContainsQuery(src.unnest) ||
+             (src.join_type == JT::kLeft && !src.join_condition));
+        if (!src.unnest || !src.unnest->TouchedColumns().empty() ||
+            dependent_form) {
+          return;
         }
-        const string col_alias =
-            s.alias.empty() ? ("__tinylamb_unnest_" + to_string(ui)) : s.alias;
+        SelSrc& s = const_cast<SelSrc&>(src);
+        const string col_alias = s.alias.empty()
+                                     ? ("__tinylamb_unnest_" + to_string(index))
+                                     : s.alias;
         string eff = col_alias;
         if (derived_plans.contains(eff)) {
-          eff = col_alias + "__" + to_string(ui);
+          eff = col_alias + "__" + to_string(index);
         }
         SelSrc shape_src = s;
         shape_src.alias = col_alias;
@@ -13657,14 +13897,9 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
         s.unnest = nullptr;
         s.offset_alias.clear();
         lifted_any_unnest = true;
-      }
+      });
       if (lifted_any_unnest) {
         sel.SetSources(std::move(u_srcs));
-        has_unnest = rg::any_of(sel.Sources(), [](const SelSrc& s) {
-          return static_cast<bool>(s.unnest);
-        });
-        unnest_join_needs_relational =
-            compute_unnest_join_needs_relational(has_unnest, sel.Sources());
         clear_plan_cache_candidate();
       }
     }
@@ -13678,17 +13913,10 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
              (!s.nested_sources.empty() && self(self, s.nested_sources));
     });
   };
-  auto has_unnest_or_lateral = [](auto& self,
-                                  const vector<SelSrc>& list) -> bool {
-    return rg::any_of(list, [&](const SelSrc& s) {
-      return s.unnest || s.is_lateral ||
-             (!s.nested_sources.empty() && self(self, s.nested_sources));
-    });
-  };
-  if (has_any_using(has_any_using, sel.Sources()) &&
-      !has_unnest_or_lateral(has_unnest_or_lateral, sel.Sources())) {
+  if (has_any_using(has_any_using, sel.Sources())) {
     vector<SelSrc> srcs = sel.Sources();
     vector<shared_ptr<Table>> holders;
+    std::deque<Schema> dependent_schemas;
     const auto find_col_in_schema = [](const Schema& sc,
                                        const string& name) -> optional<string> {
       for (size_t c = 0; c < sc.ColumnCount(); ++c) {
@@ -13712,6 +13940,11 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
           if (!self(self, list[i].nested_sources, &parts[i])) {
             return false;
           }
+        } else if (IsDependentSource(&list[i])) {
+          parts[i].leaves.emplace_back(
+              DependentSourceName(list[i]),
+              &dependent_schemas.emplace_back(
+                  DependentSourceSchema(list[i], ctx)));
         } else {
           holders.emplace_back();
           const Schema* sc = ResolveSourceSchema(
@@ -13742,6 +13975,24 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
         return nullptr;
       };
       for (size_t i = 1; i < list.size(); ++i) {
+        if (IsDependentSource(&list[i]) && !coalesced.empty()) {
+          // A bare merged column names the merge of the joins before it.
+          const OuterCapture merged = [&](const CN& c, Expr* bound) {
+            const auto it = c.schema.empty()
+                                ? coalesced.find(AsciiToLower(c.name))
+                                : coalesced.end();
+            if (it == coalesced.end()) {
+              return false;
+            }
+            *bound = it->second;
+            return true;
+          };
+          SelStmt scope;
+          scope.SetSources({list[i]});
+          BindOuterScopeInStatement(ctx, &scope, merged, {}, {},
+                                    &inherited_shared_ctes_);
+          list[i] = scope.Sources().front();
+        }
         if (list[i].using_columns.empty()) {
           for (const auto& [k, ex] : parts[i].coalesced) {
             if (!coalesced.contains(k)) {
@@ -14300,18 +14551,27 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
   const bool has_plain_cte = rg::any_of(sel.WithQueries(), [&](const auto& kv) {
     return !sel.IsRecursiveWith(kv.first);
   });
-  const bool pure_recursive = !sel.WithQueries().empty() && has_recursive_cte &&
-                              !has_plain_cte && !touches_query;
-  if ((has_unnest || has_lateral || pure_recursive) &&
-      !unnest_join_needs_relational && !lateral_or_rec_needs_relational) {
+  const bool has_dependent_source =
+      rg::any_of(LeafSources(sel), IsDependentSource);
+  const bool pure_recursive =
+      !sel.WithQueries().empty() && !has_plain_cte && !touches_query &&
+      rg::none_of(sel.Sources(), [](const SelSrc& s) {
+        return IsOuterJoinType(s.join_type) || !s.using_columns.empty() ||
+               s.from_nested_join || s.join_condition != nullptr;
+      });
+  if (has_dependent_source || pure_recursive) {
     StatusOr<Executor> unnest_exec =
         ExecuteUnnestSelect(sel, ctx, derived_plans, derived_plan_out);
     if (unnest_exec.HasValue()) {
       return unnest_exec;
     }
-    if (unnest_exec.GetStatus() != Status::kNotImplemented) {
-      last_error_ = StrOf(unnest_exec.GetStatus());
-      return unnest_exec.GetStatus();
+    const Status st = unnest_exec.GetStatus();
+    // No other route evaluates a dependent source.
+    if (has_dependent_source || st.GetCode() != SC::kNotImplemented) {
+      if (!st.GetMessage().empty() || last_error_.empty()) {
+        last_error_ = StrOf(st);
+      }
+      return st;
     }
   }
   if (!sel.GroupBy().empty() || sel.Having() != nullptr || sel.IsGroupAll() ||

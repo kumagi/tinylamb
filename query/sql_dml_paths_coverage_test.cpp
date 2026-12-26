@@ -1016,4 +1016,186 @@ TEST_F(ParenthesizedJoinScopeTest, SubqueryCorrelatesFromNestedOnCondition) {
   });
 }
 
+class UnnestJoinRoutingTest : public IntegerRowsTest {
+ protected:
+  void SetUp() override {
+    SqlDmlPathsCoverageTest::SetUp();
+    if (IsSkipped()) {
+      return;
+    }
+    Query("CREATE TABLE f (id INT64)");
+    Query("INSERT INTO f VALUES (1), (2), (3)");
+    Query("CREATE TABLE b (id INT64, arr ARRAY<INT64>)");
+    Query("INSERT INTO b VALUES (1, [10, 20]), (2, [5]), (4, [])");
+  }
+};
+
+TEST_F(UnnestJoinRoutingTest, OuterJoinsKeepTheirPlaceAroundUnnest) {
+  ExpectAll({
+      {"WITH c AS (SELECT 1 AS id, [10, 20] AS arr) SELECT f.id, x FROM f "
+       "LEFT JOIN c AS a ON f.id = a.id, UNNEST(a.arr) AS x ORDER BY x",
+       "1,10;1,20"},
+      {"WITH c AS (SELECT 1 AS id, [10, 20] AS arr) SELECT f.id, x FROM f "
+       "LEFT JOIN c AS a ON f.id = a.id LEFT JOIN UNNEST(a.arr) AS x "
+       "ORDER BY 1, 2",
+       "1,10;1,20;2,NULL;3,NULL"},
+      {"SELECT b.id, x FROM f RIGHT JOIN b ON f.id = b.id "
+       "LEFT JOIN UNNEST(b.arr) AS x ORDER BY 1, 2",
+       "1,10;1,20;2,5;4,NULL"},
+      {"SELECT b.id, x, f.id FROM b CROSS JOIN UNNEST(b.arr) x "
+       "FULL JOIN f ON f.id * 10 = x ORDER BY 1, 2, 3",
+       "NULL,NULL,3;1,10,1;1,20,2;2,5,NULL"},
+      // The ON condition picks elements before NULL extension.
+      {"SELECT f.id, x FROM f LEFT JOIN b ON f.id = b.id "
+       "LEFT JOIN UNNEST(b.arr) AS x ON x > 5 ORDER BY 1, 2",
+       "1,10;1,20;2,NULL;3,NULL"},
+      {"SELECT f.id, b.id, x FROM f "
+       "LEFT JOIN (b JOIN UNNEST(b.arr) x ON x > 5) ON f.id = b.id "
+       "ORDER BY 1, 2, 3",
+       "1,1,10;1,1,20;2,NULL,NULL;3,NULL,NULL"},
+      {"SELECT f.id, x FROM f LEFT JOIN b ON f.id = b.id "
+       "LEFT JOIN UNNEST(CAST([] AS ARRAY<INT64>)) x ORDER BY 1",
+       "1,NULL;2,NULL;3,NULL"},
+      {"SELECT f.id, COUNT(x) FROM f LEFT JOIN b ON f.id = b.id "
+       "LEFT JOIN UNNEST(b.arr) x GROUP BY f.id ORDER BY 1",
+       "1,2;2,1;3,0"},
+      {"SELECT f.id, x FROM f LEFT JOIN b TABLESAMPLE BERNOULLI (100 PERCENT) "
+       "ON f.id = b.id, UNNEST(b.arr) x ORDER BY x",
+       "2,5;1,10;1,20"},
+  });
+}
+
+TEST_F(UnnestJoinRoutingTest, JoinedLateralAndRecursiveSourcesAreRouted) {
+  const std::string r =
+      "WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r "
+      "WHERE n < 3) ";
+  ExpectAll({
+      {"SELECT f.id, x, l.y FROM f JOIN (b JOIN UNNEST(b.arr) x) "
+       "ON f.id = b.id, LATERAL (SELECT f.id + x AS y) l ORDER BY x",
+       "2,5,7;1,10,11;1,20,21"},
+      {"SELECT f.id, l.y FROM f INNER JOIN b ON f.id = b.id, "
+       "LATERAL (SELECT f.id + b.id AS y) AS l ORDER BY 1",
+       "1,2;2,4"},
+      {"WITH c AS (SELECT id FROM b) SELECT f.id, l.n FROM f "
+       "JOIN b ON f.id = b.id, "
+       "LATERAL (SELECT COUNT(*) AS n FROM c WHERE c.id >= f.id) l ORDER BY 1",
+       "1,3;2,2"},
+      {"SELECT x, l.y FROM f JOIN b ON f.id = b.id, UNNEST(b.arr) x, "
+       "LATERAL (SELECT x * f.id AS y) l ORDER BY x",
+       "5,10;10,10;20,20"},
+      {r + "SELECT r.n, x FROM r JOIN b ON r.n = b.id, UNNEST(b.arr) AS x "
+           "ORDER BY 1, 2",
+       "1,10;1,20;2,5"},
+      {r + "SELECT r.n, x FROM r LEFT JOIN b ON r.n = b.id "
+           "LEFT JOIN UNNEST(b.arr) AS x ORDER BY 1, 2",
+       "1,10;1,20;2,5;3,NULL"},
+  });
+}
+
+TEST_F(UnnestJoinRoutingTest, UsingJoinsMergeColumnsBesideUnnest) {
+  ExpectAll({
+      {"SELECT id, x FROM f JOIN b USING (id), UNNEST(b.arr) x ORDER BY 1, 2",
+       "1,10;1,20;2,5"},
+      {"SELECT * EXCEPT (arr) FROM f JOIN b ON f.id = b.id, UNNEST(b.arr) x "
+       "ORDER BY x",
+       "2,2,5;1,1,10;1,1,20"},
+      {"SELECT id, x FROM f FULL JOIN b USING (id), UNNEST([id, id + 1]) x "
+       "ORDER BY 1, 2",
+       "1,1;1,2;2,2;2,3;3,3;3,4;4,4;4,5"},
+      {"SELECT id, l.y FROM f JOIN b USING (id), "
+       "LATERAL (SELECT id * 7 AS y) l ORDER BY 1",
+       "1,7;2,14"},
+  });
+}
+
+TEST_F(UnnestJoinRoutingTest, StarExpandsOnlyItsOwnRelation) {
+  ExpectAll({
+      {"SELECT f.*, x + 1 AS y FROM f, UNNEST([f.id * 10]) x ORDER BY x",
+       "1,11;2,21;3,31"},
+      {"SELECT * EXCEPT (id) FROM f, UNNEST([f.id * 10]) x ORDER BY x",
+       "10;20;30"},
+      {"SELECT f.id * 2, * FROM f, UNNEST([f.id * 10]) x ORDER BY x",
+       "2,1,10;4,2,20;6,3,30"},
+  });
+}
+
+TEST_F(UnnestJoinRoutingTest, WindowClausesKeepSourceQualifiers) {
+  ExpectAll({
+      {"WITH c AS (SELECT id, arr FROM b) SELECT c.id, x, "
+       "ROW_NUMBER() OVER (ORDER BY x) AS rn FROM c, UNNEST(c.arr) x "
+       "ORDER BY x",
+       "2,5,1;1,10,2;1,20,3"},
+      // The CTE shadows the table it reads.
+      {"WITH b AS (SELECT id + 100 AS id, arr FROM b) SELECT b.id, x, "
+       "ROW_NUMBER() OVER (ORDER BY x) AS rn FROM b, UNNEST(b.arr) x "
+       "ORDER BY rn",
+       "102,5,1;101,10,2;101,20,3"},
+      {"SELECT b.id, x, ROW_NUMBER() OVER (ORDER BY x) AS rn "
+       "FROM b, UNNEST(b.arr) x ORDER BY b.id, x",
+       "1,10,2;1,20,3;2,5,1"},
+      // Both relations expose `id`.
+      {"SELECT f.id, b.id, x, "
+       "ROW_NUMBER() OVER (PARTITION BY f.id ORDER BY b.id, x) AS rn "
+       "FROM f, b, UNNEST(b.arr) x WHERE f.id < 3 "
+       "QUALIFY rn >= 2 ORDER BY f.id, b.id, x",
+       "1,1,20,2;1,2,5,3;2,1,20,2;2,2,5,3"},
+      {"SELECT * EXCEPT (arr), ROW_NUMBER() OVER (ORDER BY f.id, x) AS rn "
+       "FROM f JOIN b ON f.id = b.id, UNNEST(b.arr) x ORDER BY rn",
+       "1,1,10,1;1,1,20,2;2,2,5,3"},
+      // An alias that swaps two columns must not capture a qualified one.
+      {"SELECT b.id AS x, x AS id, ROW_NUMBER() OVER (ORDER BY x) AS rn "
+       "FROM b, UNNEST(b.arr) x ORDER BY b.id, rn",
+       "1,10,2;1,20,3;2,5,1"},
+      {"SELECT b.id, x FROM b, UNNEST(b.arr) x "
+       "QUALIFY ROW_NUMBER() OVER (PARTITION BY b.id ORDER BY x DESC) = 1 "
+       "ORDER BY b.id",
+       "1,20;2,5"},
+      {"WITH c AS (SELECT id, arr FROM b) SELECT DISTINCT ON (c.id) c.id, x "
+       "FROM c, UNNEST(c.arr) x ORDER BY c.id, x DESC",
+       "1,20;2,5"},
+      {"SELECT DISTINCT ON (f.id, b.id) f.id, b.id, x FROM f, b, "
+       "UNNEST(b.arr) x WHERE f.id = 1 ORDER BY f.id, b.id, x",
+       "1,1,10;1,2,5"},
+      {"SELECT b.id, (SELECT MAX(f.id) FROM f WHERE f.id <= b.id) AS m, "
+       "RANK() OVER (ORDER BY b.id) AS r FROM b, UNNEST(b.arr) x "
+       "ORDER BY b.id",
+       "1,1,1;1,1,1;2,2,3"},
+      {"SELECT b.id, SUM(x), RANK() OVER (ORDER BY SUM(x)) FROM b, "
+       "UNNEST(b.arr) x GROUP BY b.id ORDER BY b.id",
+       "1,30,2;2,5,1"},
+      // Unaliased UNNESTs share one name nobody can refer to.
+      {"SELECT f.id, ROW_NUMBER() OVER (ORDER BY f.id) AS rn "
+       "FROM f, UNNEST([7]), UNNEST([8]) ORDER BY rn",
+       "1,1;2,2;3,3"},
+      {"SELECT t.id, t.rn FROM (SELECT b.id, ROW_NUMBER() OVER (ORDER BY x) "
+       "AS rn FROM b, UNNEST(b.arr) x) t WHERE t.rn > 1 ORDER BY t.rn",
+       "1,2;1,3"},
+  });
+  EXPECT_NE(ErrorOf("SELECT id, ROW_NUMBER() OVER (ORDER BY x) "
+                    "FROM f, b, UNNEST(b.arr) x")
+                .find("ambiguous column id"),
+            std::string::npos);
+  SqlEngine engine(*database_);
+  RunSql(&engine, context_.get(),
+         "SELECT b.id, x + 1, ROW_NUMBER() OVER (ORDER BY x) AS rn "
+         "FROM b, UNNEST(b.arr) x");
+  const std::vector<std::string> windowed = engine.ResultColumnNames();
+  RunSql(&engine, context_.get(),
+         "SELECT b.id, x + 1, 1 AS rn FROM b, UNNEST(b.arr) x");
+  EXPECT_EQ(windowed, engine.ResultColumnNames());
+}
+
+TEST_F(UnnestJoinRoutingTest, UnsupportedShapesNameTheReason) {
+  for (const std::string& sql :
+       {"SELECT f.id FROM f JOIN (UNNEST([f.id]) u JOIN b ON b.id = u) "
+        "ON f.id = u",
+        "SELECT f.id FROM f LEFT JOIN b ON f.id = b.nosuch, UNNEST(b.arr) x",
+        "SELECT f.id, nosuch FROM f LEFT JOIN b ON f.id = b.id, "
+        "UNNEST(b.arr) x"}) {
+    const std::string error = ErrorOf(sql);
+    EXPECT_FALSE(error.empty()) << sql;
+    EXPECT_EQ(error.find("table  not found"), std::string::npos) << sql;
+  }
+}
+
 }  // namespace tinylamb
