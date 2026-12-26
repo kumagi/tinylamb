@@ -1684,6 +1684,11 @@ class CodegenBuilder {
   bool EmitSingleGroupAgg(span<const JitGroupAggSpec> specs,
                           const AggStateLayout& layout, string_view fn_name,
                           unsigned simd_width);
+  Val* EmitRowAtomicLazySums(span<const JitGroupAggSpec> specs,
+                             const AggStateLayout& layout,
+                             span<const size_t> lazy, Val* count, bool is_entry,
+                             bool has_fallback, vector<const Val*>* in_bases,
+                             vector<const Val*>* miss_bases);
   LFn* OpenGroupAggFn(string_view name, size_t desc_bytes,
                       const AggStateLayout& layout, bool has_exact_sum,
                       bool other_writes, bool prefetches);

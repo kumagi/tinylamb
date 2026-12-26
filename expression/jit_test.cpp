@@ -26787,7 +26787,7 @@ TEST(JitTest, WideGroupAggTileSplitLazyRollbackAndDenseTile) {
 // row, or with `offset + i` for expression outputs (`logical`), with and
 // without a selection vector, and must keep already-promoted groups inside the
 // kernel instead of bailing per row.
-TEST(JitTest, WideDenseKeyExactGroupsMatchOracle) {
+TEST(JitTest, WideGroupAggExactGroupsMatchOracle) {
   if (!JitInt64Kernels::Available()) GTEST_SKIP();
   const ScopedEnvVar sync("TINYLAMB_JIT_SYNC", "1");
   using Agg = JitStageAggKind;
@@ -26798,6 +26798,11 @@ TEST(JitTest, WideDenseKeyExactGroupsMatchOracle) {
                            .nullable = nullable,
                            .logical = logical,
                            .lazy_exact_f64 = true};
+  };
+  auto avg = [&](bool logical, bool nullable) {
+    JitGroupAggSpec s = sum(logical, nullable);
+    s.needs_count = true;
+    return s;
   };
   const JitGroupAggSpec star{.kind = Agg::kCountStar, .needs_count = true};
   const JitGroupAggSpec isum{.kind = Agg::kSumInt64,
@@ -26819,6 +26824,19 @@ TEST(JitTest, WideDenseKeyExactGroupsMatchOracle) {
       {sum(false, true), isum_col, isum_col, star, isum_col, isum_col},
       {isum_col, sum(false, true), sum(false, false), isum_col,
        sum(false, true), sum(false, true)},
+      // More lazy sums than the undo log covers, differing in nullability,
+      // counts, and expression inputs, alone and between other aggregates.
+      {sum(false, true), sum(false, false), sum(false, true), sum(false, true),
+       sum(false, false)},
+      {avg(false, true), avg(true, true), avg(false, false), avg(false, true),
+       avg(true, false), avg(false, true)},
+      {isum_col, avg(false, true), sum(false, true), star, sum(false, false),
+       sum(true, true), isum_col, avg(false, false), sum(false, true)},
+      {sum(false, true), sum(false, true), sum(true, false), sum(false, true),
+       avg(false, true), sum(false, false), star, sum(false, true),
+       sum(true, true), isum_col, avg(false, true), sum(false, true)},
+      {sum(false, true), sum(false, true), fmin, sum(false, false),
+       sum(false, true), sum(false, true), isum_col, star},
   };
   constexpr size_t kGroups = 300;  // Above the SoA group limit.
   constexpr size_t kPhys = 6000;
@@ -26855,8 +26873,11 @@ TEST(JitTest, WideDenseKeyExactGroupsMatchOracle) {
       vp[a] = vals[a].data();
       np[a] = specs[a].nullable ? nulls[a].data() : nullptr;
     }
-    for (const bool selected : {false, true}) {
-      SCOPED_TRACE(testing::Message() << "na=" << na << " sel=" << selected);
+    for (const auto [selected, by_gid] :
+         {std::pair{false, false}, std::pair{true, false},
+          std::pair{false, true}, std::pair{true, true}}) {
+      SCOPED_TRACE(testing::Message() << "na=" << na << " sel=" << selected
+                                      << " by_gid=" << by_gid);
       const auto kern = JitInt64Kernels::CompileGroupedAggStage(specs);
       ASSERT_TRUE(kern);
       const auto& layout = kern->AggLayout();
@@ -26867,8 +26888,14 @@ TEST(JitTest, WideDenseKeyExactGroupsMatchOracle) {
       std::vector<int64_t> want_rows(kGroups * na, 0);
       std::vector<double> want_min(kGroups * na,
                                    std::numeric_limits<double>::infinity());
-      auto phys = [&](size_t i) {
+      auto phys = [&, selected = selected](size_t i) {
         return selected ? size_t{sel[kOffset + i]} : kOffset + i;
+      };
+      // Without the dense lookup every row has a group.
+      auto key_at = [&, by_gid = by_gid](size_t i) {
+        const int64_t key = keys[phys(i)];
+        const auto groups = static_cast<int64_t>(kGroups);
+        return by_gid ? (key + groups) % groups : key;
       };
       auto row_of = [&](size_t a, size_t i) {
         return specs[a].logical ? kOffset + i : phys(i);
@@ -26878,6 +26905,9 @@ TEST(JitTest, WideDenseKeyExactGroupsMatchOracle) {
       };
       const size_t n = (selected ? sel.size() : kPhys) - kOffset;
       ASSERT_FALSE(layout.any_tag);
+      std::vector<uint32_t> gids(by_gid ? n : 0);
+      for (size_t i = 0; i < gids.size(); ++i)
+        gids[i] = static_cast<uint32_t>(key_at(i));
       auto is_exact = [&](size_t g, size_t a) {
         return AggStateLayout::TestBit(st.Group(g), layout.exact_offset,
                                        layout.fields[a].exact_bit);
@@ -26885,7 +26915,7 @@ TEST(JitTest, WideDenseKeyExactGroupsMatchOracle) {
       // Applies one bailed row the way the sink does: every SUM(DOUBLE) of the
       // row is promoted.
       auto apply_row = [&](size_t i) {
-        const auto g = static_cast<size_t>(keys[phys(i)]);
+        const auto g = static_cast<size_t>(key_at(i));
         for (size_t a = 0; a < na; ++a) {
           const auto& f = layout.fields[a];
           uint8_t* rec = st.Group(g);
@@ -26912,6 +26942,7 @@ TEST(JitTest, WideDenseKeyExactGroupsMatchOracle) {
             st.SetValue(g, a, v);
           }
           st.SetNonEmpty(g, a);
+          if (f.has_count) st.SetCount(g, a, st.Count(g, a) + 1);
         }
       };
       std::vector<uint16_t> miss(kPhys);
@@ -26922,13 +26953,17 @@ TEST(JitTest, WideDenseKeyExactGroupsMatchOracle) {
         size_t misses = 0;
         while (pos < n) {
           JitInt64Kernels::GroupedAggStageArgs args{};
-          args.dense_keys = keys.data();
-          args.dense_gids = dense_gids.data();
-          args.dense_base = 0;
-          args.dense_span = kGroups;
-          args.miss_rows = miss.data();
-          args.miss_cap = static_cast<uint32_t>(miss.size());
-          args.miss_count = &miss_cnt;
+          if (by_gid) {
+            args.gids = gids.data() + pos;
+          } else {
+            args.dense_keys = keys.data();
+            args.dense_gids = dense_gids.data();
+            args.dense_base = 0;
+            args.dense_span = kGroups;
+            args.miss_rows = miss.data();
+            args.miss_cap = static_cast<uint32_t>(miss.size());
+            args.miss_count = &miss_cnt;
+          }
           args.col_vals = vp.data();
           args.col_nulls = np.data();
           args.mapping = selected ? sel.data() : nullptr;
@@ -26939,7 +26974,7 @@ TEST(JitTest, WideDenseKeyExactGroupsMatchOracle) {
           const size_t done = kern->RunGroupedAggStage(args);
           ASSERT_LE(done, args.count);
           for (uint32_t m = 0; m < miss_cnt; ++m) {
-            const int64_t key = keys[phys(pos + miss[m])];
+            const int64_t key = key_at(pos + miss[m]);
             if (key < 0 || key >= static_cast<int64_t>(kGroups)) {
               ++misses;
             } else {
@@ -26954,7 +26989,7 @@ TEST(JitTest, WideDenseKeyExactGroupsMatchOracle) {
         }
         size_t want_misses = 0;
         for (size_t i = 0; i < n; ++i) {
-          const int64_t key = keys[phys(i)];
+          const int64_t key = key_at(i);
           if (key < 0 || key >= static_cast<int64_t>(kGroups)) {
             ++want_misses;
             continue;
@@ -26988,6 +27023,9 @@ TEST(JitTest, WideDenseKeyExactGroupsMatchOracle) {
           const size_t w = g * na + a;
           SCOPED_TRACE(testing::Message() << "g=" << g << " a=" << a);
           ASSERT_EQ(st.NonEmpty(g, a), want_rows[w] > 0);
+          if (layout.fields[a].has_count) {
+            ASSERT_EQ(st.Count(g, a), want_rows[w]);
+          }
           if (want_rows[w] == 0) continue;
           switch (specs[a].kind) {
             case Agg::kCountStar:

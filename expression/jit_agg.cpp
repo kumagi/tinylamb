@@ -353,6 +353,342 @@ bool CodegenBuilder::EmitGroupedAggSoa(span<const JitGroupAggSpec> specs,
   return true;
 }
 
+namespace {
+// Adds `raw` to the promoted sum stored at `value_ptr` without inlining the
+// digit loop; `TinylambExactAddBits` is `preserve_mostcc`.
+void EmitColdExactAdd(IrUnit& u, Val* value_ptr, Val* raw) {
+  Val* ok =
+      EmitCallExactAddBits(u, u.Load(u.ptr, value_ptr), raw, /*cold=*/true);
+  EmitIfThen(
+      u, u.Eq(ok, u.I64(0)), "allocation_failed",
+      [&] { Ret(u, u.I64(UINT64_MAX)); }, u.UnlikelyWeights());
+}
+
+void EmitPrefetchRecord(IrUnit& u, const AggRecordIr& rec) {
+  EmitPrefetch(u, rec.rec, true, 3);
+  if (rec.layout.record_bytes > 64)
+    EmitPrefetch(u, rec.At(rec.layout.record_bytes - 1), true, 3);
+}
+
+// Reads a `GroupAggDesc` word that only a cold path of a row loop needs.
+// Volatile keeps LICM from hoisting it, which would cost the hot path a
+// register or a spill slot.
+Val* EmitColdDescWord(IrUnit& u, Val* desc, Ty* ty, uint64_t word) {
+  auto* v = u.LoadAt(ty, desc, u.I64(word));
+  v->setVolatile(true);
+  return v;
+}
+
+// Queues the untouched tile row `row` for the caller's scalar path and branches
+// to `next`; continues in a new block when there is no fallback list or it is
+// full. Returns the list pointer.
+Val* EmitQueueRejectedRow(IrUnit& u, LFn* fn, Val* desc, Val* row, BB* next) {
+  BB* queue = u.BB(fn, "reject.q");
+  BB* push = u.BB(fn, "reject.push");
+  BB* stop = u.BB(fn, "reject.stop");
+  Val* list = EmitColdDescWord(u, desc, u.ptr, 8);
+  CBr(u, IsNullP(u, list), stop, queue);
+  SetIP(u, queue);
+  Val* used = u.Load(u.i64, list);
+  CBr(u, u.Ult(used, u.I64(JitInt64Kernels::Impl::kMaxFallbackRows)), push,
+      stop, u.LikelyWeights());
+  SetIP(u, push);
+  Val* slot = u.Add(used, u.I64(1));
+  u.StoreAt(u.i64, row, list, slot);
+  u.Store(slot, list);
+  Br(u, next);
+  SetIP(u, stop);
+  return list;
+}
+
+// Longest lazy list whose per-row steps are emitted straight-line.
+constexpr size_t kMaxUnrolledLazySums = 8;
+}  // namespace
+
+// Row-atomic pass for a list with more lazily exact SUM(DOUBLE)s than the undo
+// log covers: applies all of them for each row of `[0, count)`, or none when
+// one cannot stay inline (such a row is queued, or ends the pass). Returns the
+// end of the visited prefix. Each row validates every sum, then commits every
+// sum, reading column pointers where they are used so that they are never all
+// live at once. Already-promoted sums, whose update calls out, come last.
+Val* CodegenBuilder::EmitRowAtomicLazySums(span<const JitGroupAggSpec> specs,
+                                           const AggStateLayout& layout,
+                                           span<const size_t> lazy, Val* count,
+                                           bool is_entry, bool has_fallback,
+                                           vector<const Val*>* in_bases,
+                                           vector<const Val*>* miss_bases) {
+  LFn* fn = CurBB(u)->getParent();
+  Val *gids = fn->getArg(0), *desc = fn->getArg(2), *state_buf = fn->getArg(3);
+  auto desc_word = [&](Ty* ty, uint64_t w) {
+    Val* v = u.LoadAt(ty, desc, u.I64(w));
+    if (ty == u.ptr) in_bases->push_back(v);
+    return v;
+  };
+
+  // A per-sum constant, indexed by the position `j` in `lazy`.
+  struct PerSum {
+    vector<uint64_t> v;
+    Val* table{nullptr};  // null: affine in `j`
+  };
+  auto per_sum = [&](const char* name, auto&& of) {
+    PerSum c;
+    for (const size_t a : lazy) c.v.push_back(of(a));
+    for (size_t j = 2; j < c.v.size(); ++j) {
+      if (c.v[j] - c.v[j - 1U] == c.v[1] - c.v[0]) continue;
+      c.table = EmitConstArrayGlobal<uint64_t>(u, name, c.v);
+      in_bases->push_back(c.table);
+      break;
+    }
+    return c;
+  };
+  auto at = [&](const PerSum& c, Val* j) -> Val* {
+    if (c.table != nullptr) return u.LoadAt(u.i64, c.table, j);
+    return u.Add(u.Mul(j, u.I64(c.v[1] - c.v[0])), u.I64(c.v[0]));
+  };
+  const auto& fields = layout.fields;
+  const PerSum col = per_sum("ga.lz.col", [](size_t a) { return a; });
+  const PerSum value_off =
+      per_sum("ga.lz.val", [&](size_t a) { return fields[a].value_offset; });
+  // A sum without a count aliases its value, which is loaded but not used.
+  const PerSum count_off = per_sum("ga.lz.cnt", [&](size_t a) {
+    return fields[a].has_count ? fields[a].count_offset
+                               : fields[a].value_offset;
+  });
+  const PerSum non_empty_bit =
+      per_sum("ga.lz.ne", [&](size_t a) { return fields[a].non_empty_bit; });
+  auto test_bit = [&](Val* mask, Val* j) {
+    return u.Ne(u.And(u.LShr(mask, j), u.I64(1)), u.I64(0));
+  };
+  // Runs `body(j, state)` for every sum: straight-line while the code stays
+  // small, else as a loop.
+  const bool unrolled = lazy.size() <= kMaxUnrolledLazySums;
+  auto for_each_sum = [&](vector<Val*> state, const char* tag,
+                          auto&& body) -> vector<Val*> {
+    if (unrolled) {
+      for (size_t j = 0; j < lazy.size(); ++j)
+        state = body(static_cast<Val*>(u.I64(j)), state);
+      return state;
+    }
+    return EmitLoopRegion<1U>(
+        fn, u.I64(0), u.I64(lazy.size()), state, tag,
+        [&](Val* j, llvm::ArrayRef<llvm::PHINode*> st) {
+          return body(j, vector<Val*>(st.begin(), st.end()));
+        },
+        /*nuw_step=*/true, /*disable_vec_unroll=*/true);
+  };
+  // The column pointer of sum `j`. Volatile keeps LICM from hoisting all of
+  // them out of the row loop when `j` is a constant.
+  auto load_col_ptr = [&](Val* arr, Val* j) {
+    auto* p = u.LoadAt(u.ptr, arr, at(col, j));
+    p->setVolatile(unrolled);
+    in_bases->push_back(p);
+    return p;
+  };
+  // The sums that satisfy a predicate.
+  struct SumSet {
+    uint64_t mask{0};
+    bool none{true}, all{true};
+  };
+  auto sums_where = [&](auto&& pred) {
+    SumSet set;
+    for (size_t j = 0; j < lazy.size(); ++j) {
+      const bool in = pred(lazy[j]);
+      set.mask |= uint64_t{in} << j;
+      set.none &= !in;
+      set.all &= in;
+    }
+    return set;
+  };
+  auto in_set = [&](const SumSet& set, Val* j) -> Val* {
+    if (set.none) return BFalse(u);
+    return set.all ? static_cast<Val*>(BTrue(u)) : test_bit(u.I64(set.mask), j);
+  };
+  const SumSet nullable =
+      sums_where([&](size_t a) { return specs[a].nullable; });
+  const SumSet logical_in =
+      sums_where([&](size_t a) { return is_entry || specs[a].logical; });
+  const SumSet counted =
+      sums_where([&](size_t a) { return fields[a].has_count; });
+  // Header bits are allocated in list order, so the sums' non-empty bits are
+  // contiguous (and set at once) unless another aggregate or a counted sum sits
+  // between them.
+  const bool dense_bits = counted.none && non_empty_bit.table == nullptr &&
+                          non_empty_bit.v[1] - non_empty_bit.v[0] == 1U;
+  const bool carry_hdr = !dense_bits && !counted.all;
+
+  Val* zero = u.I64(0);
+  Val* vals_arr = desc_word(u.ptr, 0);
+  Val* nulls_arr = nullable.none ? nullptr : desc_word(u.ptr, 1);
+  Val* mapping = logical_in.all ? nullptr : desc_word(u.ptr, 2);
+  Val* offset = desc_word(u.i64, 4);
+  // The row counter starts at `offset`, so neither `offset` nor a separate tile
+  // row stays live: `gids` is rebased and cold exits reload `offset`.
+  auto tile_row = [&](Val* row) {
+    return u.Sub(row, EmitColdDescWord(u, desc, u.i64, 4));
+  };
+  Val* gid_base = Gep(u, u.i32, gids, u.Sub(zero, offset));
+  Val* row_end = u.Add(offset, count);
+  Val* pf_end = nullptr;
+  if (is_entry) {
+    // Prefetch `gids[i + 8]`'s record only when `state_bytes > L2`.
+    Val* can_pf = u.Ne(u.And(desc_word(u.i64, 5), u.I64(2)), zero);
+    pf_end = u.Sel(u.And(can_pf, u.Ult(u.I64(8), count)),
+                   u.Sub(row_end, u.I64(8)), zero);
+  }
+  auto record_of = [&](Val* gid) {
+    return AggRecordIr{
+        u, layout,
+        Gep(u, u.i8, state_buf, u.Mul(gid, u.I64(layout.record_bytes)))};
+  };
+
+  BB* pre = CurBB(u);
+  BB* loop = u.BB(fn, "ga.ul");
+  BB* body = u.BB(fn, "ga.ul.b");
+  BB* reject = u.BB(fn, "reject");
+  BB* latch = u.BB(fn, "ga.ul.n");
+  BB* done = u.BB(fn, "ga.ul.d");
+  Br(u, loop);
+  SetIP(u, loop);
+  auto* logical = u.b.CreatePHI(u.i64, 2, "logical_row");
+  logical->addIncoming(offset, pre);
+  CBr(u, u.Ne(logical, row_end), body, done);
+  SetIP(u, body);
+  Val* physical =
+      mapping == nullptr
+          ? static_cast<Val*>(logical)
+          : u.IfElse(
+                IsNullP(u, mapping), "row", [&]() -> Val* { return logical; },
+                [&] { return PhysicalRow(mapping, logical); });
+  auto row_of = [&](Val* j) -> Val* {
+    if (logical_in.none) return physical;
+    return u.Sel(in_set(logical_in, j), logical, physical);
+  };
+  auto load_gid = [&](Val* row) {
+    return u.Z64(u.LoadAt(u.i32, gid_base, row));
+  };
+  Val* gid = is_entry
+                 ? load_gid(logical)
+                 : u.IfElse(
+                       IsNullP(u, gids), "gid", [&]() -> Val* { return zero; },
+                       [&] { return load_gid(logical); });
+  const AggRecordIr rec = record_of(gid);
+  if (pf_end != nullptr) {
+    EmitIfThen(u, u.Ult(logical, pf_end), "ga.pf", [&] {
+      EmitPrefetchRecord(u, record_of(load_gid(u.Add(logical, u.I64(8)))));
+    });
+  }
+  auto field = [&](const PerSum& off, Val* j) {
+    return Gep(u, u.i8, rec.rec, at(off, j));
+  };
+  auto raw_of = [&](Val* j) {
+    return u.LoadAt(u.i64, load_col_ptr(vals_arr, j), row_of(j));
+  };
+  Val* hdr = rec.Load64(0);
+  Val* exact_bits = u.LShr(hdr, u.I64(fields[lazy[0]].exact_bit));
+  auto count_of = [&](Val* j) -> Val* {
+    return counted.none ? nullptr : u.Load(u.i64, field(count_off, j));
+  };
+  auto is_empty = [&](Val* j, Val* cnt) -> Val* {
+    if (counted.all) return u.Eq(cnt, zero);
+    Val* unset = u.Not(test_bit(hdr, at(non_empty_bit, j)));
+    if (counted.none) return unset;
+    return u.Sel(in_set(counted, j), u.Eq(cnt, zero), unset);
+  };
+  auto not_null = [&](Val* j) -> Val* {
+    return u.Not(IsNull(load_col_ptr(nulls_arr, j), row_of(j)));
+  };
+  auto valid_of = [&](Val* j) -> Val* {
+    if (nullable.none) return BTrue(u);
+    if (nullable.all) return not_null(j);
+    return u.IfElse(
+        in_set(nullable, j), "ga.ul.nn", [&] { return not_null(j); },
+        [&]() -> Val* { return BTrue(u); });
+  };
+  auto stays_inline = [&](Val* j, Val* cnt) -> Val* {
+    Val* raw = raw_of(j);
+    return u.IfElse(
+        is_empty(j, cnt), "ga.ul.e", [&] { return EmitIsFiniteBits(u, raw); },
+        [&] {
+          return EmitInlineSumStep(u, u.Load(u.i64, field(value_off, j)), raw,
+                                   nullptr)
+              .second;
+        });
+  };
+  Val* valid_mask = for_each_sum(
+      {zero}, "ga.ul.p1", [&](Val* j, const vector<Val*>& st) -> vector<Val*> {
+        return {u.IfElse(
+            valid_of(j), "ga.ul.v",
+            [&]() -> Val* {
+              Val* cnt = count_of(j);
+              Val* ok = u.IfElse(
+                  test_bit(exact_bits, j), "ga.ul.x",
+                  [&]() -> Val* { return BTrue(u); },
+                  [&] { return stays_inline(j, cnt); });
+              if (cnt != nullptr) {
+                Val* full =
+                    u.And(in_set(counted, j), u.Eq(cnt, u.I64(U64(kI64Max))));
+                ok = u.And(ok, u.Not(full));
+              }
+              EmitBailIf(fn, u.Not(ok), reject, "ga.ul.ok");
+              return u.Or(st[0], u.Shl(u.I64(1), j));
+            },
+            [&]() -> Val* { return st[0]; })};
+      })[0];
+  BB* commit = u.BB(fn, "ga.ul.p2e");
+  CBr(u, u.Ne(valid_mask, zero), commit, latch);
+  SetIP(u, commit);
+  Val* inline_mask = u.And(valid_mask, u.Not(exact_bits));
+  const auto hdr_out = for_each_sum(
+      carry_hdr ? vector<Val*>{hdr} : vector<Val*>{}, "ga.ul.p2",
+      [&](Val* j, const vector<Val*>& st) -> vector<Val*> {
+        Val* cnt = count_of(j);
+        EmitIfThen(u, test_bit(inline_mask, j), "ga.ul.st", [&] {
+          Ty* f64 = u.b.getDoubleTy();
+          Val* raw = raw_of(j);
+          Val* p = field(value_off, j);
+          Val* sum = u.b.CreateFAdd(u.Load(f64, p), BCast(u, raw, f64));
+          u.Store(u.Sel(is_empty(j, cnt), raw, BCast(u, sum, u.i64)), p);
+        });
+        Val* has_count = in_set(counted, j);
+        Val* valid = test_bit(valid_mask, j);
+        if (cnt != nullptr) {
+          EmitIfThen(u, u.And(valid, has_count), "ga.ul.c", [&] {
+            u.Store(u.Add(cnt, u.I64(1)), field(count_off, j));
+          });
+        }
+        if (!carry_hdr) return {};
+        Val* bit = u.Shl(u.I64(1), at(non_empty_bit, j));
+        return {u.Sel(u.And(valid, u.Not(has_count)), u.Or(st[0], bit), st[0])};
+      });
+  if (dense_bits) {
+    u.Store(u.Or(hdr, u.Shl(valid_mask, u.I64(non_empty_bit.v[0]))), rec.rec);
+  } else if (carry_hdr) {
+    u.Store(hdr_out[0], rec.rec);
+  }
+  Val* exact_mask = u.And(valid_mask, exact_bits);
+  EmitIfThen(u, u.Ne(exact_mask, zero), "ga.ul.xa", [&] {
+    for_each_sum({}, "ga.ul.xa",
+                 [&](Val* j, const vector<Val*>&) -> vector<Val*> {
+                   EmitIfThen(u, test_bit(exact_mask, j), "ga.ul.xs", [&] {
+                     EmitColdExactAdd(u, field(value_off, j), raw_of(j));
+                   });
+                   return {};
+                 });
+  });
+  Br(u, latch);
+  SetIP(u, latch);
+  logical->addIncoming(u.Add(logical, u.I64(1)), latch);
+  Br(u, loop);
+  SetIP(u, reject);
+  if (has_fallback) {
+    miss_bases->push_back(
+        EmitQueueRejectedRow(u, fn, desc, tile_row(logical), latch));
+  }
+  Br(u, done);
+  SetIP(u, done);
+  return tile_row(logical);
+}
+
 bool CodegenBuilder::EmitGroupedAggStage(span<const JitGroupAggSpec> specs,
                                          string_view fn_name,
                                          unsigned simd_width, GroupAggMode mode,
@@ -405,42 +741,30 @@ bool CodegenBuilder::EmitGroupedAggStage(span<const JitGroupAggSpec> specs,
     col_ptrs += size_t{specs[a].nullable && specs[a].kind != Agg::kCountStar} +
                 size_t{ReadsAggValue(specs[a].kind)};
   }
-  const bool uniform_lazy_loop = [&] {
-    if (is_dense_mode || weighted || specs.size() <= 4U || specs.size() > 32U ||
-        layout.non_empty_offset != 0U || layout.exact_offset != 0U ||
-        layout.non_empty_words != 1U || layout.exact_words != 0U ||
-        layout.nan_words != 0U || layout.any_tag) {
-      return false;
-    }
-    const uint32_t base_off = layout.fields[0].value_offset;
-    const uint32_t n = static_cast<uint32_t>(specs.size());
-    for (uint32_t a = 0; a < n; ++a) {
-      const auto& s = specs[a];
-      const auto& f = layout.fields[a];
-      if (s.kind != Agg::kSumDouble || !s.lazy_exact_f64 || s.polymorphic ||
-          s.nullable != specs[0].nullable ||
-          (!is_entry && s.logical != specs[0].logical) || f.has_tag ||
-          f.has_count || f.has_high || f.has_scale || f.has_nan_bit ||
-          !f.needs_non_empty_bit || !f.has_exact_bit ||
-          f.value_offset != base_off + a * 8U || f.non_empty_bit != a ||
-          f.exact_bit != n + a) {
-        return false;
-      }
-    }
-    return true;
-  }();
   using Impl = JitInt64Kernels::Impl;
   const bool hoist_all = col_ptrs < (is_dense_mode ? 3U : 4U) &&
                          !(!is_entry && !weighted && !is_dense_mode &&
                            specs.size() >= 4U && col_ptrs >= 3U);
   const bool tile_split_lazy = !hoist_all && !weighted && !is_dense_mode &&
-                               !uniform_lazy_loop && !any_dec64 &&
-                               defer_exact && !lazy_indices.empty() &&
+                               !any_dec64 && defer_exact && any_lazy_sum &&
                                lazy_indices.size() <= Impl::kMaxTileLazySums;
+  // Only wide lists without DOUBLE extremes are ever given a fallback list
+  // (see `RunGroupedAggStage`).
+  const bool has_fallback =
+      defer_exact && !is_dense_mode && !weighted && !any_fp_extreme;
+  // More lazy sums than the undo log covers go through `EmitRowAtomicLazySums`,
+  // which needs every header bit in the first record word.
+  const bool row_atomic_lazy =
+      !weighted && !is_dense_mode && !any_dec64 &&
+      lazy_indices.size() > Impl::kMaxTileLazySums &&
+      layout.non_empty_offset == 0U && layout.exact_offset == 0U &&
+      layout.non_empty_words == 1U && layout.exact_words == 0U &&
+      std::ranges::none_of(lazy_indices,
+                           [&](size_t a) { return layout.fields[a].has_tag; });
   const bool tile_split = !hoist_all && !weighted && !is_dense_mode &&
-                          !uniform_lazy_loop && !any_dec64 &&
+                          !any_dec64 &&
                           (!is_entry || !any_fp_extreme || specs.size() > 4U) &&
-                          (!any_lazy_sum || tile_split_lazy);
+                          (!any_lazy_sum || tile_split_lazy || row_atomic_lazy);
   LFn* fn =
       OpenGroupAggFn(fn_name, is_dense_mode ? 0U : sizeof(Impl::GroupAggDesc),
                      layout, has_sum_double,
@@ -460,15 +784,9 @@ bool CodegenBuilder::EmitGroupedAggStage(span<const JitGroupAggSpec> specs,
   Val* col_scales_ptr =
       any_dec64 ? desc_word(u.ptr, is_dense_mode ? 14U : 6U) : nullptr;
   AggColumnsIr cols{u, desc, specs, in_bases};
-  Val* uniform_vals_arr = uniform_lazy_loop ? desc_word(u.ptr, 0) : nullptr;
-  Val* uniform_nulls_arr =
-      (uniform_lazy_loop && specs[0].nullable) ? desc_word(u.ptr, 1) : nullptr;
-  if (!tile_split && !is_dense_mode && !uniform_lazy_loop) {
-    // `dk.hit` does not dominate `latch` in `is_dense_mode`; defer column loads
-    // there. `uniform_lazy_loop` indexes hoisted `vals_arr`/`nulls_arr` inside
-    // a rolled `a`-loop instead of keeping `2*N` column pointers live.
-    cols.Hoist();
-  }
+  // `dk.hit` does not dominate `latch` in `is_dense_mode`; defer column loads
+  // there.
+  if (!tile_split && !is_dense_mode) cols.Hoist();
   // kDenseKey descriptor words 6..9: keys, key NULLs, base, span. Only
   // `key_nulls` (checked in `row.m`) dominates `latch`; keep keys/base/span
   // loaded inside the conditional `dk.k.f` block.
@@ -494,15 +812,6 @@ bool CodegenBuilder::EmitGroupedAggStage(span<const JitGroupAggSpec> specs,
         u, layout,
         Gep(u, u.i8, state_buf, u.Mul(gid, u.I64(layout.record_bytes)))};
   };
-  // Adds `raw` to the promoted sum stored at `value_ptr` without inlining the
-  // digit loop; `TinylambExactAddBits` is `preserve_mostcc`.
-  auto cold_exact_add = [&](Val* value_ptr, Val* raw) {
-    Val* ok =
-        EmitCallExactAddBits(u, u.Load(u.ptr, value_ptr), raw, /*cold=*/true);
-    EmitIfThen(
-        u, u.Eq(ok, u.I64(0)), "allocation_failed",
-        [&] { Ret(u, u.I64(UINT64_MAX)); }, u.UnlikelyWeights());
-  };
 
   if (tile_split) {
     // Wide aggregate list: split into <= 3 column-pointer chunks after
@@ -513,9 +822,11 @@ bool CodegenBuilder::EmitGroupedAggStage(span<const JitGroupAggSpec> specs,
     // caller-supplied disjoint undo log so an inexact TwoSum rolls back the
     // whole tile atomically (returns 0 and leaves the failing row in
     // `undo_buf[kLazyUndoFailWord]`). Rows of already-promoted groups are
-    // applied once no lazy column can fail anymore.
-    // `count == 0` guard hoisted once so each sequential chunk loop omits its
-    // own empty-loop branch and live-range split.
+    // applied once no lazy column can fail anymore. When `row_atomic_lazy`
+    // holds, one row-atomic pass applies the lazy sums first and the non-lazy
+    // chunks then visit only the rows it accepted. `count == 0` guard hoisted
+    // once so each sequential chunk loop omits its own empty-loop branch and
+    // live-range split.
     EmitIfThen(
         u, u.Eq(count, u.I64(0)), "ga.tile.empty", [&] { Ret(u, u.I64(0)); },
         u.UnlikelyWeights());
@@ -546,8 +857,14 @@ bool CodegenBuilder::EmitGroupedAggStage(span<const JitGroupAggSpec> specs,
       for (const size_t pos : rc) c.push_back(non_lazy_indices[pos]);
       chunks.push_back(std::move(c));
     }
-    const bool any_has_cnt = std::ranges::any_of(
-        layout.fields, [](const auto& f) { return f.has_count; });
+    // The row-atomic pass checks the counts of its own sums.
+    vector<size_t> checked_cnts;
+    for (size_t a = 0; a < specs.size(); ++a) {
+      if (layout.fields[a].has_count &&
+          !(row_atomic_lazy && layout.fields[a].has_exact_bit)) {
+        checked_cnts.push_back(a);
+      }
+    }
     auto load_row_gid = [&](Val* idx) {
       return u.IfElse(
           is_single, "gid", [&]() -> Val* { return u.I64(0); },
@@ -564,19 +881,16 @@ bool CodegenBuilder::EmitGroupedAggStage(span<const JitGroupAggSpec> specs,
             id_flag, "row", [&] { return logical; },
             [&] { return PhysicalRow(mapping, logical); });
       };
-      if (any_has_cnt) {
+      if (!checked_cnts.empty()) {
         Val* max_ok = u.Sub(u.I64(U64(kI64Max)), count);
         const auto chk = EmitLoopRegion<1U>(
             fn, u.I64(0), count, {BFalse(u)}, "ga.chk",
             [&](Val* idx, const auto& st) -> vector<Val*> {
               const AggRecordIr rec = record_of(load_row_gid(idx));
               Val* bad = st[0];
-              for (size_t a = 0; a < specs.size(); ++a) {
-                if (layout.fields[a].has_count) {
-                  bad = u.Or(
-                      bad,
-                      u.Sgt(rec.Load64(layout.fields[a].count_offset), max_ok));
-                }
+              for (const size_t a : checked_cnts) {
+                bad = u.Or(bad, u.Sgt(rec.Load64(layout.fields[a].count_offset),
+                                      max_ok));
               }
               return {bad};
             });
@@ -736,8 +1050,8 @@ bool CodegenBuilder::EmitGroupedAggStage(span<const JitGroupAggSpec> specs,
                       Val* cnt_p = rec.At(f.count_offset);
                       u.Store(u.Add(u.Load(u.i64, cnt_p), u.I64(1)), cnt_p);
                     }
-                    cold_exact_add(rec.At(f.value_offset),
-                                   u.LoadAt(u.i64, cols.Values(a), r));
+                    EmitColdExactAdd(u, rec.At(f.value_offset),
+                                     u.LoadAt(u.i64, cols.Values(a), r));
                   });
                   return {};
                 },
@@ -745,46 +1059,96 @@ bool CodegenBuilder::EmitGroupedAggStage(span<const JitGroupAggSpec> specs,
           }
         });
       }
+      // Rows the row-atomic pass queues follow the `queued_before` earlier
+      // ones, ascending. The list is reread between runs instead of being kept
+      // live.
+      auto fallback_list = [&]() -> Val* {
+        Val* list = EmitColdDescWord(u, desc, u.ptr, 8);
+        miss_bases.push_back(list);
+        return list;
+      };
+      Val* queued_before = nullptr;
+      if (row_atomic_lazy) {
+        if (has_fallback) {
+          Val* list = fallback_list();
+          queued_before = u.IfElse(
+              IsNullP(u, list), "ga.fbq", [&]() -> Val* { return u.I64(0); },
+              [&]() -> Val* { return u.Load(u.i64, list); });
+        }
+        rows =
+            EmitRowAtomicLazySums(specs, layout, lazy_indices, rows, is_entry,
+                                  has_fallback, &in_bases, &miss_bases);
+      }
+      // Runs `body` on every row in `[0, rows)` that was not queued.
+      auto for_accepted_rows = [&](auto&& body) {
+        if (queued_before == nullptr) {
+          EmitLoopRegion<1U>(fn, u.I64(0), rows, {}, "ga.ck", body);
+          return;
+        }
+        BB* pre = CurBB(u);
+        BB* run = u.BB(fn, "ga.run");
+        BB* next = u.BB(fn, "ga.run.n");
+        BB* done = u.BB(fn, "ga.run.d");
+        Br(u, run);
+        SetIP(u, run);
+        auto* begin = u.b.CreatePHI(u.i64, 2, "run_begin");
+        auto* k = u.b.CreatePHI(u.i64, 2, "run_k");
+        begin->addIncoming(u.I64(0), pre);
+        k->addIncoming(queued_before, pre);
+        Val* list = fallback_list();
+        Val* more = u.IfElse(
+            IsNullP(u, list), "ga.run.q", [&]() -> Val* { return BFalse(u); },
+            [&]() -> Val* { return u.Ult(k, u.Load(u.i64, list)); });
+        Val* end = u.IfElse(
+            more, "ga.run.e",
+            [&]() -> Val* { return u.LoadAt(u.i64, list, u.Add(k, u.I64(1))); },
+            [&]() -> Val* { return rows; });
+        EmitLoopRegion<1U>(fn, begin, end, {}, "ga.ck", body);
+        CBr(u, u.Ult(end, rows), next, done);
+        SetIP(u, next);
+        begin->addIncoming(u.Add(end, u.I64(1)), next);
+        k->addIncoming(u.Add(k, u.I64(1)), next);
+        Br(u, run);
+        SetIP(u, done);
+      };
       const bool any_logical_spec =
           std::ranges::any_of(specs, [](const auto& s) { return s.logical; });
       for (const auto& chunk : chunks) {
         cols.HoistSubset(chunk);
-        EmitLoopRegion<1U>(
-            fn, u.I64(0), rows, {}, "ga.ck",
-            [&](Val* idx, const auto&) -> vector<Val*> {
-              Val* logical = (any_logical_spec || id_flag != BFalse(u))
-                                 ? static_cast<Val*>(u.Add(idx, offset))
-                                 : nullptr;
-              Val* physical = load_phys(idx, logical);
-              const AggRecordIr rec = record_of(load_row_gid(idx));
-              for (const size_t a : chunk) {
-                const auto& spec = specs[a];
-                const auto& f = layout.fields[a];
-                Val* r = spec.logical ? logical : physical;
-                Val* valid = cols.HasNulls(a) ? u.Not(IsNull(cols.Nulls(a), r))
-                                              : static_cast<Val*>(BTrue(u));
-                Val* cnt = nullptr;
-                if (f.has_count) {
-                  cnt = rec.Load64(f.count_offset);
-                  u.Store(u.Add(cnt, u.Z64(valid)), rec.At(f.count_offset));
-                }
-                if (!ReadsAggValue(spec.kind)) continue;
-                Val* raw = u.LoadAt(u.i64, cols.Values(a), r);
-                if (spec.kind == Agg::kSumDouble) {
-                  EmitExactAdd(u, fn, u.Load(u.ptr, rec.At(f.value_offset)),
-                               raw, valid);
-                  rec.MarkNonEmpty(f, valid);
-                  continue;
-                }
-                Val* tag = rec.Tag(f);
-                // NaN absorbs every later MIN/MAX input.
-                if (AggStateLayout::IsDoubleExtreme(spec.kind))
-                  valid = u.And(valid, u.Not(rec.SawNan(f, tag)));
-                rec.StoreSumOrExtreme(f, spec, raw, valid, tag,
-                                      rec.Empty(f, tag, cnt));
-              }
-              return {};
-            });
+        for_accepted_rows([&](Val* idx, const auto&) -> vector<Val*> {
+          Val* logical = (any_logical_spec || id_flag != BFalse(u))
+                             ? static_cast<Val*>(u.Add(idx, offset))
+                             : nullptr;
+          Val* physical = load_phys(idx, logical);
+          const AggRecordIr rec = record_of(load_row_gid(idx));
+          for (const size_t a : chunk) {
+            const auto& spec = specs[a];
+            const auto& f = layout.fields[a];
+            Val* r = spec.logical ? logical : physical;
+            Val* valid = cols.HasNulls(a) ? u.Not(IsNull(cols.Nulls(a), r))
+                                          : static_cast<Val*>(BTrue(u));
+            Val* cnt = nullptr;
+            if (f.has_count) {
+              cnt = rec.Load64(f.count_offset);
+              u.Store(u.Add(cnt, u.Z64(valid)), rec.At(f.count_offset));
+            }
+            if (!ReadsAggValue(spec.kind)) continue;
+            Val* raw = u.LoadAt(u.i64, cols.Values(a), r);
+            if (spec.kind == Agg::kSumDouble) {
+              EmitExactAdd(u, fn, u.Load(u.ptr, rec.At(f.value_offset)), raw,
+                           valid);
+              rec.MarkNonEmpty(f, valid);
+              continue;
+            }
+            Val* tag = rec.Tag(f);
+            // NaN absorbs every later MIN/MAX input.
+            if (AggStateLayout::IsDoubleExtreme(spec.kind))
+              valid = u.And(valid, u.Not(rec.SawNan(f, tag)));
+            rec.StoreSumOrExtreme(f, spec, raw, valid, tag,
+                                  rec.Empty(f, tag, cnt));
+          }
+          return {};
+        });
       }
       Ret(u, rows);
       if (tile_split_lazy) {
@@ -837,7 +1201,9 @@ bool CodegenBuilder::EmitGroupedAggStage(span<const JitGroupAggSpec> specs,
         }
       }
     };
-    if (!is_entry) {
+    if (row_atomic_lazy) {
+      emit_tile_loop(identity_rows);
+    } else if (!is_entry) {
       // Specialize `kGen` tile loops on `mapping == nullptr` so `mapping`,
       // `mapping + offset`, and `offset` are not kept live simultaneously.
       BB* id_bb = u.BB(fn, "ga.tid");
@@ -850,20 +1216,15 @@ bool CodegenBuilder::EmitGroupedAggStage(span<const JitGroupAggSpec> specs,
     } else {
       emit_tile_loop(BTrue(u));
     }
-    TagDisjointMemOps(
-        fn, "tinylamb.group_agg",
-        {{"in", in_bases}, {"state", {state_buf}}, {"undo", undo_bases}},
-        /*exact_call_group=*/1);
+    TagDisjointMemOps(fn, "tinylamb.group_agg",
+                      {{"in", in_bases},
+                       {"state", {state_buf}},
+                       {"undo", undo_bases},
+                       {"miss", miss_bases}},
+                      /*exact_call_group=*/1);
     return true;
   }
 
-  // Only wide lists without DOUBLE extremes are ever given a fallback list
-  // (see `RunGroupedAggStage`).
-  Val* fallback_list = nullptr;
-  if (defer_exact && !is_dense_mode && !weighted && !any_fp_extreme) {
-    fallback_list = u.LoadAt(u.ptr, desc, u.I64(8));
-    miss_bases.push_back(fallback_list);
-  }
   // Loop over logical rows; weighted runs advance by their weight.
   auto emit_main_loop = [&](Val* id_flag) {
     const bool any_logical_spec =
@@ -876,7 +1237,7 @@ bool CodegenBuilder::EmitGroupedAggStage(span<const JitGroupAggSpec> specs,
     BB* pre = CurBB(u);
     BB* loop = u.BB(fn, weighted ? "loop.w" : "loop");
     BB* body = u.BB(fn, "body");
-    BB* store = uniform_lazy_loop ? nullptr : u.BB(fn, "commit");
+    BB* store = u.BB(fn, "commit");
     BB* error = u.BB(fn, "reject");
     BB* done = u.BB(fn, "done");
     BB* latch = u.BB(fn, "latch");
@@ -956,317 +1317,195 @@ bool CodegenBuilder::EmitGroupedAggStage(span<const JitGroupAggSpec> specs,
       // only when `state_bytes > L2`, `is_entry`, and `i + 8 < count`.
       EmitIfThen(
           u, u.And(can_pf, u.Ult(u.I64(8), u.Sub(count, i))), "ga.pf", [&] {
-            const AggRecordIr ahead =
-                record_of(u.Z64(u.LoadAt(u.i32, gids, u.Add(i, u.I64(8)))));
-            EmitPrefetch(u, ahead.rec, true, 3);
-            if (layout.record_bytes > 64)
-              EmitPrefetch(u, ahead.At(layout.record_bytes - 1), true, 3);
+            EmitPrefetchRecord(
+                u, record_of(u.Z64(u.LoadAt(u.i32, gids, u.Add(i, u.I64(8))))));
           });
     }
 
-    if (uniform_lazy_loop) {
-      // Wide uniform lazy-exact SUM(DOUBLE) list (`5..32` specs): keep only
-      // `vals_arr` and `nulls_arr` live and roll Phase 1 (atomic validate/bail)
-      // and Phase 2 (commit) over `a = 0..N` instead of keeping `2*N` column
-      // pointers and `N` valid flags in GPRs.
-      const uint64_t n = specs.size();
-      const uint32_t base_off = layout.fields[0].value_offset;
-      Val* row = (is_entry || specs[0].logical) ? logical : physical;
-      Val* hdr = rec.Load64(0);
-      Val* sum_base = rec.At(base_off);
-      Val* exact_bits = u.LShr(hdr, u.I64(n));
-      auto test_bit = [&](Val* mask, Val* a) {
-        return u.Ne(u.And(u.LShr(mask, a), u.I64(1)), u.I64(0));
-      };
-      const auto p1 = EmitLoopRegion<1U>(
-          fn, u.I64(0), u.I64(n), {u.I64(0)}, "ga.ul.p1",
-          [&](Val* a, llvm::ArrayRef<llvm::PHINode*> st) -> vector<Val*> {
-            Val* mask = st[0];
-            Val* valid = BTrue(u);
-            if (uniform_nulls_arr != nullptr) {
-              Val* np = u.LoadAt(u.ptr, uniform_nulls_arr, a);
-              in_bases.push_back(np);
-              valid = u.Not(IsNull(np, row));
-            }
-            Val* next_mask = u.IfElse(
-                valid, "ga.ul.v",
-                [&]() -> Val* {
-                  Val* ok = u.IfElse(
-                      test_bit(exact_bits, a), "ga.ul.x",
-                      [&]() -> Val* { return BTrue(u); },
-                      [&]() -> Val* {
-                        Val* vp = u.LoadAt(u.ptr, uniform_vals_arr, a);
-                        in_bases.push_back(vp);
-                        Val* raw = u.LoadAt(u.i64, vp, row);
-                        Val* is_empty =
-                            u.Eq(u.And(u.LShr(hdr, a), u.I64(1)), u.I64(0));
-                        return u.IfElse(
-                            is_empty, "ga.ul.e",
-                            [&] { return EmitIsFiniteBits(u, raw); },
-                            [&] {
-                              return EmitInlineSumStep(
-                                         u, u.LoadAt(u.i64, sum_base, a), raw,
-                                         nullptr)
-                                  .second;
-                            });
-                      });
-                  EmitBailIf(fn, u.Not(ok), error, "ga.ul.ok");
-                  return u.Or(mask, u.Shl(u.I64(1), a));
-                },
-                [&]() -> Val* { return mask; });
-            return {next_mask};
-          },
-          /*nuw_step=*/true, /*disable_vec_unroll=*/true);
-      Val* valid_mask = p1[0];
-      BB* p2_bb = u.BB(fn, "ga.ul.p2e");
-      CBr(u, u.Ne(valid_mask, u.I64(0)), p2_bb, latch);
-      SetIP(u, p2_bb);
-      Val* inline_mask = u.And(valid_mask, u.Not(exact_bits));
-      Ty* f64 = u.b.getDoubleTy();
-      EmitLoopRegion<1U>(
-          fn, u.I64(0), u.I64(n), {}, "ga.ul.p2",
-          [&](Val* a, llvm::ArrayRef<llvm::PHINode*>) -> vector<Val*> {
-            EmitIfThen(u, test_bit(inline_mask, a), "ga.ul.st", [&] {
-              Val* vp = u.LoadAt(u.ptr, uniform_vals_arr, a);
-              in_bases.push_back(vp);
-              Val* raw = u.LoadAt(u.i64, vp, row);
-              Val* prior = u.LoadAt(u.i64, sum_base, a);
-              Val* is_empty = u.Eq(u.And(u.LShr(hdr, a), u.I64(1)), u.I64(0));
-              Val* sum_f =
-                  u.b.CreateFAdd(BCast(u, prior, f64), BCast(u, raw, f64));
-              u.StoreAt(u.i64, u.Sel(is_empty, raw, BCast(u, sum_f, u.i64)),
-                        sum_base, a);
-            });
-            return {};
-          },
-          /*nuw_step=*/true, /*disable_vec_unroll=*/true);
-      // Offset backward from `sum_base` so `rec.rec` is not kept live alongside
-      // it across both inner loops.
-      u.Store(
-          u.Or(hdr, valid_mask),
-          Gep(u, u.i8, sum_base, u.I64(U64(-static_cast<int64_t>(base_off)))));
-      // Promoted sums run last, so no header or mask is live across the calls.
-      Val* exact_mask = u.And(valid_mask, exact_bits);
-      EmitIfThen(u, u.Ne(exact_mask, u.I64(0)), "ga.ul.xa", [&] {
-        EmitLoopRegion<1U>(
-            fn, u.I64(0), u.I64(n), {}, "ga.ul.xa",
-            [&](Val* a, llvm::ArrayRef<llvm::PHINode*>) -> vector<Val*> {
-              EmitIfThen(u, test_bit(exact_mask, a), "ga.ul.xs", [&] {
-                Val* vp = u.LoadAt(u.ptr, uniform_vals_arr, a);
-                in_bases.push_back(vp);
-                cold_exact_add(Gep(u, u.i64, sum_base, a),
-                               u.LoadAt(u.i64, vp, row));
-              });
-              return {};
-            },
-            /*nuw_step=*/true, /*disable_vec_unroll=*/true);
-      });
-      Br(u, latch);
-    } else {
-      // Phase 1 validates every fallible transition while keeping one `i1`
-      // live, so Phase 2 can update each field in place: a rejected row changes
-      // no state.
-      auto row_of = [&](size_t a) {
-        return specs[a].logical ? logical : physical;
-      };
-      auto valid_of = [&](size_t a) -> Val* {
-        return cols.HasNulls(a) ? u.Not(IsNull(cols.Nulls(a), row_of(a)))
-                                : static_cast<Val*>(BTrue(u));
-      };
-      auto raw_of = [&](size_t a) {
-        return u.LoadAt(u.i64, cols.Values(a), row_of(a));
-      };
-      Val* zero128 = any_dec64 ? CInt(u.i128, 0) : nullptr;
-      Val* num_bound128 =
-          any_dec64 ? EmitConstI128(u, kNumericUnscaledBound128) : nullptr;
-      vector<Val*> inline_sum(specs.size(), nullptr);
-      vector<Val*> phase1_fp(specs.size(), nullptr);
-      vector<Val*> phase1_valid(specs.size(), nullptr);
-      for (size_t a = 0; a < specs.size(); ++a) {
-        const auto& spec = specs[a];
-        const auto& f = layout.fields[a];
-        // Never scale an exact sum.
-        if (weighted && spec.kind == Agg::kSumDouble)
-          failed = u.Or(failed, u.Ne(weight, u.I64(1)));
-        const bool fp_extreme = AggStateLayout::IsDoubleExtreme(spec.kind);
-        const bool lazy_sum =
-            spec.kind == Agg::kSumDouble && spec.lazy_exact_f64;
-        const bool is_dec64 = IsDec64SumSpec(spec);
-        if (!f.has_count && !fp_extreme && !lazy_sum && !is_dec64) continue;
-        Val* valid = valid_of(a);
-        phase1_valid[a] = valid;
-        Val* cnt = nullptr;
-        if (f.has_count) {
-          cnt = rec.Load64(f.count_offset);
-          failed = u.Or(
-              failed,
-              u.And(valid, u.Sgt(cnt, u.Sub(u.I64(U64(kI64Max)), weight))));
-        }
-        if (is_dec64) {
-          Val* tag = rec.Tag(f);
-          Val* is_empty = rec.Empty(f, tag, cnt);
-          Val* is_d64 = rec.TagIs(tag, kAggKindDec64);
-          Val* in_sc = u.LoadAt(u.i8, col_scales_ptr, u.I64(a));
-          Val* rec_sc = u.Load(u.i8, rec.At(f.scale_offset));
-          Val* sc_ok = u.Or(is_empty, u.And(is_d64, u.Eq(rec_sc, in_sc)));
-          Val* prior = u.Sel(is_empty, zero128, rec.Load128(f));
-          Val* delta = SExt(u, raw_of(a), u.i128);
-          if (weighted) delta = u.Mul(delta, ZExt(u, weight, u.i128));
-          const auto [next, ovf] =
-              EmitOvf(u, Intr::sadd_with_overflow, prior, delta);
-          Val* mag = u.b.CreateCall(u.Intrinsic(Intr::abs, {u.i128}),
-                                    {next, BFalse(u)});
-          Val* ok = u.And(sc_ok, u.And(u.Not(ovf), u.Ult(mag, num_bound128)));
-          failed = u.Or(failed, u.And(valid, u.Not(ok)));
-        } else if (fp_extreme) {
-          // Load and carry as `double` (XMM register) into Phase 2 so wide
-          // grouped-agg loops do not pin duplicate GPR copies across commit.
-          Val* v = u.LoadAt(u.b.getDoubleTy(), cols.Values(a), row_of(a));
-          phase1_fp[a] = v;
-          failed = u.Or(failed, LAnd(u, valid,
-                                     LOr(u, rec.SawNan(f, rec.Tag(f)),
-                                         u.b.CreateFCmpUNO(v, v))));
-        } else if (lazy_sum) {
-          Val* tag = rec.Tag(f);
-          Val* is_exact = rec.IsExact(f, tag);
-          Val* is_empty = rec.Empty(f, tag, cnt);
-          BB* cur_bb = CurBB(u);
-          BB* check_bb = u.BB(fn, "twosum.p1");
-          BB* merge_bb = u.BB(fn, "twosum.p1m");
-          CBr(u, u.And(valid, u.Not(is_exact)), check_bb, merge_bb);
-          SetIP(u, check_bb);
-          const auto [cand, exact] = EmitInlineSumStep(
-              u, rec.Load64(f.value_offset), raw_of(a), is_empty);
-          // Carried as `double` (XMM register) into Phase 2, which stores it
-          // without reloading or re-adding.
-          Val* cand_f = BCast(u, cand, u.b.getDoubleTy());
-          Val* bad = u.Or(failed, u.Not(exact));
-          Br(u, merge_bb);
-          SetIP(u, merge_bb);
-          failed = u.Phi2(u.i1, failed, cur_bb, bad, check_bb);
-          inline_sum[a] = u.Phi2(cand_f->getType(),
-                                 llvm::PoisonValue::get(cand_f->getType()),
-                                 cur_bb, cand_f, check_bb);
-        }
+    // Phase 1 validates every fallible transition while keeping one `i1`
+    // live, so Phase 2 can update each field in place: a rejected row changes
+    // no state.
+    auto row_of = [&](size_t a) {
+      return specs[a].logical ? logical : physical;
+    };
+    auto valid_of = [&](size_t a) -> Val* {
+      return cols.HasNulls(a) ? u.Not(IsNull(cols.Nulls(a), row_of(a)))
+                              : static_cast<Val*>(BTrue(u));
+    };
+    auto raw_of = [&](size_t a) {
+      return u.LoadAt(u.i64, cols.Values(a), row_of(a));
+    };
+    Val* zero128 = any_dec64 ? CInt(u.i128, 0) : nullptr;
+    Val* num_bound128 =
+        any_dec64 ? EmitConstI128(u, kNumericUnscaledBound128) : nullptr;
+    vector<Val*> inline_sum(specs.size(), nullptr);
+    vector<Val*> phase1_fp(specs.size(), nullptr);
+    vector<Val*> phase1_valid(specs.size(), nullptr);
+    for (size_t a = 0; a < specs.size(); ++a) {
+      const auto& spec = specs[a];
+      const auto& f = layout.fields[a];
+      // Never scale an exact sum.
+      if (weighted && spec.kind == Agg::kSumDouble)
+        failed = u.Or(failed, u.Ne(weight, u.I64(1)));
+      const bool fp_extreme = AggStateLayout::IsDoubleExtreme(spec.kind);
+      const bool lazy_sum = spec.kind == Agg::kSumDouble && spec.lazy_exact_f64;
+      const bool is_dec64 = IsDec64SumSpec(spec);
+      if (!f.has_count && !fp_extreme && !lazy_sum && !is_dec64) continue;
+      Val* valid = valid_of(a);
+      phase1_valid[a] = valid;
+      Val* cnt = nullptr;
+      if (f.has_count) {
+        cnt = rec.Load64(f.count_offset);
+        failed =
+            u.Or(failed,
+                 u.And(valid, u.Sgt(cnt, u.Sub(u.I64(U64(kI64Max)), weight))));
       }
-      CBr(u, failed, error, store, u.UnlikelyWeights());
-
-      SetIP(u, store);
-      for (size_t a = 0; a < specs.size(); ++a) {
-        const auto& spec = specs[a];
-        const auto& f = layout.fields[a];
-        Val* valid = phase1_valid[a] != nullptr ? phase1_valid[a] : valid_of(a);
-        Val* cnt = nullptr;
-        if (f.has_count) {
-          cnt = rec.Load64(f.count_offset);
-          u.Store(u.Add(cnt, u.Sel(valid, weight, u.I64(0))),
-                  rec.At(f.count_offset));
-        }
-        if (!ReadsAggValue(spec.kind)) continue;
-        // `ExactF64Sum*` loads as ptr (never via i64 + inttoptr) to keep
-        // pointer provenance intact.
-        auto exact_add = [&](Val* cond) {
-          EmitExactAdd(u, fn, u.Load(u.ptr, rec.At(f.value_offset)), raw_of(a),
-                       cond);
-        };
-        if (spec.kind == Agg::kSumDouble && !spec.lazy_exact_f64) {
-          exact_add(valid);
-          rec.MarkNonEmpty(f, valid);
-          continue;
-        }
-        if (spec.kind == Agg::kSumDouble && defer_exact) {
-          EmitIfThen(u, u.And(valid, u.Not(rec.IsExact(f, rec.Tag(f)))),
-                     "lazy.inline",
-                     [&] { rec.StoreInlineSum(f, inline_sum[a]); });
-          continue;
-        }
-        if (spec.kind == Agg::kSumDouble) {
-          EmitIfThen(u, valid, "lazy.valid", [&] {
-            BB* exact_bb = u.BB(fn, "lazy.exact");
-            BB* inline_bb = u.BB(fn, "lazy.inline");
-            BB* done_bb = u.BB(fn, "lazy.done");
-            CBr(u, rec.IsExact(f, rec.Tag(f)), exact_bb, inline_bb,
-                u.UnlikelyWeights());
-            SetIP(u, inline_bb);
-            rec.StoreInlineSum(f, inline_sum[a]);
-            Br(u, done_bb);
-            SetIP(u, exact_bb);
-            if (is_dense_mode) {
-              // Keep the full inline `EmitExactAdd` digit loop out of
-              // `kDenseKey`'s cold `lazy.exact` arm so it does not spill the
-              // hot loop's GPRs.
-              cold_exact_add(rec.At(f.value_offset), raw_of(a));
-            } else {
-              exact_add(BTrue(u));
-            }
-            Br(u, done_bb);
-            SetIP(u, done_bb);
-          });
-          continue;
-        }
-        if (spec.kind != Agg::kSumInt64 && !IsAggExtreme(spec.kind))
-          return false;
-        if (phase1_fp[a] != nullptr) {
-          Val* tag = rec.Tag(f);
-          Val* first = rec.Empty(f, tag, cnt);
-          Val* new_f = phase1_fp[a];
-          Val* old_f = u.Load(u.b.getDoubleTy(), rec.At(f.value_offset));
-          Val* better = EmitExtremeBetter(u, spec.kind, BCast(u, new_f, u.i64),
-                                          BCast(u, old_f, u.i64));
-          Val* take = LAnd(u, valid, LOr(u, first, better));
-          u.Store(u.Sel(take, new_f, old_f), rec.At(f.value_offset));
-          rec.MarkSeen(f, spec.meta_kind_byte, tag, first, valid);
-          continue;
-        }
+      if (is_dec64) {
         Val* tag = rec.Tag(f);
-        Val* in_sc = (spec.kind == Agg::kSumInt64 && IsDec64SumSpec(spec))
-                         ? u.LoadAt(u.i8, col_scales_ptr, u.I64(a))
-                         : nullptr;
-        rec.StoreSumOrExtreme(
-            f, spec, raw_of(a), valid, tag, rec.Empty(f, tag, cnt), in_sc,
-            /*is_delta128=*/false, weighted ? weight : nullptr);
+        Val* is_empty = rec.Empty(f, tag, cnt);
+        Val* is_d64 = rec.TagIs(tag, kAggKindDec64);
+        Val* in_sc = u.LoadAt(u.i8, col_scales_ptr, u.I64(a));
+        Val* rec_sc = u.Load(u.i8, rec.At(f.scale_offset));
+        Val* sc_ok = u.Or(is_empty, u.And(is_d64, u.Eq(rec_sc, in_sc)));
+        Val* prior = u.Sel(is_empty, zero128, rec.Load128(f));
+        Val* delta = SExt(u, raw_of(a), u.i128);
+        if (weighted) delta = u.Mul(delta, ZExt(u, weight, u.i128));
+        const auto [next, ovf] =
+            EmitOvf(u, Intr::sadd_with_overflow, prior, delta);
+        Val* mag =
+            u.b.CreateCall(u.Intrinsic(Intr::abs, {u.i128}), {next, BFalse(u)});
+        Val* ok = u.And(sc_ok, u.And(u.Not(ovf), u.Ult(mag, num_bound128)));
+        failed = u.Or(failed, u.And(valid, u.Not(ok)));
+      } else if (fp_extreme) {
+        // Load and carry as `double` (XMM register) into Phase 2 so wide
+        // grouped-agg loops do not pin duplicate GPR copies across commit.
+        Val* v = u.LoadAt(u.b.getDoubleTy(), cols.Values(a), row_of(a));
+        phase1_fp[a] = v;
+        failed = u.Or(failed, LAnd(u, valid,
+                                   LOr(u, rec.SawNan(f, rec.Tag(f)),
+                                       u.b.CreateFCmpUNO(v, v))));
+      } else if (lazy_sum) {
+        Val* tag = rec.Tag(f);
+        Val* is_exact = rec.IsExact(f, tag);
+        Val* is_empty = rec.Empty(f, tag, cnt);
+        BB* cur_bb = CurBB(u);
+        BB* check_bb = u.BB(fn, "twosum.p1");
+        BB* merge_bb = u.BB(fn, "twosum.p1m");
+        CBr(u, u.And(valid, u.Not(is_exact)), check_bb, merge_bb);
+        SetIP(u, check_bb);
+        const auto [cand, exact] = EmitInlineSumStep(
+            u, rec.Load64(f.value_offset), raw_of(a), is_empty);
+        // Carried as `double` (XMM register) into Phase 2, which stores it
+        // without reloading or re-adding.
+        Val* cand_f = BCast(u, cand, u.b.getDoubleTy());
+        Val* bad = u.Or(failed, u.Not(exact));
+        Br(u, merge_bb);
+        SetIP(u, merge_bb);
+        failed = u.Phi2(u.i1, failed, cur_bb, bad, check_bb);
+        inline_sum[a] =
+            u.Phi2(cand_f->getType(), llvm::PoisonValue::get(cand_f->getType()),
+                   cur_bb, cand_f, check_bb);
       }
-      if (defer_exact) {
-        for (const size_t a : lazy_indices) {
-          const auto& f = layout.fields[a];
-          EmitIfThen(
-              u, u.And(phase1_valid[a], rec.IsExact(f, rec.Tag(f))),
-              "lazy.exact",
-              [&] { cold_exact_add(rec.At(f.value_offset), raw_of(a)); },
-              u.UnlikelyWeights());
-        }
-      }
-      Br(u, latch);
     }
+    CBr(u, failed, error, store, u.UnlikelyWeights());
+
+    SetIP(u, store);
+    for (size_t a = 0; a < specs.size(); ++a) {
+      const auto& spec = specs[a];
+      const auto& f = layout.fields[a];
+      Val* valid = phase1_valid[a] != nullptr ? phase1_valid[a] : valid_of(a);
+      Val* cnt = nullptr;
+      if (f.has_count) {
+        cnt = rec.Load64(f.count_offset);
+        u.Store(u.Add(cnt, u.Sel(valid, weight, u.I64(0))),
+                rec.At(f.count_offset));
+      }
+      if (!ReadsAggValue(spec.kind)) continue;
+      // `ExactF64Sum*` loads as ptr (never via i64 + inttoptr) to keep
+      // pointer provenance intact.
+      auto exact_add = [&](Val* cond) {
+        EmitExactAdd(u, fn, u.Load(u.ptr, rec.At(f.value_offset)), raw_of(a),
+                     cond);
+      };
+      if (spec.kind == Agg::kSumDouble && !spec.lazy_exact_f64) {
+        exact_add(valid);
+        rec.MarkNonEmpty(f, valid);
+        continue;
+      }
+      if (spec.kind == Agg::kSumDouble && defer_exact) {
+        EmitIfThen(u, u.And(valid, u.Not(rec.IsExact(f, rec.Tag(f)))),
+                   "lazy.inline",
+                   [&] { rec.StoreInlineSum(f, inline_sum[a]); });
+        continue;
+      }
+      if (spec.kind == Agg::kSumDouble) {
+        EmitIfThen(u, valid, "lazy.valid", [&] {
+          BB* exact_bb = u.BB(fn, "lazy.exact");
+          BB* inline_bb = u.BB(fn, "lazy.inline");
+          BB* done_bb = u.BB(fn, "lazy.done");
+          CBr(u, rec.IsExact(f, rec.Tag(f)), exact_bb, inline_bb,
+              u.UnlikelyWeights());
+          SetIP(u, inline_bb);
+          rec.StoreInlineSum(f, inline_sum[a]);
+          Br(u, done_bb);
+          SetIP(u, exact_bb);
+          if (is_dense_mode) {
+            // Keep the full inline `EmitExactAdd` digit loop out of
+            // `kDenseKey`'s cold `lazy.exact` arm so it does not spill the
+            // hot loop's GPRs.
+            EmitColdExactAdd(u, rec.At(f.value_offset), raw_of(a));
+          } else {
+            exact_add(BTrue(u));
+          }
+          Br(u, done_bb);
+          SetIP(u, done_bb);
+        });
+        continue;
+      }
+      if (spec.kind != Agg::kSumInt64 && !IsAggExtreme(spec.kind)) return false;
+      if (phase1_fp[a] != nullptr) {
+        Val* tag = rec.Tag(f);
+        Val* first = rec.Empty(f, tag, cnt);
+        Val* new_f = phase1_fp[a];
+        Val* old_f = u.Load(u.b.getDoubleTy(), rec.At(f.value_offset));
+        Val* better = EmitExtremeBetter(u, spec.kind, BCast(u, new_f, u.i64),
+                                        BCast(u, old_f, u.i64));
+        Val* take = LAnd(u, valid, LOr(u, first, better));
+        u.Store(u.Sel(take, new_f, old_f), rec.At(f.value_offset));
+        rec.MarkSeen(f, spec.meta_kind_byte, tag, first, valid);
+        continue;
+      }
+      Val* tag = rec.Tag(f);
+      Val* in_sc = (spec.kind == Agg::kSumInt64 && IsDec64SumSpec(spec))
+                       ? u.LoadAt(u.i8, col_scales_ptr, u.I64(a))
+                       : nullptr;
+      rec.StoreSumOrExtreme(f, spec, raw_of(a), valid, tag,
+                            rec.Empty(f, tag, cnt), in_sc,
+                            /*is_delta128=*/false, weighted ? weight : nullptr);
+    }
+    if (defer_exact) {
+      for (const size_t a : lazy_indices) {
+        const auto& f = layout.fields[a];
+        EmitIfThen(
+            u, u.And(phase1_valid[a], rec.IsExact(f, rec.Tag(f))), "lazy.exact",
+            [&] { EmitColdExactAdd(u, rec.At(f.value_offset), raw_of(a)); },
+            u.UnlikelyWeights());
+      }
+    }
+    Br(u, latch);
     SetIP(u, latch);
     iv->addIncoming(u.Add(iv, step), latch);
     Br(u, loop);
     SetIP(u, error);
-    if (fallback_list != nullptr) {
-      // Queue the untouched row for the caller's scalar path and keep going;
-      // stop only without a list or when it is full.
-      BB* queue = u.BB(fn, "reject.q");
-      BB* push = u.BB(fn, "reject.push");
-      BB* stop = u.BB(fn, "reject.stop");
-      CBr(u, IsNullP(u, fallback_list), stop, queue);
-      SetIP(u, queue);
-      Val* used = u.Load(u.i64, fallback_list);
-      CBr(u, u.Ult(used, u.I64(Impl::kMaxFallbackRows)), push, stop,
-          u.LikelyWeights());
-      SetIP(u, push);
-      Val* next = u.Add(used, u.I64(1));
-      u.StoreAt(u.i64, cur_i(), fallback_list, next);
-      u.Store(next, fallback_list);
-      Br(u, latch);
-      SetIP(u, stop);
+    if (has_fallback) {
+      miss_bases.push_back(EmitQueueRejectedRow(u, fn, desc, cur_i(), latch));
     }
     Ret(u, cur_i());
     SetIP(u, done);
     Ret(u, count);
     return true;
   };
-  if (!is_entry && !weighted && !uniform_lazy_loop &&
-      (!is_dense_mode || !hoist_all)) {
+  if (!is_entry && !weighted && (!is_dense_mode || !hoist_all)) {
     // Specialize `kGen` (and non-hoisted `kDenseKey`) on `mapping == nullptr`
     // so the loop does not keep `mapping`, `mapping + offset`, and `offset`
     // simultaneously live.
