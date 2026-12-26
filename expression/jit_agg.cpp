@@ -2645,7 +2645,8 @@ size_t JitInt64Kernels::RunGroupedAggStage(
               .nulls = args.col_nulls,
               .mapping = compact ? tile_rows.data() : args.mapping,
               .weights = nullptr,
-              .offset = compact ? 0ULL : U64(args.offset + first),
+              // Kernels read `mapping[offset + i]` for the hit at `gids[i]`.
+              .offset = U64(compact ? done_hits : args.offset + first),
               .flags = pf_flag,
               .col_scales = args.col_scales,
               .undo_buf = need_undo ? undo_buf.data() : nullptr,

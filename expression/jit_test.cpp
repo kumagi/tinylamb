@@ -26783,10 +26783,11 @@ TEST(JitTest, WideGroupAggTileSplitLazyRollbackAndDenseTile) {
   EXPECT_EQ(nst.Value(1, 1), bits(-0.0));
 }
 
-// Wide (`> 4` specs) dense-key lists holding expression outputs (`logical`)
-// must index them by `offset + i` with and without a selection vector, and must
-// keep already-promoted groups inside the kernel instead of bailing per row.
-TEST(JitTest, WideDenseKeyLogicalExactGroupsMatchOracle) {
+// Wide (`> 4` specs) dense-key lists must pair every hit with its own physical
+// row, or with `offset + i` for expression outputs (`logical`), with and
+// without a selection vector, and must keep already-promoted groups inside the
+// kernel instead of bailing per row.
+TEST(JitTest, WideDenseKeyExactGroupsMatchOracle) {
   if (!JitInt64Kernels::Available()) GTEST_SKIP();
   const ScopedEnvVar sync("TINYLAMB_JIT_SYNC", "1");
   using Agg = JitStageAggKind;
@@ -26803,6 +26804,8 @@ TEST(JitTest, WideDenseKeyLogicalExactGroupsMatchOracle) {
                              .meta_kind_byte = 1,
                              .nullable = true,
                              .logical = true};
+  JitGroupAggSpec isum_col = isum;
+  isum_col.logical = false;
   const JitGroupAggSpec fmin{
       .kind = Agg::kMinDouble, .meta_kind_byte = 3, .nullable = true};
   const std::vector<std::vector<JitGroupAggSpec>> shapes{
@@ -26811,6 +26814,11 @@ TEST(JitTest, WideDenseKeyLogicalExactGroupsMatchOracle) {
       {star, sum(true, true), sum(false, false), isum, fmin, sum(false, true)},
       {star, sum(true, true), sum(false, true), sum(true, true),
        sum(false, true), sum(true, false), sum(false, false)},
+      // No expression output: tiles with a selection vector or an unseen key
+      // are compacted, and every promotion resumes inside the compacted tile.
+      {sum(false, true), isum_col, isum_col, star, isum_col, isum_col},
+      {isum_col, sum(false, true), sum(false, false), isum_col,
+       sum(false, true), sum(false, true)},
   };
   constexpr size_t kGroups = 300;  // Above the SoA group limit.
   constexpr size_t kPhys = 6000;
@@ -27001,6 +27009,95 @@ TEST(JitTest, WideDenseKeyLogicalExactGroupsMatchOracle) {
           }
         }
       }
+    }
+  }
+}
+
+// A promotion in a compacted dense-key tile hands back its row and resumes at
+// the next hit, whether the tile was compacted for a selection vector or for an
+// unseen key.
+TEST(JitTest, WideDenseKeyCompactTileResumesAfterPromotion) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  const ScopedEnvVar sync("TINYLAMB_JIT_SYNC", "1");
+  using Agg = JitStageAggKind;
+  auto bits = [](double d) { return std::bit_cast<int64_t>(d); };
+  const JitGroupAggSpec isum{.kind = Agg::kSumInt64, .meta_kind_byte = 1};
+  const std::array<JitGroupAggSpec, 5> specs{{
+      {.kind = Agg::kSumDouble, .meta_kind_byte = 3, .lazy_exact_f64 = true},
+      isum,
+      isum,
+      isum,
+      {.kind = Agg::kCountStar, .needs_count = true},
+  }};
+  constexpr size_t kRows = 10;
+  constexpr size_t kGroups = 4;
+  // Physical rows 0, 3, 4, and 7 cannot be added inline (`1e16 + 1.0`).
+  const int64_t keys[kRows] = {0, 1, 2, 0, 0, 3, 1, 0, 2, 3};
+  std::array<int64_t, kRows> d{};
+  std::array<std::array<int64_t, kRows>, 3> ints{};
+  for (size_t i = 0; i < kRows; ++i) {
+    d[i] = bits(keys[i] == 0 ? 1.0 : 2.0);
+    for (size_t c = 0; c < ints.size(); ++c)
+      ints[c][i] = static_cast<int64_t>((i + 1) * (c + 1)) * 1000;
+  }
+  const int64_t* vals[] = {d.data(), ints[0].data(), ints[1].data(),
+                           ints[2].data(), nullptr};
+  const uint64_t* nulls[] = {nullptr, nullptr, nullptr, nullptr, nullptr};
+  const uint32_t dense_gids[] = {0, 1, 2, 3};
+  const auto kern = JitInt64Kernels::CompileGroupedAggStage(specs);
+  ASSERT_TRUE(kern);
+
+  for (const bool selected : {false, true}) {
+    SCOPED_TRACE(selected ? "selection vector" : "unseen key");
+    // Row order through the selection vector differs from physical order.
+    const uint32_t sel[kRows] = {0, 9, 3, 1, 4, 8, 2, 7, 5, 6};
+    std::array<int64_t, kRows> tile_keys{};
+    std::copy(std::begin(keys), std::end(keys), tile_keys.begin());
+    if (!selected) tile_keys[5] = 99;
+    AggStateBuf st(kern->AggLayout(), kGroups);
+    st.SetValue(0, 0, bits(1e16));
+    st.SetNonEmpty(0, 0);
+    std::array<uint16_t, kRows> miss{};
+    uint32_t miss_cnt = 0;
+    JitInt64Kernels::GroupedAggStageArgs args{};
+    args.dense_keys = tile_keys.data();
+    args.dense_gids = dense_gids;
+    args.dense_span = kGroups;
+    args.miss_rows = miss.data();
+    args.miss_cap = kRows;
+    args.miss_count = &miss_cnt;
+    args.col_vals = vals;
+    args.col_nulls = nulls;
+    args.mapping = selected ? sel : nullptr;
+    args.state_buf = st.data();
+    args.count = kRows;
+
+    ASSERT_EQ(kern->RunGroupedAggStage(args), kRows);
+
+    std::array<std::array<int64_t, 3>, kGroups> want{};
+    std::array<int64_t, kGroups> want_count{};
+    std::set<uint16_t> want_miss;
+    for (size_t i = 0; i < kRows; ++i) {
+      const size_t row = selected ? sel[i] : i;
+      const int64_t key = tile_keys[row];
+      if (key == 0 || key == 99) {
+        want_miss.insert(static_cast<uint16_t>(i));
+        continue;
+      }
+      ++want_count[key];
+      for (size_t c = 0; c < 3; ++c) want[key][c] += ints[c][row];
+    }
+    EXPECT_EQ(std::set<uint16_t>(miss.begin(), miss.begin() + miss_cnt),
+              want_miss);
+    EXPECT_EQ(miss_cnt, want_miss.size());
+    for (size_t g = 0; g < kGroups; ++g) {
+      SCOPED_TRACE(g);
+      EXPECT_EQ(st.Count(g, 4), want_count[g]);
+      EXPECT_EQ(st.F64(g, 0),
+                g == 0 ? 1e16 : 2.0 * static_cast<double>(want_count[g]));
+      if (want_count[g] == 0) continue;
+      for (size_t c = 0; c < 3; ++c)
+        EXPECT_EQ(st.IntTotal(g, c + 1), want[g][c]) << c;
     }
   }
 }
