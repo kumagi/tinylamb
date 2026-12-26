@@ -1286,6 +1286,60 @@ Status FanoutPipelineSink::Init(PipelineContext* ctx, size_t worker_count) {
         if (op) op->MarkObservedStarted();
       }
     }
+    b.prefix_reduce_col_map.reset();
+    b.prefix_reduce_sink = nullptr;
+    if (auto* agg = dynamic_cast<OocGroupAggSink*>(b.spec.sink.get());
+        agg != nullptr && b.spec.prefix_filter != nullptr) {
+      const auto* fop =
+          dynamic_cast<const FilterOp*>(b.spec.prefix_filter.get());
+      if (fop != nullptr && fop->HasCompiledStage() && fop->IsParallelSafe() &&
+          !ContainsVolatileCall(fop->Predicate())) {
+        if (auto op_map = StarProbeColumnMap(b.spec.operators)) {
+          const bool has_project =
+              std::ranges::any_of(b.spec.operators, [](const OpPtr& op) {
+                return dynamic_cast<const ProjectOp*>(op.get()) != nullptr;
+              });
+          const size_t in_cols = fop->InputSchema().ColumnCount();
+          std::vector<size_t> col_map;
+          bool ok = true;
+          if (has_project) {
+            col_map.reserve(op_map->size());
+            for (const size_t s : *op_map) {
+              size_t mapped = s;
+              if (b.spec.post_filter_projection.has_value()) {
+                if (s >= b.spec.post_filter_projection->size()) {
+                  ok = false;
+                  break;
+                }
+                mapped =
+                    static_cast<size_t>((*b.spec.post_filter_projection)[s]);
+              }
+              if (mapped >= in_cols) {
+                ok = false;
+                break;
+              }
+              col_map.push_back(mapped);
+            }
+          } else if (b.spec.post_filter_projection.has_value()) {
+            col_map.reserve(b.spec.post_filter_projection->size());
+            for (const auto s : *b.spec.post_filter_projection) {
+              if (static_cast<size_t>(s) >= in_cols) {
+                ok = false;
+                break;
+              }
+              col_map.push_back(static_cast<size_t>(s));
+            }
+          } else {
+            col_map.resize(in_cols);
+            std::iota(col_map.begin(), col_map.end(), size_t{0});
+          }
+          if (ok) {
+            b.prefix_reduce_col_map = std::move(col_map);
+            b.prefix_reduce_sink = agg;
+          }
+        }
+      }
+    }
   }
   return Status::kSuccess;
 }
@@ -1313,6 +1367,35 @@ Status FanoutPipelineSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
         b.parallel_ops && worker_id < b.worker_prefix_filters.size()
             ? b.worker_prefix_filters[worker_id].get()
             : b.spec.prefix_filter.get();
+    if (pf != nullptr && !branch_tile.Empty() &&
+        b.prefix_reduce_sink != nullptr &&
+        b.prefix_reduce_col_map.has_value()) {
+      if (auto* fop = dynamic_cast<FilterOp*>(pf)) {
+        const size_t in_rows = branch_tile.Size();
+        auto matched = b.prefix_reduce_sink->TryConsumeFilteredTile(
+            ctx, worker_id, branch_tile, fop->Predicate(), fop->InputSchema(),
+            *b.prefix_reduce_col_map);
+        if (!matched.HasValue()) {
+          branch_tile.Reset();
+          ws.scratch.Reset();
+          ws.arena.ReleaseAll();
+          return matched.GetStatus();
+        }
+        if (matched.Value().has_value()) {
+          const size_t kept = *matched.Value();
+          fop->RecordFusedBatch(in_rows, kept);
+          fop->RecordObservedRows(kept);
+          const std::span<const OpPtr> ops =
+              b.parallel_ops ? std::span<const OpPtr>(b.worker_ops[worker_id])
+                             : std::span<const OpPtr>(b.spec.operators);
+          for (const auto& op : ops) {
+            if (op) op->RecordObservedRows(kept);
+          }
+          branch_tile.Reset();
+          continue;
+        }
+      }
+    }
     if (pf != nullptr && !branch_tile.Empty()) {
       bool handled = false;
       Status pf_st = pf->ProcessTileInPlaceSelection(

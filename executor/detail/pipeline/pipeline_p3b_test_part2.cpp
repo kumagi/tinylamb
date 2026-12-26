@@ -25089,5 +25089,63 @@ TEST(PipelineP3bTest, FinishTopKFusedOverflowCheckCatchesPrunedGroups) {
   EXPECT_EQ(fin.GetStatus().GetCode(), StatusCode::kIsInfinity);
 }
 
+TEST(PipelineP3bTest, FanoutPrefixFilterReduceFusionOnReopenedTlcs) {
+  const ScopedEnvVar eager_jit("TINYLAMB_JIT_THRESHOLD_ROWS", "64");
+  const ScopedEnvVar eager_early("TINYLAMB_JIT_EARLY_PROMOTION_ROWS", "64");
+  const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
+  const std::string prefix = "p3b_fanout_fr_" + RandomString();
+  auto run_sql = [](Database& db, TransactionContext& tx,
+                    const std::string& sql) -> StatusOr<std::vector<Row>> {
+    SqlEngine eng(db);
+    ASSIGN_OR_RETURN(Executor, exec, eng.Prepare(tx, sql));
+    std::vector<Row> out;
+    Row row;
+    RowPosition pos;
+    while (exec->Next(&row, &pos)) out.push_back(std::move(row));
+    RETURN_IF_FAIL(exec->GetStatus());
+    return out;
+  };
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(prefix));
+    TransactionContext tx = db->BeginContext();
+    ASSERT_SUCCESS(
+        run_sql(*db, tx, "CREATE TABLE fact(g_low INT64, qty INT64);")
+            .GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(tx, "fact"));
+    for (int64_t i = 0; i < 8192; ++i) {
+      ASSERT_SUCCESS(
+          tbl.Insert(tx.txn_, Row({Value(i % 8), Value(i % 25)})).GetStatus());
+    }
+    ASSERT_SUCCESS(tx.PreCommit());
+    TransactionContext ctx_compact = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(ctx_compact, "fact"));
+    ASSERT_SUCCESS(ctx_compact.PreCommit());
+  }
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(prefix));
+  const ScopeExit cleanup([&]() { db->DeleteAll(); });
+  const std::string q =
+      "WITH base AS (SELECT g_low, qty FROM fact WHERE qty > 10) "
+      "SELECT SUM(qty) FROM base WHERE g_low < 4 "
+      "UNION ALL "
+      "SELECT SUM(qty) FROM base WHERE g_low >= 4";
+  TransactionContext ro = db->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, got, run_sql(*db, ro, q + ";"));
+  ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, ex,
+                        run_sql(*db, ro, "EXPLAIN ANALYZE " + q + ";"));
+  const ScopedEnvVar no_stage("TINYLAMB_DISABLE_STAGE_JIT", "1");
+  ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, ref, run_sql(*db, ro, q + ";"));
+  EXPECT_EQ(ro.Abort(), Status::kSuccess);
+
+  std::string explain;
+  for (const Row& r : ex) explain += std::string(r[0].AsStringView()) + "\n";
+  EXPECT_EQ(got, ref);
+  if (StageEvalEnabled() && JitInt64Kernels::Available()) {
+    EXPECT_NE(explain.find("fused_filter_reduce_batches="), std::string::npos)
+        << explain;
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

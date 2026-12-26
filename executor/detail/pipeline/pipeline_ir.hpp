@@ -47,6 +47,7 @@ namespace tinylamb {
 
 class EvaluationContext;
 struct ExecutorChunkScratch;
+class OocGroupAggSink;
 class PipelineExecutor;
 class SpillableStore;
 class HighProgram;
@@ -883,6 +884,8 @@ class FanoutPipelineSink final : public PipelineSink {
     std::optional<JitBatchKernel> kernel;
     std::vector<std::shared_ptr<PipelineOperator>> worker_prefix_filters;
     std::vector<std::vector<std::shared_ptr<PipelineOperator>>> worker_ops;
+    std::optional<std::vector<size_t>> prefix_reduce_col_map;
+    OocGroupAggSink* prefix_reduce_sink{nullptr};
     bool parallel_ops{false};
   };
   struct alignas(64) WorkerScratch {
