@@ -5909,36 +5909,53 @@ std::optional<Value> EmptyGroupValueForRowCondition(const Expr& e) {
 }
 
 // True when `having` (a selection directly above `agg`) can never be TRUE for
-// a group whose aggregates all hold their empty-group values: some conjunct,
-// with every aggregate output replaced by that value, folds to FALSE (which
-// dominates errors in AND), or the whole predicate is non-throwing and some
-// conjunct folds to FALSE/NULL. Conjuncts referencing grouping keys never
-// fold, so they cannot prove anything.
+// a group whose aggregates all hold their empty-group values without changing
+// exception behavior: every non-aggregate output expression in `agg` must be
+// non-throwing, and scanning `AND` conjuncts left-to-right (matching
+// `EvaluateMaybeShortCircuited`), all preceding conjuncts must be proven
+// non-throwing on an empty group before either (a) a conjunct folds to strict
+// FALSE (short-circuiting trailing conjuncts) or (b) every conjunct is proven
+// non-throwing on an empty group and some conjunct folds to NULL.
 bool HavingRejectsEmptyGroups(const Memo& m, const LE& agg,
                               const Expr& having) {
   std::unordered_map<Str, Value> empty_vals;
+  std::unordered_map<Str, Expr> group_out_exprs;
   StrSet ambiguous;
+  StrSet ambiguous_group;
   for (const NE& t : agg.target_list) {
-    if (t.name.empty() || !t.expression ||
-        t.expression->Type() != TT::kAggregateExp) {
+    if (!t.expression) {
+      continue;
+    }
+    if (t.expression->Type() != TT::kAggregateExp) {
+      if (ContainsParameterSlot(t.expression) ||
+          rd::ContainsAggregate(t.expression) ||
+          !rd::SafePlannerExpression(m, t.expression)) {
+        return false;
+      }
+      if (!t.name.empty()) {
+        const Str key = AsciiToLower(t.name);
+        if (!group_out_exprs.emplace(key, t.expression).second) {
+          ambiguous_group.insert(key);
+        }
+        ambiguous.insert(key);
+      }
+      continue;
+    }
+    if (t.name.empty()) {
       continue;
     }
     const auto v = EmptyGroupValueForRowCondition(t.expression);
     const Str key = AsciiToLower(t.name);
-    if (!v || !empty_vals.emplace(key, *v).second) {
+    if (!v || !empty_vals.emplace(key, *v).second ||
+        group_out_exprs.contains(key)) {
       ambiguous.insert(key);
     }
   }
   if (empty_vals.empty()) {
     return false;
   }
-  const bool all_safe =
-      !ContainsParameterSlot(having) && rd::SafePlannerExpression(m, having);
-  for (const Expr& c : SplitConjuncts(having)) {
-    if (!c || ContainsParameterSlot(c)) {
-      continue;
-    }
-    const auto sub = RewriteColumnsWithMap(c, [&](const Col& col) -> OptExpr {
+  const auto subst_empty = [&](const Expr& e) -> OptExpr {
+    return RewriteColumnsWithMap(e, [&](const Col& col) -> OptExpr {
       const Str key = AsciiToLower(col.name);
       const auto it = empty_vals.find(key);
       if (!col.schema.empty() || it == empty_vals.end() ||
@@ -5947,18 +5964,70 @@ bool HavingRejectsEmptyGroups(const Memo& m, const LE& agg,
       }
       return ConstantValueExp(it->second);
     });
-    if (!sub || !(*sub)->TouchedColumns().empty()) {
-      continue;
+  };
+  const auto resolve_group_outs = [&](const Expr& e) -> OptExpr {
+    return RewriteColumnsWithMap(e, [&](const Col& col) -> OptExpr {
+      if (!col.schema.empty()) {
+        return std::nullopt;
+      }
+      const Str key = AsciiToLower(col.name);
+      if (ambiguous_group.contains(key) || empty_vals.contains(key)) {
+        return std::nullopt;
+      }
+      const auto it = group_out_exprs.find(key);
+      return it != group_out_exprs.end() ? OptExpr(it->second) : std::nullopt;
+    });
+  };
+  const auto is_conj_safe_on_empty = [&](const Expr& e) -> bool {
+    if (!e || ContainsParameterSlot(e) || ContainsVolatileCall(e) ||
+        ExpressionContainsQuery(e)) {
+      return false;
     }
-    const StatusOr<Value> v = (*sub)->TryEvaluate(Row{}, Schema{});
-    if (!v.HasValue()) {
-      continue;
-    }
-    if (!v.Value().IsNull() && !v.Value().Truthy()) {
+    if (rd::SafePlannerExpression(m, e)) {
       return true;
     }
-    if (all_safe && v.Value().IsNull()) {
+    const OptExpr sub = subst_empty(e);
+    const Expr cur = (sub && *sub) ? *sub : e;
+    if (rd::SafePlannerExpression(m, cur)) {
       return true;
+    }
+    if (const OptExpr rew = resolve_group_outs(cur);
+        rew && *rew && !ContainsParameterSlot(*rew) &&
+        rd::SafePlannerExpression(m, *rew)) {
+      return true;
+    }
+    if (cur->TouchedColumns().empty()) {
+      return cur->TryEvaluate(Row{}, Schema{}).HasValue();
+    }
+    return false;
+  };
+  const auto conjs = SplitConjuncts(having);
+  bool all_safe =
+      !ContainsParameterSlot(having) && rd::SafePlannerExpression(m, having);
+  if (!all_safe) {
+    all_safe = rg::all_of(conjs, is_conj_safe_on_empty);
+  }
+  for (const Expr& c : conjs) {
+    if (!c || ContainsParameterSlot(c) || ContainsVolatileCall(c) ||
+        ExpressionContainsQuery(c)) {
+      break;
+    }
+    const OptExpr sub = subst_empty(c);
+    bool empty_eval_ok = false;
+    if (sub && *sub && (*sub)->TouchedColumns().empty()) {
+      const StatusOr<Value> v = (*sub)->TryEvaluate(Row{}, Schema{});
+      if (v.HasValue()) {
+        empty_eval_ok = true;
+        if (!v.Value().IsNull() && !v.Value().Truthy()) {
+          return true;
+        }
+        if (all_safe && v.Value().IsNull()) {
+          return true;
+        }
+      }
+    }
+    if (!empty_eval_ok && !is_conj_safe_on_empty(c)) {
+      break;
     }
   }
   return false;

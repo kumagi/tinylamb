@@ -66,6 +66,25 @@ class SargSql {
     return rows[0].values_[0].value.int_value;
   }
 
+  StatusOr<std::vector<Row>> TryQuery(const std::string& sql) {
+    TransactionContext ctx = db_->BeginContext();
+    SqlEngine engine(*db_);
+    StatusOr<QueryResult> r = engine.Execute(ctx, sql);
+    if (!r.HasValue()) {
+      const Status st = r.GetStatus();
+      (void)ctx.txn_.Abort();
+      return st;
+    }
+    std::vector<Row> rows;
+    r.Value().ForEach([&](const Row& row) { rows.push_back(row); });
+    const Status st = r.Value().GetStatus();
+    (void)ctx.txn_.Abort();
+    if (st != Status::kSuccess) {
+      return st;
+    }
+    return rows;
+  }
+
   std::string Explain(const std::string& sql) {
     std::string text;
     for (const Row& row : Query("EXPLAIN " + sql)) {
@@ -250,6 +269,58 @@ TEST(RboSargPropagationTest, PullUpFailsClosedOnCaseInsensitiveCollation) {
 
   EXPECT_EQ(c_grouped, 1);
   EXPECT_EQ(c_uni, 3);
+}
+
+TEST(RboSargPropagationTest, HavingFilterPushdownPreservesLeftToRightErrors) {
+  SargSql sql;
+  sql.Exec("CREATE TABLE ht (k INT64, x INT64);");
+  sql.Exec("INSERT INTO ht VALUES (0, -5), (1, 10);");
+
+  // Preceding potentially-throwing conjunct `(1 / k > 0)` blocks
+  // `aggregate_filter_disjunction_pushdown` (note: runtime `WHERE`/`HAVING`
+  // uses `EvaluateConjunctsTolerant` per docs/ir/70-pipeline-ir-v0.1.md §8.17,
+  // so verify the optimizer does NOT push `ht.x > 0` below HashAggregate).
+  const std::string unsafe_prefix_sql =
+      "SELECT k, COUNT(*) FILTER (WHERE x > 0) FROM ht GROUP BY k "
+      "HAVING (1 / k > 0) AND COUNT(*) FILTER (WHERE x > 0) > 0";
+  const std::string unsafe_plan = sql.Explain(unsafe_prefix_sql);
+  EXPECT_EQ(unsafe_plan.find("Selection: (ht.x > 0)"), std::string::npos)
+      << unsafe_plan;
+  EXPECT_EQ(unsafe_plan.find("rbo:simplify_aggregates"), std::string::npos)
+      << unsafe_plan;
+
+  // Empty-group NULL (`SUM > 0`) followed by potentially-throwing conjunct must
+  // also block pushdown.
+  const std::string null_then_throw =
+      "SELECT k, SUM(x) FILTER (WHERE x > 0) FROM ht GROUP BY k "
+      "HAVING SUM(x) FILTER (WHERE x > 0) > 0 AND (1 / k > 0)";
+  const std::string null_plan = sql.Explain(null_then_throw);
+  EXPECT_EQ(null_plan.find("Selection: (ht.x > 0)"), std::string::npos)
+      << null_plan;
+  EXPECT_EQ(null_plan.find("rbo:simplify_aggregates"), std::string::npos)
+      << null_plan;
+
+  // Reversed order (strict FALSE on empty group comes first) still pushes down.
+  const std::string reversed_sql =
+      "SELECT k, COUNT(*) FILTER (WHERE x > 0) FROM ht GROUP BY k "
+      "HAVING COUNT(*) FILTER (WHERE x > 0) > 0 AND (1 / k > 0)";
+  const auto rev_rows = sql.Query(reversed_sql);
+  const std::string rev_plan = sql.Explain(reversed_sql);
+  ASSERT_EQ(rev_rows.size(), 1U);
+  EXPECT_EQ(rev_rows[0].values_[0], Value(int64_t{1}));
+  EXPECT_EQ(rev_rows[0].values_[1], Value(int64_t{1}));
+  EXPECT_NE(rev_plan.find("Selection: (ht.x > 0)"), std::string::npos)
+      << rev_plan;
+  EXPECT_NE(rev_plan.find("rbo:simplify_aggregates"), std::string::npos)
+      << rev_plan;
+
+  // Safe preceding conjunct (`k > 0`) still allows pushdown.
+  const std::string safe_prefix_sql =
+      "SELECT k, COUNT(*) FILTER (WHERE x > 0) FROM ht GROUP BY k "
+      "HAVING k > 0 AND COUNT(*) FILTER (WHERE x > 0) > 0";
+  const std::string safe_plan = sql.Explain(safe_prefix_sql);
+  EXPECT_NE(safe_plan.find("rbo:simplify_aggregates"), std::string::npos)
+      << safe_plan;
 }
 
 }  // namespace
