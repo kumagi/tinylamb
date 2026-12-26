@@ -5753,33 +5753,58 @@ struct AtomicColumnPredicate {
   Value value;
 };
 
+std::optional<Value> TryExtractConstantLiteral(const Expression& expr,
+                                               int depth = 0) {
+  if (!expr || depth > 16) {
+    return std::nullopt;
+  }
+  if (expr->Type() == TypeTag::kConstantValue) {
+    return expr->AsConstantValue().GetValue();
+  }
+  if (expr->Type() == TypeTag::kArrayExp) {
+    if (!expr->TouchedColumns().empty() ||
+        !expr->IsSafeForSampleEval(16 - depth)) {
+      return std::nullopt;
+    }
+    StatusOr<Value> val = expr->TryEvaluate(Row(), Schema());
+    if (!val.HasValue() || val.Value().type != ValueType::kArray ||
+        val.Value().ArrayElements().empty()) {
+      return std::nullopt;
+    }
+    return val.MoveValue();
+  }
+  return std::nullopt;
+}
+
 std::optional<AtomicColumnPredicate> ExtractAtomicPredicate(
     const Schema& schema, const Expression& expr) {
   if (!expr || expr->Type() != TypeTag::kBinaryExp) {
     return std::nullopt;
   }
   const auto& b = expr->AsBinaryExpression();
-  if (b.Left()->Type() == TypeTag::kColumnValue &&
-      b.Right()->Type() == TypeTag::kConstantValue) {
-    const int col =
-        ResolveColumn(schema, b.Left()->AsColumnValue().GetColumnName());
-    return AtomicColumnPredicate{
-        .column = col,
-        .operation = b.Op(),
-        .value = NormalizePredicateLiteralForColumn(
-            schema, col, b.Right()->AsConstantValue().GetValue())};
+  if (b.Left()->Type() == TypeTag::kColumnValue) {
+    if (const std::optional<Value> rhs_val =
+            TryExtractConstantLiteral(b.Right())) {
+      const int col =
+          ResolveColumn(schema, b.Left()->AsColumnValue().GetColumnName());
+      return AtomicColumnPredicate{
+          .column = col,
+          .operation = b.Op(),
+          .value = NormalizePredicateLiteralForColumn(schema, col, *rhs_val)};
+    }
   }
   // Only flip symmetric/reversible relational comparisons; never rewrite
   // `'foo%' LIKE col` into `col LIKE 'foo%'`.
-  if (b.Left()->Type() == TypeTag::kConstantValue &&
-      b.Right()->Type() == TypeTag::kColumnValue && IsRelationalOp(b.Op())) {
-    const int col =
-        ResolveColumn(schema, b.Right()->AsColumnValue().GetColumnName());
-    return AtomicColumnPredicate{
-        .column = col,
-        .operation = ReverseComparison(b.Op()),
-        .value = NormalizePredicateLiteralForColumn(
-            schema, col, b.Left()->AsConstantValue().GetValue())};
+  if (b.Right()->Type() == TypeTag::kColumnValue && IsRelationalOp(b.Op())) {
+    if (const std::optional<Value> lhs_val =
+            TryExtractConstantLiteral(b.Left())) {
+      const int col =
+          ResolveColumn(schema, b.Right()->AsColumnValue().GetColumnName());
+      return AtomicColumnPredicate{
+          .column = col,
+          .operation = ReverseComparison(b.Op()),
+          .value = NormalizePredicateLiteralForColumn(schema, col, *lhs_val)};
+    }
   }
   return std::nullopt;
 }
@@ -6968,7 +6993,11 @@ std::optional<ExprAtomicPredicate> ExtractExprAtomicPredicate(
           BinaryOperation eff_op) -> std::optional<ExprAtomicPredicate> {
     if (!lhs || !rhs || lhs->Type() == TypeTag::kColumnValue ||
         lhs->Type() == TypeTag::kConstantValue ||
-        rhs->Type() != TypeTag::kConstantValue) {
+        lhs->Type() == TypeTag::kArrayExp) {
+      return std::nullopt;
+    }
+    const std::optional<Value> rhs_val = TryExtractConstantLiteral(rhs);
+    if (!rhs_val.has_value()) {
       return std::nullopt;
     }
     const ColumnStats* es = table.FindExpressionStats(schema, lhs);
@@ -6982,7 +7011,7 @@ std::optional<ExprAtomicPredicate> ExtractExprAtomicPredicate(
     return ExprAtomicPredicate{.canonical_key = std::move(*key),
                                .stats = es,
                                .operation = eff_op,
-                               .value = rhs->AsConstantValue().GetValue()};
+                               .value = *rhs_val};
   };
   if (auto r = try_side(bin.Left(), bin.Right(), op)) {
     return r;
@@ -7148,7 +7177,7 @@ bool IsSingleCoveredExprPred(const TableStatistics& table, const Schema& schema,
         return false;
       }
       return std::ranges::all_of(in.list_, [](const Expression& it) {
-        return it != nullptr && it->Type() == TypeTag::kConstantValue;
+        return TryExtractConstantLiteral(it).has_value();
       });
     }
     if (e->Type() == TypeTag::kBinaryExp) {
@@ -7438,13 +7467,14 @@ double EstimateAndPredicate(const TableStatistics& table, const Schema& schema,
         for (const Expression& ie : in_exprs) {
           std::vector<Value> cur;
           for (const Expression& item : ie->AsInExpression().list_) {
-            if (!item || item->Type() != TypeTag::kConstantValue) {
+            const std::optional<Value> item_val =
+                TryExtractConstantLiteral(item);
+            if (!item_val.has_value()) {
               all_const_in = false;
               break;
             }
             CoercedBound cb = CoerceBound(
-                NormalizePredicateLiteralForColumn(
-                    schema, col, item->AsConstantValue().GetValue()),
+                NormalizePredicateLiteralForColumn(schema, col, *item_val),
                 cs.Type(), is_unsigned, BinaryOperation::kEquals);
             if (cb.kind == CoercedBound::Kind::kUnknown) {
               all_const_in = false;
@@ -8058,17 +8088,17 @@ double EstimatePredicate(const TableStatistics& table,
       std::vector<Value> cand;
       cand.reserve(in.list_.size());
       for (const Expression& item : in.list_) {
-        if (!item || item->Type() != TypeTag::kConstantValue) {
+        const std::optional<Value> item_val = TryExtractConstantLiteral(item);
+        if (!item_val.has_value()) {
           if (is_blind_fallback != nullptr) {
             *is_blind_fallback = true;
           }
           return 0.25;
         }
-        const Value& v = item->AsConstantValue().GetValue();
-        if (v.IsNull() || IsDoubleNaN(v)) {
+        if (item_val->IsNull() || IsDoubleNaN(*item_val)) {
           continue;
         }
-        cand.push_back(v);
+        cand.push_back(*item_val);
       }
       double sel = 0.0;
       for (const size_t i : FirstDistinctValueIndices(cand, coll)) {
@@ -8085,15 +8115,15 @@ double EstimatePredicate(const TableStatistics& table,
     cand.reserve(in.list_.size());
     size_t unknown_items = 0;
     for (const Expression& item : in.list_) {
-      if (!item || item->Type() != TypeTag::kConstantValue) {
+      const std::optional<Value> item_val = TryExtractConstantLiteral(item);
+      if (!item_val.has_value()) {
         if (is_blind_fallback != nullptr) {
           *is_blind_fallback = true;
         }
         return 0.25;
       }
       CoercedBound cb = CoerceBound(
-          NormalizePredicateLiteralForColumn(
-              schema, target_col, item->AsConstantValue().GetValue()),
+          NormalizePredicateLiteralForColumn(schema, target_col, *item_val),
           st.Type(), is_unsigned, BinaryOperation::kEquals);
       if (cb.kind == CoercedBound::Kind::kUnknown) {
         ++unknown_items;
@@ -8429,8 +8459,11 @@ double EstimatePredicate(const TableStatistics& table,
     const bool is_distinct = binary.Op() == BinaryOperation::kIsDistinctFrom;
     const auto col_const = [&](const Expression& a,
                                const Expression& b) -> std::optional<double> {
-      if (a->Type() != TypeTag::kColumnValue ||
-          b->Type() != TypeTag::kConstantValue) {
+      if (a->Type() != TypeTag::kColumnValue) {
+        return std::nullopt;
+      }
+      const std::optional<Value> b_val = TryExtractConstantLiteral(b);
+      if (!b_val.has_value()) {
         return std::nullopt;
       }
       const int off =
@@ -8442,8 +8475,7 @@ double EstimatePredicate(const TableStatistics& table,
       if (!st.Unmeasured() && table.Rows() == 0) {
         return 0.0;
       }
-      const Value v = NormalizePredicateLiteralForColumn(
-          schema, off, b->AsConstantValue().GetValue());
+      const Value v = NormalizePredicateLiteralForColumn(schema, off, *b_val);
       double eq_prob = 0.0;
       if (v.IsNull()) {
         eq_prob =
@@ -17033,6 +17065,10 @@ double TableStatistics::EstimateSelectivity(const Schema& schema,
         for (const auto& cand : in.List()) {
           self(self, cand, depth + 1);
         }
+      } else if (t == TypeTag::kArrayExp) {
+        if (!TryExtractConstantLiteral(e).has_value()) {
+          is_complex = true;
+        }
       } else if (t != TypeTag::kColumnValue && t != TypeTag::kConstantValue) {
         // CASE, CAST, or immutable FunctionCall (already validated by
         // IsSafeForSampleEval).
@@ -17296,13 +17332,13 @@ void CollectDomainConstraints(const TableStatistics& table,
     std::vector<Value> cand;
     cand.reserve(in.list_.size());
     for (const Expression& item : in.list_) {
-      if (!item || item->Type() != TypeTag::kConstantValue) {
+      const std::optional<Value> item_val = TryExtractConstantLiteral(item);
+      if (!item_val.has_value()) {
         return;
       }
-      CoercedBound cb =
-          CoerceBound(NormalizePredicateLiteralForColumn(
-                          schema, off, item->AsConstantValue().GetValue()),
-                      st.Type(), is_unsigned, BinaryOperation::kEquals);
+      CoercedBound cb = CoerceBound(
+          NormalizePredicateLiteralForColumn(schema, off, *item_val),
+          st.Type(), is_unsigned, BinaryOperation::kEquals);
       if (cb.kind == CoercedBound::Kind::kUnknown) {
         return;
       }

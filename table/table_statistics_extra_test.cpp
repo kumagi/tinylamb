@@ -6927,4 +6927,110 @@ TEST(StatsV9CollectionTest, NestedUndCiLiteralPredicatesMatchStoredStats) {
   db->DeleteAll();
 }
 
+TEST(StatsV9CollectionTest, ArrayLiteralExpressionPredicatesMatchStoredStats) {
+  ScopedEnvVar disable_auto_tlcs("TINYLAMB_ANALYZE_AUTO_TLCS", "0");
+  const std::string path = "arr_exp_stats_" + RandomString(12);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(path));
+
+  Column ci_elem("", ValueType::kVarChar);
+  ci_elem.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  Column a_col_def("a", ValueType::kArray);
+  ASSERT_SUCCESS(a_col_def.SetNestedColumns({ci_elem}));
+  Column i_elem("", ValueType::kInt64);
+  Column ai_col_def("ai", ValueType::kArray);
+  ASSERT_SUCCESS(ai_col_def.SetNestedColumns({i_elem}));
+  const Schema sc("t_arr_skew",
+                  {Column("id", ValueType::kInt64), a_col_def, ai_col_def});
+
+  constexpr int64_t kRare = 100;
+  constexpr int64_t kTotal = 4000;
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, sc));
+    for (int64_t i = 1; i <= kTotal; ++i) {
+      Value av = Value::Array({Value(i <= kRare ? "B" : "a")}, "STRING");
+      Value aiv =
+          Value::Array({Value(i <= kRare ? int64_t{1} : int64_t{2})}, "INT64");
+      ASSERT_SUCCESS(a_col_def.ValidateAndCoerceValue(&av));
+      ASSERT_SUCCESS(ai_col_def.ValidateAndCoerceValue(&aiv));
+      ASSERT_SUCCESS(
+          tbl.Insert(ctx.txn_, Row({Value(i), std::move(av), std::move(aiv)}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(db->RefreshStatistics(ctx, "t_arr_skew"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  TransactionContext ro = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(TableStatistics, stats,
+                        db->GetStatistics(ro, "t_arr_skew"));
+  const Expression a_col = ColumnValueExp(ColumnName("t_arr_skew", "a"));
+  const Expression ai_col = ColumnValueExp(ColumnName("t_arr_skew", "ai"));
+  const auto arr_s = [](const char* s) {
+    return ArrayExpressionExp({ConstantValueExp(Value(s))}, "STRING");
+  };
+  const auto arr_i = [](int64_t v) {
+    return ArrayExpressionExp({ConstantValueExp(Value(v))}, "INT64");
+  };
+
+  EXPECT_TRUE(arr_s("B")->IsSafeForSampleEval(16));
+  EXPECT_TRUE(
+      ArrayExpressionExp({arr_i(1)}, "ARRAY<INT64>")->IsSafeForSampleEval(16));
+  EXPECT_FALSE(arr_s("B")->IsSafeForSampleEval(0));
+  EXPECT_FALSE(
+      ArrayExpressionExp(
+          {FunctionCallExp("ERROR", {ConstantValueExp(Value("x"))})}, "STRING")
+          ->IsSafeForSampleEval(16));
+  EXPECT_FALSE(ArrayExpressionExp(std::vector<Expression>(
+                                      65, ConstantValueExp(Value(int64_t{1}))),
+                                  "INT64")
+                   ->IsSafeForSampleEval(16));
+
+  const auto est = [&](const Expression& pred) {
+    return stats.EstimateSelectivity(sc, pred) * static_cast<double>(kTotal);
+  };
+  EXPECT_NEAR(
+      est(BinaryExpressionExp(a_col, BinaryOperation::kEquals, arr_s("B"))),
+      kRare, kRare * 0.1);
+  EXPECT_NEAR(
+      est(BinaryExpressionExp(a_col, BinaryOperation::kEquals, arr_s("a"))),
+      kTotal - kRare, (kTotal - kRare) * 0.1);
+  EXPECT_NEAR(
+      est(BinaryExpressionExp(ai_col, BinaryOperation::kEquals, arr_i(1))),
+      kRare, kRare * 0.1);
+  EXPECT_NEAR(est(InExpressionExp(a_col, {arr_s("b"), arr_s("A")})), kTotal,
+              kTotal * 0.1);
+  EXPECT_NEAR(est(BinaryExpressionExp(
+                  a_col, BinaryOperation::kIsNotDistinctFrom, arr_s("B"))),
+              kRare, kRare * 0.1);
+
+  // Empty array stays conservative on stats (0.25 without a row sample), and
+  // non-constant / throwing array expressions stay conservative even with one.
+  const Expression empty_arr = ArrayExpressionExp({}, "STRING");
+  const Expression nonconst_arr = ArrayExpressionExp({a_col}, "STRING");
+  const Expression throwing_arr = ArrayExpressionExp(
+      {BinaryExpressionExp(ConstantValueExp(Value(int64_t{1})),
+                           BinaryOperation::kDivide,
+                           ConstantValueExp(Value(int64_t{0})))},
+      "INT64");
+  TableStatistics no_sample(sc);
+  no_sample.Assign(stats.Rows(),
+                   {stats.Column(0), stats.Column(1), stats.Column(2)},
+                   stats.LayoutGeneration(), stats.IsMeasured());
+  EXPECT_DOUBLE_EQ(
+      no_sample.EstimateSelectivity(
+          sc, BinaryExpressionExp(a_col, BinaryOperation::kEquals, empty_arr)),
+      0.25);
+  EXPECT_DOUBLE_EQ(stats.EstimateSelectivity(
+                       sc, BinaryExpressionExp(a_col, BinaryOperation::kEquals,
+                                               nonconst_arr)),
+                   0.25);
+  EXPECT_DOUBLE_EQ(stats.EstimateSelectivity(
+                       sc, BinaryExpressionExp(ai_col, BinaryOperation::kEquals,
+                                               throwing_arr)),
+                   0.25);
+
+  db->DeleteAll();
+}
+
 }  // namespace tinylamb

@@ -49,6 +49,17 @@ class ArrayExpression : public ExpressionBase {
   [[nodiscard]] std::string ToString() const override;
   void Dump(std::ostream& o) const override;
   [[nodiscard]] TypeTag NodeKind() const override { return TypeTag::kArrayExp; }
+  [[nodiscard]] bool IsSafeForSampleEval(int max_depth) const override {
+    if (max_depth <= 0 || elements_.size() > 64) {
+      return false;
+    }
+    for (const Expression& elem : elements_) {
+      if (elem == nullptr || !elem->IsSafeForSampleEval(max_depth - 1)) {
+        return false;
+      }
+    }
+    return true;
+  }
   [[nodiscard]] std::unordered_set<ColumnName> TouchedColumns() const override;
 
  private:
