@@ -1148,9 +1148,9 @@ void StoreCompiledPlanWithPsp(
         fresh.table_stats_epochs = fill_stats_epochs;
         fresh.predicates = std::move(psp_preds);
         meta = &psp_reg.Put(meta_key, std::move(fresh));
-        PlanCacheOorTracker::Instance().Record(meta_key, database,
-                                               fill_catalog_id, fill_epoch,
-                                               fill_stats_epochs, ctx);
+        SqlEngine::RecordPlanCacheOorBaseline(meta_key, database,
+                                              fill_catalog_id, fill_epoch,
+                                              fill_stats_epochs, ctx);
       }
     }
     if (psp_bucket.has_value()) {
@@ -1181,11 +1181,11 @@ void StoreCompiledPlanWithPsp(
   }
   if (store_thread_plan) {
     if (compiled->immutable_exact_read) {
-      PlanCacheOorTracker::Instance().Record(
+      SqlEngine::RecordPlanCacheOorBaseline(
           PlanCacheKeyWithSettings(fingerprint, opt_bits, mem), database,
           fill_catalog_id, fill_epoch, fill_stats_epochs, ctx);
     }
-    PlanCacheOorTracker::Instance().Record(
+    SqlEngine::RecordPlanCacheOorBaseline(
         PlanCacheKeyWithSettings(store_fp, opt_bits, mem), database,
         fill_catalog_id, fill_epoch, fill_stats_epochs, ctx);
     StoreThreadCompiledPlan(store_fp, std::move(compiled));
@@ -15452,6 +15452,16 @@ optional<Executor> SqlEngine::ServeFromPlanCache(
     return nullopt;
   }
   return nullopt;
+}
+
+void SqlEngine::RecordPlanCacheOorBaseline(
+    const string& settings_key, const Database* database,
+    uint64_t catalog_instance_id, uint64_t schema_epoch,
+    const vector<pair<string, uint64_t>>& table_stats_epochs,
+    const TxnCtx& ctx) {
+  PlanCacheOorTracker::Instance().Record(settings_key, database,
+                                         catalog_instance_id, schema_epoch,
+                                         table_stats_epochs, ctx);
 }
 
 void SqlEngine::ClearTemplateCacheForTest() {

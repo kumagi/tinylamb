@@ -193,6 +193,16 @@ class SqlEngine {
   enum class ForUpdateWaitMode { kWait, kNoWait };
   void SetForUpdateWaitMode(ForUpdateWaitMode m) { for_update_wait_mode_ = m; }
 
+  // Records the committed non-delete mutation baseline for a settings-scoped
+  // plan-cache key (`PlanCacheKeyWithSettings`) in `PlanCacheOorTracker` so
+  // subsequent bulk out-of-range inserts invalidate cached plans (including
+  // DML plans remembered via `RememberSpecializedPlan`).
+  static void RecordPlanCacheOorBaseline(
+      const std::string& settings_key, const Database* database,
+      uint64_t catalog_instance_id, uint64_t schema_epoch,
+      const std::vector<std::pair<std::string, uint64_t>>& table_stats_epochs,
+      const TransactionContext& ctx);
+
  private:
   SqlEngine(Database& database,
             std::shared_ptr<feedback::CeFeedbackCache> shared_ce_feedback);
