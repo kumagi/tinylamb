@@ -1572,6 +1572,47 @@ TEST_F(MaterializedViewTest, RefreshFillsArraysOfAViewCreatedEmpty) {
   EXPECT_NE(last_error_.find("column type changed"), std::string::npos);
 }
 
+// Empty-created STRUCT / ARRAY<STRUCT> MVs stay untyped (`!HasNestedType()`),
+// so a first refresh carrying a collated field alongside a NULL sibling must
+// still fail with kConflicts instead of silently stripping the collation.
+TEST_F(MaterializedViewTest,
+       RefreshRejectsEmptyCreatedCollatedContainerWithPartialNull) {
+  Run("CREATE TABLE src_st (id INT64, c STRING, n INT64);");
+  Run("CREATE MATERIALIZED VIEW mv_st_ci AS "
+      "SELECT id, STRUCT(COLLATE(c, 'und:ci') AS c, n AS n) AS s "
+      "FROM src_st;");
+  Run("CREATE MATERIALIZED VIEW mv_arr_st_ci AS "
+      "SELECT id, [STRUCT(COLLATE(c, 'und:ci') AS c, n AS n)] AS a "
+      "FROM src_st;");
+  Run("CREATE MATERIALIZED VIEW mv_nested_ci AS "
+      "SELECT id, STRUCT(n AS n, STRUCT(COLLATE(c, 'und:ci') AS c, "
+      "n AS m) AS inner_s) AS s FROM src_st;");
+  Run("CREATE MATERIALIZED VIEW mv_arr_i64 AS "
+      "SELECT id, [n] AS a FROM src_st;");
+  Run("INSERT INTO src_st VALUES (1, 'a', NULL);");
+
+  const StatusOr<Executor> st_ref =
+      engine_->Prepare(*context_, "REFRESH MATERIALIZED VIEW mv_st_ci;");
+  EXPECT_FALSE(st_ref.HasValue());
+  EXPECT_EQ(st_ref.GetStatus().GetCode(), StatusCode::kConflicts);
+
+  const StatusOr<Executor> arr_ref =
+      engine_->Prepare(*context_, "REFRESH MATERIALIZED VIEW mv_arr_st_ci;");
+  EXPECT_FALSE(arr_ref.HasValue());
+  EXPECT_EQ(arr_ref.GetStatus().GetCode(), StatusCode::kConflicts);
+
+  const StatusOr<Executor> nested_ref =
+      engine_->Prepare(*context_, "REFRESH MATERIALIZED VIEW mv_nested_ci;");
+  EXPECT_FALSE(nested_ref.HasValue());
+  EXPECT_EQ(nested_ref.GetStatus().GetCode(), StatusCode::kConflicts);
+
+  // Plain non-collated ARRAY<INT64> still succeeds on partial NULL / non-NULL.
+  Run("INSERT INTO src_st VALUES (2, 'b', 42);");
+  Run("REFRESH MATERIALIZED VIEW mv_arr_i64;");
+  EXPECT_EQ(Run("SELECT a[OFFSET(0)] FROM mv_arr_i64 ORDER BY id;"),
+            (std::vector<Row>{Row({Value()}), Row({Value(42)})}));
+}
+
 // Parts that are NULL in some or all rows say nothing about their type, and
 // must not hide a change in the ones that do.
 TEST_F(MaterializedViewTest, RefreshIgnoresPartsThatAreNull) {

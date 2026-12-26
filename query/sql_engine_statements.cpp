@@ -6082,8 +6082,10 @@ bool RefreshColumnChanged(const Column& got, const Column& want,
   if (!want.HasNestedType()) {
     // The view never learned its parts, typically because it was created
     // without rows. Its column strips nested collations, so accept only rows
-    // that have none to lose.
-    return (observed || src_nested) && HasNestedCollation(got);
+    // that have none to lose. Check `shape` too because a partial NULL sibling
+    // leaves `ObservedShape::ToColumn()` empty and `got` untyped.
+    return (observed || src_nested) &&
+           (HasNestedCollation(got) || (shape != nullptr && shape->Collated()));
   }
   if (!got.HasNestedType()) {
     return shape != nullptr && ObservedShapeChanged(*shape, want, depth);
