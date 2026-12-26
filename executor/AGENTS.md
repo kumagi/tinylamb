@@ -79,7 +79,11 @@ and `query_memory`, `spill_file`, and `hash_join_mode.hpp` moved to
   `executor/detail/ooc/` (`OocSortSink`, `OocDistinctSink`, `OocGroupAggSink`,
   `OocWindowSink`, `OocSetOpCoordinator`, `IncrementalSortSource`,
   `ExternalSorter`), sharing `type/collation.hpp`'s `SortKeyOrder` /
-  `EqualUnderCollation` and `AggregateAccumulator` semantics (the historical
+  `EqualUnderCollation` and `AggregateAccumulator` semantics. Set operations
+  compare text by the tags of the two values: DISTINCT results collapse like
+  GROUP BY (`CanonicalDistinctValue`), while EXCEPT / INTERSECT match rows as
+  IN does (their anti / semi join form in the memo), including the
+  `und:ci` vs `binary` conflict error (the historical
   standalone operators `sort`, `topn`, `incremental_sort`, `pdqsort`,
   `aggregation`, `grouped_aggregate`, `parallel_aggregation`, `distinct`,
   `window`, `set_operation`, `merge_append`, and `pipeline_breaker.hpp` were

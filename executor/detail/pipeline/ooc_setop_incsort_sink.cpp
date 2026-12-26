@@ -17,6 +17,7 @@
 #include "executor/detail/pipeline/ooc_sinks.hpp"
 #include "executor/detail/pipeline/pipeline_ops.hpp"
 #include "executor/detail/scan_filter.hpp"
+#include "expression/binary_expression.hpp"
 #include "expression/cast_expression.hpp"
 #include "expression/rewrite.hpp"
 #include "index/index.hpp"
@@ -327,8 +328,52 @@ Status CoerceTileToSchema(TileView* tile, TileArena& arena,
   return Status::kSuccess;
 }
 
-bool SameSetRow(const Row& l, const Row& r, size_t cols,
-                const std::vector<bool>& ci = {}) {
+// The collation of each text part of a value, in order.
+void AppendTextTags(const Value& v,  // NOLINT(misc-no-recursion)
+                    std::string* out) {
+  if (v.type == ValueType::kVarChar) {
+    out->push_back(static_cast<char>(v.Collation()));
+  } else if (v.type == ValueType::kArray) {
+    for (const Value& elem : v.ArrayElements()) {
+      AppendTextTags(elem, out);
+    }
+  } else if (v.type == ValueType::kStruct) {
+    for (const auto& field : v.StructFields()) {
+      AppendTextTags(field.second, out);
+    }
+  }
+}
+
+// Folds all text of a value, whatever its collation. Values that `=` can call
+// equal have equal images; the reverse needs SetRowsMatch.
+Value FoldAllText(const Value& v,  // NOLINT(misc-no-recursion)
+                  size_t depth = 0) {
+  if (v.type == ValueType::kVarChar && !v.IsJson()) {
+    return Value(FoldCaseForCollation(v.value.varchar_value));
+  }
+  if (depth >= Value::kMaxArrayNestingDepth) {
+    return v;
+  }
+  if (v.type == ValueType::kStruct) {
+    std::vector<std::pair<std::string, Value>> fields = v.StructFields();
+    for (auto& field : fields) {
+      field.second = FoldAllText(field.second, depth + 1);
+    }
+    return Value::Struct(std::move(fields));
+  }
+  if (v.type == ValueType::kArray) {
+    std::vector<Value> elems = v.ArrayElements();
+    for (Value& elem : elems) {
+      elem = FoldAllText(elem, depth + 1);
+    }
+    return Value::Array(std::move(elems), v.ArrayElementSqlType());
+  }
+  return relational_detail::CanonicalDistinctValue(v);
+}
+
+// The peers of one group entry: equal DISTINCT images and equal collations.
+// Such rows match, and conflict with, the same rows of any other input.
+bool SameSetRow(const Row& l, const Row& r, size_t cols) {
   if (l.Count() < cols || r.Count() < cols) {
     return false;
   }
@@ -342,15 +387,13 @@ bool SameSetRow(const Row& l, const Row& r, size_t cols,
     if (a.type == ValueType::kDouble) {
       eq = CompareForOrderBy(a, b) == 0;
     } else if (a.type == ValueType::kStruct || a.type == ValueType::kArray) {
-      eq = relational_detail::CanonicalDistinctValue(a) ==
-           relational_detail::CanonicalDistinctValue(b);
+      std::string a_tags, b_tags;
+      AppendTextTags(a, &a_tags);
+      AppendTextTags(b, &b_tags);
+      eq = a_tags == b_tags && relational_detail::CanonicalDistinctValue(a) ==
+                                   relational_detail::CanonicalDistinctValue(b);
     } else if (a.type == ValueType::kVarChar) {
-      const bool is_ci = !a.IsJson() && !b.IsJson() && i < ci.size() && ci[i];
-      eq = !is_ci ? EqualUnderCollation(a, b)
-                  : (ResolveCollation(a, b) == Collation::kBinary
-                         ? (a == b)
-                         : CompareUnderCollation(
-                               a, b, Collation::kCaseInsensitive) == 0);
+      eq = a.Collation() == b.Collation() && EqualUnderCollation(a, b);
     } else {
       eq = (a == b);
     }
@@ -361,9 +404,42 @@ bool SameSetRow(const Row& l, const Row& r, size_t cols,
   return true;
 }
 
+// DISTINCT and GROUP BY peers, whatever their collations.
+bool SameDistinctRow(const Row& l, const Row& r, size_t cols) {
+  for (size_t i = 0; i < cols; ++i) {
+    if (!relational_detail::DistinctValueEqual{}(
+            relational_detail::CanonicalDistinctValue(l[i]),
+            relational_detail::CanonicalDistinctValue(r[i]))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Whether a row of the first input equals one of a later input, as IN and
+// EXISTS decide it: text folds per pair, and und:ci against explicit binary is
+// an error unless another column already differs.
+StatusOr<bool> SetRowsMatch(const Row& l, const Row& r, size_t cols) {
+  Status failure = Status::kSuccess;
+  for (size_t i = 0; i < cols; ++i) {
+    const StatusOr<Value> same =
+        TryEvaluateBinary(BinaryOperation::kIsNotDistinctFrom, l[i], r[i]);
+    if (!same.HasValue()) {
+      if (failure.ok()) {
+        failure = same.GetStatus();
+      }
+    } else if (!same.Value().Truthy()) {
+      return false;
+    }
+  }
+  RETURN_IF_FAIL(failure);
+  return true;
+}
+
+// Rows that can match under some collation share a hash, so neither a hash
+// chain nor a spill partition ever separates them.
 struct SetRowPrefixHash {
   size_t cols{0};
-  std::vector<bool> ci{};
   static uint64_t Integer(int64_t value) {
     return SplitMix64(static_cast<uint64_t>(value));
   }
@@ -426,25 +502,22 @@ struct SetRowPrefixHash {
         continue;
       }
       if (v.type == ValueType::kStruct || v.type == ValueType::kArray) {
-        seed = HashCombine64(
-            seed,
-            std::hash<Value>{}(relational_detail::CanonicalDistinctValue(v)));
+        seed = HashCombine64(seed, std::hash<Value>{}(FoldAllText(v)));
         continue;
       }
-      const bool fold = v.type == ValueType::kVarChar && !v.IsJson() &&
-                        ((i < ci.size() && ci[i]) || v.IsCaseInsensitive());
+      const bool text = v.type == ValueType::kVarChar && !v.IsJson();
       seed = HashCombine64(seed,
-                           fold ? HashFoldedForCollation(v.value.varchar_value)
+                           text ? HashFoldedForCollation(v.value.varchar_value)
                                 : std::hash<Value>{}(v));
     }
     return static_cast<size_t>(seed);
   }
 };
 
-std::unique_ptr<RecursivePartitioner> MakeSetOpPartitioner(
-    PipelineContext* ctx, size_t budget, size_t width,
-    const std::vector<bool>& ci) {
-  SetRowPrefixHash hasher{.cols = width, .ci = ci};
+std::unique_ptr<RecursivePartitioner> MakeSetOpPartitioner(PipelineContext* ctx,
+                                                           size_t budget,
+                                                           size_t width) {
+  SetRowPrefixHash hasher{.cols = width};
   return std::make_unique<RecursivePartitioner>(
       RecursivePartitioner::Options{.spill_store = &ctx->spill_store,
                                     .memory_budget_bytes = budget,
@@ -538,14 +611,17 @@ struct SetOpGroupTable {
   std::vector<uint32_t> slots;
   std::vector<uint64_t> hashes;
   std::vector<SetOpGroupEntry> entries;
+  // Two entries share a hash, so they may match each other.
+  bool has_siblings{false};
 
-  SetOpGroupTable(size_t w, size_t n_src, const std::vector<bool>& ci)
-      : width(w), num_sources(n_src), hasher{.cols = w, .ci = ci} {}
+  SetOpGroupTable(size_t w, size_t n_src)
+      : width(w), num_sources(n_src), hasher{.cols = w} {}
 
   void Reset() noexcept {
     FreeVec(slots);
     FreeVec(hashes);
     FreeVec(entries);
+    has_siblings = false;
   }
 
   static size_t Bucket(uint64_t key, size_t mask) {
@@ -565,6 +641,7 @@ struct SetOpGroupTable {
   struct Probe {
     uint64_t hash;
     size_t vacant = 0;
+    bool sibling = false;
   };
 
   template <typename Matches>
@@ -575,10 +652,12 @@ struct SetOpGroupTable {
     size_t pos = Bucket(hash, mask);
     for (; slots[pos] != kEmpty; pos = (pos + 1) & mask) {
       const uint32_t idx = slots[pos];
-      if (hashes[idx] == hash &&
-          ((hash & SetRowPrefixHash::kExact) || matches(entries[idx].row))) {
-        ++entries[idx].Counts(num_sources)[src_idx];
-        return true;
+      if (hashes[idx] == hash) {
+        if ((hash & SetRowPrefixHash::kExact) || matches(entries[idx].row)) {
+          ++entries[idx].Counts(num_sources)[src_idx];
+          return true;
+        }
+        probe.sibling = true;
       }
     }
     probe.vacant = pos;
@@ -592,7 +671,7 @@ struct SetOpGroupTable {
     Probe probe = probed ? *probed : Probe{hasher.GroupKey(row)};
     const uint64_t hash = probe.hash;
     if (!probed && Accumulate(probe, src_idx, [&](const Row& stored) {
-          return SameSetRow(stored, row, width, hasher.ci);
+          return SameSetRow(stored, row, width);
         }))
       return true;
     const size_t cur_cap = slots.size();
@@ -642,6 +721,7 @@ struct SetOpGroupTable {
           // Only a rehash invalidates the vacant slot from the lookup.
           slots[new_cap == cur_cap ? probe.vacant : FindEmpty(slots, hash)] =
               new_idx;
+          has_siblings |= probe.sibling;
         },
         [&]() {
           hashes.resize(std::min<size_t>(hashes.size(), new_idx));
@@ -655,6 +735,157 @@ struct SetOpGroupTable {
   }
 };
 
+// Rewrites the counts of entries that share a hash so that
+// ComputeSetOpEmitCount yields the rows each of them emits. EXCEPT and
+// INTERSECT keep the first-input rows that no / some later row matches, which
+// is what their anti / semi join form computes; the ALL variants cancel
+// matching rows one for one, identical ones first. DISTINCT operations then
+// emit one row per DISTINCT peer, represented by the first of `entries`.
+Status ResolveSetSiblings(const PipelineContext* ctx, SetOperationKind op,
+                          size_t width, size_t num_sources,
+                          std::span<SetOpGroupEntry* const> entries) {
+  const size_t n = entries.size();
+  const bool all = op == SetOperationKind::kIntersectAll ||
+                   op == SetOperationKind::kExceptAll;
+  const bool except =
+      op == SetOperationKind::kExcept || op == SetOperationKind::kExceptAll;
+  size_t iter = 0;
+  return RunAllocSafe(
+      [&]() -> Status {
+        std::vector<std::string> tags(n);
+        for (size_t i = 0; i < n; ++i) {
+          for (size_t c = 0; c < width; ++c) {
+            AppendTextTags(entries[i]->row[c], &tags[i]);
+          }
+        }
+        // Entries with the same collations differ in their text.
+        if (std::ranges::all_of(
+                tags, [&](const std::string& t) { return t == tags[0]; })) {
+          return Status::kSuccess;
+        }
+        if (op != SetOperationKind::kUnion) {
+          // Cancelling must not depend on the order entries were met in.
+          std::vector<size_t> order(n);
+          std::iota(order.begin(), order.end(), size_t{0});
+          if (all) {
+            std::vector<std::string> images = tags;
+            for (size_t i = 0; i < n; ++i) {
+              for (size_t c = 0; c < width; ++c) {
+                ASSIGN_OR_RETURN(std::string, image,
+                                 relational_detail::CanonicalDistinctValue(
+                                     entries[i]->row[c])
+                                     .TryEncodeMemcomparableFormat());
+                images[i] += image;
+              }
+            }
+            std::ranges::sort(
+                order, {}, [&](size_t i) -> const auto& { return images[i]; });
+          }
+          // matched[i * num_sources + s]: rows of input s that entry i meets.
+          std::vector<uint64_t> matched(n * num_sources, 0);
+          std::vector<uint64_t> need(n), left(n);
+          for (size_t s = 1; s < num_sources; ++s) {
+            for (size_t i = 0; i < n; ++i) {
+              const auto counts = entries[i]->Counts(num_sources);
+              left[i] = counts[s];
+              if (s == 1 || !except) {
+                need[i] = counts[0];
+              }
+            }
+            const auto meet = [&](size_t i, size_t j) {
+              const uint64_t take = std::min(need[i], left[j]);
+              matched[(i * num_sources) + s] += take;
+              if (all) {
+                need[i] -= take;
+                left[j] -= take;
+              } else if (take > 0) {
+                need[i] = 0;  // One match settles IN.
+              }
+            };
+            for (size_t i = 0; i < n; ++i) {
+              meet(i, i);
+            }
+            for (const size_t i : order) {
+              for (const size_t j : order) {
+                RETURN_IF_FAIL(PollCancel(ctx, iter));
+                if (need[i] == 0 || left[j] == 0 || tags[i] == tags[j]) {
+                  continue;
+                }
+                ASSIGN_OR_RETURN(
+                    bool, same,
+                    SetRowsMatch(entries[i]->row, entries[j]->row, width));
+                if (same) {
+                  meet(i, j);
+                }
+              }
+            }
+          }
+          for (size_t i = 0; i < n; ++i) {
+            const auto counts = entries[i]->Counts(num_sources);
+            for (size_t s = 1; s < num_sources; ++s) {
+              counts[s] = matched[(i * num_sources) + s];
+            }
+          }
+        }
+        if (all) {
+          return Status::kSuccess;
+        }
+        for (size_t i = 0; i < n; ++i) {
+          if (ComputeSetOpEmitCount(op, entries[i]->Counts(num_sources)) == 0) {
+            continue;
+          }
+          for (size_t j = i + 1; j < n; ++j) {
+            RETURN_IF_FAIL(PollCancel(ctx, iter));
+            if (tags[i] != tags[j] &&
+                SameDistinctRow(entries[i]->row, entries[j]->row, width)) {
+              std::ranges::fill(entries[j]->Counts(num_sources), 0);
+            }
+          }
+        }
+        return Status::kSuccess;
+      },
+      "set op sibling alloc failed", StatusCode::kMemoryLimitExceeded,
+      "set op sibling groups too large");
+}
+
+Status ResolveGroupSiblings(const PipelineContext* ctx, SetOperationKind op,
+                            SetOpGroupTable& groups) {
+  if (!groups.has_siblings) {
+    return Status::kSuccess;
+  }
+  std::vector<SetOpGroupEntry*> siblings;
+  const size_t mask = groups.slots.size() - 1;
+  size_t iter = 0;
+  for (uint32_t i = 0; i < groups.entries.size(); ++i) {
+    const uint64_t hash = groups.hashes[i];
+    if ((hash & SetRowPrefixHash::kExact) != 0) {
+      continue;
+    }
+    siblings.clear();
+    // Entry i leads the siblings if it was inserted first; rehashing keeps
+    // that order within a chain.
+    for (size_t pos = SetOpGroupTable::Bucket(hash, mask);
+         groups.slots[pos] != SetOpGroupTable::kEmpty; pos = (pos + 1) & mask) {
+      RETURN_IF_FAIL(PollCancel(ctx, iter));
+      const uint32_t idx = groups.slots[pos];
+      if (groups.hashes[idx] != hash) {
+        continue;
+      }
+      if (idx < i) {
+        break;
+      }
+      RETURN_IF_FAIL(
+          RunAllocSafe([&]() { siblings.push_back(&groups.entries[idx]); }));
+    }
+    if (siblings.size() > 1) {
+      RETURN_IF_FAIL(ResolveSetSiblings(ctx, op, groups.width,
+                                        groups.num_sources, siblings));
+    }
+  }
+  groups.has_siblings = false;
+  return Status::kSuccess;
+}
+
 Status EmitGroupEntries(PipelineContext* ctx, SetOperationKind op,
                         SetOpGroupTable& groups, size_t budget, OptCache& cache,
                         size_t base_res, size_t& charged,
@@ -663,6 +894,7 @@ Status EmitGroupEntries(PipelineContext* ctx, SetOperationKind op,
   size_t iter = 0, ready_bytes = 0;
   const size_t ready_cap = budget > 0 ? budget : kMaxSize;
   const bool spill = store_out != nullptr;
+  RETURN_IF_FAIL(ResolveGroupSiblings(ctx, op, groups));
   for (SetOpGroupEntry& e : groups.entries) {
     RETURN_IF_FAIL(PollCancel(ctx, iter));
     const uint64_t n = ComputeSetOpEmitCount(op, e.Counts(groups.num_sources));
@@ -734,7 +966,7 @@ class OocSetOpOutputSource final : public PipelineSource {
  public:
   OocSetOpOutputSource(SetOperationKind op, Schema output_schema,
                        size_t num_sources, size_t width, TypeVec common_types,
-                       std::vector<bool> col_has_ci, SpillStore* store,
+                       SpillStore* store,
                        std::optional<PartitionLeafSet> leaves,
                        std::vector<Row> ready_rows, StorePtr ready_store,
                        size_t budget_bytes, std::optional<ConsumerGuard> guard,
@@ -745,7 +977,6 @@ class OocSetOpOutputSource final : public PipelineSource {
         num_sources_(num_sources),
         width_(width),
         common_types_(std::move(common_types)),
-        col_has_ci_(std::move(col_has_ci)),
         store_(store),
         leaves_(std::move(leaves)),
         ready_rows_(std::move(ready_rows)),
@@ -818,15 +1049,19 @@ class OocSetOpOutputSource final : public PipelineSource {
           continue;
         }
       }
-      if (skew_pending_emits_ > 0) {
-        while (skew_pending_emits_ > 0 && pending_out_.Size() < cap) {
-          RETURN_IF_FAIL(pending_out_.Push(skew_current_row_));
-          --skew_pending_emits_;
+      if (skew_emit_idx_ < skew_emits_.size()) {
+        uint64_t& left = skew_emits_[skew_emit_idx_];
+        while (left > 0 && pending_out_.Size() < cap) {
+          RETURN_IF_FAIL(pending_out_.Push(skew_group_[skew_emit_idx_].row));
+          --left;
+        }
+        if (left == 0 && ++skew_emit_idx_ == skew_emits_.size()) {
+          ClearSkewGroup();
         }
         continue;
       }
       if (skew_sorter_ != nullptr) {
-        RETURN_IF_FAIL(PumpSkewSorter());
+        RETURN_IF_FAIL(PumpSkewSorter(ctx));
         continue;
       }
       if (!leaves_.has_value() || leaf_idx_ >= leaves_->leaves.size()) {
@@ -870,26 +1105,54 @@ class OocSetOpOutputSource final : public PipelineSource {
     if (width_ > kMaxSlot + 1) {
       return InvalidArg("set operation sorter key column out of range");
     }
+    // Text sorts by its folded image, appended after the source tag, so that
+    // rows of any collations that can match each other are adjacent.
     std::vector<OocSortKey> keys;
     keys.reserve(width_);
+    skew_text_cols_.clear();
     for (size_t c = 0; c < width_; ++c) {
-      const Collation col = (c < col_has_ci_.size() && col_has_ci_[c])
-                                ? Collation::kCaseInsensitive
-                                : Collation::kNone;
-      keys.push_back(
-          {.column_index = static_cast<slot_t>(c), .collation = col});
+      const ValueType t =
+          c < common_types_.size() ? common_types_[c] : ValueType::kNull;
+      const bool text = t == ValueType::kVarChar || t == ValueType::kStruct ||
+                        t == ValueType::kArray || t == ValueType::kNull;
+      const size_t slot =
+          text ? width_ + 1 + skew_text_cols_.size() : static_cast<size_t>(c);
+      if (slot > kMaxSlot) {
+        return InvalidArg("set operation sorter key column out of range");
+      }
+      if (text) {
+        skew_text_cols_.push_back(c);
+      }
+      keys.push_back({.column_index = static_cast<slot_t>(slot),
+                      .ignore_collation_tags = true});
     }
     // Commit only after ReadLeafRows + Finish succeed (#39349).
     auto sorter = std::make_unique<ExternalSorter>(MakeOocSorterOptions(
         store_, budget_bytes_, ctx != nullptr ? &ctx->grant : nullptr,
         std::move(keys), std::nullopt, true));
     size_t iter = 0;
+    struct FoldedImageSink {
+      ExternalSorter* sorter;
+      const std::vector<size_t>& text_cols;
+      size_t width;
+      Status AddRow(Row&& row) const {
+        if (row.Count() != width + 1) {
+          return Corrupt("set operation spill row width mismatch");
+        }
+        for (const size_t c : text_cols) {
+          row.values_.push_back(FoldAllText(row[c]));
+        }
+        return sorter->AddRow(std::move(row));
+      }
+    } sink{sorter.get(), skew_text_cols_, width_};
     RETURN_IF_FAIL(ReadCoercedLeafInto(ctx, store_, leaf, width_, common_types_,
-                                       sorter.get(), iter));
+                                       &sink, iter));
     RETURN_IF_FAIL(sorter->Finish());
     skew_sorter_ = std::move(sorter);
-    skew_counts_.assign(num_sources_, 0);
-    skew_has_row_ = skew_eof_ = false;
+    ClearSkewGroup();
+    skew_images_ = Row();
+    skew_lookahead_.reset();
+    skew_eof_ = false;
     return Status::kSuccess;
   }
 
@@ -907,52 +1170,133 @@ class OocSetOpOutputSource final : public PipelineSource {
     return source;
   }
 
-  void StartSkewGroup(Row row, size_t src_idx) {
-    skew_current_row_ = std::move(row);
-    std::fill(skew_counts_.begin(), skew_counts_.end(), 0);
-    if (src_idx < skew_counts_.size()) {
-      ++skew_counts_[src_idx];
+  void ClearSkewGroup() noexcept {
+    FreeVec(skew_group_);
+    FreeVec(skew_emits_);
+    skew_emit_idx_ = 0;
+    skew_group_bytes_ = 0;
+    if (grant_cache_.has_value() && skew_group_reserved_ > 0) {
+      grant_cache_->Release(skew_group_reserved_);
     }
-    skew_has_row_ = true;
+    skew_group_reserved_ = 0;
   }
 
-  Status PumpSkewSorter() {
+  // Adds a row to the group of rows whose text folds alike.
+  Status AddSkewRow(Row row, size_t src_idx) {
+    for (SetOpGroupEntry& e : skew_group_) {
+      if (SameSetRow(e.row, row, width_)) {
+        ++e.Counts(num_sources_)[src_idx];
+        return Status::kSuccess;
+      }
+    }
+    // One operator budget is the floor that lets a denied grant progress.
+    const size_t add = EstimateRowMemoryBytes(row) + sizeof(SetOpGroupEntry) +
+                       (num_sources_ * sizeof(uint64_t));
+    if (!skew_group_.empty()) {
+      if (grant_cache_.has_value() && grant_cache_->Reserve(add)) {
+        skew_group_reserved_ += add;
+      } else if (WillAddExceed(skew_group_bytes_, add, budget_bytes_)) {
+        return StatusError(StatusCode::kMemoryLimitExceeded,
+                           "set operation skew group exceeds its budget");
+      } else {
+        skew_group_bytes_ += add;
+      }
+    }
+    return RunAllocSafe(
+        [&]() {
+          SetOpGroupEntry entry;
+          if (num_sources_ > SetOpGroupEntry::kInline) {
+            entry.external = std::make_unique<uint64_t[]>(num_sources_);
+          }
+          ++entry.Counts(num_sources_)[src_idx];
+          entry.row = std::move(row);
+          skew_group_.push_back(std::move(entry));
+        },
+        "set op skew group alloc failed");
+  }
+
+  // Splits the folded images off a sorted row.
+  Status SplitSkewRow(Row* tagged, size_t* src_idx, Row* images) const {
+    const size_t base = width_ + 1;
+    if (tagged->Count() != base + skew_text_cols_.size()) {
+      return Corrupt("set operation spill row width mismatch");
+    }
+    const auto tail =
+        tagged->values_.begin() + static_cast<std::ptrdiff_t>(base);
+    images->values_.assign(std::make_move_iterator(tail),
+                           std::make_move_iterator(tagged->values_.end()));
+    tagged->values_.erase(tail, tagged->values_.end());
+    ASSIGN_OR_RETURN(size_t, source, RemoveSourceTag(tagged));
+    *src_idx = source;
+    return Status::kSuccess;
+  }
+
+  [[nodiscard]] bool SameSkewGroup(const Row& row, const Row& images) const {
+    const Row& head = skew_group_.front().row;
+    size_t next_text = 0;
+    for (size_t c = 0; c < width_; ++c) {
+      const bool text =
+          next_text < skew_text_cols_.size() && skew_text_cols_[next_text] == c;
+      const Value& a = text ? skew_images_[next_text] : head[c];
+      const Value& b = text ? images[next_text] : row[c];
+      next_text += text ? 1 : 0;
+      if (!relational_detail::DistinctValueEqual{}(a, b)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // Collects the next group and resolves what each of its entries emits.
+  Status PumpSkewSorter(const PipelineContext* ctx) {
     if (skew_lookahead_.has_value()) {
-      StartSkewGroup(std::move(*skew_lookahead_), skew_lookahead_src_);
+      RETURN_IF_FAIL(
+          AddSkewRow(std::move(*skew_lookahead_), skew_lookahead_src_));
       skew_lookahead_.reset();
     }
-    Row tagged;
+    Row tagged, images;
+    size_t iter = 0;
     while (!skew_eof_) {
+      RETURN_IF_FAIL(PollCancel(ctx, iter));
       ASSIGN_OR_RETURN(bool, got, skew_sorter_->NextRow(&tagged));
       if (!got) {
         skew_eof_ = true;
         break;
       }
-      ASSIGN_OR_RETURN(size_t, src_idx, RemoveSourceTag(&tagged));
-      if (skew_has_row_) {
-        if (SameSetRow(skew_current_row_, tagged, width_, col_has_ci_)) {
-          if (src_idx < skew_counts_.size()) {
-            ++skew_counts_[src_idx];
-          }
-          continue;
-        }
-        skew_pending_emits_ = ComputeSetOpEmitCount(op_, skew_counts_);
-        if (skew_pending_emits_ > 0) {
-          skew_lookahead_ = std::move(tagged);
-          skew_lookahead_src_ = src_idx;
-          skew_has_row_ = false;
-          return Status::kSuccess;
-        }
+      size_t src_idx = 0;
+      RETURN_IF_FAIL(SplitSkewRow(&tagged, &src_idx, &images));
+      if (skew_group_.empty()) {
+        skew_images_ = std::move(images);
+      } else if (!SameSkewGroup(tagged, images)) {
+        skew_images_ = std::move(images);
+        skew_lookahead_ = std::move(tagged);
+        skew_lookahead_src_ = src_idx;
+        break;
       }
-      StartSkewGroup(std::move(tagged), src_idx);
+      RETURN_IF_FAIL(AddSkewRow(std::move(tagged), src_idx));
     }
-    if (skew_has_row_) {
-      skew_pending_emits_ = ComputeSetOpEmitCount(op_, skew_counts_);
-      skew_has_row_ = false;
-    } else {
+    if (skew_group_.empty()) {
       skew_sorter_.reset();
+      return Status::kSuccess;
     }
-    return Status::kSuccess;
+    if (skew_group_.size() > 1) {
+      std::vector<SetOpGroupEntry*> siblings;
+      RETURN_IF_FAIL(RunAllocSafe([&]() {
+        siblings.reserve(skew_group_.size());
+        for (SetOpGroupEntry& e : skew_group_) {
+          siblings.push_back(&e);
+        }
+      }));
+      RETURN_IF_FAIL(
+          ResolveSetSiblings(ctx, op_, width_, num_sources_, siblings));
+    }
+    return RunAllocSafe([&]() {
+      skew_emits_.reserve(skew_group_.size());
+      for (SetOpGroupEntry& e : skew_group_) {
+        skew_emits_.push_back(
+            ComputeSetOpEmitCount(op_, e.Counts(num_sources_)));
+      }
+    });
   }
 
   Status LoadHashLeaf(PipelineContext* ctx, const PartitionLeaf& leaf,
@@ -962,7 +1306,7 @@ class OocSetOpOutputSource final : public PipelineSource {
       grant_cache_.emplace(&ctx->grant,
                            ComputeOocGrantRefillBytes(budget_bytes_));
     }
-    SetOpGroupTable groups(width_, num_sources_, col_has_ci_);
+    SetOpGroupTable groups(width_, num_sources_);
     ScopeExit cleanup([&]() {
       FreeVec(ready_rows_);
       groups.Reset();
@@ -1015,7 +1359,6 @@ class OocSetOpOutputSource final : public PipelineSource {
   size_t num_sources_{0};
   size_t width_{0};
   TypeVec common_types_;
-  std::vector<bool> col_has_ci_;
   SpillStore* store_{nullptr};
   std::optional<PartitionLeafSet> leaves_;
   std::vector<Row> ready_rows_;
@@ -1030,11 +1373,16 @@ class OocSetOpOutputSource final : public PipelineSource {
   std::vector<OocSetOpExplainRef> explain_srcs_;
   size_t leaf_idx_{0};
   SorterPtr skew_sorter_;
-  std::vector<uint64_t> skew_counts_;
-  Row skew_current_row_;
-  bool skew_has_row_{false};
+  std::vector<size_t> skew_text_cols_;
+  // Rows of one group, one entry per collation, and what each still emits.
+  std::vector<SetOpGroupEntry> skew_group_;
+  std::vector<uint64_t> skew_emits_;
+  size_t skew_emit_idx_{0};
+  size_t skew_group_bytes_{0};
+  size_t skew_group_reserved_{0};
+  // Folded text of `skew_group_`, or of the lookahead row once that is set.
+  Row skew_images_;
   bool skew_eof_{false};
-  uint64_t skew_pending_emits_{0};
   std::optional<Row> skew_lookahead_;
   size_t skew_lookahead_src_{0};
   StagedRowTileBuffer pending_out_;
@@ -1654,14 +2002,13 @@ OocSetOpCoordinator::OocSetOpCoordinator(SetOperationKind operation,
       num_sources_(child_schemas.size()) {
   if (!child_schemas.empty()) {
     width_ = child_schemas[0].ColumnCount();
+    // The declared collation of a set operation column covers its untagged
+    // text. Values never widen it: they compare by their own tags.
     col_has_ci_.assign(*width_, false);
-    for (const Schema& s : child_schemas) {
-      for (size_t c = 0; c < *width_ && c < s.ColumnCount(); ++c) {
-        if (CollationOf(s.GetColumn(c).GetCollation()) ==
-            Collation::kCaseInsensitive) {
-          col_has_ci_[c] = true;
-        }
-      }
+    for (size_t c = 0; c < *width_ && c < output_schema_.ColumnCount(); ++c) {
+      col_has_ci_[c] =
+          CollationOf(output_schema_.GetColumn(c).GetCollation()) ==
+          Collation::kCaseInsensitive;
     }
     common_type_status_ = InferCommonTypes(
         child_schemas.size(),
@@ -1739,8 +2086,7 @@ Status OocSetOpCoordinator::TransitionToSpill(PipelineContext* ctx) {
     return Status::kSuccess;
   }
   auto candidate = MakeSetOpPartitioner(
-      ctx, budget_bytes_, width_.value_or(output_schema_.ColumnCount()),
-      col_has_ci_);
+      ctx, budget_bytes_, width_.value_or(output_schema_.ColumnCount()));
   size_t iter = 0;
   // DISTINCT needs only presence per input. ALL must preserve multiplicities
   // in the existing tagged spill format.
@@ -2067,9 +2413,14 @@ Status OocSetOpCoordinator::ConsumeNativeLocked(PipelineContext* ctx,
         if (row[c].IsNull()) {
           continue;
         }
-        if (row[c].IsCaseInsensitive()) {
-          widened |= !col_has_ci_[c];
-          col_has_ci_[c] = true;
+        // UNION stamps explicit binary too, as UNION ALL does; EXCEPT and
+        // INTERSECT compare it with und:ci and have to report the conflict.
+        if (col_has_ci_[c] && row[c].type == ValueType::kVarChar &&
+            !row[c].IsJson() &&
+            (row[c].Collation() == 0 ||
+             operation_ == SetOperationKind::kUnion)) {
+          row[c].SetCollation(
+              static_cast<uint8_t>(Collation::kCaseInsensitive));
         }
         const ValueType prev = common_types_[c];
         ASSIGN_OR_RETURN(ValueType, unified,
@@ -2087,10 +2438,7 @@ Status OocSetOpCoordinator::ConsumeNativeLocked(PipelineContext* ctx,
       if (!force_spill && !(widened && groups_)) {
         if (!groups_) {
           RETURN_IF_FAIL(RunAllocSafe(
-              [&] {
-                groups_ =
-                    std::make_unique<ResidentGroups>(cols, slots, col_has_ci_);
-              },
+              [&] { groups_ = std::make_unique<ResidentGroups>(cols, slots); },
               "set operation group initialization failed"));
         }
         ASSIGN_OR_RETURN(
@@ -2135,7 +2483,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocSetOpCoordinator::Finalize(
                          std::vector<Row> ready, StorePtr ready_store) {
     return std::make_shared<OocSetOpOutputSource>(
         operation_, output_schema_, SetCountSlots(operation_, num_sources_), w,
-        common_types_, col_has_ci_, store, std::move(leaves), std::move(ready),
+        common_types_, store, std::move(leaves), std::move(ready),
         std::move(ready_store), budget_bytes_, std::move(consumer_guard_),
         std::move(grant_cache_), explain_sources_);
   };
@@ -2156,7 +2504,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocSetOpCoordinator::Finalize(
   RETURN_IF_FAIL(partitioner_->Finalize(&leaves));
   partitioner_.reset();
   if (type_widened_after_spill_) {
-    auto repart = MakeSetOpPartitioner(ctx, budget_bytes_, w, col_has_ci_);
+    auto repart = MakeSetOpPartitioner(ctx, budget_bytes_, w);
     size_t iter = 0;
     for (size_t i = 0; i < leaves.leaves.size(); ++i) {
       RETURN_IF_FAIL(ReadCoercedLeafInto(ctx, &ctx->spill_store,

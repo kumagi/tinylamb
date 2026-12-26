@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <sstream>
@@ -33,6 +34,8 @@
 #include "executor/constant_executor.hpp"
 #include "executor/delete.hpp"
 #include "executor/detail/hash_join_mode.hpp"
+#include "executor/detail/pipeline/ooc_sinks.hpp"
+#include "executor/detail/pipeline/tile_view_adapter.hpp"
 #include "executor/detail/query_memory.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "executor/detail/spill_file.hpp"
@@ -1099,6 +1102,11 @@ Value CiText(std::string_view text) {
       .WithCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
 }
 
+Value BinaryText(std::string_view text) {
+  return Value(std::string(text))
+      .WithCollation(static_cast<uint8_t>(Collation::kBinary));
+}
+
 // An und:ci probe value has no single position in a byte-ordered index; the
 // seek has to widen, whatever plan sent it there.
 TEST(ExecutorDirectCoverageTest, LookupJoinWidensCaseInsensitiveProbes) {
@@ -1199,6 +1207,163 @@ TEST(ExecutorDirectCoverageTest, LookupJoinWidensCaseInsensitiveProbes) {
     EXPECT_EQ(plain, Status::kSuccess);
   }
   ASSERT_SUCCESS(ctx.Abort());
+}
+
+// Set operations compare text by the tags of the two values: EXCEPT and
+// INTERSECT match like IN, and DISTINCT results collapse like GROUP BY.
+TEST(ExecutorDirectCoverageTest, SetOperationMatchesMixedCollationsPerValue) {
+  const Schema schema(
+      "s", {Column("s", ValueType::kVarChar), Column("n", ValueType::kInt64)});
+  // Repeats overflow a spilled partition that no rehash can split, which sends
+  // it through the sorted fallback.
+  const auto input = [](std::vector<Value> texts, size_t repeats) {
+    std::vector<Row> rows;
+    for (size_t i = 0; i < repeats; ++i) {
+      for (const Value& text : texts) {
+        rows.push_back(Row({text, Value(int64_t{7})}));
+      }
+    }
+    return rows;
+  };
+  const auto label = [](const Value& v) -> std::string {
+    if (v.IsNull()) {
+      return "null";
+    }
+    if (v.type == ValueType::kStruct) {
+      const Value& f = v.StructFields()[0].second;
+      return (f.IsCaseInsensitive() ? "ci:" : "") +
+             std::string(
+                 relational_detail::CanonicalDistinctValue(f).AsStringView());
+    }
+    return (v.IsCaseInsensitive() ? "ci:" : "") +
+           std::string(
+               relational_detail::CanonicalDistinctValue(v).AsStringView());
+  };
+  // Emitted rows as label -> count.
+  const auto run = [&](SetOperationKind op, const Schema& sc,
+                       const std::vector<std::vector<Row>>& inputs,
+                       Status* status) {
+    std::map<std::string, size_t> out;
+    PipelineContext ctx(nullptr, QueryMemoryGrant{});
+    OocSetOpCoordinator coord(op, sc, std::vector<Schema>(inputs.size(), sc));
+    *status = [&]() -> Status {
+      for (size_t s = 0; s < inputs.size(); ++s) {
+        for (size_t lo = 0; lo < inputs[s].size(); lo += 512) {
+          DataChunk chunk;
+          for (size_t i = lo; i < std::min(lo + 512, inputs[s].size()); ++i) {
+            chunk.Append(inputs[s][i]);
+          }
+          TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+          TileView tile;
+          RETURN_IF_FAIL(TileViewFromDataChunk(chunk, arena, &tile));
+          RETURN_IF_FAIL(coord.ConsumeFromSource(&ctx, s, tile));
+        }
+      }
+      ASSIGN_OR_RETURN(std::shared_ptr<PipelineSource>, src,
+                       coord.Finalize(&ctx));
+      RETURN_IF_FAIL(src->Open(&ctx));
+      TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+      for (;;) {
+        TileView tile;
+        ASSIGN_OR_RETURN(bool, got, src->NextTile(&ctx, arena, &tile, 1024));
+        if (!got) {
+          return Status::kSuccess;
+        }
+        for (uint32_t r = 0; r < tile.Size(); ++r) {
+          ++out[label(tile.RowAt(r)[0])];
+        }
+      }
+    }();
+    return out;
+  };
+  using Counts = std::map<std::string, size_t>;
+  using Op = SetOperationKind;
+  auto& budget = ProcessMemoryBudget::Global();
+  const ScopeExit restore([&]() noexcept { budget.ResetTestKnobs(); });
+  const std::vector<Value> mixed = {CiText("X"), Value("X"), Value(),
+                                    Value("y")};
+
+  // {spill, repeats of every row}
+  for (const auto& [spill, reps] :
+       {std::pair{false, size_t{1}}, {true, 1}, {true, 1000}}) {
+    for (const bool nested : {false, true}) {
+      SCOPED_TRACE(std::string(spill ? "spill x" : "resident x") +
+                   std::to_string(reps) + (nested ? " STRUCT" : ""));
+      budget.ResetTestKnobs();
+      budget.SetTestAlwaysSpill(spill);
+      if (spill) {
+        budget.SetTestOpMemoryBytes(4096);
+      }
+      const Schema sc = nested ? Schema("s", {Column("s", ValueType::kStruct),
+                                              Column("n", ValueType::kInt64)})
+                               : schema;
+      const auto in = [&](std::vector<Value> texts) {
+        if (nested) {
+          for (Value& v : texts) {
+            if (!v.IsNull()) {
+              v = Value::Struct({{"c", v}});
+            }
+          }
+        }
+        return input(std::move(texts), reps);
+      };
+      std::array<Status, 12> st;
+      size_t next = 0;
+      const auto eval = [&](Op op, std::vector<std::vector<Row>> inputs) {
+        return run(op, sc, inputs, &st[next++]);
+      };
+
+      // Untagged 'X' is not 'x', but und:ci 'X' is.
+      EXPECT_EQ(eval(Op::kExcept, {in(mixed), in({Value("x")})}),
+                (Counts{{"X", 1}, {"null", 1}, {"y", 1}}));
+      EXPECT_EQ(eval(Op::kIntersect, {in(mixed), in({Value("x")})}),
+                (Counts{{"ci:x", 1}}));
+      EXPECT_EQ(eval(Op::kUnion, {in(mixed), in({Value("x")})}),
+                (Counts{{"X", 1}, {"ci:x", 1}, {"null", 1}, {"y", 1}}));
+      // An und:ci value on the right matches every spelling on the left.
+      EXPECT_EQ(eval(Op::kExcept, {in({Value("x"), Value("X"), Value("y")}),
+                                   in({CiText("X"), Value()})}),
+                (Counts{{"y", 1}}));
+      EXPECT_EQ(eval(Op::kIntersect, {in({Value("x"), Value("X"), Value("y")}),
+                                      in({CiText("X"), Value()})}),
+                (Counts{{"X", 1}, {"x", 1}}));
+      // One result row per DISTINCT peer, though both of its rows match.
+      EXPECT_EQ(eval(Op::kIntersect, {in({CiText("X"), Value("x")}),
+                                      in({Value("x"), CiText("x")})})
+                    .size(),
+                1U);
+      // ALL cancels identical rows first, then rows that merely match.
+      EXPECT_EQ(eval(Op::kExceptAll, {in({CiText("X"), Value("X"), Value("X")}),
+                                      in({CiText("x"), CiText("x")})}),
+                (Counts{{"X", reps}}));
+      EXPECT_EQ(
+          eval(Op::kIntersectAll, {in({CiText("X"), Value("X"), Value("X")}),
+                                   in({CiText("x"), CiText("x")})}),
+          (Counts{{"X", reps}, {"ci:x", reps}}));
+      // Three inputs: 'X' meets both, the first through und:ci.
+      EXPECT_EQ(eval(Op::kIntersect, {in({Value("X"), Value("x")}),
+                                      in({CiText("x")}), in({Value("X")})}),
+                (Counts{{"X", 1}}));
+      for (size_t i = 0; i < next; ++i) {
+        EXPECT_EQ(st[i], Status::kSuccess) << i;
+      }
+
+      // Explicit binary against und:ci is the same error `=` reports, unless
+      // the texts differ even when folded.
+      Status except_st, intersect_st, apart_st;
+      (void)run(Op::kExcept, sc, {in({CiText("x")}), in({BinaryText("X")})},
+                &except_st);
+      (void)run(Op::kIntersect, sc, {in({BinaryText("x")}), in({CiText("x")})},
+                &intersect_st);
+      const Counts apart =
+          run(Op::kExcept, sc, {in({CiText("x")}), in({BinaryText("z")})},
+              &apart_st);
+      EXPECT_EQ(except_st.GetCode(), StatusCode::kInvalidArgument);
+      EXPECT_EQ(intersect_st.GetCode(), StatusCode::kInvalidArgument);
+      EXPECT_EQ(apart_st, Status::kSuccess);
+      EXPECT_EQ(apart, (Counts{{"ci:x", 1}}));
+    }
+  }
 }
 
 TEST(ExecutorDirectCoverageTest, L12L16SqlReproAndPlanCacheParity) {

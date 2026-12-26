@@ -2524,7 +2524,8 @@ TEST(PipelineP3bTest, OocSetOpHandlesMixedCollationAndSpillsOnTightFinalize) {
   const auto rows = DrainExecutor(&exec);
 
   ASSERT_EQ(exec.GetStatus(), Status::kSuccess);
-  EXPECT_EQ(rows.size(), 2U);
+  // Untagged "Beta" is no peer of und:ci "beta", as in DISTINCT and GROUP BY.
+  EXPECT_EQ(rows.size(), 3U);
 }
 
 TEST(PipelineP3bTest, OocGroupAggSkewEnforcesBudgetForApproxAndCollectionAggs) {

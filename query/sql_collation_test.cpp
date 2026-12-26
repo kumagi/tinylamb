@@ -1659,4 +1659,103 @@ TEST_F(SqlCollationTest, JoinsReportCollationConflicts) {
   });
 }
 
+// Set operations over a column that is und:ci in some rows only: UNION
+// collapses like GROUP BY, EXCEPT and INTERSECT match like NOT IN and IN.
+TEST_F(SqlCollationTest, MixedCollationSetOperationsMatchDistinctAndIn) {
+  {
+    TransactionContext ctx = Begin();
+    RunSql(ctx, database(),
+           "CREATE TABLE t1 (id INT64, s STRING COLLATE 'und:ci');");
+    RunSql(ctx, database(), "INSERT INTO t1 VALUES (1, 'x'), (2, NULL);");
+    for (const std::string name : {"l", "r"}) {
+      RunSql(ctx, database(),
+             "CREATE TABLE " + name + " (id INT64, s STRING);");
+    }
+    // Every spelling appears tagged and untagged, some on one side only.
+    RunSql(ctx, database(),
+           "INSERT INTO l VALUES (1, 'x'), (2, 'X'), (3, 'X'), (4, 'xy'), "
+           "(5, 'Xy'), (6, 'z'), (7, 'Q'), (8, 'q'), (9, 'w'), (10, 'W');");
+    RunSql(ctx, database(),
+           "INSERT INTO r VALUES (1, 'x'), (2, 'xY'), (3, 'XY'), (4, 'q'), "
+           "(5, 'Z'), (6, 'v'), (7, 'W');");
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  ForResidentAndSpillThreads([&] {
+    TransactionContext ctx = Begin();
+    const auto run = [&](const std::string& sql) {
+      std::vector<std::string> out;
+      for (const Row& row : RunSql(ctx, database(), sql + ";")) {
+        out.push_back(row[0].IsNull() ? "<null>"
+                                      : std::string(row[0].AsStringView()));
+      }
+      std::ranges::sort(out);
+      return out;
+    };
+    using Rows = std::vector<std::string>;
+    const std::string mixed = "SELECT COALESCE(s, 'X') AS v FROM t1 ";
+
+    EXPECT_EQ(run(mixed + "EXCEPT DISTINCT SELECT 'x' AS v"), (Rows{"X"}));
+    EXPECT_EQ(run(mixed + "EXCEPT ALL SELECT 'x' AS v"), (Rows{"X"}));
+    EXPECT_EQ(run(mixed + "INTERSECT DISTINCT SELECT 'x' AS v"), (Rows{"x"}));
+    EXPECT_EQ(run(mixed + "INTERSECT ALL SELECT 'x' AS v"), (Rows{"x"}));
+    EXPECT_EQ(run(mixed + "UNION DISTINCT SELECT 'x' AS v"), (Rows{"X", "x"}));
+
+    // One und:ci input folds the whole result column.
+    EXPECT_EQ(run("SELECT s FROM t1 UNION DISTINCT SELECT 'X'").size(), 2U);
+    EXPECT_EQ(run("SELECT s FROM t1 EXCEPT DISTINCT SELECT 'X'"),
+              (Rows{"<null>"}));
+    EXPECT_EQ(run("SELECT 'X' INTERSECT DISTINCT SELECT s FROM t1").size(), 1U);
+
+    const std::string tag_even = "IF(MOD(id, 2) = 0, COLLATE(s, 'und:ci'), s)";
+    const std::string tag_odd = "IF(MOD(id, 2) = 1, COLLATE(s, 'und:ci'), s)";
+    for (const auto& [lv, rv] : {std::pair{tag_even, std::string("s")},
+                                 {std::string("s"), tag_odd},
+                                 {tag_even, tag_odd},
+                                 {tag_odd, tag_odd}}) {
+      SCOPED_TRACE(lv + " vs " + rv);
+      const std::string l = "SELECT " + lv + " AS v FROM l";
+      const std::string r = "SELECT " + rv + " AS v FROM r";
+      const auto count = [&](const std::string& body) {
+        return Scalar(
+            RunSql(ctx, database(), "SELECT COUNT(*) FROM (" + body + ");"));
+      };
+
+      const Rows except = run(l + " EXCEPT DISTINCT " + r);
+      const Rows intersect = run(l + " INTERSECT DISTINCT " + r);
+      const int64_t unioned = count(l + " UNION DISTINCT " + r);
+      const int64_t except_all = count(l + " EXCEPT ALL " + r);
+      const int64_t intersect_all = count(l + " INTERSECT ALL " + r);
+
+      const std::string from = "SELECT DISTINCT v FROM (" + l + ") WHERE v ";
+      const auto fold = [](Rows rows) {
+        for (std::string& row : rows) {
+          row = FoldCaseForCollation(row);
+        }
+        std::ranges::sort(rows);
+        return rows;
+      };
+      EXPECT_EQ(fold(except), fold(run(from + "NOT IN (" + r + ")")));
+      EXPECT_EQ(fold(intersect), fold(run(from + "IN (" + r + ")")));
+      const std::string both = "(" + l + " UNION ALL " + r + ")";
+      EXPECT_EQ(unioned, count("SELECT DISTINCT v FROM " + both));
+      EXPECT_EQ(unioned, count("SELECT v FROM " + both + " GROUP BY v"));
+      EXPECT_EQ(except_all + intersect_all, 10);
+      // The same rows, one STRUCT deep.
+      const std::string ls = "SELECT STRUCT(" + lv + " AS c) AS v FROM l";
+      const std::string rs = "SELECT STRUCT(" + rv + " AS c) AS v FROM r";
+      EXPECT_EQ(count(ls + " EXCEPT DISTINCT " + rs),
+                static_cast<int64_t>(except.size()));
+      EXPECT_EQ(count(ls + " INTERSECT DISTINCT " + rs),
+                static_cast<int64_t>(intersect.size()));
+      EXPECT_EQ(count(ls + " UNION DISTINCT " + rs), unioned);
+    }
+
+    EXPECT_EQ(SqlStatus(ctx, database(),
+                        "SELECT s FROM t1 EXCEPT DISTINCT "
+                        "SELECT COLLATE('X', 'binary');")
+                  .GetCode(),
+              StatusCode::kInvalidArgument);
+  });
+}
+
 }  // namespace tinylamb
