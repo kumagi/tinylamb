@@ -7,10 +7,15 @@
 #include <vector>
 
 #include "common/random_string.hpp"
+#include "common/scope_exit.hpp"
 #include "common/status_or.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/executor_base.hpp"
+#include "query/googlesql_ast.hpp"
+#include "query/googlesql_ast_visitor.hpp"
+#include "query/googlesql_ast_visitor_internal.hpp"
+#include "query/googlesql_frontend.hpp"
 #include "query/sql_engine.hpp"
 #include "type/row.hpp"
 #include "type/value.hpp"
@@ -1611,6 +1616,108 @@ TEST_F(MaterializedViewTest,
   Run("REFRESH MATERIALIZED VIEW mv_arr_i64;");
   EXPECT_EQ(Run("SELECT a[OFFSET(0)] FROM mv_arr_i64 ORDER BY id;"),
             (std::vector<Row>{Row({Value()}), Row({Value(42)})}));
+}
+
+// Persistent views must reject session-local CREATE CONSTANT references (and
+// VECTOR_SEARCH(TABLE temp_t, ...)), while TEMP views stay allowed and MVs
+// referencing session-local constants record all_persistent = false.
+TEST_F(MaterializedViewTest, PersistentViewRejectsSessionConstantAndReopens) {
+  const ScopeExit cleanup([] { ClearSessionRegistries(); });
+  Run("CREATE TABLE t_sc (id INT64, my_c INT64);");
+  Run("INSERT INTO t_sc VALUES (1, 7);");
+  Run("CREATE TABLE my_c (id INT64);");
+  Run("INSERT INTO my_c VALUES (9);");
+  Run("CREATE CONSTANT my_c = 42;");
+
+  for (const std::string& bad_sql : {
+           "CREATE VIEW v_c AS SELECT my_c AS x FROM t_sc;",
+           "CREATE VIEW v_c_case AS SELECT MY_C AS x FROM t_sc;",
+           "CREATE VIEW v_c_where AS SELECT id FROM t_sc WHERE id = my_c;",
+           "CREATE VIEW v_c_cte AS WITH w AS (SELECT my_c AS x) SELECT x FROM "
+           "w;",
+           "CREATE VIEW v_c_sub AS SELECT id FROM t_sc "
+           "WHERE EXISTS (SELECT 1 WHERE my_c = 42);",
+           "CREATE VIEW v_c_safe AS SELECT SAFE.ABS(-my_c) AS x FROM t_sc;",
+           "CREATE VIEW v_c_iv AS SELECT INTERVAL my_c DAY AS d FROM t_sc;",
+           "CREATE VIEW v_c_lambda AS "
+           "SELECT ARRAY_TRANSFORM([1, 2], y -> y + my_c) AS a FROM t_sc;",
+       }) {
+    SCOPED_TRACE(bad_sql);
+    EXPECT_TRUE(Fails(bad_sql));
+    EXPECT_NE(last_error_.find("session-local"), std::string::npos)
+        << last_error_;
+  }
+  // Rejected CREATE VIEW must leave the catalog name free.
+  Run("CREATE VIEW v_c AS SELECT 1 AS x FROM t_sc;");
+
+  // Non-constant positions and shadowed lambda parameters remain valid.
+  Run("CREATE VIEW v_alias AS SELECT 1 AS my_c FROM t_sc;");
+  Run("CREATE VIEW v_qual AS SELECT t_sc.my_c FROM t_sc;");
+  Run("CREATE VIEW v_tbl AS SELECT id FROM my_c;");
+  Run("CREATE VIEW v_star AS SELECT my_c.* FROM my_c;");
+  Run("CREATE VIEW v_except AS SELECT * EXCEPT (my_c) FROM t_sc;");
+  Run("CREATE VIEW v_lambda AS "
+      "SELECT ARRAY_TRANSFORM([1, 2], my_c -> my_c + 1) AS a FROM t_sc;");
+
+  // Direct AST check: UDF DEFAULT referencing `my_c` is caught (including via
+  // SAFE.<fn>), while a UDF parameter named `my_c` shadows the constant.
+  Run("CREATE TEMP FUNCTION f_def(x INT64 DEFAULT my_c) AS (x);");
+  Run("CREATE TEMP FUNCTION f_param(my_c INT64) AS (my_c + 1);");
+  const auto find_const = [](const std::string& sql) {
+    const auto parsed = GoogleSqlFrontend::Parse(sql);
+    EXPECT_TRUE(parsed.ok) << parsed.error;
+    auto ast = GoogleSqlAstParser::Parse(parsed.ast);
+    EXPECT_TRUE(ast.HasValue());
+    return ast_visitor_detail::FirstSessionLocalConstantReference(*ast.Value());
+  };
+  EXPECT_EQ(find_const("SELECT f_def()"), std::optional<std::string>("my_c"));
+  EXPECT_EQ(find_const("SELECT SAFE.f_def()"),
+            std::optional<std::string>("my_c"));
+  EXPECT_EQ(find_const("SELECT f_param(5)"), std::nullopt);
+  EXPECT_EQ(find_const("SELECT f_param(my_c)"),
+            std::optional<std::string>("my_c"));
+
+  // TEMP views may capture session-local constants.
+  Run("CREATE TEMP VIEW tv_c AS SELECT my_c AS x FROM t_sc;");
+  EXPECT_EQ(Run("SELECT x FROM tv_c;"), (std::vector<Row>{Row({Value(42)})}));
+
+  // VECTOR_SEARCH(TABLE temp_t, ...) is rejected in persistent views.
+  Run("CREATE TEMP TABLE vs_tmp (id INT64, v VECTOR(2));");
+  EXPECT_TRUE(
+      Fails("CREATE VIEW v_vs AS SELECT * FROM "
+            "VECTOR_SEARCH(TABLE vs_tmp, 'v', "
+            "CAST('[1,0]' AS VECTOR(2)));"));
+  EXPECT_NE(last_error_.find("session-local"), std::string::npos)
+      << last_error_;
+
+  // MVs referencing a session-local constant set all_persistent = false.
+  Run("CREATE MATERIALIZED VIEW mv_c AS SELECT id, my_c AS x FROM t_sc;");
+  Run("CREATE MATERIALIZED VIEW mv_ok AS SELECT id, t_sc.my_c AS x FROM t_sc;");
+  EXPECT_EQ(database_->IsMaterializedViewFresh(*context_, "mv_c").Value(),
+            false);
+  EXPECT_EQ(database_->IsMaterializedViewFresh(*context_, "mv_ok").Value(),
+            true);
+
+  // Reopen in a fresh session (no session constants): surviving views still
+  // read cleanly, `v_c` keeps its valid body, and `mv_c` remains untracked.
+  ASSERT_EQ(context_->PreCommit(), Status::kSuccess);
+  engine_.reset();
+  context_.reset();
+  database_.reset();
+  ClearSessionRegistries();
+  auto reopened = Database::Create(database_name_);
+  ASSERT_TRUE(reopened.HasValue()) << reopened.GetStatus();
+  database_ = std::move(reopened.Value());
+  context_ = std::make_unique<TransactionContext>(database_->BeginContext());
+  engine_ = std::make_unique<SqlEngine>(*database_);
+
+  EXPECT_EQ(Run("SELECT x FROM v_c;"), (std::vector<Row>{Row({Value(1)})}));
+  EXPECT_EQ(Run("SELECT my_c FROM v_qual;"),
+            (std::vector<Row>{Row({Value(7)})}));
+  EXPECT_EQ(Run("SELECT id FROM v_tbl;"), (std::vector<Row>{Row({Value(9)})}));
+  EXPECT_TRUE(Fails("SELECT * FROM tv_c;"));
+  EXPECT_EQ(database_->IsMaterializedViewFresh(*context_, "mv_c").Value(),
+            false);
 }
 
 // Parts that are NULL in some or all rows say nothing about their type, and

@@ -149,6 +149,8 @@ SqlUdf* FindUdf(const std::string& name);
 // so persistent CREATE VIEW rejects un-cataloged session-local dependencies.
 std::optional<std::string> FirstSessionLocalUdfReference(
     const GoogleSqlAstNode& node);
+std::optional<std::string> FirstSessionLocalConstantReference(
+    const GoogleSqlAstNode& node);
 std::optional<std::string> FirstSessionTempViewReference(
     const GoogleSqlAstNode& node);
 std::optional<std::string> FirstSessionTempTableReference(

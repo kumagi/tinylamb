@@ -2299,7 +2299,7 @@ std::optional<string> FirstUnshadowedTableRef(const Node& node,
       return std::nullopt;
     }
   }
-  if (node.kind == "TablePathExpression") {
+  if (NamesTable(node)) {
     if (const Node* path = node.Child("PathExpression")) {
       if (auto name = Path(*path); name.HasValue()) {
         string lowered = Lower(name.Value());
@@ -2336,6 +2336,164 @@ std::optional<int64_t> FoldLimitInt(const Node& node) {
   }
   auto res = TryEvalFoldedInt64(node, true, false, false);
   return res.HasValue() ? res.Value() : std::nullopt;
+}
+
+// Names the visitor rewrites before it consults the UDF registry.
+bool IsRewrittenBeforeUdfRegistry(const string& lowered) {
+  static const StrSet kRewrittenBeforeRegistry = {
+      "ucase",          "lcase",          "median",          "safe.ucase",
+      "safe.lcase",     "safe.median",    "array_transform", "array_filter",
+      "array_includes", "generate_series"};
+  return kRewrittenBeforeRegistry.contains(lowered);
+}
+
+bool IsDatePartKeywordArg(const string& bare, size_t arg_index,
+                          const Node& arg) {
+  if (arg.kind != "PathExpression" && arg.kind != "Identifier") {
+    return false;
+  }
+  if ((arg_index == 1 && In(bare, {"time_trunc", "date_trunc", "datetime_trunc",
+                                   "timestamp_trunc"})) ||
+      (arg_index == 2 && In(bare, {"time_diff", "date_diff", "datetime_diff",
+                                   "timestamp_diff"}))) {
+    return true;
+  }
+  if (arg_index == 0 && bare == "week") {
+    auto name = arg.kind == "Identifier" ? Identifier(arg) : Path(arg);
+    return name.HasValue() &&
+           In(Lower(name.Value()), {"sunday", "monday", "tuesday", "wednesday",
+                                    "thursday", "friday", "saturday"});
+  }
+  return false;
+}
+
+template <typename HasConst>
+std::optional<string> FirstSessionLocalConstantRef(
+    const Node& node, const StrSet& bound_params,
+    std::unordered_set<const Node*>* visited_defs, const HasConst& has_const) {
+  if (In(node.kind, {"StarExceptList", "SimpleType", "SelectAs", "Hint"})) {
+    return std::nullopt;
+  }
+  if (node.kind == "PathExpression") {
+    auto name = Path(node);
+    if (!name.HasValue()) {
+      return std::nullopt;
+    }
+    string lowered = Lower(name.Value());
+    const size_t dot = lowered.find('.');
+    if (bound_params.contains(lowered.substr(0, dot))) {
+      return std::nullopt;
+    }
+    return has_const(lowered) ? std::optional<string>(std::move(lowered))
+                              : std::nullopt;
+  }
+  if (node.kind == "Lambda") {
+    StrSet inner = bound_params;
+    const auto bind_param = [&](const Node& p) {
+      if (auto name = Path(p); name.HasValue()) {
+        inner.insert(Lower(name.Value()));
+      }
+    };
+    for (size_t i = 0; i + 1 < node.children.size(); ++i) {
+      const Node& h = *node.children[i];
+      if (h.kind == "PathExpression") {
+        bind_param(h);
+      } else if (h.kind == "StructConstructorWithParens") {
+        for (const Node* sub : h.Children("PathExpression")) {
+          bind_param(*sub);
+        }
+      }
+    }
+    return node.children.empty()
+               ? std::nullopt
+               : FirstSessionLocalConstantRef(*node.children.back(), inner,
+                                              visited_defs, has_const);
+  }
+  if (node.kind == "ExtractExpression") {
+    for (size_t i = 1; i < node.children.size(); ++i) {
+      if (auto hit = FirstSessionLocalConstantRef(
+              *node.children[i], bound_params, visited_defs, has_const)) {
+        return hit;
+      }
+    }
+    return std::nullopt;
+  }
+  if (node.kind == "FunctionCall" || node.kind == "TVF") {
+    const Node* callee =
+        node.kind == "TVF"
+            ? node.Child("PathExpression")
+            : (!node.children.empty() &&
+                       node.children.front()->kind == "PathExpression"
+                   ? node.children.front().get()
+                   : nullptr);
+    string lowered;
+    string bare;
+    bool safe = false;
+    if (callee != nullptr) {
+      if (auto name = Path(*callee); name.HasValue()) {
+        lowered = Lower(name.Value());
+        constexpr SV kSafe = "safe.";
+        safe = lowered.starts_with(kSafe) && lowered.size() > kSafe.size();
+        bare = safe ? lowered.substr(kSafe.size()) : lowered;
+      }
+    }
+    if (!lowered.empty() && !IsRewrittenBeforeUdfRegistry(lowered)) {
+      if (const SqlUdf* udf = FindCalledUdf(lowered)) {
+        if (udf->body != nullptr && visited_defs->insert(udf->body).second) {
+          StrSet udf_params;
+          for (const auto& [param, _] : udf->parameters) {
+            udf_params.insert(param);
+          }
+          if (auto hit = FirstSessionLocalConstantRef(
+                  *udf->body, udf_params, visited_defs, has_const)) {
+            return hit;
+          }
+        }
+        const StrSet empty_params;
+        for (const auto& def : udf->default_values) {
+          if (def != nullptr && visited_defs->insert(def.get()).second) {
+            if (auto hit = FirstSessionLocalConstantRef(
+                    *def, empty_params, visited_defs, has_const)) {
+              return hit;
+            }
+          }
+        }
+      }
+    }
+    size_t arg_index = 0;
+    for (const auto& child : node.children) {
+      if (child.get() == callee || IsTriviaOrHint(child->kind)) {
+        continue;
+      }
+      const bool is_clause =
+          In(child->kind, {"WhereClause", "HavingModifier", "OrderBy",
+                           "LimitOffset", "WindowSpecification", "OverClause"});
+      if (!is_clause && node.kind == "FunctionCall") {
+        const size_t idx = arg_index++;
+        if (!(safe && bare == "week") &&
+            IsDatePartKeywordArg(bare, idx, *child)) {
+          continue;
+        }
+      }
+      if (auto hit = FirstSessionLocalConstantRef(*child, bound_params,
+                                                  visited_defs, has_const)) {
+        return hit;
+      }
+    }
+    return std::nullopt;
+  }
+  const bool skip_direct_path = NamesTable(node) || node.kind == "DotStar" ||
+                                node.kind == "DotStarWithModifiers";
+  for (const auto& child : node.children) {
+    if (skip_direct_path && child->kind == "PathExpression") {
+      continue;
+    }
+    if (auto hit = FirstSessionLocalConstantRef(*child, bound_params,
+                                                visited_defs, has_const)) {
+      return hit;
+    }
+  }
+  return std::nullopt;
 }
 
 }  // namespace
@@ -2385,11 +2543,6 @@ bool HasUdfDefinitionsForCurrentScope() {
 }
 
 std::optional<string> FirstSessionLocalUdfReference(const Node& node) {
-  // Names the visitor rewrites before it consults the registry.
-  static const StrSet kRewrittenBeforeRegistry = {
-      "ucase",          "lcase",          "median",          "safe.ucase",
-      "safe.lcase",     "safe.median",    "array_transform", "array_filter",
-      "array_includes", "generate_series"};
   if (node.kind == "FunctionCall" || node.kind == "TVF") {
     const Node* path =
         node.kind == "TVF"
@@ -2401,7 +2554,7 @@ std::optional<string> FirstSessionLocalUdfReference(const Node& node) {
     if (path != nullptr) {
       if (auto name = Path(*path); name.HasValue()) {
         string lowered = Lower(name.Value());
-        if (!kRewrittenBeforeRegistry.contains(lowered) &&
+        if (!IsRewrittenBeforeUdfRegistry(lowered) &&
             FindCalledUdf(lowered) != nullptr) {
           return lowered;
         }
@@ -2414,6 +2567,18 @@ std::optional<string> FirstSessionLocalUdfReference(const Node& node) {
     }
   }
   return std::nullopt;
+}
+
+std::optional<string> FirstSessionLocalConstantReference(const Node& node) {
+  const auto* constants = FindSessionConstantExpressions();
+  const auto has_const = [&](const string& lowered) {
+    return (constants != nullptr && constants->contains(lowered)) ||
+           HasSessionConstant(lowered);
+  };
+  const StrSet empty_params;
+  std::unordered_set<const Node*> visited_defs;
+  return FirstSessionLocalConstantRef(node, empty_params, &visited_defs,
+                                      has_const);
 }
 
 std::optional<string> FirstSessionTempViewReference(const Node& node) {

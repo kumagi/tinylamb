@@ -5795,6 +5795,7 @@ Status CollectMvBaseDeps(Database& db, Txn& ctx, const SelectStatement& root,
     return kOk;
   }
   if (av::FirstSessionLocalUdfReference(*raw_ast).has_value() ||
+      av::FirstSessionLocalConstantReference(*raw_ast).has_value() ||
       av::FirstSessionTempViewReference(*raw_ast).has_value() ||
       av::FirstSessionTempTableReference(*raw_ast, db_id).has_value()) {
     *all_persistent_out = false;
@@ -6338,14 +6339,17 @@ ExecOr SqlEngine::ExecuteCreateView(Txn& ctx,
   }
   // Persistent views must not capture session-local UDFs or TEMP objects.
   if (!create.IsTemp()) {
-    auto reject = [](const optional<Str>& ref, SV noun, SV label) -> Status {
+    auto reject = [&](const optional<Str>& ref, SV noun, SV label) -> Status {
       return !ref ? kOk
-                  : InvArg("CREATE VIEW: " + Str(noun) + " " + *ref +
-                           " is a session-local " + Str(label) +
-                           "; a persistent view cannot reference it");
+                  : FailInv(&last_error_,
+                            "CREATE VIEW: " + Str(noun) + " " + *ref +
+                                " is a session-local " + Str(label) +
+                                "; a persistent view cannot reference it");
     };
     RETURN_IF_FAIL(reject(av::FirstSessionLocalUdfReference(*qnode), "function",
                           "SQL UDF"));
+    RETURN_IF_FAIL(reject(av::FirstSessionLocalConstantReference(*qnode),
+                          "constant", "constant"));
     RETURN_IF_FAIL(
         reject(av::FirstSessionTempViewReference(*qnode), "view", "TEMP view"));
     RETURN_IF_FAIL(reject(av::FirstSessionTempTableReference(
