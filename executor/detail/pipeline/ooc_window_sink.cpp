@@ -174,13 +174,25 @@ StatusOr<Value> EvalStaticWindowExpr(const Expression& expr,
   return EvalWindowExpr(expr, kEmptyRow, kEmptySchema, txn);
 }
 
+// Peers fold each text by its own tag, as CanonicalDistinctValue does: untagged
+// 'X' is not a peer of an und:ci 'x'.
+bool SameKeyValue(const Value& a, const Value& b) noexcept {
+  if (a.type == VT::kVarChar && b.type == VT::kVarChar &&
+      a.IsCaseInsensitive() != b.IsCaseInsensitive()) {
+    return CompareFoldedVarChar(a.value.varchar_value, a.IsCaseInsensitive(),
+                                b.value.varchar_value,
+                                b.IsCaseInsensitive()) == 0;
+  }
+  return EqualUnderCollation(a, b);
+}
+
 bool SamePartitionTuple(const std::vector<Value>& a,
                         const std::vector<Value>& b) noexcept {
   if (a.size() != b.size()) {
     return false;
   }
   for (size_t i = 0; i < a.size(); ++i) {
-    if (!EqualUnderCollation(a[i], b[i])) {
+    if (!SameKeyValue(a[i], b[i])) {
       return false;
     }
   }
@@ -5125,8 +5137,14 @@ Status AppendWindowKeys(TransactionContext* txn, const Schema& input_schema,
   for (const Expression& key : group.computed_keys) {
     ASSIGN_OR_RETURN(Value, value,
                      EvalWindowExpr(key, base_row, input_schema, txn));
-    base_row.values_.push_back(
-        ApplyKeyCollation(value, CollationOfExpression(key)));
+    Value stored = ApplyKeyCollation(value, CollationOfExpression(key));
+    const auto slot = static_cast<slot_t>(base_row.values_.size());
+    if (std::ranges::find(group.partition_slots, slot) !=
+        group.partition_slots.end()) {
+      // Sorted by raw bytes; see MakeSorterKeysForGroup.
+      stored = relational_detail::CanonicalDistinctValue(stored);
+    }
+    base_row.values_.push_back(std::move(stored));
   }
   return Status::kSuccess;
 }
@@ -5183,8 +5201,13 @@ Status AppendTileRangeToSorter(PipelineContext* ctx, const Schema& input_schema,
   return Status::kSuccess;
 }
 
+// PARTITION BY only brings peers together, so unlike ORDER BY it accepts mixed
+// collations and folds each value by its own tag. Computed keys are stored in
+// canonical form and compare by bytes; a plain column is compared in place,
+// folding only when its values can hold text.
 StatusOr<std::vector<OocSortKey>> MakeSorterKeysForGroup(
-    size_t seq_col, const OocWindowSink::SpecGroup& group) {
+    const Schema& input_schema, size_t seq_col,
+    const OocWindowSink::SpecGroup& group) {
   std::vector<OocSortKey> keys;
   const size_t p_count = group.partition_by.size();
   const size_t o_count = group.order_by.size();
@@ -5194,11 +5217,17 @@ StatusOr<std::vector<OocSortKey>> MakeSorterKeysForGroup(
   }
   keys.reserve(p_count + o_count + 1);
   for (size_t i = 0; i < p_count; ++i) {
-    keys.push_back(
-        OocSortKey{.column_index = group.partition_slots[i],
-                   .ascending = true,
-                   .nulls_first = true,
-                   .collation = CollationOfExpression(group.partition_by[i])});
+    const slot_t slot = group.partition_slots[i];
+    const bool computed = slot >= input_schema.ColumnCount();
+    const VT type = computed ? VT::kNull : input_schema.GetColumn(slot).Type();
+    keys.push_back(OocSortKey{
+        .column_index = slot,
+        .ascending = true,
+        .nulls_first = true,
+        .ignore_collation_tags = computed,
+        .fold_ci_values =
+            !computed && (type == VT::kVarChar || type == VT::kStruct ||
+                          type == VT::kArray || type == VT::kNull)});
   }
   for (size_t i = 0; i < o_count; ++i) {
     const WindowOrderTerm& t = group.order_by[i];
@@ -5295,11 +5324,11 @@ std::unique_ptr<SpillableStore> MakeWindowSpillStore(PipelineContext* ctx,
 }
 
 StatusOr<std::unique_ptr<ExternalSorter>> MakeWindowGroupSorter(
-    PipelineContext* ctx, size_t base_cols,
+    PipelineContext* ctx, const Schema& input_schema, size_t base_cols,
     const OocWindowSink::SpecGroup& group, size_t budget_bytes,
     bool force_spill) {
   ASSIGN_OR_RETURN(std::vector<OocSortKey>, keys,
-                   MakeSorterKeysForGroup(base_cols, group));
+                   MakeSorterKeysForGroup(input_schema, base_cols, group));
   ExternalSorter::Options opts = MakeOocSorterOptions(
       &ctx->spill_store, budget_bytes, &ctx->grant, std::move(keys));
   opts.force_spill = force_spill;
@@ -6378,9 +6407,10 @@ Status DrainPrefixReusedPairIntoSorter(
             SC::kMemoryLimitExceeded));
         return Status::kSuccess;
       }
-      ASSIGN_OR_RETURN(std::unique_ptr<ExternalSorter>, fb,
-                       MakeWindowGroupSorter(&ctx, base_width, reused_group,
-                                             budget_bytes, always_spill));
+      ASSIGN_OR_RETURN(
+          std::unique_ptr<ExternalSorter>, fb,
+          MakeWindowGroupSorter(&ctx, input_schema, base_width, reused_group,
+                                budget_bytes, always_spill));
       outer_fallback = std::move(fb);
       size_t spill_outer_iter = 0;
       for (Row& prev : outer_rows) {
@@ -6480,9 +6510,10 @@ Status AdvanceWindowGroupChain(
     RETURN_IF_FAIL(ctx->CheckCancelled());
     if (CanReusePartitionPrefix(groups[g], groups[g + 1], input_width)) {
       if (g + 2 < groups.size()) {
-        ASSIGN_OR_RETURN(std::unique_ptr<ExternalSorter>, next_sorter,
-                         MakeWindowGroupSorter(ctx, base_cols, groups[g + 2],
-                                               half_budget, always_spill));
+        ASSIGN_OR_RETURN(
+            std::unique_ptr<ExternalSorter>, next_sorter,
+            MakeWindowGroupSorter(ctx, input_schema, base_cols, groups[g + 2],
+                                  half_budget, always_spill));
         *restore_on_exit = false;
         RETURN_IF_FAIL(DrainPrefixReusedPairIntoSorter(
             *ctx, input_schema, input_width, base_cols, cur_sorter->get(),
@@ -6512,9 +6543,10 @@ Status AdvanceWindowGroupChain(
         return Status::kSuccess;
       }
     }
-    ASSIGN_OR_RETURN(std::unique_ptr<ExternalSorter>, next_sorter,
-                     MakeWindowGroupSorter(ctx, base_cols, groups[g + 1],
-                                           half_budget, always_spill));
+    ASSIGN_OR_RETURN(
+        std::unique_ptr<ExternalSorter>, next_sorter,
+        MakeWindowGroupSorter(ctx, input_schema, base_cols, groups[g + 1],
+                              half_budget, always_spill));
     *restore_on_exit = false;
     RETURN_IF_FAIL(DrainSortedGroupIntoSorter(
         *ctx, input_schema, input_width, base_cols, cur_sorter->get(),
@@ -6544,7 +6576,7 @@ Status DrainTopKStateToSorter(
   const size_t base_cols = input_schema.ColumnCount() + num_outputs;
   ASSIGN_OR_RETURN(std::unique_ptr<ExternalSorter>, local_sorter,
                    MakeWindowGroupSorter(
-                       ctx, base_cols, group, budget_bytes,
+                       ctx, input_schema, base_cols, group, budget_bytes,
                        ProcessMemoryBudget::Global().AlwaysSpillEnabled()));
   if (*topk_state != nullptr) {
     RETURN_IF_FAIL((*topk_state)->DrainToSorter(ctx, local_sorter.get()));
@@ -8811,9 +8843,10 @@ Status OocWindowSink::StartSorterFromBufferedRows(
     std::vector<Row>* rows, size_t* bytes_counter,
     std::unique_ptr<ExternalSorter>* sorter_out) {
   const size_t base_cols = input_schema_.ColumnCount() + outputs_.size();
-  ASSIGN_OR_RETURN(std::unique_ptr<ExternalSorter>, local_sorter,
-                   MakeWindowGroupSorter(ctx, base_cols, groups_[0],
-                                         budget_bytes, force_spill));
+  ASSIGN_OR_RETURN(
+      std::unique_ptr<ExternalSorter>, local_sorter,
+      MakeWindowGroupSorter(ctx, input_schema_, base_cols, groups_[0],
+                            budget_bytes, force_spill));
   uint64_t seq = next_seq_;
   size_t spill_iter = 0;
   for (Row& prev : *rows) {
@@ -12379,9 +12412,10 @@ Status OocWindowSink::Combine(PipelineContext* ctx) {
 
   if (any_ooc) {
     const size_t base_cols = input_schema_.ColumnCount() + outputs_.size();
-    ASSIGN_OR_RETURN(std::unique_ptr<ExternalSorter>, merged_sorter,
-                     MakeWindowGroupSorter(ctx, base_cols, groups_[0],
-                                           budget_bytes_, always_spill));
+    ASSIGN_OR_RETURN(
+        std::unique_ptr<ExternalSorter>, merged_sorter,
+        MakeWindowGroupSorter(ctx, input_schema_, base_cols, groups_[0],
+                              budget_bytes_, always_spill));
     for (auto& w : topk_workers_) {
       RETURN_IF_FAIL(drain_worker_into_sorter(w.get(), merged_sorter.get()));
       w.reset();

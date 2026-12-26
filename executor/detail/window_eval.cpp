@@ -126,9 +126,8 @@ inline size_t RowWorkers(size_t n) {
 // harmless because PartitionKeyEq still decides.
 size_t WindowPartitionKeyHash(const vector<Value>& key) {
   uint64_t hash = 0x9e3779b97f4a7c15ULL;
-  // EqualUnderCollation folds BOTH sides when either operand is CI, and
-  // ignores collation tags when comparing binary vs untagged strings. Hash
-  // every non-interval VARCHAR (including nested STRUCT/ARRAY fields) with
+  // Partition equality ignores the tag itself (binary vs untagged). Hash every
+  // non-interval VARCHAR (including nested STRUCT/ARRAY fields) with
   // HashWindowValue so equal tuples always land in the same bucket.
   for (const Value& value : key) {
     hash = HashCombine64(hash, HashWindowValue(value));
@@ -288,10 +287,13 @@ struct PartitionKeyHash {
   }
 };
 
+// Keys went through ApplyKeyCollation, so each text is already folded by its
+// own collation. Folding again here would make untagged 'X' equal to an und:ci
+// 'x' that GROUP BY, DISTINCT and the direct-column path keep apart.
 struct PartitionKeyEq {
   bool operator()(const vector<Value>& a, const vector<Value>& b) const {
     return a.size() == b.size() &&
-           std::equal(a.begin(), a.end(), b.begin(), EqualUnderCollation);
+           std::equal(a.begin(), a.end(), b.begin(), ValuesEqual);
   }
 };
 

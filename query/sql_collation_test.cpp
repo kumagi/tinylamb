@@ -1293,6 +1293,68 @@ TEST_F(SqlCollationTest, UntaggedLiteralBranchAgreesAcrossOperators) {
   });
 }
 
+TEST_F(SqlCollationTest, MixedCollationPartitionsMatchGroupBy) {
+  {
+    TransactionContext ctx = Begin();
+    RunSql(ctx, database(), "CREATE TABLE dt (id INT64, s STRING);");
+    RunSql(ctx, database(),
+           "INSERT INTO dt VALUES (1, 'a'), (2, 'A'), (3, 'x'), (4, 'X'), "
+           "(5, 'x'), (6, 'a');");
+    RunSql(ctx, database(), "CREATE TABLE big (id INT64, s STRING);");
+    RunSql(ctx, database(),
+           "INSERT INTO big SELECT x, IF(MOD(x, 3) = 0, 'x', 'X') "
+           "FROM UNNEST(GENERATE_ARRAY(1, 6000)) AS x;");
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  const std::string cs =
+      "CASE WHEN MOD(id, 2) = 0 THEN COLLATE(s, 'und:ci') ELSE 'X' END";
+  ForResidentAndSpillThreads([&] {
+    // The key as a plain column, computed in the window, and nested.
+    for (const auto& [expr, key] :
+         std::vector<std::pair<std::string, std::string>>{
+             {cs, "cs"},
+             {cs, cs},
+             {"STRUCT(" + cs + " AS c)", "cs"},
+             {"[" + cs + "]", "cs"}}) {
+      SCOPED_TRACE(expr + " / " + key);
+      TransactionContext ctx = Begin();
+      const auto window = [&](const std::string& table,
+                              const std::string& call) {
+        return RunSql(ctx, database(),
+                      "SELECT id, " + call + " FROM (SELECT id, s, " + expr +
+                          " AS cs FROM " + table + ") ORDER BY id;");
+      };
+
+      const std::vector<Row> counts =
+          window("dt", "COUNT(*) OVER (PARTITION BY " + key + ")");
+      const std::vector<Row> numbers = window(
+          "dt", "ROW_NUMBER() OVER (PARTITION BY " + key + " ORDER BY id)");
+      const std::vector<Row> big =
+          window("big", "COUNT(*) OVER (PARTITION BY " + key + ")");
+      const std::vector<Row> first =
+          RunSql(ctx, database(),
+                 "SELECT id FROM (SELECT id, ROW_NUMBER() OVER (PARTITION BY " +
+                     key + " ORDER BY id) AS rn FROM (SELECT id, s, " + expr +
+                     " AS cs FROM dt)) WHERE rn = 1 ORDER BY id;");
+      const std::vector<Row> groups =
+          RunSql(ctx, database(),
+                 "SELECT COUNT(*) FROM (SELECT cs FROM (SELECT " + expr +
+                     " AS cs FROM dt) GROUP BY cs);");
+
+      // Odd ids hold untagged 'X'; 2 and 6 hold und:ci 'a'; 4 und:ci 'x'.
+      EXPECT_EQ(IntColumn(counts, 1), (std::vector<int64_t>{3, 2, 3, 1, 3, 2}));
+      EXPECT_EQ(IntColumn(numbers, 1),
+                (std::vector<int64_t>{1, 1, 2, 1, 3, 2}));
+      EXPECT_EQ(IntColumn(first, 0), (std::vector<int64_t>{1, 2, 4}));
+      EXPECT_EQ(Scalar(groups), 3);
+      ASSERT_EQ(big.size(), 6000U);
+      EXPECT_EQ(std::ranges::count_if(
+                    big, [](const Row& r) { return r[1].AsInt64() == 3000; }),
+                6000);
+    }
+  });
+}
+
 // One und:ci key must not fold the untagged keys next to it: `=` is decided
 // per pair, whichever side is mixed and whichever join kind asks.
 TEST_F(SqlCollationTest, MixedCollationJoinKeysMatchPairByPair) {
