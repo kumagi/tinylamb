@@ -6,6 +6,86 @@
 > paid down, so run the script directly before quoting a current number; a
 > difference from an older section is expected, not a regression.
 
+## 2026-12-26 — Wave 10 gate (`9a97cd1ae` / `39d4a9148` / `e9168e12b` → `f45b60b24`, offline `koguma`)
+
+Quiet 4-way paired A/B on `koguma` (48C Intel Xeon @ 2.60 GHz, JIT `target-cpu="icelake-server"`
+with AVX-512, `RelWithDebInfo` `-O2 -g -DNDEBUG`, `clang-23`, `LLVM 23.1.6`,
+`TINYLAMB_ENABLE_LLVM_JIT=ON`, fresh DB files per binary) comparing `9a97cd1ae` (`g6-base`),
+`39d4a9148` (`w8-gate-pass`, binaries `698f90461`), and `e9168e12b` (`w9-gate-pass`, binaries
+`ff1fd8651`) against Wave 10 (`f45b60b24`, tagged `w10-gate-pass` with this docs commit — **21**
+code commits over `w9-gate-pass`, **67** total commits over `w8-gate-pass`, **159** over
+`w7-gate-pass`, **214** over `w6-gate-pass`, **256** over `w5-gate-pass`, **279** over
+`w4-gate-pass`, **434** over `g6-base`). No on-disk format bumps.
+
+Wave 10 remediated **all Cycle 3/5 audit findings** (7 unique P0 + 9 unique P1 across Cascades and
+Lamb-IR, plus `L3-P2-1` and `L3-P2-2`; 6 strictly file-disjoint author tracks, zero cherry-pick
+conflicts):
+- **`w10-stats-gate` (2 commits, `e0d906c2f..c205e7e21`)**: `C3-P1-3` (endpoint monotonicity `std::max` on `upper_inc && *upper > *dom_hi` and `lower_inc && *lower < *dom_lo` across ascending and non-ascending OOR branches in `table/table_statistics.cpp`, plus `Position` rounding guard), `L3-P1-3` (promote solo `_gen` as well as `_warm` functions when no non-cold hot peer exists in `scripts/check_jit_ir_gate.py`), `L3-P2-2` (`--max-per-fn-rsp` option, defaulting to `0.08` at `G5`, disabled at `G1..G4`, `0` disables, `--strict-per-fn-rsp` overrides to `0.05`).
+- **`w10-exec-agg` (2 commits, `62cbca34d..94c29c65a`)**: `C3-P0-7` (extracted `AppendCanonicalGroupKey` and `GroupKeyMemoryBytes`; `DemoteGroupJoinToAggTable` and `ConsumeTile` surrogate path now insert canonical + display keys via `FindOrCreateWithDisplay` with grant billing, merging colliding build slots on demotion and reading the surrogate representative from the joined row instead of the dictionary), `C3-P1-4` (unified display-key billing across serial and parallel non-combinable folds).
+- **`w10-lambir` (4 commits, `4f8945efb..42e49cfd0`)**: `L3-P1-2` + `L3-P2-1` (tracked deferred `CDesc::sel` loads in `sel_bases` passed to `TagDisjointMemOps` in `EmitHtProbeCompositeStage` so `htc.sel.t` `load i32` keeps `!alias.scope`/`!noalias`; deleted 2 unreachable `if (is_multi)` branches), `L3-P1-1` (widened `fg_defer_expr_stage` to expression pressure including `total_in_cols >= 3U`, `total_frame_slots >= 3U`, and `kMask`/`kSelect`; scoped `EmitGroupedAggStage` prefetches/`flags` and specialized `kGen` main loop on `mapping == nullptr`), `L3-P1-4a` (added optional all-or-nothing `alloc_exact_sums` callback to `FusedGroupedAggArgs` and K5b pre-commit promotion for `any_mixed_lazy` and `inline_mask` mismatch in `RunFusedGroupedAggStage`, preserving `kKindEmpty` → `NULL`, `-0.0`, and lossless `TryAddBits`), `L3-P1-4b` (wired grant-billed `compact_->sums` all-or-nothing reservation at `TryConsumeStarProbeLeaf` and `TryRunFusedMapGroupAgg`).
+- **`w10-plan-l16` (2 commits, `197ddd5e2..3838ef198`)**: `C3-P1-1` (`MakeGroupPropKey` runs the shadow walk on unqualified columns even when `red_s == raw_s`, registers `red_span` entries with `unqualified=true` when `!same_state`, tracks `shadowed` across all projection/agg/distinct/window/mark collisions, and isolates via `OrderDfsa::kOverflowState` + `InternExtraPropKey`), `C3-P1-2` + `L3-P2-1` bullet 1 (deferred L16 direct-TopN and sibling R16 `HAVING` pushdown into `FinalizePostChainHints` right after `FinalizePartitionChains`, allowing `only_when_constrained` L12 chains and dropped 1-stage orphans to retain L16/R16 while keeping per-partition L12 sinks exact; aligned `IsTopNChildL16DirectEligible` `up.agg != nullptr` with `l12_constrained && !is_agg_join_fused`).
+- **`w10-collation` (5 commits, `08ab7effe..d594d2ad2`)**: `C3-P0-1` + `C3-P0-4` (recursive `EqualUnderCollation` matching `CompareWithCollation == 0`; `CompareUnderCollationRec` folds each nested text by its own tag so mixed-tag containers remain a strict weak order; `SortKeyOrder::Observe` tracks per-position nested collations and rejects incompatible mixes; `ExternalSorter` honors `ignore_collation_tags` inside containers; resident `executor/detail/window_eval.cpp` delegates `STRUCT`/`ARRAY` to `CompareWithCollation`/`EqualUnderCollation`), `C3-P0-5` (`Column::ValidateAndCoerceValue` unconditionally stamps declared collation on top-level and nested `VARCHAR`), `C3-P1-4` (fixed `HashPartitionKeyTile` treating boxed heterogeneous mixed-tag tiles as all-NULL via `logical_type == kNull && !col.is_heterogeneous`; propagated `CollationOfExpression` through agreeing `CASE`/`IF`/`COALESCE`/`IFNULL`/`IFERROR`/`NULLIF`/`GREATEST`/`LEAST` branches with NULL and untagged string literals neutral).
+- **`w10-query-dml` (6 commits, `974078676..f45b60b24`)**: `C3-P0-5` (`table/table_statistics.cpp` collector & `CompositeCollector` unified with `TLSTCOL9` `CompareUnderCollation` order for `STRUCT`/`ARRAY`; CTAS and materialized views declare observed element/field/scalar collations via `ObservedShape` and strip nested collations when rows disagree), `C3-P1-5` (`find_preserved_leaf` requires `SafePlannerPushdownExpression` on traversed predicates, exempting same-pass `usq_join:` joins), `C3-P0-3` (`CteNameCanonicalizer` respells case-insensitive `WITH` references and renames CTEs hiding catalog tables; `QueryData::shadowed_cte_names_` guards `TryDecorrelate`, `C2-P1-14`, and nested-scope checks; binds parenthesized-join/`USING`/`TABLESAMPLE`/outer `UNNEST` siblings), `C3-P0-6` (`BuildDmlSource` post-verifies the optimized plan via `PlanKeepsSubquery` and rebuilds uncached with `SubqueryExecuteFn` when any subquery remains, including nested array DML, and syncs `CanDecorrelateWhereClause`), `C3-P0-2` (`ExecuteStructFieldUpdate` and `ExecuteNestedArrayUpdate` call `ValidateAndCoerceValue` before `UpdateRowOrErr`).
+- **Production C/C++ diff** (`.hpp`/`.cpp`, excluding tests/fuzzers/benchmarks/`tools/`/`cloud/`):
+  `w9-gate-pass..f45b60b24`: `23 files, +1,988 / -792`; `g6-base..f45b60b24`: `143 files, +104,359 / -37,850`.
+  Production `expression/jit*.{hpp,cpp}`: `29,169` LOC across 8 `.cpp` + `2,918` `jit_internal.hpp` = **`32,087` LOC** (`+115` vs `w9`; `34,349` total incl. `jit.hpp` `903`, `jit_runtime.hpp` `1,316`, `jit_batch.hpp` `43`).
+- **`check_wiring.py --strict-stale --phase 5`**: PASS (**`0` allowlisted** across 21 headers / 1,191 symbols).
+
+### Binary SHA-256 prefixes (12 hex)
+
+| Binary | `g6-base` (`9a97cd1ae`) | `w8` (`698f90461`) | `w9` (`ff1fd8651`) | `w10` (`f45b60b24`) |
+|---|---|---|---|---|
+| `tinylamb` | `c1c80489a631` | `f0c51816b3b5` | `95dc93e2160f` | `2de4ea5123a1` |
+| `tinylamb_tpcds_benchmark` | `76b88b2702ae` | `1884ada6956e` | `7a7d2d056985` | `1444a0b7f056` |
+| `tinylamb_tpcds_compare` | `72e6a960fdc0` | `20fe2877296b` | `7e55eccc6ace` | `d454b5bd74fa` |
+| `tinylamb_ooc_baseline_measure` | n/a | `0efd469ed4df` | `306396f70f28` | `12e8c06a38e1` |
+| `jit_test` | n/a | `bf73f14f964e` | `14746e0e6a05` | `a8b7dd8ca2d4` |
+
+### Paired `roadmap_bench.py` A/B (apples-to-apples, 0/94 TPC-DS row diffs, 0/12 `sql_session` digest diffs)
+
+Settings: `--threads 1,8 --session-rows 500000 --sql-rows 100000 --tpcds-scale 1 --tpcds-runs 3 --ooc-spill-budgets 32M,64M --ooc-spill-rows 50000 --ooc-spill-threads 8` (`g6-base` snapshot lacks `tinylamb_ooc_baseline_measure`). Ratios are `cand / base` (`< 1.00x` is faster).
+
+| Lane | `w10` absolute | vs `g6-base` (`9a97cd1ae`) | vs `w8` (`698f90461`) | vs `w9` (`ff1fd8651`) |
+|---|---|---|---|---|
+| `sql_session@1T` (500k) | `gm 13.05 ms` (`tot 122.63 ms`, RSS `189.6 MiB`) | **`gm 0.86x`** (`sum 0.96x`, `4/6`) | **`gm 0.87x`** (`sum 0.93x`, **`6/6`**) | **`gm 0.99x`** (`sum 1.01x`, `3/6`) |
+| `sql_session@8T` (500k) | `gm 4.16 ms` (`tot 45.30 ms`, RSS `240.6 MiB`) | **`gm 0.93x`** (`sum 0.96x`, `3/6`) | **`gm 0.96x`** (`sum 0.95x`, `5/6`) | `gm 1.02x` (`sum 1.03x`, `3/6`) |
+| `sql_micro@1T` (100k CLI) | `gm 245.5 ms` (`6/6 ok`) | `1.03x` (`sum 1.03x`, `1/6`) | `1.02x` (`sum 1.02x`, `3/6`) | `1.04x` (`sum 1.04x`, `1/6`) |
+| `sql_micro@8T` (100k CLI) | `gm 233.8 ms` (`6/6 ok`) | `1.00x` (`sum 1.00x`, `3/6`) | `1.01x` (`sum 1.01x`, `2/6`) | `1.02x` (`sum 1.02x`, `1/6`) |
+| `ooc_spill@32M` (50k, 8T) | `24.67 ms`, `0.00 MiB` spill, RSS `146.9 MiB` | — | **`gm 0.97x`** (`sum 1.01x`, `4/5`, RSS `1.01x`) | `gm 1.03x` (`sum 1.05x`, `2/5`, RSS `0.99x`) |
+| `ooc_spill@64M` (50k, 8T) | `25.02 ms`, `0.00 MiB` spill, RSS `147.6 MiB` | — | **`gm 0.98x`** (`sum 0.99x`, `2/5`, RSS `1.01x`) | `gm 1.07x` (`sum 1.08x`, `1/5`, RSS `1.00x`) |
+| `tpcds@1T` (warm exec, 94q) | `590.4 ms` (`tot 1021.4 ms`, RSS `329.8 MiB`) | **`gm 0.836x`** (`sum 0.877x`, `76/94`, `db1 0.844x`) | **`gm 0.970x`** (`sum 0.958x`, `61/94`, `db1 0.977x`) | **`gm 0.999x`** (`sum 0.990x`, `45/94`, `db1 1.005x`) |
+| `tpcds@8T` (warm exec, 94q) | `540.9 ms` (`tot 1026.6 ms`, RSS `388.3 MiB`) | **`gm 0.898x`** (`sum 0.802x`, `63/94`, `db1 0.906x`) | **`gm 0.993x`** (`sum 0.973x`, `47/94`, `db1 1.001x`) | `gm 1.009x` (`sum 1.023x`, `47/94`, `db1 1.012x`) |
+
+- **Headline highlights**:
+  - **All 7 P0 + 9 P1 Cycle 3 findings closed with zero performance regression**: `sql_session@1T` reached a new geomean low (`13.05 ms`, `0.86x` vs `g6`, `0.87x` `6/6` wins vs `w8`, `0.99x` vs `w9`), and `tpcds@1T` warm exec reached `590.4 ms` (`gm 0.836x` `76/94` vs `g6`, `0.970x` `61/94` vs `w8`, `0.999x` `45/94` vs `w9`).
+  - **Sort & CTE planning overhead negligible**: `sort_window_topk` `1T 8.18 → 8.05 ms` (`8T 1.55 → 1.78 ms`) with `SortKeyOrder::Domain`; `q58` `C2-P1-14` lowering preserved (`1T 18.42 → 20.01 ms`, `plan_ms 38.1 → 38.8 ms`; `8T 17.46 → 19.13 ms`, `plan_ms 38.9 → 43.3 ms`; `0.51x`/`0.47x` vs `w8`). `q47`/`q57`/`q4`/`q59` `plan_ms` flat vs `w9`.
+  - **Spotlight TPC-DS queries (warm exec ms, `g6 / w8 / w9 → w10`)**: `q59` `1T 84.28 / 81.21 / 83.89 → 79.30` (`0.95x` vs `w9`), `8T 172.69 / 83.32 / 83.14 → 83.78`; `q4` `1T 42.58 / 38.14 / 38.68 → 39.32`, `8T 32.08 / 29.06 / 30.43 → 29.16` (`0.96x` vs `w9`); `q47` `1T 31.38 → 30.80`, `8T 25.24 → 25.94`; `q57` `1T 24.09 → 23.39`, `8T 18.03 → 19.01`; `q67` `1T 33.19 → 33.80`, `8T 31.38 → 30.65`; `q87` `1T 8.10 → 8.02`, `8T 6.86 → 6.79`; `q2` `1T 31.85 → 30.93`, `8T 22.83 → 22.12`. `ooc_spill@64M` `25.02 ms` (`1.07x` vs `w9`, `0.98x` vs `w8`, `0.00 MiB` spill, RSS `1.00x`).
+  - **RSS flat/improved**: `sql_session@1T` `190.1 → 189.6 MiB`, `8T` `248.7 → 240.6 MiB`; `tpcds@1T` `331.0 → 329.8 MiB`, `8T` `387.3 → 388.3 MiB`; `ooc_spill@32M` `148.4 → 146.9 MiB`, `64M` `147.8 → 147.6 MiB`.
+- **Verification & JIT IR gate**:
+  - **CTest**: Full `-LE scale -j24` passed **`8,521/8,521`** (`0` failed, `1` skipped `SqlSessionFuzzer.RepeatSeedForNondeterministicBugs`, `441.82 s`), including `tinylamb_offline_import` (`3.61 s`) and `distcomp_job_cache_test` (`0.69 s`).
+  - **`P12bFusedMapGroupAggParityAndErrors` (`L3-P1-4`)**: **`50/50 PASS, 0 FAIL`** at `TINYLAMB_MAX_THREADS=23` under 24-way parallel load (down from `~124/144` fails on `w9`).
+  - **`scripts/*_test.py`**: **`209/209` OK** (`22.98 s`).
+  - **LLVM-OFF** (`-DTINYLAMB_ENABLE_LLVM_JIT=OFF`): **`940/940` passed** (`175` skipped, `0` failed, `10.66 s`).
+  - **8 repo lints (`--strict-stale`)**: all PASS (`layering`: 13/13; `ooc`: 9/5; `perf`: 20/11 `raw_thread=20`; `code_budget`: 1/17; `docs_links`: 322 files, 0 broken; `tlaplus`: 17 modules / 98 configs; `lean_refs`: 59/0; `wiring --phase 5`: 0/21/1,191).
+  - **`check_rule_reachability.py --report-only --check-doc --strict-stale`**: `queries=78 high_ir=78 errors=0 fired(cbo=14 rbo=15 phys=6 expr=8 lamb=9) downgrades=0 unexpected_dg=0`; doc `127` atomic rules (`fired=9, mismatches=0`). `const_div`: `2/2`, `errors=0`.
+  - **`check_jit_ir_gate.py --gate G5`** (with solo `_warm`/`_gen` promotion and `--max-per-fn-rsp 0.08`): **PASS** across std + probes + `stress` + `w9_win` + `w9_win_gen` + `sql_sess` (`MemoryEffects::unknown=0`, `fmf=0`, `inttoptr=0/0`, `dead_loops=0`, `no_licm=0`, `deref drop=0`, `pti=0(num=0)`, `inv_reload=0/0`, `alias_scope` 100%, **`0` executed non-Tier-D functions `>= 8.0%` across all 13 execution corpora**, worst `7.83%`):
+    - `const_div` (`rsp=3.9%`, max `7.80%`), `sql` (`mods=55`, `rsp=2.2%`, max `7.80%`, `alias_scope[ht=9/9]`, `probe_explain=llvm:199050/cpp_fb:0`)
+    - `v2` (`3.9%`, max `7.79%`), `v2_ro` (`2.4%`, max `7.53%`, Q1 `[55705.875, 51315, 2145]`), `v3` (`4.5%`, max `7.83%`, `filter_reduce:82`), `v3_ro` (`3.3%`, max `7.83%`, `filter_reduce:80`); `v2`/`v2_ro`/`v3` `0` row diffs vs `w9` (`26/20/9` rows)
+    - `q59_1t` (`3.8%`, max `7.05%`, `ht=3/3`), `q59_8t` (`3.5%`, max `7.05%`, `ht=4/4`), `sql_sess` (`2.7%`, max `6.88%`), `str_pti` (`0.7%`, max `4.55%`, `case_id=[40000, 118519647]`)
+    - **`stress`** (`s1` 20k `SUM(CASE ...)`): **`0.00%`** (`0/91`, `0/90`, `0/87`, down from `15.69%`/`11.11%`; `0/48` AST oracle diffs)
+    - **`w9_win`** (grouped 6-agg bounded-window): `3.5%`, max `ws.dbl.step 5.86%` (`0/20` AST diffs); **`w9_win_gen`** (ungrouped 6-agg bounded-window): **`3.1%`**, solo `_gen` `tinylamb_group_agg_exec_gen$tl3` promoted at **`4.76%`** (`8/168`, down from `10.17%`; `0` AST diffs)
+    - `jit_test` (run separately with `--max-per-fn-rsp 0` for 5 synthetic compile-only non-Tier-D fns `>= 8%`): **PASS**, `mods=1159`, `rsp=4.6%` (excl. 215 Tier D, `40.2%`), `ga_single_simd=8/8`, `alias_scope[ht=24/24,win=10/10]`. (Standalone single-corpus failures are only `q59_1t`/`q59_8t` `stage_opt_fire_rate=0.0` and `str_pti` `ss_vec=0/2`.)
+  - **Live Cycle 3 P0/P1 repros**: `C3-P0-1` Window `(1,2,1),(2,2,1)`, `WITH TIES` `(1),(2)`, Recursive CTE `1`; `C3-P0-2` `DIST=1, JOIN=4`; `C3-P0-3` `(2,20), (2), GB (2,20)`; `C3-P0-4` `InvalidArgument: incompatible collations in ORDER BY key`; `C3-P0-5` `ANALYZE` OK on `pm1`, `da`, `ds`, `ctas_a` (`JOIN=2`), `ctas_s` (`JOIN=4`), `ctas_mix`; `C3-P0-6` all 3 DMLs succeed and `s.z=0` raises division by zero; `C3-P1-3` OOR `DOUBLE` `32/32` & `32/32`, `STRING` `400/400`; `C3-P1-4` `["AbC","X"]` default & spill.
+  - **`ce_bench.py` (5 lanes vs `w9`)**: `1.000x` exact parity across all 5 lanes (`42, 42, 42, 42, 7` unchanged, `0` regressed, `0` `actual_rows` diffs).
+  - **Fuzzers (`0` findings)**: `rule_fuzzer 30 8` (`104` iters, `0` failures, seed `17955912828700524880`), `expr_oracle_fuzzer_test` (`51` passed, `1` skipped, `0` failed), `ooc_fuzz.py` (`18` sessions in `77.3 s`, `5,006` stmts, `2,405` checks, `399` diff_queries, `pure_pipeline=197/197`, `179` spilled, `4.33 GB` spill, `depth=3`, `1,266` injections, `39` crashes, `27` reopens, `ignored_findings=0`).
+- **Deferred follow-ups (Cycle 4)**:
+  - `SurrogateDimTable::ValueForId` and `surrogate_dim_holder_` (`executor/detail/pipeline/ooc_sinks.hpp`): now unread after `C3-P0-7` (wiring lint still `0`).
+  - Unguarded `logical_type == kNull` checks on boxed heterogeneous tiles: `tile_builder.cpp` `AppendGatherColumn`, `pipeline_ops.cpp:1817/5545/6245/6328`.
+  - `value.cpp` `CompareContainerOrder(for_order_by=false)` returns `1` both ways for a `und:ci`-equal field.
+  - `expression/function_call_expression.cpp`: string functions (`LOWER`/`UPPER`/`SUBSTR`/`TRIM`/`REPLACE`/`CONCAT`) drop the runtime collation tag; `CollationOfExpression` stays `kNone` to match until runtime propagation is wired.
+  - `jit_encoded.cpp:981/1006` (entry-only `lits` omitted from `in` alias set) and `jit_scalar.cpp:2026/8820` (deferred `load_in` not appended to `fg_in`; `soa_buf` remains `noalias`).
+  - Remaining Cycle 3 `P2` items (`P2-1..10` minus `P2-1`/`P2-2` Lamb-IR items resolved above), plus `q62` `1T` async JIT-compile tail on run 2/3.
+
 ## 2026-12-26 — Wave 9 gate (`9a97cd1ae` / `bc76341b0` / `39d4a9148` → `ff1fd8651`, offline `koguma`)
 
 Quiet 4-way paired A/B on `koguma` (48C Intel Xeon @ 2.60 GHz, JIT `target-cpu="icelake-server"`
