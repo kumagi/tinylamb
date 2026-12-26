@@ -1300,7 +1300,26 @@ void OocSortSink::SetOutputProjection(std::vector<slot_t> output_slots,
   output_schema_ = std::move(output_schema);
 }
 
+void OocSortSink::AcceptDirectFinalizedTopN(
+    std::shared_ptr<PipelineSource> source, size_t input_rows,
+    size_t output_rows, uint64_t fused_groups) {
+  direct_finalized_source_ = std::move(source);
+  direct_input_rows_ = input_rows;
+  direct_output_rows_ = output_rows;
+  l16_direct_groups_ = fused_groups;
+}
+
 Status OocSortSink::Init(PipelineContext* ctx, size_t worker_count) {
+  if (direct_finalized_source_ != nullptr) {
+    input_rows_ = direct_input_rows_;
+    output_rows_ = direct_output_rows_;
+    spilled_ = combined_ = finalized_ = false;
+    worker_count_ = 1;
+    tuple_sort_enabled_ = false;
+    workers_.clear();
+    batch_fence_skipped_rows_.store(0, std::memory_order_relaxed);
+    return Status::kSuccess;
+  }
   consumer_guard_.emplace(&ctx->grant);
   direct_slots_.assign(keys_.size(), std::nullopt);
   computed_key_indices_.clear();
@@ -1642,6 +1661,10 @@ Status OocSortSink::OnSpillRequested(PipelineContext* ctx, size_t worker_id) {
 }
 
 Status OocSortSink::Combine(PipelineContext* ctx) {
+  if (direct_finalized_source_ != nullptr) {
+    combined_ = true;
+    return Status::kSuccess;
+  }
   if (combined_) {
     return Status::kSuccess;
   }
@@ -1672,7 +1695,7 @@ Status OocSortSink::Combine(PipelineContext* ctx) {
 
 Status OocSortSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
                                 const TileView& input) {
-  if (input.Empty()) {
+  if (direct_finalized_source_ != nullptr || input.Empty()) {
     return Status::kSuccess;
   }
   RETURN_IF_FAIL(CheckOocCancel(ctx));
@@ -2109,6 +2132,14 @@ StatusOr<std::shared_ptr<PipelineSource>> OocSortSink::TryFinalizeTupleSort(
 
 StatusOr<std::shared_ptr<PipelineSource>> OocSortSink::Finalize(
     PipelineContext* ctx) {
+  if (direct_finalized_source_ != nullptr) {
+    input_rows_ = direct_input_rows_;
+    output_rows_ = direct_output_rows_;
+    spilled_ = false;
+    finalized_ = true;
+    consumer_guard_.reset();
+    return std::move(direct_finalized_source_);
+  }
   if (tuple_sort_enabled_) {
     bool handled = false;
     ASSIGN_OR_RETURN(std::shared_ptr<PipelineSource>, tuple_src,
@@ -2181,7 +2212,11 @@ void OocSortSink::DumpExplain(std::ostream& out, int indent) const {
     out << Pad(indent) << "TopN heap_capacity=" << *limit_
         << " input_rows=" << input_rows_ << " output_rows=" << output_rows_
         << " fence_skipped="
-        << batch_fence_skipped_rows_.load(std::memory_order_relaxed) << "\n";
+        << batch_fence_skipped_rows_.load(std::memory_order_relaxed);
+    if (l16_direct_groups_ > 0) {
+      out << " [l16_direct_groups=" << l16_direct_groups_ << "]";
+    }
+    out << "\n";
   }
 }
 
@@ -2355,6 +2390,19 @@ size_t OocDistinctSink::PreferredGrantBytes(size_t workers) const {
     return group_agg_->PreferredGrantBytes(workers);
   }
   return PipelineSink::PreferredGrantBytes(workers);
+}
+
+void OocDistinctSink::SetDirectTopNConsumer(
+    std::shared_ptr<OocSortSink> consumer,
+    std::vector<HighTopKHint::Key> hint_keys, size_t keep_count,
+    std::shared_ptr<DeferredPipelineSource> output_binding) {
+  if (group_agg_ == nullptr) return;
+  if (!hint_keys.empty() && !group_agg_->GetTopKHint().has_value()) {
+    group_agg_->SetTopKHint(
+        {.keys = std::move(hint_keys), .keep_count = keep_count});
+  }
+  group_agg_->SetDirectTopNConsumer(std::move(consumer),
+                                    std::move(output_binding));
 }
 
 std::optional<PartitionChainParticipant>

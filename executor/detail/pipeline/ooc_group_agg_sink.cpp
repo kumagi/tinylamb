@@ -8433,7 +8433,8 @@ struct OocGroupAggSink::CompactState {
                             const std::vector<const AggregateExpression*>& aggs,
                             const Schema& output_schema, const TopKHint& topk,
                             std::vector<TileView>* out_chunks,
-                            size_t* out_group_count) const {
+                            size_t* out_group_count, bool sort_all = false,
+                            size_t offset = 0) const {
     if (topk.keys.empty()) {
       return FinishToChunks(ctx, aggs, output_schema, std::nullopt, out_chunks,
                             out_group_count);
@@ -8446,11 +8447,11 @@ struct OocGroupAggSink::CompactState {
     }
     RETURN_IF_FAIL(CheckAllGroupSumOverflows(ctx, aggs));
     const size_t k = topk.keep_count;
-    if (k == 0) {
+    if (k == 0 || offset >= num_groups || offset >= k) {
       *out_group_count = 0;
       return Status::kSuccess;
     }
-    if (num_groups <= k) {
+    if (num_groups <= k && !sort_all && offset == 0) {
       return FinishToChunks(ctx, aggs, output_schema, std::nullopt, out_chunks,
                             out_group_count);
     }
@@ -8460,25 +8461,36 @@ struct OocGroupAggSink::CompactState {
       return c != 0 ? (c < 0) : (lhs < rhs);
     };
     std::vector<uint32_t> heap;
-    heap.reserve(k);
-    for (uint32_t g = 0; g < static_cast<uint32_t>(k); ++g) {
-      heap.push_back(g);
-    }
-    std::make_heap(heap.begin(), heap.end(), heap_cmp);
-    for (auto g = static_cast<uint32_t>(k);
-         g < static_cast<uint32_t>(num_groups); ++g) {
-      if ((g & 4095U) == 0) {
-        RETURN_IF_FAIL(CheckOocCancel(ctx));
+    if (num_groups <= k) {
+      heap.resize(num_groups);
+      for (uint32_t g = 0; g < static_cast<uint32_t>(num_groups); ++g) {
+        heap[g] = g;
       }
-      if (heap_cmp(g, heap.front())) {
-        std::pop_heap(heap.begin(), heap.end(), heap_cmp);
-        heap.back() = g;
-        std::push_heap(heap.begin(), heap.end(), heap_cmp);
+      std::sort(heap.begin(), heap.end(), heap_cmp);
+    } else {
+      heap.reserve(k);
+      for (uint32_t g = 0; g < static_cast<uint32_t>(k); ++g) {
+        heap.push_back(g);
       }
+      std::make_heap(heap.begin(), heap.end(), heap_cmp);
+      for (auto g = static_cast<uint32_t>(k);
+           g < static_cast<uint32_t>(num_groups); ++g) {
+        if ((g & 4095U) == 0) {
+          RETURN_IF_FAIL(CheckOocCancel(ctx));
+        }
+        if (heap_cmp(g, heap.front())) {
+          std::pop_heap(heap.begin(), heap.end(), heap_cmp);
+          heap.back() = g;
+          std::push_heap(heap.begin(), heap.end(), heap_cmp);
+        }
+      }
+      std::sort_heap(heap.begin(), heap.end(), heap_cmp);
     }
-    std::sort_heap(heap.begin(), heap.end(), heap_cmp);
-    *out_group_count = heap.size();
-    return EmitChunkForGids(ctx, aggs, output_schema, heap, out_chunks);
+    const size_t emit_len = heap.size() - offset;
+    *out_group_count = emit_len;
+    return EmitChunkForGids(
+        ctx, aggs, output_schema,
+        std::span<const uint32_t>(heap.data() + offset, emit_len), out_chunks);
   }
 
   size_t ng{0};
@@ -8548,6 +8560,449 @@ bool ReadPodLE(std::string_view* src, T* out) noexcept {
   std::memcpy(out, src->data(), sizeof(T));
   src->remove_prefix(sizeof(T));
   return true;
+}
+
+bool CanFeedDirectTopN(const OocSortSink& topn, const Schema& output_schema,
+                       size_t ng,
+                       const std::vector<const AggregateExpression*>& aggs,
+                       HighTopKHint* out_hint, size_t* out_offset,
+                       size_t* out_limit) {
+  if (topn.WithTies() || !topn.Limit().has_value() || topn.Keys().empty()) {
+    return false;
+  }
+  const size_t ncols = output_schema.ColumnCount();
+  if (ncols != ng + aggs.size() || ncols == 0) {
+    return false;
+  }
+  if (topn.HasOutputProjection()) {
+    for (const slot_t s : *topn.OutputProjection()) {
+      if (s >= ncols) return false;
+    }
+  }
+  const size_t limit = *topn.Limit();
+  const size_t offset = topn.Offset();
+  if (offset > std::numeric_limits<size_t>::max() - limit ||
+      limit + offset > 16384) {
+    return false;
+  }
+  std::vector<HighTopKHint::Key> keys;
+  keys.reserve(topn.Keys().size());
+  for (const OocSortSink::KeySpec& k : topn.Keys()) {
+    if (k.collation != Collation::kNone) return false;
+    std::optional<size_t> slot = k.column_slot;
+    if (!slot.has_value() && k.expression &&
+        k.expression->Type() == TypeTag::kColumnValue) {
+      if (const int off = output_schema.Offset(
+              k.expression->AsColumnValue().GetColumnName());
+          off >= 0) {
+        slot = static_cast<size_t>(off);
+      }
+    }
+    if (!slot.has_value() || *slot >= ncols) return false;
+    const Column& sc = output_schema.GetColumn(*slot);
+    if (sc.GetCollation() != 0 || sc.IsVector()) return false;
+    const VT vt = sc.Type();
+    if (*slot < ng) {
+      if (vt == VT::kInt64) {
+        if (sc.IsUnsigned()) return false;
+      } else if (vt == VT::kVarChar) {
+        if (UNLIKELY(HasComplianceEnumRanks())) return false;
+      } else if (vt != VT::kDate && vt != VT::kTime && vt != VT::kDouble &&
+                 vt != VT::kNull) {
+        return false;
+      }
+    } else {
+      const AggregateExpression* agg = aggs[*slot - ng];
+      if (agg == nullptr) return false;
+      const AT at = agg->GetType();
+      if (at != AT::kCount && at != AT::kSum && at != AT::kAvg &&
+          at != AT::kMin && at != AT::kMax) {
+        return false;
+      }
+      if (vt == VT::kInt64 && sc.IsUnsigned() && at != AT::kCount &&
+          at != AT::kSum && at != AT::kMin && at != AT::kMax) {
+        return false;
+      }
+      if (vt != VT::kInt64 && vt != VT::kDate && vt != VT::kTime &&
+          vt != VT::kDouble && vt != VT::kNumeric && vt != VT::kNull) {
+        return false;
+      }
+    }
+    keys.push_back({.agg_output_slot = *slot,
+                    .ascending = k.ascending,
+                    .nulls_first = k.nulls_first.value_or(k.ascending),
+                    .collation = Collation::kNone});
+  }
+  out_hint->keys = std::move(keys);
+  out_hint->keep_count = limit + offset;
+  *out_offset = offset;
+  *out_limit = limit;
+  return true;
+}
+
+void ApplyTopNProjection(const std::optional<std::vector<slot_t>>& proj,
+                         std::vector<TileView>* chunks) {
+  if (!proj.has_value() || chunks == nullptr) return;
+  for (TileView& chunk : *chunks) {
+    std::vector<TileColumnView> cols;
+    cols.reserve(proj->size());
+    for (const slot_t s : *proj) {
+      cols.push_back(chunk.Col(s));
+    }
+    chunk.SetColumns(chunk.PhysicalSize(), std::move(cols));
+  }
+}
+
+bool TileColumnSupportedForDirectTopN(const TileColumnView& cv) noexcept {
+  if (cv.encoding == TileEncoding::kRowRef || cv.is_heterogeneous ||
+      cv.has_mixed_collation || cv.is_json || cv.is_bool) {
+    return false;
+  }
+  if (cv.logical_type == VT::kNull ||
+      cv.phys_type.kind == PhysTypeKind::kNull) {
+    return true;
+  }
+  switch (cv.logical_type) {
+    case VT::kInt64:
+    case VT::kDate:
+    case VT::kTime:
+      return tile_detail::IsIntLikePhysKind(cv.phys_type.kind);
+    case VT::kDouble:
+      return cv.phys_type.kind == PhysTypeKind::kF64;
+    case VT::kTimestamp:
+    case VT::kDatetime:
+      return cv.phys_type.kind == PhysTypeKind::kTs128;
+    case VT::kInterval:
+      return cv.phys_type.kind == PhysTypeKind::kInterval24;
+    case VT::kVarChar:
+    case VT::kBytes:
+      return cv.phys_type.kind == PhysTypeKind::kSlice16;
+    case VT::kNumeric:
+      return cv.phys_type.kind == PhysTypeKind::kDec64 ||
+             cv.phys_type.kind == PhysTypeKind::kDec128;
+    default:
+      return false;
+  }
+}
+
+int CompareTileTopKCells(const TileColumnView& ca, uint32_t pa,
+                         const TileColumnView& cb, uint32_t pb,
+                         const HighTopKHint::Key& tk) noexcept {
+  const bool an = pa == kNullRowIndex || ca.logical_type == VT::kNull ||
+                  ca.phys_type.kind == PhysTypeKind::kNull ||
+                  ca.IsNullPhysical(pa);
+  const bool bn = pb == kNullRowIndex || cb.logical_type == VT::kNull ||
+                  cb.phys_type.kind == PhysTypeKind::kNull ||
+                  cb.IsNullPhysical(pb);
+  if (an || bn) {
+    if (an == bn) return 0;
+    return tk.nulls_first ? (an ? -1 : 1) : (an ? 1 : -1);
+  }
+  const bool asc = tk.ascending;
+  switch (ca.logical_type) {
+    case VT::kInt64:
+      if (ca.IsUnsigned()) {
+        const auto ua =
+            static_cast<uint64_t>(tile_detail::ReadIntPhysical(ca, pa));
+        const auto ub =
+            static_cast<uint64_t>(tile_detail::ReadIntPhysical(cb, pb));
+        const int c = ua < ub ? -1 : (ua > ub ? 1 : 0);
+        return asc ? c : -c;
+      }
+      [[fallthrough]];
+    case VT::kDate:
+    case VT::kTime: {
+      const int64_t la = tile_detail::ReadIntPhysical(ca, pa);
+      const int64_t rb = tile_detail::ReadIntPhysical(cb, pb);
+      const int c = la < rb ? -1 : (la > rb ? 1 : 0);
+      return asc ? c : -c;
+    }
+    case VT::kDouble: {
+      const double da = tile_detail::ReadDoublePhysical(ca, pa);
+      const double db = tile_detail::ReadDoublePhysical(cb, pb);
+      const bool na = std::isnan(da);
+      const bool nb = std::isnan(db);
+      const int c = (na || nb) ? ((na && nb) ? 0 : (na ? -1 : 1))
+                               : (da < db ? -1 : (da > db ? 1 : 0));
+      return asc ? c : -c;
+    }
+    case VT::kNumeric: {
+      const int c =
+          Numeric128::Compare(tile_detail::ReadNumericPhysical(ca, pa),
+                              tile_detail::ReadNumericPhysical(cb, pb));
+      return asc ? c : -c;
+    }
+    case VT::kVarChar:
+    case VT::kBytes: {
+      const int raw = tile_detail::ReadSlicePhysical(ca, pa).View().compare(
+          tile_detail::ReadSlicePhysical(cb, pb).View());
+      const int c = raw < 0 ? -1 : (raw > 0 ? 1 : 0);
+      return asc ? c : -c;
+    }
+    default:
+      return 0;
+  }
+}
+
+Status MergeTopKFromTiles(PipelineContext* ctx,
+                          std::span<const TileView> chunks,
+                          const Schema& output_schema, const HighTopKHint& hint,
+                          size_t offset, std::vector<TileView>* out_chunks,
+                          size_t* out_count, bool* handled) {
+  *handled = false;
+  *out_count = 0;
+  const size_t ncols = output_schema.ColumnCount();
+  std::vector<const TileColumnView*> proto(ncols, nullptr);
+  size_t total_rows = 0;
+  for (const TileView& t : chunks) {
+    if (t.Empty()) continue;
+    if (t.ColumnCount() != ncols) return Status::kSuccess;
+    for (size_t c = 0; c < ncols; ++c) {
+      const TileColumnView& cv = t.Col(c);
+      if (!TileColumnSupportedForDirectTopN(cv)) return Status::kSuccess;
+      if (cv.logical_type != VT::kNull &&
+          cv.phys_type.kind != PhysTypeKind::kNull) {
+        if (proto[c] == nullptr) {
+          proto[c] = &cv;
+        } else if (proto[c]->logical_type != cv.logical_type ||
+                   proto[c]->IsUnsigned() != cv.IsUnsigned() ||
+                   proto[c]->collation != cv.collation ||
+                   proto[c]->phys_type.kind != cv.phys_type.kind ||
+                   proto[c]->phys_type.scale != cv.phys_type.scale) {
+          return Status::kSuccess;
+        }
+      }
+    }
+    total_rows += t.Size();
+  }
+  const size_t keep = hint.keep_count;
+  if (keep == 0 || total_rows == 0 || offset >= total_rows || offset >= keep) {
+    *handled = true;
+    return Status::kSuccess;
+  }
+  struct RowRef {
+    uint32_t chunk;
+    uint32_t phys;
+    uint32_t seq;
+  };
+  auto less = [&](const RowRef& a, const RowRef& b) noexcept {
+    const TileView& ta = chunks[a.chunk];
+    const TileView& tb = chunks[b.chunk];
+    for (const HighTopKHint::Key& tk : hint.keys) {
+      const int c =
+          CompareTileTopKCells(ta.Col(tk.agg_output_slot), a.phys,
+                               tb.Col(tk.agg_output_slot), b.phys, tk);
+      if (c != 0) return c < 0;
+    }
+    return a.seq < b.seq;
+  };
+  std::vector<RowRef> heap;
+  heap.reserve(std::min(total_rows, keep));
+  uint32_t seq = 0;
+  for (uint32_t ci = 0; ci < chunks.size(); ++ci) {
+    const TileView& t = chunks[ci];
+    for (uint32_t r = 0; r < t.Size(); ++r) {
+      if ((seq & 4095U) == 0) RETURN_IF_FAIL(CheckOocCancel(ctx));
+      const RowRef ref{ci, t.MapRow(r), seq++};
+      if (heap.size() < keep) {
+        heap.push_back(ref);
+        if (heap.size() == keep) {
+          std::make_heap(heap.begin(), heap.end(), less);
+        }
+      } else if (less(ref, heap.front())) {
+        std::pop_heap(heap.begin(), heap.end(), less);
+        heap.back() = ref;
+        std::push_heap(heap.begin(), heap.end(), less);
+      }
+    }
+  }
+  if (heap.size() == keep) {
+    std::sort_heap(heap.begin(), heap.end(), less);
+  } else {
+    std::sort(heap.begin(), heap.end(), less);
+  }
+  if (offset >= heap.size()) {
+    *handled = true;
+    return Status::kSuccess;
+  }
+  const size_t emit_total = heap.size() - offset;
+  ReserveGeometric(*out_chunks,
+                   (emit_total + kDefaultVectorSize - 1) / kDefaultVectorSize);
+  for (size_t base = offset; base < heap.size(); base += kDefaultVectorSize) {
+    const auto count =
+        static_cast<uint32_t>(std::min(kDefaultVectorSize, heap.size() - base));
+    size_t est = static_cast<size_t>(count) * ncols * 16;
+    const size_t init_slab = std::clamp<size_t>(est, kTileAlignBytes,
+                                                TileArena::kMaxGrowthSlabBytes);
+    TileArena owned(nullptr, TileArenaBilling::kExternallyAccounted, init_slab);
+    std::vector<TileColumnView> cols;
+    cols.reserve(ncols);
+    for (size_t c = 0; c < ncols; ++c) {
+      const Column& sc = output_schema.GetColumn(c);
+      if (proto[c] == nullptr) {
+        ASSIGN_OR_RETURN(
+            TileColumnWriter, w,
+            TileColumnWriter::BeginFlat(owned, sc.Type(),
+                                        PhysType{.kind = PhysTypeKind::kNull},
+                                        count, /*may_have_nulls=*/true));
+        if (w.NullBitmap() != nullptr) {
+          tile_detail::SetNullBitRange(w.NullBitmap(), 0, count);
+        }
+        cols.push_back(w.Commit(count, count));
+        continue;
+      }
+      const TileColumnView& pc = *proto[c];
+      TileColumnWriter::Options wopts;
+      wopts.collation = pc.collation;
+      wopts.precision = pc.precision;
+      wopts.zero_null_bitmap = true;
+      PhysType pt = pc.phys_type;
+      if (tile_detail::IsIntLikePhysKind(pt.kind)) {
+        pt = PhysType{.kind = PhysTypeKind::kI64,
+                      .is_unsigned = pc.IsUnsigned()};
+      }
+      ASSIGN_OR_RETURN(
+          TileColumnWriter, w,
+          TileColumnWriter::BeginFlat(owned, pc.logical_type, pt, count,
+                                      /*may_have_nulls=*/true, wopts));
+      uint64_t* nbm = w.NullBitmap();
+      uint32_t ncnt = 0;
+      auto is_null_at = [&](const RowRef& rr) noexcept {
+        const TileColumnView& cv = chunks[rr.chunk].Col(c);
+        return rr.phys == kNullRowIndex || cv.logical_type == VT::kNull ||
+               cv.phys_type.kind == PhysTypeKind::kNull ||
+               cv.IsNullPhysical(rr.phys);
+      };
+      switch (pc.logical_type) {
+        case VT::kInt64:
+        case VT::kDate:
+        case VT::kTime: {
+          auto* dst = w.DataAs<int64_t>();
+          for (uint32_t i = 0; i < count; ++i) {
+            const RowRef& rr = heap[base + i];
+            if (is_null_at(rr)) {
+              tile_detail::SetNullBit(nbm, i);
+              dst[i] = 0;
+              ++ncnt;
+            } else {
+              dst[i] = tile_detail::ReadIntPhysical(chunks[rr.chunk].Col(c),
+                                                    rr.phys);
+            }
+          }
+          break;
+        }
+        case VT::kDouble: {
+          auto* dst = w.DataAs<double>();
+          for (uint32_t i = 0; i < count; ++i) {
+            const RowRef& rr = heap[base + i];
+            if (is_null_at(rr)) {
+              tile_detail::SetNullBit(nbm, i);
+              dst[i] = 0.0;
+              ++ncnt;
+            } else {
+              dst[i] = tile_detail::ReadDoublePhysical(chunks[rr.chunk].Col(c),
+                                                       rr.phys);
+            }
+          }
+          break;
+        }
+        case VT::kTimestamp:
+        case VT::kDatetime: {
+          auto* dst = w.DataAs<TimestampValue>();
+          for (uint32_t i = 0; i < count; ++i) {
+            const RowRef& rr = heap[base + i];
+            if (is_null_at(rr)) {
+              tile_detail::SetNullBit(nbm, i);
+              dst[i] = TimestampValue{};
+              ++ncnt;
+            } else {
+              dst[i] = tile_detail::ReadTimestampPhysical(
+                  chunks[rr.chunk].Col(c), rr.phys);
+            }
+          }
+          break;
+        }
+        case VT::kInterval: {
+          auto* dst = w.DataAs<IntervalValue>();
+          for (uint32_t i = 0; i < count; ++i) {
+            const RowRef& rr = heap[base + i];
+            if (is_null_at(rr)) {
+              tile_detail::SetNullBit(nbm, i);
+              dst[i] = IntervalValue{};
+              ++ncnt;
+            } else {
+              dst[i] = tile_detail::ReadIntervalPhysical(
+                  chunks[rr.chunk].Col(c), rr.phys);
+            }
+          }
+          break;
+        }
+        case VT::kNumeric: {
+          if (pc.phys_type.kind == PhysTypeKind::kDec64) {
+            auto* dst = w.DataAs<int64_t>();
+            for (uint32_t i = 0; i < count; ++i) {
+              const RowRef& rr = heap[base + i];
+              if (is_null_at(rr)) {
+                tile_detail::SetNullBit(nbm, i);
+                dst[i] = 0;
+                ++ncnt;
+              } else {
+                dst[i] = tile_detail::ReadIntPhysical(chunks[rr.chunk].Col(c),
+                                                      rr.phys);
+              }
+            }
+          } else {
+            auto* dst = w.DataAs<Decimal128Bits>();
+            for (uint32_t i = 0; i < count; ++i) {
+              const RowRef& rr = heap[base + i];
+              if (is_null_at(rr)) {
+                tile_detail::SetNullBit(nbm, i);
+                dst[i] = Decimal128Bits{};
+                ++ncnt;
+              } else {
+                dst[i] = tile_detail::ReadDec128Physical(
+                    chunks[rr.chunk].Col(c), rr.phys);
+              }
+            }
+          }
+          break;
+        }
+        case VT::kVarChar:
+        case VT::kBytes: {
+          auto* dst = w.DataAs<StringSlice>();
+          for (uint32_t i = 0; i < count; ++i) {
+            const RowRef& rr = heap[base + i];
+            if (is_null_at(rr)) {
+              tile_detail::SetNullBit(nbm, i);
+              dst[i] = StringSlice{};
+              ++ncnt;
+            } else {
+              const StringSlice& sl = tile_detail::ReadSlicePhysical(
+                  chunks[rr.chunk].Col(c), rr.phys);
+              if (sl.IsInlined()) {
+                dst[i] = sl;
+              } else {
+                ASSIGN_OR_RETURN(StringSlice, cp, owned.StoreSlice(sl.View()));
+                dst[i] = cp;
+              }
+            }
+          }
+          break;
+        }
+        default:
+          return Status::kSuccess;
+      }
+      cols.push_back(w.Commit(count, ncnt));
+    }
+    TileView tile;
+    tile.SetColumns(count, std::move(cols));
+    ASSIGN_OR_RETURN(BufferPin, pin, owned.FreezeToPin());
+    if (pin) tile.AddPin(std::move(pin));
+    out_chunks->push_back(std::move(tile));
+  }
+  *out_count = emit_total;
+  *handled = true;
+  return Status::kSuccess;
 }
 
 }  // namespace
@@ -15719,6 +16174,7 @@ OocGroupAggSink::FinalizeParallelOutRows(
 
 StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
     PipelineContext* ctx) {
+  l16_fused_topn_groups_ = 0;
   child_batch_.reset();
   for (auto& worker : workers_) {
     if (worker) worker->child_batch_.reset();
@@ -15791,6 +16247,41 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
     return std::make_shared<TileVectorSource>(
         std::move(chunks), label_ + "Output", std::move(out_guard),
         std::move(out_cache));
+  };
+  auto publish_direct_topn =
+      [&](size_t fed_count, size_t out_count, uint64_t candidate_groups,
+          size_t release_live_bytes,
+          std::vector<TileView>&& chunks) -> std::shared_ptr<PipelineSource> {
+    ApplyTopNProjection(direct_topn_consumer_->OutputProjection(), &chunks);
+    l16_fused_topn_groups_ = candidate_groups;
+    output_groups_ = std::make_shared<std::atomic<size_t>>(fed_count);
+    finalized_ = true;
+    compact_.reset();
+    compact_active_ = false;
+    agg_table_.reset();
+    ResetInt64KeyIndex();
+    if (grant_cache_.has_value() && release_live_bytes > 0) {
+      grant_cache_->Release(release_live_bytes);
+    }
+    ResetAllMemBytes();
+    auto out_guard = std::move(consumer_guard_);
+    consumer_guard_.reset();
+    auto out_cache = std::move(grant_cache_);
+    grant_cache_.reset();
+    auto topn_src = std::make_shared<TileVectorSource>(
+        std::move(chunks), label_ + "Output", std::move(out_guard),
+        std::move(out_cache));
+    if (direct_topn_output_binding_ != nullptr) {
+      if (auto* slot = direct_topn_output_binding_->MutableRuntimeFactCounter();
+          slot != nullptr && *slot != nullptr) {
+        (*slot)->MarkStarted();
+        (*slot)->AddRows(fed_count);
+      }
+    }
+    direct_topn_consumer_->AcceptDirectFinalizedTopN(
+        std::move(topn_src), fed_count, out_count, candidate_groups);
+    return std::make_shared<TileVectorSource>(std::vector<TileView>{},
+                                              label_ + "Output");
   };
   if (!combined_) RETURN_IF_FAIL(Combine(ctx));
   if (workers_.empty() && group_join_active_) {
@@ -16515,9 +17006,13 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
           if (emit_compact_chunks) {
             std::vector<std::vector<TileView>> part_out_chunks(num_parts);
             std::vector<size_t> part_group_counts(num_parts, 0);
+            std::atomic<uint64_t> l16_candidate_groups{0};
             RETURN_IF_FAIL(run_compact_merge(
                 [&](size_t p, const CompactState& lc,
                     std::span<const uint32_t> gids) -> Status {
+                  l16_candidate_groups.fetch_add(
+                      gids.empty() ? lc.Size() : gids.size(),
+                      std::memory_order_relaxed);
                   if (!gids.empty()) {
                     RETURN_IF_FAIL(lc.FinishGidsToChunks(
                         ctx, gids, aggregates_, output_schema_,
@@ -16583,6 +17078,47 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                  scratch.Reserve(actual - output_reservation))) {
               if (actual < output_reservation)
                 scratch.Release(output_reservation - actual);
+              HighTopKHint direct_hint;
+              size_t direct_offset = 0;
+              size_t direct_limit = 0;
+              if (direct_topn_consumer_ != nullptr && !having_predicate_ &&
+                  !output_limit_.has_value() &&
+                  CanFeedDirectTopN(*direct_topn_consumer_, output_schema_,
+                                    group_keys_.size(), aggregates_,
+                                    &direct_hint, &direct_offset,
+                                    &direct_limit)) {
+                std::vector<TileView> merged_chunks;
+                size_t merged_count = 0;
+                bool merged_ok = false;
+                RETURN_IF_FAIL(MergeTopKFromTiles(
+                    ctx, all_chunks, output_schema_, direct_hint, direct_offset,
+                    &merged_chunks, &merged_count, &merged_ok));
+                if (merged_ok) {
+                  size_t merged_actual = 0;
+                  for (const TileView& mc : merged_chunks) {
+                    merged_actual = SaturatingAddBytes(
+                        merged_actual, EstimateTileMemoryBytes(mc));
+                  }
+                  if (merged_actual > actual &&
+                      !scratch.Reserve(merged_actual - actual)) {
+                    merged_ok = false;
+                  }
+                  if (merged_ok) {
+                    std::vector<TileView>().swap(all_chunks);
+                    if (merged_actual < actual) {
+                      scratch.Release(actual - merged_actual);
+                    }
+                    uint64_t cand_groups =
+                        l16_candidate_groups.load(std::memory_order_relaxed);
+                    for (size_t dc : disjoint_group_counts) cand_groups += dc;
+                    if (cand_groups == 0) cand_groups = total_out_groups;
+                    grant_cache_ = std::move(scratch);
+                    return publish_direct_topn(total_out_groups, merged_count,
+                                               cand_groups, 0,
+                                               std::move(merged_chunks));
+                  }
+                }
+              }
               grant_cache_ = std::move(scratch);
               return finish_chunk_source(total_out_groups, 0,
                                          std::move(all_chunks));
@@ -17374,25 +17910,36 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
     if (compact_active_ && compact_ != nullptr) {
       if (!ProcessMemoryBudget::Global().AlwaysSpillEnabled() &&
           compact_->ng + compact_->na == output_schema_.ColumnCount()) {
+        HighTopKHint direct_hint;
+        size_t direct_offset = 0;
+        size_t direct_limit = 0;
+        const bool use_direct_topn =
+            direct_topn_consumer_ != nullptr && !having_predicate_ &&
+            !output_limit_.has_value() &&
+            CanFeedDirectTopN(*direct_topn_consumer_, output_schema_,
+                              compact_->ng, aggregates_, &direct_hint,
+                              &direct_offset, &direct_limit);
         const bool use_topk_hint =
-            !having_predicate_ && !output_limit_.has_value() &&
-            topk_hint_.has_value() && !topk_hint_->keys.empty() &&
-            topk_hint_->keep_count <= 16384 &&
+            !use_direct_topn && !having_predicate_ &&
+            !output_limit_.has_value() && topk_hint_.has_value() &&
+            !topk_hint_->keys.empty() && topk_hint_->keep_count <= 16384 &&
             std::all_of(topk_hint_->keys.begin(), topk_hint_->keys.end(),
                         [&](const auto& key) {
                           return key.agg_output_slot <
                                  output_schema_.ColumnCount();
                         });
         const size_t total_out =
-            output_limit_.has_value()
-                ? (having_predicate_
-                       ? std::min(compact_->Size(),
-                                  SaturatingAddBytes(*output_limit_,
-                                                     kDefaultVectorSize))
-                       : std::min(compact_->Size(), *output_limit_))
-                : (use_topk_hint
-                       ? std::min(compact_->Size(), topk_hint_->keep_count)
-                       : compact_->Size());
+            use_direct_topn
+                ? std::min(compact_->Size(), direct_limit)
+                : (output_limit_.has_value()
+                       ? (having_predicate_
+                              ? std::min(compact_->Size(),
+                                         SaturatingAddBytes(*output_limit_,
+                                                            kDefaultVectorSize))
+                              : std::min(compact_->Size(), *output_limit_))
+                       : (use_topk_hint ? std::min(compact_->Size(),
+                                                   topk_hint_->keep_count)
+                                        : compact_->Size()));
         const auto output =
             CompactState::ChunkOutputBytes(output_schema_, total_out, 1) +
             compact_->str_arena.size();
@@ -17405,7 +17952,15 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
         if (grant_ok) {
           std::vector<TileView> out_chunks;
           size_t out_count = 0;
-          if (use_topk_hint) {
+          if (use_direct_topn) {
+            const size_t num_groups = compact_->Size();
+            RETURN_IF_FAIL(compact_->FinishTopKToChunks(
+                ctx, aggregates_, output_schema_, direct_hint, &out_chunks,
+                &out_count, /*sort_all=*/true, direct_offset));
+            const size_t fed = std::min(num_groups, direct_hint.keep_count);
+            return publish_direct_topn(fed, out_count, num_groups, mem_bytes_,
+                                       std::move(out_chunks));
+          } else if (use_topk_hint) {
             RETURN_IF_FAIL(compact_->FinishTopKToChunks(
                 ctx, aggregates_, output_schema_, *topk_hint_, &out_chunks,
                 &out_count));
@@ -18036,6 +18591,9 @@ void OocGroupAggSink::DumpExplain(std::ostream& out, int indent) const {
     }
     if (skew_hot_key_rows_absorbed_ > 0) {
       out << " [r18_hot_rows=" << skew_hot_key_rows_absorbed_ << "]";
+    }
+    if (l16_fused_topn_groups_ > 0) {
+      out << " [l16_fused_topn_groups=" << l16_fused_topn_groups_ << "]";
     }
     if (group_agg_jit_batches_)
       out << " [jit_group_agg=" << group_agg_jit_batches_ << "]";

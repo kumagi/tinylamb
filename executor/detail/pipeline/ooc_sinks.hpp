@@ -125,6 +125,20 @@ class OocSortSink final : public PipelineSink {
   [[nodiscard]] const Schema& OutputSchema() const noexcept {
     return output_schema_.has_value() ? *output_schema_ : input_schema_;
   }
+  // L16: accept an already-ordered Top-N source produced directly inside
+  // an upstream OocGroupAggSink::Finalize.
+  void AcceptDirectFinalizedTopN(std::shared_ptr<PipelineSource> source,
+                                 size_t input_rows, size_t output_rows,
+                                 uint64_t fused_groups);
+  [[nodiscard]] const std::vector<KeySpec>& Keys() const noexcept {
+    return keys_;
+  }
+  [[nodiscard]] std::optional<size_t> Limit() const noexcept { return limit_; }
+  [[nodiscard]] size_t Offset() const noexcept { return offset_; }
+  [[nodiscard]] bool WithTies() const noexcept { return with_ties_; }
+  [[nodiscard]] uint64_t L16DirectGroups() const noexcept {
+    return l16_direct_groups_;
+  }
 
  private:
   struct alignas(64) WorkerState {
@@ -183,6 +197,10 @@ class OocSortSink final : public PipelineSink {
   std::atomic<size_t> sort_jit_key_count_{0};
   R4bSlot<JitInt64Kernels> sort_jit_slot_;
   std::atomic<uint64_t> batch_fence_skipped_rows_{0};
+  std::shared_ptr<PipelineSource> direct_finalized_source_;
+  size_t direct_input_rows_{0};
+  size_t direct_output_rows_{0};
+  uint64_t l16_direct_groups_{0};
 };
 
 class OocGroupAggSink;
@@ -212,6 +230,10 @@ class OocDistinctSink final : public PipelineSink {
     return group_agg_ != nullptr;
   }
   [[nodiscard]] size_t PreferredGrantBytes(size_t workers) const override;
+  void SetDirectTopNConsumer(
+      std::shared_ptr<OocSortSink> consumer,
+      std::vector<HighTopKHint::Key> hint_keys, size_t keep_count,
+      std::shared_ptr<DeferredPipelineSource> output_binding = nullptr);
   Status Init(PipelineContext* ctx, size_t worker_count) override;
   Status ConsumeTile(PipelineContext* ctx, size_t worker_id,
                      const TileView& input) override;
@@ -474,6 +496,17 @@ class OocGroupAggSink final : public PipelineSink {
   [[nodiscard]] const std::optional<TopKHint>& GetTopKHint() const noexcept {
     return topk_hint_;
   }
+  // L16: wire an immediate downstream Top-N sink so compact Finalize feeds the
+  // winning Top-N directly without intermediate TileView copies or RowAt calls.
+  void SetDirectTopNConsumer(
+      std::shared_ptr<OocSortSink> consumer,
+      std::shared_ptr<DeferredPipelineSource> output_binding = nullptr) {
+    direct_topn_consumer_ = std::move(consumer);
+    direct_topn_output_binding_ = std::move(output_binding);
+  }
+  [[nodiscard]] uint64_t L16FusedTopNGroups() const noexcept {
+    return l16_fused_topn_groups_;
+  }
   void SetSurrogateDimSource(
       std::shared_ptr<OocHashJoinContext> join_ctx,
       std::shared_ptr<OocAdaptiveHashProbeSource> probe_src);
@@ -702,6 +735,9 @@ class OocGroupAggSink final : public PipelineSink {
   std::vector<uint32_t> pred_stage_selected_;
   std::optional<size_t> output_limit_;
   std::optional<TopKHint> topk_hint_;
+  std::shared_ptr<OocSortSink> direct_topn_consumer_;
+  std::shared_ptr<DeferredPipelineSource> direct_topn_output_binding_;
+  uint64_t l16_fused_topn_groups_{0};
   std::vector<relational_detail::AggregateAccumulator::Shape> shapes_;
   std::vector<std::optional<slot_t>> group_key_slots_;
   std::vector<std::optional<BatchExpression>> group_key_programs_;

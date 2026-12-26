@@ -4018,6 +4018,94 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
       const auto& lead = ins.OrderKeys().front();
       scan->SetTopKFence(top_k_fence, lead_slot, lead.ascending,
                          lead.nulls_first.value_or(lead.ascending), lead_type);
+    } else if (out->operators.empty() && out->source != nullptr &&
+               !ins.inputs.empty() && !top.with_ties &&
+               top.offset <= std::numeric_limits<size_t>::max() - top.limit &&
+               top.limit + top.offset <= 16384 && !sink->Keys().empty()) {
+      const size_t prod_id = ins.inputs.front().producer;
+      auto* deferred = Dyn<DeferredPipelineSource>(out->source.get());
+      if (deferred != nullptr && deferred->UpstreamStageId().has_value() &&
+          prod_id < code.size() && !code[prod_id].shared_cte) {
+        size_t prod_users = (high.Output().producer == prod_id) ? 1 : 0;
+        for (const auto& op : code) {
+          for (const auto& edge : op.inputs) {
+            if (edge.producer == prod_id) ++prod_users;
+          }
+        }
+        const size_t up_stage = *deferred->UpstreamStageId();
+        bool in_chain = false;
+        if (lower.chain_stages != nullptr) {
+          for (const auto& cs : *lower.chain_stages) {
+            if (cs.stage_id == up_stage) {
+              in_chain = true;
+              break;
+            }
+          }
+        }
+        if (prod_users == 1 && !in_chain && up_stage < graph->stages.size()) {
+          auto binding =
+              std::static_pointer_cast<DeferredPipelineSource>(out->source);
+          if (auto agg = std::dynamic_pointer_cast<OocGroupAggSink>(
+                  graph->stages[up_stage].sink)) {
+            if (graph->state_plan) {
+              graph->state_plan->Add(
+                  [agg, sink, binding](PipelineSlots& slots) {
+                    auto l_agg = slots.Get(agg);
+                    auto l_sink = slots.Get(sink);
+                    auto l_bind = slots.Get(binding);
+                    if (l_agg && l_sink) {
+                      l_agg->SetDirectTopNConsumer(std::move(l_sink),
+                                                   std::move(l_bind));
+                    }
+                  });
+            }
+            agg->SetDirectTopNConsumer(sink, binding);
+          } else if (auto dist = std::dynamic_pointer_cast<OocDistinctSink>(
+                         graph->stages[up_stage].sink);
+                     dist != nullptr && dist->UsingGroupAgg()) {
+            std::vector<HighTopKHint::Key> hint_keys;
+            hint_keys.reserve(sink->Keys().size());
+            bool all_direct = true;
+            for (const KeySpec& k : sink->Keys()) {
+              std::optional<size_t> slot = k.column_slot;
+              if (!slot.has_value() && k.expression &&
+                  k.expression->Type() == TypeTag::kColumnValue) {
+                if (const int off = out->schema.Offset(
+                        k.expression->AsColumnValue().GetColumnName());
+                    off >= 0) {
+                  slot = static_cast<size_t>(off);
+                }
+              }
+              if (!slot.has_value() || *slot >= out->schema.ColumnCount()) {
+                all_direct = false;
+                break;
+              }
+              hint_keys.push_back(
+                  {.agg_output_slot = *slot,
+                   .ascending = k.ascending,
+                   .nulls_first = k.nulls_first.value_or(k.ascending),
+                   .collation = k.collation});
+            }
+            if (all_direct) {
+              const size_t keep = top.limit + top.offset;
+              if (graph->state_plan) {
+                graph->state_plan->Add([dist, sink, hint_keys, keep,
+                                        binding](PipelineSlots& slots) {
+                  auto l_dist = slots.Get(dist);
+                  auto l_sink = slots.Get(sink);
+                  auto l_bind = slots.Get(binding);
+                  if (l_dist && l_sink) {
+                    l_dist->SetDirectTopNConsumer(std::move(l_sink), hint_keys,
+                                                  keep, std::move(l_bind));
+                  }
+                });
+              }
+              dist->SetDirectTopNConsumer(sink, std::move(hint_keys), keep,
+                                          binding);
+            }
+          }
+        }
+      }
     }
     return HighLowering::BreakWithSink(graph, out, std::move(sink), label,
                                        out->schema, false, ins.Completion(id));
