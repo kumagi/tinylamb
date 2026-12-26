@@ -7298,13 +7298,14 @@ TEST(PipelineP3aTest, F1CompiledHtProbeMatchesNaiveUniqueAndChainJoins) {
   if (llvm) {
     using K = JitHtProbeStage::Kernel;
     for (const K k : {K::kFlatHeads, K::kFlatPairs, K::kFlatFirstHit,
-                      K::kInsertBuildFlat16}) {
+                      K::kStarStepFlat16, K::kInsertBuildFlat16}) {
       (void)JitHtProbeStage::Acquire(k);
     }
     DrainBackgroundTasksForTest();
     ASSERT_TRUE(JitHtProbeStage::Lookup(K::kFlatHeads).has_value());
     ASSERT_TRUE(JitHtProbeStage::Lookup(K::kFlatPairs).has_value());
     ASSERT_TRUE(JitHtProbeStage::Lookup(K::kFlatFirstHit).has_value());
+    ASSERT_TRUE(JitHtProbeStage::Lookup(K::kStarStepFlat16).has_value());
   }
   // Sparse keys (span > kMaxDirectArraySpan) keep the FlatAoS16 path.
   auto key_of = [](int64_t i) { return i * (int64_t{1} << 31) - 12345; };
