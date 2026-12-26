@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <span>
 #include <string_view>
 #include <tuple>
 #include <unordered_map>
@@ -19,7 +20,6 @@
 #include <vector>
 
 #include "common/constants.hpp"
-#include "common/hash.hpp"
 #include "common/value_type.hpp"
 #include "expression/data_chunk.hpp"
 #include "expression/exact_sum.hpp"
@@ -274,6 +274,216 @@ void RunMaskedGvnAndDce(LambScalar& program, const StageOptOptions& options,
   program = std::move(*candidate);
   stats.gvn_eliminated += ed->HashConsHits();
   stats.dce_eliminated += ed->LastDceEliminated();
+}
+
+// E16 (MaskUnionAndLcaHoist): evaluates an expression duplicated in sibling
+// mask arms (`CASE` / `AND` / `OR`) once, in the outermost enclosing mask that
+//   - dominates every merged duplicate and is their lowest common ancestor,
+//   - has all operands available (leaves are re-materialized there), and
+//   - for fallible duplicates, is exactly the union of the arms (`mask.or`):
+//     `kIsTrue(c)` and `kIsNotTrue(c)` of an error-free `c` partition their
+//     parent, so the evaluation domain is not widened and no lane observes an
+//     error it did not already raise. Strictly total duplicates may widen to
+//     the plain LCA. Fatal/arena instructions never move.
+// Duplicates are matched by a structural value number that ignores masks, so
+// whole nested expressions converge bottom-up in a single pass.
+void HoistAcrossSiblingMasks(LambScalar& program,
+                             const ScalarEditor::Options& ed_opts,
+                             StageOptStats& stats) {
+  const size_t n = program.code.size();
+  const auto meta = program.Analyze();
+  auto is_leaf = [&](uint32_t id) noexcept {
+    const Inst& inst = program.code[id];
+    return LambScalar::FixedWidth(inst.type) &&
+           (inst.kind == Kind::kInput || inst.kind == Kind::kImm ||
+            inst.kind == Kind::kFrameSlot || inst.kind == Kind::kNull);
+  };
+  auto is_movable = [&](uint32_t id) noexcept {
+    const Inst& inst = program.code[id];
+    if (!meta[id].IsLive() || meta[id].HasFatal() ||
+        !LambScalar::FixedWidth(inst.type) ||
+        (inst.kind != Kind::kUnary && inst.kind != Kind::kBinary &&
+         inst.kind != Kind::kCast && inst.kind != Kind::kInRange &&
+         inst.kind != Kind::kCaseLut &&
+         !(inst.kind == Kind::kCallBuiltin && program.IsInlineBuiltin(id)))) {
+      return false;
+    }
+    bool fixed = true;
+    program.ForEachOperand(id, [&](uint32_t op, LambScalar::Mask) {
+      fixed = fixed && LambScalar::FixedWidth(program.code[op].type);
+    });
+    return fixed;
+  };
+
+  // Mask-insensitive structural value numbers (immovable nodes are opaque).
+  std::vector<uint32_t> vn(n, 0);
+  std::vector<uint8_t> subtree_err(n, 0);
+  std::vector<std::vector<uint32_t>> defs;  // vn -> editor node IDs.
+  std::map<std::vector<uint64_t>, uint32_t> numbering;
+  bool has_dup = false;
+  for (uint32_t i = 0; i < n; ++i) {
+    const Inst& inst = program.code[i];
+    subtree_err[i] = (meta[i].MayError() || meta[i].HasFatal()) ? 1U : 0U;
+    program.ForEachOperand(i, [&](uint32_t op, LambScalar::Mask) {
+      subtree_err[i] = static_cast<uint8_t>(subtree_err[i] | subtree_err[op]);
+    });
+    const bool movable = is_movable(i);
+    if (!movable && !is_leaf(i)) {
+      vn[i] = static_cast<uint32_t>(defs.size());
+      defs.push_back({i});
+      continue;
+    }
+    std::vector<uint64_t> key{
+        static_cast<uint64_t>(inst.kind),    static_cast<uint64_t>(inst.op),
+        static_cast<uint64_t>(inst.type),    static_cast<uint64_t>(inst.unary),
+        static_cast<uint64_t>(inst.builtin), uint64_t{inst.arity},
+        uint64_t{inst.predicate_result}};
+    program.ForEachOperand(
+        i, [&](uint32_t op, LambScalar::Mask) { key.push_back(vn[op]); });
+    if (inst.kind == Kind::kInput || inst.kind == Kind::kFrameSlot) {
+      key.push_back(inst.lhs);
+    } else if (inst.kind == Kind::kImm || inst.kind == Kind::kCaseLut) {
+      const uint32_t at = inst.kind == Kind::kImm ? inst.lhs : inst.rhs;
+      const size_t words =
+          inst.kind == Kind::kImm
+              ? 1U
+              : LambScalar::CaseLutWordCount(program.imm_words[at + 1U]);
+      for (size_t w = 0; w < words; ++w) {
+        key.push_back(std::bit_cast<uint64_t>(program.imm_words[at + w]));
+      }
+    }
+    const auto [it, fresh] = numbering.try_emplace(
+        std::move(key), static_cast<uint32_t>(defs.size()));
+    if (fresh) defs.emplace_back();
+    vn[i] = it->second;
+    defs[vn[i]].push_back(i);
+    has_dup = has_dup || (movable && defs[vn[i]].size() >= 2U);
+  }
+  if (!has_dup) return;
+
+  auto ed_opt = ScalarEditor::FromProgram(
+      program, ed_opts, /*preserve_implicit_root_inst=*/false);
+  // Guarantee 1:1 node IDs between `program.code` and the editor before RAUW.
+  if (!ed_opt || ed_opt->NodeCount() != n || ed_opt->HashConsHits() != 0 ||
+      ed_opt->LastDceEliminated() != 0 || ed_opt->CanonicalizedCount() != 0) {
+    return;
+  }
+  ScalarEditor& ed = *ed_opt;
+
+  // True iff `mask` equals the union of `arms` (all dominated by `mask`).
+  const auto covers = [&](const auto& self, uint32_t mask,
+                          std::span<const uint32_t> arms) -> bool {
+    if (std::ranges::find(arms, mask) != arms.end()) return true;
+    for (uint32_t t = 0; t < n; ++t) {
+      const Inst& ti = program.code[t];
+      if (ti.kind != Kind::kMask || ti.GetMaskOp() != MaskOp::kIsTrue ||
+          program.MaskOf(t) != mask || subtree_err[ti.lhs] != 0U ||
+          !self(self, t + 1U, arms)) {
+        continue;
+      }
+      for (uint32_t f = 0; f < n; ++f) {
+        const Inst& fi = program.code[f];
+        if (fi.kind == Kind::kMask && fi.GetMaskOp() == MaskOp::kIsNotTrue &&
+            program.MaskOf(f) == mask && fi.lhs == ti.lhs &&
+            self(self, f + 1U, arms)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+  // Definition of value number `v` usable in `mask`, or `kInvalidId`.
+  auto find_def = [&](uint32_t v, uint32_t mask) -> uint32_t {
+    for (const uint32_t d : defs[v]) {
+      if (ed.MaskDominates(ed.MaskAt(d), mask)) return d;
+    }
+    return ScalarEditor::kInvalidId;
+  };
+
+  size_t hoisted = 0;
+  std::vector<uint32_t> arms;
+  std::vector<uint32_t> group;
+  for (uint32_t i = 0; i < n; ++i) {
+    if (!is_movable(i) || defs[vn[i]].size() < 2U || ed.IsForwarded(i) ||
+        program.MaskOf(i) == LambScalar::kRootMask) {
+      continue;
+    }
+    const Inst& inst = program.code[i];
+    const std::vector<uint32_t> dups = defs[vn[i]];
+    uint32_t target = LambScalar::kRootMask;
+    size_t target_size = 1;
+    size_t prev_size = 1;
+    for (uint32_t m = program.MaskOf(i); m != LambScalar::kRootMask;) {
+      m = program.MaskOf(m - 1U);
+      arms.clear();
+      for (const uint32_t d : dups) {
+        if (d < n && meta[d].IsLive() && !ed.IsForwarded(d) &&
+            SafeMaskDominates(program, meta, m, program.MaskOf(d))) {
+          arms.push_back(program.MaskOf(d));
+        }
+      }
+      if (arms.size() == prev_size) continue;  // Not a common ancestor.
+      prev_size = arms.size();
+      bool ok = true;
+      program.ForEachOperand(i, [&](uint32_t op, LambScalar::Mask) {
+        ok = ok &&
+             (is_leaf(op) || find_def(vn[op], m) != ScalarEditor::kInvalidId);
+      });
+      if (ok && (!meta[i].MayError() || covers(covers, m, arms))) {
+        target = m;
+        target_size = arms.size();
+      }
+    }
+    if (target_size < 2U) continue;
+
+    group.clear();
+    for (const uint32_t d : dups) {
+      if (d < n && meta[d].IsLive() && !ed.IsForwarded(d) &&
+          SafeMaskDominates(program, meta, target, program.MaskOf(d))) {
+        group.push_back(d);
+      }
+    }
+    std::vector<uint32_t> ops;
+    program.ForEachOperand(i, [&](uint32_t op, LambScalar::Mask) {
+      uint32_t def = find_def(vn[op], target);
+      if (def == ScalarEditor::kInvalidId) {
+        const Inst& leaf = program.code[op];
+        def =
+            leaf.kind == Kind::kImm
+                ? ed.AddImmFixed(leaf.type, program.imm_words[leaf.lhs], target)
+                : ed.Emit(leaf, {}, target);
+        defs[vn[op]].push_back(def);
+      }
+      ops.push_back(def);
+    });
+    uint32_t hid = ScalarEditor::kInvalidId;
+    if (inst.kind == Kind::kUnary) {
+      hid = ed.AddUnary(inst.unary, ops[0], inst.type, target);
+    } else if (inst.kind == Kind::kCast || inst.kind == Kind::kBinary) {
+      Inst moved = inst;
+      moved.lhs = ops[0];
+      if (inst.kind == Kind::kBinary) moved.rhs = ops[1];
+      hid = ed.Emit(moved, {}, target);
+    } else if (inst.kind == Kind::kInRange) {
+      hid = ed.AddInRange(ops[0], ops[1], ops[2], inst.InRangeFlags(), target);
+    } else if (inst.kind == Kind::kCaseLut) {
+      hid = ed.AddCaseLut(ops[0], program.DecodeCaseLut(inst), target);
+    } else {
+      hid = ed.AddCall(inst.builtin, ops, inst.type, target);
+    }
+    if (hid == ScalarEditor::kInvalidId) continue;
+    defs[vn[i]].push_back(hid);
+    for (const uint32_t g : group) {
+      if (ed.ReplaceAllUsesWith(g, hid)) ++hoisted;
+    }
+  }
+  if (hoisted == 0) return;
+  if (auto cand = ed.Commit()) {
+    program = std::move(*cand);
+    stats.masks_hoisted += hoisted;
+    stats.gvn_eliminated += ed.HashConsHits();
+    stats.dce_eliminated += ed.LastDceEliminated();
+  }
 }
 
 [[nodiscard]] bool IsQueryInvariantScalar(const LambScalar& program,
@@ -2442,176 +2652,9 @@ StageOptStats LowerLambScalarForExec(LambScalar& program,
     stats.dce_eliminated += ed.LastDceEliminated();
   }
 
-  // 3. E16: 1-shot hoist of identical strictly-total, non-allocating sibling-
-  //    mask instructions to their mask-tree LCA (never mixed into the shrinking
-  //    loop, and never widens fallible ops: checks `meta[i].MayError()` /
-  //    `InstMayError`, not E14-refined `unchecked`).
+  // 3. E16: 1-shot, never mixed into the shrinking loop above.
   if (!program.masks.empty()) {
-    const size_t n = program.code.size();
-    const auto meta = program.Analyze();
-    auto is_hoistable = [&](uint32_t id) noexcept -> bool {
-      if (!meta[id].IsLive() || meta[id].MayError() || meta[id].HasFatal()) {
-        return false;
-      }
-      if (program.MaskOf(id) == LambScalar::kRootMask) return false;
-      const Inst& inst = program.code[id];
-      if (!LambScalar::FixedWidth(inst.type)) return false;
-      if (inst.kind != Kind::kUnary && inst.kind != Kind::kBinary &&
-          inst.kind != Kind::kInRange && inst.kind != Kind::kCaseLut &&
-          !(inst.kind == Kind::kCallBuiltin && program.IsInlineBuiltin(id))) {
-        return false;
-      }
-      bool ok = true;
-      program.ForEachOperand(id, [&](uint32_t op, LambScalar::Mask) {
-        if (!LambScalar::FixedWidth(program.code[op].type)) ok = false;
-      });
-      return ok;
-    };
-    auto hash_expr = [&](uint32_t id) noexcept -> uint64_t {
-      const Inst& inst = program.code[id];
-      uint64_t h = SplitMix64(
-          static_cast<uint64_t>(inst.kind) |
-          (static_cast<uint64_t>(inst.op) << 8U) |
-          (static_cast<uint64_t>(inst.type) << 16U) |
-          (static_cast<uint64_t>(inst.unary) << 24U) |
-          (static_cast<uint64_t>(inst.arity) << 32U) |
-          (static_cast<uint64_t>(inst.predicate_result ? 1U : 0U) << 40U) |
-          (static_cast<uint64_t>(inst.builtin) << 48U));
-      program.ForEachOperand(id, [&](uint32_t op, LambScalar::Mask) {
-        h = HashCombine64(h, SplitMix64Finalizer(op));
-      });
-      if (inst.kind == Kind::kCaseLut) {
-        const size_t wc =
-            LambScalar::CaseLutWordCount(program.imm_words[inst.rhs + 1U]);
-        for (size_t w = 0; w < wc; ++w) {
-          h = HashCombine64(h, SplitMix64Finalizer(std::bit_cast<uint64_t>(
-                                   program.imm_words[inst.rhs + w])));
-        }
-      }
-      return h;
-    };
-    auto same_expr = [&](uint32_t a, uint32_t b) noexcept -> bool {
-      const Inst& ia = program.code[a];
-      const Inst& ib = program.code[b];
-      if (ia.kind != ib.kind || ia.op != ib.op || ia.type != ib.type ||
-          ia.unary != ib.unary || ia.builtin != ib.builtin ||
-          ia.arity != ib.arity || ia.predicate_result != ib.predicate_result ||
-          ia.lhs != ib.lhs) {
-        return false;
-      }
-      if (ia.kind == Kind::kBinary) return ia.rhs == ib.rhs;
-      if (ia.kind == Kind::kInRange) {
-        return program.InRangeLo(a) == program.InRangeLo(b) &&
-               program.InRangeHi(a) == program.InRangeHi(b);
-      }
-      if (ia.kind == Kind::kCallBuiltin) {
-        for (uint8_t k = 1; k < ia.arity; ++k) {
-          if (program.CallArg(a, k) != program.CallArg(b, k)) return false;
-        }
-        return true;
-      }
-      if (ia.kind == Kind::kCaseLut) {
-        const size_t wc =
-            LambScalar::CaseLutWordCount(program.imm_words[ia.rhs + 1U]);
-        if (LambScalar::CaseLutWordCount(program.imm_words[ib.rhs + 1U]) !=
-            wc) {
-          return false;
-        }
-        for (size_t w = 0; w < wc; ++w) {
-          if (program.imm_words[ia.rhs + w] != program.imm_words[ib.rhs + w]) {
-            return false;
-          }
-        }
-      }
-      return true;
-    };
-    auto mask_lca = [&](uint32_t m1, uint32_t m2) noexcept -> uint32_t {
-      uint32_t cur = m1;
-      while (cur != LambScalar::kRootMask &&
-             !SafeMaskDominates(program, meta, cur, m2)) {
-        cur = program.MaskOf(cur - 1U);
-      }
-      return cur;
-    };
-    std::unordered_map<uint64_t, std::vector<uint32_t>> buckets;
-    for (uint32_t i = 0; i < n; ++i) {
-      if (is_hoistable(i)) buckets[hash_expr(i)].push_back(i);
-    }
-    bool has_dup = false;
-    for (const auto& [_, ids] : buckets) {
-      if (ids.size() >= 2U) {
-        has_dup = true;
-        break;
-      }
-    }
-    if (has_dup) {
-      auto ed_opt = ScalarEditor::FromProgram(
-          program, ed_opts, /*preserve_implicit_root_inst=*/false);
-      if (ed_opt && ed_opt->NodeCount() == n && ed_opt->HashConsHits() == 0 &&
-          ed_opt->LastDceEliminated() == 0) {
-        ScalarEditor& ed = *ed_opt;
-        bool hoisted_any = false;
-        std::vector<uint32_t> call_args;
-        // Iterate in deterministic instruction order (never hash-bucket order).
-        for (uint32_t i = 0; i < n; ++i) {
-          if (!is_hoistable(i) || ed.IsForwarded(i)) continue;
-          const auto it = buckets.find(hash_expr(i));
-          if (it == buckets.end() || it->second.size() < 2U) continue;
-          std::vector<uint32_t> group;
-          group.push_back(i);
-          uint32_t lca = program.MaskOf(i);
-          for (const uint32_t j : it->second) {
-            if (j <= i || ed.IsForwarded(j) || !same_expr(i, j)) continue;
-            const uint32_t mj = program.MaskOf(j);
-            if (SafeMaskDominates(program, meta, lca, mj) ||
-                SafeMaskDominates(program, meta, mj, lca)) {
-              continue;
-            }
-            const uint32_t cand_lca = mask_lca(lca, mj);
-            bool ops_dom = true;
-            program.ForEachOperand(i, [&](uint32_t op, LambScalar::Mask) {
-              if (!SafeMaskDominates(program, meta, program.MaskOf(op),
-                                     cand_lca)) {
-                ops_dom = false;
-              }
-            });
-            if (!ops_dom) continue;
-            lca = cand_lca;
-            group.push_back(j);
-          }
-          if (group.size() < 2U) continue;
-          const Inst& inst = program.code[i];
-          uint32_t hid = ScalarEditor::kInvalidId;
-          if (inst.kind == Kind::kUnary) {
-            hid = ed.AddUnary(inst.unary, inst.lhs, inst.type, lca);
-          } else if (inst.kind == Kind::kBinary) {
-            hid = ed.AddBinary(inst.op, inst.lhs, inst.rhs, inst.type, lca);
-          } else if (inst.kind == Kind::kInRange) {
-            hid = ed.AddInRange(inst.lhs, program.InRangeLo(i),
-                                program.InRangeHi(i), inst.InRangeFlags(), lca);
-          } else if (inst.kind == Kind::kCaseLut) {
-            hid = ed.AddCaseLut(inst.lhs, program.DecodeCaseLut(inst), lca);
-          } else if (inst.kind == Kind::kCallBuiltin) {
-            call_args.clear();
-            for (uint8_t k = 0; k < inst.arity; ++k) {
-              call_args.push_back(program.CallArg(i, k));
-            }
-            hid = ed.AddCall(inst.builtin, call_args, inst.type, lca);
-          }
-          if (hid == ScalarEditor::kInvalidId) continue;
-          for (const uint32_t g : group) {
-            if (ed.ReplaceAllUsesWith(g, hid)) hoisted_any = true;
-          }
-        }
-        if (hoisted_any) {
-          if (auto cand = ed.Commit()) {
-            program = std::move(*cand);
-            stats.gvn_eliminated += ed.HashConsHits();
-            stats.dce_eliminated += ed.LastDceEliminated();
-          }
-        }
-      }
-    }
+    HoistAcrossSiblingMasks(program, ed_opts, stats);
   }
   if (!program.Valid()) {
     program = original;

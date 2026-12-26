@@ -3090,8 +3090,9 @@ TEST(StageOptTest, E15ScalarAlgebraAndE16LcaHoistAndC13ShapeClass) {
       {},
       {std::bit_cast<int64_t>(1.0), std::bit_cast<int64_t>(2.0)},
   };
-  // E16: hoist pure `~x` across sibling kIsTrue/kIsNotTrue masks, but do NOT
-  // hoist fallible `x + 1`.
+  // E16: hoist pure `~x` across sibling kIsTrue/kIsNotTrue masks. Fallible
+  // `x + 1` moves too, because the two arms of an error-free condition
+  // partition their parent mask (see E16MaskUnionNeverWidensFallibleDomain).
   LambScalar hoist_pure{
       {{Kind::kInput, 0},  // 0: x
        {Kind::kImm, 0},    // 1: 0
@@ -3106,7 +3107,7 @@ TEST(StageOptTest, E15ScalarAlgebraAndE16LcaHoistAndC13ShapeClass) {
       {5, 6},
       {0},
   };
-  LambScalar no_hoist_add{
+  LambScalar union_add{
       {{Kind::kInput, 0},
        {Kind::kImm, 0},
        {Kind::kImm, 1},
@@ -3129,7 +3130,7 @@ TEST(StageOptTest, E15ScalarAlgebraAndE16LcaHoistAndC13ShapeClass) {
   (void)LowerLambScalarForExec(id_chain);
   (void)LowerLambScalarForExec(dbl_chain);
   (void)LowerLambScalarForExec(hoist_pure);
-  (void)LowerLambScalarForExec(no_hoist_add);
+  (void)LowerLambScalarForExec(union_add);
 
   ASSERT_TRUE(same_sign.Valid());
   ASSERT_EQ(same_sign.code.size(), 3U);
@@ -3152,12 +3153,12 @@ TEST(StageOptTest, E15ScalarAlgebraAndE16LcaHoistAndC13ShapeClass) {
     }
   }
   EXPECT_EQ(bnot_count, 1U);
-  ASSERT_TRUE(no_hoist_add.Valid());
+  ASSERT_TRUE(union_add.Valid());
   size_t add_count = 0;
-  for (const auto& inst : no_hoist_add.code) {
+  for (const auto& inst : union_add.code) {
     if (inst.kind == Kind::kBinary && inst.op == Op::kAdd) ++add_count;
   }
-  EXPECT_EQ(add_count, 2U);
+  EXPECT_EQ(add_count, 1U);
 
   EXPECT_EQ(ClassifyDivMagic(uint64_t{LambScalar::kDerivedErrSql}
                              << LambScalar::kDivMagicErrShift),
@@ -3176,6 +3177,79 @@ TEST(StageOptTest, E15ScalarAlgebraAndE16LcaHoistAndC13ShapeClass) {
   EXPECT_EQ(ClassifySliceLen(12), SliceLenClass::kInline5To12);
   EXPECT_EQ(ClassifySliceLen(16), SliceLenClass::kShort13To16);
   EXPECT_EQ(ClassifySliceLen(17), SliceLenClass::kLong);
+}
+
+TEST(StageOptTest, E16MaskUnionNeverWidensFallibleDomain) {
+  using MO = LambScalar::MaskOp;
+  const auto count_op = [](const LambScalar& p, Op op) {
+    return std::ranges::count_if(p.code, [op](const Inst& inst) {
+      return inst.kind == Kind::kBinary && inst.op == op;
+    });
+  };
+  // CASE WHEN x > 0 THEN <arm> WHEN y > 0 THEN <arm> ELSE <last> END where
+  // <arm> = x * 3 (fallible) or ~x (total), each with its own copies of
+  // the leaves under the arm's mask.
+  const auto make_case = [](bool arm_mul, bool last_same) {
+    LambScalar p{
+        {{Kind::kInput, 0},                        // 0: x
+         {Kind::kImm, 0},                          // 1: 0
+         {Kind::kBinary, 0, 1, Op::kGreaterThan},  // 2: x > 0
+         Inst::MakeMask(MO::kIsTrue, 2),           // 3 -> mask 4
+         Inst::MakeMask(MO::kIsNotTrue, 2),        // 4 -> mask 5
+         {Kind::kInput, 1},                        // 5: y @5
+         {Kind::kBinary, 5, 1, Op::kGreaterThan},  // 6: y > 0 @5
+         Inst::MakeMask(MO::kIsTrue, 6),           // 7 -> mask 8
+         Inst::MakeMask(MO::kIsNotTrue, 6),        // 8 -> mask 9
+         {Kind::kInput, 0},                        // 9: x @4
+         {Kind::kImm, 1},                          // 10 @4
+         {Kind::kBinary, 9, 10, Op::kMultiply},    // 11 @4
+         {Kind::kInput, 0},                        // 12: x @8
+         {Kind::kImm, 1},                          // 13 @8
+         {Kind::kBinary, 12, 13, Op::kMultiply},   // 14 @8
+         {Kind::kInput, 0},                        // 15: x @9
+         {Kind::kImm, 1},                          // 16 @9
+         {Kind::kBinary, 15, 16, Op::kMultiply},   // 17 @9
+         {Kind::kSelect, 6, 0},                    // 18 @5
+         {Kind::kSelect, 2, 2}},                   // 19
+        {},
+        {0, 0, 0, 0, 0, 5, 5, 5, 5, 4, 4, 4, 8, 8, 8, 9, 9, 9, 5, 0},
+        {14, 17, 11, 18},
+        {0, 3},
+    };
+    if (!arm_mul) {
+      for (const uint32_t id : {11U, 14U}) {
+        p.code[id] = {Kind::kUnary, id - 2U,    0,
+                      {},           VT::kInt64, Unary::kBitwiseNot};
+      }
+    }
+    if (!last_same) p.code[17].op = Op::kSubtract;
+    return p;
+  };
+  LambScalar covered = make_case(/*arm_mul=*/true, /*last_same=*/true);
+  LambScalar partial = make_case(/*arm_mul=*/true, /*last_same=*/false);
+  LambScalar total = make_case(/*arm_mul=*/false, /*last_same=*/false);
+  ASSERT_TRUE(covered.Valid());
+  ASSERT_TRUE(partial.Valid());
+  ASSERT_TRUE(total.Valid());
+
+  const auto covered_stats = LowerLambScalarForExec(covered);
+  const auto partial_stats = LowerLambScalarForExec(partial);
+  const auto total_stats = LowerLambScalarForExec(total);
+
+  // All three arms: the nested ELSE chain covers every row, so one checked
+  // multiply remains, at the root.
+  ASSERT_TRUE(covered.Valid());
+  EXPECT_EQ(covered_stats.masks_hoisted, 3U);
+  EXPECT_EQ(count_op(covered, Op::kMultiply), 1);
+  // Two of three arms: rows reaching the last arm would observe a new
+  // overflow, so both copies stay in place.
+  ASSERT_TRUE(partial.Valid());
+  EXPECT_EQ(partial_stats.masks_hoisted, 0U);
+  EXPECT_EQ(count_op(partial, Op::kMultiply), 2);
+  // The same shape with a strictly total arm may widen to the common ancestor.
+  ASSERT_TRUE(total.Valid());
+  EXPECT_EQ(total_stats.masks_hoisted, 2U);
+  EXPECT_EQ(std::ranges::count(total.code, Kind::kUnary, &Inst::kind), 1);
 }
 
 TEST(StageOptTest, DivMagicSlotHashConsMergesEqualGroupAndKeepsMixedPinned) {

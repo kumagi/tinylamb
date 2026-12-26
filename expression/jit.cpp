@@ -1013,6 +1013,7 @@ class JitStatsRegistry {
     acc.pow2_hints += s.pow2_hints;
     acc.gvn_eliminated += s.gvn_eliminated;
     acc.dce_eliminated += s.dce_eliminated;
+    acc.masks_hoisted += s.masks_hoisted;
   }
 
   void RecordStageOpt(const StageOptStats& s) noexcept {
@@ -1113,6 +1114,8 @@ class JitStatsRegistry {
         json.append(std::to_string(so.gvn_eliminated));
         json.append(",\"dce_eliminated\":");
         json.append(std::to_string(so.dce_eliminated));
+        json.append(",\"masks_hoisted\":");
+        json.append(std::to_string(so.masks_hoisted));
         json.append("}}\n");
         const fs::path dst = fs::path(dir) / fname;
         const fs::path tmp = fs::path(dir) / (fname + ".tmp");

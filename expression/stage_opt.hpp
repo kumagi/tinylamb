@@ -269,6 +269,8 @@ struct StageOptStats {
   size_t pow2_hints{};
   size_t gvn_eliminated{};
   size_t dce_eliminated{};
+  // E16: duplicates merged into one definition across sibling mask arms.
+  size_t masks_hoisted{};
 };
 
 struct StageOptResult {
