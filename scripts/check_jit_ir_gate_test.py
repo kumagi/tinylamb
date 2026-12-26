@@ -2269,6 +2269,140 @@ ga.loop.b:
       self.assertTrue(any(expected in e for e in f_caps_bad), expected)
     self.assertEqual(f_caps_off, [])
 
+  def test_w10_solo_gen_promoted_and_max_per_fn_rsp_thresholds(self):
+    def _insns(n_rsp: int, n_plain: int) -> str:
+      lines: list[str] = []
+      off = 0
+      for i in range(n_rsp):
+        lines.append(
+            f"  {off:x}: 48 8b 44 24 {i * 8:02x}\tmovq\t0x{i * 8:x}(%rsp), %rax"
+        )
+        off += 5
+      for _ in range(n_plain):
+        lines.append(f"  {off:x}: 48 01 c8\taddq\t%rcx, %rax")
+        off += 3
+      return "\n".join(lines)
+
+    solo_gen_disasm = (
+        "Disassembly of section .text:\n"
+        "0000000000000000 <tinylamb_group_agg_exec_gen$tl3>:\n"
+        + _insns(12, 106)
+        + "\n"
+    )
+    coexist_gen_disasm = (
+        "Disassembly of section .text:\n"
+        "0000000000000000 <tinylamb_group_agg_exec$tl3>:\n"
+        + _insns(0, 20)
+        + "\n"
+        "0000000000000100 <tinylamb_group_agg_exec_gen$tl3>:\n"
+        + _insns(12, 106)
+        + "\n"
+    )
+    gen_plus_cold_disasm = (
+        "Disassembly of section .text:\n"
+        "0000000000000000 <tinylamb_group_agg_exec_gen$tl3>:\n"
+        + _insns(12, 106)
+        + "\n"
+        "0000000000000500 <tinylamb_group_agg_exec_cold$tl3>:\n"
+        + _insns(10, 10)
+        + "\n"
+    )
+    om_solo = jg.parse_objdump_text(solo_gen_disasm)
+    om_coexist = jg.parse_objdump_text(coexist_gen_disasm)
+    om_gc = jg.parse_objdump_text(gen_plus_cold_disasm)
+
+    min_ir = (
+        "define i64 @tinylamb_group_agg_exec_gen() {\nentry:\n  ret i64 0\n}\n"
+    )
+    with tempfile.TemporaryDirectory() as td:
+      d = Path(td)
+      (d / "tinylamb_group_agg-3.ll").write_text(min_ir, encoding="utf-8")
+      (d / "tinylamb_group_agg-3.o").write_bytes(b"")
+      (d / "jit_stats-1.json").write_text(
+          json.dumps({
+              "schema": 1,
+              "kernels": [{
+                  "name": "tinylamb_group_agg-3",
+                  "tag": "tinylamb_group_agg",
+                  "tier": "B",
+                  "compiled": 1,
+                  "executed": 5,
+                  "rows": 4000,
+              }],
+          }),
+          encoding="utf-8",
+      )
+      with mock.patch.object(jg, "_run_objdump", return_value=solo_gen_disasm):
+        c_solo = jg.analyze_dump_dir("v3", d, objdump_bin="fake-objdump")
+
+    me_ok = {"total": 0, "unjustified": 0}
+    f_g5_default, _ = jg.evaluate_gate("G5", {"v3": c_solo}, me_ok)
+    f_g5_strict, _ = jg.evaluate_gate(
+        "G5", {"v3": c_solo}, me_ok, strict_per_fn_rsp=True
+    )
+
+    c_75 = _make_corpus("sql", hot_rsp_ratio=0.02)
+    c_75["hot_rsp_max_ratio"] = 0.075
+    c_75["worst_hot_fns"] = [{"name": "hot_75", "insns": 80, "rsp_ratio": 0.075}]
+    c_85 = _make_corpus("sql", hot_rsp_ratio=0.02)
+    c_85["hot_rsp_max_ratio"] = 0.085
+    c_85["worst_hot_fns"] = [{"name": "hot_85", "insns": 80, "rsp_ratio": 0.085}]
+
+    f_75_g5, _ = jg.evaluate_gate("G5", {"sql": c_75}, me_ok)
+    f_85_g5, _ = jg.evaluate_gate("G5", {"sql": c_85}, me_ok)
+    f_75_strict, _ = jg.evaluate_gate(
+        "G5", {"sql": c_75}, me_ok, strict_per_fn_rsp=True
+    )
+    f_75_strict_override, _ = jg.evaluate_gate(
+        "G5", {"sql": c_75}, me_ok, strict_per_fn_rsp=True, max_per_fn_rsp=0.10
+    )
+    f_75_custom, _ = jg.evaluate_gate(
+        "G5", {"sql": c_75}, me_ok, max_per_fn_rsp=0.06
+    )
+    f_85_disabled, _ = jg.evaluate_gate(
+        "G5", {"sql": c_85}, me_ok, max_per_fn_rsp=0.0
+    )
+    f_85_g1, _ = jg.evaluate_gate("G1", {"sql": c_85}, me_ok)
+    f_85_g1_custom, _ = jg.evaluate_gate(
+        "G1", {"sql": c_85}, me_ok, max_per_fn_rsp=0.08
+    )
+
+    self.assertEqual(om_solo["hot_insns"], 118)
+    self.assertEqual(om_solo["hot_rsp_refs"], 12)
+    self.assertEqual(om_coexist["hot_insns"], 20)
+    self.assertEqual(om_coexist["hot_rsp_refs"], 0)
+    self.assertEqual(om_gc["hot_insns"], 118)
+    self.assertEqual(om_gc["hot_rsp_refs"], 12)
+    self.assertAlmostEqual(
+        c_solo["hot_rsp_ratio_non_tier_d"], round(12 / 118, 4)
+    )
+    self.assertEqual(
+        c_solo["worst_hot_fns_non_tier_d"][0]["name"],
+        "tinylamb_group_agg_exec_gen$tl3",
+    )
+    self.assertTrue(
+        any(
+            "tinylamb_group_agg_exec_gen$tl3" in e and "< 8.00%" in e
+            for e in f_g5_default
+        )
+    )
+    self.assertTrue(
+        any(
+            "tinylamb_group_agg_exec_gen$tl3" in e and "< 5.00%" in e
+            for e in f_g5_strict
+        )
+    )
+    self.assertEqual(f_75_g5, [])
+    self.assertTrue(any("hot_85" in e and "< 8.00%" in e for e in f_85_g5))
+    self.assertTrue(any("hot_75" in e and "< 5.00%" in e for e in f_75_strict))
+    self.assertTrue(
+        any("hot_75" in e and "< 5.00%" in e for e in f_75_strict_override)
+    )
+    self.assertTrue(any("hot_75" in e and "< 6.00%" in e for e in f_75_custom))
+    self.assertEqual(f_85_disabled, [])
+    self.assertEqual(f_85_g1, [])
+    self.assertTrue(any("hot_85" in e and "< 8.00%" in e for e in f_85_g1_custom))
+
 
 if __name__ == "__main__":
   unittest.main()

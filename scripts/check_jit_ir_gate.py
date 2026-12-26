@@ -231,8 +231,10 @@ _LOAD_BM_RE = re.compile(r"=\s*load\s+(?:atomic\s+)?i(?:8|32|64),\s*ptr\s+(%[A-Z
 _STORE_BM_RE = re.compile(r"\bstore\s+(?:atomic\s+)?i(?:8|32|64)\s+[^,\n]+,\s*ptr\s+(%[A-Za-z0-9_.$]+)\b")
 
 _COLD_FN_SUFFIX_RE = re.compile(r"(?:_cold|_warm|_gen|_replay|_fallback|_slow)$")
-_WARM_FN_SUFFIX_RE = re.compile(r"_warm$")
+_SOLO_PROMOTABLE_SUFFIX_RE = re.compile(r"(?:_warm|_gen)$")
 _MANGLE_SUFFIX_RE = re.compile(r"\$tl\d+$")
+DEFAULT_MAX_PER_FN_RSP_G5 = 0.08
+STRICT_MAX_PER_FN_RSP = 0.05
 
 # G4 execution-aware quality check regexes.
 _NO_LICM_MD_RE = re.compile(r'"llvm\.(?:loop\.)?licm\.disable"')
@@ -398,9 +400,9 @@ def is_hot_function(name: str) -> bool:
   return True
 
 
-def _is_warm_function(name: str) -> bool:
-  """Return True if a JIT function name ends with `_warm` (before `$tl<N>`)."""
-  return bool(_WARM_FN_SUFFIX_RE.search(_MANGLE_SUFFIX_RE.sub("", name)))
+def _is_solo_promotable_function(name: str) -> bool:
+  """Return True if a JIT function name ends with `_warm` or `_gen` (before `$tl<N>`)."""
+  return bool(_SOLO_PROMOTABLE_SUFFIX_RE.search(_MANGLE_SUFFIX_RE.sub("", name)))
 
 
 def _format_fn_list(fns: list[str], cap: int = 10) -> str:
@@ -1353,14 +1355,16 @@ def parse_objdump_text(disasm: str) -> dict[str, Any]:
     elif line.strip():
       prev_was_movabs = False
 
-  # Exclude `_warm` functions as cold only when a non-cold hot function coexists
-  # in the same object file. When a `_warm` function has no coexisting hot peer
-  # (e.g. `tinylamb_scalar_stage_warm` as the sole function in
-  # `tinylamb_scalar_stage_dense_scalar-*.o`), keep it hot so it counts toward
-  # `hot_rsp_ratio`, `worst_hot_fns_non_tier_d`, and `--strict-per-fn-rsp`.
+  # Exclude `_warm`/`_gen` functions as cold only when a non-cold hot
+  # function coexists in the same object file. When a `_warm` or `_gen`
+  # function has no coexisting hot peer (e.g. `tinylamb_scalar_stage_warm` in
+  # `tinylamb_scalar_stage_dense_scalar-*.o`, or `tinylamb_group_agg_exec_gen`
+  # in `tinylamb_group_agg-*.o`), keep it hot so it counts toward
+  # `hot_rsp_ratio`, `worst_hot_fns_non_tier_d`, `--max-per-fn-rsp`, and
+  # `--strict-per-fn-rsp`.
   if not any(s["hot"] and s["insns"] > 0 for s in fn_stats.values()):
     for s in fn_stats.values():
-      if _is_warm_function(s["name"]):
+      if _is_solo_promotable_function(s["name"]):
         s["hot"] = True
 
   hot_insns = sum(s["insns"] for s in fn_stats.values() if s["hot"])
@@ -2192,6 +2196,7 @@ def evaluate_gate(
     check_dead_in_jit_test: bool = False,
     require_vpcompress: bool = False,
     strict_per_fn_rsp: bool = False,
+    max_per_fn_rsp: float | None = None,
     require_ht_probe: bool = False,
     require_narrow_lanes: bool = False,
     require_encoded_reads: bool = False,
@@ -2342,6 +2347,14 @@ def evaluate_gate(
             f"from {gate} hot-fn (%rsp) gate "
             f"(tier_d={tier_d_rsp * 100:.2f}%, {tier_d_hot_insns} hot insns)"
         )
+      if strict_per_fn_rsp:
+        per_fn_rsp_limit: float | None = STRICT_MAX_PER_FN_RSP
+      elif max_per_fn_rsp is not None:
+        per_fn_rsp_limit = max_per_fn_rsp if max_per_fn_rsp > 0.0 else None
+      elif g >= 5:
+        per_fn_rsp_limit = DEFAULT_MAX_PER_FN_RSP_G5
+      else:
+        per_fn_rsp_limit = None
       if rsp is not None:
         if rsp >= 0.05:
           suffix = " (excl. Tier D)" if tier_d_objs > 0 else ""
@@ -2349,14 +2362,14 @@ def evaluate_gate(
               f"[{label}] hot-fn (%rsp) ratio{suffix}={rsp * 100:.2f}% "
               f"(must be < 5.00% at {gate})"
           )
-        if strict_per_fn_rsp and rsp_max is not None and rsp_max >= 0.05:
+        if per_fn_rsp_limit is not None and rsp_max is not None and rsp_max >= per_fn_rsp_limit:
           worst = next(
               (fn for fn in worst_list if fn.get("insns", 0) >= 20),
               {},
           )
           failures.append(
               f"[{label}] worst hot-fn (%rsp) ratio={rsp_max * 100:.2f}% "
-              f"({worst.get('name', '?')}; must be < 5.00% at {gate})"
+              f"({worst.get('name', '?')}; must be < {per_fn_rsp_limit * 100:.2f}% at {gate})"
           )
       elif c["obj_files_parsed"] > 0 and (tier_d_hot_insns > 0 or tier_d_rsp is not None):
         failures.append(
@@ -3119,7 +3132,14 @@ def main(argv: list[str] | None = None) -> int:
       "--strict-per-fn-rsp",
       action="store_true",
       help="At G1+, also require every non-Tier-D hot fn (>=20 insns) to have "
-      "(%%rsp) < 5%%.",
+      "(%%rsp) < 5%% (overrides --max-per-fn-rsp and G5 default 0.08).",
+  )
+  parser.add_argument(
+      "--max-per-fn-rsp",
+      type=float,
+      default=None,
+      help="At G1+, maximum per-function non-Tier-D hot-fn (%%rsp) ratio "
+      "(default: 0.08 at G5, disabled at G1-G4; 0 disables).",
   )
   parser.add_argument(
       "--require-ht-probe",
@@ -3297,6 +3317,7 @@ def main(argv: list[str] | None = None) -> int:
         check_dead_in_jit_test=args.check_dead_in_jit_test,
         require_vpcompress=args.require_vpcompress,
         strict_per_fn_rsp=args.strict_per_fn_rsp,
+        max_per_fn_rsp=args.max_per_fn_rsp,
         require_ht_probe=args.require_ht_probe,
         require_narrow_lanes=args.require_narrow_lanes,
         require_encoded_reads=args.require_encoded_reads,
