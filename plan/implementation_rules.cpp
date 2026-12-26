@@ -9572,9 +9572,93 @@ bool CompactAdmissibleChildType(AggregationType at, VT ct) noexcept {
          (is_min_max && (ct == VT::kDate || ct == VT::kTime));
 }
 
+std::string_view TrimAsciiWs(std::string_view sv) noexcept {
+  auto is_ws = [](char ch) noexcept {
+    return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '\f' ||
+           ch == '\v';
+  };
+  while (!sv.empty() && is_ws(sv.front())) {
+    sv.remove_prefix(1);
+  }
+  while (!sv.empty() && is_ws(sv.back())) {
+    sv.remove_suffix(1);
+  }
+  return sv;
+}
+
+bool IsBigNumericSqlTypeName(std::string_view type_name) noexcept {
+  std::string_view base = TrimAsciiWs(type_name);
+  if (const size_t open = base.find('('); open != std::string_view::npos) {
+    base = TrimAsciiWs(base.substr(0, open));
+  }
+  return IdentifierEquals(base, "BIGNUMERIC") ||
+         IdentifierEquals(base, "BIGDECIMAL");
+}
+
+bool IsBoolSqlTypeName(std::string_view type_name) noexcept {
+  const std::string_view base = TrimAsciiWs(type_name);
+  return IdentifierEquals(base, "BOOL") || IdentifierEquals(base, "BOOLEAN");
+}
+
+bool IsBigNumericColumn(const Column& col) noexcept {
+  return col.Type() == VT::kNumeric &&
+         (col.GetDeclaredNumericKind() == DeclaredNumericKind::kBigNumeric ||
+          (col.HasNumericScale() &&
+           col.NumericScale() > Numeric128::kMaxNumericScale));
+}
+
+bool ExprProducesBigNumeric(const Expr& e,
+                            const Schema& sc,  // NOLINT(misc-no-recursion)
+                            size_t depth = 0) {
+  if (!e || depth > 32) {
+    return true;
+  }
+  if (e->Type() == TT::kColumnValue) {
+    const Column* col = FindCol(sc, AsCol(e));
+    return col == nullptr || IsBigNumericColumn(*col);
+  }
+  if (e->Type() == TT::kConstantValue) {
+    const Value& v = e->AsConstantValue().GetValue();
+    return !v.IsNull() && v.type == VT::kNumeric &&
+           v.value.numeric_value.Scale() > Numeric128::kMaxNumericScale;
+  }
+  if (e->Type() == TT::kCastExp) {
+    return IsBigNumericSqlTypeName(e->AsCastExpression().TargetTypeName());
+  }
+  if (e->Type() == TT::kFunctionCallExp) {
+    const auto& fn = e->AsFunctionCallExpression();
+    if (IdentifierEquals(fn.FuncName(), "bignumeric") ||
+        IdentifierEquals(fn.FuncName(), "bigdecimal") ||
+        IdentifierEquals(fn.FuncName(), "parse_bignumeric")) {
+      return true;
+    }
+    if (IdentifierEquals(fn.FuncName(), "collate") && !fn.Args().empty()) {
+      return ExprProducesBigNumeric(fn.Args()[0], sc, depth + 1);
+    }
+  }
+  const Exprs kids = ExpressionChildren(e);
+  if (kids.empty()) {
+    return ContainsParameterSlot(e);
+  }
+  for (const Expr& ch : kids) {
+    if (!ch) {
+      continue;
+    }
+    try {
+      const TT ct = ch->ResultType(sc).GetType();
+      if (ct == TT::kNumeric && ExprProducesBigNumeric(ch, sc, depth + 1)) {
+        return true;
+      }
+    } catch (const std::exception&) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // Fail-closed static resolution of an aggregate child expression's ValueType.
-// Returns `std::nullopt` whenever unresolved so compact-state discounts are
-// never granted speculatively.
+// Returns `std::nullopt` whenever unresolved, BOOL, VECTOR, or BIGNUMERIC so
+// compact-state discounts are never granted speculatively.
 std::optional<VT> TryResolveAggChildValueType(
     const Expr& e, const Schema& sc,  // NOLINT(misc-no-recursion)
     size_t depth = 0) {
@@ -9583,7 +9667,8 @@ std::optional<VT> TryResolveAggChildValueType(
   }
   if (e->Type() == TT::kColumnValue) {
     const Column* col = FindCol(sc, AsCol(e));
-    if (col == nullptr || col->IsVector()) {
+    if (col == nullptr || col->IsVector() || col->IsBool() ||
+        IsBigNumericColumn(*col)) {
       return std::nullopt;
     }
     return col->Type();
@@ -9593,10 +9678,18 @@ std::optional<VT> TryResolveAggChildValueType(
     if (v.IsNull()) {
       return VT::kNull;
     }
-    if (v.IsVector()) {
+    if (v.IsVector() ||
+        (v.type == VT::kNumeric &&
+         v.value.numeric_value.Scale() > Numeric128::kMaxNumericScale)) {
       return std::nullopt;
     }
     return v.type;
+  }
+  if (e->Type() == TT::kCastExp) {
+    const std::string& tgt = e->AsCastExpression().TargetTypeName();
+    if (IsBigNumericSqlTypeName(tgt) || IsBoolSqlTypeName(tgt)) {
+      return std::nullopt;
+    }
   }
   if (e->Type() == TT::kFunctionCallExp) {
     const auto& fn = e->AsFunctionCallExpression();
@@ -9612,7 +9705,9 @@ std::optional<VT> TryResolveAggChildValueType(
       case TT::kDouble:
         return VT::kDouble;
       case TT::kNumeric:
-        return VT::kNumeric;
+        return ExprProducesBigNumeric(e, sc, depth)
+                   ? std::nullopt
+                   : std::optional<VT>(VT::kNumeric);
       case TT::kDate:
         return VT::kDate;
       case TT::kTime:
@@ -9647,7 +9742,7 @@ bool IsCompactAggregateExpr(const AggregateExpression& ag, size_t num_gkeys,
       at == AggregationType::kMax;
   if (num_gkeys > 16 || !is_compact_kind || ag.Distinct() ||
       ag.HasWhereFilter() || ag.NeedsGroupContext() || ag.HasInnerGroupBy() ||
-      ag.ArrayElementSqlType() == "BIGNUMERIC") {
+      IsBigNumericSqlTypeName(ag.ArrayElementSqlType())) {
     return false;
   }
   const bool simple_raw =

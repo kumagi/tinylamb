@@ -28,6 +28,7 @@
 #include "expression/aggregate_expression.hpp"
 #include "expression/array_expression.hpp"
 #include "expression/binary_expression.hpp"
+#include "expression/cast_expression.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/data_chunk.hpp"
@@ -13096,6 +13097,160 @@ TEST_F(ImplementationRulesTest, FreeJoinDerivedAtomIgnoresUntaggedJoinLpBound) {
   EXPECT_EQ(qfj.Atoms()[1].source_group, std::optional<size_t>{42});
   EXPECT_EQ(qfj.Atoms()[2].source_group, std::optional<size_t>{43});
   EXPECT_EQ(qfj.Atoms()[3].source_group, std::optional<size_t>{44});
+
+  ASSERT_SUCCESS(tx.Abort());
+}
+
+TEST_F(ImplementationRulesTest,
+       CompactAggRejectsBoolColumnsAndBigNumericExpressions) {
+  const std::string sfx = RandomString(8);
+  TransactionContext tx = db_->BeginContext();
+  Column flag_col("flag", ValueType::kInt64);
+  flag_col.SetBool(true);
+  Column num_col("num", ValueType::kNumeric);
+  num_col.SetDeclaredNumericKind(DeclaredNumericKind::kNumeric);
+  Column bn_col("bn", ValueType::kNumeric);
+  bn_col.SetDeclaredNumericKind(DeclaredNumericKind::kBigNumeric);
+  const Schema fact_sc(
+      "c2p9_f_" + sfx,
+      {Column("dim_id", ValueType::kInt64, Constraint(Constraint::kNotNull)),
+       flag_col, num_col, bn_col,
+       Column("val", ValueType::kInt64, Constraint(Constraint::kNotNull))});
+  const Schema dim_sc(
+      "c2p9_d_" + sfx,
+      {Column("id", ValueType::kInt64, Constraint(Constraint::kPrimaryKey)),
+       Column("cat", ValueType::kVarChar)});
+  ASSERT_SUCCESS(db_->CreateTable(tx, fact_sc).GetStatus());
+  ASSERT_SUCCESS(db_->CreateTable(tx, dim_sc).GetStatus());
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, ft,
+                        tx.GetTable("c2p9_f_" + sfx));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, dt,
+                        tx.GetTable("c2p9_d_" + sfx));
+
+  auto mk_st = [](const Schema& sc, size_t rows, size_t ndv) {
+    TableStatistics ts(sc);
+    std::vector<ColumnStats> cols;
+    cols.reserve(sc.ColumnCount());
+    for (size_t i = 0; i < sc.ColumnCount(); ++i) {
+      cols.push_back(ColumnStats::FromRawParts(sc.GetColumn(i).Type(), rows, 0,
+                                               ndv, {}, {}, {}, {}, 0.0));
+    }
+    ts.Assign(rows, std::move(cols));
+    return ts;
+  };
+  const Plan f_scan = std::make_shared<RelationRenamePlan>(
+      std::make_shared<FullScanPlan>(*ft, mk_st(fact_sc, 100000, 1000)), "f",
+      std::string(fact_sc.Name()));
+  const Plan d_scan = std::make_shared<RelationRenamePlan>(
+      std::make_shared<FullScanPlan>(*dt, mk_st(dim_sc, 1000, 1000)), "d",
+      std::string(dim_sc.Name()));
+  const Plan hj_mem = std::make_shared<ProductPlan>(
+      f_scan, std::vector<ColumnName>{ColumnName("f", "dim_id")}, d_scan,
+      std::vector<ColumnName>{ColumnName("d", "id")}, HashJoinMode::kInMemory,
+      JoinKind::kInner, size_t{100000});
+  const Plan hj_hyb = std::make_shared<ProductPlan>(
+      f_scan, std::vector<ColumnName>{ColumnName("f", "dim_id")}, d_scan,
+      std::vector<ColumnName>{ColumnName("d", "id")}, HashJoinMode::kHybrid,
+      JoinKind::kInner, size_t{100000});
+
+  auto agg_cost = [&](const Plan& child, const std::string& gcol,
+                      const Expression& agg_expr) {
+    Memo memo;
+    const GroupId gj = memo.Build({"f", "d"});
+    const GroupId ga = memo.EnsureDerivedGroup({"f", "d"}, "agg");
+    const Expression gk = ColumnValueExp(ColumnName("d", gcol));
+    LogicalExpression le{.operation = LogicalOperator::kAggregation,
+                         .children = {gj},
+                         .target_list = {NamedExpression("a", agg_expr)},
+                         .grouping_sets = {gk}};
+    RuleContext rctx;
+    rctx.effective_dop = 1;
+    rctx.operator_memory_budget_bytes = size_t{64} << 20;
+    const auto alts =
+        FindRule("aggregation")
+            .Apply(memo, ga, le,
+                   {BestPlan{
+                       .plan = child, .estimated_rows = 100000.0, .group = gj}},
+                   PhysicalProperties{}, rctx);
+    EXPECT_FALSE(alts.empty());
+    return alts.empty() ? -1.0 : alts[0].local_cost;
+  };
+  auto col = [](const std::string& n) {
+    return ColumnValueExp(ColumnName("f", n));
+  };
+  auto cast = [](Expression child, std::string tgt) -> Expression {
+    return std::make_shared<CastExpression>(std::move(child), std::move(tgt));
+  };
+
+  const Expression min_flag =
+      AggregateExpressionExp(AggregationType::kMin, col("flag"), false);
+  const Expression max_flag =
+      AggregateExpressionExp(AggregationType::kMax, col("flag"), false);
+  const Expression min_cast_bool = AggregateExpressionExp(
+      AggregationType::kMin, cast(col("val"), "BOOL"), false);
+  const Expression sum_bn_col =
+      AggregateExpressionExp(AggregationType::kSum, col("bn"), false);
+  const Expression sum_cast_bn = AggregateExpressionExp(
+      AggregationType::kSum, cast(col("num"), "BIGNUMERIC"), false);
+  const Expression sum_cast_bn_param = AggregateExpressionExp(
+      AggregationType::kSum, cast(col("val"), " bignumeric (50, 12) "), false);
+  const Expression sum_cast_bigdec = AggregateExpressionExp(
+      AggregationType::kSum, cast(col("val"), "BIGDECIMAL"), false);
+  const Expression sum_bn_add = AggregateExpressionExp(
+      AggregationType::kSum,
+      BinaryExpressionExp(col("bn"), BinaryOperation::kAdd, col("num")), false);
+  const Expression sum_coalesce_bn = AggregateExpressionExp(
+      AggregationType::kSum,
+      FunctionCallExp("coalesce", {col("bn"), col("num")}), false);
+  const Expression sum_bn_const = AggregateExpressionExp(
+      AggregationType::kSum,
+      ConstantValueExp(Value::Numeric(Numeric128::FromInt64(1, 12))), false);
+  auto partial_bigdec = std::make_shared<AggregateExpression>(
+      AggregationType::kSum, col("val"), false);
+  partial_bigdec->SetPartialMode(PartialAggMode::kPartial);
+  partial_bigdec->SetArrayElementSqlType("BIGDECIMAL(40, 10)");
+
+  for (const std::string& gk : {std::string("id"), std::string("cat")}) {
+    EXPECT_DOUBLE_EQ(agg_cost(hj_mem, gk, min_flag),
+                     agg_cost(hj_hyb, gk, min_flag));
+    EXPECT_DOUBLE_EQ(agg_cost(hj_mem, gk, max_flag),
+                     agg_cost(hj_hyb, gk, max_flag));
+    EXPECT_DOUBLE_EQ(agg_cost(hj_mem, gk, min_cast_bool),
+                     agg_cost(hj_hyb, gk, min_cast_bool));
+    EXPECT_DOUBLE_EQ(agg_cost(hj_mem, gk, sum_bn_col),
+                     agg_cost(hj_hyb, gk, sum_bn_col));
+    EXPECT_DOUBLE_EQ(agg_cost(hj_mem, gk, sum_cast_bn),
+                     agg_cost(hj_hyb, gk, sum_cast_bn));
+    EXPECT_DOUBLE_EQ(agg_cost(hj_mem, gk, sum_cast_bn_param),
+                     agg_cost(hj_hyb, gk, sum_cast_bn_param));
+    EXPECT_DOUBLE_EQ(agg_cost(hj_mem, gk, sum_cast_bigdec),
+                     agg_cost(hj_hyb, gk, sum_cast_bigdec));
+    EXPECT_DOUBLE_EQ(agg_cost(hj_mem, gk, sum_bn_add),
+                     agg_cost(hj_hyb, gk, sum_bn_add));
+    EXPECT_DOUBLE_EQ(agg_cost(hj_mem, gk, sum_coalesce_bn),
+                     agg_cost(hj_hyb, gk, sum_coalesce_bn));
+    EXPECT_DOUBLE_EQ(agg_cost(hj_mem, gk, sum_bn_const),
+                     agg_cost(hj_hyb, gk, sum_bn_const));
+    EXPECT_DOUBLE_EQ(agg_cost(hj_mem, gk, partial_bigdec),
+                     agg_cost(hj_hyb, gk, partial_bigdec));
+  }
+
+  // Admissible counterparts retain the compact GroupJoinFuse discount.
+  const Expression count_flag =
+      AggregateExpressionExp(AggregationType::kCount, col("flag"), false);
+  const Expression sum_num =
+      AggregateExpressionExp(AggregationType::kSum, col("num"), false);
+  const Expression sum_cast_num = AggregateExpressionExp(
+      AggregationType::kSum, cast(col("bn"), "NUMERIC"), false);
+  const Expression sum_cast_i64 = AggregateExpressionExp(
+      AggregationType::kSum, cast(col("bn"), "INT64"), false);
+  EXPECT_LT(agg_cost(hj_mem, "id", count_flag),
+            agg_cost(hj_hyb, "id", count_flag));
+  EXPECT_LT(agg_cost(hj_mem, "id", sum_num), agg_cost(hj_hyb, "id", sum_num));
+  EXPECT_LT(agg_cost(hj_mem, "id", sum_cast_num),
+            agg_cost(hj_hyb, "id", sum_cast_num));
+  EXPECT_LT(agg_cost(hj_mem, "id", sum_cast_i64),
+            agg_cost(hj_hyb, "id", sum_cast_i64));
 
   ASSERT_SUCCESS(tx.Abort());
 }
