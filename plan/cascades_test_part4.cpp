@@ -12540,4 +12540,132 @@ TEST(CascadesTest, ParentRawRowsIgnoresChildFeedbackAndUnwrapsSelection) {
   db->DeleteAll();
 }
 
+TEST(CascadesTest, SolveJoinOrderLeadIndexPrefersMeasuredOverUnmeasured) {
+  auto db = Database::Create("dp_lead_meas_" + RandomString()).MoveValue();
+  const Schema lsc(
+      "l", {Column("k", ValueType::kInt64), Column("k2", ValueType::kInt64)});
+  const Schema rsc(
+      "r", {Column("k", ValueType::kInt64), Column("k2", ValueType::kInt64),
+            Column("v", ValueType::kInt64)});
+  TransactionContext ctx = db->BeginContext();
+  ASSERT_TRUE(db->CreateTable(ctx, lsc).HasValue());
+  ASSERT_TRUE(db->CreateTable(ctx, rsc).HasValue());
+  ASSERT_SUCCESS(
+      db->CreateIndex(ctx, "r", IndexSchema("idx_r_k_first", {0}, {})));
+  ASSERT_SUCCESS(
+      db->CreateIndex(ctx, "r", IndexSchema("idx_r_k_second", {0, 2}, {})));
+  ASSERT_SUCCESS(db->CreateIndex(ctx, "r", IndexSchema("idx_r_k2", {1}, {})));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tl, ctx.GetTable("l"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tr, ctx.GetTable("r"));
+  ASSERT_SUCCESS(ctx.PreCommit());
+
+  const auto make_stats = [](const Schema& sc, size_t rows,
+                             std::vector<IndexStats> idx_stats) {
+    auto st = std::make_shared<TableStatistics>(sc);
+    std::vector<ColumnStats> cs;
+    for (size_t i = 0; i < sc.ColumnCount(); ++i) {
+      cs.push_back(ColumnStats::FromRawParts(ValueType::kInt64, rows, 0, rows,
+                                             {}, {}, {}, {}, 0.0));
+    }
+    st->Assign(rows, std::move(cs), 0, true);
+    if (!idx_stats.empty()) {
+      st->SetIndexStats(std::move(idx_stats));
+    }
+    return st;
+  };
+  const auto make_is = [](std::string name, uint64_t leaf_pages) {
+    IndexStats is;
+    is.index_name = std::move(name);
+    is.leaf_page_count = leaf_pages;
+    is.entry_count = 1000000;
+    return is;
+  };
+
+  auto run = [&](std::vector<IndexStats> r_idx_stats, bool two_edges) {
+    Memo m;
+    m.SetTableSchemas({{"l", lsc}, {"r", rsc}});
+    m.SetRelationRows({{"l", 10.0}, {"r", 1000000.0}});
+    const Expression eq_k = BinaryExpressionExp(
+        ColumnValueExp("l.k"), BinaryOperation::kEquals, ColumnValueExp("r.k"));
+    const Expression eq_k2 =
+        BinaryExpressionExp(ColumnValueExp("l.k2"), BinaryOperation::kEquals,
+                            ColumnValueExp("r.k2"));
+    std::vector<ConjunctInfo> conjs{{eq_k, {"l", "r"}}};
+    if (two_edges) {
+      conjs.push_back({eq_k2, {"l", "r"}});
+    }
+    EXPECT_TRUE(m.TryBuild({"l", "r"}, conjs).HasValue());
+    m.SetJoinCardinalityCallback(
+        [](const join_order::JoinCardinalityInput&) { return 1000.0; });
+    RuleContext rc;
+    rc.tables = {{"l", tl}, {"r", tr}};
+    rc.statistics = {{"l", make_stats(lsc, 10, {})},
+                     {"r", make_stats(rsc, 1000000, std::move(r_idx_stats))}};
+    m.SetActiveRuleContext(&rc);
+    const auto res = m.SolveJoinOrder({"l", "r"}, 1000);
+    m.SetActiveRuleContext(nullptr);
+    EXPECT_NE(res.root, nullptr);
+    return res.root ? res.root->cost : -1.0;
+  };
+
+  const double unmeasured_cost = run({}, /*two_edges=*/false);
+  const double measured_first =
+      run({make_is("idx_r_k_first", 50000)}, /*two_edges=*/false);
+  const double measured_second =
+      run({make_is("idx_r_k_second", 50000)}, /*two_edges=*/false);
+  const double both_measured =
+      run({make_is("idx_r_k_first", 50000), make_is("idx_r_k_second", 10000)},
+          /*two_edges=*/false);
+  const double smaller_only =
+      run({make_is("idx_r_k_second", 10000)}, /*two_edges=*/false);
+  const double two_edge_mixed =
+      run({make_is("idx_r_k_first", 50000)}, /*two_edges=*/true);
+
+  EXPECT_GT(measured_first, unmeasured_cost);
+  EXPECT_DOUBLE_EQ(measured_first, measured_second);
+  EXPECT_DOUBLE_EQ(both_measured, smaller_only);
+  EXPECT_LT(both_measured, measured_first);
+  EXPECT_DOUBLE_EQ(two_edge_mixed, measured_first);
+
+  // Also exercise `consider_meta` across two distinct CdcEdge probes (one
+  // measured, one unmeasured) on the same join cut.
+  {
+    Memo m;
+    m.SetTableSchemas({{"l", lsc}, {"r", rsc}});
+    m.SetRelationRows({{"l", 10.0}, {"r", 1000000.0}});
+    ASSERT_TRUE(m.TryBuild({"l", "r"}, {}).HasValue());
+    m.SetJoinCardinalityCallback(
+        [](const join_order::JoinCardinalityInput&) { return 1000.0; });
+    const plan_ir::RelBitSet both =
+        plan_ir::RelBitSet::Single(0).Union(plan_ir::RelBitSet::Single(1));
+    std::vector<join_order::CdcEdge> edges{
+        {.pred_id = 0,
+         .kind = JoinKind::kInner,
+         .ses = both,
+         .tes = both,
+         .left = plan_ir::RelBitSet::Single(0),
+         .right = plan_ir::RelBitSet::Single(1),
+         .selectivity = 1e-6}};
+    std::vector<Expression> preds{BinaryExpressionExp(
+        BinaryExpressionExp(ColumnValueExp("l.k"), BinaryOperation::kEquals,
+                            ColumnValueExp("r.k")),
+        BinaryOperation::kAnd,
+        BinaryExpressionExp(ColumnValueExp("l.k2"), BinaryOperation::kEquals,
+                            ColumnValueExp("r.k2")))};
+    RuleContext rc;
+    rc.tables = {{"l", tl}, {"r", tr}};
+    rc.statistics = {
+        {"l", make_stats(lsc, 10, {})},
+        {"r", make_stats(rsc, 1000000, {make_is("idx_r_k_first", 50000)})}};
+    m.SetActiveRuleContext(&rc);
+    const auto res = m.SolveJoinOrder({"l", "r"}, 1000, &edges, nullptr, {},
+                                      nullptr, nullptr, &preds);
+    m.SetActiveRuleContext(nullptr);
+    ASSERT_NE(res.root, nullptr);
+    EXPECT_DOUBLE_EQ(res.root->cost, measured_first);
+  }
+
+  db->DeleteAll();
+}
+
 }  // namespace tinylamb::cascades

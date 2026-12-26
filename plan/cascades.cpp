@@ -5310,6 +5310,24 @@ join_order::RelDpHypResult Memo::SolveJoinOrder(
   struct LeadIndexInfo {
     double leaf_pages{0.0};
     double bloat{1.0};
+
+    [[nodiscard]] static bool IsBetter(const LeadIndexInfo& cand,
+                                       const LeadIndexInfo& cur) noexcept {
+      const bool cand_measured =
+          std::isfinite(cand.leaf_pages) && cand.leaf_pages > 0.0;
+      const bool cur_measured =
+          std::isfinite(cur.leaf_pages) && cur.leaf_pages > 0.0;
+      if (cand_measured != cur_measured) {
+        return cand_measured;
+      }
+      if (!cand_measured) {
+        return false;
+      }
+      const double cand_cost = cand.leaf_pages * cand.bloat;
+      const double cur_cost = cur.leaf_pages * cur.bloat;
+      return std::isfinite(cand_cost) &&
+             (!std::isfinite(cur_cost) || cand_cost < cur_cost);
+    }
   };
   struct EdgeIndexProbe {
     size_t inner_leaf{0};
@@ -5321,8 +5339,7 @@ join_order::RelDpHypResult Memo::SolveJoinOrder(
                                   size_t outer_leaf,
                                   const LeadIndexInfo& cand) {
     const auto [it, ins] = map.try_emplace(outer_leaf, cand);
-    if (!ins && (cand.leaf_pages * cand.bloat) <
-                    (it->second.leaf_pages * it->second.bloat)) {
+    if (!ins && LeadIndexInfo::IsBetter(cand, it->second)) {
       it->second = cand;
     }
   };
@@ -5404,8 +5421,7 @@ join_order::RelDpHypResult Memo::SolveJoinOrder(
               AsciiToLower(tsc.GetColumn(idx.sc_.key_[0]).Name().name);
           const LeadIndexInfo meta = lookup_idx_meta(idx);
           const auto [lit, ins] = lead_keys[i].try_emplace(klow, meta);
-          if (!ins && (meta.leaf_pages * meta.bloat) <
-                          (lit->second.leaf_pages * lit->second.bloat)) {
+          if (!ins && LeadIndexInfo::IsBetter(meta, lit->second)) {
             lit->second = meta;
           }
         }
@@ -5679,8 +5695,7 @@ join_order::RelDpHypResult Memo::SolveJoinOrder(
         bool matched = false;
         LeadIndexInfo best_meta{};
         const auto consider_meta = [&](const LeadIndexInfo& m) {
-          if (!matched || (m.leaf_pages * m.bloat) <
-                              (best_meta.leaf_pages * best_meta.bloat)) {
+          if (!matched || LeadIndexInfo::IsBetter(m, best_meta)) {
             best_meta = m;
             matched = true;
           }
