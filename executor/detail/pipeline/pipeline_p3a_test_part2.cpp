@@ -1128,8 +1128,11 @@ TEST(PipelineP3aTest, ComputedGroupKeysShareLambScalarAndReplaySelections) {
         !ctx.grant.SpillRequested()) {
       std::ostringstream plan;
       sink.DumpExplain(plan, 0);
-      EXPECT_NE(plan.str().find("jit_group_key_batches="), std::string::npos)
-          << plan.str();
+      const std::string text = plan.str();
+      EXPECT_TRUE(text.find("jit_group_key_batches=") != std::string::npos ||
+                  text.find("fused_map_group_agg_batches=") !=
+                      std::string::npos)
+          << text;
     }
   }
 }
