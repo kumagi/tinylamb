@@ -1392,4 +1392,154 @@ TEST_F(UnnestJoinRoutingTest, HiddenSortColumnsKeepRepeatedOutputNames) {
   EXPECT_EQ(engine.ResultColumnNames(), (std::vector<std::string>{"q", "q"}));
 }
 
+class RepeatedColumnTest : public IntegerRowsTest {
+ protected:
+  void SetUp() override {
+    SqlDmlPathsCoverageTest::SetUp();
+    if (IsSkipped()) {
+      return;
+    }
+    Query("CREATE TABLE a (id INT64, v INT64, arr ARRAY<INT64>)");
+    Query("INSERT INTO a VALUES (1, 10, [5, 6])");
+    Query("CREATE TABLE b (id INT64, v INT64)");
+    Query("INSERT INTO b VALUES (1, 20)");
+  }
+};
+
+TEST_F(RepeatedColumnTest, StarKeepsEveryColumnOfDerivedTables) {
+  ExpectAll({
+      {"SELECT * FROM (SELECT 1 AS x, 2 AS x)", "1,2"},
+      {"SELECT s.* FROM (SELECT 1 AS x, 2 AS X, 3 AS x) AS s", "1,2,3"},
+      {"SELECT *, 9 FROM (SELECT 1 AS x, 2 AS x, 3 AS `x$2`)", "1,2,3,9"},
+      {"SELECT DISTINCT * FROM (SELECT 1 AS x, 2 AS x)", "1,2"},
+      {"SELECT * FROM (SELECT 1 AS x, 2 AS x) ORDER BY 2 LIMIT 1", "1,2"},
+      {"SELECT * FROM (SELECT * FROM (SELECT 1 AS x, 2 AS x))", "1,2"},
+      {"SELECT * FROM (SELECT 1 AS x, 2 AS x UNION ALL SELECT 3, 4) "
+       "ORDER BY 1",
+       "1,2;3,4"},
+      {"SELECT * FROM ((SELECT 1 AS x, 2 AS x LIMIT 1) UNION ALL SELECT 3, 4) "
+       "ORDER BY 1",
+       "1,2;3,4"},
+      {"SELECT * FROM (SELECT a.id, a.v, b.id, b.v FROM a JOIN b "
+       "ON a.id = b.id)",
+       "1,10,1,20"},
+      {"SELECT * FROM (SELECT * EXCEPT (arr) FROM a JOIN b ON a.id = b.id)",
+       "1,10,1,20"},
+      {"SELECT * FROM (SELECT a.* EXCEPT (arr), b.* FROM a, b)", "1,10,1,20"},
+      {"SELECT * FROM (SELECT b.*, c.* FROM a JOIN b USING (id) "
+       "JOIN (SELECT 1 AS id, 30 AS v) AS c USING (id))",
+       "1,20,1,30"},
+      {"SELECT * FROM (SELECT * FROM b JOIN (SELECT 1 AS id, 30 AS v) AS c "
+       "USING (id))",
+       "1,20,30"},
+      {"SELECT * FROM (SELECT v, COUNT(*) AS v FROM b GROUP BY v)", "20,1"},
+      {"SELECT * FROM (SELECT 1 AS x, 2 AS x), (SELECT 3 AS x)", "1,2,3"},
+      {"SELECT q.* FROM b JOIN (SELECT 1 AS x, 2 AS x, 1 AS id) AS q "
+       "ON q.id = b.id",
+       "1,2,1"},
+      {"SELECT * FROM (SELECT 1 AS x, 2 AS x), UNNEST([5, 6]) AS u ORDER BY u",
+       "1,2,5;1,2,6"},
+      {"SELECT * FROM (SELECT a.id, b.id, x FROM a, b, UNNEST(a.arr) AS x) "
+       "ORDER BY x",
+       "1,1,5;1,1,6"},
+      {"SELECT * FROM (SELECT a.v, b.v FROM a, b, UNNEST(a.arr) AS x) "
+       "ORDER BY 1",
+       "10,20;10,20"},
+      {"SELECT b.id, l.* FROM b, LATERAL (SELECT b.id AS x, b.v AS x) AS l",
+       "1,1,20"},
+      {"SELECT *, ROW_NUMBER() OVER (ORDER BY y) FROM "
+       "(SELECT 1 AS x, 2 AS x, 3 AS y)",
+       "1,2,3,1"},
+  });
+}
+
+TEST_F(RepeatedColumnTest, StarModifiersApplyToEveryColumnOfTheName) {
+  ExpectAll({
+      {"SELECT * EXCEPT (x) FROM (SELECT 1 AS x, 2 AS x, 3 AS y)", "3"},
+      {"SELECT * EXCEPT (y) FROM (SELECT 1 AS x, 2 AS x, 3 AS y)", "1,2"},
+      {"SELECT * REPLACE (7 AS x) FROM (SELECT 1 AS x, 2 AS x, 3 AS y)",
+       "7,7,3"},
+      {"SELECT * REPLACE (y + 1 AS y) FROM (SELECT 1 AS x, 2 AS x, 3 AS y)",
+       "1,2,4"},
+      {"SELECT s.* EXCEPT (y) FROM (SELECT 1 AS x, 2 AS x, 3 AS y) AS s, b",
+       "1,2"},
+  });
+  EXPECT_NE(ErrorOf("SELECT * EXCEPT (z) FROM (SELECT 1 AS x, 2 AS x)")
+                .find("star modifier"),
+            std::string::npos);
+}
+
+TEST_F(RepeatedColumnTest, StarKeepsEveryColumnOfCtesAndViews) {
+  Query("CREATE VIEW w AS SELECT a.v, b.v FROM a JOIN b ON a.id = b.id");
+  ExpectAll({
+      {"WITH c AS (SELECT 1 AS x, 2 AS x) SELECT * FROM c", "1,2"},
+      {"WITH c AS (SELECT 1 AS x, 2 AS x) SELECT c.*, e.* FROM c, c AS e",
+       "1,2,1,2"},
+      {"WITH c AS (SELECT 1 AS x, 2 AS x), e AS (SELECT * FROM c) "
+       "SELECT * FROM e UNION ALL SELECT * FROM c",
+       "1,2;1,2"},
+      {"WITH c AS (SELECT 1 AS x, 2 AS x) "
+       "SELECT * FROM b, UNNEST([7]) AS u, c",
+       "1,20,7,1,2"},
+      {"WITH RECURSIVE r AS (SELECT 1 AS x, 2 AS x UNION ALL "
+       "SELECT 3, 4 FROM r WHERE FALSE) SELECT * FROM r",
+       "1,2"},
+      {"WITH RECURSIVE r AS (SELECT 1 AS n, 5 AS n, 1 AS i UNION ALL "
+       "SELECT 2, 6, i + 1 FROM r WHERE i < 2) SELECT * FROM r ORDER BY i",
+       "1,5,1;2,6,2"},
+      {"SELECT * FROM w", "10,20"},
+      {"SELECT (SELECT MAX(z) FROM (SELECT * FROM "
+       "(SELECT 1 AS x, 2 AS x, b.v AS z))) FROM b",
+       "20"},
+  });
+}
+
+TEST_F(RepeatedColumnTest, NamingARepeatedColumnIsAmbiguous) {
+  ExpectAll({
+      // Other columns of the relation, and other relations, stay reachable.
+      {"SELECT s.y FROM (SELECT 1 AS x, 2 AS x, 3 AS y) AS s WHERE y = 3", "3"},
+      {"SELECT y AS x FROM (SELECT 1 AS x, 2 AS x, 3 AS y) ORDER BY x", "3"},
+      {"SELECT (SELECT x FROM (SELECT 7 AS x)) FROM (SELECT 1 AS x, 2 AS x)",
+       "7"},
+      {"SELECT (SELECT s.x FROM (SELECT 7 AS x) AS s) "
+       "FROM (SELECT 1 AS x, 2 AS x) AS s",
+       "7"},
+  });
+  for (const std::string& sql : {
+           "SELECT x FROM (SELECT 1 AS x, 2 AS x)",
+           "SELECT s.x FROM (SELECT 1 AS x, 2 AS x) AS s",
+           "SELECT 1 FROM (SELECT 1 AS x, 2 AS x) AS s WHERE s.x = 1",
+           "SELECT 1 FROM b JOIN (SELECT 1 AS x, 2 AS x) AS s ON s.x = b.id",
+           "SELECT *, s.x FROM (SELECT 1 AS x, 2 AS x) AS s",
+           "SELECT * FROM (SELECT 1 AS x, 2 AS x) ORDER BY x",
+           "WITH c AS (SELECT 1 AS x, 2 AS x) SELECT c.x FROM c",
+           "SELECT (SELECT s.x) FROM (SELECT 1 AS x, 2 AS x) AS s",
+           "SELECT id FROM (SELECT a.id, b.id FROM a, b)",
+           "SELECT * FROM (SELECT * FROM b JOIN b AS c ON b.id = c.id "
+           "ORDER BY id LIMIT 1)",
+       }) {
+    EXPECT_NE(ErrorOf(sql).find("ambiguous"), std::string::npos)
+        << sql << ": " << ErrorOf(sql);
+  }
+}
+
+TEST_F(RepeatedColumnTest, ResultColumnsKeepTheWrittenNames) {
+  using Names = std::vector<std::string>;
+  SqlEngine engine(*database_);
+  for (const auto& [sql, names] : std::vector<std::pair<std::string, Names>>{
+           {"SELECT * FROM (SELECT 1 AS x, 2 AS x)", {"x", "x"}},
+           {"SELECT * EXCEPT (y) FROM (SELECT 1 AS x, 2 AS x, 3 AS y)",
+            {"x", "x"}},
+           {"SELECT * FROM (SELECT * FROM (SELECT 1 AS x, 2 AS x)), "
+            "UNNEST([1]) AS u",
+            {"x", "x", "u"}},
+           {"WITH c AS (SELECT b.*, b.v + 1 AS v FROM b) SELECT *, 1 AS k "
+            "FROM c, b",
+            {"id", "v", "v", "id", "v", "k"}},
+       }) {
+    RunSql(&engine, context_.get(), sql);
+    EXPECT_EQ(engine.ResultColumnNames(), names) << sql;
+  }
+}
+
 }  // namespace tinylamb

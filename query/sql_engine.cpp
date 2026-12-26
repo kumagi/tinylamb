@@ -14,12 +14,14 @@
 #include <exception>
 #include <functional>
 #include <iostream>
+#include <iterator>
 #include <limits>
 #include <list>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <ostream>
+#include <ranges>
 #include <ratio>
 #include <span>
 #include <sstream>
@@ -9847,6 +9849,684 @@ Schema UnnestStarSchema(const SelSrc& src, const Schema& shape,
   }
   return {rel, std::move(cols)};
 }
+
+// A relation resolves its columns by name, so every `*` over a derived table or
+// CTE that repeats a name would read the first such column again. Separate them
+// before planning: the body gives the later ones internal names, and each star
+// that reads one is spelled out under the written names. Naming a repeated
+// column is ambiguous.
+class RepeatedColumnSeparator {
+ public:
+  RepeatedColumnSeparator(TxnCtx& ctx, uint64_t catalog_id,
+                          const unordered_map<string, Plan>& inherited_ctes)
+      : ctx_(ctx), catalog_id_(catalog_id), inherited_ctes_(inherited_ctes) {}
+
+  // Returns whether `root` changed.
+  StatusOr<bool> Run(SelStmt* root) {
+    if (!HasNamedQuery(*root)) {
+      return false;
+    }
+    const bool changed = Visit(root, {}, nullptr, /*separate=*/false, nullptr);
+    if (!ambiguous_.empty()) {
+      return StatusError(SC::kAmbiguousQuery, "ambiguous column " + ambiguous_);
+    }
+    return changed;
+  }
+
+ private:
+  // The name a query sees and the one the planned relation resolves.
+  struct OutputColumn {
+    string name;
+    string slot;
+  };
+  // nullopt: only planning tells the columns.
+  using Columns = optional<vector<OutputColumn>>;
+  using CteScope = unordered_map<string, Columns>;
+  struct Relation {
+    string name;
+    string table;
+    Columns columns;
+    Schema schema;  // Of a base table, for the types of its columns.
+
+    [[nodiscard]] bool Separated() const {
+      return columns && rg::any_of(*columns, [](const OutputColumn& c) {
+               return c.name != c.slot;
+             });
+    }
+  };
+  // The FROM relations of a statement in text order, inside those of `outer`.
+  struct Frame {
+    vector<Relation> relations;
+    const Frame* outer{nullptr};
+
+    // The table name of an aliased relation answers unless it is an alias too.
+    [[nodiscard]] bool Covers(string_view qualifier, const Relation& r) const {
+      return EqCi(r.name, qualifier) ||
+             (!r.table.empty() && EqCi(r.table, qualifier) &&
+              rg::none_of(relations, [&](const Relation& other) {
+                return EqCi(other.name, qualifier);
+              }));
+    }
+  };
+  // Columns of a star; one without a name is `rel.*` of an unknown relation.
+  // nullopt: USING merges columns of such a relation.
+  using Star = optional<vector<NamedExpr>>;
+
+  // NOLINTNEXTLINE(misc-no-recursion)
+  static bool HasNamedQuery(const SelStmt& stmt) {
+    bool found = !stmt.WithQueries().empty();
+    const auto visit_expr = [&](const Expr& e) {
+      sr::VisitExpressionQueryNodes(
+          e, [&](const SelStmt* q) { found = found || HasNamedQuery(*q); });
+    };
+    sr::ForEachSource(stmt.Sources(), [&](const SelSrc& s) {
+      found = found || s.query != nullptr;
+      visit_expr(s.join_condition);
+      visit_expr(s.unnest);
+    });
+    sr::VisitStatementClauses(stmt, visit_expr);
+    for (const auto& branch : stmt.UnionAll()) {
+      found = found || (branch && HasNamedQuery(*branch));
+    }
+    return found;
+  }
+
+  static string OutputName(const NamedExpr& item) {
+    const string name = sr::ExplicitOrColumnOutputName(item);
+    return name.empty() && item.expression ? item.expression->ToString() : name;
+  }
+
+  static size_t CountNamed(const vector<string>& names, string_view name) {
+    return static_cast<size_t>(
+        rg::count_if(names, [&](const string& n) { return EqCi(n, name); }));
+  }
+
+  void CheckReference(const CN& c, const Frame& innermost,
+                      const vector<NamedExpr>* outputs) {
+    for (const Frame* frame = &innermost; frame != nullptr;
+         frame = frame->outer) {
+      bool visible = false;
+      for (const Relation& r : frame->relations) {
+        if (!c.schema.empty() && !frame->Covers(c.schema, r)) {
+          continue;
+        }
+        visible |= !c.schema.empty() || !r.columns;
+        const auto uses =
+            !r.columns ? 0 : rg::count_if(*r.columns, [&](const auto& column) {
+              return EqCi(column.name, c.name);
+            });
+        visible |= uses > 0;
+        if (uses > 1 && (!c.schema.empty() || outputs == nullptr ||
+                         !FindSelectAlias(*outputs, c.name))) {
+          ambiguous_ = c.ToString();
+        }
+      }
+      if (visible) {
+        return;
+      }
+      outputs = nullptr;
+    }
+  }
+
+  // Checks the references of `e` and visits its subqueries. `outputs`, if any,
+  // are SELECT items whose aliases a bare name may mean.
+  bool VisitExpr(Expr* e, const CteScope& ctes,  // NOLINT(misc-no-recursion)
+                 const Frame& frame,
+                 const vector<NamedExpr>* outputs = nullptr) {
+    const Expr before = *e;
+    *e = MapExpression(
+        before, [](const Expr&) { return true; },
+        [&](const Expr& n) -> Expr {  // NOLINT(misc-no-recursion)
+          if (IsCol(n) && AsCol(n).name != "*") {
+            CheckReference(AsCol(n), frame, outputs);
+          }
+          if (n->Type() != TT::kQueryExp) {
+            return n;
+          }
+          const auto& q = n->AsQueryExpression();
+          shared_ptr<SelStmt> body = q.Query();
+          if (!VisitChild(&body, ctes, &frame, /*separate=*/false, nullptr)) {
+            return n;
+          }
+          Expr test = q.Test();
+          (void)VisitExpr(&test, ctes, frame, outputs);
+          auto copy = make_shared<QueryExpression>(
+              std::move(body), std::move(test), q.Exists(), q.Negated(), q.Op(),
+              q.Mode());
+          copy->SetArrayResult(q.ArrayResult());
+          copy->SetArrayElementSqlType(q.ArrayElementSqlType());
+          return copy;
+        });
+    return *e != before;
+  }
+
+  bool VisitChild(shared_ptr<SelStmt>* stmt,  // NOLINT(misc-no-recursion)
+                  const CteScope& ctes, const Frame* outer, bool separate,
+                  Columns* out) {
+    if (!*stmt) {
+      return false;
+    }
+    auto copy = make_shared<SelStmt>(**stmt);
+    if (!Visit(copy.get(), ctes, outer, separate, out)) {
+      return false;
+    }
+    *stmt = std::move(copy);
+    return true;
+  }
+
+  [[nodiscard]] bool IsValueTable(const SelStmt& body) const {
+    return IsScalarValueTableSelect(body) ||
+           !ExtractProtoValueTableTypeFromSelect(body, catalog_id_).empty();
+  }
+
+  bool VisitCtes(SelStmt* stmt, CteScope* ctes,  // NOLINT(misc-no-recursion)
+                 const Frame* outer) {
+    const SelStmt written = *stmt;
+    vector<pair<string, shared_ptr<SelStmt>>> bodies;
+    bool changed = false;
+    for (const string& name : written.WithQueryOrder()) {
+      const auto it = written.WithQueries().find(name);
+      if (it == written.WithQueries().end()) {
+        continue;
+      }
+      if (written.IsRecursiveWith(name)) {
+        (*ctes)[AsciiToLower(name)] = nullopt;
+      }
+      auto body = it->second;
+      Columns columns;
+      changed |= VisitChild(&body, *ctes, outer, /*separate=*/true, &columns);
+      if (body && IsValueTable(*body)) {
+        columns.reset();
+      }
+      if (const auto* depth = written.RecursiveDepthOf(name);
+          depth != nullptr && columns) {
+        columns->push_back({depth->column, depth->column});
+      }
+      (*ctes)[AsciiToLower(name)] = std::move(columns);
+      bodies.emplace_back(name, std::move(body));
+    }
+    if (!changed) {
+      return false;
+    }
+    stmt->ClearWithQueries();
+    for (auto& [name, body] : bodies) {
+      if (written.IsRecursiveWith(name)) {
+        stmt->AddRecursiveWithQuery(name, std::move(body));
+      } else {
+        stmt->AddWithQuery(name, std::move(body));
+      }
+      if (const auto* depth = written.RecursiveDepthOf(name)) {
+        stmt->SetRecursiveDepth(name, *depth);
+      }
+    }
+    return true;
+  }
+
+  static Columns NamesOf(const Schema& schema) {
+    vector<OutputColumn> columns;
+    columns.reserve(schema.ColumnCount());
+    for (size_t i = 0; i < schema.ColumnCount(); ++i) {
+      const string& name = schema.GetColumn(i).Name().name;
+      columns.push_back({name, name});
+    }
+    return columns;
+  }
+
+  void ResolveTable(const SelSrc& s, const CteScope& ctes, Relation* rel) {
+    if (s.vector_search.has_value() || s.table.find('.') != string::npos) {
+      return;
+    }
+    if (const auto cte = ctes.find(AsciiToLower(s.table)); cte != ctes.end()) {
+      rel->columns = cte->second;
+    } else if (const auto it = inherited_ctes_.find(s.table);
+               it != inherited_ctes_.end()) {
+      if (it->second) {
+        rel->columns = NamesOf(it->second->GetSchema());
+      }
+    } else if (!LookupProtoTypeForTable(catalog_id_, s.table)) {
+      if (const auto table = ctx_.GetTable(s.table); table.HasValue()) {
+        rel->schema = rd::QualifySchema(table.Value()->GetSchema(), rel->name);
+        rel->columns = NamesOf(rel->schema);
+      }
+    }
+  }
+
+  void ResolveUnnest(const SelSrc& s, const Frame& frame, Relation* rel) {
+    vector<Schema> inputs;
+    bool typed = !IsCol(s.unnest);
+    for (const Relation& r : frame.relations) {
+      typed = typed || FindColumnCi(r.schema, AsCol(s.unnest).name) != nullptr;
+      inputs.push_back(r.schema);
+    }
+    const vector<Column> fields = DeclaredElementFields(s.unnest, inputs);
+    // ExecuteUnnestSelect renames an unnamed UNNEST of structs.
+    if (typed && (fields.empty() || !IsUnnamedUnnest(s))) {
+      rel->columns =
+          NamesOf(UnnestStarSchema(s, DependentSourceSchema(s, ctx_), fields));
+    }
+  }
+
+  static bool Starred(const SelStmt& stmt, const SelSrc& s) {
+    return rg::any_of(stmt.SelectList(), [&](const NamedExpr& item) {
+      const Expr star = UnwrapValueTableStar(item.expression, false);
+      return IsStarColumn(star) &&
+             (AsCol(star).schema.empty() ||
+              SourceMatchesQualifier(s, AsCol(star).schema));
+    });
+  }
+
+  bool VisitRelation(const SelStmt& stmt,  // NOLINT(misc-no-recursion)
+                     SelSrc* s, const CteScope& ctes, Frame* frame) {
+    Relation rel{.name = s->unnest || s->is_lateral ? DependentSourceName(*s)
+                                                    : SourceEffectiveName(*s),
+                 .table = s->table,
+                 .columns = nullopt,
+                 .schema = {}};
+    bool changed = false;
+    if (s->unnest) {
+      changed = VisitExpr(&s->unnest, ctes, *frame);
+      ResolveUnnest(*s, *frame, &rel);
+    } else if (s->query) {
+      changed =
+          VisitChild(&s->query, ctes, s->is_lateral ? frame : frame->outer,
+                     Starred(stmt, *s), &rel.columns);
+      if (IsValueTable(*s->query)) {
+        rel.columns.reset();
+      }
+      if (s->alias.empty()) {
+        rel.name = "__tinylamb_repeated_" + to_string(next_alias_++);
+      }
+    } else {
+      ResolveTable(*s, ctes, &rel);
+    }
+    if (s->sample.has_value() && s->sample->with_weight) {
+      rel.columns.reset();
+    }
+    frame->relations.push_back(std::move(rel));
+    return changed;
+  }
+
+  static void AppendStar(const Relation& rel, vector<NamedExpr>* star) {
+    if (!rel.columns) {
+      star->emplace_back("", ColumnValueExp(CN(rel.name, "*")));
+      return;
+    }
+    for (const OutputColumn& c : *rel.columns) {
+      star->emplace_back(c.name, ColumnValueExp(CN(rel.name, c.slot)));
+    }
+  }
+
+  // Appends what joining `right` through `s` adds to a star.
+  static void JoinStar(const SelSrc& s, Star right, Star* star) {
+    if (!*star || !right) {
+      star->reset();
+      return;
+    }
+    vector<NamedExpr> merged;
+    const auto opaque = [](const NamedExpr& c) { return c.name.empty(); };
+    if (!s.using_columns.empty() &&
+        (rg::any_of(**star, opaque) || rg::any_of(*right, opaque))) {
+      star->reset();
+      return;
+    }
+    const auto take = [](vector<NamedExpr>* from, const string& name) -> Expr {
+      const auto it = rg::find_if(
+          *from, [&](const NamedExpr& c) { return EqCi(c.name, name); });
+      if (it == from->end()) {
+        return nullptr;
+      }
+      Expr value = it->expression;
+      from->erase(it);
+      return value;
+    };
+    for (const string& name : s.using_columns) {
+      const Expr l = take(&**star, name);
+      const Expr r = take(&*right, name);
+      if (!l || !r) {
+        star->reset();
+        return;
+      }
+      merged.emplace_back(name, s.join_type == JT::kRight ? r
+                                : s.join_type == JT::kFull
+                                    ? FunctionCallExp("COALESCE", {l, r})
+                                    : l);
+    }
+    merged.insert(merged.end(), (*star)->begin(), (*star)->end());
+    merged.insert(merged.end(), right->begin(), right->end());
+    *star = std::move(merged);
+  }
+
+  bool VisitSources(const SelStmt& stmt,  // NOLINT(misc-no-recursion)
+                    vector<SelSrc>* list, const CteScope& ctes, Frame* frame,
+                    Star* star) {
+    bool changed = false;
+    for (SelSrc& s : *list) {
+      Star right = vector<NamedExpr>{};
+      if (s.nested_sources.empty()) {
+        changed |= VisitRelation(stmt, &s, ctes, frame);
+        AppendStar(frame->relations.back(), &*right);
+      } else {
+        changed |= VisitSources(stmt, &s.nested_sources, ctes, frame, &right);
+      }
+      if (s.using_columns.empty()) {
+        changed |= VisitExpr(&s.join_condition, ctes, *frame);
+      }
+      JoinStar(s, std::move(right), star);
+    }
+    return changed;
+  }
+
+  // Expands `item`, a star with EXCEPT or REPLACE; nullopt if a relation it
+  // covers is unknown or a modifier names no column.
+  static Star ExpandModifiedStar(const NamedExpr& item, const string& qualifier,
+                                 const Frame& frame) {
+    vector<NamedExpr> out;
+    unordered_set<string> except, replace;
+    for (const Relation& rel : frame.relations) {
+      if (!qualifier.empty() && !frame.Covers(qualifier, rel)) {
+        continue;
+      }
+      if (!rel.columns) {
+        return nullopt;
+      }
+      // A modifier applies to every column of the name.
+      StarModifiers modifiers = *item.star_modifiers;
+      vector<Column> slots;
+      unordered_map<string, string> names;
+      for (const OutputColumn& c : *rel.columns) {
+        slots.emplace_back(c.slot);
+        names.emplace(c.slot, c.name);
+        if (c.slot == c.name) {
+          continue;
+        }
+        for (const string& target : item.star_modifiers->except_columns) {
+          const size_t dot = target.find('.');
+          const string prefix =
+              dot == kNpos ? string() : target.substr(0, dot + 1);
+          if (EqCi(string_view(target).substr(prefix.size()), c.name)) {
+            modifiers.except_columns.push_back(prefix + c.slot);
+          }
+        }
+        for (const StarReplaceItem& target :
+             item.star_modifiers->replace_items) {
+          if (EqCi(target.column, c.name)) {
+            modifiers.replace_items.push_back({c.slot, target.expression});
+          }
+        }
+      }
+      NamedExpr slot_item = item;
+      slot_item.star_modifiers =
+          make_shared<const StarModifiers>(std::move(modifiers));
+      const size_t begin = out.size();
+      ExpandStarWithModifiers(slot_item, rel.name,
+                              Schema(rel.name, std::move(slots)), &out, &except,
+                              &replace);
+      for (size_t i = begin; i < out.size(); ++i) {
+        out[i].name = names.at(sr::ExplicitOrColumnOutputName(out[i]));
+      }
+    }
+    const auto unmatched = [](const unordered_set<string>& resolved) {
+      return [&](const string& name) {
+        return !resolved.contains(AsciiToLower(name));
+      };
+    };
+    if (rg::any_of(item.star_modifiers->except_columns, unmatched(except)) ||
+        rg::any_of(item.star_modifiers->replace_items, unmatched(replace),
+                   &StarReplaceItem::column)) {
+      return nullopt;
+    }
+    return out;
+  }
+
+  // Spells out the stars that read a separated column, or all of them to
+  // separate the output of `stmt` itself, and reports that output.
+  bool RewriteSelectList(SelStmt* stmt, const Frame& frame, const Star& star,
+                         bool merges_columns, bool separate, Columns* out) {
+    vector<NamedExpr> spelled, kept;
+    bool known = true, reads_separated = false;
+    for (const NamedExpr& item : stmt->SelectList()) {
+      const Expr written = UnwrapValueTableStar(item.expression, false);
+      if (!IsStarColumn(written)) {
+        spelled.push_back(item);
+        kept.push_back(item);
+        continue;
+      }
+      const string& qualifier = AsCol(written).schema;
+      const auto covers = [&](const Relation& rel) {
+        return qualifier.empty() || frame.Covers(qualifier, rel);
+      };
+      Star expansion;
+      if (item.star_modifiers) {
+        if (!merges_columns || !qualifier.empty()) {
+          expansion = ExpandModifiedStar(item, qualifier, frame);
+        }
+      } else if (qualifier.empty()) {
+        expansion = star;
+      } else {
+        expansion.emplace();
+        for (const Relation& rel :
+             frame.relations | std::views::filter(covers)) {
+          AppendStar(rel, &*expansion);
+        }
+      }
+      if (!expansion) {
+        known = false;
+        spelled.push_back(item);
+        kept.push_back(item);
+        continue;
+      }
+      known &= rg::none_of(*expansion,
+                           [](const NamedExpr& c) { return c.name.empty(); });
+      if (rg::any_of(frame.relations, [&](const Relation& rel) {
+            return covers(rel) && rel.Separated();
+          })) {
+        reads_separated = true;
+        kept.insert(kept.end(), expansion->begin(), expansion->end());
+      } else {
+        kept.push_back(item);
+      }
+      spelled.insert(spelled.end(), std::make_move_iterator(expansion->begin()),
+                     std::make_move_iterator(expansion->end()));
+    }
+    vector<string> names;
+    for (const NamedExpr& item : spelled) {
+      names.push_back(OutputName(item));
+    }
+    const auto by_name = [](const SetOperationMatch& m) {
+      return m.by_name || m.corresponding;
+    };
+    if (known && separate && rg::none_of(stmt->Matches(), by_name) &&
+        rg::any_of(names,
+                   [&](const string& n) { return CountNamed(names, n) > 1; })) {
+      for (const auto& term : stmt->OrderBy()) {
+        if (!HasSetOps(*stmt) && !term.ordinal_resolved &&
+            IsBareCol(term.expression) &&
+            CountNamed(names, AsCol(term.expression).name) > 1) {
+          ambiguous_ = AsCol(term.expression).name;
+        }
+      }
+      vector<string> taken = names;
+      vector<OutputColumn> columns;
+      unordered_set<string> seen;
+      for (size_t i = 0; i < names.size(); ++i) {
+        string slot = names[i];
+        if (!seen.insert(AsciiToLower(slot)).second) {
+          for (size_t n = 2; CountNamed(taken, slot) > 0; ++n) {
+            slot = names[i] + "$" + to_string(n);
+          }
+          taken.push_back(slot);
+        }
+        spelled[i].name = slot;
+        columns.push_back({names[i], std::move(slot)});
+      }
+      stmt->SetSelectList(std::move(spelled));
+      *out = std::move(columns);
+      return true;
+    }
+    if (out != nullptr && known &&
+        // An unnamed expression is named by its plan.
+        rg::none_of(spelled, [](const NamedExpr& item) {
+          return sr::ExplicitOrColumnOutputName(item).empty();
+        })) {
+      out->emplace();
+      for (string& name : names) {
+        (*out)->push_back({name, name});
+      }
+    }
+    if (reads_separated) {
+      stmt->SetSelectList(std::move(kept));
+    }
+    return reads_separated;
+  }
+
+  bool VisitClauses(SelStmt* stmt, const CteScope& ctes,
+                    const Frame& frame) {  // NOLINT(misc-no-recursion)
+    bool any_changed = false;
+    const auto visit = [&](auto exprs, auto member, auto set,
+                           const vector<NamedExpr>* outputs) {
+      bool changed = false;
+      for (auto& e : exprs) {
+        changed |= VisitExpr(&member(e), ctes, frame, outputs);
+      }
+      if (changed) {
+        set(std::move(exprs));
+        any_changed = true;
+      }
+    };
+    const auto self = [](Expr& e) -> Expr& { return e; };
+    const auto item_expr = [](auto& item) -> Expr& { return item.expression; };
+    const vector<NamedExpr> outputs = stmt->SelectList();
+    visit(
+        outputs, item_expr, [&](auto v) { stmt->SetSelectList(std::move(v)); },
+        nullptr);
+    for (const NamedExpr& item : outputs) {
+      if (item.star_modifiers) {
+        for (const StarReplaceItem& r : item.star_modifiers->replace_items) {
+          Expr replacement = r.expression;
+          (void)VisitExpr(&replacement, ctes, frame);
+        }
+      }
+    }
+    const auto visit_one = [&](const Expr& e, auto set,
+                               const vector<NamedExpr>* names) {
+      visit(
+          vector<Expr>{e}, self,
+          [&](vector<Expr> v) { set(std::move(v.front())); }, names);
+    };
+    visit_one(
+        stmt->WhereClause(),
+        [&](Expr e) { stmt->SetWhereClause(std::move(e)); }, nullptr);
+    visit_one(
+        stmt->Having(), [&](Expr e) { stmt->SetHaving(std::move(e)); },
+        &outputs);
+    visit_one(
+        stmt->Qualify(), [&](Expr e) { stmt->SetQualify(std::move(e)); },
+        &outputs);
+    visit(
+        stmt->DistinctOn(), self,
+        [&](auto v) { stmt->SetDistinctOn(std::move(v)); }, &outputs);
+    visit(
+        stmt->GroupBy(), self, [&](auto v) { stmt->SetGroupBy(std::move(v)); },
+        &outputs);
+    if (!HasSetOps(*stmt)) {
+      visit(
+          stmt->OrderBy(), item_expr,
+          [&](auto v) { stmt->SetOrderBy(std::move(v)); }, &outputs);
+    }
+    return any_changed;
+  }
+
+  // Set operations take their column names from the first operand, which both
+  // `stmt` and the tree hold.
+  bool VisitOperands(SelStmt* stmt,  // NOLINT(misc-no-recursion)
+                     const CteScope& ctes, const Frame* outer, bool separate) {
+    const shared_ptr<SetOperationTree> tree = stmt->GetSetOperationTree();
+    unordered_map<const SelStmt*, shared_ptr<SelStmt>> visited;
+    bool changed = false;
+    const auto visit = [&](shared_ptr<SelStmt>* operand, bool names_output) {
+      const auto [it, inserted] = visited.try_emplace(operand->get(), *operand);
+      if (inserted) {
+        Columns unused;
+        changed |= VisitChild(&it->second, ctes, outer, names_output, &unused);
+      }
+      *operand = it->second;
+    };
+    auto branches = stmt->UnionAll();
+    for (auto& branch : branches) {
+      visit(&branch, false);
+    }
+    auto copy = tree ? make_shared<SetOperationTree>(*tree)
+                     : shared_ptr<SetOperationTree>();
+    if (copy) {
+      visit(&copy->first, separate && rg::none_of(copy->matches, [](auto& m) {
+                            return m.by_name || m.corresponding;
+                          }));
+      for (auto& branch : copy->branches) {
+        visit(&branch, false);
+      }
+    }
+    if (!changed) {
+      return false;
+    }
+    const auto kinds = stmt->SetOperationKinds();
+    const auto matches = stmt->Matches();
+    stmt->ClearUnionAll();
+    for (size_t i = 0; i < branches.size(); ++i) {
+      stmt->AddSetOperation(
+          i < kinds.size() ? kinds[i] : SetOperationKind::kUnionAll,
+          std::move(branches[i]),
+          i < matches.size() ? matches[i] : SetOperationMatch{});
+    }
+    if (copy) {
+      stmt->SetSetOperationTree(std::move(copy));
+    }
+    return true;
+  }
+
+  // Returns whether `stmt` changed. With `separate`, repeated output names of
+  // `stmt` get distinct slots; `out`, if any, receives its output columns.
+  bool Visit(SelStmt* stmt,
+             const CteScope& outer_ctes,  // NOLINT(misc-no-recursion)
+             const Frame* outer, bool separate, Columns* out) {
+    CteScope ctes = outer_ctes;
+    bool changed =
+        !stmt->WithQueries().empty() && VisitCtes(stmt, &ctes, outer);
+    Frame frame{.relations = {}, .outer = outer};
+    Star star = vector<NamedExpr>{};
+    vector<SelSrc> sources = stmt->Sources();
+    bool sources_changed = VisitSources(*stmt, &sources, ctes, &frame, &star);
+    changed |= VisitClauses(stmt, ctes, frame);
+    bool merges_columns = false;
+    sr::ForEachSource(sources, [&](const SelSrc& s) {
+      merges_columns |= !s.using_columns.empty();
+    });
+    if (RewriteSelectList(stmt, frame, star, merges_columns, separate, out)) {
+      changed = true;
+      // The spelled-out columns name every relation.
+      vector<const SelSrc*> leaves;
+      AppendLeafSources(sources, &leaves);
+      for (size_t i = 0; i < leaves.size(); ++i) {
+        if (leaves[i]->query && leaves[i]->alias.empty()) {
+          const_cast<SelSrc*>(leaves[i])->alias = frame.relations[i].name;
+          sources_changed = true;
+        }
+      }
+    }
+    if (sources_changed) {
+      stmt->SetSources(std::move(sources));
+    }
+    if (HasSetOps(*stmt)) {
+      changed |= VisitOperands(stmt, ctes, outer, separate);
+    }
+    return changed || sources_changed;
+  }
+
+  TxnCtx& ctx_;
+  uint64_t catalog_id_;
+  const unordered_map<string, Plan>& inherited_ctes_;
+  string ambiguous_;
+  size_t next_alias_{0};
+};
 }  // namespace
 
 StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(
@@ -10953,6 +11633,17 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       last_error_ = cycle.GetMessage();
       return cycle.GetCode();
     }
+  }
+  if (database_ != nullptr) {
+    const StatusOr<bool> separated =
+        RepeatedColumnSeparator(ctx, database_->CatalogInstanceId(),
+                                inherited_shared_ctes_)
+            .Run(select_statement.get());
+    if (!separated.HasValue()) {
+      last_error_ = separated.GetStatus().GetMessage();
+      return separated.GetStatus();
+    }
+    plan_cache_exact_only_ |= separated.Value();
   }
   {
     const Status gset = ExpandStoredGroupingSets(select_statement.get(), &ctx,

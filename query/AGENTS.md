@@ -249,6 +249,13 @@ of its FROM clause, so range variables and repeated column names survive
 A derived table resolves columns by name, so `WrapPipeInput` renames repeated
 names of an explicit SELECT list. Tests: `SqlPipeInputTest.*`.
 
+A planned relation resolves columns by name. `RepeatedColumnSeparator` therefore
+runs right after `CteNameCanonicalizer`: a derived table or CTE body that
+repeats an output name gives the later ones internal names (`x$2`), and every
+star reading one is spelled out under the written names, so no route sees two
+columns of one name. Naming a repeated column is `kAmbiguousQuery`.
+Tests: `RepeatedColumnTest.*`.
+
 `derived_plans` is the single description of a planned FROM source: a CTE
 reference, derived table, or sample is planned once and removed from the
 statement, so every route (including `ExecuteUnnestSelect`) must join the plan
