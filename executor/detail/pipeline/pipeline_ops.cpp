@@ -1351,11 +1351,140 @@ void ApplyDictCodeOkFilter(const TileColumnView& col,
                           cur_first, cur_sel, ctx);
 }
 
+using AdaptiveClusterState = ParallelTableScanSource::AdaptiveClusterState;
+
+[[nodiscard]] uint8_t AdaptiveSimplePredicateCost(
+    const relational_detail::SimpleComparePredicate& p) noexcept {
+  if (p.column_payload) return 16;
+  if (p.op == BO::kLike || p.op == BO::kNotLike) return 8;
+  if (p.plain_string_payload) return 4;
+  if (p.double_payload) return 2;
+  return 1;
+}
+
+void MaybeReorderAdaptiveClusters(AdaptiveClusterState::Entry* entries,
+                                  size_t count, PipelineContext* ctx) noexcept {
+  if (count < 2U) return;
+  std::array<uint8_t, AdaptiveClusterState::kMaxSimple> before{};
+  bool decay = false;
+  for (size_t i = 0; i < count; ++i) {
+    before[i] = entries[i].idx;
+    if (entries[i].seen >= AdaptiveClusterState::kDecayThreshold) decay = true;
+  }
+  auto rank = [](const AdaptiveClusterState::Entry& e) noexcept -> double {
+    if (e.seen == 0U) return static_cast<double>(e.cost) * 4.0;
+    const double p_rej =
+        std::max(static_cast<double>(e.rejected) / static_cast<double>(e.seen),
+                 1.0 / 256.0);
+    return static_cast<double>(e.cost) / p_rej;
+  };
+  std::stable_sort(entries, entries + count,
+                   [&](const AdaptiveClusterState::Entry& a,
+                       const AdaptiveClusterState::Entry& b) noexcept {
+                     const double ra = rank(a);
+                     const double rb = rank(b);
+                     if (ra != rb) return ra < rb;
+                     return a.idx < b.idx;
+                   });
+  bool changed = false;
+  for (size_t i = 0; i < count; ++i) {
+    if (entries[i].idx != before[i]) changed = true;
+    if (decay) {
+      entries[i].seen >>= 1U;
+      entries[i].rejected >>= 1U;
+    }
+  }
+  if (changed && ctx != nullptr) {
+    ctx->s10_adaptive_reorders.fetch_add(1, std::memory_order_relaxed);
+  }
+}
+
+void UpdateAdaptiveMaskRepr(AdaptiveClusterState* st, size_t batch_n,
+                            size_t kept_n, PipelineContext* ctx) noexcept {
+  if (st == nullptr || batch_n == 0U) return;
+  st->sel_seen += batch_n;
+  st->sel_kept += kept_n;
+  ++st->sel_batches;
+  if (!st->repr_initialized ||
+      (st->sel_batches % AdaptiveClusterState::kReevalStride) == 0U) {
+    const double sel =
+        static_cast<double>(st->sel_kept) / static_cast<double>(st->sel_seen);
+    const MaskRepr repr = ChooseMaskRepr(batch_n, sel, /*contiguous=*/false);
+    const bool want_bm =
+        (repr == MaskRepr::kBitmask || repr == MaskRepr::kAll) && sel >= 0.25;
+    const bool want_rl =
+        (repr == MaskRepr::kRowListU16 || repr == MaskRepr::kRowListU32 ||
+         repr == MaskRepr::kEmpty) &&
+        sel <= 0.15;
+    if (!st->repr_initialized) {
+      st->prefer_bitmask = want_bm;
+      st->repr_initialized = true;
+    } else if ((want_bm && !st->prefer_bitmask) ||
+               (want_rl && st->prefer_bitmask)) {
+      st->prefer_bitmask = !st->prefer_bitmask;
+      if (ctx != nullptr) {
+        ctx->s10_repr_switches.fetch_add(1, std::memory_order_relaxed);
+      }
+    }
+    if (st->sel_seen >= AdaptiveClusterState::kDecayThreshold) {
+      st->sel_seen >>= 1U;
+      st->sel_kept >>= 1U;
+    }
+  }
+}
+
+bool TryApplyFlatInt64Bitmask(const int64_t* data, const uint8_t* nulls,
+                              size_t take, BO op, int64_t rhs, bool init_all,
+                              uint64_t* bm, size_t* count_out) noexcept {
+  auto cmp = [&](int64_t v) noexcept -> bool {
+    switch (op) {
+      case BO::kEquals:
+        return v == rhs;
+      case BO::kNotEquals:
+        return v != rhs;
+      case BO::kLessThan:
+        return v < rhs;
+      case BO::kLessThanEquals:
+        return v <= rhs;
+      case BO::kGreaterThan:
+        return v > rhs;
+      case BO::kGreaterThanEquals:
+        return v >= rhs;
+      default:
+        return false;
+    }
+  };
+  if (!IsSimpleCmpOp(op)) return false;
+  const size_t words = (take + 63U) / 64U;
+  size_t total = 0;
+  for (size_t w = 0; w < words; ++w) {
+    uint64_t cur = init_all ? ~uint64_t{0} : bm[w];
+    if (cur == 0ULL) {
+      bm[w] = 0ULL;
+      continue;
+    }
+    const size_t base = w * 64U;
+    const size_t len = std::min<size_t>(64U, take - base);
+    uint64_t match = 0ULL;
+    for (size_t b = 0; b < len; ++b) {
+      const size_t r = base + b;
+      if ((nulls == nullptr || nulls[r] == 0U) && cmp(data[r])) {
+        match |= (uint64_t{1} << b);
+      }
+    }
+    const uint64_t out_w = cur & match;
+    bm[w] = out_w;
+    total += static_cast<size_t>(std::popcount(out_w));
+  }
+  *count_out = total;
+  return true;
+}
+
 bool TryFilterTypedTileSimple(
     const TileView& tile, const relational_detail::CompiledScanFilter& filter,
     std::vector<uint32_t>* out_sel,
     std::vector<DictCodeOkEntry>* dict_cache = nullptr,
-    PipelineContext* ctx = nullptr) {
+    PipelineContext* ctx = nullptr, AdaptiveClusterState* adaptive = nullptr) {
   if (tile.HasSelection() || !HasOnlySimplePredicates(filter)) {
     return false;
   }
@@ -1464,13 +1593,28 @@ bool TryFilterTypedTileSimple(
   auto eval_clause = [&](const auto& clause, uint32_t clause_idx,
                          bool& cur_first,
                          std::vector<uint32_t>* cur_sel) -> bool {
+    const size_t n_simple = clause.simple.size();
+    const bool use_adaptive = clause_idx == 0U && adaptive != nullptr &&
+                              n_simple >= 2U &&
+                              n_simple <= AdaptiveClusterState::kMaxSimple;
+    if (use_adaptive && adaptive->simple_count != n_simple) {
+      adaptive->simple_count = n_simple;
+      adaptive->simple_batches = 0;
+      for (size_t i = 0; i < n_simple; ++i) {
+        adaptive->simple[i] = {static_cast<uint8_t>(i),
+                               AdaptiveSimplePredicateCost(clause.simple[i]), 0,
+                               0};
+      }
+    }
     bool any_like = false;
-    for (size_t pi = 0; pi < clause.simple.size(); ++pi) {
+    for (size_t ord = 0; ord < n_simple; ++ord) {
+      const size_t pi = use_adaptive ? adaptive->simple[ord].idx : ord;
       const auto& p = clause.simple[pi];
       if (p.op == BO::kLike || p.op == BO::kNotLike) {
         any_like = true;
         continue;
       }
+      const size_t before_n = cur_first ? n : cur_sel->size();
       const TileColumnView& col = tile.Col(p.column);
       const bool lnulls = col.HasNulls();
       if (p.column_payload) {
@@ -1593,9 +1737,26 @@ bool TryFilterTypedTileSimple(
         }
       }
       cur_first = false;
+      if (use_adaptive) {
+        adaptive->simple[ord].seen += before_n;
+        adaptive->simple[ord].rejected +=
+            before_n > cur_sel->size() ? (before_n - cur_sel->size()) : 0U;
+      }
       if (cur_sel->empty()) {
+        if (use_adaptive && (++adaptive->simple_batches %
+                             AdaptiveClusterState::kReevalStride) == 0U) {
+          MaybeReorderAdaptiveClusters(adaptive->simple.data(), n_simple, ctx);
+        }
+        if (use_adaptive) UpdateAdaptiveMaskRepr(adaptive, n, 0U, ctx);
         return true;
       }
+    }
+    if (use_adaptive) {
+      if ((++adaptive->simple_batches % AdaptiveClusterState::kReevalStride) ==
+          0U) {
+        MaybeReorderAdaptiveClusters(adaptive->simple.data(), n_simple, ctx);
+      }
+      UpdateAdaptiveMaskRepr(adaptive, n, cur_first ? n : cur_sel->size(), ctx);
     }
     for (size_t mi = 0; mi < clause.prebuilt_membership.size(); ++mi) {
       const auto& m = clause.prebuilt_membership[mi];
@@ -5776,7 +5937,7 @@ Status ParallelTableScanSource::FilterTileRows(PipelineContext* ctx,
     }
   }
   if (TryFilterTypedTileSimple(tile, *row_filter_, &w->filter_sel,
-                               &w->dict_code_ok_cache, ctx)) {
+                               &w->dict_code_ok_cache, ctx, &w->pred_order)) {
     apply_int_runtime_filters();
     return Status::kSuccess;
   }
@@ -7156,7 +7317,8 @@ bool EvalLSTableBlockFilter(
     const relational_detail::CompiledScanFilter* row_filter,
     const RuntimeFilters& runtime_filters, bool exact_only,
     bool apply_runtime_filters, bool apply_uncovered_peeks, bool& first,
-    std::vector<uint32_t>* out_sel, PipelineContext* ctx = nullptr) {
+    std::vector<uint32_t>* out_sel, PipelineContext* ctx = nullptr,
+    AdaptiveClusterState* adaptive = nullptr) {
   const size_t col_count = output_schema.ColumnCount();
   auto is_supported_simple =
       [&](const relational_detail::SimpleComparePredicate& p) -> bool {
@@ -7421,12 +7583,55 @@ bool EvalLSTableBlockFilter(
       }
     }
   };
+  alignas(64) std::array<uint64_t, kDefaultVectorSize / 64U> active_bm{};
   auto eval_clause = [&](const auto& clause, bool skip_unsupported,
                          bool include_col_payload, bool* saw_col_payload,
-                         bool& cur_first,
-                         std::vector<uint32_t>* cur_sel) -> bool {
+                         bool& cur_first, std::vector<uint32_t>* cur_sel,
+                         bool is_root_clause = false) -> bool {
     bool has_col = false;
-    for (const auto& p : clause.simple) {
+    const size_t n_simple = clause.simple.size();
+    const bool use_adaptive = is_root_clause && adaptive != nullptr &&
+                              n_simple >= 2U &&
+                              n_simple <= AdaptiveClusterState::kMaxSimple;
+    if (use_adaptive && adaptive->simple_count != n_simple) {
+      adaptive->simple_count = n_simple;
+      adaptive->simple_batches = 0;
+      for (size_t i = 0; i < n_simple; ++i) {
+        adaptive->simple[i] = {static_cast<uint8_t>(i),
+                               AdaptiveSimplePredicateCost(clause.simple[i]), 0,
+                               0};
+      }
+    }
+    bool bm_active = false;
+    size_t bm_count = 0;
+    const size_t n_words = (take + 63U) / 64U;
+    auto flush_bm = [&]() {
+      if (!bm_active) return;
+      cur_sel->resize(bm_count);
+      size_t out_i = 0;
+      for (size_t w = 0; w < n_words; ++w) {
+        uint64_t bits = active_bm[w];
+        const uint32_t base = static_cast<uint32_t>(w * 64U);
+        while (bits != 0ULL) {
+          (*cur_sel)[out_i++] =
+              base + static_cast<uint32_t>(std::countr_zero(bits));
+          bits &= bits - 1ULL;
+        }
+      }
+      cur_first = false;
+      bm_active = false;
+    };
+    auto finish_adaptive = [&](size_t kept) {
+      if (!use_adaptive) return;
+      if ((++adaptive->simple_batches % AdaptiveClusterState::kReevalStride) ==
+          0U) {
+        MaybeReorderAdaptiveClusters(adaptive->simple.data(), n_simple, ctx);
+      }
+      UpdateAdaptiveMaskRepr(adaptive, take, kept, ctx);
+    };
+    for (size_t ord = 0; ord < n_simple; ++ord) {
+      const size_t pi = use_adaptive ? adaptive->simple[ord].idx : ord;
+      const auto& p = clause.simple[pi];
       if (p.column_payload) {
         has_col = true;
         continue;
@@ -7434,16 +7639,58 @@ bool EvalLSTableBlockFilter(
       if (skip_unsupported && !is_supported_simple(p)) {
         continue;
       }
+      const size_t before_n =
+          bm_active ? bm_count : (cur_first ? take : cur_sel->size());
       const LSTableColumnBlock& cb = block.columns[table_slot(p.column)];
       if (cb.type == ValueType::kNull) {
+        bm_active = false;
         cur_first = false;
         cur_sel->clear();
+        if (use_adaptive) {
+          adaptive->simple[ord].seen += before_n;
+          adaptive->simple[ord].rejected += before_n;
+          finish_adaptive(0U);
+        }
         return true;
       }
       const uint8_t* nulls = (cb.has_null && cb.Nulls().size() >= r0 + take)
                                  ? (cb.Nulls().data() + r0)
                                  : nullptr;
       auto is_null = [nulls](size_t i) noexcept { return nulls[i] != 0U; };
+      if ((p.int_payload || p.date_string_payload) &&
+          cb.int_cells.size() >= r0 + take &&
+          !output_schema.GetColumn(p.column).IsUnsigned() &&
+          (bm_active || (use_adaptive && adaptive->prefer_bitmask &&
+                         (cur_first || cur_sel->size() * 4U >= take))) &&
+          n_words <= active_bm.size()) {
+        if (!bm_active && !cur_first) {
+          std::fill_n(active_bm.data(), n_words, uint64_t{0});
+          for (const uint32_t r : *cur_sel) {
+            active_bm[r >> 6U] |= (uint64_t{1} << (r & 63U));
+          }
+          bm_count = cur_sel->size();
+        }
+        const bool init_all = !bm_active && cur_first;
+        if (TryApplyFlatInt64Bitmask(cb.int_cells.data() + r0, nulls, take,
+                                     p.op, p.int_constant, init_all,
+                                     active_bm.data(), &bm_count)) {
+          bm_active = true;
+          cur_first = false;
+          if (use_adaptive) {
+            adaptive->simple[ord].seen += before_n;
+            adaptive->simple[ord].rejected +=
+                before_n > bm_count ? (before_n - bm_count) : 0U;
+          }
+          if (bm_count == 0U) {
+            bm_active = false;
+            cur_sel->clear();
+            finish_adaptive(0U);
+            return true;
+          }
+          continue;
+        }
+      }
+      flush_bm();
       if (p.int_payload || p.date_string_payload) {
         if (!apply_int_cmp(cb, nulls, p.op, p.int_constant, cur_first,
                            cur_sel)) {
@@ -7536,10 +7783,19 @@ bool EvalLSTableBlockFilter(
         }
         cur_first = false;
       }
+      if (use_adaptive) {
+        const size_t after_n = cur_first ? take : cur_sel->size();
+        adaptive->simple[ord].seen += before_n;
+        adaptive->simple[ord].rejected +=
+            before_n > after_n ? (before_n - after_n) : 0U;
+      }
       if (!cur_first && cur_sel->empty()) {
+        finish_adaptive(0U);
         return true;
       }
     }
+    flush_bm();
+    finish_adaptive(cur_first ? take : cur_sel->size());
     for (const auto& m : clause.prebuilt_membership) {
       if (skip_unsupported && !is_supported_membership(m)) {
         continue;
@@ -7685,7 +7941,7 @@ bool EvalLSTableBlockFilter(
   if (row_filter != nullptr) {
     if (!eval_clause(*row_filter, /*skip_unsupported=*/!exact_only,
                      /*include_col_payload=*/false, &has_column_payload, first,
-                     out_sel)) {
+                     out_sel, /*is_root_clause=*/true)) {
       return false;
     }
     if (!first && out_sel->empty()) {
@@ -7693,7 +7949,19 @@ bool EvalLSTableBlockFilter(
     }
   }
   if (apply_runtime_filters) {
-    for (const auto& rf : runtime_filters) {
+    const size_t n_rf = runtime_filters.size();
+    const bool use_adaptive_rf = adaptive != nullptr && n_rf >= 2U &&
+                                 n_rf <= AdaptiveClusterState::kMaxRf;
+    if (use_adaptive_rf && adaptive->rf_count != n_rf) {
+      adaptive->rf_count = n_rf;
+      adaptive->rf_batches = 0;
+      for (size_t i = 0; i < n_rf; ++i) {
+        adaptive->rf[i] = {static_cast<uint8_t>(i), 3, 0, 0};
+      }
+    }
+    for (size_t rfi = 0; rfi < n_rf; ++rfi) {
+      const size_t idx = use_adaptive_rf ? adaptive->rf[rfi].idx : rfi;
+      const auto& rf = runtime_filters[idx];
       if (rf.group == nullptr || rf.type == ValueType::kDouble) {
         continue;
       }
@@ -7756,9 +8024,23 @@ bool EvalLSTableBlockFilter(
           grp.RecordRejected(before - out_sel->size());
         }
       }
+      if (use_adaptive_rf) {
+        const size_t after_rf = first ? take : out_sel->size();
+        adaptive->rf[rfi].seen += before;
+        adaptive->rf[rfi].rejected +=
+            before > after_rf ? (before - after_rf) : 0U;
+      }
       if (!first && out_sel->empty()) {
+        if (use_adaptive_rf && (++adaptive->rf_batches %
+                                AdaptiveClusterState::kReevalStride) == 0U) {
+          MaybeReorderAdaptiveClusters(adaptive->rf.data(), n_rf, ctx);
+        }
         return true;
       }
+    }
+    if (use_adaptive_rf &&
+        (++adaptive->rf_batches % AdaptiveClusterState::kReevalStride) == 0U) {
+      MaybeReorderAdaptiveClusters(adaptive->rf.data(), n_rf, ctx);
     }
   }
   if (has_column_payload && row_filter != nullptr) {
@@ -7794,7 +8076,8 @@ bool EvalLSTableBlockFilter(
 
 bool ParallelTableScanSource::TryFilterLSTableBlockSimple(
     const LSTablePageBlock& block, uint32_t r0, size_t take,
-    std::vector<uint32_t>* out_sel, PipelineContext* ctx) const {
+    std::vector<uint32_t>* out_sel, PipelineContext* ctx,
+    AdaptiveClusterState* adaptive) const {
   if (take > kDefaultVectorSize) {
     return false;
   }
@@ -7846,7 +8129,8 @@ bool ParallelTableScanSource::TryFilterLSTableBlockSimple(
           peek_compares_, base_peek_compare_count_, row_filter_.get(),
           runtime_filters_, /*exact_only=*/true,
           /*apply_runtime_filters=*/true,
-          /*apply_uncovered_peeks=*/has_uncovered_peeks, first, out_sel, ctx)) {
+          /*apply_uncovered_peeks=*/has_uncovered_peeks, first, out_sel, ctx,
+          adaptive)) {
     return false;
   }
   for (const auto& vf : varchar_runtime_filters_) {
@@ -8632,15 +8916,16 @@ StatusOr<bool> ParallelTableScanSource::NextTileLSTableFast(
             peek_compares_, base_peek_compare_count_, /*row_filter=*/nullptr,
             runtime_filters_, /*exact_only=*/true,
             /*apply_runtime_filters=*/true, /*apply_uncovered_peeks=*/false,
-            rf_first, &w.filter_sel, ctx);
+            rf_first, &w.filter_sel, ctx, &w.pred_order);
       } else {
         direct = compressed;
       }
     }
     if (!use_parachute_rows && !direct) {
       direct_take = std::min(avail, chunk_cap);
-      direct = TryFilterLSTableBlockSimple(blk, w.lstable_row_cursor,
-                                           direct_take, &w.filter_sel, ctx);
+      direct =
+          TryFilterLSTableBlockSimple(blk, w.lstable_row_cursor, direct_take,
+                                      &w.filter_sel, ctx, &w.pred_order);
     }
     if (direct) {
       const size_t sel_n = w.filter_sel.size();
@@ -8766,7 +9051,8 @@ StatusOr<bool> ParallelTableScanSource::NextTileLSTableFast(
               peek_compares_, base_peek_compare_count_, row_filter_.get(),
               runtime_filters_, /*exact_only=*/false,
               /*apply_runtime_filters=*/can_prefilter_rf,
-              /*apply_uncovered_peeks=*/false, pre_first, &w.filter_sel, ctx);
+              /*apply_uncovered_peeks=*/false, pre_first, &w.filter_sel, ctx,
+              &w.pred_order);
         }
         if (pre_first || w.filter_sel.size() == take) {
           RETURN_IF_FAIL(AppendLSTableBlockSlice(cur_blk, w.lstable_row_cursor,
@@ -10277,6 +10563,22 @@ FilterOp::FilterOp(Expression predicate, Schema input_schema,
                               std::nullopt);
       compiled->stage_program = stage->stage_program;
       compiled->threshold = JitDefaultThresholdRows();
+    } else if (predicate_->Type() == TypeTag::kBinaryExp) {
+      const auto& bin = predicate_->AsBinaryExpression();
+      if ((bin.Op() == BinaryOperation::kAnd ||
+           bin.Op() == BinaryOperation::kOr) &&
+          bin.Left() && bin.Right()) {
+        LambLiteralFrame lhs_lits;
+        if (auto lhs = LambProjectionStage::Match(0, bin.Left(), input_schema_,
+                                                  &lhs_lits);
+            lhs.has_value()) {
+          compiled->s9_lhs_stage.emplace(*lhs, std::move(lhs_lits),
+                                         std::nullopt);
+          compiled->s9_op = bin.Op();
+          compiled->s9_enabled = true;
+          compiled->threshold = JitDefaultThresholdRows();
+        }
+      }
     }
   }
   // Pass-through operators may carry compressed multiplicities.
@@ -14811,6 +15113,97 @@ StatusOr<std::span<const uint32_t>> FilterOp::SelectBatch(PipelineContext* ctx,
   if (matching && compiled_->stage) {
     RETURN_IF_FAIL(EvaluateSelection(ctx, input));
     rows = selection_vector_;
+  } else if (matching && compiled_->s9_enabled && !input.Empty() &&
+             input.Size() <= kDefaultVectorSize &&
+             TileHasLayout(input, input_schema_) &&
+             (!compiled_->has_query ||
+              ActiveThreadEvaluationContext() != nullptr)) {
+    // S9: two-level Word64 short-circuit (coarse skip when rhs_word == 0,
+    // inner cttz lane iteration) preserving strict 3VL (AND: TRUE/NULL, OR:
+    // FALSE/NULL) and exact first-error order.
+    const auto& binary = predicate_->AsBinaryExpression();
+    const uint32_t n = input.Size();
+    const JitCompileSink sink = ctx ? ctx->JitSink() : JitCompileSink{};
+    const bool reached = R4bGate::ObserveRows(compiled_->s9_lhs_jit.rows, n,
+                                              compiled_->threshold);
+    const JitInt64Kernels* lhs_kernel = ResolveBoundStageKernel(
+        *compiled_->s9_lhs_stage, input, input_schema_, compiled_->s9_lhs_jit,
+        reached, compiled_->threshold, sink);
+    bool attempted = false;
+    bool ran_llvm = false;
+    auto left =
+        EvaluateBoundStage(*compiled_->s9_lhs_stage, input, input_schema_,
+                           &attempted, &ran_llvm, lhs_kernel, sink);
+    if (ran_llvm && ctx != nullptr) {
+      ctx->lamb_select_jit_batches.fetch_add(1, std::memory_order_relaxed);
+    }
+    const size_t n_words = (static_cast<size_t>(n) + 63U) / 64U;
+    alignas(64) std::array<uint64_t, kDefaultVectorSize / 64U> rhs_words{};
+    alignas(64) std::array<uint64_t, kDefaultVectorSize / 64U> lhs_true_words{};
+    bool valid = left.HasValue() && left.Value().Size() == n;
+    for (uint32_t i = 0; valid && i < n; ++i) {
+      const Value lv = left.Value().ValueAt(i);
+      const auto active = NeedsBooleanRight(compiled_->s9_op, lv);
+      valid = active.HasValue();
+      if (valid) {
+        const uint64_t bit = uint64_t{1} << (i & 63U);
+        if (active.Value()) rhs_words[i >> 6U] |= bit;
+        if (!lv.IsNull() && lv.Truthy()) lhs_true_words[i >> 6U] |= bit;
+      }
+    }
+    if (valid) {
+      selection_vector_.clear();
+      const bool is_or = compiled_->s9_op == BinaryOperation::kOr;
+      uint64_t skipped_words = 0;
+      for (size_t w = 0; w < n_words; ++w) {
+        const uint32_t base = static_cast<uint32_t>(w * 64U);
+        const uint64_t need = rhs_words[w];
+        uint64_t keep = is_or ? (lhs_true_words[w] & ~need) : 0ULL;
+        if (need == 0ULL) {
+          ++skipped_words;
+        } else {
+          uint64_t m = need;
+          while (m != 0ULL) {
+            const uint32_t b = static_cast<uint32_t>(std::countr_zero(m));
+            m &= m - 1ULL;
+            const uint32_t i = base + b;
+            RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+            ASSIGN_OR_RETURN(
+                Value, right,
+                binary.Right()->TryEvaluate(input.RowAt(i), input_schema_));
+            ASSIGN_OR_RETURN(Value, value,
+                             TryEvaluateBinary(compiled_->s9_op,
+                                               left.Value().ValueAt(i), right));
+            if (!value.IsNull() && value.Truthy()) {
+              keep |= (uint64_t{1} << b);
+            }
+          }
+        }
+        while (keep != 0ULL) {
+          const uint32_t b = static_cast<uint32_t>(std::countr_zero(keep));
+          keep &= keep - 1ULL;
+          selection_vector_.push_back(base + b);
+        }
+      }
+      if (ctx != nullptr) {
+        ctx->s9_short_circuit_batches.fetch_add(1, std::memory_order_relaxed);
+        if (skipped_words > 0U) {
+          ctx->s9_short_circuit_words_skipped.fetch_add(
+              skipped_words, std::memory_order_relaxed);
+        }
+      }
+      rows = selection_vector_;
+    } else {
+      if (!selection_)
+        selection_ =
+            std::make_unique<Selection>(predicate_, input_schema_, nullptr);
+      if (!fallback_scratch_)
+        fallback_scratch_ = std::make_unique<ExecutorChunkScratch>();
+      ASSIGN_OR_RETURN(std::span<const uint32_t>, selected,
+                       EvalSelectionOnTile(*selection_, input, input_schema_,
+                                           fallback_scratch_.get()));
+      rows = selected;
+    }
   } else {
     if (!selection_)
       selection_ =
@@ -15300,45 +15693,92 @@ Status ProjectOp::ProcessTile(PipelineContext* ctx, const TileView& input,
                                    &ran_llvm, guard_kernel, sink);
     if (ran_llvm && ctx)
       ctx->lamb_project_jit_batches.fetch_add(1, std::memory_order_relaxed);
-    // Guard failures must go through the original row order. No call has run
-    // yet.
-    std::bitset<kDefaultVectorSize> active_mask;
+    // S9: two-level Word64 short-circuit (coarse skip when rhs_word == 0,
+    // inner cttz lane iteration) preserving strict 3VL and exact first-error
+    // order. Guard failures fall through to row-order fallback before any call.
     const uint32_t n = input.Size();
+    const size_t n_words = (static_cast<size_t>(n) + 63U) / 64U;
+    alignas(64) std::array<uint64_t, kDefaultVectorSize / 64U> rhs_words{};
     bool valid = left.HasValue() && left.Value().Size() == n;
     for (uint32_t i = 0; valid && i < n; ++i) {
       auto active = NeedsBooleanRight(binary.Op(), left.Value().ValueAt(i));
       valid = active.HasValue();
-      if (valid) active_mask.set(i, active.Value());
+      if (valid && active.Value()) {
+        rhs_words[i >> 6U] |= (uint64_t{1} << (i & 63U));
+      }
     }
     if (valid) {
       // Logical lanes, including repeated physical rows. Complete each SQL
       // operation before the next invocation so its error wins in row order.
-      const bool has_pos = input.HasPositions();
-      TileBuilder builder;
-      builder.Reset(arena, Schema("", {Column("", ValueType::kInt64)}), n,
-                    has_pos, /*exact_capacity=*/true);
-      const ScopeExit abort_b([&]() noexcept { builder.Abort(); });
-      Row one;
-      one.values_.resize(1);
-      for (uint32_t i = 0; i < n; ++i) {
-        const RowPosition pos = has_pos ? input.PositionAt(i) : RowPosition{};
-        if (!active_mask[i]) {
-          one.values_[0] = Value(binary.Op() == BinaryOperation::kOr);
-          RETURN_IF_FAIL(builder.AppendRow(one, pos));
+      const TileArena::Watermark wmark = arena.Mark();
+      ScopeExit rewind_out([&]() noexcept {
+        output->Reset();
+        arena.Rewind(wmark);
+      });
+      TileColumnWriter::Options wopts;
+      wopts.zero_null_bitmap = false;
+      ASSIGN_OR_RETURN(TileColumnWriter, writer,
+                       TileColumnWriter::BeginFlat(
+                           arena, ValueType::kInt64,
+                           PhysType::FromLogical(ValueType::kInt64), n,
+                           /*may_have_nulls=*/true, wopts));
+      int64_t* out_vals = writer.DataAs<int64_t>();
+      uint64_t* out_nulls = writer.NullBitmap();
+      const int64_t short_val = binary.Op() == BinaryOperation::kOr ? 1 : 0;
+      uint32_t null_count = 0;
+      uint64_t skipped_words = 0;
+      for (size_t w = 0; w < n_words; ++w) {
+        const uint32_t base = static_cast<uint32_t>(w * 64U);
+        const uint32_t len = std::min<uint32_t>(64U, n - base);
+        std::fill_n(out_vals + base, len, short_val);
+        uint64_t m = rhs_words[w];
+        if (m == 0ULL) {
+          out_nulls[w] = 0ULL;
+          ++skipped_words;
           continue;
         }
-        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
-        ASSIGN_OR_RETURN(
-            Value, right,
-            binary.Right()->TryEvaluate(input.RowAt(i), input_schema_));
-        ASSIGN_OR_RETURN(
-            Value, value,
-            TryEvaluateBinary(binary.Op(), left.Value().ValueAt(i), right));
-        one.values_[0] = std::move(value);
-        RETURN_IF_FAIL(builder.AppendRow(one, pos));
+        uint64_t null_word = 0ULL;
+        while (m != 0ULL) {
+          const uint32_t b = static_cast<uint32_t>(std::countr_zero(m));
+          m &= m - 1ULL;
+          const uint32_t i = base + b;
+          RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+          ASSIGN_OR_RETURN(
+              Value, right,
+              binary.Right()->TryEvaluate(input.RowAt(i), input_schema_));
+          ASSIGN_OR_RETURN(
+              Value, value,
+              TryEvaluateBinary(binary.Op(), left.Value().ValueAt(i), right));
+          if (value.IsNull()) {
+            null_word |= (uint64_t{1} << b);
+            out_vals[i] = 0;
+          } else {
+            out_vals[i] = value.Truthy() ? 1 : 0;
+          }
+        }
+        out_nulls[w] = null_word;
+        null_count += static_cast<uint32_t>(std::popcount(null_word));
       }
-      RETURN_IF_FAIL(builder.Finish(output));
+      output->SetColumns(n, {writer.Commit(n, null_count)});
+      if (input.HasPositions() && n > 0) {
+        ASSIGN_OR_RETURN(RowPosition*, dst_pos,
+                         arena.AllocTypedPadded<RowPosition>(n, false));
+        if (input.HasSelection()) {
+          for (uint32_t i = 0; i < n; ++i) dst_pos[i] = input.PositionAt(i);
+        } else {
+          std::memcpy(dst_pos, input.Positions(), n * sizeof(RowPosition));
+        }
+        output->SetPositions(dst_pos);
+      }
+      rewind_out.Release();
       compiled_->masked_batches.fetch_add(1, std::memory_order_relaxed);
+      if (ctx != nullptr) {
+        ctx->s9_short_circuit_batches.fetch_add(1, std::memory_order_relaxed);
+        if (skipped_words > 0U) {
+          ctx->s9_short_circuit_words_skipped.fetch_add(
+              skipped_words, std::memory_order_relaxed);
+        }
+      }
       return Status::kSuccess;
     }
   }

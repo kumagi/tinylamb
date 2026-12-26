@@ -9656,5 +9656,212 @@ TEST(PipelineP3aTest, R13R14R15ZeroCopyFilterWord64MarkStrictErrorAndCounters) {
   }
 }
 
+TEST(PipelineP3aTest, S9TwoLevelShortCircuit3VlAndErrorOrder) {
+  const Schema sc(
+      "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64),
+            Column("id", ValueType::kInt64)});
+  using enum BinaryOperation;
+  const Expression lhs =
+      BinaryExpressionExp(ColumnValueExp("k"), kGreaterThan,
+                          ConstantValueExp(Value(int64_t{1000})));
+  const Expression rhs = BinaryExpressionExp(
+      BinaryExpressionExp(ConstantValueExp(Value(int64_t{10})), kDivide,
+                          ColumnValueExp("v")),
+      kGreaterThan, ConstantValueExp(Value(int64_t{1})));
+  const Expression and_pred = BinaryExpressionExp(lhs, kAnd, rhs);
+  const Expression or_pred = BinaryExpressionExp(lhs, kOr, rhs);
+
+  constexpr uint32_t kN = 192;  // 3 full Word64s
+  {
+    DataChunk dc(sc, kN);
+    for (uint32_t i = 0; i < kN; ++i) {
+      if (i == 70) {
+        dc.Append(Row({Value(int64_t{2000}), Value(int64_t{2}),
+                       Value(static_cast<int64_t>(i))}));
+      } else if (i == 71) {
+        dc.Append(Row({Value(int64_t{2000}), Value(int64_t{20}),
+                       Value(static_cast<int64_t>(i))}));
+      } else if (i == 72) {
+        dc.Append(
+            Row({Value(), Value(int64_t{2}), Value(static_cast<int64_t>(i))}));
+      } else {
+        dc.Append(Row({Value(int64_t{0}), Value(int64_t{0}),
+                       Value(static_cast<int64_t>(i))}));
+      }
+    }
+    auto src = MakeTestTileSource({dc});
+    PipelineContext ctx(nullptr, QueryMemoryGrant{}, 1);
+    ASSERT_SUCCESS(src->Open(&ctx));
+    TileArena in_arena = MakePipelineWireArena();
+    TileArena out_arena = MakePipelineWireArena();
+    TileView in_tile, out_tile;
+    ASSIGN_OR_ASSERT_FAIL(bool, got,
+                          src->NextTile(&ctx, in_arena, &in_tile, kN));
+    ASSERT_TRUE(got);
+
+    FilterOp fop(and_pred, sc);
+    ASSERT_SUCCESS(fop.Open(&ctx));
+    bool exhausted = false;
+    ASSERT_SUCCESS(
+        fop.ProcessTile(&ctx, in_tile, out_arena, &out_tile, &exhausted));
+
+    ASSERT_EQ(out_tile.Size(), 1U);
+    EXPECT_EQ(out_tile.RowAt(0)[2].AsInt64(), 70);
+    EXPECT_EQ(ctx.s9_short_circuit_batches.load(), 1U);
+    EXPECT_EQ(ctx.s9_short_circuit_words_skipped.load(), 2U);
+  }
+
+  {
+    DataChunk dc(sc, kN);
+    for (uint32_t i = 0; i < kN; ++i) {
+      if (i == 128) {
+        dc.Append(Row({Value(int64_t{0}), Value(int64_t{2}),
+                       Value(static_cast<int64_t>(i))}));
+      } else if (i == 129) {
+        dc.Append(Row({Value(int64_t{0}), Value(int64_t{20}),
+                       Value(static_cast<int64_t>(i))}));
+      } else if (i == 130) {
+        dc.Append(
+            Row({Value(), Value(int64_t{2}), Value(static_cast<int64_t>(i))}));
+      } else if (i == 131) {
+        dc.Append(
+            Row({Value(), Value(int64_t{20}), Value(static_cast<int64_t>(i))}));
+      } else {
+        dc.Append(Row({Value(int64_t{2000}), Value(int64_t{0}),
+                       Value(static_cast<int64_t>(i))}));
+      }
+    }
+    auto src = MakeTestTileSource({dc});
+    PipelineContext ctx(nullptr, QueryMemoryGrant{}, 1);
+    ASSERT_SUCCESS(src->Open(&ctx));
+    TileArena in_arena = MakePipelineWireArena();
+    TileArena out_arena = MakePipelineWireArena();
+    TileView in_tile, out_tile;
+    ASSIGN_OR_ASSERT_FAIL(bool, got,
+                          src->NextTile(&ctx, in_arena, &in_tile, kN));
+    ASSERT_TRUE(got);
+
+    FilterOp fop(or_pred, sc);
+    ASSERT_SUCCESS(fop.Open(&ctx));
+    bool exhausted = false;
+    ASSERT_SUCCESS(
+        fop.ProcessTile(&ctx, in_tile, out_arena, &out_tile, &exhausted));
+
+    EXPECT_EQ(out_tile.Size(), kN - 2U);
+    EXPECT_EQ(ctx.s9_short_circuit_batches.load(), 1U);
+    EXPECT_EQ(ctx.s9_short_circuit_words_skipped.load(), 2U);
+  }
+
+  // Active RHS division-by-zero propagates, and NULL-LHS parity matches AST.
+  for (const Value& lhs_k : {Value(int64_t{2000}), Value()}) {
+    DataChunk dc(sc, 1);
+    dc.Append(Row({lhs_k, Value(int64_t{0}), Value(int64_t{0})}));
+    const auto ast_res = and_pred->TryEvaluate(dc.RowAt(0), sc);
+    auto src = MakeTestTileSource({dc});
+    PipelineContext ctx(nullptr, QueryMemoryGrant{}, 1);
+    ASSERT_SUCCESS(src->Open(&ctx));
+    TileArena in_arena = MakePipelineWireArena();
+    TileArena out_arena = MakePipelineWireArena();
+    TileView in_tile, out_tile;
+    ASSIGN_OR_ASSERT_FAIL(bool, got,
+                          src->NextTile(&ctx, in_arena, &in_tile, 1));
+    ASSERT_TRUE(got);
+
+    FilterOp fop(and_pred, sc);
+    ASSERT_SUCCESS(fop.Open(&ctx));
+    bool exhausted = false;
+    const Status st =
+        fop.ProcessTile(&ctx, in_tile, out_arena, &out_tile, &exhausted);
+
+    EXPECT_EQ(st.ok(), ast_res.HasValue()) << "lhs_null=" << lhs_k.IsNull();
+    if (!lhs_k.IsNull()) EXPECT_FALSE(st.ok());
+  }
+}
+
+TEST(PipelineP3aTest, S10AdaptivePredClusterOrderAndReprSwitch) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("p3a_s10_adapt_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  const Schema sc(
+      "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
+  constexpr int64_t kRows = 38000;
+  constexpr int64_t kWide = int64_t{1} << 40;
+  Table tbl;
+  size_t expected = 0;
+  {
+    TransactionContext wctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, created, db->CreateTable(wctx, sc));
+    tbl = std::move(created);
+    for (int64_t i = 0; i < kRows; ++i) {
+      bool a_ok = false;
+      bool b_ok = false;
+      if (i < 16384) {
+        // Low selectivity (~4.5%), `b` much more selective than `a` -> reorder.
+        a_ok = (i % 10) != 0;
+        b_ok = (i % 20) == 0;
+      } else {
+        // High selectivity (~81%) -> cumulative selectivity rises >= 0.25 and
+        // flips RowList -> Bitmask.
+        a_ok = (i % 10) != 0;
+        b_ok = (i % 10) != 1;
+      }
+      const bool a_null = (i % 97) == 0;
+      const bool b_null = (i % 101) == 0;
+      const Value va =
+          a_null ? Value() : Value(a_ok ? int64_t{1} : (kWide + i));
+      const Value vb =
+          b_null ? Value() : Value(b_ok ? int64_t{1} : (-kWide - i));
+      if (!a_null && !b_null && a_ok && b_ok) ++expected;
+      ASSERT_SUCCESS(tbl.Insert(wctx.txn_, Row({va, vb})).GetStatus());
+    }
+    ASSERT_SUCCESS(wctx.PreCommit());
+  }
+  {
+    auto compact = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(compact, "t"));
+    ASSERT_SUCCESS(compact.PreCommit());
+  }
+
+  using enum BinaryOperation;
+  const std::vector<Expression> clauses = {
+      BinaryExpressionExp(ColumnValueExp("a"), kEquals,
+                          ConstantValueExp(Value(int64_t{1}))),
+      BinaryExpressionExp(ColumnValueExp("b"), kEquals,
+                          ConstantValueExp(Value(int64_t{1}))),
+  };
+  auto compiled = relational_detail::CompileScanFilter(clauses, sc, nullptr);
+  ASSERT_EQ(compiled.simple.size(), 2U);
+
+  auto rtx = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, ctbl, db->GetTable(rtx, "t"));
+  ASSERT_NE(GetOrBuildLSTableStore(rtx.txn_, ctbl, true, nullptr, false),
+            nullptr);
+  PipelineContext ctx(&rtx, QueryMemoryGrant{}, 1);
+  ParallelTableScanSource scan(&ctbl, sc);
+  // Empty conjunct vector keeps `row_filter_batch_` unset so S10 runs on
+  // `TryFilterLSTableBlockSimple` / `TryFilterTypedTileSimple`
+  // deterministically.
+  scan.SetRowFilter({}, std::move(compiled), {});
+  ASSERT_SUCCESS(scan.Open(&ctx));
+  TileArena arena = MakePipelineWireArena();
+  TileView tile;
+  size_t got_rows = 0;
+  while (true) {
+    arena.Reset();
+    ASSIGN_OR_ASSERT_FAIL(bool, more, scan.NextTile(&ctx, arena, &tile, 1024));
+    if (!more) break;
+    for (uint32_t r = 0; r < tile.Size(); ++r) {
+      const Row row = tile.RowAt(r);
+      EXPECT_EQ(row[0].AsInt64(), 1);
+      EXPECT_EQ(row[1].AsInt64(), 1);
+    }
+    got_rows += tile.Size();
+  }
+
+  EXPECT_EQ(got_rows, expected);
+  EXPECT_GE(ctx.s10_adaptive_reorders.load(), 1U);
+  EXPECT_GE(ctx.s10_repr_switches.load(), 1U);
+}
+
 }  // namespace
 }  // namespace tinylamb

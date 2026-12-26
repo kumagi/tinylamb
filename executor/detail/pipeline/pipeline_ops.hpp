@@ -527,6 +527,32 @@ class ParallelTableScanSource final : public PipelineSource {
   [[nodiscard]] bool CapturesPositions() const noexcept {
     return capture_positions_;
   }
+  // S10: strictly worker-local L0 adaptive ordering for G4-commutable Total
+  // scan predicates and runtime filters, plus Bitmask <-> RowList switching.
+  // Never written back to shared catalog or cached IR.
+  struct AdaptiveClusterState {
+    static constexpr size_t kMaxSimple = 16;
+    static constexpr size_t kMaxRf = 8;
+    static constexpr uint64_t kReevalStride = 16;
+    static constexpr uint64_t kDecayThreshold = 65536;
+    struct Entry {
+      uint8_t idx{0};
+      uint8_t cost{1};
+      uint64_t seen{0};
+      uint64_t rejected{0};
+    };
+    std::array<Entry, kMaxSimple> simple{};
+    size_t simple_count{0};
+    uint64_t simple_batches{0};
+    std::array<Entry, kMaxRf> rf{};
+    size_t rf_count{0};
+    uint64_t rf_batches{0};
+    bool prefer_bitmask{false};
+    bool repr_initialized{false};
+    uint64_t sel_seen{0};
+    uint64_t sel_kept{0};
+    uint64_t sel_batches{0};
+  };
   [[nodiscard]] bool TryFilterLSTableBlockSimpleForTest(
       const LSTablePageBlock& block, uint32_t r0, size_t take,
       std::vector<uint32_t>* out_sel) const {
@@ -598,6 +624,7 @@ class ParallelTableScanSource final : public PipelineSource {
     std::vector<uint32_t> parachute_intersect;
     size_t last_packed_kept{0};
     size_t last_packed_taken{0};
+    AdaptiveClusterState pred_order;
     bool eof{false};
   };
 
@@ -654,7 +681,8 @@ class ParallelTableScanSource final : public PipelineSource {
       uint32_t r0, size_t& take, std::vector<uint32_t>* out_sel) const;
   [[nodiscard]] bool TryFilterLSTableBlockSimple(
       const LSTablePageBlock& block, uint32_t r0, size_t take,
-      std::vector<uint32_t>* out_sel, PipelineContext* ctx = nullptr) const;
+      std::vector<uint32_t>* out_sel, PipelineContext* ctx = nullptr,
+      AdaptiveClusterState* adaptive = nullptr) const;
   [[nodiscard]] std::optional<size_t> NextLSTableBlockForWorker(
       WorkerState* w, size_t total_blocks) const noexcept;
   enum class BlockState { kReady, kEnd, kUnsafe };
@@ -991,6 +1019,12 @@ class FilterOp final : public PipelineOperator {
     bool always_false{false};
     bool has_query{false};
     mutable std::atomic<size_t> skipped_batches{}, fallback_jit_batches{};
+    // S9: two-level Word64 short-circuit LHS guard for binary AND/OR when the
+    // full predicate (e.g. heavy RHS or subquery) did not compile into `stage`.
+    std::optional<LambProjectionStage::Bound> s9_lhs_stage;
+    mutable LambSelectionKernel s9_lhs_jit;
+    BinaryOperation s9_op{BinaryOperation::kAnd};
+    bool s9_enabled{false};
   };
 
   FilterOp(Expression predicate, Schema input_schema,

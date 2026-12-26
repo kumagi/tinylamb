@@ -148,6 +148,12 @@ struct PipelineExecutionMetrics {
   uint64_t r14_dedup_dropped_rows{};
   uint64_t r15_existence_filter_batches{};
   uint64_t r15_mark_mask_batches{};
+  // S9/S10: two-level Word64 short-circuit batches/skipped words, and L0
+  // adaptive predicate/RF cluster reorders and Bitmask<->RowList switches.
+  uint64_t s9_short_circuit_batches{};
+  uint64_t s9_short_circuit_words_skipped{};
+  uint64_t s10_adaptive_reorders{};
+  uint64_t s10_repr_switches{};
   uint64_t l1a_plan_generation{1};
   std::vector<L1aReoptRecord> l1a_records;
   OocTelemetrySnapshot ooc;
@@ -408,6 +414,10 @@ class PipelineContext {
   std::atomic<uint64_t> r14_dedup_dropped_rows{0};
   std::atomic<uint64_t> r15_existence_filter_batches{0};
   std::atomic<uint64_t> r15_mark_mask_batches{0};
+  std::atomic<uint64_t> s9_short_circuit_batches{0};
+  std::atomic<uint64_t> s9_short_circuit_words_skipped{0};
+  std::atomic<uint64_t> s10_adaptive_reorders{0};
+  std::atomic<uint64_t> s10_repr_switches{0};
   std::atomic<uint64_t> legacy_source_ns{0};
   std::atomic<uint64_t> jit_compile_ns{0};
   std::atomic<uint64_t> jit_compiles{0};

@@ -404,6 +404,13 @@ PipelineExecutionMetrics PipelineContext::Snapshot() const noexcept {
       r15_existence_filter_batches.load(std::memory_order_relaxed);
   m.r15_mark_mask_batches =
       r15_mark_mask_batches.load(std::memory_order_relaxed);
+  m.s9_short_circuit_batches =
+      s9_short_circuit_batches.load(std::memory_order_relaxed);
+  m.s9_short_circuit_words_skipped =
+      s9_short_circuit_words_skipped.load(std::memory_order_relaxed);
+  m.s10_adaptive_reorders =
+      s10_adaptive_reorders.load(std::memory_order_relaxed);
+  m.s10_repr_switches = s10_repr_switches.load(std::memory_order_relaxed);
   m.effective_dop = effective_dop;
   // A published input may have received a higher local admission.
   m.permitted_dop = std::max(permitted_dop, effective_dop);
@@ -7275,6 +7282,14 @@ std::string PipelineRunner::ExplainPipeline() const {
     oss << " r15_mask=" << m.r15_existence_filter_batches << "/"
         << m.r15_mark_mask_batches;
   }
+  if (m.s9_short_circuit_batches > 0) {
+    oss << " s9_short_circuit=" << m.s9_short_circuit_batches << "/"
+        << m.s9_short_circuit_words_skipped;
+  }
+  if (m.s10_adaptive_reorders > 0 || m.s10_repr_switches > 0) {
+    oss << " s10_adaptive=" << m.s10_adaptive_reorders << "/"
+        << m.s10_repr_switches;
+  }
   if (m.multi_consumer_fanout_groups > 0) {
     oss << " fanout_groups=" << m.multi_consumer_fanout_groups
         << " fanout_branches=" << m.multi_consumer_fanout_branches;
@@ -7424,6 +7439,14 @@ void PipelineRunner::Dump(std::ostream& output, int indent) const {
   if (m.r15_existence_filter_batches > 0 || m.r15_mark_mask_batches > 0) {
     output << " r15_mask=" << m.r15_existence_filter_batches << "/"
            << m.r15_mark_mask_batches;
+  }
+  if (m.s9_short_circuit_batches > 0) {
+    output << " s9_short_circuit=" << m.s9_short_circuit_batches << "/"
+           << m.s9_short_circuit_words_skipped;
+  }
+  if (m.s10_adaptive_reorders > 0 || m.s10_repr_switches > 0) {
+    output << " s10_adaptive=" << m.s10_adaptive_reorders << "/"
+           << m.s10_repr_switches;
   }
   if (m.multi_consumer_fanout_groups > 0) {
     output << " fanout_groups=" << m.multi_consumer_fanout_groups
