@@ -11204,18 +11204,20 @@ TEST_F(SqlEngineExtraTest, NonLogicalSelectSharesAndPersistsCeFeedback) {
       SqlEngine s1(*db);
       auto ctx = db->BeginContext();
       RunSql(&s1, &ctx, "CREATE TABLE nlc_t (id INT64, k INT64, v INT64)");
+      RunSql(&s1, &ctx, "CREATE TABLE nlc_u (k INT64, w INT64)");
       RunSql(&s1, &ctx,
              "INSERT INTO nlc_t VALUES (1, 1, 10), (2, 1, 20), (3, 2, 30), "
              "(4, 2, 40)");
+      RunSql(&s1, &ctx, "INSERT INTO nlc_u VALUES (1, 100), (2, 200)");
       ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
 
-      // DISTINCT ON bypasses OptimizeLogical and runs ExecuteSelectImpl.
+      // JOIN ... USING bypasses OptimizeLogical and runs ExecuteSelectImpl.
       auto ro = db->BeginReadOnlyContext();
-      const auto r1 = RunSql(
-          &s1, &ro,
-          "SELECT DISTINCT ON (k) id, k, v FROM nlc_t WHERE v >= 20 ORDER BY "
-          "k, v");
-      ASSERT_EQ(r1.size(), 2U);
+      const auto r1 =
+          RunSql(&s1, &ro,
+                 "SELECT nlc_t.id, k, nlc_t.v, nlc_u.w FROM nlc_t JOIN nlc_u "
+                 "USING (k) WHERE nlc_t.v >= 20");
+      ASSERT_EQ(r1.size(), 3U);
       EXPECT_GE(s1.CeFeedback().Size(), 1U);
       ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
     }

@@ -1308,47 +1308,6 @@ void SqlEngine::FlushCeFeedbackToDatabase() const {
   ExportCeFeedbackToDatabase(database_, ce_feedback_.get(), copy);
 }
 
-void SqlEngine::RegisterCeFeedbackMetadataAndHooks(
-    TxnCtx& ctx, const vector<string>& tables) {
-  if (database_ != nullptr && ce_feedback_owner_) {
-    for (const string& tname : tables) {
-      const string lower = AsciiToLower(tname);
-      auto tbl_or = ctx.GetTable(lower);
-      if (!tbl_or.HasValue() || tbl_or.Value() == nullptr) {
-        continue;
-      }
-      const page_id_t fpid = tbl_or.Value()->FirstPageId();
-      const uint64_t layout_ep = database_->TableLayoutEpoch(fpid);
-      const uint64_t stats_ep = database_->TableStatsEpoch(lower);
-      const int64_t analyzed_ms = database_->TablePersistedAnalyzedAtMs(lower);
-      std::scoped_lock lock(*ce_feedback_meta_mu_);
-      (*ce_feedback_table_metas_)[lower] =
-          std::make_tuple(fpid, layout_ep, stats_ep, analyzed_ms);
-    }
-  }
-  const txn_id_t tid = ctx.txn_.ID();
-  if (ctx.txn_.WriteEpoch() != 0 || ctx.txn_.IsCatalogDirty() ||
-      ctx.txn_.IsStatsDirty()) {
-    if (tid == 0 || ce_feedback_abort_hook_txn_ != tid) {
-      ce_feedback_dirty_txns_->fetch_add(1, std::memory_order_release);
-      ctx.txn_.AddFinishHook(make_shared<CeFeedbackAbortClearHook>(
-          ce_feedback_, ce_feedback_dirty_txns_));
-      if (tid != 0) {
-        ce_feedback_abort_hook_txn_ = tid;
-      }
-    }
-  } else if (ce_feedback_owner_ && database_ != nullptr &&
-             !suppress_ce_feedback_record_ &&
-             (tid == 0 || ce_feedback_flush_hook_txn_ != tid)) {
-    ctx.txn_.AddFinishHook(make_shared<CeFeedbackCommitFlushHook>(
-        database_, ce_feedback_, ce_feedback_table_metas_, ce_feedback_meta_mu_,
-        ce_feedback_dirty_txns_));
-    if (tid != 0) {
-      ce_feedback_flush_hook_txn_ = tid;
-    }
-  }
-}
-
 void SqlEngine::SetCompliancePrimaryKeyMode(bool enabled) {
   compliance_primary_key_mode = enabled;
 }
@@ -1931,6 +1890,51 @@ class CeFeedbackCommitFlushHook final : public TransactionFinishHook {
   std::weak_ptr<std::mutex> meta_mu_;
   std::weak_ptr<std::atomic<uint64_t>> dirty_txns_;
 };
+
+}  // namespace
+
+void SqlEngine::RegisterCeFeedbackMetadataAndHooks(
+    TxnCtx& ctx, const vector<string>& tables) {
+  if (database_ != nullptr && ce_feedback_owner_) {
+    for (const string& tname : tables) {
+      const string lower = AsciiToLower(tname);
+      auto tbl_or = ctx.GetTable(lower);
+      if (!tbl_or.HasValue() || tbl_or.Value() == nullptr) {
+        continue;
+      }
+      const page_id_t fpid = tbl_or.Value()->FirstPageId();
+      const uint64_t layout_ep = database_->TableLayoutEpoch(fpid);
+      const uint64_t stats_ep = database_->TableStatsEpoch(lower);
+      const int64_t analyzed_ms = database_->TablePersistedAnalyzedAtMs(lower);
+      std::scoped_lock lock(*ce_feedback_meta_mu_);
+      (*ce_feedback_table_metas_)[lower] =
+          std::make_tuple(fpid, layout_ep, stats_ep, analyzed_ms);
+    }
+  }
+  const txn_id_t tid = ctx.txn_.ID();
+  if (ctx.txn_.WriteEpoch() != 0 || ctx.txn_.IsCatalogDirty() ||
+      ctx.txn_.IsStatsDirty()) {
+    if (tid == 0 || ce_feedback_abort_hook_txn_ != tid) {
+      ce_feedback_dirty_txns_->fetch_add(1, std::memory_order_release);
+      ctx.txn_.AddFinishHook(make_shared<CeFeedbackAbortClearHook>(
+          ce_feedback_, ce_feedback_dirty_txns_));
+      if (tid != 0) {
+        ce_feedback_abort_hook_txn_ = tid;
+      }
+    }
+  } else if (ce_feedback_owner_ && database_ != nullptr &&
+             !suppress_ce_feedback_record_ &&
+             (tid == 0 || ce_feedback_flush_hook_txn_ != tid)) {
+    ctx.txn_.AddFinishHook(make_shared<CeFeedbackCommitFlushHook>(
+        database_, ce_feedback_, ce_feedback_table_metas_, ce_feedback_meta_mu_,
+        ce_feedback_dirty_txns_));
+    if (tid != 0) {
+      ce_feedback_flush_hook_txn_ = tid;
+    }
+  }
+}
+
+namespace {
 
 void InvalidateCeFeedbackForTable(feedback::CeFeedbackCache* cache,
                                   const Database* db, string_view table) {
