@@ -828,6 +828,8 @@ class OocGroupAggSink final : public PipelineSink {
   uint64_t fused_filter_batches_{0};
   uint64_t fused_map_group_agg_batches_{0};
   uint64_t fused_star_group_agg_batches_{0};
+  uint8_t fused_map_consecutive_bailouts_{0};
+  uint8_t fused_star_consecutive_bailouts_{0};
   bool in_fused_map_drain_{false};
   std::shared_ptr<std::atomic<size_t>> fused_map_rows_;
   std::array<K5bWindowHint, kMaxReduceStageAggs> reduce_window_hints_{};

@@ -24880,5 +24880,143 @@ TEST(PipelineP3bTest, NestedCaseInsensitiveDistinctUnionGroupByParity) {
   }
 }
 
+TEST(PipelineP3bTest, FusedMapGroupAggBailoutBreakerAndTextCallExclusion) {
+  const ScopedEnvVar eager_jit("TINYLAMB_JIT_THRESHOLD_ROWS", "64");
+  const ScopedEnvVar eager_early("TINYLAMB_JIT_EARLY_PROMOTION_ROWS", "64");
+  const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
+
+  {
+    const std::string prefix = "p3b_fmtext_" + RandomString();
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(prefix));
+    const ScopeExit cleanup([&]() { db->DeleteAll(); });
+    auto run_sql = [&](TransactionContext& tx,
+                       const std::string& sql) -> StatusOr<std::vector<Row>> {
+      SqlEngine eng(*db);
+      ASSIGN_OR_RETURN(Executor, exec, eng.Prepare(tx, sql));
+      std::vector<Row> out;
+      Row row;
+      RowPosition pos;
+      while (exec->Next(&row, &pos)) out.push_back(std::move(row));
+      RETURN_IF_FAIL(exec->GetStatus());
+      return out;
+    };
+    {
+      TransactionContext tx = db->BeginContext();
+      ASSERT_SUCCESS(run_sql(tx, "CREATE TABLE t(k INT64, d VARCHAR, v INT64);")
+                         .GetStatus());
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(tx, "t"));
+      static constexpr const char* kDays[] = {"Monday", "Tuesday", "Wednesday"};
+      for (int64_t i = 0; i < 4096; ++i) {
+        ASSERT_SUCCESS(
+            tbl.Insert(tx.txn_,
+                       Row({Value(i % 8), Value(kDays[i % 3]), Value(i % 19)}))
+                .GetStatus());
+      }
+      ASSERT_SUCCESS(tx.PreCommit());
+    }
+    const std::string q =
+        "SELECT k, "
+        "SUM(CASE WHEN d = 'Monday' THEN v ELSE NULL END), "
+        "SUM(CASE WHEN d = 'Tuesday' THEN v ELSE NULL END), "
+        "SUM(CASE WHEN d = 'Wednesday' THEN v ELSE NULL END) "
+        "FROM t GROUP BY k ORDER BY k";
+    TransactionContext ro = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, got, run_sql(ro, q + ";"));
+    ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, ex,
+                          run_sql(ro, "EXPLAIN ANALYZE " + q + ";"));
+    const ScopedEnvVar no_stage("TINYLAMB_DISABLE_STAGE_JIT", "1");
+    ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, ref, run_sql(ro, q + ";"));
+    EXPECT_EQ(ro.Abort(), Status::kSuccess);
+
+    std::string explain;
+    for (const Row& r : ex) explain += std::string(r[0].AsStringView()) + "\n";
+    EXPECT_EQ(got, ref);
+    EXPECT_EQ(explain.find("fused_map_group_agg_batches="), std::string::npos)
+        << explain;
+  }
+
+  auto run_batches = [&](const std::vector<std::vector<Row>>& batches,
+                         uint64_t* fused_out) -> std::map<int64_t, int64_t> {
+    Schema in("in",
+              {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+    Schema out("out", {Column("k", ValueType::kInt64),
+                       Column("s", ValueType::kInt64)});
+    auto agg = std::make_shared<AggregateExpression>(
+        AggregationType::kSum,
+        BinaryExpressionExp(ColumnValueExp("v"), BinaryOperation::kAdd,
+                            ConstantValueExp(Value(int64_t{1}))),
+        false);
+    OocGroupAggSink sink(in, {ColumnValueExp("k")}, {agg.get()}, out, "fm");
+    PipelineContext ctx(nullptr, QueryMemoryGrant{}, 1);
+    EXPECT_TRUE(sink.Init(&ctx, 1).ok());
+    TileArena arena = MakePipelineWireArena();
+    for (const auto& rows : batches) {
+      RowVectorSource rvs(rows);
+      EXPECT_TRUE(rvs.Open(&ctx).ok());
+      TileView tile;
+      auto has = rvs.NextTile(&ctx, arena, &tile, rows.size());
+      EXPECT_TRUE(has.HasValue() && has.Value());
+      if (has.HasValue() && has.Value()) {
+        EXPECT_TRUE(sink.ConsumeTile(&ctx, 0, tile).ok());
+      }
+      arena.Reset();
+    }
+    EXPECT_TRUE(sink.Combine(&ctx).ok());
+    auto src = sink.Finalize(&ctx);
+    EXPECT_TRUE(src.HasValue());
+    std::map<int64_t, int64_t> res;
+    if (src.HasValue()) {
+      EXPECT_TRUE(src.Value()->Open(&ctx).ok());
+      TileView t;
+      while (true) {
+        auto has = src.Value()->NextTile(&ctx, arena, &t, 1024);
+        EXPECT_TRUE(has.HasValue());
+        if (!has.HasValue() || !has.Value()) break;
+        for (size_t r = 0; r < t.Size(); ++r) {
+          Row row = t.RowAt(r);
+          res[row[0].value.int_value] = row[1].value.int_value;
+        }
+      }
+    }
+    *fused_out = ctx.fused_map_group_agg_batches.load();
+    return res;
+  };
+  auto make_miss_batch = [](int64_t base_k, bool seed_zero) {
+    std::vector<Row> rows;
+    rows.reserve(512);
+    for (int64_t i = 0; i < 512; ++i) {
+      const int64_t k = (seed_zero && i < 32) ? 0 : (base_k + (i % 100));
+      rows.push_back(Row({Value(k), Value(int64_t{2})}));
+    }
+    return rows;
+  };
+  auto make_hit_batch = []() {
+    std::vector<Row> rows;
+    rows.reserve(512);
+    for (int64_t i = 0; i < 512; ++i) {
+      rows.push_back(
+          Row({Value(int64_t{100000} + (i % 10)), Value(int64_t{2})}));
+    }
+    return rows;
+  };
+
+  uint64_t fused_tripped = 0;
+  const auto got_tripped = run_batches(
+      {make_miss_batch(100000, true), make_miss_batch(200000, false),
+       make_hit_batch(), make_hit_batch()},
+      &fused_tripped);
+  uint64_t fused_reset = 0;
+  const auto got_reset =
+      run_batches({make_miss_batch(100000, true), make_hit_batch(),
+                   make_miss_batch(200000, false), make_hit_batch()},
+                  &fused_reset);
+  EXPECT_EQ(got_tripped, got_reset);
+  EXPECT_EQ(fused_tripped, 0U);
+  if (StageEvalEnabled() && JitInt64Kernels::Available()) {
+    EXPECT_GE(fused_reset, 1U);
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

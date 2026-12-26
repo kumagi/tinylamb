@@ -11296,6 +11296,8 @@ Status OocGroupAggSink::InitSingleWorker(PipelineContext* ctx,
   fused_filter_batches_ = 0;
   fused_map_group_agg_batches_ = 0;
   fused_star_group_agg_batches_ = 0;
+  fused_map_consecutive_bailouts_ = 0;
+  fused_star_consecutive_bailouts_ = 0;
   in_fused_map_drain_ = false;
   if (!fused_map_rows_) {
     fused_map_rows_ = std::make_shared<std::atomic<size_t>>(0);
@@ -12985,6 +12987,38 @@ void OocGroupAggSink::EnsureFusedMapPlan(FusedMapPlan& plan, size_t ng,
     } else if (!unique.empty()) {
       plan.exprs = std::move(unique);
     }
+    auto count_external_calls = [](const LambScalar& prog) noexcept -> size_t {
+      size_t count = 0;
+      const auto is_text = [&](uint32_t id) noexcept {
+        if (id >= prog.code.size()) return false;
+        const VT t = prog.code[id].type;
+        return t == VT::kVarChar || t == VT::kBytes;
+      };
+      for (size_t id = 0; id < prog.code.size(); ++id) {
+        const auto& inst = prog.code[id];
+        if (inst.kind == LambScalar::Kind::kCallBuiltin) {
+          if (!prog.IsInlineBuiltin(id)) ++count;
+        } else if (inst.kind == LambScalar::Kind::kInSet) {
+          if (is_text(inst.lhs)) ++count;
+        } else if (inst.kind == LambScalar::Kind::kBinary) {
+          if (is_text(inst.lhs) || is_text(inst.rhs)) ++count;
+        }
+      }
+      return count;
+    };
+    size_t ext_calls = 0;
+    if (plan.merged_dag) {
+      ext_calls = count_external_calls(plan.merged_dag->stage.program);
+    } else {
+      for (const Child& c : plan.exprs) {
+        ext_calls += count_external_calls(c.stage.program);
+      }
+    }
+    if (ext_calls >= 2U) {
+      plan.merged_dag.reset();
+      plan.exprs.clear();
+      return;
+    }
     if (plan.merged_dag) {
       plan.has_numeric = HasNumericStageInput(plan.merged_dag->stage.program);
     } else {
@@ -13017,8 +13051,11 @@ StatusOr<std::optional<size_t>> OocGroupAggSink::TryConsumeStarProbeLeaf(
         ctx, 0, view, col_map, out_step_hits, out_step_null_rej);
   }
   const size_t K = view.steps.size();
-  if (in_fused_map_drain_ || !compact_active_ || compact_ == nullptr ||
-      !all_combinable_ || ProcessMemoryBudget::Global().AlwaysSpillEnabled() ||
+  constexpr uint8_t kMaxConsecutiveFusedBailouts = 2;
+  if (in_fused_map_drain_ ||
+      fused_star_consecutive_bailouts_ >= kMaxConsecutiveFusedBailouts ||
+      !compact_active_ || compact_ == nullptr || !all_combinable_ ||
+      ProcessMemoryBudget::Global().AlwaysSpillEnabled() ||
       partition_.Partitioned() ||
       (ctx != nullptr && ctx->grant.SpillRequested()) || group_join_active_ ||
       !JitInt64Kernels::Available() || batch_threshold_ == SIZE_MAX ||
@@ -13768,7 +13805,13 @@ StatusOr<std::optional<size_t>> OocGroupAggSink::TryConsumeStarProbeLeaf(
   args.out_step_null_rej = jit_nrej.data();
   const size_t done = active_kernel->RunFusedGroupedAggStage(args);
   if (done == SIZE_MAX) return Status::kMemoryLimitExceeded;
-  if (done == 0) return bail_or_drain();
+  if (done == 0) {
+    if (fused_star_consecutive_bailouts_ < kMaxConsecutiveFusedBailouts) {
+      ++fused_star_consecutive_bailouts_;
+    }
+    return bail_or_drain();
+  }
+  fused_star_consecutive_bailouts_ = 0;
   if (surrogate_active_) ReleaseSurrogateState();
   for (size_t k = 0; k < ng; ++k) {
     if (compact_->key_types[k] == VT::kNull) {
@@ -13808,8 +13851,11 @@ Status OocGroupAggSink::TryRunFusedMapGroupAgg(PipelineContext* ctx,
                                                bool always_spill,
                                                bool* handled) {
   *handled = false;
-  if (in_fused_map_drain_ || !compact_active_ || compact_ == nullptr ||
-      !all_combinable_ || always_spill || partition_.Partitioned() ||
+  constexpr uint8_t kMaxConsecutiveFusedBailouts = 2;
+  if (in_fused_map_drain_ ||
+      fused_map_consecutive_bailouts_ >= kMaxConsecutiveFusedBailouts ||
+      !compact_active_ || compact_ == nullptr || !all_combinable_ ||
+      always_spill || partition_.Partitioned() ||
       (ctx != nullptr && ctx->grant.SpillRequested()) || surrogate_active_ ||
       group_join_active_ || !JitInt64Kernels::Available() ||
       batch_threshold_ == SIZE_MAX || !StageEvalEnabled() ||
@@ -14322,7 +14368,13 @@ Status OocGroupAggSink::TryRunFusedMapGroupAgg(PipelineContext* ctx,
   args.count = run_n;
   const size_t done = active_kernel->RunFusedGroupedAggStage(args);
   if (done == SIZE_MAX) return Status::kMemoryLimitExceeded;
-  if (done == 0) return bail_or_drain();
+  if (done == 0) {
+    if (fused_map_consecutive_bailouts_ < kMaxConsecutiveFusedBailouts) {
+      ++fused_map_consecutive_bailouts_;
+    }
+    return bail_or_drain();
+  }
+  fused_map_consecutive_bailouts_ = 0;
   if (surrogate_active_) ReleaseSurrogateState();
   for (size_t k = 0; k < ng; ++k) {
     if (compact_->key_types[k] == VT::kNull) {
