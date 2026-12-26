@@ -117,7 +117,7 @@ Tier L の領域はタイル、ガード、マスク分岐、一時バッファ�
 | 新規（12-22） | 41 | 2026-12-22 統合改訂で各接頭辞の末尾番号から追加（既存 ID の再利用 0） |
 | **合計** | **127** | 軸 1: 21 / 軸 2: 13 / 軸 3: 38 / 軸 4: 11 / 軸 5: 20 / 軸 6: 11 / 軸 7: 13 |
 
-**実態集計（2026-12-25 `opt/unified-v3` Wave 4 完了時点、`check_rule_reachability.py --check-doc` 照合済み、127 原子規則）**: `実SQL発火済`: **8**（`R1, R2, R3, R4a, R5, R7a, R7b, R11`；別途 `legacy_markers` に `L12_explain=4`, `stage_opt_fused=62`, `stage_opt_in_range=1`, `stage_opt_unchecked=3`, `jit_group_agg=386`, `lamb_for_jit=1203` 等） / `部分`: **107** / `未接続`: **1**（`L5a`） / `未着手`: **11**（`R13–R17, C10, C12, E16, S9, S10, L16`）。`check_wiring.py --strict-stale --phase 5`: **0 allowlisted**（21 headers / 1,174 symbols）。
+**実態集計（2026-12-26 `opt/unified-v3` Wave 6 完了時点、`check_rule_reachability.py --check-doc` 照合済み、127 原子規則）**: `実SQL発火済`: **8**（`R1, R2, R3, R4a, R5, R7a, R7b, R11`；別途 `legacy_markers` に `L12_explain=4`, `stage_opt_fused=61`, `stage_opt_in_range=1`, `stage_opt_unchecked=3`, `jit_group_agg=386`, `lamb_agg_fused=258`, `lamb_dict_jit=496`, `lamb_for_jit=1008` 等） / `部分`: **109** / `未接続`: **1**（`L5a`） / `未着手`: **9**（`R13–R17, E16, S9, S10, L16`）。`check_wiring.py --strict-stale --phase 5`: **0 allowlisted**（21 headers / 1,179 symbols）。
 
 ### 4.0 接頭辞別 ID 索引と分割済み親 ID（永久予約）
 
@@ -199,9 +199,9 @@ Tier L の領域はタイル、ガード、マスク分岐、一時バッファ�
 | `C7` | 新規 | `DictCodeJoinAndRemap` | P2 | 部分（P3実装済・カウンタ未配線） | 同一辞書・同一照合ならコードを直接比較する。異なる小辞書やビルド側 HT には `Dict(d)` スコープで `code → (bucket_head / target_code / miss)` 変換表を 1 回構築する。 | 照合で複数項目が同値になる場合、NULL、重複チェーン、辞書寿命、`dict_size << rows` の費用条件を確認する。 |
 | `C8` | 新規 | `DerivedFramePrecompute` | P2 | 部分（P1拡張） | `kFrameSlot` から `Query` スコープで補助値（除算逆数 `{mul, shift, sign}`、`StringSlice` 8 B ヘッダ、コンパイル済み `LIKE`/Regex/`IN` 記述子、`DATE` 単位、再スケール済み `Decimal`）を生成する。 | コードキーを増やさず再束縛ごとに再計算する。空入力や未選択腕で不正パターン等の SQL エラーを先行発火させない（`err_tag` をフレームに保持し遅延観測）。 |
 | `C9` | 新規 | `NullBitmapWordLift` | P3 | 部分（P0最小・P1完遂） | NULL 厳格な部分グラフを `Word64` 平面へ昇格し、`u64` レジスタ累積で 64 行 1 ストアにする。全非 NULL は書込 0（`null_bm == nullptr`）とし、`bm.scan` ループと毎行 NULL RMW を全廃する。 | 非 NULL 厳格演算（`IS NULL`・`COALESCE`・`AND`/`OR`・`IFERROR` 等）は境界で分離する。末尾語の無効ビットをマスクする。 |
-| `C10` | 新規 | `RunAlignedIntersection` | P2 | 未着手（P3） | 複数の `Rle`/`Const` 列を共通細分し、`Weighted` ドメインのまま後段へ渡す。 | 平均 run 長 `< 4` は `Flat` へ戻す。`ExactF64Sum` は `x * w` の先行丸めをせず厳密重み加算し、整数和は `Int128` 溢れを検査する。 |
+| `C10` | 新規 | `RunAlignedIntersection` | P2 | 部分（W6実装済・カウンタ未配線） | 複数の `Rle`/`Const` 列を共通細分し、`Weighted` ドメインのまま後段へ渡す。 | 平均 run 長 `< 4` は `Flat` へ戻す。`ExactF64Sum` は `x * w` の先行丸めをせず厳密重み加算し、整数和は `Int128` 溢れを検査する。 |
 | `C11` | 新規 | `ProductDictAndDictGroupBy` | P2 | 部分（P3 1/2キー実装済・カウンタ未配線） | `∏(card(D_i) + has_null_i) ≤ B_lut` のとき複数辞書列を合成コード化し、多列 LUT またはハッシュなし `DenseArray` 集約へ渡す。 | 照合同値（`und:ci`）の縮約、NULL 専用コード、積の溢れ検査、範囲外コード拒否（`kCorrupt`）を行う。 |
-| `C12` | 新規 | `EncodingPreservingTransfer` | P2 | 未着手（P3） | `Const`/`Dict`/`Rle` を `TileView` 演算子間で `Flat` 化せず保持して受け渡す。 | 借用寿命を `BufferPin` で管理し、退避前に所有化する。`dict_size > rows` 等で不利な場合は `Flat` へ解除する。 |
+| `C12` | 新規 | `EncodingPreservingTransfer` | P2 | 部分（W6実装済・カウンタ未配線） | `Const`/`Dict`/`Rle` を `TileView` 演算子間で `Flat` 化せず保持して受け渡す。 | 借用寿命を `BufferPin` で管理し、退避前に所有化する。`dict_size > rows` 等で不利な場合は `Flat` へ解除する。 |
 | `C13` | 新規 | `FrameSlotShapeClassify` | P2 | 部分（W1実装済・カウンタ未配線） | `kFrameSlot` の有限 `ShapeClass` タグ（`DivClass`/`LikeShape`/`InTier`/`SliceLenClass`/`DecScale`、§3）を IR・G2・JIT キャッシュキーへ昇格し、ループ内 `switch` と不要ヘルパ呼出を消去する。 | 正確な値・閾値・`[min, max]` はキーに混ぜない。P2 最先頭で確定し、版数上限を `M8`（最大 8 版/ステージ）で管理する。 |
 | `C14` | 新規 | `WeakestPrecondGuardInject` | P3 | 部分（W1実装済・カウンタ未配線） | 検査除去・高速経路の後方最弱事前条件（WP）を導出し、ブロック/タイル入口の `O(1)` ビットマスク検査へ集約する（充足版 1＋一般版 1）。 | 厳密要約（`Proven`/`Guard`、ZoneMap 等）のみ使用し、`Estimate` は厳禁。`[min, max]` は JIT キーに含めず `unchecked` ビット列のみ含める。 |
 
