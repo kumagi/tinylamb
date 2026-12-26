@@ -6289,21 +6289,27 @@ TEST(StatsV9CollectionTest,
        Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
   const Expression expr_ab = BinaryExpressionExp(
       ColumnValueExp("a"), BinaryOperation::kAdd, ColumnValueExp("b"));
+  const auto key_ab = TableStatistics::CanonicalizeExpressionKey(sc, expr_ab);
+  ASSERT_TRUE(key_ab.has_value());
   {
     TransactionContext ctx = db->BeginContext();
     ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, sc));
-    ExtendedStatDefinition def;
-    def.stat_name = "ez_ab";
-    def.table_name = "ez_t";
-    def.user_declared = true;
-    def.expr_defs.push_back(ExpressionStatDef{
-        .expr_sql = "a + b",
-        .canonical_key = "",
-        .result_type = ValueType::kInt64,
-        .compiled_expr = expr_ab,
-    });
-    ASSERT_SUCCESS(db->CreateExtendedStatistic(ctx, def));
-    ASSERT_SUCCESS(db->RefreshStatistics(ctx, "ez_t"));
+    ExtendedStatDefinition def{
+        .stat_name = "ez_ab",
+        .table_canonical = "ez_t",
+        .kinds_mask = kExtStatKindAll,
+        .col_names = {},
+        .expr_defs = {ExpressionStatDef{.expr_sql = "a + b",
+                                        .canonical_key = *key_ab,
+                                        .ref_cols = {"a", "b"},
+                                        .compiled_expr = expr_ab}},
+    };
+    ASSERT_SUCCESS(db->CreateExtendedStatistics(ctx, def));
+    AnalyzeOptions opts;
+    opts.ext_stats_defs.push_back(def);
+    TableStatistics empty_st(sc);
+    ASSERT_SUCCESS(empty_st.Update(ctx.txn_, tbl, nullptr, opts));
+    ASSERT_SUCCESS(db->UpdateStatistics(ctx, "ez_t", empty_st));
     ASSERT_SUCCESS(ctx.PreCommit());
   }
 
@@ -6324,18 +6330,20 @@ TEST(StatsV9CollectionTest,
     ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ctx, "ez_t"));
     ASSIGN_OR_ASSERT_FAIL(TableStatistics, prev,
                           db->GetStatistics(ctx, "ez_t"));
-    ExtendedStatDefinition uncompiled_def;
-    uncompiled_def.stat_name = "ez_ab";
-    uncompiled_def.table_name = "ez_t";
-    uncompiled_def.user_declared = true;
-    uncompiled_def.expr_defs.push_back(ExpressionStatDef{
-        .expr_sql = "a + b",
-        .canonical_key = "",
-        .result_type = ValueType::kInt64,
-        .compiled_expr = nullptr,
-    });
+    ExtendedStatDefinition uncompiled_def{
+        .stat_name = "ez_ab",
+        .table_canonical = "ez_t",
+        .kinds_mask = kExtStatKindAll,
+        .col_names = {},
+        .expr_defs = {ExpressionStatDef{.expr_sql = "a + b",
+                                        .canonical_key = *key_ab,
+                                        .ref_cols = {"a", "b"},
+                                        .compiled_expr = nullptr}},
+    };
+    AnalyzeOptions opts;
+    opts.ext_stats_defs.push_back(uncompiled_def);
     TableStatistics next(sc);
-    ASSERT_SUCCESS(next.Collect(ctx.txn_, tbl, {}, {uncompiled_def}));
+    ASSERT_SUCCESS(next.Update(ctx.txn_, tbl, nullptr, opts));
     next.PreserveUncompiledExpressionStats(prev, {uncompiled_def});
     ASSERT_SUCCESS(ctx.PreCommit());
 
