@@ -7589,7 +7589,6 @@ void CodegenBuilder::EmitStage(
     }
 
     if (is_reduce) {
-      CHECK_MSG(W <= 8U, "reduce oow_scratch holds at most 8 i64 lanes");
       const size_t na = reduce_aggs.size();
       // G1: hoist invariant direct-input pointers, null bitmaps, and K5b `w0`
       // shifts into the preheader while they fit comfortably in GPRs. The

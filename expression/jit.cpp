@@ -4050,7 +4050,6 @@ uint64_t JitInt64Kernels::RunReduceStage(
   array<bool, kMaxReduceStageAggs> saw_in_win_nz{};
   first_miss_w0.fill(-1);
 
-  alignas(64) array<uint64_t, 8> oow_scratch{};
   array<Impl::ReduceK5bOut, kMaxReduceStageAggs> k5b_out;
   ExactF64MissBuf* usable_miss =
       (args.miss_buf != nullptr && args.miss_buf->bits != nullptr &&
@@ -4065,7 +4064,6 @@ uint64_t JitInt64Kernels::RunReduceStage(
   desc.selection = args.selection;
   desc.miss_buf = usable_miss;
   desc.k5b_out = any_sum_double ? k5b_out.data() : nullptr;
-  desc.oow_scratch = any_sum_double ? oow_scratch.data() : nullptr;
   for (size_t a = 0; a < na; ++a) {
     const auto& binding = impl_->reduce_aggs[a];
     const auto& spec = binding.spec;

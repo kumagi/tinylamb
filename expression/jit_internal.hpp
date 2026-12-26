@@ -776,7 +776,6 @@ struct JitInt64Kernels::Impl : std::enable_shared_from_this<Impl> {
     uint8_t* state_buf{nullptr};
     ExactF64MissBuf* miss_buf{nullptr};  // null when unusable / cap == 0
     ReduceK5bOut* k5b_out{nullptr};      // [na]
-    uint64_t* oow_scratch{nullptr};      // alignas(64) [8]
     const int64_t* dvals[kMaxReduceStageAggs]{};
     const uint64_t* dnulls[kMaxReduceStageAggs]{};
     int32_t w0[kMaxReduceStageAggs]{};
