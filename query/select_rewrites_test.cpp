@@ -298,6 +298,73 @@ TEST_F(SelectRewritesTest, FlattenDerivedSourcesInlinesSimpleSubquery) {
 }
 
 TEST_F(SelectRewritesTest,
+       FlattenDerivedSourcesAvoidsBareAliasCaptureInClauses) {
+  auto order_stmt = ParseSelect(
+      "SELECT id, price, price_real FROM "
+      "(SELECT id, 5 AS price, price AS price_real FROM items) s "
+      "ORDER BY price_real");
+  ASSERT_NE(order_stmt, nullptr);
+
+  (void)FlattenDerivedSources(order_stmt.get(), *ctx_);
+
+  ASSERT_EQ(order_stmt->OrderBy().size(), 1U);
+  const Expression& ord = order_stmt->OrderBy()[0].expression;
+  ASSERT_NE(ord, nullptr);
+  ASSERT_EQ(ord->Type(), TypeTag::kColumnValue);
+  const ColumnName& ord_col = ord->AsColumnValue().GetColumnName();
+  // Must NOT rewrite to bare `price` (which `5 AS price` would capture).
+  EXPECT_FALSE(ord_col.schema.empty() && ord_col.name == "price")
+      << ord_col.ToString();
+
+  auto gb_stmt = ParseSelect(
+      "SELECT price, price_real, COUNT(*) FROM "
+      "(SELECT 5 AS price, price AS price_real FROM items) s "
+      "GROUP BY price, price_real HAVING price_real > 100");
+  ASSERT_NE(gb_stmt, nullptr);
+
+  EXPECT_FALSE(FlattenDerivedSources(gb_stmt.get(), *ctx_));
+
+  auto don_stmt = ParseSelect(
+      "SELECT DISTINCT ON (price_real) id, price, price_real FROM "
+      "(SELECT id, 5 AS price, price AS price_real FROM items) s "
+      "ORDER BY price_real, id");
+  ASSERT_NE(don_stmt, nullptr);
+
+  (void)FlattenDerivedSources(don_stmt.get(), *ctx_);
+
+  ASSERT_EQ(don_stmt->DistinctOn().size(), 1U);
+  const Expression& don = don_stmt->DistinctOn()[0];
+  ASSERT_NE(don, nullptr);
+  ASSERT_EQ(don->Type(), TypeTag::kColumnValue);
+  const ColumnName& don_col = don->AsColumnValue().GetColumnName();
+  EXPECT_FALSE(don_col.schema.empty() && don_col.name == "price")
+      << don_col.ToString();
+
+  auto sql_exec = [&](const std::string& sql) {
+    StatusOr<Executor> prep = engine_->Prepare(*ctx_, sql);
+    EXPECT_TRUE(prep.HasValue()) << sql << "\n" << engine_->LastError();
+    std::vector<Row> rows;
+    if (!prep.HasValue()) {
+      return rows;
+    }
+    Row row;
+    while (prep.Value()->Next(&row, nullptr)) {
+      rows.push_back(row);
+    }
+    return rows;
+  };
+  const auto gb_rows = sql_exec(
+      "SELECT price, price_real, COUNT(*) FROM "
+      "(SELECT 5 AS price, price AS price_real FROM items) s "
+      "GROUP BY price, price_real HAVING price_real > 0 "
+      "ORDER BY price_real");
+  EXPECT_GE(gb_rows.size(), 2U);
+  for (size_t i = 1; i < gb_rows.size(); ++i) {
+    EXPECT_LT(gb_rows[i - 1][1], gb_rows[i][1]);
+  }
+}
+
+TEST_F(SelectRewritesTest,
        FlattenDerivedSourcesSkipsQueryExpressionOuterReferences) {
   // A kQueryExp is opaque to ExpressionChildren: a `d.col` reference inside
   // the subquery would survive substitution and silently rebind to the base

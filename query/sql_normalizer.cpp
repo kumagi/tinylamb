@@ -788,6 +788,53 @@ bool FlattenGroupedDerivedJoinCore(Stmt* outer) {
   if (!m.ok) {
     return false;
   }
+  // Refuse flattening when substituting a derived-table column into a clause
+  // that resolves SELECT-list aliases (GROUP BY, HAVING, QUALIFY, DISTINCT ON,
+  // ORDER BY) would emit an unqualified inner column captured by a shadowing
+  // alias in the flattened SELECT list (e.g. `5 AS a, a AS a_real` with
+  // `ORDER BY a_real` -> bare `ORDER BY a`).
+  StrSet emitted_shadow_aliases;
+  for (const auto& item : m.sel) {
+    if (item.name.empty()) {
+      continue;
+    }
+    if (IsCol(item.expression) && Col(item.expression).schema.empty() &&
+        IdEq(Col(item.expression).name, item.name)) {
+      continue;
+    }
+    emitted_shadow_aliases.insert(Low(item.name));
+  }
+  StrSet captured_outputs;
+  if (!emitted_shadow_aliases.empty()) {
+    for (const auto& [k, v] : outputs) {
+      if (AnyExpressionNode(v, [&](const Expr& n) {
+            return IsCol(n) && Col(n).schema.empty() && Col(n).name != "*" &&
+                   emitted_shadow_aliases.contains(Low(Col(n).name));
+          })) {
+        captured_outputs.insert(k);
+      }
+    }
+  }
+  const auto has_captured_ref = [&](const Expr& expr) {
+    if (captured_outputs.empty() || !expr) {
+      return false;
+    }
+    return AnyExpressionNode(expr, [&](const Expr& n) {
+      if (!IsCol(n)) {
+        return false;
+      }
+      const auto& c = Col(n);
+      if (c.name == "*" || (!c.schema.empty() && !IdEq(c.schema, d.alias))) {
+        return false;
+      }
+      return captured_outputs.contains(Low(c.name));
+    });
+  };
+  if (has_captured_ref(outer->Having()) || has_captured_ref(outer->Qualify()) ||
+      rg::any_of(outer->GroupBy(), has_captured_ref) ||
+      rg::any_of(outer->DistinctOn(), has_captured_ref)) {
+    return false;
+  }
   auto no = outer->OrderBy();
   for (auto& term : no) {
     if (!term.ordinal_resolved && IsCol(term.expression)) {
@@ -800,6 +847,9 @@ bool FlattenGroupedDerivedJoinCore(Stmt* outer) {
         rg::any_of(term.expression->TouchedColumns(), [&](const CN& c) {
           return c.schema.empty() && is_shadow_alias(c.name);
         })) {
+      return false;
+    }
+    if (has_captured_ref(term.expression)) {
       return false;
     }
     auto mapped = sub(term.expression);
