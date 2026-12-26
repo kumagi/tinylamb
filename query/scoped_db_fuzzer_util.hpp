@@ -115,7 +115,8 @@ class ScopedDb {
     // purpose.
     for (const char* suffix :
          {".db", ".tmp", ".db.tmp", ".db.ckpt", ".db.ckpt.tmp", ".ckpt",
-          ".ckpt.tmp", ".log", ".log.meta", ".log.meta.tmp", ".last_checkpoint",
+          ".ckpt.tmp", ".db.cefb", ".db.cefb.tmp", ".cefb", ".cefb.tmp", ".log",
+          ".log.meta", ".log.meta.tmp", ".last_checkpoint",
           ".last_checkpoint.tmp"}) {
       std::filesystem::remove(name_ + suffix, ec);
     }
