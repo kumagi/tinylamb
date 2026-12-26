@@ -19,6 +19,7 @@
 #include "plan/aggregation_plan.hpp"
 #include "plan/cascades_rules_internal.hpp"
 #include "plan/cascades_test.hpp"
+#include "plan/empty_plan.hpp"
 #include "plan/free_join_plan.hpp"
 #include "plan/full_scan_plan.hpp"
 #include "plan/incremental_sort_plan.hpp"
@@ -10349,8 +10350,8 @@ TEST(CascadesTest, AttenuatedLimitHintPropagatesThroughSelectionAndJoins) {
   EXPECT_EQ(ro_kids[0].limit_hint, kMax);
   EXPECT_EQ(ro_kids[1].limit_hint, 10U);
   const auto fo_kids = SearchEngine::RequiredChildProperties(full_outer, req);
-  EXPECT_EQ(fo_kids[0].limit_hint, 10U);
-  EXPECT_EQ(fo_kids[1].limit_hint, 10U);
+  EXPECT_EQ(fo_kids[0].limit_hint, kMax);
+  EXPECT_EQ(fo_kids[1].limit_hint, kMax);
   const auto cross_kids = SearchEngine::RequiredChildProperties(cross, req);
   EXPECT_EQ(cross_kids[0].limit_hint, 10U);
   EXPECT_EQ(cross_kids[1].limit_hint, kMax);
@@ -10371,6 +10372,10 @@ TEST(CascadesTest, AttenuatedLimitHintPropagatesThroughSelectionAndJoins) {
             0U);
   EXPECT_EQ(
       SearchEngine::RequiredChildProperties(inner, zero_req)[0].limit_hint, 0U);
+  const auto fo_zero =
+      SearchEngine::RequiredChildProperties(full_outer, zero_req);
+  EXPECT_EQ(fo_zero[0].limit_hint, 0U);
+  EXPECT_EQ(fo_zero[1].limit_hint, 0U);
   PhysicalProperties unbounded_req;
   unbounded_req.limit_hint = kMax;
   EXPECT_EQ(
@@ -12013,6 +12018,278 @@ TEST(CascadesTest, SolveJoinOrderIndexJoinCoversNonInnerFanoutAndLeafIo) {
       run_non_inner(JoinKind::kLeftOuter, eq_idx, {}, 1000.0, 50000, true);
   EXPECT_GT(fan100, fan1 * 5.0);
   EXPECT_GT(fan100_leaf, fan100);
+
+  db->DeleteAll();
+}
+
+TEST(CascadesTest, LimitHintBuildLeftCteConsumerAndEmptyStartupPruneGuards) {
+  constexpr size_t kMax = std::numeric_limits<size_t>::max();
+  auto db = Database::Create("bb_guards_" + RandomString()).MoveValue();
+  const Schema sc("t", {Column("k", ValueType::kInt64)});
+  TransactionContext ctx = db->BeginContext();
+  ASSERT_TRUE(db->CreateTable(ctx, sc).HasValue());
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, ctx.GetTable("t"));
+  ASSERT_SUCCESS(ctx.PreCommit());
+
+  const auto make_st = [&](size_t rows) {
+    auto st = std::make_shared<TableStatistics>(sc);
+    st->Assign(rows,
+               {ColumnStats::FromRawParts(ValueType::kInt64, rows, 0, rows, {},
+                                          {}, {}, {}, 0.0)},
+               0, true);
+    return st;
+  };
+  const RuleSet empty_rules;
+
+  // 1. Potential BuildLeft child (`small JOIN big LIMIT 5`) receives kMax
+  //    limit_hint, while probe child (`big JOIN small LIMIT 5`) receives a
+  //    finite limit_hint.
+  auto run_join_limit = [&](size_t left_rows, size_t right_rows) {
+    Memo memo;
+    (void)memo.Build({"l", "r"});
+    memo.SetTableSchemas({{"l", sc}, {"r", sc}});
+    const Expression eq = BinaryExpressionExp(
+        ColumnValueExp("l.k"), BinaryOperation::kEquals, ColumnValueExp("r.k"));
+    const GroupId gl = memo.EnsureGroup({"l"});
+    const GroupId gr = memo.EnsureGroup({"r"});
+    const GroupId jg = memo.EnsureDerivedGroup({"l", "r"}, "j_lim");
+    EXPECT_TRUE(memo.AddExpression(
+        jg, LogicalExpression{.operation = LogicalOperator::kJoin,
+                              .children = {gl, gr},
+                              .predicate = eq}));
+    const GroupId lim_g = memo.EnsureDerivedGroup({"l", "r"}, "lim_top");
+    EXPECT_TRUE(memo.AddExpression(
+        lim_g, LogicalExpression{.operation = LogicalOperator::kLimit,
+                                 .children = {jg},
+                                 .limit_count = 5}));
+    RuleContext rc;
+    rc.tables = {{"l", tbl}, {"r", tbl}};
+    rc.statistics = {{"l", make_st(left_rows)}, {"r", make_st(right_rows)}};
+    std::vector<size_t> left_limits;
+    ImplementationRuleSet impl;
+    impl.Add(ImplementationRule(
+        "scan", Pattern::Op(LogicalOperator::kScan, {}),
+        [&](GroupId g, const Memo&, const Bindings&, const LogicalExpression&,
+            const std::vector<BestPlan>&, const PhysicalProperties& p,
+            const RuleContext&) -> std::vector<PlanAlternative> {
+          if (g == gl) {
+            left_limits.push_back(p.limit_hint);
+          }
+          return {PlanAlternative{
+              .plan = std::make_shared<ValuesPlan>(sc, std::vector<Row>{}),
+              .local_cost = 10.0,
+              .estimated_rows =
+                  static_cast<double>(g == gl ? left_rows : right_rows),
+              .cost_breakdown = {.seq_io = 10.0}}};
+        },
+        LogicalOperator::kScan));
+    impl.Add(ImplementationRule(
+        "join",
+        Pattern::Op(LogicalOperator::kJoin, {Pattern::Any(), Pattern::Any()}),
+        [&](GroupId, const Memo&, const Bindings&, const LogicalExpression&,
+            const std::vector<BestPlan>& kids, const PhysicalProperties&,
+            const RuleContext&) -> std::vector<PlanAlternative> {
+          return {PlanAlternative{.plan = kids[0].plan,
+                                  .local_cost = 1.0,
+                                  .estimated_rows = 5.0,
+                                  .cost_breakdown = {.cpu = 1.0}}};
+        },
+        LogicalOperator::kJoin));
+    impl.Add(ImplementationRule(
+        "lim", Pattern::Op(LogicalOperator::kLimit, {Pattern::Any()}),
+        [&](GroupId, const Memo&, const Bindings&, const LogicalExpression&,
+            const std::vector<BestPlan>& kids, const PhysicalProperties&,
+            const RuleContext&) -> std::vector<PlanAlternative> {
+          return {PlanAlternative{.plan = kids[0].plan,
+                                  .local_cost = 0.1,
+                                  .estimated_rows = 5.0,
+                                  .cost_breakdown = {.cpu = 0.1}}};
+        },
+        LogicalOperator::kLimit));
+    rc.implementation_rules = &impl;
+    SearchEngine engine(std::move(memo), empty_rules);
+    EXPECT_TRUE(
+        engine.Optimize(lim_g, PhysicalProperties{}, impl, rc).has_value());
+    return left_limits;
+  };
+  const auto small_left = run_join_limit(10, 100000);
+  ASSERT_FALSE(small_left.empty());
+  EXPECT_TRUE(
+      std::ranges::all_of(small_left, [&](size_t v) { return v == kMax; }));
+  const auto big_left = run_join_limit(100000, 10);
+  ASSERT_FALSE(big_left.empty());
+  EXPECT_TRUE(std::ranges::any_of(
+      big_left, [&](size_t v) { return v != kMax && v > 0; }));
+
+  // 2. Startup pruning must NOT prune a join over an empty right child group
+  //    whose join alternative collapses to a 0-cost EmptyPlan.
+  {
+    Memo memo;
+    (void)memo.Build({"l", "r"});
+    memo.SetTableSchemas({{"l", sc}, {"r", sc}});
+    const GroupId gl = memo.EnsureGroup({"l"});
+    const GroupId gr_scan = memo.EnsureGroup({"r"});
+    const GroupId gr = memo.EnsureDerivedGroup({"r"}, "empty_r");
+    ASSERT_TRUE(memo.AddExpression(
+        gr, LogicalExpression{.operation = LogicalOperator::kEmpty,
+                              .children = {gr_scan},
+                              .output_schema = sc}));
+    const GroupId jg = memo.EnsureDerivedGroup({"l", "r"}, "j_empty");
+    // Alternative 0: cheap dummy scan (cost 5) sets tight upper bound 5.
+    ASSERT_TRUE(memo.AddExpression(
+        jg, LogicalExpression{.operation = LogicalOperator::kDummyScan,
+                              .output_schema = sc}));
+    // Alternative 1: Join(expensive l [startup 100], empty r) -> EmptyPlan (0).
+    ASSERT_TRUE(memo.AddExpression(
+        jg, LogicalExpression{.operation = LogicalOperator::kJoin,
+                              .children = {gl, gr}}));
+    ImplementationRuleSet impl;
+    impl.Add(ImplementationRule(
+        "dummy", Pattern::Op(LogicalOperator::kDummyScan, {}),
+        [&](GroupId, const Memo&, const Bindings&, const LogicalExpression&,
+            const std::vector<BestPlan>&, const PhysicalProperties&,
+            const RuleContext&) -> std::vector<PlanAlternative> {
+          return {PlanAlternative{
+              .plan = std::make_shared<ValuesPlan>(sc, std::vector<Row>{}),
+              .local_cost = 5.0,
+              .estimated_rows = 10.0,
+              .startup_cost = 5.0,
+              .has_startup_cost = true,
+              .cost_breakdown = {.cpu = 5.0}}};
+        },
+        LogicalOperator::kDummyScan));
+    impl.Add(ImplementationRule(
+        "scan", Pattern::Op(LogicalOperator::kScan, {}),
+        [&](GroupId, const Memo&, const Bindings&, const LogicalExpression&,
+            const std::vector<BestPlan>&, const PhysicalProperties&,
+            const RuleContext&) -> std::vector<PlanAlternative> {
+          return {PlanAlternative{
+              .plan = std::make_shared<ValuesPlan>(sc, std::vector<Row>{}),
+              .local_cost = 100.0,
+              .estimated_rows = 1000.0,
+              .startup_cost = 100.0,
+              .has_startup_cost = true,
+              .cost_breakdown = {.seq_io = 100.0}}};
+        },
+        LogicalOperator::kScan));
+    impl.Add(ImplementationRule(
+        "empty", Pattern::Op(LogicalOperator::kEmpty, {Pattern::Any()}),
+        [&](GroupId, const Memo&, const Bindings&, const LogicalExpression&,
+            const std::vector<BestPlan>&, const PhysicalProperties&,
+            const RuleContext&) -> std::vector<PlanAlternative> {
+          return {PlanAlternative{.plan = std::make_shared<EmptyPlan>(sc),
+                                  .local_cost = 0.0,
+                                  .estimated_rows = 0.0,
+                                  .child_cost_override = 0.0,
+                                  .startup_cost = 0.0,
+                                  .has_startup_cost = true}};
+        },
+        LogicalOperator::kEmpty));
+    impl.Add(ImplementationRule(
+        "join",
+        Pattern::Op(LogicalOperator::kJoin, {Pattern::Any(), Pattern::Any()}),
+        [&](GroupId, const Memo&, const Bindings&, const LogicalExpression&,
+            const std::vector<BestPlan>& kids, const PhysicalProperties&,
+            const RuleContext&) -> std::vector<PlanAlternative> {
+          if (kids[1].plan->NodeKind() == PlanKind::kEmpty) {
+            return {PlanAlternative{.plan = std::make_shared<EmptyPlan>(sc),
+                                    .local_cost = 0.0,
+                                    .estimated_rows = 0.0,
+                                    .child_cost_override = 0.0,
+                                    .startup_cost = 0.0,
+                                    .has_startup_cost = true}};
+          }
+          return {PlanAlternative{.plan = kids[0].plan,
+                                  .local_cost = 10.0,
+                                  .estimated_rows = 100.0,
+                                  .cost_breakdown = {.cpu = 10.0}}};
+        },
+        LogicalOperator::kJoin));
+    RuleContext rc;
+    rc.implementation_rules = &impl;
+    PhysicalProperties req;
+    req.limit_hint = 5;
+    SearchEngine engine(std::move(memo), empty_rules);
+    const auto best = engine.Optimize(jg, req, impl, rc);
+    ASSERT_TRUE(best.has_value());
+    EXPECT_EQ(best->plan->NodeKind(), PlanKind::kEmpty);
+    EXPECT_DOUBLE_EQ(best->cost, 0.0);
+  }
+
+  // 3. kCteConsumer must not be treated as a leaf group that reuses an
+  //    unbounded startup LB when a cheaper low-startup plan appears under
+  //    LIMIT.
+  {
+    Memo memo;
+    memo.SetTableSchemas({{"c", sc}});
+    (void)memo.Build({"c"});
+    const GroupId cg = memo.EnsureDerivedGroup({"c"}, "cte_cons");
+    ASSERT_TRUE(memo.AddExpression(
+        cg, LogicalExpression{.operation = LogicalOperator::kCteConsumer,
+                              .table = "c",
+                              .output_schema = sc,
+                              .cte_id = 1}));
+    const GroupId root = memo.EnsureDerivedGroup({"c"}, "cte_root");
+    ASSERT_TRUE(memo.AddExpression(
+        root, LogicalExpression{.operation = LogicalOperator::kDummyScan,
+                                .output_schema = sc}));
+    ASSERT_TRUE(memo.AddExpression(
+        root, LogicalExpression{.operation = LogicalOperator::kSelection,
+                                .children = {cg},
+                                .predicate = EqExp("c.k", Value(int64_t{1}))}));
+    ImplementationRuleSet impl;
+    impl.Add(ImplementationRule(
+        "dummy", Pattern::Op(LogicalOperator::kDummyScan, {}),
+        [&](GroupId, const Memo&, const Bindings&, const LogicalExpression&,
+            const std::vector<BestPlan>&, const PhysicalProperties&,
+            const RuleContext&) -> std::vector<PlanAlternative> {
+          return {PlanAlternative{
+              .plan = std::make_shared<ValuesPlan>(sc, std::vector<Row>{}),
+              .local_cost = 10.0,
+              .estimated_rows = 10.0,
+              .startup_cost = 10.0,
+              .has_startup_cost = true,
+              .cost_breakdown = {.cpu = 10.0}}};
+        },
+        LogicalOperator::kDummyScan));
+    impl.Add(ImplementationRule(
+        "cte", Pattern::Op(LogicalOperator::kCteConsumer, {}),
+        [&](GroupId, const Memo&, const Bindings&, const LogicalExpression&,
+            const std::vector<BestPlan>&, const PhysicalProperties& p,
+            const RuleContext&) -> std::vector<PlanAlternative> {
+          const double total_cost = (p.limit_hint == kMax) ? 50.0 : 5.0;
+          const double st_cost = (p.limit_hint == kMax) ? 50.0 : 1.0;
+          return {PlanAlternative{
+              .plan = std::make_shared<ValuesPlan>(sc, std::vector<Row>{}),
+              .local_cost = total_cost,
+              .estimated_rows = 1000.0,
+              .startup_cost = st_cost,
+              .has_startup_cost = true,
+              .cost_breakdown = {.cpu = total_cost}}};
+        },
+        LogicalOperator::kCteConsumer));
+    impl.Add(ImplementationRule(
+        "sel", Pattern::Op(LogicalOperator::kSelection, {Pattern::Any()}),
+        [&](GroupId, const Memo&, const Bindings&, const LogicalExpression&,
+            const std::vector<BestPlan>& kids, const PhysicalProperties&,
+            const RuleContext&) -> std::vector<PlanAlternative> {
+          return {PlanAlternative{.plan = kids[0].plan,
+                                  .local_cost = 0.0,
+                                  .estimated_rows = 1000.0}};
+        },
+        LogicalOperator::kSelection));
+    RuleContext rc;
+    rc.implementation_rules = &impl;
+    SearchEngine engine(std::move(memo), empty_rules);
+    // Prime unbounded group_min_startup_lb_[cg] = 50.0.
+    ASSERT_TRUE(
+        engine.Optimize(cg, PhysicalProperties{}, impl, rc).has_value());
+    PhysicalProperties req;
+    req.limit_hint = 5;
+    const auto best = engine.Optimize(root, req, impl, rc);
+    ASSERT_TRUE(best.has_value());
+    EXPECT_LT(best->startup_cost, 10.0);
+  }
 
   db->DeleteAll();
 }

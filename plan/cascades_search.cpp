@@ -4290,8 +4290,12 @@ std::vector<PP> SearchEngine::RequiredChildProperties(const LE& e,
     } else if (op == LO::kOuterJoin && e.join_type == 1) {
       right_req.limit_hint = req.limit_hint;
     } else if (op == LO::kOuterJoin && e.join_type == 2) {
-      left_req.limit_hint = req.limit_hint;
-      right_req.limit_hint = req.limit_hint;
+      // FULL OUTER JOIN must fully materialize its build side and drain
+      // unmatched rows, so never propagate a non-zero finite limit_hint.
+      if (req.limit_hint == 0) {
+        left_req.limit_hint = 0;
+        right_req.limit_hint = 0;
+      }
     } else if (op == LO::kJoin) {
       const auto jk = static_cast<JoinKind>(e.join_type);
       left_req.limit_hint =
@@ -5503,8 +5507,9 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
     }
     const Group& cg = memo_.Get(gid);
     return !cg.expressions.empty() &&
-           rg::all_of(cg.expressions,
-                      [](const LE& ce) { return ce.children.empty(); });
+           rg::all_of(cg.expressions, [](const LE& ce) {
+             return ce.children.empty() && ce.operation != LO::kCteConsumer;
+           });
   };
 
   auto is_uncond_blocking_group = [&](GroupId gid) -> bool {
@@ -5939,8 +5944,8 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
           const double sel = EstimateSelectionLimitSelectivity(memo_, e, ctx);
           base[0].limit_hint = AttenuateLimitHint(
               f.props.limit_hint, sel, kDefaultSelectionLimitSelectivity);
-        } else if (((e.operation == LO::kJoin && e.join_type == 0) ||
-                    OneOf(e.operation, LO::kSemiJoin, LO::kAntiJoin)) &&
+        } else if (OneOf(e.operation, LO::kJoin, LO::kOuterJoin, LO::kSemiJoin,
+                         LO::kAntiJoin) &&
                    e.children.size() == 2) {
           auto lookup_pre_cached_rows =
               [&](GroupId gid, bool allow_ce_cache) -> std::optional<double> {
@@ -5984,23 +5989,87 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
             }
             return std::nullopt;
           };
+          auto estimate_side_row_bytes = [&](GroupId gid) -> double {
+            const Group& cg = memo_.Get(memo_.FindGroup(gid));
+            const auto& schemas = memo_.GetTableSchemas();
+            size_t total = 0;
+            bool any = false;
+            for (const std::string& rel : cg.relations) {
+              if (const auto sit = schemas.find(rel); sit != schemas.end()) {
+                total += EstimateSchemaRowBytes(sit->second, 0);
+                any = true;
+              }
+            }
+            return static_cast<double>(any ? std::max<size_t>(16, total) : 64U);
+          };
           const bool out_is_inner =
               e.operation == LO::kJoin && e.join_type == 0;
-          const std::optional<double> out_rows =
-              f.gc.has_value()
-                  ? ((std::isfinite(f.gc->rows) && f.gc->rows > 0.0)
-                         ? std::optional<double>(f.gc->rows)
-                         : std::nullopt)
-                  : lookup_pre_cached_rows(f.g, out_is_inner);
-          const std::optional<double> left_rows =
-              out_rows.has_value() ? lookup_pre_cached_rows(
-                                         e.children[0], /*allow_ce_cache=*/true)
-                                   : std::nullopt;
-          if (out_rows.has_value() && left_rows.has_value()) {
-            const double sel =
-                QuantizeJoinLimitSelectivity(*out_rows / *left_rows);
-            base[0].limit_hint = AttenuateLimitHint(
-                f.props.limit_hint, sel, kDefaultJoinLimitSelectivity);
+          const bool is_left_outer =
+              e.operation == LO::kOuterJoin && e.join_type == 0;
+          const bool is_right_outer =
+              e.operation == LO::kOuterJoin && e.join_type == 1;
+          const bool is_existence =
+              OneOf(e.operation, LO::kSemiJoin, LO::kAntiJoin);
+          const bool is_mark_left_ok =
+              e.operation == LO::kJoin &&
+              e.join_type == static_cast<uint8_t>(JoinKind::kMark) &&
+              !e.mark_null_aware;
+          const bool is_non_na_anti =
+              e.operation == LO::kAntiJoin &&
+              e.join_type != static_cast<uint8_t>(JoinKind::kNullAwareAnti);
+          const bool has_pred = e.predicate && *e.predicate;
+          if (out_is_inner || is_existence) {
+            const std::optional<double> out_rows =
+                f.gc.has_value()
+                    ? ((std::isfinite(f.gc->rows) && f.gc->rows > 0.0)
+                           ? std::optional<double>(f.gc->rows)
+                           : std::nullopt)
+                    : lookup_pre_cached_rows(f.g, out_is_inner);
+            const std::optional<double> left_rows =
+                out_rows.has_value()
+                    ? lookup_pre_cached_rows(e.children[0],
+                                             /*allow_ce_cache=*/true)
+                    : std::nullopt;
+            if (out_rows.has_value() && left_rows.has_value()) {
+              const double sel =
+                  QuantizeJoinLimitSelectivity(*out_rows / *left_rows);
+              base[0].limit_hint = AttenuateLimitHint(
+                  f.props.limit_hint, sel, kDefaultJoinLimitSelectivity);
+            }
+          }
+          // Suppress finite limit_hint on any child that ProductPlan::BuildLeft
+          // (or ForcesRightBuild for RIGHT OUTER) may fully consume as the
+          // blocking hash-build side.
+          if ((out_is_inner || is_left_outer) && has_pred &&
+              base[0].limit_hint != kMaxSize) {
+            const auto lr = lookup_pre_cached_rows(e.children[0], true);
+            const auto rr = lookup_pre_cached_rows(e.children[1], true);
+            if (!lr.has_value() || !rr.has_value() ||
+                (*lr * estimate_side_row_bytes(e.children[0])) <=
+                    (*rr * estimate_side_row_bytes(e.children[1]))) {
+              base[0].limit_hint = kMaxSize;
+            }
+          } else if (is_right_outer && base[1].limit_hint != kMaxSize) {
+            if (!has_pred) {
+              base[1].limit_hint = kMaxSize;
+            } else {
+              const auto lr = lookup_pre_cached_rows(e.children[0], true);
+              const auto rr = lookup_pre_cached_rows(e.children[1], true);
+              if (!lr.has_value() || !rr.has_value() ||
+                  (*rr * estimate_side_row_bytes(e.children[1])) <=
+                      (*lr * estimate_side_row_bytes(e.children[0]))) {
+                base[1].limit_hint = kMaxSize;
+              }
+            }
+          } else if ((e.operation == LO::kSemiJoin || is_non_na_anti ||
+                      is_mark_left_ok) &&
+                     has_pred && base[0].limit_hint != kMaxSize) {
+            const auto lr = lookup_pre_cached_rows(e.children[0], true);
+            const auto rr = lookup_pre_cached_rows(e.children[1], true);
+            if (lr.has_value() && rr.has_value() &&
+                (*lr * 4.0 < *rr && *rr >= 256.0)) {
+              base[0].limit_hint = kMaxSize;
+            }
           }
         }
       }
@@ -7350,9 +7419,43 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
             (e.operation == LO::kWindow ||
              (e.operation == LO::kAggregation && e.grouping_sets.empty() &&
               e.partition_by.empty() && !agg_child_may_override));
+        const auto group_may_be_empty = [&](GroupId gid) -> bool {
+          if (gid >= memo_.GroupCount()) {
+            return false;
+          }
+          gid = memo_.FindGroup(gid);
+          const Group& cg = memo_.Get(gid);
+          if (cg.logical_properties.is_empty ||
+              (cg.filter && cg.filter->TouchedColumns().empty())) {
+            return true;
+          }
+          if (const auto gc = LookupCachedGroupCardinality(gid);
+              gc.has_value() && std::isfinite(gc->rows) && gc->rows <= 0.0) {
+            return true;
+          }
+          return rg::any_of(cg.expressions, [](const LE& ce) {
+            return ce.operation == LO::kEmpty ||
+                   (ce.operation == LO::kValues && ce.ValuesRows().empty()) ||
+                   (ce.operation == LO::kDerivedPlan && ce.derived_plan &&
+                    ce.derived_plan->NodeKind() == PlanKind::kEmpty) ||
+                   (ce.operation == LO::kSelection && ce.predicate &&
+                    *ce.predicate &&
+                    (*ce.predicate)->TouchedColumns().empty()) ||
+                   (ce.operation == LO::kLimit && ce.limit_count.has_value() &&
+                    *ce.limit_count == 0);
+          });
+        };
+        const bool child_may_be_empty =
+            rg::any_of(f.kids,
+                       [](const BestPlan& kp) {
+                         return kp.plan &&
+                                kp.plan->NodeKind() == PlanKind::kEmpty;
+                       }) ||
+            rg::any_of(e.children,
+                       [&](GroupId ch) { return group_may_be_empty(ch); });
         const bool startup_prune_safe =
             ctx.implementation_rules != nullptr && !is_empty &&
-            !const_sel_may_emit_empty &&
+            !const_sel_may_emit_empty && !child_may_be_empty &&
             !OneOf(e.operation, LO::kLimit, LO::kTopN, LO::kUnionAll,
                    LO::kUnion, LO::kIntersect, LO::kIntersectAll, LO::kExcept,
                    LO::kExceptAll);
