@@ -8241,8 +8241,9 @@ Val* LaneC(const Val* like, uint64_t v) {
 Ty* LaneTy(const Val* like, Ty* elem) {
   return like->getType()->getWithNewType(elem);
 }
-Val* LaneB(const Val* mask_like, bool v) {
-  return llvm::ConstantInt::getBool(mask_like->getType(), v);
+Val* LaneB(const Val* like, bool v) {
+  return llvm::ConstantInt::getBool(
+      LaneTy(like, llvm::Type::getInt1Ty(like->getContext())), v);
 }
 Val* LaneZ(IrUnit& u, Val* mask, const Val* like) {
   return u.b.CreateZExt(mask, LaneC(like, 0)->getType());
@@ -9085,6 +9086,141 @@ Val* EmitFixedLenBytesEq(IrUnit& u, SliceViewIr var, std::string_view imm,
   Val* same = u.Phi2(u.i64, hit_val, eq_bb, u.I64(0), miss_bb);
   return negate ? u.Xor(same, u.I64(1)) : same;
 }
+
+// A pre-hashed IN list (`CompiledInPhysicalView`) and the membership test of
+// each of its physical layouts, for a scalar lane or `<W x i64>` alike.
+struct InViewIr {
+  using View = CompiledInPhysicalView;
+  IrUnit& u;
+  LFn* fn;
+  Val* view;
+
+  // The i64 at `byte_off`, broadcast to the lanes of `like`.
+  Val* Word(size_t byte_off, const Val* like) const {
+    Val* w = u.LoadAt(u.i64, view, u.I64(byte_off / 8U));
+    const auto* vt = llvm::dyn_cast<llvm::FixedVectorType>(like->getType());
+    return vt ? u.b.CreateVectorSplat(vt->getNumElements(), w) : w;
+  }
+  Val* Pointer(size_t byte_off) const {
+    return u.LoadAt(u.ptr, view, u.I64(byte_off / 8U));
+  }
+  Val* Kind() const { return u.LoadAt(u.i64, view, u.I64(0)); }
+  Val* HasNull() const {
+    return u.Ne(u.LoadAt(u.i64, view, u.I64(offsetof(View, has_null) / 8U)),
+                u.I64(0));
+  }
+  Val* InlineKeys(Val* x, Val* len) const {
+    Val* count = Word(offsetof(View, mask_or_count), x);
+    Val* hit = LaneB(x, false);
+    for (size_t k = 0; k < View::kMaxInlineKeys; ++k) {
+      Val* eq = u.And(u.Ult(LaneC(x, k), count),
+                      u.Eq(x, Word(offsetof(View, inline_keys) + 8U * k, x)));
+      if (len != nullptr) {
+        Val* key_len =
+            u.Z64(u.LoadAt(u.i8, view, u.I64(offsetof(View, inline_lens) + k)));
+        if (const auto* vt =
+                llvm::dyn_cast<llvm::FixedVectorType>(x->getType()))
+          key_len = u.b.CreateVectorSplat(vt->getNumElements(), key_len);
+        eq = u.And(eq, u.Eq(len, key_len));
+      }
+      hit = hit == LaneB(x, false) ? eq : u.Or(hit, eq);
+    }
+    return hit;
+  }
+  Val* InlineInts(Val* x) const { return InlineKeys(x, nullptr); }
+  // Strings of at most 8 bytes; `raw8` holds bytes [0, 8).
+  Val* SmallStrings(Val* len, Val* raw8) const {
+    Val* eight = LaneC(len, 8);
+    // Clamped so a longer string never shifts by 64 or more.
+    Val* shift =
+        u.Sel(u.Ult(len, eight), u.Shl(len, LaneC(len, 3)), LaneC(len, 0));
+    Val* mask = u.Sel(u.Eq(len, eight), LaneC(len, ~uint64_t{0}),
+                      u.Sub(u.Shl(LaneC(len, 1), shift), LaneC(len, 1)));
+    return u.And(u.Ule(len, eight), InlineKeys(u.And(raw8, mask), len));
+  }
+  Val* Mask64(Val* x) const {
+    Val* off = u.Sub(x, Word(offsetof(View, min_val), x));
+    Val* in = u.Ult(off, LaneC(x, 64));
+    Val* bits = u.LShr(Word(offsetof(View, mask_or_count), x),
+                       u.Sel(in, off, LaneC(x, 0)));
+    return u.And(in, u.Ne(u.And(bits, LaneC(x, 1)), LaneC(x, 0)));
+  }
+  // `load(words, index, in_span)` reads the bitset word of in-span lanes.
+  template <typename Load>
+  Val* Bitset(Val* x, Load&& load) const {
+    Val* min = Word(offsetof(View, min_val), x);
+    Val* off = u.Sub(x, min);
+    Val* in = u.Ule(off, u.Sub(Word(offsetof(View, max_val), x), min));
+    Val* word =
+        load(Pointer(offsetof(View, bitset)), u.LShr(off, LaneC(x, 6)), in);
+    return u.And(
+        in, u.Ne(u.And(u.LShr(word, u.And(off, LaneC(x, 63))), LaneC(x, 1)),
+                 LaneC(x, 0)));
+  }
+  // Frozen open-addressing table (Fmix64), scalar lanes only.
+  Val* IntHash(Val* x) const {
+    Val* min = Word(offsetof(View, min_val), x);
+    Val* mask = Word(offsetof(View, mask_or_count), x);
+    Val* in =
+        u.Ule(u.Sub(x, min), u.Sub(Word(offsetof(View, max_val), x), min));
+    return u.IfElse(
+        in, "pin.ht",
+        [&]() -> Val* {
+          Val* keys = Pointer(offsetof(View, hash_keys));
+          Val* occupied = Pointer(offsetof(View, hash_occupied));
+          Val* h = u.Xor(x, u.LShr(x, u.I64(33)));
+          h = u.Mul(h, u.I64(0xFF51AFD7ED558CCDULL));
+          h = u.Mul(u.Xor(h, u.LShr(h, u.I64(33))),
+                    u.I64(0xC4CEB9FE1A85EC53ULL));
+          h = u.Xor(h, u.LShr(h, u.I64(33)));
+          Val* start = u.And(h, mask);
+          BB* pre = u.b.GetInsertBlock();
+          BB* loop = u.BB(fn, "pin.htloop");
+          BB* check = u.BB(fn, "pin.htcmp");
+          BB* done = u.BB(fn, "pin.htdone");
+          Br(u, loop);
+          SetIP(u, loop);
+          auto* slot = u.b.CreatePHI(u.i64, 2, "pin.idx");
+          slot->addIncoming(start, pre);
+          CBr(u, u.Ne(u.LoadAt(u.i8, occupied, slot), I8(u, 0)), check, done);
+          SetIP(u, check);
+          Val* eq = u.Eq(u.LoadAt(u.i64, keys, slot), x);
+          slot->addIncoming(u.And(u.Add(slot, u.I64(1)), mask), check);
+          CBr(u, eq, done, loop);
+          SetIP(u, done);
+          return u.Phi2(u.i1, BFalse(u), loop, BTrue(u), check);
+        },
+        [&]() -> Val* { return BFalse(u); });
+  }
+  // Runs the arm whose layout the view has at run time; `arms` are (kind, emit)
+  // pairs whose results, like `fallback`'s, share one type.
+  Val* Dispatch(
+      std::initializer_list<std::pair<uint64_t, std::function<Val*()>>> arms,
+      const std::function<Val*()>& fallback) const {
+    BB* other = u.BB(fn, "pin.fb");
+    BB* done = u.BB(fn, "pin.done");
+    auto* sw =
+        u.b.CreateSwitch(Kind(), other, static_cast<unsigned>(arms.size()));
+    vector<std::pair<Val*, BB*>> results;
+    auto run = [&](BB* bb, const std::function<Val*()>& emit) {
+      SetIP(u, bb);
+      Val* v = emit();
+      results.emplace_back(v, u.b.GetInsertBlock());
+      Br(u, done);
+    };
+    for (const auto& [kind, emit] : arms) {
+      BB* bb = u.BB(fn, "pin.arm");
+      sw->addCase(u.b.getInt64(kind), bb);
+      run(bb, emit);
+    }
+    run(other, fallback);
+    SetIP(u, done);
+    auto* phi = u.b.CreatePHI(results.front().first->getType(),
+                              static_cast<unsigned>(results.size()));
+    for (const auto& [v, bb] : results) phi->addIncoming(v, bb);
+    return phi;
+  }
+};
 
 // E15: exact overflow-free, poison-free unsigned-subtract range predicate for
 // all four open/closed bound combinations on scalar `i64` or vector `<W x i64>`
@@ -13374,216 +13510,63 @@ void CodegenBuilder::EmitStage(
                   Br(u, join_bb);
                   SetIP(u, ok_bb);
                 }
+                auto call_probe = [&]() -> Val* {
+                  auto* callee = u.DeclareHelper(
+                      "TinylambProbeIn", u.i64, {u.ptr, u.i64}, read_all_mem,
+                      {0}, {0}, /*no_sync_no_free=*/true,
+                      /*preserve_most=*/true);
+                  Val* arg = child.value.bits;
+                  if (is_str) arg = u.b.CreatePtrToInt(arg, u.i64);
+                  return u.b.CreateCall(callee, {probe_set, arg});
+                };
+                Val* res = nullptr;
                 if (view == nullptr) {
-                  auto* callee = u.DeclareHelper(
-                      "TinylambProbeIn", u.i64, {u.ptr, u.i64}, read_all_mem,
-                      {0}, {0}, /*no_sync_no_free=*/true,
-                      /*preserve_most=*/true);
-                  Val* arg_bits = is_str ? static_cast<Val*>(u.b.CreatePtrToInt(
-                                               child.value.bits, u.i64))
-                                         : child.value.bits;
-                  Val* probe_res =
-                      u.b.CreateCall(callee, {probe_set, arg_bits});
-                  if (derived_err_free) return probe_res;
-                  BB* ok_end = u.b.GetInsertBlock();
-                  Br(u, join_bb);
-                  SetIP(u, join_bb);
-                  return u.Phi2(u.i64, u.I64(2), bad_bb, probe_res, ok_end);
-                }
-                Val* kind =
-                    u.LoadAt(u.i64, view,
-                             u.I64(offsetof(CompiledInPhysicalView, kind) / 8));
-                Val* has_null = u.LoadAt(
-                    u.i64, view,
-                    u.I64(offsetof(CompiledInPhysicalView, has_null) / 8));
-                Val* miss_val = u.Sel(u.Ne(has_null, u.I64(0)),
-                                      u.I64(UINT64_MAX), u.I64(0));
-                Val* res_val = nullptr;
-                if (is_str) {
-                  auto* small_bb = u.BB(fn, "pin.sstr");
-                  auto* fb_bb = u.BB(fn, "pin.sfb");
-                  auto* sd_bb = u.BB(fn, "pin.sdone");
-                  CBr(u,
-                      u.Eq(kind,
-                           u.I64(CompiledInPhysicalView::kInlineSmallStr)),
-                      small_bb, fb_bb);
-                  SetIP(u, small_bb);
-                  Val* len = u.Z64(u.Load(u.i32, child.value.bits));
-                  Val* fits8 = u.Ule(len, u.I64(8));
-                  Val* pfx_ptr = Gep(u, u.i8, child.value.bits,
-                                     u.I64(offsetof(StringSlice, prefix)));
-                  Val* raw8 = u.Load(u.i64, pfx_ptr, 1);
-                  // Clamp shift width so len > 8 never produces poison.
-                  Val* shift_bits = u.Sel(u.Ult(len, u.I64(8)),
-                                          u.Shl(len, u.I64(3)), u.I64(0));
-                  Val* w_mask =
-                      u.Sel(u.Eq(len, u.I64(8)), u.I64(~uint64_t{0}),
-                            u.Sub(u.Shl(u.I64(1), shift_bits), u.I64(1)));
-                  Val* masked = u.And(raw8, w_mask);
-                  Val* cnt = u.LoadAt(
-                      u.i64, view,
-                      u.I64(offsetof(CompiledInPhysicalView, mask_or_count) /
-                            8));
-                  Val* matched = BFalse(u);
-                  for (uint64_t k = 0;
-                       k < CompiledInPhysicalView::kMaxInlineKeys; ++k) {
-                    Val* kw = u.LoadAt(
-                        u.i64, view,
-                        u.I64(offsetof(CompiledInPhysicalView, inline_keys) /
-                                  8 +
-                              k));
-                    Val* kl = u.Z64(u.LoadAt(
-                        u.i8, view,
-                        u.I64(offsetof(CompiledInPhysicalView, inline_lens) +
-                              k)));
-                    matched = u.Or(
-                        matched, u.And(u.Ult(u.I64(k), cnt),
-                                       u.And(u.Eq(len, kl), u.Eq(masked, kw))));
+                  res = call_probe();
+                } else {
+                  const InViewIr in{u, fn, view};
+                  using IV = CompiledInPhysicalView;
+                  Val* x = child.value.bits;
+                  Val* miss = u.Sel(in.HasNull(), u.I64(UINT64_MAX), u.I64(0));
+                  auto result = [&](Val* found) {
+                    return u.Sel(found, u.I64(1), miss);
+                  };
+                  if (is_str) {
+                    res = in.Dispatch(
+                        {{IV::kInlineSmallStr,
+                          [&] {
+                            Val* len = u.Z64(u.Load(u.i32, x));
+                            Val* prefix =
+                                Gep(u, u.i8, x,
+                                    u.I64(offsetof(StringSlice, prefix)));
+                            return result(
+                                in.SmallStrings(len, u.Load(u.i64, prefix, 1)));
+                          }}},
+                        call_probe);
+                  } else {
+                    // Integer / DATE physical tiers (E9).
+                    auto load_word = [&](Val* words, Val* index, Val* ok) {
+                      return u.IfElse(
+                          ok, "pin.bs",
+                          [&]() -> Val* {
+                            return u.LoadAt(u.i64, words, index);
+                          },
+                          [&]() -> Val* { return u.I64(0); });
+                    };
+                    res = in.Dispatch(
+                        {{IV::kInlineInt,
+                          [&] { return result(in.InlineInts(x)); }},
+                         {IV::kMask64, [&] { return result(in.Mask64(x)); }},
+                         {IV::kBitset,
+                          [&] { return result(in.Bitset(x, load_word)); }},
+                         {IV::kIntHash, [&] { return result(in.IntHash(x)); }}},
+                        call_probe);
                   }
-                  Val* sm_res =
-                      u.Sel(u.And(fits8, matched), u.I64(1), miss_val);
-                  Br(u, sd_bb);
-                  SetIP(u, fb_bb);
-                  auto* callee = u.DeclareHelper(
-                      "TinylambProbeIn", u.i64, {u.ptr, u.i64}, read_all_mem,
-                      {0}, {0}, /*no_sync_no_free=*/true,
-                      /*preserve_most=*/true);
-                  Val* fb_res = u.b.CreateCall(
-                      callee,
-                      {set, u.b.CreatePtrToInt(child.value.bits, u.i64)});
-                  Br(u, sd_bb);
-                  SetIP(u, sd_bb);
-                  res_val = u.Phi2(u.i64, sm_res, small_bb, fb_res, fb_bb);
-                  if (derived_err_free) return res_val;
-                  Br(u, join_bb);
-                  SetIP(u, join_bb);
-                  return u.Phi2(u.i64, u.I64(2), bad_bb, res_val, sd_bb);
                 }
-                // Integer / DATE physical tiers (E9): inline 1..4, u64 mask
-                // (span < 64), dense bitset, and frozen OA table (Fmix64).
-                Val* x = child.value.bits;
-                Val* min_v = u.LoadAt(
-                    u.i64, view,
-                    u.I64(offsetof(CompiledInPhysicalView, min_val) / 8));
-                Val* max_v = u.LoadAt(
-                    u.i64, view,
-                    u.I64(offsetof(CompiledInPhysicalView, max_val) / 8));
-                Val* mc = u.LoadAt(
-                    u.i64, view,
-                    u.I64(offsetof(CompiledInPhysicalView, mask_or_count) / 8));
-                auto* inl_bb = u.BB(fn, "pin.inl");
-                auto* m64_bb = u.BB(fn, "pin.m64");
-                auto* bs_bb = u.BB(fn, "pin.bs");
-                auto* ht_bb = u.BB(fn, "pin.ht");
-                auto* fb_bb = u.BB(fn, "pin.fb");
-                auto* id_bb = u.BB(fn, "pin.idone");
-                auto* sw = u.b.CreateSwitch(kind, fb_bb, 4);
-                sw->addCase(u.I64(CompiledInPhysicalView::kInlineInt), inl_bb);
-                sw->addCase(u.I64(CompiledInPhysicalView::kMask64), m64_bb);
-                sw->addCase(u.I64(CompiledInPhysicalView::kBitset), bs_bb);
-                sw->addCase(u.I64(CompiledInPhysicalView::kIntHash), ht_bb);
-                auto* res_phi =
-                    llvm::PHINode::Create(u.i64, 5, "pin.res", id_bb);
-
-                SetIP(u, inl_bb);
-                Val* hit_inl = BFalse(u);
-                for (uint64_t k = 0; k < CompiledInPhysicalView::kMaxInlineKeys;
-                     ++k) {
-                  Val* kv = u.LoadAt(
-                      u.i64, view,
-                      u.I64(offsetof(CompiledInPhysicalView, inline_keys) / 8 +
-                            k));
-                  hit_inl =
-                      u.Or(hit_inl, u.And(u.Ult(u.I64(k), mc), u.Eq(x, kv)));
-                }
-                res_phi->addIncoming(u.Sel(hit_inl, u.I64(1), miss_val),
-                                     inl_bb);
-                Br(u, id_bb);
-
-                SetIP(u, m64_bb);
-                Val* off64 = u.Sub(x, min_v);
-                Val* in64 = u.Ult(off64, u.I64(64));
-                Val* safe_off64 = u.Sel(in64, off64, u.I64(0));
-                Val* hit64 = u.And(
-                    in64,
-                    u.Ne(u.And(u.LShr(mc, safe_off64), u.I64(1)), u.I64(0)));
-                res_phi->addIncoming(u.Sel(hit64, u.I64(1), miss_val), m64_bb);
-                Br(u, id_bb);
-
-                SetIP(u, bs_bb);
-                Val* off_b = u.Sub(x, min_v);
-                Val* max_off = u.Sub(max_v, min_v);
-                Val* in_b = u.Ule(off_b, max_off);
-                auto* bs_in = u.BB(fn, "pin.bsin");
-                auto* bs_out = u.BB(fn, "pin.bsout");
-                CBr(u, in_b, bs_in, bs_out);
-                SetIP(u, bs_in);
-                Val* bs_ptr = u.LoadAt(
-                    u.ptr, view,
-                    u.I64(offsetof(CompiledInPhysicalView, bitset) / 8));
-                Val* word = u.LoadAt(u.i64, bs_ptr, u.LShr(off_b, u.I64(6)));
-                Val* hit_b =
-                    u.Ne(u.And(u.LShr(word, u.And(off_b, u.I64(63))), u.I64(1)),
-                         u.I64(0));
-                Val* bs_res = u.Sel(hit_b, u.I64(1), miss_val);
-                Br(u, id_bb);
-                SetIP(u, bs_out);
-                Br(u, id_bb);
-                res_phi->addIncoming(bs_res, bs_in);
-                res_phi->addIncoming(miss_val, bs_out);
-
-                SetIP(u, ht_bb);
-                Val* in_h = u.Ule(u.Sub(x, min_v), u.Sub(max_v, min_v));
-                auto* ht_loop_pre = u.BB(fn, "pin.htpre");
-                auto* ht_loop = u.BB(fn, "pin.htloop");
-                auto* ht_cmp = u.BB(fn, "pin.htcmp");
-                auto* ht_hit = u.BB(fn, "pin.hthit");
-                auto* ht_miss = u.BB(fn, "pin.htmiss");
-                CBr(u, in_h, ht_loop_pre, ht_miss);
-                SetIP(u, ht_loop_pre);
-                Val* keys_ptr = u.LoadAt(
-                    u.ptr, view,
-                    u.I64(offsetof(CompiledInPhysicalView, hash_keys) / 8));
-                Val* occ_ptr = u.LoadAt(
-                    u.ptr, view,
-                    u.I64(offsetof(CompiledInPhysicalView, hash_occupied) / 8));
-                Val* h0 = u.b.CreateXor(x, u.LShr(x, u.I64(33)));
-                Val* h1 = u.Mul(h0, u.I64(0xFF51AFD7ED558CCDULL));
-                Val* h2 = u.b.CreateXor(h1, u.LShr(h1, u.I64(33)));
-                Val* h3 = u.Mul(h2, u.I64(0xC4CEB9FE1A85EC53ULL));
-                Val* h4 = u.b.CreateXor(h3, u.LShr(h3, u.I64(33)));
-                Val* start_idx = u.And(h4, mc);
-                Br(u, ht_loop);
-                SetIP(u, ht_loop);
-                auto* idx_phi = u.b.CreatePHI(u.i64, 2, "pin.idx");
-                idx_phi->addIncoming(start_idx, ht_loop_pre);
-                Val* occ = u.LoadAt(u.i8, occ_ptr, idx_phi);
-                CBr(u, u.Ne(occ, I8(u, 0)), ht_cmp, ht_miss);
-                SetIP(u, ht_cmp);
-                Val* cur_k = u.LoadAt(u.i64, keys_ptr, idx_phi);
-                Val* next_idx = u.And(u.Add(idx_phi, u.I64(1)), mc);
-                idx_phi->addIncoming(next_idx, ht_cmp);
-                CBr(u, u.Eq(cur_k, x), ht_hit, ht_loop);
-                SetIP(u, ht_hit);
-                Br(u, id_bb);
-                SetIP(u, ht_miss);
-                Br(u, id_bb);
-                res_phi->addIncoming(u.I64(1), ht_hit);
-                res_phi->addIncoming(miss_val, ht_miss);
-
-                SetIP(u, fb_bb);
-                auto* callee = u.DeclareHelper(
-                    "TinylambProbeIn", u.i64, {u.ptr, u.i64}, read_all_mem, {0},
-                    {0}, /*no_sync_no_free=*/true, /*preserve_most=*/true);
-                Val* fb_i = u.b.CreateCall(callee, {set, x});
-                Br(u, id_bb);
-                res_phi->addIncoming(fb_i, fb_bb);
-
-                SetIP(u, id_bb);
-                if (derived_err_free) return res_phi;
+                if (derived_err_free) return res;
+                BB* ok_end = u.b.GetInsertBlock();
                 Br(u, join_bb);
                 SetIP(u, join_bb);
-                return u.Phi2(u.i64, u.I64(2), bad_bb, res_phi, id_bb);
+                return u.Phi2(u.i64, u.I64(2), bad_bb, res, ok_end);
               },
               [&] { return u.I64(UINT64_MAX); });
           if (!derived_err_free) {
@@ -16753,218 +16736,70 @@ void CodegenBuilder::EmitStage(
               value = {vi64(0), vi1(true), false};
               break;
             }
+            // Lanes that hit; a layout without a vector form replays.
             auto emit_in_view = [&]() -> std::tuple<Val*, Val*, Val*> {
-              const optional<uint8_t> spec_in_tag =
-                  find_shape_tag(frame_idx, inst.rhs, DK::kInSetDesc);
-              const optional<InTier> spec_tier =
-                  spec_in_tag.has_value()
-                      ? optional<InTier>{static_cast<InTier>(*spec_in_tag)}
-                      : std::nullopt;
-              Val* has_null = u.LoadAt(
-                  u.i64, db.in_view,
-                  u.I64(offsetof(CompiledInPhysicalView, has_null) / 8));
-              Val* miss_null = splat1(u.Ne(has_null, u.I64(0)));
-              if (is_str) {
-                if constexpr (std::endian::native != std::endian::little) {
-                  return {vi1(false), vi1(true), act};
-                } else {
-                  auto emit_small_str = [&]() -> std::pair<Val*, Val*> {
-                    Val* len = u.b.CreateZExt(
-                        u.b.CreateTrunc(child.value.v, v32), v64);
-                    Val* fits8 = u.b.CreateICmpULE(len, vi64(8));
-                    Val* raw8 = u.b.CreateOr(
-                        u.b.CreateLShr(child.value.v, vi64(32)),
-                        u.b.CreateShl(child.value.slice_hi, vi64(32)));
-                    Val* sh =
-                        u.b.CreateSelect(u.b.CreateICmpULT(len, vi64(8)),
-                                         u.b.CreateShl(len, vi64(3)), vi64(0));
-                    Val* w_mask = u.b.CreateSelect(
-                        u.b.CreateICmpEQ(len, vi64(8)), vi64(~uint64_t{0}),
-                        u.b.CreateSub(u.b.CreateShl(vi64(1), sh), vi64(1)));
-                    Val* masked = u.b.CreateAnd(raw8, w_mask);
-                    Val* vcnt = splat64(u.LoadAt(
-                        u.i64, db.in_view,
-                        u.I64(offsetof(CompiledInPhysicalView, mask_or_count) /
-                              8)));
-                    Val* matched = vi1(false);
-                    for (uint64_t k = 0;
-                         k < CompiledInPhysicalView::kMaxInlineKeys; ++k) {
-                      Val* kw = splat64(u.LoadAt(
-                          u.i64, db.in_view,
-                          u.I64(offsetof(CompiledInPhysicalView, inline_keys) /
-                                    8 +
-                                k)));
-                      Val* kl = splat64(u.Z64(u.LoadAt(
-                          u.i8, db.in_view,
-                          u.I64(offsetof(CompiledInPhysicalView, inline_lens) +
-                                k))));
-                      Val* eq_k = u.b.CreateAnd(
-                          u.b.CreateICmpULT(vi64(k), vcnt),
-                          u.b.CreateAnd(u.b.CreateICmpEQ(len, kl),
-                                        u.b.CreateICmpEQ(masked, kw)));
-                      matched = u.b.CreateOr(matched, eq_k);
-                    }
-                    Val* hit = u.b.CreateAnd(fits8, matched);
-                    Val* ok_null = u.b.CreateSelect(
-                        child.value.is_null, vi1(true),
-                        u.b.CreateSelect(hit, vi1(false), miss_null));
-                    return {hit, ok_null};
-                  };
-                  if (spec_tier == InTier::kSmallStr) {
-                    auto [hit, ok_null] = emit_small_str();
-                    return {hit, ok_null, vi1(false)};
-                  }
-                  Val* kind = u.LoadAt(
-                      u.i64, db.in_view,
-                      u.I64(offsetof(CompiledInPhysicalView, kind) / 8));
-                  BB* ok_bb = u.BB(fn, "vpin.sstr");
-                  BB* fb_bb = u.BB(fn, "vpin.sfb");
-                  BB* done_bb = u.BB(fn, "vpin.sdone");
-                  CBr(u,
-                      u.Eq(kind,
-                           u.I64(CompiledInPhysicalView::kInlineSmallStr)),
-                      ok_bb, fb_bb, u.LikelyWeights());
-                  SetIP(u, ok_bb);
-                  auto [hit, ok_null] = emit_small_str();
-                  Br(u, done_bb);
-                  SetIP(u, fb_bb);
-                  Br(u, done_bb);
-                  SetIP(u, done_bb);
-                  return {u.Phi2(v1, hit, ok_bb, vi1(false), fb_bb),
-                          u.Phi2(v1, ok_null, ok_bb, vi1(true), fb_bb),
-                          u.Phi2(v1, vi1(false), ok_bb, act, fb_bb)};
-                }
-              }
+              const InViewIr in{u, fn, db.in_view};
+              using IV = CompiledInPhysicalView;
               Val* x = child.value.v;
-              auto emit_inl_int = [&]() -> std::pair<Val*, Val*> {
-                Val* mc = u.LoadAt(
-                    u.i64, db.in_view,
-                    u.I64(offsetof(CompiledInPhysicalView, mask_or_count) / 8));
-                Val* vmc = splat64(mc);
-                Val* hit_inl = vi1(false);
-                for (uint64_t k = 0; k < CompiledInPhysicalView::kMaxInlineKeys;
-                     ++k) {
-                  Val* kv = splat64(u.LoadAt(
-                      u.i64, db.in_view,
-                      u.I64(offsetof(CompiledInPhysicalView, inline_keys) / 8 +
-                            k)));
-                  hit_inl = u.b.CreateOr(
-                      hit_inl, u.b.CreateAnd(u.b.CreateICmpULT(vi64(k), vmc),
-                                             u.b.CreateICmpEQ(x, kv)));
+              Val* miss_null = splat1(in.HasNull());
+              auto null_of = [&](Val* found) {
+                return u.Or(child.value.is_null,
+                            u.And(u.Not(found), miss_null));
+              };
+              auto load_word = [&](Val* words, Val* index, Val* ok) -> Val* {
+                return u.b.CreateMaskedGather(
+                    v64, u.b.CreateGEP(u.i64, words, index),
+                    llvm::Align(alignof(uint64_t)), u.And(act, ok), vi64(0));
+              };
+              auto small_str = [&] {
+                Val* len = u.b.CreateZExt(slice_len32_v(x), v64);
+                Val* raw8 = u.Or(u.LShr(x, vi64(32)),
+                                 u.Shl(child.value.slice_hi, vi64(32)));
+                return in.SmallStrings(len, raw8);
+              };
+              if constexpr (std::endian::native != std::endian::little) {
+                if (is_str) return {vi1(false), vi1(true), act};
+              }
+              const optional<uint8_t> tag =
+                  find_shape_tag(frame_idx, inst.rhs, DK::kInSetDesc);
+              if (tag.has_value()) {
+                // Compiled for one layout.
+                Val* found = nullptr;
+                switch (static_cast<InTier>(*tag)) {
+                  case InTier::kSmallStr:
+                    if (is_str) found = small_str();
+                    break;
+                  case InTier::kInline1To8:
+                    if (!is_str) found = in.InlineInts(x);
+                    break;
+                  case InTier::kMask64:
+                    if (!is_str) found = in.Mask64(x);
+                    break;
+                  case InTier::kBitset:
+                    if (!is_str) found = in.Bitset(x, load_word);
+                    break;
+                  default:
+                    break;
                 }
-                Val* n_inl = u.b.CreateSelect(
-                    child.value.is_null, vi1(true),
-                    u.b.CreateSelect(hit_inl, vi1(false), miss_null));
-                return {hit_inl, n_inl};
-              };
-              auto emit_mask64 = [&]() -> std::pair<Val*, Val*> {
-                Val* min_v = splat64(u.LoadAt(
-                    u.i64, db.in_view,
-                    u.I64(offsetof(CompiledInPhysicalView, min_val) / 8)));
-                Val* vmc = splat64(u.LoadAt(
-                    u.i64, db.in_view,
-                    u.I64(offsetof(CompiledInPhysicalView, mask_or_count) /
-                          8)));
-                Val* off64 = u.b.CreateSub(x, min_v);
-                Val* in64 = u.b.CreateICmpULT(off64, vi64(64));
-                Val* safe_off64 = u.b.CreateSelect(in64, off64, vi64(0));
-                Val* hit64 = u.b.CreateAnd(
-                    in64,
-                    u.b.CreateICmpNE(
-                        u.b.CreateAnd(u.b.CreateLShr(vmc, safe_off64), vi64(1)),
-                        vi64(0)));
-                Val* n64 = u.b.CreateSelect(
-                    child.value.is_null, vi1(true),
-                    u.b.CreateSelect(hit64, vi1(false), miss_null));
-                return {hit64, n64};
-              };
-              auto emit_bitset = [&]() -> std::pair<Val*, Val*> {
-                Val* min_v = splat64(u.LoadAt(
-                    u.i64, db.in_view,
-                    u.I64(offsetof(CompiledInPhysicalView, min_val) / 8)));
-                Val* max_v = splat64(u.LoadAt(
-                    u.i64, db.in_view,
-                    u.I64(offsetof(CompiledInPhysicalView, max_val) / 8)));
-                Val* off_b = u.b.CreateSub(x, min_v);
-                Val* max_off = u.b.CreateSub(max_v, min_v);
-                Val* in_b = u.b.CreateICmpULE(off_b, max_off);
-                Val* bs_ptr = u.LoadAt(
-                    u.ptr, db.in_view,
-                    u.I64(offsetof(CompiledInPhysicalView, bitset) / 8));
-                Val* w_idx = u.b.CreateLShr(off_b, vi64(6));
-                Val* ptrs = u.b.CreateGEP(u.i64, bs_ptr, w_idx);
-                Val* word = u.b.CreateMaskedGather(
-                    v64, ptrs, llvm::Align(alignof(uint64_t)),
-                    u.b.CreateSelect(act, in_b, vi1(false)), vi64(0));
-                Val* hit_b = u.b.CreateAnd(
-                    in_b,
-                    u.b.CreateICmpNE(
-                        u.b.CreateAnd(u.b.CreateLShr(
-                                          word, u.b.CreateAnd(off_b, vi64(63))),
-                                      vi64(1)),
-                        vi64(0)));
-                Val* nb = u.b.CreateSelect(
-                    child.value.is_null, vi1(true),
-                    u.b.CreateSelect(hit_b, vi1(false), miss_null));
-                return {hit_b, nb};
-              };
-              if (spec_tier == InTier::kInline1To8) {
-                auto [h, nl] = emit_inl_int();
-                return {h, nl, vi1(false)};
+                if (found != nullptr)
+                  return {found, null_of(found), vi1(false)};
               }
-              if (spec_tier == InTier::kMask64) {
-                auto [h, nl] = emit_mask64();
-                return {h, nl, vi1(false)};
+              Val* known = nullptr;
+              Val* kind = in.Kind();
+              auto none = [&] { return vi1(false); };
+              Val* found = nullptr;
+              if (is_str) {
+                known = u.Eq(kind, u.I64(IV::kInlineSmallStr));
+                found = in.Dispatch({{IV::kInlineSmallStr, small_str}}, none);
+              } else {
+                known = u.Ult(u.Sub(kind, u.I64(IV::kInlineInt)), u.I64(3));
+                found = in.Dispatch(
+                    {{IV::kInlineInt, [&] { return in.InlineInts(x); }},
+                     {IV::kMask64, [&] { return in.Mask64(x); }},
+                     {IV::kBitset, [&] { return in.Bitset(x, load_word); }}},
+                    none);
               }
-              if (spec_tier == InTier::kBitset) {
-                auto [h, nl] = emit_bitset();
-                return {h, nl, vi1(false)};
-              }
-              Val* kind =
-                  u.LoadAt(u.i64, db.in_view,
-                           u.I64(offsetof(CompiledInPhysicalView, kind) / 8));
-              BB* inl_bb = u.BB(fn, "vpin.inl");
-              BB* m64_bb = u.BB(fn, "vpin.m64");
-              BB* bs_bb = u.BB(fn, "vpin.bs");
-              BB* fb_bb = u.BB(fn, "vpin.fb");
-              BB* done_bb = u.BB(fn, "vpin.done");
-              auto* sw = u.b.CreateSwitch(kind, fb_bb, 3);
-              sw->addCase(u.I64(CompiledInPhysicalView::kInlineInt), inl_bb);
-              sw->addCase(u.I64(CompiledInPhysicalView::kMask64), m64_bb);
-              sw->addCase(u.I64(CompiledInPhysicalView::kBitset), bs_bb);
-              auto* hit_p = llvm::PHINode::Create(v1, 4, "vpin.hit", done_bb);
-              auto* null_p = llvm::PHINode::Create(v1, 4, "vpin.null", done_bb);
-              auto* rep_p = llvm::PHINode::Create(v1, 4, "vpin.rep", done_bb);
-
-              SetIP(u, inl_bb);
-              auto [hit_inl, n_inl] = emit_inl_int();
-              hit_p->addIncoming(hit_inl, inl_bb);
-              null_p->addIncoming(n_inl, inl_bb);
-              rep_p->addIncoming(vi1(false), inl_bb);
-              Br(u, done_bb);
-
-              SetIP(u, m64_bb);
-              auto [hit64, n64] = emit_mask64();
-              hit_p->addIncoming(hit64, m64_bb);
-              null_p->addIncoming(n64, m64_bb);
-              rep_p->addIncoming(vi1(false), m64_bb);
-              Br(u, done_bb);
-
-              SetIP(u, bs_bb);
-              auto [hit_b, nb] = emit_bitset();
-              hit_p->addIncoming(hit_b, bs_bb);
-              null_p->addIncoming(nb, bs_bb);
-              rep_p->addIncoming(vi1(false), bs_bb);
-              Br(u, done_bb);
-
-              SetIP(u, fb_bb);
-              hit_p->addIncoming(vi1(false), fb_bb);
-              null_p->addIncoming(vi1(true), fb_bb);
-              rep_p->addIncoming(act, fb_bb);
-              Br(u, done_bb);
-
-              SetIP(u, done_bb);
-              return {hit_p, null_p, rep_p};
+              return {found, null_of(found), u.And(act, splat1(u.Not(known)))};
             };
             Val* hit = nullptr;
             Val* is_null = nullptr;
