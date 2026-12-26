@@ -1030,12 +1030,20 @@ TEST_F(SqlCollationTest, ConditionalCollationGroupsTheSameWhicheverRouteRuns) {
       const std::vector<Row> grouped =
           run("SELECT cs, COUNT(*) FROM " + rows_of(cs) + " GROUP BY cs;");
       const std::vector<Row> chained = run(chain_of(cs) + ";");
-      const std::vector<Row> ordered =
-          run("SELECT cs FROM " + rows_of(cs) + " ORDER BY cs LIMIT 1;");
 
       EXPECT_EQ(direct.size(), want);
       EXPECT_EQ(grouped.size(), want);
       EXPECT_EQ(chained.size(), want);
+      const std::string order =
+          "SELECT cs FROM " + rows_of(cs) + " ORDER BY cs LIMIT 1;";
+      if (cs == mixed) {
+        // An order needs one collation, and the untagged 'X' has none.
+        const Status status = SqlStatus(ctx, database(), order);
+        EXPECT_EQ(status, Status::kInvalidArgument);
+        EXPECT_NE(status.GetMessage().find("collation"), std::string::npos);
+        continue;
+      }
+      const std::vector<Row> ordered = run(order);
       ASSERT_EQ(ordered.size(), 1U);
       EXPECT_EQ(FoldCaseForCollation(ordered[0][0].AsStringView()), "k0");
     }
@@ -1237,6 +1245,52 @@ TEST_F(SqlCollationTest, EveryWritePathChecksTheDeclaredCollation) {
                             "SELECT COUNT(*) FROM cis WHERE s <> 'a';")),
               0);
   }
+}
+
+TEST_F(SqlCollationTest, UntaggedLiteralBranchAgreesAcrossOperators) {
+  {
+    TransactionContext ctx = Begin();
+    RunSql(ctx, database(),
+           "CREATE TABLE t1 (id INT64, s STRING COLLATE 'und:ci');");
+    RunSql(ctx, database(), "INSERT INTO t1 VALUES (1, 'x'), (2, NULL);");
+    RunSql(ctx, database(), "CREATE TABLE t2 (k STRING);");
+    RunSql(ctx, database(), "INSERT INTO t2 VALUES ('x');");
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  ForResidentAndSpillThreads([&] {
+    for (const std::string v :
+         {"COALESCE(s, 'X')", "IFNULL(s, 'X')", "IF(id = 1, s, 'X')",
+          "CASE WHEN id = 1 THEN s ELSE 'X' END"}) {
+      SCOPED_TRACE(v);
+      TransactionContext ctx = Begin();
+      const auto run = [&](const std::string& sql) {
+        return RunSql(ctx, database(), sql);
+      };
+      const std::string d =
+          "WITH d AS (SELECT id, " + v + " AS v FROM t1 LIMIT 100) ";
+
+      const std::vector<Row> joined =
+          run(d + "SELECT COUNT(*) FROM d JOIN t2 ON d.v = t2.k;");
+      const std::vector<Row> filtered =
+          run(d + "SELECT COUNT(*) FROM d WHERE d.v = 'x';");
+      const std::vector<Row> distinct = run(d + "SELECT DISTINCT d.v FROM d;");
+      const std::vector<Row> grouped =
+          run(d + "SELECT d.v, COUNT(*) FROM d GROUP BY d.v;");
+      run("CREATE TABLE ctas AS " + d + "SELECT v FROM d;");
+      const std::vector<Row> stored =
+          run("SELECT COUNT(*) FROM ctas WHERE v = 'x';");
+      const std::vector<Row> stored_distinct =
+          run("SELECT DISTINCT v FROM ctas;");
+
+      // Only the row that came from the und:ci column matches 'x'.
+      EXPECT_EQ(Scalar(joined), 1);
+      EXPECT_EQ(Scalar(filtered), 1);
+      EXPECT_EQ(distinct.size(), 2U);
+      EXPECT_EQ(grouped.size(), 2U);
+      EXPECT_EQ(Scalar(stored), 1);
+      EXPECT_EQ(stored_distinct.size(), 2U);
+    }
+  });
 }
 
 // One und:ci key must not fold the untagged keys next to it: `=` is decided

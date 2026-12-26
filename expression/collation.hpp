@@ -14,9 +14,10 @@ class Schema;
 
 // Static collation of an expression: COLLATE(...), a tagged literal, a schema
 // column, or a conditional (CASE, IF, COALESCE, NULLIF, ...) whose branches all
-// agree. NULL and untagged string literals adopt the other branches' collation;
-// any other disagreement returns kNone rather than picking a side (use
-// CollationOf(value) for the runtime tag). Without a schema columns are kNone.
+// agree. NULL adopts the other branches' collation; any other disagreement,
+// including with an untagged string literal, returns kNone rather than claiming
+// a tag the values lack (use CollationOf(value) for the runtime tag). Without a
+// schema columns are kNone.
 [[nodiscard]] Collation CollationOfExpression(const Expression& expression);
 [[nodiscard]] Collation CollationOfExpression(const Expression& expression,
                                               const Schema& schema);

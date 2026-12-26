@@ -144,17 +144,18 @@ Collation ImplicitSchemaCollationImpl(  // NOLINT(misc-no-recursion)
   return conflict ? Collation::kNone : acc;
 }
 
-// Static collation of one value-producing branch. `neutral` marks NULL and
-// untagged string literals: they adopt whatever the other branches agree on.
+// Static collation of one value-producing branch. `neutral` marks NULL, which
+// adopts whatever the other branches agree on.
 struct BranchCollation {
   Collation collation{Collation::kNone};
   bool neutral{false};
 };
 
-// Collation every non-literal value of `expression` is guaranteed to carry at
+// Collation every non-NULL value of `expression` is guaranteed to carry at
 // runtime. Branches that disagree (und:ci vs binary, but also und:ci vs an
-// uncollated column, which orders as binary) resolve to kNone, leaving the
-// per-value tags to decide or to report the conflict.
+// uncollated column or an untagged literal, which evaluation leaves untagged)
+// resolve to kNone, leaving the per-value tags to decide or to report the
+// conflict.
 template <typename LookupCollationFn>
 BranchCollation StaticCollationImpl(  // NOLINT(misc-no-recursion)
     const ExpressionBase* expression, LookupCollationFn&& lookup,
@@ -173,11 +174,9 @@ BranchCollation StaticCollationImpl(  // NOLINT(misc-no-recursion)
       if (value.IsNull()) {
         return {.neutral = true};
       }
-      if (value.type != ValueType::kVarChar || value.IsJson()) {
-        return {};
-      }
-      const Collation tag = CollationOf(value);
-      return {.collation = tag, .neutral = tag == Collation::kNone};
+      return {.collation = value.type == ValueType::kVarChar
+                               ? CollationOf(value)
+                               : Collation::kNone};
     }
     case TypeTag::kFunctionCallExp: {
       const auto& call = expression->AsFunctionCallExpression();

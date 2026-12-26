@@ -261,8 +261,9 @@ after clearing null-supplying columns via `Column::Projected`.
   `CollationOfExpression` (a `COLLATE(x, 'spec')` call, a tagged literal, a
   column when a schema is given, and value-returning conditionals
   `CASE`/`IF`/`COALESCE`/`IFNULL`/`IFERROR`/`NULLIF`/`GREATEST`/`LEAST` whose
-  branches agree — NULL and untagged literals are neutral, any other mix,
-  including `und:ci` with an uncollated column, is kNone; text functions such
+  branches agree — NULL is neutral, any other mix, including `und:ci` with an
+  uncollated column or an untagged literal (evaluation does not tag it), is
+  kNone; text functions such
   as `LOWER`/`SUBSTR`/`CONCAT` drop the runtime tag, so they are kNone too) and `CollationOfOrdering` (one collated key makes the whole ORDER BY
   case-insensitive; combine single keys with `ResolveCollation`). The plan
   and the sort operators read the key's collation from here; the

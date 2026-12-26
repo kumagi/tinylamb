@@ -1357,25 +1357,31 @@ TEST(ExprExtraTest, StaticCollationPropagatesOnlyThroughAgreeingBranches) {
   constexpr auto kCi = Collation::kCaseInsensitive;
   constexpr auto kNone = Collation::kNone;
 
-  // Agreement; NULL, a missing ELSE and untagged literals are neutral.
+  // Agreement; NULL and a missing ELSE are neutral.
   for (const Expression& e :
-       {fn("coalesce", {collated, lit}), fn("coalesce", {ci, null_lit, lit}),
-        fn("ifnull", {ci, collated}), fn("if", {cond, ci, lit}),
-        fn("nullif", {ci, bin}), kase(collated, lit), kase(ci, nullptr),
-        kase(tagged_lit, null_lit), kase(kase(lit, ci), collated)}) {
+       {fn("coalesce", {collated, null_lit}),
+        fn("coalesce", {null_lit, ci, tagged_lit}),
+        fn("ifnull", {ci, collated}), fn("if", {cond, ci, null_lit}),
+        fn("nullif", {ci, lit}), fn("nullif", {ci, bin}),
+        kase(collated, collated), kase(ci, nullptr), kase(tagged_lit, null_lit),
+        kase(kase(null_lit, ci), collated)}) {
     EXPECT_EQ(CollationOfExpression(e, schema), kCi) << *e;
   }
-  EXPECT_EQ(CollationOfExpression(kase(bin, lit), schema), Collation::kBinary);
+  EXPECT_EQ(CollationOfExpression(kase(bin, null_lit), schema),
+            Collation::kBinary);
   // A conflict resolves to no collation instead of picking a side. That
-  // includes an uncollated column, which orders as binary.
+  // includes an uncollated column, which orders as binary, and an untagged
+  // literal, which evaluates to an untagged value.
   for (const Expression& e :
        {kase(ci, bin), kase(collated, plain), kase(plain, collated),
-        fn("coalesce", {lit, ci, plain}), fn("if", {collated, lit, plain}),
+        kase(collated, lit), kase(lit, ci), kase(bin, lit),
+        fn("coalesce", {ci, lit}), fn("coalesce", {lit, ci, plain}),
+        fn("if", {cond, ci, lit}), fn("if", {collated, lit, plain}),
         fn("nullif", {plain, ci}), kase(lit, null_lit)}) {
     EXPECT_EQ(CollationOfExpression(e, schema), kNone) << *e;
   }
   // Without a schema a column's collation is unknown.
-  EXPECT_EQ(CollationOfExpression(kase(collated, lit)), kCi);
+  EXPECT_EQ(CollationOfExpression(kase(collated, null_lit)), kCi);
   EXPECT_EQ(CollationOfExpression(kase(collated, ci)), kNone);
   EXPECT_EQ(CollationOfExpression(ci), kNone);
 }
@@ -1388,6 +1394,7 @@ TEST(ExprExtraTest, StaticCollationMatchesTheRuntimeTagOfTextFunctions) {
   const Expression ci = ColumnValueExp("ci");
   const auto str = [](const char* s) { return ConstantValueExp(Value(s)); };
   const auto num = [](int64_t n) { return ConstantValueExp(Value(n)); };
+  const Expression null_lit = ConstantValueExp(Value());
   const std::vector<std::pair<const char*, std::vector<Expression>>> calls = {
       {"lower", {ci}},
       {"upper", {ci}},
@@ -1406,9 +1413,13 @@ TEST(ExprExtraTest, StaticCollationMatchesTheRuntimeTagOfTextFunctions) {
       {"concat", {ci}},
       {"initcap", {ci}},
       {"coalesce", {ci}},
-      {"ifnull", {ci, str("x")}},
+      {"coalesce", {null_lit, ci}},
+      {"coalesce", {null_lit, str("x"), ci}},
+      {"ifnull", {ci, null_lit}},
+      {"ifnull", {null_lit, str("x")}},
       {"nullif", {ci, str("x")}},
-      {"if", {num(1), ci, str("x")}},
+      {"if", {num(1), ci, null_lit}},
+      {"if", {num(0), ci, str("x")}},
       {"greatest", {ci, ci}},
       {"least", {ci, ci}}};
 
