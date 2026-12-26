@@ -6671,6 +6671,7 @@ struct OocWindowSink::RankingTopKState {
 
   struct Entry {
     Row full_row;
+    uint32_t col_slot{0};
     uint64_t seq{0};
     size_t row_bytes{0};
     int64_t fast_i64{0};
@@ -6683,6 +6684,866 @@ struct OocWindowSink::RankingTopKState {
     // at `dense_boundary` carries the limit-th distinct key.
     size_t dense_boundary{kNoBoundary};
     size_t dense_compact_at{0};
+  };
+
+  struct ColumnBuf {
+    ValueType type{VT::kNull};
+    bool is_unsigned{false};
+    Collation collation{Collation::kNone};
+    DecimalLayout dec_layout{DecimalLayout::kNone};
+    uint8_t dec_precision{0};
+    uint8_t dec_scale{0};
+    size_t elem_bytes{0};
+    std::vector<uint8_t> is_null;
+    std::vector<int64_t> i64;
+    std::vector<double> f64;
+    std::vector<TimestampValue> ts;
+    std::vector<IntervalValue> iv;
+    std::vector<Numeric128> num;
+    std::vector<StringSlice> slices;
+  };
+
+  // Grant-billed, slot-reusable columnar buffer for RankingTopKState entries.
+  // Eliminates `TileView::RowAt()` on accepted candidates and emits `TileView`s
+  // directly from SoA columns during `FinalizeRankingTopK`.
+  struct ColumnStore {
+    std::vector<ColumnBuf> cols;
+    std::vector<uint32_t> free_slots;
+    StringArena str_arena;
+    uint32_t slot_count{0};
+    size_t fixed_row_bytes{0};
+    size_t live_str_bytes{0};
+    size_t arena_charged_bytes{0};
+    bool has_varlen{false};
+
+    bool InitFromSchema(const Schema& schema) {
+      cols.clear();
+      cols.reserve(schema.ColumnCount());
+      fixed_row_bytes = sizeof(Entry);
+      has_varlen = false;
+      for (size_t c = 0; c < schema.ColumnCount(); ++c) {
+        const Column& sc = schema.GetColumn(c);
+        ColumnBuf cb;
+        cb.type = sc.Type();
+        cb.is_unsigned = sc.IsUnsigned();
+        cb.collation = static_cast<Collation>(sc.GetCollation());
+        switch (cb.type) {
+          case VT::kNull:
+            cb.elem_bytes = 0;
+            break;
+          case VT::kInt64:
+          case VT::kDate:
+          case VT::kTime:
+            cb.elem_bytes = sizeof(int64_t);
+            break;
+          case VT::kDouble:
+            cb.elem_bytes = sizeof(double);
+            break;
+          case VT::kTimestamp:
+          case VT::kDatetime:
+            cb.elem_bytes = sizeof(TimestampValue);
+            break;
+          case VT::kInterval:
+            cb.elem_bytes = sizeof(IntervalValue);
+            break;
+          case VT::kVarChar:
+          case VT::kBytes:
+            if (sc.IsVector()) return false;
+            cb.elem_bytes = sizeof(StringSlice);
+            has_varlen = true;
+            break;
+          case VT::kNumeric: {
+            uint8_t s = 0;
+            const DecimalLayout dl = DeclaredDecimalLayout(sc, &s);
+            if (dl == DecimalLayout::kNone) return false;
+            cb.dec_layout = dl;
+            cb.dec_precision = sc.NumericPrecision();
+            cb.dec_scale = s;
+            cb.elem_bytes = sizeof(Numeric128);
+            break;
+          }
+          default:
+            return false;
+        }
+        fixed_row_bytes += 1 + cb.elem_bytes;
+        cols.push_back(std::move(cb));
+      }
+      return true;
+    }
+
+    [[nodiscard]] bool CanConsumeTile(const TileView& input) const noexcept {
+      if (input.ColumnCount() != cols.size()) return false;
+      const uint32_t pr_n = input.PhysicalSize();
+      for (size_t c = 0; c < cols.size(); ++c) {
+        const ColumnBuf& cb = cols[c];
+        const TileColumnView& cv = input.Col(c);
+        if (cv.phys_rows != pr_n || cv.is_heterogeneous ||
+            cv.encoding == TileEncoding::kRowRef || cv.has_mixed_collation ||
+            cv.is_json || cv.is_bool) {
+          return false;
+        }
+        if (cv.logical_type == VT::kNull ||
+            cv.phys_type.kind == PhysTypeKind::kNull) {
+          continue;
+        }
+        if (cv.logical_type != cb.type) return false;
+        switch (cb.type) {
+          case VT::kNull:
+            return false;
+          case VT::kInt64:
+            if (cv.IsUnsigned() != cb.is_unsigned ||
+                !tile_detail::IsIntLikePhysKind(cv.phys_type.kind)) {
+              return false;
+            }
+            break;
+          case VT::kDate:
+          case VT::kTime:
+            if (!tile_detail::IsIntLikePhysKind(cv.phys_type.kind)) {
+              return false;
+            }
+            break;
+          case VT::kDouble:
+            if (cv.phys_type.kind != PhysTypeKind::kF64) return false;
+            break;
+          case VT::kTimestamp:
+          case VT::kDatetime:
+            if (cv.phys_type.kind != PhysTypeKind::kTs128) return false;
+            break;
+          case VT::kInterval:
+            if (cv.phys_type.kind != PhysTypeKind::kInterval24) return false;
+            break;
+          case VT::kVarChar:
+          case VT::kBytes:
+            if (cv.phys_type.kind != PhysTypeKind::kSlice16 ||
+                cv.collation != cb.collation) {
+              return false;
+            }
+            break;
+          case VT::kNumeric:
+            if (cb.dec_layout == DecimalLayout::kDec64 &&
+                cv.phys_type.kind == PhysTypeKind::kDec64 &&
+                cv.phys_type.scale == cb.dec_scale) {
+              break;
+            }
+            if (cb.dec_layout == DecimalLayout::kDec128 &&
+                cv.phys_type.kind == PhysTypeKind::kDec128 &&
+                cv.phys_type.scale == cb.dec_scale) {
+              break;
+            }
+            return false;
+          default:
+            return false;
+        }
+      }
+      return true;
+    }
+
+    [[nodiscard]] size_t ChargedTotalBytes() const noexcept {
+      return (static_cast<size_t>(slot_count) * fixed_row_bytes) +
+             arena_charged_bytes;
+    }
+
+    [[nodiscard]] bool CanCompactArena() const noexcept {
+      return has_varlen && arena_charged_bytes > 65536 &&
+             arena_charged_bytes > (live_str_bytes * 4) + 65536;
+    }
+
+    void ReleaseSlot(uint32_t slot, size_t str_bytes) noexcept {
+      free_slots.push_back(slot);
+      live_str_bytes =
+          live_str_bytes > str_bytes ? (live_str_bytes - str_bytes) : 0;
+    }
+
+    void Clear() noexcept {
+      cols.clear();
+      std::vector<uint32_t>().swap(free_slots);
+      str_arena.Clear();
+      slot_count = 0;
+      live_str_bytes = 0;
+      arena_charged_bytes = 0;
+    }
+
+    StringSlice StoreSliceBytes(std::string_view sv) {
+      if (sv.size() <= StringSlice::kInlineLimit) {
+        return StringSlice::MakeInline(sv);
+      }
+      const char* ptr = str_arena.Store(sv);
+      return StringSlice::MakePointer(ptr, static_cast<uint32_t>(sv.size()));
+    }
+
+    bool WriteTileRow(const TileView& input, uint32_t phys_r,
+                      std::optional<uint32_t> reuse_slot, uint32_t* out_slot,
+                      size_t* out_str_bytes, size_t* buffered_bytes,
+                      size_t in_mem_budget,
+                      std::optional<QueryMemoryGrant::LocalBatchCache>* cache) {
+      const bool reusing = reuse_slot.has_value() || !free_slots.empty();
+      const size_t slot_delta = reusing ? 0 : fixed_row_bytes;
+      size_t str_delta = 0;
+      size_t entry_str_bytes = 0;
+      if (has_varlen && phys_r != kNullRowIndex) {
+        StringArena::AppendCursor cur = str_arena.Cursor();
+        for (size_t c = 0; c < cols.size(); ++c) {
+          const ColumnBuf& cb = cols[c];
+          if (cb.type != VT::kVarChar && cb.type != VT::kBytes) continue;
+          const TileColumnView& cv = input.Col(c);
+          if (cv.logical_type == VT::kNull ||
+              cv.phys_type.kind == PhysTypeKind::kNull ||
+              cv.IsNullPhysical(phys_r)) {
+            continue;
+          }
+          const uint32_t len =
+              tile_detail::ReadSlicePhysical(cv, phys_r).length;
+          if (len > StringSlice::kInlineLimit) {
+            entry_str_bytes += len;
+            str_delta = SaturatingAddSize(str_delta, cur.Consume(len));
+          }
+        }
+      }
+      const size_t total_delta = SaturatingAddSize(slot_delta, str_delta);
+      if (total_delta > 0 &&
+          (WillAddExceed(*buffered_bytes, total_delta, in_mem_budget) ||
+           (cache->has_value() && !(*cache)->Reserve(total_delta)))) {
+        return false;
+      }
+      uint32_t slot = 0;
+      bool append = false;
+      if (reuse_slot.has_value()) {
+        slot = *reuse_slot;
+      } else if (!free_slots.empty()) {
+        slot = free_slots.back();
+        free_slots.pop_back();
+      } else {
+        slot = slot_count++;
+        append = true;
+      }
+      for (size_t c = 0; c < cols.size(); ++c) {
+        ColumnBuf& cb = cols[c];
+        const TileColumnView& cv = input.Col(c);
+        const bool is_null = phys_r == kNullRowIndex ||
+                             cv.logical_type == VT::kNull ||
+                             cv.phys_type.kind == PhysTypeKind::kNull ||
+                             cv.IsNullPhysical(phys_r);
+        if (append) {
+          cb.is_null.push_back(is_null ? 1 : 0);
+          switch (cb.type) {
+            case VT::kNull:
+              break;
+            case VT::kInt64:
+            case VT::kDate:
+            case VT::kTime:
+              cb.i64.push_back(
+                  is_null ? 0 : tile_detail::ReadIntPhysical(cv, phys_r));
+              break;
+            case VT::kDouble:
+              cb.f64.push_back(
+                  is_null ? 0.0 : tile_detail::ReadDoublePhysical(cv, phys_r));
+              break;
+            case VT::kTimestamp:
+            case VT::kDatetime:
+              cb.ts.push_back(
+                  is_null ? TimestampValue{}
+                          : tile_detail::ReadTimestampPhysical(cv, phys_r));
+              break;
+            case VT::kInterval:
+              cb.iv.push_back(
+                  is_null ? IntervalValue{}
+                          : tile_detail::ReadIntervalPhysical(cv, phys_r));
+              break;
+            case VT::kNumeric:
+              cb.num.push_back(
+                  is_null ? Numeric128{}
+                          : tile_detail::ReadNumericPhysical(cv, phys_r));
+              break;
+            case VT::kVarChar:
+            case VT::kBytes:
+              cb.slices.push_back(
+                  is_null
+                      ? StringSlice{}
+                      : StoreSliceBytes(
+                            tile_detail::ReadSlicePhysical(cv, phys_r).View()));
+              break;
+            default:
+              break;
+          }
+        } else {
+          cb.is_null[slot] = is_null ? 1 : 0;
+          if (!is_null) {
+            switch (cb.type) {
+              case VT::kNull:
+                break;
+              case VT::kInt64:
+              case VT::kDate:
+              case VT::kTime:
+                cb.i64[slot] = tile_detail::ReadIntPhysical(cv, phys_r);
+                break;
+              case VT::kDouble:
+                cb.f64[slot] = tile_detail::ReadDoublePhysical(cv, phys_r);
+                break;
+              case VT::kTimestamp:
+              case VT::kDatetime:
+                cb.ts[slot] = tile_detail::ReadTimestampPhysical(cv, phys_r);
+                break;
+              case VT::kInterval:
+                cb.iv[slot] = tile_detail::ReadIntervalPhysical(cv, phys_r);
+                break;
+              case VT::kNumeric:
+                cb.num[slot] = tile_detail::ReadNumericPhysical(cv, phys_r);
+                break;
+              case VT::kVarChar:
+              case VT::kBytes:
+                cb.slices[slot] = StoreSliceBytes(
+                    tile_detail::ReadSlicePhysical(cv, phys_r).View());
+                break;
+              default:
+                break;
+            }
+          }
+        }
+      }
+      *buffered_bytes += total_delta;
+      arena_charged_bytes += str_delta;
+      live_str_bytes += entry_str_bytes;
+      *out_slot = slot;
+      *out_str_bytes = entry_str_bytes;
+      return true;
+    }
+
+    bool CopySlotFrom(const ColumnStore& src, uint32_t src_slot,
+                      uint32_t* out_slot, size_t* out_str_bytes,
+                      size_t* buffered_bytes, size_t in_mem_budget,
+                      std::optional<QueryMemoryGrant::LocalBatchCache>* cache) {
+      const bool reusing = !free_slots.empty();
+      const size_t slot_delta = reusing ? 0 : fixed_row_bytes;
+      size_t str_delta = 0;
+      size_t entry_str_bytes = 0;
+      if (has_varlen) {
+        StringArena::AppendCursor cur = str_arena.Cursor();
+        for (size_t c = 0; c < cols.size(); ++c) {
+          const ColumnBuf& sc = src.cols[c];
+          if ((sc.type != VT::kVarChar && sc.type != VT::kBytes) ||
+              sc.is_null[src_slot] != 0) {
+            continue;
+          }
+          const uint32_t len = sc.slices[src_slot].length;
+          if (len > StringSlice::kInlineLimit) {
+            entry_str_bytes += len;
+            str_delta = SaturatingAddSize(str_delta, cur.Consume(len));
+          }
+        }
+      }
+      const size_t total_delta = SaturatingAddSize(slot_delta, str_delta);
+      if (total_delta > 0 &&
+          (WillAddExceed(*buffered_bytes, total_delta, in_mem_budget) ||
+           (cache->has_value() && !(*cache)->Reserve(total_delta)))) {
+        return false;
+      }
+      uint32_t slot = 0;
+      bool append = false;
+      if (reusing) {
+        slot = free_slots.back();
+        free_slots.pop_back();
+      } else {
+        slot = slot_count++;
+        append = true;
+      }
+      for (size_t c = 0; c < cols.size(); ++c) {
+        ColumnBuf& dst_c = cols[c];
+        const ColumnBuf& src_c = src.cols[c];
+        const uint8_t nbit = src_c.is_null[src_slot];
+        if (append) {
+          dst_c.is_null.push_back(nbit);
+          switch (dst_c.type) {
+            case VT::kNull:
+              break;
+            case VT::kInt64:
+            case VT::kDate:
+            case VT::kTime:
+              dst_c.i64.push_back(src_c.i64[src_slot]);
+              break;
+            case VT::kDouble:
+              dst_c.f64.push_back(src_c.f64[src_slot]);
+              break;
+            case VT::kTimestamp:
+            case VT::kDatetime:
+              dst_c.ts.push_back(src_c.ts[src_slot]);
+              break;
+            case VT::kInterval:
+              dst_c.iv.push_back(src_c.iv[src_slot]);
+              break;
+            case VT::kNumeric:
+              dst_c.num.push_back(src_c.num[src_slot]);
+              break;
+            case VT::kVarChar:
+            case VT::kBytes:
+              dst_c.slices.push_back(
+                  nbit != 0 ? StringSlice{}
+                            : StoreSliceBytes(src_c.slices[src_slot].View()));
+              break;
+            default:
+              break;
+          }
+        } else {
+          dst_c.is_null[slot] = nbit;
+          if (nbit == 0) {
+            switch (dst_c.type) {
+              case VT::kNull:
+                break;
+              case VT::kInt64:
+              case VT::kDate:
+              case VT::kTime:
+                dst_c.i64[slot] = src_c.i64[src_slot];
+                break;
+              case VT::kDouble:
+                dst_c.f64[slot] = src_c.f64[src_slot];
+                break;
+              case VT::kTimestamp:
+              case VT::kDatetime:
+                dst_c.ts[slot] = src_c.ts[src_slot];
+                break;
+              case VT::kInterval:
+                dst_c.iv[slot] = src_c.iv[src_slot];
+                break;
+              case VT::kNumeric:
+                dst_c.num[slot] = src_c.num[src_slot];
+                break;
+              case VT::kVarChar:
+              case VT::kBytes:
+                dst_c.slices[slot] =
+                    StoreSliceBytes(src_c.slices[src_slot].View());
+                break;
+              default:
+                break;
+            }
+          }
+        }
+      }
+      *buffered_bytes += total_delta;
+      arena_charged_bytes += str_delta;
+      live_str_bytes += entry_str_bytes;
+      *out_slot = slot;
+      *out_str_bytes = entry_str_bytes;
+      return true;
+    }
+
+    [[nodiscard]] Value ReadValue(uint32_t slot, size_t c) const {
+      if (c >= cols.size()) return Value();
+      const ColumnBuf& cb = cols[c];
+      if (cb.is_null[slot] != 0) return Value();
+      switch (cb.type) {
+        case VT::kNull:
+          return Value();
+        case VT::kInt64: {
+          Value v(cb.i64[slot]);
+          if (cb.is_unsigned) v.SetUnsigned();
+          return v;
+        }
+        case VT::kDate:
+          return Value::DateFromDays(cb.i64[slot]);
+        case VT::kTime:
+          return Value::TimeFromNanos(cb.i64[slot]);
+        case VT::kDouble:
+          return Value(cb.f64[slot]);
+        case VT::kTimestamp:
+          return Value::Timestamp(cb.ts[slot]);
+        case VT::kDatetime:
+          return Value::Datetime(cb.ts[slot]);
+        case VT::kInterval:
+          return Value::Interval(cb.iv[slot]);
+        case VT::kNumeric:
+          return Value::Numeric(cb.num[slot]);
+        case VT::kVarChar: {
+          Value v(std::string(cb.slices[slot].View()));
+          if (cb.collation != Collation::kNone) {
+            v.SetCollation(static_cast<uint8_t>(cb.collation));
+          }
+          return v;
+        }
+        case VT::kBytes:
+          return Value::Bytes(cb.slices[slot].View());
+        default:
+          return Value();
+      }
+    }
+
+    [[nodiscard]] Row MaterializeInputRow(uint32_t slot) const {
+      std::vector<Value> vals;
+      vals.reserve(cols.size());
+      for (size_t c = 0; c < cols.size(); ++c) {
+        vals.push_back(ReadValue(slot, c));
+      }
+      return Row(std::move(vals));
+    }
+
+    [[nodiscard]] Row MaterializeKeyedRow(uint32_t slot, size_t base_cols,
+                                          uint64_t seq) const {
+      std::vector<Value> vals;
+      vals.reserve(base_cols + 1);
+      for (size_t c = 0; c < cols.size(); ++c) {
+        vals.push_back(ReadValue(slot, c));
+      }
+      vals.resize(base_cols);
+      vals.emplace_back(static_cast<int64_t>(seq));
+      return Row(std::move(vals));
+    }
+
+    [[nodiscard]] static int CompareRawDouble(double a, double b,
+                                              bool asc) noexcept {
+      const bool an = std::isnan(a);
+      const bool bn = std::isnan(b);
+      const int raw = (an || bn) ? ((an && bn) ? 0 : (an ? -1 : 1))
+                                 : ((a < b) ? -1 : (a > b ? 1 : 0));
+      return asc ? raw : -raw;
+    }
+
+    [[nodiscard]] static int CompareSlotsAcross(const ColumnStore& sa,
+                                                uint32_t slot_a,
+                                                const ColumnStore& sb,
+                                                uint32_t slot_b, size_t c,
+                                                const SortKeyOrder& ord) {
+      if (c >= sa.cols.size() || c >= sb.cols.size()) return 0;
+      const ColumnBuf& ca = sa.cols[c];
+      const ColumnBuf& cb = sb.cols[c];
+      const bool an = ca.is_null[slot_a] != 0;
+      const bool bn = cb.is_null[slot_b] != 0;
+      if (an || bn) {
+        if (an == bn) return 0;
+        return (an == ord.NullsFirst()) ? -1 : 1;
+      }
+      const bool asc = ord.Ascending();
+      switch (ca.type) {
+        case VT::kNull:
+          return 0;
+        case VT::kInt64:
+          if (ca.is_unsigned) {
+            const auto ua = static_cast<uint64_t>(ca.i64[slot_a]);
+            const auto ub = static_cast<uint64_t>(cb.i64[slot_b]);
+            const int raw = (ua < ub) ? -1 : (ua > ub ? 1 : 0);
+            return asc ? raw : -raw;
+          }
+          [[fallthrough]];
+        case VT::kDate:
+        case VT::kTime: {
+          const int64_t la = ca.i64[slot_a];
+          const int64_t rb = cb.i64[slot_b];
+          const int raw = (la < rb) ? -1 : (la > rb ? 1 : 0);
+          return asc ? raw : -raw;
+        }
+        case VT::kDouble:
+          return CompareRawDouble(ca.f64[slot_a], cb.f64[slot_b], asc);
+        case VT::kTimestamp:
+        case VT::kDatetime: {
+          const TimestampValue& ta = ca.ts[slot_a];
+          const TimestampValue& tb = cb.ts[slot_b];
+          const int raw =
+              (ta.seconds != tb.seconds)
+                  ? (ta.seconds < tb.seconds ? -1 : 1)
+                  : (ta.nanos < tb.nanos ? -1 : (ta.nanos > tb.nanos ? 1 : 0));
+          return asc ? raw : -raw;
+        }
+        case VT::kNumeric: {
+          const int raw = Numeric128::Compare(ca.num[slot_a], cb.num[slot_b]);
+          return asc ? raw : -raw;
+        }
+        case VT::kBytes: {
+          const int raw =
+              ca.slices[slot_a].View().compare(cb.slices[slot_b].View());
+          const int sgn = raw < 0 ? -1 : (raw > 0 ? 1 : 0);
+          return asc ? sgn : -sgn;
+        }
+        case VT::kVarChar:
+          if (ord.KeyCollation() == Collation::kNone &&
+              ca.collation == Collation::kNone &&
+              cb.collation == Collation::kNone && !HasComplianceEnumRanks()) {
+            const int raw =
+                ca.slices[slot_a].View().compare(cb.slices[slot_b].View());
+            const int sgn = raw < 0 ? -1 : (raw > 0 ? 1 : 0);
+            return asc ? sgn : -sgn;
+          }
+          return ord.Compare(sa.ReadValue(slot_a, c), sb.ReadValue(slot_b, c));
+        default:
+          return ord.Compare(sa.ReadValue(slot_a, c), sb.ReadValue(slot_b, c));
+      }
+    }
+
+    [[nodiscard]] int CompareTileCellToSlot(const TileColumnView& cv,
+                                            uint32_t phys_r, uint32_t rhs_slot,
+                                            size_t c,
+                                            const SortKeyOrder& ord) const {
+      const ColumnBuf& cb = cols[c];
+      const bool an = phys_r == kNullRowIndex || cv.logical_type == VT::kNull ||
+                      cv.phys_type.kind == PhysTypeKind::kNull ||
+                      cv.IsNullPhysical(phys_r);
+      const bool bn = cb.is_null[rhs_slot] != 0;
+      if (an || bn) {
+        if (an == bn) return 0;
+        return (an == ord.NullsFirst()) ? -1 : 1;
+      }
+      const bool asc = ord.Ascending();
+      switch (cb.type) {
+        case VT::kNull:
+          return 0;
+        case VT::kInt64:
+          if (cb.is_unsigned) {
+            const auto ua =
+                static_cast<uint64_t>(tile_detail::ReadIntPhysical(cv, phys_r));
+            const auto ub = static_cast<uint64_t>(cb.i64[rhs_slot]);
+            const int raw = (ua < ub) ? -1 : (ua > ub ? 1 : 0);
+            return asc ? raw : -raw;
+          }
+          [[fallthrough]];
+        case VT::kDate:
+        case VT::kTime: {
+          const int64_t la = tile_detail::ReadIntPhysical(cv, phys_r);
+          const int64_t rb = cb.i64[rhs_slot];
+          const int raw = (la < rb) ? -1 : (la > rb ? 1 : 0);
+          return asc ? raw : -raw;
+        }
+        case VT::kDouble:
+          return CompareRawDouble(tile_detail::ReadDoublePhysical(cv, phys_r),
+                                  cb.f64[rhs_slot], asc);
+        case VT::kTimestamp:
+        case VT::kDatetime: {
+          const TimestampValue ta =
+              tile_detail::ReadTimestampPhysical(cv, phys_r);
+          const TimestampValue& tb = cb.ts[rhs_slot];
+          const int raw =
+              (ta.seconds != tb.seconds)
+                  ? (ta.seconds < tb.seconds ? -1 : 1)
+                  : (ta.nanos < tb.nanos ? -1 : (ta.nanos > tb.nanos ? 1 : 0));
+          return asc ? raw : -raw;
+        }
+        case VT::kNumeric: {
+          const int raw = Numeric128::Compare(
+              tile_detail::ReadNumericPhysical(cv, phys_r), cb.num[rhs_slot]);
+          return asc ? raw : -raw;
+        }
+        case VT::kBytes: {
+          const int raw = tile_detail::ReadSlicePhysical(cv, phys_r)
+                              .View()
+                              .compare(cb.slices[rhs_slot].View());
+          const int sgn = raw < 0 ? -1 : (raw > 0 ? 1 : 0);
+          return asc ? sgn : -sgn;
+        }
+        case VT::kVarChar:
+          if (ord.KeyCollation() == Collation::kNone &&
+              cb.collation == Collation::kNone &&
+              cv.collation == Collation::kNone && !HasComplianceEnumRanks()) {
+            const int raw = tile_detail::ReadSlicePhysical(cv, phys_r)
+                                .View()
+                                .compare(cb.slices[rhs_slot].View());
+            const int sgn = raw < 0 ? -1 : (raw > 0 ? 1 : 0);
+            return asc ? sgn : -sgn;
+          }
+          return ord.Compare(cv.ValueAtPhysical(phys_r),
+                             ReadValue(rhs_slot, c));
+        default:
+          return ord.Compare(cv.ValueAtPhysical(phys_r),
+                             ReadValue(rhs_slot, c));
+      }
+    }
+
+    Status EmitPinnedTile(std::span<const uint32_t> slots,
+                          std::span<const int64_t> row_nums,
+                          std::span<const int64_t> ranks,
+                          std::span<const int64_t> dense_ranks,
+                          const SpecGroup& grp, size_t num_outputs,
+                          const Schema& output_schema, TileView* out) const {
+      out->Reset();
+      const auto count = static_cast<uint32_t>(slots.size());
+      if (count == 0) return Status::kSuccess;
+      size_t est = static_cast<size_t>(count) *
+                   std::max<size_t>(1, cols.size() + num_outputs) * 16;
+      if (has_varlen) {
+        for (size_t c = 0; c < cols.size(); ++c) {
+          const ColumnBuf& cb = cols[c];
+          if (cb.type != VT::kVarChar && cb.type != VT::kBytes) continue;
+          for (uint32_t i = 0; i < count; ++i) {
+            const uint32_t s = slots[i];
+            if (cb.is_null[s] == 0 &&
+                cb.slices[s].length > StringSlice::kInlineLimit) {
+              est = SaturatingAddSize(est, cb.slices[s].length);
+            }
+          }
+        }
+      }
+      const size_t init_slab = std::clamp<size_t>(
+          est, kTileAlignBytes, TileArena::kMaxGrowthSlabBytes);
+      TileArena owned(nullptr, TileArenaBilling::kExternallyAccounted,
+                      init_slab);
+      std::vector<TileColumnView> out_cols;
+      out_cols.reserve(cols.size() + num_outputs);
+      for (size_t c = 0; c < cols.size(); ++c) {
+        const ColumnBuf& cb = cols[c];
+        const Column& sc = output_schema.GetColumn(c);
+        TileColumnWriter::Options wopts;
+        wopts.collation = cb.collation;
+        wopts.precision =
+            cb.dec_precision != 0 ? cb.dec_precision : sc.NumericPrecision();
+        wopts.zero_null_bitmap = true;
+        const PhysType pt = PhysType::FromLogical(cb.type, cb.is_unsigned,
+                                                  cb.dec_layout, cb.dec_scale);
+        bool any_null = (cb.type == VT::kNull);
+        for (uint32_t i = 0; !any_null && i < count; ++i) {
+          any_null = (cb.is_null[slots[i]] != 0);
+        }
+        ASSIGN_OR_RETURN(TileColumnWriter, w,
+                         TileColumnWriter::BeginFlat(owned, cb.type, pt, count,
+                                                     any_null, wopts));
+        uint64_t* nbm = w.NullBitmap();
+        uint32_t null_cnt = 0;
+        switch (cb.type) {
+          case VT::kNull:
+            if (nbm != nullptr) {
+              tile_detail::SetNullBitRange(nbm, 0, count);
+            }
+            null_cnt = count;
+            break;
+          case VT::kInt64:
+          case VT::kDate:
+          case VT::kTime: {
+            auto* dst = w.DataAs<int64_t>();
+            for (uint32_t i = 0; i < count; ++i) {
+              const uint32_t s = slots[i];
+              if (cb.is_null[s] != 0) {
+                tile_detail::SetNullBit(nbm, i);
+                dst[i] = 0;
+                ++null_cnt;
+              } else {
+                dst[i] = cb.i64[s];
+              }
+            }
+            break;
+          }
+          case VT::kDouble: {
+            auto* dst = w.DataAs<double>();
+            for (uint32_t i = 0; i < count; ++i) {
+              const uint32_t s = slots[i];
+              if (cb.is_null[s] != 0) {
+                tile_detail::SetNullBit(nbm, i);
+                dst[i] = 0.0;
+                ++null_cnt;
+              } else {
+                dst[i] = cb.f64[s];
+              }
+            }
+            break;
+          }
+          case VT::kTimestamp:
+          case VT::kDatetime: {
+            auto* dst = w.DataAs<TimestampValue>();
+            for (uint32_t i = 0; i < count; ++i) {
+              const uint32_t s = slots[i];
+              if (cb.is_null[s] != 0) {
+                tile_detail::SetNullBit(nbm, i);
+                dst[i] = TimestampValue{};
+                ++null_cnt;
+              } else {
+                dst[i] = cb.ts[s];
+              }
+            }
+            break;
+          }
+          case VT::kInterval: {
+            auto* dst = w.DataAs<IntervalValue>();
+            for (uint32_t i = 0; i < count; ++i) {
+              const uint32_t s = slots[i];
+              if (cb.is_null[s] != 0) {
+                tile_detail::SetNullBit(nbm, i);
+                dst[i] = IntervalValue{};
+                ++null_cnt;
+              } else {
+                dst[i] = cb.iv[s];
+              }
+            }
+            break;
+          }
+          case VT::kNumeric: {
+            if (cb.dec_layout == DecimalLayout::kDec64) {
+              auto* dst = w.DataAs<int64_t>();
+              for (uint32_t i = 0; i < count; ++i) {
+                const uint32_t s = slots[i];
+                if (cb.is_null[s] != 0) {
+                  tile_detail::SetNullBit(nbm, i);
+                  dst[i] = 0;
+                  ++null_cnt;
+                } else {
+                  int64_t unscaled = 0;
+                  (void)FitsDecimal64(cb.num[s], &unscaled);
+                  dst[i] = unscaled;
+                }
+              }
+            } else {
+              auto* dst = w.DataAs<Decimal128Bits>();
+              for (uint32_t i = 0; i < count; ++i) {
+                const uint32_t s = slots[i];
+                if (cb.is_null[s] != 0) {
+                  tile_detail::SetNullBit(nbm, i);
+                  dst[i] = Decimal128Bits{};
+                  ++null_cnt;
+                } else {
+                  dst[i] = Decimal128Bits::FromNumeric(cb.num[s]);
+                }
+              }
+            }
+            break;
+          }
+          case VT::kVarChar:
+          case VT::kBytes: {
+            auto* dst = w.DataAs<StringSlice>();
+            for (uint32_t i = 0; i < count; ++i) {
+              const uint32_t s = slots[i];
+              if (cb.is_null[s] != 0) {
+                tile_detail::SetNullBit(nbm, i);
+                dst[i] = StringSlice{};
+                ++null_cnt;
+              } else {
+                const StringSlice& sl = cb.slices[s];
+                if (sl.IsInlined()) {
+                  dst[i] = sl;
+                } else {
+                  ASSIGN_OR_RETURN(StringSlice, copied,
+                                   owned.StoreSlice(sl.View()));
+                  dst[i] = copied;
+                }
+              }
+            }
+            break;
+          }
+          default:
+            break;
+        }
+        out_cols.push_back(w.Commit(count, null_cnt));
+      }
+      // Window ranking outputs (aligned to `output_idx`).
+      std::vector<const int64_t*> win_srcs(num_outputs, nullptr);
+      for (const CallSpec& cs : grp.calls) {
+        const std::string_view fn = cs.expr->function;
+        win_srcs[cs.output_idx] = fn == "ROW_NUMBER" ? row_nums.data()
+                                  : fn == "RANK"     ? ranks.data()
+                                                     : dense_ranks.data();
+      }
+      for (size_t o = 0; o < num_outputs; ++o) {
+        ASSIGN_OR_RETURN(
+            TileColumnWriter, w,
+            TileColumnWriter::BeginFlat(owned, VT::kInt64,
+                                        PhysType{.kind = PhysTypeKind::kI64},
+                                        count, /*may_have_nulls=*/false));
+        auto* dst = w.DataAs<int64_t>();
+        if (win_srcs[o] != nullptr) {
+          std::memcpy(dst, win_srcs[o],
+                      static_cast<size_t>(count) * sizeof(int64_t));
+        } else {
+          std::memset(dst, 0, static_cast<size_t>(count) * sizeof(int64_t));
+        }
+        out_cols.push_back(w.Commit(count, uint32_t{0}));
+      }
+      TileView tile;
+      tile.SetColumns(count, std::move(out_cols));
+      ASSIGN_OR_RETURN(BufferPin, pin, owned.FreezeToPin());
+      if (pin) tile.AddPin(std::move(pin));
+      *out = std::move(tile);
+      return Status::kSuccess;
+    }
   };
   static constexpr size_t kNoBoundary = std::numeric_limits<size_t>::max();
   size_t limit{0};
@@ -6710,6 +7571,109 @@ struct OocWindowSink::RankingTopKState {
   std::vector<PartHeap> part_heaps;
   std::vector<Value> part_key_scratch;
   size_t peak_kept_rows{0};
+  bool use_columnar{false};
+  ColumnStore store;
+
+  void CompactArenaIfNeeded(
+      size_t* buffered_bytes,
+      std::optional<QueryMemoryGrant::LocalBatchCache>* cache) {
+    if (!use_columnar || !store.CanCompactArena()) return;
+    StringArena fresh;
+    size_t fresh_bytes = 0;
+    StringArena::AppendCursor cur;
+    auto copy_heap = [&](PartHeap& ph) {
+      for (const Entry& e : ph.rows) {
+        const uint32_t s = e.col_slot;
+        for (size_t c = 0; c < store.cols.size(); ++c) {
+          ColumnBuf& cb = store.cols[c];
+          if ((cb.type != VT::kVarChar && cb.type != VT::kBytes) ||
+              cb.is_null[s] != 0 || cb.slices[s].IsInlined()) {
+            continue;
+          }
+          const std::string_view sv = cb.slices[s].View();
+          fresh_bytes = SaturatingAddSize(fresh_bytes, cur.Consume(sv.size()));
+          const char* ptr = fresh.Store(sv);
+          cb.slices[s] =
+              StringSlice::MakePointer(ptr, static_cast<uint32_t>(sv.size()));
+        }
+      }
+    };
+    if (unpartitioned) {
+      copy_heap(global_heap);
+    } else {
+      for (auto& ph : part_heaps) copy_heap(ph);
+    }
+    const size_t old_bytes = store.arena_charged_bytes;
+    store.str_arena = std::move(fresh);
+    store.arena_charged_bytes = fresh_bytes;
+    if (old_bytes > fresh_bytes) {
+      const size_t freed = old_bytes - fresh_bytes;
+      *buffered_bytes = *buffered_bytes > freed ? (*buffered_bytes - freed) : 0;
+      if (cache->has_value()) (*cache)->Release(freed);
+    }
+  }
+
+  void StampFastKey0FromSlot(Entry* e) const noexcept {
+    if (!fast_key0_slot.has_value() || *fast_key0_slot >= store.cols.size()) {
+      e->fast_kind = FastKey0Kind::kNone;
+      return;
+    }
+    const ColumnBuf& cb = store.cols[*fast_key0_slot];
+    const uint32_t s = e->col_slot;
+    if (cb.is_null[s] != 0) {
+      e->fast_kind = FastKey0Kind::kNull;
+    } else if (cb.type == VT::kInt64 && !cb.is_unsigned) {
+      e->fast_kind = FastKey0Kind::kInt64;
+      e->fast_i64 = cb.i64[s];
+    } else if (cb.type == VT::kDate) {
+      e->fast_kind = FastKey0Kind::kDate;
+      e->fast_i64 = cb.i64[s];
+    } else if (cb.type == VT::kTime) {
+      e->fast_kind = FastKey0Kind::kTime;
+      e->fast_i64 = cb.i64[s];
+    } else if (cb.type == VT::kDouble) {
+      e->fast_kind = FastKey0Kind::kDouble;
+      e->fast_f64 = cb.f64[s];
+    } else {
+      e->fast_kind = FastKey0Kind::kNone;
+    }
+  }
+
+  bool DemoteColumnarToRow(
+      size_t* buffered_bytes, size_t in_mem_budget,
+      std::optional<QueryMemoryGrant::LocalBatchCache>* cache) {
+    if (!use_columnar) return true;
+    const size_t old_charged = store.ChargedTotalBytes();
+    size_t new_charged = 0;
+    auto convert_heap = [&](PartHeap& ph) {
+      for (Entry& e : ph.rows) {
+        e.full_row = store.MaterializeKeyedRow(e.col_slot, base_cols, e.seq);
+        e.row_bytes =
+            EstimateRowMemoryBytes(e.full_row) + sizeof(Entry) - sizeof(Row);
+        new_charged = SaturatingAddSize(new_charged, e.row_bytes);
+      }
+    };
+    if (unpartitioned) {
+      convert_heap(global_heap);
+    } else {
+      for (auto& ph : part_heaps) convert_heap(ph);
+    }
+    if (new_charged > old_charged) {
+      const size_t delta = new_charged - old_charged;
+      if (WillAddExceed(*buffered_bytes, delta, in_mem_budget) ||
+          (cache->has_value() && !(*cache)->Reserve(delta))) {
+        return false;
+      }
+      *buffered_bytes += delta;
+    } else if (old_charged > new_charged) {
+      const size_t freed = old_charged - new_charged;
+      *buffered_bytes = *buffered_bytes > freed ? (*buffered_bytes - freed) : 0;
+      if (cache->has_value()) (*cache)->Release(freed);
+    }
+    store.Clear();
+    use_columnar = false;
+    return true;
+  }
 
   void StampFastKey0(Entry* e) const noexcept {
     if (!fast_key0_slot.has_value() || *fast_key0_slot >= e->full_row.Count()) {
@@ -6777,8 +7741,12 @@ struct OocWindowSink::RankingTopKState {
       }
       for (size_t t = start_t; t < order_specs.size(); ++t) {
         const slot_t slot = group->order_slots[t];
-        const int c = order_specs[t].Compare(KeyAt(a.full_row, slot),
-                                             KeyAt(b.full_row, slot));
+        const int c =
+            use_columnar ? ColumnStore::CompareSlotsAcross(store, a.col_slot,
+                                                           store, b.col_slot,
+                                                           slot, order_specs[t])
+                         : order_specs[t].Compare(KeyAt(a.full_row, slot),
+                                                  KeyAt(b.full_row, slot));
         if (c != 0) {
           return c < 0;
         }
@@ -6828,7 +7796,10 @@ struct OocWindowSink::RankingTopKState {
     return ForEachHeap([&](PartHeap& ph) -> Status {
       for (auto& e : ph.rows) {
         RETURN_IF_FAIL(ctx->CheckCancelled());
-        RETURN_IF_FAIL(dst->AddRow(std::move(e.full_row)));
+        Row row = use_columnar
+                      ? store.MaterializeKeyedRow(e.col_slot, base_cols, e.seq)
+                      : std::move(e.full_row);
+        RETURN_IF_FAIL(dst->AddRow(std::move(row)));
       }
       std::vector<Entry>().swap(ph.rows);
       return Status::kSuccess;
@@ -6853,12 +7824,18 @@ struct OocWindowSink::RankingTopKState {
     bool peer = false;
     if (full) {
       if (!with_ties) {
-        if (!entry_less(*cand, rows.front())) return true;
+        if (!entry_less(*cand, rows.front())) {
+          if (use_columnar) store.ReleaseSlot(cand->col_slot, cand->row_bytes);
+          return true;
+        }
       } else {
         // The first K entries form a max heap. The suffix holds every
         // additional peer of the root. A second copy of the boundary key
         // in the heap must occur at one of the root's children.
-        if (EntryPrecedes(rows.front(), *cand, false)) return true;
+        if (EntryPrecedes(rows.front(), *cand, false)) {
+          if (use_columnar) store.ReleaseSlot(cand->col_slot, cand->row_bytes);
+          return true;
+        }
         peer = !EntryPrecedes(*cand, rows.front(), false);
         keep_boundary =
             peer ||
@@ -6867,11 +7844,13 @@ struct OocWindowSink::RankingTopKState {
       }
     }
     if (!full || keep_boundary) {
-      if (WillAddExceed(*buffered_bytes, rb, in_mem_budget) ||
-          (cache->has_value() && !(*cache)->Reserve(rb))) {
-        return false;
+      if (!use_columnar) {
+        if (WillAddExceed(*buffered_bytes, rb, in_mem_budget) ||
+            (cache->has_value() && !(*cache)->Reserve(rb))) {
+          return false;
+        }
+        *buffered_bytes += rb;
       }
-      *buffered_bytes += rb;
       rows.push_back(std::move(*cand));
       if (!full) {
         std::push_heap(rows.begin(), rows.end(), entry_less);
@@ -6884,20 +7863,27 @@ struct OocWindowSink::RankingTopKState {
       ++peak_kept_rows;
       return true;
     }
-    size_t old_rb = rows.front().row_bytes;
-    for (size_t i = limit; i < rows.size(); ++i) old_rb += rows[i].row_bytes;
-    if (rb > old_rb) {
-      const size_t delta = rb - old_rb;
-      if (WillAddExceed(*buffered_bytes, delta, in_mem_budget) ||
-          (cache->has_value() && !(*cache)->Reserve(delta))) {
-        return false;
+    if (!use_columnar) {
+      size_t old_rb = rows.front().row_bytes;
+      for (size_t i = limit; i < rows.size(); ++i) old_rb += rows[i].row_bytes;
+      if (rb > old_rb) {
+        const size_t delta = rb - old_rb;
+        if (WillAddExceed(*buffered_bytes, delta, in_mem_budget) ||
+            (cache->has_value() && !(*cache)->Reserve(delta))) {
+          return false;
+        }
+        *buffered_bytes += delta;
+      } else if (old_rb > rb) {
+        const size_t delta = old_rb - rb;
+        *buffered_bytes = *buffered_bytes > delta ? *buffered_bytes - delta : 0;
+        if (cache->has_value()) {
+          (*cache)->Release(delta);
+        }
       }
-      *buffered_bytes += delta;
-    } else if (old_rb > rb) {
-      const size_t delta = old_rb - rb;
-      *buffered_bytes = *buffered_bytes > delta ? *buffered_bytes - delta : 0;
-      if (cache->has_value()) {
-        (*cache)->Release(delta);
+    } else {
+      store.ReleaseSlot(rows.front().col_slot, rows.front().row_bytes);
+      for (size_t i = limit; i < rows.size(); ++i) {
+        store.ReleaseSlot(rows[i].col_slot, rows[i].row_bytes);
       }
     }
     if (rows.size() > limit) {
@@ -6938,11 +7924,19 @@ struct OocWindowSink::RankingTopKState {
         ++groups;
       }
     }
-    size_t freed = 0;
-    for (size_t i = keep; i < rows.size(); ++i) freed += rows[i].row_bytes;
-    rows.erase(rows.begin() + static_cast<std::ptrdiff_t>(keep), rows.end());
-    *buffered_bytes = *buffered_bytes > freed ? *buffered_bytes - freed : 0;
-    if (freed > 0 && cache->has_value()) (*cache)->Release(freed);
+    if (use_columnar) {
+      for (size_t i = keep; i < rows.size(); ++i) {
+        store.ReleaseSlot(rows[i].col_slot, rows[i].row_bytes);
+      }
+      rows.erase(rows.begin() + static_cast<std::ptrdiff_t>(keep), rows.end());
+      CompactArenaIfNeeded(buffered_bytes, cache);
+    } else {
+      size_t freed = 0;
+      for (size_t i = keep; i < rows.size(); ++i) freed += rows[i].row_bytes;
+      rows.erase(rows.begin() + static_cast<std::ptrdiff_t>(keep), rows.end());
+      *buffered_bytes = *buffered_bytes > freed ? *buffered_bytes - freed : 0;
+      if (freed > 0 && cache->has_value()) (*cache)->Release(freed);
+    }
     ph->dense_boundary =
         (groups == limit && !rows.empty()) ? rows.size() - 1 : kNoBoundary;
     const size_t floor = limit > SIZE_MAX / 2 ? SIZE_MAX : limit * 2;
@@ -6956,14 +7950,17 @@ struct OocWindowSink::RankingTopKState {
                     std::optional<QueryMemoryGrant::LocalBatchCache>* cache) {
     if (const Entry* bound = RejectBound(*ph);
         bound != nullptr && EntryPrecedes(*bound, *cand, false)) {
+      if (use_columnar) store.ReleaseSlot(cand->col_slot, cand->row_bytes);
       return true;
     }
-    const size_t rb = cand->row_bytes;
-    if (WillAddExceed(*buffered_bytes, rb, in_mem_budget) ||
-        (cache->has_value() && !(*cache)->Reserve(rb))) {
-      return false;
+    if (!use_columnar) {
+      const size_t rb = cand->row_bytes;
+      if (WillAddExceed(*buffered_bytes, rb, in_mem_budget) ||
+          (cache->has_value() && !(*cache)->Reserve(rb))) {
+        return false;
+      }
+      *buffered_bytes += rb;
     }
-    *buffered_bytes += rb;
     ph->rows.push_back(std::move(*cand));
     ++peak_kept_rows;
     const size_t floor = limit > SIZE_MAX / 2 ? SIZE_MAX : limit * 2;
@@ -7037,6 +8034,37 @@ struct OocWindowSink::RankingTopKState {
     for (size_t i = 0; i < group->partition_by.size(); ++i) {
       part_key_scratch[i] = relational_detail::CanonicalDistinctValue(
           KeyAt(row, group->partition_slots[i]));
+    }
+    return LookupOrCreateGenericPart();
+  }
+
+  PartHeap* ResolvePartForStore(const ColumnStore& src, uint32_t slot,
+                                bool allow_dense_part) {
+    if (unpartitioned) {
+      return &global_heap;
+    }
+    if (single_int_part) {
+      const slot_t pslot = group->partition_slots[0];
+      if (pslot < src.cols.size()) {
+        const ColumnBuf& cb = src.cols[pslot];
+        if (cb.is_null[slot] != 0) {
+          return LookupOrCreateNullPart();
+        }
+        if (((cb.type == VT::kInt64 && !cb.is_unsigned) ||
+             cb.type == VT::kDate || cb.type == VT::kTime) &&
+            (int_part_type == VT::kNull || int_part_type == cb.type)) {
+          if (int_part_type == VT::kNull) {
+            int_part_type = cb.type;
+            int_part_unsigned = false;
+          }
+          return LookupOrCreateIntPart(cb.i64[slot], allow_dense_part);
+        }
+      }
+      DemoteSingleIntToGeneric();
+    }
+    for (size_t i = 0; i < group->partition_by.size(); ++i) {
+      part_key_scratch[i] = relational_detail::CanonicalDistinctValue(
+          src.ReadValue(slot, group->partition_slots[i]));
     }
     return LookupOrCreateGenericPart();
   }
@@ -7498,6 +8526,10 @@ Status OocWindowSink::Init(PipelineContext* ctx, size_t worker_count) {
     st->single_int_part = !st->unpartitioned &&
                           groups_[0].partition_by.size() == 1 &&
                           groups_[0].partition_slots[0] < st->input_width;
+    if (groups_[0].computed_keys.empty() &&
+        st->store.InitFromSchema(input_schema_)) {
+      st->use_columnar = true;
+    }
     return st;
   };
   if (ranking_limit_.has_value() && groups_.size() == 1 && !outputs_.empty()) {
@@ -7832,6 +8864,14 @@ Status OocWindowSink::ConsumeRankingTopKState(
                                    *runtime_spilled, worker_spilled);
   }
 
+  if (st->use_columnar && !st->store.CanConsumeTile(input)) {
+    if (!st->DemoteColumnarToRow(buffered_bytes, in_mem_budget, grant_cache)) {
+      RETURN_IF_FAIL(transition_to_ooc());
+      return AppendTileRangeToSorter(ctx, input_schema, base_cols, grp, input,
+                                     0, next_seq, seq_step, get_sorter(),
+                                     *runtime_spilled, worker_spilled);
+    }
+  }
   const uint32_t n = input.Size();
   const TileColumnView* fast_part_col = nullptr;
   const int64_t* fast_part_flat_i64 = nullptr;
@@ -7887,7 +8927,7 @@ Status OocWindowSink::ConsumeRankingTopKState(
     const TileColumnView& ocol = input.Col(oslot);
     if (ocol.phys_rows != input.PhysicalSize() || ocol.is_heterogeneous ||
         ocol.encoding == TileEncoding::kRowRef ||
-        ocol.logical_type == VT::kVarChar) {
+        (!st->use_columnar && ocol.logical_type == VT::kVarChar)) {
       chunk_fast_order_compare = false;
       break;
     }
@@ -7942,6 +8982,10 @@ Status OocWindowSink::ConsumeRankingTopKState(
                        rhs_entry.fast_f64);
       }
     }
+    if (st->use_columnar) {
+      return st->store.CompareTileCellToSlot(col, phys_r, rhs_entry.col_slot,
+                                             grp.order_slots[t_idx], ord);
+    }
     const Value& rhs = KeyAt(rhs_entry.full_row, grp.order_slots[t_idx]);
     if (lhs_null || rhs.IsNull()) {
       return cmp_null(rhs.IsNull());
@@ -7989,7 +9033,7 @@ Status OocWindowSink::ConsumeRankingTopKState(
                 : tile_detail::ReadIntPhysical(*fast_part_col, phys_r);
         ph = st->LookupOrCreateIntPart(pv, allow_dense_part);
       }
-    } else if (chunk_fast_order_compare) {
+    } else if (chunk_fast_order_compare || st->use_columnar) {
       // Direct slots can reject rows before copying the payload. Computed
       // keys are evaluated once below and reused for merging and spilling.
       for (size_t i = 0; i < grp.partition_slots.size(); ++i) {
@@ -8015,6 +9059,80 @@ Status OocWindowSink::ConsumeRankingTopKState(
       if (!keep) {
         continue;
       }
+    }
+
+    if (st->use_columnar) {
+      for (size_t t = 0; t < st->order_specs.size(); ++t) {
+        const slot_t oslot = grp.order_slots[t];
+        const auto& cb = st->store.cols[oslot];
+        if (cb.type == VT::kVarChar &&
+            (st->order_specs[t].KeyCollation() != Collation::kNone ||
+             cb.collation != Collation::kNone) &&
+            phys_r != kNullRowIndex &&
+            !input.Col(oslot).IsNullPhysical(phys_r)) {
+          RETURN_IF_FAIL(st->order_specs[t].Observe(
+              input.Col(oslot).ValueAtPhysical(phys_r)));
+        }
+      }
+      if (st->limit == 0) {
+        continue;
+      }
+      // If the heap is full without ties and `RejectBound` already accepted
+      // this row, overwrite the root slot in place (after popping the heap so
+      // `pop_heap` never inspects the overwritten slot).
+      const bool overwrite_root = chunk_fast_order_compare && !st->dense &&
+                                  !st->with_ties &&
+                                  ph->rows.size() >= st->limit;
+      std::optional<uint32_t> reuse_slot;
+      size_t evicted_str_bytes = 0;
+      auto entry_less = [st](const RankingTopKState::Entry& a,
+                             const RankingTopKState::Entry& b) {
+        return st->EntryPrecedes(a, b);
+      };
+      if (overwrite_root) {
+        reuse_slot = ph->rows.front().col_slot;
+        evicted_str_bytes = ph->rows.front().row_bytes;
+        std::pop_heap(ph->rows.begin(), ph->rows.end(), entry_less);
+      }
+      uint32_t slot = 0;
+      size_t str_bytes = 0;
+      bool stored =
+          st->store.WriteTileRow(input, phys_r, reuse_slot, &slot, &str_bytes,
+                                 buffered_bytes, in_mem_budget, grant_cache);
+      if (!stored && st->store.CanCompactArena()) {
+        st->CompactArenaIfNeeded(buffered_bytes, grant_cache);
+        stored =
+            st->store.WriteTileRow(input, phys_r, reuse_slot, &slot, &str_bytes,
+                                   buffered_bytes, in_mem_budget, grant_cache);
+      }
+      if (!stored) {
+        Row spill_row = input.RowAt(r);
+        RETURN_IF_FAIL(transition_to_ooc());
+        ExternalSorter* sorter = get_sorter();
+        RETURN_IF_FAIL(EncodeRowForGroup(ctx->txn, input_schema,
+                                         std::move(spill_row), base_cols, seq,
+                                         grp, sorter));
+        return AppendTileRangeToSorter(ctx, input_schema, base_cols, grp, input,
+                                       r + 1, next_seq, seq_step, sorter,
+                                       *runtime_spilled, worker_spilled);
+      }
+      RankingTopKState::Entry cand{
+          .col_slot = slot, .seq = seq, .row_bytes = str_bytes};
+      st->StampFastKey0FromSlot(&cand);
+      if (overwrite_root) {
+        st->store.live_str_bytes =
+            st->store.live_str_bytes > evicted_str_bytes
+                ? (st->store.live_str_bytes - evicted_str_bytes)
+                : 0;
+        ph->rows.back() = std::move(cand);
+        std::push_heap(ph->rows.begin(), ph->rows.end(), entry_less);
+        st->CompactArenaIfNeeded(buffered_bytes, grant_cache);
+      } else {
+        (void)st->TryPushCandidate(ph, &cand, buffered_bytes, in_mem_budget,
+                                   grant_cache);
+        st->CompactArenaIfNeeded(buffered_bytes, grant_cache);
+      }
+      continue;
     }
 
     Row full_row = input.RowAt(r);
@@ -8102,6 +9220,99 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::FinalizeRankingTopK(
   }
 
   const bool emit_tiles = (output_schema_.ColumnCount() == st->base_cols);
+  if (st->use_columnar && st->rank_only && emit_tiles) {
+    struct EmittedSlot {
+      uint32_t slot;
+      uint64_t seq;
+      int64_t rn;
+      int64_t rk;
+      int64_t dr;
+    };
+    std::vector<TileView> out_tiles;
+    out_tiles.reserve((total_rows + kDefaultVectorSize - 1) /
+                      kDefaultVectorSize);
+    std::vector<EmittedSlot> emitted;
+    emitted.reserve(preserve_input_order_
+                        ? total_rows
+                        : std::min(total_rows, kDefaultVectorSize));
+    std::vector<uint32_t> batch_slots;
+    std::vector<int64_t> batch_rn;
+    std::vector<int64_t> batch_rk;
+    std::vector<int64_t> batch_dr;
+    auto flush_emitted = [&]() -> Status {
+      if (emitted.empty()) return Status::kSuccess;
+      const size_t n_emit = emitted.size();
+      for (size_t base = 0; base < n_emit; base += kDefaultVectorSize) {
+        const size_t cnt = std::min(kDefaultVectorSize, n_emit - base);
+        batch_slots.resize(cnt);
+        batch_rn.resize(cnt);
+        batch_rk.resize(cnt);
+        batch_dr.resize(cnt);
+        for (size_t i = 0; i < cnt; ++i) {
+          batch_slots[i] = emitted[base + i].slot;
+          batch_rn[i] = emitted[base + i].rn;
+          batch_rk[i] = emitted[base + i].rk;
+          batch_dr[i] = emitted[base + i].dr;
+        }
+        TileView tile;
+        RETURN_IF_FAIL(st->store.EmitPinnedTile(
+            batch_slots, batch_rn, batch_rk, batch_dr, *st->group,
+            outputs_.size(), output_schema_, &tile));
+        out_tiles.push_back(std::move(tile));
+      }
+      emitted.clear();
+      return Status::kSuccess;
+    };
+    auto collect_part = [&](RankingTopKState::PartHeap& ph) -> Status {
+      if (ph.rows.empty()) return Status::kSuccess;
+      RETURN_IF_FAIL(ctx->CheckCancelled());
+      if (st->dense) {
+        st->CompactDense(&ph, &buffered_bytes_, &grant_cache_);
+      } else {
+        const size_t prefix = std::min(ph.rows.size(), st->limit);
+        std::sort(ph.rows.begin(), ph.rows.begin() + prefix, entry_less);
+      }
+      size_t rank = 0;
+      size_t dense_rank = 0;
+      for (size_t i = 0; i < ph.rows.size(); ++i) {
+        if ((i & 1023U) == 0) RETURN_IF_FAIL(ctx->CheckCancelled());
+        if (i == 0 || st->EntryPrecedes(ph.rows[i - 1], ph.rows[i], false)) {
+          rank = i + 1;
+          ++dense_rank;
+        }
+        emitted.push_back(EmittedSlot{.slot = ph.rows[i].col_slot,
+                                      .seq = ph.rows[i].seq,
+                                      .rn = static_cast<int64_t>(i + 1),
+                                      .rk = static_cast<int64_t>(rank),
+                                      .dr = static_cast<int64_t>(dense_rank)});
+        if (!preserve_input_order_ && emitted.size() == kDefaultVectorSize) {
+          RETURN_IF_FAIL(flush_emitted());
+        }
+      }
+      std::vector<RankingTopKState::Entry>().swap(ph.rows);
+      return Status::kSuccess;
+    };
+    if (st->unpartitioned) {
+      RETURN_IF_FAIL(collect_part(st->global_heap));
+    } else {
+      for (auto& ph : st->part_heaps) {
+        RETURN_IF_FAIL(collect_part(ph));
+      }
+    }
+    if (preserve_input_order_ && !emitted.empty()) {
+      std::sort(emitted.begin(), emitted.end(),
+                [](const EmittedSlot& a, const EmittedSlot& b) {
+                  return a.seq < b.seq;
+                });
+    }
+    RETURN_IF_FAIL(flush_emitted());
+    topk_state_.reset();
+    ranking_topk_active_ = false;
+    buffered_bytes_ = 0;
+    return std::make_shared<TileVectorSource>(
+        std::move(out_tiles), "WindowOutput", std::move(consumer_guard_),
+        std::move(grant_cache_));
+  }
   std::vector<TileView> out_tiles;
   std::vector<Row> tile_row_buf;
   if (emit_tiles && !preserve_input_order_) {
@@ -8169,21 +9380,27 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::FinalizeRankingTopK(
         ++dense_rank;
       }
       if (!st->rank_only) {
-        generic_rows.push_back(SequencedRow{
-            .seq = ph.rows[i].seq,
-            .row =
-                TrimToWidth(std::move(ph.rows[i].full_row), st->input_width)});
+        Row in_row =
+            st->use_columnar
+                ? st->store.MaterializeInputRow(ph.rows[i].col_slot)
+                : TrimToWidth(std::move(ph.rows[i].full_row), st->input_width);
+        generic_rows.push_back(
+            SequencedRow{.seq = ph.rows[i].seq, .row = std::move(in_row)});
         continue;
       }
+      Row out_row = st->use_columnar ? st->store.MaterializeKeyedRow(
+                                           ph.rows[i].col_slot, st->base_cols,
+                                           ph.rows[i].seq)
+                                     : std::move(ph.rows[i].full_row);
       for (const CallSpec& cs : st->group->calls) {
         const std::string_view fn = cs.expr->function;
         const size_t v = fn == "ROW_NUMBER" ? i + 1
                          : fn == "RANK"     ? rank
                                             : dense_rank;
-        ph.rows[i].full_row.values_[st->input_width + cs.output_idx] =
+        out_row.values_[st->input_width + cs.output_idx] =
             Value(static_cast<int64_t>(v));
       }
-      Row trimmed = TrimToWidth(std::move(ph.rows[i].full_row), st->base_cols);
+      Row trimmed = TrimToWidth(std::move(out_row), st->base_cols);
       if (preserve_input_order_) {
         seq_rows.push_back(
             SequencedRow{.seq = ph.rows[i].seq, .row = std::move(trimmed)});
@@ -10710,13 +11927,126 @@ Status OocWindowSink::Combine(PipelineContext* ctx) {
         w.reset();
         continue;
       }
+      if (st->use_columnar && !w->topk_state->use_columnar) {
+        if (!st->DemoteColumnarToRow(&buffered_bytes_, in_mem_budget_,
+                                     &grant_cache_)) {
+          RETURN_IF_FAIL(TransitionTopKToOoc(ctx));
+          for (size_t rem_wi = wi; rem_wi < topk_workers_.size(); ++rem_wi) {
+            RETURN_IF_FAIL(drain_worker_into_sorter(topk_workers_[rem_wi].get(),
+                                                    stage0_sorter_.get()));
+            topk_workers_[rem_wi].reset();
+          }
+          topk_workers_.clear();
+          if (stage0_sorter_->Spilled()) {
+            runtime_spilled_->store(true, std::memory_order_relaxed);
+          }
+          parallel_topk_mode_ = false;
+          return Status::kSuccess;
+        }
+      }
+      RankingTopKState* src_st = w->topk_state.get();
       auto merge_part_heap = [&](RankingTopKState::PartHeap& src_ph,
                                  size_t remaining_start_wi) -> Status {
+        auto spill_remaining = [&](size_t from_ei, Row* extra_row) -> Status {
+          const size_t saved_base_cols = st->base_cols;
+          RETURN_IF_FAIL(TransitionTopKToOoc(ctx));
+          if (extra_row != nullptr) {
+            RETURN_IF_FAIL(stage0_sorter_->AddRow(std::move(*extra_row)));
+          }
+          for (size_t r_ei = from_ei; r_ei < src_ph.rows.size(); ++r_ei) {
+            RETURN_IF_FAIL(ctx->CheckCancelled());
+            Row r = src_st->use_columnar
+                        ? src_st->store.MaterializeKeyedRow(
+                              src_ph.rows[r_ei].col_slot, saved_base_cols,
+                              src_ph.rows[r_ei].seq)
+                        : std::move(src_ph.rows[r_ei].full_row);
+            RETURN_IF_FAIL(stage0_sorter_->AddRow(std::move(r)));
+          }
+          std::vector<RankingTopKState::Entry>().swap(src_ph.rows);
+          for (size_t rem_wi = remaining_start_wi;
+               rem_wi < topk_workers_.size(); ++rem_wi) {
+            RETURN_IF_FAIL(drain_worker_into_sorter(topk_workers_[rem_wi].get(),
+                                                    stage0_sorter_.get()));
+            topk_workers_[rem_wi].reset();
+          }
+          topk_workers_.clear();
+          if (stage0_sorter_->Spilled()) {
+            runtime_spilled_->store(true, std::memory_order_relaxed);
+          }
+          parallel_topk_mode_ = false;
+          return Status::kSuccess;
+        };
         for (size_t ei = 0; ei < src_ph.rows.size(); ++ei) {
           if ((ei & 1023U) == 0) {
             RETURN_IF_FAIL(ctx->CheckCancelled());
           }
           RankingTopKState::Entry& cand = src_ph.rows[ei];
+          if (st->use_columnar && src_st->use_columnar) {
+            RankingTopKState::PartHeap* dst_ph = st->ResolvePartForStore(
+                src_st->store, cand.col_slot, allow_dense_part);
+            if (const RankingTopKState::Entry* bound = st->RejectBound(*dst_ph);
+                bound != nullptr) {
+              bool keep = st->with_ties;
+              bool tied = true;
+              for (size_t t = 0; t < st->order_specs.size(); ++t) {
+                const int c = RankingTopKState::ColumnStore::CompareSlotsAcross(
+                    src_st->store, cand.col_slot, st->store, bound->col_slot,
+                    grp.order_slots[t], st->order_specs[t]);
+                if (c != 0) {
+                  keep = (c < 0);
+                  tied = false;
+                  break;
+                }
+              }
+              if (tied && !st->with_ties) {
+                keep = cand.seq < bound->seq;
+              }
+              if (!keep) {
+                continue;
+              }
+            }
+            for (size_t t = 0; t < st->order_specs.size(); ++t) {
+              const slot_t oslot = grp.order_slots[t];
+              const auto& cb = src_st->store.cols[oslot];
+              if (cb.type == VT::kVarChar && cb.is_null[cand.col_slot] == 0 &&
+                  (st->order_specs[t].KeyCollation() != Collation::kNone ||
+                   cb.collation != Collation::kNone)) {
+                RETURN_IF_FAIL(st->order_specs[t].Observe(
+                    src_st->store.ReadValue(cand.col_slot, oslot)));
+              }
+            }
+            uint32_t new_slot = 0;
+            size_t new_str_bytes = 0;
+            bool copied = st->store.CopySlotFrom(
+                src_st->store, cand.col_slot, &new_slot, &new_str_bytes,
+                &buffered_bytes_, in_mem_budget_, &grant_cache_);
+            if (!copied && st->store.CanCompactArena()) {
+              st->CompactArenaIfNeeded(&buffered_bytes_, &grant_cache_);
+              copied = st->store.CopySlotFrom(
+                  src_st->store, cand.col_slot, &new_slot, &new_str_bytes,
+                  &buffered_bytes_, in_mem_budget_, &grant_cache_);
+            }
+            if (!copied) {
+              return spill_remaining(ei, nullptr);
+            }
+            RankingTopKState::Entry dst_cand{.col_slot = new_slot,
+                                             .seq = cand.seq,
+                                             .row_bytes = new_str_bytes,
+                                             .fast_i64 = cand.fast_i64,
+                                             .fast_f64 = cand.fast_f64,
+                                             .fast_kind = cand.fast_kind};
+            (void)st->TryPushCandidate(dst_ph, &dst_cand, &buffered_bytes_,
+                                       in_mem_budget_, &grant_cache_);
+            st->CompactArenaIfNeeded(&buffered_bytes_, &grant_cache_);
+            continue;
+          }
+          if (!st->use_columnar && src_st->use_columnar) {
+            cand.full_row = src_st->store.MaterializeKeyedRow(
+                cand.col_slot, st->base_cols, cand.seq);
+            cand.row_bytes = EstimateRowMemoryBytes(cand.full_row) +
+                             sizeof(RankingTopKState::Entry) - sizeof(Row);
+            st->StampFastKey0(&cand);
+          }
           for (size_t t = 0; t < st->order_specs.size(); ++t) {
             RETURN_IF_FAIL(st->order_specs[t].Observe(
                 KeyAt(cand.full_row, grp.order_slots[t])));
@@ -10726,26 +12056,7 @@ Status OocWindowSink::Combine(PipelineContext* ctx) {
 
           if (!st->TryPushCandidate(dst_ph, &cand, &buffered_bytes_,
                                     in_mem_budget_, &grant_cache_)) {
-            RETURN_IF_FAIL(TransitionTopKToOoc(ctx));
-            RETURN_IF_FAIL(stage0_sorter_->AddRow(std::move(cand.full_row)));
-            for (size_t r_ei = ei + 1; r_ei < src_ph.rows.size(); ++r_ei) {
-              RETURN_IF_FAIL(ctx->CheckCancelled());
-              RETURN_IF_FAIL(stage0_sorter_->AddRow(
-                  std::move(src_ph.rows[r_ei].full_row)));
-            }
-            std::vector<RankingTopKState::Entry>().swap(src_ph.rows);
-            for (size_t rem_wi = remaining_start_wi;
-                 rem_wi < topk_workers_.size(); ++rem_wi) {
-              RETURN_IF_FAIL(drain_worker_into_sorter(
-                  topk_workers_[rem_wi].get(), stage0_sorter_.get()));
-              topk_workers_[rem_wi].reset();
-            }
-            topk_workers_.clear();
-            if (stage0_sorter_->Spilled()) {
-              runtime_spilled_->store(true, std::memory_order_relaxed);
-            }
-            parallel_topk_mode_ = false;
-            return Status::kSuccess;
+            return spill_remaining(ei + 1, &cand.full_row);
           }
         }
         std::vector<RankingTopKState::Entry>().swap(src_ph.rows);
