@@ -2704,13 +2704,61 @@ bool IsSideUniqueOnKeys(const BP& side, const Cols& keys,
   return false;
 }
 
+bool SamePhysicalJoinColumn(const Column& a,
+                            const Column& b,  // NOLINT(misc-no-recursion)
+                            size_t depth = 0, bool nested = false) {
+  if (depth > Column::kMaxNestingDepth || a.Type() != b.Type() ||
+      a.IsUnsigned() != b.IsUnsigned() || a.IsBool() != b.IsBool() ||
+      a.IsVector() != b.IsVector()) {
+    return false;
+  }
+  // Reject any nested collation (hash/merge join key encoding only normalizes
+  // top-level collation) and nested sub-type widths (e.g. ARRAY<INT32> vs
+  // ARRAY<INT64> encode distinct runtime element type names).
+  if (nested &&
+      (a.GetCollation() != b.GetCollation() ||
+       a.GetCollation() != static_cast<uint8_t>(Collation::kNone) ||
+       a.IntegerBits() != b.IntegerBits() || a.IsFloat32() != b.IsFloat32() ||
+       a.GetDeclaredNumericKind() != b.GetDeclaredNumericKind())) {
+    return false;
+  }
+  if (a.Type() == VT::kStruct || a.Type() == VT::kArray) {
+    if (a.GetCollation() != static_cast<uint8_t>(Collation::kNone) ||
+        b.GetCollation() != static_cast<uint8_t>(Collation::kNone) ||
+        !a.HasNestedType() || !b.HasNestedType()) {
+      return false;
+    }
+    const auto& an = a.NestedColumns();
+    const auto& bn = b.NestedColumns();
+    if (an.empty() || an.size() != bn.size() ||
+        (a.Type() == VT::kArray && an.size() != 1)) {
+      return false;
+    }
+    for (size_t i = 0; i < an.size(); ++i) {
+      if (!SamePhysicalJoinColumn(an[i], bn[i], depth + 1, /*nested=*/true)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 bool MergeJoinCollationCompatible(const Schema& lsc, const CN& l,
                                   const Schema& rsc, const CN& r) {
   const Column* lc = FindCol(lsc, l);
   const Column* rc = FindCol(rsc, r);
-  return lc != nullptr && rc != nullptr &&
-         (CollationOf(lc->GetCollation()) == Collation::kCaseInsensitive) ==
-             (CollationOf(rc->GetCollation()) == Collation::kCaseInsensitive);
+  if (lc == nullptr || rc == nullptr) {
+    return false;
+  }
+  if ((CollationOf(lc->GetCollation()) == Collation::kCaseInsensitive) !=
+      (CollationOf(rc->GetCollation()) == Collation::kCaseInsensitive)) {
+    return false;
+  }
+  if (lc->Type() == VT::kStruct || lc->Type() == VT::kArray ||
+      rc->Type() == VT::kStruct || rc->Type() == VT::kArray) {
+    return SamePhysicalJoinColumn(*lc, *rc);
+  }
+  return true;
 }
 
 // True when joining `side_key` against `peer_key` resolves to a coarser
@@ -5776,9 +5824,7 @@ bool SamePhysicalJoinType(const Schema& lsc, const CN& l, const Schema& rsc,
                           const CN& r) {
   const Column* lc = FindCol(lsc, l);
   const Column* rc = FindCol(rsc, r);
-  return lc != nullptr && rc != nullptr && lc->Type() == rc->Type() &&
-         lc->IsUnsigned() == rc->IsUnsigned() &&
-         lc->IsVector() == rc->IsVector();
+  return lc != nullptr && rc != nullptr && SamePhysicalJoinColumn(*lc, *rc);
 }
 bool IsBandCmp(BO op) {
   return op == BO::kLessThan || op == BO::kLessThanEquals ||

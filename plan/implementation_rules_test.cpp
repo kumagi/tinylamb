@@ -70,6 +70,7 @@
 #include "plan/values_plan.hpp"
 #include "plan/vector_search_plan.hpp"
 #include "plan/window_plan.hpp"
+#include "query/sql_engine.hpp"
 #include "table/table.hpp"
 #include "table/table_statistics.hpp"
 #include "table/tlcs_file.hpp"
@@ -11555,6 +11556,137 @@ TEST_F(ImplementationRulesTest,
     EXPECT_TRUE(has_fd(st, {0}, 2));
     EXPECT_FALSE(has_fd(st, {3}, 5));
   }
+}
+
+TEST_F(ImplementationRulesTest,
+       SamePhysicalJoinTypeRejectsMismatchedAndCollatedComposites) {
+  auto make_struct = [](std::vector<Column> fields) {
+    Column c("s", ValueType::kStruct);
+    EXPECT_EQ(c.SetNestedColumns(std::move(fields)), Status::kSuccess);
+    return c;
+  };
+  auto make_array = [](Column elem) {
+    Column c("s", ValueType::kArray);
+    EXPECT_EQ(c.SetNestedColumns({std::move(elem)}), Status::kSuccess);
+    return c;
+  };
+  auto make_int = [](std::string name, uint8_t bits = 64) {
+    Column c(std::move(name), ValueType::kInt64);
+    c.SetIntegerBits(bits);
+    return c;
+  };
+  auto make_ci_str = [](std::string name) {
+    Column c(std::move(name), ValueType::kVarChar);
+    c.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+    return c;
+  };
+
+  auto check_pair = [&](const Column& lc, const Column& rc,
+                        bool expect_hash_key, bool expect_merge_key,
+                        const char* label) {
+    const Schema lsc("l", {lc});
+    const Schema rsc("r", {rc});
+    Plan lp = std::make_shared<ValuesPlan>(lsc, std::vector<Row>{});
+    Plan rp = std::make_shared<ValuesPlan>(rsc, std::vector<Row>{});
+    Memo memo;
+    const Expression pred = MakeEq("l", "s", "r", "s");
+    const GroupId root = memo.Build({"l", "r"}, {{pred, {"l", "r"}}});
+    const GroupId gl = memo.FindGroup({"l"});
+    const GroupId gr = memo.FindGroup({"r"});
+    LogicalExpression le{.operation = LogicalOperator::kJoin,
+                         .children = {gl, gr},
+                         .predicate = pred};
+    const std::vector<BestPlan> ch{
+        BestPlan{.plan = lp, .cost = 10.0, .estimated_rows = 10.0, .group = gl},
+        BestPlan{
+            .plan = rp, .cost = 10.0, .estimated_rows = 10.0, .group = gr}};
+    RuleContext rctx;
+    rctx.effective_dop = 1;
+
+    bool has_hash_equi = false;
+    for (const auto& alt :
+         FindRule("hash_join").Apply(memo, root, le, ch, {}, rctx)) {
+      const PlanBase* p = alt.plan.get();
+      if (p != nullptr && p->NodeKind() == PlanKind::kSelection) {
+        p = static_cast<const SelectionPlan*>(p)->Src().get();
+      }
+      if (p != nullptr && p->NodeKind() == PlanKind::kProduct &&
+          !static_cast<const ProductPlan*>(p)->LeftKeys().empty()) {
+        has_hash_equi = true;
+      }
+    }
+    const auto merge_alts =
+        FindRule("merge_join").Apply(memo, root, le, ch, {}, rctx);
+    EXPECT_EQ(has_hash_equi, expect_hash_key) << label;
+    EXPECT_EQ(!merge_alts.empty(), expect_merge_key) << label;
+  };
+
+  check_pair(make_struct({make_int("x")}), make_struct({make_int("x")}), true,
+             true, "matching STRUCT<INT64>");
+  check_pair(make_struct({make_int("x")}),
+             make_struct({Column("x", ValueType::kDouble)}), false, false,
+             "STRUCT<INT64> vs STRUCT<DOUBLE>");
+  check_pair(make_struct({make_int("x")}),
+             make_struct({make_int("x"), make_int("y")}), false, false,
+             "STRUCT arity mismatch");
+  check_pair(make_array(make_int("", 32)), make_array(make_int("", 64)), false,
+             false, "ARRAY<INT32> vs ARRAY<INT64>");
+  check_pair(make_struct({make_ci_str("c")}), make_struct({make_ci_str("c")}),
+             false, false, "nested und:ci STRUCT");
+  check_pair(Column("s", ValueType::kStruct), Column("s", ValueType::kStruct),
+             false, false, "untyped STRUCT without nested metadata");
+  check_pair(Column("s", ValueType::kVarChar), make_ci_str("s"), true, false,
+             "top-level VARCHAR vs und:ci VARCHAR");
+
+  const std::string sfx = RandomString(8);
+  auto exec = [&](const std::string& sql) -> std::vector<Row> {
+    TransactionContext ctx = db_->BeginContext();
+    SqlEngine engine(*db_);
+    auto r = engine.Execute(ctx, sql);
+    EXPECT_TRUE(r.HasValue()) << sql << " -> " << r.GetStatus().GetMessage();
+    std::vector<Row> rows;
+    if (!r.HasValue()) {
+      (void)ctx.Abort();
+      return rows;
+    }
+    r.Value().ForEach([&](const Row& row) { rows.push_back(row); });
+    EXPECT_EQ(r.Value().GetStatus(), Status::kSuccess) << sql;
+    EXPECT_EQ(ctx.PreCommit(), Status::kSuccess) << sql;
+    return rows;
+  };
+  const std::string t1 = "cp06_i_" + sfx;
+  const std::string t2 = "cp06_d_" + sfx;
+  exec("CREATE TABLE " + t1 + " (id INT64 PRIMARY KEY, s STRUCT<x INT64>);");
+  exec("CREATE TABLE " + t2 + " (id INT64 PRIMARY KEY, s STRUCT<x DOUBLE>);");
+  exec("INSERT INTO " + t1 +
+       " VALUES (1, STRUCT(1 AS x)), (2, STRUCT(CAST(NULL AS INT64) AS x));");
+  exec("INSERT INTO " + t2 +
+       " VALUES (1, STRUCT(1.0 AS x)), (2, STRUCT(CAST(NULL AS DOUBLE) AS x)),"
+       " (3, STRUCT(CAST('NaN' AS DOUBLE) AS x));");
+
+  const auto rows_id = exec("SELECT a.id, b.id FROM " + t1 + " a JOIN " + t2 +
+                            " b ON a.s = b.s ORDER BY a.id, b.id;");
+  ASSERT_EQ(rows_id.size(), 1U);
+  EXPECT_EQ(rows_id[0][0], Value(int64_t{1}));
+  EXPECT_EQ(rows_id[0][1], Value(int64_t{1}));
+
+  const auto rows_nan = exec("SELECT a.id, b.id FROM " + t2 + " a JOIN " + t2 +
+                             " b ON a.s = b.s ORDER BY a.id, b.id;");
+  ASSERT_EQ(rows_nan.size(), 1U);
+  EXPECT_EQ(rows_nan[0][0], Value(int64_t{1}));
+  EXPECT_EQ(rows_nan[0][1], Value(int64_t{1}));
+
+  const auto rows_ci = exec(
+      "SELECT a.id, b.id FROM ("
+      "  SELECT 1 AS id, STRUCT(COLLATE('a', 'und:ci') AS c) AS s"
+      "  UNION ALL"
+      "  SELECT 2 AS id, STRUCT(COLLATE('A', 'und:ci') AS c) AS s"
+      ") a JOIN ("
+      "  SELECT 1 AS id, STRUCT(COLLATE('a', 'und:ci') AS c) AS s"
+      "  UNION ALL"
+      "  SELECT 2 AS id, STRUCT(COLLATE('A', 'und:ci') AS c) AS s"
+      ") b ON a.s = b.s ORDER BY a.id, b.id;");
+  EXPECT_EQ(rows_ci.size(), 4U);
 }
 
 }  // namespace
