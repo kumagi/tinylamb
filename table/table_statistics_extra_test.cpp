@@ -6257,4 +6257,75 @@ TEST(StatsV9CollectionTest,
   }
 }
 
+TEST(StatsV9CollectionTest,
+     PreserveUncompiledExpressionStatsDropsMeasuredZeroRowStats) {
+  ScopedEnvVar disable_auto_tlcs("TINYLAMB_ANALYZE_AUTO_TLCS", "0");
+  const std::string path = "expr_zero_preserve_" + RandomString(12);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(path));
+  const Schema sc(
+      "ez_t",
+      {Column("id", ValueType::kInt64, Constraint(Constraint::kPrimaryKey)),
+       Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
+  const Expression expr_ab = BinaryExpressionExp(
+      ColumnValueExp("a"), BinaryOperation::kAdd, ColumnValueExp("b"));
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, sc));
+    ExtendedStatDefinition def;
+    def.stat_name = "ez_ab";
+    def.table_name = "ez_t";
+    def.user_declared = true;
+    def.expr_defs.push_back(ExpressionStatDef{
+        .expr_sql = "a + b",
+        .canonical_key = "",
+        .result_type = ValueType::kInt64,
+        .compiled_expr = expr_ab,
+    });
+    ASSERT_SUCCESS(db->CreateExtendedStatistic(ctx, def));
+    ASSERT_SUCCESS(db->RefreshStatistics(ctx, "ez_t"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ctx, "ez_t"));
+    for (int64_t i = 0; i < 200; ++i) {
+      ASSERT_SUCCESS(
+          tbl.Insert(ctx.txn_, Row({Value(i), Value(i), Value(i % 10)}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  // Re-analyze without an expression compiler (simulating background ANALYZE).
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ctx, "ez_t"));
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, prev,
+                          db->GetStatistics(ctx, "ez_t"));
+    ExtendedStatDefinition uncompiled_def;
+    uncompiled_def.stat_name = "ez_ab";
+    uncompiled_def.table_name = "ez_t";
+    uncompiled_def.user_declared = true;
+    uncompiled_def.expr_defs.push_back(ExpressionStatDef{
+        .expr_sql = "a + b",
+        .canonical_key = "",
+        .result_type = ValueType::kInt64,
+        .compiled_expr = nullptr,
+    });
+    TableStatistics next(sc);
+    ASSERT_SUCCESS(next.Collect(ctx.txn_, tbl, {}, {uncompiled_def}));
+    next.PreserveUncompiledExpressionStats(prev, {uncompiled_def});
+    ASSERT_SUCCESS(ctx.PreCommit());
+
+    const ColumnStats* preserved = next.FindExpressionStats(sc, expr_ab);
+    EXPECT_TRUE(preserved == nullptr || preserved->Unmeasured());
+    const double sel = next.EstimateSelectivity(
+        sc, BinaryExpressionExp(expr_ab, BinaryOperation::kEquals,
+                                ConstantValueExp(Value(int64_t{10}))));
+    EXPECT_GT(sel, 0.0);
+  }
+  db->DeleteAll();
+}
+
 }  // namespace tinylamb

@@ -16540,6 +16540,16 @@ void TableStatistics::PreserveUncompiledExpressionStats(
         cs.distinct_count_ = 0;
         cs.dist_.reset();
         cs.hll_.reset();
+      } else if (prev.row_count_ == 0) {
+        cs.is_measured_ = false;
+        cs.non_null_count_ = 0;
+        cs.null_count_ = 0;
+        cs.nan_count_ = 0;
+        cs.distinct_count_ = 0;
+        cs.base_domain_ndv_ = 0;
+        cs.min_max_.reset();
+        cs.dist_.reset();
+        cs.hll_.reset();
       } else if (prev.row_count_ > 0 && row_count_ != prev.row_count_) {
         const size_t orig_nn = cs.non_null_count_;
         cs.non_null_count_ = ScaleCount(orig_nn, mult);
