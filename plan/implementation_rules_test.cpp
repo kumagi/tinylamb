@@ -11689,5 +11689,90 @@ TEST_F(ImplementationRulesTest,
   EXPECT_EQ(rows_ci.size(), 4U);
 }
 
+TEST_F(ImplementationRulesTest, OrderDfsaRejectsShadowedColumnInsideJoinChild) {
+  const std::string sfx = RandomString(8);
+  TransactionContext tx = db_->BeginContext();
+  const std::string tl_name = "cp12_l_" + sfx;
+  const std::string tr_name = "cp12_r_" + sfx;
+  const Schema lsc(
+      tl_name, {Column("id", ValueType::kInt64), Column("a", ValueType::kInt64),
+                Column("b", ValueType::kInt64)});
+  const Schema rsc(tr_name, {Column("id", ValueType::kInt64)});
+  ASSERT_SUCCESS(db_->CreateTable(tx, lsc).GetStatus());
+  ASSERT_SUCCESS(db_->CreateTable(tx, rsc).GetStatus());
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tl, tx.GetTable(tl_name));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tr, tx.GetTable(tr_name));
+
+  const Expression eq_a = BinaryExpressionExp(
+      ColumnValueExp(ColumnName(tl_name, "a")), BinaryOperation::kEquals,
+      ConstantValueExp(Value(int64_t{5})));
+  const Expression eq_id = MakeEq(tl_name, "id", tr_name, "id");
+  Memo memo;
+  memo.SetTableSchemas({{tl_name, lsc}, {tr_name, rsc}});
+  const GroupId gj = memo.Build(
+      {tl_name, tr_name}, {{eq_a, {tl_name}}, {eq_id, {tl_name, tr_name}}});
+  memo.EnsureLogicalProperties(gj);
+  const GroupId gs = memo.EnsureDerivedGroup({tl_name, tr_name}, "sort");
+
+  TableStatistics lst(lsc);
+  lst.Assign(100, {ColumnStats::FromRawParts(ValueType::kInt64, 100, 0, 100, {},
+                                             {}, {}, {}, 0.0),
+                   ColumnStats::FromRawParts(ValueType::kInt64, 100, 0, 100, {},
+                                             {}, {}, {}, 0.0),
+                   ColumnStats::FromRawParts(ValueType::kInt64, 100, 0, 100, {},
+                                             {}, {}, {}, 0.0)});
+  TableStatistics rst(rsc);
+  rst.Assign(100, {ColumnStats::FromRawParts(ValueType::kInt64, 100, 0, 100, {},
+                                             {}, {}, {}, 0.0)});
+  const Plan lscan = std::make_shared<FullScanPlan>(*tl, lst);
+  const Plan rscan = std::make_shared<FullScanPlan>(*tr, rst);
+
+  // Left child shadows `a` with `b AS a`, while memo knows base `l.a = 5`.
+  const Plan shadowed_left = std::make_shared<ProjectionPlan>(
+      lscan,
+      std::vector<NamedExpression>{
+          NamedExpression("id", ColumnValueExp(ColumnName(tl_name, "id"))),
+          NamedExpression("a", ColumnValueExp(ColumnName(tl_name, "b")))});
+  const Plan shadowed_join = std::make_shared<ProductPlan>(
+      shadowed_left, std::vector<ColumnName>{ColumnName(tl_name, "id")}, rscan,
+      std::vector<ColumnName>{ColumnName(tr_name, "id")},
+      HashJoinMode::kInMemory, JoinKind::kInner, 100);
+  // Plain join preserves `l.a` identity, so `ORDER BY l.a` is elided via DFSA.
+  const Plan plain_join = std::make_shared<ProductPlan>(
+      lscan, std::vector<ColumnName>{ColumnName(tl_name, "id")}, rscan,
+      std::vector<ColumnName>{ColumnName(tr_name, "id")},
+      HashJoinMode::kInMemory, JoinKind::kInner, 100);
+
+  LogicalExpression sort_le{.operation = LogicalOperator::kSort,
+                            .children = {gj},
+                            .target_list = {NamedExpression(
+                                "a", ColumnValueExp(ColumnName("", "a")))},
+                            .sort_ascending = {true}};
+  RuleContext rctx;
+  rctx.effective_dop = 1;
+  const auto shadowed_alts = FindRule("sort").Apply(
+      memo, gs, sort_le,
+      {BestPlan{.plan = shadowed_join, .estimated_rows = 100.0, .group = gj}},
+      PhysicalProperties{}, rctx);
+  ASSERT_EQ(shadowed_alts.size(), 1U);
+  EXPECT_EQ(shadowed_alts[0].plan->NodeKind(), PlanKind::kSort);
+  EXPECT_GT(shadowed_alts[0].local_cost, 0.0);
+
+  LogicalExpression sort_plain_le{
+      .operation = LogicalOperator::kSort,
+      .children = {gj},
+      .target_list = {
+          NamedExpression("a", ColumnValueExp(ColumnName(tl_name, "a")))},
+      .sort_ascending = {true}};
+  const auto plain_alts = FindRule("sort").Apply(
+      memo, gs, sort_plain_le,
+      {BestPlan{.plan = plain_join, .estimated_rows = 100.0, .group = gj}},
+      PhysicalProperties{}, rctx);
+  ASSERT_EQ(plain_alts.size(), 1U);
+  EXPECT_DOUBLE_EQ(plain_alts[0].local_cost, 0.0);
+
+  ASSERT_SUCCESS(tx.Abort());
+}
+
 }  // namespace
 }  // namespace tinylamb

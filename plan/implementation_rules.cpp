@@ -6086,89 +6086,6 @@ auto WithSharedOrderDfsa(const RC* ctx, const Memo& memo, GroupId canon_gid,
   return fn(dfsa, gctx);
 }
 
-bool PlanPreservesColumnIdentity(
-    const Memo& memo, const c::Group& grp, const PlanBase& plan,
-    const CN& col_name, plan_ir::ColumnId req_cid,
-    std::optional<std::string_view> rel_hint = std::nullopt) {
-  const PlanBase* cur = &plan;
-  CN cur_col = col_name;
-  for (size_t depth = 0; cur != nullptr && depth < 64; ++depth) {
-    switch (cur->NodeKind()) {
-      case PlanKind::kProjection: {
-        const auto& pr = static_cast<const ProjectionPlan&>(*cur);
-        const Schema& psc = pr.GetSchema();
-        const auto& cols = pr.Columns();
-        int off = psc.Offset(cur_col);
-        if (off < 0 && !cur_col.schema.empty()) {
-          off = psc.Offset(CN("", cur_col.name));
-        }
-        if (off < 0 || static_cast<size_t>(off) >= cols.size() ||
-            static_cast<size_t>(off) >= psc.ColumnCount()) {
-          return false;
-        }
-        const CN out_col = psc.GetColumn(ToSz(off)).Name();
-        if (psc.Offset(out_col) != off) {
-          return false;
-        }
-        for (size_t j = 0; j < psc.ColumnCount(); ++j) {
-          if (j != ToSz(off) &&
-              IdentifierEquals(psc.GetColumn(j).Name().name, out_col.name)) {
-            return false;
-          }
-        }
-        if (!IsCol(cols[ToSz(off)].expression) || !pr.GetSource()) {
-          return false;
-        }
-        const CN src_col = AsCol(cols[ToSz(off)].expression);
-        const auto src_id = c::ResolveOrderColumnId(
-            memo, grp, src_col, pr.GetSource()->GetSchema().Name(), rel_hint);
-        if (!src_id.has_value() || *src_id != req_cid) {
-          return false;
-        }
-        cur_col = src_col;
-        cur = pr.GetSource().get();
-        break;
-      }
-      case PlanKind::kSelection:
-        cur = static_cast<const SelectionPlan*>(cur)->Src().get();
-        break;
-      case PlanKind::kLimit:
-        cur = static_cast<const LimitPlan*>(cur)->Src().get();
-        break;
-      case PlanKind::kSort:
-        cur = static_cast<const SortPlan*>(cur)->Child().get();
-        break;
-      case PlanKind::kIncrementalSort:
-        cur = static_cast<const IncrementalSortPlan*>(cur)->Child().get();
-        break;
-      case PlanKind::kTopN:
-        cur = static_cast<const TopNPlan*>(cur)->Child().get();
-        break;
-      case PlanKind::kSortDistinct:
-        cur = static_cast<const SortDistinctPlan*>(cur)->Child().get();
-        break;
-      case PlanKind::kSample:
-        cur = static_cast<const SamplePlan*>(cur)->Child().get();
-        break;
-      case PlanKind::kWindow:
-        cur = static_cast<const WindowPlan*>(cur)->GetSource().get();
-        break;
-      case PlanKind::kRelationRename: {
-        const auto* rr = static_cast<const RelationRenamePlan*>(cur);
-        if (rr->IsSharedCte()) {
-          return true;
-        }
-        rel_hint = rr->RelationName();
-        cur = rr->GetSource().get();
-        break;
-      }
-      default:
-        return true;
-    }
-  }
-  return false;
-}
-
 bool OrderSatisfiedWithDfsa(const Memo* memo, GroupId child_gid,
                             const Plan& plan, const Exprs& exprs,
                             const Bools& asc, const OptBools& nf,
@@ -6217,8 +6134,8 @@ bool OrderSatisfiedWithDfsa(const Memo* memo, GroupId child_gid,
     }
     const CN& col_name = u->AsColumnValue().GetColumnName();
     const auto cid = c::ResolveOrderColumnId(*memo, grp, col_name, sc.Name());
-    if (!cid.has_value() ||
-        !PlanPreservesColumnIdentity(*memo, grp, *plan, col_name, *cid)) {
+    if (!cid.has_value() || !c::SearchEngine::PlanPreservesColumnIdentity(
+                                *memo, grp, *plan, col_name, *cid)) {
       return false;
     }
     const bool asc_i = i < asc.size() ? asc[i] : true;
@@ -9429,8 +9346,8 @@ bool TryBuildIncrementalSort(const Memo& memo, GroupId child_gid,
         const CN& col_name = u->AsColumnValue().GetColumnName();
         const auto cid =
             c::ResolveOrderColumnId(memo, grp, col_name, sc.Name());
-        if (!cid.has_value() ||
-            !PlanPreservesColumnIdentity(memo, grp, *child, col_name, *cid)) {
+        if (!cid.has_value() || !c::SearchEngine::PlanPreservesColumnIdentity(
+                                    memo, grp, *child, col_name, *cid)) {
           break;
         }
         req_atoms.push_back(
