@@ -12873,5 +12873,232 @@ TEST_F(ImplementationRulesTest,
   EXPECT_GT(spilled_u2.local_cost, blocked_u2.local_cost);
 }
 
+TEST_F(ImplementationRulesTest, FreeJoinDerivedAtomIgnoresUntaggedJoinLpBound) {
+  const std::string sfx = RandomString(8);
+  TransactionContext tx = db_->BeginContext();
+  // Alphabetical prefixes align directly with Memo::Build rel_bits 0..3.
+  const std::string rn = "c2p8_0r_" + sfx;
+  const std::string sn = "c2p8_1s_" + sfx;
+  const std::string r2n = "c2p8_2r2_" + sfx;
+  const std::string tn = "c2p8_3t_" + sfx;
+  const Schema scr(
+      rn, {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
+  const Schema scs(
+      sn, {Column("b", ValueType::kInt64), Column("c", ValueType::kInt64)});
+  const Schema scr2(
+      r2n, {Column("a", ValueType::kInt64), Column("d", ValueType::kInt64)});
+  const Schema sct(
+      tn, {Column("c", ValueType::kInt64), Column("d", ValueType::kInt64)});
+  ASSERT_SUCCESS(db_->CreateTable(tx, scr).GetStatus());
+  ASSERT_SUCCESS(db_->CreateTable(tx, scs).GetStatus());
+  ASSERT_SUCCESS(db_->CreateTable(tx, scr2).GetStatus());
+  ASSERT_SUCCESS(db_->CreateTable(tx, sct).GetStatus());
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tr, tx.GetTable(rn));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, ts, tx.GetTable(sn));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tr2, tx.GetTable(r2n));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tt, tx.GetTable(tn));
+
+  auto mk_st = [](const Schema& sc, size_t rows, size_t ndv, bool measured) {
+    auto st = std::make_shared<TableStatistics>(sc);
+    std::vector<ColumnStats> cols;
+    cols.reserve(sc.ColumnCount());
+    for (size_t i = 0; i < sc.ColumnCount(); ++i) {
+      cols.push_back(ColumnStats::FromRawParts(ValueType::kInt64, rows, 0, ndv,
+                                               {}, {}, {}, {}, 0.0, 0.0, 1.0,
+                                               8.0, 0, measured, measured));
+    }
+    st->Assign(rows, std::move(cols), 1, measured);
+    return st;
+  };
+  const auto str_fresh = mk_st(scr, 100, 10, true);
+  const auto sts_fresh = mk_st(scs, 100, 10, true);
+  const auto str2 = mk_st(scr2, 100, 100, true);
+  const auto stt = mk_st(sct, 100, 100, true);
+
+  auto eval_derived = [&](const std::shared_ptr<TableStatistics>& sr,
+                          bool link_join_expr, bool wrap_shared_cte,
+                          size_t budget, bool exact_override,
+                          std::optional<size_t>* out_atom0_group = nullptr) {
+    Plan pr = std::make_shared<FullScanPlan>(*tr, *sr);
+    Plan ps = std::make_shared<FullScanPlan>(*ts, *sts_fresh);
+    Plan pr2 = std::make_shared<FullScanPlan>(*tr2, *str2);
+    Plan pt = std::make_shared<FullScanPlan>(*tt, *stt);
+    auto rs_join = std::make_shared<ProductPlan>(
+        pr, std::vector<ColumnName>{ColumnName(rn, "b")}, ps,
+        std::vector<ColumnName>{ColumnName(sn, "b")}, HashJoinMode::kInMemory,
+        JoinKind::kInner, 10000);
+    AggregatePayload agg_pl;
+    agg_pl.group_keys = {
+        NamedExpression("a", ColumnValueExp(ColumnName(rn, "a"))),
+        NamedExpression("c", ColumnValueExp(ColumnName(sn, "c")))};
+    agg_pl.estimated_groups = 100.0;
+    Plan rs_atom = std::make_shared<HashAggregatePlan>(rs_join, agg_pl);
+    std::string a_rel = rn;
+    std::string c_rel = sn;
+    if (wrap_shared_cte) {
+      auto cte = std::make_shared<RelationRenamePlan>(rs_atom, "rs", "");
+      cte->SetSharedCte(true);
+      rs_atom = std::move(cte);
+      a_rel = "rs";
+      c_rel = "rs";
+    }
+    auto left_join = std::make_shared<ProductPlan>(
+        rs_atom, std::vector<ColumnName>{ColumnName(a_rel, "a")}, pr2,
+        std::vector<ColumnName>{ColumnName(r2n, "a")}, HashJoinMode::kInMemory,
+        JoinKind::kInner, 100);
+    const Expression eq_d = MakeEq(r2n, "d", tn, "d");
+    const Expression eq_c = MakeEq(c_rel, "c", tn, "c");
+    const Expression root_pred =
+        BinaryExpressionExp(eq_d, BinaryOperation::kAnd, eq_c);
+
+    Memo memo;
+    (void)memo.Build({rn, sn, r2n, tn});
+    (void)memo.EnsureGroup({rn, sn});
+    const GroupId g_r2 = memo.FindGroup({r2n});
+    const GroupId g_t = memo.FindGroup({tn});
+    const GroupId g_rs_agg =
+        memo.EnsureDerivedGroup({rn, sn}, wrap_shared_cte ? "cte_rs" : "agg");
+    const GroupId g_left =
+        memo.EnsureDerivedGroup({rn, sn, r2n}, "join_rs_agg");
+    if (link_join_expr) {
+      EXPECT_EQ(
+          memo.TryAddExpression(
+                  g_left,
+                  LogicalExpression{.operation = LogicalOperator::kJoin,
+                                    .children = {g_rs_agg, g_r2},
+                                    .predicate = MakeEq(a_rel, "a", r2n, "a")})
+              .GetStatus(),
+          Status::kSuccess);
+    }
+    const GroupId g_root =
+        memo.EnsureDerivedGroup({rn, sn, r2n, tn}, "join_root");
+
+    LpBoundSnapshot snap;
+    auto mk_rel = [&](size_t bit, double rows, double linf0, double linf1) {
+      LpBoundRelSnap rel;
+      rel.rel_bit = bit;
+      rel.base_rows = rows;
+      rel.valid = true;
+      rel.cols.push_back(
+          {.slot = 0, .l1 = rows, .linf = linf0, .linf_exact_upper = true});
+      rel.cols.push_back(
+          {.slot = 1, .l1 = rows, .linf = linf1, .linf_exact_upper = true});
+      snap.rels.push_back(std::move(rel));
+    };
+    mk_rel(0, 10000.0, 1.0, 100000.0);
+    mk_rel(1, 10000.0, 100000.0, 1.0);
+    mk_rel(2, 100.0, 1.0, 1.0);
+    mk_rel(3, 100.0, 1.0, 1.0);
+    snap.eqs.push_back({.r1 = 0, .c1 = 1, .r2 = 1, .c2 = 0});
+    snap.eqs.push_back({.r1 = 0, .c1 = 0, .r2 = 2, .c2 = 0});
+    snap.eqs.push_back({.r1 = 2, .c1 = 1, .r2 = 3, .c2 = 1});
+    snap.eqs.push_back({.r1 = 1, .c1 = 1, .r2 = 3, .c2 = 0});
+    auto cache = std::make_shared<JoinCeCache>();
+    cache->primed = true;
+    cache->lp_snap = std::make_shared<LpBoundSnapshot>(std::move(snap));
+
+    RuleContext rctx;
+    rctx.tables = {{rn, tr}, {sn, ts}, {r2n, tr2}, {tn, tt}};
+    rctx.statistics = {{rn, sr}, {sn, sts_fresh}, {r2n, str2}, {tn, stt}};
+    rctx.ce_cache = cache;
+    rctx.effective_dop = 1;
+    rctx.operator_memory_budget_bytes = budget;
+    if (exact_override) {
+      rctx.cardinality_override = 100.0;
+    }
+    LogicalExpression le{.operation = LogicalOperator::kJoin,
+                         .children = {g_left, g_t},
+                         .predicate = root_pred};
+    const auto alts = FindRule("free_join")
+                          .Apply(memo, g_root, le,
+                                 {BestPlan{.plan = left_join,
+                                           .cost = 50.0,
+                                           .estimated_rows = 100.0,
+                                           .group = g_left},
+                                  BestPlan{.plan = pt,
+                                           .cost = 20.0,
+                                           .estimated_rows = 100.0,
+                                           .group = g_t}},
+                                 {}, rctx);
+    EXPECT_EQ(alts.size(), 1U);
+    if (!alts.empty() && out_atom0_group != nullptr) {
+      const auto& fj = static_cast<const FreeJoinPlan&>(*alts[0].plan);
+      *out_atom0_group = fj.Atoms()[0].source_group;
+    }
+    return alts.empty() ? -1.0 : alts[0].local_cost;
+  };
+
+  std::optional<size_t> atom0_group;
+  const double linked_unc = eval_derived(
+      str_fresh, /*link_join_expr=*/true, /*wrap_shared_cte=*/false,
+      size_t{1} << 20, /*exact_override=*/false, &atom0_group);
+  const double linked_exact = eval_derived(
+      str_fresh, /*link_join_expr=*/true, /*wrap_shared_cte=*/false,
+      size_t{1} << 20, /*exact_override=*/true);
+  EXPECT_TRUE(atom0_group.has_value());
+  EXPECT_DOUBLE_EQ(linked_unc, linked_exact);
+
+  std::optional<size_t> unlinked_group;
+  const double unlinked_unc = eval_derived(
+      str_fresh, /*link_join_expr=*/false, /*wrap_shared_cte=*/false,
+      size_t{1} << 20, /*exact_override=*/false, &unlinked_group);
+  const double unlinked_exact = eval_derived(
+      str_fresh, /*link_join_expr=*/false, /*wrap_shared_cte=*/false,
+      size_t{1} << 20, /*exact_override=*/true);
+  EXPECT_FALSE(unlinked_group.has_value());
+  EXPECT_DOUBLE_EQ(unlinked_unc, unlinked_exact);
+
+  // Even without a linked memo group, shared-CTE wrapping ignores untagged
+  // (r ⋈ s) LpBound while stale base stats still trigger a bounded penalty
+  // once worst-case bytes cross a tight budget.
+  EXPECT_DOUBLE_EQ(eval_derived(str_fresh, false, true, size_t{1} << 20, false),
+                   eval_derived(str_fresh, false, true, size_t{1} << 20, true));
+  const auto str_unmeasured = mk_st(scr, 100, 10, false);
+  EXPECT_GT(eval_derived(str_unmeasured, false, false, size_t{36000}, false),
+            eval_derived(str_unmeasured, false, false, size_t{36000}, true));
+
+  // Nested FreeJoin flattening preserves source_group on existing atoms.
+  const auto st_a = mk_st(scr, 100, 100, true);
+  const auto st_b = mk_st(scs, 100, 100, true);
+  const Schema scc("c2p8_cyc_" + sfx, {Column("a", ValueType::kInt64),
+                                       Column("c", ValueType::kInt64)});
+  ASSERT_SUCCESS(db_->CreateTable(tx, scc).GetStatus());
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tc,
+                        tx.GetTable(std::string(scc.Name())));
+  const auto st_cyc = mk_st(scc, 100, 100, true);
+  const auto ab = std::make_shared<ProductPlan>(
+      std::make_shared<FullScanPlan>(*tr, *st_a),
+      std::vector<ColumnName>{ColumnName(rn, "b")},
+      std::make_shared<FullScanPlan>(*ts, *st_b),
+      std::vector<ColumnName>{ColumnName(sn, "b")}, HashJoinMode::kInMemory,
+      JoinKind::kInner, 100);
+  const Plan fs_a = ab->Left();
+  const Plan fs_b = ab->Right();
+  const Plan fs_c = std::make_shared<FullScanPlan>(*tc, *st_cyc);
+  const std::vector<std::pair<const PlanBase*, size_t>> gmap{
+      {fs_a.get(), 41}, {fs_b.get(), 42}, {fs_c.get(), 43}};
+  const auto tri = TryBuildFreeJoinPlan(
+      ab, fs_c,
+      BinaryExpressionExp(MakeEq(rn, "a", std::string(scc.Name()), "a"),
+                          BinaryOperation::kAnd,
+                          MakeEq(sn, "c", std::string(scc.Name()), "c")),
+      100.0, 100.0, 1e6, 1.0, false, std::nullopt, nullptr, 0.0, gmap);
+  ASSERT_TRUE(tri.has_value());
+  const Plan fs_d = std::make_shared<FullScanPlan>(*tr2, *str2);
+  const std::vector<std::pair<const PlanBase*, size_t>> gmap2{{fs_d.get(), 44}};
+  const auto quad = TryBuildFreeJoinPlan(
+      tri->plan, fs_d, MakeEq(r2n, "a", std::string(scc.Name()), "a"), 100.0,
+      100.0, 1e6, 1.0, false, std::nullopt, nullptr, 0.0, gmap2);
+  ASSERT_TRUE(quad.has_value());
+  const auto& qfj = static_cast<const FreeJoinPlan&>(*quad->plan);
+  ASSERT_EQ(qfj.Atoms().size(), 4U);
+  EXPECT_EQ(qfj.Atoms()[0].source_group, std::optional<size_t>{41});
+  EXPECT_EQ(qfj.Atoms()[1].source_group, std::optional<size_t>{42});
+  EXPECT_EQ(qfj.Atoms()[2].source_group, std::optional<size_t>{43});
+  EXPECT_EQ(qfj.Atoms()[3].source_group, std::optional<size_t>{44});
+
+  ASSERT_SUCCESS(tx.Abort());
+}
+
 }  // namespace
 }  // namespace tinylamb

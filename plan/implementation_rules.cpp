@@ -7292,6 +7292,50 @@ double EstimateRptTransferCredit(const Memo& memo, const BP& build_bp,
   return std::min(cur_cost * 0.25, net_saving);
 }
 
+double EstimateMultiRelDepthUncertainty(std::span<const std::string> rels,
+                                        const RC* ctx,
+                                        bool fallback_unmeasured = false) {
+  if (rels.size() < 2) {
+    return 0.0;
+  }
+  bool any_unmeasured = false;
+  bool any_found = false;
+  double max_staleness = 0.0;
+  if (ctx != nullptr) {
+    for (const std::string& rel : rels) {
+      const auto sit = ctx->statistics.find(rel);
+      if (sit == ctx->statistics.end() || sit->second == nullptr) {
+        continue;
+      }
+      any_found = true;
+      const TS& st = *sit->second;
+      if (!st.IsMeasured()) {
+        any_unmeasured = true;
+      } else if (st.ModificationCount() > 0) {
+        max_staleness =
+            std::max(max_staleness, ToD(st.ModificationCount()) /
+                                        std::max(1.0, ToD(st.Rows())));
+      }
+    }
+  }
+  if (!any_found && fallback_unmeasured) {
+    any_unmeasured = true;
+  }
+  // Multi-table groups without an applicable LpBound (outer joins, non-equi,
+  // above aggregates, stale layout, or unprimed cache) retain a bounded,
+  // logarithmic depth/staleness floor (0.20 at depth 1, capped at 0.60 for
+  // fresh stats).
+  const double join_depth = ToD(rels.size() - 1);
+  double u = std::clamp(0.20 * std::log2(1.0 + join_depth), 0.0, 0.60);
+  if (any_unmeasured) {
+    u = std::max(u, 0.5) + std::clamp(0.15 * std::log2(join_depth), 0.0, 0.35);
+  }
+  if (max_staleness > 0.25) {
+    u += std::clamp(0.25 * std::log2(1.0 + max_staleness), 0.0, 0.5);
+  }
+  return u;
+}
+
 double EstimateSideUncertainty(const Memo* memo, GroupId gid, const BP& side,
                                const RC* ctx,
                                std::optional<double>* lp_ub_out = nullptr) {
@@ -7338,34 +7382,7 @@ double EstimateSideUncertainty(const Memo* memo, GroupId gid, const BP& side,
       return std::clamp(0.35 * std::log2(ratio / 4.0), 0.0, 2.0);
     }
   }
-  bool any_unmeasured = false;
-  double max_staleness = 0.0;
-  for (const std::string& rel : mg.relations) {
-    const auto sit = ctx->statistics.find(rel);
-    if (sit == ctx->statistics.end() || sit->second == nullptr) {
-      continue;
-    }
-    const TS& st = *sit->second;
-    if (!st.IsMeasured()) {
-      any_unmeasured = true;
-    } else if (st.ModificationCount() > 0) {
-      max_staleness =
-          std::max(max_staleness,
-                   ToD(st.ModificationCount()) / std::max(1.0, ToD(st.Rows())));
-    }
-  }
-  // Multi-table groups without an applicable LpBound (outer joins, non-equi,
-  // above aggregates, stale layout, or unprimed cache) retain a bounded,
-  // logarithmic depth/staleness floor (0.20 at depth 1, capped at 0.60 for
-  // fresh stats) attenuated when CE feedback covers the group.
-  const double join_depth = ToD(mg.relations.size() - 1);
-  double u = std::clamp(0.20 * std::log2(1.0 + join_depth), 0.0, 0.60);
-  if (any_unmeasured) {
-    u = std::max(u, 0.5) + std::clamp(0.15 * std::log2(join_depth), 0.0, 0.35);
-  }
-  if (max_staleness > 0.25) {
-    u += std::clamp(0.25 * std::log2(1.0 + max_staleness), 0.0, 0.5);
-  }
+  double u = EstimateMultiRelDepthUncertainty(mg.relations, ctx);
   double cefb_scale = 1.0;
   if (ctx->cardinality_oracle &&
       ctx->cardinality_oracle(mg.relations).has_value()) {
@@ -13336,6 +13353,132 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
         cached_distinct_ub = LookupCachedLpDistinctBound(
             a.ctx.ce_cache, a.m.Get(a.g).rel_bits, &has_distinct_ub);
       }
+      const auto collect_plan_rels = [](const PlanBase* root_node,
+                                        bool descend_shared_cte) {
+        std::vector<std::string> rels;
+        auto walk = [&](auto&& self, const PlanBase* node, size_t d) -> void {
+          if (node == nullptr || d >= 32) {
+            return;
+          }
+          if (node->NodeKind() == PlanKind::kRelationRename) {
+            const auto* rr = static_cast<const RelationRenamePlan*>(node);
+            if (!rr->RelationName().empty()) {
+              if (descend_shared_cte && rr->IsSharedCte() && rr->GetSource()) {
+                self(self, rr->GetSource().get(), d + 1);
+                return;
+              }
+              if (rg::find(rels, rr->RelationName()) == rels.end()) {
+                rels.push_back(rr->RelationName());
+              }
+              return;
+            }
+          }
+          if (IsBaseScanKind(node->NodeKind())) {
+            const std::string_view sn = node->GetSchema().Name();
+            if (!sn.empty() && rg::find(rels, sn) == rels.end()) {
+              rels.emplace_back(sn);
+            }
+            return;
+          }
+          for (const PlanBase* kid : node->PlanChildren()) {
+            self(self, kid, d + 1);
+          }
+        };
+        walk(walk, root_node, 0);
+        rg::sort(rels);
+        return rels;
+      };
+      std::vector<std::pair<const PlanBase*, size_t>> atom_groups;
+      auto record_atom_groups = [&](auto&& self, const PlanBase* node,
+                                    GroupId gid, size_t d) -> void {
+        if (node == nullptr || d >= 32 || gid == c::kInvalidGroup ||
+            gid >= a.m.GroupCount() ||
+            node->NodeKind() == PlanKind::kFreeJoin) {
+          return;
+        }
+        const GroupId canon = a.m.FindGroup(gid);
+        if (canon >= a.m.GroupCount()) {
+          return;
+        }
+        if (node->NodeKind() == PlanKind::kProduct) {
+          const auto& p = static_cast<const ProductPlan&>(*node);
+          const bool decomposable =
+              p.Kind() == JK::kInner && p.Left() != nullptr &&
+              p.Right() != nullptr && !p.Lookup().has_value() &&
+              !p.LeftKeys().empty() &&
+              p.LeftKeys().size() == p.RightKeys().size() &&
+              !p.HasPinnedBuildSide() && !p.PrefersBatchNestedLoop() &&
+              !rg::any_of(p.KeyNullSafe(), std::identity{}) &&
+              (!p.ResidualNote() ||
+               (!ExpressionContainsQuery(p.ResidualNote()) &&
+                !ContainsVolatileCall(p.ResidualNote())));
+          if (decomposable) {
+            const auto lrels = collect_plan_rels(p.Left().get(), false);
+            const auto rrels = collect_plan_rels(p.Right().get(), false);
+            if (!lrels.empty() && !rrels.empty()) {
+              auto same_rels = [&](GroupId cg,
+                                   const std::vector<std::string>& want) {
+                std::vector<std::string> got = a.m.Get(cg).relations;
+                if (got.size() != want.size()) {
+                  return false;
+                }
+                rg::sort(got);
+                return got == want;
+              };
+              GroupId lg_hit = c::kInvalidGroup;
+              GroupId rg_hit = c::kInvalidGroup;
+              bool l_ambig = false;
+              bool r_ambig = false;
+              for (const LE& je : a.m.Get(canon).expressions) {
+                if (je.operation != LO::kJoin || je.join_type != 0 ||
+                    je.children.size() != 2 ||
+                    je.children[0] >= a.m.GroupCount() ||
+                    je.children[1] >= a.m.GroupCount()) {
+                  continue;
+                }
+                const GroupId c0 = a.m.FindGroup(je.children[0]);
+                const GroupId c1 = a.m.FindGroup(je.children[1]);
+                if (!same_rels(c0, lrels) || !same_rels(c1, rrels)) {
+                  continue;
+                }
+                if (lg_hit == c::kInvalidGroup) {
+                  lg_hit = c0;
+                } else if (lg_hit != c0) {
+                  l_ambig = true;
+                }
+                if (rg_hit == c::kInvalidGroup) {
+                  rg_hit = c1;
+                } else if (rg_hit != c1) {
+                  r_ambig = true;
+                }
+              }
+              if (!l_ambig && lg_hit != c::kInvalidGroup) {
+                self(self, p.Left().get(), lg_hit, d + 1);
+              }
+              if (!r_ambig && rg_hit != c::kInvalidGroup) {
+                self(self, p.Right().get(), rg_hit, d + 1);
+              }
+            }
+            return;
+          }
+        }
+        for (auto& [ptr, existing] : atom_groups) {
+          if (ptr == node) {
+            if (existing != canon) {
+              existing = c::kInvalidGroup;
+            }
+            return;
+          }
+        }
+        atom_groups.emplace_back(node, canon);
+      };
+      record_atom_groups(record_atom_groups, a.ch[0].plan.get(),
+                         ResolveChildGroup(a.m, a.ch[0], a.le, 0), 0);
+      record_atom_groups(record_atom_groups, a.ch[1].plan.get(),
+                         ResolveChildGroup(a.m, a.ch[1], a.le, 1), 0);
+      std::erase_if(atom_groups, [](const auto& kv) {
+        return kv.second == c::kInvalidGroup;
+      });
       const double fj_budget = ToD(c::EffectiveOperatorMemoryBudgetBytes(
           a.ctx, c::DefaultPlannerOperatorMemoryBudgetBytes(
                      a.ctx.concurrent_blocking_ops)));
@@ -13344,7 +13487,7 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
           est_rows, full_lp_ub, bin_inter_ub, hj_dfac, has_distinct_ub,
           cached_distinct_ub,
           (use_lp_cache && !has_distinct_ub) ? &computed_distinct_ub : nullptr,
-          fj_budget);
+          fj_budget, atom_groups);
       if (use_lp_cache && !has_distinct_ub &&
           computed_distinct_ub.has_value()) {
         StoreCachedLpDistinctBound(a.ctx.ce_cache, a.m.Get(a.g).rel_bits,
@@ -13418,9 +13561,13 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
             const std::string rel = !rel_alias.empty()
                                         ? rel_alias
                                         : std::string(cur->GetSchema().Name());
-            const GroupId ag =
-                !rel.empty() ? a.m.FindGroup(std::vector<std::string>{rel})
-                             : c::kInvalidGroup;
+            GroupId ag = c::kInvalidGroup;
+            if (fa.source_group.has_value() &&
+                *fa.source_group < a.m.GroupCount()) {
+              ag = a.m.FindGroup(*fa.source_group);
+            } else if (!rel.empty()) {
+              ag = a.m.FindGroup(std::vector<std::string>{rel});
+            }
             if (ag != c::kInvalidGroup && ag < a.m.GroupCount()) {
               const BP atom_bp{
                   .plan = fa.input, .estimated_rows = atom_rows, .group = ag};
@@ -13441,44 +13588,50 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
               u_atom = EstimateSingleTableFilterUncertainty(*ast);
             }
           } else {
-            std::vector<std::string> atom_rels;
-            auto collect_rels = [&](auto&& self, const PlanBase* node,
-                                    size_t d) -> void {
-              if (node == nullptr || d >= 32) {
-                return;
-              }
-              if (node->NodeKind() == PlanKind::kRelationRename) {
-                const auto* rr = static_cast<const RelationRenamePlan*>(node);
-                if (!rr->RelationName().empty()) {
-                  if (rg::find(atom_rels, rr->RelationName()) ==
-                      atom_rels.end()) {
-                    atom_rels.push_back(rr->RelationName());
-                  }
-                  return;
+            // Never query untagged `Memo::FindGroup(atom_rels)` for derived or
+            // CTE atoms: that would pull the pre-aggregation/untagged base-join
+            // `LpBound` and inflict a spurious spill-cliff penalty.
+            const bool is_raw_inner_join =
+                cur != nullptr && cur->NodeKind() == PlanKind::kProduct &&
+                static_cast<const ProductPlan*>(cur)->Kind() == JK::kInner &&
+                !rg::any_of(static_cast<const ProductPlan*>(cur)->KeyNullSafe(),
+                            std::identity{});
+            const bool is_exact_leaf = cur == nullptr ||
+                                       cur->NodeKind() == PlanKind::kEmpty ||
+                                       cur->NodeKind() == PlanKind::kValues ||
+                                       cur->NodeKind() == PlanKind::kDummyScan;
+            GroupId ag = c::kInvalidGroup;
+            if (fa.source_group.has_value() &&
+                *fa.source_group < a.m.GroupCount()) {
+              const GroupId cand = a.m.FindGroup(*fa.source_group);
+              if (cand < a.m.GroupCount()) {
+                const auto& mg = a.m.Get(cand);
+                if (mg.relations.size() <= 1 || !mg.tag.empty() ||
+                    is_raw_inner_join) {
+                  ag = cand;
                 }
               }
-              if (IsBaseScanKind(node->NodeKind())) {
-                const std::string_view sn = node->GetSchema().Name();
-                if (!sn.empty() && rg::find(atom_rels, sn) == atom_rels.end()) {
-                  atom_rels.emplace_back(sn);
-                }
-                return;
-              }
-              for (const PlanBase* kid : node->PlanChildren()) {
-                self(self, kid, d + 1);
-              }
-            };
-            collect_rels(collect_rels, fa.input.get(), 0);
-            const GroupId ag = !atom_rels.empty() ? a.m.FindGroup(atom_rels)
-                                                  : c::kInvalidGroup;
-            if (ag != c::kInvalidGroup && ag < a.m.GroupCount()) {
+            }
+            if (ag != c::kInvalidGroup) {
               const BP atom_bp{
                   .plan = fa.input, .estimated_rows = atom_rows, .group = ag};
-              u_atom =
-                  EstimateSideUncertainty(&a.m, ag, atom_bp, &a.ctx, &atom_lp);
-            } else if (has_filter) {
-              u_atom =
-                  EstimateSingleTableFilterUncertainty(fa.input->GetStats());
+              u_atom = EstimateSideUncertainty(
+                  &a.m, ag, atom_bp, &a.ctx,
+                  is_raw_inner_join ? &atom_lp : nullptr);
+              if (u_atom == 0.0 && has_filter) {
+                u_atom =
+                    EstimateSingleTableFilterUncertainty(fa.input->GetStats());
+              }
+            } else if (!is_exact_leaf) {
+              const auto atom_rels = collect_plan_rels(
+                  fa.input.get(), /*descend_shared_cte=*/true);
+              if (atom_rels.size() >= 2) {
+                u_atom = EstimateMultiRelDepthUncertainty(
+                    atom_rels, &a.ctx, !fa.input->GetStats().IsMeasured());
+              } else if (has_filter) {
+                u_atom =
+                    EstimateSingleTableFilterUncertainty(fa.input->GetStats());
+              }
             }
           }
           const double w_atom =

@@ -46,11 +46,23 @@ struct DecomposedEq {
 
 struct DecomposedState {
   std::vector<Plan> atom_plans;
+  std::vector<std::optional<size_t>> atom_groups;
   std::vector<FreeJoinOutputRef> output_map;
   std::vector<DecomposedEq> eqs;
   std::vector<Expression> residuals;
   std::vector<std::pair<double, double>> binary_steps;  // (inter_rows, build)
 };
+
+std::optional<size_t> LookupAtomGroup(
+    std::span<const std::pair<const PlanBase*, size_t>> atom_groups,
+    const PlanBase* node) noexcept {
+  for (const auto& [plan, gid] : atom_groups) {
+    if (plan == node) {
+      return gid;
+    }
+  }
+  return std::nullopt;
+}
 
 bool ExprIsUnsafeForFreeJoin(const Expression& expr) {
   return expr != nullptr &&
@@ -166,9 +178,10 @@ bool HypergraphIsConnected(const std::vector<std::vector<size_t>>& atom_vars) {
   return visited == m;
 }
 
-bool TryDecomposeSubtree(const Plan& node,
-                         std::vector<FreeJoinOutputRef>* out_map,
-                         DecomposedState* st) {
+bool TryDecomposeSubtree(
+    const Plan& node,
+    std::span<const std::pair<const PlanBase*, size_t>> atom_groups,
+    std::vector<FreeJoinOutputRef>* out_map, DecomposedState* st) {
   if (!node) {
     return false;
   }
@@ -185,6 +198,7 @@ bool TryDecomposeSubtree(const Plan& node,
     double child_max_rows = 0.0;
     for (const FreeJoinAtom& a : fj.Atoms()) {
       st->atom_plans.push_back(a.input);
+      st->atom_groups.push_back(a.source_group);
       const double ar =
           a.input ? static_cast<double>(a.input->EmitRowCount()) : 0.0;
       child_sum_rows += ar;
@@ -235,8 +249,8 @@ bool TryDecomposeSubtree(const Plan& node,
       }
       std::vector<FreeJoinOutputRef> lmap;
       std::vector<FreeJoinOutputRef> rmap;
-      if (!TryDecomposeSubtree(p.Left(), &lmap, st) ||
-          !TryDecomposeSubtree(p.Right(), &rmap, st)) {
+      if (!TryDecomposeSubtree(p.Left(), atom_groups, &lmap, st) ||
+          !TryDecomposeSubtree(p.Right(), atom_groups, &rmap, st)) {
         return false;
       }
       const Schema& lschema = p.Left()->GetSchema();
@@ -268,6 +282,7 @@ bool TryDecomposeSubtree(const Plan& node,
     return false;
   }
   st->atom_plans.push_back(node);
+  st->atom_groups.push_back(LookupAtomGroup(atom_groups, node.get()));
   const size_t ncols = node->GetSchema().ColumnCount();
   for (size_t c = 0; c < ncols; ++c) {
     out_map->push_back({atom_idx, c});
@@ -873,15 +888,16 @@ std::optional<FreeJoinBuildResult> TryBuildFreeJoinPlan(
     bool has_cached_distinct_trie_ub,
     std::optional<double> cached_distinct_trie_ub,
     std::optional<double>* computed_distinct_trie_ub,
-    double operator_memory_budget_bytes) {
+    double operator_memory_budget_bytes,
+    std::span<const std::pair<const PlanBase*, size_t>> atom_groups) {
   if (!left || !right || ExprIsUnsafeForFreeJoin(root_predicate)) {
     return std::nullopt;
   }
   DecomposedState st;
   std::vector<FreeJoinOutputRef> lmap;
   std::vector<FreeJoinOutputRef> rmap;
-  if (!TryDecomposeSubtree(left, &lmap, &st) ||
-      !TryDecomposeSubtree(right, &rmap, &st)) {
+  if (!TryDecomposeSubtree(left, atom_groups, &lmap, &st) ||
+      !TryDecomposeSubtree(right, atom_groups, &rmap, &st)) {
     return std::nullopt;
   }
   const size_t m = st.atom_plans.size();
@@ -1174,6 +1190,7 @@ std::optional<FreeJoinBuildResult> TryBuildFreeJoinPlan(
   for (size_t a = 0; a < m; ++a) {
     FreeJoinAtom fa;
     fa.input = st.atom_plans[a];
+    fa.source_group = st.atom_groups[a];
     const Schema& sc = fa.input->GetSchema();
     std::vector<size_t> root_key_slots;
     for (size_t v : var_order) {
