@@ -7479,5 +7479,149 @@ TEST(PipelineP3bTest, SqlEngineWindowDoubleAndExtremumDabaParity) {
   }
 }
 
+TEST(PipelineP3bTest, GroupAggTopKHintAllowsJoinPartitionChainUnderPressure) {
+  const Schema in_s(
+      "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  const Schema out_s(
+      "a", {Column("k", ValueType::kInt64), Column("s", ValueType::kInt64)});
+  auto sort_sink = std::make_shared<OocSortSink>(
+      std::vector<OocSortSink::KeySpec>{{.expression = ColumnValueExp("s"),
+                                         .ascending = false,
+                                         .nulls_first = false,
+                                         .column_slot = 1}},
+      out_s, /*limit=*/size_t{10}, /*offset=*/size_t{0}, "TopN",
+      /*with_ties=*/false);
+  OocGroupAggSink agg(in_s, {ColumnValueExp("k")},
+                      std::vector<Expression>{AggregateExpressionExp(
+                          AggregationType::kSum, ColumnValueExp("v"))},
+                      out_s, "GroupAgg");
+  agg.SetTopKHint(
+      {.keys = {{.agg_output_slot = 1, .ascending = false}}, .keep_count = 10});
+  agg.SetDirectTopNConsumer(sort_sink);
+
+  const auto part = agg.DescribePartitionChainParticipant();
+  ASSERT_TRUE(part.has_value());
+  ASSERT_TRUE(part->factory);
+  PipelineContext dummy_ctx(nullptr, QueryMemoryGrant{}, 1);
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSink>, fresh_base,
+                        part->factory(&dummy_ctx, 0, false));
+  auto fresh_agg = std::dynamic_pointer_cast<OocGroupAggSink>(fresh_base);
+  ASSERT_NE(fresh_agg, nullptr);
+  EXPECT_FALSE(fresh_agg->GetTopKHint().has_value());
+
+  agg.SetOutputLimit(5);
+  EXPECT_FALSE(agg.DescribePartitionChainParticipant().has_value());
+
+  const std::string db_name = "p3b_l12_topk_1mib_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  SqlEngine eng(*db);
+  {
+    TransactionContext tx = db->BeginContext();
+    ASSERT_SUCCESS(
+        eng.Execute(tx, "CREATE TABLE big_a (id INT64, k INT64, v INT64);")
+            .GetStatus());
+    ASSERT_SUCCESS(
+        eng.Execute(tx, "CREATE TABLE big_b (id INT64, k INT64, v INT64);")
+            .GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(Table, ta, db->GetTable(tx, "big_a"));
+    ASSIGN_OR_ASSERT_FAIL(Table, tb, db->GetTable(tx, "big_b"));
+    constexpr int64_t kRows = 24000;
+    constexpr int64_t kKeys = 12000;
+    for (int64_t i = 0; i < kRows; ++i) {
+      const Value k = (i % 1009 == 0) ? Value() : Value(i % kKeys);
+      ASSERT_SUCCESS(
+          ta.Insert(tx.txn_, Row({Value(i), k, Value((i * 7) % 1000 - 300)}))
+              .GetStatus());
+      ASSERT_SUCCESS(
+          tb.Insert(tx.txn_, Row({Value(i), k, Value((i * 11) % 1000 - 300)}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(eng.Execute(tx, "ANALYZE TABLE big_a;").GetStatus());
+    ASSERT_SUCCESS(eng.Execute(tx, "ANALYZE TABLE big_b;").GetStatus());
+    ASSERT_SUCCESS(tx.PreCommit());
+  }
+
+  auto run_rows = [&](const std::string& sql) -> std::vector<std::string> {
+    TransactionContext ro = db->BeginReadOnlyContext();
+    auto qor = eng.Prepare(ro, sql);
+    EXPECT_TRUE(qor.HasValue()) << sql << ": " << eng.LastError();
+    std::vector<std::string> out;
+    if (qor.HasValue()) {
+      for (const Row& r : DrainExecutor(qor.Value().get())) {
+        out.push_back(r.ToString());
+      }
+      EXPECT_EQ(qor.Value()->GetStatus(), Status::kSuccess) << sql;
+    }
+    EXPECT_EQ(ro.Abort(), Status::kSuccess);
+    return out;
+  };
+  auto run_explain = [&](const std::string& sql) -> std::string {
+    TransactionContext ro = db->BeginReadOnlyContext();
+    auto eor = eng.Prepare(ro, "EXPLAIN ANALYZE " + sql);
+    EXPECT_TRUE(eor.HasValue()) << sql << ": " << eng.LastError();
+    std::ostringstream oss;
+    if (eor.HasValue()) {
+      for (const Row& r : DrainExecutor(eor.Value().get())) {
+        oss << r.ToString() << "\n";
+      }
+      EXPECT_EQ(eor.Value()->GetStatus(), Status::kSuccess) << sql;
+    }
+    EXPECT_EQ(ro.Abort(), Status::kSuccess);
+    return oss.str();
+  };
+  auto parse_spill_ops = [](const std::string& explain) -> uint64_t {
+    const std::string needle = "spill_ops=";
+    const size_t pos = explain.find(needle);
+    if (pos == std::string::npos) return 0;
+    return std::stoull(explain.substr(pos + needle.size()));
+  };
+
+  const std::string q_no_limit =
+      "SELECT a.k, SUM(a.v + b.v) AS s FROM big_a a JOIN big_b b "
+      "ON a.k = b.k GROUP BY a.k;";
+  const std::string q_topn =
+      "SELECT a.k, SUM(a.v + b.v) AS s FROM big_a a JOIN big_b b "
+      "ON a.k = b.k GROUP BY a.k ORDER BY s DESC, a.k ASC LIMIT 10;";
+  const std::string q_dist_topn =
+      "SELECT DISTINCT a.k FROM big_a a JOIN big_b b "
+      "ON a.k = b.k ORDER BY a.k DESC LIMIT 10;";
+
+  const auto ref_topn = run_rows(q_topn);
+  const auto ref_dist = run_rows(q_dist_topn);
+  const std::string exp_default = run_explain(q_topn);
+  EXPECT_EQ(ref_topn.size(), 10U);
+  EXPECT_NE(exp_default.find("l16_direct_groups="), std::string::npos)
+      << exp_default;
+
+  {
+    const ScopedEnvVar mem_guard("TINYLAMB_QUERY_MEMORY_BYTES", "1048576");
+    const std::string exp_no_limit = run_explain(q_no_limit);
+    const std::string exp_topn = run_explain(q_topn);
+    const auto got_topn = run_rows(q_topn);
+    const auto got_dist = run_rows(q_dist_topn);
+    EXPECT_EQ(got_topn, ref_topn);
+    EXPECT_EQ(got_dist, ref_dist);
+    EXPECT_NE(exp_topn.find("JoinPartitionChain("), std::string::npos)
+        << exp_topn;
+    EXPECT_NE(exp_topn.find("partition_chains=1/"), std::string::npos)
+        << exp_topn;
+    EXPECT_EQ(exp_topn.find("l16_direct_groups="), std::string::npos)
+        << exp_topn;
+    const uint64_t no_limit_ops = parse_spill_ops(exp_no_limit);
+    const uint64_t topn_ops = parse_spill_ops(exp_topn);
+    EXPECT_LE(topn_ops, std::max<uint64_t>(no_limit_ops * 2, 256))
+        << "no_limit_ops=" << no_limit_ops << " topn_ops=" << topn_ops << "\n"
+        << exp_topn;
+  }
+
+  {
+    const ScopedEnvVar spill_guard("TINYLAMB_ALWAYS_SPILL", "1");
+    EXPECT_EQ(run_rows(q_topn), ref_topn);
+    EXPECT_EQ(run_rows(q_dist_topn), ref_dist);
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

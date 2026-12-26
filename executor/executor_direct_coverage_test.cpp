@@ -18,6 +18,8 @@
 
 #include "common/constants.hpp"
 #include "common/join_kind.hpp"
+#include "common/memory_budget.hpp"
+#include "common/platform/process.hpp"
 #include "common/random_string.hpp"
 #include "common/runtime_filter.hpp"
 #include "common/scope_exit.hpp"
@@ -76,6 +78,7 @@
 #include "query/googlesql_ast.hpp"
 #include "query/googlesql_ast_visitor.hpp"
 #include "query/googlesql_frontend.hpp"
+#include "query/plan_cache.hpp"
 #include "query/sql_engine.hpp"
 #include "table/table.hpp"
 #include "table/table_statistics.hpp"
@@ -1157,6 +1160,129 @@ TEST(ExecutorDirectCoverageTest, L12L16SqlReproAndPlanCacheParity) {
         [&] { ProcessMemoryBudget::Global().SetTestAlwaysSpill(prev_spill); });
     const auto spilled = query_strings(ro, sql);
     EXPECT_EQ(spilled, cold) << sql;
+  }
+  ASSERT_SUCCESS(ro.Abort());
+}
+
+TEST(ExecutorDirectCoverageTest,
+     PlanCacheHashJoinAndTwoStageAggTopNUnderOneMiB) {
+  const std::string db_name = "dir_l12_l16_1mib_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  SqlEngine engine(*db);
+
+  {
+    TransactionContext ctx = db->BeginContext();
+    ExecSql(engine, ctx, "CREATE TABLE big_a (id INT64, k INT64, v INT64)");
+    ExecSql(engine, ctx, "CREATE TABLE big_b (id INT64, k INT64, v INT64)");
+    ASSIGN_OR_ASSERT_FAIL(Table, ta, db->GetTable(ctx, "big_a"));
+    ASSIGN_OR_ASSERT_FAIL(Table, tb, db->GetTable(ctx, "big_b"));
+    for (int64_t i = 0; i < 20000; ++i) {
+      const Value k = (i % 997 == 0) ? Value() : Value(i % 10000);
+      ASSERT_SUCCESS(
+          ta.Insert(ctx.txn_, Row({Value(i), k, Value((i * 5) % 500 - 150)}))
+              .GetStatus());
+      ASSERT_SUCCESS(
+          tb.Insert(ctx.txn_, Row({Value(i), k, Value((i * 13) % 500 - 150)}))
+              .GetStatus());
+    }
+    ExecSql(engine, ctx, "ANALYZE TABLE big_a");
+    ExecSql(engine, ctx, "ANALYZE TABLE big_b");
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  auto query_strings = [&](TransactionContext& ctx,
+                           std::string_view sql) -> std::vector<std::string> {
+    auto res = engine.Execute(ctx, sql);
+    EXPECT_EQ(res.GetStatus(), Status::kSuccess)
+        << res.GetStatus().GetMessage() << " sql=" << sql;
+    if (!res.HasValue()) return {};
+    std::vector<std::string> out;
+    for (const Row& r : res.Value().Collect()) out.push_back(r.ToString());
+    EXPECT_TRUE(engine.LastError().empty()) << engine.LastError();
+    return out;
+  };
+  auto explain_text = [&](TransactionContext& ctx,
+                          const std::string& sql) -> std::string {
+    std::string out;
+    for (const std::string& line :
+         query_strings(ctx, "EXPLAIN ANALYZE " + sql)) {
+      out += line + "\n";
+    }
+    return out;
+  };
+
+  const std::string q_join_topn =
+      "SELECT a.k, SUM(a.v + b.v) AS s FROM big_a a JOIN big_b b "
+      "ON a.k = b.k GROUP BY a.k ORDER BY s DESC, a.k ASC LIMIT 10";
+  const std::string q_two_stage_topn =
+      "SELECT k, SUM(s1 + 1) AS s2 FROM "
+      "(SELECT k, SUM(v) AS s1 FROM big_a GROUP BY k) t "
+      "GROUP BY k ORDER BY s2 DESC, k ASC LIMIT 10";
+
+  struct Case {
+    std::string sql;
+    std::string chain_tag;
+    bool expect_replay;
+  };
+  const std::vector<Case> cases = {
+      {q_join_topn, "JoinPartitionChain(", false},
+      {q_two_stage_topn, "PartitionWiseChain(", true},
+  };
+
+  TransactionContext ro = db->BeginReadOnlyContext();
+  for (const Case& tc : cases) {
+    const std::string& sql = tc.sql;
+    const auto cold_ref = query_strings(ro, sql);
+    const uint64_t replays_before = PlanCacheStats().replays.load();
+    const auto warm_ref = query_strings(ro, sql);
+    EXPECT_EQ(cold_ref.size(), 10U) << sql;
+    EXPECT_EQ(warm_ref, cold_ref) << sql;
+    if (tc.expect_replay) {
+      EXPECT_GT(PlanCacheStats().replays.load(), replays_before) << sql;
+    }
+
+    {
+      const std::optional<std::string> prev =
+          []() -> std::optional<std::string> {
+        if (const char* v = platform::GetEnv("TINYLAMB_QUERY_MEMORY_BYTES")) {
+          return std::string(v);
+        }
+        return std::nullopt;
+      }();
+      ASSERT_EQ(platform::SetEnv("TINYLAMB_QUERY_MEMORY_BYTES", "1048576", 1),
+                0);
+      const ScopeExit restore_mem([&] {
+        if (prev.has_value()) {
+          (void)platform::SetEnv("TINYLAMB_QUERY_MEMORY_BYTES", prev->c_str(),
+                                 1);
+        } else {
+          (void)platform::UnsetEnv("TINYLAMB_QUERY_MEMORY_BYTES");
+        }
+      });
+
+      const auto cold_1m = query_strings(ro, sql);
+      const uint64_t replays_1m = PlanCacheStats().replays.load();
+      const auto warm_1m = query_strings(ro, sql);
+      const std::string exp = explain_text(ro, sql);
+      EXPECT_EQ(cold_1m, cold_ref) << sql;
+      EXPECT_EQ(warm_1m, cold_ref) << sql;
+      if (tc.expect_replay) {
+        EXPECT_GT(PlanCacheStats().replays.load(), replays_1m) << sql;
+      }
+      EXPECT_NE(exp.find(tc.chain_tag), std::string::npos) << sql << "\n"
+                                                           << exp;
+      EXPECT_EQ(exp.find("l16_direct_groups="), std::string::npos)
+          << sql << "\n"
+          << exp;
+    }
+
+    const bool prev_spill = ProcessMemoryBudget::Global().AlwaysSpillEnabled();
+    ProcessMemoryBudget::Global().SetTestAlwaysSpill(true);
+    const ScopeExit restore_spill(
+        [&] { ProcessMemoryBudget::Global().SetTestAlwaysSpill(prev_spill); });
+    EXPECT_EQ(query_strings(ro, sql), cold_ref) << sql;
   }
   ASSERT_SUCCESS(ro.Abort());
 }

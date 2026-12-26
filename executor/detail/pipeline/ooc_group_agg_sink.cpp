@@ -10381,7 +10381,7 @@ std::optional<PartitionChainParticipant>
 OocGroupAggSink::DescribePartitionChainParticipant(
     const OocHashJoinContext* absorbed_join_ctx) const {
   if (group_keys_.empty() || output_limit_.has_value() ||
-      topk_hint_.has_value() || surrogate_join_ctx_ != nullptr ||
+      surrogate_join_ctx_ != nullptr ||
       (group_join_ctx_ != nullptr &&
        group_join_ctx_.get() != absorbed_join_ctx) ||
       input_schema_.ColumnCount() == 0 ||
@@ -10445,6 +10445,9 @@ OocGroupAggSink::DescribePartitionChainParticipant(
        having = std::move(having), explain_hdr = std::move(explain_hdr)](
           PipelineContext* /*ctx*/, size_t /*partition_id*/,
           bool /*skew_fallback*/) -> StatusOr<std::shared_ptr<PipelineSink>> {
+    // Omit `topk_hint_` and `direct_topn_consumer_` on per-partition L12 chain
+    // sinks so each partition emits its exact grouped output to downstream
+    // stages (including TopN) while the original stage sink is bypassed.
     std::shared_ptr<OocGroupAggSink> sink =
         !agg_owners.empty()
             ? std::make_shared<OocGroupAggSink>(in_schema, gkeys, agg_owners,

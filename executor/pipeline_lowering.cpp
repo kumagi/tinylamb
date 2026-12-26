@@ -107,6 +107,11 @@ struct PendingPartitionChainStage {
   size_t working_set_bytes{0};
   PipelinePartitionChain::SinkFactory factory;
 };
+struct PendingTopKHint {
+  size_t stage_id{0};
+  shared_ptr<const HighTopKHint> hint;
+  uint64_t state_producer{0};
+};
 struct PendingDirectTopN {
   size_t up_stage{0};
   shared_ptr<OocSortSink> sink;
@@ -114,10 +119,12 @@ struct PendingDirectTopN {
   vector<HighTopKHint::Key> distinct_hint_keys;
   size_t distinct_keep{0};
   bool is_distinct{false};
+  uint64_t state_producer{0};
 };
 struct PendingHavingPushdown {
   size_t up_stage{0};
   Expression predicate;
+  uint64_t state_producer{0};
 };
 // All references are scoped to one lowering call. Nested bodies start
 // with their own bindings and never register leaves in the caller.
@@ -129,6 +136,7 @@ struct LowerCtx {
   const LambOp* consumer{};
   const LambExecutionFrame* frame{};
   vector<PendingPartitionChainStage>* chain_stages{};
+  vector<PendingTopKHint>* topk_hints{};
   vector<PendingDirectTopN>* direct_topn{};
   vector<PendingHavingPushdown>* having_pushdowns{};
   Status Output(LoweredStream* out) const;
@@ -2236,6 +2244,49 @@ bool StageInUnconditionalPartitionChain(const PipelineGraph& graph,
   });
 }
 
+uint64_t CurrentStateProducer(const PipelineGraph* graph) noexcept {
+  return (graph != nullptr && graph->state_plan != nullptr)
+             ? graph->state_plan->current_producer
+             : 0;
+}
+
+void WireTopKHint(PipelineGraph* graph, const PendingTopKHint& pending) {
+  if (graph == nullptr || pending.stage_id >= graph->stages.size() ||
+      !pending.hint ||
+      StageInUnconditionalPartitionChain(*graph, pending.stage_id)) {
+    return;
+  }
+  auto* plan = graph->state_plan.get();
+  const uint64_t previous =
+      plan ? std::exchange(plan->current_producer, pending.state_producer) : 0;
+  const ScopeExit restore([&] {
+    if (plan) plan->current_producer = previous;
+  });
+  if (auto agg = std::dynamic_pointer_cast<OocGroupAggSink>(
+          graph->stages[pending.stage_id].sink)) {
+    ConfigureState(*graph, agg, [hint = *pending.hint](OocGroupAggSink& state) {
+      state.SetTopKHint(hint);
+    });
+  }
+}
+
+void RecordOrWireTopKHint(PipelineGraph* graph,
+                          vector<PendingTopKHint>* pending_list,
+                          size_t stage_id,
+                          const shared_ptr<const HighTopKHint>& hint) {
+  if (!hint) return;
+  PendingTopKHint pending{
+      .stage_id = stage_id,
+      .hint = hint,
+      .state_producer = CurrentStateProducer(graph),
+  };
+  if (pending_list != nullptr) {
+    pending_list->push_back(std::move(pending));
+  } else {
+    WireTopKHint(graph, pending);
+  }
+}
+
 void WireDirectTopNConsumer(PipelineGraph* graph,
                             const PendingDirectTopN& pending) {
   if (graph == nullptr || pending.up_stage >= graph->stages.size() ||
@@ -2243,6 +2294,12 @@ void WireDirectTopNConsumer(PipelineGraph* graph,
       StageInUnconditionalPartitionChain(*graph, pending.up_stage)) {
     return;
   }
+  auto* plan = graph->state_plan.get();
+  const uint64_t previous =
+      plan ? std::exchange(plan->current_producer, pending.state_producer) : 0;
+  const ScopeExit restore([&] {
+    if (plan) plan->current_producer = previous;
+  });
   const auto& up_sink = graph->stages[pending.up_stage].sink;
   if (!pending.is_distinct) {
     if (auto agg = std::dynamic_pointer_cast<OocGroupAggSink>(up_sink)) {
@@ -2290,6 +2347,12 @@ void WireHavingPushdown(PipelineGraph* graph,
       StageInUnconditionalPartitionChain(*graph, pending.up_stage)) {
     return;
   }
+  auto* plan = graph->state_plan.get();
+  const uint64_t previous =
+      plan ? std::exchange(plan->current_producer, pending.state_producer) : 0;
+  const ScopeExit restore([&] {
+    if (plan) plan->current_producer = previous;
+  });
   if (auto agg = std::dynamic_pointer_cast<OocGroupAggSink>(
           graph->stages[pending.up_stage].sink);
       agg != nullptr && !agg->HavingPredicate() &&
@@ -2302,15 +2365,22 @@ void WireHavingPushdown(PipelineGraph* graph,
 }
 
 void FinalizePostChainHints(
-    PipelineGraph* graph, const vector<PendingDirectTopN>& direct_topn,
+    PipelineGraph* graph, const vector<PendingTopKHint>& topk_hints,
+    const vector<PendingDirectTopN>& direct_topn,
     const vector<PendingHavingPushdown>& having_pushdowns) {
-  // Attach L16 direct-TopN and R16 HAVING pushdown hints only after
-  // `FinalizePartitionChains` so dropped 1-stage orphans are not suppressed and
-  // `only_when_constrained` chains keep L16/R16 on the original stage sink
-  // (when an L12 chain activates at runtime, `PipelineRunner` skips the
-  // original stage range and runs fresh per-partition `chain->stage_sinks`
-  // without `direct_topn_consumer_`, while the trailing `FilterOp` stays in
-  // place for R16).
+  // Attach L16 top-K, direct-TopN, and R16 HAVING pushdown hints only after
+  // `FinalizePartitionChains` so `topk_hint_` is never set before chain
+  // finalization, dropped 1-stage orphans are not suppressed, unconditional
+  // chains omit hints on bypassed prototype sinks, and `only_when_constrained`
+  // chains keep L16/R16 on the original stage sink (when an L12 chain
+  // activates at runtime, `PipelineRunner` skips the original stage range and
+  // runs fresh per-partition sinks without `topk_hint_` or
+  // `direct_topn_consumer_`, while the trailing `FilterOp` stays in place for
+  // R16). Wire `topk_hints` before `having_pushdowns` so R16 sees the final
+  // `GetTopKHint()` state.
+  for (const auto& entry : topk_hints) {
+    WireTopKHint(graph, entry);
+  }
   for (const auto& entry : direct_topn) {
     WireDirectTopNConsumer(graph, entry);
   }
@@ -2333,15 +2403,14 @@ shared_ptr<OocGroupAggSink> MakeAggSink(
                 row_map = agg.inputs.front().Rows(),
                 weight = agg.inputs.front().Multiplicity(bindings->use),
                 bindings, children = reduce->child_stages,
-                keys = reduce->key_stages, input_slots = std::move(input_slots),
-                hint = reduce->topk_hint](
-                   vector<Expression> groups, vector<Expression> owners,
-                   Expression having_expr, bool apply_topk_hint) {
+                keys = reduce->key_stages,
+                input_slots = std::move(input_slots)](vector<Expression> groups,
+                                                      vector<Expression> owners,
+                                                      Expression having_expr) {
     auto sink = make_shared<OocGroupAggSink>(
         input_schema, std::move(groups), std::move(owners), agg_schema, label);
     sink->BindReduction(row_map, weight, bindings, children, input_slots, keys);
     sink->SetGroupEstimate(domain, rows);
-    if (apply_topk_hint && hint) sink->SetTopKHint(*hint);
     sink->SetExplainHeader(explain);
     if (having_expr) sink->SetHavingPredicate(std::move(having_expr));
     return sink;
@@ -2349,15 +2418,14 @@ shared_ptr<OocGroupAggSink> MakeAggSink(
   if (factory_out != nullptr && !graph->state_plan) {
     *factory_out = [build, group_key_exprs, agg_owners, having](
                        PipelineContext*, size_t, bool) -> StatusOr<SinkPtr> {
-      // Omit `topk_hint` on per-partition L12 chain sinks so each partition
-      // emits its exact grouped output to downstream stages (including TopN).
-      return SinkPtr(build(group_key_exprs, agg_owners, having,
-                           /*apply_topk_hint=*/false));
+      // `topk_hint` is attached only in `FinalizePostChainHints` on the
+      // original stage sink, so per-partition L12 chain sinks emit exact
+      // grouped output to downstream stages (including TopN).
+      return SinkPtr(build(group_key_exprs, agg_owners, having));
     };
   }
   return BuildState(graph, std::move(build), std::move(group_key_exprs),
-                    std::move(agg_owners), std::move(having),
-                    /*apply_topk_hint=*/true);
+                    std::move(agg_owners), std::move(having));
 }
 
 Status AppendAggOrderSortIfNeeded(PipelineGraph* graph, LoweredStream* out,
@@ -3597,6 +3665,7 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
                        .consumer = &ins,
                        .frame = frame,
                        .chain_stages = chain_stages,
+                       .topk_hints = topk_hints,
                        .direct_topn = direct_topn,
                        .having_pushdowns = having_pushdowns};
 
@@ -3717,8 +3786,10 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
                 }
               }
               if (has_scalar_bound) {
-                PendingHavingPushdown pending{.up_stage = up_stage,
-                                              .predicate = ins.predicate};
+                PendingHavingPushdown pending{
+                    .up_stage = up_stage,
+                    .predicate = ins.predicate,
+                    .state_producer = CurrentStateProducer(graph)};
                 if (lower.having_pushdowns != nullptr) {
                   lower.having_pushdowns->push_back(std::move(pending));
                 } else {
@@ -4232,6 +4303,7 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
               .up_stage = up_stage,
               .sink = sink,
               .binding = std::move(binding),
+              .state_producer = CurrentStateProducer(graph),
           };
           bool ready = false;
           if (Dyn<OocGroupAggSink>(graph->stages[up_stage].sink.get()) !=
@@ -4429,6 +4501,8 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
         RETURN_IF_FAIL(HighLowering::BreakWithSink(graph, out, std::move(sink),
                                                    ins.label, raw_schema, false,
                                                    ins.Completion(id)));
+        RecordOrWireTopKHint(graph, lower.topk_hints, graph->stages.size() - 1,
+                             reduce->topk_hint);
         if (want_chain && !fused && chain_factory) {
           lower.chain_stages->push_back(PendingPartitionChainStage{
               .chain_id = ins.partition_chain->chain_id,
@@ -4567,6 +4641,8 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
     RETURN_IF_FAIL(HighLowering::BreakWithSink(graph, out, std::move(sink),
                                                label, agg_schema, false,
                                                ins.Completion(id)));
+    RecordOrWireTopKHint(graph, lower.topk_hints, graph->stages.size() - 1,
+                         reduce->topk_hint);
     if (want_chain && !fused && chain_factory) {
       lower.chain_stages->push_back(PendingPartitionChainStage{
           .chain_id = ins.partition_chain->chain_id,
@@ -6139,6 +6215,7 @@ Status LowerHighImpl(const HighQuery& query, TransactionContext& ctx,
     standalone_sinks.emplace_back(std::move(sink), &edge);
   }
   vector<PendingPartitionChainStage> chain_stages;
+  vector<PendingTopKHint> topk_hints;
   vector<PendingDirectTopN> direct_topn;
   vector<PendingHavingPushdown> having_pushdowns;
   const LowerCtx main{ctx,
@@ -6148,8 +6225,9 @@ Status LowerHighImpl(const HighQuery& query, TransactionContext& ctx,
                       nullptr,
                       frame,
                       graph->state_plan ? nullptr : &chain_stages,
-                      graph->state_plan ? nullptr : &direct_topn,
-                      graph->state_plan ? nullptr : &having_pushdowns};
+                      &topk_hints,
+                      &direct_topn,
+                      &having_pushdowns};
   RETURN_IF_FAIL(main.Output(&output));
   if (graph->runtime_facts) {
     graph->runtime_facts->FinishLowering();
@@ -6307,7 +6385,7 @@ Status LowerHighImpl(const HighQuery& query, TransactionContext& ctx,
             std::move(output.operators), nullptr);
   graph->output_schema = std::move(output.schema);
   FinalizePartitionChains(graph, chain_stages);
-  FinalizePostChainHints(graph, direct_topn, having_pushdowns);
+  FinalizePostChainHints(graph, topk_hints, direct_topn, having_pushdowns);
   HighLowering::FinalizeGraphPasses(query.memory, graph);
   // Re-evaluate the scalar grant exception against each new activation.
   // Pure ungrouped scalar aggregates without DISTINCT/collection state hold

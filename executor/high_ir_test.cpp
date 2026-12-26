@@ -21591,6 +21591,10 @@ TEST(HighProgramTest, L12AndL16TopNCoexistenceOrphanAndHavingPushdown) {
     g_pre.partition_chains.push_back(uncond_chain);
     ASSERT_SUCCESS(PipelineLowering::LowerHigh(query, ctx, &g_pre));
     ASSERT_SUCCESS(g_pre.Verify());
+    auto uncond_agg =
+        std::dynamic_pointer_cast<OocGroupAggSink>(g_pre.stages[1].sink);
+    ASSERT_NE(uncond_agg, nullptr);
+    EXPECT_FALSE(uncond_agg->GetTopKHint().has_value());
     auto uncond_topn =
         std::dynamic_pointer_cast<OocSortSink>(g_pre.stages[2].sink);
     ASSERT_NE(uncond_topn, nullptr);
@@ -21760,5 +21764,278 @@ TEST(HighProgramTest, L12AndL16TopNCoexistenceOrphanAndHavingPushdown) {
 
   ASSERT_SUCCESS(ctx.Abort());
 }
+TEST(HighProgramTest, StatePlanL12L16AndSharedCteProducer) {
+  ASSIGN_OR_ASSERT_FAIL(
+      std::unique_ptr<Database>, db,
+      Database::Create("high_state_plan_l12_l16_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  auto ctx = db->BeginReadOnlyContext();
+
+  auto dump_str = [](const PipelineExecutor& exec) {
+    std::ostringstream oss;
+    exec.Dump(oss, 0);
+    return oss.str();
+  };
+  auto drain_rows =
+      [](PipelineExecutor& exec) -> StatusOr<std::vector<std::string>> {
+    DataChunk batch;
+    std::vector<std::string> out;
+    while (exec.NextBatch(&batch) > 0) {
+      for (size_t r = 0; r < batch.Size(); ++r) {
+        out.push_back(batch.RowAt(r).ToString());
+      }
+    }
+    RETURN_IF_FAIL(exec.GetStatus());
+    return out;
+  };
+  auto make_topn = [](const Schema& sc, const char* k1, const char* k2,
+                      size_t limit) {
+    LambOp top;
+    top.op = HighOp::kTopN;
+    top.schema = sc;
+    top.attrs = LambTopN{
+        .keys = {HighOrderKey{.expression = ColumnValueExp(k1),
+                              .ascending = false,
+                              .nulls_first = false,
+                              .collation = Collation::kNone,
+                              .column_slot = std::nullopt},
+                 HighOrderKey{.expression = ColumnValueExp(k2),
+                              .ascending = true,
+                              .nulls_first = true,
+                              .collation = Collation::kNone,
+                              .column_slot = std::nullopt}},
+        .limit = limit,
+        .offset = 0,
+        .with_ties = false,
+    };
+    return top;
+  };
+
+  // 1. Repeatable `state_plan` 2-stage `GroupAgg -> GroupAgg -> TopN`:
+  //    unconstrained activations fire L16; constrained / always-spill
+  //    activations auto-wire `PartitionWiseChain` without L16 and never pollute
+  //    later unconstrained activations.
+  {
+    const Schema base("t", {Column(ColumnName("t", "k"), ValueType::kInt64),
+                            Column(ColumnName("t", "v"), ValueType::kInt64)});
+    std::vector<Row> rows;
+    rows.reserve(800);
+    for (int64_t i = 0; i < 800; ++i) {
+      const Value k = (i % 80 == 0) ? Value() : Value(i % 60);
+      rows.push_back(Row({k, Value(i * 3 - 400)}));
+    }
+    const Plan vals = std::make_shared<ValuesPlan>(base, rows);
+    AggregatePayload pl1;
+    pl1.group_keys = {
+        NamedExpression("k", ColumnValueExp(ColumnName("t", "k")))};
+    pl1.aggregates = {NamedExpression(
+        "s1", AggregateExpressionExp(AggregationType::kSum,
+                                     ColumnValueExp(ColumnName("t", "v"))))};
+    pl1.estimated_groups = 61.0;
+    const Plan p_agg1 = std::make_shared<HashAggregatePlan>(vals, pl1);
+    AggregatePayload pl2;
+    pl2.group_keys = {
+        NamedExpression("k", ColumnValueExp(ColumnName("", "k")))};
+    pl2.aggregates = {NamedExpression(
+        "s2", AggregateExpressionExp(
+                  AggregationType::kSum,
+                  BinaryExpressionExp(ColumnValueExp(ColumnName("", "s1")),
+                                      BinaryOperation::kAdd,
+                                      ConstantValueExp(Value(int64_t{1})))))};
+    pl2.estimated_groups = 61.0;
+    const Plan p_agg2 = std::make_shared<HashAggregatePlan>(p_agg1, pl2);
+    auto high =
+        ImportHigh(p_agg2, {make_topn(p_agg2->GetSchema(), "s2", "k", 10)});
+    ASSERT_SUCCESS(high.GetStatus());
+    const HighQuery query{std::move(high), {}, {}};
+
+    PipelineGraph g_cached;
+    g_cached.capture_explain = true;
+    g_cached.state_plan = std::make_shared<PipelineStatePlan>();
+    ASSERT_SUCCESS(PipelineLowering::LowerHigh(query, ctx, &g_cached));
+    ASSERT_SUCCESS(g_cached.Verify());
+    g_cached.CompileRegionControl();
+    EXPECT_TRUE(g_cached.partition_chains.empty());
+    auto shared = std::make_shared<const PipelineGraph>(std::move(g_cached));
+
+    PipelineExecutor exec_gen1(&ctx, shared, std::make_shared<PipelineFrame>());
+    ASSIGN_OR_ASSERT_FAIL(std::vector<std::string>, ref_rows,
+                          drain_rows(exec_gen1));
+    EXPECT_EQ(ref_rows.size(), 10U);
+    EXPECT_NE(dump_str(exec_gen1).find("l16_direct_groups="),
+              std::string::npos);
+
+    {
+      pipeline_p3b_test::TestKnobsGuard tight(size_t{4} << 10,
+                                              /*always_spill=*/false);
+      PipelineExecutor exec_tight(&ctx, shared,
+                                  std::make_shared<PipelineFrame>());
+      ASSIGN_OR_ASSERT_FAIL(std::vector<std::string>, got_tight,
+                            drain_rows(exec_tight));
+      EXPECT_EQ(got_tight, ref_rows);
+      const std::string exp = exec_tight.ExplainPipeline();
+      EXPECT_NE(exp.find("PartitionWiseChain(stages=[0,2)"), std::string::npos)
+          << exp;
+      EXPECT_NE(exp.find("partition_chains=1/"), std::string::npos) << exp;
+      EXPECT_EQ(dump_str(exec_tight).find("l16_direct_groups="),
+                std::string::npos);
+    }
+
+    {
+      pipeline_p3b_test::TestKnobsGuard spill(size_t{64} << 10,
+                                              /*always_spill=*/true);
+      PipelineExecutor exec_spill(&ctx, shared,
+                                  std::make_shared<PipelineFrame>());
+      ASSIGN_OR_ASSERT_FAIL(std::vector<std::string>, got_spill,
+                            drain_rows(exec_spill));
+      EXPECT_EQ(got_spill, ref_rows);
+      EXPECT_NE(exec_spill.ExplainPipeline().find("PartitionWiseChain("),
+                std::string::npos);
+    }
+
+    PipelineExecutor exec_gen2(&ctx, shared, std::make_shared<PipelineFrame>());
+    ASSIGN_OR_ASSERT_FAIL(std::vector<std::string>, ref_rows2,
+                          drain_rows(exec_gen2));
+    EXPECT_EQ(ref_rows2, ref_rows);
+    EXPECT_NE(dump_str(exec_gen2).find("l16_direct_groups="),
+              std::string::npos);
+  }
+
+  // 2. Repeatable `state_plan` `HashJoin -> GroupAgg -> TopN`.
+  {
+    const Schema a_sc("a", {Column(ColumnName("a", "k"), ValueType::kInt64),
+                            Column(ColumnName("a", "v"), ValueType::kInt64)});
+    const Schema b_sc("b", {Column(ColumnName("b", "k"), ValueType::kInt64),
+                            Column(ColumnName("b", "v"), ValueType::kInt64)});
+    std::vector<Row> a_rows;
+    std::vector<Row> b_rows;
+    for (int64_t i = 0; i < 400; ++i) {
+      const Value k = (i % 50 == 0) ? Value() : Value(i % 40);
+      a_rows.push_back(Row({k, Value(i * 2 - 100)}));
+      b_rows.push_back(Row({k, Value(i * 3 - 200)}));
+    }
+    const Plan pa = std::make_shared<ValuesPlan>(a_sc, a_rows);
+    const Plan pb = std::make_shared<ValuesPlan>(b_sc, b_rows);
+    const Plan pj = std::make_shared<ProductPlan>(
+        pa, std::vector<ColumnName>{ColumnName("a", "k")}, pb,
+        std::vector<ColumnName>{ColumnName("b", "k")}, HashJoinMode::kHybrid,
+        JoinKind::kInner, 400);
+    AggregatePayload pl;
+    pl.group_keys = {
+        NamedExpression("k", ColumnValueExp(ColumnName("a", "k")))};
+    pl.aggregates = {NamedExpression(
+        "s", AggregateExpressionExp(
+                 AggregationType::kSum,
+                 BinaryExpressionExp(ColumnValueExp(ColumnName("a", "v")),
+                                     BinaryOperation::kAdd,
+                                     ColumnValueExp(ColumnName("b", "v")))))};
+    pl.estimated_groups = 40.0;
+    const Plan p_agg = std::make_shared<HashAggregatePlan>(pj, pl);
+    auto high =
+        ImportHigh(p_agg, {make_topn(p_agg->GetSchema(), "s", "k", 10)});
+    ASSERT_SUCCESS(high.GetStatus());
+    const HighQuery query{std::move(high), {}, {}};
+
+    PipelineGraph g_cached;
+    g_cached.capture_explain = true;
+    g_cached.state_plan = std::make_shared<PipelineStatePlan>();
+    ASSERT_SUCCESS(PipelineLowering::LowerHigh(query, ctx, &g_cached));
+    ASSERT_SUCCESS(g_cached.Verify());
+    g_cached.CompileRegionControl();
+    auto shared = std::make_shared<const PipelineGraph>(std::move(g_cached));
+
+    PipelineExecutor exec_gen(&ctx, shared, std::make_shared<PipelineFrame>());
+    ASSIGN_OR_ASSERT_FAIL(std::vector<std::string>, ref_rows,
+                          drain_rows(exec_gen));
+    EXPECT_EQ(ref_rows.size(), 10U);
+    EXPECT_NE(dump_str(exec_gen).find("l16_direct_groups="), std::string::npos);
+
+    {
+      pipeline_p3b_test::TestKnobsGuard tight(size_t{4} << 10,
+                                              /*always_spill=*/false);
+      PipelineExecutor exec_tight(&ctx, shared,
+                                  std::make_shared<PipelineFrame>());
+      ASSIGN_OR_ASSERT_FAIL(std::vector<std::string>, got_tight,
+                            drain_rows(exec_tight));
+      EXPECT_EQ(got_tight, ref_rows);
+      const std::string exp = exec_tight.ExplainPipeline();
+      EXPECT_NE(exp.find("JoinPartitionChain("), std::string::npos) << exp;
+      EXPECT_NE(exp.find("partition_chains=1/"), std::string::npos) << exp;
+      EXPECT_EQ(dump_str(exec_tight).find("l16_direct_groups="),
+                std::string::npos);
+    }
+
+    PipelineExecutor exec_gen2(&ctx, shared, std::make_shared<PipelineFrame>());
+    ASSIGN_OR_ASSERT_FAIL(std::vector<std::string>, ref_rows2,
+                          drain_rows(exec_gen2));
+    EXPECT_EQ(ref_rows2, ref_rows);
+    EXPECT_NE(dump_str(exec_gen2).find("l16_direct_groups="),
+              std::string::npos);
+  }
+
+  // 3. Deferred `topk_hint` and `direct_topn` inside a shared CTE preserve
+  //    `PipelineStatePlan::current_producer` when activating with an already-
+  //    published shared CTE in `frame->publications`.
+  {
+    const Schema base("t", {Column(ColumnName("t", "k"), ValueType::kInt64),
+                            Column(ColumnName("t", "v"), ValueType::kInt64)});
+    std::vector<Row> rows;
+    for (int64_t i = 0; i < 60; ++i) {
+      rows.push_back(Row({Value(i % 10), Value(i)}));
+    }
+    const Plan vals = std::make_shared<ValuesPlan>(base, rows);
+    AggregatePayload pl;
+    pl.group_keys = {
+        NamedExpression("k", ColumnValueExp(ColumnName("t", "k")))};
+    pl.aggregates = {NamedExpression(
+        "s", AggregateExpressionExp(AggregationType::kSum,
+                                    ColumnValueExp(ColumnName("t", "v"))))};
+    pl.estimated_groups = 10.0;
+    const Plan p_agg = std::make_shared<HashAggregatePlan>(vals, pl);
+    const Plan p_top = std::make_shared<TopNPlan>(
+        p_agg,
+        std::vector<TopNKey>{{.expression = ColumnValueExp("s"),
+                              .ascending = false,
+                              .nulls_first = false},
+                             {.expression = ColumnValueExp("k"),
+                              .ascending = true,
+                              .nulls_first = true}},
+        5, 0);
+    auto cte = std::make_shared<RelationRenamePlan>(p_top, "c", "c");
+    cte->SetSharedCte(true);
+    auto high = ImportHigh(cte, {});
+    ASSERT_SUCCESS(high.GetStatus());
+    const HighQuery query{std::move(high), {}, {}};
+
+    PipelineGraph g_cached;
+    g_cached.state_plan = std::make_shared<PipelineStatePlan>();
+    ASSERT_SUCCESS(PipelineLowering::LowerHigh(query, ctx, &g_cached));
+    ASSERT_SUCCESS(g_cached.Verify());
+    ASSERT_EQ(g_cached.shared_cte_states.size(), 1U);
+    const uint64_t cte_key = g_cached.shared_cte_states.begin()->first;
+    const Schema cte_schema =
+        g_cached.shared_cte_states.begin()->second->schema;
+    g_cached.CompileRegionControl();
+    auto shared = std::make_shared<const PipelineGraph>(std::move(g_cached));
+
+    PipelineExecutor exec_fresh(&ctx, shared,
+                                std::make_shared<PipelineFrame>());
+    ASSIGN_OR_ASSERT_FAIL(std::vector<std::string>, fresh_rows,
+                          drain_rows(exec_fresh));
+    EXPECT_EQ(fresh_rows.size(), 5U);
+
+    auto pre_pub = std::make_shared<OocSharedCteState>(cte_schema);
+    pre_pub->published.store(true, std::memory_order_release);
+    auto pub_frame = std::make_shared<PipelineFrame>();
+    pub_frame->publications[cte_key] = pre_pub;
+    PipelineExecutor exec_pub(&ctx, shared, pub_frame);
+    ASSIGN_OR_ASSERT_FAIL(std::vector<std::string>, pub_rows,
+                          drain_rows(exec_pub));
+    EXPECT_TRUE(pub_rows.empty());
+  }
+
+  ASSERT_SUCCESS(ctx.Abort());
+}
+
 }  // namespace
 }  // namespace tinylamb
