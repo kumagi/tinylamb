@@ -7033,12 +7033,116 @@ TEST(StatsV9CollectionTest, ArrayLiteralExpressionPredicatesMatchStoredStats) {
   db->DeleteAll();
 }
 
-TEST(StatsV9CollectionTest, MinMaxInformsNestedCollationNormalization) {
-  const Value v_A = Value::Struct({{"c", Value("A")}});
+TEST(StatsV9CollectionTest,
+     NestedCrossCollationBinaryMixedAndMultiColMcvFallback) {
+  Column bin_c("c", ValueType::kVarChar);
+  Column st_bin("v", ValueType::kStruct);
+  ASSERT_SUCCESS(st_bin.SetNestedColumns({bin_c}));
+  const Schema sc_bin("t_bin", {Column("id", ValueType::kInt64), st_bin,
+                                Column("k", ValueType::kInt64)});
+
   const Value v_B = Value::Struct({{"c", Value("B")}});
-  const Value v_ci_B = Value::Struct(
-      {{"c", Value("B").WithCollation(
-                 static_cast<uint8_t>(Collation::kCaseInsensitive))}});
+  const Value v_A = Value::Struct({{"c", Value("A")}});
+  const Value v_ci_B =
+      Value::Struct({{"c", Value("B").WithCollation(static_cast<uint8_t>(
+                               Collation::kCaseInsensitive))}});
+  const Value v_exp_bin_B = Value::Struct(
+      {{"c",
+        Value("B").WithCollation(static_cast<uint8_t>(Collation::kBinary))}});
+
+  const ColumnStats v_stats = ColumnStats::FromRawParts(
+      ValueType::kStruct, 4000, 0, 2, {}, {{v_A, 2001}}, {{v_B, 1999}},
+      {{v_A, 2001}, {v_B, 1999}}, 0.0);
+  const ColumnStats id_stats = ColumnStats::FromRawParts(
+      ValueType::kInt64, 4000, 0, 4000, {}, {{Value(int64_t{1}), 1}},
+      {{Value(int64_t{4000}), 1}}, {}, 1.0);
+  const ColumnStats k_stats = ColumnStats::FromRawParts(
+      ValueType::kInt64, 4000, 0, 2, {}, {{Value(int64_t{1}), 10}},
+      {{Value(int64_t{2}), 3990}},
+      {{Value(int64_t{1}), 10}, {Value(int64_t{2}), 3990}}, 0.0);
+  TableStatistics ts(sc_bin);
+  ts.Assign(4000, {id_stats, v_stats, k_stats}, /*layout_generation=*/0,
+            /*is_measured=*/true);
+
+  const Expression v_col = ColumnValueExp(ColumnName("t_bin", "v"));
+  const Expression k_col = ColumnValueExp(ColumnName("t_bin", "k"));
+  EXPECT_NEAR(ts.EstimateSelectivity(
+                  sc_bin, BinaryExpressionExp(v_col, BinaryOperation::kEquals,
+                                              ConstantValueExp(v_ci_B))) *
+                  4000.0,
+              1999.0, 1.0);
+  EXPECT_NEAR(ts.EstimateSelectivity(
+                  sc_bin, BinaryExpressionExp(v_col, BinaryOperation::kLessThan,
+                                              ConstantValueExp(v_ci_B))) *
+                  4000.0,
+              2001.0, 1.0);
+  EXPECT_NEAR(ts.EstimateSelectivity(
+                  sc_bin, BinaryExpressionExp(
+                              v_col, BinaryOperation::kGreaterThanEquals,
+                              ConstantValueExp(v_ci_B))) *
+                  4000.0,
+              1999.0, 1.0);
+
+  // Filter under nested cross-collation leaves stats intact (not inverted).
+  const TableStatistics filtered =
+      ts.Filter(sc_bin, BinaryExpressionExp(v_col, BinaryOperation::kLessThan,
+                                            ConstantValueExp(v_ci_B)));
+  EXPECT_EQ(filtered.Column(1).MostCommonValues().size(), 2U);
+
+  // MultiColStats MCV lookup handles nested und:ci literal on binary column.
+  MultiColStats mc;
+  mc.has_mcv = true;
+  mc.mcv.push_back(MultiColMcvItem{.count = 10,
+                                   .base_freq = 0.001,
+                                   .values = {v_B, Value(int64_t{1})},
+                                   .trunc_col_mask = 0});
+  mc.mcv.push_back(MultiColMcvItem{.count = 1989,
+                                   .base_freq = 0.5,
+                                   .values = {v_B, Value(int64_t{2})},
+                                   .trunc_col_mask = 0});
+  mc.mcv.push_back(MultiColMcvItem{.count = 2001,
+                                   .base_freq = 0.5,
+                                   .values = {v_A, Value(int64_t{2})},
+                                   .trunc_col_mask = 0});
+  ts.SetExtendedStats({ExtendedStatEntry{.user_declared = true,
+                                         .stat_name = "s_vk",
+                                         .cols = {1, 2},
+                                         .payload = std::move(mc)}});
+  EXPECT_NEAR(
+      ts.EstimateSelectivity(
+          sc_bin,
+          And(BinaryExpressionExp(v_col, BinaryOperation::kEquals,
+                                  ConstantValueExp(v_ci_B)),
+              BinaryExpressionExp(k_col, BinaryOperation::kEquals,
+                                  ConstantValueExp(Value(int64_t{1}))))) *
+          4000.0,
+      10.0, 0.5);
+
+  // Mixed STRUCT<ci, bin>: cross-collation on field 1 folds without disturbing
+  // field 0's und:ci collation.
+  const Value m_1 =
+      Value::Struct({{"a", Value("X").WithCollation(static_cast<uint8_t>(
+                               Collation::kCaseInsensitive))},
+                     {"b", Value("B")}});
+  const Value m_2 =
+      Value::Struct({{"a", Value("X").WithCollation(static_cast<uint8_t>(
+                               Collation::kCaseInsensitive))},
+                     {"b", Value("b")}});
+  const ColumnStats mix_stats =
+      ColumnStats::FromRawParts(ValueType::kStruct, 100, 0, 2, {}, {{m_1, 40}},
+                                {{m_2, 60}}, {{m_1, 40}, {m_2, 60}}, 0.0);
+  const Value q_mix =
+      Value::Struct({{"a", Value("x")},
+                     {"b", Value("B").WithCollation(static_cast<uint8_t>(
+                               Collation::kCaseInsensitive))}});
+  EXPECT_NEAR(mix_stats.EstimateEqual(q_mix), 100.0, 1e-6);
+
+  // Explicit binary tag conflict is never overwritten as und:ci.
+  const ColumnStats exp_bin_stats = ColumnStats::FromRawParts(
+      ValueType::kStruct, 100, 0, 1, {}, {{v_exp_bin_B, 100}},
+      {{v_exp_bin_B, 100}}, {{v_exp_bin_B, 100}}, 0.0);
+  EXPECT_DOUBLE_EQ(exp_bin_stats.EstimateEqual(v_ci_B), 0.0);
+
   // C5-P2-8: MinMax alone informs NormalizeNestedLiteralForStats.
   const Value v_ci_b =
       Value::Struct({{"c", Value("b").WithCollation(static_cast<uint8_t>(
@@ -7053,6 +7157,31 @@ TEST(StatsV9CollectionTest, MinMaxInformsNestedCollationNormalization) {
   EXPECT_GT(minmax_only.EstimateRange(
                 std::nullopt, false, Value::Struct({{"c", Value("c")}}), false),
             0.0);
+
+  // Non-singleton histogram spanning 'A'..'a' must not binary-order under- or
+  // over-count vs und:ci 'b', while 'A'..'B' < 'c' is exact.
+  const HistogramBucket b_span{.lower = Value::Struct({{"c", Value("A")}}),
+                               .upper = Value::Struct({{"c", Value("a")}}),
+                               .count = 100,
+                               .distinct = 10};
+  const HistogramBucket b_low{.lower = Value::Struct({{"c", Value("A")}}),
+                              .upper = Value::Struct({{"c", Value("B")}}),
+                              .count = 100,
+                              .distinct = 2};
+  const ColumnStats h_span = ColumnStats::FromRawParts(
+      ValueType::kStruct, 100, 0, 10, {b_span}, {}, {}, {}, 0.0);
+  const ColumnStats h_low = ColumnStats::FromRawParts(
+      ValueType::kStruct, 100, 0, 2, {b_low}, {}, {}, {}, 0.0);
+  const Value q_ci_b =
+      Value::Struct({{"c", Value("b").WithCollation(static_cast<uint8_t>(
+                               Collation::kCaseInsensitive))}});
+  const Value q_ci_c =
+      Value::Struct({{"c", Value("c").WithCollation(static_cast<uint8_t>(
+                               Collation::kCaseInsensitive))}});
+  EXPECT_NEAR(h_span.EstimateRange(std::nullopt, false, q_ci_b, false), 50.0,
+              1e-6);
+  EXPECT_NEAR(h_low.EstimateRange(std::nullopt, false, q_ci_c, false), 100.0,
+              1e-6);
 }
 
 }  // namespace tinylamb
