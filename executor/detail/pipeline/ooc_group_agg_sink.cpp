@@ -15117,8 +15117,16 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
   restore_latched_types();
 
   if (!partition_.Partitioned() && always_spill) {
+    const bool had_part = partitioner_ != nullptr;
     RETURN_IF_FAIL(EnsurePartitioner(ctx));
-    RETURN_IF_FAIL(FlushCompactInto(partitioner_.get()));
+    const Status fst = FlushCompactInto(partitioner_.get());
+    if (!fst.ok()) {
+      if (!had_part) {
+        partitioner_.reset();
+        partition_.PublishResident();
+      }
+      return fst;
+    }
     partition_.PublishSpill();
     restore_latched_types();
   }
@@ -17891,8 +17899,17 @@ Status OocGroupAggSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
       RETURN_IF_FAIL(FlushPartialTableToPartitioner());
     }
     if (!partition_.Partitioned() && always_spill) {
+      const bool had_part = partitioner_ != nullptr;
       RETURN_IF_FAIL(EnsurePartitioner(ctx));
-      RETURN_IF_FAIL(FlushPartialTableToPartitioner());
+      const Status fst = FlushPartialTableToPartitioner();
+      if (!fst.ok()) {
+        if (!had_part) {
+          partitioner_.reset();
+          partition_.PublishResident();
+          flushed_groups_ = 0;
+        }
+        return fst;
+      }
     }
 
     auto would_exceed_for = [&](size_t extra_delta) -> bool {
