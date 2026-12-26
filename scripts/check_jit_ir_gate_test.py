@@ -1845,21 +1845,15 @@ entry:
     self.assertIn("alias_scope[ht=1/1,win=0/1]", summary)
     self.assertIn("pti=1(num=1)", summary)
 
-    # jit_test allows the pre-existing 22 string-handle sites (with note) and
-    # fails strictly above 22, reporting offending stem:fn.
-    c_jt_ok = _make_corpus("jit_test", scalar_stage_non_align_ptrtoint=22)
-    c_jt_ok["scalar_stage_non_align_ptrtoint_fns"] = ["tinylamb_scalar_stage-0:f"]
-    c_jt_over = _make_corpus("jit_test", scalar_stage_non_align_ptrtoint=23)
+    # jit_test is ratcheted to 0 non-alignment ptrtoint sites (L-P0-2).
+    c_jt_ok = _make_corpus("jit_test", scalar_stage_non_align_ptrtoint=0)
+    c_jt_over = _make_corpus("jit_test", scalar_stage_non_align_ptrtoint=1)
     c_jt_over["scalar_stage_non_align_ptrtoint_fns"] = ["tinylamb_scalar_stage-9:g"]
-    f_jt_ok, n_jt_ok = jg.evaluate_gate("G5", {"jit_test": c_jt_ok}, me_ok)
+    f_jt_ok, _ = jg.evaluate_gate("G5", {"jit_test": c_jt_ok}, me_ok)
     f_jt_over, _ = jg.evaluate_gate("G5", {"jit_test": c_jt_over}, me_ok)
     self.assertFalse(any("scalar_stage_non_align_ptrtoint" in e for e in f_jt_ok))
     self.assertTrue(any(
-        "cap=22" in n and "fns=[tinylamb_scalar_stage-0:f]" in n
-        for n in n_jt_ok
-    ))
-    self.assertTrue(any(
-        "scalar_stage_non_align_ptrtoint=23" in e
+        "scalar_stage_non_align_ptrtoint=1" in e
         and "fns=[tinylamb_scalar_stage-9:g]" in e
         for e in f_jt_over
     ))

@@ -341,11 +341,9 @@ DEFAULT_MAX_COMPILE_MS_JIT_TEST_OVERRIDES: dict[str, float] = {
 # `scalar_stage_gen` loop in `jit_test` (`dead_loops 1 -> 0`; Wave 5 P0-2 fixed
 # the earlier 3 COUNT(*)/soa_cnt loops). All corpora require strictly 0.
 JIT_TEST_PREEXISTING_DEAD_SCALAR_LOOPS = 0
-# Pre-existing non-NUMERIC string-handle `ptrtoint` sites in `jit_test`
-# (`TinylambConcat3/N`, `TinylambFixedBuiltin`, `TinylambTextResult`,
-# `TinylambLiteralSlice`, `TinylambMemcmp`) exposed when excluding `target
-# datalayout` `i128:128`. SQL/const_div/tpcds/all require strictly 0.
-JIT_TEST_PREEXISTING_NON_NUMERIC_PTRTOINT = 22
+# Ratcheted to 0 after Wave 8 Phase 8.1 (w8-jit-fixes, 14b1b788e) eliminated
+# all non-alignment string-handle `ptrtoint` sites across all 9 corpora.
+JIT_TEST_PREEXISTING_NON_NUMERIC_PTRTOINT = 0
 _EXPLAIN_BLOCKING_SINK_KINDS = frozenset({
     "HashAggregate",
     "GroupAgg",
