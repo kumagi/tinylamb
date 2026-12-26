@@ -21,10 +21,12 @@
 #include "plan/cascades_test.hpp"
 #include "plan/free_join_plan.hpp"
 #include "plan/full_scan_plan.hpp"
+#include "plan/incremental_sort_plan.hpp"
 #include "plan/ir/column_id.hpp"
 #include "plan/join_ce.hpp"
 #include "plan/join_order/dphyp.hpp"
 #include "plan/late_materialization_join_plan.hpp"
+#include "plan/limit_plan.hpp"
 #include "plan/merge_join_plan.hpp"
 #include "plan/normalize/pass_manager.hpp"
 #include "plan/normalize/rbo_passes.hpp"
@@ -11691,6 +11693,182 @@ TEST(CascadesTest, TouchedGroupInvalidatesAncestorsEvenWithoutOwnBest) {
 
   ASSERT_TRUE(best.has_value());
   EXPECT_GE(parent_values_evals, 2U);
+}
+
+TEST(CascadesTest, EnforcerUsesReducedKeysSetsPlannerProofAndWalksWrappers) {
+  const Schema sc(
+      "t",
+      {Column("id", ValueType::kInt64, Constraint(Constraint::kPrimaryKey)),
+       Column("a", ValueType::kInt64), Column("b", ValueType::kInt64),
+       Column("d", ValueType::kInt64)});
+  const RuleSet empty_rules;
+
+  // 1. Hard-order enforcer drops redundant constant prefix `a = 1`.
+  {
+    Memo memo;
+    memo.SetTableSchemas({{"t", sc}});
+    const GroupId g = memo.Build({"t"});
+    ASSERT_TRUE(memo.MergeScanFilter(g, EqExp("t.a", Value(int64_t{1}))));
+    const Plan unord = std::make_shared<ValuesPlan>(sc, std::vector<Row>{});
+    SearchEngine engine(std::move(memo), empty_rules);
+    PhysicalProperties req;
+    req.ordering = {ColumnName("t", "a"), ColumnName("t", "b")};
+    req.sort_ascending = {true, true};
+    req.ordering_required = true;
+
+    const auto best = engine.Optimize(
+        g, req,
+        [&](GroupId, const Memo&, const LogicalExpression&,
+            const std::vector<BestPlan>&, const PhysicalProperties&,
+            const RuleContext&) {
+          return std::vector<PlanAlternative>{PlanAlternative{
+              .plan = unord, .local_cost = 1.0, .estimated_rows = 100.0}};
+        },
+        RuleContext::Empty());
+
+    ASSERT_TRUE(best.has_value());
+    ASSERT_EQ(best->plan->NodeKind(), PlanKind::kSort);
+    const auto& sp = static_cast<const SortPlan&>(*best->plan);
+    ASSERT_EQ(sp.Keys().size(), 1U);
+    EXPECT_EQ(sp.Keys()[0].expression->AsColumnValue().GetColumnName().name,
+              "b");
+  }
+
+  // 2. IncrementalSort enforcer sets `prefix_order_proven_by_planner` when
+  //    prefix is proven via OrderDfsa EC (`d = a`), and leaves it false for
+  //    directly ordered `a`.
+  for (const bool via_ec : {true, false}) {
+    Memo memo;
+    memo.SetTableSchemas({{"t", sc}});
+    const GroupId g = memo.Build({"t"});
+    ASSERT_TRUE(memo.MergeScanFilter(
+        g, BinaryExpressionExp(ColumnValueExp(ColumnName("t", "d")),
+                               BinaryOperation::kEquals,
+                               ColumnValueExp(ColumnName("t", "a")))));
+    const Plan leaf = std::make_shared<ValuesPlan>(sc, std::vector<Row>{});
+    const Plan sorted_prefix = std::make_shared<BufferedSortPlan>(
+        leaf, std::vector<SortKey>{
+                  SortKey{ColumnValueExp(ColumnName("t", via_ec ? "d" : "a")),
+                          true, true, Collation::kBinary}});
+    SearchEngine engine(std::move(memo), empty_rules);
+    PhysicalProperties req;
+    req.ordering = {ColumnName("t", "a"), ColumnName("t", "b")};
+    req.sort_ascending = {true, true};
+    req.sort_nulls_first = {true, true};
+    req.ordering_required = true;
+
+    const auto best = engine.Optimize(
+        g, req,
+        [&](GroupId, const Memo&, const LogicalExpression&,
+            const std::vector<BestPlan>&, const PhysicalProperties&,
+            const RuleContext&) {
+          return std::vector<PlanAlternative>{
+              PlanAlternative{.plan = sorted_prefix,
+                              .local_cost = 1.0,
+                              .estimated_rows = 100.0}};
+        },
+        RuleContext::Empty());
+
+    ASSERT_TRUE(best.has_value());
+    ASSERT_EQ(best->plan->NodeKind(), PlanKind::kIncrementalSort) << via_ec;
+    const auto& inc = static_cast<const IncrementalSortPlan&>(*best->plan);
+    EXPECT_EQ(inc.PrefixOrderProvenByPlanner(), via_ec);
+  }
+
+  // 3. `share_hard` walks through Selection and Limit wrappers above a
+  //    renaming Projection (`b AS a`) so `ORDER BY a` still sorts.
+  for (const bool use_limit : {false, true}) {
+    Memo memo;
+    memo.SetTableSchemas({{"t", sc}});
+    const GroupId g_scan = memo.Build({"t"});
+    ASSERT_TRUE(memo.MergeScanFilter(g_scan, EqExp("t.a", Value(int64_t{1}))));
+    const GroupId g_proj = memo.EnsureDerivedGroup({"t"}, "proj_rename");
+    ASSERT_TRUE(memo.AddExpression(
+        g_proj,
+        LogicalExpression{
+            .operation = LogicalOperator::kProjection,
+            .children = {g_scan},
+            .target_list = {
+                NamedExpression("id", ColumnValueExp(ColumnName("t", "id"))),
+                NamedExpression("a", ColumnValueExp(ColumnName("t", "b")))}}));
+    const GroupId g_wrap = memo.EnsureDerivedGroup({"t"}, "wrap_top");
+    if (use_limit) {
+      const GroupId g_sel = memo.EnsureDerivedGroup({"t"}, "wrap_sel");
+      ASSERT_TRUE(memo.AddExpression(
+          g_sel,
+          LogicalExpression{.operation = LogicalOperator::kSelection,
+                            .children = {g_proj},
+                            .predicate = EqExp("t.a", Value(int64_t{1}))}));
+      ASSERT_TRUE(memo.AddExpression(
+          g_wrap, LogicalExpression{.operation = LogicalOperator::kLimit,
+                                    .children = {g_sel},
+                                    .limit_count = 10}));
+    } else {
+      ASSERT_TRUE(memo.AddExpression(
+          g_wrap,
+          LogicalExpression{.operation = LogicalOperator::kSelection,
+                            .children = {g_proj},
+                            .predicate = EqExp("t.a", Value(int64_t{1}))}));
+    }
+    const Plan leaf = std::make_shared<ValuesPlan>(sc, std::vector<Row>{});
+    SearchEngine engine(std::move(memo), empty_rules);
+    PhysicalProperties req;
+    req.ordering = {ColumnName("", "a")};
+    req.sort_ascending = {true};
+    req.ordering_required = true;
+
+    const auto impl_fn =
+        [&](GroupId, const Memo&, const LogicalExpression& le,
+            const std::vector<BestPlan>& kids, const PhysicalProperties&,
+            const RuleContext&) -> std::vector<PlanAlternative> {
+      if (le.operation == LogicalOperator::kScan) {
+        return {PlanAlternative{
+            .plan = leaf, .local_cost = 1.0, .estimated_rows = 10.0}};
+      }
+      if (le.operation == LogicalOperator::kProjection) {
+        return {PlanAlternative{.plan = std::make_shared<ProjectionPlan>(
+                                    kids[0].plan, le.target_list),
+                                .local_cost = 1.0,
+                                .estimated_rows = 10.0}};
+      }
+      if (le.operation == LogicalOperator::kSelection) {
+        return {PlanAlternative{.plan = std::make_shared<SelectionPlan>(
+                                    kids[0].plan, *le.predicate),
+                                .local_cost = 1.0,
+                                .estimated_rows = 10.0}};
+      }
+      return {PlanAlternative{
+          .plan = std::make_shared<LimitPlan>(kids[0].plan, 10, 0),
+          .local_cost = 1.0,
+          .estimated_rows = 10.0}};
+    };
+    const auto unord = engine.Optimize(g_wrap, PhysicalProperties{}, impl_fn,
+                                       RuleContext::Empty());
+    ASSERT_TRUE(unord.has_value()) << use_limit;
+    auto plan_has_sort = [](auto& self, const PlanBase* p) -> bool {
+      if (p == nullptr) {
+        return false;
+      }
+      if (p->NodeKind() == PlanKind::kSort ||
+          p->NodeKind() == PlanKind::kIncrementalSort) {
+        return true;
+      }
+      return std::ranges::any_of(p->PlanChildren(), [&](const PlanBase* ch) {
+        return self(self, ch);
+      });
+    };
+    EXPECT_FALSE(plan_has_sort(plan_has_sort, unord->plan.get())) << use_limit;
+
+    const auto best =
+        engine.Optimize(g_wrap, req, impl_fn, RuleContext::Empty());
+
+    ASSERT_TRUE(best.has_value()) << use_limit;
+    EXPECT_TRUE(plan_has_sort(plan_has_sort, best->plan.get()))
+        << use_limit << " plan=" << best->plan->ToString();
+    EXPECT_TRUE(
+        best->plan->IsOrderedBy({ColumnValueExp(ColumnName("", "a"))}, {true}))
+        << use_limit;
+  }
 }
 
 }  // namespace tinylamb::cascades
