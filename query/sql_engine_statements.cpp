@@ -1525,6 +1525,15 @@ ExecOr ExecuteNestedArrayUpdate(
               item.target_path);
         }
         cell = Value(Str(*rewritten));
+        continue;
+      }
+      // Coerce as INSERT does (DATE text, nested COLLATE tags), and let later
+      // items of this statement see the coerced elements.
+      RETURN_IF_FAIL(
+          schema.GetColumn(entry.offset).ValidateAndCoerceValue(&cell));
+      st.working = cell.ArrayElements();
+      if (item.kind == NestedDmlItem::Kind::kInsert) {
+        st.baseline = st.working;
       }
     }
     RETURN_IF_FAIL(UpdateRowOrErr(table, ctx.txn_, pos, new_row));
@@ -1824,6 +1833,9 @@ ExecOr ExecuteStructFieldUpdate(Txn& ctx, const UpdateStatement& update,
                            cell, t.segs, own ? *own : t.ordinals, 0, assigned));
       if (rw) {
         cell = std::move(*rw);
+        // Coerce the field as INSERT does, including its declared COLLATE.
+        RETURN_IF_FAIL(
+            schema.GetColumn(t.offset).ValidateAndCoerceValue(&cell));
       }
     }
     RETURN_IF_FAIL(UpdateRowOrErr(table, ctx.txn_, row_pos, new_row));

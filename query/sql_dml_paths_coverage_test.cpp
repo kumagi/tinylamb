@@ -382,6 +382,53 @@ TEST_F(SqlDmlPathsCoverageTest, AnalyzeRunsUnderQueryMemoryGrantAndCleansUp) {
   EXPECT_EQ(OocQueryScope::CurrentScope(), nullptr);
 }
 
+// Every row must match the case-folded value it was assigned.
+TEST_F(SqlDmlPathsCoverageTest, StructFieldUpdateKeepsDeclaredCollation) {
+  Query(
+      "CREATE TABLE ci_s (id INT64 PRIMARY KEY, "
+      "s STRUCT<c STRING COLLATE 'und:ci'>)");
+  Query(
+      "INSERT INTO ci_s VALUES (1, STRUCT('b' AS c)), (2, STRUCT('a' AS c)), "
+      "(3, STRUCT('C' AS c))");
+
+  Query("UPDATE ci_s SET s.c = 'B' WHERE id = 2");
+
+  ExpectRows("SELECT COUNT(*) FROM (SELECT DISTINCT s FROM ci_s)",
+             {Row({Value(2)})});
+  ExpectRows("SELECT COUNT(*) FROM ci_s a JOIN ci_s b ON a.s = b.s",
+             {Row({Value(5)})});
+  Query("UPDATE ci_s SET s.c = 'D' WHERE id = 1");
+  // Byte order would put 'D' before 'c'.
+  Query("UPDATE ci_s SET s.c = 'c' WHERE id = 3");
+  ExpectRows("SELECT id FROM ci_s ORDER BY s",
+             {Row({Value(2)}), Row({Value(3)}), Row({Value(1)})});
+  // The field is typed: INSERT rejects this value too.
+  ExpectError("UPDATE ci_s SET s.c = 5 WHERE id = 1");
+}
+
+TEST_F(SqlDmlPathsCoverageTest, NestedArrayDmlKeepsDeclaredCollation) {
+  Query(
+      "CREATE TABLE ci_a (id INT64 PRIMARY KEY, "
+      "a ARRAY<STRING COLLATE 'und:ci'>)");
+  Query("INSERT INTO ci_a VALUES (1, ['b']), (2, ['a']), (3, ['c'])");
+
+  Query("UPDATE ci_a SET (UPDATE a SET a = 'B' WHERE a = 'A') WHERE id = 2");
+  Query(
+      "UPDATE ci_a SET (INSERT a VALUES ('X')), (DELETE a WHERE a = 'x') "
+      "WHERE id = 1");
+  Query(
+      "UPDATE ci_a SET (DELETE a WHERE TRUE), (INSERT a VALUES ('D')) "
+      "WHERE id = 3");
+
+  ExpectRows("SELECT COUNT(*) FROM (SELECT DISTINCT a FROM ci_a)",
+             {Row({Value(2)})});
+  ExpectRows("SELECT COUNT(*) FROM ci_a x JOIN ci_a y ON x.a = y.a",
+             {Row({Value(5)})});
+  Query("UPDATE ci_a SET (UPDATE a SET a = 'c' WHERE TRUE) WHERE id = 1");
+  ExpectRows("SELECT id FROM ci_a ORDER BY a",
+             {Row({Value(2)}), Row({Value(1)}), Row({Value(3)})});
+}
+
 TEST_F(SqlDmlPathsCoverageTest, NestedDmlAcceptsSubqueryInWhere) {
   Query("CREATE TABLE na (k INT64, arr ARRAY<INT64>)");
   Query("CREATE TABLE s (k INT64, z INT64)");

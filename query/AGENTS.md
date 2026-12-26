@@ -142,6 +142,9 @@ in `expression/rewrite.cpp` or `plan/cascades*.cpp` per root
   names fail, NULL keys do not match, and FK NO ACTION edges are enforced.
   MATCHED may read source columns; BY SOURCE may read only target columns.
   `UPDATE ... FROM` desugars into `MERGE`. Tests: `query/merge_test.cpp`.
+- Every write path coerces each value with `Column::ValidateAndCoerceValue`
+  before it reaches storage, including `UPDATE t SET s.field = ...` and nested
+  array DML: it checks nested types and stamps declared nested `COLLATE` tags.
 - UPDATE/DELETE WHERE subqueries become joins when the optimizer accepts them.
   `CanDecorrelateWhereClause` only predicts that; `BuildDmlSource` checks the
   optimized plan and, if a query expression remains, rebuilds the source with
