@@ -12,6 +12,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "common/memory_budget.hpp"
@@ -25,6 +26,8 @@
 #include "executor/executor_base.hpp"
 #include "query/googlesql_frontend.hpp"
 #include "query/sql_engine.hpp"
+#include "table/table.hpp"
+#include "table/table_statistics.hpp"
 #include "type/row.hpp"
 #include "type/value.hpp"
 
@@ -377,6 +380,62 @@ TEST_F(SqlDmlPathsCoverageTest, AnalyzeRunsUnderQueryMemoryGrantAndCleansUp) {
   }
   EXPECT_EQ(budget.QueryUsed(), used_before);
   EXPECT_EQ(OocQueryScope::CurrentScope(), nullptr);
+}
+
+// The collector and the statistics codec must agree on the order of nested
+// values: 'a' < 'B' and 'b' = 'B' under und:ci, but not byte-wise.
+TEST_F(SqlDmlPathsCoverageTest, AnalyzeOrdersNestedCollatedValues) {
+  const std::string name = "sql_dml_nested_stats-" + RandomString();
+  auto db = Database::Create(name).MoveValue();
+  const std::vector<std::pair<std::string, std::string>> tables = {
+      {"arr_ci", "ARRAY<STRING COLLATE 'und:ci'>"},
+      {"arr_plain", "ARRAY<STRING>"},
+      {"st_ci", "STRUCT<c STRING COLLATE 'und:ci'>"},
+      {"st_plain", "STRUCT<c STRING>"},
+  };
+  const auto run = [&](const std::string& sql) {
+    SCOPED_TRACE(sql);
+    auto ctx = db->BeginContext();
+    SqlEngine engine(*db);
+    const auto rows = RunSql(&engine, &ctx, sql);
+    EXPECT_EQ(ctx.PreCommit(), Status::kSuccess);
+    return rows;
+  };
+  for (const auto& [table, type] : tables) {
+    run("CREATE TABLE " + table + " (id INT64, v " + type + ")");
+    int id = 0;
+    for (const char* text : {"b", "B", "c", "a", "D", "A"}) {
+      const std::string literal = "'" + std::string(text) + "'";
+      run("INSERT INTO " + table + " VALUES (" + std::to_string(++id) + ", " +
+          (type.starts_with("ARRAY") ? "[" + literal + "]"
+                                     : "STRUCT(" + literal + " AS c)") +
+          ")");
+    }
+
+    const auto analyzed = run("ANALYZE " + table);
+
+    ASSERT_EQ(analyzed.size(), 1U);
+    EXPECT_EQ(analyzed[0],
+              Row({Value("ANALYZE"), Value(std::string(table)), Value(6)}));
+  }
+
+  // The persisted form passes the same validation after a restart.
+  db.reset();
+  db = Database::Create(name).MoveValue();
+  for (const auto& [table, type] : tables) {
+    const size_t distinct = table.ends_with("_ci") ? 4 : 6;
+    auto ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, stats,
+                          ctx.GetStats(table));
+    EXPECT_EQ(stats->Rows(), 6U) << table;
+    EXPECT_EQ(stats->Column(1).Distinct(), distinct) << table;
+    EXPECT_EQ(ctx.Abort(), Status::kSuccess);
+    const auto pairs = run("SELECT COUNT(*) FROM " + table + " x JOIN " +
+                           table + " y ON x.v = y.v");
+    ASSERT_EQ(pairs.size(), 1U);
+    EXPECT_EQ(pairs[0], Row({Value(distinct == 4 ? 10 : 6)}));
+  }
+  db->DeleteAll();
 }
 
 }  // namespace tinylamb

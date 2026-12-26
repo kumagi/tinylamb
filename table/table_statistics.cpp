@@ -1956,13 +1956,25 @@ struct CompositeCollector {
                     pop_scale))
               : raw_nn_elems;
       std::vector<Value> sorted = arr_elem_sample;
-      std::ranges::sort(sorted, [](const Value& a, const Value& b) {
-        return a.type != b.type ? a.type < b.type : CompareForOrderBy(a, b) < 0;
+      // Elements of an undeclared column may mix collations, so group by the
+      // folding tag to keep a strict weak ordering.
+      const auto compare_elems = [](const Value& a, const Value& b) {
+        if (a.type != b.type) {
+          return a.type < b.type ? -1 : 1;
+        }
+        const bool ci = a.IsCaseInsensitive();
+        if (ci != b.IsCaseInsensitive()) {
+          return ci ? 1 : -1;
+        }
+        return CompareUnderCollation(
+            a, b, ci ? Collation::kCaseInsensitive : Collation::kNone);
+      };
+      std::ranges::sort(sorted, [&](const Value& a, const Value& b) {
+        return compare_elems(a, b) < 0;
       });
       std::vector<ValueFrequency> freqs;
       for (const Value& v : sorted) {
-        if (!freqs.empty() && freqs.back().value.type == v.type &&
-            CompareForOrderBy(freqs.back().value, v) == 0) {
+        if (!freqs.empty() && compare_elems(freqs.back().value, v) == 0) {
           ++freqs.back().count;
         } else {
           freqs.push_back(ValueFrequency{.value = v, .count = 1});
@@ -1984,13 +1996,9 @@ struct CompositeCollector {
         std::erase_if(freqs,
                       [](const ValueFrequency& f) { return f.count < 2; });
         std::ranges::sort(
-            freqs, [](const ValueFrequency& a, const ValueFrequency& b) {
-              if (a.count != b.count) {
-                return a.count > b.count;
-              }
-              return a.value.type != b.value.type
-                         ? a.value.type < b.value.type
-                         : CompareForOrderBy(a.value, b.value) < 0;
+            freqs, [&](const ValueFrequency& a, const ValueFrequency& b) {
+              return a.count != b.count ? a.count > b.count
+                                        : compare_elems(a.value, b.value) < 0;
             });
         if (freqs.size() > kMaxCompositeArrayMcv) {
           freqs.resize(kMaxCompositeArrayMcv);
@@ -3279,15 +3287,25 @@ class ColumnCollector {
            CollationOf(collation_) == Collation::kCaseInsensitive;
   }
 
+  // STRUCT/ARRAY text carries its declared COLLATE as a value tag.
+  [[nodiscard]] bool IsNested() const noexcept {
+    return type_ == ValueType::kStruct || type_ == ValueType::kArray;
+  }
+
+  // The order in which the encoder and decoder validate min/max and histogram
+  // bounds (CompareUnderCollation under the column's collation).
   [[nodiscard]] int CompareValue(const Value& left, const Value& right) const {
-    return IsCaseInsensitiveVarChar()
-               ? CompareUnderCollation(left, right, Collation::kCaseInsensitive)
-               : CompareForOrderBy(left, right);
+    if (IsCaseInsensitiveVarChar()) {
+      return CompareUnderCollation(left, right, Collation::kCaseInsensitive);
+    }
+    return IsNested() ? CompareUnderCollation(left, right, Collation::kNone)
+                      : CompareForOrderBy(left, right);
   }
 
   [[nodiscard]] bool ValuesEqual(const Value& left, const Value& right) const {
-    return IsCaseInsensitiveVarChar() ? (CompareValue(left, right) == 0)
-                                      : SameValue(left, right);
+    return IsCaseInsensitiveVarChar() || IsNested()
+               ? CompareValue(left, right) == 0
+               : SameValue(left, right);
   }
 
   [[nodiscard]] bool SameFreqKey(const ValueFrequency& a,
