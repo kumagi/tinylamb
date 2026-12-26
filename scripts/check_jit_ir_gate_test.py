@@ -1968,6 +1968,116 @@ entry:
     self.assertTrue(any("vpcompress instructions=0" in e for e in f_unfused))
     self.assertTrue(any("vpcompress instructions=0" in e for e in f_req))
 
+  def test_w8_wave7_ht_probe_composite_star_direct_and_window_kernels(self):
+    me_ok = {"total": 0, "unjustified": 0}
+    ht_pf_ir = (
+        "define i64 @tinylamb_ht_probe_u128(ptr %0) {\n"
+        "  call void @llvm.prefetch.p0(ptr %0, i32 0, i32 1, i32 1)\n"
+        "  ret i64 0\n"
+        "}\n"
+        "define i64 @tinylamb_ht_probe_multi_i64(ptr %0) {\n"
+        "  call void @llvm.prefetch.p0(ptr %0, i32 0, i32 1, i32 1)\n"
+        "  ret i64 0\n"
+        "}\n"
+        "define i64 @tinylamb_ht_probe_composite(ptr %0) {\n"
+        "  call void @llvm.prefetch.p0(ptr %0, i32 0, i32 1, i32 1)\n"
+        "  ret i64 0\n"
+        "}\n"
+        "define i64 @tinylamb_ht_probe_star_step_direct(ptr %0) {\n"
+        "  call void @llvm.prefetch.p0(ptr %0, i32 0, i32 1, i32 1)\n"
+        "  ret i64 0\n"
+        "}\n"
+    )
+    ht_star_direct_no_pf = (
+        "define i64 @tinylamb_ht_probe_star_step_direct(ptr %0) {\n"
+        "  ret i64 0\n"
+        "}\n"
+    )
+    win_names = (
+        "tinylamb_win_double_rows_u",
+        "tinylamb_win_double_range_u",
+        "tinylamb_win_double_whole",
+        "tinylamb_win_double_bounded",
+        "tinylamb_win_daba_rows_u",
+        "tinylamb_win_daba_range_u",
+        "tinylamb_win_daba_whole",
+        "tinylamb_win_daba_bounded",
+    )
+    win_ir = "".join(
+        f"define i64 @{name}(ptr %0) {{\n  ret i64 0\n}}\n"
+        for name in win_names
+    )
+
+    m_ht_ok = jg.parse_ir_module("tinylamb_ht_probe_u128", ht_pf_ir)
+    m_ht_no_pf = jg.parse_ir_module(
+        "tinylamb_ht_probe_star_step_direct", ht_star_direct_no_pf)
+    m_win = jg.parse_ir_module("tinylamb_window_double_bounded", win_ir)
+
+    self.assertEqual(m_ht_ok["ht_probe_fns"], 4)
+    self.assertEqual(m_ht_ok["ht_probe_stage_fns"], 4)
+    self.assertEqual(m_ht_ok["ht_probe_prefetch_req_fns"], 4)
+    self.assertEqual(m_ht_ok["ht_probe_prefetch_fns"], 4)
+    self.assertEqual(m_ht_no_pf["ht_probe_prefetch_req_fns"], 1)
+    self.assertEqual(m_ht_no_pf["ht_probe_prefetch_fns"], 0)
+    self.assertTrue(m_win["is_window_stage_module"])
+    self.assertEqual(m_win["window_stage_fns"], 8)
+
+    with tempfile.TemporaryDirectory() as td:
+      d = Path(td)
+      (d / "tinylamb_ht_probe_u128-0.ll").write_text(
+          "define i64 @tinylamb_ht_probe_u128(ptr %0) {\n"
+          "  call void @llvm.prefetch.p0(ptr %0, i32 0, i32 1, i32 1)\n"
+          "  ret i64 0\n"
+          "}\n",
+          encoding="utf-8",
+      )
+      (d / "tinylamb_ht_probe_star_step_direct-1.ll").write_text(
+          ht_star_direct_no_pf, encoding="utf-8")
+      (d / "jit_stats-1.json").write_text(
+          json.dumps({
+              "schema": 1,
+              "kernels": [
+                  {
+                      "name": "tinylamb_ht_probe_u128-0",
+                      "tag": "tinylamb_ht_probe_u128",
+                      "tier": "A",
+                      "compiled": 1,
+                      "executed": 2,
+                      "rows": 2048,
+                      "compile_us": {"total": 4000},
+                  },
+                  {
+                      "name": "tinylamb_ht_probe_multi_i64-2",
+                      "tag": "tinylamb_ht_probe_multi_i64",
+                      "tier": "A",
+                      "compiled": 1,
+                      "executed": 1,
+                      "rows": 1024,
+                      "compile_us": {"total": 5000},
+                  },
+                  {
+                      "name": "tinylamb_ht_probe_composite-3",
+                      "tag": "tinylamb_ht_probe_composite",
+                      "tier": "A",
+                      "compiled": 1,
+                      "executed": 1,
+                      "rows": 512,
+                      "compile_us": {"total": 6000},
+                  },
+              ],
+          }),
+          encoding="utf-8",
+      )
+      c = jg.analyze_dump_dir("sql", d)
+
+    f_g5, _ = jg.evaluate_gate(
+        "G5", {"sql": c}, me_ok, allow_missing_stats=False)
+    self.assertEqual(c["jit_stats"]["ht_probe_compile_ms"]["count"], 3)
+    self.assertEqual(c["totals"]["ht_probe_prefetch_req_fns"], 2)
+    self.assertEqual(c["totals"]["ht_probe_prefetch_fns"], 1)
+    self.assertTrue(
+        any("ht_probe fns without llvm.prefetch=1" in e for e in f_g5))
+
 
 if __name__ == "__main__":
   unittest.main()
