@@ -22894,6 +22894,35 @@ TEST(JitTest, C3EncodedDomainAllSixReadKindsAndCodecStageFourWayParity) {
   EXPECT_EQ(pv, cv2);
   EXPECT_EQ(pn, cn2);
 
+  // Two decoded columns, one of them run-length encoded: selections decode
+  // through per-column helpers while contiguous rows walk the runs in line.
+  for (const size_t other : {size_t{1}, size_t{3}}) {
+    const std::vector<StageProgram::EncodedReadSpec> two_specs{specs[other],
+                                                               specs[4]};
+    const std::vector<EncodedColRuntime> two_cols{cols[other], cols[4]};
+    for (const char* tier_str : {"A", "B", "D"}) {
+      const ScopedEnvVar tier_env("TINYLAMB_JIT_TIER", tier_str);
+      const auto two =
+          JitEncodedStage::Compile(add_prog, two_specs, /*is_filter=*/false);
+      ASSERT_TRUE(two.has_value()) << tier_str;
+      for (const bool use_sel : {false, true}) {
+        const uint32_t* rows = use_sel ? sel.data() : nullptr;
+        const size_t cnt = use_sel ? 120U : kRows;
+        std::vector<uint64_t> gv(cnt), gn((cnt + 63) / 64, 0);
+        std::vector<uint64_t> wv(cnt), wn((cnt + 63) / 64, 0);
+        size_t g_cnt = 0, w_cnt = 0;
+        ASSERT_TRUE(two->Run(two_cols, nullptr, rows, cnt, nullptr, gv.data(),
+                             gn.data(), &g_cnt));
+        ASSERT_TRUE(ExecuteEncodedStageTierC0(
+            add_prog, two_specs, two_cols, nullptr, rows, cnt, false, nullptr,
+            wv.data(), wn.data(), &w_cnt));
+        EXPECT_EQ(g_cnt, w_cnt);
+        EXPECT_EQ(gv, wv) << tier_str << " col " << other;
+        EXPECT_EQ(gn, wn) << tier_str << " col " << other;
+      }
+    }
+  }
+
   // Single-RLE projection (`c_rle * literal[0]`).
   LambScalar rle_prog({{K::kInput, 0, 0, BO::kAdd, ValueType::kInt64},
                        {K::kFrameSlot, 0, 0, BO::kAdd, ValueType::kInt64},
