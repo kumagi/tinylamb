@@ -800,6 +800,103 @@ TEST_F(SqlCteShadowingTest, PipeOperatorsSeeTheWithClause) {
                 Row({Value(2), Value(5)}));
 }
 
+// UNNEST / LATERAL queries join CTE references, derived tables, and samples as
+// already planned relations.
+class SqlCteUnnestTest : public SqlCteShadowingTest {
+ protected:
+  void SetUp() override {
+    SqlCteShadowingTest::SetUp();
+    if (IsSkipped()) {
+      return;
+    }
+    Query("CREATE TABLE arrs (id INT64, arr ARRAY<INT64>)");
+    Query("INSERT INTO arrs VALUES (1, [99])");
+  }
+  void ExpectRows(const std::string& sql, const std::vector<Row>& expected) {
+    SCOPED_TRACE(sql);
+    EXPECT_EQ(Query(sql), expected);
+  }
+};
+
+TEST_F(SqlCteUnnestTest, SampledSourcesStaySampled) {
+  const std::string with = "WITH arrs AS (SELECT 2 AS id, [10, 20] AS arr) ";
+  const std::string unnest = ", UNNEST(arrs.arr) AS u";
+  const std::string exists =
+      " WHERE EXISTS (SELECT 1 FROM arrs WHERE arrs.id = 2)";
+  const std::string none = " TABLESAMPLE BERNOULLI (0 PERCENT)";
+  const std::string all = " TABLESAMPLE BERNOULLI (100 PERCENT)";
+
+  ExpectRows(with + "SELECT arrs.id, u FROM arrs" + none + unnest + exists, {});
+  ExpectRows(with + "SELECT arrs.id, u FROM arrs" + none + unnest, {});
+  ExpectRows(with + "SELECT arrs.id, u FROM arrs" + all + unnest + exists +
+                 " ORDER BY u",
+             {Row({Value(2), Value(10)}), Row({Value(2), Value(20)})});
+  ExpectRows(with + "SELECT COUNT(*) FROM arrs" + none + unnest + exists,
+             {Row({Value(0)})});
+  ExpectRows(with + "SELECT arrs.id, u FROM arrs" + none +
+                 " LEFT JOIN UNNEST(arrs.arr) AS u",
+             {});
+  // The shared CTE is read again outside the sampled reference.
+  ExpectRows(with + "SELECT q.id, q.u FROM (SELECT arrs.id, u FROM arrs" +
+                 none + unnest + ") q, arrs z",
+             {});
+  // Base and derived tables carry their sample the same way.
+  ExpectRows("SELECT arrs.id, u FROM arrs" + none + unnest, {});
+  ExpectRows("SELECT * FROM arrs" + all + unnest,
+             {Row({Value(1), Value::Array({Value(99)}, "INT64"), Value(99)})});
+  ExpectRows("SELECT arrs.id, u FROM (SELECT * FROM arrs) arrs" + none + unnest,
+             {});
+}
+
+TEST_F(SqlCteUnnestTest, SampledSourcesStaySampledBesideLateral) {
+  const std::string with = "WITH dim AS (SELECT 2 AS d_sk, 5 AS m) ";
+  const std::string none = " TABLESAMPLE BERNOULLI (0 PERCENT)";
+  const std::string all = " TABLESAMPLE BERNOULLI (100 PERCENT)";
+  const std::string from_dim =
+      ", LATERAL (SELECT f.v FROM fact f WHERE f.d_sk = dim.d_sk LIMIT 1) l "
+      "WHERE EXISTS (SELECT 1 FROM dim WHERE dim.d_sk = 2)";
+  const std::string from_fact =
+      ", LATERAL (SELECT dim.m FROM dim WHERE dim.d_sk = f.d_sk LIMIT 1) l";
+
+  ExpectRows(with + "SELECT dim.d_sk, l.v FROM dim" + none + from_dim, {});
+  ExpectRows(with + "SELECT dim.d_sk, l.v FROM dim" + all + from_dim,
+             {Row({Value(2), Value(20)})});
+  ExpectRows(with + "SELECT dim.d_sk, COUNT(l.v) FROM dim" + none + from_dim +
+                 " GROUP BY dim.d_sk",
+             {});
+  ExpectRows(with + "SELECT f.d_sk, l.m FROM fact f" + none + from_fact, {});
+  ExpectRows(with + "SELECT f.d_sk, l.m FROM fact f" + all + from_fact,
+             {Row({Value(2), Value(5)})});
+}
+
+TEST_F(SqlCteUnnestTest, RecursiveCteJoinsUnnest) {
+  // `arrs` hides a base table; `seq` does not.
+  for (const std::string name : {"arrs", "seq"}) {
+    const std::string with =
+        "WITH RECURSIVE " + name +
+        " AS (SELECT 2 AS id, [10, 20] AS arr UNION ALL SELECT id + 1, arr "
+        "FROM " +
+        name + " WHERE id < 3) ";
+    const std::string from =
+        " FROM " + name + ", UNNEST(" + name + ".arr) AS u ";
+
+    ExpectRows(with + "SELECT " + name + ".id, u" + from + "ORDER BY 1, 2",
+               {Row({Value(2), Value(10)}), Row({Value(2), Value(20)}),
+                Row({Value(3), Value(10)}), Row({Value(3), Value(20)})});
+    ExpectRows(with + "SELECT " + name + ".id, SUM(u)" + from +
+                   "GROUP BY 1 ORDER BY 1",
+               {Row({Value(2), Value(30)}), Row({Value(3), Value(30)})});
+    ExpectRows(
+        with + "SELECT ROW_NUMBER() OVER (ORDER BY id, u) AS rn" + from +
+            "ORDER BY rn",
+        {Row({Value(1)}), Row({Value(2)}), Row({Value(3)}), Row({Value(4)})});
+    ExpectRows(with + "SELECT " + name + ".id, l.v FROM " + name +
+                   ", LATERAL (SELECT f.v FROM fact f WHERE f.d_sk = " + name +
+                   ".id LIMIT 1) l",
+               {Row({Value(2), Value(20)})});
+  }
+}
+
 TEST_F(SqlCteShadowingTest, DerivedTablesInsideParenthesizedJoins) {
   const std::string with = "WITH dim AS (SELECT 2 AS d_sk, 5 AS m) ";
   const std::string sub = "(SELECT d_sk, m FROM dim) AS sub ";

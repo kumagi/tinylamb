@@ -235,6 +235,13 @@ views and SQL functions are visited with an empty scope, and a CTE named like a
 table they read is renamed (`dim$with`), because the body is spliced into the
 statement the CTE is visible in. Tests: `SqlCteViewShadowingTest.*`.
 
+`derived_plans` is the single description of a planned FROM source: a CTE
+reference, derived table, or sample is planned once and removed from the
+statement, so every route (including `ExecuteUnnestSelect`) must join the plan
+and not re-read `SelectSource::query`. A parenthesized join keeps its operands
+in `nested_sources`; walk FROM lists with `LeafSources()`.
+Tests: `SqlCteUnnestTest.*`.
+
 CTE execution strategy is decided before the plan is built, in
 `PrepareStatement`, and the order is load-bearing: `InlineSingleUseCtes`
 (non-recursive entry with exactly one reference becomes a derived source, so

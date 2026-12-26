@@ -9721,20 +9721,36 @@ Schema InferUnnestOutputSchema(const SelSrc& source, TxnCtx& ctx) {
 }
 }  // namespace
 
-StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(const SelStmt& select,
-                                                  TxnCtx& ctx,
-                                                  Plan* derived_plan_out) {
+StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(
+    const SelStmt& select, TxnCtx& ctx,
+    const unordered_map<string, Plan>& derived_plans, Plan* derived_plan_out) {
   if (HasSetOps(select)) {
     return StatusError(
         SC::kNotImplemented,
         "set operations are not supported in ExecuteUnnestSelect");
   }
+  // Sources already planned by the caller (CTE references, derived tables and
+  // samples) join as opaque leaves; the statement no longer describes them.
+  const auto planned_source = [&](const SelSrc& src) -> Plan {
+    if (!src.query || src.unnest || src.is_lateral) {
+      return nullptr;
+    }
+    const auto it = derived_plans.find(src.alias);
+    return it != derived_plans.end() ? it->second : nullptr;
+  };
   vector<string> table_relations;
   table_relations.reserve(select.Sources().size());
   unordered_map<string, string> table_aliases;
+  unordered_map<string, Plan> planned_relations;
   for (const SelSrc& src : select.Sources()) {
-    if (src.unnest || src.query || src.table.empty() ||
-        select.IsRecursiveWith(src.table)) {
+    if (src.sample.has_value()) {
+      return StatusError(SC::kNotImplemented,
+                         "TABLESAMPLE on this source is not supported in a "
+                         "query with UNNEST or LATERAL");
+    }
+    const Plan planned = planned_source(src);
+    if (!planned && (src.unnest || src.query || src.table.empty() ||
+                     select.IsRecursiveWith(src.table))) {
       continue;
     }
     if (IsOuterJoinType(src.join_type) || src.from_nested_join ||
@@ -9742,6 +9758,11 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(const SelStmt& select,
       return StatusError(
           SC::kNotImplemented,
           "UNNEST with outer, nested, or USING table join is not supported");
+    }
+    if (planned) {
+      table_relations.push_back(src.alias);
+      planned_relations.emplace(src.alias, planned);
+      continue;
     }
     if (select.WithQueries().contains(src.table)) {
       return StatusError(
@@ -9762,15 +9783,13 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(const SelStmt& select,
       return StatusError(SC::kAmbiguousQuery,
                          "duplicate relation identity: " + rel);
     }
-    const auto ait = table_aliases.find(rel);
-    const string& phys = ait == table_aliases.end() ? rel : ait->second;
     LogicalNodePtr leaf;
-    if (const auto cit = inherited_shared_ctes_.find(phys);
-        cit != inherited_shared_ctes_.end() && cit->second) {
-      leaf = builder.Derived(
-          rel, make_shared<RelationRenamePlan>(cit->second, rel, ""));
+    if (const auto pit = planned_relations.find(rel);
+        pit != planned_relations.end()) {
+      leaf = builder.Derived(rel, pit->second);
     } else {
-      leaf = builder.Scan(rel, phys);
+      const auto ait = table_aliases.find(rel);
+      leaf = builder.Scan(rel, ait == table_aliases.end() ? rel : ait->second);
     }
     current = current ? builder.CrossJoin(std::move(current), std::move(leaf))
                       : std::move(leaf);
@@ -9802,7 +9821,7 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(const SelStmt& select,
           src.alias.empty() ? "unnest" : src.alias, src.offset_alias,
           InferUnnestOutputSchema(src, ctx),
           "unnest_" + to_string(unnest_idx++));
-    } else if (src.query) {
+    } else if (src.query && !planned_source(src)) {
       if (src.from_nested_join || !src.using_columns.empty()) {
         return StatusError(SC::kNotImplemented,
                            "derived source with nested or USING join in UNNEST "
@@ -9856,7 +9875,7 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(const SelStmt& select,
 
   Expr filter_pred = select.WhereClause();
   for (const SelSrc& src : select.Sources()) {
-    if (src.join_condition && !src.query) {
+    if (src.join_condition && (!src.query || planned_source(src))) {
       filter_pred = filter_pred ? BinaryExpressionExp(filter_pred, BO::kAnd,
                                                       src.join_condition)
                                 : src.join_condition;
@@ -10057,6 +10076,11 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(const SelStmt& select,
           if (!src.offset_alias.empty()) {
             add_col(name, src.offset_alias);
           }
+        }
+      } else if (const Plan planned = planned_source(src)) {
+        const Schema& sc = planned->GetSchema();
+        for (size_t i = 0; i < sc.ColumnCount(); ++i) {
+          add_col(src.alias, sc.GetColumn(i).Name().name);
         }
       } else if (select.IsRecursiveWith(src.table)) {
         const string rel = SourceEffectiveName(src);
@@ -12844,9 +12868,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
   };
   // Bind any FROM references to inherited Shared-CTE plans passed from a
   // parent statement (multi-stage CTEs or nested derived tables over CTEs).
-  // Skip when ExecuteUnnestSelect will resolve inherited CTEs directly.
-  if (!inherited_shared_ctes_.empty() && !HasSetOps(sel) && !for_update &&
-      ((!has_unnest && !has_lateral) || unnest_join_needs_relational)) {
+  if (!inherited_shared_ctes_.empty() && !HasSetOps(sel) && !for_update) {
     vector<SelSrc> updated_sources = sel.Sources();
     if (bind_cte_sources(bind_cte_sources, inherited_shared_ctes_,
                          &updated_sources)) {
@@ -13578,6 +13600,24 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       bool changed = false;
       for (SelSrc& s : *srcs) {
         changed |= self(self, &s.nested_sources);
+        // ExecuteUnnestSelect scans base tables itself and cannot sample them.
+        if (s.sample.has_value() && !s.query && !s.table.empty() &&
+            !s.vector_search.has_value() && (has_unnest || has_lateral) &&
+            !unnest_join_needs_relational) {
+          auto scan = make_shared<SelStmt>();
+          SelSrc sampled;
+          sampled.table = s.table;
+          sampled.alias = SourceEffectiveName(s);
+          sampled.sample = std::move(s.sample);
+          s.sample.reset();
+          s.alias = sampled.alias;
+          s.table.clear();
+          scan->SetSelectList(
+              {NamedExpr("*", ColumnValueExp(CN(sampled.alias, "*")))});
+          scan->SetSources({std::move(sampled)});
+          s.query = std::move(scan);
+          changed = true;
+        }
         if (!s.query || s.alias.empty() || !s.table.empty() || s.unnest ||
             s.is_lateral || derived_plans.contains(s.alias)) {
           continue;
@@ -14291,7 +14331,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
   if ((has_unnest || has_lateral || pure_recursive) &&
       !unnest_join_needs_relational && !lateral_or_rec_needs_relational) {
     StatusOr<Executor> unnest_exec =
-        ExecuteUnnestSelect(sel, ctx, derived_plan_out);
+        ExecuteUnnestSelect(sel, ctx, derived_plans, derived_plan_out);
     if (unnest_exec.HasValue()) {
       return unnest_exec;
     }
