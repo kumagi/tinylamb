@@ -25561,4 +25561,110 @@ TEST(JitTest, P12cFusedStarGroupedAggLayoutsNullsAndBail) {
   ASSERT_TRUE(k1);
 }
 
+TEST(JitTest, E16SlotEqHoistsAndGuardsReboundLiterals) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  const ScopedEnvVar sync("TINYLAMB_JIT_SYNC", "1");
+  using K = LambScalar::Kind;
+  using BO = BinaryOperation;
+  using MO = LambScalar::MaskOp;
+  using VT = ValueType;
+  using Agg = JitStageAggKind;
+  // CASE WHEN x < s0 THEN (x + s1) * s2 WHEN x > s3 THEN (x + s4) * s5 ELSE s6
+  // with distinct eq_groups (simulating SqlTemplate ParameterSlots).
+  LambScalar prog;
+  prog.code = {
+      {K::kInput, 0, 0, {}, VT::kInt64},
+      {K::kFrameSlot, 0, 0, {}, VT::kInt64},
+      {K::kBinary, 0, 1, BO::kLessThan, VT::kInt64},
+      LambScalar::Inst::MakeMask(MO::kIsTrue, 2),
+      {K::kFrameSlot, 1, 1, {}, VT::kInt64},
+      {K::kBinary, 0, 4, BO::kAdd, VT::kInt64},
+      {K::kFrameSlot, 2, 2, {}, VT::kInt64},
+      {K::kBinary, 5, 6, BO::kMultiply, VT::kInt64},
+      LambScalar::Inst::MakeMask(MO::kIsNotTrue, 2),
+      {K::kFrameSlot, 3, 3, {}, VT::kInt64},
+      {K::kBinary, 0, 9, BO::kGreaterThan, VT::kInt64},
+      LambScalar::Inst::MakeMask(MO::kIsTrue, 10),
+      {K::kFrameSlot, 4, 4, {}, VT::kInt64},
+      {K::kBinary, 0, 12, BO::kAdd, VT::kInt64},
+      {K::kFrameSlot, 5, 5, {}, VT::kInt64},
+      {K::kBinary, 13, 14, BO::kMultiply, VT::kInt64},
+      LambScalar::Inst::MakeMask(MO::kIsNotTrue, 10),
+      {K::kFrameSlot, 6, 6, {}, VT::kInt64},
+  };
+  prog.masks = {0, 0, 0, 0, 4, 4, 4, 4, 0, 9, 9, 9, 12, 12, 12, 12, 9, 17};
+  prog.code.push_back({K::kSelect,
+                       10,
+                       static_cast<uint32_t>(prog.extra_operands.size()),
+                       {},
+                       VT::kInt64});
+  prog.extra_operands.push_back(15);
+  prog.extra_operands.push_back(17);
+  prog.masks.push_back(9);
+  prog.code.push_back({K::kSelect,
+                       2,
+                       static_cast<uint32_t>(prog.extra_operands.size()),
+                       {},
+                       VT::kInt64});
+  prog.extra_operands.push_back(7);
+  prog.extra_operands.push_back(18);
+  prog.masks.push_back(0);
+  prog.SyncSlotCounts();
+  ASSERT_TRUE(prog.Valid());
+
+  const std::array<int64_t, 7> eq_lits{100, 1, 3, 400, 1, 3, 0};
+  const std::array<int64_t, 7> neq_lits{100, 2, 3, 400, 1, 3, 0};
+  ZoneMap zm;
+  zm.AddIntRange(0, 1000, 64);
+  const std::array<Guard<const ZoneMap*>, 1> zms{Guard<const ZoneMap*>{&zm}};
+  const std::array<StageInputGuards, 1> guards{
+      StageInputGuards{.zone_maps = zms, .frame_literals = eq_lits}};
+  const LambScalar* exprs[] = {&prog};
+  const StageAggBinding aggs[] = {
+      {.spec = {
+           .kind = Agg::kSumInt64, .meta_kind_byte = 1, .needs_count = true},
+       .expr_index = 0}};
+
+  (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
+  IrDumpCapture dump;
+  const auto kern = JitInt64Kernels::CompileReduceStage(aggs, exprs, nullptr,
+                                                        nullptr, guards);
+  ASSERT_TRUE(kern);
+  std::array<int64_t, 64> x{};
+  int64_t expected_sum = 0;
+  for (size_t i = 0; i < x.size(); ++i) {
+    x[i] = static_cast<int64_t>(i * 10);
+    if (x[i] < 100 || x[i] > 400) expected_sum += (x[i] + 1) * 3;
+  }
+  const LambScalar::Input ein_row[] = {{x.data(), nullptr}};
+  const LambScalar::Input* ein[] = {ein_row};
+  const int64_t* elit[] = {eq_lits.data()};
+  const std::array<JitGroupAggSpec, 1> rspecs{aggs[0].spec};
+  const auto rlayout = AggStateLayout::Build(rspecs);
+  std::vector<uint8_t> state(rlayout.record_bytes, 0);
+  JitInt64Kernels::ReduceStageArgs args{.expr_inputs = ein,
+                                        .expr_literals = elit,
+                                        .state_buf = state.data(),
+                                        .count = x.size()};
+  ASSERT_EQ(kern->RunReduceStage(args), x.size());
+  EXPECT_EQ(
+      AggStateLayout::LoadI64(state.data(), rlayout.fields[0].value_offset),
+      expected_sum);
+
+  jit_detail::FlushJitStatsForTest();
+  const auto stats_path =
+      dump.dir / ("jit_stats-" + std::to_string(platform::GetPid()) + ".json");
+  ASSERT_TRUE(std::filesystem::exists(stats_path));
+  std::ifstream ifs(stats_path);
+  const std::string body((std::istreambuf_iterator<char>(ifs)),
+                         std::istreambuf_iterator<char>());
+  EXPECT_EQ(body.find("\"masks_hoisted\":0"), std::string::npos) << body;
+
+  // Rebinding unequal literals on the same handle must refuse execution
+  // (returning UINT64_MAX for exact caller fallback).
+  const int64_t* bad_lit[] = {neq_lits.data()};
+  args.expr_literals = bad_lit;
+  EXPECT_EQ(kern->RunReduceStage(args), UINT64_MAX);
+}
+
 }  // namespace tinylamb

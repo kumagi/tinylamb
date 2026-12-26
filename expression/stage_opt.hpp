@@ -307,7 +307,8 @@ struct StageOptResult {
 // is invalid.
 [[nodiscard]] StageOptStats LowerLambScalarForExec(
     LambScalar& program, const StageOptOptions& options = {},
-    const StageInputGuards* guards = nullptr, bool all_unchecked = false);
+    const StageInputGuards* guards = nullptr, bool all_unchecked = false,
+    std::vector<std::pair<uint32_t, uint32_t>>* required_slot_eqs = nullptr);
 
 // C14: per-input-slot sufficient weakest-precondition bound derived backward
 // from every live checked instruction in a `LambScalar` DAG. Checked in O(1)

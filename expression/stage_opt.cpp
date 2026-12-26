@@ -288,11 +288,11 @@ void RunMaskedGvnAndDce(LambScalar& program, const StageOptOptions& options,
 //     the plain LCA. Fatal/arena instructions never move.
 // Duplicates are matched by a structural value number that ignores masks, so
 // whole nested expressions converge bottom-up in a single pass.
-void HoistAcrossSiblingMasks(LambScalar& program,
-                             const StageOptOptions& options,
-                             const ScalarEditor::Options& ed_opts,
-                             const StageInputGuards* guards, bool all_unchecked,
-                             StageOptStats& stats) {
+void HoistAcrossSiblingMasks(
+    LambScalar& program, const StageOptOptions& options,
+    const ScalarEditor::Options& ed_opts, const StageInputGuards* guards,
+    bool all_unchecked, StageOptStats& stats,
+    std::vector<std::pair<uint32_t, uint32_t>>* required_slot_eqs = nullptr) {
   // Settle any pending GVN/DCE/canonicalization so `ScalarEditor::FromProgram`
   // preserves 1:1 node IDs with `program.code` instead of abandoning E16.
   std::optional<ScalarEditor> ed_opt;
@@ -367,6 +367,8 @@ void HoistAcrossSiblingMasks(LambScalar& program,
   std::vector<uint8_t> subtree_err(n, 0);
   std::vector<std::vector<uint32_t>> defs;  // vn -> editor node IDs.
   std::map<std::vector<uint64_t>, uint32_t> numbering;
+  std::map<std::pair<uint8_t, int64_t>, uint32_t> lit_canon;
+  std::map<uint32_t, uint32_t> canon_of_slot;
   bool has_dup = false;
   for (uint32_t i = 0; i < n; ++i) {
     const Inst& inst = program.code[i];
@@ -394,8 +396,20 @@ void HoistAcrossSiblingMasks(LambScalar& program,
                         ? options.input_columns[inst.lhs]
                         : inst.lhs);
     } else if (inst.kind == Kind::kFrameSlot) {
-      key.push_back((use_eq_group && !is_pinned(inst.lhs)) ? inst.rhs
-                                                           : inst.lhs);
+      uint32_t slot_key =
+          (use_eq_group && !is_pinned(inst.lhs)) ? inst.rhs : inst.lhs;
+      if (required_slot_eqs != nullptr && guards != nullptr &&
+          !is_pinned(inst.lhs) && LambScalar::FixedWidth(inst.type) &&
+          inst.lhs < guards->frame_literals.size()) {
+        const auto [lit_it, lit_fresh] = lit_canon.try_emplace(
+            {static_cast<uint8_t>(inst.type), guards->frame_literals[inst.lhs]},
+            slot_key);
+        if (!lit_fresh && lit_it->second != slot_key) {
+          canon_of_slot.emplace(inst.lhs, lit_it->second);
+          slot_key = lit_it->second;
+        }
+      }
+      key.push_back(slot_key);
     } else if (inst.kind == Kind::kImm || inst.kind == Kind::kCaseLut) {
       const uint32_t at = inst.kind == Kind::kImm ? inst.lhs : inst.rhs;
       const size_t words =
@@ -460,15 +474,15 @@ void HoistAcrossSiblingMasks(LambScalar& program,
       case kLessThan:
         return c == IntRange::kMin
                    ? IntRange::Empty()
-                   : IntRange::Intersect(r, IntRange::Bounded(IntRange::kMin,
-                                                              c - 1));
+                   : IntRange::Intersect(
+                         r, IntRange::Bounded(IntRange::kMin, c - 1));
       case kLessThanEquals:
         return IntRange::Intersect(r, IntRange::Bounded(IntRange::kMin, c));
       case kGreaterThan:
         return c == IntRange::kMax
                    ? IntRange::Empty()
-                   : IntRange::Intersect(r, IntRange::Bounded(c + 1,
-                                                              IntRange::kMax));
+                   : IntRange::Intersect(
+                         r, IntRange::Bounded(c + 1, IntRange::kMax));
       case kGreaterThanEquals:
         return IntRange::Intersect(r, IntRange::Bounded(c, IntRange::kMax));
       default:
@@ -562,11 +576,11 @@ void HoistAcrossSiblingMasks(LambScalar& program,
         program.code[inst.rhs].type == ValueType::kInt64) {
       const auto [lr, lok] = self(self, inst.lhs, mask, depth + 1U);
       const auto [rr, rok] = self(self, inst.rhs, mask, depth + 1U);
-      const auto chk = inst.op == BinaryOperation::kAdd
-                           ? IntRange::Add(lr, rr)
-                           : (inst.op == BinaryOperation::kSubtract
-                                  ? IntRange::Sub(lr, rr)
-                                  : IntRange::Mul(lr, rr));
+      const auto chk =
+          inst.op == BinaryOperation::kAdd
+              ? IntRange::Add(lr, rr)
+              : (inst.op == BinaryOperation::kSubtract ? IntRange::Sub(lr, rr)
+                                                       : IntRange::Mul(lr, rr));
       return {IntRange::FromChecked(chk), lok && rok && chk.overflow_free};
     }
     return {IntRange::Full(), false};
@@ -642,8 +656,8 @@ void HoistAcrossSiblingMasks(LambScalar& program,
         ok = ok &&
              (is_leaf(op) || find_def(vn[op], m) != ScalarEditor::kInvalidId);
       });
-      if (ok && (safe_in_mask(i, m) ||
-                 covers_or_safe(covers_or_safe, i, m, arms))) {
+      if (ok &&
+          (safe_in_mask(i, m) || covers_or_safe(covers_or_safe, i, m, arms))) {
         target = m;
         target_size = arms.size();
       }
@@ -688,15 +702,45 @@ void HoistAcrossSiblingMasks(LambScalar& program,
     if (hid == ScalarEditor::kInvalidId) continue;
     defs[vn[i]].push_back(hid);
     for (const uint32_t g : group) {
-      if (ed.ReplaceAllUsesWith(g, hid)) ++hoisted;
+      if (ed.ReplaceAllUsesWith(g, hid)) {
+        ++hoisted;
+        if (required_slot_eqs != nullptr && !canon_of_slot.empty()) {
+          const auto collect_eqs = [&](const auto& self,
+                                       uint32_t node) -> void {
+            if (node >= n) return;
+            const Inst& ni = program.code[node];
+            if (ni.kind == Kind::kFrameSlot) {
+              if (const auto it = canon_of_slot.find(ni.lhs);
+                  it != canon_of_slot.end()) {
+                required_slot_eqs->emplace_back(std::min(it->second, ni.lhs),
+                                                std::max(it->second, ni.lhs));
+              }
+              return;
+            }
+            program.ForEachOperand(
+                node, [&](uint32_t op, LambScalar::Mask) { self(self, op); });
+          };
+          collect_eqs(collect_eqs, g);
+        }
+      }
     }
   }
-  if (hoisted == 0) return;
+  if (hoisted == 0) {
+    if (required_slot_eqs != nullptr) required_slot_eqs->clear();
+    return;
+  }
   if (auto cand = ed.Commit()) {
     program = std::move(*cand);
     stats.masks_hoisted += hoisted;
     stats.gvn_eliminated += ed.HashConsHits();
     stats.dce_eliminated += ed.LastDceEliminated();
+    if (required_slot_eqs != nullptr && !required_slot_eqs->empty()) {
+      std::ranges::sort(*required_slot_eqs);
+      const auto dup = std::ranges::unique(*required_slot_eqs);
+      required_slot_eqs->erase(dup.begin(), dup.end());
+    }
+  } else if (required_slot_eqs != nullptr) {
+    required_slot_eqs->clear();
   }
 }
 
@@ -2441,10 +2485,10 @@ StageOptStats RewriteLambScalar(LambScalar& program,
   return stats;
 }
 
-StageOptStats LowerLambScalarForExec(LambScalar& program,
-                                     const StageOptOptions& options,
-                                     const StageInputGuards* guards,
-                                     bool all_unchecked) {
+StageOptStats LowerLambScalarForExec(
+    LambScalar& program, const StageOptOptions& options,
+    const StageInputGuards* guards, bool all_unchecked,
+    std::vector<std::pair<uint32_t, uint32_t>>* required_slot_eqs) {
   StageOptStats stats;
   if (!program.Valid()) return stats;
   const LambScalar original = program;
@@ -2871,10 +2915,11 @@ StageOptStats LowerLambScalarForExec(LambScalar& program,
   // 3. E16: 1-shot, never mixed into the shrinking loop above.
   if (!program.masks.empty()) {
     HoistAcrossSiblingMasks(program, options, ed_opts, guards, all_unchecked,
-                            stats);
+                            stats, required_slot_eqs);
   }
   if (!program.Valid()) {
     program = original;
+    if (required_slot_eqs != nullptr) required_slot_eqs->clear();
     return StageOptStats{};
   }
   return stats;
