@@ -770,6 +770,61 @@ std::vector<WithEntry> WithEntries(const Node& with) {
   return entries;
 }
 
+// Definition a call to `lowered` expands. SAFE.<fn> expands <fn>.
+const SqlUdf* FindCalledUdf(const string& lowered) {
+  constexpr SV kSafe = "safe.";
+  const SqlUdf* udf = FindUdf(lowered);
+  return udf == nullptr && lowered.starts_with(kSafe)
+             ? FindUdf(lowered.substr(kSafe.size()))
+             : udf;
+}
+
+// Lowercase name of the relation `node` reads or calls, empty if none.
+string LoweredPath(const Node& node) {
+  const Node* path = node.Child("PathExpression");
+  const auto name = path != nullptr ? Path(*path) : StatusOr<string>("");
+  return name.HasValue() ? Lower(name.Value()) : string();
+}
+
+bool NamesTable(const Node& node) {
+  return node.kind == "TablePathExpression" || node.kind == "TableClause";
+}
+
+// Calls `visit(node, in_definition)` for every node of `root` and of the view
+// and SQL function definitions it expands, directly or through others.
+template <typename Fn>
+void VisitWithDefinitions(const Node& root, const Fn& visit) {
+  const auto* views = FindViewRegistry();
+  std::unordered_set<const Node*> expanded;
+  std::vector<std::pair<const Node*, bool>> pending{{&root, false}};
+  const auto expand = [&](const Node* definition) {
+    if (definition != nullptr && expanded.insert(definition).second) {
+      pending.emplace_back(definition, true);
+    }
+  };
+  while (!pending.empty()) {
+    const auto [node, in_definition] = pending.back();
+    pending.pop_back();
+    visit(*node, in_definition);
+    if (node->kind == "TVF" || node->kind == "FunctionCall") {
+      if (const SqlUdf* udf = FindCalledUdf(LoweredPath(*node))) {
+        expand(udf->body);
+        for (const auto& default_value : udf->default_values) {
+          expand(default_value.get());
+        }
+      }
+    } else if (node->kind == "TablePathExpression" && views != nullptr) {
+      if (const auto view = views->find(LoweredPath(*node));
+          view != views->end()) {
+        expand(view->second.query.get());
+      }
+    }
+    for (const auto& child : node->children) {
+      pending.emplace_back(child.get(), in_definition);
+    }
+  }
+}
+
 // Lowercase names of the tables read inside the views and SQL functions
 // `query` expands, directly or through other definitions.
 StrSet TablesReadByExpandedDefinitions(const Node& query) {
@@ -779,38 +834,11 @@ StrSet TablesReadByExpandedDefinitions(const Node& query) {
       !HasUdfDefinitionsForCurrentScope()) {
     return tables;
   }
-  std::unordered_set<const Node*> expanded;
-  std::vector<std::pair<const Node*, bool>> pending{{&query, false}};
-  while (!pending.empty()) {
-    const auto [node, in_definition] = pending.back();
-    pending.pop_back();
-    const bool is_table = node->kind == "TablePathExpression";
-    if (is_table || node->kind == "TVF" || node->kind == "FunctionCall") {
-      const Node* path = node->Child("PathExpression");
-      const auto name = path != nullptr ? Path(*path) : StatusOr<string>("");
-      const string lowered = name.HasValue() ? Lower(name.Value()) : string();
-      const Node* definition = nullptr;
-      if (!is_table) {
-        const SqlUdf* udf = lowered.empty() ? nullptr : FindUdf(lowered);
-        definition = udf != nullptr ? udf->body : nullptr;
-      } else {
-        if (in_definition && !lowered.empty()) {
-          tables.insert(lowered);
-        }
-        if (views != nullptr) {
-          const auto view = views->find(lowered);
-          definition =
-              view != views->end() ? view->second.query.get() : nullptr;
-        }
-      }
-      if (definition != nullptr && expanded.insert(definition).second) {
-        pending.emplace_back(definition, true);
-      }
+  VisitWithDefinitions(query, [&](const Node& node, bool in_definition) {
+    if (in_definition && NamesTable(node)) {
+      tables.insert(LoweredPath(node));
     }
-    for (const auto& child : node->children) {
-      pending.emplace_back(child.get(), in_definition);
-    }
-  }
+  });
   return tables;
 }
 
@@ -2143,9 +2171,11 @@ bool HasUdfDefinitionsForCurrentScope() {
 }
 
 std::optional<string> FirstSessionLocalUdfReference(const Node& node) {
+  // Names the visitor rewrites before it consults the registry.
   static const StrSet kRewrittenBeforeRegistry = {
-      "ucase",        "lcase",          "median",         "array_transform",
-      "array_filter", "array_includes", "generate_series"};
+      "ucase",          "lcase",          "median",          "safe.ucase",
+      "safe.lcase",     "safe.median",    "array_transform", "array_filter",
+      "array_includes", "generate_series"};
   if (node.kind == "FunctionCall" || node.kind == "TVF") {
     const Node* path =
         node.kind == "TVF"
@@ -2158,7 +2188,7 @@ std::optional<string> FirstSessionLocalUdfReference(const Node& node) {
       if (auto name = Path(*path); name.HasValue()) {
         string lowered = Lower(name.Value());
         if (!kRewrittenBeforeRegistry.contains(lowered) &&
-            FindUdf(lowered) != nullptr) {
+            FindCalledUdf(lowered) != nullptr) {
           return lowered;
         }
       }

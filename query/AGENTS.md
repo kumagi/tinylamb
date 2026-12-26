@@ -235,9 +235,10 @@ that resolves a subquery FROM item against the catalog must check
 Views expand earlier, in the AST visitor, so the visitor tracks WITH scopes
 itself (`CteNameScope`). A visible CTE suppresses the expansion of a view with
 its name; a non-recursive body sees only the entries before it. The bodies of
-views and SQL functions are visited with an empty scope, and a CTE named like a
-table they read is renamed (`dim$with`), because the body is spliced into the
-statement the CTE is visible in. Tests: `SqlCteViewShadowingTest.*`.
+views and SQL functions (`SAFE.` calls and DEFAULT arguments included) are
+visited with an empty scope, and a CTE named like a table they read is renamed
+(`dim$with`), because the body is spliced into the statement the CTE is visible
+in. Tests: `SqlCteViewShadowingTest.*`.
 
 `derived_plans` is the single description of a planned FROM source: a CTE
 reference, derived table, or sample is planned once and removed from the

@@ -655,6 +655,10 @@ class SqlCteShadowingTest : public SqlSubqueryShapesCoverageTest {
     Query("INSERT INTO other_dim VALUES (1, 100), (2, 200)");
     Query("INSERT INTO fact VALUES (1, 10), (2, 20)");
   }
+  void ExpectRows(const std::string& sql, const std::vector<Row>& expected) {
+    SCOPED_TRACE(sql);
+    EXPECT_EQ(Query(sql), expected);
+  }
   // The base table `dim` would select d_sk 1; every CTE below selects 2.
   void ExpectOnlyRow(const std::string& sql, const Row& expected) {
     SCOPED_TRACE(sql);
@@ -811,10 +815,6 @@ class SqlCteUnnestTest : public SqlCteShadowingTest {
     }
     Query("CREATE TABLE arrs (id INT64, arr ARRAY<INT64>)");
     Query("INSERT INTO arrs VALUES (1, [99])");
-  }
-  void ExpectRows(const std::string& sql, const std::vector<Row>& expected) {
-    SCOPED_TRACE(sql);
-    EXPECT_EQ(Query(sql), expected);
   }
 };
 
@@ -1088,6 +1088,51 @@ TEST_F(SqlCteViewShadowingTest, FunctionBodyIgnoresTheCallersCtes) {
   ExpectOnlyRow(
       "WITH dim AS (SELECT 2 AS d_sk) SELECT dim_key(), d_sk FROM dim",
       Row({Value(1), Value(2)}));
+}
+
+TEST_F(SqlCteViewShadowingTest, SafeCallsAndDefaultsIgnoreTheCallersCtes) {
+  Query("CREATE TEMP FUNCTION dim_m() AS ((SELECT MAX(m) FROM dim))");
+  Query(
+      "CREATE TEMP FUNCTION or_dim_m(x INT64 DEFAULT (SELECT MAX(m) FROM dim)) "
+      "AS (x)");
+  Query("CREATE TEMP FUNCTION nested_m() AS (SAFE.dim_m() + or_dim_m())");
+  const std::string with = "WITH dim AS (SELECT 1 AS d_sk, 999 AS m) ";
+
+  ExpectOnlyRow(with +
+                    "SELECT SAFE.dim_m(), Safe.Dim_M(), or_dim_m(), "
+                    "SAFE.or_dim_m(), or_dim_m(7), (SELECT MAX(m) FROM dim)",
+                Row({Value(100), Value(100), Value(100), Value(100), Value(7),
+                     Value(999)}));
+  ExpectOnlyRow(with + "SELECT nested_m(), m FROM dim",
+                Row({Value(200), Value(999)}));
+}
+
+TEST_F(SqlCteViewShadowingTest, PersistentViewsRejectSafeSessionFunctions) {
+  Query("CREATE TEMP FUNCTION dim_m() AS ((SELECT MAX(m) FROM dim))");
+  Query("CREATE TEMP FUNCTION next_key(x INT64) AS (x + 1)");
+  SqlEngine engine(*database_);
+
+  for (const std::string body :
+       {"SELECT SAFE.dim_m() AS x", "SELECT safe.next_key(d_sk) AS x FROM dim",
+        "SELECT x FROM (SELECT SUM(SAFE.NEXT_KEY(d_sk)) AS x FROM dim)"}) {
+    EXPECT_FALSE(
+        engine.Execute(*context_, "CREATE VIEW leaky AS " + body).HasValue())
+        << body;
+  }
+  // SAFE.<builtin> stays allowed.
+  Query("CREATE VIEW no_leak AS SELECT SAFE.ABS(d_sk) AS x FROM dim");
+  ExpectColumn("SELECT x FROM no_leak", "1");
+  // A materialized view over a session function is never known to be fresh.
+  Query("CREATE MATERIALIZED VIEW mv_plain AS SELECT d_sk + 1 AS x FROM dim");
+  Query(
+      "CREATE MATERIALIZED VIEW mv_safe AS "
+      "SELECT SAFE.next_key(d_sk) AS x FROM dim");
+  Query("REFRESH MATERIALIZED VIEW mv_plain");
+  Query("REFRESH MATERIALIZED VIEW mv_safe");
+  EXPECT_TRUE(
+      database_->IsMaterializedViewFresh(*context_, "mv_plain").Value());
+  EXPECT_FALSE(
+      database_->IsMaterializedViewFresh(*context_, "mv_safe").Value());
 }
 
 }  // namespace tinylamb
