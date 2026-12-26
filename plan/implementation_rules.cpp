@@ -12366,8 +12366,20 @@ Alts ImplVectorSearch(const RuleArgs& a) {
               BinaryExpressionExp(dist_col, BinaryOperation::kEquals,
                                   dist_col)),
           exact->GetStats());
-      std::vector<TopNKey> topn_keys{TopNKey{
-          .expression = dist_col, .ascending = true, .nulls_first = false}};
+      // `distance` is strictly NOT NULL (and non-NaN) after the filter above,
+      // so ASC NULLS FIRST (default `ORDER BY distance ASC`) and ASC NULLS LAST
+      // produce identical order. Default to `nulls_first = true` to match SQL
+      // `ORDER BY distance ASC` and honor an explicit `NULLS LAST` request.
+      const bool want_dist_nulls_last =
+          !a.req.ordering.empty() &&
+          IdentifierEquals(a.req.ordering[0].name, "distance") &&
+          (a.req.sort_ascending.empty() || a.req.sort_ascending[0]) &&
+          !a.req.sort_nulls_first.empty() &&
+          a.req.sort_nulls_first[0].has_value() && !*a.req.sort_nulls_first[0];
+      std::vector<TopNKey> topn_keys{
+          TopNKey{.expression = dist_col,
+                  .ascending = true,
+                  .nulls_first = !want_dist_nulls_last}};
       for (size_t i = 0; i < tbl.IndexCount(); ++i) {
         const Index& idx = tbl.GetIndex(i);
         if (idx.IsUnique() && idx.sc_.key_.size() == 1 &&

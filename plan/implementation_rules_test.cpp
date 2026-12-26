@@ -11830,5 +11830,96 @@ TEST_F(ImplementationRulesTest, OrderDfsaRejectsShadowedColumnInsideJoinChild) {
   ASSERT_SUCCESS(tx.Abort());
 }
 
+TEST_F(ImplementationRulesTest,
+       VectorSearchExactMatchesDefaultAscAndNullsLastOrdering) {
+  const std::string sfx = RandomString(8);
+  TransactionContext tx = db_->BeginContext();
+  const std::string tname = "cp17_vec_" + sfx;
+  Column emb_col("emb", ValueType::kBytes);
+  emb_col.SetVectorDimension(3);
+  const Schema sc(tname, {Column("id", ValueType::kInt64,
+                                 Constraint(Constraint::kPrimaryKey)),
+                          emb_col});
+  ASSERT_SUCCESS(db_->CreateTable(tx, sc).GetStatus());
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, tx.GetTable(tname));
+
+  auto st = std::make_shared<TableStatistics>(sc);
+  st->Assign(10,
+             {ColumnStats::FromRawParts(ValueType::kInt64, 10, 0, 10, {}, {},
+                                        {}, {}, 0.0),
+              ColumnStats::FromRawParts(ValueType::kBytes, 10, 0, 10, {}, {},
+                                        {}, {}, 0.0)},
+             1, true);
+  Memo memo;
+  const GroupId gv = memo.Build({tname});
+  auto spec = std::make_shared<cascades::VectorSearchLogicalSpec>();
+  spec->index_name = "idx_vec";
+  spec->vector_column = "emb";
+  spec->vector_col_idx = 1;
+  std::string q_payload;
+  ASSERT_SUCCESS(
+      EncodeVectorPayload(std::vector<float>{1.0F, 0.0F, 0.0F}, &q_payload));
+  spec->query_vector = Value::VectorFromPayload(q_payload);
+  spec->top_k = 5;
+  spec->ef_search = 16;
+  LogicalExpression le{.operation = LogicalOperator::kVectorSearch,
+                       .table = tname,
+                       .vector_search = spec};
+  RuleContext rctx;
+  rctx.tables = {{tname, tbl}};
+  rctx.statistics = {{tname, st}};
+  rctx.effective_dop = 1;
+
+  auto find_exact = [&](const PhysicalProperties& req) -> Plan {
+    for (const auto& alt :
+         FindRule("vector_search").Apply(memo, gv, le, {}, req, rctx)) {
+      if (alt.plan &&
+          alt.plan->ToString().find("VectorSearchExact") != std::string::npos) {
+        return alt.plan;
+      }
+      const PlanBase* p = alt.plan.get();
+      if (p != nullptr && p->NodeKind() == PlanKind::kRelationRename) {
+        const Plan& inner =
+            static_cast<const RelationRenamePlan*>(p)->GetSource();
+        if (inner &&
+            inner->ToString().find("VectorSearchExact") != std::string::npos) {
+          return alt.plan;
+        }
+      }
+    }
+    return nullptr;
+  };
+
+  const Plan exact_default = find_exact(PhysicalProperties{});
+  ASSERT_NE(exact_default, nullptr);
+  EXPECT_TRUE(
+      exact_default->IsOrderedBy({ColumnValueExp("distance")}, {true}, {true}));
+
+  const GroupId gs = memo.EnsureDerivedGroup({tname}, "sort");
+  LogicalExpression sort_asc{
+      .operation = LogicalOperator::kSort,
+      .children = {gv},
+      .target_list = {NamedExpression("distance", ColumnValueExp("distance"))},
+      .sort_ascending = {true},
+      .sort_nulls_first = {true}};
+  const auto sort_alts = FindRule("sort").Apply(
+      memo, gs, sort_asc,
+      {BestPlan{.plan = exact_default, .estimated_rows = 5.0, .group = gv}},
+      PhysicalProperties{}, rctx);
+  ASSERT_EQ(sort_alts.size(), 1U);
+  EXPECT_DOUBLE_EQ(sort_alts[0].local_cost, 0.0);
+
+  PhysicalProperties req_nl;
+  req_nl.ordering = {ColumnName("", "distance")};
+  req_nl.sort_ascending = {true};
+  req_nl.sort_nulls_first = {false};
+  const Plan exact_nl = find_exact(req_nl);
+  ASSERT_NE(exact_nl, nullptr);
+  EXPECT_TRUE(
+      exact_nl->IsOrderedBy({ColumnValueExp("distance")}, {true}, {false}));
+
+  ASSERT_SUCCESS(tx.Abort());
+}
+
 }  // namespace
 }  // namespace tinylamb
