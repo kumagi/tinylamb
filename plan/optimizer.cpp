@@ -2332,14 +2332,25 @@ bool SameDecorr(const DecorrSpec& l, const DecorrSpec& r) {
          rg::equal(l.inner_group_by, r.inner_group_by, SamePrintedExpression);
 }
 
-bool ColNonNull(const ScopeMaps& sc, const Col& col, TransactionContext& ctx) {
+const Column* LookupScopeCol(const ScopeMaps& sc, const Col& col,
+                             TransactionContext& ctx) {
   const auto it = sc.phys_of.find(col.schema);
   if (it == sc.phys_of.end()) {
-    return false;
+    return nullptr;
   }
   const auto tbl = ctx.GetTable(it->second);
-  const Column* c =
-      tbl.HasValue() ? FindBareCol(*tbl.Value(), col.name) : nullptr;
+  return tbl.HasValue() ? FindBareCol(*tbl.Value(), col.name) : nullptr;
+}
+
+bool ColIsCompositeOrUnknown(const ScopeMaps& sc, const Col& col,
+                             TransactionContext& ctx) {
+  const Column* c = LookupScopeCol(sc, col, ctx);
+  return c == nullptr ||
+         rd::OneOf(c->Type(), VT::kStruct, VT::kArray, VT::kNull);
+}
+
+bool ColNonNull(const ScopeMaps& sc, const Col& col, TransactionContext& ctx) {
+  const Column* c = LookupScopeCol(sc, col, ctx);
   return c != nullptr && c->IsNotNull();
 }
 
@@ -2824,7 +2835,14 @@ Opt<DecorrSpec> TryDecorrelate(const Expr& conj, const ScopeMaps& outer_sc,
                          ColumnValueExp(member->second));
   if (spec.kind == AntiJoinKind() &&
       (!ColNonNull(outer_sc, *probe, ctx) ||
-       !ColNonNull(inner_sc, member->second, ctx))) {
+       !ColNonNull(inner_sc, member->second, ctx) ||
+       ColIsCompositeOrUnknown(outer_sc, *probe, ctx) ||
+       ColIsCompositeOrUnknown(inner_sc, member->second, ctx))) {
+    // Non-NULL STRUCT/ARRAY columns can still contain NULL fields/elements
+    // where `=` yields UNKNOWN (e.g. `STRUCT(1) = STRUCT(NULL)`), so never
+    // downgrade composite NOT IN to plain kAnti; keep kNullAwareAnti (which
+    // `NullAwareAntiPredAlwaysTwoValued` preserves and `CanHashMarkNullAware`
+    // routes to exact per-pair 3VL `OocLazyCrossJoinSource`).
     spec.kind = NullAwareAntiJoinKind();
   }
   return spec;

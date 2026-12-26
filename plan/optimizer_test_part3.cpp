@@ -10607,4 +10607,72 @@ TEST_F(OptimizerTest,
   ASSERT_SUCCESS(ctx.PreCommit());
 }
 
+TEST_F(OptimizerTest, TryDecorrelateDoesNotDowngradeNotNullCompositeNotIn) {
+  (void)ExecSqlRows(*rs_,
+                    "CREATE TABLE cp05_a (id INT64 PRIMARY KEY, s STRUCT<x "
+                    "INT64> NOT NULL);");
+  (void)ExecSqlRows(*rs_,
+                    "CREATE TABLE cp05_b (id INT64 PRIMARY KEY, s STRUCT<x "
+                    "INT64> NOT NULL);");
+  (void)ExecSqlRows(*rs_, "INSERT INTO cp05_a VALUES (1, STRUCT(1 AS x));");
+  (void)ExecSqlRows(
+      *rs_, "INSERT INTO cp05_b VALUES (1, STRUCT(CAST(NULL AS INT64) AS x));");
+
+  const auto sel =
+      ExecSqlRows(*rs_,
+                  "SELECT DISTINCT ON (id) id FROM cp05_a "
+                  "WHERE cp05_a.s NOT IN (SELECT cp05_b.s FROM cp05_b);");
+  (void)ExecSqlRows(*rs_,
+                    "DELETE FROM cp05_a "
+                    "WHERE cp05_a.s NOT IN (SELECT cp05_b.s FROM cp05_b);");
+  const auto cnt = ExecSqlRows(*rs_, "SELECT COUNT(*) FROM cp05_a;");
+
+  EXPECT_TRUE(sel.empty());
+  ASSERT_EQ(cnt.size(), 1U);
+  EXPECT_EQ(cnt[0][0], Value(int64_t{1}));
+
+  (void)ExecSqlRows(
+      *rs_,
+      "CREATE TABLE cp05_aa (id INT64 PRIMARY KEY, a ARRAY<INT64> NOT NULL);");
+  (void)ExecSqlRows(
+      *rs_,
+      "CREATE TABLE cp05_bb (id INT64 PRIMARY KEY, a ARRAY<INT64> NOT NULL);");
+  (void)ExecSqlRows(*rs_, "INSERT INTO cp05_aa VALUES (1, [1, 2]);");
+  (void)ExecSqlRows(*rs_, "INSERT INTO cp05_bb VALUES (1, [1, NULL]);");
+
+  const auto arr_sel =
+      ExecSqlRows(*rs_,
+                  "SELECT DISTINCT ON (id) id FROM cp05_aa "
+                  "WHERE cp05_aa.a NOT IN (SELECT cp05_bb.a FROM cp05_bb);");
+  (void)ExecSqlRows(*rs_,
+                    "DELETE FROM cp05_aa "
+                    "WHERE cp05_aa.a NOT IN (SELECT cp05_bb.a FROM cp05_bb);");
+  const auto arr_cnt = ExecSqlRows(*rs_, "SELECT COUNT(*) FROM cp05_aa;");
+
+  EXPECT_TRUE(arr_sel.empty());
+  ASSERT_EQ(arr_cnt.size(), 1U);
+  EXPECT_EQ(arr_cnt[0][0], Value(int64_t{1}));
+
+  // Per SQL 3VL, STRUCT(1, 2) = STRUCT(3, NULL) is FALSE (not UNKNOWN), so
+  // NOT IN succeeds and deletes that row.
+  (void)ExecSqlRows(*rs_,
+                    "CREATE TABLE cp05_pa (id INT64 PRIMARY KEY, "
+                    "s STRUCT<x INT64, y INT64> NOT NULL);");
+  (void)ExecSqlRows(*rs_,
+                    "CREATE TABLE cp05_pb (id INT64 PRIMARY KEY, "
+                    "s STRUCT<x INT64, y INT64> NOT NULL);");
+  (void)ExecSqlRows(*rs_,
+                    "INSERT INTO cp05_pa VALUES (1, STRUCT(1 AS x, 2 AS y));");
+  (void)ExecSqlRows(
+      *rs_,
+      "INSERT INTO cp05_pb VALUES (1, STRUCT(3 AS x, CAST(NULL AS INT64) AS "
+      "y));");
+  (void)ExecSqlRows(*rs_,
+                    "DELETE FROM cp05_pa "
+                    "WHERE cp05_pa.s NOT IN (SELECT cp05_pb.s FROM cp05_pb);");
+  const auto pcnt = ExecSqlRows(*rs_, "SELECT COUNT(*) FROM cp05_pa;");
+  ASSERT_EQ(pcnt.size(), 1U);
+  EXPECT_EQ(pcnt[0][0], Value(int64_t{0}));
+}
+
 }  // namespace tinylamb
