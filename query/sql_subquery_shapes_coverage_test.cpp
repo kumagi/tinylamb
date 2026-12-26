@@ -772,4 +772,23 @@ TEST_F(SqlCteShadowingTest, EveryFromPositionReadsTheCte) {
       Row({Value(1), Value(1)}));
 }
 
+TEST_F(SqlCteShadowingTest, NonRecursiveBodyDoesNotSeeLaterSiblings) {
+  ExpectOnlyRow(
+      "WITH c AS (SELECT d_sk FROM dim), dim AS (SELECT 2 AS d_sk) "
+      "SELECT c.d_sk, dim.d_sk FROM c, dim",
+      Row({Value(1), Value(2)}));
+}
+
+TEST_F(SqlCteShadowingTest, PersistentViewRejectsTempTableBeforeItsCte) {
+  Query("CREATE TEMP TABLE session_only (k INT64)");
+  SqlEngine engine(*database_);
+
+  const auto created = engine.Execute(
+      *context_,
+      "CREATE VIEW leaky AS WITH c AS (SELECT k FROM session_only), "
+      "session_only AS (SELECT 2 AS k) SELECT c.k FROM c, session_only");
+
+  EXPECT_FALSE(created.HasValue());
+}
+
 }  // namespace tinylamb

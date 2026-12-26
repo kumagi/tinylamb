@@ -1885,42 +1885,39 @@ std::optional<string> FirstUnshadowedTableRef(const Node& node,
   if (node.kind == "Query") {
     if (const Node* with = node.Child("WithClause")) {
       const bool recursive = Lower(with->detail).find("recursive") != kNpos;
-      const auto raw_entries = with->Children("WithClauseEntry");
-      std::vector<std::pair<const Node*, string>> entries;
-      entries.reserve(raw_entries.size());
       StrSet newly_added;
       const ScopeExit cleanup([&] {
         for (const string& name : newly_added) {
           shadowed_ctes->erase(name);
         }
       });
-      for (const Node* entry : raw_entries) {
-        string cte_name;
-        if (const Node* aliased = entry->Child("AliasedQuery")) {
-          if (const Node* id = aliased->Child("Identifier")) {
-            if (auto parsed = Identifier(*id); parsed.HasValue()) {
-              cte_name = Lower(parsed.Value());
-            }
+      const auto declare = [&](const Node& entry) {
+        const Node* aliased = entry.Child("AliasedQuery");
+        const Node* id =
+            aliased != nullptr ? aliased->Child("Identifier") : nullptr;
+        if (id == nullptr) {
+          return;
+        }
+        if (auto parsed = Identifier(*id); parsed.HasValue()) {
+          string name = Lower(parsed.Value());
+          if (shadowed_ctes->insert(name).second) {
+            newly_added.insert(std::move(name));
           }
         }
-        if (!cte_name.empty() && shadowed_ctes->insert(cte_name).second) {
-          newly_added.insert(cte_name);
+      };
+      const auto entries = with->Children("WithClauseEntry");
+      if (recursive) {
+        for (const Node* entry : entries) {
+          declare(*entry);
         }
-        entries.emplace_back(entry, std::move(cte_name));
       }
-      for (const auto& [entry, cte_name] : entries) {
-        // Non-recursive CTEs are not visible inside their own definition.
-        const bool unshadow =
-            !recursive && !cte_name.empty() && newly_added.contains(cte_name);
-        if (unshadow) {
-          shadowed_ctes->erase(cte_name);
-        }
-        auto hit = FirstUnshadowedTableRef(*entry, shadowed_ctes, pred);
-        if (unshadow) {
-          shadowed_ctes->insert(cte_name);
-        }
-        if (hit.has_value()) {
+      for (const Node* entry : entries) {
+        if (auto hit = FirstUnshadowedTableRef(*entry, shadowed_ctes, pred)) {
           return hit;
+        }
+        // A non-recursive CTE is visible only after its own definition.
+        if (!recursive) {
+          declare(*entry);
         }
       }
       for (const auto& child : node.children) {

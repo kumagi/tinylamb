@@ -3479,17 +3479,24 @@ class CteNameCanonicalizer {
   // Lowercase name -> spelling in the rewritten statement.
   using Scope = unordered_map<string, string>;
 
+  bool HidesRelation(const string& name) {
+    return ctx_.GetTable(name).HasValue();
+  }
+
   // Returns the scope of `stmt`'s main body and records declared -> new names.
   Scope Enter(const SelStmt& stmt, const Scope& outer, Scope* declared) {
     Scope scope = outer;
     unordered_set<string> seen;
-    for (const auto& [name, _] : stmt.WithQueries()) {
+    for (const string& name : stmt.WithQueryOrder()) {
+      if (declared->contains(name)) {
+        continue;
+      }
       const string lower = AsciiToLower(name);
       string target = name;
-      if (ctx_.GetTable(name).HasValue()) {
+      if (HidesRelation(name)) {
         do {
           target = name + "$cte" + to_string(next_id_++);
-        } while (ctx_.GetTable(target).HasValue());
+        } while (HidesRelation(target));
       }
       if (!seen.insert(lower).second) {
         scope.erase(lower);  // Ambiguous duplicate: keep exact spellings.
@@ -3502,15 +3509,23 @@ class CteNameCanonicalizer {
     return scope;
   }
 
-  // A non-recursive body does not see its own name, only an enclosing one.
+  // A non-recursive body sees the entries before it and the enclosing scope,
+  // never its own name or a later sibling's.
   static Scope BodyScope(const SelStmt& stmt, const string& name,
                          const Scope& inner, const Scope& outer) {
-    Scope scope = inner;
-    if (!stmt.IsRecursiveWith(name)) {
-      const string lower = AsciiToLower(name);
-      scope.erase(lower);
-      if (auto it = outer.find(lower); it != outer.end()) {
-        scope.insert(*it);
+    if (stmt.IsRecursiveWith(name)) {
+      return inner;
+    }
+    Scope scope = outer;
+    for (const string& earlier : stmt.WithQueryOrder()) {
+      if (earlier == name) {
+        break;
+      }
+      const string lower = AsciiToLower(earlier);
+      if (const auto it = inner.find(lower); it != inner.end()) {
+        scope[lower] = it->second;
+      } else {
+        scope.erase(lower);
       }
     }
     return scope;
@@ -3527,12 +3542,13 @@ class CteNameCanonicalizer {
 
   // NOLINTNEXTLINE(misc-no-recursion)
   bool NeedsRewrite(const SelStmt& stmt, const Scope& outer) {
-    Scope declared;
-    const Scope scope = Enter(stmt, outer, &declared);
-    if (rg::any_of(declared,
-                   [](const auto& kv) { return kv.first != kv.second; })) {
+    // Past this check Enter() renames nothing, so Rewrite() numbers from 0.
+    if (rg::any_of(stmt.WithQueryOrder(),
+                   [&](const string& name) { return HidesRelation(name); })) {
       return true;
     }
+    Scope declared;
+    const Scope scope = Enter(stmt, outer, &declared);
     for (const auto& [name, body] : stmt.WithQueries()) {
       if (body && NeedsRewrite(*body, BodyScope(stmt, name, scope, outer))) {
         return true;
