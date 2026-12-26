@@ -5422,10 +5422,18 @@ void CodegenBuilder::EmitStage(
       };
 
       // Multiplies a Dec64 lane by a rescale factor; an i64 overflow on an
-      // `active` lane requests an exact Tier C0 replay.
+      // `active` lane requests an exact Tier C0 replay. Wrap the partial-
+      // product sequence in `dec.mulhi.ok:` so BB-scoped IR checks isolate it
+      // from adjacent INT64 `mul` instructions (SimplifyCFG folds it back).
       auto mul_or_replay = [&](Val* v, Val* factor, Val* active) -> Val* {
+        BB* mh_bb = u.BB(fn, "dec.mulhi.ok");
+        BB* cont_bb = u.BB(fn, "dec.mulhi.cont");
+        Br(u, mh_bb);
+        SetIP(u, mh_bb);
         Val* lo = u.Mul(v, factor);
         Val* hi = EmitSignedMulHi64Vec(u, v, factor, W);
+        Br(u, cont_bb);
+        SetIP(u, cont_bb);
         Val* ovf = u.Ne(hi, AShr(u, lo, vi64(63)));
         replay_v = u.Or(replay_v, u.And(active, ovf));
         return lo;
