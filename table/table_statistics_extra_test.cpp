@@ -7263,4 +7263,53 @@ TEST(StatsV9CollectionTest,
   EXPECT_NEAR(m_ci.EstimateJoinMatches(m_bin), 2500.0, 1e-6);
 }
 
+TEST(StatsV9CollectionTest, NestedUndCiExpressionStatsRangeAndInDedup) {
+  Column ci_c("c", ValueType::kVarChar);
+  ci_c.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const Schema sc("t_expr", {Column("id", ValueType::kInt64), ci_c});
+
+  const Value ci_B =
+      Value::Struct({{"c", Value("B").WithCollation(static_cast<uint8_t>(
+                               Collation::kCaseInsensitive))}});
+  const Value ci_a =
+      Value::Struct({{"c", Value("a").WithCollation(static_cast<uint8_t>(
+                               Collation::kCaseInsensitive))}});
+  const ColumnStats expr_cs = ColumnStats::FromRawParts(
+      ValueType::kStruct, 4000, 0, 2, {}, {{ci_a, 3000}}, {{ci_B, 1000}},
+      {{ci_a, 3000}, {ci_B, 1000}}, 0.0);
+  const Expression struct_c = FunctionCallExp(
+      "__struct_json__",
+      {ConstantValueExp(Value("f1")), ColumnValueExp(ColumnName("t_expr", "c")),
+       ConstantValueExp(Value(int64_t{1}))});
+  const std::optional<std::string> key =
+      TableStatistics::CanonicalizeExpressionKey(sc, struct_c);
+  ASSERT_TRUE(key.has_value());
+  ExpressionStats estats;
+  estats.items.push_back(ExpressionStatItem{
+      .expr_sql = "STRUCT(c)", .canonical_key = *key, .stats = expr_cs});
+  TableStatistics ts(sc);
+  ts.Assign(4000,
+            {ColumnStats(ValueType::kInt64), ColumnStats(ValueType::kVarChar)},
+            /*layout_generation=*/0, /*is_measured=*/true);
+  ts.SetExtendedStats({ExtendedStatEntry{.user_declared = true,
+                                         .stat_name = "s_expr",
+                                         .cols = {1},
+                                         .payload = std::move(estats)}});
+
+  const Expression lit_b = ConstantValueExp(Value::Struct({{"c", Value("b")}}));
+  const Expression lit_B = ConstantValueExp(Value::Struct({{"c", Value("B")}}));
+  EXPECT_NEAR(
+      ts.EstimateSelectivity(
+          sc, And(BinaryExpressionExp(
+                      struct_c, BinaryOperation::kGreaterThanEquals, lit_b),
+                  BinaryExpressionExp(
+                      struct_c, BinaryOperation::kLessThanEquals, lit_B))) *
+          4000.0,
+      1000.0, 1.0);
+  EXPECT_NEAR(
+      ts.EstimateSelectivity(sc, InExpressionExp(struct_c, {lit_B, lit_b})) *
+          4000.0,
+      1000.0, 1.0);
+}
+
 }  // namespace tinylamb

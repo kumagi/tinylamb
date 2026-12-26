@@ -7464,10 +7464,11 @@ std::optional<ExprAtomicPredicate> ExtractExprAtomicPredicate(
     if (!key.has_value()) {
       return std::nullopt;
     }
-    return ExprAtomicPredicate{.canonical_key = std::move(*key),
-                               .stats = es,
-                               .operation = eff_op,
-                               .value = *rhs_val};
+    return ExprAtomicPredicate{
+        .canonical_key = std::move(*key),
+        .stats = es,
+        .operation = eff_op,
+        .value = NormalizeNestedLiteralForStats(*es, *rhs_val)};
   };
   if (auto r = try_side(bin.Left(), bin.Right(), op)) {
     return r;
@@ -7929,9 +7930,14 @@ double EstimateAndPredicate(const TableStatistics& table, const Schema& schema,
               all_const_in = false;
               break;
             }
-            CoercedBound cb = CoerceBound(
-                NormalizePredicateLiteralForColumn(schema, col, *item_val),
-                cs.Type(), is_unsigned, BinaryOperation::kEquals);
+            Value norm_val =
+                NormalizePredicateLiteralForColumn(schema, col, *item_val);
+            if (static_cast<size_t>(col) >= schema.ColumnCount() ||
+                !schema.GetColumn(static_cast<size_t>(col)).HasNestedType()) {
+              norm_val = NormalizeNestedLiteralForStats(cs, norm_val);
+            }
+            CoercedBound cb = CoerceBound(norm_val, cs.Type(), is_unsigned,
+                                          BinaryOperation::kEquals);
             if (cb.kind == CoercedBound::Kind::kUnknown) {
               all_const_in = false;
               break;
@@ -8587,9 +8593,15 @@ double EstimatePredicate(const TableStatistics& table,
         }
         return 0.25;
       }
-      CoercedBound cb = CoerceBound(
-          NormalizePredicateLiteralForColumn(schema, target_col, *item_val),
-          st.Type(), is_unsigned, BinaryOperation::kEquals);
+      Value norm_val =
+          NormalizePredicateLiteralForColumn(schema, target_col, *item_val);
+      if (target_col < 0 ||
+          static_cast<size_t>(target_col) >= schema.ColumnCount() ||
+          !schema.GetColumn(static_cast<size_t>(target_col)).HasNestedType()) {
+        norm_val = NormalizeNestedLiteralForStats(st, norm_val);
+      }
+      CoercedBound cb = CoerceBound(norm_val, st.Type(), is_unsigned,
+                                    BinaryOperation::kEquals);
       if (cb.kind == CoercedBound::Kind::kUnknown) {
         ++unknown_items;
         continue;
@@ -17975,9 +17987,14 @@ void CollectDomainConstraints(const TableStatistics& table,
       if (!item_val.has_value()) {
         return;
       }
-      CoercedBound cb = CoerceBound(
-          NormalizePredicateLiteralForColumn(schema, off, *item_val),
-          st.Type(), is_unsigned, BinaryOperation::kEquals);
+      Value norm_val =
+          NormalizePredicateLiteralForColumn(schema, off, *item_val);
+      if (static_cast<size_t>(off) >= schema.ColumnCount() ||
+          !schema.GetColumn(static_cast<size_t>(off)).HasNestedType()) {
+        norm_val = NormalizeNestedLiteralForStats(st, norm_val);
+      }
+      CoercedBound cb = CoerceBound(norm_val, st.Type(), is_unsigned,
+                                    BinaryOperation::kEquals);
       if (cb.kind == CoercedBound::Kind::kUnknown) {
         return;
       }
