@@ -9943,7 +9943,7 @@ class RepeatedColumnSeparator {
 
   // Returns whether `root` changed.
   StatusOr<bool> Run(SelStmt* root) {
-    if (!HasNamedQuery(*root)) {
+    if (!MayNeedSpelling(*root)) {
       return false;
     }
     const bool changed = Visit(root, {}, nullptr, /*separate=*/false, nullptr);
@@ -9967,11 +9967,15 @@ class RepeatedColumnSeparator {
     string table;
     Columns columns;
     Schema schema;  // Of a base table, for the types of its columns.
+    // A constant UNNEST of structs, planned with the element behind its fields.
+    bool carries_element{false};
 
-    [[nodiscard]] bool Separated() const {
-      return columns && rg::any_of(*columns, [](const OutputColumn& c) {
-               return c.name != c.slot;
-             });
+    // Whether `*` over the planned relation would yield other columns.
+    [[nodiscard]] bool NeedsSpelling() const {
+      return columns && (carries_element ||
+                         rg::any_of(*columns, [](const OutputColumn& c) {
+                           return c.name != c.slot;
+                         }));
     }
   };
   // The FROM relations of a statement in text order, inside those of `outer`.
@@ -9988,21 +9992,23 @@ class RepeatedColumnSeparator {
               }));
     }
   };
+
   // NOLINTNEXTLINE(misc-no-recursion)
-  static bool HasNamedQuery(const SelStmt& stmt) {
+  static bool MayNeedSpelling(const SelStmt& stmt) {
     bool found = !stmt.WithQueries().empty();
     const auto visit_expr = [&](const Expr& e) {
       sr::VisitExpressionQueryNodes(
-          e, [&](const SelStmt* q) { found = found || HasNamedQuery(*q); });
+          e, [&](const SelStmt* q) { found = found || MayNeedSpelling(*q); });
     };
     sr::ForEachSource(stmt.Sources(), [&](const SelSrc& s) {
-      found = found || s.query != nullptr;
+      found = found || s.query != nullptr ||
+              (s.unnest && stmt.Sources().size() > 1);
       visit_expr(s.join_condition);
       visit_expr(s.unnest);
     });
     sr::VisitStatementClauses(stmt, visit_expr);
     for (const auto& branch : stmt.UnionAll()) {
-      found = found || (branch && HasNamedQuery(*branch));
+      found = found || (branch && MayNeedSpelling(*branch));
     }
     return found;
   }
@@ -10177,8 +10183,9 @@ class RepeatedColumnSeparator {
     const vector<Column> fields = DeclaredElementFields(s.unnest, inputs);
     // ExecuteUnnestSelect renames an unnamed UNNEST of structs.
     if (typed && (fields.empty() || !IsUnnamedUnnest(s))) {
-      rel->columns =
-          NamesOf(UnnestStarSchema(s, DependentSourceSchema(s, ctx_), fields));
+      const Schema planned = DependentSourceSchema(s, ctx_);
+      rel->columns = NamesOf(UnnestStarSchema(s, planned, fields));
+      rel->carries_element = rel->columns->size() < planned.ColumnCount();
     }
   }
 
@@ -10314,12 +10321,12 @@ class RepeatedColumnSeparator {
     return out;
   }
 
-  // Spells out the stars that read a separated column, or all of them to
-  // separate the output of `stmt` itself, and reports that output.
+  // Spells out the stars that need it, or all of them to separate the output of
+  // `stmt` itself, and reports that output.
   bool RewriteSelectList(SelStmt* stmt, const Frame& frame, const Star& star,
                          bool merges_columns, bool separate, Columns* out) {
     vector<NamedExpr> spelled, kept;
-    bool known = true, reads_separated = false;
+    bool known = true, needs_spelling = false;
     for (const NamedExpr& item : stmt->SelectList()) {
       const Expr written = UnwrapValueTableStar(item.expression, false);
       if (!IsStarColumn(written)) {
@@ -10354,9 +10361,9 @@ class RepeatedColumnSeparator {
       known &= rg::none_of(*expansion,
                            [](const NamedExpr& c) { return c.name.empty(); });
       if (rg::any_of(frame.relations, [&](const Relation& rel) {
-            return covers(rel) && rel.Separated();
+            return covers(rel) && rel.NeedsSpelling();
           })) {
-        reads_separated = true;
+        needs_spelling = true;
         kept.insert(kept.end(), expansion->begin(), expansion->end());
       } else {
         kept.push_back(item);
@@ -10409,10 +10416,10 @@ class RepeatedColumnSeparator {
         (*out)->push_back({name, name});
       }
     }
-    if (reads_separated) {
+    if (needs_spelling) {
       stmt->SetSelectList(std::move(kept));
     }
-    return reads_separated;
+    return needs_spelling;
   }
 
   bool VisitClauses(SelStmt* stmt, const CteScope& ctes,

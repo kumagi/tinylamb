@@ -1270,6 +1270,19 @@ TEST_F(UnnestStructFieldTest, StarExpandsStructElementsIntoFields) {
       {"SELECT x.* FROM UNNEST([STRUCT(1 AS a, 2 AS b)]) AS x WITH OFFSET o",
        "1,2,0"},
       {"SELECT x.* EXCEPT (a) FROM UNNEST([STRUCT(1 AS a, 2 AS b)]) AS x", "2"},
+      // Joined as a relation of its own.
+      {"SELECT * FROM f LEFT JOIN UNNEST([STRUCT(1 AS a, 2 AS b)]) AS x "
+       "ON x.a = f.id ORDER BY id",
+       "1,1,2;2,NULL,NULL;3,NULL,NULL"},
+      {"SELECT x.*, f.id FROM f RIGHT JOIN UNNEST([STRUCT(1 AS a, 2 AS b)]) "
+       "AS x WITH OFFSET o ON x.a = f.id",
+       "1,2,0,1"},
+      {"SELECT * EXCEPT (arr) FROM f JOIN b USING (id), "
+       "UNNEST([STRUCT(8 AS k, 9 AS w)]) AS x ORDER BY id",
+       "1,8,9;2,8,9"},
+      {"SELECT x.a, x.b FROM f JOIN UNNEST([STRUCT(1 AS id, 2 AS b, 3 AS a)]) "
+       "AS x USING (id)",
+       "3,2"},
       {"SELECT u.* FROM s, UNNEST(s.arr) AS u ORDER BY 1",
        "5,50;10,100;20,200"},
       {"SELECT * EXCEPT (arr) FROM s, UNNEST(s.arr) AS u WITH OFFSET o "
