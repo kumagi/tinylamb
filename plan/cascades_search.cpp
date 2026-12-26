@@ -1641,14 +1641,16 @@ void Memo::EnsureLogicalProperties(GroupId root) {
     return;
   }
   root = FindGroupCompress(root);
-  if (!groups_[root].logical_properties_stale) {
+  if (logical_prop_in_progress_.contains(root) ||
+      !groups_[root].logical_properties_stale) {
     return;
   }
   std::unordered_map<GroupId, uint8_t> state;
   std::vector<std::pair<GroupId, bool>> st{{root, false}};
   while (!st.empty()) {
     const auto [g, queued] = st.back();
-    if (g >= groups_.size() || !groups_[g].logical_properties_stale) {
+    if (g >= groups_.size() || logical_prop_in_progress_.contains(g) ||
+        !groups_[g].logical_properties_stale) {
       st.pop_back();
       continue;
     }
@@ -1671,9 +1673,13 @@ void Memo::EnsureLogicalProperties(GroupId root) {
     st.back().second = true;
     const auto& ex = groups_[g].expressions;
     for (const LE& e : ex) {
-      for (GroupId c : e.children) {
+      for (GroupId raw_c : e.children) {
+        if (raw_c >= groups_.size()) {
+          continue;
+        }
+        const GroupId c = FindGroupCompress(raw_c);
         if (c < groups_.size() && groups_[c].logical_properties_stale &&
-            !state.contains(c)) {
+            !logical_prop_in_progress_.contains(c) && !state.contains(c)) {
           st.emplace_back(c, false);
         }
       }
@@ -7828,9 +7834,40 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
                              (e.operation == LO::kTopN && !e.with_ties)));
         };
         const bool can_use_uncond_lb = ctx.implementation_rules != nullptr;
-        const bool const_sel_may_emit_empty =
-            e.operation == LO::kSelection && e.predicate && *e.predicate &&
-            (*e.predicate)->TouchedColumns().empty();
+        const auto pred_has_const_empty = [](const Expr& pred) -> bool {
+          if (!pred) {
+            return false;
+          }
+          for (const Expr& conj : SplitConjuncts(pred)) {
+            if (!conj || !conj->TouchedColumns().empty()) {
+              continue;
+            }
+            if (conj->Type() == TT::kConstantValue &&
+                !ContainsParameterSlot(conj) &&
+                !conj->AsConstantValue().GetValue().IsNull() &&
+                conj->AsConstantValue().GetValue().Truthy()) {
+              continue;
+            }
+            return true;
+          }
+          return false;
+        };
+        const auto expr_pred_may_emit_empty = [&](const LE& ce) -> bool {
+          if (!ce.predicate || !*ce.predicate) {
+            return false;
+          }
+          const bool can_empty_on_false_pred =
+              ce.operation == LO::kSelection || ce.operation == LO::kSemiJoin ||
+              (ce.operation == LO::kJoin &&
+               (ce.join_type == 0 ||
+                ce.join_type == static_cast<uint8_t>(JoinKind::kSemi))) ||
+              (ce.operation == LO::kApply &&
+               (ce.join_type == static_cast<uint8_t>(JoinKind::kInner) ||
+                ce.join_type == static_cast<uint8_t>(JoinKind::kSemi)));
+          return can_empty_on_false_pred && pred_has_const_empty(*ce.predicate);
+        };
+        const bool const_pred_may_emit_empty =
+            expr_pred_may_emit_empty(e) || pred_has_const_empty(mg.filter);
         const bool is_uncond_blocking_op =
             e.children.size() == 1 &&
             (e.operation == LO::kWindow ||
@@ -7841,23 +7878,23 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
             return false;
           }
           gid = memo_.FindGroup(gid);
+          memo_.EnsureLogicalProperties(gid);
+          gid = memo_.FindGroup(gid);
           const Group& cg = memo_.Get(gid);
           if (cg.logical_properties.is_empty ||
-              (cg.filter && cg.filter->TouchedColumns().empty())) {
+              pred_has_const_empty(cg.filter)) {
             return true;
           }
           if (const auto gc = LookupCachedGroupCardinality(gid);
               gc.has_value() && std::isfinite(gc->rows) && gc->rows <= 0.0) {
             return true;
           }
-          return rg::any_of(cg.expressions, [](const LE& ce) {
+          return rg::any_of(cg.expressions, [&](const LE& ce) {
             return ce.operation == LO::kEmpty ||
                    (ce.operation == LO::kValues && ce.ValuesRows().empty()) ||
                    (ce.operation == LO::kDerivedPlan && ce.derived_plan &&
                     ce.derived_plan->NodeKind() == PlanKind::kEmpty) ||
-                   (ce.operation == LO::kSelection && ce.predicate &&
-                    *ce.predicate &&
-                    (*ce.predicate)->TouchedColumns().empty()) ||
+                   expr_pred_may_emit_empty(ce) ||
                    (ce.operation == LO::kLimit && ce.limit_count.has_value() &&
                     *ce.limit_count == 0);
           });
@@ -7872,7 +7909,8 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
                        [&](GroupId ch) { return group_may_be_empty(ch); });
         const bool startup_prune_safe =
             ctx.implementation_rules != nullptr && !is_empty &&
-            !const_sel_may_emit_empty && !child_may_be_empty &&
+            !mg.logical_properties.is_empty && !const_pred_may_emit_empty &&
+            !child_may_be_empty &&
             !OneOf(e.operation, LO::kLimit, LO::kTopN, LO::kUnionAll,
                    LO::kUnion, LO::kIntersect, LO::kIntersectAll, LO::kExcept,
                    LO::kExceptAll);

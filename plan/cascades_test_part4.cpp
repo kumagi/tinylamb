@@ -13220,4 +13220,233 @@ TEST(CascadesTest, MakeGroupPropKeyShareHardWalksAllLogicalOperators) {
   }
 }
 
+TEST(CascadesTest, StartupPruneSafeSkipsConstJoinPredsAndRefreshesStaleChild) {
+  const Schema lsc("l", {Column("k", ValueType::kInt64)});
+  const Schema rsc("r", {Column("k", ValueType::kInt64)});
+  const Expression one_eq_zero = BinaryExpressionExp(
+      ConstantValueExp(Value(int64_t{1})), BinaryOperation::kEquals,
+      ConstantValueExp(Value(int64_t{0})));
+  const Expression null_pred = ConstantValueExp(Value());
+  const Expression conj_false = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp("l.k"), BinaryOperation::kEquals,
+                          ColumnValueExp("r.k")),
+      BinaryOperation::kAnd, one_eq_zero);
+  const RuleSet empty_rules;
+
+  auto make_base_impl = [&]() {
+    ImplementationRuleSet impl;
+    impl.Add(ImplementationRule(
+        "dummy", Pattern::Op(LogicalOperator::kDummyScan, {}),
+        [&](GroupId, const Memo&, const Bindings&, const LogicalExpression&,
+            const std::vector<BestPlan>&, const PhysicalProperties&,
+            const RuleContext&) -> std::vector<PlanAlternative> {
+          return {PlanAlternative{
+              .plan = std::make_shared<ValuesPlan>(lsc, std::vector<Row>{}),
+              .local_cost = 5.0,
+              .estimated_rows = 10.0,
+              .startup_cost = 5.0,
+              .has_startup_cost = true,
+              .cost_breakdown = {.cpu = 5.0}}};
+        },
+        LogicalOperator::kDummyScan));
+    impl.Add(ImplementationRule(
+        "scan", Pattern::Op(LogicalOperator::kScan, {}),
+        [&](GroupId, const Memo&, const Bindings&, const LogicalExpression& le,
+            const std::vector<BestPlan>&, const PhysicalProperties&,
+            const RuleContext&) -> std::vector<PlanAlternative> {
+          const Schema& sc = le.table == "r" ? rsc : lsc;
+          return {PlanAlternative{
+              .plan = std::make_shared<ValuesPlan>(sc, std::vector<Row>{}),
+              .local_cost = 100.0,
+              .estimated_rows = 1000.0,
+              .startup_cost = 100.0,
+              .has_startup_cost = true,
+              .cost_breakdown = {.seq_io = 100.0}}};
+        },
+        LogicalOperator::kScan));
+    impl.Add(ImplementationRule(
+        "empty", Pattern::Op(LogicalOperator::kEmpty, {Pattern::Any()}),
+        [&](GroupId, const Memo&, const Bindings&, const LogicalExpression&,
+            const std::vector<BestPlan>&, const PhysicalProperties&,
+            const RuleContext&) -> std::vector<PlanAlternative> {
+          return {PlanAlternative{.plan = std::make_shared<EmptyPlan>(rsc),
+                                  .local_cost = 0.0,
+                                  .estimated_rows = 0.0,
+                                  .child_cost_override = 0.0,
+                                  .startup_cost = 0.0,
+                                  .has_startup_cost = true}};
+        },
+        LogicalOperator::kEmpty));
+    impl.Add(ImplementationRule(
+        "proj", Pattern::Op(LogicalOperator::kProjection, {Pattern::Any()}),
+        [&](GroupId, const Memo&, const Bindings&, const LogicalExpression&,
+            const std::vector<BestPlan>& kids, const PhysicalProperties&,
+            const RuleContext&) -> std::vector<PlanAlternative> {
+          if (kids[0].plan->NodeKind() == PlanKind::kEmpty) {
+            return {PlanAlternative{.plan = std::make_shared<EmptyPlan>(rsc),
+                                    .local_cost = 0.0,
+                                    .estimated_rows = 0.0,
+                                    .child_cost_override = 0.0,
+                                    .startup_cost = 0.0,
+                                    .has_startup_cost = true}};
+          }
+          return {PlanAlternative{.plan = kids[0].plan,
+                                  .local_cost = 1.0,
+                                  .estimated_rows = 1000.0}};
+        },
+        LogicalOperator::kProjection));
+    return impl;
+  };
+
+  // 1. Constant FALSE/NULL (or conjunct with 1 = 0) join predicates on kJoin
+  //    and kSemiJoin must not be startup-pruned before emitting 0-cost Empty.
+  for (const LogicalOperator op :
+       {LogicalOperator::kJoin, LogicalOperator::kSemiJoin}) {
+    for (const Expression& pred : {one_eq_zero, null_pred, conj_false}) {
+      Memo memo;
+      memo.SetTableSchemas({{"l", lsc}, {"r", rsc}});
+      (void)memo.Build({"l", "r"});
+      const GroupId gl = memo.EnsureGroup({"l"});
+      const GroupId gr = memo.EnsureGroup({"r"});
+      const GroupId jg = memo.EnsureDerivedGroup({"l", "r"}, "j_const_pred");
+      ASSERT_TRUE(memo.AddExpression(
+          jg, LogicalExpression{.operation = LogicalOperator::kDummyScan,
+                                .output_schema = lsc}));
+      ASSERT_TRUE(memo.AddExpression(
+          jg, LogicalExpression{
+                  .operation = op, .children = {gl, gr}, .predicate = pred}));
+      ImplementationRuleSet impl = make_base_impl();
+      impl.Add(ImplementationRule(
+          "join_empty", Pattern::Op(op, {Pattern::Any(), Pattern::Any()}),
+          [&](GroupId, const Memo&, const Bindings&, const LogicalExpression&,
+              const std::vector<BestPlan>&, const PhysicalProperties&,
+              const RuleContext&) -> std::vector<PlanAlternative> {
+            return {PlanAlternative{.plan = std::make_shared<EmptyPlan>(lsc),
+                                    .local_cost = 0.0,
+                                    .estimated_rows = 0.0,
+                                    .child_cost_override = 0.0,
+                                    .startup_cost = 0.0,
+                                    .has_startup_cost = true}};
+          },
+          op));
+      RuleContext rc;
+      rc.implementation_rules = &impl;
+      PhysicalProperties req;
+      req.limit_hint = 5;
+      SearchEngine engine(std::move(memo), empty_rules);
+      const auto best = engine.Optimize(jg, req, impl, rc);
+      ASSERT_TRUE(best.has_value()) << static_cast<int>(op);
+      EXPECT_EQ(best->plan->NodeKind(), PlanKind::kEmpty)
+          << static_cast<int>(op);
+      EXPECT_DOUBLE_EQ(best->cost, 0.0);
+    }
+  }
+
+  // 2. Stale child wrapper `Projection(r)` invalidated after optimizing `l`
+  //    refreshes its logical properties via EnsureLogicalProperties inside
+  //    `group_may_be_empty` so `Join(l, Projection(r))` still yields EmptyPlan.
+  //    A cyclic self-wrapper on `Projection(r)` also terminates safely.
+  {
+    Memo memo;
+    memo.SetTableSchemas({{"l", lsc}, {"r", rsc}});
+    (void)memo.Build({"l", "r"});
+    const GroupId gl = memo.EnsureGroup({"l"});
+    const GroupId gr_base = memo.EnsureGroup({"r"});
+    const GroupId gr_inner = memo.EnsureDerivedGroup({"r"}, "inner_r");
+    ASSERT_TRUE(memo.AddExpression(
+        gr_inner, LogicalExpression{.operation = LogicalOperator::kLimit,
+                                    .children = {gr_base},
+                                    .limit_count = 100}));
+    const GroupId gr = memo.EnsureDerivedGroup({"r"}, "proj_r");
+    ASSERT_TRUE(memo.AddExpression(
+        gr, LogicalExpression{
+                .operation = LogicalOperator::kProjection,
+                .children = {gr_inner},
+                .target_list = {NamedExpression("k", ColumnValueExp("r.k"))}}));
+    const GroupId gr_cyc = memo.EnsureDerivedGroup({"r"}, "cyc_r");
+    const GroupId jg = memo.EnsureDerivedGroup({"l", "r"}, "j_stale_child");
+    ASSERT_TRUE(memo.AddExpression(
+        jg, LogicalExpression{.operation = LogicalOperator::kDummyScan,
+                              .output_schema = lsc}));
+    ASSERT_TRUE(memo.AddExpression(
+        jg, LogicalExpression{.operation = LogicalOperator::kJoin,
+                              .children = {gl, gr}}));
+
+    bool fired = false;
+    RuleSet rules;
+    rules.Add(Rule(
+        "invalidate_right_empty", Pattern::Op(LogicalOperator::kScan, {}),
+        [&](const Bindings&, Memo& m, GroupId g, const LogicalExpression&) {
+          if (g != gl || fired) {
+            return;
+          }
+          fired = true;
+          EXPECT_TRUE(m.AddExpression(
+              gr_inner, LogicalExpression{.operation = LogicalOperator::kEmpty,
+                                          .children = {gr_base},
+                                          .output_schema = rsc}));
+          // Add a 2-group cycle `gr -> gr_cyc -> gr` to exercise re-entrancy
+          // and cycle guards in EnsureLogicalProperties.
+          EXPECT_TRUE(m.AddExpression(
+              gr_cyc, LogicalExpression{.operation = LogicalOperator::kLimit,
+                                        .children = {gr},
+                                        .limit_count = 100}));
+          EXPECT_TRUE(m.AddExpression(
+              gr, LogicalExpression{.operation = LogicalOperator::kLimit,
+                                    .children = {gr_cyc},
+                                    .limit_count = 100}));
+        }));
+
+    ImplementationRuleSet impl = make_base_impl();
+    impl.Add(ImplementationRule(
+        "lim", Pattern::Op(LogicalOperator::kLimit, {Pattern::Any()}),
+        [&](GroupId, const Memo&, const Bindings&, const LogicalExpression&,
+            const std::vector<BestPlan>& kids, const PhysicalProperties&,
+            const RuleContext&) -> std::vector<PlanAlternative> {
+          if (kids[0].plan->NodeKind() == PlanKind::kEmpty) {
+            return {PlanAlternative{.plan = std::make_shared<EmptyPlan>(rsc),
+                                    .local_cost = 0.0,
+                                    .estimated_rows = 0.0,
+                                    .child_cost_override = 0.0,
+                                    .startup_cost = 0.0,
+                                    .has_startup_cost = true}};
+          }
+          return {PlanAlternative{.plan = kids[0].plan,
+                                  .local_cost = 1.0,
+                                  .estimated_rows = 100.0}};
+        },
+        LogicalOperator::kLimit));
+    impl.Add(ImplementationRule(
+        "join_on_empty_r",
+        Pattern::Op(LogicalOperator::kJoin, {Pattern::Any(), Pattern::Any()}),
+        [&](GroupId, const Memo&, const Bindings&, const LogicalExpression&,
+            const std::vector<BestPlan>& kids, const PhysicalProperties&,
+            const RuleContext&) -> std::vector<PlanAlternative> {
+          if (kids[1].plan->NodeKind() == PlanKind::kEmpty) {
+            return {PlanAlternative{.plan = std::make_shared<EmptyPlan>(lsc),
+                                    .local_cost = 0.0,
+                                    .estimated_rows = 0.0,
+                                    .child_cost_override = 0.0,
+                                    .startup_cost = 0.0,
+                                    .has_startup_cost = true}};
+          }
+          return {PlanAlternative{.plan = kids[0].plan,
+                                  .local_cost = 10.0,
+                                  .estimated_rows = 100.0,
+                                  .cost_breakdown = {.cpu = 10.0}}};
+        },
+        LogicalOperator::kJoin));
+    RuleContext rc;
+    rc.implementation_rules = &impl;
+    PhysicalProperties req;
+    req.limit_hint = 5;
+    SearchEngine engine(std::move(memo), rules);
+    const auto best = engine.Optimize(jg, req, impl, rc);
+    EXPECT_TRUE(fired);
+    ASSERT_TRUE(best.has_value());
+    EXPECT_EQ(best->plan->NodeKind(), PlanKind::kEmpty);
+    EXPECT_DOUBLE_EQ(best->cost, 0.0);
+  }
+}
+
 }  // namespace tinylamb::cascades
