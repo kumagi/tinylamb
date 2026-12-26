@@ -13,6 +13,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "common/constants.hpp"
@@ -1430,6 +1431,30 @@ TEST(ExprExtraTest, StaticCollationMatchesTheRuntimeTagOfTextFunctions) {
     ASSERT_TRUE(value.HasValue()) << name << value.GetStatus();
     EXPECT_EQ(CollationOf(value.Value()), CollationOfExpression(call, schema))
         << name;
+  }
+}
+
+TEST(ExprExtraTest, NullStructFieldsInsideArraysCompareToNull) {
+  const auto array_of = [](Value field) {
+    return ArrayExpressionExp({ConstantValueExp(Value::Struct(
+                                  {{"x", std::move(field)}, {"y", Value(1)}}))},
+                              "")
+        ->Evaluate(Row(), Schema());
+  };
+  const Value typed = array_of(Value(1.0));
+  const Value untyped = array_of(Value());
+
+  for (const BinaryOperation op :
+       {BinaryOperation::kLessThan, BinaryOperation::kLessThanEquals,
+        BinaryOperation::kGreaterThan, BinaryOperation::kGreaterThanEquals,
+        BinaryOperation::kEquals, BinaryOperation::kNotEquals}) {
+    for (const auto& [l, r] :
+         {std::pair{typed, untyped}, {untyped, typed}, {untyped, untyped}}) {
+      const auto got = TryEvaluateBinary(op, l, r);
+
+      ASSERT_TRUE(got.HasValue()) << got.GetStatus();
+      EXPECT_TRUE(got.Value().IsNull()) << l << ToString(op) << r;
+    }
   }
 }
 
