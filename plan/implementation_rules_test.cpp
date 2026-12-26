@@ -10440,13 +10440,18 @@ TEST_F(ImplementationRulesTest,
     const PlanAlternative w_part = eval_win(ord_p);
     const PlanAlternative w_full = eval_win(ord_po);
     const PlanAlternative w_desc = eval_win(ord_po_desc);
-    EXPECT_LT(w_full.local_cost, w_part.local_cost);
+    // OocWindowSink streams per contiguous partition when raw provided_order
+    // covers the shared PARTITION BY, but has no input_fully_ordered sort-skip
+    // path, so (p, o ASC) and (p, o DESC) match (p ASC) without a phantom O(N)
+    // discount.
+    EXPECT_DOUBLE_EQ(w_full.local_cost, w_part.local_cost);
     EXPECT_LT(w_part.local_cost, w_unord.local_cost);
     EXPECT_LT(w_part.cost_breakdown.spill_io, w_unord.cost_breakdown.spill_io);
-    // DESC order on `o` still covers partition `p`, not full (p, o ASC).
     EXPECT_DOUBLE_EQ(w_desc.local_cost, w_part.local_cost);
 
-    // OrderDfsa constant `p = 1` turns `ord_o` into full (p, o ASC).
+    // CoversPartition checks raw provided_order only (no OrderDfsa), so
+    // `p = 1` with raw order `(o ASC)` must NOT claim partition-stream
+    // discounts.
     const Expression p_eq_1 = BinaryExpressionExp(
         ColumnValueExp(ColumnName(ta, "p")), BinaryOperation::kEquals,
         ConstantValueExp(Value(int64_t{1})));
@@ -10463,7 +10468,58 @@ TEST_F(ImplementationRulesTest,
         PhysicalProperties{}, rctx);
     ASSERT_EQ(w_const_alts.size(), 1U);
     EXPECT_DOUBLE_EQ(w_const_alts[0].cost_breakdown.cpu,
-                     w_full.cost_breakdown.cpu);
+                     w_unord.cost_breakdown.cpu);
+    EXPECT_DOUBLE_EQ(w_const_alts[0].cost_breakdown.spill_io,
+                     w_unord.cost_breakdown.spill_io);
+
+    // Empty PARTITION BY (`OVER (ORDER BY o)`) cannot enter
+    // partition_stream_mode_, so ordered `o` gets no phantom O(N) discount.
+    auto wf_nopart = std::make_shared<WindowFunctionCallExpression>();
+    wf_nopart->function = "ROW_NUMBER";
+    wf_nopart->order_by = wf->order_by;
+    LogicalExpression win_np{
+        .operation = LogicalOperator::kWindow,
+        .children = {ga},
+        .target_list = {NamedExpression("rn", Expression(wf_nopart))}};
+    const auto np_unord = win_rule.Apply(
+        memo, gw, win_np,
+        {BestPlan{.plan = unord, .estimated_rows = 20000.0, .group = ga}},
+        PhysicalProperties{}, rctx);
+    const auto np_ord = win_rule.Apply(
+        memo, gw, win_np,
+        {BestPlan{.plan = ord_o, .estimated_rows = 20000.0, .group = ga}},
+        PhysicalProperties{}, rctx);
+    ASSERT_EQ(np_unord.size(), 1U);
+    ASSERT_EQ(np_ord.size(), 1U);
+    EXPECT_DOUBLE_EQ(np_ord[0].local_cost, np_unord[0].local_cost);
+
+    // Unordered partition aggregate `SUM(id) OVER (PARTITION BY p)` skips
+    // sorting once raw order covers `p`.
+    auto wf_part_only = std::make_shared<WindowFunctionCallExpression>();
+    wf_part_only->function = "SUM";
+    wf_part_only->args = {ColumnValueExp(ColumnName(ta, "id"))};
+    wf_part_only->partition_by = {ColumnValueExp(ColumnName(ta, "p"))};
+    LogicalExpression win_po_le{
+        .operation = LogicalOperator::kWindow,
+        .children = {ga},
+        .target_list = {NamedExpression("s", Expression(wf_part_only))}};
+    const auto po_unord = win_rule.Apply(
+        memo, gw, win_po_le,
+        {BestPlan{.plan = unord, .estimated_rows = 20000.0, .group = ga}},
+        PhysicalProperties{}, rctx);
+    const auto po_ord = win_rule.Apply(
+        memo, gw, win_po_le,
+        {BestPlan{.plan = ord_p, .estimated_rows = 20000.0, .group = ga}},
+        PhysicalProperties{}, rctx);
+    ASSERT_EQ(po_unord.size(), 1U);
+    ASSERT_EQ(po_ord.size(), 1U);
+    EXPECT_LT(po_ord[0].cost_breakdown.cpu, w_part.cost_breakdown.cpu);
+    EXPECT_LT(po_ord[0].local_cost, po_unord[0].local_cost);
+
+    // Shared CTE barrier clears provided_order in AnalyzeOrder, so no discount.
+    auto shared_ord_p = std::make_shared<RelationRenamePlan>(ord_p, ta, "");
+    shared_ord_p->SetSharedCte(true);
+    EXPECT_DOUBLE_EQ(eval_win(shared_ord_p).local_cost, w_unord.local_cost);
   }
 
   // 3. MakeGroupPropKey shares hard-order cache entries via `red_s` for

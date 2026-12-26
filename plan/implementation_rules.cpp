@@ -11704,12 +11704,7 @@ Alts ImplWindow(const RuleArgs& a) {
   struct WindowSortSpec {
     Exprs part_exprs;
     std::vector<Collation> part_colls;
-    Exprs full_exprs;
-    Bools full_asc_part;
-    Bools full_desc_part;
-    OptBools full_nf_asc_part;
-    OptBools full_nf_desc_part;
-    std::vector<Collation> full_colls;
+    bool has_order_by{false};
   };
   StrSet sort_specs;
   std::vector<WindowSortSpec> unique_specs;
@@ -11750,34 +11745,13 @@ Alts ImplWindow(const RuleArgs& a) {
     }
     WindowSortSpec spec;
     const size_t np = wf.partition_by.size();
-    const size_t no = wf.order_by.size();
     spec.part_exprs.reserve(np);
     spec.part_colls.reserve(np);
-    spec.full_exprs.reserve(np + no);
-    spec.full_asc_part.reserve(np + no);
-    spec.full_desc_part.reserve(np + no);
-    spec.full_nf_asc_part.reserve(np + no);
-    spec.full_nf_desc_part.reserve(np + no);
-    spec.full_colls.reserve(np + no);
+    spec.has_order_by = !wf.order_by.empty();
     for (const Expr& pe : wf.partition_by) {
       const Collation kc = CollationOfExpression(pe, csc);
       spec.part_exprs.push_back(pe);
       spec.part_colls.push_back(kc);
-      spec.full_exprs.push_back(pe);
-      spec.full_asc_part.push_back(true);
-      spec.full_desc_part.push_back(false);
-      spec.full_nf_asc_part.push_back(true);
-      spec.full_nf_desc_part.push_back(false);
-      spec.full_colls.push_back(kc);
-    }
-    for (const auto& ob : wf.order_by) {
-      const Collation kc = CollationOfExpression(ob.expression, csc);
-      spec.full_exprs.push_back(ob.expression);
-      spec.full_asc_part.push_back(ob.ascending);
-      spec.full_desc_part.push_back(ob.ascending);
-      spec.full_nf_asc_part.push_back(ob.nulls_first);
-      spec.full_nf_desc_part.push_back(ob.nulls_first);
-      spec.full_colls.push_back(kc);
     }
     unique_specs.push_back(std::move(spec));
   }
@@ -11820,62 +11794,130 @@ Alts ImplWindow(const RuleArgs& a) {
     cmp_cost = rows * 0.5 * wscale;
     mem_bw = rows * 0.5 * wscale;
   } else {
-    const GroupId child_gid = ResolveChildGroup(a.m, a.ch[0], a.le, 0);
     const Plan& child_plan = a.ch[0].plan;
-    const auto part_satisfied = [&](const WindowSortSpec& spec) -> bool {
-      if (spec.part_exprs.empty()) {
+    // Match `HighProgram::AnalyzeOrder` / `CoversPartition` and `ImportOrder`
+    // plus `OocWindowSink::Init`: `partition_stream_mode_` requires a single
+    // non-empty shared PARTITION BY covered as a leading permutation of the
+    // child's raw `provided_order` (no OrderDfsa constant/EC/FD inference, and
+    // no `shared_cte` barrier). `OocWindowSink` has no `input_fully_ordered`
+    // sort-skip path, so ordered partitions still pay O(N log(N/P)) per spec.
+    const auto raw_covers_partition = [&](const WindowSortSpec& spec) -> bool {
+      const size_t np = spec.part_exprs.size();
+      if (!child_plan || child_plan->NodeKind() == PlanKind::kEmpty ||
+          np == 0 || np > lowering_admission::kMaxImportedOrderKeys) {
         return false;
       }
-      const size_t np = spec.part_exprs.size();
-      return OrderSatisfiedWithDfsa(
-                 &a.m, child_gid, child_plan, spec.part_exprs, Bools(np, true),
-                 OptBools(np, true), &spec.part_colls, nullptr, &a.ctx) ||
-             OrderSatisfiedWithDfsa(
-                 &a.m, child_gid, child_plan, spec.part_exprs, Bools(np, false),
-                 OptBools(np, false), &spec.part_colls, nullptr, &a.ctx);
+      for (const PlanBase* cur = child_plan.get(); cur != nullptr;) {
+        const PlanKind pk = cur->NodeKind();
+        if (pk == PlanKind::kRelationRename) {
+          const auto* rr = static_cast<const RelationRenamePlan*>(cur);
+          if (rr->IsSharedCte()) {
+            return false;
+          }
+          cur = rr->GetSource().get();
+        } else if (pk == PlanKind::kSelection) {
+          cur = static_cast<const SelectionPlan*>(cur)->Src().get();
+        } else if (pk == PlanKind::kLimit) {
+          cur = static_cast<const LimitPlan*>(cur)->Src().get();
+        } else {
+          break;
+        }
+      }
+      std::vector<size_t> slots;
+      std::vector<Collation> want_colls;
+      slots.reserve(np);
+      want_colls.reserve(np);
+      for (size_t i = 0; i < np; ++i) {
+        const Expr& pe = spec.part_exprs[i];
+        if (!pe || !IsCol(pe) || ContainsParameterSlot(pe)) {
+          return false;
+        }
+        const int off = ResolveResidualCol(csc, AsCol(pe));
+        if (off < 0 || ToSz(off) >= csc.ColumnCount()) {
+          return false;
+        }
+        const size_t slot = ToSz(off);
+        const Column& col = csc.GetColumn(slot);
+        if (csc.Offset(col.Name()) != off ||
+            rg::find(slots, slot) != slots.end()) {
+          return false;
+        }
+        const bool ci =
+            CollationOf(col.GetCollation()) == Collation::kCaseInsensitive ||
+            (i < spec.part_colls.size() &&
+             spec.part_colls[i] == Collation::kCaseInsensitive);
+        slots.push_back(slot);
+        want_colls.push_back(ci ? Collation::kCaseInsensitive
+                                : Collation::kNone);
+      }
+      std::vector<uint8_t> used(np, 0);
+      Exprs prefix;
+      Bools asc;
+      std::vector<Collation> pcolls;
+      prefix.reserve(np);
+      asc.reserve(np);
+      pcolls.reserve(np);
+      for (size_t step = 0; step < np; ++step) {
+        bool matched = false;
+        for (size_t j = 0; j < np; ++j) {
+          if (used[j] != 0) {
+            continue;
+          }
+          prefix.push_back(ColumnValueExp(csc.GetColumn(slots[j]).Name()));
+          pcolls.push_back(want_colls[j]);
+          asc.push_back(true);
+          bool ok = child_plan->IsOrderedBy(prefix, asc);
+          if (!ok) {
+            asc.back() = false;
+            ok = child_plan->IsOrderedBy(prefix, asc);
+          }
+          if (ok && SatisfiesExprsCollation(child_plan, prefix, &pcolls)) {
+            used[j] = 1;
+            matched = true;
+            break;
+          }
+          prefix.pop_back();
+          pcolls.pop_back();
+          asc.pop_back();
+        }
+        if (!matched) {
+          return false;
+        }
+      }
+      return true;
     };
-    bool shared_part_covered = false;
+    const bool partition_stream_mode = all_share_partition &&
+                                       !unique_specs.empty() &&
+                                       raw_covers_partition(unique_specs[0]);
+    const double shared_parts =
+        partition_stream_mode
+            ? std::max(1.0,
+                       std::min(std::max(1.0, rows),
+                                EstimateDistinctRows(
+                                    child_plan, unique_specs[0].part_exprs)))
+            : 1.0;
+    const double per_part = std::max(1.0, rows / shared_parts);
     mem_bw = rows * cost_model::kDefaultWeights.seq_row_scan * wscale * 0.5;
     for (const WindowSortSpec& spec : unique_specs) {
-      const bool full_ok =
-          OrderSatisfiedWithDfsa(&a.m, child_gid, child_plan, spec.full_exprs,
-                                 spec.full_asc_part, spec.full_nf_asc_part,
-                                 &spec.full_colls, nullptr, &a.ctx) ||
-          (!spec.part_exprs.empty() &&
-           OrderSatisfiedWithDfsa(&a.m, child_gid, child_plan, spec.full_exprs,
-                                  spec.full_desc_part, spec.full_nf_desc_part,
-                                  &spec.full_colls, nullptr, &a.ctx));
-      if (full_ok) {
-        cmp_cost += rows * cost_model::kDefaultWeights.sort_compare * wscale;
-        if (!spec.part_exprs.empty()) {
-          shared_part_covered = true;
+      if (partition_stream_mode) {
+        if (!spec.has_order_by) {
+          cmp_cost += rows * cost_model::kDefaultWeights.sort_compare * wscale;
+        } else {
+          cmp_cost += rows * std::log2(std::max(2.0, per_part)) *
+                      cost_model::kDefaultWeights.sort_compare * wscale;
+          mem_bw +=
+              rows * cost_model::kDefaultWeights.seq_row_scan * wscale * 0.25;
         }
-      } else if (part_satisfied(spec)) {
-        shared_part_covered = true;
-        const double parts = std::max(
-            1.0, std::min(std::max(1.0, rows),
-                          EstimateDistinctRows(child_plan, spec.part_exprs)));
-        const double per_part = std::max(1.0, rows / parts);
-        cmp_cost += rows * std::log2(std::max(2.0, per_part)) *
-                    cost_model::kDefaultWeights.sort_compare * wscale;
-        mem_bw +=
-            rows * cost_model::kDefaultWeights.seq_row_scan * wscale * 0.25;
       } else {
         cmp_cost += SortCmpCost(rows) * wscale;
         mem_bw +=
             rows * cost_model::kDefaultWeights.seq_row_scan * wscale * 0.5;
       }
     }
-    if (pol.memory_budget_bytes > 0 && all_share_partition &&
-        shared_part_covered && !unique_specs.empty()) {
+    if (pol.memory_budget_bytes > 0 && partition_stream_mode) {
       // Matches OocWindowSink::partition_stream_mode_: evaluates one
       // contiguous partition at a time instead of buffering all rows at once.
-      const double parts =
-          std::max(1.0, std::min(std::max(1.0, rows),
-                                 EstimateDistinctRows(
-                                     child_plan, unique_specs[0].part_exprs)));
-      const double per_part = std::max(1.0, rows / parts);
-      spill = std::min(spill, parts * SpillStreamCost(per_part, pol));
+      spill = std::min(spill, shared_parts * SpillStreamCost(per_part, pol));
     }
   }
   const double total = cmp_cost + mem_bw + spill;
