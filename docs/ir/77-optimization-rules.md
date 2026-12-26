@@ -117,7 +117,7 @@ Tier L の領域はタイル、ガード、マスク分岐、一時バッファ�
 | 新規（12-22） | 41 | 2026-12-22 統合改訂で各接頭辞の末尾番号から追加（既存 ID の再利用 0） |
 | **合計** | **127** | 軸 1: 21 / 軸 2: 13 / 軸 3: 38 / 軸 4: 11 / 軸 5: 20 / 軸 6: 11 / 軸 7: 13 |
 
-**実態集計（2026-12-26 `opt/unified-v3` Wave 7 Phase 7.1 `b0030b2fd` 時点、`check_rule_reachability.py --check-doc --strict-stale` 照合済み、127 原子規則）**: `実SQL発火済`: **9**（`C12, R1, R2, R3, R4a, R5, R7a, R7b, R11`；別途 `legacy_markers` に `L12_explain=4`, `stage_opt_fused=61`, `stage_opt_in_range=1`, `stage_opt_unchecked=3`, `jit_group_agg=356`, `lamb_agg_fused=141`, `lamb_dict_jit=314`, `lamb_for_jit=570` 等） / `部分`: **118** / `未接続`: **0** / `未着手`: **0**。`check_wiring.py --strict-stale --phase 5`: **0 allowlisted**（21 headers / 1,180 symbols）。
+**実態集計（2026-12-26 `opt/unified-v3` Wave 7 gate `875d15fed` 時点、`check_rule_reachability.py --check-doc --strict-stale` 照合済み、127 原子規則）**: `実SQL発火済`: **9**（`C12, R1, R2, R3, R4a, R5, R7a, R7b, R11`；別途 `legacy_markers` に `L12_explain=4`, `stage_opt_fused=61`, `stage_opt_in_range=1`, `stage_opt_unchecked=3`, `jit_group_agg=356`, `lamb_agg_fused=258`（`--jit-dump-dir` なし時は `141`）, `lamb_dict_jit=334`（同 `314`）, `lamb_for_jit=570` 等） / `部分`: **118** / `未接続`: **0** / `未着手`: **0**。`check_wiring.py --strict-stale --phase 5`: **0 allowlisted**（21 headers / 1,189 symbols）。
 
 ### 4.0 接頭辞別 ID 索引と分割済み親 ID（永久予約）
 

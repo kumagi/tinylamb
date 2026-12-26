@@ -6,6 +6,68 @@
 > paid down, so run the script directly before quoting a current number; a
 > difference from an older section is expected, not a regression.
 
+## 2026-12-26 — Wave 7 gate (`9a97cd1ae` / `fe4e996d0` / `dad9fe654` → `875d15fed`, offline `koguma`)
+
+Quiet 4-way paired A/B on `koguma` (48C Intel Xeon @ 2.60 GHz, JIT `target-cpu="icelake-server"`
+with AVX-512, `RelWithDebInfo` `-O2 -g -DNDEBUG`, `clang-23`, `LLVM 23.1.6`,
+`TINYLAMB_ENABLE_LLVM_JIT=ON`, fresh DB files per binary) comparing `9a97cd1ae` (`g6-base`),
+`fe4e996d0` (`w4-gate-pass`), and `dad9fe654` (`w6-gate-pass`) against Wave 7 (`875d15fed`,
+tagged `w7-gate-pass` with this docs commit — **54** code commits over `w6-gate-pass`, **96**
+over `w5-gate-pass`, **119** over `w4-gate-pass`, **275** over `g6-base`).
+
+Wave 7 delivered all 7 tracks across Phase 7.1, 7.2a, and 7.2b plus 4 Gate W7 integrator fixes:
+- **JIT decomposition & quality**: `EmitRegion` walker unifying scalar/SIMD/reduce/encoded/grouped-agg/probe/codec/window/sort/IN-list cores (`expression/jit.cpp` `34,579 → 32,410` lines, **`-2,169` LOC vs `w6`**), `E16` `HoistAcrossSiblingMasks`, `L5a` cache-aware tile sizing, row-invariant filter dead-loop fix (`dead_loops 1 → 0`, `JIT_TEST_PREEXISTING_DEAD_SCALAR_LOOPS` ratcheted to `0`), `RecordStageOpt` + Tier A/SIMD dense path + fused SIMD conjunct prefix in `EmitEncodedStage`, `!alias.scope` on all `HtProbe` & `Window` kernels, composite-key `HtProbe` (`u128`/multi-col `INT64`/dict-code) + `kDirectRing=2` sentinel, compiled `DOUBLE` `ExactF64Sum`/`TwoSum` and `MIN`/`MAX` DABA window kernels, and `P2-2` unboxed `kDec64` SIMD outputs + `GroupedAggStage` SUM/AVG (eliminating all NUMERIC `ptrtoint`s).
+- **Stage fusion & pipeline core**: `P1-2(b)` fused `Map -> KeyHash/DenseUpsert -> GroupAgg`, `P1-2(c)` fused `Star HtProbe -> Map -> GroupAgg` without `JoinOutput`, `P1-2(d)` columnar `RankingTopKState::ColumnStore`, `R17` unordered full-row `OocDistinctSink` unified onto zero-agg `OocGroupAggSink`, `L16` direct `GroupAgg::Finalize -> TopN`, `R16` `AggFinalizeBoundPrune` (`HAVING` bounds + `SharedLeadFence`), `R13`/`R14`/`R15` existence filter / Word64 mark mask / strict-error-guarded empty bypass, `S9` two-level Word64 short-circuit & `S10` adaptive predicate/RF ordering, `C10`/`C12` counters (`lamb:C12` promoted to `実SQL発火済`), 4-slot per-layout `BindEncoded` cache + FastLanes 1024-row tile alignment, `L1a` uncompressed `ObservedStateBytes`, and `W6-8` `WindowPlan::RankingLimitSlot()` import.
+- **Gate W7 fixes**: `2dfab7c36` evaluates decorrelated `EXISTS`/`NOT EXISTS`/`IN` applies before query-bearing or potentially throwing residual `root_sel_pred` conjuncts (unmasked by `R13` strict probe-side error preservation, and also fixing the latent non-matching-row error on `w6`); `b8a65b66a` updates `HavingKeepsItsPipelineSelection` for `R16` advisory finalize-time `having=` while keeping Stage 1 `Selection`; `b4bf47cab` accepts `P1-2(b)` `fused_map_group_agg_batches` in `HighProgramTest.SelectedReductionMixesPhysicalAndComputedOperands`; `875d15fed` exempts `kDec64` SIMD partial-product `mul` from `_has_stage_opt_candidate` (leaving `_NUMERIC_IR_RE` untouched) and refreshes `EmitEncodedStage` note wording.
+- **Production C/C++ diff** (`.hpp`/`.cpp`, excluding tests/fuzzers/benchmarks/`tools/`/`cloud/`):
+  `w6-gate-pass..875d15fed`: `20 files, +20,686 / -15,619`; `g6-base..875d15fed`: `111 files, +74,488 / -17,730`.
+- **`check_wiring.py --strict-stale --phase 5`**: PASS (**`0` allowlisted** across 21 headers / 1,189 symbols).
+
+### Binary SHA-256 prefixes (12 hex)
+
+| Binary | `g6-base` (`9a97cd1ae`) | `w4` (`fe4e996d0`) | `w6` (`dad9fe654`) | `w7` (`875d15fed`) |
+|---|---|---|---|---|
+| `tinylamb` | `c1c80489a631` | `5592603a8e72` | `da090385822e` | `23c875e85fe7` |
+| `tinylamb_tpcds_benchmark` | `76b88b2702ae` | `4e30b9a289c8` | `2400c52584c6` | `6cf1a0e1c08f` |
+| `tinylamb_tpcds_compare` | `72e6a960fdc0` | `94dd943127b4` | `15cdedb69a16` | `b8e608efbade` |
+| `tinylamb_ooc_baseline_measure` | n/a | `b8aac2b0e22f` | `1f38eba9d31e` | `e7d2778258a4` |
+| `jit_test` | n/a | `6f3d9929835a` | `4dc0cd3a030c` | `b0d10537f218` |
+
+### Paired `roadmap_bench.py` A/B (apples-to-apples, 0/94 TPC-DS row diffs)
+
+Settings: `--threads 1,8 --session-rows 500000 --sql-rows 100000 --tpcds-scale 1 --tpcds-runs 3 --ooc-spill-budgets 32M,64M --ooc-spill-rows 50000 --ooc-spill-threads 8` (`g6-base` snapshot lacks `tinylamb_ooc_baseline_measure`, so `ooc_spill` compares `w4`/`w6`/`w7`). Ratios are `cand / base` (`< 1.00x` is faster).
+
+| Lane | `w7` absolute | vs `g6-base` (`9a97cd1ae`) | vs `w4` (`fe4e996d0`) | vs `w6` (`dad9fe654`) |
+|---|---|---|---|---|
+| `sql_session@1T` (500k) | `gm 13.848 ms` (`tot 135.01 ms`, RSS `186.04 MiB`) | **`gm 0.87x`** (`sum 1.00x`, `4/6`) | **`gm 0.88x`** (`sum 1.02x`, `4/6`) | **`gm 0.81x`** (`sum 0.95x`, `5/6`) |
+| `sql_session@8T` (500k) | `gm 4.139 ms` (`tot 47.84 ms`, RSS `221.00 MiB`) | **`gm 0.91x`** (`sum 1.03x`, `3/6`) | **`gm 0.80x`** (`sum 0.89x`, `6/6`) | **`gm 0.95x`** (`sum 1.05x`, `3/6`) |
+| `sql_micro@1T` (100k CLI) | 6/6 ok | `gm 1.01x` (`sum 1.01x`, `1/6`) | `gm 0.98x` (`sum 0.98x`, `5/6`) | **`gm 0.86x`** (`sum 0.85x`, `6/6`) |
+| `sql_micro@8T` (100k CLI) | 6/6 ok | `gm 1.01x` (`sum 1.01x`, `2/6`) | `gm 0.95x` (`sum 0.95x`, `4/6`) | **`gm 0.88x`** (`sum 0.87x`, `4/6`) |
+| `ooc_spill@32M` (50k, 8T) | `26.13 ms`, `0.00 MiB` spill, RSS `143.05 MiB` | — | **`sum 0.37x`** (`gm 0.64x`, RSS `0.91x`) | **`sum 0.35x`** (`gm 0.60x`, RSS `0.92x`) |
+| `ooc_spill@64M` (50k, 8T) | `25.76 ms`, `0.00 MiB` spill, RSS `141.49 MiB` | — | **`sum 0.36x`** (`gm 0.59x`, RSS `0.89x`) | **`sum 0.35x`** (`gm 0.59x`, RSS `0.90x`) |
+| `tpcds@1T` (warm exec, 94q) | `650.7 ms` (`tot 1055.9 ms`, RSS `326.09 MiB`) | **`gm 0.866x`** (`sum 0.988x`, `71/94`, `db1 0.874x`) | `gm 0.990x` (`sum 1.058x`, `48/94`, `db1 0.995x`) | **`gm 0.986x`** (`sum 1.039x`, `50/94`, `db1 0.992x`) |
+| `tpcds@8T` (warm exec, 94q) | `690.4 ms` (`tot 1153.3 ms`, RSS `382.55 MiB`) | **`gm 0.919x`** (`sum 1.026x`, `60/94`, `db1 0.924x`) | `gm 1.015x` (`sum 1.105x`, `43/94`, `db1 1.022x`) | **`gm 0.992x`** (`sum 1.082x`, `43/94`, `db1 0.997x`) |
+
+- **Headline highlights**:
+  - `sql_session@1T` `scan_filter_agg`: `8.65 → 4.05 ms` (**`0.47x` vs `w6`**, **`0.81x` vs `g6`** `5.03 ms`); `join_star_4way`: `15.53 → 10.24 ms` (**`0.66x` vs `w6`**, **`0.52x` vs `g6`** `19.75 ms`); `sort_window_topk`: `9.19 → 8.08 ms` (`0.88x` vs `w6`; `8T` `2.11 → 1.53 ms`, **`0.73x`**).
+  - `ooc_spill` `spill_distinct_wide` (R17 unified onto zero-agg `OocGroupAggSink`): `32M` `52.12 → 2.84 ms` (**`0.054x`**), `64M` `52.35 → 2.77 ms` (**`0.053x`**), eliminating the `0.87 MiB` spill at 50k rows and cutting peak RSS by `13.0–15.0 MiB`.
+  - `sql_session` peak RSS: `1T` flat (`186.00 → 186.04 MiB` vs `w6`, `181.69 MiB` at `g6`); `8T` improved (`229.11 → 221.00 MiB` vs `w6`, `236.04 MiB` at `w4`). `tpcds` RSS flat (`1T 325.75 → 326.09 MiB`, `8T 382.26 → 382.55 MiB`).
+  - `tpcds` `w6 → w7` best wins: `q38` (`1T 16.70 → 11.93 ms`, `0.71x`; `8T 14.41 → 11.63 ms`, `0.81x`), `q87` (`1T 16.17 → 11.55 ms`, `0.71x`; `8T 16.29 → 11.75 ms`, `0.72x`), `q97` (`8T 3.54 → 2.14 ms`, `0.61x`); vs `g6`, `q76` is `0.26x` (`1T`) / `0.10x` (`8T`).
+  - `tpcds` `w6 → w7` sum regression is dominated by **`q59`** (`1T 82.24 → 120.33 ms`, `+38.1 ms` vs `+24.7 ms` 94q total delta; `8T 162.07 → 206.55 ms`, `+44.5 ms` vs `+52.1 ms` total delta), followed by `q4` (`+4.1/+7.2 ms`), `q57` (`+3.0/+3.5 ms`), `q47` (`+1.1/+5.3 ms`), and `q11` (`+1.6/+2.6 ms`). Tracked as a Wave 8 follow-up.
+- **Verification & JIT IR gate**:
+  - **CTest**: Full `-LE scale -j24` at `83a7696df` ran `8,390` (`8,387` passed incl. `1` skipped, `3` deterministic failures); after the 4 fixes (`875d15fed`), `2,898/2,898` passed (broad optimizer/query/executor/compliance/pipeline subset) + `2,507/2,507` passed (`1` skipped, all remaining SQL/plan/script suites), `0` failures. `scripts/*_test.py`: **`205/205` OK**.
+  - **LLVM-OFF** (`-DTINYLAMB_ENABLE_LLVM_JIT=OFF`): **`872/872` passed** (`168` skipped, `0` failed, `8.74 s`).
+  - **8 repo lints (`--strict-stale`)**: all PASS (`layering`: 13 allowlisted; `ooc`: 9/5; `perf`: 20/11 `raw_thread`; `code_budget`: 17/17; `docs_links`: 322 files, 0 broken; `tlaplus`: 17 modules / 98 configs; `lean_refs`: 59/0; `wiring --phase 5`: 0/21/1,189).
+  - **`check_rule_reachability.py --report-only --check-doc --strict-stale`**: `queries=78 high_ir=78 errors=0 fired(cbo=14 rbo=15 phys=6 expr=8 lamb=9) downgrades=0 unexpected_dg=0`; doc `127` atomic rules (`fired=9, partial=118, unwired=0, not_started=0, mismatches=0`).
+  - **`check_jit_ir_gate.py --gate G5 --require-ht-window-alias-scope --forbid-numeric-ptrtoint`**: **PASS / PASS** (`MemoryEffects::unknown=0`, `fmf=0`, `inttoptr=0/0`, `dead_loops=0`, `deref drop=0`, `num=0` `ptrtoint` everywhere, `0` missing `!alias.scope`):
+    - `const_div`: `mods=3 rsp=3.9% encoded max=16.6ms pti=0(num=0)`
+    - `jit_test`: `mods=1149 ss_vec=88.1% simd_rows=82.0% rsp=3.6% dead_loops=0 pti=22(num=0) alias_scope[ht=24/24,win=10/10]`
+    - `sql`: `mods=55 ss_vec=100.0% simd_rows=58.5% rsp=3.6% group_agg max=15.1ms encoded max=26.0ms pti=0(num=0) alias_scope[ht=9/9] probe_explain=llvm:199050/cpp_fb:0`
+    - Probes: `v2` (`mods=8 rsp=4.4% alias_scope[win=2/2]`), `v2_ro` (`mods=11 rsp=3.7% alias_scope[ht=1/1,win=2/2]`, Q1 `[55705.875, 51315, 2145]`, Q2 `fused_map_group_agg_batches=19`, Q3 `fused_star_group_agg_batches=17` / `l16_direct_groups=10`, `0` sorted row diffs vs `w6`), `v3` (`mods=10 rsp=4.6% alias_scope[ht=1/1] filter_reduce:82`, E2 `fused_star_group_agg_batches=20` / `l16_direct_groups=7`, E3 `l16_direct_groups=4500` / `r16_pruned_groups=3704`, E6 `lamb_group_jit_batches=41`, E8 `r17_group_agg=true` / `l16_direct_groups=200`, `row_conversions=0`), `v3_ro` (`mods=15 rsp=3.9% encoded max=6.0ms alias_scope[ht=1/1]`, E1 `lamb_encoded_jit_batches=40`, E2 `fused_star_group_agg_batches=37`, E3 `r16_pruned_groups=3241`, E4 `0.74 ms`, E6 `lamb_group_jit_batches=36`, E8 `0.66 ms` / `r17_group_agg=true`, `row_conversions=0`).
+  - **`ce_bench.py` (5 lanes vs `w6`)**: `1.000x` exact parity on `4k` (`1.07`), `40k` (`1.14`), `200k` (`1.27`), `reopen` (`1.07`), and `oor_append` (`1.47`) — `0` `actual_rows` diffs.
+  - **Fuzzers (`0` findings)**: `rule_fuzzer 30 8` (`100` iters, `0` failures, seed `7198940444255187025`), `expr_oracle_fuzzer_test` (`51` passed, `1` skipped, `0` failed), `ooc_fuzz.py` (1m/4j: `17` sessions in `87.9 s`, `6,129` stmts, `pure_pipeline=232/232`, `216` spilled, `4.33 GB` spill, `depth=4`, `1,761` injections, `37` crashes, `26` reopens, `ignored_findings=0`).
+- **Deferred follow-ups**: `tpcds q59` (`wss` 7-way `SUM(CASE WHEN ...)` grouped agg, `+38.1 ms` 1T / `+44.5 ms` 8T vs `w6`), `sql_session@1T` `groupby_high_card_topk` (`50.10 → 55.56 ms`), and `ooc_spill` 500k-row re-check (50k rows now fit without spilling after `R17`).
+
 ## 2026-12-24 — Phase 6 (G6) final gate (`539194fc0` / `7c4cde52` / `2794c16b0` → `9a97cd1ae`, offline `koguma`)
 
 Quiet 4-way paired A/B on `koguma` (48C Intel Xeon @ 2.60 GHz, JIT `target-cpu="icelake-server"`
