@@ -2372,6 +2372,167 @@ Expr BindDmlAliasExpr(const Schema& schema, const Str& tname, const Str& alias,
   }
   return expr;
 }
+
+// Local copy mirroring plan/ SamePhysicalJoinColumn; integrator-2 can swap this
+// to the shared plan/ helper for C2-P1-19 once w9-rules-rbo exports it.
+bool SamePhysicalJoinColumn(const Column& a,
+                            const Column& b,  // NOLINT(misc-no-recursion)
+                            size_t depth = 0, bool nested = false) {
+  if (depth > Column::kMaxNestingDepth || a.Type() != b.Type() ||
+      a.IsUnsigned() != b.IsUnsigned() || a.IsBool() != b.IsBool() ||
+      a.IsVector() != b.IsVector() || a.GetCollation() != b.GetCollation()) {
+    return false;
+  }
+  if (nested &&
+      (a.GetCollation() != static_cast<uint8_t>(Collation::kNone) ||
+       a.IntegerBits() != b.IntegerBits() || a.IsFloat32() != b.IsFloat32() ||
+       a.GetDeclaredNumericKind() != b.GetDeclaredNumericKind())) {
+    return false;
+  }
+  if (a.Type() == VT::kStruct || a.Type() == VT::kArray) {
+    if (a.GetCollation() != static_cast<uint8_t>(Collation::kNone) ||
+        b.GetCollation() != static_cast<uint8_t>(Collation::kNone) ||
+        !a.HasNestedType() || !b.HasNestedType()) {
+      return false;
+    }
+    const auto& an = a.NestedColumns();
+    const auto& bn = b.NestedColumns();
+    if (an.empty() || an.size() != bn.size() ||
+        (a.Type() == VT::kArray && an.size() != 1)) {
+      return false;
+    }
+    for (size_t i = 0; i < an.size(); ++i) {
+      if (!SamePhysicalJoinColumn(an[i], bn[i], depth + 1, /*nested=*/true)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+// CanDecorrelateWhereClause checks only coarse ValueType and misses
+// TryDecorrelate rejections (unsigned/bool/vector/collation or nested
+// STRUCT/ARRAY mismatches); retain SubqueryExecuteFn whenever physical join
+// types do not match so UPDATE/DELETE never drop it.
+bool DmlWhereNeedsSubqueryExecutor(Txn& ctx, const Str& tname,
+                                   const Schema& schema,
+                                   const Expr& dec_where) {
+  if (!ContainsQuery(dec_where)) {
+    return false;
+  }
+  if (!CanDecorrelateWhereClause(dec_where, {tname}, &ctx)) {
+    return true;
+  }
+  auto split_and = [](auto&& self, const Expr& e, vector<Expr>* out) -> void {
+    if (!e) return;
+    if (e->Type() == TT::kBinaryExp &&
+        e->AsBinaryExpression().Op() == BinaryOperation::kAnd) {
+      self(self, e->AsBinaryExpression().Left(), out);
+      self(self, e->AsBinaryExpression().Right(), out);
+      return;
+    }
+    out->push_back(e);
+  };
+  auto resolve_on_schema = [](const Schema& sc, const CN& cn) -> const Column* {
+    const int off = sc.Offset(CN("", cn.name));
+    return off >= 0 ? &sc.GetColumn(static_cast<size_t>(off)) : nullptr;
+  };
+  vector<Expr> top_conjs;
+  split_and(split_and, dec_where, &top_conjs);
+  for (const Expr& raw : top_conjs) {
+    Expr c = raw;
+    while (c && c->Type() == TT::kUnaryExp &&
+           c->AsUnaryExpression().Op() == UnaryOperation::kNot) {
+      c = c->AsUnaryExpression().Child();
+    }
+    if (!c || c->Type() != TT::kQueryExp) continue;
+    const QueryExpression& qe = c->AsQueryExpression();
+    const SelectStatement* sub = qe.Query().get();
+    if (sub == nullptr) {
+      return true;
+    }
+    vector<pair<Str, TablePtr>> inner_tbls;
+    inner_tbls.reserve(sub->Sources().size());
+    for (const SelectSource& isrc : sub->Sources()) {
+      auto tbl = ctx.GetTable(isrc.table);
+      if (!tbl.HasValue() || !tbl.Value()) {
+        return true;
+      }
+      const Str rel = isrc.alias.empty() ? isrc.table : isrc.alias;
+      inner_tbls.emplace_back(rel, tbl.MoveValue());
+    }
+    auto is_inner_rel = [&](SV rel) {
+      return rg::any_of(inner_tbls,
+                        [&](const auto& p) { return IdEq(p.first, rel); });
+    };
+    auto resolve_outer = [&](const CN& cn) -> const Column* {
+      if (!cn.schema.empty()) {
+        if (is_inner_rel(cn.schema) ||
+            (!IdEq(cn.schema, tname) && !IdEq(cn.schema, schema.Name()))) {
+          return nullptr;
+        }
+      }
+      return resolve_on_schema(schema, cn);
+    };
+    auto resolve_inner = [&](const CN& cn) -> const Column* {
+      const Column* found = nullptr;
+      for (const auto& [rel, tbl] : inner_tbls) {
+        if (!cn.schema.empty() && !IdEq(cn.schema, rel) &&
+            !IdEq(cn.schema, tbl->GetSchema().Name())) {
+          continue;
+        }
+        if (const Column* col = resolve_on_schema(tbl->GetSchema(), cn)) {
+          if (found != nullptr) return nullptr;
+          found = col;
+        }
+      }
+      return found;
+    };
+    if (!qe.Exists()) {
+      if (!qe.Test() || qe.Test()->Type() != TT::kColumnValue ||
+          sub->SelectList().size() != 1 || !sub->SelectList()[0].expression ||
+          sub->SelectList()[0].expression->Type() != TT::kColumnValue) {
+        return true;
+      }
+      const Column* ocol =
+          resolve_outer(qe.Test()->AsColumnValue().GetColumnName());
+      const Column* icol = resolve_inner(
+          sub->SelectList()[0].expression->AsColumnValue().GetColumnName());
+      if (!ocol || !icol || !SamePhysicalJoinColumn(*ocol, *icol)) {
+        return true;
+      }
+    }
+    vector<Expr> sub_conjs;
+    split_and(split_and, sub->WhereClause(), &sub_conjs);
+    for (const SelectSource& isrc : sub->Sources()) {
+      split_and(split_and, isrc.join_condition, &sub_conjs);
+    }
+    for (const Expr& sc : sub_conjs) {
+      if (!sc || sc->Type() != TT::kBinaryExp ||
+          sc->AsBinaryExpression().Op() != BinaryOperation::kEquals ||
+          sc->AsBinaryExpression().Left()->Type() != TT::kColumnValue ||
+          sc->AsBinaryExpression().Right()->Type() != TT::kColumnValue) {
+        continue;
+      }
+      const CN& lc =
+          sc->AsBinaryExpression().Left()->AsColumnValue().GetColumnName();
+      const CN& rc =
+          sc->AsBinaryExpression().Right()->AsColumnValue().GetColumnName();
+      const Column* lo_in = resolve_inner(lc);
+      const Column* ro_in = resolve_inner(rc);
+      const Column* lo_out = lo_in ? nullptr : resolve_outer(lc);
+      const Column* ro_out = ro_in ? nullptr : resolve_outer(rc);
+      if ((lo_out && ro_in) || (lo_in && ro_out)) {
+        const Column* ocol = lo_out ? lo_out : ro_out;
+        const Column* icol = lo_in ? lo_in : ro_in;
+        if (!SamePhysicalJoinColumn(*ocol, *icol)) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
 }  // namespace
 
 StatusOr<vector<FK>> ResolveForeignKeyChecks(Txn& ctx, const Table& target) {
@@ -5380,11 +5541,10 @@ ExecOr SqlEngine::ExecuteUpdate(
                     "UPDATE SET target not found: " + shown);
   }
   ASSIGN_OR_RETURN(Expr, dec_where, DecorateDmlWhere(ctx, where));
-  const bool has_subq = (ContainsQuery(dec_where) &&
-                         !CanDecorrelateWhereClause(dec_where, {tname})) ||
-                        rg::any_of(output, [](const NE& e) {
-                          return ContainsQuery(e.expression);
-                        });
+  const bool has_subq =
+      DmlWhereNeedsSubqueryExecutor(ctx, tname, schema, dec_where) ||
+      rg::any_of(output,
+                 [](const NE& e) { return ContainsQuery(e.expression); });
   const bool touches_pk = CompliancePrimaryKeyMode() &&
                           rg::any_of(update.SetClause(), [&](const auto& kv) {
                             return schema.Offset(CN(kv.first.name)) == 0;
@@ -5439,162 +5599,8 @@ ExecOr SqlEngine::ExecuteDelete(
   ASSIGN_OR_RETURN(Expr, dec_where, DecorateDmlWhere(ctx, where));
   ASSIGN_OR_RETURN(vector<RefFK>, refs,
                    ResolveReferencedByChecks(database_, ctx, *table));
-  bool has_subq = ContainsQuery(dec_where) &&
-                  !CanDecorrelateWhereClause(dec_where, {tname}, &ctx);
-  if (!has_subq && ContainsQuery(dec_where)) {
-    // CanDecorrelateWhereClause checks only coarse ValueType and misses
-    // TryDecorrelate rejections (unsigned/bool/vector/collation or nested
-    // STRUCT/ARRAY mismatches); retain `inputs` whenever physical join types
-    // do not match so ExecuteDelete never drops SubqueryExecuteFn.
-    auto same_phys_col = [](auto&& self, const Column& a, const Column& b,
-                            size_t depth, bool nested) -> bool {
-      if (depth > Column::kMaxNestingDepth || a.Type() != b.Type() ||
-          a.IsUnsigned() != b.IsUnsigned() || a.IsBool() != b.IsBool() ||
-          a.IsVector() != b.IsVector() ||
-          a.GetCollation() != b.GetCollation()) {
-        return false;
-      }
-      if (nested &&
-          (a.GetCollation() != static_cast<uint8_t>(Collation::kNone) ||
-           a.IntegerBits() != b.IntegerBits() ||
-           a.IsFloat32() != b.IsFloat32() ||
-           a.GetDeclaredNumericKind() != b.GetDeclaredNumericKind())) {
-        return false;
-      }
-      if (a.Type() == VT::kStruct || a.Type() == VT::kArray) {
-        if (!a.HasNestedType() || !b.HasNestedType()) return false;
-        const auto& an = a.NestedColumns();
-        const auto& bn = b.NestedColumns();
-        if (an.empty() || an.size() != bn.size() ||
-            (a.Type() == VT::kArray && an.size() != 1)) {
-          return false;
-        }
-        for (size_t i = 0; i < an.size(); ++i) {
-          if (!self(self, an[i], bn[i], depth + 1, /*nested=*/true)) {
-            return false;
-          }
-        }
-      }
-      return true;
-    };
-    auto split_and = [](auto&& self, const Expr& e, vector<Expr>* out) -> void {
-      if (!e) return;
-      if (e->Type() == TT::kBinaryExp &&
-          e->AsBinaryExpression().Op() == BinaryOperation::kAnd) {
-        self(self, e->AsBinaryExpression().Left(), out);
-        self(self, e->AsBinaryExpression().Right(), out);
-        return;
-      }
-      out->push_back(e);
-    };
-    auto resolve_on_schema = [](const Schema& sc,
-                                const CN& cn) -> const Column* {
-      const int off = sc.Offset(CN("", cn.name));
-      return off >= 0 ? &sc.GetColumn(static_cast<size_t>(off)) : nullptr;
-    };
-    vector<Expr> top_conjs;
-    split_and(split_and, dec_where, &top_conjs);
-    for (const Expr& raw : top_conjs) {
-      Expr c = raw;
-      while (c && c->Type() == TT::kUnaryExp &&
-             c->AsUnaryExpression().Op() == UnaryOperation::kNot) {
-        c = c->AsUnaryExpression().Child();
-      }
-      if (!c || c->Type() != TT::kQueryExp) continue;
-      const QueryExpression& qe = c->AsQueryExpression();
-      const SelectStatement* sub = qe.Query().get();
-      if (sub == nullptr) {
-        has_subq = true;
-        break;
-      }
-      vector<pair<Str, TablePtr>> inner_tbls;
-      inner_tbls.reserve(sub->Sources().size());
-      for (const SelectSource& isrc : sub->Sources()) {
-        auto tbl = ctx.GetTable(isrc.table);
-        if (!tbl.HasValue() || !tbl.Value()) {
-          has_subq = true;
-          break;
-        }
-        const Str rel = isrc.alias.empty() ? isrc.table : isrc.alias;
-        inner_tbls.emplace_back(rel, tbl.MoveValue());
-      }
-      if (has_subq) break;
-      auto is_inner_rel = [&](SV rel) {
-        return rg::any_of(inner_tbls,
-                          [&](const auto& p) { return IdEq(p.first, rel); });
-      };
-      auto resolve_outer = [&](const CN& cn) -> const Column* {
-        if (!cn.schema.empty()) {
-          if (is_inner_rel(cn.schema) ||
-              (!IdEq(cn.schema, tname) && !IdEq(cn.schema, schema.Name()))) {
-            return nullptr;
-          }
-        }
-        return resolve_on_schema(schema, cn);
-      };
-      auto resolve_inner = [&](const CN& cn) -> const Column* {
-        const Column* found = nullptr;
-        for (const auto& [rel, tbl] : inner_tbls) {
-          if (!cn.schema.empty() && !IdEq(cn.schema, rel) &&
-              !IdEq(cn.schema, tbl->GetSchema().Name())) {
-            continue;
-          }
-          if (const Column* col = resolve_on_schema(tbl->GetSchema(), cn)) {
-            if (found != nullptr) return nullptr;
-            found = col;
-          }
-        }
-        return found;
-      };
-      if (!qe.Exists()) {
-        if (!qe.Test() || qe.Test()->Type() != TT::kColumnValue ||
-            sub->SelectList().size() != 1 || !sub->SelectList()[0].expression ||
-            sub->SelectList()[0].expression->Type() != TT::kColumnValue) {
-          has_subq = true;
-          break;
-        }
-        const Column* ocol =
-            resolve_outer(qe.Test()->AsColumnValue().GetColumnName());
-        const Column* icol = resolve_inner(
-            sub->SelectList()[0].expression->AsColumnValue().GetColumnName());
-        if (!ocol || !icol ||
-            !same_phys_col(same_phys_col, *ocol, *icol, 0, false)) {
-          has_subq = true;
-          break;
-        }
-      }
-      vector<Expr> sub_conjs;
-      split_and(split_and, sub->WhereClause(), &sub_conjs);
-      for (const SelectSource& isrc : sub->Sources()) {
-        split_and(split_and, isrc.join_condition, &sub_conjs);
-      }
-      for (const Expr& sc : sub_conjs) {
-        if (!sc || sc->Type() != TT::kBinaryExp ||
-            sc->AsBinaryExpression().Op() != BinaryOperation::kEquals ||
-            sc->AsBinaryExpression().Left()->Type() != TT::kColumnValue ||
-            sc->AsBinaryExpression().Right()->Type() != TT::kColumnValue) {
-          continue;
-        }
-        const CN& lc =
-            sc->AsBinaryExpression().Left()->AsColumnValue().GetColumnName();
-        const CN& rc =
-            sc->AsBinaryExpression().Right()->AsColumnValue().GetColumnName();
-        const Column* lo_in = resolve_inner(lc);
-        const Column* ro_in = resolve_inner(rc);
-        const Column* lo_out = lo_in ? nullptr : resolve_outer(lc);
-        const Column* ro_out = ro_in ? nullptr : resolve_outer(rc);
-        if ((lo_out && ro_in) || (lo_in && ro_out)) {
-          const Column* ocol = lo_out ? lo_out : ro_out;
-          const Column* icol = lo_in ? lo_in : ro_in;
-          if (!same_phys_col(same_phys_col, *ocol, *icol, 0, false)) {
-            has_subq = true;
-            break;
-          }
-        }
-      }
-      if (has_subq) break;
-    }
-  }
+  const bool has_subq =
+      DmlWhereNeedsSubqueryExecutor(ctx, tname, schema, dec_where);
   CompiledPlanPtr cached;
   // wait=false: DELETE holds the index read guard; try-lock avoids split stall.
   ASSIGN_OR_RETURN(

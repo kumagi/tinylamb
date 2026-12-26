@@ -985,6 +985,76 @@ TEST_F(SqlBugfixRegressionTest,
   }
 }
 
+// C2-P0-1: ExecuteUpdate must share the same context-aware decorrelation and
+// physical join column check as ExecuteDelete so mismatched / composite NOT IN
+// never drops SubqueryExecuteFn.
+TEST_F(SqlBugfixRegressionTest,
+       UpdateNotInRetainsSubqueryExecutorOnTypeMismatchAndCompositeNulls) {
+  Exec("CREATE TABLE upd_a (id INT64, s STRUCT<x INT64>)");
+  Exec("CREATE TABLE upd_b_same (s STRUCT<x INT64> NOT NULL)");
+  Exec("CREATE TABLE upd_b_dbl (s STRUCT<x DOUBLE>)");
+  Exec("CREATE TABLE upd_b_arity (s STRUCT<x INT64, y INT64>)");
+  Exec("INSERT INTO upd_a VALUES (1, STRUCT(1)), (2, STRUCT(2))");
+  Exec("INSERT INTO upd_b_same VALUES (STRUCT(NULL))");
+  Exec("INSERT INTO upd_b_dbl VALUES (STRUCT(1.0))");
+  Exec("INSERT INTO upd_b_arity VALUES (STRUCT(1, 2))");
+
+  Exec(
+      "UPDATE upd_a SET id = 99 WHERE upd_a.s NOT IN "
+      "(SELECT upd_b_same.s FROM upd_b_same)");
+  EXPECT_EQ(Query("SELECT id FROM upd_a ORDER BY id"),
+            (std::vector<std::string>{"1", "2"}));
+
+  const auto err_dbl = ErrorOf(
+      "UPDATE upd_a SET id = 99 WHERE upd_a.s NOT IN "
+      "(SELECT upd_b_dbl.s FROM upd_b_dbl)");
+  if (err_dbl.has_value()) {
+    EXPECT_EQ(err_dbl->find("requires relational evaluation"),
+              std::string::npos)
+        << *err_dbl;
+    EXPECT_EQ(Query("SELECT id FROM upd_a ORDER BY id"),
+              (std::vector<std::string>{"1", "2"}));
+  } else {
+    EXPECT_EQ(Query("SELECT id FROM upd_a ORDER BY id"),
+              (std::vector<std::string>{"1", "99"}));
+  }
+  const auto ids_before_arity = Query("SELECT id FROM upd_a ORDER BY id");
+
+  const auto err_arity = ErrorOf(
+      "UPDATE upd_a SET id = 77 WHERE upd_a.s NOT IN "
+      "(SELECT upd_b_arity.s FROM upd_b_arity)");
+  if (err_arity.has_value()) {
+    EXPECT_EQ(err_arity->find("requires relational evaluation"),
+              std::string::npos)
+        << *err_arity;
+  }
+  EXPECT_EQ(Query("SELECT id FROM upd_a ORDER BY id"), ids_before_arity);
+
+  Exec("CREATE TABLE upd_i (k INT64)");
+  Exec("CREATE TABLE upd_u (k UINT64)");
+  Exec("CREATE TABLE upd_s (k STRING)");
+  Exec("INSERT INTO upd_i VALUES (1), (2)");
+  Exec("INSERT INTO upd_u VALUES (1)");
+  Exec("INSERT INTO upd_s VALUES ('1')");
+  const auto err_str = ErrorOf(
+      "UPDATE upd_i SET k = 99 WHERE upd_i.k NOT IN (SELECT upd_s.k FROM "
+      "upd_s)");
+  ASSERT_TRUE(err_str.has_value());
+  EXPECT_EQ(err_str->find("requires relational evaluation"), std::string::npos)
+      << *err_str;
+  const auto err_uint = ErrorOf(
+      "UPDATE upd_i SET k = 99 WHERE upd_i.k NOT IN (SELECT upd_u.k FROM "
+      "upd_u)");
+  if (!err_uint.has_value()) {
+    EXPECT_EQ(Query("SELECT k FROM upd_i ORDER BY k"),
+              (std::vector<std::string>{"1", "99"}));
+  } else {
+    EXPECT_EQ(err_uint->find("requires relational evaluation"),
+              std::string::npos)
+        << *err_uint;
+  }
+}
+
 // #15057: First-class BYTES type and strict UTF-8 validation on STRING/JSON.
 TEST_F(SqlBugfixRegressionTest, BytesTypeAndToJsonConsistencyAcrossSources) {
   // Create table with BYTES and STRING columns and insert arbitrary binary
