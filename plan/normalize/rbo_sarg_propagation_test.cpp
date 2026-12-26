@@ -655,5 +655,52 @@ TEST(RboSargPropagationTest,
   EXPECT_FALSE(run_join("x", /*arity_mismatch=*/true));
 }
 
+TEST(RboSargPropagationTest, SubtreeSafeToDropChecksSetOpBranchDomains) {
+  auto make_scan = [](const char* rel, const Schema& sc) {
+    return normalize::MakeLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kScan,
+            .table = rel,
+            .output_schema = sc},
+        {}, {rel});
+  };
+  auto check_setop = [&](cascades::LogicalOperator op, const Schema& s1,
+                         const Schema& s2, const Schema& out_sc = {}) {
+    cascades::Memo memo;
+    std::vector<std::unique_ptr<normalize::LogicalNode>> kids;
+    kids.push_back(make_scan("t1", s1));
+    kids.push_back(make_scan("t2", s2));
+    auto node = normalize::MakeLogicalNode(
+        cascades::LogicalExpression{.operation = op, .output_schema = out_sc},
+        std::move(kids), {"t1", "t2"});
+    return normalize::LogicalSubtreeSafeToDrop(memo, *node);
+  };
+
+  Schema i64_sc("s", {Column("c", ValueType::kInt64)});
+  Column u64_col("c", ValueType::kInt64);
+  u64_col.SetUnsigned(true);
+  Schema u64_sc("s", {u64_col});
+  Schema date_sc("s", {Column("c", ValueType::kDate)});
+  Schema str_sc("s", {Column("c", ValueType::kVarChar)});
+  Schema two_sc(
+      "s", {Column("c", ValueType::kInt64), Column("d", ValueType::kInt64)});
+  Schema empty_sc;
+
+  for (const auto op :
+       {cascades::LogicalOperator::kUnion, cascades::LogicalOperator::kUnionAll,
+        cascades::LogicalOperator::kIntersect,
+        cascades::LogicalOperator::kIntersectAll,
+        cascades::LogicalOperator::kExcept,
+        cascades::LogicalOperator::kExceptAll}) {
+    EXPECT_TRUE(check_setop(op, i64_sc, i64_sc));
+    EXPECT_TRUE(check_setop(op, i64_sc, i64_sc, i64_sc));
+    EXPECT_FALSE(check_setop(op, i64_sc, u64_sc));
+    EXPECT_FALSE(check_setop(op, date_sc, str_sc));
+    EXPECT_FALSE(check_setop(op, i64_sc, two_sc));
+    EXPECT_FALSE(check_setop(op, i64_sc, empty_sc));
+    EXPECT_FALSE(check_setop(op, i64_sc, i64_sc, date_sc));
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

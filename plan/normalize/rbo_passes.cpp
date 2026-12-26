@@ -24,6 +24,7 @@
 #include "common/platform/process.hpp"
 #include "common/string_util.hpp"
 #include "common/value_type.hpp"
+#include "executor/detail/high_utils.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/case_expression.hpp"
@@ -975,6 +976,132 @@ bool SchemaMentionsRels(const Schema& sc, const StrSet& rels) {
   return false;
 }
 
+std::optional<std::vector<Column>> ResolveSetBranchColumns(
+    const Memo& m, const LogicalNode& n,  // NOLINT(misc-no-recursion)
+    size_t depth = 0) {
+  if (depth > 64) {
+    return std::nullopt;
+  }
+  const auto cols_of = [](const Schema& sc) {
+    std::vector<Column> out;
+    out.reserve(sc.ColumnCount());
+    for (size_t i = 0; i < sc.ColumnCount(); ++i) {
+      out.push_back(sc.GetColumn(i));
+    }
+    return out;
+  };
+  const LE& e = n.expr;
+  const LO op = e.operation;
+  if (rd::IsSetOp(op)) {
+    if (n.kids.size() < 2) {
+      return std::nullopt;
+    }
+    std::optional<std::vector<Column>> ref;
+    if (e.output_schema.ColumnCount() > 0) {
+      ref = cols_of(e.output_schema);
+    }
+    for (const NodePtr& k : n.kids) {
+      if (!k) {
+        return std::nullopt;
+      }
+      const auto bcols = ResolveSetBranchColumns(m, *k, depth + 1);
+      if (!bcols) {
+        return std::nullopt;
+      }
+      if (!ref) {
+        ref = *bcols;
+      }
+      if (bcols->size() != ref->size()) {
+        return std::nullopt;
+      }
+      for (size_t c = 0; c < ref->size(); ++c) {
+        if (!high_detail::SameSetDomain((*bcols)[c], (*ref)[c])) {
+          return std::nullopt;
+        }
+      }
+    }
+    return ref;
+  }
+  if (e.output_schema.ColumnCount() > 0) {
+    return cols_of(e.output_schema);
+  }
+  if (op == LO::kDummyScan) {
+    return std::vector<Column>{};
+  }
+  if (op == LO::kEmpty) {
+    return (n.kids.size() == 1 && n.kids[0])
+               ? ResolveSetBranchColumns(m, *n.kids[0], depth + 1)
+               : std::nullopt;
+  }
+  if (rd::OneOf(op, LO::kScan, LO::kValues) && n.relations.size() == 1) {
+    const Schema* sc = FindSchemaByKeyOrName(m, n.relations[0]);
+    return sc != nullptr ? std::optional(cols_of(*sc)) : std::nullopt;
+  }
+  if ((rd::OneOf(op, LO::kSelection, LO::kSort, LO::kTopN, LO::kLimit) ||
+       (op == LO::kDistinct && e.target_list.empty())) &&
+      n.kids.size() == 1 && n.kids[0]) {
+    return ResolveSetBranchColumns(m, *n.kids[0], depth + 1);
+  }
+  if (op == LO::kProjection && n.kids.size() == 1 && n.kids[0] &&
+      !e.target_list.empty()) {
+    const auto child = ResolveSetBranchColumns(m, *n.kids[0], depth + 1);
+    std::vector<Column> out;
+    out.reserve(e.target_list.size());
+    for (const NE& ne : e.target_list) {
+      if (!ne.expression || !rd::IsCol(ne.expression)) {
+        return std::nullopt;
+      }
+      const Col& target = rd::ColOf(ne.expression);
+      if (target.name.empty() || target.name == "*") {
+        return std::nullopt;
+      }
+      const Column* hit = nullptr;
+      if (child) {
+        for (const Column& cc : *child) {
+          const Col& cn = cc.Name();
+          const bool ok = target.schema.empty()
+                              ? IdentifierEquals(cn.name, target.name)
+                              : (IdentifierEquals(cn.schema, target.schema) &&
+                                 IdentifierEquals(cn.name, target.name));
+          if (!ok) {
+            continue;
+          }
+          if (hit != nullptr) {
+            return std::nullopt;
+          }
+          hit = &cc;
+        }
+      }
+      if (hit == nullptr) {
+        hit = rd::LookupMemoCol(m, target);
+      }
+      if (hit == nullptr) {
+        return std::nullopt;
+      }
+      out.push_back(
+          hit->Projected(ne.name.empty() ? target : Col("", ne.name)));
+    }
+    return out;
+  }
+  if (rd::OneOf(op, LO::kJoin, LO::kCrossJoin, LO::kOuterJoin) &&
+      n.kids.size() == 2 && n.kids[0] && n.kids[1] && e.target_list.empty() &&
+      (op != LO::kJoin || e.join_type == 0)) {
+    auto lhs = ResolveSetBranchColumns(m, *n.kids[0], depth + 1);
+    auto rhs = ResolveSetBranchColumns(m, *n.kids[1], depth + 1);
+    if (!lhs || !rhs) {
+      return std::nullopt;
+    }
+    lhs->insert(lhs->end(), std::make_move_iterator(rhs->begin()),
+                std::make_move_iterator(rhs->end()));
+    return lhs;
+  }
+  if (rd::OneOf(op, LO::kSemiJoin, LO::kAntiJoin) && n.kids.size() == 2 &&
+      n.kids[0] && e.target_list.empty()) {
+    return ResolveSetBranchColumns(m, *n.kids[0], depth + 1);
+  }
+  return std::nullopt;
+}
+
 bool SubtreeSafeToDrop(const Memo& m,
                        const LogicalNode& n,  // NOLINT(misc-no-recursion)
                        size_t depth = 0) {
@@ -985,6 +1112,12 @@ bool SubtreeSafeToDrop(const Memo& m,
   const LO op = e.operation;
   if (op == LO::kEmpty) {
     return true;
+  }
+  if (rd::IsSetOp(op)) {
+    const auto cols = ResolveSetBranchColumns(m, n, depth);
+    if (!cols || cols->empty()) {
+      return false;
+    }
   }
   if (rd::OneOf(op, LO::kDerivedPlan, LO::kVectorSearch, LO::kSample,
                 LO::kRecursiveCte, LO::kApply, LO::kWindow, LO::kUnnest,
