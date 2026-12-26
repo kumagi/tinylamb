@@ -7332,4 +7332,92 @@ TEST(StatsV9CollectionTest,
   EXPECT_NEAR(lt, 500.0, 1.0);
 }
 
+TEST(StatsV9CollectionTest,
+     CrossCollationNestedFilterRangeEqualityInAndOrBounds) {
+  const auto ci = [](const char* s) {
+    return Value::Struct({{"c", Value(s).WithCollation(static_cast<uint8_t>(
+                                    Collation::kCaseInsensitive))}});
+  };
+  const auto bin = [](const char* s) {
+    return Value::Struct({{"c", Value(s)}});
+  };
+
+  Column c_bin("c", ValueType::kVarChar);
+  Column v_col("v", ValueType::kStruct);
+  ASSERT_SUCCESS(v_col.SetNestedColumns({c_bin}));
+  const Schema sc_flt("t_flt", {Column("id", ValueType::kInt64), v_col});
+  const ColumnStats id_flt = ColumnStats::FromRawParts(
+      ValueType::kInt64, 4000, 0, 4000, {}, {{Value(int64_t{1}), 1}},
+      {{Value(int64_t{4000}), 1}}, {}, 1.0);
+  const ColumnStats v_flt = ColumnStats::FromRawParts(
+      ValueType::kStruct, 4000, 0, 4, {}, {{bin("A"), 1000}},
+      {{bin("b"), 1000}},
+      {{bin("A"), 1000}, {bin("B"), 1000}, {bin("C"), 1000}, {bin("b"), 1000}},
+      0.0);
+  TableStatistics ts_flt(sc_flt);
+  ts_flt.Assign(4000, {id_flt, v_flt}, /*layout_generation=*/0,
+                /*is_measured=*/true);
+
+  const Expression ve = ColumnValueExp(ColumnName("t_flt", "v"));
+  const Expression rng =
+      And(BinaryExpressionExp(ve, BinaryOperation::kGreaterThanEquals,
+                              ConstantValueExp(ci("A"))),
+          BinaryExpressionExp(ve, BinaryOperation::kLessThanEquals,
+                              ConstantValueExp(bin("B"))));
+  EXPECT_EQ(ts_flt.Filter(sc_flt, rng).Rows(), 2000U);
+
+  const Expression eq_pair =
+      And(BinaryExpressionExp(ve, BinaryOperation::kEquals,
+                              ConstantValueExp(bin("B"))),
+          BinaryExpressionExp(ve, BinaryOperation::kEquals,
+                              ConstantValueExp(ci("b"))));
+  EXPECT_EQ(ts_flt.Filter(sc_flt, eq_pair).Rows(), 1000U);
+  const Expression eq_pair_rev =
+      And(BinaryExpressionExp(ve, BinaryOperation::kEquals,
+                              ConstantValueExp(ci("b"))),
+          BinaryExpressionExp(ve, BinaryOperation::kEquals,
+                              ConstantValueExp(bin("B"))));
+  EXPECT_EQ(ts_flt.Filter(sc_flt, eq_pair_rev).Rows(), 1000U);
+
+  const Expression eq_contradict =
+      And(BinaryExpressionExp(ve, BinaryOperation::kEquals,
+                              ConstantValueExp(bin("A"))),
+          BinaryExpressionExp(ve, BinaryOperation::kEquals,
+                              ConstantValueExp(ci("b"))));
+  EXPECT_EQ(ts_flt.Filter(sc_flt, eq_contradict).Rows(), 0U);
+
+  const Expression in_cross = InExpressionExp(
+      ve, {ConstantValueExp(bin("B")), ConstantValueExp(ci("b"))});
+  EXPECT_NEAR(ts_flt.EstimateSelectivity(sc_flt, in_cross) * 4000.0, 2000.0,
+              1.0);
+  EXPECT_EQ(ts_flt.Filter(sc_flt, in_cross).Rows(), 2000U);
+
+  const Expression in_intersect =
+      And(InExpressionExp(ve, {ConstantValueExp(bin("B"))}),
+          InExpressionExp(ve, {ConstantValueExp(ci("b"))}));
+  EXPECT_EQ(ts_flt.Filter(sc_flt, in_intersect).Rows(), 1000U);
+
+  const Expression or_rng =
+      Or(rng, BinaryExpressionExp(ve, BinaryOperation::kEquals,
+                                  ConstantValueExp(bin("C"))));
+  EXPECT_GT(ts_flt.EstimateSelectivity(sc_flt, or_rng) * 4000.0, 2000.0);
+
+  const Schema sc_2lo("t_2lo", {Column("id", ValueType::kInt64), v_col});
+  const ColumnStats v_2lo = ColumnStats::FromRawParts(
+      ValueType::kStruct, 4000, 0, 2, {}, {{bin("A"), 3900}}, {{bin("B"), 100}},
+      {{bin("A"), 3900}, {bin("B"), 100}}, 0.0);
+  TableStatistics ts_2lo(sc_2lo);
+  ts_2lo.Assign(4000, {id_flt, v_2lo}, /*layout_generation=*/0,
+                /*is_measured=*/true);
+
+  const Expression ve2 = ColumnValueExp(ColumnName("t_2lo", "v"));
+  const Expression two_lo =
+      And(BinaryExpressionExp(ve2, BinaryOperation::kGreaterThanEquals,
+                              ConstantValueExp(bin("B"))),
+          BinaryExpressionExp(ve2, BinaryOperation::kGreaterThanEquals,
+                              ConstantValueExp(ci("a"))));
+  EXPECT_NEAR(ts_2lo.EstimateSelectivity(sc_2lo, two_lo) * 4000.0, 100.0, 1.0);
+  EXPECT_EQ(ts_2lo.Filter(sc_2lo, two_lo).Rows(), 100U);
+}
+
 }  // namespace tinylamb

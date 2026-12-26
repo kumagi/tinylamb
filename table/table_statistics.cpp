@@ -4556,6 +4556,57 @@ int CompareNestedPairwise(const Value& lhs, const Value& rhs) {
   return CompareNestedPairwiseRec(lhs, rhs, 0);
 }
 
+std::vector<size_t> FirstDistinctNestedIndices(const ColumnStats& st,
+                                               const std::vector<Value>& vals,
+                                               Collation coll) {
+  if ((st.Type() != ValueType::kStruct && st.Type() != ValueType::kArray) ||
+      vals.size() <= 1) {
+    return FirstDistinctValueIndices(vals, coll);
+  }
+  std::vector<size_t> plain_idx;
+  std::vector<size_t> cross_idx;
+  plain_idx.reserve(vals.size());
+  for (size_t i = 0; i < vals.size(); ++i) {
+    if (HasNestedCrossCollation(st, vals[i])) {
+      cross_idx.push_back(i);
+    } else {
+      plain_idx.push_back(i);
+    }
+  }
+  if (cross_idx.empty()) {
+    return FirstDistinctValueIndices(vals, coll);
+  }
+  auto dedup_subset = [&](const std::vector<size_t>& indices, Collation c) {
+    std::vector<Value> sub;
+    sub.reserve(indices.size());
+    for (const size_t i : indices) {
+      sub.push_back(vals[i]);
+    }
+    const std::vector<size_t> local = FirstDistinctValueIndices(sub, c);
+    std::vector<size_t> out;
+    out.reserve(local.size());
+    for (const size_t li : local) {
+      out.push_back(indices[li]);
+    }
+    return out;
+  };
+  const std::vector<size_t> keep_cross =
+      dedup_subset(cross_idx, Collation::kNone);
+  const std::vector<size_t> keep_plain = dedup_subset(plain_idx, coll);
+  std::vector<size_t> keep = keep_cross;
+  for (const size_t pi : keep_plain) {
+    const bool subsumed = std::ranges::any_of(keep_cross, [&](size_t ci) {
+      return vals[pi].type == vals[ci].type &&
+             CompareNestedPairwise(vals[pi], vals[ci]) == 0;
+    });
+    if (!subsumed) {
+      keep.push_back(pi);
+    }
+  }
+  std::ranges::sort(keep);
+  return keep;
+}
+
 bool MergeNestedCiTagRec(Value* dst,  // NOLINT(misc-no-recursion)
                          const Value& src, size_t depth) {
   if (dst == nullptr || dst->IsNull() || src.IsNull() ||
@@ -7234,9 +7285,15 @@ double EstimateColumnConjuncts(const TableStatistics& table,
   }
   const ColumnStats& stats = table.Column(static_cast<size_t>(col));
   const Collation coll = CollationOf(stats.CollationId());
-  const auto eq_it = std::ranges::find_if(atoms, [](const GroupedAtom& a) {
-    return a.atom.operation == BinaryOperation::kEquals;
+  auto eq_it = std::ranges::find_if(atoms, [&](const GroupedAtom& a) {
+    return a.atom.operation == BinaryOperation::kEquals &&
+           !HasNestedCrossCollation(stats, a.atom.value);
   });
+  if (eq_it == atoms.end()) {
+    eq_it = std::ranges::find_if(atoms, [](const GroupedAtom& a) {
+      return a.atom.operation == BinaryOperation::kEquals;
+    });
+  }
   if (eq_it != atoms.end()) {
     if (eq_it->atom.value.IsNull() || IsDoubleNaN(eq_it->atom.value)) {
       return 0.0;
@@ -7287,8 +7344,14 @@ double EstimateColumnConjuncts(const TableStatistics& table,
   }
   const bool is_unsigned =
       IsUnsignedColumn(schema, static_cast<size_t>(col), stats);
+  struct CrossRangeBound {
+    bool is_hi{false};
+    bool inc{true};
+    Value value;
+  };
   std::optional<Value> lower, upper;
   bool lower_inc = true, upper_inc = true, any_range = false;
+  std::vector<CrossRangeBound> cross_bounds;
   std::vector<const GroupedAtom*> non_range;
   for (const GroupedAtom& a : atoms) {
     bool is_hi = false, inc = false;
@@ -7311,6 +7374,13 @@ double EstimateColumnConjuncts(const TableStatistics& table,
     }
     if (!DecodeRangeOp(cb.op, &is_hi, &inc)) {
       return 0.0;
+    }
+    if ((stats.Type() == ValueType::kStruct ||
+         stats.Type() == ValueType::kArray) &&
+        HasNestedCrossCollation(stats, cb.value)) {
+      cross_bounds.push_back(
+          CrossRangeBound{.is_hi = is_hi, .inc = inc, .value = cb.value});
+      continue;
     }
     auto& bound = is_hi ? upper : lower;
     bool& bound_inc = is_hi ? upper_inc : lower_inc;
@@ -7355,39 +7425,88 @@ double EstimateColumnConjuncts(const TableStatistics& table,
       return 0.0;
     }
     if (lower && upper) {
-      const int cmp = (HasNestedCrossCollation(stats, *lower) ||
-                       HasNestedCrossCollation(stats, *upper))
-                          ? CompareNestedPairwise(*upper, *lower)
-                          : CompareUnderCollation(*upper, *lower, coll);
+      const int cmp = CompareUnderCollation(*upper, *lower, coll);
       if (cmp < 0 || (cmp == 0 && (!lower_inc || !upper_inc))) {
         return 0.0;
       }
     }
     const bool is_unique = IsUniqueSchemaCol(schema, static_cast<size_t>(col));
-    double cnt =
-        any_range
-            ? std::min(nn,
-                       stats.EstimateRange(lower, lower_inc, upper, upper_inc) +
-                           ExtrapolateOorRangeRows(
-                               stats, lower, lower_inc, upper, upper_inc,
-                               table.OorModificationCount(), is_unique))
-            : nn;
+    double cnt = nn;
+    if (lower || upper) {
+      cnt = std::min(
+          cnt,
+          stats.EstimateRange(lower, lower_inc, upper, upper_inc) +
+              ExtrapolateOorRangeRows(stats, lower, lower_inc, upper, upper_inc,
+                                      table.OorModificationCount(), is_unique));
+    }
+    auto check_pair = [&](const Value& lo, bool lo_inc, const Value& hi,
+                          bool hi_inc) -> bool {
+      const int cmp = CompareNestedPairwise(hi, lo);
+      if (cmp < 0 || (cmp == 0 && (!lo_inc || !hi_inc))) {
+        return false;
+      }
+      cnt = std::min(cnt, stats.EstimateRange(lo, lo_inc, hi, hi_inc));
+      return true;
+    };
+    for (const CrossRangeBound& cb : cross_bounds) {
+      if (cb.is_hi) {
+        cnt = std::min(
+            cnt, stats.EstimateRange(std::nullopt, false, cb.value, cb.inc));
+        if (lower && !check_pair(*lower, lower_inc, cb.value, cb.inc)) {
+          return 0.0;
+        }
+      } else {
+        cnt = std::min(
+            cnt, stats.EstimateRange(cb.value, cb.inc, std::nullopt, false));
+        if (upper && !check_pair(cb.value, cb.inc, *upper, upper_inc)) {
+          return 0.0;
+        }
+      }
+    }
+    for (const CrossRangeBound& lo_cb : cross_bounds) {
+      if (lo_cb.is_hi) {
+        continue;
+      }
+      for (const CrossRangeBound& hi_cb : cross_bounds) {
+        if (!hi_cb.is_hi) {
+          continue;
+        }
+        if (!check_pair(lo_cb.value, lo_cb.inc, hi_cb.value, hi_cb.inc)) {
+          return 0.0;
+        }
+      }
+    }
     const std::vector<size_t> distinct_neq =
-        FirstDistinctValueIndices(neq_vals, coll);
+        FirstDistinctNestedIndices(stats, neq_vals, coll);
     bool subtracted_any = false;
     for (const size_t idx : distinct_neq) {
       const Value& nv = neq_vals[idx];
+      const bool nv_cross = HasNestedCrossCollation(stats, nv);
       if (lower.has_value()) {
-        const int cl = CompareUnderCollation(nv, *lower, coll);
+        const int cl = nv_cross ? CompareNestedPairwise(nv, *lower)
+                                : CompareUnderCollation(nv, *lower, coll);
         if (cl < 0 || (cl == 0 && !lower_inc)) {
           continue;
         }
       }
       if (upper.has_value()) {
-        const int cu = CompareUnderCollation(nv, *upper, coll);
+        const int cu = nv_cross ? CompareNestedPairwise(nv, *upper)
+                                : CompareUnderCollation(nv, *upper, coll);
         if (cu > 0 || (cu == 0 && !upper_inc)) {
           continue;
         }
+      }
+      bool inside_cross = true;
+      for (const CrossRangeBound& cb : cross_bounds) {
+        const int c = CompareNestedPairwise(nv, cb.value);
+        if (cb.is_hi ? (c > 0 || (c == 0 && !cb.inc))
+                     : (c < 0 || (c == 0 && !cb.inc))) {
+          inside_cross = false;
+          break;
+        }
+      }
+      if (!inside_cross) {
+        continue;
       }
       cnt -= stats.EstimateEqual(nv);
       subtracted_any = true;
@@ -7950,6 +8069,22 @@ double EstimateAndPredicate(const TableStatistics& table, const Schema& schema,
             break;
           }
           parsed_ins.push_back(std::move(cur));
+        }
+      }
+      if (all_const_in && !parsed_ins.empty()) {
+        bool any_cross = std::ranges::any_of(atoms, [&](const GroupedAtom& ga) {
+          return HasNestedCrossCollation(cs, ga.atom.value);
+        });
+        for (const auto& lst : parsed_ins) {
+          if (any_cross) {
+            break;
+          }
+          any_cross = std::ranges::any_of(lst, [&](const Value& v) {
+            return HasNestedCrossCollation(cs, v);
+          });
+        }
+        if (any_cross) {
+          all_const_in = false;
         }
       }
       if (all_const_in && !parsed_ins.empty()) {
@@ -8611,7 +8746,8 @@ double EstimatePredicate(const TableStatistics& table,
       }
       cand.push_back(std::move(cb.value));
     }
-    const std::vector<size_t> distinct = FirstDistinctValueIndices(cand, coll);
+    const std::vector<size_t> distinct =
+        FirstDistinctNestedIndices(st, cand, coll);
     const bool is_unique = target_is_unique;
     double total_eq = 0.0;
     double oor_eq_sum = 0.0;
@@ -8770,6 +8906,9 @@ double EstimatePredicate(const TableStatistics& table,
         }
         if (cb.kind == CoercedBound::Kind::kAllNonNull) {
           continue;
+        }
+        if (HasNestedCrossCollation(st, cb.value)) {
+          return std::nullopt;
         }
         const Collation coll = CollationOf(st.CollationId());
         const auto apply_lower = [&](const Value& v, bool inc) {
@@ -17918,6 +18057,7 @@ struct DomainConstraint {
   std::vector<Value> neq;
   std::optional<std::vector<Value>> in_list;
   bool has_constraint{false};
+  bool has_cross_coll{false};
   bool contradiction{false};
 };
 
@@ -17937,6 +18077,10 @@ void CollectDomainConstraints(const TableStatistics& table,
   }
   auto tighten_lo = [](DomainConstraint& dc, const Value& v, bool inc,
                        Collation coll) {
+    if (dc.has_cross_coll) {
+      dc.has_constraint = true;
+      return;
+    }
     if (!dc.lower) {
       dc.lower = v;
       dc.lower_inc = inc;
@@ -17951,6 +18095,10 @@ void CollectDomainConstraints(const TableStatistics& table,
   };
   auto tighten_hi = [](DomainConstraint& dc, const Value& v, bool inc,
                        Collation coll) {
+    if (dc.has_cross_coll) {
+      dc.has_constraint = true;
+      return;
+    }
     if (!dc.upper) {
       dc.upper = v;
       dc.upper_inc = inc;
@@ -18004,12 +18152,16 @@ void CollectDomainConstraints(const TableStatistics& table,
       cand.push_back(std::move(cb.value));
     }
     std::vector<Value> vals;
-    const std::vector<size_t> distinct = FirstDistinctValueIndices(cand, coll);
+    const std::vector<size_t> distinct =
+        FirstDistinctNestedIndices(st, cand, coll);
     vals.reserve(distinct.size());
+    DomainConstraint& dc = (*out)[static_cast<size_t>(off)];
     for (const size_t i : distinct) {
+      if (HasNestedCrossCollation(st, cand[i])) {
+        dc.has_cross_coll = true;
+      }
       vals.push_back(std::move(cand[i]));
     }
-    DomainConstraint& dc = (*out)[static_cast<size_t>(off)];
     dc.has_constraint = true;
     if (!dc.in_list.has_value()) {
       dc.in_list = std::move(vals);
@@ -18017,7 +18169,9 @@ void CollectDomainConstraints(const TableStatistics& table,
       std::erase_if(*dc.in_list, [&](const Value& existing) {
         return std::ranges::none_of(vals, [&](const Value& v) {
           return v.type == existing.type &&
-                 CompareUnderCollation(v, existing, coll) == 0;
+                 ((dc.has_cross_coll || HasNestedCrossCollation(st, existing))
+                      ? CompareNestedPairwise(v, existing) == 0
+                      : CompareUnderCollation(v, existing, coll) == 0);
         });
       });
     }
@@ -18077,11 +18231,22 @@ void CollectDomainConstraints(const TableStatistics& table,
       cb.kind == CoercedBound::Kind::kUnknown) {
     return;
   }
+  const bool is_cross =
+      (st.Type() == ValueType::kStruct || st.Type() == ValueType::kArray) &&
+      HasNestedCrossCollation(st, cb.value);
+  if (is_cross) {
+    dc.has_cross_coll = true;
+  }
   switch (cb.op) {
     case BinaryOperation::kEquals:
-      if (dc.eq.has_value() &&
-          CompareUnderCollation(*dc.eq, cb.value, coll) != 0) {
-        dc.contradiction = true;
+      if (dc.eq.has_value()) {
+        const bool cmp_cross =
+            dc.has_cross_coll || HasNestedCrossCollation(st, *dc.eq);
+        const int c = cmp_cross ? CompareNestedPairwise(*dc.eq, cb.value)
+                                : CompareUnderCollation(*dc.eq, cb.value, coll);
+        if (c != 0) {
+          dc.contradiction = true;
+        }
       } else {
         dc.eq = cb.value;
         tighten_lo(dc, cb.value, true, coll);
@@ -18127,7 +18292,7 @@ TableStatistics TableStatistics::Filter(const Schema& schema,
       contradiction = true;
       break;
     }
-    if (dc.lower && dc.upper) {
+    if (dc.lower && dc.upper && !dc.has_cross_coll) {
       const Collation coll = CollationOf((*stats_)[i].CollationId());
       const int c = CompareUnderCollation(*dc.lower, *dc.upper, coll);
       if (c > 0 || (c == 0 && (!dc.lower_inc || !dc.upper_inc))) {
@@ -18205,7 +18370,7 @@ TableStatistics TableStatistics::Filter(const Schema& schema,
     if (ncs[i] == NullConstraint::kNone && !dc.has_constraint) {
       s *= col_mult;
       s.base_domain_ndv_ = orig_base_ndv;
-    } else if (orig.Unmeasured()) {
+    } else if (orig.Unmeasured() || dc.has_cross_coll) {
       s *= col_mult;
       s.base_domain_ndv_ = orig_base_ndv;
     } else if (orig.non_null_count_ == 0 || result.row_count_ == 0) {
