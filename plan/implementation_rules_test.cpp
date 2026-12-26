@@ -12904,15 +12904,34 @@ TEST_F(ImplementationRulesTest,
     return alts[0];
   };
 
-  // Root UNION ALL (fanout allowed) keeps baseline 0.25 * rows write cost.
-  const auto root_u2 = anchor_alt(make_union(2), 2);
-  EXPECT_DOUBLE_EQ(root_u2.local_cost, rows * 0.25);
+  // Root UNION ALL of blocking HashAgg consumers (fanout allowed) keeps
+  // baseline 0.25 * rows write cost.
+  auto make_union_agg = [&](size_t k) -> Plan {
+    std::vector<Plan> branches;
+    branches.reserve(k);
+    for (size_t i = 0; i < k; ++i) {
+      branches.push_back(wrap_agg(make_consumer()));
+    }
+    return std::make_shared<SetOperationPlan>(std::move(branches),
+                                              SetOperationKind::kUnionAll);
+  };
+  auto wrap_outer_agg = [&](Plan in) -> Plan {
+    AggregatePayload pl;
+    pl.group_keys = {NamedExpression("k", ColumnValueExp(ColumnName("", "k")))};
+    pl.aggregates = {NamedExpression(
+        "m2",
+        AggregateExpressionExp(AggregationType::kMax,
+                               ColumnValueExp(ColumnName("", "m")), false))};
+    return std::make_shared<HashAggregatePlan>(std::move(in), pl);
+  };
+  const auto root_u2_agg = anchor_alt(make_union_agg(2), 2);
+  EXPECT_DOUBLE_EQ(root_u2_agg.local_cost, rows * 0.25);
 
   // UNION ALL beneath blocking HashAggregate (SplitMultiDistinctAgg shape)
   // charges 1 write + K reads total (across anchor + K consumers).
-  const auto blocked_u2 = anchor_alt(wrap_agg(make_union(2)), 2);
-  const auto blocked_u3 = anchor_alt(wrap_agg(make_union(3)), 3);
-  EXPECT_GT(blocked_u2.local_cost, root_u2.local_cost);
+  const auto blocked_u2 = anchor_alt(wrap_outer_agg(make_union_agg(2)), 2);
+  const auto blocked_u3 = anchor_alt(wrap_outer_agg(make_union_agg(3)), 3);
+  EXPECT_GT(blocked_u2.local_cost, root_u2_agg.local_cost);
   EXPECT_DOUBLE_EQ(blocked_u2.local_cost + 2.0 * rows * 0.125, 3.0 * rows);
   EXPECT_DOUBLE_EQ(blocked_u3.local_cost + 3.0 * rows * 0.125, 4.0 * rows);
   EXPECT_DOUBLE_EQ(
@@ -12920,10 +12939,141 @@ TEST_F(ImplementationRulesTest,
           blocked_u2.cost_breakdown.seq_io + blocked_u2.cost_breakdown.spill_io,
       blocked_u2.local_cost);
 
+  // Bare root UNION ALL (no blocking consumer stage), root direct read, and
+  // single-consumer CTE (`uses == 1`) all charge 1 write + K reads.
+  const auto bare_u2 = anchor_alt(make_union(2), 2);
+  EXPECT_DOUBLE_EQ(bare_u2.local_cost + 2.0 * rows * 0.125, 3.0 * rows);
+  const auto single_root = anchor_alt(make_consumer(), 1);
+  EXPECT_DOUBLE_EQ(single_root.local_cost + 1.0 * rows * 0.125, 2.0 * rows);
+  const auto single_agg = anchor_alt(wrap_agg(make_consumer()), 1);
+  EXPECT_DOUBLE_EQ(single_agg.local_cost + 1.0 * rows * 0.125, 2.0 * rows);
+
+  // Self-join (`c a JOIN c b`) reads one side on HashJoin probe -> disallowed.
+  auto make_aliased = [&](std::string alias) -> Plan {
+    auto rn = std::make_shared<RelationRenamePlan>(prod, std::move(alias), "");
+    rn->SetSharedCte(true);
+    return rn;
+  };
+  const Plan self_join = std::make_shared<ProductPlan>(
+      make_aliased("a"), std::vector<ColumnName>{ColumnName("a", "k")},
+      make_aliased("b"), std::vector<ColumnName>{ColumnName("b", "k")},
+      HashJoinMode::kInMemory, JoinKind::kInner, 100);
+  const auto self_join_alt = anchor_alt(self_join, 2);
+  EXPECT_DOUBLE_EQ(self_join_alt.local_cost + 2.0 * rows * 0.125, 3.0 * rows);
+
+  // Direct SetOp (`INTERSECT`) rejects fanout (`OocSetOpInputSink`), whereas
+  // blocking `HashAgg` branches inside `INTERSECT` allow fanout.
+  const Plan direct_inter = std::make_shared<SetOperationPlan>(
+      std::vector<Plan>{make_consumer(), make_consumer()},
+      SetOperationKind::kIntersect);
+  EXPECT_DOUBLE_EQ(anchor_alt(direct_inter, 2).local_cost + 2.0 * rows * 0.125,
+                   3.0 * rows);
+  const Plan agg_inter = std::make_shared<SetOperationPlan>(
+      std::vector<Plan>{wrap_agg(make_consumer()), wrap_agg(make_consumer())},
+      SetOperationKind::kIntersect);
+  EXPECT_DOUBLE_EQ(anchor_alt(agg_inter, 2).local_cost, rows * 0.25);
+
+  // Two HashJoin build-side consumers allow fanout unless one enables
+  // `allow_build_side_flip`, implicit dynamic-filter flip, `semi_reduction`,
+  // or `surrogate_dim_spec`.
+  const Schema d1_sc(
+      "d1", {Column("k", ValueType::kInt64), Column("x", ValueType::kInt64),
+             Column("y", ValueType::kInt64)});
+  const Schema d2_sc(
+      "d2", {Column("k", ValueType::kInt64), Column("x", ValueType::kInt64),
+             Column("y", ValueType::kInt64)});
+  const Plan d1 = std::make_shared<ValuesPlan>(d1_sc, std::vector<Row>{});
+  const Plan d2 = std::make_shared<ValuesPlan>(d2_sc, std::vector<Row>{});
+  auto make_build_join = [&](const Plan& probe, const std::string& p_alias,
+                             const std::string& c_alias, bool flip,
+                             bool dyn_filter, bool semi_red) {
+    auto hj = std::make_shared<ProductPlan>(
+        probe, std::vector<ColumnName>{ColumnName(p_alias, "k")},
+        make_aliased(c_alias),
+        std::vector<ColumnName>{ColumnName(c_alias, "k")},
+        HashJoinMode::kInMemory, semi_red ? JoinKind::kSemi : JoinKind::kInner,
+        100);
+    hj->SetAllowBuildSideFlip(flip);
+    if (dyn_filter) {
+      hj->PreferDynamicFilter(/*build_left=*/false);
+    }
+    if (semi_red) {
+      hj->PreferSemiReduction();
+    }
+    return hj;
+  };
+  auto pair_joins = [&](Plan j1, Plan j2) -> Plan {
+    return std::make_shared<ProductPlan>(
+        std::move(j1), std::vector<ColumnName>{ColumnName("d1", "k")},
+        std::move(j2), std::vector<ColumnName>{ColumnName("d2", "k")},
+        HashJoinMode::kInMemory, JoinKind::kInner, 100);
+  };
+  EXPECT_DOUBLE_EQ(
+      anchor_alt(
+          pair_joins(make_build_join(d1, "d1", "c1", false, false, false),
+                     make_build_join(d2, "d2", "c2", false, false, false)),
+          2)
+          .local_cost,
+      rows * 0.25);
+  EXPECT_DOUBLE_EQ(
+      anchor_alt(
+          pair_joins(make_build_join(d1, "d1", "c1", true, false, false),
+                     make_build_join(d2, "d2", "c2", false, false, false)),
+          2)
+              .local_cost +
+          2.0 * rows * 0.125,
+      3.0 * rows);
+  EXPECT_DOUBLE_EQ(
+      anchor_alt(
+          pair_joins(make_build_join(d1, "d1", "c1", false, true, false),
+                     make_build_join(d2, "d2", "c2", false, false, false)),
+          2)
+              .local_cost +
+          2.0 * rows * 0.125,
+      3.0 * rows);
+  EXPECT_DOUBLE_EQ(
+      anchor_alt(
+          pair_joins(make_build_join(d1, "d1", "c1", false, false, true),
+                     make_build_join(d2, "d2", "c2", false, false, false)),
+          2)
+              .local_cost +
+          2.0 * rows * 0.125,
+      3.0 * rows);
+  {
+    const Plan j1 = make_build_join(d1, "d1", "c1", false, false, false);
+    AggregatePayload sd_pl;
+    sd_pl.group_keys = {
+        NamedExpression("a", ColumnValueExp(ColumnName("c1", "a")))};
+    sd_pl.aggregates = {NamedExpression(
+        "s",
+        AggregateExpressionExp(AggregationType::kSum,
+                               ColumnValueExp(ColumnName("d1", "x")), false))};
+    const Plan j1_sd = std::make_shared<HashAggregatePlan>(j1, sd_pl);
+    const Plan j2 = make_build_join(d2, "d2", "c2", false, false, false);
+    const Plan paired_sd = std::make_shared<ProductPlan>(
+        j1_sd, std::vector<ColumnName>{ColumnName("c1", "a")}, j2,
+        std::vector<ColumnName>{ColumnName("d2", "k")}, HashJoinMode::kInMemory,
+        JoinKind::kInner, 100);
+    EXPECT_DOUBLE_EQ(anchor_alt(paired_sd, 2).local_cost + 2.0 * rows * 0.125,
+                     3.0 * rows);
+  }
+
+  // `Limit` above root `UNION ALL` or nested blocking stage under root `UNION
+  // ALL` disables `root_concat_deferred` fanout.
+  const Plan lim_u2 = std::make_shared<LimitPlan>(make_union_agg(2), 10, 0);
+  EXPECT_DOUBLE_EQ(anchor_alt(lim_u2, 2).local_cost + 2.0 * rows * 0.125,
+                   3.0 * rows);
+  const Plan nested_u2 = std::make_shared<SetOperationPlan>(
+      std::vector<Plan>{wrap_outer_agg(wrap_agg(make_consumer())),
+                        wrap_agg(make_consumer())},
+      SetOperationKind::kUnionAll);
+  EXPECT_DOUBLE_EQ(anchor_alt(nested_u2, 2).local_cost + 2.0 * rows * 0.125,
+                   3.0 * rows);
+
   // Under a tight memory budget, per-stream spill I/O is charged for 1 write +
   // K reads.
   rctx.operator_memory_budget_bytes = size_t{64} << 10;
-  const auto spilled_u2 = anchor_alt(wrap_agg(make_union(2)), 2);
+  const auto spilled_u2 = anchor_alt(wrap_outer_agg(make_union_agg(2)), 2);
   EXPECT_GT(spilled_u2.cost_breakdown.spill_io, 0.0);
   EXPECT_GT(spilled_u2.local_cost, blocked_u2.local_cost);
 }

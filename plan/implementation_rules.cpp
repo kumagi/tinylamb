@@ -12869,101 +12869,228 @@ Alts ImplCteConsumer(const RuleArgs& a) {
   return {std::move(alt)};
 }
 
-// Matches `PipelineRunner::WireMultiConsumerFanout` (`pipeline_ir.cpp`):
-// unordered `UNION ALL` branches are marked `OnDemand` (`DeferUntilOpen`), and
-// `WireMultiConsumerFanout` refuses to promote an `OnDemand` branch into eager
-// 1-pass fanout when it feeds into a downstream blocking stage (such as
-// `SplitMultiDistinctAgg`'s outer `Aggregation`) or when any `Limit` is
-// present. In those shapes, `OocSharedCteSink` always materializes 1 full write
-// and each of the K consumers performs 1 full read (`SharedCteMaterialize`).
-bool IsSharedCteFanoutDisallowed(const Plan& root, const PlanBase* producer) {
+// Matches `PipelineRunner::WireMultiConsumerFanout` Pass 1 (Pattern A,
+// `pipeline_ir.cpp`): every live reader of `producer` must be the direct
+// `source` of an eligible blocking stage (excluding the root stage, streaming
+// source wrappers such as `HashJoin` probe / `OocConcatSource` /
+// `OocMergeAppendSource` / `OocStreamGroupAggSource` / `MergeJoin` /
+// `IncrementalSort` / `SortDistinct`, `OocSetOpInputSink`, nested
+// `OocSharedCteSink`, and `OocHashBuildSink` with `semi_reduction`,
+// `allow_build_side_flip`, or `surrogate_dim_spec`), `total_readers >= 2`, and
+// any `OnDemand` branch under an unordered `UNION ALL` must feed directly into
+// the root `OocConcatSource` with no `LimitOp` in the plan. Otherwise
+// `OocSharedCteSink` always materializes 1 full write + K full reads
+// (`SharedCteMaterialize`).
+bool IsSharedCteFanoutDisallowed(const Plan& root, const PlanBase* producer,
+                                 size_t uses) {
   if (!root || producer == nullptr) {
     return false;
   }
-  auto is_blocking = [](const PlanBase* node) noexcept -> bool {
-    switch (node->NodeKind()) {
-      case PlanKind::kAggregation: {
-        const auto* agg = static_cast<const AggregationPlan*>(node);
-        return agg->Strategy() == AggregationStrategy::kHash ||
-               agg->GroupKeys().empty();
-      }
-      case PlanKind::kWindow:
-      case PlanKind::kSort:
-      case PlanKind::kIncrementalSort:
-      case PlanKind::kTopN:
-      case PlanKind::kDistinct:
-      case PlanKind::kSortDistinct:
-      case PlanKind::kMergeJoin:
-      case PlanKind::kBandJoin:
-      case PlanKind::kFreeJoin:
-        return true;
-      case PlanKind::kProduct:
-        return static_cast<const ProductPlan*>(node)->RightIndex() == nullptr;
-      case PlanKind::kSetOperation: {
-        const auto* so = static_cast<const SetOperationPlan*>(node);
-        return so->Operation() != SetOperationKind::kUnionAll ||
-               !so->OrderKeys().empty();
-      }
-      default:
-        return false;
-    }
-  };
+  if (uses < 2) {
+    return true;
+  }
+  constexpr uint8_t kHasBlocking = 1U << 0;
+  constexpr uint8_t kConsumerEligible = 1U << 1;
+  constexpr uint8_t kInRootConcat = 1U << 2;
+  constexpr uint8_t kConsumerNeedsRootConcat = 1U << 3;
+  constexpr uint8_t kOnDemandBlocked = 1U << 4;
+  constexpr uint8_t kWrappedInSource = 1U << 5;
   bool has_limit = false;
-  bool cte_in_union_all = false;
-  // State bits: 0 = under_blocking, 1 = in_union_all,
-  // 2 = in_union_all_under_blocking.
+  bool cte_uses_root_concat = false;
   struct Frame {
     const PlanBase* node{nullptr};
     uint8_t state{0};
   };
   std::vector<Frame> stack{{root.get(), 0}};
-  std::unordered_map<const PlanBase*, uint8_t> seen_mask;
+  std::unordered_map<const PlanBase*, uint64_t> seen_states;
+  std::unordered_set<const PlanBase*> surrogate_dim_joins;
+  auto push_child = [&](const PlanBase* kid, uint8_t st) {
+    if (kid != nullptr) {
+      stack.push_back(Frame{kid, st});
+    }
+  };
+  auto blocking_child_state = [&](uint8_t st) noexcept -> uint8_t {
+    if ((st & (kOnDemandBlocked | kConsumerNeedsRootConcat)) != 0U) {
+      return static_cast<uint8_t>(kHasBlocking | kOnDemandBlocked);
+    }
+    if ((st & kInRootConcat) != 0U) {
+      return static_cast<uint8_t>(kHasBlocking | kConsumerEligible |
+                                  kConsumerNeedsRootConcat);
+    }
+    return static_cast<uint8_t>(kHasBlocking | kConsumerEligible);
+  };
   while (!stack.empty()) {
     const Frame f = stack.back();
     stack.pop_back();
     if (f.node == nullptr) {
       continue;
     }
-    if (f.node->NodeKind() == PlanKind::kRelationRename) {
+    const PlanKind pk = f.node->NodeKind();
+    if (pk == PlanKind::kRelationRename) {
       const auto* rn = static_cast<const RelationRenamePlan*>(f.node);
-      if (rn->IsSharedCte() && rn->GetSource().get() == producer) {
-        if ((f.state & 4U) != 0U) {
-          return true;
+      if (rn->IsSharedCte()) {
+        if (rn->GetSource().get() == producer) {
+          if ((f.state & kConsumerEligible) == 0U ||
+              (f.state & kOnDemandBlocked) != 0U) {
+            return true;
+          }
+          if ((f.state & kConsumerNeedsRootConcat) != 0U) {
+            cte_uses_root_concat = true;
+          }
+          continue;
         }
-        if ((f.state & 2U) != 0U) {
-          cte_in_union_all = true;
-        }
+        // A distinct shared CTE's `OocSharedCteSink` is not fanout-eligible.
+        push_child(rn->GetSource().get(), kHasBlocking);
         continue;
       }
     }
-    uint8_t next_state = f.state;
-    if (f.node->NodeKind() == PlanKind::kLimit ||
-        f.node->NodeKind() == PlanKind::kTopN) {
-      has_limit = true;
-    }
-    if (f.node->NodeKind() == PlanKind::kSetOperation) {
-      const auto* so = static_cast<const SetOperationPlan*>(f.node);
-      if (so->Operation() == SetOperationKind::kUnionAll &&
-          so->OrderKeys().empty()) {
-        next_state |= 2U;
-        if ((f.state & 1U) != 0U) {
-          next_state |= 4U;
-        }
-      }
-    }
-    if (is_blocking(f.node)) {
-      next_state |= 1U;
-    }
-    auto& mask = seen_mask[f.node];
-    if ((mask & next_state) == next_state && (mask & 8U) != 0U) {
+    const uint64_t bit = uint64_t{1} << f.state;
+    auto& visited = seen_states[f.node];
+    if ((visited & bit) != 0U) {
       continue;
     }
-    mask |= static_cast<uint8_t>(next_state | 8U);
-    for (const PlanBase* kid : f.node->PlanChildren()) {
-      stack.push_back(Frame{kid, next_state});
+    visited |= bit;
+    switch (pk) {
+      case PlanKind::kLimit:
+        has_limit = true;
+        for (const PlanBase* kid : f.node->PlanChildren()) {
+          push_child(kid, f.state);
+        }
+        break;
+      case PlanKind::kRelationRename:
+      case PlanKind::kSelection:
+      case PlanKind::kProjection:
+      case PlanKind::kSample:
+      case PlanKind::kUnnest:
+        for (const PlanBase* kid : f.node->PlanChildren()) {
+          push_child(kid, f.state);
+        }
+        break;
+      case PlanKind::kAggregation: {
+        const auto* agg = static_cast<const AggregationPlan*>(f.node);
+        const bool is_hash_or_global =
+            agg->Strategy() == AggregationStrategy::kHash ||
+            agg->GroupKeys().empty();
+        if (!is_hash_or_global) {
+          const uint8_t ws =
+              static_cast<uint8_t>((f.state & kHasBlocking) | kWrappedInSource);
+          for (const PlanBase* kid : f.node->PlanChildren()) {
+            push_child(kid, ws);
+          }
+          break;
+        }
+        if (agg->Strategy() == AggregationStrategy::kHash &&
+            !agg->GroupKeys().empty() && agg->Child() != nullptr) {
+          const PlanBase* unwrapped = agg->Child().get();
+          while (unwrapped != nullptr &&
+                 unwrapped->NodeKind() == PlanKind::kRelationRename) {
+            const auto* rn = static_cast<const RelationRenamePlan*>(unwrapped);
+            unwrapped = rn->IsSharedCte() ? nullptr : rn->GetSource().get();
+          }
+          if (unwrapped != nullptr &&
+              unwrapped->NodeKind() == PlanKind::kProduct) {
+            Exprs gkeys;
+            gkeys.reserve(agg->GroupKeys().size());
+            for (const NE& gk : agg->GroupKeys()) {
+              gkeys.push_back(gk.expression);
+            }
+            const HashAggJoinFusionInfo fi = ClassifyHashAggJoinFusion(
+                agg->Child(), gkeys, agg->Child()->GetSchema(), nullptr,
+                c::kInvalidGroup, 0.0, /*require_in_memory_mode=*/false);
+            if (fi.all_build_cols && !fi.group_join_fuse_shape) {
+              surrogate_dim_joins.insert(unwrapped);
+            }
+          }
+        }
+        const uint8_t cs = blocking_child_state(f.state);
+        for (const PlanBase* kid : f.node->PlanChildren()) {
+          push_child(kid, cs);
+        }
+        break;
+      }
+      case PlanKind::kWindow:
+      case PlanKind::kSort:
+      case PlanKind::kTopN:
+      case PlanKind::kDistinct:
+      case PlanKind::kFreeJoin: {
+        const uint8_t cs = blocking_child_state(f.state);
+        for (const PlanBase* kid : f.node->PlanChildren()) {
+          push_child(kid, cs);
+        }
+        break;
+      }
+      case PlanKind::kProduct: {
+        const auto* pp = static_cast<const ProductPlan*>(f.node);
+        const bool is_hash_join =
+            pp->RightIndex() == nullptr && !pp->PrefersBatchNestedLoop() &&
+            !pp->LeftKeys().empty() &&
+            pp->LeftKeys().size() == pp->RightKeys().size() &&
+            pp->Left() != nullptr && pp->Right() != nullptr;
+        const uint8_t probe_state =
+            static_cast<uint8_t>((f.state & kHasBlocking) | kWrappedInSource);
+        if (!is_hash_join) {
+          for (const PlanBase* kid : f.node->PlanChildren()) {
+            push_child(kid, probe_state);
+          }
+          break;
+        }
+        const JK jk = pp->Kind();
+        const bool build_left = jk != JK::kSingle &&
+                                !(jk == JK::kMark && pp->MarkNullAware()) &&
+                                pp->BuildLeft();
+        const bool implicit_flip =
+            jk == JK::kInner && pp->PrefersDynamicFilter() &&
+            !pp->ResidualNote() && !pp->PrefersSemiReduction() &&
+            !rg::any_of(pp->KeyNullSafe(), std::identity{});
+        const bool allow_flip = (jk != JK::kSingle && jk != JK::kMark) &&
+                                (pp->AllowBuildSideFlip() || implicit_flip);
+        const bool build_disallowed = pp->PrefersSemiReduction() ||
+                                      allow_flip ||
+                                      surrogate_dim_joins.contains(pp);
+        const uint8_t build_state =
+            build_disallowed
+                ? kHasBlocking
+                : static_cast<uint8_t>(kHasBlocking | kConsumerEligible);
+        push_child(build_left ? pp->Left().get() : pp->Right().get(),
+                   build_state);
+        push_child(build_left ? pp->Right().get() : pp->Left().get(),
+                   probe_state);
+        break;
+      }
+      case PlanKind::kSetOperation: {
+        const auto* so = static_cast<const SetOperationPlan*>(f.node);
+        if (so->Operation() == SetOperationKind::kUnionAll &&
+            so->OrderKeys().empty()) {
+          const uint8_t cs =
+              (f.state &
+               (kHasBlocking | kWrappedInSource | kOnDemandBlocked)) == 0U
+                  ? kInRootConcat
+                  : static_cast<uint8_t>((f.state & kHasBlocking) |
+                                         kOnDemandBlocked);
+          for (const PlanBase* kid : f.node->PlanChildren()) {
+            push_child(kid, cs);
+          }
+        } else {
+          // `OocSetOpInputSink` and `OocMergeAppendSource` are rejected as
+          // direct fanout consumers; nested blocking stages inside their
+          // branches are not marked `OnDemand`.
+          for (const PlanBase* kid : f.node->PlanChildren()) {
+            push_child(kid, kHasBlocking);
+          }
+        }
+        break;
+      }
+      default: {
+        const uint8_t ws =
+            static_cast<uint8_t>((f.state & kHasBlocking) | kWrappedInSource);
+        for (const PlanBase* kid : f.node->PlanChildren()) {
+          push_child(kid, ws);
+        }
+        break;
+      }
     }
   }
-  return has_limit && cte_in_union_all;
+  return has_limit && cte_uses_root_concat;
 }
 
 Alts ImplCteAnchor(const RuleArgs& a) {
@@ -13012,7 +13139,7 @@ Alts ImplCteAnchor(const RuleArgs& a) {
     }
   }
   double local_startup = write_cost;
-  if (IsSharedCteFanoutDisallowed(a.ch[1].plan, a.ch[0].plan.get()) &&
+  if (IsSharedCteFanoutDisallowed(a.ch[1].plan, a.ch[0].plan.get(), uses) &&
       prod_rows > 0.0) {
     // Charge full SharedCteMaterialize I/O (1 full write + K full reads,
     // including per-stream spill I/O when exceeding the operator budget)
