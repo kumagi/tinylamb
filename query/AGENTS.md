@@ -228,6 +228,13 @@ that resolves a subquery FROM item against the catalog must check
 `IsShadowedCte()`. Tests: `SqlCteShadowingTest.*`,
 `OptimizerTest.ShadowedCteNamesNeverResolveToBaseTables`.
 
+Views expand earlier, in the AST visitor, so the visitor tracks WITH scopes
+itself (`CteNameScope`). A visible CTE suppresses the expansion of a view with
+its name; a non-recursive body sees only the entries before it. The bodies of
+views and SQL functions are visited with an empty scope, and a CTE named like a
+table they read is renamed (`dim$with`), because the body is spliced into the
+statement the CTE is visible in. Tests: `SqlCteViewShadowingTest.*`.
+
 CTE execution strategy is decided before the plan is built, in
 `PrepareStatement`, and the order is load-bearing: `InlineSingleUseCtes`
 (non-recursive entry with exactly one reference becomes a derived source, so

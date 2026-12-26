@@ -173,6 +173,36 @@ struct UdfExpansionFrame {
   size_t mask_depth;
 };
 
+// WITH names visible at the node being visited, innermost scope first. A CTE
+// hides a view of the same name, so FROM must consult this before the view
+// registry.
+struct CteNameScope {
+  const CteNameScope* outer{nullptr};
+  // Lowercase name -> table name references must carry; empty keeps the
+  // spelling of the reference.
+  std::unordered_map<std::string, std::string> names;
+};
+
+extern thread_local const CteNameScope* t_cte_scope;
+
+// Installs `scope` until destruction. nullptr isolates the body of a stored
+// definition (view, SQL function), which must not see its caller's CTEs.
+class ScopedCteNames {
+ public:
+  explicit ScopedCteNames(const CteNameScope* scope) noexcept
+      : previous_(t_cte_scope) {
+    t_cte_scope = scope;
+  }
+  ~ScopedCteNames() { t_cte_scope = previous_; }
+  ScopedCteNames(const ScopedCteNames&) = delete;
+  ScopedCteNames& operator=(const ScopedCteNames&) = delete;
+  ScopedCteNames(ScopedCteNames&&) = delete;
+  ScopedCteNames& operator=(ScopedCteNames&&) = delete;
+
+ private:
+  const CteNameScope* previous_;
+};
+
 extern thread_local std::vector<UdfExpansionFrame> t_udf_frames;
 extern thread_local std::vector<std::unordered_set<std::string>>
     t_udf_bound_masks;

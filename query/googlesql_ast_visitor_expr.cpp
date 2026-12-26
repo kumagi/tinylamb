@@ -898,6 +898,7 @@ ExprOr ExpandUdfCall(const string& name, ExprVec args) {
     return Status(Status::kNotExists, "udf not registered");
   }
   SqlUdf& udf = *found;
+  const ScopedCteNames definition_scope(nullptr);
   for (size_t i = args.size();
        i < udf.parameters.size() && i < udf.default_values.size() &&
        udf.default_values[i];

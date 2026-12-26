@@ -43,6 +43,7 @@ namespace ast_visitor_detail {
 // Original SQL text for slicing tokens omitted from the AST dump (e.g. set-op
 // operators, TABLESAMPLE units, LATERAL, CREATE INDEX modifiers, LockMode).
 thread_local const std::string* t_visit_source = nullptr;
+thread_local const CteNameScope* t_cte_scope = nullptr;
 
 class VisitSourceScope {
  public:
@@ -749,22 +750,117 @@ Status ApplyRecursiveDepthFromAliased(SelectStatement* statement,
   return Status::kSuccess;
 }
 
+struct WithEntry {
+  const Node* aliased;
+  const Node* name;
+  const Node* body;
+};
+
+std::vector<WithEntry> WithEntries(const Node& with) {
+  std::vector<WithEntry> entries;
+  for (const Node* entry : with.Children("WithClauseEntry")) {
+    const Node* aliased = entry->Child("AliasedQuery");
+    const Node* name =
+        aliased != nullptr ? aliased->Child("Identifier") : nullptr;
+    const Node* body = aliased != nullptr ? aliased->Child("Query") : nullptr;
+    if (name != nullptr && body != nullptr) {
+      entries.push_back({.aliased = aliased, .name = name, .body = body});
+    }
+  }
+  return entries;
+}
+
+// Lowercase names of the tables read inside the views and SQL functions
+// `query` expands, directly or through other definitions.
+StrSet TablesReadByExpandedDefinitions(const Node& query) {
+  StrSet tables;
+  const auto* views = FindViewRegistry();
+  if ((views == nullptr || views->empty()) &&
+      !HasUdfDefinitionsForCurrentScope()) {
+    return tables;
+  }
+  std::unordered_set<const Node*> expanded;
+  std::vector<std::pair<const Node*, bool>> pending{{&query, false}};
+  while (!pending.empty()) {
+    const auto [node, in_definition] = pending.back();
+    pending.pop_back();
+    const bool is_table = node->kind == "TablePathExpression";
+    if (is_table || node->kind == "TVF" || node->kind == "FunctionCall") {
+      const Node* path = node->Child("PathExpression");
+      const auto name = path != nullptr ? Path(*path) : StatusOr<string>("");
+      const string lowered = name.HasValue() ? Lower(name.Value()) : string();
+      const Node* definition = nullptr;
+      if (!is_table) {
+        const SqlUdf* udf = lowered.empty() ? nullptr : FindUdf(lowered);
+        definition = udf != nullptr ? udf->body : nullptr;
+      } else {
+        if (in_definition && !lowered.empty()) {
+          tables.insert(lowered);
+        }
+        if (views != nullptr) {
+          const auto view = views->find(lowered);
+          definition =
+              view != views->end() ? view->second.query.get() : nullptr;
+        }
+      }
+      if (definition != nullptr && expanded.insert(definition).second) {
+        pending.emplace_back(definition, true);
+      }
+    }
+    for (const auto& child : node->children) {
+      pending.emplace_back(child.get(), in_definition);
+    }
+  }
+  return tables;
+}
+
+// Scope of the main body of `query`: every WITH name is visible. Expanding a
+// definition splices its table names into `query`, so a CTE with one of those
+// names is renamed to keep the spliced reference on the catalog.
+StatusOr<CteNameScope> DeclareCteNames(const Node& query, const Node& with) {
+  CteNameScope scope{.outer = t_cte_scope, .names = {}};
+  const StrSet spliced = TablesReadByExpandedDefinitions(query);
+  for (const WithEntry& entry : WithEntries(with)) {
+    ASSIGN_OR_RETURN(string, cte_name, Identifier(*entry.name));
+    string lowered = Lower(cte_name);
+    string target = spliced.contains(lowered) ? cte_name + "$with" : string();
+    scope.names.try_emplace(std::move(lowered), std::move(target));
+  }
+  return scope;
+}
+
+const string* FindVisibleCte(SV name) {
+  const string lowered = Lower(name);
+  for (const auto* scope = t_cte_scope; scope != nullptr;
+       scope = scope->outer) {
+    if (const auto it = scope->names.find(lowered); it != scope->names.end()) {
+      return &it->second;
+    }
+  }
+  return nullptr;
+}
+
+// Requires `t_cte_scope` to be the scope DeclareCteNames built for `query`.
 Status ApplyWithClause(const Node& query, SelectStatement* statement) {
   const Node* with = query.Child("WithClause");
   if (with == nullptr) {
     return Status::kSuccess;
   }
   const bool recursive = Lower(with->detail).find("recursive") != kNpos;
-  for (const Node* entry : with->Children("WithClauseEntry")) {
-    const Node* aliased = entry->Child("AliasedQuery");
-    const Node* name =
-        aliased != nullptr ? aliased->Child("Identifier") : nullptr;
-    const Node* body = aliased != nullptr ? aliased->Child("Query") : nullptr;
-    if (name == nullptr || body == nullptr) {
-      continue;
-    }
+  const CteNameScope& declared = *t_cte_scope;
+  // A non-recursive body sees only the entries before it, never itself.
+  CteNameScope earlier{.outer = declared.outer, .names = {}};
+  const ScopedCteNames body_scope(recursive ? &declared : &earlier);
+  for (const auto& [aliased, name, body] : WithEntries(*with)) {
     ASSIGN_OR_RETURN(string, cte_name, Identifier(*name));
     ASSIGN_OR_RETURN(SelectPtr, cte_query, VisitQuery(*body));
+    const auto declaration = declared.names.find(Lower(cte_name));
+    if (declaration != declared.names.end()) {
+      earlier.names.insert(*declaration);
+      if (!declaration->second.empty()) {
+        cte_name = declaration->second;
+      }
+    }
     if (recursive) {
       statement->AddRecursiveWithQuery(cte_name, std::move(cte_query));
       RETURN_IF_FAIL(
@@ -1188,6 +1284,7 @@ Status VisitUserTvf(const Node& node, const string& function_name,
         eval_const(arg_expr, "table function arguments must be constant: "),
         &bindings[tvf->parameters[arg_index++].first]));
   }
+  const ScopedCteNames definition_scope(nullptr);
   for (; arg_index < tvf->parameters.size(); ++arg_index) {
     const auto& default_expr = tvf->default_values[arg_index];
     if (default_expr == nullptr) {
@@ -1310,7 +1407,12 @@ StatusOr<SelectSource> VisitTableSource(const Node& node, JoinType join_type,
     if (source.alias.empty()) {
       source.alias = source.table;
     }
-    if (const auto* views = FindViewRegistry(); views != nullptr) {
+    const string* cte = FindVisibleCte(dotted);
+    if (cte != nullptr && !cte->empty()) {
+      source.table = *cte;
+    }
+    if (const auto* views = FindViewRegistry();
+        cte == nullptr && views != nullptr) {
       const auto found_view = views->find(Lower(dotted));
       const bool shadowed_by_temp_table =
           found_view != views->end() && !found_view->second.is_temp &&
@@ -1331,6 +1433,7 @@ StatusOr<SelectSource> VisitTableSource(const Node& node, JoinType join_type,
           return AstStatus("view expansion too deep: " + dotted);
         }
         const VisitSourceScope defining_source(found_view->second.source);
+        const ScopedCteNames definition_scope(nullptr);
         RETURN_IF_FAIL(
             SetFrom(VisitQuery(*found_view->second.query), &source.query));
         source.table.clear();
@@ -2453,9 +2556,7 @@ Status VisitGroupByClause(const Node& group, SelectStatement* stmt,
   return Status::kSuccess;
 }
 
-}  // namespace
-
-StatusOr<SelectPtr> VisitQuery(const Node& query) {
+StatusOr<SelectPtr> VisitQueryBody(const Node& query) {
   const Node* sel = (query.kind == "Select") ? &query : query.Child("Select");
   if (sel == nullptr) {
     if (const Node* set_op = (query.kind == "SetOperation")
@@ -2846,6 +2947,18 @@ StatusOr<SelectPtr> VisitQuery(const Node& query) {
   }
   return query.kind != "Select" ? FoldPipeOperators(query, std::move(stmt))
                                 : StatusOr<SelectPtr>(std::move(stmt));
+}
+
+}  // namespace
+
+StatusOr<SelectPtr> VisitQuery(const Node& query) {
+  const Node* with = query.Child("WithClause");
+  if (with == nullptr) {
+    return VisitQueryBody(query);
+  }
+  ASSIGN_OR_RETURN(CteNameScope, scope, DeclareCteNames(query, *with));
+  const ScopedCteNames cte_names(&scope);
+  return VisitQueryBody(query);
 }
 
 namespace {

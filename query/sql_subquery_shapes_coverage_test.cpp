@@ -800,4 +800,122 @@ TEST_F(SqlCteShadowingTest, PipeOperatorsSeeTheWithClause) {
                 Row({Value(2), Value(5)}));
 }
 
+// A CTE hides a view of the same name within the WITH scope only, and the view
+// keeps reading the relations its own definition names.
+class SqlCteViewShadowingTest : public SqlCteShadowingTest {
+ protected:
+  void SetUp() override {
+    SqlCteShadowingTest::SetUp();
+    if (IsSkipped()) {
+      return;
+    }
+    Query("CREATE VIEW v AS SELECT 1 AS d_sk, 100 AS m");
+    Query("CREATE VIEW over_dim AS SELECT d_sk, m FROM dim");
+    Query("CREATE VIEW over_view AS SELECT d_sk, m FROM over_dim");
+  }
+};
+
+TEST_F(SqlCteViewShadowingTest, CteHidesTheView) {
+  const std::string with = "WITH v AS (SELECT 2 AS d_sk, 5 AS m) ";
+  const Row expected({Value(2), Value(5)});
+
+  ExpectOnlyRow(with + "SELECT v.d_sk, v.m FROM v", expected);
+  ExpectOnlyRow(with + "SELECT a.d_sk, b.m FROM V a, v b", expected);
+  ExpectOnlyRow(with +
+                    "SELECT f.d_sk, (SELECT m FROM v) FROM fact f WHERE "
+                    "EXISTS (SELECT 1 FROM v WHERE v.d_sk = f.d_sk)",
+                expected);
+  ExpectOnlyRow(with +
+                    "SELECT f.d_sk, x.m FROM fact f LEFT JOIN "
+                    "(v x JOIN v y ON x.d_sk = y.d_sk) ON f.d_sk = x.d_sk "
+                    "WHERE f.d_sk = 2",
+                expected);
+  ExpectOnlyRow(with +
+                    "SELECT f.d_sk, SUM(v.m) FROM fact f JOIN v "
+                    "USING (d_sk) GROUP BY f.d_sk",
+                expected);
+  ExpectOnlyRow(with + "FROM fact |> JOIN v USING (d_sk) |> SELECT d_sk, m",
+                expected);
+  ExpectColumn(with +
+                   "SELECT d_sk FROM v UNION ALL SELECT d_sk + 10 FROM v "
+                   "ORDER BY d_sk",
+               "2,12");
+  ExpectColumn(
+      "WITH RECURSIVE v AS (SELECT 2 AS d_sk UNION ALL "
+      "SELECT d_sk + 1 FROM v WHERE d_sk < 4) SELECT d_sk FROM v ORDER BY d_sk",
+      "2,3,4");
+}
+
+TEST_F(SqlCteViewShadowingTest, ViewIsVisibleOutsideTheCteScope) {
+  // A non-recursive body sees neither itself nor a later sibling.
+  ExpectOnlyRow("WITH v AS (SELECT * FROM v) SELECT d_sk, m FROM v",
+                Row({Value(1), Value(100)}));
+  ExpectOnlyRow(
+      "WITH v AS (SELECT d_sk + 1 AS d_sk FROM v) "
+      "SELECT a.d_sk, b.d_sk FROM v a, v b",
+      Row({Value(2), Value(2)}));
+  ExpectOnlyRow(
+      "WITH c AS (SELECT d_sk FROM v), v AS (SELECT 2 AS d_sk), "
+      "e AS (SELECT d_sk + 1 AS d_sk FROM v) "
+      "SELECT c.d_sk, v.d_sk, e.d_sk FROM c, v, e",
+      Row({Value(1), Value(2), Value(3)}));
+  // A nested WITH ends with its query.
+  ExpectOnlyRow(
+      "SELECT q.d_sk, v.d_sk FROM "
+      "(WITH v AS (SELECT 2 AS d_sk) SELECT d_sk FROM v) q, v",
+      Row({Value(2), Value(1)}));
+  ExpectOnlyRow(
+      "SELECT (WITH v AS (SELECT 2 AS d_sk) SELECT d_sk FROM v), d_sk FROM v",
+      Row({Value(2), Value(1)}));
+  ExpectOnlyRow(
+      "WITH v AS (SELECT 2 AS d_sk) SELECT q.d_sk, v.d_sk FROM "
+      "(WITH v AS (SELECT d_sk + 5 AS d_sk FROM v) SELECT d_sk FROM v) q, v",
+      Row({Value(7), Value(2)}));
+  ExpectColumn(
+      "(WITH v AS (SELECT 2 AS d_sk) SELECT d_sk FROM v) "
+      "UNION ALL SELECT d_sk + 10 FROM v ORDER BY d_sk",
+      "2,11");
+}
+
+TEST_F(SqlCteViewShadowingTest, ViewBodyIgnoresTheCallersCtes) {
+  const std::string with = "WITH dim AS (SELECT 2 AS d_sk, 5 AS m) ";
+  const Row expected({Value(1), Value(100), Value(2)});
+
+  ExpectOnlyRow(with + "SELECT d_sk, m FROM over_dim",
+                Row({Value(1), Value(100)}));
+  ExpectOnlyRow(with + "SELECT w.d_sk, w.m, dim.d_sk FROM over_dim w, dim",
+                expected);
+  ExpectOnlyRow(with + "SELECT w.d_sk, w.m, dim.d_sk FROM over_view w, dim",
+                expected);
+  ExpectOnlyRow(
+      "WITH over_dim AS (SELECT 2 AS d_sk, 5 AS m) "
+      "SELECT w.d_sk, w.m, over_dim.d_sk FROM over_view w, over_dim",
+      expected);
+  ExpectOnlyRow(with +
+                    "SELECT f.d_sk, dim.d_sk FROM fact f, dim WHERE EXISTS "
+                    "(SELECT 1 FROM over_dim w WHERE w.d_sk = f.d_sk)",
+                Row({Value(1), Value(2)}));
+  // The view is read from inside the CTE that shadows its base table.
+  ExpectOnlyRow(
+      "WITH dim AS (SELECT d_sk + 1 AS d_sk FROM over_dim) "
+      "SELECT w.d_sk, dim.d_sk FROM over_dim w, dim",
+      Row({Value(1), Value(2)}));
+  ExpectColumn(
+      "WITH RECURSIVE dim AS (SELECT d_sk + 1 AS d_sk FROM over_dim UNION ALL "
+      "SELECT d_sk + 1 FROM dim WHERE d_sk < 3) "
+      "SELECT dim.d_sk FROM over_dim w, dim ORDER BY 1",
+      "2,3");
+}
+
+TEST_F(SqlCteViewShadowingTest, FunctionBodyIgnoresTheCallersCtes) {
+  Query("CREATE TEMP FUNCTION view_key() AS ((SELECT MAX(d_sk) FROM v))");
+  Query("CREATE TEMP FUNCTION dim_key() AS ((SELECT MAX(d_sk) FROM dim))");
+
+  ExpectOnlyRow("WITH v AS (SELECT 2 AS d_sk) SELECT view_key(), d_sk FROM v",
+                Row({Value(1), Value(2)}));
+  ExpectOnlyRow(
+      "WITH dim AS (SELECT 2 AS d_sk) SELECT dim_key(), d_sk FROM dim",
+      Row({Value(1), Value(2)}));
+}
+
 }  // namespace tinylamb
