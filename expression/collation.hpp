@@ -3,6 +3,7 @@
 #define TINYLAMB_EXPRESSION_COLLATION_HPP
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <vector>
 
@@ -21,6 +22,16 @@ class Schema;
 [[nodiscard]] Collation CollationOfExpression(const Expression& expression);
 [[nodiscard]] Collation CollationOfExpression(const Expression& expression,
                                               const Schema& schema);
+
+// True when some value of `expression` can carry `collation` at runtime, even
+// where CollationOfExpression says kNone (COALESCE(ci_column, 'x')).
+// `column_may_carry` answers for the columns it reads.
+[[nodiscard]] bool ExpressionMayProduceCollation(
+    const Expression& expression, Collation collation,
+    const std::function<bool(const ColumnName&)>& column_may_carry);
+
+// True when `value` is und:ci text or a STRUCT / ARRAY holding some.
+[[nodiscard]] bool HoldsCaseInsensitiveText(const Value& value) noexcept;
 
 struct CollatedOrdinal {
   int64_t ordinal{0};

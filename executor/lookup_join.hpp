@@ -8,6 +8,7 @@
 
 #include "common/constants.hpp"
 #include "common/join_kind.hpp"
+#include "common/status_or.hpp"
 #include "executor/executor_base.hpp"
 #include "expression/expression.hpp"
 #include "index/index.hpp"
@@ -21,7 +22,9 @@ class Transaction;
 // equality prefix [0, range_position) plus optional single/interval range bound
 // on `range_position`. The seek is only an enclosure; Matches re-checks all
 // join keys and range bounds per candidate, falling back to a prefix scan on
-// NULL, NaN, cross-typed, or unsigned bounds.
+// NULL, NaN, cross-typed, or unsigned bounds. An und:ci probe value has no
+// single position in a byte-ordered index, so the seek stops at the key column
+// before it (down to the whole index) and Matches decides.
 class LookupJoin : public ExecutorBase {
  public:
   LookupJoin(
@@ -52,7 +55,8 @@ class LookupJoin : public ExecutorBase {
   bool EmitUnmatchedLeft(Row* dst);
   bool Load();
   void BuildSeekRange(const Row& left_key);
-  [[nodiscard]] bool Matches(const Row& left_key, const Row& right_row) const;
+  [[nodiscard]] StatusOr<bool> Matches(const Row& left_key,
+                                       const Row& right_row) const;
   [[nodiscard]] std::optional<Value> SecondRangeBound() const;
 
   Transaction& txn_;
@@ -76,6 +80,9 @@ class LookupJoin : public ExecutorBase {
   std::vector<Value> begin_key_;
   std::vector<Value> end_key_;
   bool at_most_one_{false};
+  // The current probe scans more than its equality prefix, so several keys of a
+  // unique index can match it.
+  bool widened_probe_{false};
   JoinKind kind_{JoinKind::kInner};
   Expression residual_;
   std::vector<Expression> residual_conjuncts_;

@@ -2560,6 +2560,56 @@ int TraceColumnToBaseSlot(const Plan& root, const CN& col,
   return -1;
 }
 
+// True when the type of `col` declares und:ci text, itself or nested.
+bool DeclaresCiText(const Column& col) {  // NOLINT(misc-no-recursion)
+  return IsCi(col) || (col.HasNestedType() &&
+                       rg::any_of(col.NestedColumns(), DeclaresCiText));
+}
+
+// True when `col` of `root` can hold und:ci values, including where a
+// conditional over an und:ci branch declares no collation. A relation imported
+// from another memo hides its expressions and answers by its schema alone.
+bool ColumnMayHoldCiText(  // NOLINT(misc-no-recursion)
+    const PlanBase* root, const CN& col) {
+  if (root == nullptr) {
+    return false;
+  }
+  const int off = ResolveResidualCol(root->GetSchema(), col);
+  if (off < 0) {
+    return false;
+  }
+  const Column& out = root->GetSchema().GetColumn(ToSz(off));
+  if (DeclaresCiText(out)) {
+    return true;
+  }
+  const PlanKind kind = root->NodeKind();
+  if ((out.Type() != VT::kVarChar && out.Type() != VT::kStruct &&
+       out.Type() != VT::kArray) ||
+      IsBaseScanKind(kind)) {
+    return false;
+  }
+  if (kind == PlanKind::kProjection) {
+    const auto& proj = static_cast<const ProjectionPlan&>(*root);
+    return ToSz(off) < proj.Columns().size() &&
+           ExpressionMayProduceCollation(
+               proj.Columns()[ToSz(off)].expression,
+               Collation::kCaseInsensitive,
+               [&](const CN& in) {
+                 return ColumnMayHoldCiText(proj.GetSource().get(), in);
+               });
+  }
+  const bool positional =
+      kind == PlanKind::kRelationRename || kind == PlanKind::kSetOperation;
+  return rg::any_of(root->PlanChildren(), [&](const PlanBase* child) {
+    const Schema& in = child->GetSchema();
+    if (!positional) {
+      return ColumnMayHoldCiText(child, col);
+    }
+    return ToSz(off) < in.ColumnCount() &&
+           ColumnMayHoldCiText(child, in.GetColumn(ToSz(off)).Name());
+  });
+}
+
 // True when `root` deduplicates to at most one row per value of `col`
 // (including at most one NULL row) via a single-key GROUP BY or DISTINCT.
 bool IsSingleKeyDedupColumn(const Plan& root, const CN& col) {
@@ -7503,8 +7553,12 @@ void AddIndexJoinAlts(const Memo& memo, GroupId rgrp, const Expr& pred,
     if (!rg::all_of(std::views::iota(size_t{0}, plen), [&](size_t k) {
           const Column* rc = FindCol(phys, probe->right_columns[k]);
           const Column* lc = FindCol(lsc, probe->left_columns[k]);
+          // An und:ci probe value matches keys all over a byte-ordered index.
           return !rc || !lc ||
-                 (IsCi(*rc) ? lc->GetCollation() != kBinByte : !IsCi(*lc));
+                 (IsCi(*rc) ? lc->GetCollation() != kBinByte
+                            : !DeclaresCiText(*rc) &&
+                                  !ColumnMayHoldCiText(left.plan.get(),
+                                                       probe->left_columns[k]));
         })) {
       continue;
     }

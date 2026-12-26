@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -210,7 +211,63 @@ BranchCollation StaticCollationImpl(  // NOLINT(misc-no-recursion)
   return (conflict || !has_branch) ? BranchCollation{} : acc;
 }
 
+bool MayProduceCollationImpl(  // NOLINT(misc-no-recursion)
+    const ExpressionBase* expression, Collation collation,
+    const std::function<bool(const ColumnName&)>& column_may_carry,
+    size_t depth) {
+  if (expression == nullptr) {
+    return false;
+  }
+  if (depth > 128) {
+    return true;
+  }
+  switch (expression->NodeKind()) {
+    case TypeTag::kColumnValue:
+      return column_may_carry(expression->AsColumnValue().GetColumnName());
+    case TypeTag::kConstantValue:
+      return CollationOf(expression->AsConstantValue().GetValue()) == collation;
+    case TypeTag::kFunctionCallExp: {
+      const auto& call = expression->AsFunctionCallExpression();
+      if (call.FuncName() == "collate" && call.Args().size() == 2) {
+        const std::optional<std::string_view> spec =
+            LiteralCollationSpec(call.Args()[1]);
+        return !spec.has_value() || CollationOfSpec(*spec) == collation;
+      }
+      break;
+    }
+    default:
+      break;
+  }
+  return AnyValueBranch(*expression, [&](const ExpressionBase* branch) {
+    return MayProduceCollationImpl(branch, collation, column_may_carry,
+                                   depth + 1);
+  });
+}
+
 }  // namespace
+
+bool ExpressionMayProduceCollation(
+    const Expression& expression, Collation collation,
+    const std::function<bool(const ColumnName&)>& column_may_carry) {
+  return MayProduceCollationImpl(expression.get(), collation, column_may_carry,
+                                 0);
+}
+
+bool HoldsCaseInsensitiveText(  // NOLINT(misc-no-recursion)
+    const Value& value) noexcept {
+  if (value.IsNull()) {
+    return false;
+  }
+  if (value.type == ValueType::kArray) {
+    return std::ranges::any_of(value.ArrayElements(), HoldsCaseInsensitiveText);
+  }
+  if (value.type == ValueType::kStruct) {
+    return std::ranges::any_of(value.StructFields(), [](const auto& field) {
+      return HoldsCaseInsensitiveText(field.second);
+    });
+  }
+  return value.type == ValueType::kVarChar && value.IsCaseInsensitive();
+}
 
 Collation CollationOfExpression(const Expression& expression) {
   return StaticCollationImpl(

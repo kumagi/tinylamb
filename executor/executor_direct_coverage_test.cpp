@@ -1,6 +1,7 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cmath>
@@ -39,6 +40,7 @@
 #include "executor/foreign_key.hpp"
 #include "executor/full_scan.hpp"
 #include "executor/insert.hpp"
+#include "executor/lookup_join.hpp"
 #include "executor/pipeline_lowering.hpp"
 #include "executor/projection.hpp"
 #include "executor/selection.hpp"
@@ -1090,6 +1092,113 @@ TEST(ExecutorDirectCoverageTest,
     EXPECT_EQ(dup_ins.GetStatus().GetCode(), StatusCode::kDuplicates);
     ASSERT_SUCCESS(ctx.Abort());
   }
+}
+
+Value CiText(std::string_view text) {
+  return Value(std::string(text))
+      .WithCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+}
+
+// An und:ci probe value has no single position in a byte-ordered index; the
+// seek has to widen, whatever plan sent it there.
+TEST(ExecutorDirectCoverageTest, LookupJoinWidensCaseInsensitiveProbes) {
+  auto db_or = Database::Create("lookup-join-ci-" + RandomString());
+  ASSERT_TRUE(db_or.HasValue()) << db_or.GetStatus();
+  auto db = db_or.MoveValue();
+  const ScopeExit cleanup([&]() { db->DeleteAll(); });
+  Column binary_key("k", ValueType::kVarChar);
+  binary_key.SetCollation(static_cast<uint8_t>(Collation::kBinary));
+  TransactionContext ctx = db->BeginContext();
+  // {name, key column, index mode, index key}
+  const auto make_table = [&](const std::string& name, const Column& key,
+                              IndexMode mode, std::vector<slot_t> index_key) {
+    const Schema schema(name, {Column("g", ValueType::kInt64), key,
+                               Column("id", ValueType::kInt64)});
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, schema));
+    int64_t id = 0;
+    for (const char* text : {"a", "A", "b", "B", "c"}) {
+      ++id;
+      ASSERT_SUCCESS(
+          tbl.Insert(ctx.txn_, Row({Value(id % 2), Value(text), Value(id)}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(db->CreateIndex(
+        ctx, name, IndexSchema(name + "_k", std::move(index_key), {}, mode)));
+  };
+  const Column plain_key("k", ValueType::kVarChar);
+  make_table("plain_nu", plain_key, IndexMode::kNonUnique, {1});
+  make_table("plain_u", plain_key, IndexMode::kUnique, {1});
+  make_table("plain_gk", plain_key, IndexMode::kUnique, {0, 1});
+  make_table("bin_k", binary_key, IndexMode::kNonUnique, {1});
+  const std::vector<Row> probes = {Row({Value(int64_t{1}), CiText("A")}),
+                                   Row({Value(int64_t{0}), Value("a")}),
+                                   Row({Value(int64_t{0}), CiText("b")}),
+                                   Row({Value(int64_t{1}), CiText("z")}),
+                                   Row({Value(int64_t{1}), Value()})};
+  // Returns "probe:match" pairs, or the bare probe for rows without a right
+  // side; `composite` also joins on the leading column.
+  const auto run = [&](const std::string& name, JoinKind kind,
+                       std::vector<Row> left, bool composite, Status* status) {
+    std::vector<std::string> out;
+    const auto table = ctx.GetTable(name);
+    EXPECT_EQ(table.GetStatus(), Status::kSuccess);
+    const std::vector<slot_t> cols =
+        composite ? std::vector<slot_t>{0, 1} : std::vector<slot_t>{1};
+    LookupJoin join(
+        ctx.txn_, std::make_shared<ConstantExecutor>(std::move(left)), cols,
+        *table.Value(), table.Value()->GetIndex(0), cols, std::nullopt,
+        BinaryOperation::kLessThan, std::nullopt, std::nullopt, {}, kind);
+    for (const Row& row : DrainExecutor(&join)) {
+      std::string text =
+          row[1].IsNull() ? "-" : std::string(row[1].AsStringView());
+      if (row.Count() > 2) {
+        text +=
+            ":" + (row[4].IsNull() ? "-" : std::to_string(row[4].AsInt64()));
+      }
+      out.push_back(std::move(text));
+    }
+    std::ranges::sort(out);
+    *status = join.GetStatus();
+    return out;
+  };
+
+  for (const std::string name : {"plain_nu", "plain_u"}) {
+    SCOPED_TRACE(name);
+    std::array<Status, 4> st;
+    const auto inner = run(name, JoinKind::kInner, probes, false, st.data());
+    const auto outer = run(name, JoinKind::kLeftOuter, probes, false, &st[1]);
+    const auto semi = run(name, JoinKind::kSemi, probes, false, &st[2]);
+    const auto anti = run(name, JoinKind::kAnti, probes, false, &st[3]);
+
+    for (const Status& s : st) {
+      EXPECT_EQ(s, Status::kSuccess);
+    }
+    EXPECT_EQ(inner,
+              (std::vector<std::string>{"A:1", "A:2", "a:1", "b:3", "b:4"}));
+    EXPECT_EQ(outer, (std::vector<std::string>{"-:-", "A:1", "A:2", "a:1",
+                                               "b:3", "b:4", "z:-"}));
+    EXPECT_EQ(semi, (std::vector<std::string>{"A", "a", "b"}));
+    EXPECT_EQ(anti, (std::vector<std::string>{"-", "z"}));
+  }
+
+  Status composite_st = Status::kSuccess;
+  const auto composite =
+      run("plain_gk", JoinKind::kInner, probes, true, &composite_st);
+  EXPECT_EQ(composite_st, Status::kSuccess);
+  // Ids 1, 3 and 5 are in group 1.
+  EXPECT_EQ(composite, (std::vector<std::string>{"A:1", "b:4"}));
+
+  for (const JoinKind kind : {JoinKind::kInner, JoinKind::kLeftOuter,
+                              JoinKind::kSemi, JoinKind::kAnti}) {
+    Status conflict = Status::kSuccess;
+    Status plain = Status::kSuccess;
+    (void)run("bin_k", kind, probes, false, &conflict);
+    (void)run("bin_k", kind, {Row({Value(int64_t{0}), Value("a")})}, false,
+              &plain);
+    EXPECT_EQ(conflict.GetCode(), StatusCode::kInvalidArgument);
+    EXPECT_EQ(plain, Status::kSuccess);
+  }
+  ASSERT_SUCCESS(ctx.Abort());
 }
 
 TEST(ExecutorDirectCoverageTest, L12L16SqlReproAndPlanCacheParity) {

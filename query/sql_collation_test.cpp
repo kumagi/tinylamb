@@ -1507,4 +1507,85 @@ TEST_F(SqlCollationTest, UnionWithACollatedBranchFoldsForEveryOperator) {
   });
 }
 
+// A probe key that is und:ci only at run time has to find every spelling with
+// or without an index, whichever way its collation is hidden.
+TEST_F(SqlCollationTest, MixedCollationProbesIgnoreTheChoiceOfIndex) {
+  {
+    TransactionContext ctx = Begin();
+    for (const std::string name : {"idx_plain", "no_idx"}) {
+      RunSql(ctx, database(),
+             "CREATE TABLE " + name + " (id INT64, k STRING);");
+    }
+    RunSql(ctx, database(), "CREATE INDEX idx_pk ON idx_plain(k);");
+    for (const std::string name : {"idx_plain", "no_idx"}) {
+      RunSql(
+          ctx, database(),
+          "INSERT INTO " + name + " VALUES (1, 'a'), (2, 'A'), (2001, NULL);");
+      RunSql(ctx, database(),
+             "INSERT INTO " + name +
+                 " SELECT i, CONCAT('k', CAST(i AS STRING)) "
+                 "FROM UNNEST(GENERATE_ARRAY(3, 2000)) AS i;");
+      RunSql(ctx, database(), "ANALYZE TABLE " + name + ";");
+    }
+    RunSql(ctx, database(),
+           "CREATE TABLE pr_ci (id INT64, s STRING COLLATE 'und:ci');");
+    RunSql(ctx, database(),
+           "INSERT INTO pr_ci VALUES (10, 'a'), (20, NULL), (30, 'zz');");
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  const std::string pairs_of =
+      "SELECT p.id * 10000 + IFNULL(t.id, 0) AS v FROM p ";
+  ForResidentAndSpill([&] {
+    for (const std::string probe :
+         {"SELECT id, COALESCE(s, 'k5') AS k FROM pr_ci LIMIT 10",
+          "SELECT id, IF(s IS NULL, 'k5', s) AS k FROM pr_ci LIMIT 10",
+          "SELECT id, CASE WHEN s IS NULL THEN 'k5' ELSE s END AS k "
+          "FROM pr_ci LIMIT 10",
+          "SELECT id, COALESCE(s, 'k5') AS k FROM pr_ci WHERE id < 30 "
+          "UNION ALL SELECT 30, 'zz'"}) {
+      for (const std::string table : {"idx_plain", "no_idx"}) {
+        SCOPED_TRACE(probe + " / " + table);
+        TransactionContext ctx = Begin();
+        const auto run = [&](const std::string& rest) {
+          std::vector<int64_t> ids;
+          for (const Row& row :
+               RunSql(ctx, database(),
+                      "WITH p AS (" + probe + ") " + rest + ";")) {
+            ids.push_back(row[0].AsInt64());
+          }
+          std::ranges::sort(ids);
+          return ids;
+        };
+        const std::string where = " t WHERE t.k = p.k)";
+
+        std::string plan;
+        for (const Row& row :
+             RunSql(ctx, database(),
+                    "EXPLAIN WITH p AS (" + probe + ") " + pairs_of + "JOIN " +
+                        table + " t ON p.k = t.k;")) {
+          plan += std::string(row[0].AsStringView()) + "\n";
+        }
+        const auto inner = run(pairs_of + "JOIN " + table + " t ON p.k = t.k");
+        const auto outer =
+            run(pairs_of + "LEFT JOIN " + table + " t ON p.k = t.k");
+        const auto semi = run("SELECT id FROM p WHERE EXISTS (SELECT 1 FROM " +
+                              table + where);
+        const auto anti =
+            run("SELECT id FROM p WHERE NOT EXISTS (SELECT 1 FROM " + table +
+                where);
+
+        // The planner sees the und:ci branch unless a shared CTE hides it.
+        if (probe.find("UNION ALL") == std::string::npos) {
+          EXPECT_EQ(plan.find("LookupJoin"), std::string::npos) << plan;
+        }
+        EXPECT_EQ(inner, (std::vector<int64_t>{100001, 100002, 200005}));
+        EXPECT_EQ(outer,
+                  (std::vector<int64_t>{100001, 100002, 200005, 300000}));
+        EXPECT_EQ(semi, (std::vector<int64_t>{10, 20}));
+        EXPECT_EQ(anti, (std::vector<int64_t>{30}));
+      }
+    }
+  });
+}
+
 }  // namespace tinylamb

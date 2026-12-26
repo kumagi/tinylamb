@@ -268,7 +268,10 @@ after clearing null-supplying columns via `Column::Projected`.
   case-insensitive; combine single keys with `ResolveCollation`). The plan
   and the sort operators read the key's collation from here; the
   *value*-resolved collation is
-  `type/collation.hpp`. `COLLATE()` itself lives in the function-call
+  `type/collation.hpp`. kNone does not promise untagged values:
+  `ExpressionMayProduceCollation` says whether some branch can still yield a
+  given tag (`AddIndexJoinAlts` uses it to keep `und:ci` probes off
+  byte-ordered indexes). `COLLATE()` itself lives in the function-call
   evaluator and resolves the spec through `CollationOfSpec`, the same rule
   the batch evaluator uses.
 - `rewrite.{hpp,cpp}` (`ExpressionPattern/Rule/RuleSet/Rewriter`,
