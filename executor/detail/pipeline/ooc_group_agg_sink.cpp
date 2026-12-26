@@ -1157,6 +1157,63 @@ Status RunParallelScoped(PipelineContext* ctx, size_t count, Fn&& fn) {
   return Status::kSuccess;
 }
 
+// Reports uncompressed in-memory output bytes to L1a wave-boundary observers
+// when the underlying source omits out-of-line StringSlice payloads
+// (TileVectorSource) or reports compressed on-disk bytes
+// (SpillableStoreSource).
+class SizedPipelineSource final : public PipelineSource {
+ public:
+  SizedPipelineSource(std::shared_ptr<PipelineSource> inner, uint64_t bytes)
+      : inner_(std::move(inner)), bytes_(bytes) {}
+
+  Status Open(PipelineContext* ctx) override { return inner_->Open(ctx); }
+  StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena, TileView* out,
+                          size_t max_rows) override {
+    return inner_->NextTile(ctx, arena, out, max_rows);
+  }
+  bool CanReset() const noexcept override { return inner_->CanReset(); }
+  Status Reset(PipelineContext* ctx) override { return inner_->Reset(ctx); }
+  bool SupportsParallelPull() const noexcept override {
+    return inner_->SupportsParallelPull();
+  }
+  bool SupportsParallelRoot() const noexcept override {
+    return inner_->SupportsParallelRoot();
+  }
+  Status OpenParallel(PipelineContext* ctx, size_t worker_count) override {
+    return inner_->OpenParallel(ctx, worker_count);
+  }
+  StatusOr<bool> NextTileParallel(PipelineContext* ctx, size_t worker_id,
+                                  TileArena& arena, TileView* out,
+                                  size_t max_rows) override {
+    return inner_->NextTileParallel(ctx, worker_id, arena, out, max_rows);
+  }
+  void ReleaseParallelWorker(size_t worker_id) noexcept override {
+    inner_->ReleaseParallelWorker(worker_id);
+  }
+  std::optional<uint64_t> EstimatedRowCount() const noexcept override {
+    return inner_->EstimatedRowCount();
+  }
+  std::optional<uint64_t> ObservedStateBytes() const noexcept override {
+    return bytes_;
+  }
+  std::optional<size_t> MaxParallelWorkers(PipelineContext* ctx) override {
+    return inner_->MaxParallelWorkers(ctx);
+  }
+  std::string Describe() const override { return inner_->Describe(); }
+
+ private:
+  std::shared_ptr<PipelineSource> inner_;
+  uint64_t bytes_{0};
+};
+
+std::shared_ptr<PipelineSource> WrapWithObservedBytes(
+    std::shared_ptr<PipelineSource> inner, uint64_t bytes) {
+  if (inner && inner->ObservedStateBytes().value_or(0) < bytes) {
+    return std::make_shared<SizedPipelineSource>(std::move(inner), bytes);
+  }
+  return inner;
+}
+
 struct BufferedRowSpillSink {
   BufferedRowSpillSink(
       PipelineContext* ctx_in, size_t budget_in,
@@ -1170,6 +1227,7 @@ struct BufferedRowSpillSink {
   std::unique_ptr<SpillableStore> ready_store;
   size_t out_count{0};
   size_t out_rows_bytes{0};
+  size_t total_row_bytes{0};
 
   Status ReserveHint(size_t reserve_groups) {
     if (reserve_groups == 0) {
@@ -1187,12 +1245,13 @@ struct BufferedRowSpillSink {
   }
 
   Status Append(Row&& row) {
+    const size_t out_rb = EstimateRowMemoryBytes(row);
     if (ready_store != nullptr) {
       RETURN_IF_FAIL(ready_store->AppendRow(row));
+      total_row_bytes = SaturatingAddBytes(total_row_bytes, out_rb);
       ++out_count;
       return Status::kSuccess;
     }
-    const size_t out_rb = EstimateRowMemoryBytes(row);
     const bool over_budget =
         !out_rows.empty() &&
         WillAddExceed(out_rows_bytes, out_rb, budget_bytes);
@@ -1218,6 +1277,7 @@ struct BufferedRowSpillSink {
       }
       out_rows_bytes = 0;
       RETURN_IF_FAIL(ready_store->AppendRow(row));
+      total_row_bytes = SaturatingAddBytes(total_row_bytes, out_rb);
       ++out_count;
       return Status::kSuccess;
     }
@@ -1232,6 +1292,7 @@ struct BufferedRowSpillSink {
           }
         }));
     out_rows_bytes = SaturatingAddBytes(out_rows_bytes, out_rb);
+    total_row_bytes = SaturatingAddBytes(total_row_bytes, out_rb);
     ++out_count;
     return Status::kSuccess;
   }
@@ -1247,8 +1308,10 @@ struct BufferedRowSpillSink {
       }
       grant_cache->reset();
       guard->reset();
-      return std::make_shared<SpillableStoreSource>(std::move(ready_store),
-                                                    label + "Output");
+      return WrapWithObservedBytes(
+          std::make_shared<SpillableStoreSource>(std::move(ready_store),
+                                                 label + "Output"),
+          total_row_bytes);
     }
     if (grant_cache->has_value() && release_live_bytes > 0) {
       (*grant_cache)->Release(release_live_bytes);
@@ -16698,9 +16761,15 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
     consumer_guard_.reset();
     auto out_cache = std::move(grant_cache_);
     grant_cache_.reset();
-    return std::make_shared<TileVectorSource>(
-        std::move(chunks), label_ + "Output", std::move(out_guard),
-        std::move(out_cache));
+    size_t true_bytes = 0;
+    for (const TileView& c : chunks) {
+      true_bytes = SaturatingAddBytes(true_bytes, EstimateTileMemoryBytes(c));
+    }
+    return WrapWithObservedBytes(
+        std::make_shared<TileVectorSource>(std::move(chunks), label_ + "Output",
+                                           std::move(out_guard),
+                                           std::move(out_cache)),
+        true_bytes);
   };
   auto publish_direct_topn =
       [&](size_t fed_count, size_t out_count, uint64_t candidate_groups,
@@ -17647,8 +17716,11 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
             sopts.grant = &ctx->grant;
             sopts.force_spill = true;
             auto ready_store = std::make_unique<SpillableStore>(sopts);
+            size_t total_true_bytes = 0;
             for (const TileView& dc : all_chunks) {
               RETURN_IF_FAIL(CheckOocCancel(ctx));
+              total_true_bytes = SaturatingAddBytes(
+                  total_true_bytes, EstimateTileMemoryBytes(dc));
               RETURN_IF_FAIL(ready_store->AppendTile(dc));
             }
             std::vector<TileView>().swap(all_chunks);
@@ -17659,8 +17731,10 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
             }
             grant_cache_.reset();
             consumer_guard_.reset();
-            return std::make_shared<SpillableStoreSource>(
-                std::move(ready_store), label_ + "Output");
+            return WrapWithObservedBytes(
+                std::make_shared<SpillableStoreSource>(std::move(ready_store),
+                                                       label_ + "Output"),
+                total_true_bytes);
           }
 
           std::vector<std::vector<Row>> part_out_rows(num_parts);
