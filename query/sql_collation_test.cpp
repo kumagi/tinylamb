@@ -1239,4 +1239,156 @@ TEST_F(SqlCollationTest, EveryWritePathChecksTheDeclaredCollation) {
   }
 }
 
+// One und:ci key must not fold the untagged keys next to it: `=` is decided
+// per pair, whichever side is mixed and whichever join kind asks.
+TEST_F(SqlCollationTest, MixedCollationJoinKeysMatchPairByPair) {
+  struct Key {
+    int64_t id;
+    std::string text;
+    bool ci;
+  };
+  const std::array<const char*, 5> kTexts = {"x", "X", "xy", "Xy", "z"};
+  // Repeats give the build side duplicate keys that fold differently.
+  const auto keys_of = [&](int64_t count, int64_t stride) {
+    std::vector<Key> keys;
+    for (int64_t id = 1; id <= count; ++id) {
+      keys.push_back({id, kTexts[static_cast<size_t>(id * stride) % 5],
+                      (id / 5) % 2 == 1});
+    }
+    return keys;
+  };
+  const std::vector<Key> left = keys_of(40, 1), right = keys_of(19, 3);
+  {
+    TransactionContext ctx = Begin();
+    for (const auto& [name, keys] :
+         {std::pair{"l", &left}, std::pair{"r", &right}}) {
+      RunSql(ctx, database(),
+             "CREATE TABLE " + std::string(name) + " (id INT64, s STRING);");
+      std::string values = "(1000, NULL)";
+      for (const Key& key : *keys) {
+        values += ", (" + std::to_string(key.id) + ", '" + key.text + "')";
+      }
+      RunSql(ctx, database(),
+             "INSERT INTO " + std::string(name) + " VALUES " + values + ";");
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  const std::string mixed =
+      "IF(MOD(DIV(id, 5), 2) = 1, COLLATE(s, 'und:ci'), s)";
+  const auto matches = [](const Key& a, bool a_ci, const Key& b, bool b_ci) {
+    return a_ci || b_ci
+               ? FoldCaseForCollation(a.text) == FoldCaseForCollation(b.text)
+               : a.text == b.text;
+  };
+  ForResidentAndSpillThreads([&] {
+    for (const auto& [l_mixed, r_mixed] :
+         {std::pair{true, false}, {false, true}, {true, true}}) {
+      for (const std::string open : {"", "STRUCT("}) {
+        const std::string close = open.empty() ? "" : ")";
+        const std::string l_sql = "(SELECT id, " + open +
+                                  (l_mixed ? mixed : "s") + close +
+                                  " AS v FROM l) AS l";
+        const std::string r_sql = "(SELECT id, " + open +
+                                  (r_mixed ? mixed : "s") + close +
+                                  " AS v FROM r) AS r";
+        SCOPED_TRACE(l_sql + " JOIN " + r_sql);
+        TransactionContext ctx = Begin();
+        const auto run = [&](const std::string& sql) {
+          return RunSql(ctx, database(), sql);
+        };
+        std::vector<int64_t> pairs, l_hit, l_miss, r_miss;
+        std::vector<uint8_t> r_seen(right.size(), 0);
+        for (const Key& a : left) {
+          bool hit = false;
+          for (size_t i = 0; i < right.size(); ++i) {
+            if (matches(a, l_mixed && a.ci, right[i], r_mixed && right[i].ci)) {
+              pairs.push_back((a.id * 10000) + right[i].id);
+              hit = true;
+              r_seen[i] = 1;
+            }
+          }
+          (hit ? l_hit : l_miss).push_back(a.id);
+        }
+        for (size_t i = 0; i < right.size(); ++i) {
+          if (r_seen[i] == 0) {
+            r_miss.push_back(right[i].id);
+          }
+        }
+        l_miss.push_back(1000);
+        r_miss.push_back(1000);
+
+        const std::vector<Row> inner =
+            run("SELECT l.id * 10000 + r.id AS p FROM " + l_sql + " JOIN " +
+                r_sql + " ON l.v = r.v ORDER BY p;");
+        const std::vector<Row> l_outer =
+            run("SELECT l.id FROM " + l_sql + " LEFT JOIN " + r_sql +
+                " ON l.v = r.v WHERE r.id IS NULL ORDER BY l.id;");
+        const std::vector<Row> full =
+            run("SELECT r.id FROM " + l_sql + " FULL JOIN " + r_sql +
+                " ON l.v = r.v WHERE l.id IS NULL ORDER BY r.id;");
+        const std::vector<Row> semi =
+            run("SELECT id FROM " + l_sql + " WHERE EXISTS (SELECT 1 FROM " +
+                r_sql + " WHERE r.v = l.v) ORDER BY id;");
+        const std::vector<Row> anti = run(
+            "SELECT id FROM " + l_sql + " WHERE NOT EXISTS (SELECT 1 FROM " +
+            r_sql + " WHERE r.v = l.v) ORDER BY id;");
+
+        EXPECT_EQ(IntColumn(inner, 0), pairs);
+        EXPECT_EQ(IntColumn(l_outer, 0), l_miss);
+        EXPECT_EQ(IntColumn(full, 0), r_miss);
+        EXPECT_EQ(IntColumn(semi, 0), l_hit);
+        EXPECT_EQ(IntColumn(anti, 0), l_miss);
+        if (open.empty()) {
+          const std::vector<Row> in =
+              run("SELECT id FROM " + l_sql + " WHERE v IN (SELECT v FROM " +
+                  r_sql + ") ORDER BY id;");
+          const std::vector<Row> mark =
+              run("SELECT id FROM " + l_sql + " WHERE v IN (SELECT v FROM " +
+                  r_sql + ") OR id < 0 ORDER BY id;");
+          const std::vector<Row> not_in = run(
+              "SELECT id FROM " + l_sql + " WHERE v NOT IN (SELECT v FROM " +
+              r_sql + " WHERE v IS NOT NULL) ORDER BY id;");
+          const std::vector<int64_t> l_miss_text(l_miss.begin(),
+                                                 l_miss.end() - 1);
+          EXPECT_EQ(IntColumn(in, 0), l_hit);
+          EXPECT_EQ(IntColumn(mark, 0), l_hit);
+          EXPECT_EQ(IntColumn(not_in, 0), l_miss_text);
+        }
+      }
+    }
+  });
+}
+
+// A set operation gives its whole output column one collation, so the untagged
+// branch folds too and every operator has to see it that way.
+TEST_F(SqlCollationTest, UnionWithACollatedBranchFoldsForEveryOperator) {
+  ForResidentAndSpillThreads([&] {
+    for (const std::string rows :
+         {"SELECT 1 AS id, COLLATE('x', 'und:ci') AS v UNION ALL SELECT 2, 'X'",
+          "SELECT 2 AS id, 'X' AS v UNION ALL "
+          "SELECT 1, COLLATE('x', 'und:ci')"}) {
+      SCOPED_TRACE(rows);
+      TransactionContext ctx = Begin();
+      const std::string with =
+          "WITH d AS (" + rows + "), t AS (SELECT 'x' AS k) ";
+      const auto ids = [&](const std::string& rest) {
+        return IntColumn(
+            RunSql(ctx, database(),
+                   with + "SELECT d.id FROM d " + rest + " ORDER BY d.id;"),
+            0);
+      };
+      const std::vector<int64_t> both = {1, 2};
+
+      EXPECT_EQ(ids("WHERE d.v = 'x'"), both);
+      EXPECT_EQ(ids("JOIN t ON d.v = t.k"), both);
+      EXPECT_EQ(ids("LEFT JOIN t ON d.v = t.k WHERE t.k IS NOT NULL"), both);
+      EXPECT_EQ(ids("WHERE EXISTS (SELECT 1 FROM t WHERE t.k = d.v)"), both);
+      EXPECT_EQ(ids("WHERE d.v IN (SELECT k FROM t)"), both);
+      EXPECT_EQ(Scalar(RunSql(ctx, database(),
+                              with + "SELECT COUNT(DISTINCT d.v) FROM d;")),
+                1);
+    }
+  });
+}
+
 }  // namespace tinylamb
