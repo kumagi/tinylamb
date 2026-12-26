@@ -29365,7 +29365,9 @@ struct EncStageCacheKeyHash {
                             (static_cast<uint64_t>(s.fastlanes) << 19U) |
                             (static_cast<uint64_t>(s.msb_first) << 20U) |
                             (static_cast<uint64_t>(s.has_nulls) << 21U) |
-                            (static_cast<uint64_t>(s.const_is_null) << 22U);
+                            (static_cast<uint64_t>(s.const_is_null) << 22U) |
+                            (static_cast<uint64_t>(s.unit_stride) << 23U) |
+                            (static_cast<uint64_t>(s.zero_first_row) << 24U);
       h = SplitMix64Finalizer(h ^ (pack + 0x9e3779b97f4a7c15ULL));
     }
     return static_cast<size_t>(h);
@@ -30719,9 +30721,13 @@ bool CodegenBuilder::EmitEncodedStage(
       }
       if (s.kind == EK::kForBp) {
         hc[c].param0 = ld_c(u.i64, offsetof(EncodedColRuntime, param0));
-        hc[c].param1 = ld_c(u.i64, offsetof(EncodedColRuntime, param1));
+        hc[c].param1 = s.unit_stride
+                           ? static_cast<Val*>(u.I64(1))
+                           : ld_c(u.i64, offsetof(EncodedColRuntime, param1));
         hc[c].first_row =
-            u.Z64(ld_c(u.i32, offsetof(EncodedColRuntime, first_row), 4));
+            s.zero_first_row
+                ? static_cast<Val*>(u.I64(0))
+                : u.Z64(ld_c(u.i32, offsetof(EncodedColRuntime, first_row), 4));
       }
     }
     return hc;
@@ -30968,6 +30974,31 @@ bool CodegenBuilder::EmitEncodedStage(
             raw = u.b.CreateCall(u.Intrinsic(Intr::bswap, {et}), {raw});
           }
           delta = bw == 64U ? raw : u.b.CreateZExt(raw, u.i64);
+        } else if (!spec.msb_first && bw >= 1U && bw <= 24U) {
+          // Branchless, loop-free LSB-first unpack for narrow bit widths:
+          // `min_bytes = ceil(bw / 8)` bytes starting at `bi0` are always
+          // in-bounds; a single predicated trailing byte is loaded (clamped to
+          // `bi0` when unused) only when `bo0 + bw > min_bytes * 8`.
+          const uint32_t min_bytes = (bw + 7U) / 8U;
+          Val* bpos = u.Mul(idx, u.I64(bw));
+          Val* bi0 = u.LShr(bpos, u.I64(3));
+          Val* bo0 = u.And(bpos, u.I64(7));
+          Val* acc = u.Z64(u.LoadAt(u.i8, hc.data, bi0, 1, true));
+          for (uint32_t b = 1U; b < min_bytes; ++b) {
+            Val* bv =
+                u.Z64(u.LoadAt(u.i8, hc.data, u.Add(bi0, u.I64(b)), 1, true));
+            acc = u.Or(acc, u.Shl(bv, u.I64(uint64_t{b} * 8U)));
+          }
+          if (bw + 7U > min_bytes * 8U) {
+            Val* need_hi =
+                u.Ult(u.I64(uint64_t{min_bytes} * 8U), u.Add(bo0, u.I64(bw)));
+            Val* off_hi = u.Sel(need_hi, u.Add(bi0, u.I64(min_bytes)), bi0);
+            Val* bv =
+                u.Sel(need_hi, u.Z64(u.LoadAt(u.i8, hc.data, off_hi, 1, true)),
+                      u.I64(0));
+            acc = u.Or(acc, u.Shl(bv, u.I64(uint64_t{min_bytes} * 8U)));
+          }
+          delta = u.And(u.LShr(acc, bo0), u.I64((uint64_t{1} << bw) - 1ULL));
         } else {
           Val* bpos = u.Mul(idx, u.I64(bw));
           Val* bi0 = u.LShr(bpos, u.I64(3));
@@ -31599,6 +31630,36 @@ bool CodegenBuilder::EmitEncodedStage(
       u.b.CreateRet(emit_conj_loop(false, "ec.dl"));
       u.b.SetInsertPoint(s_bb);
       u.b.CreateRet(emit_conj_loop(true, "ec.sl"));
+      if (tier != jit_detail::JitCompileTier::kTierD) {
+        llvm::MDBuilder mdb(*u.ctx);
+        auto* dom = mdb.createAliasScopeDomain("tinylamb.enc_conj");
+        auto* in_sc = mdb.createAliasScope("in", dom);
+        auto* out_sc = mdb.createAliasScope("out", dom);
+        auto* in_md = llvm::MDNode::get(*u.ctx, {in_sc});
+        auto* out_md = llvm::MDNode::get(*u.ctx, {out_sc});
+        const AliasTag in_tag{in_md, out_md};
+        const AliasTag out_tag{out_md, in_md};
+        std::unordered_map<const Val*, AliasTag> bases;
+        bases.emplace(cd, in_tag);
+        bases.emplace(c_cols, in_tag);
+        bases.emplace(c_lits, in_tag);
+        bases.emplace(c_out, out_tag);
+        for (const auto& col_h : hc) {
+          if (col_h.data && col_h.data != null_ptr) {
+            bases.emplace(col_h.data, in_tag);
+          }
+          if (col_h.null_bm && col_h.null_bm != null_ptr) {
+            bases.emplace(col_h.null_bm, in_tag);
+          }
+          if (col_h.aux_ptr && col_h.aux_ptr != null_ptr) {
+            bases.emplace(col_h.aux_ptr, in_tag);
+          }
+          if (col_h.aux_null_bm && col_h.aux_null_bm != null_ptr) {
+            bases.emplace(col_h.aux_null_bm, in_tag);
+          }
+        }
+        TagUntaggedMemOps(cfn, bases);
+      }
       conj_fns.push_back(cfn);
     }
 

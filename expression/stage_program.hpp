@@ -326,6 +326,9 @@ struct StageProgram {
     bool msb_first{false};
     bool has_nulls{false};
     bool const_is_null{false};
+    // Optional ForBp runtime invariants (default false = read from runtime).
+    bool unit_stride{false};
+    bool zero_first_row{false};
     bool operator==(const EncodedReadSpec&) const = default;
   };
   // Builds an encoded-domain StageProgram with first-class `kScanCol` /

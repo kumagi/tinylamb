@@ -6557,6 +6557,8 @@ StatusOr<bool> ParallelTableScanSource::TryFilterPackedColumns(
         } else if (!floating) {
           rs.kind = EK::kForBp;
           rs.width_spec = 0U;
+          rs.unit_stride = true;
+          rs.zero_first_row = true;
           rt.null_bm = inputs[i].nulls;
           rt.param0 = view.base;
           rt.param1 = 1ULL;
@@ -6599,6 +6601,8 @@ StatusOr<bool> ParallelTableScanSource::TryFilterPackedColumns(
         rs.width_spec = view.bits;
         rs.fastlanes = view.fastlanes;
         rs.msb_first = view.msb_first;
+        rs.unit_stride = true;
+        rs.zero_first_row = (off == 0U);
         rt.data = view.deltas.data();
         rt.null_bm = inputs[i].nulls;
         rt.param0 = view.base;
@@ -12026,6 +12030,8 @@ bool TryBindEncodedStageInputs(
         rs.width_spec = col.meta.for_bp.bit_width;
         rs.fastlanes = col.meta.for_bp.fastlanes;
         rs.msb_first = col.meta.for_bp.msb_first;
+        rs.unit_stride = (col.meta.for_bp.stride == 1ULL);
+        rs.zero_first_row = (col.meta.for_bp.first_row == 0U);
         rt.data = col.data;
         rt.null_bm = col.null_bm;
         rt.param0 = col.meta.for_bp.base;
