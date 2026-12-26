@@ -10876,4 +10876,30 @@ TEST_F(OptimizerTest, CheckPropagationSargDomainAndSelectionCrossJoin) {
   EXPECT_EQ(urows[0][0].value.int_value, 20);
 }
 
+TEST_F(OptimizerTest, TryDecorrelateGuardsPositiveExistsResidualNoThrow) {
+  (void)ExecSqlRows(
+      *rs_, "CREATE TABLE cp21_o (id INT64 PRIMARY KEY, k INT64, x INT64);");
+  (void)ExecSqlRows(
+      *rs_, "CREATE TABLE cp21_i (id INT64 PRIMARY KEY, k INT64, y INT64);");
+  (void)ExecSqlRows(*rs_, "INSERT INTO cp21_o VALUES (1, 1, 5), (2, 2, 5);");
+  (void)ExecSqlRows(*rs_, "INSERT INTO cp21_i VALUES (1, 1, 3), (2, 2, 5);");
+
+  const std::string unsafe_sql =
+      "SELECT DISTINCT ON (o.id) o.id FROM cp21_o o "
+      "WHERE EXISTS (SELECT 1 FROM cp21_i i "
+      "WHERE i.k = o.k AND 1 / (o.x - i.y) > 0);";
+  const std::string unsafe_plan = ExecSqlExplain(*rs_, "EXPLAIN " + unsafe_sql);
+  EXPECT_EQ(unsafe_plan.find("SemiHashJoin"), std::string::npos) << unsafe_plan;
+
+  const std::string safe_sql =
+      "SELECT DISTINCT ON (o.id) o.id FROM cp21_o o "
+      "WHERE EXISTS (SELECT 1 FROM cp21_i i "
+      "WHERE i.k = o.k AND o.x > i.y);";
+  const auto safe_rows = ExecSqlRows(*rs_, safe_sql);
+  const std::string safe_plan = ExecSqlExplain(*rs_, "EXPLAIN " + safe_sql);
+  ASSERT_EQ(safe_rows.size(), 1U);
+  EXPECT_EQ(safe_rows[0][0], Value(int64_t{1}));
+  EXPECT_NE(safe_plan.find("SemiHashJoin"), std::string::npos) << safe_plan;
+}
+
 }  // namespace tinylamb

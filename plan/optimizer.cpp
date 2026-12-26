@@ -2806,11 +2806,12 @@ Opt<DecorrSpec> TryDecorrelate(const Expr& conj, const ScopeMaps& outer_sc,
     if (spec.outer_keys.empty()) {
       return nullopt;
     }
-    if (neg && !spec.residual_conjs.empty()) {
-      // An anti join rejects a probe only on a TRUE residual. Building the
-      // inner side once may evaluate filters on rows never probed, and the
-      // hash chain may visit matches in a different order.
-      if (sub.Qualify() || !sub.UnionAll().empty() || grouped_exists) {
+    if (!spec.residual_conjs.empty()) {
+      // A semi/anti join evaluates residuals over hash-bucket matches in an
+      // order that may differ from nested-loop evaluation, and building the
+      // inner side once may change which pairs raise. Require SafeNoThrow for
+      // ALL residual conjuncts (both positive EXISTS and NOT EXISTS).
+      if (neg && (sub.Qualify() || !sub.UnionAll().empty() || grouped_exists)) {
         return nullopt;
       }
       const Schema combined = outer_schema + inner_schema;
