@@ -395,6 +395,15 @@ PipelineExecutionMetrics PipelineContext::Snapshot() const noexcept {
   m.c10_run_aligned_runs = c10_run_aligned_runs.load(std::memory_order_relaxed);
   m.c12_encoded_transfer_cols =
       c12_encoded_transfer_cols.load(std::memory_order_relaxed);
+  m.r13_empty_bypasses = r13_empty_bypasses.load(std::memory_order_relaxed);
+  m.r13_singleton_batches =
+      r13_singleton_batches.load(std::memory_order_relaxed);
+  m.r14_dedup_dropped_rows =
+      r14_dedup_dropped_rows.load(std::memory_order_relaxed);
+  m.r15_existence_filter_batches =
+      r15_existence_filter_batches.load(std::memory_order_relaxed);
+  m.r15_mark_mask_batches =
+      r15_mark_mask_batches.load(std::memory_order_relaxed);
   m.effective_dop = effective_dop;
   // A published input may have received a higher local admission.
   m.permitted_dop = std::max(permitted_dop, effective_dop);
@@ -7255,6 +7264,17 @@ std::string PipelineRunner::ExplainPipeline() const {
   if (m.c12_encoded_transfer_cols > 0) {
     oss << " c12_encoded_transfer_cols=" << m.c12_encoded_transfer_cols;
   }
+  if (m.r13_empty_bypasses > 0 || m.r13_singleton_batches > 0) {
+    oss << " r13_bypass=" << m.r13_empty_bypasses << "/"
+        << m.r13_singleton_batches;
+  }
+  if (m.r14_dedup_dropped_rows > 0) {
+    oss << " r14_dedup_dropped=" << m.r14_dedup_dropped_rows;
+  }
+  if (m.r15_existence_filter_batches > 0 || m.r15_mark_mask_batches > 0) {
+    oss << " r15_mask=" << m.r15_existence_filter_batches << "/"
+        << m.r15_mark_mask_batches;
+  }
   if (m.multi_consumer_fanout_groups > 0) {
     oss << " fanout_groups=" << m.multi_consumer_fanout_groups
         << " fanout_branches=" << m.multi_consumer_fanout_branches;
@@ -7393,6 +7413,17 @@ void PipelineRunner::Dump(std::ostream& output, int indent) const {
   }
   if (m.c12_encoded_transfer_cols > 0) {
     output << " c12_encoded_transfer_cols=" << m.c12_encoded_transfer_cols;
+  }
+  if (m.r13_empty_bypasses > 0 || m.r13_singleton_batches > 0) {
+    output << " r13_bypass=" << m.r13_empty_bypasses << "/"
+           << m.r13_singleton_batches;
+  }
+  if (m.r14_dedup_dropped_rows > 0) {
+    output << " r14_dedup_dropped=" << m.r14_dedup_dropped_rows;
+  }
+  if (m.r15_existence_filter_batches > 0 || m.r15_mark_mask_batches > 0) {
+    output << " r15_mask=" << m.r15_existence_filter_batches << "/"
+           << m.r15_mark_mask_batches;
   }
   if (m.multi_consumer_fanout_groups > 0) {
     output << " fanout_groups=" << m.multi_consumer_fanout_groups

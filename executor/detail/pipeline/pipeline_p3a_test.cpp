@@ -9504,5 +9504,157 @@ TEST(PipelineP3aTest, C10AndC12CountersAndRulesFiredTelemetry) {
   EXPECT_EQ(fexec.ExplainPipeline().find("lamb:C12"), std::string::npos);
 }
 
+TEST(PipelineP3aTest, R13R14R15ZeroCopyFilterWord64MarkStrictErrorAndCounters) {
+  const Schema sc(
+      "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+
+  // 1. R14 dedup counter + R15 zero-copy Semi domain.filter (partial match
+  // emits a selection-carrying TileView with zero column copies / conversions).
+  {
+    OocHashJoinSpec spec;
+    spec.kind = JoinKind::kSemi;
+    spec.left_schema = spec.right_schema = sc;
+    spec.left_cols = spec.right_cols = {0};
+    auto jc = std::make_shared<OocHashJoinContext>(std::move(spec));
+    PipelineContext ctx(nullptr, QueryMemoryGrant{}, 1);
+    OocHashBuildSink build(jc, "R14Build");
+    ASSERT_SUCCESS(build.Init(&ctx, 1));
+    DataChunk bc(sc, 100);
+    for (int64_t i = 0; i < 100; ++i) {
+      bc.Append(Row({Value(int64_t{(i % 5) * 20}), Value(i)}));
+    }
+    ASSERT_SUCCESS(TestConsumeChunk(build, &ctx, 0, bc));
+    ASSERT_SUCCESS(build.Combine(&ctx));
+    ASSERT_SUCCESS(build.Finalize(&ctx).GetStatus());
+    EXPECT_TRUE(jc->HasUniqueBuildKeys());
+    EXPECT_EQ(ctx.r14_dedup_dropped_rows.load(), 95U);
+
+    DataChunk pc(sc, 100);
+    for (int64_t i = 0; i < 100; ++i) {
+      pc.Append(Row({Value(i), Value(i * 10)}));
+    }
+    OocAdaptiveHashProbeSource probe(jc, MakeTestTileSource({pc}), {},
+                                     "R15Semi");
+    ASSERT_SUCCESS(probe.Open(&ctx));
+    TileArena wire = MakePipelineWireArena();
+    TileView out;
+    size_t total_rows = 0;
+    bool saw_selection = false;
+    while (true) {
+      wire.Reset();
+      ASSIGN_OR_ASSERT_FAIL(bool, more, probe.NextTile(&ctx, wire, &out, 1024));
+      if (!more) break;
+      total_rows += out.Size();
+      saw_selection |= out.HasSelection();
+      for (uint32_t r = 0; r < out.Size(); ++r) {
+        EXPECT_EQ(out.RowAt(r)[0].AsInt64() % 20, 0);
+      }
+    }
+    EXPECT_EQ(total_rows, 5U);
+    EXPECT_TRUE(saw_selection);
+    EXPECT_GE(ctx.r15_existence_filter_batches.load(), 1U);
+  }
+
+  // 2. R15 Word64-batched 3VL Mark across > 64 rows (partial tail word) + R13
+  // singleton bypass counter (1 distinct non-NULL key + 1 NULL key).
+  {
+    OocHashJoinSpec spec;
+    spec.kind = JoinKind::kMark;
+    spec.mark_null_aware = true;
+    spec.left_schema = spec.right_schema = sc;
+    spec.left_cols = spec.right_cols = {0};
+    auto jc = std::make_shared<OocHashJoinContext>(std::move(spec));
+    PipelineContext ctx(nullptr, QueryMemoryGrant{}, 1);
+    OocHashBuildSink build(jc, "R15MarkBuild");
+    ASSERT_SUCCESS(build.Init(&ctx, 1));
+    DataChunk bc(sc, 2);
+    bc.Append(Row({Value(int64_t{42}), Value(int64_t{1})}));
+    bc.Append(Row({Value(), Value(int64_t{2})}));
+    ASSERT_SUCCESS(TestConsumeChunk(build, &ctx, 0, bc));
+    ASSERT_SUCCESS(build.Combine(&ctx));
+    ASSERT_SUCCESS(build.Finalize(&ctx).GetStatus());
+    EXPECT_TRUE(jc->hash_index.ViewSingletonInt64().has_value());
+
+    DataChunk pc(sc, 135);  // 2 full Word64s + 7-row tail word
+    for (int64_t i = 0; i < 135; ++i) {
+      pc.Append(
+          Row({i % 30 == 0 ? Value() : Value(i == 42 || i == 130 ? 42 : i),
+               Value(i)}));
+    }
+    OocAdaptiveHashProbeSource probe(jc, MakeTestTileSource({pc}), {},
+                                     "R15Mark");
+    ASSERT_SUCCESS(probe.Open(&ctx));
+    TileArena wire = MakePipelineWireArena();
+    TileView out;
+    size_t matches = 0, nulls = 0, total = 0;
+    while (true) {
+      wire.Reset();
+      ASSIGN_OR_ASSERT_FAIL(bool, more, probe.NextTile(&ctx, wire, &out, 1024));
+      if (!more) break;
+      for (uint32_t r = 0; r < out.Size(); ++r) {
+        const Row row = out.RowAt(r);
+        const int64_t idx = row[1].AsInt64();
+        ++total;
+        if (idx == 42 || idx == 130) {
+          ASSERT_FALSE(row[2].IsNull()) << idx;
+          EXPECT_EQ(row[2].AsInt64(), 1);
+          ++matches;
+        } else {
+          EXPECT_TRUE(row[2].IsNull()) << idx;
+          ++nulls;
+        }
+      }
+    }
+    EXPECT_EQ(total, 135U);
+    EXPECT_EQ(matches, 2U);
+    EXPECT_EQ(nulls, 133U);
+    EXPECT_GE(ctx.r15_mark_mask_batches.load(), 1U);
+    EXPECT_GE(ctx.r13_singleton_batches.load(), 1U);
+  }
+
+  // 3. R13 empty-build counter and Strict probe-side error preservation.
+  {
+    OocHashJoinSpec spec;
+    spec.kind = JoinKind::kInner;
+    spec.left_schema = spec.right_schema = sc;
+    spec.left_cols = spec.right_cols = {0};
+    auto jc = std::make_shared<OocHashJoinContext>(spec);
+    PipelineContext ctx(nullptr, QueryMemoryGrant{}, 1);
+    OocHashBuildSink build(jc, "R13EmptyBuild");
+    ASSERT_SUCCESS(build.Init(&ctx, 1));
+    ASSERT_SUCCESS(build.Combine(&ctx));
+    ASSERT_SUCCESS(build.Finalize(&ctx).GetStatus());
+    DataChunk pc(sc, 2);
+    pc.Append(Row({Value(int64_t{1}), Value(int64_t{0})}));
+    pc.Append(Row({Value(int64_t{2}), Value(int64_t{5})}));
+
+    OocAdaptiveHashProbeSource safe_probe(jc, MakeTestTileSource({pc}), {},
+                                          "R13Safe");
+    ASSERT_SUCCESS(safe_probe.Open(&ctx));
+    EXPECT_EQ(ctx.r13_empty_bypasses.load(), 1U);
+    EXPECT_FALSE(jc->probe_opened);
+
+    auto jc_err = std::make_shared<OocHashJoinContext>(std::move(spec));
+    OocHashBuildSink build_err(jc_err, "R13ErrBuild");
+    ASSERT_SUCCESS(build_err.Init(&ctx, 1));
+    ASSERT_SUCCESS(build_err.Combine(&ctx));
+    ASSERT_SUCCESS(build_err.Finalize(&ctx).GetStatus());
+    const Expression div_zero = BinaryExpressionExp(
+        BinaryExpressionExp(ConstantValueExp(Value(int64_t{10})),
+                            BinaryOperation::kDivide, ColumnValueExp("v")),
+        BinaryOperation::kGreaterThan, ConstantValueExp(Value(int64_t{0})));
+    std::vector<std::shared_ptr<PipelineOperator>> ops;
+    ops.push_back(std::make_shared<FilterOp>(div_zero, sc));
+    OocAdaptiveHashProbeSource err_probe(jc_err, MakeTestTileSource({pc}),
+                                         std::move(ops), "R13Err");
+    ASSERT_SUCCESS(err_probe.Open(&ctx));
+    EXPECT_TRUE(jc_err->probe_opened);
+    TileArena wire = MakePipelineWireArena();
+    TileView out;
+    const auto st = err_probe.NextTile(&ctx, wire, &out, 1024);
+    EXPECT_FALSE(st.HasValue());
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

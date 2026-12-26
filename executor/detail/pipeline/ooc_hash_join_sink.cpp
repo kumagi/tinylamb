@@ -43,6 +43,7 @@
 #include "expression/binary_expression.hpp"
 #include "expression/column_value.hpp"
 #include "expression/jit.hpp"
+#include "expression/rewrite.hpp"
 #include "expression/stage_opt.hpp"
 #include "expression/tier_c0.hpp"
 #include "expression/unary_expression.hpp"
@@ -706,6 +707,28 @@ bool IsNullAntiEmpty(const JoinCtx& jc) noexcept {
   return jc.spec.kind == JoinKind::kNullAwareAnti && !jc.spec.build_left &&
          !jc.any_null_safe && !jc.spec.residual_predicate &&
          jc.build_has_null_key;
+}
+// R13: do not suppress observable Strict-mode probe-side filter/projection
+// errors (e.g. division by zero) when short-circuiting an empty build.
+bool HasPotentiallyThrowingProbeOp(
+    const std::vector<std::shared_ptr<PipelineOperator>>& ops) noexcept {
+  for (const auto& op : ops) {
+    if (op == nullptr) continue;
+    if (const auto* f = dynamic_cast<const FilterOp*>(op.get())) {
+      if (f->Predicate() && !SafeToReduceEvaluationCountWithSchema(
+                                f->Predicate(), f->InputSchema())) {
+        return true;
+      }
+    } else if (const auto* p = dynamic_cast<const ProjectOp*>(op.get())) {
+      for (const auto& ne : p->Expressions()) {
+        if (ne.expression && !SafeToReduceEvaluationCountWithSchema(
+                                 ne.expression, p->InputSchema())) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
 }
 // R14: residual-free existence and mark joins building the right side only
 // inspect key membership (plus build_has_null_key), so duplicate build keys
@@ -1522,7 +1545,7 @@ Status StepActiveProbeRow(const OocHashJoinSpec& spec,
 
 constexpr uint32_t kTupleNil = std::numeric_limits<uint32_t>::max();
 
-Status BuildTupleJoinIndexFromCollection(const Ctx* ctx, OocHashJoinContext& jc,
+Status BuildTupleJoinIndexFromCollection(Ctx* ctx, OocHashJoinContext& jc,
                                          ooc::TupleDataCollection collection,
                                          size_t parallel_dop = 1) {
   const Spec& spec = jc.spec;
@@ -1688,8 +1711,10 @@ Status BuildTupleJoinIndexFromCollection(const Ctx* ctx, OocHashJoinContext& jc,
           jc.build_has_null_key = true;
         }
         std::atomic<bool> unique_flag{check_unique};
+        std::atomic<uint64_t> dedup_dropped_total{0};
         const Status link_st = RunParallelTasks(nparts, [&](size_t p) {
           size_t seen = 0;
+          uint64_t local_dropped = 0;
           for (size_t tid = 0; tid < workers; ++tid) {
             for (const BucketEntry& e : staged[tid][p]) {
               if (worker_failed.load(std::memory_order_relaxed)) return;
@@ -1703,6 +1728,7 @@ Status BuildTupleJoinIndexFromCollection(const Ctx* ctx, OocHashJoinContext& jc,
                   heads[e.bucket] != kTupleNil) {
                 const ChainDup dup = bucket_chain_dup(e.rid, heads[e.bucket]);
                 if (dup == ChainDup::kExact && dedup_existence) {
+                  ++local_dropped;
                   continue;
                 }
                 if (dup != ChainDup::kNone) {
@@ -1713,11 +1739,23 @@ Status BuildTupleJoinIndexFromCollection(const Ctx* ctx, OocHashJoinContext& jc,
               heads[e.bucket] = e.rid;
             }
           }
+          if (local_dropped > 0U) {
+            dedup_dropped_total.fetch_add(local_dropped,
+                                          std::memory_order_relaxed);
+          }
         });
         if (worker_failed.load(std::memory_order_relaxed)) {
           return first_err;
         }
         if (link_st.ok()) {
+          if (ctx != nullptr) {
+            const uint64_t dropped =
+                dedup_dropped_total.load(std::memory_order_relaxed);
+            if (dropped > 0U) {
+              ctx->r14_dedup_dropped_rows.fetch_add(dropped,
+                                                    std::memory_order_relaxed);
+            }
+          }
           jc.build_tuples.emplace(std::move(collection));
           jc.build_tuple_ptrs = std::move(ptrs);
           jc.tuple_ht_heads = std::move(heads);
@@ -1756,6 +1794,7 @@ Status BuildTupleJoinIndexFromCollection(const Ctx* ctx, OocHashJoinContext& jc,
       hashes.resize(cnt);
       has_null.resize(cnt);
       ooc::HashTupleKeys(blk, key_ordinals, hashes.data(), has_null.data());
+      uint64_t local_dropped = 0;
       for (size_t i = 0; i < cnt; ++i) {
         if (has_null[i] != 0) {
           jc.build_has_null_key = true;
@@ -1768,6 +1807,7 @@ Status BuildTupleJoinIndexFromCollection(const Ctx* ctx, OocHashJoinContext& jc,
         if ((dedup_existence || check_unique) && heads[bucket] != kTupleNil) {
           const ChainDup dup = bucket_chain_dup(rid, heads[bucket]);
           if (dup == ChainDup::kExact && dedup_existence) {
+            ++local_dropped;
             continue;
           }
           if (dup != ChainDup::kNone) {
@@ -1776,6 +1816,10 @@ Status BuildTupleJoinIndexFromCollection(const Ctx* ctx, OocHashJoinContext& jc,
         }
         next[rid] = heads[bucket];
         heads[bucket] = rid;
+      }
+      if (ctx != nullptr && local_dropped > 0U) {
+        ctx->r14_dedup_dropped_rows.fetch_add(local_dropped,
+                                              std::memory_order_relaxed);
       }
       row_base += cnt;
     }
@@ -1798,7 +1842,7 @@ Status BuildTupleJoinIndexFromCollection(const Ctx* ctx, OocHashJoinContext& jc,
   });
 }
 
-Status TryBuildTupleJoinIndex(const Ctx* ctx, OocHashJoinContext& jc,
+Status TryBuildTupleJoinIndex(Ctx* ctx, OocHashJoinContext& jc,
                               size_t mem_bytes, size_t budget) {
   const Spec& spec = jc.spec;
   if (jc.build_tile.has_value() || jc.build_rows.empty() ||
@@ -3496,7 +3540,8 @@ LowProbe::InsertResult LinkInt64Inline(FlatAoS16Slot* slots, size_t mask,
 StatusOr<bool> TryEmitEmptyBuildProbeBatch(
     const JoinCtx& jc, const TileView& probe_tile, size_t max_rows,
     size_t* rcur, std::vector<uint32_t>* psel, JoinOutTile* out,
-    OocHashProbeStats& stats, const BuildIdEmitter& id_emitter) {
+    OocHashProbeStats& stats, const BuildIdEmitter& id_emitter,
+    Ctx* ctx = nullptr) {
   const Spec& spec = jc.spec;
   if (jc.build_total_rows != 0 || jc.spilled || !KeepProbeUnmatched(spec) ||
       id_emitter.Active() || *rcur >= probe_tile.Size() ||
@@ -3572,6 +3617,9 @@ StatusOr<bool> TryEmitEmptyBuildProbeBatch(
   *rcur += take;
   stats.actual_probe_rows += take;
   stats.join_matches += take;
+  if (ctx != nullptr) {
+    ctx->r13_empty_bypasses.fetch_add(1, std::memory_order_relaxed);
+  }
   return true;
 }
 
@@ -3611,7 +3659,7 @@ StatusOr<bool> TryProbeInt64Batch(
     OocHashProbeStats& stats, std::vector<uint8_t>* build_matched = nullptr,
     std::span<const size_t> output_columns = {},
     PipelineWeights* weights = nullptr, const BuildIdEmitter& id_emitter = {},
-    bool probe_in_out_arena = false) {
+    bool probe_in_out_arena = false, Ctx* ctx = nullptr) {
   if (*rcur >= probe_chunk.Size() || out->Size() >= max_rows) return false;
   const size_t start_r = *rcur;
   const bool encode = weights && !jc.match_counts.empty() &&
@@ -3913,14 +3961,14 @@ StatusOr<bool> TryProbeInt64Batch(
     return true;
   }
 
-  // R15: vectorized 2VL/3VL mark-join probe (1 = match, 0 = false, NULL =
+  // R15: Word64-batched 2VL/3VL mark-join probe (1 = match, 0 = false, NULL =
   // unknown when mark_null_aware and build is non-empty with probe/build NULL).
   if (is_mark) {
     const uint32_t take = static_cast<uint32_t>(std::min(cap, n - *rcur));
     const bool null_aware = jc.spec.mark_null_aware && jc.build_total_rows > 0;
     const bool build_has_null = jc.build_has_null_key;
     TileColumnWriter::Options wopts;
-    wopts.zero_null_bitmap = true;
+    wopts.zero_null_bitmap = false;
     ASSIGN_OR_RETURN(TileColumnWriter, mark_writer,
                      TileColumnWriter::BeginFlat(
                          out->arena, ValueType::kInt64,
@@ -3930,23 +3978,31 @@ StatusOr<bool> TryProbeInt64Batch(
     uint64_t* mark_nulls = mark_writer.NullBitmap();
     uint32_t null_count = 0;
     psel->resize(take);
-    for (uint32_t i = 0; i < take; ++i) {
-      const size_t r = *rcur + i;
-      (*psel)[i] = static_cast<uint32_t>(r);
-      if (key_is_null(r)) {
-        mark_vals[i] = 0;
-        if (null_aware) {
-          mark_nulls[i >> 6] |= (uint64_t{1} << (i & 63U));
-          ++null_count;
+    for (uint32_t base = 0; base < take; base += 64U) {
+      const uint32_t len = std::min<uint32_t>(64U, take - base);
+      const uint64_t valid_mask =
+          len == 64U ? ~uint64_t{0} : ((uint64_t{1} << len) - 1ULL);
+      uint64_t mark_word = 0ULL;
+      uint64_t probe_null_word = 0ULL;
+      for (uint32_t b = 0; b < len; ++b) {
+        const uint32_t i = base + b;
+        const size_t r = *rcur + i;
+        (*psel)[i] = static_cast<uint32_t>(r);
+        if (key_is_null(r)) {
+          probe_null_word |= (uint64_t{1} << b);
+          mark_vals[i] = 0;
+        } else if (find(r) != kNil) {
+          mark_word |= (uint64_t{1} << b);
+          mark_vals[i] = 1;
+        } else {
+          mark_vals[i] = 0;
         }
-      } else if (find(r) != kNil) {
-        mark_vals[i] = 1;
-      } else {
-        mark_vals[i] = 0;
-        if (null_aware && build_has_null) {
-          mark_nulls[i >> 6] |= (uint64_t{1} << (i & 63U));
-          ++null_count;
-        }
+      }
+      if (null_aware) {
+        const uint64_t null_word =
+            build_has_null ? (~mark_word & valid_mask) : probe_null_word;
+        mark_nulls[base >> 6U] = null_word;
+        null_count += static_cast<uint32_t>(std::popcount(null_word));
       }
     }
     const TileColumnView mark_col = mark_writer.Commit(take, null_count);
@@ -3979,6 +4035,12 @@ StatusOr<bool> TryProbeInt64Batch(
     *rcur += take;
     stats.actual_probe_rows += take;
     stats.join_matches += take;
+    if (ctx != nullptr) {
+      ctx->r15_mark_mask_batches.fetch_add(1, std::memory_order_relaxed);
+      if (use_singleton) {
+        ctx->r13_singleton_batches.fetch_add(1, std::memory_order_relaxed);
+      }
+    }
     return true;
   }
 
@@ -4362,6 +4424,28 @@ StatusOr<bool> TryProbeInt64Batch(
       if (probe_is_identity && out->Empty()) {
         TileView borrowed = probe_chunk;
         RETURN_IF_FAIL(out->AppendTile(std::move(borrowed)));
+        if (ctx != nullptr) {
+          ctx->r15_existence_filter_batches.fetch_add(
+              1, std::memory_order_relaxed);
+        }
+      } else if (probe_in_out_arena && out->Empty() && !out->builder.Active()) {
+        // R15: zero-copy domain.filter via composed selection vector.
+        ASSIGN_OR_RETURN(uint32_t*, sel,
+                         out->arena.AllocTypedPadded<uint32_t>(emitted, false));
+        if (probe_sel != nullptr) {
+          for (size_t i = 0; i < emitted; ++i) {
+            sel[i] = probe_sel[(*psel)[i]];
+          }
+        } else {
+          std::memcpy(sel, psel->data(), emitted * sizeof(uint32_t));
+        }
+        TileView borrowed = probe_chunk;
+        borrowed.SetSelection(sel, static_cast<uint32_t>(emitted));
+        RETURN_IF_FAIL(out->AppendTile(std::move(borrowed)));
+        if (ctx != nullptr) {
+          ctx->r15_existence_filter_batches.fetch_add(
+              1, std::memory_order_relaxed);
+        }
       } else {
         RETURN_IF_FAIL(out->AppendGather(probe_chunk, *psel, std::nullopt,
                                          /*copy_strings=*/copy_probe_s));
@@ -4410,6 +4494,9 @@ StatusOr<bool> TryProbeInt64Batch(
   stats.dynamic_filter_null_rejected += df_null_rej;
   stats.dynamic_filter_rejected += df_rej;
   stats.join_matches += encode ? logical_matches : emitted;
+  if (ctx != nullptr && use_singleton && actual_probe > 0U) {
+    ctx->r13_singleton_batches.fetch_add(1, std::memory_order_relaxed);
+  }
   return true;
 }
 
@@ -6912,6 +6999,11 @@ Status PipelineJoinHashIndex::BuildIntegers(
       }
       if (saw_null && has_null_out != nullptr) *has_null_out = true;
       if (distinct_out != nullptr) *distinct_out = occupied_slots_;
+      if (ctx != nullptr && existence_only &&
+          non_null_count > occupied_slots_) {
+        ctx->r14_dedup_dropped_rows.fetch_add(non_null_count - occupied_slots_,
+                                              std::memory_order_relaxed);
+      }
       return Status::kSuccess;
     }
   }
@@ -6927,6 +7019,7 @@ Status PipelineJoinHashIndex::BuildIntegers(
         }).ok()) {
       swiss16_int64_ = true;
       constexpr size_t kGroupMask = ~(SwissGroup16::kWidth - 1U);
+      size_t swiss_non_null = 0;
       for (size_t r = 0; r < n; ++r) {
         RETURN_IF_FAIL(PollCancel(ctx, r));
         auto key = key_at(r);
@@ -6935,6 +7028,7 @@ Status PipelineJoinHashIndex::BuildIntegers(
           if (rf_builder != nullptr) rf_builder->ObserveNull();
           continue;
         }
+        ++swiss_non_null;
         const int64_t k = *key;
         const uint64_t h = HashInt64(k);
         const uint8_t tag = HashSpec::Tag7(h);
@@ -6975,6 +7069,10 @@ Status PipelineJoinHashIndex::BuildIntegers(
         if (rf_builder != nullptr) rf_builder->Observe(k);
       }
       if (distinct_out != nullptr) *distinct_out = occupied_slots_;
+      if (ctx != nullptr && swiss_non_null > occupied_slots_) {
+        ctx->r14_dedup_dropped_rows.fetch_add(swiss_non_null - occupied_slots_,
+                                              std::memory_order_relaxed);
+      }
       return Status::kSuccess;
     }
   }
@@ -7034,6 +7132,10 @@ Status PipelineJoinHashIndex::BuildIntegers(
         singleton_entry_ = 0;
       }
       if (distinct_out != nullptr) *distinct_out = occupied_slots_;
+      if (ctx != nullptr && existence_only && n > occupied_slots_) {
+        ctx->r14_dedup_dropped_rows.fetch_add(n - occupied_slots_,
+                                              std::memory_order_relaxed);
+      }
       if (rf_builder != nullptr) {
         rf_builder->Reserve(occupied_slots_);
         for (size_t s = 0; s < cap; ++s) {
@@ -7045,6 +7147,7 @@ Status PipelineJoinHashIndex::BuildIntegers(
       }
       return Status::kSuccess;
     }
+    size_t serial_dropped = 0;
     for (size_t step = 0; step < n; ++step) {
       RETURN_IF_FAIL(PollCancel(ctx, step));
       const size_t r = reverse_insert ? (n - 1 - step) : step;
@@ -7059,12 +7162,17 @@ Status PipelineJoinHashIndex::BuildIntegers(
       const int64_t k = *key;
       const uint64_t h = HashInt64(k);
       if (existence_only && Find(h, k, {}) != kNil) {
+        ++serial_dropped;
         continue;
       }
       Insert(h, k, {}, r);
       if (rf_builder != nullptr) {
         rf_builder->Observe(k);
       }
+    }
+    if (ctx != nullptr && serial_dropped > 0U) {
+      ctx->r14_dedup_dropped_rows.fetch_add(serial_dropped,
+                                            std::memory_order_relaxed);
     }
     if (distinct_out != nullptr) *distinct_out = occupied_slots_;
     return Status::kSuccess;
@@ -7223,6 +7331,10 @@ Status PipelineJoinHashIndex::BuildIntegers(
   }
   if (base.back() != n && has_null_out != nullptr) *has_null_out = true;
   if (distinct_out != nullptr) *distinct_out = occupied_slots_;
+  if (ctx != nullptr && existence_only && base.back() > occupied_slots_) {
+    ctx->r14_dedup_dropped_rows.fetch_add(base.back() - occupied_slots_,
+                                          std::memory_order_relaxed);
+  }
   if (rf_builder != nullptr) {
     if (base.back() != n) rf_builder->ObserveNull();
     rf_builder->Reserve(occupied_slots_);
@@ -9945,6 +10057,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
     if (collect_rf) {
       rf_builder.Reserve(jc.build_rows.size());
     }
+    uint64_t dedup_dropped = 0;
     RETURN_IF_FAIL(BuildHashIndexWithCallback(
         ctx, SideOf(jc), &key_scratch_,
         [&](size_t idx, const Row& row, const ExtractedJoinKey& k,
@@ -9952,6 +10065,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
           if (k.valid) {
             if (dedup_existence &&
                 jc.hash_index.Find(k.hash, k.int_key, bk) != kNil) {
+              ++dedup_dropped;
               return;
             }
             if (small_rf && jc.hash_index.Find(k.hash, k.int_key, bk) == kNil) {
@@ -9967,6 +10081,10 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
           }
         },
         1023U));
+    if (ctx != nullptr && dedup_dropped > 0U) {
+      ctx->r14_dedup_dropped_rows.fetch_add(dedup_dropped,
+                                            std::memory_order_relaxed);
+    }
   }
   jc.finalized = true;
   jc.small_build_runtime_filter = small_rf;
@@ -12312,7 +12430,8 @@ Status OocAdaptiveHashProbeSource::Open(PipelineContext* ctx) {
   }
   probe_eof_ = false;
   AdoptConsumerGuard(ctx, jc.resident_guard, consumer_guard_);
-  if (IsEmptyBuildShortCircuit(jc) || IsNullAntiEmpty(jc)) {
+  if ((IsEmptyBuildShortCircuit(jc) || IsNullAntiEmpty(jc)) &&
+      !HasPotentiallyThrowingProbeOp(probe_ops_)) {
     if (jc.spilled) {
       DropBuckets(&ctx->spill_store, jc.build_buckets);
     }
@@ -12321,6 +12440,9 @@ Status OocAdaptiveHashProbeSource::Open(PipelineContext* ctx) {
     jc.ReleaseResidentMemory();
     consumer_guard_.reset();
     opened_ = true;
+    if (ctx != nullptr) {
+      ctx->r13_empty_bypasses.fetch_add(1, std::memory_order_relaxed);
+    }
     return Status::kSuccess;
   }
   if (!jc.spilled && TryBuildStarProbeChain(ctx, /*parallel=*/false)) {
@@ -12510,7 +12632,8 @@ Status OocAdaptiveHashProbeSource::OpenParallel(PipelineContext* ctx,
   if (parallel_drain_unmatched_) {
     jc.build_matched.assign(jc.BuildRowCount(), 0);
   }
-  if (IsEmptyBuildShortCircuit(jc) || IsNullAntiEmpty(jc)) {
+  if ((IsEmptyBuildShortCircuit(jc) || IsNullAntiEmpty(jc)) &&
+      !HasPotentiallyThrowingProbeOp(probe_ops_)) {
     jc.probe_opened = false;
     for (auto& pw : parallel_workers_) {
       pw->probe_eof = true;
@@ -12518,6 +12641,9 @@ Status OocAdaptiveHashProbeSource::OpenParallel(PipelineContext* ctx,
     jc.ReleaseResidentMemory();
     consumer_guard_.reset();
     opened_ = true;
+    if (ctx != nullptr) {
+      ctx->r13_empty_bypasses.fetch_add(1, std::memory_order_relaxed);
+    }
     return Status::kSuccess;
   }
   if (TryBuildStarProbeChain(ctx, /*parallel=*/true)) {
@@ -12850,7 +12976,7 @@ StatusOr<bool> OocAdaptiveHashProbeSource::ReadProbeTileParallel(
                   &pw.build_match_indices, &out_b, pw.stats,
                   parallel_drain_unmatched_ ? &jc.build_matched : nullptr,
                   std::span<const size_t>(join_ctx_->output_layout.slots),
-                  weights, id_emitter, /*probe_in_out_arena=*/true));
+                  weights, id_emitter, /*probe_in_out_arena=*/true, ctx));
           probed_i64 = ok;
         }
         if (!probed_i64 || direct_row < direct_tile.Size()) {
@@ -12925,7 +13051,7 @@ StatusOr<bool> OocAdaptiveHashProbeSource::ReadProbeTileParallel(
           bool, emitted_empty,
           TryEmitEmptyBuildProbeBatch(
               jc, pw.active_probe_tile, row_cap, &pw.active_probe_row,
-              &pw.probe_match_indices, &out_b, pw.stats, id_emitter));
+              &pw.probe_match_indices, &out_b, pw.stats, id_emitter, ctx));
       if (emitted_empty) {
         if (out_b.Size() >= row_cap) {
           break;
@@ -12942,7 +13068,7 @@ StatusOr<bool> OocAdaptiveHashProbeSource::ReadProbeTileParallel(
               out_b.Empty()
                   ? std::span<const size_t>(join_ctx_->output_layout.slots)
                   : std::span<const size_t>{},
-              weights, id_emitter));
+              weights, id_emitter, /*probe_in_out_arena=*/false, ctx));
       if (probed_i64) {
         if ((!join_ctx_->output_layout.slots.empty() && !out_b.Empty()) ||
             out_b.Size() >= row_cap) {
@@ -13360,7 +13486,7 @@ StatusOr<bool> OocAdaptiveHashProbeSource::ReadProbeTile(
               &out_b, jc.probe_stats,
               KeepBuildUnmatched(spec) ? &jc.build_matched : nullptr,
               std::span<const size_t>(join_ctx_->output_layout.slots), weights,
-              id_emitter, /*probe_in_out_arena=*/true);
+              id_emitter, /*probe_in_out_arena=*/true, ctx);
           if (!probed_or.HasValue()) {
             // Preserve the already-pulled tile out of caller `arena` before
             // `~JoinOutTile` rewinds `arena` on error rollback.
@@ -13433,7 +13559,7 @@ StatusOr<bool> OocAdaptiveHashProbeSource::ReadProbeTile(
           bool, emitted_empty,
           TryEmitEmptyBuildProbeBatch(jc, active_probe_tile_, row_cap,
                                       &active_probe_row_, &probe_match_indices_,
-                                      &out_b, jc.probe_stats, id_emitter));
+                                      &out_b, jc.probe_stats, id_emitter, ctx));
       if (emitted_empty) {
         if (out_b.Size() >= row_cap) {
           break;
@@ -13450,7 +13576,7 @@ StatusOr<bool> OocAdaptiveHashProbeSource::ReadProbeTile(
               out_b.Empty()
                   ? std::span<const size_t>(join_ctx_->output_layout.slots)
                   : std::span<const size_t>{},
-              weights, id_emitter));
+              weights, id_emitter, /*probe_in_out_arena=*/false, ctx));
       if (probed_i64) {
         if ((!join_ctx_->output_layout.slots.empty() && !out_b.Empty()) ||
             out_b.Size() >= row_cap) {
@@ -14111,6 +14237,10 @@ StatusOr<bool> OocAdaptiveHashProbeSource::PullStarProbeTile(
                           0);
       } else {
         const auto& step_jit = get_star_jit(step.layout);
+        if (ctx != nullptr &&
+            step.layout == StageProgram::HtLayout::kSingleton && in_n > 0U) {
+          ctx->r13_singleton_batches.fetch_add(1, std::memory_order_relaxed);
+        }
         new_n =
             step_jit
                 ? step_jit->ProbeStarStep(
@@ -14397,6 +14527,9 @@ Status OocDhjLookupSource::Open(PipelineContext* ctx) {
     state_->short_circuit_empty = true;
     probe_eof_ = true;
     opened_ = true;
+    if (ctx != nullptr) {
+      ctx->r13_empty_bypasses.fetch_add(1, std::memory_order_relaxed);
+    }
     return Status::kSuccess;
   }
   const auto& bcols = BuildCols(spec);
@@ -14554,6 +14687,24 @@ StatusOr<bool> OocDhjLookupSource::NextTile(PipelineContext* ctx,
                                   ? static_cast<int64_t>(entry)
                                   : kDhjFallbackRef);
             }
+          }
+        } else if (singleton.has_value()) {
+          const int64_t sk = singleton->key;
+          const int64_t sref =
+              singleton->entry <=
+                      static_cast<size_t>(std::numeric_limits<int64_t>::max())
+                  ? static_cast<int64_t>(singleton->entry)
+                  : kDhjFallbackRef;
+          for (size_t r = 0; r < n; ++r) {
+            int64_t k = 0;
+            if (ReadDhjInt64Key(key_col, static_cast<uint32_t>(r), &k) &&
+                k == sk) {
+              keep_sel_.push_back(static_cast<uint32_t>(r));
+              refs_.push_back(sref);
+            }
+          }
+          if (ctx != nullptr && n > 0U) {
+            ctx->r13_singleton_batches.fetch_add(1, std::memory_order_relaxed);
           }
         } else {
           for (size_t r = 0; r < n; ++r) {

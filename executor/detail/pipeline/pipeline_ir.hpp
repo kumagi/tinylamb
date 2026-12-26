@@ -141,6 +141,13 @@ struct PipelineExecutionMetrics {
   uint64_t c10_run_aligned_batches{};
   uint64_t c10_run_aligned_runs{};
   uint64_t c12_encoded_transfer_cols{};
+  // R13/R14/R15: runtime empty/singleton hash-join bypass, existence build
+  // dedup dropped rows, zero-copy existence domain.filter and Word64 mark mask.
+  uint64_t r13_empty_bypasses{};
+  uint64_t r13_singleton_batches{};
+  uint64_t r14_dedup_dropped_rows{};
+  uint64_t r15_existence_filter_batches{};
+  uint64_t r15_mark_mask_batches{};
   uint64_t l1a_plan_generation{1};
   std::vector<L1aReoptRecord> l1a_records;
   OocTelemetrySnapshot ooc;
@@ -396,6 +403,11 @@ class PipelineContext {
   std::atomic<uint64_t> c10_run_aligned_batches{0};
   std::atomic<uint64_t> c10_run_aligned_runs{0};
   std::atomic<uint64_t> c12_encoded_transfer_cols{0};
+  std::atomic<uint64_t> r13_empty_bypasses{0};
+  std::atomic<uint64_t> r13_singleton_batches{0};
+  std::atomic<uint64_t> r14_dedup_dropped_rows{0};
+  std::atomic<uint64_t> r15_existence_filter_batches{0};
+  std::atomic<uint64_t> r15_mark_mask_batches{0};
   std::atomic<uint64_t> legacy_source_ns{0};
   std::atomic<uint64_t> jit_compile_ns{0};
   std::atomic<uint64_t> jit_compiles{0};
