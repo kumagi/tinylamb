@@ -25561,6 +25561,82 @@ TEST(JitTest, P12cFusedStarGroupedAggLayoutsNullsAndBail) {
   ASSERT_TRUE(k1);
 }
 
+TEST(JitTest, SingleGroupAggSimdMinMaxDoubleZeroSignAndNan) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  const ScopedEnvVar sync("TINYLAMB_JIT_SYNC", "1");
+  using Agg = JitStageAggKind;
+  constexpr size_t kN = 16;
+
+  auto run_dbl =
+      [&](Agg kind,
+          std::span<const double> vals) -> std::pair<size_t, int64_t> {
+    const JitGroupAggSpec specs[] = {{.kind = kind,
+                                      .meta_kind_byte = 2,
+                                      .nullable = true,
+                                      .logical = true,
+                                      .needs_count = true}};
+    const auto kernel = JitInt64Kernels::CompileGroupedAggStage(specs);
+    if (!kernel) return {SIZE_MAX, 0};
+    std::array<int64_t, kN> raw{};
+    for (size_t i = 0; i < kN; ++i) raw[i] = std::bit_cast<int64_t>(vals[i]);
+    const int64_t* vp[] = {raw.data()};
+    const uint64_t nb = 0;
+    const uint64_t* np[] = {&nb};
+    AggStateBuf state(kernel->AggLayout(), 1);
+    const size_t done = RunGroupAgg(kernel, nullptr, kN, vp, np, state.data());
+    return {done, state.Value(0, 0)};
+  };
+
+  // `_single` bails on `-0.0` so `RunGroupedAggStage` replays via `_gen` and
+  // preserves the exact leftmost zero sign bit; `NaN` stops cleanly at row 9.
+  std::array<double, kN> pos_then_neg{};
+  pos_then_neg.fill(5.0);
+  pos_then_neg[0] = 0.0;
+  pos_then_neg[3] = -0.0;
+  const auto [pn_done, pn_bits] = run_dbl(Agg::kMinDouble, pos_then_neg);
+  EXPECT_EQ(pn_done, kN);
+  EXPECT_EQ(pn_bits, std::bit_cast<int64_t>(0.0));
+
+  std::array<double, kN> neg_then_pos{};
+  neg_then_pos.fill(5.0);
+  neg_then_pos[0] = -0.0;
+  neg_then_pos[3] = 0.0;
+  const auto [np_done, np_bits] = run_dbl(Agg::kMinDouble, neg_then_pos);
+  EXPECT_EQ(np_done, kN);
+  EXPECT_EQ(np_bits, std::bit_cast<int64_t>(-0.0));
+
+  std::array<double, kN> with_nan{};
+  with_nan.fill(1.0);
+  with_nan[9] = std::numeric_limits<double>::quiet_NaN();
+  EXPECT_EQ(run_dbl(Agg::kMinDouble, with_nan).first, 9U);
+  EXPECT_EQ(run_dbl(Agg::kMaxDouble, with_nan).first, 9U);
+
+  std::array<double, kN> clean{};
+  for (size_t i = 0; i < kN; ++i) clean[i] = static_cast<double>(i) - 4.5;
+  EXPECT_EQ(run_dbl(Agg::kMinDouble, clean).first, kN);
+  EXPECT_EQ(run_dbl(Agg::kMaxDouble, clean).first, kN);
+
+  const JitGroupAggSpec sum_specs[] = {{.kind = Agg::kCountStar},
+                                       {.kind = Agg::kSumInt64,
+                                        .meta_kind_byte = 1,
+                                        .nullable = true,
+                                        .logical = true,
+                                        .needs_count = true}};
+  const auto sk = JitInt64Kernels::CompileGroupedAggStage(sum_specs);
+  ASSERT_TRUE(sk);
+  std::array<int64_t, kN> big{};
+  for (size_t i = 0; i < kN; ++i) {
+    big[i] = (i % 2 == 0) ? INT64_MAX : INT64_MIN;
+  }
+  const int64_t* svp[] = {nullptr, big.data()};
+  const uint64_t snb = uint64_t{1} << 5;
+  const uint64_t* snp[] = {nullptr, &snb};
+  AggStateBuf sstate(sk->AggLayout(), 1);
+  ASSERT_EQ(RunGroupAgg(sk, nullptr, kN, svp, snp, sstate.data()), kN);
+  EXPECT_EQ(sstate.Count(0, 0), static_cast<int64_t>(kN));
+  EXPECT_EQ(sstate.Count(0, 1), static_cast<int64_t>(kN - 1));
+}
+
 TEST(JitTest, E16SlotEqHoistsAndGuardsReboundLiterals) {
   if (!JitInt64Kernels::Available()) GTEST_SKIP();
   const ScopedEnvVar sync("TINYLAMB_JIT_SYNC", "1");
