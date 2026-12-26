@@ -2574,8 +2574,8 @@ class OocMergeJoinSource final : public PipelineSource {
     RowPosition cur_pos;
   };
   static Status AdvanceCursor(PipelineContext* ctx, RowCursor* c);
-  [[nodiscard]] int CompareKeys(const Row& l, const Row& r) const;
-  [[nodiscard]] int CompareLeftKeys(const Row& a, const Row& b) const;
+  [[nodiscard]] StatusOr<int> CompareKeys(const Row& l, const Row& r) const;
+  [[nodiscard]] StatusOr<int> CompareLeftKeys(const Row& a, const Row& b) const;
   [[nodiscard]] static bool KeyCannotMatch(const Row& row,
                                            const std::vector<slot_t>& cols,
                                            const std::vector<bool>& null_safe);

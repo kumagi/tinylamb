@@ -304,10 +304,39 @@ TEST(PipelineP3bTest, MergeJoinUsesSortOrderForMixedTypes) {
                                        .sink = nullptr,
                                        .output_binding = nullptr});
   PipelineExecutor exec(nullptr, std::move(graph));
-  const auto rows = DrainExecutor(&exec);
-  ASSERT_EQ(exec.GetStatus().GetCode(), StatusCode::kSuccess);
-  ASSERT_EQ(rows.size(), 1U);
-  EXPECT_EQ(rows[0], Row({Value("b"), Value("b")}));
+  (void)DrainExecutor(&exec);
+  ASSERT_EQ(exec.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+
+  Schema num_in("num_in", {Column("k", ValueType::kDouble)});
+  Schema num_out("num_out", {Column("lk", ValueType::kDouble),
+                             Column("rk", ValueType::kDouble)});
+  OocSetOpInputStream num_left{
+      .source = std::make_shared<RowVectorSource>(
+          std::vector<Row>{Row({Value(int64_t{1})}), Row({Value(int64_t{2})})}),
+      .operators = {},
+      .schema = num_in};
+  OocSetOpInputStream num_right{
+      .source = std::make_shared<RowVectorSource>(
+          std::vector<Row>{Row({Value(1.5)}), Row({Value(2.0)})}),
+      .operators = {},
+      .schema = num_in};
+  auto num_join = std::make_shared<OocMergeJoinSource>(
+      std::move(num_left), std::move(num_right), std::vector<slot_t>{0},
+      std::vector<slot_t>{0}, JoinKind::kInner, 1, 1, Expression(),
+      num_in + num_in, num_out);
+  PipelineGraph num_graph;
+  num_graph.output_schema = num_out;
+  num_graph.stages.push_back(PipelineStage{.id = 0,
+                                           .name = "num_join",
+                                           .source = num_join,
+                                           .operators = {},
+                                           .sink = nullptr,
+                                           .output_binding = nullptr});
+  PipelineExecutor num_exec(nullptr, std::move(num_graph));
+  const auto num_rows = DrainExecutor(&num_exec);
+  ASSERT_EQ(num_exec.GetStatus().GetCode(), StatusCode::kSuccess);
+  ASSERT_EQ(num_rows.size(), 1U);
+  EXPECT_EQ(num_rows[0], Row({Value(int64_t{2}), Value(2.0)}));
 }
 
 TEST(PipelineP3bTest, OocMergeBandCrossJoinHandleOverflowRunsAndOuterModes) {
@@ -24836,6 +24865,64 @@ TEST(PipelineP3bTest, MergeJoinRejectsNestedNullAndNaNKeys) {
                      JoinKind::kInner, false)
                 .size(),
             1U);
+}
+
+TEST(PipelineP3bTest, MergeJoinPropagatesKeyComparisonError) {
+  const Value s1 = Value::Struct({{"a", Value(int64_t{1})}});
+  const Value s2 =
+      Value::Struct({{"a", Value(int64_t{1})}, {"b", Value(int64_t{2})}});
+
+  auto run_status = [&](const std::vector<Row>& lrows,
+                        const std::vector<Row>& rrows, JoinKind kind,
+                        bool null_safe) -> Status {
+    Schema in("in", {Column("k", ValueType::kStruct)});
+    Schema out =
+        (kind == JoinKind::kAnti || kind == JoinKind::kSemi) ? in : in + in;
+    OocSetOpInputStream left{.source = std::make_shared<RowVectorSource>(lrows),
+                             .operators = {},
+                             .schema = in};
+    OocSetOpInputStream right{
+        .source = std::make_shared<RowVectorSource>(rrows),
+        .operators = {},
+        .schema = in};
+    auto join = std::make_shared<OocMergeJoinSource>(
+        std::move(left), std::move(right), std::vector<slot_t>{0},
+        std::vector<slot_t>{0}, kind, 1, 1, Expression(), in + in, out,
+        std::vector<bool>{true}, std::vector<bool>{null_safe});
+    PipelineGraph graph;
+    graph.output_schema = out;
+    graph.stages.push_back(PipelineStage{.id = 0,
+                                         .name = "join",
+                                         .source = join,
+                                         .operators = {},
+                                         .sink = nullptr,
+                                         .output_binding = nullptr});
+    PipelineExecutor exec(nullptr, std::move(graph));
+    (void)DrainExecutor(&exec);
+    return exec.GetStatus();
+  };
+
+  for (const bool null_safe : {false, true}) {
+    EXPECT_EQ(run_status({Row({s1})}, {Row({s2})}, JoinKind::kInner, null_safe)
+                  .GetCode(),
+              StatusCode::kInvalidArgument);
+    EXPECT_EQ(
+        run_status({Row({s1})}, {Row({s2})}, JoinKind::kLeftOuter, null_safe)
+            .GetCode(),
+        StatusCode::kInvalidArgument);
+  }
+  EXPECT_EQ(
+      run_status({Row({s1}), Row({s2})}, {Row({s1})}, JoinKind::kInner, false)
+          .GetCode(),
+      StatusCode::kInvalidArgument);
+  EXPECT_EQ(
+      run_status({Row({s1})}, {Row({s1}), Row({s2})}, JoinKind::kSemi, false)
+          .GetCode(),
+      StatusCode::kInvalidArgument);
+  EXPECT_EQ(
+      run_status({Row({s1})}, {Row({s1}), Row({s2})}, JoinKind::kInner, false)
+          .GetCode(),
+      StatusCode::kInvalidArgument);
 }
 
 TEST(PipelineP3bTest, NestedCaseInsensitiveDistinctUnionGroupByParity) {

@@ -488,51 +488,31 @@ bool GetBit(const std::vector<uint64_t>& bits, uint64_t idx) noexcept {
   return word < bits.size() && (bits[word] & (uint64_t{1} << (idx & 63U))) != 0;
 }
 
-bool ValueContainsUnmatchable(const Value& v, size_t depth = 0) {
-  if (v.IsNull()) {
-    return true;
-  }
-  if (v.type == ValueType::kDouble) {
-    return std::isnan(v.value.double_value);
-  }
-  if (depth >= Value::kMaxArrayNestingDepth) {
-    return false;
-  }
-  if (v.type == ValueType::kStruct) {
-    return std::ranges::any_of(v.StructFields(), [depth](const auto& kv) {
-      return ValueContainsUnmatchable(kv.second, depth + 1);
-    });
-  }
-  if (v.type == ValueType::kArray) {
-    return std::ranges::any_of(v.ArrayElements(), [depth](const Value& elem) {
-      return ValueContainsUnmatchable(elem, depth + 1);
-    });
-  }
-  return false;
-}
-
-bool JoinValueEqual(const Value& left, const Value& right,
-                    bool null_safe = false) {
+StatusOr<bool> JoinValueEqual(const Value& left, const Value& right,
+                              bool null_safe = false) {
   if (left.IsNull() || right.IsNull()) {
     return null_safe && left.IsNull() && right.IsNull();
   }
-  const auto r =
+  ASSIGN_OR_RETURN(
+      Value, r,
       TryEvaluateBinary(null_safe ? BinaryOperation::kIsNotDistinctFrom
                                   : BinaryOperation::kEquals,
-                        left, right);
-  return r.HasValue() && !r.Value().IsNull() && r.Value().Truthy();
+                        left, right));
+  return !r.IsNull() && r.Truthy();
 }
 
-int CompareJoinKeys(const Row& a, const Row& b, const std::vector<slot_t>& ac,
-                    const std::vector<slot_t>& bc,
-                    const std::vector<bool>& ascending,
-                    const std::vector<bool>& null_safe) {
+StatusOr<int> CompareJoinKeys(const Row& a, const Row& b,
+                              const std::vector<slot_t>& ac,
+                              const std::vector<slot_t>& bc,
+                              const std::vector<bool>& ascending,
+                              const std::vector<bool>& null_safe) {
   const Value kNull;
   for (size_t i = 0; i < ac.size(); ++i) {
     const Value& lhs = ac[i] < a.Count() ? a[ac[i]] : kNull;
     const Value& rhs = bc[i] < b.Count() ? b[bc[i]] : kNull;
     const bool ns = i < null_safe.size() && null_safe[i];
-    if (JoinValueEqual(lhs, rhs, ns)) {
+    ASSIGN_OR_RETURN(bool, eq, JoinValueEqual(lhs, rhs, ns));
+    if (eq) {
       continue;
     }
     const int cmp =
@@ -811,19 +791,22 @@ bool OocMergeJoinSource::KeyCannotMatch(const Row& row,
       continue;
     }
     const slot_t col = cols[i];
-    if (col >= row.Count() || ValueContainsUnmatchable(row[col])) {
+    if (col >= row.Count() ||
+        relational_detail::ValueContainsUnmatchable(row[col])) {
       return true;
     }
   }
   return false;
 }
 
-int OocMergeJoinSource::CompareKeys(const Row& l, const Row& r) const {
+StatusOr<int> OocMergeJoinSource::CompareKeys(const Row& l,
+                                              const Row& r) const {
   return CompareJoinKeys(l, r, left_cols_, right_cols_, key_ascending_,
                          key_null_safe_);
 }
 
-int OocMergeJoinSource::CompareLeftKeys(const Row& a, const Row& b) const {
+StatusOr<int> OocMergeJoinSource::CompareLeftKeys(const Row& a,
+                                                  const Row& b) const {
   return CompareJoinKeys(a, b, left_cols_, left_cols_, key_ascending_,
                          key_null_safe_);
 }
@@ -990,9 +973,14 @@ StatusOr<bool> OocMergeJoinSource::NextTile(PipelineContext* ctx,
       continue;
     }
     if (in_run_) {
+      bool same_left = false;
       if (left_.has_cur &&
-          !KeyCannotMatch(left_.cur, left_cols_, key_null_safe_) &&
-          CompareLeftKeys(left_.cur, active_left_row_) == 0) {
+          !KeyCannotMatch(left_.cur, left_cols_, key_null_safe_)) {
+        ASSIGN_OR_RETURN(int, lcmp,
+                         CompareLeftKeys(left_.cur, active_left_row_));
+        same_left = (lcmp == 0);
+      }
+      if (same_left) {
         active_left_row_ = std::move(left_.cur);
         active_left_pos_ = left_.cur_pos;
         RETURN_IF_FAIL(AdvanceCursor(ctx, &left_));
@@ -1035,7 +1023,7 @@ StatusOr<bool> OocMergeJoinSource::NextTile(PipelineContext* ctx,
       RETURN_IF_FAIL(step_right_unmatched());
       continue;
     }
-    const int cmp = CompareKeys(left_.cur, right_.cur);
+    ASSIGN_OR_RETURN(int, cmp, CompareKeys(left_.cur, right_.cur));
     if (cmp != 0) {
       RETURN_IF_FAIL(cmp < 0 ? step_left_unmatched() : step_right_unmatched());
       continue;
@@ -1045,8 +1033,11 @@ StatusOr<bool> OocMergeJoinSource::NextTile(PipelineContext* ctx,
     RETURN_IF_FAIL(AdvanceCursor(ctx, &left_));
     if ((semi || anti) && !residual_) {
       while (right_.has_cur &&
-             !KeyCannotMatch(right_.cur, right_cols_, key_null_safe_) &&
-             CompareKeys(active_left_row_, right_.cur) == 0) {
+             !KeyCannotMatch(right_.cur, right_cols_, key_null_safe_)) {
+        ASSIGN_OR_RETURN(int, rcmp, CompareKeys(active_left_row_, right_.cur));
+        if (rcmp != 0) {
+          break;
+        }
         RETURN_IF_FAIL(AdvanceCursor(ctx, &right_));
       }
       in_run_ = true;
@@ -1060,8 +1051,11 @@ StatusOr<bool> OocMergeJoinSource::NextTile(PipelineContext* ctx,
                         &grant_cache_);
     size_t iter = 0;
     while (right_.has_cur &&
-           !KeyCannotMatch(right_.cur, right_cols_, key_null_safe_) &&
-           CompareKeys(active_left_row_, right_.cur) == 0) {
+           !KeyCannotMatch(right_.cur, right_cols_, key_null_safe_)) {
+      ASSIGN_OR_RETURN(int, rcmp, CompareKeys(active_left_row_, right_.cur));
+      if (rcmp != 0) {
+        break;
+      }
       RETURN_IF_FAIL(PollCancel(ctx, iter));
       RETURN_IF_FAIL(right_run_store_->AppendRow(right_.cur, right_.cur_pos));
       RETURN_IF_FAIL(AdvanceCursor(ctx, &right_));

@@ -1148,6 +1148,89 @@ TEST_F(ExecutorTest, LookupJoinRejectsNullAndNaNKeys) {
   EXPECT_EQ(rows[0][2], Value(8));
 }
 
+TEST_F(ExecutorTest, LookupJoinRejectsNestedNullAndNaNKeys) {
+  TransactionContext ctx = rs_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(
+      Table, right_table,
+      rs_->CreateTable(ctx, Schema{"IndexedArray",
+                                   {Column("key", ValueType::kArray),
+                                    Column("value", ValueType::kInt64)}}));
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const Value a_nan = Value::Array({Value(1.0), Value(nan)}, "FLOAT64");
+  const Value a_null = Value::Array({Value(1.0), Value()}, "FLOAT64");
+  const Value a_ok = Value::Array({Value(1.0), Value(2.0)}, "FLOAT64");
+  const Value s_nan = Value::Struct({{"a", Value(1.0)}, {"b", Value(nan)}});
+  const Value s_null = Value::Struct({{"a", Value(1.0)}, {"b", Value()}});
+  const Value nested =
+      Value::Struct({{"arr", Value::Array({Value()}, "INT64")}});
+  ASSERT_SUCCESS(
+      right_table.Insert(ctx.txn_, Row({a_nan, Value(7)})).GetStatus());
+  ASSERT_SUCCESS(
+      right_table.Insert(ctx.txn_, Row({a_null, Value(8)})).GetStatus());
+  ASSERT_SUCCESS(
+      right_table.Insert(ctx.txn_, Row({a_ok, Value(9)})).GetStatus());
+  ASSERT_EQ(rs_->CreateIndex(
+                ctx, "IndexedArray",
+                IndexSchema("IndexedArrayKey", {0}, {}, IndexMode::kNonUnique)),
+            Status::kSuccess);
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, reloaded,
+                        ctx.GetTable("IndexedArray"));
+  const std::vector<Row> array_probes = {Row({a_nan}), Row({a_null}),
+                                         Row({a_ok})};
+  const std::vector<Row> struct_probes = {Row({s_nan}), Row({s_null}),
+                                          Row({nested})};
+
+  LookupJoin inner(ctx.txn_, std::make_shared<ConstantExecutor>(array_probes),
+                   {0}, *reloaded, reloaded->GetIndex(0), {0});
+  std::vector<Row> inner_rows;
+  Row row;
+  while (inner.Next(&row, nullptr)) {
+    inner_rows.push_back(row);
+  }
+  ASSERT_SUCCESS(inner.GetStatus());
+  ASSERT_EQ(inner_rows.size(), 1U);
+  EXPECT_EQ(inner_rows[0][0], a_ok);
+  EXPECT_EQ(inner_rows[0][2], Value(9));
+
+  LookupJoin left_outer(ctx.txn_,
+                        std::make_shared<ConstantExecutor>(array_probes), {0},
+                        *reloaded, reloaded->GetIndex(0), {0}, std::nullopt,
+                        BinaryOperation::kEquals, std::nullopt, std::nullopt,
+                        {}, JoinKind::kLeftOuter);
+  std::vector<Row> lo_rows;
+  while (left_outer.Next(&row, nullptr)) {
+    lo_rows.push_back(row);
+  }
+  ASSERT_SUCCESS(left_outer.GetStatus());
+  ASSERT_EQ(lo_rows.size(), 3U);
+  EXPECT_TRUE(lo_rows[0][1].IsNull());
+  EXPECT_TRUE(lo_rows[1][1].IsNull());
+  EXPECT_EQ(lo_rows[2][2], Value(9));
+
+  LookupJoin anti(ctx.txn_, std::make_shared<ConstantExecutor>(array_probes),
+                  {0}, *reloaded, reloaded->GetIndex(0), {0}, std::nullopt,
+                  BinaryOperation::kEquals, std::nullopt, std::nullopt, {},
+                  JoinKind::kAnti);
+  std::vector<Row> anti_rows;
+  while (anti.Next(&row, nullptr)) {
+    anti_rows.push_back(row);
+  }
+  ASSERT_SUCCESS(anti.GetStatus());
+  EXPECT_EQ(anti_rows.size(), 2U);
+
+  LookupJoin struct_anti(ctx.txn_,
+                         std::make_shared<ConstantExecutor>(struct_probes), {0},
+                         *reloaded, reloaded->GetIndex(0), {0}, std::nullopt,
+                         BinaryOperation::kEquals, std::nullopt, std::nullopt,
+                         {}, JoinKind::kAnti);
+  std::vector<Row> struct_anti_rows;
+  while (struct_anti.Next(&row, nullptr)) {
+    struct_anti_rows.push_back(row);
+  }
+  ASSERT_SUCCESS(struct_anti.GetStatus());
+  EXPECT_EQ(struct_anti_rows.size(), 3U);
+}
+
 // The short-circuit clears the held outer row on every match, so a repeated
 // probe key must seek again instead of reusing the previous landing. This is
 // the state machine an outer side with duplicate keys exercises.

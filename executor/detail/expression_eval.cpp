@@ -225,6 +225,29 @@ Value CanonicalDistinctValue(const Value& value) {
   return value;
 }
 
+bool ValueContainsUnmatchable(const Value& value, size_t depth) {
+  if (value.IsNull()) {
+    return true;
+  }
+  if (value.type == VT::kDouble) {
+    return std::isnan(value.value.double_value);
+  }
+  if (depth >= Value::kMaxArrayNestingDepth) {
+    return false;
+  }
+  if (value.type == VT::kStruct) {
+    return rg::any_of(value.StructFields(), [depth](const auto& kv) {
+      return ValueContainsUnmatchable(kv.second, depth + 1);
+    });
+  }
+  if (value.type == VT::kArray) {
+    return rg::any_of(value.ArrayElements(), [depth](const Value& elem) {
+      return ValueContainsUnmatchable(elem, depth + 1);
+    });
+  }
+  return false;
+}
+
 bool GroupKeyEqual::operator()(const Row& a, const Row& b) const {
   return rg::equal(a.values_, b.values_, DistinctValueEqual{});
 }
