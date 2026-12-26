@@ -5095,8 +5095,9 @@ double ExtrapolateOorEqualRows(const ColumnStats& stats, const Value& val,
     return 0.0;
   }
   const Collation coll = CollationOf(stats.CollationId());
-  if (CompareUnderCollation(val, *dom_lo, coll) >= 0 &&
-      CompareUnderCollation(val, *dom_hi, coll) <= 0) {
+  const bool is_above = CompareUnderCollation(val, *dom_hi, coll) > 0;
+  const bool is_below = CompareUnderCollation(val, *dom_lo, coll) < 0;
+  if (!is_above && !is_below) {
     return 0.0;
   }
   const double nn = Dbl(stats.NonNullCount());
@@ -5105,12 +5106,35 @@ double ExtrapolateOorEqualRows(const ColumnStats& stats, const Value& val,
   if (!(eff_mod > 0.0)) {
     return 0.0;
   }
+  double est = 0.0;
   if (is_unique || stats.Distinct() >= stats.NonNullCount()) {
-    return std::min(1.0, eff_mod);
+    est = std::min(1.0, eff_mod);
+  } else {
+    const double avg_freq = nn / Dbl(std::max<size_t>(1, stats.Distinct()));
+    const double base = std::max(avg_freq, std::sqrt(eff_mod));
+    est = std::clamp(base, 1.0, std::max(1.0, 0.5 * eff_mod));
   }
-  const double avg_freq = nn / Dbl(std::max<size_t>(1, stats.Distinct()));
-  const double base = std::max(avg_freq, std::sqrt(eff_mod));
-  return std::clamp(base, 1.0, std::max(1.0, 0.5 * eff_mod));
+  if (IsGapMetricType(stats.Type())) {
+    const long double p_lo = Position(*dom_lo, 0, 0);
+    const long double p_hi = Position(*dom_hi, 0, 0);
+    const long double pv = Position(val, 0, 0);
+    if (std::isfinite(p_lo) && std::isfinite(p_hi) && std::isfinite(pv)) {
+      const long double span = p_hi - p_lo;
+      const double overshoot =
+          is_above ? (pv > p_hi ? (span > 0.0L ? Dbl((pv - p_hi) / span) : 1.0)
+                                : 0.0)
+                   : (pv < p_lo ? (span > 0.0L ? Dbl((p_lo - pv) / span) : 1.0)
+                                : 0.0);
+      const double decay = 1.0 / (1.0 + std::max(0.0, overshoot));
+      est *= decay;
+    }
+  }
+  const double range_cap =
+      is_above ? ExtrapolateOorRangeRows(stats, val, /*lower_inc=*/true,
+                                         std::nullopt, false, mod_count)
+               : ExtrapolateOorRangeRows(stats, std::nullopt, false, val,
+                                         /*upper_inc=*/true, mod_count);
+  return std::min(est, range_cap);
 }
 
 bool IsUniqueSchemaCol(const Schema& schema, size_t col_idx) noexcept {

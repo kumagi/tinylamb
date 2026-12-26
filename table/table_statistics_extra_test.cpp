@@ -5840,6 +5840,27 @@ TEST(StatsV9CollectionTest, NonAscendingOorDecayTightensAtLargeOvershoot) {
     EXPECT_GT(near_oor, 300.0);
     EXPECT_LT(far_oor, 80.0);
     EXPECT_LT(far_oor, near_oor * 0.2);
+
+    const double eq_far =
+        st.Rows() *
+        st.EstimateSelectivity(
+            sc, BinaryExpressionExp(ColumnValueExp(ColumnName("unif_v")),
+                                    BinaryOperation::kEquals,
+                                    ConstantValueExp(Value(int64_t{9999}))));
+    const double ge_far =
+        st.Rows() *
+        st.EstimateSelectivity(
+            sc, BinaryExpressionExp(ColumnValueExp(ColumnName("unif_v")),
+                                    BinaryOperation::kGreaterThanEquals,
+                                    ConstantValueExp(Value(int64_t{9999}))));
+    const double gt_hi =
+        st.Rows() *
+        st.EstimateSelectivity(
+            sc, BinaryExpressionExp(ColumnValueExp(ColumnName("unif_v")),
+                                    BinaryOperation::kGreaterThan,
+                                    ConstantValueExp(Value(int64_t{1000}))));
+    EXPECT_LE(eq_far, ge_far + 1e-6);
+    EXPECT_LE(eq_far, gt_hi + 1e-6);
     ASSERT_SUCCESS(ro.PreCommit());
   }
   db->DeleteAll();
