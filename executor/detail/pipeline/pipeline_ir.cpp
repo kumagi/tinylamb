@@ -55,7 +55,7 @@ Expression PipelineSlots::Bind(const Expression& e) {
       status = StatusError(StatusCode::kInvalidArgument, "unbound outer slot");
       return e;
     }
-    return ConstantValueExp(frame->captures[param->Index()]);
+    return BoundColumnExp(frame->captures[param->Index()]);
   }
   auto kids = ExpressionChildren(e);
   bool changed = false;

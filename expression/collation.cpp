@@ -16,6 +16,7 @@
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/function_call_expression.hpp"
+#include "expression/rewrite.hpp"
 #include "type/column.hpp"
 #include "type/column_name.hpp"
 #include "type/schema.hpp"
@@ -106,8 +107,9 @@ bool HasExplicitCollationImpl(  // NOLINT(misc-no-recursion)
     return false;
   }
   if (expression->NodeKind() == TypeTag::kConstantValue) {
-    return CollationOf(expression->AsConstantValue().GetValue()) !=
-           Collation::kNone;
+    const ConstantValue& constant = expression->AsConstantValue();
+    return !constant.FromColumn() &&
+           CollationOf(constant.GetValue()) != Collation::kNone;
   }
   if (expression->NodeKind() == TypeTag::kFunctionCallExp &&
       expression->AsFunctionCallExpression().FuncName() == "collate") {
@@ -116,6 +118,20 @@ bool HasExplicitCollationImpl(  // NOLINT(misc-no-recursion)
   return AnyValueBranch(*expression, [&](const ExpressionBase* branch) {
     return HasExplicitCollationImpl(branch, depth + 1);
   });
+}
+
+bool ReadsBoundColumn(  // NOLINT(misc-no-recursion)
+    const Expression& expression, size_t depth) {
+  if (expression == nullptr || depth > 128) {
+    return false;
+  }
+  if (expression->Type() == TypeTag::kConstantValue) {
+    return expression->AsConstantValue().FromColumn();
+  }
+  return std::ranges::any_of(ExpressionChildren(expression),
+                             [&](const Expression& child) {
+                               return ReadsBoundColumn(child, depth + 1);
+                             });
 }
 
 template <typename LookupCollationFn>
@@ -127,6 +143,11 @@ Collation ImplicitSchemaCollationImpl(  // NOLINT(misc-no-recursion)
   }
   if (expression->NodeKind() == TypeTag::kColumnValue) {
     return lookup(expression->AsColumnValue().GetColumnName());
+  }
+  if (expression->NodeKind() == TypeTag::kConstantValue) {
+    const ConstantValue& constant = expression->AsConstantValue();
+    return constant.FromColumn() ? CollationOf(constant.GetValue())
+                                 : Collation::kNone;
   }
   Collation acc = Collation::kNone;
   const bool conflict =
@@ -348,6 +369,17 @@ Collation CollationOfOrdering(const std::vector<Expression>& keys,
 
 bool HasExplicitCollation(const ExpressionBase* expression) {
   return HasExplicitCollationImpl(expression, 0);
+}
+
+Expression BoundColumnExp(Value value) {
+  return std::make_shared<ConstantValue>(std::move(value),
+                                         /*from_column=*/true);
+}
+
+Expression FoldedConstantExp(const Expression& source, Value value) {
+  const bool from_column =
+      !HasExplicitCollation(source.get()) && ReadsBoundColumn(source, 0);
+  return std::make_shared<ConstantValue>(std::move(value), from_column);
 }
 
 Collation ImplicitSchemaCollation(const ExpressionBase* expression,

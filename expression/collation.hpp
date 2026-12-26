@@ -51,6 +51,14 @@ struct CollatedOrdinal {
                                             const Schema& schema);
 
 [[nodiscard]] bool HasExplicitCollation(const ExpressionBase* expression);
+// The constant an outer column takes inside a correlated subquery. Its
+// collation stays implicit, as the column's is, so an explicit COLLATE() on the
+// other side of a comparison overrides it and a different implicit one
+// conflicts.
+[[nodiscard]] Expression BoundColumnExp(Value value);
+// The constant `source` folds to, implicitly collated when `source` is.
+[[nodiscard]] Expression FoldedConstantExp(const Expression& source,
+                                           Value value);
 [[nodiscard]] Collation ImplicitSchemaCollation(
     const ExpressionBase* expression, const Schema& schema);
 [[nodiscard]] Collation ImplicitSchemaCollation(

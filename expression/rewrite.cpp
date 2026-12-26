@@ -148,7 +148,7 @@ const E& BC(const EB& b) { return b.at("child"); }
 SOV Eval0(const E& e) { return e->TryEvaluate(Row{}, Schema{}); }
 E FoldLit(const E& e) {
   SOV f = Eval0(e);
-  return f.HasValue() ? Lit(f.MoveValue()) : E{};
+  return f.HasValue() ? FoldedConstantExp(e, f.MoveValue()) : E{};
 }
 template <typename Pred>
 std::pair<const E*, const E*> MatchPair(const E& l, const E& r, Pred&& pred) {
@@ -2126,7 +2126,7 @@ E FoldedConstant(const E& expr, const Value& value) {
       }
     }
   }
-  return Lit(value);
+  return FoldedConstantExp(expr, value);
 }
 
 bool IsPlainStr(const E& input) {

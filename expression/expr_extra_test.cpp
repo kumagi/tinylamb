@@ -32,9 +32,11 @@
 #include "expression/in_expression.hpp"
 #include "expression/json_doc.hpp"
 #include "expression/lambda_expression.hpp"
+#include "expression/parameter_slot.hpp"
 #include "expression/proto_text.hpp"
 #include "expression/query_expression.hpp"
 #include "expression/rewrite.hpp"
+#include "expression/scalar_utils.hpp"
 #include "expression/sql_udf.hpp"
 #include "expression/table_sample_spec.hpp"
 #include "expression/unary_expression.hpp"
@@ -1519,6 +1521,58 @@ TEST(ExprExtraTest, NullStructFieldsInsideArraysCompareToNull) {
       EXPECT_TRUE(got.Value().IsNull()) << l << ToString(op) << r;
     }
   }
+}
+
+TEST(ExprExtraTest, BoundOuterColumnsKeepAnImplicitCollation) {
+  Column bin_col("bin", ValueType::kVarChar);
+  bin_col.SetCollation(static_cast<uint8_t>(Collation::kBinary));
+  const Schema schema("t", {bin_col});
+  const Row row({Value("A").WithCollation(1)});
+  const Expression bin = ColumnValueExp("bin");
+  const Value tagged = Value("a").WithCollation(2);
+  const Expression bound = BoundColumnExp(tagged);
+  const Expression literal = ConstantValueExp(tagged);
+  const auto coalesce = [](const Expression& e) {
+    return FunctionCallExp("coalesce", {e, ConstantValueExp(Value("x"))});
+  };
+  const auto fold = [](const Expression& e) {
+    return FoldedConstantExp(e, e->Evaluate(Row(), Schema()));
+  };
+  const auto equals = [&](const Expression& l, const Expression& r) {
+    return BinaryExpressionExp(l, BinaryOperation::kEquals, r)
+        ->TryEvaluate(row, schema);
+  };
+  const Schema none;
+
+  // The outer column's value conflicts with the column as the column would.
+  for (const Expression& outer :
+       {bound, coalesce(bound), fold(coalesce(bound)),
+        FreezeScalarBindings(bound), FreezeScalarBindings(coalesce(bound))}) {
+    EXPECT_FALSE(HasExplicitCollation(outer.get())) << *outer;
+    EXPECT_FALSE(equals(outer, bin).HasValue()) << *outer;
+    EXPECT_FALSE(equals(bin, outer).HasValue()) << *outer;
+    EXPECT_EQ(equals(outer, ApplyCollationSpec(bin, "und:ci")).Value(),
+              Value(true))
+        << *outer;
+    // An explicit binary on the other side overrides it.
+    EXPECT_EQ(equals(ApplyCollationSpec(bin, "binary"), outer).Value(),
+              Value(false))
+        << *outer;
+  }
+  // COLLATE() overrides the column's binary, folded or not.
+  for (const Expression& expl :
+       {literal, ApplyCollationSpec(bound, "und:ci"),
+        fold(ApplyCollationSpec(bound, "und:ci")),
+        fold(coalesce(ApplyCollationSpec(bound, "und:ci"))),
+        FreezeScalarBindings(literal)}) {
+    EXPECT_TRUE(HasExplicitCollation(expl.get())) << *expl;
+    EXPECT_EQ(equals(expl, bin).Value(), Value(true)) << *expl;
+  }
+  // The two print alike, but neither may stand in for the other.
+  EXPECT_FALSE(SamePrintedExpression(bound, literal));
+  EXPECT_TRUE(SamePrintedExpression(bound, BoundColumnExp(tagged)));
+  EXPECT_NE(ScalarExpressionCacheKey({bound}, none),
+            ScalarExpressionCacheKey({literal}, none));
 }
 
 }  // namespace tinylamb

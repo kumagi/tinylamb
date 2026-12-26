@@ -271,7 +271,11 @@ after clearing null-supplying columns via `Column::Projected`.
   `type/collation.hpp`. kNone does not promise untagged values:
   `ExpressionMayProduceCollation` says whether some branch can still yield a
   given tag (`AddIndexJoinAlts` uses it to keep `und:ci` probes off
-  byte-ordered indexes). `COLLATE()` itself lives in the function-call
+  byte-ordered indexes). An outer column bound into a correlated subquery is a
+  `BoundColumnExp` constant: its tag stays implicit like the column's, whereas
+  any other tagged constant counts as an explicit `COLLATE()`; code that copies
+  or folds a constant goes through `FoldedConstantExp` to keep the difference.
+  `COLLATE()` itself lives in the function-call
   evaluator and resolves the spec through `CollationOfSpec`, the same rule
   the batch evaluator uses.
 - `rewrite.{hpp,cpp}` (`ExpressionPattern/Rule/RuleSet/Rewriter`,

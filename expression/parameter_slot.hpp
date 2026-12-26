@@ -412,7 +412,8 @@ inline bool SameQuerySubtrees(  // NOLINT(misc-no-recursion)
       const Value& lv = lc.GetValue();
       const Value& rv = rc.GetValue();
       return lv.type == rv.type && lv.IsUnsigned() == rv.IsUnsigned() &&
-             lv.IsJson() == rv.IsJson() && lv.Collation() == rv.Collation();
+             lv.IsJson() == rv.IsJson() && lv.Collation() == rv.Collation() &&
+             lc.FromColumn() == rc.FromColumn();
     }
     case TypeTag::kColumnValue:
     case TypeTag::kIntervalExp:

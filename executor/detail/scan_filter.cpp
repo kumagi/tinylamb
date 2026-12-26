@@ -380,7 +380,7 @@ Opt<SimpleComparePredicate> TryCompileSimpleCompare(const Expr& predicate,
     }
     if (StatusOr<Value> val = expr->TryEvaluate(Row(), Schema());
         val.HasValue()) {
-      *expr_ptr = ConstantValueExp(val.MoveValue());
+      *expr_ptr = FoldedConstantExp(expr, val.MoveValue());
     }
   };
   try_fold_const(&column);

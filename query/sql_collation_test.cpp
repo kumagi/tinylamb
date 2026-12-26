@@ -1758,6 +1758,65 @@ TEST_F(SqlCollationTest, MixedCollationSetOperationsMatchDistinctAndIn) {
   });
 }
 
+// An outer column keeps its implicit collation inside a correlated subquery:
+// meeting a binary column is a conflict, as in a join, unless either side says
+// COLLATE().
+TEST_F(SqlCollationTest, CorrelatedColumnsKeepTheirImplicitCollation) {
+  {
+    TransactionContext ctx = Begin();
+    RunSql(ctx, database(),
+           "CREATE TABLE ci_t (id INT64, s STRING COLLATE 'und:ci');");
+    RunSql(ctx, database(), "INSERT INTO ci_t VALUES (1, 'a');");
+    RunSql(ctx, database(),
+           "CREATE TABLE bin_t (id INT64, k STRING COLLATE 'binary');");
+    RunSql(ctx, database(), "INSERT INTO bin_t VALUES (1, 'A'), (2, 'a');");
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  ForResidentAndSpillThreads([&] {
+    // Both orders: a cached scan filter must not serve the other spelling.
+    for (const bool explicit_first : {true, false}) {
+      for (const bool is_explicit : {explicit_first, !explicit_first}) {
+        const auto wrap = [&](const std::string& expr) {
+          return is_explicit ? "COLLATE(" + expr + ", 'und:ci')" : expr;
+        };
+        for (const std::string& match : std::vector<std::string>{
+                 wrap("ci_t.s") + " = bin_t.k", "bin_t.k = " + wrap("ci_t.s"),
+                 wrap("COALESCE(ci_t.s, 'x')") + " = bin_t.k",
+                 "bin_t.k IN ('zz', " + wrap("ci_t.s") + ")"}) {
+          const std::string from = " FROM bin_t WHERE " + match + ")";
+          for (const auto& [sql, want] :
+               std::vector<std::pair<std::string, std::vector<int64_t>>>{
+                   {"SELECT id FROM ci_t WHERE EXISTS (SELECT 1" + from, {1}},
+                   {"SELECT id FROM ci_t WHERE NOT EXISTS (SELECT 1" + from,
+                    {}},
+                   {"SELECT (SELECT COUNT(*)" + from + " AS n FROM ci_t", {2}},
+                   {"SELECT id FROM ci_t WHERE (SELECT COUNT(*)" + from +
+                        " = 2",
+                    {1}}}) {
+            SCOPED_TRACE(sql);
+            TransactionContext ctx = Begin();
+            if (is_explicit) {
+              EXPECT_EQ(IntColumn(RunSql(ctx, database(), sql + ";"), 0), want);
+            } else {
+              EXPECT_EQ(SqlStatus(ctx, database(), sql + ";").GetCode(),
+                        StatusCode::kInvalidArgument);
+            }
+          }
+        }
+      }
+    }
+    TransactionContext ctx = Begin();
+    const auto count = [&](const std::string& inner) {
+      return Scalar(
+          RunSql(ctx, database(),
+                 "SELECT (SELECT COUNT(*) FROM bin_t WHERE ci_t.s = " + inner +
+                     ") FROM ci_t;"));
+    };
+    EXPECT_EQ(count("COLLATE(bin_t.k, 'und:ci')"), 2);
+    EXPECT_EQ(count("COLLATE(bin_t.k, 'binary')"), 1);
+  });
+}
+
 // NaN in a STRUCT is unordered against everything, as in an ARRAY.
 TEST_F(SqlCollationTest, NanStructFieldsAreUnordered) {
   TransactionContext ctx = Begin();
