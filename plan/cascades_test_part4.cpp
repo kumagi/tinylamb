@@ -17,6 +17,8 @@
 #include "expression/parameter_slot.hpp"
 #include "index/index.hpp"
 #include "plan/aggregation_plan.hpp"
+#include "plan/apply_plan.hpp"
+#include "plan/band_join_plan.hpp"
 #include "plan/cascades_rules_internal.hpp"
 #include "plan/cascades_test.hpp"
 #include "plan/empty_plan.hpp"
@@ -12863,6 +12865,134 @@ TEST(CascadesTest, VectorSearchExactDistanceNotNullOrderAndIdentity) {
     EXPECT_NE(p_desc.find("op=order"), std::string::npos) << p_desc;
     db->DeleteAll();
   }
+}
+
+TEST(CascadesTest, PlanPreservesColumnIdentityLeftOnlyForSemiAntiMarkJoins) {
+  auto db = Database::Create("semi_id_" + RandomString()).MoveValue();
+  const Schema lsc(
+      "a", {Column("id", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  const Schema rsc(
+      "b", {Column("id", ValueType::kInt64), Column("w", ValueType::kInt64)});
+  TransactionContext ctx = db->BeginContext();
+  ASSERT_TRUE(db->CreateTable(ctx, rsc).HasValue());
+  ASSERT_SUCCESS(db->CreateIndex(ctx, "b", IndexSchema("idx_b_id", {0}, {})));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, rtbl, ctx.GetTable("b"));
+  ASSERT_SUCCESS(ctx.PreCommit());
+
+  Memo memo;
+  memo.SetTableSchemas({{"a", lsc}, {"b", rsc}});
+  (void)memo.Build({"a", "b"});
+  const GroupId ga = memo.EnsureGroup({"a"});
+  const GroupId gb = memo.EnsureGroup({"b"});
+  const GroupId jg = memo.EnsureDerivedGroup({"a", "b"}, "semi_anti_mark");
+  ASSERT_TRUE(memo.AddExpression(
+      jg, LogicalExpression{.operation = LogicalOperator::kSemiJoin,
+                            .children = {ga, gb}}));
+  const Group& grp = memo.Get(jg);
+  const auto a_id = memo.ResolveColumnId(ColumnName("a", "id"));
+  const auto b_id = memo.ResolveColumnId(ColumnName("b", "id"));
+  const auto b_w = memo.ResolveColumnId(ColumnName("b", "w"));
+  ASSERT_TRUE(a_id.has_value() && b_id.has_value() && b_w.has_value());
+
+  const Plan l_scan = std::make_shared<ValuesPlan>(lsc, std::vector<Row>{});
+  const Plan r_scan = std::make_shared<ValuesPlan>(rsc, std::vector<Row>{});
+  const Plan l_shadow = std::make_shared<ProjectionPlan>(
+      l_scan, std::vector<NamedExpression>{
+                  NamedExpression("id", ColumnValueExp(ColumnName("a", "v"))),
+                  NamedExpression("v", ColumnValueExp(ColumnName("a", "id")))});
+  const std::vector<ColumnName> lk{ColumnName("a", "id")};
+  const std::vector<ColumnName> rk{ColumnName("b", "id")};
+  const Expression eq = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("a", "id")), BinaryOperation::kEquals,
+      ColumnValueExp(ColumnName("b", "id")));
+
+  auto check_left_only = [&](const PlanBase& p, std::string_view label) {
+    EXPECT_TRUE(SearchEngine::PlanPreservesColumnIdentity(
+        memo, grp, p, ColumnName("", "id"), *a_id))
+        << label;
+    EXPECT_TRUE(SearchEngine::PlanPreservesColumnIdentity(
+        memo, grp, p, ColumnName("a", "id"), *a_id))
+        << label;
+    EXPECT_FALSE(SearchEngine::PlanPreservesColumnIdentity(
+        memo, grp, p, ColumnName("", "id"), *b_id))
+        << label;
+    EXPECT_FALSE(SearchEngine::PlanPreservesColumnIdentity(
+        memo, grp, p, ColumnName("b", "id"), *b_id))
+        << label;
+    EXPECT_FALSE(SearchEngine::PlanPreservesColumnIdentity(
+        memo, grp, p, ColumnName("", "w"), *b_w))
+        << label;
+    EXPECT_FALSE(SearchEngine::PlanPreservesColumnIdentity(
+        memo, grp, p, ColumnName("b", "w"), *b_w))
+        << label;
+  };
+
+  for (const JoinKind kind : {JoinKind::kSemi, JoinKind::kAnti,
+                              JoinKind::kNullAwareAnti, JoinKind::kMark}) {
+    const ProductPlan prod(l_scan, lk, r_scan, rk, HashJoinMode::kInMemory,
+                           kind, 1);
+    check_left_only(prod, "product");
+    if (kind == JoinKind::kMark) {
+      EXPECT_FALSE(SearchEngine::PlanPreservesColumnIdentity(
+          memo, grp, prod, ColumnName("", "__mark"), *a_id));
+      EXPECT_FALSE(SearchEngine::PlanPreservesColumnIdentity(
+          memo, grp, prod, ColumnName("", "__mark"), *b_id));
+    }
+    const Schema apply_sc = plan_detail::BuildJoinOutputSchema(lsc, rsc, kind);
+    const ApplyPlan ap(l_scan, r_scan, eq, kind, apply_sc);
+    check_left_only(ap, "apply");
+  }
+  const Expression lt = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("a", "id")), BinaryOperation::kLessThan,
+      ColumnValueExp(ColumnName("b", "id")));
+  for (const JoinKind kind :
+       {JoinKind::kSemi, JoinKind::kAnti, JoinKind::kNullAwareAnti}) {
+    const MergeJoinPlan mj(l_scan, lk, r_scan, rk, kind);
+    check_left_only(mj, "merge_join");
+    if (kind != JoinKind::kNullAwareAnti) {
+      const BandJoinPlan bj(l_scan, lk, r_scan, rk, kind,
+                            BinaryOperation::kLessThan, lt);
+      check_left_only(bj, "band_join");
+    }
+    const ProductPlan lookup(l_scan, lk, *rtbl, rtbl->GetIndex(0), rk,
+                             TableStatistics(rsc), lsc, 1, kind);
+    check_left_only(lookup, "lookup_join");
+  }
+  // Shadowed left column under SEMI join must still be rejected.
+  const ProductPlan semi_shadow(l_shadow, lk, r_scan, rk,
+                                HashJoinMode::kInMemory, JoinKind::kSemi, 1);
+  EXPECT_FALSE(SearchEngine::PlanPreservesColumnIdentity(
+      memo, grp, semi_shadow, ColumnName("", "id"), *a_id));
+
+  // Two-sided joins (INNER / SINGLE) still reject ambiguous unqualified `id`.
+  for (const JoinKind kind : {JoinKind::kInner, JoinKind::kSingle}) {
+    const ProductPlan prod(l_scan, lk, r_scan, rk, HashJoinMode::kInMemory,
+                           kind, 1);
+    EXPECT_FALSE(SearchEngine::PlanPreservesColumnIdentity(
+        memo, grp, prod, ColumnName("", "id"), *a_id));
+    EXPECT_TRUE(SearchEngine::PlanPreservesColumnIdentity(
+        memo, grp, prod, ColumnName("a", "id"), *a_id));
+  }
+
+  // Mark column colliding with a left column bare name rejects unqualified
+  // lookup, and single-child Apply rejects appended declared right columns.
+  const Schema mark_collide("",
+                            {Column(ColumnName("a", "id"), ValueType::kInt64),
+                             Column(ColumnName("a", "v"), ValueType::kInt64),
+                             Column(ColumnName("", "id"), ValueType::kInt64)});
+  const ApplyPlan ap_mark_collide(l_scan, r_scan, eq, JoinKind::kMark,
+                                  mark_collide);
+  EXPECT_FALSE(SearchEngine::PlanPreservesColumnIdentity(
+      memo, grp, ap_mark_collide, ColumnName("", "id"), *a_id));
+  const Schema apply_extra = lsc + rsc;
+  const ApplyPlan ap_single(l_scan, nullptr, eq, JoinKind::kLeftOuter,
+                            apply_extra);
+  EXPECT_FALSE(SearchEngine::PlanPreservesColumnIdentity(
+      memo, grp, ap_single, ColumnName("b", "w"), *b_w));
+  EXPECT_FALSE(SearchEngine::PlanPreservesColumnIdentity(
+      memo, grp, ap_single, ColumnName("", "id"), *a_id));
+
+  db->DeleteAll();
 }
 
 }  // namespace tinylamb::cascades

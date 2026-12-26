@@ -47,6 +47,7 @@
 #include "expression/unary_expression.hpp"
 #include "index/index.hpp"
 #include "plan/aggregation_plan.hpp"
+#include "plan/apply_plan.hpp"
 #include "plan/band_join_plan.hpp"
 #include "plan/cascades.hpp"
 #include "plan/cascades_rules_internal.hpp"
@@ -8334,13 +8335,45 @@ bool PlanPreservesColumnIdentityRec(  // NOLINT(misc-no-recursion)
     }
     return lo >= 0 ? 0 : 1;
   };
-  const auto recurse_binary_join = [&](const PlanBase* left,
-                                       const PlanBase* right) {
+  const auto lookup_side = [&](const Schema& sc,
+                               std::string_view rel_name) -> int {
+    int off =
+        LookupRangeOffset(sc, 0, sc.ColumnCount(), rel_name, col_name, false);
+    if (off == kColLookupMiss && !col_name.schema.empty()) {
+      off =
+          LookupRangeOffset(sc, 0, sc.ColumnCount(), rel_name, col_name, true);
+    }
+    return off;
+  };
+  const auto recurse_left_only = [&](const PlanBase* left,
+                                     bool has_extra_cols) -> bool {
+    if (left == nullptr) {
+      return false;
+    }
+    const Schema& lsc = left->GetSchema();
+    if (has_extra_cols) {
+      const Schema& osc = plan.GetSchema();
+      const int out_off = lookup_side(osc, osc.Name());
+      if (out_off < 0 || static_cast<size_t>(out_off) >= lsc.ColumnCount()) {
+        return false;
+      }
+    }
+    if (lookup_side(lsc, lsc.Name()) < 0) {
+      return false;
+    }
+    return recurse_single(left, col_name, std::nullopt);
+  };
+  const auto recurse_binary_join =
+      [&](const PlanBase* left, const PlanBase* right, JoinKind kind) -> bool {
+    if (IsSemiOrAntiJoinKind(kind) || kind == JoinKind::kMark) {
+      return recurse_left_only(left, kind == JoinKind::kMark);
+    }
     if (left == nullptr) {
       return false;
     }
     if (right == nullptr) {
-      return recurse_single(left, col_name, std::nullopt);
+      return recurse_left_only(left, plan.GetSchema().ColumnCount() >
+                                         left->GetSchema().ColumnCount());
     }
     const Schema& lsc = left->GetSchema();
     const Schema& rsc = right->GetSchema();
@@ -8475,8 +8508,12 @@ bool PlanPreservesColumnIdentityRec(  // NOLINT(misc-no-recursion)
     }
     case PlanKind::kProduct: {
       const auto& prod = static_cast<const ProductPlan&>(plan);
+      const JoinKind kind = prod.Kind();
+      if (IsSemiOrAntiJoinKind(kind) || kind == JoinKind::kMark) {
+        return recurse_left_only(prod.Left().get(), kind == JoinKind::kMark);
+      }
       if (prod.Right() != nullptr || prod.RightTable() == nullptr) {
-        return recurse_binary_join(prod.Left().get(), prod.Right().get());
+        return recurse_binary_join(prod.Left().get(), prod.Right().get(), kind);
       }
       if (!prod.Left()) {
         return false;
@@ -8497,18 +8534,20 @@ bool PlanPreservesColumnIdentityRec(  // NOLINT(misc-no-recursion)
     }
     case PlanKind::kMergeJoin: {
       const auto& mj = static_cast<const MergeJoinPlan&>(plan);
-      return recurse_binary_join(mj.Left().get(), mj.Right().get());
+      return recurse_binary_join(mj.Left().get(), mj.Right().get(), mj.Kind());
     }
     case PlanKind::kBandJoin: {
       const auto& bj = static_cast<const BandJoinPlan&>(plan);
-      return recurse_binary_join(bj.Left().get(), bj.Right().get());
+      return recurse_binary_join(bj.Left().get(), bj.Right().get(), bj.Kind());
     }
     case PlanKind::kApply: {
-      const auto ch = plan.PlanChildren();
+      const auto& ap = static_cast<const ApplyPlan&>(plan);
+      const auto ch = ap.PlanChildren();
       if (ch.empty() || ch.size() > 2) {
         return false;
       }
-      return recurse_binary_join(ch[0], ch.size() == 2 ? ch[1] : nullptr);
+      return recurse_binary_join(ch[0], ch.size() == 2 ? ch[1] : nullptr,
+                                 ap.Kind());
     }
     case PlanKind::kLateMaterializationJoin: {
       const auto& lm = static_cast<const LateMaterializationJoinPlan&>(plan);
