@@ -2424,11 +2424,8 @@ class
         if (!leaf_grant_cache_.has_value()) {
           return Status::kSuccess;
         }
-        const size_t display_extra =
-            display_row != nullptr ? EstimateRowMemoryBytes(*display_row) + 64
-                                   : 0;
         const size_t group_cost = EstimateAggGroupCost(
-            EstimateRowMemoryBytes(key_row) + display_extra, aggregates_, 64);
+            GroupKeyMemoryBytes(key_row, display_row), aggregates_, 64);
         if (!leaf_grant_cache_->Reserve(group_cost)) {
           fallback_to_skew = true;
           return StatusError(
@@ -18673,10 +18670,9 @@ Status OocGroupAggSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
       bool has_display = false;
       RETURN_IF_FAIL(
           ExtractCanonicalGroupKeys(row, &key, &display_key, &has_display));
-      const size_t display_extra =
-          has_display ? EstimateRowMemoryBytes(display_key) + 64 : 0;
       const size_t est_cost = EstimateAggGroupCost(
-          EstimateRowMemoryBytes(key) + display_extra, aggregates_, 64);
+          GroupKeyMemoryBytes(key, has_display ? &display_key : nullptr),
+          aggregates_, 64);
       bool reserved =
           !grant_cache_.has_value() || grant_cache_->Reserve(est_cost);
       if ((!reserved || would_exceed_for(est_cost)) && !agg_table_->empty()) {
@@ -20217,13 +20213,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                   MergeAccumulatorDirect(dst_st, *src_st, shapes_[a], &blob));
             }
             if (inserted) {
-              const size_t display_extra =
-                  disp != nullptr
-                      ? EstimateRowMemoryBytes(w->agg_table_->DisplayKey(g)) +
-                            64
-                      : 0;
               const size_t group_cost = EstimateAggGroupCost(
-                  EstimateRowMemoryBytes(key) + display_extra, aggregates_, 64);
+                  GroupKeyMemoryBytes(*w->agg_table_, g), aggregates_, 64);
               mem_bytes_ += group_cost;
               RETURN_IF_FAIL(
                   maybe_flush_after_insert(group_cost, agg_table_->size()));
@@ -20909,8 +20900,19 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
         // at most one key from its input row. Include the tail block of
         // each worker table and both the output values and the routing IDs.
         using Wide = platform::UInt128;
+        // A case-insensitive key also retains its source-case display row,
+        // which is another copy of the key and one map entry.
+        const bool keeps_display =
+            std::ranges::any_of(raw_rows_, [&](const Row& row) {
+              return std::ranges::any_of(group_key_slots_, [&](auto slot) {
+                return *slot < row.Count() &&
+                       ValueNeedsCasePreservation(row[*slot]);
+              });
+            });
+        const Wide display_bytes =
+            keeps_display ? Wide{mem_bytes_} + Wide{rows} * 64 : Wide{0};
         const Wide bytes =
-            2 * Wide{mem_bytes_} +
+            2 * Wide{mem_bytes_} + display_bytes +
             Wide{rows} * (EstimateAggGroupCost(0, aggregates_, 128) +
                           aggregates_.size() *
                               (AggAcc::ColdStateBytes() + sizeof(Value))) +
@@ -21031,10 +21033,10 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
         RETURN_IF_FAIL(agg_table_->Accumulate(gid, row));
         row = Row();
         const size_t group_overhead =
-            created_group ? EstimateAggGroupCost(
-                                EstimateRowMemoryBytes(agg_table_->Key(gid)),
-                                aggregates_, 64)
-                          : 0;
+            created_group
+                ? EstimateAggGroupCost(GroupKeyMemoryBytes(*agg_table_, gid),
+                                       aggregates_, 64)
+                : 0;
         const size_t agg_delta = group_overhead + rb;
         if (agg_delta <= rb) {
           const size_t delta_release = rb - agg_delta;

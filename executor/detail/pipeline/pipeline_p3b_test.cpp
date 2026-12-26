@@ -6219,6 +6219,55 @@ TEST(PipelineP3bTest, SqlJoinAggGroupsCaseInsensitiveDimensionAcrossRoutes) {
   }
 }
 
+TEST(PipelineP3bTest, NonCombinableFoldBillsCaseInsensitiveDisplayKeys) {
+  // Keys that differ only in case have equal canonical rows, so the peak gap
+  // is exactly what the retained source-case rows add.
+  const auto peak_bytes = [](AggregationType type, size_t dop, size_t groups,
+                             size_t key_bytes, char fill) {
+    const TestKnobsGuard knobs(size_t{256} << 20);
+    PipelineContext ctx(nullptr, QueryMemoryGrant{}, dop);
+    const Schema in("i", {CiTextColumn("k"), Column("v", ValueType::kDouble)});
+    const ValueType out_type = type == AggregationType::kArrayAgg
+                                   ? ValueType::kArray
+                                   : ValueType::kDouble;
+    OocGroupAggSink sink(
+        in, {ColumnValueExp("k")},
+        {AggregateExpressionExp(type, ColumnValueExp("v"))},
+        Schema("o", {CiTextColumn("k"), Column("a", out_type)}), "CiBill");
+    OocQueryMetrics metrics;
+    const OocQueryScope scope(&metrics);
+    EXPECT_SUCCESS(sink.Init(&ctx, 1));
+    DataChunk chunk(in, kDefaultVectorSize);
+    for (size_t g = 0; g < groups; ++g) {
+      chunk.Append(Row(
+          {CiText(std::to_string(g + 100000) + std::string(key_bytes, fill)),
+           Value(1.5)}));
+      if (chunk.Size() == kDefaultVectorSize || g + 1 == groups) {
+        EXPECT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, chunk));
+        chunk.Reset();
+      }
+    }
+    auto source = sink.Finalize(&ctx);
+    EXPECT_SUCCESS(source.GetStatus());
+    EXPECT_EQ(sink.OutputGroupsSnapshot(), groups);
+    if (source.HasValue()) source.Value().reset();
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+    return metrics.Snapshot().op_peak_bytes;
+  };
+
+  const size_t serial_lower =
+      peak_bytes(AggregationType::kArrayAgg, 1, 16, 8192, 'q');
+  const size_t serial_upper =
+      peak_bytes(AggregationType::kArrayAgg, 1, 16, 8192, 'Q');
+  const size_t parallel_lower =
+      peak_bytes(AggregationType::kStddevPop, 2, 8192, 128, 'q');
+  const size_t parallel_upper =
+      peak_bytes(AggregationType::kStddevPop, 2, 8192, 128, 'Q');
+
+  EXPECT_GE(serial_upper, serial_lower + 16 * 8192);
+  EXPECT_GE(parallel_upper, parallel_lower + 8192 * 128);
+}
+
 TEST(PipelineP3bTest, F5CompiledWindowInvertibleDabaAndFusedQualifyProject) {
   const ScopedEnvVar sync_env("TINYLAMB_JIT_SYNC", "1");
   const std::string db_name = "p3b_f5_win_" + RandomString();
