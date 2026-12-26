@@ -1198,4 +1198,51 @@ TEST_F(UnnestJoinRoutingTest, UnsupportedShapesNameTheReason) {
   }
 }
 
+class UnnestStructFieldTest : public UnnestJoinRoutingTest {
+ protected:
+  void SetUp() override {
+    UnnestJoinRoutingTest::SetUp();
+    if (IsSkipped()) {
+      return;
+    }
+    Query("CREATE TABLE s (id INT64, arr ARRAY<STRUCT<k INT64, v INT64>>)");
+    Query(
+        "INSERT INTO s VALUES "
+        "(1, [STRUCT(10 AS k, 100 AS v), STRUCT(20 AS k, 200 AS v)]), "
+        "(2, [STRUCT(5 AS k, 50 AS v)])");
+  }
+};
+
+TEST_F(UnnestStructFieldTest, ConditionsReadElementFields) {
+  ExpectAll({
+      {"SELECT s.id, u.k, u.v FROM s LEFT JOIN UNNEST(s.arr) AS u "
+       "ON u.k > 15 ORDER BY s.id, u.k",
+       "1,20,200;2,NULL,NULL"},
+      {"SELECT s.id, u.k, u.v FROM s JOIN UNNEST(s.arr) AS u ON u.k > 15 "
+       "ORDER BY s.id, u.k",
+       "1,20,200"},
+      {"SELECT s.id, u.k, u.v FROM s, UNNEST(s.arr) AS u WHERE u.k > 15",
+       "1,20,200"},
+      {"SELECT s.id, o FROM s JOIN UNNEST(s.arr) AS u WITH OFFSET o "
+       "ON u.k > 5 AND u.o = 0",
+       "1,0"},
+      {"SELECT u.k, f.id FROM s JOIN UNNEST(s.arr) AS u ON u.v > 60 "
+       "LEFT JOIN f ON f.id * 10 = u.k AND f.id < 2 ORDER BY 1",
+       "10,1;20,NULL"},
+      {"SELECT s.id, SUM(u.v) FROM s, UNNEST(s.arr) AS u WHERE u.k <> 10 "
+       "GROUP BY s.id ORDER BY 1",
+       "1,200;2,50"},
+      {"SELECT u.k, ROW_NUMBER() OVER (ORDER BY u.k DESC) FROM s, "
+       "UNNEST(s.arr) AS u WHERE u.v > 50 ORDER BY 1",
+       "10,2;20,1"},
+      // The subquery's own `u` hides the element.
+      {"SELECT u.k FROM s, UNNEST(s.arr) AS u WHERE u.k > 5 AND EXISTS "
+       "(SELECT 1 FROM f AS u WHERE u.id = 3) ORDER BY 1",
+       "10;20"},
+  });
+  EXPECT_NE(ErrorOf("SELECT s.id FROM s, UNNEST(s.arr) AS u WHERE u.nosuch > 1")
+                .find("nosuch"),
+            std::string::npos);
+}
+
 }  // namespace tinylamb

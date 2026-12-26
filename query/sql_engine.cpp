@@ -9784,7 +9784,7 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(
     return found.HasValue() ? rd::QualifySchema(found.Value()->GetSchema(), rel)
                             : Schema(rel, {});
   };
-  const vector<const SelSrc*> leaves = LeafSources(select);
+  vector<const SelSrc*> leaves = LeafSources(select);
   vector<Schema> leaf_schemas;
   leaf_schemas.reserve(leaves.size());
   unordered_set<string> seen_relations;
@@ -9802,6 +9802,81 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(
                          "duplicate relation identity: " + rel);
     }
     leaf_schemas.push_back(leaf_schema(*leaf));
+  }
+
+  // Rewrites `alias.field` references into UNNEST struct/proto element columns.
+  struct UnnestAliasInfo {
+    string alias;
+    string offset_alias;
+    vector<string> direct_columns;
+    bool has_flattened_struct{false};
+  };
+  vector<UnnestAliasInfo> unnest_aliases;
+  for (const SelSrc* src : leaves) {
+    if (!src->unnest) {
+      continue;
+    }
+    UnnestAliasInfo info{.alias = relation_name(*src),
+                         .offset_alias = src->offset_alias,
+                         .direct_columns = {},
+                         .has_flattened_struct = false};
+    const Schema shape = InferUnnestOutputSchema(*src, ctx);
+    bool has_dotted = false, has_field = false;
+    for (size_t i = 0; i < shape.ColumnCount(); ++i) {
+      const string& col = shape.GetColumn(i).Name().name;
+      info.direct_columns.push_back(col);
+      if (col.find('.') != kNpos) {
+        has_dotted = true;
+      } else if (!EqCi(col, info.alias) &&
+                 (info.offset_alias.empty() || !EqCi(col, info.offset_alias))) {
+        has_field = true;
+      }
+    }
+    info.has_flattened_struct = !has_dotted && has_field;
+    unnest_aliases.push_back(std::move(info));
+  }
+  const auto rewrite_unnest_fields = [&](const Expr& expr) {
+    return MapExpression(
+        expr, [](const Expr&) { return true; },
+        [&](const Expr& n) -> Expr {
+          if (n->Type() != TT::kColumnValue) {
+            return n;
+          }
+          const CN& c = AsCol(n);
+          if (c.schema.empty() || c.schema == "*" || c.name == "*") {
+            return n;
+          }
+          for (const UnnestAliasInfo& info : unnest_aliases) {
+            if (!EqCi(info.alias, c.schema) || EqCi(info.alias, c.name) ||
+                (!info.offset_alias.empty() &&
+                 EqCi(info.offset_alias, c.name)) ||
+                rg::any_of(info.direct_columns,
+                           [&](const auto& d) { return EqCi(d, c.name); })) {
+              continue;
+            }
+            // Flattened STRUCTs error on missing fields; dynamic/proto stay
+            // NULL.
+            return FunctionCallExp(
+                info.has_flattened_struct ? "get_field" : "__get_field_safe",
+                {ColumnValueExp(CN(c.schema, c.schema)),
+                 ConstantValueExp(Value(string(c.name)))});
+          }
+          return n;
+        });
+  };
+
+  // ON conditions read element fields like every other clause.
+  vector<SelSrc> sources = select.Sources();
+  if (!unnest_aliases.empty()) {
+    const auto rewrite_on = [&](auto& self, vector<SelSrc>* list) -> void {
+      for (SelSrc& src : *list) {
+        src.join_condition = rewrite_unnest_fields(src.join_condition);
+        self(self, &src.nested_sources);
+      }
+    };
+    rewrite_on(rewrite_on, &sources);
+    leaves.clear();
+    AppendLeafSources(sources, &leaves);
   }
 
   LogicalPlanBuilder builder;
@@ -9990,16 +10065,14 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(
   // Inner joins commute with the dependent sources that follow them, so join
   // the plain relations first and leave their ON conditions to the filter,
   // where join enumeration sees them. Other shapes keep the written order.
-  const bool written_order =
-      rg::any_of(select.Sources(), [&](const SelSrc& src) {
-        return !src.nested_sources.empty() || IsRightOrFull(src.join_type) ||
-               (src.join_type == JT::kLeft && is_plain_leaf(src));
-      });
+  const bool written_order = rg::any_of(sources, [&](const SelSrc& src) {
+    return !src.nested_sources.empty() || IsRightOrFull(src.join_type) ||
+           (src.join_type == JT::kLeft && is_plain_leaf(src));
+  });
   LogicalNodePtr current;
-  Expr filter_pred = select.WhereClause();
+  Expr filter_pred = rewrite_unnest_fields(select.WhereClause());
   if (written_order) {
-    StatusOr<LogicalNodePtr> built =
-        build_in_order(build_in_order, select.Sources());
+    StatusOr<LogicalNodePtr> built = build_in_order(build_in_order, sources);
     if (!built.HasValue()) {
       return built.GetStatus();
     }
@@ -10093,67 +10166,6 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(
       return st;
     }
     return FailCode(&last_error_, Status::kNotImplemented, fallback_msg);
-  };
-
-  // Rewrites `alias.field` references into UNNEST struct/proto element columns.
-  struct UnnestAliasInfo {
-    string alias;
-    string offset_alias;
-    vector<string> direct_columns;
-    bool has_flattened_struct{false};
-  };
-  vector<UnnestAliasInfo> unnest_aliases;
-  for (const SelSrc* src : leaves) {
-    if (!src->unnest) {
-      continue;
-    }
-    UnnestAliasInfo info{.alias = relation_name(*src),
-                         .offset_alias = src->offset_alias,
-                         .direct_columns = {},
-                         .has_flattened_struct = false};
-    const Schema shape = InferUnnestOutputSchema(*src, ctx);
-    bool has_dotted = false, has_field = false;
-    for (size_t i = 0; i < shape.ColumnCount(); ++i) {
-      const string& col = shape.GetColumn(i).Name().name;
-      info.direct_columns.push_back(col);
-      if (col.find('.') != kNpos) {
-        has_dotted = true;
-      } else if (!EqCi(col, info.alias) &&
-                 (info.offset_alias.empty() || !EqCi(col, info.offset_alias))) {
-        has_field = true;
-      }
-    }
-    info.has_flattened_struct = !has_dotted && has_field;
-    unnest_aliases.push_back(std::move(info));
-  }
-  const auto rewrite_unnest_fields = [&](const Expr& expr) {
-    return MapExpression(
-        expr, [](const Expr&) { return true; },
-        [&](const Expr& n) -> Expr {
-          if (n->Type() != TT::kColumnValue) {
-            return n;
-          }
-          const CN& c = AsCol(n);
-          if (c.schema.empty() || c.schema == "*" || c.name == "*") {
-            return n;
-          }
-          for (const UnnestAliasInfo& info : unnest_aliases) {
-            if (!EqCi(info.alias, c.schema) || EqCi(info.alias, c.name) ||
-                (!info.offset_alias.empty() &&
-                 EqCi(info.offset_alias, c.name)) ||
-                rg::any_of(info.direct_columns,
-                           [&](const auto& d) { return EqCi(d, c.name); })) {
-              continue;
-            }
-            // Flattened STRUCTs error on missing fields; dynamic/proto stay
-            // NULL.
-            return FunctionCallExp(
-                info.has_flattened_struct ? "get_field" : "__get_field_safe",
-                {ColumnValueExp(CN(c.schema, c.schema)),
-                 ConstantValueExp(Value(string(c.name)))});
-          }
-          return n;
-        });
   };
 
   // Expand `*` and `rel.*` in FROM order; other items keep their places.
