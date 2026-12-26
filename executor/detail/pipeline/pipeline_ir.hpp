@@ -154,6 +154,10 @@ struct PipelineExecutionMetrics {
   uint64_t s9_short_circuit_words_skipped{};
   uint64_t s10_adaptive_reorders{};
   uint64_t s10_repr_switches{};
+  // L5a: cache-aware tile sizing minimum clamped tile rows (0 = unclamped) and
+  // count of blocking stages clamped below kDefaultVectorSize.
+  uint64_t l5a_tile_rows{};
+  uint64_t l5a_clamped_stages{};
   uint64_t l1a_plan_generation{1};
   std::vector<L1aReoptRecord> l1a_records;
   OocTelemetrySnapshot ooc;
@@ -418,6 +422,8 @@ class PipelineContext {
   std::atomic<uint64_t> s9_short_circuit_words_skipped{0};
   std::atomic<uint64_t> s10_adaptive_reorders{0};
   std::atomic<uint64_t> s10_repr_switches{0};
+  std::atomic<uint64_t> l5a_tile_rows{0};
+  std::atomic<uint64_t> l5a_clamped_stages{0};
   std::atomic<uint64_t> legacy_source_ns{0};
   std::atomic<uint64_t> jit_compile_ns{0};
   std::atomic<uint64_t> jit_compiles{0};

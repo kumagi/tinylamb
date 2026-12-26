@@ -2879,14 +2879,73 @@ bool ParallelTableScanSource::AttachCompositeRuntimeFilter(
   return true;
 }
 
+namespace {
+[[nodiscard]] uint32_t MinPlannedTileRows(const StageProgram& sp) noexcept {
+  uint32_t best = 0;
+  for (const auto& r : sp.regions) {
+    if (r.tile_rows > 0U && (best == 0U || r.tile_rows < best)) {
+      best = r.tile_rows;
+    }
+  }
+  return best;
+}
+}  // namespace
+
+size_t EstimateSchemaRowBytes(const Schema& schema) noexcept {
+  size_t total = 0;
+  const size_t n = schema.ColumnCount();
+  for (size_t i = 0; i < n; ++i) {
+    switch (schema.GetColumn(i).Type()) {
+      case ValueType::kNull:
+        total += 1;
+        break;
+      case ValueType::kNumeric:
+      case ValueType::kInterval:
+        total += 16;
+        break;
+      case ValueType::kVarChar:
+      case ValueType::kBytes:
+      case ValueType::kArray:
+      case ValueType::kStruct:
+        total += 32;
+        break;
+      case ValueType::kInt64:
+      case ValueType::kDouble:
+      case ValueType::kDate:
+      case ValueType::kTimestamp:
+      case ValueType::kDatetime:
+      case ValueType::kTime:
+        total += 8;
+        break;
+    }
+  }
+  return std::max<size_t>(16U, total);
+}
+
+uint32_t ParallelTableScanSource::PlannedTileRows() const noexcept {
+  return row_filter_batch_
+             ? MinPlannedTileRows(row_filter_batch_->stage_program)
+             : 0U;
+}
+
+uint32_t FilterOp::PlannedTileRows() const noexcept {
+  return compiled_ ? MinPlannedTileRows(compiled_->stage_program) : 0U;
+}
+
+uint32_t ProjectOp::PlannedTileRows() const noexcept {
+  return compiled_ ? MinPlannedTileRows(compiled_->stage_program) : 0U;
+}
+
 ParallelTableScanSource::ScanPredicate::ScanPredicate(
     LambProjectionStage::Bound bound, const ParallelTableScanSource& scan)
     : cold(std::move(bound)) {
   const auto& item = cold.stage;
   stage_program = StageProgram::Build(&item.program, {}, item.inputs);
   const LambScalar* frame = &item.program;
-  PlanStageRegions(stage_program,
-                   std::span<const LambScalar* const>(&frame, 1));
+  StagePlanOptions plan_opts;
+  plan_opts.bytes_per_row = EstimateSchemaRowBytes(scan.OutputSchema());
+  PlanStageRegions(stage_program, std::span<const LambScalar* const>(&frame, 1),
+                   plan_opts);
   if (!JitInt64Kernels::Available()) return;
   // The planner can already have installed these same peeks. Require an
   // exact match against those derived from the worker predicate, including
@@ -2939,7 +2998,8 @@ namespace {
     std::span<const size_t> in_cols = {},
     std::span<const size_t> out_slots = {},
     std::span<const StageProgram::Passthrough> passthrough = {},
-    std::optional<Estimate<double>> filter_selectivity = std::nullopt) {
+    std::optional<Estimate<double>> filter_selectivity = std::nullopt,
+    size_t bytes_per_row = 16) {
   StageProgram sp =
       StageProgram::Build(filter, projections, in_cols, out_slots, passthrough);
   std::vector<const LambScalar*> frames;
@@ -2948,20 +3008,22 @@ namespace {
   frames.insert(frames.end(), projections.begin(), projections.end());
   StagePlanOptions opts;
   opts.filter_selectivity = filter_selectivity;
+  opts.bytes_per_row = std::max<size_t>(16U, bytes_per_row);
   PlanStageRegions(sp, frames, opts);
   return sp;
 }
 
 [[nodiscard]] StageProgram BuildSinglePlannedStage(
-    const LambProjectionStage::Item& item) {
+    const LambProjectionStage::Item& item, size_t bytes_per_row = 16) {
   std::vector<size_t> in_cols;
   in_cols.reserve(item.inputs.size());
   for (const size_t c : item.inputs) {
     if (std::ranges::find(in_cols, c) == in_cols.end()) in_cols.push_back(c);
   }
   const LambScalar* prog = &item.program;
-  return BuildPlannedStage(
-      nullptr, std::span<const LambScalar* const>(&prog, 1), in_cols);
+  return BuildPlannedStage(nullptr,
+                           std::span<const LambScalar* const>(&prog, 1),
+                           in_cols, {}, {}, std::nullopt, bytes_per_row);
 }
 
 const JitInt64Kernels* ResolveBoundStageKernel(
@@ -2981,15 +3043,18 @@ const JitInt64Kernels* ResolveBoundStageKernel(
     return nullptr;
   }
   if (!HasPackedDecimal(decimals)) {
+    const size_t row_bytes = EstimateSchemaRowBytes(schema);
     return R4bGate::ResolveWithDecision(
         reached, binding, n, threshold,
         [&] {
-          const StageProgram sp = BuildSinglePlannedStage(bound.stage);
+          const StageProgram sp =
+              BuildSinglePlannedStage(bound.stage, row_bytes);
           return JitInt64Kernels::LookupStage(bound.stage.program, nullptr, {},
                                               &sp);
         },
         [&] {
-          const StageProgram sp = BuildSinglePlannedStage(bound.stage);
+          const StageProgram sp =
+              BuildSinglePlannedStage(bound.stage, row_bytes);
           return JitInt64Kernels::CompileStage(bound.stage.program, nullptr, {},
                                                &sp);
         },
@@ -3002,15 +3067,16 @@ const JitInt64Kernels* ResolveBoundStageKernel(
   if (!slot) return nullptr;
   const std::span<const LambScalar::DecimalInput> frame(decimals);
   const LambScalar::DecimalInputs frames(&frame, 1);
+  const size_t row_bytes = EstimateSchemaRowBytes(schema);
   return R4bGate::ResolveWithDecision(
       reached, *slot, n, threshold,
       [&] {
-        const StageProgram sp = BuildSinglePlannedStage(bound.stage);
+        const StageProgram sp = BuildSinglePlannedStage(bound.stage, row_bytes);
         return JitInt64Kernels::LookupStage(bound.stage.program, nullptr,
                                             frames, &sp);
       },
       [&] {
-        const StageProgram sp = BuildSinglePlannedStage(bound.stage);
+        const StageProgram sp = BuildSinglePlannedStage(bound.stage, row_bytes);
         return JitInt64Kernels::CompileStage(bound.stage.program, nullptr,
                                              frames, &sp);
       },
@@ -15505,7 +15571,9 @@ ProjectOp::ProjectOp(std::vector<NamedExpression> expressions,
           compiled->stage_program.regions = stage->stage_program.regions;
           compiled->stage_program.rof_planned = true;
         } else {
-          PlanStageRegions(compiled->stage_program, projs);
+          StagePlanOptions popts;
+          popts.bytes_per_row = EstimateSchemaRowBytes(input_schema_);
+          PlanStageRegions(compiled->stage_program, projs, popts);
         }
       }
       if (!compiled->wide &&

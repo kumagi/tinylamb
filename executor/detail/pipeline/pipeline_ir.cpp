@@ -411,6 +411,8 @@ PipelineExecutionMetrics PipelineContext::Snapshot() const noexcept {
   m.s10_adaptive_reorders =
       s10_adaptive_reorders.load(std::memory_order_relaxed);
   m.s10_repr_switches = s10_repr_switches.load(std::memory_order_relaxed);
+  m.l5a_tile_rows = l5a_tile_rows.load(std::memory_order_relaxed);
+  m.l5a_clamped_stages = l5a_clamped_stages.load(std::memory_order_relaxed);
   m.effective_dop = effective_dop;
   // A published input may have received a higher local admission.
   m.permitted_dop = std::max(permitted_dop, effective_dop);
@@ -2401,6 +2403,7 @@ struct StageFrame {
   using SharedScalarPool = PipelineEvaluationContext::SharedScalarPool;
   std::unique_ptr<SharedScalarPool> shared;
   size_t dop{1};
+  size_t stage_tile_rows{kDefaultVectorSize};
   size_t refill_split_op{0};
   uint32_t refill_threshold{TileRefillBuffer::kDefaultRefillThreshold};
   bool refill_enabled{false};
@@ -2582,6 +2585,61 @@ struct StageFrame {
                 /*pull=*/false, !stage->sink->SupportsSelectionInput(),
                 /*reusable=*/false, stage->sink.get()));
           }
+        }
+      }
+    }
+
+    // L5a: cache-aware tile sizing for blocking stages. Combines planned
+    // Region::tile_rows on source/operators with runtime DOP and
+    // QueryMemoryGrant budget via ComputeCacheAwareTileRows.
+    {
+      uint32_t planned = static_cast<uint32_t>(kDefaultVectorSize);
+      auto fold_tile = [&](uint32_t v) noexcept {
+        if (v > 0U && v < planned) planned = v;
+      };
+      size_t bytes_per_row = 0;
+      if (const auto* ptss =
+              dynamic_cast<const ParallelTableScanSource*>(stage->source.get());
+          ptss != nullptr) {
+        fold_tile(ptss->PlannedTileRows());
+        bytes_per_row = std::max(bytes_per_row,
+                                 EstimateSchemaRowBytes(ptss->OutputSchema()));
+      }
+      for (const auto& op : active_ops) {
+        if (const auto* flt = dynamic_cast<const FilterOp*>(op.get());
+            flt != nullptr) {
+          fold_tile(flt->PlannedTileRows());
+          bytes_per_row = std::max(bytes_per_row,
+                                   EstimateSchemaRowBytes(flt->InputSchema()));
+        } else if (const auto* proj = dynamic_cast<const ProjectOp*>(op.get());
+                   proj != nullptr) {
+          fold_tile(proj->PlannedTileRows());
+          bytes_per_row = std::max(bytes_per_row,
+                                   EstimateSchemaRowBytes(proj->InputSchema()));
+        }
+      }
+      const size_t grant_bytes = ctx->OperatorBudgetBytes();
+      if (bytes_per_row > 0U && (grant_bytes > 0U || bytes_per_row > 64U)) {
+        fold_tile(ComputeCacheAwareTileRows(TileSizingOptions{
+            .bytes_per_row = bytes_per_row,
+            .dop = std::max<size_t>(1U, dop),
+            .grant_bytes = grant_bytes,
+        }));
+      }
+      constexpr uint32_t kAlign = TileSizingOptions::kTileAlignRows;
+      const uint32_t aligned = std::max(kAlign, (planned / kAlign) * kAlign);
+      stage_tile_rows = std::min<size_t>(aligned, kDefaultVectorSize);
+      if (refill_enabled) {
+        refill_threshold = std::min<uint32_t>(
+            refill_threshold, static_cast<uint32_t>(stage_tile_rows));
+      }
+      if (stage_tile_rows < kDefaultVectorSize) {
+        ctx->l5a_clamped_stages.fetch_add(1, std::memory_order_relaxed);
+        const uint64_t val = static_cast<uint64_t>(stage_tile_rows);
+        uint64_t cur = ctx->l5a_tile_rows.load(std::memory_order_relaxed);
+        while ((cur == 0U || val < cur) &&
+               !ctx->l5a_tile_rows.compare_exchange_weak(
+                   cur, val, std::memory_order_relaxed)) {
         }
       }
     }
@@ -2777,7 +2835,7 @@ struct StageFrame {
         if (parallel_pull || dop <= 1) {
           return stage->source->PullTile(
               ctx, parallel_pull ? std::optional{id} : std::nullopt, task.arena,
-              &task.batch, kDefaultVectorSize, nullptr);
+              &task.batch, stage_tile_rows, nullptr);
         }
         std::scoped_lock lock(source_mu);
         if (stop.load(std::memory_order_acquire)) {
@@ -2785,8 +2843,7 @@ struct StageFrame {
           return false;
         }
         return stage->source->PullTile(ctx, std::nullopt, task.arena,
-                                       &task.batch, kDefaultVectorSize,
-                                       nullptr);
+                                       &task.batch, stage_tile_rows, nullptr);
       };
       StatusOr<bool> pulled_or =
           RunExceptionSafe(read_tile, "pipeline morsel pull failed");
@@ -2949,7 +3006,7 @@ struct StageFrame {
                      stage->sink.get(),
                      id,
                      parallel_pull,
-                     kDefaultVectorSize,
+                     stage_tile_rows,
                      dop > 1 ? &source_mu : nullptr,
                      &stop};
     PipelineWeights weights;
@@ -7290,6 +7347,9 @@ std::string PipelineRunner::ExplainPipeline() const {
     oss << " s10_adaptive=" << m.s10_adaptive_reorders << "/"
         << m.s10_repr_switches;
   }
+  if (m.l5a_clamped_stages > 0) {
+    oss << " l5a_tile_rows=" << m.l5a_tile_rows << "/" << m.l5a_clamped_stages;
+  }
   if (m.multi_consumer_fanout_groups > 0) {
     oss << " fanout_groups=" << m.multi_consumer_fanout_groups
         << " fanout_branches=" << m.multi_consumer_fanout_branches;
@@ -7447,6 +7507,10 @@ void PipelineRunner::Dump(std::ostream& output, int indent) const {
   if (m.s10_adaptive_reorders > 0 || m.s10_repr_switches > 0) {
     output << " s10_adaptive=" << m.s10_adaptive_reorders << "/"
            << m.s10_repr_switches;
+  }
+  if (m.l5a_clamped_stages > 0) {
+    output << " l5a_tile_rows=" << m.l5a_tile_rows << "/"
+           << m.l5a_clamped_stages;
   }
   if (m.multi_consumer_fanout_groups > 0) {
     output << " fanout_groups=" << m.multi_consumer_fanout_groups
