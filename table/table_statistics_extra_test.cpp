@@ -7184,4 +7184,83 @@ TEST(StatsV9CollectionTest,
               1e-6);
 }
 
+TEST(StatsV9CollectionTest,
+     HeterogeneousNestedCollationColCompareAndJoinMatches) {
+  Column ci_c("c", ValueType::kVarChar);
+  ci_c.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  Column a_col_def("a", ValueType::kStruct);
+  ASSERT_SUCCESS(a_col_def.SetNestedColumns({ci_c}));
+  Column bin_c("c", ValueType::kVarChar);
+  Column b_col_def("b", ValueType::kStruct);
+  ASSERT_SUCCESS(b_col_def.SetNestedColumns({bin_c}));
+  const Schema sc("t_two20",
+                  {Column("id", ValueType::kInt64), a_col_def, b_col_def});
+
+  const Value a_val =
+      Value::Struct({{"c", Value("A").WithCollation(static_cast<uint8_t>(
+                               Collation::kCaseInsensitive))}});
+  const Value b_val = Value::Struct({{"c", Value("B")}});
+  const ColumnStats id_s = ColumnStats::FromRawParts(
+      ValueType::kInt64, 20, 0, 20, {}, {{Value(int64_t{1}), 1}},
+      {{Value(int64_t{20}), 1}}, {}, 1.0);
+  const ColumnStats a_s =
+      ColumnStats::FromRawParts(ValueType::kStruct, 20, 0, 1, {}, {{a_val, 20}},
+                                {{a_val, 20}}, {{a_val, 20}}, 0.0);
+  const ColumnStats b_s =
+      ColumnStats::FromRawParts(ValueType::kStruct, 20, 0, 1, {}, {{b_val, 20}},
+                                {{b_val, 20}}, {{b_val, 20}}, 0.0);
+  TableStatistics ts(sc);
+  ts.Assign(20, {id_s, a_s, b_s}, /*layout_generation=*/0,
+            /*is_measured=*/true);
+
+  const Expression a_col = ColumnValueExp(ColumnName("t_two20", "a"));
+  const Expression b_col = ColumnValueExp(ColumnName("t_two20", "b"));
+  EXPECT_NEAR(
+      ts.EstimateSelectivity(
+          sc, BinaryExpressionExp(a_col, BinaryOperation::kLessThan, b_col)) *
+          20.0,
+      20.0, 1e-6);
+  EXPECT_NEAR(ts.EstimateSelectivity(
+                  sc, BinaryExpressionExp(a_col, BinaryOperation::kGreaterThan,
+                                          b_col)) *
+                  20.0,
+              0.0, 1e-6);
+
+  // Pure histogram join between und:ci and untagged binary nested structs must
+  // not falsely declare the histograms disjoint and return 0 pairs.
+  const Value ci_lo =
+      Value::Struct({{"c", Value("a").WithCollation(static_cast<uint8_t>(
+                               Collation::kCaseInsensitive))}});
+  const Value ci_hi =
+      Value::Struct({{"c", Value("z").WithCollation(static_cast<uint8_t>(
+                               Collation::kCaseInsensitive))}});
+  const Value bin_lo = Value::Struct({{"c", Value("A")}});
+  const Value bin_hi = Value::Struct({{"c", Value("Z")}});
+  const ColumnStats h_ci = ColumnStats::FromRawParts(
+      ValueType::kStruct, 200, 0, 26,
+      {HistogramBucket{
+          .lower = ci_lo, .upper = ci_hi, .count = 200, .distinct = 26}},
+      {{ci_lo, 1}}, {{ci_hi, 1}}, {}, 0.0);
+  const ColumnStats h_bin = ColumnStats::FromRawParts(
+      ValueType::kStruct, 200, 0, 26,
+      {HistogramBucket{
+          .lower = bin_lo, .upper = bin_hi, .count = 200, .distinct = 26}},
+      {{bin_lo, 1}}, {{bin_hi, 1}}, {}, 0.0);
+  EXPECT_GT(h_ci.EstimateJoinMatches(h_bin), 0.0);
+
+  // MCV join across und:ci and untagged binary deduplicates case variants.
+  const Value ci_B =
+      Value::Struct({{"c", Value("B").WithCollation(static_cast<uint8_t>(
+                               Collation::kCaseInsensitive))}});
+  const Value raw_B = Value::Struct({{"c", Value("B")}});
+  const Value raw_b = Value::Struct({{"c", Value("b")}});
+  const ColumnStats m_ci =
+      ColumnStats::FromRawParts(ValueType::kStruct, 50, 0, 1, {}, {{ci_B, 50}},
+                                {{ci_B, 50}}, {{ci_B, 50}}, 0.0);
+  const ColumnStats m_bin =
+      ColumnStats::FromRawParts(ValueType::kStruct, 50, 0, 2, {}, {{raw_B, 20}},
+                                {{raw_b, 30}}, {{raw_B, 20}, {raw_b, 30}}, 0.0);
+  EXPECT_NEAR(m_ci.EstimateJoinMatches(m_bin), 2500.0, 1e-6);
+}
+
 }  // namespace tinylamb

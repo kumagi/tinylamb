@@ -4382,6 +4382,86 @@ bool HasNestedCrossCollation(const ColumnStats& st, const Value& v) {
   return mask.children_init && HasNestedCrossCollationRec(mask, v, 0);
 }
 
+bool NestedCollationMasksMatchRec(  // NOLINT(misc-no-recursion)
+    const NestedCollationMask& a, const NestedCollationMask& b, size_t depth) {
+  if (depth > Value::kMaxArrayNestingDepth || a.ambiguous || b.ambiguous ||
+      a.children_ambiguous || b.children_ambiguous || a.seen != b.seen) {
+    return false;
+  }
+  if (a.seen && a.tag != b.tag) {
+    return false;
+  }
+  if (a.children_init != b.children_init) {
+    return false;
+  }
+  if (a.children_init) {
+    if (a.children.size() != b.children.size()) {
+      return false;
+    }
+    for (size_t i = 0; i < a.children.size(); ++i) {
+      if (!NestedCollationMasksMatchRec(a.children[i], b.children[i],
+                                        depth + 1)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+bool SameStatsCollation(const ColumnStats& l, const ColumnStats& r) {
+  if (l.CollationId() != r.CollationId()) {
+    return false;
+  }
+  if (l.Type() == ValueType::kStruct || l.Type() == ValueType::kArray) {
+    if (r.Type() != l.Type()) {
+      return false;
+    }
+    const NestedCollationMask lm = BuildObservedNestedCollationMask(l);
+    const NestedCollationMask rm = BuildObservedNestedCollationMask(r);
+    if (!lm.children_init || !rm.children_init) {
+      return false;
+    }
+    return NestedCollationMasksMatchRec(lm, rm, 0);
+  }
+  return true;
+}
+
+bool MasksHaveBinaryConflictRec(  // NOLINT(misc-no-recursion)
+    const NestedCollationMask& a, const NestedCollationMask& b, size_t depth) {
+  if (depth > Value::kMaxArrayNestingDepth || a.ambiguous || b.ambiguous ||
+      a.children_ambiguous || b.children_ambiguous) {
+    return true;
+  }
+  if (a.seen && b.seen) {
+    const Collation ca = CollationOf(a.tag);
+    const Collation cb = CollationOf(b.tag);
+    if ((ca == Collation::kBinary && cb == Collation::kCaseInsensitive) ||
+        (ca == Collation::kCaseInsensitive && cb == Collation::kBinary)) {
+      return true;
+    }
+  }
+  if (a.children_init && b.children_init) {
+    if (a.children.size() != b.children.size()) {
+      return true;
+    }
+    for (size_t i = 0; i < a.children.size(); ++i) {
+      if (MasksHaveBinaryConflictRec(a.children[i], b.children[i], depth + 1)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool HasNestedBinaryConflict(const ColumnStats& l, const ColumnStats& r) {
+  const NestedCollationMask lm = BuildObservedNestedCollationMask(l);
+  const NestedCollationMask rm = BuildObservedNestedCollationMask(r);
+  if (!lm.children_init || !rm.children_init) {
+    return true;
+  }
+  return MasksHaveBinaryConflictRec(lm, rm, 0);
+}
+
 bool SameExactValueRec(const Value& a,  // NOLINT(misc-no-recursion)
                        const Value& b, size_t depth) {
   if (a.type != b.type || depth > Value::kMaxArrayNestingDepth) {
@@ -4474,6 +4554,51 @@ int CompareNestedPairwiseRec(const Value& lhs,  // NOLINT(misc-no-recursion)
 
 int CompareNestedPairwise(const Value& lhs, const Value& rhs) {
   return CompareNestedPairwiseRec(lhs, rhs, 0);
+}
+
+bool MergeNestedCiTagRec(Value* dst,  // NOLINT(misc-no-recursion)
+                         const Value& src, size_t depth) {
+  if (dst == nullptr || dst->IsNull() || src.IsNull() ||
+      dst->type != src.type || depth > Value::kMaxArrayNestingDepth) {
+    return false;
+  }
+  if (dst->type == ValueType::kVarChar) {
+    if (!dst->IsJson() && !src.IsJson() &&
+        CollationOf(*dst) == Collation::kNone &&
+        CollationOf(src) == Collation::kCaseInsensitive) {
+      dst->SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+      return true;
+    }
+    return false;
+  }
+  if (dst->type == ValueType::kArray) {
+    std::vector<Value> elems = dst->ArrayElements();
+    const auto& src_elems = src.ArrayElements();
+    const size_t n = std::min(elems.size(), src_elems.size());
+    bool changed = false;
+    for (size_t i = 0; i < n; ++i) {
+      changed |= MergeNestedCiTagRec(&elems[i], src_elems[i], depth + 1);
+    }
+    if (changed) {
+      *dst = Value::Array(std::move(elems), dst->ArrayElementSqlType());
+    }
+    return changed;
+  }
+  if (dst->type == ValueType::kStruct &&
+      dst->StructFields().size() == src.StructFields().size()) {
+    std::vector<std::pair<std::string, Value>> fields = dst->StructFields();
+    const auto& src_fields = src.StructFields();
+    bool changed = false;
+    for (size_t i = 0; i < fields.size(); ++i) {
+      changed |= MergeNestedCiTagRec(&fields[i].second, src_fields[i].second,
+                                     depth + 1);
+    }
+    if (changed) {
+      *dst = Value::Struct(std::move(fields));
+    }
+    return changed;
+  }
+  return false;
 }
 
 enum class NestedBucketRel : uint8_t {
@@ -8954,8 +9079,9 @@ double EstimatePredicate(const TableStatistics& table,
         case BinaryOperation::kGreaterThanEquals: {
           const bool inc = (op == BinaryOperation::kLessThanEquals ||
                             op == BinaryOperation::kGreaterThanEquals);
+          const bool same_coll = SameStatsCollation(l, r);
           if (!l.Unmeasured() && !r.Unmeasured() && l.Type() == r.Type() &&
-              l.CollationId() == r.CollationId() && rows > 0.0) {
+              rows > 0.0) {
             const bool swap_lr = (op == BinaryOperation::kGreaterThan ||
                                   op == BinaryOperation::kGreaterThanEquals);
             const ColumnStats& a_st = swap_lr ? r : l;
@@ -8966,7 +9092,6 @@ double EstimatePredicate(const TableStatistics& table,
             const Value* b_hi = nullptr;
             if (GetDomainMinMax(a_st, &a_lo, &a_hi) &&
                 GetDomainMinMax(b_st, &b_lo, &b_hi)) {
-              const Collation cc = CollationOf(a_st.CollationId());
               const double a_fin = std::max(0.0, Dbl(a_st.NonNullCount()) -
                                                      EstimateNaNCount(a_st)) /
                                    rows;
@@ -8976,29 +9101,43 @@ double EstimatePredicate(const TableStatistics& table,
               const double both_fin = a_fin * b_fin;
               const bool trunc_any =
                   a_st.HasTruncatedValues() || b_st.HasTruncatedValues();
-              const int hi_vs_lo = CompareUnderCollation(*a_hi, *b_lo, cc);
-              if (!trunc_any && (hi_vs_lo < 0 || (hi_vs_lo == 0 && inc))) {
-                return ClampProbability(both_fin);
-              }
-              const int lo_vs_hi = CompareUnderCollation(*a_lo, *b_hi, cc);
-              if (!trunc_any && (lo_vs_hi > 0 || (lo_vs_hi == 0 && !inc))) {
-                return 0.0;
-              }
-              if (IsGapMetricType(a_st.Type())) {
-                const long double pa0 = Position(*a_lo, 0, 0);
-                const long double pa1 = Position(*a_hi, 0, 0);
-                const long double pb0 = Position(*b_lo, 0, 0);
-                const long double pb1 = Position(*b_hi, 0, 0);
-                if (std::isfinite(pa0) && std::isfinite(pa1) &&
-                    std::isfinite(pb0) && std::isfinite(pb1) && pa1 > pa0 &&
-                    pb1 > pb0) {
-                  const double lt_p = UniformLessThanProb(pa0, pa1, pb0, pb1);
-                  const double p =
-                      inc ? std::min(1.0, lt_p + (eq_sel /
-                                                  std::max(both_fin, 1e-12)))
-                          : lt_p;
-                  return ClampProbability(both_fin * p);
+              if (same_coll) {
+                const Collation cc = CollationOf(a_st.CollationId());
+                const int hi_vs_lo = CompareUnderCollation(*a_hi, *b_lo, cc);
+                if (!trunc_any && (hi_vs_lo < 0 || (hi_vs_lo == 0 && inc))) {
+                  return ClampProbability(both_fin);
                 }
+                const int lo_vs_hi = CompareUnderCollation(*a_lo, *b_hi, cc);
+                if (!trunc_any && (lo_vs_hi > 0 || (lo_vs_hi == 0 && !inc))) {
+                  return 0.0;
+                }
+                if (IsGapMetricType(a_st.Type())) {
+                  const long double pa0 = Position(*a_lo, 0, 0);
+                  const long double pa1 = Position(*a_hi, 0, 0);
+                  const long double pb0 = Position(*b_lo, 0, 0);
+                  const long double pb1 = Position(*b_hi, 0, 0);
+                  if (std::isfinite(pa0) && std::isfinite(pa1) &&
+                      std::isfinite(pb0) && std::isfinite(pb1) && pa1 > pa0 &&
+                      pb1 > pb0) {
+                    const double lt_p = UniformLessThanProb(pa0, pa1, pb0, pb1);
+                    const double p =
+                        inc ? std::min(1.0, lt_p + (eq_sel /
+                                                    std::max(both_fin, 1e-12)))
+                            : lt_p;
+                    return ClampProbability(both_fin * p);
+                  }
+                }
+              } else if (!trunc_any &&
+                         (a_st.Type() == ValueType::kStruct ||
+                          a_st.Type() == ValueType::kArray) &&
+                         !HasNestedBinaryConflict(a_st, b_st) &&
+                         SameExactValueRec(*a_lo, *a_hi, 0) &&
+                         SameExactValueRec(*b_lo, *b_hi, 0)) {
+                const int scmp = CompareNestedPairwise(*a_lo, *b_lo);
+                if (scmp < 0 || (scmp == 0 && inc)) {
+                  return ClampProbability(both_fin);
+                }
+                return 0.0;
               }
             }
           }
@@ -10257,7 +10396,7 @@ double ColumnStats::EstimateJoinMatches(const ColumnStats& other,
   const auto& r_hist = other.Histogram();
   const auto& l_mcv = MostCommonValues();
   const auto& r_mcv = other.MostCommonValues();
-  const bool same_collation = (collation_ == other.collation_);
+  const bool same_collation = SameStatsCollation(*this, other);
   const Collation coll =
       same_collation ? CollationOf(collation_) : Collation::kNone;
 
@@ -10481,11 +10620,33 @@ double ColumnStats::EstimateJoinMatches(const ColumnStats& other,
           }
         }
       }
-      const std::vector<size_t> keep = FirstDistinctValueIndices(
-          tracked_raw, same_collation ? coll : Collation::kNone);
-      for (size_t i : keep) {
-        const Value& value = tracked_raw[i];
-        record_mcv_pair(EstimateEqual(value), other.EstimateEqual(value));
+      if ((type_ == ValueType::kStruct || type_ == ValueType::kArray) &&
+          !same_collation && !HasNestedBinaryConflict(*this, other)) {
+        std::vector<Value> merged;
+        merged.reserve(tracked_raw.size());
+        for (const Value& cand : tracked_raw) {
+          bool matched = false;
+          for (Value& existing : merged) {
+            if (CompareNestedPairwise(existing, cand) == 0) {
+              (void)MergeNestedCiTagRec(&existing, cand, 0);
+              matched = true;
+              break;
+            }
+          }
+          if (!matched) {
+            merged.push_back(cand);
+          }
+        }
+        for (const Value& value : merged) {
+          record_mcv_pair(EstimateEqual(value), other.EstimateEqual(value));
+        }
+      } else {
+        const std::vector<size_t> keep = FirstDistinctValueIndices(
+            tracked_raw, same_collation ? coll : Collation::kNone);
+        for (size_t i : keep) {
+          const Value& value = tracked_raw[i];
+          record_mcv_pair(EstimateEqual(value), other.EstimateEqual(value));
+        }
       }
     }
   }
