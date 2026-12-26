@@ -685,26 +685,29 @@ class JitWindowStage {
 
   void ComputeBoundaryMask(const uint8_t* keys, const uint32_t* order, size_t n,
                            size_t stride, size_t cmp_width,
-                           uint8_t* out_mask) const noexcept;
+                           uint64_t* out_mask) const noexcept;
 
   void EvalRank(WindowRankMode mode, const uint32_t* order,
-                const uint8_t* part_mask, const uint8_t* peer_mask, size_t lo,
+                const uint64_t* part_mask, const uint64_t* peer_mask, size_t lo,
                 size_t hi, bool first_preinit, WindowRankState* state,
-                int64_t* out_ints, uint8_t* out_nulls) const noexcept;
+                int64_t* out_ints) const noexcept;
 
+  // `out_nulls` is a chunk-local Word64 bitmask indexed by `i - lo`
+  // (`(hi - lo + 63) / 64` words), written sequentially without RMW.
   void EvalNav(const uint8_t* const* row_ptrs, const uint32_t* order,
                size_t col_off, size_t null_bit_idx, size_t base,
                size_t part_end, size_t lo, size_t hi, size_t nav_offset,
                bool is_lag, uint64_t default_bits, bool default_null,
-               uint64_t* out_bits, uint8_t* out_nulls) const noexcept;
+               uint64_t* out_bits, uint64_t* out_nulls) const noexcept;
 
+  // Columnar fixed-ROWS invertible O(1) add/sub in exact `i128` (`vals` may be
+  // null for `kCountCol`, `nulls` may be null when no NULLs exist, `order_p`
+  // may be null for dense output, `out_nulls` is chunk-local `rel - rel_lo`).
   [[nodiscard]] bool EvalFixedRowsInvertible(
-      WindowFixedRowsKind kind, const uint8_t* const* row_ptrs,
-      const uint32_t* order, size_t p_start, size_t m, size_t col_off,
-      size_t null_bit_idx, int64_t start_delta, int64_t end_delta,
-      size_t rel_lo, size_t rel_hi, WindowRingSlot* ring, size_t ring_mask,
-      WindowFixedRowsState* state, uint64_t* out_bits,
-      uint8_t* out_nulls) const noexcept;
+      WindowFixedRowsKind kind, const uint64_t* vals, const uint64_t* nulls,
+      const uint32_t* order_p, size_t m, int64_t start_delta, int64_t end_delta,
+      size_t rel_lo, size_t rel_hi, WindowFixedRowsState* state,
+      uint64_t* out_bits, uint64_t* out_nulls) const noexcept;
 
   using DescVoidFn = void (*)(const void*);
   using DescStateVoidFn = void (*)(const void*, void*);

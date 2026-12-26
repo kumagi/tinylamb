@@ -11295,7 +11295,8 @@ TEST(PipelineP3bTest, TupleWindowRetainsInputAndResultsAcrossPartialPulls) {
   const size_t held =
       expected.MemoryBytes() +
       2 * (sizeof(TupleCollectionSource::WindowColumns::Column) +
-           n * (sizeof(int64_t) + sizeof(uint8_t)));
+           static_cast<size_t>(n) * sizeof(int64_t) +
+           ((static_cast<size_t>(n) + 63U) / 64U) * sizeof(uint64_t));
   EXPECT_EQ(ctx.grant.UsedBytes(), held);
   ASSERT_SUCCESS(source->Open(&ctx));
   DataChunk batch;

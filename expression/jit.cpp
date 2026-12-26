@@ -27876,24 +27876,24 @@ LazyKernelFamily& EncodedCodecKernels() {
   return *family;
 }
 
-// F5/K6 window stage descriptors and process cache.
+// F5/K6/P2-3 window stage descriptors and process cache (Word64 bitmasks,
+// zero-RMW sequential word stores, columnar fixed-ROWS input).
 struct WinBoundaryDesc {
   const uint8_t* keys;
   const uint32_t* order;
   uint64_t n;
   uint64_t stride;
   uint64_t cmp_width;
-  uint8_t* out_mask;
+  uint64_t* out_mask;
 };
 struct WinRankDesc {
   const uint32_t* order;
-  const uint8_t* part_mask;
-  const uint8_t* peer_mask;
+  const uint64_t* part_mask;
+  const uint64_t* peer_mask;
   uint64_t lo;
   uint64_t hi;
   uint64_t mode_flags;
   int64_t* out_ints;
-  uint8_t* out_nulls;
 };
 struct WinNavDesc {
   const uint8_t* const* row_ptrs;
@@ -27908,18 +27908,20 @@ struct WinNavDesc {
   uint64_t flags;
   uint64_t default_bits;
   uint64_t* out_bits;
-  uint8_t* out_nulls;
+  uint64_t* out_nulls;
 };
 struct WinFixedRowsDesc {
-  const uint8_t* const* row_ptrs;
+  const uint64_t* vals;
+  const uint64_t* nulls;
   const uint32_t* order_p;
-  WindowRingSlot* ring;
   uint64_t* out_bits;
-  uint8_t* out_nulls;
+  uint64_t* out_nulls;
+  uint64_t m;
   uint64_t rel_lo;
   uint64_t rel_hi;
-  uint64_t dpair;
-  uint64_t meta;
+  int64_t start_delta;
+  int64_t end_delta;
+  uint64_t kind;
 };
 constexpr const char* kWinBoundarySym = "tinylamb_win_boundary_mask";
 constexpr const char* kWinRankSym = "tinylamb_win_rank";
@@ -27982,12 +27984,53 @@ bool CodegenBuilder::EmitWindowKernel(JitWindowStage::Kernel kernel,
     u.b.CreateRetVoid();
     SetIP(u, run);
   };
+  // Accumulates per-row `i1` bits in an SSA `i64` register and writes each
+  // 64-bit word (and final partial word, zero-padded in high bits) once with
+  // zero load-modify-store. `row_fn(idx, state) -> {bit_i1, next_state}`.
+  auto emit_bitmask_loop = [&](LFn* fn, Val* start, Val* end, Val* out_mask,
+                               Val* out_word_base, llvm::ArrayRef<Val*> inits,
+                               const string& tag,
+                               auto&& row_fn) -> vector<Val*> {
+    Val* count = u.Sub(end, start);
+    return u.ForLoop(
+        fn, u.I64(0), count, u.I64(64), inits, nullptr, tag + ".w",
+        [&](Val* wbase, const auto& outer_st) -> vector<Val*> {
+          Val* rem = u.Sub(count, wbase);
+          Val* wlen = u.Sel(u.Ult(rem, u.I64(64)), rem, u.I64(64));
+          Val* row_base = u.Add(start, wbase);
+          vector<Val*> inner_inits;
+          inner_inits.reserve(outer_st.size() + 1U);
+          inner_inits.push_back(u.I64(0));
+          inner_inits.insert(inner_inits.end(), outer_st.begin(),
+                             outer_st.end());
+          const auto inner_res = EmitLoopRegion<1U>(
+              fn, u.I64(0), wlen, inner_inits, tag + ".b",
+              [&](Val* b, const auto& ist) -> vector<Val*> {
+                vector<Val*> cur_st(ist.begin() + 1, ist.end());
+                auto [bit, nxt_st] = row_fn(u.Add(row_base, b), cur_st);
+                Val* word = u.Or(ist[0], u.Shl(u.Z64(bit), b));
+                vector<Val*> out_st;
+                out_st.reserve(nxt_st.size() + 1U);
+                out_st.push_back(word);
+                out_st.insert(out_st.end(), nxt_st.begin(), nxt_st.end());
+                return out_st;
+              },
+              /*nuw_step=*/true, /*disable_vec_unroll=*/true);
+          u.StoreAt(u.i64, inner_res[0], out_mask,
+                    u.Add(out_word_base, u.LShr(wbase, u.I64(6))),
+                    alignof(uint64_t), true);
+          return vector<Val*>(inner_res.begin() + 1, inner_res.end());
+        },
+        /*nuw_step=*/true);
+  };
 
   if (kernel == kBoundary) {
-    // tinylamb_win_boundary_mask(desc): out_mask[i] = key[i] != key[i - 1].
+    // tinylamb_win_boundary_mask(desc): Word64 bitmask, bit[0] = 1,
+    // bit[i] = (key[i] != key[i - 1]).
     using Desc = WinBoundaryDesc;
     LFn* fn = OpenDescFn(u.void_ty, kWinBoundarySym, sizeof(Desc), tier);
-    auto field = [&](auto Desc::* m) { return DescField(fn->getArg(0), m); };
+    Val* darg = fn->getArg(0);
+    auto field = [&](auto Desc::* m) { return DescField(darg, m); };
     Val* keys = field(&Desc::keys);
     Val* order = field(&Desc::order);
     Val* n = field(&Desc::n);
@@ -27996,33 +28039,24 @@ bool CodegenBuilder::EmitWindowKernel(JitWindowStage::Kernel kernel,
     Val* out_mask = field(&Desc::out_mask);
     Val* unordered = u.b.CreateIsNull(order);
     return_unless(fn, u.Ne(n, u.I64(0)));
-    u.Store(I8(u, 1), out_mask);
     auto key_ptr = [&](Val* i) -> Val* {
       Val* row = u.IfElse(
           unordered, "wb.ord", [&]() -> Val* { return i; },
           [&]() -> Val* { return order_at(order, i); });
       return u.b.CreateGEP(u.i8, keys, u.Mul(row, stride));
     };
-    auto store_mask = [&](Val* i, Val* differs) {
-      Val* bytes = u.b.CreateZExt(differs, LaneTy(differs, u.i8));
-      u.b.CreateAlignedStore(bytes, u.b.CreateInBoundsGEP(u.i8, out_mask, i),
-                             llvm::Align(1));
-    };
     BB* done = u.BB(fn, "wb.done");
-    // Compares each row in [from, n) with its predecessor: `key_of(ptr)` is the
-    // state carried from row to row.
-    auto scan = [&](const char* tag, Val* from, auto&& key_of, auto&& differs) {
-      EmitLoopRegion<1U>(
-          fn, from, n, {key_of(key_ptr(u.Sub(from, u.I64(1))))}, tag,
-          [&](Val* i, const auto& prev) -> vector<Val*> {
-            // L7: ordered rows are scattered; warm one well ahead.
+    auto scan = [&](const string& tag, auto&& key_of, auto&& differs) {
+      Val* init_k = key_of(key_ptr(u.I64(0)));
+      emit_bitmask_loop(
+          fn, u.I64(0), n, out_mask, u.I64(0), {init_k}, tag,
+          [&](Val* i, const vector<Val*>& prev) -> pair<Val*, vector<Val*>> {
             Val* q = u.Add(i, u.I64(12));
             EmitPrefetch(u, key_ptr(u.Sel(u.Ult(q, n), q, i)), false);
             Val* cur = key_of(key_ptr(i));
-            store_mask(i, differs(prev[0], cur));
-            return {cur};
-          },
-          /*nuw_step=*/true, /*disable_vec_unroll=*/true);
+            Val* bit = u.Or(u.Eq(i, u.I64(0)), differs(prev[0], cur));
+            return {bit, {cur}};
+          });
       Br(u, done);
     };
     auto as_word = [&](Val* p) -> Val* {
@@ -28040,54 +28074,79 @@ bool CodegenBuilder::EmitWindowKernel(JitWindowStage::Kernel kernel,
     sw->addCase(u.b.getInt64(16), pair_bb);
 
     SetIP(u, zero_bb);
-    EmitLoopRegion<1U>(fn, u.I64(1), n, {}, "wb.z",
-                       [&](Val* i, const auto&) -> vector<Val*> {
-                         store_mask(i, BFalse(u));
+    u.StoreAt(u.i64, u.I64(1), out_mask, u.I64(0), alignof(uint64_t), true);
+    Val* nwords = u.LShr(u.Add(n, u.I64(63)), u.I64(6));
+    EmitLoopRegion<1U>(fn, u.I64(1), nwords, {}, "wb.z",
+                       [&](Val* wi, const auto&) -> vector<Val*> {
+                         u.StoreAt(u.i64, u.I64(0), out_mask, wi,
+                                   alignof(uint64_t), true);
                          return {};
                        });
     Br(u, done);
 
-    // cmp_width == 8: contiguous keys compare as `<W x i64>` against
-    // themselves shifted by one row; ordered or strided keys row by row.
     SetIP(u, word_bb);
     const auto feats = jit_detail::TryGetHostTargetFeaturesLE();
     const unsigned w = feats ? jit_detail::SimdLaneWidth64(*feats) : 1U;
-    Val* from = u.I64(1);
-    if (w >= 2U) {
+    if (w >= 2U && (64U % w) == 0U) {
       BB* dense = u.BB(fn, "wb.w8dir");
       BB* rows = u.BB(fn, "wb.w8t");
-      BB* pre = u.b.GetInsertBlock();
       CBr(u, u.And(unordered, u.Eq(stride, u.I64(8))), dense, rows);
       SetIP(u, dense);
-      Val* vec_end =
-          u.Add(u.I64(1), u.And(u.Sub(n, u.I64(1)), u.I64(~uint64_t{w - 1U})));
-      EmitLoopRegion(
-          w, fn, u.I64(1), vec_end, {}, "wb.dv8",
-          [&](Val* i, const auto&) -> vector<Val*> {
-            store_mask(i, u.Ne(EmitLaneLoad(w, u.i64, keys, u.Sub(i, u.I64(1))),
-                               EmitLaneLoad(w, u.i64, keys, i)));
+      Val* w0_end = u.Sel(u.Ult(n, u.I64(64)), n, u.I64(64));
+      Val* k0 = u.LoadAt(u.i64, keys, u.I64(0), alignof(uint64_t), true);
+      emit_bitmask_loop(
+          fn, u.I64(0), w0_end, out_mask, u.I64(0), {k0}, "wb.dv0",
+          [&](Val* i, const vector<Val*>& prev) -> pair<Val*, vector<Val*>> {
+            Val* cur = u.LoadAt(u.i64, keys, i, alignof(uint64_t), true);
+            return {u.Or(u.Eq(i, u.I64(0)), u.Ne(prev[0], cur)), {cur}};
+          });
+      Val* full_end = u.And(n, u.I64(~uint64_t{63}));
+      Ty* bits_ty = u.b.getIntNTy(w);
+      EmitWord64LoopRegion(
+          fn, u.I64(64), full_end, {}, "wb.dv8",
+          [&](Val* blk, Val* word_idx, const auto&) -> vector<Val*> {
+            Val* word = u.I64(0);
+            for (unsigned k = 0; k < 64U; k += w) {
+              Val* pos = u.Add(blk, u.I64(k));
+              Val* cmp =
+                  u.Ne(EmitLaneLoad(w, u.i64, keys, u.Sub(pos, u.I64(1))),
+                       EmitLaneLoad(w, u.i64, keys, pos));
+              Val* lane_bits = u.Z64(u.b.CreateBitCast(cmp, bits_ty));
+              word =
+                  k == 0U ? lane_bits : u.Or(word, u.Shl(lane_bits, u.I64(k)));
+            }
+            u.StoreAt(u.i64, word, out_mask, word_idx, alignof(uint64_t), true);
             return {};
           });
-      BB* dense_end = u.b.GetInsertBlock();
-      Br(u, rows);
+      Val* tail_start = u.Sel(u.b.CreateICmpUGT(n, u.I64(64)), full_end, n);
+      BB* tail_bb = u.BB(fn, "wb.dvt_go");
+      CBr(u, u.Ult(tail_start, n), tail_bb, done);
+      SetIP(u, tail_bb);
+      Val* tprev = u.LoadAt(u.i64, keys, u.Sub(tail_start, u.I64(1)),
+                            alignof(uint64_t), true);
+      emit_bitmask_loop(
+          fn, tail_start, n, out_mask, u.LShr(tail_start, u.I64(6)), {tprev},
+          "wb.dvt",
+          [&](Val* i, const vector<Val*>& prev) -> pair<Val*, vector<Val*>> {
+            Val* cur = u.LoadAt(u.i64, keys, i, alignof(uint64_t), true);
+            return {u.Ne(prev[0], cur), {cur}};
+          });
+      Br(u, done);
       SetIP(u, rows);
-      from = u.Phi2(u.i64, u.I64(1), pre, vec_end, dense_end, "wb.ts");
     }
-    scan("wb.t8", from, as_word, ne);
+    scan("wb.t8", as_word, ne);
 
     SetIP(u, pair_bb);
     auto* v16i8 = llvm::FixedVectorType::get(u.i8, 16U);
     scan(
-        "wb.l16", u.I64(1),
+        "wb.l16",
         [&](Val* p) -> Val* {
           return u.b.CreateAlignedLoad(v16i8, p, llvm::Align(1));
         },
         [&](Val* a, Val* b) { return u.b.CreateOrReduce(u.Ne(a, b)); });
 
-    // Any other width: whole words, the last one overlapping, or single bytes
-    // below 8.
     SetIP(u, any_bb);
-    scan("wbg", u.I64(1), as_ptr, [&](Val* a, Val* b) -> Val* {
+    scan("wbg", as_ptr, [&](Val* a, Val* b) -> Val* {
       auto diff = [&](Ty* ty, Val* off) -> Val* {
         return u.Z64(u.Xor(load8(ty, a, off), load8(ty, b, off)));
       };
@@ -28111,17 +28170,24 @@ bool CodegenBuilder::EmitWindowKernel(JitWindowStage::Kernel kernel,
 
     SetIP(u, done);
     u.b.CreateRetVoid();
+    if (tier != jit_detail::JitCompileTier::kTierD) {
+      TagDisjointMemOps(
+          fn, "tinylamb.win_boundary",
+          {{"desc", {darg}}, {"in", {keys, order}}, {"out_mask", {out_mask}}});
+    }
     return true;
   }
 
   if (kernel == kRank) {
-    // tinylamb_win_rank(desc, state): 100% branchless ROW_NUMBER / RANK /
-    // DENSE_RANK / whole-partition COUNT(*).
+    // tinylamb_win_rank(desc, state): branchless ROW_NUMBER / RANK /
+    // DENSE_RANK / whole-partition COUNT(*) over Word64 boundary masks (never
+    // emits NULLs).
     using Desc = WinRankDesc;
     using State = WindowRankState;
     LFn* fn =
         OpenDescFn(u.void_ty, kWinRankSym, sizeof(Desc), tier, sizeof(State));
-    auto field = [&](auto Desc::* m) { return DescField(fn->getArg(0), m); };
+    Val* darg = fn->getArg(0);
+    auto field = [&](auto Desc::* m) { return DescField(darg, m); };
     Val* st = fn->getArg(1);
     Val* order = field(&Desc::order);
     Val* part_mask = field(&Desc::part_mask);
@@ -28130,26 +28196,9 @@ bool CodegenBuilder::EmitWindowKernel(JitWindowStage::Kernel kernel,
     Val* hi = field(&Desc::hi);
     Val* flags = field(&Desc::mode_flags);
     Val* out_ints = field(&Desc::out_ints);
-    Val* out_nulls = field(&Desc::out_nulls);
     return_unless(fn, u.Ult(lo, hi));
     Val* mode = u.And(flags, u.I64(3));
     Val* whole = DescField(st, &State::whole_val);
-    auto emit_row = [&](Val* i, Val* base, Val* head, Val* dense) {
-      Val* number = u.Add(u.Sub(i, base), u.I64(1));
-      Val* rank = u.Add(u.Sub(head, base), u.I64(1));
-      Val* value = u.Sel(u.Ult(mode, u.I64(2)),
-                         u.Sel(u.Eq(mode, u.I64(0)), number, rank),
-                         u.Sel(u.Eq(mode, u.I64(2)), dense, whole));
-      Val* dst = order_at(order, i);
-      u.StoreAt(u.i64, value, out_ints, dst, 8);
-      u.StoreAt(u.i8, I8(u, 0), out_nulls, dst, 1);
-    };
-    auto marked = [&](Val* mask, Val* i) -> Val* {
-      return u.IfElse(
-          u.b.CreateIsNull(mask), "wr.m", [&]() -> Val* { return BFalse(u); },
-          [&]() -> Val* { return u.Ne(u.LoadAt(u.i8, mask, i, 1), I8(u, 0)); });
-    };
-    // Flag 256: the state already covers row `lo`.
     Val* resumed = u.Ne(u.And(flags, u.I64(256)), u.I64(0));
     const auto res = EmitLoopRegion<1U>(
         fn, lo, hi,
@@ -28157,22 +28206,35 @@ bool CodegenBuilder::EmitWindowKernel(JitWindowStage::Kernel kernel,
          DescField(st, &State::dense)},
         "wr", [&](Val* i, const auto& s) -> vector<Val*> {
           Val* fresh = u.Not(u.And(resumed, u.Eq(i, lo)));
-          Val* is_part = u.And(fresh, marked(part_mask, i));
-          Val* is_peer = u.And(fresh, marked(peer_mask, i));
+          Val* is_part = u.And(
+              fresh, EmitLaneNulls(1U, part_mask, i, /*maybe_absent=*/true));
+          Val* is_peer = u.And(
+              fresh, EmitLaneNulls(1U, peer_mask, i, /*maybe_absent=*/true));
           Val* base = u.Sel(is_part, i, s[0]);
           Val* head = u.Sel(u.Or(is_part, is_peer), i, s[1]);
           Val* dense = u.Sel(is_part, u.I64(1), u.Add(s[2], u.Z64(is_peer)));
-          emit_row(i, base, head, dense);
+          Val* number = u.Add(u.Sub(i, base), u.I64(1));
+          Val* rank = u.Add(u.Sub(head, base), u.I64(1));
+          Val* value = u.Sel(u.Ult(mode, u.I64(2)),
+                             u.Sel(u.Eq(mode, u.I64(0)), number, rank),
+                             u.Sel(u.Eq(mode, u.I64(2)), dense, whole));
+          u.StoreAt(u.i64, value, out_ints, order_at(order, i), 8);
           return {base, head, dense};
         });
     u.Store(res[0], FieldPtr(st, &State::base));
     u.Store(res[1], FieldPtr(st, &State::head));
     u.Store(res[2], FieldPtr(st, &State::dense));
     u.b.CreateRetVoid();
+    if (tier != jit_detail::JitCompileTier::kTierD) {
+      TagDisjointMemOps(fn, "tinylamb.win_rank",
+                        {{"desc", {darg}},
+                         {"state", {st}},
+                         {"in", {order, part_mask, peer_mask}},
+                         {"out_ints", {out_ints}}});
+    }
     return true;
   }
 
-  // An 8-byte TupleRowLayout column: its value offset and NULL bit.
   struct Column {
     Val* offset;
     Val* null_byte;
@@ -28182,15 +28244,16 @@ bool CodegenBuilder::EmitWindowKernel(JitWindowStage::Kernel kernel,
     return {offset, u.LShr(null_bit, u.I64(3)),
             u.b.CreateTrunc(u.Shl(u.I64(1), u.And(null_bit, u.I64(7))), u.i8)};
   };
-  auto is_null = [&](const Column& c, Val* row) {
+  auto is_null_row = [&](const Column& c, Val* row) {
     return u.Ne(u.And(load8(u.i8, row, c.null_byte), c.null_mask), I8(u, 0));
   };
 
   if (kernel == kNav) {
-    // tinylamb_win_nav(desc): branchless LAG/LEAD.
+    // tinylamb_win_nav(desc): LAG/LEAD with chunk-local Word64 `out_nulls`.
     using Desc = WinNavDesc;
     LFn* fn = OpenDescFn(u.void_ty, kWinNavSym, sizeof(Desc), tier);
-    auto field = [&](auto Desc::* m) { return DescField(fn->getArg(0), m); };
+    Val* darg = fn->getArg(0);
+    auto field = [&](auto Desc::* m) { return DescField(darg, m); };
     Val* row_ptrs = field(&Desc::row_ptrs);
     Val* order = field(&Desc::order);
     const Column col =
@@ -28207,142 +28270,188 @@ bool CodegenBuilder::EmitWindowKernel(JitWindowStage::Kernel kernel,
     return_unless(fn, u.Ult(lo, hi));
     Val* is_lag = u.Ne(u.And(flags, u.I64(1)), u.I64(0));
     Val* def_null = u.Ne(u.And(flags, u.I64(2)), u.I64(0));
-    auto store = [&](Val* i, Val* bits, Val* null) {
-      Val* dst = order_at(order, i);
-      u.StoreAt(u.i64, u.Sel(null, u.I64(0), bits), out_bits, dst, 8);
-      u.StoreAt(u.i8, u.Z8(null), out_nulls, dst, 1);
-    };
-    // Rows whose source leaves the partition take the default: a prefix ending
-    // at `split` for LAG, a suffix starting there for LEAD.
-    auto max = [&](Val* a, Val* b) { return u.Sel(u.Ult(a, b), b, a); };
-    auto min = [&](Val* a, Val* b) { return u.Sel(u.Ult(a, b), a, b); };
-    Val* lag_split = u.Sel(u.Ult(distance, u.Sub(hi, base)),
-                           max(lo, u.Add(base, distance)), hi);
-    Val* lead_split = u.Sel(u.Ult(distance, u.Sub(part_end, lo)),
-                            min(hi, u.Sub(part_end, distance)), lo);
-    EmitLoopRegion<1U>(
-        fn, u.Sel(is_lag, lo, lead_split), u.Sel(is_lag, lag_split, hi), {},
-        "wn.def",
-        [&](Val* i, const auto&) -> vector<Val*> {
-          store(i, def_bits, def_null);
-          return {};
-        },
-        /*nuw_step=*/true, /*disable_vec_unroll=*/true);
-    Val* delta = u.Sel(is_lag, u.Sub(u.I64(0), distance), distance);
-    EmitLoopRegion<1U>(
-        fn, u.Sel(is_lag, lag_split, lo), u.Sel(is_lag, hi, lead_split), {},
-        "wn.in",
-        [&](Val* i, const auto&) -> vector<Val*> {
-          Val* row =
-              u.LoadAt(u.ptr, row_ptrs, order_at(order, u.Add(i, delta)), 8);
-          Val* null = is_null(col, row);
-          store(i, load8(u.i64, row, col.offset), null);
-          return {};
-        },
-        /*nuw_step=*/true, /*disable_vec_unroll=*/true);
+    Val* loaded_row = nullptr;
+    emit_bitmask_loop(
+        fn, lo, hi, out_nulls, u.I64(0), {}, "wn",
+        [&](Val* i, const vector<Val*>&) -> pair<Val*, vector<Val*>> {
+          Val* in_def = u.Sel(is_lag, u.Ult(u.Sub(i, base), distance),
+                              u.Ule(u.Sub(part_end, i), distance));
+          BB* b_def = u.BB(fn, "wn.d");
+          BB* b_in = u.BB(fn, "wn.i");
+          BB* b_j = u.BB(fn, "wn.j");
+          CBr(u, in_def, b_def, b_in);
+          SetIP(u, b_def);
+          Val* dv = u.Sel(def_null, u.I64(0), def_bits);
+          Br(u, b_j);
+          SetIP(u, b_in);
+          Val* src_i = u.Sel(is_lag, u.Sub(i, distance), u.Add(i, distance));
+          Val* row = u.LoadAt(u.ptr, row_ptrs, order_at(order, src_i), 8);
+          loaded_row = row;
+          Val* rn = is_null_row(col, row);
+          Val* rv = u.Sel(rn, u.I64(0), load8(u.i64, row, col.offset));
+          Br(u, b_j);
+          SetIP(u, b_j);
+          Val* bits = u.Phi2(u.i64, dv, b_def, rv, b_in);
+          Val* nl = u.Phi2(u.i1, def_null, b_def, rn, b_in);
+          u.StoreAt(u.i64, bits, out_bits, order_at(order, i), 8);
+          return {nl, {}};
+        });
     u.b.CreateRetVoid();
+    if (tier != jit_detail::JitCompileTier::kTierD) {
+      TagDisjointMemOps(fn, "tinylamb.win_nav",
+                        {{"desc", {darg}},
+                         {"row_ptrs", {row_ptrs}},
+                         {"order", {order}},
+                         {"row", {loaded_row}},
+                         {"out_bits", {out_bits}},
+                         {"out_nulls", {out_nulls}}});
+    }
     return true;
   }
 
   if (kernel != kFixedRows) return false;
-  // tinylamb_win_rows_invertible(desc, state) -> 1 ok / 0 bail: O(1) circular-
-  // buffer interior loop of a fixed ROWS frame in exact i128. Boundary
-  // prefix/suffix and the span > 65536 no-ring fallback are handled by
-  // EvalWindowFixedRowsInvertibleTierC0 in the wrapper, so this hot loop stays
-  // within the GPR budget.
+  // tinylamb_win_rows_invertible(desc, state) -> 1 ok / 0 bail: columnar O(1)
+  // add/sub over arbitrary fixed ROWS frames in exact `i128` (no ring buffer or
+  // row-pointer chasing), writing chunk-local Word64 `out_nulls`.
   using Desc = WinFixedRowsDesc;
   using State = WindowFixedRowsState;
   LFn* fn =
       OpenDescFn(u.i64, kWinFixedRowsSym, sizeof(Desc), tier, sizeof(State));
-  auto field = [&](auto Desc::* m) { return DescField(fn->getArg(0), m); };
+  Val* darg = fn->getArg(0);
+  auto field = [&](auto Desc::* m) { return DescField(darg, m); };
   Val* st = fn->getArg(1);
-  Val* row_ptrs = field(&Desc::row_ptrs);
-  Val* order = field(&Desc::order_p);
-  Val* ring = field(&Desc::ring);
+  Val* vals = field(&Desc::vals);
+  Val* nulls = field(&Desc::nulls);
+  Val* order_p = field(&Desc::order_p);
   Val* out_bits = field(&Desc::out_bits);
   Val* out_nulls = field(&Desc::out_nulls);
-  Val* deltas = field(&Desc::dpair);
-  Val* meta = field(&Desc::meta);
-  Val* start_delta = u.b.CreateSExt(u.b.CreateTrunc(deltas, u.i32), u.i64);
-  Val* end_delta = u.b.CreateAShr(deltas, u.I64(32));
-  Val* ring_mask = u.And(meta, u.I64(0xffffULL));
-  const Column col = column(u.And(u.LShr(meta, u.I64(16)), u.I64(0xffffffULL)),
-                            u.And(u.LShr(meta, u.I64(40)), u.I64(0x7ffffULL)));
-  Val* kind = u.LShr(meta, u.I64(62));  // 0: COUNT, 1: SUM, 2: AVG
+  Val* m = field(&Desc::m);
+  Val* rel_lo = field(&Desc::rel_lo);
+  Val* rel_hi = field(&Desc::rel_hi);
+  Val* start_delta = field(&Desc::start_delta);
+  Val* end_delta = field(&Desc::end_delta);
+  Val* kind = field(&Desc::kind);  // 0: COUNT, 1: SUM, 2: AVG
   Val* reads_value = u.Ne(kind, u.I64(0));
+  Val* has_order = u.b.CreateIsNotNull(order_p);
   BB* bail = u.BB(fn, "wrr.bail");
   auto require = [&](Val* ok) {
     BB* next = u.BB(fn, "wrr.ok");
     CBr(u, ok, next, bail, u.LikelyWeights());
     SetIP(u, next);
   };
+  auto clamp_m = [&](Val* x) -> Val* {
+    Val* z = u.Sel(u.Slt(x, u.I64(0)), u.I64(0), x);
+    return u.Sel(u.Sgt(z, m), m, z);
+  };
+  auto read_col = [&](Val* idx) -> pair<Val*, Val*> {
+    Val* valid = u.Not(EmitLaneNulls(1U, nulls, idx, /*maybe_absent=*/true));
+    Val* v = u.IfElse(
+        u.And(reads_value, valid), "wrr.lv",
+        [&]() -> Val* {
+          return u.LoadAt(u.i64, vals, idx, alignof(uint64_t), true);
+        },
+        [&]() -> Val* { return u.I64(0); });
+    return {valid, v};
+  };
   Val* sum0 = u.Or(
       u.b.CreateZExt(DescField(st, &State::sum_lo), u.i128),
       u.b.CreateShl(u.b.CreateZExt(DescField(st, &State::sum_hi), u.i128), 64));
-  const auto res = EmitLoopRegion<1U>(
-      fn, field(&Desc::rel_lo), field(&Desc::rel_hi),
-      {DescField(st, &State::cnt), sum0}, "wrr",
-      [&](Val* rel, const auto& s) -> vector<Val*> {
-        // The leaving row comes from the ring; the entering one replaces its
-        // slot. COUNT(col) never reads narrow or varlen value slots.
-        Val* old =
-            EmitRecord16(u, ring, u.And(u.Add(rel, start_delta), ring_mask));
-        Val* old_value = DescField(old, &WindowRingSlot::val);
-        Val* old_count = DescField(old, &WindowRingSlot::nn);
-        Val* entering = u.Add(rel, end_delta);
-        Val* row = u.LoadAt(u.ptr, row_ptrs, order_at(order, entering), 8);
-        Val* valid = u.Not(is_null(col, row));
-        Val* value = u.IfElse(
-            u.And(reads_value, valid), "wrr.lv",
-            [&]() -> Val* { return load8(u.i64, row, col.offset); },
-            [&]() -> Val* { return u.I64(0); });
-        Val* slot = EmitRecord16(u, ring, u.And(entering, ring_mask));
-        u.Store(value, FieldPtr(slot, &WindowRingSlot::val));
-        u.Store(u.Z64(valid), FieldPtr(slot, &WindowRingSlot::nn));
-        Val* cnt = u.Add(u.Sub(s[0], old_count), u.Z64(valid));
-        Val* sum = u.Add(u.Sub(s[1], u.b.CreateSExt(old_value, u.i128)),
-                         u.b.CreateSExt(value, u.i128));
-
-        Val* null = u.And(reads_value, u.Eq(cnt, u.I64(0)));
-        Val* bits = u.IfElse(
-            u.Or(null, u.Not(reads_value)), "wrr.agg",
-            [&]() -> Val* { return u.Sel(null, u.I64(0), cnt); },
+  const auto res = emit_bitmask_loop(
+      fn, rel_lo, rel_hi, out_nulls, u.I64(0),
+      {DescField(st, &State::win_lo), DescField(st, &State::win_hi),
+       DescField(st, &State::cnt), sum0},
+      "wrr", [&](Val* rel, const vector<Val*>& s) -> pair<Val*, vector<Val*>> {
+        Val* wlo = clamp_m(u.Add(rel, start_delta));
+        Val* whi = clamp_m(u.Add(u.Add(rel, end_delta), u.I64(1)));
+        BB* b_emp = u.BB(fn, "wrr.e");
+        BB* b_act = u.BB(fn, "wrr.a");
+        BB* b_j = u.BB(fn, "wrr.j");
+        CBr(u, u.Ult(wlo, whi), b_act, b_emp);
+        SetIP(u, b_emp);
+        Br(u, b_j);
+        SetIP(u, b_act);
+        Val* jump = u.Ult(s[1], wlo);
+        Val* lo0 = u.Sel(jump, wlo, s[0]);
+        Val* hi0 = u.Sel(jump, wlo, s[1]);
+        Val* cnt0 = u.Sel(jump, u.I64(0), s[2]);
+        Val* sm0 = u.Sel(jump, llvm::ConstantInt::get(u.i128, 0), s[3]);
+        const auto after_add = EmitLoopRegion<1U>(
+            fn, hi0, whi, {cnt0, sm0}, "wrr.add",
+            [&](Val* idx, const auto& a) -> vector<Val*> {
+              auto [valid, v] = read_col(idx);
+              return {u.Add(a[0], u.Z64(valid)),
+                      u.Add(a[1], u.b.CreateSExt(v, u.i128))};
+            },
+            /*nuw_step=*/true, /*disable_vec_unroll=*/true);
+        const auto after_sub = EmitLoopRegion<1U>(
+            fn, lo0, wlo, after_add, "wrr.sub",
+            [&](Val* idx, const auto& a) -> vector<Val*> {
+              auto [valid, v] = read_col(idx);
+              return {u.Sub(a[0], u.Z64(valid)),
+                      u.Sub(a[1], u.b.CreateSExt(v, u.i128))};
+            },
+            /*nuw_step=*/true, /*disable_vec_unroll=*/true);
+        Val* acnt = after_sub[0];
+        Val* asum = after_sub[1];
+        Val* anull = u.And(reads_value, u.Eq(acnt, u.I64(0)));
+        Val* abits = u.IfElse(
+            u.Or(anull, u.Not(reads_value)), "wrr.agg",
+            [&]() -> Val* { return u.Sel(anull, u.I64(0), acnt); },
             [&]() -> Val* {
-              Val* sum64 = u.b.CreateTrunc(sum, u.i64);
+              Val* sum64 = u.b.CreateTrunc(asum, u.i64);
               return u.IfElse(
                   u.Eq(kind, u.I64(1)), "wrr.sm",
                   [&]() -> Val* {
-                    require(u.Eq(u.b.CreateSExt(sum64, u.i128), sum));
+                    require(u.Eq(u.b.CreateSExt(sum64, u.i128), asum));
                     return sum64;
                   },
                   [&]() -> Val* {
-                    // AVG divides doubles only while the sum converts exactly.
                     const auto limit = [&](int64_t v) {
                       return llvm::ConstantInt::getSigned(u.i128, v);
                     };
                     require(u.And(
-                        u.b.CreateICmpSGE(sum, limit(-(int64_t{1} << 53))),
-                        u.b.CreateICmpSLE(sum, limit(int64_t{1} << 53))));
+                        u.b.CreateICmpSGE(asum, limit(-(int64_t{1} << 53))),
+                        u.b.CreateICmpSLE(asum, limit(int64_t{1} << 53))));
                     Ty* f64 = u.b.getDoubleTy();
                     return u.b.CreateBitCast(
                         u.b.CreateFDiv(u.b.CreateSIToFP(sum64, f64),
-                                       u.b.CreateSIToFP(cnt, f64)),
+                                       u.b.CreateSIToFP(acnt, f64)),
                         u.i64);
                   });
             });
-        Val* dst = order_at(order, rel);
-        u.StoreAt(u.i64, bits, out_bits, dst, 8);
-        u.StoreAt(u.i8, u.Z8(null), out_nulls, dst, 1);
-        return {cnt, sum};
-      },
-      /*nuw_step=*/true, /*disable_vec_unroll=*/true);
-  u.Store(res[0], FieldPtr(st, &State::cnt));
-  u.Store(u.b.CreateTrunc(res[1], u.i64), FieldPtr(st, &State::sum_lo));
-  u.Store(u.b.CreateTrunc(u.b.CreateLShr(res[1], 64), u.i64),
+        BB* b_act_end = u.b.GetInsertBlock();
+        Br(u, b_j);
+        SetIP(u, b_j);
+        Val* bits = u.Phi2(u.i64, u.I64(0), b_emp, abits, b_act_end);
+        Val* nl = u.Phi2(u.i1, reads_value, b_emp, anull, b_act_end);
+        Val* nlo = u.Phi2(u.i64, s[0], b_emp, wlo, b_act_end);
+        Val* nhi = u.Phi2(u.i64, s[1], b_emp, whi, b_act_end);
+        Val* ncnt = u.Phi2(u.i64, s[2], b_emp, acnt, b_act_end);
+        Val* nsum = u.Phi2(u.i128, s[3], b_emp, asum, b_act_end);
+        Val* dst = u.IfElse(
+            has_order, "wrr.o",
+            [&]() -> Val* { return order_at(order_p, rel); },
+            [&]() -> Val* { return rel; });
+        u.StoreAt(u.i64, bits, out_bits, dst, alignof(uint64_t), true);
+        return {nl, {nlo, nhi, ncnt, nsum}};
+      });
+  u.Store(res[0], FieldPtr(st, &State::win_lo));
+  u.Store(res[1], FieldPtr(st, &State::win_hi));
+  u.Store(res[2], FieldPtr(st, &State::cnt));
+  u.Store(u.b.CreateTrunc(res[3], u.i64), FieldPtr(st, &State::sum_lo));
+  u.Store(u.b.CreateTrunc(u.b.CreateLShr(res[3], 64), u.i64),
           FieldPtr(st, &State::sum_hi));
   Ret(u, u.I64(1));
   SetIP(u, bail);
   Ret(u, u.I64(0));
+  if (tier != jit_detail::JitCompileTier::kTierD) {
+    TagDisjointMemOps(fn, "tinylamb.win_rows",
+                      {{"desc", {darg}},
+                       {"state", {st}},
+                       {"in", {vals, nulls, order_p}},
+                       {"out_bits", {out_bits}},
+                       {"out_nulls", {out_nulls}}});
+  }
   return true;
 }
 
@@ -28613,7 +28722,7 @@ bool JitEncodedStage::Run(std::span<const EncodedColRuntime> cols,
 void JitWindowStage::ComputeBoundaryMask(const uint8_t* keys,
                                          const uint32_t* order, size_t n,
                                          size_t stride, size_t cmp_width,
-                                         uint8_t* out_mask) const noexcept {
+                                         uint64_t* out_mask) const noexcept {
   if (n == 0 || out_mask == nullptr) return;
 #ifdef TINYLAMB_HAS_LLVM
   if (cmp_width == 0 || (keys != nullptr && stride >= cmp_width)) {
@@ -28632,17 +28741,45 @@ void JitWindowStage::ComputeBoundaryMask(const uint8_t* keys,
     }
   }
 #endif
-  ComputeIndexedKeyBoundaryMask(keys, order, n, stride, cmp_width, out_mask);
+  if (n <= 64U) {
+    std::array<uint8_t, 64> tmp{};
+    ComputeIndexedKeyBoundaryMask(keys, order, n, stride, cmp_width,
+                                  tmp.data());
+    uint64_t w = 0;
+    for (size_t i = 0; i < n; ++i) {
+      if (tmp[i] != 0U) w |= (uint64_t{1} << i);
+    }
+    out_mask[0] = w;
+    return;
+  }
+  const size_t nwords = (n + 63U) / 64U;
+  if (cmp_width == 0) {
+    out_mask[0] = 1ULL;
+    std::fill_n(out_mask + 1, nwords - 1U, uint64_t{0});
+    return;
+  }
+  auto ptr = [&](size_t i) noexcept {
+    return keys + static_cast<size_t>(order != nullptr ? order[i] : i) * stride;
+  };
+  const uint8_t* prev = ptr(0);
+  for (size_t wb = 0; wb < n; wb += 64U) {
+    const size_t wlen = std::min<size_t>(64U, n - wb);
+    uint64_t w = (wb == 0U) ? 1ULL : 0ULL;
+    for (size_t b = (wb == 0U ? 1U : 0U); b < wlen; ++b) {
+      const uint8_t* cur = ptr(wb + b);
+      if (std::memcmp(prev, cur, cmp_width) != 0) w |= (uint64_t{1} << b);
+      prev = cur;
+    }
+    out_mask[wb >> 6U] = w;
+  }
 }
 
 void JitWindowStage::EvalRank(WindowRankMode mode, const uint32_t* order,
-                              const uint8_t* part_mask,
-                              const uint8_t* peer_mask, size_t lo, size_t hi,
+                              const uint64_t* part_mask,
+                              const uint64_t* peer_mask, size_t lo, size_t hi,
                               bool first_preinit, WindowRankState* state,
-                              int64_t* out_ints,
-                              uint8_t* out_nulls) const noexcept {
-  if (lo >= hi || order == nullptr || state == nullptr || out_ints == nullptr ||
-      out_nulls == nullptr) {
+                              int64_t* out_ints) const noexcept {
+  if (lo >= hi || order == nullptr || state == nullptr || out_ints == nullptr) {
     return;
   }
 #ifdef TINYLAMB_HAS_LLVM
@@ -28658,14 +28795,55 @@ void JitWindowStage::EvalRank(WindowRankMode mode, const uint32_t* order,
                            static_cast<uint64_t>(lo),
                            static_cast<uint64_t>(hi),
                            mf,
-                           out_ints,
-                           out_nulls};
+                           out_ints};
     CallJit(rank, &desc, static_cast<void*>(state));
     return;
   }
 #endif
-  EvalWindowRankTierC0(mode, order, part_mask, peer_mask, lo, hi, first_preinit,
-                       state, out_ints, out_nulls);
+  auto bit = [](const uint64_t* bm, size_t i) noexcept {
+    return bm != nullptr && ((bm[i >> 6U] >> (i & 63U)) & 1ULL) != 0ULL;
+  };
+  if (lo == 0U && hi <= 64U) {
+    bool small_ord = true;
+    for (size_t i = 0; i < hi; ++i) small_ord &= (order[i] < 64U);
+    if (small_ord) {
+      std::array<uint8_t, 64> tp{}, tpe{}, tn{};
+      for (size_t i = 0; i < hi; ++i) {
+        tp[i] = bit(part_mask, i) ? 1U : 0U;
+        tpe[i] = bit(peer_mask, i) ? 1U : 0U;
+      }
+      EvalWindowRankTierC0(mode, order,
+                           part_mask != nullptr ? tp.data() : nullptr,
+                           peer_mask != nullptr ? tpe.data() : nullptr, lo, hi,
+                           first_preinit, state, out_ints, tn.data());
+      return;
+    }
+  }
+  uint64_t base = state->base;
+  uint64_t head = state->head;
+  uint64_t dense = state->dense;
+  for (size_t i = lo; i < hi; ++i) {
+    const bool fresh = !(first_preinit && i == lo);
+    const bool is_part = fresh && bit(part_mask, i);
+    const bool is_peer = fresh && bit(peer_mask, i);
+    if (is_part) {
+      base = i;
+      head = i;
+      dense = 1;
+    } else if (is_peer) {
+      head = i;
+      ++dense;
+    }
+    const uint64_t val = mode == WindowRankMode::kRowNumber ? (i - base + 1U)
+                         : mode == WindowRankMode::kRank    ? (head - base + 1U)
+                         : mode == WindowRankMode::kDenseRank
+                             ? dense
+                             : state->whole_val;
+    out_ints[order[i]] = static_cast<int64_t>(val);
+  }
+  state->base = base;
+  state->head = head;
+  state->dense = dense;
 }
 
 void JitWindowStage::EvalNav(const uint8_t* const* row_ptrs,
@@ -28674,7 +28852,7 @@ void JitWindowStage::EvalNav(const uint8_t* const* row_ptrs,
                              size_t lo, size_t hi, size_t nav_offset,
                              bool is_lag, uint64_t default_bits,
                              bool default_null, uint64_t* out_bits,
-                             uint8_t* out_nulls) const noexcept {
+                             uint64_t* out_nulls) const noexcept {
   if (lo >= hi || row_ptrs == nullptr || order == nullptr ||
       out_bits == nullptr || out_nulls == nullptr) {
     return;
@@ -28703,104 +28881,158 @@ void JitWindowStage::EvalNav(const uint8_t* const* row_ptrs,
     return;
   }
 #endif
-  EvalWindowNavTierC0(row_ptrs, order, col_off, null_bit_idx, base, part_end,
-                      lo, hi, nav_offset, is_lag, default_bits, default_null,
-                      out_bits, out_nulls);
+  if (lo == 0U && hi <= 64U) {
+    bool small_ord = true;
+    for (size_t i = 0; i < hi; ++i) small_ord &= (order[i] < 64U);
+    if (small_ord) {
+      std::array<uint8_t, 64> tn{};
+      EvalWindowNavTierC0(row_ptrs, order, col_off, null_bit_idx, base,
+                          part_end, lo, hi, nav_offset, is_lag, default_bits,
+                          default_null, out_bits, tn.data());
+      uint64_t w = 0;
+      for (size_t i = 0; i < hi; ++i) {
+        if (tn[order[i]] != 0U) w |= (uint64_t{1} << i);
+      }
+      out_nulls[0] = w;
+      return;
+    }
+  }
+  const size_t nbyte = null_bit_idx >> 3U;
+  const uint8_t nmask = static_cast<uint8_t>(1U << (null_bit_idx & 7U));
+  const size_t count = hi - lo;
+  for (size_t wb = 0; wb < count; wb += 64U) {
+    const size_t wlen = std::min<size_t>(64U, count - wb);
+    uint64_t w = 0;
+    for (size_t b = 0; b < wlen; ++b) {
+      const size_t i = lo + wb + b;
+      const bool in_def =
+          is_lag ? (i - base < nav_offset) : (part_end - i <= nav_offset);
+      uint64_t bits = 0;
+      bool nl = false;
+      if (in_def) {
+        nl = default_null;
+        bits = nl ? 0ULL : default_bits;
+      } else {
+        const size_t si = is_lag ? (i - nav_offset) : (i + nav_offset);
+        const uint8_t* rp = row_ptrs[order[si]];
+        nl = (rp[nbyte] & nmask) != 0U;
+        if (!nl) std::memcpy(&bits, rp + col_off, sizeof(bits));
+      }
+      out_bits[order[i]] = bits;
+      if (nl) w |= (uint64_t{1} << b);
+    }
+    out_nulls[wb >> 6U] = w;
+  }
 }
 
 bool JitWindowStage::EvalFixedRowsInvertible(
-    WindowFixedRowsKind kind, const uint8_t* const* row_ptrs,
-    const uint32_t* order, size_t p_start, size_t m, size_t col_off,
-    size_t null_bit_idx, int64_t start_delta, int64_t end_delta, size_t rel_lo,
-    size_t rel_hi, WindowRingSlot* ring, size_t ring_mask,
-    WindowFixedRowsState* state, uint64_t* out_bits,
-    uint8_t* out_nulls) const noexcept {
-  if (rel_lo >= rel_hi || row_ptrs == nullptr || order == nullptr ||
-      state == nullptr || out_bits == nullptr || out_nulls == nullptr) {
+    WindowFixedRowsKind kind, const uint64_t* vals, const uint64_t* nulls,
+    const uint32_t* order_p, size_t m, int64_t start_delta, int64_t end_delta,
+    size_t rel_lo, size_t rel_hi, WindowFixedRowsState* state,
+    uint64_t* out_bits, uint64_t* out_nulls) const noexcept {
+  if (rel_lo >= rel_hi || state == nullptr || out_bits == nullptr ||
+      out_nulls == nullptr || m > UINT32_MAX ||
+      (kind != WindowFixedRowsKind::kCountCol && vals == nullptr)) {
     return true;
   }
+  const int64_t lim = static_cast<int64_t>(m) + 1;
+  const int64_t sd = std::clamp(start_delta, -lim, lim);
+  const int64_t ed = std::clamp(end_delta, -lim, lim);
 #ifdef TINYLAMB_HAS_LLVM
-  if (ring != nullptr && start_delta <= end_delta) {
-    const __int128 rlo128 = static_cast<__int128>(rel_lo);
-    const __int128 rhi128 = static_cast<__int128>(rel_hi);
-    const __int128 m128 = static_cast<__int128>(m);
-    const __int128 sd128 = static_cast<__int128>(start_delta);
-    const __int128 ed128 = static_cast<__int128>(end_delta);
-    __int128 ilo128 =
-        std::max(rel_lo == 0 ? __int128{1} : rlo128, __int128{1} - sd128);
-    if (ilo128 > rhi128) ilo128 = rhi128;
-    __int128 ihi128 = std::min(rhi128, m128 - ed128);
-    if (ihi128 < ilo128) ihi128 = ilo128;
-    const auto ilo = static_cast<size_t>(ilo128);
-    const auto ihi = static_cast<size_t>(ihi128);
-    if (rel_lo < ilo && !EvalWindowFixedRowsInvertibleTierC0(
-                            kind, row_ptrs, order, p_start, m, col_off,
-                            null_bit_idx, start_delta, end_delta, rel_lo, ilo,
-                            ring, ring_mask, state, out_bits, out_nulls)) {
-      return false;
-    }
-    const __int128 exp_wlo = ilo128 + sd128 - __int128{1};
-    const __int128 exp_whi = ilo128 + ed128;
-    const __int128 dlo128 = exp_wlo - ilo128;
-    const __int128 dhi128 = exp_whi - ilo128;
-    const bool fit =
-        ilo < ihi && static_cast<__int128>(state->win_lo) == exp_wlo &&
-        static_cast<__int128>(state->win_hi) == exp_whi &&
-        dlo128 >= INT32_MIN && dlo128 <= INT32_MAX && dhi128 >= INT32_MIN &&
-        dhi128 <= INT32_MAX && ring_mask <= 0xffffULL &&
-        col_off <= 0xffffffULL && null_bit_idx <= 0x7ffffULL &&
-        static_cast<uint64_t>(kind) <= 2ULL;
+  if (static_cast<uint64_t>(kind) <= 2ULL) {
     CompiledModPtr pin;
-    DescStateRetFn fixed_rows =
-        fit ? reinterpret_cast<DescStateRetFn>(
-                  AcquireWindowKernel(Kernel::kFixedRows, &pin))
-            : nullptr;
-    if (fit && fixed_rows != nullptr) {
-      pin->RecordExecution(ihi - ilo);
-      const uint64_t dpair =
-          static_cast<uint64_t>(
-              static_cast<uint32_t>(static_cast<int32_t>(dlo128))) |
-          (static_cast<uint64_t>(
-               static_cast<uint32_t>(static_cast<int32_t>(dhi128)))
-           << 32U);
-      const uint64_t meta =
-          (static_cast<uint64_t>(ring_mask) & 0xffffULL) |
-          ((static_cast<uint64_t>(col_off) & 0xffffffULL) << 16U) |
-          ((static_cast<uint64_t>(null_bit_idx) & 0x7ffffULL) << 40U) |
-          (static_cast<uint64_t>(kind) << 62U);
-      const WinFixedRowsDesc desc{row_ptrs,
-                                  order + p_start,
-                                  ring,
+    if (auto fixed_rows = reinterpret_cast<DescStateRetFn>(
+            AcquireWindowKernel(Kernel::kFixedRows, &pin))) {
+      pin->RecordExecution(rel_hi - rel_lo);
+      const WinFixedRowsDesc desc{vals,
+                                  nulls,
+                                  order_p,
                                   out_bits,
                                   out_nulls,
-                                  static_cast<uint64_t>(ilo),
-                                  static_cast<uint64_t>(ihi),
-                                  dpair,
-                                  meta};
-      if (CallJit(fixed_rows, &desc, static_cast<void*>(state)) == 0ULL) {
-        return false;
-      }
-      state->win_lo = static_cast<size_t>(ihi128 + sd128 - __int128{1});
-      state->win_hi = static_cast<size_t>(ihi128 + ed128);
-      if (ihi < rel_hi) {
-        return EvalWindowFixedRowsInvertibleTierC0(
-            kind, row_ptrs, order, p_start, m, col_off, null_bit_idx,
-            start_delta, end_delta, ihi, rel_hi, ring, ring_mask, state,
-            out_bits, out_nulls);
-      }
-      return true;
+                                  static_cast<uint64_t>(m),
+                                  static_cast<uint64_t>(rel_lo),
+                                  static_cast<uint64_t>(rel_hi),
+                                  sd,
+                                  ed,
+                                  static_cast<uint64_t>(kind)};
+      return CallJit(fixed_rows, &desc, static_cast<void*>(state)) != 0ULL;
     }
-    if (ilo < rel_hi) {
-      return EvalWindowFixedRowsInvertibleTierC0(
-          kind, row_ptrs, order, p_start, m, col_off, null_bit_idx, start_delta,
-          end_delta, ilo, rel_hi, ring, ring_mask, state, out_bits, out_nulls);
-    }
-    return true;
   }
 #endif
-  return EvalWindowFixedRowsInvertibleTierC0(
-      kind, row_ptrs, order, p_start, m, col_off, null_bit_idx, start_delta,
-      end_delta, rel_lo, rel_hi, ring, ring_mask, state, out_bits, out_nulls);
+  const bool reads_val = kind != WindowFixedRowsKind::kCountCol;
+  auto valid_at = [&](size_t idx) noexcept {
+    return nulls == nullptr ||
+           ((nulls[idx >> 6U] >> (idx & 63U)) & 1ULL) == 0ULL;
+  };
+  auto clamp_m = [&](int64_t x) noexcept -> size_t {
+    return x <= 0 ? 0U
+                  : (x >= static_cast<int64_t>(m) ? m : static_cast<size_t>(x));
+  };
+  size_t cur_lo = static_cast<size_t>(state->win_lo);
+  size_t cur_hi = static_cast<size_t>(state->win_hi);
+  int64_t cnt = state->cnt;
+  platform::Int128 sum = static_cast<platform::Int128>(
+      static_cast<platform::UInt128>(state->sum_lo) |
+      (static_cast<platform::UInt128>(state->sum_hi) << 64U));
+  const size_t count = rel_hi - rel_lo;
+  for (size_t wb = 0; wb < count; wb += 64U) {
+    const size_t wlen = std::min<size_t>(64U, count - wb);
+    uint64_t nword = 0;
+    for (size_t b = 0; b < wlen; ++b) {
+      const size_t rel = rel_lo + wb + b;
+      const size_t wlo = clamp_m(static_cast<int64_t>(rel) + sd);
+      const size_t whi = clamp_m(static_cast<int64_t>(rel) + ed + 1);
+      uint64_t bits = 0;
+      bool nl = reads_val;
+      if (wlo < whi) {
+        if (cur_hi < wlo) {
+          cur_lo = cur_hi = wlo;
+          cnt = 0;
+          sum = 0;
+        }
+        while (cur_hi < whi) {
+          if (valid_at(cur_hi)) {
+            ++cnt;
+            if (reads_val) sum += static_cast<int64_t>(vals[cur_hi]);
+          }
+          ++cur_hi;
+        }
+        while (cur_lo < wlo) {
+          if (valid_at(cur_lo)) {
+            --cnt;
+            if (reads_val) sum -= static_cast<int64_t>(vals[cur_lo]);
+          }
+          ++cur_lo;
+        }
+        nl = reads_val && cnt == 0;
+        if (!reads_val) {
+          bits = static_cast<uint64_t>(cnt);
+        } else if (!nl) {
+          if (kind == WindowFixedRowsKind::kSumInt) {
+            if (sum < INT64_MIN || sum > INT64_MAX) return false;
+            bits = static_cast<uint64_t>(static_cast<int64_t>(sum));
+          } else {
+            if (sum < -(int64_t{1} << 53) || sum > (int64_t{1} << 53)) {
+              return false;
+            }
+            bits = std::bit_cast<uint64_t>(
+                static_cast<double>(static_cast<int64_t>(sum)) /
+                static_cast<double>(cnt));
+          }
+        }
+      }
+      out_bits[order_p != nullptr ? order_p[rel] : rel] = bits;
+      if (nl) nword |= (uint64_t{1} << b);
+    }
+    out_nulls[wb >> 6U] = nword;
+  }
+  state->win_lo = cur_lo;
+  state->win_hi = cur_hi;
+  state->cnt = cnt;
+  const auto usum = static_cast<platform::UInt128>(sum);
+  state->sum_lo = static_cast<uint64_t>(usum);
+  state->sum_hi = static_cast<uint64_t>(usum >> 64U);
+  return true;
 }
 
 size_t JitDefaultThresholdRows() noexcept {

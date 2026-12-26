@@ -188,7 +188,7 @@ class TupleCollectionSource final : public PipelineSource {
       ValueType type{};
       std::vector<int64_t> ints;
       std::vector<double> dbls;
-      std::vector<uint8_t> nulls;
+      std::vector<uint64_t> nulls;
     };
     QueryMemoryGrant::LocalBatchCache charge;
     std::vector<Column> columns;

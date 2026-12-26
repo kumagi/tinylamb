@@ -5974,7 +5974,7 @@ TEST(PipelineP3bTest, F5CompiledWindowInvertibleDabaAndFusedQualifyProject) {
   TupleCollectionSource::WindowColumns::Column rn_col;
   rn_col.type = ValueType::kInt64;
   rn_col.ints.resize(kRows);
-  rn_col.nulls.assign(kRows, 0);
+  rn_col.nulls.assign((kRows + 63U) / 64U, 0);
   for (size_t i = 0; i < kRows; ++i) {
     rn_col.ints[i] = static_cast<int64_t>((i % 25U) + 1U);
   }

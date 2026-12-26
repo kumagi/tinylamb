@@ -2350,7 +2350,8 @@ StatusOr<TileColumnView> BuildWindowTileColumn(
     size_t expected_total_rows, size_t base, std::span<const uint32_t> rel_sel,
     bool all_rows, uint32_t out_rows, TileArena& arena) {
   const bool is_dbl = result.type == ValueType::kDouble;
-  if (result.nulls.size() != expected_total_rows ||
+  const size_t expected_words = (expected_total_rows + 63U) / 64U;
+  if (result.nulls.size() != expected_words ||
       (is_dbl ? result.dbls.size() : result.ints.size()) !=
           expected_total_rows) {
     return Status::kInvalidArgument;
@@ -2363,6 +2364,10 @@ StatusOr<TileColumnView> BuildWindowTileColumn(
                                                /*may_have_nulls=*/true, opts));
   uint64_t* bm = writer.NullBitmap();
   uint32_t null_cnt = 0;
+  const uint64_t* src_nulls = result.nulls.data();
+  auto is_null_at = [src_nulls](size_t idx) noexcept {
+    return ((src_nulls[idx >> 6U] >> (idx & 63U)) & 1ULL) != 0ULL;
+  };
   if (all_rows) {
     if (is_dbl) {
       std::memcpy(writer.Data(), result.dbls.data() + base,
@@ -2371,22 +2376,33 @@ StatusOr<TileColumnView> BuildWindowTileColumn(
       std::memcpy(writer.Data(), result.ints.data() + base,
                   static_cast<size_t>(out_rows) * sizeof(int64_t));
     }
-    const uint8_t* nulls = result.nulls.data() + base;
-    for (uint32_t i = 0; i < out_rows; ++i) {
-      if (nulls[i] != 0U) {
-        tile_detail::SetNullBit(bm, i);
-        ++null_cnt;
+    if ((base & 63U) == 0U && out_rows > 0U) {
+      const size_t w0 = base >> 6U;
+      const size_t nwords = (static_cast<size_t>(out_rows) + 63U) / 64U;
+      std::memcpy(bm, src_nulls + w0, nwords * sizeof(uint64_t));
+      const unsigned tail = out_rows & 63U;
+      if (tail != 0U) {
+        bm[nwords - 1U] &= (uint64_t{1} << tail) - 1ULL;
+      }
+      for (size_t wi = 0; wi < nwords; ++wi) {
+        null_cnt += static_cast<uint32_t>(std::popcount(bm[wi]));
+      }
+    } else {
+      for (uint32_t i = 0; i < out_rows; ++i) {
+        if (is_null_at(base + i)) {
+          tile_detail::SetNullBit(bm, i);
+          ++null_cnt;
+        }
       }
     }
   } else {
-    const uint8_t* nulls = result.nulls.data() + base;
     if (is_dbl) {
       auto* dst = static_cast<double*>(writer.Data());
       const double* src = result.dbls.data() + base;
       for (uint32_t i = 0; i < out_rows; ++i) {
         const uint32_t r = rel_sel[i];
         dst[i] = src[r];
-        if (nulls[r] != 0U) {
+        if (is_null_at(base + r)) {
           tile_detail::SetNullBit(bm, i);
           ++null_cnt;
         }
@@ -2397,7 +2413,7 @@ StatusOr<TileColumnView> BuildWindowTileColumn(
       for (uint32_t i = 0; i < out_rows; ++i) {
         const uint32_t r = rel_sel[i];
         dst[i] = src[r];
-        if (nulls[r] != 0U) {
+        if (is_null_at(base + r)) {
           tile_detail::SetNullBit(bm, i);
           ++null_cnt;
         }
