@@ -598,6 +598,12 @@ class ParallelTableScanSource final : public PipelineSource {
       std::vector<uint32_t>* out_sel) const {
     return TryFilterLSTableBlockSimple(block, r0, take, out_sel);
   }
+  [[nodiscard]] static Status GatherTileThroughScanWriterForTest(
+      const Schema& schema, const TileView& src, std::span<const uint32_t> sel,
+      TileArena& arena, TileView* out);
+  [[nodiscard]] Status FilterTileRowsForTest(
+      PipelineContext* ctx, const TileView& tile,
+      std::vector<uint32_t>* out_sel) const;
 
  private:
   struct IntRuntimeFilterEntry {

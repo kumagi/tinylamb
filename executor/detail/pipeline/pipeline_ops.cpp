@@ -4942,6 +4942,9 @@ struct ParallelTableScanSource::ScanTileWriter {
     Collation collation{Collation::kNone};
     bool is_bool{false};
     bool is_unsigned{false};
+    bool is_heterogeneous{false};
+    bool has_mixed_collation{false};
+    bool is_json{false};
     bool want_zone{false};
     uint32_t null_count{0};
     TileColumnWriter writer;
@@ -5096,6 +5099,51 @@ struct ParallelTableScanSource::ScanTileWriter {
       }
     }
     c.writer = std::move(w);
+    return Status::kSuccess;
+  }
+
+  [[nodiscard]] Status EnsureBoxedWriter(Col& c, const TileColumnView& scol) {
+    c.is_heterogeneous |= scol.is_heterogeneous;
+    c.has_mixed_collation |= scol.has_mixed_collation;
+    c.is_json |= scol.is_json;
+    c.want_zone = false;
+    c.zone = nullptr;
+    if (c.phys_type.kind == PhysTypeKind::kBoxedValue) {
+      return EnsureWriter(c);
+    }
+    const PhysType boxed_pt{.kind = PhysTypeKind::kBoxedValue,
+                            .is_unsigned = c.is_unsigned};
+    const bool has_prior =
+        rows_ > 0 &&
+        (c.writer.Active() || c.dict != nullptr || c.dict_slices != nullptr ||
+         c.rle_count > 0 || c.has_for_bp);
+    if (!has_prior) {
+      c.phys_type = boxed_pt;
+      return EnsureWriter(c);
+    }
+    RETURN_IF_FAIL(EnsureWriter(c));
+    const TileColumnView prev = c.writer.Commit(rows_, c.null_count);
+    TileColumnWriter::Options opts;
+    opts.collation = c.collation;
+    opts.is_bool = c.is_bool;
+    opts.zero_null_bitmap = true;
+    ASSIGN_OR_RETURN(
+        TileColumnWriter, boxed,
+        TileColumnWriter::BeginFlat(*arena_, c.type, boxed_pt, cap_,
+                                    /*may_have_nulls=*/true, opts));
+    Value* dst = boxed.DataAs<Value>();
+    uint64_t* dst_bm = boxed.NullBitmap();
+    const bool prev_has_nulls = prev.HasNulls();
+    for (uint32_t r = 0; r < rows_; ++r) {
+      if (prev_has_nulls && prev.IsNullPhysical(r)) {
+        tile_detail::SetNullBit(dst_bm, r);
+        dst[r] = Value{};
+      } else {
+        dst[r] = prev.ValueAtPhysical(r);
+      }
+    }
+    c.phys_type = boxed_pt;
+    c.writer = std::move(boxed);
     return Status::kSuccess;
   }
 
@@ -5542,11 +5590,31 @@ struct ParallelTableScanSource::ScanTileWriter {
     for (size_t dc = 0; dc < cols_.size(); ++dc) {
       const size_t sc = slots.empty() ? dc : slots[dc];
       const TileColumnView& scol = src.Col(sc);
-      if (scol.logical_type == ValueType::kNull || scol.IsAllNull()) {
+      if ((scol.logical_type == ValueType::kNull && !scol.is_heterogeneous) ||
+          scol.IsAllNull()) {
         RETURN_IF_FAIL(AppendNulls(dc, n));
         continue;
       }
       Col& c = cols_[dc];
+      if (scol.is_heterogeneous ||
+          scol.phys_type.kind == PhysTypeKind::kBoxedValue ||
+          c.phys_type.kind == PhysTypeKind::kBoxedValue) {
+        RETURN_IF_FAIL(EnsureBoxedWriter(c, scol));
+        uint64_t* bm = c.writer.NullBitmap();
+        Value* dst = c.writer.DataAs<Value>() + rows_;
+        const bool has_nulls = scol.HasNulls();
+        for (uint32_t i = 0; i < n; ++i) {
+          const uint32_t pr = src.MapRow(sel[i]);
+          if (pr == kNullRowIndex || (has_nulls && scol.IsNullPhysical(pr))) {
+            tile_detail::SetNullBit(bm, rows_ + i);
+            dst[i] = Value{};
+            ++c.null_count;
+          } else {
+            dst[i] = scol.ValueAtPhysical(pr);
+          }
+        }
+        continue;
+      }
       if (c.phys_type.kind == PhysTypeKind::kSlice16 &&
           scol.encoding == TileEncoding::kDict &&
           scol.phys_type.kind == PhysTypeKind::kSlice16 &&
@@ -5835,7 +5903,11 @@ struct ParallelTableScanSource::ScanTileWriter {
         view.is_bool = c.is_bool;
         out_cols.push_back(view);
       } else {
-        out_cols.push_back(c.writer.Commit(rows_, c.null_count));
+        TileColumnView view = c.writer.Commit(rows_, c.null_count);
+        view.is_heterogeneous = c.is_heterogeneous;
+        view.has_mixed_collation = c.has_mixed_collation;
+        view.is_json = c.is_json;
+        out_cols.push_back(view);
       }
       any_zm |= (c.zone != nullptr);
       zms.push_back(c.zone);
@@ -6242,7 +6314,8 @@ Status ParallelTableScanSource::FilterTileRows(PipelineContext* ctx,
         continue;
       }
       const TileColumnView& col = tile.Col(rf.output_col);
-      if (col.logical_type == ValueType::kNull || col.IsAllNull()) {
+      if ((col.logical_type == ValueType::kNull && !col.is_heterogeneous) ||
+          col.IsAllNull()) {
         rf.group->RecordRejected(w->filter_sel.size());
         w->filter_sel.clear();
         return;
@@ -6325,7 +6398,8 @@ Status ParallelTableScanSource::FilterTileRows(PipelineContext* ctx,
         continue;
       }
       const TileColumnView& col = tile.Col(vf.output_col);
-      if (col.logical_type == ValueType::kNull || col.IsAllNull()) {
+      if ((col.logical_type == ValueType::kNull && !col.is_heterogeneous) ||
+          col.IsAllNull()) {
         vf.group->RecordRejected(w->filter_sel.size());
         w->filter_sel.clear();
         return;
@@ -9953,6 +10027,27 @@ Status ParallelTableScanSource::BuildPinnedVarcharSlicesForTest(
     const uint64_t* null_bm, TileArena& arena, StringSlice** slices_out) {
   return BuildValidatedPinnedVarcharSlices(chunk, fallback_dict, r0, take,
                                            null_bm, arena, slices_out);
+}
+
+Status ParallelTableScanSource::GatherTileThroughScanWriterForTest(
+    const Schema& schema, const TileView& src, std::span<const uint32_t> sel,
+    TileArena& arena, TileView* out) {
+  ScanTileWriter writer;
+  const auto cap = static_cast<uint32_t>(std::max<size_t>(sel.size(), 1));
+  writer.Init(arena, schema, cap, /*keep_positions=*/false);
+  RETURN_IF_FAIL(writer.AppendGatherFromTile(src, sel, {}));
+  return writer.Finish(out);
+}
+
+Status ParallelTableScanSource::FilterTileRowsForTest(
+    PipelineContext* ctx, const TileView& tile,
+    std::vector<uint32_t>* out_sel) const {
+  WorkerState w;
+  RETURN_IF_FAIL(FilterTileRows(ctx, tile, &w));
+  if (out_sel != nullptr) {
+    *out_sel = std::move(w.filter_sel);
+  }
+  return Status::kSuccess;
 }
 
 StatusOr<bool> ParallelTableScanSource::NextTileTlcsPinFast(

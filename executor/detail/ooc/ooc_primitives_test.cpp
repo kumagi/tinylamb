@@ -6516,4 +6516,39 @@ TEST(OocTilePrimitivesTest, AdjacentDistinctFoldsNestedCaseInsensitivePeers) {
   }
 }
 
+TEST(OocTilePrimitivesTest,
+     AppendGatherPreservesHeterogeneousNullLogicalTypeColumn) {
+  TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+  ASSIGN_OR_ASSERT_FAIL(
+      TileColumnWriter, w,
+      TileColumnWriter::BeginFlat(
+          arena, ValueType::kNull, PhysType{.kind = PhysTypeKind::kBoxedValue},
+          3, /*may_have_nulls=*/true,
+          TileColumnWriter::Options{.zero_null_bitmap = true}));
+  Value* vals = w.DataAs<Value>();
+  tile_detail::SetNullBit(w.NullBitmap(), 0);
+  vals[0] = Value{};
+  vals[1] = Value(int64_t{42});
+  vals[2] = Value("kept");
+  TileColumnView col = w.Commit(3, /*known_null_count=*/1);
+  col.logical_type = ValueType::kNull;
+  col.is_heterogeneous = true;
+  ASSERT_FALSE(col.IsAllNull());
+  TileView src;
+  src.SetColumns(3, {col});
+
+  TileBuilder builder;
+  builder.ResetUntyped(arena, 1, 3);
+  const std::array<uint32_t, 3> rows = {0, 1, 2};
+  ASSERT_SUCCESS(builder.AppendGather(src, rows, std::nullopt, true));
+  TileView out;
+  ASSERT_SUCCESS(builder.Finish(&out));
+
+  ASSERT_EQ(out.Size(), 3U);
+  EXPECT_TRUE(out.RowAt(0)[0].IsNull());
+  EXPECT_EQ(out.RowAt(1)[0], Value(int64_t{42}));
+  EXPECT_EQ(out.RowAt(2)[0], Value("kept"));
+  EXPECT_TRUE(out.Col(0).is_heterogeneous);
+}
+
 }  // namespace tinylamb

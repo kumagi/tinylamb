@@ -8953,5 +8953,75 @@ TEST(PipelineP3aTest, CompactAggTrimsUnusedSumReservationsUnder8TPressure) {
   EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
 }
 
+TEST(PipelineP3aTest,
+     ScanTileWriterAndRuntimeFiltersPreserveHeterogeneousNullLogicalType) {
+  TileArena arena = MakePipelineWireArena();
+  ASSIGN_OR_ASSERT_FAIL(
+      TileColumnWriter, w,
+      TileColumnWriter::BeginFlat(
+          arena, ValueType::kNull, PhysType{.kind = PhysTypeKind::kBoxedValue},
+          3, /*may_have_nulls=*/true,
+          TileColumnWriter::Options{.zero_null_bitmap = true}));
+  Value* vals = w.DataAs<Value>();
+  tile_detail::SetNullBit(w.NullBitmap(), 0);
+  vals[0] = Value{};
+  vals[1] = Value(int64_t{7});
+  vals[2] = Value("kept");
+  TileColumnView col = w.Commit(3, /*known_null_count=*/1);
+  col.logical_type = ValueType::kNull;
+  col.is_heterogeneous = true;
+  ASSERT_FALSE(col.IsAllNull());
+  TileView src;
+  src.SetColumns(3, {col});
+
+  const Schema sc_int("het_scan_i", {Column("c", ValueType::kInt64)});
+  const Schema sc_str("het_scan_s", {Column("c", ValueType::kVarChar)});
+  TileView gathered;
+  const std::array<uint32_t, 3> sel = {0, 1, 2};
+  ASSERT_SUCCESS(ParallelTableScanSource::GatherTileThroughScanWriterForTest(
+      sc_str, src, sel, arena, &gathered));
+  ASSERT_EQ(gathered.Size(), 3U);
+  EXPECT_TRUE(gathered.RowAt(0)[0].IsNull());
+  EXPECT_EQ(gathered.RowAt(1)[0], Value(int64_t{7}));
+  EXPECT_EQ(gathered.RowAt(2)[0], Value("kept"));
+  EXPECT_TRUE(gathered.Col(0).is_heterogeneous);
+
+  const std::string db_name = "het_rf_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  {
+    TransactionContext tx = db->BeginContext();
+    ASSERT_SUCCESS(db->CreateTable(tx, sc_int).GetStatus());
+    ASSERT_SUCCESS(db->CreateTable(tx, sc_str).GetStatus());
+    ASSERT_SUCCESS(tx.PreCommit());
+  }
+  TransactionContext ro = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl_int, db->GetTable(ro, "het_scan_i"));
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl_str, db->GetTable(ro, "het_scan_s"));
+  PipelineContext ctx(&ro, QueryMemoryGrant{});
+
+  // Int runtime filter must not treat heterogeneous kNull as all-NULL.
+  {
+    ParallelTableScanSource scan(&tbl_int, sc_int);
+    auto int_rf = RuntimeFilterBuilder::FromKeys({99});
+    ASSERT_TRUE(scan.AttachRuntimeFilter(int_rf, 0, ValueType::kInt64));
+    std::vector<uint32_t> kept;
+    ASSERT_SUCCESS(scan.FilterTileRowsForTest(&ctx, src, &kept));
+    EXPECT_EQ(kept, (std::vector<uint32_t>{0, 1, 2}));
+  }
+
+  // VarChar runtime filter must not treat heterogeneous kNull as all-NULL.
+  {
+    ParallelTableScanSource scan(&tbl_str, sc_str);
+    StringRuntimeFilterBuilder str_builder;
+    str_builder.Observe("other");
+    auto str_rf = str_builder.Build();
+    ASSERT_TRUE(scan.AttachRuntimeFilter(str_rf, 0, ValueType::kVarChar));
+    std::vector<uint32_t> kept;
+    ASSERT_SUCCESS(scan.FilterTileRowsForTest(&ctx, src, &kept));
+    EXPECT_EQ(kept, (std::vector<uint32_t>{0, 1, 2}));
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb
