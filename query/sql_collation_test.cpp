@@ -1840,6 +1840,67 @@ TEST_F(SqlCollationTest, NanStructFieldsAreUnordered) {
   }
 }
 
+// Whether a build row is explicit binary or untagged decides if an und:ci probe
+// conflicts, not which of the two comes first.
+TEST_F(SqlCollationTest, ExistenceJoinsIgnoreTheOrderOfMixedBuildTags) {
+  {
+    TransactionContext ctx = Begin();
+    RunSql(ctx, database(), "CREATE TABLE b_mix (id INT64, k STRING);");
+    // Enough repeats for the parallel build to split them.
+    RunSql(ctx, database(),
+           "INSERT INTO b_mix SELECT i, IF(i <= 2 OR MOD(i, 3) = 0, 'a', "
+           "CONCAT('k', CAST(i AS STRING))) "
+           "FROM UNNEST(GENERATE_ARRAY(1, 5000)) AS i;");
+    for (const std::string type : {"und:ci", "binary"}) {
+      const std::string name = type == "binary" ? "p_bin" : "p_ci";
+      RunSql(ctx, database(),
+             "CREATE TABLE " + name + " (id INT64, k STRING COLLATE '" + type +
+                 "');");
+      RunSql(ctx, database(),
+             "INSERT INTO " + name + " VALUES (1, 'a'), (2, 'zz');");
+    }
+    RunSql(ctx, database(), "CREATE TABLE p_none (id INT64, k STRING);");
+    RunSql(ctx, database(), "INSERT INTO p_none VALUES (1, 'a'), (2, 'zz');");
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  ForResidentAndSpillThreads([&] {
+    // One tagged row: the first or the last of its key.
+    for (const std::string tagged : {"1", "4998"}) {
+      for (const auto& [tag, conflicts] :
+           {std::pair{"binary", "p_ci"}, {"und:ci", "p_bin"}}) {
+        for (const std::string open : {"", "STRUCT("}) {
+          const std::string close = open.empty() ? "" : " AS c)";
+          const std::string with =
+              "WITH bm AS (SELECT id, " + open + "IF(id = " + tagged +
+              ", COLLATE(k, '" + tag + "'), k)" + close + " AS k FROM b_mix) ";
+          for (const std::string probe : {"p_ci", "p_bin", "p_none"}) {
+            const std::string from = "SELECT id FROM (SELECT id, " + open +
+                                     "k" + close + " AS k FROM " + probe +
+                                     ") p WHERE ";
+            for (const auto& [where, want] :
+                 std::vector<std::pair<std::string, std::vector<int64_t>>>{
+                     {"k IN (SELECT k FROM bm)", {1}},
+                     {"k IN (SELECT k FROM bm) OR id < 0", {1}},
+                     {"k NOT IN (SELECT k FROM bm)", {2}},
+                     {"EXISTS (SELECT 1 FROM bm WHERE bm.k = p.k)", {1}},
+                     {"NOT EXISTS (SELECT 1 FROM bm WHERE bm.k = p.k)", {2}}}) {
+              const std::string sql = with + from + where + " ORDER BY id;";
+              SCOPED_TRACE(sql);
+              TransactionContext ctx = Begin();
+              if (probe == conflicts) {
+                EXPECT_EQ(SqlStatus(ctx, database(), sql).GetCode(),
+                          StatusCode::kInvalidArgument);
+              } else {
+                EXPECT_EQ(IntColumn(RunSql(ctx, database(), sql), 0), want);
+              }
+            }
+          }
+        }
+      }
+    }
+  });
+}
+
 // Seeking a byte-ordered index with an und:ci key reads all of it once per
 // probe row, so such a join hashes even when the derived table hides the key.
 TEST_F(SqlCollationTest, HiddenCaseInsensitiveKeysHashInsteadOfSeeking) {

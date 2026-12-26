@@ -1466,6 +1466,48 @@ void AppendKeyFoldTags(const Value& v,  // NOLINT(misc-no-recursion)
   }
 }
 
+// True when some text in `v` names its collation.
+bool HoldsCollatedText(const Value& v) {  // NOLINT(misc-no-recursion)
+  if (v.type == ValueType::kArray) {
+    return std::ranges::any_of(v.ArrayElements(), HoldsCollatedText);
+  }
+  if (v.type == ValueType::kStruct) {
+    return std::ranges::any_of(v.StructFields(), [](const auto& field) {
+      return HoldsCollatedText(field.second);
+    });
+  }
+  return CollationOf(v) != Collation::kNone;
+}
+
+// True when AppendKeyFoldTags would append the same bytes for both values.
+bool SameKeyFoldTags(const Value& a,  // NOLINT(misc-no-recursion)
+                     const Value& b) {
+  const auto holds_text = [](const Value& v) {
+    return v.type == ValueType::kVarChar || v.type == ValueType::kArray ||
+           v.type == ValueType::kStruct;
+  };
+  if (a.type != b.type) {
+    return !holds_text(a) && !holds_text(b);
+  }
+  if (a.type == ValueType::kVarChar) {
+    return a.Collation() == b.Collation();
+  }
+  if (a.type == ValueType::kArray) {
+    return std::ranges::equal(a.ArrayElements(), b.ArrayElements(),
+                              SameKeyFoldTags);
+  }
+  return a.type != ValueType::kStruct ||
+         std::ranges::equal(a.StructFields(), b.StructFields(),
+                            [](const auto& x, const auto& y) {
+                              return SameKeyFoldTags(x.second, y.second);
+                            });
+}
+
+// True when some key column compares under und:ci.
+bool AnyKeyFolds(const std::vector<uint8_t>& key_ci) noexcept {
+  return std::ranges::any_of(key_ci, [](uint8_t ci) { return ci != 0; });
+}
+
 bool KeyMayHoldText(const Row& row, const Slots& cols) noexcept {
   return std::ranges::any_of(cols, [&](slot_t c) {
     return c < row.Count() && (row[c].type == ValueType::kVarChar ||
@@ -1493,6 +1535,34 @@ struct BuildIdEmitter {
     return raw_ids ? static_cast<uint32_t>(bi) : sdim->IdForBuildRow(bi);
   }
 };
+
+// An existence probe stops at its first match, but whether it matches or
+// conflicts must not depend on the order of the build rows: a tagged probe
+// value also looks at the other keys sharing its folded bytes. The index keeps
+// one of each (IsDuplicateExistenceKey) unless a residual tells rows apart.
+Status CheckRestOfChain(const Spec& spec, const PipelineJoinHashIndex& index,
+                        const std::vector<Row>& build_rows,
+                        const std::vector<uint8_t>* key_ci,
+                        const TileView* build_tile, size_t entry,
+                        const Row& probe_row) {
+  if (entry == kNil || key_ci == nullptr || spec.build_left ||
+      spec.residual_predicate || !AnyKeyFolds(*key_ci) ||
+      std::ranges::none_of(ProbeCols(spec), [&](slot_t c) {
+        return c < probe_row.Count() && HoldsCollatedText(probe_row[c]);
+      })) {
+    return Status::kSuccess;
+  }
+  for (; entry != kNil; entry = index.ChainNext(entry)) {
+    const size_t bi = index.RowIndex(entry);
+    RETURN_IF_FAIL(FoldedKeysMatch(
+                       spec, key_ci,
+                       build_tile ? build_tile->RowAt(static_cast<uint32_t>(bi))
+                                  : build_rows[bi],
+                       probe_row)
+                       .GetStatus());
+  }
+  return Status::kSuccess;
+}
 
 Status StepActiveProbeRow(const OocHashJoinSpec& spec,
                           const PipelineJoinHashIndex& index,
@@ -1551,6 +1621,11 @@ Status StepActiveProbeRow(const OocHashJoinSpec& spec,
          (chunked_skew_mode && TestBit(probe_matched_bits, state->gidx)))) {
       return StatusError(StatusCode::kInvalidArgument,
                          "HashJoin single join matched more than one row");
+    }
+    if (exist || spec.kind == JoinKind::kMark) {
+      RETURN_IF_FAIL(CheckRestOfChain(spec, index, build_rows, facts.key_ci,
+                                      build_tile, state->next_entry,
+                                      state->row));
     }
     state->matched_any = true;
     if (build_matched != nullptr && !build_matched->empty()) {
@@ -5714,13 +5789,50 @@ Status BuildHashIndexWithCallback(const Ctx* ctx, const JoinSide& s,
   return Status::kSuccess;
 }
 
+// An existence join only asks whether some build key matches, so one row per
+// key is enough. Keys that share index bytes under different tags are not
+// duplicates: explicit binary conflicts with und:ci probes, untagged does not.
+bool IsDuplicateExistenceKey(const JoinSide& s, const ExtractedJoinKey& k,
+                             std::string_view bytes, const Row& row) {
+  constexpr size_t kMaxChainSteps = 16;
+  const auto& bcols = BuildCols(s.spec);
+  const bool folds = AnyKeyFolds(*s.ci);
+  size_t entry = s.idx->Find(k.hash, k.int_key, bytes);
+  if (s.mode == KeyMode::kInt64) {
+    return entry != kNil;
+  }
+  for (size_t step = 0; entry != kNil && step < kMaxChainSteps; ++step) {
+    const Row& seen = s.rows[s.idx->RowIndex(entry)];
+    const bool same = std::ranges::all_of(bcols, [&](slot_t c) {
+      if (!SameKeyFoldTags(seen[c], row[c])) {
+        return false;
+      }
+      if (!folds) {
+        return true;
+      }
+      // Alike tags cannot conflict, so only a mismatch is left to look for.
+      const StatusOr<bool> match = FoldedKeyPartMatches(seen[c], row[c]);
+      return match.HasValue() && match.Value();
+    });
+    if (same) {
+      return true;
+    }
+    entry = s.idx->ChainNext(entry);
+  }
+  return false;
+}
+
 Status BuildHashIndexFromRows(const Ctx* ctx, const JoinSide& s,
                               std::string* scratch, uint64_t mask = 4095U) {
+  // Folded keys keep every tag in one chain, which an existence probe reads to
+  // the end (CheckRestOfChain); duplicates must not make it long.
+  const bool dedup = s.mode == KeyMode::kBytes && AnyKeyFolds(*s.ci) &&
+                     IsExistenceDedupEligible(s.spec);
   return BuildHashIndexWithCallback(
       ctx, s, scratch,
-      [&](size_t idx, const Row& /*r*/, const ExtractedJoinKey& k,
+      [&](size_t idx, const Row& row, const ExtractedJoinKey& k,
           std::string_view bk) {
-        if (k.valid) {
+        if (k.valid && !(dedup && IsDuplicateExistenceKey(s, k, bk, row))) {
           s.idx->Insert(k.hash, k.int_key, bk, idx);
         }
       },
@@ -10683,37 +10795,15 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
       rf_builder.Reserve(jc.build_rows.size());
     }
     uint64_t dedup_dropped = 0;
-    // Rows that share folded bytes are duplicates only if they also fold alike.
-    const bool any_ci = std::ranges::any_of(jc.build_key_ci,
-                                            [](uint8_t ci) { return ci != 0; });
-    const auto same_fold_tags = [&](const Row& a, const Row& b) {
-      if (!any_ci) {
-        return true;
-      }
-      std::string a_tags, b_tags;
-      for (const slot_t c : bcols) {
-        AppendKeyFoldTags(a[c], &a_tags);
-        AppendKeyFoldTags(b[c], &b_tags);
-      }
-      // Alike tags cannot conflict, so only a mismatch is left to look for.
-      return a_tags == b_tags && std::ranges::all_of(bcols, [&](slot_t c) {
-               const StatusOr<bool> same = FoldedKeyPartMatches(a[c], b[c]);
-               return same.HasValue() && same.Value();
-             });
-    };
+    const JoinSide side = SideOf(jc);
     RETURN_IF_FAIL(BuildHashIndexWithCallback(
-        ctx, SideOf(jc), &key_scratch_,
+        ctx, side, &key_scratch_,
         [&](size_t idx, const Row& row, const ExtractedJoinKey& k,
             std::string_view bk) {
           if (k.valid) {
-            if (dedup_existence) {
-              const size_t seen = jc.hash_index.Find(k.hash, k.int_key, bk);
-              if (seen != kNil &&
-                  same_fold_tags(jc.build_rows[jc.hash_index.RowIndex(seen)],
-                                 row)) {
-                ++dedup_dropped;
-                return;
-              }
+            if (dedup_existence && IsDuplicateExistenceKey(side, k, bk, row)) {
+              ++dedup_dropped;
+              return;
             }
             if (small_rf && jc.hash_index.Find(k.hash, k.int_key, bk) == kNil) {
               ++small_distinct;
