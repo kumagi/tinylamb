@@ -1681,8 +1681,25 @@ entry:
         "in_range_detected": 0,
         "pow2_hints": 0,
     }
+    dec64_simd_ss = (
+        "define i64 @tinylamb_scalar_stage(<8 x i64> %a, <8 x i64> %b) {\n"
+        "dec.mulsc.ok:\n"
+        "  %p = mul <8 x i64> %a, %b\n"
+        "  ret i64 0\n"
+        "}\n"
+    )
+    dec64_plus_int_ovf_ss = (
+        "define i64 @tinylamb_scalar_stage(i64 %a, i64 %b) {\n"
+        "dec.lit.ok:\n"
+        "  %p = call {i64, i1} @llvm.smul.with.overflow.i64(i64 %a, i64 %b)\n"
+        "  ret i64 0\n"
+        "}\n"
+    )
     c_enc_trivial = _run_case(trivial_ss, True, zero_fire_nonzero_facts)
     c_enc_i128 = _run_case(i128_decl_comment_ss, True, zero_fire_nonzero_facts)
+    c_enc_dec64 = _run_case(dec64_simd_ss, True, zero_fire_nonzero_facts)
+    c_enc_dec64_ovf = _run_case(
+        dec64_plus_int_ovf_ss, True, zero_fire_nonzero_facts)
     c_enc_all_zero = _run_case(trivial_ss, True, all_zero)
     c_enc_arith = _run_case(arith_ss, True, zero_fire_nonzero_facts)
     c_no_enc = _run_case(trivial_ss, False, zero_fire_nonzero_facts)
@@ -1691,6 +1708,8 @@ entry:
 
     f_trivial, n_trivial = jg.evaluate_gate("G5", {"sql": c_enc_trivial}, me_ok)
     f_i128, n_i128 = jg.evaluate_gate("G5", {"sql": c_enc_i128}, me_ok)
+    f_dec64, n_dec64 = jg.evaluate_gate("G5", {"sql": c_enc_dec64}, me_ok)
+    f_dec64_ovf, _ = jg.evaluate_gate("G5", {"sql": c_enc_dec64_ovf}, me_ok)
     f_all_zero, _ = jg.evaluate_gate("G5", {"sql": c_enc_all_zero}, me_ok)
     f_arith, _ = jg.evaluate_gate("G5", {"sql": c_enc_arith}, me_ok)
     f_no_enc, _ = jg.evaluate_gate("G5", {"sql": c_no_enc}, me_ok)
@@ -1706,15 +1725,22 @@ entry:
     self.assertEqual(c_enc_trivial["encoded_stage_files"], 1)
     self.assertEqual(c_enc_trivial["scalar_stage_opt_candidate_mods"], 0)
     self.assertEqual(c_enc_i128["scalar_stage_opt_candidate_mods"], 0)
+    self.assertEqual(c_enc_dec64["scalar_stage_opt_candidate_mods"], 0)
+    self.assertEqual(c_enc_dec64_ovf["scalar_stage_opt_candidate_mods"], 1)
     self.assertFalse(any("stage_opt_fire_rate" in e for e in f_trivial))
     self.assertFalse(any("stage_opt_fire_rate" in e for e in f_i128))
+    self.assertFalse(any("stage_opt_fire_rate" in e for e in f_dec64))
+    self.assertTrue(any("stage_opt_fire_rate=0.0" in e for e in f_dec64_ovf))
     self.assertTrue(
-        any("EmitEncodedStage does not yet call RecordStageOpt" in n
+        any("no integer overflow/div stage_opt fire candidates" in n
             for n in n_i128))
     self.assertTrue(
-        any("EmitEncodedStage does not yet call RecordStageOpt" in n
+        any("no integer overflow/div stage_opt fire candidates" in n
+            for n in n_dec64))
+    self.assertTrue(
+        any("no integer overflow/div stage_opt fire candidates" in n
             for n in n_trivial))
-    self.assertIn("stage_opt_rate=0.00(enc_untracked=1)", summary)
+    self.assertIn("stage_opt_rate=0.00(enc=1)", summary)
     self.assertTrue(any("stage_opt_fire_rate=0.0" in e for e in f_all_zero))
     self.assertTrue(any("stage_opt_fire_rate=0.0" in e for e in f_arith))
     self.assertTrue(any("stage_opt_fire_rate=0.0" in e for e in f_no_enc))

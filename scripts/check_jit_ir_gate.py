@@ -162,8 +162,33 @@ _STAGE_OPT_CANDIDATE_IR_RE = re.compile(
 )
 
 
+_STAGE_OPT_INT_OVF_OR_DIV_IR_RE = re.compile(
+    r"(?:"
+    r"@llvm\.[su](?:add|sub|mul)\.with\.overflow\."
+    r"(?:v\d+)?i(?:8|16|32|64)\b"
+    r"|\b(?:sdiv|srem|udiv|urem)\s+"
+    r"(?:(?:nuw|nsw|exact)\s+)*"
+    r"(?:i(?:8|16|32|64)\b|<\d+\s+x\s+i(?:8|16|32|64)>)"
+    r")"
+)
+_DEC64_STAGE_LABEL_RE = re.compile(
+    r"^dec\.(?:align|lit|cmp|mulsc|outsc)\.(?:ok|bad):(?:\s*;.*)?$", re.M
+)
+
+
 def _has_stage_opt_candidate(ir: str) -> bool:
-  """Return True if non-declare, non-comment IR has non-i128 integer ops."""
+  """Return True if non-declare, non-comment IR has non-i128 integer ops.
+
+  Unboxed kDec64 SIMD scalar_stage modules emit plain `mul` partial products
+  for 64x64->128 overflow checks (not INT64 StageOpt candidates); in those
+  modules still require absence of checked integer overflow intrinsics and
+  integer div/rem.
+  """
+  pattern = (
+      _STAGE_OPT_INT_OVF_OR_DIV_IR_RE
+      if _DEC64_STAGE_LABEL_RE.search(ir)
+      else _STAGE_OPT_CANDIDATE_IR_RE
+  )
   for raw in ir.splitlines():
     code = raw.split(";", 1)[0].strip()
     if (
@@ -173,7 +198,7 @@ def _has_stage_opt_candidate(ir: str) -> bool:
         or code.endswith(":")
     ):
       continue
-    if _STAGE_OPT_CANDIDATE_IR_RE.search(code):
+    if pattern.search(code):
       return True
   return False
 
@@ -1998,8 +2023,8 @@ def analyze_dump_dir(
       if executed_rows_total > 0
       else None
   )
-  # EmitEncodedStage calls AnalyzeLambScalar without RecordStageOpt, so do not
-  # dilute scalar_stage fires by untracked tinylamb_encoded_stage modules.
+  # Keep stage_opt_fire_rate scaled to scalar_stage modules when present so
+  # corpora with encoded_stage modules stay comparable across baselines.
   if jit_stats.get("stage_opt_present") and ss_files > 0:
     stage_opt_fire_rate = round(jit_stats["stage_opt_fires"] / ss_files, 4)
   elif (
@@ -2460,9 +2485,9 @@ def evaluate_gate(
           if enc_stage_n > 0 and so_total_facts > 0 and ss_opt_cands == 0:
             notes.append(
                 f"[{label}] stage_opt_fire_rate=0.0 across "
-                f"{c['scalar_stage_files']} trivial scalar_stage module(s) "
+                f"{c['scalar_stage_files']} trivial/dec64 scalar_stage module(s) "
                 f"with {enc_stage_n} encoded_stage module(s) "
-                f"(EmitEncodedStage does not yet call RecordStageOpt; "
+                f"(no integer overflow/div stage_opt fire candidates; "
                 f"{so_total_facts} non-fire stage_opt fact(s) recorded)"
             )
           else:
@@ -2843,7 +2868,7 @@ def format_summary(report: dict[str, Any]) -> str:
     so_rate_s = f"{so_rate:.2f}" if so_rate is not None else "n/a"
     enc_stage_n = int(c.get("encoded_stage_files", 0))
     if enc_stage_n > 0:
-      so_rate_s = f"{so_rate_s}(enc_untracked={enc_stage_n})"
+      so_rate_s = f"{so_rate_s}(enc={enc_stage_n})"
     mat_pp = c.get("materialization_boundaries_per_pipeline")
     mat_pp_s = f"{mat_pp:.2f}" if mat_pp is not None else "n/a"
     em = c.get("explain_materialization") or {}
