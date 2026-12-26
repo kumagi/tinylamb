@@ -702,5 +702,101 @@ TEST(RboSargPropagationTest, SubtreeSafeToDropChecksSetOpBranchDomains) {
   }
 }
 
+TEST(RboSargPropagationTest,
+     EquiJoinPromotionRejectsUnsignedBoolCastAndNestedCollate) {
+  auto contains_ejk = [](auto&& self, const normalize::LogicalNode* n) -> bool {
+    if (!n) return false;
+    for (const auto& ne : n->expr.target_list) {
+      if (ne.name.starts_with("$ejk_")) return true;
+    }
+    for (const auto& k : n->kids) {
+      if (self(self, k.get())) return true;
+    }
+    return false;
+  };
+  auto run_expr = [&](const std::string& acol, ValueType atype,
+                      const Expression& rhs_expr) -> bool {
+    cascades::Memo memo;
+    Schema a_sc("a", {Column(ColumnName("a", acol), atype)});
+    Schema b_sc("b", {Column(ColumnName("b", "s"), ValueType::kVarChar),
+                      Column(ColumnName("b", "w"), ValueType::kInt64)});
+    memo.SetTableSchemas({{"a", a_sc}, {"b", b_sc}});
+    std::vector<std::unique_ptr<normalize::LogicalNode>> jkids;
+    jkids.push_back(normalize::MakeLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kScan, .table = "a"},
+        {}, {"a"}));
+    jkids.push_back(normalize::MakeLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kScan, .table = "b"},
+        {}, {"b"}));
+    auto join = normalize::MakeLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kJoin,
+            .predicate =
+                BinaryExpressionExp(ColumnValueExp(ColumnName("a", acol)),
+                                    BinaryOperation::kEquals, rhs_expr),
+            .join_type = 0},
+        std::move(jkids), {"a", "b"});
+    normalize::LogicalTree tree;
+    tree.root = std::move(join);
+    tree.context_memo = &memo;
+    normalize::RboOptions opts;
+    for (const std::string& name : normalize::DefaultLogicalRboPassNames()) {
+      if (name != "simplify_projections") {
+        opts.disabled_passes.insert(name);
+      }
+    }
+    auto st = normalize::NormalizeLogicalTree(tree, opts);
+    EXPECT_TRUE(st.HasValue()) << st.GetStatus().GetMessage();
+    return contains_ejk(contains_ejk, tree.root.get());
+  };
+
+  // Unfolded nested COLLATE inside NULLIF / COALESCE / LOWER -> rejected.
+  const Expression collate_lit = FunctionCallExp(
+      "collate", {ConstantValueExp(Value(std::string("foo"))),
+                  ConstantValueExp(Value(std::string("und:ci")))});
+  EXPECT_FALSE(run_expr(
+      "s", ValueType::kVarChar,
+      FunctionCallExp("nullif",
+                      {collate_lit, ColumnValueExp(ColumnName("b", "s"))})));
+  EXPECT_FALSE(run_expr(
+      "s", ValueType::kVarChar,
+      FunctionCallExp("coalesce",
+                      {ColumnValueExp(ColumnName("b", "s")), collate_lit})));
+  EXPECT_FALSE(run_expr("s", ValueType::kVarChar,
+                        FunctionCallExp("lower", {collate_lit})));
+
+  // Unfolded CAST to UINT64 / BOOL inside COALESCE -> rejected.
+  const Expression cast_u64(std::make_shared<CastExpression>(
+      ConstantValueExp(Value(int64_t{1})), "UINT64"));
+  const Expression cast_bool(std::make_shared<CastExpression>(
+      ConstantValueExp(Value(int64_t{1})), "BOOL"));
+  EXPECT_FALSE(run_expr(
+      "w", ValueType::kInt64,
+      FunctionCallExp("coalesce",
+                      {ColumnValueExp(ColumnName("b", "w")), cast_u64})));
+  EXPECT_FALSE(run_expr(
+      "w", ValueType::kInt64,
+      FunctionCallExp("coalesce",
+                      {ColumnValueExp(ColumnName("b", "w")), cast_bool})));
+  // Boolean-returning expression inside COALESCE -> rejected.
+  EXPECT_FALSE(run_expr(
+      "w", ValueType::kInt64,
+      FunctionCallExp("coalesce", {ColumnValueExp(ColumnName("b", "w")),
+                                   BinaryExpressionExp(
+                                       ColumnValueExp(ColumnName("b", "w")),
+                                       BinaryOperation::kGreaterThan,
+                                       ConstantValueExp(Value(int64_t{0})))})));
+  // Plain signed COALESCE / LOWER without COLLATE still promotes.
+  EXPECT_TRUE(run_expr(
+      "s", ValueType::kVarChar,
+      FunctionCallExp("lower", {ColumnValueExp(ColumnName("b", "s"))})));
+  EXPECT_TRUE(run_expr(
+      "w", ValueType::kInt64,
+      FunctionCallExp("coalesce", {ColumnValueExp(ColumnName("b", "w")),
+                                   ConstantValueExp(Value(int64_t{0}))})));
+}
+
 }  // namespace
 }  // namespace tinylamb

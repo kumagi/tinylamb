@@ -3581,8 +3581,31 @@ size_t OuterToAntiRec(const Memo& m, PropCache& props,
 
 bool ExprHasNonBinaryCollation(const Memo& m, const StrVec& rels,
                                const Expr& x) {
-  if (CollationOfExpression(x) != Collation::kNone) {
-    return true;
+  if (!x) {
+    return false;
+  }
+  std::vector<Expr> stack{x};
+  while (!stack.empty()) {
+    Expr cur = std::move(stack.back());
+    stack.pop_back();
+    if (!cur) {
+      continue;
+    }
+    if (CollationOfExpression(cur) != Collation::kNone ||
+        HasExplicitCollation(cur.get())) {
+      return true;
+    }
+    if (cur->Type() == TT::kConstantValue &&
+        rd::ValOf(cur).Collation() != static_cast<uint8_t>(Collation::kNone)) {
+      return true;
+    }
+    if (cur->Type() == TT::kFunctionCallExp &&
+        AsciiToLower(cur->AsFunctionCallExpression().FuncName()) == "collate") {
+      return true;
+    }
+    for (const Expr& ch : ExpressionChildren(cur)) {
+      stack.push_back(ch);
+    }
   }
   return rg::any_of(x->TouchedColumns(), [&](const Col& col) {
     return !col.schema.empty()
@@ -6700,22 +6723,132 @@ size_t PromoteOneSidedExprEquiJoinRec(
                         IsOverflowSafeSignedIntAddSub(m, expr_e, b_node, b_cols,
                                                       resolve_b, *cte_bodies);
                   }
-                  // Reject expressions containing unsigned literals that could
-                  // change signedness in ProjectionPlan::CalcSchema (which
-                  // always constructs signed output columns for expressions).
+                  // Reject expressions containing unsigned/collated/json
+                  // literals, CASTs outside signed uncollated promotable
+                  // scalars (e.g. UINT*, BOOL, JSON, BIGNUMERIC, composites),
+                  // nested COLLATE(...) calls, boolean value branches, or
+                  // constant sub-expressions that evaluate to
+                  // unsigned/collated/json values (ProjectionPlan::CalcSchema
+                  // constructs signed, binary output columns for expressions).
                   if (expr_safe) {
-                    std::vector<Expr> stack{expr_e};
+                    const auto is_signed_scalar_cast_target = [](SV tn) {
+                      return rd::OneOf(
+                          tn, "INT64", "INT32", "INT16", "INT8", "INTEGER",
+                          "BIGINT", "SMALLINT", "TINYINT", "FLOAT64", "FLOAT32",
+                          "DOUBLE", "NUMERIC", "DECIMAL", "STRING", "BYTES",
+                          "DATE", "TIMESTAMP", "DATETIME", "TIME");
+                    };
+                    auto value_branch_may_be_bool =
+                        [](auto&& self, const Expr& cur, size_t depth) -> bool {
+                      if (!cur || depth > 128) {
+                        return true;
+                      }
+                      const TT tt = cur->Type();
+                      if (tt == TT::kInExp) {
+                        return true;
+                      }
+                      if (tt == TT::kUnaryExp) {
+                        return rd::OneOf(cur->AsUnaryExpression().Op(),
+                                         UO::kNot, UO::kIsNull, UO::kIsNotNull,
+                                         UO::kIsTrue, UO::kIsNotTrue,
+                                         UO::kIsFalse, UO::kIsNotFalse);
+                      }
+                      if (tt == TT::kBinaryExp) {
+                        const BO bop = cur->AsBinaryExpression().Op();
+                        return IsRelationalComparison(bop) ||
+                               rd::OneOf(bop, BO::kIsDistinctFrom,
+                                         BO::kIsNotDistinctFrom, BO::kAnd,
+                                         BO::kOr, BO::kLike);
+                      }
+                      if (tt == TT::kCaseExp) {
+                        const auto& ce = cur->AsCaseExpression();
+                        return rg::any_of(ce.when_clauses_,
+                                          [&](const auto& w) {
+                                            return self(self, w.second,
+                                                        depth + 1);
+                                          }) ||
+                               (ce.else_clause_ &&
+                                self(self, ce.else_clause_, depth + 1));
+                      }
+                      if (tt == TT::kFunctionCallExp) {
+                        const auto& fn = cur->AsFunctionCallExpression();
+                        const Str name = AsciiToLower(fn.FuncName());
+                        if (rd::OneOf(SV(name), "is_nan", "is_inf",
+                                      "starts_with", "ends_with", "iserror",
+                                      "regexp_contains", "contains_substr",
+                                      "logical_and", "logical_or")) {
+                          return true;
+                        }
+                        if (rd::OneOf(SV(name), "coalesce", "ifnull",
+                                      "iferror")) {
+                          return rg::any_of(fn.Args(), [&](const Expr& a) {
+                            return self(self, a, depth + 1);
+                          });
+                        }
+                        if (name == "nullif" && !fn.Args().empty()) {
+                          return self(self, fn.Args()[0], depth + 1);
+                        }
+                        if (name == "if" && fn.Args().size() >= 3) {
+                          return self(self, fn.Args()[1], depth + 1) ||
+                                 self(self, fn.Args()[2], depth + 1);
+                        }
+                      }
+                      return false;
+                    };
+                    if (value_branch_may_be_bool(value_branch_may_be_bool,
+                                                 expr_e, 0)) {
+                      expr_safe = false;
+                    }
+                    std::vector<Expr> stack;
+                    if (expr_safe) {
+                      stack.push_back(expr_e);
+                    }
+                    const Row empty_row;
                     while (!stack.empty()) {
                       Expr cur = std::move(stack.back());
                       stack.pop_back();
                       if (!cur) {
                         continue;
                       }
-                      if (cur->Type() == TT::kConstantValue &&
-                          (rd::ValOf(cur).IsUnsigned() ||
-                           rd::ValOf(cur).Collation() != 0)) {
+                      const TT tt = cur->Type();
+                      if (tt == TT::kConstantValue) {
+                        const Value& cv = rd::ValOf(cur);
+                        if (cv.IsUnsigned() ||
+                            cv.Collation() !=
+                                static_cast<uint8_t>(Collation::kNone) ||
+                            cv.IsJson()) {
+                          expr_safe = false;
+                          break;
+                        }
+                        continue;
+                      }
+                      if (tt == TT::kCastExp) {
+                        const Str tn = AsciiToUpper(
+                            cur->AsCastExpression().TargetTypeName());
+                        if (!is_signed_scalar_cast_target(tn)) {
+                          expr_safe = false;
+                          break;
+                        }
+                      }
+                      if (tt == TT::kFunctionCallExp &&
+                          AsciiToLower(
+                              cur->AsFunctionCallExpression().FuncName()) ==
+                              "collate") {
                         expr_safe = false;
                         break;
+                      }
+                      if (cur->TouchedColumns().empty() &&
+                          !ContainsParameterSlot(cur) &&
+                          !ContainsVolatileCall(cur) &&
+                          !ExpressionContainsQuery(cur)) {
+                        const auto ev = cur->TryEvaluate(empty_row, b_sc);
+                        if (!ev.HasValue() || ev.Value().IsUnsigned() ||
+                            ev.Value().Collation() !=
+                                static_cast<uint8_t>(Collation::kNone) ||
+                            ev.Value().IsJson()) {
+                          expr_safe = false;
+                          break;
+                        }
                       }
                       for (const Expr& ch : ExpressionChildren(cur)) {
                         stack.push_back(ch);
