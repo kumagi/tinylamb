@@ -3088,8 +3088,46 @@ bool BindCapture(const CN& col, HighRegion& region, Expr* out) {
   return false;
 }
 
+// Resolves a column of an enclosing scope; false when that scope lacks it.
+using OuterCapture = std::function<bool(const CN&, Expr*)>;
+
+// Reads the dotted `path` out of struct-valued `base`.
+Expr FieldPath(Expr base, string_view path) {
+  while (!path.empty()) {
+    const size_t next = path.find('.');
+    const string_view seg =
+        next == string_view::npos ? path : path.substr(0, next);
+    if (!seg.empty()) {
+      base = FunctionCallExp(
+          "__get_field_safe",
+          {std::move(base), ConstantValueExp(Value(string(seg)))});
+    }
+    if (next == string_view::npos) {
+      break;
+    }
+    path.remove_prefix(next + 1);
+  }
+  return base;
+}
+
+// Binds `c` or, for a struct field path, the column the path starts from.
+Expr BindOuterColumn(const CN& c, const OuterCapture& capture) {
+  Expr v;
+  if (capture(c, &v)) {
+    return v;
+  }
+  if (const size_t dot = c.name.find('.');
+      dot != string::npos && capture(CN(c.schema, c.name.substr(0, dot)), &v)) {
+    return FieldPath(std::move(v), string_view(c.name).substr(dot + 1));
+  }
+  if (!c.schema.empty() && capture(CN("", c.schema), &v)) {
+    return FieldPath(std::move(v), c.name);
+  }
+  return nullptr;
+}
+
 void BindOuterScopeInStatement(  // NOLINT(misc-no-recursion)
-    TxnCtx& ctx, SelStmt* stmt, HighRegion& outer,
+    TxnCtx& ctx, SelStmt* stmt, const OuterCapture& outer,
     const unordered_set<string>& shadow_rels,
     const unordered_set<string>& shadow_cols,
     const unordered_map<string, Plan>* inherited_ctes) {
@@ -3173,52 +3211,8 @@ void BindOuterScopeInStatement(  // NOLINT(misc-no-recursion)
       } else if (inner_cols.contains(AsciiToLower(c.name))) {
         return e;
       }
-      Expr v;
-      if (BindCapture(c, outer, &v)) {
-        return v;
-      }
-      if (const size_t dot = c.name.find('.'); dot != string::npos) {
-        const CN base(c.schema, c.name.substr(0, dot));
-        if (BindCapture(base, outer, &v)) {
-          Expr cur = std::move(v);
-          string_view tail = string_view(c.name).substr(dot + 1);
-          while (!tail.empty()) {
-            const size_t next = tail.find('.');
-            const string_view seg =
-                next == string_view::npos ? tail : tail.substr(0, next);
-            if (!seg.empty()) {
-              cur = FunctionCallExp(
-                  "__get_field_safe",
-                  {std::move(cur), ConstantValueExp(Value(string(seg)))});
-            }
-            if (next == string_view::npos) {
-              break;
-            }
-            tail.remove_prefix(next + 1);
-          }
-          return cur;
-        }
-      }
-      if (!c.schema.empty() && BindCapture(CN("", c.schema), outer, &v)) {
-        Expr cur = std::move(v);
-        string_view tail = c.name;
-        while (!tail.empty()) {
-          const size_t next = tail.find('.');
-          const string_view seg =
-              next == string_view::npos ? tail : tail.substr(0, next);
-          if (!seg.empty()) {
-            cur = FunctionCallExp(
-                "__get_field_safe",
-                {std::move(cur), ConstantValueExp(Value(string(seg)))});
-          }
-          if (next == string_view::npos) {
-            break;
-          }
-          tail.remove_prefix(next + 1);
-        }
-        return cur;
-      }
-      return e;
+      const Expr bound = BindOuterColumn(c, outer);
+      return bound ? bound : e;
     }
     if (e->Type() == TT::kQueryExp) {
       const auto& qe = e->AsQueryExpression();
@@ -3309,33 +3303,17 @@ void BindOuterScopeInStatement(  // NOLINT(misc-no-recursion)
             const size_t dot2 = rest.find('.');
             const string seg1 =
                 dot2 == string::npos ? rest : rest.substr(0, dot2);
-            string_view tail = dot2 == string_view::npos
-                                   ? string_view{}
-                                   : string_view(rest).substr(dot2 + 1);
+            const string_view tail = dot2 == string_view::npos
+                                         ? string_view{}
+                                         : string_view(rest).substr(dot2 + 1);
             Expr v;
             Expr bound_path;
-            if (BindCapture(CN(head, seg1), outer, &v)) {
-              bound_path = std::move(v);
-            } else if (BindCapture(CN("", head), outer, &v)) {
-              bound_path = std::move(v);
-              tail = rest;
+            if (outer(CN(head, seg1), &v)) {
+              bound_path = FieldPath(std::move(v), tail);
+            } else if (outer(CN("", head), &v)) {
+              bound_path = FieldPath(std::move(v), rest);
             }
             if (bound_path) {
-              while (!tail.empty()) {
-                const size_t next = tail.find('.');
-                const string_view seg =
-                    next == string_view::npos ? tail : tail.substr(0, next);
-                if (!seg.empty()) {
-                  bound_path =
-                      FunctionCallExp("__get_field_safe",
-                                      {std::move(bound_path),
-                                       ConstantValueExp(Value(string(seg)))});
-                }
-                if (next == string_view::npos) {
-                  break;
-                }
-                tail.remove_prefix(next + 1);
-              }
               if (s.alias.empty()) {
                 const size_t last_dot = s.table.rfind('.');
                 s.alias = last_dot == string::npos
@@ -3791,8 +3769,10 @@ SubqFn SqlEngine::MakeSubqueryExecutor(
     }
     auto body = make_unique<SelStmt>(stmt);
     if (region.outer.ColumnCount())
-      BindOuterScopeInStatement(ctx, body.get(), region, {}, {},
-                                &binder.inherited_shared_ctes_);
+      BindOuterScopeInStatement(
+          ctx, body.get(),
+          [&](const CN& c, Expr* out) { return BindCapture(c, region, out); },
+          {}, {}, &binder.inherited_shared_ctes_);
     Plan plan;
     auto status = binder.BuildSelectPlan(ctx, std::move(body), &plan);
     if (!status.ok())
