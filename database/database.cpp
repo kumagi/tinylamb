@@ -88,6 +88,10 @@ void RemoveSilent(const std::string& path) {
   std::filesystem::remove(path, ec);
 }
 
+std::string CeFeedbackPathForDb(const std::string& db_name) {
+  return db_name.empty() ? std::string() : (db_name + ".cefb");
+}
+
 StatusOr<bool> PathExistsOrIoErr(const std::string& path,
                                  std::string_view label) {
   std::error_code ec;
@@ -4442,7 +4446,8 @@ Status Database::UpdateStatistics(TransactionContext& ctx,
 Status Database::UpdateStatisticsInternal(TransactionContext& ctx,
                                           std::string_view schema_name,
                                           const TableStatistics& ts,
-                                          uint64_t auto_analyze_run_token) {
+                                          uint64_t auto_analyze_run_token,
+                                          bool bump_same_ms_analyzed_at) {
   std::scoped_lock lock(catalog_mu_);
   ASSIGN_OR_RETURN(Table, tbl, GetTable(ctx, schema_name));
   const Schema& schema = tbl.GetSchema();
@@ -4467,7 +4472,8 @@ Status Database::UpdateStatisticsInternal(TransactionContext& ctx,
     }
   }
   int64_t persisted_analyzed_at_ms = ts.AnalyzedAtMs();
-  if (prev_analyzed_at_ms > 0 && persisted_analyzed_at_ms > 0 &&
+  if (bump_same_ms_analyzed_at && prev_analyzed_at_ms > 0 &&
+      persisted_analyzed_at_ms > 0 &&
       persisted_analyzed_at_ms == prev_analyzed_at_ms) {
     persisted_analyzed_at_ms = prev_analyzed_at_ms + 1;
   }
@@ -4656,7 +4662,9 @@ Status Database::RefreshStatistics(TransactionContext& ctx,
     stats.PreserveUncompiledExpressionStats(*prev_for_uncompiled_exprs,
                                             effective.ext_stats_defs);
   }
-  return UpdateStatistics(ctx, schema_name, stats);
+  return UpdateStatisticsInternal(ctx, schema_name, stats,
+                                  /*auto_analyze_run_token=*/0,
+                                  /*bump_same_ms_analyzed_at=*/true);
 }
 
 void Database::MarkTableStatsMetaChanged(std::string_view canonical_name,
@@ -6247,7 +6255,8 @@ Status Database::RunAutoAnalyzeTableWithPolicy(
   stats.SetModificationCount(during_scan);
   stats.SetDeletedModificationCount(during_scan_del);
   const Status upd_st =
-      UpdateStatisticsInternal(pub_ctx, table_name, stats, run_token);
+      UpdateStatisticsInternal(pub_ctx, table_name, stats, run_token,
+                               /*bump_same_ms_analyzed_at=*/true);
   if (!upd_st.ok()) {
     (void)pub_ctx.txn_.Abort();
     record_failure("publish_update:" +
@@ -8661,10 +8670,6 @@ constexpr size_t kMaxCeFeedbackTableMetas = 4096;
 uint64_t CeFeedbackMapKey(uint64_t plan_signature, uint64_t layout_generation) {
   return plan_signature ^
          ((layout_generation + 0x9E3779B97F4A7C15ULL) * 0xBF58476D1CE4E5B9ULL);
-}
-
-std::string CeFeedbackPathForDb(const std::string& db_name) {
-  return db_name.empty() ? std::string() : (db_name + ".cefb");
 }
 
 }  // namespace

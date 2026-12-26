@@ -599,7 +599,8 @@ class Database final : public CatalogReader {
   Status UpdateStatisticsInternal(TransactionContext& ctx,
                                   std::string_view schema_name,
                                   const TableStatistics& ts,
-                                  uint64_t auto_analyze_run_token);
+                                  uint64_t auto_analyze_run_token,
+                                  bool bump_same_ms_analyzed_at = false);
   Status RunAutoAnalyzeTableWithPolicy(
       std::string_view table_name, const AutoAnalyzePolicy& policy,
       bool is_busy, std::optional<TableStatistics>* published_out = nullptr,
