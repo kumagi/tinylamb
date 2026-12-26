@@ -5561,6 +5561,822 @@ size_t SimplifyProjectionsRec(const Memo& m,
 }
 
 // ============================================================================
+// One-sided expression equi-join promotion (`col_a = expr(b)`)
+// ============================================================================
+
+struct EquiSideCol {
+  Col col{};
+  std::optional<Column> meta{};
+  std::optional<int64_t> min_int{};
+};
+
+using CteBodyMap = std::unordered_map<plan_ir::CteId, const LogicalNode*>;
+
+std::optional<std::vector<EquiSideCol>> CollectEquiSideCols(
+    const Memo& m, const LogicalNode& node,  // NOLINT(misc-no-recursion)
+    const CteBodyMap& cte_bodies, size_t depth = 0) {
+  if (depth > 32) {
+    return std::nullopt;
+  }
+  const auto from_schema = [](const Schema& sc, SV def_schema) {
+    std::vector<EquiSideCol> out;
+    out.reserve(sc.ColumnCount());
+    for (size_t i = 0; i < sc.ColumnCount(); ++i) {
+      Column cm = sc.GetColumn(i);
+      Col cn = cm.Name();
+      if (!def_schema.empty()) {
+        cn.schema = Str(def_schema);
+        cm.Name() = cn;
+      }
+      out.push_back(EquiSideCol{.col = std::move(cn), .meta = std::move(cm)});
+    }
+    return out;
+  };
+  const auto find_unique = [](const std::vector<EquiSideCol>& cols,
+                              const Col& target) -> const EquiSideCol* {
+    if (target.name.empty() || target.name == "*") {
+      return nullptr;
+    }
+    const EquiSideCol* hit = nullptr;
+    for (const EquiSideCol& ec : cols) {
+      const bool ok = target.schema.empty()
+                          ? IdentifierEquals(ec.col.name, target.name)
+                          : (IdentifierEquals(ec.col.schema, target.schema) &&
+                             IdentifierEquals(ec.col.name, target.name));
+      if (!ok) {
+        continue;
+      }
+      if (hit != nullptr) {
+        return nullptr;
+      }
+      hit = &ec;
+    }
+    return hit;
+  };
+
+  const LE& e = node.expr;
+  const LO op = e.operation;
+  if (op == LO::kDummyScan) {
+    return std::vector<EquiSideCol>{};
+  }
+  if ((op == LO::kScan || op == LO::kValues || op == LO::kDerivedPlan) &&
+      node.relations.size() == 1) {
+    const Str& rel = node.relations[0];
+    if (e.output_schema.ColumnCount() > 0) {
+      return from_schema(e.output_schema, rel);
+    }
+    const auto& schemas = m.GetTableSchemas();
+    if (const auto it = schemas.find(rel); it != schemas.end()) {
+      return from_schema(it->second, rel);
+    }
+    return std::nullopt;
+  }
+  if (op == LO::kCteAnchor && node.kids.size() == 2 && node.kids[1]) {
+    if (node.kids[0] && node.kids[0]->expr.operation == LO::kCteProducer &&
+        node.kids[0]->kids.size() == 1 && node.kids[0]->kids[0] &&
+        e.cte_id != plan_ir::kInvalidCteId) {
+      const auto* meta = m.Ctes().Find(e.cte_id);
+      if (meta == nullptr || !meta->is_recursive) {
+        CteBodyMap inner = cte_bodies;
+        inner[e.cte_id] = node.kids[0]->kids[0].get();
+        return CollectEquiSideCols(m, *node.kids[1], inner, depth + 1);
+      }
+    }
+    return CollectEquiSideCols(m, *node.kids[1], cte_bodies, depth + 1);
+  }
+  if (op == LO::kCteConsumer) {
+    const Str alias = node.relations.size() == 1
+                          ? node.relations[0]
+                          : (!e.table.empty() ? e.table : e.cte_name);
+    const LogicalNode* body = nullptr;
+    if (node.kids.size() == 1 && node.kids[0]) {
+      body = node.kids[0].get();
+    } else if (node.kids.empty() && e.cte_id != plan_ir::kInvalidCteId) {
+      if (const auto it = cte_bodies.find(e.cte_id); it != cte_bodies.end()) {
+        body = it->second;
+      }
+    }
+    auto child = body != nullptr
+                     ? CollectEquiSideCols(m, *body, cte_bodies, depth + 1)
+                     : std::nullopt;
+    const auto apply_schema = [&](const Schema& sc) {
+      auto out = from_schema(sc, alias);
+      if (child && child->size() == out.size()) {
+        for (size_t i = 0; i < out.size(); ++i) {
+          out[i].min_int = (*child)[i].min_int;
+        }
+      }
+      return out;
+    };
+    if (e.output_schema.ColumnCount() > 0) {
+      return apply_schema(e.output_schema);
+    }
+    if (child) {
+      if (!alias.empty()) {
+        for (EquiSideCol& c : *child) {
+          c.col.schema = alias;
+          if (c.meta) {
+            c.meta->Name().schema = alias;
+          }
+        }
+      }
+      return child;
+    }
+    if (node.kids.empty() && node.relations.size() == 1) {
+      const auto& schemas = m.GetTableSchemas();
+      if (const auto it = schemas.find(node.relations[0]);
+          it != schemas.end()) {
+        return apply_schema(it->second);
+      }
+    }
+    return std::nullopt;
+  }
+  if ((op == LO::kSelection || op == LO::kSort || op == LO::kTopN ||
+       op == LO::kLimit || (op == LO::kDistinct && e.target_list.empty())) &&
+      node.kids.size() == 1 && node.kids[0] &&
+      e.output_schema.ColumnCount() == 0) {
+    return CollectEquiSideCols(m, *node.kids[0], cte_bodies, depth + 1);
+  }
+  if (op == LO::kProjection && node.kids.size() == 1 && node.kids[0] &&
+      !e.target_list.empty() &&
+      (e.output_schema.ColumnCount() == 0 ||
+       e.output_schema.ColumnCount() == e.target_list.size())) {
+    const auto child =
+        CollectEquiSideCols(m, *node.kids[0], cte_bodies, depth + 1);
+    const bool has_out_sc = e.output_schema.ColumnCount() > 0;
+    if (!child) {
+      return has_out_sc ? std::optional(from_schema(e.output_schema, {}))
+                        : std::nullopt;
+    }
+    std::vector<EquiSideCol> out;
+    out.reserve(e.target_list.size());
+    for (size_t i = 0; i < e.target_list.size(); ++i) {
+      const NE& ne = e.target_list[i];
+      if (!ne.expression) {
+        return std::nullopt;
+      }
+      EquiSideCol item;
+      const EquiSideCol* src = nullptr;
+      if (ne.name.empty()) {
+        if (!rd::IsCol(ne.expression)) {
+          return std::nullopt;
+        }
+        item.col = rd::ColOf(ne.expression);
+        src = find_unique(*child, item.col);
+        if (src != nullptr) {
+          item.col = src->col;
+          item.meta = src->meta;
+          item.min_int = src->min_int;
+        }
+      } else {
+        item.col = Col(ne.name);
+        if (rd::IsCol(ne.expression)) {
+          src = find_unique(*child, rd::ColOf(ne.expression));
+          if (src != nullptr) {
+            if (src->meta) {
+              item.meta = src->meta->Projected(item.col);
+            }
+            item.min_int = src->min_int;
+          }
+        }
+      }
+      if (!item.meta && rd::IsCol(ne.expression)) {
+        if (const Column* mc = rd::LookupMemoCol(m, rd::ColOf(ne.expression))) {
+          item.meta = mc->Projected(item.col);
+        }
+      }
+      if (has_out_sc) {
+        const Column& oc = e.output_schema.GetColumn(i);
+        if (!oc.Name().name.empty()) {
+          item.col = oc.Name();
+        }
+        if (oc.Type() != VT::kNull) {
+          if (item.min_int.has_value() &&
+              (src == nullptr || !src->meta || oc.Type() != src->meta->Type() ||
+               oc.IsUnsigned() != src->meta->IsUnsigned() ||
+               oc.IsBool() != src->meta->IsBool() ||
+               oc.IntegerBits() != src->meta->IntegerBits())) {
+            item.min_int.reset();
+          }
+          item.meta = oc;
+        }
+      }
+      out.push_back(std::move(item));
+    }
+    return out;
+  }
+  if (op == LO::kWindow && node.kids.size() == 1 && node.kids[0] &&
+      e.output_schema.ColumnCount() == 0) {
+    auto out = CollectEquiSideCols(m, *node.kids[0], cte_bodies, depth + 1);
+    if (!out) {
+      return std::nullopt;
+    }
+    for (const NE& ne : e.target_list) {
+      if (ne.name.empty() || !ne.expression) {
+        return std::nullopt;
+      }
+      EquiSideCol item{.col = Col(ne.name)};
+      if (ne.expression->Type() == TT::kWindowFunctionExp) {
+        const auto& call = ne.expression->AsWindowFunctionCallExpression();
+        const Str fn = AsciiToUpper(call.function);
+        if (rd::OneOf(SV(fn), "ROW_NUMBER", "RANK", "DENSE_RANK", "NTILE") &&
+            call.where_filter == nullptr && !call.distinct &&
+            !call.ignore_nulls) {
+          item.meta = Column(item.col, VT::kInt64);
+          item.min_int = int64_t{1};
+        }
+      }
+      out->push_back(std::move(item));
+    }
+    return out;
+  }
+  if (rd::OneOf(op, LO::kJoin, LO::kCrossJoin, LO::kOuterJoin) &&
+      node.kids.size() == 2 && node.kids[0] && node.kids[1] &&
+      e.target_list.empty() && e.output_schema.ColumnCount() == 0 &&
+      (op != LO::kJoin || e.join_type == 0)) {
+    auto lhs = CollectEquiSideCols(m, *node.kids[0], cte_bodies, depth + 1);
+    auto rhs = CollectEquiSideCols(m, *node.kids[1], cte_bodies, depth + 1);
+    if (!lhs || !rhs) {
+      return std::nullopt;
+    }
+    const bool null_lhs = op == LO::kOuterJoin && e.join_type != 0;
+    const bool null_rhs = op == LO::kOuterJoin && e.join_type != 1;
+    if (null_lhs) {
+      for (EquiSideCol& c : *lhs) {
+        c.min_int.reset();
+        if (c.meta) {
+          c.meta->SetNotNull(false);
+        }
+      }
+    }
+    if (null_rhs) {
+      for (EquiSideCol& c : *rhs) {
+        c.min_int.reset();
+        if (c.meta) {
+          c.meta->SetNotNull(false);
+        }
+      }
+    }
+    lhs->insert(lhs->end(), std::make_move_iterator(rhs->begin()),
+                std::make_move_iterator(rhs->end()));
+    return lhs;
+  }
+  if (rd::OneOf(op, LO::kSemiJoin, LO::kAntiJoin) && node.kids.size() == 2 &&
+      node.kids[0] && e.target_list.empty() &&
+      e.output_schema.ColumnCount() == 0) {
+    return CollectEquiSideCols(m, *node.kids[0], cte_bodies, depth + 1);
+  }
+  return std::nullopt;
+}
+
+bool EquiSideColsLossless(const std::vector<EquiSideCol>& cols) {
+  StrSet seen_full;
+  StrSet seen_bare;
+  std::vector<Str> unqual;
+  seen_full.reserve(cols.size());
+  seen_bare.reserve(cols.size());
+  for (const EquiSideCol& ec : cols) {
+    if (ec.col.name.empty() || ec.col.name == "*") {
+      return false;
+    }
+    const Str full = AsciiToLower(ec.col.ToString());
+    if (!seen_full.insert(full).second) {
+      return false;
+    }
+    const Str bare = AsciiToLower(ec.col.name);
+    if (ec.col.schema.empty()) {
+      if (seen_bare.contains(bare)) {
+        return false;
+      }
+      unqual.push_back(bare);
+    }
+    seen_bare.insert(bare);
+  }
+  for (const Str& u : unqual) {
+    if (rg::count_if(cols, [&](const EquiSideCol& ec) {
+          return AsciiToLower(ec.col.name) == u;
+        }) != 1) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool IsPromotableScalarKeyMeta(const Column& c) {
+  if (c.IsBool() || c.IsUnsigned() || c.IsVector() ||
+      c.GetCollation() != static_cast<uint8_t>(Collation::kNone)) {
+    return false;
+  }
+  return rd::OneOf(c.Type(), VT::kInt64, VT::kDouble, VT::kNumeric,
+                   VT::kVarChar, VT::kBytes, VT::kDate, VT::kTimestamp,
+                   VT::kDatetime, VT::kTime);
+}
+
+VT StaticExprValueTypeForProj(const Expr& expr, const Schema& sc) {
+  try {
+    switch (expr->ResultType(sc).GetType()) {
+      case TT::kInteger:
+      case TT::kBigInt:
+        return VT::kInt64;
+      case TT::kDouble:
+        return VT::kDouble;
+      case TT::kNumeric:
+        return VT::kNumeric;
+      case TT::kVarChar:
+        return VT::kVarChar;
+      case TT::kBytes:
+        return VT::kBytes;
+      case TT::kDate:
+        return VT::kDate;
+      case TT::kTimestamp:
+        return VT::kTimestamp;
+      case TT::kDatetime:
+        return VT::kDatetime;
+      case TT::kTime:
+        return VT::kTime;
+      default:
+        return VT::kNull;
+    }
+  } catch (const std::exception&) {
+    return VT::kNull;
+  }
+}
+
+bool IsOverflowSafeSignedIntAddSub(
+    const Memo& m, const Expr& expr, const LogicalNode& side_node,
+    const std::vector<EquiSideCol>& side_cols,
+    const std::function<std::optional<size_t>(const Col&)>& resolve_side_idx,
+    const CteBodyMap& cte_bodies) {
+  if (!expr || expr->Type() != TT::kBinaryExp) {
+    return false;
+  }
+  const auto& bin = expr->AsBinaryExpression();
+  if (!rd::OneOf(bin.Op(), BO::kAdd, BO::kSubtract)) {
+    return false;
+  }
+  const bool is_sub = bin.Op() == BO::kSubtract;
+  const bool fwd = rd::IsCol(bin.Left()) && rd::IsConst(bin.Right());
+  const bool rev = !is_sub && rd::IsConst(bin.Left()) && rd::IsCol(bin.Right());
+  if (!fwd && !rev) {
+    return false;
+  }
+  const Col& bcol = rd::ColOf(fwd ? bin.Left() : bin.Right());
+  const Value& cv = rd::ValOf(fwd ? bin.Right() : bin.Left());
+  if (cv.IsNull() || cv.type != VT::kInt64 || cv.IsUnsigned()) {
+    return false;
+  }
+  const auto idx = resolve_side_idx(bcol);
+  if (!idx || !side_cols[*idx].meta) {
+    return false;
+  }
+  const Column& bmeta = *side_cols[*idx].meta;
+  if (bmeta.Type() != VT::kInt64 || bmeta.IsUnsigned() || bmeta.IsBool()) {
+    return false;
+  }
+  const int64_t c = cv.value.int_value;
+  if (c == 0) {
+    return true;
+  }
+  constexpr int64_t kMin = std::numeric_limits<int64_t>::min();
+  constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
+  int64_t lo = kMin;
+  int64_t hi = kMax;
+  if (bmeta.IntegerBits() == 8 || bmeta.IntegerBits() == 16 ||
+      bmeta.IntegerBits() == 32) {
+    const int64_t half = int64_t{1} << (bmeta.IntegerBits() - 1);
+    lo = -half;
+    hi = half - 1;
+  }
+  if (side_cols[*idx].min_int.has_value()) {
+    lo = std::max(lo, *side_cols[*idx].min_int);
+  }
+  const auto fits = [&]() {
+    if (!is_sub) {
+      return c > 0 ? (hi <= kMax - c) : (lo >= kMin - c);
+    }
+    if (c > 0) {
+      return lo >= kMin + c;
+    }
+    // For c == kMin, kMax + kMin == -1, so b - kMin fits iff b <= -1.
+    return hi <= kMax + c;
+  };
+  if (fits()) {
+    return true;
+  }
+  // Check pulled-up SargSet bounds on `bcol` from `side_node` (e.g. WHERE
+  // predicates pushed onto the child subtree), also unwrapping inlined or
+  // anchor-backed kCteConsumer wrappers.
+  const Col& canon = side_cols[*idx].col;
+  std::optional<SargSet> combined;
+  const auto absorb_pulled = [&](const LogicalNode& root, bool crossed_cte) {
+    std::vector<Expr> pulled;
+    PulledColMetas metas;
+    CollectPulledUpPredicates(m, root, &pulled, 0, &metas);
+    const auto meta_of = [&](const Col& qcol) -> const Column* {
+      if (const auto qi = resolve_side_idx(qcol); qi && side_cols[*qi].meta) {
+        return &*side_cols[*qi].meta;
+      }
+      return ResolvePulledColMeta(m, metas, qcol);
+    };
+    const bool single_rel = root.relations.size() == 1;
+    for (const Expr& pe : pulled) {
+      const auto at = ParseColumnSargPredicate(pe, meta_of);
+      if (!at || at->domain.type != VT::kInt64 || at->domain.is_unsigned) {
+        continue;
+      }
+      const bool same = IdentifierEquals(at->column.name, canon.name) &&
+                        (at->column.schema.empty() || canon.schema.empty() ||
+                         IdentifierEquals(at->column.schema, canon.schema) ||
+                         (crossed_cte && single_rel));
+      if (!same) {
+        continue;
+      }
+      combined = combined ? SargSet::Intersect(*combined, at->set) : at->set;
+    }
+  };
+  absorb_pulled(side_node, /*crossed_cte=*/false);
+  const LogicalNode* pull_root = &side_node;
+  for (size_t hops = 0; hops < 8 && pull_root != nullptr; ++hops) {
+    if (pull_root->sample_barrier) {
+      break;
+    }
+    const LogicalNode* next = nullptr;
+    if (pull_root->expr.operation == LO::kCteConsumer) {
+      if (pull_root->kids.size() == 1 && pull_root->kids[0]) {
+        next = pull_root->kids[0].get();
+      } else if (pull_root->kids.empty() &&
+                 pull_root->expr.cte_id != plan_ir::kInvalidCteId) {
+        if (const auto it = cte_bodies.find(pull_root->expr.cte_id);
+            it != cte_bodies.end()) {
+          next = it->second;
+        }
+      }
+    }
+    if (next == nullptr) {
+      break;
+    }
+    pull_root = next;
+    absorb_pulled(*pull_root, /*crossed_cte=*/true);
+  }
+  if (combined && !combined->IsEmpty()) {
+    const auto& ivs = combined->Intervals();
+    if (ivs.front().lo) {
+      int64_t lv = ivs.front().lo->value.value.int_value;
+      if (!ivs.front().lo->inclusive && lv < kMax) {
+        ++lv;
+      }
+      lo = std::max(lo, lv);
+    }
+    if (ivs.back().hi) {
+      int64_t hv = ivs.back().hi->value.value.int_value;
+      if (!ivs.back().hi->inclusive && hv > kMin) {
+        --hv;
+      }
+      hi = std::min(hi, hv);
+    }
+  }
+  return fits();
+}
+
+bool IsSafeSignedIntArithFunc(const Expr& expr, const Schema& sc) {
+  if (!expr || expr->Type() != TT::kFunctionCallExp) {
+    return false;
+  }
+  const auto& fn = expr->AsFunctionCallExpression();
+  const Str name = AsciiToLower(fn.FuncName());
+  if (!rd::OneOf(SV(name), "safe_add", "safe_subtract", "safe_multiply") ||
+      fn.Args().size() != 2) {
+    return false;
+  }
+  for (const Expr& arg : fn.Args()) {
+    if (!arg || ContainsParameterSlot(arg)) {
+      return false;
+    }
+    const EffectSummary eff = SummarizeEffects(arg, &sc);
+    if (!eff.IsPure() || eff.may_throw) {
+      return false;
+    }
+    if (StaticExprValueTypeForProj(arg, sc) != VT::kInt64) {
+      return false;
+    }
+    if (arg->Type() == TT::kConstantValue && rd::ValOf(arg).IsUnsigned()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+size_t PromoteOneSidedExprEquiJoinRec(
+    const Memo& m, NodePtr& node,  // NOLINT(misc-no-recursion)
+    size_t* seq, CteBodyMap* cte_bodies) {
+  if (!node || node->expr.operation == LO::kEmpty || node->sample_barrier) {
+    return 0;
+  }
+  size_t rw = 0;
+  if (node->expr.operation == LO::kCteAnchor && node->kids.size() == 2 &&
+      node->kids[0] && node->kids[0]->expr.operation == LO::kCteProducer &&
+      node->kids[0]->kids.size() == 1 && node->kids[0]->kids[0] &&
+      node->expr.cte_id != plan_ir::kInvalidCteId) {
+    rw += PromoteOneSidedExprEquiJoinRec(m, node->kids[0], seq, cte_bodies);
+    const plan_ir::CteId cid = node->expr.cte_id;
+    const auto* meta = m.Ctes().Find(cid);
+    const bool register_body = (meta == nullptr || !meta->is_recursive) &&
+                               node->kids[0]->kids.size() == 1 &&
+                               node->kids[0]->kids[0] != nullptr;
+    const auto prev = cte_bodies->find(cid);
+    const bool had_prev = prev != cte_bodies->end();
+    const LogicalNode* prev_ptr = had_prev ? prev->second : nullptr;
+    if (register_body) {
+      (*cte_bodies)[cid] = node->kids[0]->kids[0].get();
+    }
+    rw += PromoteOneSidedExprEquiJoinRec(m, node->kids[1], seq, cte_bodies);
+    if (register_body) {
+      if (had_prev) {
+        (*cte_bodies)[cid] = prev_ptr;
+      } else {
+        cte_bodies->erase(cid);
+      }
+    }
+    return rw;
+  }
+  for (auto& kid : node->kids) {
+    rw += PromoteOneSidedExprEquiJoinRec(m, kid, seq, cte_bodies);
+  }
+  if (node->kids.size() != 2 || !node->kids[0] || !node->kids[1] ||
+      !rd::HasPred(node->expr) || !node->expr.target_list.empty() ||
+      node->expr.output_schema.ColumnCount() != 0 ||
+      node->kids[0]->sample_barrier || node->kids[1]->sample_barrier ||
+      node->kids[0]->expr.operation == LO::kEmpty ||
+      node->kids[1]->expr.operation == LO::kEmpty) {
+    return rw;
+  }
+  const LO op = node->expr.operation;
+  const uint8_t jt = node->expr.join_type;
+  bool allow_lhs = false;
+  bool allow_rhs = false;
+  bool is_inner = false;
+  bool emits_rhs = true;
+  if (op == LO::kJoin && jt == 0) {
+    allow_lhs = true;
+    allow_rhs = true;
+    is_inner = true;
+  } else if (op == LO::kOuterJoin && jt == 0) {
+    // Only pre-project on the preserved side of an outer join to avoid
+    // NULL-supplying-side hazards.
+    allow_lhs = true;
+  } else if (op == LO::kOuterJoin && jt == 1) {
+    allow_rhs = true;
+  } else if (op == LO::kSemiJoin || (op == LO::kAntiJoin && jt == 0)) {
+    allow_lhs = true;
+    allow_rhs = true;
+    emits_rhs = false;
+  } else {
+    return rw;
+  }
+
+  const auto is_eq_bin = [](const Expr& c) {
+    return c && c->Type() == TT::kBinaryExp &&
+           c->AsBinaryExpression().Op() == BO::kEquals;
+  };
+  auto conjs = SplitConjuncts(*node->expr.predicate);
+  const auto has_candidate = rg::any_of(conjs, [&](const Expr& c) {
+    if (!is_eq_bin(c)) {
+      return false;
+    }
+    const auto& b = c->AsBinaryExpression();
+    return b.Left() && b.Right() &&
+           (rd::IsCol(b.Left()) != rd::IsCol(b.Right()));
+  });
+  if (!has_candidate) {
+    return rw;
+  }
+
+  const auto lhs_cols_opt = CollectEquiSideCols(m, *node->kids[0], *cte_bodies);
+  const auto rhs_cols_opt = CollectEquiSideCols(m, *node->kids[1], *cte_bodies);
+  if (!lhs_cols_opt || !rhs_cols_opt) {
+    return rw;
+  }
+  const auto& lhs_cols = *lhs_cols_opt;
+  const auto& rhs_cols = *rhs_cols_opt;
+  if (!EquiSideColsLossless(lhs_cols) || !EquiSideColsLossless(rhs_cols)) {
+    return rw;
+  }
+  std::vector<EquiSideCol> emitted_cols = lhs_cols;
+  if (emits_rhs) {
+    emitted_cols.insert(emitted_cols.end(), rhs_cols.begin(), rhs_cols.end());
+    if (!EquiSideColsLossless(emitted_cols)) {
+      return rw;
+    }
+  }
+
+  const auto resolve_in = [](const std::vector<EquiSideCol>& cols,
+                             const Col& target) -> std::optional<size_t> {
+    if (target.name.empty() || target.name == "*") {
+      return std::nullopt;
+    }
+    std::optional<size_t> hit;
+    for (size_t i = 0; i < cols.size(); ++i) {
+      const Col& ec = cols[i].col;
+      const bool ok = target.schema.empty()
+                          ? IdentifierEquals(ec.name, target.name)
+                          : (IdentifierEquals(ec.schema, target.schema) &&
+                             IdentifierEquals(ec.name, target.name));
+      if (!ok) {
+        continue;
+      }
+      if (hit.has_value()) {
+        return std::nullopt;
+      }
+      hit = i;
+    }
+    return hit;
+  };
+  const auto resolve_lhs = [&](const Col& c) {
+    return resolve_in(lhs_cols, c);
+  };
+  const auto resolve_rhs = [&](const Col& c) {
+    return resolve_in(rhs_cols, c);
+  };
+
+  StrSet used_names;
+  CollectBareOutputNames(*node, &used_names);
+  for (const EquiSideCol& ec : lhs_cols) {
+    used_names.insert(AsciiToLower(ec.col.name));
+  }
+  for (const EquiSideCol& ec : rhs_cols) {
+    used_names.insert(AsciiToLower(ec.col.name));
+  }
+  const auto alloc_syn = [&]() -> Str {
+    while (true) {
+      Str name = "$ejk_" + std::to_string((*seq)++);
+      if (used_names.insert(AsciiToLower(name)).second) {
+        return name;
+      }
+    }
+  };
+
+  std::vector<NE> added_lhs;
+  std::vector<NE> added_rhs;
+  size_t promoted = 0;
+  for (Expr& conj : conjs) {
+    bool did_promote = false;
+    if (is_eq_bin(conj)) {
+      const auto& b = conj->AsBinaryExpression();
+      const bool col_left = rd::IsCol(b.Left()) && !rd::IsCol(b.Right());
+      const bool col_right = !rd::IsCol(b.Left()) && rd::IsCol(b.Right());
+      if (col_left || col_right) {
+        const Expr& col_e = col_left ? b.Left() : b.Right();
+        const Expr& expr_e = col_left ? b.Right() : b.Left();
+        const Col& acol = rd::ColOf(col_e);
+        const auto al = resolve_lhs(acol);
+        const auto ar = resolve_rhs(acol);
+        if (al.has_value() != ar.has_value() && expr_e &&
+            !ContainsParameterSlot(expr_e) && !ContainsVolatileCall(expr_e) &&
+            !ExpressionContainsQuery(expr_e) &&
+            !rd::ContainsAggregate(expr_e) &&
+            !rd::TreeContainsWindowCall(expr_e) &&
+            CollationOfExpression(col_e) == Collation::kNone &&
+            CollationOfExpression(expr_e) == Collation::kNone) {
+          const bool expr_on_rhs = al.has_value();
+          if ((expr_on_rhs && allow_rhs) || (!expr_on_rhs && allow_lhs)) {
+            const auto& a_cols = expr_on_rhs ? lhs_cols : rhs_cols;
+            const auto& b_cols = expr_on_rhs ? rhs_cols : lhs_cols;
+            const size_t a_idx = expr_on_rhs ? *al : *ar;
+            const auto resolve_a = [&](const Col& c) {
+              return expr_on_rhs ? resolve_lhs(c) : resolve_rhs(c);
+            };
+            const auto resolve_b = [&](const Col& c) {
+              return expr_on_rhs ? resolve_rhs(c) : resolve_lhs(c);
+            };
+            const LogicalNode& b_node = *node->kids[expr_on_rhs ? 1 : 0];
+            if (a_cols[a_idx].meta &&
+                IsPromotableScalarKeyMeta(*a_cols[a_idx].meta) &&
+                !ExprHasNonBinaryCollation(m, b_node.relations, expr_e)) {
+              const auto touched = expr_e->TouchedColumns();
+              std::vector<Column> b_sc_cols;
+              StrSet b_sc_seen;
+              bool b_ok = !touched.empty();
+              for (const Col& tc : touched) {
+                const auto bi = resolve_b(tc);
+                const auto ai = resolve_a(tc);
+                if (!bi || ai.has_value() || !b_cols[*bi].meta ||
+                    !IsPromotableScalarKeyMeta(*b_cols[*bi].meta)) {
+                  b_ok = false;
+                  break;
+                }
+                const Str key = AsciiToLower(b_cols[*bi].col.ToString());
+                if (b_sc_seen.insert(key).second) {
+                  b_sc_cols.push_back(*b_cols[*bi].meta);
+                }
+              }
+              if (b_ok) {
+                const Schema b_sc("", std::move(b_sc_cols));
+                const VT want_vt = a_cols[a_idx].meta->Type();
+                const VT got_vt = StaticExprValueTypeForProj(expr_e, b_sc);
+                if (got_vt == want_vt && got_vt != VT::kNull) {
+                  const EffectSummary eff = SummarizeEffects(expr_e, &b_sc);
+                  bool expr_safe = eff.IsPure() && !eff.may_throw;
+                  if (!expr_safe && want_vt == VT::kInt64) {
+                    expr_safe =
+                        IsSafeSignedIntArithFunc(expr_e, b_sc) ||
+                        IsOverflowSafeSignedIntAddSub(m, expr_e, b_node, b_cols,
+                                                      resolve_b, *cte_bodies);
+                  }
+                  // Reject expressions containing unsigned literals that could
+                  // change signedness in ProjectionPlan::CalcSchema (which
+                  // always constructs signed output columns for expressions).
+                  if (expr_safe) {
+                    std::vector<Expr> stack{expr_e};
+                    while (!stack.empty()) {
+                      Expr cur = std::move(stack.back());
+                      stack.pop_back();
+                      if (!cur) {
+                        continue;
+                      }
+                      if (cur->Type() == TT::kConstantValue &&
+                          (rd::ValOf(cur).IsUnsigned() ||
+                           rd::ValOf(cur).Collation() != 0)) {
+                        expr_safe = false;
+                        break;
+                      }
+                      for (const Expr& ch : ExpressionChildren(cur)) {
+                        stack.push_back(ch);
+                      }
+                    }
+                  }
+                  if (expr_safe) {
+                    const Str syn = alloc_syn();
+                    (expr_on_rhs ? added_rhs : added_lhs)
+                        .emplace_back(syn, expr_e);
+                    const Expr syn_ref = ColumnValueExp(Col("", syn));
+                    conj =
+                        col_left
+                            ? BinaryExpressionExp(col_e, BO::kEquals, syn_ref)
+                            : BinaryExpressionExp(syn_ref, BO::kEquals, col_e);
+                    ++promoted;
+                    did_promote = true;
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    if (!is_inner && !did_promote &&
+        (!conj || !rd::SafePlannerExpression(m, conj))) {
+      break;
+    }
+  }
+  if (promoted == 0) {
+    return rw;
+  }
+
+  const auto wrap_side = [](NodePtr& kid, const std::vector<EquiSideCol>& cols,
+                            std::vector<NE>& added, const char* tag) {
+    if (added.empty()) {
+      return;
+    }
+    TVec tl;
+    tl.reserve(cols.size() + added.size());
+    for (const EquiSideCol& ec : cols) {
+      tl.emplace_back("", ColumnValueExp(ec.col));
+    }
+    for (NE& ne : added) {
+      tl.push_back(std::move(ne));
+    }
+    const bool bl = kid->branch_local;
+    NodePtr p =
+        MakeUnaryLogicalNode(rd::MakeLE(LO::kProjection, {}, {}, std::move(tl)),
+                             std::move(kid), tag);
+    p->branch_local = bl;
+    kid = std::move(p);
+  };
+  wrap_side(node->kids[0], lhs_cols, added_lhs, "ejk_lhs:");
+  wrap_side(node->kids[1], rhs_cols, added_rhs, "ejk_rhs:");
+  node->expr.predicate = CombineConjuncts(std::move(conjs));
+  node->is_base_group = false;
+
+  const bool need_outer_proj =
+      !added_lhs.empty() || (!added_rhs.empty() && emits_rhs);
+  if (need_outer_proj) {
+    TVec outer_tl;
+    outer_tl.reserve(emitted_cols.size());
+    for (const EquiSideCol& ec : emitted_cols) {
+      outer_tl.emplace_back("", ColumnValueExp(ec.col));
+    }
+    const bool bl = node->branch_local;
+    const bool sb = node->sample_barrier;
+    NodePtr wrapped = MakeUnaryLogicalNode(
+        rd::MakeLE(LO::kProjection, {}, {}, std::move(outer_tl)),
+        std::move(node), "ejk_outer:");
+    PropagateFlags(*wrapped, bl, sb);
+    node = std::move(wrapped);
+  }
+  return rw + promoted;
+}
+
+// ============================================================================
 // Pass 9: simplify_aggregates (3 rules)
 // ============================================================================
 
@@ -11260,7 +12076,16 @@ PassManager<LogicalTree> BuildLogicalTreePassManager(
     return TreeEquivPropRec(m, props, t.root);
   });
   add("simplify_projections", [](LogicalTree& t) -> StatusOr<size_t> {
-    return SimplifyProjectionsRec(ContextMemo(t), t.root);
+    const Memo& m = ContextMemo(t);
+    size_t rw = SimplifyProjectionsRec(m, t.root);
+    size_t ejk_seq = 0;
+    CteBodyMap cte_bodies;
+    const size_t promoted =
+        PromoteOneSidedExprEquiJoinRec(m, t.root, &ejk_seq, &cte_bodies);
+    if (promoted > 0) {
+      rw += promoted + MergeAdjacentProjectionsRec(m, t.root);
+    }
+    return rw;
   });
   add("simplify_aggregates", [](LogicalTree& t) -> StatusOr<size_t> {
     const Memo& m = ContextMemo(t);

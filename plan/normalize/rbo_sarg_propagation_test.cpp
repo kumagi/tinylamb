@@ -351,5 +351,110 @@ TEST(RboSargPropagationTest, PullUpContradictionPreservesInnerSubtreeErrors) {
       << sql.Explain(safe_sql);
 }
 
+TEST(RboSargPropagationTest, OneSidedExprEquiJoinPromotionAndOverflowSafety) {
+  SargSql sql;
+  sql.Exec(
+      "CREATE TABLE ej_a (id INT64 PRIMARY KEY, s STRING, w INT64, "
+      "w32 INT32);");
+  sql.Exec(
+      "CREATE TABLE ej_b (id INT64 PRIMARY KEY, s STRING, w INT64, "
+      "w32 INT32);");
+  sql.Exec("INSERT INTO ej_a VALUES (1, 'foo', 100, 100), (2, 'bar', 0, 0);");
+  sql.Exec(
+      "INSERT INTO ej_b VALUES (10, 'FOO', 152, 152), (11, 'baz', NULL, 52);");
+
+  // Safe string expression: promoted to hash equi-join key, and SELECT * hides
+  // the synthetic `$ejk_` column.
+  const std::string lower_sql =
+      "SELECT * FROM ej_a a JOIN ej_b b ON a.s = LOWER(b.s)";
+  const std::string lower_plan = sql.Explain(lower_sql);
+  const auto lower_rows = sql.Query(lower_sql);
+  EXPECT_NE(lower_plan.find("$ejk_"), std::string::npos) << lower_plan;
+  ASSERT_EQ(lower_rows.size(), 1U);
+  EXPECT_EQ(lower_rows[0].values_.size(), 8U);
+  EXPECT_EQ(lower_rows[0].values_[0], Value(int64_t{1}));
+
+  // SAFE_SUBTRACT: promoted and returns NULL on INT64_MIN without throwing.
+  const std::string safe_sub_sql =
+      "SELECT a.id, b.id FROM ej_a a JOIN ej_b b "
+      "ON a.w = SAFE_SUBTRACT(b.w, 52)";
+  const std::string safe_sub_plan = sql.Explain(safe_sub_sql);
+  const auto safe_sub_rows = sql.Query(safe_sub_sql);
+  EXPECT_NE(safe_sub_plan.find("$ejk_"), std::string::npos) << safe_sub_plan;
+  ASSERT_EQ(safe_sub_rows.size(), 1U);
+  EXPECT_EQ(safe_sub_rows[0].values_[0], Value(int64_t{1}));
+  EXPECT_EQ(safe_sub_rows[0].values_[1], Value(int64_t{10}));
+
+  // INT32 subtraction cannot overflow INT64 -> promoted.
+  const std::string i32_sql =
+      "SELECT a.id, b.id FROM ej_a a JOIN ej_b b ON a.w = b.w32 - 52 "
+      "ORDER BY a.id";
+  const std::string i32_plan = sql.Explain(i32_sql);
+  const auto i32_rows = sql.Query(i32_sql);
+  EXPECT_NE(i32_plan.find("$ejk_"), std::string::npos) << i32_plan;
+  ASSERT_EQ(i32_rows.size(), 2U);
+
+  // Bounded INT64 subtraction (via WHERE b.w >= 0) -> promoted.
+  const std::string bounded_sql =
+      "SELECT a.id, b.id FROM ej_a a JOIN ej_b b "
+      "ON a.w = b.w - 52 WHERE b.w >= 0";
+  const std::string bounded_plan = sql.Explain(bounded_sql);
+  const auto bounded_rows = sql.Query(bounded_sql);
+  EXPECT_NE(bounded_plan.find("$ejk_"), std::string::npos) << bounded_plan;
+  ASSERT_EQ(bounded_rows.size(), 1U);
+
+  // Unbounded INT64 subtraction with INT64_MIN must NOT be pre-projected:
+  // when no row matches the first equi-key, it must NOT throw; when a row
+  // matches, it MUST still throw integer overflow.
+  sql.Exec("CREATE TABLE ej_ov_a (k INT64, w INT64);");
+  sql.Exec("CREATE TABLE ej_ov_b (k INT64, w INT64);");
+  sql.Exec("INSERT INTO ej_ov_a VALUES (1, 100);");
+  sql.Exec("INSERT INTO ej_ov_b VALUES (2, -9223372036854775808);");
+  const std::string ov_sql =
+      "SELECT a.k FROM ej_ov_a a JOIN ej_ov_b b "
+      "ON a.k = b.k AND a.w = b.w - 52";
+  EXPECT_EQ(sql.Explain(ov_sql).find("$ejk_"), std::string::npos)
+      << sql.Explain(ov_sql);
+  EXPECT_TRUE(sql.Query(ov_sql).empty());
+
+  sql.Exec("INSERT INTO ej_ov_a VALUES (2, 100);");
+  EXPECT_FALSE(sql.TryQuery(ov_sql).HasValue());
+
+  // ROW_NUMBER() >= 1 proves `rn - 1` cannot underflow INT64 -> promoted.
+  const std::string rn_sql =
+      "SELECT x.id, y.id FROM "
+      "(SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM ej_a) x "
+      "JOIN "
+      "(SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM ej_b) y "
+      "ON x.rn = y.rn - 1";
+  const std::string rn_plan = sql.Explain(rn_sql);
+  const auto rn_rows = sql.Query(rn_sql);
+  EXPECT_NE(rn_plan.find("$ejk_"), std::string::npos) << rn_plan;
+  ASSERT_EQ(rn_rows.size(), 1U);
+  EXPECT_EQ(rn_rows[0].values_[0], Value(int64_t{1}));
+  EXPECT_EQ(rn_rows[0].values_[1], Value(int64_t{11}));
+
+  // Multi-ref CTE self-join (TPC-DS q47/q57 shape) also inherits ROW_NUMBER()
+  // lower bound across kCteAnchor/kCteProducer.
+  const std::string cte_rn_sql =
+      "WITH v AS (SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM ej_a) "
+      "SELECT x.id, y.id FROM v x JOIN v y ON x.rn = y.rn - 1";
+  const std::string cte_rn_plan = sql.Explain(cte_rn_sql);
+  const auto cte_rn_rows = sql.Query(cte_rn_sql);
+  EXPECT_NE(cte_rn_plan.find("$ejk_"), std::string::npos) << cte_rn_plan;
+  ASSERT_EQ(cte_rn_rows.size(), 1U);
+  EXPECT_EQ(cte_rn_rows[0].values_[0], Value(int64_t{1}));
+  EXPECT_EQ(cte_rn_rows[0].values_[1], Value(int64_t{2}));
+
+  // Volatile and division-by-zero expressions are NEVER promoted.
+  const std::string vol_sql =
+      "SELECT a.id FROM ej_a a JOIN ej_b b ON a.w = b.w + CAST(RAND() AS "
+      "INT64)";
+  EXPECT_EQ(sql.Explain(vol_sql).find("$ejk_"), std::string::npos);
+  const std::string div_sql =
+      "SELECT a.id FROM ej_a a JOIN ej_b b ON a.w = 100 / b.w";
+  EXPECT_EQ(sql.Explain(div_sql).find("$ejk_"), std::string::npos);
+}
+
 }  // namespace
 }  // namespace tinylamb
