@@ -901,6 +901,7 @@ bool CodegenBuilder::EmitEncodedStage(
     LFn* fn{nullptr};
     BB* err_bb{nullptr};
     Val* cols{nullptr};
+    Val* lits{nullptr};
     Val* sel{nullptr};
     Val* count{nullptr};
     Val* rows{nullptr};
@@ -978,7 +979,7 @@ bool CodegenBuilder::EmitEncodedStage(
     SetIP(u, entry);
     Val* d = b.fn->getArg(0);
     b.cols = load_field(d, u.ptr, offsetof(EncStageRunDesc, cols));
-    Val* lits = load_field(d, u.ptr, offsetof(EncStageRunDesc, lit_vals));
+    b.lits = load_field(d, u.ptr, offsetof(EncStageRunDesc, lit_vals));
     b.sel = load_field(d, u.ptr, offsetof(EncStageRunDesc, sel));
     b.count = load_field(d, u.i64, offsetof(EncStageRunDesc, count));
     b.rows = load_field(d, u.ptr, offsetof(EncStageRunDesc, out_rows));
@@ -994,7 +995,7 @@ bool CodegenBuilder::EmitEncodedStage(
         if (read_specs[inst.lhs].kind == EK::kRle) b.rle.push_back(inst.lhs);
       } else if (inst.kind == LK::kFrameSlot && b.lit[inst.lhs] == nullptr) {
         b.lit[inst.lhs] =
-            u.LoadAt(u.i64, lits, u.I64(inst.lhs), alignof(int64_t), true);
+            u.LoadAt(u.i64, b.lits, u.I64(inst.lhs), alignof(int64_t), true);
       }
     }
     return b;
@@ -1003,7 +1004,7 @@ bool CodegenBuilder::EmitEncodedStage(
   // with one of two disjoint alias scopes.
   auto close_fn = [&](const Binding& b) {
     if (tier == JitCompileTier::kTierD) return;
-    vector<const Val*> in{b.fn->getArg(0), b.cols, b.sel};
+    vector<const Val*> in{b.fn->getArg(0), b.cols, b.lits, b.sel};
     for (const auto& c : b.col)
       in.insert(in.end(), {c.data, c.null_bm, c.aux_ptr, c.aux_null_bm});
     TagDisjointMemOps(b.fn, "tinylamb.encoded",
