@@ -12,6 +12,8 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <array>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -52,6 +54,20 @@ std::vector<Row> RunSql(TransactionContext& context, Database& database,
   }
   EXPECT_EQ(prepared.Value()->GetStatus(), Status::kSuccess) << sql;
   return rows;
+}
+
+// Final status of a statement that may fail while preparing or running.
+Status SqlStatus(TransactionContext& context, Database& database,
+                 std::string_view sql) {
+  SqlEngine engine(database);
+  StatusOr<Executor> prepared = engine.Prepare(context, sql);
+  if (!prepared.HasValue()) {
+    return prepared.GetStatus();
+  }
+  Row row;
+  while (prepared.Value()->Next(&row, nullptr)) {
+  }
+  return prepared.Value()->GetStatus();
 }
 
 std::vector<std::string> TextColumn(const std::vector<Row>& rows,
@@ -800,6 +816,16 @@ void ForResidentAndSpill(Fn&& body) {
   }
 }
 
+// The same, once on one thread and once on four.
+template <typename Fn>
+void ForResidentAndSpillThreads(Fn&& body) {
+  for (const char* threads : {"1", "4"}) {
+    SCOPED_TRACE(std::string("threads=") + threads);
+    const ScopedEnvVar max_threads("TINYLAMB_MAX_THREADS", threads);
+    ForResidentAndSpill(body);
+  }
+}
+
 int64_t Scalar(const std::vector<Row>& rows) {
   return rows.size() == 1 ? rows[0][0].AsInt64() : -1;
 }
@@ -1028,6 +1054,94 @@ TEST_F(SqlCollationTest, ConditionalCollationGroupsTheSameWhicheverRouteRuns) {
     plan += row[0].AsString() + "\n";
   }
   EXPECT_NE(plan.find("PartitionWiseChain("), std::string::npos) << plan;
+}
+
+TEST_F(SqlCollationTest, ContainerExtremesLookPastCaseInsensitiveTies) {
+  {
+    TransactionContext ctx = Begin();
+    RunSql(ctx, database(),
+           "CREATE TABLE ext (id INT64, s STRUCT<c STRING COLLATE 'und:ci', "
+           "n INT64>);");
+    RunSql(ctx, database(),
+           "INSERT INTO ext VALUES (1, STRUCT('a', 10)), (2, STRUCT('A', 1)), "
+           "(3, STRUCT('a', 20)), (4, NULL), (5, STRUCT('A', 5));");
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  ForResidentAndSpillThreads([&] {
+    TransactionContext ctx = Begin();
+    const auto run = [&](const std::string& sql) {
+      return RunSql(ctx, database(), sql);
+    };
+
+    const std::vector<Row> greatest =
+        run("SELECT GREATEST([COLLATE('A', 'und:ci'), COLLATE('b', 'und:ci')], "
+            "[COLLATE('a', 'und:ci'), COLLATE('z', 'und:ci')])[OFFSET(1)], "
+            "GREATEST(STRUCT(COLLATE('a', 'und:ci') AS c, 1 AS n), "
+            "STRUCT(COLLATE('A', 'und:ci') AS c, 10 AS n)).n;");
+    const std::vector<Row> least =
+        run("SELECT LEAST([COLLATE('a', 'und:ci'), COLLATE('z', 'und:ci')], "
+            "[COLLATE('A', 'und:ci'), COLLATE('B', 'und:ci')])[OFFSET(1)], "
+            "LEAST(STRUCT(COLLATE('a', 'und:ci') AS c, 10 AS n), "
+            "STRUCT(COLLATE('A', 'und:ci') AS c, 1 AS n)).n;");
+    const std::vector<Row> agg = run("SELECT MIN(s).n, MAX(s).n FROM ext;");
+    const std::vector<Row> grouped =
+        run("SELECT MOD(id, 2) AS g, MIN(s).n, MAX(s).n FROM ext GROUP BY g "
+            "ORDER BY g;");
+    std::vector<std::vector<Row>> framed;
+    for (const std::string frame :
+         {"ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW",
+          "ROWS BETWEEN 1 PRECEDING AND CURRENT ROW",
+          "ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING"}) {
+      framed.push_back(run(
+          "SELECT id, lo.n, hi.n FROM (SELECT id, MIN(s) OVER (ORDER BY id " +
+          frame + ") AS lo, MAX(s) OVER (ORDER BY id " + frame +
+          ") AS hi FROM ext) ORDER BY id;"));
+    }
+
+    ASSERT_EQ(greatest.size(), 1U);
+    EXPECT_EQ(greatest[0][0].AsStringView(), "z");
+    EXPECT_EQ(greatest[0][1].AsInt64(), 10);
+    ASSERT_EQ(least.size(), 1U);
+    EXPECT_EQ(least[0][0].AsStringView(), "B");
+    EXPECT_EQ(least[0][1].AsInt64(), 1);
+    EXPECT_EQ(IntColumn(agg, 0), (std::vector<int64_t>{1}));
+    EXPECT_EQ(IntColumn(agg, 1), (std::vector<int64_t>{20}));
+    EXPECT_EQ(IntColumn(grouped, 1), (std::vector<int64_t>{1, 5}));
+    EXPECT_EQ(IntColumn(grouped, 2), (std::vector<int64_t>{1, 20}));
+    EXPECT_EQ(IntColumn(framed[0], 1), (std::vector<int64_t>{10, 1, 1, 1, 1}));
+    EXPECT_EQ(IntColumn(framed[0], 2),
+              (std::vector<int64_t>{10, 10, 20, 20, 20}));
+    EXPECT_EQ(IntColumn(framed[1], 1), (std::vector<int64_t>{10, 1, 1, 20, 5}));
+    EXPECT_EQ(IntColumn(framed[1], 2),
+              (std::vector<int64_t>{10, 10, 20, 20, 5}));
+    EXPECT_EQ(IntColumn(framed[2], 1), (std::vector<int64_t>{1, 1, 1, 1, 1}));
+    EXPECT_EQ(IntColumn(framed[2], 2),
+              (std::vector<int64_t>{20, 20, 20, 20, 20}));
+  });
+}
+
+TEST_F(SqlCollationTest, ContainerExtremesRejectConflictingCollations) {
+  const std::string rows =
+      "(SELECT 1 AS id, STRUCT(COLLATE('a', 'und:ci') AS c, 1 AS n) AS s "
+      "UNION ALL SELECT 2, STRUCT(COLLATE('A', 'binary') AS c, 2 AS n))";
+  ForResidentAndSpillThreads([&] {
+    for (const std::string& sql :
+         {std::string("SELECT GREATEST([COLLATE('a', 'und:ci')], "
+                      "[COLLATE('A', 'binary')]);"),
+          "SELECT MIN(s).n FROM " + rows + ";",
+          "SELECT MAX(s) OVER (ORDER BY id ROWS UNBOUNDED PRECEDING) FROM " +
+              rows + ";",
+          "SELECT MIN(s) OVER () FROM " + rows + ";"}) {
+      SCOPED_TRACE(sql);
+      TransactionContext ctx = Begin();
+
+      const Status status = SqlStatus(ctx, database(), sql);
+
+      EXPECT_EQ(status, Status::kInvalidArgument);
+      EXPECT_NE(status.GetMessage().find("ollation"), std::string::npos)
+          << status;
+    }
+  });
 }
 
 }  // namespace tinylamb

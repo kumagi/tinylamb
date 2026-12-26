@@ -712,7 +712,50 @@ std::optional<int> CompareNumericDomain(const Value& a, const Value& b,
 }
 
 StatusOr<int> CompareContainerOrder(const Value& a, const Value& b,
-                                    bool for_order_by) {
+                                    bool for_order_by);
+
+// Three-way `<` over one pair of STRUCT fields (`in_struct`) or ARRAY elements.
+// NULL sorts first and 0 means the pair ties, so the next part decides. Text
+// folds by its own collation tag, as CompareWithCollation does for nested text,
+// which keeps this a strict weak ordering when tagged and untagged text mix.
+StatusOr<int> CompareContainerPart(  // NOLINT(misc-no-recursion)
+    const Value& l, const Value& r, bool in_struct) {
+  if (l.IsNull() || r.IsNull()) {
+    return Cmp3(!l.IsNull(), !r.IsNull());
+  }
+  if (l.type == VT::kVarChar && r.type == VT::kVarChar) {
+    if (HaveConflictingCollations(l, r)) {
+      return InvalidArg("Collation conflict between comparison operands");
+    }
+    const bool l_ci = l.IsCaseInsensitive(), r_ci = r.IsCaseInsensitive();
+    if (l_ci == r_ci) {
+      return CompareWithCollation(l, r);
+    }
+    if (HasComplianceEnumRanks()) [[unlikely]] {
+      return l_ci ? 1 : -1;  // Rank order and folded order do not interleave.
+    }
+    return CompareFoldedVarChar(l.value.varchar_value, l_ci,
+                                r.value.varchar_value, r_ci);
+  }
+  if (l.type == r.type && (l.type == VT::kArray || l.type == VT::kStruct)) {
+    return CompareContainerOrder(l, r, false);
+  }
+  if (l == r) {
+    return 0;
+  }
+  if (const auto cmp = CompareNumericDomain(l, r, in_struct)) {
+    return *cmp;
+  }
+  ASSIGN_OR_RETURN(bool, lt, l.TryLess(r));
+  if (lt) {
+    return -1;
+  }
+  ASSIGN_OR_RETURN(bool, gt, r.TryLess(l));
+  return gt ? 1 : 0;
+}
+
+StatusOr<int> CompareContainerOrder(  // NOLINT(misc-no-recursion)
+    const Value& a, const Value& b, bool for_order_by) {
   const bool is_array = a.type == VT::kArray;
   if (is_array) {
     const std::string at = CanonicalArrayElementType(a.ArrayElementSqlType());
@@ -731,28 +774,16 @@ StatusOr<int> CompareContainerOrder(const Value& a, const Value& b,
         is_array ? a.ArrayElements()[i] : a.StructFields()[i].second;
     const Value& r =
         is_array ? b.ArrayElements()[i] : b.StructFields()[i].second;
+    int c = 0;
     if (for_order_by) {
-      if (const int c = CompareForOrderBy(l, r); c != 0) {
-        return c;
-      }
-      continue;
+      c = CompareForOrderBy(l, r);
+    } else {
+      ASSIGN_OR_RETURN(int, part, CompareContainerPart(l, r, !is_array));
+      c = part;
     }
-    if (l == r) {
-      continue;
+    if (c != 0) {
+      return c;
     }
-    if (l.IsNull() || r.IsNull()) {
-      return l.IsNull() ? -1 : 1;
-    }
-    if (!is_array && ((l.type == VT::kInt64 && r.type == VT::kDouble) ||
-                      (l.type == VT::kDouble && r.type == VT::kInt64))) {
-      if (const auto cmp = CompareNumericDomain(l, r, true);
-          cmp.has_value() && *cmp != 0) {
-        return *cmp < 0 ? -1 : 1;
-      }
-      continue;
-    }
-    ASSIGN_OR_RETURN(bool, lt, l.TryLess(r));
-    return lt ? -1 : 1;
   }
   return Cmp3(na, nb);
 }

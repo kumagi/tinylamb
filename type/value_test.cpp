@@ -1628,6 +1628,80 @@ TEST(ValueTest, OperatorLessAgreesWithTryLessForVarchar) {
   }
 }
 
+TEST(ValueTest, TryLessSkipsTiedContainerPartsUnderCollation) {
+  const auto ci = [](const char* s) { return Value(s).WithCollation(2); };
+  const auto st = [](std::vector<Value> parts) {
+    std::vector<std::pair<std::string, Value>> fields;
+    for (Value& v : parts) {
+      fields.emplace_back("f", std::move(v));
+    }
+    return Value::Struct(std::move(fields));
+  };
+  const auto arr = [](std::vector<Value> parts) {
+    return Value::Array(std::move(parts), "STRING");
+  };
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  // The first part ties without being byte-equal, so the second one decides.
+  const std::vector<std::pair<Value, Value>> ordered = {
+      {st({ci("A"), Value(1)}), st({ci("a"), Value(10)})},
+      {st({ci("a"), Value(1)}), st({ci("A"), Value(10)})},
+      {arr({ci("A"), ci("b")}), arr({ci("a"), ci("Z")})},
+      {st({st({ci("a")}), Value(1)}), st({st({ci("A")}), Value(2)})},
+      {st({arr({ci("a")}), Value(1)}), st({arr({ci("A")}), Value(2)})},
+      {arr({ci("A")}), arr({ci("a"), ci("a")})},
+      {st({Value(nan), Value(1)}), st({Value(nan), Value(2)})},
+      {st({Value(-0.0), Value(1)}), st({Value(0.0), Value(2)})},
+      {st({Value(1), Value(1)}), st({Value(1.0), Value(2)})},
+      {st({Value(), Value(1)}), st({Value(), Value(2)})},
+      {st({Value()}), st({ci("a")})},
+      // Untagged text keeps its bytes, so 'A' < 'B' < und:ci 'a'.
+      {st({Value("A"), Value(2)}), st({ci("A"), Value(1)})},
+      {st({Value("B")}), st({ci("A")})}};
+  const std::vector<std::pair<Value, Value>> tied = {
+      {st({ci("A"), Value(1)}), st({ci("a"), Value(1)})},
+      {arr({ci("A"), ci("b")}), arr({ci("a"), ci("B")})},
+      {st({Value("a")}), st({ci("A")})}};
+
+  for (const auto& [low, high] : ordered) {
+    SCOPED_TRACE(low.AsString() + " < " + high.AsString());
+    const auto forward = low.TryLess(high);
+    const auto backward = high.TryLess(low);
+
+    ASSERT_TRUE(forward.HasValue()) << forward.GetStatus();
+    ASSERT_TRUE(backward.HasValue()) << backward.GetStatus();
+    EXPECT_TRUE(forward.Value());
+    EXPECT_FALSE(backward.Value());
+    EXPECT_TRUE(high.TryGreater(low).Value());
+  }
+  for (const auto& [left, right] : tied) {
+    SCOPED_TRACE(left.AsString() + " ~ " + right.AsString());
+    EXPECT_FALSE(left.TryLess(right).Value());
+    EXPECT_FALSE(right.TryLess(left).Value());
+  }
+}
+
+TEST(ValueTest, TryLessReportsNestedCollationConflicts) {
+  const auto st = [](Value v, int n) {
+    return Value::Struct({{"s", std::move(v)}, {"n", Value(n)}});
+  };
+  const Value ci = Value("a").WithCollation(2);
+  const Value binary = Value("a").WithCollation(1);
+  const std::vector<std::pair<Value, Value>> conflicts = {
+      {st(ci, 1), st(binary, 2)},
+      {Value::Array({ci}, "STRING"), Value::Array({binary}, "STRING")},
+      {st(st(ci, 1), 1), st(st(binary, 1), 2)}};
+
+  for (const auto& [left, right] : conflicts) {
+    SCOPED_TRACE(left.AsString() + " vs " + right.AsString());
+    EXPECT_EQ(left.TryLess(right).GetStatus(), Status::kInvalidArgument);
+    EXPECT_EQ(right.TryLess(left).GetStatus(), Status::kInvalidArgument);
+  }
+  // An earlier part that already differs decides before the conflict.
+  const Value low = Value::Struct({{"n", Value(1)}, {"s", ci}});
+  const Value high = Value::Struct({{"n", Value(2)}, {"s", binary}});
+  EXPECT_TRUE(low.TryLess(high).Value());
+}
+
 TEST(ValueTest, TryCompare_WithArrays_LexicographicAndPrefixOrdering) {
   Value a = Value::Array({Value(int64_t{1}), Value(int64_t{9})}, "INT64");
   Value b = Value::Array({Value(int64_t{2})}, "INT64");

@@ -295,6 +295,18 @@ struct PartitionKeyEq {
   }
 };
 
+// Whether `cand` replaces `best` in MIN / MAX. STRUCT pairs use TryLess so a
+// collation conflict fails here just as in the streaming accumulators.
+StatusOr<bool> ImprovesExtreme(const Value& cand, const Value& best,
+                               bool is_min) {
+  const Value& low = is_min ? cand : best;
+  const Value& high = is_min ? best : cand;
+  if (IsContainerPair(low, high)) {
+    return low.TryLess(high);
+  }
+  return ValueLess(low, high, true);
+}
+
 double NumericOf(const Value& value) {
   if (value.type == VT::kDouble) {
     return value.value.double_value;
@@ -1635,7 +1647,8 @@ StatusOr<Value> WindowRuntime::AggregateOverFrame(
       if (v.type == VT::kDouble && std::isnan(v.value.double_value)) {
         return v;
       }
-      if (is_min ? ValueLess(v, *best, true) : ValueLess(*best, v, true)) {
+      ASSIGN_OR_RETURN(bool, improves, ImprovesExtreme(v, *best, is_min));
+      if (improves) {
         best = &v;
       }
     }
