@@ -41,6 +41,7 @@
 #include "executor/detail/pipeline/pipeline_ops.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "expression/binary_expression.hpp"
+#include "expression/collation.hpp"
 #include "expression/column_value.hpp"
 #include "expression/jit.hpp"
 #include "expression/rewrite.hpp"
@@ -71,6 +72,8 @@ struct OocHashJoinContext::DictCodeJoinIndex {
   bool case_insensitive{false};
   // Some build key is not und:ci.
   bool plain_build{false};
+  // Some build key is explicitly binary, which und:ci probes conflict with.
+  bool binary_build{false};
   bool single_source_dict{false};
   std::vector<std::string> entry_storage;
   std::vector<std::string_view> entry_views;
@@ -825,24 +828,6 @@ bool ContainsUnmatchableKeyPart(const Value& v) {
   return false;
 }
 
-bool ContainsCaseInsensitiveValue(const Value& v) noexcept {
-  if (v.IsNull()) {
-    return false;
-  }
-  if (v.IsCaseInsensitive()) {
-    return true;
-  }
-  if (v.type == Vt::kArray) {
-    return std::ranges::any_of(v.ArrayElements(), ContainsCaseInsensitiveValue);
-  }
-  if (v.type == Vt::kStruct) {
-    return std::ranges::any_of(v.StructFields(), [](const auto& field) {
-      return ContainsCaseInsensitiveValue(field.second);
-    });
-  }
-  return false;
-}
-
 uint64_t BSwap64(uint64_t v) { return __builtin_bswap64(v); }
 uint32_t BSwap32(uint32_t v) { return __builtin_bswap32(v); }
 
@@ -1138,7 +1123,7 @@ void ComputeJoinTilePartitionHashes(const TileView& tile, const Slots& cols,
         continue;
       }
       if (build_key_ci_out != nullptr && i < build_key_ci_out->size() &&
-          ContainsCaseInsensitiveValue(v)) {
+          HoldsCaseInsensitiveText(v)) {
         (*build_key_ci_out)[i] = 1;
       }
       if (!safe && ContainsUnmatchableKeyPart(v)) {
@@ -1395,53 +1380,80 @@ Status MarkBitUndoable(std::vector<uint8_t>* bits, uint64_t idx,
 
 // One und:ci value folds the index bytes of its whole key column, so untagged
 // 'X' and 'x' can meet in one chain. SQL `=` folds a pair only when either of
-// its two values asks for it.
-bool FoldedKeyPartMatches(const Value& left,  // NOLINT(misc-no-recursion)
-                          const Value& right) noexcept {
+// its two values asks for it, and rejects und:ci against explicit binary.
+StatusOr<bool> FoldedKeyPartMatches(  // NOLINT(misc-no-recursion)
+    const Value& left, const Value& right) {
   if (left.type != right.type) {
     return true;
   }
   if (left.type == ValueType::kVarChar) {
+    if (HaveConflictingCollations(left, right)) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "Collation conflict between comparison operands");
+    }
     return left.IsCaseInsensitive() || right.IsCaseInsensitive() ||
            left.value.varchar_value == right.value.varchar_value;
   }
-  if (left.type == ValueType::kArray) {
-    return std::ranges::equal(left.ArrayElements(), right.ArrayElements(),
-                              FoldedKeyPartMatches);
-  }
-  if (left.type == ValueType::kStruct) {
-    return std::ranges::equal(left.StructFields(), right.StructFields(),
-                              [](const auto& l, const auto& r) {
-                                return FoldedKeyPartMatches(l.second, r.second);
-                              });
-  }
-  return true;
-}
-
-// Rechecks a build / probe pair whose folded index bytes are equal.
-bool FoldedKeysMatch(const Spec& spec, const std::vector<uint8_t>* key_ci,
-                     const Row& build_row, const Row& probe_row) noexcept {
-  if (key_ci == nullptr) {
+  const bool is_array = left.type == ValueType::kArray;
+  if (!is_array && left.type != ValueType::kStruct) {
     return true;
   }
-  const auto& bcols = BuildCols(spec);
-  const auto& pcols = ProbeCols(spec);
-  for (size_t i = 0; i < key_ci->size() && i < bcols.size(); ++i) {
-    if ((*key_ci)[i] != 0U && bcols[i] < build_row.Count() &&
-        pcols[i] < probe_row.Count() &&
-        !FoldedKeyPartMatches(build_row[bcols[i]], probe_row[pcols[i]])) {
+  const size_t n =
+      is_array ? left.ArrayElements().size() : left.StructFields().size();
+  if (n !=
+      (is_array ? right.ArrayElements().size() : right.StructFields().size())) {
+    return false;
+  }
+  for (size_t i = 0; i < n; ++i) {
+    ASSIGN_OR_RETURN(
+        bool, same,
+        is_array ? FoldedKeyPartMatches(left.ArrayElements()[i],
+                                        right.ArrayElements()[i])
+                 : FoldedKeyPartMatches(left.StructFields()[i].second,
+                                        right.StructFields()[i].second));
+    if (!same) {
       return false;
     }
   }
   return true;
 }
 
-// Which text parts of a key fold, in key order. Rows with equal key bytes match
-// the same probes only when these agree too.
+// Rechecks a build / probe pair whose folded index bytes are equal. As in any
+// conjunction, a key column that differs hides an error raised by another one.
+StatusOr<bool> FoldedKeysMatch(const Spec& spec,
+                               const std::vector<uint8_t>* key_ci,
+                               const Row& build_row, const Row& probe_row) {
+  if (key_ci == nullptr) {
+    return true;
+  }
+  const auto& bcols = BuildCols(spec);
+  const auto& pcols = ProbeCols(spec);
+  Status failure = Status::kSuccess;
+  for (size_t i = 0; i < key_ci->size() && i < bcols.size(); ++i) {
+    if ((*key_ci)[i] == 0U || bcols[i] >= build_row.Count() ||
+        pcols[i] >= probe_row.Count()) {
+      continue;
+    }
+    const StatusOr<bool> same =
+        FoldedKeyPartMatches(build_row[bcols[i]], probe_row[pcols[i]]);
+    if (!same.HasValue()) {
+      if (failure.ok()) {
+        failure = same.GetStatus();
+      }
+    } else if (!same.Value()) {
+      return false;
+    }
+  }
+  RETURN_IF_FAIL(failure);
+  return true;
+}
+
+// The collation of each text part of a key, in key order. Rows with equal key
+// bytes match, or conflict with, the same probes only when these agree too.
 void AppendKeyFoldTags(const Value& v,  // NOLINT(misc-no-recursion)
                        std::string* out) {
   if (v.type == ValueType::kVarChar) {
-    out->push_back(v.IsCaseInsensitive() ? '\1' : '\0');
+    out->push_back(static_cast<char>(v.Collation()));
   } else if (v.type == ValueType::kArray) {
     for (const Value& elem : v.ArrayElements()) {
       AppendKeyFoldTags(elem, out);
@@ -1509,7 +1521,9 @@ Status StepActiveProbeRow(const OocHashJoinSpec& spec,
     Row candidate;
     if (build_tile) candidate = build_tile->RowAt(static_cast<uint32_t>(bi));
     const Row& brow = build_tile ? candidate : build_rows[bi];
-    if (!FoldedKeysMatch(spec, facts.key_ci, brow, state->row)) {
+    ASSIGN_OR_RETURN(bool, keys_match,
+                     FoldedKeysMatch(spec, facts.key_ci, brow, state->row));
+    if (!keys_match) {
       continue;
     }
     const Row& left_r = spec.build_left ? brow : state->row;
@@ -3044,6 +3058,7 @@ Status BuildDictCodeJoinIndex(PipelineContext* ctx, OocHashJoinContext& jc,
   }
 
   bool plain_build = use_tuples;  // Tuples hold untagged text only.
+  bool binary_build = false;
   auto read_build_key = [&](size_t bi, bool* is_null, StringSlice* slice_buf,
                             std::string_view* sv_out) -> bool {
     *is_null = false;
@@ -3071,6 +3086,7 @@ Status BuildDictCodeJoinIndex(PipelineContext* ctx, OocHashJoinContext& jc,
       return false;
     }
     plain_build |= !v.IsCaseInsensitive();
+    binary_build |= CollationOf(v) == Collation::kBinary;
     *sv_out = v.value.varchar_value;
     return true;
   };
@@ -3272,6 +3288,7 @@ Status BuildDictCodeJoinIndex(PipelineContext* ctx, OocHashJoinContext& jc,
         idx->build_codec = build_codec;
         idx->case_insensitive = ci;
         idx->plain_build = plain_build;
+        idx->binary_build = binary_build;
         idx->single_source_dict = single_source_dict;
         idx->entry_storage = std::move(entries);
         idx->entry_views.reserve(idx->entry_storage.size());
@@ -3530,7 +3547,7 @@ StatusOr<bool> TryProbeDictCodeBatch(
   // Folded entries answer `=` only for pairs in which one side is und:ci.
   if ((idx.case_insensitive && p_coll != 2 && idx.plain_build) ||
       (idx.case_insensitive && p_coll == 1) ||
-      (p_coll == 2 && idx.build_codec.collation == 1)) {
+      (p_coll == 2 && (idx.binary_build || idx.build_codec.collation == 1))) {
     return false;
   }
   const PhysType code_phys = PhysType::DictCode(
@@ -5609,7 +5626,7 @@ void ObserveRowBuildKeyMeta(const Row& row, const Slots& build_cols,
     const slot_t c = build_cols[i];
     if (c >= row.Count() || row[c].IsNull()) {
       has_null_key = has_null_key || !any_null_safe;
-    } else if (ContainsCaseInsensitiveValue(row[c])) {
+    } else if (HoldsCaseInsensitiveText(row[c])) {
       key_ci[i] = 1;
     }
   }
@@ -5716,7 +5733,7 @@ Status MaybePromoteRowCiAndRebuild(const Ctx* ctx, const JoinSide& s,
   for (size_t i = 0; i < pcols.size() && i < s.ci->size(); ++i) {
     const slot_t c = pcols[i];
     if ((*s.ci)[i] == 0U && c < probe_row.Count() && !probe_row[c].IsNull() &&
-        ContainsCaseInsensitiveValue(probe_row[c])) {
+        HoldsCaseInsensitiveText(probe_row[c])) {
       (*s.ci)[i] = 1;
       promoted = true;
     }
@@ -10676,11 +10693,12 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
       for (const slot_t c : bcols) {
         AppendKeyFoldTags(a[c], &a_tags);
         AppendKeyFoldTags(b[c], &b_tags);
-        if (!FoldedKeyPartMatches(a[c], b[c])) {
-          return false;
-        }
       }
-      return a_tags == b_tags;
+      // Alike tags cannot conflict, so only a mismatch is left to look for.
+      return a_tags == b_tags && std::ranges::all_of(bcols, [&](slot_t c) {
+               const StatusOr<bool> same = FoldedKeyPartMatches(a[c], b[c]);
+               return same.HasValue() && same.Value();
+             });
     };
     RETURN_IF_FAIL(BuildHashIndexWithCallback(
         ctx, SideOf(jc), &key_scratch_,

@@ -1588,4 +1588,75 @@ TEST_F(SqlCollationTest, MixedCollationProbesIgnoreTheChoiceOfIndex) {
   });
 }
 
+// und:ci meeting explicit binary is an error for every join that compares the
+// two, as it is for `=`; an index or a hash table must not hide it.
+TEST_F(SqlCollationTest, JoinsReportCollationConflicts) {
+  {
+    TransactionContext ctx = Begin();
+    RunSql(ctx, database(),
+           "CREATE TABLE idx_bin (id INT64, k STRING COLLATE 'binary');");
+    RunSql(ctx, database(), "CREATE INDEX idx_bk ON idx_bin(k);");
+    RunSql(ctx, database(),
+           "CREATE TABLE no_idx (id INT64, k STRING COLLATE 'binary');");
+    for (const std::string name : {"idx_bin", "no_idx"}) {
+      RunSql(ctx, database(),
+             "INSERT INTO " + name + " VALUES (1, 'a'), (2, 'A');");
+    }
+    RunSql(ctx, database(),
+           "INSERT INTO idx_bin SELECT i, CONCAT('k', CAST(i AS STRING)) "
+           "FROM UNNEST(GENERATE_ARRAY(3, 2000)) AS i;");
+    RunSql(ctx, database(), "ANALYZE TABLE idx_bin;");
+    RunSql(ctx, database(),
+           "CREATE TABLE pr_ci (id INT64, s STRING COLLATE 'und:ci');");
+    RunSql(ctx, database(), "INSERT INTO pr_ci VALUES (10, 'a'), (20, NULL);");
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  ForResidentAndSpillThreads([&] {
+    for (const std::string table : {"idx_bin", "no_idx"}) {
+      const std::string with =
+          "WITH p AS (SELECT id, COALESCE(s, 'k5') AS k FROM pr_ci LIMIT 10) ";
+      const std::string all_ci =
+          "WITH p AS (SELECT id, s AS k FROM pr_ci LIMIT 10) ";
+      // The last two force a nested loop and pin what it reports.
+      for (
+          const std::string& rest : std::vector<std::string>{
+              "SELECT p.id FROM p JOIN " + table + " t ON p.k = t.k",
+              "SELECT p.id FROM p LEFT JOIN " + table + " t ON p.k = t.k",
+              "SELECT t.id FROM p RIGHT JOIN " + table + " t ON p.k = t.k",
+              "SELECT id FROM p WHERE EXISTS (SELECT 1 FROM " + table +
+                  " t WHERE t.k = p.k)",
+              "SELECT id FROM p WHERE NOT EXISTS (SELECT 1 FROM " + table +
+                  " t WHERE t.k = p.k)",
+              "SELECT id FROM p WHERE k IN (SELECT k FROM " + table + ")",
+              "SELECT id FROM p WHERE k NOT IN (SELECT k FROM " + table + ")",
+              "SELECT t.id FROM " + table + " t WHERE t.k IN (SELECT k FROM p)",
+              "SELECT p.id FROM (SELECT id, STRUCT(k AS c) AS k FROM p) p JOIN "
+              "(SELECT id, STRUCT(k AS c) AS k FROM " +
+                  table + ") t ON p.k = t.k",
+              "SELECT p.id FROM p JOIN " + table +
+                  " t ON p.k = t.k OR p.id = t.id",
+              "SELECT p.id FROM p JOIN " + table +
+                  " t ON p.k <= t.k AND p.k >= t.k"}) {
+        // The planner keeps EXISTS over declared conflicting columns as a
+        // subquery, which no join operator sees.
+        for (const std::string& cte :
+             rest.find("EXISTS") != std::string::npos
+                 ? std::vector<std::string>{with}
+                 : std::vector<std::string>{with, all_ci}) {
+          SCOPED_TRACE(cte + rest);
+          TransactionContext ctx = Begin();
+          EXPECT_EQ(SqlStatus(ctx, database(), cte + rest + ";").GetCode(),
+                    StatusCode::kInvalidArgument);
+        }
+      }
+      // Another key that differs settles the conjunction without an error.
+      TransactionContext ctx = Begin();
+      const std::string both = " t ON p.k = t.k AND p.id = t.id";
+      EXPECT_TRUE(RunSql(ctx, database(),
+                         with + "SELECT p.id FROM p JOIN " + table + both + ";")
+                      .empty());
+    }
+  });
+}
+
 }  // namespace tinylamb
