@@ -9984,5 +9984,92 @@ TEST(PipelineP3aTest, L5aCacheAwareTileSizingClampsWideOrTightGrantStages) {
   }
 }
 
+TEST(PipelineP3aTest, HighProgramPreservesPreImportedRankingLimit) {
+  const Schema base_sc("t", {Column("k", ValueType::kInt64)});
+  const Schema win_sc =
+      base_sc + Schema("w", {Column("rn", ValueType::kInt64)});
+  auto rn_expr = std::make_shared<WindowFunctionCallExpression>();
+  rn_expr->function = "ROW_NUMBER";
+  rn_expr->order_by.push_back({.expression = ColumnValueExp("t.k")});
+  auto spec = std::make_shared<LambWindow::Spec>();
+  spec->outputs = {NamedExpression("rn", rn_expr)};
+
+  auto make_tail = [&](std::optional<HighRankingLimit> rl, bool shared_cte,
+                       bool multi_user,
+                       std::optional<int64_t> filter_cap = std::nullopt) {
+    HighProgram::Tail tail;
+    auto& vals = tail.emplace_back();
+    vals.op = HighOp::kValues;
+    vals.schema = base_sc;
+    vals.attrs = std::make_shared<const std::vector<Row>>();
+
+    auto& win = tail.emplace_back();
+    win.op = HighOp::kWindow;
+    win.schema = win_sc;
+    win.inputs = {{0, {}, {}}};
+    win.shared_cte = shared_cte;
+    win.attrs = LambWindow{spec, rl, false, false};
+
+    if (multi_user) {
+      auto hj = std::make_shared<HighJoin>();
+      hj->kind = JoinKind::kInner;
+      hj->left_keys = {ColumnName("t", "k")};
+      hj->right_keys = {ColumnName("t", "k")};
+      auto& join = tail.emplace_back();
+      join.op = HighOp::kJoin;
+      join.schema = win_sc + win_sc;
+      join.attrs = std::shared_ptr<const HighJoin>(std::move(hj));
+      join.inputs = {{1, {}, {0}}, {1, {}, {0}}};
+    } else {
+      auto& flt = tail.emplace_back();
+      flt.op = HighOp::kFilter;
+      flt.schema = win_sc;
+      flt.inputs = {{1, {}, {}}};
+      flt.predicate =
+          filter_cap ? BinaryExpressionExp(ColumnValueExp("w.rn"),
+                                           BinaryOperation::kLessThanEquals,
+                                           ConstantValueExp(Value(*filter_cap)))
+                     : ConstantValueExp(Value(true));
+    }
+    return tail;
+  };
+
+  // Pre-imported limit survives on a private single-user chain.
+  {
+    HighProgram prog(make_tail(HighRankingLimit{0, 5}, false, false));
+    ASSERT_SUCCESS(prog.GetStatus());
+    const auto& rl = prog.Instructions()[1].Window()->ranking_limit;
+    ASSERT_TRUE(rl.has_value());
+    EXPECT_EQ(rl->slot, 0U);
+    EXPECT_EQ(rl->limit, 5U);
+    EXPECT_FALSE(rl->from_consumer);
+  }
+  // Tighter consumer filter tightens pre-imported limit via min on same slot.
+  {
+    HighProgram prog(make_tail(HighRankingLimit{0, 5}, false, false, 3));
+    ASSERT_SUCCESS(prog.GetStatus());
+    const auto& rl = prog.Instructions()[1].Window()->ranking_limit;
+    ASSERT_TRUE(rl.has_value());
+    EXPECT_EQ(rl->limit, 3U);
+  }
+  // Shared CTE or multi-user window clears pre-imported limit.
+  {
+    HighProgram prog(make_tail(HighRankingLimit{0, 5}, true, false));
+    ASSERT_SUCCESS(prog.GetStatus());
+    EXPECT_FALSE(prog.Instructions()[1].Window()->ranking_limit.has_value());
+  }
+  {
+    HighProgram prog(make_tail(HighRankingLimit{0, 5}, false, true));
+    ASSERT_SUCCESS(prog.GetStatus());
+    EXPECT_FALSE(prog.Instructions()[1].Window()->ranking_limit.has_value());
+  }
+  // Stale consumer-inferred limit is discarded when no filter constrains it.
+  {
+    HighProgram prog(make_tail(HighRankingLimit{0, 5, true}, false, false));
+    ASSERT_SUCCESS(prog.GetStatus());
+    EXPECT_FALSE(prog.Instructions()[1].Window()->ranking_limit.has_value());
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

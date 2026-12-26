@@ -7731,7 +7731,10 @@ void HighProgram::AnalyzeOrder() {
 
 void HighProgram::DiscardStatementHints() {
   for (auto& node : nodes_) {
-    if (auto* window = node.Window()) window->ranking_limit.reset();
+    if (auto* window = node.Window(); window && window->ranking_limit &&
+                                      window->ranking_limit->from_consumer) {
+      window->ranking_limit.reset();
+    }
     node.vector_range.reset();
   }
 }
@@ -7741,6 +7744,18 @@ void HighProgram::DiscardStatementHints() {
 void HighProgram::PlanConsumerHints(const LambEditor& edit) {
   using namespace high_detail;
   DiscardStatementHints();
+  // Preserve pre-imported (`!from_consumer`) ranking limits only when the
+  // window sits on a private single-user chain and still passes `Supports`.
+  for (size_t i = 0; i < nodes_.size(); ++i) {
+    if (auto* window = nodes_[i].Window(); window && window->ranking_limit) {
+      if (edit.Users(i).size() != 1 || nodes_[i].shared_cte || !window->spec ||
+          !HighRankingLimit::Supports(window->spec->outputs,
+                                      window->ranking_limit->slot,
+                                      window->ranking_limit->limit)) {
+        window->ranking_limit.reset();
+      }
+    }
+  }
   for (const auto& n : nodes_) {
     if (n.op != HighOp::kFilter && n.op != HighOp::kTopN) continue;
     if (n.op == HighOp::kFilter && (!n.predicate || n.predicate_enforced ||
@@ -7847,7 +7862,14 @@ void HighProgram::PlanConsumerHints(const LambEditor& edit) {
         }
       }
       if (best_limit) {
-        target.Window()->ranking_limit = *best_limit;
+        best_limit->from_consumer = true;
+        auto& cur = target.Window()->ranking_limit;
+        if (!cur || cur->from_consumer) {
+          if (!cur || best_limit->limit < cur->limit) cur = *best_limit;
+        } else if (cur->slot == best_limit->slot &&
+                   best_limit->limit < cur->limit) {
+          cur->limit = best_limit->limit;
+        }
       }
       continue;
     }
