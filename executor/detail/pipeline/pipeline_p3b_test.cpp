@@ -6975,5 +6975,74 @@ TEST(PipelineP3bTest, SqlEngineCompositeKeyHashJoinMatchesOracleAndSpill) {
   }
 }
 
+TEST(PipelineP3bTest, SqlEngineWindowDoubleAndExtremumDabaParity) {
+  const std::string prefix = "p3b_win_dbl_daba_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(prefix));
+  const ScopeExit db_cleanup([&] { db->DeleteAll(); });
+  SqlEngine eng(*db);
+  TransactionContext txn = db->BeginContext();
+  ASSERT_EQ(eng.Execute(txn,
+                        "CREATE TABLE w (g INT64, k INT64, iv INT64, "
+                        "dv DOUBLE);")
+                .GetStatus(),
+            Status::kSuccess);
+  ASSIGN_OR_ASSERT_FAIL(
+      QueryResult, w_ins,
+      eng.Execute(txn,
+                  "INSERT INTO w VALUES "
+                  "(0, 1, 10, 1.25), (0, 2, NULL, 2.5), (0, 3, -5, 3.75), "
+                  "(0, 3, 20, NULL), (0, 4, 7, 1e16), (0, 5, 3, 1.0), "
+                  "(0, 6, 8, -1e16), "
+                  "(1, 1, NULL, -0.0), (1, 2, 4, 0.0), (1, 3, 2, 5.0);"));
+  ASSERT_EQ(w_ins.AffectedRows(), 10);
+  ASSERT_EQ(txn.PreCommit(), Status::kSuccess);
+
+  const std::vector<std::string> queries{
+      // Q5 shape: sliding SUM(DOUBLE) ROWS BETWEEN 2 PRECEDING AND CURRENT ROW.
+      "SELECT g, k, iv, SUM(dv) OVER (PARTITION BY g ORDER BY k, iv ROWS "
+      "BETWEEN 2 PRECEDING AND CURRENT ROW) FROM w ORDER BY g, k, iv;",
+      // Exact cancellation via lazy ExactF64Sum promotion + peer ties.
+      "SELECT g, k, iv, SUM(dv) OVER (PARTITION BY g ORDER BY k RANGE BETWEEN "
+      "UNBOUNDED PRECEDING AND CURRENT ROW) FROM w ORDER BY g, k, iv;",
+      // Whole-partition AVG(DOUBLE) + bounded sliding AVG(DOUBLE).
+      "SELECT g, k, iv, AVG(dv) OVER (PARTITION BY g), AVG(dv) OVER (PARTITION "
+      "BY g ORDER BY k, iv ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM w "
+      "ORDER BY g, k, iv;",
+      // MIN/MAX INT64 & DOUBLE (bounded DABA + unbounded).
+      "SELECT g, k, iv, MIN(iv) OVER (PARTITION BY g ORDER BY k, iv ROWS "
+      "BETWEEN 1 PRECEDING AND 1 FOLLOWING), MAX(dv) OVER (PARTITION BY g "
+      "ORDER BY k, iv ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM w ORDER "
+      "BY g, k, iv;",
+  };
+  auto run_all = [&](bool disable_jit, bool force_spill) {
+    const ScopedEnvVar dj("TINYLAMB_DISABLE_STAGE_JIT",
+                          disable_jit ? "1" : "0");
+    const ScopedEnvVar sp("TINYLAMB_FORCE_SPILL", force_spill ? "1" : "0");
+    const ScopedEnvVar se("TINYLAMB_JIT_SYNC", "1");
+    TransactionContext ro = db->BeginContext();
+    std::vector<std::vector<std::string>> out;
+    for (const auto& q : queries) {
+      auto qr = eng.Execute(ro, q);
+      EXPECT_EQ(qr.GetStatus(), Status::kSuccess) << q;
+      std::vector<std::string> rs;
+      if (qr.GetStatus().ok()) {
+        for (const Row& r : qr.Value().Collect()) rs.push_back(r.ToString());
+        std::ranges::sort(rs);
+      }
+      out.push_back(std::move(rs));
+    }
+    return out;
+  };
+  const auto jit_res = run_all(/*disable_jit=*/false, /*force_spill=*/false);
+  const auto ref_res = run_all(/*disable_jit=*/true, /*force_spill=*/false);
+  const auto spill_res = run_all(/*disable_jit=*/false, /*force_spill=*/true);
+  ASSERT_EQ(jit_res.size(), queries.size());
+  for (size_t i = 0; i < queries.size(); ++i) {
+    EXPECT_EQ(jit_res[i], ref_res[i]) << "jit vs ref q=" << i;
+    EXPECT_EQ(jit_res[i], spill_res[i]) << "jit vs spill q=" << i;
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

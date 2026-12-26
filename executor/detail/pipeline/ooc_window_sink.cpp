@@ -11456,6 +11456,103 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
             if (handled_invertible) {
               continue;
             }
+            const bool is_dbl_win = call.kind == TupleWinKind::kSumDouble ||
+                                    call.kind == TupleWinKind::kAvgDouble;
+            const bool is_ext_win = call.kind == TupleWinKind::kMinInt ||
+                                    call.kind == TupleWinKind::kMaxInt ||
+                                    call.kind == TupleWinKind::kMinDouble ||
+                                    call.kind == TupleWinKind::kMaxDouble;
+            if (win_jit && (is_dbl_win || is_ext_win) &&
+                ensure_part_col(call.arg_col, col_off, /*need_vals=*/true)) {
+              const platform::Int128 s128 =
+                  static_cast<platform::Int128>(call.end_delta) -
+                  call.start_delta + 1;
+              const size_t mlive =
+                  std::min<size_t>(m, s128 >= static_cast<platform::Int128>(m)
+                                          ? m
+                                          : static_cast<size_t>(s128) + 1);
+              const size_t db =
+                  mlive <= (SIZE_MAX / 2U) / sizeof(WindowRingSlot)
+                      ? 2U * mlive * sizeof(WindowRingSlot)
+                      : SIZE_MAX;
+              if (db <= extra_budget_per_worker - part_col_bytes &&
+                  worker_scratch.Reserve(db)) {
+                const ScopeExit rel_db(
+                    [&]() noexcept { worker_scratch.Release(db); });
+                std::vector<WindowRingSlot> front, back;
+                if (RunAllocSafe(
+                        [&]() {
+                          front.resize(mlive);
+                          back.resize(mlive);
+                        },
+                        "window jit DABA stack allocation failed",
+                        SC::kMemoryLimitExceeded)
+                        .ok()) {
+                  const bool is_dbl_out = call.out_type == ValueType::kDouble;
+                  auto* out_bits =
+                      is_dbl_out ? reinterpret_cast<uint64_t*>(ob.dbls.data())
+                                 : reinterpret_cast<uint64_t*>(ob.ints.data());
+                  const uint64_t* cvals = part_col_vals.data();
+                  const uint64_t* cnulls =
+                      part_col_has_null ? part_col_nulls.data() : nullptr;
+                  constexpr size_t kChunk = 4096;
+                  std::array<uint64_t, kChunk / 64U> cnull_out;
+                  bool ok_j = true;
+                  bool oom_j = false;
+                  if (is_dbl_win) {
+                    WindowDoubleState dst;
+                    for (size_t r = 0; r < m; r += kChunk) {
+                      RETURN_IF_FAIL(ctx->CheckCancelled());
+                      const size_t r_end = std::min(r + kChunk, m);
+                      ok_j = win_jit->EvalDoubleScan(
+                          WindowFrameMode::kRowsBounded,
+                          call.kind == TupleWinKind::kAvgDouble, cvals, cnulls,
+                          order.data() + p_start, nullptr, 0, m,
+                          call.start_delta, call.end_delta, r, r_end,
+                          front.data(), back.data(), &dst, out_bits,
+                          cnull_out.data(), &oom_j);
+                      if (!ok_j) break;
+                      set_chunk_nulls(ci, p_start + r, r_end - r,
+                                      cnull_out.data());
+                    }
+                    if (oom_j) return Status::kMemoryLimitExceeded;
+                    if (ok_j) continue;
+                    clear_null_range(ci, p_start, p_end);
+                  } else {
+                    const WindowExtremumKind ek =
+                        call.kind == TupleWinKind::kMinInt
+                            ? WindowExtremumKind::kMinInt
+                        : call.kind == TupleWinKind::kMaxInt
+                            ? WindowExtremumKind::kMaxInt
+                        : call.kind == TupleWinKind::kMinDouble
+                            ? WindowExtremumKind::kMinDouble
+                            : WindowExtremumKind::kMaxDouble;
+                    WindowDabaState est;
+                    for (size_t r = 0; r < m; r += kChunk) {
+                      RETURN_IF_FAIL(ctx->CheckCancelled());
+                      const size_t r_end = std::min(r + kChunk, m);
+                      ok_j = win_jit->EvalDabaExtremum(
+                          ek, WindowFrameMode::kRowsBounded, cvals, cnulls,
+                          order.data() + p_start, nullptr, 0, m,
+                          call.start_delta, call.end_delta, r, r_end,
+                          front.data(), back.data(), &est, out_bits,
+                          cnull_out.data());
+                      if (!ok_j) break;
+                      set_chunk_nulls(ci, p_start + r, r_end - r,
+                                      cnull_out.data());
+                    }
+                    if (ok_j) continue;
+                    return false;
+                  }
+                }
+              }
+            }
+            if (part_col_bytes > 0) {
+              worker_scratch.Release(part_col_bytes);
+              part_col_bytes = 0;
+              part_col_idx = SIZE_MAX;
+              part_col_has_vals = false;
+            }
             const platform::Int128 span128 =
                 static_cast<platform::Int128>(call.end_delta) -
                 call.start_delta + 1;
@@ -11593,6 +11690,116 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
         }
 
         // Accumulator state for whole-partition and unbounded-preceding calls.
+        const bool is_dbl_win = call.kind == TupleWinKind::kSumDouble ||
+                                call.kind == TupleWinKind::kAvgDouble;
+        const bool is_ext_win = call.kind == TupleWinKind::kMinInt ||
+                                call.kind == TupleWinKind::kMaxInt ||
+                                call.kind == TupleWinKind::kMinDouble ||
+                                call.kind == TupleWinKind::kMaxDouble;
+        const bool all_peers = full_key_width == part_key_width;
+        const bool can_range_jit = all_peers || !peer_boundary.empty();
+        if (win_jit && (is_dbl_win || is_ext_win) &&
+            (call.frame != TupleFrameKind::kRangeUnboundedToCurrent ||
+             can_range_jit) &&
+            ensure_part_col(call.arg_col, col_off, /*need_vals=*/true)) {
+          const WindowFrameMode fm =
+              (call.frame == TupleFrameKind::kWholePartition ||
+               (call.frame == TupleFrameKind::kRangeUnboundedToCurrent &&
+                all_peers))
+                  ? WindowFrameMode::kWholePartition
+              : call.frame == TupleFrameKind::kRowsUnboundedToCurrent
+                  ? WindowFrameMode::kRowsUnbounded
+                  : WindowFrameMode::kRangeUnbounded;
+          const bool is_dbl_out = call.out_type == ValueType::kDouble;
+          auto* out_bits = is_dbl_out
+                               ? reinterpret_cast<uint64_t*>(ob.dbls.data())
+                               : reinterpret_cast<uint64_t*>(ob.ints.data());
+          const uint64_t* cvals = part_col_vals.data();
+          const uint64_t* cnulls =
+              part_col_has_null ? part_col_nulls.data() : nullptr;
+          const uint64_t* pmask = fm == WindowFrameMode::kRangeUnbounded
+                                      ? peer_boundary.data()
+                                      : nullptr;
+          constexpr size_t kChunk = 4096;
+          std::array<uint64_t, kChunk / 64U> cnull_out;
+          ExactF64Sum exact_acc;
+          WindowDoubleState dst;
+          dst.exact_sum = &exact_acc;
+          WindowDabaState est;
+          const WindowExtremumKind ek =
+              call.kind == TupleWinKind::kMinInt   ? WindowExtremumKind::kMinInt
+              : call.kind == TupleWinKind::kMaxInt ? WindowExtremumKind::kMaxInt
+              : call.kind == TupleWinKind::kMinDouble
+                  ? WindowExtremumKind::kMinDouble
+                  : WindowExtremumKind::kMaxDouble;
+          bool oom_j = false;
+          auto run_chunk = [&](size_t r0, size_t r1, uint64_t* obp,
+                               uint64_t* onp) noexcept -> bool {
+            return is_dbl_win
+                       ? win_jit->EvalDoubleScan(
+                             fm, call.kind == TupleWinKind::kAvgDouble, cvals,
+                             cnulls, order.data() + p_start, pmask, p_start, m,
+                             0, 0, r0, r1, nullptr, nullptr, &dst, obp, onp,
+                             &oom_j)
+                       : win_jit->EvalDabaExtremum(
+                             ek, fm, cvals, cnulls, order.data() + p_start,
+                             pmask, p_start, m, 0, 0, r0, r1, nullptr, nullptr,
+                             &est, obp, onp);
+          };
+          bool ok_j = true;
+          bool range_oversized_peer = false;
+          if (fm == WindowFrameMode::kWholePartition) {
+            if (m > kChunk) {
+              for (size_t r = 0; r < m && ok_j; r += kChunk) {
+                RETURN_IF_FAIL(ctx->CheckCancelled());
+                ok_j = run_chunk(r, std::min(r + kChunk, m), nullptr, nullptr);
+              }
+            }
+            for (size_t r = 0; r < m && ok_j; r += kChunk) {
+              RETURN_IF_FAIL(ctx->CheckCancelled());
+              const size_t r1 = std::min(r + kChunk, m);
+              ok_j = run_chunk(r, r1, out_bits, cnull_out.data());
+              if (ok_j)
+                set_chunk_nulls(ci, p_start + r, r1 - r, cnull_out.data());
+            }
+          } else if (fm == WindowFrameMode::kRowsUnbounded) {
+            for (size_t r = 0; r < m && ok_j; r += kChunk) {
+              RETURN_IF_FAIL(ctx->CheckCancelled());
+              const size_t r1 = std::min(r + kChunk, m);
+              ok_j = run_chunk(r, r1, out_bits, cnull_out.data());
+              if (ok_j)
+                set_chunk_nulls(ci, p_start + r, r1 - r, cnull_out.data());
+            }
+          } else {
+            // Peer-aligned chunks capped at `kChunk` (if a single peer group
+            // exceeds `kChunk`, fall back to the C++ scan below to avoid an
+            // unbilled temporary bitmap).
+            size_t r = 0;
+            while (r < m && ok_j) {
+              RETURN_IF_FAIL(ctx->CheckCancelled());
+              size_t r1 = std::min(r + kChunk, m);
+              if (r1 < m) {
+                size_t back_r = r1;
+                while (back_r > r && !is_peer_start(p_start + back_r)) --back_r;
+                if (back_r == r) {
+                  range_oversized_peer = true;
+                  break;
+                }
+                r1 = back_r;
+              }
+              ok_j = run_chunk(r, r1, out_bits, cnull_out.data());
+              if (ok_j)
+                set_chunk_nulls(ci, p_start + r, r1 - r, cnull_out.data());
+              r = r1;
+            }
+          }
+          if (oom_j) return Status::kMemoryLimitExceeded;
+          if (!range_oversized_peer) {
+            if (ok_j) continue;
+            return false;
+          }
+          clear_null_range(ci, p_start, p_end);
+        }
         TupleCallAgg acc;
         if (call.frame == TupleFrameKind::kWholePartition) {
           for (size_t i = p_start; i < p_end; ++i) {

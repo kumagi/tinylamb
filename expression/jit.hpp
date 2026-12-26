@@ -668,6 +668,44 @@ class JitEncodedStage {
 //  - Fixed `ROWS` frame circular-buffer O(1) add/sub in exact `i128` for
 //    invertible `COUNT`/`SUM(INT64)`/`AVG(INT64)`
 //    (`tinylamb_win_rows_invertible`)
+enum class WindowFrameMode : uint8_t {
+  kRowsUnbounded = 0,
+  kRangeUnbounded = 1,
+  kWholePartition = 2,
+  kRowsBounded = 3,
+};
+
+enum class WindowExtremumKind : uint8_t {
+  kMinInt = 0,
+  kMaxInt = 1,
+  kMinDouble = 2,
+  kMaxDouble = 3,
+};
+
+struct WindowDoubleState {
+  uint64_t win_lo{0};
+  uint64_t win_hi{0};
+  uint64_t cnt{0};
+  uint64_t sum_bits{0};
+  uint64_t front_len{0};
+  uint64_t back_len{0};
+  uint64_t back_cnt{0};
+  uint64_t back_sum_bits{0};
+  uint64_t flags{1};  // bit 0: allow_twosum, bit 1: is_exact
+  void* exact_sum{nullptr};
+};
+
+struct WindowDabaState {
+  uint64_t win_lo{0};
+  uint64_t win_hi{0};
+  uint64_t has_val{0};
+  uint64_t ext_bits{0};
+  uint64_t front_len{0};
+  uint64_t back_len{0};
+  uint64_t has_back{0};
+  uint64_t back_bits{0};
+};
+
 class JitWindowStage {
  public:
   // Per-kernel lazy single-module compilation under Tier A (mirrors
@@ -677,7 +715,9 @@ class JitWindowStage {
     kRank = 1,
     kNav = 2,
     kFixedRows = 3,
-    kCount = 4,
+    kDoubleScan = 4,
+    kDabaExtremum = 5,
+    kCount = 6,
   };
   static constexpr size_t kKernelCount = static_cast<size_t>(Kernel::kCount);
 
@@ -708,6 +748,31 @@ class JitWindowStage {
       const uint32_t* order_p, size_t m, int64_t start_delta, int64_t end_delta,
       size_t rel_lo, size_t rel_hi, WindowFixedRowsState* state,
       uint64_t* out_bits, uint64_t* out_nulls) const noexcept;
+
+  // Compiled `SUM`/`AVG(DOUBLE)` window scan: Knuth `TwoSum` with lazy exact
+  // promotion to `ExactF64Sum` (unbounded/whole-partition) and DABA Two-Stack
+  // (`kRowsBounded`, bailing on inexact/non-finite `TwoSum` for exact
+  // fallback). For `kWholePartition`, passing `out_bits == nullptr` accumulates
+  // `[rel_lo, rel_hi)` into `*state` without emitting; a subsequent call emits.
+  [[nodiscard]] bool EvalDoubleScan(
+      WindowFrameMode frame, bool is_avg, const uint64_t* vals,
+      const uint64_t* nulls, const uint32_t* order_p, const uint64_t* peer_mask,
+      size_t peer_base, size_t m, int64_t start_delta, int64_t end_delta,
+      size_t rel_lo, size_t rel_hi, WindowRingSlot* front, WindowRingSlot* back,
+      WindowDoubleState* state, uint64_t* out_bits, uint64_t* out_nulls,
+      bool* out_oom = nullptr) const noexcept;
+
+  // Compiled `MIN`/`MAX` (`INT64`/`DOUBLE`) window scan across unbounded,
+  // whole-partition, and fixed bounded ROWS (DABA Two-Stack) frames. Returns
+  // `false` on `DOUBLE` `NaN` so caller falls back to the Row-level NaN path;
+  // preserves leftmost `-0.0`/`+0.0` via strict ordered comparisons.
+  [[nodiscard]] bool EvalDabaExtremum(
+      WindowExtremumKind kind, WindowFrameMode frame, const uint64_t* vals,
+      const uint64_t* nulls, const uint32_t* order_p, const uint64_t* peer_mask,
+      size_t peer_base, size_t m, int64_t start_delta, int64_t end_delta,
+      size_t rel_lo, size_t rel_hi, WindowRingSlot* front, WindowRingSlot* back,
+      WindowDabaState* state, uint64_t* out_bits,
+      uint64_t* out_nulls) const noexcept;
 
   using DescVoidFn = void (*)(const void*);
   using DescStateVoidFn = void (*)(const void*, void*);

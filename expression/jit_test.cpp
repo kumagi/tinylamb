@@ -24788,4 +24788,188 @@ TEST(JitTest, HtProbeCompositeU128MultiInt64AndDictCodeParity) {
   }
 }
 
+TEST(JitTest, P23WindowDoubleExactSumAndDabaExtremumParity) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using FM = WindowFrameMode;
+  using EK = WindowExtremumKind;
+  const ScopedEnvVar sync_env("TINYLAMB_JIT_SYNC", "1");
+
+  // 1. Exact DOUBLE SUM/AVG via TwoSum + lazy ExactF64Sum promotion + DABA.
+  const std::vector<double> dvals{-0.0, -0.0,  1.25, 2.5, 3.75, 1e16,
+                                  1.0,  -1e16, 0.5,  0.0, -0.0, 4.0};
+  const size_t m = dvals.size();
+  std::vector<uint64_t> dbits(m);
+  for (size_t i = 0; i < m; ++i) dbits[i] = std::bit_cast<uint64_t>(dvals[i]);
+  // Peer groups: [0,2), [2,4), [4,8), [8,12)
+  const uint64_t peer_mask =
+      (1ULL << 0) | (1ULL << 2) | (1ULL << 4) | (1ULL << 8);
+  const uint64_t nulls = (1ULL << 3);
+  std::vector<uint32_t> ord(m);
+  for (size_t i = 0; i < m; ++i) ord[i] = static_cast<uint32_t>(m - 1U - i);
+
+  // Also test a short exact-only series for kRowsBounded DABA (no 1e16+1).
+  const std::vector<double> evals{1.25, 2.5, 3.75, 0.0, 5.0, 6.25, 7.5};
+  std::vector<uint64_t> ebits(evals.size());
+  for (size_t i = 0; i < evals.size(); ++i)
+    ebits[i] = std::bit_cast<uint64_t>(evals[i]);
+
+  for (const char* tier : {"A", "B", "D"}) {
+    const ScopedEnvVar te("TINYLAMB_JIT_TIER", tier);
+    const bool check_ir = std::string_view(tier) == "A";
+    if (check_ir) {
+      (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
+    }
+    std::optional<IrDumpCapture> dump;
+    if (check_ir) dump.emplace();
+    const auto wjit = JitWindowStage::Acquire();
+    ASSERT_TRUE(wjit.has_value()) << tier;
+
+    // kRowsUnbounded with exact promotion (1e16 + 1.0 - 1e16 == 1.0, -0.0).
+    for (const bool is_avg : {false, true}) {
+      std::vector<uint64_t> out(m, 0);
+      uint64_t on = ~uint64_t{0};
+      ExactF64Sum ex;
+      WindowDoubleState st;
+      st.exact_sum = &ex;
+      ASSERT_TRUE(wjit->EvalDoubleScan(
+          FM::kRowsUnbounded, is_avg, dbits.data(), &nulls, ord.data(), nullptr,
+          0, m, 0, 0, 0, m, nullptr, nullptr, &st, out.data(), &on));
+      EXPECT_EQ(on, 0ULL) << tier;
+      ExactF64Sum ref;
+      uint64_t rc = 0;
+      for (size_t i = 0; i < m; ++i) {
+        if (((nulls >> i) & 1ULL) == 0ULL) {
+          ref.Add(dvals[i]);
+          ++rc;
+        }
+        const double want =
+            is_avg ? (ref.Round() / static_cast<double>(rc)) : ref.Round();
+        EXPECT_EQ(out[ord[i]], std::bit_cast<uint64_t>(want))
+            << tier << " avg=" << is_avg << " i=" << i;
+      }
+      // Check -0.0 + -0.0 = -0.0 at i=1!
+      EXPECT_EQ(out[ord[1]], std::bit_cast<uint64_t>(-0.0));
+    }
+
+    // kRangeUnbounded with peer ties.
+    {
+      std::vector<uint64_t> out(m, 0);
+      uint64_t on = ~uint64_t{0};
+      ExactF64Sum ex;
+      WindowDoubleState st;
+      st.exact_sum = &ex;
+      ASSERT_TRUE(wjit->EvalDoubleScan(
+          FM::kRangeUnbounded, false, dbits.data(), &nulls, nullptr, &peer_mask,
+          0, m, 0, 0, 0, m, nullptr, nullptr, &st, out.data(), &on));
+      // Peer [4,8) ends after 1e16 + 1.0 - 1e16 -> 1.25 + 3.75 + 1.0 = 6.0.
+      for (size_t i = 4; i < 8; ++i) {
+        EXPECT_DOUBLE_EQ(std::bit_cast<double>(out[i]), 6.0) << tier;
+      }
+    }
+
+    // kWholePartition two-pass accumulate + emit.
+    {
+      std::vector<uint64_t> out(m, 0);
+      uint64_t on = ~uint64_t{0};
+      ExactF64Sum ex;
+      WindowDoubleState st;
+      st.exact_sum = &ex;
+      ASSERT_TRUE(wjit->EvalDoubleScan(
+          FM::kWholePartition, false, dbits.data(), &nulls, nullptr, nullptr, 0,
+          m, 0, 0, 0, 5, nullptr, nullptr, &st, nullptr, nullptr));
+      ASSERT_TRUE(wjit->EvalDoubleScan(
+          FM::kWholePartition, false, dbits.data(), &nulls, nullptr, nullptr, 0,
+          m, 0, 0, 5, m, nullptr, nullptr, &st, nullptr, nullptr));
+      ASSERT_TRUE(wjit->EvalDoubleScan(
+          FM::kWholePartition, false, dbits.data(), &nulls, nullptr, nullptr, 0,
+          m, 0, 0, 0, m, nullptr, nullptr, &st, out.data(), &on));
+      for (size_t i = 0; i < m; ++i) {
+        EXPECT_DOUBLE_EQ(std::bit_cast<double>(out[i]), 10.5) << tier;
+      }
+    }
+
+    // kRowsBounded DABA exact TwoSum (Q5 shape) + inexact bailout.
+    {
+      std::array<WindowRingSlot, 4> f{}, b{};
+      std::vector<uint64_t> out(evals.size(), 0);
+      uint64_t on = ~uint64_t{0};
+      const uint64_t en = (1ULL << 3);
+      WindowDoubleState st;
+      ASSERT_TRUE(wjit->EvalDoubleScan(FM::kRowsBounded, false, ebits.data(),
+                                       &en, nullptr, nullptr, 0, evals.size(),
+                                       -2, 0, 0, evals.size(), f.data(),
+                                       b.data(), &st, out.data(), &on));
+      EXPECT_DOUBLE_EQ(std::bit_cast<double>(out[2]), 7.5);
+      EXPECT_DOUBLE_EQ(std::bit_cast<double>(out[3]), 6.25);
+      EXPECT_DOUBLE_EQ(std::bit_cast<double>(out[4]), 8.75);
+      // Inexact 1e16 + 1.0 must bail out cleanly (returns false, not OOM).
+      std::vector<uint64_t> bout(m, 0);
+      uint64_t bon = 0;
+      WindowDoubleState bst;
+      bool oom = true;
+      EXPECT_FALSE(wjit->EvalDoubleScan(
+          FM::kRowsBounded, false, dbits.data(), nullptr, nullptr, nullptr, 0,
+          m, -1, 0, 0, m, f.data(), b.data(), &bst, bout.data(), &bon, &oom));
+      EXPECT_FALSE(oom);
+    }
+
+    // 2. MIN/MAX DABA: INT64 + DOUBLE (-0.0/+0.0 leftmost tie + NaN bailout).
+    {
+      const std::array<double, 4> tz{-0.0, +0.0, +0.0, -0.0};
+      std::array<uint64_t, 4> tzb{};
+      for (size_t i = 0; i < 4; ++i) tzb[i] = std::bit_cast<uint64_t>(tz[i]);
+      std::array<WindowRingSlot, 4> f{}, b{};
+      std::array<uint64_t, 4> out{};
+      uint64_t on = ~uint64_t{0};
+      WindowDabaState st;
+      ASSERT_TRUE(wjit->EvalDabaExtremum(EK::kMinDouble, FM::kRowsBounded,
+                                         tzb.data(), nullptr, nullptr, nullptr,
+                                         0, 4, -1, 0, 0, 4, f.data(), b.data(),
+                                         &st, out.data(), &on));
+      // [0,1] -> -0.0 leftmost; [2,3] -> +0.0 leftmost!
+      EXPECT_EQ(out[1], std::bit_cast<uint64_t>(-0.0)) << tier;
+      EXPECT_EQ(out[3], std::bit_cast<uint64_t>(+0.0)) << tier;
+
+      // NaN bailout.
+      const std::array<uint64_t, 2> nb{
+          std::bit_cast<uint64_t>(1.0),
+          std::bit_cast<uint64_t>(std::numeric_limits<double>::quiet_NaN())};
+      st = {};
+      EXPECT_FALSE(wjit->EvalDabaExtremum(
+          EK::kMaxDouble, FM::kRowsUnbounded, nb.data(), nullptr, nullptr,
+          nullptr, 0, 2, 0, 0, 0, 2, nullptr, nullptr, &st, out.data(), &on));
+
+      // INT64 bounded sliding MAX with NULLs and all-following disjoint jump.
+      const std::array<int64_t, 6> iv{5, 1, 9, -3, 4, 2};
+      std::array<uint64_t, 6> ib{};
+      for (size_t i = 0; i < 6; ++i) ib[i] = static_cast<uint64_t>(iv[i]);
+      const uint64_t inull = (1ULL << 2);
+      std::array<uint64_t, 6> iout{};
+      uint64_t ion = 0;
+      st = {};
+      ASSERT_TRUE(wjit->EvalDabaExtremum(
+          EK::kMaxInt, FM::kRowsBounded, ib.data(), &inull, nullptr, nullptr, 0,
+          6, 1, 2, 0, 6, f.data(), b.data(), &st, iout.data(), &ion));
+      // rel 0: {1, NULL}->1; rel 1: {NULL,-3}->-3; rel 5: empty->NULL.
+      EXPECT_EQ(static_cast<int64_t>(iout[0]), 1);
+      EXPECT_EQ(static_cast<int64_t>(iout[1]), -3);
+      EXPECT_EQ((ion >> 5U) & 1ULL, 1ULL);
+    }
+
+    if (check_ir) {
+      for (const char* pfx :
+           {"tinylamb_window_double_rows_u-", "tinylamb_window_double_range_u-",
+            "tinylamb_window_double_whole-", "tinylamb_window_double_bounded-",
+            "tinylamb_window_daba_rows_u-", "tinylamb_window_daba_bounded-"}) {
+        const auto irs = dump->ReadMatching(pfx, ".ll");
+        ASSERT_FALSE(irs.empty()) << pfx;
+        EXPECT_NE(irs.back().find("!alias.scope"), std::string::npos) << pfx;
+        for (const char* fmf : {" fast ", " reassoc ", " contract ", " nsz "}) {
+          EXPECT_EQ(irs.back().find(fmf), std::string::npos) << pfx << fmf;
+        }
+      }
+    }
+  }
+}
+
 }  // namespace tinylamb
