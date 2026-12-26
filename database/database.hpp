@@ -232,7 +232,7 @@ class Database final : public CatalogReader {
   [[nodiscard]] uint64_t TableStatsEpoch(std::string_view canonical) const;
   // Committed per-table layout epoch from PageManager (never bumped by
   // rolled-back DML). Defaults to 1 when no persisted metadata exists yet.
-  [[nodiscard]] uint64_t TableLayoutEpoch(page_id_t first_pid) const;
+  [[nodiscard]] uint64_t TableLayoutEpoch(page_id_t first_pid) const override;
   // Persisted TLSTMET9 analyzed_at_ms for `canonical` (0 if unanalyzed).
   [[nodiscard]] int64_t TablePersistedAnalyzedAtMs(
       std::string_view canonical) const;

@@ -57,6 +57,13 @@ class CatalogReader {
       std::string_view table_name) const {
     return TablePendingMutationCounts(table_name).committed_mutations;
   }
+  // Committed per-table layout epoch (never bumped by rolled-back DML).
+  // Returns 0 when the reader does not track committed epochs (callers fall
+  // back to Table::LayoutGeneration()); Database returns >= 1.
+  [[nodiscard]] virtual uint64_t TableLayoutEpoch(
+      page_id_t /*first_pid*/) const {
+    return 0;
+  }
   [[nodiscard]] virtual bool TracksCatalogCommitTimestamp() const noexcept {
     return false;
   }

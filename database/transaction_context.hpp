@@ -171,6 +171,19 @@ class TransactionContext {
     return *this;
   }
   CatalogReader* GetCatalog() const { return catalog_; }
+  // Committed layout epoch for `table` when backed by a CatalogReader that
+  // tracks it (never bumped by rolled-back DML), falling back to the volatile
+  // Table::LayoutGeneration() for catalog-less or synthetic tables.
+  [[nodiscard]] uint64_t TableLayoutEpoch(const Table& table) const {
+    if (catalog_ != nullptr && table.FirstPageId() != 0) {
+      if (const uint64_t epoch =
+              catalog_->TableLayoutEpoch(table.FirstPageId());
+          epoch != 0) {
+        return epoch;
+      }
+    }
+    return table.LayoutGeneration();
+  }
   std::mutex& CacheMutex() const { return cache_mutex_; }
   void EraseCachedRelation(std::string_view name);
   StatusOr<bool> TableExists(std::string_view name);

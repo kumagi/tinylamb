@@ -2026,7 +2026,7 @@ optional<feedback::FeedbackKey> TryBuildCeFeedbackKey(
     instances.push_back(feedback::RelationInstance{
         .alias = rel,
         .physical_table = tbl_name,
-        .layout_generation = tbl.LayoutGeneration(),
+        .layout_generation = ctx.TableLayoutEpoch(tbl),
     });
     in_sc = in_sc + rd::QualifySchema(tbl.GetSchema(), rel);
     rel_schemas.try_emplace(rel, tbl.GetSchema());
@@ -2170,7 +2170,7 @@ optional<feedback::FeedbackKey> TryBuildReplayedCeFeedbackKey(
     instances.push_back(feedback::RelationInstance{
         .alias = spec.aliases[i],
         .physical_table = spec.phys_tables[i],
-        .layout_generation = tbl_or.Value()->LayoutGeneration(),
+        .layout_generation = ctx.TableLayoutEpoch(*tbl_or.Value()),
     });
   }
   vector<Expr> bound_conjuncts;
@@ -2410,7 +2410,7 @@ vector<CeFeedbackNodeTarget> CollectIntermediateCeFeedbackTargets(
     }
     const Table& tbl = *tbl_or.Value();
     rels.push_back(
-        {rel, string(tbl.GetSchema().Name()), tbl.LayoutGeneration()});
+        {rel, string(tbl.GetSchema().Name()), ctx.TableLayoutEpoch(tbl)});
     rel_schemas.push_back(tbl.GetSchema());
     rel_schema_map.try_emplace(rel, tbl.GetSchema());
     in_sc = in_sc + rd::QualifySchema(tbl.GetSchema(), rel);

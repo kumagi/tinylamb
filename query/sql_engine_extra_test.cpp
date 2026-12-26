@@ -11594,4 +11594,85 @@ TEST_F(SqlEngineExtraTest, SetOperationUnionAllJoinEstimateMatchesTrueRows) {
   ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
 }
 
+TEST_F(SqlEngineExtraTest,
+       CeFeedbackKeyUsesCommittedLayoutEpochAcrossRollbackAndReopen) {
+  const std::string path = "sql_cefb_rb_epoch_" + RandomString(12);
+  uint64_t expected_epoch = 0;
+  uint64_t recorded_sig = 0;
+  uint64_t recorded_gen_hash = 0;
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(path));
+    db->SetAutoAnalyzeEnabled(false);
+    {
+      SqlEngine eng(*db);
+      auto ctx = db->BeginContext();
+      RunSql(&eng, &ctx, "CREATE TABLE rb_t (id INT64, a INT64)");
+      RunSql(&eng, &ctx,
+             "INSERT INTO rb_t VALUES (1, 10), (2, 10), (3, 20), (4, 30)");
+      RunSql(&eng, &ctx, "ANALYZE rb_t");
+      ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+
+      // Rolled-back DML advances volatile LayoutGeneration, not committed
+      // epoch.
+      auto check_before = db->BeginReadOnlyContext();
+      ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl,
+                            check_before.GetTable("rb_t"));
+      expected_epoch = check_before.TableLayoutEpoch(*tbl);
+      const uint64_t vol_before = tbl->LayoutGeneration();
+      ASSERT_EQ(check_before.PreCommit(), Status::kSuccess);
+
+      auto rb = db->BeginContext();
+      RunSql(&eng, &rb, "INSERT INTO rb_t VALUES (999, 10)");
+      ASSERT_EQ(rb.Abort(), Status::kSuccess);
+
+      auto ro = db->BeginReadOnlyContext();
+      ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl_after_rb,
+                            ro.GetTable("rb_t"));
+      EXPECT_GT(tbl_after_rb->LayoutGeneration(), vol_before);
+      EXPECT_EQ(ro.TableLayoutEpoch(*tbl_after_rb), expected_epoch);
+
+      const auto rows = RunSql(&eng, &ro, "SELECT id FROM rb_t WHERE a = 10");
+      ASSERT_EQ(rows.size(), 2U);
+      ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
+
+      const auto snap = db->ExportSharedCeFeedback();
+      ASSERT_FALSE(snap.exact_entries.empty());
+      recorded_sig = snap.exact_entries.front().plan_signature;
+      recorded_gen_hash = snap.exact_entries.front().layout_generation;
+    }
+  }
+
+  // Reopen: the exact FeedbackKey stored before restart must match the
+  // committed epoch reconstructed on reopen (not the bumped volatile gen).
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db2,
+                          Database::Create(path));
+    db2->SetAutoAnalyzeEnabled(false);
+    auto ro = db2->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl2, ro.GetTable("rb_t"));
+    EXPECT_EQ(ro.TableLayoutEpoch(*tbl2), expected_epoch);
+    EXPECT_EQ(tbl2->LayoutGeneration(), expected_epoch);
+    const std::vector<feedback::RelationInstance> insts{
+        {.alias = "rb_t",
+         .physical_table = "rb_t",
+         .layout_generation = expected_epoch}};
+    const std::vector<Expression> preds{BinaryExpressionExp(
+        ColumnValueExp(ColumnName("rb_t.a")), BinaryOperation::kEquals,
+        ConstantValueExp(Value(int64_t{10})))};
+    const auto key = feedback::BuildCanonicalFeedbackKey(
+        static_cast<uint8_t>(cascades::LogicalOperator::kScan), insts, preds);
+    ASSERT_TRUE(key.has_value());
+    EXPECT_EQ(recorded_sig, key->plan_signature);
+    EXPECT_EQ(recorded_gen_hash, key->layout_generation);
+
+    SqlEngine s2(*db2);
+    const auto peek = s2.CeFeedback().Peek(*key);
+    ASSERT_TRUE(peek.has_value());
+    EXPECT_DOUBLE_EQ(peek->observed_rows, 2.0);
+    ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
+    db2->DeleteAll();
+  }
+}
+
 }  // namespace tinylamb
