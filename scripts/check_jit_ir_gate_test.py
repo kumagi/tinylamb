@@ -1831,6 +1831,62 @@ entry:
         for e in f_sql
     ))
 
+  def test_w7_vpcompress_exempt_only_when_filter_reduce_fuses_selection_away(self):
+    me_ok = {"total": 0, "unjustified": 0}
+
+    def _corp(explain_text: str | None, *, compressstore_post: int = 0):
+      c = _make_corpus("sql", vpcompress=0, compressstore_post=compressstore_post)
+      if explain_text is not None:
+        with tempfile.TemporaryDirectory() as td:
+          ep = Path(td) / "explain.txt"
+          ep.write_text(explain_text, encoding="utf-8")
+          c["explain_materialization"] = jg.parse_explain_materialization_boundaries([ep])
+      return c
+
+    fused_clean = (
+        "Pipeline: Stage 0 (StreamAggregate): FullScan -> StreamAggregate "
+        "dop=8 fused_filter_reduce_batches=82 selection_compactions=0 "
+        "lamb_select_jit_batches=0 lamb_encoded_jit_batches=0\n"
+    )
+    fused_enc_only = (
+        "Pipeline: Stage 0 (StreamAggregate): FullScan -> StreamAggregate "
+        "dop=8 fused_filter_reduce_batches=82 selection_compactions=0 "
+        "lamb_select_jit_batches=10 lamb_encoded_jit_batches=10\n"
+    )
+    fused_with_compact = (
+        "Pipeline: Stage 0 (StreamAggregate): FullScan -> StreamAggregate "
+        "dop=8 fused_filter_reduce_batches=82 selection_compactions=2 "
+        "lamb_select_jit_batches=0 lamb_encoded_jit_batches=0\n"
+    )
+    fused_with_scalar_sel = (
+        "Pipeline: Stage 0 (StreamAggregate): FullScan -> StreamAggregate "
+        "dop=8 fused_filter_reduce_batches=82 selection_compactions=0 "
+        "lamb_select_jit_batches=5 lamb_encoded_jit_batches=0\n"
+    )
+    unfused = (
+        "Pipeline: Stage 0 (Output): FullScan -> Selection -> Output "
+        "dop=8 fused_filter_reduce_batches=0 selection_compactions=0\n"
+    )
+
+    f_clean, n_clean = jg.evaluate_gate("G5", {"sql": _corp(fused_clean)}, me_ok)
+    f_enc, _ = jg.evaluate_gate("G5", {"sql": _corp(fused_enc_only)}, me_ok)
+    f_compact, _ = jg.evaluate_gate("G5", {"sql": _corp(fused_with_compact)}, me_ok)
+    f_scalar_sel, _ = jg.evaluate_gate("G5", {"sql": _corp(fused_with_scalar_sel)}, me_ok)
+    f_cs_ir, _ = jg.evaluate_gate(
+        "G5", {"sql": _corp(fused_clean, compressstore_post=1)}, me_ok)
+    f_unfused, _ = jg.evaluate_gate("G5", {"sql": _corp(unfused)}, me_ok)
+    f_req, _ = jg.evaluate_gate(
+        "G5", {"sql": _corp(fused_clean)}, me_ok, require_vpcompress=True)
+
+    self.assertFalse(any("vpcompress" in e for e in f_clean))
+    self.assertTrue(any("skipped vpcompress>0" in n for n in n_clean))
+    self.assertFalse(any("vpcompress" in e for e in f_enc))
+    self.assertTrue(any("vpcompress instructions=0" in e for e in f_compact))
+    self.assertTrue(any("vpcompress instructions=0" in e for e in f_scalar_sel))
+    self.assertTrue(any("vpcompress instructions=0" in e for e in f_cs_ir))
+    self.assertTrue(any("vpcompress instructions=0" in e for e in f_unfused))
+    self.assertTrue(any("vpcompress instructions=0" in e for e in f_req))
+
 
 if __name__ == "__main__":
   unittest.main()

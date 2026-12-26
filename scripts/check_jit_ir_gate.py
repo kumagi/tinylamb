@@ -229,6 +229,9 @@ _EXPLAIN_MORSEL_REFILLS_RE = re.compile(r"\bmorsel_refills=(\d+)/(\d+)\b")
 _EXPLAIN_PARTITION_CHAINS_RE = re.compile(r"\bpartition_chains=(\d+)/(\d+)\b")
 _EXPLAIN_LAMB_FUSED_BATCHES_RE = re.compile(r"\blamb_fused_jit_batches=(\d+)\b")
 _EXPLAIN_LAMB_SELECT_BATCHES_RE = re.compile(r"\blamb_select_jit_batches=(\d+)\b")
+_EXPLAIN_LAMB_ENCODED_BATCHES_RE = re.compile(
+    r"\blamb_encoded_jit_batches=(\d+)\b"
+)
 _EXPLAIN_LAMB_PROJECT_BATCHES_RE = re.compile(
     r"\blamb_project_jit_batches=(\d+)\b"
 )
@@ -758,9 +761,11 @@ def parse_explain_materialization_boundaries(
   partition_chain_partitions = 0
   lamb_fused_jit_batches = 0
   lamb_select_jit_batches = 0
+  lamb_encoded_jit_batches = 0
   lamb_project_jit_batches = 0
   lamb_group_jit_batches = 0
   fused_filter_reduce_batches = 0
+  selection_compactions = 0
   jit_compiles = 0
   jit_compile_ms = 0.0
   jit_compile_ms_seen = False
@@ -793,6 +798,12 @@ def parse_explain_materialization_boundaries(
     )
     lamb_select_jit_batches += sum(
         int(m.group(1)) for m in _EXPLAIN_LAMB_SELECT_BATCHES_RE.finditer(text)
+    )
+    lamb_encoded_jit_batches += sum(
+        int(m.group(1)) for m in _EXPLAIN_LAMB_ENCODED_BATCHES_RE.finditer(text)
+    )
+    selection_compactions += sum(
+        int(m.group(1)) for m in _EXPLAIN_SEL_COMPACT_RE.finditer(text)
     )
     lamb_project_jit_batches += sum(
         int(m.group(1)) for m in _EXPLAIN_LAMB_PROJECT_BATCHES_RE.finditer(text)
@@ -852,9 +863,11 @@ def parse_explain_materialization_boundaries(
       "partition_chain_partitions": partition_chain_partitions,
       "lamb_fused_jit_batches": lamb_fused_jit_batches,
       "lamb_select_jit_batches": lamb_select_jit_batches,
+      "lamb_encoded_jit_batches": lamb_encoded_jit_batches,
       "lamb_project_jit_batches": lamb_project_jit_batches,
       "lamb_group_jit_batches": lamb_group_jit_batches,
       "fused_filter_reduce_batches": fused_filter_reduce_batches,
+      "selection_compactions": selection_compactions,
       "jit_compiles": jit_compiles,
       "jit_compile_ms": round(jit_compile_ms, 4),
       "jit_compile_ms_seen": jit_compile_ms_seen,
@@ -2542,9 +2555,34 @@ def evaluate_gate(
 
     # Track AVX-512 vpcompress across filter-bearing corpora.
     if eff_scope in ("sql", "jit_test", "all") and c["scalar_stage_files"] > 0 and c["obj_files_parsed"] > 0:
-      if c["has_avx512f"] or require_vpcompress:
-        any_avx512_filter = True
-      total_vpcompress += t["vpcompress"]
+      em_vp = c.get("explain_materialization") or {}
+      fused_fr_batches = int(em_vp.get("fused_filter_reduce_batches", 0))
+      sel_compactions = int(em_vp.get("selection_compactions", 0))
+      unfused_scalar_sel = max(
+          0,
+          int(em_vp.get("lamb_select_jit_batches", 0))
+          - int(em_vp.get("lamb_encoded_jit_batches", 0)),
+      )
+      vp_fused_away = (
+          not require_vpcompress
+          and t["vpcompress"] == 0
+          and int(t.get("compressstore_post", 0)) == 0
+          and int(em_vp.get("files_read", 0)) > 0
+          and fused_fr_batches > 0
+          and sel_compactions == 0
+          and unfused_scalar_sel == 0
+      )
+      if vp_fused_away:
+        notes.append(
+            f"[{label}] skipped vpcompress>0 requirement: "
+            f"fused_filter_reduce_batches={fused_fr_batches} with "
+            f"selection_compactions=0, unfused_scalar_select=0, "
+            f"compressstore_post=0"
+        )
+      else:
+        if c["has_avx512f"] or require_vpcompress:
+          any_avx512_filter = True
+        total_vpcompress += t["vpcompress"]
 
   # 14. Stage 3 LambLoop gates (F1/F2/L7 join probe/build, C3/S1-S5 encoded
   #   reads, C4 narrow lanes, F5 window stage, K15 sort/TopN stage, and
