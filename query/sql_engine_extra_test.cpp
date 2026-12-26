@@ -11283,4 +11283,71 @@ TEST_F(SqlEngineExtraTest, PlanCacheInvalidatesOnLargeOorDmlWithoutThrashing) {
   EXPECT_GT(PlanCacheStats().epoch_invalidations.load(), inv_before);
 }
 
+TEST_F(SqlEngineExtraTest,
+       SetOperationMergesOpenClippedBucketsAndUnclampedDistScale) {
+  {
+    auto ctx = database_->BeginContext();
+    RunSql(&*engine_, &ctx,
+           "CREATE TABLE so_a (id INT64 PRIMARY KEY, x INT64)");
+    RunSql(&*engine_, &ctx,
+           "CREATE TABLE so_b (id INT64 PRIMARY KEY, x INT64)");
+    RunSql(&*engine_, &ctx,
+           "CREATE TABLE so_m (id INT64 PRIMARY KEY, k INT64)");
+    std::string va, vb, vm;
+    for (int i = 1; i <= 200; ++i) {
+      if (i > 1) {
+        va += ", ";
+        vb += ", ";
+      }
+      va += "(" + std::to_string(i) + ", " + std::to_string(i) + ")";
+      vb += "(" + std::to_string(i) + ", " + std::to_string(i) + ")";
+    }
+    for (int i = 1; i <= 600; ++i) {
+      if (i > 1) vm += ", ";
+      vm +=
+          "(" + std::to_string(i) + ", " + std::to_string((i % 200) + 1) + ")";
+    }
+    RunSql(&*engine_, &ctx, "INSERT INTO so_a VALUES " + va);
+    RunSql(&*engine_, &ctx, "INSERT INTO so_b VALUES " + vb);
+    RunSql(&*engine_, &ctx, "INSERT INTO so_m VALUES " + vm);
+    RunSql(&*engine_, &ctx, "ANALYZE so_a");
+    RunSql(&*engine_, &ctx, "ANALYZE so_b");
+    RunSql(&*engine_, &ctx, "ANALYZE so_m");
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+  {
+    auto ro = database_->BeginReadOnlyContext();
+    // Both branches apply strict inequalities (creating open boundary buckets)
+    // and the outer filter selects an interior point.
+    const std::string explain_open =
+        ExplainText(&*engine_, &ro,
+                    "EXPLAIN SELECT x FROM ("
+                    "SELECT x FROM so_a WHERE x > 10 "
+                    "UNION ALL "
+                    "SELECT x FROM so_b WHERE x < 100) u "
+                    "WHERE u.x = 50");
+    EXPECT_NE(explain_open.find("SetOperation"), std::string::npos)
+        << explain_open;
+    const auto rows_open = RunSql(&*engine_, &ro,
+                                  "SELECT x FROM ("
+                                  "SELECT x FROM so_a WHERE x > 10 "
+                                  "UNION ALL "
+                                  "SELECT x FROM so_b WHERE x < 100) u "
+                                  "WHERE u.x = 50");
+    EXPECT_EQ(rows_open.size(), 2U);
+
+    // 1:N join branch increases DistScale() > 1.0 before UNION ALL.
+    const auto rows_scaled =
+        RunSql(&*engine_, &ro,
+               "SELECT x FROM ("
+               "SELECT so_a.x AS x FROM so_a JOIN so_m ON so_a.id = so_m.k "
+               "WHERE so_a.x > 10 "
+               "UNION ALL "
+               "SELECT x FROM so_b WHERE x < 100) u "
+               "WHERE u.x = 50");
+    EXPECT_EQ(rows_scaled.size(), 4U);
+    ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
+  }
+}
+
 }  // namespace tinylamb
