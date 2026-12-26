@@ -1245,4 +1245,42 @@ TEST_F(UnnestStructFieldTest, ConditionsReadElementFields) {
             std::string::npos);
 }
 
+TEST_F(UnnestStructFieldTest, QualifiedStarExpandsOneRelation) {
+  ExpectAll({
+      {"SELECT b.* EXCEPT (arr) FROM b, UNNEST(b.arr) AS x ORDER BY 1",
+       "1;1;2"},
+      {"SELECT f.* FROM f, UNNEST([7, 8]) AS x WHERE f.id = x - 6 ORDER BY 1",
+       "1;2"},
+      {"SELECT x.* FROM b, UNNEST(b.arr) AS x ORDER BY 1", "5;10;20"},
+      {"SELECT x.* FROM b, UNNEST(b.arr) AS x WITH OFFSET o ORDER BY 1",
+       "5,0;10,0;20,1"},
+      {"SELECT f.*, COUNT(*) FROM f, UNNEST([7, 8]) AS x GROUP BY f.id "
+       "ORDER BY 1",
+       "1,2;2,2;3,2"},
+      {"SELECT f.* FROM f, UNNEST([7]) AS x "
+       "QUALIFY ROW_NUMBER() OVER (ORDER BY f.id DESC) = 1",
+       "3"},
+  });
+}
+
+TEST_F(UnnestStructFieldTest, StarExpandsStructElementsIntoFields) {
+  ExpectAll({
+      {"SELECT x.* FROM UNNEST([STRUCT(1 AS a, 2 AS b)]) AS x", "1,2"},
+      {"SELECT * FROM UNNEST([STRUCT(1 AS a, 2 AS b)]) AS x", "1,2"},
+      {"SELECT x.* FROM UNNEST([STRUCT(1 AS a, 2 AS b)]) AS x WITH OFFSET o",
+       "1,2,0"},
+      {"SELECT x.* EXCEPT (a) FROM UNNEST([STRUCT(1 AS a, 2 AS b)]) AS x", "2"},
+      {"SELECT u.* FROM s, UNNEST(s.arr) AS u ORDER BY 1",
+       "5,50;10,100;20,200"},
+      {"SELECT * EXCEPT (arr) FROM s, UNNEST(s.arr) AS u WITH OFFSET o "
+       "ORDER BY k",
+       "2,5,50,0;1,10,100,0;1,20,200,1"},
+      {"SELECT * EXCEPT (arr) FROM s, UNNEST(s.arr) ORDER BY 2",
+       "2,5,50;1,10,100;1,20,200"},
+      {"SELECT u.* REPLACE (u.k + 1 AS k) FROM s, UNNEST(s.arr) AS u "
+       "ORDER BY 1",
+       "6,50;11,100;21,200"},
+  });
+}
+
 }  // namespace tinylamb

@@ -21,6 +21,7 @@
 #include <optional>
 #include <ostream>
 #include <ratio>
+#include <span>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -9725,6 +9726,10 @@ string DependentSourceName(const SelSrc& src) {
   return src.unnest ? "unnest" : "subquery";
 }
 
+bool IsUnnamedUnnest(const SelSrc& src) {
+  return src.unnest && EqCi(DependentSourceName(src), "unnest");
+}
+
 // Columns of an UNNEST or LATERAL source, qualified by its relation name.
 Schema DependentSourceSchema(const SelSrc& src, TxnCtx& ctx) {
   const string rel = DependentSourceName(src);
@@ -9738,6 +9743,70 @@ Schema DependentSourceSchema(const SelSrc& src, TxnCtx& ctx) {
   vector<Column> cols{Column(CN(rel, rel), VT::kNull)};
   if (!src.offset_alias.empty()) {
     cols.emplace_back(CN(rel, src.offset_alias), VT::kInt64);
+  }
+  return {rel, std::move(cols)};
+}
+
+// Declared columns of the STRUCT elements of `unnest`, an array column of one
+// of `inputs`; empty unless every field has a name.
+vector<Column> DeclaredElementFields(const Expr& unnest,
+                                     std::span<const Schema> inputs) {
+  if (!IsCol(unnest)) {
+    return {};
+  }
+  const CN& array = AsCol(unnest);
+  const Column* column = nullptr;
+  for (const Schema& input : inputs) {
+    for (size_t i = 0; i < input.ColumnCount(); ++i) {
+      const Column& candidate = input.GetColumn(i);
+      const CN& name = candidate.Name();
+      if (!EqCi(name.name, array.name) ||
+          (!array.schema.empty() && !EqCi(name.schema, array.schema))) {
+        continue;
+      }
+      if (column != nullptr) {
+        return {};
+      }
+      column = &candidate;
+    }
+  }
+  if (column == nullptr || column->Type() != VT::kArray ||
+      !column->HasNestedType() ||
+      column->NestedColumns().front().Type() != VT::kStruct) {
+    return {};
+  }
+  vector<Column> fields = column->NestedColumns().front().NestedColumns();
+  if (rg::any_of(fields,
+                 [](const Column& f) { return f.Name().name.empty(); })) {
+    fields.clear();
+  }
+  return fields;
+}
+
+// The columns `*` takes from an UNNEST: the fields of a STRUCT element instead
+// of the element, whose value `shape` carries behind the fields.
+Schema UnnestStarSchema(const SelSrc& src, const Schema& shape,
+                        const vector<Column>& declared_fields) {
+  const string rel = DependentSourceName(src);
+  const size_t offsets = src.offset_alias.empty() ? 0 : 1;
+  vector<Column> cols;
+  for (size_t i = 0; i < shape.ColumnCount(); ++i) {
+    cols.push_back(shape.GetColumn(i));
+  }
+  const size_t values = cols.size() - offsets;
+  const auto element = cols.begin() + static_cast<ptrdiff_t>(values) - 1;
+  if (values > 1 && EqCi(element->Name().name, rel)) {
+    cols.erase(element);
+  } else if (values == 1 && !declared_fields.empty() &&
+             rg::none_of(declared_fields, [&](const Column& f) {
+               return EqCi(f.Name().name, rel) ||
+                      EqCi(f.Name().name, src.offset_alias);
+             })) {
+    vector<Column> fields = declared_fields;
+    for (Column& field : fields) {
+      field.Name() = CN(rel, field.Name().name);
+    }
+    cols.insert(cols.erase(element), fields.begin(), fields.end());
   }
   return {rel, std::move(cols)};
 }
@@ -9784,7 +9853,9 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(
     return found.HasValue() ? rd::QualifySchema(found.Value()->GetSchema(), rel)
                             : Schema(rel, {});
   };
-  vector<const SelSrc*> leaves = LeafSources(select);
+  vector<SelSrc> sources = select.Sources();
+  vector<const SelSrc*> leaves;
+  AppendLeafSources(sources, &leaves);
   vector<Schema> leaf_schemas;
   leaf_schemas.reserve(leaves.size());
   unordered_set<string> seen_relations;
@@ -9793,6 +9864,12 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(
       return StatusError(SC::kNotImplemented,
                          "TABLESAMPLE on this source is not supported in a "
                          "query with UNNEST or LATERAL");
+    }
+    if (IsUnnamedUnnest(*leaf) &&
+        !DeclaredElementFields(leaf->unnest, leaf_schemas).empty()) {
+      // `*` reads the fields through the element, which only an alias keeps.
+      const_cast<SelSrc*>(leaf)->alias =
+          "$unnest" + to_string(leaf_schemas.size());
     }
     // Unaliased UNNESTs all go by "unnest"; only naming one is ambiguous.
     const string rel = relation_name(*leaf);
@@ -9866,7 +9943,6 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(
   };
 
   // ON conditions read element fields like every other clause.
-  vector<SelSrc> sources = select.Sources();
   if (!unnest_aliases.empty()) {
     const auto rewrite_on = [&](auto& self, vector<SelSrc>* list) -> void {
       for (SelSrc& src : *list) {
@@ -10171,16 +10247,26 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(
   // Expand `*` and `rel.*` in FROM order; other items keep their places.
   vector<NamedExpr> select_items;
   if (rg::none_of(select.SelectList(), [](const NamedExpr& i) {
-        return IsStarColumn(i.expression);
+        return IsStarColumn(UnwrapValueTableStar(i.expression, false));
       })) {
     select_items = select.SelectList();
   } else {
+    vector<Schema> star_schemas = leaf_schemas;
+    for (size_t i = 0; i < leaves.size(); ++i) {
+      if (leaves[i]->unnest) {
+        star_schemas[i] = UnnestStarSchema(
+            *leaves[i], leaf_schemas[i],
+            DeclaredElementFields(leaves[i]->unnest,
+                                  std::span(leaf_schemas).first(i)));
+      }
+    }
     for (const NamedExpr& item : select.SelectList()) {
-      if (!IsStarColumn(item.expression)) {
+      const Expr star = UnwrapValueTableStar(item.expression, false);
+      if (!IsStarColumn(star)) {
         select_items.push_back(item);
         continue;
       }
-      const string& qualifier = AsCol(item.expression).schema;
+      const string& qualifier = AsCol(star).schema;
       unordered_set<string> resolved_except, resolved_replace;
       for (size_t i = 0; i < leaves.size(); ++i) {
         if (!qualifier.empty() && !EqCi(relation_name(*leaves[i]), qualifier) &&
@@ -10189,12 +10275,16 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(
         }
         if (item.star_modifiers) {
           ExpandStarWithModifiers(item, relation_name(*leaves[i]),
-                                  leaf_schemas[i], &select_items,
+                                  star_schemas[i], &select_items,
                                   &resolved_except, &resolved_replace);
+          // Reading an element field would lose the name.
+          for (NamedExpr& expanded : select_items) {
+            expanded.name = sr::ExplicitOrColumnOutputName(expanded);
+          }
           continue;
         }
-        for (size_t c = 0; c < leaf_schemas[i].ColumnCount(); ++c) {
-          const CN& name = leaf_schemas[i].GetColumn(c).Name();
+        for (size_t c = 0; c < star_schemas[i].ColumnCount(); ++c) {
+          const CN& name = star_schemas[i].GetColumn(c).Name();
           select_items.emplace_back(name.name, ColumnValueExp(name));
         }
       }
