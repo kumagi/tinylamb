@@ -917,6 +917,74 @@ TEST_F(SqlBugfixRegressionTest, StructWithCollatedFieldKeepsOriginalText) {
             (std::vector<std::string>{"\"XyZ\""}));
 }
 
+// C-P0-5: ExecuteDelete must not drop SubqueryExecuteFn when
+// CanDecorrelateWhereClause lacks a TransactionContext or misses composite /
+// physical column mismatches rejected by TryDecorrelate.
+TEST_F(SqlBugfixRegressionTest,
+       DeleteNotInRetainsSubqueryExecutorOnTypeMismatchAndCompositeNulls) {
+  Exec("CREATE TABLE del_a (id INT64, s STRUCT<x INT64>)");
+  Exec("CREATE TABLE del_b_same (s STRUCT<x INT64>)");
+  Exec("CREATE TABLE del_b_dbl (s STRUCT<x DOUBLE>)");
+  Exec("CREATE TABLE del_b_arity (s STRUCT<x INT64, y INT64>)");
+  Exec("INSERT INTO del_a VALUES (1, STRUCT(1)), (2, STRUCT(2))");
+  Exec("INSERT INTO del_b_same VALUES (STRUCT(NULL))");
+  Exec("INSERT INTO del_b_dbl VALUES (STRUCT(1.0))");
+  Exec("INSERT INTO del_b_arity VALUES (STRUCT(1, 2))");
+
+  Exec(
+      "DELETE FROM del_a WHERE del_a.s NOT IN "
+      "(SELECT del_b_same.s FROM del_b_same)");
+  EXPECT_EQ(Query("SELECT COUNT(*) FROM del_a"),
+            (std::vector<std::string>{"2"}));
+
+  const auto err_dbl = ErrorOf(
+      "DELETE FROM del_a WHERE del_a.s NOT IN "
+      "(SELECT del_b_dbl.s FROM del_b_dbl)");
+  if (err_dbl.has_value()) {
+    EXPECT_EQ(err_dbl->find("requires relational evaluation"),
+              std::string::npos)
+        << *err_dbl;
+    EXPECT_EQ(Query("SELECT COUNT(*) FROM del_a"),
+              (std::vector<std::string>{"2"}));
+  } else {
+    EXPECT_EQ(Query("SELECT id FROM del_a ORDER BY id"),
+              (std::vector<std::string>{"1"}));
+  }
+  const auto count_before_arity = Query("SELECT COUNT(*) FROM del_a");
+
+  const auto err_arity = ErrorOf(
+      "DELETE FROM del_a WHERE del_a.s NOT IN "
+      "(SELECT del_b_arity.s FROM del_b_arity)");
+  if (err_arity.has_value()) {
+    EXPECT_EQ(err_arity->find("requires relational evaluation"),
+              std::string::npos)
+        << *err_arity;
+  }
+  EXPECT_EQ(Query("SELECT COUNT(*) FROM del_a"), count_before_arity);
+
+  Exec("CREATE TABLE del_i (k INT64)");
+  Exec("CREATE TABLE del_u (k UINT64)");
+  Exec("CREATE TABLE del_s (k STRING)");
+  Exec("INSERT INTO del_i VALUES (1), (2)");
+  Exec("INSERT INTO del_u VALUES (1)");
+  Exec("INSERT INTO del_s VALUES ('1')");
+  const auto err_str = ErrorOf(
+      "DELETE FROM del_i WHERE del_i.k NOT IN (SELECT del_s.k FROM del_s)");
+  ASSERT_TRUE(err_str.has_value());
+  EXPECT_EQ(err_str->find("requires relational evaluation"), std::string::npos)
+      << *err_str;
+  const auto err_uint = ErrorOf(
+      "DELETE FROM del_i WHERE del_i.k NOT IN (SELECT del_u.k FROM del_u)");
+  if (!err_uint.has_value()) {
+    EXPECT_EQ(Query("SELECT k FROM del_i ORDER BY k"),
+              (std::vector<std::string>{"1"}));
+  } else {
+    EXPECT_EQ(err_uint->find("requires relational evaluation"),
+              std::string::npos)
+        << *err_uint;
+  }
+}
+
 // #15057: First-class BYTES type and strict UTF-8 validation on STRING/JSON.
 TEST_F(SqlBugfixRegressionTest, BytesTypeAndToJsonConsistencyAcrossSources) {
   // Create table with BYTES and STRING columns and insert arbitrary binary
