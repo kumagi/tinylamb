@@ -3741,9 +3741,15 @@ class CodegenBuilder {
                              Val* tile_gids);
   bool EmitSortStage(span<const JitSortKeySpec> keys,
                      const SortKeyLayout& layout, int only_variant = -1);
-  // Opens a kernel whose only argument is a read-only descriptor.
+  // Opens a kernel over a read-only descriptor and, when `state_bytes > 0`, a
+  // disjoint read-modify-write state record.
   LFn* OpenDescFn(Ty* ret, string_view name, size_t desc_bytes,
-                  jit_detail::JitCompileTier tier);
+                  jit_detail::JitCompileTier tier, size_t state_bytes = 0);
+  // Appends (`row`, `build`) at cursor `n` when `keep`; returns the next
+  // cursor. `build_out` is nullptr for no build column, and may be null at run
+  // time when `build_optional`.
+  Val* EmitAppendPair(LFn* fn, Val* keep, Ty* row_ty, Val* row, Val* rows_out,
+                      Val* build, Val* build_out, bool build_optional, Val* n);
   bool EmitHtProbeStage(const StageProgram& stage, string_view fn_name,
                         jit_detail::JitCompileTier tier);
   bool EmitHtInsertBuildStage(const StageProgram& stage, string_view fn_name,
@@ -4034,16 +4040,20 @@ class CodegenBuilder {
     return u.b.CreateTrunc(bit, u.i1);
   }
 
-  // Loads `desc->*member` as a pointer or an integer of the member's width.
-  template <typename Desc, typename T>
-  Val* DescField(Val* desc, T Desc::* member) {
-    static const Desc layout{};
+  // `&(record->*member)`.
+  template <typename Record, typename T>
+  Val* FieldPtr(Val* record, T Record::* member) {
+    static const Record layout{};
     const auto off = static_cast<uint64_t>(
         reinterpret_cast<const std::byte*>(&(layout.*member)) -
         reinterpret_cast<const std::byte*>(&layout));
+    return u.b.CreateInBoundsGEP(u.i8, record, u.I64(off));
+  }
+  // Loads `record->*member` as a pointer or an integer of the member's width.
+  template <typename Record, typename T>
+  Val* DescField(Val* record, T Record::* member) {
     Ty* ty = std::is_pointer_v<T> ? u.ptr : u.b.getIntNTy(sizeof(T) * 8U);
-    return u.Load(ty, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(off)),
-                  alignof(T));
+    return u.Load(ty, FieldPtr(record, member), alignof(T));
   }
 
   // `width` consecutive elements from `base[index]`.
@@ -10319,11 +10329,10 @@ Val* EmitAppendRows(IrUnit& u, LFn* fn, Val* keep, Val* first_row,
 // ---- Codes of `width` consecutive rows from `row`, for any lane width -----
 
 // L21: FastLanes 1024-row transposed layout (contiguous loads, zero gathers).
-// `bits` is in [1, 31] or [33, 63]; the result is in i32 or i64 lanes.
-Val* EmitFastLanesCodes(IrUnit& u, Val* base, Val* row, uint8_t bits,
+// `bits` is in [1, 31] (`small`, i32 lanes) or [33, 63] (i64 lanes).
+Val* EmitFastLanesCodes(IrUnit& u, Val* base, Val* row, Val* bits, bool small,
                         unsigned width, llvm::MDNode* scope = nullptr,
                         llvm::MDNode* noalias = nullptr) {
-  const bool small = bits <= 31U;
   const unsigned lane_bits = small ? 32U : 64U;
   const uint64_t rows_per_step = 1024U / lane_bits;
   Ty* et = small ? u.i32 : u.i64;
@@ -10334,7 +10343,7 @@ Val* EmitFastLanesCodes(IrUnit& u, Val* base, Val* row, uint8_t bits,
   Val* step = u.LShr(row, log2(rows_per_step));
   Val* lane_off =
       u.Shl(u.And(row, u.I64(rows_per_step - 1U)), log2(lane_bits / 8U));
-  Val* bit_pos = u.Mul(step, u.I64(bits));
+  Val* bit_pos = u.Mul(step, bits);
   Val* bit_off = u.And(bit_pos, u.I64(lane_bits - 1U));
   // Each step's lanes occupy one 128-byte transposed word group.
   Val* byte_off =
@@ -10353,15 +10362,17 @@ Val* EmitFastLanesCodes(IrUnit& u, Val* base, Val* row, uint8_t bits,
   Val* sh = u.b.CreateTrunc(bit_off, et);
   if (width > 1U) sh = u.b.CreateVectorSplat(width, sh);
   Val* q = load_words(byte_off);
-  if (lane_bits % bits == 0U) {
+  const auto* fixed = llvm::dyn_cast<llvm::ConstantInt>(bits);
+  if (fixed != nullptr && lane_bits % fixed->getZExtValue() == 0U) {
     q = u.LShr(q, sh);
   } else {
-    Val* crosses = u.Ult(u.I64(lane_bits - bits), bit_off);
+    Val* crosses = u.Ult(u.Sub(u.I64(lane_bits), bits), bit_off);
     Val* next =
         load_words(u.Sel(crosses, u.Add(byte_off, u.I64(128)), byte_off));
     q = u.b.CreateCall(u.Intrinsic(Intr::fshr, {vt}), {next, q, sh});
   }
-  return u.And(q, LaneC(q, (uint64_t{1} << bits) - 1U));
+  Val* mask = u.b.CreateTrunc(u.Sub(u.Shl(u.I64(1), bits), u.I64(1)), et);
+  return u.And(q, width > 1U ? u.b.CreateVectorSplat(width, mask) : mask);
 }
 
 // Codes of 8/16/32/64 bits, returned in lanes of their own width.
@@ -10420,7 +10431,7 @@ Val* EmitForBpLanes(IrUnit& u, const StageProgram::EncodedReadSpec& spec,
   if (bits == 0U) return splat(ref);
   Val* code = nullptr;
   if (spec.fastlanes && bits != 32U && bits != 64U) {
-    code = EmitFastLanesCodes(u, data, row, bits, width);
+    code = EmitFastLanesCodes(u, data, row, u.I64(bits), bits <= 31U, width);
   } else if (IsByteAlignedWidth(bits)) {
     code = EmitByteAlignedCodes(u, data, row, bits, width, spec.msb_first);
   } else {
@@ -18126,8 +18137,8 @@ void CodegenBuilder::EmitStage(
           };
           if (layout.fastlanes && bw != 32 && bw != 64) {
             vcode = u.b.CreateZExt(
-                EmitFastLanesCodes(u, col.codes, fl_base_row, bw, W,
-                                   in_scope_md, in_noalias_md),
+                EmitFastLanesCodes(u, col.codes, fl_base_row, u.I64(bw),
+                                   bw <= 31U, W, in_scope_md, in_noalias_md),
                 v64);
           } else if (IsByteAlignedWidth(bw)) {
             vcode = u.b.CreateZExt(
@@ -24983,17 +24994,55 @@ struct HtInsertBuildDesc {
 
 #ifdef TINYLAMB_HAS_LLVM
 LFn* CodegenBuilder::OpenDescFn(Ty* ret, string_view name, size_t desc_bytes,
-                                jit_detail::JitCompileTier tier) {
-  LFn* fn = u.CreateFn(ret, {u.ptr}, name);
+                                jit_detail::JitCompileTier tier,
+                                size_t state_bytes) {
+  LFn* fn = state_bytes > 0 ? u.CreateFn(ret, {u.ptr, u.ptr}, name)
+                            : u.CreateFn(ret, {u.ptr}, name);
   fn->addFnAttr(llvm::Attribute::NoUnwind);
   fn->addFnAttr(llvm::Attribute::WillReturn);
   if (tier != jit_detail::JitCompileTier::kTierD) {
     jit_detail::AddNoCaptureParamAttr(fn, 0U);
     fn->addParamAttr(0U, llvm::Attribute::ReadOnly);
     jit_detail::SetParamNonNullAlignDeref(fn, 0U, alignof(void*), desc_bytes);
+    if (state_bytes > 0) {
+      jit_detail::AddNoCaptureParamAttr(fn, 1U);
+      fn->addParamAttr(1U, llvm::Attribute::NoAlias);
+      jit_detail::SetParamNonNullAlignDeref(fn, 1U, alignof(uint64_t),
+                                            state_bytes);
+    }
   }
   u.Entry(fn);
   return fn;
+}
+
+Val* CodegenBuilder::EmitAppendPair(LFn* fn, Val* keep, Ty* row_ty, Val* row,
+                                    Val* rows_out, Val* build, Val* build_out,
+                                    bool build_optional, Val* n) {
+  BB* pre = u.b.GetInsertBlock();
+  BB* hit = u.BB(fn, "ap.hit");
+  BB* join = u.BB(fn, "ap.join");
+  CBr(u, keep, hit, join);
+  SetIP(u, hit);
+  u.StoreAt(row_ty, u.b.CreateTrunc(row, row_ty), rows_out, n,
+            row_ty->getIntegerBitWidth() / 8U, true);
+  if (build_out != nullptr) {
+    BB* write = build_optional ? u.BB(fn, "ap.wb") : nullptr;
+    BB* written = build_optional ? u.BB(fn, "ap.wbj") : nullptr;
+    if (build_optional) {
+      CBr(u, u.b.CreateIsNotNull(build_out), write, written);
+      SetIP(u, write);
+    }
+    u.StoreAt(u.i32, build, build_out, n, alignof(uint32_t), true);
+    if (build_optional) {
+      Br(u, written);
+      SetIP(u, written);
+    }
+  }
+  BB* kept = u.b.GetInsertBlock();
+  Val* n1 = u.b.CreateAdd(n, u.I64(1), "", /*HasNUW=*/true);
+  Br(u, join);
+  SetIP(u, join);
+  return u.Phi2(u.i64, n, pre, n1, kept, "ap.n");
 }
 
 namespace {
@@ -25216,8 +25265,10 @@ bool CodegenBuilder::EmitHtProbeStage(const StageProgram& stage,
       case Layout::kDirectArray:
         return in_span(key, [&](Val* slot) -> Val* {
           Val* head = u.LoadAt(u.i32, table, slot, alignof(uint32_t), true);
-          return u.Sel(u.Eq(head, u.I32(UINT32_MAX)), u.I64(kEmpty),
-                       u.Z64(head));
+          // The nil head sign-extends to kEmpty; only the low half of any other
+          // head is stored.
+          static_assert(kEmpty == ~uint64_t{0});
+          return u.b.CreateSExt(head, u.i64);
         });
       case Layout::kBitset:
         return in_span(key, [&](Val* slot) -> Val* {
@@ -25231,37 +25282,13 @@ bool CodegenBuilder::EmitHtProbeStage(const StageProgram& stage,
   };
 
   // kOutStore: appends lane `p` at `n` when it survives (kCompact).
-  const bool stores_build = out_build != nullptr && layout != Layout::kBitset;
+  // A head entry index is stored for now; the late gather resolves its row.
   auto append = [&](Val* p, Val* head, Val* n) -> Val* {
     Val* hit = u.Ne(head, u.I64(kEmpty));
-    BB* pre = u.b.GetInsertBlock();
-    BB* keep = u.BB(fn, "htp.hit");
-    BB* join = u.BB(fn, "htp.join");
-    CBr(u, u.Ne(hit, invert), keep, join);
-    SetIP(u, keep);
-    Ty* row_ty = star ? u.i16 : u.i32;
-    u.StoreAt(row_ty, u.b.CreateTrunc(p, row_ty), out_probe, n,
-              star ? alignof(uint16_t) : alignof(uint32_t), true);
-    if (stores_build) {
-      // A head entry index for now; the late gather resolves its build row.
-      Val* build = u.b.CreateTrunc(u.Sel(hit, head, u.I64(0)), u.i32);
-      BB* write = star ? u.BB(fn, "htp.wb") : nullptr;
-      BB* written = star ? u.BB(fn, "htp.wbj") : nullptr;
-      if (star) {
-        CBr(u, u.b.CreateIsNotNull(out_build), write, written);
-        SetIP(u, write);
-      }
-      u.StoreAt(u.i32, build, out_build, n, alignof(uint32_t), true);
-      if (star) {
-        Br(u, written);
-        SetIP(u, written);
-      }
-    }
-    BB* kept = u.b.GetInsertBlock();
-    Val* n1 = u.b.CreateAdd(n, u.I64(1), "", /*HasNUW=*/true);
-    Br(u, join);
-    SetIP(u, join);
-    return u.Phi2(u.i64, n, pre, n1, kept, "htp.n");
+    return EmitAppendPair(fn, u.Ne(hit, invert), star ? u.i16 : u.i32, p,
+                          out_probe, u.b.CreateTrunc(head, u.i32),
+                          layout == Layout::kBitset ? nullptr : out_build,
+                          /*build_optional=*/star, n);
   };
 
   // L7: warms the state lane `p` will touch.
@@ -26380,968 +26407,373 @@ bool CodegenBuilder::EmitEncodedCodecKernel(JitEncodedCodecStage::Kernel kernel,
   }
   const auto feats_opt = jit_detail::TryGetHostTargetFeaturesLE();
   const string_view feats = feats_opt ? string_view(*feats_opt) : string_view{};
-  const unsigned w8 = feats_opt ? jit_detail::SimdLaneWidth8(feats) : 1U;
-  const unsigned w64 = feats_opt ? jit_detail::SimdLaneWidth64(feats) : 1U;
-  const bool add_attrs = tier != jit_detail::JitCompileTier::kTierD;
-  auto* null_ptr =
-      llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(u.ptr));
-
-  auto make_desc_fn = [&](Ty* ret_ty, const char* sym, size_t desc_bytes) {
-    auto* fty = llvm::FunctionType::get(ret_ty, {u.ptr}, false);
-    auto* fn = llvm::Function::Create(fty, LFn::ExternalLinkage, sym, *u.mod);
-    fn->addFnAttr(llvm::Attribute::NoUnwind);
-    fn->addFnAttr(llvm::Attribute::WillReturn);
-    if (add_attrs) {
-      jit_detail::AddNoCaptureParamAttr(fn, 0);
-      fn->addParamAttr(0, llvm::Attribute::ReadOnly);
-      fn->addParamAttr(
-          0, llvm::Attribute::getWithDereferenceableBytes(*u.ctx, desc_bytes));
-    }
-    return fn;
+  auto lanes_of = [&](unsigned bits) -> unsigned {
+    if (!feats_opt) return 1U;
+    if (bits == 8U) return jit_detail::SimdLaneWidth8(feats);
+    if (bits == 64U) return jit_detail::SimdLaneWidth64(feats);
+    return jit_detail::SimdLaneWidthForBits(feats, static_cast<uint8_t>(bits));
   };
-  auto load_desc = [&](Val* d, Ty* ty, size_t off) -> Val* {
-    Val* p = u.b.CreateInBoundsGEP(u.i8, d, u.I64(off));
-    auto* ld = u.b.CreateLoad(ty, p);
-    ld->setAlignment(llvm::Align(8));
-    return ld;
+  LFn* fn = nullptr;
+  auto field = [&](auto m) { return DescField(fn->getArg(0), m); };
+  // Physical row of lane `i` and whether it is NULL; `sel` and `null_bm` may be
+  // null pointers.
+  auto row_at = [&](Val* sel, Val* i) -> Val* {
+    return u.IfElse(
+        u.b.CreateIsNull(sel), "ec.sel", [&]() -> Val* { return i; },
+        [&]() -> Val* {
+          return u.Z64(u.LoadAt(u.i32, sel, i, alignof(uint32_t), true));
+        });
   };
-
-  // 1. tinylamb_enc_dict_filter_u8: narrow-lane <16/32/64 x i8> SIMD LUT via
-  //    EmitLoopRegion<W8> when sel == nullptr, plus EmitLoopRegion<1> tail/sel.
-  if (kernel == CK::kDictFilterU8) {
-    LFn* fn = make_desc_fn(u.i64, kEncDictU8Sym, sizeof(EncDictFilterDesc));
-    Val* d = fn->getArg(0);
-    u.Entry(fn);
-    Val* codes = load_desc(d, u.ptr, offsetof(EncDictFilterDesc, codes));
-    Val* null_bm = load_desc(d, u.ptr, offsetof(EncDictFilterDesc, null_bm));
-    Val* sel = load_desc(d, u.ptr, offsetof(EncDictFilterDesc, sel));
-    Val* bitset = load_desc(d, u.ptr, offsetof(EncDictFilterDesc, bitset));
-    Val* dict_sz = load_desc(d, u.i64, offsetof(EncDictFilterDesc, dict_size));
-    Val* count = load_desc(d, u.i64, offsetof(EncDictFilterDesc, count));
-    Val* out_rows = load_desc(d, u.ptr, offsetof(EncDictFilterDesc, out_rows));
-    Val* has_null = u.Ne(null_bm, null_ptr);
-    Val* has_sel = u.Ne(sel, null_ptr);
-
-    auto* corrupt_bb = u.BB(fn, "ed8.bad");
-    u.b.SetInsertPoint(corrupt_bb);
-    u.b.CreateRet(u.I64(SIZE_MAX));
-
-    auto emit_scalar_range = [&](Val* start_i, Val* start_o, bool with_sel,
-                                 string_view tag) -> Val* {
-      auto res = EmitLoopRegion<1U>(
-          fn, start_i, count, {start_o}, tag,
-          [&](Val* i, const auto& st) -> vector<Val*> {
-            Val* o = st[0];
-            Val* pr =
-                with_sel
-                    ? u.Z64(u.LoadAt(u.i32, sel, i, alignof(uint32_t), true))
-                    : i;
-            Val* is_null = u.IfElse(
-                u.Eq(pr, u.I64(uint64_t{kNullRowIndex})), string(tag) + ".nr",
-                [&]() -> Val* { return BTrue(u); },
-                [&]() -> Val* {
-                  return u.IfElse(
-                      has_null, string(tag) + ".bm",
-                      [&]() -> Val* {
-                        Val* w = u.LoadAt(u.i64, null_bm, u.LShr(pr, u.I64(6)),
-                                          alignof(uint64_t), true);
-                        return u.Ne(
-                            u.And(u.LShr(w, u.And(pr, u.I64(63))), u.I64(1)),
-                            u.I64(0));
-                      },
-                      [&]() -> Val* { return BFalse(u); });
-                });
-            auto* chk_bb = u.BB(fn, "ed8.chk");
-            auto* bit_bb = u.BB(fn, "ed8.bit");
-            auto* st_bb = u.BB(fn, "ed8.st");
-            auto* join_bb = u.BB(fn, "ed8.j");
-            auto* pre_bb = u.b.GetInsertBlock();
-            u.b.CreateCondBr(is_null, join_bb, chk_bb);
-            u.b.SetInsertPoint(chk_bb);
-            Val* c = u.Z64(u.LoadAt(u.i8, codes, pr, 1, true));
-            u.b.CreateCondBr(u.b.CreateICmpUGE(c, dict_sz), corrupt_bb, bit_bb,
-                             u.UnlikelyWeights());
-            u.b.SetInsertPoint(bit_bb);
-            Val* b =
-                u.Z64(u.LoadAt(u.i8, bitset, u.LShr(c, u.I64(3)), 1, true));
-            Val* hit =
-                u.Ne(u.And(u.LShr(b, u.And(c, u.I64(7))), u.I64(1)), u.I64(0));
-            u.b.CreateCondBr(hit, st_bb, join_bb);
-            u.b.SetInsertPoint(st_bb);
-            u.StoreAt(u.i32, u.b.CreateTrunc(i, u.i32), out_rows, o,
-                      alignof(uint32_t), true);
-            Val* o1 = u.b.CreateAdd(o, u.I64(1), "", /*HasNUW=*/true);
-            u.b.CreateBr(join_bb);
-            u.b.SetInsertPoint(join_bb);
-            auto* o_next = u.b.CreatePHI(u.i64, 3, "ed8.on");
-            o_next->addIncoming(o, pre_bb);
-            o_next->addIncoming(o, bit_bb);
-            o_next->addIncoming(o1, st_bb);
-            return {o_next};
-          },
-          /*nuw_step=*/true);
-      return res[0];
-    };
-
-    auto* fast_bb = u.BB(fn, "ed8.fast");
-    auto* sel_bb = u.BB(fn, "ed8.sel");
-    u.b.SetInsertPoint(&fn->getEntryBlock());
-    const bool can_simd8 = (w8 == 16U || w8 == 32U || w8 == 64U);
-    if (can_simd8) {
-      u.b.CreateCondBr(has_sel, sel_bb, fast_bb);
-      u.b.SetInsertPoint(fast_bb);
-      auto* v16_ty = llvm::FixedVectorType::get(u.i8, 16);
-      auto* vw_ty = llvm::FixedVectorType::get(u.i8, w8);
-      auto* mask_ty = w8 == 64U ? u.i64 : (w8 == 32U ? u.i32 : u.i16);
-      const unsigned shift_w = w8 == 64U ? 6U : (w8 == 32U ? 5U : 4U);
-      const uint64_t all_w_bits =
-          w8 == 64U ? ~uint64_t{0} : ((1ULL << w8) - 1ULL);
-      auto bcast16 = [&](Val* v16) -> Val* {
-        if (w8 == 16U) return v16;
-        std::vector<int> idx;
-        idx.reserve(w8);
-        for (unsigned j = 0; j < w8; ++j)
-          idx.push_back(static_cast<int>(j & 15U));
-        return u.b.CreateShuffleVector(v16, v16, idx);
-      };
-      Val* tbl0 =
-          bcast16(u.b.CreateAlignedLoad(v16_ty, bitset, llvm::Align(1)));
-      Val* tbl1 = bcast16(u.b.CreateAlignedLoad(
-          v16_ty, u.b.CreateInBoundsGEP(u.i8, bitset, u.I64(16)),
-          llvm::Align(1)));
-      const std::array<uint8_t, 16> pow2_arr = {1, 2, 4, 8, 16, 32, 64, 128,
-                                                1, 2, 4, 8, 16, 32, 64, 128};
-      Val* pow2 = bcast16(llvm::ConstantDataVector::get(*u.ctx, pow2_arr));
-      Val* splat3 = llvm::ConstantVector::getSplat(
-          llvm::ElementCount::getFixed(w8), u.b.getInt8(3));
-      Val* splat7 = llvm::ConstantVector::getSplat(
-          llvm::ElementCount::getFixed(w8), u.b.getInt8(7));
-      Val* splat16 = llvm::ConstantVector::getSplat(
-          llvm::ElementCount::getFixed(w8), u.b.getInt8(16));
-      Val* splat80 = llvm::ConstantVector::getSplat(
-          llvm::ElementCount::getFixed(w8), u.b.getInt8(0x80));
-      Val* vzero = llvm::Constant::getNullValue(vw_ty);
-      Val* need_oor = u.Ult(dict_sz, u.I64(256));
-      Val* dsz8 = u.b.CreateTrunc(u.Sel(need_oor, dict_sz, u.I64(255)), u.i8);
-      Val* splat_dsz =
-          u.b.CreateVectorSplat(llvm::ElementCount::getFixed(w8), dsz8);
-      Val* vec_end = u.And(count, u.I64(~uint64_t{w8 - 1U}));
-      auto vres = EmitLoopRegion(
-          w8, fn, u.I64(0), vec_end, {u.I64(0)}, "ed8.v",
-          [&](Val* i_vec, const auto& st) -> vector<Val*> {
-            Val* o_vec = st[0];
-            Val* code_v = u.b.CreateAlignedLoad(
-                vw_ty, u.b.CreateInBoundsGEP(u.i8, codes, i_vec),
-                llvm::Align(1));
-            Val* null_m = u.IfElse(
-                has_null, "ed8.vn",
-                [&]() -> Val* {
-                  Val* nwp = u.b.CreateInBoundsGEP(
-                      mask_ty, null_bm, u.LShr(i_vec, u.I64(shift_w)));
-                  return u.b.CreateZExt(
-                      u.b.CreateAlignedLoad(mask_ty, nwp, llvm::Align(w8 / 8U)),
-                      u.i64);
-                },
-                [&]() -> Val* { return u.I64(0); });
-            Val* nonnull_m = u.Xor(null_m, u.I64(all_w_bits));
-            auto* oor_chk = u.BB(fn, "ed8.oor");
-            auto* lut_bb = u.BB(fn, "ed8.lut");
-            u.b.CreateCondBr(need_oor, oor_chk, lut_bb);
-            u.b.SetInsertPoint(oor_chk);
-            Val* oor_v = u.b.CreateICmpUGE(code_v, splat_dsz);
-            Val* oor_m =
-                u.And(u.b.CreateZExt(u.b.CreateBitCast(oor_v, mask_ty), u.i64),
-                      nonnull_m);
-            u.b.CreateCondBr(u.Ne(oor_m, u.I64(0)), corrupt_bb, lut_bb,
-                             u.UnlikelyWeights());
-
-            u.b.SetInsertPoint(lut_bb);
-            Val* byte_idx = u.b.CreateLShr(code_v, splat3);
-#if defined(__x86_64__) || defined(_M_X64)
-            Val* idx0 = u.b.CreateSelect(u.b.CreateICmpUGE(byte_idx, splat16),
-                                         splat80, byte_idx);
-#else
-            Val* idx0 = byte_idx;
-#endif
-            Val* idx1 = u.b.CreateSub(byte_idx, splat16);
-            Val* b0 = u.TryEmitSimdByteLutVec(tbl0, idx0, w8, feats);
-            Val* b1 = u.TryEmitSimdByteLutVec(tbl1, idx1, w8, feats);
-            Val* bit_mask = u.TryEmitSimdByteLutVec(
-                pow2, u.b.CreateAnd(code_v, splat7), w8, feats);
-            Val* hit_v = u.b.CreateICmpNE(
-                u.b.CreateAnd(u.b.CreateOr(b0, b1), bit_mask), vzero);
-            Val* hit_m =
-                u.b.CreateZExt(u.b.CreateBitCast(hit_v, mask_ty), u.i64);
-            Val* live_m = u.And(hit_m, nonnull_m);
-
-            auto* emit_hdr = u.BB(fn, "ed8.eh");
-            auto* emit_body = u.BB(fn, "ed8.eb");
-            auto* emit_done = u.BB(fn, "ed8.ed");
-            auto* lut_end = u.b.GetInsertBlock();
-            u.b.CreateBr(emit_hdr);
-            u.b.SetInsertPoint(emit_hdr);
-            auto* m_phi = u.b.CreatePHI(u.i64, 2, "ed8.mp");
-            auto* o_phi = u.b.CreatePHI(u.i64, 2, "ed8.op");
-            m_phi->addIncoming(live_m, lut_end);
-            o_phi->addIncoming(o_vec, lut_end);
-            u.b.CreateCondBr(u.Ne(m_phi, u.I64(0)), emit_body, emit_done);
-            u.b.SetInsertPoint(emit_body);
-            Val* bit = u.b.CreateCall(u.Intrinsic(Intr::cttz, {u.i64}),
-                                      {m_phi, BTrue(u)});
-            u.StoreAt(u.i32, u.b.CreateTrunc(u.Add(i_vec, bit), u.i32),
-                      out_rows, o_phi, alignof(uint32_t), true);
-            m_phi->addIncoming(u.And(m_phi, u.Sub(m_phi, u.I64(1))), emit_body);
-            o_phi->addIncoming(u.b.CreateAdd(o_phi, u.I64(1), "", true),
-                               emit_body);
-            u.b.CreateBr(emit_hdr);
-            u.b.SetInsertPoint(emit_done);
-            return {o_phi};
-          },
-          /*nuw_step=*/true);
-      Val* final_o = emit_scalar_range(vec_end, vres[0], false, "ed8.t");
-      u.b.CreateRet(final_o);
-
-      u.b.SetInsertPoint(sel_bb);
-      u.b.CreateRet(emit_scalar_range(u.I64(0), u.I64(0), true, "ed8.s"));
+  auto bit_or_absent = [&](Val* bm, Val* row) {
+    return EmitLaneNulls(1U, bm, row, /*maybe_absent=*/true);
+  };
+  auto null_at = [&](Val* null_bm, Val* row) -> Val* {
+    return u.IfElse(
+        u.Eq(row, u.I64(uint64_t{kNullRowIndex})), "ec.nr",
+        [&]() -> Val* { return BTrue(u); },
+        [&]() -> Val* { return bit_or_absent(null_bm, row); });
+  };
+  auto code_at = [&](unsigned bits, Val* codes, Val* row) {
+    return u.Z64(u.LoadAt(u.b.getIntNTy(bits), codes, row, bits / 8U, true));
+  };
+  // One arm per code width, selected by the descriptor's `code_bytes`; `emit`
+  // returns the arm's result.
+  BB* corrupt = nullptr;
+  auto require = [&](Val* ok) {
+    BB* next = u.BB(fn, "ec.ok");
+    CBr(u, ok, next, corrupt, u.LikelyWeights());
+    SetIP(u, next);
+  };
+  auto for_code_widths = [&](Val* code_bytes, span<const unsigned> widths,
+                             auto&& emit) {
+    if (widths.size() == 1U) {
+      Ret(u, emit(widths[0]));
     } else {
-      u.b.CreateCondBr(has_sel, sel_bb, fast_bb);
-      u.b.SetInsertPoint(fast_bb);
-      u.b.CreateRet(emit_scalar_range(u.I64(0), u.I64(0), false, "ed8.ns"));
-      u.b.SetInsertPoint(sel_bb);
-      u.b.CreateRet(emit_scalar_range(u.I64(0), u.I64(0), true, "ed8.s"));
-    }
-  }
-
-  // 2. tinylamb_enc_dict_filter_u16_u32: EmitLoopRegion<1> for u16/u32 codes.
-  if (kernel == CK::kDictFilterU16U32) {
-    LFn* fn = make_desc_fn(u.i64, kEncDictU16U32Sym, sizeof(EncDictFilterDesc));
-    Val* d = fn->getArg(0);
-    u.Entry(fn);
-    Val* cbytes = load_desc(d, u.i64, offsetof(EncDictFilterDesc, code_bytes));
-    Val* codes = load_desc(d, u.ptr, offsetof(EncDictFilterDesc, codes));
-    Val* null_bm = load_desc(d, u.ptr, offsetof(EncDictFilterDesc, null_bm));
-    Val* sel = load_desc(d, u.ptr, offsetof(EncDictFilterDesc, sel));
-    Val* bitset = load_desc(d, u.ptr, offsetof(EncDictFilterDesc, bitset));
-    Val* dict_sz = load_desc(d, u.i64, offsetof(EncDictFilterDesc, dict_size));
-    Val* count = load_desc(d, u.i64, offsetof(EncDictFilterDesc, count));
-    Val* out_rows = load_desc(d, u.ptr, offsetof(EncDictFilterDesc, out_rows));
-    Val* has_null = u.Ne(null_bm, null_ptr);
-    Val* has_sel = u.Ne(sel, null_ptr);
-
-    auto* bad_bb = u.BB(fn, "edw.bad");
-    u.b.SetInsertPoint(bad_bb);
-    u.b.CreateRet(u.I64(SIZE_MAX));
-
-    auto emit_arm = [&](bool is_u16, string_view tag) {
-      auto emit_scalar_arm = [&](Val* start_i, Val* start_o, bool with_sel,
-                                 string_view stag) -> Val* {
-        auto res = EmitLoopRegion<1U>(
-            fn, start_i, count, {start_o}, stag,
-            [&](Val* i, const auto& st) -> vector<Val*> {
-              Val* o = st[0];
-              Val* pr =
-                  with_sel
-                      ? u.Z64(u.LoadAt(u.i32, sel, i, alignof(uint32_t), true))
-                      : i;
-              Val* is_null =
-                  with_sel
-                      ? u.IfElse(
-                            u.Eq(pr, u.I64(uint64_t{kNullRowIndex})),
-                            string(stag) + ".nr",
-                            [&]() -> Val* { return BTrue(u); },
-                            [&]() -> Val* {
-                              return u.IfElse(
-                                  has_null, string(stag) + ".bm",
-                                  [&]() -> Val* {
-                                    Val* w = u.LoadAt(u.i64, null_bm,
-                                                      u.LShr(pr, u.I64(6)),
-                                                      alignof(uint64_t), true);
-                                    return u.Ne(
-                                        u.And(u.LShr(w, u.And(pr, u.I64(63))),
-                                              u.I64(1)),
-                                        u.I64(0));
-                                  },
-                                  [&]() -> Val* { return BFalse(u); });
-                            })
-                      : u.IfElse(
-                            has_null, string(stag) + ".bm",
-                            [&]() -> Val* {
-                              Val* w =
-                                  u.LoadAt(u.i64, null_bm, u.LShr(pr, u.I64(6)),
-                                           alignof(uint64_t), true);
-                              return u.Ne(u.And(u.LShr(w, u.And(pr, u.I64(63))),
-                                                u.I64(1)),
-                                          u.I64(0));
-                            },
-                            [&]() -> Val* { return BFalse(u); });
-              auto* chk_bb = u.BB(fn, "edw.chk");
-              auto* bit_bb = u.BB(fn, "edw.bit");
-              auto* st_bb = u.BB(fn, "edw.st");
-              auto* join_bb = u.BB(fn, "edw.j");
-              auto* pre_bb = u.b.GetInsertBlock();
-              u.b.CreateCondBr(is_null, join_bb, chk_bb);
-              u.b.SetInsertPoint(chk_bb);
-              Val* c = is_u16 ? u.Z64(u.LoadAt(u.i16, codes, pr,
-                                               alignof(uint16_t), true))
-                              : u.Z64(u.LoadAt(u.i32, codes, pr,
-                                               alignof(uint32_t), true));
-              u.b.CreateCondBr(u.b.CreateICmpUGE(c, dict_sz), bad_bb, bit_bb,
-                               u.UnlikelyWeights());
-              u.b.SetInsertPoint(bit_bb);
-              Val* b =
-                  u.Z64(u.LoadAt(u.i8, bitset, u.LShr(c, u.I64(3)), 1, true));
-              Val* hit = u.Ne(u.And(u.LShr(b, u.And(c, u.I64(7))), u.I64(1)),
-                              u.I64(0));
-              u.b.CreateCondBr(hit, st_bb, join_bb);
-              u.b.SetInsertPoint(st_bb);
-              u.StoreAt(u.i32, u.b.CreateTrunc(i, u.i32), out_rows, o,
-                        alignof(uint32_t), true);
-              Val* o1 = u.b.CreateAdd(o, u.I64(1), "", true);
-              u.b.CreateBr(join_bb);
-              u.b.SetInsertPoint(join_bb);
-              auto* o_next = u.b.CreatePHI(u.i64, 3, "edw.on");
-              o_next->addIncoming(o, pre_bb);
-              o_next->addIncoming(o, bit_bb);
-              o_next->addIncoming(o1, st_bb);
-              return {o_next};
-            },
-            /*nuw_step=*/true);
-        return res[0];
-      };
-      const unsigned wc = feats_opt ? jit_detail::SimdLaneWidthForBits(
-                                          feats, is_u16 ? 16U : 32U)
-                                    : 1U;
-      if (wc >= 4U) {
-        auto* dense_bb = u.BB(fn, string(tag) + ".d");
-        auto* sel_bb = u.BB(fn, string(tag) + ".s");
-        u.b.CreateCondBr(has_sel, sel_bb, dense_bb);
-        u.b.SetInsertPoint(dense_bb);
-        Ty* et = is_u16 ? u.i16 : u.i32;
-        Ty* vt = llvm::FixedVectorType::get(et, wc);
-        Ty* mty = llvm::Type::getIntNTy(*u.ctx, wc);
-        Val* vlim = u.b.CreateVectorSplat(
-            llvm::ElementCount::getFixed(wc),
-            is_u16 ? u.b.CreateTrunc(u.Sel(u.Ult(dict_sz, u.I64(65536)),
-                                           dict_sz, u.I64(65535)),
-                                     u.i16)
-                   : u.b.CreateTrunc(dict_sz, u.i32));
-        Val* can_vec = is_u16 ? u.Ule(dict_sz, u.I64(65535))
-                              : u.Ule(dict_sz, u.I64(0xFFFFFFFFULL));
-        Val* vec_end =
-            u.Sel(can_vec, u.And(count, u.I64(~static_cast<uint64_t>(wc - 1U))),
-                  u.I64(0));
-        auto vres = EmitLoopRegion(
-            wc, fn, u.I64(0), vec_end, {u.I64(0)}, string(tag) + ".v",
-            [&](Val* i_vec, const auto& st) -> vector<Val*> {
-              Val* o = st[0];
-              Val* code_v = u.b.CreateAlignedLoad(
-                  vt, u.b.CreateInBoundsGEP(et, codes, i_vec),
-                  llvm::Align(is_u16 ? alignof(uint16_t) : alignof(uint32_t)));
-              Val* null_m = u.IfElse(
-                  has_null, string(tag) + ".vn",
-                  [&]() -> Val* {
-                    Val* w = u.LoadAt(u.i64, null_bm, u.LShr(i_vec, u.I64(6)),
-                                      alignof(uint64_t), true);
-                    Val* sh = u.LShr(w, u.And(i_vec, u.I64(63)));
-                    return wc == 64U
-                               ? sh
-                               : u.And(sh, u.I64((uint64_t{1} << wc) - 1ULL));
-                  },
-                  [&]() -> Val* { return u.I64(0); });
-              Val* nonnull_m = u.And(
-                  u.Not(null_m), wc == 64U ? u.I64(~uint64_t{0})
-                                           : u.I64((uint64_t{1} << wc) - 1ULL));
-              Val* oob_v = u.b.CreateICmpUGE(code_v, vlim);
-              Val* oob_m = u.b.CreateZExt(u.b.CreateBitCast(oob_v, mty), u.i64);
-              auto* ok_bb = u.BB(fn, string(tag) + ".ok");
-              u.b.CreateCondBr(u.Ne(u.And(oob_m, nonnull_m), u.I64(0)), bad_bb,
-                               ok_bb, u.UnlikelyWeights());
-              u.b.SetInsertPoint(ok_bb);
-              Val* byte_v = u.b.CreateLShr(
-                  code_v,
-                  u.b.CreateVectorSplat(llvm::ElementCount::getFixed(wc),
-                                        llvm::ConstantInt::get(et, 3)));
-              Val* bit_v = u.b.CreateAnd(
-                  code_v,
-                  u.b.CreateVectorSplat(llvm::ElementCount::getFixed(wc),
-                                        llvm::ConstantInt::get(et, 7)));
-              Val* cur_o = o;
-              for (unsigned k = 0; k < wc; ++k) {
-                Val* live_k =
-                    u.Ne(u.And(nonnull_m, u.I64(uint64_t{1} << k)), u.I64(0));
-                auto* tst_bb = u.BB(fn, string(tag) + ".t");
-                auto* em_bb = u.BB(fn, string(tag) + ".e");
-                auto* j_bb = u.BB(fn, string(tag) + ".j");
-                auto* p0 = u.b.GetInsertBlock();
-                u.b.CreateCondBr(live_k, tst_bb, j_bb);
-                u.b.SetInsertPoint(tst_bb);
-                Val* bi = u.Z64(u.b.CreateExtractElement(byte_v, u.I64(k)));
-                Val* bt = u.Z64(u.b.CreateExtractElement(bit_v, u.I64(k)));
-                Val* bv = u.Z64(u.LoadAt(u.i8, bitset, bi, 1, true));
-                Val* hit = u.Ne(u.And(u.LShr(bv, bt), u.I64(1)), u.I64(0));
-                u.b.CreateCondBr(hit, em_bb, j_bb);
-                u.b.SetInsertPoint(em_bb);
-                u.StoreAt(u.i32, u.b.CreateTrunc(u.Add(i_vec, u.I64(k)), u.i32),
-                          out_rows, cur_o, alignof(uint32_t), true);
-                Val* o1 = u.b.CreateAdd(cur_o, u.I64(1), "", true);
-                u.b.CreateBr(j_bb);
-                u.b.SetInsertPoint(j_bb);
-                auto* op = u.b.CreatePHI(u.i64, 3, "edw.vo");
-                op->addIncoming(cur_o, p0);
-                op->addIncoming(cur_o, tst_bb);
-                op->addIncoming(o1, em_bb);
-                cur_o = op;
-              }
-              return {cur_o};
-            },
-            /*nuw_step=*/true);
-        u.b.CreateRet(
-            emit_scalar_arm(vec_end, vres[0], false, string(tag) + ".tail"));
-        u.b.SetInsertPoint(sel_bb);
-        u.b.CreateRet(
-            emit_scalar_arm(u.I64(0), u.I64(0), true, string(tag) + ".sel"));
-      } else {
-        auto* dense_bb = u.BB(fn, string(tag) + ".d");
-        auto* sel_bb = u.BB(fn, string(tag) + ".s");
-        u.b.CreateCondBr(has_sel, sel_bb, dense_bb);
-        u.b.SetInsertPoint(dense_bb);
-        u.b.CreateRet(
-            emit_scalar_arm(u.I64(0), u.I64(0), false, string(tag) + ".ns"));
-        u.b.SetInsertPoint(sel_bb);
-        u.b.CreateRet(
-            emit_scalar_arm(u.I64(0), u.I64(0), true, string(tag) + ".sel"));
+      auto* sw = u.b.CreateSwitch(code_bytes, corrupt,
+                                  static_cast<unsigned>(widths.size()));
+      for (const unsigned bits : widths) {
+        BB* arm = u.BB(fn, "ec.arm" + std::to_string(bits));
+        sw->addCase(u.b.getInt64(bits / 8U), arm);
+        SetIP(u, arm);
+        Ret(u, emit(bits));
       }
-    };
+    }
+    SetIP(u, corrupt);
+    Ret(u, u.I64(SIZE_MAX));
+  };
 
-    auto* arm16 = u.BB(fn, "edw.16");
-    auto* arm32 = u.BB(fn, "edw.32");
-    u.b.SetInsertPoint(&fn->getEntryBlock());
-    u.b.CreateCondBr(u.Eq(cbytes, u.I64(2)), arm16, arm32);
-    u.b.SetInsertPoint(arm16);
-    emit_arm(true, "ed16");
-    u.b.SetInsertPoint(arm32);
-    emit_arm(false, "ed32");
+  // 1/2. Dictionary filters: rows whose code's bit is set in `bitset`. An
+  // out-of-dictionary code of a non-NULL row fails the whole batch.
+  if (kernel == CK::kDictFilterU8 || kernel == CK::kDictFilterU16U32) {
+    using Desc = EncDictFilterDesc;
+    const bool is_u8 = kernel == CK::kDictFilterU8;
+    fn = OpenDescFn(u.i64, is_u8 ? kEncDictU8Sym : kEncDictU16U32Sym,
+                    sizeof(Desc), tier);
+    corrupt = u.BB(fn, "ec.bad");
+    Val* codes = field(&Desc::codes);
+    Val* null_bm = field(&Desc::null_bm);
+    Val* sel = field(&Desc::sel);
+    Val* bitset = field(&Desc::bitset);
+    Val* dict_size = field(&Desc::dict_size);
+    Val* count = field(&Desc::count);
+    Val* out_rows = field(&Desc::out_rows);
+    auto test_bit = [&](Val* code) {
+      Val* byte =
+          u.Z64(u.LoadAt(u.i8, bitset, u.LShr(code, u.I64(3)), 1, true));
+      return u.Ne(u.And(u.LShr(byte, u.And(code, u.I64(7))), u.I64(1)),
+                  u.I64(0));
+    };
+    auto rows = [&](unsigned bits, Val* from, Val* n0, const char* tag) {
+      return EmitLoopRegion<1U>(
+          fn, from, count, {n0}, tag,
+          [&](Val* i, const auto& st) -> vector<Val*> {
+            Val* row = row_at(sel, i);
+            Val* keep = u.IfElse(
+                null_at(null_bm, row), "ec.n",
+                [&]() -> Val* { return BFalse(u); },
+                [&]() -> Val* {
+                  Val* code = code_at(bits, codes, row);
+                  require(u.Ult(code, dict_size));
+                  return test_bit(code);
+                });
+            return {EmitAppendRows(u, fn, keep, i, out_rows, st[0], 1U, feats)};
+          })[0];
+    };
+    // `<W x i8>` hits through a 256-bit lookup table held in registers.
+    auto lut_hits = [&](unsigned w) {
+      auto* v16 = llvm::FixedVectorType::get(u.i8, 16);
+      std::vector<int> repeat;
+      for (unsigned j = 0; j < w; ++j)
+        repeat.push_back(static_cast<int>(j & 15U));
+      auto widen = [&](Val* v) {
+        return u.b.CreateShuffleVector(v, v, repeat);
+      };
+      const std::array<uint8_t, 16> kPow2{1, 2, 4, 8, 16, 32, 64, 128,
+                                          1, 2, 4, 8, 16, 32, 64, 128};
+      auto half = [&](uint64_t off) {
+        return widen(u.b.CreateAlignedLoad(
+            v16, u.b.CreateInBoundsGEP(u.i8, bitset, u.I64(off)),
+            llvm::Align(1)));
+      };
+      return [&, w, lo = half(0), hi = half(16),
+              pow2 = widen(llvm::ConstantDataVector::get(*u.ctx, kPow2))](
+                 Val* code) -> Val* {
+        Val* byte = u.LShr(code, LaneC(code, 3));
+        Val* in_hi = u.Sub(byte, LaneC(byte, 16));
+        Val* in_lo = byte;
+#if defined(__x86_64__) || defined(_M_X64)
+        // pshufb zeroes lanes with the top bit set instead of index >= 16.
+        in_lo = u.Sel(u.Ult(byte, LaneC(byte, 16)), byte, LaneC(byte, 0x80));
+#endif
+        auto lut = [&](Val* table, Val* index) {
+          return u.TryEmitSimdByteLutVec(table, index, w, feats);
+        };
+        Val* bits = u.And(u.Or(lut(lo, in_lo), lut(hi, in_hi)),
+                          lut(pow2, u.And(code, LaneC(code, 7))));
+        return u.Ne(bits, LaneC(bits, 0));
+      };
+    };
+    static constexpr std::array<unsigned, 1> kU8{8};
+    static constexpr std::array<unsigned, 2> kWide{16, 32};
+    for_code_widths(
+        is_u8 ? nullptr : field(&Desc::code_bytes),
+        is_u8 ? span<const unsigned>(kU8) : span<const unsigned>(kWide),
+        [&](unsigned bits) -> Val* {
+          const unsigned w = lanes_of(bits);
+          if (w < 4U || (is_u8 && w < 16U))
+            return rows(bits, u.I64(0), u.I64(0), "ec.t");
+          // Dense lanes check one group's codes at once; a selection, and any
+          // dictionary the lane type cannot bound, goes row by row.
+          Ty* lane = u.b.getIntNTy(bits);
+          Val* last = u.Sub(dict_size, u.I64(1));
+          Val* vectorizable =
+              u.And(u.b.CreateIsNull(sel),
+                    u.Ule(last, u.I64((uint64_t{1} << bits) - 1U)));
+          Val* vec_end = u.Sel(
+              vectorizable, u.And(count, u.I64(~uint64_t{w - 1U})), u.I64(0));
+          Val* limit = u.b.CreateVectorSplat(w, u.b.CreateTrunc(last, lane));
+          auto body = [&](auto&& append) {
+            return EmitLoopRegion(
+                w, fn, u.I64(0), vec_end, {u.I64(0)}, "ec.v",
+                [&](Val* i, const auto& st) -> vector<Val*> {
+                  Val* code = EmitLaneLoad(w, lane, codes, i);
+                  Val* valid = u.Not(EmitLaneNulls(w, null_bm, i,
+                                                   /*maybe_absent=*/true));
+                  require(u.Not(u.b.CreateOrReduce(
+                      u.And(valid, u.b.CreateICmpUGT(code, limit)))));
+                  return {append(i, code, valid, st[0])};
+                })[0];
+          };
+          Val* n = nullptr;
+          if (is_u8) {
+            const auto hits = lut_hits(w);
+            n = body([&](Val* i, Val* code, Val* valid, Val* n0) {
+              return EmitAppendRows(u, fn, u.And(hits(code), valid), i,
+                                    out_rows, n0, w, feats);
+            });
+          } else {
+            n = body([&](Val* i, Val* code, Val* valid, Val* n0) {
+              Val* safe = u.Sel(valid, code, LaneC(code, 0));
+              for (unsigned k = 0; k < w; ++k) {
+                Val* hit =
+                    test_bit(u.Z64(u.b.CreateExtractElement(safe, u.I64(k))));
+                n0 = EmitAppendRows(
+                    u, fn,
+                    u.And(hit, u.b.CreateExtractElement(valid, u.I64(k))),
+                    u.Add(i, u.I64(k)), out_rows, n0, 1U, feats);
+              }
+              return n0;
+            });
+          }
+          return rows(bits, vec_end, n, "ec.t");
+        });
+    return true;
   }
 
-  // 3. tinylamb_enc_dict_probe: compiled schedule-early dict-code join probe.
+  // 3. tinylamb_enc_dict_probe: schedule-early dict-code join probe.
   if (kernel == CK::kDictProbe) {
-    LFn* fn = make_desc_fn(u.i64, kEncDictProbeSym, sizeof(EncDictProbeDesc));
-    Val* d = fn->getArg(0);
-    u.Entry(fn);
-    Val* cbytes = load_desc(d, u.i64, offsetof(EncDictProbeDesc, code_bytes));
-    Val* codes = load_desc(d, u.ptr, offsetof(EncDictProbeDesc, codes));
-    Val* null_bm = load_desc(d, u.ptr, offsetof(EncDictProbeDesc, null_bm));
-    Val* sel = load_desc(d, u.ptr, offsetof(EncDictProbeDesc, sel));
-    Val* remap = load_desc(d, u.ptr, offsetof(EncDictProbeDesc, remap));
-    Val* pdsz = load_desc(d, u.i64, offsetof(EncDictProbeDesc, p_dict_size));
-    Val* heads = load_desc(d, u.ptr, offsetof(EncDictProbeDesc, heads));
-    Val* hsz = load_desc(d, u.i64, offsetof(EncDictProbeDesc, heads_size));
-    Val* begin = load_desc(d, u.i64, offsetof(EncDictProbeDesc, begin));
-    Val* end = load_desc(d, u.i64, offsetof(EncDictProbeDesc, end));
-    Val* anti = u.Ne(
-        load_desc(d, u.i64, offsetof(EncDictProbeDesc, invert_anti)), u.I64(0));
-    Val* out_p = load_desc(d, u.ptr, offsetof(EncDictProbeDesc, out_probe));
-    Val* out_h = load_desc(d, u.ptr, offsetof(EncDictProbeDesc, out_head));
-    Val* has_null = u.Ne(null_bm, null_ptr);
-    Val* has_sel = u.Ne(sel, null_ptr);
-    Val* has_remap = u.Ne(remap, null_ptr);
-    Val* has_oh = u.Ne(out_h, null_ptr);
-    constexpr uint32_t kNilHead = std::numeric_limits<uint32_t>::max();
-
-    auto* bad_bb = u.BB(fn, "edp.bad");
-    u.b.SetInsertPoint(bad_bb);
-    u.b.CreateRet(u.I64(SIZE_MAX));
-
-    auto emit_probe_arm = [&](uint8_t cb, string_view tag) {
-      auto res = EmitLoopRegion<1U>(
-          fn, begin, end, {u.I64(0)}, tag,
-          [&](Val* r, const auto& st) -> vector<Val*> {
-            Val* n = st[0];
-            Val* pr = u.IfElse(
-                has_sel, string(tag) + ".sl",
-                [&]() -> Val* {
-                  return u.Z64(
-                      u.LoadAt(u.i32, sel, r, alignof(uint32_t), true));
-                },
-                [&]() -> Val* { return r; });
-            Val* is_null = u.IfElse(
-                u.Eq(pr, u.I64(uint64_t{kNullRowIndex})), string(tag) + ".nr",
-                [&]() -> Val* { return BTrue(u); },
-                [&]() -> Val* {
-                  return u.IfElse(
-                      has_null, string(tag) + ".bm",
-                      [&]() -> Val* {
-                        Val* w = u.LoadAt(u.i64, null_bm, u.LShr(pr, u.I64(6)),
-                                          alignof(uint64_t), true);
-                        return u.Ne(
-                            u.And(u.LShr(w, u.And(pr, u.I64(63))), u.I64(1)),
-                            u.I64(0));
-                      },
-                      [&]() -> Val* { return BFalse(u); });
-                });
-            auto* null_bb = u.BB(fn, "edp.nu");
-            auto* probe_bb = u.BB(fn, "edp.pr");
-            auto* rm_bb = u.BB(fn, "edp.rm");
-            auto* ld_bb = u.BB(fn, "edp.ld");
-            auto* res_bb = u.BB(fn, "edp.rs");
-            auto* em_bb = u.BB(fn, "edp.em");
-            auto* join_bb = u.BB(fn, "edp.j");
-            u.b.CreateCondBr(is_null, null_bb, probe_bb);
-
-            u.b.SetInsertPoint(null_bb);
-            u.b.CreateCondBr(anti, em_bb, join_bb);
-
-            u.b.SetInsertPoint(probe_bb);
-            Val* pc =
-                cb == 1U
-                    ? u.Z64(u.LoadAt(u.i8, codes, pr, 1, true))
-                    : (cb == 2U ? u.Z64(u.LoadAt(u.i16, codes, pr,
-                                                 alignof(uint16_t), true))
-                                : u.Z64(u.LoadAt(u.i32, codes, pr,
-                                                 alignof(uint32_t), true)));
-            u.b.CreateCondBr(u.b.CreateICmpUGE(pc, pdsz), bad_bb, rm_bb,
-                             u.UnlikelyWeights());
-            u.b.SetInsertPoint(rm_bb);
-            Val* bc = u.IfElse(
-                has_remap, string(tag) + ".rm",
-                [&]() -> Val* {
-                  return u.Z64(
-                      u.LoadAt(u.i32, remap, pc, alignof(uint32_t), true));
-                },
-                [&]() -> Val* { return pc; });
-            auto* rm_end = u.b.GetInsertBlock();
-            u.b.CreateCondBr(u.Ult(bc, hsz), ld_bb, res_bb);
-            u.b.SetInsertPoint(ld_bb);
-            Val* h32 = u.LoadAt(u.i32, heads, bc, alignof(uint32_t), true);
-            u.b.CreateBr(res_bb);
-            u.b.SetInsertPoint(res_bb);
-            Val* rh = u.Phi2(u.i32, u.I32(kNilHead), rm_end, h32, ld_bb);
-            Val* hit = u.Ne(rh, u.I32(kNilHead));
-            u.b.CreateCondBr(u.Ne(hit, anti), em_bb, join_bb);
-
-            u.b.SetInsertPoint(em_bb);
-            Val* eh = u.Phi2(u.i32, u.I32(0), null_bb, rh, res_bb);
-            u.StoreAt(u.i32, u.b.CreateTrunc(r, u.i32), out_p, n,
-                      alignof(uint32_t), true);
-            auto* wh = u.BB(fn, "edp.wh");
-            auto* wj = u.BB(fn, "edp.wj");
-            u.b.CreateCondBr(has_oh, wh, wj);
-            u.b.SetInsertPoint(wh);
-            u.StoreAt(u.i32, eh, out_h, n, alignof(uint32_t), true);
-            u.b.CreateBr(wj);
-            u.b.SetInsertPoint(wj);
-            Val* n1 = u.b.CreateAdd(n, u.I64(1), "", true);
-            u.b.CreateBr(join_bb);
-
-            u.b.SetInsertPoint(join_bb);
-            auto* nn = u.b.CreatePHI(u.i64, 3, "edp.nn");
-            nn->addIncoming(n, null_bb);
-            nn->addIncoming(n, res_bb);
-            nn->addIncoming(n1, wj);
-            return {nn};
-          },
-          /*nuw_step=*/true);
-      u.b.CreateRet(res[0]);
-    };
-
-    auto* a1 = u.BB(fn, "edp.1");
-    auto* a2 = u.BB(fn, "edp.2");
-    auto* a4 = u.BB(fn, "edp.4");
-    u.b.SetInsertPoint(&fn->getEntryBlock());
-    auto* sw = u.b.CreateSwitch(cbytes, bad_bb, 3);
-    sw->addCase(u.I64(1), a1);
-    sw->addCase(u.I64(2), a2);
-    sw->addCase(u.I64(4), a4);
-    u.b.SetInsertPoint(a1);
-    emit_probe_arm(1, "edp1");
-    u.b.SetInsertPoint(a2);
-    emit_probe_arm(2, "edp2");
-    u.b.SetInsertPoint(a4);
-    emit_probe_arm(4, "edp4");
+    using Desc = EncDictProbeDesc;
+    fn = OpenDescFn(u.i64, kEncDictProbeSym, sizeof(Desc), tier);
+    corrupt = u.BB(fn, "ec.bad");
+    Val* codes = field(&Desc::codes);
+    Val* null_bm = field(&Desc::null_bm);
+    Val* sel = field(&Desc::sel);
+    Val* remap = field(&Desc::remap);
+    Val* dict_size = field(&Desc::p_dict_size);
+    Val* heads = field(&Desc::heads);
+    Val* heads_size = field(&Desc::heads_size);
+    Val* begin = field(&Desc::begin);
+    Val* end = field(&Desc::end);
+    Val* anti = u.Ne(field(&Desc::invert_anti), u.I64(0));
+    Val* out_probe = field(&Desc::out_probe);
+    Val* out_head = field(&Desc::out_head);
+    Val* nil = u.I32(UINT32_MAX);
+    static constexpr std::array<unsigned, 3> kWidths{8, 16, 32};
+    for_code_widths(
+        field(&Desc::code_bytes), kWidths, [&](unsigned bits) -> Val* {
+          return EmitLoopRegion<1U>(
+              fn, begin, end, {u.I64(0)}, "edp",
+              [&](Val* r, const auto& st) -> vector<Val*> {
+                Val* row = row_at(sel, r);
+                Val* head = u.IfElse(
+                    null_at(null_bm, row), "edp.n",
+                    [&]() -> Val* { return nil; },
+                    [&]() -> Val* {
+                      Val* code = code_at(bits, codes, row);
+                      require(u.Ult(code, dict_size));
+                      Val* build = u.IfElse(
+                          u.b.CreateIsNull(remap), "edp.rm",
+                          [&]() -> Val* { return code; },
+                          [&]() -> Val* { return code_at(32U, remap, code); });
+                      return u.IfElse(
+                          u.Ult(build, heads_size), "edp.h",
+                          [&]() -> Val* {
+                            return u.LoadAt(u.i32, heads, build,
+                                            alignof(uint32_t), true);
+                          },
+                          [&]() -> Val* { return nil; });
+                    });
+                return {EmitAppendPair(fn, u.Ne(u.Ne(head, nil), anti), u.i32,
+                                       r, out_probe, head, out_head,
+                                       /*build_optional=*/true, st[0])};
+              })[0];
+        });
+    return true;
   }
 
   // 4. tinylamb_enc_forbp_unpack_fl: FastLanes 1024-value SIMD FOR unpack.
   if (kernel == CK::kForBpUnpackFl) {
-    LFn* fn = make_desc_fn(u.void_ty, kEncFlUnpackSym, sizeof(EncFlUnpackDesc));
-    Val* d = fn->getArg(0);
-    u.Entry(fn);
-    Val* packed = load_desc(d, u.ptr, offsetof(EncFlUnpackDesc, packed));
-    Val* bw = load_desc(d, u.i64, offsetof(EncFlUnpackDesc, bit_width));
-    Val* first = load_desc(d, u.i64, offsetof(EncFlUnpackDesc, first_row));
-    Val* base_u = load_desc(d, u.i64, offsetof(EncFlUnpackDesc, base_u));
-    Val* stride = load_desc(d, u.i64, offsetof(EncFlUnpackDesc, stride));
-    Val* count = load_desc(d, u.i64, offsetof(EncFlUnpackDesc, count));
-    Val* out_v = load_desc(d, u.ptr, offsetof(EncFlUnpackDesc, out_vals));
-
-    auto* b0_bb = u.BB(fn, "efl.0");
-    auto* b31_bb = u.BB(fn, "efl.31");
-    auto* b32_bb = u.BB(fn, "efl.32");
-    auto* b63_bb = u.BB(fn, "efl.63");
-    auto* b64_bb = u.BB(fn, "efl.64");
-    auto* done_bb = u.BB(fn, "efl.done");
-    auto* chk31 = u.BB(fn, "efl.c31");
-    auto* chk32 = u.BB(fn, "efl.c32");
-    auto* chk63 = u.BB(fn, "efl.c63");
-
-    u.b.CreateCondBr(u.Eq(bw, u.I64(0)), b0_bb, chk31);
-    u.b.SetInsertPoint(chk31);
-    u.b.CreateCondBr(u.Ule(bw, u.I64(31)), b31_bb, chk32);
-    u.b.SetInsertPoint(chk32);
-    u.b.CreateCondBr(u.Eq(bw, u.I64(32)), b32_bb, chk63);
-    u.b.SetInsertPoint(chk63);
-    u.b.CreateCondBr(u.Ule(bw, u.I64(63)), b63_bb, b64_bb);
-
-    // bw == 0: constant base_u.
-    u.b.SetInsertPoint(b0_bb);
-    EmitLoopRegion<1U>(
-        fn, u.I64(0), count, {}, "efl0",
-        [&](Val* i, const auto&) -> vector<Val*> {
-          u.StoreAt(u.i64, base_u, out_v, i, alignof(int64_t), true);
-          return {};
-        },
-        /*nuw_step=*/true);
-    u.b.CreateBr(done_bb);
-
-    const unsigned vw = (w64 >= 2U) ? w64 : 1U;
-    auto* v32_ty = llvm::FixedVectorType::get(u.i32, vw);
-    auto* v64_ty = llvm::FixedVectorType::get(u.i64, vw);
-    auto splat64 = [&](Val* v) {
-      return u.b.CreateVectorSplat(llvm::ElementCount::getFixed(vw), v);
+    using Desc = EncFlUnpackDesc;
+    fn = OpenDescFn(u.void_ty, kEncFlUnpackSym, sizeof(Desc), tier);
+    Val* packed = field(&Desc::packed);
+    Val* bits = field(&Desc::bit_width);
+    Val* first = field(&Desc::first_row);
+    Val* base = field(&Desc::base_u);
+    Val* stride = field(&Desc::stride);
+    Val* count = field(&Desc::count);
+    Val* out_vals = field(&Desc::out_vals);
+    const unsigned w = lanes_of(64U);
+    BB* done = u.BB(fn, "efl.done");
+    // `codes(width, row)`; transposed layouts read W contiguous lanes only from
+    // a W-aligned row.
+    auto unpack = [&](Val* cond, bool transposed, auto&& codes) {
+      BB* here = u.BB(fn, "efl.do");
+      BB* next = u.BB(fn, "efl.else");
+      CBr(u, cond, here, next);
+      SetIP(u, here);
+      auto loop = [&](unsigned width, Val* from, Val* to, const char* tag) {
+        EmitLoopRegion(width, fn, from, to, {}, tag,
+                       [&](Val* i, const auto&) -> vector<Val*> {
+                         auto splat = [&](Val* v) {
+                           return width > 1U ? u.b.CreateVectorSplat(width, v)
+                                             : v;
+                         };
+                         Val* code = codes(width, u.Add(first, i));
+                         Val* wide = u.b.CreateZExt(code, LaneTy(code, u.i64));
+                         u.b.CreateAlignedStore(
+                             u.Add(splat(base), u.Mul(wide, splat(stride))),
+                             u.b.CreateInBoundsGEP(u.i64, out_vals, i),
+                             llvm::Align(alignof(int64_t)));
+                         return {};
+                       });
+      };
+      Val* vec_end = u.I64(0);
+      if (w > 1U) {
+        vec_end = u.And(count, u.I64(~uint64_t{w - 1U}));
+        if (transposed) {
+          vec_end = u.Sel(u.Eq(u.And(first, u.I64(w - 1U)), u.I64(0)), vec_end,
+                          u.I64(0));
+        }
+        loop(w, u.I64(0), vec_end, "efl.v");
+      }
+      loop(1U, vec_end, count, "efl.t");
+      Br(u, done);
+      SetIP(u, next);
     };
-    auto splat32 = [&](Val* v) {
-      return u.b.CreateVectorSplat(llvm::ElementCount::getFixed(vw), v);
+    auto aligned = [&](Ty* ty) {
+      return [&, ty](unsigned width, Val* row) -> Val* {
+        return u.b.CreateAlignedLoad(
+            width > 1U ? llvm::FixedVectorType::get(ty, width) : ty,
+            u.b.CreateInBoundsGEP(ty, packed, row), llvm::Align(1));
+      };
     };
-
-    // 1..31: FastLanes 32-lane u32 transposed SIMD unpack.
-    u.b.SetInsertPoint(b31_bb);
-    {
-      Val* mask32 = u.b.CreateSub(
-          u.b.CreateShl(u.I32(1), u.b.CreateTrunc(bw, u.i32)), u.I32(1));
-      Val* vmask32 = splat32(mask32);
-      Val* vbase = splat64(base_u);
-      Val* vstr = splat64(stride);
-      Val* mask64 = u.Z64(mask32);
-      Val* aligned = u.Eq(u.And(first, u.I64(vw - 1U)), u.I64(0));
-      Val* vec_end =
-          vw > 1U ? u.Sel(aligned, u.And(count, u.I64(~uint64_t{vw - 1U})),
-                          u.I64(0))
-                  : u.I64(0);
-      if (vw > 1U) {
-        EmitLoopRegion(
-            vw, fn, u.I64(0), vec_end, {}, "efl31.v",
-            [&](Val* i, const auto&) -> vector<Val*> {
-              Val* row = u.Add(first, i);
-              Val* step = u.LShr(row, u.I64(5));
-              Val* lane_off = u.Shl(u.And(row, u.I64(31)), u.I64(2));
-              Val* bp = u.Mul(step, bw);
-              Val* widx = u.LShr(bp, u.I64(5));
-              Val* boff = u.And(bp, u.I64(31));
-              Val* byte_off = u.Or(u.Shl(widx, u.I64(7)), lane_off);
-              Val* w0 = u.b.CreateAlignedLoad(
-                  v32_ty, u.b.CreateInBoundsGEP(u.i8, packed, byte_off),
-                  llvm::Align(1));
-              Val* cross = u.Ult(u.Sub(u.I64(32), bw), boff);
-              Val* off1 = u.Sel(cross, u.Add(byte_off, u.I64(128)), byte_off);
-              Val* w1 = u.b.CreateAlignedLoad(
-                  v32_ty, u.b.CreateInBoundsGEP(u.i8, packed, off1),
-                  llvm::Align(1));
-              Val* voff = splat32(u.b.CreateTrunc(boff, u.i32));
-              Val* q = u.b.CreateCall(u.Intrinsic(Intr::fshr, {v32_ty}),
-                                      {w1, w0, voff});
-              Val* d64 = u.b.CreateZExt(u.b.CreateAnd(q, vmask32), v64_ty);
-              Val* res = u.b.CreateAdd(vbase, u.b.CreateMul(d64, vstr));
-              u.b.CreateAlignedStore(res,
-                                     u.b.CreateInBoundsGEP(u.i64, out_v, i),
-                                     llvm::Align(alignof(int64_t)));
-              return {};
-            },
-            /*nuw_step=*/true);
-      }
-      EmitLoopRegion<1U>(
-          fn, vec_end, count, {}, "efl31.t",
-          [&](Val* i, const auto&) -> vector<Val*> {
-            Val* row = u.Add(first, i);
-            Val* step = u.LShr(row, u.I64(5));
-            Val* lane_off = u.Shl(u.And(row, u.I64(31)), u.I64(2));
-            Val* bp = u.Mul(step, bw);
-            Val* widx = u.LShr(bp, u.I64(5));
-            Val* boff = u.And(bp, u.I64(31));
-            Val* byte_off = u.Or(u.Shl(widx, u.I64(7)), lane_off);
-            Val* w0 = u.b.CreateAlignedLoad(
-                u.i32, u.b.CreateInBoundsGEP(u.i8, packed, byte_off),
-                llvm::Align(1));
-            Val* cross = u.Ult(u.Sub(u.I64(32), bw), boff);
-            Val* off1 = u.Sel(cross, u.Add(byte_off, u.I64(128)), byte_off);
-            Val* w1 = u.b.CreateAlignedLoad(
-                u.i32, u.b.CreateInBoundsGEP(u.i8, packed, off1),
-                llvm::Align(1));
-            Val* q = u.b.CreateCall(u.Intrinsic(Intr::fshr, {u.i32}),
-                                    {w1, w0, u.b.CreateTrunc(boff, u.i32)});
-            Val* d64 = u.And(u.Z64(q), mask64);
-            u.StoreAt(u.i64, u.Add(base_u, u.Mul(d64, stride)), out_v, i,
-                      alignof(int64_t), true);
-            return {};
-          },
-          /*nuw_step=*/true);
-      u.b.CreateBr(done_bb);
-    }
-
-    // bw == 32: sequential LE u32.
-    u.b.SetInsertPoint(b32_bb);
-    {
-      Val* vbase = splat64(base_u);
-      Val* vstr = splat64(stride);
-      Val* vec_end =
-          vw > 1U ? u.And(count, u.I64(~uint64_t{vw - 1U})) : u.I64(0);
-      if (vw > 1U) {
-        EmitLoopRegion(
-            vw, fn, u.I64(0), vec_end, {}, "efl32.v",
-            [&](Val* i, const auto&) -> vector<Val*> {
-              Val* w = u.b.CreateAlignedLoad(
-                  v32_ty, u.b.CreateInBoundsGEP(u.i32, packed, u.Add(first, i)),
-                  llvm::Align(1));
-              Val* res = u.b.CreateAdd(
-                  vbase, u.b.CreateMul(u.b.CreateZExt(w, v64_ty), vstr));
-              u.b.CreateAlignedStore(res,
-                                     u.b.CreateInBoundsGEP(u.i64, out_v, i),
-                                     llvm::Align(alignof(int64_t)));
-              return {};
-            },
-            /*nuw_step=*/true);
-      }
-      EmitLoopRegion<1U>(
-          fn, vec_end, count, {}, "efl32.t",
-          [&](Val* i, const auto&) -> vector<Val*> {
-            Val* d64 = u.Z64(u.b.CreateAlignedLoad(
-                u.i32, u.b.CreateInBoundsGEP(u.i32, packed, u.Add(first, i)),
-                llvm::Align(1)));
-            u.StoreAt(u.i64, u.Add(base_u, u.Mul(d64, stride)), out_v, i,
-                      alignof(int64_t), true);
-            return {};
-          },
-          /*nuw_step=*/true);
-      u.b.CreateBr(done_bb);
-    }
-
-    // 33..63: FastLanes 16-lane u64 transposed SIMD unpack.
-    u.b.SetInsertPoint(b63_bb);
-    {
-      Val* mask64 = u.Sub(u.Shl(u.I64(1), bw), u.I64(1));
-      Val* vmask64 = splat64(mask64);
-      Val* vbase = splat64(base_u);
-      Val* vstr = splat64(stride);
-      Val* aligned = u.Eq(u.And(first, u.I64(vw - 1U)), u.I64(0));
-      Val* vec_end =
-          vw > 1U ? u.Sel(aligned, u.And(count, u.I64(~uint64_t{vw - 1U})),
-                          u.I64(0))
-                  : u.I64(0);
-      if (vw > 1U) {
-        EmitLoopRegion(
-            vw, fn, u.I64(0), vec_end, {}, "efl63.v",
-            [&](Val* i, const auto&) -> vector<Val*> {
-              Val* row = u.Add(first, i);
-              Val* step = u.LShr(row, u.I64(4));
-              Val* lane_off = u.Shl(u.And(row, u.I64(15)), u.I64(3));
-              Val* bp = u.Mul(step, bw);
-              Val* widx = u.LShr(bp, u.I64(6));
-              Val* boff = u.And(bp, u.I64(63));
-              Val* byte_off = u.Or(u.Shl(widx, u.I64(7)), lane_off);
-              Val* w0 = u.b.CreateAlignedLoad(
-                  v64_ty, u.b.CreateInBoundsGEP(u.i8, packed, byte_off),
-                  llvm::Align(1));
-              Val* cross = u.Ult(u.Sub(u.I64(64), bw), boff);
-              Val* off1 = u.Sel(cross, u.Add(byte_off, u.I64(128)), byte_off);
-              Val* w1 = u.b.CreateAlignedLoad(
-                  v64_ty, u.b.CreateInBoundsGEP(u.i8, packed, off1),
-                  llvm::Align(1));
-              Val* q = u.b.CreateCall(u.Intrinsic(Intr::fshr, {v64_ty}),
-                                      {w1, w0, splat64(boff)});
-              Val* d64 = u.b.CreateAnd(q, vmask64);
-              Val* res = u.b.CreateAdd(vbase, u.b.CreateMul(d64, vstr));
-              u.b.CreateAlignedStore(res,
-                                     u.b.CreateInBoundsGEP(u.i64, out_v, i),
-                                     llvm::Align(alignof(int64_t)));
-              return {};
-            },
-            /*nuw_step=*/true);
-      }
-      EmitLoopRegion<1U>(
-          fn, vec_end, count, {}, "efl63.t",
-          [&](Val* i, const auto&) -> vector<Val*> {
-            Val* row = u.Add(first, i);
-            Val* step = u.LShr(row, u.I64(4));
-            Val* lane_off = u.Shl(u.And(row, u.I64(15)), u.I64(3));
-            Val* bp = u.Mul(step, bw);
-            Val* widx = u.LShr(bp, u.I64(6));
-            Val* boff = u.And(bp, u.I64(63));
-            Val* byte_off = u.Or(u.Shl(widx, u.I64(7)), lane_off);
-            Val* w0 = u.b.CreateAlignedLoad(
-                u.i64, u.b.CreateInBoundsGEP(u.i8, packed, byte_off),
-                llvm::Align(1));
-            Val* cross = u.Ult(u.Sub(u.I64(64), bw), boff);
-            Val* off1 = u.Sel(cross, u.Add(byte_off, u.I64(128)), byte_off);
-            Val* w1 = u.b.CreateAlignedLoad(
-                u.i64, u.b.CreateInBoundsGEP(u.i8, packed, off1),
-                llvm::Align(1));
-            Val* q = u.b.CreateCall(u.Intrinsic(Intr::fshr, {u.i64}),
-                                    {w1, w0, boff});
-            Val* d64 = u.And(q, mask64);
-            u.StoreAt(u.i64, u.Add(base_u, u.Mul(d64, stride)), out_v, i,
-                      alignof(int64_t), true);
-            return {};
-          },
-          /*nuw_step=*/true);
-      u.b.CreateBr(done_bb);
-    }
-
-    // bw == 64: sequential LE u64.
-    u.b.SetInsertPoint(b64_bb);
-    EmitLoopRegion<1U>(
-        fn, u.I64(0), count, {}, "efl64",
-        [&](Val* i, const auto&) -> vector<Val*> {
-          Val* d64 = u.b.CreateAlignedLoad(
-              u.i64, u.b.CreateInBoundsGEP(u.i64, packed, u.Add(first, i)),
-              llvm::Align(1));
-          u.StoreAt(u.i64, u.Add(base_u, u.Mul(d64, stride)), out_v, i,
-                    alignof(int64_t), true);
-          return {};
-        },
-        /*nuw_step=*/true);
-    u.b.CreateBr(done_bb);
-
-    u.b.SetInsertPoint(done_bb);
+    auto fastlanes = [&](bool small) {
+      return [&, small](unsigned width, Val* row) {
+        return EmitFastLanesCodes(u, packed, row, bits, small, width);
+      };
+    };
+    unpack(u.Eq(bits, u.I64(0)), false, [&](unsigned width, Val*) -> Val* {
+      return width > 1U ? u.b.CreateVectorSplat(width, u.I64(0)) : u.I64(0);
+    });
+    unpack(u.Ult(bits, u.I64(32)), true, fastlanes(/*small=*/true));
+    unpack(u.Eq(bits, u.I64(32)), false, aligned(u.i32));
+    unpack(u.Ult(bits, u.I64(64)), true, fastlanes(/*small=*/false));
+    unpack(BTrue(u), false, aligned(u.i64));
+    Br(u, done);
+    SetIP(u, done);
     u.b.CreateRetVoid();
+    return true;
   }
 
   // 5. tinylamb_enc_rowref_gather: schedule-late kRowRef gather.
-  if (kernel == CK::kRowRefGather) {
-    LFn* fn =
-        make_desc_fn(u.void_ty, kEncRowRefSym, sizeof(EncRowRefGatherDesc));
-    Val* d = fn->getArg(0);
-    u.Entry(fn);
-    Val* rbytes = load_desc(d, u.i64, offsetof(EncRowRefGatherDesc, ref_bytes));
-    Val* refs = load_desc(d, u.ptr, offsetof(EncRowRefGatherDesc, refs));
-    Val* rnull =
-        load_desc(d, u.ptr, offsetof(EncRowRefGatherDesc, ref_null_bm));
-    Val* active =
-        load_desc(d, u.ptr, offsetof(EncRowRefGatherDesc, active_rows));
-    Val* tdata =
-        load_desc(d, u.ptr, offsetof(EncRowRefGatherDesc, target_data));
-    Val* tnull =
-        load_desc(d, u.ptr, offsetof(EncRowRefGatherDesc, target_null_bm));
-    Val* trows =
-        load_desc(d, u.i64, offsetof(EncRowRefGatherDesc, target_rows));
-    Val* count = load_desc(d, u.i64, offsetof(EncRowRefGatherDesc, count));
-    Val* out_v = load_desc(d, u.ptr, offsetof(EncRowRefGatherDesc, out_vals));
-    Val* out_n = load_desc(d, u.ptr, offsetof(EncRowRefGatherDesc, out_nulls));
-    Val* has_act = u.Ne(active, null_ptr);
-    Val* has_rnull = u.Ne(rnull, null_ptr);
-    Val* has_tnull = u.Ne(tnull, null_ptr);
-    Val* has_outn = u.Ne(out_n, null_ptr);
-    Val* is_u32 = u.Eq(rbytes, u.I64(4));
-
-    auto rres = EmitLoopRegion<1U>(
-        fn, u.I64(0), count, {u.I64(0)}, "errg",
-        [&](Val* i, const auto& st) -> vector<Val*> {
-          Val* nw = st[0];
-          Val* pr = u.IfElse(
-              has_act, "errg.act",
-              [&]() -> Val* {
-                return u.Z64(
-                    u.LoadAt(u.i32, active, i, alignof(uint32_t), true));
-              },
-              [&]() -> Val* { return i; });
-          Val* rn = u.IfElse(
-              u.Eq(pr, u.I64(uint64_t{kNullRowIndex})), "errg.nr",
-              [&]() -> Val* { return BTrue(u); },
-              [&]() -> Val* {
-                return u.IfElse(
-                    has_rnull, "errg.rbm",
-                    [&]() -> Val* {
-                      Val* w = u.LoadAt(u.i64, rnull, u.LShr(pr, u.I64(6)),
-                                        alignof(uint64_t), true);
-                      return u.Ne(
-                          u.And(u.LShr(w, u.And(pr, u.I64(63))), u.I64(1)),
-                          u.I64(0));
-                    },
-                    [&]() -> Val* { return BFalse(u); });
-              });
-          auto* load_ref = u.BB(fn, "errg.lr");
-          auto* load_tgt = u.BB(fn, "errg.lt");
-          auto* set_null = u.BB(fn, "errg.sn");
-          auto* set_val = u.BB(fn, "errg.sv");
-          auto* join = u.BB(fn, "errg.j");
-          u.b.CreateCondBr(rn, set_null, load_ref);
-
-          u.b.SetInsertPoint(load_ref);
-          Val* ref = u.IfElse(
-              is_u32, "errg.sz",
-              [&]() -> Val* {
-                return u.Z64(
-                    u.LoadAt(u.i32, refs, pr, alignof(uint32_t), true));
-              },
-              [&]() -> Val* {
-                return u.LoadAt(u.i64, refs, pr, alignof(uint64_t), true);
-              });
-          Val* bad_ref = u.Or(u.Eq(ref, u.I64(uint64_t{kNullRowIndex})),
-                              u.b.CreateICmpUGE(ref, trows));
-          u.b.CreateCondBr(bad_ref, set_null, load_tgt);
-
-          u.b.SetInsertPoint(load_tgt);
-          Val* tn = u.IfElse(
-              has_tnull, "errg.tbm",
-              [&]() -> Val* {
-                Val* w = u.LoadAt(u.i64, tnull, u.LShr(ref, u.I64(6)),
-                                  alignof(uint64_t), true);
-                return u.Ne(u.And(u.LShr(w, u.And(ref, u.I64(63))), u.I64(1)),
-                            u.I64(0));
-              },
-              [&]() -> Val* { return BFalse(u); });
-          u.b.CreateCondBr(tn, set_null, set_val);
-
-          u.b.SetInsertPoint(set_val);
-          Val* tv = u.LoadAt(u.i64, tdata, ref, alignof(uint64_t), true);
-          u.StoreAt(u.i64, tv, out_v, i, alignof(uint64_t), true);
-          u.b.CreateBr(join);
-
-          u.b.SetInsertPoint(set_null);
-          u.StoreAt(u.i64, u.I64(0), out_v, i, alignof(uint64_t), true);
-          u.b.CreateBr(join);
-
-          u.b.SetInsertPoint(join);
-          Val* is_n = u.Phi2(u.i1, BFalse(u), set_val, BTrue(u), set_null);
-          Val* nw1 = u.Or(nw, u.Shl(u.Z64(is_n), u.And(i, u.I64(63))));
-          Val* end_w = u.Eq(u.And(i, u.I64(63)), u.I64(63));
-          auto* fl_bb = u.BB(fn, "errg.fl");
-          auto* st_bb = u.BB(fn, "errg.st");
-          auto* fl_j = u.BB(fn, "errg.fj");
-          auto* pre_fl = u.b.GetInsertBlock();
-          u.b.CreateCondBr(end_w, fl_bb, fl_j);
-          u.b.SetInsertPoint(fl_bb);
-          u.b.CreateCondBr(has_outn, st_bb, fl_j);
-          u.b.SetInsertPoint(st_bb);
-          u.StoreAt(u.i64, nw1, out_n, u.LShr(i, u.I64(6)), alignof(uint64_t),
-                    true);
-          u.b.CreateBr(fl_j);
-          u.b.SetInsertPoint(fl_j);
-          auto* nw_next = u.b.CreatePHI(u.i64, 3, "errg.nwn");
-          nw_next->addIncoming(nw1, pre_fl);
-          nw_next->addIncoming(u.I64(0), fl_bb);
-          nw_next->addIncoming(u.I64(0), st_bb);
-          return {nw_next};
-        },
-        /*nuw_step=*/true);
-    auto* tail_fl = u.BB(fn, "errg.tfl");
-    auto* ret_bb = u.BB(fn, "errg.ret");
-    u.b.CreateCondBr(u.And(has_outn, u.Ne(u.And(count, u.I64(63)), u.I64(0))),
-                     tail_fl, ret_bb);
-    u.b.SetInsertPoint(tail_fl);
-    u.StoreAt(u.i64, rres[0], out_n, u.LShr(count, u.I64(6)), alignof(uint64_t),
-              true);
-    u.b.CreateBr(ret_bb);
-    u.b.SetInsertPoint(ret_bb);
-    u.b.CreateRetVoid();
-  }
+  if (kernel != CK::kRowRefGather) return false;
+  using Desc = EncRowRefGatherDesc;
+  fn = OpenDescFn(u.void_ty, kEncRowRefSym, sizeof(Desc), tier);
+  Val* refs = field(&Desc::refs);
+  Val* ref_nulls = field(&Desc::ref_null_bm);
+  Val* active = field(&Desc::active_rows);
+  Val* target = field(&Desc::target_data);
+  Val* target_nulls = field(&Desc::target_null_bm);
+  Val* target_rows = field(&Desc::target_rows);
+  Val* out_vals = field(&Desc::out_vals);
+  Val* out_nulls = field(&Desc::out_nulls);
+  Val* narrow = u.Eq(field(&Desc::ref_bytes), u.I64(4));
+  // One NULL word per 64 rows, stored once.
+  EmitTiledLoopRegion(
+      fn, u.I64(0), field(&Desc::count), /*tile_rows=*/64U, {}, "errg.w",
+      [&](Val* first, Val* end, Val*, const auto&) -> vector<Val*> {
+        const auto word = EmitLoopRegion<1U>(
+            fn, first, end, {u.I64(0)}, "errg",
+            [&](Val* i, const auto& st) -> vector<Val*> {
+              BB* null_bb = u.BB(fn, "errg.null");
+              BB* next = u.BB(fn, "errg.next");
+              auto null_if = [&](Val* cond) {
+                BB* ok = u.BB(fn, "errg.ok");
+                CBr(u, cond, null_bb, ok);
+                SetIP(u, ok);
+              };
+              Val* row = row_at(active, i);
+              null_if(null_at(ref_nulls, row));
+              Val* ref = u.IfElse(
+                  narrow, "errg.sz",
+                  [&]() -> Val* { return code_at(32U, refs, row); },
+                  [&]() -> Val* { return code_at(64U, refs, row); });
+              null_if(u.Or(u.Eq(ref, u.I64(uint64_t{kNullRowIndex})),
+                           u.Not(u.Ult(ref, target_rows))));
+              null_if(bit_or_absent(target_nulls, ref));
+              Val* value = code_at(64U, target, ref);
+              BB* value_end = u.b.GetInsertBlock();
+              Br(u, next);
+              SetIP(u, null_bb);
+              Br(u, next);
+              SetIP(u, next);
+              Val* bits = u.Phi2(u.i64, value, value_end, u.I64(0), null_bb);
+              Val* is_null =
+                  u.Phi2(u.i64, u.I64(0), value_end, u.I64(1), null_bb);
+              u.StoreAt(u.i64, bits, out_vals, i, alignof(uint64_t), true);
+              return {u.Or(st[0], u.Shl(is_null, u.And(i, u.I64(63))))};
+            });
+        BB* store = u.BB(fn, "errg.st");
+        BB* stored = u.BB(fn, "errg.std");
+        CBr(u, u.b.CreateIsNotNull(out_nulls), store, stored);
+        SetIP(u, store);
+        u.StoreAt(u.i64, word[0], out_nulls, u.LShr(first, u.I64(6)),
+                  alignof(uint64_t), true);
+        Br(u, stored);
+        SetIP(u, stored);
+        return {};
+      });
+  u.b.CreateRetVoid();
   return true;
 }
 
@@ -28348,14 +27780,6 @@ struct WinBoundaryDesc {
   uint64_t cmp_width;
   uint8_t* out_mask;
 };
-static_assert(offsetof(WinBoundaryDesc, keys) == 0 &&
-              offsetof(WinBoundaryDesc, order) == 8 &&
-              offsetof(WinBoundaryDesc, n) == 16 &&
-              offsetof(WinBoundaryDesc, stride) == 24 &&
-              offsetof(WinBoundaryDesc, cmp_width) == 32 &&
-              offsetof(WinBoundaryDesc, out_mask) == 40 &&
-              sizeof(WinBoundaryDesc) == 48);
-
 struct WinRankDesc {
   const uint32_t* order;
   const uint8_t* part_mask;
@@ -28366,21 +27790,6 @@ struct WinRankDesc {
   int64_t* out_ints;
   uint8_t* out_nulls;
 };
-static_assert(offsetof(WinRankDesc, order) == 0 &&
-              offsetof(WinRankDesc, part_mask) == 8 &&
-              offsetof(WinRankDesc, peer_mask) == 16 &&
-              offsetof(WinRankDesc, lo) == 24 &&
-              offsetof(WinRankDesc, hi) == 32 &&
-              offsetof(WinRankDesc, mode_flags) == 40 &&
-              offsetof(WinRankDesc, out_ints) == 48 &&
-              offsetof(WinRankDesc, out_nulls) == 56 &&
-              sizeof(WinRankDesc) == 64);
-static_assert(offsetof(WindowRankState, base) == 0 &&
-              offsetof(WindowRankState, head) == 8 &&
-              offsetof(WindowRankState, dense) == 16 &&
-              offsetof(WindowRankState, whole_val) == 24 &&
-              sizeof(WindowRankState) == 32);
-
 struct WinNavDesc {
   const uint8_t* const* row_ptrs;
   const uint32_t* order;
@@ -28396,18 +27805,6 @@ struct WinNavDesc {
   uint64_t* out_bits;
   uint8_t* out_nulls;
 };
-static_assert(
-    offsetof(WinNavDesc, row_ptrs) == 0 && offsetof(WinNavDesc, order) == 8 &&
-    offsetof(WinNavDesc, col_off) == 16 &&
-    offsetof(WinNavDesc, null_bit_idx) == 24 &&
-    offsetof(WinNavDesc, base) == 32 && offsetof(WinNavDesc, part_end) == 40 &&
-    offsetof(WinNavDesc, lo) == 48 && offsetof(WinNavDesc, hi) == 56 &&
-    offsetof(WinNavDesc, nav_offset) == 64 &&
-    offsetof(WinNavDesc, flags) == 72 &&
-    offsetof(WinNavDesc, default_bits) == 80 &&
-    offsetof(WinNavDesc, out_bits) == 88 &&
-    offsetof(WinNavDesc, out_nulls) == 96 && sizeof(WinNavDesc) == 104);
-
 struct WinFixedRowsDesc {
   const uint8_t* const* row_ptrs;
   const uint32_t* order_p;
@@ -28419,26 +27816,6 @@ struct WinFixedRowsDesc {
   uint64_t dpair;
   uint64_t meta;
 };
-static_assert(offsetof(WinFixedRowsDesc, row_ptrs) == 0 &&
-              offsetof(WinFixedRowsDesc, order_p) == 8 &&
-              offsetof(WinFixedRowsDesc, ring) == 16 &&
-              offsetof(WinFixedRowsDesc, out_bits) == 24 &&
-              offsetof(WinFixedRowsDesc, out_nulls) == 32 &&
-              offsetof(WinFixedRowsDesc, rel_lo) == 40 &&
-              offsetof(WinFixedRowsDesc, rel_hi) == 48 &&
-              offsetof(WinFixedRowsDesc, dpair) == 56 &&
-              offsetof(WinFixedRowsDesc, meta) == 64 &&
-              sizeof(WinFixedRowsDesc) == 72);
-static_assert(offsetof(WindowFixedRowsState, win_lo) == 0 &&
-              offsetof(WindowFixedRowsState, win_hi) == 8 &&
-              offsetof(WindowFixedRowsState, cnt) == 16 &&
-              offsetof(WindowFixedRowsState, sum_lo) == 24 &&
-              offsetof(WindowFixedRowsState, sum_hi) == 32 &&
-              sizeof(WindowFixedRowsState) == 40);
-static_assert(offsetof(WindowRingSlot, val) == 0 &&
-              offsetof(WindowRingSlot, nn) == 8 &&
-              sizeof(WindowRingSlot) == 16);
-
 constexpr const char* kWinBoundarySym = "tinylamb_win_boundary_mask";
 constexpr const char* kWinRankSym = "tinylamb_win_rank";
 constexpr const char* kWinNavSym = "tinylamb_win_nav";
@@ -28482,739 +27859,386 @@ void* AcquireWindowKernel(JitWindowStage::Kernel kernel,
 }  // namespace
 
 bool CodegenBuilder::EmitWindowKernel(JitWindowStage::Kernel kernel,
-                                      jit_detail::JitCompileTier /*tier*/) {
-  auto* null_ptr =
-      llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(u.ptr));
-  auto* i16_ty = llvm::Type::getInt16Ty(*u.ctx);
-  auto* i128_ty = llvm::Type::getInt128Ty(*u.ctx);
-  auto* v16i8_ty = llvm::FixedVectorType::get(u.i8, 16U);
-  const auto feats_opt = jit_detail::TryGetHostTargetFeaturesLE();
-  const unsigned w64 = feats_opt ? jit_detail::SimdLaneWidth64(*feats_opt) : 1U;
-  auto* pf_fn = u.Intrinsic(llvm::Intrinsic::prefetch, {u.ptr});
+                                      jit_detail::JitCompileTier tier) {
+  using enum JitWindowStage::Kernel;
+  auto load8 = [&](Ty* ty, Val* base, Val* off) {
+    return u.b.CreateAlignedLoad(ty, u.b.CreateInBoundsGEP(u.i8, base, off),
+                                 llvm::Align(1));
+  };
+  auto order_at = [&](Val* order, Val* i) -> Val* {
+    return u.Z64(u.LoadAt(u.i32, order, i, alignof(uint32_t)));
+  };
+  // Runs the rest of the function only when `cond` holds.
+  auto return_unless = [&](LFn* fn, Val* cond) {
+    BB* run = u.BB(fn, "win.run");
+    BB* skip = u.BB(fn, "win.skip");
+    CBr(u, cond, run, skip, u.LikelyWeights());
+    SetIP(u, skip);
+    u.b.CreateRetVoid();
+    SetIP(u, run);
+  };
 
-  if (kernel == JitWindowStage::Kernel::kBoundary) {
-    // Cold helper for arbitrary cmp_width (!= 0, 8, 16) with inlined <16 x i8>
-    // SIMD byte-slice inequality so the hot SIMD boundary-mask paths stay leaf
-    // functions with no call-clobber spills and the module stays <= 2 fns.
-    LFn* bnd_gen_fn =
-        u.CreateFn(u.b.getVoidTy(), {u.ptr}, "tinylamb_win_boundary_gen",
-                   LFn::InternalLinkage, /*noalias=*/{},
-                   /*readonly=*/{0}, /*writeonly=*/{},
-                   /*nocapture=*/{0});
-    bnd_gen_fn->addFnAttr(llvm::Attribute::NoUnwind);
-    bnd_gen_fn->addFnAttr(llvm::Attribute::WillReturn);
-    bnd_gen_fn->addFnAttr(llvm::Attribute::NoInline);
-    jit_detail::SetParamNonNullAlignDeref(bnd_gen_fn, 0, alignof(void*),
-                                          sizeof(WinBoundaryDesc));
-    {
-      Val* desc = bnd_gen_fn->arg_begin();
-      u.Entry(bnd_gen_fn);
-      Val* keys = u.Load(u.ptr, desc, 8);
-      Val* order =
-          u.Load(u.ptr, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(8)), 8);
-      Val* n = u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(16)), 8);
-      Val* stride =
-          u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(24)), 8);
-      Val* cmp_w =
-          u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(32)), 8);
-      Val* out_mask =
-          u.Load(u.ptr, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(40)), 8);
-      Val* has_order = u.Ne(order, null_ptr);
-      Val* vec_lim = u.And(cmp_w, u.I64(~uint64_t{15}));
-      auto kp_at = [&](Val* idx) -> Val* {
-        Val* row = u.IfElse(
-            has_order, "wbg.ord",
-            [&] { return u.Z64(u.LoadAt(u.i32, order, idx, 4)); },
-            [&] { return idx; });
-        return u.b.CreateGEP(u.i8, keys, u.Mul(row, stride));
-      };
-      Val* p0_g = kp_at(u.I64(0));
-      (void)EmitLoopRegion<1U>(
-          bnd_gen_fn, u.I64(1), n, {p0_g}, "wbg",
-          [&](Val* i, const vector<llvm::PHINode*>& phis) -> vector<Val*> {
-            Val* pa = phis[0];
-            Val* curp = kp_at(i);
-            auto* kn_ne = u.BB(bnd_gen_fn, "kn.ne");
-            auto* kn_eq = u.BB(bnd_gen_fn, "kn.eq");
-            auto* kn_done = u.BB(bnd_gen_fn, "kn.done");
-            auto* vhdr = u.BB(bnd_gen_fn, "kn.vhdr");
-            auto* vbody = u.BB(bnd_gen_fn, "kn.vbody");
-            auto* vlat = u.BB(bnd_gen_fn, "kn.vlat");
-            auto* tail8 = u.BB(bnd_gen_fn, "kn.t8");
-            auto* pre = u.b.GetInsertBlock();
-            u.b.CreateBr(vhdr);
-
-            u.b.SetInsertPoint(vhdr);
-            auto* off_phi = llvm::PHINode::Create(u.i64, 2, "kn.off", vhdr);
-            off_phi->addIncoming(u.I64(0), pre);
-            u.b.CreateCondBr(u.Ult(off_phi, vec_lim), vbody, tail8);
-
-            u.b.SetInsertPoint(vbody);
-            auto* lda = u.b.CreateLoad(
-                v16i8_ty, u.b.CreateInBoundsGEP(u.i8, pa, off_phi));
-            lda->setAlignment(llvm::Align(1));
-            auto* ldb = u.b.CreateLoad(
-                v16i8_ty, u.b.CreateInBoundsGEP(u.i8, curp, off_phi));
-            ldb->setAlignment(llvm::Align(1));
-            Val* eq16 = u.b.CreateICmpEQ(lda, ldb);
-            Val* m16 = u.b.CreateBitCast(eq16, i16_ty);
-            u.b.CreateCondBr(u.Ne(m16, llvm::ConstantInt::get(i16_ty, 0xffffU)),
-                             kn_ne, vlat);
-
-            u.b.SetInsertPoint(vlat);
-            Val* next_off = u.b.CreateAdd(off_phi, u.I64(16), "", true, true);
-            off_phi->addIncoming(next_off, vlat);
-            u.b.CreateBr(vhdr);
-
-            u.b.SetInsertPoint(tail8);
-            auto* do8 = u.BB(bnd_gen_fn, "kn.d8");
-            auto* tail4 = u.BB(bnd_gen_fn, "kn.t4");
-            u.b.CreateCondBr(u.Ule(u.Add(off_phi, u.I64(8)), cmp_w), do8,
-                             tail4);
-
-            u.b.SetInsertPoint(do8);
-            Val* wa =
-                u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, pa, off_phi), 1);
-            Val* wb =
-                u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, curp, off_phi), 1);
-            Val* off8 = u.Add(off_phi, u.I64(8));
-            u.b.CreateCondBr(u.Ne(wa, wb), kn_ne, tail4);
-
-            u.b.SetInsertPoint(tail4);
-            Val* off_a4 = u.Phi2(u.i64, off_phi, tail8, off8, do8);
-            auto* do4 = u.BB(bnd_gen_fn, "kn.d4");
-            auto* tail1 = u.BB(bnd_gen_fn, "kn.t1");
-            u.b.CreateCondBr(u.Ule(u.Add(off_a4, u.I64(4)), cmp_w), do4, tail1);
-
-            u.b.SetInsertPoint(do4);
-            Val* qa = u.Load(u.i32, u.b.CreateInBoundsGEP(u.i8, pa, off_a4), 1);
-            Val* qb =
-                u.Load(u.i32, u.b.CreateInBoundsGEP(u.i8, curp, off_a4), 1);
-            Val* off4 = u.Add(off_a4, u.I64(4));
-            u.b.CreateCondBr(u.Ne(qa, qb), kn_ne, tail1);
-
-            u.b.SetInsertPoint(tail1);
-            Val* off_a1 = u.Phi2(u.i64, off_a4, tail4, off4, do4);
-            auto* bhdr = u.BB(bnd_gen_fn, "kn.bhdr");
-            auto* bbody = u.BB(bnd_gen_fn, "kn.bbody");
-            auto* blat = u.BB(bnd_gen_fn, "kn.blat");
-            u.b.CreateBr(bhdr);
-
-            u.b.SetInsertPoint(bhdr);
-            auto* bp = llvm::PHINode::Create(u.i64, 2, "kn.b", bhdr);
-            bp->addIncoming(off_a1, tail1);
-            u.b.CreateCondBr(u.Ult(bp, cmp_w), bbody, kn_eq);
-
-            u.b.SetInsertPoint(bbody);
-            Val* ba = u.Load(u.i8, u.b.CreateInBoundsGEP(u.i8, pa, bp), 1);
-            Val* bb_v = u.Load(u.i8, u.b.CreateInBoundsGEP(u.i8, curp, bp), 1);
-            u.b.CreateCondBr(u.Ne(ba, bb_v), kn_ne, blat);
-
-            u.b.SetInsertPoint(blat);
-            Val* nb = u.b.CreateAdd(bp, u.I64(1), "", true, true);
-            bp->addIncoming(nb, blat);
-            u.b.CreateBr(bhdr);
-
-            u.b.SetInsertPoint(kn_eq);
-            u.b.CreateBr(kn_done);
-            u.b.SetInsertPoint(kn_ne);
-            u.b.CreateBr(kn_done);
-            u.b.SetInsertPoint(kn_done);
-            Val* neq =
-                u.Phi2(u.i8, u.b.getInt8(0), kn_eq, u.b.getInt8(1), kn_ne);
-            u.StoreAt(u.i8, neq, out_mask, i, 1);
-            return {curp};
-          },
-          /*nuw_step=*/true, /*disable_vec_unroll=*/true);
-      u.b.CreateRetVoid();
-    }
-
-    // 1. tinylamb_win_boundary_mask(const WinBoundaryDesc* desc)
-    {
-      LFn* fn = u.CreateFn(u.b.getVoidTy(), {u.ptr}, kWinBoundarySym,
-                           LFn::ExternalLinkage, /*noalias=*/{},
-                           /*readonly=*/{0}, /*writeonly=*/{},
-                           /*nocapture=*/{0});
-      fn->addFnAttr(llvm::Attribute::NoUnwind);
-      fn->addFnAttr(llvm::Attribute::WillReturn);
-      jit_detail::SetParamNonNullAlignDeref(fn, 0, alignof(void*),
-                                            sizeof(WinBoundaryDesc));
-      Val* desc = fn->arg_begin();
-      u.Entry(fn);
-      Val* keys = u.Load(u.ptr, desc, 8);
-      Val* order =
-          u.Load(u.ptr, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(8)), 8);
-      Val* n = u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(16)), 8);
-      Val* stride =
-          u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(24)), 8);
-      Val* cmp_w =
-          u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(32)), 8);
-      Val* out_mask =
-          u.Load(u.ptr, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(40)), 8);
-      auto* done_bb = u.BB(fn, "wb.done");
-      auto* nz_bb = u.BB(fn, "wb.nz");
-      u.b.CreateCondBr(u.Eq(n, u.I64(0)), done_bb, nz_bb);
-
-      u.b.SetInsertPoint(nz_bb);
-      u.StoreAt(u.i8, u.b.getInt8(1), out_mask, u.I64(0), 1);
-      auto* gt1_bb = u.BB(fn, "wb.gt1");
-      u.b.CreateCondBr(u.Ule(n, u.I64(1)), done_bb, gt1_bb);
-
-      u.b.SetInsertPoint(gt1_bb);
-      auto* cw0_bb = u.BB(fn, "wb.cw0");
-      auto* cwnz_bb = u.BB(fn, "wb.cwnz");
-      u.b.CreateCondBr(u.Eq(cmp_w, u.I64(0)), cw0_bb, cwnz_bb);
-
-      u.b.SetInsertPoint(cw0_bb);
-      (void)EmitLoopRegion<1U>(
-          fn, u.I64(1), n, {}, "wb.z",
-          [&](Val* i, const vector<llvm::PHINode*>&) -> vector<Val*> {
-            u.StoreAt(u.i8, u.b.getInt8(0), out_mask, i, 1);
-            return {};
-          },
-          /*nuw_step=*/true);
-      u.b.CreateBr(done_bb);
-
-      u.b.SetInsertPoint(cwnz_bb);
-      Val* has_order = u.Ne(order, null_ptr);
-      auto key_ptr_at = [&](Val* idx) -> Val* {
-        Val* row = u.IfElse(
-            has_order, "wb.ord",
-            [&] { return u.Z64(u.LoadAt(u.i32, order, idx, 4)); },
-            [&] { return idx; });
-        return u.b.CreateGEP(u.i8, keys, u.Mul(row, stride));
-      };
-
-      auto* w8_bb = u.BB(fn, "wb.w8");
-      auto* chk16_bb = u.BB(fn, "wb.c16");
-      u.b.CreateCondBr(u.Eq(cmp_w, u.I64(8)), w8_bb, chk16_bb);
-
-      // Path A: cmp_width == 8 -> SIMD <w64 x i64> adjacent compare + <w64 x
-      // i8> mask store (direct contiguous path when order==nullptr &&
-      // stride==8, gathered + L7-prefetched path when order!=nullptr).
-      u.b.SetInsertPoint(w8_bb);
-      if (w64 >= 2U) {
-        auto* v64_ty = llvm::FixedVectorType::get(u.i64, w64);
-        auto* v8_ty = llvm::FixedVectorType::get(u.i8, w64);
-        Val* vec_end = u.Add(
-            u.I64(1),
-            u.And(u.Sub(n, u.I64(1)), u.I64(~static_cast<uint64_t>(w64 - 1U))));
-        auto* dir_bb = u.BB(fn, "wb.w8dir");
-        auto* ind_chk = u.BB(fn, "wb.w8ic");
-        auto* ind_bb = u.BB(fn, "wb.w8ind");
-        auto* str_bb = u.BB(fn, "wb.w8str");
-        auto* w8_tail = u.BB(fn, "wb.w8t");
-        Val* is_dir = u.And(u.Not(has_order), u.Eq(stride, u.I64(8)));
-        u.b.CreateCondBr(is_dir, dir_bb, ind_chk);
-
-        u.b.SetInsertPoint(ind_chk);
-        u.b.CreateCondBr(has_order, ind_bb, str_bb);
-
-        u.b.SetInsertPoint(dir_bb);
-        (void)EmitLoopRegion(
-            w64, fn, u.I64(1), vec_end, {}, "wb.dv8",
-            [&](Val* i, const vector<llvm::PHINode*>&) -> vector<Val*> {
-              auto* lp = u.b.CreateLoad(
-                  v64_ty,
-                  u.b.CreateInBoundsGEP(u.i64, keys, u.Sub(i, u.I64(1))));
-              lp->setAlignment(llvm::Align(1));
-              auto* lc =
-                  u.b.CreateLoad(v64_ty, u.b.CreateInBoundsGEP(u.i64, keys, i));
-              lc->setAlignment(llvm::Align(1));
-              Val* neq = u.b.CreateICmpNE(lp, lc);
-              Val* z8 = u.b.CreateZExt(neq, v8_ty);
-              auto* st =
-                  u.b.CreateStore(z8, u.b.CreateInBoundsGEP(u.i8, out_mask, i));
-              st->setAlignment(llvm::Align(1));
-              return {};
-            },
-            /*nuw_step=*/true);
-        Val* dir_prev = u.Load(
-            u.i64, u.b.CreateInBoundsGEP(u.i64, keys, u.Sub(vec_end, u.I64(1))),
-            1);
-        auto* dir_end = u.b.GetInsertBlock();
-        u.b.CreateBr(w8_tail);
-
-        u.b.SetInsertPoint(ind_bb);
-        Val* r0 = u.Z64(u.LoadAt(u.i32, order, u.I64(0), 4));
-        Val* init_prev =
-            u.Load(u.i64, u.b.CreateGEP(u.i8, keys, u.Mul(r0, stride)), 1);
-        llvm::SmallVector<int, 16> shift_idx;
-        shift_idx.push_back(
-            static_cast<int>(w64));  // lane 0 comes from prev_last
-        for (unsigned l = 0; l + 1U < w64; ++l) {
-          shift_idx.push_back(static_cast<int>(l));
-        }
-        auto ires = EmitLoopRegion(
-            w64, fn, u.I64(1), vec_end, {init_prev}, "wb.iv8",
-            [&](Val* i, const vector<llvm::PHINode*>& phis) -> vector<Val*> {
-              Val* prev_last = phis[0];
-              Val* pf_i = u.Add(i, u.I64(w64 + 8U));
-              auto* pfb = u.BB(fn, "wb.pf");
-              auto* pfd = u.BB(fn, "wb.pfd");
-              u.b.CreateCondBr(u.Ult(pf_i, n), pfb, pfd);
-              u.b.SetInsertPoint(pfb);
-              Val* pf_row = u.Z64(u.LoadAt(u.i32, order, pf_i, 4));
-              Val* pf_ptr = u.b.CreateGEP(u.i8, keys, u.Mul(pf_row, stride));
-              u.b.CreateCall(pf_fn, {pf_ptr, u.I32(0), u.I32(3), u.I32(1)});
-              u.b.CreateBr(pfd);
-              u.b.SetInsertPoint(pfd);
-
-              Val* cur_vec = llvm::PoisonValue::get(v64_ty);
-              Val* last_k = prev_last;
-              for (unsigned lane = 0; lane < w64; ++lane) {
-                Val* idx = u.Add(i, u.I64(lane));
-                Val* row = u.Z64(u.LoadAt(u.i32, order, idx, 4));
-                Val* kp = u.b.CreateGEP(u.i8, keys, u.Mul(row, stride));
-                Val* kv = u.Load(u.i64, kp, 1);
-                cur_vec = u.b.CreateInsertElement(cur_vec, kv, u.I32(lane));
-                last_k = kv;
-              }
-              Val* prev_ins = u.b.CreateInsertElement(
-                  llvm::PoisonValue::get(v64_ty), prev_last, u.I32(0));
-              Val* prev_vec =
-                  u.b.CreateShuffleVector(cur_vec, prev_ins, shift_idx);
-              Val* neq = u.b.CreateICmpNE(prev_vec, cur_vec);
-              Val* z8 = u.b.CreateZExt(neq, v8_ty);
-              auto* st =
-                  u.b.CreateStore(z8, u.b.CreateInBoundsGEP(u.i8, out_mask, i));
-              st->setAlignment(llvm::Align(1));
-              return {last_k};
-            },
-            /*nuw_step=*/true, /*disable_vec_unroll=*/true);
-        auto* ind_end = u.b.GetInsertBlock();
-        u.b.CreateBr(w8_tail);
-
-        u.b.SetInsertPoint(str_bb);
-        Val* str_prev = u.Load(u.i64, keys, 1);
-        auto* str_end = u.b.GetInsertBlock();
-        u.b.CreateBr(w8_tail);
-
-        u.b.SetInsertPoint(w8_tail);
-        auto* tail_start = llvm::PHINode::Create(u.i64, 3, "wb.ts", w8_tail);
-        tail_start->addIncoming(vec_end, dir_end);
-        tail_start->addIncoming(vec_end, ind_end);
-        tail_start->addIncoming(u.I64(1), str_end);
-        auto* tail_prev = llvm::PHINode::Create(u.i64, 3, "wb.tp", w8_tail);
-        tail_prev->addIncoming(dir_prev, dir_end);
-        tail_prev->addIncoming(ires[0], ind_end);
-        tail_prev->addIncoming(str_prev, str_end);
-        (void)EmitLoopRegion<1U>(
-            fn, tail_start, n, {tail_prev}, "wb.t8",
-            [&](Val* i, const vector<llvm::PHINode*>& phis) -> vector<Val*> {
-              Val* cur = u.Load(u.i64, key_ptr_at(i), 1);
-              u.StoreAt(u.i8, u.Z8(u.Ne(phis[0], cur)), out_mask, i, 1);
-              return {cur};
-            },
-            /*nuw_step=*/true, /*disable_vec_unroll=*/true);
-      } else {
-        Val* p0 = u.Load(u.i64, key_ptr_at(u.I64(0)), 1);
-        (void)EmitLoopRegion<1U>(
-            fn, u.I64(1), n, {p0}, "wb.s8",
-            [&](Val* i, const vector<llvm::PHINode*>& phis) -> vector<Val*> {
-              Val* cur = u.Load(u.i64, key_ptr_at(i), 1);
-              u.StoreAt(u.i8, u.Z8(u.Ne(phis[0], cur)), out_mask, i, 1);
-              return {cur};
-            },
-            /*nuw_step=*/true, /*disable_vec_unroll=*/true);
-      }
-      u.b.CreateBr(done_bb);
-
-      // Path B: cmp_width == 16 -> <16 x i8> branchless SIMD compare per row.
-      u.b.SetInsertPoint(chk16_bb);
-      auto* w16_bb = u.BB(fn, "wb.w16");
-      auto* gen_bb = u.BB(fn, "wb.gen");
-      u.b.CreateCondBr(u.Eq(cmp_w, u.I64(16)), w16_bb, gen_bb);
-
-      u.b.SetInsertPoint(w16_bb);
-      Val* p0_16 = key_ptr_at(u.I64(0));
-      (void)EmitLoopRegion<1U>(
-          fn, u.I64(1), n, {p0_16}, "wb.l16",
-          [&](Val* i, const vector<llvm::PHINode*>& phis) -> vector<Val*> {
-            Val* curp = key_ptr_at(i);
-            auto* la = u.b.CreateLoad(v16i8_ty, phis[0]);
-            la->setAlignment(llvm::Align(1));
-            auto* lb = u.b.CreateLoad(v16i8_ty, curp);
-            lb->setAlignment(llvm::Align(1));
-            Val* eq16 = u.b.CreateICmpEQ(la, lb);
-            Val* m16 = u.b.CreateBitCast(eq16, i16_ty);
-            Val* neq = u.Ne(m16, llvm::ConstantInt::get(i16_ty, 0xffffU));
-            u.StoreAt(u.i8, u.Z8(neq), out_mask, i, 1);
-            return {curp};
-          },
-          /*nuw_step=*/true, /*disable_vec_unroll=*/true);
-      u.b.CreateBr(done_bb);
-
-      // Path C: arbitrary cmp_width via cold NoInline helper (tail-called so
-      // hot SIMD Paths A/B remain call-free leaf code).
-      u.b.SetInsertPoint(gen_bb);
-      auto* gcall = u.b.CreateCall(bnd_gen_fn, {desc});
-      gcall->setTailCallKind(llvm::CallInst::TCK_Tail);
-      u.b.CreateRetVoid();
-
-      u.b.SetInsertPoint(done_bb);
-      u.b.CreateRetVoid();
-    }
-    return true;
-  }
-
-  // 2. tinylamb_win_rank(const WinRankDesc* desc, WindowRankState* state)
-  //    100% branchless ROW_NUMBER / RANK / DENSE_RANK / whole-partition
-  //    COUNT(*).
-  if (kernel == JitWindowStage::Kernel::kRank) {
-    LFn* fn = u.CreateFn(u.b.getVoidTy(), {u.ptr, u.ptr}, kWinRankSym,
-                         LFn::ExternalLinkage, /*noalias=*/{0, 1},
-                         /*readonly=*/{0}, /*writeonly=*/{},
-                         /*nocapture=*/{0, 1});
-    fn->addFnAttr(llvm::Attribute::NoUnwind);
-    fn->addFnAttr(llvm::Attribute::WillReturn);
-    jit_detail::SetParamNonNullAlignDeref(fn, 0, alignof(void*),
-                                          sizeof(WinRankDesc));
-    jit_detail::SetParamNonNullAlignDeref(fn, 1, alignof(uint64_t),
-                                          sizeof(WindowRankState));
-    auto* it = fn->arg_begin();
-    Val *desc = it++, *st = it++;
-    u.Entry(fn);
-    Val* order = u.Load(u.ptr, desc, 8);
-    Val* part_mask =
-        u.Load(u.ptr, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(8)), 8);
-    Val* peer_mask =
-        u.Load(u.ptr, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(16)), 8);
-    Val* lo = u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(24)), 8);
-    Val* hi = u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(32)), 8);
-    Val* mf = u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(40)), 8);
-    Val* out_ints =
-        u.Load(u.ptr, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(48)), 8);
-    Val* out_nulls =
-        u.Load(u.ptr, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(56)), 8);
-    auto* done_bb = u.BB(fn, "wr.done");
-    auto* run_bb = u.BB(fn, "wr.run");
-    u.b.CreateCondBr(u.b.CreateICmpUGE(lo, hi), done_bb, run_bb);
-
-    u.b.SetInsertPoint(run_bb);
-    Val* mode = u.And(mf, u.I64(3));
-    Val* first_pre = u.Ne(u.And(mf, u.I64(256)), u.I64(0));
-    Val* has_part = u.Ne(part_mask, null_ptr);
-    Val* has_peer = u.Ne(peer_mask, null_ptr);
-    Val* base0 = u.Load(u.i64, st, 8);
-    Val* head0 = u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, st, u.I64(8)), 8);
-    Val* dense0 = u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, st, u.I64(16)), 8);
-    Val* whole_v = u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, st, u.I64(24)), 8);
-
-    auto emit_rank_row = [&](Val* idx, Val* b, Val* h, Val* d) {
-      Val* v_rn = u.Add(u.Sub(idx, b), u.I64(1));
-      Val* v_rk = u.Add(u.Sub(h, b), u.I64(1));
-      Val* v01 = u.Sel(u.Eq(mode, u.I64(0)), v_rn, v_rk);
-      Val* v23 = u.Sel(u.Eq(mode, u.I64(2)), d, whole_v);
-      Val* val = u.Sel(u.Ult(mode, u.I64(2)), v01, v23);
-      Val* dst = u.Z64(u.LoadAt(u.i32, order, idx, 4));
-      u.StoreAt(u.i64, val, out_ints, dst, 8);
-      u.StoreAt(u.i8, u.b.getInt8(0), out_nulls, dst, 1);
+  if (kernel == kBoundary) {
+    // tinylamb_win_boundary_mask(desc): out_mask[i] = key[i] != key[i - 1].
+    using Desc = WinBoundaryDesc;
+    LFn* fn = OpenDescFn(u.void_ty, kWinBoundarySym, sizeof(Desc), tier);
+    auto field = [&](auto Desc::* m) { return DescField(fn->getArg(0), m); };
+    Val* keys = field(&Desc::keys);
+    Val* order = field(&Desc::order);
+    Val* n = field(&Desc::n);
+    Val* stride = field(&Desc::stride);
+    Val* width = field(&Desc::cmp_width);
+    Val* out_mask = field(&Desc::out_mask);
+    Val* unordered = u.b.CreateIsNull(order);
+    return_unless(fn, u.Ne(n, u.I64(0)));
+    u.Store(I8(u, 1), out_mask);
+    auto key_ptr = [&](Val* i) -> Val* {
+      Val* row = u.IfElse(
+          unordered, "wb.ord", [&]() -> Val* { return i; },
+          [&]() -> Val* { return order_at(order, i); });
+      return u.b.CreateGEP(u.i8, keys, u.Mul(row, stride));
     };
+    auto store_mask = [&](Val* i, Val* differs) {
+      Val* bytes = u.b.CreateZExt(differs, LaneTy(differs, u.i8));
+      u.b.CreateAlignedStore(bytes, u.b.CreateInBoundsGEP(u.i8, out_mask, i),
+                             llvm::Align(1));
+    };
+    BB* done = u.BB(fn, "wb.done");
+    // Compares each row in [from, n) with its predecessor: `key_of(ptr)` is the
+    // state carried from row to row.
+    auto scan = [&](const char* tag, Val* from, auto&& key_of, auto&& differs) {
+      EmitLoopRegion<1U>(
+          fn, from, n, {key_of(key_ptr(u.Sub(from, u.I64(1))))}, tag,
+          [&](Val* i, const auto& prev) -> vector<Val*> {
+            // L7: ordered rows are scattered; warm one well ahead.
+            Val* q = u.Add(i, u.I64(12));
+            EmitPrefetch(u, key_ptr(u.Sel(u.Ult(q, n), q, i)), false);
+            Val* cur = key_of(key_ptr(i));
+            store_mask(i, differs(prev[0], cur));
+            return {cur};
+          },
+          /*nuw_step=*/true, /*disable_vec_unroll=*/true);
+      Br(u, done);
+    };
+    auto as_word = [&](Val* p) -> Val* {
+      return u.b.CreateAlignedLoad(u.i64, p, llvm::Align(1));
+    };
+    auto as_ptr = [](Val* p) -> Val* { return p; };
+    auto ne = [&](Val* a, Val* b) -> Val* { return u.Ne(a, b); };
+    BB* zero_bb = u.BB(fn, "wb.cw0");
+    BB* word_bb = u.BB(fn, "wb.w8");
+    BB* pair_bb = u.BB(fn, "wb.w16");
+    BB* any_bb = u.BB(fn, "wb.gen");
+    auto* sw = u.b.CreateSwitch(width, any_bb, 3);
+    sw->addCase(u.b.getInt64(0), zero_bb);
+    sw->addCase(u.b.getInt64(8), word_bb);
+    sw->addCase(u.b.getInt64(16), pair_bb);
 
-    auto* pre_bb = u.BB(fn, "wr.pre");
-    auto* lp_bb = u.BB(fn, "wr.lp");
-    auto* entry_bb = u.b.GetInsertBlock();
-    u.b.CreateCondBr(first_pre, pre_bb, lp_bb);
+    SetIP(u, zero_bb);
+    EmitLoopRegion<1U>(fn, u.I64(1), n, {}, "wb.z",
+                       [&](Val* i, const auto&) -> vector<Val*> {
+                         store_mask(i, BFalse(u));
+                         return {};
+                       });
+    Br(u, done);
 
-    u.b.SetInsertPoint(pre_bb);
-    emit_rank_row(lo, base0, head0, dense0);
-    Val* lo_p1 = u.Add(lo, u.I64(1));
-    u.b.CreateBr(lp_bb);
+    // cmp_width == 8: contiguous keys compare as `<W x i64>` against
+    // themselves shifted by one row; ordered or strided keys row by row.
+    SetIP(u, word_bb);
+    const auto feats = jit_detail::TryGetHostTargetFeaturesLE();
+    const unsigned w = feats ? jit_detail::SimdLaneWidth64(*feats) : 1U;
+    Val* from = u.I64(1);
+    if (w >= 2U) {
+      BB* dense = u.BB(fn, "wb.w8dir");
+      BB* rows = u.BB(fn, "wb.w8t");
+      BB* pre = u.b.GetInsertBlock();
+      CBr(u, u.And(unordered, u.Eq(stride, u.I64(8))), dense, rows);
+      SetIP(u, dense);
+      Val* vec_end =
+          u.Add(u.I64(1), u.And(u.Sub(n, u.I64(1)), u.I64(~uint64_t{w - 1U})));
+      EmitLoopRegion(
+          w, fn, u.I64(1), vec_end, {}, "wb.dv8",
+          [&](Val* i, const auto&) -> vector<Val*> {
+            store_mask(i, u.Ne(EmitLaneLoad(w, u.i64, keys, u.Sub(i, u.I64(1))),
+                               EmitLaneLoad(w, u.i64, keys, i)));
+            return {};
+          });
+      BB* dense_end = u.b.GetInsertBlock();
+      Br(u, rows);
+      SetIP(u, rows);
+      from = u.Phi2(u.i64, u.I64(1), pre, vec_end, dense_end, "wb.ts");
+    }
+    scan("wb.t8", from, as_word, ne);
 
-    u.b.SetInsertPoint(lp_bb);
-    Val* start_i = u.Phi2(u.i64, lo, entry_bb, lo_p1, pre_bb);
-    auto rres = EmitLoopRegion<1U>(
-        fn, start_i, hi, {base0, head0, dense0}, "wr",
-        [&](Val* i, const vector<llvm::PHINode*>& phis) -> vector<Val*> {
-          Val* b = phis[0];
-          Val* h = phis[1];
-          Val* d = phis[2];
-          Val* is_part = u.IfElse(
-              has_part, "wr.pt",
-              [&] {
-                return u.Ne(u.LoadAt(u.i8, part_mask, i, 1), u.b.getInt8(0));
-              },
-              [&] { return u.b.getFalse(); });
-          Val* is_peer = u.IfElse(
-              has_peer, "wr.pr",
-              [&] {
-                return u.Ne(u.LoadAt(u.i8, peer_mask, i, 1), u.b.getInt8(0));
-              },
-              [&] { return u.b.getFalse(); });
-          Val* nb = u.Sel(is_part, i, b);
-          Val* nh = u.Sel(u.Or(is_part, is_peer), i, h);
-          Val* nd = u.Sel(is_part, u.I64(1), u.Add(d, u.Z64(is_peer)));
-          emit_rank_row(i, nb, nh, nd);
-          return {nb, nh, nd};
+    SetIP(u, pair_bb);
+    auto* v16i8 = llvm::FixedVectorType::get(u.i8, 16U);
+    scan(
+        "wb.l16", u.I64(1),
+        [&](Val* p) -> Val* {
+          return u.b.CreateAlignedLoad(v16i8, p, llvm::Align(1));
         },
-        /*nuw_step=*/true);
-    u.StoreAt(u.i64, rres[0], st, u.I64(0), 8);
-    u.StoreAt(u.i64, rres[1], st, u.I64(1), 8);
-    u.StoreAt(u.i64, rres[2], st, u.I64(2), 8);
-    u.b.CreateBr(done_bb);
+        [&](Val* a, Val* b) { return u.b.CreateOrReduce(u.Ne(a, b)); });
 
-    u.b.SetInsertPoint(done_bb);
+    // Any other width: whole words, the last one overlapping, or single bytes
+    // below 8.
+    SetIP(u, any_bb);
+    scan("wbg", u.I64(1), as_ptr, [&](Val* a, Val* b) -> Val* {
+      auto diff = [&](Ty* ty, Val* off) -> Val* {
+        return u.Z64(u.Xor(load8(ty, a, off), load8(ty, b, off)));
+      };
+      auto fold = [&](unsigned step, Ty* ty, Val* end, Val* init) {
+        return EmitLoopRegion(
+            step, fn, u.I64(0), end, {init}, step == 1U ? "kn.b" : "kn.v",
+            [&](Val* off, const auto& acc) -> vector<Val*> {
+              return {u.Or(acc[0], diff(ty, off))};
+            },
+            /*nuw_step=*/true, /*disable_vec_unroll=*/true)[0];
+      };
+      Val* bits = u.IfElse(
+          u.Ult(width, u.I64(8)), "kn",
+          [&]() -> Val* { return fold(1U, u.i8, width, u.I64(0)); },
+          [&]() -> Val* {
+            Val* last = u.Sub(width, u.I64(8));
+            return fold(8U, u.i64, last, diff(u.i64, last));
+          });
+      return u.Ne(bits, u.I64(0));
+    });
+
+    SetIP(u, done);
     u.b.CreateRetVoid();
     return true;
   }
 
-  // 3. tinylamb_win_nav(const WinNavDesc* desc)
-  //    Branchless LAG/LEAD over TupleRowLayout 8B columns.
-  if (kernel == JitWindowStage::Kernel::kNav) {
+  if (kernel == kRank) {
+    // tinylamb_win_rank(desc, state): 100% branchless ROW_NUMBER / RANK /
+    // DENSE_RANK / whole-partition COUNT(*).
+    using Desc = WinRankDesc;
+    using State = WindowRankState;
     LFn* fn =
-        u.CreateFn(u.b.getVoidTy(), {u.ptr}, kWinNavSym, LFn::ExternalLinkage,
-                   /*noalias=*/{}, /*readonly=*/{0}, /*writeonly=*/{},
-                   /*nocapture=*/{0});
-    fn->addFnAttr(llvm::Attribute::NoUnwind);
-    fn->addFnAttr(llvm::Attribute::WillReturn);
-    jit_detail::SetParamNonNullAlignDeref(fn, 0, alignof(void*),
-                                          sizeof(WinNavDesc));
-    Val* desc = fn->arg_begin();
-    u.Entry(fn);
-    Val* row_ptrs = u.Load(u.ptr, desc, 8);
-    Val* order = u.Load(u.ptr, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(8)), 8);
-    Val* col_off =
-        u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(16)), 8);
-    Val* null_bit_idx =
-        u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(24)), 8);
-    Val* base = u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(32)), 8);
-    Val* part_end =
-        u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(40)), 8);
-    Val* lo = u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(48)), 8);
-    Val* hi = u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(56)), 8);
-    Val* nav_off =
-        u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(64)), 8);
-    Val* flags = u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(72)), 8);
-    Val* def_bits =
-        u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(80)), 8);
-    Val* out_bits =
-        u.Load(u.ptr, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(88)), 8);
-    Val* out_nulls =
-        u.Load(u.ptr, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(96)), 8);
-    auto* done_bb = u.BB(fn, "wn.done");
-    auto* run_bb = u.BB(fn, "wn.run");
-    u.b.CreateCondBr(u.b.CreateICmpUGE(lo, hi), done_bb, run_bb);
+        OpenDescFn(u.void_ty, kWinRankSym, sizeof(Desc), tier, sizeof(State));
+    auto field = [&](auto Desc::* m) { return DescField(fn->getArg(0), m); };
+    Val* st = fn->getArg(1);
+    Val* order = field(&Desc::order);
+    Val* part_mask = field(&Desc::part_mask);
+    Val* peer_mask = field(&Desc::peer_mask);
+    Val* lo = field(&Desc::lo);
+    Val* hi = field(&Desc::hi);
+    Val* flags = field(&Desc::mode_flags);
+    Val* out_ints = field(&Desc::out_ints);
+    Val* out_nulls = field(&Desc::out_nulls);
+    return_unless(fn, u.Ult(lo, hi));
+    Val* mode = u.And(flags, u.I64(3));
+    Val* whole = DescField(st, &State::whole_val);
+    auto emit_row = [&](Val* i, Val* base, Val* head, Val* dense) {
+      Val* number = u.Add(u.Sub(i, base), u.I64(1));
+      Val* rank = u.Add(u.Sub(head, base), u.I64(1));
+      Val* value = u.Sel(u.Ult(mode, u.I64(2)),
+                         u.Sel(u.Eq(mode, u.I64(0)), number, rank),
+                         u.Sel(u.Eq(mode, u.I64(2)), dense, whole));
+      Val* dst = order_at(order, i);
+      u.StoreAt(u.i64, value, out_ints, dst, 8);
+      u.StoreAt(u.i8, I8(u, 0), out_nulls, dst, 1);
+    };
+    auto marked = [&](Val* mask, Val* i) -> Val* {
+      return u.IfElse(
+          u.b.CreateIsNull(mask), "wr.m", [&]() -> Val* { return BFalse(u); },
+          [&]() -> Val* { return u.Ne(u.LoadAt(u.i8, mask, i, 1), I8(u, 0)); });
+    };
+    // Flag 256: the state already covers row `lo`.
+    Val* resumed = u.Ne(u.And(flags, u.I64(256)), u.I64(0));
+    const auto res = EmitLoopRegion<1U>(
+        fn, lo, hi,
+        {DescField(st, &State::base), DescField(st, &State::head),
+         DescField(st, &State::dense)},
+        "wr", [&](Val* i, const auto& s) -> vector<Val*> {
+          Val* fresh = u.Not(u.And(resumed, u.Eq(i, lo)));
+          Val* is_part = u.And(fresh, marked(part_mask, i));
+          Val* is_peer = u.And(fresh, marked(peer_mask, i));
+          Val* base = u.Sel(is_part, i, s[0]);
+          Val* head = u.Sel(u.Or(is_part, is_peer), i, s[1]);
+          Val* dense = u.Sel(is_part, u.I64(1), u.Add(s[2], u.Z64(is_peer)));
+          emit_row(i, base, head, dense);
+          return {base, head, dense};
+        });
+    u.Store(res[0], FieldPtr(st, &State::base));
+    u.Store(res[1], FieldPtr(st, &State::head));
+    u.Store(res[2], FieldPtr(st, &State::dense));
+    u.b.CreateRetVoid();
+    return true;
+  }
 
-    u.b.SetInsertPoint(run_bb);
+  // An 8-byte TupleRowLayout column: its value offset and NULL bit.
+  struct Column {
+    Val* offset;
+    Val* null_byte;
+    Val* null_mask;
+  };
+  auto column = [&](Val* offset, Val* null_bit) -> Column {
+    return {offset, u.LShr(null_bit, u.I64(3)),
+            u.b.CreateTrunc(u.Shl(u.I64(1), u.And(null_bit, u.I64(7))), u.i8)};
+  };
+  auto is_null = [&](const Column& c, Val* row) {
+    return u.Ne(u.And(load8(u.i8, row, c.null_byte), c.null_mask), I8(u, 0));
+  };
+
+  if (kernel == kNav) {
+    // tinylamb_win_nav(desc): branchless LAG/LEAD.
+    using Desc = WinNavDesc;
+    LFn* fn = OpenDescFn(u.void_ty, kWinNavSym, sizeof(Desc), tier);
+    auto field = [&](auto Desc::* m) { return DescField(fn->getArg(0), m); };
+    Val* row_ptrs = field(&Desc::row_ptrs);
+    Val* order = field(&Desc::order);
+    const Column col =
+        column(field(&Desc::col_off), field(&Desc::null_bit_idx));
+    Val* base = field(&Desc::base);
+    Val* part_end = field(&Desc::part_end);
+    Val* lo = field(&Desc::lo);
+    Val* hi = field(&Desc::hi);
+    Val* distance = field(&Desc::nav_offset);
+    Val* flags = field(&Desc::flags);
+    Val* def_bits = field(&Desc::default_bits);
+    Val* out_bits = field(&Desc::out_bits);
+    Val* out_nulls = field(&Desc::out_nulls);
+    return_unless(fn, u.Ult(lo, hi));
     Val* is_lag = u.Ne(u.And(flags, u.I64(1)), u.I64(0));
     Val* def_null = u.Ne(u.And(flags, u.I64(2)), u.I64(0));
-    Val* def_val = u.Sel(def_null, u.I64(0), def_bits);
-    Val* def_null_u8 = u.Z8(def_null);
-    Val* null_byte = u.LShr(null_bit_idx, u.I64(3));
-    Val* null_mask =
-        u.b.CreateTrunc(u.Shl(u.I64(1), u.And(null_bit_idx, u.I64(7))), u.i8);
-
-    Val* lag_avail = u.Sub(hi, base);
-    Val* lag_cand = u.Add(base, nav_off);
-    Val* lag_max = u.Sel(u.b.CreateICmpUGT(lo, lag_cand), lo, lag_cand);
-    Val* lag_split = u.Sel(u.b.CreateICmpUGE(nav_off, lag_avail), hi, lag_max);
-
-    Val* lead_avail = u.Sub(part_end, lo);
-    Val* lead_cand = u.Sub(part_end, nav_off);
-    Val* lead_min = u.Sel(u.Ult(hi, lead_cand), hi, lead_cand);
-    Val* lead_split =
-        u.Sel(u.b.CreateICmpUGE(nav_off, lead_avail), lo, lead_min);
-
-    Val* def_lo = u.Sel(is_lag, lo, lead_split);
-    Val* def_hi = u.Sel(is_lag, lag_split, hi);
-    Val* in_lo = u.Sel(is_lag, lag_split, lo);
-    Val* in_hi = u.Sel(is_lag, hi, lead_split);
-
-    (void)EmitLoopRegion<1U>(
-        fn, def_lo, def_hi, {}, "wn.def",
-        [&](Val* i, const vector<llvm::PHINode*>&) -> vector<Val*> {
-          Val* dst = u.Z64(u.LoadAt(u.i32, order, i, 4));
-          u.StoreAt(u.i64, def_val, out_bits, dst, 8);
-          u.StoreAt(u.i8, def_null_u8, out_nulls, dst, 1);
+    auto store = [&](Val* i, Val* bits, Val* null) {
+      Val* dst = order_at(order, i);
+      u.StoreAt(u.i64, u.Sel(null, u.I64(0), bits), out_bits, dst, 8);
+      u.StoreAt(u.i8, u.Z8(null), out_nulls, dst, 1);
+    };
+    // Rows whose source leaves the partition take the default: a prefix ending
+    // at `split` for LAG, a suffix starting there for LEAD.
+    auto max = [&](Val* a, Val* b) { return u.Sel(u.Ult(a, b), b, a); };
+    auto min = [&](Val* a, Val* b) { return u.Sel(u.Ult(a, b), a, b); };
+    Val* lag_split = u.Sel(u.Ult(distance, u.Sub(hi, base)),
+                           max(lo, u.Add(base, distance)), hi);
+    Val* lead_split = u.Sel(u.Ult(distance, u.Sub(part_end, lo)),
+                            min(hi, u.Sub(part_end, distance)), lo);
+    EmitLoopRegion<1U>(
+        fn, u.Sel(is_lag, lo, lead_split), u.Sel(is_lag, lag_split, hi), {},
+        "wn.def",
+        [&](Val* i, const auto&) -> vector<Val*> {
+          store(i, def_bits, def_null);
           return {};
         },
         /*nuw_step=*/true, /*disable_vec_unroll=*/true);
-
-    // Branchless signed offset delta (`-nav_off` for LAG, `+nav_off` for
-    // LEAD).
-    Val* signed_off = u.Sel(is_lag, u.Sub(u.I64(0), nav_off), nav_off);
-    (void)EmitLoopRegion<1U>(
-        fn, in_lo, in_hi, {}, "wn.in",
-        [&](Val* i, const vector<llvm::PHINode*>&) -> vector<Val*> {
-          Val* src = u.Add(i, signed_off);
-          Val* dst = u.Z64(u.LoadAt(u.i32, order, i, 4));
-          Val* src_ord = u.Z64(u.LoadAt(u.i32, order, src, 4));
-          Val* rp = u.LoadAt(u.ptr, row_ptrs, src_ord, 8);
-          Val* nb = u.Load(u.i8, u.b.CreateInBoundsGEP(u.i8, rp, null_byte), 1);
-          Val* is_null = u.Ne(u.And(nb, null_mask), u.b.getInt8(0));
-          Val* v = u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, rp, col_off), 1);
-          u.StoreAt(u.i64, u.Sel(is_null, u.I64(0), v), out_bits, dst, 8);
-          u.StoreAt(u.i8, u.Z8(is_null), out_nulls, dst, 1);
+    Val* delta = u.Sel(is_lag, u.Sub(u.I64(0), distance), distance);
+    EmitLoopRegion<1U>(
+        fn, u.Sel(is_lag, lag_split, lo), u.Sel(is_lag, hi, lead_split), {},
+        "wn.in",
+        [&](Val* i, const auto&) -> vector<Val*> {
+          Val* row =
+              u.LoadAt(u.ptr, row_ptrs, order_at(order, u.Add(i, delta)), 8);
+          Val* null = is_null(col, row);
+          store(i, load8(u.i64, row, col.offset), null);
           return {};
         },
         /*nuw_step=*/true, /*disable_vec_unroll=*/true);
-    u.b.CreateBr(done_bb);
-
-    u.b.SetInsertPoint(done_bb);
     u.b.CreateRetVoid();
     return true;
   }
 
-  // 4. Fixed ROWS frame O(1) circular-buffer interior loop in exact i128:
-  //    `tinylamb_win_rows_invertible(desc, state) -> uint64_t` (1=ok,
-  //    0=bail). Boundary prefix/suffix and span>65536 no-ring fallback are
-  //    handled by EvalWindowFixedRowsInvertibleTierC0 in the wrapper so this
-  //    hot loop stays compact and within GPR budget (~12 live values).
-  if (kernel == JitWindowStage::Kernel::kFixedRows) {
-    LFn* fn = u.CreateFn(u.i64, {u.ptr, u.ptr}, kWinFixedRowsSym,
-                         LFn::ExternalLinkage, /*noalias=*/{0, 1},
-                         /*readonly=*/{0}, /*writeonly=*/{},
-                         /*nocapture=*/{0, 1});
-    fn->addFnAttr(llvm::Attribute::NoUnwind);
-    fn->addFnAttr(llvm::Attribute::WillReturn);
-    jit_detail::SetParamNonNullAlignDeref(fn, 0, alignof(void*),
-                                          sizeof(WinFixedRowsDesc));
-    jit_detail::SetParamNonNullAlignDeref(fn, 1, alignof(uint64_t),
-                                          sizeof(WindowFixedRowsState));
-    auto* it = fn->arg_begin();
-    Val *desc = it++, *st = it++;
-    u.Entry(fn);
-    Val* row_ptrs = u.Load(u.ptr, desc, 8);
-    Val* order_p =
-        u.Load(u.ptr, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(8)), 8);
-    Val* ring = u.Load(u.ptr, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(16)), 8);
-    Val* out_bits =
-        u.Load(u.ptr, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(24)), 8);
-    Val* out_nulls =
-        u.Load(u.ptr, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(32)), 8);
-    Val* rlo = u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(40)), 8);
-    Val* rhi = u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(48)), 8);
-    Val* dpair = u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(56)), 8);
-    Val* meta = u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(64)), 8);
-    Val* cnt0 = u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, st, u.I64(16)), 8);
-    Val* slo0 = u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, st, u.I64(24)), 8);
-    Val* shi0 = u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, st, u.I64(32)), 8);
-    Val* sum0 = u.Or(u.b.CreateZExt(slo0, i128_ty),
-                     u.b.CreateShl(u.b.CreateZExt(shi0, i128_ty),
-                                   llvm::ConstantInt::get(i128_ty, 64)));
-    Val* dlo = u.b.CreateSExt(u.b.CreateTrunc(dpair, u.i32), u.i64);
-    Val* dhi = u.b.CreateAShr(dpair, u.I64(32));
-    Val* ring_mask = u.And(meta, u.I64(0xffffULL));
-    Val* col_off = u.And(u.LShr(meta, u.I64(16)), u.I64(0xffffffULL));
-    Val* null_bit_idx = u.And(u.LShr(meta, u.I64(40)), u.I64(0x7ffffULL));
-    Val* null_byte = u.LShr(null_bit_idx, u.I64(3));
-    Val* null_mask =
-        u.b.CreateTrunc(u.Shl(u.I64(1), u.And(null_bit_idx, u.I64(7))), u.i8);
-    Val* kind = u.LShr(meta, u.I64(62));
-    Val* need_val = u.Ne(kind, u.I64(0));
-    auto* bail_bb = u.BB(fn, "wrr.bail");
+  if (kernel != kFixedRows) return false;
+  // tinylamb_win_rows_invertible(desc, state) -> 1 ok / 0 bail: O(1) circular-
+  // buffer interior loop of a fixed ROWS frame in exact i128. Boundary
+  // prefix/suffix and the span > 65536 no-ring fallback are handled by
+  // EvalWindowFixedRowsInvertibleTierC0 in the wrapper, so this hot loop stays
+  // within the GPR budget.
+  using Desc = WinFixedRowsDesc;
+  using State = WindowFixedRowsState;
+  LFn* fn =
+      OpenDescFn(u.i64, kWinFixedRowsSym, sizeof(Desc), tier, sizeof(State));
+  auto field = [&](auto Desc::* m) { return DescField(fn->getArg(0), m); };
+  Val* st = fn->getArg(1);
+  Val* row_ptrs = field(&Desc::row_ptrs);
+  Val* order = field(&Desc::order_p);
+  Val* ring = field(&Desc::ring);
+  Val* out_bits = field(&Desc::out_bits);
+  Val* out_nulls = field(&Desc::out_nulls);
+  Val* deltas = field(&Desc::dpair);
+  Val* meta = field(&Desc::meta);
+  Val* start_delta = u.b.CreateSExt(u.b.CreateTrunc(deltas, u.i32), u.i64);
+  Val* end_delta = u.b.CreateAShr(deltas, u.I64(32));
+  Val* ring_mask = u.And(meta, u.I64(0xffffULL));
+  const Column col = column(u.And(u.LShr(meta, u.I64(16)), u.I64(0xffffffULL)),
+                            u.And(u.LShr(meta, u.I64(40)), u.I64(0x7ffffULL)));
+  Val* kind = u.LShr(meta, u.I64(62));  // 0: COUNT, 1: SUM, 2: AVG
+  Val* reads_value = u.Ne(kind, u.I64(0));
+  BB* bail = u.BB(fn, "wrr.bail");
+  auto require = [&](Val* ok) {
+    BB* next = u.BB(fn, "wrr.ok");
+    CBr(u, ok, next, bail, u.LikelyWeights());
+    SetIP(u, next);
+  };
+  Val* sum0 = u.Or(
+      u.b.CreateZExt(DescField(st, &State::sum_lo), u.i128),
+      u.b.CreateShl(u.b.CreateZExt(DescField(st, &State::sum_hi), u.i128), 64));
+  const auto res = EmitLoopRegion<1U>(
+      fn, field(&Desc::rel_lo), field(&Desc::rel_hi),
+      {DescField(st, &State::cnt), sum0}, "wrr",
+      [&](Val* rel, const auto& s) -> vector<Val*> {
+        // The leaving row comes from the ring; the entering one replaces its
+        // slot. COUNT(col) never reads narrow or varlen value slots.
+        Val* old =
+            EmitRecord16(u, ring, u.And(u.Add(rel, start_delta), ring_mask));
+        Val* old_value = DescField(old, &WindowRingSlot::val);
+        Val* old_count = DescField(old, &WindowRingSlot::nn);
+        Val* entering = u.Add(rel, end_delta);
+        Val* row = u.LoadAt(u.ptr, row_ptrs, order_at(order, entering), 8);
+        Val* valid = u.Not(is_null(col, row));
+        Val* value = u.IfElse(
+            u.And(reads_value, valid), "wrr.lv",
+            [&]() -> Val* { return load8(u.i64, row, col.offset); },
+            [&]() -> Val* { return u.I64(0); });
+        Val* slot = EmitRecord16(u, ring, u.And(entering, ring_mask));
+        u.Store(value, FieldPtr(slot, &WindowRingSlot::val));
+        u.Store(u.Z64(valid), FieldPtr(slot, &WindowRingSlot::nn));
+        Val* cnt = u.Add(u.Sub(s[0], old_count), u.Z64(valid));
+        Val* sum = u.Add(u.Sub(s[1], u.b.CreateSExt(old_value, u.i128)),
+                         u.b.CreateSExt(value, u.i128));
 
-    auto res = EmitLoopRegion<1U>(
-        fn, rlo, rhi, {cnt0, sum0}, "wrr",
-        [&](Val* rel, const vector<llvm::PHINode*>& phis) -> vector<Val*> {
-          Val* cnt = phis[0];
-          Val* sum = phis[1];
-          Val* eslot = u.And(u.Add(rel, dlo), ring_mask);
-          Val* eoff = u.Shl(eslot, u.I64(4));
-          Val* ev = u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, ring, eoff), 8);
-          Val* enn = u.Load(
-              u.i64, u.b.CreateInBoundsGEP(u.i8, ring, u.Add(eoff, u.I64(8))),
-              8);
-          Val* hi_idx = u.Add(rel, dhi);
-          Val* hi_ord = u.Z64(u.LoadAt(u.i32, order_p, hi_idx, 4));
-          Val* rp = u.LoadAt(u.ptr, row_ptrs, hi_ord, 8);
-          Val* nb = u.Load(u.i8, u.b.CreateInBoundsGEP(u.i8, rp, null_byte), 1);
-          Val* is_nn = u.Eq(u.And(nb, null_mask), u.b.getInt8(0));
-          Val* ann = u.Z64(is_nn);
-          // Guard value load by need_val && is_nn so COUNT(col) never reads
-          // past narrow/varlen slots.
-          Val* av = u.IfElse(
-              u.And(need_val, is_nn), "wrr.lv",
-              [&] {
-                return u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, rp, col_off),
-                              1);
-              },
-              [&] { return u.I64(0); });
-          Val* aslot = u.And(hi_idx, ring_mask);
-          Val* aoff = u.Shl(aslot, u.I64(4));
-          u.StoreAt(u.i64, av, u.b.CreateInBoundsGEP(u.i8, ring, aoff),
-                    u.I64(0), 8);
-          u.StoreAt(u.i64, ann,
-                    u.b.CreateInBoundsGEP(u.i8, ring, u.Add(aoff, u.I64(8))),
-                    u.I64(0), 8);
-          Val* cnt2 = u.Add(u.Sub(cnt, enn), ann);
-          Val* sum2 = u.Add(u.Sub(sum, u.b.CreateSExt(ev, i128_ty)),
-                            u.b.CreateSExt(av, i128_ty));
-          Val* dst = u.Z64(u.LoadAt(u.i32, order_p, rel, 4));
-
-          auto* sa_bb = u.BB(fn, "wrr.sa");
-          auto* nn_bb = u.BB(fn, "wrr.nn");
-          auto* sum_bb = u.BB(fn, "wrr.sm");
-          auto* avg_bb = u.BB(fn, "wrr.av");
-          auto* store_bb = u.BB(fn, "wrr.st");
-          auto* pre_store_bb = u.b.GetInsertBlock();
-          u.b.CreateCondBr(need_val, sa_bb, store_bb);
-
-          u.b.SetInsertPoint(sa_bb);
-          u.b.CreateCondBr(u.Eq(cnt2, u.I64(0)), store_bb, nn_bb);
-
-          u.b.SetInsertPoint(nn_bb);
-          u.b.CreateCondBr(u.Eq(kind, u.I64(1)), sum_bb, avg_bb);
-
-          u.b.SetInsertPoint(sum_bb);
-          Val* s64 = u.b.CreateTrunc(sum2, u.i64);
-          Val* s_ext = u.b.CreateSExt(s64, i128_ty);
-          auto* sok_bb = u.BB(fn, "wrr.sok");
-          auto* sbr = u.b.CreateCondBr(u.Ne(s_ext, sum2), bail_bb, sok_bb);
-          sbr->setMetadata(llvm::LLVMContext::MD_prof, u.UnlikelyWeights());
-          u.b.SetInsertPoint(sok_bb);
-          u.b.CreateBr(store_bb);
-
-          u.b.SetInsertPoint(avg_bb);
-          Val* lim = llvm::ConstantInt::getSigned(i128_ty, int64_t{1} << 53);
-          Val* nlim =
-              llvm::ConstantInt::getSigned(i128_ty, -(int64_t{1} << 53));
-          Val* avg_oob =
-              u.Or(u.b.CreateICmpSLT(sum2, nlim), u.b.CreateICmpSGT(sum2, lim));
-          auto* aok_bb = u.BB(fn, "wrr.aok");
-          auto* abr = u.b.CreateCondBr(avg_oob, bail_bb, aok_bb);
-          abr->setMetadata(llvm::LLVMContext::MD_prof, u.UnlikelyWeights());
-          u.b.SetInsertPoint(aok_bb);
-          Val* a64 = u.b.CreateTrunc(sum2, u.i64);
-          Val* favg = u.b.CreateFDiv(u.b.CreateSIToFP(a64, u.b.getDoubleTy()),
-                                     u.b.CreateSIToFP(cnt2, u.b.getDoubleTy()));
-          Val* favg_bits = u.b.CreateBitCast(favg, u.i64);
-          u.b.CreateBr(store_bb);
-
-          u.b.SetInsertPoint(store_bb);
-          auto* out_val = llvm::PHINode::Create(u.i64, 4, "wrr.ov", store_bb);
-          out_val->addIncoming(cnt2, pre_store_bb);
-          out_val->addIncoming(u.I64(0), sa_bb);
-          out_val->addIncoming(s64, sok_bb);
-          out_val->addIncoming(favg_bits, aok_bb);
-          auto* out_is_null =
-              llvm::PHINode::Create(u.i8, 4, "wrr.on", store_bb);
-          out_is_null->addIncoming(u.b.getInt8(0), pre_store_bb);
-          out_is_null->addIncoming(u.b.getInt8(1), sa_bb);
-          out_is_null->addIncoming(u.b.getInt8(0), sok_bb);
-          out_is_null->addIncoming(u.b.getInt8(0), aok_bb);
-          u.StoreAt(u.i64, out_val, out_bits, dst, 8);
-          u.StoreAt(u.i8, out_is_null, out_nulls, dst, 1);
-          return {cnt2, sum2};
-        },
-        /*nuw_step=*/true, /*disable_vec_unroll=*/true);
-
-    u.StoreAt(u.i64, res[0], st, u.I64(2), 8);
-    u.StoreAt(u.i64, u.b.CreateTrunc(res[1], u.i64), st, u.I64(3), 8);
-    u.StoreAt(
-        u.i64,
-        u.b.CreateTrunc(
-            u.b.CreateLShr(res[1], llvm::ConstantInt::get(i128_ty, 64)), u.i64),
-        st, u.I64(4), 8);
-    u.b.CreateRet(u.I64(1));
-
-    u.b.SetInsertPoint(bail_bb);
-    u.b.CreateRet(u.I64(0));
-    return true;
-  }
-
-  return false;
+        Val* null = u.And(reads_value, u.Eq(cnt, u.I64(0)));
+        Val* bits = u.IfElse(
+            u.Or(null, u.Not(reads_value)), "wrr.agg",
+            [&]() -> Val* { return u.Sel(null, u.I64(0), cnt); },
+            [&]() -> Val* {
+              Val* sum64 = u.b.CreateTrunc(sum, u.i64);
+              return u.IfElse(
+                  u.Eq(kind, u.I64(1)), "wrr.sm",
+                  [&]() -> Val* {
+                    require(u.Eq(u.b.CreateSExt(sum64, u.i128), sum));
+                    return sum64;
+                  },
+                  [&]() -> Val* {
+                    // AVG divides doubles only while the sum converts exactly.
+                    const auto limit = [&](int64_t v) {
+                      return llvm::ConstantInt::getSigned(u.i128, v);
+                    };
+                    require(u.And(
+                        u.b.CreateICmpSGE(sum, limit(-(int64_t{1} << 53))),
+                        u.b.CreateICmpSLE(sum, limit(int64_t{1} << 53))));
+                    Ty* f64 = u.b.getDoubleTy();
+                    return u.b.CreateBitCast(
+                        u.b.CreateFDiv(u.b.CreateSIToFP(sum64, f64),
+                                       u.b.CreateSIToFP(cnt, f64)),
+                        u.i64);
+                  });
+            });
+        Val* dst = order_at(order, rel);
+        u.StoreAt(u.i64, bits, out_bits, dst, 8);
+        u.StoreAt(u.i8, u.Z8(null), out_nulls, dst, 1);
+        return {cnt, sum};
+      },
+      /*nuw_step=*/true, /*disable_vec_unroll=*/true);
+  u.Store(res[0], FieldPtr(st, &State::cnt));
+  u.Store(u.b.CreateTrunc(res[1], u.i64), FieldPtr(st, &State::sum_lo));
+  u.Store(u.b.CreateTrunc(u.b.CreateLShr(res[1], 64), u.i64),
+          FieldPtr(st, &State::sum_hi));
+  Ret(u, u.I64(1));
+  SetIP(u, bail);
+  Ret(u, u.I64(0));
+  return true;
 }
 
 std::optional<JitEncodedCodecStage> JitEncodedCodecStage::Acquire(
