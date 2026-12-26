@@ -11914,4 +11914,107 @@ TEST(CascadesTest, VectorSearchMarksDistanceNotNullInLogicalProperties) {
   EXPECT_TRUE(plp.not_null_column_ids.Test(dist_cid->value));
 }
 
+TEST(CascadesTest, SolveJoinOrderIndexJoinCoversNonInnerFanoutAndLeafIo) {
+  auto db = Database::Create("dp_idx_ni_" + RandomString()).MoveValue();
+  const Schema lsc(
+      "l", {Column("k", ValueType::kInt64), Column("u", ValueType::kInt64)});
+  const Schema rsc(
+      "r", {Column("k", ValueType::kInt64), Column("u", ValueType::kInt64),
+            Column("v", ValueType::kInt64)});
+  TransactionContext ctx = db->BeginContext();
+  ASSERT_TRUE(db->CreateTable(ctx, lsc).HasValue());
+  ASSERT_TRUE(db->CreateTable(ctx, rsc).HasValue());
+  ASSERT_SUCCESS(db->CreateIndex(ctx, "r", IndexSchema("idx_r_k", {0}, {})));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tl, ctx.GetTable("l"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tr, ctx.GetTable("r"));
+  ASSERT_SUCCESS(ctx.PreCommit());
+
+  const auto make_stats = [](const Schema& sc, size_t rows,
+                             uint64_t leaf_pages) {
+    auto st = std::make_shared<TableStatistics>(sc);
+    std::vector<ColumnStats> cs;
+    for (size_t i = 0; i < sc.ColumnCount(); ++i) {
+      cs.push_back(ColumnStats::FromRawParts(ValueType::kInt64, rows, 0, rows,
+                                             {}, {}, {}, {}, 0.0));
+    }
+    st->Assign(rows, std::move(cs), 0, true);
+    if (leaf_pages > 0) {
+      IndexStats is;
+      is.index_name = "idx_r_k";
+      is.leaf_page_count = leaf_pages;
+      is.entry_count = rows;
+      st->SetIndexStats({is});
+    }
+    return st;
+  };
+
+  auto run_non_inner = [&](JoinKind kind, const Expression& pred,
+                           const std::vector<ConjunctInfo>& extra_inner,
+                           double out_rows, uint64_t leaf_pages,
+                           bool attach_ctx) {
+    Memo m;
+    m.SetTableSchemas({{"l", lsc}, {"r", rsc}});
+    m.SetRelationRows({{"l", 10.0}, {"r", 1000000.0}});
+    EXPECT_TRUE(m.TryBuild({"l", "r"}, extra_inner).HasValue());
+    m.SetJoinCardinalityCallback(
+        [out_rows](const join_order::JoinCardinalityInput&) {
+          return out_rows;
+        });
+    std::vector<join_order::CdcEdge> edges{join_order::CdcEdge{
+        .pred_id = 0,
+        .kind = kind,
+        .ses =
+            plan_ir::RelBitSet::Single(0).Union(plan_ir::RelBitSet::Single(1)),
+        .tes =
+            plan_ir::RelBitSet::Single(0).Union(plan_ir::RelBitSet::Single(1)),
+        .left = plan_ir::RelBitSet::Single(0),
+        .right = plan_ir::RelBitSet::Single(1),
+        .selectivity = 1e-6,
+    }};
+    std::vector<Expression> preds{pred};
+    RuleContext rc;
+    rc.tables = {{"l", tl}, {"r", tr}};
+    rc.statistics = {{"l", make_stats(lsc, 10, 0)},
+                     {"r", make_stats(rsc, 1000000, leaf_pages)}};
+    if (attach_ctx) {
+      m.SetActiveRuleContext(&rc);
+    }
+    const auto res = m.SolveJoinOrder({"l", "r"}, 1000, &edges, nullptr, {},
+                                      nullptr, nullptr, &preds);
+    m.SetActiveRuleContext(nullptr);
+    EXPECT_NE(res.root, nullptr);
+    return res.root ? res.root->cost : -1.0;
+  };
+
+  const Expression eq_idx = BinaryExpressionExp(
+      ColumnValueExp("l.k"), BinaryOperation::kEquals, ColumnValueExp("r.k"));
+  const Expression eq_unidx = BinaryExpressionExp(
+      ColumnValueExp("l.u"), BinaryOperation::kEquals, ColumnValueExp("r.u"));
+
+  for (const JoinKind kind :
+       {JoinKind::kLeftOuter, JoinKind::kSemi, JoinKind::kAnti}) {
+    const double hj = run_non_inner(kind, eq_idx, {}, 10.0, 0, false);
+    const double ij = run_non_inner(kind, eq_idx, {}, 10.0, 0, true);
+    EXPECT_LT(ij * 100.0, hj) << static_cast<int>(kind);
+  }
+  // Unindexed LEFT JOIN must NOT misfire on an unrelated inner conjunct.
+  const double unidx_hj = run_non_inner(JoinKind::kLeftOuter, eq_unidx,
+                                        {{eq_idx, {"l", "r"}}}, 10.0, 0, false);
+  const double unidx_with_ctx = run_non_inner(
+      JoinKind::kLeftOuter, eq_unidx, {{eq_idx, {"l", "r"}}}, 10.0, 0, true);
+  EXPECT_DOUBLE_EQ(unidx_with_ctx, unidx_hj);
+
+  // 1:N fanout and leaf-page I/O both raise IndexJoin cost.
+  const double fan1 =
+      run_non_inner(JoinKind::kLeftOuter, eq_idx, {}, 10.0, 0, true);
+  const double fan100 =
+      run_non_inner(JoinKind::kLeftOuter, eq_idx, {}, 1000.0, 0, true);
+  const double fan100_leaf =
+      run_non_inner(JoinKind::kLeftOuter, eq_idx, {}, 1000.0, 50000, true);
+  EXPECT_GT(fan100, fan1 * 5.0);
+  EXPECT_GT(fan100_leaf, fan100);
+
+  db->DeleteAll();
+}
+
 }  // namespace tinylamb::cascades

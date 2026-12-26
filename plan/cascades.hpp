@@ -585,7 +585,8 @@ class Memo {
       const join_order::RelHyperGraph* prebuilt_graph = nullptr,
       join_order::EmitPairFn emit_pair_fn = {},
       const std::vector<double>* leaf_payload_bytes = nullptr,
-      const std::vector<std::vector<std::string>>* leaf_rels = nullptr) const;
+      const std::vector<std::vector<std::string>>* leaf_rels = nullptr,
+      const std::vector<Expression>* cdc_preds = nullptr) const;
 
   [[nodiscard]] std::vector<Expression> ConjunctsWithin(
       const plan_ir::RelBitSet& rel_bits) const {

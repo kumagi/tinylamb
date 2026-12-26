@@ -179,6 +179,7 @@ struct JoinCostInput {
   bool is_cross{false};
   const plan_ir::RelBitSet* lhs_rels{nullptr};
   const plan_ir::RelBitSet* rhs_rels{nullptr};
+  std::span<const size_t> edge_indices{};
 };
 
 using JoinCardinalityFn = std::function<double(const JoinCardinalityInput&)>;
@@ -403,6 +404,11 @@ class RelDpHypSolver {
           const plan_ir::RelBitSet gr = in.rhs_rels != nullptr
                                             ? remap_out(*in.rhs_rels)
                                             : plan_ir::RelBitSet{};
+          std::vector<size_t> ge;
+          ge.reserve(in.edge_indices.size());
+          for (size_t lei : in.edge_indices) {
+            if (lei < orig_eids.size()) ge.push_back(orig_eids[lei]);
+          }
           return options_.cost_fn(JoinCostInput{
               .lhs_rows = in.lhs_rows,
               .rhs_rows = in.rhs_rows,
@@ -411,6 +417,7 @@ class RelDpHypSolver {
               .is_cross = in.is_cross,
               .lhs_rels = in.lhs_rels != nullptr ? &gl : nullptr,
               .rhs_rels = in.rhs_rels != nullptr ? &gr : nullptr,
+              .edge_indices = ge,
           });
         };
       }
@@ -844,6 +851,7 @@ class RelDpHypSolver {
             .is_cross = is_cross,
             .lhs_rels = &lhs.rels,
             .rhs_rels = &rhs.rels,
+            .edge_indices = matched_edges_,
         };
         double local = options_.cost_fn(ki);
         if (std::isnan(local) || local < 0.0) local = 0.0;
@@ -1127,6 +1135,7 @@ class RelDpHypSolver {
           .is_cross = false,
           .lhs_rels = &lhs->rels,
           .rhs_rels = &rhs->rels,
+          .edge_indices = matched_edges_,
       };
       double local = options_.cost_fn(ki);
       if (std::isnan(local) || local < 0.0) local = 0.0;

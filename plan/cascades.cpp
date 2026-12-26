@@ -5171,7 +5171,8 @@ join_order::RelDpHypResult Memo::SolveJoinOrder(
     const join_order::RelHyperGraph* prebuilt_graph,
     join_order::EmitPairFn emit_pair_fn,
     const std::vector<double>* leaf_payload_bytes,
-    const std::vector<StrVec>* leaf_rels) const {
+    const std::vector<StrVec>* leaf_rels,
+    const std::vector<Expr>* cdc_preds) const {
   std::optional<join_order::RelHyperGraph> owned_hg;
   if (prebuilt_graph == nullptr) {
     owned_hg = BuildRelHyperGraph(rels, cdc_edges);
@@ -5274,13 +5275,45 @@ join_order::RelDpHypResult Memo::SolveJoinOrder(
   }
   // Precompute leading-index probe eligibility per local leaf so DPhyp can
   // recognize IndexJoin-favorable shapes (especially for k > 10 where only top
-  // seed trees reach Memo physical exploration) alongside HashJoin.
-  std::vector<plan_ir::RelBitSet> indexed_from(hg.num_relations);
+  // seed trees reach Memo physical exploration) alongside HashJoin. Inner and
+  // non-inner (LEFT/SEMI/ANTI) edges are tracked separately so non-inner cuts
+  // never misfire on unrelated inner conjuncts, and per-index leaf-page stats
+  // are retained for fanout and leaf-scan I/O costing.
+  struct LeadIndexInfo {
+    double leaf_pages{0.0};
+    double bloat{1.0};
+  };
+  struct EdgeIndexProbe {
+    size_t inner_leaf{0};
+    size_t outer_leaf{0};
+    JoinKind kind{JoinKind::kInner};
+    LeadIndexInfo meta{};
+  };
+  const auto merge_lead_meta = [](FlatHashMap<size_t, LeadIndexInfo>& map,
+                                  size_t outer_leaf,
+                                  const LeadIndexInfo& cand) {
+    const auto [it, ins] = map.try_emplace(outer_leaf, cand);
+    if (!ins && (cand.leaf_pages * cand.bloat) <
+                    (it->second.leaf_pages * it->second.bloat)) {
+      it->second = cand;
+    }
+  };
+  std::vector<plan_ir::RelBitSet> inner_indexed_from(hg.num_relations);
+  std::vector<FlatHashMap<size_t, LeadIndexInfo>> inner_probe_meta(
+      hg.num_relations);
+  std::vector<plan_ir::RelBitSet> non_inner_indexed_from(hg.num_relations);
+  std::vector<FlatHashMap<size_t, LeadIndexInfo>> non_inner_probe_meta(
+      hg.num_relations);
+  const bool use_edge_index = cdc_edges != nullptr && cdc_preds != nullptr &&
+                              cdc_edges->size() == hg.edges.size();
+  std::vector<std::vector<EdgeIndexProbe>> edge_probes(
+      use_edge_index ? cdc_edges->size() : 0U);
   std::vector<double> leaf_index_base_rows(hg.num_relations, 1.0);
   if (const RuleContext* rc = ActiveRuleContext();
       rc != nullptr && !rc->tables.empty()) {
     FlatHashMap<std::string, size_t> rel_to_local;
-    std::vector<std::unordered_set<std::string>> lead_keys(hg.num_relations);
+    std::vector<FlatHashMap<std::string, LeadIndexInfo>> lead_keys(
+        hg.num_relations);
     bool any_indexed = false;
     for (size_t i = 0; i < hg.num_relations; ++i) {
       std::string rname;
@@ -5301,49 +5334,220 @@ join_order::RelDpHypResult Memo::SolveJoinOrder(
           tit->second->IndexCount() == 0) {
         continue;
       }
+      const auto sit = rc->statistics.find(rname);
+      const TableStatistics* st =
+          (sit != rc->statistics.end()) ? sit->second.get() : nullptr;
+      const auto* idx_stats_vec = st != nullptr ? st->Indexes() : nullptr;
+      const auto lookup_idx_meta = [&](const Index& idx) -> LeadIndexInfo {
+        if (idx_stats_vec == nullptr) {
+          return {};
+        }
+        const uint64_t root = static_cast<uint64_t>(idx.Root());
+        const IndexStats* hit = nullptr;
+        for (const IndexStats& is : *idx_stats_vec) {
+          if (root != 0 && is.root_pid != 0) {
+            if (is.root_pid == root) {
+              hit = &is;
+              break;
+            }
+            continue;
+          }
+          if (!idx.sc_.name_.empty() &&
+              IdentifierEquals(is.index_name, idx.sc_.name_)) {
+            hit = &is;
+            break;
+          }
+        }
+        if (hit == nullptr || hit->leaf_pages() == 0) {
+          return {};
+        }
+        const double raw_bloat = hit->entry_count > 0 ? hit->BloatRatio() : 1.0;
+        return LeadIndexInfo{
+            .leaf_pages = static_cast<double>(hit->leaf_pages()),
+            .bloat = std::isfinite(raw_bloat) ? std::clamp(raw_bloat, 1.0, 4.0)
+                                              : 1.0,
+        };
+      };
       const Schema& tsc = tit->second->GetSchema();
       for (size_t io = 0; io < tit->second->IndexCount(); ++io) {
         const Index& idx = tit->second->GetIndex(io);
         if (!idx.sc_.key_.empty() && idx.sc_.key_[0] < tsc.ColumnCount()) {
-          lead_keys[i].insert(
-              AsciiToLower(tsc.GetColumn(idx.sc_.key_[0]).Name().name));
+          const std::string klow =
+              AsciiToLower(tsc.GetColumn(idx.sc_.key_[0]).Name().name);
+          const LeadIndexInfo meta = lookup_idx_meta(idx);
+          const auto [lit, ins] = lead_keys[i].try_emplace(klow, meta);
+          if (!ins && (meta.leaf_pages * meta.bloat) <
+                          (lit->second.leaf_pages * lit->second.bloat)) {
+            lit->second = meta;
+          }
         }
       }
       if (!lead_keys[i].empty()) {
         any_indexed = true;
         double brows = i < hg.base_rows.size() ? hg.base_rows[i] : 1.0;
-        if (const auto sit = rc->statistics.find(rname);
-            sit != rc->statistics.end() && sit->second != nullptr &&
-            sit->second->Rows() > 0) {
-          brows = std::max(brows, static_cast<double>(sit->second->Rows()));
+        if (st != nullptr && st->Rows() > 0) {
+          brows = std::max(brows, static_cast<double>(st->Rows()));
         }
         leaf_index_base_rows[i] = std::max(1.0, brows);
       }
     }
     if (any_indexed) {
-      for (const Expr& conj : conjuncts_) {
-        const auto eq = MatchColEq(conj);
-        if (!eq) {
-          continue;
+      const auto resolve_local_leaf =
+          [&](const Col& c) -> std::optional<size_t> {
+        if (!c.schema.empty()) {
+          const auto it = rel_to_local.find(c.schema);
+          return it != rel_to_local.end() ? std::optional<size_t>(it->second)
+                                          : std::nullopt;
         }
-        const auto iu = rel_to_local.find(eq->first.schema);
-        const auto iv = rel_to_local.find(eq->second.schema);
-        if (iu == rel_to_local.end() || iv == rel_to_local.end() ||
-            iu->second == iv->second) {
-          continue;
+        if (const auto cid = ResolveColumnId(c, &rels)) {
+          if (const auto* info = column_registry_.LookupColumn(*cid);
+              info != nullptr && !info->qualifier.empty()) {
+            const auto it = rel_to_local.find(info->qualifier);
+            if (it != rel_to_local.end()) {
+              return it->second;
+            }
+          }
         }
-        const Column* c1 = LookupMemoCol(*this, eq->first);
-        const Column* c2 = LookupMemoCol(*this, eq->second);
-        if (c1 != nullptr && c2 != nullptr &&
-            (c1->Type() != c2->Type() || c1->IsUnsigned() != c2->IsUnsigned() ||
-             c1->GetCollation() != c2->GetCollation())) {
-          continue;
+        return std::nullopt;
+      };
+      const auto eq_types_compat = [&](const Col& c1_name, const Col& c2_name) {
+        const Column* c1 = LookupMemoCol(*this, c1_name);
+        const Column* c2 = LookupMemoCol(*this, c2_name);
+        if (c1 == nullptr || c2 == nullptr) {
+          return true;
         }
-        if (lead_keys[iv->second].contains(AsciiToLower(eq->second.name))) {
-          indexed_from[iv->second].Set(iu->second);
+        if (OneOf(c1->Type(), VT::kStruct, VT::kArray) ||
+            OneOf(c2->Type(), VT::kStruct, VT::kArray)) {
+          return false;
         }
-        if (lead_keys[iu->second].contains(AsciiToLower(eq->first.name))) {
-          indexed_from[iu->second].Set(iv->second);
+        return c1->Type() == c2->Type() &&
+               c1->IsUnsigned() == c2->IsUnsigned() &&
+               c1->GetCollation() == c2->GetCollation();
+      };
+      if (use_edge_index) {
+        for (size_t ei = 0; ei < cdc_edges->size(); ++ei) {
+          const join_order::CdcEdge& ce = (*cdc_edges)[ei];
+          if (!OneOf(ce.kind, JoinKind::kInner, JoinKind::kLeftOuter,
+                     JoinKind::kSemi, JoinKind::kAnti) ||
+              ce.pred_id >= cdc_preds->size() || !(*cdc_preds)[ce.pred_id]) {
+            continue;
+          }
+          for (const Expr& conj : SplitConjuncts((*cdc_preds)[ce.pred_id])) {
+            const auto eq = MatchColEq(conj);
+            if (!eq) {
+              continue;
+            }
+            const auto u = resolve_local_leaf(eq->first);
+            const auto v = resolve_local_leaf(eq->second);
+            if (!u.has_value() || !v.has_value() || *u == *v ||
+                !eq_types_compat(eq->first, eq->second)) {
+              continue;
+            }
+            const auto try_add = [&](size_t outer_i, size_t inner_i,
+                                     const std::string& inner_col) {
+              if (ce.kind != JoinKind::kInner &&
+                  (!ce.right.Test(inner_i) || ce.right.Test(outer_i))) {
+                return;
+              }
+              const auto kit = lead_keys[inner_i].find(AsciiToLower(inner_col));
+              if (kit != lead_keys[inner_i].end()) {
+                edge_probes[ei].push_back(EdgeIndexProbe{
+                    .inner_leaf = inner_i,
+                    .outer_leaf = outer_i,
+                    .kind = ce.kind,
+                    .meta = kit->second,
+                });
+              }
+            };
+            try_add(*u, *v, eq->second.name);
+            try_add(*v, *u, eq->first.name);
+          }
+        }
+      } else {
+        for (size_t ci = 0; ci < conjuncts_.size(); ++ci) {
+          if (ci < conjunct_root_only_.size() &&
+              conjunct_root_only_[ci] != 0U) {
+            continue;
+          }
+          const auto eq = MatchColEq(conjuncts_[ci]);
+          if (!eq) {
+            continue;
+          }
+          const auto u = resolve_local_leaf(eq->first);
+          const auto v = resolve_local_leaf(eq->second);
+          if (!u.has_value() || !v.has_value() || *u == *v ||
+              !eq_types_compat(eq->first, eq->second)) {
+            continue;
+          }
+          if (const auto kit =
+                  lead_keys[*v].find(AsciiToLower(eq->second.name));
+              kit != lead_keys[*v].end()) {
+            inner_indexed_from[*v].Set(*u);
+            merge_lead_meta(inner_probe_meta[*v], *u, kit->second);
+          }
+          if (const auto kit = lead_keys[*u].find(AsciiToLower(eq->first.name));
+              kit != lead_keys[*u].end()) {
+            inner_indexed_from[*u].Set(*v);
+            merge_lead_meta(inner_probe_meta[*u], *v, kit->second);
+          }
+        }
+        for (const Group& grp : groups_) {
+          if (IsMergedAway(grp.id)) {
+            continue;
+          }
+          for (const LE& e : grp.expressions) {
+            const bool is_left_or_semi_anti =
+                (e.operation == LO::kOuterJoin && e.join_type == 0) ||
+                e.operation == LO::kSemiJoin ||
+                (e.operation == LO::kAntiJoin &&
+                 e.join_type != static_cast<uint8_t>(JoinKind::kNullAwareAnti));
+            const bool is_right_outer =
+                e.operation == LO::kOuterJoin && e.join_type == 1;
+            if ((!is_left_or_semi_anti && !is_right_outer) ||
+                e.children.size() != 2 || !e.predicate || !*e.predicate) {
+              continue;
+            }
+            const GroupId outer_g =
+                FindGroup(e.children[is_right_outer ? 1 : 0]);
+            const GroupId inner_g =
+                FindGroup(e.children[is_right_outer ? 0 : 1]);
+            if (outer_g >= groups_.size() || inner_g >= groups_.size()) {
+              continue;
+            }
+            const StrVec& orels = groups_[outer_g].relations;
+            const StrVec& irels = groups_[inner_g].relations;
+            for (const Expr& conj : SplitConjuncts(*e.predicate)) {
+              const auto eq = MatchColEq(conj);
+              if (!eq) {
+                continue;
+              }
+              const auto u = resolve_local_leaf(eq->first);
+              const auto v = resolve_local_leaf(eq->second);
+              if (!u.has_value() || !v.has_value() || *u == *v ||
+                  !eq_types_compat(eq->first, eq->second)) {
+                continue;
+              }
+              const auto try_ni = [&](const Col& oc, size_t oi, const Col& ic,
+                                      size_t ii) {
+                const bool in_side =
+                    (!ic.schema.empty() && Has(irels, ic.schema)) ||
+                    (ic.schema.empty() && irels.size() == 1);
+                const bool out_side =
+                    (!oc.schema.empty() && Has(orels, oc.schema)) ||
+                    (oc.schema.empty() && orels.size() == 1);
+                if (!in_side || !out_side) {
+                  return;
+                }
+                if (const auto kit = lead_keys[ii].find(AsciiToLower(ic.name));
+                    kit != lead_keys[ii].end()) {
+                  non_inner_indexed_from[ii].Set(oi);
+                  merge_lead_meta(non_inner_probe_meta[ii], oi, kit->second);
+                }
+              };
+              try_ni(eq->first, *u, eq->second, *v);
+              try_ni(eq->second, *v, eq->first, *u);
+            }
+          }
         }
       }
     }
@@ -5353,7 +5557,11 @@ join_order::RelDpHypResult Memo::SolveJoinOrder(
                                : DefaultPlannerOperatorMemoryBudgetBytes(1));
   const size_t dop = join_cost_dop_;
   opts.cost_fn = [rel_payload_bytes = std::move(rel_payload_bytes),
-                  indexed_from = std::move(indexed_from),
+                  inner_indexed_from = std::move(inner_indexed_from),
+                  inner_probe_meta = std::move(inner_probe_meta),
+                  non_inner_indexed_from = std::move(non_inner_indexed_from),
+                  non_inner_probe_meta = std::move(non_inner_probe_meta),
+                  edge_probes = std::move(edge_probes), use_edge_index,
                   leaf_index_base_rows = std::move(leaf_index_base_rows),
                   mem_budget,
                   dop](const join_order::JoinCostInput& in) -> double {
@@ -5432,28 +5640,86 @@ join_order::RelDpHypResult Memo::SolveJoinOrder(
     }
     double best_cost = cpu + spill;
     if (in.lhs_rels != nullptr && in.rhs_rels != nullptr) {
-      const auto try_index_join =
-          [&](const plan_ir::RelBitSet* outer_rels, double outer_rows,
-              const plan_ir::RelBitSet* inner_rels, double inner_bytes) {
-            if (inner_rels->PopCount() != 1) {
-              return;
+      const auto try_index_join = [&](const plan_ir::RelBitSet* outer_rels,
+                                      double outer_rows,
+                                      const plan_ir::RelBitSet* inner_rels,
+                                      double inner_bytes) {
+        if (inner_rels->PopCount() != 1) {
+          return;
+        }
+        const size_t j = *inner_rels->MinBit();
+        bool matched = false;
+        LeadIndexInfo best_meta{};
+        const auto consider_meta = [&](const LeadIndexInfo& m) {
+          if (!matched || (m.leaf_pages * m.bloat) <
+                              (best_meta.leaf_pages * best_meta.bloat)) {
+            best_meta = m;
+            matched = true;
+          }
+        };
+        if (use_edge_index && !in.edge_indices.empty()) {
+          for (const size_t ei : in.edge_indices) {
+            if (ei >= edge_probes.size()) {
+              continue;
             }
-            const size_t j = *inner_rels->MinBit();
-            if (j >= indexed_from.size() ||
-                !outer_rels->Intersects(indexed_from[j])) {
-              return;
+            for (const EdgeIndexProbe& ep : edge_probes[ei]) {
+              if (ep.inner_leaf == j && ep.kind == in.kind &&
+                  outer_rels->Test(ep.outer_leaf)) {
+                consider_meta(ep.meta);
+              }
             }
-            const double inner_base = std::max(2.0, leaf_index_base_rows[j]);
-            const double probe_depth = (std::log2(inner_base) * 0.5) + 1.0;
-            const double per_probe =
-                (probe_depth * w.sort_compare * 2.0) +
-                (w.random_heap_fetch *
-                 std::sqrt(std::max(1.0, inner_bytes / 128.0)));
-            const double ij = (outer_rows * per_probe) + emit_work;
-            if (std::isfinite(ij) && ij < best_cost) {
-              best_cost = ij;
-            }
-          };
+          }
+        } else {
+          const auto& idx_from = in.kind == JoinKind::kInner
+                                     ? inner_indexed_from
+                                     : non_inner_indexed_from;
+          const auto& meta_map = in.kind == JoinKind::kInner
+                                     ? inner_probe_meta
+                                     : non_inner_probe_meta;
+          if (j < idx_from.size() && outer_rels->Intersects(idx_from[j])) {
+            outer_rels->Intersect(idx_from[j]).ForEachBit([&](size_t oi) {
+              if (const auto mit = meta_map[j].find(oi);
+                  mit != meta_map[j].end()) {
+                consider_meta(mit->second);
+              } else {
+                consider_meta(LeadIndexInfo{});
+              }
+            });
+          }
+        }
+        if (!matched) {
+          return;
+        }
+        const double inner_base = std::max(2.0, leaf_index_base_rows[j]);
+        const double est_fanout =
+            (outer_rows > 0.0 &&
+             (in.kind == JoinKind::kInner || in.kind == JoinKind::kLeftOuter))
+                ? std::max(1.0, out / outer_rows)
+                : 1.0;
+        const double fanout = std::clamp(est_fanout, 1.0, inner_base);
+        const double probe_scale =
+            best_meta.leaf_pages > 0.0
+                ? std::max(1.0,
+                           std::log2(std::max(2.0, best_meta.leaf_pages)) / 4.0)
+                : 1.0;
+        const double probe_depth =
+            ((std::log2(inner_base) * 0.5) + 1.0) * probe_scale;
+        const double width_scale =
+            std::sqrt(std::max(1.0, inner_bytes / 128.0));
+        const double leaf_scan_io =
+            (best_meta.leaf_pages > 0.0 && inner_base > 0.0)
+                ? (best_meta.leaf_pages *
+                   std::clamp(fanout / inner_base, 0.0, 1.0) * 0.5 *
+                   best_meta.bloat)
+                : 0.0;
+        const double per_probe = (probe_depth * w.sort_compare * 2.0) +
+                                 (fanout * w.random_heap_fetch * width_scale) +
+                                 leaf_scan_io;
+        const double ij = (outer_rows * per_probe) + emit_work;
+        if (std::isfinite(ij) && ij < best_cost) {
+          best_cost = ij;
+        }
+      };
       if (in.kind == JoinKind::kInner) {
         try_index_join(in.lhs_rels, lr, in.rhs_rels, rb);
         try_index_join(in.rhs_rels, rr, in.lhs_rels, lb);
@@ -6090,7 +6356,7 @@ void SolveAndEmitDphypCuts(
   }
   const join_order::RelDpHypResult res =
       m.SolveJoinOrder(rels, max_pairs, cdc_edges, &hg, std::move(emit_fn),
-                       leaf_payload_bytes, cb_leaf_rels);
+                       leaf_payload_bytes, cb_leaf_rels, cdc_preds);
   if (res.truncated || res.deadline_exceeded) {
     m.MarkJoinEnumerationDegraded();
   }
