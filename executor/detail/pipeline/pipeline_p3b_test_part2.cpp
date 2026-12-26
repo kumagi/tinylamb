@@ -40,6 +40,7 @@
 #include "executor/detail/pipeline/pipeline_ir.hpp"
 #include "executor/detail/pipeline/pipeline_ops.hpp"
 #include "executor/detail/pipeline/pipeline_p3b_test.hpp"
+#include "executor/detail/work_table_index.hpp"
 #include "executor/full_scan.hpp"
 #include "executor/index_only_scan.hpp"
 #include "executor/pipeline_lowering.hpp"
@@ -2710,7 +2711,9 @@ TEST(PipelineP3bTest,
   ASSERT_TRUE(retry_or.HasValue()) << retry_or.GetStatus();
   const auto rows = retry_or.Value().Collect();
   ASSERT_EQ(retry_or.Value().GetStatus(), Status::kSuccess);
-  ASSERT_EQ(rows.size(), 2U);
+  // Untagged 'Abc' is no peer of und:ci 'ABC' under per-value
+  // CanonicalDistinctValue (C6-P0-7), matching DISTINCT and GROUP BY.
+  ASSERT_EQ(rows.size(), 3U);
   EXPECT_EQ(ctx.txn_.Abort(), Status::kSuccess);
 }
 
@@ -25757,6 +25760,84 @@ TEST(PipelineP3bTest, DistinctAndGroupByPreserveCollateRepresentativeBytes) {
                   s == "XYZ")
           << "got unexpected/lowercased row after demotion: " << s;
     }
+  }
+}
+
+TEST(PipelineP3bTest, RecursiveCteUnionDistinctPreservesUntaggedMixedCase) {
+  const auto ci = static_cast<uint8_t>(Collation::kCaseInsensitive);
+  const auto bin = static_cast<uint8_t>(Collation::kBinary);
+
+  relational_detail::WorkTableIndex idx;
+  EXPECT_TRUE(idx.Insert(Row({Value("x").WithCollation(ci)})));
+  EXPECT_TRUE(idx.Insert(Row({Value("X")})));
+  EXPECT_FALSE(idx.Insert(Row({Value("X").WithCollation(ci)})));
+  EXPECT_FALSE(idx.Insert(Row({Value("X").WithCollation(bin)})));
+  EXPECT_EQ(idx.size(), 2U);
+
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("p3b_c6_p0_7_" + RandomString()));
+  SqlEngine eng(*db);
+  for (const auto& [budget, spill] :
+       {std::pair<size_t, bool>{size_t{64} << 20, false},
+        std::pair<size_t, bool>{size_t{16} << 10, false},
+        std::pair<size_t, bool>{size_t{16} << 10, true}}) {
+    SCOPED_TRACE(std::string("budget=") + std::to_string(budget) +
+                 (spill ? " spill" : " resident"));
+    const TestKnobsGuard guard(budget, spill);
+    TransactionContext ctx = db->BeginContext();
+    const auto collect = [&](const std::string& sql) {
+      auto res = eng.Execute(ctx, sql);
+      EXPECT_TRUE(res.HasValue()) << sql << ": " << eng.LastError();
+      std::vector<std::string> out;
+      if (!res.HasValue()) {
+        return out;
+      }
+      for (const Row& r : res.Value().Collect()) {
+        out.push_back(r[0].IsNull() ? "<null>"
+                                    : std::string(r[0].AsStringView()));
+      }
+      EXPECT_EQ(res.Value().GetStatus(), Status::kSuccess) << sql;
+      std::ranges::sort(out);
+      return out;
+    };
+
+    // Untagged 'X' is distinct from und:ci 'x' (CanonicalDistinctValue).
+    EXPECT_EQ(collect("WITH RECURSIVE r AS ("
+                      "SELECT COLLATE('x', 'und:ci') AS v "
+                      "UNION DISTINCT "
+                      "SELECT 'X' AS v FROM r WHERE v = 'x'"
+                      ") SELECT v FROM r"),
+              (std::vector<std::string>{"X", "x"}));
+
+    // Uniform und:ci collapses and terminates cleanly, keeping display case.
+    EXPECT_EQ(collect("WITH RECURSIVE r AS ("
+                      "SELECT COLLATE('X', 'und:ci') AS v "
+                      "UNION DISTINCT "
+                      "SELECT COLLATE('x', 'und:ci') AS v FROM r WHERE v = 'x'"
+                      ") SELECT v FROM r"),
+              (std::vector<std::string>{"X"}));
+
+    // Nested STRUCT keeps untagged 'X' separate from und:ci 'x'.
+    EXPECT_EQ(collect("WITH RECURSIVE r AS ("
+                      "SELECT STRUCT(COLLATE('x', 'und:ci') AS c) AS v, 0 AS k "
+                      "UNION DISTINCT "
+                      "SELECT STRUCT('X' AS c) AS v, 0 AS k FROM r "
+                      "WHERE v.c = 'x'"
+                      ") SELECT v.c FROM r"),
+              (std::vector<std::string>{"X", "x"}));
+
+    // Multi-round mixed-tag expansion crossing the resident->spill boundary.
+    const auto wide = collect(
+        "WITH RECURSIVE r AS ("
+        "SELECT 0 AS n, COLLATE('x', 'und:ci') AS v "
+        "UNION DISTINCT "
+        "SELECT n + 1, COLLATE('x', 'und:ci') FROM r WHERE n < 250 "
+        "UNION DISTINCT "
+        "SELECT n, 'X' FROM r WHERE n = 0"
+        ") SELECT v FROM r");
+    EXPECT_EQ(wide.size(), 252U);
+
+    EXPECT_EQ(ctx.txn_.Abort(), Status::kSuccess);
   }
 }
 

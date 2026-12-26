@@ -5029,9 +5029,8 @@ struct ReachedRun {
 
 template <typename EmitFn>
 Status MergeCteSpilledCandidates(PipelineContext* ctx, ExternalSorter* cand_s,
-                                 size_t ncols, const std::vector<bool>& ci,
-                                 ReachedRun* reached, int64_t depth,
-                                 relational_detail::Relation* nd,
+                                 size_t ncols, ReachedRun* reached,
+                                 int64_t depth, relational_detail::Relation* nd,
                                  size_t* tbytes, uint64_t* ncnt,
                                  EmitFn&& emit) {
   RETURN_IF_FAIL(cand_s->Finish());
@@ -5045,13 +5044,33 @@ Status MergeCteSpilledCandidates(PipelineContext* ctx, ExternalSorter* cand_s,
     r_valid = got;
     return Status::kSuccess;
   };
+  // Matches ExternalSorter's `{ignore_collation_tags=true,
+  // fold_ci_values=true}` ascending nulls-first key order: each (possibly
+  // nested) VARCHAR folds iff its own tag is `und:ci`, preserving original
+  // display case on emitted rows.
+  const SortKeyOrder base_order(true, true, Collation::kNone);
   auto cmp = [&](const Row& a, const Row& b) {
     for (size_t c = 0; c < ncols; ++c) {
-      const Collation col = (c < ci.size() && ci[c])
-                                ? Collation::kCaseInsensitive
-                                : Collation::kNone;
-      if (const int cm = SortKeyOrder(true, true, col).Compare(a[c], b[c]);
-          cm != 0) {
+      const Value& lv = a[c];
+      const Value& rv = b[c];
+      if (lv.IsNull() || rv.IsNull()) {
+        if (lv.IsNull() != rv.IsNull()) {
+          return lv.IsNull() ? -1 : 1;
+        }
+        continue;
+      }
+      if (lv.type == ValueType::kVarChar && rv.type == ValueType::kVarChar) {
+        if (const int cm = CompareFoldedVarChar(
+                lv.value.varchar_value,
+                CollationOf(lv) == Collation::kCaseInsensitive,
+                rv.value.varchar_value,
+                CollationOf(rv) == Collation::kCaseInsensitive);
+            cm != 0) {
+          return cm;
+        }
+        continue;
+      }
+      if (const int cm = base_order.Compare(lv, rv); cm != 0) {
         return cm;
       }
     }
@@ -5256,23 +5275,6 @@ Status OocRecursiveCteSource::Open(PipelineContext* ctx) {
       delta_cache.ReleaseAll();
       seen_cache.ReleaseAll();
     });
-    std::vector<bool> col_has_ci(wcols, false);
-    auto scan_ci =
-        [&](const relational_detail::Relation& rel) -> StatusOr<bool> {
-      bool promoted = false;
-      RETURN_IF_FAIL(rel.ForEachRow([&](const Row& r) {
-        for (size_t c = 0; c < wcols && c < r.values_.size(); ++c) {
-          if (!col_has_ci[c] && !r.values_[c].IsNull() &&
-              r.values_[c].IsCaseInsensitive()) {
-            col_has_ci[c] = promoted = true;
-          }
-        }
-      }));
-      return promoted;
-    };
-    if (distinct) {
-      RETURN_IF_FAIL(scan_ci(anchor_res).GetStatus());
-    }
     auto make_sorter = [&](bool force_spill) -> StatusOr<SorterPtr> {
       if (wcols > 0 && wcols - 1 > std::numeric_limits<slot_t>::max()) {
         return InvalidArg("sort key column index out of range");
@@ -5281,9 +5283,8 @@ Status OocRecursiveCteSource::Open(PipelineContext* ctx) {
       keys.reserve(wcols);
       for (size_t c = 0; c < wcols; ++c) {
         keys.push_back({.column_index = static_cast<slot_t>(c),
-                        .collation = (c < col_has_ci.size() && col_has_ci[c])
-                                         ? Collation::kCaseInsensitive
-                                         : Collation::kNone});
+                        .ignore_collation_tags = true,
+                        .fold_ci_values = true});
       }
       auto opts = MakeOocSorterOptions(&ctx->spill_store, seen_budget,
                                        &ctx->grant, std::move(keys));
@@ -5541,9 +5542,9 @@ Status OocRecursiveCteSource::Open(PipelineContext* ctx) {
                                 delta.get(), &cur_db, nullptr));
     }
     if (spilled && anchor_sorter != nullptr) {
-      RETURN_IF_FAIL(MergeCteSpilledCandidates(
-          ctx, anchor_sorter.get(), wcols, col_has_ci, &reached, 0, delta.get(),
-          &cur_db, nullptr, emit_row));
+      RETURN_IF_FAIL(MergeCteSpilledCandidates(ctx, anchor_sorter.get(), wcols,
+                                               &reached, 0, delta.get(),
+                                               &cur_db, nullptr, emit_row));
     }
     RETURN_IF_FAIL(delta->FinishSpill());
 
@@ -5562,54 +5563,17 @@ Status OocRecursiveCteSource::Open(PipelineContext* ctx) {
           ctx->txn->execution_runtime());
       next_delta->schema = work_schema;
       SorterPtr cand_sorter;
-      auto promote_ci = [&](const relational_detail::Relation& rel) -> Status {
-        if (!distinct) {
-          return Status::kSuccess;
-        }
-        ASSIGN_OR_RETURN(bool, promoted, scan_ci(rel));
-        if (!promoted) {
-          return Status::kSuccess;
-        }
-        if (cand_sorter != nullptr) {
-          RETURN_IF_FAIL(cand_sorter->Finish());
-          ASSIGN_OR_RETURN(SorterPtr, resorted, make_sorter(false));
-          RETURN_IF_FAIL(ForEachStreamRow(ctx, *cand_sorter, [&](Row&& r) {
-            return resorted->AddRow(std::move(r));
-          }));
-          cand_sorter = std::move(resorted);
-        }
-        if (reached.id != kInvalidSpillSegmentId) {
-          ASSIGN_OR_RETURN(SorterPtr, resort, make_sorter(true));
-          {
-            SpillSegmentReader rdr(&ctx->spill_store, reached.id,
-                                   SpillStore::kBlockSize);
-            RETURN_IF_FAIL(rdr.Open());
-            RowBlockStreamReader stream(&rdr);
-            RETURN_IF_FAIL(ForEachStreamRow(ctx, stream, [&](Row&& r) {
-              return resort->AddRow(std::move(r));
-            }));
-          }
-          ctx->spill_store.DropSegment(reached.id);
-          reached = {};
-          RETURN_IF_FAIL(resort->Finish());
-          ASSIGN_OR_RETURN(SpillSegmentId, new_id,
-                           WriteSorterToSegment(ctx, *resort));
-          reached.id = new_id;
-        }
-        return Status::kSuccess;
-      };
       uint64_t added = 0;
       for (const auto& entry : rec_branches) {
         ASSIGN_OR_RETURN(relational_detail::Relation, branch,
                          entry.call.Invoke(*ctx->txn, parent, nullptr, delta));
-        RETURN_IF_FAIL(promote_ci(branch));
         RETURN_IF_FAIL(ingest_rel(branch, entry.match, true, depth, cand_sorter,
                                   next_delta.get(), &next_db, &added));
       }
       if (spilled && cand_sorter != nullptr) {
         RETURN_IF_FAIL(MergeCteSpilledCandidates(
-            ctx, cand_sorter.get(), wcols, col_has_ci, &reached, depth,
-            next_delta.get(), &next_db, &added, emit_row));
+            ctx, cand_sorter.get(), wcols, &reached, depth, next_delta.get(),
+            &next_db, &added, emit_row));
       }
       RETURN_IF_FAIL(next_delta->FinishSpill());
       if (added == 0 && next_delta->TotalRows() == 0) {

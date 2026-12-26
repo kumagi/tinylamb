@@ -12,7 +12,7 @@
 namespace tinylamb::relational_detail {
 
 // Peer rule matching `CanonicalDistinctValue` / DISTINCT (NaN == NaN, -0 == +0,
-// collated CI VARCHAR folds, NULL == NULL).
+// each VARCHAR folds iff its own tag is `und:ci`, NULL == NULL).
 struct WorkTableRowEqual {
   bool operator()(const Row& left, const Row& right) const;
 };
