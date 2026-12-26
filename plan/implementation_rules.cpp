@@ -1954,6 +1954,13 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
                     : cost_model::PlanCost{.total = cost, .rand_io = cost};
     out.push_back(std::move(alt));
   };
+  const auto scan_uncertainty_mult = [&](bool covering) -> double {
+    if (covering || !filter || card_ov.has_value()) {
+      return 1.0;
+    }
+    const double u_scan = EstimateSingleTableFilterUncertainty(st);
+    return u_scan > 0.0 ? (1.0 + (0.20 * u_scan)) : 1.0;
+  };
   const auto push_bm = [&](std::vector<BitmapIndexRange> br, BitmapCombine comb,
                            double br_rows, double acc) {
     if (!lowering_admission::CanLowerBitmapScan(br.size(), scan_pred)) {
@@ -1997,8 +2004,9 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
         st.Rows() > 0 ? std::clamp(br_rows / ToD(st.Rows()), 0.0, 1.0) : 0.0;
     const double fetch_io =
         br_rows * heap_fetch * (1.0 - (0.5 * std::sqrt(density)));
+    const double u_mult = scan_uncertainty_mult(/*covering=*/false);
     const double cost =
-        std::max(1.0, index_io + sort_cpu + fetch_io + spill_io);
+        std::max(1.0, (index_io + sort_cpu + fetch_io + spill_io) * u_mult);
     Alt alt = MkAlt(fin(std::move(bm), true), cost, br_rows);
     // BitmapScan materializes and sorts all matching RowPositions before
     // emitting rows.
@@ -2006,10 +2014,10 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
     alt.has_startup_cost = true;
     alt.cost_breakdown = {.startup = cost,
                           .total = cost,
-                          .cpu = sort_cpu,
-                          .seq_io = index_io,
-                          .rand_io = fetch_io,
-                          .spill_io = spill_io};
+                          .cpu = sort_cpu * u_mult,
+                          .seq_io = index_io * u_mult,
+                          .rand_io = fetch_io * u_mult,
+                          .spill_io = spill_io * u_mult};
     out.push_back(std::move(alt));
   };
   const bool wants_desc =
@@ -2056,7 +2064,9 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
           covering_pts ? kCoveringIndexCostFactor : heap_fetch;
       const double leaf_io =
           IndexLeafPageIoCost(st, idx, acc_est, ToD(st.Rows()), bloat);
-      push(std::move(p), std::max(1.0, (acc_est * per_row * bloat) + leaf_io),
+      push(std::move(p),
+           std::max(1.0, ((acc_est * per_row * bloat) + leaf_io) *
+                             scan_uncertainty_mult(covering_pts)),
            emit_est, covering_pts);
     }
   };
@@ -2251,10 +2261,12 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
             const double fetch_io =
                 (acc * heap_fetch * IndexClusteringPenalty(st, idx) * bloat) +
                 IndexLeafPageIoCost(st, idx, acc, ToD(st.Rows()), bloat);
-            const double cost = std::max(1.0, seek_cpu + fetch_io);
+            const double u_mult = scan_uncertainty_mult(/*covering=*/false);
+            const double cost = std::max(1.0, (seek_cpu + fetch_io) * u_mult);
             Alt salt = MkAlt(fin(std::move(sp), true), cost, emit_rows);
-            salt.cost_breakdown = {
-                .total = cost, .cpu = seek_cpu, .rand_io = fetch_io};
+            salt.cost_breakdown = {.total = cost,
+                                   .cpu = seek_cpu * u_mult,
+                                   .rand_io = fetch_io * u_mult};
             out.push_back(std::move(salt));
           }
         }
@@ -2353,12 +2365,7 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
           1.0,
           (cost * (cov ? kCoveringIndexCostFactor : 1.0) * bloat) +
               IndexLeafPageIoCost(st, idx, eff_acc, ToD(st.Rows()), bloat));
-      if (!cov && filter && !card_ov.has_value()) {
-        const double u_scan = EstimateSingleTableFilterUncertainty(st);
-        if (u_scan > 0.0) {
-          cost *= 1.0 + (0.20 * u_scan);
-        }
-      }
+      cost *= scan_uncertainty_mult(cov);
       const double rows = card_ov.value_or(ToD(p->GetStats().Rows()));
       push(std::move(p), cost, rows, cov);
     }
@@ -7348,16 +7355,97 @@ double EstimateSideUncertainty(const Memo* memo, GroupId gid, const BP& side,
     }
   }
   // Multi-table groups without an applicable LpBound (outer joins, non-equi,
-  // above aggregates, stale layout, or unprimed cache) retain a conservative
-  // depth/staleness uncertainty floor instead of falsely reporting u = 0.
+  // above aggregates, stale layout, or unprimed cache) retain a bounded,
+  // logarithmic depth/staleness floor (0.20 at depth 1, capped at 0.60 for
+  // fresh stats) attenuated when CE feedback covers the group.
   const double join_depth = ToD(mg.relations.size() - 1);
-  double u = std::clamp(0.20 * join_depth, 0.0, 1.0);
+  double u = std::clamp(0.20 * std::log2(1.0 + join_depth), 0.0, 0.60);
   if (any_unmeasured) {
-    u = std::max(u, 0.5) + (0.15 * std::max(0.0, join_depth - 1.0));
+    u = std::max(u, 0.5) + std::clamp(0.15 * std::log2(join_depth), 0.0, 0.35);
   }
   if (max_staleness > 0.25) {
     u += std::clamp(0.25 * std::log2(1.0 + max_staleness), 0.0, 0.5);
   }
+  double cefb_scale = 1.0;
+  if (ctx->cardinality_oracle &&
+      ctx->cardinality_oracle(mg.relations).has_value()) {
+    cefb_scale = 0.25;
+  } else if (ctx->ce_feedback != nullptr && !mg.sample_barrier &&
+             (ctx->ce_feedback->Size() > 0 ||
+              ctx->ce_feedback->TemplateSize() > 0)) {
+    std::vector<feedback::RelationInstance> instances;
+    instances.reserve(mg.relations.size());
+    bool all_tables = true;
+    for (const std::string& rel : mg.relations) {
+      const auto tit = ctx->tables.find(rel);
+      if (tit == ctx->tables.end() || tit->second == nullptr) {
+        all_tables = false;
+        break;
+      }
+      instances.push_back(feedback::RelationInstance{
+          .alias = rel,
+          .physical_table = std::string(tit->second->GetSchema().Name()),
+          .layout_generation = tit->second->LayoutGeneration(),
+      });
+    }
+    if (all_tables) {
+      auto probe_cefb = [&](LO op, const Exprs& preds) {
+        Exprs conjs;
+        for (const Expr& p : preds) {
+          if (!p) {
+            continue;
+          }
+          for (const Expr& conj : SplitConjuncts(p)) {
+            if (conj) {
+              conjs.push_back(conj);
+            }
+          }
+        }
+        if (cefb_scale > 0.25 && ctx->ce_feedback->Size() > 0) {
+          if (const auto key = feedback::BuildCanonicalFeedbackKey(
+                  static_cast<uint8_t>(op), instances, conjs);
+              key.has_value()) {
+            if (const auto obs = ctx->ce_feedback->Lookup(*key);
+                obs.has_value() && std::isfinite(obs->observed_rows) &&
+                obs->observed_rows >= 0.0) {
+              cefb_scale = 0.25;
+              return;
+            }
+          }
+        }
+        if (cefb_scale > 0.50 && ctx->ce_feedback->TemplateSize() > 0) {
+          if (const auto tkey = feedback::BuildTemplateFeedbackKey(
+                  static_cast<uint8_t>(op), instances, conjs);
+              tkey.has_value()) {
+            if (const auto mult =
+                    ctx->ce_feedback->LookupTemplateMultiplier(*tkey);
+                mult.has_value() && std::isfinite(*mult) && *mult > 0.0) {
+              cefb_scale = 0.50;
+            }
+          }
+        }
+      };
+      const bool base_card = mg.HasBaseCardinality();
+      for (const LE& e : mg.expressions) {
+        if (cefb_scale <= 0.25) {
+          break;
+        }
+        if (e.operation == LO::kJoin && base_card && e.join_type == 0) {
+          probe_cefb(LO::kJoin, memo->ConjunctsWithin(mg.rel_bits));
+        } else if (e.operation == LO::kSelection && mg.tag != "having" &&
+                   mg.tag != "qualify") {
+          probe_cefb(LO::kSelection,
+                     e.predicate.has_value() ? Exprs{*e.predicate} : Exprs{});
+        } else if (e.operation == LO::kOuterJoin ||
+                   e.operation == LO::kSemiJoin ||
+                   e.operation == LO::kAntiJoin) {
+          probe_cefb(e.operation,
+                     e.predicate.has_value() ? Exprs{*e.predicate} : Exprs{});
+        }
+      }
+    }
+  }
+  u *= cefb_scale;
   return std::clamp(u, 0.0, 1.5);
 }
 

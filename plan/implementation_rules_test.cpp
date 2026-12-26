@@ -12212,5 +12212,205 @@ TEST_F(ImplementationRulesTest,
       agg_alt(hj_hyb, "id", AggregationType::kCount, col("tag")).local_cost);
 }
 
+TEST_F(ImplementationRulesTest,
+       ScanUncertaintyIsSymmetricAndDepthPenaltyIsBoundedAndAttenuated) {
+  const std::string sfx = RandomString(8);
+  TransactionContext tx = db_->BeginContext();
+  const std::string tname = "cp14_t_" + sfx;
+  const Schema sc(
+      tname, {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64),
+              Column("pad", ValueType::kInt64)});
+  ASSERT_SUCCESS(db_->CreateTable(tx, sc).GetStatus());
+  ASSERT_SUCCESS(db_->CreateIndex(tx, tname, IndexSchema("idx_a_" + sfx, {0})));
+  ASSERT_SUCCESS(db_->CreateIndex(tx, tname, IndexSchema("idx_b_" + sfx, {1})));
+  ASSERT_SUCCESS(
+      db_->CreateIndex(tx, tname, IndexSchema("idx_ab_" + sfx, {0, 1})));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, tx.GetTable(tname));
+
+  auto mk_st = [&](bool measured, uint64_t mods) {
+    auto ts = std::make_shared<TableStatistics>(sc);
+    ts->Assign(10000,
+               {ColumnStats::FromRawParts(ValueType::kInt64, 10000, 0, 4, {},
+                                          {}, {}, {}, 0.0, 0.0, 2500.0, 8.0, 0,
+                                          measured, measured),
+                ColumnStats::FromRawParts(ValueType::kInt64, 10000, 0, 1000, {},
+                                          {}, {}, {}, 0.0, 0.0, 10.0, 8.0, 0,
+                                          measured, measured),
+                ColumnStats::FromRawParts(ValueType::kInt64, 10000, 0, 10000,
+                                          {}, {}, {}, {}, 0.0, 0.0, 1.0, 8.0, 0,
+                                          measured, measured)},
+               1, measured);
+    ts->SetModificationCount(mods);
+    return ts;
+  };
+  const auto st_fresh = mk_st(true, 0);
+  const auto st_stale = mk_st(true, 50000);
+
+  // BitmapScan AND (`a = 1 AND b = 7`) and IndexSkipScan (`b = 7`) both get
+  // the same uncertainty scaling when stats are stale, and drop it under
+  // `cardinality_override`.
+  auto find_bm_cost = [&](const std::shared_ptr<TableStatistics>& st,
+                          std::optional<double> ov) {
+    const Expression pred = BinaryExpressionExp(
+        BinaryExpressionExp(ColumnValueExp(ColumnName(tname, "a")),
+                            BinaryOperation::kEquals,
+                            ConstantValueExp(Value(int64_t{1}))),
+        BinaryOperation::kAnd,
+        BinaryExpressionExp(ColumnValueExp(ColumnName(tname, "b")),
+                            BinaryOperation::kEquals,
+                            ConstantValueExp(Value(int64_t{7}))));
+    Memo memo;
+    const GroupId g = memo.Build({tname}, {{pred, {tname}}});
+    RuleContext rctx;
+    rctx.tables = {{tname, tbl}};
+    rctx.statistics = {{tname, st}};
+    rctx.effective_dop = 1;
+    rctx.cardinality_override = ov;
+    for (const auto& alt : FindRule("scan").Apply(
+             memo, g, memo.Get(g).expressions[0], {}, {}, rctx)) {
+      if (LeafScanKind(alt.plan.get()) == PlanKind::kBitmapScan) {
+        return alt.local_cost;
+      }
+    }
+    return -1.0;
+  };
+  const double bm_fresh = find_bm_cost(st_fresh, std::nullopt);
+  const double bm_stale = find_bm_cost(st_stale, std::nullopt);
+  ASSERT_GT(bm_fresh, 0.0);
+  EXPECT_GT(bm_stale, bm_fresh);
+  EXPECT_DOUBLE_EQ(find_bm_cost(st_stale, 10.0), find_bm_cost(st_fresh, 10.0));
+
+  auto find_skip_cost = [&](const std::shared_ptr<TableStatistics>& st,
+                            std::optional<double> ov) {
+    const Expression pred = BinaryExpressionExp(
+        ColumnValueExp(ColumnName(tname, "b")), BinaryOperation::kEquals,
+        ConstantValueExp(Value(int64_t{7})));
+    Memo memo;
+    const GroupId g = memo.Build({tname}, {{pred, {tname}}});
+    RuleContext rctx;
+    rctx.tables = {{tname, tbl}};
+    rctx.statistics = {{tname, st}};
+    rctx.effective_dop = 1;
+    rctx.cardinality_override = ov;
+    for (const auto& alt : FindRule("scan").Apply(
+             memo, g, memo.Get(g).expressions[0], {}, {}, rctx)) {
+      const PlanBase* p = alt.plan.get();
+      while (p != nullptr && p->PlanChildren().size() == 1 &&
+             p->NodeKind() != PlanKind::kIndexScan) {
+        p = p->PlanChildren().front();
+      }
+      if (p != nullptr && p->NodeKind() == PlanKind::kIndexScan &&
+          static_cast<const IndexScanPlan*>(p)->SkipPrefixCols() > 0) {
+        return alt.local_cost;
+      }
+    }
+    return -1.0;
+  };
+  const double skip_fresh = find_skip_cost(st_fresh, std::nullopt);
+  const double skip_stale = find_skip_cost(st_stale, std::nullopt);
+  ASSERT_GT(skip_fresh, 0.0);
+  EXPECT_GT(skip_stale, skip_fresh);
+  EXPECT_DOUBLE_EQ(find_skip_cost(st_stale, 10.0),
+                   find_skip_cost(st_fresh, 10.0));
+
+  // CE-FB attenuation and bounded depth cap in EstimateSideUncertainty.
+  const std::string t2 = "cp14_t2_" + sfx;
+  const Schema sc2(t2, {Column("a", ValueType::kInt64)});
+  ASSERT_SUCCESS(db_->CreateTable(tx, sc2).GetStatus());
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl2, tx.GetTable(t2));
+  auto s1 = std::make_shared<TableStatistics>(sc);
+  s1->Assign(900,
+             {ColumnStats::FromRawParts(ValueType::kInt64, 900, 0, 900, {}, {},
+                                        {}, {}, 0.0),
+              ColumnStats::FromRawParts(ValueType::kInt64, 900, 0, 900, {}, {},
+                                        {}, {}, 0.0),
+              ColumnStats::FromRawParts(ValueType::kInt64, 900, 0, 900, {}, {},
+                                        {}, {}, 0.0)},
+             1, true);
+  auto s2 = std::make_shared<TableStatistics>(sc2);
+  s2->Assign(900,
+             {ColumnStats::FromRawParts(ValueType::kInt64, 900, 0, 900, {}, {},
+                                        {}, {}, 0.0)},
+             1, true);
+  const Expression eq = MakeEq(tname, "a", t2, "a");
+  auto pj = std::make_shared<ProductPlan>(
+      std::make_shared<FullScanPlan>(*tbl, *s1),
+      std::vector<ColumnName>{ColumnName(tname, "a")},
+      std::make_shared<FullScanPlan>(*tbl2, *s2),
+      std::vector<ColumnName>{ColumnName(t2, "a")}, HashJoinMode::kInMemory,
+      JoinKind::kInner, 900);
+  Memo memo;
+  const GroupId gj = memo.Build({tname, t2}, {{eq, {tname, t2}}});
+  const GroupId ga = memo.EnsureDerivedGroup({tname, t2}, "agg");
+  LogicalExpression ale{
+      .operation = LogicalOperator::kAggregation,
+      .children = {gj},
+      .target_list = {
+          NamedExpression("a", ColumnValueExp(ColumnName(tname, "a"))),
+          NamedExpression("c",
+                          AggregateExpressionExp(
+                              AggregationType::kCount,
+                              ColumnValueExp(ColumnName(tname, "b")), false))},
+      .grouping_sets = {ColumnValueExp(ColumnName(tname, "a"))}};
+  RuleContext rctx;
+  rctx.tables = {{tname, tbl}, {t2, tbl2}};
+  rctx.statistics = {{tname, s1}, {t2, s2}};
+  rctx.effective_dop = 1;
+  rctx.operator_memory_budget_bytes = size_t{64} << 10;
+  const double c_no_fb =
+      FindRule("aggregation")
+          .Apply(memo, ga, ale,
+                 {BestPlan{.plan = pj, .estimated_rows = 900.0, .group = gj}},
+                 {}, rctx)[0]
+          .local_cost;
+
+  feedback::CeFeedbackCache fb;
+  const std::vector<feedback::RelationInstance> insts{
+      {.alias = tname,
+       .physical_table = tname,
+       .layout_generation = tbl->LayoutGeneration()},
+      {.alias = t2,
+       .physical_table = t2,
+       .layout_generation = tbl2->LayoutGeneration()}};
+  const std::vector<Expression> eq_conjs{eq};
+  const auto fkey = feedback::BuildCanonicalFeedbackKey(
+      static_cast<uint8_t>(LogicalOperator::kJoin), insts, eq_conjs);
+  ASSERT_TRUE(fkey.has_value());
+  fb.Record(*fkey, 900.0, 900.0);
+  RuleContext fb_ctx = rctx;
+  fb_ctx.ce_feedback = &fb;
+  const double c_with_fb =
+      FindRule("aggregation")
+          .Apply(memo, ga, ale,
+                 {BestPlan{.plan = pj, .estimated_rows = 900.0, .group = gj}},
+                 {}, fb_ctx)[0]
+          .local_cost;
+  EXPECT_LT(c_with_fb, c_no_fb);
+
+  // Depth penalty caps at 0.60 for fresh stats (8 rels == 12 rels).
+  auto deep_agg_cost = [&](size_t nrels) {
+    std::vector<std::string> rels{tname, t2};
+    RuleContext dctx = rctx;
+    for (size_t i = 2; i < nrels; ++i) {
+      const std::string rn = "cp14_d_" + std::to_string(i);
+      rels.push_back(rn);
+      dctx.statistics[rn] = s2;
+    }
+    Memo dm;
+    const GroupId dg = dm.Build(rels);
+    const GroupId dga = dm.EnsureDerivedGroup(rels, "agg");
+    LogicalExpression dle = ale;
+    dle.children = {dg};
+    return FindRule("aggregation")
+        .Apply(dm, dga, dle,
+               {BestPlan{.plan = pj, .estimated_rows = 900.0, .group = dg}}, {},
+               dctx)[0]
+        .local_cost;
+  };
+  EXPECT_DOUBLE_EQ(deep_agg_cost(8), deep_agg_cost(12));
+
+  ASSERT_SUCCESS(tx.Abort());
+}
+
 }  // namespace
 }  // namespace tinylamb
