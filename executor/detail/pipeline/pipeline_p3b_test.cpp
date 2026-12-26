@@ -1274,7 +1274,10 @@ TEST(PipelineP3bTest, OocGroupAggStructKeysAndAggregatesCanonicalUnderSpill) {
       k3_cnt = r[1].AsInt64();
       EXPECT_EQ(r[3].StructFields()[0].second.AsInt64(), 10);
       EXPECT_EQ(r[4].StructFields()[0].second.AsInt64(), 12);
-    } else if (tag.AsStringView() == "alpha" && score.AsDouble() == 0.0) {
+    } else if ((tag.AsStringView() == "Alpha" ||
+                tag.AsStringView() == "alpha") &&
+               CollationOf(tag) == Collation::kCaseInsensitive &&
+               score.AsDouble() == 0.0) {
       EXPECT_FALSE(std::signbit(score.AsDouble()));
       k1_cnt = r[1].AsInt64();
       EXPECT_EQ(r[3].StructFields()[0].second.AsInt64(), 10);
@@ -1324,7 +1327,8 @@ TEST(PipelineP3bTest, OocGroupAggStructKeysAndAggregatesCanonicalUnderSpill) {
     const auto& nested = r[0].StructFields()[0].second.StructFields();
     const Value& tag = nested[0].second;
     if (!tag.IsNull() &&
-        (tag.AsStringView() == "alpha" || tag.AsStringView() == "Beta")) {
+        (tag.AsStringView() == "Alpha" || tag.AsStringView() == "alpha" ||
+         tag.AsStringView() == "Beta")) {
       EXPECT_EQ(r[1].AsInt64(), 6);
     } else {
       EXPECT_EQ(r[1].AsInt64(), 3);

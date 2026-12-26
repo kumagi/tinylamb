@@ -535,4 +535,24 @@ TEST(CollationPropertyTest, KeyCanonicalizesBinaryAndAvoidsColTagCollision) {
   EXPECT_NE(ord_col.Key(), unord_coll_eq.Key());
 }
 
+TEST(CollationPropertyTest, ProjectionCalcSchemaPropagatesCollateExpression) {
+  const Plan leaf = std::make_shared<ProjectionPlan>(
+      Leaf(), std::vector<NamedExpression>{
+                  NamedExpression("ci_col", Collate(NameKey(), "und:ci")),
+                  NamedExpression("bin_col", Collate(NameKey(), "binary")),
+                  NamedExpression("plain_col", NameKey())});
+
+  const Schema& out = leaf->GetSchema();
+
+  ASSERT_EQ(out.ColumnCount(), 3U);
+  EXPECT_EQ(out.GetColumn(0).Type(), ValueType::kVarChar);
+  EXPECT_EQ(static_cast<Collation>(out.GetColumn(0).GetCollation()),
+            Collation::kCaseInsensitive);
+  EXPECT_EQ(out.GetColumn(1).Type(), ValueType::kVarChar);
+  EXPECT_EQ(static_cast<Collation>(out.GetColumn(1).GetCollation()),
+            Collation::kBinary);
+  EXPECT_EQ(static_cast<Collation>(out.GetColumn(2).GetCollation()),
+            Collation::kNone);
+}
+
 }  // namespace tinylamb::cascades

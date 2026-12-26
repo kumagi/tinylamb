@@ -113,9 +113,9 @@ uint64_t HashGroupKeyForPartition(const Row& key) noexcept {
       if (!v.IsJson() && CollationOf(v) == Collation::kNone) {
         return HashBytes64(v.value.varchar_value);
       }
-      return std::hash<Value>{}(v);
+      return std::hash<Value>{}(relational_detail::CanonicalDistinctValue(v));
     default:
-      return std::hash<Value>{}(v);
+      return std::hash<Value>{}(relational_detail::CanonicalDistinctValue(v));
   }
 }
 
@@ -816,13 +816,80 @@ std::optional<slot_t> ResolveColumnSlot(const Expression& expr,
   return std::nullopt;
 }
 
+[[nodiscard]] bool ValueNeedsCasePreservation(const Value& v,
+                                              size_t depth = 0) noexcept {
+  if (v.IsNull() || depth >= Value::kMaxArrayNestingDepth) {
+    return false;
+  }
+  if (v.type == VT::kVarChar) {
+    if (v.IsJson() || CollationOf(v) != Collation::kCaseInsensitive) {
+      return false;
+    }
+    return std::ranges::any_of(v.value.varchar_value, [](char c) noexcept {
+      const auto uc = static_cast<unsigned char>(c);
+      return (uc >= 'A' && uc <= 'Z') || uc >= 0x80U;
+    });
+  }
+  if (v.type == VT::kStruct) {
+    return std::ranges::any_of(v.StructFields(), [depth](const auto& kv) {
+      return ValueNeedsCasePreservation(kv.second, depth + 1);
+    });
+  }
+  if (v.type == VT::kArray) {
+    return std::ranges::any_of(v.ArrayElements(), [depth](const Value& elem) {
+      return ValueNeedsCasePreservation(elem, depth + 1);
+    });
+  }
+  return false;
+}
+
+[[nodiscard]] Value CanonicalDisplayValue(const Value& v, size_t depth = 0) {
+  if (v.IsNull() || depth >= Value::kMaxArrayNestingDepth) {
+    return v;
+  }
+  if (v.type == VT::kDouble) {
+    const double d = v.value.double_value;
+    if (std::isnan(d)) {
+      return Value(std::numeric_limits<double>::quiet_NaN());
+    }
+    if (d == 0.0) {
+      return Value(0.0);
+    }
+    return v;
+  }
+  if (v.type == VT::kStruct) {
+    const auto& fields = v.StructFields();
+    std::vector<std::pair<std::string, Value>> out_fields;
+    out_fields.reserve(fields.size());
+    for (const auto& [name, field] : fields) {
+      out_fields.emplace_back(name, CanonicalDisplayValue(field, depth + 1));
+    }
+    return Value::Struct(std::move(out_fields));
+  }
+  if (v.type == VT::kArray) {
+    const auto& elems = v.ArrayElements();
+    std::vector<Value> out_elems;
+    out_elems.reserve(elems.size());
+    for (const Value& elem : elems) {
+      out_elems.push_back(CanonicalDisplayValue(elem, depth + 1));
+    }
+    return Value::Array(std::move(out_elems), v.ArrayElementSqlType());
+  }
+  return v;
+}
+
 Status ExtractCanonicalKeysImpl(
     const Row& row, const Schema& schema,
     const std::vector<Expression>& group_keys,
     const std::vector<std::optional<slot_t>>& group_key_slots,
-    Row* canonical_out) {
+    Row* canonical_out, Row* display_out = nullptr,
+    bool* has_display_diff_out = nullptr) {
   canonical_out->values_.clear();
   canonical_out->values_.reserve(group_keys.size());
+  bool has_diff = false;
+  if (display_out != nullptr) {
+    display_out->values_.clear();
+  }
   for (size_t i = 0; i < group_keys.size(); ++i) {
     Value v;
     const std::optional<slot_t> key_slot = group_key_slots[i];
@@ -833,7 +900,26 @@ Status ExtractCanonicalKeysImpl(
                        EvalRowExpression(group_keys[i], schema, row));
       v = std::move(eval_val);
     }
-    canonical_out->values_.push_back(CanonicalGroupAggValue(v));
+    const bool keep_orig =
+        display_out != nullptr && ValueNeedsCasePreservation(v);
+    Value canon = CanonicalGroupAggValue(v);
+    if (display_out != nullptr) {
+      if (keep_orig && !has_diff) {
+        has_diff = true;
+        display_out->values_.reserve(group_keys.size());
+        for (size_t j = 0; j < i; ++j) {
+          display_out->values_.push_back(canonical_out->values_[j]);
+        }
+      }
+      if (has_diff) {
+        display_out->values_.push_back(keep_orig ? CanonicalDisplayValue(v)
+                                                 : canon);
+      }
+    }
+    canonical_out->values_.push_back(std::move(canon));
+  }
+  if (has_display_diff_out != nullptr) {
+    *has_display_diff_out = has_diff;
   }
   return Status::kSuccess;
 }
@@ -898,7 +984,7 @@ bool WouldExceedGroupBudget(size_t group_count, size_t mem_bytes,
 StatusOr<Row> PackAggTableGroup(
     PipelineGroupTable* table, size_t g,
     const std::vector<const AggregateExpression*>& aggs, std::string* blob) {
-  const Row& key = table->Key(g);
+  const Row& key = table->DisplayKey(g);
   std::vector<Value> packed;
   packed.reserve(key.values_.size() + aggs.size());
   for (const Value& kv : key.values_) {
@@ -1756,7 +1842,7 @@ Status EvalDistinctChild(const Expression& child, std::optional<slot_t> slot,
 StatusOr<Row> FinishGroup(PipelineGroupTable& table, size_t group,
                           std::span<const AggregateExpression* const> outputs,
                           std::span<const size_t> slots) {
-  const Row& key = table.Key(group);
+  const Row& key = table.DisplayKey(group);
   std::vector<Value> values;
   values.reserve(key.values_.size() + outputs.size());
   for (const Value& value : key.values_) {
@@ -2260,12 +2346,16 @@ class
         if (leaf_grant_cache_) leaf_grant_cache_->ReleaseAll();
       });
       bool fallback_to_skew = false;
-      auto account_new_group = [&](const Row& key_row) -> Status {
+      auto account_new_group = [&](const Row& key_row,
+                                   const Row* display_row = nullptr) -> Status {
         if (!leaf_grant_cache_.has_value()) {
           return Status::kSuccess;
         }
+        const size_t display_extra =
+            display_row != nullptr ? EstimateRowMemoryBytes(*display_row) + 64
+                                   : 0;
         const size_t group_cost = EstimateAggGroupCost(
-            EstimateRowMemoryBytes(key_row), aggregates_, 64);
+            EstimateRowMemoryBytes(key_row) + display_extra, aggregates_, 64);
         if (!leaf_grant_cache_->Reserve(group_cost)) {
           fallback_to_skew = true;
           return StatusError(
@@ -2293,7 +2383,10 @@ class
                     table.get(), packed, &gid,
                     has_distinct_state_agg_ ? &distinct_before : nullptr));
                 if (table->size() > before) {
-                  RETURN_IF_FAIL(account_new_group(table->Key(gid)));
+                  RETURN_IF_FAIL(account_new_group(table->Key(gid),
+                                                   table->HasDisplayKey(gid)
+                                                       ? &table->DisplayKey(gid)
+                                                       : nullptr));
                 }
                 if (has_distinct_state_agg_ && leaf_grant_cache_.has_value()) {
                   const size_t distinct_after =
@@ -2318,11 +2411,20 @@ class
             if ((read_iter++ & 4095U) == 0) {
               RETURN_IF_FAIL(CheckOocCancel(ctx));
             }
-            ASSIGN_OR_RETURN(Row, key, ExtractKeyFromRaw(raw));
+            Row key;
+            Row display;
+            bool has_display = false;
+            RETURN_IF_FAIL(ExtractCanonicalKeysImpl(
+                raw, input_schema_, group_keys_, group_key_slots_, &key,
+                &display, &has_display));
             const size_t before = table->size();
-            ASSIGN_OR_RETURN(size_t, gid, table->FindOrCreate(key.values_));
+            ASSIGN_OR_RETURN(
+                size_t, gid,
+                table->FindOrCreateWithDisplay(
+                    key.values_, has_display ? &display.values_ : nullptr));
             if (table->size() > before) {
-              RETURN_IF_FAIL(account_new_group(key));
+              RETURN_IF_FAIL(
+                  account_new_group(key, has_display ? &display : nullptr));
             }
             return table->Accumulate(gid, raw);
           });
@@ -2500,11 +2602,28 @@ class
     }
     std::vector<Value> key_vals;
     key_vals.reserve(gcnt);
+    std::vector<Value> display_vals;
+    bool has_display = false;
     for (size_t i = 0; i < gcnt; ++i) {
-      key_vals.push_back(CanonicalGroupAggValue(packed[i]));
+      const Value& raw_val = packed[i];
+      const bool keep_orig = ValueNeedsCasePreservation(raw_val);
+      Value canon = CanonicalGroupAggValue(raw_val);
+      if (keep_orig && !has_display) {
+        has_display = true;
+        display_vals.reserve(gcnt);
+        for (size_t j = 0; j < i; ++j) {
+          display_vals.push_back(key_vals[j]);
+        }
+      }
+      if (has_display) {
+        display_vals.push_back(keep_orig ? CanonicalDisplayValue(raw_val)
+                                         : canon);
+      }
+      key_vals.push_back(std::move(canon));
     }
     ASSIGN_OR_RETURN(size_t, gid,
-                     table->FindOrCreate(Row(std::move(key_vals))));
+                     table->FindOrCreateWithDisplay(
+                         key_vals, has_display ? &display_vals : nullptr));
     if (out_gid != nullptr) {
       *out_gid = gid;
     }
@@ -2679,7 +2798,7 @@ class
     return AdvanceSorterHead(
         &st->distinct_sorter, &st->distinct_head_row, &st->distinct_head_key,
         &st->distinct_has_head, &st->distinct_needs_advance,
-        group_keys_.size() + 2, /*key_offset=*/0,
+        2 * group_keys_.size() + 2, /*key_offset=*/0,
         /*resize_to_key_offset=*/false,
         "multi-distinct grouped distinct row width mismatch");
   }
@@ -2721,6 +2840,7 @@ class
       }
       if (!st->has_active_group) {
         const Row* min_key = nullptr;
+        bool from_distinct = false;
         if (st->non_distinct_has_head) {
           min_key = &st->non_distinct_head_key;
         }
@@ -2728,6 +2848,7 @@ class
             (min_key == nullptr ||
              CompareCanonicalGroupKeys(st->distinct_head_key, *min_key) < 0)) {
           min_key = &st->distinct_head_key;
+          from_distinct = true;
         }
         if (min_key == nullptr) {
           multi_distinct_grouped_.reset();
@@ -2737,7 +2858,34 @@ class
         auto table = std::make_unique<PipelineGroupTable>(&input_schema_,
                                                           &st->table_aggs);
         Row cur_key = *min_key;
-        ASSIGN_OR_RETURN(size_t, gid, table->FindOrCreate(cur_key.values_));
+        Row display_key;
+        bool has_display = false;
+        if (from_distinct) {
+          const size_t disp_off = gcnt + 2;
+          for (size_t i = 0; i < gcnt; ++i) {
+            if (ValueNeedsCasePreservation(
+                    st->distinct_head_row[disp_off + i])) {
+              has_display = true;
+              break;
+            }
+          }
+          if (has_display) {
+            display_key.values_.assign(
+                st->distinct_head_row.values_.begin() +
+                    static_cast<ptrdiff_t>(disp_off),
+                st->distinct_head_row.values_.begin() +
+                    static_cast<ptrdiff_t>(disp_off + gcnt));
+          }
+        } else {
+          Row tmp_canon;
+          RETURN_IF_FAIL(ExtractCanonicalKeysImpl(
+              st->non_distinct_head_row, input_schema_, group_keys_,
+              group_key_slots_, &tmp_canon, &display_key, &has_display));
+        }
+        ASSIGN_OR_RETURN(
+            size_t, gid,
+            table->FindOrCreateWithDisplay(
+                cur_key.values_, has_display ? &display_key.values_ : nullptr));
         (void)gid;
         st->active_key = std::move(cur_key);
         st->active_table = std::move(table);
@@ -3164,7 +3312,13 @@ class
             state->non_distinct_sorter = std::move(nd_sorter);
           }
           first_row = false;
-          ASSIGN_OR_RETURN(Row, key, ExtractKeyFromRaw(raw));
+          Row key;
+          Row display;
+          bool has_display = false;
+          RETURN_IF_FAIL(ExtractCanonicalKeysImpl(
+              raw, input_schema_, group_keys_, group_key_slots_, &key, &display,
+              &has_display));
+          const Row& disp_src = has_display ? display : key;
           for (size_t d = 0; d < distinct_groups.size(); ++d) {
             const DistinctChildGroup& dg = distinct_groups[d];
             // When there is no non-distinct sorter, keep NULL distinct values
@@ -3184,13 +3338,16 @@ class
               state->distinct_sorter = std::move(ds);
             }
             Row tagged;
-            tagged.values_.reserve(gcnt + 2);
+            tagged.values_.reserve(2 * gcnt + 2);
             for (const Value& kv : key.values_) {
               tagged.values_.push_back(kv);
             }
             tagged.values_.push_back(Value(static_cast<int64_t>(d)));
             tagged.values_.push_back(dv.IsNull() ? Value()
                                                  : CanonicalGroupAggValue(dv));
+            for (const Value& dk : disp_src.values_) {
+              tagged.values_.push_back(dk);
+            }
             RETURN_IF_FAIL(state->distinct_sorter->AddRow(std::move(tagged)));
           }
           if (non_distinct_count > 0) {
@@ -3271,6 +3428,25 @@ class
     return Status::kSuccess;
   }
 
+  [[nodiscard]] StatusOr<Row> PrependCanonicalPartialKeys(Row&& r) const {
+    const size_t gcnt = group_keys_.size();
+    if (r.Count() < gcnt || !ValidPartialWidth(r.Count() - gcnt)) {
+      return StatusError(SC::kCorrupt, "corrupt packed partial aggregate row");
+    }
+    if (gcnt == 0) {
+      return std::move(r);
+    }
+    Row out;
+    out.values_.reserve(gcnt + r.Count());
+    for (size_t i = 0; i < gcnt; ++i) {
+      out.values_.push_back(CanonicalGroupAggValue(r[i]));
+    }
+    for (Value& v : r.values_) {
+      out.values_.push_back(std::move(v));
+    }
+    return out;
+  }
+
   Status StartSkewLeafRange(PipelineContext* ctx, size_t begin, size_t end) {
     if (leaf_grant_cache_.has_value()) {
       leaf_grant_cache_->ReleaseAll();
@@ -3282,13 +3458,15 @@ class
                        "partial aggregate key column index out of range"));
     size_t skew_iter = 0;
     for (size_t li = begin; li < end; ++li) {
-      RETURN_IF_FAIL(ForEachLeafRow(store_, leaves_.leaves[li], ctx,
-                                    [&](Row&& r) -> Status {
-                                      if ((skew_iter++ & 4095U) == 0) {
-                                        RETURN_IF_FAIL(CheckOocCancel(ctx));
-                                      }
-                                      return local_sorter->AddRow(std::move(r));
-                                    }));
+      RETURN_IF_FAIL(ForEachLeafRow(
+          store_, leaves_.leaves[li], ctx, [&](Row&& r) -> Status {
+            if ((skew_iter++ & 4095U) == 0) {
+              RETURN_IF_FAIL(CheckOocCancel(ctx));
+            }
+            ASSIGN_OR_RETURN(Row, keyed,
+                             PrependCanonicalPartialKeys(std::move(r)));
+            return local_sorter->AddRow(std::move(keyed));
+          }));
     }
     RETURN_IF_FAIL(local_sorter->Finish());
     skew_raw_width_ = input_schema_.ColumnCount();
@@ -3328,7 +3506,8 @@ class
         if ((skew_iter++ & 4095U) == 0) {
           RETURN_IF_FAIL(CheckOocCancel(ctx));
         }
-        return local_sorter->AddRow(std::move(r));
+        ASSIGN_OR_RETURN(Row, keyed, PrependCanonicalPartialKeys(std::move(r)));
+        return local_sorter->AddRow(std::move(keyed));
       }));
       RETURN_IF_FAIL(local_sorter->Finish());
     } else {
@@ -3376,9 +3555,11 @@ class
       }
 
       const size_t total_columns = sorted_row.Count();
-      if (key_start > total_columns || gcnt > total_columns - key_start ||
-          (partial_mode_ ? !ValidPartialWidth(total_columns - gcnt)
-                         : total_columns - key_start - gcnt !=
+      if (partial_mode_ ? (total_columns < 2 * gcnt ||
+                           !ValidPartialWidth(total_columns - 2 * gcnt))
+                        : (key_start > total_columns ||
+                           gcnt > total_columns - key_start ||
+                           total_columns - key_start - gcnt !=
                                static_cast<size_t>(single_cd))) {
         return StatusError(SC::kCorrupt,
                            "skew aggregate spill row width mismatch");
@@ -3418,14 +3599,41 @@ class
         // count_ == 0).
         skew_table_ = std::make_unique<PipelineGroupTable>(
             &input_schema_, single_cd ? &skew_table_aggregates_ : &aggregates_);
+        Row display_key;
+        bool has_display = false;
+        if (partial_mode_) {
+          for (size_t i = 0; i < gcnt; ++i) {
+            if (ValueNeedsCasePreservation(sorted_row[gcnt + i])) {
+              has_display = true;
+              break;
+            }
+          }
+          if (has_display) {
+            display_key.values_.assign(
+                sorted_row.values_.begin() + static_cast<ptrdiff_t>(gcnt),
+                sorted_row.values_.begin() + static_cast<ptrdiff_t>(2 * gcnt));
+          }
+        } else {
+          Row tmp_canon;
+          RETURN_IF_FAIL(ExtractCanonicalKeysImpl(
+              sorted_row, input_schema_, group_keys_, group_key_slots_,
+              &tmp_canon, &display_key, &has_display));
+        }
         ASSIGN_OR_RETURN(size_t, gid,
-                         skew_table_->FindOrCreate(active_skew_key_));
+                         skew_table_->FindOrCreateWithDisplay(
+                             active_skew_key_.values_,
+                             has_display ? &display_key.values_ : nullptr));
         (void)gid;
         have_active_skew_key_ = true;
         skew_group_bytes_ = 0;
       }
 
       if (partial_mode_) {
+        if (gcnt > 0) {
+          sorted_row.values_.erase(
+              sorted_row.values_.begin(),
+              sorted_row.values_.begin() + static_cast<ptrdiff_t>(gcnt));
+        }
         RETURN_IF_FAIL(
             MergePackedPartialStates(skew_table_.get(), 0, sorted_row));
       } else if (single_cd) {
@@ -3652,6 +3860,17 @@ StatusOr<size_t> PipelineGroupTable::FindOrCreate(
   return group;
 }
 
+StatusOr<size_t> PipelineGroupTable::FindOrCreateWithDisplay(
+    const std::vector<Value>& canonical_key,
+    const std::vector<Value>* display_key) {
+  const size_t before = keys_.size();
+  ASSIGN_OR_RETURN(size_t, group, FindOrCreate(canonical_key));
+  if (group == before && display_key != nullptr) {
+    display_keys_.emplace(static_cast<uint32_t>(group), Row(*display_key));
+  }
+  return group;
+}
+
 StatusOr<size_t> PipelineGroupTable::FindOrCreate(Row key) {
   RETURN_IF_FAIL(CheckAggregateList());
   if ((keys_.size() + 1) * 10 >= table_.size() * 7) {
@@ -3761,6 +3980,7 @@ StatusOr<Row> PipelineGroupTable::Finish(size_t group) {
 void PipelineGroupTable::Clear() {
   table_.clear();
   keys_.clear();
+  display_keys_.clear();
   if (states_.size() > 1) {
     states_.resize(1);
   }
@@ -11736,10 +11956,12 @@ Status OocGroupAggSink::Combine(PipelineContext* ctx) {
       });
 }
 
-Status OocGroupAggSink::ExtractCanonicalGroupKeys(const Row& input_row,
-                                                  Row* canonical_out) const {
+Status OocGroupAggSink::ExtractCanonicalGroupKeys(
+    const Row& input_row, Row* canonical_out, Row* display_out,
+    bool* has_display_diff_out) const {
   return ExtractCanonicalKeysImpl(input_row, input_schema_, group_keys_,
-                                  group_key_slots_, canonical_out);
+                                  group_key_slots_, canonical_out, display_out,
+                                  has_display_diff_out);
 }
 
 Status OocGroupAggSink::DemoteCompactToAggTable() {
@@ -18334,15 +18556,20 @@ Status OocGroupAggSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
     }
 
     Row key;
+    Row display_key;
     for (size_t idx = surrogate_fallback_idx; idx < active_rows; ++idx) {
       if (idx > 0 && (idx & 4095U) == 0) {
         RETURN_IF_FAIL(CheckOocCancel(ctx));
       }
       const uint32_t r = static_cast<uint32_t>(idx);
       const Row row = input.RowAt(r);
-      RETURN_IF_FAIL(ExtractCanonicalGroupKeys(row, &key));
-      const size_t est_cost =
-          EstimateAggGroupCost(EstimateRowMemoryBytes(key), aggregates_, 64);
+      bool has_display = false;
+      RETURN_IF_FAIL(
+          ExtractCanonicalGroupKeys(row, &key, &display_key, &has_display));
+      const size_t display_extra =
+          has_display ? EstimateRowMemoryBytes(display_key) + 64 : 0;
+      const size_t est_cost = EstimateAggGroupCost(
+          EstimateRowMemoryBytes(key) + display_extra, aggregates_, 64);
       bool reserved =
           !grant_cache_.has_value() || grant_cache_->Reserve(est_cost);
       if ((!reserved || would_exceed_for(est_cost)) && !agg_table_->empty()) {
@@ -18358,8 +18585,10 @@ Status OocGroupAggSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
       size_t gid = 0;
       RETURN_IF_FAIL(RunAllocSafeWithRollback(
           [&]() -> Status {
-            ASSIGN_OR_RETURN(size_t, created_gid,
-                             agg_table_->FindOrCreate(key.values_));
+            ASSIGN_OR_RETURN(
+                size_t, created_gid,
+                agg_table_->FindOrCreateWithDisplay(
+                    key.values_, has_display ? &display_key.values_ : nullptr));
             gid = created_gid;
             return Status::kSuccess;
           },
@@ -19772,15 +20001,25 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                       if (found != FlatInt64GroupMap::kEmpty) {
                         dst_gid = found;
                       } else {
+                        const auto* disp =
+                            w->agg_table_->HasDisplayKey(g)
+                                ? &w->agg_table_->DisplayKey(g).values_
+                                : nullptr;
                         ASSIGN_OR_RETURN(size_t, created_gid,
-                                         local_table.FindOrCreate(key.values_));
+                                         local_table.FindOrCreateWithDisplay(
+                                             key.values_, disp));
                         dst_gid = created_gid;
                         local_int_idx.Insert(kv,
                                              static_cast<uint32_t>(dst_gid));
                       }
                     } else {
+                      const auto* disp =
+                          w->agg_table_->HasDisplayKey(g)
+                              ? &w->agg_table_->DisplayKey(g).values_
+                              : nullptr;
                       ASSIGN_OR_RETURN(size_t, created_gid,
-                                       local_table.FindOrCreate(key.values_));
+                                       local_table.FindOrCreateWithDisplay(
+                                           key.values_, disp));
                       dst_gid = created_gid;
                       if (single_int64_homog && key.Count() == 1 &&
                           key[0].IsNull()) {
@@ -19852,9 +20091,13 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
               break;
             }
             const Row& key = w->agg_table_->Key(g);
+            const auto* disp = w->agg_table_->HasDisplayKey(g)
+                                   ? &w->agg_table_->DisplayKey(g).values_
+                                   : nullptr;
             const size_t old_groups = agg_table_->size();
-            ASSIGN_OR_RETURN(size_t, dst_gid,
-                             agg_table_->FindOrCreate(key.values_));
+            ASSIGN_OR_RETURN(
+                size_t, dst_gid,
+                agg_table_->FindOrCreateWithDisplay(key.values_, disp));
             const bool inserted = (agg_table_->size() > old_groups);
             for (size_t a = 0; a < aggregates_.size(); ++a) {
               if (aggregates_[a] == nullptr) {
@@ -19867,8 +20110,13 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                   MergeAccumulatorDirect(dst_st, *src_st, shapes_[a], &blob));
             }
             if (inserted) {
+              const size_t display_extra =
+                  disp != nullptr
+                      ? EstimateRowMemoryBytes(w->agg_table_->DisplayKey(g)) +
+                            64
+                      : 0;
               const size_t group_cost = EstimateAggGroupCost(
-                  EstimateRowMemoryBytes(key), aggregates_, 64);
+                  EstimateRowMemoryBytes(key) + display_extra, aggregates_, 64);
               mem_bytes_ += group_cost;
               RETURN_IF_FAIL(
                   maybe_flush_after_insert(group_cost, agg_table_->size()));
@@ -20600,13 +20848,19 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                 PipelineGroupTable table(&input_schema_, &aggregates_);
                 std::vector<uint32_t> first;
                 Row key;
+                Row display_key;
                 size_t step = 0;
                 for (uint32_t i = heads[part]; i != UINT32_MAX; i = links[i]) {
                   if ((step++ & 4095U) == 0)
                     RETURN_IF_FAIL(CheckOocCancel(ctx));
-                  RETURN_IF_FAIL(ExtractCanonicalGroupKeys(raw_rows_[i], &key));
-                  ASSIGN_OR_RETURN(size_t, gid,
-                                   table.FindOrCreate(key.values_));
+                  bool has_display = false;
+                  RETURN_IF_FAIL(ExtractCanonicalGroupKeys(
+                      raw_rows_[i], &key, &display_key, &has_display));
+                  ASSIGN_OR_RETURN(
+                      size_t, gid,
+                      table.FindOrCreateWithDisplay(
+                          key.values_,
+                          has_display ? &display_key.values_ : nullptr));
                   if (gid == first.size()) first.push_back(i);
                   Status st = table.Accumulate(gid, raw_rows_[i]);
                   if (!st.ok()) {
@@ -20657,9 +20911,15 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
         }
         const size_t rb = EstimateRowMemoryBytes(row);
         Row key;
-        RETURN_IF_FAIL(ExtractCanonicalGroupKeys(row, &key));
+        Row display_key;
+        bool has_display = false;
+        RETURN_IF_FAIL(
+            ExtractCanonicalGroupKeys(row, &key, &display_key, &has_display));
         const size_t prev_groups = agg_table_->size();
-        ASSIGN_OR_RETURN(size_t, gid, agg_table_->FindOrCreate(std::move(key)));
+        ASSIGN_OR_RETURN(
+            size_t, gid,
+            agg_table_->FindOrCreateWithDisplay(
+                key.values_, has_display ? &display_key.values_ : nullptr));
         const bool created_group = (agg_table_->size() > prev_groups);
         RETURN_IF_FAIL(agg_table_->Accumulate(gid, row));
         row = Row();
@@ -21146,9 +21406,11 @@ Status OocStreamGroupAggSource::Open(PipelineContext* ctx) {
 }
 
 Status OocStreamGroupAggSource::ExtractCanonicalGroupKeys(
-    const Row& input_row, Row* canonical_out) const {
+    const Row& input_row, Row* canonical_out, Row* display_out,
+    bool* has_display_diff_out) const {
   return ExtractCanonicalKeysImpl(input_row, input_schema_, group_keys_,
-                                  group_key_slots_, canonical_out);
+                                  group_key_slots_, canonical_out, display_out,
+                                  has_display_diff_out);
 }
 
 StatusOr<bool> OocStreamGroupAggSource::PullNextUpstreamChunk(
@@ -21229,6 +21491,7 @@ StatusOr<bool> OocStreamGroupAggSource::NextTile(PipelineContext* ctx,
     return Status::kSuccess;
   };
   Row cur_key;
+  Row cur_display;
   size_t stream_iter = 0;
   while (pending_out_.Size() < cap) {
     if ((stream_iter++ & 4095U) == 0) {
@@ -21251,7 +21514,9 @@ StatusOr<bool> OocStreamGroupAggSource::NextTile(PipelineContext* ctx,
     }
 
     const Row row = in_tile_.RowAt(in_idx_);
-    RETURN_IF_FAIL(ExtractCanonicalGroupKeys(row, &cur_key));
+    bool has_display = false;
+    RETURN_IF_FAIL(
+        ExtractCanonicalGroupKeys(row, &cur_key, &cur_display, &has_display));
     if (have_active_group_ &&
         !relational_detail::GroupKeyEqual{}(active_key_, cur_key)) {
       if (require_ordered_input_ &&
@@ -21265,7 +21530,11 @@ StatusOr<bool> OocStreamGroupAggSource::NextTile(PipelineContext* ctx,
     }
     if (!have_active_group_) {
       active_key_ = std::move(cur_key);
-      RETURN_IF_FAIL(active_table_->FindOrCreate(active_key_).GetStatus());
+      RETURN_IF_FAIL(active_table_
+                         ->FindOrCreateWithDisplay(
+                             active_key_.values_,
+                             has_display ? &cur_display.values_ : nullptr)
+                         .GetStatus());
       have_active_group_ = true;
     }
     RETURN_IF_FAIL(active_table_->Accumulate(0, row));

@@ -227,7 +227,8 @@ class OocDistinctSink final : public PipelineSink {
   }
   [[nodiscard]] size_t WorkerCount() const noexcept { return worker_count_; }
   [[nodiscard]] bool UsingGroupAgg() const noexcept {
-    return group_agg_ != nullptr;
+    return group_agg_ != nullptr &&
+           !group_agg_demoted_.load(std::memory_order_acquire);
   }
   [[nodiscard]] size_t PreferredGrantBytes(size_t workers) const override;
   void SetDirectTopNConsumer(
@@ -281,6 +282,11 @@ class OocDistinctSink final : public PipelineSink {
     std::optional<PartitionLeafSet> combined_leaves;
     Status partition_key_status{Status::kSuccess};
   };
+  [[nodiscard]] bool TileMatchesDelegatedSchema(
+      const TileView& input) const noexcept;
+  void InitNativeWorkers(PipelineContext* ctx);
+  void EnsureNativeInitialized(PipelineContext* ctx);
+  [[nodiscard]] Status DrainDemotedGroupAgg(PipelineContext* ctx);
   static void EnsureWorkerInitialized(PipelineContext* ctx, WorkerState* w);
   [[nodiscard]] Status TransitionWorkerToSpill(PipelineContext* ctx,
                                                WorkerState* w);
@@ -301,6 +307,10 @@ class OocDistinctSink final : public PipelineSink {
   // OocGroupAggSink (columnar/JIT hashing + OOC spill).
   std::unique_ptr<OocGroupAggSink> group_agg_;
   bool group_agg_finalized_{false};
+  std::atomic<bool> group_agg_demoted_{false};
+  std::atomic<bool> group_agg_has_rows_{false};
+  std::atomic<bool> native_initialized_{false};
+  std::mutex native_init_mu_;
 };
 
 class PipelineGroupTable {
@@ -322,6 +332,9 @@ class PipelineGroupTable {
   }
   [[nodiscard]] StatusOr<size_t> FindOrCreate(
       const std::vector<Value>& canonical_key);
+  [[nodiscard]] StatusOr<size_t> FindOrCreateWithDisplay(
+      const std::vector<Value>& canonical_key,
+      const std::vector<Value>* display_key);
   [[nodiscard]] StatusOr<size_t> FindOrCreate(Row key);
   [[nodiscard]] Status Accumulate(size_t group, const Row& row);
   [[nodiscard]] Status AccumulateExcludingMask(
@@ -330,6 +343,20 @@ class PipelineGroupTable {
   [[nodiscard]] size_t size() const { return keys_.size(); }
   [[nodiscard]] bool empty() const { return keys_.empty(); }
   [[nodiscard]] const Row& Key(size_t group) const { return keys_.at(group); }
+  [[nodiscard]] bool HasDisplayKey(size_t group) const noexcept {
+    return !display_keys_.empty() &&
+           display_keys_.find(static_cast<uint32_t>(group)) !=
+               display_keys_.end();
+  }
+  [[nodiscard]] const Row& DisplayKey(size_t group) const {
+    if (!display_keys_.empty()) {
+      const auto it = display_keys_.find(static_cast<uint32_t>(group));
+      if (it != display_keys_.end()) {
+        return it->second;
+      }
+    }
+    return keys_.at(group);
+  }
   [[nodiscard]] size_t AggregateCount() const {
     return keys_.empty() ? aggregates_->size() : aggregate_count_;
   }
@@ -363,6 +390,7 @@ class PipelineGroupTable {
   size_t aggregate_count_{0};
   std::vector<KeySlot> table_;
   std::deque<Row> keys_;
+  FlatHashMap<uint32_t, Row> display_keys_;
   static constexpr size_t kStateBlockElements = 512;
   std::vector<
       std::unique_ptr<std::vector<relational_detail::AggregateAccumulator>>>
@@ -493,6 +521,7 @@ class OocGroupAggSink final : public PipelineSink {
   using TopKHintKey = HighTopKHint::Key;
   using TopKHint = HighTopKHint;
   void SetTopKHint(TopKHint hint) { topk_hint_ = std::move(hint); }
+  void ClearTopKHint() noexcept { topk_hint_.reset(); }
   [[nodiscard]] const std::optional<TopKHint>& GetTopKHint() const noexcept {
     return topk_hint_;
   }
@@ -707,8 +736,9 @@ class OocGroupAggSink final : public PipelineSink {
   [[nodiscard]] StatusOr<std::shared_ptr<PipelineSource>>
   FinalizeParallelOutRows(PipelineContext* ctx,
                           std::vector<std::vector<Row>>* part_out_rows);
-  [[nodiscard]] Status ExtractCanonicalGroupKeys(const Row& input_row,
-                                                 Row* canonical_out) const;
+  [[nodiscard]] Status ExtractCanonicalGroupKeys(
+      const Row& input_row, Row* canonical_out, Row* display_out = nullptr,
+      bool* has_display_diff_out = nullptr) const;
   [[nodiscard]] StatusOr<bool> KeepsGroupRow(const Row& group_row) const;
   void ResetInt64KeyIndex() noexcept;
   void ReleaseSurrogateState() noexcept;
@@ -953,8 +983,9 @@ class OocStreamGroupAggSource final : public PipelineSource {
   }
 
  private:
-  [[nodiscard]] Status ExtractCanonicalGroupKeys(const Row& input_row,
-                                                 Row* canonical_out) const;
+  [[nodiscard]] Status ExtractCanonicalGroupKeys(
+      const Row& input_row, Row* canonical_out, Row* display_out = nullptr,
+      bool* has_display_diff_out = nullptr) const;
   [[nodiscard]] StatusOr<bool> PullNextUpstreamChunk(PipelineContext* ctx);
   std::shared_ptr<PipelineSource> upstream_source_;
   std::vector<std::shared_ptr<PipelineOperator>> upstream_ops_;

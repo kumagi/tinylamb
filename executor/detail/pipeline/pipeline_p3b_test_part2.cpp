@@ -25431,5 +25431,333 @@ TEST(PipelineP3bTest, R17SetOpGroupAggDelegationParityAndSpill) {
   }
 }
 
+TEST(PipelineP3bTest, DistinctAndGroupByPreserveCollateRepresentativeBytes) {
+  const std::string prefix = "p3b_collate_repr_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(prefix));
+  const ScopeExit cleanup([&]() { db->DeleteAll(); });
+  auto run_sql = [&](TransactionContext& tx,
+                     const std::string& sql) -> StatusOr<std::vector<Row>> {
+    SqlEngine eng(*db);
+    ASSIGN_OR_RETURN(Executor, exec, eng.Prepare(tx, sql));
+    std::vector<Row> out;
+    Row row;
+    RowPosition pos;
+    while (exec->Next(&row, &pos)) {
+      out.push_back(std::move(row));
+    }
+    RETURN_IF_FAIL(exec->GetStatus());
+    return out;
+  };
+  {
+    TransactionContext tx = db->BeginContext();
+    ASSERT_SUCCESS(
+        run_sql(tx, "CREATE TABLE dt(id INT64, s STRING);").GetStatus());
+    ASSERT_SUCCESS(run_sql(tx,
+                           "INSERT INTO dt VALUES "
+                           "(1, 'AbC'), (2, 'aBC'), (3, 'Gamma'), "
+                           "(4, 'GAMMA'), (5, 'XYZ');")
+                       .GetStatus());
+    ASSERT_SUCCESS(
+        run_sql(tx, "CREATE TABLE dt_r(id INT64, tag STRING);").GetStatus());
+    ASSERT_SUCCESS(
+        run_sql(tx,
+                "INSERT INTO dt_r VALUES (1, 'AbC'), (2, 'aBC'), (3, 'gamma');")
+            .GetStatus());
+    ASSERT_SUCCESS(tx.PreCommit());
+  }
+
+  auto check_queries = [&](const std::string& mode) {
+    SCOPED_TRACE(mode);
+    TransactionContext ro = db->BeginContext();
+    const ScopeExit abort_ro(
+        [&]() { EXPECT_EQ(ro.Abort(), Status::kSuccess); });
+
+    ASSIGN_OR_ASSERT_FAIL(
+        std::vector<Row>, dist_scalar,
+        run_sql(ro, "SELECT DISTINCT COLLATE(s, 'und:ci') AS cs FROM dt;"));
+    ASSERT_EQ(dist_scalar.size(), 3U);
+    for (const Row& r : dist_scalar) {
+      const std::string sv(r[0].AsStringView());
+      EXPECT_TRUE(sv == "AbC" || sv == "aBC" || sv == "Gamma" ||
+                  sv == "GAMMA" || sv == "XYZ")
+          << "got corrupted scalar DISTINCT: " << sv;
+    }
+
+    ASSIGN_OR_ASSERT_FAIL(
+        std::vector<Row>, bin_filter,
+        run_sql(ro,
+                "SELECT cs, CAST(cs AS BYTES) FROM ("
+                "  SELECT DISTINCT COLLATE(s, 'und:ci') AS cs FROM dt"
+                ") WHERE COLLATE(cs, 'binary') = 'Gamma' "
+                "   OR COLLATE(cs, 'binary') = 'GAMMA';"));
+    ASSERT_EQ(bin_filter.size(), 1U);
+    const std::string gamma_s(bin_filter[0][0].AsStringView());
+    EXPECT_TRUE(gamma_s == "Gamma" || gamma_s == "GAMMA") << gamma_s;
+    EXPECT_EQ(bin_filter[0][1].type, ValueType::kBytes);
+    EXPECT_EQ(std::string(bin_filter[0][1].AsBytesView()), gamma_s);
+
+    ASSIGN_OR_ASSERT_FAIL(
+        std::vector<Row>, dist_struct,
+        run_sql(ro,
+                "SELECT DISTINCT STRUCT(COLLATE(s, 'und:ci') AS c) FROM dt;"));
+    ASSERT_EQ(dist_struct.size(), 3U);
+    for (const Row& r : dist_struct) {
+      ASSERT_EQ(r[0].type, ValueType::kStruct);
+      const std::string sv(r[0].StructFields()[0].second.AsStringView());
+      EXPECT_TRUE(sv == "AbC" || sv == "aBC" || sv == "Gamma" ||
+                  sv == "GAMMA" || sv == "XYZ")
+          << "got corrupted STRUCT DISTINCT: " << sv;
+    }
+
+    ASSIGN_OR_ASSERT_FAIL(
+        std::vector<Row>, dist_array,
+        run_sql(ro, "SELECT DISTINCT [COLLATE(s, 'und:ci')] FROM dt;"));
+    ASSERT_EQ(dist_array.size(), 3U);
+    for (const Row& r : dist_array) {
+      ASSERT_EQ(r[0].type, ValueType::kArray);
+      const std::string sv(r[0].ArrayElements()[0].AsStringView());
+      EXPECT_TRUE(sv == "AbC" || sv == "aBC" || sv == "Gamma" ||
+                  sv == "GAMMA" || sv == "XYZ")
+          << "got corrupted ARRAY DISTINCT: " << sv;
+    }
+
+    ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, grp_scalar,
+                          run_sql(ro,
+                                  "SELECT x, COUNT(*) FROM ("
+                                  "  SELECT COLLATE(s, 'und:ci') AS x FROM dt"
+                                  ") GROUP BY x;"));
+    ASSERT_EQ(grp_scalar.size(), 3U);
+    for (const Row& r : grp_scalar) {
+      const std::string sv(r[0].AsStringView());
+      EXPECT_TRUE(sv == "AbC" || sv == "aBC" || sv == "Gamma" ||
+                  sv == "GAMMA" || sv == "XYZ")
+          << "got corrupted GROUP BY: " << sv;
+    }
+
+    ASSIGN_OR_ASSERT_FAIL(
+        std::vector<Row>, grp_struct,
+        run_sql(ro,
+                "SELECT x, COUNT(*) FROM ("
+                "  SELECT STRUCT(COLLATE(s, 'und:ci') AS c) AS x FROM dt"
+                ") GROUP BY x;"));
+    ASSERT_EQ(grp_struct.size(), 3U);
+    for (const Row& r : grp_struct) {
+      ASSERT_EQ(r[0].type, ValueType::kStruct);
+      const std::string sv(r[0].StructFields()[0].second.AsStringView());
+      EXPECT_TRUE(sv == "AbC" || sv == "aBC" || sv == "Gamma" ||
+                  sv == "GAMMA" || sv == "XYZ")
+          << "got corrupted STRUCT GROUP BY: " << sv;
+    }
+
+    ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, grp_array,
+                          run_sql(ro,
+                                  "SELECT x, COUNT(*) FROM ("
+                                  "  SELECT [COLLATE(s, 'und:ci')] AS x FROM dt"
+                                  ") GROUP BY x;"));
+    ASSERT_EQ(grp_array.size(), 3U);
+    for (const Row& r : grp_array) {
+      ASSERT_EQ(r[0].type, ValueType::kArray);
+      const std::string sv(r[0].ArrayElements()[0].AsStringView());
+      EXPECT_TRUE(sv == "AbC" || sv == "aBC" || sv == "Gamma" ||
+                  sv == "GAMMA" || sv == "XYZ")
+          << "got corrupted ARRAY GROUP BY: " << sv;
+    }
+
+    ASSIGN_OR_ASSERT_FAIL(
+        std::vector<Row>, dist_on,
+        run_sql(ro,
+                "SELECT DISTINCT ON (COLLATE(s, 'und:ci')) id, "
+                "COLLATE(s, 'und:ci') AS cs FROM dt ORDER BY cs, id;"));
+    ASSERT_EQ(dist_on.size(), 3U);
+    for (const Row& r : dist_on) {
+      const std::string sv(r[1].AsStringView());
+      EXPECT_TRUE(sv == "AbC" || sv == "Gamma" || sv == "XYZ")
+          << "got corrupted DISTINCT ON: " << sv;
+    }
+
+    ASSIGN_OR_ASSERT_FAIL(
+        std::vector<Row>, grp_multi_dist,
+        run_sql(ro,
+                "SELECT x, COUNT(DISTINCT id), COUNT(*) FROM ("
+                "  SELECT id, COLLATE(s, 'und:ci') AS x FROM dt"
+                ") GROUP BY x;"));
+    ASSERT_EQ(grp_multi_dist.size(), 3U);
+    for (const Row& r : grp_multi_dist) {
+      const std::string sv(r[0].AsStringView());
+      EXPECT_TRUE(sv == "AbC" || sv == "aBC" || sv == "Gamma" ||
+                  sv == "GAMMA" || sv == "XYZ")
+          << "got corrupted multi-distinct GROUP BY: " << sv;
+    }
+
+    ASSIGN_OR_ASSERT_FAIL(
+        std::vector<Row>, grp_two_dist,
+        run_sql(ro,
+                "SELECT x, COUNT(DISTINCT id), COUNT(DISTINCT s) FROM ("
+                "  SELECT id, s, COLLATE(s, 'und:ci') AS x FROM dt"
+                ") GROUP BY x;"));
+    ASSERT_EQ(grp_two_dist.size(), 3U);
+    for (const Row& r : grp_two_dist) {
+      const std::string sv(r[0].AsStringView());
+      EXPECT_TRUE(sv == "AbC" || sv == "aBC" || sv == "Gamma" ||
+                  sv == "GAMMA" || sv == "XYZ")
+          << "got corrupted two-distinct GROUP BY: " << sv;
+    }
+
+    ASSIGN_OR_ASSERT_FAIL(
+        std::vector<Row>, union_d,
+        run_sql(ro,
+                "SELECT COLLATE(s, 'und:ci') AS cs FROM dt "
+                "UNION DISTINCT "
+                "SELECT COLLATE(tag, 'und:ci') AS cs FROM dt_r;"));
+    ASSERT_EQ(union_d.size(), 3U);
+    for (const Row& r : union_d) {
+      const std::string sv(r[0].AsStringView());
+      EXPECT_TRUE(sv == "AbC" || sv == "aBC" || sv == "Gamma" ||
+                  sv == "GAMMA" || sv == "gamma" || sv == "XYZ")
+          << "got corrupted UNION DISTINCT: " << sv;
+    }
+
+    ASSIGN_OR_ASSERT_FAIL(
+        std::vector<Row>, inter_d,
+        run_sql(ro,
+                "SELECT COLLATE(s, 'und:ci') AS cs FROM dt "
+                "INTERSECT DISTINCT "
+                "SELECT COLLATE(tag, 'und:ci') AS cs FROM dt_r;"));
+    ASSERT_EQ(inter_d.size(), 2U);
+    ASSIGN_OR_ASSERT_FAIL(
+        std::vector<Row>, except_d,
+        run_sql(ro,
+                "SELECT COLLATE(s, 'und:ci') AS cs FROM dt "
+                "EXCEPT DISTINCT "
+                "SELECT COLLATE(tag, 'und:ci') AS cs FROM dt_r;"));
+    ASSERT_EQ(except_d.size(), 1U);
+    EXPECT_EQ(std::string(except_d[0][0].AsStringView()), "XYZ");
+
+    ASSIGN_OR_ASSERT_FAIL(
+        std::vector<Row>, join_dist,
+        run_sql(ro,
+                "SELECT DISTINCT COLLATE(l.s, 'und:ci') AS cs "
+                "FROM dt l JOIN dt_r r ON l.id = r.id;"));
+    ASSERT_EQ(join_dist.size(), 2U);
+    for (const Row& r : join_dist) {
+      const std::string sv(r[0].AsStringView());
+      EXPECT_TRUE(sv == "AbC" || sv == "aBC" || sv == "Gamma" || sv == "GAMMA")
+          << "got corrupted post-join DISTINCT: " << sv;
+    }
+  };
+
+  check_queries("in_memory");
+  {
+    const ScopedEnvVar spill("TINYLAMB_ALWAYS_SPILL", "1");
+    const TestKnobsGuard tight(32ULL << 10, /*always_spill=*/true);
+    check_queries("always_spill");
+  }
+  {
+    const ScopedEnvVar spill("TINYLAMB_ALWAYS_SPILL", "1");
+    const TestKnobsGuard tiny(4ULL << 10, /*always_spill=*/true);
+    check_queries("skew_spill");
+  }
+
+  // >1,024 rows compacted to TLCS (columnar scan + multi-tile).
+  {
+    TransactionContext tx = db->BeginContext();
+    ASSERT_SUCCESS(
+        run_sql(tx, "CREATE TABLE dt_big(id INT64, s STRING);").GetStatus());
+    std::string sql = "INSERT INTO dt_big VALUES ";
+    for (int i = 0; i < 1200; ++i) {
+      if (i > 0) sql += ",";
+      const char* v = (i % 4 == 0)   ? "'Alpha'"
+                      : (i % 4 == 1) ? "'aLpHa'"
+                      : (i % 4 == 2) ? "'Gamma'"
+                                     : "'GAMMA'";
+      sql += "(" + std::to_string(i) + "," + v + ")";
+    }
+    sql += ";";
+    ASSERT_SUCCESS(run_sql(tx, sql).GetStatus());
+    ASSERT_SUCCESS(tx.PreCommit());
+    TransactionContext cctx = db->BeginContext();
+    ASSERT_EQ(db->CompactTableToTlcs(cctx, "dt_big"), Status::kSuccess);
+    ASSERT_SUCCESS(cctx.PreCommit());
+  }
+  {
+    const ScopedEnvVar spill("TINYLAMB_ALWAYS_SPILL", "1");
+    const TestKnobsGuard tight(16ULL << 10, /*always_spill=*/true);
+    TransactionContext ro = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        std::vector<Row>, rows,
+        run_sql(ro, "SELECT DISTINCT COLLATE(s, 'und:ci') AS cs FROM dt_big;"));
+    ASSERT_EQ(rows.size(), 2U);
+    for (const Row& r : rows) {
+      const std::string sv(r[0].AsStringView());
+      EXPECT_TRUE(sv == "Alpha" || sv == "aLpHa" || sv == "Gamma" ||
+                  sv == "GAMMA")
+          << "got corrupted TLCS DISTINCT: " << sv;
+    }
+    EXPECT_EQ(ro.Abort(), Status::kSuccess);
+  }
+
+  // Direct OocDistinctSink runtime demotion on mixed collated tile with
+  // worker_count=4 and L16 SetDirectTopNConsumer wired (must not truncate or
+  // lowercase pre-demotion or post-demotion rows).
+  {
+    const Schema schema("s", {Column("x", ValueType::kVarChar)});
+    OocDistinctSink sink(schema);
+    ASSERT_TRUE(sink.UsingGroupAgg());
+    auto sort_sink = std::make_shared<OocSortSink>(
+        std::vector<OocSortSink::KeySpec>{
+            {.column_slot = 0, .ascending = true, .nulls_first = true}},
+        schema, /*limit=*/1);
+    sink.SetDirectTopNConsumer(sort_sink,
+                               {{.agg_output_slot = 0, .ascending = true}}, 1);
+    PipelineContext ctx(nullptr, QueryMemoryGrant{});
+    ASSERT_SUCCESS(sink.Init(&ctx, /*worker_count=*/4));
+    TileArena arena = MakePipelineWireArena();
+    auto make_tile = [&](const std::vector<Value>& vals) {
+      TileBuilder b;
+      b.ResetUntyped(arena, 1, static_cast<uint32_t>(vals.size()), false, true);
+      for (const Value& v : vals) {
+        EXPECT_EQ(b.AppendRow(Row({v})), Status::kSuccess);
+      }
+      TileView tv;
+      EXPECT_EQ(b.Finish(&tv), Status::kSuccess);
+      return tv;
+    };
+    const auto ci = static_cast<uint8_t>(Collation::kCaseInsensitive);
+    ASSERT_SUCCESS(sink.ConsumeTile(
+        &ctx, 0, make_tile({Value("Plain1"), Value("Plain2")})));
+    ASSERT_SUCCESS(
+        sink.ConsumeTile(&ctx, 1,
+                         make_tile({Value("AbC").WithCollation(ci),
+                                    Value("aBC").WithCollation(ci)})));
+    ASSERT_SUCCESS(
+        sink.ConsumeTile(&ctx, 2, make_tile({Value("XYZ").WithCollation(ci)})));
+    EXPECT_FALSE(sink.UsingGroupAgg());
+    ASSERT_SUCCESS(sink.Combine(&ctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                          sink.Finalize(&ctx));
+    ASSERT_SUCCESS(src->Open(&ctx));
+    std::vector<std::string> got;
+    TileArena out_arena = MakePipelineWireArena();
+    TileView out_tile;
+    for (;;) {
+      out_tile.Reset();
+      out_arena.Reset();
+      ASSIGN_OR_ASSERT_FAIL(bool, has,
+                            src->NextTile(&ctx, out_arena, &out_tile, 64));
+      if (!has) break;
+      for (uint32_t i = 0; i < out_tile.Size(); ++i) {
+        got.emplace_back(out_tile.ValueAt(0, i).AsStringView());
+      }
+    }
+    EXPECT_EQ(got.size(), 4U);
+    for (const std::string& s : got) {
+      EXPECT_TRUE(s == "Plain1" || s == "Plain2" || s == "AbC" || s == "aBC" ||
+                  s == "XYZ")
+          << "got unexpected/lowercased row after demotion: " << s;
+    }
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

@@ -16,6 +16,7 @@
 #include "expression/binary_expression.hpp"
 #include "expression/case_expression.hpp"
 #include "expression/cast_expression.hpp"
+#include "expression/collation.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/function_call_expression.hpp"
@@ -1370,6 +1371,10 @@ Schema ProjectionPlan::CalcSchema() const {
       out = orig.GetColumn(static_cast<size_t>(off)).Projected(out.Name());
     } else if (e) {
       out.SetType(StaticResultValueType(e, orig));
+      if (const Collation coll = CollationOfExpression(e, orig);
+          coll != Collation::kNone) {
+        out.SetCollation(static_cast<uint8_t>(coll));
+      }
     }
     cols.emplace_back(std::move(out));
   }
