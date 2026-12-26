@@ -1746,13 +1746,70 @@ Status OocSortSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
                     ? next_seq_.fetch_add(static_cast<int64_t>(input.Size()),
                                           std::memory_order_relaxed)
                     : 0;
+  const TileView* fence_input = &input;
+  std::optional<TileArena> fence_arena;
+  std::optional<TileView> flat_fence_tile;
+  const bool has_active_fence = can_fast_skip_topk && input.Size() > 0 &&
+                                w.sorter->HasActiveTopKFence(sql_key_count);
+  if (has_active_fence && direct_slots_.size() >= sql_key_count) {
+    // K15 batch fence filtering operates on kFlat/kConst key columns;
+    // materialize encoded SQL key columns (e.g. zero-copy TLCS kForBp / C12
+    // kDict/kRle) in physical order into a scratch grant-billed arena while
+    // preserving input's selection vector and BufferPins (fall back per-row on
+    // OOM).
+    bool need_flatten = false;
+    bool all_flattenable = true;
+    for (size_t i = 0; i < sql_key_count; ++i) {
+      if (!direct_slots_[i].has_value() ||
+          *direct_slots_[i] >= input.ColumnCount()) {
+        all_flattenable = false;
+        break;
+      }
+      const TileColumnView& col = input.Col(*direct_slots_[i]);
+      if (col.encoding == TileEncoding::kRowRef || col.is_heterogeneous ||
+          col.collation != Collation::kNone || col.has_mixed_collation ||
+          col.is_json) {
+        all_flattenable = false;
+        break;
+      }
+      if (col.encoding != TileEncoding::kFlat &&
+          col.encoding != TileEncoding::kConst) {
+        need_flatten = true;
+      }
+    }
+    if (need_flatten && all_flattenable) {
+      fence_arena.emplace(ctx ? &ctx->grant : nullptr,
+                          TileArenaBilling::kGrantOrGlobal);
+      TileView candidate = input;
+      bool flattened_ok = true;
+      for (size_t i = 0; i < sql_key_count; ++i) {
+        const size_t col_idx = *direct_slots_[i];
+        const TileColumnView& col = candidate.Col(col_idx);
+        if (col.encoding == TileEncoding::kFlat ||
+            col.encoding == TileEncoding::kConst) {
+          continue;
+        }
+        auto flat_or =
+            TileView::FlattenColumn(col, nullptr, col.phys_rows, *fence_arena,
+                                    /*copy_strings=*/false);
+        if (!flat_or.HasValue()) {
+          flattened_ok = false;
+          break;
+        }
+        candidate.SetColumn(col_idx, flat_or.MoveValue());
+      }
+      if (flattened_ok) {
+        flat_fence_tile.emplace(std::move(candidate));
+        fence_input = &*flat_fence_tile;
+      }
+    }
+  }
   const JitInt64Kernels* sort_jit = nullptr;
   std::span<const JitSortKeySpec> sort_jit_keys_span;
-  if (can_fast_skip_topk && input.Size() > 0 &&
-      sort_jit_threshold_ != SIZE_MAX &&
-      w.sorter->HasActiveTopKFence(sql_key_count)) {
+  if (has_active_fence && sort_jit_threshold_ != SIZE_MAX) {
     std::array<JitSortKeySpec, kMaxSortStageKeys> specs_buf{};
-    if (w.sorter->ExtractTopKFenceSortSpecs(input, sql_key_count, &specs_buf)) {
+    if (w.sorter->ExtractTopKFenceSortSpecs(*fence_input, sql_key_count,
+                                            &specs_buf)) {
       const std::span<const JitSortKeySpec> tile_specs(specs_buf.data(),
                                                        sql_key_count);
       const bool has_null_kind =
@@ -1797,7 +1854,7 @@ Status OocSortSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
   if (can_fast_skip_topk && input.Size() > 0) {
     ASSIGN_OR_RETURN(
         bool, got_batch_fence,
-        w.sorter->FilterTopKTile(input, sql_key_count, &w.surviving_rows,
+        w.sorter->FilterTopKTile(*fence_input, sql_key_count, &w.surviving_rows,
                                  sort_jit, sort_jit_keys_span));
     used_batch_fence = got_batch_fence;
   }
