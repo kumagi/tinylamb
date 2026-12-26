@@ -26428,6 +26428,209 @@ TEST(JitTest, FusedGroupedAggDeferredLoadInAllMemOpsTagged) {
   }
 }
 
+TEST(JitTest, WideGroupAggTileSplitLazyRollbackAndDenseTile) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  const ScopedEnvVar sync("TINYLAMB_JIT_SYNC", "1");
+  using Agg = JitStageAggKind;
+  auto bits = [](double d) { return std::bit_cast<int64_t>(d); };
+  const std::array<JitGroupAggSpec, 6> specs{{
+      {.kind = Agg::kCountStar, .needs_count = true},
+      {.kind = Agg::kSumDouble,
+       .meta_kind_byte = 3,
+       .nullable = true,
+       .lazy_exact_f64 = true},
+      {.kind = Agg::kSumDouble,
+       .meta_kind_byte = 3,
+       .nullable = true,
+       .lazy_exact_f64 = true,
+       .needs_count = true},
+      {.kind = Agg::kMinDouble, .meta_kind_byte = 3, .nullable = true},
+      {.kind = Agg::kMaxDouble, .meta_kind_byte = 3, .nullable = true},
+      {.kind = Agg::kSumInt64, .meta_kind_byte = 1, .nullable = true},
+  }};
+  const auto kern = JitInt64Kernels::CompileGroupedAggStage(specs);
+  ASSERT_TRUE(kern);
+  const auto& layout = kern->AggLayout();
+
+  // TwoSum failure in the 2nd lazy agg rolls back both lazy aggs atomically
+  // across duplicate gids and leaves non-lazy columns untouched.
+  AggStateBuf st(layout, 2);
+  std::vector<uint8_t> snap(st.data(), st.data() + 2 * layout.record_bytes);
+  const uint32_t gids[] = {0, 1, 0, 0};
+  const int64_t s1[] = {bits(1.0), bits(2.0), bits(3.0), bits(4.0)};
+  const int64_t s2[] = {bits(1e16), bits(5.0), bits(9.0), bits(1.0)};
+  const int64_t mn[] = {bits(10.0), bits(20.0), bits(5.0), bits(1.0)};
+  const int64_t mx[] = {bits(1.0), bits(2.0), bits(3.0), bits(4.0)};
+  const int64_t zi[] = {10, 20, 30, 40};
+  const uint64_t s2_null = 1ULL << 2;
+  const uint64_t zero_null = 0;
+  const int64_t* vp[] = {nullptr, s1, s2, mn, mx, zi};
+  const uint64_t* np[] = {nullptr,    &zero_null, &s2_null,
+                          &zero_null, &zero_null, &zero_null};
+  JitInt64Kernels::GroupedAggStageArgs args{};
+  args.gids = gids;
+  args.col_vals = vp;
+  args.col_nulls = np;
+  args.state_buf = st.data();
+  args.state_bytes = 0;  // Bypass SoA so `kExec` `tile_split_lazy` runs.
+  args.count = 4;
+
+  EXPECT_EQ(kern->RunGroupedAggStage(args), 0U);
+
+  EXPECT_EQ(std::memcmp(st.data(), snap.data(), snap.size()), 0);
+
+  // Already-exact group on row 1 rolls back group 0 updated on row 0.
+  const int64_t s2_ok[] = {bits(2.0), bits(4.0)};
+  vp[2] = s2_ok;
+  ExactF64Sum ex;
+  st.SetExact(1, 1, &ex);
+  snap.assign(st.data(), st.data() + snap.size());
+  args.count = 2;
+
+  EXPECT_EQ(kern->RunGroupedAggStage(args), 0U);
+
+  EXPECT_EQ(std::memcmp(st.data(), snap.data(), snap.size()), 0);
+
+  // Count > 256 commits the first 256-row chunk and rolls back the failing 2nd.
+  constexpr size_t kBig = 600;
+  std::vector<uint32_t> bg(kBig, 0);
+  std::vector<int64_t> bs1(kBig, bits(1.0)), bs2(kBig, bits(2.0)),
+      bmn(kBig, bits(3.0)), bmx(kBig, bits(4.0)), bzi(kBig, 5);
+  std::vector<uint64_t> bnull((kBig + 63) / 64, 0);
+  bs2[300] = bits(1e16);
+  bs2[301] = bits(1.0);
+  const int64_t* bvp[] = {nullptr,    bs1.data(), bs2.data(),
+                          bmn.data(), bmx.data(), bzi.data()};
+  const uint64_t* bnp[] = {nullptr,      bnull.data(), bnull.data(),
+                           bnull.data(), bnull.data(), bnull.data()};
+  AggStateBuf bst(layout, 1);
+  args.gids = bg.data();
+  args.col_vals = bvp;
+  args.col_nulls = bnp;
+  args.state_buf = bst.data();
+  args.state_bytes = 0;
+  args.count = kBig;
+
+  EXPECT_EQ(kern->RunGroupedAggStage(args), 256U);
+
+  EXPECT_EQ(bst.Count(0, 0), 256);
+  EXPECT_EQ(std::bit_cast<double>(bst.Value(0, 1)), 256.0);
+  EXPECT_EQ(std::bit_cast<double>(bst.Value(0, 2)), 512.0);
+  EXPECT_EQ(bst.Count(0, 2), 256);
+  EXPECT_EQ(bst.IntTotal(0, 5), 1280);
+
+  // Wide kDenseKey (`> 4` specs) with mapping, nulls, hits, misses, and bail.
+  AggStateBuf dst(layout, 2);
+  const int64_t dkeys[] = {99, 10, 0, 11, 10};
+  const uint64_t dknull = 1ULL << 2;
+  const uint32_t dgids[] = {0, 1};
+  const uint32_t map[] = {0, 0, 0, 1, 2, 4};
+  const int64_t ds1[] = {bits(1.0), bits(2.0), bits(3.0), bits(4.0), bits(5.0)};
+  const int64_t ds2[] = {bits(1.0), bits(2.0), bits(3.0), bits(4.0),
+                         bits(1e-30)};
+  const int64_t dmn[] = {bits(9.0), bits(8.0), bits(7.0), bits(6.0), bits(5.0)};
+  const int64_t dmx[] = {bits(1.0), bits(2.0), bits(3.0), bits(4.0), bits(5.0)};
+  const int64_t dzi[] = {1, 2, 3, 4, 5};
+  const int64_t* dvp[] = {nullptr, ds1, ds2, dmn, dmx, dzi};
+  const uint64_t* dnp[] = {nullptr,    &zero_null, &zero_null,
+                           &zero_null, &zero_null, &zero_null};
+  std::array<uint16_t, 8> miss{};
+  uint32_t miss_cnt = 99;
+  JitInt64Kernels::GroupedAggStageArgs dargs{};
+  dargs.dense_keys = dkeys;
+  dargs.dense_key_nulls = &dknull;
+  dargs.dense_gids = dgids;
+  dargs.dense_base = 10;
+  dargs.dense_span = 2;
+  dargs.dense_null_gid = 1;
+  dargs.miss_rows = miss.data();
+  dargs.miss_cap = static_cast<uint32_t>(miss.size());
+  dargs.miss_count = &miss_cnt;
+  dargs.col_vals = dvp;
+  dargs.col_nulls = dnp;
+  dargs.mapping = map;
+  dargs.offset = 2;
+  dargs.state_buf = dst.data();
+  dargs.state_bytes = 2 * layout.record_bytes;
+  dargs.count = 4;  // phys: 0(miss), 1(gid 0), 2(null->gid 1), 4(gid 0 inexact)
+  snap.assign(dst.data(), dst.data() + dargs.state_bytes);
+
+  EXPECT_EQ(kern->RunGroupedAggStage(dargs), 1U);
+
+  EXPECT_EQ(miss_cnt, 1U);
+  EXPECT_EQ(miss[0], 0U);
+  EXPECT_EQ(std::memcmp(dst.data(), snap.data(), snap.size()), 0);
+
+  // Without the failing row, all 3 remaining rows commit and record 1 miss.
+  dargs.count = 3;
+  EXPECT_EQ(kern->RunGroupedAggStage(dargs), 3U);
+  EXPECT_EQ(miss_cnt, 1U);
+  EXPECT_EQ(dst.Count(0, 0), 1);
+  EXPECT_EQ(std::bit_cast<double>(dst.Value(0, 1)), 2.0);
+  EXPECT_EQ(dst.Count(1, 0), 1);
+  EXPECT_EQ(std::bit_cast<double>(dst.Value(1, 1)), 3.0);
+
+  // Mapping-free NaN in kMinDouble bails atomically via tile_split_lazy.
+  int64_t nan_mn[] = {bits(1.0), bits(2.0),
+                      bits(std::numeric_limits<double>::quiet_NaN())};
+  dvp[3] = nan_mn;
+  dargs.mapping = nullptr;
+  dargs.offset = 1;
+  dargs.state_bytes = 0;
+  dargs.count = 2;
+  snap.assign(dst.data(), dst.data() + 2 * layout.record_bytes);
+  EXPECT_EQ(kern->RunGroupedAggStage(dargs), 0U);
+  EXPECT_EQ(std::memcmp(dst.data(), snap.data(), snap.size()), 0);
+
+  // Narrow kDenseKey (`<= 4` specs) invokes `TinylambExactAddBits` on exact
+  // grp.
+  const std::array<JitGroupAggSpec, 2> nspecs{{
+      {.kind = Agg::kCountStar, .needs_count = true},
+      {.kind = Agg::kSumDouble,
+       .meta_kind_byte = 3,
+       .nullable = true,
+       .lazy_exact_f64 = true},
+  }};
+  const auto nkern = JitInt64Kernels::CompileGroupedAggStage(nspecs);
+  ASSERT_TRUE(nkern);
+  AggStateBuf nst(nkern->AggLayout(), 2);
+  ExactF64Sum nex;
+  nex.Add(10.0);
+  nst.SetExact(0, 1, &nex);
+  const int64_t nkeys[] = {0, 1, 99, 0};
+  const uint32_t ndgids[] = {0, 1};
+  const int64_t nvals[] = {bits(2.5), bits(-0.0), bits(5.0), bits(7.0)};
+  const uint64_t nnull = 1ULL << 3;
+  const int64_t* nvp[] = {nullptr, nvals};
+  const uint64_t* nnp[] = {nullptr, &nnull};
+  JitInt64Kernels::GroupedAggStageArgs nargs{};
+  nargs.dense_keys = nkeys;
+  nargs.dense_gids = ndgids;
+  nargs.dense_base = 0;
+  nargs.dense_span = 2;
+  nargs.miss_rows = miss.data();
+  nargs.miss_cap = static_cast<uint32_t>(miss.size());
+  nargs.miss_count = &miss_cnt;
+  nargs.col_vals = nvp;
+  nargs.col_nulls = nnp;
+  nargs.state_buf = nst.data();
+  nargs.state_bytes = 2 * nkern->AggLayout().record_bytes;
+  nargs.count = 4;
+  // Disable SoA path via mapping != nullptr? Better: run with mapping=nullptr
+  // (SoA is skipped because group 0 is exact and group 1 is inline -> mixed, or
+  // pass 300 groups via state_bytes). Use mapping to force kDenseKey directly.
+  const uint32_t nmap[] = {0, 1, 2, 3};
+  nargs.mapping = nmap;
+
+  EXPECT_EQ(nkern->RunGroupedAggStage(nargs), 4U);
+
+  EXPECT_EQ(miss_cnt, 1U);
+  EXPECT_EQ(miss[0], 2U);
+  EXPECT_EQ(nst.Count(0, 0), 2);
+  EXPECT_DOUBLE_EQ(nex.Round(), 12.5);
+  EXPECT_EQ(nst.Value(1, 1), bits(-0.0));
+}
+
 TEST(JitTest, WideReduceStageSplitRestoresMissBufOnError) {
   if (!JitInt64Kernels::Available()) GTEST_SKIP();
   const ScopedEnvVar sync("TINYLAMB_JIT_SYNC", "1");

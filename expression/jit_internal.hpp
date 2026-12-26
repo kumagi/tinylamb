@@ -992,15 +992,22 @@ struct JitInt64Kernels::Impl : std::enable_shared_from_this<Impl> {
     uint64_t offset{0};
     uint64_t flags{0};
     const uint8_t* col_scales{nullptr};
+    uint64_t* undo_buf{nullptr};
   };
-  static_assert(sizeof(GroupAggDesc) == 56 &&
+  static_assert(sizeof(GroupAggDesc) == 64 &&
                 offsetof(GroupAggDesc, values) == 0 &&
                 offsetof(GroupAggDesc, nulls) == 8 &&
                 offsetof(GroupAggDesc, mapping) == 16 &&
                 offsetof(GroupAggDesc, weights) == 24 &&
                 offsetof(GroupAggDesc, offset) == 32 &&
                 offsetof(GroupAggDesc, flags) == 40 &&
-                offsetof(GroupAggDesc, col_scales) == 48);
+                offsetof(GroupAggDesc, col_scales) == 48 &&
+                offsetof(GroupAggDesc, undo_buf) == 56);
+  // Bounded undo log backing tile-split lazy-exact `SUM(DOUBLE)` loops:
+  // `[gid, old_val, old_hdr_or_tag, old_cnt]` per committed valid row.
+  static constexpr size_t kLazyUndoRows = 256U;
+  static constexpr size_t kMaxTileLazySums = 4U;
+  static constexpr size_t kLazyUndoWords = 4U;
   // Extends `GroupAggDesc` (identical `[0, 48)` prefix) with 1-pass K2
   // `DenseArray` lookup fields and cold-BB-only L11 `miss_rows` fields.
   struct GroupAggDenseDesc {
