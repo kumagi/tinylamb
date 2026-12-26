@@ -6019,6 +6019,71 @@ Status CollectMvBaseDeps(Database& db, Txn& ctx, const SelectStatement& root,
   return kOk;
 }
 
+// Compares derived vs existing column definitions for REFRESH MATERIALIZED
+// VIEW, recursing into ARRAY/STRUCT nested types up to kMaxArrayNestingDepth.
+bool RefreshColumnChanged(const Column& got, const Column& want,
+                          const Column* src, const ObservedShape* shape,
+                          size_t depth = 0) {  // NOLINT(misc-no-recursion)
+  if (depth > Value::kMaxArrayNestingDepth) {
+    return true;
+  }
+  const bool observed = shape != nullptr && shape->type != VT::kNull;
+  const bool src_collated = src != nullptr && src->GetCollation() != 0;
+  // A collation known only from the rows says nothing when there are none,
+  // and a view first filled without rows never declared it. For nested
+  // columns, any observed collation mismatch fails closed so InsertInto never
+  // stamps or strips a conflicting tag.
+  const bool collation_changed =
+      got.GetCollation() != want.GetCollation() &&
+      (src_collated || (want.GetCollation() != 0 && observed) ||
+       (depth > 0 && observed));
+  if (got.Type() != want.Type() || got.IsUnsigned() != want.IsUnsigned() ||
+      got.IsBool() != want.IsBool() ||
+      got.IntegerBits() != want.IntegerBits() ||
+      got.GetDeclaredNumericKind() != want.GetDeclaredNumericKind() ||
+      got.IsVector() != want.IsVector() ||
+      got.VectorDimension() != want.VectorDimension() || collation_changed ||
+      got.NumericPrecision() != want.NumericPrecision() ||
+      got.NumericScale() != want.NumericScale()) {
+    return true;
+  }
+  if (!In(got.Type(), VT::kArray, VT::kStruct)) {
+    return false;
+  }
+  const bool src_nested =
+      src != nullptr && src->Type() == got.Type() && src->HasNestedType();
+  if (got.HasNestedType() != want.HasNestedType()) {
+    return observed || src_nested;
+  }
+  if (!got.HasNestedType()) {
+    return false;
+  }
+  const auto& got_kids = got.NestedColumns();
+  const auto& want_kids = want.NestedColumns();
+  if (got_kids.size() != want_kids.size()) {
+    return true;
+  }
+  for (size_t j = 0; j < got_kids.size(); ++j) {
+    const Column* src_kid = (src_nested && j < src->NestedColumns().size())
+                                ? &src->NestedColumns()[j]
+                                : nullptr;
+    const ObservedShape* shape_kid =
+        (shape != nullptr && shape->type == got.Type() &&
+         j < shape->parts.size())
+            ? &shape->parts[j]
+            : nullptr;
+    if (got.Type() == VT::kStruct && observed &&
+        !IdEq(got_kids[j].Name().name, want_kids[j].Name().name)) {
+      return true;
+    }
+    if (RefreshColumnChanged(got_kids[j], want_kids[j], src_kid, shape_kid,
+                             depth + 1)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 }  // namespace
 
 ExecOr SqlEngine::ExecuteCreateMaterializedView(
@@ -6132,16 +6197,11 @@ ExecOr SqlEngine::ExecuteRefreshMaterializedView(
     }
     const Column& got = cols[i];
     const Column& want = existing.GetColumn(i);
-    // A collation known only from the rows says nothing when there are none,
-    // and a view first filled without rows never declared it.
-    const bool collation_changed =
-        got.GetCollation() != want.GetCollation() &&
-        (input.schema.GetColumn(i).GetCollation() != 0 ||
-         (want.GetCollation() != 0 && input.facts[i].shape.type != VT::kNull));
-    if (got.Type() != want.Type() || got.IsUnsigned() != want.IsUnsigned() ||
-        got.IsBool() != want.IsBool() || collation_changed ||
-        got.NumericPrecision() != want.NumericPrecision() ||
-        got.NumericScale() != want.NumericScale()) {
+    const Column* src =
+        i < input.schema.ColumnCount() ? &input.schema.GetColumn(i) : nullptr;
+    const ObservedShape* shape =
+        i < input.facts.size() ? &input.facts[i].shape : nullptr;
+    if (RefreshColumnChanged(got, want, src, shape)) {
       return FailCode(
           &last_error_, SC::kConflicts,
           "REFRESH MATERIALIZED VIEW column type changed for " + name);

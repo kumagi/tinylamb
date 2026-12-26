@@ -615,7 +615,7 @@ TEST_F(SqlDmlPathsCoverageTest, MaterializedViewRefreshToleratesRowCollation) {
   Query("CREATE TABLE src (id INT64, v STRING COLLATE 'und:ci')");
   Query(
       "CREATE MATERIALIZED VIEW mv AS "
-      "SELECT id, IF(id > 0, v, NULL) AS t, [v] AS a FROM src");
+      "SELECT id, IF(id > 0, v, NULL) AS t FROM src");
   ASSERT_EQ(context_->PreCommit(), Status::kSuccess);
 
   // The first fill had no rows to observe a collation on, the next one does,
@@ -630,6 +630,84 @@ TEST_F(SqlDmlPathsCoverageTest, MaterializedViewRefreshToleratesRowCollation) {
 
   context_ = std::make_unique<TransactionContext>(database_->BeginContext());
   ExpectRows("SELECT COUNT(*) FROM mv", {Row({Value(0)})});
+}
+
+TEST_F(SqlDmlPathsCoverageTest,
+       MaterializedViewRefreshRejectsNestedSchemaAndCollationChanges) {
+  auto refresh_status = [&](const std::string& mv) {
+    SqlEngine engine(*database_);
+    auto res = engine.Execute(*context_, "REFRESH MATERIALIZED VIEW " + mv);
+    if (!res.HasValue()) {
+      return res.GetStatus().GetCode();
+    }
+    QueryResult drained = res.MoveValue();
+    Row row;
+    while (drained.Next(&row)) {
+      row = Row();
+    }
+    return drained.GetStatus().GetCode();
+  };
+
+  // Undeclared ARRAY on empty MV -> ARRAY<STRING COLLATE 'und:ci'> fails
+  // closed so InsertInto never silently strips the nested collation.
+  Query("CREATE TABLE src_empty (id INT64, v STRING COLLATE 'und:ci')");
+  Query(
+      "CREATE MATERIALIZED VIEW mv_empty_arr AS SELECT id, [v] AS a FROM "
+      "src_empty");
+  Query("INSERT INTO src_empty VALUES (1, 'a')");
+  EXPECT_EQ(refresh_status("mv_empty_arr"), StatusCode::kConflicts);
+
+  // STRUCT<c STRING COLLATE 'und:ci'> -> mixed and -> binary.
+  Query("CREATE TABLE src (id INT64, ci BOOL, v STRING)");
+  Query("INSERT INTO src VALUES (1, true, 'a')");
+  Query(
+      "CREATE MATERIALIZED VIEW mv1 AS "
+      "SELECT id, "
+      "IF(ci, STRUCT(COLLATE(v, 'und:ci') AS c), STRUCT(v AS c)) AS s "
+      "FROM src");
+  Query("INSERT INTO src VALUES (2, false, 'B')");
+  EXPECT_EQ(refresh_status("mv1"), StatusCode::kConflicts);
+  ExpectRows("SELECT id, s = STRUCT('b' AS c) FROM mv1 ORDER BY id",
+             {Row({Value(1), Value(0)})});
+  Query("DELETE FROM src WHERE id = 1");
+  EXPECT_EQ(refresh_status("mv1"), StatusCode::kConflicts);
+
+  // ARRAY<STRING COLLATE 'und:ci'> -> mixed and -> binary.
+  Query("CREATE TABLE src_arr (id INT64, ci BOOL, v STRING)");
+  Query("INSERT INTO src_arr VALUES (1, true, 'a')");
+  Query(
+      "CREATE MATERIALIZED VIEW mv_arr AS "
+      "SELECT id, IF(ci, [COLLATE(v, 'und:ci')], [v]) AS a FROM src_arr");
+  Query("INSERT INTO src_arr VALUES (2, false, 'B')");
+  EXPECT_EQ(refresh_status("mv_arr"), StatusCode::kConflicts);
+  Query("DELETE FROM src_arr WHERE id = 1");
+  EXPECT_EQ(refresh_status("mv_arr"), StatusCode::kConflicts);
+  // Empty refresh carries no contradicting rows and succeeds.
+  Query("DELETE FROM src_arr WHERE TRUE");
+  EXPECT_EQ(refresh_status("mv_arr"), StatusCode::kSuccess);
+
+  // ARRAY<STRING> (binary) -> ARRAY<STRING COLLATE 'und:ci'>.
+  Query("CREATE TABLE src_arr_bin (id INT64, ci BOOL, v STRING)");
+  Query("INSERT INTO src_arr_bin VALUES (1, false, 'a')");
+  Query(
+      "CREATE MATERIALIZED VIEW mv_arr_bin AS "
+      "SELECT id, IF(ci, [COLLATE(v, 'und:ci')], [v]) AS a FROM src_arr_bin");
+  Query("DELETE FROM src_arr_bin WHERE id = 1");
+  Query("INSERT INTO src_arr_bin VALUES (2, true, 'B')");
+  EXPECT_EQ(refresh_status("mv_arr_bin"), StatusCode::kConflicts);
+
+  // STRUCT field addition and field type change.
+  Query("CREATE TABLE st_src (id INT64, s STRUCT<a INT64>)");
+  Query("INSERT INTO st_src VALUES (1, STRUCT(10))");
+  Query("CREATE MATERIALIZED VIEW mv_st AS SELECT id, s FROM st_src");
+  Query("DROP TABLE st_src");
+  Query("CREATE TABLE st_src (id INT64, s STRUCT<a INT64, b INT64>)");
+  Query("INSERT INTO st_src VALUES (1, STRUCT(10, 20))");
+  EXPECT_EQ(refresh_status("mv_st"), StatusCode::kConflicts);
+  Query("DROP TABLE st_src");
+  Query("CREATE TABLE st_src (id INT64, s STRUCT<a STRING>)");
+  Query("INSERT INTO st_src VALUES (1, STRUCT('x'))");
+  EXPECT_EQ(refresh_status("mv_st"), StatusCode::kConflicts);
 }
 
 TEST_F(SqlDmlPathsCoverageTest,
