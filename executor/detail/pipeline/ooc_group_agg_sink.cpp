@@ -40,6 +40,7 @@
 #include "expression/rewrite.hpp"
 #include "expression/scalar_utils.hpp"
 #include "expression/stage_opt.hpp"
+#include "table/fastlanes_bitpack.hpp"
 #include "transaction/transaction.hpp"
 #include "type/collation.hpp"
 #include "type/row_block_codec.hpp"
@@ -1106,14 +1107,64 @@ AggregateInputView BorrowFlatTileColumn(const TileColumnView& col) noexcept {
 
 StatusOr<const int64_t*> WidenIntTileColumn(const TileColumnView& col,
                                             TileArena& arena) {
-  ASSIGN_OR_RETURN(int64_t*, dst,
-                   arena.AllocTypedPadded<int64_t>(col.phys_rows, false));
+  const uint32_t n = col.phys_rows;
+  ASSIGN_OR_RETURN(int64_t*, dst, arena.AllocTypedPadded<int64_t>(n, false));
+  if (col.encoding == TileEncoding::kForBp &&
+      col.phys_type.kind == PhysTypeKind::kI64 && n > 0U) {
+    const auto& fb = col.meta.for_bp;
+    bool unpacked = false;
+    if (fb.bit_width == 0U) {
+      std::fill_n(dst, n, fb.base);
+      unpacked = true;
+    } else if (fb.bit_width <= 64U && col.data != nullptr) {
+      const auto* src = static_cast<const uint8_t*>(col.data);
+      const auto base_u = static_cast<uint64_t>(fb.base);
+      if (fb.fastlanes &&
+          fb.packed_bytes >= fastlanes::TileByteSize(fb.bit_width) &&
+          fb.first_row <= fastlanes::kTileSize &&
+          n <= fastlanes::kTileSize - fb.first_row) {
+        if (fb.first_row == 0U && n == fastlanes::kTileSize) {
+          fastlanes::UnpackTile1024ForI64(src, fb.bit_width, base_u, fb.stride,
+                                          dst);
+        } else {
+          int64_t tmp[fastlanes::kTileSize];
+          fastlanes::UnpackTile1024ForI64(src, fb.bit_width, base_u, fb.stride,
+                                          tmp);
+          std::memcpy(dst, tmp + fb.first_row, n * sizeof(int64_t));
+        }
+        unpacked = true;
+      } else if (!fb.fastlanes && !fb.msb_first && fb.first_row == 0U &&
+                 fb.packed_bytes >=
+                     fastlanes::PackedByteSize(n, fb.bit_width)) {
+        fastlanes::UnpackLeBitsForI64(src, n, fb.bit_width, base_u, fb.stride,
+                                      dst);
+        unpacked = true;
+      }
+    }
+    if (unpacked) {
+      if (col.HasNulls()) {
+        const uint32_t words = (n + 63U) / 64U;
+        for (uint32_t w = 0; w < words; ++w) {
+          uint64_t bits = col.null_bm[w];
+          const uint32_t base_r = w * 64U;
+          while (bits != 0ULL) {
+            const uint32_t r =
+                base_r + static_cast<uint32_t>(std::countr_zero(bits));
+            if (r >= n) break;
+            dst[r] = 0;
+            bits &= bits - 1ULL;
+          }
+        }
+      }
+      return dst;
+    }
+  }
   if (!col.HasNulls()) {
-    for (uint32_t r = 0; r < col.phys_rows; ++r) {
+    for (uint32_t r = 0; r < n; ++r) {
       dst[r] = tile_detail::ReadIntPhysical(col, r);
     }
   } else {
-    for (uint32_t r = 0; r < col.phys_rows; ++r) {
+    for (uint32_t r = 0; r < n; ++r) {
       dst[r] = col.IsNullPhysical(r) ? 0 : tile_detail::ReadIntPhysical(col, r);
     }
   }
@@ -16597,7 +16648,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
                     grant_cache_->Reserve(initial_delta);
     size_t charged_delta = initial_delta;
     bool flushed = false;
-    trim_if_needed(initial_delta, &reserved);
+    if (sum_slots_per_group != 0) trim_if_needed(initial_delta, &reserved);
     if ((!reserved || !PipelineGroupTable::FitsGroupIds(compact_->Size(), 1) ||
          would_exceed_with_delta(initial_delta)) &&
         !compact_->Empty()) {
@@ -17504,7 +17555,8 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
                           grant_cache_->Reserve(initial_delta);
           size_t charged_delta = initial_delta;
           bool flushed = false;
-          trim_if_needed(initial_delta, &reserved);
+          if (sum_slots_per_group != 0)
+            trim_if_needed(initial_delta, &reserved);
           if ((!reserved ||
                !PipelineGroupTable::FitsGroupIds(compact_->Size(), 1) ||
                would_exceed_with_delta(initial_delta)) &&

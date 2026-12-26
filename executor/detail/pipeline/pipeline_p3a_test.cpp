@@ -10241,5 +10241,98 @@ TEST(PipelineP3aTest, HighProgramPreservesPreImportedRankingLimit) {
   }
 }
 
+TEST(PipelineP3aTest, StageGuardCapabilityAndSelectStageCrossBlockGuard) {
+  const Schema sc(
+      "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64),
+            Column("d", ValueType::kDouble)});
+  auto cap_for = [&](const Expression& expr, bool is_sel) {
+    LambLiteralFrame lits;
+    if (is_sel) {
+      const auto fs = LambFilterStage::Match(expr, sc, &lits);
+      EXPECT_TRUE(fs.has_value() && fs->predicate != nullptr);
+      return ComputeStageGuardCapability(fs->predicate->program, true);
+    }
+    const auto ps = LambProjectionStage::Match(0, expr, sc, &lits);
+    EXPECT_TRUE(ps.has_value());
+    return ComputeStageGuardCapability(ps->program, false);
+  };
+  const Expression cmp_int = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp("a"), BinaryOperation::kGreaterThan,
+                          ConstantValueExp(Value(int64_t{10}))),
+      BinaryOperation::kAnd,
+      BinaryExpressionExp(ColumnValueExp("b"), BinaryOperation::kLessThan,
+                          ConstantValueExp(Value(int64_t{20}))));
+  const Expression cmp_dbl =
+      BinaryExpressionExp(ColumnValueExp("d"), BinaryOperation::kGreaterThan,
+                          ConstantValueExp(Value(1.5)));
+  const Expression add_int = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp("a"), BinaryOperation::kAdd,
+                          ConstantValueExp(Value(int64_t{211}))),
+      BinaryOperation::kGreaterThan, ConstantValueExp(Value(int64_t{250})));
+  const Expression proj_add =
+      BinaryExpressionExp(ColumnValueExp("a"), BinaryOperation::kAdd,
+                          ConstantValueExp(Value(int64_t{7})));
+  const Expression proj_col = ColumnValueExp("a");
+
+  EXPECT_EQ(cap_for(cmp_int, true), StageGuardCapability::kFlatNarrowOnly);
+  EXPECT_EQ(cap_for(cmp_int, false), StageGuardCapability::kNone);
+  EXPECT_EQ(cap_for(cmp_dbl, true), StageGuardCapability::kNone);
+  EXPECT_EQ(cap_for(add_int, true), StageGuardCapability::kGeneral);
+  EXPECT_EQ(cap_for(proj_add, false), StageGuardCapability::kGeneral);
+  EXPECT_EQ(cap_for(proj_col, false), StageGuardCapability::kNone);
+
+  // SelectStageRows must re-validate cached EncodedStageCache guards across
+  // tiles (safe ZoneMap tile followed by out-of-range overflow tile).
+  if (!JitInt64Kernels::Available()) {
+    return;
+  }
+  const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
+  const ScopedEnvVar thresh("TINYLAMB_JIT_THRESHOLD_ROWS", "4");
+  const ScopedEnvVar force_tier("TINYLAMB_JIT_TIER", "a");
+  const Schema sc1("t", {Column("a", ValueType::kInt64)});
+  LambLiteralFrame lits;
+  const auto fs = LambFilterStage::Match(add_int, sc1, &lits);
+  ASSERT_TRUE(fs.has_value() && fs->predicate != nullptr);
+  const LambProjectionStage::Bound bound(*fs->predicate, std::move(lits),
+                                         std::nullopt);
+  LambSelectionKernel binding;
+  PipelineContext ctx(nullptr, QueryMemoryGrant{}, 1);
+  static constexpr std::array<uint8_t, 8> kZeroDeltas{};
+  auto make_forbp_tile = [&](int64_t v) {
+    TileColumnView col;
+    col.data = kZeroDeltas.data();
+    col.phys_rows = 8;
+    col.logical_type = ValueType::kInt64;
+    col.phys_type = PhysType::FromLogical(ValueType::kInt64);
+    col.encoding = TileEncoding::kForBp;
+    col.meta.for_bp = TileForBpMeta{.base = v,
+                                    .first_row = 0,
+                                    .packed_bytes = 8,
+                                    .bit_width = 8,
+                                    .stride = 1};
+    TileView tv;
+    tv.SetColumns(8, {col});
+    return tv;
+  };
+  ZoneMap safe_zm;
+  safe_zm.AddIntRange(0, 100, 8);
+  TileView t_safe = make_forbp_tile(50);
+  t_safe.SetZoneMaps({&safe_zm});
+  ZoneMap oob_zm;
+  oob_zm.AddIntRange(0, std::numeric_limits<int64_t>::max(), 8);
+  TileView t_oob = make_forbp_tile(std::numeric_limits<int64_t>::max());
+  t_oob.SetZoneMaps({&oob_zm});
+  std::vector<uint32_t> sel;
+
+  const auto r1 = SelectStageRows(&ctx, t_safe, sc1, bound, binding, 4, sel);
+  ASSERT_TRUE(r1.HasValue());
+  EXPECT_TRUE(r1.Value());
+  EXPECT_EQ(sel.size(), 8U);
+  EXPECT_NE(binding.encoded_kernels, nullptr);
+
+  const auto r2 = SelectStageRows(&ctx, t_oob, sc1, bound, binding, 4, sel);
+  EXPECT_FALSE(r2.HasValue());
+}
+
 }  // namespace
 }  // namespace tinylamb

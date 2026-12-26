@@ -288,20 +288,6 @@ class TupleCollectionSource final : public PipelineSource {
   std::string label_;
 };
 
-// One promotion per activation and input layout. Only immutable generated
-// code is shared. Input pointers and output rows belong to the caller.
-struct LambSelectionKernel {
-  std::atomic<size_t> rows{};
-  std::atomic<bool> lookup_done{false};
-  std::atomic<bool> promoted{false};
-  std::once_flag promote;
-  std::optional<JitInt64Kernels> kernel;
-  // Lazily allocated only when a packed kDec64/kDec128 chunk is observed;
-  // variants share `rows` so warmup progress carries across layout changes.
-  std::once_flag init_decimal;
-  std::unique_ptr<LambDecimalKernelCache> decimal_kernels;
-};
-
 struct GuardedStageKernel {
   struct SlotBound {
     ValueType type{ValueType::kNull};
@@ -319,6 +305,57 @@ struct GuardedStageKernel {
   std::vector<SlotBound> bounds;
   std::vector<int64_t> frame_literals;
   JitInt64Kernels kernel;
+};
+
+enum class StageGuardCapability : uint8_t {
+  kNone = 0,
+  kFlatNarrowOnly = 1,
+  kGeneral = 2,
+};
+
+[[nodiscard]] StageGuardCapability ComputeStageGuardCapability(
+    const LambScalar& program, bool is_selection) noexcept;
+
+struct EncodedStageCache {
+  static constexpr size_t kMaxEncodedInputs = 32;
+  static constexpr size_t kMaxSlots = 4;
+  struct Slot {
+    std::once_flag claim;
+    std::array<StageProgram::EncodedReadSpec, kMaxEncodedInputs> specs{};
+    size_t spec_count{0};
+    std::atomic<size_t> rows{0};
+    std::atomic<bool> lookup_done{false};
+    std::atomic<bool> promoted{false};
+    std::once_flag promote;
+    std::optional<JitEncodedStage> kernel;
+    std::atomic<bool> guarded_lookup_done{false};
+    std::atomic<bool> guarded_promoted{false};
+    std::once_flag promote_guarded;
+    GuardedStageKernel::FrameGuardSpec guard_spec;
+    std::optional<JitEncodedStage> guarded_kernel;
+  };
+  StageGuardCapability guard_cap{StageGuardCapability::kGeneral};
+  mutable std::array<Slot, kMaxSlots> slots;
+  [[nodiscard]] Slot* FindOrClaim(
+      std::span<const StageProgram::EncodedReadSpec> specs) const;
+};
+
+// One promotion per activation and input layout. Only immutable generated
+// code is shared. Input pointers and output rows belong to the caller.
+struct LambSelectionKernel {
+  std::atomic<size_t> rows{};
+  std::atomic<bool> lookup_done{false};
+  std::atomic<bool> promoted{false};
+  std::once_flag promote;
+  std::optional<JitInt64Kernels> kernel;
+  // Lazily allocated only when a packed kDec64/kDec128 chunk is observed;
+  // variants share `rows` so warmup progress carries across layout changes.
+  std::once_flag init_decimal;
+  std::unique_ptr<LambDecimalKernelCache> decimal_kernels;
+  // Lazily allocated when encoded-domain JIT is probed (SelectStageRows /
+  // TryFilterRunAligned); shares `rows` with flat selection warmup.
+  std::once_flag init_encoded;
+  std::unique_ptr<EncodedStageCache> encoded_kernels;
 };
 
 struct MultiFrameGuardedKernel {
@@ -758,9 +795,13 @@ class ParallelTableScanSource final : public PipelineSource {
     LambProjectionStage::Bound cold;
     StageProgram stage_program{};
     size_t threshold{JitDefaultThresholdRows()};
-    static constexpr size_t kMaxEncodedInputs = 32;
+    static constexpr size_t kMaxEncodedInputs =
+        EncodedStageCache::kMaxEncodedInputs;
+    StageGuardCapability guard_cap{StageGuardCapability::kGeneral};
+    bool stage_jit_enabled{true};
     mutable LambSelectionKernel flat;
     mutable std::once_flag init_guarded;
+    mutable std::atomic<bool> guarded_lookup_done{false};
     mutable std::atomic<bool> guarded_ready{false};
     mutable std::optional<GuardedStageKernel> guarded_stage;
     // Input ordinals are independent of projected and physical column slots.
@@ -768,22 +809,7 @@ class ParallelTableScanSource final : public PipelineSource {
     size_t slot_count{};
     std::vector<uint8_t> input_columns;
     // Only specialize observed layouts, with a fixed budget per predicate.
-    struct EncodedBinding {
-      std::once_flag claim;
-      std::array<StageProgram::EncodedReadSpec, kMaxEncodedInputs> specs{};
-      size_t spec_count{0};
-      std::atomic<size_t> rows{0};
-      std::atomic<bool> lookup_done{false};
-      std::atomic<bool> promoted{false};
-      std::once_flag promote;
-      std::optional<JitEncodedStage> kernel;
-      std::atomic<bool> guarded_lookup_done{false};
-      std::atomic<bool> guarded_promoted{false};
-      std::once_flag promote_guarded;
-      GuardedStageKernel::FrameGuardSpec guard_spec;
-      std::optional<JitEncodedStage> guarded_kernel;
-    };
-    mutable std::array<EncodedBinding, 4> encoded;
+    mutable EncodedStageCache encoded;
     struct EncodedLookupResult {
       const JitEncodedStage* kernel{nullptr};
       bool below_threshold{false};
@@ -1021,8 +1047,11 @@ class FilterOp final : public PipelineOperator {
     // The prototype and all its workers belong to one graph activation.
     mutable LambSelectionKernel flat;
     mutable std::once_flag init_guarded;
+    mutable std::atomic<bool> guarded_lookup_done{false};
     mutable std::atomic<bool> guarded_ready{false};
     mutable std::optional<GuardedStageKernel> guarded_stage;
+    StageGuardCapability guard_cap{StageGuardCapability::kGeneral};
+    bool stage_jit_enabled{true};
     std::optional<Estimate> estimate;
     mutable std::atomic<uint64_t> input_rows{}, output_rows{};
     mutable std::atomic<size_t> direct_batches{}, fused_batches{};
@@ -1148,6 +1177,7 @@ class ProjectOp final : public PipelineOperator {
     mutable std::atomic<size_t> rows_seen{0};
     mutable LambSelectionKernel call_guard_jit;
     std::unique_ptr<LambSelectionKernel[]> output_jit;
+    std::unique_ptr<EncodedStageCache[]> output_encoded_jit;
     mutable R4bSlot<JitInt64Kernels> wide_slot;
     mutable std::once_flag init_guarded;
     mutable std::optional<GuardedStageKernel> guarded_stage;
