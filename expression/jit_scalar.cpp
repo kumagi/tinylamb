@@ -250,9 +250,13 @@ void CodegenBuilder::EmitStage(
     uint32_t col_idx{};
     bool is_slice{};
     LambScalar::DecimalInput decimal{};
+    // When != SIZE_MAX, `inputs_base` is `outputs` (`arg0`) and the input
+    // array pointer is loaded lazily from `outputs[out_slot].inputs`.
+    size_t out_slot{SIZE_MAX};
   };
   size_t total_in_sets = 0;
   size_t total_likes = 0;
+  size_t total_div_magic = 0;
   size_t total_str_cmps = 0;
   size_t total_in_cols = 0;
   auto count_stage_shape = [&](const LambScalar* p,
@@ -268,6 +272,7 @@ void CodegenBuilder::EmitStage(
       } else if (inst.kind == LK::kDerivedFrame) {
         if (inst.GetDerivedKind() == DK::kInSetDesc) ++total_in_sets;
         if (inst.GetDerivedKind() == DK::kLikeDesc) ++total_likes;
+        if (inst.GetDerivedKind() == DK::kDivMagicI64) ++total_div_magic;
       } else if (inst.kind == LK::kBinary &&
                  p->code[inst.lhs].type == VT::kVarChar &&
                  IsComparison(inst.op) && !LambScalar::IsLike(inst.op)) {
@@ -286,7 +291,9 @@ void CodegenBuilder::EmitStage(
   const bool fg_assume_nn = is_fused_grouped && grouped->assume_nonnull;
   const bool defer_in_ptrs =
       (is_reduce && total_in_cols >= 6U) || is_fused_grouped ||
-      (!is_any_agg && !packed && simd_width == 0 && total_in_cols >= 5U);
+      (!is_any_agg && !packed && simd_width == 0 &&
+       (total_in_cols >= 5U || (any_call && total_in_cols >= 2U) ||
+        (filter != nullptr && output_count >= 2U)));
   // Hoist Input {values, nulls} descriptors once in the outer entry block when
   // they fit in GPRs, or record `inputs_base` + `col_idx` for deferred loads.
   const bool hoist_nonnull_inputs =
@@ -295,7 +302,8 @@ void CodegenBuilder::EmitStage(
   auto load_inputs = [&](const LambScalar& program, Val* inputs_ptr,
                          span<const uint32_t> sources,
                          span<const LambScalar::DecimalInput> dec_specs,
-                         span<const uint8_t> needed = {}) {
+                         span<const uint8_t> needed = {},
+                         size_t out_slot = SIZE_MAX) {
     using Input = LambScalar::Input;
     static_assert(sizeof(Input) == 2 * sizeof(void*) &&
                   offsetof(Input, nulls) == sizeof(void*));
@@ -315,7 +323,8 @@ void CodegenBuilder::EmitStage(
                           inputs_ptr,
                           inst.lhs,
                           LambScalar::SliceInput(inst.type),
-                          dec};
+                          dec,
+                          out_slot};
       } else {
         const auto base = uint64_t{inst.lhs} * 2;
         Val* bm = hoist_nonnull_inputs
@@ -407,15 +416,32 @@ void CodegenBuilder::EmitStage(
   // Defer output descriptor pointer loads when a scalar stage has enough
   // outputs to spill them into `(%rsp)` if hoisted in `entry`.
   const bool defer_out_ptrs = !is_any_agg && !packed && simd_width == 0 &&
-                              active_out_slots.size() >= 2U &&
-                              (any_call || active_out_slots.size() >= 4U);
+                              ((any_call && !active_out_slots.empty()) ||
+                               active_out_slots.size() >= 4U);
+  const bool fg_has_sum_double =
+      is_fused_grouped && std::ranges::any_of(reduce_aggs, [](const auto& a) {
+        return a.spec.kind == JitStageAggKind::kSumDouble;
+      });
+  const bool fg_defer_expr_stage =
+      is_fused_grouped && grouped->star_steps.empty() && grouped->is_dense &&
+      !grouped->keys.empty() && (fg_assume_nn || !grouped->keys[0].nullable) &&
+      (fg_has_sum_double || total_div_magic >= 2U);
+  vector<uint8_t> fg_defer_expr(programs.size(), 0U);
+  if (fg_defer_expr_stage) {
+    for (size_t i = 0; i < programs.size(); ++i) {
+      const bool is_key_expr = std::ranges::any_of(
+          grouped->keys, [i](const auto& kb) { return kb.expr_index == i; });
+      if (!is_key_expr && !programs[i]->NeedsArena()) fg_defer_expr[i] = 1U;
+    }
+  }
   Val* reduce_expr_in_arr = nullptr;
   Val* reduce_expr_lit_arr = nullptr;
   if (is_any_agg) {
     bool any_er = false;
     bool any_el = false;
-    for (const LambScalar* p : programs) {
-      const auto req = p->RequiredBindings();
+    for (size_t i = 0; i < programs.size(); ++i) {
+      if (is_fused_grouped && fg_defer_expr[i]) continue;
+      const auto req = programs[i]->RequiredBindings();
       any_er |= req.row;
       any_el |= req.query;
     }
@@ -433,7 +459,7 @@ void CodegenBuilder::EmitStage(
   bindings.reserve(output_count);
   for (size_t i = 0; i < output_count; ++i) {
     if (is_any_agg) {
-      if (i >= programs.size()) {
+      if (i >= programs.size() || (is_fused_grouped && fg_defer_expr[i])) {
         bindings.push_back({.output_idx = i});
         continue;
       }
@@ -484,10 +510,14 @@ void CodegenBuilder::EmitStage(
     const span<const uint32_t> src =
         links.sources.empty() ? span<const uint32_t>{}
                               : span<const uint32_t>{links.sources[i]};
-    auto cols = need_row
-                    ? load_inputs(*programs[i], field(0), src,
-                                  frame_decimals(filter_offset + i), needed)
-                    : vector<InputBinding>{};
+    const bool defer_out_in = defer_out_ptrs && any_call && defer_in_ptrs;
+    auto cols = need_row ? load_inputs(*programs[i],
+                                       defer_out_in
+                                           ? static_cast<Val*>(outer->getArg(0))
+                                           : static_cast<Val*>(field(0)),
+                                       src, frame_decimals(filter_offset + i),
+                                       needed, defer_out_in ? i : SIZE_MAX)
+                         : vector<InputBinding>{};
     Val* literals = need_query ? field(1) : nullptr;
     bindings.push_back({.cols = std::move(cols),
                         .literals = literals,
@@ -625,7 +655,7 @@ void CodegenBuilder::EmitStage(
       SetParamNonNullAlignDeref(outer, 3, alignof(uint32_t), sizeof(uint32_t));
     } else {
       if (output_count > 0) {
-        if (defer_out_ptrs && output_count >= 4U) {
+        if (defer_out_ptrs && (output_count >= 4U || any_call)) {
           // Omit `dereferenceable` on wide deferred-output descriptors so LICM
           // does not hoist every output's `values`/`nulls` pointer into entry
           // and spill them across L19 slices.
@@ -798,17 +828,23 @@ void CodegenBuilder::EmitStage(
       out_lits[id] = it->second;
     }
   };
+  const bool defer_num_lits =
+      !is_any_agg && !packed && simd_width == 0 && any_call && defer_in_ptrs;
   vector<Val*> filter_imm_str_globals;
   vector<HoistedNumLit> filter_hoisted_num_lits;
   if (filter) {
     init_imm_str_globals(*filter, filter_imm_str_globals);
-    init_hoisted_num_lits(*filter, filter_literals, filter_hoisted_num_lits);
+    if (!defer_num_lits) {
+      init_hoisted_num_lits(*filter, filter_literals, filter_hoisted_num_lits);
+    }
   }
   for (size_t i = 0; i < programs.size(); ++i) {
     const span<const uint8_t> needed = needed_of(i);
     init_imm_str_globals(*programs[i], bindings[i].imm_str_globals, needed);
-    init_hoisted_num_lits(*programs[i], bindings[i].literals,
-                          bindings[i].hoisted_num_lits, needed);
+    if (!defer_num_lits && !(is_fused_grouped && fg_defer_expr[i])) {
+      init_hoisted_num_lits(*programs[i], bindings[i].literals,
+                            bindings[i].hoisted_num_lits, needed);
+    }
   }
   auto call_store_numeric_parts = [&](Val* hi, Val* lo, Val* scale) -> Val* {
     auto* callee = u.DeclareHelper("TinylambStoreNumericParts", u.ptr,
@@ -827,6 +863,51 @@ void CodegenBuilder::EmitStage(
   // delegate to PreserveMost runtime helpers instead.
   const bool inline_like_desc = total_likes <= 1U && output_count <= 1U;
   const bool inline_str_cmp = total_str_cmps <= 2U;
+  const bool defer_div_magic = (!is_any_agg && !packed && simd_width == 0 &&
+                                filter != nullptr && defer_in_ptrs) ||
+                               (is_fused_grouped && total_div_magic >= 2U);
+  auto unpack_div_magic = [&](Val* lits, uint64_t off) -> DerivedBinding {
+    Val* w0 = load_in(u.i64, lits, u.I64(off));
+    Val* w1 = load_in(u.i64, lits, u.I64(off + 1));
+    DerivedBinding db;
+    db.w0 = w0;
+    db.w1 = w1;
+    db.shift = u.And(w1, u.I64(LambScalar::kDivMagicShiftMask));
+    if (!dm_normal_only && defer_div_magic && simd_width == 0) {
+      // Bail to Tier C0/AST replay for rare zero/error/+1/-1 divisors so the
+      // 4 special-case flags do not stay live across high-pressure loops.
+      constexpr uint64_t kSpecialMask = LambScalar::kDivMagicErrMask |
+                                        LambScalar::kDivMagicPosOne |
+                                        LambScalar::kDivMagicNegOne;
+      EmitBailIf(fn, u.Ne(u.And(w1, u.I64(kSpecialMask)), u.I64(0)), overflow,
+                 "dm.norm");
+      db.is_zero = BFalse(u);
+      db.is_err_replay = BFalse(u);
+      db.is_pos1 = BFalse(u);
+      db.is_neg1 = BFalse(u);
+    } else if (!dm_normal_only) {
+      Val* err_tag = u.And(w1, u.I64(LambScalar::kDivMagicErrMask));
+      db.is_zero = u.Eq(err_tag, u.I64(uint64_t{LambScalar::kDerivedErrSql}
+                                       << LambScalar::kDivMagicErrShift));
+      // Any non-zero error tag other than kDerivedErrSql routes to replay.
+      db.is_err_replay = u.And(u.Ne(err_tag, u.I64(0)), u.Not(db.is_zero));
+      db.is_pos1 =
+          u.Ne(u.And(w1, u.I64(LambScalar::kDivMagicPosOne)), u.I64(0));
+      db.is_neg1 =
+          u.Ne(u.And(w1, u.I64(LambScalar::kDivMagicNegOne)), u.I64(0));
+    } else {
+      db.is_zero = BFalse(u);
+      db.is_err_replay = BFalse(u);
+      db.is_pos1 = BFalse(u);
+      db.is_neg1 = BFalse(u);
+    }
+    db.is_add = u.Ne(u.And(w1, u.I64(LambScalar::kDivMagicAdd)), u.I64(0));
+    db.is_sub = u.Ne(u.And(w1, u.I64(LambScalar::kDivMagicSub)), u.I64(0));
+    db.is_pow2 =
+        u.And(u.Ne(u.And(w1, u.I64(LambScalar::kDivMagicPow2)), u.I64(0)),
+              u.Ule(db.shift, u.I64(62)));
+    return db;
+  };
   auto init_derived = [&](const LambScalar& program, Val* literals,
                           span<const uint8_t> needed = {}) {
     DerivedMap out;
@@ -847,34 +928,12 @@ void CodegenBuilder::EmitStage(
         Val* slot = Gep(u, u.i64, literals, u.I64(off));
         out.emplace(key, DerivedBinding{slot, literals});
       } else if (dk == DK::kDivMagicI64) {
-        Val* w0 = load_in(u.i64, literals, u.I64(off));
-        Val* w1 = load_in(u.i64, literals, u.I64(off + 1));
-        DerivedBinding db;
-        db.w0 = w0;
-        db.w1 = w1;
-        db.shift = u.And(w1, u.I64(LambScalar::kDivMagicShiftMask));
-        if (!dm_normal_only) {
-          Val* err_tag = u.And(w1, u.I64(LambScalar::kDivMagicErrMask));
-          db.is_zero = u.Eq(err_tag, u.I64(uint64_t{LambScalar::kDerivedErrSql}
-                                           << LambScalar::kDivMagicErrShift));
-          // Any non-zero error tag other than kDerivedErrSql routes to replay.
-          db.is_err_replay = u.And(u.Ne(err_tag, u.I64(0)), u.Not(db.is_zero));
-          db.is_pos1 =
-              u.Ne(u.And(w1, u.I64(LambScalar::kDivMagicPosOne)), u.I64(0));
-          db.is_neg1 =
-              u.Ne(u.And(w1, u.I64(LambScalar::kDivMagicNegOne)), u.I64(0));
+        if (defer_div_magic) {
+          out.emplace(key, DerivedBinding{
+                               .w0 = nullptr, .w1 = literals, .lazy_off = off});
         } else {
-          db.is_zero = BFalse(u);
-          db.is_err_replay = BFalse(u);
-          db.is_pos1 = BFalse(u);
-          db.is_neg1 = BFalse(u);
+          out.emplace(key, unpack_div_magic(literals, off));
         }
-        db.is_add = u.Ne(u.And(w1, u.I64(LambScalar::kDivMagicAdd)), u.I64(0));
-        db.is_sub = u.Ne(u.And(w1, u.I64(LambScalar::kDivMagicSub)), u.I64(0));
-        db.is_pow2 =
-            u.And(u.Ne(u.And(w1, u.I64(LambScalar::kDivMagicPow2)), u.I64(0)),
-                  u.Ule(db.shift, u.I64(62)));
-        out.emplace(key, db);
       } else if (dk == DK::kInSetDesc) {
         bool is_str_set = false;
         for (const auto& ci : program.code) {
@@ -921,6 +980,7 @@ void CodegenBuilder::EmitStage(
   const DerivedMap filter_derived =
       filter ? init_derived(*filter, filter_literals) : DerivedMap{};
   for (size_t i = 0; i < programs.size(); ++i) {
+    if (is_fused_grouped && fg_defer_expr[i]) continue;
     const span<const uint8_t> needed = needed_of(i);
     bindings[i].derived =
         init_derived(*programs[i], bindings[i].literals, needed);
@@ -933,6 +993,9 @@ void CodegenBuilder::EmitStage(
     optional<uint8_t> static_scale{};
     Val* i64_val{};    // non-null iff i128_val == sext(i64_val, i128)
     Val* arena_ptr{};  // optional live Numeric128* in arena (reused on escape)
+    Val* leaf_base{};  // deferred `TinylambReadNumericLeaf` input base (when
+                       // i128_val == nullptr)
+    Val* leaf_row{};   // deferred `TinylambReadNumericLeaf` row index
   };
   struct Checked {
     SsaLane value;
@@ -980,7 +1043,8 @@ void CodegenBuilder::EmitStage(
                       span<const pair<Val*, Val*>> blk_bm_words = {},
                       span<const uint8_t> needed = {},
                       span<const size_t> only_roots = {},
-                      span<Val* const> col_rows = {}) {
+                      span<Val* const> col_rows = {},
+                      size_t lit_out_slot = SIZE_MAX) {
     // Unified explicit-mask SSA error model: every instruction carries its own
     // catchable SQL error bit in values[id].failed (fatal/arena failures live
     // separately in runtime_failure and are never absorbed by IFERROR).
@@ -1014,7 +1078,10 @@ void CodegenBuilder::EmitStage(
         const auto it =
             derived.find(LambScalar::DerivedUseKey(DK::kDivMagicI64, ri.lhs));
         if (it == derived.end()) return std::nullopt;
-        const auto& dm = it->second;
+        const DerivedBinding dm =
+            it->second.w0 != nullptr
+                ? it->second
+                : unpack_div_magic(it->second.w1, it->second.lazy_off);
         Val* prod = u.Mul(SExt(u, lv.bits, u.i128), SExt(u, dm.w0, u.i128));
         Val* q = Trunc(u, u.b.CreateLShr(prod, 64), u.i64);
         q = u.Sel(dm.is_add, u.Add(q, lv.bits), q);
@@ -1056,13 +1123,19 @@ void CodegenBuilder::EmitStage(
     // E12: count uses so single-use kConcat(kConcat(a, b), c) fuses to 1 alloc.
     vector<uint32_t> use_counts;
     vector<uint8_t> fused_inner_concat;
+    vector<uint8_t> defer_num_leaf;
     if (hoist.empty()) {
       const bool has_concat =
           std::ranges::any_of(program.code, [](const auto& ins) {
             return ins.kind == LK::kCallBuiltin && ins.builtin == SF::kConcat &&
                    ins.arity == 2;
           });
-      if (has_concat) {
+      const bool can_defer_num_leaf =
+          err_io == nullptr && !is_any_agg && defer_num_lits &&
+          std::ranges::any_of(program.code, [](const auto& ins) {
+            return ins.kind == LK::kInput && ins.type == VT::kNumeric;
+          });
+      if (has_concat || can_defer_num_leaf) {
         use_counts.assign(count, 0);
         if (program.outputs.empty()) {
           use_counts[count - 1] += 2;  // Implicit root cannot be skipped.
@@ -1074,6 +1147,26 @@ void CodegenBuilder::EmitStage(
             ++use_counts[child];
           });
         }
+      }
+      if (can_defer_num_leaf) {
+        defer_num_leaf.assign(count, 0);
+        for (uint32_t i = 0; i < count; ++i) {
+          const auto& ui = program.code[i];
+          if (ui.kind != LK::kBinary || ui.type != VT::kNumeric ||
+              (ui.op != BO::kAdd && ui.op != BO::kSubtract &&
+               ui.op != BO::kMultiply)) {
+            continue;
+          }
+          const auto& li = program.code[ui.lhs];
+          if (li.kind == LK::kInput && li.type == VT::kNumeric &&
+              use_counts[ui.lhs] == 1 && ui.lhs != ui.rhs &&
+              ui.rhs > ui.lhs + 1U &&
+              program.MaskOf(i) == program.MaskOf(ui.lhs)) {
+            defer_num_leaf[ui.lhs] = 1;
+          }
+        }
+      }
+      if (has_concat) {
         fused_inner_concat.assign(count, 0);
         for (uint32_t i = 0; i < count; ++i) {
           const auto& outer_c = program.code[i];
@@ -1169,6 +1262,24 @@ void CodegenBuilder::EmitStage(
       auto* num_ptr = u.b.CreateCall(callee, {arena_val, base, index});
       TagAlias(num_ptr, nullptr, all_out_md);
       auto* ok_i1 = IsNotNullP(u, num_ptr);
+      if (err_io == nullptr) {
+        // Fatal corrupt/OOM from TinylambReadNumericLeaf bypasses IFERROR and
+        // returns UINT64_MAX; bail straight to `overflow` instead of carrying
+        // an `nl.fail` PHI across sibling reads.
+        CBr(u, ok_i1, ok_bb, overflow, u.LikelyWeights());
+        SetIP(u, ok_bb);
+        const auto [v128, sc] = load_num128(num_ptr);
+        Br(u, done_bb);
+        SetIP(u, done_bb);
+        auto* v_p = u.b.CreatePHI(u.i128, 2, "nl.v");
+        v_p->addIncoming(zero128, cur_bb);
+        v_p->addIncoming(v128, ok_bb);
+        auto* sc_p = u.b.CreatePHI(u.i64, 2, "nl.sc");
+        sc_p->addIncoming(u.I64(0), cur_bb);
+        sc_p->addIncoming(sc, ok_bb);
+        return {SsaLane{u.I64(0), missing, false},
+                DecReg{v_p, sc_p, std::nullopt, nullptr, nullptr}};
+      }
       CBr(u, ok_i1, ok_bb, done_bb, u.LikelyWeights());
       SetIP(u, ok_bb);
       const auto [v128, sc] = load_num128(num_ptr);
@@ -1536,6 +1647,11 @@ void CodegenBuilder::EmitStage(
           const auto& op_inst = program.code[op_id];
           if (op_inst.type == VT::kNumeric) {
             if (ch.dec.i128_val != nullptr) return ch.dec;
+            if (ch.dec.leaf_base != nullptr) {
+              return read_numeric_leaf(ch.dec.leaf_base, ch.dec.leaf_row,
+                                       ch.value.is_null)
+                  .second;
+            }
             return std::nullopt;
           }
           if (op_inst.type == VT::kInt64 && !LambScalar::Predicate(op_inst)) {
@@ -1908,10 +2024,15 @@ void CodegenBuilder::EmitStage(
           Val* data = in_col.data;
           Val* bitmap = in_col.bitmap;
           if (data == nullptr && in_col.inputs_base != nullptr) {
+            Val* in_arr =
+                in_col.out_slot != SIZE_MAX
+                    ? static_cast<Val*>(load_in(u.ptr, in_col.inputs_base,
+                                                u.I64(4 * in_col.out_slot)))
+                    : in_col.inputs_base;
             const uint64_t base_slot = uint64_t{in_col.col_idx} * 2;
-            data = load_in(u.ptr, in_col.inputs_base, u.I64(base_slot));
+            data = load_in(u.ptr, in_arr, u.I64(base_slot));
             if (!assume_nonnull) {
-              bitmap = load_in(u.ptr, in_col.inputs_base, u.I64(base_slot + 1));
+              bitmap = load_in(u.ptr, in_arr, u.I64(base_slot + 1));
             }
           }
           Val* hoisted_bm_word = nullptr;
@@ -1945,9 +2066,17 @@ void CodegenBuilder::EmitStage(
           if (inst.type == VT::kNumeric) {
             const auto& col = cols[inst.lhs];
             if (col.decimal.layout == DecimalLayout::kNone) {
-              auto [lane, dreg] = read_numeric_leaf(data, in_row, missing);
-              value = lane;
-              dec = dreg;
+              if (!defer_num_leaf.empty() && defer_num_leaf[id]) {
+                // Defer `TinylambReadNumericLeaf` until its single numeric
+                // arithmetic user so `(lo, hi, sc)` do not spill across `rhs`.
+                value = SsaLane{u.I64(0), missing, false};
+                dec = DecReg{nullptr, nullptr, std::nullopt, nullptr,
+                             nullptr, data,    in_row};
+              } else {
+                auto [lane, dreg] = read_numeric_leaf(data, in_row, missing);
+                value = lane;
+                dec = dreg;
+              }
             } else {
               auto guarded_load = [&](const char* tag, Val* zero_v, auto&& ld) {
                 return assume_nonnull
@@ -2037,8 +2166,13 @@ void CodegenBuilder::EmitStage(
               auto* done_bb = u.BB(fn, "numeric_lit.m");
               CBr(u, active, ld_bb, done_bb);
               SetIP(u, ld_bb);
-              auto* offset = load_in(u.i64, literals, u.I64(inst.lhs));
-              auto* body = Gep(u, u.i64, literals, offset);
+              Val* lit_ptr =
+                  (defer_num_lits && lit_out_slot != SIZE_MAX)
+                      ? static_cast<Val*>(load_in(u.ptr, outer->getArg(0),
+                                                  u.I64(4 * lit_out_slot + 1)))
+                      : literals;
+              auto* offset = load_in(u.i64, lit_ptr, u.I64(inst.lhs));
+              auto* body = Gep(u, u.i64, lit_ptr, offset);
               auto* hi = load_in(u.i64, body, u.I64(0));
               auto* lo = load_in(u.i64, body, u.I64(1));
               auto* sc_ld = load_in(u.i64, body, u.I64(2));
@@ -3114,6 +3248,10 @@ void CodegenBuilder::EmitStage(
       filter_cache.back().failed == BFalse(u);
   vector<vector<Checked>> precomputed;
   for (size_t i = 0; i < programs.size(); ++i) {
+    if (is_fused_grouped && fg_defer_expr[i]) {
+      precomputed.emplace_back();
+      continue;
+    }
     const span<const uint8_t> needed = needed_of(i);
     precomputed.push_back(precompute(*programs[i], bindings[i].literals,
                                      use_opt_facts ? &proj_opts[i] : nullptr,
@@ -3276,22 +3414,39 @@ void CodegenBuilder::EmitStage(
                          span<const pair<Val*, Val*>> blk_bm_words = {},
                          bool packed_all_nonnull = false,
                          span<const size_t> slice_slots = {},
-                         span<const uint8_t> slice_needed = {}) {
+                         span<const uint8_t> slice_needed = {},
+                         int split_pass = 0) {
+      // `split_pass`: 0 = normal, 1 = filter-only pass writing surviving row
+      // indices to `logical_rows_arg`, 2 = project-only pass gathering rows
+      // from `logical_rows_arg`.
+      const bool eff_filter = filter != nullptr && split_pass != 2;
+      const bool eff_proj = !programs.empty() && split_pass != 1;
+      const bool eff_carry_nw = carry_nw && split_pass != 1;
+      const bool eff_flat_flush =
+          flat_flush_nw || (carry_nw && split_pass == 2);
+      const size_t eff_nw_base =
+          (eff_filter ? 1U : 0U) + (sink_errors ? 1U : 0U);
       const bool has_slice = !slice_slots.empty();
       const size_t body_nw_count =
-          carry_nw ? (has_slice ? slice_slots.size() : nw_count) : 0U;
+          eff_carry_nw ? (has_slice ? slice_slots.size() : nw_count) : 0U;
       return [&, bounds_checked, blk_base, blk_bm_words, packed_all_nonnull,
-              is_dense, assume_nonnull, nw_base, carry_nw, has_slice,
-              slice_slots, slice_needed, body_nw_count,
-              flat_flush_nw](Val* lane, const auto& state) -> vector<Val*> {
-        Val* cursor = filter ? static_cast<Val*>(state[0]) : lane;
-        Val* err_acc =
-            sink_errors ? static_cast<Val*>(state[filter ? 1 : 0]) : nullptr;
+              is_dense, assume_nonnull, eff_filter, eff_proj, eff_carry_nw,
+              eff_flat_flush, eff_nw_base, has_slice, slice_slots, slice_needed,
+              body_nw_count,
+              split_pass](Val* lane, const auto& state) -> vector<Val*> {
+        Val* cursor = eff_filter ? static_cast<Val*>(state[0]) : lane;
+        Val* err_acc = sink_errors
+                           ? static_cast<Val*>(state[eff_filter ? 1 : 0])
+                           : nullptr;
         vector<Val*> cur_nw(body_nw_count);
         for (size_t k = 0; k < body_nw_count; ++k)
-          cur_nw[k] = static_cast<Val*>(state[nw_base + k]);
-        Val* physical = PhysicalRow(optional_rows, lane, in_scope_md,
-                                    all_out_md, /*inbounds=*/true);
+          cur_nw[k] = static_cast<Val*>(state[eff_nw_base + k]);
+        Val* physical =
+            split_pass == 2
+                ? PhysicalRow(logical_rows_arg, lane, rows_alias.scope,
+                              rows_alias.noalias, /*inbounds=*/true)
+                : PhysicalRow(optional_rows, lane, in_scope_md, all_out_md,
+                              /*inbounds=*/true);
         Val* lane_dirty = BFalse(u);
         auto finish_lane = [&](Val* dirty) {
           // Rewind only when an arena-allocating helper actually ran on this
@@ -3307,8 +3462,9 @@ void CodegenBuilder::EmitStage(
           });
         };
         auto record = [&] {
-          u.StoreAt(u.i32, Trunc(u, lane, u.i32), logical_rows_arg, cursor, 0,
-                    /*inbounds=*/true);
+          auto* st = u.StoreAt(u.i32, Trunc(u, lane, u.i32), logical_rows_arg,
+                               cursor, 0, /*inbounds=*/true);
+          TagAlias(st, rows_alias.scope, rows_alias.noalias);
         };
         vector<Checked> passing;
         auto project = [&](Val** dirty_io, Val** err_io, Val* bit_off,
@@ -3327,9 +3483,9 @@ void CodegenBuilder::EmitStage(
                 precomputed[i], {}, nullptr, nullptr, passing,
                 links.sources.empty() ? span<const uint32_t>{}
                                       : span<const uint32_t>{links.sources[i]},
-                dirty_io, err_io, is_dense, assume_nonnull,
+                dirty_io, err_io, is_dense && split_pass != 2, assume_nonnull,
                 use_opt_facts ? &proj_opts[i] : nullptr, blk_bm_words, needed,
-                only_r);
+                only_r, {}, defer_num_lits ? i : SIZE_MAX);
             auto store = [&](size_t id, size_t out_idx, size_t nw_pos) {
               const Binding& dest = bindings[out_idx];
               auto result = values[id].value;
@@ -3374,31 +3530,32 @@ void CodegenBuilder::EmitStage(
               TagAlias(u.StoreAt(store_ty, store_val, get_out_values(dest),
                                  cursor, 0, /*inbounds=*/true),
                        dest.val_alias.scope, dest.val_alias.noalias);
-              if (carry_nw) {
+              if (eff_carry_nw) {
                 nw_io[nw_pos] =
                     append_null_bit(nw_io[nw_pos], result.is_null, bit_off);
               }
             };
             for_each_active_root(i, only_r, store);
           }
-          if (filter) record();
-          return filter ? u.b.CreateAdd(cursor, u.I64(1), "", /*HasNUW=*/true,
-                                        /*HasNSW=*/false)
-                        : cursor;
+          if (eff_filter) record();
+          return eff_filter
+                     ? u.b.CreateAdd(cursor, u.I64(1), "", /*HasNUW=*/true,
+                                     /*HasNSW=*/false)
+                     : cursor;
         };
-        if (!filter) {
+        if (!eff_filter) {
           Val* lane_err = BFalse(u);
-          Val* bit_off = !carry_nw ? nullptr
-                                   : (blk_base ? u.Sub(lane, blk_base)
-                                               : u.And(lane, u.I64(63)));
+          Val* bit_off = !eff_carry_nw ? nullptr
+                                       : (blk_base ? u.Sub(lane, blk_base)
+                                                   : u.And(lane, u.I64(63)));
           vector<Val*> next_nw = cur_nw;
           (void)project(reuse ? &lane_dirty : nullptr,
                         sink_errors ? &lane_err : nullptr, bit_off, next_nw);
-          if (flat_flush_nw)
+          if (eff_flat_flush)
             flush_pending_if_full(lane, bit_off, next_nw, slice_slots);
           finish_lane(lane_dirty);
           vector<Val*> ret;
-          ret.reserve(nw_base + body_nw_count);
+          ret.reserve(eff_nw_base + body_nw_count);
           if (sink_errors) ret.push_back(u.Or(err_acc, lane_err));
           for (Val* w : next_nw) ret.push_back(w);
           return ret;
@@ -3475,7 +3632,7 @@ void CodegenBuilder::EmitStage(
         Val* keep = invariant_filter
                         ? static_cast<Val*>(BTrue(u))
                         : u.And(u.Not(test.is_null), u.Ne(test.bits, u.I64(0)));
-        if (programs.empty()) {
+        if (!eff_proj) {
           // Rejected lanes overwrite only the unpublished tail.
           record();
           finish_lane(lane_dirty);
@@ -3685,85 +3842,159 @@ void CodegenBuilder::EmitStage(
                              nullptr, loop_tag + ".t", true);
         });
       }
-    } else if (!filter && !packed && is_dense && start_arg == nullptr &&
-               !is_escape_region && use_opt_facts && programs.size() == 1U &&
-               programs[0]->outputs.size() >= 4U) {
-      // L19 vertical slicing for wide scalar multi-root projections (e.g.
-      // 7-way CASE WHEN with string calls) inside 256-row L1-hot tiles so only
-      // a handful of output pointers and null-word PHIs are live per loop.
-      vector<MultiRootProjGroup> mr_groups = BuildMultiRootProjGroups(
-          *programs[0], &proj_opts[0], /*has_input_bms=*/!assume_nonnull,
-          /*carry_out_nulls=*/carry_nw, active_root_mask);
-      if (carry_nw && !mr_groups.empty()) {
-        // Split validated L19 groups to 1 output per slice inside the 256-row
-        // L1 tile so only 1 output pointer, 1 deferred null-bitmap pointer, and
-        // 1 null-word PHI stay live per scalar loop.
-        const LambScalar& p0 = *programs[0];
-        vector<MultiRootProjGroup> single_groups;
-        for (const auto& orig : mr_groups) {
-          for (const size_t ri : orig.roots) {
-            MultiRootProjGroup g;
-            g.roots.push_back(ri);
-            const uint32_t rid = p0.outputs[ri];
-            (void)CollectInstCone(p0, span<const uint32_t>(&rid, 1), false,
-                                  &g.needed);
-            single_groups.push_back(std::move(g));
+    } else {
+      auto emit_l19_proj = [&](Val* total_rows, int split_pass,
+                               const string& tag) -> bool {
+        vector<MultiRootProjGroup> mr_groups = BuildMultiRootProjGroups(
+            *programs[0], &proj_opts[0], /*has_input_bms=*/!assume_nonnull,
+            /*carry_out_nulls=*/carry_nw, active_root_mask);
+        if (carry_nw && !mr_groups.empty()) {
+          // Split validated L19 groups to 1 output per slice inside the 256-row
+          // L1 tile so only 1 output pointer, 1 deferred null-bitmap pointer,
+          // and 1 null-word PHI stay live per scalar loop.
+          const LambScalar& p0 = *programs[0];
+          vector<MultiRootProjGroup> single_groups;
+          for (const auto& orig : mr_groups) {
+            for (const size_t ri : orig.roots) {
+              MultiRootProjGroup g;
+              g.roots.push_back(ri);
+              const uint32_t rid = p0.outputs[ri];
+              (void)CollectInstCone(p0, span<const uint32_t>(&rid, 1), false,
+                                    &g.needed);
+              single_groups.push_back(std::move(g));
+            }
           }
+          mr_groups = std::move(single_groups);
         }
-        mr_groups = std::move(single_groups);
-      }
-      if (!mr_groups.empty()) {
+        if (mr_groups.empty()) return false;
+        const size_t slice_nw_base = sink_errors ? 1U : 0U;
+        const bool flush_tail = flat_flush_nw || (carry_nw && split_pass == 2);
+        auto run_slices = [&](Val* lo, Val* hi, Val* cur_err) -> Val* {
+          for (const auto& grp : mr_groups) {
+            vector<Val*> s_inits;
+            if (sink_errors) s_inits.push_back(cur_err);
+            if (carry_nw) {
+              s_inits.insert(s_inits.end(), grp.roots.size(), u.I64(0));
+            }
+            const auto s_end = EmitLoopRegion<1U>(
+                fn, lo, hi, s_inits, tag,
+                make_body(/*bounds_checked=*/true, nullptr, {}, false,
+                          grp.roots, grp.needed, split_pass),
+                /*nuw_step=*/true, /*disable_vec_unroll=*/false);
+            if (sink_errors) cur_err = s_end[0];
+            if (flush_tail) {
+              flush_pending_tail(hi,
+                                 span<Val* const>(s_end).subspan(slice_nw_base),
+                                 grp.roots);
+            }
+          }
+          return cur_err;
+        };
+        if (split_pass == 2) {
+          // Surviving `out_count` rows are already compacted within one batch;
+          // omit the extra outer 256-row tile loop so `t0`/`t1`/`t_len` do not
+          // compete with `outputs`/`logical_rows` across slices.
+          Val* final_err = run_slices(u.I64(0), total_rows,
+                                      sink_errors ? BFalse(u) : nullptr);
+          if (sink_errors) EmitBailIf(fn, final_err, overflow, "stage.ok");
+          return true;
+        }
         vector<Val*> tile_inits;
         if (sink_errors) tile_inits.push_back(BFalse(u));
         const auto tile_end = EmitTiledLoopRegion(
-            fn, u.I64(0), count_arg, 256U, tile_inits, loop_tag + ".l19",
+            fn, u.I64(0), total_rows, 256U, tile_inits, tag + ".l19",
             [&](Val* t0, Val* t1, Val*, const auto& st) -> vector<Val*> {
-              Val* cur_err = sink_errors ? static_cast<Val*>(st[0]) : nullptr;
-              for (const auto& grp : mr_groups) {
-                vector<Val*> s_inits;
-                if (sink_errors) s_inits.push_back(cur_err);
-                if (carry_nw) {
-                  s_inits.insert(s_inits.end(), grp.roots.size(), u.I64(0));
-                }
-                const auto s_end = EmitLoopRegion<1U>(
-                    fn, t0, t1, s_inits, loop_tag,
-                    make_body(/*bounds_checked=*/true, nullptr, {}, false,
-                              grp.roots, grp.needed),
-                    /*nuw_step=*/true, /*disable_vec_unroll=*/false);
-                if (sink_errors) cur_err = s_end[0];
-                if (flat_flush_nw) {
-                  flush_pending_tail(
-                      t1, span<Val* const>(s_end).subspan(nw_base), grp.roots);
-                }
-              }
+              Val* cur_err = run_slices(
+                  t0, t1, sink_errors ? static_cast<Val*>(st[0]) : nullptr);
               if (sink_errors) return {cur_err};
               return {};
             });
         if (sink_errors) EmitBailIf(fn, tile_end[0], overflow, "stage.ok");
-        Ret(u, count_arg);
-        return;
-      }
-      for (size_t k = 0; k < nw_count; ++k) inits.push_back(u.I64(0));
-      end = EmitLoopRegion<1U>(fn, u.I64(0), count_arg, inits, loop_tag,
+        return true;
+      };
+      if (!filter && !packed && is_dense && start_arg == nullptr &&
+          !is_escape_region && use_opt_facts && programs.size() == 1U &&
+          programs[0]->outputs.size() >= 4U) {
+        // L19 vertical slicing for wide scalar multi-root projections (e.g.
+        // 7-way CASE WHEN with string calls) inside 256-row L1-hot tiles so
+        // only a handful of output pointers and null-word PHIs are live per
+        // loop.
+        if (emit_l19_proj(count_arg, /*split_pass=*/0, loop_tag)) {
+          Ret(u, count_arg);
+          return;
+        }
+        for (size_t k = 0; k < nw_count; ++k) inits.push_back(u.I64(0));
+        end =
+            EmitLoopRegion<1U>(fn, u.I64(0), count_arg, inits, loop_tag,
                                make_body(/*bounds_checked=*/true),
                                /*nuw_step=*/true, /*disable_vec_unroll=*/false);
-    } else {
-      for (size_t k = 0; k < nw_count; ++k) inits.push_back(u.I64(0));
-      // Keep the selected-row gather fallback (`stage_gen`) scalar so Tier B
-      // does not emit a bloated gather-vectorized loop + epilogue in the same
-      // function frame as the dense fast path.
-      Val* loop_begin = start_arg != nullptr ? start_arg : u.I64(0);
-      BB* pre_loop = CurBB(u);
-      BB* skip_loop = nullptr;
-      if (invariant_filter) {
-        const auto& pass = filter_cache.back().value;
-        BB* run_loop = u.BB(fn, loop_tag + ".run");
-        skip_loop = u.BB(fn, loop_tag + ".skip");
-        CBr(u, u.And(u.Not(pass.is_null), u.Ne(pass.bits, u.I64(0))), run_loop,
-            skip_loop);
-        SetIP(u, run_loop);
-      }
-      end = packed
+      } else if (filter && !packed && is_dense && start_arg == nullptr &&
+                 !is_escape_region && !invariant_filter && !programs.empty() &&
+                 !is_any_agg && active_out_slots.size() >= 3U &&
+                 use_opt_facts && !reuse && !filter->NeedsArena() &&
+                 std::ranges::all_of(
+                     programs,
+                     [](const LambScalar* p) { return !p->NeedsArena(); }) &&
+                 std::ranges::all_of(links.sources, [](const auto& v) {
+                   return std::ranges::all_of(
+                       v, [](uint32_t s) { return s == 0U; });
+                 })) {
+        // Split wide filtered scalar stages (>=3 outputs, no arena/filter-link
+        // coupling) into a filter-compact pass followed by a project-gather
+        // pass so filter registers and output null-word accumulators never
+        // compete.
+        vector<Val*> f_inits{u.I64(0)};
+        if (sink_errors) f_inits.push_back(BFalse(u));
+        const auto f_end = EmitLoopRegion<1U>(
+            fn, u.I64(0), count_arg, f_inits, loop_tag + ".flt",
+            make_body(/*bounds_checked=*/true, nullptr, {}, false, {}, {},
+                      /*split_pass=*/1),
+            /*nuw_step=*/true, /*disable_vec_unroll=*/false);
+        Val* out_count = f_end[0];
+        if (sink_errors) EmitBailIf(fn, f_end[1], overflow, "stage.fok");
+        EmitIfThen(
+            u, u.Ne(out_count, u.I64(0)), (loop_tag + ".has").c_str(), [&] {
+              if (programs.size() == 1U &&
+                  emit_l19_proj(out_count, /*split_pass=*/2,
+                                loop_tag + ".prj")) {
+                return;
+              }
+              vector<Val*> p_inits;
+              if (sink_errors) p_inits.push_back(BFalse(u));
+              if (carry_nw) p_inits.insert(p_inits.end(), nw_count, u.I64(0));
+              const auto p_end = EmitLoopRegion<1U>(
+                  fn, u.I64(0), out_count, p_inits, loop_tag + ".prj",
+                  make_body(/*bounds_checked=*/true, nullptr, {}, false, {}, {},
+                            /*split_pass=*/2),
+                  /*nuw_step=*/true, /*disable_vec_unroll=*/false);
+              if (sink_errors) {
+                EmitBailIf(fn, p_end[0], overflow, "stage.pok");
+              }
+              if (carry_nw) {
+                flush_pending_tail(out_count, span<Val* const>(p_end).subspan(
+                                                  sink_errors ? 1U : 0U));
+              }
+            });
+        Ret(u, out_count);
+        return;
+      } else {
+        for (size_t k = 0; k < nw_count; ++k) inits.push_back(u.I64(0));
+        // Keep the selected-row gather fallback (`stage_gen`) scalar so Tier B
+        // does not emit a bloated gather-vectorized loop + epilogue in the same
+        // function frame as the dense fast path.
+        Val* loop_begin = start_arg != nullptr ? start_arg : u.I64(0);
+        BB* pre_loop = CurBB(u);
+        BB* skip_loop = nullptr;
+        if (invariant_filter) {
+          const auto& pass = filter_cache.back().value;
+          BB* run_loop = u.BB(fn, loop_tag + ".run");
+          skip_loop = u.BB(fn, loop_tag + ".skip");
+          CBr(u, u.And(u.Not(pass.is_null), u.Ne(pass.bits, u.I64(0))),
+              run_loop, skip_loop);
+          SetIP(u, run_loop);
+        }
+        end =
+            packed
                 ? emit_packed_loop(
                       loop_begin, count_arg, inits, loop_tag,
                       /*bounds_checked=*/true,
@@ -3772,13 +4003,14 @@ void CodegenBuilder::EmitStage(
                       fn, loop_begin, count_arg, inits, loop_tag,
                       make_body(/*bounds_checked=*/true), /*nuw_step=*/true,
                       /*disable_vec_unroll=*/!is_dense || start_arg != nullptr);
-      if (skip_loop != nullptr) {
-        BB* loop_exit = CurBB(u);
-        Br(u, skip_loop);
-        SetIP(u, skip_loop);
-        for (size_t k = 0; k < end.size(); ++k) {
-          end[k] =
-              u.Phi2(end[k]->getType(), end[k], loop_exit, inits[k], pre_loop);
+        if (skip_loop != nullptr) {
+          BB* loop_exit = CurBB(u);
+          Br(u, skip_loop);
+          SetIP(u, skip_loop);
+          for (size_t k = 0; k < end.size(); ++k) {
+            end[k] = u.Phi2(end[k]->getType(), end[k], loop_exit, inits[k],
+                            pre_loop);
+          }
         }
       }
     }
@@ -5332,7 +5564,10 @@ void CodegenBuilder::EmitStage(
           const auto it =
               derived.find(LambScalar::DerivedUseKey(DK::kDivMagicI64, ri.lhs));
           if (it == derived.end()) return std::nullopt;
-          const auto& dm = it->second;
+          const DerivedBinding dm =
+              it->second.w0 != nullptr
+                  ? it->second
+                  : unpack_div_magic(it->second.w1, it->second.lazy_off);
           const optional<uint8_t> spec_div_tag =
               find_shape_tag(frame_idx, ri.lhs, DK::kDivMagicI64);
           // Reuse a single `splat64(dm.shift)` across both the pow2 and
@@ -8125,12 +8360,17 @@ void CodegenBuilder::EmitStage(
     // When star-join probes precede aggregation, or a dense key is nullable
     // (so `table` is only read inside `fg.dn.{t,f}`), defer `table` /
     // `direct_key` / `dense_{base,span}` loads to avoid spilling in prologue.
-    Val* fg_td = (k_star == 0U && (!grouped->is_dense || fg_assume_nn ||
-                                   !grouped->keys[0].nullable))
-                     ? fg_ptr(offsetof(FgDesc, table))
-                     : nullptr;
+    const bool fg_dense_nn = k_star == 0U && grouped->is_dense &&
+                             (fg_assume_nn || !grouped->keys[0].nullable);
+    Val* fg_td_init = (k_star == 0U && (!grouped->is_dense || fg_dense_nn))
+                          ? fg_ptr(offsetof(FgDesc, table))
+                          : nullptr;
+    // Exact double-sum uses 3-limb fixed-point decomposition inside `fg.win`;
+    // defer `fg_td` itself into `fg.dr` when `dense_{base,span}` are hoisted.
+    Val* fg_td = (fg_dense_nn && reduce_any_sum_double) ? nullptr : fg_td_init;
     vector<Val*> fg_dk_v(ng, nullptr), fg_dk_n(ng, nullptr);
-    if (k_star == 0U && grouped->is_dense) {
+    if (k_star == 0U && grouped->is_dense &&
+        (fg_assume_nn || !grouped->keys[0].nullable)) {
       for (size_t k = 0; k < ng; ++k) {
         if (grouped->keys[k].expr_index ==
             JitInt64Kernels::StageGroupKeyBinding::kDirectInput) {
@@ -8140,10 +8380,9 @@ void CodegenBuilder::EmitStage(
       }
     }
     Val *fg_dense_base = nullptr, *fg_dense_span = nullptr;
-    if (k_star == 0U && grouped->is_dense &&
-        (fg_assume_nn || !grouped->keys[0].nullable)) {
-      fg_dense_base = ld_in(u.i64, fg_td, offsetof(FgTab, dense_base));
-      fg_dense_span = ld_in(u.i64, fg_td, offsetof(FgTab, dense_span));
+    if (fg_dense_nn) {
+      fg_dense_base = ld_in(u.i64, fg_td_init, offsetof(FgTab, dense_base));
+      fg_dense_span = ld_in(u.i64, fg_td_init, offsetof(FgTab, dense_span));
     }
     auto read_bm_null = [&](Val* bm, Val* r) -> Val* {
       return bm == nullptr ? static_cast<Val*>(BFalse(u))
@@ -8155,7 +8394,10 @@ void CodegenBuilder::EmitStage(
                                 : ep.outputs[ridx];
     };
     vector<StageProgram::Op> fg_ops;
-    if (k_star > 0U) {
+    const bool has_deferred_fg_proj =
+        fg_defer_expr_stage &&
+        std::ranges::any_of(fg_defer_expr, [](uint8_t v) { return v != 0U; });
+    if (k_star > 0U || has_deferred_fg_proj) {
       fg_ops.reserve(k_star + stage_ir.ops.size());
       for (size_t s = 0; s < k_star; ++s) {
         fg_ops.push_back(StageProgram::Op{
@@ -8164,11 +8406,29 @@ void CodegenBuilder::EmitStage(
             .aux = static_cast<uint32_t>(grouped->star_steps[s].layout),
         });
       }
-      fg_ops.insert(fg_ops.end(), stage_ir.ops.begin(), stage_ir.ops.end());
+      vector<StageProgram::Op> deferred_proj;
+      bool saw_upsert = false;
+      for (const auto& op : stage_ir.ops) {
+        if (has_deferred_fg_proj && !saw_upsert &&
+            op.kind == StageProgram::OpKind::kProject &&
+            op.scalar_id < fg_defer_expr.size() &&
+            fg_defer_expr[op.scalar_id]) {
+          deferred_proj.push_back(op);
+          continue;
+        }
+        fg_ops.push_back(op);
+        if (op.kind == StageProgram::OpKind::kHtUpsertHit) {
+          saw_upsert = true;
+          fg_ops.insert(fg_ops.end(), deferred_proj.begin(),
+                        deferred_proj.end());
+          deferred_proj.clear();
+        }
+      }
+      fg_ops.insert(fg_ops.end(), deferred_proj.begin(), deferred_proj.end());
     }
     const span<const StageProgram::Op> ops =
-        k_star > 0U ? span<const StageProgram::Op>{fg_ops}
-                    : span<const StageProgram::Op>{stage_ir.ops};
+        !fg_ops.empty() ? span<const StageProgram::Op>{fg_ops}
+                        : span<const StageProgram::Op>{stage_ir.ops};
     vector<vector<Checked>> evals(programs.size());
     vector<Val*> expr_col_rows;
     Val* has_sel = nullptr;
@@ -8202,8 +8462,35 @@ void CodegenBuilder::EmitStage(
               }
               Val* err = BFalse(u);
               const auto& out = bindings[e];
+              vector<InputBinding> local_cols;
+              DerivedMap local_derived;
+              Val* lit_ptr = out.literals;
+              if (e < fg_defer_expr.size() && fg_defer_expr[e]) {
+                // Load agg-only expression inputs/literals inside `fg.hit` so
+                // LLVM does not hoist & spill them across the entire loop.
+                const auto req = programs[e]->RequiredBindings();
+                if (req.row) {
+                  Val* ei = u.LoadAt(
+                      u.ptr, fg_ptr(offsetof(FgDesc, expr_inputs)), u.I64(e));
+                  add_fg_in(ei);
+                  local_cols =
+                      load_inputs(*programs[e], ei, {}, frame_decimals(e));
+                }
+                if (req.query) {
+                  lit_ptr = u.LoadAt(
+                      u.ptr, fg_ptr(offsetof(FgDesc, expr_literals)), u.I64(e));
+                  add_fg_in(lit_ptr);
+                  local_derived = init_derived(*programs[e], lit_ptr);
+                }
+              }
+              const auto& use_cols =
+                  (e < fg_defer_expr.size() && fg_defer_expr[e]) ? local_cols
+                                                                 : out.cols;
+              const auto& use_derived =
+                  (e < fg_defer_expr.size() && fg_defer_expr[e]) ? local_derived
+                                                                 : out.derived;
               evals[e] = evaluate(
-                  *programs[e], out.cols, out.literals, out.derived,
+                  *programs[e], use_cols, lit_ptr, use_derived,
                   out.imm_str_globals, out.hoisted_num_lits, env.row,
                   precomputed[e], {}, nullptr, nullptr, {}, {}, nullptr, &err,
                   /*dense_inbounds=*/false, fg_assume_nn,
@@ -8229,10 +8516,20 @@ void CodegenBuilder::EmitStage(
                 } else {
                   Val* kr =
                       (k_star > 0U) ? env.row_for_src[kb.row_source] : env.row;
-                  Val* dkv = fg_dk_v[k] ? fg_dk_v[k] : get_dk_v(k);
-                  Val* dkn = fg_dk_v[k] ? fg_dk_n[k] : get_dk_n(k);
-                  bits = u.LoadAt(u.i64, dkv, kr);
+                  Val* dkn = fg_dk_n[k] ? fg_dk_n[k] : get_dk_n(k);
                   is_null = read_bm_null(dkn, kr);
+                  bits = is_null == BFalse(u)
+                             ? static_cast<Val*>(u.LoadAt(
+                                   u.i64, fg_dk_v[k] ? fg_dk_v[k] : get_dk_v(k),
+                                   kr))
+                             : u.IfElse(
+                                   is_null, "fg.dk",
+                                   [&]() -> Val* { return u.I64(0); },
+                                   [&]() -> Val* {
+                                     Val* dkv =
+                                         fg_dk_v[k] ? fg_dk_v[k] : get_dk_v(k);
+                                     return u.LoadAt(u.i64, dkv, kr);
+                                   });
                 }
                 if (kb.is_double) {
                   Val* mag = u.And(bits, u.I64(0x7FFFFFFFFFFFFFFFULL));
@@ -8353,7 +8650,8 @@ void CodegenBuilder::EmitStage(
                                    u.i32);
                     },
                     [&]() -> Val* {
-                      Val* td = get_td();
+                      Val* td =
+                          (fg_dense_base && fg_dense_span) ? fg_td : get_td();
                       Val* base =
                           fg_dense_base
                               ? fg_dense_base
@@ -8367,9 +8665,10 @@ void CodegenBuilder::EmitStage(
                       return u.IfElse(
                           in_rng, "fg.dr",
                           [&]() -> Val* {
+                            Val* gtd = td ? td : get_td();
                             return u.LoadAt(
                                 u.i32,
-                                ld_in(u.ptr, td, offsetof(FgTab, dense_gids)),
+                                ld_in(u.ptr, gtd, offsetof(FgTab, dense_gids)),
                                 off);
                           },
                           [&]() -> Val* { return u.I32(UINT32_MAX); });
