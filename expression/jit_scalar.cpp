@@ -259,16 +259,23 @@ void CodegenBuilder::EmitStage(
   size_t total_div_magic = 0;
   size_t total_str_cmps = 0;
   size_t total_in_cols = 0;
+  size_t total_frame_slots = 0;
+  size_t total_masks_or_selects = 0;
   auto count_stage_shape = [&](const LambScalar* p,
                                span<const uint8_t> needed = {}) {
     if (!p) return;
     using DK = LambScalar::DerivedKind;
     std::unordered_set<uint32_t> seen_cols;
+    std::unordered_set<uint32_t> seen_slots;
     for (size_t id = 0; id < p->code.size(); ++id) {
       if (!needed.empty() && needed[id] == 0U) continue;
       const auto& inst = p->code[id];
       if (inst.kind == LK::kInput) {
         seen_cols.insert(inst.lhs);
+      } else if (inst.kind == LK::kFrameSlot) {
+        seen_slots.insert(inst.lhs);
+      } else if (inst.kind == LK::kMask || inst.kind == LK::kSelect) {
+        ++total_masks_or_selects;
       } else if (inst.kind == LK::kDerivedFrame) {
         if (inst.GetDerivedKind() == DK::kInSetDesc) ++total_in_sets;
         if (inst.GetDerivedKind() == DK::kLikeDesc) ++total_likes;
@@ -280,6 +287,7 @@ void CodegenBuilder::EmitStage(
       }
     }
     total_in_cols += seen_cols.size();
+    total_frame_slots += seen_slots.size();
   };
   count_stage_shape(filter);
   for (size_t i = 0; i < programs.size(); ++i) {
@@ -425,7 +433,10 @@ void CodegenBuilder::EmitStage(
   const bool fg_defer_expr_stage =
       is_fused_grouped && grouped->star_steps.empty() && grouped->is_dense &&
       !grouped->keys.empty() && (fg_assume_nn || !grouped->keys[0].nullable) &&
-      (fg_has_sum_double || total_div_magic >= 2U);
+      (fg_has_sum_double || total_div_magic >= 2U || total_in_cols >= 3U ||
+       total_frame_slots >= 3U ||
+       (total_masks_or_selects > 0U &&
+        total_in_cols + total_frame_slots >= 3U));
   vector<uint8_t> fg_defer_expr(programs.size(), 0U);
   if (fg_defer_expr_stage) {
     for (size_t i = 0; i < programs.size(); ++i) {
