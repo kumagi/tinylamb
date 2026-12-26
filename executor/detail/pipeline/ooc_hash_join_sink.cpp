@@ -5936,7 +5936,10 @@ bool ProbeMayPromoteCollation(const OocHashJoinSpec& spec,
     const auto slot = keys[i];
     if (slot >= schema.ColumnCount()) return true;
     const auto& col = schema.GetColumn(slot);
-    if (col.Type() != ValueType::kVarChar) continue;
+    if (col.Type() != ValueType::kVarChar && col.Type() != ValueType::kStruct &&
+        col.Type() != ValueType::kArray) {
+      continue;
+    }
     if (col.GetCollation() != 0 || !source.EmitsUncollatedVarchar(slot) ||
         std::ranges::any_of(ops, [](const auto& op) {
           return op->BlocksRuntimeFilterPushdown();
