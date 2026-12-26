@@ -11157,4 +11157,151 @@ TEST(SamePhysicalJoinColumnTest, ScalarsCollationsAndComposites) {
   EXPECT_TRUE(SamePhysicalJoinColumn(mk_array(i64_elem), mk_array(i64_elem)));
 }
 
+TEST_F(OptimizerTest, UncorrelatedScalarSubqueryBetweenPushdownAndErrors) {
+  (void)ExecSqlRows(*rs_, "CREATE TABLE u14_empty (d_sk INT64, v INT64);");
+  (void)ExecSqlRows(*rs_, "CREATE TABLE u14_fact (d_sk INT64, v INT64);");
+  (void)ExecSqlRows(*rs_,
+                    "CREATE TABLE u14_dim (d_sk INT64, m INT64, "
+                    "dt INT64);");
+  (void)ExecSqlRows(*rs_,
+                    "INSERT INTO u14_dim VALUES "
+                    "(1, 10, 100), (2, 11, 200), (3, 15, 200), "
+                    "(4, 12, 300), (5, NULL, 400);");
+  (void)ExecSqlRows(*rs_,
+                    "INSERT INTO u14_fact VALUES (1, 5), (2, 7), (4, 11), "
+                    "(5, 13);");
+  (void)ExecSqlRows(*rs_, "CREATE TABLE u14_ovf (m INT64, dt INT64);");
+  (void)ExecSqlRows(*rs_,
+                    "INSERT INTO u14_ovf VALUES (9223372036854775807, 1);");
+  (void)ExecSqlRows(*rs_, "CREATE TABLE u14_nomatch (d_sk INT64, v INT64);");
+  (void)ExecSqlRows(*rs_, "INSERT INTO u14_nomatch VALUES (999, 1);");
+
+  auto explain_sql = [&](const std::string& sql) -> std::string {
+    std::string out;
+    for (const Row& r : ExecSqlRows(*rs_, "EXPLAIN " + sql)) {
+      if (r.Size() > 0 && !r[0].IsNull()) {
+        out += r[0].AsString() + "\n";
+      }
+    }
+    return out;
+  };
+  auto run_status = [&](const std::string& sql) -> std::string {
+    TransactionContext ctx = rs_->BeginContext();
+    SqlEngine engine(*rs_);
+    auto res = engine.Execute(ctx, sql);
+    if (!res.HasValue()) {
+      std::string msg = engine.LastError().empty()
+                            ? std::string(ToString(res.GetStatus().GetCode()))
+                            : engine.LastError();
+      (void)ctx.Abort();
+      return msg;
+    }
+    Row r;
+    while (res.Value().Next(&r)) {
+    }
+    const Status st = res.Value().GetStatus();
+    (void)ctx.Abort();
+    return st.ok() ? std::string{} : std::string(st.GetMessage());
+  };
+
+  // q58 shape: BETWEEN (SELECT m ...) AND (SELECT m + 2 ...) eliminates
+  // SCALAR_SUBQUERY and returns exact grouped sum (d_sk=1,2,4 -> m=10,11,12).
+  const std::string q_ok =
+      "SELECT f.d_sk, SUM(f.v) FROM u14_fact f, u14_dim d "
+      "WHERE f.d_sk = d.d_sk "
+      "AND d.m BETWEEN (SELECT m FROM u14_dim WHERE dt = 100) "
+      "            AND (SELECT m + 2 FROM u14_dim WHERE dt = 100) "
+      "GROUP BY f.d_sk ORDER BY f.d_sk;";
+  const std::string plan_ok = explain_sql(q_ok);
+  EXPECT_EQ(plan_ok.find("SCALAR_SUBQUERY("), std::string::npos) << plan_ok;
+  const auto rows_ok = ExecSqlRows(*rs_, q_ok);
+  ASSERT_EQ(rows_ok.size(), 3U);
+  EXPECT_EQ(rows_ok[0][0], Value(int64_t{1}));
+  EXPECT_EQ(rows_ok[0][1], Value(int64_t{5}));
+  EXPECT_EQ(rows_ok[1][0], Value(int64_t{2}));
+  EXPECT_EQ(rows_ok[1][1], Value(int64_t{7}));
+  EXPECT_EQ(rows_ok[2][0], Value(int64_t{4}));
+  EXPECT_EQ(rows_ok[2][1], Value(int64_t{11}));
+
+  // 0-row scalar subquery -> empty result, no error.
+  EXPECT_TRUE(
+      ExecSqlRows(*rs_,
+                  "SELECT f.d_sk, SUM(f.v) FROM u14_fact f, u14_dim d "
+                  "WHERE f.d_sk = d.d_sk "
+                  "AND d.m BETWEEN (SELECT m FROM u14_dim WHERE dt = 999) "
+                  "            AND (SELECT m + 2 FROM u14_dim WHERE dt = 999) "
+                  "GROUP BY f.d_sk;")
+          .empty());
+
+  // Multi-row scalar subquery: empty fact and non-matching fact produce 0 rows
+  // without raising; matching fact raises cardinality error.
+  EXPECT_TRUE(
+      run_status("SELECT f.d_sk, SUM(f.v) FROM u14_empty f, u14_dim d "
+                 "WHERE f.d_sk = d.d_sk "
+                 "AND d.m BETWEEN (SELECT m FROM u14_dim WHERE dt = 200) "
+                 "            AND (SELECT m + 2 FROM u14_dim WHERE dt = 100) "
+                 "GROUP BY f.d_sk;")
+          .empty());
+  EXPECT_TRUE(
+      run_status("SELECT f.d_sk, SUM(f.v) FROM u14_nomatch f, u14_dim d "
+                 "WHERE f.d_sk = d.d_sk "
+                 "AND d.m BETWEEN (SELECT m FROM u14_dim WHERE dt = 200) "
+                 "            AND (SELECT m + 2 FROM u14_dim WHERE dt = 100) "
+                 "GROUP BY f.d_sk;")
+          .empty());
+  const std::string multi_err = run_status(
+      "SELECT f.d_sk, SUM(f.v) FROM u14_fact f, u14_dim d "
+      "WHERE f.d_sk = d.d_sk "
+      "AND d.m BETWEEN (SELECT m FROM u14_dim WHERE dt = 200) "
+      "            AND (SELECT m + 2 FROM u14_dim WHERE dt = 100) "
+      "GROUP BY f.d_sk;");
+  EXPECT_NE(multi_err.find("Scalar subquery produced more than one row"),
+            std::string::npos)
+      << multi_err;
+
+  // Overflowing inner projection (INT64_MAX + 2): empty/unmatched fact does
+  // not raise; matching fact raises overflow.
+  EXPECT_TRUE(
+      run_status("SELECT f.d_sk, SUM(f.v) FROM u14_empty f, u14_dim d "
+                 "WHERE f.d_sk = d.d_sk "
+                 "AND d.m BETWEEN (SELECT m FROM u14_dim WHERE dt = 100) "
+                 "            AND (SELECT m + 2 FROM u14_ovf WHERE dt = 1) "
+                 "GROUP BY f.d_sk;")
+          .empty());
+  EXPECT_TRUE(
+      run_status("SELECT f.d_sk, SUM(f.v) FROM u14_nomatch f, u14_dim d "
+                 "WHERE f.d_sk = d.d_sk "
+                 "AND d.m BETWEEN (SELECT m FROM u14_dim WHERE dt = 100) "
+                 "            AND (SELECT m + 2 FROM u14_ovf WHERE dt = 1) "
+                 "GROUP BY f.d_sk;")
+          .empty());
+  EXPECT_FALSE(
+      run_status("SELECT f.d_sk, SUM(f.v) FROM u14_fact f, u14_dim d "
+                 "WHERE f.d_sk = d.d_sk "
+                 "AND d.m BETWEEN (SELECT m FROM u14_dim WHERE dt = 100) "
+                 "            AND (SELECT m + 2 FROM u14_ovf WHERE dt = 1) "
+                 "GROUP BY f.d_sk;")
+          .empty());
+
+  // Throwing inner WHERE with empty fact must not be pushed/raised.
+  EXPECT_TRUE(
+      run_status(
+          "SELECT f.d_sk, SUM(f.v) FROM u14_empty f, u14_dim d "
+          "WHERE f.d_sk = d.d_sk "
+          "AND d.m BETWEEN (SELECT m FROM u14_dim WHERE dt = 100) "
+          "            AND (SELECT m FROM u14_dim WHERE 1 / (dt - 100) > 0) "
+          "GROUP BY f.d_sk;")
+          .empty());
+
+  // LEFT JOIN null-supplying side stays sound (returns exact rows, no error on
+  // unmatched).
+  EXPECT_TRUE(
+      run_status(
+          "SELECT f.d_sk FROM u14_nomatch f LEFT JOIN u14_dim d "
+          "ON f.d_sk = d.d_sk "
+          "WHERE d.m BETWEEN (SELECT m FROM u14_dim WHERE dt = 200) "
+          "              AND (SELECT m + 2 FROM u14_dim WHERE dt = 100);")
+          .empty());
+}
+
 }  // namespace tinylamb

@@ -22,12 +22,15 @@
 #include "common/string_util.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/detail/check_constraint_codec.hpp"
+#include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
+#include "expression/case_expression.hpp"
 #include "expression/collation.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/function_call_expression.hpp"
 #include "expression/in_expression.hpp"
+#include "expression/op_traits.hpp"
 #include "expression/parameter_slot.hpp"
 #include "expression/query_expression.hpp"
 #include "expression/sarg_set.hpp"
@@ -9535,6 +9538,575 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
                                                  std::move(ltree.root), tag);
   };
   Expr post_decorr_sel;
+  Exprs usq_post_sel;
+  bool any_usq_lowered = false;
+  Opt<Schema> search_sc;
+  if (need_root_sel && root_sel_pred &&
+      ExpressionContainsQuery(root_sel_pred) && q.from_.size() >= 2 &&
+      q.samples_.empty() && !q.require_row_position_ && !custom_rel_rules &&
+      tls_decorrelation_depth < kMaxDecorrelationDepth &&
+      !opts.disabled_rbo_passes.contains("apply_decorrelate") &&
+      !opts.disabled_rbo_passes.contains("push_filter_through_ops") &&
+      ltree.root != nullptr) {
+    using NodePtr = std::unique_ptr<normalize::LogicalNode>;
+    const auto count_leaf_occ = [&](auto&& self,
+                                    const normalize::LogicalNode* n,
+                                    std::string_view rel) -> size_t {
+      if (n == nullptr) {
+        return 0;
+      }
+      size_t cnt = (n->kids.empty() && n->relations.size() == 1 &&
+                    n->relations[0] == rel)
+                       ? 1
+                       : 0;
+      for (const NodePtr& k : n->kids) {
+        cnt += self(self, k.get(), rel);
+      }
+      return cnt;
+    };
+    const auto find_preserved_leaf =
+        [&](auto&& self, NodePtr& n, std::string_view rel, NodePtr** out_slot,
+            size_t* matches) -> void {
+      if (!n || n->sample_barrier || n->branch_local) {
+        return;
+      }
+      const Op op = n->expr.operation;
+      if (op == Op::kScan && n->kids.empty() && n->relations.size() == 1 &&
+          n->relations[0] == rel) {
+        *out_slot = &n;
+        ++(*matches);
+        return;
+      }
+      if (((op == Op::kJoin && n->expr.join_type == 0) ||
+           op == Op::kCrossJoin) &&
+          n->kids.size() == 2) {
+        self(self, n->kids[0], rel, out_slot, matches);
+        self(self, n->kids[1], rel, out_slot, matches);
+        return;
+      }
+      if (op == Op::kOuterJoin && n->kids.size() == 2) {
+        if (n->expr.join_type == 0) {
+          self(self, n->kids[0], rel, out_slot, matches);
+        } else if (n->expr.join_type == 1) {
+          self(self, n->kids[1], rel, out_slot, matches);
+        }
+        return;
+      }
+      if ((op == Op::kSemiJoin || op == Op::kAntiJoin || op == Op::kApply) &&
+          n->kids.size() == 2) {
+        self(self, n->kids[0], rel, out_slot, matches);
+        return;
+      }
+      if (op == Op::kSelection && n->kids.size() == 1) {
+        self(self, n->kids[0], rel, out_slot, matches);
+      }
+    };
+    const auto refresh_rels = [&](auto&& self, normalize::LogicalNode& cur,
+                                  const normalize::LogicalNode* stop) -> bool {
+      if (&cur == stop) {
+        return true;
+      }
+      bool hit = false;
+      for (NodePtr& k : cur.kids) {
+        if (k && self(self, *k, stop)) {
+          hit = true;
+        }
+      }
+      if (hit) {
+        Strs merged;
+        for (const NodePtr& k : cur.kids) {
+          merged = rd::UnionRels(merged, k->relations);
+        }
+        cur.relations = std::move(merged);
+        cur.is_base_group = false;
+      }
+      return hit;
+    };
+    StrSet used_bare;
+    for (size_t i = 0; i < in_sc.ColumnCount(); ++i) {
+      used_bare.insert(AsciiToLower(in_sc.GetColumn(i).Name().name));
+    }
+    const auto alloc_bare = [&](const Str& prefix) -> Str {
+      for (size_t n = 0;; ++n) {
+        Str cand = prefix + (n == 0 ? "" : "_" + std::to_string(n));
+        if (used_bare.insert(AsciiToLower(cand)).second) {
+          return cand;
+        }
+      }
+    };
+    const auto rewrite_cols_by_fn = [&](const Expr& e, const auto& map_fn,
+                                        bool* ok) -> Expr {
+      auto walk = [&](auto&& self, const Expr& cur) -> Expr {
+        if (!cur || !*ok) {
+          return cur;
+        }
+        if (IsCol(cur)) {
+          const Opt<Col> mapped = map_fn(ColOf(cur));
+          if (!mapped) {
+            *ok = false;
+            return cur;
+          }
+          return *mapped == ColOf(cur) ? cur : ColumnValueExp(*mapped);
+        }
+        auto kids = ExpressionChildren(cur);
+        bool changed = false;
+        for (Expr& k : kids) {
+          Expr nk = self(self, k);
+          if (!*ok) {
+            return cur;
+          }
+          if (nk != k) {
+            k = std::move(nk);
+            changed = true;
+          }
+        }
+        return changed ? WithExpressionChildren(cur, std::move(kids)) : cur;
+      };
+      return walk(walk, e);
+    };
+
+    size_t usq_seq = 0;
+    Exprs kept_root;
+    const StrSet from_set(q.from_.begin(), q.from_.end());
+    for (const Expr& c : SplitConjuncts(root_sel_pred)) {
+      bool lowered = false;
+      do {
+        if (!c || c->Type() != TT::kBinaryExp) {
+          break;
+        }
+        const auto& bin = c->AsBinaryExpression();
+        const BO cmp_op = bin.Op();
+        if (!IsRelationalComparison(cmp_op) || !bin.Left() || !bin.Right()) {
+          break;
+        }
+        const bool q_right = bin.Right()->Type() == TT::kQueryExp &&
+                             !ExpressionContainsQuery(bin.Left());
+        const bool q_left = bin.Left()->Type() == TT::kQueryExp &&
+                            !ExpressionContainsQuery(bin.Right());
+        if (q_right == q_left) {
+          break;
+        }
+        const Expr& outer_e = q_right ? bin.Left() : bin.Right();
+        const auto& qe =
+            (q_right ? bin.Right() : bin.Left())->AsQueryExpression();
+        if (qe.Exists() || qe.Test() != nullptr || qe.ArrayResult() ||
+            qe.Query() == nullptr || ContainsParameterSlot(outer_e) ||
+            ContainsVolatileCall(outer_e) || rd::ContainsAggregate(outer_e) ||
+            rd::TreeContainsWindowCall(outer_e)) {
+          break;
+        }
+        StrSet orels;
+        if (!ConjunctRels(outer_e, rctx.tables, opaque, &orels) ||
+            orels.size() != 1) {
+          break;
+        }
+        const Str target_rel = *orels.begin();
+        if (!from_set.contains(target_rel) || blocked.contains(target_rel) ||
+            !rctx.tables.contains(target_rel) ||
+            rctx.tables.at(target_rel) == nullptr) {
+          break;
+        }
+        const Schema& target_raw_sc = rctx.tables.at(target_rel)->GetSchema();
+        const Str target_phys{target_raw_sc.Name()};
+        const Schema target_sc =
+            BuildRelSchema(target_raw_sc, target_rel, true, nullptr);
+        bool outer_map_ok = true;
+        const Expr q_outer_e = rewrite_cols_by_fn(
+            outer_e,
+            [&](const Col& col) -> Opt<Col> {
+              if (col.name.empty() || col.name == "*") {
+                return nullopt;
+              }
+              if (!col.schema.empty() &&
+                  !IdentifierEquals(col.schema, target_rel) &&
+                  !IdentifierEquals(col.schema, target_phys)) {
+                return nullopt;
+              }
+              for (size_t i = 0; i < target_raw_sc.ColumnCount(); ++i) {
+                const Str& cn = target_raw_sc.GetColumn(i).Name().name;
+                if (IdentifierEquals(cn, col.name)) {
+                  return Col(target_rel, cn);
+                }
+              }
+              return nullopt;
+            },
+            &outer_map_ok);
+        if (!outer_map_ok ||
+            !SafeToReduceEvaluationCountWithSchema(q_outer_e, target_sc)) {
+          break;
+        }
+        const SelectStatement& sub = *qe.Query();
+        if (sub.SelectList().size() != 1 ||
+            sub.SelectList()[0].expression == nullptr || sub.Distinct() ||
+            !sub.DistinctOn().empty() || !sub.GroupBy().empty() ||
+            sub.IsGroupAll() || sub.IsGroupByAll() ||
+            !sub.GroupingSets().empty() || !sub.GroupingSetKeys().empty() ||
+            sub.Having() != nullptr || sub.Qualify() != nullptr ||
+            sub.HasLimit() || sub.Offset() != 0 || !sub.OrderBy().empty() ||
+            !sub.WithQueries().empty() || !sub.UnionAll().empty() ||
+            sub.GetSetOperationTree() != nullptr || sub.Sources().size() != 1) {
+          break;
+        }
+        const SelectSource& src = sub.Sources()[0];
+        if (src.table.empty() || src.query != nullptr ||
+            src.unnest != nullptr || src.sample.has_value() ||
+            src.vector_search.has_value() || src.is_lateral ||
+            src.from_nested_join || !src.nested_sources.empty() ||
+            !src.using_columns.empty() || src.join_condition != nullptr) {
+          break;
+        }
+        std::vector<ScopeMaps> allowed_scopes;
+        if (StmtMayReferenceOutside(sub, &allowed_scopes, ctx, 0)) {
+          break;
+        }
+        auto tbl_or = ctx.GetTable(src.table);
+        auto st_or = tbl_or.HasValue()
+                         ? ctx.GetStats(src.table)
+                         : StatusOr<std::shared_ptr<TableStatistics>>(
+                               tbl_or.GetStatus());
+        if (!tbl_or.HasValue() || !tbl_or.Value() || !st_or.HasValue() ||
+            !st_or.Value()) {
+          break;
+        }
+        std::shared_ptr<Table> sub_tbl = std::move(tbl_or).MoveValue();
+        std::shared_ptr<TableStatistics> sub_st = std::move(st_or).MoveValue();
+        RETURN_IF_FAIL(MaybeLoadFreshTlcsStats(*sub_tbl, &sub_st));
+
+        size_t usq_id = usq_seq;
+        Str sub_rel;
+        do {
+          sub_rel = "$usq_" + std::to_string(usq_id++);
+        } while (rctx.tables.contains(sub_rel) || schemas.contains(sub_rel) ||
+                 memo.ContainsRelation({sub_rel}) ||
+                 from_set.contains(sub_rel) ||
+                 rg::find(root_rels, sub_rel) != root_rels.end());
+        const Str src_alias = src.alias.empty() ? src.table : src.alias;
+        const Schema& sub_raw_sc = sub_tbl->GetSchema();
+        const Str sub_phys{sub_raw_sc.Name()};
+        const Schema sub_sc =
+            BuildRelSchema(sub_raw_sc, sub_rel, true, nullptr);
+        const auto resolve_inner = [&](const Col& col) -> Opt<Col> {
+          if (col.name.empty() || col.name == "*") {
+            return nullopt;
+          }
+          if (!col.schema.empty() && !IdentifierEquals(col.schema, src_alias) &&
+              !IdentifierEquals(col.schema, src.table) &&
+              !IdentifierEquals(col.schema, sub_phys)) {
+            return nullopt;
+          }
+          for (size_t i = 0; i < sub_raw_sc.ColumnCount(); ++i) {
+            const Str& cn = sub_raw_sc.GetColumn(i).Name().name;
+            if (IdentifierEquals(cn, col.name)) {
+              return Col(sub_rel, cn);
+            }
+          }
+          return nullopt;
+        };
+
+        Expr rw_where;
+        if (sub.WhereClause() != nullptr) {
+          const Expr& sw = sub.WhereClause();
+          if (ExpressionContainsQuery(sw) || ContainsParameterSlot(sw) ||
+              ContainsVolatileCall(sw) || rd::ContainsAggregate(sw) ||
+              rd::TreeContainsWindowCall(sw)) {
+            break;
+          }
+          bool w_ok = true;
+          rw_where = rewrite_cols_by_fn(sw, resolve_inner, &w_ok);
+          if (!w_ok || !rw_where) {
+            break;
+          }
+          const ScopedActiveRewriteSchema sub_guard(&sub_sc, /*trust_nn=*/true);
+          ExpressionRewriter sub_rw(
+              ContainsNotOfOrderedDoubleComparison(rw_where, sub_sc)
+                  ? NotComparisonFreeRules()
+                  : opts.expression_rules);
+          sub_rw.set_schema(&sub_sc, /*trust_nn=*/true);
+          auto rwed = sub_rw.TryRewrite(rw_where, RewriteContext::kPredicate);
+          if (!rwed.HasValue() || !rwed.Value() ||
+              ExpressionContainsQuery(rwed.Value()) ||
+              !SafeToReduceEvaluationCountWithSchema(rwed.Value(), sub_sc)) {
+            break;
+          }
+          rw_where = std::move(rwed).MoveValue();
+        }
+
+        const Expr& sub_expr = sub.SelectList()[0].expression;
+        if (ExpressionContainsQuery(sub_expr) ||
+            ContainsParameterSlot(sub_expr) || ContainsVolatileCall(sub_expr) ||
+            rd::ContainsAggregate(sub_expr) ||
+            rd::TreeContainsWindowCall(sub_expr)) {
+          break;
+        }
+        bool s_ok = true;
+        const Expr rw_sub_expr =
+            rewrite_cols_by_fn(sub_expr, resolve_inner, &s_ok);
+        if (!s_ok || !rw_sub_expr) {
+          break;
+        }
+        const auto touched_set = rw_sub_expr->TouchedColumns();
+        if (touched_set.size() > 8) {
+          break;
+        }
+        Cols touched_cols(touched_set.begin(), touched_set.end());
+        rg::sort(touched_cols, [](const Col& a, const Col& b) {
+          return a.ToString() < b.ToString();
+        });
+        if (count_leaf_occ(count_leaf_occ, ltree.root.get(), target_rel) != 1) {
+          break;
+        }
+        NodePtr* target_slot = nullptr;
+        size_t matches = 0;
+        find_preserved_leaf(find_preserved_leaf, ltree.root, target_rel,
+                            &target_slot, &matches);
+        if (matches != 1 || target_slot == nullptr) {
+          break;
+        }
+
+        Nameds agg_targets;
+        agg_targets.reserve(touched_cols.size() + 1);
+        std::unordered_map<Str, Col> lift_map;
+        std::vector<Column> val_cols;
+        val_cols.reserve(touched_cols.size());
+        bool cols_resolved = true;
+        for (size_t vi = 0; vi < touched_cols.size(); ++vi) {
+          const Col& tc = touched_cols[vi];
+          const int off = sub_sc.Offset(tc);
+          if (off < 0 || std::cmp_greater_equal(off, sub_sc.ColumnCount())) {
+            cols_resolved = false;
+            break;
+          }
+          const Str val_alias = alloc_bare("$usq_v" + std::to_string(usq_id) +
+                                           "_" + std::to_string(vi));
+          agg_targets.emplace_back(
+              val_alias, std::make_shared<AggregateExpression>(
+                             AT::kAnyValue, ColumnValueExp(tc), false));
+          lift_map.emplace(tc.ToString(), Col("", val_alias));
+          val_cols.push_back(sub_sc.GetColumn(static_cast<size_t>(off))
+                                 .Projected(Col("", val_alias)));
+        }
+        if (!cols_resolved) {
+          break;
+        }
+        const Str cnt_alias = alloc_bare("$usq_c" + std::to_string(usq_id));
+        agg_targets.emplace_back(
+            cnt_alias,
+            std::make_shared<AggregateExpression>(
+                AT::kCount, ConstantValueExp(Value(int64_t{1})), false));
+
+        bool lift_ok = true;
+        const Expr lifted_sub_expr = rewrite_cols_by_fn(
+            rw_sub_expr,
+            [&](const Col& col) -> Opt<Col> {
+              const auto it = lift_map.find(col.ToString());
+              return it != lift_map.end() ? Opt<Col>(it->second) : nullopt;
+            },
+            &lift_ok);
+        if (!lift_ok || !lifted_sub_expr) {
+          break;
+        }
+        const Expr rewritten_c =
+            q_right ? BinaryExpressionExp(q_outer_e, cmp_op, lifted_sub_expr)
+                    : BinaryExpressionExp(lifted_sub_expr, cmp_op, q_outer_e);
+        if (!IsPureScalarExpression(rewritten_c)) {
+          break;
+        }
+        std::vector<Column> cmp_cols;
+        cmp_cols.reserve(target_sc.ColumnCount() + val_cols.size());
+        for (size_t i = 0; i < target_sc.ColumnCount(); ++i) {
+          cmp_cols.push_back(target_sc.GetColumn(i));
+        }
+        cmp_cols.insert(cmp_cols.end(), val_cols.begin(), val_cols.end());
+        const Schema cmp_sc("", std::move(cmp_cols));
+        const bool cmp_safe =
+            SafeToReduceEvaluationCountWithSchema(rewritten_c, cmp_sc);
+        const bool sub_expr_is_col = IsCol(rw_sub_expr);
+
+        const Expr cnt_ref = ColumnValueExp(Col("", cnt_alias));
+        const Expr too_many = BinaryExpressionExp(
+            cnt_ref, BO::kGreaterThan, ConstantValueExp(Value(int64_t{1})));
+        const Expr err_expr = FunctionCallExp(
+            "error", {ConstantValueExp(Value(
+                         Str("Scalar subquery produced more than one row")))});
+        Expr pre_filter;
+        Expr post_filter;
+        if (sub_expr_is_col && cmp_safe) {
+          pre_filter = BinaryExpressionExp(too_many, BO::kOr, rewritten_c);
+          post_filter = Expr(std::make_shared<CaseExpression>(
+              std::vector<std::pair<Expr, Expr>>{{too_many, err_expr}},
+              ConstantValueExp(Value(true))));
+        } else {
+          const Expr cnt_eq_1 = BinaryExpressionExp(
+              cnt_ref, BO::kEquals, ConstantValueExp(Value(int64_t{1})));
+          // For signed INT64 `col +/- const`, guard overflow explicitly and use
+          // `safe_add`/`safe_subtract` instead of `iferror` so the leaf filter
+          // stays pure and non-throwing without paying exception-trap overhead.
+          Expr ovf_guard;
+          Expr safe_cmp;
+          if (!cmp_safe && lifted_sub_expr->Type() == TT::kBinaryExp &&
+              val_cols.size() == 1 && val_cols[0].Type() == VT::kInt64 &&
+              !val_cols[0].IsUnsigned() && !val_cols[0].IsBool()) {
+            const auto& sb = lifted_sub_expr->AsBinaryExpression();
+            if (sb.Op() == BO::kAdd || sb.Op() == BO::kSubtract) {
+              const bool is_sub = sb.Op() == BO::kSubtract;
+              const bool fwd = IsCol(sb.Left()) && IsConst(sb.Right());
+              const bool rev =
+                  !is_sub && IsConst(sb.Left()) && IsCol(sb.Right());
+              if (fwd || rev) {
+                const Expr& vref = fwd ? sb.Left() : sb.Right();
+                const Expr& cref = fwd ? sb.Right() : sb.Left();
+                const Value& cv = ValOf(cref);
+                const Expr plain_cmp =
+                    q_right ? BinaryExpressionExp(q_outer_e, cmp_op, vref)
+                            : BinaryExpressionExp(vref, cmp_op, q_outer_e);
+                if (!cv.IsNull() && cv.type == VT::kInt64 && !cv.IsUnsigned() &&
+                    SafeToReduceEvaluationCountWithSchema(plain_cmp, cmp_sc)) {
+                  const int64_t cv_i = cv.value.int_value;
+                  constexpr int64_t kMinI = std::numeric_limits<int64_t>::min();
+                  constexpr int64_t kMaxI = std::numeric_limits<int64_t>::max();
+                  if (!is_sub) {
+                    if (cv_i > 0) {
+                      ovf_guard = BinaryExpressionExp(
+                          vref, BO::kGreaterThan,
+                          ConstantValueExp(Value(kMaxI - cv_i)));
+                    } else if (cv_i < 0) {
+                      ovf_guard = BinaryExpressionExp(
+                          vref, BO::kLessThan,
+                          ConstantValueExp(Value(kMinI - cv_i)));
+                    }
+                  } else {
+                    if (cv_i > 0) {
+                      ovf_guard = BinaryExpressionExp(
+                          vref, BO::kLessThan,
+                          ConstantValueExp(Value(kMinI + cv_i)));
+                    } else if (cv_i < 0) {
+                      ovf_guard = BinaryExpressionExp(
+                          vref, BO::kGreaterThan,
+                          ConstantValueExp(Value(kMaxI + cv_i)));
+                    }
+                  }
+                  const Expr safe_val = FunctionCallExp(
+                      is_sub ? "safe_subtract" : "safe_add", {vref, cref});
+                  const Expr s_cmp =
+                      q_right
+                          ? BinaryExpressionExp(q_outer_e, cmp_op, safe_val)
+                          : BinaryExpressionExp(safe_val, cmp_op, q_outer_e);
+                  safe_cmp =
+                      ovf_guard ? BinaryExpressionExp(ovf_guard, BO::kOr, s_cmp)
+                                : s_cmp;
+                }
+              }
+            }
+          }
+          const bool pure_safe_cmp = static_cast<bool>(safe_cmp) && !ovf_guard;
+          if (!safe_cmp) {
+            safe_cmp = cmp_safe
+                           ? rewritten_c
+                           : FunctionCallExp(
+                                 "iferror",
+                                 {rewritten_c, ConstantValueExp(Value(true))});
+          }
+          pre_filter = BinaryExpressionExp(
+              too_many, BO::kOr,
+              BinaryExpressionExp(cnt_eq_1, BO::kAnd, safe_cmp));
+          if (ovf_guard) {
+            const Expr cnt1_and_ovf =
+                BinaryExpressionExp(cnt_eq_1, BO::kAnd, ovf_guard);
+            post_filter = Expr(std::make_shared<CaseExpression>(
+                std::vector<std::pair<Expr, Expr>>{
+                    {too_many, err_expr},
+                    {cnt1_and_ovf, rewritten_c},
+                    {cnt_eq_1, ConstantValueExp(Value(true))}},
+                ConstantValueExp(Value(false))));
+          } else {
+            const Expr post_arm = (cmp_safe || pure_safe_cmp)
+                                      ? ConstantValueExp(Value(true))
+                                      : rewritten_c;
+            post_filter = Expr(std::make_shared<CaseExpression>(
+                std::vector<std::pair<Expr, Expr>>{{too_many, err_expr},
+                                                   {cnt_eq_1, post_arm}},
+                ConstantValueExp(Value(false))));
+          }
+        }
+
+        if (!memo.RegisterAuxRelation(sub_rel)) {
+          break;
+        }
+        usq_seq = usq_id;
+        if (!search_sc.has_value()) {
+          search_sc = in_sc;
+        }
+        *search_sc = *search_sc + sub_sc;
+        std::vector<Column> synth_cols = val_cols;
+        synth_cols.emplace_back(Col("", cnt_alias), VT::kInt64);
+        *search_sc = *search_sc + Schema("", std::move(synth_cols));
+        schemas.emplace(sub_rel, sub_sc);
+        rctx.tables.emplace(sub_rel, std::move(sub_tbl));
+        rctx.statistics.emplace(sub_rel, std::move(sub_st));
+
+        NodePtr sub_node = normalize::MakeLogicalNode(
+            LE{.operation = Op::kScan, .table = sub_rel}, {}, {sub_rel},
+            "usq_scan:" + std::to_string(usq_id));
+        if (rw_where) {
+          sub_node = normalize::MakeUnaryLogicalNode(
+              LE{.operation = Op::kSelection, .predicate = rw_where},
+              std::move(sub_node), "usq_sel:" + std::to_string(usq_id));
+        }
+        NodePtr agg_node = normalize::MakeUnaryLogicalNode(
+            LE{.operation = Op::kAggregation,
+               .target_list = std::move(agg_targets)},
+            std::move(sub_node), "usq_agg:" + std::to_string(usq_id));
+        const Strs joined_rels =
+            rd::UnionRels((*target_slot)->relations, {sub_rel});
+        std::vector<NodePtr> jkids;
+        jkids.reserve(2);
+        jkids.push_back(std::move(*target_slot));
+        jkids.push_back(std::move(agg_node));
+        NodePtr joined = normalize::MakeLogicalNode(
+            LE{.operation = Op::kJoin, .predicate = pre_filter, .join_type = 0},
+            std::move(jkids), joined_rels,
+            "usq_join:" + std::to_string(usq_id));
+        joined->is_base_group = false;
+        const normalize::LogicalNode* joined_ptr = joined.get();
+        *target_slot = std::move(joined);
+        (void)refresh_rels(refresh_rels, *ltree.root, joined_ptr);
+        root_rels = rd::UnionRels(root_rels, {sub_rel});
+        usq_post_sel.push_back(std::move(post_filter));
+        any_usq_lowered = true;
+        lowered = true;
+      } while (false);
+      if (!lowered) {
+        kept_root.push_back(c);
+      }
+    }
+    if (any_usq_lowered) {
+      memo.SetTableSchemas(schemas);
+      if (kept_root.empty()) {
+        need_root_sel = false;
+        root_sel_pred.reset();
+      } else {
+        root_sel_pred = And(kept_root);
+      }
+      auto has_q = [](const Expr& e) {
+        return e && ExpressionContainsQuery(e);
+      };
+      any_query_expr =
+          has_q(root_sel_pred) || has_q(q.having_) || has_q(win_qual) ||
+          rg::any_of(usq_post_sel, has_q) ||
+          rg::any_of(q.grouping_keys_, has_q) || rg::any_of(outer_ons, has_q) ||
+          rg::any_of(eff_order, has_q) ||
+          rg::any_of(proj_items,
+                     [&](const Named& s) { return has_q(s.expression); }) ||
+          rg::any_of(win_specs, [&](const auto& s) { return has_q(s.call); }) ||
+          rg::any_of(join_tree_ons,
+                     [&](const auto& kv) { return has_q(kv.second); });
+      for (const auto& [_, smp] : q.samples_) {
+        if (rg::any_of(smp.partition_by, has_q)) {
+          any_query_expr = true;
+        }
+      }
+    }
+  }
   if (need_root_sel && root_sel_pred) {
     if (decorrs.empty()) {
       wrap("selection",
@@ -9564,7 +10136,6 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
     }
   }
   bool any_decorr_snapshot_proof = false;
-  Opt<Schema> search_sc;
   if (!decorrs.empty()) {
     const auto dec_depth = [](size_t* p) { --(*p); };
     std::unique_ptr<size_t, decltype(dec_depth)> depth_guard(
@@ -9831,7 +10402,9 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
     rg::stable_sort(prepared, [](const auto& a, const auto& b) {
       return a.est_rows < b.est_rows;
     });
-    search_sc = in_sc;
+    if (!search_sc.has_value()) {
+      search_sc = in_sc;
+    }
     for (size_t pi = 0; pi < prepared.size(); ++pi) {
       auto& item = prepared[pi];
       if (!memo.RegisterAuxRelation(item.sub_rel)) {
@@ -9905,6 +10478,12 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
           "decorr_apply:" + std::to_string(pi));
     }
     memo.SetTableSchemas(schemas);
+  }
+  if (!usq_post_sel.empty()) {
+    if (post_decorr_sel) {
+      usq_post_sel.insert(usq_post_sel.begin(), post_decorr_sel);
+    }
+    post_decorr_sel = And(usq_post_sel);
   }
   if (post_decorr_sel) {
     wrap("post_decorr_selection",
@@ -10059,8 +10638,8 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
   ASSIGN_OR_RETURN(GroupId, imported_root,
                    normalize::ImportLogicalTreeIntoMemo(ltree, memo));
   root = imported_root;
-  if ((is_outer || !decorrs.empty()) && ltree.root != nullptr &&
-      rctx.tables.size() >= 2) {
+  if ((is_outer || !decorrs.empty() || any_usq_lowered) &&
+      ltree.root != nullptr && rctx.tables.size() >= 2) {
     Strs qd_base_rels;
     StrSet qd_base_rel_set;
     qd_base_rels.reserve(rctx.tables.size());
