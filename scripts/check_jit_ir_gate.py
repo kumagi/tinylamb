@@ -231,6 +231,7 @@ _LOAD_BM_RE = re.compile(r"=\s*load\s+(?:atomic\s+)?i(?:8|32|64),\s*ptr\s+(%[A-Z
 _STORE_BM_RE = re.compile(r"\bstore\s+(?:atomic\s+)?i(?:8|32|64)\s+[^,\n]+,\s*ptr\s+(%[A-Za-z0-9_.$]+)\b")
 
 _COLD_FN_SUFFIX_RE = re.compile(r"(?:_cold|_warm|_gen|_replay|_fallback|_slow)$")
+_WARM_FN_SUFFIX_RE = re.compile(r"_warm$")
 _MANGLE_SUFFIX_RE = re.compile(r"\$tl\d+$")
 
 # G4 execution-aware quality check regexes.
@@ -315,8 +316,17 @@ _ALIGN_AND_MASK_RE = re.compile(
 _DEAD_LOOP_ALLOWED_OP_RE = re.compile(
     r"^(?:%[A-Za-z0-9_.$]+\s*=\s*(?:phi|add|sub|icmp)\b|br\b)"
 )
-SINGLE_FN_MODULE_KINDS = ("reduce", "group_agg", "window", "ht_probe",
-                          "enc_codec")
+SINGLE_FN_MODULE_KINDS = ("reduce", "group_agg", "ht_probe", "enc_codec")
+# Explicit per-kind defined-function caps for non-Tier-D modules at G5.
+# Lazy single-function kinds stay strictly <= 1; kinds with intentional
+# outlined/bundled helpers list their exact cap so regressions fail G5:
+#   - `window`: 2 (`tinylamb_win_{double,daba}_bounded` + `ws.{dbl,daba}.step`)
+#   - `sort`: 3 (`tinylamb_sort_stage` variant + private `enc_key`/`fence_row`)
+DEFAULT_MAX_FNS_BY_KIND: dict[str, int] = {
+    **{k: 1 for k in SINGLE_FN_MODULE_KINDS},
+    "window": 2,
+    "sort": 3,
+}
 # Calibrated Wave 5 per-kind G5 compile-latency ceilings (ms) for non-Tier-D
 # modules (all strictly below Wave 4 regressions on split kinds: reduce 63.7->
 # 21.3ms, window 45.4->22.0ms, group_agg 56.4->33.5ms, ht_probe 18.0->16.5ms).
@@ -386,6 +396,11 @@ def is_hot_function(name: str) -> bool:
   if _COLD_FN_SUFFIX_RE.search(base):
     return False
   return True
+
+
+def _is_warm_function(name: str) -> bool:
+  """Return True if a JIT function name ends with `_warm` (before `$tl<N>`)."""
+  return bool(_WARM_FN_SUFFIX_RE.search(_MANGLE_SUFFIX_RE.sub("", name)))
 
 
 def _format_fn_list(fns: list[str], cap: int = 10) -> str:
@@ -1338,6 +1353,16 @@ def parse_objdump_text(disasm: str) -> dict[str, Any]:
     elif line.strip():
       prev_was_movabs = False
 
+  # Exclude `_warm` functions as cold only when a non-cold hot function coexists
+  # in the same object file. When a `_warm` function has no coexisting hot peer
+  # (e.g. `tinylamb_scalar_stage_warm` as the sole function in
+  # `tinylamb_scalar_stage_dense_scalar-*.o`), keep it hot so it counts toward
+  # `hot_rsp_ratio`, `worst_hot_fns_non_tier_d`, and `--strict-per-fn-rsp`.
+  if not any(s["hot"] and s["insns"] > 0 for s in fn_stats.values()):
+    for s in fn_stats.values():
+      if _is_warm_function(s["name"]):
+        s["hot"] = True
+
   hot_insns = sum(s["insns"] for s in fn_stats.values() if s["hot"])
   hot_rsp = sum(s["rsp_refs"] for s in fn_stats.values() if s["hot"])
   total_insns = sum(s["insns"] for s in fn_stats.values())
@@ -2175,7 +2200,7 @@ def evaluate_gate(
     require_zero_probe_fallback: bool = False,
     require_lazy_ht_probe: bool = False,
     max_ht_probe_compile_ms: float = 50.0,
-    max_fns_per_module: int = 2,
+    max_fns_per_module: int | None = None,
     max_module_compile_ms: float | None = None,
     require_ht_window_alias_scope: bool = False,
     forbid_numeric_ptrtoint: bool = False,
@@ -2588,14 +2613,19 @@ def evaluate_gate(
     # ceilings, scalar_stage non-align ptrtoint, and opt-in !alias.scope /
     # NUMERIC ptrtoint gates.
     if g >= 5:
-      if max_fns_per_module > 0:
+      if max_fns_per_module is None or max_fns_per_module > 0:
         mf_by_kind = c.get("max_fns_per_module_by_kind") or {}
-        for kind in SINGLE_FN_MODULE_KINDS:
+        for kind, default_cap in DEFAULT_MAX_FNS_BY_KIND.items():
+          cap = default_cap if max_fns_per_module is None else max_fns_per_module
           mf = int(mf_by_kind.get(kind, 0))
-          if mf > max_fns_per_module:
+          if mf > cap:
+            reason = (
+                "split kernels lazily into single-function modules"
+                if cap == 1
+                else "exceeded per-kind helper cap"
+            )
             failures.append(
-                f"[{label}] {kind} max_fns/mod={mf} > {max_fns_per_module} "
-                f"(split kernels lazily into single-function modules at {gate})"
+                f"[{label}] {kind} max_fns/mod={mf} > {cap} ({reason} at {gate})"
             )
       if max_module_compile_ms is None or max_module_compile_ms > 0.0:
         cm_by_kind = js.get("compile_ms_by_kind") or {}
@@ -3144,9 +3174,11 @@ def main(argv: list[str] | None = None) -> int:
   parser.add_argument(
       "--max-fns-per-module",
       type=int,
-      default=2,
-      help="Maximum defined functions per non-Tier-D module for "
-      "reduce/group_agg/window/ht_probe at G5 (default: 2; 0 disables).",
+      default=None,
+      help="Override maximum defined functions per non-Tier-D module for "
+      "capped module kinds at G5 (default: per-kind caps — 1 for "
+      "reduce/group_agg/ht_probe/enc_codec, 2 for window, 3 for sort; "
+      "0 disables).",
   )
   parser.add_argument(
       "--max-module-compile-ms",

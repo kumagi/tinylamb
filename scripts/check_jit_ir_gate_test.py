@@ -1080,7 +1080,14 @@ entry:
       d = root / "dump"
       d.mkdir()
       (d / "tinylamb_ht_probe_first_hit-0.ll").write_text(
-          ht_ir.split("define void @tinylamb_ht_build_flat16")[0],
+          ht_ir.split("define i64 @tinylamb_ht_probe_singleton")[0],
+          encoding="utf-8",
+      )
+      (d / "tinylamb_ht_probe_singleton-5.ll").write_text(
+          "define i64 @tinylamb_ht_probe_singleton"
+          + ht_ir.split("define i64 @tinylamb_ht_probe_singleton", 1)[1].split(
+              "define void @tinylamb_ht_build_flat16"
+          )[0],
           encoding="utf-8",
       )
       (d / "tinylamb_ht_build_flat16-4.ll").write_text(
@@ -1095,7 +1102,8 @@ entry:
           json.dumps({
               "schema": 1,
               "kernels": [
-                  {"name": "tinylamb_ht_probe_first_hit-0", "tag": "tinylamb_ht_probe_first_hit", "tier": "B", "compiled": 1, "executed": 3, "rows": 3072},
+                  {"name": "tinylamb_ht_probe_first_hit-0", "tag": "tinylamb_ht_probe_first_hit", "tier": "B", "compiled": 1, "executed": 3, "rows": 2048},
+                  {"name": "tinylamb_ht_probe_singleton-5", "tag": "tinylamb_ht_probe_singleton", "tier": "B", "compiled": 1, "executed": 1, "rows": 1024},
                   {"name": "tinylamb_ht_build_flat16-4", "tag": "tinylamb_ht_build_flat16", "tier": "B", "compiled": 1, "executed": 1, "rows": 1024},
                   {"name": "tinylamb_encoded_stage-1", "tag": "tinylamb_encoded_stage", "tier": "B", "compiled": 1, "executed": 2, "rows": 2048},
                   {"name": "tinylamb_window_stage-2", "tag": "tinylamb_window_stage", "tier": "B", "compiled": 1, "executed": 1, "rows": 1024},
@@ -1525,7 +1533,7 @@ entry:
     self.assertEqual(f_ok, [])
     self.assertTrue(any("missing !alias.scope" in e for e in f_as))
     self.assertTrue(any("scalar_stage_numeric_ptrtoint=1" in e for e in f_num))
-    self.assertTrue(any("reduce max_fns/mod=3 > 2" in e for e in f_bad))
+    self.assertTrue(any("reduce max_fns/mod=3 > 1" in e for e in f_bad))
     self.assertTrue(any("reduce compile max=52.90ms > 30.00ms" in e for e in f_bad))
     self.assertTrue(any("dead_empty_loops=1" in e for e in f_bad))
     self.assertTrue(any("scalar_stage_non_align_ptrtoint=1" in e for e in f_bad))
@@ -1588,7 +1596,7 @@ entry:
         "G5", {"sql": _make_corpus("sql")}, me_ok,
         require_filter_reduce_fusion=True)
 
-    self.assertTrue(any("enc_codec max_fns/mod=3 > 2" in e for e in f_multi))
+    self.assertTrue(any("enc_codec max_fns/mod=3 > 1" in e for e in f_multi))
     self.assertFalse(any("encoded max_fns" in e for e in f_multi))
     self.assertTrue(
         any("encoded compile max=147.00ms > 80.00ms" in e for e in f_slow))
@@ -2137,6 +2145,129 @@ ga.loop.b:
     self.assertFalse(any("hot_loop_invariant_reloads_group_agg" in e for e in f_default_g1))
     self.assertTrue(any("hot_loop_invariant_reloads_group_agg=1" in e for e in f_req_g1))
     self.assertFalse(any("hot_loop_invariant_reloads_group_agg" in e for e in f_g0))
+
+  def test_w9_solo_warm_counted_as_hot_and_per_kind_max_fns_caps(self):
+    def _insns(n_rsp: int, n_plain: int) -> str:
+      lines: list[str] = []
+      off = 0
+      for i in range(n_rsp):
+        lines.append(
+            f"  {off:x}: 48 8b 44 24 {i * 8:02x}\tmovq\t0x{i * 8:x}(%rsp), %rax"
+        )
+        off += 5
+      for _ in range(n_plain):
+        lines.append(f"  {off:x}: 48 01 c8\taddq\t%rcx, %rax")
+        off += 3
+      return "\n".join(lines)
+
+    solo_warm_disasm = (
+        "Disassembly of section .text:\n"
+        "0000000000000000 <tinylamb_scalar_stage_warm$tl0>:\n"
+        + _insns(3, 22)
+        + "\n"
+    )
+    coexist_disasm = (
+        "Disassembly of section .text:\n"
+        "0000000000000000 <tinylamb_scalar_stage$tl0>:\n"
+        + _insns(0, 20)
+        + "\n"
+        "0000000000000100 <tinylamb_scalar_stage_warm$tl0>:\n"
+        + _insns(10, 10)
+        + "\n"
+    )
+    warm_plus_cold_disasm = (
+        "Disassembly of section .text:\n"
+        "0000000000000000 <tinylamb_scalar_stage_warm$tl0>:\n"
+        + _insns(3, 22)
+        + "\n"
+        "0000000000000100 <tinylamb_scalar_stage_cold$tl0>:\n"
+        + _insns(10, 10)
+        + "\n"
+    )
+    om_solo = jg.parse_objdump_text(solo_warm_disasm)
+    om_coexist = jg.parse_objdump_text(coexist_disasm)
+    om_wc = jg.parse_objdump_text(warm_plus_cold_disasm)
+
+    min_ir = "define i64 @tinylamb_scalar_stage_warm() {\nentry:\n  ret i64 0\n}\n"
+    with tempfile.TemporaryDirectory() as td:
+      d = Path(td)
+      (d / "tinylamb_scalar_stage_dense_scalar-0.ll").write_text(
+          min_ir, encoding="utf-8"
+      )
+      (d / "tinylamb_scalar_stage_dense_scalar-0.o").write_bytes(b"")
+      (d / "jit_stats-1.json").write_text(
+          json.dumps({
+              "schema": 1,
+              "kernels": [{
+                  "name": "tinylamb_scalar_stage_dense_scalar-0",
+                  "tag": "tinylamb_scalar_stage_dense_scalar",
+                  "tier": "B",
+                  "compiled": 1,
+                  "executed": 5,
+                  "rows": 5120,
+              }],
+          }),
+          encoding="utf-8",
+      )
+      with mock.patch.object(jg, "_run_objdump", return_value=solo_warm_disasm):
+        c_solo = jg.analyze_dump_dir("v2", d, objdump_bin="fake-objdump")
+
+    me_ok = {"total": 0, "unjustified": 0}
+    f_strict, _ = jg.evaluate_gate(
+        "G5", {"v2": c_solo}, me_ok, strict_per_fn_rsp=True
+    )
+
+    c_caps_ok = _make_corpus("sql")
+    c_caps_ok["max_fns_per_module_by_kind"] = {
+        "reduce": 1,
+        "group_agg": 1,
+        "ht_probe": 1,
+        "enc_codec": 1,
+        "window": 2,
+        "sort": 3,
+        "encoded": 9,
+    }
+    f_caps_ok, _ = jg.evaluate_gate("G5", {"sql": c_caps_ok}, me_ok)
+
+    c_caps_bad = _make_corpus("sql")
+    c_caps_bad["max_fns_per_module_by_kind"] = {
+        "reduce": 2,
+        "group_agg": 2,
+        "ht_probe": 2,
+        "enc_codec": 2,
+        "window": 3,
+        "sort": 4,
+    }
+    f_caps_bad, _ = jg.evaluate_gate("G5", {"sql": c_caps_bad}, me_ok)
+    f_caps_off, _ = jg.evaluate_gate(
+        "G5", {"sql": c_caps_bad}, me_ok, max_fns_per_module=0
+    )
+
+    self.assertEqual(om_solo["hot_insns"], 25)
+    self.assertEqual(om_solo["hot_rsp_refs"], 3)
+    self.assertEqual(om_coexist["hot_insns"], 20)
+    self.assertEqual(om_coexist["hot_rsp_refs"], 0)
+    self.assertEqual(om_wc["hot_insns"], 25)
+    self.assertEqual(om_wc["hot_rsp_refs"], 3)
+    self.assertAlmostEqual(c_solo["hot_rsp_ratio_non_tier_d"], 0.12)
+    self.assertEqual(
+        c_solo["worst_hot_fns_non_tier_d"][0]["name"],
+        "tinylamb_scalar_stage_warm$tl0",
+    )
+    self.assertTrue(
+        any("tinylamb_scalar_stage_warm$tl0" in e for e in f_strict)
+    )
+    self.assertEqual(f_caps_ok, [])
+    for expected in (
+        "reduce max_fns/mod=2 > 1",
+        "group_agg max_fns/mod=2 > 1",
+        "ht_probe max_fns/mod=2 > 1",
+        "enc_codec max_fns/mod=2 > 1",
+        "window max_fns/mod=3 > 2",
+        "sort max_fns/mod=4 > 3",
+    ):
+      self.assertTrue(any(expected in e for e in f_caps_bad), expected)
+    self.assertEqual(f_caps_off, [])
 
 
 if __name__ == "__main__":
