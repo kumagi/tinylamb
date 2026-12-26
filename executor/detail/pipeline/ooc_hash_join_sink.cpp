@@ -692,10 +692,11 @@ bool IsDirectStrCol(const TileColumnView& cv) noexcept {
          cv.phys_type.kind == PhysTypeKind::kSlice16 && cv.data != nullptr;
 }
 bool IsTileColAllNull(const TileColumnView& cv) noexcept {
-  return cv.logical_type == Vt::kNull ||
-         cv.phys_type.kind == PhysTypeKind::kNull ||
-         (cv.encoding == TileEncoding::kConst && cv.const_is_null) ||
-         cv.IsAllNull();
+  return !cv.is_heterogeneous &&
+         (cv.logical_type == Vt::kNull ||
+          cv.phys_type.kind == PhysTypeKind::kNull ||
+          (cv.encoding == TileEncoding::kConst && cv.const_is_null) ||
+          cv.IsAllNull());
 }
 size_t RowMemBytes(const Row& r) noexcept {
   return EstimateRowMemoryBytes(r) + sizeof(RowPosition);
