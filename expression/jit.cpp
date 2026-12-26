@@ -25802,6 +25802,7 @@ bool CodegenBuilder::EmitEncodedStage(
       PlanCodecStage(program, codecs, /*sink_spills=*/false);
   const StageOptResult opt =
       AnalyzeLambScalar(program, {.root_true_only = is_filter});
+  jit_detail::JitStatsRegistry::Global().RecordStageOpt(opt.stats);
 
   const bool all_const =
       !read_specs.empty() &&

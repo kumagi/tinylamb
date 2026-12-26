@@ -24281,4 +24281,40 @@ TEST(JitTest, P05GuardedReduceStageAndDoubleAlign64) {
   EXPECT_NE(dlls[0].find("align 64"), std::string::npos);
 }
 
+TEST(JitTest, EncodedStageRecordsStageOptStats) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using K = LambScalar::Kind;
+  using BO = BinaryOperation;
+  using EK = StageProgram::EncodedReadKind;
+  LambScalar prog({{K::kInput, 0, 0, BO::kAdd, ValueType::kInt64},
+                   {K::kImm, 0, 0, BO::kAdd, ValueType::kInt64},
+                   {K::kBinary, 0, 1, BO::kMultiply, ValueType::kInt64}},
+                  {}, {}, {}, {16});
+  prog.SyncSlotCounts();
+  StageProgram::EncodedReadSpec sp{.kind = EK::kFlat, .width_spec = 8};
+
+  (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
+  IrDumpCapture dump;
+  const auto stg = JitEncodedStage::Compile(prog, std::span(&sp, 1), false);
+  ASSERT_TRUE(stg.has_value());
+  const std::array<int64_t, 4> in{1, 2, 3, 4};
+  std::array<uint64_t, 4> out{};
+  std::array<uint64_t, 1> nulls{};
+  EncodedColRuntime col{.data = in.data(), .phys_rows = 4};
+  size_t out_n = 0;
+  ASSERT_TRUE(stg->Run(std::span(&col, 1), nullptr, nullptr, 4, nullptr,
+                       out.data(), nulls.data(), &out_n));
+  EXPECT_EQ(out_n, 4U);
+  jit_detail::FlushJitStatsForTest();
+  const auto stats_path =
+      dump.dir / ("jit_stats-" + std::to_string(platform::GetPid()) + ".json");
+  ASSERT_TRUE(std::filesystem::exists(stats_path));
+  std::ifstream ifs(stats_path);
+  const std::string body((std::istreambuf_iterator<char>(ifs)),
+                         std::istreambuf_iterator<char>());
+
+  EXPECT_NE(body.find("\"stage_opt\":"), std::string::npos) << body;
+  EXPECT_EQ(body.find("\"pow2_hints\":0"), std::string::npos) << body;
+}
+
 }  // namespace tinylamb
