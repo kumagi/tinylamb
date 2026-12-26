@@ -305,10 +305,16 @@ struct StageOptResult {
 // after proving `StageWpGuard::SatisfiedBy`), E16 may also hoist arithmetic
 // proven overflow-free across uncovered sibling arms. Fails closed if `program`
 // is invalid.
+// `required_slot_eqs` is non-null, `eq_frame_literals` (defaulting to
+// `guards->frame_literals` when empty) lets E16 merge identical-valued
+// `kFrameSlot`s across sibling masks without exposing those literal values (or
+// unkeyed ZoneMaps) to `range_in_mask` overflow proofs when `guards ==
+// nullptr`.
 [[nodiscard]] StageOptStats LowerLambScalarForExec(
     LambScalar& program, const StageOptOptions& options = {},
     const StageInputGuards* guards = nullptr, bool all_unchecked = false,
-    std::vector<std::pair<uint32_t, uint32_t>>* required_slot_eqs = nullptr);
+    std::vector<std::pair<uint32_t, uint32_t>>* required_slot_eqs = nullptr,
+    std::span<const int64_t> eq_frame_literals = {});
 
 // C14: per-input-slot sufficient weakest-precondition bound derived backward
 // from every live checked instruction in a `LambScalar` DAG. Checked in O(1)

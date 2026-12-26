@@ -292,7 +292,8 @@ void HoistAcrossSiblingMasks(
     LambScalar& program, const StageOptOptions& options,
     const ScalarEditor::Options& ed_opts, const StageInputGuards* guards,
     bool all_unchecked, StageOptStats& stats,
-    std::vector<std::pair<uint32_t, uint32_t>>* required_slot_eqs = nullptr) {
+    std::vector<std::pair<uint32_t, uint32_t>>* required_slot_eqs = nullptr,
+    std::span<const int64_t> eq_frame_literals = {}) {
   // Settle any pending GVN/DCE/canonicalization so `ScalarEditor::FromProgram`
   // preserves 1:1 node IDs with `program.code` instead of abandoning E16.
   std::optional<ScalarEditor> ed_opt;
@@ -398,12 +399,15 @@ void HoistAcrossSiblingMasks(
     } else if (inst.kind == Kind::kFrameSlot) {
       uint32_t slot_key =
           (use_eq_group && !is_pinned(inst.lhs)) ? inst.rhs : inst.lhs;
-      if (required_slot_eqs != nullptr && guards != nullptr &&
-          !is_pinned(inst.lhs) && LambScalar::FixedWidth(inst.type) &&
-          inst.lhs < guards->frame_literals.size()) {
+      const std::span<const int64_t> eq_lits =
+          !eq_frame_literals.empty()
+              ? eq_frame_literals
+              : (guards != nullptr ? guards->frame_literals
+                                   : std::span<const int64_t>{});
+      if (required_slot_eqs != nullptr && !is_pinned(inst.lhs) &&
+          LambScalar::FixedWidth(inst.type) && inst.lhs < eq_lits.size()) {
         const auto [lit_it, lit_fresh] = lit_canon.try_emplace(
-            {static_cast<uint8_t>(inst.type), guards->frame_literals[inst.lhs]},
-            slot_key);
+            {static_cast<uint8_t>(inst.type), eq_lits[inst.lhs]}, slot_key);
         if (!lit_fresh && lit_it->second != slot_key) {
           canon_of_slot.emplace(inst.lhs, lit_it->second);
           slot_key = lit_it->second;
@@ -548,13 +552,17 @@ void HoistAcrossSiblingMasks(
         const bool want_true = (mop == MaskOp::kIsTrue);
         const Inst& pi = program.code[minst.lhs];
         if (pi.kind != Kind::kBinary || !IsComparison(pi.op)) continue;
-        if (program.code[pi.lhs].kind == Kind::kInput &&
-            input_key(pi.lhs) == ik) {
+        const Inst& pli = program.code[pi.lhs];
+        const Inst& pri = program.code[pi.rhs];
+        if (pli.type != pri.type || pli.type != inst.type ||
+            LambScalar::Predicate(pli) || LambScalar::Predicate(pri)) {
+          continue;
+        }
+        if (pli.kind == Kind::kInput && input_key(pi.lhs) == ik) {
           if (const auto c = known_int_const(pi.rhs)) {
             r = refine_cmp(r, pi.op, *c, want_true);
           }
-        } else if (program.code[pi.rhs].kind == Kind::kInput &&
-                   input_key(pi.rhs) == ik) {
+        } else if (pri.kind == Kind::kInput && input_key(pi.rhs) == ik) {
           if (const auto c = known_int_const(pi.lhs)) {
             r = refine_cmp(r, flip_cmp(pi.op), *c, want_true);
           }
@@ -2488,7 +2496,8 @@ StageOptStats RewriteLambScalar(LambScalar& program,
 StageOptStats LowerLambScalarForExec(
     LambScalar& program, const StageOptOptions& options,
     const StageInputGuards* guards, bool all_unchecked,
-    std::vector<std::pair<uint32_t, uint32_t>>* required_slot_eqs) {
+    std::vector<std::pair<uint32_t, uint32_t>>* required_slot_eqs,
+    std::span<const int64_t> eq_frame_literals) {
   StageOptStats stats;
   if (!program.Valid()) return stats;
   const LambScalar original = program;
@@ -2915,7 +2924,7 @@ StageOptStats LowerLambScalarForExec(
   // 3. E16: 1-shot, never mixed into the shrinking loop above.
   if (!program.masks.empty()) {
     HoistAcrossSiblingMasks(program, options, ed_opts, guards, all_unchecked,
-                            stats, required_slot_eqs);
+                            stats, required_slot_eqs, eq_frame_literals);
   }
   if (!program.Valid()) {
     program = original;

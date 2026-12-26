@@ -3055,6 +3055,12 @@ struct JitInt64Kernels::Impl : std::enable_shared_from_this<Impl> {
     vector<StageOptResult> hot_proj_opts;
     vector<uint32_t> hot_input_map;
     string hot_cache_key;
+    // Unhoisted fallback recipe used by `RunStage` Tier C0 when `e16_slot_eqs`
+    // fails on rebound unequal `kFrameSlot` literals.
+    optional<LambScalar> e16_orig_filter;
+    vector<LambScalar> e16_orig_programs;
+    vector<const LambScalar*> e16_orig_program_ptrs;
+    StageProgram e16_orig_stage_ir;
 
     [[nodiscard]] size_t EstimateBytes() const noexcept {
       auto lamb_bytes = [](const LambScalar& p) noexcept -> size_t {
@@ -3068,6 +3074,10 @@ struct JitInt64Kernels::Impl : std::enable_shared_from_this<Impl> {
       if (filter) bytes += lamb_bytes(*filter);
       if (hot_filter) bytes += lamb_bytes(*hot_filter);
       if (hot_proj) bytes += lamb_bytes(*hot_proj);
+      if (e16_orig_filter) bytes += lamb_bytes(*e16_orig_filter);
+      bytes += e16_orig_programs.capacity() * sizeof(LambScalar);
+      for (const auto& p : e16_orig_programs) bytes += lamb_bytes(p);
+      bytes += e16_orig_program_ptrs.capacity() * sizeof(const LambScalar*);
       bytes += hot_filter_opt.facts.capacity() * sizeof(ScalarInstFacts);
       bytes += hot_proj_ptrs.capacity() * sizeof(const LambScalar*);
       for (const auto& po : hot_proj_opts) {
@@ -7165,38 +7175,37 @@ OptK JitInt64Kernels::Impl::Compile(
         if (use_opt_facts) {
           jit_detail::JitStatsRegistry::Global().RecordStageOpt(lower_stats);
         }
-        // E16 + C14: when StageWpGuard, ZoneMap guards, or equal-literal frame
-        // slots are active for this cache key, re-run E16 sibling-mask hoisting
-        // (cached under the specialized key; `e16_slot_eqs` is also checked at
-        // runtime in RunStage / RunReduceStage before invoking the kernel).
+        // E16 + C14: only re-run E16 when `emit_wp_unchecked` (keyed in
+        // `Int64KernelsCache`) or equal-literal `kFrameSlot` pairs (keyed via
+        // `e16_cand_eqs` and checked at runtime in `RunStage` /
+        // `RunReduceStage` / `RunFusedGroupedAggStage`) are active. Never pass
+        // raw `ZoneMap`s or `frame_literals` as range guards here because the
+        // global cache key does not encode their exact bounds/values.
         LambScalar wp_hoisted_prog;
         const LambScalar* wp_hoisted_ptr = nullptr;
         StageProgram wp_owned_stage;
         vector<std::pair<uint32_t, uint32_t>> e16_slot_eqs;
         LambScalar::Bindings e16_orig_bindings{};
+        const LambScalar* e16_pre_filter = filter;
+        const span<const LambScalar* const> e16_pre_programs = programs;
+        const StageProgram* e16_pre_stage_ir = stage_ir;
         if (use_opt_facts && single_frame &&
-            (emit_wp_unchecked || guard_tag != 0 || !e16_cand_eqs.empty()) &&
-            layouts.empty() && !has_packed_decimal && links.aliases.empty() &&
+            (emit_wp_unchecked || !e16_cand_eqs.empty()) && layouts.empty() &&
+            !has_packed_decimal && links.aliases.empty() &&
             links.sources.empty() && same_frame_aliases.empty()) {
           const LambScalar& src = filter != nullptr ? *filter : *programs[0];
           if (!src.masks.empty()) {
             wp_hoisted_prog = src;
             const span<const size_t> f_cols =
                 !columns.empty() ? columns[0] : span<const size_t>{};
-            StageInputGuards lit_only_guard{};
-            const StageInputGuards* e16_guards = nullptr;
-            if (!effective_frame_guards.empty()) {
-              e16_guards = &effective_frame_guards[0];
-            } else if (!e16_cand_eqs.empty()) {
-              lit_only_guard.frame_literals =
-                  req_frame_guards[0].frame_literals;
-              e16_guards = &lit_only_guard;
-            }
+            const span<const int64_t> eq_lits =
+                !e16_cand_eqs.empty() ? req_frame_guards[0].frame_literals
+                                      : span<const int64_t>{};
             const StageOptStats hstats = LowerLambScalarForExec(
                 wp_hoisted_prog,
                 {.root_true_only = filter != nullptr, .input_columns = f_cols},
-                e16_guards, /*all_unchecked=*/emit_wp_unchecked,
-                !e16_cand_eqs.empty() ? &e16_slot_eqs : nullptr);
+                /*guards=*/nullptr, /*all_unchecked=*/emit_wp_unchecked,
+                !e16_cand_eqs.empty() ? &e16_slot_eqs : nullptr, eq_lits);
             if (hstats.masks_hoisted > 0 && wp_hoisted_prog.Valid() &&
                 wp_hoisted_prog.outputs.size() == src.outputs.size()) {
               wp_hoisted_prog.num_frame_slots = std::max(
@@ -7348,6 +7357,21 @@ OptK JitInt64Kernels::Impl::Compile(
                                          eff_dec_outputs.end());
           }
           rec->stage_ir = *stage_ir;
+          if (!impl->e16_slot_eqs.empty()) {
+            if (e16_pre_filter != nullptr) {
+              rec->e16_orig_filter = *e16_pre_filter;
+            }
+            rec->e16_orig_programs.reserve(e16_pre_programs.size());
+            rec->e16_orig_program_ptrs.reserve(e16_pre_programs.size());
+            for (const LambScalar* p : e16_pre_programs) {
+              rec->e16_orig_programs.push_back(*p);
+              rec->e16_orig_program_ptrs.push_back(
+                  &rec->e16_orig_programs.back());
+            }
+            if (e16_pre_stage_ir != nullptr) {
+              rec->e16_orig_stage_ir = *e16_pre_stage_ir;
+            }
+          }
           rec->use_opt_facts = use_opt_facts;
           rec->wp_all_unchecked = emit_wp_unchecked;
           rec->prefer_vector_width = prefer_w;
@@ -7992,7 +8016,27 @@ uint64_t JitInt64Kernels::RunStage(span<const LambScalar::Output> outputs,
   }
 #ifdef TINYLAMB_HAS_LLVM
   const auto& rec = *impl_->recipe;
-  const LambScalar* flt = rec.filter ? &*rec.filter : nullptr;
+  bool e16_eq_ok = true;
+  if (!impl_->e16_slot_eqs.empty()) {
+    const int64_t* eq_lits =
+        impl_->filtered ? filter_literals
+                        : (!outputs.empty() ? outputs[0].literals : nullptr);
+    e16_eq_ok = eq_lits != nullptr &&
+                std::ranges::all_of(impl_->e16_slot_eqs, [&](const auto& p) {
+                  return eq_lits[p.first] == eq_lits[p.second];
+                });
+  }
+  const LambScalar* flt = (!e16_eq_ok && rec.e16_orig_filter)
+                              ? &*rec.e16_orig_filter
+                              : (rec.filter ? &*rec.filter : nullptr);
+  const span<const LambScalar* const> c0_progs =
+      (!e16_eq_ok && !rec.e16_orig_program_ptrs.empty())
+          ? span<const LambScalar* const>(rec.e16_orig_program_ptrs)
+          : span<const LambScalar* const>(rec.program_ptrs);
+  const StageProgram* c0_stage =
+      (!e16_eq_ok && !rec.e16_orig_stage_ir.ops.empty())
+          ? &rec.e16_orig_stage_ir
+          : &rec.stage_ir;
   auto finish_c0 = [&](span<const LambScalar::Output> eff_outs,
                        uint64_t initial_out_count,
                        uint64_t out_ret) noexcept -> uint64_t {
@@ -8024,10 +8068,9 @@ uint64_t JitInt64Kernels::RunStage(span<const LambScalar::Output> outputs,
     if (!any_out_null_missing) {
       return finish_c0(
           outputs, initial_out_count,
-          RunStageTierC0(rec.program_ptrs, flt, outputs, selection, start_row,
-                         count, filter_inputs, filter_literals, logical_rows,
-                         arena, rec.decimal_spans, &rec.stage_ir,
-                         initial_out_count));
+          RunStageTierC0(c0_progs, flt, outputs, selection, start_row, count,
+                         filter_inputs, filter_literals, logical_rows, arena,
+                         rec.decimal_spans, c0_stage, initial_out_count));
     }
     const size_t nwords = static_cast<size_t>((count + 63ULL) >> 6U);
     constexpr size_t kMaxStackOut = 8;
@@ -8043,10 +8086,9 @@ uint64_t JitInt64Kernels::RunStage(span<const LambScalar::Output> outputs,
                                                  outputs.size());
       return finish_c0(
           pspan, initial_out_count,
-          RunStageTierC0(rec.program_ptrs, flt, pspan, selection, start_row,
-                         count, filter_inputs, filter_literals, logical_rows,
-                         arena, rec.decimal_spans, &rec.stage_ir,
-                         initial_out_count));
+          RunStageTierC0(c0_progs, flt, pspan, selection, start_row, count,
+                         filter_inputs, filter_literals, logical_rows, arena,
+                         rec.decimal_spans, c0_stage, initial_out_count));
     }
     try {
       vector<LambScalar::Output> patched(outputs.begin(), outputs.end());
@@ -8058,14 +8100,14 @@ uint64_t JitInt64Kernels::RunStage(span<const LambScalar::Output> outputs,
       }
       return finish_c0(
           patched, initial_out_count,
-          RunStageTierC0(rec.program_ptrs, flt, patched, selection, start_row,
-                         count, filter_inputs, filter_literals, logical_rows,
-                         arena, rec.decimal_spans, &rec.stage_ir,
-                         initial_out_count));
+          RunStageTierC0(c0_progs, flt, patched, selection, start_row, count,
+                         filter_inputs, filter_literals, logical_rows, arena,
+                         rec.decimal_spans, c0_stage, initial_out_count));
     } catch (...) {
       return UINT64_MAX;
     }
   };
+  if (!e16_eq_ok) return run_c0(0ULL, 0ULL);
   if (bad_derived_err) return run_c0(0ULL, 0ULL);
   if (v == Impl::Variant::kHot && rec.is_hot_iota_filter && !any_null_ptr &&
       logical_rows != nullptr) {
@@ -8078,16 +8120,6 @@ uint64_t JitInt64Kernels::RunStage(span<const LambScalar::Output> outputs,
       v == Impl::Variant::kHot && !rec.hot_input_map.empty();
   if (use_hot_remap && any_null_ptr) {
     return run_c0(0ULL, 0ULL);
-  }
-  if (!impl_->e16_slot_eqs.empty()) {
-    const int64_t* eq_lits =
-        impl_->filtered ? filter_literals : outputs[0].literals;
-    if (eq_lits == nullptr ||
-        std::ranges::any_of(impl_->e16_slot_eqs, [&](const auto& p) {
-          return eq_lits[p.first] != eq_lits[p.second];
-        })) {
-      return run_c0(0ULL, 0ULL);
-    }
   }
   if ((simd_dense && (count < 64ULL || any_null_ptr)) ||
       (v == Impl::Variant::kDenseScalar && any_null_ptr)) {
@@ -25238,6 +25270,19 @@ size_t JitInt64Kernels::RunFusedGroupedAggStage(
   if (impl_->reduce_expr_count > 0 && args.expr_inputs == nullptr &&
       args.expr_literals == nullptr) {
     return 0;
+  }
+  if (!impl_->e16_slot_eqs.empty()) {
+    const int64_t* eq_lits =
+        (!impl_->filtered && impl_->reduce_expr_count > 0 &&
+         args.expr_literals != nullptr)
+            ? args.expr_literals[0]
+            : nullptr;
+    if (eq_lits == nullptr ||
+        std::ranges::any_of(impl_->e16_slot_eqs, [&](const auto& p) {
+          return eq_lits[p.first] != eq_lits[p.second];
+        })) {
+      return 0;
+    }
   }
   if (args.is_dense) {
     if (keys.size() != 1U || keys[0].is_double || args.dense_gids == nullptr ||

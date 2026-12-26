@@ -25741,6 +25741,67 @@ TEST(JitTest, E16SlotEqHoistsAndGuardsReboundLiterals) {
   const int64_t* bad_lit[] = {neq_lits.data()};
   args.expr_literals = bad_lit;
   EXPECT_EQ(kern->RunReduceStage(args), UINT64_MAX);
+
+  // RunStage must fall back to the unhoisted original recipe when unequal
+  // literals are rebound on the same handle (not the hoisted program).
+  const auto stage_kern = JitInt64Kernels::CompileStage(
+      exprs, nullptr, {}, {}, nullptr, nullptr, guards);
+  ASSERT_TRUE(stage_kern);
+  std::array<int64_t, 64> out_eq{};
+  std::array<int64_t, 64> out_neq{};
+  std::array<uint64_t, 1> out_nulls{};
+  const std::array<LambScalar::Output, 1> outs_eq{
+      {{.inputs = ein_row,
+        .literals = eq_lits.data(),
+        .values = out_eq.data(),
+        .nulls = out_nulls.data()}}};
+  ASSERT_EQ(stage_kern->RunStage(outs_eq, nullptr, x.size()), x.size());
+  const std::array<LambScalar::Output, 1> outs_neq{
+      {{.inputs = ein_row,
+        .literals = neq_lits.data(),
+        .values = out_neq.data(),
+        .nulls = out_nulls.data()}}};
+  ASSERT_EQ(stage_kern->RunStage(outs_neq, nullptr, x.size()), x.size());
+  for (size_t i = 0; i < x.size(); ++i) {
+    const int64_t want_eq =
+        (x[i] < 100 || x[i] > 400) ? (x[i] + 1) * 3 : int64_t{0};
+    const int64_t want_neq = x[i] < 100
+                                 ? (x[i] + 2) * 3
+                                 : (x[i] > 400 ? (x[i] + 1) * 3 : int64_t{0});
+    EXPECT_EQ(out_eq[i], want_eq);
+    EXPECT_EQ(out_neq[i], want_neq);
+  }
+
+  // Without StageWpGuard (no ZoneMap), equal small frame literals must NOT
+  // poison the global cache with a hoisted overflow-prone kernel for a later
+  // query binding equal large literals whose uncovered ELSE rows stay safe.
+  (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
+  const std::array<int64_t, 7> big_eq_lits{
+      100, std::numeric_limits<int64_t>::max() - 10, 3,
+      400, std::numeric_limits<int64_t>::max() - 10, 3,
+      0};
+  const std::array<StageInputGuards, 1> small_no_zm{
+      StageInputGuards{.frame_literals = eq_lits}};
+  const std::array<StageInputGuards, 1> big_no_zm{
+      StageInputGuards{.frame_literals = big_eq_lits}};
+  ASSERT_TRUE(JitInt64Kernels::CompileStage(exprs, nullptr, {}, {}, nullptr,
+                                            nullptr, small_no_zm));
+  const auto big_kern = JitInt64Kernels::CompileStage(
+      exprs, nullptr, {}, {}, nullptr, nullptr, big_no_zm);
+  ASSERT_TRUE(big_kern);
+  std::array<int64_t, 64> mid_x{};
+  mid_x.fill(200);
+  const LambScalar::Input mid_in[] = {{mid_x.data(), nullptr}};
+  std::array<int64_t, 64> mid_out{};
+  mid_out.fill(-1);
+  out_nulls.fill(0);
+  const std::array<LambScalar::Output, 1> mid_outs{
+      {{.inputs = mid_in,
+        .literals = big_eq_lits.data(),
+        .values = mid_out.data(),
+        .nulls = out_nulls.data()}}};
+  ASSERT_EQ(big_kern->RunStage(mid_outs, nullptr, mid_x.size()), mid_x.size());
+  EXPECT_EQ(mid_out[0], 0);
 }
 
 TEST(JitTest, UniformLazySumDoubleLoopAtomicity) {
