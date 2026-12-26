@@ -1362,6 +1362,33 @@ TEST_F(SqlPipeInputTest, DerivedInputKeepsRepeatedColumnNamesApart) {
       Row({Value(999), Value(100), Value(2)}));
 }
 
+TEST_F(SqlPipeInputTest, SeparatedJoinOutputKeepsRangeVariablesAndDuplicates) {
+  Query("CREATE TABLE a2 (id INT64, v INT64, w INT64)");
+  Query("CREATE TABLE b2 (id INT64, z INT64)");
+  Query("INSERT INTO a2 VALUES (1, 10, 20), (2, 40, 50)");
+  Query("INSERT INTO b2 VALUES (1, 30)");
+  const Row expected({Value(1), Value(10), Value(20), Value(1), Value(30)});
+  const std::string joined =
+      "FROM a2 |> SELECT a2.id, a2.v AS x, a2.w AS x |> AS p "
+      "|> JOIN b2 ON p.id = b2.id ";
+
+  ExpectOnlyRow(joined + "|> WHERE b2.z > 0", expected);
+  ExpectOnlyRow(joined + "|> WHERE true", expected);
+  ExpectOnlyRow(joined + "|> WHERE p.id = 1 |> SELECT p.id, b2.z",
+                Row({Value(1), Value(30)}));
+  ExpectOnlyRow(joined + "|> JOIN c ON b2.id = c.id |> WHERE c.v = 7",
+                Row({Value(1), Value(10), Value(20), Value(1), Value(30),
+                     Value(1), Value(7)}));
+  ExpectOnlyRow(
+      "FROM a2 |> ORDER BY a2.id |> SELECT a2.id, a2.v AS x, a2.w AS x "
+      "|> AS p |> LIMIT 5 |> LIMIT 1 |> WHERE p.id >= 1",
+      Row({Value(1), Value(10), Value(20)}));
+  ExpectOnlyRow(
+      "FROM a2 |> ORDER BY a2.id |> SELECT a2.v AS x, a2.w AS x |> AS p "
+      "|> WHERE true |> LIMIT 1",
+      Row({Value(10), Value(20)}));
+}
+
 TEST_F(SqlPipeInputTest, LaterOperatorsSeeTheRowsOfEarlierOnes) {
   ExpectRows("FROM a |> ORDER BY v DESC |> LIMIT 1 |> WHERE a.v < 10", {});
   ExpectColumn("FROM a |> LIMIT 5 |> LIMIT 1 |> LIMIT 3", "1");

@@ -1838,6 +1838,19 @@ StatusOr<uint64_t> ParsePipeOffset(const Node& operand) {
   return AstStatus("OFFSET requires an integer literal in this engine");
 }
 
+void CollectSourceNames(const std::vector<SelectSource>& sources, StrVec* out) {
+  for (const SelectSource& s : sources) {
+    if (!s.nested_sources.empty()) {
+      CollectSourceNames(s.nested_sources, out);
+    } else {
+      const string& name = s.alias.empty() ? s.table : s.alias;
+      if (!name.empty()) {
+        out->push_back(name);
+      }
+    }
+  }
+}
+
 // Each operator extends the statement built so far where one SELECT can say
 // the same, which keeps the FROM clause's range variables and repeated column
 // names apart, and otherwise reads it as a derived table.
@@ -1851,22 +1864,36 @@ StatusOr<SelectPtr> FoldPipeOperators(const Node& query, SelectPtr stmt) {
   SelectStatement with_entries;
   MoveWithQueries(stmt.get(), &with_entries);
   size_t pipe_idx = 0;
-  // Range variable of the input, which its derived table takes over.
-  string in_name;
-  if (!stmt->Sources().empty()) {
-    const SelectSource& first = stmt->Sources().front();
-    in_name = first.alias.empty() ? first.table : first.alias;
+  // True while `stmt`'s SELECT list emits its FROM clause's columns verbatim
+  // (either `*`, or a 1-to-1 pass-through created by SeparateRepeatedNames and
+  // extended with `<rhs>.*` on subsequent PipeJoins), with no blocking clause.
+  bool bare_output = IsBareInput(*stmt);
+  // User-visible range variables of `stmt`'s FROM clause when `bare_output`.
+  StrVec in_names;
+  if (bare_output) {
+    CollectSourceNames(stmt->Sources(), &in_names);
   }
   string pending_alias;
   const auto is_open = [&] {
-    return pending_alias.empty() && IsBareInput(*stmt) && !HasRowLimit(*stmt);
+    return pending_alias.empty() && bare_output && !HasRowLimit(*stmt);
   };
-  const auto wrap_input = [&] {
-    const bool one_table = IsBareInput(*stmt) && stmt->Sources().size() == 1 &&
-                           !stmt->Sources().front().unnest && !in_name.empty();
-    string alias = !pending_alias.empty() ? std::exchange(pending_alias, {})
-                   : one_table            ? in_name
-                                          : "$pipe" + std::to_string(pipe_idx);
+  const auto wrap_input = [&](StrVec* next_names,
+                              bool force_synthetic = false) {
+    const bool has_pending = !pending_alias.empty();
+    const bool one_table =
+        !force_synthetic && bare_output && stmt->Sources().size() == 1 &&
+        !stmt->Sources().front().unnest &&
+        stmt->Sources().front().nested_sources.empty() && in_names.size() == 1;
+    string alias = has_pending ? std::exchange(pending_alias, {})
+                   : one_table ? in_names.front()
+                               : "$pipe" + std::to_string(pipe_idx);
+    if (next_names != nullptr) {
+      if (has_pending || one_table) {
+        *next_names = {alias};
+      } else {
+        next_names->clear();
+      }
+    }
     return WrapPipeInput(stmt, alias);
   };
   for (const auto& c : query.children) {
@@ -1875,6 +1902,8 @@ StatusOr<SelectPtr> FoldPipeOperators(const Node& query, SelectPtr stmt) {
     }
     const Node& p = *c;
     SelectPtr w;
+    StrVec next_names;
+    bool wrapped = false;
     if (p.kind == "PipeAs") {
       const Node* alias = p.Child("Alias");
       const Node* id =
@@ -1890,7 +1919,12 @@ StatusOr<SelectPtr> FoldPipeOperators(const Node& query, SelectPtr stmt) {
         return AstErr("pipe WHERE without a predicate");
       }
       ASSIGN_OR_RETURN(Expr, pred, VisitExpression(*wh->children.front()));
-      w = is_open() ? stmt : wrap_input();
+      if (is_open()) {
+        w = stmt;
+      } else {
+        w = wrap_input(&next_names);
+        wrapped = true;
+      }
       if (w->WhereClause()) {
         pred = BinaryExpressionExp(w->WhereClause(), BinaryOperation::kAnd,
                                    std::move(pred));
@@ -1915,8 +1949,12 @@ StatusOr<SelectPtr> FoldPipeOperators(const Node& query, SelectPtr stmt) {
           plain && std::ranges::all_of(stmt->OrderBy(), [](const auto& term) {
             return ReadsOnlyQualifiedColumns(term.expression);
           });
-      w = is_open() && (stmt->OrderBy().empty() || keeps_order) ? stmt
-                                                                : wrap_input();
+      if (is_open() && (stmt->OrderBy().empty() || keeps_order)) {
+        w = stmt;
+      } else {
+        w = wrap_input(&next_names);
+        wrapped = true;
+      }
       w->SetDistinct(distinct);
       NamedVec projected;
       for (NamedExpression& item : items) {
@@ -1928,7 +1966,10 @@ StatusOr<SelectPtr> FoldPipeOperators(const Node& query, SelectPtr stmt) {
         }
       }
       w->SetSelectList(std::move(projected));
-      in_name.clear();
+      bare_output = false;
+      in_names.clear();
+      next_names.clear();
+      wrapped = false;
       if (const Node* grp =
               p.kind == "PipeAggregate" ? sn->Child("GroupBy") : nullptr) {
         ExprVec keys;
@@ -1951,13 +1992,23 @@ StatusOr<SelectPtr> FoldPipeOperators(const Node& query, SelectPtr stmt) {
       ASSIGN_OR_RETURN(const Node*, ord,
                        ReqChildAst(p, "OrderBy", "pipe ORDER BY without keys"));
       ASSIGN_OR_RETURN(std::vector<OrderTerm>, terms, ParseSelectOrderBy(*ord));
-      w = is_open() ? stmt : wrap_input();
+      if (is_open()) {
+        w = stmt;
+      } else {
+        w = wrap_input(&next_names);
+        wrapped = true;
+      }
       w->SetOrderBy(std::move(terms));
     } else if (p.kind == "PipeLimitOffset") {
       ASSIGN_OR_RETURN(
           const Node*, lo,
           ReqChildAst(p, "LimitOffset", "pipe LIMIT without a clause"));
-      w = HasRowLimit(*stmt) ? wrap_input() : stmt;
+      if (HasRowLimit(*stmt)) {
+        w = wrap_input(&next_names);
+        wrapped = true;
+      } else {
+        w = stmt;
+      }
       if (const Node* limit_node = lo->Child("Limit")) {
         if (const Node* sub =
                 FirstChildExcept(*limit_node, {"Location", "Hint"});
@@ -2026,27 +2077,31 @@ StatusOr<SelectPtr> FoldPipeOperators(const Node& query, SelectPtr stmt) {
         rhs_name = LoweredPath(*rhs);
       }
       const bool name_taken =
-          std::ranges::any_of(stmt->Sources(), [&](const SelectSource& s) {
-            return IdentifierEquals(s.alias, rhs_name);
+          std::ranges::any_of(stmt->Sources(),
+                              [&](const SelectSource& s) {
+                                return IdentifierEquals(s.alias, rhs_name);
+                              }) ||
+          std::ranges::any_of(in_names, [&](const string& n) {
+            return IdentifierEquals(n, rhs_name);
           });
       // WHERE commutes with a join that keeps the rows of its left side.
       const bool keeps_where =
           !stmt->WhereClause() ||
           (join_type != JoinType::kRight && join_type != JoinType::kFull &&
            ReadsOnlyQualifiedColumns(stmt->WhereClause()));
+      const string first_in_name =
+          in_names.empty() ? string{} : in_names.front();
       if (is_open() && stmt->OrderBy().empty() && keeps_where && !name_taken) {
         w = stmt;
       } else {
-        if (name_taken && pending_alias.empty()) {
-          pending_alias = "$pipe" + std::to_string(pipe_idx);
-        }
-        w = wrap_input();
+        w = wrap_input(&next_names, name_taken && pending_alias.empty());
+        wrapped = true;
       }
       Expression cond;
       StrVec ucols;
       if (on != nullptr && !on->children.empty()) {
         const auto rebound =
-            CloneAstNode(*on->children.front(), w != stmt ? in_name : "",
+            CloneAstNode(*on->children.front(), wrapped ? first_in_name : "",
                          w->Sources().front().alias);
         RETURN_IF_FAIL(VisitInto(*rebound, &cond));
       } else if (uc != nullptr) {
@@ -2068,10 +2123,20 @@ StatusOr<SelectPtr> FoldPipeOperators(const Node& query, SelectPtr stmt) {
         items.emplace_back("*", ColumnValueExp(ColumnName(rhs_src.alias, "*")));
         w->SetSelectList(std::move(items));
       }
+      const string rhs_range =
+          rhs_src.alias.empty() ? rhs_src.table : rhs_src.alias;
       rhs_src.using_columns = std::move(ucols);
       auto srcs = w->Sources();
       srcs.push_back(std::move(rhs_src));
       w->SetSources(std::move(srcs));
+      if (wrapped) {
+        bare_output = true;
+        in_names = std::move(next_names);
+        wrapped = false;
+      }
+      if (!rhs_range.empty()) {
+        in_names.push_back(rhs_range);
+      }
     } else if (p.kind == "PipeSetOperation") {
       const auto ops = CollectSetOpOperands(p);
       if (ops.size() != 1) {
@@ -2092,6 +2157,8 @@ StatusOr<SelectPtr> FoldPipeOperators(const Node& query, SelectPtr stmt) {
       CombineSetOperands(w.get(), {std::move(branch)}, {kind},
                          {std::move(match)});
       pending_alias.clear();
+      bare_output = false;
+      in_names.clear();
     } else if (In(p.kind, {"PipeDrop", "PipeRename", "PipeSet", "PipeExtend",
                            "PipeCall", "PipePivot", "PipeTablesample"})) {
       return AstStatus("pipe operator " + p.kind.substr(4) +
@@ -2099,8 +2166,9 @@ StatusOr<SelectPtr> FoldPipeOperators(const Node& query, SelectPtr stmt) {
     } else {
       return AstErr("unsupported pipe operator " + p.kind);
     }
-    if (w != stmt) {
-      in_name = w->Sources().front().alias;
+    if (wrapped) {
+      bare_output = true;
+      in_names = std::move(next_names);
     }
     stmt = std::move(w);
     MarkRelationalShapes(stmt.get());
