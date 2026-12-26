@@ -248,6 +248,53 @@ vector<Value> ReorderWithDefaults(const Schema& schema,
   }
   return out;
 }
+bool HasNestedCollation(const Column& col,  // NOLINT(misc-no-recursion)
+                        size_t depth = 0) {
+  if (depth >= Column::kMaxNestingDepth || !col.HasNestedType()) {
+    return false;
+  }
+  for (const Column& kid : col.NestedColumns()) {
+    if (kid.Type() == VT::kVarChar && kid.GetCollation() != 0) {
+      return true;
+    }
+    if (HasNestedCollation(kid, depth + 1)) {
+      return true;
+    }
+  }
+  return false;
+}
+void ApplyNestedColumnCollations(  // NOLINT(misc-no-recursion)
+    const Column& col, Value* val, size_t depth = 0) {
+  if (val == nullptr || val->IsNull() || depth >= Column::kMaxNestingDepth) {
+    return;
+  }
+  if (!col.HasNestedType()) {
+    if (col.Type() == VT::kVarChar && val->type == VT::kVarChar &&
+        !val->IsJson() && col.GetCollation() != 0) {
+      val->SetCollation(col.GetCollation());
+    }
+    return;
+  }
+  const auto& kids = col.NestedColumns();
+  if (col.Type() == VT::kArray && val->type == VT::kArray && kids.size() == 1) {
+    vector<Value> elems = val->ArrayElements();
+    for (Value& elem : elems) {
+      ApplyNestedColumnCollations(kids[0], &elem, depth + 1);
+    }
+    *val = Value::Array(std::move(elems), val->ArrayElementSqlType());
+    return;
+  }
+  if (col.Type() == VT::kStruct && val->type == VT::kStruct) {
+    auto fields = val->StructFields();
+    if (fields.size() != kids.size()) {
+      return;
+    }
+    for (size_t i = 0; i < kids.size(); ++i) {
+      ApplyNestedColumnCollations(kids[i], &fields[i].second, depth + 1);
+    }
+    *val = Value::Struct(std::move(fields));
+  }
+}
 Status CoerceColValue(const Column& col, Value* val, bool check_type = false,
                       Str* err = nullptr) {
   const VT expected = col.Type();
@@ -299,6 +346,9 @@ Status CoerceColValue(const Column& col, Value* val, bool check_type = false,
   }
   if (Status st = col.ValidateAndCoerceValue(val); st != kOk) {
     return err != nullptr ? PropagateErr(err, st) : st;
+  }
+  if (col.HasNestedType() && HasNestedCollation(col)) {
+    ApplyNestedColumnCollations(col, val);
   }
   if (check_type && !val->IsNull() && val->type != expected) {
     return err != nullptr

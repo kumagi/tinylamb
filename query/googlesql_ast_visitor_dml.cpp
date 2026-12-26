@@ -683,6 +683,68 @@ Column ColumnOfInfo(const string& name, const ColumnTypeInfo& info) {
   return col;
 }
 
+StatusOr<Collation> ParseColumnCollate(const Node& collate_node) {
+  ASSIGN_OR_RETURN(const Node*, spec,
+                   ReqChildAst(collate_node, "StringLiteral",
+                               "column COLLATE requires a string literal"));
+  ASSIGN_OR_RETURN(string, sname, DecodeString(*spec));
+  const std::optional<Collation> coll = CollationOfSpec(sname);
+  if (!coll.has_value()) {
+    return AstErr("unsupported column COLLATE spec: " + sname);
+  }
+  return *coll;
+}
+
+bool HasNestedCollation(const Column& col,  // NOLINT(misc-no-recursion)
+                        size_t depth = 0) {
+  if (depth >= Column::kMaxNestingDepth || !col.HasNestedType()) {
+    return false;
+  }
+  for (const Column& kid : col.NestedColumns()) {
+    if (kid.Type() == ValueType::kVarChar && kid.GetCollation() != 0) {
+      return true;
+    }
+    if (HasNestedCollation(kid, depth + 1)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void ApplyNestedColumnCollations(  // NOLINT(misc-no-recursion)
+    const Column& col, Value* val, size_t depth = 0) {
+  if (val == nullptr || val->IsNull() || depth >= Column::kMaxNestingDepth) {
+    return;
+  }
+  if (!col.HasNestedType()) {
+    if (col.Type() == ValueType::kVarChar && val->type == ValueType::kVarChar &&
+        !val->IsJson() && col.GetCollation() != 0) {
+      val->SetCollation(col.GetCollation());
+    }
+    return;
+  }
+  const auto& kids = col.NestedColumns();
+  if (col.Type() == ValueType::kArray && val->type == ValueType::kArray &&
+      kids.size() == 1) {
+    std::vector<Value> elems = val->ArrayElements();
+    for (Value& elem : elems) {
+      ApplyNestedColumnCollations(kids[0], &elem, depth + 1);
+    }
+    *val = Value::Array(std::move(elems), val->ArrayElementSqlType());
+    return;
+  }
+  if (col.Type() == ValueType::kStruct && val->type == ValueType::kStruct) {
+    auto fields = val->StructFields();
+    if (fields.size() != kids.size()) {
+      return;
+    }
+    for (size_t i = 0; i < kids.size(); ++i) {
+      ApplyNestedColumnCollations(kids[i], &fields[i].second, depth + 1);
+    }
+    *val = Value::Struct(std::move(fields));
+  }
+}
+
 // Records the element type of an ARRAY column or the field types of a STRUCT
 // column, so INSERT can check values and readers know the element type.
 Status AttachNestedColumns(const Node& schema, Column* col, size_t depth) {
@@ -696,6 +758,16 @@ Status AttachNestedColumns(const Node& schema, Column* col, size_t depth) {
       return AstErr(
           "attributes inside ARRAY or STRUCT types are not supported");
     }
+    std::optional<Collation> coll;
+    if (part_schema != nullptr) {
+      for (const Node* cn : part_schema->Children("Collate")) {
+        if (coll.has_value()) {
+          return AstErr("column has more than one COLLATE clause");
+        }
+        ASSIGN_OR_RETURN(Collation, parsed, ParseColumnCollate(*cn));
+        coll = parsed;
+      }
+    }
     ASSIGN_OR_RETURN(ColumnTypeInfo, info, ColumnType(part_schema));
     Column c = ColumnOfInfo(name, info);
     if (c.IsVector()) {
@@ -703,6 +775,12 @@ Status AttachNestedColumns(const Node& schema, Column* col, size_t depth) {
     }
     if (info.type == ValueType::kArray || info.type == ValueType::kStruct) {
       RETURN_IF_FAIL(AttachNestedColumns(*part_schema, &c, depth + 1));
+    }
+    if (coll.has_value()) {
+      if (c.Type() != ValueType::kVarChar) {
+        return AstErr("COLLATE is only supported on STRING columns");
+      }
+      c.SetCollation(static_cast<uint8_t>(*coll));
     }
     return c;
   };
@@ -2606,15 +2684,8 @@ StatusOr<StmtPtr> VisitCreate(const Node& root) {
           continue;
         }
         if (k == "Collate") {
-          ASSIGN_OR_RETURN(
-              const Node*, spec,
-              ReqChildAst(*c, "StringLiteral",
-                          "column COLLATE requires a string literal"));
-          ASSIGN_OR_RETURN(string, sname, DecodeString(*spec));
-          coll = CollationOfSpec(sname);
-          if (!coll.has_value()) {
-            return AstErr("unsupported column COLLATE spec: " + sname);
-          }
+          ASSIGN_OR_RETURN(Collation, parsed, ParseColumnCollate(*c));
+          coll = parsed;
           continue;
         }
         if (k == "OptionsList") {
@@ -2677,6 +2748,9 @@ StatusOr<StmtPtr> VisitCreate(const Node& root) {
         }
       }
       RETURN_IF_FAIL(col.ValidateAndCoerceValue(&*def_val));
+      if (col.HasNestedType() && HasNestedCollation(col)) {
+        ApplyNestedColumnCollations(col, &*def_val);
+      }
     }
     cols.push_back(std::move(col));
     if (const Node* attrs =

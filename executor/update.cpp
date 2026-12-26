@@ -94,6 +94,56 @@ Status MemLimitErr(const char* scope) {
       std::string("query memory limit exceeded in UPDATE ") + scope);
 }
 
+bool HasNestedCollation(const Column& col,  // NOLINT(misc-no-recursion)
+                        size_t depth = 0) {
+  if (depth >= Column::kMaxNestingDepth || !col.HasNestedType()) {
+    return false;
+  }
+  for (const Column& kid : col.NestedColumns()) {
+    if (kid.Type() == ValueType::kVarChar && kid.GetCollation() != 0) {
+      return true;
+    }
+    if (HasNestedCollation(kid, depth + 1)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void ApplyNestedColumnCollations(  // NOLINT(misc-no-recursion)
+    const Column& col, Value* val, size_t depth = 0) {
+  if (val == nullptr || val->IsNull() || depth >= Column::kMaxNestingDepth) {
+    return;
+  }
+  if (!col.HasNestedType()) {
+    if (col.Type() == ValueType::kVarChar && val->type == ValueType::kVarChar &&
+        !val->IsJson() && col.GetCollation() != 0) {
+      val->SetCollation(col.GetCollation());
+    }
+    return;
+  }
+  const auto& kids = col.NestedColumns();
+  if (col.Type() == ValueType::kArray && val->type == ValueType::kArray &&
+      kids.size() == 1) {
+    std::vector<Value> elems = val->ArrayElements();
+    for (Value& elem : elems) {
+      ApplyNestedColumnCollations(kids[0], &elem, depth + 1);
+    }
+    *val = Value::Array(std::move(elems), val->ArrayElementSqlType());
+    return;
+  }
+  if (col.Type() == ValueType::kStruct && val->type == ValueType::kStruct) {
+    auto fields = val->StructFields();
+    if (fields.size() != kids.size()) {
+      return;
+    }
+    for (size_t i = 0; i < kids.size(); ++i) {
+      ApplyNestedColumnCollations(kids[i], &fields[i].second, depth + 1);
+    }
+    *val = Value::Struct(std::move(fields));
+  }
+}
+
 Status FkErr(const std::string& target_name, const char* rel,
              const Table* other) {
   return StatusError(StatusCode::kConflicts,
@@ -152,6 +202,9 @@ bool Update::Execute(Row* dst, RowPosition* rp) {
           } else if (col.HasNestedType()) {
             // ARRAY / STRUCT columns check their parts as INSERT does.
             RETURN_IF_FAIL(col.ValidateAndCoerceValue(&updated_row.values_[c]));
+            if (HasNestedCollation(col)) {
+              ApplyNestedColumnCollations(col, &updated_row.values_[c]);
+            }
           }
         }
         if (!check_constraints_.empty()) {

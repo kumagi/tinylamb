@@ -631,4 +631,145 @@ TEST_F(SqlCollationTest, CaseInsensitivePrimaryKeyAndLookupJoinAndReopen) {
   db->DeleteAll();
 }
 
+// C2-P0-3: DDL STRUCT/ARRAY nested COLLATE must be parsed, persisted across
+// reopen, stamped onto inserted/updated values, and rejected by
+// SamePhysicalJoinColumn against non-collated nested schemas.
+TEST_F(SqlCollationTest, NestedStructAndArrayCollatePersistAndRejectBadJoin) {
+  const std::string db_prefix = "sql_nested_collation-" + RandomString();
+  {
+    auto db = Database::Create(db_prefix).MoveValue();
+    TransactionContext ctx = db->BeginContext();
+    RunSql(ctx, *db,
+           "CREATE TABLE ci_s (id INT64 PRIMARY KEY, "
+           "s STRUCT<c STRING COLLATE 'und:ci'>);");
+    RunSql(ctx, *db,
+           "CREATE TABLE plain_s (id INT64 PRIMARY KEY, "
+           "s STRUCT<c STRING>);");
+    RunSql(ctx, *db,
+           "CREATE TABLE ci_a (id INT64 PRIMARY KEY, "
+           "a ARRAY<STRING COLLATE 'und:ci'>);");
+    RunSql(ctx, *db,
+           "CREATE TABLE plain_a (id INT64 PRIMARY KEY, "
+           "a ARRAY<STRING>);");
+    RunSql(ctx, *db,
+           "CREATE TABLE ci_deep (id INT64 PRIMARY KEY, "
+           "ns STRUCT<inner_s STRUCT<c STRING COLLATE 'und:ci'>>, "
+           "arr_s ARRAY<STRUCT<c STRING COLLATE 'und:ci'>>);");
+    ASSERT_SUCCESS(ctx.PreCommit());
+    db.reset();
+  }
+
+  auto db = Database::Create(db_prefix).MoveValue();
+  {
+    TransactionContext ctx = db->BeginContext();
+    auto expect_ddl_err = [&](std::string_view sql) {
+      SqlEngine engine(*db);
+      auto prepared = engine.Prepare(ctx, sql);
+      EXPECT_NE(prepared.GetStatus(), Status::kSuccess) << sql;
+    };
+    expect_ddl_err(
+        "CREATE TABLE bad_ci_int (s STRUCT<x INT64 COLLATE 'und:ci'>);");
+    expect_ddl_err(
+        "CREATE TABLE bad_ci_spec (s STRUCT<c STRING COLLATE 'bad:spec'>);");
+    expect_ddl_err(
+        "CREATE TABLE bad_ci_arr (a ARRAY<INT64 COLLATE 'und:ci'>);");
+
+    RunSql(ctx, *db,
+           "INSERT INTO ci_s VALUES (1, STRUCT('b' AS c)), "
+           "(2, STRUCT('A' AS c)), (3, STRUCT('a' AS c));");
+    RunSql(ctx, *db,
+           "INSERT INTO plain_s VALUES (1, STRUCT('A' AS c)), "
+           "(2, STRUCT('a' AS c));");
+    RunSql(ctx, *db,
+           "INSERT INTO ci_a VALUES (1, ['a', 'B']), (2, ['A', 'b']);");
+    RunSql(ctx, *db, "INSERT INTO plain_a VALUES (1, ['a', 'b']);");
+    RunSql(ctx, *db,
+           "INSERT INTO ci_deep VALUES "
+           "(1, STRUCT(STRUCT('x' AS c) AS inner_s), [STRUCT('z' AS c)]), "
+           "(2, STRUCT(STRUCT('X' AS c) AS inner_s), [STRUCT('Z' AS c)]);");
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  // Reopen after INSERT to verify Value nested collation tags survive storage.
+  db.reset();
+  db = Database::Create(db_prefix).MoveValue();
+  {
+    TransactionContext ctx = db->BeginContext();
+    SqlEngine engine(*db);
+
+    const std::vector<Row> self_join = RunSql(
+        ctx, *db, "SELECT COUNT(*) FROM ci_s a JOIN ci_s b ON a.s = b.s;");
+    EXPECT_EQ(IntColumn(self_join, 0), (std::vector<int64_t>{5}));
+
+    const std::vector<Row> two_row_join =
+        RunSql(ctx, *db,
+               "SELECT COUNT(*) FROM ci_s a JOIN ci_s b ON a.s = b.s "
+               "WHERE a.id >= 2 AND b.id >= 2;");
+    EXPECT_EQ(IntColumn(two_row_join, 0), (std::vector<int64_t>{4}));
+
+    const std::vector<Row> distinct_rows =
+        RunSql(ctx, *db, "SELECT DISTINCT s FROM ci_s;");
+    EXPECT_EQ(distinct_rows.size(), 2U);
+
+    const std::vector<Row> group_rows =
+        RunSql(ctx, *db, "SELECT s, COUNT(*) FROM ci_s GROUP BY s;");
+    ASSERT_EQ(group_rows.size(), 2U);
+
+    const std::vector<Row> ordered_field =
+        RunSql(ctx, *db, "SELECT id FROM ci_s ORDER BY s.c, id;");
+    EXPECT_EQ(IntColumn(ordered_field, 0), (std::vector<int64_t>{2, 3, 1}));
+
+    const std::vector<Row> arr_join = RunSql(
+        ctx, *db, "SELECT COUNT(*) FROM ci_a x JOIN ci_a y ON x.a = y.a;");
+    EXPECT_EQ(IntColumn(arr_join, 0), (std::vector<int64_t>{4}));
+
+    const std::vector<Row> arr_distinct =
+        RunSql(ctx, *db, "SELECT DISTINCT a FROM ci_a;");
+    EXPECT_EQ(arr_distinct.size(), 1U);
+
+    const std::vector<Row> deep_join =
+        RunSql(ctx, *db,
+               "SELECT COUNT(*) FROM ci_deep x JOIN ci_deep y "
+               "ON x.ns = y.ns AND x.arr_s = y.arr_s;");
+    EXPECT_EQ(IntColumn(deep_join, 0), (std::vector<int64_t>{4}));
+
+    // SamePhysicalJoinColumn must reject collated nested STRUCT/ARRAY against
+    // non-collated counterparts (no PartitionedHashJoin or MergeJoin).
+    auto explain = [&](std::string_view sql) {
+      auto rows = RunSql(ctx, *db, sql);
+      std::string out;
+      for (const Row& r : rows) {
+        if (r.Count() > 0 && !r[0].IsNull()) {
+          out += r[0].AsString();
+          out.push_back('\n');
+        }
+      }
+      return out;
+    };
+    const std::string struct_plan = explain(
+        "EXPLAIN SELECT COUNT(*) FROM ci_s l JOIN plain_s r ON l.s = r.s;");
+    EXPECT_EQ(struct_plan.find("PartitionedHashJoin"), std::string::npos)
+        << struct_plan;
+    EXPECT_EQ(struct_plan.find("HashJoin"), std::string::npos) << struct_plan;
+    EXPECT_EQ(struct_plan.find("MergeJoin"), std::string::npos) << struct_plan;
+
+    const std::string arr_plan = explain(
+        "EXPLAIN SELECT COUNT(*) FROM ci_a l JOIN plain_a r ON l.a = r.a;");
+    EXPECT_EQ(arr_plan.find("PartitionedHashJoin"), std::string::npos)
+        << arr_plan;
+    EXPECT_EQ(arr_plan.find("HashJoin"), std::string::npos) << arr_plan;
+    EXPECT_EQ(arr_plan.find("MergeJoin"), std::string::npos) << arr_plan;
+
+    // UPDATE must also stamp nested collation onto replacement STRUCT values.
+    RunSql(ctx, *db, "UPDATE ci_s SET s = STRUCT('B' AS c) WHERE id = 2;");
+    const std::vector<Row> after_update = RunSql(
+        ctx, *db, "SELECT COUNT(*) FROM ci_s a JOIN ci_s b ON a.s = b.s;");
+    EXPECT_EQ(IntColumn(after_update, 0), (std::vector<int64_t>{5}));
+    const std::vector<Row> after_upd_dist =
+        RunSql(ctx, *db, "SELECT DISTINCT s FROM ci_s;");
+    EXPECT_EQ(after_upd_dist.size(), 2U);
+  }
+  db->DeleteAll();
+}
+
 }  // namespace tinylamb
