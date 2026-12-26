@@ -482,25 +482,48 @@ extern "C" TINYLAMB_JIT_HELPER_CC uint64_t TinylambCompareSliceMask(
   return result;
 }
 
+namespace {
+uint64_t ArenaStatusToTag(const Status& status, LambStageArena* record_arena) {
+  if (!MustAbortEvaluation(status) &&
+      status.GetCode() != StatusCode::kCorrupt) {
+    return 1;
+  }
+  if (record_arena != nullptr) record_arena->RecordFailure(status.GetCode());
+  return 2;
+}
+template <typename Fn>
+JitPtrResult RunArenaPtrHelper(LambStageArena* arena, Fn&& fn) noexcept {
+  try {
+    return fn();
+  } catch (const std::bad_alloc&) {
+    arena->RecordFailure(StatusCode::kMemoryLimitExceeded);
+    return {nullptr, 2};
+  } catch (...) {
+    return {nullptr, 2};
+  }
+}
+JitPtrResult FinishConcatMany(LambStageArena* arena,
+                              span<const std::string_view> parts) {
+  if (const StringSlice* out = arena->ConcatMany(parts)) return {out, 0};
+  return {nullptr, ArenaStatusToTag(arena->GetStatus(), nullptr)};
+}
+}  // namespace
+
 // One ABI for all variable-length text results. A catchable SQL error
 // is distinct from a failed invocation, even inside a recovery arm.
 extern "C" TINYLAMB_JIT_HELPER_CC JitPtrResult
 TinylambTextResult(LambStageArena* arena, uint32_t operation, uint32_t flags,
                    const void* data, const void* rhs, int64_t arg,
                    int64_t length, const void* replacement) noexcept {
-  try {
+  return RunArenaPtrHelper(arena, [&]() -> JitPtrResult {
     const auto id = static_cast<ScalarFunctionId>(operation);
     const auto input = StageTextView(data, flags & 1);
     const auto second =
         rhs ? std::optional{StageTextView(rhs, flags & 2)} : std::nullopt;
     // Frame literals have no StringSlice descriptor to lend.
     if (id == ScalarFunctionId::kConcat && second) {
-      if (second->empty() && !(flags & 1)) {
-        return {data, 0};
-      }
-      if (input.empty() && !(flags & 2)) {
-        return {rhs, 0};
-      }
+      if (second->empty() && !(flags & 1)) return {data, 0};
+      if (input.empty() && !(flags & 2)) return {rhs, 0};
     }
     auto result = arena->TextResult(
         id, flags & 4, input, second, arg,
@@ -508,21 +531,11 @@ TinylambTextResult(LambStageArena* arena, uint32_t operation, uint32_t flags,
         replacement ? std::optional{StageTextView(replacement, flags & 16)}
                     : std::nullopt);
     if (!result.HasValue()) {
-      const auto& status = result.GetStatus();
-      if (!MustAbortEvaluation(status) &&
-          status.GetCode() != StatusCode::kCorrupt)
-        return {nullptr, 1};
-      arena->RecordFailure(status.GetCode());
-      return {nullptr, 2};
+      return {nullptr, ArenaStatusToTag(result.GetStatus(), arena)};
     }
-    if (!result.Value()) return {nullptr, 3};
-    return {result.Value(), 0};
-  } catch (const std::bad_alloc&) {
-    arena->RecordFailure(StatusCode::kMemoryLimitExceeded);
-    return {nullptr, 2};
-  } catch (...) {
-    return {nullptr, 2};
-  }
+    return result.Value() ? JitPtrResult{result.Value(), 0}
+                          : JitPtrResult{nullptr, 3};
+  });
 }
 
 // E12: fused 3-way CONCAT with single-pass length sum + 1 arena alloc +
@@ -530,27 +543,12 @@ TinylambTextResult(LambStageArena* arena, uint32_t operation, uint32_t flags,
 extern "C" TINYLAMB_JIT_HELPER_CC JitPtrResult
 TinylambConcat3(LambStageArena* arena, uint32_t flags, const void* a,
                 const void* b, const void* c) noexcept {
-  try {
-    const std::string_view parts[3] = {
-        StageTextView(a, flags & 1U),
-        StageTextView(b, flags & 2U),
-        StageTextView(c, flags & 4U),
-    };
-    const StringSlice* out = arena->ConcatMany(parts);
-    if (!out) {
-      const auto& status = arena->GetStatus();
-      if (!MustAbortEvaluation(status) &&
-          status.GetCode() != StatusCode::kCorrupt)
-        return {nullptr, 1};
-      return {nullptr, 2};
-    }
-    return {out, 0};
-  } catch (const std::bad_alloc&) {
-    arena->RecordFailure(StatusCode::kMemoryLimitExceeded);
-    return {nullptr, 2};
-  } catch (...) {
-    return {nullptr, 2};
-  }
+  return RunArenaPtrHelper(arena, [&]() -> JitPtrResult {
+    const std::string_view parts[3] = {StageTextView(a, flags & 1U),
+                                       StageTextView(b, flags & 2U),
+                                       StageTextView(c, flags & 4U)};
+    return FinishConcatMany(arena, parts);
+  });
 }
 
 // E12: N-ary CONCAT (arity >= 4) with single-pass length sum + 1 arena alloc +
@@ -558,7 +556,7 @@ TinylambConcat3(LambStageArena* arena, uint32_t flags, const void* a,
 extern "C" TINYLAMB_JIT_HELPER_CC JitPtrResult
 TinylambConcatN(LambStageArena* arena, uint32_t arity, const uint8_t* lit_flags,
                 const void* const* ptrs) noexcept {
-  try {
+  return RunArenaPtrHelper(arena, [&]() -> JitPtrResult {
     std::array<std::string_view, 16> small_parts;
     std::vector<std::string_view> big_parts;
     std::string_view* dst = small_parts.data();
@@ -569,21 +567,8 @@ TinylambConcatN(LambStageArena* arena, uint32_t arity, const uint8_t* lit_flags,
     for (uint32_t i = 0; i < arity; ++i) {
       dst[i] = StageTextView(ptrs[i], lit_flags[i] != 0U);
     }
-    const StringSlice* out = arena->ConcatMany({dst, arity});
-    if (!out) {
-      const auto& status = arena->GetStatus();
-      if (!MustAbortEvaluation(status) &&
-          status.GetCode() != StatusCode::kCorrupt)
-        return {nullptr, 1};
-      return {nullptr, 2};
-    }
-    return {out, 0};
-  } catch (const std::bad_alloc&) {
-    arena->RecordFailure(StatusCode::kMemoryLimitExceeded);
-    return {nullptr, 2};
-  } catch (...) {
-    return {nullptr, 2};
-  }
+    return FinishConcatMany(arena, {dst, arity});
+  });
 }
 
 // Bits 0..15 hold the BinaryOperation and bits 16..31 hold literal_mask
@@ -1165,12 +1150,27 @@ void EmitCompressStore(IrUnit& u, LFn* fn, Val* vec, Val* dst_base, Val* cursor,
   SetIP(u, done);
 }
 
+Val* EmitLoadPow10I64(IrUnit& u, Val* exp_i64) {
+  static constexpr auto kPow10 = [] {
+    array<uint64_t, 19> t{};
+    for (unsigned i = 0; i < t.size(); ++i) {
+      t[i] = static_cast<uint64_t>(Pow10U128(i));
+    }
+    return t;
+  }();
+  llvm::GlobalVariable* gv = u.mod->getGlobalVariable("lamb.pow10.i64", true);
+  if (gv == nullptr) {
+    gv = EmitConstArrayGlobal(u, "lamb.pow10.i64",
+                              llvm::ArrayRef<uint64_t>(kPow10));
+  }
+  return u.LoadAt(u.i64, gv, exp_i64);
+}
+
 // E7a: constant <= 16-slot LUT for pure simple CASE on INT64 key. Uses
 // SSSE3/AVX2 pshufb or NEON tbl1 for byte values (portable fallback otherwise),
 // keeping ELSE/NULL slots separate and returning ELSE when key is NULL.
 SsaLane EmitCaseLut(IrUnit& u, const LambScalar::CaseLutView& h,
                     const SsaLane& key) {
-  auto* fn = u.b.GetInsertBlock()->getParent();
   Val* rel = u.Sub(key.bits, u.I64(U64(h.base)));
   Val* in_rng = u.And(u.Not(key.is_null),
                       u.Ult(rel, u.I64(static_cast<uint64_t>(h.span))));
@@ -1185,12 +1185,8 @@ SsaLane EmitCaseLut(IrUnit& u, const LambScalar::CaseLutView& h,
     Val* picked =
         u.TryEmitSimdByteLut16(bytes, idx, feats ? *feats : std::string_view{});
     if (!picked) {
-      auto* init = llvm::ConstantDataArray::get(*u.ctx, bytes);
-      auto* gv = new llvm::GlobalVariable(
-          *fn->getParent(), init->getType(), /*isConstant=*/true,
-          llvm::GlobalValue::PrivateLinkage, init, "lamb.case.lut8");
-      gv->setAlignment(llvm::Align(16));
-      gv->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
+      auto* gv = EmitConstArrayGlobal(u, "lamb.case.lut8",
+                                      llvm::ArrayRef<uint8_t>(bytes), 16);
       picked = u.LoadAt(u.i8, gv, idx);
     }
     lut_val = u.Z64(picked);
@@ -1198,14 +1194,9 @@ SsaLane EmitCaseLut(IrUnit& u, const LambScalar::CaseLutView& h,
     array<uint64_t, 17> table{};
     for (uint8_t s = 0; s < 16; ++s) table[s] = U64(h.values[s]);
     table[16] = U64(h.else_val);
-    auto* init = llvm::ConstantDataArray::get(*u.ctx, table);
-    auto* gv = new llvm::GlobalVariable(
-        *fn->getParent(), init->getType(), /*isConstant=*/true,
-        llvm::GlobalValue::PrivateLinkage, init, "lamb.case.lut64");
-    gv->setAlignment(llvm::Align(alignof(int64_t)));
-    gv->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
-    Val* safe_idx = u.Sel(in_rng, rel, u.I64(16));
-    lut_val = u.LoadAt(u.i64, gv, safe_idx);
+    auto* gv = EmitConstArrayGlobal(u, "lamb.case.lut64",
+                                    llvm::ArrayRef<uint64_t>(table));
+    lut_val = u.LoadAt(u.i64, gv, u.Sel(in_rng, rel, u.I64(16)));
   }
   Val* final_bits = u.Sel(in_rng, lut_val, u.I64(U64(h.else_val)));
   Val* slot_null =

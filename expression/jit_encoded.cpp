@@ -1963,6 +1963,56 @@ LazyKernelFamily& EncodedCodecKernels() {
   return *family;
 }
 
+optional<pair<CompiledModPtr, DescRetFn>> LookupOrCompileEncodedStage(
+    const LambScalar& program,
+    std::span<const StageProgram::EncodedReadSpec> read_specs, bool is_filter,
+    const StageInputGuards* guards, bool compile_on_miss) noexcept {
+  if (!JitInt64Kernels::Available() || IsJitProcessExiting() ||
+      !ValidateEncodedProgram(program, read_specs)) {
+    return std::nullopt;
+  }
+  try {
+    const auto tier = ResolveJitCompileTier(JitCompileTier::kTierA);
+    string guard_bits;
+    bool wp_all_unchecked = false;
+    BuildEncodedGuardKey(program, is_filter, tier, guards, &guard_bits,
+                         &wp_all_unchecked);
+    const StageInputGuards* eff_guards =
+        (!guard_bits.empty() || wp_all_unchecked) ? guards : nullptr;
+    EncStageCacheKey key{
+        program,
+        vector<StageProgram::EncodedReadSpec>(read_specs.begin(),
+                                              read_specs.end()),
+        is_filter,
+        static_cast<uint8_t>((static_cast<unsigned>(tier) << 1U) |
+                             (IsJitOptDisabled() ? 1U : 0U)),
+        wp_all_unchecked,
+        std::move(guard_bits)};
+    auto handle = EncodedStageJitCache().Lookup(key);
+    if (!handle) {
+      if (!compile_on_miss || !HasJitCompileBudget()) return std::nullopt;
+      handle = EncodedStageJitCache().GetOrCompile(
+          key,
+          [&]() -> CompiledModPtr {
+            InitializeLlvm();
+            IrUnit u("tinylamb_encoded_stage");
+            return CodegenBuilder(u).EmitEncodedStage(
+                       program, read_specs, is_filter, kEncStageSym, tier,
+                       eff_guards, wp_all_unchecked)
+                       ? u.Compile("tinylamb_encoded_stage", tier)
+                       : nullptr;
+          },
+          kChargedBytesOf);
+      if (!handle) return std::nullopt;
+    }
+    auto fn = handle->Lookup<DescRetFn>(kEncStageSym);
+    if (!fn) return std::nullopt;
+    return pair{std::move(handle), fn};
+  } catch (...) {
+    return std::nullopt;
+  }
+}
+
 }  // namespace
 std::optional<JitEncodedCodecStage> JitEncodedCodecStage::Acquire(
     Kernel kernel) noexcept {
@@ -1979,99 +2029,22 @@ std::optional<JitEncodedStage> JitEncodedStage::Lookup(
     const LambScalar& program,
     std::span<const StageProgram::EncodedReadSpec> read_specs, bool is_filter,
     const StageInputGuards* guards) noexcept {
-  if (!JitInt64Kernels::Available() || jit_detail::IsJitProcessExiting() ||
-      !ValidateEncodedProgram(program, read_specs)) {
-    return std::nullopt;
-  }
-  try {
-    const auto tier =
-        jit_detail::ResolveJitCompileTier(jit_detail::JitCompileTier::kTierA);
-    string guard_bits;
-    bool wp_all_unchecked = false;
-    BuildEncodedGuardKey(program, is_filter, tier, guards, &guard_bits,
-                         &wp_all_unchecked);
-    EncStageCacheKey key{
-        program,
-        vector<StageProgram::EncodedReadSpec>(read_specs.begin(),
-                                              read_specs.end()),
-        is_filter,
-        static_cast<uint8_t>((static_cast<unsigned>(tier) << 1U) |
-                             (jit_detail::IsJitOptDisabled() ? 1U : 0U)),
-        wp_all_unchecked,
-        std::move(guard_bits)};
-    auto handle = EncodedStageJitCache().Lookup(key);
-    if (!handle) return std::nullopt;
-    auto fn = handle->Lookup<DescRetFn>(kEncStageSym);
-    if (!fn) return std::nullopt;
-    return JitEncodedStage(std::move(handle), fn, read_specs.size(),
-                           program.num_frame_slots, is_filter);
-  } catch (...) {
-    return std::nullopt;
-  }
+  auto res = LookupOrCompileEncodedStage(program, read_specs, is_filter, guards,
+                                         /*compile_on_miss=*/false);
+  if (!res) return std::nullopt;
+  return JitEncodedStage(std::move(res->first), res->second, read_specs.size(),
+                         program.num_frame_slots, is_filter);
 }
 
 std::optional<JitEncodedStage> JitEncodedStage::Compile(
     const LambScalar& program,
     std::span<const StageProgram::EncodedReadSpec> read_specs, bool is_filter,
     const StageInputGuards* guards) noexcept {
-  if (!JitInt64Kernels::Available() || jit_detail::IsJitProcessExiting() ||
-      !ValidateEncodedProgram(program, read_specs)) {
-    return std::nullopt;
-  }
-  try {
-    const auto tier =
-        jit_detail::ResolveJitCompileTier(jit_detail::JitCompileTier::kTierA);
-    string guard_bits;
-    bool wp_all_unchecked = false;
-    BuildEncodedGuardKey(program, is_filter, tier, guards, &guard_bits,
-                         &wp_all_unchecked);
-    const StageInputGuards* eff_guards =
-        (!guard_bits.empty() || wp_all_unchecked) ? guards : nullptr;
-    EncStageCacheKey key{
-        program,
-        vector<StageProgram::EncodedReadSpec>(read_specs.begin(),
-                                              read_specs.end()),
-        is_filter,
-        static_cast<uint8_t>((static_cast<unsigned>(tier) << 1U) |
-                             (jit_detail::IsJitOptDisabled() ? 1U : 0U)),
-        wp_all_unchecked,
-        std::move(guard_bits)};
-    auto handle = EncodedStageJitCache().Lookup(key);
-    if (!handle) {
-      const auto& mem_budget = ProcessMemoryBudget::Global();
-      const size_t col_limit = mem_budget.ColumnarPoolLimit();
-      if ((col_limit != 0 &&
-           col_limit < jit_detail::JitCacheRegistry::kMinGlobalBudgetBytes) ||
-          (mem_budget.Limit() != 0 &&
-           mem_budget.Limit() <
-               jit_detail::JitCacheRegistry::kMinGlobalBudgetBytes)) {
-        return std::nullopt;
-      }
-      handle = EncodedStageJitCache().GetOrCompile(
-          key,
-          [&]() -> CompiledModPtr {
-            InitializeLlvm();
-            IrUnit u("tinylamb_encoded_stage");
-            CodegenBuilder cb(u);
-            if (!cb.EmitEncodedStage(program, read_specs, is_filter,
-                                     kEncStageSym, tier, eff_guards,
-                                     wp_all_unchecked)) {
-              return nullptr;
-            }
-            return u.Compile("tinylamb_encoded_stage", tier);
-          },
-          [](const CompiledModPtr& m) noexcept {
-            return m ? m->ChargedBytes() : size_t{0};
-          });
-      if (!handle) return std::nullopt;
-    }
-    auto fn = handle->Lookup<DescRetFn>(kEncStageSym);
-    if (!fn) return std::nullopt;
-    return JitEncodedStage(std::move(handle), fn, read_specs.size(),
-                           program.num_frame_slots, is_filter);
-  } catch (...) {
-    return std::nullopt;
-  }
+  auto res = LookupOrCompileEncodedStage(program, read_specs, is_filter, guards,
+                                         /*compile_on_miss=*/true);
+  if (!res) return std::nullopt;
+  return JitEncodedStage(std::move(res->first), res->second, read_specs.size(),
+                         program.num_frame_slots, is_filter);
 }
 
 #else

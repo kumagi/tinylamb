@@ -16,7 +16,6 @@ optional<JitInt64Kernels> JitInt64Kernels::CompileSortStage(
     span<const JitSortKeySpec>) {
   return std::nullopt;
 }
-}  // namespace jit_detail
 
 optional<JitInt64Kernels> JitInt64Kernels::LookupSortStage(
     span<const JitSortKeySpec>) {
@@ -25,35 +24,23 @@ optional<JitInt64Kernels> JitInt64Kernels::LookupSortStage(
 #else
 namespace {
 
-string BuildSortColumnCacheKey(span<const JitSortKeySpec> keys,
-                               jit_detail::JitCompileTier tier,
-                               uint16_t prefer_w) {
-  string key = "SC;t=" + Str(tier) +
-               ";no=" + (jit_detail::IsJitOptDisabled() ? '1' : '0') +
-               ";pw=" + static_cast<char>('0' + PreferWidthCacheTag(prefer_w)) +
-               ";";
-  key.reserve(keys.size() * 12U + 20U);
-  for (const auto& k : keys) {
-    key.append(Str(k.kind) + ":" + (k.ascending ? '1' : '0') +
-               (k.nulls_first ? '1' : '0') + (k.nullable ? '1' : '0') + ":" +
-               std::to_string(k.str_prefix_len) + ';');
-  }
-  return key;
-}
-
 string BuildSortCacheKey(span<const JitSortKeySpec> keys,
-                         jit_detail::JitCompileTier tier, uint16_t prefer_w) {
-  string key = "SK;t=" + Str(tier) +
-               ";no=" + (jit_detail::IsJitOptDisabled() ? '1' : '0') +
+                         jit_detail::JitCompileTier tier, uint16_t prefer_w,
+                         bool include_row_offsets = true) {
+  string key = string(include_row_offsets ? "SK;t=" : "SC;t=") + Str(tier) +
+               ";no=" + (IsJitOptDisabled() ? '1' : '0') +
                ";pw=" + static_cast<char>('0' + PreferWidthCacheTag(prefer_w)) +
                ";";
-  key.reserve(keys.size() * 18U + 20U);
+  key.reserve(keys.size() * (include_row_offsets ? 18U : 12U) + 20U);
   for (const auto& k : keys) {
     key.append(Str(k.kind) + ":" + (k.ascending ? '1' : '0') +
                (k.nulls_first ? '1' : '0') + (k.nullable ? '1' : '0') + ":" +
-               std::to_string(k.str_prefix_len) + ":" +
-               std::to_string(k.null_bit_index) + ":" +
-               std::to_string(k.row_byte_offset) + ';');
+               std::to_string(k.str_prefix_len));
+    if (include_row_offsets) {
+      key.append(":" + std::to_string(k.null_bit_index) + ":" +
+                 std::to_string(k.row_byte_offset));
+    }
+    key.push_back(';');
   }
   return key;
 }
@@ -975,156 +962,52 @@ optional<JitInt64Kernels> JitInt64Kernels::LookupSortStage(
 
 void* JitInt64Kernels::Impl::EnsureSortVariant(SortStageVariant v) noexcept {
   const auto vidx = static_cast<size_t>(v);
-  if (vidx >= kSortVariantCount || jit_detail::IsJitProcessExiting()) {
-    return nullptr;
-  }
-  if (void* existing = sort_fns[vidx].load(std::memory_order_acquire)) {
-    return existing;
-  }
-  const auto failed_is_suppressed = [&](uint64_t failed_ep) noexcept {
-    return failed_ep == UINT64_MAX ||
-           (failed_ep != 0 && failed_ep == jit_detail::g_jit_reclaim_epoch.load(
-                                               std::memory_order_acquire));
-  };
-  if (failed_is_suppressed(
-          sort_failed_epoch[vidx].load(std::memory_order_acquire))) {
-    return nullptr;
-  }
-  const auto& mem_budget = ProcessMemoryBudget::Global();
-  const size_t col_limit = mem_budget.ColumnarPoolLimit();
-  if ((col_limit != 0 &&
-       col_limit < jit_detail::JitCacheRegistry::kMinGlobalBudgetBytes) ||
-      (mem_budget.Limit() != 0 &&
-       mem_budget.Limit() <
-           jit_detail::JitCacheRegistry::kMinGlobalBudgetBytes)) {
-    return nullptr;
-  }
-  const auto* cancel_flag = ThreadStatementCancelFlag();
-  if (cancel_flag != nullptr && cancel_flag->load(std::memory_order_acquire)) {
-    return nullptr;
-  }
-  const int64_t deadline_ns = ThreadStatementDeadlineNs();
-  if (deadline_ns != 0 &&
-      std::chrono::duration_cast<std::chrono::nanoseconds>(
-          std::chrono::steady_clock::now().time_since_epoch())
-              .count() >= deadline_ns) {
-    return nullptr;
-  }
-  std::unique_lock lk(sort_mu_);
-  if (jit_detail::IsJitProcessExiting()) return nullptr;
-  if (void* existing = sort_fns[vidx].load(std::memory_order_relaxed)) {
-    return existing;
-  }
-  const uint64_t epoch_before =
-      jit_detail::g_jit_reclaim_epoch.load(std::memory_order_acquire);
-  if (failed_is_suppressed(
-          sort_failed_epoch[vidx].load(std::memory_order_relaxed))) {
-    return nullptr;
-  }
-  const char* sym = "tinylamb_sort_norm_cols";
-  switch (v) {
-    case SortStageVariant::kNormCols:
-      sym = "tinylamb_sort_norm_cols";
-      break;
-    case SortStageVariant::kNormRows:
-      sym = "tinylamb_sort_norm_rows";
-      break;
-    case SortStageVariant::kFenceCols:
-      sym = "tinylamb_sort_fence_cols";
-      break;
-    case SortStageVariant::kCmpRows:
-      sym = "tinylamb_sort_cmp_rows";
-      break;
-  }
-  void* fn = nullptr;
-  size_t charged_bytes = 0;
+  if (vidx >= kSortVariantCount) return nullptr;
+  static constexpr array<const char*, kSortVariantCount> kSyms{
+      "tinylamb_sort_norm_cols", "tinylamb_sort_norm_rows",
+      "tinylamb_sort_fence_cols", "tinylamb_sort_cmp_rows"};
+  const char* sym = kSyms[vidx];
   const bool is_col_variant =
       v == SortStageVariant::kNormCols || v == SortStageVariant::kFenceCols;
-  try {
-    InitializeLlvm();
-    const auto t0 = Clock::now();
-    auto compile_sort = [&]() -> CompiledModPtr {
-      IrUnit u("tinylamb_sort_stage");
-      CodegenBuilder cb(u);
-      array<JitSortKeySpec, kMaxSortStageKeys> col_keys{};
-      const JitSortKeySpec* key_ptr = sort_specs.data();
-      if (is_col_variant) {
-        for (size_t k = 0; k < sort_layout.key_count; ++k) {
-          col_keys[k] = sort_specs[k];
-          col_keys[k].null_bit_index = 0;
-          col_keys[k].row_byte_offset = 0;
-        }
-        key_ptr = col_keys.data();
-      }
-      const span<const JitSortKeySpec> keys(key_ptr, sort_layout.key_count);
-      if (!cb.EmitSortStage(keys, sort_layout, v, tier)) {
-        return nullptr;
-      }
-      ApplyPreferVectorWidth(*u.mod, tier, sort_prefer_w);
-      return u.Compile("tinylamb_sort_stage", tier);
-    };
-    CompiledModPtr handle;
-    if (is_col_variant && !sort_col_cache_key.empty()) {
-      string col_key;
-      col_key.reserve(sort_col_cache_key.size() + 1U);
-      col_key.push_back(static_cast<char>('0' + vidx));
-      col_key.append(sort_col_cache_key);
-      bool col_hit = false;
-      handle = SortColCacheInst().GetOrCompile(
-          col_key, compile_sort,
-          [](const CompiledModPtr& h) { return h ? h->ChargedBytes() : 0; },
-          &col_hit);
-      charged_bytes = 0;
-    } else {
-      handle = compile_sort();
-      charged_bytes = handle ? handle->ChargedBytes() : 0;
-    }
-    if (!handle) {
-      sort_failed_epoch[vidx].store(epoch_before, std::memory_order_release);
-      return nullptr;
-    }
-    switch (v) {
-      case SortStageVariant::kNormCols:
-        fn = reinterpret_cast<void*>(handle->Lookup<SortNormColsFn>(sym));
-        break;
-      case SortStageVariant::kNormRows:
-        fn = reinterpret_cast<void*>(handle->Lookup<SortNormRowsFn>(sym));
-        break;
-      case SortStageVariant::kFenceCols:
-        fn = reinterpret_cast<void*>(handle->Lookup<SortFenceColsFn>(sym));
-        break;
-      case SortStageVariant::kCmpRows:
-        fn = reinterpret_cast<void*>(handle->Lookup<SortCmpRowsFn>(sym));
-        break;
-    }
-    if (fn == nullptr) {
-      sort_failed_epoch[vidx].store(UINT64_MAX, std::memory_order_release);
-      return nullptr;
-    }
-    shared_ptr<const jit_detail::CompiledModuleHandle> handle_pin;
-    if (charged_bytes > 0) handle_pin = handle;
-    sort_jits[vidx] = std::move(handle);
-    sort_fns[vidx].store(fn, std::memory_order_release);
-    sort_failed_epoch[vidx].store(0, std::memory_order_release);
-    compile_ms.store(compile_ms.load(std::memory_order_relaxed) + ElapsedMs(t0),
-                     std::memory_order_relaxed);
-    lk.unlock();
-    if (charged_bytes > 0 && !jit_detail::IsJitProcessExiting()) {
-      try {
-        if (sort_cache_key.empty() ||
-            !SortStageCacheInst().AddEntryBytes(sort_cache_key, this,
-                                                charged_bytes)) {
-          handle_pin->RecordOrphanBytes(charged_bytes);
-        }
-      } catch (...) {
-        handle_pin->RecordOrphanBytes(charged_bytes);
-      }
-    }
-    return fn;
-  } catch (...) {
-    sort_failed_epoch[vidx].store(UINT64_MAX, std::memory_order_release);
-    return nullptr;
-  }
+  return EnsureCompiledSlot(
+      sort_fns[vidx], sort_failed_epoch[vidx], sort_jits[vidx], sort_mu_,
+      /*block_if_busy=*/true, /*check_budget_cancel=*/true,
+      [&]() -> CompiledSlotResult<void*> {
+        auto compile_sort = [&]() -> CompiledModPtr {
+          IrUnit u("tinylamb_sort_stage");
+          array<JitSortKeySpec, kMaxSortStageKeys> col_keys{};
+          const JitSortKeySpec* key_ptr = sort_specs.data();
+          if (is_col_variant) {
+            for (size_t k = 0; k < sort_layout.key_count; ++k) {
+              col_keys[k] = sort_specs[k];
+              col_keys[k].null_bit_index = 0;
+              col_keys[k].row_byte_offset = 0;
+            }
+            key_ptr = col_keys.data();
+          }
+          if (!CodegenBuilder(u).EmitSortStage({key_ptr, sort_layout.key_count},
+                                               sort_layout, v, tier)) {
+            return nullptr;
+          }
+          ApplyPreferVectorWidth(*u.mod, tier, sort_prefer_w);
+          return u.Compile("tinylamb_sort_stage", tier);
+        };
+        const bool use_col_cache =
+            is_col_variant && !sort_col_cache_key.empty();
+        bool col_hit = false;
+        CompiledModPtr handle =
+            use_col_cache ? SortColCacheInst().GetOrCompile(
+                                string(1U, static_cast<char>('0' + vidx)) +
+                                    sort_col_cache_key,
+                                compile_sort, kChargedBytesOf, &col_hit)
+                          : compile_sort();
+        if (!handle) return {};
+        void* fn = handle->Lookup<void*>(sym);
+        if (fn == nullptr) return {nullptr, {}, 0, true};
+        const size_t charged = use_col_cache ? 0 : handle->ChargedBytes();
+        return {fn, std::move(handle), charged, false};
+      },
+      SortStageCacheInst(), sort_cache_key, this, &compile_ms);
 }
 
 optional<JitInt64Kernels> JitInt64Kernels::CompileSortStage(
@@ -1173,7 +1056,8 @@ optional<JitInt64Kernels> JitInt64Kernels::CompileSortStage(
         }
         auto out = std::make_shared<Impl>();
         out->sort_cache_key = key;
-        out->sort_col_cache_key = BuildSortColumnCacheKey(keys, tier, prefer_w);
+        out->sort_col_cache_key = BuildSortCacheKey(
+            keys, tier, prefer_w, /*include_row_offsets=*/false);
         out->sort_prefer_w = prefer_w;
         out->sort_layout = layout;
         std::copy(keys.begin(), keys.end(), out->sort_specs.begin());
@@ -1201,6 +1085,31 @@ bool ValidateSortColInputs(span<const JitSortKeySpec> keys,
   }
   return true;
 }
+template <typename Fn, JitInt64Kernels::Impl::SortStageVariant kV>
+Fn AcquireSortFn(JitInt64Kernels::Impl& impl, size_t rows) noexcept {
+  constexpr auto kIdx = static_cast<size_t>(kV);
+  void* raw = impl.sort_fns[kIdx].load(std::memory_order_acquire);
+#ifdef TINYLAMB_HAS_LLVM
+  if (raw == nullptr) raw = impl.EnsureSortVariant(kV);
+  if (raw != nullptr && impl.sort_jits[kIdx]) {
+    impl.sort_jits[kIdx]->RecordExecution(rows);
+  }
+#else
+  (void)rows;
+#endif
+  return reinterpret_cast<Fn>(raw);
+}
+void InitSortOutputs(uint8_t* out_tb, uint8_t* out_diff,
+                     size_t key_width) noexcept {
+  SetOpt(out_tb, uint8_t{0});
+  if (out_diff != nullptr) std::memset(out_diff, 0, key_width);
+}
+void FinishSortEncode(uint64_t tb, uint8_t* out_keys, size_t count,
+                      size_t key_width, uint8_t* out_tb,
+                      uint8_t* out_diff) noexcept {
+  SetOpt(out_tb, static_cast<uint8_t>(tb != 0ULL ? 1U : 0U));
+  ComputeSortDiffMask(out_keys, count, key_width, out_diff);
+}
 }  // namespace
 
 const SortKeyLayout& JitInt64Kernels::SortLayout() const noexcept {
@@ -1210,168 +1119,95 @@ const SortKeyLayout& JitInt64Kernels::SortLayout() const noexcept {
 
 bool JitInt64Kernels::EncodeSortKeysColumns(
     const SortColumnArgs& args) const noexcept {
-  if (!impl_ || !impl_->sort_layout.Valid()) {
-    return false;
-  }
+  if (!impl_ || !impl_->sort_layout.Valid()) return false;
   const SortKeyLayout& layout = impl_->sort_layout;
-  if (args.out_needs_tiebreak != nullptr) {
-    *args.out_needs_tiebreak = 0;
-  }
-  if (args.out_diff_mask != nullptr) {
-    std::memset(args.out_diff_mask, 0, layout.key_width);
-  }
-  if (args.count == 0) {
-    return true;
-  }
-  const span<const JitSortKeySpec> keys(impl_->sort_specs.data(),
-                                        layout.key_count);
+  InitSortOutputs(args.out_needs_tiebreak, args.out_diff_mask,
+                  layout.key_width);
+  if (args.count == 0) return true;
   if (args.out_keys == nullptr ||
-      !ValidateSortColInputs(keys, args.col_vals, args.const_mask,
+      !ValidateSortColInputs({impl_->sort_specs.data(), layout.key_count},
+                             args.col_vals, args.const_mask,
                              args.const_null_mask)) {
     return false;
   }
-  constexpr auto kV = Impl::SortStageVariant::kNormCols;
-  constexpr auto kIdx = static_cast<size_t>(kV);
-  void* raw_fn = impl_->sort_fns[kIdx].load(std::memory_order_acquire);
-#ifdef TINYLAMB_HAS_LLVM
-  if (raw_fn == nullptr) raw_fn = impl_->EnsureSortVariant(kV);
-#endif
-  if (raw_fn == nullptr) return false;
-#ifdef TINYLAMB_HAS_LLVM
-  if (impl_->sort_jits[kIdx])
-    impl_->sort_jits[kIdx]->RecordExecution(args.count);
-#endif
+  auto fn =
+      AcquireSortFn<Impl::SortNormColsFn, Impl::SortStageVariant::kNormCols>(
+          *impl_, args.count);
+  if (fn == nullptr) return false;
   const Impl::SortColDesc desc{args.col_vals, args.col_nulls, args.selection,
                                args.const_mask, args.const_null_mask};
-  const uint64_t tb = CallJit(reinterpret_cast<Impl::SortNormColsFn>(raw_fn),
-                              U64(args.count), &desc, args.out_keys);
-  if (args.out_needs_tiebreak != nullptr) {
-    *args.out_needs_tiebreak = static_cast<uint8_t>(tb != 0ULL ? 1U : 0U);
-  }
-  ComputeSortDiffMask(args.out_keys, args.count, layout.key_width,
-                      args.out_diff_mask);
+  FinishSortEncode(CallJit(fn, U64(args.count), &desc, args.out_keys),
+                   args.out_keys, args.count, layout.key_width,
+                   args.out_needs_tiebreak, args.out_diff_mask);
   return true;
 }
 
 bool JitInt64Kernels::EncodeSortKeysRows(
     const SortRowArgs& args) const noexcept {
-  if (!impl_ || !impl_->sort_layout.Valid()) {
-    return false;
-  }
+  if (!impl_ || !impl_->sort_layout.Valid()) return false;
   const SortKeyLayout& layout = impl_->sort_layout;
-  if (args.out_needs_tiebreak != nullptr) {
-    *args.out_needs_tiebreak = 0;
-  }
-  if (args.out_diff_mask != nullptr) {
-    std::memset(args.out_diff_mask, 0, layout.key_width);
-  }
-  if (args.count == 0) {
-    return true;
-  }
-  if (args.row_ptrs == nullptr || args.out_keys == nullptr) {
-    return false;
-  }
-  constexpr auto kV = Impl::SortStageVariant::kNormRows;
-  constexpr auto kIdx = static_cast<size_t>(kV);
-  void* raw_fn = impl_->sort_fns[kIdx].load(std::memory_order_acquire);
-#ifdef TINYLAMB_HAS_LLVM
-  if (raw_fn == nullptr) raw_fn = impl_->EnsureSortVariant(kV);
-#endif
-  if (raw_fn == nullptr) return false;
-#ifdef TINYLAMB_HAS_LLVM
-  if (impl_->sort_jits[kIdx])
-    impl_->sort_jits[kIdx]->RecordExecution(args.count);
-#endif
-  const uint64_t tb = CallJit(reinterpret_cast<Impl::SortNormRowsFn>(raw_fn),
-                              U64(args.count), args.row_ptrs, args.out_keys);
-  if (tb == UINT64_MAX) {
-    return false;
-  }
-  if (args.out_needs_tiebreak != nullptr) {
-    *args.out_needs_tiebreak = static_cast<uint8_t>(tb != 0ULL ? 1U : 0U);
-  }
-  ComputeSortDiffMask(args.out_keys, args.count, layout.key_width,
-                      args.out_diff_mask);
+  InitSortOutputs(args.out_needs_tiebreak, args.out_diff_mask,
+                  layout.key_width);
+  if (args.count == 0) return true;
+  if (args.row_ptrs == nullptr || args.out_keys == nullptr) return false;
+  auto fn =
+      AcquireSortFn<Impl::SortNormRowsFn, Impl::SortStageVariant::kNormRows>(
+          *impl_, args.count);
+  if (fn == nullptr) return false;
+  const uint64_t tb =
+      CallJit(fn, U64(args.count), args.row_ptrs, args.out_keys);
+  if (tb == UINT64_MAX) return false;
+  FinishSortEncode(tb, args.out_keys, args.count, layout.key_width,
+                   args.out_needs_tiebreak, args.out_diff_mask);
   return true;
 }
 
 size_t JitInt64Kernels::FilterTopNFenceColumns(
     const SortFenceArgs& args) const noexcept {
-  if (!impl_ || !impl_->sort_layout.Valid()) {
-    return SIZE_MAX;
-  }
+  if (!impl_ || !impl_->sort_layout.Valid()) return SIZE_MAX;
   const SortKeyLayout& layout = impl_->sort_layout;
-  if (args.out_needs_tiebreak != nullptr) {
-    *args.out_needs_tiebreak = 0;
-  }
-  if (args.count == 0) {
-    return 0;
-  }
-  const span<const JitSortKeySpec> keys(impl_->sort_specs.data(),
-                                        layout.key_count);
+  SetOpt(args.out_needs_tiebreak, uint8_t{0});
+  if (args.count == 0) return 0;
   if (args.fence_key == nullptr || args.out_rows == nullptr ||
-      !ValidateSortColInputs(keys, args.col_vals, args.const_mask,
+      !ValidateSortColInputs({impl_->sort_specs.data(), layout.key_count},
+                             args.col_vals, args.const_mask,
                              args.const_null_mask)) {
     return SIZE_MAX;
   }
-  constexpr auto kV = Impl::SortStageVariant::kFenceCols;
-  constexpr auto kIdx = static_cast<size_t>(kV);
-  void* raw_fn = impl_->sort_fns[kIdx].load(std::memory_order_acquire);
-#ifdef TINYLAMB_HAS_LLVM
-  if (raw_fn == nullptr) raw_fn = impl_->EnsureSortVariant(kV);
-#endif
-  if (raw_fn == nullptr) return SIZE_MAX;
+  auto fn =
+      AcquireSortFn<Impl::SortFenceColsFn, Impl::SortStageVariant::kFenceCols>(
+          *impl_, args.count);
+  if (fn == nullptr) return SIZE_MAX;
   const bool strict_less = args.allow_equal_skip && layout.all_fixed_width;
   const bool need_rest =
       args.out_keys != nullptr || args.out_needs_tiebreak != nullptr;
   const uint64_t flags = (strict_less ? uint64_t{1} : uint64_t{0}) |
                          (need_rest ? uint64_t{2} : uint64_t{0});
-#ifdef TINYLAMB_HAS_LLVM
-  if (impl_->sort_jits[kIdx])
-    impl_->sort_jits[kIdx]->RecordExecution(args.count);
-#endif
   const Impl::SortColDesc desc{
       args.col_vals,        args.col_nulls, args.selection, args.const_mask,
       args.const_null_mask, flags,          args.fence_key, args.out_keys};
   uint8_t tb = 0;
   const uint64_t out_n =
-      CallJit(reinterpret_cast<Impl::SortFenceColsFn>(raw_fn), U64(args.count),
-              &desc, args.out_rows, &tb);
-  if (args.out_needs_tiebreak != nullptr) {
-    *args.out_needs_tiebreak = tb != 0U ? 1U : 0U;
-  }
+      CallJit(fn, U64(args.count), &desc, args.out_rows, &tb);
+  SetOpt(args.out_needs_tiebreak, static_cast<uint8_t>(tb != 0U ? 1U : 0U));
   return static_cast<size_t>(out_n);
 }
 
 int32_t JitInt64Kernels::CompareSortRows(const uint8_t* lhs,
                                          const uint8_t* rhs) const noexcept {
-  if (lhs == rhs) {
-    return 0;
-  }
-  if (lhs == nullptr) {
-    return -1;
-  }
-  if (rhs == nullptr) {
-    return 1;
-  }
+  if (lhs == rhs) return 0;
+  if (lhs == nullptr) return -1;
+  if (rhs == nullptr) return 1;
   assert(impl_ && impl_->sort_layout.Valid());
-  if (!impl_ || !impl_->sort_layout.Valid()) {
-    return 0;
-  }
-  constexpr auto kV = Impl::SortStageVariant::kCmpRows;
-  constexpr auto kIdx = static_cast<size_t>(kV);
-  void* raw_fn = impl_->sort_fns[kIdx].load(std::memory_order_acquire);
-#ifdef TINYLAMB_HAS_LLVM
-  if (raw_fn == nullptr) raw_fn = impl_->EnsureSortVariant(kV);
-#endif
-  if (raw_fn == nullptr) {
+  if (!impl_ || !impl_->sort_layout.Valid()) return 0;
+  auto fn =
+      AcquireSortFn<Impl::SortCmpRowsFn, Impl::SortStageVariant::kCmpRows>(
+          *impl_, 1);
+  if (fn == nullptr) {
     return CompareSortRowsTierC0(
-        span(impl_->sort_specs.data(), impl_->sort_layout.key_count), lhs, rhs);
+        {impl_->sort_specs.data(), impl_->sort_layout.key_count}, lhs, rhs);
   }
-#ifdef TINYLAMB_HAS_LLVM
-  if (impl_->sort_jits[kIdx]) impl_->sort_jits[kIdx]->RecordExecution(1);
-#endif
-  return CallJit(reinterpret_cast<Impl::SortCmpRowsFn>(raw_fn), lhs, rhs);
+  return CallJit(fn, lhs, rhs);
 }
 
 #ifdef TINYLAMB_HAS_LLVM
@@ -1957,7 +1793,6 @@ bool CodegenBuilder::EmitWindowKernel(JitWindowStage::Kernel kernel,
     Val* exact_ptr = (is_dbl_scan && !is_bounded)
                          ? DescField(st, &WindowDoubleState::exact_sum)
                          : static_cast<Val*>(nullptr);
-    Val* init_wlo = nullptr;
     Val* init_whi =
         frame_slot != 2U
             ? static_cast<Val*>(nullptr)
@@ -1971,10 +1806,6 @@ bool CodegenBuilder::EmitWindowKernel(JitWindowStage::Kernel kernel,
         is_bounded ? static_cast<Val*>(nullptr)
                    : (is_dbl_scan ? DescField(st, &WindowDoubleState::cnt)
                                   : DescField(st, &WindowDabaState::has_val));
-    Val* init_flen = nullptr;
-    Val* init_blen = nullptr;
-    Val* init_b_val = nullptr;
-    Val* init_b_cnt = nullptr;
 
     const bool needs_bail = !is_dbl_scan || is_bounded;
     BB* bail = needs_bail ? u.BB(fn, "ws.bail") : nullptr;
@@ -2035,17 +1866,26 @@ bool CodegenBuilder::EmitWindowKernel(JitWindowStage::Kernel kernel,
       Ret(u, u.I64(UINT64_MAX));
       SetIP(u, ok_bb);
     };
+    auto ext_better = [&](Val* cand, Val* cur) -> Val* {
+      Val* ib = u.Sel(ext_is_max, u.Sgt(cand, cur), u.Slt(cand, cur));
+      Val* fb = u.Sel(ext_is_max,
+                      u.b.CreateFCmpOGT(u.b.CreateBitCast(cand, f64),
+                                        u.b.CreateBitCast(cur, f64)),
+                      u.b.CreateFCmpOLT(u.b.CreateBitCast(cand, f64),
+                                        u.b.CreateBitCast(cur, f64)));
+      return u.Sel(ext_is_dbl, fb, ib);
+    };
+    auto ld_st = [&](auto dm, auto em) -> Val* {
+      return is_dbl_scan ? DescField(st, dm) : DescField(st, em);
+    };
+    auto st_st = [&](Val* v, auto dm, auto em) {
+      u.Store(v, is_dbl_scan ? FieldPtr(st, dm) : FieldPtr(st, em));
+    };
     auto absorb_prefix = [&](Val* av, Val* ac, Val* ex, Val* ev,
                              Val* ec) -> vector<Val*> {
       Val* valid = u.Ne(ec, u.I64(0));
       if (!is_dbl_scan) {
-        Val* empty = u.Eq(ac, u.I64(0));
-        Val* af = u.b.CreateBitCast(av, f64);
-        Val* ef = u.b.CreateBitCast(ev, f64);
-        Val* ib = u.Sel(ext_is_max, u.Sgt(ev, av), u.Slt(ev, av));
-        Val* fb = u.Sel(ext_is_max, u.b.CreateFCmpOGT(ef, af),
-                        u.b.CreateFCmpOLT(ef, af));
-        Val* take = u.And(valid, u.Or(empty, u.Sel(ext_is_dbl, fb, ib)));
+        Val* take = u.And(valid, u.Or(u.Eq(ac, u.I64(0)), ext_better(ev, av)));
         return {u.Sel(take, ev, av), u.Or(ac, ec), ex};
       }
       BB* pre = u.b.GetInsertBlock();
@@ -2077,21 +1917,15 @@ bool CodegenBuilder::EmitWindowKernel(JitWindowStage::Kernel kernel,
       BB* pr_end = u.b.GetInsertBlock();
       Br(u, done_b);
       SetIP(u, done_b);
-      auto* rv = u.b.CreatePHI(u.i64, 4);
-      rv->addIncoming(av, pre);
-      rv->addIncoming(av, ex_end);
-      rv->addIncoming(nb, on_ts);
-      rv->addIncoming(u.I64(0), pr_end);
-      auto* rc = u.b.CreatePHI(u.i64, 4);
-      rc->addIncoming(ac, pre);
-      rc->addIncoming(ac1, ex_end);
-      rc->addIncoming(ac1, on_ts);
-      rc->addIncoming(ac1, pr_end);
-      auto* rex = u.b.CreatePHI(u.i1, 4);
-      rex->addIncoming(ex, pre);
-      rex->addIncoming(BTrue(u), ex_end);
-      rex->addIncoming(BFalse(u), on_ts);
-      rex->addIncoming(BTrue(u), pr_end);
+      Val* rv = EmitPhi(
+          u, u.i64, {{av, pre}, {av, ex_end}, {nb, on_ts}, {u.I64(0), pr_end}});
+      Val* rc = EmitPhi(
+          u, u.i64, {{ac, pre}, {ac1, ex_end}, {ac1, on_ts}, {ac1, pr_end}});
+      Val* rex = EmitPhi(u, u.i1,
+                         {{ex, pre},
+                          {BTrue(u), ex_end},
+                          {BFalse(u), on_ts},
+                          {BTrue(u), pr_end}});
       return {rv, rc, rex};
     };
     // Finalizes `(av, ac, ex)` into `(bits, is_null)`.
@@ -2124,13 +1958,7 @@ bool CodegenBuilder::EmitWindowKernel(JitWindowStage::Kernel kernel,
       Val* a_emp = u.Eq(ac, u.I64(0));
       Val* b_emp = u.Eq(bc, u.I64(0));
       if (!is_dbl_scan) {
-        Val* af = u.b.CreateBitCast(av, f64);
-        Val* bf = u.b.CreateBitCast(bv, f64);
-        Val* ib = u.Sel(ext_is_max, u.Sgt(bv, av), u.Slt(bv, av));
-        Val* fb = u.Sel(ext_is_max, u.b.CreateFCmpOGT(bf, af),
-                        u.b.CreateFCmpOLT(bf, af));
-        Val* take_b =
-            u.Or(a_emp, u.And(u.Not(b_emp), u.Sel(ext_is_dbl, fb, ib)));
+        Val* take_b = u.Or(a_emp, u.And(u.Not(b_emp), ext_better(bv, av)));
         return {u.Sel(take_b, bv, av), u.Or(ac, bc)};
       }
       BB* pre = u.b.GetInsertBlock();
@@ -2151,35 +1979,14 @@ bool CodegenBuilder::EmitWindowKernel(JitWindowStage::Kernel kernel,
       return {rv, rc};
     };
 
-    auto store_state = [&](Val* wlo, Val* whi, Val* av, Val* ac, Val* ex,
-                           Val* fl, Val* bl, Val* bv, Val* bc) {
+    auto store_state = [&](Val* whi, Val* av, Val* ac, Val* ex) {
+      st_st(whi, &WindowDoubleState::win_hi, &WindowDabaState::win_hi);
+      st_st(ac, &WindowDoubleState::cnt, &WindowDabaState::has_val);
+      st_st(av, &WindowDoubleState::sum_bits, &WindowDabaState::ext_bits);
       if (is_dbl_scan) {
-        u.Store(whi, FieldPtr(st, &WindowDoubleState::win_hi));
-        if (is_bounded) {
-          u.Store(wlo, FieldPtr(st, &WindowDoubleState::win_lo));
-          u.Store(fl, FieldPtr(st, &WindowDoubleState::front_len));
-          u.Store(bl, FieldPtr(st, &WindowDoubleState::back_len));
-          u.Store(bc, FieldPtr(st, &WindowDoubleState::back_cnt));
-          u.Store(bv, FieldPtr(st, &WindowDoubleState::back_sum_bits));
-        } else {
-          u.Store(ac, FieldPtr(st, &WindowDoubleState::cnt));
-          u.Store(av, FieldPtr(st, &WindowDoubleState::sum_bits));
-          Val* nf = u.Or(u.And(dflags, u.I64(~uint64_t{2})),
-                         u.Sel(ex, u.I64(2), u.I64(0)));
-          u.Store(nf, FieldPtr(st, &WindowDoubleState::flags));
-        }
-      } else {
-        u.Store(whi, FieldPtr(st, &WindowDabaState::win_hi));
-        if (is_bounded) {
-          u.Store(wlo, FieldPtr(st, &WindowDabaState::win_lo));
-          u.Store(fl, FieldPtr(st, &WindowDabaState::front_len));
-          u.Store(bl, FieldPtr(st, &WindowDabaState::back_len));
-          u.Store(bc, FieldPtr(st, &WindowDabaState::has_back));
-          u.Store(bv, FieldPtr(st, &WindowDabaState::back_bits));
-        } else {
-          u.Store(ac, FieldPtr(st, &WindowDabaState::has_val));
-          u.Store(av, FieldPtr(st, &WindowDabaState::ext_bits));
-        }
+        Val* nf = u.Or(u.And(dflags, u.I64(~uint64_t{2})),
+                       u.Sel(ex, u.I64(2), u.I64(0)));
+        u.Store(nf, FieldPtr(st, &WindowDoubleState::flags));
       }
     };
 
@@ -2196,8 +2003,7 @@ bool CodegenBuilder::EmitWindowKernel(JitWindowStage::Kernel kernel,
                       true);
             return {nl, ns};
           });
-      store_state(init_wlo, rel_hi, r[0], r[1], r[2], init_flen, init_blen,
-                  init_b_val, init_b_cnt);
+      store_state(rel_hi, r[0], r[1], r[2]);
       Ret(u, u.I64(1));
     } else if (frame_slot == 1U) {
       // Frame 1: kRangeUnbounded (peer-aligned [rel_lo, rel_hi), single
@@ -2255,8 +2061,7 @@ bool CodegenBuilder::EmitWindowKernel(JitWindowStage::Kernel kernel,
                       true);
             return {cn, {nav, nac, nex, nph, cb, cn}};
           });
-      store_state(init_wlo, rel_hi, r[0], r[1], r[2], init_flen, init_blen,
-                  init_b_val, init_b_cnt);
+      store_state(rel_hi, r[0], r[1], r[2]);
       Ret(u, u.I64(1));
     } else if (frame_slot == 2U) {
       // Frame 2: kWholePartition (accumulate when `win_hi < rel_hi`, emit when
@@ -2283,8 +2088,7 @@ bool CodegenBuilder::EmitWindowKernel(JitWindowStage::Kernel kernel,
       Val* ac = u.Phi2(u.i64, init_a_cnt, pre, ar[1], acc_end);
       Val* ex = u.Phi2(u.i1, init_exact, pre, ar[2], acc_end);
       Val* nwhi = u.Phi2(u.i64, init_whi, pre, rel_hi, acc_end);
-      store_state(init_wlo, nwhi, av, ac, ex, init_flen, init_blen, init_b_val,
-                  init_b_cnt);
+      store_state(nwhi, av, ac, ex);
       CBr(u, u.b.CreateIsNotNull(out_bits), emit_bb, done_bb);
       SetIP(u, emit_bb);
       auto [fbits, fnl] = finalize_val(av, ac, ex);
@@ -2312,12 +2116,6 @@ bool CodegenBuilder::EmitWindowKernel(JitWindowStage::Kernel kernel,
         Val* sp = EmitRecord16(u, arr, idx);
         u.Store(v, FieldPtr(sp, &WindowRingSlot::val));
         u.Store(c, FieldPtr(sp, &WindowRingSlot::nn));
-      };
-      auto ld_st = [&](auto dm, auto em) -> Val* {
-        return is_dbl_scan ? DescField(st, dm) : DescField(st, em);
-      };
-      auto st_st = [&](Val* v, auto dm, auto em) {
-        u.Store(v, is_dbl_scan ? FieldPtr(st, dm) : FieldPtr(st, em));
       };
       (void)emit_bitmask_loop(
           fn, rel_lo, rel_hi, out_nulls, u.I64(0), {}, "ws.rb",
@@ -2733,17 +2531,14 @@ void JitWindowStage::EvalRank(WindowRankMode mode, const uint32_t* order,
     return;
   }
 #endif
-  auto bit = [](const uint64_t* bm, size_t i) noexcept {
-    return bm != nullptr && ((bm[i >> 6U] >> (i & 63U)) & 1ULL) != 0ULL;
-  };
   if (lo == 0U && hi <= 64U) {
     bool small_ord = true;
     for (size_t i = 0; i < hi; ++i) small_ord &= (order[i] < 64U);
     if (small_ord) {
       std::array<uint8_t, 64> tp{}, tpe{}, tn{};
       for (size_t i = 0; i < hi; ++i) {
-        tp[i] = bit(part_mask, i) ? 1U : 0U;
-        tpe[i] = bit(peer_mask, i) ? 1U : 0U;
+        tp[i] = BitmapBit(part_mask, i) ? 1U : 0U;
+        tpe[i] = BitmapBit(peer_mask, i) ? 1U : 0U;
       }
       EvalWindowRankTierC0(mode, order,
                            part_mask != nullptr ? tp.data() : nullptr,
@@ -2757,8 +2552,8 @@ void JitWindowStage::EvalRank(WindowRankMode mode, const uint32_t* order,
   uint64_t dense = state->dense;
   for (size_t i = lo; i < hi; ++i) {
     const bool fresh = !(first_preinit && i == lo);
-    const bool is_part = fresh && bit(part_mask, i);
-    const bool is_peer = fresh && bit(peer_mask, i);
+    const bool is_part = fresh && BitmapBit(part_mask, i);
+    const bool is_peer = fresh && BitmapBit(peer_mask, i);
     if (is_part) {
       base = i;
       head = i;
@@ -2968,31 +2763,30 @@ bool JitWindowStage::EvalFixedRowsInvertible(
   return true;
 }
 
-bool JitWindowStage::EvalDoubleScan(
-    WindowFrameMode frame, bool is_avg, const uint64_t* vals,
-    const uint64_t* nulls, const uint32_t* order_p, const uint64_t* peer_mask,
-    size_t peer_base, size_t m, int64_t start_delta, int64_t end_delta,
-    size_t rel_lo, size_t rel_hi, WindowRingSlot* front, WindowRingSlot* back,
-    WindowDoubleState* state, uint64_t* out_bits, uint64_t* out_nulls,
-    bool* out_oom) const noexcept {
-  if (out_oom != nullptr) *out_oom = false;
+namespace {
+template <typename State, typename Ops>
+bool EvalWindowScanCommon(uint8_t slot_base, uint64_t mode_extra,
+                          WindowFrameMode frame, const uint64_t* vals,
+                          const uint64_t* nulls, const uint32_t* order_p,
+                          const uint64_t* peer_mask, size_t peer_base, size_t m,
+                          int64_t start_delta, int64_t end_delta, size_t rel_lo,
+                          size_t rel_hi, WindowRingSlot* front,
+                          WindowRingSlot* back, State* state,
+                          uint64_t* out_bits, uint64_t* out_nulls,
+                          bool* out_oom, Ops&& ops) noexcept {
+  SetOpt(out_oom, false);
   if (rel_lo >= rel_hi || vals == nullptr || state == nullptr ||
       m > UINT32_MAX) {
     return true;
   }
-  if (frame != WindowFrameMode::kWholePartition &&
-      (out_bits == nullptr || out_nulls == nullptr)) {
+  if ((frame != WindowFrameMode::kWholePartition &&
+       (out_bits == nullptr || out_nulls == nullptr)) ||
+      (out_bits != nullptr && out_nulls == nullptr) ||
+      (frame == WindowFrameMode::kRowsBounded &&
+       (front == nullptr || back == nullptr)) ||
+      !ops.precheck(frame, state)) {
     return false;
   }
-  if (out_bits != nullptr && out_nulls == nullptr) return false;
-  if (frame != WindowFrameMode::kRowsBounded && state->exact_sum == nullptr) {
-    return false;
-  }
-  if (frame == WindowFrameMode::kRowsBounded &&
-      (front == nullptr || back == nullptr)) {
-    return false;
-  }
-  if (!ExactF64Sum::CanUseTwoSum()) state->flags &= ~uint64_t{1};
   const int64_t lim = static_cast<int64_t>(m) + 1;
   const int64_t sd = std::clamp(start_delta, -lim, lim);
   const int64_t ed = std::clamp(end_delta, -lim, lim);
@@ -3003,10 +2797,8 @@ bool JitWindowStage::EvalDoubleScan(
 #ifdef TINYLAMB_HAS_LLVM
   CompiledModPtr pin;
   if (auto scan = reinterpret_cast<DescStateRetFn>(AcquireWindowKernelSlot(
-          static_cast<uint8_t>(4U + static_cast<uint8_t>(eff)), &pin))) {
+          static_cast<uint8_t>(slot_base + static_cast<uint8_t>(eff)), &pin))) {
     pin->RecordExecution(rel_hi - rel_lo);
-    const uint64_t mf =
-        static_cast<uint64_t>(eff) | (is_avg ? uint64_t{4} : uint64_t{0});
     const WinScanDesc desc{vals,
                            nulls,
                            order_p,
@@ -3021,66 +2813,21 @@ bool JitWindowStage::EvalDoubleScan(
                            static_cast<uint64_t>(rel_hi),
                            sd,
                            ed,
-                           mf};
+                           static_cast<uint64_t>(eff) | mode_extra};
     const uint64_t rc = CallJit(scan, &desc, static_cast<void*>(state));
-    if (rc == UINT64_MAX) {
-      if (out_oom != nullptr) *out_oom = true;
+    if (rc == UINT64_MAX && out_oom != nullptr) {
+      *out_oom = true;
       return false;
     }
-    return rc != 0ULL;
+    return rc != 0ULL && rc != UINT64_MAX;
   }
+#else
+  (void)slot_base;
+  (void)mode_extra;
 #endif
-  auto bm_get = [](const uint64_t* bm, size_t i) noexcept {
-    return bm != nullptr && ((bm[i >> 6U] >> (i & 63U)) & 1ULL) != 0ULL;
-  };
   auto clamp_m = [&](int64_t x) noexcept -> size_t {
-    return x <= 0 ? 0U
-                  : (x >= static_cast<int64_t>(m) ? m : static_cast<size_t>(x));
-  };
-  auto* exact = static_cast<ExactF64Sum*>(state->exact_sum);
-  const bool allow_ts = (state->flags & 1ULL) != 0ULL;
-  bool is_exact = (state->flags & 2ULL) != 0ULL;
-  uint64_t cnt = state->cnt;
-  uint64_t sum_bits = state->sum_bits;
-  auto absorb = [&](size_t idx) noexcept -> bool {
-    if (bm_get(nulls, idx)) return true;
-    const uint64_t xb = vals[idx];
-    if (is_exact) {
-      if (!ExactF64Sum::TryAddBits(exact, xb, 1)) {
-        if (out_oom != nullptr) *out_oom = true;
-        return false;
-      }
-      ++cnt;
-      return true;
-    }
-    const double x = std::bit_cast<double>(xb);
-    double nb = 0.0;
-    const bool ok =
-        allow_ts && (cnt == 0 ? std::isfinite(x)
-                              : ExactF64Sum::TryInlineAdd(
-                                    std::bit_cast<double>(sum_bits), x, &nb));
-    if (ok) {
-      sum_bits = cnt == 0 ? xb : std::bit_cast<uint64_t>(nb);
-      ++cnt;
-      return true;
-    }
-    if (cnt > 0 && !ExactF64Sum::TryAddBits(exact, sum_bits, 1)) {
-      if (out_oom != nullptr) *out_oom = true;
-      return false;
-    }
-    if (!ExactF64Sum::TryAddBits(exact, xb, 1)) {
-      if (out_oom != nullptr) *out_oom = true;
-      return false;
-    }
-    sum_bits = 0;
-    is_exact = true;
-    ++cnt;
-    return true;
-  };
-  auto fin = [&](uint64_t sb, uint64_t c, bool ex) noexcept -> uint64_t {
-    if (c == 0) return 0ULL;
-    const double s = ex ? exact->Round() : std::bit_cast<double>(sb);
-    return std::bit_cast<uint64_t>(is_avg ? (s / static_cast<double>(c)) : s);
+    return static_cast<size_t>(
+        std::clamp<int64_t>(x, 0, static_cast<int64_t>(m)));
   };
   auto write_row = [&](size_t rel, uint64_t b) noexcept {
     out_bits[order_p != nullptr ? order_p[rel] : rel] = b;
@@ -3090,16 +2837,13 @@ bool JitWindowStage::EvalDoubleScan(
     if (state->win_hi < rel_hi) {
       for (size_t i = std::max(rel_lo, static_cast<size_t>(state->win_hi));
            i < rel_hi; ++i) {
-        if (!absorb(i)) return false;
+        if (!ops.absorb(i)) return false;
       }
       state->win_hi = rel_hi;
     }
-    state->cnt = cnt;
-    state->sum_bits = sum_bits;
-    state->flags = (state->flags & ~uint64_t{2}) | (is_exact ? 2ULL : 0ULL);
+    ops.save_prefix(state);
     if (out_bits != nullptr) {
-      const uint64_t fb = fin(sum_bits, cnt, is_exact);
-      const bool nl = cnt == 0;
+      const auto [fb, nl] = ops.fin_prefix();
       for (size_t wb = 0; wb < count; wb += 64U) {
         const size_t wlen = std::min<size_t>(64U, count - wb);
         for (size_t b = 0; b < wlen; ++b) write_row(rel_lo + wb + b, fb);
@@ -3121,19 +2865,17 @@ bool JitWindowStage::EvalDoubleScan(
       for (size_t b = 0; b < wlen; ++b) {
         const size_t rel = rel_lo + wb + b;
         if (eff == WindowFrameMode::kRowsUnbounded) {
-          if (!absorb(rel)) return false;
-          cb = fin(sum_bits, cnt, is_exact);
-          cn = cnt == 0;
+          if (!ops.absorb(rel)) return false;
+          std::tie(cb, cn) = ops.fin_prefix();
         } else if (rel == peer_hi) {
-          if (!absorb(rel)) return false;
+          if (!ops.absorb(rel)) return false;
           size_t p = rel + 1U;
-          while (p < rel_hi && !bm_get(peer_mask, peer_base + p)) {
-            if (!absorb(p)) return false;
+          while (p < rel_hi && !BitmapBit(peer_mask, peer_base + p)) {
+            if (!ops.absorb(p)) return false;
             ++p;
           }
           peer_hi = p;
-          cb = fin(sum_bits, cnt, is_exact);
-          cn = cnt == 0;
+          std::tie(cb, cn) = ops.fin_prefix();
         }
         write_row(rel, cb);
         if (cn) nw |= (uint64_t{1} << b);
@@ -3141,39 +2883,16 @@ bool JitWindowStage::EvalDoubleScan(
       out_nulls[wb >> 6U] = nw;
     }
     state->win_hi = rel_hi;
-    state->cnt = cnt;
-    state->sum_bits = sum_bits;
-    state->flags = (state->flags & ~uint64_t{2}) | (is_exact ? 2ULL : 0ULL);
+    ops.save_prefix(state);
     return true;
   }
-  if (!allow_ts) return false;
-  auto merge_ts = [&](uint64_t av, uint64_t ac, uint64_t bv, uint64_t bc,
-                      uint64_t* ov, uint64_t* oc) noexcept -> bool {
-    if (ac == 0) {
-      *ov = bv;
-      *oc = bc;
-      return true;
-    }
-    if (bc == 0) {
-      *ov = av;
-      *oc = ac;
-      return true;
-    }
-    double nb = 0.0;
-    if (!ExactF64Sum::TryInlineAdd(std::bit_cast<double>(av),
-                                   std::bit_cast<double>(bv), &nb)) {
-      return false;
-    }
-    *ov = std::bit_cast<uint64_t>(nb);
-    *oc = ac + bc;
-    return true;
-  };
+  if (!ops.allow_bounded()) return false;
   size_t clo = static_cast<size_t>(state->win_lo);
   size_t chi = static_cast<size_t>(state->win_hi);
   size_t fl = static_cast<size_t>(state->front_len);
   size_t bl = static_cast<size_t>(state->back_len);
-  uint64_t bv = state->back_sum_bits;
-  uint64_t bc = state->back_cnt;
+  uint64_t bv = 0, bc = 0;
+  ops.load_back(state, &bv, &bc);
   for (size_t wb = 0; wb < count; wb += 64U) {
     const size_t wlen = std::min<size_t>(64U, count - wb);
     uint64_t nw = 0;
@@ -3192,11 +2911,10 @@ bool JitWindowStage::EvalDoubleScan(
         clo = chi = wlo;
       }
       while (chi < whi) {
-        const uint64_t ec = bm_get(nulls, chi) ? 0ULL : 1ULL;
-        const uint64_t ev = ec ? vals[chi] : 0ULL;
-        if (ec && !std::isfinite(std::bit_cast<double>(ev))) return false;
+        uint64_t ev = 0, ec = 0;
+        if (!ops.read_el(chi, &ev, &ec)) return false;
         back[bl++] = {static_cast<int64_t>(ev), ec};
-        if (!merge_ts(bv, bc, ev, ec, &bv, &bc)) return false;
+        if (!ops.merge(bv, bc, ev, ec, &bv, &bc)) return false;
         ++chi;
       }
       while (clo < wlo) {
@@ -3206,8 +2924,8 @@ bool JitWindowStage::EvalDoubleScan(
             uint64_t sv = static_cast<uint64_t>(cur.val);
             uint64_t sc = cur.nn;
             if (fl > 0 &&
-                !merge_ts(sv, sc, static_cast<uint64_t>(front[fl - 1U].val),
-                          front[fl - 1U].nn, &sv, &sc)) {
+                !ops.merge(sv, sc, static_cast<uint64_t>(front[fl - 1U].val),
+                           front[fl - 1U].nn, &sv, &sc)) {
               return false;
             }
             front[fl++] = {static_cast<int64_t>(sv), sc};
@@ -3217,13 +2935,12 @@ bool JitWindowStage::EvalDoubleScan(
         --fl;
         ++clo;
       }
-      uint64_t qv = bv;
-      uint64_t qc = bc;
-      if (fl > 0 && !merge_ts(static_cast<uint64_t>(front[fl - 1U].val),
-                              front[fl - 1U].nn, bv, bc, &qv, &qc)) {
+      uint64_t qv = bv, qc = bc;
+      if (fl > 0 && !ops.merge(static_cast<uint64_t>(front[fl - 1U].val),
+                               front[fl - 1U].nn, bv, bc, &qv, &qc)) {
         return false;
       }
-      write_row(rel, fin(qv, qc, false));
+      write_row(rel, ops.fin_bounded(qv, qc));
       if (qc == 0) nw |= (uint64_t{1} << b);
     }
     out_nulls[wb >> 6U] = nw;
@@ -3232,9 +2949,121 @@ bool JitWindowStage::EvalDoubleScan(
   state->win_hi = chi;
   state->front_len = fl;
   state->back_len = bl;
-  state->back_sum_bits = bv;
-  state->back_cnt = bc;
+  ops.save_back(state, bv, bc);
   return true;
+}
+}  // namespace
+
+bool JitWindowStage::EvalDoubleScan(
+    WindowFrameMode frame, bool is_avg, const uint64_t* vals,
+    const uint64_t* nulls, const uint32_t* order_p, const uint64_t* peer_mask,
+    size_t peer_base, size_t m, int64_t start_delta, int64_t end_delta,
+    size_t rel_lo, size_t rel_hi, WindowRingSlot* front, WindowRingSlot* back,
+    WindowDoubleState* state, uint64_t* out_bits, uint64_t* out_nulls,
+    bool* out_oom) const noexcept {
+  auto* exact = state ? static_cast<ExactF64Sum*>(state->exact_sum) : nullptr;
+  bool allow_ts = false, is_exact = false;
+  uint64_t cnt = state ? state->cnt : 0;
+  uint64_t sum_bits = state ? state->sum_bits : 0;
+  auto fin = [&](uint64_t sb, uint64_t c, bool ex) noexcept -> uint64_t {
+    if (c == 0) return 0ULL;
+    const double s = ex ? exact->Round() : std::bit_cast<double>(sb);
+    return std::bit_cast<uint64_t>(is_avg ? (s / static_cast<double>(c)) : s);
+  };
+  auto try_add_exact = [&](uint64_t bits) noexcept {
+    if (ExactF64Sum::TryAddBits(exact, bits, 1)) return true;
+    SetOpt(out_oom, true);
+    return false;
+  };
+  struct Ops {
+    decltype(exact)& ex;
+    bool &allow, &is_ex;
+    uint64_t &cnt, &sb;
+    const uint64_t *vals, *nulls;
+    decltype(fin) fin_fn;
+    decltype(try_add_exact) add_ex;
+    bool precheck(WindowFrameMode fr, WindowDoubleState* st) const noexcept {
+      if (fr != WindowFrameMode::kRowsBounded && st->exact_sum == nullptr) {
+        return false;
+      }
+      if (!ExactF64Sum::CanUseTwoSum()) st->flags &= ~uint64_t{1};
+      allow = (st->flags & 1ULL) != 0ULL;
+      is_ex = (st->flags & 2ULL) != 0ULL;
+      return true;
+    }
+    bool absorb(size_t idx) const noexcept {
+      if (BitmapBit(nulls, idx)) return true;
+      const uint64_t xb = vals[idx];
+      if (is_ex) {
+        if (!add_ex(xb)) return false;
+        ++cnt;
+        return true;
+      }
+      const double x = std::bit_cast<double>(xb);
+      double nb = 0.0;
+      if (allow && (cnt == 0 ? std::isfinite(x)
+                             : ExactF64Sum::TryInlineAdd(
+                                   std::bit_cast<double>(sb), x, &nb))) {
+        sb = cnt == 0 ? xb : std::bit_cast<uint64_t>(nb);
+        ++cnt;
+        return true;
+      }
+      if ((cnt > 0 && !add_ex(sb)) || !add_ex(xb)) return false;
+      sb = 0;
+      is_ex = true;
+      ++cnt;
+      return true;
+    }
+    pair<uint64_t, bool> fin_prefix() const noexcept {
+      return {fin_fn(sb, cnt, is_ex), cnt == 0};
+    }
+    void save_prefix(WindowDoubleState* st) const noexcept {
+      st->cnt = cnt;
+      st->sum_bits = sb;
+      st->flags = (st->flags & ~uint64_t{2}) | (is_ex ? 2ULL : 0ULL);
+    }
+    bool allow_bounded() const noexcept { return allow; }
+    void load_back(const WindowDoubleState* st, uint64_t* bv,
+                   uint64_t* bc) const noexcept {
+      *bv = st->back_sum_bits;
+      *bc = st->back_cnt;
+    }
+    void save_back(WindowDoubleState* st, uint64_t bv,
+                   uint64_t bc) const noexcept {
+      st->back_sum_bits = bv;
+      st->back_cnt = bc;
+    }
+    bool read_el(size_t idx, uint64_t* ev, uint64_t* ec) const noexcept {
+      *ec = BitmapBit(nulls, idx) ? 0ULL : 1ULL;
+      *ev = *ec ? vals[idx] : 0ULL;
+      return !(*ec && !std::isfinite(std::bit_cast<double>(*ev)));
+    }
+    bool merge(uint64_t av, uint64_t ac, uint64_t bv, uint64_t bc, uint64_t* ov,
+               uint64_t* oc) const noexcept {
+      if (ac == 0 || bc == 0) {
+        *ov = ac == 0 ? bv : av;
+        *oc = ac == 0 ? bc : ac;
+        return true;
+      }
+      double nb = 0.0;
+      if (!ExactF64Sum::TryInlineAdd(std::bit_cast<double>(av),
+                                     std::bit_cast<double>(bv), &nb)) {
+        return false;
+      }
+      *ov = std::bit_cast<uint64_t>(nb);
+      *oc = ac + bc;
+      return true;
+    }
+    uint64_t fin_bounded(uint64_t qv, uint64_t qc) const noexcept {
+      return fin_fn(qv, qc, false);
+    }
+  };
+  return EvalWindowScanCommon(4U, is_avg ? uint64_t{4} : uint64_t{0}, frame,
+                              vals, nulls, order_p, peer_mask, peer_base, m,
+                              start_delta, end_delta, rel_lo, rel_hi, front,
+                              back, state, out_bits, out_nulls, out_oom,
+                              Ops{exact, allow_ts, is_exact, cnt, sum_bits,
+                                  vals, nulls, fin, try_add_exact});
 }
 
 bool JitWindowStage::EvalDabaExtremum(
@@ -3244,226 +3073,75 @@ bool JitWindowStage::EvalDabaExtremum(
     size_t rel_lo, size_t rel_hi, WindowRingSlot* front, WindowRingSlot* back,
     WindowDabaState* state, uint64_t* out_bits,
     uint64_t* out_nulls) const noexcept {
-  if (rel_lo >= rel_hi || vals == nullptr || state == nullptr ||
-      m > UINT32_MAX) {
-    return true;
-  }
-  if (frame != WindowFrameMode::kWholePartition &&
-      (out_bits == nullptr || out_nulls == nullptr)) {
-    return false;
-  }
-  if (out_bits != nullptr && out_nulls == nullptr) return false;
-  if (frame == WindowFrameMode::kRowsBounded &&
-      (front == nullptr || back == nullptr)) {
-    return false;
-  }
-  const int64_t lim = static_cast<int64_t>(m) + 1;
-  const int64_t sd = std::clamp(start_delta, -lim, lim);
-  const int64_t ed = std::clamp(end_delta, -lim, lim);
-  const WindowFrameMode eff =
-      (frame == WindowFrameMode::kRangeUnbounded && peer_mask == nullptr)
-          ? WindowFrameMode::kWholePartition
-          : frame;
-#ifdef TINYLAMB_HAS_LLVM
-  CompiledModPtr pin;
-  if (auto daba = reinterpret_cast<DescStateRetFn>(AcquireWindowKernelSlot(
-          static_cast<uint8_t>(8U + static_cast<uint8_t>(eff)), &pin))) {
-    pin->RecordExecution(rel_hi - rel_lo);
-    const uint64_t mf =
-        static_cast<uint64_t>(eff) | (static_cast<uint64_t>(kind) << 2U);
-    const WinScanDesc desc{vals,
-                           nulls,
-                           order_p,
-                           peer_mask,
-                           front,
-                           back,
-                           out_bits,
-                           out_nulls,
-                           static_cast<uint64_t>(peer_base),
-                           static_cast<uint64_t>(m),
-                           static_cast<uint64_t>(rel_lo),
-                           static_cast<uint64_t>(rel_hi),
-                           sd,
-                           ed,
-                           mf};
-    return CallJit(daba, &desc, static_cast<void*>(state)) != 0ULL;
-  }
-#endif
   const bool is_dbl = static_cast<uint8_t>(kind) >= 2U;
   const bool is_max = (static_cast<uint8_t>(kind) & 1U) != 0U;
-  auto bm_get = [](const uint64_t* bm, size_t i) noexcept {
-    return bm != nullptr && ((bm[i >> 6U] >> (i & 63U)) & 1ULL) != 0ULL;
-  };
-  auto clamp_m = [&](int64_t x) noexcept -> size_t {
-    return x <= 0 ? 0U
-                  : (x >= static_cast<int64_t>(m) ? m : static_cast<size_t>(x));
-  };
-  auto merge = [&](uint64_t av, uint64_t ac, uint64_t bv, uint64_t bc,
-                   uint64_t* ov, uint64_t* oc) noexcept {
-    if (ac == 0) {
-      *ov = bv;
-      *oc = bc;
-      return;
-    }
-    if (bc == 0) {
-      *ov = av;
-      *oc = ac;
-      return;
-    }
-    bool take_b = false;
-    if (is_dbl) {
-      const double af = std::bit_cast<double>(av);
-      const double bf = std::bit_cast<double>(bv);
-      take_b = is_max ? (bf > af) : (bf < af);
-    } else {
-      const auto ai = static_cast<int64_t>(av);
-      const auto bi = static_cast<int64_t>(bv);
-      take_b = is_max ? (bi > ai) : (bi < ai);
-    }
-    *ov = take_b ? bv : av;
-    *oc = 1;
-  };
-  auto read_el = [&](size_t idx, uint64_t* ev, uint64_t* ec) noexcept -> bool {
-    if (bm_get(nulls, idx)) {
-      *ev = 0;
-      *ec = 0;
+  uint64_t av = state ? state->ext_bits : 0;
+  uint64_t ac = state ? state->has_val : 0;
+  struct Ops {
+    bool is_dbl, is_max;
+    uint64_t &av, &ac;
+    const uint64_t *vals, *nulls;
+    bool precheck(WindowFrameMode, WindowDabaState*) const noexcept {
       return true;
     }
-    *ev = vals[idx];
-    if (is_dbl && std::isnan(std::bit_cast<double>(*ev))) return false;
-    *ec = 1;
-    return true;
+    bool read_el(size_t idx, uint64_t* ev, uint64_t* ec) const noexcept {
+      if (BitmapBit(nulls, idx)) {
+        *ev = *ec = 0;
+        return true;
+      }
+      *ev = vals[idx];
+      if (is_dbl && std::isnan(std::bit_cast<double>(*ev))) return false;
+      *ec = 1;
+      return true;
+    }
+    bool merge(uint64_t a, uint64_t an, uint64_t b, uint64_t bn, uint64_t* ov,
+               uint64_t* oc) const noexcept {
+      if (an == 0 || bn == 0) {
+        *ov = an == 0 ? b : a;
+        *oc = an == 0 ? bn : an;
+        return true;
+      }
+      const bool take_b =
+          is_dbl
+              ? (is_max ? std::bit_cast<double>(b) > std::bit_cast<double>(a)
+                        : std::bit_cast<double>(b) < std::bit_cast<double>(a))
+              : (is_max ? static_cast<int64_t>(b) > static_cast<int64_t>(a)
+                        : static_cast<int64_t>(b) < static_cast<int64_t>(a));
+      *ov = take_b ? b : a;
+      *oc = 1;
+      return true;
+    }
+    bool absorb(size_t idx) const noexcept {
+      uint64_t ev = 0, ec = 0;
+      return read_el(idx, &ev, &ec) && merge(av, ac, ev, ec, &av, &ac);
+    }
+    pair<uint64_t, bool> fin_prefix() const noexcept {
+      return {ac ? av : 0ULL, ac == 0};
+    }
+    void save_prefix(WindowDabaState* st) const noexcept {
+      st->ext_bits = av;
+      st->has_val = ac;
+    }
+    bool allow_bounded() const noexcept { return true; }
+    void load_back(const WindowDabaState* st, uint64_t* bv,
+                   uint64_t* bc) const noexcept {
+      *bv = st->back_bits;
+      *bc = st->has_back;
+    }
+    void save_back(WindowDabaState* st, uint64_t bv,
+                   uint64_t bc) const noexcept {
+      st->back_bits = bv;
+      st->has_back = bc;
+    }
+    uint64_t fin_bounded(uint64_t qv, uint64_t qc) const noexcept {
+      return qc ? qv : 0ULL;
+    }
   };
-  auto write_row = [&](size_t rel, uint64_t b) noexcept {
-    out_bits[order_p != nullptr ? order_p[rel] : rel] = b;
-  };
-  const size_t count = rel_hi - rel_lo;
-  uint64_t av = state->ext_bits;
-  uint64_t ac = state->has_val;
-  if (eff == WindowFrameMode::kWholePartition) {
-    if (state->win_hi < rel_hi) {
-      for (size_t i = std::max(rel_lo, static_cast<size_t>(state->win_hi));
-           i < rel_hi; ++i) {
-        uint64_t ev = 0, ec = 0;
-        if (!read_el(i, &ev, &ec)) return false;
-        merge(av, ac, ev, ec, &av, &ac);
-      }
-      state->win_hi = rel_hi;
-    }
-    state->ext_bits = av;
-    state->has_val = ac;
-    if (out_bits != nullptr) {
-      const uint64_t fb = ac ? av : 0ULL;
-      for (size_t wb = 0; wb < count; wb += 64U) {
-        const size_t wlen = std::min<size_t>(64U, count - wb);
-        for (size_t b = 0; b < wlen; ++b) write_row(rel_lo + wb + b, fb);
-        out_nulls[wb >> 6U] =
-            ac == 0
-                ? (wlen == 64U ? ~uint64_t{0} : ((uint64_t{1} << wlen) - 1ULL))
-                : 0ULL;
-      }
-    }
-    return true;
-  }
-  if (eff == WindowFrameMode::kRowsUnbounded ||
-      eff == WindowFrameMode::kRangeUnbounded) {
-    size_t peer_hi = rel_lo;
-    for (size_t wb = 0; wb < count; wb += 64U) {
-      const size_t wlen = std::min<size_t>(64U, count - wb);
-      uint64_t nw = 0;
-      for (size_t b = 0; b < wlen; ++b) {
-        const size_t rel = rel_lo + wb + b;
-        if (eff == WindowFrameMode::kRowsUnbounded) {
-          uint64_t ev = 0, ec = 0;
-          if (!read_el(rel, &ev, &ec)) return false;
-          merge(av, ac, ev, ec, &av, &ac);
-        } else if (rel == peer_hi) {
-          uint64_t ev = 0, ec = 0;
-          if (!read_el(rel, &ev, &ec)) return false;
-          merge(av, ac, ev, ec, &av, &ac);
-          size_t p = rel + 1U;
-          while (p < rel_hi && !bm_get(peer_mask, peer_base + p)) {
-            if (!read_el(p, &ev, &ec)) return false;
-            merge(av, ac, ev, ec, &av, &ac);
-            ++p;
-          }
-          peer_hi = p;
-        }
-        write_row(rel, ac ? av : 0ULL);
-        if (ac == 0) nw |= (uint64_t{1} << b);
-      }
-      out_nulls[wb >> 6U] = nw;
-    }
-    state->win_hi = rel_hi;
-    state->ext_bits = av;
-    state->has_val = ac;
-    return true;
-  }
-  size_t clo = static_cast<size_t>(state->win_lo);
-  size_t chi = static_cast<size_t>(state->win_hi);
-  size_t fl = static_cast<size_t>(state->front_len);
-  size_t bl = static_cast<size_t>(state->back_len);
-  uint64_t bv = state->back_bits;
-  uint64_t bc = state->has_back;
-  for (size_t wb = 0; wb < count; wb += 64U) {
-    const size_t wlen = std::min<size_t>(64U, count - wb);
-    uint64_t nw = 0;
-    for (size_t b = 0; b < wlen; ++b) {
-      const size_t rel = rel_lo + wb + b;
-      const size_t wlo = clamp_m(static_cast<int64_t>(rel) + sd);
-      const size_t whi = clamp_m(static_cast<int64_t>(rel) + ed + 1);
-      if (wlo >= whi) {
-        write_row(rel, 0ULL);
-        nw |= (uint64_t{1} << b);
-        continue;
-      }
-      if (chi < wlo) {
-        fl = bl = 0;
-        bv = bc = 0;
-        clo = chi = wlo;
-      }
-      while (chi < whi) {
-        uint64_t ev = 0, ec = 0;
-        if (!read_el(chi, &ev, &ec)) return false;
-        back[bl++] = {static_cast<int64_t>(ev), ec};
-        merge(bv, bc, ev, ec, &bv, &bc);
-        ++chi;
-      }
-      while (clo < wlo) {
-        if (fl == 0) {
-          while (bl > 0) {
-            const WindowRingSlot cur = back[--bl];
-            uint64_t sv = static_cast<uint64_t>(cur.val);
-            uint64_t sc = cur.nn;
-            if (fl > 0) {
-              merge(sv, sc, static_cast<uint64_t>(front[fl - 1U].val),
-                    front[fl - 1U].nn, &sv, &sc);
-            }
-            front[fl++] = {static_cast<int64_t>(sv), sc};
-          }
-          bv = bc = 0;
-        }
-        --fl;
-        ++clo;
-      }
-      uint64_t qv = bv;
-      uint64_t qc = bc;
-      if (fl > 0) {
-        merge(static_cast<uint64_t>(front[fl - 1U].val), front[fl - 1U].nn, bv,
-              bc, &qv, &qc);
-      }
-      write_row(rel, qc ? qv : 0ULL);
-      if (qc == 0) nw |= (uint64_t{1} << b);
-    }
-    out_nulls[wb >> 6U] = nw;
-  }
-  state->win_lo = clo;
-  state->win_hi = chi;
-  state->front_len = fl;
-  state->back_len = bl;
-  state->back_bits = bv;
-  state->has_back = bc;
-  return true;
+  return EvalWindowScanCommon(8U, static_cast<uint64_t>(kind) << 2U, frame,
+                              vals, nulls, order_p, peer_mask, peer_base, m,
+                              start_delta, end_delta, rel_lo, rel_hi, front,
+                              back, state, out_bits, out_nulls, nullptr,
+                              Ops{is_dbl, is_max, av, ac, vals, nulls});
 }
 
 }  // namespace tinylamb

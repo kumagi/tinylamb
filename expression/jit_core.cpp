@@ -505,40 +505,45 @@ using std::unique_ptr;
 using std::vector;
 inline constexpr auto kRelaxed = std::memory_order_relaxed;
 #endif
-struct CachedEnvBool {
+// Packed atomic state: ((observed_gen + 1) << 8) | value_byte.
+// Adding 1 ensures state == 0 forces an initial lookup when EnvGeneration == 0.
+struct CachedEnvByte {
   const char* name;
-  // Packed atomic state: (observed_gen << 1) | (truthy ? 1 : 0).
+  uint8_t (*read)(const char*) noexcept;
   std::atomic<uint64_t> state{0};
-  explicit constexpr CachedEnvBool(const char* n) noexcept : name(n) {}
-  [[nodiscard]] bool Get() noexcept {
-    uint64_t gen = platform::EnvGeneration(),
-             snap = state.load(std::memory_order_acquire);
+  constexpr CachedEnvByte(const char* n,
+                          uint8_t (*r)(const char*) noexcept) noexcept
+      : name(n), read(r) {}
+  [[nodiscard]] uint8_t Get() noexcept {
+    uint64_t gen = platform::EnvGeneration();
+    uint64_t snap = state.load(std::memory_order_acquire);
     for (;;) {
-      if ((snap >> 1) == gen) {
-        return (snap & 1ULL) != 0ULL;
-      }
-      const bool truthy = platform::EnvTruthy(name);
+      const uint64_t tag = gen + 1ULL;
+      if ((snap >> 8) == tag) return static_cast<uint8_t>(snap & 0xFFULL);
+      const uint8_t val = read(name);
       if (const uint64_t post = platform::EnvGeneration(); post != gen) {
         gen = post;
         continue;
       }
-      const uint64_t desired = (gen << 1) | (truthy ? 1ULL : 0ULL);
-      while ((snap >> 1) < gen) {
+      const uint64_t desired = (tag << 8) | val;
+      while ((snap >> 8) < tag) {
         if (state.compare_exchange_weak(snap, desired,
                                         std::memory_order_release,
                                         std::memory_order_acquire)) {
-          return truthy;
+          return val;
         }
       }
-      if ((snap >> 1) != gen) {
-        gen = platform::EnvGeneration();
-      }
+      if ((snap >> 8) != tag) gen = platform::EnvGeneration();
     }
   }
 };
 #ifdef TINYLAMB_HAS_LLVM
-CachedEnvBool g_disable_jit_opt_env{"TINYLAMB_JIT_DISABLE_OPT"};
-CachedEnvBool g_jit_sync_env{"TINYLAMB_JIT_SYNC"};
+uint8_t ReadEnvBoolByte(const char* name) noexcept {
+  return platform::EnvTruthy(name) ? 1U : 0U;
+}
+CachedEnvByte g_disable_jit_opt_env{"TINYLAMB_JIT_DISABLE_OPT",
+                                    &ReadEnvBoolByte};
+CachedEnvByte g_jit_sync_env{"TINYLAMB_JIT_SYNC", &ReadEnvBoolByte};
 template <typename T>
 bool OkOrConsume(llvm::Expected<T>& exp) {
   if (exp) {
@@ -553,7 +558,8 @@ inline constexpr uint8_t kNoTierOverride = 0xFFU;
 std::atomic<uint8_t> g_test_tier_override{kNoTierOverride};
 std::atomic<uint64_t> g_overlap_violations{0};
 
-uint8_t ParseJitTierEnv(const char* raw) noexcept {
+uint8_t ReadJitTierEnv(const char* name) noexcept {
+  const char* raw = platform::GetEnv(name);
   if (raw == nullptr || raw[0] == '\0' || raw[1] != '\0') {
     return kNoTierOverride;
   }
@@ -571,77 +577,16 @@ uint8_t ParseJitTierEnv(const char* raw) noexcept {
       return kNoTierOverride;
   }
 }
+CachedEnvByte g_jit_tier_env{"TINYLAMB_JIT_TIER", &ReadJitTierEnv};
 
-struct CachedEnvTier {
-  // Packed atomic state: ((observed_gen + 1) << 8) | tier_or_0xFF.
-  // Adding 1 ensures state == 0 always forces an initial lookup even if
-  // EnvGeneration() starts at 0.
-  std::atomic<uint64_t> state{0};
-  [[nodiscard]] uint8_t Get() noexcept {
-    uint64_t gen = platform::EnvGeneration();
-    uint64_t snap = state.load(std::memory_order_acquire);
-    for (;;) {
-      const uint64_t tag = gen + 1ULL;
-      if ((snap >> 8) == tag) {
-        return static_cast<uint8_t>(snap & 0xFFULL);
-      }
-      const uint8_t parsed =
-          ParseJitTierEnv(platform::GetEnv("TINYLAMB_JIT_TIER"));
-      if (const uint64_t post = platform::EnvGeneration(); post != gen) {
-        gen = post;
-        continue;
-      }
-      const uint64_t desired = (tag << 8) | parsed;
-      while ((snap >> 8) < tag) {
-        if (state.compare_exchange_weak(snap, desired,
-                                        std::memory_order_release,
-                                        std::memory_order_acquire)) {
-          return parsed;
-        }
-      }
-      if ((snap >> 8) != tag) {
-        gen = platform::EnvGeneration();
-      }
-    }
-  }
-};
-CachedEnvTier g_jit_tier_env;
-
-uint8_t ParsePreferVectorWidthEnv(const char* raw) noexcept {
+uint8_t ReadPreferVectorWidthEnv(const char* name) noexcept {
+  const char* raw = platform::GetEnv(name);
   if (raw == nullptr || raw[0] == '\0') return 0;
   const std::string_view sv(raw);
-  if (sv == "256") return 1;
-  if (sv == "512") return 2;
-  return 0;
+  return sv == "256" ? 1U : (sv == "512" ? 2U : 0U);
 }
-
-struct CachedEnvPreferVectorWidth {
-  std::atomic<uint64_t> state{0};
-  [[nodiscard]] uint8_t Get() noexcept {
-    uint64_t gen = platform::EnvGeneration();
-    uint64_t snap = state.load(std::memory_order_acquire);
-    for (;;) {
-      const uint64_t tag = gen + 1ULL;
-      if ((snap >> 8) == tag) return static_cast<uint8_t>(snap & 0xFFULL);
-      const uint8_t parsed = ParsePreferVectorWidthEnv(
-          platform::GetEnv("TINYLAMB_JIT_PREFER_VECTOR_WIDTH"));
-      if (const uint64_t post = platform::EnvGeneration(); post != gen) {
-        gen = post;
-        continue;
-      }
-      const uint64_t desired = (tag << 8) | parsed;
-      while ((snap >> 8) < tag) {
-        if (state.compare_exchange_weak(snap, desired,
-                                        std::memory_order_release,
-                                        std::memory_order_acquire)) {
-          return parsed;
-        }
-      }
-      if ((snap >> 8) != tag) gen = platform::EnvGeneration();
-    }
-  }
-};
-CachedEnvPreferVectorWidth g_prefer_vector_width_env;
+CachedEnvByte g_prefer_vector_width_env{"TINYLAMB_JIT_PREFER_VECTOR_WIDTH",
+                                        &ReadPreferVectorWidthEnv};
 
 #ifdef TINYLAMB_HAS_LLVM
 // Lean middle-end pipeline for Tier A (M5/M11/G3): simplifies explicit-SIMD
@@ -2408,6 +2353,73 @@ bool FailOverlap() noexcept {
   jit_detail::RecordOverlapViolation();
   return false;
 }
+template <typename OutFn>
+struct DisjointView {
+  size_t count;
+  OutFn out_at;
+  bool Ok(const void* base, uint64_t start, uint64_t n,
+          size_t elem) const noexcept {
+    ByteSpan sp{};
+    if (!MakeByteSpan(base, start, n, elem, &sp)) return false;
+    for (size_t i = 0; i < count; ++i) {
+      if (ByteSpansOverlap(out_at(i), sp)) return false;
+    }
+    return true;
+  }
+  bool OkBitmap(const uint64_t* bm, uint64_t rmin,
+                uint64_t rmax) const noexcept {
+    const uint64_t wmin = rmin >> 6;
+    return Ok(bm, wmin, (rmax >> 6) - wmin + 1, sizeof(uint64_t));
+  }
+  bool CheckAggCols(span<const JitGroupAggSpec> specs,
+                    const int64_t* const* col_vals,
+                    const uint64_t* const* col_nulls, bool check_ptrs,
+                    bool check_data, uint64_t log_min = 0, uint64_t log_max = 0,
+                    uint64_t phys_min = 0,
+                    uint64_t phys_max = 0) const noexcept {
+    for (size_t a = 0; a < specs.size(); ++a) {
+      const auto& spec = specs[a];
+      const bool has_v = spec.kind != Agg::kCountStar &&
+                         spec.kind != Agg::kCountExpr && col_vals != nullptr;
+      const bool has_n =
+          spec.nullable && spec.kind != Agg::kCountStar && col_nulls != nullptr;
+      if (check_ptrs &&
+          ((has_v && !Ok(col_vals, a, 1, sizeof(const int64_t*))) ||
+           (has_n && !Ok(col_nulls, a, 1, sizeof(const uint64_t*))))) {
+        return false;
+      }
+      if (!check_data) continue;
+      const uint64_t rmin = spec.logical ? log_min : phys_min;
+      const uint64_t rmax = spec.logical ? log_max : phys_max;
+      if ((has_v &&
+           !Ok(col_vals[a], rmin, (rmax - rmin) + 1, sizeof(int64_t))) ||
+          (has_n && !OkBitmap(col_nulls[a], rmin, rmax))) {
+        return false;
+      }
+    }
+    return true;
+  }
+};
+bool MakeGidStateSpan(const uint8_t* state_buf, size_t rec_bytes,
+                      uint32_t min_gid, uint32_t max_gid,
+                      ByteSpan* out) noexcept {
+  size_t start = 0, len = 0;
+  return CheckedMulBytes(min_gid, rec_bytes, &start) &&
+         CheckedMulBytes((uint64_t{max_gid} - min_gid) + 1, rec_bytes, &len) &&
+         MakeByteSpan(state_buf, start, len, 1, out);
+}
+template <typename OutFn>
+bool CheckOutputsPairwise(size_t n, const OutFn& out_at) noexcept {
+  for (size_t i = 0; i < n; ++i) {
+    const ByteSpan oi = out_at(i);
+    ByteSpan checked{};
+    if (!MakeByteSpan(oi.first, 0, oi.second, 1, &checked)) return false;
+    for (size_t j = i + 1; j < n; ++j) {
+      if (ByteSpansOverlap(oi, out_at(j))) return false;
+    }
+  }
+  return true;
+}
 // Allocation-free Tier D disjointness check for JitInt64Kernels::RunStage.
 // Inputs may alias each other; every mutable output buffer must be disjoint
 // from every other output buffer and from every accessed input range.
@@ -2420,95 +2432,53 @@ bool CheckStageDisjoint(span<const LambScalar::Output> outputs,
                         const uint32_t* logical_rows,
                         const LambStageArena* arena) noexcept {
   size_t val_bytes = 0, null_bytes = 0, sel_bytes = 0;
-  const uint64_t null_words = (count + 63U) / 64U;
   if ((!outputs.empty() &&
        (!CheckedMulBytes(count, sizeof(int64_t), &val_bytes) ||
-        !CheckedMulBytes(null_words, sizeof(uint64_t), &null_bytes))) ||
+        !CheckedMulBytes((count + 63U) / 64U, sizeof(uint64_t),
+                         &null_bytes))) ||
       ((filtered || selection != nullptr) &&
        !CheckedMulBytes(count, sizeof(uint32_t), &sel_bytes))) {
     return FailOverlap();
   }
   const size_t num_outs = (outputs.size() * 2) + (filtered ? 1U : 0U);
   auto out_span = [&](size_t k) noexcept -> ByteSpan {
-    if (k == outputs.size() * 2) {
-      return {logical_rows, sel_bytes};
-    }
+    if (k == outputs.size() * 2) return {logical_rows, sel_bytes};
     const auto& o = outputs[k / 2];
     return (k & 1U) == 0 ? ByteSpan{o.values, val_bytes}
                          : ByteSpan{o.nulls, null_bytes};
   };
-  for (size_t i = 0; i < num_outs; ++i) {
-    const ByteSpan oi = out_span(i);
-    ByteSpan checked{};
-    if (!MakeByteSpan(oi.first, 0, oi.second, 1, &checked)) {
-      return FailOverlap();
-    }
-    for (size_t j = i + 1; j < num_outs; ++j) {
-      if (ByteSpansOverlap(oi, out_span(j))) {
-        return FailOverlap();
-      }
-    }
-  }
-  auto check_in = [&](ByteSpan in) noexcept -> bool {
-    for (size_t i = 0; i < num_outs; ++i) {
-      if (ByteSpansOverlap(out_span(i), in)) {
-        return false;
-      }
-    }
-    return true;
-  };
-  ByteSpan sp{};
-  if (!MakeByteSpan(outputs.data(), 0, outputs.size(),
-                    sizeof(LambScalar::Output), &sp) ||
-      !check_in(sp) ||
-      !MakeByteSpan(selection, 0, count, sizeof(uint32_t), &sp) ||
-      !check_in(sp) ||
-      !MakeByteSpan(arena, 0, 1, sizeof(LambStageArena), &sp) ||
-      !check_in(sp)) {
+  const DisjointView chk{num_outs, out_span};
+  if (!CheckOutputsPairwise(num_outs, out_span) ||
+      !chk.Ok(outputs.data(), 0, outputs.size(), sizeof(LambScalar::Output)) ||
+      !chk.Ok(selection, 0, count, sizeof(uint32_t)) ||
+      !chk.Ok(arena, 0, 1, sizeof(LambStageArena))) {
     return FailOverlap();
   }
   uint64_t min_row = 0, max_row = count - 1;
   if (selection != nullptr) {
-    uint32_t lo = selection[0], hi = selection[0];
-    for (uint64_t i = 1; i < count; ++i) {
-      lo = std::min(lo, selection[i]);
-      hi = std::max(hi, selection[i]);
-    }
-    min_row = lo;
-    max_row = hi;
+    const auto [lo, hi] = std::minmax_element(selection, selection + count);
+    min_row = *lo;
+    max_row = *hi;
   }
   const uint64_t row_span = (max_row - min_row) + 1;
-  const uint64_t word_min = min_row >> 6;
-  const uint64_t word_span = (max_row >> 6) - word_min + 1;
   auto check_frame = [&](const StageDiagFrame& frame,
                          const LambScalar::Input* inputs,
                          const int64_t* literals) noexcept -> bool {
     if (inputs != nullptr && !frame.input_elem_bytes.empty()) {
-      if (!MakeByteSpan(inputs, 0, frame.input_elem_bytes.size(),
-                        sizeof(LambScalar::Input), &sp) ||
-          !check_in(sp)) {
+      if (!chk.Ok(inputs, 0, frame.input_elem_bytes.size(),
+                  sizeof(LambScalar::Input))) {
         return false;
       }
       for (size_t s = 0; s < frame.input_elem_bytes.size(); ++s) {
         const size_t elem = frame.input_elem_bytes[s];
-        if (elem == 0) continue;
-        if (!MakeByteSpan(inputs[s].values, min_row, row_span, elem, &sp) ||
-            !check_in(sp) ||
-            !MakeByteSpan(inputs[s].nulls, word_min, word_span,
-                          sizeof(uint64_t), &sp) ||
-            !check_in(sp)) {
+        if (elem != 0 && (!chk.Ok(inputs[s].values, min_row, row_span, elem) ||
+                          !chk.OkBitmap(inputs[s].nulls, min_row, max_row))) {
           return false;
         }
       }
     }
-    if (literals != nullptr && frame.literal_slots > 0) {
-      if (!MakeByteSpan(literals, 0, frame.literal_slots, sizeof(int64_t),
-                        &sp) ||
-          !check_in(sp)) {
-        return false;
-      }
-    }
-    return true;
+    return literals == nullptr || frame.literal_slots == 0 ||
+           chk.Ok(literals, 0, frame.literal_slots, sizeof(int64_t));
   };
   if (filtered && !check_frame(diag_filter, filter_inputs, filter_literals)) {
     return FailOverlap();
@@ -2525,15 +2495,14 @@ bool CheckPackedSelectionDisjoint(span<const JitPackedInput> columns,
                                   uint64_t count, const int64_t* literals,
                                   uint32_t literal_slots,
                                   const uint32_t* logical) noexcept {
-  ByteSpan out_sp{}, sp{};
+  ByteSpan out_sp{};
   if (!MakeByteSpan(logical, 0, count, sizeof(uint32_t), &out_sp)) {
     return FailOverlap();
   }
-  if (literals != nullptr && literal_slots > 0) {
-    if (!MakeByteSpan(literals, 0, literal_slots, sizeof(int64_t), &sp) ||
-        ByteSpansOverlap(out_sp, sp)) {
-      return FailOverlap();
-    }
+  const DisjointView chk{1U, [&](size_t) noexcept { return out_sp; }};
+  if (literals != nullptr && literal_slots > 0 &&
+      !chk.Ok(literals, 0, literal_slots, sizeof(int64_t))) {
+    return FailOverlap();
   }
   for (size_t i = 0; i < columns.size(); ++i) {
     const auto& col = columns[i];
@@ -2545,18 +2514,11 @@ bool CheckPackedSelectionDisjoint(span<const JitPackedInput> columns,
         col.nulls != nullptr
             ? ((static_cast<uint64_t>(col.null_offset) + count + 63ULL) / 64ULL)
             : 0ULL;
-    if (!MakeByteSpan(col.codes.data(), 0, code_bytes, 1, &sp) ||
-        ByteSpansOverlap(out_sp, sp) ||
-        !MakeByteSpan(col.nulls, 0, null_words, sizeof(uint64_t), &sp) ||
-        ByteSpansOverlap(out_sp, sp)) {
+    if (!chk.Ok(col.codes.data(), 0, code_bytes, 1) ||
+        !chk.Ok(col.nulls, 0, null_words, sizeof(uint64_t)) ||
+        (layout.dictionary && !col.dictionary.empty() &&
+         !chk.Ok(col.dictionary.data(), 0, col.dictionary.size(), 1))) {
       return FailOverlap();
-    }
-    if (layout.dictionary && !col.dictionary.empty()) {
-      if (!MakeByteSpan(col.dictionary.data(), 0, col.dictionary.size(), 1,
-                        &sp) ||
-          ByteSpansOverlap(out_sp, sp)) {
-        return FailOverlap();
-      }
     }
   }
   return true;
@@ -2568,9 +2530,7 @@ bool CheckGroupAggDisjoint(
     const uint32_t* mapping, size_t offset, const uint32_t* multiplicities,
     JitInt64Kernels::GroupedAggEncoding encoding) noexcept {
   if (state_buf == nullptr || layout.record_bytes == 0) return false;
-  if (offset > std::numeric_limits<size_t>::max() - count) {
-    return FailOverlap();
-  }
+  if (offset > std::numeric_limits<size_t>::max() - count) return FailOverlap();
   uint32_t min_gid = gids != nullptr ? gids[0] : 0U, max_gid = min_gid;
   uint64_t min_phys = std::numeric_limits<uint64_t>::max(), max_phys = 0;
   size_t last_i = 0;
@@ -2595,51 +2555,19 @@ bool CheckGroupAggDisjoint(
     }
     i += step;
   }
-  const size_t agg_count = specs.size();
-  const uint64_t gid_span = (uint64_t{max_gid} - min_gid) + 1;
-  size_t state_start = 0, state_len = 0;
   ByteSpan state_sp{};
-  if (!CheckedMulBytes(min_gid, layout.record_bytes, &state_start) ||
-      !CheckedMulBytes(gid_span, layout.record_bytes, &state_len) ||
-      !MakeByteSpan(state_buf, state_start, state_len, 1, &state_sp)) {
+  if (!MakeGidStateSpan(state_buf, layout.record_bytes, min_gid, max_gid,
+                        &state_sp)) {
     return FailOverlap();
   }
-  auto check_in = [&](ByteSpan in) noexcept -> bool {
-    return !ByteSpansOverlap(state_sp, in);
-  };
+  const DisjointView chk{1U, [&](size_t) noexcept { return state_sp; }};
   const uint64_t visited = uint64_t{last_i} + 1;
-  ByteSpan sp{};
-  if (!MakeByteSpan(gids, 0, visited, sizeof(uint32_t), &sp) || !check_in(sp) ||
-      !MakeByteSpan(multiplicities, 0, visited, sizeof(uint32_t), &sp) ||
-      !check_in(sp) ||
-      !MakeByteSpan(mapping, offset, visited, sizeof(uint32_t), &sp) ||
-      !check_in(sp)) {
+  if (!chk.Ok(gids, 0, visited, sizeof(uint32_t)) ||
+      !chk.Ok(multiplicities, 0, visited, sizeof(uint32_t)) ||
+      !chk.Ok(mapping, offset, visited, sizeof(uint32_t)) ||
+      !chk.CheckAggCols(specs, col_vals, col_nulls, true, true, offset,
+                        offset + last_i, min_phys, max_phys)) {
     return FailOverlap();
-  }
-  for (size_t a = 0; a < agg_count; ++a) {
-    const auto& spec = specs[a];
-    const uint64_t r_min = spec.logical ? uint64_t{offset} : min_phys;
-    const uint64_t r_max = spec.logical ? uint64_t{offset + last_i} : max_phys;
-    const uint64_t r_span = (r_max - r_min) + 1;
-    if (spec.kind != Agg::kCountStar && spec.kind != Agg::kCountExpr &&
-        col_vals != nullptr) {
-      if (!MakeByteSpan(col_vals, a, 1, sizeof(const int64_t*), &sp) ||
-          !check_in(sp) ||
-          !MakeByteSpan(col_vals[a], r_min, r_span, sizeof(int64_t), &sp) ||
-          !check_in(sp)) {
-        return FailOverlap();
-      }
-    }
-    if (spec.nullable && spec.kind != Agg::kCountStar && col_nulls != nullptr) {
-      const uint64_t w_min = r_min >> 6;
-      const uint64_t w_span = (r_max >> 6) - w_min + 1;
-      if (!MakeByteSpan(col_nulls, a, 1, sizeof(const uint64_t*), &sp) ||
-          !check_in(sp) ||
-          !MakeByteSpan(col_nulls[a], w_min, w_span, sizeof(uint64_t), &sp) ||
-          !check_in(sp)) {
-        return FailOverlap();
-      }
-    }
   }
   return true;
 }
@@ -2654,17 +2582,11 @@ bool CheckGroupAggDenseDisjoint(
   if (args.offset > std::numeric_limits<size_t>::max() - args.count) {
     return FailOverlap();
   }
-  uint64_t min_key_phys = std::numeric_limits<uint64_t>::max();
-  uint64_t max_key_phys = 0;
-  uint64_t min_dg = std::numeric_limits<uint64_t>::max(), max_dg = 0;
-  bool saw_dg = false;
-  uint32_t min_gid = UINT32_MAX, max_gid = 0;
-  uint64_t min_hit_phys = std::numeric_limits<uint64_t>::max();
-  uint64_t max_hit_phys = 0;
-  uint64_t min_hit_log = std::numeric_limits<uint64_t>::max();
-  uint64_t max_hit_log = 0;
-  bool saw_hit = false;
-  uint32_t misses = 0;
+  constexpr uint64_t kMax64 = std::numeric_limits<uint64_t>::max();
+  uint64_t min_kp = kMax64, max_kp = 0, min_dg = kMax64, max_dg = 0;
+  uint64_t min_hp = kMax64, max_hp = 0, min_hl = kMax64, max_hl = 0;
+  uint32_t min_gid = UINT32_MAX, max_gid = 0, misses = 0;
+  bool saw_dg = false, saw_hit = false;
   size_t last_i = 0;
   for (size_t i = 0; i < args.count; ++i) {
     last_i = i;
@@ -2672,13 +2594,10 @@ bool CheckGroupAggDenseDisjoint(
     const uint64_t phys = args.mapping != nullptr
                               ? uint64_t{args.mapping[logical]}
                               : uint64_t{logical};
-    min_key_phys = std::min(min_key_phys, phys);
-    max_key_phys = std::max(max_key_phys, phys);
-    const bool is_null =
-        args.dense_key_nulls != nullptr &&
-        (((args.dense_key_nulls[phys >> 6] >> (phys & 63U)) & 1ULL) != 0ULL);
+    min_kp = std::min(min_kp, phys);
+    max_kp = std::max(max_kp, phys);
     uint32_t gid = UINT32_MAX;
-    if (is_null) {
+    if (BitmapBit(args.dense_key_nulls, phys)) {
       gid = args.dense_null_gid;
     } else {
       const uint64_t off = static_cast<uint64_t>(args.dense_keys[phys]) -
@@ -2697,102 +2616,36 @@ bool CheckGroupAggDenseDisjoint(
       saw_hit = true;
       min_gid = std::min(min_gid, gid);
       max_gid = std::max(max_gid, gid);
-      min_hit_phys = std::min(min_hit_phys, phys);
-      max_hit_phys = std::max(max_hit_phys, phys);
-      min_hit_log = std::min(min_hit_log, uint64_t{logical});
-      max_hit_log = std::max(max_hit_log, uint64_t{logical});
+      min_hp = std::min(min_hp, phys);
+      max_hp = std::max(max_hp, phys);
+      min_hl = std::min(min_hl, uint64_t{logical});
+      max_hl = std::max(max_hl, uint64_t{logical});
     }
   }
-  ByteSpan state_sp{}, miss_rows_sp{}, miss_cnt_sp{};
-  if (saw_hit) {
-    const uint64_t gid_span = (uint64_t{max_gid} - min_gid) + 1;
-    size_t state_start = 0, state_len = 0;
-    if (!CheckedMulBytes(min_gid, layout.record_bytes, &state_start) ||
-        !CheckedMulBytes(gid_span, layout.record_bytes, &state_len) ||
-        !MakeByteSpan(args.state_buf, state_start, state_len, 1, &state_sp)) {
-      return FailOverlap();
-    }
-  }
-  if (eff_miss_cap > 0 && !MakeByteSpan(args.miss_rows, 0, eff_miss_cap,
-                                        sizeof(uint16_t), &miss_rows_sp)) {
+  array<ByteSpan, 3> outs{};
+  if ((saw_hit && !MakeGidStateSpan(args.state_buf, layout.record_bytes,
+                                    min_gid, max_gid, &outs[0])) ||
+      (eff_miss_cap > 0 && !MakeByteSpan(args.miss_rows, 0, eff_miss_cap,
+                                         sizeof(uint16_t), &outs[1])) ||
+      (args.miss_count != nullptr &&
+       !MakeByteSpan(args.miss_count, 0, 1, sizeof(uint32_t), &outs[2]))) {
     return FailOverlap();
   }
-  if (args.miss_count != nullptr &&
-      !MakeByteSpan(args.miss_count, 0, 1, sizeof(uint32_t), &miss_cnt_sp)) {
-    return FailOverlap();
-  }
-  if (ByteSpansOverlap(state_sp, miss_rows_sp) ||
-      ByteSpansOverlap(state_sp, miss_cnt_sp) ||
-      ByteSpansOverlap(miss_rows_sp, miss_cnt_sp)) {
-    return FailOverlap();
-  }
-  auto check_in = [&](ByteSpan in) noexcept -> bool {
-    return !ByteSpansOverlap(state_sp, in) &&
-           !ByteSpansOverlap(miss_rows_sp, in) &&
-           !ByteSpansOverlap(miss_cnt_sp, in);
-  };
+  auto out_at = [&](size_t i) noexcept { return outs[i]; };
+  const DisjointView chk{outs.size(), out_at};
   const uint64_t visited = uint64_t{last_i} + 1;
-  const uint64_t key_span = (max_key_phys - min_key_phys) + 1;
-  const uint64_t kw_min = min_key_phys >> 6;
-  const uint64_t kw_span = (max_key_phys >> 6) - kw_min + 1;
-  ByteSpan sp{};
-  if (!MakeByteSpan(args.mapping, args.offset, visited, sizeof(uint32_t),
-                    &sp) ||
-      !check_in(sp) ||
-      !MakeByteSpan(args.dense_keys, min_key_phys, key_span, sizeof(int64_t),
-                    &sp) ||
-      !check_in(sp) ||
-      !MakeByteSpan(args.dense_key_nulls, kw_min, kw_span, sizeof(uint64_t),
-                    &sp) ||
-      !check_in(sp)) {
+  // Check pointer arrays before `saw_hit` since prologue loads them even on
+  // all-miss batches when `!defer_col_loads`.
+  if (!CheckOutputsPairwise(outs.size(), out_at) ||
+      !chk.Ok(args.mapping, args.offset, visited, sizeof(uint32_t)) ||
+      !chk.Ok(args.dense_keys, min_kp, (max_kp - min_kp) + 1,
+              sizeof(int64_t)) ||
+      !chk.OkBitmap(args.dense_key_nulls, min_kp, max_kp) ||
+      (saw_dg && !chk.Ok(args.dense_gids, min_dg, (max_dg - min_dg) + 1,
+                         sizeof(uint32_t))) ||
+      !chk.CheckAggCols(specs, args.col_vals, args.col_nulls, true, saw_hit,
+                        min_hl, max_hl, min_hp, max_hp)) {
     return FailOverlap();
-  }
-  if (saw_dg && (!MakeByteSpan(args.dense_gids, min_dg, (max_dg - min_dg) + 1,
-                               sizeof(uint32_t), &sp) ||
-                 !check_in(sp))) {
-    return FailOverlap();
-  }
-  // Prologue loads col_vals[a]/col_nulls[a] pointers when `!defer_col_loads`
-  // even on all-miss batches, so check pointer-array spans before `saw_hit`.
-  for (size_t a = 0; a < specs.size(); ++a) {
-    const auto& spec = specs[a];
-    if (spec.kind != Agg::kCountStar && spec.kind != Agg::kCountExpr &&
-        args.col_vals != nullptr &&
-        (!MakeByteSpan(args.col_vals, a, 1, sizeof(const int64_t*), &sp) ||
-         !check_in(sp))) {
-      return FailOverlap();
-    }
-    if (spec.nullable && spec.kind != Agg::kCountStar &&
-        args.col_nulls != nullptr &&
-        (!MakeByteSpan(args.col_nulls, a, 1, sizeof(const uint64_t*), &sp) ||
-         !check_in(sp))) {
-      return FailOverlap();
-    }
-  }
-  if (!saw_hit) return true;
-  for (size_t a = 0; a < specs.size(); ++a) {
-    const auto& spec = specs[a];
-    const uint64_t r_min = spec.logical ? min_hit_log : min_hit_phys;
-    const uint64_t r_max = spec.logical ? max_hit_log : max_hit_phys;
-    const uint64_t r_span = (r_max - r_min) + 1;
-    if (spec.kind != Agg::kCountStar && spec.kind != Agg::kCountExpr &&
-        args.col_vals != nullptr) {
-      if (!MakeByteSpan(args.col_vals[a], r_min, r_span, sizeof(int64_t),
-                        &sp) ||
-          !check_in(sp)) {
-        return FailOverlap();
-      }
-    }
-    if (spec.nullable && spec.kind != Agg::kCountStar &&
-        args.col_nulls != nullptr) {
-      const uint64_t w_min = r_min >> 6;
-      const uint64_t w_span = (r_max >> 6) - w_min + 1;
-      if (!MakeByteSpan(args.col_nulls[a], w_min, w_span, sizeof(uint64_t),
-                        &sp) ||
-          !check_in(sp)) {
-        return FailOverlap();
-      }
-    }
   }
   return true;
 }

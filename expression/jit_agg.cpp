@@ -1643,168 +1643,64 @@ bool GroupAggEnableSingle(span<const JitGroupAggSpec> specs) noexcept {
 void* JitInt64Kernels::Impl::EnsureGroupAggVariant(
     GroupAggVariant v, uint32_t soa_inline_mask) noexcept {
   const auto vidx = static_cast<size_t>(v);
-  if (vidx >= kGroupAggVariantCount || jit_detail::IsJitProcessExiting()) {
-    return nullptr;
-  }
-  if (void* existing = group_agg_fns[vidx].load(std::memory_order_acquire)) {
-    return existing;
-  }
-  const auto failed_is_suppressed = [&](uint64_t failed_ep) noexcept {
-    return failed_ep == UINT64_MAX ||
-           (failed_ep != 0 && failed_ep == jit_detail::g_jit_reclaim_epoch.load(
-                                               std::memory_order_acquire));
+  if (vidx >= kGroupAggVariantCount) return nullptr;
+  using M = CodegenBuilder::GroupAggMode;
+  struct Info {
+    const char* sym;
+    M mode;
+    bool uses_simd;
   };
-  if (failed_is_suppressed(
-          group_agg_failed_epoch[vidx].load(std::memory_order_acquire))) {
-    return nullptr;
-  }
-  const auto& mem_budget = ProcessMemoryBudget::Global();
-  const size_t col_limit = mem_budget.ColumnarPoolLimit();
-  if ((col_limit != 0 &&
-       col_limit < jit_detail::JitCacheRegistry::kMinGlobalBudgetBytes) ||
-      (mem_budget.Limit() != 0 &&
-       mem_budget.Limit() <
-           jit_detail::JitCacheRegistry::kMinGlobalBudgetBytes)) {
-    return nullptr;
-  }
-  const auto* cancel_flag = ThreadStatementCancelFlag();
-  if (cancel_flag != nullptr && cancel_flag->load(std::memory_order_acquire)) {
-    return nullptr;
-  }
-  const int64_t deadline_ns = ThreadStatementDeadlineNs();
-  if (deadline_ns != 0 &&
-      std::chrono::duration_cast<std::chrono::nanoseconds>(
-          std::chrono::steady_clock::now().time_since_epoch())
-              .count() >= deadline_ns) {
-    return nullptr;
-  }
-  std::unique_lock lk(group_agg_mu_);
-  if (jit_detail::IsJitProcessExiting()) return nullptr;
-  if (void* existing = group_agg_fns[vidx].load(std::memory_order_relaxed)) {
-    return existing;
-  }
-  const uint64_t epoch_before =
-      jit_detail::g_jit_reclaim_epoch.load(std::memory_order_acquire);
-  if (failed_is_suppressed(
-          group_agg_failed_epoch[vidx].load(std::memory_order_relaxed))) {
-    return nullptr;
-  }
-  const char* sym = "tinylamb_group_agg_exec";
-  CodegenBuilder::GroupAggMode mode = CodegenBuilder::GroupAggMode::kEntry;
-  unsigned simd_w = 0;
-  switch (v) {
-    case GroupAggVariant::kExec:
-      sym = "tinylamb_group_agg_exec";
-      mode = CodegenBuilder::GroupAggMode::kEntry;
-      break;
-    case GroupAggVariant::kWeighted:
-      sym = "tinylamb_group_agg_exec_weighted_cold";
-      mode = CodegenBuilder::GroupAggMode::kWeighted;
-      break;
-    case GroupAggVariant::kGen:
-      sym = "tinylamb_group_agg_exec_gen";
-      mode = CodegenBuilder::GroupAggMode::kGen;
-      break;
-    case GroupAggVariant::kSingle:
-      sym = "tinylamb_group_agg_exec_single";
-      mode = CodegenBuilder::GroupAggMode::kSingle;
-      simd_w = group_agg_simd_w;
-      break;
-    case GroupAggVariant::kDense:
-      sym = "tinylamb_group_agg_dense";
-      mode = CodegenBuilder::GroupAggMode::kDenseKey;
-      break;
-    case GroupAggVariant::kSoa:
-      sym = "tinylamb_group_agg_soa";
-      mode = CodegenBuilder::GroupAggMode::kSoa;
-      simd_w = group_agg_simd_w;
-      break;
-    case GroupAggVariant::kSoaInl:
-      sym = "tinylamb_group_agg_soa_inl";
-      mode = CodegenBuilder::GroupAggMode::kSoaInl;
-      simd_w = group_agg_simd_w;
-      break;
-    case GroupAggVariant::kDenseSoa:
-      sym = "tinylamb_group_agg_dense_soa";
-      mode = CodegenBuilder::GroupAggMode::kDenseSoa;
-      simd_w = group_agg_simd_w;
-      break;
-    case GroupAggVariant::kDenseSoaInl:
-      sym = "tinylamb_group_agg_dense_soa_inl";
-      mode = CodegenBuilder::GroupAggMode::kDenseSoaInl;
-      simd_w = group_agg_simd_w;
-      break;
-  }
-  void* fn = nullptr;
-  size_t charged_bytes = 0;
-  try {
-    InitializeLlvm();
-    const auto t0 = Clock::now();
-    const span<const JitGroupAggSpec> specs(group_agg_specs.data(),
-                                            group_agg_count);
-    auto compile_ga = [&]() -> CompiledModPtr {
-      IrUnit u("tinylamb_group_agg");
-      CodegenBuilder cb(u);
-      if (!cb.EmitGroupedAggStage(specs, sym, simd_w, mode, soa_inline_mask)) {
-        return nullptr;
-      }
-      ApplyPreferVectorWidth(*u.mod, tier, group_agg_prefer_w);
-      return u.Compile("tinylamb_group_agg", tier);
-    };
-    CompiledModPtr handle;
-    if (v == GroupAggVariant::kExec) {
-      const string exec_key = BuildGroupAggCacheKey(
-          specs, tier, group_agg_prefer_w, /*include_logical=*/false);
-      bool exec_hit = false;
-      handle = GroupAggExecCacheInst().GetOrCompile(
-          exec_key, compile_ga,
-          [](const CompiledModPtr& h) { return h ? h->ChargedBytes() : 0; },
-          &exec_hit);
-    } else {
-      handle = compile_ga();
-    }
-    if (!handle) {
-      group_agg_failed_epoch[vidx].store(epoch_before,
-                                         std::memory_order_release);
-      return nullptr;
-    }
-    fn =
-        (v == GroupAggVariant::kDense)
-            ? reinterpret_cast<void*>(handle->Lookup<GroupAggDenseFn>(sym))
-            : ((v == GroupAggVariant::kSoa || v == GroupAggVariant::kSoaInl ||
-                v == GroupAggVariant::kDenseSoa ||
-                v == GroupAggVariant::kDenseSoaInl)
-                   ? reinterpret_cast<void*>(handle->Lookup<GroupAggSoaFn>(sym))
-                   : reinterpret_cast<void*>(handle->Lookup<GroupAggFn>(sym)));
-    if (fn == nullptr) {
-      group_agg_failed_epoch[vidx].store(UINT64_MAX, std::memory_order_release);
-      return nullptr;
-    }
-    charged_bytes = v == GroupAggVariant::kExec ? 0 : handle->ChargedBytes();
-    shared_ptr<const jit_detail::CompiledModuleHandle> handle_pin;
-    if (charged_bytes > 0) handle_pin = handle;
-    group_agg_jits[vidx] = std::move(handle);
-    group_agg_fns[vidx].store(fn, std::memory_order_release);
-    group_agg_failed_epoch[vidx].store(0, std::memory_order_release);
-    compile_ms.store(compile_ms.load(std::memory_order_relaxed) + ElapsedMs(t0),
-                     std::memory_order_relaxed);
-    lk.unlock();
-    if (charged_bytes > 0 && !jit_detail::IsJitProcessExiting()) {
-      try {
-        if (group_agg_cache_key.empty() ||
-            !GroupAggCacheInst().AddEntryBytes(group_agg_cache_key, this,
-                                               charged_bytes)) {
-          handle_pin->RecordOrphanBytes(charged_bytes);
-        }
-      } catch (...) {
-        handle_pin->RecordOrphanBytes(charged_bytes);
-      }
-    }
-    return fn;
-  } catch (...) {
-    group_agg_failed_epoch[vidx].store(UINT64_MAX, std::memory_order_release);
-    return nullptr;
-  }
+  static constexpr array<Info, kGroupAggVariantCount> kInfo{{
+      {"tinylamb_group_agg_exec", M::kEntry, false},
+      {"tinylamb_group_agg_exec_weighted_cold", M::kWeighted, false},
+      {"tinylamb_group_agg_exec_gen", M::kGen, false},
+      {"tinylamb_group_agg_exec_single", M::kSingle, true},
+      {"tinylamb_group_agg_dense", M::kDenseKey, false},
+      {"tinylamb_group_agg_soa", M::kSoa, true},
+      {"tinylamb_group_agg_soa_inl", M::kSoaInl, true},
+      {"tinylamb_group_agg_dense_soa", M::kDenseSoa, true},
+      {"tinylamb_group_agg_dense_soa_inl", M::kDenseSoaInl, true},
+  }};
+  const Info& info = kInfo[vidx];
+  return EnsureCompiledSlot(
+      group_agg_fns[vidx], group_agg_failed_epoch[vidx], group_agg_jits[vidx],
+      group_agg_mu_, /*block_if_busy=*/true, /*check_budget_cancel=*/true,
+      [&]() -> CompiledSlotResult<void*> {
+        const span<const JitGroupAggSpec> specs(group_agg_specs.data(),
+                                                group_agg_count);
+        const unsigned simd_w = info.uses_simd ? group_agg_simd_w : 0U;
+        auto compile_ga = [&]() -> CompiledModPtr {
+          IrUnit u("tinylamb_group_agg");
+          if (!CodegenBuilder(u).EmitGroupedAggStage(
+                  specs, info.sym, simd_w, info.mode, soa_inline_mask)) {
+            return nullptr;
+          }
+          ApplyPreferVectorWidth(*u.mod, tier, group_agg_prefer_w);
+          return u.Compile("tinylamb_group_agg", tier);
+        };
+        bool exec_hit = false;
+        CompiledModPtr handle =
+            v == GroupAggVariant::kExec
+                ? GroupAggExecCacheInst().GetOrCompile(
+                      BuildGroupAggCacheKey(specs, tier, group_agg_prefer_w,
+                                            /*include_logical=*/false),
+                      compile_ga, kChargedBytesOf, &exec_hit)
+                : compile_ga();
+        if (!handle) return {};
+        void* fn = v == GroupAggVariant::kDense
+                       ? reinterpret_cast<void*>(
+                             handle->Lookup<GroupAggDenseFn>(info.sym))
+                       : (vidx >= static_cast<size_t>(GroupAggVariant::kSoa)
+                              ? reinterpret_cast<void*>(
+                                    handle->Lookup<GroupAggSoaFn>(info.sym))
+                              : reinterpret_cast<void*>(
+                                    handle->Lookup<GroupAggFn>(info.sym)));
+        if (fn == nullptr) return {nullptr, {}, 0, true};
+        const size_t charged =
+            v == GroupAggVariant::kExec ? 0 : handle->ChargedBytes();
+        return {fn, std::move(handle), charged, false};
+      },
+      GroupAggCacheInst(), group_agg_cache_key, this, &compile_ms);
 }
 
 optional<JitInt64Kernels> JitInt64Kernels::LookupGroupedAggStage(

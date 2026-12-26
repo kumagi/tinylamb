@@ -480,6 +480,55 @@ struct SignedDivMagicI64 {
   uint64_t shift_and_flags{};
 };
 [[nodiscard]] SignedDivMagicI64 ComputeSignedDivMagicI64(int64_t d) noexcept;
+[[nodiscard]] inline bool FailedEpochSuppressed(uint64_t failed_ep,
+                                                uint64_t cur_epoch) noexcept {
+  return failed_ep == UINT64_MAX || (failed_ep != 0 && failed_ep == cur_epoch);
+}
+[[nodiscard]] inline bool FailedEpochSuppressed(uint64_t failed_ep) noexcept {
+  return failed_ep == UINT64_MAX ||
+         (failed_ep != 0 &&
+          failed_ep == g_jit_reclaim_epoch.load(std::memory_order_acquire));
+}
+[[nodiscard]] inline bool HasJitCompileBudget() noexcept {
+  const auto& b = ProcessMemoryBudget::Global();
+  const size_t col = b.ColumnarPoolLimit();
+  const size_t lim = b.Limit();
+  constexpr size_t kMin = JitCacheRegistry::kMinGlobalBudgetBytes;
+  return (col == 0 || col >= kMin) && (lim == 0 || lim >= kMin);
+}
+[[nodiscard]] inline bool IsStatementCanceledOrExpired() noexcept {
+  if (const auto* cf = ThreadStatementCancelFlag();
+      cf != nullptr && cf->load(std::memory_order_acquire)) {
+    return true;
+  }
+  const int64_t dl = ThreadStatementDeadlineNs();
+  return dl != 0 && std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        Clock::now().time_since_epoch())
+                            .count() >= dl;
+}
+inline void RecordAsyncTierSubmit() noexcept {
+  if (auto* submits = ThreadStatementAsyncTierSubmits(); submits != nullptr) {
+    submits->fetch_add(1, std::memory_order_relaxed);
+  }
+}
+inline constexpr auto kChargedBytesOf = [](const auto& m) noexcept -> size_t {
+  return m ? m->ChargedBytes() : size_t{0};
+};
+struct KeyWriter {
+  string& out;
+  template <typename T>
+  void B(T v) {
+    out.push_back(static_cast<char>(v));
+  }
+  template <typename T>
+  void Pod(const T& v) {
+    out.append(reinterpret_cast<const char*>(&v), sizeof(T));
+  }
+  template <typename T>
+  void Bytes(const T& seq) {
+    for (const auto& v : seq) B(v);
+  }
+};
 #ifdef TINYLAMB_HAS_LLVM
 void DisableFnLoopVectorization(llvm::Function& fn);
 void RecordStageOptStats(const StageOptStats& s) noexcept;
@@ -569,65 +618,45 @@ struct JitInt64Kernels::Impl : std::enable_shared_from_this<Impl> {
     StageProgram e16_orig_stage_ir;
 
     [[nodiscard]] size_t EstimateBytes() const noexcept {
-      auto lamb_bytes = [](const LambScalar& p) noexcept -> size_t {
-        return p.code.capacity() * sizeof(LambScalar::Inst) +
-               p.outputs.capacity() * sizeof(uint32_t) +
-               p.masks.capacity() * sizeof(uint32_t) +
-               p.extra_operands.capacity() * sizeof(uint32_t) +
-               p.imm_words.capacity() * sizeof(int64_t);
+      auto vb = []<typename T>(const vector<T>& v) noexcept {
+        return v.capacity() * sizeof(T);
       };
-      size_t bytes = sizeof(StageRecipe);
-      if (filter) bytes += lamb_bytes(*filter);
-      if (hot_filter) bytes += lamb_bytes(*hot_filter);
-      if (hot_proj) bytes += lamb_bytes(*hot_proj);
-      if (e16_orig_filter) bytes += lamb_bytes(*e16_orig_filter);
-      bytes += e16_orig_programs.capacity() * sizeof(LambScalar);
-      for (const auto& p : e16_orig_programs) bytes += lamb_bytes(p);
-      bytes += e16_orig_program_ptrs.capacity() * sizeof(const LambScalar*);
-      bytes += hot_filter_opt.facts.capacity() * sizeof(ScalarInstFacts);
-      bytes += hot_proj_ptrs.capacity() * sizeof(const LambScalar*);
-      for (const auto& po : hot_proj_opts) {
-        bytes += po.facts.capacity() * sizeof(ScalarInstFacts);
-      }
-      bytes += hot_input_map.capacity() * sizeof(uint32_t);
-      bytes += hot_cache_key.capacity();
-      bytes += programs.capacity() * sizeof(LambScalar);
-      for (const auto& p : programs) bytes += lamb_bytes(p);
-      bytes += program_ptrs.capacity() * sizeof(const LambScalar*);
-      bytes += links.sources.capacity() * sizeof(vector<uint32_t>);
-      for (const auto& s : links.sources) {
-        bytes += s.capacity() * sizeof(uint32_t);
-      }
-      bytes += links.aliases.capacity() * sizeof(LambScalar::Dominance::Alias);
-      bytes +=
-          decimal_storage.capacity() * sizeof(vector<LambScalar::DecimalInput>);
-      for (const auto& d : decimal_storage) {
-        bytes += d.capacity() * sizeof(LambScalar::DecimalInput);
-      }
-      bytes += decimal_spans.capacity() *
-               sizeof(span<const LambScalar::DecimalInput>);
-      bytes += decimal_outputs.capacity() * sizeof(LambScalar::DecimalInput);
-      bytes += stage_ir.domains.capacity() * sizeof(StageProgram::Domain);
-      bytes += stage_ir.ops.capacity() * sizeof(StageProgram::Op);
-      bytes += stage_ir.input_cols.capacity() * sizeof(size_t);
-      bytes += stage_ir.output_slots.capacity() * sizeof(size_t);
-      bytes +=
-          stage_ir.passthrough.capacity() * sizeof(StageProgram::Passthrough);
-      bytes += stage_ir.regions.capacity() * sizeof(StageProgram::KernelRegion);
-      bytes += filter_opt.facts.capacity() * sizeof(ScalarInstFacts);
-      bytes += proj_opts.capacity() * sizeof(StageOptResult);
-      for (const auto& o : proj_opts) {
-        bytes += o.facts.capacity() * sizeof(ScalarInstFacts);
-      }
-      bytes += reduce_aggs.capacity() * sizeof(StageAggBinding);
-      bytes += group_keys.capacity() * sizeof(StageGroupKeyBinding);
-      bytes += star_steps.capacity() * sizeof(StarProbeStepSpec);
-      bytes += expr_col_sources.capacity() * sizeof(uint8_t);
-      bytes += direct_agg_sources.capacity() * sizeof(uint8_t);
-      bytes += frame_only_wp.slots.capacity() * sizeof(WpSlotGuard) +
-               frame_only_wp.frame_slots.capacity() * sizeof(WpFrameSlotGuard) +
-               frame_only_wp.param_guards.capacity() * sizeof(WpParamGuard);
-      return bytes;
+      auto lb = [&](const LambScalar& p) noexcept {
+        return vb(p.code) + vb(p.outputs) + vb(p.masks) + vb(p.extra_operands) +
+               vb(p.imm_words);
+      };
+      auto ob = [&](const optional<LambScalar>& p) noexcept {
+        return p ? lb(*p) : size_t{0};
+      };
+      auto lvb = [&](const vector<LambScalar>& vs) noexcept {
+        size_t n = vb(vs);
+        for (const auto& p : vs) n += lb(p);
+        return n;
+      };
+      auto vvb = [&]<typename T>(const vector<vector<T>>& vs) noexcept {
+        size_t n = vb(vs);
+        for (const auto& v : vs) n += vb(v);
+        return n;
+      };
+      auto ovb = [&](const vector<StageOptResult>& vs) noexcept {
+        size_t n = vb(vs);
+        for (const auto& o : vs) n += vb(o.facts);
+        return n;
+      };
+      return sizeof(StageRecipe) + ob(filter) + ob(hot_filter) + ob(hot_proj) +
+             ob(e16_orig_filter) + lvb(e16_orig_programs) +
+             vb(e16_orig_program_ptrs) + vb(hot_filter_opt.facts) +
+             vb(hot_proj_ptrs) + ovb(hot_proj_opts) + vb(hot_input_map) +
+             hot_cache_key.capacity() + lvb(programs) + vb(program_ptrs) +
+             vvb(links.sources) + vb(links.aliases) + vvb(decimal_storage) +
+             vb(decimal_spans) + vb(decimal_outputs) + vb(stage_ir.domains) +
+             vb(stage_ir.ops) + vb(stage_ir.input_cols) +
+             vb(stage_ir.output_slots) + vb(stage_ir.passthrough) +
+             vb(stage_ir.regions) + vb(filter_opt.facts) + ovb(proj_opts) +
+             vb(reduce_aggs) + vb(group_keys) + vb(star_steps) +
+             vb(expr_col_sources) + vb(direct_agg_sources) +
+             vb(frame_only_wp.slots) + vb(frame_only_wp.frame_slots) +
+             vb(frame_only_wp.param_guards);
     }
   };
   struct StageInputSlot {
@@ -759,28 +788,20 @@ struct JitInt64Kernels::Impl : std::enable_shared_from_this<Impl> {
   };
   static constexpr size_t kFusedGroupVariantCount =
       static_cast<size_t>(FusedGroupAggVariant::kCount);
-  static const char* FusedGroupAggSymName(FusedGroupAggVariant v) noexcept {
-    switch (v) {
-      case FusedGroupAggVariant::kHashSoa:
-        return "tinylamb_group_agg_fused_hash";
-      case FusedGroupAggVariant::kHashSoaInl:
-        return "tinylamb_group_agg_fused_hash_inl";
-      case FusedGroupAggVariant::kDenseSoa:
-        return "tinylamb_group_agg_fused_dense";
-      case FusedGroupAggVariant::kDenseSoaInl:
-        return "tinylamb_group_agg_fused_dense_inl";
-      case FusedGroupAggVariant::kHashSoaNn:
-        return "tinylamb_group_agg_fused_hash_nn";
-      case FusedGroupAggVariant::kHashSoaInlNn:
-        return "tinylamb_group_agg_fused_hash_inl_nn";
-      case FusedGroupAggVariant::kDenseSoaNn:
-        return "tinylamb_group_agg_fused_dense_nn";
-      case FusedGroupAggVariant::kDenseSoaInlNn:
-        return "tinylamb_group_agg_fused_dense_inl_nn";
-      case FusedGroupAggVariant::kCount:
-        break;
-    }
-    return "tinylamb_group_agg_fused";
+  static constexpr const char* FusedGroupAggSymName(
+      FusedGroupAggVariant v) noexcept {
+    constexpr array<const char*, kFusedGroupVariantCount> kSyms{
+        "tinylamb_group_agg_fused_hash",
+        "tinylamb_group_agg_fused_hash_inl",
+        "tinylamb_group_agg_fused_dense",
+        "tinylamb_group_agg_fused_dense_inl",
+        "tinylamb_group_agg_fused_hash_nn",
+        "tinylamb_group_agg_fused_hash_inl_nn",
+        "tinylamb_group_agg_fused_dense_nn",
+        "tinylamb_group_agg_fused_dense_inl_nn",
+    };
+    const auto i = static_cast<size_t>(v);
+    return i < kSyms.size() ? kSyms[i] : "tinylamb_group_agg_fused";
   }
   // Per-variant single-function lazy ReduceStage modules (5 variants x {3L,2L})
   // so queries only compile the exact dense/sel x non-null/nullable variant
@@ -801,25 +822,21 @@ struct JitInt64Kernels::Impl : std::enable_shared_from_this<Impl> {
   }
   static constexpr const char* ReduceSymName(ReduceVariant v,
                                              bool two_limb) noexcept {
-    switch (v) {
-      case ReduceVariant::kDenseHot:
-        return two_limb ? "tinylamb_reduce_stage_2l" : "tinylamb_reduce_stage";
-      case ReduceVariant::kDenseWarm:
-        return two_limb ? "tinylamb_reduce_stage_2l_warm"
-                        : "tinylamb_reduce_stage_warm";
-      case ReduceVariant::kSelHot:
-        return two_limb ? "tinylamb_reduce_stage_2l_sel"
-                        : "tinylamb_reduce_stage_sel";
-      case ReduceVariant::kSelWarm:
-        return two_limb ? "tinylamb_reduce_stage_2l_sel_warm"
-                        : "tinylamb_reduce_stage_sel_warm";
-      case ReduceVariant::kGen:
-        return two_limb ? "tinylamb_reduce_stage_2l_gen"
-                        : "tinylamb_reduce_stage_gen";
-      case ReduceVariant::kCount:
-        break;
-    }
-    return "tinylamb_reduce_stage";
+    constexpr array<const char*, kReduceSlotCount> kSyms{
+        "tinylamb_reduce_stage",
+        "tinylamb_reduce_stage_warm",
+        "tinylamb_reduce_stage_sel",
+        "tinylamb_reduce_stage_sel_warm",
+        "tinylamb_reduce_stage_gen",
+        "tinylamb_reduce_stage_2l",
+        "tinylamb_reduce_stage_2l_warm",
+        "tinylamb_reduce_stage_2l_sel",
+        "tinylamb_reduce_stage_2l_sel_warm",
+        "tinylamb_reduce_stage_2l_gen",
+    };
+    const auto i = static_cast<size_t>(v);
+    return i < kReduceVariantCount ? kSyms[ReduceSlot(v, two_limb)]
+                                   : "tinylamb_reduce_stage";
   }
   static OptK Compile(span<const LambScalar* const> programs,
                       const LambScalar* filter,
@@ -1144,6 +1161,181 @@ inline void Ret(IrUnit& u, Val* v) { u.b.CreateRet(v); }
 inline Val* I8(IrUnit& u, uint8_t v) { return u.b.getInt8(v); }
 inline Val* BFalse(IrUnit& u) { return u.b.getFalse(); }
 inline Val* BTrue(IrUnit& u) { return u.b.getTrue(); }
+template <typename Body>
+inline void EmitIfThen(IrUnit& u, Val* cond, const char* tag, Body&& body,
+                       llvm::MDNode* w = nullptr) {
+  LFn* fn = u.b.GetInsertBlock()->getParent();
+  BB* then_bb = u.BB(fn, tag);
+  BB* end_bb = u.BB(fn, string(tag) + ".d");
+  CBr(u, cond, then_bb, end_bb, w);
+  SetIP(u, then_bb);
+  body();
+  if (u.b.GetInsertBlock()->getTerminator() == nullptr) Br(u, end_bb);
+  SetIP(u, end_bb);
+}
+inline Phi* EmitPhi(IrUnit& u, Ty* ty,
+                    std::initializer_list<pair<Val*, BB*>> in,
+                    const char* name = "") {
+  auto* p = u.b.CreatePHI(ty, static_cast<unsigned>(in.size()), name);
+  for (const auto& [v, bb] : in) p->addIncoming(v, bb);
+  return p;
+}
+template <typename T>
+inline llvm::GlobalVariable* EmitConstArrayGlobal(IrUnit& u, const char* name,
+                                                  llvm::ArrayRef<T> data,
+                                                  unsigned align = alignof(T)) {
+  auto* init = llvm::ConstantDataArray::get(*u.ctx, data);
+  auto* gv =
+      new llvm::GlobalVariable(*u.mod, init->getType(), true,
+                               llvm::GlobalValue::PrivateLinkage, init, name);
+  gv->setAlignment(llvm::Align(align));
+  gv->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
+  return gv;
+}
+inline Val* EmitConstI128(IrUnit& u, platform::UInt128 v) {
+  const uint64_t words[2] = {static_cast<uint64_t>(v),
+                             static_cast<uint64_t>(v >> 64U)};
+  return llvm::ConstantInt::get(u.i128, llvm::APInt(128, words));
+}
+Val* EmitLoadPow10I64(IrUnit& u, Val* exp_i64);
+using DescRetFn = uint64_t (*)(const void*);
+using DescVoidFn = void (*)(const void*);
+using DescStateVoidFn = void (*)(const void*, void*);
+using DescStateRetFn = uint64_t (*)(const void*, void*);
+void InitializeLlvm();
+
+template <typename FnPtr>
+struct CompiledSlotResult {
+  FnPtr fn{nullptr};
+  CompiledModPtr handle;
+  size_t charged_bytes{0};
+  bool permanent_error{false};
+};
+template <typename Cache, typename Owner>
+inline void ChargeCompiledHandle(Cache& cache, const string& key,
+                                 const Owner* owner, const CompiledModPtr& pin,
+                                 size_t charged_bytes) noexcept {
+  if (charged_bytes == 0 || !pin || IsJitProcessExiting()) return;
+  try {
+    if (key.empty() || !cache.AddEntryBytes(key, owner, charged_bytes)) {
+      pin->RecordOrphanBytes(charged_bytes);
+    }
+  } catch (...) {
+    pin->RecordOrphanBytes(charged_bytes);
+  }
+}
+template <typename FnPtr, typename CompileFn, typename Cache, typename Owner>
+inline FnPtr EnsureCompiledSlot(
+    std::atomic<FnPtr>& fn_slot, std::atomic<uint64_t>& failed_slot,
+    CompiledModPtr& jit_slot, std::mutex& mu, bool block_if_busy,
+    bool check_budget_cancel, CompileFn&& compile_fn, Cache& cache,
+    const string& cache_key, const Owner* owner,
+    std::atomic<double>* compile_ms = nullptr) noexcept {
+  if (IsJitProcessExiting()) return nullptr;
+  if (FnPtr existing = fn_slot.load(std::memory_order_acquire)) return existing;
+  if (FailedEpochSuppressed(failed_slot.load(std::memory_order_acquire))) {
+    return nullptr;
+  }
+  if (check_budget_cancel &&
+      (!HasJitCompileBudget() || IsStatementCanceledOrExpired())) {
+    return nullptr;
+  }
+  std::unique_lock lk(mu, std::defer_lock);
+  if (block_if_busy) {
+    lk.lock();
+  } else if (!lk.try_lock()) {
+    return nullptr;
+  }
+  if (IsJitProcessExiting()) return nullptr;
+  if (FnPtr existing = fn_slot.load(std::memory_order_relaxed)) return existing;
+  const uint64_t epoch_before =
+      g_jit_reclaim_epoch.load(std::memory_order_acquire);
+  if (FailedEpochSuppressed(failed_slot.load(std::memory_order_relaxed),
+                            epoch_before)) {
+    return nullptr;
+  }
+  try {
+    InitializeLlvm();
+    const auto t0 = compile_ms != nullptr ? Clock::now() : Clock::time_point{};
+    CompiledSlotResult<FnPtr> res = compile_fn();
+    if (!res.fn || !res.handle) {
+      failed_slot.store(res.permanent_error ? UINT64_MAX : epoch_before,
+                        std::memory_order_release);
+      return nullptr;
+    }
+    CompiledModPtr pin = res.charged_bytes > 0 ? res.handle : nullptr;
+    jit_slot = std::move(res.handle);
+    fn_slot.store(res.fn, std::memory_order_release);
+    failed_slot.store(0, std::memory_order_release);
+    if (compile_ms != nullptr) {
+      compile_ms->store(
+          compile_ms->load(std::memory_order_relaxed) + ElapsedMs(t0),
+          std::memory_order_relaxed);
+    }
+    lk.unlock();
+    ChargeCompiledHandle(cache, cache_key, owner, pin, res.charged_bytes);
+    return res.fn;
+  } catch (...) {
+    failed_slot.store(UINT64_MAX, std::memory_order_release);
+    return nullptr;
+  }
+}
+enum class AsyncScheduleStatus : uint8_t {
+  kBlocked,
+  kReady,
+  kInFlight,
+  kSubmitted,
+  kSubmitFailed,
+};
+template <typename FnPtr, typename Owner, typename RunFn>
+inline AsyncScheduleStatus TryScheduleAsyncSlot(
+    std::atomic<FnPtr>& fn_slot, std::atomic<uint64_t>& failed_slot,
+    std::atomic<bool>& in_flight_slot, const std::weak_ptr<Owner>& weak,
+    bool check_exiting, RunFn&& run_fn,
+    uint64_t* out_epoch = nullptr) noexcept {
+  if (check_exiting && IsJitProcessExiting()) {
+    return AsyncScheduleStatus::kBlocked;
+  }
+  if (fn_slot.load(std::memory_order_acquire) != nullptr) {
+    return AsyncScheduleStatus::kReady;
+  }
+  const uint64_t epoch = g_jit_reclaim_epoch.load(std::memory_order_acquire);
+  SetOpt(out_epoch, epoch);
+  if (FailedEpochSuppressed(failed_slot.load(std::memory_order_acquire),
+                            epoch) ||
+      !HasJitCompileBudget() || IsStatementCanceledOrExpired()) {
+    return AsyncScheduleStatus::kBlocked;
+  }
+  if (in_flight_slot.exchange(true, std::memory_order_acq_rel)) {
+    return AsyncScheduleStatus::kInFlight;
+  }
+  if (fn_slot.load(std::memory_order_acquire) != nullptr) {
+    in_flight_slot.store(false, std::memory_order_release);
+    return AsyncScheduleStatus::kReady;
+  }
+  shared_ptr<Owner> self = weak.lock();
+  if (!self) {
+    in_flight_slot.store(false, std::memory_order_release);
+    return AsyncScheduleStatus::kBlocked;
+  }
+  bool submitted = false;
+  try {
+    submitted =
+        SubmitAsyncJitTask([self = std::move(self), &in_flight_slot,
+                            run = std::forward<RunFn>(run_fn)]() noexcept {
+          if (!IsJitProcessExiting()) run(*self);
+          in_flight_slot.store(false, std::memory_order_release);
+        });
+  } catch (...) {
+    submitted = false;
+  }
+  if (submitted) {
+    RecordAsyncTierSubmit();
+    return AsyncScheduleStatus::kSubmitted;
+  }
+  in_flight_slot.store(false, std::memory_order_release);
+  return AsyncScheduleStatus::kSubmitFailed;
+}
 
 Int64KernelCache& Int64KernelsCache();
 HotStageCache& HotStageCacheInst();
@@ -1917,51 +2109,40 @@ class LazyKernelFamily {
       const uint16_t key = Key(tier_opt, kernel);
       const uint32_t bit = 1U << kernel;
       if (CompiledModPtr hit = cache_.Lookup(key)) return hit;
-      if ((failed_[tier_opt].load(std::memory_order_acquire) & bit) != 0U) {
-        return nullptr;
-      }
-      const auto& mem_budget = ProcessMemoryBudget::Global();
-      const size_t col_limit = mem_budget.ColumnarPoolLimit();
-      if ((col_limit != 0 &&
-           col_limit < jit_detail::JitCacheRegistry::kMinGlobalBudgetBytes) ||
-          (mem_budget.Limit() != 0 &&
-           mem_budget.Limit() <
-               jit_detail::JitCacheRegistry::kMinGlobalBudgetBytes)) {
+      if ((failed_[tier_opt].load(std::memory_order_acquire) & bit) != 0U ||
+          !HasJitCompileBudget()) {
         return nullptr;
       }
       auto compile = [this, key, tier_opt, bit, kernel,
                       tier]() -> CompiledModPtr {
-        if (jit_detail::IsJitProcessExiting()) return nullptr;
+        if (IsJitProcessExiting()) return nullptr;
         auto h = cache_.GetOrCompile(
             key, [this, kernel, tier] { return emit_(kernel, tier); },
-            [](const CompiledModPtr& m) noexcept {
-              return m ? m->ChargedBytes() : size_t{0};
-            });
+            kChargedBytesOf);
         if (!h || h->Lookup<void*>(syms_[kernel]) == nullptr) {
-          if (!jit_detail::IsJitProcessExiting()) {
+          if (!IsJitProcessExiting()) {
             failed_[tier_opt].fetch_or(bit, std::memory_order_acq_rel);
           }
           return nullptr;
         }
         return h;
       };
-      if (!jit_detail::CanRunAsyncJit()) return compile();
+      if (!CanRunAsyncJit()) return compile();
       if (!allow_async_compile) return nullptr;
       if ((inflight_[tier_opt].fetch_or(bit, std::memory_order_acq_rel) &
            bit) == 0U) {
-        const bool ok = jit_detail::SubmitAsyncJitTask(
-            [this, compile, tier_opt, bit]() noexcept {
+        const bool ok =
+            SubmitAsyncJitTask([this, compile, tier_opt, bit]() noexcept {
               try {
-                if (!jit_detail::IsJitProcessExiting()) (void)compile();
+                if (!IsJitProcessExiting()) (void)compile();
               } catch (...) {
               }
               inflight_[tier_opt].fetch_and(~bit, std::memory_order_acq_rel);
             });
         if (!ok) {
           inflight_[tier_opt].fetch_and(~bit, std::memory_order_acq_rel);
-        } else if (auto* submits = ThreadStatementAsyncTierSubmits();
-                   submits != nullptr) {
-          submits->fetch_add(1, std::memory_order_relaxed);
+        } else {
+          RecordAsyncTierSubmit();
         }
       }
       return nullptr;

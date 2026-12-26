@@ -48,68 +48,48 @@ struct HtInsertBuildDesc {
   uint64_t dedup{0};
   uint64_t* out_meta{nullptr};  // [occupied, dup_0_or_1, deferred_head]
 };
-struct HtTupleU128Desc {
+struct HtTupleCommonDesc {
   uint64_t mode{0};
   const uint32_t* heads{nullptr};
   const uint32_t* next{nullptr};
   const uint16_t* salt{nullptr};
   const uint8_t* const* build_ptrs{nullptr};
   uint64_t mask{0};
+  const uint32_t* sel{nullptr};
+  uint64_t begin{0};
+  uint64_t end{0};
+  uint32_t* out_probe{nullptr};
+  uint32_t* out_build{nullptr};
+  uint32_t* out_cont_probe{nullptr};
+  uint32_t* out_cont_next{nullptr};
+  uint64_t* out_cont_count{nullptr};
+};
+struct HtTupleU128Desc {
+  HtTupleCommonDesc c{};
   uint64_t off0{0};
   uint64_t off1{0};
   const int64_t* col0{nullptr};
   const uint64_t* null0{nullptr};
   const int64_t* col1{nullptr};
   const uint64_t* null1{nullptr};
-  const uint32_t* sel{nullptr};
-  uint64_t begin{0};
-  uint64_t end{0};
-  uint32_t* out_probe{nullptr};
-  uint32_t* out_build{nullptr};
-  uint32_t* out_cont_probe{nullptr};
-  uint32_t* out_cont_next{nullptr};
-  uint64_t* out_cont_count{nullptr};
 };
 struct HtTupleMultiInt64Desc {
-  uint64_t mode{0};
-  const uint32_t* heads{nullptr};
-  const uint32_t* next{nullptr};
-  const uint16_t* salt{nullptr};
-  const uint8_t* const* build_ptrs{nullptr};
-  uint64_t mask{0};
+  HtTupleCommonDesc c{};
   uint64_t num_keys{0};
   const uint32_t* build_offsets{nullptr};
   const int64_t* const* cols{nullptr};
   const uint64_t* const* nulls{nullptr};
-  const uint32_t* sel{nullptr};
-  uint64_t begin{0};
-  uint64_t end{0};
   uint64_t* scratch{nullptr};
-  uint32_t* out_probe{nullptr};
-  uint32_t* out_build{nullptr};
-  uint32_t* out_cont_probe{nullptr};
-  uint32_t* out_cont_next{nullptr};
-  uint64_t* out_cont_count{nullptr};
 };
 struct HtTupleCompositeDesc {
-  uint64_t mode{0};
-  const uint32_t* heads{nullptr};
-  const uint32_t* next{nullptr};
-  const uint16_t* salt{nullptr};
-  const uint8_t* const* build_ptrs{nullptr};
-  uint64_t mask{0};
+  HtTupleCommonDesc c{};
   uint64_t num_keys{0};
   const JitHtProbeStage::CompositeKeyCol* key_cols{nullptr};
-  const uint32_t* sel{nullptr};
-  uint64_t begin{0};
-  uint64_t end{0};
   uint64_t* scratch{nullptr};
-  uint32_t* out_probe{nullptr};
-  uint32_t* out_build{nullptr};
-  uint32_t* out_cont_probe{nullptr};
-  uint32_t* out_cont_next{nullptr};
-  uint64_t* out_cont_count{nullptr};
 };
+static_assert(offsetof(HtTupleU128Desc, c) == 0 &&
+              offsetof(HtTupleMultiInt64Desc, c) == 0 &&
+              offsetof(HtTupleCompositeDesc, c) == 0);
 }  // namespace
 
 #ifdef TINYLAMB_HAS_LLVM
@@ -742,6 +722,8 @@ bool CodegenBuilder::EmitHtProbeCompositeStage(
   // hoist cold chain/emit pointer loads into entry and copy them to `(%rsp)`.
   LFn* fn = OpenDescFn(u.i64, fn_name, 0U, tier);
   Val* darg = fn->getArg(0);
+  using CDesc = HtTupleCommonDesc;
+  auto f = [&](auto CDesc::* m) { return DescField(darg, m); };
   auto fu = [&](auto HtTupleU128Desc::* m) { return DescField(darg, m); };
   auto fm = [&](auto HtTupleMultiInt64Desc::* m) { return DescField(darg, m); };
   auto fc = [&](auto HtTupleCompositeDesc::* m) { return DescField(darg, m); };
@@ -752,73 +734,26 @@ bool CodegenBuilder::EmitHtProbeCompositeStage(
     dst.push_back(v);
     return v;
   };
-  auto load_ocp = [&] {
-    return is_u128    ? fu(&HtTupleU128Desc::out_cont_probe)
-           : is_multi ? fm(&HtTupleMultiInt64Desc::out_cont_probe)
-                      : fc(&HtTupleCompositeDesc::out_cont_probe);
-  };
-  auto load_ocn = [&] {
-    return is_u128    ? fu(&HtTupleU128Desc::out_cont_next)
-           : is_multi ? fm(&HtTupleMultiInt64Desc::out_cont_next)
-                      : fc(&HtTupleCompositeDesc::out_cont_next);
-  };
-  auto load_occ = [&] {
-    return is_u128    ? fu(&HtTupleU128Desc::out_cont_count)
-           : is_multi ? fm(&HtTupleMultiInt64Desc::out_cont_count)
-                      : fc(&HtTupleCompositeDesc::out_cont_count);
-  };
-  auto load_mode = [&] {
-    return is_u128    ? fu(&HtTupleU128Desc::mode)
-           : is_multi ? fm(&HtTupleMultiInt64Desc::mode)
-                      : fc(&HtTupleCompositeDesc::mode);
-  };
-  auto load_next = [&] {
-    return track(is_u128    ? fu(&HtTupleU128Desc::next)
-                 : is_multi ? fm(&HtTupleMultiInt64Desc::next)
-                            : fc(&HtTupleCompositeDesc::next),
-                 next_bases);
-  };
-  auto load_salt = [&] {
-    return track(is_u128    ? fu(&HtTupleU128Desc::salt)
-                 : is_multi ? fm(&HtTupleMultiInt64Desc::salt)
-                            : fc(&HtTupleCompositeDesc::salt),
-                 salt_bases);
-  };
-  auto load_bptrs = [&] {
-    return track(is_u128    ? fu(&HtTupleU128Desc::build_ptrs)
-                 : is_multi ? fm(&HtTupleMultiInt64Desc::build_ptrs)
-                            : fc(&HtTupleCompositeDesc::build_ptrs),
-                 bptrs_bases);
-  };
+  auto load_ocp = [&] { return f(&CDesc::out_cont_probe); };
+  auto load_ocn = [&] { return f(&CDesc::out_cont_next); };
+  auto load_occ = [&] { return f(&CDesc::out_cont_count); };
+  auto load_mode = [&] { return f(&CDesc::mode); };
+  auto load_next = [&] { return track(f(&CDesc::next), next_bases); };
+  auto load_salt = [&] { return track(f(&CDesc::salt), salt_bases); };
+  auto load_bptrs = [&] { return track(f(&CDesc::build_ptrs), bptrs_bases); };
   auto load_out_probe = [&] {
-    return track(is_u128    ? fu(&HtTupleU128Desc::out_probe)
-                 : is_multi ? fm(&HtTupleMultiInt64Desc::out_probe)
-                            : fc(&HtTupleCompositeDesc::out_probe),
-                 out_probe_bases);
+    return track(f(&CDesc::out_probe), out_probe_bases);
   };
   auto load_out_build = [&] {
-    return track(is_u128    ? fu(&HtTupleU128Desc::out_build)
-                 : is_multi ? fm(&HtTupleMultiInt64Desc::out_build)
-                            : fc(&HtTupleCompositeDesc::out_build),
-                 out_build_bases);
+    return track(f(&CDesc::out_build), out_build_bases);
   };
 
   Val* mode = load_mode();
-  Val* heads = is_u128    ? fu(&HtTupleU128Desc::heads)
-               : is_multi ? fm(&HtTupleMultiInt64Desc::heads)
-                          : fc(&HtTupleCompositeDesc::heads);
-  Val* mask = is_u128    ? fu(&HtTupleU128Desc::mask)
-              : is_multi ? fm(&HtTupleMultiInt64Desc::mask)
-                         : fc(&HtTupleCompositeDesc::mask);
-  Val* sel = is_u128    ? fu(&HtTupleU128Desc::sel)
-             : is_multi ? fm(&HtTupleMultiInt64Desc::sel)
-                        : fc(&HtTupleCompositeDesc::sel);
-  Val* begin = is_u128    ? fu(&HtTupleU128Desc::begin)
-               : is_multi ? fm(&HtTupleMultiInt64Desc::begin)
-                          : fc(&HtTupleCompositeDesc::begin);
-  Val* end = is_u128    ? fu(&HtTupleU128Desc::end)
-             : is_multi ? fm(&HtTupleMultiInt64Desc::end)
-                        : fc(&HtTupleCompositeDesc::end);
+  Val* heads = f(&CDesc::heads);
+  Val* mask = f(&CDesc::mask);
+  Val* sel = f(&CDesc::sel);
+  Val* begin = f(&CDesc::begin);
+  Val* end = f(&CDesc::end);
 
   Val* null0 = is_u128 ? fu(&HtTupleU128Desc::null0) : nullptr;
   Val* null1 = is_u128 ? fu(&HtTupleU128Desc::null1) : nullptr;
@@ -1402,20 +1337,95 @@ std::optional<JitHtProbeStage> JitHtProbeStage::Acquire(Kernel, bool) noexcept {
 }
 #endif
 
+namespace {
+#ifdef TINYLAMB_HAS_LLVM
+template <typename Pin, typename Desc>
+bool TryRunProbeDesc(void* fn, bool match, const Pin& pin, size_t rows,
+                     const Desc& desc, size_t* out,
+                     const uint64_t* ccnt = nullptr,
+                     size_t* out_cont_count = nullptr) noexcept {
+  if (fn == nullptr || !match) return false;
+  pin->RecordExecution(rows);
+  const size_t n =
+      static_cast<size_t>(CallJit(reinterpret_cast<DescRetFn>(fn), &desc));
+  SetOpt(out, n);
+  if (ccnt != nullptr) SetOpt(out_cont_count, static_cast<size_t>(*ccnt));
+  return true;
+}
+#endif
+enum class CompositeKeyStatus : uint8_t { kOk, kNull, kMiss, kCorrupt };
+uint64_t LoadUnalignedU64(const uint8_t* p) noexcept {
+  uint64_t v = 0;
+  std::memcpy(&v, p, sizeof(v));
+  return v;
+}
+template <typename ExtractFn, typename EqFn>
+size_t RunCompositeProbeTierC0(const HtTupleCommonDesc& c,
+                               JitHtProbeStage::CompositeMode mode,
+                               size_t* out_cont_count, ExtractFn&& extract,
+                               EqFn&& eq_entry) noexcept {
+  constexpr uint32_t kNil32 = std::numeric_limits<uint32_t>::max();
+  using M = JitHtProbeStage::CompositeMode;
+  const bool is_pair = mode == M::kInner || mode == M::kProbeOuter;
+  size_t out_n = 0, cont_n = 0;
+  for (uint64_t r = c.begin; r < c.end; ++r) {
+    const uint32_t pr = c.sel != nullptr ? c.sel[r] : static_cast<uint32_t>(r);
+    CompositeKeyStatus st = (c.sel != nullptr && pr == kNullRowIndex)
+                                ? CompositeKeyStatus::kNull
+                                : CompositeKeyStatus::kOk;
+    uint64_t h = 0;
+    if (st == CompositeKeyStatus::kOk) {
+      st = extract(pr, &h);
+      if (st == CompositeKeyStatus::kCorrupt) return SIZE_MAX;
+    }
+    uint32_t match = kNil32;
+    if (st == CompositeKeyStatus::kOk) {
+      const uint16_t ws = HashSpec::Salt16(h);
+      for (uint32_t e = c.heads[h & c.mask]; e != kNil32; e = c.next[e]) {
+        if (c.salt[e] == ws && eq_entry(e)) {
+          match = e;
+          break;
+        }
+      }
+    }
+    const bool is_null = st == CompositeKeyStatus::kNull;
+    const bool found = match != kNil32;
+    const bool keep =
+        is_null ? (mode == M::kProbeOuter || mode == M::kAnti)
+                : (found ? (is_pair || mode == M::kSemi)
+                         : (mode == M::kProbeOuter || mode == M::kAnti ||
+                            mode == M::kNullAwareAnti));
+    if (!keep) continue;
+    c.out_probe[out_n] = static_cast<uint32_t>(r);
+    if (is_pair) {
+      c.out_build[out_n] = match;
+      if (found && c.out_cont_probe != nullptr && c.next[match] != kNil32) {
+        c.out_cont_probe[cont_n] = static_cast<uint32_t>(r);
+        c.out_cont_next[cont_n] = c.next[match];
+        ++cont_n;
+      }
+    }
+    ++out_n;
+  }
+  SetOpt(out_cont_count, cont_n);
+  return out_n;
+}
+}  // namespace
+
 void JitHtProbeStage::ProbeHeads(const FlatAoS16Slot* slots, size_t mask,
                                  const int64_t* keys, size_t count,
                                  size_t* out_heads) const noexcept {
   if (count == 0) return;
 #ifdef TINYLAMB_HAS_LLVM
-  if (fn_ != nullptr && kernel_ == Kernel::kFlatHeads) {
-    pin_->RecordExecution(count);
-    static_assert(sizeof(size_t) == sizeof(uint64_t));
-    const HtProbeDesc desc{.table = slots,
-                           .param0 = mask,
-                           .keys = keys,
-                           .end = count,
-                           .out_heads = reinterpret_cast<uint64_t*>(out_heads)};
-    CallJit(reinterpret_cast<DescRetFn>(fn_), &desc);
+  static_assert(sizeof(size_t) == sizeof(uint64_t));
+  if (TryRunProbeDesc(
+          fn_, kernel_ == Kernel::kFlatHeads, pin_, count,
+          HtProbeDesc{.table = slots,
+                      .param0 = mask,
+                      .keys = keys,
+                      .end = count,
+                      .out_heads = reinterpret_cast<uint64_t*>(out_heads)},
+          nullptr)) {
     return;
   }
 #endif
@@ -1429,17 +1439,18 @@ size_t JitHtProbeStage::ProbePairs(const FlatAoS16Slot* slots, size_t mask,
                                    uint32_t* out_build) const noexcept {
   if (count == 0) return 0;
 #ifdef TINYLAMB_HAS_LLVM
-  if (fn_ != nullptr && kernel_ == Kernel::kFlatPairs) {
-    pin_->RecordExecution(count);
-    const HtProbeDesc desc{.table = slots,
-                           .param0 = mask,
-                           .entries = entries,
-                           .keys = keys,
-                           .begin = begin,
-                           .end = begin + count,
-                           .out_probe = out_probe,
-                           .out_build = out_build};
-    return CallJit(reinterpret_cast<DescRetFn>(fn_), &desc);
+  size_t n = 0;
+  if (TryRunProbeDesc(fn_, kernel_ == Kernel::kFlatPairs, pin_, count,
+                      HtProbeDesc{.table = slots,
+                                  .param0 = mask,
+                                  .entries = entries,
+                                  .keys = keys,
+                                  .begin = begin,
+                                  .end = begin + count,
+                                  .out_probe = out_probe,
+                                  .out_build = out_build},
+                      &n)) {
+    return n;
   }
 #endif
   return ProbeFlatAoS16PairsTierC0(slots, mask, keys, begin, count, entries,
@@ -1452,27 +1463,25 @@ size_t JitHtProbeStage::ProbeFirstHitExpand(
     uint32_t* out_build, uint32_t* out_cont_probe, uint64_t* out_cont_next,
     size_t* out_cont_count) const noexcept {
   if (count == 0) {
-    if (out_cont_count != nullptr) *out_cont_count = 0;
+    SetOpt(out_cont_count, size_t{0});
     return 0;
   }
 #ifdef TINYLAMB_HAS_LLVM
-  if (fn_ != nullptr && kernel_ == Kernel::kFlatFirstHit) {
-    pin_->RecordExecution(count);
-    uint64_t ccnt = 0;
-    const HtProbeDesc desc{.table = slots,
-                           .param0 = mask,
-                           .entries = entries,
-                           .keys = keys,
-                           .begin = begin,
-                           .end = begin + count,
-                           .out_probe = out_probe,
-                           .out_build = out_build,
-                           .out_cont_probe = out_cont_probe,
-                           .out_cont_next = out_cont_next,
-                           .out_cont_count = &ccnt};
-    const size_t n =
-        static_cast<size_t>(CallJit(reinterpret_cast<DescRetFn>(fn_), &desc));
-    if (out_cont_count != nullptr) *out_cont_count = static_cast<size_t>(ccnt);
+  uint64_t ccnt = 0;
+  size_t n = 0;
+  if (TryRunProbeDesc(fn_, kernel_ == Kernel::kFlatFirstHit, pin_, count,
+                      HtProbeDesc{.table = slots,
+                                  .param0 = mask,
+                                  .entries = entries,
+                                  .keys = keys,
+                                  .begin = begin,
+                                  .end = begin + count,
+                                  .out_probe = out_probe,
+                                  .out_build = out_build,
+                                  .out_cont_probe = out_cont_probe,
+                                  .out_cont_next = out_cont_next,
+                                  .out_cont_count = &ccnt},
+                      &n, &ccnt, out_cont_count)) {
     return n;
   }
 #endif
@@ -1488,28 +1497,26 @@ size_t JitHtProbeStage::ProbeDirectArrayPairs(
     uint32_t* out_cont_probe, uint64_t* out_cont_next,
     size_t* out_cont_count) const noexcept {
   if (count == 0) {
-    if (out_cont_count != nullptr) *out_cont_count = 0;
+    SetOpt(out_cont_count, size_t{0});
     return 0;
   }
 #ifdef TINYLAMB_HAS_LLVM
-  if (fn_ != nullptr && kernel_ == Kernel::kDirectFirstHit) {
-    pin_->RecordExecution(count);
-    uint64_t ccnt = 0;
-    const HtProbeDesc desc{.table = heads,
-                           .param0 = static_cast<uint64_t>(min_key),
-                           .param1 = span_minus_1,
-                           .entries = entries,
-                           .keys = keys,
-                           .begin = begin,
-                           .end = begin + count,
-                           .out_probe = out_probe,
-                           .out_build = out_build,
-                           .out_cont_probe = out_cont_probe,
-                           .out_cont_next = out_cont_next,
-                           .out_cont_count = &ccnt};
-    const size_t n =
-        static_cast<size_t>(CallJit(reinterpret_cast<DescRetFn>(fn_), &desc));
-    if (out_cont_count != nullptr) *out_cont_count = static_cast<size_t>(ccnt);
+  uint64_t ccnt = 0;
+  size_t n = 0;
+  if (TryRunProbeDesc(fn_, kernel_ == Kernel::kDirectFirstHit, pin_, count,
+                      HtProbeDesc{.table = heads,
+                                  .param0 = static_cast<uint64_t>(min_key),
+                                  .param1 = span_minus_1,
+                                  .entries = entries,
+                                  .keys = keys,
+                                  .begin = begin,
+                                  .end = begin + count,
+                                  .out_probe = out_probe,
+                                  .out_build = out_build,
+                                  .out_cont_probe = out_cont_probe,
+                                  .out_cont_next = out_cont_next,
+                                  .out_cont_count = &ccnt},
+                      &n, &ccnt, out_cont_count)) {
     return n;
   }
 #endif
@@ -1525,18 +1532,18 @@ size_t JitHtProbeStage::ProbeBitset(const uint64_t* bits, int64_t min_key,
                                     uint32_t* out_probe) const noexcept {
   if (count == 0) return 0;
 #ifdef TINYLAMB_HAS_LLVM
-  if (fn_ != nullptr && kernel_ == Kernel::kBitset) {
-    pin_->RecordExecution(count);
-    const HtProbeDesc desc{.table = bits,
-                           .param0 = static_cast<uint64_t>(min_key),
-                           .param1 = span_minus_1,
-                           .keys = keys,
-                           .begin = begin,
-                           .end = begin + count,
-                           .invert_anti = invert_anti,
-                           .out_probe = out_probe};
-    return static_cast<size_t>(
-        CallJit(reinterpret_cast<DescRetFn>(fn_), &desc));
+  size_t n = 0;
+  if (TryRunProbeDesc(fn_, kernel_ == Kernel::kBitset, pin_, count,
+                      HtProbeDesc{.table = bits,
+                                  .param0 = static_cast<uint64_t>(min_key),
+                                  .param1 = span_minus_1,
+                                  .keys = keys,
+                                  .begin = begin,
+                                  .end = begin + count,
+                                  .invert_anti = invert_anti,
+                                  .out_probe = out_probe},
+                      &n)) {
+    return n;
   }
 #endif
   return ProbeBitsetTierC0(bits, min_key, span_minus_1, keys, begin, count,
@@ -1548,17 +1555,17 @@ size_t JitHtProbeStage::ProbeSingletonPairs(
     size_t count, uint32_t* out_probe, uint32_t* out_build) const noexcept {
   if (count == 0) return 0;
 #ifdef TINYLAMB_HAS_LLVM
-  if (fn_ != nullptr && kernel_ == Kernel::kSingleton) {
-    pin_->RecordExecution(count);
-    const HtProbeDesc desc{.param0 = static_cast<uint64_t>(skey),
-                           .param1 = srow,
-                           .keys = keys,
-                           .begin = begin,
-                           .end = begin + count,
-                           .out_probe = out_probe,
-                           .out_build = out_build};
-    return static_cast<size_t>(
-        CallJit(reinterpret_cast<DescRetFn>(fn_), &desc));
+  size_t n = 0;
+  if (TryRunProbeDesc(fn_, kernel_ == Kernel::kSingleton, pin_, count,
+                      HtProbeDesc{.param0 = static_cast<uint64_t>(skey),
+                                  .param1 = srow,
+                                  .keys = keys,
+                                  .begin = begin,
+                                  .end = begin + count,
+                                  .out_probe = out_probe,
+                                  .out_build = out_build},
+                      &n)) {
+    return n;
   }
 #endif
   return ProbeSingletonPairsTierC0(skey, srow, keys, begin, count, out_probe,
@@ -1571,16 +1578,16 @@ void JitHtProbeStage::ProbeSwiss16Heads(const uint8_t* ctrl,
                                         size_t* out_heads) const noexcept {
   if (count == 0) return;
 #ifdef TINYLAMB_HAS_LLVM
-  if (fn_ != nullptr && kernel_ == Kernel::kSwiss16 && mask >= 15U) {
-    pin_->RecordExecution(count);
-    static_assert(sizeof(size_t) == sizeof(uint64_t));
-    const HtProbeDesc desc{.table = ctrl,
-                           .param0 = mask,
-                           .swiss_slots = slots,
-                           .keys = keys,
-                           .end = count,
-                           .out_heads = reinterpret_cast<uint64_t*>(out_heads)};
-    CallJit(reinterpret_cast<DescRetFn>(fn_), &desc);
+  static_assert(sizeof(size_t) == sizeof(uint64_t));
+  if (TryRunProbeDesc(
+          fn_, kernel_ == Kernel::kSwiss16 && mask >= 15U, pin_, count,
+          HtProbeDesc{.table = ctrl,
+                      .param0 = mask,
+                      .swiss_slots = slots,
+                      .keys = keys,
+                      .end = count,
+                      .out_heads = reinterpret_cast<uint64_t*>(out_heads)},
+          nullptr)) {
     return;
   }
 #endif
@@ -1593,30 +1600,22 @@ void JitHtProbeStage::InsertBuildFlatAoS16(
     bool dedup, size_t* out_occupied, bool* out_duplicate,
     size_t* out_deferred_head) const noexcept {
   if (begin >= end) {
-    if (out_occupied != nullptr) *out_occupied = 0;
-    if (out_duplicate != nullptr) *out_duplicate = false;
-    if (out_deferred_head != nullptr) *out_deferred_head = SIZE_MAX;
+    SetOpt(out_occupied, size_t{0});
+    SetOpt(out_duplicate, false);
+    SetOpt(out_deferred_head, SIZE_MAX);
     return;
   }
 #ifdef TINYLAMB_HAS_LLVM
   if (fn_ != nullptr && kernel_ == Kernel::kInsertBuildFlat16) {
     pin_->RecordExecution(end - begin);
     std::array<uint64_t, 3> meta{0, 0, SIZE_MAX};
-    const HtInsertBuildDesc desc{slots,
-                                 static_cast<uint64_t>(mask),
-                                 entries,
-                                 flat_keys,
-                                 static_cast<uint64_t>(begin),
-                                 static_cast<uint64_t>(end),
-                                 static_cast<uint64_t>(limit),
-                                 dedup ? uint64_t{1} : uint64_t{0},
+    const HtInsertBuildDesc desc{slots,      mask, entries, flat_keys,
+                                 begin,      end,  limit,   dedup ? 1ULL : 0ULL,
                                  meta.data()};
     CallJit(reinterpret_cast<DescVoidFn>(fn_), &desc);
-    if (out_occupied != nullptr) *out_occupied = static_cast<size_t>(meta[0]);
-    if (out_duplicate != nullptr) *out_duplicate = (meta[1] != 0U);
-    if (out_deferred_head != nullptr) {
-      *out_deferred_head = static_cast<size_t>(meta[2]);
-    }
+    SetOpt(out_occupied, static_cast<size_t>(meta[0]));
+    SetOpt(out_duplicate, meta[1] != 0U);
+    SetOpt(out_deferred_head, static_cast<size_t>(meta[2]));
     return;
   }
 #endif
@@ -1634,58 +1633,30 @@ size_t JitHtProbeStage::ProbeStarStep(
   if (count == 0) return 0;
 #ifdef TINYLAMB_HAS_LLVM
   const auto want_kernel = StarStepKernel(layout);
-  if (fn_ != nullptr && want_kernel && kernel_ == *want_kernel &&
-      count <= 65536U) {
-    pin_->RecordExecution(count);
-    const HtProbeDesc desc{.table = table_ptr,
-                           .param0 = param0,
-                           .param1 = param1,
-                           .entries = entries,
-                           .keys = keys,
-                           .key_nulls = key_nulls,
-                           .key_row_map = key_row_map,
-                           .active_in = active_in,
-                           .end = count,
-                           .invert_anti = invert_anti,
-                           .out_probe = out_surv_pos,
-                           .out_build = out_build_row};
-    return static_cast<size_t>(
-        CallJit(reinterpret_cast<DescRetFn>(fn_), &desc));
+  size_t n = 0;
+  if (TryRunProbeDesc(fn_,
+                      want_kernel && kernel_ == *want_kernel && count <= 65536U,
+                      pin_, count,
+                      HtProbeDesc{.table = table_ptr,
+                                  .param0 = param0,
+                                  .param1 = param1,
+                                  .entries = entries,
+                                  .keys = keys,
+                                  .key_nulls = key_nulls,
+                                  .key_row_map = key_row_map,
+                                  .active_in = active_in,
+                                  .end = count,
+                                  .invert_anti = invert_anti,
+                                  .out_probe = out_surv_pos,
+                                  .out_build = out_build_row},
+                      &n)) {
+    return n;
   }
 #endif
   return ProbeStarStepTierC0(layout, table_ptr, param0, param1, entries, keys,
                              key_nulls, key_row_map, active_in, count,
                              invert_anti, out_surv_pos, out_build_row);
 }
-
-namespace {
-size_t EmitCompositeMatch(JitHtProbeStage::CompositeMode mode, uint32_t r,
-                          bool is_null, uint32_t match, const uint32_t* next,
-                          uint32_t* out_probe, uint32_t* out_build,
-                          uint32_t* out_cont_probe, uint32_t* out_cont_next,
-                          size_t& out_n, size_t& cont_n) noexcept {
-  constexpr uint32_t kNil32 = std::numeric_limits<uint32_t>::max();
-  using M = JitHtProbeStage::CompositeMode;
-  const bool found = match != kNil32;
-  const bool is_pair = mode == M::kInner || mode == M::kProbeOuter;
-  const bool keep =
-      is_null ? (mode == M::kProbeOuter || mode == M::kAnti)
-              : (found ? (is_pair || mode == M::kSemi)
-                       : (mode == M::kProbeOuter || mode == M::kAnti ||
-                          mode == M::kNullAwareAnti));
-  if (!keep) return out_n;
-  out_probe[out_n] = r;
-  if (is_pair) {
-    out_build[out_n] = match;
-    if (found && out_cont_probe != nullptr && next[match] != kNil32) {
-      out_cont_probe[cont_n] = r;
-      out_cont_next[cont_n] = next[match];
-      ++cont_n;
-    }
-  }
-  return ++out_n;
-}
-}  // namespace
 
 size_t JitHtProbeStage::ProbeTupleU128(
     CompositeMode mode, const uint32_t* heads, const uint32_t* next,
@@ -1696,74 +1667,48 @@ size_t JitHtProbeStage::ProbeTupleU128(
     uint32_t* out_cont_probe, uint32_t* out_cont_next,
     size_t* out_cont_count) const noexcept {
   if (count == 0) {
-    if (out_cont_count != nullptr) *out_cont_count = 0;
+    SetOpt(out_cont_count, size_t{0});
     return 0;
   }
+  uint64_t ccnt = 0;
+  const HtTupleCommonDesc c{static_cast<uint64_t>(mode),
+                            heads,
+                            next,
+                            salt,
+                            build_ptrs,
+                            mask,
+                            sel,
+                            begin,
+                            begin + count,
+                            out_probe,
+                            out_build,
+                            out_cont_probe,
+                            out_cont_next,
+                            &ccnt};
 #ifdef TINYLAMB_HAS_LLVM
-  if (fn_ != nullptr && kernel_ == Kernel::kTupleU128) {
-    pin_->RecordExecution(count);
-    uint64_t ccnt = 0;
-    const HtTupleU128Desc desc{.mode = static_cast<uint64_t>(mode),
-                               .heads = heads,
-                               .next = next,
-                               .salt = salt,
-                               .build_ptrs = build_ptrs,
-                               .mask = mask,
-                               .off0 = off0,
-                               .off1 = off1,
-                               .col0 = col0,
-                               .null0 = null0,
-                               .col1 = col1,
-                               .null1 = null1,
-                               .sel = sel,
-                               .begin = begin,
-                               .end = begin + count,
-                               .out_probe = out_probe,
-                               .out_build = out_build,
-                               .out_cont_probe = out_cont_probe,
-                               .out_cont_next = out_cont_next,
-                               .out_cont_count = &ccnt};
-    const size_t n =
-        static_cast<size_t>(CallJit(reinterpret_cast<DescRetFn>(fn_), &desc));
-    if (out_cont_count != nullptr) *out_cont_count = static_cast<size_t>(ccnt);
+  size_t n = 0;
+  if (TryRunProbeDesc(fn_, kernel_ == Kernel::kTupleU128, pin_, count,
+                      HtTupleU128Desc{c, off0, off1, col0, null0, col1, null1},
+                      &n, &ccnt, out_cont_count)) {
     return n;
   }
 #endif
-  constexpr uint32_t kNil32 = std::numeric_limits<uint32_t>::max();
-  auto bit = [](const uint64_t* bm, size_t i) noexcept {
-    return bm != nullptr && ((bm[i >> 6U] >> (i & 63U)) & 1ULL) != 0ULL;
-  };
-  size_t out_n = 0;
-  size_t cont_n = 0;
-  for (size_t r = begin; r < begin + count; ++r) {
-    const uint32_t pr = sel != nullptr ? sel[r] : static_cast<uint32_t>(r);
-    const bool is_null = (sel != nullptr && pr == kNullRowIndex) ||
-                         bit(null0, pr) || bit(null1, pr);
-    uint32_t match = kNil32;
-    if (!is_null) {
-      const uint64_t k0 = static_cast<uint64_t>(col0[pr]);
-      const uint64_t k1 = static_cast<uint64_t>(col1[pr]);
-      const uint64_t h = HashCombine64(HashInt64(static_cast<int64_t>(k0)),
-                                       HashInt64(static_cast<int64_t>(k1)));
-      const uint16_t ws = HashSpec::Salt16(h);
-      for (uint32_t e = heads[h & mask]; e != kNil32; e = next[e]) {
-        if (salt[e] != ws) continue;
-        uint64_t b0 = 0;
-        uint64_t b1 = 0;
-        std::memcpy(&b0, build_ptrs[e] + off0, sizeof(b0));
-        std::memcpy(&b1, build_ptrs[e] + off1, sizeof(b1));
-        if (((k0 ^ b0) | (k1 ^ b1)) == 0ULL) {
-          match = e;
-          break;
+  uint64_t k0 = 0, k1 = 0;
+  return RunCompositeProbeTierC0(
+      c, mode, out_cont_count,
+      [&](uint32_t pr, uint64_t* h) noexcept {
+        if (BitmapBit(null0, pr) || BitmapBit(null1, pr)) {
+          return CompositeKeyStatus::kNull;
         }
-      }
-    }
-    EmitCompositeMatch(mode, static_cast<uint32_t>(r), is_null, match, next,
-                       out_probe, out_build, out_cont_probe, out_cont_next,
-                       out_n, cont_n);
-  }
-  if (out_cont_count != nullptr) *out_cont_count = cont_n;
-  return out_n;
+        k0 = static_cast<uint64_t>(col0[pr]);
+        k1 = static_cast<uint64_t>(col1[pr]);
+        *h = HashCombine64(HashInt64(col0[pr]), HashInt64(col1[pr]));
+        return CompositeKeyStatus::kOk;
+      },
+      [&](uint32_t e) noexcept {
+        return ((k0 ^ LoadUnalignedU64(build_ptrs[e] + off0)) |
+                (k1 ^ LoadUnalignedU64(build_ptrs[e] + off1))) == 0ULL;
+      });
 }
 
 size_t JitHtProbeStage::ProbeTupleMultiInt64(
@@ -1775,85 +1720,57 @@ size_t JitHtProbeStage::ProbeTupleMultiInt64(
     uint32_t* out_build, uint32_t* out_cont_probe, uint32_t* out_cont_next,
     size_t* out_cont_count) const noexcept {
   if (count == 0 || num_keys == 0 || num_keys > kMaxCompositeKeys) {
-    if (out_cont_count != nullptr) *out_cont_count = 0;
+    SetOpt(out_cont_count, size_t{0});
     return 0;
   }
   std::array<uint64_t, kMaxCompositeKeys> scratch{};
+  uint64_t ccnt = 0;
+  const HtTupleCommonDesc c{static_cast<uint64_t>(mode),
+                            heads,
+                            next,
+                            salt,
+                            build_ptrs,
+                            mask,
+                            sel,
+                            begin,
+                            begin + count,
+                            out_probe,
+                            out_build,
+                            out_cont_probe,
+                            out_cont_next,
+                            &ccnt};
 #ifdef TINYLAMB_HAS_LLVM
-  if (fn_ != nullptr && kernel_ == Kernel::kTupleMultiInt64) {
-    pin_->RecordExecution(count);
-    uint64_t ccnt = 0;
-    const HtTupleMultiInt64Desc desc{.mode = static_cast<uint64_t>(mode),
-                                     .heads = heads,
-                                     .next = next,
-                                     .salt = salt,
-                                     .build_ptrs = build_ptrs,
-                                     .mask = mask,
-                                     .num_keys = num_keys,
-                                     .build_offsets = build_offsets,
-                                     .cols = cols,
-                                     .nulls = nulls,
-                                     .sel = sel,
-                                     .begin = begin,
-                                     .end = begin + count,
-                                     .scratch = scratch.data(),
-                                     .out_probe = out_probe,
-                                     .out_build = out_build,
-                                     .out_cont_probe = out_cont_probe,
-                                     .out_cont_next = out_cont_next,
-                                     .out_cont_count = &ccnt};
-    const size_t n =
-        static_cast<size_t>(CallJit(reinterpret_cast<DescRetFn>(fn_), &desc));
-    if (out_cont_count != nullptr) *out_cont_count = static_cast<size_t>(ccnt);
+  size_t n = 0;
+  if (TryRunProbeDesc(fn_, kernel_ == Kernel::kTupleMultiInt64, pin_, count,
+                      HtTupleMultiInt64Desc{c, num_keys, build_offsets, cols,
+                                            nulls, scratch.data()},
+                      &n, &ccnt, out_cont_count)) {
     return n;
   }
 #endif
-  constexpr uint32_t kNil32 = std::numeric_limits<uint32_t>::max();
-  size_t out_n = 0;
-  size_t cont_n = 0;
-  for (size_t r = begin; r < begin + count; ++r) {
-    const uint32_t pr = sel != nullptr ? sel[r] : static_cast<uint32_t>(r);
-    bool is_null = sel != nullptr && pr == kNullRowIndex;
-    uint64_t h = 0;
-    if (!is_null) {
-      for (uint32_t k = 0; k < num_keys; ++k) {
-        const uint64_t* bm = nulls != nullptr ? nulls[k] : nullptr;
-        if (bm != nullptr && ((bm[pr >> 6U] >> (pr & 63U)) & 1ULL) != 0ULL) {
-          is_null = true;
-          break;
-        }
-        const int64_t v = cols[k][pr];
-        scratch[k] = static_cast<uint64_t>(v);
-        const uint64_t hk = HashInt64(v);
-        h = k == 0 ? hk : HashCombine64(h, hk);
-      }
-    }
-    uint32_t match = kNil32;
-    if (!is_null) {
-      const uint16_t ws = HashSpec::Salt16(h);
-      for (uint32_t e = heads[h & mask]; e != kNil32; e = next[e]) {
-        if (salt[e] != ws) continue;
-        bool eq = true;
+  return RunCompositeProbeTierC0(
+      c, mode, out_cont_count,
+      [&](uint32_t pr, uint64_t* h) noexcept {
         for (uint32_t k = 0; k < num_keys; ++k) {
-          uint64_t bv = 0;
-          std::memcpy(&bv, build_ptrs[e] + build_offsets[k], sizeof(bv));
-          if (bv != scratch[k]) {
-            eq = false;
-            break;
+          if (nulls != nullptr && BitmapBit(nulls[k], pr)) {
+            return CompositeKeyStatus::kNull;
+          }
+          const int64_t v = cols[k][pr];
+          scratch[k] = static_cast<uint64_t>(v);
+          const uint64_t hk = HashInt64(v);
+          *h = k == 0 ? hk : HashCombine64(*h, hk);
+        }
+        return CompositeKeyStatus::kOk;
+      },
+      [&](uint32_t e) noexcept {
+        for (uint32_t k = 0; k < num_keys; ++k) {
+          if (LoadUnalignedU64(build_ptrs[e] + build_offsets[k]) !=
+              scratch[k]) {
+            return false;
           }
         }
-        if (eq) {
-          match = e;
-          break;
-        }
-      }
-    }
-    EmitCompositeMatch(mode, static_cast<uint32_t>(r), is_null, match, next,
-                       out_probe, out_build, out_cont_probe, out_cont_next,
-                       out_n, cont_n);
-  }
-  if (out_cont_count != nullptr) *out_cont_count = cont_n;
-  return out_n;
+        return true;
+      });
 }
 
 size_t JitHtProbeStage::ProbeTupleComposite(
@@ -1864,7 +1781,7 @@ size_t JitHtProbeStage::ProbeTupleComposite(
     uint32_t* out_cont_probe, uint32_t* out_cont_next,
     size_t* out_cont_count) const noexcept {
   if (count == 0 || num_keys == 0 || num_keys > kMaxCompositeKeys) {
-    if (out_cont_count != nullptr) *out_cont_count = 0;
+    SetOpt(out_cont_count, size_t{0});
     return 0;
   }
   for (uint32_t k = 0; k < num_keys; ++k) {
@@ -1872,109 +1789,77 @@ size_t JitHtProbeStage::ProbeTupleComposite(
     if (cb != 1 && cb != 2 && cb != 4 && cb != 8) return SIZE_MAX;
   }
   std::array<uint64_t, kMaxCompositeKeys> scratch{};
+  uint64_t ccnt = 0;
+  const HtTupleCommonDesc c{static_cast<uint64_t>(mode),
+                            heads,
+                            next,
+                            salt,
+                            build_ptrs,
+                            mask,
+                            sel,
+                            begin,
+                            begin + count,
+                            out_probe,
+                            out_build,
+                            out_cont_probe,
+                            out_cont_next,
+                            &ccnt};
 #ifdef TINYLAMB_HAS_LLVM
-  if (fn_ != nullptr && kernel_ == Kernel::kTupleComposite) {
-    pin_->RecordExecution(count);
-    uint64_t ccnt = 0;
-    const HtTupleCompositeDesc desc{.mode = static_cast<uint64_t>(mode),
-                                    .heads = heads,
-                                    .next = next,
-                                    .salt = salt,
-                                    .build_ptrs = build_ptrs,
-                                    .mask = mask,
-                                    .num_keys = num_keys,
-                                    .key_cols = key_cols,
-                                    .sel = sel,
-                                    .begin = begin,
-                                    .end = begin + count,
-                                    .scratch = scratch.data(),
-                                    .out_probe = out_probe,
-                                    .out_build = out_build,
-                                    .out_cont_probe = out_cont_probe,
-                                    .out_cont_next = out_cont_next,
-                                    .out_cont_count = &ccnt};
-    const size_t n =
-        static_cast<size_t>(CallJit(reinterpret_cast<DescRetFn>(fn_), &desc));
-    if (out_cont_count != nullptr) *out_cont_count = static_cast<size_t>(ccnt);
+  size_t n = 0;
+  if (TryRunProbeDesc(
+          fn_, kernel_ == Kernel::kTupleComposite, pin_, count,
+          HtTupleCompositeDesc{c, num_keys, key_cols, scratch.data()}, &n,
+          &ccnt, out_cont_count)) {
     return n;
   }
 #endif
   constexpr uint32_t kNil32 = std::numeric_limits<uint32_t>::max();
-  size_t out_n = 0;
-  size_t cont_n = 0;
-  for (size_t r = begin; r < begin + count; ++r) {
-    const uint32_t pr = sel != nullptr ? sel[r] : static_cast<uint32_t>(r);
-    bool is_null = sel != nullptr && pr == kNullRowIndex;
-    bool is_miss = false;
-    uint64_t h = 0;
-    if (!is_null) {
-      for (uint32_t k = 0; k < num_keys; ++k) {
-        const CompositeKeyCol& c = key_cols[k];
-        if (c.null_bm != nullptr &&
-            ((c.null_bm[pr >> 6U] >> (pr & 63U)) & 1ULL) != 0ULL) {
-          is_null = true;
-          break;
-        }
-        uint64_t ev = 0;
-        uint64_t eh = 0;
-        if (c.code_bytes == 8) {
-          const int64_t v = static_cast<const int64_t*>(c.data)[pr];
-          ev = static_cast<uint64_t>(v);
-          eh = is_miss ? 0ULL : HashInt64(v);
-        } else {
-          const uint32_t raw =
-              c.code_bytes == 1
-                  ? static_cast<const uint8_t*>(c.data)[pr]
-                  : (c.code_bytes == 2
-                         ? static_cast<uint32_t>(
-                               static_cast<const uint16_t*>(c.data)[pr])
-                         : static_cast<const uint32_t*>(c.data)[pr]);
-          if (raw >= c.dict_size) return SIZE_MAX;
-          const uint32_t bcode = c.remap != nullptr ? c.remap[raw] : raw;
-          if (is_miss || bcode == kNil32) {
-            is_miss = true;
-            ev = kNil32;
-            eh = 0;
-          } else {
-            ev = bcode;
-            eh = c.dict_hashes[bcode];
-          }
-        }
-        scratch[k] = ev;
-        h = k == 0 ? eh : HashCombine64(h, eh);
-      }
-    }
-    uint32_t match = kNil32;
-    if (!is_null && !is_miss) {
-      const uint16_t ws = HashSpec::Salt16(h);
-      for (uint32_t e = heads[h & mask]; e != kNil32; e = next[e]) {
-        if (salt[e] != ws) continue;
-        bool eq = true;
+  return RunCompositeProbeTierC0(
+      c, mode, out_cont_count,
+      [&](uint32_t pr, uint64_t* h) noexcept {
+        bool is_miss = false;
         for (uint32_t k = 0; k < num_keys; ++k) {
-          const CompositeKeyCol& c = key_cols[k];
-          uint64_t bv = 0;
-          if (c.code_bytes == 8) {
-            std::memcpy(&bv, build_ptrs[e] + c.build_offset, sizeof(bv));
+          const CompositeKeyCol& col = key_cols[k];
+          if (BitmapBit(col.null_bm, pr)) return CompositeKeyStatus::kNull;
+          uint64_t ev = 0, eh = 0;
+          if (col.code_bytes == 8) {
+            const int64_t v = static_cast<const int64_t*>(col.data)[pr];
+            ev = static_cast<uint64_t>(v);
+            eh = is_miss ? 0ULL : HashInt64(v);
           } else {
-            bv = c.build_codes[e];
+            const uint32_t raw =
+                col.code_bytes == 1
+                    ? static_cast<const uint8_t*>(col.data)[pr]
+                    : (col.code_bytes == 2
+                           ? static_cast<uint32_t>(
+                                 static_cast<const uint16_t*>(col.data)[pr])
+                           : static_cast<const uint32_t*>(col.data)[pr]);
+            if (raw >= col.dict_size) return CompositeKeyStatus::kCorrupt;
+            const uint32_t bcode = col.remap != nullptr ? col.remap[raw] : raw;
+            if (is_miss || bcode == kNil32) {
+              is_miss = true;
+              ev = kNil32;
+            } else {
+              ev = bcode;
+              eh = col.dict_hashes[bcode];
+            }
           }
-          if (bv != scratch[k]) {
-            eq = false;
-            break;
-          }
+          scratch[k] = ev;
+          *h = k == 0 ? eh : HashCombine64(*h, eh);
         }
-        if (eq) {
-          match = e;
-          break;
+        return is_miss ? CompositeKeyStatus::kMiss : CompositeKeyStatus::kOk;
+      },
+      [&](uint32_t e) noexcept {
+        for (uint32_t k = 0; k < num_keys; ++k) {
+          const CompositeKeyCol& col = key_cols[k];
+          const uint64_t bv =
+              col.code_bytes == 8
+                  ? LoadUnalignedU64(build_ptrs[e] + col.build_offset)
+                  : col.build_codes[e];
+          if (bv != scratch[k]) return false;
         }
-      }
-    }
-    EmitCompositeMatch(mode, static_cast<uint32_t>(r), is_null, match, next,
-                       out_probe, out_build, out_cont_probe, out_cont_next,
-                       out_n, cont_n);
-  }
-  if (out_cont_count != nullptr) *out_cont_count = cont_n;
-  return out_n;
+        return true;
+      });
 }
 
 }  // namespace tinylamb
