@@ -99,6 +99,10 @@ enum class Collation : uint8_t {
 }
 
 [[nodiscard]] Value ApplyCollation(const Value& value, Collation collation);
+// Clears every collation tag inside an ARRAY/STRUCT whose column declares no
+// nested type to enforce one. Fails with kTooBigData past
+// Value::kMaxArrayNestingDepth, and copies nothing when no part is tagged.
+[[nodiscard]] Status StripNestedCollations(Value* value);
 [[nodiscard]] Value ApplyKeyCollation(const Value& value,
                                       Collation key_collation);
 [[nodiscard]] int CompareVarCharForOrderBy(std::string_view left,

@@ -146,10 +146,12 @@ bool Update::Execute(Row* dst, RowPosition* rp) {
                      static_cast<size_t>(target_schema.ColumnCount()));
         for (size_t c = 0; c < n; ++c) {
           const Column& col = target_schema.GetColumn(c);
-          // Text and nested parts take the declared collation as INSERT does,
-          // so CHECK, PRIMARY KEY and FOREIGN KEY see the value to be stored.
-          // The assignment's CAST already coerced the other types.
-          if (col.HasNestedType() || col.Type() == ValueType::kVarChar) {
+          // Text and container parts take the declared collation, or none, as
+          // INSERT does, so CHECK, PRIMARY KEY and FOREIGN KEY see the value to
+          // be stored. The assignment's CAST already coerced the other types.
+          if (col.Type() == ValueType::kVarChar ||
+              col.Type() == ValueType::kArray ||
+              col.Type() == ValueType::kStruct) {
             RETURN_IF_FAIL(col.ValidateAndCoerceValue(&updated_row.values_[c]));
           }
         }

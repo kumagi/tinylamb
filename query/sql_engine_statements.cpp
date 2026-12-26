@@ -2312,21 +2312,6 @@ struct ObservedShape {
   }
 };
 
-// Removes every collation inside `v`, for a column whose rows disagree.
-Value StripNestedCollations(const Value& v) {  // NOLINT(misc-no-recursion)
-  if (v.IsArray()) {
-    vector<Value> elems = v.ArrayElements();
-    for (Value& e : elems) e = StripNestedCollations(e);
-    return Value::Array(std::move(elems), v.ArrayElementSqlType());
-  }
-  if (v.IsStruct()) {
-    auto fields = v.StructFields();
-    for (auto& [_, f] : fields) f = StripNestedCollations(f);
-    return Value::Struct(std::move(fields));
-  }
-  return v.type == VT::kVarChar && !v.IsJson() ? v.WithCollation(0) : v;
-}
-
 // O(columns) facts for CTAS and materialized views. Keep field names from
 // the first populated array, never the array's elements or a sample row.
 struct DerivedColumnFacts {
@@ -2413,12 +2398,6 @@ struct DerivedTableInput {
           const Column& col = sc.GetColumn(i);
           if (skip_null && (row[i].IsNull() || col.Type() == VT::kNull))
             continue;
-          // An undeclared ARRAY/STRUCT column cannot enforce a nested
-          // collation, so strip nested collation tags unconditionally.
-          if (In(col.Type(), VT::kArray, VT::kStruct) && !col.HasNestedType() &&
-              !row[i].IsNull()) {
-            row[i] = StripNestedCollations(row[i]);
-          }
           if (Status st = CoerceColValue(col, &row[i], false, err); st != kOk)
             return st;
         }

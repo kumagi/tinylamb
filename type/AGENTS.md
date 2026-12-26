@@ -45,6 +45,7 @@ serializes through here; depends only on `common/`.
   (join concatenation).
 - `schema.{hpp,cpp}`, `column.{hpp,cpp}` (`ValidateAndCoerceValue` stamps the
   declared collation over whatever tag a VARCHAR carries, top-level and nested;
+  a container column without declared parts drops every nested collation;
   no legacy catalog decoder; the
   retired VARCHAR interval / text-domain / civil-kind bits fail closed, see
   `docs/value_storage.md`), `column_name.{hpp,cpp}` —

@@ -1542,4 +1542,38 @@ TEST_F(MaterializedViewTest, MvIndexScanIntervalContainmentAndUnblockedCse) {
   EXPECT_EQ(Run(q_cse), exp_cse);
 }
 
+// Every way to write a row into a column without declared parts stores the
+// same untagged text, so ORDER BY and ANALYZE see one collation.
+TEST_F(MaterializedViewTest, UndeclaredContainerColumnsStoreOneCollation) {
+  Run("CREATE TABLE st AS SELECT 1 AS id, "
+      "STRUCT(COLLATE('a', 'und:ci') AS c, CAST(NULL AS INT64) AS n) AS s;");
+  Run("INSERT INTO st VALUES (2, STRUCT('A', 1));");
+  Run("INSERT INTO st VALUES (3, STRUCT(COLLATE('b', 'und:ci'), 2));");
+  Run("INSERT INTO st SELECT 4, STRUCT(COLLATE('B', 'und:ci') AS c, 3 AS n);");
+  Run("UPDATE st SET s = STRUCT(COLLATE('C', 'und:ci') AS c, 4 AS n) "
+      "WHERE id = 2;");
+  Run("MERGE INTO st USING (SELECT 1 AS k UNION ALL SELECT 5) src "
+      "ON st.id = src.k "
+      "WHEN MATCHED THEN UPDATE SET "
+      "s = STRUCT(COLLATE('a', 'und:ci') AS c, 5 AS n) "
+      "WHEN NOT MATCHED THEN INSERT (id, s) VALUES "
+      "(src.k, STRUCT(COLLATE('D', 'und:ci') AS c, 6 AS n));");
+  Run("CREATE TABLE arr AS SELECT 1 AS id, ARRAY<STRING>[] AS a;");
+  Run("INSERT INTO arr VALUES (2, ['b']), (3, [COLLATE('B', 'und:ci')]);");
+  Run("UPDATE arr SET a = [COLLATE('a', 'und:ci')] WHERE id = 2;");
+
+  const std::vector<Row> structs = Run("SELECT id FROM st ORDER BY s;");
+  const std::vector<Row> folded = Run("SELECT id FROM st WHERE s.c = 'c';");
+  const std::vector<Row> arrays = Run("SELECT id FROM arr ORDER BY a;");
+
+  EXPECT_EQ(structs,
+            (std::vector<Row>{Row({Value(4)}), Row({Value(2)}), Row({Value(5)}),
+                              Row({Value(1)}), Row({Value(3)})}));
+  EXPECT_TRUE(folded.empty());
+  EXPECT_EQ(arrays, (std::vector<Row>{Row({Value(1)}), Row({Value(3)}),
+                                      Row({Value(2)})}));
+  EXPECT_EQ(Run("ANALYZE st;").size(), 1U);
+  EXPECT_EQ(Run("ANALYZE arr;").size(), 1U);
+}
+
 }  // namespace tinylamb

@@ -206,6 +206,72 @@ Value ApplyKeyCollation(const Value& value, Collation key_collation) {
                         ResolveCollation(key_collation, CollationOf(value)));
 }
 
+namespace {
+
+// Sets `*out` to `v` without its collation tags, or leaves it empty when `v`
+// has none.
+Status StripCollationsRec(  // NOLINT(misc-no-recursion)
+    const Value& v, size_t depth, std::optional<Value>* out) {
+  if (!v.IsArray() && !v.IsStruct()) {
+    if (IsCollatableText(v) && CollationOf(v) != Collation::kNone) {
+      *out = v.WithCollation(0);
+    }
+    return Status::kSuccess;
+  }
+  if (depth >= Value::kMaxArrayNestingDepth) {
+    return StatusError(StatusCode::kTooBigData,
+                       "container nesting depth exceeds persistence limit");
+  }
+  if (v.IsArray()) {
+    std::optional<std::vector<Value>> elements;
+    for (size_t i = 0; i < v.ArrayElements().size(); ++i) {
+      std::optional<Value> part;
+      RETURN_IF_FAIL(
+          StripCollationsRec(v.ArrayElements()[i], depth + 1, &part));
+      if (part) {
+        if (!elements) {
+          elements = v.ArrayElements();
+        }
+        (*elements)[i] = std::move(*part);
+      }
+    }
+    if (elements) {
+      *out = Value::Array(std::move(*elements), v.ArrayElementSqlType());
+    }
+    return Status::kSuccess;
+  }
+  std::optional<std::vector<std::pair<std::string, Value>>> fields;
+  for (size_t i = 0; i < v.StructFields().size(); ++i) {
+    std::optional<Value> part;
+    RETURN_IF_FAIL(
+        StripCollationsRec(v.StructFields()[i].second, depth + 1, &part));
+    if (part) {
+      if (!fields) {
+        fields = v.StructFields();
+      }
+      (*fields)[i].second = std::move(*part);
+    }
+  }
+  if (fields) {
+    *out = Value::Struct(std::move(*fields));
+  }
+  return Status::kSuccess;
+}
+
+}  // namespace
+
+Status StripNestedCollations(Value* value) {
+  if (!value->IsArray() && !value->IsStruct()) {
+    return Status::kSuccess;
+  }
+  std::optional<Value> stripped;
+  RETURN_IF_FAIL(StripCollationsRec(*value, /*depth=*/0, &stripped));
+  if (stripped) {
+    *value = std::move(*stripped);
+  }
+  return Status::kSuccess;
+}
+
 int CompareVarCharForOrderBy(std::string_view left, std::string_view right,
                              bool case_insensitive) noexcept {
   if (case_insensitive) {

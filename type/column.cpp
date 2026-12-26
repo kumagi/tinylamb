@@ -17,6 +17,7 @@
 #include "common/fulltext_analyzer.hpp"
 #include "common/hash.hpp"
 #include "common/string_util.hpp"
+#include "type/collation.hpp"
 #include "type/numeric.hpp"
 #include "type/vector.hpp"
 
@@ -424,6 +425,10 @@ Status Column::ValidateAndCoerceValue(Value* value) const {
   }
   if (HasNestedType()) {
     return CoerceNestedValue(value);
+  }
+  if ((type_ == VT::kArray || type_ == VT::kStruct) && value->type == type_) {
+    // No part is declared, so a stored tag would only make rows disagree.
+    return StripNestedCollations(value);
   }
   if (IsVector()) {
     if (value->IsVector()) {
