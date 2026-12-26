@@ -21424,5 +21424,341 @@ TEST(HighProgramTest, L12PartitionChainOffsetsNestedSubqueryRegionChainIds) {
 
   ASSERT_SUCCESS(ctx.Abort());
 }
+
+TEST(HighProgramTest, L12AndL16TopNCoexistenceOrphanAndHavingPushdown) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("high_l12_l16_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  auto ctx = db->BeginReadOnlyContext();
+
+  const Schema base(
+      "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  std::vector<Row> rows;
+  rows.reserve(600);
+  for (int64_t i = 0; i < 600; ++i) {
+    const Value k = (i % 75 == 0) ? Value() : Value(i % 40);
+    rows.push_back(Row({k, Value(i * 3 - 500)}));
+  }
+  const auto values = std::make_shared<ValuesPlan>(base, rows);
+
+  auto dump_str = [](const PipelineExecutor& exec) {
+    std::ostringstream oss;
+    exec.Dump(oss, 0);
+    return oss.str();
+  };
+  auto drain_rows =
+      [](PipelineExecutor& exec) -> StatusOr<std::vector<std::string>> {
+    DataChunk batch;
+    std::vector<std::string> out;
+    while (exec.NextBatch(&batch) > 0) {
+      for (size_t r = 0; r < batch.Size(); ++r) {
+        out.push_back(batch.RowAt(r).ToString());
+      }
+    }
+    RETURN_IF_FAIL(exec.GetStatus());
+    return out;
+  };
+  auto make_window_node = [&](const Schema& in_schema) {
+    LambOp w;
+    w.op = HighOp::kWindow;
+    w.schema = in_schema + Schema("w", {Column("rn", ValueType::kInt64)});
+    auto call = std::make_shared<WindowFunctionCallExpression>();
+    call->function = "ROW_NUMBER";
+    call->partition_by.push_back(ColumnValueExp("k"));
+    call->order_by.push_back(
+        WindowOrderTerm{ColumnValueExp("v"), true, std::nullopt});
+    auto spec = std::make_shared<LambWindow::Spec>();
+    spec->outputs.emplace_back("rn", call);
+    auto& lw = w.attrs.emplace<LambWindow>();
+    lw.spec = std::move(spec);
+    return w;
+  };
+  auto make_agg_node = [&]() {
+    LambOp agg;
+    agg.op = HighOp::kReduce;
+    agg.schema = Schema(
+        "r", {Column("k", ValueType::kInt64), Column("s", ValueType::kInt64),
+              Column("max_rn", ValueType::kInt64)});
+    auto rspec = std::make_shared<LambReduceSpec>();
+    rspec->groups.emplace_back("k", ColumnValueExp("k"));
+    rspec->outputs.emplace_back(
+        "s",
+        AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("v")));
+    rspec->outputs.emplace_back(
+        "max_rn",
+        AggregateExpressionExp(AggregationType::kMax, ColumnValueExp("rn")));
+    agg.attrs = std::move(rspec);
+    return agg;
+  };
+  auto make_topn_node = [](const Schema& sc, const char* k1, const char* k2,
+                           size_t limit) {
+    LambOp top;
+    top.op = HighOp::kTopN;
+    top.schema = sc;
+    // Even with `topk_hint` attached by `PlanConsumerHints`, `GroupAgg` now
+    // enters the `only_when_constrained` L12 chain (per-partition factory omits
+    // `topk_hint`) and still receives L16 direct TopN fusion on the original
+    // stage sink in `FinalizePostChainHints`.
+    top.attrs = LambTopN{
+        .keys = {HighOrderKey{.expression = ColumnValueExp(k1),
+                              .ascending = false,
+                              .nulls_first = false,
+                              .collation = Collation::kNone,
+                              .column_slot = std::nullopt},
+                 HighOrderKey{.expression = ColumnValueExp(k2),
+                              .ascending = true,
+                              .nulls_first = true,
+                              .collation = Collation::kNone,
+                              .column_slot = std::nullopt}},
+        .limit = limit,
+        .offset = 0,
+        .with_ties = false,
+    };
+    return top;
+  };
+
+  // 1. 2-stage `only_when_constrained` L12 chain (`Window -> GroupAgg ->
+  // TopN`):
+  //    generous grant fires L16 (not L12); tight grant fires L12 (not L16) with
+  //    exact ordered row parity; unconditional pre-populated chain does not
+  //    wire L16.
+  {
+    auto w = make_window_node(base);
+    auto agg = make_agg_node();
+    auto top = make_topn_node(agg.schema, "s", "k", 10);
+    auto high = ImportHigh(values, {w, agg, top});
+    ASSERT_SUCCESS(high.GetStatus());
+    const HighQuery query{std::move(high), {}, {}};
+
+    PipelineGraph g_gen;
+    g_gen.capture_explain = true;
+    ASSERT_SUCCESS(PipelineLowering::LowerHigh(query, ctx, &g_gen));
+    ASSERT_SUCCESS(g_gen.Verify());
+    ASSERT_EQ(g_gen.partition_chains.size(), 1U);
+    ASSERT_TRUE(g_gen.partition_chains[0]->only_when_constrained);
+    const size_t est_ws =
+        g_gen.partition_chains[0]->estimated_working_set_bytes;
+    auto gen_tel = g_gen.partition_chains[0]->telemetry;
+    auto gen_topn =
+        std::dynamic_pointer_cast<OocSortSink>(g_gen.stages[2].sink);
+    ASSERT_NE(gen_topn, nullptr);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, generous_grant,
+                          QueryMemoryCoordinator::Global().AcquireGrant(
+                              size_t{64} << 20, size_t{64} << 10));
+    PipelineExecutor exec_gen(&ctx, std::move(g_gen),
+                              std::move(generous_grant));
+    ASSIGN_OR_ASSERT_FAIL(std::vector<std::string>, gen_rows,
+                          drain_rows(exec_gen));
+    EXPECT_EQ(gen_rows.size(), 10U);
+    EXPECT_EQ(gen_tel->partitions_executed.load(), 0U);
+    EXPECT_GT(gen_topn->L16DirectGroups(), 0U);
+    EXPECT_NE(dump_str(exec_gen).find("l16_direct_groups="), std::string::npos);
+
+    PipelineGraph g_tight;
+    ASSERT_SUCCESS(PipelineLowering::LowerHigh(query, ctx, &g_tight));
+    ASSERT_SUCCESS(g_tight.Verify());
+    ASSERT_EQ(g_tight.partition_chains.size(), 1U);
+    auto tight_tel = g_tight.partition_chains[0]->telemetry;
+    auto tight_topn =
+        std::dynamic_pointer_cast<OocSortSink>(g_tight.stages[2].sink);
+    ASSERT_NE(tight_topn, nullptr);
+    const size_t tight_bytes = std::max<size_t>(size_t{16} << 10, est_ws / 2);
+    ASSIGN_OR_ASSERT_FAIL(
+        QueryMemoryGrant, tight_grant,
+        QueryMemoryCoordinator::Global().AcquireGrant(tight_bytes, 0));
+    PipelineExecutor exec_tight(&ctx, std::move(g_tight),
+                                std::move(tight_grant));
+    ASSIGN_OR_ASSERT_FAIL(std::vector<std::string>, tight_rows,
+                          drain_rows(exec_tight));
+    EXPECT_EQ(tight_rows, gen_rows);
+    EXPECT_GE(tight_tel->partitions_executed.load(), 1U);
+    EXPECT_EQ(tight_tel->partitions_released.load(),
+              tight_tel->partitions_executed.load());
+    EXPECT_EQ(tight_topn->L16DirectGroups(), 0U);
+    EXPECT_NE(
+        exec_tight.ExplainPipeline().find("PartitionWiseChain(stages=[0,2)"),
+        std::string::npos);
+
+    // Pre-populated unconditional chain suppresses L16 even under ample grant.
+    PipelineGraph g_uncond;
+    ASSERT_SUCCESS(PipelineLowering::LowerHigh(query, ctx, &g_uncond));
+    auto uncond_chain =
+        std::make_shared<PipelinePartitionChain>(*g_uncond.partition_chains[0]);
+    uncond_chain->only_when_constrained = false;
+    uncond_chain->telemetry =
+        std::make_shared<PipelinePartitionChain::Telemetry>();
+    PipelineGraph g_pre;
+    g_pre.partition_chains.push_back(uncond_chain);
+    ASSERT_SUCCESS(PipelineLowering::LowerHigh(query, ctx, &g_pre));
+    ASSERT_SUCCESS(g_pre.Verify());
+    auto uncond_topn =
+        std::dynamic_pointer_cast<OocSortSink>(g_pre.stages[2].sink);
+    ASSERT_NE(uncond_topn, nullptr);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, gen_grant2,
+                          QueryMemoryCoordinator::Global().AcquireGrant(
+                              size_t{64} << 20, size_t{64} << 10));
+    PipelineExecutor exec_uncond(&ctx, std::move(g_pre), std::move(gen_grant2));
+    ASSIGN_OR_ASSERT_FAIL(std::vector<std::string>, uncond_rows,
+                          drain_rows(exec_uncond));
+    EXPECT_EQ(uncond_rows, gen_rows);
+    EXPECT_GE(uncond_chain->telemetry->partitions_executed.load(), 1U);
+    EXPECT_EQ(uncond_topn->L16DirectGroups(), 0U);
+
+    // Cached/repeatable `state_plan` keeps L16 across repeated activations.
+    PipelineGraph g_cached;
+    g_cached.capture_explain = true;
+    g_cached.state_plan = std::make_shared<PipelineStatePlan>();
+    ASSERT_SUCCESS(PipelineLowering::LowerHigh(query, ctx, &g_cached));
+    ASSERT_SUCCESS(g_cached.Verify());
+    g_cached.CompileRegionControl();
+    EXPECT_TRUE(g_cached.partition_chains.empty());
+    auto shared_graph =
+        std::make_shared<const PipelineGraph>(std::move(g_cached));
+    for (int run = 0; run < 2; ++run) {
+      auto frame = std::make_shared<PipelineFrame>();
+      PipelineExecutor exec_c(&ctx, shared_graph, frame);
+      ASSIGN_OR_ASSERT_FAIL(std::vector<std::string>, c_rows,
+                            drain_rows(exec_c));
+      EXPECT_EQ(c_rows, gen_rows) << "run=" << run;
+      EXPECT_NE(dump_str(exec_c).find("l16_direct_groups="), std::string::npos)
+          << "run=" << run;
+    }
+  }
+
+  // 2. 1-stage orphan chain (`HashJoin -> GroupAgg_1(fused) -> GroupAgg_2 ->
+  //    TopN`): `GroupAgg_1` fuses into `HashJoin`, leaving `GroupAgg_2` as a
+  //    1-stage orphan dropped by `FinalizePartitionChains`. L16 must still
+  //    fire.
+  {
+    const Schema fact_sc("f",
+                         {Column(ColumnName("f", "k"), ValueType::kInt64),
+                          Column(ColumnName("f", "v"), ValueType::kInt64)});
+    const Schema dim_sc("d", {Column(ColumnName("d", "k"), ValueType::kInt64)});
+    std::vector<Row> dim_rows;
+    for (int64_t k = 0; k < 40; ++k) {
+      dim_rows.push_back(Row({Value(k)}));
+    }
+    std::vector<Row> fact_rows;
+    for (int64_t i = 0; i < 400; ++i) {
+      fact_rows.push_back(Row({Value(i % 40), Value(i * 5 - 300)}));
+    }
+    const Plan p_fact = std::make_shared<ValuesPlan>(fact_sc, fact_rows);
+    const Plan p_dim = std::make_shared<ValuesPlan>(dim_sc, dim_rows);
+    const Plan p_join = std::make_shared<ProductPlan>(
+        p_fact, std::vector<ColumnName>{ColumnName("f", "k")}, p_dim,
+        std::vector<ColumnName>{ColumnName("d", "k")}, HashJoinMode::kInMemory,
+        JoinKind::kInner, 400);
+    AggregatePayload pl1;
+    pl1.group_keys = {
+        NamedExpression("k", ColumnValueExp(ColumnName("d", "k")))};
+    pl1.aggregates = {NamedExpression(
+        "s1", AggregateExpressionExp(AggregationType::kSum,
+                                     ColumnValueExp(ColumnName("f", "v"))))};
+    pl1.estimated_groups = 40.0;
+    const Plan p_agg1 = std::make_shared<HashAggregatePlan>(p_join, pl1);
+    AggregatePayload pl2;
+    pl2.group_keys = {
+        NamedExpression("k", ColumnValueExp(ColumnName("", "k")))};
+    // Use `s1 + 1` so `TryBuildUniqueReduceSlots` keeps `GroupAgg_2` as a real
+    // `OocGroupAggSink` that enters `chain_stages` as the lone orphan stage.
+    pl2.aggregates = {NamedExpression(
+        "s2", AggregateExpressionExp(
+                  AggregationType::kSum,
+                  BinaryExpressionExp(ColumnValueExp(ColumnName("", "s1")),
+                                      BinaryOperation::kAdd,
+                                      ConstantValueExp(Value(int64_t{1})))))};
+    pl2.estimated_groups = 40.0;
+    const Plan p_agg2 = std::make_shared<HashAggregatePlan>(p_agg1, pl2);
+    auto top = make_topn_node(p_agg2->GetSchema(), "s2", "k", 10);
+    auto high = ImportHigh(p_agg2, {top});
+    ASSERT_SUCCESS(high.GetStatus());
+    const std::string hp_exp = high.Explain();
+    EXPECT_NE(hp_exp.find("l12_chain=0[1/3](keys=1)"), std::string::npos)
+        << hp_exp;
+    EXPECT_NE(hp_exp.find("l12_chain=0[2/3](keys=1)"), std::string::npos)
+        << hp_exp;
+    const HighQuery query{std::move(high), {}, {}};
+    PipelineGraph g;
+    g.capture_explain = true;
+    ASSERT_SUCCESS(PipelineLowering::LowerHigh(query, ctx, &g));
+    ASSERT_SUCCESS(g.Verify());
+    EXPECT_TRUE(g.partition_chains.empty());
+    size_t agg_sinks = 0;
+    std::shared_ptr<OocSortSink> orphan_topn;
+    for (const auto& st : g.stages) {
+      if (std::dynamic_pointer_cast<OocGroupAggSink>(st.sink) != nullptr) {
+        ++agg_sinks;
+      }
+      if (auto s = std::dynamic_pointer_cast<OocSortSink>(st.sink)) {
+        orphan_topn = std::move(s);
+      }
+    }
+    EXPECT_EQ(agg_sinks, 2U);
+    ASSERT_NE(orphan_topn, nullptr);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          QueryMemoryCoordinator::Global().AcquireGrant(
+                              size_t{64} << 20, size_t{64} << 10));
+    PipelineExecutor exec(&ctx, std::move(g), std::move(grant));
+    ASSIGN_OR_ASSERT_FAIL(std::vector<std::string>, got, drain_rows(exec));
+    EXPECT_EQ(got.size(), 10U);
+    EXPECT_GT(orphan_topn->L16DirectGroups(), 0U) << dump_str(exec);
+    EXPECT_NE(dump_str(exec).find("l16_direct_groups="), std::string::npos)
+        << dump_str(exec);
+  }
+
+  // 3. Sibling R16 HAVING pushdown (`Window -> GroupAgg -> Filter(s > 0)`):
+  //    deferred until after `FinalizePartitionChains`, wired on
+  //    `only_when_constrained` chains, and exact parity under tight grant.
+  {
+    auto w = make_window_node(base);
+    auto agg = make_agg_node();
+    LambOp filt;
+    filt.op = HighOp::kFilter;
+    filt.schema = agg.schema;
+    filt.predicate =
+        BinaryExpressionExp(ColumnValueExp("s"), BinaryOperation::kGreaterThan,
+                            ConstantValueExp(Value(int64_t{0})));
+    auto high = ImportHigh(values, {w, agg, filt});
+    ASSERT_SUCCESS(high.GetStatus());
+    const HighQuery query{std::move(high), {}, {}};
+
+    PipelineGraph g_gen;
+    g_gen.capture_explain = true;
+    ASSERT_SUCCESS(PipelineLowering::LowerHigh(query, ctx, &g_gen));
+    ASSERT_SUCCESS(g_gen.Verify());
+    ASSERT_EQ(g_gen.partition_chains.size(), 1U);
+    const size_t est_ws =
+        g_gen.partition_chains[0]->estimated_working_set_bytes;
+    auto agg_sink =
+        std::dynamic_pointer_cast<OocGroupAggSink>(g_gen.stages[1].sink);
+    ASSERT_NE(agg_sink, nullptr);
+    EXPECT_NE(agg_sink->HavingPredicate(), nullptr);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, generous_grant,
+                          QueryMemoryCoordinator::Global().AcquireGrant(
+                              size_t{64} << 20, size_t{64} << 10));
+    PipelineExecutor exec_gen(&ctx, std::move(g_gen),
+                              std::move(generous_grant));
+    ASSIGN_OR_ASSERT_FAIL(std::vector<std::string>, gen_rows,
+                          drain_rows(exec_gen));
+    std::sort(gen_rows.begin(), gen_rows.end());
+
+    PipelineGraph g_tight;
+    ASSERT_SUCCESS(PipelineLowering::LowerHigh(query, ctx, &g_tight));
+    auto tight_tel = g_tight.partition_chains[0]->telemetry;
+    const size_t tight_bytes = std::max<size_t>(size_t{16} << 10, est_ws / 2);
+    ASSIGN_OR_ASSERT_FAIL(
+        QueryMemoryGrant, tight_grant,
+        QueryMemoryCoordinator::Global().AcquireGrant(tight_bytes, 0));
+    PipelineExecutor exec_tight(&ctx, std::move(g_tight),
+                                std::move(tight_grant));
+    ASSIGN_OR_ASSERT_FAIL(std::vector<std::string>, tight_rows,
+                          drain_rows(exec_tight));
+    std::sort(tight_rows.begin(), tight_rows.end());
+    EXPECT_EQ(tight_rows, gen_rows);
+    EXPECT_GE(tight_tel->partitions_executed.load(), 1U);
+  }
+
+  ASSERT_SUCCESS(ctx.Abort());
+}
 }  // namespace
 }  // namespace tinylamb

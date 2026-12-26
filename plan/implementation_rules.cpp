@@ -9838,6 +9838,21 @@ bool IsTopNChildL16DirectEligible(const Plan& child,
   if (ncols == 0) {
     return false;
   }
+  const auto is_agg_join_fused = [](const AggregationPlan& plan_agg) -> bool {
+    if (!plan_agg.Child() || plan_agg.GroupKeys().empty()) {
+      return false;
+    }
+    Exprs a_keys;
+    a_keys.reserve(plan_agg.GroupKeys().size());
+    for (const NE& gk : plan_agg.GroupKeys()) {
+      a_keys.push_back(gk.expression);
+    }
+    const HashAggJoinFusionInfo fi = ClassifyHashAggJoinFusion(
+        plan_agg.Child(), a_keys, plan_agg.Child()->GetSchema(), nullptr,
+        c::kInvalidGroup, ToD(plan_agg.Child()->EmitRowCount()),
+        /*require_in_memory_mode=*/true);
+    return fi.group_join_fuse || fi.surrogate_dim;
+  };
   if (unwrapped->NodeKind() == PlanKind::kAggregation) {
     const auto* agg = static_cast<const AggregationPlan*>(unwrapped);
     if (agg->Strategy() != AggregationStrategy::kHash ||
@@ -9907,13 +9922,17 @@ bool IsTopNChildL16DirectEligible(const Plan& child,
         agg->Child(), gkeys, in_sc, /*allow_join=*/true, /*allow_agg=*/true,
         /*require_exact_agg_keys=*/true);
     if (up.agg != nullptr) {
-      return false;
+      const bool up_fused = is_agg_join_fused(*up.agg);
+      const double est_ws =
+          EstimateL12WorkingSetBytes(up, ctx, in_rows, agg_rb);
+      const bool l12_constrained =
+          agg_budget > 0 && std::isfinite(est_ws) && est_ws > ToD(agg_budget);
+      if (!up_fused && l12_constrained) {
+        return false;
+      }
     }
     if (up.join != nullptr) {
-      const HashAggJoinFusionInfo fi = ClassifyHashAggJoinFusion(
-          agg->Child(), gkeys, in_sc, nullptr, c::kInvalidGroup,
-          ToD(agg->Child()->EmitRowCount()), /*require_in_memory_mode=*/true);
-      const bool fused = fi.group_join_fuse || fi.surrogate_dim;
+      const bool fused = is_agg_join_fused(*agg);
       const double est_ws =
           EstimateL12WorkingSetBytes(up, ctx, in_rows, agg_rb);
       const bool l12_constrained =
@@ -9960,14 +9979,14 @@ bool IsTopNChildL16DirectEligible(const Plan& child,
         dist->Child(), all_cols, dist->Child()->GetSchema(),
         /*allow_join=*/true, /*allow_agg=*/true,
         /*require_exact_agg_keys=*/true);
-    if (up.agg != nullptr) {
-      return false;
-    }
-    if (up.join != nullptr) {
+    if (up.agg != nullptr || up.join != nullptr) {
+      const bool up_fused = up.agg != nullptr && is_agg_join_fused(*up.agg);
       const double est_ws =
           EstimateL12WorkingSetBytes(up, ctx, in_rows, compact_rb);
-      if (dm.memory_budget_bytes > 0 && std::isfinite(est_ws) &&
-          est_ws > ToD(dm.memory_budget_bytes)) {
+      const bool l12_constrained = dm.memory_budget_bytes > 0 &&
+                                   std::isfinite(est_ws) &&
+                                   est_ws > ToD(dm.memory_budget_bytes);
+      if (!up_fused && l12_constrained) {
         return false;
       }
     }

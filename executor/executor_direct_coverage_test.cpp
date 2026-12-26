@@ -1089,5 +1089,77 @@ TEST(ExecutorDirectCoverageTest,
   }
 }
 
+TEST(ExecutorDirectCoverageTest, L12L16SqlReproAndPlanCacheParity) {
+  const std::string db_name = "dir_l12_l16_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  SqlEngine engine(*db);
+
+  {
+    TransactionContext ctx = db->BeginContext();
+    ExecSql(engine, ctx, "CREATE TABLE fact (k1 INT64, k2 INT64, v INT64)");
+    ExecSql(engine, ctx, "CREATE TABLE dim (k1 INT64)");
+    std::string dsql = "INSERT INTO dim VALUES ";
+    for (int i = 0; i < 30; ++i) {
+      if (i > 0) dsql += ", ";
+      dsql += "(" + std::to_string(i) + ")";
+    }
+    ExecSql(engine, ctx, dsql);
+    std::string fsql = "INSERT INTO fact VALUES ";
+    for (int i = 0; i < 600; ++i) {
+      if (i > 0) fsql += ", ";
+      fsql += "(" + std::to_string(i % 30) + ", " + std::to_string(i % 10) +
+              ", " + std::to_string((i * 7) % 100 - 40) + ")";
+    }
+    ExecSql(engine, ctx, fsql);
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  const std::vector<std::string> queries = {
+      "WITH g1 AS (SELECT f.k1, f.k2, SUM(f.v) AS s1 "
+      "FROM fact f JOIN dim d ON f.k1 = d.k1 GROUP BY f.k1, f.k2) "
+      "SELECT k1, k2, SUM(s1) AS s2 FROM g1 GROUP BY k1, k2 "
+      "ORDER BY s2 DESC, k1 ASC, k2 ASC LIMIT 100",
+      "SELECT k1, SUM(s1) AS s2 FROM "
+      "(SELECT k1, k2, SUM(v) AS s1 FROM fact GROUP BY k1, k2) t "
+      "GROUP BY k1 ORDER BY s2 DESC, k1 ASC LIMIT 100",
+      "SELECT k1, SUM(s1) AS s2 FROM "
+      "(SELECT k1, SUM(v) AS s1 FROM fact GROUP BY k1) t "
+      "GROUP BY k1 ORDER BY s2 DESC, k1 ASC LIMIT 100",
+      "SELECT DISTINCT k1 FROM "
+      "(SELECT k1, SUM(v) AS s1 FROM fact GROUP BY k1) t "
+      "ORDER BY k1 DESC LIMIT 15",
+  };
+  auto query_strings = [&](TransactionContext& ctx,
+                           std::string_view sql) -> std::vector<std::string> {
+    auto res = engine.Execute(ctx, sql);
+    EXPECT_EQ(res.GetStatus(), Status::kSuccess)
+        << res.GetStatus().GetMessage() << " sql=" << sql;
+    if (!res.HasValue()) return {};
+    std::vector<std::string> out;
+    const auto collected = res.Value().Collect();
+    out.reserve(collected.size());
+    for (const Row& r : collected) out.push_back(r.ToString());
+    EXPECT_TRUE(engine.LastError().empty()) << engine.LastError();
+    return out;
+  };
+
+  TransactionContext ro = db->BeginReadOnlyContext();
+  for (const std::string& sql : queries) {
+    const auto cold = query_strings(ro, sql);
+    const auto warm = query_strings(ro, sql);
+    EXPECT_FALSE(cold.empty()) << sql;
+    EXPECT_EQ(warm, cold) << sql;
+
+    const auto prev_spill = ProcessMemoryBudget::Global().AlwaysSpillEnabled();
+    ProcessMemoryBudget::Global().SetTestAlwaysSpill(true);
+    const ScopeExit restore(
+        [&] { ProcessMemoryBudget::Global().SetTestAlwaysSpill(prev_spill); });
+    const auto spilled = query_strings(ro, sql);
+    EXPECT_EQ(spilled, cold) << sql;
+  }
+  ASSERT_SUCCESS(ro.Abort());
+}
+
 }  // namespace
 }  // namespace tinylamb

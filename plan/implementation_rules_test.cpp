@@ -12791,7 +12791,10 @@ TEST_F(ImplementationRulesTest,
   // - non-fused probe-side key excludes L16;
   // - fused build-side key on kInMemory retains L16;
   // - kHybrid build-side key (non-fused) excludes L16;
-  // - Pass 2 GroupAgg -> GroupAgg stays excluded even under 64 MiB.
+  // - Pass 2 GroupAgg -> GroupAgg retains L16 when unconstrained (64 MiB),
+  //   excludes L16 under tight budget when upstream is unfused (including
+  //   kHybrid join), and retains L16 when upstream is join-fused (1-stage
+  //   orphan cannot form L12).
   const size_t tight_agg_budget = size_t{1536} << 10;
   AggregatePayload pl_tight = pl_plain;
   pl_tight.memory.memory_budget_bytes = tight_agg_budget;
@@ -12822,6 +12825,14 @@ TEST_F(ImplementationRulesTest,
                                   ColumnValueExp(ColumnName("", "s")), false))};
   const Plan agg_over_agg =
       std::make_shared<HashAggregatePlan>(agg_plain, pl_outer);
+  AggregatePayload pl_outer_tight = pl_outer;
+  pl_outer_tight.memory.memory_budget_bytes = tight_agg_budget;
+  const Plan agg_over_agg_tight =
+      std::make_shared<HashAggregatePlan>(agg_tight_plain, pl_outer_tight);
+  const Plan agg_over_fused_tight =
+      std::make_shared<HashAggregatePlan>(agg_tight_fused, pl_outer_tight);
+  const Plan agg_over_hyb_tight =
+      std::make_shared<HashAggregatePlan>(agg_tight_hyb, pl_outer_tight);
   EXPECT_LT(topn_cost(agg_tight_plain, 100, 0),
             topn_cost(agg_tight_having, 100, 0));
   EXPECT_DOUBLE_EQ(topn_cost(agg_tight_probe, 100, 0),
@@ -12831,7 +12842,29 @@ TEST_F(ImplementationRulesTest,
   EXPECT_DOUBLE_EQ(topn_cost(agg_tight_hyb, 100, 0),
                    topn_cost(agg_tight_having, 100, 0));
   EXPECT_DOUBLE_EQ(topn_cost(agg_over_agg, 100, 0),
-                   topn_cost(agg_having, 100, 0));
+                   topn_cost(agg_plain, 100, 0));
+  EXPECT_DOUBLE_EQ(topn_cost(agg_over_agg_tight, 100, 0),
+                   topn_cost(agg_tight_having, 100, 0));
+  EXPECT_DOUBLE_EQ(topn_cost(agg_over_fused_tight, 100, 0),
+                   topn_cost(agg_tight_plain, 100, 0));
+  EXPECT_DOUBLE_EQ(topn_cost(agg_over_hyb_tight, 100, 0),
+                   topn_cost(agg_tight_having, 100, 0));
+
+  // Same alignment for R17 Distinct -> TopN over HashAggregate.
+  AggregatePayload pl_key_only = pl_plain;
+  pl_key_only.aggregates.clear();
+  AggregatePayload pl_key_only_build = pl_key_only;
+  pl_key_only_build.group_keys = {
+      NamedExpression("k", ColumnValueExp(ColumnName(rn, "k")))};
+  const Plan dist_over_agg = std::make_shared<DistinctPlan>(
+      std::make_shared<HashAggregatePlan>(p_ok, pl_key_only));
+  const Plan dist_over_fused_agg = std::make_shared<DistinctPlan>(
+      std::make_shared<HashAggregatePlan>(hj_k, pl_key_only_build));
+  EXPECT_DOUBLE_EQ(dist_topn_cost(dist_over_agg), dist_topn_cost(dist_plain));
+  EXPECT_LT(dist_topn_cost(dist_plain, size_t{800} << 10),
+            dist_topn_cost(dist_over_agg, size_t{800} << 10));
+  EXPECT_DOUBLE_EQ(dist_topn_cost(dist_over_fused_agg, size_t{800} << 10),
+                   dist_topn_cost(dist_plain, size_t{800} << 10));
 
   ASSERT_SUCCESS(tx.Abort());
 }
