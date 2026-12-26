@@ -22935,6 +22935,63 @@ TEST(JitTest, C3EncodedDomainAllSixReadKindsAndCodecStageFourWayParity) {
   EXPECT_GT(jn_ir, 0U);
 }
 
+// A predicate over literals only is decided in the preheader. Testing it per
+// row made LLVM unswitch the loop and keep an empty induction-only copy for the
+// rejecting side.
+TEST(JitTest, RowInvariantFilterClampsTripCountInsteadOfDeadLoop) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  using BO = BinaryOperation;
+  LambScalar filter{
+      {{kFrameSlot, 0}, {kFrameSlot, 1}, {kBinary, 0, 1, BO::kGreaterThan}}};
+  LambScalar proj{{{kInput, 0}, {kImm, 0}, {kBinary, 0, 1, BO::kAdd}}};
+  proj.imm_words = {1};
+  filter.SyncSlotCounts();
+  proj.SyncSlotCounts();
+  const LambScalar* projs[] = {&proj};
+  constexpr size_t kN = 5;
+  const std::array<int64_t, kN> data{10, 20, 30, 40, 50};
+  const std::array<uint32_t, kN> sel{4, 3, 2, 1, 0};
+  const LambScalar::Input in{data.data(), nullptr};
+  IrDumpCapture dump;
+
+  auto kernel = JitInt64Kernels::CompileStage(projs, &filter);
+  ASSERT_TRUE(WarmStage(kernel, 2));
+
+  const auto irs = dump.ReadMatching("tinylamb_scalar_stage_gen-", ".ll");
+  ASSERT_FALSE(irs.empty());
+  // No self-looping block may consist of induction bookkeeping only.
+  const auto has = [](const std::string& line, const std::string& what) {
+    return line.find(what) != std::string::npos;
+  };
+  std::istringstream lines(irs.back());
+  std::string label;
+  bool has_payload = false;
+  for (std::string line; std::getline(lines, line);) {
+    if (!line.empty() && line.front() != ' ' && has(line, ":")) {
+      label = line.substr(0, line.find(':'));
+      has_payload = false;
+    }
+    has_payload |= has(line, " store ") || has(line, " load ");
+    if (has(line, "  br ") && has(line, "label %" + label + ",")) {
+      EXPECT_TRUE(has_payload) << label << "\n" << irs.back();
+    }
+  }
+  for (const auto& [lhs, want] :
+       std::vector<std::pair<int64_t, uint64_t>>{{5, kN}, {1, 0}}) {
+    const int64_t lits[2] = {lhs, 2};
+    std::array<int64_t, kN> out{};
+    std::array<uint64_t, 1> nulls{};
+    std::array<uint32_t, kN> rows{};
+    const LambScalar::Output o{&in, nullptr, out.data(), nulls.data()};
+    EXPECT_EQ(kernel->RunStage(std::span(&o, 1), sel.data(), kN, nullptr, lits,
+                               rows.data()),
+              want);
+    if (want == kN)
+      EXPECT_EQ(out, (std::array<int64_t, kN>{51, 41, 31, 21, 11}));
+  }
+}
+
 TEST(JitTest, C4NarrowWidthSimdI8I16I32FourWayParityAndGuardFallbacks) {
   if (!JitInt64Kernels::Available()) {
     GTEST_SKIP() << "LLVM JIT unavailable";

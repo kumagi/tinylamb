@@ -13679,6 +13679,13 @@ void CodegenBuilder::EmitStage(
       filter ? precompute(*filter, filter_literals,
                           use_opt_facts ? &filter_opt : nullptr)
              : vector<Checked>{};
+  // A predicate over literals only is decided once in the preheader: branch
+  // around the loop instead of testing it per row, so a rejecting predicate
+  // never leaves an empty induction-only loop behind.
+  const bool invariant_filter =
+      !packed && filter != nullptr &&
+      filter->InvariantMask().size() == filter->code.size() &&
+      filter_cache.back().failed == BFalse(u);
   vector<vector<Checked>> precomputed;
   for (size_t i = 0; i < programs.size(); ++i) {
     const span<const uint8_t> needed =
@@ -14039,7 +14046,9 @@ void CodegenBuilder::EmitStage(
                      sink_errors ? &filter_err : nullptr, is_dense,
                      assume_nonnull, use_opt_facts ? &filter_opt : nullptr);
         auto test = passing.back().value;
-        auto* keep = u.And(u.Not(test.is_null), u.Ne(test.bits, u.I64(0)));
+        Val* keep = invariant_filter
+                        ? static_cast<Val*>(BTrue(u))
+                        : u.And(u.Not(test.is_null), u.Ne(test.bits, u.I64(0)));
         if (programs.empty()) {
           // Rejected lanes overwrite only the unpublished tail.
           record();
@@ -14268,6 +14277,16 @@ void CodegenBuilder::EmitStage(
       // does not emit a bloated gather-vectorized loop + epilogue in the same
       // function frame as the dense fast path.
       Val* loop_begin = start_arg != nullptr ? start_arg : u.I64(0);
+      BB* pre_loop = u.b.GetInsertBlock();
+      BB* skip_loop = nullptr;
+      if (invariant_filter) {
+        const auto& pass = filter_cache.back().value;
+        BB* run_loop = u.BB(fn, loop_tag + ".run");
+        skip_loop = u.BB(fn, loop_tag + ".skip");
+        CBr(u, u.And(u.Not(pass.is_null), u.Ne(pass.bits, u.I64(0))), run_loop,
+            skip_loop);
+        SetIP(u, run_loop);
+      }
       end = packed
                 ? emit_packed_loop(
                       loop_begin, count_arg, inits, loop_tag,
@@ -14277,6 +14296,15 @@ void CodegenBuilder::EmitStage(
                       fn, loop_begin, count_arg, inits, loop_tag,
                       make_body(/*bounds_checked=*/true), /*nuw_step=*/true,
                       /*disable_vec_unroll=*/!is_dense || start_arg != nullptr);
+      if (skip_loop != nullptr) {
+        BB* loop_exit = u.b.GetInsertBlock();
+        Br(u, skip_loop);
+        SetIP(u, skip_loop);
+        for (size_t k = 0; k < end.size(); ++k) {
+          end[k] =
+              u.Phi2(end[k]->getType(), end[k], loop_exit, inits[k], pre_loop);
+        }
+      }
     }
     Val* out_count = filter ? end[0] : count_arg;
     if (sink_errors) {
