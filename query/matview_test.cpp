@@ -1673,4 +1673,30 @@ TEST_F(MaterializedViewTest, UndeclaredContainerColumnsStoreOneCollation) {
   EXPECT_EQ(Run("ANALYZE arr;").size(), 1U);
 }
 
+// GREATEST/LEAST/MIN/MAX either agree with `<` or refuse, as ORDER BY does.
+TEST_F(MaterializedViewTest, ContainerExtremesNeverContradictLessThan) {
+  const std::string a = "STRUCT(COLLATE('a', 'und:ci') AS c, 1 AS n)";
+  const std::string plain = "STRUCT('A' AS c, 2 AS n)";
+  const std::string folded = "STRUCT(COLLATE('A', 'und:ci') AS c, 2 AS n)";
+  const auto rows = [&](const std::string& b) {
+    return "(SELECT " + a + " AS s UNION ALL SELECT " + b + ")";
+  };
+
+  EXPECT_EQ(Run("SELECT " + a + " < " + plain + ", " + a + " < " + folded +
+                ", GREATEST(" + a + ", " + folded + ").n, LEAST(" + a + ", " +
+                folded + ").n;"),
+            (std::vector<Row>{Row({Value(1), Value(1), Value(2), Value(1)})}));
+  EXPECT_EQ(Run("SELECT MIN(s).n, MAX(s).n FROM " + rows(folded) + ";"),
+            (std::vector<Row>{Row({Value(1), Value(2)})}));
+  for (const std::string& sql :
+       {"SELECT GREATEST(" + a + ", " + plain + ");",
+        "SELECT LEAST(" + plain + ", " + a + ");",
+        "SELECT MIN(s) FROM " + rows(plain) + ";",
+        "SELECT MAX(s) FROM " + rows(plain) + ";",
+        "SELECT MAX(s) OVER () FROM " + rows(plain) + ";",
+        "SELECT s FROM " + rows(plain) + " ORDER BY s;"}) {
+    EXPECT_TRUE(Fails(sql)) << sql;
+  }
+}
+
 }  // namespace tinylamb

@@ -715,27 +715,23 @@ StatusOr<int> CompareContainerOrder(const Value& a, const Value& b,
                                     bool for_order_by);
 
 // Three-way `<` over one pair of STRUCT fields (`in_struct`) or ARRAY elements.
-// NULL sorts first and 0 means the pair ties, so the next part decides. Text
-// folds by its own collation tag, as CompareWithCollation does for nested text,
-// which keeps this a strict weak ordering when tagged and untagged text mix.
+// NULL sorts first and 0 means the pair ties, so the next part decides. und:ci
+// against untagged text is a conflict, as it is for ORDER BY: folding only the
+// tagged side contradicts `<`, and folding both sides as `<` does is not
+// transitive ('B' ~ ci 'b', 'a' < ci 'b', yet 'B' < 'a'), so an extreme would
+// depend on the row order.
 StatusOr<int> CompareContainerPart(  // NOLINT(misc-no-recursion)
     const Value& l, const Value& r, bool in_struct) {
   if (l.IsNull() || r.IsNull()) {
     return Cmp3(!l.IsNull(), !r.IsNull());
   }
   if (l.type == VT::kVarChar && r.type == VT::kVarChar) {
-    if (HaveConflictingCollations(l, r)) {
+    const bool mixed_ci = l.IsCaseInsensitive() != r.IsCaseInsensitive() &&
+                          !l.IsJson() && !r.IsJson();
+    if (mixed_ci || HaveConflictingCollations(l, r)) {
       return InvalidArg("Collation conflict between comparison operands");
     }
-    const bool l_ci = l.IsCaseInsensitive(), r_ci = r.IsCaseInsensitive();
-    if (l_ci == r_ci) {
-      return CompareWithCollation(l, r);
-    }
-    if (HasComplianceEnumRanks()) [[unlikely]] {
-      return l_ci ? 1 : -1;  // Rank order and folded order do not interleave.
-    }
-    return CompareFoldedVarChar(l.value.varchar_value, l_ci,
-                                r.value.varchar_value, r_ci);
+    return CompareWithCollation(l, r);
   }
   if (l.type == r.type && (l.type == VT::kArray || l.type == VT::kStruct)) {
     return CompareContainerOrder(l, r, false);

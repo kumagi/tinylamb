@@ -36,7 +36,8 @@ serializes through here; depends only on `common/`.
   `CanonicalDistinctValue`, while a scalar pair folds when either side asks) and
   `SortKeyOrder` + `MakeSortKeyOrder` (NULL placement, direction, collation —
   what every sort-shaped operator resolves its keys through; `Observe` rejects
-  mixed collations per field path, not only at top level). No locale
+  mixed collations per field path, not only at top level; `Value::TryLess`, the
+  order behind GREATEST/LEAST/MIN/MAX, does so for each part it reaches). No locale
   collation: a non-`binary` spec folds, non-ASCII keeps byte order.
 - `row.{hpp,cpp}` — `Row{vector<Value>}`: `Serialize`/`Deserialize` (needs a
   `Schema`), `TryPeekInteger` (StatusOr<optional<int64_t>>; NULL/non-integer is
