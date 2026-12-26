@@ -5052,16 +5052,31 @@ TEST(StatsV9CollectionTest,
     EXPECT_GT(dbl_oor, 300.0);
     EXPECT_LE(dbl_oor, 600.0);
 
-    // Non-unique OOR equality `cat = 9999` avoids collapsing to 1 row
-    // (avg_freq = 3000 / 50 = 60).
+    // Non-unique near-OOR equality `cat = 50` avoids collapsing to 1 row
+    // (avg_freq = 3000 / 50 = 60), while far-OOR `cat = 9999` decays with
+    // overshoot and stays <= `cat >= 9999`.
     const double cat_eq =
         st.Rows() *
         st.EstimateSelectivity(
             sc, BinaryExpressionExp(ColumnValueExp(ColumnName("cat")),
                                     BinaryOperation::kEquals,
-                                    ConstantValueExp(Value(int64_t{9999}))));
+                                    ConstantValueExp(Value(int64_t{50}))));
     EXPECT_GE(cat_eq, 30.0);
     EXPECT_LE(cat_eq, 500.0);
+    const double cat_far_eq =
+        st.Rows() *
+        st.EstimateSelectivity(
+            sc, BinaryExpressionExp(ColumnValueExp(ColumnName("cat")),
+                                    BinaryOperation::kEquals,
+                                    ConstantValueExp(Value(int64_t{9999}))));
+    const double cat_far_ge =
+        st.Rows() *
+        st.EstimateSelectivity(
+            sc, BinaryExpressionExp(ColumnValueExp(ColumnName("cat")),
+                                    BinaryOperation::kGreaterThanEquals,
+                                    ConstantValueExp(Value(int64_t{9999}))));
+    EXPECT_GT(cat_far_eq, 1.0);
+    EXPECT_LE(cat_far_eq, cat_far_ge + 1e-6);
 
     // Unique PK OOR equality `id = 3000` stays at 1.0 row.
     const double pk_eq =
@@ -6403,7 +6418,7 @@ TEST(StatsV9CollectionTest,
     opts.ext_stats_defs.push_back(uncompiled_def);
     TableStatistics next(sc);
     ASSERT_SUCCESS(next.Update(ctx.txn_, tbl, nullptr, opts));
-    next.PreserveUncompiledExpressionStats(prev, {uncompiled_def});
+    next.PreserveUncompiledExpressionStats(prev, opts.ext_stats_defs);
     ASSERT_SUCCESS(ctx.PreCommit());
 
     const ColumnStats* preserved = next.FindExpressionStats(sc, expr_ab);

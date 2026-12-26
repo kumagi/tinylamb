@@ -5126,7 +5126,8 @@ double ExtrapolateOorEqualRows(const ColumnStats& stats, const Value& val,
                    : (pv < p_lo ? (span > 0.0L ? Dbl((p_lo - pv) / span) : 1.0)
                                 : 0.0);
       const double decay = 1.0 / (1.0 + std::max(0.0, overshoot));
-      est *= decay;
+      est = std::min(est,
+                     std::max(1.0, (is_above ? 0.5 : 0.25) * eff_mod * decay));
     }
   }
   const double range_cap =
