@@ -2200,7 +2200,8 @@ void ApplyPreferVectorWidth(llvm::Module& mod, JitCompileTier tier,
 [[nodiscard]] bool IsFpRoleInput(const LambScalar& program, size_t id);
 [[nodiscard]] vector<MultiRootProjGroup> BuildMultiRootProjGroups(
     const LambScalar& prog, const StageOptResult* opt, bool has_input_bms,
-    bool carry_out_nulls, uint64_t only_roots_mask = 0ULL);
+    bool carry_out_nulls, uint64_t only_roots_mask = 0ULL,
+    size_t gpr_budget = StagePlanOptions::kDefaultMaxLiveGprs);
 uint8_t PreferWidthCacheTag(uint16_t prefer_bits) noexcept;
 // M12 lazy per-kernel single-function module family shared by every
 // process-cached fixed kernel set (`JitHtProbeStage`, `JitWindowStage`,

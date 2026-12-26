@@ -16370,6 +16370,135 @@ TEST(JitTest, IsomorphicCallRootsShareOneSlice) {
             UINT64_MAX);
 }
 
+// Three call roots share a slice even when their pointers fit the call-free
+// budget, and a slice reading two columns or more parks its pointers in memory
+// instead of keeping them live across the calls.
+TEST(JitTest, NarrowCallRootsShareOneSliceWithParkedPointers) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  using Op = BinaryOperation;
+  using VT = ValueType;
+  using SF = ScalarFunctionId;
+  constexpr size_t kN = 131;
+  constexpr uint32_t kRoots = 3;
+  // ROUND(c[2k] / c[2k + 1], ?0)
+  LambScalar round;
+  for (uint32_t c = 0; c < 2 * kRoots; ++c)
+    round.code.push_back({kInput, c, 0, {}, VT::kDouble});
+  round.code.push_back({kFrameSlot, 0, 0});
+  // CONCAT(CONCAT(c[k], c[k + 1]), c[k + 2])
+  LambScalar concat;
+  for (uint32_t c = 0; c < kRoots + 2; ++c)
+    concat.code.push_back({kInput, c, 0, {}, VT::kVarChar});
+  for (uint32_t k = 0; k < kRoots; ++k) {
+    auto x = static_cast<uint32_t>(round.code.size());
+    round.code.push_back({kBinary, 2 * k, 2 * k + 1, Op::kDivide, VT::kDouble});
+    round.outputs.push_back(x + 1);
+    round.code.push_back(
+        {kCallBuiltin, x, 2 * kRoots, {}, VT::kDouble, {}, SF::kRound, 2});
+    x = static_cast<uint32_t>(concat.code.size());
+    concat.code.push_back(
+        {kCallBuiltin, k, k + 1, {}, VT::kVarChar, {}, SF::kConcat, 2});
+    concat.outputs.push_back(x + 1);
+    concat.code.push_back(
+        {kCallBuiltin, x, k + 2, {}, VT::kVarChar, {}, SF::kConcat, 2});
+  }
+  const int64_t literals[] = {2};
+  std::vector<std::vector<int64_t>> nums;
+  std::vector<std::vector<std::string>> texts;
+  std::vector<std::vector<StringSlice>> slices;
+  std::vector<std::array<uint64_t, 3>> bms;
+  for (size_t c = 0; c < 2 * kRoots; ++c) {
+    auto& num = nums.emplace_back(kN);
+    auto& text = texts.emplace_back(kN);
+    auto& slice = slices.emplace_back(kN);
+    for (size_t i = 0; i < kN; ++i) {
+      num[i] = std::bit_cast<int64_t>(
+          static_cast<double>((i * (c + 3)) % 101) * 0.37 + 0.125);
+      text[i] = std::string((i * (c + 1)) % 19, static_cast<char>('a' + c));
+      slice[i] =
+          text[i].size() <= StringSlice::kInlineLimit
+              ? StringSlice::MakeInline(text[i])
+              : StringSlice::MakePointer(text[i].data(),
+                                         static_cast<uint32_t>(text[i].size()));
+    }
+    bms.push_back({uint64_t{5} << c, ~uint64_t{0} << (50U + c), c & 7U});
+  }
+
+  for (const LambScalar* dag : {&round, &concat}) {
+    for (const bool nullable : {false, true}) {
+      const bool is_text = dag == &concat;
+      SCOPED_TRACE(testing::Message()
+                   << (is_text ? "concat" : "round") << " null=" << nullable);
+      LambScalar prog = *dag;
+      prog.SyncSlotCounts();
+      ASSERT_TRUE(prog.Valid());
+      const LambScalar* projs[] = {&prog};
+      std::vector<LambScalar::Input> in;
+      for (size_t c = 0; c < prog.num_inputs; ++c) {
+        const void* data = is_text ? static_cast<const void*>(slices[c].data())
+                                   : nums[c].data();
+        in.push_back({data, nullable && c != 1 ? bms[c].data() : nullptr});
+      }
+      struct Result {
+        std::array<std::array<int64_t, kN>, kRoots> vals{};
+        std::array<std::array<uint64_t, 3>, kRoots> nulls{};
+        std::array<LambScalar::Output, kRoots> outs{};
+        LambStageArena arena;
+      };
+      Result got, want;
+      for (Result* r : {&got, &want}) {
+        for (size_t o = 0; o < kRoots; ++o) {
+          r->outs[o] = {o == 0 ? in.data() : nullptr,
+                        o == 0 ? literals : nullptr, r->vals[o].data(),
+                        r->nulls[o].data()};
+        }
+      }
+      IrDumpCapture dump;
+      auto kernel = JitInt64Kernels::CompileStage(projs);
+      ASSERT_TRUE(kernel);
+
+      ASSERT_EQ(kernel->RunStage(got.outs, nullptr, kN, nullptr, nullptr,
+                                 nullptr, &got.arena),
+                kN);
+      ASSERT_EQ(RunStageTierC0(projs, nullptr, want.outs, nullptr, 0, kN,
+                               nullptr, nullptr, nullptr, &want.arena),
+                kN);
+
+      for (size_t o = 0; o < kRoots; ++o) {
+        for (size_t i = 0; i < kN; ++i) {
+          SCOPED_TRACE(testing::Message() << "o=" << o << " i=" << i);
+          const uint64_t bit = uint64_t{1} << (i & 63U);
+          ASSERT_EQ(got.nulls[o][i >> 6U] & bit, want.nulls[o][i >> 6U] & bit);
+          if ((want.nulls[o][i >> 6U] & bit) != 0U) continue;
+          if (is_text) {
+            ASSERT_EQ(
+                std::bit_cast<const StringSlice*>(got.vals[o][i])->View(),
+                std::bit_cast<const StringSlice*>(want.vals[o][i])->View());
+          } else {
+            ASSERT_EQ(got.vals[o][i], want.vals[o][i]);
+          }
+        }
+      }
+      const auto pres = dump.ReadMatching(
+          nullable ? "tinylamb_scalar_stage_warm-" : "tinylamb_scalar_stage-",
+          ".pre.ll");
+      ASSERT_EQ(pres.size(), 1U);
+      const auto slice =
+          ExtractIrFunction(pres[0], "tinylamb_scalar_stage_slice");
+      EXPECT_FALSE(slice.empty());
+      if (nullable) {
+        EXPECT_NE(slice.find("load volatile ptr"), std::string::npos);
+      }
+      const auto outer =
+          ExtractIrFunction(pres[0], nullable ? "tinylamb_scalar_stage_warm"
+                                              : "tinylamb_scalar_stage");
+      EXPECT_EQ(outer.find("@TinylambFixedBuiltin"), std::string::npos);
+      EXPECT_EQ(outer.find("@TinylambConcat3"), std::string::npos);
+    }
+  }
+}
+
 TEST(JitTest, MultiVarCharCompareUsesCompareTextHelperAndLicmHint) {
   if (!JitInt64Kernels::Available()) GTEST_SKIP();
   using enum LambScalar::Kind;

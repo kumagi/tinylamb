@@ -1670,11 +1670,11 @@ void AnalyzeStageFrames(const LambScalar* filter,
 // L3/L14: partitions a merged multi-root projection-only `LambScalar` DAG
 // (`programs.size() == 1 && prog.outputs.size() >= 2`, the canonical shape
 // produced by `LambProjectionStage::Merge`) into sequential SIMD loop groups
-// when estimated live GPRs exceed `StagePlanOptions::kDefaultMaxLiveGprs`.
+// when estimated live GPRs exceed `gpr_budget` (0: one group per component).
 // Roots sharing a computed node for which `ShouldRematAcrossCut` returns false
 [[nodiscard]] vector<MultiRootProjGroup> BuildMultiRootProjGroups(
     const LambScalar& prog, const StageOptResult* opt, bool has_input_bms,
-    bool carry_out_nulls, uint64_t only_roots_mask) {
+    bool carry_out_nulls, uint64_t only_roots_mask, size_t gpr_budget) {
   const size_t total_nr = prog.outputs.size();
   const size_t n = prog.code.size();
   if (total_nr < 2U || n == 0U) return {};
@@ -1689,11 +1689,10 @@ void AnalyzeStageFrames(const LambScalar* filter,
   if (nr < 2U) return {};
   const size_t in_w = has_input_bms ? 2U : 1U;
   const size_t out_w = carry_out_nulls ? 2U : 1U;
-  constexpr size_t kBudget = StagePlanOptions::kDefaultMaxLiveGprs;
   const size_t base_gprs = 2U + (prog.RequiredBindings().query ? 1U : 0U);
   if (only_roots_mask == 0ULL &&
       base_gprs + static_cast<size_t>(prog.num_inputs) * in_w + nr * out_w <=
-          kBudget) {
+          gpr_budget) {
     return {};
   }
 
@@ -1740,7 +1739,7 @@ void AnalyzeStageFrames(const LambScalar* filter,
     std::ranges::sort(ins);
     ins.erase(std::unique(ins.begin(), ins.end()), ins.end());
   }
-  if (base_gprs + distinct_in * in_w + nr * out_w <= kBudget) return {};
+  if (base_gprs + distinct_in * in_w + nr * out_w <= gpr_budget) return {};
   // Fail closed if any unreachable instruction could raise an error/replay.
   for (size_t id = 0; id < n; ++id) {
     if (covered[id] == 0U && (meta[id].MayError() || meta[id].HasFatal())) {
@@ -1895,7 +1894,7 @@ void AnalyzeStageFrames(const LambScalar* filter,
       auto& cur = groups.back();
       const size_t m_in = union_count(cur.in_slots, c.in_slots);
       const size_t m_out = cur.roots.size() + c.roots.size();
-      if (base_gprs + m_in * in_w + m_out * out_w <= kBudget) {
+      if (base_gprs + m_in * in_w + m_out * out_w <= gpr_budget) {
         cur.roots.insert(cur.roots.end(), c.roots.begin(), c.roots.end());
         for (size_t id = 0; id < n; ++id) cur.needed[id] |= c.needed[id];
         merge_sorted(cur.in_slots, c.in_slots);

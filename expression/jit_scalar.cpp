@@ -155,6 +155,22 @@ vector<IsomorphicRoots> GroupIsomorphicRoots(const LambScalar& prog,
   });
   return classes;
 }
+// Replaces every use of the entry-block load `ld` in another block by its own
+// copy next to that use. The copies are volatile so that LICM and GVN leave
+// them there, so `ld` must read memory that nothing writes after it.
+void SinkLoadToUses(llvm::LoadInst* ld) {
+  for (llvm::Use& use : llvm::make_early_inc_range(ld->uses())) {
+    auto* user = llvm::cast<llvm::Instruction>(use.getUser());
+    if (user->getParent() == ld->getParent()) continue;
+    llvm::Instruction* at = user;
+    if (auto* phi = llvm::dyn_cast<llvm::PHINode>(user))
+      at = phi->getIncomingBlock(use)->getTerminator();
+    auto* copy = llvm::cast<llvm::LoadInst>(ld->clone());
+    copy->setVolatile(true);
+    copy->insertBefore(at->getIterator());
+    use.set(copy);
+  }
+}
 }  // namespace
 
 void CodegenBuilder::EmitStage(
@@ -3518,8 +3534,8 @@ void CodegenBuilder::EmitStage(
     BB* dn = u.BB(fn, "nw.cont");
     Val* flush = u.Eq(bo, u.I64(63));
     if (null_flush_end != nullptr) {
-      flush = u.Or(flush, u.Eq(u.b.CreateAdd(cur_pos, u.I64(1), "", true),
-                               null_flush_end));
+      flush = u.Or(flush, Uge(u, u.b.CreateAdd(cur_pos, u.I64(1), "", true),
+                              null_flush_end));
     }
     CBr(u, flush, fl, dn, u.UnlikelyWeights());
     SetIP(u, fl);
@@ -4028,11 +4044,30 @@ void CodegenBuilder::EmitStage(
         // and literals (N x `ROUND(a / b, 2)`, N x `CASE WHEN s = 'lit'`) share
         // one slice function.
         vector<IsomorphicRoots> shared;
-        if (any_call && !filter && split_pass == 0 && !mr_groups.empty()) {
+        if (any_call && !filter && split_pass == 0) {
+          // The pointer budget above does not know that few registers survive a
+          // call, so share below it too unless a root would then repeat
+          // another's expensive node.
+          vector<MultiRootProjGroup> cut = mr_groups;
+          if (cut.empty()) {
+            cut = BuildMultiRootProjGroups(
+                *programs[0], &proj_opts[0], /*has_input_bms=*/!assume_nonnull,
+                /*carry_out_nulls=*/carry_nw, active_root_mask,
+                /*gpr_budget=*/0U);
+            if (std::ranges::any_of(
+                    cut, [](const auto& g) { return g.roots.size() != 1U; })) {
+              cut.clear();
+            }
+          }
           vector<size_t> roots;
-          for (const auto& g : mr_groups)
+          for (const auto& g : cut)
             roots.insert(roots.end(), g.roots.begin(), g.roots.end());
           shared = GroupIsomorphicRoots(*programs[0], proj_opts[0], roots);
+          if (!shared.empty()) mr_groups = std::move(cut);
+        }
+        if (split_pass == 0 && shared.empty() &&
+            programs[0]->outputs.size() < 4U) {
+          return false;
         }
         auto is_shared = [&](size_t ri) {
           return std::ranges::any_of(shared, [&](const auto& c) {
@@ -4083,9 +4118,10 @@ void CodegenBuilder::EmitStage(
           }
           return cur_err;
         };
-        // Emits `slice(outputs, words, rows, literals, arena) -> failed` for
-        // `c.roots[0]` with every output, column, and literal word read from
-        // `words`, and calls it once per root.
+        // Emits `slice(parked, outputs, words, rows, literals, arena) ->
+        // failed` for `c.roots[0]` with every output, column, and literal word
+        // read from `words`, and calls it once per root. `parked` is scratch
+        // memory for pointers that would otherwise be spilled.
         auto emit_shared = [&](const IsomorphicRoots& c) {
           const LambScalar& prog = *programs[0];
           const size_t rep = c.roots[0];
@@ -4118,15 +4154,17 @@ void CodegenBuilder::EmitStage(
               if (words[k * stride + j] != words[j]) return false;
             return true;
           };
-          LFn* slice = u.CreateFn(u.i64, {u.ptr, u.ptr, u.i64, u.ptr, u.ptr},
-                                  "tinylamb_scalar_stage_slice",
-                                  LFn::InternalLinkage, {4}, {0, 1, 3});
+          LFn* slice =
+              u.CreateFn(u.i64, {u.ptr, u.ptr, u.ptr, u.i64, u.ptr, u.ptr},
+                         "tinylamb_scalar_stage_slice", LFn::InternalLinkage,
+                         {0, 5}, {1, 2, 4}, {}, {0});
           slice->addFnAttr(Attr::NoInline);
           slice->addFnAttr(Attr::NoUnwind);
           slice->addFnAttr(Attr::WillReturn);
           Val* driver_literals =
               frame.literals ? frame.literals : static_cast<Val*>(null_ptr);
           Val* driver_arena = arena_val;
+          size_t num_parked = 0;
           {
             const auto saved_ip = u.b.saveIP();
             LFn* const saved_fn = std::exchange(fn, slice);
@@ -4136,11 +4174,34 @@ void CodegenBuilder::EmitStage(
             u.Entry(slice);
             BB* const saved_overflow =
                 std::exchange(overflow, u.BB(slice, "overflow"));
-            Val* outs = slice->getArg(0);
-            arena_val = slice->getArg(4);
+            Val* outs = slice->getArg(1);
+            // Pointers the loop holds: `{data, bitmap}` per input, `{values,
+            // nulls}`, the literals and their headers, and the arena.
+            size_t pointers =
+                c.leaves[0].inputs.size() * (assume_nonnull ? 1U : 2U) +
+                (carry_nw ? 2U : 1U) + 1U;
+            if (frame.literals) ++pointers;
+            for (const auto& [slot, unused] : c.leaves[0].literals)
+              pointers += size_t{header_word(slot).has_value()};
+            // When they do not fit beside the values the calls keep live, store
+            // them once and read each where it is used, instead of spilling and
+            // restoring them all per row.
+            constexpr size_t kMaxHeldPointers = 7;
+            const bool parks = pointers > kMaxHeldPointers;
+            vector<llvm::LoadInst*> parked;
+            auto park = [&](Val* v) -> Val* {
+              if (!parks || llvm::isa<llvm::Constant>(v)) return v;
+              Val* idx = u.I64(parked.size());
+              TagAlias(u.StoreAt(v->getType(), v, slice->getArg(0), idx),
+                       in_scope_md, all_out_md);
+              parked.push_back(llvm::cast<llvm::LoadInst>(
+                  load_in(v->getType(), slice->getArg(0), idx)));
+              return parked.back();
+            };
+            arena_val = park(slice->getArg(5));
             auto word_at = [&](size_t j) -> Val* {
               if (shared_word(j)) return u.I64(words[j]);
-              return load_in(u.i64, slice->getArg(1), u.I64(j));
+              return load_in(u.i64, slice->getArg(2), u.I64(j));
             };
             auto out_ptr = [&](Val* word) -> Val* {
               auto* ld = u.LoadAt(u.ptr, outs, word);
@@ -4153,10 +4214,11 @@ void CodegenBuilder::EmitStage(
               for (const auto& [slot, unused] : c.leaves[0].inputs) {
                 Val* word = word_at(j++);
                 InputBinding& col = frame.cols[slot];
-                col.data = load_in(u.ptr, inputs, word);
-                col.bitmap = assume_nonnull ? nullptr
-                                            : load_in(u.ptr, inputs,
-                                                      u.Add(word, u.I64(1)));
+                col.data = park(load_in(u.ptr, inputs, word));
+                col.bitmap =
+                    assume_nonnull
+                        ? nullptr
+                        : park(load_in(u.ptr, inputs, u.Add(word, u.I64(1))));
               }
             }
             vector<MultiRootProjGroup> body(1);
@@ -4165,15 +4227,15 @@ void CodegenBuilder::EmitStage(
                                   span<const uint32_t>(&prog.outputs[rep], 1),
                                   false, &body[0].needed);
             if (frame.literals) {
-              frame.literals = slice->getArg(3);
+              frame.literals = park(slice->getArg(4));
               frame.derived = init_derived(prog, frame.literals);
             }
             for (const auto& [slot, unused] : c.leaves[0].literals) {
-              literal_words[slot] = word_at(j);
+              literal_words[slot] = park(word_at(j));
               if (header_word(slot)) {
                 frame.derived[LambScalar::DerivedUseKey(
                     LambScalar::DerivedKind::kSliceHeader8, slot)] = {
-                    Gep(u, u.i64, frame.literals, word_at(j + 1U)),
+                    park(Gep(u, u.i64, slice->getArg(4), word_at(j + 1U))),
                     frame.literals};
               }
               j += 2U;
@@ -4181,15 +4243,17 @@ void CodegenBuilder::EmitStage(
             precomputed[0] =
                 precompute(prog, frame.literals, &proj_opts[0], body[0].needed);
             Val* out_word = word_at(0);
-            bindings[rep].values = out_ptr(out_word);
+            bindings[rep].values = park(out_ptr(out_word));
             if (carry_nw)
-              bindings[rep].nulls = out_ptr(u.Add(out_word, u.I64(1)));
-            null_flush_end = slice->getArg(2);
-            Val* failed = run_slices(u.I64(0), slice->getArg(2),
+              bindings[rep].nulls = park(out_ptr(u.Add(out_word, u.I64(1))));
+            null_flush_end = slice->getArg(3);
+            Val* failed = run_slices(u.I64(0), slice->getArg(3),
                                      sink_errors ? BFalse(u) : nullptr, body);
             Ret(u, sink_errors ? u.Z64(failed) : u.I64(0));
             SetIP(u, overflow);
             Ret(u, u.I64(1));
+            for (llvm::LoadInst* ld : parked) SinkLoadToUses(ld);
+            num_parked = parked.size();
             null_flush_end = nullptr;
             literal_words.clear();
             precomputed[0] = saved_consts;
@@ -4201,11 +4265,18 @@ void CodegenBuilder::EmitStage(
             u.b.restoreIP(saved_ip);
           }
           Val* table = EmitConstArrayGlobal<uint64_t>(u, "l19.roots", words);
+          Val* scratch = null_ptr;
+          if (num_parked > 0U) {
+            scratch =
+                llvm::IRBuilder<>(&fn->getEntryBlock(),
+                                  fn->getEntryBlock().begin())
+                    .CreateAlloca(llvm::ArrayType::get(u.i64, num_parked));
+          }
           EmitLoopRegion<1U>(
               fn, u.I64(0), u.I64(c.roots.size()), {}, tag + ".iso",
               [&](Val* k, const auto&) -> vector<Val*> {
                 Val* bad = u.b.CreateCall(
-                    slice, {outer->getArg(0),
+                    slice, {scratch, outer->getArg(0),
                             Gep(u, u.i64, table, u.Mul(k, u.I64(stride))),
                             total_rows, driver_literals, driver_arena});
                 EmitBailIf(fn, u.Ne(bad, u.I64(0)), overflow, "iso.ok");
@@ -4241,7 +4312,7 @@ void CodegenBuilder::EmitStage(
       };
       if (!filter && !packed && is_dense && start_arg == nullptr &&
           !is_escape_region && use_opt_facts && programs.size() == 1U &&
-          programs[0]->outputs.size() >= 4U) {
+          programs[0]->outputs.size() >= (any_call ? 3U : 4U)) {
         // L19 vertical slicing for wide scalar multi-root projections (e.g.
         // 7-way CASE WHEN with string calls) inside 256-row L1-hot tiles so
         // only a handful of output pointers and null-word PHIs are live per
