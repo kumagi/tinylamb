@@ -9457,6 +9457,120 @@ Alts ImplementSort(const Memo& memo, GroupId child_gid, const LE& le,
   return out;
 }
 
+// Matches `OocGroupAggSink::CompactState::CompactAdmissibleChildType`
+// (`executor/detail/pipeline/ooc_group_agg_sink.cpp`).
+bool CompactAdmissibleChildType(AggregationType at, VT ct) noexcept {
+  const bool is_min_max =
+      at == AggregationType::kMin || at == AggregationType::kMax;
+  return ct == VT::kNull || ct == VT::kInt64 || ct == VT::kDouble ||
+         ct == VT::kNumeric ||
+         (is_min_max && (ct == VT::kDate || ct == VT::kTime));
+}
+
+// Fail-closed static resolution of an aggregate child expression's ValueType.
+// Returns `std::nullopt` whenever unresolved so compact-state discounts are
+// never granted speculatively.
+std::optional<VT> TryResolveAggChildValueType(
+    const Expr& e, const Schema& sc,  // NOLINT(misc-no-recursion)
+    size_t depth = 0) {
+  if (!e || depth > 32) {
+    return std::nullopt;
+  }
+  if (e->Type() == TT::kColumnValue) {
+    const Column* col = FindCol(sc, AsCol(e));
+    if (col == nullptr || col->IsVector()) {
+      return std::nullopt;
+    }
+    return col->Type();
+  }
+  if (e->Type() == TT::kConstantValue) {
+    const Value& v = e->AsConstantValue().GetValue();
+    if (v.IsNull()) {
+      return VT::kNull;
+    }
+    if (v.IsVector()) {
+      return std::nullopt;
+    }
+    return v.type;
+  }
+  if (e->Type() == TT::kFunctionCallExp) {
+    const auto& fn = e->AsFunctionCallExpression();
+    if (IdentifierEquals(fn.FuncName(), "collate") && !fn.Args().empty()) {
+      return TryResolveAggChildValueType(fn.Args()[0], sc, depth + 1);
+    }
+  }
+  try {
+    switch (e->ResultType(sc).GetType()) {
+      case TT::kInteger:
+      case TT::kBigInt:
+        return VT::kInt64;
+      case TT::kDouble:
+        return VT::kDouble;
+      case TT::kNumeric:
+        return VT::kNumeric;
+      case TT::kDate:
+        return VT::kDate;
+      case TT::kTime:
+        return VT::kTime;
+      case TT::kVarChar:
+        return VT::kVarChar;
+      case TT::kBytes:
+        return VT::kBytes;
+      case TT::kTimestamp:
+        return VT::kTimestamp;
+      case TT::kDatetime:
+        return VT::kDatetime;
+      case TT::kInterval:
+        return VT::kInterval;
+      case TT::kArray:
+        return VT::kArray;
+      default:
+        return std::nullopt;
+    }
+  } catch (const std::exception&) {
+    return std::nullopt;
+  }
+}
+
+bool IsCompactAggregateExpr(const AggregateExpression& ag, size_t num_gkeys,
+                            const Schema& csc) {
+  const PartialAggMode pm = ag.GetPartialMode();
+  const AggregationType at = ag.GetType();
+  const bool is_compact_kind =
+      at == AggregationType::kCount || at == AggregationType::kSum ||
+      at == AggregationType::kAvg || at == AggregationType::kMin ||
+      at == AggregationType::kMax;
+  if (num_gkeys > 16 || !is_compact_kind || ag.Distinct() ||
+      ag.HasWhereFilter() || ag.NeedsGroupContext() || ag.HasInnerGroupBy() ||
+      ag.ArrayElementSqlType() == "BIGNUMERIC") {
+    return false;
+  }
+  const bool simple_raw =
+      pm == PartialAggMode::kNone ||
+      (pm == PartialAggMode::kPartial &&
+       (at == AggregationType::kSum || at == AggregationType::kAvg));
+  const bool partial_in =
+      (at == AggregationType::kSum || at == AggregationType::kAvg) &&
+      (pm == PartialAggMode::kCombine || pm == PartialAggMode::kFinal);
+  if (!simple_raw && !partial_in) {
+    return false;
+  }
+  if (partial_in) {
+    return ColOff(ag.Child(), csc) >= 0;
+  }
+  if (ag.Child() && (ExpressionContainsQuery(ag.Child()) ||
+                     ContainsVolatileCall(ag.Child()))) {
+    return false;
+  }
+  if (at != AggregationType::kCount) {
+    const std::optional<VT> ct = TryResolveAggChildValueType(ag.Child(), csc);
+    if (!ct.has_value() || !CompactAdmissibleChildType(at, *ct)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 Alts MakeTopNAlt(Plan child, const std::vector<SortKey>& skeys, const LE& le,
                  double in_rows, const RC& ctx, std::optional<double> cc = {}) {
   std::vector<TopNKey> keys;
@@ -10283,32 +10397,8 @@ Alts ImplAggregation(const RuleArgs& a) {
   size_t partial_state_aggs = 0;
   size_t partial_consume_aggs = 0;
   double distinct_state_rows = 0.0;
-  const auto is_compact_agg_kind = [](AggregationType at) noexcept {
-    return at == AggregationType::kCount || at == AggregationType::kSum ||
-           at == AggregationType::kAvg || at == AggregationType::kMin ||
-           at == AggregationType::kMax;
-  };
   const auto check_compact_agg = [&](const AggregateExpression& ag) {
-    const PartialAggMode pm = ag.GetPartialMode();
-    const AggregationType at = ag.GetType();
-    const bool simple_raw =
-        !ag.Distinct() && !ag.HasWhereFilter() && !ag.NeedsGroupContext() &&
-        !ag.HasInnerGroupBy() &&
-        (pm == PartialAggMode::kNone ||
-         (pm == PartialAggMode::kPartial &&
-          (at == AggregationType::kSum || at == AggregationType::kAvg)));
-    const bool partial_in =
-        !ag.Distinct() && !ag.HasWhereFilter() && !ag.NeedsGroupContext() &&
-        !ag.HasInnerGroupBy() &&
-        (at == AggregationType::kSum || at == AggregationType::kAvg) &&
-        (pm == PartialAggMode::kCombine || pm == PartialAggMode::kFinal);
-    const bool compact_ok =
-        gkeys.size() <= 16 && (simple_raw || partial_in) &&
-        is_compact_agg_kind(at) && ag.ArrayElementSqlType() != "BIGNUMERIC" &&
-        (partial_in ? (ColOff(ag.Child(), csc) >= 0)
-                    : (!ag.Child() || (!ExpressionContainsQuery(ag.Child()) &&
-                                       !ContainsVolatileCall(ag.Child()))));
-    if (!compact_ok) {
+    if (!IsCompactAggregateExpr(ag, gkeys.size(), csc)) {
       has_noncompact_agg = true;
     }
   };
@@ -10343,7 +10433,6 @@ Alts ImplAggregation(const RuleArgs& a) {
       if (ag.GetPartialMode() != PartialAggMode::kNone) {
         has_partial_mode = true;
         const PartialAggMode pm = ag.GetPartialMode();
-        const AggregationType at = ag.GetType();
         if (pm == PartialAggMode::kPartial || pm == PartialAggMode::kCombine) {
           ++partial_state_aggs;
         }
@@ -10351,15 +10440,8 @@ Alts ImplAggregation(const RuleArgs& a) {
           ++partial_consume_aggs;
         }
         const bool compact_partial_ok =
-            gkeys.size() <= 16 && !ag.Distinct() && !ag.HasWhereFilter() &&
-            !ag.NeedsGroupContext() && !ag.HasInnerGroupBy() &&
-            (at == AggregationType::kSum || at == AggregationType::kAvg) &&
-            ag.ArrayElementSqlType() != "BIGNUMERIC" &&
-            (pm == PartialAggMode::kPartial
-                 ? (ag.Child() != nullptr &&
-                    !ExpressionContainsQuery(ag.Child()) &&
-                    !ContainsVolatileCall(ag.Child()))
-                 : (ColOff(ag.Child(), csc) >= 0));
+            IsCompactAggregateExpr(ag, gkeys.size(), csc) &&
+            (pm != PartialAggMode::kPartial || ag.Child() != nullptr);
         if (!compact_partial_ok) {
           has_noncompact_partial_mode = true;
         }

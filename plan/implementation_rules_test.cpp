@@ -12097,5 +12097,120 @@ TEST_F(ImplementationRulesTest,
   ASSERT_SUCCESS(tx.Abort());
 }
 
+TEST_F(ImplementationRulesTest,
+       GroupJoinFuseAndSurrogateDimCheckCompactAdmissibleChildType) {
+  const std::string sfx = RandomString(8);
+  TransactionContext tx = db_->BeginContext();
+  const Schema fact_sc(
+      "cp13_f_" + sfx,
+      {Column("dim_id", ValueType::kInt64, Constraint(Constraint::kNotNull)),
+       Column("tag", ValueType::kVarChar), Column("raw", ValueType::kBytes),
+       Column("ts", ValueType::kTimestamp), Column("dt", ValueType::kDate),
+       Column("tm", ValueType::kTime),
+       Column("val", ValueType::kInt64, Constraint(Constraint::kNotNull)),
+       Column("dbl", ValueType::kDouble)});
+  const Schema dim_sc(
+      "cp13_d_" + sfx,
+      {Column("id", ValueType::kInt64, Constraint(Constraint::kPrimaryKey)),
+       Column("cat", ValueType::kVarChar)});
+  ASSIGN_OR_ASSERT_FAIL(Table, ft, db_->CreateTable(tx, fact_sc));
+  ASSIGN_OR_ASSERT_FAIL(Table, dt, db_->CreateTable(tx, dim_sc));
+  ASSERT_SUCCESS(tx.PreCommit());
+
+  auto make_stats = [](const Schema& sc, size_t rows, size_t ndv) {
+    TableStatistics ts(sc);
+    std::vector<ColumnStats> cols;
+    cols.reserve(sc.ColumnCount());
+    for (size_t i = 0; i < sc.ColumnCount(); ++i) {
+      cols.push_back(ColumnStats::FromRawParts(sc.GetColumn(i).Type(), rows, 0,
+                                               ndv, {}, {}, {}, {}, 0.0));
+    }
+    ts.Assign(rows, std::move(cols));
+    return ts;
+  };
+  const Plan f_scan = std::make_shared<RelationRenamePlan>(
+      std::make_shared<FullScanPlan>(ft, make_stats(fact_sc, 100000, 1000)),
+      "f", std::string(fact_sc.Name()));
+  const Plan d_scan = std::make_shared<RelationRenamePlan>(
+      std::make_shared<FullScanPlan>(dt, make_stats(dim_sc, 1000, 1000)), "d",
+      std::string(dim_sc.Name()));
+  const Plan hj_mem = std::make_shared<ProductPlan>(
+      f_scan, std::vector<ColumnName>{ColumnName("f", "dim_id")}, d_scan,
+      std::vector<ColumnName>{ColumnName("d", "id")}, HashJoinMode::kInMemory,
+      JoinKind::kInner, size_t{100000});
+  const Plan hj_hyb = std::make_shared<ProductPlan>(
+      f_scan, std::vector<ColumnName>{ColumnName("f", "dim_id")}, d_scan,
+      std::vector<ColumnName>{ColumnName("d", "id")}, HashJoinMode::kHybrid,
+      JoinKind::kInner, size_t{100000});
+
+  auto agg_alt = [&](const Plan& child, const std::string& gcol,
+                     AggregationType at, const Expression& arg) {
+    Memo memo;
+    const GroupId gj = memo.Build({"f", "d"});
+    const GroupId ga = memo.EnsureDerivedGroup({"f", "d"}, "agg");
+    const Expression gk = ColumnValueExp(ColumnName("d", gcol));
+    LogicalExpression le{
+        .operation = LogicalOperator::kAggregation,
+        .children = {gj},
+        .target_list = {
+            NamedExpression("g", gk),
+            NamedExpression("a", AggregateExpressionExp(at, arg, false))},
+        .grouping_sets = {gk}};
+    RuleContext rctx;
+    rctx.effective_dop = 1;
+    rctx.operator_memory_budget_bytes = size_t{64} << 20;
+    const auto alts =
+        FindRule("aggregation")
+            .Apply(memo, ga, le,
+                   {BestPlan{
+                       .plan = child, .estimated_rows = 100000.0, .group = gj}},
+                   PhysicalProperties{}, rctx);
+    EXPECT_FALSE(alts.empty());
+    return alts[0];
+  };
+  auto col = [](const std::string& n) {
+    return ColumnValueExp(ColumnName("f", n));
+  };
+
+  // Inadmissible child types must fail closed for both GroupJoinFuse (`id`)
+  // and SurrogateDim (`cat`).
+  for (const std::string& gk : {std::string("id"), std::string("cat")}) {
+    EXPECT_DOUBLE_EQ(
+        agg_alt(hj_mem, gk, AggregationType::kMin, col("tag")).local_cost,
+        agg_alt(hj_hyb, gk, AggregationType::kMin, col("tag")).local_cost)
+        << "MIN(VARCHAR) " << gk;
+    EXPECT_DOUBLE_EQ(
+        agg_alt(hj_mem, gk, AggregationType::kMax, col("ts")).local_cost,
+        agg_alt(hj_hyb, gk, AggregationType::kMax, col("ts")).local_cost)
+        << "MAX(TIMESTAMP) " << gk;
+    EXPECT_DOUBLE_EQ(
+        agg_alt(hj_mem, gk, AggregationType::kMax, col("raw")).local_cost,
+        agg_alt(hj_hyb, gk, AggregationType::kMax, col("raw")).local_cost)
+        << "MAX(BYTES) " << gk;
+    EXPECT_DOUBLE_EQ(
+        agg_alt(hj_mem, gk, AggregationType::kSum, col("dt")).local_cost,
+        agg_alt(hj_hyb, gk, AggregationType::kSum, col("dt")).local_cost)
+        << "SUM(DATE) " << gk;
+    EXPECT_DOUBLE_EQ(
+        agg_alt(hj_mem, gk, AggregationType::kMin, col("missing_col"))
+            .local_cost,
+        agg_alt(hj_hyb, gk, AggregationType::kMin, col("missing_col"))
+            .local_cost)
+        << "unresolved MIN " << gk;
+  }
+
+  // Admissible types retain the compact GroupJoinFuse discount.
+  EXPECT_LT(agg_alt(hj_mem, "id", AggregationType::kMin, col("dt")).local_cost,
+            agg_alt(hj_hyb, "id", AggregationType::kMin, col("dt")).local_cost);
+  EXPECT_LT(agg_alt(hj_mem, "id", AggregationType::kMax, col("tm")).local_cost,
+            agg_alt(hj_hyb, "id", AggregationType::kMax, col("tm")).local_cost);
+  EXPECT_LT(
+      agg_alt(hj_mem, "id", AggregationType::kMax, col("dbl")).local_cost,
+      agg_alt(hj_hyb, "id", AggregationType::kMax, col("dbl")).local_cost);
+  EXPECT_LT(
+      agg_alt(hj_mem, "id", AggregationType::kCount, col("tag")).local_cost,
+      agg_alt(hj_hyb, "id", AggregationType::kCount, col("tag")).local_cost);
+}
+
 }  // namespace
 }  // namespace tinylamb
