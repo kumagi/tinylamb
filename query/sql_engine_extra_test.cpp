@@ -11708,32 +11708,36 @@ TEST_F(SqlEngineExtraTest,
     EXPECT_DOUBLE_EQ(peek->observed_rows, 2.0);
     // Verify optimizer lookup hits the exact persisted entry via committed
     // TableLayoutEpoch after reopen (and across a second rolled-back DML).
-    s2.CeFeedback().Record(*key, 42.0, 1.0);
-    const auto explain_rows =
-        RunSql(&s2, &ro, "EXPLAIN SELECT id FROM rb_t WHERE a = 10");
+    const uint64_t hits_before = s2.CeFeedback().HitCount();
+    const uint64_t misses_before = s2.CeFeedback().MissCount();
+    ASSERT_FALSE(
+        RunSql(&s2, &ro, "EXPLAIN SELECT id FROM rb_t WHERE a = 10").empty());
     ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
-    std::string explain_text;
-    for (const Row& r : explain_rows) {
-      if (r.Count() > 0 && !r[0].IsNull()) {
-        explain_text += r[0].AsString() + "\n";
-      }
+    EXPECT_GT(s2.CeFeedback().HitCount(), hits_before);
+    EXPECT_EQ(s2.CeFeedback().MissCount(), misses_before);
+    // A rolled-back write in another session bumps volatile LayoutGeneration
+    // without changing committed TableLayoutEpoch; s2 (and a fresh session s3)
+    // must still hit the exact key (the aborting session itself clears its
+    // local cache via CeFeedbackAbortClearHook).
+    {
+      SqlEngine writer(*db2);
+      auto rb2 = db2->BeginContext();
+      RunSql(&writer, &rb2, "INSERT INTO rb_t VALUES (1000, 10)");
+      ASSERT_EQ(rb2.Abort(), Status::kSuccess);
     }
-    EXPECT_NE(explain_text.find("42"), std::string::npos) << explain_text;
-    auto rb2 = db2->BeginContext();
-    RunSql(&s2, &rb2, "INSERT INTO rb_t VALUES (1000, 10)");
-    ASSERT_EQ(rb2.Abort(), Status::kSuccess);
+    const uint64_t hits_rb = s2.CeFeedback().HitCount();
+    const uint64_t misses_rb = s2.CeFeedback().MissCount();
     auto ro2 = db2->BeginReadOnlyContext();
-    const auto explain_after_rb =
-        RunSql(&s2, &ro2, "EXPLAIN SELECT id FROM rb_t WHERE a = 10");
+    ASSERT_FALSE(
+        RunSql(&s2, &ro2, "EXPLAIN SELECT id FROM rb_t WHERE a = 10").empty());
+    EXPECT_GT(s2.CeFeedback().HitCount(), hits_rb);
+    EXPECT_EQ(s2.CeFeedback().MissCount(), misses_rb);
+    SqlEngine s3(*db2);
+    ASSERT_FALSE(
+        RunSql(&s3, &ro2, "EXPLAIN SELECT id FROM rb_t WHERE a = 10").empty());
+    EXPECT_GT(s3.CeFeedback().HitCount(), 0U);
+    EXPECT_EQ(s3.CeFeedback().MissCount(), 0U);
     ASSERT_EQ(ro2.PreCommit(), Status::kSuccess);
-    std::string explain_after_text;
-    for (const Row& r : explain_after_rb) {
-      if (r.Count() > 0 && !r[0].IsNull()) {
-        explain_after_text += r[0].AsString() + "\n";
-      }
-    }
-    EXPECT_NE(explain_after_text.find("42"), std::string::npos)
-        << explain_after_text;
     db2->DeleteAll();
   }
 }
