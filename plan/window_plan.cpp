@@ -557,14 +557,17 @@ size_t WindowPlan::EstimateOutputRows(
 
 WindowPlan::WindowPlan(Plan child, std::vector<NamedExpression> window_outputs,
                        WindowMemoryPolicy memory,
-                       std::optional<size_t> ranking_limit)
+                       std::optional<size_t> ranking_limit,
+                       std::optional<size_t> ranking_limit_slot)
     : child_(std::move(child)),
       window_outputs_(std::move(window_outputs)),
       schema_(BuildWindowSchema(child_ ? child_->GetSchema() : Schema(),
                                 window_outputs_)),
       stats_(BuildWindowStats(child_, schema_, window_outputs_, ranking_limit)),
       memory_(memory),
-      ranking_limit_(ranking_limit) {}
+      ranking_limit_(ranking_limit),
+      ranking_limit_slot_(ranking_limit_.has_value() ? ranking_limit_slot
+                                                     : std::nullopt) {}
 
 bool WindowPlan::CallsShareOnePartitionKey() const {
   if (window_outputs_.empty()) {
@@ -650,7 +653,11 @@ std::string WindowPlan::ToString() const {
   }
   output << "]";
   if (ranking_limit_.has_value()) {
-    output << " (ranking_limit=" << *ranking_limit_ << ")";
+    output << " (ranking_limit=" << *ranking_limit_;
+    if (ranking_limit_slot_.has_value()) {
+      output << ", slot=" << *ranking_limit_slot_;
+    }
+    output << ")";
   }
   return output.str();
 }

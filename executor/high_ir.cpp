@@ -13,6 +13,7 @@
 #include "common/join_kind.hpp"
 #include "common/memory_budget.hpp"
 #include "common/platform/process.hpp"
+#include "common/string_util.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/detail/expression_eval.hpp"
 #include "executor/detail/hash_join_mode.hpp"
@@ -1117,9 +1118,9 @@ AdaptedPlanResult AdaptDownstreamPlanForL1b(
       if (!ch.replaced) {
         return {node, false};
       }
-      auto rebuilt =
-          make_shared<WindowPlan>(std::move(ch.plan), win.WindowOutputs(),
-                                  win.Memory(), win.RankingLimit());
+      auto rebuilt = make_shared<WindowPlan>(
+          std::move(ch.plan), win.WindowOutputs(), win.Memory(),
+          win.RankingLimit(), win.RankingLimitSlot());
       bind_rid(rebuilt);
       return {std::move(rebuilt), true};
     }
@@ -1936,10 +1937,43 @@ size_t Importer::Add(const Plan& binding) {
     }
     case Kind::kWindow: {
       const auto& ins = *static_cast<const WindowPlan*>(p);
-      node.attrs.emplace<LambWindow>().spec =
-          std::make_shared<const LambWindow::Spec>(
-              ins.WindowOutputs(), ins.Memory().memory_budget_bytes,
-              ins.SpillCapable());
+      auto& win = node.attrs.emplace<LambWindow>();
+      win.spec = std::make_shared<const LambWindow::Spec>(
+          ins.WindowOutputs(), ins.Memory().memory_budget_bytes,
+          ins.SpillCapable());
+      if (const auto cap = ins.RankingLimit(); cap.has_value()) {
+        std::optional<size_t> slot = ins.RankingLimitSlot();
+        if (!slot.has_value()) {
+          std::optional<size_t> unique_slot;
+          std::string unique_fn;
+          bool ambiguous = false;
+          for (size_t i = 0; i < win.spec->outputs.size(); ++i) {
+            const Expression& e = win.spec->outputs[i].expression;
+            if (!e || e->Type() != TypeTag::kWindowFunctionExp) continue;
+            const std::string fn =
+                AsciiToUpper(e->AsWindowFunctionCallExpression().function);
+            if (fn != "ROW_NUMBER" && fn != "RANK" && fn != "DENSE_RANK") {
+              continue;
+            }
+            if (!HighRankingLimit::Supports(win.spec->outputs, i, *cap)) {
+              ambiguous = true;
+              break;
+            }
+            if (!unique_slot.has_value()) {
+              unique_slot = i;
+              unique_fn = fn;
+            } else if (unique_fn != fn) {
+              ambiguous = true;
+              break;
+            }
+          }
+          if (!ambiguous) slot = unique_slot;
+        }
+        if (slot.has_value() &&
+            HighRankingLimit::Supports(win.spec->outputs, *slot, *cap)) {
+          win.ranking_limit = HighRankingLimit{*slot, *cap};
+        }
+      }
       input(ins.GetSource());
       break;
     }

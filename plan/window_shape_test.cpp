@@ -276,4 +276,27 @@ TEST(WindowShapeTest, PreservesL4NormAndLinfExactUpperAcrossWindowPlan) {
   EXPECT_DOUBLE_EQ(topk_win.GetStats().Column(1).DegreeLinfNorm(), 1.0);
 }
 
+TEST(WindowShapeTest, RankingLimitSlotPreservedAndClearedWithoutCap) {
+  const Plan leaf =
+      std::make_shared<ValuesPlan>(TwoColumnSchema(), std::vector<Row>{});
+  const std::vector<NamedExpression> outputs = {
+      Output("rn", RowNumber("g", /*with_order=*/true))};
+
+  const WindowPlan no_cap_with_slot(leaf, outputs, WindowMemoryPolicy{},
+                                    std::nullopt, size_t{0});
+  const WindowPlan cap_only(leaf, outputs, WindowMemoryPolicy{}, size_t{3});
+  const WindowPlan cap_and_slot(leaf, outputs, WindowMemoryPolicy{}, size_t{3},
+                                size_t{0});
+
+  EXPECT_EQ(no_cap_with_slot.RankingLimit(), std::nullopt);
+  EXPECT_EQ(no_cap_with_slot.RankingLimitSlot(), std::nullopt);
+  EXPECT_EQ(cap_only.RankingLimit(), std::optional<size_t>{3});
+  EXPECT_EQ(cap_only.RankingLimitSlot(), std::nullopt);
+  EXPECT_NE(cap_only.ToString().find("(ranking_limit=3)"), std::string::npos);
+  EXPECT_EQ(cap_and_slot.RankingLimit(), std::optional<size_t>{3});
+  EXPECT_EQ(cap_and_slot.RankingLimitSlot(), std::optional<size_t>{0});
+  EXPECT_NE(cap_and_slot.ToString().find("(ranking_limit=3, slot=0)"),
+            std::string::npos);
+}
+
 }  // namespace tinylamb
