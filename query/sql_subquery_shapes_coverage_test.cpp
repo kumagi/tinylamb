@@ -1175,4 +1175,93 @@ TEST_F(SqlCteViewShadowingTest, RenamedCteAvoidsOtherRelations) {
                 two_rows);
 }
 
+// WITH entries of a parenthesized query belong to that query alone.
+TEST_F(SqlCteViewShadowingTest, ParenthesizedOperandKeepsItsCtesPrivate) {
+  const std::string outer = "WITH c AS (SELECT 1 AS x) ";
+  const std::string first = "(WITH c AS (SELECT 2 AS x) SELECT x FROM c) ";
+  const std::string third = "(WITH c AS (SELECT 3 AS x) SELECT x FROM c)";
+  const std::string reads = "SELECT x FROM c";
+
+  ExpectColumn(outer + first + "UNION ALL " + reads, "2,1");
+  ExpectColumn(outer + "(" + first + ") UNION ALL " + reads, "2,1");
+  ExpectColumn(outer + first + "UNION ALL " + third, "2,3");
+  ExpectColumn(outer + first + "UNION ALL " + third + " UNION ALL " + reads,
+               "2,3,1");
+  ExpectColumn(
+      outer + "(" + first + "UNION ALL " + reads + ") EXCEPT DISTINCT " + reads,
+      "2");
+  ExpectColumn(outer + reads + " UNION ALL " + third, "1,3");
+  ExpectColumn(outer + reads + " UNION ALL " + third + " UNION ALL " + first +
+                   "UNION ALL " + reads,
+               "1,3,2,1");
+  ExpectColumn(first + "UNION ALL " + third, "2,3");
+  ExpectOnlyRow(outer + "SELECT q.x, c.x FROM " + third + " q, c",
+                Row({Value(3), Value(1)}));
+  ExpectColumn(outer + reads +
+                   " WHERE EXISTS (WITH c AS (SELECT 1 AS y) "
+                   "SELECT y FROM c inner_c WHERE inner_c.y = c.x)",
+               "1");
+  // The body of the private CTE reads the outer one.
+  ExpectColumn(outer +
+                   "(WITH c AS (SELECT x + 4 AS x FROM c) SELECT x FROM c) "
+                   "UNION ALL " +
+                   reads,
+               "5,1");
+  ExpectColumn(outer + "(WITH d AS (SELECT x + 4 AS x FROM c) SELECT x FROM d)",
+               "5");
+  // A name that only the first operand declares is a base table elsewhere.
+  const std::string dim =
+      "(WITH dim AS (SELECT 2 AS d_sk) SELECT d_sk FROM dim) ";
+  ExpectColumn(dim + "UNION ALL SELECT d_sk FROM dim", "2,1");
+  ExpectColumn(
+      outer + dim + "UNION ALL SELECT d_sk FROM dim UNION ALL " + reads,
+      "2,1,1");
+}
+
+TEST_F(SqlCteViewShadowingTest, PrivateCtesUnderEverySetOperation) {
+  const std::string outer = "WITH c AS (SELECT 1 AS x UNION ALL SELECT 2) ";
+  const std::string first =
+      "(WITH c AS (SELECT 2 AS x UNION ALL SELECT 9) SELECT x FROM c) ";
+
+  ExpectColumn(outer + first + "INTERSECT DISTINCT SELECT x FROM c", "2");
+  ExpectColumn(outer + first + "EXCEPT DISTINCT SELECT x FROM c", "9");
+  ExpectColumn(outer + first + "UNION DISTINCT SELECT x FROM c ORDER BY x",
+               "1,2,9");
+  ExpectColumn(
+      outer + first + "UNION ALL SELECT x FROM c ORDER BY x DESC LIMIT 3",
+      "9,2,2");
+  ExpectColumn(outer +
+                   "(WITH c AS (SELECT 2 AS x UNION ALL SELECT 9) "
+                   "SELECT x FROM c ORDER BY x DESC LIMIT 1) "
+                   "UNION ALL SELECT x FROM c ORDER BY x LIMIT 5",
+               "1,2,9");
+  ExpectColumn(
+      "WITH c AS (SELECT 5 AS x) (WITH RECURSIVE c AS (SELECT 1 AS x UNION ALL "
+      "SELECT x + 1 FROM c WHERE x < 3) SELECT x FROM c) "
+      "UNION ALL SELECT x FROM c ORDER BY x",
+      "1,2,3,5");
+  ExpectColumn(
+      "WITH RECURSIVE c AS (SELECT 1 AS x UNION ALL "
+      "SELECT x + 1 FROM c WHERE x < 3) (WITH c AS (SELECT 5 AS x) "
+      "SELECT x FROM c) UNION ALL SELECT x FROM c ORDER BY x",
+      "1,2,3,5");
+  ExpectColumn(
+      "WITH RECURSIVE c AS ((WITH c AS (SELECT 5 AS x) SELECT x FROM c) "
+      "UNION ALL SELECT x + 1 FROM c WHERE x < 7) SELECT x FROM c ORDER BY x",
+      "5,6,7");
+}
+
+// The literal template replays the operands with new parameters.
+TEST_F(SqlCteViewShadowingTest, PrivateCtesSurviveLiteralReplay) {
+  for (int i = 0; i < 3; ++i) {
+    const std::string n = std::to_string(10 * i);
+
+    ExpectColumn(
+        "WITH c AS (SELECT 1 + " + n + " AS x) (WITH c AS (SELECT 2 + " + n +
+            " AS x) SELECT x + 100 AS x FROM c) "
+            "UNION ALL SELECT x + 200 FROM c",
+        std::to_string(102 + (10 * i)) + "," + std::to_string(201 + (10 * i)));
+  }
+}
+
 }  // namespace tinylamb

@@ -238,8 +238,10 @@ its name; a non-recursive body sees only the entries before it. The bodies of
 views and SQL functions (`SAFE.` calls and DEFAULT arguments included) are
 visited with an empty scope, and a CTE named like a table they read is renamed
 (`dim$with`), because the body is spliced into the statement the CTE is visible
-in. `UnusedCteName` picks a name no relation of the statement uses. Tests:
-`SqlCteViewShadowingTest.*`.
+in. A CTE that hides an outer one is renamed too, and so are the CTEs of a
+parenthesized query or first set operand, whose WITH entries move to the
+enclosing statement. `UnusedCteName` picks a name no relation of the statement
+uses. Tests: `SqlCteViewShadowingTest.*`.
 
 `derived_plans` is the single description of a planned FROM source: a CTE
 reference, derived table, or sample is planned once and removed from the

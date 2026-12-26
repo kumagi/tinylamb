@@ -889,17 +889,41 @@ const string* FindVisibleCte(SV name) {
 
 // Scope of the main body of `query`: every WITH name is visible. Expanding a
 // definition splices its table names into `query`, so a CTE with one of those
-// names is renamed to keep the spliced reference on the catalog.
-StatusOr<CteNameScope> DeclareCteNames(const Node& query, const Node& with) {
+// names is renamed to keep the spliced reference on the catalog. So is one
+// that hides an outer CTE, and every CTE of a `hoisted` query: the statement
+// that carries them, or that the planner lifts them to, holds other text too.
+StatusOr<CteNameScope> DeclareCteNames(const Node& query, const Node& with,
+                                       bool hoisted) {
   CteNameScope scope{.outer = t_cte_scope, .names = {}};
   const StrSet spliced = TablesReadByExpandedDefinitions(query);
   for (const WithEntry& entry : WithEntries(with)) {
     ASSIGN_OR_RETURN(string, cte_name, Identifier(*entry.name));
     string lowered = Lower(cte_name);
-    string target = spliced.contains(lowered) ? UnusedCteName(cte_name) : "";
+    const bool rename = hoisted || spliced.contains(lowered) ||
+                        FindVisibleCte(lowered) != nullptr;
+    string target = rename ? UnusedCteName(cte_name) : "";
     scope.names.try_emplace(std::move(lowered), std::move(target));
   }
   return scope;
+}
+
+// Appends the WITH entries of `from` to those of `to`.
+void MoveWithQueries(SelectStatement* from, SelectStatement* to) {
+  for (const string& name : from->WithQueryOrder()) {
+    const auto it = from->WithQueries().find(name);
+    if (it == from->WithQueries().end()) {
+      continue;
+    }
+    if (from->IsRecursiveWith(name)) {
+      to->AddRecursiveWithQuery(name, it->second);
+    } else {
+      to->AddWithQuery(name, it->second);
+    }
+    if (const auto* depth = from->RecursiveDepthOf(name)) {
+      to->SetRecursiveDepth(name, *depth);
+    }
+  }
+  from->ClearWithQueries();
 }
 
 // Requires `t_cte_scope` to be the scope DeclareCteNames built for `query`.
@@ -909,6 +933,9 @@ Status ApplyWithClause(const Node& query, SelectStatement* statement) {
     return Status::kSuccess;
   }
   const bool recursive = Lower(with->detail).find("recursive") != kNpos;
+  // Entries hoisted from a parenthesized query may read the ones declared here.
+  SelectStatement hoisted;
+  MoveWithQueries(statement, &hoisted);
   const CteNameScope& declared = *t_cte_scope;
   // A non-recursive body sees only the entries before it, never itself.
   CteNameScope earlier{.outer = declared.outer, .names = {}};
@@ -931,6 +958,7 @@ Status ApplyWithClause(const Node& query, SelectStatement* statement) {
       statement->AddWithQuery(cte_name, std::move(cte_query));
     }
   }
+  MoveWithQueries(&hoisted, statement);
   return Status::kSuccess;
 }
 
@@ -1709,25 +1737,6 @@ StatusOr<uint64_t> ParsePipeOffset(const Node& operand) {
   return AstStatus("OFFSET requires an integer literal in this engine");
 }
 
-// WITH covers the pipe operators too, so it belongs to the outermost wrapper.
-void MoveWithQueries(SelectStatement* from, SelectStatement* to) {
-  for (const string& name : from->WithQueryOrder()) {
-    const auto it = from->WithQueries().find(name);
-    if (it == from->WithQueries().end()) {
-      continue;
-    }
-    if (from->IsRecursiveWith(name)) {
-      to->AddRecursiveWithQuery(name, it->second);
-    } else {
-      to->AddWithQuery(name, it->second);
-    }
-    if (const auto* depth = from->RecursiveDepthOf(name)) {
-      to->SetRecursiveDepth(name, *depth);
-    }
-  }
-  from->ClearWithQueries();
-}
-
 StatusOr<SelectPtr> FoldPipeOperators(const Node& query, SelectPtr stmt) {
   const SelectPtr head = stmt;
   size_t pipe_idx = 0;
@@ -2285,12 +2294,16 @@ void PurgeUdfSessionDefinitions(uint64_t session_id) {
 
 namespace {
 
+// VisitQuery for a query whose statement, WITH entries included, becomes that
+// of an enclosing one. `hoisted` is false if that one adds no text of its own.
+StatusOr<SelectPtr> VisitHoistedQuery(const Node& query, bool hoisted = true);
+
 StatusOr<SelectPtr> VisitSetOperation(const Node& query, const Node& set_op) {
   const auto operands = CollectSetOpOperands(set_op);
   if (operands.empty()) {
     return SelectPtr{};
   }
-  ASSIGN_OR_RETURN(SelectPtr, first_stmt, VisitQuery(*operands[0]));
+  ASSIGN_OR_RETURN(SelectPtr, first_stmt, VisitHoistedQuery(*operands[0]));
   bool union_by_name = false;
   std::vector<SetOperationKind> per_pair;
   std::vector<SetOperationMatch> per_pair_match;
@@ -2319,6 +2332,7 @@ StatusOr<SelectPtr> VisitSetOperation(const Node& query, const Node& set_op) {
     first_stmt->MarkUnionDistinct(union_by_name);
   }
   const auto first_operand = std::make_shared<SelectStatement>(*first_stmt);
+  first_operand->ClearWithQueries();
   std::vector<SelectPtr> branches;
   branches.reserve(operands.size() - 1);
   for (size_t i = 1; i < operands.size(); ++i) {
@@ -2620,7 +2634,7 @@ Status VisitGroupByClause(const Node& group, SelectStatement* stmt,
   return Status::kSuccess;
 }
 
-StatusOr<SelectPtr> VisitQueryBody(const Node& query) {
+StatusOr<SelectPtr> VisitQueryBody(const Node& query, bool hoisted) {
   const Node* sel = (query.kind == "Select") ? &query : query.Child("Select");
   if (sel == nullptr) {
     if (const Node* set_op = (query.kind == "SetOperation")
@@ -2632,7 +2646,12 @@ StatusOr<SelectPtr> VisitQueryBody(const Node& query) {
       }
     }
     if (const Node* iq = query.Child("Query")) {
-      ASSIGN_OR_RETURN(SelectPtr, nested, VisitQuery(*iq));
+      const bool has_siblings =
+          std::ranges::any_of(query.children, [&](const auto& c) {
+            return c.get() != iq && !IsAstTrivia(c->kind);
+          });
+      ASSIGN_OR_RETURN(SelectPtr, nested,
+                       VisitHoistedQuery(*iq, hoisted || has_siblings));
       if ((query.Child("OrderBy") != nullptr ||
            query.Child("LimitOffset") != nullptr) &&
           (nested->HasLimit() || nested->Offset() > 0 || nested->WithTies())) {
@@ -3013,9 +3032,7 @@ StatusOr<SelectPtr> VisitQueryBody(const Node& query) {
                                 : StatusOr<SelectPtr>(std::move(stmt));
 }
 
-}  // namespace
-
-StatusOr<SelectPtr> VisitQuery(const Node& query) {
+StatusOr<SelectPtr> VisitHoistedQuery(const Node& query, bool hoisted) {
   RootQuery root{.node = &query, .used_names = {}};
   RootQuery* const enclosing_root = t_root_query;
   if (enclosing_root == nullptr) {
@@ -3024,11 +3041,17 @@ StatusOr<SelectPtr> VisitQuery(const Node& query) {
   const ScopeExit restore_root([&] { t_root_query = enclosing_root; });
   const Node* with = query.Child("WithClause");
   if (with == nullptr) {
-    return VisitQueryBody(query);
+    return VisitQueryBody(query, hoisted);
   }
-  ASSIGN_OR_RETURN(CteNameScope, scope, DeclareCteNames(query, *with));
+  ASSIGN_OR_RETURN(CteNameScope, scope, DeclareCteNames(query, *with, hoisted));
   const ScopedCteNames cte_names(&scope);
-  return VisitQueryBody(query);
+  return VisitQueryBody(query, hoisted);
+}
+
+}  // namespace
+
+StatusOr<SelectPtr> VisitQuery(const Node& query) {
+  return VisitHoistedQuery(query, false);
 }
 
 namespace {
