@@ -26077,22 +26077,33 @@ TEST(JitTest, UniformLazySumDoubleLoopAtomicity) {
     EXPECT_EQ(std::bit_cast<double>(state.Value(0, a)), static_cast<double>(a));
   }
 
-  // Group 1 with agg 5 already promoted to ExactF64Sum must bail at row 0
-  // without mutating aggs 0..4.
-  uint8_t* rec1 = state.data() + layout.record_bytes;
-  uint64_t hdr1 = uint64_t{1} << layout.fields[kAggs - 1].exact_bit;
-  std::memcpy(rec1, &hdr1, sizeof(hdr1));
+  // Group 1 with agg 5 already promoted to ExactF64Sum takes row 0 in place:
+  // aggs 0..4 stay inline and agg 5 reaches the exact accumulator.
+  ExactF64Sum exact;
+  exact.Add(1e-30);
+  state.SetExact(1, kAggs - 1, &exact);
+  state.SetNonEmpty(1, kAggs - 1);
   const uint32_t gids1[] = {1};
+
+  EXPECT_EQ(RunGroupAgg(kernel, gids1, 1, vp.data(), np.data(), state.data()),
+            1U);
+
+  for (size_t a = 0; a + 1 < kAggs; ++a) {
+    EXPECT_TRUE(state.NonEmpty(1, a));
+    EXPECT_EQ(state.Value(1, a), cols[a][0]);
+  }
+  exact.Add(-5.0);
+  EXPECT_EQ(exact.Round(), 1e-30);
+
+  // A TwoSum failure still leaves both the inline and the exact aggs of the
+  // rejected row untouched.
+  cols[1][0] = std::bit_cast<int64_t>(1e-30);
 
   EXPECT_EQ(RunGroupAgg(kernel, gids1, 1, vp.data(), np.data(), state.data()),
             0U);
 
-  uint64_t hdr1_after = 0;
-  std::memcpy(&hdr1_after, rec1, sizeof(hdr1_after));
-  EXPECT_EQ(hdr1_after, hdr1);
-  for (size_t a = 0; a < kAggs; ++a) {
-    EXPECT_EQ(state.Value(1, a), 0);
-  }
+  EXPECT_EQ(state.F64(1, 2), 2.0);
+  EXPECT_EQ(exact.Round(), 1e-30);
 }
 
 TEST(JitTest, FusedGroupedAggMixedLazyPromotionAndAtomicBailout) {
@@ -26565,10 +26576,10 @@ TEST(JitTest, WideGroupAggTileSplitLazyRollbackAndDenseTile) {
   ASSERT_TRUE(kern);
   const auto& layout = kern->AggLayout();
 
-  // TwoSum failure in the 2nd lazy agg rolls back both lazy aggs atomically
-  // across duplicate gids and leaves non-lazy columns untouched.
-  AggStateBuf st(layout, 2);
-  std::vector<uint8_t> snap(st.data(), st.data() + 2 * layout.record_bytes);
+  // TwoSum failure in the 2nd lazy agg on row 3 rolls back both lazy aggs
+  // across duplicate gids and commits exactly the rows before it.
+  AggStateBuf st(layout, 2), want(layout, 2);
+  std::vector<uint8_t> snap;
   const uint32_t gids[] = {0, 1, 0, 0};
   const int64_t s1[] = {bits(1.0), bits(2.0), bits(3.0), bits(4.0)};
   const int64_t s2[] = {bits(1e16), bits(5.0), bits(9.0), bits(1.0)};
@@ -26588,23 +26599,33 @@ TEST(JitTest, WideGroupAggTileSplitLazyRollbackAndDenseTile) {
   args.state_bytes = 0;  // Bypass SoA so `kExec` `tile_split_lazy` runs.
   args.count = 4;
 
-  EXPECT_EQ(kern->RunGroupedAggStage(args), 0U);
+  EXPECT_EQ(kern->RunGroupedAggStage(args), 3U);
 
-  EXPECT_EQ(std::memcmp(st.data(), snap.data(), snap.size()), 0);
+  args.state_buf = want.data();
+  args.count = 3;
+  EXPECT_EQ(kern->RunGroupedAggStage(args), 3U);
+  EXPECT_EQ(std::memcmp(st.data(), want.data(), 2 * layout.record_bytes), 0);
+  EXPECT_EQ(st.Count(0, 0), 2);
+  EXPECT_EQ(st.F64(0, 1), 4.0);
+  EXPECT_EQ(st.F64(0, 2), 1e16);
 
-  // Already-exact group on row 1 rolls back group 0 updated on row 0.
+  // An already-exact group on row 1 is updated in place without a bailout.
   const int64_t s2_ok[] = {bits(2.0), bits(4.0)};
   vp[2] = s2_ok;
   ExactF64Sum ex;
-  st.SetExact(1, 1, &ex);
-  snap.assign(st.data(), st.data() + snap.size());
+  AggStateBuf xst(layout, 2);
+  xst.SetExact(1, 1, &ex);
+  args.state_buf = xst.data();
   args.count = 2;
 
-  EXPECT_EQ(kern->RunGroupedAggStage(args), 0U);
+  EXPECT_EQ(kern->RunGroupedAggStage(args), 2U);
 
-  EXPECT_EQ(std::memcmp(st.data(), snap.data(), snap.size()), 0);
+  EXPECT_EQ(ex.Round(), 2.0);
+  EXPECT_EQ(xst.F64(0, 1), 1.0);
+  EXPECT_EQ(xst.F64(1, 2), 4.0);
 
-  // Count > 256 commits the first 256-row chunk and rolls back the failing 2nd.
+  // Count > 256 commits the first 256-row chunk and every row before the
+  // failing one in the 2nd.
   constexpr size_t kBig = 600;
   std::vector<uint32_t> bg(kBig, 0);
   std::vector<int64_t> bs1(kBig, bits(1.0)), bs2(kBig, bits(2.0)),
@@ -26624,13 +26645,13 @@ TEST(JitTest, WideGroupAggTileSplitLazyRollbackAndDenseTile) {
   args.state_bytes = 0;
   args.count = kBig;
 
-  EXPECT_EQ(kern->RunGroupedAggStage(args), 256U);
+  EXPECT_EQ(kern->RunGroupedAggStage(args), 301U);
 
-  EXPECT_EQ(bst.Count(0, 0), 256);
-  EXPECT_EQ(std::bit_cast<double>(bst.Value(0, 1)), 256.0);
-  EXPECT_EQ(std::bit_cast<double>(bst.Value(0, 2)), 512.0);
-  EXPECT_EQ(bst.Count(0, 2), 256);
-  EXPECT_EQ(bst.IntTotal(0, 5), 1280);
+  EXPECT_EQ(bst.Count(0, 0), 301);
+  EXPECT_EQ(bst.F64(0, 1), 301.0);
+  EXPECT_EQ(bst.F64(0, 2), 600.0 + 1e16);
+  EXPECT_EQ(bst.Count(0, 2), 301);
+  EXPECT_EQ(bst.IntTotal(0, 5), 1505);
 
   // Wide kDenseKey (`> 4` specs) with mapping, nulls, hits, misses, and bail.
   AggStateBuf dst(layout, 2);
@@ -26666,24 +26687,17 @@ TEST(JitTest, WideGroupAggTileSplitLazyRollbackAndDenseTile) {
   dargs.state_buf = dst.data();
   dargs.state_bytes = 2 * layout.record_bytes;
   dargs.count = 4;  // phys: 0(miss), 1(gid 0), 2(null->gid 1), 4(gid 0 inexact)
-  snap.assign(dst.data(), dst.data() + dargs.state_bytes);
 
-  EXPECT_EQ(kern->RunGroupedAggStage(dargs), 1U);
+  EXPECT_EQ(kern->RunGroupedAggStage(dargs), 3U);
 
   EXPECT_EQ(miss_cnt, 1U);
   EXPECT_EQ(miss[0], 0U);
-  EXPECT_EQ(std::memcmp(dst.data(), snap.data(), snap.size()), 0);
-
-  // Without the failing row, all 3 remaining rows commit and record 1 miss.
-  dargs.count = 3;
-  EXPECT_EQ(kern->RunGroupedAggStage(dargs), 3U);
-  EXPECT_EQ(miss_cnt, 1U);
   EXPECT_EQ(dst.Count(0, 0), 1);
   EXPECT_EQ(std::bit_cast<double>(dst.Value(0, 1)), 2.0);
   EXPECT_EQ(dst.Count(1, 0), 1);
   EXPECT_EQ(std::bit_cast<double>(dst.Value(1, 1)), 3.0);
 
-  // Mapping-free NaN in kMinDouble bails atomically via tile_split_lazy.
+  // Mapping-free NaN in kMinDouble commits only the rows before it.
   int64_t nan_mn[] = {bits(1.0), bits(2.0),
                       bits(std::numeric_limits<double>::quiet_NaN())};
   dvp[3] = nan_mn;
@@ -26691,9 +26705,20 @@ TEST(JitTest, WideGroupAggTileSplitLazyRollbackAndDenseTile) {
   dargs.offset = 1;
   dargs.state_bytes = 0;
   dargs.count = 2;
-  snap.assign(dst.data(), dst.data() + 2 * layout.record_bytes);
-  EXPECT_EQ(kern->RunGroupedAggStage(dargs), 0U);
-  EXPECT_EQ(std::memcmp(dst.data(), snap.data(), snap.size()), 0);
+  snap.assign(dst.Group(1), dst.Group(1) + layout.record_bytes);
+  EXPECT_EQ(kern->RunGroupedAggStage(dargs), 1U);
+  EXPECT_EQ(dst.Count(0, 0), 2);
+  EXPECT_EQ(dst.F64(0, 3), 2.0);
+  EXPECT_EQ(std::memcmp(dst.Group(1), snap.data(), snap.size()), 0);
+
+  // A group that already absorbed a NaN no longer stops the kernel.
+  dst.SetNan(1, 3);
+  dargs.offset = 2;
+  dargs.count = 1;
+  nan_mn[2] = bits(-7.0);
+  EXPECT_EQ(kern->RunGroupedAggStage(dargs), 1U);
+  EXPECT_EQ(dst.Count(1, 0), 2);
+  EXPECT_EQ(dst.F64(1, 3), 7.0);
 
   // Narrow kDenseKey (`<= 4` specs) invokes `TinylambExactAddBits` on exact
   // grp.
@@ -26742,6 +26767,228 @@ TEST(JitTest, WideGroupAggTileSplitLazyRollbackAndDenseTile) {
   EXPECT_EQ(nst.Count(0, 0), 2);
   EXPECT_DOUBLE_EQ(nex.Round(), 12.5);
   EXPECT_EQ(nst.Value(1, 1), bits(-0.0));
+}
+
+// Wide (`> 4` specs) dense-key lists holding expression outputs (`logical`)
+// must index them by `offset + i` with and without a selection vector, and must
+// keep already-promoted groups inside the kernel instead of bailing per row.
+TEST(JitTest, WideDenseKeyLogicalExactGroupsMatchOracle) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  const ScopedEnvVar sync("TINYLAMB_JIT_SYNC", "1");
+  using Agg = JitStageAggKind;
+  auto bits = [](double d) { return std::bit_cast<int64_t>(d); };
+  auto sum = [](bool logical, bool nullable) {
+    return JitGroupAggSpec{.kind = Agg::kSumDouble,
+                           .meta_kind_byte = 3,
+                           .nullable = nullable,
+                           .logical = logical,
+                           .lazy_exact_f64 = true};
+  };
+  const JitGroupAggSpec star{.kind = Agg::kCountStar, .needs_count = true};
+  const JitGroupAggSpec isum{.kind = Agg::kSumInt64,
+                             .meta_kind_byte = 1,
+                             .nullable = true,
+                             .logical = true};
+  const JitGroupAggSpec fmin{
+      .kind = Agg::kMinDouble, .meta_kind_byte = 3, .nullable = true};
+  const std::vector<std::vector<JitGroupAggSpec>> shapes{
+      // Rolled uniform loop, undo-logged tile split, and the row-atomic loop.
+      std::vector<JitGroupAggSpec>(7, sum(true, true)),
+      {star, sum(true, true), sum(false, false), isum, fmin, sum(false, true)},
+      {star, sum(true, true), sum(false, true), sum(true, true),
+       sum(false, true), sum(true, false), sum(false, false)},
+  };
+  constexpr size_t kGroups = 300;  // Above the SoA group limit.
+  constexpr size_t kPhys = 6000;
+  constexpr size_t kOffset = 37;
+  std::vector<int64_t> keys(kPhys);
+  std::vector<uint32_t> sel;
+  for (size_t i = 0; i < kPhys; ++i) {
+    keys[i] = static_cast<int64_t>((i * 7) % (kGroups + 3)) - 1;
+    if (i % 3 != 1) sel.push_back(static_cast<uint32_t>(i));
+  }
+  // Keys outside [0, kGroups) miss; row values differ per column and ordinal.
+  std::vector<uint32_t> dense_gids(kGroups);
+  std::iota(dense_gids.begin(), dense_gids.end(), 0U);
+  for (const auto& specs : shapes) {
+    const size_t na = specs.size();
+    std::vector<std::vector<int64_t>> vals(na, std::vector<int64_t>(kPhys));
+    std::vector<std::vector<uint64_t>> nulls(
+        na, std::vector<uint64_t>((kPhys + 63) / 64, 0));
+    std::vector<const int64_t*> vp(na);
+    std::vector<const uint64_t*> np(na);
+    for (size_t a = 0; a < na; ++a) {
+      for (size_t i = 0; i < kPhys; ++i) {
+        const auto k = static_cast<int64_t>(i * (a + 3) % 1009);
+        double d = static_cast<double>(k) * 0.01 - 3.0;
+        if (i % 97 == a) d = -0.0;
+        if (specs[a].kind == Agg::kSumDouble && i == 5000 + a) {
+          d = std::numeric_limits<double>::infinity();
+        }
+        vals[a][i] = specs[a].kind == Agg::kSumInt64 ? k - 500 : bits(d);
+        if (specs[a].nullable && (i + a) % 5 == 0) {
+          nulls[a][i >> 6U] |= uint64_t{1} << (i & 63U);
+        }
+      }
+      vp[a] = vals[a].data();
+      np[a] = specs[a].nullable ? nulls[a].data() : nullptr;
+    }
+    for (const bool selected : {false, true}) {
+      SCOPED_TRACE(testing::Message() << "na=" << na << " sel=" << selected);
+      const auto kern = JitInt64Kernels::CompileGroupedAggStage(specs);
+      ASSERT_TRUE(kern);
+      const auto& layout = kern->AggLayout();
+      AggStateBuf st(layout, kGroups);
+      std::vector<std::unique_ptr<ExactF64Sum>> owned;
+      std::vector<ExactF64Sum> want_sum(kGroups * na);
+      std::vector<int64_t> want_int(kGroups * na, 0);
+      std::vector<int64_t> want_rows(kGroups * na, 0);
+      std::vector<double> want_min(kGroups * na,
+                                   std::numeric_limits<double>::infinity());
+      auto phys = [&](size_t i) {
+        return selected ? size_t{sel[kOffset + i]} : kOffset + i;
+      };
+      auto row_of = [&](size_t a, size_t i) {
+        return specs[a].logical ? kOffset + i : phys(i);
+      };
+      auto is_null = [&](size_t a, size_t row) {
+        return np[a] != nullptr && ((np[a][row >> 6U] >> (row & 63U)) & 1U);
+      };
+      const size_t n = (selected ? sel.size() : kPhys) - kOffset;
+      ASSERT_FALSE(layout.any_tag);
+      auto is_exact = [&](size_t g, size_t a) {
+        return AggStateLayout::TestBit(st.Group(g), layout.exact_offset,
+                                       layout.fields[a].exact_bit);
+      };
+      // Applies one bailed row the way the sink does: every SUM(DOUBLE) of the
+      // row is promoted.
+      auto apply_row = [&](size_t i) {
+        const auto g = static_cast<size_t>(keys[phys(i)]);
+        for (size_t a = 0; a < na; ++a) {
+          const auto& f = layout.fields[a];
+          uint8_t* rec = st.Group(g);
+          const size_t row = row_of(a, i);
+          if (specs[a].kind == Agg::kCountStar) {
+            st.SetCount(g, a, st.Count(g, a) + 1);
+            continue;
+          }
+          if (is_null(a, row)) continue;
+          const int64_t v = vals[a][row];
+          const bool first = !st.NonEmpty(g, a);
+          if (specs[a].kind == Agg::kSumDouble) {
+            if (!is_exact(g, a)) {
+              auto& e = owned.emplace_back(std::make_unique<ExactF64Sum>());
+              if (!first) e->Add(st.F64(g, a));
+              st.SetExact(g, a, e.get());
+            }
+            std::bit_cast<ExactF64Sum*>(st.Value(g, a))
+                ->Add(std::bit_cast<double>(v));
+          } else if (specs[a].kind == Agg::kSumInt64) {
+            AggStateLayout::StoreInt128(rec, f,
+                                        (first ? 0 : st.IntTotal(g, a)) + v);
+          } else if (first || std::bit_cast<double>(v) < st.F64(g, a)) {
+            st.SetValue(g, a, v);
+          }
+          st.SetNonEmpty(g, a);
+        }
+      };
+      std::vector<uint16_t> miss(kPhys);
+      uint32_t miss_cnt = 0;
+      size_t bails = 0;
+      auto run_all = [&] {
+        size_t pos = 0;
+        size_t misses = 0;
+        while (pos < n) {
+          JitInt64Kernels::GroupedAggStageArgs args{};
+          args.dense_keys = keys.data();
+          args.dense_gids = dense_gids.data();
+          args.dense_base = 0;
+          args.dense_span = kGroups;
+          args.miss_rows = miss.data();
+          args.miss_cap = static_cast<uint32_t>(miss.size());
+          args.miss_count = &miss_cnt;
+          args.col_vals = vp.data();
+          args.col_nulls = np.data();
+          args.mapping = selected ? sel.data() : nullptr;
+          args.offset = kOffset + pos;
+          args.state_buf = st.data();
+          args.state_bytes = kGroups * layout.record_bytes;
+          args.count = n - pos;
+          const size_t done = kern->RunGroupedAggStage(args);
+          ASSERT_LE(done, args.count);
+          for (uint32_t m = 0; m < miss_cnt; ++m) {
+            const int64_t key = keys[phys(pos + miss[m])];
+            if (key < 0 || key >= static_cast<int64_t>(kGroups)) {
+              ++misses;
+            } else {
+              apply_row(pos + miss[m]);
+              ++bails;
+            }
+          }
+          pos += done;
+          if (pos == n) break;
+          apply_row(pos++);
+          ++bails;
+        }
+        size_t want_misses = 0;
+        for (size_t i = 0; i < n; ++i) {
+          const int64_t key = keys[phys(i)];
+          if (key < 0 || key >= static_cast<int64_t>(kGroups)) {
+            ++want_misses;
+            continue;
+          }
+          for (size_t a = 0; a < na; ++a) {
+            const size_t w = static_cast<size_t>(key) * na + a;
+            const size_t row = row_of(a, i);
+            if (is_null(a, row)) continue;
+            ++want_rows[w];
+            if (specs[a].kind == Agg::kSumInt64) want_int[w] += vals[a][row];
+            if (specs[a].kind == Agg::kSumDouble)
+              want_sum[w].Add(std::bit_cast<double>(vals[a][row]));
+            if (specs[a].kind == Agg::kMinDouble) {
+              want_min[w] =
+                  std::min(want_min[w], std::bit_cast<double>(vals[a][row]));
+            }
+          }
+        }
+        EXPECT_EQ(misses, want_misses);
+      };
+
+      run_all();
+      const size_t warmup_bails = bails;
+      run_all();
+
+      // Each bail promotes a group's sums; the promoted second pass has none.
+      EXPECT_LE(warmup_bails, kGroups * na);
+      EXPECT_LE(bails - warmup_bails, warmup_bails / 8);
+      for (size_t g = 0; g < kGroups; ++g) {
+        for (size_t a = 0; a < na; ++a) {
+          const size_t w = g * na + a;
+          SCOPED_TRACE(testing::Message() << "g=" << g << " a=" << a);
+          ASSERT_EQ(st.NonEmpty(g, a), want_rows[w] > 0);
+          if (want_rows[w] == 0) continue;
+          switch (specs[a].kind) {
+            case Agg::kCountStar:
+              ASSERT_EQ(st.Count(g, a), want_rows[w]);
+              break;
+            case Agg::kSumInt64:
+              ASSERT_EQ(st.IntTotal(g, a), want_int[w]);
+              break;
+            case Agg::kMinDouble:
+              ASSERT_EQ(st.F64(g, a), want_min[w]);
+              break;
+            default: {
+              const double got =
+                  is_exact(g, a)
+                      ? std::bit_cast<ExactF64Sum*>(st.Value(g, a))->Round()
+                      : st.F64(g, a);
+              ASSERT_EQ(bits(got), bits(want_sum[w].Round()));
+            }
+          }
+        }
+      }
+    }
+  }
 }
 
 TEST(JitTest, WideReduceStageSplitRestoresMissBufOnError) {

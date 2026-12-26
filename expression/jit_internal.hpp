@@ -992,8 +992,11 @@ struct JitInt64Kernels::Impl : std::enable_shared_from_this<Impl> {
     uint64_t flags{0};
     const uint8_t* col_scales{nullptr};
     uint64_t* undo_buf{nullptr};
+    // Optional `[used, row...]` list where row-atomic kernels queue rows that
+    // need scalar fallback instead of stopping at the first one.
+    uint64_t* fallback{nullptr};
   };
-  static_assert(sizeof(GroupAggDesc) == 64 &&
+  static_assert(sizeof(GroupAggDesc) == 72 &&
                 offsetof(GroupAggDesc, values) == 0 &&
                 offsetof(GroupAggDesc, nulls) == 8 &&
                 offsetof(GroupAggDesc, mapping) == 16 &&
@@ -1001,13 +1004,20 @@ struct JitInt64Kernels::Impl : std::enable_shared_from_this<Impl> {
                 offsetof(GroupAggDesc, offset) == 32 &&
                 offsetof(GroupAggDesc, flags) == 40 &&
                 offsetof(GroupAggDesc, col_scales) == 48 &&
-                offsetof(GroupAggDesc, undo_buf) == 56);
+                offsetof(GroupAggDesc, undo_buf) == 56 &&
+                offsetof(GroupAggDesc, fallback) == 64);
+  static constexpr size_t kMaxFallbackRows = 64U;
   // Bounded undo log backing tile-split lazy-exact `SUM(DOUBLE)` loops:
   // `[gid, old_val, old_hdr_or_tag, old_cnt]` per committed valid row.
   static constexpr size_t kLazyUndoRows = 256U;
   static constexpr size_t kMaxTileLazySums = 4U;
   static constexpr size_t kLazyUndoWords = 4U;
-  // Extends `GroupAggDesc` (identical `[0, 48)` prefix) with 1-pass K2
+  // Trailing word: tile row whose inexact TwoSum rolled the tile back (0 when
+  // the tile was rejected before touching any lazy sum or failed at row 0).
+  static constexpr size_t kLazyUndoFailWord =
+      kMaxTileLazySums * kLazyUndoRows * kLazyUndoWords;
+  static constexpr size_t kLazyUndoBufWords = kLazyUndoFailWord + 1U;
+  // Mirrors `GroupAggDesc` (identical `[0, 48)` prefix) with 1-pass K2
   // `DenseArray` lookup fields and cold-BB-only L11 `miss_rows` fields.
   struct GroupAggDenseDesc {
     const int64_t* const* values{nullptr};
