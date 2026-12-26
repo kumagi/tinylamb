@@ -281,6 +281,9 @@ class JitInt64Kernels {
   //      same pass; stops at `ret = i` (without recording `i`) when
   //      `miss_rows == nullptr`, `miss_count == nullptr`,
   //      `*miss_count == miss_cap`, or `i > UINT16_MAX`.
+  //      With > 4 specs, `miss_rows` may also hold rows of existing groups
+  //      that need scalar fallback (e.g. promotion), so callers must look the
+  //      group up again rather than assume a new key.
   // In both modes, returns `ret` in `[0, count]` (`< count` means row `ret`
   // needs scalar fallback — e.g. count overflow, `TwoSum` promotion, `NaN`, or
   // full `miss_rows` — with hits in `[0, ret)` applied and `[ret, count)`
