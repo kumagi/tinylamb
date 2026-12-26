@@ -289,10 +289,56 @@ void RunMaskedGvnAndDce(LambScalar& program, const StageOptOptions& options,
 // Duplicates are matched by a structural value number that ignores masks, so
 // whole nested expressions converge bottom-up in a single pass.
 void HoistAcrossSiblingMasks(LambScalar& program,
+                             const StageOptOptions& options,
                              const ScalarEditor::Options& ed_opts,
+                             const StageInputGuards* guards, bool all_unchecked,
                              StageOptStats& stats) {
+  // Settle any pending GVN/DCE/canonicalization so `ScalarEditor::FromProgram`
+  // preserves 1:1 node IDs with `program.code` instead of abandoning E16.
+  std::optional<ScalarEditor> ed_opt;
+  for (size_t settle = 0; settle < 3U; ++settle) {
+    auto ed_chk = ScalarEditor::FromProgram(
+        program, ed_opts, /*preserve_implicit_root_inst=*/false);
+    if (!ed_chk) return;
+    if (ed_chk->NodeCount() == program.code.size() &&
+        ed_chk->HashConsHits() == 0 && ed_chk->LastDceEliminated() == 0 &&
+        ed_chk->CanonicalizedCount() == 0) {
+      ed_opt = std::move(ed_chk);
+      break;
+    }
+    auto cand = ed_chk->Commit();
+    if (!cand) return;
+    program = std::move(*cand);
+    stats.gvn_eliminated += ed_chk->HashConsHits();
+    stats.dce_eliminated += ed_chk->LastDceEliminated();
+  }
+  if (!ed_opt) {
+    ScalarEditor::Options raw_opts = ed_opts;
+    raw_opts.hash_cons = false;
+    raw_opts.canonicalize_builtin_binary = false;
+    auto ed_chk = ScalarEditor::FromProgram(
+        program, raw_opts, /*preserve_implicit_root_inst=*/false);
+    if (!ed_chk || ed_chk->NodeCount() != program.code.size()) return;
+    ed_opt = std::move(ed_chk);
+  }
   const size_t n = program.code.size();
   const auto meta = program.Analyze();
+  bool any_nonzero_eq = false;
+  bool all_eq_le_slot = true;
+  std::vector<uint32_t> pinned_slots;
+  for (const Inst& inst : program.code) {
+    if (inst.kind == Kind::kFrameSlot) {
+      any_nonzero_eq |= (inst.rhs != 0U);
+      all_eq_le_slot &= (inst.rhs <= inst.lhs);
+    } else if (inst.kind == Kind::kDerivedFrame) {
+      pinned_slots.push_back(inst.rhs);
+    }
+  }
+  const bool use_eq_group =
+      ed_opts.trust_frame_slot_eq_group || (any_nonzero_eq && all_eq_le_slot);
+  auto is_pinned = [&](uint32_t slot) noexcept {
+    return std::ranges::find(pinned_slots, slot) != pinned_slots.end();
+  };
   auto is_leaf = [&](uint32_t id) noexcept {
     const Inst& inst = program.code[id];
     return LambScalar::FixedWidth(inst.type) &&
@@ -324,7 +370,9 @@ void HoistAcrossSiblingMasks(LambScalar& program,
   bool has_dup = false;
   for (uint32_t i = 0; i < n; ++i) {
     const Inst& inst = program.code[i];
-    subtree_err[i] = (meta[i].MayError() || meta[i].HasFatal()) ? 1U : 0U;
+    subtree_err[i] =
+        (!all_unchecked && (meta[i].MayError() || meta[i].HasFatal())) ? 1U
+                                                                       : 0U;
     program.ForEachOperand(i, [&](uint32_t op, LambScalar::Mask) {
       subtree_err[i] = static_cast<uint8_t>(subtree_err[i] | subtree_err[op]);
     });
@@ -341,8 +389,13 @@ void HoistAcrossSiblingMasks(LambScalar& program,
         uint64_t{inst.predicate_result}};
     program.ForEachOperand(
         i, [&](uint32_t op, LambScalar::Mask) { key.push_back(vn[op]); });
-    if (inst.kind == Kind::kInput || inst.kind == Kind::kFrameSlot) {
-      key.push_back(inst.lhs);
+    if (inst.kind == Kind::kInput) {
+      key.push_back(inst.lhs < options.input_columns.size()
+                        ? options.input_columns[inst.lhs]
+                        : inst.lhs);
+    } else if (inst.kind == Kind::kFrameSlot) {
+      key.push_back((use_eq_group && !is_pinned(inst.lhs)) ? inst.rhs
+                                                           : inst.lhs);
     } else if (inst.kind == Kind::kImm || inst.kind == Kind::kCaseLut) {
       const uint32_t at = inst.kind == Kind::kImm ? inst.lhs : inst.rhs;
       const size_t words =
@@ -362,31 +415,190 @@ void HoistAcrossSiblingMasks(LambScalar& program,
   }
   if (!has_dup) return;
 
-  auto ed_opt = ScalarEditor::FromProgram(
-      program, ed_opts, /*preserve_implicit_root_inst=*/false);
-  // Guarantee 1:1 node IDs between `program.code` and the editor before RAUW.
-  if (!ed_opt || ed_opt->NodeCount() != n || ed_opt->HashConsHits() != 0 ||
-      ed_opt->LastDceEliminated() != 0 || ed_opt->CanonicalizedCount() != 0) {
-    return;
-  }
   ScalarEditor& ed = *ed_opt;
 
-  // True iff `mask` equals the union of `arms` (all dominated by `mask`).
-  const auto covers = [&](const auto& self, uint32_t mask,
-                          std::span<const uint32_t> arms) -> bool {
+  auto known_int_const = [&](uint32_t id) -> std::optional<int64_t> {
+    const Inst& inst = program.code[id];
+    if (!IsIntegerLike(inst.type)) return std::nullopt;
+    if (inst.kind == Kind::kImm) return program.imm_words[inst.lhs];
+    if (inst.kind == Kind::kFrameSlot && guards != nullptr &&
+        inst.lhs < guards->frame_literals.size()) {
+      return guards->frame_literals[inst.lhs];
+    }
+    return std::nullopt;
+  };
+  auto refine_cmp = [](IntRange r, BinaryOperation op, int64_t c,
+                       bool want_true) noexcept -> IntRange {
+    using enum BinaryOperation;
+    if (!want_true) {
+      switch (op) {
+        case kEquals:
+          op = kNotEquals;
+          break;
+        case kNotEquals:
+          op = kEquals;
+          break;
+        case kLessThan:
+          op = kGreaterThanEquals;
+          break;
+        case kLessThanEquals:
+          op = kGreaterThan;
+          break;
+        case kGreaterThan:
+          op = kLessThanEquals;
+          break;
+        case kGreaterThanEquals:
+          op = kLessThan;
+          break;
+        default:
+          return r;
+      }
+    }
+    switch (op) {
+      case kEquals:
+        return IntRange::Intersect(r, IntRange::Bounded(c, c));
+      case kLessThan:
+        return c == IntRange::kMin
+                   ? IntRange::Empty()
+                   : IntRange::Intersect(r, IntRange::Bounded(IntRange::kMin,
+                                                              c - 1));
+      case kLessThanEquals:
+        return IntRange::Intersect(r, IntRange::Bounded(IntRange::kMin, c));
+      case kGreaterThan:
+        return c == IntRange::kMax
+                   ? IntRange::Empty()
+                   : IntRange::Intersect(r, IntRange::Bounded(c + 1,
+                                                              IntRange::kMax));
+      case kGreaterThanEquals:
+        return IntRange::Intersect(r, IntRange::Bounded(c, IntRange::kMax));
+      default:
+        return r;
+    }
+  };
+  auto flip_cmp = [](BinaryOperation op) noexcept {
+    using enum BinaryOperation;
+    switch (op) {
+      case kLessThan:
+        return kGreaterThan;
+      case kLessThanEquals:
+        return kGreaterThanEquals;
+      case kGreaterThan:
+        return kLessThan;
+      case kGreaterThanEquals:
+        return kLessThanEquals;
+      default:
+        return op;
+    }
+  };
+  auto input_key = [&](uint32_t id) -> uint64_t {
+    const uint32_t s = program.code[id].lhs;
+    return s < options.input_columns.size() ? options.input_columns[s] : s;
+  };
+  // Sound over-approximation of `id`'s non-NULL INT64 range under `mask`
+  // (strictly from ZoneMap guards and enclosing `kIsTrue`/`kIsNotTrue` bounds).
+  const auto range_in_mask = [&](const auto& self, uint32_t id, uint32_t mask,
+                                 unsigned depth) -> std::pair<IntRange, bool> {
+    if (depth > 8U) return {IntRange::Full(), false};
+    if (const auto c = known_int_const(id)) {
+      return {IntRange::Bounded(*c, *c), true};
+    }
+    const Inst& inst = program.code[id];
+    if (inst.kind == Kind::kInput && IsIntegerLike(inst.type)) {
+      IntRange r = IntRange::Full();
+      if (guards != nullptr && inst.lhs < guards->zone_maps.size()) {
+        if (const ZoneMap* zm = guards->zone_maps[inst.lhs].value;
+            zm != nullptr && zm->EnvelopeTrusted()) {
+          if (zm->ValueCount() == 0) {
+            r = IntRange::Empty();
+          } else if (zm->Minimum() && zm->Maximum() &&
+                     zm->Minimum()->type == inst.type &&
+                     zm->Maximum()->type == inst.type &&
+                     !zm->Minimum()->IsUnsigned() &&
+                     !zm->Maximum()->IsUnsigned()) {
+            const int64_t lo = zm->Minimum()->value.int_value;
+            const int64_t hi = zm->Maximum()->value.int_value;
+            if (lo <= hi) {
+              r = IntRange::Intersect(r, IntRange::Bounded(lo, hi));
+            }
+          }
+        }
+      }
+      const uint64_t ik = input_key(id);
+      for (uint32_t m = mask; m != LambScalar::kRootMask;) {
+        const uint32_t mi = m - 1U;
+        m = program.MaskOf(mi);
+        const Inst& minst = program.code[mi];
+        if (minst.kind != Kind::kMask) continue;
+        const MaskOp mop = minst.GetMaskOp();
+        if (mop != MaskOp::kIsTrue && mop != MaskOp::kIsNotTrue) continue;
+        const bool want_true = (mop == MaskOp::kIsTrue);
+        const Inst& pi = program.code[minst.lhs];
+        if (pi.kind != Kind::kBinary || !IsComparison(pi.op)) continue;
+        if (program.code[pi.lhs].kind == Kind::kInput &&
+            input_key(pi.lhs) == ik) {
+          if (const auto c = known_int_const(pi.rhs)) {
+            r = refine_cmp(r, pi.op, *c, want_true);
+          }
+        } else if (program.code[pi.rhs].kind == Kind::kInput &&
+                   input_key(pi.rhs) == ik) {
+          if (const auto c = known_int_const(pi.lhs)) {
+            r = refine_cmp(r, flip_cmp(pi.op), *c, want_true);
+          }
+        }
+      }
+      return {r, true};
+    }
+    if (inst.type == ValueType::kInt64 && inst.kind == Kind::kUnary &&
+        inst.unary == UnaryOperation::kMinus) {
+      const auto [cr, cok] = self(self, inst.lhs, mask, depth + 1U);
+      const auto chk = IntRange::Sub(IntRange::Bounded(0, 0), cr);
+      return {IntRange::FromChecked(chk), cok && chk.overflow_free};
+    }
+    if (inst.type == ValueType::kInt64 && inst.kind == Kind::kBinary &&
+        (inst.op == BinaryOperation::kAdd ||
+         inst.op == BinaryOperation::kSubtract ||
+         inst.op == BinaryOperation::kMultiply) &&
+        program.code[inst.lhs].type == ValueType::kInt64 &&
+        program.code[inst.rhs].type == ValueType::kInt64) {
+      const auto [lr, lok] = self(self, inst.lhs, mask, depth + 1U);
+      const auto [rr, rok] = self(self, inst.rhs, mask, depth + 1U);
+      const auto chk = inst.op == BinaryOperation::kAdd
+                           ? IntRange::Add(lr, rr)
+                           : (inst.op == BinaryOperation::kSubtract
+                                  ? IntRange::Sub(lr, rr)
+                                  : IntRange::Mul(lr, rr));
+      return {IntRange::FromChecked(chk), lok && rok && chk.overflow_free};
+    }
+    return {IntRange::Full(), false};
+  };
+  // True iff evaluating `id` on any row in `mask` cannot raise a new error
+  // (strict-on-NULL integer ops also stay error-free when any input is NULL).
+  auto safe_in_mask = [&](uint32_t id, uint32_t mask) -> bool {
+    if (meta[id].HasFatal()) return false;
+    if (!meta[id].MayError() || all_unchecked) return true;
+    return range_in_mask(range_in_mask, id, mask, 0U).second;
+  };
+
+  // True iff every row of `mask` either lies in `arms` (already evaluates
+  // `cur_id`) or satisfies `safe_in_mask(cur_id, submask)` without raising an
+  // error it did not raise before.
+  const auto covers_or_safe = [&](const auto& self, uint32_t cur_id,
+                                  uint32_t mask,
+                                  std::span<const uint32_t> arms) -> bool {
     if (std::ranges::find(arms, mask) != arms.end()) return true;
+    if (safe_in_mask(cur_id, mask)) return true;
     for (uint32_t t = 0; t < n; ++t) {
       const Inst& ti = program.code[t];
       if (ti.kind != Kind::kMask || ti.GetMaskOp() != MaskOp::kIsTrue ||
           program.MaskOf(t) != mask || subtree_err[ti.lhs] != 0U ||
-          !self(self, t + 1U, arms)) {
+          !self(self, cur_id, t + 1U, arms)) {
         continue;
       }
       for (uint32_t f = 0; f < n; ++f) {
         const Inst& fi = program.code[f];
         if (fi.kind == Kind::kMask && fi.GetMaskOp() == MaskOp::kIsNotTrue &&
             program.MaskOf(f) == mask && fi.lhs == ti.lhs &&
-            self(self, f + 1U, arms)) {
+            self(self, cur_id, f + 1U, arms)) {
           return true;
         }
       }
@@ -430,7 +642,8 @@ void HoistAcrossSiblingMasks(LambScalar& program,
         ok = ok &&
              (is_leaf(op) || find_def(vn[op], m) != ScalarEditor::kInvalidId);
       });
-      if (ok && (!meta[i].MayError() || covers(covers, m, arms))) {
+      if (ok && (safe_in_mask(i, m) ||
+                 covers_or_safe(covers_or_safe, i, m, arms))) {
         target = m;
         target_size = arms.size();
       }
@@ -2229,7 +2442,9 @@ StageOptStats RewriteLambScalar(LambScalar& program,
 }
 
 StageOptStats LowerLambScalarForExec(LambScalar& program,
-                                     const StageOptOptions& options) {
+                                     const StageOptOptions& options,
+                                     const StageInputGuards* guards,
+                                     bool all_unchecked) {
   StageOptStats stats;
   if (!program.Valid()) return stats;
   const LambScalar original = program;
@@ -2655,7 +2870,8 @@ StageOptStats LowerLambScalarForExec(LambScalar& program,
 
   // 3. E16: 1-shot, never mixed into the shrinking loop above.
   if (!program.masks.empty()) {
-    HoistAcrossSiblingMasks(program, ed_opts, stats);
+    HoistAcrossSiblingMasks(program, options, ed_opts, guards, all_unchecked,
+                            stats);
   }
   if (!program.Valid()) {
     program = original;

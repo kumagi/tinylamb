@@ -7111,6 +7111,56 @@ OptK JitInt64Kernels::Impl::Compile(
         if (use_opt_facts) {
           jit_detail::JitStatsRegistry::Global().RecordStageOpt(lower_stats);
         }
+        // E16 + C14: when StageWpGuard proves every live checked op safe for
+        // this compiled version, re-run E16 sibling-mask hoisting with
+        // `all_unchecked = true` (cached under `guard_tag` so unguarded
+        // callers never observe the hoisted IR).
+        LambScalar wp_hoisted_prog;
+        const LambScalar* wp_hoisted_ptr = nullptr;
+        StageProgram wp_owned_stage;
+        if (use_opt_facts && single_frame && emit_wp_unchecked &&
+            layouts.empty() && !has_packed_decimal && links.aliases.empty() &&
+            links.sources.empty() && same_frame_aliases.empty()) {
+          const LambScalar& src = filter != nullptr ? *filter : *programs[0];
+          if (!src.masks.empty()) {
+            wp_hoisted_prog = src;
+            const span<const size_t> f_cols =
+                !columns.empty() ? columns[0] : span<const size_t>{};
+            const StageOptStats hstats = LowerLambScalarForExec(
+                wp_hoisted_prog,
+                {.root_true_only = filter != nullptr, .input_columns = f_cols},
+                !effective_frame_guards.empty() ? &effective_frame_guards[0]
+                                                : nullptr,
+                /*all_unchecked=*/true);
+            if (hstats.masks_hoisted > 0 && wp_hoisted_prog.Valid() &&
+                wp_hoisted_prog.outputs.size() == src.outputs.size()) {
+              wp_hoisted_ptr = &wp_hoisted_prog;
+              const LambScalar* cand_flt =
+                  filter != nullptr ? wp_hoisted_ptr : nullptr;
+              const span<const LambScalar* const> cand_progs =
+                  filter != nullptr
+                      ? programs
+                      : span<const LambScalar* const>{&wp_hoisted_ptr, 1};
+              wp_owned_stage = *stage_ir;
+              if (filter != nullptr) {
+                for (auto& op : wp_owned_stage.ops) {
+                  if (op.kind == StageProgram::OpKind::kFilter) {
+                    op.aux = static_cast<uint32_t>(
+                        wp_hoisted_prog.code.size() - 1U);
+                  }
+                }
+              }
+              if (wp_owned_stage.ValidFor(cand_flt, cand_progs,
+                                          reduce_aggs.size(),
+                                          is_fused_grouped)) {
+                jit_detail::JitStatsRegistry::Global().RecordStageOpt(hstats);
+                filter = cand_flt;
+                programs = cand_progs;
+                stage_ir = &wp_owned_stage;
+              }
+            }
+          }
+        }
         InitializeLlvm();
         const auto t0 = Clock::now();
         auto impl = std::make_shared<Impl>();

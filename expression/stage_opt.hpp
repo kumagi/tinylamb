@@ -297,12 +297,17 @@ struct StageOptResult {
 
 // Execution-only lowering (E15 scalar algebra + direct `kInRange` for all four
 // open/closed bounds, E7a direct `kCaseLut`, builtin-to-binary
-// canonicalization, and E6 masked GVN/DCE). Called only inside `expression/`
-// backends (JIT / Tier C0), never by `Match`/`Merge`/`RewriteLambScalar`, so
-// `executor/` never observes `kInRange` or `kCaseLut`. Uses strictly `kProven`
-// facts (no runtime guards). Fails closed if `program` is invalid.
+// canonicalization, E6 masked GVN/DCE, and E16 sibling-mask hoisting). Called
+// only inside `expression/` backends (JIT / Tier C0), never by
+// `Match`/`Merge`/`RewriteLambScalar`, so `executor/` never observes `kInRange`
+// or `kCaseLut`. Uses strictly `kProven` facts when `guards == nullptr` and
+// `all_unchecked == false`; when callers pass C14 guards (or `all_unchecked`
+// after proving `StageWpGuard::SatisfiedBy`), E16 may also hoist arithmetic
+// proven overflow-free across uncovered sibling arms. Fails closed if `program`
+// is invalid.
 [[nodiscard]] StageOptStats LowerLambScalarForExec(
-    LambScalar& program, const StageOptOptions& options = {});
+    LambScalar& program, const StageOptOptions& options = {},
+    const StageInputGuards* guards = nullptr, bool all_unchecked = false);
 
 // C14: per-input-slot sufficient weakest-precondition bound derived backward
 // from every live checked instruction in a `LambScalar` DAG. Checked in O(1)
