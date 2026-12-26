@@ -5798,8 +5798,16 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
     }
     plan->SetRawEstimatedRows(raw_rows);
     PlanBase* cur = plan;
-    while (cur != nullptr && cur->NodeKind() == PlanKind::kRelationRename) {
-      PlanBase* next = static_cast<RelationRenamePlan*>(cur)->GetSource().get();
+    while (cur != nullptr) {
+      PlanBase* next = nullptr;
+      const PlanKind pk = cur->NodeKind();
+      if (pk == PlanKind::kRelationRename) {
+        next = static_cast<RelationRenamePlan*>(cur)->GetSource().get();
+      } else if (pk == PlanKind::kSelection) {
+        next = static_cast<SelectionPlan*>(cur)->Src().get();
+      } else {
+        break;
+      }
       if (next == nullptr || next->RawEstimatedRows().has_value()) {
         break;
       }
@@ -7710,15 +7718,55 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
               SearchTask{.kind = TaskKind::kOptimizeExpr, .idx = cur_idx});
           break;
         }
+        const auto estimate_raw_operator_rows = [&]() -> std::optional<double> {
+          if (const auto child_raw = row_preserving_child_raw(e, f.kids)) {
+            return child_raw;
+          }
+          if (OneOf(e.operation, LO::kSelection, LO::kJoin, LO::kCrossJoin,
+                    LO::kOuterJoin, LO::kSemiJoin, LO::kAntiJoin) &&
+              !f.kids.empty()) {
+            bool any_diff = false;
+            std::vector<BestPlan> raw_kids = f.kids;
+            for (size_t i = 0; i < raw_kids.size(); ++i) {
+              std::optional<double> kr;
+              if (i < e.children.size()) {
+                if (const auto kgc = LookupCachedGroupCardinality(
+                        memo_.FindGroup(e.children[i]));
+                    kgc && kgc->raw_rows.has_value() &&
+                    std::isfinite(*kgc->raw_rows) && *kgc->raw_rows >= 0.0) {
+                  kr = *kgc->raw_rows;
+                }
+              }
+              if (!kr.has_value() && raw_kids[i].plan != nullptr) {
+                if (const auto pr = raw_kids[i].plan->RawEstimatedRows();
+                    pr.has_value() && std::isfinite(*pr) && *pr >= 0.0) {
+                  kr = *pr;
+                }
+              }
+              if (kr.has_value() && *kr != raw_kids[i].estimated_rows) {
+                raw_kids[i].estimated_rows = *kr;
+                any_diff = true;
+              }
+            }
+            if (any_diff) {
+              if (const auto raw_gc =
+                      ::tinylamb::EstimateLogicalOperatorCardinality(
+                          memo_, f.g, e, raw_kids, ctx);
+                  raw_gc && std::isfinite(raw_gc->rows)) {
+                return raw_gc->rows;
+              }
+            }
+          }
+          return std::nullopt;
+        };
         if (!f.gc && ctx.implementation_rules != nullptr) {
           std::optional<GroupCardinality> est_gc =
               ::tinylamb::EstimateLogicalOperatorCardinality(memo_, f.g, e,
                                                              f.kids, ctx);
           if (est_gc && std::isfinite(est_gc->rows)) {
-            const std::optional<double> child_raw =
-                row_preserving_child_raw(e, f.kids);
+            const std::optional<double> raw_est = estimate_raw_operator_rows();
             const double raw_val =
-                ClampLogicalRows(child_raw.value_or(est_gc->rows), mg, false);
+                ClampLogicalRows(raw_est.value_or(est_gc->rows), mg, false);
             if (const auto mult =
                     LookupExternalTemplateMultiplier(memo_, mg, ctx)) {
               double scaled = est_gc->rows * *mult;
@@ -7751,8 +7799,8 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
           }
         } else if (f.gc && f.gc->overridden && !f.gc->raw_rows.has_value() &&
                    ctx.implementation_rules != nullptr) {
-          if (const auto child_raw = row_preserving_child_raw(e, f.kids)) {
-            f.gc->raw_rows = ClampLogicalRows(*child_raw, mg, false);
+          if (const auto raw_est = estimate_raw_operator_rows()) {
+            f.gc->raw_rows = ClampLogicalRows(*raw_est, mg, false);
             StoreGroupCardinality(f.g, *f.gc);
           } else if (const auto raw_gc =
                          ::tinylamb::EstimateLogicalOperatorCardinality(

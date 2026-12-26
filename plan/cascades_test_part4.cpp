@@ -12399,4 +12399,110 @@ TEST(CascadesTest, InjectMatViewRegistersMvAliasSchemaAndUniqueKeysInMemo) {
   db->DeleteAll();
 }
 
+TEST(CascadesTest, ParentRawRowsIgnoresChildFeedbackAndUnwrapsSelection) {
+  auto db = Database::Create("raw_fb_p_" + RandomString()).MoveValue();
+  const Schema sc(
+      "Items",
+      {Column("id", ValueType::kInt64, Constraint(Constraint::kPrimaryKey)),
+       Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  TransactionContext ctx = db->BeginContext();
+  ASSERT_TRUE(db->CreateTable(ctx, sc).HasValue());
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, ctx.GetTable("Items"));
+  ASSERT_SUCCESS(ctx.PreCommit());
+
+  auto stats = std::make_shared<TableStatistics>(sc);
+  stats->Assign(1000,
+                {ColumnStats::FromRawParts(ValueType::kInt64, 1000, 0, 1000, {},
+                                           {}, {}, {}, 0.0),
+                 ColumnStats::FromRawParts(ValueType::kInt64, 1000, 0, 100, {},
+                                           {}, {}, {}, 0.0),
+                 ColumnStats::FromRawParts(ValueType::kInt64, 1000, 0, 100, {},
+                                           {}, {}, {}, 0.0)},
+                tbl->LayoutGeneration(), true);
+
+  TransactionContext ro = db->BeginContext();
+  const std::vector<feedback::RelationInstance> inst_a{
+      {.alias = "a",
+       .physical_table = "Items",
+       .layout_generation = tbl->LayoutGeneration()}};
+  const auto scan_a_key = feedback::BuildCanonicalFeedbackKey(
+      static_cast<uint8_t>(LogicalOperator::kScan), inst_a, {});
+  ASSERT_TRUE(scan_a_key.has_value());
+  feedback::CeFeedbackCache child_fb;
+  child_fb.Record(*scan_a_key, 1000.0, 50000.0);
+
+  RuleContext base_rc;
+  base_rc.transaction = &ro;
+  base_rc.tables = {{"a", tbl}, {"b", tbl}};
+  base_rc.statistics = {{"a", stats}, {"b", stats}};
+  RuleContext fb_rc = base_rc;
+  fb_rc.ce_feedback = &child_fb;
+  const RuleSet empty_rules;
+
+  // 1. Selection above a feedback-overridden scan keeps raw_rows at baseline.
+  const Expression sel_pred = EqExp("a.v", Value(int64_t{7}));
+  auto run_sel = [&](const RuleContext& rc) {
+    Memo m;
+    const GroupId ga = m.Build({"a"});
+    m.SetTableSchemas({{"a", sc}});
+    const GroupId sg = m.EnsureDerivedGroup({"a"}, "sel_top");
+    EXPECT_TRUE(m.AddExpression(
+        sg, LogicalExpression{.operation = LogicalOperator::kSelection,
+                              .children = {ga},
+                              .predicate = sel_pred}));
+    SearchEngine eng(std::move(m), empty_rules);
+    return eng.Optimize(sg, PhysicalProperties{}, DefaultImplementationRules(),
+                        rc);
+  };
+  const auto sel_plain = run_sel(base_rc);
+  const auto sel_fb = run_sel(fb_rc);
+  ASSERT_TRUE(sel_plain.has_value() && sel_fb.has_value());
+  EXPECT_GT(sel_fb->estimated_rows, sel_plain->estimated_rows * 10.0);
+  ASSERT_TRUE(sel_fb->plan->RawEstimatedRows().has_value());
+  EXPECT_DOUBLE_EQ(*sel_fb->plan->RawEstimatedRows(),
+                   sel_plain->estimated_rows);
+
+  // 2. Join above a feedback-overridden left child keeps raw_rows at baseline
+  //    (and WrapSel SelectionPlan propagates raw_rows to the inner node).
+  const Expression join_eq = BinaryExpressionExp(
+      ColumnValueExp("a.k"), BinaryOperation::kEquals, ColumnValueExp("b.k"));
+  const Expression join_res =
+      BinaryExpressionExp(ColumnValueExp("a.v"), BinaryOperation::kGreaterThan,
+                          ColumnValueExp("b.v"));
+  auto run_join = [&](const RuleContext& rc, bool with_residual) {
+    Memo m;
+    std::vector<ConjunctInfo> conjs{{join_eq, {"a", "b"}}};
+    if (with_residual) {
+      conjs.push_back({join_res, {"a", "b"}});
+    }
+    const GroupId jg = m.Build({"a", "b"}, conjs);
+    m.SetTableSchemas({{"a", sc}, {"b", sc}});
+    SearchEngine eng(std::move(m), empty_rules);
+    return eng.Optimize(jg, PhysicalProperties{}, DefaultImplementationRules(),
+                        rc);
+  };
+  const auto j_plain = run_join(base_rc, false);
+  const auto j_fb = run_join(fb_rc, false);
+  ASSERT_TRUE(j_plain.has_value() && j_fb.has_value());
+  EXPECT_GT(j_fb->estimated_rows, j_plain->estimated_rows * 10.0);
+  ASSERT_TRUE(j_fb->plan->RawEstimatedRows().has_value());
+  EXPECT_DOUBLE_EQ(*j_fb->plan->RawEstimatedRows(), j_plain->estimated_rows);
+
+  const auto jr_plain = run_join(base_rc, true);
+  const auto jr_fb = run_join(fb_rc, true);
+  ASSERT_TRUE(jr_plain.has_value() && jr_fb.has_value());
+  ASSERT_TRUE(jr_fb->plan->RawEstimatedRows().has_value());
+  EXPECT_DOUBLE_EQ(*jr_fb->plan->RawEstimatedRows(), jr_plain->estimated_rows);
+  if (jr_fb->plan->NodeKind() == PlanKind::kSelection) {
+    const PlanBase* inner =
+        static_cast<const SelectionPlan&>(*jr_fb->plan).Src().get();
+    ASSERT_NE(inner, nullptr);
+    ASSERT_TRUE(inner->RawEstimatedRows().has_value());
+    EXPECT_DOUBLE_EQ(*inner->RawEstimatedRows(), jr_plain->estimated_rows);
+  }
+
+  ASSERT_SUCCESS(ro.Abort());
+  db->DeleteAll();
+}
+
 }  // namespace tinylamb::cascades
