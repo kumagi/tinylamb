@@ -226,6 +226,12 @@ bool ContainsWindow(const Expression& e) {
   return !found.empty();
 }
 
+// STRUCT/ARRAY keys keep the collation tags of their nested text, which
+// Value's own operators ignore; order and compare them by the peer rule.
+bool IsContainerPair(const Value& a, const Value& b) {
+  return a.type == b.type && (a.type == VT::kStruct || a.type == VT::kArray);
+}
+
 bool ValueLess(const Value& a, const Value& b, bool ascending,
                const optional<bool>& nulls_first = std::nullopt) {
   const bool nf = nulls_first.value_or(ascending);
@@ -236,6 +242,10 @@ bool ValueLess(const Value& a, const Value& b, bool ascending,
   const bool b_nan = b.type == VT::kDouble && std::isnan(b.value.double_value);
   if (a_nan || b_nan) {
     return (a_nan != b_nan) && (ascending ? a_nan : b_nan);
+  }
+  if (IsContainerPair(a, b)) {
+    const int c = CompareWithCollation(a, b);
+    return ascending ? c < 0 : c > 0;
   }
   try {
     return ascending ? a < b : b < a;
@@ -261,6 +271,9 @@ bool ValuesEqual(const Value& a, const Value& b) {
   if (a.type == VT::kDouble && b.type == VT::kDouble &&
       std::isnan(a.value.double_value) && std::isnan(b.value.double_value)) {
     return true;
+  }
+  if (IsContainerPair(a, b)) {
+    return EqualUnderCollation(a, b);
   }
   try {
     return a == b;

@@ -805,6 +805,57 @@ int64_t Scalar(const std::vector<Row>& rows) {
 
 }  // namespace
 
+TEST_F(SqlCollationTest, NestedCaseInsensitivePeersAgreeAcrossOperators) {
+  {
+    TransactionContext ctx = Begin();
+    RunSql(ctx, database(),
+           "CREATE TABLE ci_s (id INT64 PRIMARY KEY, "
+           "s STRUCT<c STRING COLLATE 'und:ci'>, "
+           "a ARRAY<STRING COLLATE 'und:ci'>);");
+    RunSql(ctx, database(),
+           "INSERT INTO ci_s VALUES (1, STRUCT('a' AS c), ['x', 'a']), "
+           "(2, STRUCT('A' AS c), ['X', 'A']), "
+           "(3, STRUCT('b' AS c), ['x', 'b']);");
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  ForResidentAndSpill([&] {
+    for (const std::string key : {"s", "a"}) {
+      SCOPED_TRACE(key);
+      TransactionContext ctx = Begin();
+      const auto run = [&](const std::string& sql) {
+        return RunSql(ctx, database(), sql);
+      };
+
+      const std::vector<Row> window =
+          run("SELECT id, COUNT(*) OVER (PARTITION BY " + key +
+              ") AS cnt, RANK() OVER (ORDER BY " + key +
+              ") AS rk, DENSE_RANK() OVER (ORDER BY " + key +
+              " DESC) AS dr FROM ci_s ORDER BY id;");
+      const std::vector<Row> running =
+          run("SELECT id, SUM(id) OVER (PARTITION BY " + key +
+              " ORDER BY id) FROM ci_s ORDER BY id;");
+      const std::vector<Row> ties =
+          run("SELECT id FROM ci_s ORDER BY " + key + " LIMIT 1 WITH TIES;");
+      const std::vector<Row> stream_distinct =
+          run("SELECT COUNT(*) FROM (SELECT DISTINCT " + key +
+              " FROM (SELECT " + key + " FROM ci_s ORDER BY " + key + "));");
+      const std::vector<Row> recursive =
+          run("WITH RECURSIVE t AS (SELECT " + key +
+              " FROM ci_s WHERE id = 1 UNION DISTINCT SELECT IF(c.id > 0, c." +
+              key + ", t." + key +
+              ") FROM t JOIN ci_s c ON TRUE) SELECT COUNT(*) FROM t;");
+
+      EXPECT_EQ(IntColumn(window, 1), (std::vector<int64_t>{2, 2, 1}));
+      EXPECT_EQ(IntColumn(window, 2), (std::vector<int64_t>{1, 1, 3}));
+      EXPECT_EQ(IntColumn(window, 3), (std::vector<int64_t>{2, 2, 1}));
+      EXPECT_EQ(IntColumn(running, 1), (std::vector<int64_t>{1, 3, 3}));
+      EXPECT_EQ(ties.size(), 2U);
+      EXPECT_EQ(Scalar(stream_distinct), 2);
+      EXPECT_EQ(Scalar(recursive), 2);
+    }
+  });
+}
+
 TEST_F(SqlCollationTest, MixedNestedCollationsAreRejectedByOrderBy) {
   const auto rows_of = [](const char* open, const char* close) {
     std::string sql;
