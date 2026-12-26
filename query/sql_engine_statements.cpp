@@ -2373,43 +2373,6 @@ Expr BindDmlAliasExpr(const Schema& schema, const Str& tname, const Str& alias,
   return expr;
 }
 
-// Local copy mirroring plan/ SamePhysicalJoinColumn; integrator-2 can swap this
-// to the shared plan/ helper for C2-P1-19 once w9-rules-rbo exports it.
-bool SamePhysicalJoinColumn(const Column& a,
-                            const Column& b,  // NOLINT(misc-no-recursion)
-                            size_t depth = 0, bool nested = false) {
-  if (depth > Column::kMaxNestingDepth || a.Type() != b.Type() ||
-      a.IsUnsigned() != b.IsUnsigned() || a.IsBool() != b.IsBool() ||
-      a.IsVector() != b.IsVector() || a.GetCollation() != b.GetCollation()) {
-    return false;
-  }
-  if (nested &&
-      (a.GetCollation() != static_cast<uint8_t>(Collation::kNone) ||
-       a.IntegerBits() != b.IntegerBits() || a.IsFloat32() != b.IsFloat32() ||
-       a.GetDeclaredNumericKind() != b.GetDeclaredNumericKind())) {
-    return false;
-  }
-  if (a.Type() == VT::kStruct || a.Type() == VT::kArray) {
-    if (a.GetCollation() != static_cast<uint8_t>(Collation::kNone) ||
-        b.GetCollation() != static_cast<uint8_t>(Collation::kNone) ||
-        !a.HasNestedType() || !b.HasNestedType()) {
-      return false;
-    }
-    const auto& an = a.NestedColumns();
-    const auto& bn = b.NestedColumns();
-    if (an.empty() || an.size() != bn.size() ||
-        (a.Type() == VT::kArray && an.size() != 1)) {
-      return false;
-    }
-    for (size_t i = 0; i < an.size(); ++i) {
-      if (!SamePhysicalJoinColumn(an[i], bn[i], depth + 1, /*nested=*/true)) {
-        return false;
-      }
-    }
-  }
-  return true;
-}
-
 // CanDecorrelateWhereClause checks only coarse ValueType and misses
 // TryDecorrelate rejections (unsigned/bool/vector/collation or nested
 // STRUCT/ARRAY mismatches); retain SubqueryExecuteFn whenever physical join
