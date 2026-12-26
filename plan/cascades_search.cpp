@@ -2609,6 +2609,31 @@ bool AccumulateLogicalProperties(const Memo& ctx_memo, const StrVec& relations,
       set_flag(props.max_1_row, nrows <= 1);
       set_flag(props.min_1_row, nrows >= 1);
       set_flag(props.is_empty, nrows == 0);
+    } else if (op == LO::kVectorSearch) {
+      const std::string_view rel =
+          !e.table.empty()
+              ? std::string_view(e.table)
+              : (!relations.empty() ? std::string_view(relations[0])
+                                    : std::string_view{});
+      const std::string dist_name = !rel.empty()
+                                        ? (std::string(rel) + ".distance")
+                                        : std::string("distance");
+      mark_not_null(dist_name);
+      if (const auto cid = column_registry.FindColumn(rel, "distance")) {
+        set_bit(props.not_null_column_ids, *cid);
+      } else if (!rel.empty()) {
+        if (const auto bare_cid =
+                ctx_memo.ResolveColumnId(Col("", "distance"), &relations)) {
+          set_bit(props.not_null_column_ids, *bare_cid);
+        }
+      }
+      if (e.output_schema.ColumnCount() > 0) {
+        const Column& last =
+            e.output_schema.GetColumn(e.output_schema.ColumnCount() - 1);
+        if (IdentifierEquals(last.Name().name, "distance")) {
+          mark_not_null(last.Name().ToString());
+        }
+      }
     } else if (op == LO::kUnnest) {
       // Unnest can multiply or drop rows; preserve only free_variables.
       if (nkids > 0) {

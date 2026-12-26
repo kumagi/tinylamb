@@ -11871,4 +11871,47 @@ TEST(CascadesTest, EnforcerUsesReducedKeysSetsPlannerProofAndWalksWrappers) {
   }
 }
 
+TEST(CascadesTest, VectorSearchMarksDistanceNotNullInLogicalProperties) {
+  const Schema base_sc("vec_t", {Column("id", ValueType::kInt64),
+                                 Column("emb", ValueType::kVarChar)});
+  const Schema vs_sc = VectorSearchPlan::BuildOutputSchema(base_sc, "vs");
+  Memo memo;
+  memo.SetTableSchemas({{"vs", vs_sc}});
+  (void)memo.Build({"vs"});
+  const GroupId vg = memo.EnsureDerivedGroup({"vs"}, "vs_leaf");
+  auto spec = std::make_shared<VectorSearchLogicalSpec>(
+      VectorSearchLogicalSpec{.table = "vs",
+                              .index_name = "idx_vs",
+                              .vector_column = "emb",
+                              .vector_col_idx = 1,
+                              .query_vector = Value(),
+                              .top_k = 5,
+                              .ef_search = 0,
+                              .pushed_where = nullptr});
+  ASSERT_TRUE(memo.AddExpression(
+      vg, LogicalExpression{.operation = LogicalOperator::kVectorSearch,
+                            .table = "vs",
+                            .vector_search = std::move(spec),
+                            .output_schema = vs_sc}));
+  const GroupId pg = memo.EnsureDerivedGroup({"vs"}, "vs_proj");
+  ASSERT_TRUE(memo.AddExpression(
+      pg, LogicalExpression{
+              .operation = LogicalOperator::kProjection,
+              .children = {vg},
+              .target_list = {NamedExpression(
+                  "distance", ColumnValueExp(ColumnName("vs", "distance")))}}));
+
+  memo.EnsureLogicalProperties(vg);
+  memo.EnsureLogicalProperties(pg);
+  const auto dist_cid = memo.ResolveColumnId(ColumnName("vs", "distance"));
+  ASSERT_TRUE(dist_cid.has_value());
+
+  const auto& lp = memo.Get(vg).logical_properties;
+  EXPECT_TRUE(lp.IsNotNull("vs.distance"));
+  EXPECT_TRUE(lp.not_null_column_ids.Test(dist_cid->value));
+  const auto& plp = memo.Get(pg).logical_properties;
+  EXPECT_TRUE(plp.IsNotNull("distance"));
+  EXPECT_TRUE(plp.not_null_column_ids.Test(dist_cid->value));
+}
+
 }  // namespace tinylamb::cascades
