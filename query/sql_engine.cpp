@@ -9769,6 +9769,12 @@ bool IsUnnamedUnnest(const SelSrc& src) {
   return src.unnest && EqCi(DependentSourceName(src), "unnest");
 }
 
+// `*` over an UNNEST of structs reads the fields through the element, which
+// only an UNNEST with an alias keeps.
+void NameStructUnnest(SelSrc* src, size_t id) {
+  src->alias = "$unnest" + to_string(id);
+}
+
 // Columns of an UNNEST or LATERAL source, qualified by its relation name.
 Schema DependentSourceSchema(const SelSrc& src, TxnCtx& ctx) {
   const string rel = DependentSourceName(src);
@@ -9850,6 +9856,80 @@ Schema UnnestStarSchema(const SelSrc& src, const Schema& shape,
   return {rel, std::move(cols)};
 }
 
+// Columns of a star; one without a name is `rel.*` of an unknown relation.
+// nullopt: USING merges columns of such a relation.
+using Star = optional<vector<NamedExpr>>;
+
+// Turns `star`, the columns of `*` over the left side of join `s`, into those
+// of the join: the merged USING columns first, then the rest of either side.
+void JoinStar(const SelSrc& s, Star right, Star* star) {
+  if (!*star || !right) {
+    star->reset();
+    return;
+  }
+  vector<NamedExpr> merged;
+  const auto opaque = [](const NamedExpr& c) { return c.name.empty(); };
+  if (!s.using_columns.empty() &&
+      (rg::any_of(**star, opaque) || rg::any_of(*right, opaque))) {
+    star->reset();
+    return;
+  }
+  const auto take = [](vector<NamedExpr>* from, const string& name) -> Expr {
+    const auto it = rg::find_if(
+        *from, [&](const NamedExpr& c) { return EqCi(c.name, name); });
+    if (it == from->end()) {
+      return nullptr;
+    }
+    Expr value = it->expression;
+    from->erase(it);
+    return value;
+  };
+  for (const string& name : s.using_columns) {
+    const Expr l = take(&**star, name);
+    const Expr r = take(&*right, name);
+    if (!l || !r) {
+      star->reset();
+      return;
+    }
+    merged.emplace_back(name, s.join_type == JT::kRight ? r
+                              : s.join_type == JT::kFull
+                                  ? FunctionCallExp("COALESCE", {l, r})
+                                  : l);
+  }
+  merged.insert(merged.end(), (*star)->begin(), (*star)->end());
+  merged.insert(merged.end(), right->begin(), right->end());
+  *star = std::move(merged);
+}
+
+// Applies EXCEPT and REPLACE to the columns of a star over a USING join;
+// nullopt if a modifier names no column, or names it by relation.
+Star ModifyStar(const StarModifiers& modifiers, Star star) {
+  if (!star ||
+      rg::any_of(*star, [](const NamedExpr& c) { return c.name.empty(); })) {
+    return nullopt;
+  }
+  for (const string& name : modifiers.except_columns) {
+    if (std::erase_if(*star, [&](const NamedExpr& c) {
+          return EqCi(c.name, name);
+        }) == 0) {
+      return nullopt;
+    }
+  }
+  for (const StarReplaceItem& item : modifiers.replace_items) {
+    bool found = false;
+    for (NamedExpr& c : *star) {
+      if (EqCi(c.name, item.column)) {
+        c.expression = item.expression;
+        found = true;
+      }
+    }
+    if (!found) {
+      return nullopt;
+    }
+  }
+  return star;
+}
+
 // A relation resolves its columns by name, so every `*` over a derived table or
 // CTE that repeats a name would read the first such column again. Separate them
 // before planning: the body gives the later ones internal names, and each star
@@ -9908,10 +9988,6 @@ class RepeatedColumnSeparator {
               }));
     }
   };
-  // Columns of a star; one without a name is `rel.*` of an unknown relation.
-  // nullopt: USING merges columns of such a relation.
-  using Star = optional<vector<NamedExpr>>;
-
   // NOLINTNEXTLINE(misc-no-recursion)
   static bool HasNamedQuery(const SelStmt& stmt) {
     bool found = !stmt.WithQueries().empty();
@@ -10156,46 +10232,6 @@ class RepeatedColumnSeparator {
     }
   }
 
-  // Appends what joining `right` through `s` adds to a star.
-  static void JoinStar(const SelSrc& s, Star right, Star* star) {
-    if (!*star || !right) {
-      star->reset();
-      return;
-    }
-    vector<NamedExpr> merged;
-    const auto opaque = [](const NamedExpr& c) { return c.name.empty(); };
-    if (!s.using_columns.empty() &&
-        (rg::any_of(**star, opaque) || rg::any_of(*right, opaque))) {
-      star->reset();
-      return;
-    }
-    const auto take = [](vector<NamedExpr>* from, const string& name) -> Expr {
-      const auto it = rg::find_if(
-          *from, [&](const NamedExpr& c) { return EqCi(c.name, name); });
-      if (it == from->end()) {
-        return nullptr;
-      }
-      Expr value = it->expression;
-      from->erase(it);
-      return value;
-    };
-    for (const string& name : s.using_columns) {
-      const Expr l = take(&**star, name);
-      const Expr r = take(&*right, name);
-      if (!l || !r) {
-        star->reset();
-        return;
-      }
-      merged.emplace_back(name, s.join_type == JT::kRight ? r
-                                : s.join_type == JT::kFull
-                                    ? FunctionCallExp("COALESCE", {l, r})
-                                    : l);
-    }
-    merged.insert(merged.end(), (*star)->begin(), (*star)->end());
-    merged.insert(merged.end(), right->begin(), right->end());
-    *star = std::move(merged);
-  }
-
   bool VisitSources(const SelStmt& stmt,  // NOLINT(misc-no-recursion)
                     vector<SelSrc>* list, const CteScope& ctes, Frame* frame,
                     Star* star) {
@@ -10297,9 +10333,9 @@ class RepeatedColumnSeparator {
       };
       Star expansion;
       if (item.star_modifiers) {
-        if (!merges_columns || !qualifier.empty()) {
-          expansion = ExpandModifiedStar(item, qualifier, frame);
-        }
+        expansion = merges_columns && qualifier.empty()
+                        ? ModifyStar(*item.star_modifiers, star)
+                        : ExpandModifiedStar(item, qualifier, frame);
       } else if (qualifier.empty()) {
         expansion = star;
       } else {
@@ -10584,9 +10620,7 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(
     }
     if (IsUnnamedUnnest(*leaf) &&
         !DeclaredElementFields(leaf->unnest, leaf_schemas).empty()) {
-      // `*` reads the fields through the element, which only an alias keeps.
-      const_cast<SelSrc*>(leaf)->alias =
-          "$unnest" + to_string(leaf_schemas.size());
+      NameStructUnnest(const_cast<SelSrc*>(leaf), leaf_schemas.size());
     }
     // Unaliased UNNESTs all go by "unnest"; only naming one is ambiguous.
     const string rel = relation_name(*leaf);
@@ -14810,7 +14844,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
     };
     struct UsingSubtree {
       unordered_map<string, Expr> coalesced;
-      vector<pair<string, Expr>> order;
+      Star star = vector<NamedExpr>{};
       vector<pair<string, const Schema*>> leaves;
       unordered_set<string> ambiguous;
       // Some leaf's columns are only known at run time.
@@ -14819,6 +14853,13 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
     Status using_error = Status::kSuccess;
     auto resolve_using_list = [&](auto& self, vector<SelSrc>& list,
                                   UsingSubtree* out) -> bool {
+      const auto add_leaf = [](const string& rel, const Schema& star,
+                               UsingSubtree* part) {
+        for (size_t c = 0; c < star.ColumnCount(); ++c) {
+          const string& name = star.GetColumn(c).Name().name;
+          part->star->emplace_back(name, ColumnValueExp(CN(rel, name)));
+        }
+      };
       vector<UsingSubtree> parts(list.size());
       for (size_t i = 0; i < list.size(); ++i) {
         if (!list[i].nested_sources.empty()) {
@@ -14834,6 +14875,25 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
               list[i].unnest
                   ? InferUnnestOutputSchema(list[i], ctx).ColumnCount() == 0
                   : sr::SelectListHasStarOrModifiers(*list[i].query);
+          Schema star = dependent_schemas.back();
+          if (list[i].unnest) {
+            vector<Schema> inputs;
+            for (size_t j = 0; j < i; ++j) {
+              for (const auto& [rel, sc] : parts[j].leaves) {
+                inputs.push_back(rd::QualifySchema(*sc, rel));
+              }
+            }
+            const vector<Column> fields =
+                DeclaredElementFields(list[i].unnest, inputs);
+            if (IsUnnamedUnnest(list[i]) && !fields.empty()) {
+              NameStructUnnest(&list[i], dependent_schemas.size());
+              dependent_schemas.back() = star =
+                  DependentSourceSchema(list[i], ctx);
+              parts[i].leaves.back().first = list[i].alias;
+            }
+            star = UnnestStarSchema(list[i], star, fields);
+          }
+          add_leaf(DependentSourceName(list[i]), star, &parts[i]);
         } else {
           holders.emplace_back();
           const Schema* sc = ResolveSourceSchema(
@@ -14842,10 +14902,11 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
             return false;
           }
           parts[i].leaves.emplace_back(SourceEffectiveName(list[i]), sc);
+          add_leaf(SourceEffectiveName(list[i]), *sc, &parts[i]);
         }
       }
       unordered_map<string, Expr> coalesced = parts[0].coalesced;
-      vector<pair<string, Expr>> order = parts[0].order;
+      Star star = parts[0].star;
       unordered_map<string, unordered_set<size_t>> key_sources;
       for (const auto& [k, _] : parts[0].coalesced) {
         key_sources[k].insert(0);
@@ -14892,6 +14953,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
                                     &inherited_shared_ctes_);
           list[i] = scope.Sources().front();
         }
+        JoinStar(list[i], parts[i].star, &star);
         if (list[i].using_columns.empty()) {
           for (const auto& [k, ex] : parts[i].coalesced) {
             if (!coalesced.contains(k)) {
@@ -14956,23 +15018,13 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
           } else {
             merged = lhs;
           }
-          if (!coalesced.contains(key)) {
-            order.emplace_back(ucol, merged);
-          } else {
-            for (auto& [nm, ex] : order) {
-              if (EqCi(nm, ucol)) {
-                ex = merged;
-                break;
-              }
-            }
-          }
           coalesced[key] = std::move(merged);
         }
         list[i].join_condition = std::move(new_cond);
         list[i].using_columns.clear();
       }
       out->coalesced = std::move(coalesced);
-      out->order = std::move(order);
+      out->star = std::move(star);
       for (const auto& [k, coalesced_srcs] : key_sources) {
         for (size_t s_idx = 0; s_idx < parts.size(); ++s_idx) {
           if (coalesced_srcs.contains(s_idx)) {
@@ -15000,7 +15052,6 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
     }
     if (using_resolved && !resolved.coalesced.empty()) {
       const auto& using_coalesced = resolved.coalesced;
-      const auto& using_order = resolved.order;
       const auto& ambiguous_using_keys = resolved.ambiguous;
       auto rw_using = [&](auto&& self, const Expr& e) -> Expr {
         if (!e) {
@@ -15039,22 +15090,16 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       };
       vector<NamedExpr> new_sel;
       for (const NamedExpr& item : sel.SelectList()) {
-        if (item.expression &&
-            IsStarColumn(UnwrapValueTableStar(item.expression)) &&
-            item.expression->Type() == TT::kColumnValue &&
-            item.expression->AsColumnValue().GetColumnName().schema.empty() &&
-            !item.star_modifiers) {
-          for (const auto& [nm, ex] : using_order) {
-            new_sel.emplace_back(nm, ex);
-          }
-          for (const auto& [rel, sc] : resolved.leaves) {
-            for (size_t c = 0; c < sc->ColumnCount(); ++c) {
-              const string& cname = sc->GetColumn(c).Name().name;
-              if (using_coalesced.contains(AsciiToLower(cname))) {
-                continue;
-              }
-              new_sel.emplace_back(cname, ColumnValueExp(CN(rel, cname)));
-            }
+        Star star;
+        if (IsBareCol(item.expression) && IsStarColumn(item.expression)) {
+          star = item.star_modifiers
+                     ? ModifyStar(*item.star_modifiers, resolved.star)
+                     : resolved.star;
+        }
+        if (star) {
+          for (NamedExpr& column : *star) {
+            new_sel.emplace_back(column.name,
+                                 rw_using(rw_using, column.expression));
           }
         } else {
           NamedExpr copy = item;

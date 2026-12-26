@@ -1275,6 +1275,12 @@ TEST_F(UnnestStructFieldTest, StarExpandsStructElementsIntoFields) {
       {"SELECT * EXCEPT (arr) FROM s, UNNEST(s.arr) AS u WITH OFFSET o "
        "ORDER BY k",
        "2,5,50,0;1,10,100,0;1,20,200,1"},
+      {"SELECT * EXCEPT (arr) FROM f JOIN s USING (id), UNNEST(s.arr) "
+       "ORDER BY k",
+       "2,5,50;1,10,100;1,20,200"},
+      {"SELECT * EXCEPT (arr) FROM f JOIN s USING (id), UNNEST(s.arr) AS u "
+       "QUALIFY RANK() OVER (ORDER BY k) = 1",
+       "2,5,50"},
       {"SELECT * EXCEPT (arr) FROM s, UNNEST(s.arr) ORDER BY 2",
        "2,5,50;1,10,100;1,20,200"},
       {"SELECT u.* REPLACE (u.k + 1 AS k) FROM s, UNNEST(s.arr) AS u "
@@ -1540,6 +1546,36 @@ TEST_F(RepeatedColumnTest, ResultColumnsKeepTheWrittenNames) {
     RunSql(&engine, context_.get(), sql);
     EXPECT_EQ(engine.ResultColumnNames(), names) << sql;
   }
+}
+
+TEST_F(ParenthesizedJoinScopeTest, StarOverUsingDropsOnlyMergedColumns) {
+  ExpectAll({
+      {"SELECT * EXCEPT (x) FROM a2 JOIN b2 USING (id) ORDER BY id",
+       "1,20;2,21"},
+      {"SELECT * EXCEPT (id) FROM a2 JOIN b2 USING (id) ORDER BY x",
+       "10,20;11,21"},
+      {"SELECT * REPLACE (id + y AS y) FROM a2 JOIN b2 USING (id) ORDER BY id",
+       "1,10,21;2,11,23"},
+      {"SELECT * FROM (SELECT * EXCEPT (x) FROM a2 JOIN (SELECT id, y, id + y "
+       "AS y FROM b2) AS q USING (id)) ORDER BY id",
+       "1,20,21;2,21,23"},
+      // `c2.id` takes no part in the merge.
+      {"SELECT * FROM a2 JOIN b2 USING (id), c2 ORDER BY 1, z",
+       "1,10,20,1,30;1,10,20,1,31;2,11,21,1,30;2,11,21,1,31"},
+      {"SELECT * FROM a CROSS JOIN (a2 JOIN b2 USING (id)) ORDER BY 1, 2",
+       "1,1,10,20;1,2,11,21;3,1,10,20;3,2,11,21"},
+      {"SELECT * FROM a2 JOIN b2 USING (id) JOIN c2 USING (id) ORDER BY z",
+       "1,10,20,30;1,10,20,31"},
+      {"SELECT * FROM a RIGHT JOIN a2 USING (id) ORDER BY id", "1,10;2,11"},
+      {"SELECT * FROM a FULL JOIN a2 USING (id) ORDER BY id",
+       "1,10;2,11;3,NULL"},
+      {"SELECT * FROM a2 JOIN b2 USING (id), UNNEST([7]) AS u, c2 "
+       "WHERE a2.id = 2 ORDER BY z",
+       "2,11,21,7,1,30;2,11,21,7,1,31"},
+      {"SELECT * FROM (SELECT * FROM a2 JOIN b2 USING (id), c2) "
+       "WHERE x = 11 ORDER BY z",
+       "2,11,21,1,30;2,11,21,1,31"},
+  });
 }
 
 }  // namespace tinylamb
