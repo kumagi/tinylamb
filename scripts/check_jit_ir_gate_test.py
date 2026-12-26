@@ -2078,6 +2078,55 @@ entry:
     self.assertTrue(
         any("ht_probe fns without llvm.prefetch=1" in e for e in f_g5))
 
+  def test_w8_group_agg_inv_reload_opt_in_flag(self):
+    me_ok = {"total": 0, "unjustified": 0}
+    ga_bad_ir = """
+define i64 @tinylamb_group_agg(ptr nonnull readonly align 8 captures(none) dereferenceable(392) %0, i64 %1) {
+entry:
+  br label %ga.loop.b
+common.ret:
+  ret i64 0
+ga.loop.b:
+  %i = phi i64 [ 0, %entry ], [ %nxt, %ga.loop.b ]
+  %p = getelementptr inbounds nuw i8, ptr %0, i64 328
+  %w = load i32, ptr %p, align 4
+  %nxt = add nuw i64 %i, 1
+  %c = icmp ult i64 %nxt, %1
+  br i1 %c, label %ga.loop.b, label %common.ret
+}
+"""
+    with tempfile.TemporaryDirectory() as td:
+      d = Path(td)
+      (d / "tinylamb_group_agg-0.ll").write_text(ga_bad_ir, encoding="utf-8")
+      c = jg.analyze_dump_dir("sql", d)
+    c["obj_files_seen"] = 1
+    c["obj_files_parsed"] = 1
+    c["totals"]["vpcompress"] = 1
+
+    f_default, _ = jg.evaluate_gate(
+        "G5", {"sql": c}, me_ok, allow_missing_stats=True)
+    f_req, _ = jg.evaluate_gate(
+        "G5",
+        {"sql": c},
+        me_ok,
+        allow_missing_stats=True,
+        require_group_agg_no_inv_reload=True,
+    )
+    f_g0, _ = jg.evaluate_gate(
+        "G0",
+        {"sql": c},
+        me_ok,
+        allow_missing_stats=True,
+        require_group_agg_no_inv_reload=True,
+    )
+
+    self.assertEqual(c["totals"]["hot_loop_invariant_reloads_stage"], 0)
+    self.assertEqual(c["totals"]["hot_loop_invariant_reloads_group_agg"], 1)
+    self.assertEqual(c["totals"]["hot_loop_invariant_reloads"], 1)
+    self.assertFalse(any("hot_loop_invariant_reloads_group_agg" in e for e in f_default))
+    self.assertTrue(any("hot_loop_invariant_reloads_group_agg=1" in e for e in f_req))
+    self.assertFalse(any("hot_loop_invariant_reloads_group_agg" in e for e in f_g0))
+
 
 if __name__ == "__main__":
   unittest.main()

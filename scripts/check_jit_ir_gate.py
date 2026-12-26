@@ -1833,6 +1833,10 @@ def analyze_dump_dir(
         totals["hot_loop_invariant_reloads_stage"] += ir_m[
             "hot_loop_invariant_reloads"
         ]
+      elif tag.startswith("tinylamb_group_agg"):
+        totals["hot_loop_invariant_reloads_group_agg"] += ir_m[
+            "hot_loop_invariant_reloads"
+        ]
       if tag == "tinylamb_scalar_stage" and ir_m["has_stage_opt_candidate"]:
         ss_opt_candidate_mods += 1
       totals["not_null_memset_count"] += ir_m["not_null_memset_count"]
@@ -2124,6 +2128,7 @@ def analyze_dump_dir(
               "zmm_insns", "ymm_insns", "neon_insns",
               "no_licm_fn_count", "hot_loop_invariant_reloads",
               "hot_loop_invariant_reloads_stage",
+              "hot_loop_invariant_reloads_group_agg",
               "not_null_memset_count", "reduce_sel_scalar_fallback_count",
               "executed_rows_total", "simd_executed_rows",
               "ht_probe_modules", "ht_probe_fns", "ht_probe_prefetch_req_fns",
@@ -2177,6 +2182,7 @@ def evaluate_gate(
     require_ht_window_alias_scope: bool = False,
     forbid_numeric_ptrtoint: bool = False,
     require_filter_reduce_fusion: bool = False,
+    require_group_agg_no_inv_reload: bool = False,
 ) -> tuple[list[str], list[str]]:
   """Evaluate plan §7.2 thresholds for `gate` (`G0`..`G5`).
 
@@ -2479,6 +2485,13 @@ def evaluate_gate(
             f"[{label}] hot_loop_invariant_reloads={inv_reloads} "
             f"(must be 0 at {gate})"
         )
+      if require_group_agg_no_inv_reload:
+        ga_inv_reloads = int(t.get("hot_loop_invariant_reloads_group_agg", 0))
+        if ga_inv_reloads > 0:
+          failures.append(
+              f"[{label}] hot_loop_invariant_reloads_group_agg={ga_inv_reloads} "
+              f"(must be 0 with --require-group-agg-no-inv-reload at {gate})"
+          )
       nn_memset = int(t.get("not_null_memset_count", 0))
       if nn_memset > 0:
         failures.append(
@@ -3158,6 +3171,12 @@ def main(argv: list[str] | None = None) -> int:
       "modules (Wave 7 P2-2 readiness).",
   )
   parser.add_argument(
+      "--require-group-agg-no-inv-reload",
+      action="store_true",
+      help="Require hot_loop_invariant_reloads_group_agg == 0 at G1+ "
+      "(Wave 8 L-P1-3 readiness; flip on by default once L-P1-3 lands).",
+  )
+  parser.add_argument(
       "--explain-log",
       action="append",
       default=[],
@@ -3261,6 +3280,7 @@ def main(argv: list[str] | None = None) -> int:
         require_ht_window_alias_scope=args.require_ht_window_alias_scope,
         forbid_numeric_ptrtoint=args.forbid_numeric_ptrtoint,
         require_filter_reduce_fusion=args.require_filter_reduce_fusion,
+        require_group_agg_no_inv_reload=args.require_group_agg_no_inv_reload,
     )
 
   report = {
