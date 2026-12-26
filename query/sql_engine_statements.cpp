@@ -2217,6 +2217,9 @@ struct ObservedShape {
   VT type{VT::kNull};
   uint8_t tag{};  // Value::Collation(): collation, or UINT64/BOOL/JSON marker.
   Str name, element;
+  // Array values disagree on `element`. NULLs name it by default, so the parts
+  // may still agree.
+  bool element_conflict{};
   bool type_conflict{}, mixed_collation{};
   vector<ObservedShape> parts;
 
@@ -2242,7 +2245,7 @@ struct ObservedShape {
     if (tag != seen)
       (type == VT::kVarChar ? mixed_collation : type_conflict) = true;
     if (v.IsArray()) {
-      type_conflict |= element != v.ArrayElementSqlType();
+      element_conflict |= element != v.ArrayElementSqlType();
       for (const Value& e : v.ArrayElements()) {
         // Elements share one type, so one scalar speaks for all of them unless
         // it can carry a collation.
@@ -2283,8 +2286,8 @@ struct ObservedShape {
   // position is untyped (all NULL), inconsistent, or not a declarable part.
   [[nodiscard]] optional<Column> ToColumn()
       const {  // NOLINT(misc-no-recursion)
-    if (type == VT::kNull || type_conflict || mixed_collation ||
-        (tag == 5 && In(type, VT::kVarChar, VT::kBytes))) {
+    if (type == VT::kNull || type_conflict || element_conflict ||
+        mixed_collation || (tag == 5 && In(type, VT::kVarChar, VT::kBytes))) {
       return nullopt;
     }
     if (type == VT::kArray) {
@@ -5998,11 +6001,56 @@ Status CollectMvBaseDeps(Database& db, Txn& ctx, const SelectStatement& root,
   return kOk;
 }
 
+// Whether any ARRAY element or STRUCT field below `col` declares a collation.
+bool HasNestedCollation(const Column& col) {  // NOLINT(misc-no-recursion)
+  return col.HasNestedType() &&
+         rg::any_of(col.NestedColumns(), [](const Column& kid) {
+           return kid.GetCollation() != 0 || HasNestedCollation(kid);
+         });
+}
+
+bool RefreshColumnChanged(const Column& got, const Column& want,
+                          const Column* src, const ObservedShape* shape,
+                          size_t depth = 0);
+
+// Compares the rows' parts with the declared ones where `shape` cannot name a
+// whole type, e.g. because a STRUCT field or an ARRAY's only element is NULL.
+// Unobserved parts are free; every observed one must match in type, name and
+// collation.
+bool ObservedShapeChanged(const ObservedShape& shape, const Column& want,
+                          size_t depth) {  // NOLINT(misc-no-recursion)
+  if (shape.type == VT::kNull) {
+    return false;
+  }
+  if (depth > Value::kMaxArrayNestingDepth || shape.type != want.Type() ||
+      shape.type_conflict || shape.mixed_collation) {
+    return true;
+  }
+  if (const auto typed = shape.ToColumn()) {
+    return RefreshColumnChanged(*typed, want, nullptr, &shape, depth);
+  }
+  if (!want.HasNestedType()) {
+    return !In(shape.type, VT::kArray, VT::kStruct) || shape.Collated();
+  }
+  const auto& kids = want.NestedColumns();
+  if (shape.parts.size() != kids.size()) {
+    return true;
+  }
+  for (size_t i = 0; i < kids.size(); ++i) {
+    if ((shape.type == VT::kStruct &&
+         !IdEq(shape.parts[i].name, kids[i].Name().name)) ||
+        ObservedShapeChanged(shape.parts[i], kids[i], depth + 1)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // Compares derived vs existing column definitions for REFRESH MATERIALIZED
 // VIEW, recursing into ARRAY/STRUCT nested types up to kMaxArrayNestingDepth.
 bool RefreshColumnChanged(const Column& got, const Column& want,
                           const Column* src, const ObservedShape* shape,
-                          size_t depth = 0) {  // NOLINT(misc-no-recursion)
+                          size_t depth) {  // NOLINT(misc-no-recursion)
   if (depth > Value::kMaxArrayNestingDepth) {
     return true;
   }
@@ -6031,11 +6079,14 @@ bool RefreshColumnChanged(const Column& got, const Column& want,
   }
   const bool src_nested =
       src != nullptr && src->Type() == got.Type() && src->HasNestedType();
-  if (got.HasNestedType() != want.HasNestedType()) {
-    return observed || src_nested;
+  if (!want.HasNestedType()) {
+    // The view never learned its parts, typically because it was created
+    // without rows. Its column strips nested collations, so accept only rows
+    // that have none to lose.
+    return (observed || src_nested) && HasNestedCollation(got);
   }
   if (!got.HasNestedType()) {
-    return false;
+    return shape != nullptr && ObservedShapeChanged(*shape, want, depth);
   }
   const auto& got_kids = got.NestedColumns();
   const auto& want_kids = want.NestedColumns();
@@ -6054,6 +6105,11 @@ bool RefreshColumnChanged(const Column& got, const Column& want,
     if (got.Type() == VT::kStruct && observed &&
         !IdEq(got_kids[j].Name().name, want_kids[j].Name().name)) {
       return true;
+    }
+    // Values alone name this part, and NULLs name it by default ("INT64").
+    if (src_kid == nullptr && shape_kid != nullptr &&
+        shape_kid->type == VT::kNull) {
+      continue;
     }
     if (RefreshColumnChanged(got_kids[j], want_kids[j], src_kid, shape_kid,
                              depth + 1)) {

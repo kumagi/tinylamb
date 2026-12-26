@@ -1542,6 +1542,91 @@ TEST_F(MaterializedViewTest, MvIndexScanIntervalContainmentAndUnblockedCse) {
   EXPECT_EQ(Run(q_cse), exp_cse);
 }
 
+// A view created without rows never learned its ARRAY element type; the first
+// rows may supply one as long as storing them loses no collation.
+TEST_F(MaterializedViewTest, RefreshFillsArraysOfAViewCreatedEmpty) {
+  Run("CREATE TABLE src (id INT64, x INT64, c STRING);");
+  Run("CREATE MATERIALIZED VIEW mv_arr AS SELECT id, [x] AS a FROM src;");
+  Run("CREATE MATERIALIZED VIEW mv_deep AS "
+      "SELECT id, [STRUCT(c AS c, x AS x)] AS a FROM src;");
+  Run("CREATE MATERIALIZED VIEW mv_ci AS "
+      "SELECT id, [COLLATE(c, 'und:ci')] AS a FROM src;");
+  Run("CREATE MATERIALIZED VIEW mv_deep_ci AS "
+      "SELECT id, [STRUCT(COLLATE(c, 'und:ci') AS c, x AS x)] AS a FROM src;");
+  Run("INSERT INTO src VALUES (1, 10, 'a'), (2, 20, 'B');");
+
+  for (int round = 0; round < 2; ++round) {
+    Run("REFRESH MATERIALIZED VIEW mv_arr;");
+    Run("REFRESH MATERIALIZED VIEW mv_deep;");
+  }
+
+  EXPECT_EQ(Run("SELECT a[OFFSET(0)] FROM mv_arr ORDER BY id;"),
+            (std::vector<Row>{Row({Value(10)}), Row({Value(20)})}));
+  EXPECT_EQ(Run("SELECT a[OFFSET(0)].c, a[OFFSET(0)].x FROM mv_deep "
+                "ORDER BY id;"),
+            (std::vector<Row>{Row({Value("a"), Value(10)}),
+                              Row({Value("B"), Value(20)})}));
+  EXPECT_TRUE(Fails("REFRESH MATERIALIZED VIEW mv_ci;"));
+  EXPECT_NE(last_error_.find("column type changed"), std::string::npos);
+  EXPECT_TRUE(Fails("REFRESH MATERIALIZED VIEW mv_deep_ci;"));
+  EXPECT_NE(last_error_.find("column type changed"), std::string::npos);
+}
+
+// Parts that are NULL in some or all rows say nothing about their type, and
+// must not hide a change in the ones that do.
+TEST_F(MaterializedViewTest, RefreshIgnoresPartsThatAreNull) {
+  Run("CREATE TABLE src (id INT64, ci BOOL, c STRING, n INT64);");
+  Run("INSERT INTO src VALUES (1, true, 'a', 1);");
+  Run("CREATE MATERIALIZED VIEW mv_st AS SELECT id, "
+      "STRUCT(COLLATE(c, 'und:ci') AS c, n AS n) AS s FROM src;");
+  Run("CREATE MATERIALIZED VIEW mv_deep AS SELECT id, "
+      "STRUCT([COLLATE(c, 'und:ci')] AS a, STRUCT(n AS n) AS t) AS s "
+      "FROM src;");
+  Run("CREATE MATERIALIZED VIEW mv_arr AS SELECT id, "
+      "[STRUCT(COLLATE(c, 'und:ci') AS c, n AS n)] AS s FROM src;");
+  Run("CREATE MATERIALIZED VIEW mv_if AS SELECT id, "
+      "IF(ci, STRUCT(COLLATE(c, 'und:ci') AS c, n AS n), "
+      "STRUCT(c AS c, n AS n)) AS s FROM src;");
+  Run("CREATE MATERIALIZED VIEW mv_plain AS SELECT id, [c] AS a FROM src;");
+  const std::vector<std::string> views = {"mv_st", "mv_deep", "mv_arr", "mv_if",
+                                          "mv_plain"};
+
+  for (const char* change : {"UPDATE src SET n = NULL WHERE TRUE;",
+                             "UPDATE src SET c = NULL, n = 5 WHERE TRUE;",
+                             "INSERT INTO src VALUES (3, true, 'x', 7);",
+                             "DELETE FROM src WHERE id = 3;",
+                             "UPDATE src SET c = 'b', n = NULL WHERE TRUE;"}) {
+    SCOPED_TRACE(change);
+    Run(change);
+    for (const std::string& view : views) {
+      SCOPED_TRACE(view);
+      Run("REFRESH MATERIALIZED VIEW " + view + ";");
+    }
+  }
+
+  // The declared collation survived the NULLs.
+  EXPECT_EQ(Run("SELECT s.c = 'B', s.n IS NULL FROM mv_st;"),
+            (std::vector<Row>{Row({Value(1), Value(1)})}));
+  EXPECT_EQ(Run("SELECT s.a[OFFSET(0)] = 'B', s.t.n IS NULL FROM mv_deep;"),
+            (std::vector<Row>{Row({Value(1), Value(1)})}));
+  EXPECT_EQ(Run("SELECT s[OFFSET(0)].c = 'B' FROM mv_arr;"),
+            (std::vector<Row>{Row({Value(1)})}));
+
+  // Drifted or mixed collations stay an error with the sibling still NULL.
+  Run("INSERT INTO src VALUES (2, false, 'c', NULL);");
+  EXPECT_TRUE(Fails("REFRESH MATERIALIZED VIEW mv_if;"));
+  Run("DELETE FROM src WHERE id = 1;");
+  EXPECT_TRUE(Fails("REFRESH MATERIALIZED VIEW mv_if;"));
+  EXPECT_NE(last_error_.find("column type changed"), std::string::npos);
+
+  // So does a type.
+  Run("DROP TABLE src;");
+  Run("CREATE TABLE src (id INT64, ci BOOL, c STRING, n STRING);");
+  Run("INSERT INTO src VALUES (1, true, NULL, 'x');");
+  EXPECT_TRUE(Fails("REFRESH MATERIALIZED VIEW mv_st;"));
+  EXPECT_NE(last_error_.find("column type changed"), std::string::npos);
+}
+
 // Every way to write a row into a column without declared parts stores the
 // same untagged text, so ORDER BY and ANALYZE see one collation.
 TEST_F(MaterializedViewTest, UndeclaredContainerColumnsStoreOneCollation) {
