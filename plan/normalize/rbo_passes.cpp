@@ -5766,7 +5766,14 @@ std::optional<std::vector<EquiSideCol>> CollectEquiSideCols(
       auto out = from_schema(sc, alias);
       if (child && child->size() == out.size()) {
         for (size_t i = 0; i < out.size(); ++i) {
-          out[i].min_int = (*child)[i].min_int;
+          const EquiSideCol& src = (*child)[i];
+          if (src.min_int.has_value() && src.meta && out[i].meta &&
+              out[i].meta->Type() == src.meta->Type() &&
+              out[i].meta->IsUnsigned() == src.meta->IsUnsigned() &&
+              out[i].meta->IsBool() == src.meta->IsBool() &&
+              out[i].meta->IntegerBits() == src.meta->IntegerBits()) {
+            out[i].min_int = src.min_int;
+          }
         }
       }
       return out;
@@ -6186,36 +6193,78 @@ bool IsOverflowSafeSignedIntAddSub(
   }
   // Check pulled-up SargSet bounds on `bcol` from `side_node` (e.g. WHERE
   // predicates pushed onto the child subtree), also unwrapping inlined or
-  // anchor-backed kCteConsumer wrappers.
-  const Col& canon = side_cols[*idx].col;
+  // anchor-backed kCteConsumer wrappers via strict positional column mapping.
+  const auto resolve_in_scope = [](const std::vector<EquiSideCol>& cols,
+                                   const Col& qcol) -> std::optional<size_t> {
+    if (qcol.name.empty() || qcol.name == "*") {
+      return std::nullopt;
+    }
+    std::optional<size_t> hit;
+    for (size_t i = 0; i < cols.size(); ++i) {
+      const Col& ec = cols[i].col;
+      const bool ok = qcol.schema.empty()
+                          ? IdentifierEquals(ec.name, qcol.name)
+                          : (IdentifierEquals(ec.schema, qcol.schema) &&
+                             IdentifierEquals(ec.name, qcol.name));
+      if (!ok) {
+        continue;
+      }
+      if (hit.has_value()) {
+        return std::nullopt;
+      }
+      hit = i;
+    }
+    return hit;
+  };
+  const auto bare_name_unique = [](const std::vector<EquiSideCol>& cols,
+                                   SV name) -> bool {
+    return rg::count_if(cols, [&](const EquiSideCol& ec) {
+             return IdentifierEquals(ec.col.name, name);
+           }) == 1;
+  };
+  const auto same_int_domain = [](const Column& a, const Column& b) {
+    return a.Type() == b.Type() && a.IsUnsigned() == b.IsUnsigned() &&
+           a.IsBool() == b.IsBool() && a.IntegerBits() == b.IntegerBits();
+  };
   std::optional<SargSet> combined;
-  const auto absorb_pulled = [&](const LogicalNode& root, bool crossed_cte) {
+  const auto absorb_pulled = [&](const LogicalNode& root, const Col& want_col,
+                                 const std::vector<EquiSideCol>& scope_cols) {
+    if (want_col.name.empty() || want_col.name == "*") {
+      return;
+    }
     std::vector<Expr> pulled;
     PulledColMetas metas;
     CollectPulledUpPredicates(m, root, &pulled, 0, &metas);
     const auto meta_of = [&](const Col& qcol) -> const Column* {
-      if (const auto qi = resolve_side_idx(qcol); qi && side_cols[*qi].meta) {
-        return &*side_cols[*qi].meta;
+      if (const auto qi = resolve_in_scope(scope_cols, qcol);
+          qi && scope_cols[*qi].meta) {
+        return &*scope_cols[*qi].meta;
       }
       return ResolvePulledColMeta(m, metas, qcol);
     };
-    const bool single_rel = root.relations.size() == 1;
+    const bool unique_bare = bare_name_unique(scope_cols, want_col.name);
     for (const Expr& pe : pulled) {
       const auto at = ParseColumnSargPredicate(pe, meta_of);
-      if (!at || at->domain.type != VT::kInt64 || at->domain.is_unsigned) {
+      if (!at || at->domain.type != VT::kInt64 || at->domain.is_unsigned ||
+          !IdentifierEquals(at->column.name, want_col.name)) {
         continue;
       }
-      const bool same = IdentifierEquals(at->column.name, canon.name) &&
-                        (at->column.schema.empty() || canon.schema.empty() ||
-                         IdentifierEquals(at->column.schema, canon.schema) ||
-                         (crossed_cte && single_rel));
-      if (!same) {
+      const bool schema_ok =
+          (at->column.schema.empty() && unique_bare) ||
+          (want_col.schema.empty() && unique_bare) ||
+          IdentifierEquals(at->column.schema, want_col.schema) ||
+          (root.expr.operation == LO::kScan && !root.expr.table.empty() &&
+           IdentifierEquals(at->column.schema, root.expr.table));
+      if (!schema_ok) {
         continue;
       }
       combined = combined ? SargSet::Intersect(*combined, at->set) : at->set;
     }
   };
-  absorb_pulled(side_node, /*crossed_cte=*/false);
+  const size_t cur_idx = *idx;
+  const std::vector<EquiSideCol>* cur_cols = &side_cols;
+  std::optional<std::vector<EquiSideCol>> owned_cols;
+  absorb_pulled(side_node, (*cur_cols)[cur_idx].col, *cur_cols);
   const LogicalNode* pull_root = &side_node;
   for (size_t hops = 0; hops < 8 && pull_root != nullptr; ++hops) {
     if (pull_root->sample_barrier) {
@@ -6236,8 +6285,23 @@ bool IsOverflowSafeSignedIntAddSub(
     if (next == nullptr) {
       break;
     }
+    auto next_cols = CollectEquiSideCols(m, *next, cte_bodies);
+    if (!next_cols || next_cols->size() != cur_cols->size() ||
+        cur_idx >= next_cols->size()) {
+      break;
+    }
+    const EquiSideCol& mapped = (*next_cols)[cur_idx];
+    if (mapped.col.name.empty() || mapped.col.name == "*" || !mapped.meta ||
+        !same_int_domain(*mapped.meta, bmeta) ||
+        !resolve_in_scope(*next_cols, mapped.col).has_value() ||
+        (mapped.col.schema.empty() &&
+         !bare_name_unique(*next_cols, mapped.col.name))) {
+      break;
+    }
+    owned_cols = std::move(next_cols);
+    cur_cols = &*owned_cols;
     pull_root = next;
-    absorb_pulled(*pull_root, /*crossed_cte=*/true);
+    absorb_pulled(*pull_root, (*cur_cols)[cur_idx].col, *cur_cols);
   }
   if (combined && !combined->IsEmpty()) {
     const auto& ivs = combined->Intervals();

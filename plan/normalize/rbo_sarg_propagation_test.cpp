@@ -16,8 +16,20 @@
 #include "common/random_string.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
+#include "expression/binary_expression.hpp"
+#include "expression/cast_expression.hpp"
+#include "expression/column_value.hpp"
+#include "expression/constant_value.hpp"
+#include "expression/function_call_expression.hpp"
+#include "plan/cascades.hpp"
+#include "plan/normalize/logical_tree.hpp"
+#include "plan/normalize/rbo_passes.hpp"
 #include "query/sql_engine.hpp"
+#include "type/collation.hpp"
+#include "type/column.hpp"
+#include "type/column_name.hpp"
 #include "type/row.hpp"
+#include "type/schema.hpp"
 #include "type/value.hpp"
 
 namespace tinylamb {
@@ -542,6 +554,105 @@ TEST(RboSargPropagationTest, GroupedCteRankMinusOnePromotesToEquiJoinKey) {
   const std::string plan_mat = sql.Explain(q_mat);
   EXPECT_NE(plan_mat.find("$ejk_"), std::string::npos) << plan_mat;
   EXPECT_EQ(sql.Query(q_mat).size(), 3U);
+}
+
+TEST(RboSargPropagationTest,
+     SwappedCteConsumerMapsBoundsPositionallyInEquiJoinPromotion) {
+  auto contains_ejk = [](auto&& self, const normalize::LogicalNode* n) -> bool {
+    if (!n) return false;
+    for (const auto& ne : n->expr.target_list) {
+      if (ne.name.starts_with("$ejk_")) return true;
+    }
+    for (const auto& k : n->kids) {
+      if (self(self, k.get())) return true;
+    }
+    return false;
+  };
+  auto run_join = [&](const std::string& cte_col,
+                      bool arity_mismatch = false) -> bool {
+    cascades::Memo memo;
+    Schema t_sc("t", {Column(ColumnName("t", "k"), ValueType::kInt64),
+                      Column(ColumnName("t", "x"), ValueType::kInt64),
+                      Column(ColumnName("t", "y"), ValueType::kInt64)});
+    Schema a_sc("a", {Column(ColumnName("a", "k"), ValueType::kInt64),
+                      Column(ColumnName("a", "v"), ValueType::kInt64)});
+    Schema cte_sc =
+        arity_mismatch
+            ? Schema("c", {Column(ColumnName("c", "k"), ValueType::kInt64),
+                           Column(ColumnName("c", "x"), ValueType::kInt64)})
+            : Schema("c", {Column(ColumnName("c", "k"), ValueType::kInt64),
+                           Column(ColumnName("c", "y"), ValueType::kInt64),
+                           Column(ColumnName("c", "x"), ValueType::kInt64)});
+    memo.SetTableSchemas({{"t", t_sc}, {"a", a_sc}, {"c", cte_sc}});
+
+    auto scan_t = normalize::MakeLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kScan, .table = "t"},
+        {}, {"t"});
+    scan_t->scan_filter =
+        BinaryExpressionExp(ColumnValueExp(ColumnName("t", "x")),
+                            BinaryOperation::kGreaterThanEquals,
+                            ConstantValueExp(Value(int64_t{0})));
+    auto prod = normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kCteProducer,
+            .cte_name = "cte",
+            .cte_id = 1},
+        std::move(scan_t), "prod");
+    auto cons = normalize::MakeLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kCteConsumer,
+            .output_schema = cte_sc,
+            .cte_name = "cte",
+            .cte_id = 1},
+        {}, {"c"});
+    auto scan_a = normalize::MakeLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kScan, .table = "a"},
+        {}, {"a"});
+    std::vector<std::unique_ptr<normalize::LogicalNode>> jkids;
+    jkids.push_back(std::move(scan_a));
+    jkids.push_back(std::move(cons));
+    auto join = normalize::MakeLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kJoin,
+            .predicate = BinaryExpressionExp(
+                ColumnValueExp(ColumnName("a", "v")), BinaryOperation::kEquals,
+                BinaryExpressionExp(ColumnValueExp(ColumnName("c", cte_col)),
+                                    BinaryOperation::kSubtract,
+                                    ConstantValueExp(Value(int64_t{1})))),
+            .join_type = 0},
+        std::move(jkids), {"a", "c"});
+    std::vector<std::unique_ptr<normalize::LogicalNode>> akids;
+    akids.push_back(std::move(prod));
+    akids.push_back(std::move(join));
+    auto anchor = normalize::MakeLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kCteAnchor,
+            .cte_name = "cte",
+            .cte_id = 1},
+        std::move(akids), {"a", "c"});
+
+    normalize::LogicalTree tree;
+    tree.root = std::move(anchor);
+    tree.context_memo = &memo;
+    normalize::RboOptions opts;
+    for (const std::string& name : normalize::DefaultLogicalRboPassNames()) {
+      if (name != "simplify_projections") {
+        opts.disabled_passes.insert(name);
+      }
+    }
+    auto st = normalize::NormalizeLogicalTree(tree, opts);
+    EXPECT_TRUE(st.HasValue()) << st.GetStatus().GetMessage();
+    return contains_ejk(contains_ejk, tree.root.get());
+  };
+
+  // c.x sits at position 2 (producer t.y, unbounded) -> MUST NOT promote.
+  EXPECT_FALSE(run_join("x"));
+  // c.y sits at position 1 (producer t.x >= 0, bounded) -> MAY promote.
+  EXPECT_TRUE(run_join("y"));
+  // Arity mismatch between consumer output_schema and producer -> fail-closed.
+  EXPECT_FALSE(run_join("x", /*arity_mismatch=*/true));
 }
 
 }  // namespace
