@@ -152,8 +152,30 @@ _CONST_DIV_IR_RE = re.compile(
     r"(?:-?\d+\b|splat\s*\(\s*i\d+\s+-?\d+\s*\)|<[^>]*\bi\d+\s+-?\d+[^>]*>)"
 )
 _STAGE_OPT_CANDIDATE_IR_RE = re.compile(
-    r"\b(?:llvm\.[su](?:add|sub|mul)\.with\.overflow|mul|sdiv|srem|udiv|urem)\b"
+    r"(?:"
+    r"@llvm\.[su](?:add|sub|mul)\.with\.overflow\."
+    r"(?:v\d+)?i(?:8|16|32|64)\b"
+    r"|\b(?:mul|sdiv|srem|udiv|urem)\s+"
+    r"(?:(?:nuw|nsw|exact)\s+)*"
+    r"(?:i(?:8|16|32|64)\b|<\d+\s+x\s+i(?:8|16|32|64)>)"
+    r")"
 )
+
+
+def _has_stage_opt_candidate(ir: str) -> bool:
+  """Return True if non-declare, non-comment IR has non-i128 integer ops."""
+  for raw in ir.splitlines():
+    code = raw.split(";", 1)[0].strip()
+    if (
+        not code
+        or code.startswith("declare ")
+        or code.startswith("target ")
+        or code.endswith(":")
+    ):
+      continue
+    if _STAGE_OPT_CANDIDATE_IR_RE.search(code):
+      return True
+  return False
 
 _DEFINE_FN_RE = re.compile(
     r"^(define\s+[^\n]*?@(?:\"([^\"]+)\"|([A-Za-z0-9_.$]+))\s*\([^\n]*)\{\s*(?:;[^\n]*)?$",
@@ -1136,10 +1158,8 @@ def parse_ir_module(
           _CONST_DIV_IR_RE.search(post_ir)
           or (pre_ir is not None and _CONST_DIV_IR_RE.search(pre_ir))
       ),
-      "has_stage_opt_candidate": bool(
-          _STAGE_OPT_CANDIDATE_IR_RE.search(
-              pre_ir if pre_ir is not None else post_ir
-          )
+      "has_stage_opt_candidate": _has_stage_opt_candidate(
+          pre_ir if pre_ir is not None else post_ir
       ),
       "has_avx512f": has_avx512f,
       "target_cpu": target_cpu,

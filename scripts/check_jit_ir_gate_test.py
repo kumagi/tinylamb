@@ -1609,6 +1609,15 @@ entry:
         "  ret i64 0\n"
         "}\n"
     )
+    i128_decl_comment_ss = (
+        "define i64 @tinylamb_scalar_stage(i128 %0, i128 %1) {\n"
+        "mul:\n"
+        "  ; %fake = mul i64 %0, %1\n"
+        "  %m = call { i128, i1 } @llvm.smul.with.overflow.i128(i128 %0, i128 %1)\n"
+        "  ret i64 0\n"
+        "}\n"
+        "declare { i64, i1 } @llvm.smul.with.overflow.i64(i64, i64)\n"
+    )
     arith_ss = (
         "define i64 @tinylamb_scalar_stage(i64 %0, i64 %1) {\n"
         "entry:\n"
@@ -1673,6 +1682,7 @@ entry:
         "pow2_hints": 0,
     }
     c_enc_trivial = _run_case(trivial_ss, True, zero_fire_nonzero_facts)
+    c_enc_i128 = _run_case(i128_decl_comment_ss, True, zero_fire_nonzero_facts)
     c_enc_all_zero = _run_case(trivial_ss, True, all_zero)
     c_enc_arith = _run_case(arith_ss, True, zero_fire_nonzero_facts)
     c_no_enc = _run_case(trivial_ss, False, zero_fire_nonzero_facts)
@@ -1680,6 +1690,7 @@ entry:
         trivial_ss, True, {"pow2_hints": 2}, include_ss=False)
 
     f_trivial, n_trivial = jg.evaluate_gate("G5", {"sql": c_enc_trivial}, me_ok)
+    f_i128, n_i128 = jg.evaluate_gate("G5", {"sql": c_enc_i128}, me_ok)
     f_all_zero, _ = jg.evaluate_gate("G5", {"sql": c_enc_all_zero}, me_ok)
     f_arith, _ = jg.evaluate_gate("G5", {"sql": c_enc_arith}, me_ok)
     f_no_enc, _ = jg.evaluate_gate("G5", {"sql": c_no_enc}, me_ok)
@@ -1694,7 +1705,12 @@ entry:
     self.assertEqual(c_enc_trivial["stage_opt_fire_rate"], 0.0)
     self.assertEqual(c_enc_trivial["encoded_stage_files"], 1)
     self.assertEqual(c_enc_trivial["scalar_stage_opt_candidate_mods"], 0)
+    self.assertEqual(c_enc_i128["scalar_stage_opt_candidate_mods"], 0)
     self.assertFalse(any("stage_opt_fire_rate" in e for e in f_trivial))
+    self.assertFalse(any("stage_opt_fire_rate" in e for e in f_i128))
+    self.assertTrue(
+        any("EmitEncodedStage does not yet call RecordStageOpt" in n
+            for n in n_i128))
     self.assertTrue(
         any("EmitEncodedStage does not yet call RecordStageOpt" in n
             for n in n_trivial))
