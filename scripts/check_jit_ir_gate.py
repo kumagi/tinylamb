@@ -966,10 +966,14 @@ def parse_ir_module(
   sort_stage_fns = 0
   defined_fns = 0
   dead_empty_loops = 0
+  dead_empty_loop_fns: list[str] = []
   non_align_ptrtoint = 0
   for fn_name, _hdr, body in _iter_ir_functions_with_header(post_ir):
     defined_fns += 1
-    dead_empty_loops += _count_dead_empty_loops(body)
+    fn_dead_loops = _count_dead_empty_loops(body)
+    if fn_dead_loops > 0:
+      dead_empty_loops += fn_dead_loops
+      dead_empty_loop_fns.append(fn_name)
     non_align_ptrtoint += _count_non_align_ptrtoint(body)
     base_name = _MANGLE_SUFFIX_RE.sub("", fn_name)
     if _HT_PROBE_FN_RE.match(base_name):
@@ -1145,6 +1149,7 @@ def parse_ir_module(
       "module_kind": module_kind,
       "defined_fns": defined_fns,
       "dead_empty_loops": dead_empty_loops,
+      "dead_empty_loop_fns": dead_empty_loop_fns,
       "has_alias_scope": has_alias_scope,
       "is_numeric_module": is_numeric_module,
       "scalar_stage_non_align_ptrtoint": scalar_stage_non_align_ptrtoint,
@@ -1634,6 +1639,7 @@ def analyze_dump_dir(
   totals: Counter[str] = Counter()
   max_fns_per_module_by_kind: dict[str, int] = {}
   dead_empty_loops_by_kind: Counter[str] = Counter()
+  dead_empty_loop_fns: list[str] = []
   has_avx512f = False
   target_cpu = ""
   hot_fns: list[dict[str, Any]] = []
@@ -1771,6 +1777,8 @@ def analyze_dump_dir(
       totals["dead_empty_loops"] += dl_cnt
       if dl_cnt > 0:
         dead_empty_loops_by_kind[kind] += dl_cnt
+        for dl_fn in ir_m["dead_empty_loop_fns"]:
+          dead_empty_loop_fns.append(f"{stem}:{dl_fn}")
       totals["scalar_stage_non_align_ptrtoint"] += int(
           ir_m["scalar_stage_non_align_ptrtoint"]
       )
@@ -1998,6 +2006,7 @@ def analyze_dump_dir(
       "deref_drop_pct": deref_drop_pct,
       "max_fns_per_module_by_kind": dict(sorted(max_fns_per_module_by_kind.items())),
       "dead_empty_loops_by_kind": dict(sorted(dead_empty_loops_by_kind.items())),
+      "dead_empty_loop_fns": dead_empty_loop_fns,
       "totals": {
           k: totals[k]
           for k in (
@@ -2413,12 +2422,18 @@ def evaluate_gate(
       # P3-2(b): Dead empty induction-only loops (e.g. COUNT(*) empty loop).
       dead_loops = int(t.get("dead_empty_loops", 0))
       dl_by_kind = c.get("dead_empty_loops_by_kind") or {}
+      dl_fns = c.get("dead_empty_loop_fns") or []
+      dl_fns_s = ""
+      if dl_fns:
+        shown = ", ".join(dl_fns[:10])
+        extra = f", +{len(dl_fns) - 10} more" if len(dl_fns) > 10 else ""
+        dl_fns_s = f", fns=[{shown}{extra}]"
       if eff_scope == "jit_test":
         non_scalar_dl = dead_loops - int(dl_by_kind.get("scalar_stage", 0))
         if non_scalar_dl > 0 or dead_loops > JIT_TEST_PREEXISTING_DEAD_SCALAR_LOOPS:
           failures.append(
               f"[{label}] dead_empty_loops={dead_loops} "
-              f"(by_kind={dict(sorted(dl_by_kind.items()))}; "
+              f"(by_kind={dict(sorted(dl_by_kind.items()))}{dl_fns_s}; "
               f"non-scalar must be 0 and scalar_stage <= "
               f"{JIT_TEST_PREEXISTING_DEAD_SCALAR_LOOPS} at {gate})"
           )
@@ -2426,11 +2441,13 @@ def evaluate_gate(
           notes.append(
               f"[{label}] noted {dead_loops} pre-existing unswitched "
               f"constant-false scalar_stage dead_empty_loop(s) in jit_test"
+              f"{dl_fns_s}"
           )
       elif dead_loops > 0:
         failures.append(
             f"[{label}] dead_empty_loops={dead_loops} "
-            f"(empty induction-only loop with no payload; must be 0 at {gate})"
+            f"(empty induction-only loop with no payload{dl_fns_s}; "
+            f"must be 0 at {gate})"
         )
       # P3-2(e): EXPLAIN lamb_*_jit_batches & jit_compile_ms vs jit_stats cross-check.
       em_c = c.get("explain_materialization") or {}

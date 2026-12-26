@@ -1785,6 +1785,52 @@ entry:
     self.assertIn("alias_scope[ht=1/1,win=0/1]", summary)
     self.assertIn("pti=1(num=1)", summary)
 
+  def test_w7_dead_empty_loops_reports_offending_function_names(self):
+    dead_ir = (
+        "define i64 @tinylamb_scalar_stage_gen(i64 %0, i64 %1) {\n"
+        "entry:\n"
+        "  br label %l\n"
+        "l:\n"
+        "  %i = phi i64 [ %0, %entry ], [ %n, %l ]\n"
+        "  %n = add i64 %i, 1\n"
+        "  %c = icmp ult i64 %n, %1\n"
+        "  br i1 %c, label %l, label %done\n"
+        "done:\n"
+        "  ret i64 %1\n"
+        "}\n"
+    )
+    m = jg.parse_ir_module("tinylamb_scalar_stage", dead_ir)
+    with tempfile.TemporaryDirectory() as td:
+      d = Path(td)
+      (d / "tinylamb_scalar_stage-7.ll").write_text(dead_ir, encoding="utf-8")
+      c_jt = jg.analyze_dump_dir("jit_test", d)
+      c_sql = jg.analyze_dump_dir("sql", d)
+    for c in (c_jt, c_sql):
+      c["obj_files_seen"] = 1
+      c["obj_files_parsed"] = 1
+      c["totals"]["vpcompress"] = 1
+    me_ok = {"total": 0, "unjustified": 0}
+    f_jt, n_jt = jg.evaluate_gate(
+        "G5", {"jit_test": c_jt}, me_ok, allow_missing_stats=True)
+    f_sql, _ = jg.evaluate_gate(
+        "G5", {"sql": c_sql}, me_ok, allow_missing_stats=True)
+
+    self.assertEqual(m["dead_empty_loop_fns"], ["tinylamb_scalar_stage_gen"])
+    self.assertEqual(
+        c_sql["dead_empty_loop_fns"],
+        ["tinylamb_scalar_stage-7:tinylamb_scalar_stage_gen"],
+    )
+    self.assertFalse(any("dead_empty_loops" in e for e in f_jt))
+    self.assertTrue(any(
+        "fns=[tinylamb_scalar_stage-7:tinylamb_scalar_stage_gen]" in n
+        for n in n_jt
+    ))
+    self.assertTrue(any(
+        "dead_empty_loops=1" in e
+        and "fns=[tinylamb_scalar_stage-7:tinylamb_scalar_stage_gen]" in e
+        for e in f_sql
+    ))
+
 
 if __name__ == "__main__":
   unittest.main()
