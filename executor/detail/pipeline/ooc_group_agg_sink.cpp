@@ -14304,6 +14304,54 @@ StatusOr<std::optional<size_t>> OocGroupAggSink::TryConsumeStarProbeLeaf(
   args.num_star_steps = K;
   args.out_step_hits = jit_hits.data();
   args.out_step_null_rej = jit_nrej.data();
+  auto alloc_exact = [](void* raw, size_t need,
+                        ExactF64Sum** out) noexcept -> bool {
+    auto* self = static_cast<OocGroupAggSink*>(raw);
+    auto& sums = self->compact_->sums;
+    const size_t before = sums.size();
+    const size_t actual = before + self->compact_->wide_numerics.size();
+    if (need > std::numeric_limits<size_t>::max() - actual) return false;
+    const size_t after = actual + need;
+    size_t delta = 0;
+    if (after > self->charged_sum_slots_) {
+      const size_t extra = after - self->charged_sum_slots_;
+      if (extra > std::numeric_limits<size_t>::max() / kSumStorageBytes) {
+        return false;
+      }
+      delta = extra * kSumStorageBytes;
+      if (WouldExceedGroupBudget(
+              self->compact_->Size(), self->mem_bytes_, self->budget_bytes_,
+              self->partition_.Partitioned(), self->partition_.Shared(),
+              self->partition_.TotalWith(self->mem_bytes_),
+              self->partition_.Limit(), delta)) {
+        return false;
+      }
+      if (self->grant_cache_.has_value() &&
+          !self->grant_cache_->Reserve(delta)) {
+        return false;
+      }
+    }
+    try {
+      for (size_t i = 0; i < need; ++i) out[i] = &sums.emplace_back();
+    } catch (const std::bad_alloc&) {
+      while (sums.size() > before) sums.pop_back();
+      if (delta > 0 && self->grant_cache_.has_value()) {
+        self->grant_cache_->Release(delta);
+      }
+      return false;
+    }
+    if (delta > 0) {
+      self->ChargeMemBytes(delta);
+      self->charged_sum_slots_ = after;
+      if (!self->partition_.Partitioned()) {
+        ObserveOocPeakMemory(self->mem_bytes_,
+                             &self->last_reported_peak_bytes_);
+      }
+    }
+    return true;
+  };
+  args.alloc_exact_sums = alloc_exact;
+  args.alloc_exact_sums_ctx = this;
   const size_t done = active_kernel->RunFusedGroupedAggStage(args);
   if (done == SIZE_MAX) return Status::kMemoryLimitExceeded;
   if (done == 0) {
@@ -14920,6 +14968,54 @@ Status OocGroupAggSink::TryRunFusedMapGroupAgg(PipelineContext* ctx,
   args.state_buf = compact_->GroupPtr(0);
   args.num_groups = compact_->num_groups;
   args.count = run_n;
+  auto alloc_exact = [](void* raw, size_t need,
+                        ExactF64Sum** out) noexcept -> bool {
+    auto* self = static_cast<OocGroupAggSink*>(raw);
+    auto& sums = self->compact_->sums;
+    const size_t before = sums.size();
+    const size_t actual = before + self->compact_->wide_numerics.size();
+    if (need > std::numeric_limits<size_t>::max() - actual) return false;
+    const size_t after = actual + need;
+    size_t delta = 0;
+    if (after > self->charged_sum_slots_) {
+      const size_t extra = after - self->charged_sum_slots_;
+      if (extra > std::numeric_limits<size_t>::max() / kSumStorageBytes) {
+        return false;
+      }
+      delta = extra * kSumStorageBytes;
+      if (WouldExceedGroupBudget(
+              self->compact_->Size(), self->mem_bytes_, self->budget_bytes_,
+              self->partition_.Partitioned(), self->partition_.Shared(),
+              self->partition_.TotalWith(self->mem_bytes_),
+              self->partition_.Limit(), delta)) {
+        return false;
+      }
+      if (self->grant_cache_.has_value() &&
+          !self->grant_cache_->Reserve(delta)) {
+        return false;
+      }
+    }
+    try {
+      for (size_t i = 0; i < need; ++i) out[i] = &sums.emplace_back();
+    } catch (const std::bad_alloc&) {
+      while (sums.size() > before) sums.pop_back();
+      if (delta > 0 && self->grant_cache_.has_value()) {
+        self->grant_cache_->Release(delta);
+      }
+      return false;
+    }
+    if (delta > 0) {
+      self->ChargeMemBytes(delta);
+      self->charged_sum_slots_ = after;
+      if (!self->partition_.Partitioned()) {
+        ObserveOocPeakMemory(self->mem_bytes_,
+                             &self->last_reported_peak_bytes_);
+      }
+    }
+    return true;
+  };
+  args.alloc_exact_sums = alloc_exact;
+  args.alloc_exact_sums_ctx = this;
   const size_t done = run_kernel->RunFusedGroupedAggStage(args);
   if (done == SIZE_MAX) return Status::kMemoryLimitExceeded;
   if (done == 0) {
