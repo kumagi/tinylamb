@@ -13836,8 +13836,9 @@ TEST(HighProgramTest, AnalyzeOrderPropagatesOnlyVerifiedOperatorOrders) {
     }
   }
 
-  // LateMaterializationJoin preserves left order ONLY for kRowId; kEquiKey and
-  // kUniqueWinner can fall back to OocAdaptiveHashProbeSource on stale index.
+  // LateMaterializationJoin preserves left order for kRowId and for equi-key /
+  // unique-winner modes with non-empty join keys (stale-index hash fallback
+  // sets preserve_probe_order=true and cross fallback is serial outer-left).
   {
     const Schema rid_schema(
         "l", {Column("k", ValueType::kInt64), Column("pg", ValueType::kInt64),
@@ -13861,19 +13862,92 @@ TEST(HighProgramTest, AnalyzeOrderPropagatesOnlyVerifiedOperatorOrders) {
       lm.schema = rid_schema + r_schema;
       lm.attrs = std::shared_ptr<const HighJoin>(std::move(hj));
       lm.inputs = {HighInput{1, {}, {}}};
+      HighOrderKey rk_asc = lk_asc;
+      rk_asc.column_slot = 0;
+      LambOp inc;
+      inc.op = HighOp::kIncrementalSort;
+      inc.label = "IncrementalSort";
+      inc.schema = lm.schema;
+      HighOrderKey suf = lk_asc;
+      suf.expression = ColumnValueExp("r.k");
+      suf.column_slot = 3;
+      inc.attrs = LambIncrementalSort{.keys = {rk_asc}, .suffix = {suf}};
+      inc.inputs = {HighInput{2, {}, {}}};
       HighProgram::Tail nodes{
           make_values(rid_schema, {}),
           make_order(0, rid_schema, {lk_asc}),
           std::move(lm),
+          std::move(inc),
       };
       const HighProgram prog = LambEditor(std::move(nodes)).Finish();
 
       ASSERT_SUCCESS(prog.GetStatus());
-      if (ident == LateMaterializationIdentity::kRowId) {
-        ASSERT_EQ(prog.Instructions()[2].provided_order.size(), 1U);
-        EXPECT_EQ(prog.Instructions()[2].provided_order[0].slot, 0U);
-      } else {
-        EXPECT_TRUE(prog.Instructions()[2].provided_order.empty());
+      ASSERT_EQ(prog.Instructions()[2].provided_order.size(), 1U);
+      EXPECT_EQ(prog.Instructions()[2].provided_order[0].slot, 0U);
+      EXPECT_EQ(prog.Instructions()[3].op, HighOp::kIncrementalSort);
+    }
+
+    // Without equi-keys, non-kRowId LateMaterializationJoin drops left order.
+    auto bad_hj = std::make_shared<HighJoin>();
+    bad_hj->kind = JoinKind::kInner;
+    bad_hj->identity = LateMaterializationIdentity::kEquiKey;
+    bad_hj->table = &rtable;
+    LambOp bad_lm;
+    bad_lm.op = HighOp::kLateMaterializationJoin;
+    bad_lm.schema = rid_schema + r_schema;
+    bad_lm.attrs = std::shared_ptr<const HighJoin>(std::move(bad_hj));
+    bad_lm.inputs = {HighInput{1, {}, {}}};
+    const HighProgram bad_prog =
+        LambEditor({make_values(rid_schema, {}),
+                    make_order(0, rid_schema, {lk_asc}), std::move(bad_lm)})
+            .Finish();
+    ASSERT_SUCCESS(bad_prog.GetStatus());
+    EXPECT_TRUE(bad_prog.Instructions()[2].provided_order.empty());
+  }
+
+  // LookupJoin (HighOp::kJoin) propagates left order for INNER/LEFT/SEMI/ANTI
+  // when preserve_probe_order=true holds (preserving IncrementalSort and Window
+  // partition_ordered), and drops order for null-safe or nested-loop variants.
+  {
+    const Table rtable(r_schema, 1);
+    const Index rindex("idx_r_k", {0}, 2);
+    for (const bool null_safe : {false, true}) {
+      for (const bool nested_loop : {false, true}) {
+        auto hj = std::make_shared<HighJoin>();
+        hj->kind = JoinKind::kLeftOuter;
+        hj->table = &rtable;
+        hj->index = &rindex;
+        hj->lookup = LookupSeek{.left_columns = {ColumnName("l", "k")},
+                                .right_columns = {ColumnName("r", "k")}};
+        hj->left_keys = {ColumnName("l", "k")};
+        hj->right_keys = {ColumnName("r", "k")};
+        hj->null_safe = {null_safe};
+        hj->nested_loop = nested_loop;
+        LambOp lj;
+        lj.op = HighOp::kJoin;
+        lj.schema = l_schema + r_schema;
+        lj.attrs = std::shared_ptr<const HighJoin>(std::move(hj));
+        lj.inputs = {HighInput{1, {}, {}}};
+        auto call = std::make_shared<WindowFunctionCallExpression>();
+        call->function = "ROW_NUMBER";
+        call->partition_by = {ColumnValueExp(ColumnName("l", "k"))};
+        auto wspec = std::make_shared<LambWindow::Spec>();
+        wspec->outputs = {NamedExpression("rn", std::move(call))};
+        LambOp win;
+        win.op = HighOp::kWindow;
+        win.schema = lj.schema + Schema("w", {Column("rn", ValueType::kInt64)});
+        win.attrs = LambWindow{std::move(wspec), std::nullopt, false, false};
+        win.inputs = {HighInput{2, {}, {}}};
+        const HighProgram prog = LambEditor({make_values(l_schema, {}),
+                                             make_order(0, l_schema, {lk_asc}),
+                                             std::move(lj), std::move(win)})
+                                     .Finish();
+        ASSERT_SUCCESS(prog.GetStatus());
+        const bool expect_ordered = !null_safe && !nested_loop;
+        EXPECT_EQ(prog.Instructions()[2].provided_order.size(),
+                  expect_ordered ? 1U : 0U);
+        EXPECT_EQ(prog.Instructions()[3].Window()->partition_ordered,
+                  expect_ordered);
       }
     }
   }

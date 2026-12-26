@@ -7615,14 +7615,47 @@ void HighProgram::AnalyzeOrder() {
         }
         break;
       }
-      case HighOp::kLateMaterializationJoin: {
-        // Only kRowId unconditionally runs the serial, left-order-preserving
-        // LateMaterializationJoin. Equi-key/unique-winner modes can fall back
-        // at lowering or Open() time (stale index / lock miss) to
-        // OocAdaptiveHashProbeSource, which reorders under spill/parallelism.
+      case HighOp::kJoin: {
+        // LookupJoin is serial and emits matches (and unmatched left rows) in
+        // exact left arrival order; its lowering-time and Open()-time
+        // stale-index hash fallbacks set preserve_probe_order=true for these
+        // shapes (and DHJ cannot wrap a preserve_probe_order probe stream).
         const auto& join = n.Join();
+        if (!join || n.shared_cte || input.shared_cte || n.HasHashBuild() ||
+            n.inputs.size() != 1 || join->table == nullptr ||
+            join->index == nullptr || !join->lookup.has_value() ||
+            join->nested_loop || join->left_keys.empty() ||
+            join->left_keys.size() != join->right_keys.size() ||
+            std::ranges::any_of(join->null_safe, [](bool s) { return s; })) {
+          break;
+        }
+        const JoinKind kind = join->kind;
+        if (kind != JoinKind::kInner && kind != JoinKind::kLeftOuter &&
+            kind != JoinKind::kSemi && kind != JoinKind::kAnti) {
+          break;
+        }
+        for (const auto& key : keys) {
+          if (key.slot >= input.schema.ColumnCount() ||
+              key.slot >= n.schema.ColumnCount()) {
+            break;
+          }
+          order.push_back(key);
+        }
+        break;
+      }
+      case HighOp::kLateMaterializationJoin: {
+        // kRowId and equi-key/unique-winner modes preserve left arrival order:
+        // LateMaterializationJoin is serial, its stale-index hash fallback sets
+        // preserve_probe_order=true, and BuildLateMatCrossFallback creates a
+        // serial outer-left OocLazyCrossJoinSource (kInner).
+        const auto& join = n.Join();
+        const bool equi_key_ok =
+            join != nullptr && join->table != nullptr &&
+            join->kind == JoinKind::kInner && !join->left_keys.empty() &&
+            join->left_keys.size() == join->right_keys.size();
         if (!join || n.shared_cte || input.shared_cte ||
-            join->identity != LateMaterializationIdentity::kRowId) {
+            (join->identity != LateMaterializationIdentity::kRowId &&
+             !equi_key_ok)) {
           break;
         }
         for (const auto& key : keys) {
