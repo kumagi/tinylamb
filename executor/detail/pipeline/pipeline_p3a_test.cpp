@@ -9864,7 +9864,7 @@ TEST(PipelineP3aTest, S10AdaptivePredClusterOrderAndReprSwitch) {
   EXPECT_GE(ctx.s10_repr_switches.load(), 1U);
 }
 
-TEST(PipelineP3aTest, L5aCacheAwareTileSizingClampsWideOrTightGrantStages) {
+TEST(PipelineP3aTest, L5aStageFrameDoesNotShrinkUpstreamPullTile) {
   struct CountingSource final : PipelineSource {
     size_t remaining{};
     size_t max_requested{0};
@@ -9895,11 +9895,9 @@ TEST(PipelineP3aTest, L5aCacheAwareTileSizingClampsWideOrTightGrantStages) {
   };
   struct CountingSink final : PipelineSink {
     size_t seen_rows{0};
-    size_t max_tile_rows{0};
     Status Init(PipelineContext*, size_t) override { return Status::kSuccess; }
     Status ConsumeTile(PipelineContext*, size_t, const TileView& t) override {
       seen_rows += t.Size();
-      max_tile_rows = std::max<size_t>(max_tile_rows, t.Size());
       return Status::kSuccess;
     }
     StatusOr<std::shared_ptr<PipelineSource>> Finalize(
@@ -9920,8 +9918,6 @@ TEST(PipelineP3aTest, L5aCacheAwareTileSizingClampsWideOrTightGrantStages) {
     auto& stg = g.stages.emplace_back();
     stg.name = "L5a";
     stg.source = src;
-    // Constant-true FilterOp passes the single-column TileView through while
-    // advertising `op_schema`'s estimated row footprint to L5a stage sizing.
     stg.operators.push_back(
         std::make_shared<FilterOp>(ConstantValueExp(Value(true)), op_schema));
     stg.sink = sink;
@@ -9934,8 +9930,6 @@ TEST(PipelineP3aTest, L5aCacheAwareTileSizingClampsWideOrTightGrantStages) {
   };
 
   constexpr size_t kTotal = 1024;
-  // 1. Wide schema (1 INT64 + 16 VARCHAR = 520 B/row) with unlimited grant
-  // clamps below kDefaultVectorSize to a 64-row-aligned tile size.
   std::vector<Column> wide_cols;
   wide_cols.emplace_back("k", ValueType::kInt64);
   for (int i = 0; i < 16; ++i) {
@@ -9946,20 +9940,13 @@ TEST(PipelineP3aTest, L5aCacheAwareTileSizingClampsWideOrTightGrantStages) {
   {
     auto [src, sink, m, exp] = run_case(wide_sc, std::nullopt, kTotal);
     EXPECT_EQ(sink->seen_rows, kTotal);
-    EXPECT_LT(src->max_requested, kDefaultVectorSize);
-    EXPECT_GE(src->max_requested, size_t{64});
-    EXPECT_EQ(src->max_requested % 64U, 0U);
-    EXPECT_LE(sink->max_tile_rows, src->max_requested);
-    EXPECT_EQ(m.l5a_clamped_stages, 1U);
-    EXPECT_EQ(m.l5a_tile_rows, src->max_requested);
-    EXPECT_NE(
-        exp.find("l5a_tile_rows=" + std::to_string(src->max_requested) + "/1"),
-        std::string::npos)
-        << exp;
-    EXPECT_EQ(exp.find("lamb:L5a"), std::string::npos) << exp;
+    EXPECT_EQ(src->min_requested, kDefaultVectorSize);
+    EXPECT_EQ(src->max_requested, kDefaultVectorSize);
+    EXPECT_EQ(m.l5a_clamped_stages, 0U);
+    EXPECT_EQ(m.l5a_tile_rows, 0U);
+    EXPECT_EQ(exp.find("l5a_tile_rows="), std::string::npos) << exp;
   }
 
-  // 2. Narrow schema (16 B/row) with tight 16 KiB grant clamps <= 512.
   const Schema narrow_sc("narrow", {Column("k", ValueType::kInt64),
                                     Column("v", ValueType::kInt64)});
   {
@@ -9968,20 +9955,48 @@ TEST(PipelineP3aTest, L5aCacheAwareTileSizingClampsWideOrTightGrantStages) {
         QueryMemoryCoordinator::Global().AcquireGrant(16U << 10, 16U << 10));
     auto [src, sink, m, exp] = run_case(narrow_sc, std::move(tight), kTotal);
     EXPECT_EQ(sink->seen_rows, kTotal);
-    EXPECT_LE(src->max_requested, size_t{512});
-    EXPECT_EQ(src->max_requested % 64U, 0U);
-    EXPECT_EQ(m.l5a_clamped_stages, 1U);
-    EXPECT_EQ(m.l5a_tile_rows, src->max_requested);
-  }
-
-  // 3. Narrow schema (16 B/row) with unlimited grant stays at 1024.
-  {
-    auto [src, sink, m, exp] = run_case(narrow_sc, std::nullopt, kTotal);
-    EXPECT_EQ(sink->seen_rows, kTotal);
+    EXPECT_EQ(src->min_requested, kDefaultVectorSize);
     EXPECT_EQ(src->max_requested, kDefaultVectorSize);
     EXPECT_EQ(m.l5a_clamped_stages, 0U);
     EXPECT_EQ(m.l5a_tile_rows, 0U);
-    EXPECT_EQ(exp.find("l5a_tile_rows="), std::string::npos) << exp;
+  }
+
+  // Downstream multi-division ProjectOp (with internal StageProgram tile_rows
+  // < 1024) behind a FilterOp must not shrink upstream PullTile.
+  {
+    const Schema div_sc("d", {Column("k", ValueType::kInt64)});
+    auto src = std::make_shared<CountingSource>(kTotal);
+    auto sink = std::make_shared<CountingSink>();
+    std::vector<NamedExpression> proj_exprs;
+    for (int i = 1; i <= 7; ++i) {
+      auto expr =
+          BinaryExpressionExp(ColumnValueExp("k"), BinaryOperation::kDivide,
+                              ConstantValueExp(Value(int64_t{i + 1})));
+      proj_exprs.emplace_back("q" + std::to_string(i), std::move(expr));
+    }
+    PipelineGraph g;
+    g.requested_dop = 1;
+    g.output_schema = Schema("out", {Column("k", ValueType::kInt64)});
+    auto& stg = g.stages.emplace_back();
+    stg.name = "L5aDiv";
+    stg.source = src;
+    stg.operators.push_back(std::make_shared<FilterOp>(
+        BinaryExpressionExp(ColumnValueExp("k"), BinaryOperation::kLessThan,
+                            ConstantValueExp(Value(int64_t{16}))),
+        div_sc));
+    stg.operators.push_back(
+        std::make_shared<ProjectOp>(std::move(proj_exprs), div_sc));
+    stg.sink = sink;
+    auto& root = g.stages.emplace_back();
+    root.source = std::make_shared<RowVectorSource>(std::vector<Row>{});
+    PipelineExecutor exec(nullptr, std::move(g));
+    EXPECT_TRUE(DrainExecutor(&exec).empty());
+    ASSERT_SUCCESS(exec.GetStatus());
+    EXPECT_EQ(sink->seen_rows, 16U);
+    EXPECT_EQ(src->min_requested, kDefaultVectorSize);
+    EXPECT_EQ(src->max_requested, kDefaultVectorSize);
+    EXPECT_EQ(exec.Metrics().l5a_clamped_stages, 0U);
+    EXPECT_EQ(exec.Metrics().l5a_tile_rows, 0U);
   }
 }
 

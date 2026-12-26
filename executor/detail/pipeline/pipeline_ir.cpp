@@ -2690,60 +2690,11 @@ struct StageFrame {
       }
     }
 
-    // L5a: cache-aware tile sizing for blocking stages. Combines planned
-    // Region::tile_rows on source/operators with runtime DOP and
-    // QueryMemoryGrant budget via ComputeCacheAwareTileRows.
-    {
-      uint32_t planned = static_cast<uint32_t>(kDefaultVectorSize);
-      auto fold_tile = [&](uint32_t v) noexcept {
-        if (v > 0U && v < planned) planned = v;
-      };
-      size_t bytes_per_row = 0;
-      if (const auto* ptss =
-              dynamic_cast<const ParallelTableScanSource*>(stage->source.get());
-          ptss != nullptr) {
-        fold_tile(ptss->PlannedTileRows());
-        bytes_per_row = std::max(bytes_per_row,
-                                 EstimateSchemaRowBytes(ptss->OutputSchema()));
-      }
-      for (const auto& op : active_ops) {
-        if (const auto* flt = dynamic_cast<const FilterOp*>(op.get());
-            flt != nullptr) {
-          fold_tile(flt->PlannedTileRows());
-          bytes_per_row = std::max(bytes_per_row,
-                                   EstimateSchemaRowBytes(flt->InputSchema()));
-        } else if (const auto* proj = dynamic_cast<const ProjectOp*>(op.get());
-                   proj != nullptr) {
-          fold_tile(proj->PlannedTileRows());
-          bytes_per_row = std::max(bytes_per_row,
-                                   EstimateSchemaRowBytes(proj->InputSchema()));
-        }
-      }
-      const size_t grant_bytes = ctx->OperatorBudgetBytes();
-      if (bytes_per_row > 0U && (grant_bytes > 0U || bytes_per_row > 64U)) {
-        fold_tile(ComputeCacheAwareTileRows(TileSizingOptions{
-            .bytes_per_row = bytes_per_row,
-            .dop = std::max<size_t>(1U, dop),
-            .grant_bytes = grant_bytes,
-        }));
-      }
-      constexpr uint32_t kAlign = TileSizingOptions::kTileAlignRows;
-      const uint32_t aligned = std::max(kAlign, (planned / kAlign) * kAlign);
-      stage_tile_rows = std::min<size_t>(aligned, kDefaultVectorSize);
-      if (refill_enabled) {
-        refill_threshold = std::min<uint32_t>(
-            refill_threshold, static_cast<uint32_t>(stage_tile_rows));
-      }
-      if (stage_tile_rows < kDefaultVectorSize) {
-        ctx->l5a_clamped_stages.fetch_add(1, std::memory_order_relaxed);
-        const uint64_t val = static_cast<uint64_t>(stage_tile_rows);
-        uint64_t cur = ctx->l5a_tile_rows.load(std::memory_order_relaxed);
-        while ((cur == 0U || val < cur) &&
-               !ctx->l5a_tile_rows.compare_exchange_weak(
-                   cur, val, std::memory_order_relaxed)) {
-        }
-      }
-    }
+    // L5a tile sizing stays strictly internal to `StageProgram` /
+    // `EmitTiledLoopRegion`. Shrinking `stage_tile_rows` here back-propagates
+    // into upstream `PullTile`, fracturing non-JIT operators, filtered streams,
+    // and `HashJoin` probe/residual stages into micro-batches.
+    stage_tile_rows = kDefaultVectorSize;
 
     tasks.resize(dop);
     for (auto& t : tasks) {

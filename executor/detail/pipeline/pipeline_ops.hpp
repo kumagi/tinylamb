@@ -461,7 +461,6 @@ class ParallelTableScanSource final : public PipelineSource {
   [[nodiscard]] bool HasRowFilter() const noexcept {
     return row_filter_ != nullptr;
   }
-  [[nodiscard]] uint32_t PlannedTileRows() const noexcept;
   [[nodiscard]] static Status BuildPinnedVarcharSlicesForTest(
       const TlcsFile::DecodedColumnChunk& chunk,
       const LSTableColumnDictionary* fallback_dict, uint32_t r0, uint32_t take,
@@ -973,7 +972,6 @@ class FilterOp final : public PipelineOperator {
   [[nodiscard]] const Schema& InputSchema() const noexcept {
     return input_schema_;
   }
-  [[nodiscard]] uint32_t PlannedTileRows() const noexcept;
   [[nodiscard]] bool IsPassThrough() const noexcept override {
     return compiled_ != nullptr && compiled_->always_true;
   }
@@ -1088,7 +1086,6 @@ class ProjectOp final : public PipelineOperator {
   [[nodiscard]] const Schema& InputSchema() const noexcept {
     return input_schema_;
   }
-  [[nodiscard]] uint32_t PlannedTileRows() const noexcept;
   void DumpExplain(std::ostream& out, int indent) const override;
   [[nodiscard]] bool IsRowPreserving() const noexcept override { return true; }
   [[nodiscard]] bool IsParallelSafe() const noexcept override {

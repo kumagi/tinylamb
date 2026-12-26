@@ -2895,18 +2895,6 @@ bool ParallelTableScanSource::AttachCompositeRuntimeFilter(
   return true;
 }
 
-namespace {
-[[nodiscard]] uint32_t MinPlannedTileRows(const StageProgram& sp) noexcept {
-  uint32_t best = 0;
-  for (const auto& r : sp.regions) {
-    if (r.tile_rows > 0U && (best == 0U || r.tile_rows < best)) {
-      best = r.tile_rows;
-    }
-  }
-  return best;
-}
-}  // namespace
-
 size_t EstimateSchemaRowBytes(const Schema& schema) noexcept {
   size_t total = 0;
   const size_t n = schema.ColumnCount();
@@ -2936,20 +2924,6 @@ size_t EstimateSchemaRowBytes(const Schema& schema) noexcept {
     }
   }
   return std::max<size_t>(16U, total);
-}
-
-uint32_t ParallelTableScanSource::PlannedTileRows() const noexcept {
-  return row_filter_batch_
-             ? MinPlannedTileRows(row_filter_batch_->stage_program)
-             : 0U;
-}
-
-uint32_t FilterOp::PlannedTileRows() const noexcept {
-  return compiled_ ? MinPlannedTileRows(compiled_->stage_program) : 0U;
-}
-
-uint32_t ProjectOp::PlannedTileRows() const noexcept {
-  return compiled_ ? MinPlannedTileRows(compiled_->stage_program) : 0U;
 }
 
 ParallelTableScanSource::ScanPredicate::ScanPredicate(
