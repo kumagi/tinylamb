@@ -507,6 +507,9 @@ class OocGroupAggSink final : public PipelineSink {
   [[nodiscard]] uint64_t L16FusedTopNGroups() const noexcept {
     return l16_fused_topn_groups_;
   }
+  [[nodiscard]] uint64_t R16PrunedGroups() const noexcept {
+    return r16_pruned_groups_;
+  }
   void SetSurrogateDimSource(
       std::shared_ptr<OocHashJoinContext> join_ctx,
       std::shared_ptr<OocAdaptiveHashProbeSource> probe_src);
@@ -738,6 +741,7 @@ class OocGroupAggSink final : public PipelineSink {
   std::shared_ptr<OocSortSink> direct_topn_consumer_;
   std::shared_ptr<DeferredPipelineSource> direct_topn_output_binding_;
   uint64_t l16_fused_topn_groups_{0};
+  uint64_t r16_pruned_groups_{0};
   std::vector<relational_detail::AggregateAccumulator::Shape> shapes_;
   std::vector<std::optional<slot_t>> group_key_slots_;
   std::vector<std::optional<BatchExpression>> group_key_programs_;

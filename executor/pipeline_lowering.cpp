@@ -3537,6 +3537,82 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
     // body may still read the activation, so its predicate must stay live.
     const bool late = graph->state_plan && ContainsParameterSlot(ins.predicate);
     if (!enforced && ins.predicate && !late) {
+      // R16: push a simple scalar post-aggregate filter (HAVING) into an
+      // immediate single-user OocGroupAggSink so CompactState::Finalize prunes
+      // non-matching groups before EmitChunkForGids (keeping FilterOp in place
+      // for SelectionStats and any residual conjuncts).
+      if (out->operators.empty() && out->source != nullptr &&
+          !ins.inputs.empty()) {
+        const size_t prod_id = ins.inputs.front().producer;
+        auto* deferred = Dyn<DeferredPipelineSource>(out->source.get());
+        if (deferred != nullptr && deferred->UpstreamStageId().has_value() &&
+            prod_id < code.size() && code[prod_id].op == HighOp::kReduce &&
+            !code[prod_id].shared_cte) {
+          size_t prod_users = (high.Output().producer == prod_id) ? 1 : 0;
+          for (const auto& op : code) {
+            for (const auto& edge : op.inputs) {
+              if (edge.producer == prod_id) ++prod_users;
+            }
+          }
+          const size_t up_stage = *deferred->UpstreamStageId();
+          bool in_chain = false;
+          if (lower.chain_stages != nullptr) {
+            for (const auto& cs : *lower.chain_stages) {
+              if (cs.stage_id == up_stage) {
+                in_chain = true;
+                break;
+              }
+            }
+          }
+          if (prod_users == 1 && !in_chain && up_stage < graph->stages.size()) {
+            if (auto agg = std::dynamic_pointer_cast<OocGroupAggSink>(
+                    graph->stages[up_stage].sink);
+                agg != nullptr && !agg->HavingPredicate() &&
+                !agg->GetTopKHint().has_value() &&
+                !agg->OutputLimit().has_value() &&
+                agg->OutputSchema().ColumnCount() ==
+                    out->schema.ColumnCount() &&
+                !ContainsVolatileCall(ins.predicate) &&
+                SafeToReduceEvaluationCountWithSchema(ins.predicate,
+                                                      agg->OutputSchema())) {
+              const auto conjs = SplitConjuncts(ins.predicate);
+              bool has_scalar_bound = false;
+              for (const Expression& c : conjs) {
+                if (!c || c->Type() != TT::kBinaryExp) continue;
+                const auto& b = c->AsBinaryExpression();
+                const auto op = b.Op();
+                const bool cmp = op == BinaryOperation::kEquals ||
+                                 op == BinaryOperation::kNotEquals ||
+                                 op == BinaryOperation::kLessThan ||
+                                 op == BinaryOperation::kLessThanEquals ||
+                                 op == BinaryOperation::kGreaterThan ||
+                                 op == BinaryOperation::kGreaterThanEquals;
+                if (!cmp || !b.Left() || !b.Right()) continue;
+                const bool normal = b.Left()->Type() == TT::kColumnValue &&
+                                    b.Right()->Type() == TT::kConstantValue;
+                const bool flipped = b.Left()->Type() == TT::kConstantValue &&
+                                     b.Right()->Type() == TT::kColumnValue;
+                if (!normal && !flipped) continue;
+                const Value& v = (flipped ? b.Left() : b.Right())
+                                     ->AsConstantValue()
+                                     .GetValue();
+                if (!v.IsNull() && !v.IsUnsigned() &&
+                    (v.type == VT::kInt64 || v.type == VT::kDouble ||
+                     v.type == VT::kDate || v.type == VT::kTime)) {
+                  has_scalar_bound = true;
+                  break;
+                }
+              }
+              if (has_scalar_bound) {
+                ConfigureState(*graph, agg,
+                               [pred = ins.predicate](OocGroupAggSink& state) {
+                                 state.SetHavingPredicate(pred);
+                               });
+              }
+            }
+          }
+        }
+      }
       const bool only_renames = rg::all_of(out->operators, [](const auto& op) {
         return Dyn<const RenameOp>(op.get()) != nullptr;
       });

@@ -8429,12 +8429,389 @@ struct OocGroupAggSink::CompactState {
     return 0;
   }
 
+  // R16: leading-key TopN fence shared across disjoint partition merges.
+  struct LeadKeyBound {
+    bool valid{false};
+    bool is_null{false};
+    bool is_double{false};
+    int64_t i64{0};
+    double f64{0.0};
+  };
+
+  [[nodiscard]] static int CompareLeadKeyBound(const LeadKeyBound& a,
+                                               const LeadKeyBound& b,
+                                               const TopKHintKey& tk) noexcept {
+    if (a.is_null || b.is_null) {
+      if (a.is_null == b.is_null) return 0;
+      return tk.nulls_first ? (a.is_null ? -1 : 1) : (a.is_null ? 1 : -1);
+    }
+    if (a.is_double) {
+      const bool an = std::isnan(a.f64);
+      const bool bn = std::isnan(b.f64);
+      const int c = (an || bn) ? ((an && bn) ? 0 : (an ? -1 : 1))
+                               : (a.f64 < b.f64 ? -1 : (a.f64 > b.f64 ? 1 : 0));
+      return tk.ascending ? c : -c;
+    }
+    const int c = a.i64 < b.i64 ? -1 : (a.i64 > b.i64 ? 1 : 0);
+    return tk.ascending ? c : -c;
+  }
+
+  class SharedLeadFence {
+   public:
+    explicit SharedLeadFence(TopKHintKey key_spec) noexcept
+        : key_spec_(key_spec) {}
+    [[nodiscard]] const TopKHintKey& KeySpec() const noexcept {
+      return key_spec_;
+    }
+    [[nodiscard]] LeadKeyBound Snapshot() const {
+      const std::lock_guard<std::mutex> lock(mu_);
+      return bound_;
+    }
+    void Tighten(LeadKeyBound cand) {
+      cand.valid = true;
+      const std::lock_guard<std::mutex> lock(mu_);
+      if (!bound_.valid || CompareLeadKeyBound(cand, bound_, key_spec_) < 0) {
+        bound_ = cand;
+      }
+    }
+
+   private:
+    TopKHintKey key_spec_;
+    mutable std::mutex mu_;
+    LeadKeyBound bound_;
+  };
+
+  // R16: exact, exception-free scalar HAVING comparison pushed before
+  // `EmitChunkForGids` (after `CheckAllGroupSumOverflows`).
+  struct HavingBound {
+    size_t slot{0};
+    BinaryOperation op{BinaryOperation::kEquals};
+    bool is_double{false};
+    int64_t i64{0};
+    double f64{0.0};
+    ValueType slot_type{VT::kNull};
+  };
+
+  [[nodiscard]] static bool SupportsLeadKeyFence(
+      const TopKHintKey& tk, size_t ng,
+      const std::vector<const AggregateExpression*>& aggs,
+      const Schema& output_schema) noexcept {
+    if (tk.collation != Collation::kNone ||
+        tk.agg_output_slot >= output_schema.ColumnCount() ||
+        tk.agg_output_slot >= ng + aggs.size()) {
+      return false;
+    }
+    const Column& sc = output_schema.GetColumn(tk.agg_output_slot);
+    if (sc.GetCollation() != 0) return false;
+    const VT vt = sc.Type();
+    const bool scalar_ok = (vt == VT::kInt64 && !sc.IsUnsigned()) ||
+                           vt == VT::kDate || vt == VT::kTime ||
+                           vt == VT::kDouble;
+    if (!scalar_ok) return false;
+    if (tk.agg_output_slot < ng) return true;
+    const AggregateExpression* agg = aggs[tk.agg_output_slot - ng];
+    if (agg == nullptr) return false;
+    const AT at = agg->GetType();
+    if (at == AT::kCount) return vt == VT::kInt64;
+    if (at == AT::kSum) {
+      const PartialAggMode pm = agg->GetPartialMode();
+      return pm != PartialAggMode::kPartial && pm != PartialAggMode::kCombine &&
+             ((vt == VT::kInt64 && !sc.IsUnsigned()) || vt == VT::kDouble);
+    }
+    return at == AT::kMin || at == AT::kMax;
+  }
+
+  [[nodiscard]] bool ExtractLeadKeyBound(
+      uint32_t g, const TopKHintKey& tk,
+      const std::vector<const AggregateExpression*>& aggs,
+      const Schema& output_schema, LeadKeyBound* out) const noexcept {
+    const size_t s = tk.agg_output_slot;
+    const Column& sc = output_schema.GetColumn(s);
+    const bool expect_dbl = (sc.Type() == VT::kDouble);
+    out->valid = false;
+    out->is_double = expect_dbl;
+    if (s < ng) {
+      const auto mask = static_cast<uint16_t>(1U << s);
+      if ((key_nulls[g] & mask) != 0U) {
+        out->is_null = true;
+        out->valid = true;
+        return true;
+      }
+      if (expect_dbl) {
+        if (key_types[s] != VT::kDouble) return false;
+        out->is_null = false;
+        out->f64 =
+            std::bit_cast<double>(keys[(static_cast<size_t>(g) * ng) + s]);
+        out->valid = true;
+        return true;
+      }
+      if (key_types[s] != sc.Type()) return false;
+      out->is_null = false;
+      out->i64 = keys[(static_cast<size_t>(g) * ng) + s];
+      out->valid = true;
+      return true;
+    }
+    const size_t a = s - ng;
+    const AggregateExpression* agg = aggs[a];
+    if (agg == nullptr) return false;
+    const uint8_t* rec = GroupPtr(g);
+    const AggFieldLayout& f = state_layout.fields[SlotIndex(a)];
+    const uint8_t kind = GetKind(rec, f);
+    const int64_t cnt = GetEffectiveCount(rec, f, kind);
+    if (agg->GetType() == AT::kCount) {
+      if (expect_dbl) return false;
+      out->is_null = false;
+      out->i64 = cnt;
+      out->valid = true;
+      return true;
+    }
+    const bool is_null = (kind != kKindNan) && (cnt == 0 || kind == kKindEmpty);
+    if (is_null) {
+      out->is_null = true;
+      out->valid = true;
+      return true;
+    }
+    if (expect_dbl) {
+      if (kind != kKindDouble && kind != kKindNan && kind != kKindExact) {
+        return false;
+      }
+      out->is_null = false;
+      out->f64 = SlotAsDouble(rec, f, kind);
+      out->valid = true;
+      return true;
+    }
+    if (!IsIntLikeKind(kind)) return false;
+    out->is_null = false;
+    out->i64 = AggStateLayout::LoadI64(rec, f.value_offset);
+    out->valid = true;
+    return true;
+  }
+
+  [[nodiscard]] bool MatchesHavingBounds(
+      uint32_t g, std::span<const HavingBound> bounds,
+      const std::vector<const AggregateExpression*>& aggs,
+      bool* saw_unexpected) const noexcept {
+    auto eval_i128 = [](platform::Int128 lv, int64_t rv,
+                        BinaryOperation op) noexcept -> bool {
+      const platform::Int128 r{rv};
+      switch (op) {
+        case BinaryOperation::kEquals:
+          return lv == r;
+        case BinaryOperation::kNotEquals:
+          return lv != r;
+        case BinaryOperation::kLessThan:
+          return lv < r;
+        case BinaryOperation::kLessThanEquals:
+          return lv <= r;
+        case BinaryOperation::kGreaterThan:
+          return lv > r;
+        case BinaryOperation::kGreaterThanEquals:
+          return lv >= r;
+        default:
+          return true;
+      }
+    };
+    auto eval_dbl = [](double lv, double rv,
+                       BinaryOperation op) noexcept -> bool {
+      switch (op) {
+        case BinaryOperation::kEquals:
+          return lv == rv;
+        case BinaryOperation::kLessThan:
+          return lv < rv;
+        case BinaryOperation::kLessThanEquals:
+          return lv <= rv;
+        case BinaryOperation::kGreaterThan:
+          return lv > rv;
+        case BinaryOperation::kGreaterThanEquals:
+          return lv >= rv;
+        default:
+          return true;
+      }
+    };
+    for (const HavingBound& b : bounds) {
+      const size_t s = b.slot;
+      if (s < ng) {
+        const auto mask = static_cast<uint16_t>(1U << s);
+        if ((key_nulls[g] & mask) != 0U) return false;
+        if (b.is_double) {
+          if (key_types[s] != VT::kDouble) {
+            *saw_unexpected = true;
+            continue;
+          }
+          const double v =
+              std::bit_cast<double>(keys[(static_cast<size_t>(g) * ng) + s]);
+          if (!eval_dbl(v, b.f64, b.op)) return false;
+        } else {
+          if (key_types[s] != b.slot_type) {
+            *saw_unexpected = true;
+            continue;
+          }
+          if (!eval_i128(
+                  platform::Int128{keys[(static_cast<size_t>(g) * ng) + s]},
+                  b.i64, b.op)) {
+            return false;
+          }
+        }
+        continue;
+      }
+      const size_t a = s - ng;
+      const AggregateExpression* agg = aggs[a];
+      const uint8_t* rec = GroupPtr(g);
+      const AggFieldLayout& f = state_layout.fields[SlotIndex(a)];
+      const uint8_t kind = GetKind(rec, f);
+      const int64_t cnt = GetEffectiveCount(rec, f, kind);
+      if (agg->GetType() == AT::kCount) {
+        if (!eval_i128(platform::Int128{cnt}, b.i64, b.op)) return false;
+        continue;
+      }
+      const bool is_null =
+          (kind != kKindNan) && (cnt == 0 || kind == kKindEmpty);
+      if (is_null) return false;
+      if (b.is_double) {
+        if (kind != kKindDouble && kind != kKindNan && kind != kKindExact) {
+          *saw_unexpected = true;
+          continue;
+        }
+        if (!eval_dbl(SlotAsDouble(rec, f, kind), b.f64, b.op)) return false;
+      } else if (agg->GetType() == AT::kSum) {
+        if (kind != kKindInt64) {
+          *saw_unexpected = true;
+          continue;
+        }
+        if (!eval_i128(AggStateLayout::LoadInt128(rec, f), b.i64, b.op)) {
+          return false;
+        }
+      } else {
+        if (!IsIntLikeKind(kind)) {
+          *saw_unexpected = true;
+          continue;
+        }
+        if (!eval_i128(
+                platform::Int128{AggStateLayout::LoadI64(rec, f.value_offset)},
+                b.i64, b.op)) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  static void ExtractHavingBounds(
+      const Expression& having_pred, const std::vector<Expression>& conjuncts,
+      const Schema& output_schema, size_t ng,
+      const std::vector<const AggregateExpression*>& aggs,
+      std::vector<HavingBound>* out, bool* all_exact) {
+    out->clear();
+    *all_exact = false;
+    if (!having_pred) return;
+    const size_t ncols = output_schema.ColumnCount();
+    if (ncols != ng + aggs.size()) return;
+    std::vector<Expression> single;
+    const std::vector<Expression>* list = &conjuncts;
+    if (conjuncts.empty()) {
+      single.push_back(having_pred);
+      list = &single;
+    }
+    for (const Expression& conj : *list) {
+      if (!conj ||
+          !SafeToReduceEvaluationCountWithSchema(conj, output_schema)) {
+        out->clear();
+        return;
+      }
+    }
+    auto flip_op = [](BinaryOperation op) noexcept -> BinaryOperation {
+      switch (op) {
+        case BinaryOperation::kLessThan:
+          return BinaryOperation::kGreaterThan;
+        case BinaryOperation::kLessThanEquals:
+          return BinaryOperation::kGreaterThanEquals;
+        case BinaryOperation::kGreaterThan:
+          return BinaryOperation::kLessThan;
+        case BinaryOperation::kGreaterThanEquals:
+          return BinaryOperation::kLessThanEquals;
+        default:
+          return op;
+      }
+    };
+    for (const Expression& conj : *list) {
+      if (conj->Type() != TypeTag::kBinaryExp) continue;
+      const auto& bin = conj->AsBinaryExpression();
+      if (!bin.Left() || !bin.Right()) continue;
+      BinaryOperation op = bin.Op();
+      const bool is_cmp = op == BinaryOperation::kEquals ||
+                          op == BinaryOperation::kNotEquals ||
+                          op == BinaryOperation::kLessThan ||
+                          op == BinaryOperation::kLessThanEquals ||
+                          op == BinaryOperation::kGreaterThan ||
+                          op == BinaryOperation::kGreaterThanEquals;
+      if (!is_cmp) continue;
+      const bool flipped = bin.Left()->Type() == TypeTag::kConstantValue &&
+                           bin.Right()->Type() == TypeTag::kColumnValue;
+      const bool normal = !flipped &&
+                          bin.Left()->Type() == TypeTag::kColumnValue &&
+                          bin.Right()->Type() == TypeTag::kConstantValue;
+      if (!flipped && !normal) continue;
+      if (flipped) op = flip_op(op);
+      const Expression& col_e = flipped ? bin.Right() : bin.Left();
+      const Expression& lit_e = flipped ? bin.Left() : bin.Right();
+      if (ContainsParameterSlot(lit_e)) continue;
+      const Value& v = lit_e->AsConstantValue().GetValue();
+      if (v.IsNull()) continue;
+      const int off =
+          output_schema.Offset(col_e->AsColumnValue().GetColumnName());
+      if (off < 0 || static_cast<size_t>(off) >= ncols) continue;
+      const auto slot = static_cast<size_t>(off);
+      const Column& sc = output_schema.GetColumn(slot);
+      if (sc.GetCollation() != 0 || sc.IsUnsigned()) continue;
+      const VT vt = sc.Type();
+      if (slot >= ng) {
+        const AggregateExpression* agg = aggs[slot - ng];
+        if (agg == nullptr) continue;
+        const AT at = agg->GetType();
+        if (at == AT::kCount) {
+          if (vt != VT::kInt64) continue;
+        } else if (at == AT::kSum) {
+          const PartialAggMode pm = agg->GetPartialMode();
+          if (pm == PartialAggMode::kPartial ||
+              pm == PartialAggMode::kCombine) {
+            continue;
+          }
+          if (vt != VT::kInt64 && vt != VT::kDouble) continue;
+        } else if (at != AT::kMin && at != AT::kMax) {
+          continue;
+        }
+      }
+      HavingBound b;
+      b.slot = slot;
+      b.op = op;
+      b.slot_type = vt;
+      if (vt == VT::kDouble) {
+        if (op == BinaryOperation::kNotEquals || v.type != VT::kDouble ||
+            std::isnan(v.value.double_value)) {
+          continue;
+        }
+        b.is_double = true;
+        b.f64 = v.value.double_value;
+      } else if (vt == VT::kInt64 || vt == VT::kDate || vt == VT::kTime) {
+        if (v.type != vt || v.IsUnsigned()) continue;
+        b.is_double = false;
+        b.i64 = v.value.int_value;
+      } else {
+        continue;
+      }
+      out->push_back(b);
+    }
+    *all_exact = !out->empty() && out->size() == list->size();
+  }
+
   Status FinishTopKToChunks(PipelineContext* ctx,
                             const std::vector<const AggregateExpression*>& aggs,
                             const Schema& output_schema, const TopKHint& topk,
                             std::vector<TileView>* out_chunks,
                             size_t* out_group_count, bool sort_all = false,
-                            size_t offset = 0) const {
+                            size_t offset = 0,
+                            SharedLeadFence* shared_fence = nullptr,
+                            uint64_t* pruned_out = nullptr) const {
     if (topk.keys.empty()) {
       return FinishToChunks(ctx, aggs, output_schema, std::nullopt, out_chunks,
                             out_group_count);
@@ -8451,7 +8828,34 @@ struct OocGroupAggSink::CompactState {
       *out_group_count = 0;
       return Status::kSuccess;
     }
-    if (num_groups <= k && !sort_all && offset == 0) {
+    const bool use_fence =
+        shared_fence != nullptr &&
+        SupportsLeadKeyFence(shared_fence->KeySpec(), ng, aggs, output_schema);
+    const LeadKeyBound snap =
+        use_fence ? shared_fence->Snapshot() : LeadKeyBound{};
+    auto strictly_worse_than_fence = [&](uint32_t g) noexcept -> bool {
+      if (!snap.valid) return false;
+      LeadKeyBound gb;
+      return ExtractLeadKeyBound(g, shared_fence->KeySpec(), aggs,
+                                 output_schema, &gb) &&
+             CompareLeadKeyBound(gb, snap, shared_fence->KeySpec()) > 0;
+    };
+    if (num_groups <= k && !sort_all && offset == 0 && !snap.valid) {
+      if (use_fence && num_groups == k && num_groups > 0) {
+        auto heap_cmp = [this, &topk, &aggs](uint32_t lhs, uint32_t rhs) {
+          const int c = CompareGroupSlots(lhs, rhs, topk, aggs);
+          return c != 0 ? (c < 0) : (lhs < rhs);
+        };
+        uint32_t worst = 0;
+        for (uint32_t g = 1; g < static_cast<uint32_t>(num_groups); ++g) {
+          if (heap_cmp(worst, g)) worst = g;
+        }
+        LeadKeyBound wb;
+        if (ExtractLeadKeyBound(worst, shared_fence->KeySpec(), aggs,
+                                output_schema, &wb)) {
+          shared_fence->Tighten(wb);
+        }
+      }
       return FinishToChunks(ctx, aggs, output_schema, std::nullopt, out_chunks,
                             out_group_count);
     }
@@ -8461,12 +8865,50 @@ struct OocGroupAggSink::CompactState {
       return c != 0 ? (c < 0) : (lhs < rhs);
     };
     std::vector<uint32_t> heap;
-    if (num_groups <= k) {
+    uint64_t pruned = 0;
+    if (snap.valid) {
+      heap.reserve(std::min(num_groups, k));
+      for (uint32_t g = 0; g < static_cast<uint32_t>(num_groups); ++g) {
+        if ((g & 4095U) == 0) RETURN_IF_FAIL(CheckOocCancel(ctx));
+        if (strictly_worse_than_fence(g)) {
+          ++pruned;
+          continue;
+        }
+        if (heap.size() < k) {
+          heap.push_back(g);
+          if (heap.size() == k) {
+            std::make_heap(heap.begin(), heap.end(), heap_cmp);
+          }
+        } else if (heap_cmp(g, heap.front())) {
+          std::pop_heap(heap.begin(), heap.end(), heap_cmp);
+          heap.back() = g;
+          std::push_heap(heap.begin(), heap.end(), heap_cmp);
+        }
+      }
+      if (pruned_out != nullptr) *pruned_out += pruned;
+      if (heap.size() == k) {
+        LeadKeyBound wb;
+        if (ExtractLeadKeyBound(heap.front(), shared_fence->KeySpec(), aggs,
+                                output_schema, &wb)) {
+          shared_fence->Tighten(wb);
+        }
+        std::sort_heap(heap.begin(), heap.end(), heap_cmp);
+      } else if (sort_all || offset > 0) {
+        std::sort(heap.begin(), heap.end(), heap_cmp);
+      }
+    } else if (num_groups <= k) {
       heap.resize(num_groups);
       for (uint32_t g = 0; g < static_cast<uint32_t>(num_groups); ++g) {
         heap[g] = g;
       }
       std::sort(heap.begin(), heap.end(), heap_cmp);
+      if (use_fence && heap.size() == k) {
+        LeadKeyBound wb;
+        if (ExtractLeadKeyBound(heap.back(), shared_fence->KeySpec(), aggs,
+                                output_schema, &wb)) {
+          shared_fence->Tighten(wb);
+        }
+      }
     } else {
       heap.reserve(k);
       for (uint32_t g = 0; g < static_cast<uint32_t>(k); ++g) {
@@ -8484,7 +8926,18 @@ struct OocGroupAggSink::CompactState {
           std::push_heap(heap.begin(), heap.end(), heap_cmp);
         }
       }
+      if (use_fence) {
+        LeadKeyBound wb;
+        if (ExtractLeadKeyBound(heap.front(), shared_fence->KeySpec(), aggs,
+                                output_schema, &wb)) {
+          shared_fence->Tighten(wb);
+        }
+      }
       std::sort_heap(heap.begin(), heap.end(), heap_cmp);
+    }
+    if (offset >= heap.size()) {
+      *out_group_count = 0;
+      return Status::kSuccess;
     }
     const size_t emit_len = heap.size() - offset;
     *out_group_count = emit_len;
@@ -16175,6 +16628,7 @@ OocGroupAggSink::FinalizeParallelOutRows(
 StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
     PipelineContext* ctx) {
   l16_fused_topn_groups_ = 0;
+  r16_pruned_groups_ = 0;
   child_batch_.reset();
   for (auto& worker : workers_) {
     if (worker) worker->child_batch_.reset();
@@ -17007,33 +17461,89 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
             std::vector<std::vector<TileView>> part_out_chunks(num_parts);
             std::vector<size_t> part_group_counts(num_parts, 0);
             std::atomic<uint64_t> l16_candidate_groups{0};
-            RETURN_IF_FAIL(run_compact_merge(
-                [&](size_t p, const CompactState& lc,
-                    std::span<const uint32_t> gids) -> Status {
-                  l16_candidate_groups.fetch_add(
-                      gids.empty() ? lc.Size() : gids.size(),
-                      std::memory_order_relaxed);
-                  if (!gids.empty()) {
-                    RETURN_IF_FAIL(lc.FinishGidsToChunks(
-                        ctx, gids, aggregates_, output_schema_,
-                        &part_out_chunks[p], &part_group_counts[p]));
-                  } else if (use_topk_hint) {
-                    RETURN_IF_FAIL(lc.FinishTopKToChunks(
-                        ctx, aggregates_, output_schema_, *topk_hint_,
-                        &part_out_chunks[p], &part_group_counts[p]));
-                  } else {
-                    RETURN_IF_FAIL(lc.FinishToChunks(
-                        ctx, aggregates_, output_schema_, std::nullopt,
-                        &part_out_chunks[p], &part_group_counts[p]));
+            std::atomic<uint64_t> r16_pruned{0};
+            std::optional<CompactState::SharedLeadFence> lead_fence;
+            if (use_topk_hint && !topk_hint_->keys.empty() &&
+                CompactState::SupportsLeadKeyFence(
+                    topk_hint_->keys.front(), group_keys_.size(), aggregates_,
+                    output_schema_)) {
+              lead_fence.emplace(topk_hint_->keys.front());
+            }
+            std::vector<CompactState::HavingBound> having_bounds;
+            bool having_bounds_exact = false;
+            if (having_predicate_) {
+              CompactState::ExtractHavingBounds(
+                  having_predicate_, having_conjuncts_, output_schema_,
+                  group_keys_.size(), aggregates_, &having_bounds,
+                  &having_bounds_exact);
+            }
+            RETURN_IF_FAIL(run_compact_merge([&](size_t p,
+                                                 const CompactState& lc,
+                                                 std::span<const uint32_t> gids)
+                                                 -> Status {
+              l16_candidate_groups.fetch_add(
+                  gids.empty() ? lc.Size() : gids.size(),
+                  std::memory_order_relaxed);
+              bool skip_having_filter = false;
+              if (!having_bounds.empty()) {
+                RETURN_IF_FAIL(lc.CheckAllGroupSumOverflows(ctx, aggregates_));
+                bool saw_unexpected = false;
+                std::vector<uint32_t> kept;
+                const size_t total_g = gids.empty() ? lc.Size() : gids.size();
+                kept.reserve(std::min<size_t>(total_g, 256));
+                if (gids.empty()) {
+                  for (uint32_t g = 0; g < static_cast<uint32_t>(total_g);
+                       ++g) {
+                    if ((g & 4095U) == 0) RETURN_IF_FAIL(CheckOocCancel(ctx));
+                    if (lc.MatchesHavingBounds(g, having_bounds, aggregates_,
+                                               &saw_unexpected)) {
+                      kept.push_back(g);
+                    }
                   }
-                  if (having_predicate_) {
-                    return FilterChunksByHaving(
-                        ctx, having_predicate_, having_conjuncts_,
-                        output_schema_, std::nullopt, &part_out_chunks[p],
-                        &part_group_counts[p]);
+                } else {
+                  for (size_t i = 0; i < gids.size(); ++i) {
+                    if ((i & 4095U) == 0) RETURN_IF_FAIL(CheckOocCancel(ctx));
+                    if (lc.MatchesHavingBounds(gids[i], having_bounds,
+                                               aggregates_, &saw_unexpected)) {
+                      kept.push_back(gids[i]);
+                    }
                   }
-                  return Status::kSuccess;
-                }));
+                }
+                if (total_g > kept.size()) {
+                  r16_pruned.fetch_add(total_g - kept.size(),
+                                       std::memory_order_relaxed);
+                }
+                RETURN_IF_FAIL(lc.FinishGidsToChunks(
+                    ctx, kept, aggregates_, output_schema_, &part_out_chunks[p],
+                    &part_group_counts[p]));
+                skip_having_filter = having_bounds_exact && !saw_unexpected;
+              } else if (!gids.empty()) {
+                RETURN_IF_FAIL(lc.FinishGidsToChunks(
+                    ctx, gids, aggregates_, output_schema_, &part_out_chunks[p],
+                    &part_group_counts[p]));
+              } else if (use_topk_hint) {
+                uint64_t local_pruned = 0;
+                RETURN_IF_FAIL(lc.FinishTopKToChunks(
+                    ctx, aggregates_, output_schema_, *topk_hint_,
+                    &part_out_chunks[p], &part_group_counts[p],
+                    /*sort_all=*/false, /*offset=*/0,
+                    lead_fence ? &*lead_fence : nullptr, &local_pruned));
+                if (local_pruned > 0) {
+                  r16_pruned.fetch_add(local_pruned, std::memory_order_relaxed);
+                }
+              } else {
+                RETURN_IF_FAIL(lc.FinishToChunks(
+                    ctx, aggregates_, output_schema_, std::nullopt,
+                    &part_out_chunks[p], &part_group_counts[p]));
+              }
+              if (having_predicate_ && !skip_having_filter) {
+                return FilterChunksByHaving(
+                    ctx, having_predicate_, having_conjuncts_, output_schema_,
+                    std::nullopt, &part_out_chunks[p], &part_group_counts[p]);
+              }
+              return Status::kSuccess;
+            }));
+            r16_pruned_groups_ = r16_pruned.load(std::memory_order_relaxed);
             size_t total_out_groups = 0;
             size_t total_out_chunks = 0;
             for (size_t ai = 0; ai < disjoint_out_chunks.size(); ++ai) {
@@ -18023,14 +18533,48 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
               out_count += batch_count;
             }
           } else {
-            RETURN_IF_FAIL(compact_->FinishToChunks(
-                ctx, aggregates_, output_schema_,
-                having_predicate_ ? std::nullopt : output_limit_, &out_chunks,
-                &out_count));
+            std::vector<CompactState::HavingBound> having_bounds;
+            bool having_bounds_exact = false;
             if (having_predicate_) {
-              RETURN_IF_FAIL(FilterChunksByHaving(
-                  ctx, having_predicate_, having_conjuncts_, output_schema_,
-                  output_limit_, &out_chunks, &out_count));
+              CompactState::ExtractHavingBounds(
+                  having_predicate_, having_conjuncts_, output_schema_,
+                  compact_->ng, aggregates_, &having_bounds,
+                  &having_bounds_exact);
+            }
+            if (!having_bounds.empty()) {
+              RETURN_IF_FAIL(
+                  compact_->CheckAllGroupSumOverflows(ctx, aggregates_));
+              bool saw_unexpected = false;
+              const size_t num_groups = compact_->Size();
+              std::vector<uint32_t> kept;
+              kept.reserve(std::min<size_t>(num_groups, 256));
+              for (uint32_t g = 0; g < static_cast<uint32_t>(num_groups); ++g) {
+                if ((g & 4095U) == 0) RETURN_IF_FAIL(CheckOocCancel(ctx));
+                if (compact_->MatchesHavingBounds(g, having_bounds, aggregates_,
+                                                  &saw_unexpected)) {
+                  kept.push_back(g);
+                } else {
+                  ++r16_pruned_groups_;
+                }
+              }
+              RETURN_IF_FAIL(compact_->FinishGidsToChunks(
+                  ctx, kept, aggregates_, output_schema_, &out_chunks,
+                  &out_count));
+              if (!having_bounds_exact || saw_unexpected) {
+                RETURN_IF_FAIL(FilterChunksByHaving(
+                    ctx, having_predicate_, having_conjuncts_, output_schema_,
+                    output_limit_, &out_chunks, &out_count));
+              }
+            } else {
+              RETURN_IF_FAIL(compact_->FinishToChunks(
+                  ctx, aggregates_, output_schema_,
+                  having_predicate_ ? std::nullopt : output_limit_, &out_chunks,
+                  &out_count));
+              if (having_predicate_) {
+                RETURN_IF_FAIL(FilterChunksByHaving(
+                    ctx, having_predicate_, having_conjuncts_, output_schema_,
+                    output_limit_, &out_chunks, &out_count));
+              }
             }
           }
           return finish_chunk_source(out_count, mem_bytes_,
@@ -18594,6 +19138,9 @@ void OocGroupAggSink::DumpExplain(std::ostream& out, int indent) const {
     }
     if (l16_fused_topn_groups_ > 0) {
       out << " [l16_fused_topn_groups=" << l16_fused_topn_groups_ << "]";
+    }
+    if (r16_pruned_groups_ > 0) {
+      out << " [r16_pruned_groups=" << r16_pruned_groups_ << "]";
     }
     if (group_agg_jit_batches_)
       out << " [jit_group_agg=" << group_agg_jit_batches_ << "]";
