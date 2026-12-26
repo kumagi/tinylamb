@@ -1283,4 +1283,41 @@ TEST_F(UnnestStructFieldTest, StarExpandsStructElementsIntoFields) {
   });
 }
 
+TEST_F(ParenthesizedJoinScopeTest, UsingRejectsColumnsEitherSideLacks) {
+  ExpectAll({
+      {"SELECT * FROM a JOIN t USING (id)", "1,10"},
+      {"SELECT * FROM a LEFT JOIN t USING (id) ORDER BY id", "1,10;3,NULL"},
+      {"SELECT id, v, y FROM t JOIN (a2 JOIN b2 USING (id)) USING (id) "
+       "ORDER BY id",
+       "1,10,20;2,20,21"},
+      {"SELECT id, z FROM a2 JOIN b2 USING (id) JOIN c2 USING (id) ORDER BY z",
+       "1,30;1,31"},
+      {"WITH c AS (SELECT id FROM t) SELECT id FROM a JOIN c USING (id)", "1"},
+      {"SELECT id FROM a JOIN UNNEST([1, 2]) AS id USING (id)", "1"},
+  });
+  Query("CREATE TABLE d (other INT64)");
+  Query("INSERT INTO d VALUES (10), (20)");
+  for (const std::string& sql : {
+           "SELECT * FROM a JOIN d USING (id)",
+           "SELECT * FROM a LEFT JOIN d USING (id)",
+           "SELECT * FROM d FULL JOIN a USING (id)",
+           "SELECT * FROM a, a2 JOIN d USING (id)",
+           "SELECT * FROM a JOIN (d JOIN b2 USING (id)) ON a.id = b2.id",
+           "SELECT * FROM a2 JOIN (d CROSS JOIN c2) USING (x)",
+           "WITH c AS (SELECT other FROM d) SELECT * FROM a JOIN c USING (id)",
+           "SELECT * FROM a JOIN (SELECT 1 AS k) q USING (id)",
+           "SELECT * FROM a, UNNEST([1]) AS u JOIN d USING (id)",
+           "SELECT COUNT(*) FROM a JOIN d USING (id)",
+       }) {
+    EXPECT_NE(ErrorOf(sql).find("in USING clause not found"), std::string::npos)
+        << sql << ": " << ErrorOf(sql);
+  }
+  for (const std::string& sql : {
+           "SELECT * FROM (SELECT * FROM a JOIN d USING (id)) q",
+           "SELECT id FROM a WHERE EXISTS (SELECT 1 FROM a2 JOIN d USING (id))",
+       }) {
+    EXPECT_FALSE(ErrorOf(sql).empty()) << sql;
+  }
+}
+
 }  // namespace tinylamb

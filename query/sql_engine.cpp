@@ -14039,7 +14039,10 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       vector<pair<string, Expr>> order;
       vector<pair<string, const Schema*>> leaves;
       unordered_set<string> ambiguous;
+      // Some leaf's columns are only known at run time.
+      bool open{false};
     };
+    Status using_error = Status::kSuccess;
     auto resolve_using_list = [&](auto& self, vector<SelSrc>& list,
                                   UsingSubtree* out) -> bool {
       vector<UsingSubtree> parts(list.size());
@@ -14053,6 +14056,10 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
               DependentSourceName(list[i]),
               &dependent_schemas.emplace_back(
                   DependentSourceSchema(list[i], ctx)));
+          parts[i].open =
+              list[i].unnest
+                  ? InferUnnestOutputSchema(list[i], ctx).ColumnCount() == 0
+                  : sr::SelectListHasStarOrModifiers(*list[i].query);
         } else {
           holders.emplace_back();
           const Schema* sc = ResolveSourceSchema(
@@ -14081,6 +14088,16 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
           }
         }
         return nullptr;
+      };
+      const auto missing = [&](const string& ucol, const char* side,
+                               std::span<const UsingSubtree> searched) {
+        if (rg::none_of(searched, &UsingSubtree::open)) {
+          using_error = StatusError(SC::kInvalidArgument,
+                                    "column " + ucol +
+                                        " in USING clause not found on the " +
+                                        side + " side of the join");
+        }
+        return false;
       };
       for (size_t i = 1; i < list.size(); ++i) {
         if (IsDependentSource(&list[i]) && !coalesced.empty()) {
@@ -14115,7 +14132,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
           const string key = AsciiToLower(ucol);
           Expr rhs = find_in_part(parts[i], ucol);
           if (!rhs) {
-            return false;
+            return missing(ucol, "right", std::span(parts).subspan(i, 1));
           }
           Expr lhs;
           if (auto it = coalesced.find(key); it != coalesced.end()) {
@@ -14130,7 +14147,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
             }
           }
           if (!lhs) {
-            return false;
+            return missing(ucol, "left", std::span(parts).first(i));
           }
           key_sources[key].insert(i);
           Expr eq = BinaryExpressionExp(lhs, BO::kEquals, rhs);
@@ -14174,14 +14191,20 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
         }
       }
       for (auto& p : parts) {
+        out->open |= p.open;
         out->ambiguous.insert(p.ambiguous.begin(), p.ambiguous.end());
         out->leaves.insert(out->leaves.end(), p.leaves.begin(), p.leaves.end());
       }
       return true;
     };
     UsingSubtree resolved;
-    if (resolve_using_list(resolve_using_list, srcs, &resolved) &&
-        !resolved.coalesced.empty()) {
+    const bool using_resolved =
+        resolve_using_list(resolve_using_list, srcs, &resolved);
+    if (!using_error.ok()) {
+      last_error_ = using_error.GetMessage();
+      return using_error;
+    }
+    if (using_resolved && !resolved.coalesced.empty()) {
       const auto& using_coalesced = resolved.coalesced;
       const auto& using_order = resolved.order;
       const auto& ambiguous_using_keys = resolved.ambiguous;
