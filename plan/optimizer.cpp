@@ -9238,9 +9238,34 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
     ltree.root = normalize::MakeUnaryLogicalNode(std::move(e),
                                                  std::move(ltree.root), tag);
   };
+  Expr post_decorr_sel;
   if (need_root_sel && root_sel_pred) {
-    wrap("selection",
-         {.operation = Op::kSelection, .predicate = root_sel_pred});
+    if (decorrs.empty()) {
+      wrap("selection",
+           {.operation = Op::kSelection, .predicate = root_sel_pred});
+    } else {
+      // Evaluate non-raising decorrelated EXISTS/NOT EXISTS/IN applies before
+      // residual query-bearing or potentially throwing WHERE conjuncts (such as
+      // correlated scalar subqueries), matching logical_plan_builder's ordering
+      // so R13 strict probe-side error preservation never raises on rows
+      // eliminated by the semi/anti join.
+      Exprs pre_sel;
+      Exprs post_sel;
+      for (const Expr& c : SplitConjuncts(root_sel_pred)) {
+        if (ExpressionContainsQuery(c) || !rd::SafePlannerExpression(memo, c)) {
+          post_sel.push_back(c);
+        } else {
+          pre_sel.push_back(c);
+        }
+      }
+      if (!pre_sel.empty()) {
+        wrap("selection",
+             {.operation = Op::kSelection, .predicate = And(pre_sel)});
+      }
+      if (!post_sel.empty()) {
+        post_decorr_sel = And(post_sel);
+      }
+    }
   }
   bool any_decorr_snapshot_proof = false;
   Opt<Schema> search_sc;
@@ -9584,6 +9609,10 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
           "decorr_apply:" + std::to_string(pi));
     }
     memo.SetTableSchemas(schemas);
+  }
+  if (post_decorr_sel) {
+    wrap("post_decorr_selection",
+         {.operation = Op::kSelection, .predicate = post_decorr_sel});
   }
   {
     if (has_win) {

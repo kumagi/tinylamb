@@ -9926,6 +9926,11 @@ TEST_F(SqlEngineExtraTest,
              "SELECT k FROM r3_t WHERE 10 / r3_t.x > 0 AND "
              "(SELECT r3_w.v FROM r3_w WHERE r3_w.k = r3_t.k) = 1 AND "
              "EXISTS (SELECT 1 FROM r3_u WHERE r3_u.k = r3_t.k);");
+  const auto scalar_nonmatch_rows =
+      RunSql(engine_.get(), &ro,
+             "SELECT k FROM r3_t WHERE 10 / r3_t.x > 0 AND "
+             "(SELECT r3_w.v FROM r3_w WHERE r3_w.k = r3_t.k) = 1 AND "
+             "EXISTS (SELECT 1 FROM r3_one o WHERE o.k = r3_t.k);");
   const auto multi_tbl_rows = RunSql(
       engine_.get(), &ro,
       "SELECT a.id FROM r3_a a JOIN r3_b b ON a.id = b.id "
@@ -9934,6 +9939,7 @@ TEST_F(SqlEngineExtraTest,
 
   EXPECT_TRUE(exists_rows.empty());
   EXPECT_TRUE(scalar_rows.empty());
+  EXPECT_TRUE(scalar_nonmatch_rows.empty());
   EXPECT_TRUE(multi_tbl_rows.empty());
   EXPECT_EQ(ro.txn_.Abort(), Status::kSuccess);
 }
