@@ -5718,10 +5718,8 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
         const auto nit = next_expression_.find(ct);
         const size_t next_e = nit != next_expression_.end() ? nit->second : 0;
         if (next_e < memo_.Get(ct).expressions.size()) {
-          const bool cleared = erase_group_best(ct);
-          if (cleared) {
-            invalidate_ancestors(ct);
-          }
+          (void)erase_group_best(ct);
+          invalidate_ancestors(ct);
           push_explore_group(ct);
         }
       }
