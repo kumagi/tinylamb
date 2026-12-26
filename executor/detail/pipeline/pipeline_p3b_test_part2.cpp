@@ -24837,5 +24837,48 @@ TEST(PipelineP3bTest, MergeJoinRejectsNestedNullAndNaNKeys) {
             1U);
 }
 
+TEST(PipelineP3bTest, NestedCaseInsensitiveDistinctUnionGroupByParity) {
+  const std::string prefix = "p3b_cp07_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(prefix));
+  const ScopeExit cleanup([&]() { db->DeleteAll(); });
+  auto run_sql = [&](const std::string& sql) -> std::vector<Row> {
+    TransactionContext tx = db->BeginContext();
+    SqlEngine eng(*db);
+    auto exec = eng.Prepare(tx, sql);
+    EXPECT_TRUE(exec.HasValue())
+        << sql << ": " << exec.GetStatus().GetMessage();
+    std::vector<Row> out;
+    if (exec.HasValue()) {
+      Row row;
+      RowPosition pos;
+      while (exec.Value()->Next(&row, &pos)) out.push_back(std::move(row));
+      EXPECT_TRUE(exec.Value()->GetStatus().ok())
+          << sql << ": " << exec.Value()->GetStatus().GetMessage();
+    }
+    EXPECT_EQ(tx.Abort(), Status::kSuccess);
+    return out;
+  };
+  const std::vector<std::pair<std::string, std::string>> pairs = {
+      {"STRUCT(COLLATE('a', 'und:ci') AS s)",
+       "STRUCT(COLLATE('A', 'und:ci') AS s)"},
+      {"[COLLATE('a', 'und:ci')]", "[COLLATE('A', 'und:ci')]"},
+      {"STRUCT([COLLATE('Foo', 'und:ci')] AS arr)",
+       "STRUCT([COLLATE('fOO', 'und:ci')] AS arr)"},
+  };
+  for (const auto& [lo, hi] : pairs) {
+    const std::string src =
+        "SELECT " + lo + " AS v UNION ALL SELECT " + hi + " AS v";
+    EXPECT_EQ(run_sql("SELECT DISTINCT v FROM (" + src + ");").size(), 1U)
+        << lo;
+    EXPECT_EQ(run_sql("SELECT v FROM (" + src + ") GROUP BY v;").size(), 1U)
+        << lo;
+    EXPECT_EQ(
+        run_sql("SELECT " + lo + " UNION DISTINCT SELECT " + hi + ";").size(),
+        1U)
+        << lo;
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

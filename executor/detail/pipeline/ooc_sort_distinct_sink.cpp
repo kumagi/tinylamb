@@ -537,6 +537,10 @@ bool DistinctCellEqual(const Value& lhs, const Value& rhs) {
     const double x = lhs.value.double_value, y = rhs.value.double_value;
     return (std::isnan(x) && std::isnan(y)) || x == y;
   }
+  if (lhs.type == ValueType::kStruct || lhs.type == ValueType::kArray) {
+    return relational_detail::CanonicalDistinctValue(lhs) ==
+           relational_detail::CanonicalDistinctValue(rhs);
+  }
   const bool lci = CollationOf(lhs) == Collation::kCaseInsensitive;
   const bool rci = CollationOf(rhs) == Collation::kCaseInsensitive;
   if (lci || rci) {
@@ -547,9 +551,11 @@ bool DistinctCellEqual(const Value& lhs, const Value& rhs) {
 }
 
 uint64_t HashCellForDistinct(const Value& v) {
-  return CollationOf(v) == Collation::kCaseInsensitive
-             ? std::hash<Value>()(relational_detail::CanonicalDistinctValue(v))
-             : std::hash<Value>()(v);
+  if (CollationOf(v) == Collation::kCaseInsensitive ||
+      v.type == ValueType::kStruct || v.type == ValueType::kArray) {
+    return std::hash<Value>()(relational_detail::CanonicalDistinctValue(v));
+  }
+  return std::hash<Value>()(v);
 }
 
 uint64_t HashRowKeyDirect(const Row& row, const SlotVec& key_cols,

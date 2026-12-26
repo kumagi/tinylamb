@@ -9,6 +9,7 @@
 #include "common/hash.hpp"
 #include "common/scope_exit.hpp"
 #include "database/transaction_context.hpp"
+#include "executor/detail/expression_eval.hpp"
 #include "executor/detail/ooc/alloc_safe.hpp"
 #include "executor/detail/ooc/tile_builder.hpp"
 #include "executor/detail/pipeline/ooc_common.hpp"
@@ -337,8 +338,11 @@ bool SameSetRow(const Row& l, const Row& r, size_t cols,
       return false;
     }
     bool eq = false;
-    if (a.type == ValueType::kDouble || a.type == ValueType::kArray) {
+    if (a.type == ValueType::kDouble) {
       eq = CompareForOrderBy(a, b) == 0;
+    } else if (a.type == ValueType::kStruct || a.type == ValueType::kArray) {
+      eq = relational_detail::CanonicalDistinctValue(a) ==
+           relational_detail::CanonicalDistinctValue(b);
     } else if (a.type == ValueType::kVarChar) {
       const bool is_ci = !a.IsJson() && !b.IsJson() && i < ci.size() && ci[i];
       eq = !is_ci ? EqualUnderCollation(a, b)
@@ -418,6 +422,12 @@ struct SetRowPrefixHash {
       if (v.type == ValueType::kInt64 || v.type == ValueType::kDate ||
           v.type == ValueType::kTime) {
         seed = HashCombine64(seed, Integer(v.value.int_value));
+        continue;
+      }
+      if (v.type == ValueType::kStruct || v.type == ValueType::kArray) {
+        seed = HashCombine64(
+            seed,
+            std::hash<Value>{}(relational_detail::CanonicalDistinctValue(v)));
         continue;
       }
       const bool fold = v.type == ValueType::kVarChar && !v.IsJson() &&

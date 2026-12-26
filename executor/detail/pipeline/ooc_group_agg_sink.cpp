@@ -153,65 +153,7 @@ Status ForEachLeafRow(SpillStore* store, const PartitionLeaf& leaf,
 
 uint64_t HashGroupKeyRow(const Row& key) { return std::hash<Row>{}(key); }
 
-bool NeedsGroupAggCanonicalization(const Value& value, size_t depth = 0) {
-  if (value.IsNull() || depth >= Value::kMaxArrayNestingDepth) {
-    return false;
-  }
-  if (value.type == VT::kStruct) {
-    return std::ranges::any_of(value.StructFields(), [depth](const auto& kv) {
-      return NeedsGroupAggCanonicalization(kv.second, depth + 1);
-    });
-  }
-  if (value.type == VT::kArray) {
-    return std::ranges::any_of(value.ArrayElements(), [depth](const Value& e) {
-      return NeedsGroupAggCanonicalization(e, depth + 1);
-    });
-  }
-  if (value.type == VT::kVarChar && !value.IsJson() &&
-      CollationOf(value) == Collation::kCaseInsensitive) {
-    return std::ranges::any_of(value.value.varchar_value,
-                               [](char c) { return c >= 'A' && c <= 'Z'; });
-  }
-  if (value.type == VT::kDouble) {
-    const double d = value.value.double_value;
-    return std::isnan(d) || (d == 0.0 && std::signbit(d));
-  }
-  return false;
-}
-
-Value CanonicalGroupAggValue(const Value& value, size_t depth = 0) {
-  if (depth == 0 && value.type != VT::kStruct && value.type != VT::kArray) {
-    return relational_detail::CanonicalDistinctValue(value);
-  }
-  if (value.IsNull() || depth >= Value::kMaxArrayNestingDepth) {
-    return value;
-  }
-  if (value.type == VT::kStruct) {
-    if (!NeedsGroupAggCanonicalization(value, depth)) {
-      return value;
-    }
-    const auto& fields = value.StructFields();
-    std::vector<std::pair<std::string, Value>> canonical_fields;
-    canonical_fields.reserve(fields.size());
-    for (const auto& [name, field] : fields) {
-      canonical_fields.emplace_back(name,
-                                    CanonicalGroupAggValue(field, depth + 1));
-    }
-    return Value::Struct(std::move(canonical_fields));
-  }
-  if (value.type == VT::kArray) {
-    if (!NeedsGroupAggCanonicalization(value, depth)) {
-      return value;
-    }
-    const auto& elems = value.ArrayElements();
-    std::vector<Value> canonical_elems;
-    canonical_elems.reserve(elems.size());
-    for (const Value& elem : elems) {
-      canonical_elems.push_back(CanonicalGroupAggValue(elem, depth + 1));
-    }
-    return Value::Array(std::move(canonical_elems),
-                        value.ArrayElementSqlType());
-  }
+Value CanonicalGroupAggValue(const Value& value) {
   return relational_detail::CanonicalDistinctValue(value);
 }
 

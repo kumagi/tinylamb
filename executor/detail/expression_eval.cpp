@@ -131,7 +131,85 @@ bool DistinctValueEqual::operator()(const Value& left,
   return left == right;
 }
 
+namespace {
+
+bool NeedsDistinctCanonicalization(const Value& value, size_t depth = 0) {
+  if (value.IsNull() || depth >= Value::kMaxArrayNestingDepth) {
+    return false;
+  }
+  if (value.type == VT::kStruct) {
+    return rg::any_of(value.StructFields(), [depth](const auto& kv) {
+      return NeedsDistinctCanonicalization(kv.second, depth + 1);
+    });
+  }
+  if (value.type == VT::kArray) {
+    return rg::any_of(value.ArrayElements(), [depth](const Value& e) {
+      return NeedsDistinctCanonicalization(e, depth + 1);
+    });
+  }
+  if (value.type == VT::kVarChar && !value.IsJson() &&
+      CollationOf(value) == Collation::kCaseInsensitive) {
+    return rg::any_of(value.value.varchar_value,
+                      [](char c) { return c >= 'A' && c <= 'Z'; });
+  }
+  if (value.type == VT::kDouble) {
+    const double d = value.value.double_value;
+    return std::isnan(d) || (d == 0.0 && std::signbit(d));
+  }
+  return false;
+}
+
+Value CanonicalDistinctValueImpl(const Value& value, size_t depth) {
+  if (value.IsNull() || depth >= Value::kMaxArrayNestingDepth) {
+    return value;
+  }
+  if (value.type == VT::kStruct) {
+    if (!NeedsDistinctCanonicalization(value, depth)) {
+      return value;
+    }
+    const auto& fields = value.StructFields();
+    std::vector<std::pair<std::string, Value>> canonical_fields;
+    canonical_fields.reserve(fields.size());
+    for (const auto& [name, field] : fields) {
+      canonical_fields.emplace_back(
+          name, CanonicalDistinctValueImpl(field, depth + 1));
+    }
+    return Value::Struct(std::move(canonical_fields));
+  }
+  if (value.type == VT::kArray) {
+    if (!NeedsDistinctCanonicalization(value, depth)) {
+      return value;
+    }
+    const auto& elems = value.ArrayElements();
+    std::vector<Value> canonical_elems;
+    canonical_elems.reserve(elems.size());
+    for (const Value& elem : elems) {
+      canonical_elems.push_back(CanonicalDistinctValueImpl(elem, depth + 1));
+    }
+    return Value::Array(std::move(canonical_elems),
+                        value.ArrayElementSqlType());
+  }
+  if (CollationOf(value) == Collation::kCaseInsensitive) {
+    return ApplyCollation(value, Collation::kCaseInsensitive);
+  }
+  if (value.type == VT::kDouble) {
+    const double d = value.value.double_value;
+    if (std::isnan(d)) {
+      return Value(std::numeric_limits<double>::quiet_NaN());
+    }
+    if (d == 0.0) {
+      return Value(0.0);
+    }
+  }
+  return value;
+}
+
+}  // namespace
+
 Value CanonicalDistinctValue(const Value& value) {
+  if (value.type == VT::kStruct || value.type == VT::kArray) {
+    return CanonicalDistinctValueImpl(value, 0);
+  }
   if (CollationOf(value) == Collation::kCaseInsensitive) {
     return ApplyCollation(value, Collation::kCaseInsensitive);
   }
