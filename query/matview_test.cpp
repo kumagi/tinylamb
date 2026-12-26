@@ -1627,6 +1627,18 @@ TEST_F(MaterializedViewTest, RefreshIgnoresPartsThatAreNull) {
   EXPECT_NE(last_error_.find("column type changed"), std::string::npos);
 }
 
+TEST_F(MaterializedViewTest, RefreshSeesRenamedStructFieldsWithoutRows) {
+  Run("CREATE TABLE src (id INT64, s STRUCT<a INT64>);");
+  Run("CREATE MATERIALIZED VIEW mv AS SELECT id, s FROM src;");
+  Run("REFRESH MATERIALIZED VIEW mv;");
+  Run("DROP TABLE src;");
+  Run("CREATE TABLE src (id INT64, s STRUCT<b INT64>);");
+
+  EXPECT_TRUE(Fails("REFRESH MATERIALIZED VIEW mv;"));
+
+  EXPECT_NE(last_error_.find("column type changed"), std::string::npos);
+}
+
 // Every way to write a row into a column without declared parts stores the
 // same untagged text, so ORDER BY and ANALYZE see one collation.
 TEST_F(MaterializedViewTest, UndeclaredContainerColumnsStoreOneCollation) {

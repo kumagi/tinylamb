@@ -6102,7 +6102,7 @@ bool RefreshColumnChanged(const Column& got, const Column& want,
          j < shape->parts.size())
             ? &shape->parts[j]
             : nullptr;
-    if (got.Type() == VT::kStruct && observed &&
+    if (got.Type() == VT::kStruct && (observed || src_nested) &&
         !IdEq(got_kids[j].Name().name, want_kids[j].Name().name)) {
       return true;
     }
