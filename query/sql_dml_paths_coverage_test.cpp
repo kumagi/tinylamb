@@ -882,4 +882,138 @@ TEST_F(SqlDmlPathsCoverageTest, WhereSubqueryStillRaisesOnReachedRows) {
   }
 }
 
+namespace {
+
+// Renders integer rows as "1,NULL;2,5" so expectations stay readable.
+std::string Flat(const std::vector<Row>& rows) {
+  std::string out;
+  for (const Row& row : rows) {
+    out += out.empty() ? "" : ";";
+    for (size_t i = 0; i < row.values_.size(); ++i) {
+      const Value& v = row.values_[i];
+      out += i == 0 ? "" : ",";
+      out += v.IsNull() ? "NULL" : std::to_string(v.value.int_value);
+    }
+  }
+  return out;
+}
+
+struct SqlCase {
+  std::string sql;
+  std::string expected;
+};
+
+}  // namespace
+
+class IntegerRowsTest : public SqlDmlPathsCoverageTest {
+ protected:
+  void ExpectAll(const std::vector<SqlCase>& cases) {
+    for (const SqlCase& c : cases) {
+      SCOPED_TRACE(c.sql);
+      std::string actual;
+      EXPECT_NO_THROW(actual = Flat(Query(c.sql)));
+      EXPECT_EQ(actual, c.expected);
+    }
+  }
+  std::string ErrorOf(const std::string& sql) {
+    try {
+      Query(sql);
+    } catch (const std::exception& e) {
+      return e.what();
+    }
+    return "";
+  }
+};
+
+class ParenthesizedJoinScopeTest : public IntegerRowsTest {
+ protected:
+  void SetUp() override {
+    SqlDmlPathsCoverageTest::SetUp();
+    if (IsSkipped()) {
+      return;
+    }
+    for (const std::string& sql : {
+             "CREATE TABLE t (id INT64, v INT64)",
+             "INSERT INTO t VALUES (1, 10), (2, 20)",
+             "CREATE TABLE a (id INT64)",
+             "INSERT INTO a VALUES (1), (3)",
+             "CREATE TABLE a2 (id INT64, x INT64)",
+             "INSERT INTO a2 VALUES (1, 10), (2, 11)",
+             "CREATE TABLE b2 (id INT64, y INT64)",
+             "INSERT INTO b2 VALUES (1, 20), (2, 21)",
+             "CREATE TABLE c2 (id INT64, z INT64)",
+             "INSERT INTO c2 VALUES (1, 30), (1, 31)",
+         }) {
+      Query(sql);
+    }
+  }
+};
+
+TEST_F(ParenthesizedJoinScopeTest, CteReferencesInsideParenthesesCount) {
+  const std::vector<SqlCase> cases = {
+      {"WITH c AS (SELECT id, v FROM t) SELECT a.id, c1.v, c2.v FROM c AS c1 "
+       "JOIN (a JOIN c AS c2 ON a.id = c2.id) ON c1.id = a.id",
+       "1,10,10"},
+      {"WITH c AS (SELECT id, v FROM t) SELECT a.id, c2.v FROM a2 "
+       "JOIN (a JOIN c AS c2 ON a.id = c2.id) ON a2.id = a.id",
+       "1,10"},
+      {"WITH c AS (SELECT id, SUM(v) AS v FROM t GROUP BY id) "
+       "SELECT a.id, c1.v, c2.v FROM c AS c1 "
+       "JOIN (a JOIN c AS c2 ON a.id = c2.id) ON c1.id = a.id",
+       "1,10,10"},
+      {"WITH c AS (SELECT id, v FROM t) SELECT a.id FROM a JOIN (a2 JOIN b2 "
+       "ON a2.id = b2.id AND a2.id IN (SELECT id FROM c)) ON a.id = a2.id "
+       "JOIN c ON c.id = a.id",
+       "1"},
+      // Declaration order does not matter once the dependency is seen.
+      {"WITH p AS (SELECT a.id FROM a JOIN (t JOIN q ON t.id = q.id) "
+       "ON a.id = t.id), q AS (SELECT 1 AS id) SELECT * FROM p",
+       "1"},
+  };
+
+  ExpectAll(cases);
+  // A base table of the CTE's name must stay shadowed.
+  Query("CREATE TABLE c (id INT64, v INT64)");
+  Query("INSERT INTO c VALUES (1, 999), (3, 777)");
+  ExpectAll(cases);
+
+  EXPECT_NE(ErrorOf("WITH p AS (SELECT a.id FROM a JOIN (t JOIN q "
+                    "ON t.id = q.id) ON a.id = t.id), "
+                    "q AS (SELECT id FROM p) SELECT * FROM p")
+                .find("cyclic CTE reference among p, q"),
+            std::string::npos);
+}
+
+TEST_F(ParenthesizedJoinScopeTest, StarAndGroupByReachNestedRelations) {
+  const std::string from =
+      " FROM a2 JOIN (b2 JOIN c2 ON b2.id = c2.id) ON a2.id = b2.id ";
+  ExpectAll({
+      {"SELECT b2.*" + from, "1,20;1,20"},
+      {"SELECT a2.*, COUNT(*)" + from + "GROUP BY a2.id, a2.x", "1,10,2"},
+      {"SELECT c2.*, COUNT(*)" + from + "GROUP BY c2.id, c2.z ORDER BY 2",
+       "1,30,1;1,31,1"},
+      {"SELECT *, a2.x + 1" + from + "ORDER BY z",
+       "1,10,1,20,1,30,11;1,10,1,20,1,31,11"},
+      {"SELECT *, COUNT(*)" + from +
+           "GROUP BY a2.id, a2.x, b2.id, b2.y, c2.id, c2.z ORDER BY 6",
+       "1,10,1,20,1,30,1;1,10,1,20,1,31,1"},
+      {"SELECT b2.* EXCEPT (id), COUNT(*)" + from + "GROUP BY b2.y", "20,2"},
+  });
+  // A nested relation's columns obey the grouping rule like any other.
+  EXPECT_NE(ErrorOf("SELECT a2.x, c2.z, COUNT(*)" + from + "GROUP BY a2.x")
+                .find("neither grouped nor aggregated"),
+            std::string::npos);
+  EXPECT_NE(ErrorOf("SELECT zz.*" + from).find("unknown relation"),
+            std::string::npos);
+}
+
+TEST_F(ParenthesizedJoinScopeTest, SubqueryCorrelatesFromNestedOnCondition) {
+  ExpectAll({
+      {"SELECT a.id, (SELECT MAX(a2.id) FROM a2 JOIN (b2 JOIN c2 "
+       "ON b2.id = c2.id AND c2.z > a.id) ON a2.id = b2.id AND b2.y > a.id "
+       "WHERE a2.x > 0) AS m FROM a ORDER BY 1",
+       "1,1;3,1"},
+  });
+}
+
 }  // namespace tinylamb
