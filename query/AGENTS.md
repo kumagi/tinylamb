@@ -149,6 +149,9 @@ in `expression/rewrite.cpp` or `plan/cascades*.cpp` per root
   `CanDecorrelateWhereClause` only predicts that; `BuildDmlSource` checks the
   optimized plan and, if a query expression remains, rebuilds the source with
   the subquery executor attached and does not cache it.
+- CTAS and materialized views declare the element/field collations their rows
+  carry. If rows disagree, the ARRAY/STRUCT column stays untyped
+  (`HasNestedType() == false`) and its nested collations are removed.
 - TRUNCATE TABLE lowers to unconditional DELETE, retaining MVCC/WAL behavior.
   A dedicated physical chain reset is future work.
   Test: `MergeTest.TruncateTableDropsRowsAndKeepsSchema`.

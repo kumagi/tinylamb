@@ -2211,6 +2211,122 @@ void NameFieldsLike(Column* part, const Value& v) {
   (void)part->SetNestedColumns(std::move(kids));  // same shape: cannot fail
 }
 
+// Type and collation observed at each position of a derived column. NULLs and
+// empty arrays say nothing.
+struct ObservedShape {
+  VT type{VT::kNull};
+  uint8_t tag{};  // Value::Collation(): collation, or UINT64/BOOL/JSON marker.
+  Str name, element;
+  bool type_conflict{}, mixed_collation{};
+  vector<ObservedShape> parts;
+
+  void Observe(const Value& v) {  // NOLINT(misc-no-recursion)
+    if (v.IsNull() || (v.IsArray() && v.ArrayElements().empty())) return;
+    const uint8_t seen = v.IsArray() || v.IsStruct() ? 0 : v.Collation();
+    if (type == VT::kNull) {
+      type = v.type;
+      tag = seen;
+      if (v.IsArray()) {
+        element = v.ArrayElementSqlType();
+        parts.resize(1);
+      } else if (v.IsStruct()) {
+        for (const auto& [field, _] : v.StructFields()) {
+          parts.emplace_back().name = field;
+        }
+      }
+    }
+    if (type != v.type || v.IsJson() != (type == VT::kVarChar && tag == 5)) {
+      type_conflict = true;
+      return;
+    }
+    if (tag != seen)
+      (type == VT::kVarChar ? mixed_collation : type_conflict) = true;
+    if (v.IsArray()) {
+      type_conflict |= element != v.ArrayElementSqlType();
+      for (const Value& e : v.ArrayElements()) {
+        // Elements share one type, so one scalar speaks for all of them unless
+        // it can carry a collation.
+        parts[0].Observe(e);
+        if (!In(parts[0].type, VT::kNull, VT::kVarChar, VT::kStruct)) break;
+      }
+    } else if (v.IsStruct()) {
+      const auto& fields = v.StructFields();
+      type_conflict |= fields.size() != parts.size();
+      for (size_t i = 0; i < std::min(fields.size(), parts.size()); ++i) {
+        parts[i].Observe(fields[i].second);
+      }
+    }
+  }
+  [[nodiscard]] bool Mixed() const {  // NOLINT(misc-no-recursion)
+    return mixed_collation ||
+           rg::any_of(parts, [](const auto& p) { return p.Mixed(); });
+  }
+  [[nodiscard]] bool Collated() const {  // NOLINT(misc-no-recursion)
+    return mixed_collation ||
+           (type == VT::kVarChar && In(tag, uint8_t{1}, uint8_t{2})) ||
+           rg::any_of(parts, [](const auto& p) { return p.Collated(); });
+  }
+  // Declares the observed collations wherever `part` has none of its own.
+  Status Declare(Column* part) const {  // NOLINT(misc-no-recursion)
+    if (part->Type() == VT::kVarChar && type == VT::kVarChar && tag != 5 &&
+        part->GetCollation() == 0 && !mixed_collation) {
+      part->SetCollation(tag);
+    }
+    if (!part->HasNestedType() || type != part->Type()) return kOk;
+    vector<Column> kids = part->NestedColumns();
+    for (size_t i = 0; i < std::min(kids.size(), parts.size()); ++i) {
+      RETURN_IF_FAIL(parts[i].Declare(&kids[i]));
+    }
+    return part->SetNestedColumns(std::move(kids));
+  }
+  // The declared type every observed value conforms to, or nullopt when a
+  // position is untyped (all NULL), inconsistent, or not a declarable part.
+  [[nodiscard]] optional<Column> ToColumn()
+      const {  // NOLINT(misc-no-recursion)
+    if (type == VT::kNull || type_conflict || mixed_collation ||
+        (tag == 5 && In(type, VT::kVarChar, VT::kBytes))) {
+      return nullopt;
+    }
+    if (type == VT::kArray) {
+      auto array = Column::OfRuntimeSqlTypeName("ARRAY<" + element + ">");
+      if (!array || parts[0].Mixed() || Declare(&*array) != kOk) return nullopt;
+      array->Name() = CN("", name);
+      return array;
+    }
+    Column out(CN("", name), type);
+    if (type == VT::kInt64) {
+      out.SetUnsigned(tag == 3);
+      out.SetBool(tag == 4);
+    }
+    out.SetCollation(tag);
+    if (type == VT::kStruct) {
+      vector<Column> kids;
+      for (const ObservedShape& p : parts) {
+        auto kid = p.ToColumn();
+        if (!kid) return nullopt;
+        kids.push_back(std::move(*kid));
+      }
+      if (out.SetNestedColumns(std::move(kids)) != kOk) return nullopt;
+    }
+    return out;
+  }
+};
+
+// Removes every collation inside `v`, for a column whose rows disagree.
+Value StripNestedCollations(const Value& v) {  // NOLINT(misc-no-recursion)
+  if (v.IsArray()) {
+    vector<Value> elems = v.ArrayElements();
+    for (Value& e : elems) e = StripNestedCollations(e);
+    return Value::Array(std::move(elems), v.ArrayElementSqlType());
+  }
+  if (v.IsStruct()) {
+    auto fields = v.StructFields();
+    for (auto& [_, f] : fields) f = StripNestedCollations(f);
+    return Value::Struct(std::move(fields));
+  }
+  return v.type == VT::kVarChar && !v.IsJson() ? v.WithCollation(0) : v;
+}
+
 // O(columns) facts for CTAS and materialized views. Keep field names from
 // the first populated array, never the array's elements or a sample row.
 struct DerivedColumnFacts {
@@ -2219,6 +2335,7 @@ struct DerivedColumnFacts {
   bool populated{}, incompatible{};
   optional<Str> element;
   optional<Column> array_type;
+  ObservedShape shape;
 
   void Observe(const Value& v) {
     if (v.IsNull()) return;
@@ -2236,6 +2353,7 @@ struct DerivedColumnFacts {
     if (first_nn == VT::kNull) first_nn = v.type;
     saw_num |= v.type == VT::kNumeric;
     saw_dbl |= v.type == VT::kDouble;
+    shape.Observe(v);
     if (!v.IsArray() || incompatible) return;
     // Empty literals can advertise a default type. Prefer the first
     // non-empty array and require all later non-empty arrays to agree.
@@ -2295,6 +2413,12 @@ struct DerivedTableInput {
           const Column& col = sc.GetColumn(i);
           if (skip_null && (row[i].IsNull() || col.Type() == VT::kNull))
             continue;
+          // Rows that disagree on a nested collation have no common order; an
+          // undeclared column stores them all without one.
+          if (In(col.Type(), VT::kArray, VT::kStruct) && !col.HasNestedType() &&
+              i < facts.size() && facts[i].shape.Mixed()) {
+            row[i] = StripNestedCollations(row[i]);
+          }
           if (Status st = CoerceColValue(col, &row[i], false, err); st != kOk)
             return st;
         }
@@ -2361,19 +2485,27 @@ StatusOr<vector<Column>> InferDerivedColumns(
     dst.SetNumericParameters(src.NumericPrecision(), src.NumericScale());
     if (vt == VT::kVarChar) {
       dst.SetCollation(src.GetCollation());
+      // An untyped expression still yields tagged strings.
+      RETURN_IF_FAIL(fact.shape.Declare(&dst));
     }
     dst.SetBool(src.IsBool());
     dst.SetMaxLength(src.MaxLength());
     if (src.IsVector()) {
       dst.SetVectorDimension(src.VectorDimension());
     }
+    if (!In(vt, VT::kArray, VT::kStruct) || fact.shape.Mixed()) {
+      continue;  // Mixed collations leave the parts undeclared.
+    }
     if (src.HasNestedType() && vt == src.Type()) {
       RETURN_IF_FAIL(dst.SetNestedColumns(src.NestedColumns()));
-    } else if (vt == VT::kArray) {
-      if (const auto& typed = fact.array_type) {
+    } else if (vt == VT::kArray && fact.array_type) {
+      RETURN_IF_FAIL(dst.SetNestedColumns(fact.array_type->NestedColumns()));
+    } else if (vt == VT::kStruct && fact.shape.Collated()) {
+      if (const auto typed = fact.shape.ToColumn()) {
         RETURN_IF_FAIL(dst.SetNestedColumns(typed->NestedColumns()));
       }
     }
+    RETURN_IF_FAIL(fact.shape.Declare(&dst));
   }
   return cols;
 }
@@ -5946,9 +6078,14 @@ ExecOr SqlEngine::ExecuteRefreshMaterializedView(
     }
     const Column& got = cols[i];
     const Column& want = existing.GetColumn(i);
+    // A collation known only from the rows says nothing when there are none,
+    // and a view first filled without rows never declared it.
+    const bool collation_changed =
+        got.GetCollation() != want.GetCollation() &&
+        (input.schema.GetColumn(i).GetCollation() != 0 ||
+         (want.GetCollation() != 0 && input.facts[i].shape.type != VT::kNull));
     if (got.Type() != want.Type() || got.IsUnsigned() != want.IsUnsigned() ||
-        got.IsBool() != want.IsBool() ||
-        got.GetCollation() != want.GetCollation() ||
+        got.IsBool() != want.IsBool() || collation_changed ||
         got.NumericPrecision() != want.NumericPrecision() ||
         got.NumericScale() != want.NumericScale()) {
       return FailCode(

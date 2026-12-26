@@ -499,6 +499,87 @@ TEST_F(SqlDmlPathsCoverageTest, AnalyzeOrdersNestedCollatedValues) {
   db->DeleteAll();
 }
 
+TEST_F(SqlDmlPathsCoverageTest, CtasDeclaresNestedCollations) {
+  Query("CREATE TABLE src (id INT64, v STRING COLLATE 'und:ci')");
+  Query("INSERT INTO src VALUES (1, 'a'), (2, 'B')");
+
+  Query("CREATE TABLE c_arr AS SELECT id, [v] AS a FROM src");
+  Query(
+      "CREATE TABLE c_struct AS SELECT id, STRUCT(v AS c, id AS i) AS s "
+      "FROM src");
+  Query("CREATE TABLE c_deep AS SELECT id, [STRUCT(v AS c)] AS a FROM src");
+  Query("CREATE TABLE c_text AS SELECT id, IF(id > 0, v, NULL) AS t FROM src");
+
+  // Statistics order values by the declared type; 'a' < 'B' only under und:ci.
+  for (const char* table : {"c_arr", "c_struct", "c_deep", "c_text"}) {
+    ExpectRows(std::string("ANALYZE ") + table,
+               {Row({Value("ANALYZE"), Value(table), Value(2)})});
+  }
+  // Later writes conform to the derived type.
+  Query("INSERT INTO c_arr VALUES (3, ['b'])");
+  Query("INSERT INTO c_struct VALUES (3, STRUCT('b' AS c, 2 AS i))");
+  Query("INSERT INTO c_deep VALUES (3, [STRUCT('b' AS c)])");
+  Query("INSERT INTO c_text VALUES (3, 'b')");
+  for (const auto& [table, col] :
+       std::vector<std::pair<std::string, std::string>>{{"c_arr", "a"},
+                                                        {"c_struct", "s"},
+                                                        {"c_deep", "a"},
+                                                        {"c_text", "t"}}) {
+    ExpectRows(
+        "SELECT COUNT(*) FROM (SELECT DISTINCT " + col + " FROM " + table + ")",
+        {Row({Value(2)})});
+    ExpectRows("SELECT COUNT(*) FROM " + table + " x JOIN " + table +
+                   " y ON x." + col + " = y." + col,
+               {Row({Value(5)})});
+  }
+}
+
+TEST_F(SqlDmlPathsCoverageTest, CtasLeavesMixedNestedCollationsUndeclared) {
+  const std::string ci = "COLLATE('a', 'und:ci')";
+
+  Query("CREATE TABLE m_arr AS SELECT 1 AS id, [" + ci +
+        "] AS a UNION ALL SELECT 2, ['A'] UNION ALL SELECT 3, ['B']");
+  Query("CREATE TABLE m_struct AS SELECT 1 AS id, STRUCT(" + ci +
+        " AS c) AS s UNION ALL SELECT 2, STRUCT('A' AS c) "
+        "UNION ALL SELECT 3, STRUCT('B' AS c)");
+
+  for (const char* table : {"m_arr", "m_struct"}) {
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, stored,
+                          context_->GetTable(table));
+    EXPECT_FALSE(stored->GetSchema().GetColumn(1).HasNestedType()) << table;
+    ExpectRows(std::string("ANALYZE ") + table,
+               {Row({Value("ANALYZE"), Value(table), Value(3)})});
+  }
+  // All rows compare alike, by bytes.
+  ExpectRows("SELECT COUNT(*) FROM m_arr x JOIN m_arr y ON x.a = y.a",
+             {Row({Value(3)})});
+  ExpectRows("SELECT COUNT(*) FROM m_struct x JOIN m_struct y ON x.s = y.s",
+             {Row({Value(3)})});
+  ExpectRows("SELECT COUNT(*) FROM (SELECT DISTINCT a FROM m_arr)",
+             {Row({Value(3)})});
+}
+
+TEST_F(SqlDmlPathsCoverageTest, MaterializedViewRefreshToleratesRowCollation) {
+  Query("CREATE TABLE src (id INT64, v STRING COLLATE 'und:ci')");
+  Query(
+      "CREATE MATERIALIZED VIEW mv AS "
+      "SELECT id, IF(id > 0, v, NULL) AS t, [v] AS a FROM src");
+  ASSERT_EQ(context_->PreCommit(), Status::kSuccess);
+
+  // The first fill had no rows to observe a collation on, the next one does,
+  // and the last one has none again.
+  for (const char* change :
+       {"INSERT INTO src VALUES (1, 'a')", "DELETE FROM src WHERE TRUE"}) {
+    context_ = std::make_unique<TransactionContext>(database_->BeginContext());
+    Query(change);
+    Query("REFRESH MATERIALIZED VIEW mv");
+    ASSERT_EQ(context_->PreCommit(), Status::kSuccess);
+  }
+
+  context_ = std::make_unique<TransactionContext>(database_->BeginContext());
+  ExpectRows("SELECT COUNT(*) FROM mv", {Row({Value(0)})});
+}
+
 // Subqueries the optimizer cannot turn into a join run row by row instead of
 // failing with "query expression requires relational evaluation".
 TEST_F(SqlDmlPathsCoverageTest, UndecorrelatedWhereSubqueriesExecute) {
