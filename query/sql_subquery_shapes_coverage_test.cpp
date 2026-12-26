@@ -791,4 +791,13 @@ TEST_F(SqlCteShadowingTest, PersistentViewRejectsTempTableBeforeItsCte) {
   EXPECT_FALSE(created.HasValue());
 }
 
+TEST_F(SqlCteShadowingTest, PipeOperatorsSeeTheWithClause) {
+  const std::string with = "WITH dim AS (SELECT 2 AS d_sk, 5 AS m) ";
+
+  ExpectOnlyRow(with + "FROM fact |> JOIN dim USING (d_sk) |> SELECT d_sk, m",
+                Row({Value(2), Value(5)}));
+  ExpectOnlyRow(with + "SELECT d_sk FROM fact |> JOIN dim USING (d_sk)",
+                Row({Value(2), Value(5)}));
+}
+
 }  // namespace tinylamb

@@ -1544,7 +1544,27 @@ StatusOr<uint64_t> ParsePipeOffset(const Node& operand) {
   return AstStatus("OFFSET requires an integer literal in this engine");
 }
 
+// WITH covers the pipe operators too, so it belongs to the outermost wrapper.
+void MoveWithQueries(SelectStatement* from, SelectStatement* to) {
+  for (const string& name : from->WithQueryOrder()) {
+    const auto it = from->WithQueries().find(name);
+    if (it == from->WithQueries().end()) {
+      continue;
+    }
+    if (from->IsRecursiveWith(name)) {
+      to->AddRecursiveWithQuery(name, it->second);
+    } else {
+      to->AddWithQuery(name, it->second);
+    }
+    if (const auto* depth = from->RecursiveDepthOf(name)) {
+      to->SetRecursiveDepth(name, *depth);
+    }
+  }
+  from->ClearWithQueries();
+}
+
 StatusOr<SelectPtr> FoldPipeOperators(const Node& query, SelectPtr stmt) {
+  const SelectPtr head = stmt;
   size_t pipe_idx = 0;
   string in_name;
   if (!stmt->Sources().empty()) {
@@ -1738,6 +1758,9 @@ StatusOr<SelectPtr> FoldPipeOperators(const Node& query, SelectPtr stmt) {
     }
     stmt = std::move(w);
     ++pipe_idx;
+  }
+  if (stmt != head) {
+    MoveWithQueries(head.get(), stmt.get());
   }
   return stmt;
 }
@@ -2468,6 +2491,7 @@ StatusOr<SelectPtr> VisitQuery(const Node& query) {
           auto base = std::make_shared<SelectStatement>();
           base->SetSources(std::move(srcs));
           base->SetSelectList({NamedExpression{"*", ColumnValueExp("*")}});
+          RETURN_IF_FAIL(ApplyWithClause(query, base.get()));
           return FoldPipeOperators(query, std::move(base));
         }
       }
