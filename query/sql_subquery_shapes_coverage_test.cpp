@@ -800,6 +800,81 @@ TEST_F(SqlCteShadowingTest, PipeOperatorsSeeTheWithClause) {
                 Row({Value(2), Value(5)}));
 }
 
+TEST_F(SqlCteShadowingTest, DerivedTablesInsideParenthesizedJoins) {
+  const std::string with = "WITH dim AS (SELECT 2 AS d_sk, 5 AS m) ";
+  const std::string sub = "(SELECT d_sk, m FROM dim) AS sub ";
+  const std::string on_other =
+      "JOIN other_dim o ON sub.d_sk = o.d_sk) ON f.d_sk = sub.d_sk ";
+  const std::string exists =
+      "WHERE EXISTS (SELECT 1 FROM dim WHERE dim.d_sk = f.d_sk)";
+
+  ExpectOnlyRow(with + "SELECT f.d_sk, sub.m FROM fact f LEFT JOIN (" + sub +
+                    on_other + exists,
+                Row({Value(2), Value(5)}));
+  ExpectOnlyRow(
+      with + "SELECT * FROM fact f LEFT JOIN (" + sub + on_other + exists,
+      Row({Value(2), Value(20), Value(2), Value(5), Value(2), Value(200)}));
+  ExpectOnlyRow(with + "SELECT f.d_sk, SUM(sub.m) FROM fact f LEFT JOIN (" +
+                    sub + on_other + exists + " GROUP BY f.d_sk",
+                Row({Value(2), Value(5)}));
+  ExpectOnlyRow(with +
+                    "SELECT f.d_sk, sub.m, SUM(COUNT(*)) OVER () AS w "
+                    "FROM fact f LEFT JOIN (" +
+                    sub + on_other + exists + " GROUP BY f.d_sk, sub.m",
+                Row({Value(2), Value(5), Value(1)}));
+  // An unaliased derived table, and one read without a shadowing CTE.
+  ExpectOnlyRow(with +
+                    "SELECT f.d_sk FROM fact f LEFT JOIN ((SELECT m FROM dim) "
+                    "JOIN other_dim o ON o.d_sk = 2) ON f.d_sk = o.d_sk " +
+                    exists,
+                Row({Value(2)}));
+  ExpectOnlyRow("SELECT f.d_sk, sub.m FROM fact f LEFT JOIN (" + sub +
+                    on_other + "WHERE f.d_sk = 1",
+                Row({Value(1), Value(100)}));
+  // Doubly nested, as either operand.
+  ExpectOnlyRow(with + "SELECT f.d_sk, sub.m, x.m FROM fact f LEFT JOIN ((" +
+                    sub +
+                    "JOIN other_dim o ON sub.d_sk = o.d_sk) "
+                    "JOIN other_dim x ON x.d_sk = 1) ON f.d_sk = sub.d_sk " +
+                    exists,
+                Row({Value(2), Value(5), Value(100)}));
+  ExpectOnlyRow(with +
+                    "SELECT f.d_sk, sub.m, x.m FROM fact f LEFT JOIN "
+                    "(other_dim x JOIN (" +
+                    sub +
+                    "JOIN other_dim o ON sub.d_sk = o.d_sk) ON x.d_sk = 1) "
+                    "ON f.d_sk = sub.d_sk " +
+                    exists,
+                Row({Value(2), Value(5), Value(100)}));
+  // The leading operand of the FROM clause.
+  const std::string leading =
+      " FROM (" + sub +
+      "JOIN other_dim o ON sub.d_sk = o.d_sk) JOIN fact f "
+      "ON f.d_sk = sub.d_sk " +
+      exists;
+  ExpectOnlyRow(with + "SELECT f.d_sk, sub.m" + leading,
+                Row({Value(2), Value(5)}));
+  ExpectOnlyRow(
+      with + "SELECT f.d_sk, SUM(sub.m)" + leading + " GROUP BY f.d_sk",
+      Row({Value(2), Value(5)}));
+}
+
+TEST_F(SqlCteShadowingTest, SamplesInsideParenthesizedJoins) {
+  const std::string with = "WITH dim AS (SELECT 2 AS d_sk, 5 AS m) ";
+  const std::string tail =
+      " JOIN other_dim o ON x.d_sk = o.d_sk) ON f.d_sk = x.d_sk "
+      "WHERE EXISTS (SELECT 1 FROM dim WHERE dim.d_sk = f.d_sk)";
+
+  for (const std::string source : {"(SELECT d_sk, m FROM dim) AS x", "dim x"}) {
+    const std::string select =
+        with + "SELECT f.d_sk, x.m FROM fact f LEFT JOIN (" + source;
+    ExpectOnlyRow(select + " TABLESAMPLE BERNOULLI (0 PERCENT)" + tail,
+                  Row({Value(2), Value()}));
+    ExpectOnlyRow(select + " TABLESAMPLE BERNOULLI (100 PERCENT)" + tail,
+                  Row({Value(2), Value(5)}));
+  }
+}
+
 // A CTE hides a view of the same name within the WITH scope only, and the view
 // keeps reading the relations its own definition names.
 class SqlCteViewShadowingTest : public SqlCteShadowingTest {

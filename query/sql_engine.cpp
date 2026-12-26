@@ -4761,6 +4761,26 @@ Expr FindSelectAlias(const vector<NamedExpr>& items, string_view name) {
   return nullptr;
 }
 
+// Relations of a FROM list in text order: a parenthesized join contributes
+// its operands, not itself.
+void AppendLeafSources(const vector<SelSrc>& sources,
+                       vector<const SelSrc*>* leaves) {
+  for (const SelSrc& s : sources) {
+    if (s.nested_sources.empty()) {
+      leaves->push_back(&s);
+    } else {
+      AppendLeafSources(s.nested_sources, leaves);
+    }
+  }
+}
+
+vector<const SelSrc*> LeafSources(const SelStmt& stmt) {
+  vector<const SelSrc*> leaves;
+  leaves.reserve(stmt.Sources().size());
+  AppendLeafSources(stmt.Sources(), &leaves);
+  return leaves;
+}
+
 // Tells the optimizer which subquery FROM names are CTEs, not catalog tables.
 void RecordShadowedCtes(const SelStmt& stmt,
                         const unordered_map<string, Plan>& inherited,
@@ -9031,7 +9051,8 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
     }
     if (const Expr star = UnwrapValueTableStar(expr); IsStarColumn(star)) {
       const string& qual = AsCol(star).schema;
-      for (const SelSrc& src : select.Sources()) {
+      for (const SelSrc* leaf : LeafSources(select)) {
+        const SelSrc& src = *leaf;
         if (!qual.empty() && !SourceMatchesQualifier(src, qual)) {
           continue;
         }
@@ -9049,7 +9070,8 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
       return;
     }
     if (rd::ContainsQuery(expr)) {
-      for (const SelSrc& src : select.Sources()) {
+      for (const SelSrc* leaf : LeafSources(select)) {
+        const SelSrc& src = *leaf;
         shared_ptr<Table> holder;
         const Schema* s =
             ResolveSourceSchema(src, ctx, lifted, derived_plans, &holder);
@@ -9073,10 +9095,10 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
   // BY/QUALIFY resolve SELECT aliases first.
   const auto has_base_column = [&](string_view col_name) {
     const CN probe("", string(col_name));
-    return rg::any_of(select.Sources(), [&](const SelSrc& src) {
+    return rg::any_of(LeafSources(select), [&](const SelSrc* src) {
       shared_ptr<Table> holder;
       const Schema* s =
-          ResolveSourceSchema(src, ctx, lifted, derived_plans, &holder);
+          ResolveSourceSchema(*src, ctx, lifted, derived_plans, &holder);
       return s && s->Offset(probe) >= 0;
     });
   };
@@ -9369,7 +9391,8 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
     string matched_rel;
     string matched_col;
     size_t matches = 0;
-    for (const SelSrc& src : select.Sources()) {
+    for (const SelSrc* leaf : LeafSources(select)) {
+      const SelSrc& src = *leaf;
       if (src.unnest) {
         return n;
       }
@@ -10916,8 +10939,8 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
                : VT::kNull;
   };
   const bool has_table_sample = rg::any_of(
-      sel.Sources(),
-      [](const SelSrc& source) { return source.sample.has_value(); });
+      LeafSources(sel),
+      [](const SelSrc* source) { return source->sample.has_value(); });
   if (sel.HasLimit() && sel.Limit() == 0) {
     const SelSrc* source =
         sel.Sources().size() == 1 ? &sel.Sources().front() : nullptr;
@@ -12902,14 +12925,17 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
           return true;
         }
       }
-      for (const SelSrc& s : st.Sources()) {
-        if (expr_uses_cte(expr_uses_cte, s.join_condition) ||
-            expr_uses_cte(expr_uses_cte, s.unnest)) {
-          return true;
-        }
-        if (s.query && self(self, *s.query)) {
-          return true;
-        }
+      const auto sources_use_cte = [&](auto& self_srcs,
+                                       const vector<SelSrc>& srcs) -> bool {
+        return rg::any_of(srcs, [&](const SelSrc& s) {
+          return expr_uses_cte(expr_uses_cte, s.join_condition) ||
+                 expr_uses_cte(expr_uses_cte, s.unnest) ||
+                 (s.query && self(self, *s.query)) ||
+                 self_srcs(self_srcs, s.nested_sources);
+        });
+      };
+      if (sources_use_cte(sources_use_cte, st.Sources())) {
+        return true;
       }
       for (const auto& br : st.UnionAll()) {
         if (br && self(self, *br)) {
@@ -13318,7 +13344,12 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
         !stmt_expr_uses_cte(stmt_expr_uses_cte, candidate)) {
       unordered_set<string> site_aliases;
       const auto names_cte = [&](auto& self, const SelSrc& s) -> bool {
+        unordered_map<string, size_t> refs;
+        if (s.query) {
+          sr::CountCteReferencesInStatement(*s.query, cte_names, &refs);
+        }
         return cte_names.contains(s.table) ||
+               rg::any_of(refs, [](const auto& kv) { return kv.second > 0; }) ||
                rg::any_of(s.nested_sources,
                           [&](const SelSrc& ns) { return self(self, ns); });
       };
@@ -13528,52 +13559,58 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
   }
   if (sel.WithQueries().empty() && !HasSetOps(sel) && !for_update &&
       database_ != nullptr) {
-    bool aliased_any = false;
-    vector<SelSrc> named_srcs = sel.Sources();
-    for (size_t si = 0; si < named_srcs.size(); ++si) {
-      if (named_srcs[si].query && named_srcs[si].alias.empty() &&
-          named_srcs[si].table.empty() && !named_srcs[si].unnest &&
-          !named_srcs[si].is_lateral) {
-        named_srcs[si].alias = "__tinylamb_derived_" + to_string(si);
-        aliased_any = true;
+    const auto name_derived = [](auto& self, const string& prefix,
+                                 vector<SelSrc>* srcs) -> bool {
+      bool named_any = false;
+      for (size_t si = 0; si < srcs->size(); ++si) {
+        SelSrc& s = (*srcs)[si];
+        const string name = prefix + to_string(si);
+        if (s.query && s.alias.empty() && s.table.empty() && !s.unnest &&
+            !s.is_lateral) {
+          s.alias = name;
+          named_any = true;
+        }
+        named_any |= self(self, name + "_", &s.nested_sources);
       }
-    }
-    if (aliased_any) {
-      sel.SetSources(std::move(named_srcs));
-    }
-    vector<SelSrc> sampled_srcs = sel.Sources();
-    bool cleared_derived_sample = false;
-    for (SelSrc& s : sampled_srcs) {
-      if (!s.query || s.alias.empty() || !s.table.empty() || s.unnest ||
-          s.is_lateral || s.from_nested_join ||
-          derived_plans.contains(s.alias)) {
-        continue;
-      }
-      SqlEngine derived_engine(*database_);
-      derived_engine.allow_snapshot_proof_scans_ = allow_snapshot_proof_scans_;
-      derived_engine.ce_feedback_ = ce_feedback_;
-      derived_engine.inherited_shared_ctes_ = inherited_shared_ctes_;
-      Plan inner_plan;
-      if (!derived_engine
-               .BuildSelectPlan(ctx, make_unique<SelStmt>(*s.query),
-                                &inner_plan)
-               .ok() ||
-          !inner_plan || inner_plan->GetSchema().ColumnCount() == 0) {
-        continue;
-      }
-      if (s.sample.has_value()) {
-        inner_plan = make_shared<SamplePlan>(std::move(inner_plan), *s.sample);
-        s.sample.reset();
-        cleared_derived_sample = true;
-      }
-      const Schema& sc = inner_plan->GetSchema();
-      if (sc.ColumnCount() > 0) {
+      return named_any;
+    };
+    const auto plan_derived = [&](auto& self, vector<SelSrc>* srcs) -> bool {
+      bool changed = false;
+      for (SelSrc& s : *srcs) {
+        changed |= self(self, &s.nested_sources);
+        if (!s.query || s.alias.empty() || !s.table.empty() || s.unnest ||
+            s.is_lateral || derived_plans.contains(s.alias)) {
+          continue;
+        }
+        SqlEngine derived_engine(*database_);
+        derived_engine.allow_snapshot_proof_scans_ =
+            allow_snapshot_proof_scans_;
+        derived_engine.ce_feedback_ = ce_feedback_;
+        derived_engine.inherited_shared_ctes_ = inherited_shared_ctes_;
+        Plan inner_plan;
+        if (!derived_engine
+                 .BuildSelectPlan(ctx, make_unique<SelStmt>(*s.query),
+                                  &inner_plan)
+                 .ok() ||
+            !inner_plan || inner_plan->GetSchema().ColumnCount() == 0) {
+          continue;
+        }
+        if (s.sample.has_value()) {
+          inner_plan =
+              make_shared<SamplePlan>(std::move(inner_plan), *s.sample);
+          s.sample.reset();
+          changed = true;
+        }
         derived_plans.emplace(s.alias, make_shared<RelationRenamePlan>(
                                            std::move(inner_plan), s.alias, ""));
       }
-    }
-    if (cleared_derived_sample) {
-      sel.SetSources(std::move(sampled_srcs));
+      return changed;
+    };
+    vector<SelSrc> planned_srcs = sel.Sources();
+    const bool named_any =
+        name_derived(name_derived, "__tinylamb_derived_", &planned_srcs);
+    if (plan_derived(plan_derived, &planned_srcs) || named_any) {
+      sel.SetSources(std::move(planned_srcs));
     }
     // Lift uncorrelated UNNEST sources with outer/USING joins into derived
     // UnnestPlan nodes so Cascades + USING rewrite handles LEFT/RIGHT/FULL
@@ -13878,9 +13915,6 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
             return false;
           }
           continue;
-        }
-        if (s.from_nested_join) {
-          return false;
         }
         if (!s.join_condition || !IsOuterJoinType(s.join_type)) {
           continue;
@@ -14386,7 +14420,8 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
         cte_scalars.insert(AsciiToLower(cte_name));
       }
     }
-    for (const SelSrc& src : sel.Sources()) {
+    for (const SelSrc* leaf : LeafSources(sel)) {
+      const SelSrc& src = *leaf;
       const string rel = SourceEffectiveName(src);
       if (rel.empty()) {
         continue;
@@ -14452,6 +14487,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
   // Expand "*" here so visible_columns matches the expanded output width.
   {
     vector<NamedExpr> expanded;
+    const vector<const SelSrc*> leaves = LeafSources(sel);
     bool has_star = false;
     string unknown_star_qualifier;
     for (const NamedExpr& item : query.select_) {
@@ -14479,11 +14515,9 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
             column.schema != physical) {
           continue;
         }
-        const auto src_it = rg::find_if(sel.Sources(), [&](const SelSrc& s) {
-          return s.alias == relation;
-        });
-        const SelSrc* matched_src =
-            src_it != sel.Sources().end() ? &*src_it : nullptr;
+        const auto src_it = rg::find_if(
+            leaves, [&](const SelSrc* s) { return s->alias == relation; });
+        const SelSrc* matched_src = src_it != leaves.end() ? *src_it : nullptr;
         const TableSampleSpec* sample_spec =
             (matched_src != nullptr) && matched_src->sample
                 ? &*matched_src->sample
