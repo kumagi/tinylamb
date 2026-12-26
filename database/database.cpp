@@ -4474,7 +4474,7 @@ Status Database::UpdateStatisticsInternal(TransactionContext& ctx,
   int64_t persisted_analyzed_at_ms = ts.AnalyzedAtMs();
   if (bump_same_ms_analyzed_at && prev_analyzed_at_ms > 0 &&
       persisted_analyzed_at_ms > 0 &&
-      persisted_analyzed_at_ms == prev_analyzed_at_ms) {
+      persisted_analyzed_at_ms <= prev_analyzed_at_ms) {
     persisted_analyzed_at_ms = prev_analyzed_at_ms + 1;
   }
   std::optional<TableStatistics> bumped_ts;
@@ -5990,6 +5990,7 @@ Status Database::RunAutoAnalyzeTableWithPolicy(
   const std::string key = AsciiToLower(table_name);
   uint64_t expected_gen = 0;
   uint64_t snapshot_mutations = 0;
+  uint64_t snapshot_del_mutations = 0;
   uint64_t run_token = 0;
   uint32_t prior_timeouts = 0;
   {
@@ -6015,9 +6016,9 @@ Status Database::RunAutoAnalyzeTableWithPolicy(
     it->second.last_attempt_seq = ++next_auto_analyze_attempt_seq_;
     expected_gen = it->second.analyze_generation;
     snapshot_mutations = it->second.committed_mutations;
+    snapshot_del_mutations = it->second.committed_deleted_mutations;
     prior_timeouts = it->second.consecutive_timeouts;
   }
-  const uint64_t snapshot_del_mutations = TablePendingDeletedMutations(key);
   ScopeExit clear_inflight([&] {
     {
       std::scoped_lock lock(stats_freshness_mu_);

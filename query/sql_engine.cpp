@@ -990,8 +990,9 @@ class PlanCacheOorTracker {
       }
       entry.table_oor_mods.emplace_back(tbl, oor, base_rows);
     }
+    const string scoped_key = ScopedKey(catalog_instance_id, key);
     std::scoped_lock lock(mu_);
-    if (auto it = index_.find(key); it != index_.end()) {
+    if (auto it = index_.find(scoped_key); it != index_.end()) {
       it->second->second = std::move(entry);
       lru_.splice(lru_.begin(), lru_, it->second);
       return;
@@ -1000,7 +1001,7 @@ class PlanCacheOorTracker {
       index_.erase(lru_.back().first);
       lru_.pop_back();
     }
-    lru_.emplace_front(key, std::move(entry));
+    lru_.emplace_front(scoped_key, std::move(entry));
     index_[lru_.front().first] = lru_.begin();
   }
 
@@ -1009,10 +1010,11 @@ class PlanCacheOorTracker {
     if (database == nullptr || key.empty()) {
       return true;
     }
+    const string scoped_key = ScopedKey(catalog_instance_id, key);
     Entry snap;
     {
       std::scoped_lock lock(mu_);
-      auto it = index_.find(key);
+      auto it = index_.find(scoped_key);
       if (it == index_.end()) {
         return true;
       }
@@ -1048,15 +1050,22 @@ class PlanCacheOorTracker {
     return true;
   }
 
-  void Erase(const string& key) {
+  void Erase(const string& key, uint64_t catalog_instance_id) {
+    const string scoped_key = ScopedKey(catalog_instance_id, key);
     std::scoped_lock lock(mu_);
-    if (auto it = index_.find(key); it != index_.end()) {
+    if (auto it = index_.find(scoped_key); it != index_.end()) {
       lru_.erase(it->second);
       index_.erase(it);
     }
   }
 
  private:
+  static string ScopedKey(uint64_t catalog_instance_id, const string& key) {
+    string out = std::to_string(catalog_instance_id);
+    out.push_back('\x1f');
+    out.append(key);
+    return out;
+  }
   struct Entry {
     const Database* database{nullptr};
     uint64_t catalog_instance_id{0};
@@ -1112,10 +1121,12 @@ void StoreCompiledPlanWithPsp(
           const string bfp = PlanCacheKeyWithPspBucket(fingerprint, b);
           ForgetThreadCompiledPlan(bfp, opt_bits, mem);
           PlanCacheOorTracker::Instance().Erase(
-              PlanCacheKeyWithSettings(bfp, opt_bits, mem));
+              PlanCacheKeyWithSettings(bfp, opt_bits, mem),
+              meta->catalog_instance_id);
         }
         psp_reg.Erase(meta_key);
-        PlanCacheOorTracker::Instance().Erase(meta_key);
+        PlanCacheOorTracker::Instance().Erase(meta_key,
+                                              meta->catalog_instance_id);
         meta = nullptr;
       }
       vector<PspPredicateInfo> psp_preds =
@@ -1141,7 +1152,7 @@ void StoreCompiledPlanWithPsp(
         const string efp = PlanCacheKeyWithPspBucket(fingerprint, *evicted);
         ForgetThreadCompiledPlan(efp, opt_bits, mem);
         PlanCacheOorTracker::Instance().Erase(
-            PlanCacheKeyWithSettings(efp, opt_bits, mem));
+            PlanCacheKeyWithSettings(efp, opt_bits, mem), fill_catalog_id);
       }
       store_fp = PlanCacheKeyWithPspBucket(fingerprint, *psp_bucket);
     }
@@ -15108,10 +15119,12 @@ optional<Executor> SqlEngine::ServeFromPlanCache(
           const string bfp = PlanCacheKeyWithPspBucket(fingerprint, b);
           ForgetThreadCompiledPlan(bfp, opt_bits, mem);
           PlanCacheOorTracker::Instance().Erase(
-              PlanCacheKeyWithSettings(bfp, opt_bits, mem));
+              PlanCacheKeyWithSettings(bfp, opt_bits, mem),
+              psp_meta->catalog_instance_id);
         }
         psp_reg.Erase(meta_key);
-        PlanCacheOorTracker::Instance().Erase(meta_key);
+        PlanCacheOorTracker::Instance().Erase(meta_key,
+                                              psp_meta->catalog_instance_id);
         psp_meta = nullptr;
         Bump(PlanCacheStats().epoch_invalidations);
       } else {
@@ -15138,7 +15151,8 @@ optional<Executor> SqlEngine::ServeFromPlanCache(
   const string oor_key = PlanCacheKeyWithSettings(effective_fp, opt_bits, mem);
   const auto evict = [&] {
     ForgetThreadCompiledPlan(effective_fp, opt_bits, mem);
-    PlanCacheOorTracker::Instance().Erase(oor_key);
+    PlanCacheOorTracker::Instance().Erase(oor_key,
+                                          compiled->catalog_instance_id);
     if (from_global_cache) {
       PreparedPlanCache::Instance().Erase(effective_fp, opt_bits, mem);
     }
