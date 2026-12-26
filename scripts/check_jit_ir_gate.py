@@ -2483,12 +2483,12 @@ def evaluate_gate(
             f"[{label}] hot_loop_invariant_reloads={inv_reloads} "
             f"(must be 0 at {gate})"
         )
-      if require_group_agg_no_inv_reload:
+      if g >= 5 or require_group_agg_no_inv_reload:
         ga_inv_reloads = int(t.get("hot_loop_invariant_reloads_group_agg", 0))
         if ga_inv_reloads > 0:
           failures.append(
               f"[{label}] hot_loop_invariant_reloads_group_agg={ga_inv_reloads} "
-              f"(must be 0 with --require-group-agg-no-inv-reload at {gate})"
+              f"(must be 0 at {gate})"
           )
       nn_memset = int(t.get("not_null_memset_count", 0))
       if nn_memset > 0:
@@ -3172,7 +3172,7 @@ def main(argv: list[str] | None = None) -> int:
       "--require-group-agg-no-inv-reload",
       action="store_true",
       help="Require hot_loop_invariant_reloads_group_agg == 0 at G1+ "
-      "(Wave 8 L-P1-3 readiness; flip on by default once L-P1-3 lands).",
+      "(enforced by default at G5; retained as a no-op alias at G5).",
   )
   parser.add_argument(
       "--explain-log",

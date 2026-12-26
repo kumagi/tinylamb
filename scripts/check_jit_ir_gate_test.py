@@ -2097,10 +2097,19 @@ ga.loop.b:
     c["obj_files_parsed"] = 1
     c["totals"]["vpcompress"] = 1
 
-    f_default, _ = jg.evaluate_gate(
+    f_default_g5, _ = jg.evaluate_gate(
         "G5", {"sql": c}, me_ok, allow_missing_stats=True)
-    f_req, _ = jg.evaluate_gate(
+    f_req_g5, _ = jg.evaluate_gate(
         "G5",
+        {"sql": c},
+        me_ok,
+        allow_missing_stats=True,
+        require_group_agg_no_inv_reload=True,
+    )
+    f_default_g1, _ = jg.evaluate_gate(
+        "G1", {"sql": c}, me_ok, allow_missing_stats=True)
+    f_req_g1, _ = jg.evaluate_gate(
+        "G1",
         {"sql": c},
         me_ok,
         allow_missing_stats=True,
@@ -2117,8 +2126,10 @@ ga.loop.b:
     self.assertEqual(c["totals"]["hot_loop_invariant_reloads_stage"], 0)
     self.assertEqual(c["totals"]["hot_loop_invariant_reloads_group_agg"], 1)
     self.assertEqual(c["totals"]["hot_loop_invariant_reloads"], 1)
-    self.assertFalse(any("hot_loop_invariant_reloads_group_agg" in e for e in f_default))
-    self.assertTrue(any("hot_loop_invariant_reloads_group_agg=1" in e for e in f_req))
+    self.assertTrue(any("hot_loop_invariant_reloads_group_agg=1" in e for e in f_default_g5))
+    self.assertTrue(any("hot_loop_invariant_reloads_group_agg=1" in e for e in f_req_g5))
+    self.assertFalse(any("hot_loop_invariant_reloads_group_agg" in e for e in f_default_g1))
+    self.assertTrue(any("hot_loop_invariant_reloads_group_agg=1" in e for e in f_req_g1))
     self.assertFalse(any("hot_loop_invariant_reloads_group_agg" in e for e in f_g0))
 
 
