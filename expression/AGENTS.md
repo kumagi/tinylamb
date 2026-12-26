@@ -47,9 +47,33 @@ after clearing null-supplying columns via `Column::Projected`.
   `StageEvalEnabled()` / `SetStageEvalDisabledForProcess()` (controlled by
   `TINYLAMB_JIT_TIER=ast`, case-insensitive, participating in
   `query/plan_cache.hpp` bit 8).
-- `jit.{hpp,cpp}` — optional LLVM ORC (`TINYLAMB_HAS_LLVM`, **LLVM ≥ 21**;
+- `jit.hpp`, `jit_runtime.hpp`, `jit_internal.hpp`, and `jit*.cpp` — optional
+  LLVM ORC (`TINYLAMB_HAS_LLVM`, **LLVM ≥ 21**;
   `CMakeLists.txt` rejects `LLVM_VERSION_MAJOR < 21` and `jit_runtime.hpp`
   enforces `#error`, isolating only `LLVM_VERSION_MAJOR >= 23` differences).
+  The implementation is split into responsibility-based translation units
+  sharing private declarations/helpers in `jit_internal.hpp` (both LLVM-ON and
+  LLVM-OFF build cleanly):
+  - `jit.cpp` — public facade, stage dispatch (`RunStage`, `RunReduceStage`,
+    `CompileStage`), singleflight slot scheduling (`EnsureCompiledSlot`,
+    `TryScheduleAsyncSlot`, `ChargeCompiledHandle`), and LLVM-OFF fallbacks.
+  - `jit_core.cpp` — ORC JIT engine, `CompilerPool`, tiered `M5` pass
+    pipelines (Tier A/B/D), `JitCacheRegistry`, stats, and module dumping.
+  - `jit_helpers.cpp` — shared IR/lane/numeric/hash/alias/descriptor helpers
+    (`EmitRegion`, `EmitRegionOp`, `EmitUnarySsa`, `EmitBinarySsa`,
+    `EmitNumericBuiltin`, `EmitLaneLoad`/`EmitLaneNulls`, `EmitAppendPair`,
+    `EmitIsFiniteBits`, `DisjointTags`/`TagDisjointMemOps`, `OpenDescFn`).
+  - `jit_scalar.cpp` — `CodegenBuilder::EmitStage` (scalar, SIMD, packed,
+    reduce, and fused star-join/grouped-agg stage lowering).
+  - `jit_agg.cpp` — grouped-aggregate SoA/record emission (`AggRecordIr`,
+    `AggColumnsIr`, `EmitGroupedAggSoa`, `EmitGroupedAggStage`) and dispatch.
+  - `jit_probe.cpp` — `JitHtProbeStage` (`EmitHtProbeStage`, `EmitHtLookup*`,
+    `HtTupleCommonDesc`, `KeyWriter`) and composite/star-join probe dispatch.
+  - `jit_encoded.cpp` — `JitEncodedStage` and `JitEncodedCodecStage`
+    (FastLanes/Dict/ForBp/Rle codecs, `LookupOrCompileEncodedStage`).
+  - `jit_window_sort.cpp` — `JitWindowStage` (`EmitWindowKernel`,
+    `EvalWindowScanCommon`, outlined `ws.{dbl,daba}.step` bounded DABA helper)
+    and K15 sort/Top-N stage kernels (`SortKeySink`, `EmitSortKey`).
   **Canonical JIT scope (Q7=A, `docs/ir/77-optimization-rules.md`)**:
   per-operator and query-shape-specific JIT kernels are **prohibited**; all JIT
   compilation converges on a **single unified `StageProgram` (18 first-class op
@@ -93,12 +117,18 @@ after clearing null-supplying columns via `Column::Projected`.
   `JitBranchlessProgram` / `BranchlessCache` / `TINYLAMB_DISABLE_FAST_COMPOSE`
   are already retired, and `JitBatchKernel` in `jit_batch.hpp` is a thin C++
   control loop with no LLVM codegen.
-  - **`EmitRegion` walker (P1-1)**: `CodegenBuilder::EmitRegion(width, …, stage,
-    op_begin, op_end, …, RegionHooks)` emits one `[op_begin, op_end)` slice of a
-    `StageProgram` as a loop of `width`-lane groups; `EmitRegionOp` is its only
-    (exhaustive) op switch, and an emitter supplies physical access through
-    `RegionHooks` (`read`/`filter`/`project`/`hash`/`ht_probe`/`agg_update`/
-    `out_store`/`barrier`). Every loop goes through `EmitLoopRegion(width, …)`,
+  - **`EmitRegion` walker & `RegionValueEnv` (P1-1 / L-P1-4)**:
+    `CodegenBuilder::EmitRegion(width, …, stage, op_begin, op_end, …,
+    RegionHooks)` emits one `[op_begin, op_end)` slice of a `StageProgram` as a
+    loop of `width`-lane groups over a shared `RegionValueEnv` carrying
+    `width`, `lane`, `row`, `state`, `keys`, `key_null_mask`, `hash`,
+    `group_ptr`, `gid`, `row_for_src`, `cont_bb`, and `bail_bb`.
+    `EmitRegionOp` is its only (exhaustive) op switch, and an emitter supplies
+    physical access through `RegionHooks` (with `NoRegionBegin` /
+    `NoRegionOp` / `DefaultRegionEnd` defaults) covering `read` (`kDecode` /
+    `kScanCol`), `filter`, `project`, `key_pack`, `key_norm`, `hash`,
+    `ht_probe`, `ht_upsert_hit`, `ht_insert_build`, `topn_fence`, `agg_update`,
+    `agg_finalize`, `out_store`, and `barrier`. Every loop goes through `EmitLoopRegion(width, …)`,
     `EmitTiledLoopRegion` (tiles of a planned region) or
     `EmitWord64LoopRegion` (one NULL word per step) — never hand-write a loop or
     a separate scalar tail: call the same body with `width == 1`. Lane helpers
