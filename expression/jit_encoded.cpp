@@ -96,6 +96,14 @@ void BuildEncodedGuardKey(const LambScalar& program, bool is_filter,
   guard_bits->clear();
   *wp_all_unchecked = false;
   if (guards == nullptr || tier == JitCompileTier::kTierD) return;
+  const bool has_nn = std::ranges::any_of(
+      guards->not_null, [](const auto& g) noexcept { return g.value; });
+  const bool has_bc = std::ranges::any_of(
+      guards->bool_canonical, [](const auto& g) noexcept { return g.value; });
+  const bool has_zm = std::ranges::any_of(
+      guards->zone_maps,
+      [](const auto& g) noexcept { return g.value != nullptr; });
+  if (!has_nn && !has_bc && !has_zm && guards->frame_literals.empty()) return;
   const StageWpGuard wp = ComputeStageWpGuard(program);
   const bool wp_ok = wp.covers_all_checks && wp.SatisfiedBy(*guards) &&
                      (!wp.slots.empty() || !wp.frame_slots.empty() ||
@@ -127,9 +135,10 @@ void BuildEncodedGuardKey(const LambScalar& program, bool is_filter,
     return out;
   };
   const StageOptOptions opts{.root_true_only = is_filter};
-  const string base = pack(AnalyzeLambScalar(program, opts), false);
-  string cand = pack(AnalyzeLambScalar(program, opts, *guards), wp_ok);
-  if (cand != base || wp_ok) {
+  const StageOptResult cand_res = AnalyzeLambScalar(program, opts, *guards);
+  if (!wp_ok && !has_nn && !has_bc && !cand_res.used_zone_map_guard) return;
+  string cand = pack(cand_res, wp_ok);
+  if (wp_ok || cand != pack(AnalyzeLambScalar(program, opts), false)) {
     *guard_bits = std::move(cand);
     *wp_all_unchecked = wp_ok;
   }
