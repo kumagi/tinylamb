@@ -3914,6 +3914,11 @@ CompiledPlanPtr RememberSpecializedPlan(
   for (const auto& [k, v] : ctx.stats_) {
     c->retained_stats.push_back(v);
   }
+  if (database != nullptr && !c->table_stats_epochs.empty()) {
+    SqlEngine::RecordPlanCacheOorBaseline(
+        PlanCacheKeyWithSettings(fingerprint, c->opt_bits, c->memory_settings),
+        database, c->catalog_instance_id, epoch, c->table_stats_epochs, ctx);
+  }
   StoreThreadCompiledPlan(fingerprint, c);
   return c;
 }

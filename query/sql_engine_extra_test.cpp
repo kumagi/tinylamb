@@ -11288,6 +11288,42 @@ TEST_F(SqlEngineExtraTest, PlanCacheInvalidatesOnLargeOorDmlWithoutThrashing) {
   EXPECT_GT(PlanCacheStats().epoch_invalidations.load(), inv_before);
 }
 
+TEST_F(SqlEngineExtraTest, DmlPlanCacheInvalidatesOnLargeOorInsert) {
+  {
+    auto ctx = database_->BeginContext();
+    RunSql(&*engine_, &ctx,
+           "CREATE TABLE dml_oor_t (id INT64 PRIMARY KEY, k INT64, v INT64)");
+    std::string vals;
+    for (int i = 1; i <= 1000; ++i) {
+      if (i > 1) vals += ", ";
+      vals += "(" + std::to_string(i) + ", " + std::to_string(i) + ", 0)";
+    }
+    RunSql(&*engine_, &ctx, "INSERT INTO dml_oor_t VALUES " + vals);
+    RunSql(&*engine_, &ctx, "ANALYZE dml_oor_t");
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+  const auto run_dml = [&](const std::string& sql) {
+    auto ctx = database_->BeginContext();
+    RunSql(&*engine_, &ctx, sql);
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  };
+  run_dml("UPDATE dml_oor_t SET v = 1 WHERE k >= 50000");
+  run_dml("DELETE FROM dml_oor_t WHERE k >= 60000");
+  const uint64_t inv_before = PlanCacheStats().epoch_invalidations.load();
+
+  database_->RecordTableDmlCommitted("dml_oor_t", 500, /*is_delete=*/true);
+  run_dml("UPDATE dml_oor_t SET v = 2 WHERE k >= 50000");
+  run_dml("DELETE FROM dml_oor_t WHERE k >= 60000");
+  EXPECT_EQ(PlanCacheStats().epoch_invalidations.load(), inv_before);
+
+  database_->RecordTableDmlCommitted("dml_oor_t", 1000, /*is_delete=*/false);
+  run_dml("UPDATE dml_oor_t SET v = 3 WHERE k >= 50000");
+  const uint64_t inv_after_upd = PlanCacheStats().epoch_invalidations.load();
+  EXPECT_GT(inv_after_upd, inv_before);
+  run_dml("DELETE FROM dml_oor_t WHERE k >= 60000");
+  EXPECT_GT(PlanCacheStats().epoch_invalidations.load(), inv_after_upd);
+}
+
 TEST_F(SqlEngineExtraTest,
        SetOperationMergesOpenClippedBucketsAndUnclampedDistScale) {
   {
