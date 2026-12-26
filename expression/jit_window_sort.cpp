@@ -2064,7 +2064,14 @@ bool CodegenBuilder::EmitWindowKernel(JitWindowStage::Kernel kernel,
       LFn* step_fn = u.CreateFn(step_ret_ty, {u.ptr, u.ptr, u.i64, u.i64},
                                 is_dbl_scan ? "ws.dbl.step" : "ws.daba.step");
       step_fn->setLinkage(llvm::GlobalValue::InternalLinkage);
-      step_fn->setCallingConv(llvm::CallingConv::Fast);
+      const llvm::CallingConv::ID step_cc =
+#if defined(__clang__) && (defined(__x86_64__) || defined(__aarch64__))
+          tier != JitCompileTier::kTierD ? llvm::CallingConv::PreserveMost
+                                         : llvm::CallingConv::Fast;
+#else
+          llvm::CallingConv::Fast;
+#endif
+      step_fn->setCallingConv(step_cc);
       step_fn->addFnAttr(Attr::NoInline);
       step_fn->addFnAttr(Attr::NoUnwind);
       step_fn->addFnAttr(Attr::WillReturn);
@@ -2247,7 +2254,7 @@ bool CodegenBuilder::EmitWindowKernel(JitWindowStage::Kernel kernel,
             CBr(u, u.Ult(wlo, whi), b_act, b_j);
             SetIP(u, b_act);
             auto* call = u.b.CreateCall(step_fn, {darg, st, wlo, whi});
-            call->setCallingConv(llvm::CallingConv::Fast);
+            call->setCallingConv(step_cc);
             Val* abits = Ev(u, call, 0);
             Val* atag = Ev(u, call, 1);
             require(u.Ne(atag, u.I64(0)));
