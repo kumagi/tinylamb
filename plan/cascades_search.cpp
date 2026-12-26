@@ -58,6 +58,7 @@
 #include "plan/index_only_scan_plan.hpp"
 #include "plan/index_scan_plan.hpp"
 #include "plan/join_ce.hpp"
+#include "plan/late_materialization_join_plan.hpp"
 #include "plan/limit_plan.hpp"
 #include "plan/merge_join_plan.hpp"
 #include "plan/order_util.hpp"
@@ -7847,88 +7848,356 @@ std::optional<plan_ir::ColumnId> ResolveOrderColumnId(
   return std::nullopt;
 }
 
+namespace {
+
+bool HasUniqueBareName(const Schema& sc, size_t idx,
+                       std::string_view name) noexcept {
+  for (size_t j = 0; j < sc.ColumnCount(); ++j) {
+    if (j != idx && IdentifierEquals(sc.GetColumn(j).Name().name, name)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+constexpr int kColLookupMiss = -1;
+constexpr int kColLookupAmbiguous = -2;
+
+// Lookup `col` over `sc[begin, end)` (treating `rel_name` as the side's owning
+// relation if non-empty). When `allow_bare_fallback` is true and `col.schema`
+// is non-empty, an unqualified column matches only if `rel_name` is empty or
+// matches `col.schema`. Returns unique offset, `kColLookupMiss`, or
+// `kColLookupAmbiguous`.
+int LookupRangeOffset(const Schema& sc, size_t begin, size_t end,
+                      std::string_view rel_name, const Col& col,
+                      bool allow_bare_fallback) noexcept {
+  end = std::min(end, static_cast<size_t>(sc.ColumnCount()));
+  if (begin >= end) {
+    return kColLookupMiss;
+  }
+  if (!col.schema.empty() && !rel_name.empty() &&
+      !IdentifierEquals(rel_name, col.schema)) {
+    return kColLookupMiss;
+  }
+  int found = kColLookupMiss;
+  for (size_t i = begin; i < end; ++i) {
+    const Col& cn = sc.GetColumn(i).Name();
+    if (!IdentifierEquals(cn.name, col.name)) {
+      continue;
+    }
+    const bool matches = col.schema.empty() ||
+                         IdentifierEquals(cn.schema, col.schema) ||
+                         (allow_bare_fallback && cn.schema.empty());
+    if (!matches) {
+      continue;
+    }
+    if (found >= 0) {
+      return kColLookupAmbiguous;
+    }
+    found = static_cast<int>(i);
+  }
+  return found;
+}
+
+int LookupUnambiguousOffset(const Schema& sc, const Col& col) {
+  int off = LookupRangeOffset(sc, 0, sc.ColumnCount(), sc.Name(), col, false);
+  if (off == kColLookupMiss && !col.schema.empty()) {
+    off = LookupRangeOffset(sc, 0, sc.ColumnCount(), sc.Name(), col, true);
+  }
+  if (off < 0 || static_cast<size_t>(off) >= sc.ColumnCount()) {
+    return -1;
+  }
+  const size_t uoff = static_cast<size_t>(off);
+  const Col out_col = sc.GetColumn(uoff).Name();
+  if (sc.Offset(out_col) != off || !HasUniqueBareName(sc, uoff, out_col.name)) {
+    return -1;
+  }
+  return off;
+}
+
+bool PlanPreservesColumnIdentityRec(  // NOLINT(misc-no-recursion)
+    const Memo& memo, const Group& grp, const PlanBase& plan,
+    const Col& col_name, plan_ir::ColumnId req_cid,
+    std::optional<std::string_view> rel_hint, size_t depth) {
+  if (depth >= 64) {
+    return false;
+  }
+  const auto leaf_matches = [&]() {
+    const auto cid = ResolveOrderColumnId(memo, grp, col_name,
+                                          plan.GetSchema().Name(), rel_hint);
+    return cid.has_value() && *cid == req_cid;
+  };
+  const auto recurse_single = [&](const PlanBase* child, const Col& next_col,
+                                  std::optional<std::string_view> next_hint) {
+    return child != nullptr &&
+           PlanPreservesColumnIdentityRec(memo, grp, *child, next_col, req_cid,
+                                          next_hint, depth + 1);
+  };
+  const auto recurse_single_child = [&](const PlanBase& node) {
+    const auto ch = node.PlanChildren();
+    return ch.size() == 1 && recurse_single(ch[0], col_name, rel_hint);
+  };
+  const auto recurse_extending = [&](const PlanBase* child) {
+    if (child == nullptr) {
+      return false;
+    }
+    const int off = LookupUnambiguousOffset(plan.GetSchema(), col_name);
+    if (off < 0 ||
+        static_cast<size_t>(off) >= child->GetSchema().ColumnCount()) {
+      return false;
+    }
+    return recurse_single(child, col_name, rel_hint);
+  };
+  // Returns 0 if `col_name` uniquely belongs to left, 1 for right, -1
+  // otherwise.
+  const auto pick_two_sided = [&](const Schema& lsc, size_t lb, size_t le,
+                                  std::string_view lrel, const Schema& rsc,
+                                  size_t rb, size_t re,
+                                  std::string_view rrel) -> int {
+    int lo = LookupRangeOffset(lsc, lb, le, lrel, col_name, false);
+    int ro = LookupRangeOffset(rsc, rb, re, rrel, col_name, false);
+    if (lo == kColLookupAmbiguous || ro == kColLookupAmbiguous) {
+      return -1;
+    }
+    if (lo == kColLookupMiss && ro == kColLookupMiss &&
+        !col_name.schema.empty()) {
+      lo = LookupRangeOffset(lsc, lb, le, lrel, col_name, true);
+      ro = LookupRangeOffset(rsc, rb, re, rrel, col_name, true);
+      if (lo == kColLookupAmbiguous || ro == kColLookupAmbiguous) {
+        return -1;
+      }
+    }
+    if ((lo >= 0 && ro >= 0) || (lo < 0 && ro < 0)) {
+      return -1;
+    }
+    return lo >= 0 ? 0 : 1;
+  };
+  const auto recurse_binary_join = [&](const PlanBase* left,
+                                       const PlanBase* right) {
+    if (left == nullptr) {
+      return false;
+    }
+    if (right == nullptr) {
+      return recurse_single(left, col_name, std::nullopt);
+    }
+    const Schema& lsc = left->GetSchema();
+    const Schema& rsc = right->GetSchema();
+    const int side = pick_two_sided(lsc, 0, lsc.ColumnCount(), lsc.Name(), rsc,
+                                    0, rsc.ColumnCount(), rsc.Name());
+    if (side < 0) {
+      return false;
+    }
+    return side == 0 ? recurse_single(left, col_name, std::nullopt)
+                     : recurse_single(right, col_name, std::nullopt);
+  };
+
+  switch (plan.NodeKind()) {
+    case PlanKind::kEmpty:
+      return true;
+    case PlanKind::kFullScan:
+    case PlanKind::kIndexScan:
+    case PlanKind::kIndexOnlyScan:
+    case PlanKind::kBitmapScan:
+    case PlanKind::kMultiIndexCoveringScan:
+    case PlanKind::kVectorSearch:
+    case PlanKind::kMinMaxIndex:
+    case PlanKind::kValues:
+    case PlanKind::kDummyScan:
+    case PlanKind::kSkipScanDistinct:
+      return leaf_matches();
+    case PlanKind::kProjection: {
+      const auto& pr = static_cast<const ProjectionPlan&>(plan);
+      const Schema& psc = pr.GetSchema();
+      const auto& cols = pr.Columns();
+      const int off = LookupUnambiguousOffset(psc, col_name);
+      if (off < 0 || static_cast<size_t>(off) >= cols.size()) {
+        return false;
+      }
+      const size_t uoff = static_cast<size_t>(off);
+      if (!IsCol(cols[uoff].expression) || !pr.GetSource()) {
+        return false;
+      }
+      const Col src_col = ColOf(cols[uoff].expression);
+      const auto src_id = ResolveOrderColumnId(
+          memo, grp, src_col, pr.GetSource()->GetSchema().Name(), rel_hint);
+      if (!src_id.has_value() || *src_id != req_cid) {
+        return false;
+      }
+      return recurse_single(pr.GetSource().get(), src_col, rel_hint);
+    }
+    case PlanKind::kSelection:
+      return recurse_single(static_cast<const SelectionPlan&>(plan).Src().get(),
+                            col_name, rel_hint);
+    case PlanKind::kLimit:
+      return recurse_single(static_cast<const LimitPlan&>(plan).Src().get(),
+                            col_name, rel_hint);
+    case PlanKind::kSort:
+      return recurse_single(static_cast<const SortPlan&>(plan).Child().get(),
+                            col_name, rel_hint);
+    case PlanKind::kIncrementalSort:
+      return recurse_single(
+          static_cast<const IncrementalSortPlan&>(plan).Child().get(), col_name,
+          rel_hint);
+    case PlanKind::kTopN:
+      return recurse_single(static_cast<const TopNPlan&>(plan).Child().get(),
+                            col_name, rel_hint);
+    case PlanKind::kSortDistinct:
+      return recurse_single(
+          static_cast<const SortDistinctPlan&>(plan).Child().get(), col_name,
+          rel_hint);
+    case PlanKind::kSample:
+      return recurse_single(static_cast<const SamplePlan&>(plan).Child().get(),
+                            col_name, rel_hint);
+    case PlanKind::kDistinct:
+      return recurse_single_child(plan);
+    case PlanKind::kWindow:
+      return recurse_extending(
+          static_cast<const WindowPlan&>(plan).GetSource().get());
+    case PlanKind::kUnnest: {
+      const auto ch = plan.PlanChildren();
+      return ch.size() == 1 && recurse_extending(ch[0]);
+    }
+    case PlanKind::kRelationRename: {
+      const auto& rr = static_cast<const RelationRenamePlan&>(plan);
+      if (rr.IsSharedCte()) {
+        return true;
+      }
+      return recurse_single(rr.GetSource().get(), col_name, rr.RelationName());
+    }
+    case PlanKind::kAggregation: {
+      const auto& agg = static_cast<const AggregationPlan&>(plan);
+      const int off = LookupUnambiguousOffset(agg.GetSchema(), col_name);
+      const auto& gks = agg.GroupKeys();
+      const auto ch = agg.PlanChildren();
+      if (off < 0 || static_cast<size_t>(off) >= gks.size() || ch.size() != 1 ||
+          ch[0] == nullptr) {
+        return false;
+      }
+      const Expr& gk_expr = gks[static_cast<size_t>(off)].expression;
+      if (!IsCol(gk_expr)) {
+        return false;
+      }
+      const Col src_col = ColOf(gk_expr);
+      const auto src_id = ResolveOrderColumnId(
+          memo, grp, src_col, ch[0]->GetSchema().Name(), rel_hint);
+      if (!src_id.has_value() || *src_id != req_cid) {
+        return false;
+      }
+      return recurse_single(ch[0], src_col, rel_hint);
+    }
+    case PlanKind::kProduct: {
+      const auto& prod = static_cast<const ProductPlan&>(plan);
+      if (prod.Right() != nullptr || prod.RightTable() == nullptr) {
+        return recurse_binary_join(prod.Left().get(), prod.Right().get());
+      }
+      if (!prod.Left()) {
+        return false;
+      }
+      const Schema& lsc = prod.Left()->GetSchema();
+      const Schema& rsc = prod.RightTable()->GetSchema();
+      const int side = pick_two_sided(lsc, 0, lsc.ColumnCount(), lsc.Name(),
+                                      rsc, 0, rsc.ColumnCount(), rsc.Name());
+      if (side < 0) {
+        return false;
+      }
+      if (side == 0) {
+        return recurse_single(prod.Left().get(), col_name, std::nullopt);
+      }
+      const auto rcid =
+          ResolveOrderColumnId(memo, grp, col_name, rsc.Name(), std::nullopt);
+      return rcid.has_value() && *rcid == req_cid;
+    }
+    case PlanKind::kMergeJoin: {
+      const auto& mj = static_cast<const MergeJoinPlan&>(plan);
+      return recurse_binary_join(mj.Left().get(), mj.Right().get());
+    }
+    case PlanKind::kBandJoin: {
+      const auto& bj = static_cast<const BandJoinPlan&>(plan);
+      return recurse_binary_join(bj.Left().get(), bj.Right().get());
+    }
+    case PlanKind::kApply: {
+      const auto ch = plan.PlanChildren();
+      if (ch.empty() || ch.size() > 2) {
+        return false;
+      }
+      return recurse_binary_join(ch[0], ch.size() == 2 ? ch[1] : nullptr);
+    }
+    case PlanKind::kLateMaterializationJoin: {
+      const auto& lm = static_cast<const LateMaterializationJoinPlan&>(plan);
+      if (!lm.Left()) {
+        return false;
+      }
+      const Schema& lsc = lm.Left()->GetSchema();
+      const Schema& out_sc = lm.GetSchema();
+      const size_t lw = std::min(lsc.ColumnCount(), out_sc.ColumnCount());
+      const std::string_view rsc_name =
+          lm.RightTable() != nullptr
+              ? std::string_view(lm.RightTable()->GetSchema().Name())
+              : std::string_view{};
+      const int side =
+          pick_two_sided(lsc, 0, lsc.ColumnCount(), lsc.Name(), out_sc, lw,
+                         out_sc.ColumnCount(), rsc_name);
+      if (side < 0) {
+        return false;
+      }
+      if (side == 0) {
+        return recurse_single(lm.Left().get(), col_name, std::nullopt);
+      }
+      const auto rcid =
+          ResolveOrderColumnId(memo, grp, col_name, rsc_name, std::nullopt);
+      return rcid.has_value() && *rcid == req_cid;
+    }
+    case PlanKind::kFreeJoin: {
+      const auto& fj = static_cast<const FreeJoinPlan&>(plan);
+      const PlanBase* match = nullptr;
+      for (const FreeJoinAtom& atom : fj.Atoms()) {
+        if (!atom.input) {
+          continue;
+        }
+        const Schema& asc = atom.input->GetSchema();
+        int off = asc.Offset(col_name);
+        if (off < 0 && !col_name.schema.empty()) {
+          off = asc.Offset(Col("", col_name.name));
+        }
+        if (off >= 0) {
+          if (match != nullptr) {
+            return false;
+          }
+          match = atom.input.get();
+        }
+      }
+      return recurse_single(match, col_name, std::nullopt);
+    }
+    case PlanKind::kSetOperation: {
+      const int off = LookupUnambiguousOffset(plan.GetSchema(), col_name);
+      const auto ch = plan.PlanChildren();
+      if (off < 0 || ch.empty()) {
+        return false;
+      }
+      const size_t uoff = static_cast<size_t>(off);
+      return rg::all_of(ch, [&](const PlanBase* kid) {
+        return kid != nullptr && uoff < kid->GetSchema().ColumnCount() &&
+               recurse_single(kid, kid->GetSchema().GetColumn(uoff).Name(),
+                              std::nullopt);
+      });
+    }
+    case PlanKind::kRecursiveCte:
+    case PlanKind::kGroupBy:
+    case PlanKind::kDerivedInput:
+    case PlanKind::kOther:
+      return false;
+  }
+  return false;
+}
+
+}  // namespace
+
 bool SearchEngine::PlanPreservesColumnIdentity(
     const Memo& memo, const Group& grp, const PlanBase& plan,
     const ColumnName& col_name, plan_ir::ColumnId req_cid,
     std::optional<std::string_view> rel_hint) {
-  const PlanBase* cur = &plan;
-  Col cur_col = col_name;
-  for (size_t depth = 0; cur != nullptr && depth < 64; ++depth) {
-    switch (cur->NodeKind()) {
-      case PlanKind::kProjection: {
-        const auto& pr = static_cast<const ProjectionPlan&>(*cur);
-        const Schema& psc = pr.GetSchema();
-        const auto& cols = pr.Columns();
-        int off = psc.Offset(cur_col);
-        if (off < 0 && !cur_col.schema.empty()) {
-          off = psc.Offset(Col("", cur_col.name));
-        }
-        if (off < 0 || static_cast<size_t>(off) >= cols.size() ||
-            static_cast<size_t>(off) >= psc.ColumnCount()) {
-          return false;
-        }
-        const size_t uoff = static_cast<size_t>(off);
-        const Col out_col = psc.GetColumn(uoff).Name();
-        if (psc.Offset(out_col) != off) {
-          return false;
-        }
-        for (size_t j = 0; j < psc.ColumnCount(); ++j) {
-          if (j != uoff &&
-              IdentifierEquals(psc.GetColumn(j).Name().name, out_col.name)) {
-            return false;
-          }
-        }
-        if (!IsCol(cols[uoff].expression) || !pr.GetSource()) {
-          return false;
-        }
-        const Col src_col = ColOf(cols[uoff].expression);
-        const auto src_id = ResolveOrderColumnId(
-            memo, grp, src_col, pr.GetSource()->GetSchema().Name(), rel_hint);
-        if (!src_id.has_value() || *src_id != req_cid) {
-          return false;
-        }
-        cur_col = src_col;
-        cur = pr.GetSource().get();
-        break;
-      }
-      case PlanKind::kSelection:
-        cur = static_cast<const SelectionPlan*>(cur)->Src().get();
-        break;
-      case PlanKind::kLimit:
-        cur = static_cast<const LimitPlan*>(cur)->Src().get();
-        break;
-      case PlanKind::kSort:
-        cur = static_cast<const SortPlan*>(cur)->Child().get();
-        break;
-      case PlanKind::kIncrementalSort:
-        cur = static_cast<const IncrementalSortPlan*>(cur)->Child().get();
-        break;
-      case PlanKind::kTopN:
-        cur = static_cast<const TopNPlan*>(cur)->Child().get();
-        break;
-      case PlanKind::kSortDistinct:
-        cur = static_cast<const SortDistinctPlan*>(cur)->Child().get();
-        break;
-      case PlanKind::kSample:
-        cur = static_cast<const SamplePlan*>(cur)->Child().get();
-        break;
-      case PlanKind::kWindow:
-        cur = static_cast<const WindowPlan*>(cur)->GetSource().get();
-        break;
-      case PlanKind::kRelationRename: {
-        const auto* rr = static_cast<const RelationRenamePlan*>(cur);
-        if (rr->IsSharedCte()) {
-          return true;
-        }
-        rel_hint = rr->RelationName();
-        cur = rr->GetSource().get();
-        break;
-      }
-      default:
-        return true;
-    }
-  }
-  return false;
+  return PlanPreservesColumnIdentityRec(memo, grp, plan, col_name, req_cid,
+                                        rel_hint, 0);
 }
 
 bool ExtractProvidedOrderAtoms(  // NOLINT(misc-no-recursion)
@@ -8055,6 +8324,33 @@ bool ExtractProvidedOrderAtoms(  // NOLINT(misc-no-recursion)
       const auto& prod = static_cast<const ProductPlan&>(plan);
       return prod.PreservesLeftOrder() && prod.Left() &&
              ExtractProvidedOrderAtoms(memo, grp, *prod.Left(), out, rel_hint);
+    }
+    case PlanKind::kLateMaterializationJoin: {
+      const auto& lm = static_cast<const LateMaterializationJoinPlan&>(plan);
+      if (!lm.Left()) {
+        return false;
+      }
+      if (lm.Identity() == LateMaterializationIdentity::kRowId) {
+        return ExtractProvidedOrderAtoms(memo, grp, *lm.Left(), out, rel_hint);
+      }
+      std::vector<OrderAtom> left_ord;
+      if (!ExtractProvidedOrderAtoms(memo, grp, *lm.Left(), &left_ord,
+                                     rel_hint)) {
+        return false;
+      }
+      const auto& lkeys = lm.LeftKeys();
+      const std::string_view lsc_name = lm.Left()->GetSchema().Name();
+      const size_t n = std::min(left_ord.size(), lkeys.size());
+      for (size_t i = 0; i < n; ++i) {
+        const auto lcid =
+            ResolveOrderColumnId(memo, grp, lkeys[i], lsc_name, rel_hint);
+        if (!lcid.has_value() || left_ord[i].column != *lcid ||
+            !left_ord[i].ascending) {
+          break;
+        }
+        out->push_back(left_ord[i]);
+      }
+      return !out->empty();
     }
     case PlanKind::kFullScan: {
       const auto& fs = static_cast<const FullScanPlan&>(plan);
@@ -8274,6 +8570,10 @@ bool OrderCollationFastPathSafe(const PlanBase& plan) noexcept {
         cur = prod->Left().get();
         break;
       }
+      case PlanKind::kLateMaterializationJoin:
+        cur =
+            static_cast<const LateMaterializationJoinPlan*>(cur)->Left().get();
+        break;
       case PlanKind::kRelationRename: {
         const auto* rr = static_cast<const RelationRenamePlan*>(cur);
         if (rr->IsSharedCte()) {

@@ -24,10 +24,13 @@
 #include "plan/ir/column_id.hpp"
 #include "plan/join_ce.hpp"
 #include "plan/join_order/dphyp.hpp"
+#include "plan/late_materialization_join_plan.hpp"
+#include "plan/merge_join_plan.hpp"
 #include "plan/normalize/pass_manager.hpp"
 #include "plan/normalize/rbo_passes.hpp"
 #include "plan/order_util.hpp"
 #include "plan/product_plan.hpp"
+#include "plan/projection_plan.hpp"
 #include "plan/relation_rename_plan.hpp"
 #include "plan/sample_plan.hpp"
 #include "plan/search/order_fsm.hpp"
@@ -11433,6 +11436,79 @@ TEST(CascadesTest,
   EXPECT_DOUBLE_EQ(*tjoin_child->RawEstimatedRows(), raw_tjoin);
 
   ASSERT_SUCCESS(ctx.Abort());
+  db->DeleteAll();
+}
+
+TEST(CascadesTest, LateMatOrderExtractionAndExhaustiveColumnIdentity) {
+  auto db = Database::Create("lm_order_" + RandomString()).MoveValue();
+  const Schema lsc(
+      "l", {Column("k", ValueType::kInt64), Column("a", ValueType::kInt64)});
+  const Schema rsc("r", {Column("k", ValueType::kInt64),
+                         Column("payload", ValueType::kInt64)});
+  TransactionContext ctx = db->BeginContext();
+  ASSERT_TRUE(db->CreateTable(ctx, rsc).HasValue());
+  ASSERT_SUCCESS(db->CreateIndex(ctx, "r", IndexSchema("idx_r_k", {0}, {})));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, rtbl, ctx.GetTable("r"));
+  ASSERT_SUCCESS(ctx.PreCommit());
+
+  Memo memo;
+  memo.SetTableSchemas({{"l", lsc}, {"r", rsc}});
+  const GroupId jg = memo.Build({"l", "r"});
+  const Group& grp = memo.Get(jg);
+  const auto lk_cid = memo.ResolveColumnId(ColumnName("l", "k"));
+  const auto la_cid = memo.ResolveColumnId(ColumnName("l", "a"));
+  ASSERT_TRUE(lk_cid.has_value());
+  ASSERT_TRUE(la_cid.has_value());
+
+  const Plan l_scan = std::make_shared<ValuesPlan>(lsc, std::vector<Row>{});
+  const Plan l_sorted = std::make_shared<BufferedSortPlan>(
+      l_scan, std::vector<SortKey>{
+                  SortKey{ColumnValueExp(ColumnName("l", "k")), true, true},
+                  SortKey{ColumnValueExp(ColumnName("l", "a")), true, true}});
+  const Plan lm_equi = std::make_shared<LateMaterializationJoinPlan>(
+      l_sorted, std::vector<ColumnName>{ColumnName("l", "k")}, *rtbl,
+      rtbl->GetIndex(0), std::vector<ColumnName>{ColumnName("r", "k")},
+      TableStatistics(rsc), nullptr);
+
+  std::vector<OrderAtom> atoms;
+  EXPECT_TRUE(ExtractProvidedOrderAtoms(memo, grp, *lm_equi, &atoms));
+  ASSERT_EQ(atoms.size(), 1U);
+  EXPECT_EQ(atoms[0].column, *lk_cid);
+  EXPECT_TRUE(atoms[0].ascending);
+  EXPECT_TRUE(OrderCollationFastPathSafe(*lm_equi));
+
+  const Plan l_shadow = std::make_shared<ProjectionPlan>(
+      l_sorted, std::vector<NamedExpression>{
+                    NamedExpression("k", ColumnValueExp(ColumnName("l", "k"))),
+                    NamedExpression("a", ConstantValueExp(Value(int64_t{5})))});
+  const Plan r_scan = std::make_shared<ValuesPlan>(rsc, std::vector<Row>{});
+  const Plan prod_shadow = std::make_shared<ProductPlan>(
+      l_shadow, std::vector<ColumnName>{ColumnName("l", "k")}, r_scan,
+      std::vector<ColumnName>{ColumnName("r", "k")}, HashJoinMode::kInMemory,
+      JoinKind::kInner, 1);
+  const Plan prod_clean = std::make_shared<ProductPlan>(
+      l_sorted, std::vector<ColumnName>{ColumnName("l", "k")}, r_scan,
+      std::vector<ColumnName>{ColumnName("r", "k")}, HashJoinMode::kInMemory,
+      JoinKind::kInner, 1);
+  const Plan lm_shadow = std::make_shared<LateMaterializationJoinPlan>(
+      l_shadow, std::vector<ColumnName>{ColumnName("l", "k")}, *rtbl,
+      rtbl->GetIndex(0), std::vector<ColumnName>{ColumnName("r", "k")},
+      TableStatistics(rsc), nullptr);
+  const Plan mj_shadow = std::make_shared<MergeJoinPlan>(
+      l_shadow, std::vector<ColumnName>{ColumnName("l", "k")}, r_scan,
+      std::vector<ColumnName>{ColumnName("r", "k")}, JoinKind::kInner);
+
+  EXPECT_TRUE(SearchEngine::PlanPreservesColumnIdentity(
+      memo, grp, *prod_clean, ColumnName("l", "a"), *la_cid));
+  EXPECT_FALSE(SearchEngine::PlanPreservesColumnIdentity(
+      memo, grp, *prod_shadow, ColumnName("l", "a"), *la_cid));
+  EXPECT_FALSE(SearchEngine::PlanPreservesColumnIdentity(
+      memo, grp, *lm_shadow, ColumnName("l", "a"), *la_cid));
+  EXPECT_FALSE(SearchEngine::PlanPreservesColumnIdentity(
+      memo, grp, *mj_shadow, ColumnName("l", "a"), *la_cid));
+  EXPECT_TRUE(SearchEngine::PlanPreservesColumnIdentity(
+      memo, grp, *lm_shadow, ColumnName("l", "k"), *lk_cid));
+
   db->DeleteAll();
 }
 
