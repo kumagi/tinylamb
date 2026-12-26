@@ -8892,5 +8892,66 @@ TEST(PipelineP3aTest, C10RunAlignedPredicateFiresOnReopenedTlcsSql) {
   }
 }
 
+TEST(PipelineP3aTest, CompactAggTrimsUnusedSumReservationsUnder8TPressure) {
+  std::vector<Column> cols = {Column("k1", ValueType::kInt64),
+                              Column("k2", ValueType::kInt64)};
+  std::vector<Expression> aggs;
+  for (int i = 0; i < 7; ++i) {
+    const std::string name = "v" + std::to_string(i);
+    cols.emplace_back(name, ValueType::kDouble);
+    aggs.push_back(
+        AggregateExpressionExp(AggregationType::kSum, ColumnValueExp(name)));
+  }
+  const Schema schema("t", std::move(cols));
+  constexpr size_t kWorkers = 8;
+  constexpr int64_t kGroupsPerWorker = 2000;
+  // 8 * 2000 * 7 * 72 B = 8.06 MB phantom SumStorage, exceeding the 6 MB grant
+  // even though live inline state is only ~1.8 MB when only 1% promote.
+  QueryMemoryCoordinator coordinator(nullptr);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        coordinator.AcquireGrant(6U << 20));
+  PipelineContext ctx(nullptr, std::move(grant), kWorkers);
+  OocGroupAggSink sink(schema, {ColumnValueExp("k1"), ColumnValueExp("k2")},
+                       aggs, schema);
+  ASSERT_SUCCESS(sink.Init(&ctx, kWorkers));
+  ASSERT_EQ(sink.WorkerCount(), kWorkers);
+  for (size_t w = 0; w < kWorkers; ++w) {
+    DataChunk input(schema);
+    for (int64_t g = 0; g < kGroupsPerWorker; ++g) {
+      std::vector<Value> vals(9, Value());
+      vals[0] = Value(g / 20);
+      vals[1] = Value(g % 20);
+      vals[2 + (g % 7)] = Value(1.0);
+      input.Append(Row(vals));
+      if (g % 100 == 0) {
+        vals[2 + (g % 7)] = Value(1e20);
+        input.Append(Row(vals));
+        vals[2 + (g % 7)] = Value(-1e20);
+        input.Append(Row(vals));
+      }
+      if (input.Size() >= 1000 || g + 1 == kGroupsPerWorker) {
+        ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, w, input));
+        input.Reset(schema, 1024);
+      }
+    }
+  }
+  ASSERT_SUCCESS(sink.Combine(&ctx));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, source,
+                        sink.Finalize(&ctx));
+  EXPECT_EQ(ctx.spill_store.Stats().bytes_written, 0U);
+  ASSERT_SUCCESS(source->Open(&ctx));
+  TileArena arena = MakePipelineWireArena();
+  size_t seen = 0;
+  for (;;) {
+    TileView res;
+    ASSIGN_OR_ASSERT_FAIL(bool, got, source->NextTile(&ctx, arena, &res, 256));
+    if (!got) break;
+    seen += res.Size();
+    arena.Reset();
+  }
+  EXPECT_EQ(seen, static_cast<size_t>(kGroupsPerWorker));
+  EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+}
+
 }  // namespace
 }  // namespace tinylamb

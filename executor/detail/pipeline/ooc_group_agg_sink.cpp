@@ -10227,8 +10227,46 @@ void OocGroupAggSink::ResetAllMemBytes() noexcept {
   // dict2_charged_bytes_ is folded into mem_bytes_ via ChargeMemBytes; callers
   // release mem_bytes_ directly from grant_cache_.
   dict2_charged_bytes_ = 0;
+  charged_sum_slots_ = 0;
   mem_bytes_ = 0;
   partition_.Publish(0);
+}
+
+size_t OocGroupAggSink::TrimUnusedSumStorage() noexcept {
+  if (!compact_active_ || compact_ == nullptr) return 0;
+  const size_t actual = compact_->sums.size() + compact_->wide_numerics.size();
+  if (charged_sum_slots_ <= actual) return 0;
+  size_t release_bytes =
+      std::min(mem_bytes_, (charged_sum_slots_ - actual) * kSumStorageBytes);
+  if (grant_cache_.has_value()) {
+    release_bytes = std::min(release_bytes, grant_cache_->HeldBytes());
+  }
+  const size_t released_slots = release_bytes / kSumStorageBytes;
+  if (released_slots == 0) return 0;
+  const size_t exact_bytes = released_slots * kSumStorageBytes;
+  charged_sum_slots_ -= released_slots;
+  ReleaseMemBytes(exact_bytes);
+  if (grant_cache_.has_value()) {
+    grant_cache_->Release(exact_bytes);
+    grant_cache_->FlushUnusedCache();
+  }
+  return exact_bytes;
+}
+
+bool OocGroupAggSink::SyncCompactSumStorage() noexcept {
+  if (!compact_active_ || compact_ == nullptr) return true;
+  const size_t actual = compact_->sums.size() + compact_->wide_numerics.size();
+  if (actual <= charged_sum_slots_) return true;
+  const size_t delta = (actual - charged_sum_slots_) * kSumStorageBytes;
+  if (grant_cache_.has_value() && !grant_cache_->Reserve(delta)) {
+    return false;
+  }
+  ChargeMemBytes(delta);
+  charged_sum_slots_ = actual;
+  if (!partition_.Partitioned()) {
+    ObserveOocPeakMemory(mem_bytes_, &last_reported_peak_bytes_);
+  }
+  return true;
 }
 
 bool OocGroupAggSink::HasPendingGroups() const noexcept {
@@ -11786,6 +11824,7 @@ Status OocGroupAggSink::DemoteCompactToAggTable() {
   }
   compact_.reset();
   dict2_charged_bytes_ = 0;
+  charged_sum_slots_ = 0;
   compact_active_ = false;
   return Status::kSuccess;
 }
@@ -12540,6 +12579,10 @@ Status OocGroupAggSink::TryRunUngroupedReduceStage(
       release_gc.Release();
       reserved_gc = 0;
       ChargeMemBytes(gc);
+      if (gc > compact_->GroupCostBytes()) {
+        charged_sum_slots_ +=
+            (gc - compact_->GroupCostBytes()) / kSumStorageBytes;
+      }
       compact_->num_groups = 1;
       rec = compact_->GroupPtr(0);
     }
@@ -13028,6 +13071,10 @@ Status OocGroupAggSink::TryRunUngroupedFactoredAggs(PipelineContext* ctx,
       return resize_st;
     }
     ChargeMemBytes(gc);
+    if (gc > compact_->GroupCostBytes()) {
+      charged_sum_slots_ +=
+          (gc - compact_->GroupCostBytes()) / kSumStorageBytes;
+    }
     compact_->num_groups = 1;
   }
   uint8_t* rec = compact_->GroupPtr(0);
@@ -15308,10 +15355,26 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
                                   partition_.Limit(), insert_delta);
   };
 
-  const size_t group_cost =
-      compact_->GroupCostBytes() + SumStorage(aggregates_,
-                                              compact_->agg_expected_types,
-                                              compact_->layout.updates);
+  const size_t sum_storage_per_group = SumStorage(
+      aggregates_, compact_->agg_expected_types, compact_->layout.updates);
+  const size_t sum_slots_per_group = sum_storage_per_group / kSumStorageBytes;
+  const size_t group_cost = compact_->GroupCostBytes() + sum_storage_per_group;
+  const size_t shared_trim_threshold =
+      partition_.Shared() ? std::max<size_t>(size_t{4} << 10, budget_bytes_ / 2)
+                          : SIZE_MAX;
+  auto trim_if_needed = [&](size_t delta, bool* reserved) {
+    if (sum_slots_per_group == 0 || compact_->Empty()) return;
+    const bool over_shared =
+        SaturatingAddBytes(mem_bytes_, delta) >= shared_trim_threshold;
+    const bool over_budget =
+        (reserved != nullptr && !*reserved) || would_exceed_with_delta(delta);
+    if (!over_shared && !over_budget) return;
+    if (TrimUnusedSumStorage() == 0) return;
+    if (reserved != nullptr && !*reserved && grant_cache_.has_value() &&
+        delta > 0) {
+      *reserved = grant_cache_->Reserve(delta);
+    }
+  };
   compact_gids_.resize(active_rows);
   size_t agg_batch_start = 0;
   const auto& updates = compact_->layout.updates;
@@ -16024,6 +16087,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     if (compact_->Empty()) {
       if (grant_cache_ && !grant_cache_->Reserve(group_cost)) return demote();
       ChargeMemBytes(group_cost);
+      charged_sum_slots_ += sum_slots_per_group;
       compact_->ResizeGroups(1);
       compact_->num_groups = 1;
     }
@@ -16311,6 +16375,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
                     grant_cache_->Reserve(initial_delta);
     size_t charged_delta = initial_delta;
     bool flushed = false;
+    trim_if_needed(initial_delta, &reserved);
     if ((!reserved || !PipelineGroupTable::FitsGroupIds(compact_->Size(), 1) ||
          would_exceed_with_delta(initial_delta)) &&
         !compact_->Empty()) {
@@ -16344,6 +16409,9 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
       }
     } else {
       ChargeMemBytes(charged_delta);
+    }
+    if (reserved) {
+      charged_sum_slots_ += sum_slots_per_group;
     }
     if (!partition_.Partitioned()) {
       ObserveOocPeakMemory(mem_bytes_, &last_reported_peak_bytes_);
@@ -16481,6 +16549,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
                 return ins_st;
               }
               ChargeMemBytes(delta);
+              charged_sum_slots_ += sum_slots_per_group;
             } else if (grant_ok && grant_cache_.has_value()) {
               grant_cache_->Release(delta);
             }
@@ -17213,6 +17282,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
                           grant_cache_->Reserve(initial_delta);
           size_t charged_delta = initial_delta;
           bool flushed = false;
+          trim_if_needed(initial_delta, &reserved);
           if ((!reserved ||
                !PipelineGroupTable::FitsGroupIds(compact_->Size(), 1) ||
                would_exceed_with_delta(initial_delta)) &&
@@ -17255,14 +17325,20 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
           } else {
             ChargeMemBytes(charged_delta);
           }
+          if (reserved) {
+            charged_sum_slots_ += sum_slots_per_group;
+          }
           if (!partition_.Partitioned()) {
             ObserveOocPeakMemory(mem_bytes_, &last_reported_peak_bytes_);
           }
         }
         compact_gids_[idx] = gid;
         RETURN_IF_FAIL(apply_scalar_one_row(idx, 1));
-        if (inserted_new_group &&
-            (grant_exhausted || would_exceed_with_delta(0))) {
+        const size_t before_sum_slots = charged_sum_slots_;
+        const bool sum_synced = SyncCompactSumStorage();
+        if ((inserted_new_group || !sum_synced ||
+             charged_sum_slots_ > before_sum_slots) &&
+            (grant_exhausted || !sum_synced || would_exceed_with_delta(0))) {
           RETURN_IF_FAIL(EnsurePartitioner(ctx));
           RETURN_IF_FAIL(FlushCompactInto(partitioner_.get()));
           has_last_i64_key = false;
@@ -17540,6 +17616,16 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
   }
   if (agg_batch_start < active_rows) {
     RETURN_IF_FAIL(apply_aggregates(agg_batch_start, active_rows));
+  }
+  {
+    const size_t before_sum_slots = charged_sum_slots_;
+    const bool sum_synced = SyncCompactSumStorage();
+    if (ng > 0 && !compact_->Empty() &&
+        (!sum_synced || (charged_sum_slots_ > before_sum_slots &&
+                         would_exceed_with_delta(0)))) {
+      RETURN_IF_FAIL(EnsurePartitioner(ctx));
+      RETURN_IF_FAIL(FlushCompactInto(partitioner_.get()));
+    }
   }
   if (partition_.Partitioned() && partitioner_ != nullptr && ng > 0 &&
       multiplicities.empty() && !compact_->Empty() &&
@@ -18403,6 +18489,7 @@ OocGroupAggSink::FinalizeBufferedOutput(
   finalized_ = true;
   compact_.reset();
   dict2_charged_bytes_ = 0;
+  charged_sum_slots_ = 0;
   compact_active_ = false;
   agg_table_.reset();
   ResetInt64KeyIndex();
@@ -18444,6 +18531,7 @@ OocGroupAggSink::FinalizeParallelOutRows(
   finalized_ = true;
   compact_.reset();
   dict2_charged_bytes_ = 0;
+  charged_sum_slots_ = 0;
   compact_active_ = false;
   agg_table_.reset();
   ResetInt64KeyIndex();
@@ -18664,6 +18752,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
         compact_.reset();
       }
       mem_bytes_ = w->mem_bytes_;
+      charged_sum_slots_ = w->charged_sum_slots_;
       last_reported_peak_bytes_ =
           std::max(last_reported_peak_bytes_, w->last_reported_peak_bytes_);
       if (grant_cache_.has_value()) {
@@ -18672,6 +18761,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
       grant_cache_ = std::move(w->grant_cache_);
       w->partition_.Detach();
       w->mem_bytes_ = 0;
+      w->charged_sum_slots_ = 0;
       if (!is_compact) {
         adopted_base_worker = std::move(w);
       } else {
@@ -18687,6 +18777,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
       }
       w->partition_.Detach();
       w->mem_bytes_ = 0;
+      w->charged_sum_slots_ = 0;
       w.reset();
     };
     auto release_all_workers = [&]() {
@@ -18744,32 +18835,12 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
         adopt_worker(active_indices[0], all_compact);
         workers_.clear();
       } else if (all_compact) {
-        // Only the largest table can become a writable serial destination.
-        // All other tables are now read-only, including on a spill fallback.
-        // Return their unused promotion slots, keeping every live exact sum
-        // (and its separate wide-state charge) until its table is retired.
+        // Return unused promotion slots across all compact worker tables,
+        // keeping every live exact sum / wide numeric charged until retired.
+        // If prepare_merge() falls back to serial merge, SyncCompactSumStorage
+        // charges any subsequent promotions on the adopted destination table.
         for (const size_t wi : active_indices) {
-          if (wi == active_indices[largest_pos]) continue;
-          auto& donor = *workers_[wi];
-          const auto& src = *donor.compact_;
-          const size_t per_group = SumStorage(
-              aggregates_, src.agg_expected_types, src.layout.updates);
-          if (!per_group || src.Size() > donor.mem_bytes_ / per_group) continue;
-          const size_t reserved = src.Size() * per_group;
-          const size_t max_slots = reserved / kSumStorageBytes;
-          if (src.sums.size() >= max_slots ||
-              src.wide_numerics.size() >= max_slots - src.sums.size()) {
-            continue;
-          }
-          const size_t unused =
-              reserved -
-              (src.sums.size() + src.wide_numerics.size()) * kSumStorageBytes;
-          donor.ReleaseMemBytes(unused);
-          if (donor.grant_cache_) {
-            donor.grant_cache_->Release(unused);
-            donor.grant_cache_->FlushUnusedCache();
-          }
-          total_partial_bytes -= unused;
+          total_partial_bytes -= workers_[wi]->TrimUnusedSumStorage();
         }
         // A worker owns one stable permutation. The final slice holds
         // groups proven disjoint, which never enter a merge partition.
@@ -19535,10 +19606,12 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
             RETURN_IF_FAIL(w->FlushPartialTableInto(partitioner_.get()));
             continue;
           }
-          const size_t group_cost =
-              compact_->GroupCostBytes() +
+          const size_t merge_sum_storage =
               SumStorage(aggregates_, w->compact_->agg_expected_types,
                          w->compact_->layout.updates);
+          const size_t merge_sum_slots = merge_sum_storage / kSumStorageBytes;
+          const size_t group_cost =
+              compact_->GroupCostBytes() + merge_sum_storage;
           auto reserve_group = [&](size_t growth, size_t freed) {
             const auto gross = SaturatingAddBytes(group_cost, growth);
             if (gross < freed) {
@@ -19548,11 +19621,18 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
               const auto delta = gross - freed;
               if (WillAddExceed(SaturatingAddBytes(mem_bytes_, pending_bytes),
                                 delta, budget_bytes_) ||
-                  (grant_cache_ && !grant_cache_->Reserve(delta)))
-                return false;
+                  (grant_cache_ && !grant_cache_->Reserve(delta))) {
+                (void)TrimUnusedSumStorage();
+                if (WillAddExceed(SaturatingAddBytes(mem_bytes_, pending_bytes),
+                                  delta, budget_bytes_) ||
+                    (grant_cache_ && !grant_cache_->Reserve(delta))) {
+                  return false;
+                }
+              }
               ChargeMemBytes(delta);
               ObserveOocPeakMemory(mem_bytes_, &last_reported_peak_bytes_);
             }
+            charged_sum_slots_ += merge_sum_slots;
             return true;
           };
           for (size_t g = 0; g < w->compact_->Size(); ++g) {
@@ -19560,7 +19640,17 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
             ASSIGN_OR_RETURN(bool, merged,
                              compact_->TryMergeGroup(
                                  *w->compact_, g, aggregates_, reserve_group));
-            if (merged) continue;
+            if (merged) {
+              const size_t before_slots = charged_sum_slots_;
+              const bool sum_synced = SyncCompactSumStorage();
+              if (sum_synced &&
+                  (charged_sum_slots_ == before_slots ||
+                   !WillAddExceed(SaturatingAddBytes(mem_bytes_, pending_bytes),
+                                  0, budget_bytes_))) {
+                continue;
+              }
+              ++g;  // group g is already merged into compact_
+            }
             RETURN_IF_FAIL(ensure_parent_partitioner());
             RETURN_IF_FAIL(FlushPartialTableToPartitioner());
             if (g < w->compact_->Size()) {
