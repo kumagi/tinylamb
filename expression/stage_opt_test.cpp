@@ -3316,32 +3316,32 @@ TEST(StageOptTest, E16MaskUnionNeverWidensFallibleDomain) {
   // the uncovered ELSE mask satisfies 100 <= x <= 400 (or NULL), so both `+ 1`
   // and `* 3` are overflow-free there and hoist to the root without guards.
   LambScalar bounded_else{
-      {{Kind::kInput, 0},                           // 0: x
-       {Kind::kImm, 0},                             // 1: 100
-       {Kind::kBinary, 0, 1, Op::kLessThan},        // 2: x < 100
-       Inst::MakeMask(MO::kIsTrue, 2),              // 3 -> mask 4
-       Inst::MakeMask(MO::kIsNotTrue, 2),           // 4 -> mask 5
-       {Kind::kInput, 0},                           // 5: x @4
-       {Kind::kImm, 1},                             // 6: 1 @4
-       {Kind::kBinary, 5, 6, Op::kAdd},             // 7: x + 1 @4
-       {Kind::kImm, 2},                             // 8: 3 @4
-       {Kind::kBinary, 7, 8, Op::kMultiply},        // 9: (x + 1) * 3 @4
-       {Kind::kInput, 0},                           // 10: x @5
-       {Kind::kImm, 3},                             // 11: 400 @5
-       {Kind::kBinary, 10, 11, Op::kGreaterThan},   // 12: x > 400 @5
-       Inst::MakeMask(MO::kIsTrue, 12),             // 13 -> mask 14
-       Inst::MakeMask(MO::kIsNotTrue, 12),          // 14 -> mask 15
-       {Kind::kInput, 0},                           // 15: x @14
-       {Kind::kImm, 1},                             // 16: 1 @14
-       {Kind::kBinary, 15, 16, Op::kAdd},           // 17: x + 1 @14
-       {Kind::kImm, 2},                             // 18: 3 @14
-       {Kind::kBinary, 17, 18, Op::kMultiply},      // 19: (x + 1) * 3 @14
-       {Kind::kImm, 4},                             // 20: 0 @15
-       {Kind::kSelect, 12, 0},                      // 21 @5
-       {Kind::kSelect, 2, 2}},                      // 22
+      {{Kind::kInput, 0},                          // 0: x
+       {Kind::kImm, 0},                            // 1: 100
+       {Kind::kBinary, 0, 1, Op::kLessThan},       // 2: x < 100
+       Inst::MakeMask(MO::kIsTrue, 2),             // 3 -> mask 4
+       Inst::MakeMask(MO::kIsNotTrue, 2),          // 4 -> mask 5
+       {Kind::kInput, 0},                          // 5: x @4
+       {Kind::kImm, 1},                            // 6: 1 @4
+       {Kind::kBinary, 5, 6, Op::kAdd},            // 7: x + 1 @4
+       {Kind::kImm, 2},                            // 8: 3 @4
+       {Kind::kBinary, 7, 8, Op::kMultiply},       // 9: (x + 1) * 3 @4
+       {Kind::kInput, 0},                          // 10: x @5
+       {Kind::kImm, 3},                            // 11: 400 @5
+       {Kind::kBinary, 10, 11, Op::kGreaterThan},  // 12: x > 400 @5
+       Inst::MakeMask(MO::kIsTrue, 12),            // 13 -> mask 14
+       Inst::MakeMask(MO::kIsNotTrue, 12),         // 14 -> mask 15
+       {Kind::kInput, 0},                          // 15: x @14
+       {Kind::kImm, 1},                            // 16: 1 @14
+       {Kind::kBinary, 15, 16, Op::kAdd},          // 17: x + 1 @14
+       {Kind::kImm, 2},                            // 18: 3 @14
+       {Kind::kBinary, 17, 18, Op::kMultiply},     // 19: (x + 1) * 3 @14
+       {Kind::kImm, 4},                            // 20: 0 @15
+       {Kind::kSelect, 12, 0},                     // 21 @5
+       {Kind::kSelect, 2, 2}},                     // 22
       {},
-      {0, 0, 0, 0, 0, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 14, 14, 14, 14, 14, 15, 5,
-       0},
+      {0, 0, 0, 0,  0,  4,  4,  4,  4,  4, 5, 5,
+       5, 5, 5, 14, 14, 14, 14, 14, 15, 5, 0},
       {19, 20, 9, 21},
       {100, 1, 3, 400, 0},
   };

@@ -10907,8 +10907,8 @@ JitWordResult TinylambFixedBuiltinImpl(uint64_t tag_and_sig, uint64_t lhs,
     if (id == ScalarFunctionId::kDateTrunc && first == ValueType::kDate &&
         second == ValueType::kVarChar && last == ValueType::kNull &&
         p1 != nullptr) {
-      if (auto truncated = TryTruncDateByUnit(
-              std::bit_cast<int64_t>(lhs), ParseDatePartUnit(view(p1, 1)))) {
+      if (auto truncated = TryTruncDateByUnit(std::bit_cast<int64_t>(lhs),
+                                              ParseDatePartUnit(view(p1, 1)))) {
         return StatusOr<Value>(Value::DateFromDays(*truncated));
       }
     }
@@ -10938,11 +10938,10 @@ TinylambFixedBuiltin(uint64_t ts, uint64_t a0, uint64_t a1, uint64_t a2,
   return TinylambFixedBuiltinImpl(ts, a0, a1, a2, nullptr, nullptr, nullptr,
                                   arena);
 }
-#define TINYLAMB_FB_WRAP(MASK, T0, T1, T2, I0, I1, I2, P0, P1, P2)       \
-  extern "C" TINYLAMB_JIT_HELPER_CC JitWordResult TinylambFixedBuiltinP##\
-      MASK(uint64_t ts, T0 a0, T1 a1, T2 a2,                             \
-           LambStageArena* arena) noexcept {                             \
-    return TinylambFixedBuiltinImpl(ts, I0, I1, I2, P0, P1, P2, arena);  \
+#define TINYLAMB_FB_WRAP(MASK, T0, T1, T2, I0, I1, I2, P0, P1, P2)             \
+  extern "C" TINYLAMB_JIT_HELPER_CC JitWordResult TinylambFixedBuiltinP##MASK( \
+      uint64_t ts, T0 a0, T1 a1, T2 a2, LambStageArena* arena) noexcept {      \
+    return TinylambFixedBuiltinImpl(ts, I0, I1, I2, P0, P1, P2, arena);        \
   }
 TINYLAMB_FB_WRAP(1, const void*, uint64_t, uint64_t, 0, a1, a2, a0, nullptr,
                  nullptr)
@@ -22174,8 +22173,8 @@ bool CodegenBuilder::EmitGroupedAggSoa(span<const JitGroupAggSpec> specs,
     accumulate(1U, vec_end, count, "soa.s", singles);
   } else {
     // Wide aggregate list: partition into column-pointer chunks (<= 3 ptrs,
-    // 1 K5b window per chunk) inside L1-resident tiles over `soa_buf` scratch so
-    // every inner loop has hoisted column pointers (0 invariant reloads) and
+    // 1 K5b window per chunk) inside L1-resident tiles over `soa_buf` scratch
+    // so every inner loop has hoisted column pointers (0 invariant reloads) and
     // low register pressure while remaining atomic on bailout before Phase 3.
     vector<vector<size_t>> chunks;
     size_t cur_ptrs = 0;
@@ -22418,9 +22417,8 @@ bool CodegenBuilder::EmitGroupedAggStage(span<const JitGroupAggSpec> specs,
                   for (size_t a = 0; a < specs.size(); ++a) {
                     if (layout.fields[a].has_count) {
                       bad = u.Or(
-                          bad,
-                          u.Sgt(rec.Load64(layout.fields[a].count_offset),
-                                max_ok));
+                          bad, u.Sgt(rec.Load64(layout.fields[a].count_offset),
+                                     max_ok));
                     }
                   }
                   return {bad};
@@ -22466,24 +22464,22 @@ bool CodegenBuilder::EmitGroupedAggStage(span<const JitGroupAggSpec> specs,
                       Val* prior = rec.Load128(f);
                       Val* delta = u.b.CreateSExt(raw, u.i128);
                       rec.Store128(
-                          f,
-                          u.Sel(valid,
-                                u.b.CreateAdd(
-                                    u.Sel(first,
-                                          llvm::ConstantInt::get(u.i128, 0),
-                                          prior),
-                                    delta),
-                                prior));
+                          f, u.Sel(valid,
+                                   u.b.CreateAdd(
+                                       u.Sel(first,
+                                             llvm::ConstantInt::get(u.i128, 0),
+                                             prior),
+                                       delta),
+                                   prior));
                     } else if (IsAggExtreme(spec.kind)) {
                       Val* old = rec.Load64(f.value_offset);
-                      u.Store(
-                          u.Sel(u.b.CreateLogicalAnd(
-                                    valid,
-                                    u.b.CreateLogicalOr(
-                                        first, EmitExtremeBetter(u, spec.kind,
-                                                                 raw, old))),
-                                raw, old),
-                          rec.At(f.value_offset));
+                      u.Store(u.Sel(u.b.CreateLogicalAnd(
+                                        valid, u.b.CreateLogicalOr(
+                                                   first, EmitExtremeBetter(
+                                                              u, spec.kind, raw,
+                                                              old))),
+                                    raw, old),
+                              rec.At(f.value_offset));
                     }
                     rec.MarkSeen(f, spec.meta_kind_byte, tag, first, valid);
                   }
@@ -23036,7 +23032,8 @@ bool CodegenBuilder::EmitSingleGroupAgg(span<const JitGroupAggSpec> specs,
   // MIN/MAX (including mixed multi-agg lists). SUM(INT64) accumulates exact
   // 128-bit (lo, hi) vectors (AVX2/NEON-symmetric, no overflow replay needed);
   // DOUBLE MIN/MAX rejects any batch containing NaN or -0.0 back to `_gen`
-  // before mutating `state_buf` so leftmost zero sign and NaN parity stay exact.
+  // before mutating `state_buf` so leftmost zero sign and NaN parity stay
+  // exact.
   bool any_single_work = false;
   for (size_t a = 0; a < specs.size(); ++a) {
     any_single_work |= cols.HasNulls(a) || ReadsAggValue(specs[a].kind);
@@ -23136,8 +23133,7 @@ bool CodegenBuilder::EmitSingleGroupAgg(span<const JitGroupAggSpec> specs,
                 Val* f = u.b.CreateBitCast(raw, lty(f64_ty));
                 Val* bad = u.Or(u.b.CreateFCmpUNO(f, f),
                                 u.Eq(raw, ci(0x8000000000000000ULL)));
-                s[rej_idx] =
-                    u.Or(s[rej_idx], valid ? u.And(valid, bad) : bad);
+                s[rej_idx] = u.Or(s[rej_idx], valid ? u.And(valid, bad) : bad);
                 Val* better = kind == Agg::kMinDouble
                                   ? u.b.CreateFCmpOLT(f, s[vi])
                                   : u.b.CreateFCmpOGT(f, s[vi]);
@@ -23150,10 +23146,11 @@ bool CodegenBuilder::EmitSingleGroupAgg(span<const JitGroupAggSpec> specs,
           /*nuw_step=*/true, /*disable_vec_unroll=*/!vec);
       Val* span_len = u.Sub(end, begin);
       SimdRes r;
-      r.reject = any_fp_ext
-                     ? (vec ? static_cast<Val*>(u.b.CreateOrReduce(out[rej_idx]))
-                            : out[rej_idx])
-                     : static_cast<Val*>(BFalse(u));
+      r.reject =
+          any_fp_ext
+              ? (vec ? static_cast<Val*>(u.b.CreateOrReduce(out[rej_idx]))
+                     : out[rej_idx])
+              : static_cast<Val*>(BFalse(u));
       r.count.resize(specs.size());
       r.val.resize(specs.size(), nullptr);
       r.seen.resize(specs.size(), nullptr);
@@ -23167,9 +23164,9 @@ bool CodegenBuilder::EmitSingleGroupAgg(span<const JitGroupAggSpec> specs,
           Val* sum = llvm::ConstantInt::get(i128_ty, 0);
           for (unsigned k = 0; k < width; ++k) {
             Val* lo = u.b.CreateZExt(lane_at(out[vi], k), i128_ty);
-            Val* hi = u.b.CreateShl(
-                u.b.CreateSExt(lane_at(out[vi + 1U], k), i128_ty),
-                llvm::ConstantInt::get(i128_ty, 64));
+            Val* hi =
+                u.b.CreateShl(u.b.CreateSExt(lane_at(out[vi + 1U], k), i128_ty),
+                              llvm::ConstantInt::get(i128_ty, 64));
             sum = u.Add(sum, u.Or(lo, hi));
           }
           r.val[a] = sum;
@@ -23204,9 +23201,9 @@ bool CodegenBuilder::EmitSingleGroupAgg(span<const JitGroupAggSpec> specs,
       const auto& spec = specs[a];
       const auto& f = layout.fields[a];
       Val* delta = u.Add(vr.count[a], tr.count[a]);
-      Val* rows = f.has_count ? u.b.CreateAdd(prior[a].count, delta, "", false,
-                                              true)
-                              : u.Or(prior[a].count, u.Z64(u.Ne(delta, u.I64(0))));
+      Val* rows = f.has_count
+                      ? u.b.CreateAdd(prior[a].count, delta, "", false, true)
+                      : u.Or(prior[a].count, u.Z64(u.Ne(delta, u.I64(0))));
       if (f.has_count) u.Store(rows, rec.At(f.count_offset));
       if (!ReadsAggValue(spec.kind)) continue;
       Val* changed = u.Ne(delta, u.I64(0));
@@ -23222,10 +23219,10 @@ bool CodegenBuilder::EmitSingleGroupAgg(span<const JitGroupAggSpec> specs,
                   u.Or(u.Not(vr.seen[a]),
                        EmitExtremeBetter(u, spec.kind, tr.val[a], vr.val[a]))),
             tr.val[a], vr.val[a]);
-        Val* merged = u.Sel(
-            u.Or(prior[a].empty,
-                 EmitExtremeBetter(u, spec.kind, both, prior[a].value)),
-            both, prior[a].value);
+        Val* merged =
+            u.Sel(u.Or(prior[a].empty,
+                       EmitExtremeBetter(u, spec.kind, both, prior[a].value)),
+                  both, prior[a].value);
         u.Store(merged, rec.At(f.value_offset));
       }
       rec.MarkSeen(f, spec.meta_kind_byte, prior[a].tag, prior[a].empty,
@@ -29322,25 +29319,26 @@ void BuildEncodedGuardKey(const LambScalar& program, bool is_filter,
   *wp_all_unchecked = false;
   if (guards == nullptr || tier == jit_detail::JitCompileTier::kTierD) return;
   const StageWpGuard wp = ComputeStageWpGuard(program);
-  const bool wp_ok =
-      wp.covers_all_checks && wp.SatisfiedBy(*guards) &&
-      (!wp.slots.empty() || !wp.frame_slots.empty() || !wp.param_guards.empty());
+  const bool wp_ok = wp.covers_all_checks && wp.SatisfiedBy(*guards) &&
+                     (!wp.slots.empty() || !wp.frame_slots.empty() ||
+                      !wp.param_guards.empty());
   auto pack = [](const StageOptResult& r, bool promote_wp) {
     string out;
     out.reserve(r.facts.size() + 1U);
     for (const auto& f : r.facts) {
       const uint8_t nb =
-          (f.range_strength != FactStrength::kNone && f.narrow_signed_bits > 0 &&
-           f.narrow_signed_bits <= 32)
-              ? static_cast<uint8_t>(f.narrow_signed_bits <= 8U
-                                         ? 3U
-                                         : (f.narrow_signed_bits <= 16U ? 2U
-                                                                        : 1U))
+          (f.range_strength != FactStrength::kNone &&
+           f.narrow_signed_bits > 0 && f.narrow_signed_bits <= 32)
+              ? static_cast<uint8_t>(
+                    f.narrow_signed_bits <= 8U
+                        ? 3U
+                        : (f.narrow_signed_bits <= 16U ? 2U : 1U))
               : uint8_t{0};
       const uint8_t b = static_cast<uint8_t>(
           ((promote_wp || f.unchecked != FactStrength::kNone) ? 1U : 0U) |
-          ((promote_wp || f.date_range_check_free != FactStrength::kNone) ? 2U
-                                                                          : 0U) |
+          ((promote_wp || f.date_range_check_free != FactStrength::kNone)
+               ? 2U
+               : 0U) |
           (f.bool_canonical != FactStrength::kNone ? 4U : 0U) |
           ((f.error_state == ErrorState::kNever &&
             f.error_strength != FactStrength::kNone)
@@ -29385,9 +29383,10 @@ uint64_t HashEncodedProgram(const LambScalar& prog) noexcept {
 
 struct EncStageCacheKeyHash {
   size_t operator()(const EncStageCacheKey& k) const noexcept {
-    uint64_t h = SplitMix64Finalizer(
-        HashEncodedProgram(k.program) ^ (k.is_filter ? 1ULL : 0ULL) ^
-        (uint64_t{k.tier_opt} << 2U) ^ (k.wp_all_unchecked ? 1ULL << 10U : 0ULL));
+    uint64_t h = SplitMix64Finalizer(HashEncodedProgram(k.program) ^
+                                     (k.is_filter ? 1ULL : 0ULL) ^
+                                     (uint64_t{k.tier_opt} << 2U) ^
+                                     (k.wp_all_unchecked ? 1ULL << 10U : 0ULL));
     if (!k.guard_bits.empty()) {
       h = SplitMix64Finalizer(
           h ^ static_cast<uint64_t>(std::hash<string_view>{}(k.guard_bits)));
@@ -32471,7 +32470,8 @@ std::optional<JitEncodedStage> JitEncodedStage::Lookup(
         is_filter,
         static_cast<uint8_t>((static_cast<unsigned>(tier) << 1U) |
                              (jit_detail::IsJitOptDisabled() ? 1U : 0U)),
-        wp_all_unchecked, std::move(guard_bits)};
+        wp_all_unchecked,
+        std::move(guard_bits)};
     auto handle = EncodedStageJitCache().Lookup(key);
     if (!handle) return std::nullopt;
     auto fn = handle->Lookup<DescRetFn>(kEncStageSym);
@@ -32507,7 +32507,8 @@ std::optional<JitEncodedStage> JitEncodedStage::Compile(
         is_filter,
         static_cast<uint8_t>((static_cast<unsigned>(tier) << 1U) |
                              (jit_detail::IsJitOptDisabled() ? 1U : 0U)),
-        wp_all_unchecked, std::move(guard_bits)};
+        wp_all_unchecked,
+        std::move(guard_bits)};
     auto handle = EncodedStageJitCache().Lookup(key);
     if (!handle) {
       const auto& mem_budget = ProcessMemoryBudget::Global();
