@@ -25018,5 +25018,76 @@ TEST(PipelineP3bTest, FusedMapGroupAggBailoutBreakerAndTextCallExclusion) {
   }
 }
 
+TEST(PipelineP3bTest, FinishTopKFusedOverflowCheckCatchesPrunedGroups) {
+  const std::string prefix = "p3b_topk_ovf_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(prefix));
+  const ScopeExit cleanup([&]() { db->DeleteAll(); });
+  auto run_sql = [&](TransactionContext& tx,
+                     const std::string& sql) -> StatusOr<std::vector<Row>> {
+    SqlEngine eng(*db);
+    ASSIGN_OR_RETURN(Executor, exec, eng.Prepare(tx, sql));
+    std::vector<Row> out;
+    Row row;
+    RowPosition pos;
+    while (exec->Next(&row, &pos)) out.push_back(std::move(row));
+    RETURN_IF_FAIL(exec->GetStatus());
+    return out;
+  };
+  {
+    TransactionContext tx = db->BeginContext();
+    ASSERT_SUCCESS(
+        run_sql(tx, "CREATE TABLE t(k INT64, v INT64);").GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(tx, "t"));
+    for (int64_t g = 0; g < 64; ++g) {
+      ASSERT_SUCCESS(
+          tbl.Insert(tx.txn_, Row({Value(g), Value(int64_t{1})})).GetStatus());
+    }
+    // Group 50 overflows INT64_MAX; it would be pruned by ORDER BY k ASC LIMIT
+    // 1 or ORDER BY s ASC LIMIT 1.
+    const int64_t big = std::numeric_limits<int64_t>::max();
+    ASSERT_SUCCESS(
+        tbl.Insert(tx.txn_, Row({Value(int64_t{50}), Value(big)})).GetStatus());
+    ASSERT_SUCCESS(tx.PreCommit());
+  }
+  TransactionContext ro = db->BeginContext();
+  for (const char* q : {
+           "SELECT k, SUM(v) AS s FROM t GROUP BY k ORDER BY k ASC LIMIT 1;",
+           "SELECT k, SUM(v) AS s FROM t GROUP BY k ORDER BY s ASC LIMIT 1;",
+           "SELECT k, SUM(v) AS s FROM t GROUP BY k ORDER BY s DESC LIMIT 1;",
+       }) {
+    const auto res = run_sql(ro, q);
+    ASSERT_FALSE(res.HasValue()) << q;
+    EXPECT_EQ(res.GetStatus().GetCode(), StatusCode::kIsInfinity)
+        << q << ": " << res.GetStatus().GetMessage();
+  }
+  EXPECT_EQ(ro.Abort(), Status::kSuccess);
+
+  Schema in("in",
+            {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  Schema out("out",
+             {Column("k", ValueType::kInt64), Column("s", ValueType::kInt64)});
+  auto agg = std::make_shared<AggregateExpression>(AggregationType::kSum,
+                                                   ColumnValueExp("v"), false);
+  OocGroupAggSink sink(in, {ColumnValueExp("k")}, {agg.get()}, out, "topk0");
+  sink.SetTopKHint(
+      {.keys = {{.agg_output_slot = 1, .ascending = false}}, .keep_count = 0});
+  PipelineContext ctx(nullptr, QueryMemoryGrant{}, 1);
+  ASSERT_SUCCESS(sink.Init(&ctx, 1));
+  const int64_t big = std::numeric_limits<int64_t>::max();
+  RowVectorSource rvs({Row({Value(int64_t{0}), Value(int64_t{1})}),
+                       Row({Value(int64_t{1}), Value(big)}),
+                       Row({Value(int64_t{1}), Value(int64_t{1})})});
+  ASSERT_SUCCESS(rvs.Open(&ctx));
+  TileArena arena = MakePipelineWireArena();
+  TileView tile;
+  ASSERT_SUCCESS_AND_EQ(rvs.NextTile(&ctx, arena, &tile, 16), true);
+  ASSERT_SUCCESS(sink.ConsumeTile(&ctx, 0, tile));
+  ASSERT_SUCCESS(sink.Combine(&ctx));
+  const auto fin = sink.Finalize(&ctx);
+  ASSERT_FALSE(fin.HasValue());
+  EXPECT_EQ(fin.GetStatus().GetCode(), StatusCode::kIsInfinity);
+}
+
 }  // namespace
 }  // namespace tinylamb

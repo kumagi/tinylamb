@@ -8129,6 +8129,47 @@ struct OocGroupAggSink::CompactState {
     return Status::kSuccess;
   }
 
+  [[nodiscard]] Status CheckGroupSumOverflowSlow(const uint8_t* rec,
+                                                 const AggFieldLayout& f,
+                                                 uint8_t kind) const {
+    if (GetEffectiveCount(rec, f, kind) <= 0) return Status::kSuccess;
+    if (kind == kKindInt64) {
+      return relational_detail::FinalizeInt64Sum(
+                 AggStateLayout::LoadInt128(rec, f))
+          .GetStatus();
+    }
+    if (kind == kKindUInt64) {
+      if (LoadUInt128(rec, f) > platform::UInt128{UINT64_MAX}) {
+        return StatusError(SC::kIsInfinity, "uint64 overflow in SUM");
+      }
+    } else if (kind == kKindDec64 || kind == kKindWideNumeric) {
+      auto num = LoadNumericValue(rec, f, kind);
+      if (!num.HasValue()) return num.GetStatus();
+    } else if (kind == kKindExact && !LoadExact(rec, f)->InfiniteInput() &&
+               std::isinf(LoadExact(rec, f)->Round())) {
+      return StatusError(SC::kIsInfinity, "SUM overflow: result is infinite");
+    }
+    return Status::kSuccess;
+  }
+
+  [[nodiscard]] inline Status CheckGroupSumOverflow(
+      const uint8_t* rec, const AggFieldLayout& f) const {
+    const uint8_t kind = GetKind(rec, f);
+    if (kind == kKindInt64) {
+      if (f.has_count && AggStateLayout::LoadI64(rec, f.count_offset) <= 0) {
+        return Status::kSuccess;
+      }
+      const platform::Int128 v = AggStateLayout::LoadInt128(rec, f);
+      if (v < platform::Int128{INT64_MIN} || v > platform::Int128{INT64_MAX})
+          [[unlikely]] {
+        return CheckGroupSumOverflowSlow(rec, f, kind);
+      }
+      return Status::kSuccess;
+    }
+    if (kind == kKindEmpty || kind == kKindDouble) return Status::kSuccess;
+    return CheckGroupSumOverflowSlow(rec, f, kind);
+  }
+
   // Check SUM overflow across all groups BEFORE pruning any group so
   // discarded groups never mask overflow errors.
   Status CheckAllGroupSumOverflows(
@@ -8147,26 +8188,7 @@ struct OocGroupAggSink::CompactState {
           if ((g & 4095U) == 0) {
             RETURN_IF_FAIL(CheckOocCancel(ctx));
           }
-          const uint8_t* rec = GroupPtr(g);
-          const uint8_t kind = GetKind(rec, f);
-          if (GetEffectiveCount(rec, f, kind) <= 0) continue;
-          if (kind == kKindInt64) {
-            auto total = relational_detail::FinalizeInt64Sum(
-                AggStateLayout::LoadInt128(rec, f));
-            if (!total.HasValue()) return total.GetStatus();
-          } else if (kind == kKindUInt64) {
-            if (LoadUInt128(rec, f) > platform::UInt128{UINT64_MAX}) {
-              return StatusError(SC::kIsInfinity, "uint64 overflow in SUM");
-            }
-          } else if (kind == kKindDec64 || kind == kKindWideNumeric) {
-            auto num = LoadNumericValue(rec, f, kind);
-            if (!num.HasValue()) return num.GetStatus();
-          } else if (kind == kKindExact &&
-                     !LoadExact(rec, f)->InfiniteInput() &&
-                     std::isinf(LoadExact(rec, f)->Round())) {
-            return StatusError(SC::kIsInfinity,
-                               "SUM overflow: result is infinite");
-          }
+          RETURN_IF_FAIL(CheckGroupSumOverflow(GroupPtr(g), f));
         }
       }
     }
@@ -8890,12 +8912,61 @@ struct OocGroupAggSink::CompactState {
                               out_chunks, out_group_count);
       }
     }
-    RETURN_IF_FAIL(CheckAllGroupSumOverflows(ctx, aggs));
     const size_t k = topk.keep_count;
     if (k == 0 || offset >= num_groups || offset >= k) {
+      RETURN_IF_FAIL(CheckAllGroupSumOverflows(ctx, aggs));
       *out_group_count = 0;
       return Status::kSuccess;
     }
+    // L-P1-7: fuse SUM overflow checks into the TopK scan pass so discarded
+    // groups still report overflow without scanning all groups twice.
+    std::array<const AggFieldLayout*, 32> sum_fields{};
+    size_t num_sum_fields = 0;
+    for (size_t a = 0; a < na; ++a) {
+      if (aggs[a] != nullptr && aggs[a]->GetType() == AT::kSum &&
+          aggs[a]->GetPartialMode() != PartialAggMode::kPartial &&
+          aggs[a]->GetPartialMode() != PartialAggMode::kCombine &&
+          (agg_expected_types[a] == VT::kInt64 ||
+           agg_expected_types[a] == VT::kDouble ||
+           agg_expected_types[a] == VT::kNumeric ||
+           agg_expected_types[a] == VT::kNull)) {
+        if (num_sum_fields == sum_fields.size()) {
+          RETURN_IF_FAIL(CheckAllGroupSumOverflows(ctx, aggs));
+          num_sum_fields = 0;
+          break;
+        }
+        sum_fields[num_sum_fields++] = &state_layout.fields[SlotIndex(a)];
+      }
+    }
+    auto may_overflow = [&](uint32_t g) noexcept -> bool {
+      const uint8_t* rec = GroupPtr(g);
+      for (size_t i = 0; i < num_sum_fields; ++i) {
+        const AggFieldLayout& f = *sum_fields[i];
+        const uint8_t kind = GetKind(rec, f);
+        if (kind == kKindInt64) {
+          if (f.has_count &&
+              AggStateLayout::LoadI64(rec, f.count_offset) <= 0) {
+            continue;
+          }
+          const platform::Int128 v = AggStateLayout::LoadInt128(rec, f);
+          if (v < platform::Int128{INT64_MIN} ||
+              v > platform::Int128{INT64_MAX}) [[unlikely]] {
+            return true;
+          }
+        } else if (kind != kKindEmpty && kind != kKindDouble) [[unlikely]] {
+          return true;
+        }
+      }
+      return false;
+    };
+    auto verify_group_overflow = [&](uint32_t g) -> Status {
+      const uint8_t* rec = GroupPtr(g);
+      for (size_t i = 0; i < num_sum_fields; ++i) {
+        const Status st = CheckGroupSumOverflow(rec, *sum_fields[i]);
+        if (!st.ok()) return st;
+      }
+      return Status::kSuccess;
+    };
     const bool use_fence =
         shared_fence != nullptr &&
         SupportsLeadKeyFence(shared_fence->KeySpec(), ng, aggs, output_schema);
@@ -8914,8 +8985,14 @@ struct OocGroupAggSink::CompactState {
           const int c = CompareGroupSlots(lhs, rhs, topk, aggs);
           return c != 0 ? (c < 0) : (lhs < rhs);
         };
+        if (num_sum_fields > 0 && may_overflow(0)) [[unlikely]] {
+          RETURN_IF_FAIL(verify_group_overflow(0));
+        }
         uint32_t worst = 0;
         for (uint32_t g = 1; g < static_cast<uint32_t>(num_groups); ++g) {
+          if (num_sum_fields > 0 && may_overflow(g)) [[unlikely]] {
+            RETURN_IF_FAIL(verify_group_overflow(g));
+          }
           if (heap_cmp(worst, g)) worst = g;
         }
         LeadKeyBound wb;
@@ -8938,6 +9015,9 @@ struct OocGroupAggSink::CompactState {
       heap.reserve(std::min(num_groups, k));
       for (uint32_t g = 0; g < static_cast<uint32_t>(num_groups); ++g) {
         if ((g & 4095U) == 0) RETURN_IF_FAIL(CheckOocCancel(ctx));
+        if (num_sum_fields > 0 && may_overflow(g)) [[unlikely]] {
+          RETURN_IF_FAIL(verify_group_overflow(g));
+        }
         if (strictly_worse_than_fence(g)) {
           ++pruned;
           continue;
@@ -8967,6 +9047,10 @@ struct OocGroupAggSink::CompactState {
     } else if (num_groups <= k) {
       heap.resize(num_groups);
       for (uint32_t g = 0; g < static_cast<uint32_t>(num_groups); ++g) {
+        if ((g & 4095U) == 0) RETURN_IF_FAIL(CheckOocCancel(ctx));
+        if (num_sum_fields > 0 && may_overflow(g)) [[unlikely]] {
+          RETURN_IF_FAIL(verify_group_overflow(g));
+        }
         heap[g] = g;
       }
       std::sort(heap.begin(), heap.end(), heap_cmp);
@@ -8980,6 +9064,10 @@ struct OocGroupAggSink::CompactState {
     } else {
       heap.reserve(k);
       for (uint32_t g = 0; g < static_cast<uint32_t>(k); ++g) {
+        if ((g & 4095U) == 0) RETURN_IF_FAIL(CheckOocCancel(ctx));
+        if (num_sum_fields > 0 && may_overflow(g)) [[unlikely]] {
+          RETURN_IF_FAIL(verify_group_overflow(g));
+        }
         heap.push_back(g);
       }
       std::make_heap(heap.begin(), heap.end(), heap_cmp);
@@ -8987,6 +9075,9 @@ struct OocGroupAggSink::CompactState {
            g < static_cast<uint32_t>(num_groups); ++g) {
         if ((g & 4095U) == 0) {
           RETURN_IF_FAIL(CheckOocCancel(ctx));
+        }
+        if (num_sum_fields > 0 && may_overflow(g)) [[unlikely]] {
+          RETURN_IF_FAIL(verify_group_overflow(g));
         }
         if (heap_cmp(g, heap.front())) {
           std::pop_heap(heap.begin(), heap.end(), heap_cmp);
