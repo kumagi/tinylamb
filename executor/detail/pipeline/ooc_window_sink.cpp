@@ -12773,7 +12773,7 @@ Status OocWindowSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
     for (size_t c = 0; c < cols; ++c) {
       const TileColumnView& cv = input.Col(c);
       if (cv.encoding == TileEncoding::kRowRef ||
-          cv.logical_type == VT::kNull ||
+          (cv.logical_type == VT::kNull && !cv.is_heterogeneous) ||
           cv.phys_type.kind == PhysTypeKind::kNull || cv.IsAllNull()) {
         continue;
       }
