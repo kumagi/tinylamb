@@ -13255,5 +13255,154 @@ TEST_F(ImplementationRulesTest,
   ASSERT_SUCCESS(tx.Abort());
 }
 
+TEST_F(ImplementationRulesTest,
+       L12Pass2ExcludesCompoundAggregatesAndWidthMismatch) {
+  const std::string sfx = RandomString(8);
+  TransactionContext tx = db_->BeginContext();
+  const std::string tn = "c2p10_t_" + sfx;
+  const Schema sc(
+      tn, {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  ASSERT_SUCCESS(db_->CreateTable(tx, sc).GetStatus());
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, tx.GetTable(tn));
+
+  TableStatistics st(sc);
+  st.Assign(100000,
+            {ColumnStats::FromRawParts(ValueType::kInt64, 100000, 0, 50000, {},
+                                       {}, {}, {}, 0.0),
+             ColumnStats::FromRawParts(ValueType::kInt64, 100000, 0, 50000, {},
+                                       {}, {}, {}, 0.0)},
+            1, true);
+  const Plan scan = std::make_shared<FullScanPlan>(*tbl, st);
+
+  const Expression sum_v = AggregateExpressionExp(
+      AggregationType::kSum, ColumnValueExp(ColumnName(tn, "v")), false);
+  const Expression sum_v_plus_1 = BinaryExpressionExp(
+      sum_v, BinaryOperation::kAdd, ConstantValueExp(Value(int64_t{1})));
+  const Expression having_s = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("", "s")), BinaryOperation::kGreaterThan,
+      ConstantValueExp(Value(int64_t{10})));
+
+  AggregatePayload pl_plain;
+  pl_plain.group_keys = {
+      NamedExpression("k", ColumnValueExp(ColumnName(tn, "k")))};
+  pl_plain.aggregates = {NamedExpression("s", sum_v)};
+  pl_plain.estimated_groups = 50000.0;
+  const Plan agg_plain = std::make_shared<HashAggregatePlan>(scan, pl_plain);
+
+  AggregatePayload pl_plain_having = pl_plain;
+  pl_plain_having.having = having_s;
+  const Plan agg_plain_having =
+      std::make_shared<HashAggregatePlan>(scan, pl_plain_having);
+
+  AggregatePayload pl_compound = pl_plain;
+  pl_compound.aggregates = {NamedExpression("s", sum_v_plus_1)};
+  const Plan agg_compound =
+      std::make_shared<HashAggregatePlan>(scan, pl_compound);
+
+  AggregatePayload pl_compound_having = pl_compound;
+  pl_compound_having.having = having_s;
+  const Plan agg_compound_having =
+      std::make_shared<HashAggregatePlan>(scan, pl_compound_having);
+
+  class WideSchemaAgg final : public AggregationPlan {
+   public:
+    WideSchemaAgg(Plan child, AggregatePayload payload, Schema wide)
+        : AggregationPlan(std::move(child), std::move(payload),
+                          AggregationStrategy::kHash),
+          wide_(std::move(wide)) {}
+    const Schema& GetSchema() const override { return wide_; }
+
+   private:
+    Schema wide_;
+  };
+  const Schema wide_sc(
+      "", {Column("k", ValueType::kInt64), Column("s", ValueType::kInt64),
+           Column("extra", ValueType::kInt64)});
+  const Plan agg_wide =
+      std::make_shared<WideSchemaAgg>(scan, pl_plain, wide_sc);
+
+  auto wrap_filter = [&](const Plan& p) -> Plan {
+    return std::make_shared<SelectionPlan>(
+        p, having_s, p->GetStats(), SelectionPlan::PrecomputedStatsTag{});
+  };
+
+  Memo memo;
+  const GroupId gu = memo.Build({tn});
+  const GroupId gd = memo.EnsureDerivedGroup({tn}, "down");
+  RuleContext rctx;
+  rctx.effective_dop = 1;
+  rctx.operator_memory_budget_bytes = size_t{64} << 10;
+
+  auto win_cost = [&](const Plan& up, const std::string& pcol) {
+    auto wf = std::make_shared<WindowFunctionCallExpression>();
+    wf->function = "ROW_NUMBER";
+    wf->partition_by = {ColumnValueExp(ColumnName("", pcol))};
+    wf->order_by = {WindowOrderTerm{
+        .expression = ColumnValueExp(ColumnName("", "s")), .ascending = true}};
+    LogicalExpression wle{
+        .operation = LogicalOperator::kWindow,
+        .children = {gu},
+        .target_list = {NamedExpression("rn", Expression(wf))}};
+    return FindRule("window")
+        .Apply(memo, gd, wle,
+               {BestPlan{.plan = up, .estimated_rows = 50000.0, .group = gu}},
+               {}, rctx)[0]
+        .local_cost;
+  };
+  auto agg_cost = [&](const Plan& up) {
+    LogicalExpression ale{
+        .operation = LogicalOperator::kAggregation,
+        .children = {gu},
+        .target_list = {NamedExpression(
+            "c", AggregateExpressionExp(AggregationType::kCount,
+                                        ColumnValueExp(ColumnName("", "s")),
+                                        false))},
+        .grouping_sets = {ColumnValueExp(ColumnName("", "k"))}};
+    return FindRule("aggregation")
+        .Apply(memo, gd, ale,
+               {BestPlan{.plan = up, .estimated_rows = 50000.0, .group = gu}},
+               {}, rctx)[0]
+        .local_cost;
+  };
+  auto dist_cost = [&](const Plan& up) {
+    LogicalExpression dle{.operation = LogicalOperator::kDistinct,
+                          .children = {gu}};
+    for (const auto& alt :
+         FindRule("distinct")
+             .Apply(
+                 memo, gd, dle,
+                 {BestPlan{.plan = up, .estimated_rows = 50000.0, .group = gu}},
+                 {}, rctx)) {
+      if (alt.plan->NodeKind() == PlanKind::kDistinct) {
+        return alt.local_cost;
+      }
+    }
+    return -1.0;
+  };
+
+  // Plain GroupAgg (with or without internal HAVING) qualifies for Pass 2 L12.
+  EXPECT_LT(win_cost(agg_plain, "k"), win_cost(wrap_filter(agg_plain), "k"));
+  EXPECT_LT(win_cost(agg_plain_having, "k"),
+            win_cost(wrap_filter(agg_plain_having), "k"));
+
+  // Compound aggregates (with and without HAVING) and width-mismatched
+  // aggregates fail closed across Window, GroupAgg, and Distinct.
+  EXPECT_DOUBLE_EQ(win_cost(agg_compound, "k"),
+                   win_cost(wrap_filter(agg_compound), "k"));
+  EXPECT_DOUBLE_EQ(win_cost(agg_compound_having, "k"),
+                   win_cost(wrap_filter(agg_compound_having), "k"));
+  EXPECT_DOUBLE_EQ(win_cost(agg_wide, "k"),
+                   win_cost(wrap_filter(agg_wide), "k"));
+  EXPECT_DOUBLE_EQ(agg_cost(agg_compound), agg_cost(wrap_filter(agg_compound)));
+  EXPECT_DOUBLE_EQ(agg_cost(agg_compound_having),
+                   agg_cost(wrap_filter(agg_compound_having)));
+  EXPECT_DOUBLE_EQ(dist_cost(agg_compound),
+                   dist_cost(wrap_filter(agg_compound)));
+  EXPECT_DOUBLE_EQ(dist_cost(agg_compound_having),
+                   dist_cost(wrap_filter(agg_compound_having)));
+
+  ASSERT_SUCCESS(tx.Abort());
+}
+
 }  // namespace
 }  // namespace tinylamb

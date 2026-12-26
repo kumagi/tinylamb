@@ -10303,7 +10303,24 @@ L12Upstream FindL12CoPartitionedUpstream(const Plan& input,
     const Schema& asc = agg->GetSchema();
     const Schema& in_sc = agg->Child()->GetSchema();
     const size_t ng = agg->GroupKeys().size();
-    if (ng > asc.ColumnCount()) {
+    const auto& aggs = agg->Aggregates();
+    if (ng > asc.ColumnCount() || aggs.size() > asc.ColumnCount() - ng ||
+        ng + aggs.size() != asc.ColumnCount()) {
+      return {};
+    }
+    // Compound aggregates (`!reduce->finalizers.empty()`, e.g. `SUM(v) + 1`)
+    // lower to a raw sink plus post-sink `ProjectOp` and (when
+    // `Having() != nullptr`) a post-sink `FilterOp` rejected by
+    // `IsAllowedChainStageOp`. Fail closed on compound aggregates (with or
+    // without `Having()`).
+    if (rg::any_of(aggs, [](const NE& ne) {
+          return !ne.expression || ne.expression->Type() != TT::kAggregateExp;
+        })) {
+      return {};
+    }
+    // Singleton reductions (`in_rows <= 1`) lower to `OocSingletonReduceSink`
+    // plus a trailing `FilterOp` when `Having() != nullptr`.
+    if (agg->Having() != nullptr && agg->Child()->EmitRowCount() <= 1) {
       return {};
     }
     if (require_exact_agg_keys && mapped.size() != ng) {
@@ -10314,9 +10331,18 @@ L12Upstream FindL12CoPartitionedUpstream(const Plan& input,
       if (!gk || gk->Type() != TT::kColumnValue || ContainsParameterSlot(gk)) {
         return {};
       }
+      const int ig = in_sc.Offset(AsCol(gk));
+      if (ig < 0 || ToSz(ig) >= in_sc.ColumnCount()) {
+        return {};
+      }
+      const Column& ic = in_sc.GetColumn(ToSz(ig));
       const Column& ac = asc.GetColumn(j);
+      if (ic.Type() != ac.Type() || ic.IsUnsigned() != ac.IsUnsigned()) {
+        return {};
+      }
       Collation ac_coll = CollationOf(ac.GetCollation());
-      if (CollationOfExpression(gk, in_sc) == Collation::kCaseInsensitive) {
+      if (CollationOf(ic.GetCollation()) == Collation::kCaseInsensitive ||
+          CollationOfExpression(gk, in_sc) == Collation::kCaseInsensitive) {
         ac_coll = Collation::kCaseInsensitive;
       }
       const auto matches_key = [&](const KeySlotMeta& dk) {
