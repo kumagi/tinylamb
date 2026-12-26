@@ -3450,34 +3450,11 @@ struct JitInt64Kernels::Impl : std::enable_shared_from_this<Impl> {
     const uint32_t* selection{nullptr};
     uint64_t const_mask{0};
     uint64_t const_null_mask{0};
-    uint64_t flags{0};
-  };
-  static_assert(sizeof(SortColDesc) == 48 &&
-                offsetof(SortColDesc, col_vals) == 0 &&
-                offsetof(SortColDesc, col_nulls) == 8 &&
-                offsetof(SortColDesc, selection) == 16 &&
-                offsetof(SortColDesc, const_mask) == 24 &&
-                offsetof(SortColDesc, const_null_mask) == 32 &&
-                offsetof(SortColDesc, flags) == 40);
-  struct SortFenceDesc {
-    const void* const* col_vals{nullptr};
-    const uint64_t* const* col_nulls{nullptr};
-    const uint32_t* selection{nullptr};
+    // Fence stages only.
+    uint64_t flags{0};  // bit 0: strict_less, bit 1: need_rest_on_accept
     const uint8_t* fence_key{nullptr};
     uint8_t* out_keys{nullptr};
-    uint64_t const_mask{0};
-    uint64_t const_null_mask{0};
-    uint64_t flags{0};  // bit 0: strict_less, bit 1: need_rest_on_accept
   };
-  static_assert(sizeof(SortFenceDesc) == 64 &&
-                offsetof(SortFenceDesc, col_vals) == 0 &&
-                offsetof(SortFenceDesc, col_nulls) == 8 &&
-                offsetof(SortFenceDesc, selection) == 16 &&
-                offsetof(SortFenceDesc, fence_key) == 24 &&
-                offsetof(SortFenceDesc, out_keys) == 32 &&
-                offsetof(SortFenceDesc, const_mask) == 40 &&
-                offsetof(SortFenceDesc, const_null_mask) == 48 &&
-                offsetof(SortFenceDesc, flags) == 56);
   enum class SortStageVariant : uint8_t {
     kNormCols = 0,
     kNormRows = 1,
@@ -3488,8 +3465,8 @@ struct JitInt64Kernels::Impl : std::enable_shared_from_this<Impl> {
   using SortNormColsFn = uint64_t (*)(uint64_t, const SortColDesc*, uint8_t*);
   using SortNormRowsFn = uint64_t (*)(uint64_t, const uint8_t* const*,
                                       uint8_t*);
-  using SortFenceColsFn = uint64_t (*)(uint64_t, const SortFenceDesc*,
-                                       uint32_t*, uint8_t*);
+  using SortFenceColsFn = uint64_t (*)(uint64_t, const SortColDesc*, uint32_t*,
+                                       uint8_t*);
   using SortCmpRowsFn = int32_t (*)(const uint8_t*, const uint8_t*);
   alignas(64) array<std::atomic<void*>, kSortVariantCount> sort_fns{};
   array<std::atomic<uint64_t>, kSortVariantCount> sort_failed_epoch{};
@@ -3740,7 +3717,9 @@ class CodegenBuilder {
                              Val* dense_span, Val* dense_null_gid,
                              Val* tile_gids);
   bool EmitSortStage(span<const JitSortKeySpec> keys,
-                     const SortKeyLayout& layout, int only_variant = -1);
+                     const SortKeyLayout& layout,
+                     JitInt64Kernels::Impl::SortStageVariant variant);
+  bool EmitSortCompareRows(span<const JitSortKeySpec> keys);
   // Opens a kernel over a read-only descriptor and, when `state_bytes > 0`, a
   // disjoint read-modify-write state record.
   LFn* OpenDescFn(Ty* ret, string_view name, size_t desc_bytes,
@@ -4059,9 +4038,11 @@ class CodegenBuilder {
   // `width` consecutive elements from `base[index]`.
   Val* EmitLaneLoad(unsigned width, Ty* elem, Val* base, Val* index) {
     if (width == 1U) return u.LoadAt(elem, base, index);
-    return u.b.CreateAlignedLoad(llvm::FixedVectorType::get(elem, width),
-                                 u.b.CreateInBoundsGEP(elem, base, index),
-                                 llvm::Align(elem->getScalarSizeInBits() / 8U));
+    return u.b.CreateAlignedLoad(
+        llvm::FixedVectorType::get(elem, width),
+        u.b.CreateInBoundsGEP(elem, base, index),
+        llvm::Align(elem->isPointerTy() ? alignof(void*)
+                                        : elem->getScalarSizeInBits() / 8U));
   }
 
   // NULL bits of `width` rows from `row`, which may straddle a bitmap word.
@@ -22852,558 +22833,48 @@ size_t JitSortStrideBytes(JitSortKeyKind kind) noexcept {
   return 0;
 }
 
-Val* EmitSwapBe32(IrUnit& u, Val* v) {
-  if constexpr (std::endian::native == std::endian::little) {
-    return u.b.CreateCall(u.Intrinsic(llvm::Intrinsic::bswap, {u.i32}), {v});
-  }
-  return v;
+void EmitPrefetch(IrUnit& u, Val* p, bool for_write) {
+  u.b.CreateCall(u.Intrinsic(Intr::prefetch, {u.ptr}),
+                 {p, u.I32(for_write ? 1 : 0), u.I32(1), u.I32(1)});
 }
 
-Val* EmitSwapBe64(IrUnit& u, Val* v) {
-  if constexpr (std::endian::native == std::endian::little) {
-    return u.b.CreateCall(u.Intrinsic(llvm::Intrinsic::bswap, {u.i64}), {v});
+// Big-endian byte order of a host integer, for any lane width.
+Val* EmitBigEndian(IrUnit& u, Val* v) {
+  if (std::endian::native == std::endian::big ||
+      v->getType()->getScalarSizeInBits() <= 8U) {
+    return v;
   }
-  return v;
+  return u.b.CreateCall(u.Intrinsic(Intr::bswap, {v->getType()}), {v});
 }
 
-void StoreUnaligned(IrUnit& u, Val* val, Val* ptr) {
-  auto* st = u.b.CreateStore(val, ptr);
-  st->setAlignment(llvm::Align(1));
+// Order-preserving unsigned image of a 64-bit cell (scalar or `<W x i64>`):
+// comparing images as unsigned integers follows the key's SQL order. NaN sorts
+// first and -0.0 equals +0.0.
+Val* EmitSortable64(IrUnit& u, JitSortKeyKind kind, Val* raw) {
+  Val* sign = LaneC(raw, uint64_t{1} << 63U);
+  if (kind == JitSortKeyKind::kUint64) return raw;
+  if (kind != JitSortKeyKind::kDouble) return u.Xor(raw, sign);
+  Val* zero = LaneC(raw, 0);
+  Val* exp = LaneC(raw, 0x7ff0000000000000ULL);
+  Val* is_nan =
+      u.And(u.Eq(u.And(raw, exp), exp),
+            u.Ne(u.And(raw, LaneC(raw, 0x000fffffffffffffULL)), zero));
+  Val* bits = u.Sel(u.Eq(raw, sign), zero, raw);
+  Val* flip = u.Sel(u.Slt(bits, zero), LaneC(raw, ~uint64_t{0}), sign);
+  return u.Sel(is_nan, zero, u.Xor(bits, flip));
+}
+// `image`, or its complement for a descending key.
+Val* EmitSortDirection(IrUnit& u, Val* image, Val* ascending) {
+  return u.Sel(ascending, image, u.Not(image));
 }
 
-Val* EmitDoubleToSortableU64Ir(IrUnit& u, Val* raw) {
-  Val* exp_mask = u.I64(0x7ff0000000000000ULL);
-  Val* mant_mask = u.I64(0x000fffffffffffffULL);
-  Val* is_nan = u.And(u.Eq(u.And(raw, exp_mask), exp_mask),
-                      u.Ne(u.And(raw, mant_mask), u.I64(0)));
-  Val* is_neg_zero = u.Eq(raw, u.I64(0x8000000000000000ULL));
-  Val* bits = u.Sel(is_neg_zero, u.I64(0), raw);
-  Val* is_neg = u.Slt(bits, u.I64(0));
-  Val* flip = u.Sel(is_neg, u.I64(~uint64_t{0}), u.I64(uint64_t{1} << 63U));
-  return u.Sel(is_nan, u.I64(0), u.Xor(bits, flip));
-}
-
-Val* EmitSwapBe64Vec(IrUnit& u, Val* v, unsigned w) {
-  if constexpr (std::endian::native == std::endian::little) {
-    auto* vty = llvm::FixedVectorType::get(u.i64, w);
-    return u.b.CreateCall(u.Intrinsic(llvm::Intrinsic::bswap, {vty}), {v});
-  }
-  return v;
-}
-
-Val* EmitSortKeyNorm64Vec(IrUnit& u, Val* raw_vec, const JitSortKeySpec& spec,
-                          unsigned w) {
-  auto splat = [&](uint64_t c) -> Val* {
-    return llvm::ConstantVector::getSplat(llvm::ElementCount::getFixed(w),
-                                          llvm::ConstantInt::get(u.i64, c));
-  };
-  constexpr uint64_t kSign64 = uint64_t{1} << 63U;
-  const uint64_t inv64 = spec.ascending ? uint64_t{0} : ~uint64_t{0};
-  using enum JitSortKeyKind;
-  if (spec.kind == kDouble) {
-    Val* exp_mask = splat(0x7ff0000000000000ULL);
-    Val* mant_mask = splat(0x000fffffffffffffULL);
-    Val* zero = splat(0ULL);
-    Val* is_nan = u.b.CreateAnd(
-        u.b.CreateICmpEQ(u.b.CreateAnd(raw_vec, exp_mask), exp_mask),
-        u.b.CreateICmpNE(u.b.CreateAnd(raw_vec, mant_mask), zero));
-    Val* is_neg_zero = u.b.CreateICmpEQ(raw_vec, splat(0x8000000000000000ULL));
-    Val* bits = u.b.CreateSelect(is_neg_zero, zero, raw_vec);
-    Val* is_neg = u.b.CreateICmpSLT(bits, zero);
-    Val* flip = u.b.CreateSelect(is_neg, splat(~uint64_t{0}), splat(kSign64));
-    Val* sortable = u.b.CreateSelect(is_nan, zero, u.b.CreateXor(bits, flip));
-    return inv64 != 0ULL ? u.b.CreateXor(sortable, splat(inv64)) : sortable;
-  }
-  const uint64_t xor_mask =
-      (spec.kind == kUint64 ? uint64_t{0} : kSign64) ^ inv64;
-  return xor_mask != 0ULL ? u.b.CreateXor(raw_vec, splat(xor_mask)) : raw_vec;
-}
-
-bool IsSimdFixed8SortKey(const JitSortKeySpec& spec) noexcept {
-  if (spec.nullable) return false;
-  using enum JitSortKeyKind;
-  return spec.kind == kInt64 || spec.kind == kDate || spec.kind == kTime ||
-         spec.kind == kDec64 || spec.kind == kUint64 || spec.kind == kDouble;
-}
-
-void EmitSortZeroFill(IrUnit& u, Val* dst, size_t off, size_t n, uint8_t byte) {
-  size_t pos = 0;
-  const uint64_t b64 = byte == 0 ? 0ULL : ~uint64_t{0};
-  const uint32_t b32 = byte == 0 ? 0U : ~uint32_t{0};
-  const uint16_t b16 = byte == 0 ? uint16_t{0} : ~uint16_t{0};
-  while (pos + 8U <= n) {
-    StoreUnaligned(u, u.I64(b64),
-                   u.b.CreateInBoundsGEP(u.i8, dst, u.I64(off + pos)));
-    pos += 8U;
-  }
-  if (pos + 4U <= n) {
-    StoreUnaligned(u, u.I32(b32),
-                   u.b.CreateInBoundsGEP(u.i8, dst, u.I64(off + pos)));
-    pos += 4U;
-  }
-  if (pos + 2U <= n) {
-    StoreUnaligned(u, u.b.getInt16(b16),
-                   u.b.CreateInBoundsGEP(u.i8, dst, u.I64(off + pos)));
-    pos += 2U;
-  }
-  if (pos < n) {
-    StoreUnaligned(u, u.b.getInt8(byte),
-                   u.b.CreateInBoundsGEP(u.i8, dst, u.I64(off + pos)));
-  }
-}
-
-struct SortKeyStepState {
-  Val* state{nullptr};   // i8 (0 = eq, 1 = less, 2 = greater) when fencing
-  Val* row_tb{nullptr};  // i8 (0/1) tie-break flag
+// The words of a fixed-width cell that compare in sequence.
+struct SortWord {
+  uint32_t offset;
+  JitSortKeyKind order;
+  bool is_i32{false};
 };
-
-void EmitSortStore(IrUnit& u, LFn* fn, Val* dst, Val* write_cond, Val* byte_off,
-                   Val* val, const std::string& tag) {
-  if (dst == nullptr) return;
-  auto emit_st = [&] {
-    StoreUnaligned(u, val, u.b.CreateInBoundsGEP(u.i8, dst, byte_off));
-  };
-  if (write_cond == nullptr) {
-    emit_st();
-    return;
-  }
-  auto* st_bb = u.BB(fn, tag + ".st");
-  auto* cont_bb = u.BB(fn, tag + ".sc");
-  u.b.CreateCondBr(write_cond, st_bb, cont_bb);
-  u.b.SetInsertPoint(st_bb);
-  emit_st();
-  u.b.CreateBr(cont_bb);
-  u.b.SetInsertPoint(cont_bb);
-}
-
-// Compares host-order sortable `val_host` against big-endian bytes at
-// `fence + byte_off` branchlessly (0 = eq, 1 = lt, 2 = gt), and optionally
-// writes big-endian `val_host` into `dst + byte_off`.
-Val* EmitSortPiece8(IrUnit& u, LFn* fn, Val* val, Val* dst, Val* write_cond,
-                    Val* fence, Val* byte_off, Val* state,
-                    const std::string& tag) {
-  EmitSortStore(u, fn, dst, write_cond, byte_off, val, tag);
-  if (fence == nullptr) return state;
-  Val* fv = u.Load(u.i8, u.b.CreateInBoundsGEP(u.i8, fence, byte_off), 1);
-  Val* gt = u.b.CreateICmpUGT(val, fv);
-  Val* lt = u.Ult(val, fv);
-  Val* cmp =
-      u.Sel(lt, u.b.getInt8(1), u.Sel(gt, u.b.getInt8(2), u.b.getInt8(0)));
-  return u.Sel(u.Eq(state, u.b.getInt8(0)), cmp, state);
-}
-
-Val* EmitSortPiece32(IrUnit& u, LFn* fn, Val* val_host, Val* dst,
-                     Val* write_cond, Val* fence, Val* byte_off, Val* state,
-                     const std::string& tag) {
-  if (dst != nullptr) {
-    EmitSortStore(u, fn, dst, write_cond, byte_off, EmitSwapBe32(u, val_host),
-                  tag);
-  }
-  if (fence == nullptr) return state;
-  Val* raw_f = u.Load(u.i32, u.b.CreateInBoundsGEP(u.i8, fence, byte_off), 1);
-  Val* fv = EmitSwapBe32(u, raw_f);
-  Val* gt = u.b.CreateICmpUGT(val_host, fv);
-  Val* lt = u.Ult(val_host, fv);
-  Val* cmp =
-      u.Sel(lt, u.b.getInt8(1), u.Sel(gt, u.b.getInt8(2), u.b.getInt8(0)));
-  return u.Sel(u.Eq(state, u.b.getInt8(0)), cmp, state);
-}
-
-Val* EmitSortPiece64(IrUnit& u, LFn* fn, Val* val_host, Val* dst,
-                     Val* write_cond, Val* fence, Val* byte_off, Val* state,
-                     const std::string& tag) {
-  if (dst != nullptr) {
-    EmitSortStore(u, fn, dst, write_cond, byte_off, EmitSwapBe64(u, val_host),
-                  tag);
-  }
-  if (fence == nullptr) return state;
-  Val* raw_f = u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, fence, byte_off), 1);
-  Val* fv = EmitSwapBe64(u, raw_f);
-  Val* gt = u.b.CreateICmpUGT(val_host, fv);
-  Val* lt = u.Ult(val_host, fv);
-  Val* cmp =
-      u.Sel(lt, u.b.getInt8(1), u.Sel(gt, u.b.getInt8(2), u.b.getInt8(0)));
-  return u.Sel(u.Eq(state, u.b.getInt8(0)), cmp, state);
-}
-
-Val* EmitSortPiece32(IrUnit& u, LFn* fn, Val* val_host, Val* dst,
-                     Val* write_cond, Val* fence, size_t byte_off, Val* state,
-                     const std::string& tag) {
-  return EmitSortPiece32(u, fn, val_host, dst, write_cond, fence,
-                         u.I64(byte_off), state, tag);
-}
-
-Val* EmitSortPiece64(IrUnit& u, LFn* fn, Val* val_host, Val* dst,
-                     Val* write_cond, Val* fence, size_t byte_off, Val* state,
-                     const std::string& tag) {
-  return EmitSortPiece64(u, fn, val_host, dst, write_cond, fence,
-                         u.I64(byte_off), state, tag);
-}
-
-llvm::StructType* SortKeyEntryType(llvm::LLVMContext& ctx) {
-  auto* i8 = llvm::Type::getInt8Ty(ctx);
-  auto* i16 = llvm::Type::getInt16Ty(ctx);
-  auto* i32 = llvm::Type::getInt32Ty(ctx);
-  return llvm::StructType::get(ctx, {i8, i8, i8, i8, i16, i16, i32, i32});
-}
-
-llvm::GlobalVariable* EmitSortKeyTable(IrUnit& u,
-                                       span<const JitSortKeySpec> keys,
-                                       const SortKeyLayout& layout) {
-  auto* entry_ty = SortKeyEntryType(*u.ctx);
-  auto* i8 = u.i8;
-  auto* i16 = llvm::Type::getInt16Ty(*u.ctx);
-  auto* i32 = u.i32;
-  std::vector<llvm::Constant*> elems;
-  elems.reserve(keys.size());
-  for (size_t k = 0; k < keys.size(); ++k) {
-    const JitSortKeySpec& s = keys[k];
-    const uint8_t flags = static_cast<uint8_t>((s.ascending ? 1U : 0U) |
-                                               (s.nulls_first ? 2U : 0U) |
-                                               (s.nullable ? 4U : 0U));
-    const uint8_t payload =
-        static_cast<uint8_t>(SortKeyPayloadBytes(s.kind, s.str_prefix_len));
-    const uint8_t stride = static_cast<uint8_t>(JitSortStrideBytes(s.kind));
-    elems.push_back(llvm::ConstantStruct::get(
-        entry_ty,
-        {llvm::ConstantInt::get(i8, static_cast<uint8_t>(s.kind)),
-         llvm::ConstantInt::get(i8, flags), llvm::ConstantInt::get(i8, payload),
-         llvm::ConstantInt::get(i8, stride),
-         llvm::ConstantInt::get(i16, s.null_bit_index),
-         llvm::ConstantInt::get(i16, 0),
-         llvm::ConstantInt::get(i32, s.row_byte_offset),
-         llvm::ConstantInt::get(i32,
-                                static_cast<uint32_t>(layout.offsets[k]))}));
-  }
-  auto* arr_ty = llvm::ArrayType::get(entry_ty, keys.size());
-  auto* init = llvm::ConstantArray::get(arr_ty, elems);
-  auto* gv = new llvm::GlobalVariable(*u.mod, arr_ty, /*isConstant=*/true,
-                                      llvm::GlobalValue::PrivateLinkage, init,
-                                      "tinylamb_sort_keys");
-  gv->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
-  gv->setAlignment(llvm::Align(4));
-  return gv;
-}
-
-SortKeyStepState EmitEncodeOneSortKeyDynamicIr(
-    IrUnit& u, LFn* fn, Val* kind, Val* asc, Val* nf, Val* nullable,
-    Val* payload_bytes, Val* key_off, Val* cell_ptr, Val* is_null, Val* dst,
-    Val* write_cond, Val* fence, Val* state, Val* row_tb, bool compute_tb) {
-  using enum JitSortKeyKind;
-  Val* is_var = u.Or(u.Eq(kind, u.b.getInt8(static_cast<uint8_t>(kVarChar))),
-                     u.Eq(kind, u.b.getInt8(static_cast<uint8_t>(kBytes))));
-  Val* null_tag = u.Sel(nf, u.b.getInt8(0), u.b.getInt8(2));
-  auto* tag_bb = u.BB(fn, "dk.tag");
-  auto* after_tag_bb = u.BB(fn, "dk.atag");
-  auto* entry_bb = u.b.GetInsertBlock();
-  u.b.CreateCondBr(nullable, tag_bb, after_tag_bb);
-  u.b.SetInsertPoint(tag_bb);
-  Val* tag_v = u.Sel(is_null, null_tag, u.b.getInt8(1));
-  Val* tag_st = EmitSortPiece8(u, fn, tag_v, dst, write_cond, fence, key_off,
-                               state, "dk.nt");
-  Val* next_p_off = u.Add(key_off, u.I64(1));
-  auto* tag_end = u.b.GetInsertBlock();
-  u.b.CreateBr(after_tag_bb);
-  u.b.SetInsertPoint(after_tag_bb);
-  Val* p_off = u.Phi2(u.i64, key_off, entry_bb, next_p_off, tag_end);
-  state =
-      fence != nullptr ? u.Phi2(u.i8, state, entry_bb, tag_st, tag_end) : state;
-
-  auto* null_bb = u.BB(fn, "dk.null");
-  auto* val_bb = u.BB(fn, "dk.val");
-  auto* join_bb = u.BB(fn, "dk.join");
-  u.b.CreateCondBr(is_null, null_bb, val_bb);
-
-  u.b.SetInsertPoint(null_bb);
-  Val* null_pad =
-      u.Sel(u.And(is_var, u.Not(asc)), u.b.getInt8(0xff), u.b.getInt8(0x00));
-  Val* null_st = state;
-  {
-    vector<Val*> init_vals;
-    if (fence != nullptr) init_vals.push_back(null_st);
-    auto nres = u.ForLoop(
-        fn, u.I64(0), payload_bytes, u.I64(1), init_vals, nullptr, "dk.np",
-        [&](Val* b, const vector<llvm::PHINode*>& phis) -> vector<Val*> {
-          Val* cur_st = fence != nullptr ? phis[0] : nullptr;
-          Val* ns = EmitSortPiece8(u, fn, null_pad, dst, write_cond, fence,
-                                   u.Add(p_off, b), cur_st, "dk.npb");
-          return fence != nullptr ? vector<Val*>{ns} : vector<Val*>{};
-        },
-        /*nuw_step=*/true);
-    if (fence != nullptr) null_st = nres[0];
-  }
-  auto* null_end = u.b.GetInsertBlock();
-  u.b.CreateBr(join_bb);
-
-  u.b.SetInsertPoint(val_bb);
-  constexpr uint64_t kSign64 = uint64_t{1} << 63U;
-  Val* inv64 = u.Sel(asc, u.I64(0), u.I64(~uint64_t{0}));
-  Val* inv32 = u.Sel(asc, u.I32(0), u.I32(~uint32_t{0}));
-  auto* sw_done = u.BB(fn, "dk.swd");
-  auto* s64_bb = u.BB(fn, "dk.s64");
-  auto* u64_bb = u.BB(fn, "dk.u64");
-  auto* dbl_bb = u.BB(fn, "dk.dbl");
-  auto* ts_bb = u.BB(fn, "dk.ts");
-  auto* iv_bb = u.BB(fn, "dk.iv");
-  auto* var_bb = u.BB(fn, "dk.var");
-  auto* sw = u.b.CreateSwitch(kind, sw_done, 11);
-  sw->addCase(u.b.getInt8(static_cast<uint8_t>(kInt64)), s64_bb);
-  sw->addCase(u.b.getInt8(static_cast<uint8_t>(kDate)), s64_bb);
-  sw->addCase(u.b.getInt8(static_cast<uint8_t>(kTime)), s64_bb);
-  sw->addCase(u.b.getInt8(static_cast<uint8_t>(kDec64)), s64_bb);
-  sw->addCase(u.b.getInt8(static_cast<uint8_t>(kUint64)), u64_bb);
-  sw->addCase(u.b.getInt8(static_cast<uint8_t>(kDouble)), dbl_bb);
-  sw->addCase(u.b.getInt8(static_cast<uint8_t>(kTimestamp)), ts_bb);
-  sw->addCase(u.b.getInt8(static_cast<uint8_t>(kDatetime)), ts_bb);
-  sw->addCase(u.b.getInt8(static_cast<uint8_t>(kInterval)), iv_bb);
-  sw->addCase(u.b.getInt8(static_cast<uint8_t>(kVarChar)), var_bb);
-  sw->addCase(u.b.getInt8(static_cast<uint8_t>(kBytes)), var_bb);
-
-  auto* sw_st_phi = fence != nullptr
-                        ? llvm::PHINode::Create(u.i8, 7, "dk.sst", sw_done)
-                        : nullptr;
-  auto* sw_tb_phi = llvm::PHINode::Create(u.i8, 7, "dk.stb", sw_done);
-  auto finish_case = [&](Val* cst, Val* ctb) {
-    auto* cur = u.b.GetInsertBlock();
-    if (sw_st_phi != nullptr) sw_st_phi->addIncoming(cst, cur);
-    sw_tb_phi->addIncoming(ctb, cur);
-    u.b.CreateBr(sw_done);
-  };
-  if (sw_st_phi != nullptr) sw_st_phi->addIncoming(state, val_bb);
-  sw_tb_phi->addIncoming(row_tb, val_bb);
-
-  u.b.SetInsertPoint(s64_bb);
-  {
-    Val* v = u.Load(u.i64, cell_ptr, 1);
-    Val* st = EmitSortPiece64(u, fn, u.Xor(u.Xor(v, u.I64(kSign64)), inv64),
-                              dst, write_cond, fence, p_off, state, "dk.s64");
-    finish_case(st, row_tb);
-  }
-  u.b.SetInsertPoint(u64_bb);
-  {
-    Val* v = u.Load(u.i64, cell_ptr, 1);
-    Val* st = EmitSortPiece64(u, fn, u.Xor(v, inv64), dst, write_cond, fence,
-                              p_off, state, "dk.u64");
-    finish_case(st, row_tb);
-  }
-  u.b.SetInsertPoint(dbl_bb);
-  {
-    Val* raw = u.Load(u.i64, cell_ptr, 1);
-    Val* st =
-        EmitSortPiece64(u, fn, u.Xor(EmitDoubleToSortableU64Ir(u, raw), inv64),
-                        dst, write_cond, fence, p_off, state, "dk.dbl");
-    finish_case(st, row_tb);
-  }
-  u.b.SetInsertPoint(ts_bb);
-  {
-    Val* sec = u.Load(u.i64, cell_ptr, 1);
-    Val* ns = u.Load(u.i32, u.b.CreateInBoundsGEP(u.i8, cell_ptr, u.I64(8)), 1);
-    Val* st = EmitSortPiece64(u, fn, u.Xor(u.Xor(sec, u.I64(kSign64)), inv64),
-                              dst, write_cond, fence, p_off, state, "dk.ts");
-    st = EmitSortPiece32(u, fn, u.Xor(ns, inv32), dst, write_cond, fence,
-                         u.Add(p_off, u.I64(8)), st, "dk.tn");
-    finish_case(st, row_tb);
-  }
-  u.b.SetInsertPoint(iv_bb);
-  {
-    Val* mo = u.Load(u.i64, cell_ptr, 1);
-    Val* dy = u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, cell_ptr, u.I64(8)), 1);
-    Val* ns =
-        u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, cell_ptr, u.I64(16)), 1);
-    Val* st = EmitSortPiece64(u, fn, u.Xor(u.Xor(mo, u.I64(kSign64)), inv64),
-                              dst, write_cond, fence, p_off, state, "dk.im");
-    st =
-        EmitSortPiece64(u, fn, u.Xor(u.Xor(dy, u.I64(kSign64)), inv64), dst,
-                        write_cond, fence, u.Add(p_off, u.I64(8)), st, "dk.id");
-    st = EmitSortPiece64(u, fn, u.Xor(u.Xor(ns, u.I64(kSign64)), inv64), dst,
-                         write_cond, fence, u.Add(p_off, u.I64(16)), st,
-                         "dk.in");
-    finish_case(st, row_tb);
-  }
-  u.b.SetInsertPoint(var_bb);
-  {
-    Val* len = u.Load(u.i32, cell_ptr, 1);
-    Val* is_inline = u.Ule(len, u.I32(StringSlice::kInlineLimit));
-    Val* inline_ptr = u.b.CreateInBoundsGEP(u.i8, cell_ptr, u.I64(4));
-    Val* heap_ptr = u.IfElse(
-        is_inline, "dk.sp", [&] { return inline_ptr; },
-        [&] {
-          return u.Load(u.ptr, u.b.CreateInBoundsGEP(u.i8, cell_ptr, u.I64(8)),
-                        1);
-        });
-    Val* v_tb = row_tb;
-    if (compute_tb) {
-      Val* p32 = u.b.CreateTrunc(payload_bytes, u.i32);
-      v_tb = u.Or(v_tb, u.Z8(u.b.CreateICmpUGT(len, p32)));
-    }
-    vector<Val*> init_vals{v_tb};
-    if (fence != nullptr) init_vals.push_back(state);
-    auto sres = u.ForLoop(
-        fn, u.I64(0), payload_bytes, u.I64(1), init_vals, nullptr, "dk.sl",
-        [&](Val* b, const vector<llvm::PHINode*>& phis) -> vector<Val*> {
-          Val* cur_tb = phis[0];
-          Val* cur_st = fence != nullptr ? phis[1] : nullptr;
-          Val* b32 = u.b.CreateTrunc(b, u.i32);
-          Val* in_range = u.Ult(b32, len);
-          Val* ch = u.IfElse(
-              in_range, "dk.sb",
-              [&] {
-                return u.Load(u.i8, u.b.CreateInBoundsGEP(u.i8, heap_ptr, b),
-                              1);
-              },
-              [&] { return u.b.getInt8(0); });
-          if (compute_tb) {
-            cur_tb =
-                u.Or(cur_tb, u.Z8(u.And(in_range, u.Eq(ch, u.b.getInt8(0)))));
-          }
-          Val* enc = u.Sel(asc, ch, u.Xor(ch, u.b.getInt8(0xff)));
-          Val* next_st = EmitSortPiece8(u, fn, enc, dst, write_cond, fence,
-                                        u.Add(p_off, b), cur_st, "dk.sw");
-          return fence != nullptr ? vector<Val*>{cur_tb, next_st}
-                                  : vector<Val*>{cur_tb};
-        },
-        /*nuw_step=*/true);
-    finish_case(fence != nullptr ? sres[1] : nullptr, sres[0]);
-  }
-  u.b.SetInsertPoint(sw_done);
-  Val* val_st = sw_st_phi != nullptr ? static_cast<Val*>(sw_st_phi) : state;
-  Val* val_tb = sw_tb_phi;
-  auto* val_end = u.b.GetInsertBlock();
-  u.b.CreateBr(join_bb);
-
-  u.b.SetInsertPoint(join_bb);
-  Val* out_st = fence != nullptr
-                    ? u.Phi2(u.i8, null_st, null_end, val_st, val_end)
-                    : state;
-  Val* out_tb = u.Phi2(u.i8, row_tb, null_end, val_tb, val_end);
-  return {out_st, out_tb};
-}
-
-LFn* EmitSortEncKeyHelper(IrUnit& u) {
-  // Packs (key_off:16 | payload:8 | kind:8 | flags:8 | is_null:1 | compute_tb:1
-  // | row_tb:1 | state:2) into i64 %3; returns (state:8 | tb:8).
-  // Keeping this helper out-of-line for >3-key loops prevents outer-loop state
-  // (col_vals/col_nulls/selection/const_mask/out_rows/out_n) from colliding
-  // with inner switch/byte-loop registers and spilling to (%rsp).
-  LFn* fn = u.CreateFn(u.i64, {u.ptr, u.ptr, u.ptr, u.i64},
-                       "tinylamb_sort_enc_key", LFn::PrivateLinkage,
-                       /*noalias=*/{}, /*readonly=*/{1, 2}, /*writeonly=*/{0},
-                       /*nocapture=*/{0, 1, 2});
-  fn->addFnAttr(llvm::Attribute::NoUnwind);
-  fn->addFnAttr(llvm::Attribute::WillReturn);
-  fn->addFnAttr(llvm::Attribute::NoInline);
-  auto* it = fn->arg_begin();
-  Val *dst = it++, *fence = it++, *cell_ptr = it++, *packed = it++;
-  u.Entry(fn);
-  auto* null_ptr =
-      llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(u.ptr));
-  Val* key_off = u.And(packed, u.I64(0xffff));
-  Val* payload_bytes = u.And(u.LShr(packed, u.I64(16)), u.I64(0xff));
-  Val* kind = u.b.CreateTrunc(u.LShr(packed, u.I64(24)), u.i8);
-  Val* flags = u.b.CreateTrunc(u.LShr(packed, u.I64(32)), u.i8);
-  Val* asc = u.Ne(u.And(flags, u.b.getInt8(1)), u.b.getInt8(0));
-  Val* nf = u.Ne(u.And(flags, u.b.getInt8(2)), u.b.getInt8(0));
-  Val* nullable = u.Ne(u.And(flags, u.b.getInt8(4)), u.b.getInt8(0));
-  Val* is_null = u.Ne(u.And(u.LShr(packed, u.I64(40)), u.I64(1)), u.I64(0));
-  Val* compute_tb = u.Ne(u.And(u.LShr(packed, u.I64(41)), u.I64(1)), u.I64(0));
-  Val* row_tb =
-      u.b.CreateTrunc(u.And(u.LShr(packed, u.I64(42)), u.I64(1)), u.i8);
-  Val* state =
-      u.b.CreateTrunc(u.And(u.LShr(packed, u.I64(43)), u.I64(3)), u.i8);
-  Val* has_dst = u.Ne(dst, null_ptr);
-  Val* has_fence = u.Ne(fence, null_ptr);
-  auto* f_bb = u.BB(fn, "eh.f");
-  auto* nf_bb = u.BB(fn, "eh.nf");
-  u.b.CreateCondBr(has_fence, f_bb, nf_bb);
-
-  u.b.SetInsertPoint(f_bb);
-  {
-    auto step = EmitEncodeOneSortKeyDynamicIr(
-        u, fn, kind, asc, nf, nullable, payload_bytes, key_off, cell_ptr,
-        is_null, dst, has_dst, fence, state, row_tb, true);
-    Val* ret = u.Or(u.Z64(step.state), u.Shl(u.Z64(step.row_tb), u.I64(8)));
-    Ret(u, ret);
-  }
-  u.b.SetInsertPoint(nf_bb);
-  {
-    auto* tb_bb = u.BB(fn, "eh.nfb");
-    auto* ntb_bb = u.BB(fn, "eh.nfc");
-    u.b.CreateCondBr(compute_tb, tb_bb, ntb_bb);
-    u.b.SetInsertPoint(tb_bb);
-    {
-      auto step = EmitEncodeOneSortKeyDynamicIr(
-          u, fn, kind, asc, nf, nullable, payload_bytes, key_off, cell_ptr,
-          is_null, dst, nullptr, nullptr, nullptr, row_tb, true);
-      Ret(u, u.Shl(u.Z64(step.row_tb), u.I64(8)));
-    }
-    u.b.SetInsertPoint(ntb_bb);
-    {
-      (void)EmitEncodeOneSortKeyDynamicIr(
-          u, fn, kind, asc, nf, nullable, payload_bytes, key_off, cell_ptr,
-          is_null, dst, nullptr, nullptr, nullptr, row_tb, false);
-      Ret(u, u.Shl(u.Z64(row_tb), u.I64(8)));
-    }
-  }
-  return fn;
-}
-
-pair<Val*, Val*> EmitResolveColCellDynamicIr(IrUnit& u, LFn* fn, Val* k,
-                                             Val* kind, Val* nullable,
-                                             Val* stride, Val* desc,
-                                             size_t const_mask_off, Val* phys64,
-                                             Val* row_null) {
-  auto* null_ptr =
-      llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(u.ptr));
-  Val* col_vals_arr = u.Load(u.ptr, desc, 8);
-  Val* col_nulls_arr =
-      u.Load(u.ptr, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(8)), 8);
-  Val* const_mask = u.Load(
-      u.i64, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(const_mask_off)), 8);
-  Val* const_null_mask = u.Load(
-      u.i64, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(const_mask_off + 8U)), 8);
-  Val* is_knull =
-      u.Eq(kind, u.b.getInt8(static_cast<uint8_t>(JitSortKeyKind::kNull)));
-  Val* bit = u.Shl(u.I64(1), k);
-  Val* is_const = u.Ne(u.And(const_mask, bit), u.I64(0));
-  Val* is_const_null = u.Ne(u.And(const_null_mask, bit), u.I64(0));
-  Val* has_nulls = u.Ne(col_nulls_arr, null_ptr);
-  Val* flat_null = u.IfElse(
-      u.Or(is_knull,
-           u.Or(row_null, u.Or(is_const, u.Not(u.And(nullable, has_nulls))))),
-      "drc.fn", [&] { return u.b.getFalse(); },
-      [&] {
-        Val* bm = u.LoadAt(u.ptr, col_nulls_arr, k, 8);
-        return u.IfElse(
-            u.Eq(bm, null_ptr), "drc.bm", [&] { return u.b.getFalse(); },
-            [&] {
-              Val* word = u.LoadAt(u.i64, bm, u.LShr(phys64, u.I64(6)), 8);
-              Val* mask = u.Shl(u.I64(1), u.And(phys64, u.I64(63)));
-              return u.Ne(u.And(word, mask), u.I64(0));
-            });
-      });
-  Val* col_null =
-      u.Or(is_knull, u.Or(row_null, u.Sel(is_const, is_const_null,
-                                          u.And(nullable, flat_null))));
-  Val* cell = u.IfElse(
-      is_knull, "drc.c", [&] { return static_cast<Val*>(null_ptr); },
-      [&] {
-        Val* base = u.LoadAt(u.ptr, col_vals_arr, k, 8);
-        Val* idx_off =
-            u.Sel(u.Or(is_const, col_null), u.I64(0), u.Mul(phys64, stride));
-        return static_cast<Val*>(u.b.CreateGEP(u.i8, base, idx_off));
-      });
-  (void)fn;
-  return {cell, col_null};
-}
-
-// Encodes key `k` at `base_off` (and compares against `fence` when non-null).
-// Never dereferences `cell_ptr` when `is_null` is true.
-SortKeyStepState EmitEncodeOneSortKeyIr(IrUnit& u, LFn* fn, size_t k,
-                                        const JitSortKeySpec& spec,
-                                        size_t base_off, Val* cell_ptr,
-                                        Val* is_null, Val* dst, Val* write_cond,
-                                        Val* fence, Val* state, Val* row_tb,
-                                        bool compute_tb) {
+span<const SortWord> SortWordsOf(JitSortKeyKind kind) {
   using enum JitSortKeyKind;
   static_assert(offsetof(TimestampValue, seconds) == 0 &&
                 offsetof(TimestampValue, nanos) == 8 &&
@@ -23412,1104 +22883,815 @@ SortKeyStepState EmitEncodeOneSortKeyIr(IrUnit& u, LFn* fn, size_t k,
                 offsetof(IntervalValue, days) == 8 &&
                 offsetof(IntervalValue, nanos) == 16 &&
                 sizeof(IntervalValue) == 24);
-  static_assert(offsetof(StringSlice, length) == 0 &&
-                offsetof(StringSlice, prefix) == 4 &&
-                offsetof(StringSlice, tail) == 8 && sizeof(StringSlice) == 16);
-  const std::string pfx = "sk" + std::to_string(k);
-  const uint8_t null_tag = spec.nulls_first ? uint8_t{0} : uint8_t{2};
-  const size_t payload_bytes =
-      SortKeyPayloadBytes(spec.kind, spec.str_prefix_len);
-  const size_t p_off = base_off + (spec.nullable ? size_t{1} : size_t{0});
-  const bool is_var = spec.kind == kVarChar || spec.kind == kBytes;
-
-  if (spec.kind == kNull) {
-    if (spec.nullable) {
-      state = EmitSortPiece8(u, fn, u.b.getInt8(null_tag), dst, write_cond,
-                             fence, u.I64(base_off), state, pfx + ".nt");
-    }
-    return {state, row_tb};
-  }
-  if (spec.nullable) {
-    Val* tag_v = u.Sel(is_null, u.b.getInt8(null_tag), u.b.getInt8(1));
-    state = EmitSortPiece8(u, fn, tag_v, dst, write_cond, fence,
-                           u.I64(base_off), state, pfx + ".nt");
-  }
-  if (payload_bytes == 0) {
-    if (is_var && compute_tb) {
-      Val* nonnull_tb = u.IfElse(
-          is_null, pfx + ".nntb", [&] { return row_tb; },
-          [&] {
-            Val* len = u.Load(u.i32, cell_ptr, 1);
-            return u.Or(row_tb, u.Z8(u.Ne(len, u.I32(0))));
-          });
-      return {state, nonnull_tb};
-    }
-    return {state, row_tb};
-  }
-
-  auto* null_bb = u.BB(fn, pfx + ".null");
-  auto* val_bb = u.BB(fn, pfx + ".val");
-  auto* join_bb = u.BB(fn, pfx + ".join");
-  u.b.CreateCondBr(is_null, null_bb, val_bb);
-
-  u.b.SetInsertPoint(null_bb);
-  const uint8_t null_pad = (is_var && !spec.ascending) ? 0xff : 0x00;
-  Val* null_st = state;
-  if (!spec.nullable && fence != nullptr) {
-    if (payload_bytes == 8U) {
-      null_st = EmitSortPiece64(
-          u, fn, u.I64(null_pad == 0 ? 0ULL : ~uint64_t{0}), dst, write_cond,
-          fence, p_off, null_st, pfx + ".np64");
-    } else {
-      auto np_res = u.ForLoop(
-          fn, u.I64(0), u.I64(payload_bytes), u.I64(1), {null_st}, nullptr,
-          pfx + ".np",
-          [&](Val* b, const vector<llvm::PHINode*>& phis) -> vector<Val*> {
-            Val* off = u.Add(u.I64(p_off), b);
-            return {EmitSortPiece8(u, fn, u.b.getInt8(null_pad), dst,
-                                   write_cond, fence, off, phis[0],
-                                   pfx + ".npb")};
-          },
-          /*nuw_step=*/true);
-      null_st = np_res[0];
-    }
-  } else if (dst != nullptr) {
-    if (write_cond == nullptr) {
-      EmitSortZeroFill(u, dst, p_off, payload_bytes, null_pad);
-    } else {
-      auto* z_bb = u.BB(fn, pfx + ".nz");
-      auto* zd_bb = u.BB(fn, pfx + ".nzd");
-      u.b.CreateCondBr(write_cond, z_bb, zd_bb);
-      u.b.SetInsertPoint(z_bb);
-      EmitSortZeroFill(u, dst, p_off, payload_bytes, null_pad);
-      u.b.CreateBr(zd_bb);
-      u.b.SetInsertPoint(zd_bb);
-    }
-  }
-  auto* null_end = u.b.GetInsertBlock();
-  u.b.CreateBr(join_bb);
-
-  u.b.SetInsertPoint(val_bb);
-  Val* val_st = state;
-  Val* val_tb = row_tb;
-  constexpr uint64_t kSign64 = uint64_t{1} << 63U;
-  Val* inv64 = u.I64(spec.ascending ? uint64_t{0} : ~uint64_t{0});
-  Val* inv32 = u.I32(spec.ascending ? uint32_t{0} : ~uint32_t{0});
-  switch (spec.kind) {
-    case kNull:
-      break;
+  static constexpr array<SortWord, 1> kSigned{{{0, kInt64}}};
+  static constexpr array<SortWord, 1> kUnsigned{{{0, kUint64}}};
+  static constexpr array<SortWord, 1> kReal{{{0, kDouble}}};
+  static constexpr array<SortWord, 2> kInstant{
+      {{0, kInt64}, {8, kUint64, true}}};
+  static constexpr array<SortWord, 3> kSpan{
+      {{0, kInt64}, {8, kInt64}, {16, kInt64}}};
+  switch (kind) {
     case kInt64:
     case kDate:
     case kTime:
-    case kDec64: {
-      Val* v = u.Load(u.i64, cell_ptr, 1);
-      Val* norm = u.Xor(u.Xor(v, u.I64(kSign64)), inv64);
-      val_st = EmitSortPiece64(u, fn, norm, dst, write_cond, fence, p_off,
-                               val_st, pfx);
-      break;
-    }
-    case kUint64: {
-      Val* v = u.Load(u.i64, cell_ptr, 1);
-      Val* norm = u.Xor(v, inv64);
-      val_st = EmitSortPiece64(u, fn, norm, dst, write_cond, fence, p_off,
-                               val_st, pfx);
-      break;
-    }
-    case kDouble: {
-      Val* raw = u.Load(u.i64, cell_ptr, 1);
-      Val* norm = u.Xor(EmitDoubleToSortableU64Ir(u, raw), inv64);
-      val_st = EmitSortPiece64(u, fn, norm, dst, write_cond, fence, p_off,
-                               val_st, pfx);
-      break;
-    }
+    case kDec64:
+      return kSigned;
+    case kUint64:
+      return kUnsigned;
+    case kDouble:
+      return kReal;
     case kTimestamp:
-    case kDatetime: {
-      Val* sec = u.Load(u.i64, cell_ptr, 1);
-      Val* ns =
-          u.Load(u.i32, u.b.CreateInBoundsGEP(u.i8, cell_ptr, u.I64(8)), 1);
-      Val* nsec = u.Xor(u.Xor(sec, u.I64(kSign64)), inv64);
-      Val* nns = u.Xor(ns, inv32);
-      val_st = EmitSortPiece64(u, fn, nsec, dst, write_cond, fence, p_off,
-                               val_st, pfx + ".s");
-      val_st = EmitSortPiece32(u, fn, nns, dst, write_cond, fence, p_off + 8U,
-                               val_st, pfx + ".n");
-      break;
-    }
-    case kInterval: {
-      Val* mo = u.Load(u.i64, cell_ptr, 1);
-      Val* dy =
-          u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, cell_ptr, u.I64(8)), 1);
-      Val* ns =
-          u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, cell_ptr, u.I64(16)), 1);
-      val_st =
-          EmitSortPiece64(u, fn, u.Xor(u.Xor(mo, u.I64(kSign64)), inv64), dst,
-                          write_cond, fence, p_off, val_st, pfx + ".m");
-      val_st =
-          EmitSortPiece64(u, fn, u.Xor(u.Xor(dy, u.I64(kSign64)), inv64), dst,
-                          write_cond, fence, p_off + 8U, val_st, pfx + ".d");
-      val_st =
-          EmitSortPiece64(u, fn, u.Xor(u.Xor(ns, u.I64(kSign64)), inv64), dst,
-                          write_cond, fence, p_off + 16U, val_st, pfx + ".n");
-      break;
-    }
+    case kDatetime:
+      return kInstant;
+    case kInterval:
+      return kSpan;
+    case kNull:
     case kVarChar:
-    case kBytes: {
-      Val* len = u.Load(u.i32, cell_ptr, 1);
-      Val* is_inline = u.Ule(len, u.I32(StringSlice::kInlineLimit));
-      Val* inline_ptr = u.b.CreateInBoundsGEP(u.i8, cell_ptr, u.I64(4));
-      Val* heap_ptr = u.IfElse(
-          is_inline, pfx + ".sp", [&] { return inline_ptr; },
-          [&] {
-            return u.Load(u.ptr,
-                          u.b.CreateInBoundsGEP(u.i8, cell_ptr, u.I64(8)), 1);
-          });
-      if (compute_tb) {
-        Val* trunc =
-            u.b.CreateICmpUGT(len, u.I32(static_cast<uint32_t>(payload_bytes)));
-        val_tb = u.Or(val_tb, u.Z8(trunc));
-      }
-      // Compact byte loop avoids unrolling 16 nested compare/tiebreak diamonds
-      // and eliminates per-byte boolean (%rsp) spills under Tier A/B.
-      vector<Val*> init_vals{val_tb};
-      if (fence != nullptr) init_vals.push_back(val_st);
-      auto sres = u.ForLoop(
-          fn, u.I64(0), u.I64(payload_bytes), u.I64(1), init_vals, nullptr,
-          pfx + ".sl",
-          [&](Val* b, const vector<llvm::PHINode*>& phis) -> vector<Val*> {
-            Val* cur_tb = phis[0];
-            Val* cur_st = fence != nullptr ? phis[1] : nullptr;
-            Val* b32 = u.b.CreateTrunc(b, u.i32);
-            Val* in_range = u.Ult(b32, len);
-            Val* ch = nullptr;
-            if (payload_bytes <= StringSlice::kInlineLimit) {
-              // Both inline (zero-padded 12B tail) and pointer (len >= 13)
-              // guarantee bytes [0, 12) are readable without branching.
-              ch = u.Load(u.i8, u.b.CreateInBoundsGEP(u.i8, heap_ptr, b), 1);
-            } else {
-              ch = u.IfElse(
-                  in_range, pfx + ".sb",
-                  [&] {
-                    return u.Load(u.i8,
-                                  u.b.CreateInBoundsGEP(u.i8, heap_ptr, b), 1);
-                  },
-                  [&] { return u.b.getInt8(0); });
-            }
-            if (compute_tb) {
-              Val* is_nul = u.And(in_range, u.Eq(ch, u.b.getInt8(0)));
-              cur_tb = u.Or(cur_tb, u.Z8(is_nul));
-            }
-            Val* enc = spec.ascending ? ch : u.Xor(ch, u.b.getInt8(0xff));
-            Val* next_st =
-                EmitSortPiece8(u, fn, enc, dst, write_cond, fence,
-                               u.Add(u.I64(p_off), b), cur_st, pfx + ".sw");
-            return fence != nullptr ? vector<Val*>{cur_tb, next_st}
-                                    : vector<Val*>{cur_tb};
-          },
-          /*nuw_step=*/true);
-      val_tb = sres[0];
-      if (fence != nullptr) val_st = sres[1];
+    case kBytes:
       break;
+  }
+  return {};
+}
+Val* EmitSortWord(IrUnit& u, const SortWord& w, Val* cell) {
+  Val* p = u.b.CreateInBoundsGEP(u.i8, cell, u.I64(w.offset));
+  Val* v = u.Load(w.is_i32 ? u.i32 : u.i64, p, 1);
+  return w.is_i32 ? v : EmitSortable64(u, w.order, v);
+}
+
+// Encoded key bytes leave through one sink: written big-endian to `dst` (when
+// present and `write_cond` holds) and compared with the same bytes of `fence`.
+// The comparison state is an i8: 0 equal so far, 1 less, 2 greater.
+struct SortKeySink {
+  IrUnit& u;
+  LFn* fn;
+  Val* dst;
+  Val* write_cond;  // nullptr: always
+  Val* fence;       // nullptr: no comparison
+
+  Val* Put(Val* v, Val* off, Val* state) const {
+    Val* store = write_cond != nullptr ? write_cond : BTrue(u);
+    BB* write = u.BB(fn, "sk.st");
+    BB* written = u.BB(fn, "sk.sc");
+    CBr(u, store, write, written);
+    SetIP(u, write);
+    u.b.CreateAlignedStore(EmitBigEndian(u, v),
+                           u.b.CreateInBoundsGEP(u.i8, dst, off),
+                           llvm::Align(1));
+    Br(u, written);
+    SetIP(u, written);
+    if (fence == nullptr) return state;
+    Val* f = EmitBigEndian(
+        u, u.Load(v->getType(), u.b.CreateInBoundsGEP(u.i8, fence, off), 1));
+    Val* cmp =
+        u.Sel(u.Ult(v, f), I8(u, 1), u.Sel(u.Ult(f, v), I8(u, 2), I8(u, 0)));
+    return u.Sel(u.Eq(state, I8(u, 0)), cmp, state);
+  }
+};
+struct SortKeyStepState {
+  Val* state;   // see `SortKeySink`
+  Val* row_tb;  // i8: this key was truncated, so equal encodings may differ
+};
+template <typename T, typename F>
+SortKeyStepState EmitSortStepIf(IrUnit& u, LFn* fn, Val* cond, const char* tag,
+                                T&& then_fn, F&& else_fn) {
+  if (const auto* c = llvm::dyn_cast<llvm::ConstantInt>(cond))
+    return c->isOne() ? then_fn() : else_fn();
+  BB* tb = u.BB(fn, string(tag) + ".t");
+  BB* fb = u.BB(fn, string(tag) + ".f");
+  BB* done = u.BB(fn, string(tag) + ".m");
+  CBr(u, cond, tb, fb);
+  SetIP(u, tb);
+  const SortKeyStepState t = then_fn();
+  BB* t_end = u.b.GetInsertBlock();
+  Br(u, done);
+  SetIP(u, fb);
+  const SortKeyStepState f = else_fn();
+  BB* f_end = u.b.GetInsertBlock();
+  Br(u, done);
+  SetIP(u, done);
+  return {u.Phi2(u.i8, t.state, t_end, f.state, f_end),
+          u.Phi2(u.i8, t.row_tb, t_end, f.row_tb, f_end)};
+}
+
+// One key's encoding parameters: constants when the keys are unrolled, loads
+// from the key table when one body serves every key.
+struct SortKeyIr {
+  std::optional<JitSortKeyKind> fixed_kind;
+  Val *index, *kind, *ascending, *nulls_first, *nullable;
+  Val *payload, *stride, *null_bit, *row_off, *key_off;
+
+  static constexpr size_t kFields = 9;
+  static array<uint32_t, kFields> Encode(const JitSortKeySpec& s,
+                                         size_t key_off) {
+    return {
+        static_cast<uint32_t>(s.kind),
+        uint32_t{s.ascending},
+        uint32_t{s.nulls_first},
+        uint32_t{s.nullable},
+        static_cast<uint32_t>(SortKeyPayloadBytes(s.kind, s.str_prefix_len)),
+        static_cast<uint32_t>(JitSortStrideBytes(s.kind)),
+        s.null_bit_index,
+        static_cast<uint32_t>(s.row_byte_offset),
+        static_cast<uint32_t>(key_off)};
+  }
+  template <typename Get>
+  static SortKeyIr From(IrUnit& u, std::optional<JitSortKeyKind> kind, Val* k,
+                        Get&& get) {
+    auto flag = [&](size_t i) { return u.Ne(get(i), u.I64(0)); };
+    return {kind,   k,      get(0), flag(1), flag(2), flag(3),
+            get(4), get(5), get(6), get(7),  get(8)};
+  }
+};
+
+// Encodes `key` (never reading `cell` when `is_null`) through `sink`.
+SortKeyStepState EmitSortKey(const SortKeySink& sink, const SortKeyIr& key,
+                             Val* cell, Val* is_null, SortKeyStepState st,
+                             bool track_tb) {
+  using enum JitSortKeyKind;
+  static_assert(offsetof(StringSlice, length) == 0 &&
+                offsetof(StringSlice, prefix) == 4 &&
+                offsetof(StringSlice, tail) == 8 && sizeof(StringSlice) == 16);
+  IrUnit& u = sink.u;
+  LFn* fn = sink.fn;
+  const auto* fixed_payload = llvm::dyn_cast<llvm::ConstantInt>(key.payload);
+  auto is_kind = [&](JitSortKeyKind k) {
+    return u.Eq(key.kind, u.I64(static_cast<uint64_t>(k)));
+  };
+  Val* is_var = u.Or(is_kind(kVarChar), is_kind(kBytes));
+  st = EmitSortStepIf(
+      u, fn, key.nullable, "sk.tag",
+      [&]() -> SortKeyStepState {
+        Val* tag = u.Sel(is_null, u.Sel(key.nulls_first, I8(u, 0), I8(u, 2)),
+                         I8(u, 1));
+        return {sink.Put(tag, key.key_off, st.state), st.row_tb};
+      },
+      [&] { return st; });
+  Val* off = u.Add(key.key_off, u.Z64(key.nullable));
+  auto bytes = [&](const char* tag, SortKeyStepState init, auto&& step) {
+    const auto res = u.ForLoop(
+        fn, u.I64(0), key.payload, u.I64(1), {init.state, init.row_tb}, nullptr,
+        tag,
+        [&](Val* b, const auto& s) -> vector<Val*> {
+          const SortKeyStepState n = step(b, SortKeyStepState{s[0], s[1]});
+          return {n.state, n.row_tb};
+        },
+        /*nuw_step=*/true);
+    return SortKeyStepState{res[0], res[1]};
+  };
+  auto put_null = [&]() -> SortKeyStepState {
+    Val* pad =
+        u.Sel(u.And(is_var, u.Not(key.ascending)), I8(u, 0xff), I8(u, 0));
+    if (fixed_payload == nullptr) {
+      return bytes("sk.np", st, [&](Val* b, SortKeyStepState s) {
+        return SortKeyStepState{sink.Put(pad, u.Add(off, b), s.state),
+                                s.row_tb};
+      });
     }
-  }
-  auto* val_end = u.b.GetInsertBlock();
-  u.b.CreateBr(join_bb);
-
-  u.b.SetInsertPoint(join_bb);
-  Val* out_st = fence != nullptr
-                    ? u.Phi2(u.i8, null_st, null_end, val_st, val_end)
-                    : state;
-  Val* out_tb = u.Phi2(u.i8, row_tb, null_end, val_tb, val_end);
-  return {out_st, out_tb};
-}
-
-pair<Val*, Val*> EmitResolveColCellIr(
-    IrUnit& u, LFn* fn, size_t k, const JitSortKeySpec& spec, Val* col_vals_arr,
-    Val* col_nulls_arr, Val* hoisted_val, Val* hoisted_null, Val* has_nulls_arr,
-    Val* const_mask, Val* const_null_mask, Val* phys64, Val* row_null) {
-  auto* null_ptr =
-      llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(u.ptr));
-  if (spec.kind == JitSortKeyKind::kNull) {
-    return {null_ptr, u.b.getTrue()};
-  }
-  const std::string pfx = "rc" + std::to_string(k);
-  Val* bit = u.I64(uint64_t{1} << k);
-  Val* is_const = u.Ne(u.And(const_mask, bit), u.I64(0));
-  Val* is_const_null = u.Ne(u.And(const_null_mask, bit), u.I64(0));
-  Val* base = hoisted_val != nullptr
-                  ? hoisted_val
-                  : u.LoadAt(u.ptr, col_vals_arr, u.I64(k), 8);
-  Val* col_null = nullptr;
-  if (spec.nullable) {
-    Val* flat_null = u.IfElse(
-        u.Or(row_null, u.Or(is_const, u.Not(has_nulls_arr))), pfx + ".fn",
-        [&] { return u.b.getFalse(); },
-        [&] {
-          Val* bm = hoisted_null != nullptr
-                        ? hoisted_null
-                        : u.LoadAt(u.ptr, col_nulls_arr, u.I64(k), 8);
-          return u.IfElse(
-              u.Eq(bm, null_ptr), pfx + ".bm", [&] { return u.b.getFalse(); },
-              [&] {
-                Val* word = u.LoadAt(u.i64, bm, u.LShr(phys64, u.I64(6)), 8);
-                Val* mask = u.Shl(u.I64(1), u.And(phys64, u.I64(63)));
-                return u.Ne(u.And(word, mask), u.I64(0));
-              });
+    SortKeyStepState s = st;
+    const uint64_t n = fixed_payload->getZExtValue();
+    for (uint64_t pos = 0; pos < n;) {
+      const uint64_t w = std::min<uint64_t>(8U, std::bit_floor(n - pos));
+      s.state = sink.Put(
+          u.b.CreateSExt(pad, u.b.getIntNTy(static_cast<unsigned>(w * 8U))),
+          u.Add(off, u.I64(pos)), s.state);
+      pos += w;
+    }
+    return s;
+  };
+  auto put_words = [&](JitSortKeyKind kind) -> SortKeyStepState {
+    SortKeyStepState s = st;
+    for (const SortWord& w : SortWordsOf(kind)) {
+      s.state = sink.Put(
+          EmitSortDirection(u, EmitSortWord(u, w, cell), key.ascending),
+          u.Add(off, u.I64(w.offset)), s.state);
+    }
+    return s;
+  };
+  auto put_string = [&]() -> SortKeyStepState {
+    Val* len = u.Z64(u.Load(u.i32, cell, 1));
+    SortKeyStepState s = st;
+    if (track_tb) s.row_tb = u.Or(s.row_tb, u.Z8(u.Ult(key.payload, len)));
+    if (fixed_payload != nullptr && fixed_payload->isZero()) return s;
+    Val* data = u.IfElse(
+        u.Ule(len, u.I64(StringSlice::kInlineLimit)), "sk.sp",
+        [&]() -> Val* { return u.b.CreateInBoundsGEP(u.i8, cell, u.I64(4)); },
+        [&]() -> Val* {
+          return u.Load(u.ptr, u.b.CreateInBoundsGEP(u.i8, cell, u.I64(8)), 1);
         });
-    col_null = u.Or(row_null, u.Sel(is_const, is_const_null, flat_null));
-  } else {
-    col_null = u.Or(row_null, u.And(is_const, is_const_null));
-  }
-  Val* stride = u.I64(JitSortStrideBytes(spec.kind));
-  Val* idx_off =
-      u.Sel(u.Or(is_const, col_null), u.I64(0), u.Mul(phys64, stride));
-  Val* cell = u.b.CreateGEP(u.i8, base, idx_off);
-  (void)fn;
-  return {cell, col_null};
+    // Bytes [0, 12) are readable for inline (zero-padded) and heap strings
+    // alike.
+    const bool readable =
+        fixed_payload != nullptr &&
+        fixed_payload->getZExtValue() <= StringSlice::kInlineLimit;
+    // A byte loop avoids unrolling nested compare/tie-break diamonds.
+    return bytes("sk.sl", s, [&](Val* b, SortKeyStepState n) {
+      auto load = [&]() -> Val* {
+        return u.Load(u.i8, u.b.CreateInBoundsGEP(u.i8, data, b), 1);
+      };
+      Val* in_range = u.Ult(b, len);
+      Val* ch = readable ? load()
+                         : u.IfElse(in_range, "sk.sb", load,
+                                    [&]() -> Val* { return I8(u, 0); });
+      if (track_tb) {
+        // An embedded NUL is indistinguishable from the padding.
+        n.row_tb = u.Or(n.row_tb, u.Z8(u.And(in_range, u.Eq(ch, I8(u, 0)))));
+      }
+      n.state = sink.Put(EmitSortDirection(u, ch, key.ascending), u.Add(off, b),
+                         n.state);
+      return n;
+    });
+  };
+  auto put_value = [&](JitSortKeyKind kind) {
+    return kind == kVarChar || kind == kBytes ? put_string() : put_words(kind);
+  };
+  if (key.fixed_kind == kNull) return st;
+  return EmitSortStepIf(
+      u, fn, is_null, "sk.v", put_null, [&]() -> SortKeyStepState {
+        if (key.fixed_kind) return put_value(*key.fixed_kind);
+        // One arm per distinct encoding.
+        static constexpr array<JitSortKeyKind, 11> kKinds{
+            kInt64,    kDate,      kTime,     kDec64,   kUint64, kDouble,
+            kDatetime, kTimestamp, kInterval, kVarChar, kBytes};
+        static constexpr array<size_t, 6> kArmEnd{4, 5, 6, 8, 9, 11};
+        BB* done = u.BB(fn, "sk.swd");
+        auto* state = llvm::PHINode::Create(u.i8, 8, "sk.sst", done);
+        auto* tb = llvm::PHINode::Create(u.i8, 8, "sk.stb", done);
+        auto* sw = u.b.CreateSwitch(key.kind, done, kKinds.size());
+        state->addIncoming(st.state, u.b.GetInsertBlock());
+        tb->addIncoming(st.row_tb, u.b.GetInsertBlock());
+        size_t k = 0;
+        for (const size_t end : kArmEnd) {
+          BB* arm = u.BB(fn, "sk.arm");
+          SetIP(u, arm);
+          const JitSortKeyKind kind = kKinds[k];
+          for (; k < end; ++k)
+            sw->addCase(u.b.getInt64(static_cast<uint64_t>(kKinds[k])), arm);
+          const SortKeyStepState s = put_value(kind);
+          state->addIncoming(s.state, u.b.GetInsertBlock());
+          tb->addIncoming(s.row_tb, u.b.GetInsertBlock());
+          Br(u, done);
+        }
+        SetIP(u, done);
+        return {state, tb};
+      });
 }
 
+bool IsSimdFixed8SortKey(const JitSortKeySpec& spec) noexcept {
+  return !spec.nullable && SortWordsOf(spec.kind).size() == 1U;
+}
 }  // namespace
 
-bool CodegenBuilder::EmitSortStage(span<const JitSortKeySpec> keys,
-                                   const SortKeyLayout& layout,
-                                   int only_variant) {
-  if (!layout.Valid() || keys.size() != layout.key_count) {
-    return false;
+bool CodegenBuilder::EmitSortStage(
+    span<const JitSortKeySpec> keys, const SortKeyLayout& layout,
+    JitInt64Kernels::Impl::SortStageVariant variant) {
+  using enum JitInt64Kernels::Impl::SortStageVariant;
+  using Desc = JitInt64Kernels::Impl::SortColDesc;
+  if (!layout.Valid() || keys.size() != layout.key_count) return false;
+  if (variant == kCmpRows) return EmitSortCompareRows(keys);
+  const bool from_rows = variant == kNormRows;
+  const bool fencing = variant == kFenceCols;
+  auto* null_ptr = llvm::ConstantPointerNull::get(u.b.getPtrTy());
+
+  // Up to 3 keys unroll into the row body; more share one out-of-line body over
+  // a constant key table.
+  const bool table_driven = keys.size() > 3U;
+  llvm::GlobalVariable* table = nullptr;
+  if (table_driven) {
+    std::vector<llvm::Constant*> rows;
+    for (size_t k = 0; k < keys.size(); ++k) {
+      const auto enc = SortKeyIr::Encode(keys[k], layout.offsets[k]);
+      rows.push_back(llvm::ConstantDataArray::get(*u.ctx, enc));
+    }
+    auto* ty = llvm::ArrayType::get(rows[0]->getType(), rows.size());
+    table = new llvm::GlobalVariable(
+        *u.mod, ty, /*isConstant=*/true, llvm::GlobalValue::PrivateLinkage,
+        llvm::ConstantArray::get(ty, rows), "tinylamb_sort_keys");
+    table->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
   }
-  const bool need_key_loop = keys.size() > 3U && only_variant != 3;
-  const bool use_key_loop = keys.size() > 3U;
-  llvm::GlobalVariable* key_table =
-      need_key_loop ? EmitSortKeyTable(u, keys, layout) : nullptr;
-  auto* entry_ty = need_key_loop ? SortKeyEntryType(*u.ctx) : nullptr;
-  LFn* enc_helper = need_key_loop ? EmitSortEncKeyHelper(u) : nullptr;
-  auto call_enc_helper = [&](Val* dst, Val* fence, Val* cell, Val* key_off,
-                             Val* payload, Val* kind, Val* flags, Val* is_null,
-                             Val* row_tb, Val* state) -> SortKeyStepState {
-    Val* packed = u.Or(key_off, u.Shl(payload, u.I64(16)));
-    packed = u.Or(packed, u.Shl(u.Z64(kind), u.I64(24)));
-    packed = u.Or(packed, u.Shl(u.Z64(flags), u.I64(32)));
-    packed = u.Or(packed, u.Shl(u.Z64(is_null), u.I64(40)));
-    if (layout.has_variable_len) {
-      packed = u.Or(packed, u.I64(uint64_t{1} << 41U));
-    }
-    packed = u.Or(packed, u.Shl(u.Z64(row_tb), u.I64(42)));
-    if (state != nullptr) {
-      packed = u.Or(packed, u.Shl(u.Z64(state), u.I64(43)));
-    }
-    Val* res = u.b.CreateCall(enc_helper, {dst, fence, cell, packed});
-    Val* out_st =
-        state != nullptr
-            ? static_cast<Val*>(u.b.CreateTrunc(u.And(res, u.I64(0xff)), u.i8))
-            : nullptr;
-    Val* out_tb = u.b.CreateTrunc(u.And(u.LShr(res, u.I64(8)), u.I64(1)), u.i8);
-    return {out_st, out_tb};
+  auto fixed_key = [&](size_t k) {
+    const auto enc = SortKeyIr::Encode(keys[k], layout.offsets[k]);
+    return SortKeyIr::From(u, keys[k].kind, u.I64(k),
+                           [&](size_t i) -> Val* { return u.I64(enc[i]); });
   };
-  auto load_entry = [&](Val* k) {
-    struct EntryVals {
-      Val* kind;
-      Val* flags;
-      Val* nullable;
-      Val* payload;
-      Val* stride;
-      Val* null_bit_idx;
-      Val* row_off;
-      Val* key_off;
-    };
-    Val* ep = u.b.CreateInBoundsGEP(entry_ty, key_table, k);
-    Val* kind = u.Load(u.i8, u.b.CreateStructGEP(entry_ty, ep, 0), 1);
-    Val* flags = u.Load(u.i8, u.b.CreateStructGEP(entry_ty, ep, 1), 1);
-    Val* payload = u.Z64(u.Load(u.i8, u.b.CreateStructGEP(entry_ty, ep, 2), 1));
-    Val* stride = u.Z64(u.Load(u.i8, u.b.CreateStructGEP(entry_ty, ep, 3), 1));
-    Val* nbi = u.Z64(u.Load(llvm::Type::getInt16Ty(*u.ctx),
-                            u.b.CreateStructGEP(entry_ty, ep, 4), 2));
-    Val* roff = u.Z64(u.Load(u.i32, u.b.CreateStructGEP(entry_ty, ep, 6), 4));
-    Val* koff = u.Z64(u.Load(u.i32, u.b.CreateStructGEP(entry_ty, ep, 7), 4));
-    return EntryVals{
-        kind,    flags,  u.Ne(u.And(flags, u.b.getInt8(4)), u.b.getInt8(0)),
-        payload, stride, nbi,
-        roff,    koff,
-    };
+  auto table_key = [&](Val* k) {
+    Val* row = u.b.CreateInBoundsGEP(u.i32, table,
+                                     u.Mul(k, u.I64(SortKeyIr::kFields)));
+    return SortKeyIr::From(u, std::nullopt, k, [&](size_t i) -> Val* {
+      return u.Z64(u.LoadAt(u.i32, row, u.I64(i), alignof(uint32_t), true));
+    });
   };
-  const bool hoist_cols = keys.size() <= 2U;
-  auto* null_ptr =
-      llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(u.ptr));
-  const auto sort_feats = jit_detail::TryGetHostTargetFeaturesLE();
-  const unsigned sort_w64 =
-      sort_feats ? jit_detail::SimdLaneWidth64(*sort_feats) : 1U;
-  const bool simd_1k8 = sort_w64 >= 2U && keys.size() == 1U &&
-                        layout.key_width == 8U && !layout.has_variable_len &&
-                        IsSimdFixed8SortKey(keys[0]);
 
-  // 1. tinylamb_sort_norm_cols(count, desc, out_keys) -> uint64_t (needs_tb)
-  if (only_variant < 0 || only_variant == 0) {
-    LFn* fn =
-        u.CreateFn(u.i64, {u.i64, u.ptr, u.ptr}, "tinylamb_sort_norm_cols",
-                   LFn::ExternalLinkage, /*noalias=*/{2},
-                   /*readonly=*/{1}, /*writeonly=*/{2},
-                   /*nocapture=*/{1, 2});
-    fn->addFnAttr(llvm::Attribute::NoUnwind);
-    fn->addFnAttr(llvm::Attribute::WillReturn);
-    fn->addParamAttr(0, llvm::Attribute::NoUndef);
-    jit_detail::SetParamNonNullAlignDeref(
-        fn, 1, alignof(void*), sizeof(JitInt64Kernels::Impl::SortColDesc));
-    auto* it = fn->arg_begin();
-    Val *count = it++, *desc = it++, *out_keys = it++;
-    u.Entry(fn);
-    Val* selection =
-        u.Load(u.ptr, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(16)), 8);
-    Val* has_sel = u.Ne(selection, null_ptr);
-    Val* col_vals = nullptr;
-    Val* col_nulls = nullptr;
-    Val* const_mask = nullptr;
-    Val* const_null_mask = nullptr;
-    Val* has_nulls = nullptr;
-    vector<Val*> h_vals(keys.size(), nullptr);
-    vector<Val*> h_nulls(keys.size(), nullptr);
-    if (!use_key_loop) {
-      col_vals = u.Load(u.ptr, desc, 8);
-      col_nulls = u.Load(u.ptr, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(8)), 8);
-      const_mask =
-          u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(24)), 8);
-      const_null_mask =
-          u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(32)), 8);
-      has_nulls = u.Ne(col_nulls, null_ptr);
-      if (hoist_cols) {
-        for (size_t k = 0; k < keys.size(); ++k) {
-          h_vals[k] = u.LoadAt(u.ptr, col_vals, u.I64(k), 8);
-          if (keys[k].nullable) {
-            h_nulls[k] = u.IfElse(
-                has_nulls, "hn" + std::to_string(k),
-                [&] { return u.LoadAt(u.ptr, col_nulls, u.I64(k), 8); },
-                [&] { return null_ptr; });
-          }
-        }
-      }
+  // Where one function's cells come from: a row pointer, or `desc`'s columns.
+  // At most two keys keep their column pointers in registers.
+  struct Source {
+    Val* row{nullptr};
+    Val *desc{nullptr}, *val_arr{nullptr}, *null_arr{nullptr};
+    Val *const_mask{nullptr}, *const_null_mask{nullptr};
+    vector<Val*> vals{}, nulls{};
+  };
+  auto columns_of = [&](Val* desc) {
+    Source src{.desc = desc};
+    src.val_arr = DescField(desc, &Desc::col_vals);
+    src.null_arr = DescField(desc, &Desc::col_nulls);
+    src.const_mask = DescField(desc, &Desc::const_mask);
+    src.const_null_mask = DescField(desc, &Desc::const_null_mask);
+    if (keys.size() > 2U) return src;
+    for (size_t k = 0; k < keys.size(); ++k) {
+      src.vals.push_back(u.LoadAt(u.ptr, src.val_arr, u.I64(k), 8));
+      src.nulls.push_back(keys[k].nullable
+                              ? u.IfElse(
+                                    u.b.CreateIsNull(src.null_arr), "sk.hn",
+                                    [&]() -> Val* { return null_ptr; },
+                                    [&]() -> Val* {
+                                      return u.LoadAt(u.ptr, src.null_arr,
+                                                      u.I64(k), 8);
+                                    })
+                              : null_ptr);
     }
-    Val* sc_start = u.I64(0);
-    if (simd_1k8) {
-      auto* vec_bb = u.BB(fn, "snc.v");
-      auto* aft_bb = u.BB(fn, "snc.vaft");
-      auto* pre_bb = u.b.GetInsertBlock();
-      Val* can_vec = u.And(u.Not(has_sel), u.Eq(const_mask, u.I64(0)));
-      u.b.CreateCondBr(can_vec, vec_bb, aft_bb);
-
-      u.b.SetInsertPoint(vec_bb);
-      Val* vec_end = u.And(count, u.I64(~static_cast<uint64_t>(sort_w64 - 1U)));
-      auto* vty = llvm::FixedVectorType::get(u.i64, sort_w64);
-      (void)EmitLoopRegion(
-          sort_w64, fn, u.I64(0), vec_end, {}, "snc.simd",
-          [&](Val* i, const vector<llvm::PHINode*>&) -> vector<Val*> {
-            Val* src_p = u.b.CreateInBoundsGEP(u.i64, h_vals[0], i);
-            auto* ld = u.b.CreateLoad(vty, src_p);
-            ld->setAlignment(llvm::Align(1));
-            Val* norm = EmitSortKeyNorm64Vec(u, ld, keys[0], sort_w64);
-            Val* be = EmitSwapBe64Vec(u, norm, sort_w64);
-            Val* dst_p = u.b.CreateInBoundsGEP(u.i64, out_keys, i);
-            auto* st = u.b.CreateStore(be, dst_p);
-            st->setAlignment(llvm::Align(1));
-            return {};
+    return src;
+  };
+  // `(cell, is_null)` of `key` in physical row `phys`.
+  auto resolve = [&](const Source& src, const SortKeyIr& key, Val* phys,
+                     Val* row_null) -> std::pair<Val*, Val*> {
+    Val* untyped =
+        u.Eq(key.kind, u.I64(static_cast<uint64_t>(JitSortKeyKind::kNull)));
+    Val* maybe_null = u.And(key.nullable, u.Not(untyped));
+    if (src.row != nullptr) {
+      Val* bit_null = u.IfElse(
+          maybe_null, "sk.rn",
+          [&]() -> Val* {
+            Val* byte =
+                u.Load(u.i8,
+                       u.b.CreateInBoundsGEP(u.i8, src.row,
+                                             u.LShr(key.null_bit, u.I64(3))),
+                       1);
+            return u.b.CreateTrunc(
+                u.LShr(u.Z64(byte), u.And(key.null_bit, u.I64(7))), u.i1);
           },
-          /*nuw_step=*/true);
-      auto* vec_done_bb = u.b.GetInsertBlock();
-      u.b.CreateBr(aft_bb);
-
-      u.b.SetInsertPoint(aft_bb);
-      sc_start = u.Phi2(u.i64, u.I64(0), pre_bb, vec_end, vec_done_bb);
+          [&]() -> Val* { return BFalse(u); });
+      return {u.b.CreateGEP(u.i8, src.row, key.row_off),
+              u.Or(untyped, bit_null)};
     }
-    auto res = EmitLoopRegion<1U>(
-        fn, sc_start, count, {u.b.getInt8(0)}, "snc",
-        [&](Val* i, const vector<llvm::PHINode*>& phis) -> vector<Val*> {
-          Val* tb = phis[0];
-          Val* phys64 = u.IfElse(
-              has_sel, "sel",
-              [&] { return u.Z64(u.LoadAt(u.i32, selection, i, 4)); },
-              [&] { return i; });
-          Val* row_null =
-              u.And(has_sel, u.Eq(phys64, u.I64(uint64_t{kNullRowIndex})));
-          Val* row_dst =
-              u.b.CreateGEP(u.i8, out_keys, u.Mul(i, u.I64(layout.key_width)));
-          if (use_key_loop) {
-            auto kres = EmitLoopRegion<1U>(
-                fn, u.I64(0), u.I64(keys.size()), {tb}, "snck",
-                [&](Val* k,
-                    const vector<llvm::PHINode*>& kphis) -> vector<Val*> {
-                  auto e = load_entry(k);
-                  auto [cell, is_null] = EmitResolveColCellDynamicIr(
-                      u, fn, k, e.kind, e.nullable, e.stride, desc, 24U, phys64,
-                      row_null);
-                  Val* ntb = call_enc_helper(row_dst, null_ptr, cell, e.key_off,
-                                             e.payload, e.kind, e.flags,
-                                             is_null, kphis[0], nullptr)
-                                 .row_tb;
-                  return {ntb};
-                },
-                /*nuw_step=*/true);
-            tb = kres[0];
+    auto flag = [&](Val* mask) {
+      return u.b.CreateTrunc(u.LShr(mask, key.index), u.i1);
+    };
+    const auto* fixed = llvm::dyn_cast<llvm::ConstantInt>(key.index);
+    const bool hoisted = fixed != nullptr && !src.vals.empty();
+    Val* is_const = flag(src.const_mask);
+    Val* flat_null = u.IfElse(
+        u.And(maybe_null, u.Not(u.Or(row_null, is_const))), "sk.cn",
+        [&]() -> Val* {
+          Val* bm = nullptr;
+          if (hoisted) {
+            bm = src.nulls[fixed->getZExtValue()];
           } else {
-            for (size_t k = 0; k < keys.size(); ++k) {
-              auto [cell, is_null] = EmitResolveColCellIr(
-                  u, fn, k, keys[k], col_vals, col_nulls, h_vals[k], h_nulls[k],
-                  has_nulls, const_mask, const_null_mask, phys64, row_null);
-              tb = EmitEncodeOneSortKeyIr(u, fn, k, keys[k], layout.offsets[k],
-                                          cell, is_null, row_dst, nullptr,
-                                          nullptr, nullptr, tb,
-                                          layout.has_variable_len)
-                       .row_tb;
-            }
+            bm = u.IfElse(
+                u.b.CreateIsNull(src.null_arr), "sk.cna",
+                [&]() -> Val* { return null_ptr; },
+                [&]() -> Val* {
+                  return u.LoadAt(u.ptr, src.null_arr, key.index, 8);
+                });
           }
-          return {tb};
+          return EmitLaneNulls(1U, bm, phys, /*maybe_absent=*/true);
         },
-        /*nuw_step=*/true);
-    Ret(u, u.Z64(res[0]));
-  }
-
-  // 2. tinylamb_sort_norm_rows(count, row_ptrs, out_keys) -> uint64_t
-  //    Returns 0/1 needs_tiebreak, or UINT64_MAX on a null row pointer.
-  if (only_variant < 0 || only_variant == 1) {
-    LFn* fn =
-        u.CreateFn(u.i64, {u.i64, u.ptr, u.ptr}, "tinylamb_sort_norm_rows",
-                   LFn::ExternalLinkage, /*noalias=*/{2},
-                   /*readonly=*/{1}, /*writeonly=*/{2},
-                   /*nocapture=*/{1, 2});
-    fn->addFnAttr(llvm::Attribute::NoUnwind);
-    fn->addFnAttr(llvm::Attribute::WillReturn);
-    fn->addParamAttr(0, llvm::Attribute::NoUndef);
-    auto* it = fn->arg_begin();
-    Val *count = it++, *row_ptrs = it++, *out_keys = it++;
-    u.Entry(fn);
-    auto* fail_bb = u.BB(fn, "snr.nullrow");
-    Val* sc_start = u.I64(0);
-    if (simd_1k8) {
-      Val* vec_end = u.And(count, u.I64(~static_cast<uint64_t>(sort_w64 - 1U)));
-      auto* vty = llvm::FixedVectorType::get(u.i64, sort_w64);
-      auto* pf_fn = u.Intrinsic(llvm::Intrinsic::prefetch, {u.ptr});
-      (void)EmitLoopRegion(
-          sort_w64, fn, u.I64(0), vec_end, {}, "snr.simd",
-          [&](Val* i, const vector<llvm::PHINode*>&) -> vector<Val*> {
-            vector<Val*> ptrs(sort_w64, nullptr);
-            Val* any_null = u.b.getFalse();
-            for (unsigned lane = 0; lane < sort_w64; ++lane) {
-              ptrs[lane] = u.LoadAt(u.ptr, row_ptrs, u.Add(i, u.I64(lane)), 8);
-              any_null = u.Or(any_null, u.Eq(ptrs[lane], null_ptr));
-            }
-            auto* ok_bb = u.BB(fn, "snr.vok");
-            auto* br = u.b.CreateCondBr(any_null, fail_bb, ok_bb);
-            br->setMetadata(llvm::LLVMContext::MD_prof, u.UnlikelyWeights());
-            u.b.SetInsertPoint(ok_bb);
-            Val* pf_i = u.Add(i, u.I64(sort_w64 + 8U));
-            auto* pf_bb = u.BB(fn, "snr.pf");
-            auto* pf_done = u.BB(fn, "snr.pfd");
-            u.b.CreateCondBr(u.Ult(pf_i, count), pf_bb, pf_done);
-            u.b.SetInsertPoint(pf_bb);
-            Val* pf_row = u.LoadAt(u.ptr, row_ptrs, pf_i, 8);
-            u.b.CreateCall(pf_fn, {pf_row, u.I32(0), u.I32(3), u.I32(1)});
-            u.b.CreateBr(pf_done);
-            u.b.SetInsertPoint(pf_done);
-            Val* vec = llvm::PoisonValue::get(vty);
-            for (unsigned lane = 0; lane < sort_w64; ++lane) {
-              Val* cell = u.b.CreateGEP(u.i8, ptrs[lane],
-                                        u.I64(keys[0].row_byte_offset));
-              Val* v = u.Load(u.i64, cell, 1);
-              vec = u.b.CreateInsertElement(vec, v, u.I32(lane));
-            }
-            Val* norm = EmitSortKeyNorm64Vec(u, vec, keys[0], sort_w64);
-            Val* be = EmitSwapBe64Vec(u, norm, sort_w64);
-            Val* dst_p = u.b.CreateInBoundsGEP(u.i64, out_keys, i);
-            auto* st = u.b.CreateStore(be, dst_p);
-            st->setAlignment(llvm::Align(1));
-            return {};
-          },
-          /*nuw_step=*/true);
-      sc_start = vec_end;
-    }
-    auto res = EmitLoopRegion<1U>(
-        fn, sc_start, count, {u.b.getInt8(0)}, "snr",
-        [&](Val* i, const vector<llvm::PHINode*>& phis) -> vector<Val*> {
-          Val* tb = phis[0];
-          Val* row = u.LoadAt(u.ptr, row_ptrs, i, 8);
-          auto* ok_bb = u.BB(fn, "snr.ok");
-          auto* br = u.b.CreateCondBr(u.Eq(row, null_ptr), fail_bb, ok_bb);
-          br->setMetadata(llvm::LLVMContext::MD_prof, u.UnlikelyWeights());
-          u.b.SetInsertPoint(ok_bb);
-          Val* row_dst =
-              u.b.CreateGEP(u.i8, out_keys, u.Mul(i, u.I64(layout.key_width)));
-          if (use_key_loop) {
-            auto kres = EmitLoopRegion<1U>(
-                fn, u.I64(0), u.I64(keys.size()), {tb}, "snrk",
-                [&](Val* k,
-                    const vector<llvm::PHINode*>& kphis) -> vector<Val*> {
-                  auto e = load_entry(k);
-                  Val* is_knull = u.Eq(
-                      e.kind,
-                      u.b.getInt8(static_cast<uint8_t>(JitSortKeyKind::kNull)));
-                  Val* bit_null = u.IfElse(
-                      u.And(e.nullable, u.Not(is_knull)), "snrk.bn",
-                      [&] {
-                        Val* nb = u.Load(
-                            u.i8,
-                            u.b.CreateInBoundsGEP(
-                                u.i8, row, u.LShr(e.null_bit_idx, u.I64(3))),
-                            1);
-                        Val* mask = u.b.CreateTrunc(
-                            u.Shl(u.I64(1), u.And(e.null_bit_idx, u.I64(7))),
-                            u.i8);
-                        return u.Ne(u.And(nb, mask), u.b.getInt8(0));
-                      },
-                      [&] { return u.b.getFalse(); });
-                  Val* is_null = u.Or(is_knull, bit_null);
-                  Val* cell = u.b.CreateGEP(u.i8, row, e.row_off);
-                  Val* ntb = call_enc_helper(row_dst, null_ptr, cell, e.key_off,
-                                             e.payload, e.kind, e.flags,
-                                             is_null, kphis[0], nullptr)
-                                 .row_tb;
-                  return {ntb};
-                },
-                /*nuw_step=*/true);
-            tb = kres[0];
-          } else {
-            for (size_t k = 0; k < keys.size(); ++k) {
-              const JitSortKeySpec& spec = keys[k];
-              Val* is_null = u.b.getFalse();
-              if (spec.kind == JitSortKeyKind::kNull) {
-                is_null = u.b.getTrue();
-              } else if (spec.nullable) {
-                Val* nb =
-                    u.Load(u.i8,
-                           u.b.CreateInBoundsGEP(
-                               u.i8, row, u.I64(spec.null_bit_index >> 3U)),
-                           1);
-                is_null =
-                    u.Ne(u.And(nb, u.b.getInt8(static_cast<uint8_t>(
-                                       1U << (spec.null_bit_index & 7U)))),
-                         u.b.getInt8(0));
-              }
-              Val* cell =
-                  spec.kind == JitSortKeyKind::kNull
-                      ? static_cast<Val*>(null_ptr)
-                      : u.b.CreateGEP(u.i8, row, u.I64(spec.row_byte_offset));
-              tb = EmitEncodeOneSortKeyIr(u, fn, k, spec, layout.offsets[k],
-                                          cell, is_null, row_dst, nullptr,
-                                          nullptr, nullptr, tb,
-                                          layout.has_variable_len)
-                       .row_tb;
-            }
-          }
-          return {tb};
-        },
-        /*nuw_step=*/true);
-    Ret(u, u.Z64(res[0]));
-    u.b.SetInsertPoint(fail_bb);
-    Ret(u, u.I64(UINT64_MAX));
-  }
-
-  // 3. tinylamb_sort_fence_cols(count, desc, out_rows, out_needs_tb) -> out_n
-  // For >=2 keys, outline per-row evaluation into a private noinline helper so
-  // outer-loop state (count/out_rows/out_tb/selection/out_keys/i/out_n/any_tb)
-  // does not collide with key-loop or per-key encoding registers and spill to
-  // (%rsp).
-  if (only_variant < 0 || only_variant == 2) {
-    LFn* fence_row_fn = nullptr;
-    if (keys.size() >= 2U) {
-      fence_row_fn = u.CreateFn(u.i64, {u.ptr, u.ptr, u.i64, u.i64},
-                                "tinylamb_sort_fence_row", LFn::PrivateLinkage,
-                                /*noalias=*/{}, /*readonly=*/{0},
-                                /*writeonly=*/{1}, /*nocapture=*/{0, 1});
-      fence_row_fn->addFnAttr(llvm::Attribute::NoUnwind);
-      fence_row_fn->addFnAttr(llvm::Attribute::WillReturn);
-      fence_row_fn->addFnAttr(llvm::Attribute::NoInline);
-      jit_detail::SetParamNonNullAlignDeref(
-          fence_row_fn, 0, alignof(void*),
-          sizeof(JitInt64Kernels::Impl::SortFenceDesc));
-      auto* rit = fence_row_fn->arg_begin();
-      Val *rdesc = rit++, *row_dst = rit++, *phys64 = rit++,
-          *row_null_i64 = rit++;
-      u.Entry(fence_row_fn);
-      Val* fence_key =
-          u.Load(u.ptr, u.b.CreateInBoundsGEP(u.i8, rdesc, u.I64(24)), 8);
-      Val* rflags =
-          u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, rdesc, u.I64(56)), 8);
-      Val* has_out_keys = u.Ne(row_dst, null_ptr);
-      Val* strict_less = u.Ne(u.And(rflags, u.I64(1)), u.I64(0));
-      Val* need_rest = u.Ne(u.And(rflags, u.I64(2)), u.I64(0));
-      Val* row_null = u.Ne(row_null_i64, u.I64(0));
-      Val* col_vals = nullptr;
-      Val* col_nulls = nullptr;
-      Val* const_mask = nullptr;
-      Val* const_null_mask = nullptr;
-      Val* has_nulls = nullptr;
-      vector<Val*> h_vals(keys.size(), nullptr);
-      vector<Val*> h_nulls(keys.size(), nullptr);
-      if (!use_key_loop) {
-        col_vals = u.Load(u.ptr, rdesc, 8);
-        col_nulls =
-            u.Load(u.ptr, u.b.CreateInBoundsGEP(u.i8, rdesc, u.I64(8)), 8);
-        const_mask =
-            u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, rdesc, u.I64(40)), 8);
-        const_null_mask =
-            u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, rdesc, u.I64(48)), 8);
-        has_nulls = u.Ne(col_nulls, null_ptr);
-        if (hoist_cols) {
-          for (size_t k = 0; k < keys.size(); ++k) {
-            h_vals[k] = u.LoadAt(u.ptr, col_vals, u.I64(k), 8);
-            if (keys[k].nullable) {
-              h_nulls[k] = u.IfElse(
-                  has_nulls, "fhn" + std::to_string(k),
-                  [&] { return u.LoadAt(u.ptr, col_nulls, u.I64(k), 8); },
-                  [&] { return null_ptr; });
-            }
-          }
-        }
-      }
-      auto* accept_bb = u.BB(fence_row_fn, "sfr.acc");
-      auto* reject_bb = u.BB(fence_row_fn, "sfr.rej");
-      auto* row_tb_phi = llvm::PHINode::Create(u.i8, 0, "sfr.rtb", accept_bb);
-      if (use_key_loop) {
-        auto* khdr = u.BB(fence_row_fn, "sfk.hdr");
-        auto* kbody = u.BB(fence_row_fn, "sfk.body");
-        auto* knr = u.BB(fence_row_fn, "sfk.nr");
-        auto* klat = u.BB(fence_row_fn, "sfk.lat");
-        auto* kdone = u.BB(fence_row_fn, "sfk.done");
-        auto* pre = u.b.GetInsertBlock();
-        u.b.CreateBr(khdr);
-        u.b.SetInsertPoint(khdr);
-        auto* kphi = llvm::PHINode::Create(u.i64, 2, "sfk.k", khdr);
-        auto* sphi = llvm::PHINode::Create(u.i8, 2, "sfk.st", khdr);
-        auto* tphi = llvm::PHINode::Create(u.i8, 2, "sfk.tb", khdr);
-        kphi->addIncoming(u.I64(0), pre);
-        sphi->addIncoming(u.b.getInt8(0), pre);
-        tphi->addIncoming(u.b.getInt8(0), pre);
-        u.b.CreateCondBr(u.Ult(kphi, u.I64(keys.size())), kbody, kdone);
-
-        u.b.SetInsertPoint(kbody);
-        auto e = load_entry(kphi);
-        auto [cell, is_null] = EmitResolveColCellDynamicIr(
-            u, fence_row_fn, kphi, e.kind, e.nullable, e.stride, rdesc, 40U,
-            phys64, row_null);
-        auto step =
-            call_enc_helper(row_dst, fence_key, cell, e.key_off, e.payload,
-                            e.kind, e.flags, is_null, tphi, sphi);
-        u.b.CreateCondBr(u.Eq(step.state, u.b.getInt8(2)), reject_bb, knr);
-
-        u.b.SetInsertPoint(knr);
-        Val* early_acc =
-            u.And(u.Eq(step.state, u.b.getInt8(1)), u.Not(need_rest));
-        row_tb_phi->addIncoming(step.row_tb, knr);
-        u.b.CreateCondBr(early_acc, accept_bb, klat);
-
-        u.b.SetInsertPoint(klat);
-        Val* next_k = u.b.CreateAdd(kphi, u.I64(1), "", true, true);
-        kphi->addIncoming(next_k, klat);
-        sphi->addIncoming(step.state, klat);
-        tphi->addIncoming(step.row_tb, klat);
-        u.b.CreateBr(khdr);
-
-        u.b.SetInsertPoint(kdone);
-        Val* keep = u.Or(u.Eq(sphi, u.b.getInt8(1)), u.Not(strict_less));
-        row_tb_phi->addIncoming(tphi, kdone);
-        u.b.CreateCondBr(keep, accept_bb, reject_bb);
-      } else {
-        Val* st = u.b.getInt8(0);
-        Val* row_tb = u.b.getInt8(0);
-        for (size_t k = 0; k < keys.size(); ++k) {
-          auto [cell, is_null] = EmitResolveColCellIr(
-              u, fence_row_fn, k, keys[k], col_vals, col_nulls, h_vals[k],
-              h_nulls[k], has_nulls, const_mask, const_null_mask, phys64,
-              row_null);
-          auto step = EmitEncodeOneSortKeyIr(
-              u, fence_row_fn, k, keys[k], layout.offsets[k], cell, is_null,
-              row_dst, has_out_keys, fence_key, st, row_tb,
-              layout.has_variable_len);
-          st = step.state;
-          row_tb = step.row_tb;
-          if (k + 1U < keys.size()) {
-            auto* not_rej_bb =
-                u.BB(fence_row_fn, "sf.nr" + std::to_string(k + 1U));
-            u.b.CreateCondBr(u.Eq(st, u.b.getInt8(2)), reject_bb, not_rej_bb);
-            u.b.SetInsertPoint(not_rej_bb);
-            Val* early_acc = u.And(u.Eq(st, u.b.getInt8(1)), u.Not(need_rest));
-            auto* cont_bb = u.BB(fence_row_fn, "sf.k" + std::to_string(k + 1U));
-            row_tb_phi->addIncoming(row_tb, u.b.GetInsertBlock());
-            u.b.CreateCondBr(early_acc, accept_bb, cont_bb);
-            u.b.SetInsertPoint(cont_bb);
-          }
-        }
-        Val* rej = u.Eq(st, u.b.getInt8(2));
-        Val* keep = u.And(u.Not(rej),
-                          u.Or(u.Eq(st, u.b.getInt8(1)), u.Not(strict_less)));
-        row_tb_phi->addIncoming(row_tb, u.b.GetInsertBlock());
-        u.b.CreateCondBr(keep, accept_bb, reject_bb);
-      }
-
-      u.b.SetInsertPoint(accept_bb);
-      Ret(u, u.Or(u.I64(1), u.Shl(u.Z64(row_tb_phi), u.I64(1))));
-      u.b.SetInsertPoint(reject_bb);
-      Ret(u, u.I64(0));
-    }
-
-    LFn* fn =
-        u.CreateFn(u.i64, {u.i64, u.ptr, u.ptr, u.ptr},
-                   "tinylamb_sort_fence_cols", LFn::ExternalLinkage,
-                   /*noalias=*/{2, 3}, /*readonly=*/{1}, /*writeonly=*/{2, 3},
-                   /*nocapture=*/{1, 2, 3});
-    fn->addFnAttr(llvm::Attribute::NoUnwind);
-    fn->addFnAttr(llvm::Attribute::WillReturn);
-    fn->addParamAttr(0, llvm::Attribute::NoUndef);
-    jit_detail::SetParamNonNullAlignDeref(
-        fn, 1, alignof(void*), sizeof(JitInt64Kernels::Impl::SortFenceDesc));
-    auto* it = fn->arg_begin();
-    Val *count = it++, *desc = it++, *out_rows = it++, *out_tb = it++;
-    u.Entry(fn);
-    Val* selection =
-        u.Load(u.ptr, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(16)), 8);
-    Val* out_keys =
-        u.Load(u.ptr, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(32)), 8);
-    Val* has_sel = u.Ne(selection, null_ptr);
-    Val* has_out_keys = u.Ne(out_keys, null_ptr);
-    Val* fence_key = nullptr;
-    Val* strict_less = nullptr;
-    Val* col_vals = nullptr;
-    Val* col_nulls = nullptr;
-    Val* const_mask = nullptr;
-    Val* const_null_mask = nullptr;
-    Val* has_nulls = nullptr;
-    vector<Val*> h_vals(keys.size(), nullptr);
-    vector<Val*> h_nulls(keys.size(), nullptr);
-    if (fence_row_fn == nullptr) {
-      fence_key =
-          u.Load(u.ptr, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(24)), 8);
-      Val* flags =
-          u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(56)), 8);
-      strict_less = u.Ne(u.And(flags, u.I64(1)), u.I64(0));
-      col_vals = u.Load(u.ptr, desc, 8);
-      col_nulls = u.Load(u.ptr, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(8)), 8);
-      const_mask =
-          u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(40)), 8);
-      const_null_mask =
-          u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, desc, u.I64(48)), 8);
-      has_nulls = u.Ne(col_nulls, null_ptr);
-      h_vals[0] = u.LoadAt(u.ptr, col_vals, u.I64(0), 8);
-      if (keys[0].nullable) {
-        h_nulls[0] = u.IfElse(
-            has_nulls, "fhn0",
-            [&] { return u.LoadAt(u.ptr, col_nulls, u.I64(0), 8); },
-            [&] { return null_ptr; });
-      }
-    }
-    Val* sf_start = u.I64(0);
-    Val* sf_init_n = u.I64(0);
-    if (simd_1k8 && fence_row_fn == nullptr) {
-      auto* vec_bb = u.BB(fn, "sf.v");
-      auto* aft_bb = u.BB(fn, "sf.vaft");
-      auto* pre_bb = u.b.GetInsertBlock();
-      Val* can_vec = u.And(u.Not(has_sel), u.Eq(const_mask, u.I64(0)));
-      u.b.CreateCondBr(can_vec, vec_bb, aft_bb);
-
-      u.b.SetInsertPoint(vec_bb);
-      Val* vec_end = u.And(count, u.I64(~static_cast<uint64_t>(sort_w64 - 1U)));
-      auto* vty = llvm::FixedVectorType::get(u.i64, sort_w64);
-      auto* mty = llvm::IntegerType::get(*u.ctx, sort_w64);
-      Val* f_host = EmitSwapBe64(u, u.Load(u.i64, fence_key, 1));
-      Val* f_vec = u.b.CreateVectorSplat(sort_w64, f_host);
-      auto* cttz = u.Intrinsic(llvm::Intrinsic::cttz, {u.i64});
-      auto vres = EmitLoopRegion(
-          sort_w64, fn, u.I64(0), vec_end, {u.I64(0)}, "sf.simd",
-          [&](Val* i, const vector<llvm::PHINode*>& phis) -> vector<Val*> {
-            Val* out_n = phis[0];
-            Val* src_p = u.b.CreateInBoundsGEP(u.i64, h_vals[0], i);
-            auto* ld = u.b.CreateLoad(vty, src_p);
-            ld->setAlignment(llvm::Align(1));
-            Val* norm = EmitSortKeyNorm64Vec(u, ld, keys[0], sort_w64);
-            Val* cmp_lt = u.b.CreateICmpULT(norm, f_vec);
-            Val* cmp_le = u.b.CreateICmpULE(norm, f_vec);
-            Val* cmp = u.Sel(strict_less, cmp_lt, cmp_le);
-            Val* m64 = u.Z64(u.b.CreateBitCast(cmp, mty));
-            auto* hit_bb = u.BB(fn, "sf.vhit");
-            auto* skip_bb = u.BB(fn, "sf.vskip");
-            auto* pre_hit = u.b.GetInsertBlock();
-            u.b.CreateCondBr(u.Ne(m64, u.I64(0)), hit_bb, skip_bb);
-
-            u.b.SetInsertPoint(hit_bb);
-            auto* hloop = u.BB(fn, "sf.vhl");
-            auto* hdone = u.BB(fn, "sf.vhd");
-            u.b.CreateBr(hloop);
-            u.b.SetInsertPoint(hloop);
-            auto* mp = llvm::PHINode::Create(u.i64, 2, "sf.vm", hloop);
-            auto* np = llvm::PHINode::Create(u.i64, 2, "sf.vn", hloop);
-            mp->addIncoming(m64, hit_bb);
-            np->addIncoming(out_n, hit_bb);
-            Val* tz = u.b.CreateCall(cttz, {mp, u.b.getTrue()});
-            Val* row_i = u.Add(i, tz);
-            u.StoreAt(u.i32, u.b.CreateTrunc(row_i, u.i32), out_rows, np, 4);
-            auto* wk_bb = u.BB(fn, "sf.vwk");
-            auto* wk_done = u.BB(fn, "sf.vwkd");
-            u.b.CreateCondBr(has_out_keys, wk_bb, wk_done);
-            u.b.SetInsertPoint(wk_bb);
-            Val* lane_norm = u.b.CreateExtractElement(norm, tz);
-            Val* lane_be = EmitSwapBe64(u, lane_norm);
-            StoreUnaligned(u, lane_be,
-                           u.b.CreateInBoundsGEP(u.i64, out_keys, np));
-            u.b.CreateBr(wk_done);
-            u.b.SetInsertPoint(wk_done);
-            Val* next_n = u.Add(np, u.I64(1));
-            Val* next_m = u.And(mp, u.Sub(mp, u.I64(1)));
-            mp->addIncoming(next_m, wk_done);
-            np->addIncoming(next_n, wk_done);
-            u.b.CreateCondBr(u.Ne(next_m, u.I64(0)), hloop, hdone);
-
-            u.b.SetInsertPoint(hdone);
-            u.b.CreateBr(skip_bb);
-
-            u.b.SetInsertPoint(skip_bb);
-            return {u.Phi2(u.i64, out_n, pre_hit, next_n, hdone)};
-          },
-          /*nuw_step=*/true);
-      auto* vec_done_bb = u.b.GetInsertBlock();
-      u.b.CreateBr(aft_bb);
-
-      u.b.SetInsertPoint(aft_bb);
-      sf_start = u.Phi2(u.i64, u.I64(0), pre_bb, vec_end, vec_done_bb);
-      sf_init_n = u.Phi2(u.i64, u.I64(0), pre_bb, vres[0], vec_done_bb);
-    }
-    auto res = EmitLoopRegion<1U>(
-        fn, sf_start, count, {sf_init_n, u.b.getInt8(0)}, "sf",
-        [&](Val* i, const vector<llvm::PHINode*>& phis) -> vector<Val*> {
-          Val* out_n = phis[0];
-          Val* any_tb = phis[1];
-          Val* phys64 = u.IfElse(
-              has_sel, "sf.sel",
-              [&] { return u.Z64(u.LoadAt(u.i32, selection, i, 4)); },
-              [&] { return i; });
-          Val* row_null =
-              u.And(has_sel, u.Eq(phys64, u.I64(uint64_t{kNullRowIndex})));
-          Val* row_dst =
-              u.Sel(has_out_keys,
-                    u.b.CreateGEP(u.i8, out_keys,
-                                  u.Mul(out_n, u.I64(layout.key_width))),
-                    null_ptr);
-          auto* accept_bb = u.BB(fn, "sf.acc");
-          auto* reject_bb = u.BB(fn, "sf.rej");
-          auto* latch_bb = u.BB(fn, "sf.lat");
-          auto* row_tb_phi =
-              llvm::PHINode::Create(u.i8, 0, "sf.rtb", accept_bb);
-          if (fence_row_fn != nullptr) {
-            Val* rstep = u.b.CreateCall(
-                fence_row_fn, {desc, row_dst, phys64, u.Z64(row_null)});
-            Val* keep = u.Ne(u.And(rstep, u.I64(1)), u.I64(0));
-            Val* rtb =
-                u.b.CreateTrunc(u.And(u.LShr(rstep, u.I64(1)), u.I64(1)), u.i8);
-            row_tb_phi->addIncoming(rtb, u.b.GetInsertBlock());
-            u.b.CreateCondBr(keep, accept_bb, reject_bb);
-          } else {
-            auto [cell, is_null] = EmitResolveColCellIr(
-                u, fn, 0, keys[0], col_vals, col_nulls, h_vals[0], h_nulls[0],
-                has_nulls, const_mask, const_null_mask, phys64, row_null);
-            auto step = EmitEncodeOneSortKeyIr(
-                u, fn, 0, keys[0], layout.offsets[0], cell, is_null, row_dst,
-                has_out_keys, fence_key, u.b.getInt8(0), u.b.getInt8(0),
-                layout.has_variable_len);
-            Val* rej = u.Eq(step.state, u.b.getInt8(2));
-            Val* keep = u.And(u.Not(rej), u.Or(u.Eq(step.state, u.b.getInt8(1)),
-                                               u.Not(strict_less)));
-            row_tb_phi->addIncoming(step.row_tb, u.b.GetInsertBlock());
-            u.b.CreateCondBr(keep, accept_bb, reject_bb);
-          }
-
-          u.b.SetInsertPoint(accept_bb);
-          u.StoreAt(u.i32, u.b.CreateTrunc(i, u.i32), out_rows, out_n, 4);
-          Val* next_out_n = u.Add(out_n, u.I64(1));
-          Val* next_tb = u.Or(any_tb, row_tb_phi);
-          u.b.CreateBr(latch_bb);
-
-          u.b.SetInsertPoint(reject_bb);
-          u.b.CreateBr(latch_bb);
-
-          u.b.SetInsertPoint(latch_bb);
-          return {u.Phi2(u.i64, next_out_n, accept_bb, out_n, reject_bb),
-                  u.Phi2(u.i8, next_tb, accept_bb, any_tb, reject_bb)};
-        },
-        /*nuw_step=*/true);
-    StoreUnaligned(u, res[1], out_tb);
-    Ret(u, res[0]);
-  }
-
-  // 4. tinylamb_sort_cmp_rows(lhs, rhs) -> int32_t (-1, 0, +1)
-  if (only_variant < 0 || only_variant == 3) {
-    LFn* fn = u.CreateFn(u.i32, {u.ptr, u.ptr}, "tinylamb_sort_cmp_rows",
-                         LFn::ExternalLinkage, /*noalias=*/{},
-                         /*readonly=*/{0, 1}, /*writeonly=*/{},
+        [&]() -> Val* { return BFalse(u); });
+    Val* is_null =
+        u.Or(u.Or(untyped, row_null),
+             u.Or(flat_null, u.And(is_const, flag(src.const_null_mask))));
+    Val* base = u.IfElse(
+        untyped, "sk.cb", [&]() -> Val* { return null_ptr; },
+        [&]() -> Val* {
+          return hoisted ? src.vals[fixed->getZExtValue()]
+                         : u.LoadAt(u.ptr, src.val_arr, key.index, 8);
+        });
+    Val* off =
+        u.Sel(u.Or(is_const, is_null), u.I64(0), u.Mul(phys, key.stride));
+    return {u.b.CreateGEP(u.i8, base, off), is_null};
+  };
+  auto step_key = [&](LFn* fn, const Source& src, const SortKeyIr& key,
+                      Val* phys, Val* row_null, Val* dst, Val* fence,
+                      SortKeyStepState st) {
+    const auto [cell, is_null] = resolve(src, key, phys, row_null);
+    const SortKeySink sink{u, fn, dst,
+                           fencing ? u.b.CreateIsNotNull(dst) : nullptr, fence};
+    return EmitSortKey(sink, key, cell, is_null, st, layout.has_variable_len);
+  };
+  auto private_fn = [&](const char* name, llvm::ArrayRef<Ty*> args) {
+    LFn* fn = u.CreateFn(u.i64, args, name, LFn::PrivateLinkage,
+                         /*noalias=*/{}, /*readonly=*/{0}, /*writeonly=*/{1},
                          /*nocapture=*/{0, 1});
     fn->addFnAttr(llvm::Attribute::NoUnwind);
     fn->addFnAttr(llvm::Attribute::WillReturn);
-    auto* it = fn->arg_begin();
-    Val *lhs = it++, *rhs = it++;
+    fn->addFnAttr(llvm::Attribute::NoInline);
     u.Entry(fn);
-    auto* same_bb = u.BB(fn, "sc.same");
-    auto* start_bb = u.BB(fn, "sc.k0");
-    u.b.CreateCondBr(u.Eq(lhs, rhs), same_bb, start_bb);
-    u.b.SetInsertPoint(same_bb);
-    Ret(u, u.I32(0));
-    u.b.SetInsertPoint(start_bb);
-
-    auto emit_ret_cmp = [&](Val* is_lt, Val* is_ne, bool asc,
-                            BB* next_bb) -> void {
-      Val* lt_res = u.I32(static_cast<uint32_t>(asc ? -1 : 1));
-      Val* gt_res = u.I32(static_cast<uint32_t>(asc ? 1 : -1));
-      auto* diff_bb = u.BB(fn, "sc.diff");
-      u.b.CreateCondBr(is_ne, diff_bb, next_bb);
-      u.b.SetInsertPoint(diff_bb);
-      Ret(u, u.Sel(is_lt, lt_res, gt_res));
+    return fn;
+  };
+  // Table-driven step: `(row or desc, dst, phys, k | row_null << 32 |
+  // tb << 33 | state << 34)` -> `state | tb << 8`. Out of line so its registers
+  // never compete with the row loop's.
+  LFn* key_fn = nullptr;
+  if (table_driven) {
+    key_fn = private_fn("tinylamb_sort_enc_key", {u.ptr, u.ptr, u.i64, u.i64});
+    Val* packed = key_fn->getArg(3);
+    auto bits = [&](uint64_t shift, uint64_t mask) {
+      return u.And(u.LShr(packed, u.I64(shift)), u.I64(mask));
     };
-
-    for (size_t k = 0; k < keys.size(); ++k) {
-      const JitSortKeySpec& spec = keys[k];
-      if (spec.kind == JitSortKeyKind::kNull) continue;
-      auto* next_bb = u.BB(fn, "sc.k" + std::to_string(k + 1U));
-      const bool asc = spec.ascending;
-      if (spec.nullable) {
-        Val* b_off = u.I64(spec.null_bit_index >> 3U);
-        Val* mask =
-            u.b.getInt8(static_cast<uint8_t>(1U << (spec.null_bit_index & 7U)));
-        Val* nl =
-            u.Ne(u.And(u.Load(u.i8, u.b.CreateInBoundsGEP(u.i8, lhs, b_off), 1),
-                       mask),
-                 u.b.getInt8(0));
-        Val* nr =
-            u.Ne(u.And(u.Load(u.i8, u.b.CreateInBoundsGEP(u.i8, rhs, b_off), 1),
-                       mask),
-                 u.b.getInt8(0));
-        auto* ndiff_bb = u.BB(fn, "sc.nd" + std::to_string(k));
-        auto* nsame_bb = u.BB(fn, "sc.ns" + std::to_string(k));
-        auto* both_val_bb = u.BB(fn, "sc.bv" + std::to_string(k));
-        u.b.CreateCondBr(u.Ne(nl, nr), ndiff_bb, nsame_bb);
-        u.b.SetInsertPoint(ndiff_bb);
-        Val* nl_ret = u.I32(static_cast<uint32_t>(spec.nulls_first ? -1 : 1));
-        Val* nr_ret = u.I32(static_cast<uint32_t>(spec.nulls_first ? 1 : -1));
-        Ret(u, u.Sel(nl, nl_ret, nr_ret));
-        u.b.SetInsertPoint(nsame_bb);
-        u.b.CreateCondBr(nl, next_bb, both_val_bb);
-        u.b.SetInsertPoint(both_val_bb);
-      }
-      Val* lp = u.b.CreateInBoundsGEP(u.i8, lhs, u.I64(spec.row_byte_offset));
-      Val* rp = u.b.CreateInBoundsGEP(u.i8, rhs, u.I64(spec.row_byte_offset));
-      using enum JitSortKeyKind;
-      switch (spec.kind) {
-        case kNull:
-          u.b.CreateBr(next_bb);
-          break;
-        case kInt64:
-        case kDate:
-        case kTime:
-        case kDec64: {
-          Val* a = u.Load(u.i64, lp, 1);
-          Val* b = u.Load(u.i64, rp, 1);
-          emit_ret_cmp(u.Slt(a, b), u.Ne(a, b), asc, next_bb);
-          break;
-        }
-        case kUint64: {
-          Val* a = u.Load(u.i64, lp, 1);
-          Val* b = u.Load(u.i64, rp, 1);
-          emit_ret_cmp(u.Ult(a, b), u.Ne(a, b), asc, next_bb);
-          break;
-        }
-        case kDouble: {
-          Val* a = EmitDoubleToSortableU64Ir(u, u.Load(u.i64, lp, 1));
-          Val* b = EmitDoubleToSortableU64Ir(u, u.Load(u.i64, rp, 1));
-          emit_ret_cmp(u.Ult(a, b), u.Ne(a, b), asc, next_bb);
-          break;
-        }
-        case kTimestamp:
-        case kDatetime: {
-          Val* sa = u.Load(u.i64, lp, 1);
-          Val* sb = u.Load(u.i64, rp, 1);
-          auto* ns_bb = u.BB(fn, "sc.tsn" + std::to_string(k));
-          emit_ret_cmp(u.Slt(sa, sb), u.Ne(sa, sb), asc, ns_bb);
-          u.b.SetInsertPoint(ns_bb);
-          Val* na = u.Load(u.i32, u.b.CreateInBoundsGEP(u.i8, lp, u.I64(8)), 1);
-          Val* nb = u.Load(u.i32, u.b.CreateInBoundsGEP(u.i8, rp, u.I64(8)), 1);
-          emit_ret_cmp(u.Slt(na, nb), u.Ne(na, nb), asc, next_bb);
-          break;
-        }
-        case kInterval: {
-          Val* ma = u.Load(u.i64, lp, 1);
-          Val* mb = u.Load(u.i64, rp, 1);
-          auto* d_bb = u.BB(fn, "sc.ivd" + std::to_string(k));
-          emit_ret_cmp(u.Slt(ma, mb), u.Ne(ma, mb), asc, d_bb);
-          u.b.SetInsertPoint(d_bb);
-          Val* da = u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, lp, u.I64(8)), 1);
-          Val* db = u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, rp, u.I64(8)), 1);
-          auto* n_bb = u.BB(fn, "sc.ivn" + std::to_string(k));
-          emit_ret_cmp(u.Slt(da, db), u.Ne(da, db), asc, n_bb);
-          u.b.SetInsertPoint(n_bb);
-          Val* na =
-              u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, lp, u.I64(16)), 1);
-          Val* nb =
-              u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, rp, u.I64(16)), 1);
-          emit_ret_cmp(u.Slt(na, nb), u.Ne(na, nb), asc, next_bb);
-          break;
-        }
-        case kVarChar:
-        case kBytes: {
-          Val* ll = u.Load(u.i32, lp, 1);
-          Val* lr = u.Load(u.i32, rp, 1);
-          Val* pl = EmitSwapBe32(
-              u, u.Load(u.i32, u.b.CreateInBoundsGEP(u.i8, lp, u.I64(4)), 1));
-          Val* pr = EmitSwapBe32(
-              u, u.Load(u.i32, u.b.CreateInBoundsGEP(u.i8, rp, u.I64(4)), 1));
-          auto* pfx_eq_bb = u.BB(fn, "sc.spe" + std::to_string(k));
-          emit_ret_cmp(u.Ult(pl, pr), u.Ne(pl, pr), asc, pfx_eq_bb);
-          u.b.SetInsertPoint(pfx_eq_bb);
-
-          Val* both_le4 = u.And(u.Ule(ll, u.I32(4)), u.Ule(lr, u.I32(4)));
-          auto* len_bb = u.BB(fn, "sc.slen" + std::to_string(k));
-          auto* gt4_bb = u.BB(fn, "sc.sgt4" + std::to_string(k));
-          u.b.CreateCondBr(both_le4, len_bb, gt4_bb);
-
-          u.b.SetInsertPoint(gt4_bb);
-          Val* l_inl = u.Ule(ll, u.I32(StringSlice::kInlineLimit));
-          Val* r_inl = u.Ule(lr, u.I32(StringSlice::kInlineLimit));
-          auto* inl_bb = u.BB(fn, "sc.sinl" + std::to_string(k));
-          auto* ext_bb = u.BB(fn, "sc.sext" + std::to_string(k));
-          u.b.CreateCondBr(u.And(l_inl, r_inl), inl_bb, ext_bb);
-
-          u.b.SetInsertPoint(inl_bb);
-          Val* tl = EmitSwapBe64(
-              u, u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, lp, u.I64(8)), 1));
-          Val* tr = EmitSwapBe64(
-              u, u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, rp, u.I64(8)), 1));
-          emit_ret_cmp(u.Ult(tl, tr), u.Ne(tl, tr), asc, len_bb);
-
-          u.b.SetInsertPoint(ext_bb);
-          Val* min_len = u.Sel(u.Ule(ll, lr), ll, lr);
-          auto* mc_bb = u.BB(fn, "sc.smc" + std::to_string(k));
-          u.b.CreateCondBr(u.b.CreateICmpUGT(min_len, u.I32(4)), mc_bb, len_bb);
-          u.b.SetInsertPoint(mc_bb);
-          Val* dl = u.IfElse(
-              l_inl, "sc.dl" + std::to_string(k),
-              [&] { return u.b.CreateInBoundsGEP(u.i8, lp, u.I64(4)); },
-              [&] {
-                return u.Load(u.ptr, u.b.CreateInBoundsGEP(u.i8, lp, u.I64(8)),
-                              1);
-              });
-          Val* dr = u.IfElse(
-              r_inl, "sc.dr" + std::to_string(k),
-              [&] { return u.b.CreateInBoundsGEP(u.i8, rp, u.I64(4)); },
-              [&] {
-                return u.Load(u.ptr, u.b.CreateInBoundsGEP(u.i8, rp, u.I64(8)),
-                              1);
-              });
-          Val* rem = u.Z64(u.Sub(min_len, u.I32(4)));
-          Val* mc = EmitMemcmp(u, u.b.CreateInBoundsGEP(u.i8, dl, u.I64(4)),
-                               u.b.CreateInBoundsGEP(u.i8, dr, u.I64(4)), rem);
-          emit_ret_cmp(u.Slt(mc, u.I32(0)), u.Ne(mc, u.I32(0)), asc, len_bb);
-
-          u.b.SetInsertPoint(len_bb);
-          emit_ret_cmp(u.Ult(ll, lr), u.Ne(ll, lr), asc, next_bb);
-          break;
-        }
-      }
-      u.b.SetInsertPoint(next_bb);
-    }
-    Ret(u, u.I32(0));
+    const Source src = from_rows ? Source{.row = key_fn->getArg(0)}
+                                 : columns_of(key_fn->getArg(0));
+    const auto st = step_key(
+        key_fn, src, table_key(bits(0, UINT32_MAX)), key_fn->getArg(2),
+        u.Ne(bits(32, 1), u.I64(0)), key_fn->getArg(1),
+        fencing ? DescField(key_fn->getArg(0), &Desc::fence_key) : nullptr,
+        {u.b.CreateTrunc(bits(34, 3), u.i8),
+         u.b.CreateTrunc(bits(33, 1), u.i8)});
+    Ret(u, u.Or(u.Z64(st.state), u.Shl(u.Z64(st.row_tb), u.I64(8))));
   }
+  // Encodes one row. `after_key(k, state)` may leave the function early.
+  auto encode_row = [&](LFn* fn, const Source& src, Val* phys, Val* row_null,
+                        Val* dst, Val* fence, Val* tb0,
+                        auto&& after_key) -> SortKeyStepState {
+    SortKeyStepState st{I8(u, 0), tb0};
+    if (!table_driven) {
+      for (size_t k = 0; k < keys.size(); ++k) {
+        st = step_key(fn, src, fixed_key(k), phys, row_null, dst, fence, st);
+        if (k + 1U < keys.size()) after_key(st);
+      }
+      return st;
+    }
+    const auto res = EmitLoopRegion<1U>(
+        fn, u.I64(0), u.I64(keys.size()), {st.state, st.row_tb}, "sk.k",
+        [&](Val* k, const auto& s) -> vector<Val*> {
+          Val* packed = u.Or(u.Or(k, u.Shl(u.Z64(row_null), u.I64(32))),
+                             u.Or(u.Shl(u.Z64(s[1]), u.I64(33)),
+                                  u.Shl(u.Z64(s[0]), u.I64(34))));
+          Val* r = u.b.CreateCall(
+              key_fn, {src.row ? src.row : src.desc, dst, phys, packed});
+          const SortKeyStepState n{u.b.CreateTrunc(r, u.i8),
+                                   u.b.CreateTrunc(u.LShr(r, u.I64(8)), u.i8)};
+          after_key(n);
+          return {n.state, n.row_tb};
+        });
+    return {res[0], res[1]};
+  };
+
+  const auto feats = jit_detail::TryGetHostTargetFeaturesLE();
+  const unsigned w = feats ? jit_detail::SimdLaneWidth64(*feats) : 1U;
+  const bool simd = w >= 2U && keys.size() == 1U && layout.key_width == 8U &&
+                    IsSimdFixed8SortKey(keys[0]);
+  auto image_of = [&](Val* raw) {
+    return EmitSortDirection(u, EmitSortable64(u, keys[0].kind, raw),
+                             u.b.getInt1(keys[0].ascending));
+  };
+  auto open = [&](const char* name, bool has_tb_out) {
+    LFn* fn = has_tb_out ? u.CreateFn(u.i64, {u.i64, u.ptr, u.ptr, u.ptr}, name,
+                                      LFn::ExternalLinkage, /*noalias=*/{2, 3},
+                                      /*readonly=*/{1}, /*writeonly=*/{2, 3},
+                                      /*nocapture=*/{1, 2, 3})
+                         : u.CreateFn(u.i64, {u.i64, u.ptr, u.ptr}, name,
+                                      LFn::ExternalLinkage, /*noalias=*/{2},
+                                      /*readonly=*/{1}, /*writeonly=*/{2},
+                                      /*nocapture=*/{1, 2});
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->addFnAttr(llvm::Attribute::WillReturn);
+    fn->addParamAttr(0, llvm::Attribute::NoUndef);
+    if (!from_rows)
+      jit_detail::SetParamNonNullAlignDeref(fn, 1, alignof(void*),
+                                            sizeof(Desc));
+    return fn;
+  };
+  // `(phys, row_null)` of input row `i`.
+  auto physical = [&](Val* selection, Val* i) -> std::pair<Val*, Val*> {
+    Val* phys = u.IfElse(
+        u.b.CreateIsNull(selection), "sk.sel", [&]() -> Val* { return i; },
+        [&]() -> Val* { return u.Z64(u.LoadAt(u.i32, selection, i, 4)); });
+    return {phys, u.And(u.b.CreateIsNotNull(selection),
+                        u.Eq(phys, u.I64(uint64_t{kNullRowIndex})))};
+  };
+  // Runs `body(vec_end)` when the only column is dense, returning the first
+  // scalar row and `body`'s result (or `init`).
+  auto dense_prefix = [&](LFn* fn, Val* count, Val* dense, Val* init,
+                          auto&& body) -> std::pair<Val*, Val*> {
+    BB* pre = u.b.GetInsertBlock();
+    BB* vec = u.BB(fn, "sk.vec");
+    BB* rest = u.BB(fn, "sk.rest");
+    CBr(u, dense, vec, rest);
+    SetIP(u, vec);
+    Val* vec_end = u.And(count, u.I64(~uint64_t{w - 1U}));
+    Val* r = body(vec_end);
+    BB* vec_done = u.b.GetInsertBlock();
+    Br(u, rest);
+    SetIP(u, rest);
+    return {u.Phi2(u.i64, u.I64(0), pre, vec_end, vec_done),
+            u.Phi2(u.i64, init, pre, r, vec_done)};
+  };
+  auto dense_column = [&](Val* desc) {
+    return u.And(u.b.CreateIsNull(DescField(desc, &Desc::selection)),
+                 u.Eq(DescField(desc, &Desc::const_mask), u.I64(0)));
+  };
+  auto store_images = [&](Val* image, Val* out_keys, Val* i) {
+    u.b.CreateAlignedStore(EmitBigEndian(u, image),
+                           u.b.CreateInBoundsGEP(u.i64, out_keys, i),
+                           llvm::Align(1));
+  };
+
+  if (!fencing) {
+    // tinylamb_sort_norm_{cols,rows}(count, desc | row_ptrs, out_keys) ->
+    // needs_tiebreak, or UINT64_MAX on a null row pointer.
+    LFn* fn =
+        open(from_rows ? "tinylamb_sort_norm_rows" : "tinylamb_sort_norm_cols",
+             /*has_tb_out=*/false);
+    u.Entry(fn);
+    Val *count = fn->getArg(0), *in = fn->getArg(1), *out_keys = fn->getArg(2);
+    BB* bad_row = from_rows ? u.BB(fn, "snr.nullrow") : nullptr;
+    auto require_row = [&](Val* missing) {
+      BB* ok = u.BB(fn, "snr.ok");
+      CBr(u, missing, bad_row, ok, u.UnlikelyWeights());
+      SetIP(u, ok);
+    };
+    const Source cols = from_rows ? Source{} : columns_of(in);
+    Val* start = u.I64(0);
+    if (simd) {
+      start =
+          dense_prefix(
+              fn, count, from_rows ? BTrue(u) : dense_column(in), u.I64(0),
+              [&](Val* vec_end) -> Val* {
+                EmitLoopRegion(
+                    w, fn, u.I64(0), vec_end, {}, "sn.simd",
+                    [&](Val* i, const auto&) -> vector<Val*> {
+                      Val* raw = nullptr;
+                      if (from_rows) {
+                        // L7: warm the row two groups ahead.
+                        Val* q = u.Add(i, u.I64(w + 8U));
+                        EmitPrefetch(u,
+                                     u.LoadAt(u.ptr, in,
+                                              u.Sel(u.Ult(q, count), q, i), 8),
+                                     false);
+                        Val* rows = EmitLaneLoad(w, u.ptr, in, i);
+                        require_row(u.b.CreateOrReduce(u.b.CreateIsNull(rows)));
+                        raw = llvm::PoisonValue::get(
+                            llvm::FixedVectorType::get(u.i64, w));
+                        for (unsigned k = 0; k < w; ++k) {
+                          Val* cell = u.b.CreateGEP(
+                              u.i8, u.b.CreateExtractElement(rows, u.I64(k)),
+                              u.I64(keys[0].row_byte_offset));
+                          raw = u.b.CreateInsertElement(
+                              raw, u.Load(u.i64, cell, 1), u.I64(k));
+                        }
+                      } else {
+                        raw = EmitLaneLoad(w, u.i64, cols.vals[0], i);
+                      }
+                      store_images(image_of(raw), out_keys, i);
+                      return {};
+                    });
+                return u.I64(0);
+              })
+              .first;
+    }
+    const auto res = EmitLoopRegion<1U>(
+        fn, start, count, {I8(u, 0)}, "sn",
+        [&](Val* i, const auto& s) -> vector<Val*> {
+          Source src = cols;
+          Val *phys = i, *row_null = BFalse(u);
+          if (from_rows) {
+            src.row = u.LoadAt(u.ptr, in, i, 8);
+            require_row(u.b.CreateIsNull(src.row));
+          } else {
+            std::tie(phys, row_null) =
+                physical(DescField(in, &Desc::selection), i);
+          }
+          Val* dst =
+              u.b.CreateGEP(u.i8, out_keys, u.Mul(i, u.I64(layout.key_width)));
+          return {encode_row(fn, src, phys, row_null, dst, nullptr, s[0],
+                             [](const SortKeyStepState&) {})
+                      .row_tb};
+        });
+    Ret(u, u.Z64(res[0]));
+    if (bad_row != nullptr) {
+      SetIP(u, bad_row);
+      Ret(u, u.I64(UINT64_MAX));
+    }
+    return true;
+  }
+
+  // tinylamb_sort_fence_cols(count, desc, out_rows, out_needs_tb) -> out_n:
+  // keeps the rows whose encoded key sorts before `fence_key`.
+  // `emit_fence_row` returns through (keep, tb): inline for one key, otherwise
+  // out of line so the row loop's state never competes with the key encoder's
+  // registers.
+  struct Fence {
+    Val *key, *strict, *need_rest;
+  };
+  auto fence_of = [&](Val* desc) {
+    Val* flags = DescField(desc, &Desc::flags);
+    return Fence{DescField(desc, &Desc::fence_key),
+                 u.Ne(u.And(flags, u.I64(1)), u.I64(0)),
+                 u.Ne(u.And(flags, u.I64(2)), u.I64(0))};
+  };
+  auto emit_fence_row = [&](LFn* fn, const Source& src, const Fence& fence,
+                            Val* dst, Val* phys,
+                            Val* row_null) -> std::pair<Val*, Val*> {
+    BB* accept = u.BB(fn, "sf.acc");
+    BB* done = u.BB(fn, "sf.done");
+    auto* tb = llvm::PHINode::Create(u.i8, 0, "sf.tb", accept);
+    auto* keep = llvm::PHINode::Create(u.i1, 0, "sf.keep", done);
+    const SortKeyStepState st = encode_row(
+        fn, src, phys, row_null, dst, fence.key, I8(u, 0),
+        [&](const SortKeyStepState& s) {
+          // Later keys cannot change a decided comparison.
+          BB* undecided = u.BB(fn, "sf.nr");
+          BB* next = u.BB(fn, "sf.k");
+          keep->addIncoming(BFalse(u), u.b.GetInsertBlock());
+          CBr(u, u.Eq(s.state, I8(u, 2)), done, undecided);
+          SetIP(u, undecided);
+          tb->addIncoming(s.row_tb, undecided);
+          CBr(u, u.And(u.Eq(s.state, I8(u, 1)), u.Not(fence.need_rest)), accept,
+              next);
+          SetIP(u, next);
+        });
+    Val* before =
+        u.Sel(fence.strict, u.Eq(st.state, I8(u, 1)), u.Ne(st.state, I8(u, 2)));
+    tb->addIncoming(st.row_tb, u.b.GetInsertBlock());
+    keep->addIncoming(BFalse(u), u.b.GetInsertBlock());
+    CBr(u, before, accept, done);
+    SetIP(u, accept);
+    keep->addIncoming(BTrue(u), accept);
+    Br(u, done);
+    SetIP(u, done);
+    auto* out_tb = u.b.CreatePHI(u.i8, 4, "sf.otb");
+    for (BB* from : keep->blocks())
+      out_tb->addIncoming(from == accept ? static_cast<Val*>(tb) : I8(u, 0),
+                          from);
+    return {keep, out_tb};
+  };
+  LFn* row_fn = nullptr;
+  if (keys.size() >= 2U) {
+    row_fn =
+        private_fn("tinylamb_sort_fence_row", {u.ptr, u.ptr, u.i64, u.i64});
+    jit_detail::SetParamNonNullAlignDeref(row_fn, 0, alignof(void*),
+                                          sizeof(Desc));
+    const auto [keep, tb] =
+        emit_fence_row(row_fn, columns_of(row_fn->getArg(0)),
+                       fence_of(row_fn->getArg(0)), row_fn->getArg(1),
+                       row_fn->getArg(2), u.Ne(row_fn->getArg(3), u.I64(0)));
+    Ret(u, u.Or(u.Z64(keep), u.Shl(u.Z64(tb), u.I64(1))));
+  }
+  LFn* fn = open("tinylamb_sort_fence_cols", /*has_tb_out=*/true);
+  u.Entry(fn);
+  Val *count = fn->getArg(0), *desc = fn->getArg(1);
+  Val *out_rows = fn->getArg(2), *out_tb = fn->getArg(3);
+  Val* selection = DescField(desc, &Desc::selection);
+  Val* out_keys = DescField(desc, &Desc::out_keys);
+  const Source cols = row_fn == nullptr ? columns_of(desc) : Source{};
+  const Fence fence = row_fn == nullptr ? fence_of(desc) : Fence{};
+  Val *start = u.I64(0), *n0 = u.I64(0);
+  if (simd) {
+    std::tie(start, n0) = dense_prefix(
+        fn, count, dense_column(desc), u.I64(0), [&](Val* vec_end) -> Val* {
+          Val* bound = u.b.CreateVectorSplat(
+              w, EmitBigEndian(u, u.Load(u.i64, fence.key, 1)));
+          return EmitLoopRegion(
+              w, fn, u.I64(0), vec_end, {u.I64(0)}, "sf.simd",
+              [&](Val* i, const auto& s) -> vector<Val*> {
+                Val* image = image_of(EmitLaneLoad(w, u.i64, cols.vals[0], i));
+                Val* keep = u.Sel(fence.strict, u.Ult(image, bound),
+                                  u.Ule(image, bound));
+                BB* write = u.BB(fn, "sf.wk");
+                BB* written = u.BB(fn, "sf.wkd");
+                CBr(u, u.b.CreateIsNotNull(out_keys), write, written);
+                SetIP(u, write);
+                EmitCompressStore(u, fn, EmitBigEndian(u, image), out_keys,
+                                  s[0], keep, w, /*is_64=*/true, *feats);
+                Br(u, written);
+                SetIP(u, written);
+                return {
+                    EmitAppendRows(u, fn, keep, i, out_rows, s[0], w, *feats)};
+              })[0];
+        });
+  }
+  const auto res = EmitLoopRegion<1U>(
+      fn, start, count, {n0, I8(u, 0)}, "sf",
+      [&](Val* i, const auto& s) -> vector<Val*> {
+        const auto [phys, row_null] = physical(selection, i);
+        Val* dst = u.Sel(u.b.CreateIsNull(out_keys), null_ptr,
+                         u.b.CreateGEP(u.i8, out_keys,
+                                       u.Mul(s[0], u.I64(layout.key_width))));
+        Val *keep = nullptr, *tb = nullptr;
+        if (row_fn != nullptr) {
+          Val* r = u.b.CreateCall(row_fn, {desc, dst, phys, u.Z64(row_null)});
+          keep = u.b.CreateTrunc(r, u.i1);
+          tb = u.b.CreateTrunc(u.LShr(r, u.I64(1)), u.i8);
+        } else {
+          std::tie(keep, tb) =
+              emit_fence_row(fn, cols, fence, dst, phys, row_null);
+        }
+        Val* n = EmitAppendPair(fn, keep, u.i32, i, out_rows, nullptr, nullptr,
+                                /*build_optional=*/false, s[0]);
+        return {n, u.Or(s[1], tb)};
+      });
+  u.b.CreateAlignedStore(res[1], out_tb, llvm::Align(1));
+  Ret(u, res[0]);
+  return true;
+}
+
+// tinylamb_sort_cmp_rows(lhs, rhs) -> int32_t (-1, 0, +1) over two row
+// pointers.
+bool CodegenBuilder::EmitSortCompareRows(span<const JitSortKeySpec> keys) {
+  LFn* fn = u.CreateFn(u.i32, {u.ptr, u.ptr}, "tinylamb_sort_cmp_rows",
+                       LFn::ExternalLinkage, /*noalias=*/{},
+                       /*readonly=*/{0, 1}, /*writeonly=*/{},
+                       /*nocapture=*/{0, 1});
+  fn->addFnAttr(llvm::Attribute::NoUnwind);
+  fn->addFnAttr(llvm::Attribute::WillReturn);
+  u.Entry(fn);
+  Val *lhs = fn->getArg(0), *rhs = fn->getArg(1);
+  // Returns `less ? -1 : 1` (mirrored when `!forward`) once `differ` holds.
+  auto decide = [&](Val* differ, Val* less, bool forward) {
+    BB* out = u.BB(fn, "sc.diff");
+    BB* next = u.BB(fn, "sc.eq");
+    CBr(u, differ, out, next);
+    SetIP(u, out);
+    Val *neg = u.I32(~uint32_t{0}), *pos = u.I32(1);
+    Ret(u, forward ? u.Sel(less, neg, pos) : u.Sel(less, pos, neg));
+    SetIP(u, next);
+  };
+  {
+    BB* same = u.BB(fn, "sc.same");
+    BB* start = u.BB(fn, "sc.k0");
+    CBr(u, u.Eq(lhs, rhs), same, start);
+    SetIP(u, same);
+    Ret(u, u.I32(0));
+    SetIP(u, start);
+  }
+  for (const JitSortKeySpec& spec : keys) {
+    if (spec.kind == JitSortKeyKind::kNull) continue;
+    BB* next = u.BB(fn, "sc.k");
+    if (spec.nullable) {
+      auto is_null = [&](Val* row) {
+        Val* byte = u.Load(
+            u.i8,
+            u.b.CreateInBoundsGEP(u.i8, row, u.I64(spec.null_bit_index >> 3U)),
+            1);
+        return u.b.CreateTrunc(
+            u.LShr(u.Z64(byte), u.I64(spec.null_bit_index & 7U)), u.i1);
+      };
+      Val *nl = is_null(lhs), *nr = is_null(rhs);
+      decide(u.Ne(nl, nr), nl, spec.nulls_first);
+      BB* values = u.BB(fn, "sc.bv");
+      CBr(u, nl, next, values);
+      SetIP(u, values);
+    }
+    auto at = [&](Val* row, uint64_t off) {
+      return u.b.CreateInBoundsGEP(u.i8, row,
+                                   u.I64(spec.row_byte_offset + off));
+    };
+    auto compare = [&](Val* a, Val* b) {
+      decide(u.Ne(a, b), u.Ult(a, b), spec.ascending);
+    };
+    for (const SortWord& w : SortWordsOf(spec.kind)) {
+      compare(EmitSortWord(u, w, at(lhs, 0)), EmitSortWord(u, w, at(rhs, 0)));
+    }
+    if (spec.kind == JitSortKeyKind::kVarChar ||
+        spec.kind == JitSortKeyKind::kBytes) {
+      Val *ll = u.Load(u.i32, at(lhs, 0), 1),
+          *lr = u.Load(u.i32, at(rhs, 0), 1);
+      auto big = [&](Ty* ty, Val* row, uint64_t off) {
+        return EmitBigEndian(u, u.Load(ty, at(row, off), 1));
+      };
+      compare(big(u.i32, lhs, 4), big(u.i32, rhs, 4));
+      // Equal prefixes: inline strings differ in their zero-padded tail or in
+      // length; others compare their remaining common bytes.
+      BB* tail = u.BB(fn, "sc.inl");
+      BB* heap = u.BB(fn, "sc.ext");
+      BB* bytes = u.BB(fn, "sc.mc");
+      BB* length = u.BB(fn, "sc.len");
+      auto is_inline = [&](Val* len) {
+        return u.Ule(len, u.I32(StringSlice::kInlineLimit));
+      };
+      CBr(u, u.And(is_inline(ll), is_inline(lr)), tail, heap);
+      SetIP(u, tail);
+      compare(big(u.i64, lhs, 8), big(u.i64, rhs, 8));
+      Br(u, length);
+      SetIP(u, heap);
+      Val* common = u.Sel(u.Ule(ll, lr), ll, lr);
+      CBr(u, u.Ult(u.I32(4), common), bytes, length);
+      SetIP(u, bytes);
+      auto data = [&](Val* row, Val* len) {
+        Val* p = u.IfElse(
+            is_inline(len), "sc.d", [&]() -> Val* { return at(row, 4); },
+            [&]() -> Val* { return u.Load(u.ptr, at(row, 8), 1); });
+        return u.b.CreateInBoundsGEP(u.i8, p, u.I64(4));
+      };
+      Val *dl = data(lhs, ll), *dr = data(rhs, lr);
+      Val* mc = EmitMemcmp(u, dl, dr, u.Z64(u.Sub(common, u.I32(4))));
+      decide(u.Ne(mc, u.I32(0)), u.Slt(mc, u.I32(0)), spec.ascending);
+      Br(u, length);
+      SetIP(u, length);
+      compare(ll, lr);
+    }
+    Br(u, next);
+    SetIP(u, next);
+  }
+  Ret(u, u.I32(0));
   return true;
 }
 
@@ -24610,7 +23792,7 @@ void* JitInt64Kernels::Impl::EnsureSortVariant(SortStageVariant v) noexcept {
         key_ptr = col_keys.data();
       }
       const span<const JitSortKeySpec> keys(key_ptr, sort_layout.key_count);
-      if (!cb.EmitSortStage(keys, sort_layout, static_cast<int>(v))) {
+      if (!cb.EmitSortStage(keys, sort_layout, v)) {
         return nullptr;
       }
       ApplyPreferVectorWidth(*u.mod, tier, sort_prefer_w);
@@ -24794,9 +23976,8 @@ bool JitInt64Kernels::EncodeSortKeysColumns(
   if (impl_->sort_jits[kIdx])
     impl_->sort_jits[kIdx]->RecordExecution(args.count);
 #endif
-  const Impl::SortColDesc desc{args.col_vals,        args.col_nulls,
-                               args.selection,       args.const_mask,
-                               args.const_null_mask, 0};
+  const Impl::SortColDesc desc{args.col_vals, args.col_nulls, args.selection,
+                               args.const_mask, args.const_null_mask};
   const uint64_t tb = CallJit(reinterpret_cast<Impl::SortNormColsFn>(raw_fn),
                               U64(args.count), &desc, args.out_keys);
   if (args.out_needs_tiebreak != nullptr) {
@@ -24884,9 +24065,9 @@ size_t JitInt64Kernels::FilterTopNFenceColumns(
   if (impl_->sort_jits[kIdx])
     impl_->sort_jits[kIdx]->RecordExecution(args.count);
 #endif
-  const Impl::SortFenceDesc desc{
-      args.col_vals, args.col_nulls,  args.selection,       args.fence_key,
-      args.out_keys, args.const_mask, args.const_null_mask, flags};
+  const Impl::SortColDesc desc{
+      args.col_vals,        args.col_nulls, args.selection, args.const_mask,
+      args.const_null_mask, flags,          args.fence_key, args.out_keys};
   uint8_t tb = 0;
   const uint64_t out_n =
       CallJit(reinterpret_cast<Impl::SortFenceColsFn>(raw_fn), U64(args.count),
@@ -25062,10 +24243,6 @@ Val* EmitHashInt64(IrUnit& u, Val* k) {
 Val* EmitRecord16(IrUnit& u, Val* base, Val* index, uint64_t off = 0) {
   Val* p = u.b.CreateInBoundsGEP(u.i8, base, u.Shl(index, u.I64(4)));
   return off == 0 ? p : u.b.CreateInBoundsGEP(u.i8, p, u.I64(off));
-}
-void EmitPrefetch(IrUnit& u, Val* p, bool for_write) {
-  u.b.CreateCall(u.Intrinsic(Intr::prefetch, {u.ptr}),
-                 {p, u.I32(for_write ? 1 : 0), u.I32(1), u.I32(1)});
 }
 }  // namespace
 
