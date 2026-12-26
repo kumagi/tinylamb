@@ -42,6 +42,12 @@ struct CdcNode {
   // reordering this join across any ancestor/descendant join so errors or
   // volatile evaluations are never introduced or suppressed.
   bool unsafe_pred{false};
+  // Pure-inner node whose unsafe conjuncts are all deterministic and isolated
+  // in a residual edge whose TES is this node's whole subtree (see
+  // `CdcEdge::residual`). Such a residual is only ever evaluated on a subset
+  // of the tuples the written order evaluated it on, so `unsafe_pred` does not
+  // need to pin inner-inner reassociation/commutation around this node.
+  bool unsafe_isolated_in_residual{false};
   // Descendant join `pred_id`s whose synthetic output (e.g. a `kMark` boolean
   // column) is referenced by this node's predicate; each producer's `TES` is
   // absorbed into this node's `TES` (fails closed if not in this subtree).
@@ -63,6 +69,10 @@ struct CdcEdge {
   plan_ir::RelBitSet right;  // TES endpoint on the canonical right side
   std::vector<RelConflictRule> rules;
   double selectivity{0.1};
+  // Inner-only: the conjuncts of a split pure-inner node that could not become
+  // binary edges. `tes` is that node's whole subtree; the predicate belongs to
+  // whichever cut first covers `tes` (not to cuts matching `left`/`right`).
+  bool residual{false};
 };
 
 // Returns true iff `(e1 oa_{p12} e2) ob_{p23} e3 == e1 oa_{p12} (e2 ob_{p23}

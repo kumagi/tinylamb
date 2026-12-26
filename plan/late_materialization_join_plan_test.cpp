@@ -454,5 +454,113 @@ TEST_F(LateMaterializationPlanTest,
   ASSERT_SUCCESS(reader.txn_.PreCommit());
 }
 
+TEST_F(LateMaterializationPlanTest,
+       RuleSupportsTemporalKeysAndMatchesExecution) {
+  struct Case {
+    const char* tag;
+    ValueType type;
+    std::function<Value(int64_t)> make_val;
+  };
+  const std::vector<Case> cases{
+      {.tag = "Time", .type = ValueType::kTime, .make_val = [](int64_t k) {
+         return Value::TimeFromNanos((k + 1) * 1'000'000'000LL);
+       }},
+      {.tag = "Ts", .type = ValueType::kTimestamp, .make_val = [](int64_t k) {
+         return Value::Timestamp(TimestampValue{1'700'000'000LL + k, 0});
+       }},
+      {.tag = "Dt", .type = ValueType::kDatetime, .make_val = [](int64_t k) {
+         return Value::Datetime(TimestampValue{1'700'000'000LL + k, 0});
+       }},
+  };
+
+  for (const Case& tc : cases) {
+    const std::string lname = std::string("LMPLeft") + tc.tag;
+    const std::string rname = std::string("LMPRight") + tc.tag;
+    {
+      TransactionContext setup = database_->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(
+          Table, lt,
+          database_->CreateTable(
+              setup, Schema(lname, {Column("k", tc.type),
+                                    Column("v", ValueType::kInt64)})));
+      ASSIGN_OR_ASSERT_FAIL(
+          Table, rt,
+          database_->CreateTable(
+              setup, Schema(rname, {Column("k", tc.type),
+                                    Column("a", ValueType::kInt64),
+                                    Column("b", ValueType::kInt64),
+                                    Column("c", ValueType::kInt64),
+                                    Column("d", ValueType::kInt64),
+                                    Column("e", ValueType::kInt64),
+                                    Column("f", ValueType::kInt64)})));
+      for (int64_t i = 0; i < 40; ++i) {
+        ASSERT_SUCCESS(
+            lt.Insert(setup.txn_, Row({tc.make_val(i % 10), Value(1000 + i)}))
+                .GetStatus());
+      }
+      for (int64_t i = 0; i < 4; ++i) {
+        ASSERT_SUCCESS(
+            rt.Insert(setup.txn_,
+                      Row({tc.make_val(i + 1), Value(10 + i), Value(20 + i),
+                           Value(30 + i), Value(40 + i), Value(50 + i),
+                           Value(60 + i)}))
+                .GetStatus());
+      }
+      for (int64_t k = 100; k < 300; ++k) {
+        ASSERT_SUCCESS(
+            rt.Insert(setup.txn_, Row({tc.make_val(k), Value(k), Value(2),
+                                       Value(3), Value(4), Value(5), Value(6)}))
+                .GetStatus());
+      }
+      ASSERT_SUCCESS(database_->CreateIndex(
+          setup, rname,
+          IndexSchema("idx_" + rname, {0}, {}, IndexMode::kNonUnique)));
+      ASSERT_SUCCESS(setup.txn_.PreCommit());
+    }
+    {
+      TransactionContext stx = database_->BeginContext();
+      ASSERT_SUCCESS(database_->RefreshStatistics(stx, lname));
+      ASSERT_SUCCESS(database_->RefreshStatistics(stx, rname));
+      ASSERT_SUCCESS(stx.PreCommit());
+    }
+
+    TransactionContext reader = database_->BeginContext();
+    QueryData query(
+        {lname, rname},
+        BinaryExpressionExp(ColumnValueExp(ColumnName(lname, "k")),
+                            BinaryOperation::kEquals,
+                            ColumnValueExp(ColumnName(rname, "k"))),
+        {NamedExpression("v", ColumnValueExp(ColumnName(lname, "v"))),
+         NamedExpression("a", ColumnValueExp(ColumnName(rname, "a")))});
+    ASSERT_SUCCESS(query.Rewrite(reader));
+    ASSIGN_OR_ASSERT_FAIL(Plan, plan, Optimizer::Optimize(query, reader));
+    std::ostringstream dump;
+    dump << *plan;
+
+    OptimizerOptions fallback_opts = OptimizerOptions::Default();
+    fallback_opts.disabled_implementation_rules = {"late_materialization_join"};
+    ASSIGN_OR_ASSERT_FAIL(Plan, fb_plan,
+                          Optimizer::Optimize(query, reader, fallback_opts));
+    auto collect = [&](const Plan& p) {
+      Executor ex = p->EmitExecutor(reader);
+      std::vector<std::pair<int64_t, int64_t>> out;
+      for (const Row& r : Drain(ex)) {
+        out.emplace_back(r[0].value.int_value, r[1].value.int_value);
+      }
+      EXPECT_EQ(ex->GetStatus(), Status::kSuccess);
+      std::ranges::sort(out);
+      return out;
+    };
+    const auto lm_rows = collect(plan);
+    const auto fb_rows = collect(fb_plan);
+
+    EXPECT_NE(dump.str().find("LateMaterializationJoin"), std::string::npos)
+        << tc.tag << ": " << dump.str();
+    EXPECT_EQ(lm_rows.size(), 16U) << tc.tag;
+    EXPECT_EQ(lm_rows, fb_rows) << tc.tag;
+    ASSERT_SUCCESS(reader.txn_.PreCommit());
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

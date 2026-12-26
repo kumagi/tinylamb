@@ -10,6 +10,7 @@
 #include "gtest/gtest.h"
 #include "type/collation.hpp"
 #include "type/date.hpp"
+#include "type/interval.hpp"
 #include "type/numeric.hpp"
 
 namespace tinylamb {
@@ -30,7 +31,6 @@ SargSet Cmp(SargDomain d, BO op, const Value& v) {
 
 TEST(SargSetTest, UnsupportedAndMismatchedDomainsFailClosed) {
   const SargDomain dbl{VT::kDouble};
-  const SargDomain iv{VT::kInterval};
   const SargDomain i64{VT::kInt64, false};
   const SargDomain u64{VT::kInt64, true};
   const SargDomain dt{VT::kDate};
@@ -38,7 +38,6 @@ TEST(SargSetTest, UnsupportedAndMismatchedDomainsFailClosed) {
   const SargDomain bin{VT::kVarChar, false, Collation::kBinary};
 
   EXPECT_FALSE(dbl.IsSupported());
-  EXPECT_FALSE(iv.IsSupported());
   EXPECT_FALSE(SargSet::FromComparison(dbl, BO::kEquals, Value(1.0)));
   EXPECT_FALSE(SargSet::FromComparison(i64, BO::kEquals, Value()));
   EXPECT_FALSE(SargSet::FromComparison(i64, BO::kEquals,
@@ -163,6 +162,74 @@ TEST(SargSetTest, DatePreservesOpenBoundsAndNonDiscreteTypesWork) {
       n_set.Contains(Value::Numeric(Numeric128::Parse("3.1").MoveValue())));
 }
 
+TEST(SargSetTest, IntervalUsesEvaluatorFieldWiseOrderAndStaysDense) {
+  const SargDomain iv{VT::kInterval};
+  const auto ivl = [](int64_t months, int64_t days, int64_t nanos) {
+    return Value::Interval(
+        IntervalValue{.months = months, .days = days, .nanos = nanos});
+  };
+  constexpr int64_t kDayNanos = int64_t{86400} * 1000000000;
+  const std::vector<Value> samples = {
+      ivl(0, 0, 0),      ivl(0, 0, -1),        ivl(0, 0, 1),
+      ivl(0, 1, 0),      ivl(0, 0, kDayNanos), ivl(0, 30, 0),
+      ivl(1, 0, 0),      ivl(1, -40, 0),       ivl(-1, 400, 0),
+      ivl(0, 1, 1),      ivl(kI64Max, 0, 0),   ivl(kI64Min, kI64Min, 0),
+      ivl(0, 0, kI64Max)};
+
+  const SargSet month =
+      SargSet::Intersect(Cmp(iv, BO::kGreaterThanEquals, ivl(0, 1, 0)),
+                         Cmp(iv, BO::kLessThan, ivl(1, 0, 0)));
+  const SargSet gap =
+      SargSet::Intersect(Cmp(iv, BO::kGreaterThan, ivl(0, 1, 0)),
+                         Cmp(iv, BO::kLessThan, ivl(0, 1, 1)));
+  const SargSet point =
+      SargSet::Intersect(Cmp(iv, BO::kGreaterThanEquals, ivl(0, 30, 0)),
+                         Cmp(iv, BO::kLessThanEquals, ivl(0, 30, 0)));
+  const SargSet empty =
+      SargSet::Intersect(Cmp(iv, BO::kGreaterThan, ivl(0, 30, 0)),
+                         Cmp(iv, BO::kLessThanEquals, ivl(0, 30, 0)));
+
+  EXPECT_TRUE(iv.IsSupported());
+  EXPECT_FALSE(iv.IsDiscrete());
+  EXPECT_FALSE((SargDomain{VT::kInterval, true}).IsSupported());
+  EXPECT_FALSE((SargDomain{VT::kInterval, false, Collation::kCaseInsensitive})
+                   .IsSupported());
+  EXPECT_FALSE(SargSet::FromComparison(iv, BO::kEquals, Value(int64_t{30})));
+  EXPECT_FALSE(
+      SargSet::FromComparison(iv, BO::kEquals, Value(std::string("1 day"))));
+  EXPECT_FALSE(SargSet::FromComparison(iv, BO::kEquals, Value()));
+  EXPECT_FALSE(SargSet::FromComparison(SargDomain{VT::kInt64, false},
+                                       BO::kEquals, ivl(0, 1, 0)));
+  // Field-wise order: 30 DAY != 1 MONTH and 24 HOUR != 1 DAY.
+  EXPECT_TRUE(month.Contains(ivl(0, 30, 0)));
+  EXPECT_TRUE(month.Contains(ivl(0, 400, 0)));
+  EXPECT_FALSE(month.Contains(ivl(1, 0, 0)));
+  EXPECT_FALSE(month.Contains(ivl(0, 0, kDayNanos)));
+  // Dense: (1 DAY, 1 DAY + 1ns) is never claimed empty.
+  EXPECT_FALSE(gap.IsEmpty());
+  EXPECT_FALSE(gap.TryExtractPoints(4).has_value());
+  EXPECT_TRUE(empty.IsEmpty());
+  const auto pts = point.TryExtractPoints(1);
+  ASSERT_TRUE(pts.has_value());
+  ASSERT_EQ(pts->size(), 1U);
+  EXPECT_EQ(pts->front(), ivl(0, 30, 0));
+  EXPECT_TRUE(SargSet::Union(month, month.Complement()).IsAll());
+  for (const BO op :
+       {BO::kEquals, BO::kNotEquals, BO::kLessThan, BO::kLessThanEquals,
+        BO::kGreaterThan, BO::kGreaterThanEquals}) {
+    for (const Value& rhs : samples) {
+      const SargSet s = Cmp(iv, op, rhs);
+      for (const Value& lhs : samples) {
+        const StatusOr<Value> want = TryEvaluateBinary(op, lhs, rhs);
+        ASSERT_TRUE(want.HasValue());
+        EXPECT_EQ(s.Contains(lhs), want.Value().Truthy())
+            << lhs.AsString() << " op=" << static_cast<int>(op) << " "
+            << rhs.AsString();
+      }
+    }
+  }
+}
+
 TEST(SargSetTest, TryExtractPointsRespectsCap) {
   const SargDomain i64{VT::kInt64, false};
   const std::vector<Value> vals = {Value(int64_t{1}), Value(int64_t{3}),
@@ -176,6 +243,104 @@ TEST(SargSetTest, TryExtractPointsRespectsCap) {
   const auto got = pts_set->TryExtractPoints(3);
   ASSERT_TRUE(got.has_value());
   EXPECT_EQ(got->size(), 3U);
+}
+
+TEST(SargSetTest, ColumnMetaDomainAndAtomParsing) {
+  Column ci("ci", VT::kVarChar);
+  ci.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  Column u("u", VT::kInt64);
+  u.SetUnsigned(true);
+  Column b("b", VT::kInt64);
+  b.SetBool(true);
+  const Column x("x", VT::kInt64);
+  const Column s("s", VT::kVarChar);
+  const Column d("d", VT::kDouble);
+  const auto meta_of = [&](const ColumnName& c) -> const Column* {
+    for (const Column* col :
+         std::initializer_list<const Column*>{&ci, &u, &b, &x, &s, &d}) {
+      if (c.name == col->Name().name) {
+        return col;
+      }
+    }
+    return nullptr;
+  };
+  const auto lit = [](const Value& v) { return ConstantValueExp(v); };
+  const Expression cx = ColumnValueExp(ColumnName("t", "x"));
+
+  const auto lt = ParseColumnSargAtom(
+      BinaryExpressionExp(cx, BO::kLessThan, lit(Value(int64_t{5}))), meta_of);
+  const auto flipped = ParseColumnSargAtom(
+      BinaryExpressionExp(lit(Value(int64_t{5})), BO::kGreaterThan, cx),
+      meta_of);
+  const auto in = ParseColumnSargAtom(
+      InExpressionExp(cx, {lit(Value(int64_t{1})), lit(Value(int64_t{3}))}),
+      meta_of);
+  const auto with_null = ParseColumnSargAtom(
+      InExpressionExp(cx, {lit(Value(int64_t{1})), lit(Value())}), meta_of);
+  const auto coerced = ParseColumnSargAtom(
+      BinaryExpressionExp(cx, BO::kLessThan, lit(Value(5.0))), meta_of);
+  const auto col_col = ParseColumnSargAtom(
+      BinaryExpressionExp(cx, BO::kLessThan, ColumnValueExp("s")), meta_of);
+  const auto unknown = ParseColumnSargAtom(
+      BinaryExpressionExp(ColumnValueExp("zz"), BO::kLessThan,
+                          lit(Value(int64_t{5}))),
+      meta_of);
+
+  EXPECT_TRUE(SargDomainOfColumn(&x).has_value());
+  EXPECT_TRUE(SargDomainOfColumn(&s).has_value());
+  EXPECT_TRUE(SargDomainOfColumn(&u).has_value());
+  EXPECT_FALSE(SargDomainOfColumn(&ci).has_value());
+  EXPECT_FALSE(SargDomainOfColumn(&b).has_value());
+  EXPECT_FALSE(SargDomainOfColumn(&d).has_value());
+  EXPECT_FALSE(SargDomainOfColumn(nullptr).has_value());
+  EXPECT_FALSE(SargLiteralInDomain(Value(int64_t{5}), *SargDomainOfColumn(&u)));
+  EXPECT_TRUE(SargLiteralInDomain(Value(int64_t{5}).WithUnsigned(),
+                                  *SargDomainOfColumn(&u)));
+  ASSERT_TRUE(lt.has_value());
+  EXPECT_EQ(lt->column, ColumnName("t", "x"));
+  EXPECT_TRUE(lt->set.Contains(Value(int64_t{4})));
+  EXPECT_FALSE(lt->set.Contains(Value(int64_t{5})));
+  ASSERT_TRUE(flipped.has_value());
+  EXPECT_TRUE(flipped->set.Contains(Value(int64_t{4})));
+  EXPECT_FALSE(flipped->set.Contains(Value(int64_t{5})));
+  ASSERT_TRUE(in.has_value());
+  EXPECT_TRUE(in->set.Contains(Value(int64_t{3})));
+  EXPECT_FALSE(in->set.Contains(Value(int64_t{2})));
+  EXPECT_FALSE(with_null.has_value());
+  EXPECT_FALSE(coerced.has_value());
+  EXPECT_FALSE(col_col.has_value());
+  EXPECT_FALSE(unknown.has_value());
+}
+
+TEST(SargSetTest, ColumnPredicateTreeUnitesAndIntersects) {
+  const Column x("x", VT::kInt64);
+  const Column y("y", VT::kInt64);
+  const auto meta_of = [&](const ColumnName& c) -> const Column* {
+    return c.name == "x" ? &x : (c.name == "y" ? &y : nullptr);
+  };
+  const auto cmp = [](const char* col, BO op, int64_t v) {
+    return BinaryExpressionExp(ColumnValueExp(col), op,
+                               ConstantValueExp(Value(v)));
+  };
+  const auto both = [](const Expression& l, BO op, const Expression& r) {
+    return BinaryExpressionExp(l, op, r);
+  };
+
+  const auto disj = ParseColumnSargPredicate(
+      both(cmp("x", BO::kLessThan, 3), BO::kOr,
+           both(cmp("x", BO::kGreaterThan, 8), BO::kAnd,
+                cmp("x", BO::kLessThan, 10))),
+      meta_of);
+  const auto mixed_cols = ParseColumnSargPredicate(
+      both(cmp("x", BO::kLessThan, 3), BO::kOr, cmp("y", BO::kGreaterThan, 8)),
+      meta_of);
+
+  ASSERT_TRUE(disj.has_value());
+  EXPECT_TRUE(disj->set.Contains(Value(int64_t{2})));
+  EXPECT_FALSE(disj->set.Contains(Value(int64_t{5})));
+  EXPECT_TRUE(disj->set.Contains(Value(int64_t{9})));
+  EXPECT_FALSE(disj->set.Contains(Value(int64_t{10})));
+  EXPECT_FALSE(mixed_cols.has_value());
 }
 
 }  // namespace

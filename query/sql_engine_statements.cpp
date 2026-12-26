@@ -726,6 +726,8 @@ SV PlanNodeExplainLabel(const PlanBase& p) {
       return "MultiIndexCoveringScan";
     case PlanKind::kMinMaxIndex:
       return "MinMaxIndex";
+    case PlanKind::kVectorSearch:
+      return "VectorIndexScan";
     case PlanKind::kValues:
       return "Values";
     case PlanKind::kDummyScan:
@@ -899,6 +901,14 @@ vector<PlanNodeExplain> SnapshotPlanNodes(const PlanBase* root,
     entry.depth = f.depth;
     entry.resource_id = p.ResourceId();
     entry.label = Str(PlanNodeExplainLabel(p));
+    if (kind == PlanKind::kVectorSearch) {
+      entry.label = p.ToString();
+    } else if (kind == PlanKind::kTopN) {
+      const auto& topn = static_cast<const TopNPlan&>(p);
+      if (!topn.ExplainLabel().empty()) {
+        entry.label += " " + topn.ExplainLabel();
+      }
+    }
     entry.est_rows = ExplainEstimatedRows(p);
     entry.local_cost = pi.local_cost;
     entry.cumulative_cost = pi.cumulative_cost;
@@ -1191,6 +1201,25 @@ const PlannedExplainExecutor* FindPlannedExplain(const ExecutorBase* exec) {
   }
   return nullptr;
 }
+const AdaptiveWaveBoundaryExecutor* FindAdaptiveWaveBoundary(
+    const ExecutorBase* exec) {
+  while (exec != nullptr) {
+    if (const auto* l1b =
+            dynamic_cast<const AdaptiveWaveBoundaryExecutor*>(exec)) {
+      return l1b;
+    }
+    if (const auto* w = dynamic_cast<const PlannedExplainExecutor*>(exec)) {
+      exec = w->Inner().get();
+      continue;
+    }
+    if (const ExecutorBase* inner = UnwrapCeFeedbackObserver(exec)) {
+      exec = inner;
+      continue;
+    }
+    break;
+  }
+  return nullptr;
+}
 const PipelineExecutor* UnwrapPipeline(const ExecutorBase* exec) {
   while (exec != nullptr) {
     if (const auto* w = dynamic_cast<const PlannedExplainExecutor*>(exec)) {
@@ -1200,6 +1229,10 @@ const PipelineExecutor* UnwrapPipeline(const ExecutorBase* exec) {
     if (const ExecutorBase* inner = UnwrapCeFeedbackObserver(exec)) {
       exec = inner;
       continue;
+    }
+    if (const auto* l1b =
+            dynamic_cast<const AdaptiveWaveBoundaryExecutor*>(exec)) {
+      return l1b->ActivePipeline();
     }
     break;
   }
@@ -2339,6 +2372,130 @@ Expr BindDmlAliasExpr(const Schema& schema, const Str& tname, const Str& alias,
   }
   return expr;
 }
+
+// CanDecorrelateWhereClause checks only coarse ValueType and misses
+// TryDecorrelate rejections (unsigned/bool/vector/collation or nested
+// STRUCT/ARRAY mismatches); retain SubqueryExecuteFn whenever physical join
+// types do not match so UPDATE/DELETE never drop it.
+bool DmlWhereNeedsSubqueryExecutor(Txn& ctx, const Str& tname,
+                                   const Schema& schema,
+                                   const Expr& dec_where) {
+  if (!ContainsQuery(dec_where)) {
+    return false;
+  }
+  if (!CanDecorrelateWhereClause(dec_where, {tname}, &ctx)) {
+    return true;
+  }
+  auto split_and = [](auto&& self, const Expr& e, vector<Expr>* out) -> void {
+    if (!e) return;
+    if (e->Type() == TT::kBinaryExp &&
+        e->AsBinaryExpression().Op() == BinaryOperation::kAnd) {
+      self(self, e->AsBinaryExpression().Left(), out);
+      self(self, e->AsBinaryExpression().Right(), out);
+      return;
+    }
+    out->push_back(e);
+  };
+  auto resolve_on_schema = [](const Schema& sc, const CN& cn) -> const Column* {
+    const int off = sc.Offset(CN("", cn.name));
+    return off >= 0 ? &sc.GetColumn(static_cast<size_t>(off)) : nullptr;
+  };
+  vector<Expr> top_conjs;
+  split_and(split_and, dec_where, &top_conjs);
+  for (const Expr& raw : top_conjs) {
+    Expr c = raw;
+    while (c && c->Type() == TT::kUnaryExp &&
+           c->AsUnaryExpression().Op() == UnaryOperation::kNot) {
+      c = c->AsUnaryExpression().Child();
+    }
+    if (!c || c->Type() != TT::kQueryExp) continue;
+    const QueryExpression& qe = c->AsQueryExpression();
+    const SelectStatement* sub = qe.Query().get();
+    if (sub == nullptr) {
+      return true;
+    }
+    vector<pair<Str, TablePtr>> inner_tbls;
+    inner_tbls.reserve(sub->Sources().size());
+    for (const SelectSource& isrc : sub->Sources()) {
+      auto tbl = ctx.GetTable(isrc.table);
+      if (!tbl.HasValue() || !tbl.Value()) {
+        return true;
+      }
+      const Str rel = isrc.alias.empty() ? isrc.table : isrc.alias;
+      inner_tbls.emplace_back(rel, tbl.MoveValue());
+    }
+    auto is_inner_rel = [&](SV rel) {
+      return rg::any_of(inner_tbls,
+                        [&](const auto& p) { return IdEq(p.first, rel); });
+    };
+    auto resolve_outer = [&](const CN& cn) -> const Column* {
+      if (!cn.schema.empty()) {
+        if (is_inner_rel(cn.schema) ||
+            (!IdEq(cn.schema, tname) && !IdEq(cn.schema, schema.Name()))) {
+          return nullptr;
+        }
+      }
+      return resolve_on_schema(schema, cn);
+    };
+    auto resolve_inner = [&](const CN& cn) -> const Column* {
+      const Column* found = nullptr;
+      for (const auto& [rel, tbl] : inner_tbls) {
+        if (!cn.schema.empty() && !IdEq(cn.schema, rel) &&
+            !IdEq(cn.schema, tbl->GetSchema().Name())) {
+          continue;
+        }
+        if (const Column* col = resolve_on_schema(tbl->GetSchema(), cn)) {
+          if (found != nullptr) return nullptr;
+          found = col;
+        }
+      }
+      return found;
+    };
+    if (!qe.Exists()) {
+      if (!qe.Test() || qe.Test()->Type() != TT::kColumnValue ||
+          sub->SelectList().size() != 1 || !sub->SelectList()[0].expression ||
+          sub->SelectList()[0].expression->Type() != TT::kColumnValue) {
+        return true;
+      }
+      const Column* ocol =
+          resolve_outer(qe.Test()->AsColumnValue().GetColumnName());
+      const Column* icol = resolve_inner(
+          sub->SelectList()[0].expression->AsColumnValue().GetColumnName());
+      if (!ocol || !icol || !SamePhysicalJoinColumn(*ocol, *icol)) {
+        return true;
+      }
+    }
+    vector<Expr> sub_conjs;
+    split_and(split_and, sub->WhereClause(), &sub_conjs);
+    for (const SelectSource& isrc : sub->Sources()) {
+      split_and(split_and, isrc.join_condition, &sub_conjs);
+    }
+    for (const Expr& sc : sub_conjs) {
+      if (!sc || sc->Type() != TT::kBinaryExp ||
+          sc->AsBinaryExpression().Op() != BinaryOperation::kEquals ||
+          sc->AsBinaryExpression().Left()->Type() != TT::kColumnValue ||
+          sc->AsBinaryExpression().Right()->Type() != TT::kColumnValue) {
+        continue;
+      }
+      const CN& lc =
+          sc->AsBinaryExpression().Left()->AsColumnValue().GetColumnName();
+      const CN& rc =
+          sc->AsBinaryExpression().Right()->AsColumnValue().GetColumnName();
+      const Column* lo_in = resolve_inner(lc);
+      const Column* ro_in = resolve_inner(rc);
+      const Column* lo_out = lo_in ? nullptr : resolve_outer(lc);
+      const Column* ro_out = ro_in ? nullptr : resolve_outer(rc);
+      if ((lo_out && ro_in) || (lo_in && ro_out)) {
+        const Column* ocol = lo_out ? lo_out : ro_out;
+        const Column* icol = lo_in ? lo_in : ro_in;
+        if (!SamePhysicalJoinColumn(*ocol, *icol)) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
 }  // namespace
 
 StatusOr<vector<FK>> ResolveForeignKeyChecks(Txn& ctx, const Table& target) {
@@ -2688,7 +2845,345 @@ optional<Str> ReadSqlIdentToken(SV* rem) {
   return Str(ReadWord(rem));
 }
 
+size_t FindMatchingParenEnd(SV s) {
+  if (s.empty() || s.front() != '(') {
+    return kNpos;
+  }
+  int depth = 0;
+  for (size_t i = 0; i < s.size(); ++i) {
+    const char ch = s[i];
+    if (ch == '\'' || ch == '"' || ch == '`') {
+      const char q = ch;
+      ++i;
+      while (i < s.size()) {
+        if (s[i] == '\\' && q != '"' && i + 1 < s.size()) {
+          ++i;
+        } else if (s[i] == q) {
+          if (i + 1 < s.size() && s[i + 1] == q) {
+            ++i;
+          } else {
+            break;
+          }
+        }
+        ++i;
+      }
+      if (i >= s.size()) {
+        return kNpos;
+      }
+      continue;
+    }
+    if (ch == '-' && i + 1 < s.size() && s[i + 1] == '-') {
+      i += 2;
+      while (i < s.size() && s[i] != '\n') {
+        ++i;
+      }
+      continue;
+    }
+    if (ch == '/' && i + 1 < s.size() && s[i + 1] == '*') {
+      const size_t end = s.find("*/", i + 2);
+      if (end == kNpos) {
+        return kNpos;
+      }
+      i = end + 1;
+      continue;
+    }
+    if (ch == '(') {
+      ++depth;
+    } else if (ch == ')') {
+      --depth;
+      if (depth == 0) {
+        return i;
+      }
+    }
+  }
+  return kNpos;
+}
+
+optional<vector<SV>> SplitTopLevelCommaList(SV s) {
+  s = TrimSql(s);
+  if (s.empty()) {
+    return nullopt;
+  }
+  vector<SV> out;
+  int depth = 0;
+  size_t item_start = 0;
+  for (size_t i = 0; i < s.size(); ++i) {
+    const char ch = s[i];
+    if (ch == '\'' || ch == '"' || ch == '`') {
+      const char q = ch;
+      ++i;
+      while (i < s.size()) {
+        if (s[i] == '\\' && q != '"' && i + 1 < s.size()) {
+          ++i;
+        } else if (s[i] == q) {
+          if (i + 1 < s.size() && s[i + 1] == q) {
+            ++i;
+          } else {
+            break;
+          }
+        }
+        ++i;
+      }
+      if (i >= s.size()) {
+        return nullopt;
+      }
+      continue;
+    }
+    if (ch == '-' && i + 1 < s.size() && s[i + 1] == '-') {
+      i += 2;
+      while (i < s.size() && s[i] != '\n') {
+        ++i;
+      }
+      continue;
+    }
+    if (ch == '/' && i + 1 < s.size() && s[i + 1] == '*') {
+      const size_t end = s.find("*/", i + 2);
+      if (end == kNpos) {
+        return nullopt;
+      }
+      i = end + 1;
+      continue;
+    }
+    if (ch == '(') {
+      ++depth;
+    } else if (ch == ')') {
+      if (depth == 0) {
+        return nullopt;
+      }
+      --depth;
+    } else if (ch == ',' && depth == 0) {
+      SV item = TrimSql(s.substr(item_start, i - item_start));
+      if (item.empty()) {
+        return nullopt;
+      }
+      out.push_back(item);
+      item_start = i + 1;
+    }
+  }
+  if (depth != 0) {
+    return nullopt;
+  }
+  SV last = TrimSql(s.substr(item_start));
+  if (last.empty()) {
+    return nullopt;
+  }
+  out.push_back(last);
+  return out;
+}
+
+SV StripOuterMatchingParens(SV s, bool* stripped_any = nullptr) {
+  s = TrimSql(s);
+  if (stripped_any != nullptr) {
+    *stripped_any = false;
+  }
+  while (s.size() >= 2 && s.front() == '(' &&
+         FindMatchingParenEnd(s) == s.size() - 1) {
+    if (stripped_any != nullptr) {
+      *stripped_any = true;
+    }
+    s = TrimSql(s.substr(1, s.size() - 2));
+  }
+  return s;
+}
+
+bool ScanUntilTopLevelFrom(SV s, SV* before_from, SV* after_from) {
+  const auto is_word = [](unsigned char c) noexcept {
+    return std::isalnum(c) != 0 || c == '_';
+  };
+  int depth = 0;
+  for (size_t i = 0; i < s.size(); ++i) {
+    const char ch = s[i];
+    if (ch == '\'' || ch == '"' || ch == '`') {
+      const char q = ch;
+      ++i;
+      while (i < s.size()) {
+        if (s[i] == '\\' && q != '"' && i + 1 < s.size()) {
+          ++i;
+        } else if (s[i] == q) {
+          if (i + 1 < s.size() && s[i + 1] == q) {
+            ++i;
+          } else {
+            break;
+          }
+        }
+        ++i;
+      }
+      if (i >= s.size()) {
+        return false;
+      }
+      continue;
+    }
+    if (ch == '-' && i + 1 < s.size() && s[i + 1] == '-') {
+      i += 2;
+      while (i < s.size() && s[i] != '\n') {
+        ++i;
+      }
+      continue;
+    }
+    if (ch == '/' && i + 1 < s.size() && s[i + 1] == '*') {
+      const size_t end = s.find("*/", i + 2);
+      if (end == kNpos) {
+        return false;
+      }
+      i = end + 1;
+      continue;
+    }
+    if (ch == '(') {
+      ++depth;
+    } else if (ch == ')') {
+      if (depth == 0) {
+        return false;
+      }
+      --depth;
+    } else if (depth == 0 && i + 4 <= s.size() &&
+               (i == 0 || !is_word(U8(s[i - 1]))) &&
+               (i + 4 == s.size() || !is_word(U8(s[i + 4]))) &&
+               AsciiToLower(s[i]) == 'f' && AsciiToLower(s[i + 1]) == 'r' &&
+               AsciiToLower(s[i + 2]) == 'o' && AsciiToLower(s[i + 3]) == 'm') {
+      *before_from = TrimSql(s.substr(0, i));
+      *after_from = TrimSql(s.substr(i + 4));
+      return true;
+    }
+  }
+  return false;
+}
+
+optional<Str> TryReadSingleBareIdent(SV item) {
+  SV probe = TrimSql(item);
+  auto tok = ReadSqlIdentToken(&probe);
+  if (!tok.has_value() || !TrimSql(probe).empty()) {
+    return nullopt;
+  }
+  return tok;
+}
+
+Str BacktickQuoteIdent(SV ident) {
+  Str out;
+  out.reserve(ident.size() + 2);
+  out.push_back('`');
+  for (const char c : ident) {
+    if (c == '`' || c == '\\') {
+      out.push_back('\\');
+    }
+    out.push_back(c);
+  }
+  out.push_back('`');
+  return out;
+}
+
+StatusOr<Expression> CompileAndValidateStatsExpression(
+    const Schema& schema, SV expr_sql, Str* canon_key_out = nullptr,
+    vector<Str>* ref_cols_out = nullptr) {
+  const SV trimmed = TrimSql(expr_sql);
+  if (trimmed.empty() || trimmed.size() > kMaxExpressionStatExprBytes) {
+    return StatusError(SC::kInvalidArgument,
+                       "invalid expression length in CREATE STATISTICS");
+  }
+  const Str syn =
+      "SELECT (" + Str(trimmed) + ") FROM " + BacktickQuoteIdent(schema.Name());
+  const auto parsed = GoogleSqlFrontend::Parse(syn);
+  if (!parsed.ok) {
+    return StatusError(
+        SC::kInvalidArgument,
+        "invalid expression in CREATE STATISTICS: " + parsed.error);
+  }
+  ASSIGN_OR_RETURN(std::unique_ptr<GoogleSqlAstNode>, ast,
+                   GoogleSqlAstParser::Parse(parsed.ast));
+  if (ast == nullptr) {
+    return StatusError(SC::kInvalidArgument,
+                       "empty AST for CREATE STATISTICS expression");
+  }
+  ASSIGN_OR_RETURN(std::unique_ptr<Statement>, stmt,
+                   GoogleSqlAstVisitor::Visit(*ast, syn));
+  if (stmt == nullptr || stmt->Type() != StatementType::kSelect) {
+    return StatusError(SC::kInvalidArgument,
+                       "expression statistics target must be a scalar "
+                       "expression");
+  }
+  const auto& sel = static_cast<const SelectStatement&>(*stmt);
+  if (sel.SelectList().size() != 1 ||
+      sel.SelectList()[0].expression == nullptr) {
+    return StatusError(SC::kInvalidArgument,
+                       "expression statistics target must be a single scalar "
+                       "expression");
+  }
+  Expression expr = sel.SelectList()[0].expression;
+  if (expr->Type() == TT::kColumnValue) {
+    return StatusError(SC::kInvalidArgument,
+                       "expression statistics target must be a scalar "
+                       "expression, not a bare column");
+  }
+  if (ContainsParameterSlot(expr)) {
+    return StatusError(SC::kInvalidArgument,
+                       "expression statistics cannot contain query parameters");
+  }
+  if (ContainsQuery(expr)) {
+    return StatusError(SC::kInvalidArgument,
+                       "expression statistics cannot contain subqueries");
+  }
+  if (!expr->IsSafeForSampleEval(16)) {
+    return StatusError(SC::kInvalidArgument,
+                       "expression statistics require a deterministic pure "
+                       "scalar expression");
+  }
+  const auto touched = expr->TouchedColumns();
+  if (touched.empty()) {
+    return StatusError(SC::kInvalidArgument,
+                       "expression statistics target must reference at least "
+                       "one column");
+  }
+  vector<Str> refs;
+  refs.reserve(touched.size());
+  for (const CN& cn : touched) {
+    if (!cn.schema.empty() && !IdentifierEquals(cn.schema, schema.Name())) {
+      return StatusError(SC::kNotExists,
+                         "unknown table qualifier " + cn.schema +
+                             " in CREATE STATISTICS expression");
+    }
+    const int off = schema.Offset(CN("", cn.name));
+    if (off < 0) {
+      return StatusError(
+          SC::kNotExists,
+          "column " + cn.name + " not found in " + Str(schema.Name()));
+    }
+    const Column& col = schema.GetColumn(static_cast<size_t>(off));
+    if (col.IsVector()) {
+      return StatusError(
+          SC::kInvalidArgument,
+          "CREATE STATISTICS does not support VECTOR column " + cn.name);
+    }
+    const Str col_canon(col.Name().name);
+    if (rg::none_of(refs, [&](const Str& prev) {
+          return IdentifierEquals(prev, col_canon);
+        })) {
+      refs.push_back(col_canon);
+    }
+  }
+  const auto canon = TableStatistics::CanonicalizeExpressionKey(schema, expr);
+  if (!canon.has_value() || canon->empty()) {
+    return StatusError(SC::kInvalidArgument,
+                       "unsupported expression in CREATE STATISTICS");
+  }
+  if (canon_key_out != nullptr) {
+    *canon_key_out = *canon;
+  }
+  if (ref_cols_out != nullptr) {
+    *ref_cols_out = std::move(refs);
+  }
+  return expr;
+}
+
 }  // namespace
+
+void EnsureExprStatCompilerRegistered(Database& database) {
+  if (database.HasExprStatCompiler()) {
+    return;
+  }
+  database.SetExprStatCompiler(
+      [](const Schema& schema, SV expr_sql) -> StatusOr<Expression> {
+        return CompileAndValidateStatsExpression(schema, expr_sql);
+      });
+}
 
 optional<CreateDropStatisticsRequest> ParseCreateDropStatistics(SV sql) {
   SV rem = sql;
@@ -2775,29 +3270,101 @@ optional<CreateDropStatisticsRequest> ParseCreateDropStatistics(SV sql) {
   if (!ConsumeKeyword(&rem, "ON")) {
     return fail("expected ON in CREATE STATISTICS");
   }
-  for (;;) {
-    auto col = ReadSqlIdentToken(&rem);
-    if (!col.has_value()) {
-      return fail("expected column name in CREATE STATISTICS ON list");
+  rem = TrimSql(rem);
+  // Form A: CREATE STATISTICS name [(kinds)] ON table ((expr1) [, ...])
+  {
+    SV probe = rem;
+    if (auto maybe_tbl = ReadSqlIdentToken(&probe); maybe_tbl.has_value()) {
+      probe = TrimSql(probe);
+      if (!probe.empty() && probe.front() == '(') {
+        const size_t close = FindMatchingParenEnd(probe);
+        if (close != kNpos && TrimSql(probe.substr(close + 1)).empty()) {
+          const SV inner = TrimSql(probe.substr(1, close - 1));
+          auto items = SplitTopLevelCommaList(inner);
+          if (!items.has_value()) {
+            return fail("expected target list inside ON table (...)");
+          }
+          req.table = std::move(*maybe_tbl);
+          bool all_unparenthesized_bare = items->size() >= 2;
+          vector<Str> bare_cols;
+          for (const SV raw_item : *items) {
+            bool had_parens = false;
+            const SV peeled = StripOuterMatchingParens(raw_item, &had_parens);
+            if (had_parens) {
+              all_unparenthesized_bare = false;
+            }
+            if (all_unparenthesized_bare) {
+              if (auto id = TryReadSingleBareIdent(peeled)) {
+                bare_cols.push_back(std::move(*id));
+              } else {
+                all_unparenthesized_bare = false;
+              }
+            }
+          }
+          if (all_unparenthesized_bare) {
+            req.columns = std::move(bare_cols);
+          } else {
+            req.expressions.reserve(items->size());
+            for (const SV raw_item : *items) {
+              const SV peeled = StripOuterMatchingParens(raw_item);
+              if (peeled.empty()) {
+                return fail("empty expression target in CREATE STATISTICS");
+              }
+              req.expressions.emplace_back(peeled);
+            }
+          }
+          return req;
+        }
+      }
     }
-    req.columns.push_back(std::move(*col));
-    rem = TrimSql(rem);
-    if (!rem.empty() && rem.front() == ',') {
-      rem.remove_prefix(1);
-      continue;
-    }
-    break;
   }
-  if (!ConsumeKeyword(&rem, "FROM")) {
+  // Form B: CREATE STATISTICS name [(kinds)] ON col1, col2 FROM table
+  //      or CREATE STATISTICS name [(kinds)] ON (expr1) [, ...] FROM table
+  SV targets_sv;
+  SV after_from;
+  if (!ScanUntilTopLevelFrom(rem, &targets_sv, &after_from)) {
     return fail("expected FROM in CREATE STATISTICS");
   }
-  auto tbl = ReadSqlIdentToken(&rem);
+  auto items = SplitTopLevelCommaList(targets_sv);
+  if (!items.has_value()) {
+    return fail("expected column or expression list in CREATE STATISTICS ON");
+  }
+  auto tbl = ReadSqlIdentToken(&after_from);
   if (!tbl.has_value()) {
     return fail("expected table name in CREATE STATISTICS");
   }
-  req.table = std::move(*tbl);
-  if (!TrimSql(rem).empty()) {
+  if (!TrimSql(after_from).empty()) {
     return fail("unexpected trailing tokens in CREATE STATISTICS");
+  }
+  req.table = std::move(*tbl);
+  bool all_bare = true;
+  vector<Str> bare_cols;
+  bare_cols.reserve(items->size());
+  for (const SV raw_item : *items) {
+    bool had_parens = false;
+    (void)StripOuterMatchingParens(raw_item, &had_parens);
+    if (had_parens) {
+      all_bare = false;
+      break;
+    }
+    if (auto id = TryReadSingleBareIdent(raw_item)) {
+      bare_cols.push_back(std::move(*id));
+    } else {
+      all_bare = false;
+      break;
+    }
+  }
+  if (all_bare) {
+    req.columns = std::move(bare_cols);
+  } else {
+    req.expressions.reserve(items->size());
+    for (const SV raw_item : *items) {
+      const SV peeled = StripOuterMatchingParens(raw_item);
+      if (peeled.empty()) {
+        return fail("empty expression target in CREATE STATISTICS");
+      }
+      req.expressions.emplace_back(peeled);
+    }
   }
   return req;
 }
@@ -2808,6 +3375,7 @@ ExecOr ExecuteCreateDropStatistics(Database& database, Txn& ctx,
   if (!request.error.empty()) {
     return StatusError(SC::kInvalidArgument, request.error);
   }
+  EnsureExprStatCompilerRegistered(database);
   if (request.is_drop) {
     ASSIGN_OR_RETURN(
         Str, affected,
@@ -2828,6 +3396,28 @@ ExecOr ExecuteCreateDropStatistics(Database& database, Txn& ctx,
       .kinds_mask = request.kinds_mask,
       .col_names = request.columns,
   };
+  if (!request.expressions.empty()) {
+    if (request.expressions.size() > 16) {
+      return StatusError(SC::kInvalidArgument,
+                         "CREATE STATISTICS supports at most 16 expressions");
+    }
+    ASSIGN_OR_RETURN(Table, tbl, database.GetTable(ctx, phys));
+    const Schema& schema = tbl.GetSchema();
+    def.expr_defs.reserve(request.expressions.size());
+    for (const Str& expr_sql : request.expressions) {
+      Str canon_key;
+      vector<Str> ref_cols;
+      ASSIGN_OR_RETURN(Expression, compiled,
+                       CompileAndValidateStatsExpression(
+                           schema, expr_sql, &canon_key, &ref_cols));
+      def.expr_defs.push_back(ExpressionStatDef{
+          .expr_sql = expr_sql,
+          .canonical_key = std::move(canon_key),
+          .ref_cols = std::move(ref_cols),
+          .compiled_expr = std::move(compiled),
+      });
+    }
+  }
   RETURN_IF_FAIL(database.CreateExtendedStatistics(
       ctx, def, request.if_exists_or_not_exists));
   if (affected_table_out != nullptr) {
@@ -3106,6 +3696,7 @@ ExecOr ExecuteAnalyze(Database& database, Txn& ctx,
       owned_grant.emplace(acquired.MoveValue());
       ooc_scope.emplace(&ooc_metrics, &*owned_grant);
     }
+    EnsureExprStatCompilerRegistered(database);
     for (const AnalyzeTarget& target : targets) {
       const Str& table = target.table;
       RETURN_IF_FAIL(ctx.txn_.CheckStatementTimeout());
@@ -3235,6 +3826,11 @@ CompiledPlanPtr RememberSpecializedPlan(
   c->retained_stats.reserve(ctx.stats_.size());
   for (const auto& [k, v] : ctx.stats_) {
     c->retained_stats.push_back(v);
+  }
+  if (database != nullptr && !c->table_stats_epochs.empty()) {
+    SqlEngine::RecordPlanCacheOorBaseline(
+        PlanCacheKeyWithSettings(fingerprint, c->opt_bits, c->memory_settings),
+        database, c->catalog_instance_id, epoch, c->table_stats_epochs, ctx);
   }
   StoreThreadCompiledPlan(fingerprint, c);
   return c;
@@ -4936,11 +5532,10 @@ ExecOr SqlEngine::ExecuteUpdate(
                     "UPDATE SET target not found: " + shown);
   }
   ASSIGN_OR_RETURN(Expr, dec_where, DecorateDmlWhere(ctx, where));
-  const bool has_subq = (ContainsQuery(dec_where) &&
-                         !CanDecorrelateWhereClause(dec_where, {tname})) ||
-                        rg::any_of(output, [](const NE& e) {
-                          return ContainsQuery(e.expression);
-                        });
+  const bool has_subq =
+      DmlWhereNeedsSubqueryExecutor(ctx, tname, schema, dec_where) ||
+      rg::any_of(output,
+                 [](const NE& e) { return ContainsQuery(e.expression); });
   const bool touches_pk = CompliancePrimaryKeyMode() &&
                           rg::any_of(update.SetClause(), [&](const auto& kv) {
                             return schema.Offset(CN(kv.first.name)) == 0;
@@ -4995,8 +5590,8 @@ ExecOr SqlEngine::ExecuteDelete(
   ASSIGN_OR_RETURN(Expr, dec_where, DecorateDmlWhere(ctx, where));
   ASSIGN_OR_RETURN(vector<RefFK>, refs,
                    ResolveReferencedByChecks(database_, ctx, *table));
-  const bool has_subq = ContainsQuery(dec_where) &&
-                        !CanDecorrelateWhereClause(dec_where, {tname});
+  const bool has_subq =
+      DmlWhereNeedsSubqueryExecutor(ctx, tname, schema, dec_where);
   CompiledPlanPtr cached;
   // wait=false: DELETE holds the index read guard; try-lock avoids split stall.
   ASSIGN_OR_RETURN(
@@ -5373,10 +5968,15 @@ ExecOr SqlEngine::ExecuteRefreshMaterializedView(
     };
     RETURN_IF_FAIL(database_->PutMaterializedViewMeta(ctx, name, meta));
   }
-  const uint64_t total_mutated =
-      static_cast<uint64_t>(deleted_rows) + static_cast<uint64_t>(input.rows);
-  if (total_mutated != 0) {
-    database_->RecordTableDmlOnCommit(ctx, name, total_mutated);
+  if (deleted_rows != 0) {
+    database_->RecordTableDmlOnCommit(ctx, name,
+                                      static_cast<uint64_t>(deleted_rows),
+                                      /*is_delete=*/true);
+  }
+  if (input.rows != 0) {
+    database_->RecordTableDmlOnCommit(ctx, name,
+                                      static_cast<uint64_t>(input.rows),
+                                      /*is_delete=*/false);
   }
   if (ce_feedback_ != nullptr) {
     ce_feedback_->InvalidateTable(Low(name));
@@ -6039,12 +6639,17 @@ ExecOr SqlEngine::ExecuteExplain(
   }
   const PlannedExplainExecutor* planned_explain =
       FindPlannedExplain(prepared.Value().get());
+  const AdaptiveWaveBoundaryExecutor* l1b_exec =
+      explain.analyze ? FindAdaptiveWaveBoundary(prepared.Value().get())
+                      : nullptr;
   const auto* pipe = (explain.analyze || explain.pipeline || explain.ir)
                          ? UnwrapPipeline(prepared.Value().get())
                          : nullptr;
   if (explain.analyze && planned_explain != nullptr) {
     planned_explain->SetObservedRootRows(rows);
-    if (pipe != nullptr) {
+    if (l1b_exec != nullptr) {
+      planned_explain->SetObservedNodeFacts(l1b_exec->CollectRuntimeFacts());
+    } else if (pipe != nullptr) {
       planned_explain->SetObservedNodeFacts(pipe->CollectRuntimeFacts());
     }
   }

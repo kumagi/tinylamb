@@ -2045,4 +2045,154 @@ TEST_F(CascadesRulesCoverageTest,
   }
 }
 
+TEST_F(CascadesRulesCoverageTest,
+       OrToUnionFiresOnSingleTableScanAndPreservesBagSemantics) {
+  (void)Run("CREATE TABLE otu_t (id INT64, a INT64, b INT64, c INT64)");
+  (void)Run("CREATE INDEX idx_otu_a ON otu_t (a)");
+  (void)Run("CREATE INDEX idx_otu_b ON otu_t (b)");
+  std::string bulk = "INSERT INTO otu_t VALUES ";
+  for (int64_t i = 0; i < 200; ++i) {
+    if (i > 0) {
+      bulk += ", ";
+    }
+    bulk += "(" + std::to_string(i + 100) + ", " + std::to_string(i + 10) +
+            ", " + std::to_string(i + 20) + ", 3)";
+  }
+  (void)Run(bulk);
+  (void)Run(
+      "INSERT INTO otu_t VALUES "
+      "(1, 1, 99, 3), "
+      "(2, 99, 2, 3), "
+      "(3, 1, 2, 3), "
+      "(4, NULL, 2, 3), "
+      "(5, 1, NULL, 3), "
+      "(6, NULL, NULL, 3), "
+      "(7, 1, 2, 9)");
+  (void)Run("ANALYZE otu_t");
+
+  const std::string sql1 =
+      "SELECT id FROM otu_t WHERE a = 1 OR b = 2 ORDER BY id";
+  const std::string plan1 = Explain(sql1);
+  const std::vector<Row> rows1 = Run(sql1);
+
+  EXPECT_NE(plan1.find("or_to_union"), std::string::npos) << plan1;
+  ASSERT_EQ(rows1.size(), 6U);
+  EXPECT_EQ(rows1[0][0], Value(int64_t{1}));
+  EXPECT_EQ(rows1[1][0], Value(int64_t{2}));
+  EXPECT_EQ(rows1[2][0], Value(int64_t{3}));
+  EXPECT_EQ(rows1[3][0], Value(int64_t{4}));
+  EXPECT_EQ(rows1[4][0], Value(int64_t{5}));
+  EXPECT_EQ(rows1[5][0], Value(int64_t{7}));
+
+  const std::string sql2 =
+      "SELECT id FROM otu_t WHERE c = 3 AND (a = 1 OR b = 2) ORDER BY id";
+  const std::string plan2 = Explain(sql2);
+  const std::vector<Row> rows2 = Run(sql2);
+
+  EXPECT_NE(plan2.find("or_to_union"), std::string::npos) << plan2;
+  ASSERT_EQ(rows2.size(), 5U);
+  EXPECT_EQ(rows2[0][0], Value(int64_t{1}));
+  EXPECT_EQ(rows2[1][0], Value(int64_t{2}));
+  EXPECT_EQ(rows2[2][0], Value(int64_t{3}));
+  EXPECT_EQ(rows2[3][0], Value(int64_t{4}));
+  EXPECT_EQ(rows2[4][0], Value(int64_t{5}));
+}
+
+TEST_F(CascadesRulesCoverageTest,
+       OrToUnionSkipsUnindexedAndPartiallyIndexedTableScans) {
+  (void)Run("CREATE TABLE otu_unidx (id INT64, a INT64, b INT64)");
+  (void)Run("CREATE TABLE otu_part (id INT64, a INT64, b INT64)");
+  (void)Run("CREATE INDEX idx_otu_part_a ON otu_part (a)");
+  (void)Run("CREATE TABLE otu_comp (id INT64, k INT64, a INT64, b INT64)");
+  (void)Run("CREATE INDEX idx_otu_comp_ka ON otu_comp (k, a)");
+  (void)Run("CREATE INDEX idx_otu_comp_b ON otu_comp (b)");
+  (void)Run(
+      "INSERT INTO otu_unidx VALUES "
+      "(1, 1, 99), (2, 99, 2), (3, 1, 2), (4, 9, 9), (5, NULL, 2)");
+  (void)Run(
+      "INSERT INTO otu_part VALUES "
+      "(1, 1, 99), (2, 99, 2), (3, 1, 2), (4, 9, 9), (5, NULL, 2)");
+  (void)Run(
+      "INSERT INTO otu_comp VALUES "
+      "(1, 7, 1, 99), (2, 7, 99, 2), (3, 7, 1, 2), (4, 8, 1, 2), (5, 7, 9, 9)");
+  (void)Run("ANALYZE otu_unidx");
+  (void)Run("ANALYZE otu_part");
+  (void)Run("ANALYZE otu_comp");
+
+  const std::string unidx_sql =
+      "SELECT id FROM otu_unidx WHERE a = 1 OR b = 2 ORDER BY id";
+  const std::string unidx_plan = Explain(unidx_sql);
+  const std::vector<Row> unidx_rows = Run(unidx_sql);
+
+  const std::string part_sql =
+      "SELECT id FROM otu_part WHERE a = 1 OR b = 2 ORDER BY id";
+  const std::string part_plan = Explain(part_sql);
+  const std::vector<Row> part_rows = Run(part_sql);
+
+  const std::string comp_sql =
+      "SELECT id FROM otu_comp WHERE k = 7 AND (a = 1 OR b = 2) ORDER BY id";
+  const std::string comp_plan = Explain(comp_sql);
+  const std::vector<Row> comp_rows = Run(comp_sql);
+
+  EXPECT_EQ(unidx_plan.find("or_to_union"), std::string::npos) << unidx_plan;
+  ASSERT_EQ(unidx_rows.size(), 4U);
+  EXPECT_EQ(unidx_rows[0][0], Value(int64_t{1}));
+  EXPECT_EQ(unidx_rows[1][0], Value(int64_t{2}));
+  EXPECT_EQ(unidx_rows[2][0], Value(int64_t{3}));
+  EXPECT_EQ(unidx_rows[3][0], Value(int64_t{5}));
+
+  EXPECT_EQ(part_plan.find("or_to_union"), std::string::npos) << part_plan;
+  ASSERT_EQ(part_rows.size(), 4U);
+  EXPECT_EQ(part_rows[0][0], Value(int64_t{1}));
+  EXPECT_EQ(part_rows[1][0], Value(int64_t{2}));
+  EXPECT_EQ(part_rows[2][0], Value(int64_t{3}));
+  EXPECT_EQ(part_rows[3][0], Value(int64_t{5}));
+
+  EXPECT_NE(comp_plan.find("or_to_union"), std::string::npos) << comp_plan;
+  ASSERT_EQ(comp_rows.size(), 3U);
+  EXPECT_EQ(comp_rows[0][0], Value(int64_t{1}));
+  EXPECT_EQ(comp_rows[1][0], Value(int64_t{2}));
+  EXPECT_EQ(comp_rows[2][0], Value(int64_t{3}));
+}
+
+TEST_F(CascadesRulesCoverageTest,
+       UniqueSemiToInnerFiresOnDifferentColumnNamesAndKeepsSelfJoinSound) {
+  (void)Run("CREATE TABLE usi_orders (id INT64, customer_id INT64, val INT64)");
+  (void)Run("CREATE TABLE usi_customers (id INT64 PRIMARY KEY, region INT64)");
+  (void)Run(
+      "INSERT INTO usi_orders VALUES "
+      "(1, 10, 100), (2, 10, 101), (3, 20, 200), (4, 99, 999), "
+      "(5, NULL, 500)");
+  (void)Run("INSERT INTO usi_customers VALUES (10, 1), (20, 2), (30, 1)");
+  (void)Run("ANALYZE usi_orders");
+  (void)Run("ANALYZE usi_customers");
+
+  const std::string sql =
+      "SELECT o.id, o.val FROM usi_orders o WHERE EXISTS ("
+      "SELECT 1 FROM usi_customers c WHERE o.customer_id = c.id) "
+      "ORDER BY o.id";
+  const std::string plan = Explain(sql);
+  const std::vector<Row> rows = Run(sql);
+
+  EXPECT_NE(plan.find("unique_semi_to_inner"), std::string::npos) << plan;
+  ASSERT_EQ(rows.size(), 3U);
+  EXPECT_EQ(rows[0], Row({Value(int64_t{1}), Value(int64_t{100})}));
+  EXPECT_EQ(rows[1], Row({Value(int64_t{2}), Value(int64_t{101})}));
+  EXPECT_EQ(rows[2], Row({Value(int64_t{3}), Value(int64_t{200})}));
+
+  // Self-join on different columns (`t1.id = t2.parent_id`) must NOT be
+  // eliminated by self_join_elimination.
+  (void)Run("CREATE TABLE usi_tree (id INT64 PRIMARY KEY, parent_id INT64)");
+  (void)Run("INSERT INTO usi_tree VALUES (1, NULL), (2, 1), (3, 1), (4, 2)");
+  (void)Run("ANALYZE usi_tree");
+
+  const std::vector<Row> tree_rows =
+      Run("SELECT t1.id FROM usi_tree t1 JOIN usi_tree t2 "
+          "ON t1.id = t2.parent_id ORDER BY t1.id");
+  ASSERT_EQ(tree_rows.size(), 3U);
+  EXPECT_EQ(tree_rows[0][0], Value(int64_t{1}));
+  EXPECT_EQ(tree_rows[1][0], Value(int64_t{1}));
+  EXPECT_EQ(tree_rows[2][0], Value(int64_t{2}));
+}
+
 }  // namespace tinylamb

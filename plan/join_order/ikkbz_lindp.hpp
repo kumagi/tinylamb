@@ -44,6 +44,9 @@ struct LargeJoinEdge {
   plan_ir::RelBitSet left_rels{};   // optional hyperedge left endpoint
   plan_ir::RelBitSet right_rels{};  // optional hyperedge right endpoint
   std::vector<RelConflictRule> rules{};
+  // Optional syntactic eligibility set; a merge that first unites it must
+  // satisfy the edge's endpoints (see RelHyperEdge::ses).
+  plan_ir::RelBitSet ses{};
 };
 
 // Bitmask-free join graph supporting arbitrary relation counts (N > 63).
@@ -1181,6 +1184,7 @@ inline void RemapLeaves(const std::shared_ptr<LinDpNode>& node,
     std::vector<RelConflictRule> rules;
     double log_sel{0.0};
     int32_t equiv_class{-1};
+    plan_ir::RelBitSet ses;
     bool applied{false};
   };
   std::vector<HyperItem> edges;
@@ -1198,6 +1202,7 @@ inline void RemapLeaves(const std::shared_ptr<LinDpNode>& node,
         .rules = e.rules,
         .log_sel = std::log(detail::SanitizeSelectivity(e.selectivity)),
         .equiv_class = e.equiv_class,
+        .ses = e.ses,
     });
   }
 
@@ -1330,6 +1335,25 @@ inline void RemapLeaves(const std::shared_ptr<LinDpNode>& node,
           }
         } else {
           log_sel += e.log_sel;
+        }
+      }
+      if (valid) {
+        // A merge that first unites every relation an unapplied predicate
+        // references must apply it; otherwise no later merge could.
+        for (const HyperItem& e : edges) {
+          if (e.applied || e.ses.Empty() || !e.ses.IsSubsetOf(both) ||
+              !e.ses.Intersects(trees[ta].rels) ||
+              !e.ses.Intersects(trees[tb].rels)) {
+            continue;
+          }
+          const bool fwd = e.left.IsSubsetOf(trees[ta].rels) &&
+                           e.right.IsSubsetOf(trees[tb].rels);
+          const bool bwd = e.left.IsSubsetOf(trees[tb].rels) &&
+                           e.right.IsSubsetOf(trees[ta].rels);
+          if (!fwd && !bwd) {
+            valid = false;
+            break;
+          }
         }
       }
       if (valid) {

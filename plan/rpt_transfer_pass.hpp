@@ -61,21 +61,22 @@ struct RptTransferOptions {
   bool enable_cycle_pass{true};
   double min_cycle_reduction{0.25};
   size_t min_cycle_reduction_ratio{2};
-  // Extended key types (DOUBLE, NUMERIC, BYTES, und:ci VARCHAR, and native
-  // temporal types) are logically transferable via `IsTransferableKeyType` but
-  // stay gated off by default until `OocTransferFilterBuildSink` supports them
-  // in Wave E.2.
-  bool allow_extended_key_types{false};
+  // Extended key types verified safe for `OocTransferFilterBuildSink` (DOUBLE
+  // with -0.0/+0.0 folding and NaN exclusion, BYTES, und:ci VARCHAR,
+  // TIMESTAMP, DATETIME, INTERVAL; NUMERIC, UINT64, JSON, VECTOR excluded) are
+  // enabled by default.
+  bool allow_extended_key_types{true};
   bool enable_full_reducer{true};
 };
 
-// Returns true iff `col` is logically eligible for RPT key transfer (INT64,
-// DATE, DOUBLE with -0.0/+0.0 folding and NaN exclusion, NUMERIC, BYTES,
-// VARCHAR incl. und:ci, and native temporal types).
+// Returns true iff `col` is verified safe for RPT key transfer (signed INT64,
+// DATE, TIME, DOUBLE with -0.0/+0.0 folding and NaN exclusion, BYTES, plain
+// VARCHAR incl. und:ci, TIMESTAMP, DATETIME, INTERVAL; excludes NUMERIC,
+// UINT64, JSON, and VECTOR).
 [[nodiscard]] bool IsTransferableKeyType(const Column& col) noexcept;
 
-// Returns true iff the current runtime transfer sink can execute a filter for
-// `col` directly (INT64, DATE, binary VARCHAR).
+// Returns true iff the native HashJoin DF piggyback sink supports `col`
+// directly (signed INT64, DATE, TIME, binary VARCHAR).
 [[nodiscard]] bool SupportsTransferKeyType(const Column& col) noexcept;
 
 [[nodiscard]] RptTransferPlan ExtractRptForwardPlan(

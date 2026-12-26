@@ -64,6 +64,7 @@
 #include "plan/implementation_rules.hpp"
 #include "plan/late_materialization_join_plan.hpp"
 #include "plan/optimizer_test.hpp"
+#include "plan/output_statistics.hpp"
 #include "plan/skip_scan_distinct_plan.hpp"
 #include "product_plan.hpp"
 #include "projection_plan.hpp"
@@ -3416,6 +3417,117 @@ TEST_F(PlanTest, MergeJoinPricesUnsortedSortAndWidthSymmetricallyWithHashJoin) {
   ASSERT_FALSE(hj_wide.empty());
   EXPECT_GT(mj_wide[0].local_cost, mj_narrow[0].local_cost);
   EXPECT_LT(hj_wide[0].local_cost, mj_wide[0].local_cost);
+  ASSERT_SUCCESS(ctx.Abort());
+}
+
+TEST_F(PlanTest, JoinedStatsPreservesDistinctL4NormOnSubsetSides) {
+  const Schema lsc(
+      "l", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  const Schema rsc(
+      "r", {Column("k", ValueType::kInt64), Column("w", ValueType::kInt64)});
+  TableStatistics lts(lsc);
+  TableStatistics rts(rsc);
+  ColumnStats lk =
+      ColumnStats::FromRawParts(ValueType::kInt64, 100, 0, 20, {},
+                                {{.value = Value(int64_t{1}), .count = 1}},
+                                {{.value = Value(int64_t{100}), .count = 1}},
+                                {}, 0.0, 25.0, 10.0, 8.0, 0, true, true);
+  lk.SetNormsV9(/*l1=*/100.0, /*l2=*/25.0, /*l4=*/14.5, /*linf=*/10.0,
+                /*l2_est=*/24.0, /*norms_exact_upper=*/true,
+                /*linf_exact_upper=*/true);
+  ColumnStats lv =
+      ColumnStats::FromRawParts(ValueType::kInt64, 100, 0, 10, {}, {}, {}, {},
+                                0.0, 32.0, 12.0, 8.0, 0, true, true);
+  lv.SetNormsV9(/*l1=*/100.0, /*l2=*/32.0, /*l4=*/18.25, /*linf=*/12.0,
+                /*l2_est=*/31.0, /*norms_exact_upper=*/true,
+                /*linf_exact_upper=*/true);
+  lts.Assign(100, {lk, lv}, /*layout_generation=*/1, /*is_measured=*/true);
+
+  ColumnStats rk =
+      ColumnStats::FromRawParts(ValueType::kInt64, 50, 0, 50, {},
+                                {{.value = Value(int64_t{10}), .count = 1}},
+                                {{.value = Value(int64_t{80}), .count = 1}}, {},
+                                0.0, 7.5, 1.0, 8.0, 0, true, true);
+  rk.SetNormsV9(/*l1=*/50.0, /*l2=*/7.5, /*l4=*/3.25, /*linf=*/1.0,
+                /*l2_est=*/7.5, /*norms_exact_upper=*/true,
+                /*linf_exact_upper=*/true);
+  ColumnStats rw =
+      ColumnStats::FromRawParts(ValueType::kInt64, 50, 0, 25, {}, {}, {}, {},
+                                0.0, 11.0, 4.0, 8.0, 0, true, true);
+  rw.SetNormsV9(/*l1=*/50.0, /*l2=*/11.0, /*l4=*/5.75, /*linf=*/4.0,
+                /*l2_est=*/11.0, /*norms_exact_upper=*/true,
+                /*linf_exact_upper=*/true);
+  rts.Assign(50, {rk, rw}, /*layout_generation=*/1, /*is_measured=*/true);
+
+  plan_detail::JoinedStatsOptions opts;
+  opts.left_unique_on_keys = true;
+  opts.right_unique_on_keys = true;
+  const TableStatistics joined = plan_detail::JoinedStats(
+      lts, lsc, rts, rsc, JoinKind::kInner, 50, {ColumnName("l", "k")},
+      {ColumnName("r", "k")}, opts);
+
+  ASSERT_EQ(joined.Columns(), 4U);
+  EXPECT_DOUBLE_EQ(joined.Column(0).DegreeL2Norm(), 25.0);
+  EXPECT_DOUBLE_EQ(joined.Column(0).DegreeL4Norm(), 14.5);
+  EXPECT_DOUBLE_EQ(joined.Column(1).DegreeL2Norm(), 32.0);
+  EXPECT_DOUBLE_EQ(joined.Column(1).DegreeL4Norm(), 18.25);
+  EXPECT_DOUBLE_EQ(joined.Column(2).DegreeL2Norm(), 7.5);
+  EXPECT_DOUBLE_EQ(joined.Column(2).DegreeL4Norm(), 3.25);
+  EXPECT_DOUBLE_EQ(joined.Column(3).DegreeL2Norm(), 11.0);
+  EXPECT_DOUBLE_EQ(joined.Column(3).DegreeL4Norm(), 5.75);
+  EXPECT_TRUE(joined.Column(0).NormsExactUpper());
+  EXPECT_TRUE(joined.Column(2).NormsExactUpper());
+}
+
+TEST_F(PlanTest, SerialIndexJoinPreservesLeftOrderingAndCollation) {
+  auto ctx = rs_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl1, ctx.GetTable("Sc1"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl2, ctx.GetTable("Sc2"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, ts1,
+                        ctx.GetStats("Sc1"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, ts2,
+                        ctx.GetStats("Sc2"));
+
+  const Expression c1_expr = ColumnValueExp(ColumnName("Sc1", "c1"));
+  const Expression d1_expr = ColumnValueExp(ColumnName("Sc2", "d1"));
+  Plan sorted_left = std::make_shared<SortPlan>(
+      std::make_shared<FullScanPlan>(*tbl1, *ts1),
+      std::vector<SortKey>{{c1_expr, /*ascending=*/true,
+                            /*nulls_first=*/true, Collation::kBinary}});
+
+  for (JoinKind kind : {JoinKind::kInner, JoinKind::kLeftOuter, JoinKind::kSemi,
+                        JoinKind::kAnti}) {
+    const Schema out_sc = plan_detail::BuildJoinOutputSchema(
+        sorted_left->GetSchema(), tbl2->GetSchema(), kind);
+    auto ij = std::make_shared<ProductPlan>(
+        sorted_left, std::vector<ColumnName>{ColumnName("Sc1", "c1")}, *tbl2,
+        tbl2->GetIndex(0), std::vector<ColumnName>{ColumnName("Sc2", "d1")},
+        *ts2, out_sc, std::nullopt, kind);
+
+    EXPECT_TRUE(ij->PreservesLeftOrder());
+    EXPECT_TRUE(ij->IsOrderedBy({c1_expr}, {true}, {true}));
+    EXPECT_FALSE(ij->IsOrderedBy({c1_expr}, {false}, {false}));
+    EXPECT_FALSE(ij->IsOrderedBy({d1_expr}, {true}, {true}));
+    EXPECT_EQ(ij->OrderCollation(), sorted_left->OrderCollation());
+    EXPECT_EQ(ij->OrderCollationAt(0), sorted_left->OrderCollationAt(0));
+  }
+
+  // Null-safe keys fall back to HashJoin and must not claim left ordering.
+  auto ns_ij = std::make_shared<ProductPlan>(
+      sorted_left, std::vector<ColumnName>{ColumnName("Sc1", "c1")}, *tbl2,
+      tbl2->GetIndex(0), std::vector<ColumnName>{ColumnName("Sc2", "d1")},
+      *ts2);
+  ns_ij->SetJoinNotes({true}, Expression());
+  EXPECT_FALSE(ns_ij->PreservesLeftOrder());
+  EXPECT_FALSE(ns_ij->IsOrderedBy({c1_expr}, {true}, {true}));
+
+  // HashJoin and CrossJoin never claim left ordering.
+  auto hj = std::make_shared<ProductPlan>(
+      sorted_left, std::vector<ColumnName>{ColumnName("Sc1", "c1")},
+      std::make_shared<FullScanPlan>(*tbl2, *ts2),
+      std::vector<ColumnName>{ColumnName("Sc2", "d1")});
+  EXPECT_FALSE(hj->PreservesLeftOrder());
+  EXPECT_FALSE(hj->IsOrderedBy({c1_expr}, {true}, {true}));
   ASSERT_SUCCESS(ctx.Abort());
 }
 

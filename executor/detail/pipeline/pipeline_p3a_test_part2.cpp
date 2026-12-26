@@ -57,6 +57,7 @@
 #include "plan/selection_plan.hpp"
 #include "plan/values_plan.hpp"
 #include "query/sql_engine.hpp"
+#include "table/fastlanes_bitpack.hpp"
 #include "table/lstable_bridge.hpp"
 #include "type/row_block_codec.hpp"
 #include "type/schema.hpp"
@@ -1127,8 +1128,11 @@ TEST(PipelineP3aTest, ComputedGroupKeysShareLambScalarAndReplaySelections) {
         !ctx.grant.SpillRequested()) {
       std::ostringstream plan;
       sink.DumpExplain(plan, 0);
-      EXPECT_NE(plan.str().find("jit_group_key_batches="), std::string::npos)
-          << plan.str();
+      const std::string text = plan.str();
+      EXPECT_TRUE(text.find("jit_group_key_batches=") != std::string::npos ||
+                  text.find("fused_map_group_agg_batches=") !=
+                      std::string::npos)
+          << text;
     }
   }
 }
@@ -3297,18 +3301,34 @@ TEST(PipelineP3aTest,
     const std::string q =
         "SELECT d.region, SUM(f.v), COUNT(*) FROM k8_fact f "
         "JOIN k8_dim d ON f.dk = d.k GROUP BY d.region ORDER BY d.region;";
+    const std::string q_cross =
+        "SELECT d.region, SUM(f.v + d.k), COUNT(*) FROM k8_fact f "
+        "JOIN k8_dim d ON f.dk = d.k GROUP BY d.region ORDER BY d.region;";
     TransactionContext ro = db->BeginReadOnlyContext();
     ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, ex_rows,
                           run_sql(ro, "EXPLAIN ANALYZE " + q));
     ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, got, run_sql(ro, q));
+    ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, ex_cross_rows,
+                          run_sql(ro, "EXPLAIN ANALYZE " + q_cross));
+    ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, got_cross, run_sql(ro, q_cross));
     EXPECT_SUCCESS(ro.Abort());
     std::string explain;
     for (const Row& r : ex_rows) {
       explain += std::string(r[0].AsStringView()) + "\n";
     }
+    std::string explain_cross;
+    for (const Row& r : ex_cross_rows) {
+      explain_cross += std::string(r[0].AsStringView()) + "\n";
+    }
 
-    EXPECT_NE(explain.find("surrogate_dim_rows=200"), std::string::npos)
+    // With columnar PartialAggMode, `q` pre-aggregates 200->4 rows before the
+    // join and still applies SurrogateDim on the outer FINAL agg; `q_cross`
+    // references both sides in SUM(f.v + d.k) so SurrogateDim runs over all
+    // 200 joined rows directly.
+    EXPECT_NE(explain.find("surrogate_dim_rows=4"), std::string::npos)
         << explain;
+    EXPECT_NE(explain_cross.find("surrogate_dim_rows=200"), std::string::npos)
+        << explain_cross;
     ASSERT_EQ(got.size(), 3U);
     EXPECT_EQ(got[0],
               Row({Value("east"), Value(int64_t{300}), Value(int64_t{100})}));
@@ -3316,6 +3336,13 @@ TEST(PipelineP3aTest,
               Row({Value("north"), Value(int64_t{150}), Value(int64_t{50})}));
     EXPECT_EQ(got[2],
               Row({Value("west"), Value(int64_t{150}), Value(int64_t{50})}));
+    ASSERT_EQ(got_cross.size(), 3U);
+    EXPECT_EQ(got_cross[0],
+              Row({Value("east"), Value(int64_t{450}), Value(int64_t{100})}));
+    EXPECT_EQ(got_cross[1],
+              Row({Value("north"), Value(int64_t{350}), Value(int64_t{50})}));
+    EXPECT_EQ(got_cross[2],
+              Row({Value("west"), Value(int64_t{300}), Value(int64_t{50})}));
   }
 }
 
@@ -5085,8 +5112,11 @@ TEST(PipelineP3aTest, DictCodeJoinDirectRemapCollationCorruptionAndSqlE2E) {
       }
       ASSERT_SUCCESS(tx.PreCommit());
     }
+    // Reference both join inputs in SUM(f.amt + d.weight) so the inner join
+    // probes c7_fact's TLCS dictionary codes directly instead of
+    // pre-aggregating c7_fact 100x via EagerAgg before the join.
     const std::string q_inner =
-        "SELECT d.code, COUNT(*), SUM(f.amt) "
+        "SELECT d.code, COUNT(*), SUM(f.amt + d.weight) "
         "FROM c7_fact f JOIN c7_dim d ON f.code = d.code "
         "GROUP BY d.code ORDER BY d.code;";
     const std::string q_left =
@@ -8152,6 +8182,775 @@ TEST(PipelineP3aTest, DictSurvivesFilterProjectSharedCteAndSpillableStore) {
     for (uint32_t r = 0; r < out.Size(); ++r) got.push_back(out.RowAt(r));
     EXPECT_EQ(got, expected);
   }
+}
+
+TEST(PipelineP3aTest, TlcsScanEmitsZeroCopyForBpTilesAndPreservesMvccParity) {
+  ScopedEnvVar force_scheme("TINYLAMB_FORCE_SCHEME", "FOR_BP");
+  const std::string db_name = "tlcs_scan_forbp_" + RandomString();
+  const Schema schema("forbp_t", {Column("id", ValueType::kInt64),
+                                  Column("k", ValueType::kInt64),
+                                  Column("d", ValueType::kDate)});
+  constexpr int64_t kRows = 2500;
+  std::vector<Row> expected;
+  expected.reserve(static_cast<size_t>(kRows));
+  int64_t expected_sum_k = 0;
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(db_name));
+    TransactionContext tx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(tx, schema));
+    for (int64_t i = 0; i < kRows; ++i) {
+      const bool k_null = (i % 67 == 0);
+      const bool d_null = (i % 83 == 0);
+      const int64_t k = 5000 + ((i * 73) % 900);
+      const Value vk = k_null ? Value() : Value(k);
+      const Value vd =
+          d_null ? Value() : Value::DateFromDays(19500 + (i % 365));
+      if (!k_null) {
+        expected_sum_k += k;
+      }
+      Row row({Value(i), vk, vd});
+      ASSERT_SUCCESS(tbl.Insert(tx.txn_, row).GetStatus());
+      expected.push_back(std::move(row));
+    }
+    ASSERT_SUCCESS(tx.PreCommit());
+    TransactionContext comp = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(comp, "forbp_t"));
+    ASSERT_SUCCESS(comp.PreCommit());
+    ASSERT_SUCCESS(
+        db->WriteCheckpoint(/*allow_auto_compaction=*/false).GetStatus());
+  }
+
+  for (const char* mmap_limit : {"16777216", "0"}) {
+    ScopedEnvVar limit_env("TINYLAMB_TLCS_MMAP_LIMIT_BYTES", mmap_limit);
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(db_name));
+    TransactionContext ro = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "forbp_t"));
+    PipelineContext ctx(&ro, QueryMemoryGrant{});
+    ParallelTableScanSource scan(&tbl, schema);
+    scan.SetCapturePositions(false);
+    ASSERT_SUCCESS(scan.Open(&ctx));
+    TileArena arena = MakePipelineWireArena();
+    std::vector<Row> got;
+    bool saw_forbp_k = false;
+    bool saw_forbp_d = false;
+    bool saw_fastlanes = false;
+    bool saw_tail = false;
+    while (true) {
+      TileView tile;
+      ASSIGN_OR_ASSERT_FAIL(bool, more,
+                            scan.NextTile(&ctx, arena, &tile, 1024));
+      if (!more) {
+        break;
+      }
+      ASSERT_TRUE(tile.Valid());
+      if (tile.Col(1).encoding == TileEncoding::kForBp) {
+        saw_forbp_k = true;
+        saw_fastlanes |= tile.Col(1).meta.for_bp.fastlanes;
+        saw_tail |= !tile.Col(1).meta.for_bp.fastlanes;
+      }
+      if (tile.Col(2).encoding == TileEncoding::kForBp) {
+        saw_forbp_d = true;
+      }
+      for (uint32_t r = 0; r < tile.Size(); ++r) {
+        got.push_back(tile.RowAt(r));
+      }
+      arena.Reset();
+    }
+    EXPECT_TRUE(saw_forbp_k) << "mmap=" << mmap_limit;
+    EXPECT_TRUE(saw_forbp_d) << "mmap=" << mmap_limit;
+    EXPECT_TRUE(saw_fastlanes) << "mmap=" << mmap_limit;
+    EXPECT_TRUE(saw_tail) << "mmap=" << mmap_limit;
+    ASSERT_EQ(got.size(), expected.size());
+    std::sort(got.begin(), got.end(), [](const Row& a, const Row& b) {
+      return a[0].AsInt64() < b[0].AsInt64();
+    });
+    EXPECT_EQ(got, expected) << "mmap=" << mmap_limit;
+
+    ASSIGN_OR_ASSERT_FAIL(
+        QueryResult, res,
+        SqlEngine(*db).Execute(
+            ro, "SELECT COUNT(*), SUM(k), COUNT(d) FROM forbp_t;"));
+    const std::vector<Row> sql_rows = res.Collect();
+    ASSERT_SUCCESS(res.GetStatus());
+    ASSERT_EQ(sql_rows.size(), 1U);
+    EXPECT_EQ(sql_rows[0][0], Value(kRows));
+    EXPECT_EQ(sql_rows[0][1], Value(expected_sum_k));
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+
+  // Concurrent MVCC mutation must invalidate the zero-copy TLCS path cleanly.
+  {
+    ScopedEnvVar limit_env("TINYLAMB_TLCS_MMAP_LIMIT_BYTES", "16777216");
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(db_name));
+    TransactionContext writer = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, wtbl, db->GetTable(writer, "forbp_t"));
+    ASSERT_SUCCESS(
+        wtbl.Insert(writer.txn_, Row({Value(kRows), Value(int64_t{777}),
+                                      Value::DateFromDays(20000)}))
+            .GetStatus());
+    ASSERT_SUCCESS(writer.PreCommit());
+
+    TransactionContext ro = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        QueryResult, res,
+        SqlEngine(*db).Execute(ro, "SELECT COUNT(*), SUM(k) FROM forbp_t;"));
+    const std::vector<Row> rows = res.Collect();
+    ASSERT_SUCCESS(res.GetStatus());
+    ASSERT_EQ(rows.size(), 1U);
+    EXPECT_EQ(rows[0][0], Value(kRows + 1));
+    EXPECT_EQ(rows[0][1], Value(expected_sum_k + 777));
+    ASSERT_SUCCESS(ro.PreCommit());
+    db->DeleteAll();
+  }
+}
+
+TEST(PipelineP3aTest, WorkerFilterEncodedDomainDictForBpAndRleJitAndParity) {
+  const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
+  const ScopedEnvVar thresh("TINYLAMB_JIT_THRESHOLD_ROWS", "64");
+  const ScopedEnvVar mapping("TINYLAMB_TLCS_MMAP_LIMIT_BYTES", "16777216");
+  const std::string db_name = "wf_enc_dom_" + RandomString();
+  const Schema schema("t", {Column("k_for", ValueType::kInt64),
+                            Column("k_rle", ValueType::kInt64),
+                            Column("tag", ValueType::kVarChar)});
+  constexpr int64_t kRows = 2500;
+  std::vector<Row> all_rows;
+  all_rows.reserve(static_cast<size_t>(kRows));
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(db_name));
+    TransactionContext tx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(tx, schema));
+    for (int64_t i = 0; i < kRows; ++i) {
+      const Value kf = (i % 79 == 0) ? Value() : Value(1000 + ((i * 37) % 600));
+      const Value kr = (i % 101 == 0) ? Value() : Value((i / 64) % 5);
+      const Value tg =
+          (i % 53 == 0) ? Value() : Value("tag_" + std::to_string(i % 12));
+      Row r({kf, kr, tg});
+      ASSERT_SUCCESS(tbl.Insert(tx.txn_, r).GetStatus());
+      all_rows.push_back(std::move(r));
+    }
+    ASSERT_SUCCESS(tx.PreCommit());
+    TransactionContext comp = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(comp, "t"));
+    ASSERT_SUCCESS(comp.PreCommit());
+    ASSERT_SUCCESS(
+        db->WriteCheckpoint(/*allow_auto_compaction=*/false).GetStatus());
+  }
+
+  for (const bool disable_stage : {false, true}) {
+    SCOPED_TRACE(disable_stage);
+    const ScopedEnvVar no_jit("TINYLAMB_DISABLE_STAGE_JIT",
+                              disable_stage ? "1" : nullptr);
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(db_name));
+    TransactionContext ro = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "t"));
+    const bool expect_jit =
+        !disable_stage && StageEvalEnabled() && JitInt64Kernels::Available();
+
+    // 1. kDict VARCHAR LIKE + IN via EvalLSTableBlockFilter ->
+    // JitEncodedCodecStage.
+    {
+      const Expression pred =
+          BinaryExpressionExp(ColumnValueExp("tag"), BinaryOperation::kLike,
+                              ConstantValueExp(Value("tag_1%")));
+      auto compiled = relational_detail::CompileScanFilter(
+          {pred}, schema, nullptr, /*compile_residual=*/false);
+      ParallelTableScanSource scan(&tbl, schema);
+      scan.SetRowFilter({pred}, std::move(compiled), {});
+      PipelineContext ctx(&ro, QueryMemoryGrant{});
+      ASSERT_SUCCESS(scan.Open(&ctx));
+      std::vector<Row> got;
+      DataChunk chunk;
+      while (true) {
+        ASSIGN_OR_ASSERT_FAIL(bool, more,
+                              TestNextChunk(scan, &ctx, &chunk, 1024));
+        if (!more) break;
+        for (size_t i = 0; i < chunk.Size(); ++i) got.push_back(chunk.RowAt(i));
+      }
+      size_t expected_n = 0;
+      for (const Row& r : all_rows) {
+        if (!r[2].IsNull() && r[2].AsStringView().starts_with("tag_1")) {
+          ++expected_n;
+        }
+      }
+      EXPECT_EQ(got.size(), expected_n);
+      if (expect_jit) {
+        EXPECT_GT(ctx.lamb_dict_jit_batches.load(), 0U);
+        EXPECT_GT(ctx.lamb_encoded_jit_batches.load(), 0U);
+      } else {
+        EXPECT_EQ(ctx.lamb_encoded_jit_batches.load(), 0U);
+      }
+    }
+
+    // 2. kForBp range predicate via TryFilterPackedColumns -> JitEncodedStage.
+    {
+      const Expression pred = BinaryExpressionExp(
+          ColumnValueExp("k_for"), BinaryOperation::kGreaterThan,
+          ConstantValueExp(Value(int64_t{1300})));
+      auto compiled = relational_detail::CompileScanFilter(
+          {pred}, schema, nullptr, /*compile_residual=*/false);
+      ParallelTableScanSource scan(&tbl, schema);
+      scan.SetRowFilter({pred}, std::move(compiled), {});
+      PipelineContext ctx(&ro, QueryMemoryGrant{});
+      ASSERT_SUCCESS(scan.Open(&ctx));
+      std::vector<Row> got;
+      DataChunk chunk;
+      while (true) {
+        ASSIGN_OR_ASSERT_FAIL(bool, more,
+                              TestNextChunk(scan, &ctx, &chunk, 1024));
+        if (!more) break;
+        for (size_t i = 0; i < chunk.Size(); ++i) got.push_back(chunk.RowAt(i));
+      }
+      size_t expected_n = 0;
+      for (const Row& r : all_rows) {
+        if (!r[0].IsNull() && r[0].AsInt64() > 1300) ++expected_n;
+      }
+      EXPECT_EQ(got.size(), expected_n);
+      if (expect_jit) {
+        EXPECT_GT(ctx.lamb_for_jit_batches.load(), 0U);
+        EXPECT_GT(ctx.lamb_encoded_jit_batches.load(), 0U);
+      } else {
+        EXPECT_EQ(ctx.lamb_encoded_jit_batches.load(), 0U);
+      }
+    }
+
+    // 3. kRle equality/range predicate with NULLs (run-level) via
+    // JitEncodedStage.
+    {
+      const Expression pred = BinaryExpressionExp(
+          ColumnValueExp("k_rle"), BinaryOperation::kGreaterThanEquals,
+          ConstantValueExp(Value(int64_t{3})));
+      auto compiled = relational_detail::CompileScanFilter(
+          {pred}, schema, nullptr, /*compile_residual=*/false);
+      ParallelTableScanSource scan(&tbl, schema);
+      scan.SetRowFilter({pred}, std::move(compiled), {});
+      PipelineContext ctx(&ro, QueryMemoryGrant{});
+      ASSERT_SUCCESS(scan.Open(&ctx));
+      std::vector<Row> got;
+      DataChunk chunk;
+      while (true) {
+        ASSIGN_OR_ASSERT_FAIL(bool, more,
+                              TestNextChunk(scan, &ctx, &chunk, 1024));
+        if (!more) break;
+        for (size_t i = 0; i < chunk.Size(); ++i) got.push_back(chunk.RowAt(i));
+      }
+      size_t expected_n = 0;
+      for (const Row& r : all_rows) {
+        if (!r[1].IsNull() && r[1].AsInt64() >= 3) ++expected_n;
+      }
+      EXPECT_EQ(got.size(), expected_n);
+      if (expect_jit) {
+        EXPECT_GT(ctx.lamb_encoded_jit_batches.load(), 0U);
+      } else {
+        EXPECT_EQ(ctx.lamb_encoded_jit_batches.load(), 0U);
+      }
+    }
+
+    ASSERT_SUCCESS(ro.Abort());
+    if (disable_stage) {
+      db->DeleteAll();
+    }
+  }
+}
+
+TEST(PipelineP3aTest, C12EncodingPreservingTransferFilterProjectAndGroupAgg) {
+  constexpr uint32_t kN = 128;
+  const Schema in_schema(
+      "c12",
+      {Column("id", ValueType::kInt64), Column("cn", ValueType::kInt64),
+       Column("tag", ValueType::kVarChar), Column("rle", ValueType::kInt64),
+       Column("fb", ValueType::kInt64), Column("bigd", ValueType::kInt64)});
+
+  TileArena in_arena;
+  std::vector<int64_t> ids(kN);
+  std::array<uint64_t, 2> fb_nulls{};
+  std::array<uint64_t, 1024> fl_deltas{};
+  std::vector<std::string> tag_strs{"alpha", "beta", "gamma", "delta"};
+  std::vector<StringSlice> tag_slices;
+  for (const auto& s : tag_strs)
+    tag_slices.push_back(StringSlice::MakeInline(s));
+  std::vector<uint8_t> tag_codes(kN);
+  std::vector<int64_t> bigd_vals(512);
+  for (uint32_t i = 0; i < 512; ++i) bigd_vals[i] = static_cast<int64_t>(i * 3);
+  std::vector<uint16_t> bigd_codes(kN);
+  for (uint32_t i = 0; i < kN; ++i) {
+    ids[i] = static_cast<int64_t>(i);
+    tag_codes[i] = static_cast<uint8_t>(i & 3U);
+    bigd_codes[i] = static_cast<uint16_t>(i);
+    fl_deltas[i] = i % 63U;
+    if (i == 40U || i == 90U) {
+      fb_nulls[i >> 6U] |= uint64_t{1} << (i & 63U);
+    }
+  }
+  auto fl_buf =
+      std::make_shared<std::vector<uint8_t>>(fastlanes::TileByteSize(6));
+  fastlanes::PackTile1024U64(fl_deltas.data(), 6, fl_buf->data());
+  int64_t const_val = 99;
+  std::vector<int64_t> rle_vals{10, 0, 30, 40};
+  std::vector<uint32_t> rle_ends{32, 64, 96, 128};
+  uint64_t rle_rnull = uint64_t{1} << 1U;
+  std::array<uint64_t, 2> rle_nulls{};
+  for (uint32_t i = 32; i < 64; ++i) {
+    rle_nulls[i >> 6U] |= uint64_t{1} << (i & 63U);
+  }
+
+  TileColumnView c_id;
+  c_id.data = ids.data();
+  c_id.phys_rows = kN;
+  c_id.logical_type = ValueType::kInt64;
+  c_id.phys_type = PhysType::FromLogical(ValueType::kInt64);
+  c_id.repr.alignment = alignof(int64_t);
+
+  TileColumnView c_cn;
+  c_cn.data = &const_val;
+  c_cn.phys_rows = kN;
+  c_cn.logical_type = ValueType::kInt64;
+  c_cn.phys_type = PhysType::FromLogical(ValueType::kInt64);
+  c_cn.encoding = TileEncoding::kConst;
+  c_cn.repr.alignment = alignof(int64_t);
+
+  TileColumnView c_tag;
+  c_tag.data = tag_codes.data();
+  c_tag.phys_rows = kN;
+  c_tag.logical_type = ValueType::kVarChar;
+  c_tag.phys_type = PhysType::FromLogical(ValueType::kVarChar);
+  c_tag.encoding = TileEncoding::kDict;
+  c_tag.repr.alignment = 1;
+  c_tag.meta.dict = TileDictMeta{.values = tag_slices.data(),
+                                 .dict_size = 4,
+                                 .code_bytes = 1,
+                                 .dict_id = NextTileDictId(),
+                                 .gen = 1};
+
+  TileColumnView c_rle;
+  c_rle.data = rle_vals.data();
+  c_rle.null_bm = rle_nulls.data();
+  c_rle.phys_rows = kN;
+  c_rle.null_count = 32;
+  c_rle.logical_type = ValueType::kInt64;
+  c_rle.phys_type = PhysType::FromLogical(ValueType::kInt64);
+  c_rle.encoding = TileEncoding::kRle;
+  c_rle.repr.alignment = alignof(int64_t);
+  c_rle.meta.rle = TileRleMeta{.run_ends = rle_ends.data(),
+                               .run_null_bm = &rle_rnull,
+                               .run_count = 4,
+                               .run_id = NextTileDictId()};
+
+  TileColumnView c_fb;
+  c_fb.data = fl_buf->data();
+  c_fb.null_bm = fb_nulls.data();
+  c_fb.phys_rows = kN;
+  c_fb.null_count = 2;
+  c_fb.logical_type = ValueType::kInt64;
+  c_fb.phys_type = PhysType::FromLogical(ValueType::kInt64);
+  c_fb.encoding = TileEncoding::kForBp;
+  c_fb.repr.alignment = 1;
+  c_fb.meta.for_bp =
+      TileForBpMeta{.base = 1000,
+                    .first_row = 0,
+                    .packed_bytes = static_cast<uint32_t>(fl_buf->size()),
+                    .bit_width = 6,
+                    .msb_first = false,
+                    .fastlanes = true,
+                    .stride = 1};
+
+  TileColumnView c_bigd;
+  c_bigd.data = bigd_codes.data();
+  c_bigd.phys_rows = kN;
+  c_bigd.logical_type = ValueType::kInt64;
+  c_bigd.phys_type = PhysType::FromLogical(ValueType::kInt64);
+  c_bigd.encoding = TileEncoding::kDict;
+  c_bigd.repr.alignment = alignof(uint16_t);
+  c_bigd.meta.dict = TileDictMeta{.values = bigd_vals.data(),
+                                  .dict_size = 512,
+                                  .code_bytes = 2,
+                                  .dict_id = NextTileDictId(),
+                                  .gen = 1};
+
+  TileView input;
+  input.SetColumns(kN, {c_id, c_cn, c_tag, c_rle, c_fb, c_bigd});
+  input.AddPin(BufferPin::Wrap(fl_buf));
+  ASSERT_TRUE(input.Valid());
+
+  // Contiguous range filter: id >= 20 AND id < 100 (80 rows).
+  const Expression pred = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp("id"),
+                          BinaryOperation::kGreaterThanEquals,
+                          ConstantValueExp(Value(int64_t{20}))),
+      BinaryOperation::kAnd,
+      BinaryExpressionExp(ColumnValueExp("id"), BinaryOperation::kLessThan,
+                          ConstantValueExp(Value(int64_t{100}))));
+  FilterOp filter(pred, in_schema);
+  ProjectOp project({NamedExpression("tag", ColumnName("tag")),
+                     NamedExpression("cn", ColumnName("cn")),
+                     NamedExpression("rle", ColumnName("rle")),
+                     NamedExpression("fb", ColumnName("fb")),
+                     NamedExpression("bigd", ColumnName("bigd"))},
+                    in_schema);
+  PipelineContext ctx(nullptr, QueryMemoryGrant{});
+  ASSERT_SUCCESS(filter.Open(&ctx));
+  ASSERT_SUCCESS(project.Open(&ctx));
+
+  TileArena filter_arena = MakePipelineWireArena();
+  TileView filtered;
+  bool exhausted = false;
+  bool passed_through = false;
+  ASSERT_SUCCESS(filter.ProcessTilePassThrough(
+      &ctx, input, filter_arena, &filtered, &exhausted, &passed_through));
+  ASSERT_FALSE(passed_through);
+  ASSERT_TRUE(filtered.Valid());
+  ASSERT_EQ(filtered.Size(), 80U);
+  EXPECT_EQ(filtered.Col(1).encoding, TileEncoding::kConst);
+  EXPECT_EQ(filtered.Col(2).encoding, TileEncoding::kDict);
+  EXPECT_EQ(filtered.Col(3).encoding, TileEncoding::kRle);
+  EXPECT_EQ(filtered.Col(4).encoding, TileEncoding::kForBp);
+  EXPECT_EQ(filtered.Col(4).meta.for_bp.first_row, 20U);
+  EXPECT_EQ(filtered.Col(4).null_count, 2U);
+  // dict_size (512) > max(count=80, 256) flattens per C12 heuristic.
+  EXPECT_EQ(filtered.Col(5).encoding, TileEncoding::kFlat);
+
+  // Pass-through ProjectOp preserves encodings across selection.
+  std::vector<uint32_t> sel;
+  for (uint32_t i = 0; i < 64; ++i) sel.push_back(i);
+  filtered.SetSelection(sel.data(), static_cast<uint32_t>(sel.size()));
+  TileArena proj_arena = MakePipelineWireArena();
+  TileView projected;
+  ASSERT_SUCCESS(
+      project.ProcessTile(&ctx, filtered, proj_arena, &projected, &exhausted));
+  ASSERT_TRUE(projected.Valid());
+  ASSERT_EQ(projected.Size(), 64U);
+  EXPECT_EQ(projected.Col(0).encoding, TileEncoding::kDict);
+  EXPECT_EQ(projected.Col(1).encoding, TileEncoding::kConst);
+  EXPECT_EQ(projected.Col(2).encoding, TileEncoding::kRle);
+  EXPECT_EQ(projected.Col(3).encoding, TileEncoding::kForBp);
+
+  // Verify exact values and BufferPin survival after dropping local `fl_buf`.
+  fl_buf.reset();
+  input.Reset();
+  filtered.Reset();
+  for (uint32_t i = 0; i < 64; ++i) {
+    const uint32_t orig = 20U + i;
+    const Row r = projected.RowAt(i);
+    EXPECT_EQ(r[0].AsStringView(), tag_strs[orig & 3U]);
+    EXPECT_EQ(r[1].AsInt64(), 99);
+    if (orig >= 32U && orig < 64U) {
+      EXPECT_TRUE(r[2].IsNull());
+    } else {
+      EXPECT_EQ(r[2].AsInt64(), orig < 32U ? 10 : 30);
+    }
+    if (orig == 40U) {
+      EXPECT_TRUE(r[3].IsNull());
+    } else {
+      EXPECT_EQ(r[3].AsInt64(), 1000 + static_cast<int64_t>(orig % 63U));
+    }
+    EXPECT_EQ(r[4].AsInt64(), static_cast<int64_t>(orig * 3U));
+  }
+}
+
+TEST(PipelineP3aTest, C10RunAlignedIntersectionMultiRle3VlNullsAndFallback) {
+  const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
+  const ScopedEnvVar thresh("TINYLAMB_JIT_THRESHOLD_ROWS", "1");
+  constexpr uint32_t kN = 200;
+  const Schema sc(
+      "c10", {Column("r1", ValueType::kInt64), Column("r2", ValueType::kInt64),
+              Column("ck", ValueType::kInt64)});
+
+  // Mismatched run boundaries with 3VL NULL runs in both kRle columns:
+  // r1: [0,30)=5, [30,70)=NULL, [70,120)=20, [120,200)=0
+  // r2: [0,50)=2, [50,90)=2, [90,150)=NULL, [150,200)=3
+  // Common refinement has 7 intervals (avg run len 200/7 = 28.5 >= 4).
+  std::vector<int64_t> r1_vals{5, 0, 20, 0};
+  std::vector<uint32_t> r1_ends{30, 70, 120, 200};
+  uint64_t r1_rnull = uint64_t{1} << 1U;
+  std::array<uint64_t, 4> r1_nulls{};
+  for (uint32_t i = 30; i < 70; ++i)
+    r1_nulls[i >> 6U] |= uint64_t{1} << (i & 63U);
+
+  std::vector<int64_t> r2_vals{2, 9, 0, 3};
+  std::vector<uint32_t> r2_ends{50, 90, 150, 200};
+  uint64_t r2_rnull = uint64_t{1} << 2U;
+  std::array<uint64_t, 4> r2_nulls{};
+  for (uint32_t i = 90; i < 150; ++i)
+    r2_nulls[i >> 6U] |= uint64_t{1} << (i & 63U);
+
+  int64_t ck_val = 7;
+
+  TileColumnView c_r1;
+  c_r1.data = r1_vals.data();
+  c_r1.null_bm = r1_nulls.data();
+  c_r1.phys_rows = kN;
+  c_r1.null_count = 40;
+  c_r1.logical_type = ValueType::kInt64;
+  c_r1.phys_type = PhysType::FromLogical(ValueType::kInt64);
+  c_r1.encoding = TileEncoding::kRle;
+  c_r1.repr.alignment = alignof(int64_t);
+  c_r1.meta.rle = TileRleMeta{.run_ends = r1_ends.data(),
+                              .run_null_bm = &r1_rnull,
+                              .run_count = 4,
+                              .run_id = NextTileDictId()};
+
+  TileColumnView c_r2;
+  c_r2.data = r2_vals.data();
+  c_r2.null_bm = r2_nulls.data();
+  c_r2.phys_rows = kN;
+  c_r2.null_count = 60;
+  c_r2.logical_type = ValueType::kInt64;
+  c_r2.phys_type = PhysType::FromLogical(ValueType::kInt64);
+  c_r2.encoding = TileEncoding::kRle;
+  c_r2.repr.alignment = alignof(int64_t);
+  c_r2.meta.rle = TileRleMeta{.run_ends = r2_ends.data(),
+                              .run_null_bm = &r2_rnull,
+                              .run_count = 4,
+                              .run_id = NextTileDictId()};
+
+  TileColumnView c_ck;
+  c_ck.data = &ck_val;
+  c_ck.phys_rows = kN;
+  c_ck.logical_type = ValueType::kInt64;
+  c_ck.phys_type = PhysType::FromLogical(ValueType::kInt64);
+  c_ck.encoding = TileEncoding::kConst;
+  c_ck.repr.alignment = alignof(int64_t);
+
+  TileView rle_tile;
+  rle_tile.SetColumns(kN, {c_r1, c_r2, c_ck});
+  ASSERT_TRUE(rle_tile.Valid());
+
+  TileArena flat_arena;
+  TileView flat_tile;
+  ASSERT_SUCCESS(rle_tile.CompactInto(flat_arena, &flat_tile,
+                                      /*copy_strings=*/true,
+                                      /*preserve_dict=*/false));
+
+  using enum BinaryOperation;
+  const std::vector<Expression> preds{
+      // AND: TRUE AND NULL -> NULL (rejected).
+      BinaryExpressionExp(
+          BinaryExpressionExp(ColumnValueExp("r1"), kGreaterThan,
+                              ConstantValueExp(Value(int64_t{10}))),
+          kAnd,
+          BinaryExpressionExp(ColumnValueExp("r2"), kEquals,
+                              ConstantValueExp(Value(int64_t{9})))),
+      // OR: TRUE OR NULL -> TRUE (kept), FALSE OR NULL -> FALSE.
+      BinaryExpressionExp(
+          BinaryExpressionExp(ColumnValueExp("r1"), kGreaterThan,
+                              ConstantValueExp(Value(int64_t{10}))),
+          kOr,
+          BinaryExpressionExp(ColumnValueExp("r2"), kEquals,
+                              ConstantValueExp(Value(int64_t{2})))),
+      // IS NULL / IS NOT NULL.
+      BinaryExpressionExp(
+          UnaryExpressionExp(ColumnValueExp("r1"), UnaryOperation::kIsNull),
+          kOr,
+          UnaryExpressionExp(ColumnValueExp("r2"), UnaryOperation::kIsNull)),
+      // Mixed kRle + kRle + kConst with IS DISTINCT FROM.
+      BinaryExpressionExp(
+          BinaryExpressionExp(ColumnValueExp("r1"), kIsDistinctFrom,
+                              ConstantValueExp(Value(int64_t{5}))),
+          kAnd,
+          BinaryExpressionExp(ColumnValueExp("ck"), kEquals,
+                              ConstantValueExp(Value(int64_t{7})))),
+  };
+
+  for (const bool disable_jit : {false, true}) {
+    const ScopedEnvVar no_jit("TINYLAMB_DISABLE_STAGE_JIT",
+                              disable_jit ? "1" : nullptr);
+    const bool expect_jit =
+        !disable_jit && StageEvalEnabled() && JitInt64Kernels::Available();
+    for (size_t pi = 0; pi < preds.size(); ++pi) {
+      const auto fstage = LambFilterStage::Match(preds[pi], sc);
+      ASSERT_TRUE(fstage.has_value()) << "pi=" << pi;
+      FilterOp rle_op(preds[pi], sc, fstage);
+      FilterOp flat_op(preds[pi], sc, fstage);
+      PipelineContext rle_ctx(nullptr, QueryMemoryGrant{}, 1);
+      PipelineContext flat_ctx(nullptr, QueryMemoryGrant{}, 1);
+      ASSERT_SUCCESS(rle_op.Open(&rle_ctx));
+      ASSERT_SUCCESS(flat_op.Open(&flat_ctx));
+
+      TileArena ra, fa;
+      TileView ro, fo;
+      bool rex = false;
+      bool fex = false;
+      ASSERT_SUCCESS(rle_op.ProcessTile(&rle_ctx, rle_tile, ra, &ro, &rex));
+      ASSERT_SUCCESS(flat_op.ProcessTile(&flat_ctx, flat_tile, fa, &fo, &fex));
+      ASSERT_EQ(ro.Size(), fo.Size())
+          << "pi=" << pi << " nojit=" << disable_jit;
+      for (uint32_t i = 0; i < ro.Size(); ++i) {
+        EXPECT_EQ(ro.RowAt(i), fo.RowAt(i)) << "pi=" << pi << " i=" << i;
+      }
+      if (expect_jit) {
+        EXPECT_GT(rle_ctx.lamb_rle_jit_batches.load(), 0U) << "pi=" << pi;
+        EXPECT_GT(rle_ctx.lamb_encoded_jit_batches.load(), 0U) << "pi=" << pi;
+      } else {
+        EXPECT_EQ(rle_ctx.lamb_encoded_jit_batches.load(), 0U) << "pi=" << pi;
+      }
+    }
+  }
+
+  // Avg run length < 4 (runs of length 2 -> 100 runs) falls back with parity.
+  std::vector<int64_t> short_vals(100);
+  std::vector<uint32_t> short_ends(100);
+  for (uint32_t i = 0; i < 100; ++i) {
+    short_vals[i] = static_cast<int64_t>(i % 7U);
+    short_ends[i] = (i + 1U) * 2U;
+  }
+  TileColumnView c_short = c_r1;
+  c_short.data = short_vals.data();
+  c_short.null_bm = nullptr;
+  c_short.null_count = 0;
+  c_short.meta.rle = TileRleMeta{.run_ends = short_ends.data(),
+                                 .run_null_bm = nullptr,
+                                 .run_count = 100,
+                                 .run_id = NextTileDictId()};
+  TileView short_tile;
+  short_tile.SetColumns(kN, {c_short, c_r2, c_ck});
+  ASSERT_TRUE(short_tile.Valid());
+  const Expression spred =
+      BinaryExpressionExp(ColumnValueExp("r1"), kGreaterThanEquals,
+                          ConstantValueExp(Value(int64_t{4})));
+  FilterOp sop(spred, sc, LambFilterStage::Match(spred, sc));
+  PipelineContext sctx(nullptr, QueryMemoryGrant{}, 1);
+  ASSERT_SUCCESS(sop.Open(&sctx));
+  TileArena sa;
+  TileView so;
+  bool sex = false;
+  ASSERT_SUCCESS(sop.ProcessTile(&sctx, short_tile, sa, &so, &sex));
+  size_t exp_short = 0;
+  for (uint32_t i = 0; i < kN; ++i) {
+    if (((i / 2U) % 7U) >= 4U) ++exp_short;
+  }
+  EXPECT_EQ(so.Size(), exp_short);
+}
+
+TEST(PipelineP3aTest, C10RunAlignedPredicateFiresOnReopenedTlcsSql) {
+  const ScopedEnvVar eager_jit("TINYLAMB_JIT_THRESHOLD_ROWS", "64");
+  const ScopedEnvVar eager_early("TINYLAMB_JIT_EARLY_PROMOTION_ROWS", "64");
+  const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
+  const std::string prefix = "p3a_c10_sql_" + RandomString();
+  auto run_sql = [](Database& db, TransactionContext& tx,
+                    const std::string& sql) -> StatusOr<std::vector<Row>> {
+    SqlEngine eng(db);
+    ASSIGN_OR_RETURN(Executor, exec, eng.Prepare(tx, sql));
+    std::vector<Row> out;
+    Row row;
+    RowPosition pos;
+    while (exec->Next(&row, &pos)) out.push_back(std::move(row));
+    RETURN_IF_FAIL(exec->GetStatus());
+    return out;
+  };
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(prefix));
+    TransactionContext tx = db->BeginContext();
+    ASSERT_SUCCESS(run_sql(*db, tx,
+                           "CREATE TABLE rle_t(rle_grp INT64, rle_flag INT64, "
+                           "v INT64);")
+                       .GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(tx, "rle_t"));
+    for (int64_t i = 0; i < 32768; ++i) {
+      const Value g =
+          (i >= 5000 && i < 5250) ? Value() : Value((i / 250) % 200);
+      const Value f = (i >= 5100 && i < 5300) ? Value() : Value((i / 125) % 4);
+      ASSERT_SUCCESS(
+          tbl.Insert(tx.txn_, Row({g, f, Value(i % 17)})).GetStatus());
+    }
+    ASSERT_SUCCESS(tx.PreCommit());
+    TransactionContext ctx_compact = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(ctx_compact, "rle_t"));
+    ASSERT_SUCCESS(ctx_compact.PreCommit());
+  }
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(prefix));
+  const ScopeExit cleanup([&]() { db->DeleteAll(); });
+  for (const char* q : {
+           "SELECT COUNT(*), SUM(v) FROM rle_t WHERE rle_grp >= 10 AND "
+           "rle_grp < 120 AND rle_flag = 1",
+           "SELECT COUNT(*), SUM(v) FROM rle_t WHERE rle_grp >= 10 AND "
+           "rle_grp < 120 AND rle_flag IN (1, 2)",
+       }) {
+    TransactionContext ro = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, got,
+                          run_sql(*db, ro, std::string(q) + ";"));
+    ASSIGN_OR_ASSERT_FAIL(
+        std::vector<Row>, ex,
+        run_sql(*db, ro, std::string("EXPLAIN ANALYZE ") + q + ";"));
+    const ScopedEnvVar no_stage("TINYLAMB_DISABLE_STAGE_JIT", "1");
+    ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, ref,
+                          run_sql(*db, ro, std::string(q) + ";"));
+    EXPECT_EQ(ro.Abort(), Status::kSuccess);
+    EXPECT_EQ(got, ref) << q;
+    std::string explain;
+    for (const Row& r : ex) explain += std::string(r[0].AsStringView()) + "\n";
+    if (StageEvalEnabled() && JitInt64Kernels::Available()) {
+      EXPECT_NE(explain.find("c10_run_aligned_batches="), std::string::npos)
+          << q << "\n"
+          << explain;
+    }
+  }
+}
+
+TEST(PipelineP3aTest, CompactAggTrimsUnusedSumReservationsUnder8TPressure) {
+  std::vector<Column> cols = {Column("k1", ValueType::kInt64),
+                              Column("k2", ValueType::kInt64)};
+  std::vector<Expression> aggs;
+  for (int i = 0; i < 7; ++i) {
+    const std::string name = "v" + std::to_string(i);
+    cols.emplace_back(name, ValueType::kDouble);
+    aggs.push_back(
+        AggregateExpressionExp(AggregationType::kSum, ColumnValueExp(name)));
+  }
+  const Schema schema("t", std::move(cols));
+  constexpr size_t kWorkers = 8;
+  constexpr int64_t kGroupsPerWorker = 2000;
+  // 8 * 2000 * 7 * 72 B = 8.06 MB phantom SumStorage, exceeding the 6 MB grant
+  // even though live inline state is only ~1.8 MB when only 1% promote.
+  QueryMemoryCoordinator coordinator(nullptr);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        coordinator.AcquireGrant(6U << 20));
+  PipelineContext ctx(nullptr, std::move(grant), kWorkers);
+  OocGroupAggSink sink(schema, {ColumnValueExp("k1"), ColumnValueExp("k2")},
+                       aggs, schema);
+  ASSERT_SUCCESS(sink.Init(&ctx, kWorkers));
+  ASSERT_EQ(sink.WorkerCount(), kWorkers);
+  for (size_t w = 0; w < kWorkers; ++w) {
+    DataChunk input(schema);
+    for (int64_t g = 0; g < kGroupsPerWorker; ++g) {
+      std::vector<Value> vals(9, Value());
+      vals[0] = Value(g / 20);
+      vals[1] = Value(g % 20);
+      vals[2 + (g % 7)] = Value(1.0);
+      input.Append(Row(vals));
+      if (g % 100 == 0) {
+        vals[2 + (g % 7)] = Value(1e20);
+        input.Append(Row(vals));
+        vals[2 + (g % 7)] = Value(-1e20);
+        input.Append(Row(vals));
+      }
+      if (input.Size() >= 1000 || g + 1 == kGroupsPerWorker) {
+        ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, w, input));
+        input.Reset(schema, 1024);
+      }
+    }
+  }
+  ASSERT_SUCCESS(sink.Combine(&ctx));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, source,
+                        sink.Finalize(&ctx));
+  EXPECT_EQ(ctx.spill_store.Stats().bytes_written, 0U);
+  ASSERT_SUCCESS(source->Open(&ctx));
+  TileArena arena = MakePipelineWireArena();
+  size_t seen = 0;
+  for (;;) {
+    TileView res;
+    ASSIGN_OR_ASSERT_FAIL(bool, got, source->NextTile(&ctx, arena, &res, 256));
+    if (!got) break;
+    seen += res.Size();
+    arena.Reset();
+  }
+  EXPECT_EQ(seen, static_cast<size_t>(kGroupsPerWorker));
+  EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
 }
 
 }  // namespace

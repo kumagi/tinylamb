@@ -951,6 +951,54 @@ TEST(StageOptTest, L3RofAllSixCutsAndOneShotIdempotence) {
   }
 }
 
+TEST(StageOptTest, L5aRegionTileRowsFollowLiveColumnWidth) {
+  // Folds `cols` inputs into `roots` outputs, reading every input.
+  auto make_proj = [](uint32_t cols, uint32_t roots, VT type) {
+    LambScalar p;
+    for (uint32_t c = 0; c < cols; ++c)
+      p.code.push_back({Kind::kInput, c, 0, {}, type});
+    for (uint32_t r = 0; r < roots; ++r) {
+      uint32_t acc = r % cols;
+      auto add = [&](uint32_t c) {
+        p.code.push_back({Kind::kBinary, acc, c, Op::kAdd, VT::kInt64});
+        acc = static_cast<uint32_t>(p.code.size() - 1U);
+      };
+      add((r + 1U) % cols);
+      for (uint32_t c = r + roots; c < cols; c += roots) add(c);
+      p.outputs.push_back(acc);
+    }
+    p.SyncSlotCounts();
+    return p;
+  };
+  auto tile_of = [](const LambScalar& proj, const StagePlanOptions& options) {
+    const LambScalar* frames[] = {&proj};
+    auto sp = StageProgram::Build(nullptr, frames);
+    PlanStageRegions(sp, frames, options);
+    EXPECT_TRUE(sp.Valid());
+    EXPECT_EQ(sp.regions.size(), 1U);
+    return sp.regions[0].tile_rows;
+  };
+  const LambScalar narrow = make_proj(2, 1, VT::kInt64);
+  const LambScalar wide = make_proj(40, 1, VT::kInt64);
+  const LambScalar multi_narrow = make_proj(2, 5, VT::kInt64);
+  const LambScalar multi_wide = make_proj(16, 8, VT::kInt64);
+  ASSERT_TRUE(wide.Valid());
+  ASSERT_TRUE(multi_wide.Valid());
+
+  // (2 + 1) * 9 B: 1024 rows fit half of L2. (40 + 1) * 9 B = 369 B: 355 rows
+  // do, so the tile shrinks to 256.
+  EXPECT_EQ(tile_of(narrow, {}), 1024U);
+  EXPECT_EQ(tile_of(wide, {}), 256U);
+  // Vertically sliced multi-root regions stay within half of L1 instead:
+  // 7 * 9 B gives 256 rows, 24 * 9 B gives 64.
+  EXPECT_EQ(tile_of(multi_narrow, {}), 256U);
+  EXPECT_EQ(tile_of(multi_wide, {}), 64U);
+  // An explicit width, a smaller L2, and a memory grant still apply.
+  EXPECT_EQ(tile_of(wide, {.bytes_per_row = 16}), 1024U);
+  EXPECT_EQ(tile_of(wide, {.l2_per_core_bytes = size_t{64} << 10}), 64U);
+  EXPECT_EQ(tile_of(narrow, {.grant_bytes = size_t{16} << 10}), 256U);
+}
+
 TEST(StageOptTest, L5aCacheAwareTileSizingAndK5bClamp) {
   static_assert(ExactF64Sum::Layout::carry == 1024U);
 
@@ -3090,8 +3138,9 @@ TEST(StageOptTest, E15ScalarAlgebraAndE16LcaHoistAndC13ShapeClass) {
       {},
       {std::bit_cast<int64_t>(1.0), std::bit_cast<int64_t>(2.0)},
   };
-  // E16: hoist pure `~x` across sibling kIsTrue/kIsNotTrue masks, but do NOT
-  // hoist fallible `x + 1`.
+  // E16: hoist pure `~x` across sibling kIsTrue/kIsNotTrue masks. Fallible
+  // `x + 1` moves too, because the two arms of an error-free condition
+  // partition their parent mask (see E16MaskUnionNeverWidensFallibleDomain).
   LambScalar hoist_pure{
       {{Kind::kInput, 0},  // 0: x
        {Kind::kImm, 0},    // 1: 0
@@ -3106,7 +3155,7 @@ TEST(StageOptTest, E15ScalarAlgebraAndE16LcaHoistAndC13ShapeClass) {
       {5, 6},
       {0},
   };
-  LambScalar no_hoist_add{
+  LambScalar union_add{
       {{Kind::kInput, 0},
        {Kind::kImm, 0},
        {Kind::kImm, 1},
@@ -3129,7 +3178,7 @@ TEST(StageOptTest, E15ScalarAlgebraAndE16LcaHoistAndC13ShapeClass) {
   (void)LowerLambScalarForExec(id_chain);
   (void)LowerLambScalarForExec(dbl_chain);
   (void)LowerLambScalarForExec(hoist_pure);
-  (void)LowerLambScalarForExec(no_hoist_add);
+  (void)LowerLambScalarForExec(union_add);
 
   ASSERT_TRUE(same_sign.Valid());
   ASSERT_EQ(same_sign.code.size(), 3U);
@@ -3152,12 +3201,12 @@ TEST(StageOptTest, E15ScalarAlgebraAndE16LcaHoistAndC13ShapeClass) {
     }
   }
   EXPECT_EQ(bnot_count, 1U);
-  ASSERT_TRUE(no_hoist_add.Valid());
+  ASSERT_TRUE(union_add.Valid());
   size_t add_count = 0;
-  for (const auto& inst : no_hoist_add.code) {
+  for (const auto& inst : union_add.code) {
     if (inst.kind == Kind::kBinary && inst.op == Op::kAdd) ++add_count;
   }
-  EXPECT_EQ(add_count, 2U);
+  EXPECT_EQ(add_count, 1U);
 
   EXPECT_EQ(ClassifyDivMagic(uint64_t{LambScalar::kDerivedErrSql}
                              << LambScalar::kDivMagicErrShift),
@@ -3176,6 +3225,133 @@ TEST(StageOptTest, E15ScalarAlgebraAndE16LcaHoistAndC13ShapeClass) {
   EXPECT_EQ(ClassifySliceLen(12), SliceLenClass::kInline5To12);
   EXPECT_EQ(ClassifySliceLen(16), SliceLenClass::kShort13To16);
   EXPECT_EQ(ClassifySliceLen(17), SliceLenClass::kLong);
+}
+
+TEST(StageOptTest, E16MaskUnionNeverWidensFallibleDomain) {
+  using MO = LambScalar::MaskOp;
+  const auto count_op = [](const LambScalar& p, Op op) {
+    return std::ranges::count_if(p.code, [op](const Inst& inst) {
+      return inst.kind == Kind::kBinary && inst.op == op;
+    });
+  };
+  // CASE WHEN x > 0 THEN <arm> WHEN y > 0 THEN <arm> ELSE <last> END where
+  // <arm> = x * 3 (fallible) or ~x (total), each with its own copies of
+  // the leaves under the arm's mask.
+  const auto make_case = [](bool arm_mul, bool last_same) {
+    LambScalar p{
+        {{Kind::kInput, 0},                        // 0: x
+         {Kind::kImm, 0},                          // 1: 0
+         {Kind::kBinary, 0, 1, Op::kGreaterThan},  // 2: x > 0
+         Inst::MakeMask(MO::kIsTrue, 2),           // 3 -> mask 4
+         Inst::MakeMask(MO::kIsNotTrue, 2),        // 4 -> mask 5
+         {Kind::kInput, 1},                        // 5: y @5
+         {Kind::kBinary, 5, 1, Op::kGreaterThan},  // 6: y > 0 @5
+         Inst::MakeMask(MO::kIsTrue, 6),           // 7 -> mask 8
+         Inst::MakeMask(MO::kIsNotTrue, 6),        // 8 -> mask 9
+         {Kind::kInput, 0},                        // 9: x @4
+         {Kind::kImm, 1},                          // 10 @4
+         {Kind::kBinary, 9, 10, Op::kMultiply},    // 11 @4
+         {Kind::kInput, 0},                        // 12: x @8
+         {Kind::kImm, 1},                          // 13 @8
+         {Kind::kBinary, 12, 13, Op::kMultiply},   // 14 @8
+         {Kind::kInput, 0},                        // 15: x @9
+         {Kind::kImm, 1},                          // 16 @9
+         {Kind::kBinary, 15, 16, Op::kMultiply},   // 17 @9
+         {Kind::kSelect, 6, 0},                    // 18 @5
+         {Kind::kSelect, 2, 2}},                   // 19
+        {},
+        {0, 0, 0, 0, 0, 5, 5, 5, 5, 4, 4, 4, 8, 8, 8, 9, 9, 9, 5, 0},
+        {14, 17, 11, 18},
+        {0, 3},
+    };
+    if (!arm_mul) {
+      for (const uint32_t id : {11U, 14U}) {
+        p.code[id] = {Kind::kUnary, id - 2U,    0,
+                      {},           VT::kInt64, Unary::kBitwiseNot};
+      }
+    }
+    if (!last_same) p.code[17].op = Op::kSubtract;
+    return p;
+  };
+  LambScalar covered = make_case(/*arm_mul=*/true, /*last_same=*/true);
+  LambScalar partial = make_case(/*arm_mul=*/true, /*last_same=*/false);
+  LambScalar total = make_case(/*arm_mul=*/false, /*last_same=*/false);
+  ASSERT_TRUE(covered.Valid());
+  ASSERT_TRUE(partial.Valid());
+  ASSERT_TRUE(total.Valid());
+
+  const auto covered_stats = LowerLambScalarForExec(covered);
+  const auto partial_stats = LowerLambScalarForExec(partial);
+  const auto total_stats = LowerLambScalarForExec(total);
+
+  // All three arms: the nested ELSE chain covers every row, so one checked
+  // multiply remains, at the root.
+  ASSERT_TRUE(covered.Valid());
+  EXPECT_EQ(covered_stats.masks_hoisted, 3U);
+  EXPECT_EQ(count_op(covered, Op::kMultiply), 1);
+  // Two of three arms: rows reaching the last arm would observe a new
+  // overflow, so both copies stay in place.
+  ASSERT_TRUE(partial.Valid());
+  EXPECT_EQ(partial_stats.masks_hoisted, 0U);
+  EXPECT_EQ(count_op(partial, Op::kMultiply), 2);
+  // The same shape with a strictly total arm may widen to the common ancestor.
+  ASSERT_TRUE(total.Valid());
+  EXPECT_EQ(total_stats.masks_hoisted, 2U);
+  EXPECT_EQ(std::ranges::count(total.code, Kind::kUnary, &Inst::kind), 1);
+
+  // Guarded hoisting with ZoneMap [0, 1000] lifts `x * 3` across partial arms.
+  ZoneMap zm;
+  zm.AddIntRange(0, 1000, 64);
+  const std::array<Guard<const ZoneMap*>, 2> zms{
+      Guard<const ZoneMap*>{&zm}, Guard<const ZoneMap*>{nullptr}};
+  const StageInputGuards guards{.zone_maps = zms};
+  LambScalar guarded = make_case(/*arm_mul=*/true, /*last_same=*/false);
+  const auto guarded_stats = LowerLambScalarForExec(guarded, {}, &guards);
+
+  ASSERT_TRUE(guarded.Valid());
+  EXPECT_EQ(guarded_stats.masks_hoisted, 2U);
+  EXPECT_EQ(count_op(guarded, Op::kMultiply), 1);
+
+  // CASE WHEN x < 100 THEN (x + 1) * 3 WHEN x > 400 THEN (x + 1) * 3 ELSE 0:
+  // the uncovered ELSE mask satisfies 100 <= x <= 400 (or NULL), so both `+ 1`
+  // and `* 3` are overflow-free there and hoist to the root without guards.
+  LambScalar bounded_else{
+      {{Kind::kInput, 0},                          // 0: x
+       {Kind::kImm, 0},                            // 1: 100
+       {Kind::kBinary, 0, 1, Op::kLessThan},       // 2: x < 100
+       Inst::MakeMask(MO::kIsTrue, 2),             // 3 -> mask 4
+       Inst::MakeMask(MO::kIsNotTrue, 2),          // 4 -> mask 5
+       {Kind::kInput, 0},                          // 5: x @4
+       {Kind::kImm, 1},                            // 6: 1 @4
+       {Kind::kBinary, 5, 6, Op::kAdd},            // 7: x + 1 @4
+       {Kind::kImm, 2},                            // 8: 3 @4
+       {Kind::kBinary, 7, 8, Op::kMultiply},       // 9: (x + 1) * 3 @4
+       {Kind::kInput, 0},                          // 10: x @5
+       {Kind::kImm, 3},                            // 11: 400 @5
+       {Kind::kBinary, 10, 11, Op::kGreaterThan},  // 12: x > 400 @5
+       Inst::MakeMask(MO::kIsTrue, 12),            // 13 -> mask 14
+       Inst::MakeMask(MO::kIsNotTrue, 12),         // 14 -> mask 15
+       {Kind::kInput, 0},                          // 15: x @14
+       {Kind::kImm, 1},                            // 16: 1 @14
+       {Kind::kBinary, 15, 16, Op::kAdd},          // 17: x + 1 @14
+       {Kind::kImm, 2},                            // 18: 3 @14
+       {Kind::kBinary, 17, 18, Op::kMultiply},     // 19: (x + 1) * 3 @14
+       {Kind::kImm, 4},                            // 20: 0 @15
+       {Kind::kSelect, 12, 0},                     // 21 @5
+       {Kind::kSelect, 2, 2}},                     // 22
+      {},
+      {0, 0, 0, 0,  0,  4,  4,  4,  4,  4, 5, 5,
+       5, 5, 5, 14, 14, 14, 14, 14, 15, 5, 0},
+      {19, 20, 9, 21},
+      {100, 1, 3, 400, 0},
+  };
+  ASSERT_TRUE(bounded_else.Valid());
+  const auto be_stats = LowerLambScalarForExec(bounded_else);
+
+  ASSERT_TRUE(bounded_else.Valid());
+  EXPECT_EQ(be_stats.masks_hoisted, 4U);
+  EXPECT_EQ(count_op(bounded_else, Op::kAdd), 1);
+  EXPECT_EQ(count_op(bounded_else, Op::kMultiply), 1);
 }
 
 TEST(StageOptTest, DivMagicSlotHashConsMergesEqualGroupAndKeepsMixedPinned) {
@@ -3253,6 +3429,521 @@ TEST(StageOptTest, DI07DictFunctorWidensTo256) {
   EXPECT_TRUE(f200.eligible);
   EXPECT_TRUE(f200.u256_bitset_pred);
   EXPECT_FALSE(f257.eligible);
+}
+
+TEST(StageOptTest, B1ShapeClassClassifiersCoverAllBuckets) {
+  constexpr uint64_t kExactW1 = 0ULL;
+  constexpr uint64_t kPrefixW1 = 0ULL;
+  constexpr uint64_t kSuffixW1 = 1ULL << 2U;
+  constexpr uint64_t kContainsW1 = 2ULL << 2U;
+  constexpr uint64_t kAffixW1 = 3ULL << 2U;
+  constexpr uint64_t kInvalidW1 = 1ULL;
+
+  const LikeShape exact = ClassifyLikeDesc(5, kExactW1, 5);
+  const LikeShape prefix = ClassifyLikeDesc(5, kPrefixW1, 6);
+  const LikeShape suffix = ClassifyLikeDesc(4, kSuffixW1, 5);
+  const LikeShape contains = ClassifyLikeDesc(5, kContainsW1, 7);
+  const LikeShape affix = ClassifyLikeDesc(3, kAffixW1, 8);
+  const LikeShape general = ClassifyLikeDesc(UINT64_MAX, 0, 8);
+  const LikeShape invalid = ClassifyLikeDesc(5, kInvalidW1, 5);
+
+  EXPECT_EQ(exact, LikeShape::kExact);
+  EXPECT_EQ(prefix, LikeShape::kPrefix);
+  EXPECT_EQ(suffix, LikeShape::kSuffix);
+  EXPECT_EQ(contains, LikeShape::kContains);
+  EXPECT_EQ(affix, LikeShape::kAffix);
+  EXPECT_EQ(general, LikeShape::kGeneral);
+  EXPECT_EQ(invalid, LikeShape::kInvalid);
+
+  EXPECT_EQ(ClassifyInTier(1, false, true), InTier::kInline1To8);
+  EXPECT_EQ(ClassifyInTier(2, false, true), InTier::kMask64);
+  EXPECT_EQ(ClassifyInTier(3, false, true), InTier::kBitset);
+  EXPECT_EQ(ClassifyInTier(4, false, true), InTier::kHash);
+  EXPECT_EQ(ClassifyInTier(5, true, true), InTier::kSmallStr);
+  EXPECT_EQ(ClassifyInTier(4, true, true), InTier::kReplay);
+  EXPECT_EQ(ClassifyInTier(1, false, false), InTier::kReplay);
+
+  EXPECT_EQ(ClassifyDecScale(0), DecScaleClass::kZero);
+  EXPECT_EQ(ClassifyDecScale(2), DecScaleClass::kSmall1To2);
+  EXPECT_EQ(ClassifyDecScale(6), DecScaleClass::kMid3To6);
+  EXPECT_EQ(ClassifyDecScale(18), DecScaleClass::kHigh7To18);
+  EXPECT_EQ(ClassifyDecScale(19), DecScaleClass::kWide);
+}
+
+TEST(StageOptTest, B3ParameterizedC14WpGuardOverFrameSlots) {
+  // 1) qty * $0 + $1 (frame slots instead of kImm).
+  const LambScalar affine_slot{
+      {{Kind::kInput, 0},
+       {Kind::kFrameSlot, 0, 0, {}, VT::kInt64},
+       {Kind::kBinary, 0, 1, Op::kMultiply},
+       {Kind::kFrameSlot, 1, 1, {}, VT::kInt64},
+       {Kind::kBinary, 2, 3, Op::kAdd}},
+  };
+  // 2) price * ($0 - disc) (DOUBLE frame slot).
+  const LambScalar fp_slot{
+      {{Kind::kInput, 0, 0, {}, VT::kDouble},
+       {Kind::kFrameSlot, 0, 0, {}, VT::kDouble},
+       {Kind::kInput, 1, 0, {}, VT::kDouble},
+       {Kind::kBinary, 1, 2, Op::kSubtract, VT::kDouble},
+       {Kind::kBinary, 0, 3, Op::kMultiply, VT::kDouble}},
+  };
+  // 3) MOD(qty, $0) (divisor frame slot).
+  const LambScalar mod_slot{
+      {{Kind::kInput, 0},
+       {Kind::kFrameSlot, 0, 0, {}, VT::kInt64},
+       {Kind::kBinary, 0, 1, Op::kModulo}},
+  };
+  // 4) x << $0 (frame-slot-only shift guard).
+  const LambScalar shl_slot{
+      {{Kind::kInput, 0},
+       {Kind::kFrameSlot, 0, 0, {}, VT::kInt64},
+       {Kind::kBinary, 0, 1, Op::kShiftLeft}},
+  };
+  // 5) price * qty_dbl (two kInput DOUBLE slots -> kDblMulSlots).
+  const LambScalar dbl_mul_slots{
+      {{Kind::kInput, 0, 0, {}, VT::kDouble},
+       {Kind::kInput, 1, 0, {}, VT::kDouble},
+       {Kind::kBinary, 0, 1, Op::kMultiply, VT::kDouble}},
+  };
+  ASSERT_TRUE(affine_slot.Valid());
+  ASSERT_TRUE(fp_slot.Valid());
+  ASSERT_TRUE(mod_slot.Valid());
+  ASSERT_TRUE(shl_slot.Valid());
+  ASSERT_TRUE(dbl_mul_slots.Valid());
+
+  ZoneMap zm_qty_ok, zm_qty_big, zm_qty_min;
+  zm_qty_ok.AddIntRange(1, 50, 10);
+  zm_qty_big.AddIntRange(1, std::numeric_limits<int64_t>::max() / 2, 10);
+  zm_qty_min.AddIntRange(std::numeric_limits<int64_t>::min(), 10, 10);
+  ZoneMap zm_price, zm_disc, zm_huge, zm_nan;
+  zm_price.AddDoubleRange(1.0, 1000.0, true, false, 10);
+  zm_disc.AddDoubleRange(0.0, 0.1, true, false, 10);
+  zm_huge.AddDoubleRange(1e200, 1e201, true, false, 10);
+  zm_nan.AddDoubleRange(1.0, 2.0, true, true, 10);
+
+  const auto wp_aff = ComputeStageWpGuard(affine_slot);
+  const auto wp_fp = ComputeStageWpGuard(fp_slot);
+  const auto wp_mod = ComputeStageWpGuard(mod_slot);
+  const auto wp_shl = ComputeStageWpGuard(shl_slot);
+  const auto wp_dmul = ComputeStageWpGuard(dbl_mul_slots);
+
+  const Guard<const ZoneMap*> g_qty_ok[] = {Guard<const ZoneMap*>{&zm_qty_ok}};
+  const Guard<const ZoneMap*> g_qty_big[] = {
+      Guard<const ZoneMap*>{&zm_qty_big}};
+  const Guard<const ZoneMap*> g_qty_min[] = {
+      Guard<const ZoneMap*>{&zm_qty_min}};
+  const Guard<const ZoneMap*> g_fp_ok[] = {Guard<const ZoneMap*>{&zm_price},
+                                           Guard<const ZoneMap*>{&zm_disc}};
+  const Guard<const ZoneMap*> g_fp_nan[] = {Guard<const ZoneMap*>{&zm_price},
+                                            Guard<const ZoneMap*>{&zm_nan}};
+  const Guard<const ZoneMap*> g_dmul_ok[] = {Guard<const ZoneMap*>{&zm_huge},
+                                             Guard<const ZoneMap*>{&zm_disc}};
+  const Guard<const ZoneMap*> g_dmul_ovf[] = {Guard<const ZoneMap*>{&zm_huge},
+                                              Guard<const ZoneMap*>{&zm_huge}};
+  const int64_t aff_lits_ok[] = {2, 1};
+  const int64_t aff_lits_ovf[] = {10, 1};
+  const int64_t fp_one[] = {std::bit_cast<int64_t>(1.0)};
+  const int64_t fp_inf[] = {
+      std::bit_cast<int64_t>(std::numeric_limits<double>::infinity())};
+  const int64_t div_ok[] = {8};
+  const int64_t div_zero[] = {0};
+  const int64_t div_neg1[] = {-1};
+  const int64_t sh_ok[] = {3};
+  const int64_t sh_bad[] = {64};
+
+  EXPECT_TRUE(wp_aff.covers_all_checks);
+  EXPECT_TRUE(wp_aff.SatisfiedBy(
+      {.zone_maps = g_qty_ok, .frame_literals = aff_lits_ok}));
+  EXPECT_FALSE(wp_aff.SatisfiedBy({.zone_maps = g_qty_ok}));
+  EXPECT_FALSE(wp_aff.SatisfiedBy(
+      {.zone_maps = g_qty_big, .frame_literals = aff_lits_ovf}));
+
+  EXPECT_TRUE(wp_fp.covers_all_checks);
+  EXPECT_TRUE(
+      wp_fp.SatisfiedBy({.zone_maps = g_fp_ok, .frame_literals = fp_one}));
+  EXPECT_FALSE(
+      wp_fp.SatisfiedBy({.zone_maps = g_fp_nan, .frame_literals = fp_one}));
+  EXPECT_FALSE(
+      wp_fp.SatisfiedBy({.zone_maps = g_fp_ok, .frame_literals = fp_inf}));
+
+  EXPECT_TRUE(wp_mod.covers_all_checks);
+  EXPECT_TRUE(
+      wp_mod.SatisfiedBy({.zone_maps = g_qty_ok, .frame_literals = div_ok}));
+  EXPECT_FALSE(
+      wp_mod.SatisfiedBy({.zone_maps = g_qty_ok, .frame_literals = div_zero}));
+  EXPECT_FALSE(
+      wp_mod.SatisfiedBy({.zone_maps = g_qty_min, .frame_literals = div_neg1}));
+  EXPECT_TRUE(
+      wp_mod.SatisfiedBy({.zone_maps = g_qty_ok, .frame_literals = div_neg1}));
+
+  EXPECT_TRUE(wp_shl.covers_all_checks);
+  EXPECT_TRUE(wp_shl.slots.empty());
+  EXPECT_TRUE(wp_shl.SatisfiedBy({.frame_literals = sh_ok}));
+  EXPECT_FALSE(wp_shl.SatisfiedBy({.frame_literals = sh_bad}));
+
+  EXPECT_TRUE(wp_dmul.covers_all_checks);
+  EXPECT_TRUE(wp_dmul.SatisfiedBy({.zone_maps = g_dmul_ok}));
+  EXPECT_FALSE(wp_dmul.SatisfiedBy({.zone_maps = g_dmul_ovf}));
+
+  const auto opt_aff = AnalyzeLambScalar(
+      affine_slot, {}, {.zone_maps = g_qty_ok, .frame_literals = aff_lits_ok});
+  EXPECT_TRUE(opt_aff.all_unchecked);
+  EXPECT_EQ(opt_aff.facts[2].unchecked, FactStrength::kGuarded);
+  EXPECT_EQ(opt_aff.facts[4].unchecked, FactStrength::kGuarded);
+
+  const auto opt_fp = AnalyzeLambScalar(
+      fp_slot, {}, {.zone_maps = g_fp_ok, .frame_literals = fp_one});
+  EXPECT_TRUE(opt_fp.all_unchecked);
+  EXPECT_EQ(opt_fp.facts[3].unchecked, FactStrength::kGuarded);
+  EXPECT_EQ(opt_fp.facts[4].unchecked, FactStrength::kGuarded);
+}
+
+TEST(StageOptTest, StageProgramLoopFusableOpsAndBuildReduce) {
+  using OK = StageProgram::OpKind;
+  using BM = StageProgram::BarrierMode;
+
+  const LambScalar filt({{Kind::kInput, 0},
+                         {Kind::kImm, 0},
+                         {Kind::kBinary, 0, 1, Op::kGreaterThan}},
+                        {}, {}, {}, {0});
+  const LambScalar proj(
+      {{Kind::kInput, 0}, {Kind::kImm, 0}, {Kind::kBinary, 0, 1, Op::kAdd}}, {},
+      {}, {}, {1});
+  const LambScalar* projs[] = {&proj};
+  const size_t in_cols[] = {0, 1};
+  const uint32_t agg_exprs[] = {0U, UINT32_MAX};
+
+  const StageProgram ungrouped = StageProgram::BuildReduce(
+      &filt, projs, agg_exprs, /*grouped=*/false, in_cols);
+  const StageProgram grouped = StageProgram::BuildReduce(
+      &filt, projs, agg_exprs, /*grouped=*/true, in_cols, /*key_count=*/2);
+
+  StageProgram with_mask_compact = StageProgram::Build(&filt, projs, in_cols);
+  auto barrier = with_mask_compact.ops.back();
+  with_mask_compact.ops.pop_back();
+  with_mask_compact.ops.push_back(StageProgram::Op{
+      .kind = OK::kMaskOp,
+      .domain_in = 1,
+      .domain_out = 1,
+      .aux = static_cast<uint32_t>(StageProgram::MaskSubOp::kAnd),
+  });
+  with_mask_compact.ops.push_back(StageProgram::Op{
+      .kind = OK::kCompact,
+      .domain_in = 1,
+      .domain_out = 1,
+  });
+  with_mask_compact.ops.push_back(StageProgram::Op{
+      .kind = OK::kOutStore,
+      .domain_in = 1,
+      .domain_out = 1,
+      .scalar_id = 0,
+  });
+  with_mask_compact.ops.push_back(barrier);
+
+  StageProgram call_row_per_lane = StageProgram::Build(nullptr, projs, in_cols);
+  call_row_per_lane.ops.pop_back();
+  call_row_per_lane.ops.push_back(StageProgram::Op{
+      .kind = OK::kCallRow,
+      .domain_in = 0,
+      .domain_out = 0,
+      .scalar_id = 0,
+      .aux = 1,
+  });
+  call_row_per_lane.ops.push_back(StageProgram::Op{
+      .kind = OK::kErrorBarrier,
+      .domain_in = 0,
+      .domain_out = 0,
+      .aux = static_cast<uint32_t>(BM::kPerLane),
+  });
+
+  StageProgram call_row_post_loop = call_row_per_lane;
+  call_row_post_loop.ops.back().aux = static_cast<uint32_t>(BM::kPostLoop);
+
+  StageProgram bad_key_order = grouped;
+  for (auto& op : bad_key_order.ops) {
+    if (op.kind == OK::kKeyPack) {
+      op.kind = OK::kHash;
+    } else if (op.kind == OK::kHtUpsertHit) {
+      op.kind = OK::kKeyPack;
+      break;
+    }
+  }
+
+  EXPECT_TRUE(StageProgram::IsLoopFusable(OK::kMaskOp));
+  EXPECT_TRUE(StageProgram::IsLoopFusable(OK::kCompact));
+  EXPECT_TRUE(StageProgram::IsLoopFusable(OK::kKeyPack));
+  EXPECT_TRUE(StageProgram::IsLoopFusable(OK::kHash));
+  EXPECT_TRUE(StageProgram::IsLoopFusable(OK::kHtUpsertHit));
+  EXPECT_TRUE(StageProgram::IsLoopFusable(OK::kAggUpdate));
+  EXPECT_TRUE(StageProgram::IsLoopFusable(OK::kCallRow));
+  EXPECT_FALSE(StageProgram::IsLoopFusable(OK::kDomainExpand));
+  EXPECT_FALSE(StageProgram::IsLoopFusable(OK::kGuardAssume));
+  EXPECT_FALSE(StageProgram::IsLoopFusable(OK::kSwcScatter));
+
+  EXPECT_TRUE(ungrouped.ValidFor(&filt, projs, /*agg_count=*/2, false));
+  EXPECT_TRUE(grouped.ValidFor(&filt, projs, /*agg_count=*/2, true));
+  EXPECT_NE(grouped.Explain().find(",key=2,hash=1,upsert=1,agg=2,"),
+            std::string::npos)
+      << grouped.Explain();
+  EXPECT_TRUE(with_mask_compact.ValidFor(&filt, projs));
+  EXPECT_NE(with_mask_compact.Explain().find(",compact=1,"), std::string::npos)
+      << with_mask_compact.Explain();
+  EXPECT_TRUE(call_row_per_lane.ValidFor(nullptr, projs));
+  EXPECT_FALSE(call_row_post_loop.ValidFor(nullptr, projs));
+  EXPECT_FALSE(bad_key_order.ValidFor(&filt, projs, /*agg_count=*/2, true));
+}
+
+TEST(StageOptTest, PlanStageRegionsCut3CallEscapeAndCut6L19VerticalSlicing) {
+  using Kind = LambScalar::Kind;
+  using Op = BinaryOperation;
+  using SF = ScalarFunctionId;
+  using VT = ValueType;
+  using Cut = StageProgram::CutReason;
+
+  const LambScalar filter{
+      {{Kind::kInput, 0},
+       {Kind::kImm, 0},
+       {Kind::kBinary, 0, 1, Op::kGreaterThan}},
+      {},
+      {},
+      {},
+      {10},
+  };
+  ASSERT_TRUE(filter.Valid());
+
+  // 4 pure arithmetic roots + 1 opaque REGEXP_CONTAINS root (Q4 shape).
+  LambScalar mixed_proj;
+  mixed_proj.code = {
+      {Kind::kInput, 0, 0, {}, VT::kInt64},
+      {Kind::kInput, 1, 0, {}, VT::kVarChar},
+      {Kind::kFrameSlot, 0, 0, {}, VT::kVarChar},
+      {Kind::kImm, 0, 0, {}, VT::kInt64},
+      {Kind::kBinary, 0, 3, Op::kAdd, VT::kInt64},
+      {Kind::kBinary, 0, 3, Op::kSubtract, VT::kInt64},
+      {Kind::kBinary, 0, 3, Op::kMultiply, VT::kInt64},
+      {Kind::kBinary, 4, 5, Op::kAdd, VT::kInt64},
+      {Kind::kCallBuiltin, 1, 2, {}, VT::kInt64, {}, SF::kRegexpContains, 2},
+  };
+  mixed_proj.outputs = {4, 5, 6, 7, 8};
+  mixed_proj.imm_words = {7};
+  mixed_proj.SyncSlotCounts();
+  ASSERT_TRUE(mixed_proj.Valid());
+
+  const LambScalar* projs[] = {&mixed_proj};
+  const size_t in_cols[] = {0, 1};
+  StageProgram sp = StageProgram::Build(&filter, projs, in_cols);
+  ASSERT_TRUE(sp.Valid());
+  const LambScalar* frames[] = {&filter, &mixed_proj};
+
+  PlanStageRegions(sp, frames);
+
+  ASSERT_TRUE(sp.Valid());
+  ASSERT_EQ(sp.regions.size(), 2U) << sp.ExplainRegions();
+  EXPECT_EQ(sp.regions[0].root_mask, 0b01111ULL);
+  EXPECT_EQ(sp.regions[0].escape_root_mask, 0ULL);
+  EXPECT_EQ(sp.regions[1].entry_cut, Cut::kExternalOrBarrier);
+  EXPECT_EQ(sp.regions[1].root_mask, 0ULL);
+  EXPECT_EQ(sp.regions[1].escape_root_mask, 0b10000ULL);
+
+  // Wide 8-root pure projection triggers Cut 6 L19 vertical slicing
+  // (tile_rows clamped into L1-sized [64, 256]).
+  LambScalar wide_proj;
+  wide_proj.code.push_back({Kind::kInput, 0, 0, {}, VT::kInt64});
+  wide_proj.code.push_back({Kind::kInput, 1, 0, {}, VT::kInt64});
+  for (uint32_t k = 0; k < 8U; ++k) {
+    wide_proj.imm_words.push_back(static_cast<int64_t>(k + 1U));
+    const uint32_t imm_idx = static_cast<uint32_t>(wide_proj.code.size());
+    wide_proj.code.push_back({Kind::kImm, k, 0, {}, VT::kInt64});
+    const uint32_t add_idx = static_cast<uint32_t>(wide_proj.code.size());
+    wide_proj.code.push_back(
+        {Kind::kBinary, k & 1U, imm_idx, Op::kAdd, VT::kInt64});
+    wide_proj.outputs.push_back(add_idx);
+  }
+  wide_proj.SyncSlotCounts();
+  ASSERT_TRUE(wide_proj.Valid());
+
+  const LambScalar* wide_projs[] = {&wide_proj};
+  StageProgram wide_sp = StageProgram::Build(nullptr, wide_projs, in_cols);
+  const LambScalar* wide_frames[] = {&wide_proj};
+
+  PlanStageRegions(wide_sp, wide_frames, {.bytes_per_row = 128U});
+
+  ASSERT_TRUE(wide_sp.Valid());
+  ASSERT_FALSE(wide_sp.regions.empty());
+  EXPECT_GE(wide_sp.regions[0].tile_rows, 64U);
+  EXPECT_LE(wide_sp.regions[0].tile_rows, 256U);
+  EXPECT_EQ(wide_sp.regions[0].tile_rows % 64U, 0U);
+  EXPECT_EQ(wide_sp.regions[0].root_mask, 0xFFULL);
+  EXPECT_EQ(wide_sp.regions[0].escape_root_mask, 0ULL);
+}
+
+TEST(StageOptTest, D1A1TerminalReduceFusionSpanPlanning) {
+  // 1. PlanMaximalFusion: Scan -> Filter -> Map -> Reduce(terminal) fuses into
+  //    one 4-node span, and never fuses Reduce into a downstream Map.
+  const std::vector<FusionNodeDesc> nodes = {
+      {.domain_kind = DomainKind::kBase,
+       .producer = FusionNodeDesc::kNoProducer,
+       .user_count = 1,
+       .scalar_eligible = true},
+      {.domain_kind = DomainKind::kSubset,
+       .producer = 0,
+       .user_count = 1,
+       .scalar_eligible = true},
+      {.domain_kind = DomainKind::kBase,
+       .producer = 1,
+       .user_count = 1,
+       .scalar_eligible = true},
+      {.domain_kind = DomainKind::kGroup,
+       .producer = 2,
+       .user_count = 1,
+       .scalar_eligible = false,
+       .terminal_reduce_sink = true},
+      {.domain_kind = DomainKind::kBase,
+       .producer = 3,
+       .user_count = 0,
+       .scalar_eligible = true},
+  };
+  const auto spans = PlanMaximalFusion(nodes);
+  ASSERT_EQ(spans.size(), 1U);
+  EXPECT_EQ(spans[0], (FusionSpan{0, 3, 4}));
+
+  // 2. A non-terminal kGroup node (e.g. bare Scan -> Reduce without
+  //    terminal_reduce_sink) remains an unfused blocking boundary.
+  const std::vector<FusionNodeDesc> bare = {
+      {.domain_kind = DomainKind::kBase,
+       .producer = FusionNodeDesc::kNoProducer,
+       .user_count = 1,
+       .scalar_eligible = true},
+      {.domain_kind = DomainKind::kGroup,
+       .producer = 0,
+       .user_count = 1,
+       .scalar_eligible = false,
+       .terminal_reduce_sink = false},
+  };
+  EXPECT_TRUE(PlanMaximalFusion(bare).empty());
+}
+
+TEST(StageOptTest, A5MultiConsumerFanoutLiftsSingleUserBarrier) {
+  // Single-use barrier remains fail-closed unless `allow_multi_consumer` is
+  // set.
+  const FusionNodeDesc prod_locked{.domain_kind = DomainKind::kBase,
+                                   .producer = FusionNodeDesc::kNoProducer,
+                                   .user_count = 2,
+                                   .scalar_eligible = true,
+                                   .allow_multi_consumer = false};
+  const FusionNodeDesc cons_filter{.domain_kind = DomainKind::kSubset,
+                                   .producer = 0,
+                                   .user_count = 1,
+                                   .scalar_eligible = true};
+  EXPECT_FALSE(CanFuseStageEdge(prod_locked, cons_filter));
+
+  FusionNodeDesc prod_fanout = prod_locked;
+  prod_fanout.allow_multi_consumer = true;
+  EXPECT_TRUE(CanFuseStageEdge(prod_fanout, cons_filter));
+
+  // Shared producer feeding 2 Filter branches + 1 terminal Reduce sink forms
+  // one FanoutGroup; a region-bearing producer stays excluded.
+  const std::vector<FusionNodeDesc> dag = {
+      {.domain_kind = DomainKind::kBase,
+       .producer = FusionNodeDesc::kNoProducer,
+       .user_count = 3,
+       .scalar_eligible = true,
+       .shared_cte = true,
+       .allow_multi_consumer = true},
+      {.domain_kind = DomainKind::kSubset,
+       .producer = 0,
+       .user_count = 1,
+       .scalar_eligible = true},
+      {.domain_kind = DomainKind::kSubset,
+       .producer = 0,
+       .user_count = 1,
+       .scalar_eligible = true},
+      {.domain_kind = DomainKind::kGroup,
+       .producer = 0,
+       .user_count = 0,
+       .scalar_eligible = false,
+       .terminal_reduce_sink = true},
+      {.domain_kind = DomainKind::kBase,
+       .producer = FusionNodeDesc::kNoProducer,
+       .user_count = 2,
+       .scalar_eligible = true,
+       .has_regions = true,
+       .allow_multi_consumer = true},
+      {.domain_kind = DomainKind::kSubset,
+       .producer = 4,
+       .user_count = 0,
+       .scalar_eligible = true},
+      {.domain_kind = DomainKind::kSubset,
+       .producer = 4,
+       .user_count = 0,
+       .scalar_eligible = true},
+  };
+  const auto groups = PlanMultiConsumerFanout(dag);
+
+  ASSERT_EQ(groups.size(), 1U);
+  EXPECT_EQ(groups[0].producer, 0U);
+  EXPECT_EQ(groups[0].consumers, (std::vector<uint32_t>{1U, 2U, 3U}));
+}
+
+TEST(StageOptTest, P05FrameLiteralPow2ModAndDoubleZoneMapUnchecked) {
+  using Kind = LambScalar::Kind;
+  using Op = BinaryOperation;
+  using VT = ValueType;
+
+  // MOD(g2, 4) with kFrameSlot RHS = 4 and ZoneMap g2 in [0, 63]
+  const LambScalar mod_prog({
+      {Kind::kInput, 0, 0, Op::kAdd, VT::kInt64},
+      {Kind::kFrameSlot, 0, 0, Op::kAdd, VT::kInt64},
+      {Kind::kCallBuiltin,
+       0,
+       1,
+       Op::kAdd,
+       VT::kInt64,
+       {},
+       ScalarFunctionId::kMod,
+       2},
+  });
+  ASSERT_TRUE(mod_prog.Valid());
+  ZoneMap zm_g2;
+  zm_g2.AddIntRange(0, 63, 64);
+  const std::array<Guard<const ZoneMap*>, 1> zms_mod{
+      Guard<const ZoneMap*>{&zm_g2}};
+  const std::array<int64_t, 1> lits_mod{4};
+  const StageInputGuards guards_mod{.zone_maps = zms_mod,
+                                    .frame_literals = lits_mod};
+
+  const auto mod_res = AnalyzeLambScalar(mod_prog, {}, guards_mod);
+
+  EXPECT_TRUE(mod_res.used_zone_map_guard);
+  EXPECT_EQ(mod_res.facts[0].range_strength, FactStrength::kGuarded);
+  EXPECT_EQ(mod_res.facts[0].int_range.lo, 0);
+  EXPECT_EQ(mod_res.facts[2].unchecked, FactStrength::kGuarded);
+  EXPECT_EQ(mod_res.facts[2].pow2_shift, 2U);
+
+  // price * (1.0 - disc) with DOUBLE ZoneMaps and kFrameSlot 1.0
+  const LambScalar fp_prog({
+      {Kind::kInput, 0, 0, Op::kAdd, VT::kDouble},
+      {Kind::kFrameSlot, 0, 0, Op::kAdd, VT::kDouble},
+      {Kind::kInput, 1, 0, Op::kAdd, VT::kDouble},
+      {Kind::kBinary, 1, 2, Op::kSubtract, VT::kDouble},
+      {Kind::kBinary, 0, 3, Op::kMultiply, VT::kDouble},
+  });
+  ASSERT_TRUE(fp_prog.Valid());
+  ZoneMap zm_price, zm_disc;
+  zm_price.AddDoubleRange(0.0, 1e100, true, false, 64);
+  zm_disc.AddDoubleRange(0.0, 1e100, true, false, 64);
+  const std::array<Guard<const ZoneMap*>, 2> zms_fp{
+      Guard<const ZoneMap*>{&zm_price}, Guard<const ZoneMap*>{&zm_disc}};
+  const std::array<int64_t, 1> lits_fp{std::bit_cast<int64_t>(1.0)};
+  const StageInputGuards guards_fp{.zone_maps = zms_fp,
+                                   .frame_literals = lits_fp};
+
+  const auto fp_res = AnalyzeLambScalar(fp_prog, {}, guards_fp);
+
+  EXPECT_TRUE(fp_res.used_zone_map_guard);
+  EXPECT_EQ(fp_res.facts[3].unchecked, FactStrength::kGuarded);
+  EXPECT_EQ(fp_res.facts[4].unchecked, FactStrength::kGuarded);
+  EXPECT_TRUE(fp_res.facts[4].double_range.IsFiniteNoNan());
 }
 
 }  // namespace

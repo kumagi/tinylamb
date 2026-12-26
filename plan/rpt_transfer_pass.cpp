@@ -234,7 +234,7 @@ bool CompatibleOrigins(const ColumnOrigin& l, const ColumnOrigin& r,
 
 struct TransferAnalysis {
   const HighProgram& high;
-  bool allow_extended_key_types{false};
+  bool allow_extended_key_types{true};
   std::vector<size_t> nested;
   std::vector<bool> visited;
   std::unordered_map<uint64_t, size_t> references;
@@ -643,6 +643,9 @@ void EmitTransferEdges(JoinComponent* comp_ptr, const RptTransferOptions& opt,
 }  // namespace
 
 bool IsTransferableKeyType(const Column& col) noexcept {
+  if (col.IsUnsigned() || col.IsVector()) {
+    return false;
+  }
   switch (col.Type()) {
     case ValueType::kInt64:
     case ValueType::kDate:

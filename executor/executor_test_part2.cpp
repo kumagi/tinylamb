@@ -636,8 +636,13 @@ TEST_F(ExecutorTest, RelationalExplainPlans) {
 
   const std::string derived =
       explain("SELECT * FROM (SELECT * FROM SampleTable);");
-  EXPECT_NE(derived.find("Rename: __tinylamb_derived_0"), std::string::npos)
-      << derived;
+  // The single-reference derived table is flattened by the canonical
+  // OptimizeLogical path (no pass-through Rename/SubqueryScan remains), while
+  // the projection still names every visible output column.
+  EXPECT_EQ(derived.find("SubqueryScan"), std::string::npos) << derived;
+  EXPECT_NE(derived.find("AS key"), std::string::npos) << derived;
+  EXPECT_NE(derived.find("AS name"), std::string::npos) << derived;
+  EXPECT_NE(derived.find("AS score"), std::string::npos) << derived;
   EXPECT_NE(derived.find("SampleTable"), std::string::npos) << derived;
 
   const std::string aliased = explain("SELECT * FROM SampleTable AS t;");

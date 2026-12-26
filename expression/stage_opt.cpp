@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <span>
 #include <string_view>
 #include <tuple>
 #include <unordered_map>
@@ -19,7 +20,6 @@
 #include <vector>
 
 #include "common/constants.hpp"
-#include "common/hash.hpp"
 #include "common/value_type.hpp"
 #include "expression/data_chunk.hpp"
 #include "expression/exact_sum.hpp"
@@ -27,6 +27,7 @@
 #include "expression/ir_editor.hpp"
 #include "expression/op_traits.hpp"
 #include "type/date.hpp"
+#include "type/value.hpp"
 
 namespace tinylamb {
 namespace {
@@ -274,6 +275,481 @@ void RunMaskedGvnAndDce(LambScalar& program, const StageOptOptions& options,
   program = std::move(*candidate);
   stats.gvn_eliminated += ed->HashConsHits();
   stats.dce_eliminated += ed->LastDceEliminated();
+}
+
+// E16 (MaskUnionAndLcaHoist): evaluates an expression duplicated in sibling
+// mask arms (`CASE` / `AND` / `OR`) once, in the outermost enclosing mask that
+//   - dominates every merged duplicate and is their lowest common ancestor,
+//   - has all operands available (leaves are re-materialized there), and
+//   - for fallible duplicates, is exactly the union of the arms (`mask.or`):
+//     `kIsTrue(c)` and `kIsNotTrue(c)` of an error-free `c` partition their
+//     parent, so the evaluation domain is not widened and no lane observes an
+//     error it did not already raise. Strictly total duplicates may widen to
+//     the plain LCA. Fatal/arena instructions never move.
+// Duplicates are matched by a structural value number that ignores masks, so
+// whole nested expressions converge bottom-up in a single pass.
+void HoistAcrossSiblingMasks(
+    LambScalar& program, const StageOptOptions& options,
+    const ScalarEditor::Options& ed_opts, const StageInputGuards* guards,
+    bool all_unchecked, StageOptStats& stats,
+    std::vector<std::pair<uint32_t, uint32_t>>* required_slot_eqs = nullptr,
+    std::span<const int64_t> eq_frame_literals = {}) {
+  // Settle any pending GVN/DCE/canonicalization so `ScalarEditor::FromProgram`
+  // preserves 1:1 node IDs with `program.code` instead of abandoning E16.
+  std::optional<ScalarEditor> ed_opt;
+  for (size_t settle = 0; settle < 3U; ++settle) {
+    auto ed_chk = ScalarEditor::FromProgram(
+        program, ed_opts, /*preserve_implicit_root_inst=*/false);
+    if (!ed_chk) return;
+    if (ed_chk->NodeCount() == program.code.size() &&
+        ed_chk->HashConsHits() == 0 && ed_chk->LastDceEliminated() == 0 &&
+        ed_chk->CanonicalizedCount() == 0) {
+      ed_opt = std::move(ed_chk);
+      break;
+    }
+    auto cand = ed_chk->Commit();
+    if (!cand) return;
+    program = std::move(*cand);
+    stats.gvn_eliminated += ed_chk->HashConsHits();
+    stats.dce_eliminated += ed_chk->LastDceEliminated();
+  }
+  if (!ed_opt) {
+    ScalarEditor::Options raw_opts = ed_opts;
+    raw_opts.hash_cons = false;
+    raw_opts.canonicalize_builtin_binary = false;
+    auto ed_chk = ScalarEditor::FromProgram(
+        program, raw_opts, /*preserve_implicit_root_inst=*/false);
+    if (!ed_chk || ed_chk->NodeCount() != program.code.size()) return;
+    ed_opt = std::move(ed_chk);
+  }
+  const size_t n = program.code.size();
+  const auto meta = program.Analyze();
+  bool any_nonzero_eq = false;
+  bool all_eq_le_slot = true;
+  std::vector<uint32_t> pinned_slots;
+  for (const Inst& inst : program.code) {
+    if (inst.kind == Kind::kFrameSlot) {
+      any_nonzero_eq |= (inst.rhs != 0U);
+      all_eq_le_slot &= (inst.rhs <= inst.lhs);
+    } else if (inst.kind == Kind::kDerivedFrame) {
+      pinned_slots.push_back(inst.rhs);
+    }
+  }
+  const bool use_eq_group =
+      ed_opts.trust_frame_slot_eq_group || (any_nonzero_eq && all_eq_le_slot);
+  auto is_pinned = [&](uint32_t slot) noexcept {
+    return std::ranges::find(pinned_slots, slot) != pinned_slots.end();
+  };
+  auto is_leaf = [&](uint32_t id) noexcept {
+    const Inst& inst = program.code[id];
+    return LambScalar::FixedWidth(inst.type) &&
+           (inst.kind == Kind::kInput || inst.kind == Kind::kImm ||
+            inst.kind == Kind::kFrameSlot || inst.kind == Kind::kNull);
+  };
+  auto is_movable = [&](uint32_t id) noexcept {
+    const Inst& inst = program.code[id];
+    if (!meta[id].IsLive() || meta[id].HasFatal() ||
+        !LambScalar::FixedWidth(inst.type) ||
+        (inst.kind != Kind::kUnary && inst.kind != Kind::kBinary &&
+         inst.kind != Kind::kCast && inst.kind != Kind::kInRange &&
+         inst.kind != Kind::kCaseLut &&
+         !(inst.kind == Kind::kCallBuiltin && program.IsInlineBuiltin(id)))) {
+      return false;
+    }
+    bool fixed = true;
+    program.ForEachOperand(id, [&](uint32_t op, LambScalar::Mask) {
+      fixed = fixed && LambScalar::FixedWidth(program.code[op].type);
+    });
+    return fixed;
+  };
+
+  // Mask-insensitive structural value numbers (immovable nodes are opaque).
+  std::vector<uint32_t> vn(n, 0);
+  std::vector<uint8_t> subtree_err(n, 0);
+  std::vector<std::vector<uint32_t>> defs;  // vn -> editor node IDs.
+  std::map<std::vector<uint64_t>, uint32_t> numbering;
+  std::map<std::pair<uint8_t, int64_t>, uint32_t> lit_canon;
+  std::map<uint32_t, uint32_t> canon_of_slot;
+  bool has_dup = false;
+  for (uint32_t i = 0; i < n; ++i) {
+    const Inst& inst = program.code[i];
+    subtree_err[i] =
+        (!all_unchecked && (meta[i].MayError() || meta[i].HasFatal())) ? 1U
+                                                                       : 0U;
+    program.ForEachOperand(i, [&](uint32_t op, LambScalar::Mask) {
+      subtree_err[i] = static_cast<uint8_t>(subtree_err[i] | subtree_err[op]);
+    });
+    const bool movable = is_movable(i);
+    if (!movable && !is_leaf(i)) {
+      vn[i] = static_cast<uint32_t>(defs.size());
+      defs.push_back({i});
+      continue;
+    }
+    std::vector<uint64_t> key{
+        static_cast<uint64_t>(inst.kind),    static_cast<uint64_t>(inst.op),
+        static_cast<uint64_t>(inst.type),    static_cast<uint64_t>(inst.unary),
+        static_cast<uint64_t>(inst.builtin), uint64_t{inst.arity},
+        uint64_t{inst.predicate_result}};
+    program.ForEachOperand(
+        i, [&](uint32_t op, LambScalar::Mask) { key.push_back(vn[op]); });
+    if (inst.kind == Kind::kInput) {
+      key.push_back(inst.lhs < options.input_columns.size()
+                        ? options.input_columns[inst.lhs]
+                        : inst.lhs);
+    } else if (inst.kind == Kind::kFrameSlot) {
+      uint32_t slot_key =
+          (use_eq_group && !is_pinned(inst.lhs)) ? inst.rhs : inst.lhs;
+      const std::span<const int64_t> eq_lits =
+          !eq_frame_literals.empty()
+              ? eq_frame_literals
+              : (guards != nullptr ? guards->frame_literals
+                                   : std::span<const int64_t>{});
+      if (required_slot_eqs != nullptr && !is_pinned(inst.lhs) &&
+          LambScalar::FixedWidth(inst.type) && inst.lhs < eq_lits.size()) {
+        const auto [lit_it, lit_fresh] = lit_canon.try_emplace(
+            {static_cast<uint8_t>(inst.type), eq_lits[inst.lhs]}, slot_key);
+        if (!lit_fresh && lit_it->second != slot_key) {
+          canon_of_slot.emplace(inst.lhs, lit_it->second);
+          slot_key = lit_it->second;
+        }
+      }
+      key.push_back(slot_key);
+    } else if (inst.kind == Kind::kImm || inst.kind == Kind::kCaseLut) {
+      const uint32_t at = inst.kind == Kind::kImm ? inst.lhs : inst.rhs;
+      const size_t words =
+          inst.kind == Kind::kImm
+              ? 1U
+              : LambScalar::CaseLutWordCount(program.imm_words[at + 1U]);
+      for (size_t w = 0; w < words; ++w) {
+        key.push_back(std::bit_cast<uint64_t>(program.imm_words[at + w]));
+      }
+    }
+    const auto [it, fresh] = numbering.try_emplace(
+        std::move(key), static_cast<uint32_t>(defs.size()));
+    if (fresh) defs.emplace_back();
+    vn[i] = it->second;
+    defs[vn[i]].push_back(i);
+    has_dup = has_dup || (movable && defs[vn[i]].size() >= 2U);
+  }
+  if (!has_dup) return;
+
+  ScalarEditor& ed = *ed_opt;
+
+  auto known_int_const = [&](uint32_t id) -> std::optional<int64_t> {
+    const Inst& inst = program.code[id];
+    if (!IsIntegerLike(inst.type)) return std::nullopt;
+    if (inst.kind == Kind::kImm) return program.imm_words[inst.lhs];
+    if (inst.kind == Kind::kFrameSlot && guards != nullptr &&
+        inst.lhs < guards->frame_literals.size()) {
+      return guards->frame_literals[inst.lhs];
+    }
+    return std::nullopt;
+  };
+  auto refine_cmp = [](IntRange r, BinaryOperation op, int64_t c,
+                       bool want_true) noexcept -> IntRange {
+    using enum BinaryOperation;
+    if (!want_true) {
+      switch (op) {
+        case kEquals:
+          op = kNotEquals;
+          break;
+        case kNotEquals:
+          op = kEquals;
+          break;
+        case kLessThan:
+          op = kGreaterThanEquals;
+          break;
+        case kLessThanEquals:
+          op = kGreaterThan;
+          break;
+        case kGreaterThan:
+          op = kLessThanEquals;
+          break;
+        case kGreaterThanEquals:
+          op = kLessThan;
+          break;
+        default:
+          return r;
+      }
+    }
+    switch (op) {
+      case kEquals:
+        return IntRange::Intersect(r, IntRange::Bounded(c, c));
+      case kLessThan:
+        return c == IntRange::kMin
+                   ? IntRange::Empty()
+                   : IntRange::Intersect(
+                         r, IntRange::Bounded(IntRange::kMin, c - 1));
+      case kLessThanEquals:
+        return IntRange::Intersect(r, IntRange::Bounded(IntRange::kMin, c));
+      case kGreaterThan:
+        return c == IntRange::kMax
+                   ? IntRange::Empty()
+                   : IntRange::Intersect(
+                         r, IntRange::Bounded(c + 1, IntRange::kMax));
+      case kGreaterThanEquals:
+        return IntRange::Intersect(r, IntRange::Bounded(c, IntRange::kMax));
+      default:
+        return r;
+    }
+  };
+  auto flip_cmp = [](BinaryOperation op) noexcept {
+    using enum BinaryOperation;
+    switch (op) {
+      case kLessThan:
+        return kGreaterThan;
+      case kLessThanEquals:
+        return kGreaterThanEquals;
+      case kGreaterThan:
+        return kLessThan;
+      case kGreaterThanEquals:
+        return kLessThanEquals;
+      default:
+        return op;
+    }
+  };
+  auto input_key = [&](uint32_t id) -> uint64_t {
+    const uint32_t s = program.code[id].lhs;
+    return s < options.input_columns.size() ? options.input_columns[s] : s;
+  };
+  // Sound over-approximation of `id`'s non-NULL INT64 range under `mask`
+  // (strictly from ZoneMap guards and enclosing `kIsTrue`/`kIsNotTrue` bounds).
+  const auto range_in_mask = [&](const auto& self, uint32_t id, uint32_t mask,
+                                 unsigned depth) -> std::pair<IntRange, bool> {
+    if (depth > 8U) return {IntRange::Full(), false};
+    if (const auto c = known_int_const(id)) {
+      return {IntRange::Bounded(*c, *c), true};
+    }
+    const Inst& inst = program.code[id];
+    if (inst.kind == Kind::kInput && IsIntegerLike(inst.type)) {
+      IntRange r = IntRange::Full();
+      if (guards != nullptr && inst.lhs < guards->zone_maps.size()) {
+        if (const ZoneMap* zm = guards->zone_maps[inst.lhs].value;
+            zm != nullptr && zm->EnvelopeTrusted()) {
+          if (zm->ValueCount() == 0) {
+            r = IntRange::Empty();
+          } else if (zm->Minimum() && zm->Maximum() &&
+                     zm->Minimum()->type == inst.type &&
+                     zm->Maximum()->type == inst.type &&
+                     !zm->Minimum()->IsUnsigned() &&
+                     !zm->Maximum()->IsUnsigned()) {
+            const int64_t lo = zm->Minimum()->value.int_value;
+            const int64_t hi = zm->Maximum()->value.int_value;
+            if (lo <= hi) {
+              r = IntRange::Intersect(r, IntRange::Bounded(lo, hi));
+            }
+          }
+        }
+      }
+      const uint64_t ik = input_key(id);
+      for (uint32_t m = mask; m != LambScalar::kRootMask;) {
+        const uint32_t mi = m - 1U;
+        m = program.MaskOf(mi);
+        const Inst& minst = program.code[mi];
+        if (minst.kind != Kind::kMask) continue;
+        const MaskOp mop = minst.GetMaskOp();
+        if (mop != MaskOp::kIsTrue && mop != MaskOp::kIsNotTrue) continue;
+        const bool want_true = (mop == MaskOp::kIsTrue);
+        const Inst& pi = program.code[minst.lhs];
+        if (pi.kind != Kind::kBinary || !IsComparison(pi.op)) continue;
+        const Inst& pli = program.code[pi.lhs];
+        const Inst& pri = program.code[pi.rhs];
+        if (pli.type != pri.type || pli.type != inst.type ||
+            LambScalar::Predicate(pli) || LambScalar::Predicate(pri)) {
+          continue;
+        }
+        if (pli.kind == Kind::kInput && input_key(pi.lhs) == ik) {
+          if (const auto c = known_int_const(pi.rhs)) {
+            r = refine_cmp(r, pi.op, *c, want_true);
+          }
+        } else if (pri.kind == Kind::kInput && input_key(pi.rhs) == ik) {
+          if (const auto c = known_int_const(pi.lhs)) {
+            r = refine_cmp(r, flip_cmp(pi.op), *c, want_true);
+          }
+        }
+      }
+      return {r, true};
+    }
+    if (inst.type == ValueType::kInt64 && inst.kind == Kind::kUnary &&
+        inst.unary == UnaryOperation::kMinus) {
+      const auto [cr, cok] = self(self, inst.lhs, mask, depth + 1U);
+      const auto chk = IntRange::Sub(IntRange::Bounded(0, 0), cr);
+      return {IntRange::FromChecked(chk), cok && chk.overflow_free};
+    }
+    if (inst.type == ValueType::kInt64 && inst.kind == Kind::kBinary &&
+        (inst.op == BinaryOperation::kAdd ||
+         inst.op == BinaryOperation::kSubtract ||
+         inst.op == BinaryOperation::kMultiply) &&
+        program.code[inst.lhs].type == ValueType::kInt64 &&
+        program.code[inst.rhs].type == ValueType::kInt64) {
+      const auto [lr, lok] = self(self, inst.lhs, mask, depth + 1U);
+      const auto [rr, rok] = self(self, inst.rhs, mask, depth + 1U);
+      const auto chk =
+          inst.op == BinaryOperation::kAdd
+              ? IntRange::Add(lr, rr)
+              : (inst.op == BinaryOperation::kSubtract ? IntRange::Sub(lr, rr)
+                                                       : IntRange::Mul(lr, rr));
+      return {IntRange::FromChecked(chk), lok && rok && chk.overflow_free};
+    }
+    return {IntRange::Full(), false};
+  };
+  // True iff evaluating `id` on any row in `mask` cannot raise a new error
+  // (strict-on-NULL integer ops also stay error-free when any input is NULL).
+  auto safe_in_mask = [&](uint32_t id, uint32_t mask) -> bool {
+    if (meta[id].HasFatal()) return false;
+    if (!meta[id].MayError() || all_unchecked) return true;
+    return range_in_mask(range_in_mask, id, mask, 0U).second;
+  };
+
+  // True iff every row of `mask` either lies in `arms` (already evaluates
+  // `cur_id`) or satisfies `safe_in_mask(cur_id, submask)` without raising an
+  // error it did not raise before.
+  const auto covers_or_safe = [&](const auto& self, uint32_t cur_id,
+                                  uint32_t mask,
+                                  std::span<const uint32_t> arms) -> bool {
+    if (std::ranges::find(arms, mask) != arms.end()) return true;
+    if (safe_in_mask(cur_id, mask)) return true;
+    for (uint32_t t = 0; t < n; ++t) {
+      const Inst& ti = program.code[t];
+      if (ti.kind != Kind::kMask || ti.GetMaskOp() != MaskOp::kIsTrue ||
+          program.MaskOf(t) != mask || subtree_err[ti.lhs] != 0U ||
+          !self(self, cur_id, t + 1U, arms)) {
+        continue;
+      }
+      for (uint32_t f = 0; f < n; ++f) {
+        const Inst& fi = program.code[f];
+        if (fi.kind == Kind::kMask && fi.GetMaskOp() == MaskOp::kIsNotTrue &&
+            program.MaskOf(f) == mask && fi.lhs == ti.lhs &&
+            self(self, cur_id, f + 1U, arms)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+  // Definition of value number `v` usable in `mask`, or `kInvalidId`.
+  auto find_def = [&](uint32_t v, uint32_t mask) -> uint32_t {
+    for (const uint32_t d : defs[v]) {
+      if (ed.MaskDominates(ed.MaskAt(d), mask)) return d;
+    }
+    return ScalarEditor::kInvalidId;
+  };
+
+  size_t hoisted = 0;
+  std::vector<uint32_t> arms;
+  std::vector<uint32_t> group;
+  for (uint32_t i = 0; i < n; ++i) {
+    if (!is_movable(i) || defs[vn[i]].size() < 2U || ed.IsForwarded(i) ||
+        program.MaskOf(i) == LambScalar::kRootMask) {
+      continue;
+    }
+    const Inst& inst = program.code[i];
+    const std::vector<uint32_t> dups = defs[vn[i]];
+    uint32_t target = LambScalar::kRootMask;
+    size_t target_size = 1;
+    size_t prev_size = 1;
+    for (uint32_t m = program.MaskOf(i); m != LambScalar::kRootMask;) {
+      m = program.MaskOf(m - 1U);
+      arms.clear();
+      for (const uint32_t d : dups) {
+        if (d < n && meta[d].IsLive() && !ed.IsForwarded(d) &&
+            SafeMaskDominates(program, meta, m, program.MaskOf(d))) {
+          arms.push_back(program.MaskOf(d));
+        }
+      }
+      if (arms.size() == prev_size) continue;  // Not a common ancestor.
+      prev_size = arms.size();
+      bool ok = true;
+      program.ForEachOperand(i, [&](uint32_t op, LambScalar::Mask) {
+        ok = ok &&
+             (is_leaf(op) || find_def(vn[op], m) != ScalarEditor::kInvalidId);
+      });
+      if (ok &&
+          (safe_in_mask(i, m) || covers_or_safe(covers_or_safe, i, m, arms))) {
+        target = m;
+        target_size = arms.size();
+      }
+    }
+    if (target_size < 2U) continue;
+
+    group.clear();
+    for (const uint32_t d : dups) {
+      if (d < n && meta[d].IsLive() && !ed.IsForwarded(d) &&
+          SafeMaskDominates(program, meta, target, program.MaskOf(d))) {
+        group.push_back(d);
+      }
+    }
+    std::vector<uint32_t> ops;
+    program.ForEachOperand(i, [&](uint32_t op, LambScalar::Mask) {
+      uint32_t def = find_def(vn[op], target);
+      if (def == ScalarEditor::kInvalidId) {
+        const Inst& leaf = program.code[op];
+        def =
+            leaf.kind == Kind::kImm
+                ? ed.AddImmFixed(leaf.type, program.imm_words[leaf.lhs], target)
+                : ed.Emit(leaf, {}, target);
+        defs[vn[op]].push_back(def);
+      }
+      ops.push_back(def);
+    });
+    uint32_t hid = ScalarEditor::kInvalidId;
+    if (inst.kind == Kind::kUnary) {
+      hid = ed.AddUnary(inst.unary, ops[0], inst.type, target);
+    } else if (inst.kind == Kind::kCast || inst.kind == Kind::kBinary) {
+      Inst moved = inst;
+      moved.lhs = ops[0];
+      if (inst.kind == Kind::kBinary) moved.rhs = ops[1];
+      hid = ed.Emit(moved, {}, target);
+    } else if (inst.kind == Kind::kInRange) {
+      hid = ed.AddInRange(ops[0], ops[1], ops[2], inst.InRangeFlags(), target);
+    } else if (inst.kind == Kind::kCaseLut) {
+      hid = ed.AddCaseLut(ops[0], program.DecodeCaseLut(inst), target);
+    } else {
+      hid = ed.AddCall(inst.builtin, ops, inst.type, target);
+    }
+    if (hid == ScalarEditor::kInvalidId) continue;
+    defs[vn[i]].push_back(hid);
+    for (const uint32_t g : group) {
+      if (ed.ReplaceAllUsesWith(g, hid)) {
+        ++hoisted;
+        if (required_slot_eqs != nullptr && !canon_of_slot.empty()) {
+          const auto collect_eqs = [&](const auto& self,
+                                       uint32_t node) -> void {
+            if (node >= n) return;
+            const Inst& ni = program.code[node];
+            if (ni.kind == Kind::kFrameSlot) {
+              if (const auto it = canon_of_slot.find(ni.lhs);
+                  it != canon_of_slot.end()) {
+                required_slot_eqs->emplace_back(std::min(it->second, ni.lhs),
+                                                std::max(it->second, ni.lhs));
+              }
+              return;
+            }
+            program.ForEachOperand(
+                node, [&](uint32_t op, LambScalar::Mask) { self(self, op); });
+          };
+          collect_eqs(collect_eqs, g);
+        }
+      }
+    }
+  }
+  if (hoisted == 0) {
+    if (required_slot_eqs != nullptr) required_slot_eqs->clear();
+    return;
+  }
+  if (auto cand = ed.Commit()) {
+    program = std::move(*cand);
+    stats.masks_hoisted += hoisted;
+    stats.gvn_eliminated += ed.HashConsHits();
+    stats.dce_eliminated += ed.LastDceEliminated();
+    if (required_slot_eqs != nullptr && !required_slot_eqs->empty()) {
+      std::ranges::sort(*required_slot_eqs);
+      const auto dup = std::ranges::unique(*required_slot_eqs);
+      required_slot_eqs->erase(dup.begin(), dup.end());
+    }
+  } else if (required_slot_eqs != nullptr) {
+    required_slot_eqs->clear();
+  }
 }
 
 [[nodiscard]] bool IsQueryInvariantScalar(const LambScalar& program,
@@ -903,8 +1379,32 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
                 FactStrength::kProven);
         f.unchecked =
             meta[i].HasFatal() ? FactStrength::kNone : FactStrength::kProven;
-        // Raw RunStage callers may pass arbitrary int64 words in a DATE frame
-        // slot, so keep DATE range/clamp conservative here.
+        if (inst.lhs < guards.frame_literals.size()) {
+          const int64_t w = guards.frame_literals[inst.lhs];
+          if (IsIntegerLike(inst.type)) {
+            f.int_range = IntRange::Singleton(w);
+            f.range_strength = FactStrength::kGuarded;
+            result.used_zone_map_guard = true;
+            if (inst.type == ValueType::kInt64) {
+              cur_kb_g = KnownBits::Constant(w);
+              if (f.int_range.IsBoolCanonical()) {
+                f.bool_canonical = FactStrength::kGuarded;
+              }
+            }
+            if (inst.type == ValueType::kDate && w >= kDateMinDays &&
+                w <= kDateMaxDays) {
+              f.date_range_check_free = FactStrength::kGuarded;
+              f.date_clamp_redundant = FactStrength::kGuarded;
+            }
+          } else if (inst.type == ValueType::kDouble) {
+            const double d = std::bit_cast<double>(w);
+            f.double_range = DoubleRange::Singleton(d);
+            if (f.double_range.IsFiniteNoNan()) {
+              f.range_strength = FactStrength::kGuarded;
+              result.used_zone_map_guard = true;
+            }
+          }
+        }
         break;
       case Kind::kInput: {
         const uint32_t slot = inst.lhs;
@@ -1178,6 +1678,10 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
             if (rv && *rv >= 0 && *rv < 64) {
               f.unchecked = FactStrength::kProven;
               set_err(f, child_err, child_err_s);
+            } else if (rf.range_strength != FactStrength::kNone &&
+                       rf.int_range.Within(0, 63)) {
+              f.unchecked = rf.range_strength;
+              set_checked_err(f, child_err, child_err_s, f.unchecked);
             } else {
               set_err(f, JoinErrorState(child_err, ErrorState::kMaySqlError),
                       FactStrength::kNone);
@@ -1206,15 +1710,29 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
           }
           set_checked_err(f, child_err, child_err_s, f.unchecked);
           if (li.type == ValueType::kInt64 && ri.type == ValueType::kInt64) {
+            auto singleton_int =
+                [&](uint32_t id,
+                    const ScalarInstFacts& sf) -> std::optional<int64_t> {
+              if (auto iv = Int64ImmValue(program, id)) return iv;
+              if (sf.range_strength != FactStrength::kNone &&
+                  !sf.int_range.is_empty &&
+                  sf.int_range.lo == sf.int_range.hi) {
+                return sf.int_range.lo;
+              }
+              return std::nullopt;
+            };
             if (inst.op == BinaryOperation::kMultiply) {
-              if (auto rv = Int64ImmValue(program, inst.rhs))
+              if (auto rv = singleton_int(inst.rhs, rf))
                 f.pow2_shift = PositivePow2Shift(*rv);
               if (f.pow2_shift == ScalarInstFacts::kNoPow2Shift) {
-                if (auto lv = Int64ImmValue(program, inst.lhs))
+                if (auto lv = singleton_int(inst.lhs, lf)) {
                   f.pow2_shift = PositivePow2Shift(*lv);
+                  f.pow2_from_lhs =
+                      f.pow2_shift != ScalarInstFacts::kNoPow2Shift;
+                }
               }
             } else if (inst.op == BinaryOperation::kModulo) {
-              if (auto rv = Int64ImmValue(program, inst.rhs)) {
+              if (auto rv = singleton_int(inst.rhs, rf)) {
                 f.pow2_shift = PositivePow2Shift(*rv);
               }
             }
@@ -1368,12 +1886,17 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
           set_checked_err(f, child_err, child_err_s, f.unchecked);
           if (auto rv = Int64ImmValue(program, inst.rhs)) {
             f.pow2_shift = PositivePow2Shift(*rv);
+          } else if (rf.range_strength != FactStrength::kNone &&
+                     !rf.int_range.is_empty &&
+                     rf.int_range.lo == rf.int_range.hi) {
+            f.pow2_shift = PositivePow2Shift(rf.int_range.lo);
           }
           break;
         }
         if ((inst.builtin == kInternalShiftLeft ||
              inst.builtin == kInternalShiftRight) &&
             inst.arity == 2 && inst.type == ValueType::kInt64) {
+          const ScalarInstFacts rf = fact_at(inst.rhs, cur_m);
           const auto rv = Int64ImmValue(program, inst.rhs);
           if (rv && *rv >= 0) {
             const auto sh = static_cast<uint64_t>(*rv);
@@ -1386,6 +1909,10 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
           if (rv && *rv >= 0 && *rv < 64) {
             f.unchecked = FactStrength::kProven;
             set_err(f, child_err, child_err_s);
+          } else if (rf.range_strength != FactStrength::kNone &&
+                     rf.int_range.Within(0, 63)) {
+            f.unchecked = rf.range_strength;
+            set_checked_err(f, child_err, child_err_s, f.unchecked);
           } else {
             set_err(f, JoinErrorState(child_err, ErrorState::kMaySqlError),
                     FactStrength::kNone);
@@ -1966,8 +2493,11 @@ StageOptStats RewriteLambScalar(LambScalar& program,
   return stats;
 }
 
-StageOptStats LowerLambScalarForExec(LambScalar& program,
-                                     const StageOptOptions& options) {
+StageOptStats LowerLambScalarForExec(
+    LambScalar& program, const StageOptOptions& options,
+    const StageInputGuards* guards, bool all_unchecked,
+    std::vector<std::pair<uint32_t, uint32_t>>* required_slot_eqs,
+    std::span<const int64_t> eq_frame_literals) {
   StageOptStats stats;
   if (!program.Valid()) return stats;
   const LambScalar original = program;
@@ -2391,179 +2921,14 @@ StageOptStats LowerLambScalarForExec(LambScalar& program,
     stats.dce_eliminated += ed.LastDceEliminated();
   }
 
-  // 3. E16: 1-shot hoist of identical strictly-total, non-allocating sibling-
-  //    mask instructions to their mask-tree LCA (never mixed into the shrinking
-  //    loop, and never widens fallible ops: checks `meta[i].MayError()` /
-  //    `InstMayError`, not E14-refined `unchecked`).
+  // 3. E16: 1-shot, never mixed into the shrinking loop above.
   if (!program.masks.empty()) {
-    const size_t n = program.code.size();
-    const auto meta = program.Analyze();
-    auto is_hoistable = [&](uint32_t id) noexcept -> bool {
-      if (!meta[id].IsLive() || meta[id].MayError() || meta[id].HasFatal()) {
-        return false;
-      }
-      if (program.MaskOf(id) == LambScalar::kRootMask) return false;
-      const Inst& inst = program.code[id];
-      if (!LambScalar::FixedWidth(inst.type)) return false;
-      if (inst.kind != Kind::kUnary && inst.kind != Kind::kBinary &&
-          inst.kind != Kind::kInRange && inst.kind != Kind::kCaseLut &&
-          !(inst.kind == Kind::kCallBuiltin && program.IsInlineBuiltin(id))) {
-        return false;
-      }
-      bool ok = true;
-      program.ForEachOperand(id, [&](uint32_t op, LambScalar::Mask) {
-        if (!LambScalar::FixedWidth(program.code[op].type)) ok = false;
-      });
-      return ok;
-    };
-    auto hash_expr = [&](uint32_t id) noexcept -> uint64_t {
-      const Inst& inst = program.code[id];
-      uint64_t h = SplitMix64(
-          static_cast<uint64_t>(inst.kind) |
-          (static_cast<uint64_t>(inst.op) << 8U) |
-          (static_cast<uint64_t>(inst.type) << 16U) |
-          (static_cast<uint64_t>(inst.unary) << 24U) |
-          (static_cast<uint64_t>(inst.arity) << 32U) |
-          (static_cast<uint64_t>(inst.predicate_result ? 1U : 0U) << 40U) |
-          (static_cast<uint64_t>(inst.builtin) << 48U));
-      program.ForEachOperand(id, [&](uint32_t op, LambScalar::Mask) {
-        h = HashCombine64(h, SplitMix64Finalizer(op));
-      });
-      if (inst.kind == Kind::kCaseLut) {
-        const size_t wc =
-            LambScalar::CaseLutWordCount(program.imm_words[inst.rhs + 1U]);
-        for (size_t w = 0; w < wc; ++w) {
-          h = HashCombine64(h, SplitMix64Finalizer(std::bit_cast<uint64_t>(
-                                   program.imm_words[inst.rhs + w])));
-        }
-      }
-      return h;
-    };
-    auto same_expr = [&](uint32_t a, uint32_t b) noexcept -> bool {
-      const Inst& ia = program.code[a];
-      const Inst& ib = program.code[b];
-      if (ia.kind != ib.kind || ia.op != ib.op || ia.type != ib.type ||
-          ia.unary != ib.unary || ia.builtin != ib.builtin ||
-          ia.arity != ib.arity || ia.predicate_result != ib.predicate_result ||
-          ia.lhs != ib.lhs) {
-        return false;
-      }
-      if (ia.kind == Kind::kBinary) return ia.rhs == ib.rhs;
-      if (ia.kind == Kind::kInRange) {
-        return program.InRangeLo(a) == program.InRangeLo(b) &&
-               program.InRangeHi(a) == program.InRangeHi(b);
-      }
-      if (ia.kind == Kind::kCallBuiltin) {
-        for (uint8_t k = 1; k < ia.arity; ++k) {
-          if (program.CallArg(a, k) != program.CallArg(b, k)) return false;
-        }
-        return true;
-      }
-      if (ia.kind == Kind::kCaseLut) {
-        const size_t wc =
-            LambScalar::CaseLutWordCount(program.imm_words[ia.rhs + 1U]);
-        if (LambScalar::CaseLutWordCount(program.imm_words[ib.rhs + 1U]) !=
-            wc) {
-          return false;
-        }
-        for (size_t w = 0; w < wc; ++w) {
-          if (program.imm_words[ia.rhs + w] != program.imm_words[ib.rhs + w]) {
-            return false;
-          }
-        }
-      }
-      return true;
-    };
-    auto mask_lca = [&](uint32_t m1, uint32_t m2) noexcept -> uint32_t {
-      uint32_t cur = m1;
-      while (cur != LambScalar::kRootMask &&
-             !SafeMaskDominates(program, meta, cur, m2)) {
-        cur = program.MaskOf(cur - 1U);
-      }
-      return cur;
-    };
-    std::unordered_map<uint64_t, std::vector<uint32_t>> buckets;
-    for (uint32_t i = 0; i < n; ++i) {
-      if (is_hoistable(i)) buckets[hash_expr(i)].push_back(i);
-    }
-    bool has_dup = false;
-    for (const auto& [_, ids] : buckets) {
-      if (ids.size() >= 2U) {
-        has_dup = true;
-        break;
-      }
-    }
-    if (has_dup) {
-      auto ed_opt = ScalarEditor::FromProgram(
-          program, ed_opts, /*preserve_implicit_root_inst=*/false);
-      if (ed_opt && ed_opt->NodeCount() == n && ed_opt->HashConsHits() == 0 &&
-          ed_opt->LastDceEliminated() == 0) {
-        ScalarEditor& ed = *ed_opt;
-        bool hoisted_any = false;
-        std::vector<uint32_t> call_args;
-        // Iterate in deterministic instruction order (never hash-bucket order).
-        for (uint32_t i = 0; i < n; ++i) {
-          if (!is_hoistable(i) || ed.IsForwarded(i)) continue;
-          const auto it = buckets.find(hash_expr(i));
-          if (it == buckets.end() || it->second.size() < 2U) continue;
-          std::vector<uint32_t> group;
-          group.push_back(i);
-          uint32_t lca = program.MaskOf(i);
-          for (const uint32_t j : it->second) {
-            if (j <= i || ed.IsForwarded(j) || !same_expr(i, j)) continue;
-            const uint32_t mj = program.MaskOf(j);
-            if (SafeMaskDominates(program, meta, lca, mj) ||
-                SafeMaskDominates(program, meta, mj, lca)) {
-              continue;
-            }
-            const uint32_t cand_lca = mask_lca(lca, mj);
-            bool ops_dom = true;
-            program.ForEachOperand(i, [&](uint32_t op, LambScalar::Mask) {
-              if (!SafeMaskDominates(program, meta, program.MaskOf(op),
-                                     cand_lca)) {
-                ops_dom = false;
-              }
-            });
-            if (!ops_dom) continue;
-            lca = cand_lca;
-            group.push_back(j);
-          }
-          if (group.size() < 2U) continue;
-          const Inst& inst = program.code[i];
-          uint32_t hid = ScalarEditor::kInvalidId;
-          if (inst.kind == Kind::kUnary) {
-            hid = ed.AddUnary(inst.unary, inst.lhs, inst.type, lca);
-          } else if (inst.kind == Kind::kBinary) {
-            hid = ed.AddBinary(inst.op, inst.lhs, inst.rhs, inst.type, lca);
-          } else if (inst.kind == Kind::kInRange) {
-            hid = ed.AddInRange(inst.lhs, program.InRangeLo(i),
-                                program.InRangeHi(i), inst.InRangeFlags(), lca);
-          } else if (inst.kind == Kind::kCaseLut) {
-            hid = ed.AddCaseLut(inst.lhs, program.DecodeCaseLut(inst), lca);
-          } else if (inst.kind == Kind::kCallBuiltin) {
-            call_args.clear();
-            for (uint8_t k = 0; k < inst.arity; ++k) {
-              call_args.push_back(program.CallArg(i, k));
-            }
-            hid = ed.AddCall(inst.builtin, call_args, inst.type, lca);
-          }
-          if (hid == ScalarEditor::kInvalidId) continue;
-          for (const uint32_t g : group) {
-            if (ed.ReplaceAllUsesWith(g, hid)) hoisted_any = true;
-          }
-        }
-        if (hoisted_any) {
-          if (auto cand = ed.Commit()) {
-            program = std::move(*cand);
-            stats.gvn_eliminated += ed.HashConsHits();
-            stats.dce_eliminated += ed.LastDceEliminated();
-          }
-        }
-      }
-    }
+    HoistAcrossSiblingMasks(program, options, ed_opts, guards, all_unchecked,
+                            stats, required_slot_eqs, eq_frame_literals);
   }
   if (!program.Valid()) {
     program = original;
+    if (required_slot_eqs != nullptr) required_slot_eqs->clear();
     return StageOptStats{};
   }
   return stats;
@@ -2658,6 +3023,162 @@ bool StageWpGuard::SatisfiedBy(const StageInputGuards& guards) const noexcept {
       }
     }
   }
+  for (const WpFrameSlotGuard& fg : frame_slots) {
+    if (fg.frame_slot >= guards.frame_literals.size()) return false;
+    const int64_t w = guards.frame_literals[fg.frame_slot];
+    const bool need_int = !fg.int_bounds.IsFull() ||
+                          fg.require_bool_canonical ||
+                          (fg.require_nonzero && IsIntegerLike(fg.type));
+    const bool need_dbl = fg.require_finite_no_nan ||
+                          fg.double_bounds.IsFiniteNoNan() ||
+                          (fg.require_nonzero && fg.type == ValueType::kDouble);
+    if (need_int) {
+      if (!IsIntegerLike(fg.type) || fg.int_bounds.is_empty ||
+          !fg.int_bounds.Contains(w)) {
+        return false;
+      }
+      if (fg.require_bool_canonical && w != 0 && w != 1) return false;
+      if (fg.require_nonzero && w == 0) return false;
+    }
+    if (need_dbl) {
+      if (fg.type != ValueType::kDouble || fg.double_bounds.is_empty) {
+        return false;
+      }
+      const double d = std::bit_cast<double>(w);
+      if (!std::isfinite(d)) return false;
+      if (fg.require_nonzero && d == 0.0) return false;
+      if (fg.double_bounds.IsFiniteNoNan() &&
+          (d < fg.double_bounds.lo || d > fg.double_bounds.hi)) {
+        return false;
+      }
+    }
+  }
+  auto read_int_zm = [&](uint32_t slot, ValueType ty,
+                         IntRange* out_ir) noexcept -> bool {
+    const ZoneMap* zm =
+        slot < guards.zone_maps.size() ? guards.zone_maps[slot].value : nullptr;
+    if (zm == nullptr || !zm->EnvelopeTrusted()) return false;
+    if (zm->ValueCount() == 0) {
+      *out_ir = IntRange::Empty();
+      return true;
+    }
+    if (!IsIntegerLike(ty) || !zm->Minimum() || !zm->Maximum() ||
+        zm->Minimum()->type != ty || zm->Maximum()->type != ty ||
+        zm->Minimum()->IsUnsigned() || zm->Maximum()->IsUnsigned()) {
+      return false;
+    }
+    const int64_t lo = zm->Minimum()->value.int_value;
+    const int64_t hi = zm->Maximum()->value.int_value;
+    if (lo > hi) return false;
+    *out_ir = IntRange::Bounded(lo, hi);
+    return true;
+  };
+  auto read_dbl_zm = [&](uint32_t slot, ValueType ty,
+                         DoubleRange* out_dr) noexcept -> bool {
+    if (ty == ValueType::kInt64) {
+      IntRange ir;
+      if (!read_int_zm(slot, ty, &ir)) return false;
+      *out_dr = DoubleRange::FromIntRange(ir);
+      return true;
+    }
+    const ZoneMap* zm =
+        slot < guards.zone_maps.size() ? guards.zone_maps[slot].value : nullptr;
+    if (zm == nullptr || !zm->EnvelopeTrusted()) return false;
+    if (zm->ValueCount() == 0) {
+      *out_dr = DoubleRange::Empty();
+      return true;
+    }
+    if (ty != ValueType::kDouble || zm->HasNan() || !zm->Minimum() ||
+        !zm->Maximum() || zm->Minimum()->type != ValueType::kDouble ||
+        zm->Maximum()->type != ValueType::kDouble) {
+      return false;
+    }
+    const double lo = zm->Minimum()->value.double_value;
+    const double hi = zm->Maximum()->value.double_value;
+    if (!std::isfinite(lo) || !std::isfinite(hi) || lo > hi) return false;
+    *out_dr = DoubleRange::Finite(lo, hi);
+    return true;
+  };
+  auto check_int_res = [](const CheckedIntRange& c,
+                          const IntRange& target) noexcept -> bool {
+    if (!c.overflow_free) return false;
+    if (c.is_empty) return true;
+    return !target.is_empty && c.lo >= target.lo && c.hi <= target.hi;
+  };
+  auto check_dbl_res = [](const CheckedDoubleRange& c,
+                          double sym_bound) noexcept -> bool {
+    if (!c.overflow_free) return false;
+    if (c.is_empty) return true;
+    return std::max(std::fabs(c.lo), std::fabs(c.hi)) <= sym_bound;
+  };
+  for (const WpParamGuard& pg : param_guards) {
+    if (pg.op == WpParamOp::kDblMulSlots) {
+      DoubleRange ar, br;
+      if (!read_dbl_zm(pg.input_slot, pg.input_type, &ar) ||
+          !read_dbl_zm(pg.rhs_slot, pg.rhs_type, &br)) {
+        return false;
+      }
+      if (!check_dbl_res(DoubleRange::Mul(ar, br), pg.dbl_target)) return false;
+      continue;
+    }
+    if (pg.rhs_slot >= guards.frame_literals.size()) return false;
+    const int64_t w = guards.frame_literals[pg.rhs_slot];
+    switch (pg.op) {
+      case WpParamOp::kIntAdd:
+      case WpParamOp::kIntSubRhs:
+      case WpParamOp::kIntSubLhs:
+      case WpParamOp::kIntMul: {
+        IntRange xr;
+        if (!read_int_zm(pg.input_slot, pg.input_type, &xr)) return false;
+        const IntRange cr = IntRange::Singleton(w);
+        const CheckedIntRange res =
+            pg.op == WpParamOp::kIntAdd      ? IntRange::Add(xr, cr)
+            : pg.op == WpParamOp::kIntSubRhs ? IntRange::Sub(xr, cr)
+            : pg.op == WpParamOp::kIntSubLhs ? IntRange::Sub(cr, xr)
+                                             : IntRange::Mul(xr, cr);
+        if (!check_int_res(res, pg.int_target)) return false;
+        break;
+      }
+      case WpParamOp::kIntDivMod: {
+        if (w == 0) return false;
+        IntRange xr;
+        if (!read_int_zm(pg.input_slot, pg.input_type, &xr)) return false;
+        if (!IntRange::Div(xr, IntRange::Singleton(w)).overflow_free) {
+          return false;
+        }
+        break;
+      }
+      case WpParamOp::kDblAddSub:
+      case WpParamOp::kDblMul:
+      case WpParamOp::kDblDiv: {
+        const double d = pg.rhs_type == ValueType::kDouble
+                             ? std::bit_cast<double>(w)
+                             : static_cast<double>(w);
+        if (!std::isfinite(d)) return false;
+        if (pg.op == WpParamOp::kDblDiv && d == 0.0) return false;
+        DoubleRange xr;
+        if (!read_dbl_zm(pg.input_slot, pg.input_type, &xr)) return false;
+        const DoubleRange cr = DoubleRange::Singleton(d);
+        if (pg.op == WpParamOp::kDblAddSub) {
+          if (!check_dbl_res(DoubleRange::Add(xr, cr), pg.dbl_target) ||
+              !check_dbl_res(DoubleRange::Sub(xr, cr), pg.dbl_target)) {
+            return false;
+          }
+        } else if (pg.op == WpParamOp::kDblMul) {
+          if (!check_dbl_res(DoubleRange::Mul(xr, cr), pg.dbl_target)) {
+            return false;
+          }
+        } else {
+          if (!check_dbl_res(DoubleRange::Div(xr, cr), pg.dbl_target)) {
+            return false;
+          }
+        }
+        break;
+      }
+      case WpParamOp::kDblMulSlots:
+        break;
+    }
+  }
   return true;
 }
 
@@ -2718,6 +3239,20 @@ StageWpGuard ComputeStageWpGuard(const LambScalar& program) {
 
   std::vector<WpSlotGuard> by_slot(program.num_inputs);
   std::vector<uint8_t> slot_used(program.num_inputs, 0);
+  std::vector<WpFrameSlotGuard> by_frame_slot(program.num_frame_slots);
+  std::vector<uint8_t> frame_slot_used(program.num_frame_slots, 0);
+  auto record_frame_nonzero = [&](uint32_t slot, ValueType ty) {
+    if (slot >= by_frame_slot.size()) {
+      covered = false;
+      return;
+    }
+    WpFrameSlotGuard& fg = by_frame_slot[slot];
+    fg.frame_slot = slot;
+    fg.type = ty;
+    fg.require_nonzero = true;
+    if (ty == ValueType::kDouble) fg.require_finite_no_nan = true;
+    frame_slot_used[slot] = 1;
+  };
 
   for (size_t i = n; i-- > 0;) {
     if (!meta[i].IsLive()) continue;
@@ -2782,10 +3317,47 @@ StageWpGuard ComputeStageWpGuard(const LambScalar& program) {
       }
       case Kind::kNull:
         break;
-      case Kind::kFrameSlot:
-        // Query-bound slot values are unknown at compile time without a frame.
-        if (has_int_req || has_dbl_req) covered = false;
+      case Kind::kFrameSlot: {
+        if (has_int_req || has_dbl_req) {
+          if (inst.lhs >= by_frame_slot.size()) {
+            covered = false;
+            break;
+          }
+          WpFrameSlotGuard& fg = by_frame_slot[inst.lhs];
+          fg.frame_slot = inst.lhs;
+          fg.type = inst.type;
+          if (has_int_req) {
+            if (!IsIntegerLike(inst.type)) {
+              covered = false;
+              break;
+            }
+            fg.int_bounds = IntRange::Intersect(fg.int_bounds, eff_ir);
+            fg.require_bool_canonical =
+                fg.require_bool_canonical || cur.need_bool;
+            if (fg.int_bounds.is_empty) covered = false;
+          }
+          if (has_dbl_req) {
+            if (inst.type != ValueType::kDouble) {
+              covered = false;
+              break;
+            }
+            fg.require_finite_no_nan = true;
+            if (cur.dr.IsFiniteNoNan()) {
+              if (!fg.double_bounds.IsFiniteNoNan()) {
+                fg.double_bounds = cur.dr;
+              } else if (!fg.double_bounds.is_empty) {
+                const double lo = std::max(fg.double_bounds.lo, cur.dr.lo);
+                const double hi = std::min(fg.double_bounds.hi, cur.dr.hi);
+                fg.double_bounds = lo > hi ? DoubleRange::Empty()
+                                           : DoubleRange::Finite(lo, hi);
+              }
+              if (fg.double_bounds.is_empty) covered = false;
+            }
+          }
+          frame_slot_used[inst.lhs] = 1;
+        }
         break;
+      }
       case Kind::kCheckBool:
         reqs[inst.lhs].need_bool = true;
         tighten_int(inst.lhs,
@@ -2918,6 +3490,10 @@ StageWpGuard ComputeStageWpGuard(const LambScalar& program) {
           }
           const auto lc = Int64ImmValue(program, inst.lhs);
           const auto rc = Int64ImmValue(program, inst.rhs);
+          const bool l_in = li.kind == Kind::kInput;
+          const bool r_in = ri.kind == Kind::kInput;
+          const bool l_fs = li.kind == Kind::kFrameSlot;
+          const bool r_fs = ri.kind == Kind::kFrameSlot;
           if (inst.op == kAdd) {
             if (rc) {
               tighten_int(inst.lhs, ClampInt128Range(I128{target.lo} - *rc,
@@ -2925,6 +3501,24 @@ StageWpGuard ComputeStageWpGuard(const LambScalar& program) {
             } else if (lc) {
               tighten_int(inst.rhs, ClampInt128Range(I128{target.lo} - *lc,
                                                      I128{target.hi} - *lc));
+            } else if (l_in && r_fs) {
+              out.param_guards.push_back(WpParamGuard{
+                  .op = WpParamOp::kIntAdd,
+                  .input_slot = li.lhs,
+                  .rhs_slot = ri.lhs,
+                  .input_type = li.type,
+                  .rhs_type = ri.type,
+                  .int_target = target,
+              });
+            } else if (l_fs && r_in) {
+              out.param_guards.push_back(WpParamGuard{
+                  .op = WpParamOp::kIntAdd,
+                  .input_slot = ri.lhs,
+                  .rhs_slot = li.lhs,
+                  .input_type = ri.type,
+                  .rhs_type = li.type,
+                  .int_target = target,
+              });
             } else {
               const I128 lh = CeilDivPos(I128{target.lo}, 2);
               const I128 hh = FloorDivPos(I128{target.hi}, 2);
@@ -2941,6 +3535,24 @@ StageWpGuard ComputeStageWpGuard(const LambScalar& program) {
             } else if (lc) {
               tighten_int(inst.rhs, ClampInt128Range(I128{*lc} - target.hi,
                                                      I128{*lc} - target.lo));
+            } else if (l_in && r_fs) {
+              out.param_guards.push_back(WpParamGuard{
+                  .op = WpParamOp::kIntSubRhs,
+                  .input_slot = li.lhs,
+                  .rhs_slot = ri.lhs,
+                  .input_type = li.type,
+                  .rhs_type = ri.type,
+                  .int_target = target,
+              });
+            } else if (l_fs && r_in) {
+              out.param_guards.push_back(WpParamGuard{
+                  .op = WpParamOp::kIntSubLhs,
+                  .input_slot = ri.lhs,
+                  .rhs_slot = li.lhs,
+                  .input_type = ri.type,
+                  .rhs_type = li.type,
+                  .int_target = target,
+              });
             } else if (target.lo <= 0 && target.hi >= 0) {
               const I128 m =
                   std::min(-I128{target.lo}, I128{target.hi}) / I128{2};
@@ -2971,24 +3583,74 @@ StageWpGuard ComputeStageWpGuard(const LambScalar& program) {
               mul_const(inst.lhs, *rc);
             } else if (lc) {
               mul_const(inst.rhs, *lc);
+            } else if (l_in && r_fs) {
+              out.param_guards.push_back(WpParamGuard{
+                  .op = WpParamOp::kIntMul,
+                  .input_slot = li.lhs,
+                  .rhs_slot = ri.lhs,
+                  .input_type = li.type,
+                  .rhs_type = ri.type,
+                  .int_target = target,
+              });
+            } else if (l_fs && r_in) {
+              out.param_guards.push_back(WpParamGuard{
+                  .op = WpParamOp::kIntMul,
+                  .input_slot = ri.lhs,
+                  .rhs_slot = li.lhs,
+                  .input_type = ri.type,
+                  .rhs_type = li.type,
+                  .int_target = target,
+              });
             } else if (target.IsFull()) {
               const IntRange i32 =
                   IntRange::Bounded(std::numeric_limits<int32_t>::min(),
                                     std::numeric_limits<int32_t>::max());
               tighten_int(inst.lhs, i32);
               tighten_int(inst.rhs, i32);
+            } else if (target.lo <= 0 && target.hi >= 0) {
+              const I128 m = std::min(-I128{target.lo}, I128{target.hi});
+              const double sd = std::floor(std::sqrt(static_cast<double>(m)));
+              int64_t s = static_cast<int64_t>(std::min<double>(
+                  sd,
+                  static_cast<double>(std::numeric_limits<int32_t>::max())));
+              while (s > 0 && I128{s} * I128{s} > m) --s;
+              if (s >= 1) {
+                const IntRange sr = IntRange::Bounded(-s, s);
+                tighten_int(inst.lhs, sr);
+                tighten_int(inst.rhs, sr);
+              } else {
+                covered = false;
+              }
             } else {
               covered = false;
             }
             break;
           }
-          if (inst.op == kModulo && inst.type == ValueType::kInt64 && rc &&
-              *rc != 0 && target.IsFull()) {
-            if (*rc == -1) {
-              tighten_int(inst.lhs, IntRange::Bounded(IntRange::kMin + 1,
-                                                      IntRange::kMax));
+          if (inst.op == kModulo && inst.type == ValueType::kInt64 &&
+              target.IsFull()) {
+            if (rc && *rc != 0) {
+              if (*rc == -1) {
+                tighten_int(inst.lhs, IntRange::Bounded(IntRange::kMin + 1,
+                                                        IntRange::kMax));
+              }
+              break;
             }
-            break;
+            if (r_fs && ri.type == ValueType::kInt64) {
+              if (l_in) {
+                out.param_guards.push_back(WpParamGuard{
+                    .op = WpParamOp::kIntDivMod,
+                    .input_slot = li.lhs,
+                    .rhs_slot = ri.lhs,
+                    .input_type = li.type,
+                    .rhs_type = ri.type,
+                });
+              } else {
+                record_frame_nonzero(ri.lhs, ri.type);
+                tighten_int(inst.lhs, IntRange::Bounded(IntRange::kMin + 1,
+                                                        IntRange::kMax));
+              }
+              break;
+            }
           }
           if ((inst.op == kShiftLeft || inst.op == kShiftRight) &&
               inst.type == ValueType::kInt64 && !has_int_req) {
@@ -3016,15 +3678,73 @@ StageWpGuard ComputeStageWpGuard(const LambScalar& program) {
               covered = false;
             }
           };
+          const bool l_num =
+              li.type == ValueType::kDouble || li.type == ValueType::kInt64;
+          const bool r_num =
+              ri.type == ValueType::kDouble || ri.type == ValueType::kInt64;
           if (inst.op == kAdd || inst.op == kSubtract) {
-            push_dbl_op(inst.lhs, sym * 0.5);
-            push_dbl_op(inst.rhs, sym * 0.5);
+            if (li.kind == Kind::kInput && ri.kind == Kind::kFrameSlot &&
+                l_num && r_num) {
+              out.param_guards.push_back(WpParamGuard{
+                  .op = WpParamOp::kDblAddSub,
+                  .input_slot = li.lhs,
+                  .rhs_slot = ri.lhs,
+                  .input_type = li.type,
+                  .rhs_type = ri.type,
+                  .dbl_target = sym,
+              });
+            } else if (li.kind == Kind::kFrameSlot && ri.kind == Kind::kInput &&
+                       l_num && r_num) {
+              out.param_guards.push_back(WpParamGuard{
+                  .op = WpParamOp::kDblAddSub,
+                  .input_slot = ri.lhs,
+                  .rhs_slot = li.lhs,
+                  .input_type = ri.type,
+                  .rhs_type = li.type,
+                  .dbl_target = sym,
+              });
+            } else {
+              push_dbl_op(inst.lhs, sym * 0.5);
+              push_dbl_op(inst.rhs, sym * 0.5);
+            }
             break;
           }
           if (inst.op == kMultiply) {
-            const double b = std::sqrt(sym) * 0.5;
-            push_dbl_op(inst.lhs, b);
-            push_dbl_op(inst.rhs, b);
+            if (li.kind == Kind::kInput && ri.kind == Kind::kFrameSlot &&
+                l_num && r_num) {
+              out.param_guards.push_back(WpParamGuard{
+                  .op = WpParamOp::kDblMul,
+                  .input_slot = li.lhs,
+                  .rhs_slot = ri.lhs,
+                  .input_type = li.type,
+                  .rhs_type = ri.type,
+                  .dbl_target = sym,
+              });
+            } else if (li.kind == Kind::kFrameSlot && ri.kind == Kind::kInput &&
+                       l_num && r_num) {
+              out.param_guards.push_back(WpParamGuard{
+                  .op = WpParamOp::kDblMul,
+                  .input_slot = ri.lhs,
+                  .rhs_slot = li.lhs,
+                  .input_type = ri.type,
+                  .rhs_type = li.type,
+                  .dbl_target = sym,
+              });
+            } else if (li.kind == Kind::kInput && ri.kind == Kind::kInput &&
+                       l_num && r_num) {
+              out.param_guards.push_back(WpParamGuard{
+                  .op = WpParamOp::kDblMulSlots,
+                  .input_slot = li.lhs,
+                  .rhs_slot = ri.lhs,
+                  .input_type = li.type,
+                  .rhs_type = ri.type,
+                  .dbl_target = sym,
+              });
+            } else {
+              const double b = std::sqrt(sym) * 0.5;
+              push_dbl_op(inst.lhs, b);
+              push_dbl_op(inst.rhs, b);
+            }
             break;
           }
           if (inst.op == kDivide && ri.kind == Kind::kImm) {
@@ -3038,6 +3758,17 @@ StageWpGuard ComputeStageWpGuard(const LambScalar& program) {
               push_dbl_op(inst.lhs, b);
               break;
             }
+          } else if (inst.op == kDivide && li.kind == Kind::kInput &&
+                     ri.kind == Kind::kFrameSlot && l_num && r_num) {
+            out.param_guards.push_back(WpParamGuard{
+                .op = WpParamOp::kDblDiv,
+                .input_slot = li.lhs,
+                .rhs_slot = ri.lhs,
+                .input_type = li.type,
+                .rhs_type = ri.type,
+                .dbl_target = sym,
+            });
+            break;
           }
         }
         if (meta[i].MayError() || has_int_req || has_dbl_req) covered = false;
@@ -3059,8 +3790,25 @@ StageWpGuard ComputeStageWpGuard(const LambScalar& program) {
                    inst.arity == 2 && inst.type == ValueType::kInt64 &&
                    !has_int_req) {
           const auto rc = Int64ImmValue(program, inst.rhs);
+          const Inst& li = program.code[inst.lhs];
+          const Inst& ri = program.code[inst.rhs];
           if (rc && *rc != 0) {
             if (*rc == -1) {
+              tighten_int(inst.lhs, IntRange::Bounded(IntRange::kMin + 1,
+                                                      IntRange::kMax));
+            }
+          } else if (ri.kind == Kind::kFrameSlot &&
+                     ri.type == ValueType::kInt64) {
+            if (li.kind == Kind::kInput) {
+              out.param_guards.push_back(WpParamGuard{
+                  .op = WpParamOp::kIntDivMod,
+                  .input_slot = li.lhs,
+                  .rhs_slot = ri.lhs,
+                  .input_type = li.type,
+                  .rhs_type = ri.type,
+              });
+            } else {
+              record_frame_nonzero(ri.lhs, ri.type);
               tighten_int(inst.lhs, IntRange::Bounded(IntRange::kMin + 1,
                                                       IntRange::kMax));
             }
@@ -3144,6 +3892,9 @@ StageWpGuard ComputeStageWpGuard(const LambScalar& program) {
 
   for (size_t s = 0; s < by_slot.size(); ++s) {
     if (slot_used[s] != 0) out.slots.push_back(by_slot[s]);
+  }
+  for (size_t s = 0; s < by_frame_slot.size(); ++s) {
+    if (frame_slot_used[s] != 0) out.frame_slots.push_back(by_frame_slot[s]);
   }
   out.covers_all_checks = covered;
   return out;
@@ -3392,10 +4143,149 @@ struct FrameCost {
   uint32_t vecs{0};
   uint32_t icache_bytes{0};
   size_t input_cols{0};
+  size_t row_bytes{0};  // L5a: distinct input columns + output roots.
   bool heavy{false};
   bool external{false};
   bool may_error{false};
 };
+
+// Cut 3 (Opaque / Call Escape Fission): classifies each output root of a
+// projection `LambScalar` (up to 64 roots) as pure SIMD-eligible vs opaque
+// call-escape (`REGEXP_CONTAINS`, non-SIMD builtins, arena/fatal ops, or
+// escaping slice/numeric outputs) so a single opaque root never drags
+// surrounding pure columns or filters into scalar Tier B.
+[[nodiscard]] std::pair<uint64_t, uint64_t> ClassifyProjectCallEscapeRoots(
+    const LambScalar& proj) {
+  const size_t nr = proj.outputs.empty() ? 1U : proj.outputs.size();
+  const size_t n = proj.code.size();
+  if (n == 0 || nr == 0 || nr > 64U) return {0ULL, 0ULL};
+  using SF = ScalarFunctionId;
+  using VT = ValueType;
+  auto is_simd_builtin = [&](size_t idx) noexcept -> bool {
+    const Inst& inst = proj.code[idx];
+    const SF b = inst.builtin;
+    if (inst.arity == 1U && inst.lhs < n) {
+      const VT st = proj.code[inst.lhs].type;
+      if (!LambScalar::SliceInput(inst.type) && LambScalar::ByteLength(b, st)) {
+        return true;
+      }
+      if (LambScalar::SliceInput(inst.type) &&
+          (b == SF::kLower || b == SF::kUpper)) {
+        return true;
+      }
+      if ((b == SF::kRound || b == SF::kFloor || b == SF::kCeil ||
+           b == SF::kCeiling || b == SF::kTrunc || b == SF::kTruncate ||
+           b == SF::kSqrt || b == SF::kBitCount || b == SF::kAbs ||
+           b == SF::kSign || b == SF::kIsInf || b == SF::kIsNan ||
+           b == SF::kSafeNegate || b == SF::kUnixDate ||
+           b == SF::kDateFromUnixDate || b == SF::kExtractYear ||
+           b == SF::kExtractMonth || b == SF::kExtractDay ||
+           b == SF::kExtractDayofweek || b == SF::kExtractDayofyear ||
+           b == SF::kExtractQuarter || b == SF::kExtractHour ||
+           b == SF::kExtractMinute || b == SF::kExtractSecond ||
+           b == SF::kExtractMillisecond || b == SF::kExtractMicrosecond)) {
+        return true;
+      }
+    }
+    if ((b == SF::kGreatest || b == SF::kLeast) && inst.arity >= 1U) {
+      return true;
+    }
+    return b == SF::kIeeeDivide || b == SF::kDiv || b == SF::kMod ||
+           b == SF::kSafeAdd || b == SF::kSafeSubtract ||
+           b == SF::kSafeMultiply || b == SF::kSafeDivide ||
+           b == SF::kInternalBitAnd || b == SF::kInternalBitOr ||
+           b == SF::kInternalBitXor || b == SF::kInternalShiftLeft ||
+           b == SF::kInternalShiftRight;
+  };
+  auto ok_fixed = [](VT t) noexcept {
+    return t == VT::kInt64 || t == VT::kDate || t == VT::kTime ||
+           t == VT::kDouble;
+  };
+  const auto meta = proj.Analyze();
+  uint64_t pure_mask = 0ULL;
+  uint64_t escape_mask = 0ULL;
+  std::vector<uint8_t> seen(n, 0U);
+  std::vector<uint32_t> stack;
+  for (size_t ri = 0; ri < nr; ++ri) {
+    const uint32_t rid =
+        proj.outputs.empty() ? static_cast<uint32_t>(n - 1U) : proj.outputs[ri];
+    if (rid >= n) {
+      escape_mask |= (uint64_t{1} << ri);
+      continue;
+    }
+    bool is_escape = !ok_fixed(proj.code[rid].type);
+    if (!is_escape) {
+      std::fill(seen.begin(), seen.end(), 0U);
+      stack.clear();
+      stack.push_back(rid);
+      while (!stack.empty() && !is_escape) {
+        const uint32_t cur = stack.back();
+        stack.pop_back();
+        if (seen[cur] != 0U) continue;
+        seen[cur] = 1U;
+        const Inst& inst = proj.code[cur];
+        if (inst.kind == Kind::kCallBuiltin && !is_simd_builtin(cur)) {
+          is_escape = true;
+          break;
+        }
+        if (meta[cur].HasFatal() &&
+            !(inst.kind == Kind::kCallBuiltin &&
+              (inst.builtin == SF::kLower || inst.builtin == SF::kUpper)) &&
+            inst.type != VT::kNumeric) {
+          is_escape = true;
+          break;
+        }
+        proj.ForEachOperand(cur, [&](uint32_t child, LambScalar::Mask) {
+          if (child < n && seen[child] == 0U) stack.push_back(child);
+        });
+        if (const uint32_t m = proj.MaskOf(cur); m != LambScalar::kRootMask) {
+          const uint32_t mid = m - 1U;
+          if (mid < n && seen[mid] == 0U) stack.push_back(mid);
+        }
+      }
+    }
+    if (is_escape) {
+      escape_mask |= (uint64_t{1} << ri);
+    } else {
+      pure_mask |= (uint64_t{1} << ri);
+    }
+  }
+  return {pure_mask, escape_mask};
+}
+
+// Cut 6 (`L19` register-pressure vertical slicing): target L1/2 (16 KiB)
+// clamped to a 64-row multiple in `[64, 256]` so vertically sliced wide
+// projections reuse input columns hot in L1 without `llvm.licm.disable`.
+[[nodiscard]] uint32_t ComputeL1VerticalTileRows(
+    size_t bytes_per_row) noexcept {
+  constexpr size_t kL1HalfBytes = size_t{16} << 10;
+  const size_t bpr = std::max<size_t>(bytes_per_row, 16U);
+  const size_t max_rows = kL1HalfBytes / bpr;
+  if (max_rows >= 256U) return 256U;
+  if (max_rows >= 128U) return 128U;
+  return 64U;
+}
+
+// L5a: bytes one row of `frame` touches. A column costs its value plus one byte
+// for its NULL state; an input slot read by several instructions counts once.
+// A filter's output cell stands for its selection-vector entry.
+[[nodiscard]] size_t EstimateFrameRowBytes(const LambScalar& frame) {
+  auto width = [](ValueType t) noexcept -> size_t {
+    if (t == ValueType::kNumeric) return sizeof(Value) + 1U;
+    if (LambScalar::SliceInput(t)) return sizeof(StringSlice) + 1U;
+    return sizeof(int64_t) + 1U;
+  };
+  std::vector<uint8_t> seen(frame.num_inputs, 0U);
+  size_t bytes = 0;
+  for (const Inst& inst : frame.code) {
+    if (inst.kind != Kind::kInput || inst.lhs >= seen.size()) continue;
+    if (std::exchange(seen[inst.lhs], uint8_t{1}) == 0U)
+      bytes += width(inst.type);
+  }
+  if (frame.outputs.empty()) return bytes + width(frame.code.back().type);
+  for (const uint32_t r : frame.outputs) bytes += width(frame.code[r].type);
+  return bytes;
+}
 
 [[nodiscard]] FrameCost EstimateFrameCost(const LambScalar* frame,
                                           const StageInputGuards& guards,
@@ -3408,6 +4298,7 @@ struct FrameCost {
                        ? !precomputed->all_unchecked
                        : !ProveOverflowFree(*frame, guards, regime);
   cost.input_cols = frame->num_inputs;
+  cost.row_bytes = EstimateFrameRowBytes(*frame);
   const size_t n = frame->code.size();
   std::vector<size_t> last_use(n, 0);
   for (size_t i = 0; i < n; ++i) {
@@ -3493,6 +4384,8 @@ void PlanStageRegions(StageProgram& stage,
   };
 
   std::vector<FrameCost> costs(n);
+  std::vector<uint64_t> proj_pure_masks(n, 0ULL);
+  std::vector<uint64_t> proj_escape_masks(n, 0ULL);
   for (size_t i = 0; i < n; ++i) {
     const StageProgram::Op& op = stage.ops[i];
     if (StageProgram::FamilyOf(op.kind) == StageProgram::OpFamily::kCall) {
@@ -3516,6 +4409,18 @@ void PlanStageRegions(StageProgram& stage,
               : nullptr;
       costs[i] =
           EstimateFrameCost(frame, options.guards, op.regime, precomputed);
+      if (op.kind == StageProgram::OpKind::kProject && frame != nullptr) {
+        const auto [pm, em] = ClassifyProjectCallEscapeRoots(*frame);
+        proj_pure_masks[i] = pm;
+        proj_escape_masks[i] = em;
+        // Cut 3: a mixed pure + opaque multi-root projection keeps its pure
+        // SIMD roots fusible with an upstream filter and isolates the opaque
+        // roots into a trailing CallEscape region instead of forcing the whole
+        // projection to scalar.
+        if (pm != 0ULL && em != 0ULL) {
+          costs[i].external = false;
+        }
+      }
     }
     const StageOpPlanHint h = hint_at(i);
     costs[i].gprs += h.extra_live_gprs;
@@ -3534,8 +4439,13 @@ void PlanStageRegions(StageProgram& stage,
   bool reg_uses_k5b = false;
   bool reg_seen_filter_or_project = false;
   bool reg_in_external_project = false;
+  bool reg_has_wide_multiroot = false;
   bool prev_was_filter = false;
+  uint64_t reg_root_mask = 0ULL;
+  uint64_t reg_escape_root_mask = 0ULL;
+  uint64_t pending_split_escape_mask = 0ULL;
   size_t reg_state_bytes = 0;
+  size_t reg_row_bytes = 0;
   size_t prev_filter_cols = 0;
   uint32_t reg_gprs = 0;
   uint32_t reg_vecs = 0;
@@ -3543,21 +4453,34 @@ void PlanStageRegions(StageProgram& stage,
 
   auto flush_region = [&](uint32_t end) {
     TileSizingOptions t_opts;
-    t_opts.bytes_per_row = options.bytes_per_row;
+    t_opts.bytes_per_row = options.bytes_per_row != 0
+                               ? options.bytes_per_row
+                               : std::max<size_t>(reg_row_bytes, 16U);
     t_opts.state_bytes = reg_state_bytes;
     t_opts.l2_per_core_bytes = options.l2_per_core_bytes;
     t_opts.dop = options.dop;
     t_opts.grant_bytes = options.grant_bytes;
     t_opts.has_k5b_window = reg_uses_k5b;
     t_opts.allow_wide_tiles = options.allow_wide_tiles;
+    uint32_t tile_rows = ComputeCacheAwareTileRows(t_opts);
+    // Cut 6 (L19): clamp wide multi-root projection regions that exceed live
+    // register pressure to L1-tile-sized [64..256]-row vertical slices.
+    if (reg_has_wide_multiroot &&
+        (reg_gprs > options.max_live_gprs || reg_vecs > options.max_live_vecs ||
+         std::popcount(reg_root_mask) >= 5)) {
+      tile_rows =
+          std::min(tile_rows, ComputeL1VerticalTileRows(t_opts.bytes_per_row));
+    }
     regions.push_back(StageProgram::KernelRegion{
         .op_begin = reg_begin,
         .op_end = end,
         .domain_in = stage.ops[reg_begin].domain_in,
         .domain_out = stage.ops[end - 1].domain_out,
-        .tile_rows = ComputeCacheAwareTileRows(t_opts),
+        .tile_rows = tile_rows,
         .entry_cut = reg_entry,
         .uses_k5b_window = reg_uses_k5b,
+        .root_mask = reg_root_mask,
+        .escape_root_mask = reg_escape_root_mask,
     });
   };
 
@@ -3605,15 +4528,23 @@ void PlanStageRegions(StageProgram& stage,
           if (downstream_heavy || extra_cols >= 2) cut = kSelectivityDrop;
         }
       }
-      // Cut 3: 1:N expansion / non-scalar domain transition.
+      // Cut 3a: 1:N expansion / non-scalar domain transition.
       if (cut == kNone && (h.expands_rows || !CanFuseScalarDomain(out_kind))) {
         cut = kExpand;
+      }
+      // Cut 3b (Opaque / Call Escape Fission): split trailing kCallTile /
+      // kCallRow ops of a mixed pure+opaque multi-root projection into a
+      // dedicated CallEscape region so pure SIMD roots stay in Region 0.
+      if (cut == kNone && pending_split_escape_mask != 0ULL &&
+          (op.kind == StageProgram::OpKind::kCallTile ||
+           op.kind == StageProgram::OpKind::kCallRow)) {
+        cut = kExternalOrBarrier;
       }
       // Cut 4: external/arena call or irreversible sink after a may-error op,
       // or a non-sinkable barrier crossing into a projection. Keep each frame's
       // kCallTile ops grouped with their owning op: `[kCallTile..., kFilter]`
       // before any filter/project, and `[kProject, kCallTile...]` after an
-      // external projection.
+      // all-external projection.
       const bool same_filter_call_tile =
           !reg_seen_filter_or_project &&
           (op.kind == StageProgram::OpKind::kCallTile ||
@@ -3622,7 +4553,11 @@ void PlanStageRegions(StageProgram& stage,
           op.kind == StageProgram::OpKind::kCallTile && reg_in_external_project;
       const bool same_frame_call_tile =
           same_filter_call_tile || same_project_call_tile;
+      const bool mixed_project = op.kind == StageProgram::OpKind::kProject &&
+                                 proj_pure_masks[i] != 0ULL &&
+                                 proj_escape_masks[i] != 0ULL;
       if (cut == kNone && reg_may_error && !same_frame_call_tile &&
+          !mixed_project &&
           (c.external ||
            (!can_sink_stage && op.kind == StageProgram::OpKind::kProject))) {
         cut = kExternalOrBarrier;
@@ -3648,12 +4583,23 @@ void PlanStageRegions(StageProgram& stage,
         reg_uses_k5b = false;
         reg_seen_filter_or_project = false;
         reg_in_external_project = false;
+        reg_has_wide_multiroot = false;
         prev_was_filter = false;
+        reg_root_mask = 0ULL;
+        reg_escape_root_mask = 0ULL;
         reg_state_bytes = 0;
+        reg_row_bytes = 0;
         prev_filter_cols = 0;
         reg_gprs = 0;
         reg_vecs = 0;
         reg_icache = 0;
+        if (pending_split_escape_mask != 0ULL &&
+            (op.kind == StageProgram::OpKind::kCallTile ||
+             op.kind == StageProgram::OpKind::kCallRow)) {
+          reg_escape_root_mask = pending_split_escape_mask;
+          pending_split_escape_mask = 0ULL;
+          reg_in_external_project = true;
+        }
       }
     }
 
@@ -3662,6 +4608,7 @@ void PlanStageRegions(StageProgram& stage,
       reg_may_error = reg_may_error || c.may_error;
       reg_uses_k5b = reg_uses_k5b || h.uses_k5b_window;
       reg_state_bytes += h.random_state_bytes;
+      reg_row_bytes += c.row_bytes + h.extra_input_cols * sizeof(int64_t);
       reg_gprs += c.gprs;
       reg_vecs += c.vecs;
       reg_icache += c.icache_bytes;
@@ -3672,7 +4619,31 @@ void PlanStageRegions(StageProgram& stage,
         reg_in_external_project = false;
       } else if (op.kind == StageProgram::OpKind::kProject) {
         reg_seen_filter_or_project = true;
-        reg_in_external_project = c.external;
+        const uint64_t pm = proj_pure_masks[i];
+        const uint64_t em = proj_escape_masks[i];
+        if (pm != 0ULL && em != 0ULL) {
+          reg_root_mask = pm;
+          // Check whether a trailing kCallTile/kCallRow op follows before
+          // kErrorBarrier so it can open an isolated CallEscape region.
+          const bool has_trailing_call =
+              (i + 1U < n) &&
+              (stage.ops[i + 1U].kind == StageProgram::OpKind::kCallTile ||
+               stage.ops[i + 1U].kind == StageProgram::OpKind::kCallRow);
+          if (has_trailing_call) {
+            pending_split_escape_mask = em;
+          } else {
+            reg_escape_root_mask = em;
+          }
+          reg_in_external_project = false;
+          if (std::popcount(pm) >= 2) reg_has_wide_multiroot = true;
+        } else if (em != 0ULL) {
+          reg_escape_root_mask = em;
+          reg_in_external_project = c.external;
+        } else {
+          if (pm != 0ULL) reg_root_mask = pm;
+          reg_in_external_project = c.external;
+          if (op.aux >= 2U) reg_has_wide_multiroot = true;
+        }
       }
     }
   }
@@ -3683,12 +4654,18 @@ void PlanStageRegions(StageProgram& stage,
 
 bool CanFuseStageEdge(const FusionNodeDesc& producer,
                       const FusionNodeDesc& consumer) noexcept {
-  return producer.scalar_eligible && consumer.scalar_eligible &&
-         CanFuseScalarDomain(producer.domain_kind) &&
-         CanFuseScalarDomain(consumer.domain_kind) && !producer.shared_cte &&
+  const bool consumer_ok =
+      (consumer.scalar_eligible && CanFuseScalarDomain(consumer.domain_kind)) ||
+      (consumer.terminal_reduce_sink &&
+       consumer.domain_kind == DomainKind::kGroup);
+  const bool fanout_ok =
+      producer.user_count == 1 ||
+      (producer.allow_multi_consumer && producer.user_count >= 2);
+  return producer.scalar_eligible &&
+         CanFuseScalarDomain(producer.domain_kind) && consumer_ok &&
+         (!producer.shared_cte || producer.allow_multi_consumer) &&
          !consumer.shared_cte && !producer.has_regions &&
-         !consumer.has_regions && producer.user_count == 1 &&
-         consumer.covers_input;
+         !consumer.has_regions && fanout_ok && consumer.covers_input;
 }
 
 std::vector<FusionSpan> PlanMaximalFusion(
@@ -3699,15 +4676,18 @@ std::vector<FusionSpan> PlanMaximalFusion(
   std::vector<uint8_t> extended(n, 0);
 
   for (size_t i = 0; i < n; ++i) {
-    if (!nodes[i].scalar_eligible || !CanFuseScalarDomain(nodes[i].domain_kind))
-      continue;
+    const bool is_scalar =
+        nodes[i].scalar_eligible && CanFuseScalarDomain(nodes[i].domain_kind);
+    const bool is_terminal_reduce = nodes[i].terminal_reduce_sink &&
+                                    nodes[i].domain_kind == DomainKind::kGroup;
+    if (!is_scalar && !is_terminal_reduce) continue;
     const uint32_t p = nodes[i].producer;
     if (p < i && CanFuseStageEdge(nodes[p], nodes[i])) {
       span_begin[i] =
           span_begin[p] != FusionNodeDesc::kNoProducer ? span_begin[p] : p;
       span_len[i] = span_len[p] + 1U;
       extended[p] = 1;
-    } else {
+    } else if (is_scalar) {
       span_begin[i] = static_cast<uint32_t>(i);
       span_len[i] = 1;
     }
@@ -3721,6 +4701,30 @@ std::vector<FusionSpan> PlanMaximalFusion(
     }
   }
   return spans;
+}
+
+std::vector<FanoutGroup> PlanMultiConsumerFanout(
+    std::span<const FusionNodeDesc> nodes) {
+  const size_t n = nodes.size();
+  std::vector<std::vector<uint32_t>> by_producer(n);
+  for (size_t i = 0; i < n; ++i) {
+    const uint32_t p = nodes[i].producer;
+    if (p >= i) continue;
+    const auto& prod = nodes[p];
+    const auto& cons = nodes[i];
+    if (!prod.allow_multi_consumer) continue;
+    if (CanFuseStageEdge(prod, cons)) {
+      by_producer[p].push_back(static_cast<uint32_t>(i));
+    }
+  }
+  std::vector<FanoutGroup> groups;
+  for (size_t p = 0; p < n; ++p) {
+    if (by_producer[p].size() >= 2) {
+      groups.push_back(FanoutGroup{.producer = static_cast<uint32_t>(p),
+                                   .consumers = std::move(by_producer[p])});
+    }
+  }
+  return groups;
 }
 
 namespace {

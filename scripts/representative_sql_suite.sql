@@ -560,3 +560,43 @@ WHERE d.region = 0
 SELECT r, COUNT(DISTINCT k), COUNT(DISTINCT b), SUM(a)
 FROM t
 GROUP BY r;
+
+-- ===========================================================================
+-- sarg-ineq: DIV sargability and inequality closure (expression rewrites)
+-- ===========================================================================
+
+-- @query sarg_ineq_div_range tags=sarg,expr
+SELECT COUNT(*), SUM(b)
+FROM t
+WHERE DIV(a, 10) = 42;
+
+-- @query sarg_ineq_closure_bound tags=sarg,expr
+SELECT COUNT(*)
+FROM t
+WHERE b < a AND a <= 100;
+
+-- ===========================================================================
+-- cascades-rules: cost-based Cascades logical alternatives (each query
+-- makes one W3-A rule fire on real SQL)
+-- ===========================================================================
+
+-- @query cr_join_disjunction_union_all tags=cascades,join,or
+SELECT COUNT(*), SUM(t_fk.v)
+FROM dim JOIN t_fk ON dim.k = t_fk.k OR dim.w = t_fk.v;
+
+-- @query cr_eager_distinct_agg_below_join tags=cascades,join,agg,distinct
+SELECT dim.region, COUNT(DISTINCT t.a), MAX(t.b)
+FROM t JOIN dim ON t.k = dim.k
+WHERE dim.w < 600
+GROUP BY dim.region;
+
+-- @query cr_split_multi_distinct_global tags=cascades,agg,distinct
+SELECT COUNT(DISTINCT g), COUNT(DISTINCT b), COUNT(*)
+FROM t
+WHERE a < 100;
+
+-- @query cr_lazy_agg_over_unique_join tags=cascades,join,agg
+SELECT dim.cat, x.total, x.n
+FROM (SELECT k, SUM(a) AS total, COUNT(*) AS n FROM t GROUP BY k) x
+JOIN dim ON x.k = dim.k
+WHERE dim.region = 3 AND dim.cat = 'BETA';

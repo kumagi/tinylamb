@@ -509,7 +509,6 @@ TEST_F(SortShapeTest, BothShapesForwardParameterSlots) {
 TEST_F(SortShapeTest, ThePolicyDefinesTheRowCapacityOfEachShape) {
   SortMemoryPolicy memory;
   memory.memory_budget_bytes = 64 * kSortEstimatedRowBytes;  // exactly 64 rows
-  memory.merge_window_rows = 8;
 
   const BufferedSortPlan buffered(Leaf(), KeysOf({BinaryKey(KKey())}), memory);
   const ExternalMergeSortPlan spilling(Leaf(), KeysOf({BinaryKey(KKey())}),
@@ -521,13 +520,11 @@ TEST_F(SortShapeTest, ThePolicyDefinesTheRowCapacityOfEachShape) {
   EXPECT_EQ(buffered.RowCapacity(), 64U);
   EXPECT_EQ(spilling.RowCapacity(), 64U);
   EXPECT_EQ(spilling.SpillThresholdRows(), 64U);
-  EXPECT_EQ(spilling.MergeWindowRows(), 8U);
   // The default policy is the optimizer's MemoryBudget expressed in rows.
   const SortMemoryPolicy defaults;
   EXPECT_EQ(SortRowCapacity(),
             defaults.memory_budget_bytes / kSortEstimatedRowBytes);
   EXPECT_EQ(defaults.memory_budget_bytes, kSortDefaultMemoryBudgetBytes);
-  EXPECT_EQ(defaults.merge_window_rows, kSortDefaultMergeWindowRows);
   EXPECT_EQ(buffered.Strategy(), SortStrategy::kBuffered);
   // A zero budget is the unbounded policy: it must not divide by zero, and it
   // must not push every input onto the spill shape either.
@@ -556,7 +553,6 @@ TEST_F(SortShapeTest, TheBaseSortNodeStaysAPlainSortPlan) {
   EXPECT_TRUE(legacy.MemorySuffix().empty());
   EXPECT_EQ(legacy.Strategy(), SortStrategy::kBuffered);
   EXPECT_EQ(legacy.Memory().memory_budget_bytes, kSortDefaultMemoryBudgetBytes);
-  EXPECT_EQ(legacy.Memory().merge_window_rows, kSortDefaultMergeWindowRows);
   TransactionContext ctx = database_->BeginContext();
   const Executor executor = legacy.EmitExecutor(ctx);
   ASSERT_NE(executor, nullptr);
@@ -579,7 +575,6 @@ TEST_F(SortShapeTest, TheBaseSortNodeStaysAPlainSortPlan) {
 TEST_F(SortShapeTest, ExplainNamesTheShapeAndItsMemoryContract) {
   SortMemoryPolicy memory;
   memory.memory_budget_bytes = 320;  // 5 rows of the estimated width
-  memory.merge_window_rows = 16;
   const Plan buffered = std::make_shared<BufferedSortPlan>(
       Leaf(), KeysOf({BinaryKey(KKey())}), memory);
   const Plan spilling = std::make_shared<ExternalMergeSortPlan>(
@@ -588,8 +583,7 @@ TEST_F(SortShapeTest, ExplainNamesTheShapeAndItsMemoryContract) {
   EXPECT_EQ(buffered->ToString(),
             "BufferedSort: [k ASC] (buffered, budget=320B, rows=5)");
   EXPECT_EQ(spilling->ToString(),
-            "ExternalMergeSort: [k ASC] (spill runs, budget=320B, rows=5, "
-            "window=16)");
+            "ExternalMergeSort: [k ASC] (spill runs, budget=320B, rows=5)");
   std::ostringstream dump;
   spilling->Dump(dump, 0);
   EXPECT_NE(dump.str().find("ExternalMergeSort: [k ASC]"), std::string::npos)
@@ -692,7 +686,6 @@ TEST_F(SortShapeTest, UnifiedSortRuleSelectsBothSidesOfTheSplit) {
       std::dynamic_pointer_cast<ExternalMergeSortPlan>(spilled.front().plan);
   ASSERT_NE(merging, nullptr);
   EXPECT_EQ(merging->SpillThresholdRows(), capacity);
-  EXPECT_EQ(merging->MergeWindowRows(), SortMemoryPolicy{}.merge_window_rows);
   EXPECT_EQ(merging->Memory().memory_budget_bytes,
             SortMemoryPolicy{}.memory_budget_bytes);
   EXPECT_EQ(spilled.front().estimated_rows, above);
@@ -768,7 +761,6 @@ TEST_F(SortShapeTest, EachShapeEmitsItsOwnOperatorConfiguration) {
   TransactionContext ctx = database_->BeginContext();
   SortMemoryPolicy memory;
   memory.memory_budget_bytes = 64 * kSortEstimatedRowBytes;  // 64-row capacity
-  memory.merge_window_rows = 4;
 
   std::vector<Row> rows;
   rows.reserve(32);
@@ -784,13 +776,10 @@ TEST_F(SortShapeTest, EachShapeEmitsItsOwnOperatorConfiguration) {
   EXPECT_EQ(buffered_plan->Memory().memory_budget_bytes,
             memory.memory_budget_bytes);
   EXPECT_EQ(buffered_plan->RowCapacity(), 64U);
-  EXPECT_EQ(buffered_plan->Memory().merge_window_rows,
-            memory.merge_window_rows);
   EXPECT_EQ(spilling_plan->Strategy(), SortStrategy::kExternalMerge);
   EXPECT_EQ(spilling_plan->Memory().memory_budget_bytes,
             memory.memory_budget_bytes);
   EXPECT_EQ(spilling_plan->SpillThresholdRows(), 64U);
-  EXPECT_EQ(spilling_plan->MergeWindowRows(), memory.merge_window_rows);
 
   std::ostringstream plan_dump;
   spilling_plan->Dump(plan_dump, 0);
@@ -831,7 +820,6 @@ TEST_F(SortShapeTest, BothShapesReturnTheSameRowsInTheSameOrder) {
   }
   SortMemoryPolicy memory;
   memory.memory_budget_bytes = 8 * kSortEstimatedRowBytes;  // 8-row capacity
-  memory.merge_window_rows = 4;
 
   TransactionContext ctx = database_->BeginContext();
   const std::vector<Row> from_buffered =

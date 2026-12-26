@@ -70,6 +70,7 @@ class IndexScan : public ExecutorBase {
   bool TrySetSparseProjection(const std::vector<NamedExpression>& columns,
                               const Expression& extra_predicate = nullptr);
   void Dump(std::ostream& o, int indent) const override;
+  [[nodiscard]] uint64_t RowsVisited() const noexcept { return rows_visited_; }
 
  private:
   [[nodiscard]] std::optional<slot_t> ResolveFilterTableCol(
@@ -77,9 +78,13 @@ class IndexScan : public ExecutorBase {
   void CompileIntegerPeeks();
   void OpenRange(const std::vector<Value>& begin_key,
                  const std::vector<Value>& end_key);
+  void OpenEncodedRange(const std::string& raw_begin,
+                        const std::string& raw_end);
   // Look-ahead cursor `kIndexScanPrefetchDistance` entries ahead of `iter_`.
   void OpenPrefetch(const std::vector<Value>& begin_key,
                     const std::vector<Value>& end_key);
+  void OpenEncodedPrefetch(const std::string& raw_begin,
+                           const std::string& raw_end);
   void AdvancePrefetch();
   void StepIterators();
   bool AdvanceSkipScanPrefix();

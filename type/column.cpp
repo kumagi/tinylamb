@@ -380,6 +380,10 @@ Status CoercePart(const Column& part, const std::string& owner, Value* v) {
     return InvArg("cannot coerce " + std::string(ValueTypeToString(v->type)) +
                   " to " + part.RuntimeSqlTypeName() + " in column " + owner);
   }
+  if (!v->IsNull() && !part.HasNestedType() && part.Type() == VT::kVarChar &&
+      v->type == VT::kVarChar && !v->IsJson() && part.GetCollation() != 0) {
+    v->SetCollation(part.GetCollation());
+  }
   return Status::kSuccess;
 }
 

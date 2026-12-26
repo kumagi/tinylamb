@@ -347,6 +347,13 @@ class Table {
     return incarnation_state_ != nullptr &&
            incarnation_state_->RowsRewrittenInPlace();
   }
+  [[nodiscard]] std::optional<uint64_t> UnanalyzedMutationUpperBound(
+      uint64_t stats_layout_gen) const noexcept {
+    return incarnation_state_ == nullptr
+               ? std::nullopt
+               : incarnation_state_->UnanalyzedMutationUpperBound(
+                     stats_layout_gen);
+  }
   void AddPendingColumnarRows(uint64_t count) const noexcept {
     if (incarnation_state_ != nullptr) {
       incarnation_state_->AddPendingColumnarRows(count);

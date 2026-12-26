@@ -11,7 +11,7 @@ namespace tinylamb {
 
 class SortDistinctPlan final : public PlanBase {
  public:
-  explicit SortDistinctPlan(Plan child);
+  explicit SortDistinctPlan(Plan child, bool order_proven_by_planner = false);
 
   [[nodiscard]] PlanKind NodeKind() const noexcept override {
     return PlanKind::kSortDistinct;
@@ -67,12 +67,16 @@ class SortDistinctPlan final : public PlanBase {
     return child_->OrderIsMeasured();
   }
   [[nodiscard]] bool EnforcesDistinct() const override { return true; }
+  [[nodiscard]] bool OrderProvenByPlanner() const noexcept {
+    return order_proven_by_planner_;
+  }
   void Dump(std::ostream& output, int indent) const override;
   [[nodiscard]] std::string ToString() const override;
 
  private:
   Plan child_;
   TableStatistics stats_;
+  bool order_proven_by_planner_{false};
 };
 
 }  // namespace tinylamb

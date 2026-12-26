@@ -47,9 +47,33 @@ after clearing null-supplying columns via `Column::Projected`.
   `StageEvalEnabled()` / `SetStageEvalDisabledForProcess()` (controlled by
   `TINYLAMB_JIT_TIER=ast`, case-insensitive, participating in
   `query/plan_cache.hpp` bit 8).
-- `jit.{hpp,cpp}` — optional LLVM ORC (`TINYLAMB_HAS_LLVM`, **LLVM ≥ 21**;
+- `jit.hpp`, `jit_runtime.hpp`, `jit_internal.hpp`, and `jit*.cpp` — optional
+  LLVM ORC (`TINYLAMB_HAS_LLVM`, **LLVM ≥ 21**;
   `CMakeLists.txt` rejects `LLVM_VERSION_MAJOR < 21` and `jit_runtime.hpp`
   enforces `#error`, isolating only `LLVM_VERSION_MAJOR >= 23` differences).
+  The implementation is split into responsibility-based translation units
+  sharing private declarations/helpers in `jit_internal.hpp` (both LLVM-ON and
+  LLVM-OFF build cleanly):
+  - `jit.cpp` — public facade, stage dispatch (`RunStage`, `RunReduceStage`,
+    `CompileStage`), singleflight slot scheduling (`EnsureCompiledSlot`,
+    `TryScheduleAsyncSlot`, `ChargeCompiledHandle`), and LLVM-OFF fallbacks.
+  - `jit_core.cpp` — ORC JIT engine, `CompilerPool`, tiered `M5` pass
+    pipelines (Tier A/B/D), `JitCacheRegistry`, stats, and module dumping.
+  - `jit_helpers.cpp` — shared IR/lane/numeric/hash/alias/descriptor helpers
+    (`EmitRegion`, `EmitRegionOp`, `EmitUnarySsa`, `EmitBinarySsa`,
+    `EmitNumericBuiltin`, `EmitLaneLoad`/`EmitLaneNulls`, `EmitAppendPair`,
+    `EmitIsFiniteBits`, `DisjointTags`/`TagDisjointMemOps`, `OpenDescFn`).
+  - `jit_scalar.cpp` — `CodegenBuilder::EmitStage` (scalar, SIMD, packed,
+    reduce, and fused star-join/grouped-agg stage lowering).
+  - `jit_agg.cpp` — grouped-aggregate SoA/record emission (`AggRecordIr`,
+    `AggColumnsIr`, `EmitGroupedAggSoa`, `EmitGroupedAggStage`) and dispatch.
+  - `jit_probe.cpp` — `JitHtProbeStage` (`EmitHtProbeStage`, `EmitHtLookup*`,
+    `HtTupleCommonDesc`, `KeyWriter`) and composite/star-join probe dispatch.
+  - `jit_encoded.cpp` — `JitEncodedStage` and `JitEncodedCodecStage`
+    (FastLanes/Dict/ForBp/Rle codecs, `LookupOrCompileEncodedStage`).
+  - `jit_window_sort.cpp` — `JitWindowStage` (`EmitWindowKernel`,
+    `EvalWindowScanCommon`, outlined `ws.{dbl,daba}.step` bounded DABA helper)
+    and K15 sort/Top-N stage kernels (`SortKeySink`, `EmitSortKey`).
   **Canonical JIT scope (Q7=A, `docs/ir/77-optimization-rules.md`)**:
   per-operator and query-shape-specific JIT kernels are **prohibited**; all JIT
   compilation converges on a **single unified `StageProgram` (18 first-class op
@@ -63,7 +87,29 @@ after clearing null-supplying columns via `Column::Projected`.
   `ProbeFlatAoS16Batch` over `FlatAoS16Slot` in `state_ir.hpp`, replacing
   `ProbeInlineInt64Batch` (`de2b050f`), which also works under LLVM-OFF;
   `JitProbe(kBytes)` and `CompileCallTile`/`RunCallTile` were deleted in
-  Phase 0). `CompileFusedSumDouble` is **deleted** (replaced by unified
+  Phase 0). Since Wave 3 W3-B the canonical join probe/build is `JitHtProbeStage`
+  (`EmitRegion` lowering of `StageProgram::BuildHtProbe` / `kHtInsertBuild`
+  across `FlatAoS16`, `DirectArray`, `Bitset`, `Singleton`, `Swiss16`, L15
+  first-hit expand, and star-join `u16[]` ROF steps), with `ProbeFlatAoS16Batch`
+  / `ProbeFlatAoS16PairsTierC0` kept as its Tier C0 reference. Encoded-domain
+  execution and narrow-width SIMD (`<64 x i8>`/`<32 x i16>`/`<16 x i32>`) run
+  through `JitEncodedStage` and `JitEncodedCodecStage` across all 6 read kinds
+  (`Flat`/`Const`/`Dict`/`ForBp`/`Rle`/`RowRef`, FastLanes 1024-value unpack,
+  dictionary-domain filter/probe, S1–S5 scheduling); compiled Window execution
+  (`boundary_mask`, branchless `ROW_NUMBER`/`RANK`/`DENSE_RANK`/`LAG`/`LEAD`,
+  and circular-buffer fixed-`ROWS` invertible frames) runs through
+  `JitWindowStage` with `EvalWindow*TierC0` as its Tier C0 reference.
+  `JitHtProbeStage`, `JitWindowStage`, and `JitEncodedCodecStage` share one
+  `LazyKernelFamily` (per-(tier, opt, kernel) singleflight cache key, async
+  single-flight + permanent-failure latches, global budget check): every
+  fixed kernel is a lazily compiled single-function module, and
+  `JitEncodedCodecStage::Acquire(Kernel)` returns a handle only when that
+  kernel is compiled (other methods serve Tier C0), so callers' `lamb_*` /
+  `ht_probe_llvm_rows` counters stay exact. `FilterDictCodesU8` runs the
+  shared `kDictFilterU8` kernel. Unchecked pow2 `*` lowering shifts the
+  operand opposite `ScalarInstFacts::pow2_from_lhs` (the factor may be a
+  guarded singleton such as a C14 `kFrameSlot`, not only a `kImm`).
+  `CompileFusedSumDouble` is **deleted** (replaced by unified
   `CompileReduceStage` / `RunReduceStage` in Phase 2-J Slice A) and standalone
   `JitGroupAggKernel` / `EmitGroupAgg` is **deleted** (absorbed into unified
   `JitInt64Kernels::{Compile,Lookup,Run}GroupedAggStage` on `StageProgram`
@@ -71,6 +117,40 @@ after clearing null-supplying columns via `Column::Projected`.
   `JitBranchlessProgram` / `BranchlessCache` / `TINYLAMB_DISABLE_FAST_COMPOSE`
   are already retired, and `JitBatchKernel` in `jit_batch.hpp` is a thin C++
   control loop with no LLVM codegen.
+  - **`EmitRegion` walker & `RegionValueEnv` (P1-1 / L-P1-4)**:
+    `CodegenBuilder::EmitRegion(width, …, stage, op_begin, op_end, …,
+    RegionHooks)` emits one `[op_begin, op_end)` slice of a `StageProgram` as a
+    loop of `width`-lane groups over a shared `RegionValueEnv` carrying
+    `width`, `lane`, `row`, `state`, `keys`, `key_null_mask`, `hash`,
+    `group_ptr`, `gid`, `row_for_src`, `cont_bb`, and `bail_bb`.
+    `EmitRegionOp` is its only (exhaustive) op switch, and an emitter supplies
+    physical access through `RegionHooks` (with `NoRegionBegin` /
+    `NoRegionOp` / `DefaultRegionEnd` defaults) covering `read` (`kDecode` /
+    `kScanCol`), `filter`, `project`, `key_pack`, `key_norm`, `hash`,
+    `ht_probe`, `ht_upsert_hit`, `ht_insert_build`, `topn_fence`, `agg_update`,
+    `agg_finalize`, `out_store`, and `barrier`. Every loop goes through `EmitLoopRegion(width, …)`,
+    `EmitTiledLoopRegion` (tiles of a planned region) or
+    `EmitWord64LoopRegion` (one NULL word per step) — never hand-write a loop or
+    a separate scalar tail: call the same body with `width == 1`. Lane helpers
+    take their integer, mask, and constant types from the operands (`LaneC`,
+    `LaneB`, `LaneTy`, `EmitUnarySsa`, `EmitBinarySsa`, `EmitNumericBuiltin`,
+    `InViewIr`), so scalar `evaluate` and SIMD `eval_vec` share one definition
+    of SQL semantics. Also shared: `EmitLaneLoad` / `EmitLaneNulls` (bitmap bits
+    of a lane group), `EmitAppendRows` / `EmitAppendPair` (compaction),
+    `EmitFastLanesCodes` / `EmitFrameLanes` (codecs), `DisjointTags` /
+    `TagDisjointMemOps` (the only builder of `!alias.scope` domains),
+    `OpenDescFn` + `DescField(&Desc::member)` (descriptor kernels; no
+    hand-written offsets), `AggRecordIr` / `AggColumnsIr` (grouped aggregation),
+    and `SortKeySink` / `EmitSortKey` (sort keys). A row-invariant filter must
+    branch around its loop instead of masking it: LLVM unswitches the mask into
+    an empty counted loop, which the G5 gate reports as `dead_loops`.
+  - **L5a tiles**: `PlanStageRegions` sizes each region from the row width of
+    its own frames (distinct input columns plus output roots;
+    `StagePlanOptions::bytes_per_row` overrides) against half of L2, or half of
+    L1 for vertically sliced multi-root projections. Every multi-pass nest runs
+    in those tiles: L19 slices, the Cut-2 filter/compact/gather pair, and the
+    conjunct chain of `EmitEncodedStage` (`es.tile`). A single fused pass is not
+    tiled.
   - **Tiered `M5` pipeline & compiler pool**: `TINYLAMB_JIT_TIER=a|b|d|ast`
     overrides (`a|b|d` are part of all JIT cache keys; `ast` disables stage
     evaluation via `StageEvalEnabled()` in `scalar_utils.cpp` and sets
@@ -159,7 +239,12 @@ after clearing null-supplying columns via `Column::Projected`.
   `FactStrength` (`null_strength`/`error_strength`/`range_strength`, never
   laundering `kGuarded` into `kProven`); new passes must follow `U4a` (direct
   IR rewrite or exhaustively consumed fields — no advisory 0-reader `*Hint`
-  side tables, enforced by `scripts/check_wiring.py`). `lamb_scalar.hpp` stores
+  side tables, enforced by `scripts/check_wiring.py`). E16
+  (`HoistAcrossSiblingMasks`, `StageOptStats::masks_hoisted`) keeps one copy of
+  an expression repeated under sibling `CASE`/`OR` arm masks: a total expression
+  moves to the arms' lowest common ancestor, a fallible one only when the arms
+  exactly cover that ancestor, so no row evaluates (or fails) an expression it
+  did not evaluate before. `lamb_scalar.hpp` stores
   a topologically ordered, non-postorder explicit-mask SSA DAG (`kMask`
   dominance tree in `masks`, 3-operand side table `extra_operands`, static
   `kImm` in `imm_words`, query-bound `kFrameSlot(slot, eq_group)` for E8
@@ -183,9 +268,16 @@ after clearing null-supplying columns via `Column::Projected`.
   the batch evaluator uses.
 - `rewrite.{hpp,cpp}` (`ExpressionPattern/Rule/RuleSet/Rewriter`,
   `ExpressionRuleSet::Default`: folding, boolean identity, De Morgan,
-  comparison canonicalization, `sarg_simplify`, and SARGability rewrites),
+  comparison canonicalization, `sarg_simplify` (which also closes
+  column-vs-column `<`/`<=`/`=` chains inside an all-non-throwing predicate
+  conjunction: derived constant bounds, every weak cycle (an SCC of the
+  `<=`/`=` graph with a non-`=` edge, e.g. `a <= b AND b <= c AND c <= a`) ->
+  the spanning chain `a = b AND a = c`, strict cycles / emptied ranges ->
+  FALSE), and SARGability rewrites),
   `sarg_set.{hpp,cpp}` (`SargDomain`/`SargInterval`/`SargSet` sorted disjoint
-  interval algebra over exact non-coercing scalar domains),
+  interval algebra over exact non-coercing scalar domains, including INTERVAL
+  as a dense domain under the evaluator's field-wise (months, days, nanos)
+  order),
   `proto_text.*`/`proto_schema.*`
   (serialization + `ScopedComplianceEnumOrdering`), `expr_simplify_oracle.*`
   (fuzz oracle).

@@ -1917,12 +1917,26 @@ void Table::NoteRowMutationStart(Transaction& txn,
   if (incarnation_state_ == nullptr) {
     return;
   }
-  incarnation_state_->BumpLayoutGeneration();
+  const txn_id_t writer_id =
+      (txn.ID() != 0 && txn.IsManagerAttached()) ? txn.ID() : txn_id_t{0};
+  if (incarnation_state_->RegisterWriterTxn(writer_id)) {
+    struct WriterTxnFinishHook final : TransactionFinishHook {
+      std::weak_ptr<TableIncarnation> weak_inc;
+      txn_id_t tid;
+      WriterTxnFinishHook(std::weak_ptr<TableIncarnation> inc, txn_id_t id)
+          : weak_inc(std::move(inc)), tid(id) {}
+      void OnTransactionFinished(TransactionStatus) noexcept override {
+        if (auto inc = weak_inc.lock()) {
+          inc->FinishWriterTxn(tid);
+        }
+      }
+    };
+    txn.AddFinishHook(std::make_shared<WriterTxnFinishHook>(
+        std::weak_ptr<TableIncarnation>(incarnation_state_), writer_id));
+  }
+  incarnation_state_->RecordRowMutationStart(rewrites_in_place);
   txn.AdvanceOwnLayoutGenerationCheck(incarnation_state_, 1);
   txn.NoteMutatedTableIncarnation(incarnation_state_, first_pid_);
-  if (rewrites_in_place) {
-    incarnation_state_->LatchRowRewrite();
-  }
 }
 
 StatusOr<RowPosition> Table::Insert(Transaction& txn, const Row& input_row) {

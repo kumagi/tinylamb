@@ -95,6 +95,10 @@ class TopNPlan final : public PlanBase {
   [[nodiscard]] size_t Offset() const { return offset_; }
   [[nodiscard]] bool WithTies() const { return with_ties_; }
   [[nodiscard]] size_t PriorOffset() const { return prior_offset_; }
+  void SetExplainLabel(std::string label) { explain_label_ = std::move(label); }
+  [[nodiscard]] const std::string& ExplainLabel() const noexcept {
+    return explain_label_;
+  }
   void Dump(std::ostream& output, int indent) const override;
   [[nodiscard]] std::string ToString() const override;
 
@@ -105,6 +109,7 @@ class TopNPlan final : public PlanBase {
   size_t offset_{0};
   bool with_ties_{false};
   size_t prior_offset_{0};
+  std::string explain_label_{};
   TableStatistics stats_;
 };
 

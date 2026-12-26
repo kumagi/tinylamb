@@ -15,7 +15,9 @@
 #include <string>
 #include <vector>
 
+#include "common/memory_budget.hpp"
 #include "common/random_string.hpp"
+#include "common/scope_exit.hpp"
 #include "common/status_or.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
@@ -915,6 +917,144 @@ TEST_F(SqlBugfixRegressionTest, StructWithCollatedFieldKeepsOriginalText) {
             (std::vector<std::string>{"\"XyZ\""}));
 }
 
+// C-P0-5: ExecuteDelete must not drop SubqueryExecuteFn when
+// CanDecorrelateWhereClause lacks a TransactionContext or misses composite /
+// physical column mismatches rejected by TryDecorrelate.
+TEST_F(SqlBugfixRegressionTest,
+       DeleteNotInRetainsSubqueryExecutorOnTypeMismatchAndCompositeNulls) {
+  Exec("CREATE TABLE del_a (id INT64, s STRUCT<x INT64>)");
+  Exec("CREATE TABLE del_b_same (s STRUCT<x INT64>)");
+  Exec("CREATE TABLE del_b_dbl (s STRUCT<x DOUBLE>)");
+  Exec("CREATE TABLE del_b_arity (s STRUCT<x INT64, y INT64>)");
+  Exec("INSERT INTO del_a VALUES (1, STRUCT(1)), (2, STRUCT(2))");
+  Exec("INSERT INTO del_b_same VALUES (STRUCT(NULL))");
+  Exec("INSERT INTO del_b_dbl VALUES (STRUCT(1.0))");
+  Exec("INSERT INTO del_b_arity VALUES (STRUCT(1, 2))");
+
+  Exec(
+      "DELETE FROM del_a WHERE del_a.s NOT IN "
+      "(SELECT del_b_same.s FROM del_b_same)");
+  EXPECT_EQ(Query("SELECT COUNT(*) FROM del_a"),
+            (std::vector<std::string>{"2"}));
+
+  const auto err_dbl = ErrorOf(
+      "DELETE FROM del_a WHERE del_a.s NOT IN "
+      "(SELECT del_b_dbl.s FROM del_b_dbl)");
+  if (err_dbl.has_value()) {
+    EXPECT_EQ(err_dbl->find("requires relational evaluation"),
+              std::string::npos)
+        << *err_dbl;
+    EXPECT_EQ(Query("SELECT COUNT(*) FROM del_a"),
+              (std::vector<std::string>{"2"}));
+  } else {
+    EXPECT_EQ(Query("SELECT id FROM del_a ORDER BY id"),
+              (std::vector<std::string>{"1"}));
+  }
+  const auto count_before_arity = Query("SELECT COUNT(*) FROM del_a");
+
+  const auto err_arity = ErrorOf(
+      "DELETE FROM del_a WHERE del_a.s NOT IN "
+      "(SELECT del_b_arity.s FROM del_b_arity)");
+  if (err_arity.has_value()) {
+    EXPECT_EQ(err_arity->find("requires relational evaluation"),
+              std::string::npos)
+        << *err_arity;
+  }
+  EXPECT_EQ(Query("SELECT COUNT(*) FROM del_a"), count_before_arity);
+
+  Exec("CREATE TABLE del_i (k INT64)");
+  Exec("CREATE TABLE del_u (k UINT64)");
+  Exec("CREATE TABLE del_s (k STRING)");
+  Exec("INSERT INTO del_i VALUES (1), (2)");
+  Exec("INSERT INTO del_u VALUES (1)");
+  Exec("INSERT INTO del_s VALUES ('1')");
+  const auto err_str = ErrorOf(
+      "DELETE FROM del_i WHERE del_i.k NOT IN (SELECT del_s.k FROM del_s)");
+  ASSERT_TRUE(err_str.has_value());
+  EXPECT_EQ(err_str->find("requires relational evaluation"), std::string::npos)
+      << *err_str;
+  const auto err_uint = ErrorOf(
+      "DELETE FROM del_i WHERE del_i.k NOT IN (SELECT del_u.k FROM del_u)");
+  if (!err_uint.has_value()) {
+    EXPECT_EQ(Query("SELECT k FROM del_i ORDER BY k"),
+              (std::vector<std::string>{"1"}));
+  } else {
+    EXPECT_EQ(err_uint->find("requires relational evaluation"),
+              std::string::npos)
+        << *err_uint;
+  }
+}
+
+// C2-P0-1: ExecuteUpdate must share the same context-aware decorrelation and
+// physical join column check as ExecuteDelete so mismatched / composite NOT IN
+// never drops SubqueryExecuteFn.
+TEST_F(SqlBugfixRegressionTest,
+       UpdateNotInRetainsSubqueryExecutorOnTypeMismatchAndCompositeNulls) {
+  Exec("CREATE TABLE upd_a (id INT64, s STRUCT<x INT64>)");
+  Exec("CREATE TABLE upd_b_same (s STRUCT<x INT64> NOT NULL)");
+  Exec("CREATE TABLE upd_b_dbl (s STRUCT<x DOUBLE>)");
+  Exec("CREATE TABLE upd_b_arity (s STRUCT<x INT64, y INT64>)");
+  Exec("INSERT INTO upd_a VALUES (1, STRUCT(1)), (2, STRUCT(2))");
+  Exec("INSERT INTO upd_b_same VALUES (STRUCT(NULL))");
+  Exec("INSERT INTO upd_b_dbl VALUES (STRUCT(1.0))");
+  Exec("INSERT INTO upd_b_arity VALUES (STRUCT(1, 2))");
+
+  Exec(
+      "UPDATE upd_a SET id = 99 WHERE upd_a.s NOT IN "
+      "(SELECT upd_b_same.s FROM upd_b_same)");
+  EXPECT_EQ(Query("SELECT id FROM upd_a ORDER BY id"),
+            (std::vector<std::string>{"1", "2"}));
+
+  const auto err_dbl = ErrorOf(
+      "UPDATE upd_a SET id = 99 WHERE upd_a.s NOT IN "
+      "(SELECT upd_b_dbl.s FROM upd_b_dbl)");
+  if (err_dbl.has_value()) {
+    EXPECT_EQ(err_dbl->find("requires relational evaluation"),
+              std::string::npos)
+        << *err_dbl;
+    EXPECT_EQ(Query("SELECT id FROM upd_a ORDER BY id"),
+              (std::vector<std::string>{"1", "2"}));
+  } else {
+    EXPECT_EQ(Query("SELECT id FROM upd_a ORDER BY id"),
+              (std::vector<std::string>{"1", "99"}));
+  }
+  const auto ids_before_arity = Query("SELECT id FROM upd_a ORDER BY id");
+
+  const auto err_arity = ErrorOf(
+      "UPDATE upd_a SET id = 77 WHERE upd_a.s NOT IN "
+      "(SELECT upd_b_arity.s FROM upd_b_arity)");
+  if (err_arity.has_value()) {
+    EXPECT_EQ(err_arity->find("requires relational evaluation"),
+              std::string::npos)
+        << *err_arity;
+  }
+  EXPECT_EQ(Query("SELECT id FROM upd_a ORDER BY id"), ids_before_arity);
+
+  Exec("CREATE TABLE upd_i (k INT64)");
+  Exec("CREATE TABLE upd_u (k UINT64)");
+  Exec("CREATE TABLE upd_s (k STRING)");
+  Exec("INSERT INTO upd_i VALUES (1), (2)");
+  Exec("INSERT INTO upd_u VALUES (1)");
+  Exec("INSERT INTO upd_s VALUES ('1')");
+  const auto err_str = ErrorOf(
+      "UPDATE upd_i SET k = 99 WHERE upd_i.k NOT IN (SELECT upd_s.k FROM "
+      "upd_s)");
+  ASSERT_TRUE(err_str.has_value());
+  EXPECT_EQ(err_str->find("requires relational evaluation"), std::string::npos)
+      << *err_str;
+  const auto err_uint = ErrorOf(
+      "UPDATE upd_i SET k = 99 WHERE upd_i.k NOT IN (SELECT upd_u.k FROM "
+      "upd_u)");
+  if (!err_uint.has_value()) {
+    EXPECT_EQ(Query("SELECT k FROM upd_i ORDER BY k"),
+              (std::vector<std::string>{"1", "99"}));
+  } else {
+    EXPECT_EQ(err_uint->find("requires relational evaluation"),
+              std::string::npos)
+        << *err_uint;
+  }
+}
+
 // #15057: First-class BYTES type and strict UTF-8 validation on STRING/JSON.
 TEST_F(SqlBugfixRegressionTest, BytesTypeAndToJsonConsistencyAcrossSources) {
   // Create table with BYTES and STRING columns and insert arbitrary binary
@@ -984,6 +1124,213 @@ TEST_F(SqlBugfixRegressionTest, BytesTypeAndToJsonConsistencyAcrossSources) {
       bad_insert.Value().Drain();
       EXPECT_NE(bad_insert.Value().GetStatus().GetCode(), StatusCode::kSuccess);
     }
+  }
+}
+
+TEST_F(SqlBugfixRegressionTest,
+       CompositeStructArrayNullAndNanJoinSubquerySemantics) {
+  Exec("CREATE TABLE t_struct (id INT64, s STRUCT<a INT64>)");
+  Exec("INSERT INTO t_struct VALUES (1, STRUCT(10)), (2, STRUCT(NULL))");
+  Exec("CREATE TABLE t_nested (id INT64, s STRUCT<inner_s STRUCT<a INT64>>)");
+  Exec(
+      "INSERT INTO t_nested VALUES "
+      "(1, STRUCT(STRUCT(10))), (2, STRUCT(STRUCT(NULL)))");
+  Exec("CREATE TABLE t_arr (id INT64, a ARRAY<INT64>)");
+  Exec(
+      "INSERT INTO t_arr VALUES "
+      "(1, [1, 2]), (2, [1, NULL]), (3, [2, 3]), (4, [NULL])");
+  Exec("CREATE TABLE t_struct_nan (id INT64, s STRUCT<x FLOAT64>)");
+  Exec(
+      "INSERT INTO t_struct_nan VALUES "
+      "(1, STRUCT(1.5)), (2, STRUCT(CAST('NaN' AS FLOAT64)))");
+  Exec("CREATE TABLE t_struct2 (id INT64, s STRUCT<a INT64, b INT64>)");
+  Exec(
+      "INSERT INTO t_struct2 VALUES "
+      "(1, STRUCT(1, 2)), (2, STRUCT(1, NULL)), (3, STRUCT(2, NULL))");
+  Exec("CREATE TABLE t_struct_nn (id INT64, s STRUCT<a INT64> NOT NULL)");
+  Exec("INSERT INTO t_struct_nn VALUES (1, STRUCT(10)), (2, STRUCT(NULL))");
+
+  EXPECT_EQ(Query("SELECT id FROM t_struct a WHERE EXISTS "
+                  "(SELECT 1 FROM t_struct b WHERE a.s = b.s) ORDER BY id"),
+            (std::vector<std::string>{"1"}));
+  EXPECT_EQ(Query("SELECT id FROM t_struct a WHERE NOT EXISTS "
+                  "(SELECT 1 FROM t_struct b WHERE a.s = b.s) ORDER BY id"),
+            (std::vector<std::string>{"2"}));
+  EXPECT_EQ(Query("SELECT id FROM t_nested a WHERE EXISTS "
+                  "(SELECT 1 FROM t_nested b WHERE a.s = b.s) ORDER BY id"),
+            (std::vector<std::string>{"1"}));
+  EXPECT_EQ(Query("SELECT id FROM t_nested a WHERE NOT EXISTS "
+                  "(SELECT 1 FROM t_nested b WHERE a.s = b.s) ORDER BY id"),
+            (std::vector<std::string>{"2"}));
+  EXPECT_EQ(Query("SELECT id FROM t_arr a WHERE EXISTS "
+                  "(SELECT 1 FROM t_arr b WHERE a.a = b.a) ORDER BY id"),
+            (std::vector<std::string>{"1", "3"}));
+  EXPECT_EQ(Query("SELECT id FROM t_arr a WHERE NOT EXISTS "
+                  "(SELECT 1 FROM t_arr b WHERE a.a = b.a) ORDER BY id"),
+            (std::vector<std::string>{"2", "4"}));
+  EXPECT_EQ(Query("SELECT id FROM t_struct_nan a WHERE EXISTS "
+                  "(SELECT 1 FROM t_struct_nan b WHERE a.s = b.s) ORDER BY id"),
+            (std::vector<std::string>{"1"}));
+  EXPECT_EQ(Query("SELECT id FROM t_struct_nan a WHERE NOT EXISTS "
+                  "(SELECT 1 FROM t_struct_nan b WHERE a.s = b.s) ORDER BY id"),
+            (std::vector<std::string>{"2"}));
+
+  EXPECT_EQ(Query("SELECT id FROM t_struct WHERE s IN "
+                  "(SELECT s FROM t_struct) ORDER BY id"),
+            (std::vector<std::string>{"1"}));
+  EXPECT_EQ(Query("SELECT id FROM t_arr WHERE a IN "
+                  "(SELECT a FROM t_arr) ORDER BY id"),
+            (std::vector<std::string>{"1", "3"}));
+  EXPECT_EQ(Query("SELECT id FROM t_arr WHERE a NOT IN "
+                  "(SELECT a FROM t_arr WHERE id = 2) ORDER BY id"),
+            (std::vector<std::string>{"3", "4"}));
+  EXPECT_EQ(Query("SELECT id FROM t_struct2 WHERE s NOT IN "
+                  "(SELECT s FROM t_struct2 WHERE id = 2) ORDER BY id"),
+            (std::vector<std::string>{"3"}));
+  EXPECT_EQ(Query("SELECT id FROM t_struct_nn WHERE s NOT IN "
+                  "(SELECT s FROM t_struct_nn WHERE id = 2) ORDER BY id"),
+            (std::vector<std::string>{}));
+
+  EXPECT_EQ(Query("SELECT a.id FROM t_struct a JOIN t_struct b "
+                  "ON a.s = b.s ORDER BY a.id"),
+            (std::vector<std::string>{"1"}));
+  EXPECT_EQ(Query("SELECT a.id, b.id FROM t_struct a LEFT JOIN t_struct b "
+                  "ON a.s = b.s ORDER BY a.id"),
+            (std::vector<std::string>{"1,1", "2,NULL"}));
+  EXPECT_EQ(Query("SELECT a.id FROM t_arr a JOIN t_arr b "
+                  "ON a.a = b.a ORDER BY a.id"),
+            (std::vector<std::string>{"1", "3"}));
+  EXPECT_EQ(Query("SELECT a.id, b.id FROM t_arr a LEFT JOIN t_arr b "
+                  "ON a.a = b.a ORDER BY a.id"),
+            (std::vector<std::string>{"1,1", "2,NULL", "3,3", "4,NULL"}));
+  EXPECT_EQ(Query("SELECT a.id FROM t_struct_nan a JOIN t_struct_nan b "
+                  "ON a.s = b.s ORDER BY a.id"),
+            (std::vector<std::string>{"1"}));
+  EXPECT_EQ(Query("SELECT a.id FROM t_nested a JOIN t_nested b "
+                  "ON a.s = b.s ORDER BY a.id"),
+            (std::vector<std::string>{"1"}));
+
+  EXPECT_EQ(Query("SELECT a.id FROM t_struct a JOIN t_struct b "
+                  "ON a.s IS NOT DISTINCT FROM b.s ORDER BY a.id"),
+            (std::vector<std::string>{"1", "2"}));
+  EXPECT_EQ(Query("SELECT a.id FROM t_nested a JOIN t_nested b "
+                  "ON a.s IS NOT DISTINCT FROM b.s ORDER BY a.id"),
+            (std::vector<std::string>{"1", "2"}));
+  EXPECT_EQ(Query("SELECT a.id FROM t_arr a JOIN t_arr b "
+                  "ON a.a IS NOT DISTINCT FROM b.a ORDER BY a.id"),
+            (std::vector<std::string>{"1", "2", "3", "4"}));
+  EXPECT_EQ(Query("SELECT a.id FROM t_struct_nan a JOIN t_struct_nan b "
+                  "ON a.s IS NOT DISTINCT FROM b.s ORDER BY a.id"),
+            (std::vector<std::string>{"1", "2"}));
+
+  EXPECT_EQ(Query("SELECT a.id FROM (SELECT 1 AS id, STRUCT(10 AS x) AS s) a "
+                  "JOIN (SELECT 1 AS id, STRUCT(10 AS y) AS s) b ON a.s = b.s"),
+            (std::vector<std::string>{"1"}));
+}
+
+TEST_F(SqlBugfixRegressionTest,
+       LookupJoinStaleIndexSpillPreservesElidedSortAndStreamOrder) {
+  Exec("CREATE TABLE l_ord (k INT64 PRIMARY KEY, v INT64)");
+  Exec("CREATE TABLE r_ord (k INT64, w INT64)");
+  Exec("CREATE INDEX idx_r_ord ON r_ord (k)");
+  Exec("INSERT INTO l_ord SELECT value, value FROM GENERATE_SERIES(1, 200)");
+  Exec(
+      "INSERT INTO r_ord SELECT value, value * 10 FROM GENERATE_SERIES(1, "
+      "200)");
+  ASSERT_EQ(context_->PreCommit(), Status::kSuccess);
+  context_ = std::make_unique<TransactionContext>(database_->BeginContext());
+  Exec("ANALYZE");
+  ASSERT_EQ(context_->PreCommit(), Status::kSuccess);
+  context_ = std::make_unique<TransactionContext>(database_->BeginContext());
+
+  const std::string ordered_sql =
+      "SELECT l_ord.k, r_ord.w FROM l_ord JOIN r_ord ON l_ord.k = r_ord.k "
+      "WHERE l_ord.k <= 60 ORDER BY l_ord.k";
+  std::string explain_text;
+  {
+    ASSIGN_OR_ASSERT_FAIL(
+        QueryResult, exp,
+        engine_->Execute(*context_, "EXPLAIN " + ordered_sql));
+    exp.ForEach([&](const Row& r) {
+      if (r.Count() > 0) explain_text += r[0].AsString() + "\n";
+    });
+    ASSERT_EQ(exp.GetStatus(), Status::kSuccess);
+  }
+  EXPECT_NE(explain_text.find("LookupJoin"), std::string::npos) << explain_text;
+  EXPECT_EQ(explain_text.find("Sort est_rows="), std::string::npos)
+      << explain_text;
+
+  // Prepare on a clean reader BEFORE a concurrent UPDATE marks idx_r_ord stale,
+  // so execution triggers runtime Open()-time LookupHashFallback under spill.
+  TransactionContext clean_reader = database_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(Executor, prepared_runtime_fb,
+                        engine_->Prepare(clean_reader, ordered_sql));
+
+  // Same-transaction DML marks idx_r_ord stale both for `context_` and
+  // `clean_reader`.
+  Exec("UPDATE r_ord SET k = 999 WHERE k = 200");
+
+  const bool prev_spill = ProcessMemoryBudget::Global().AlwaysSpillEnabled();
+  ProcessMemoryBudget::Global().SetTestAlwaysSpill(true);
+  const ScopeExit restore_spill(
+      [&] { ProcessMemoryBudget::Global().SetTestAlwaysSpill(prev_spill); });
+
+  std::vector<int64_t> expected_keys;
+  expected_keys.reserve(60);
+  for (int64_t k = 1; k <= 60; ++k) expected_keys.push_back(k);
+
+  // 1. Runtime Open()-time LookupHashFallback + AlwaysSpill preserves raw
+  //    ORDER BY output sequence without a Sort node.
+  std::vector<int64_t> runtime_keys;
+  Row row;
+  while (prepared_runtime_fb->Next(&row)) {
+    runtime_keys.push_back(row[0].AsInt64());
+  }
+  EXPECT_EQ(prepared_runtime_fb->GetStatus(), Status::kSuccess);
+  EXPECT_EQ(runtime_keys, expected_keys);
+  ASSERT_EQ(clean_reader.Abort(), Status::kSuccess);
+
+  // 2. Lowering-time stale-index fallback + AlwaysSpill preserves raw ORDER BY,
+  //    StreamAggregate grouping, and SortDistinct / UniqueAdjacent semantics.
+  {
+    ASSIGN_OR_ASSERT_FAIL(QueryResult, res,
+                          engine_->Execute(*context_, ordered_sql));
+    std::vector<int64_t> lower_keys;
+    res.ForEach([&](const Row& r) { lower_keys.push_back(r[0].AsInt64()); });
+    EXPECT_EQ(res.GetStatus(), Status::kSuccess);
+    EXPECT_EQ(lower_keys, expected_keys);
+  }
+  {
+    ASSIGN_OR_ASSERT_FAIL(
+        QueryResult, agg_res,
+        engine_->Execute(
+            *context_,
+            "SELECT l_ord.k, COUNT(*) FROM l_ord JOIN r_ord "
+            "ON l_ord.k = r_ord.k WHERE l_ord.k <= 60 GROUP BY l_ord.k"));
+    std::vector<std::pair<int64_t, int64_t>> groups;
+    agg_res.ForEach([&](const Row& r) {
+      groups.emplace_back(r[0].AsInt64(), r[1].AsInt64());
+    });
+    EXPECT_EQ(agg_res.GetStatus(), Status::kSuccess);
+    ASSERT_EQ(groups.size(), 60U);
+    std::ranges::sort(groups);
+    for (int64_t k = 1; k <= 60; ++k) {
+      EXPECT_EQ(groups[static_cast<size_t>(k - 1)],
+                (std::pair<int64_t, int64_t>{k, 1}));
+    }
+  }
+  {
+    ASSIGN_OR_ASSERT_FAIL(
+        QueryResult, dist_res,
+        engine_->Execute(*context_,
+                         "SELECT DISTINCT l_ord.k FROM l_ord JOIN r_ord "
+                         "ON l_ord.k = r_ord.k WHERE l_ord.k <= 60"));
+    std::vector<int64_t> distinct_keys;
+    dist_res.ForEach(
+        [&](const Row& r) { distinct_keys.push_back(r[0].AsInt64()); });
+    EXPECT_EQ(dist_res.GetStatus(), Status::kSuccess);
+    std::ranges::sort(distinct_keys);
+    EXPECT_EQ(distinct_keys, expected_keys);
   }
 }
 
@@ -1299,6 +1646,250 @@ TEST_F(GroupByBugfixRegressionTest, QualifyUngroupedColumnErrorLabel_39147) {
   ASSERT_EQ(valid_qualify.Value().size(), 1U);
   EXPECT_EQ(valid_qualify.Value()[0][0], Value("a"));
   EXPECT_DOUBLE_EQ(valid_qualify.Value()[0][1].value.double_value, 4.0);
+}
+
+namespace {
+
+class LateralSetOpRegressionTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    if (!GoogleSqlFrontend::Available()) {
+      GTEST_SKIP() << "execute_query unavailable";
+    }
+    db_ = Database::Create("lateral_setop_" + RandomString()).MoveValue();
+    ctx_ = std::make_unique<TransactionContext>(db_->BeginContext());
+    SqlEngine engine(*db_);
+    for (const char* sql : {
+             "CREATE TABLE o (id INT64, k INT64)",
+             "INSERT INTO o VALUES (1, 10), (2, 20), (3, 30)",
+             "CREATE TABLE i (k INT64, w INT64)",
+             "INSERT INTO i VALUES (15, 100), (25, 200), (25, 200)",
+         }) {
+      StatusOr<QueryResult> res = engine.Execute(*ctx_, sql);
+      ASSERT_TRUE(res.HasValue()) << sql << ": " << engine.LastError();
+      (void)res.Value().Drain();
+    }
+  }
+
+  void TearDown() override {
+    ctx_.reset();
+    if (db_ != nullptr) {
+      db_->DeleteAll();
+    }
+  }
+
+  StatusOr<std::vector<std::vector<int64_t>>> RunIntRows(
+      const std::string& sql, std::string* error_out = nullptr) {
+    SqlEngine engine(*db_);
+    StatusOr<QueryResult> res = engine.Execute(*ctx_, sql);
+    if (!res.HasValue()) {
+      if (error_out != nullptr) {
+        *error_out = engine.LastError();
+      }
+      return res.GetStatus();
+    }
+    std::vector<Row> rows = res.Value().Collect();
+    if (res.Value().GetStatus() != Status::kSuccess) {
+      if (error_out != nullptr) {
+        std::ostringstream reason;
+        reason << res.Value().GetStatus() << " " << engine.LastError();
+        *error_out = reason.str();
+      }
+      return res.Value().GetStatus();
+    }
+    std::vector<std::vector<int64_t>> out;
+    out.reserve(rows.size());
+    for (const Row& row : rows) {
+      std::vector<int64_t> vals;
+      vals.reserve(row.values_.size());
+      for (const Value& v : row.values_) {
+        vals.push_back(v.IsNull() ? -9999 : v.value.int_value);
+      }
+      out.push_back(std::move(vals));
+    }
+    return out;
+  }
+
+  std::unique_ptr<Database> db_;
+  std::unique_ptr<TransactionContext> ctx_;
+};
+
+}  // namespace
+
+TEST_F(LateralSetOpRegressionTest, LateralHeadAndTailSetOperations) {
+  using Rows = std::vector<std::vector<int64_t>>;
+  std::string err;
+
+  auto union_all_head = RunIntRows(
+      "SELECT o.id, l.w FROM o, LATERAL (SELECT w FROM i WHERE i.k > o.k) l "
+      "UNION ALL SELECT 1, 2 ORDER BY 1, 2",
+      &err);
+  ASSERT_TRUE(union_all_head.HasValue()) << err;
+  EXPECT_EQ(union_all_head.Value(),
+            (Rows{{1, 2}, {1, 100}, {1, 200}, {1, 200}, {2, 200}, {2, 200}}));
+
+  auto union_distinct_head = RunIntRows(
+      "SELECT o.id, l.w FROM o, LATERAL (SELECT w FROM i WHERE i.k > o.k) l "
+      "UNION DISTINCT SELECT 1, 100 UNION DISTINCT SELECT 9, 999 ORDER BY 1, 2",
+      &err);
+  ASSERT_TRUE(union_distinct_head.HasValue()) << err;
+  EXPECT_EQ(union_distinct_head.Value(),
+            (Rows{{1, 100}, {1, 200}, {2, 200}, {9, 999}}));
+
+  auto intersect_head = RunIntRows(
+      "SELECT o.id, l.w FROM o, LATERAL (SELECT w FROM i WHERE i.k > o.k) l "
+      "INTERSECT DISTINCT SELECT 1, 200 ORDER BY 1, 2",
+      &err);
+  ASSERT_TRUE(intersect_head.HasValue()) << err;
+  EXPECT_EQ(intersect_head.Value(), (Rows{{1, 200}}));
+
+  auto intersect_all_head = RunIntRows(
+      "SELECT o.id, l.w FROM o, LATERAL (SELECT w FROM i WHERE i.k > o.k) l "
+      "INTERSECT ALL (SELECT 1, 200 UNION ALL SELECT 1, 200) ORDER BY 1, 2",
+      &err);
+  ASSERT_TRUE(intersect_all_head.HasValue()) << err;
+  EXPECT_EQ(intersect_all_head.Value(), (Rows{{1, 200}, {1, 200}}));
+
+  auto except_head = RunIntRows(
+      "SELECT o.id, l.w FROM o, LATERAL (SELECT w FROM i WHERE i.k > o.k) l "
+      "EXCEPT DISTINCT SELECT 1, 200 ORDER BY 1, 2",
+      &err);
+  ASSERT_TRUE(except_head.HasValue()) << err;
+  EXPECT_EQ(except_head.Value(), (Rows{{1, 100}, {2, 200}}));
+
+  auto except_all_head = RunIntRows(
+      "SELECT o.id, l.w FROM o, LATERAL (SELECT w FROM i WHERE i.k > o.k) l "
+      "EXCEPT ALL SELECT 1, 200 ORDER BY 1, 2",
+      &err);
+  ASSERT_TRUE(except_all_head.HasValue()) << err;
+  EXPECT_EQ(except_all_head.Value(),
+            (Rows{{1, 100}, {1, 200}, {2, 200}, {2, 200}}));
+
+  auto union_all_tail = RunIntRows(
+      "SELECT 1, 2 UNION ALL "
+      "SELECT o.id, l.w FROM o, LATERAL (SELECT w FROM i WHERE i.k > o.k) l "
+      "ORDER BY 1, 2",
+      &err);
+  ASSERT_TRUE(union_all_tail.HasValue()) << err;
+  EXPECT_EQ(union_all_tail.Value(),
+            (Rows{{1, 2}, {1, 100}, {1, 200}, {1, 200}, {2, 200}, {2, 200}}));
+
+  auto union_all_both = RunIntRows(
+      "SELECT o.id, l.w FROM o, LATERAL (SELECT w FROM i WHERE i.k > o.k) l "
+      "UNION ALL "
+      "SELECT o.id + 10, l.w FROM o, LATERAL (SELECT w FROM i WHERE i.k > o.k) "
+      "l "
+      "ORDER BY 1, 2",
+      &err);
+  ASSERT_TRUE(union_all_both.HasValue()) << err;
+  EXPECT_EQ(union_all_both.Value().size(), 10U);
+}
+
+TEST_F(LateralSetOpRegressionTest,
+       LateralSetOpWithOrderLimitLeftWithAndDerived) {
+  using Rows = std::vector<std::vector<int64_t>>;
+  std::string err;
+
+  auto limited = RunIntRows(
+      "SELECT o.id, l.w FROM o, LATERAL (SELECT w FROM i WHERE i.k > o.k) l "
+      "UNION ALL SELECT 1, 2 ORDER BY 1, 2 LIMIT 3 OFFSET 1",
+      &err);
+  ASSERT_TRUE(limited.HasValue()) << err;
+  EXPECT_EQ(limited.Value(), (Rows{{1, 100}, {1, 200}, {1, 200}}));
+
+  auto left_lat = RunIntRows(
+      "SELECT o.id, l.w FROM o "
+      "LEFT JOIN LATERAL (SELECT w FROM i WHERE i.k > o.k) l ON TRUE "
+      "UNION ALL SELECT 4, 400 ORDER BY 1, 2",
+      &err);
+  ASSERT_TRUE(left_lat.HasValue()) << err;
+  EXPECT_EQ(left_lat.Value(), (Rows{{1, 100},
+                                    {1, 200},
+                                    {1, 200},
+                                    {2, 200},
+                                    {2, 200},
+                                    {3, -9999},
+                                    {4, 400}}));
+
+  auto with_cte = RunIntRows(
+      "WITH x AS (SELECT id, k FROM o WHERE id <= 2) "
+      "SELECT x.id, l.w FROM x, LATERAL (SELECT w FROM i WHERE i.k > x.k) l "
+      "UNION ALL SELECT 9, 9 ORDER BY 1, 2",
+      &err);
+  ASSERT_TRUE(with_cte.HasValue()) << err;
+  EXPECT_EQ(with_cte.Value(),
+            (Rows{{1, 100}, {1, 200}, {1, 200}, {2, 200}, {2, 200}, {9, 9}}));
+
+  auto derived = RunIntRows(
+      "SELECT s.id, s.w FROM ("
+      "  SELECT o.id, l.w FROM o, LATERAL (SELECT w FROM i WHERE i.k > o.k) l "
+      "  UNION ALL SELECT 1, 2"
+      ") s ORDER BY 1, 2",
+      &err);
+  ASSERT_TRUE(derived.HasValue()) << err;
+  EXPECT_EQ(derived.Value(),
+            (Rows{{1, 2}, {1, 100}, {1, 200}, {1, 200}, {2, 200}, {2, 200}}));
+
+  auto lateral_grouped = RunIntRows(
+      "SELECT o.id, COUNT(*) AS cnt FROM o, "
+      "LATERAL (SELECT w FROM i WHERE i.k > o.k) l "
+      "GROUP BY o.id UNION ALL SELECT 99, 0 ORDER BY 1, 2",
+      &err);
+  ASSERT_TRUE(lateral_grouped.HasValue()) << err;
+  EXPECT_EQ(lateral_grouped.Value(), (Rows{{1, 3}, {2, 2}, {99, 0}}));
+}
+
+TEST_F(LateralSetOpRegressionTest, LateralWithRollup) {
+  using Rows = std::vector<std::vector<int64_t>>;
+  std::string err;
+
+  auto rollup = RunIntRows(
+      "SELECT o.id, l.w, COUNT(*) AS cnt FROM o, "
+      "LATERAL (SELECT w FROM i WHERE i.k > o.k) l "
+      "GROUP BY ROLLUP(o.id, l.w)",
+      &err);
+  ASSERT_TRUE(rollup.HasValue()) << err;
+  std::sort(rollup.Value().begin(), rollup.Value().end());
+  EXPECT_EQ(rollup.Value(), (Rows{{-9999, -9999, 5},
+                                  {1, -9999, 3},
+                                  {1, 100, 1},
+                                  {1, 200, 2},
+                                  {2, -9999, 2},
+                                  {2, 200, 2}}));
+
+  auto rollup_ordered = RunIntRows(
+      "SELECT o.id, l.w, COUNT(*) AS cnt FROM o, "
+      "LATERAL (SELECT w FROM i WHERE i.k > o.k) l "
+      "GROUP BY ROLLUP(o.id, l.w) ORDER BY 1, 2, 3",
+      &err);
+  ASSERT_TRUE(rollup_ordered.HasValue()) << err;
+  EXPECT_EQ(rollup_ordered.Value(), (Rows{{-9999, -9999, 5},
+                                          {1, -9999, 3},
+                                          {1, 100, 1},
+                                          {1, 200, 2},
+                                          {2, -9999, 2},
+                                          {2, 200, 2}}));
+
+  auto rollup_alias_ordered = RunIntRows(
+      "SELECT o.id, l.w, COUNT(*) AS cnt FROM o, "
+      "LATERAL (SELECT w FROM i WHERE i.k > o.k) l "
+      "GROUP BY ROLLUP(o.id, l.w) ORDER BY cnt DESC, 1, 2",
+      &err);
+  ASSERT_TRUE(rollup_alias_ordered.HasValue()) << err;
+  EXPECT_EQ(rollup_alias_ordered.Value(), (Rows{{-9999, -9999, 5},
+                                                {1, -9999, 3},
+                                                {1, 200, 2},
+                                                {2, -9999, 2},
+                                                {2, 200, 2},
+                                                {1, 100, 1}}));
+
+  auto plain_rollup_ordered = RunIntRows(
+      "SELECT o.id, COUNT(*) AS cnt FROM o "
+      "GROUP BY ROLLUP(o.id) ORDER BY 2 DESC, 1",
+      &err);
+  ASSERT_TRUE(plain_rollup_ordered.HasValue()) << err;
+  EXPECT_EQ(plain_rollup_ordered.Value(),
+            (Rows{{-9999, 3}, {1, 1}, {2, 1}, {3, 1}}));
 }
 
 }  // namespace tinylamb

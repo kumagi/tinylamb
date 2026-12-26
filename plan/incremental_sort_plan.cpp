@@ -23,10 +23,12 @@ Collation IncrementalSortPlan::OrderCollation() const {
 
 IncrementalSortPlan::IncrementalSortPlan(Plan child,
                                          std::vector<SortKey> prefix_keys,
-                                         std::vector<SortKey> suffix_keys)
+                                         std::vector<SortKey> suffix_keys,
+                                         bool prefix_order_proven_by_planner)
     : child_(std::move(child)),
       prefix_keys_(std::move(prefix_keys)),
-      suffix_keys_(std::move(suffix_keys)) {}
+      suffix_keys_(std::move(suffix_keys)),
+      prefix_order_proven_by_planner_(prefix_order_proven_by_planner) {}
 
 bool IncrementalSortPlan::IsOrderedBy(
     const std::vector<Expression>& expressions,

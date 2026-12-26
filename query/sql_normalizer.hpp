@@ -66,13 +66,6 @@ bool DecorrelateSingleTableLaterals(SelectStatement* outer,
 size_t FuseSiblingDerivedAggregates(SelectStatement* outer);
 bool FlattenDerivedSources(SelectStatement* outer, TransactionContext& ctx,
                            const LiftedCtes* lifted = nullptr);
-bool ReduceGroupByFunctionalDependencies(SelectStatement* select,
-                                         TransactionContext& ctx);
-bool StripIdempotentDistinctAggregates(SelectStatement* select);
-bool PushHavingExtremumBounds(SelectStatement* select, TransactionContext& ctx);
-bool PushPartitionOnlyQualifyToWhere(SelectStatement* select);
-bool PruneRedundantGroupByKeys(SelectStatement* select);
-bool CanonicalizeTwoValuedNegations(SelectStatement* select);
 bool CanonicalizeSelectAliasGroupBy(SelectStatement* select,
                                     TransactionContext& ctx);
 bool RecursiveCteLiftable(const SelectStatement& outer,

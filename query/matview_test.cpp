@@ -78,6 +78,24 @@ class MaterializedViewTest : public ::testing::Test {
     return false;
   }
 
+  std::string Explain(const std::string& sql) {
+    auto ex = engine_->Execute(*context_, "EXPLAIN " + sql);
+    EXPECT_TRUE(ex.HasValue()) << sql << ": " << engine_->LastError();
+    std::string text;
+    Row r;
+    while (ex.HasValue() && ex.Value().Next(&r)) {
+      if (r.Count() > 0 && !r[0].IsNull()) {
+        text.append(r[0].value.varchar_value);
+        text.push_back('\n');
+      }
+    }
+    return text;
+  }
+
+  bool UsesMv(const std::string& sql, const std::string& mv) {
+    return Explain(sql).find(mv) != std::string::npos;
+  }
+
   std::string database_name_;
   std::unique_ptr<Database> database_;
   std::unique_ptr<TransactionContext> context_;
@@ -736,6 +754,792 @@ TEST_F(MaterializedViewTest, SpjgSoundnessGuardsAndEdgeCases) {
   Run("INSERT INTO mvg_fact VALUES (1, 1, 10, 777);");
   EXPECT_EQ(Run("SELECT SUM(amt) AS s, COUNT(*) AS cnt FROM mvg_fact;"),
             (std::vector<Row>{Row({Value(int64_t{777}), Value(int64_t{1})})}));
+}
+
+TEST_F(MaterializedViewTest,
+       OptimizeLogicalRoutesRewriteCteSubquerySetOpAndGroupedWindow) {
+  Run("CREATE TABLE mvl_dim (id INT64 PRIMARY KEY, region INT64 NOT NULL);");
+  Run("CREATE TABLE mvl_fact (id INT64 PRIMARY KEY, d_id INT64 NOT NULL, "
+      "cat INT64 NOT NULL, amt INT64 NOT NULL);");
+  std::string ins_dim = "INSERT INTO mvl_dim VALUES ";
+  for (int i = 0; i < 8; ++i) {
+    if (i > 0) ins_dim += ", ";
+    ins_dim += "(" + std::to_string(i) + ", " + std::to_string(i % 4) + ")";
+  }
+  Run(ins_dim + ";");
+  std::string ins_fact = "INSERT INTO mvl_fact VALUES ";
+  for (int i = 0; i < 200; ++i) {
+    if (i > 0) ins_fact += ", ";
+    ins_fact += "(" + std::to_string(i) + ", " + std::to_string(i % 8) + ", " +
+                std::to_string(i % 3) + ", " + std::to_string((i % 10) + 1) +
+                ")";
+  }
+  Run(ins_fact + ";");
+  Run("ANALYZE TABLE mvl_dim;");
+  Run("ANALYZE TABLE mvl_fact;");
+  Run("CREATE MATERIALIZED VIEW mvl_sales AS "
+      "SELECT d.region, f.cat, SUM(f.amt) AS total_amt, COUNT(*) AS cnt "
+      "FROM mvl_fact f JOIN mvl_dim d ON f.d_id = d.id "
+      "GROUP BY d.region, f.cat;");
+  ASSERT_EQ(context_->PreCommit(), Status::kSuccess);
+
+  auto explain_of = [&](const std::string& sql) {
+    auto ex = engine_->Execute(*context_, "EXPLAIN " + sql);
+    EXPECT_TRUE(ex.HasValue()) << sql << ": " << last_error_;
+    std::string text;
+    Row r;
+    while (ex.HasValue() && ex.Value().Next(&r)) {
+      if (r.Count() > 0 && !r[0].IsNull()) {
+        text.append(r[0].value.varchar_value);
+        text.push_back('\n');
+      }
+    }
+    return text;
+  };
+  auto explain_pipeline_of = [&](const std::string& sql) {
+    auto ex = engine_->Execute(*context_, "EXPLAIN (PIPELINE) " + sql);
+    EXPECT_TRUE(ex.HasValue()) << sql << ": " << last_error_;
+    std::string text;
+    Row r;
+    while (ex.HasValue() && ex.Value().Next(&r)) {
+      if (r.Count() > 0 && !r[0].IsNull()) {
+        text.append(r[0].value.varchar_value);
+        text.push_back('\n');
+      }
+    }
+    return text;
+  };
+
+  context_ = std::make_unique<TransactionContext>(database_->BeginContext());
+
+  // 1. Multi-use WITH CTE routed through TryOptimizeLogicalSelect.
+  const std::string cte_sql =
+      "WITH agg AS ("
+      "  SELECT d.region, f.cat, SUM(f.amt) AS total_amt, COUNT(*) AS cnt "
+      "  FROM mvl_fact f JOIN mvl_dim d ON f.d_id = d.id "
+      "  GROUP BY d.region, f.cat HAVING SUM(f.amt) > 0"
+      ") "
+      "SELECT a1.region, a1.cat, a1.total_amt + a2.total_amt AS doubled "
+      "FROM agg a1 JOIN agg a2 ON a1.region = a2.region AND a1.cat = a2.cat "
+      "WHERE a1.region >= 2 ORDER BY a1.region, a1.cat";
+  const std::string ex_cte = explain_pipeline_of(cte_sql);
+  EXPECT_NE(ex_cte.find("mvl_sales"), std::string::npos) << ex_cte;
+  EXPECT_EQ(ex_cte.find("mvl_fact"), std::string::npos) << ex_cte;
+  const auto cte_fresh = Run(cte_sql);
+  ASSERT_EQ(cte_fresh.size(), 6U);
+
+  // 2. IN subquery routed through TryOptimizeLogicalSelect (with MV rollup).
+  const std::string subq_sql =
+      "SELECT d.id, d.region FROM mvl_dim d "
+      "WHERE d.region IN ("
+      "  SELECT d2.region FROM mvl_fact f JOIN mvl_dim d2 ON f.d_id = d2.id "
+      "  WHERE d2.region >= 2 GROUP BY d2.region HAVING SUM(f.amt) > 0"
+      ") ORDER BY d.id";
+  const std::string ex_subq = explain_of(subq_sql);
+  EXPECT_NE(ex_subq.find("mvl_sales"), std::string::npos) << ex_subq;
+  EXPECT_EQ(ex_subq.find("FullScan: mvl_fact"), std::string::npos) << ex_subq;
+  const auto subq_fresh = Run(subq_sql);
+  ASSERT_EQ(subq_fresh.size(), 4U);
+
+  // 3. SetOp (UNION ALL) routed through TryOptimizeLogicalSelect.
+  const std::string setop_sql =
+      "SELECT d.region, f.cat, SUM(f.amt) AS total_amt "
+      "FROM mvl_fact f JOIN mvl_dim d ON f.d_id = d.id "
+      "WHERE d.region >= 1 GROUP BY d.region, f.cat HAVING SUM(f.amt) > 0 "
+      "UNION ALL "
+      "SELECT d.region, f.cat, SUM(f.amt) AS total_amt "
+      "FROM mvl_fact f JOIN mvl_dim d ON f.d_id = d.id "
+      "WHERE d.region >= 2 GROUP BY d.region, f.cat HAVING SUM(f.amt) > 0 "
+      "ORDER BY region, cat";
+  const std::string ex_setop = explain_of(setop_sql);
+  EXPECT_NE(ex_setop.find("mvl_sales"), std::string::npos) << ex_setop;
+  EXPECT_EQ(ex_setop.find("FullScan: mvl_fact"), std::string::npos) << ex_setop;
+  const auto setop_fresh = Run(setop_sql);
+  ASSERT_EQ(setop_fresh.size(), 15U);
+
+  // 4. SetOp (BY NAME) routed through ExecuteSetOperation ->
+  // TryOptimizeSetOperationPlan.
+  const std::string by_name_setop_sql =
+      "SELECT d.region, SUM(f.amt) AS total_amt "
+      "FROM mvl_fact f JOIN mvl_dim d ON f.d_id = d.id "
+      "WHERE d.region = 1 GROUP BY d.region "
+      "UNION ALL BY NAME "
+      "SELECT SUM(f.amt) AS total_amt, d.region "
+      "FROM mvl_fact f JOIN mvl_dim d ON f.d_id = d.id "
+      "WHERE d.region = 2 GROUP BY d.region "
+      "ORDER BY region";
+  const std::string ex_by_name = explain_of(by_name_setop_sql);
+  EXPECT_NE(ex_by_name.find("mvl_sales"), std::string::npos) << ex_by_name;
+  EXPECT_EQ(ex_by_name.find("FullScan: mvl_fact"), std::string::npos)
+      << ex_by_name;
+  const auto by_name_fresh = Run(by_name_setop_sql);
+  ASSERT_EQ(by_name_fresh.size(), 2U);
+
+  // 5. Grouped + Window query routed through TryOptimizeGroupedWindowSelect.
+  const std::string gw_sql =
+      "SELECT d.region, f.cat, SUM(f.amt) AS total_amt, "
+      "SUM(SUM(f.amt)) OVER (PARTITION BY d.region) AS region_total "
+      "FROM mvl_fact f JOIN mvl_dim d ON f.d_id = d.id "
+      "WHERE d.region >= 1 GROUP BY d.region, f.cat "
+      "ORDER BY d.region, f.cat";
+  const std::string ex_gw = explain_of(gw_sql);
+  EXPECT_NE(ex_gw.find("mvl_sales"), std::string::npos) << ex_gw;
+  EXPECT_EQ(ex_gw.find("FullScan: mvl_fact"), std::string::npos) << ex_gw;
+  const auto gw_fresh = Run(gw_sql);
+  ASSERT_EQ(gw_fresh.size(), 9U);
+
+  // 6. Prior read of mvl_sales in the same txn must NOT suppress MV rewrite
+  // on subsequent OptimizeLogical queries (q_phys excludes unrelated
+  // ctx.tables_).
+  EXPECT_EQ(Run("SELECT COUNT(*) FROM mvl_sales;"),
+            (std::vector<Row>{Row({Value(int64_t{12})})}));
+  EXPECT_NE(explain_pipeline_of(cte_sql).find("mvl_sales"), std::string::npos);
+
+  // 7. Direct query referencing mvl_sales inside a CTE must never self-rewrite.
+  const auto self_cte =
+      Run("WITH s AS (SELECT region, cnt FROM mvl_sales) "
+          "SELECT region, SUM(cnt) FROM s GROUP BY region ORDER BY region;");
+  ASSERT_EQ(self_cte.size(), 4U);
+
+  // 8. Uncommitted DML immediately invalidates MV rewrite across all routes
+  // (no stale plan-cache replay either) and computes updated results.
+  Run("INSERT INTO mvl_fact VALUES (200, 2, 0, 1000);");
+  EXPECT_EQ(explain_pipeline_of(cte_sql).find("mvl_sales"), std::string::npos);
+  EXPECT_EQ(explain_of(subq_sql).find("mvl_sales"), std::string::npos);
+  EXPECT_EQ(explain_of(setop_sql).find("mvl_sales"), std::string::npos);
+  EXPECT_EQ(explain_of(gw_sql).find("mvl_sales"), std::string::npos);
+  const auto cte_stale = Run(cte_sql);
+  const auto setop_stale = Run(setop_sql);
+  const auto gw_stale = Run(gw_sql);
+  EXPECT_NE(cte_stale, cte_fresh);
+  EXPECT_NE(setop_stale, setop_fresh);
+  EXPECT_NE(gw_stale, gw_fresh);
+
+  // 9. REFRESH restores MV freshness and re-enables rewrite with updated rows.
+  ASSERT_FALSE(Fails("REFRESH MATERIALIZED VIEW mvl_sales;")) << last_error_;
+  EXPECT_NE(explain_pipeline_of(cte_sql).find("mvl_sales"), std::string::npos);
+  EXPECT_NE(explain_of(subq_sql).find("mvl_sales"), std::string::npos);
+  EXPECT_NE(explain_of(setop_sql).find("mvl_sales"), std::string::npos);
+  EXPECT_NE(explain_of(gw_sql).find("mvl_sales"), std::string::npos);
+  EXPECT_EQ(Run(cte_sql), cte_stale);
+  EXPECT_EQ(Run(setop_sql), setop_stale);
+  EXPECT_EQ(Run(gw_sql), gw_stale);
+}
+
+TEST_F(MaterializedViewTest, PlainSpjgCteAndSetOpMatchThroughProjBelowAgg) {
+  Run("CREATE TABLE mvp_dim (id INT64 PRIMARY KEY, region INT64 NOT NULL);");
+  Run("CREATE TABLE mvp_fact (id INT64 PRIMARY KEY, d_id INT64 NOT NULL, "
+      "cat INT64 NOT NULL, amt INT64 NOT NULL);");
+  std::string ins_dim = "INSERT INTO mvp_dim VALUES ";
+  for (int i = 0; i < 8; ++i) {
+    if (i > 0) ins_dim += ", ";
+    ins_dim += "(" + std::to_string(i) + ", " + std::to_string(i % 4) + ")";
+  }
+  Run(ins_dim + ";");
+  std::string ins_fact = "INSERT INTO mvp_fact VALUES ";
+  for (int i = 0; i < 200; ++i) {
+    if (i > 0) ins_fact += ", ";
+    ins_fact += "(" + std::to_string(i) + ", " + std::to_string(i % 8) + ", " +
+                std::to_string(i % 3) + ", " + std::to_string((i % 10) + 1) +
+                ")";
+  }
+  Run(ins_fact + ";");
+  Run("ANALYZE TABLE mvp_dim;");
+  Run("ANALYZE TABLE mvp_fact;");
+  Run("CREATE MATERIALIZED VIEW mvp_sales AS "
+      "SELECT d.region, f.cat, SUM(f.amt) AS total_amt, COUNT(*) AS cnt "
+      "FROM mvp_fact f JOIN mvp_dim d ON f.d_id = d.id "
+      "GROUP BY d.region, f.cat;");
+  ASSERT_EQ(context_->PreCommit(), Status::kSuccess);
+
+  auto explain_text = [&](const std::string& prefix, const std::string& sql) {
+    auto ex = engine_->Execute(*context_, prefix + sql);
+    EXPECT_TRUE(ex.HasValue()) << sql << ": " << last_error_;
+    std::string text;
+    Row r;
+    while (ex.HasValue() && ex.Value().Next(&r)) {
+      if (r.Count() > 0 && !r[0].IsNull()) {
+        text.append(r[0].value.varchar_value);
+        text.push_back('\n');
+      }
+    }
+    return text;
+  };
+
+  context_ = std::make_unique<TransactionContext>(database_->BeginContext());
+
+  // Plain SPJG CTE without HAVING triggers `proj_below_agg` (empty ne.name)
+  // directly beneath kAggregation in OptimizeLogical.
+  const std::string plain_cte_sql =
+      "WITH agg AS ("
+      "  SELECT d.region, f.cat, SUM(f.amt) AS total_amt, COUNT(*) AS cnt "
+      "  FROM mvp_fact f JOIN mvp_dim d ON f.d_id = d.id "
+      "  GROUP BY d.region, f.cat"
+      ") "
+      "SELECT a1.region, a1.cat, a1.total_amt + a2.total_amt AS doubled "
+      "FROM agg a1 JOIN agg a2 ON a1.region = a2.region AND a1.cat = a2.cat "
+      "WHERE a1.region >= 2 ORDER BY a1.region, a1.cat";
+  const std::string ex_cte = explain_text("EXPLAIN (PIPELINE) ", plain_cte_sql);
+  EXPECT_NE(ex_cte.find("mvp_sales"), std::string::npos) << ex_cte;
+  EXPECT_EQ(ex_cte.find("mvp_fact"), std::string::npos) << ex_cte;
+  const auto cte_rows = Run(plain_cte_sql);
+  ASSERT_EQ(cte_rows.size(), 6U);
+
+  // Plain SPJG UNION ALL without HAVING triggers `proj_below_agg` on both
+  // branches in OptimizeLogical.
+  const std::string plain_setop_sql =
+      "SELECT d.region, f.cat, SUM(f.amt) AS total_amt "
+      "FROM mvp_fact f JOIN mvp_dim d ON f.d_id = d.id "
+      "WHERE d.region >= 1 GROUP BY d.region, f.cat "
+      "UNION ALL "
+      "SELECT d.region, f.cat, SUM(f.amt) AS total_amt "
+      "FROM mvp_fact f JOIN mvp_dim d ON f.d_id = d.id "
+      "WHERE d.region >= 2 GROUP BY d.region, f.cat "
+      "ORDER BY region, cat";
+  const std::string ex_setop = explain_text("EXPLAIN ", plain_setop_sql);
+  EXPECT_NE(ex_setop.find("mvp_sales"), std::string::npos) << ex_setop;
+  EXPECT_EQ(ex_setop.find("FullScan: mvp_fact"), std::string::npos) << ex_setop;
+  const auto setop_rows = Run(plain_setop_sql);
+  ASSERT_EQ(setop_rows.size(), 15U);
+
+  // Uncommitted base insert invalidates MV rewrite and changes totals.
+  Run("INSERT INTO mvp_fact VALUES (200, 2, 0, 1000);");
+  EXPECT_EQ(
+      explain_text("EXPLAIN (PIPELINE) ", plain_cte_sql).find("mvp_sales"),
+      std::string::npos);
+  EXPECT_EQ(explain_text("EXPLAIN ", plain_setop_sql).find("mvp_sales"),
+            std::string::npos);
+  EXPECT_NE(Run(plain_cte_sql), cte_rows);
+  EXPECT_NE(Run(plain_setop_sql), setop_rows);
+}
+
+// Residual containment runs on SargSet over every exact domain (STRING with
+// the default binary order, NUMERIC, TIMESTAMP, IN lists, multi-atom ranges)
+// and fails closed on DOUBLE and non-binary collations.
+TEST_F(MaterializedViewTest, SargSetContainmentAcrossExactDomains) {
+  Run("CREATE TABLE mvs_t (id INT64 PRIMARY KEY, s STRING NOT NULL, "
+      "n NUMERIC NOT NULL, ts TIMESTAMP NOT NULL, d DOUBLE NOT NULL, "
+      "ci STRING COLLATE 'und:ci' NOT NULL, amt INT64);");
+  const char* const strs[] = {"a", "ab", "b", "bb", "c", "cd", "d"};
+  const char* const cis[] = {"A", "b", "B", "c", "C", "d", "e"};
+  std::string ins = "INSERT INTO mvs_t VALUES ";
+  for (int i = 0; i < 42; ++i) {
+    if (i > 0) ins += ", ";
+    ins += "(" + std::to_string(i) + ", '" + strs[i % 7] + "', NUMERIC '" +
+           std::to_string(i % 5) + ".5', TIMESTAMP '2024-01-0" +
+           std::to_string((i % 6) + 1) + " 00:00:00+00', " +
+           std::to_string(i % 4) + ".25, '" + cis[i % 7] + "', " +
+           (i % 9 == 0 ? std::string("NULL") : std::to_string(i)) + ")";
+  }
+  Run(ins + ";");
+  Run("ANALYZE TABLE mvs_t;");
+  struct Probe {
+    std::string mv;
+    std::string sql;
+    bool expect_mv;
+  };
+  const std::string agg = "SUM(amt) AS total, COUNT(*) AS cnt FROM mvs_t ";
+  const std::vector<Probe> probes = {
+      {"mvs_str", "SELECT s, " + agg + "WHERE s >= 'c' GROUP BY s ORDER BY s",
+       true},
+      {"mvs_str",
+       "SELECT s, " + agg + "WHERE s > 'b' AND s <= 'cd' GROUP BY s ORDER BY s",
+       true},
+      {"mvs_str",
+       "SELECT s, " + agg + "WHERE s IN ('bb', 'd') GROUP BY s ORDER BY s",
+       true},
+      {"mvs_str", "SELECT s, " + agg + "WHERE s > 'a' GROUP BY s ORDER BY s",
+       false},
+      {"mvs_str",
+       "SELECT s, " + agg + "WHERE s IN ('ab', 'c') GROUP BY s ORDER BY s",
+       false},
+      {"mvs_num",
+       "SELECT n, " + agg + "WHERE n >= NUMERIC '2.5' GROUP BY n ORDER BY n",
+       true},
+      {"mvs_num",
+       "SELECT n, " + agg + "WHERE n > NUMERIC '1.4' GROUP BY n ORDER BY n",
+       false},
+      {"mvs_ts",
+       "SELECT ts, " + agg +
+           "WHERE ts > TIMESTAMP '2024-01-03 00:00:00+00' GROUP BY ts ORDER BY "
+           "ts",
+       true},
+      {"mvs_ts",
+       "SELECT ts, " + agg +
+           "WHERE ts >= TIMESTAMP '2024-01-01 12:00:00+00' GROUP BY ts ORDER "
+           "BY ts",
+       false},
+      {"mvs_in", "SELECT s, " + agg + "WHERE s = 'b' GROUP BY s ORDER BY s",
+       true},
+      {"mvs_in",
+       "SELECT s, " + agg + "WHERE s IN ('a', 'c') GROUP BY s ORDER BY s",
+       true},
+      {"mvs_in",
+       "SELECT s, " + agg + "WHERE s IN ('a', 'd') GROUP BY s ORDER BY s",
+       false},
+      {"mvs_dbl", "SELECT d, " + agg + "WHERE d > 2.0 GROUP BY d ORDER BY d",
+       false},
+      {"mvs_ci",
+       "SELECT ci, " + agg + "WHERE ci >= 'c' GROUP BY ci ORDER BY ci", false},
+  };
+  std::vector<std::vector<Row>> expected;
+  expected.reserve(probes.size());
+  for (const Probe& p : probes) {
+    expected.push_back(Run(p.sql));
+  }
+
+  Run("CREATE MATERIALIZED VIEW mvs_str AS SELECT s, " + agg +
+      "WHERE s >= 'b' GROUP BY s;");
+  Run("CREATE MATERIALIZED VIEW mvs_num AS SELECT n, " + agg +
+      "WHERE n > NUMERIC '1.5' GROUP BY n;");
+  Run("CREATE MATERIALIZED VIEW mvs_ts AS SELECT ts, " + agg +
+      "WHERE ts >= TIMESTAMP '2024-01-02 00:00:00+00' GROUP BY ts;");
+  Run("CREATE MATERIALIZED VIEW mvs_in AS SELECT s, " + agg +
+      "WHERE s IN ('a', 'b', 'c') GROUP BY s;");
+  Run("CREATE MATERIALIZED VIEW mvs_dbl AS SELECT d, " + agg +
+      "WHERE d > 1.0 GROUP BY d;");
+  Run("CREATE MATERIALIZED VIEW mvs_ci AS SELECT ci, " + agg +
+      "WHERE ci >= 'b' GROUP BY ci;");
+  ASSERT_EQ(context_->PreCommit(), Status::kSuccess);
+  context_ = std::make_unique<TransactionContext>(database_->BeginContext());
+
+  for (size_t i = 0; i < probes.size(); ++i) {
+    EXPECT_EQ(UsesMv(probes[i].sql, probes[i].mv), probes[i].expect_mv)
+        << probes[i].sql << "\n"
+        << Explain(probes[i].sql);
+    EXPECT_EQ(Run(probes[i].sql), expected[i]) << probes[i].sql;
+  }
+}
+
+// AVG(x) derives from the MV's SUM(x) / COUNT(x) with native typing (NUMERIC
+// stays NUMERIC, DOUBLE stays DOUBLE), NULL for all-NULL groups and empty
+// global input, and a SUM/COUNT re-aggregation for coarser groupings. INT64
+// (int128-rounded native AVG) and DOUBLE rollups (re-added rounded sums) fail
+// closed.
+TEST_F(MaterializedViewTest, AvgDerivesFromSumAndCount) {
+  Run("CREATE TABLE mva_t (id INT64 PRIMARY KEY, g INT64 NOT NULL, "
+      "h INT64 NOT NULL, n NUMERIC, d DOUBLE, i INT64, nn NUMERIC NOT NULL);");
+  std::string ins = "INSERT INTO mva_t VALUES ";
+  for (int i = 0; i < 60; ++i) {
+    const int g = i % 4;
+    const int h = i % 3;
+    const bool all_null = g == 3 && h == 0;
+    if (i > 0) ins += ", ";
+    ins += "(" + std::to_string(i) + ", " + std::to_string(g) + ", " +
+           std::to_string(h) + ", " +
+           (all_null || i % 5 == 0
+                ? std::string("NULL")
+                : "NUMERIC '" + std::to_string(i * 7) + ".125'") +
+           ", " +
+           (all_null || i % 7 == 0 ? std::string("NULL")
+                                   : std::to_string(i) + ".1") +
+           ", " + std::to_string(i * 1000003) + ", NUMERIC '" +
+           std::to_string(i % 11) + ".3')";
+  }
+  Run(ins + ";");
+  Run("ANALYZE TABLE mva_t;");
+  struct Probe {
+    std::string sql;
+    bool expect_mv;
+  };
+  const std::vector<Probe> probes = {
+      {"SELECT g, h, AVG(n) AS an, AVG(d) AS ad FROM mva_t GROUP BY g, h "
+       "ORDER BY g, h",
+       true},
+      {"SELECT g, AVG(n) AS an, SUM(n) AS sn, COUNT(*) AS c FROM mva_t "
+       "GROUP BY g ORDER BY g",
+       true},
+      {"SELECT AVG(n) AS an FROM mva_t", true},
+      {"SELECT AVG(n) AS an, COUNT(*) AS c FROM mva_t WHERE g >= 99", true},
+      {"SELECT g, h, AVG(nn) AS ann FROM mva_t WHERE h >= 1 GROUP BY g, h "
+       "ORDER BY g, h",
+       true},
+      {"SELECT g, AVG(d) AS ad FROM mva_t GROUP BY g ORDER BY g", false},
+      {"SELECT g, h, AVG(i) AS ai FROM mva_t GROUP BY g, h ORDER BY g, h",
+       false},
+  };
+  std::vector<std::vector<Row>> expected;
+  expected.reserve(probes.size());
+  for (const Probe& p : probes) {
+    expected.push_back(Run(p.sql));
+  }
+
+  Run("CREATE MATERIALIZED VIEW mva_mv AS SELECT g, h, SUM(n) AS sn, "
+      "COUNT(n) AS cn, SUM(d) AS sd, COUNT(d) AS cd, SUM(i) AS si, "
+      "COUNT(i) AS ci, SUM(nn) AS snn, COUNT(*) AS c FROM mva_t "
+      "GROUP BY g, h;");
+  ASSERT_EQ(context_->PreCommit(), Status::kSuccess);
+  context_ = std::make_unique<TransactionContext>(database_->BeginContext());
+
+  for (size_t i = 0; i < probes.size(); ++i) {
+    EXPECT_EQ(UsesMv(probes[i].sql, "mva_mv"), probes[i].expect_mv)
+        << probes[i].sql << "\n"
+        << Explain(probes[i].sql);
+    const std::vector<Row> got = Run(probes[i].sql);
+    EXPECT_EQ(got, expected[i]) << probes[i].sql;
+    for (size_t r = 0; r < got.size() && r < expected[i].size(); ++r) {
+      for (size_t c = 0; c < got[r].Count(); ++c) {
+        EXPECT_EQ(got[r][c].type, expected[i][r][c].type)
+            << probes[i].sql << " row " << r << " col " << c;
+      }
+    }
+  }
+  ASSERT_EQ(expected[0].size(), 12U);
+  // The all-NULL (g=3, h=0) group averages to NULL.
+  EXPECT_TRUE(expected[0][9][2].IsNull());
+  EXPECT_EQ(expected[0][1][2].type, ValueType::kNumeric);
+  EXPECT_EQ(expected[0][1][3].type, ValueType::kDouble);
+  ASSERT_EQ(expected[3].size(), 1U);
+  EXPECT_TRUE(expected[3][0][0].IsNull());
+}
+
+// Non-aggregate (SPJ) materialized views answer SPJ queries whose predicate is
+// contained in the view's: the query's projection is recomputed over the
+// view's exposed columns above a compensating filter, rows match the base
+// plan exactly, and freshness rules apply as for grouped views.
+TEST_F(MaterializedViewTest, SpjViewMatchesWithCompensation) {
+  Run("CREATE TABLE mvj_dim (id INT64 PRIMARY KEY, region INT64 NOT NULL, "
+      "nm STRING);");
+  Run("CREATE TABLE mvj_fact (id INT64 PRIMARY KEY, d_id INT64 NOT NULL, "
+      "amt INT64, note STRING);");
+  std::string ins_dim = "INSERT INTO mvj_dim VALUES ";
+  for (int i = 0; i < 8; ++i) {
+    if (i > 0) ins_dim += ", ";
+    ins_dim += "(" + std::to_string(i) + ", " + std::to_string(i % 4) + ", 'n" +
+               std::to_string(i % 3) + "')";
+  }
+  Run(ins_dim + ";");
+  std::string ins_fact = "INSERT INTO mvj_fact VALUES ";
+  for (int i = 0; i < 300; ++i) {
+    if (i > 0) ins_fact += ", ";
+    ins_fact += "(" + std::to_string(i) + ", " + std::to_string(i % 9) + ", " +
+                (i % 13 == 0 ? std::string("NULL") : std::to_string(i % 17)) +
+                ", 'x')";
+  }
+  Run(ins_fact + ";");
+  Run("ANALYZE TABLE mvj_dim;");
+  Run("ANALYZE TABLE mvj_fact;");
+  struct Probe {
+    std::string mv;
+    std::string sql;
+    bool expect_mv;
+  };
+  const std::string from = "FROM mvj_fact f JOIN mvj_dim d ON f.d_id = d.id ";
+  const std::vector<Probe> probes = {
+      {"mvj_spj",
+       "SELECT f.id, f.amt, d.region " + from +
+           "WHERE d.region >= 2 ORDER BY f.id",
+       true},
+      {"mvj_spj",
+       "SELECT f.amt * 2 AS a2, d.nm " + from +
+           "WHERE d.region >= 1 AND f.amt > 5 ORDER BY a2, d.nm",
+       true},
+      {"mvj_spj",
+       "SELECT f.id, f.amt " + from + "WHERE d.region >= 0 ORDER BY f.id",
+       false},
+      {"mvj_spj",
+       "SELECT f.id, f.note " + from + "WHERE d.region >= 2 ORDER BY f.id",
+       false},
+      {"mvj_single", "SELECT id, amt FROM mvj_fact WHERE amt > 12 ORDER BY id",
+       true},
+      {"mvj_single", "SELECT id, amt FROM mvj_fact WHERE amt >= 10 ORDER BY id",
+       false},
+  };
+  std::vector<std::vector<Row>> expected;
+  expected.reserve(probes.size());
+  for (const Probe& p : probes) {
+    expected.push_back(Run(p.sql));
+  }
+
+  Run("CREATE MATERIALIZED VIEW mvj_spj AS SELECT f.id, f.d_id, f.amt, "
+      "d.id AS did, d.region, d.nm " +
+      from + "WHERE d.region >= 1;");
+  Run("CREATE MATERIALIZED VIEW mvj_single AS "
+      "SELECT id, amt FROM mvj_fact WHERE amt > 10;");
+  ASSERT_EQ(context_->PreCommit(), Status::kSuccess);
+  context_ = std::make_unique<TransactionContext>(database_->BeginContext());
+
+  for (size_t i = 0; i < probes.size(); ++i) {
+    EXPECT_EQ(UsesMv(probes[i].sql, probes[i].mv), probes[i].expect_mv)
+        << probes[i].sql << "\n"
+        << Explain(probes[i].sql);
+    EXPECT_EQ(Run(probes[i].sql), expected[i]) << probes[i].sql;
+  }
+  EXPECT_FALSE(expected[0].empty());
+  EXPECT_EQ(Explain(probes[0].sql).find("mvj_fact"), std::string::npos);
+
+  // A base write in the same transaction makes the view stale: the rewrite
+  // stops and the base plan sees the new row; REFRESH re-enables it.
+  Run("INSERT INTO mvj_fact VALUES (1000, 2, 16, 'y');");
+  EXPECT_FALSE(UsesMv(probes[0].sql, "mvj_spj"));
+  const std::vector<Row> stale = Run(probes[0].sql);
+  EXPECT_EQ(stale.size(), expected[0].size() + 1);
+  ASSERT_FALSE(Fails("REFRESH MATERIALIZED VIEW mvj_spj;")) << last_error_;
+  EXPECT_TRUE(UsesMv(probes[0].sql, "mvj_spj"));
+  EXPECT_EQ(Run(probes[0].sql), stale);
+}
+
+// Back-join compensation: a query joining tables beyond an SPJ view's uses the
+// view for the covered join and joins the extra tables above it, provided the
+// view exposes every column the covered scans would emit (join keys
+// included). Bag semantics hold for duplicate extra matches.
+TEST_F(MaterializedViewTest, SpjViewBackJoinsExtraTables) {
+  Run("CREATE TABLE mvb_dim (id INT64 PRIMARY KEY, region INT64 NOT NULL);");
+  Run("CREATE TABLE mvb_fact (id INT64 PRIMARY KEY, d_id INT64 NOT NULL, "
+      "amt INT64);");
+  Run("CREATE TABLE mvb_extra (id INT64 PRIMARY KEY, f_id INT64, x INT64);");
+  std::string ins = "INSERT INTO mvb_dim VALUES ";
+  for (int i = 0; i < 8; ++i) {
+    if (i > 0) ins += ", ";
+    ins += "(" + std::to_string(i) + ", " + std::to_string(i % 4) + ")";
+  }
+  Run(ins + ";");
+  ins = "INSERT INTO mvb_fact VALUES ";
+  for (int i = 0; i < 300; ++i) {
+    if (i > 0) ins += ", ";
+    ins += "(" + std::to_string(i) + ", " + std::to_string(i % 9) + ", " +
+           (i % 11 == 0 ? std::string("NULL") : std::to_string(i % 23)) + ")";
+  }
+  Run(ins + ";");
+  ins = "INSERT INTO mvb_extra VALUES ";
+  for (int i = 0; i < 280; ++i) {
+    if (i > 0) ins += ", ";
+    // Several extra rows per fact row, some unmatched, some NULL keys.
+    ins += "(" + std::to_string(i) + ", " +
+           (i % 10 == 9 ? std::string("NULL") : std::to_string((i * 7) % 199)) +
+           ", " + std::to_string(i) + ")";
+  }
+  Run(ins + ";");
+  Run("ANALYZE TABLE mvb_dim;");
+  Run("ANALYZE TABLE mvb_fact;");
+  Run("ANALYZE TABLE mvb_extra;");
+  struct Probe {
+    std::string mv;
+    std::string sql;
+    bool expect_mv;
+  };
+  const std::string from =
+      "FROM mvb_fact f JOIN mvb_dim d ON f.d_id = d.id "
+      "JOIN mvb_extra e ON e.f_id = f.id ";
+  const std::vector<Probe> probes = {
+      {"mvb_spj",
+       "SELECT f.id, f.amt, d.region, e.x " + from +
+           "WHERE d.region >= 2 ORDER BY f.id, e.x",
+       true},
+      {"mvb_spj",
+       "SELECT d.region, COUNT(*) AS c, SUM(e.x) AS sx " + from +
+           "WHERE d.region >= 1 AND e.x > 3 GROUP BY d.region "
+           "ORDER BY d.region",
+       true},
+      {"mvb_spj",
+       "SELECT f.id, e.x " + from + "WHERE d.region >= 0 ORDER BY f.id, e.x",
+       false},
+      // An aggregate directly over the covered join (no projection between)
+      // uses the view through the replaced join group.
+      {"mvb_spj",
+       "SELECT d.region, SUM(f.amt) AS s, COUNT(*) AS c FROM mvb_fact f "
+       "JOIN mvb_dim d ON f.d_id = d.id WHERE d.region IN (1, 3) "
+       "GROUP BY d.region ORDER BY d.region",
+       true},
+      // The view without f.id cannot feed the join with mvb_extra.
+      {"mvb_nokey",
+       "SELECT f.amt, e.x FROM mvb_fact f JOIN mvb_dim d ON f.d_id = d.id "
+       "JOIN mvb_extra e ON e.x = f.amt WHERE d.region >= 2 "
+       "ORDER BY f.amt, e.x",
+       true},
+      {"mvb_nokey",
+       "SELECT f.amt, e.x " + from + "WHERE d.region >= 2 ORDER BY f.amt, e.x",
+       false},
+  };
+  std::vector<std::vector<Row>> expected;
+  expected.reserve(probes.size());
+  for (const Probe& p : probes) {
+    expected.push_back(Run(p.sql));
+  }
+
+  Run("CREATE MATERIALIZED VIEW mvb_spj AS SELECT f.id, f.d_id, f.amt, "
+      "d.id AS did, d.region FROM mvb_fact f JOIN mvb_dim d ON f.d_id = d.id "
+      "WHERE d.region >= 1;");
+  Run("CREATE MATERIALIZED VIEW mvb_nokey AS SELECT f.d_id, f.amt, "
+      "d.id AS did, d.region FROM mvb_fact f JOIN mvb_dim d ON f.d_id = d.id "
+      "WHERE d.region >= 2;");
+  Run("ANALYZE TABLE mvb_spj;");
+  Run("ANALYZE TABLE mvb_nokey;");
+  ASSERT_EQ(context_->PreCommit(), Status::kSuccess);
+  context_ = std::make_unique<TransactionContext>(database_->BeginContext());
+
+  for (size_t i = 0; i < probes.size(); ++i) {
+    const std::string ex = Explain(probes[i].sql);
+    EXPECT_EQ(ex.find(probes[i].mv) != std::string::npos, probes[i].expect_mv)
+        << probes[i].sql << "\n"
+        << ex;
+    if (probes[i].expect_mv) {
+      EXPECT_EQ(ex.find("mvb_fact"), std::string::npos) << ex;
+      EXPECT_EQ(ex.find("mvb_extra") != std::string::npos,
+                probes[i].sql.find("mvb_extra") != std::string::npos)
+          << ex;
+    }
+    EXPECT_EQ(Run(probes[i].sql), expected[i]) << probes[i].sql;
+  }
+  EXPECT_FALSE(expected[0].empty());
+}
+
+TEST_F(MaterializedViewTest, FromOrderIndependentSingleTableAndSpjgBackJoin) {
+  Run("CREATE TABLE mv6_dim (id INT64 PRIMARY KEY, grp INT64 NOT NULL);");
+  Run("CREATE TABLE mv6_nonuniq (id INT64, grp INT64 NOT NULL);");
+  Run("CREATE TABLE mv6_fact (id INT64 PRIMARY KEY, d_id INT64 NOT NULL, "
+      "amt INT64);");
+  Run("CREATE TABLE mv6_extra (id INT64 PRIMARY KEY, f_id INT64, x INT64);");
+  Run("INSERT INTO mv6_dim VALUES (0, 10), (1, 10), (2, 20), (3, 30);");
+  Run("INSERT INTO mv6_nonuniq VALUES (0, 10), (0, 10), (1, 20);");
+  std::string ins = "INSERT INTO mv6_fact VALUES ";
+  for (int i = 0; i < 400; ++i) {
+    if (i > 0) ins += ", ";
+    ins += "(" + std::to_string(i) + ", " + std::to_string(i % 5) + ", " +
+           std::to_string((i % 2) == 0 ? 100 + (i % 50) : i % 10) + ")";
+  }
+  Run(ins + ";");
+  ins = "INSERT INTO mv6_extra VALUES ";
+  for (int i = 0; i < 160; ++i) {
+    if (i > 0) ins += ", ";
+    ins += "(" + std::to_string(i) + ", " + std::to_string((i * 2) % 400) +
+           ", " + std::to_string(i) + ")";
+  }
+  Run(ins + ";");
+  Run("ANALYZE TABLE mv6_dim;");
+  Run("ANALYZE TABLE mv6_nonuniq;");
+  Run("ANALYZE TABLE mv6_fact;");
+  Run("ANALYZE TABLE mv6_extra;");
+
+  // (a) FROM order starting with extra table still matches SPJ MV on (f, d).
+  const std::string q_reordered1 =
+      "SELECT f.id, d.grp, e.x FROM mv6_extra e "
+      "JOIN mv6_fact f ON e.f_id = f.id "
+      "JOIN mv6_dim d ON f.d_id = d.id "
+      "WHERE d.grp >= 20 AND f.amt >= 140 ORDER BY f.id, e.x;";
+  const std::string q_reordered2 =
+      "SELECT f.id, d.grp, e.x FROM mv6_dim d "
+      "JOIN mv6_extra e ON e.x >= 0 "
+      "JOIN mv6_fact f ON f.d_id = d.id AND e.f_id = f.id "
+      "WHERE d.grp >= 20 AND f.amt >= 140 ORDER BY f.id, e.x;";
+  // (b) Single-table SPJ MV back-join.
+  const std::string q_single =
+      "SELECT f.id, f.amt, e.x FROM mv6_extra e "
+      "JOIN mv6_fact f ON e.f_id = f.id "
+      "WHERE f.amt >= 130 ORDER BY f.id, e.x;";
+  // (c) SPJG aggregate MV back-join with unique dimension (rollup + exact +
+  // empty global COUNT = 0), and non-unique negative case.
+  const std::string q_spjg_rollup =
+      "SELECT d.grp, SUM(f.amt) AS s, COUNT(*) AS c "
+      "FROM mv6_fact f JOIN mv6_dim d ON f.d_id = d.id "
+      "WHERE d.grp >= 10 GROUP BY d.grp ORDER BY d.grp;";
+  const std::string q_spjg_exact =
+      "SELECT d.id, SUM(f.amt) AS s "
+      "FROM mv6_fact f JOIN mv6_dim d ON f.d_id = d.id "
+      "WHERE d.grp = 20 GROUP BY d.id ORDER BY d.id;";
+  const std::string q_spjg_empty =
+      "SELECT COUNT(*) AS c, SUM(f.amt) AS s "
+      "FROM mv6_fact f JOIN mv6_dim d ON f.d_id = d.id "
+      "WHERE d.grp = 999;";
+  const std::string q_spjg_nonuniq =
+      "SELECT u.grp, SUM(f.amt) AS s, COUNT(*) AS c "
+      "FROM mv6_fact f JOIN mv6_nonuniq u ON f.d_id = u.id "
+      "GROUP BY u.grp ORDER BY u.grp;";
+
+  const auto exp_r1 = Run(q_reordered1);
+  const auto exp_r2 = Run(q_reordered2);
+  const auto exp_single = Run(q_single);
+  const auto exp_rollup = Run(q_spjg_rollup);
+  const auto exp_exact = Run(q_spjg_exact);
+  const auto exp_empty = Run(q_spjg_empty);
+  const auto exp_nonuniq = Run(q_spjg_nonuniq);
+
+  Run("CREATE MATERIALIZED VIEW mv6_spj AS "
+      "SELECT f.id, f.d_id, f.amt, d.id AS did, d.grp "
+      "FROM mv6_fact f JOIN mv6_dim d ON f.d_id = d.id "
+      "WHERE d.grp >= 20 AND f.amt >= 140;");
+  Run("CREATE MATERIALIZED VIEW mv6_hi AS "
+      "SELECT id, d_id, amt FROM mv6_fact WHERE amt >= 120;");
+  Run("CREATE MATERIALIZED VIEW mv6_agg AS "
+      "SELECT d_id, SUM(amt) AS s, COUNT(*) AS c FROM mv6_fact GROUP BY d_id;");
+  Run("ANALYZE TABLE mv6_spj;");
+  Run("ANALYZE TABLE mv6_hi;");
+  Run("ANALYZE TABLE mv6_agg;");
+  ASSERT_EQ(context_->PreCommit(), Status::kSuccess);
+  context_ = std::make_unique<TransactionContext>(database_->BeginContext());
+
+  EXPECT_TRUE(UsesMv(q_reordered1, "mv6_spj")) << Explain(q_reordered1);
+  EXPECT_EQ(Run(q_reordered1), exp_r1);
+  EXPECT_TRUE(UsesMv(q_reordered2, "mv6_spj")) << Explain(q_reordered2);
+  EXPECT_EQ(Run(q_reordered2), exp_r2);
+  EXPECT_TRUE(UsesMv(q_single, "mv6_hi")) << Explain(q_single);
+  EXPECT_EQ(Run(q_single), exp_single);
+  EXPECT_TRUE(UsesMv(q_spjg_rollup, "mv6_agg")) << Explain(q_spjg_rollup);
+  EXPECT_EQ(Run(q_spjg_rollup), exp_rollup);
+  EXPECT_TRUE(UsesMv(q_spjg_exact, "mv6_agg")) << Explain(q_spjg_exact);
+  EXPECT_EQ(Run(q_spjg_exact), exp_exact);
+  EXPECT_TRUE(UsesMv(q_spjg_empty, "mv6_agg")) << Explain(q_spjg_empty);
+  EXPECT_EQ(Run(q_spjg_empty), exp_empty);
+  EXPECT_FALSE(UsesMv(q_spjg_nonuniq, "mv6_agg")) << Explain(q_spjg_nonuniq);
+  EXPECT_EQ(Run(q_spjg_nonuniq), exp_nonuniq);
+}
+
+TEST_F(MaterializedViewTest, MvIndexScanIntervalContainmentAndUnblockedCse) {
+  Run("CREATE TABLE mv6_iv (id INT64 PRIMARY KEY, k INT64 NOT NULL, "
+      "d INTERVAL NOT NULL, v INT64);");
+  std::string ins = "INSERT INTO mv6_iv VALUES ";
+  for (int i = 0; i < 600; ++i) {
+    if (i > 0) ins += ", ";
+    ins += "(" + std::to_string(i) + ", " + std::to_string(i) + ", " +
+           "INTERVAL " + std::to_string(i % 10) + " DAY, " +
+           std::to_string(i * 3) + ")";
+  }
+  Run(ins + ";");
+  Run("ANALYZE TABLE mv6_iv;");
+
+  const std::string q_pt =
+      "SELECT k, s FROM (SELECT k, SUM(v) AS s FROM mv6_iv "
+      "WHERE d >= INTERVAL 5 DAY GROUP BY k) WHERE k = 105;";
+  const std::string q_wide =
+      "SELECT k, SUM(v) AS s FROM mv6_iv "
+      "WHERE d >= INTERVAL 1 DAY AND k = 105 GROUP BY k;";
+  const std::string q_cse =
+      "SELECT a.id, b.v FROM "
+      "(SELECT id, v FROM mv6_iv WHERE k BETWEEN 10 AND 500) a "
+      "JOIN (SELECT id, v FROM mv6_iv WHERE k BETWEEN 10 AND 500) b "
+      "ON a.id = b.id ORDER BY a.id;";
+  const auto exp_pt = Run(q_pt);
+  const auto exp_wide = Run(q_wide);
+  const auto exp_cse = Run(q_cse);
+  const std::string cse_before = Explain(q_cse);
+
+  Run("CREATE MATERIALIZED VIEW mv6_iv_agg AS "
+      "SELECT k, d, SUM(v) AS s FROM mv6_iv "
+      "WHERE d >= INTERVAL 3 DAY GROUP BY k, d;");
+  Run("CREATE INDEX mv6_iv_agg_k_idx ON mv6_iv_agg (k);");
+  Run("ANALYZE TABLE mv6_iv_agg;");
+  ASSERT_EQ(context_->PreCommit(), Status::kSuccess);
+  context_ = std::make_unique<TransactionContext>(database_->BeginContext());
+
+  const std::string ex_pt = Explain(q_pt);
+  EXPECT_NE(ex_pt.find("mv6_iv_agg"), std::string::npos) << ex_pt;
+  EXPECT_NE(ex_pt.find("Index"), std::string::npos) << ex_pt;
+  EXPECT_EQ(Run(q_pt), exp_pt);
+  EXPECT_FALSE(UsesMv(q_wide, "mv6_iv_agg")) << Explain(q_wide);
+  EXPECT_EQ(Run(q_wide), exp_wide);
+
+  // Grouped MV `mv6_iv_agg` cannot match the ungrouped self-join, so implicit
+  // CSE hoisting keeps firing if it fired without the MV.
+  const std::string cse_after = Explain(q_cse);
+  if (cse_before.find("$cse_") != std::string::npos ||
+      cse_before.find("SharedCte") != std::string::npos) {
+    EXPECT_TRUE(cse_after.find("$cse_") != std::string::npos ||
+                cse_after.find("SharedCte") != std::string::npos)
+        << "before:\n"
+        << cse_before << "\nafter:\n"
+        << cse_after;
+  }
+  EXPECT_EQ(Run(q_cse), exp_cse);
 }
 
 }  // namespace tinylamb

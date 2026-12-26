@@ -29,13 +29,13 @@ struct SortKey {
 enum class SortStrategy : uint8_t { kBuffered, kExternalMerge };
 
 inline constexpr size_t kSortDefaultMemoryBudgetBytes = 64UL * 1024UL * 1024UL;
-inline constexpr size_t kSortDefaultMergeWindowRows = 128;
 inline constexpr size_t kSortEstimatedRowBytes = 64;
 
 // 0 budget means no shape-level bound (operator follows global budget).
+// Run flushing and k-way merge fan-in are managed adaptively at runtime by
+// `OocSortSink` under `QueryMemoryGrant`.
 struct SortMemoryPolicy {
   size_t memory_budget_bytes{kSortDefaultMemoryBudgetBytes};
-  size_t merge_window_rows{kSortDefaultMergeWindowRows};
   size_t estimated_row_bytes{kSortEstimatedRowBytes};
 };
 
@@ -162,9 +162,6 @@ class ExternalMergeSortPlan final : public SortPlan {
   }
   [[nodiscard]] std::string MemorySuffix() const override;
   [[nodiscard]] size_t SpillThresholdRows() const { return RowCapacity(); }
-  [[nodiscard]] size_t MergeWindowRows() const {
-    return Memory().merge_window_rows;
-  }
 };
 
 [[nodiscard]] Plan MakeSortPlan(

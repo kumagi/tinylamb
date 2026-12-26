@@ -177,6 +177,8 @@ class RowVectorSource final : public PipelineSource {
   std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache_;
 };
 
+class FilterOp;
+
 // Immutable input blocks and optional window results share the same original
 // row ordinals. Only the per-reader cursor changes during a pull.
 class TupleCollectionSource final : public PipelineSource {
@@ -186,7 +188,7 @@ class TupleCollectionSource final : public PipelineSource {
       ValueType type{};
       std::vector<int64_t> ints;
       std::vector<double> dbls;
-      std::vector<uint8_t> nulls;
+      std::vector<uint64_t> nulls;
     };
     QueryMemoryGrant::LocalBatchCache charge;
     std::vector<Column> columns;
@@ -197,21 +199,36 @@ class TupleCollectionSource final : public PipelineSource {
       std::string label = "TupleCollection",
       std::optional<QueryMemoryGrant::ActiveConsumerGuard> guard = std::nullopt,
       std::optional<QueryMemoryGrant::LocalBatchCache> charge = std::nullopt,
-      std::optional<WindowColumns> window = std::nullopt)
-      : guard_(std::move(guard)),
-        charge_(std::move(charge)),
-        collection_(std::move(collection)),
-        window_(std::move(window)),
-        label_(std::move(label)) {
-    serial_.block_end = collection_ ? collection_->BlockCount() : 0;
+      std::optional<WindowColumns> window = std::nullopt);
+  ~TupleCollectionSource() override;
+
+  [[nodiscard]] size_t TotalColumnCount() const noexcept {
+    return (collection_ ? collection_->Layout().ColumnCount() : size_t{0}) +
+           (window_ ? window_->columns.size() : size_t{0});
+  }
+  [[nodiscard]] bool HasWindowColumns() const noexcept {
+    return window_.has_value();
+  }
+  // F5: Fuses a downstream post-window/post-sort `FilterOp` (e.g. QUALIFY)
+  // directly into `Pull`, evaluating the predicate on ONLY its referenced
+  // columns before gathering surviving rows from `collection_` and `window_`.
+  [[nodiscard]] bool TryAttachFusedQualifyFilter(
+      std::shared_ptr<FilterOp> filter,
+      PipelineSource* observed_source = nullptr);
+  // F5: Prunes unreferenced columns when a downstream `ProjectOp` reads only a
+  // strict subset of `[0, TotalColumnCount())`, filling dead slots with
+  // zero-cost `kConst` NULL placeholders so downstream slot ordinals stay
+  // exact.
+  void SetLiveOutputColumns(std::vector<size_t> live_cols);
+  [[nodiscard]] uint64_t FusedQualifySkippedRows() const noexcept {
+    return fused_skipped_rows_.load(std::memory_order_relaxed);
+  }
+  [[nodiscard]] bool HasFusedQualifyFilter() const noexcept {
+    return fused_filter_ != nullptr;
   }
 
   [[nodiscard]] bool CanReset() const noexcept override { return true; }
-  Status Open(PipelineContext* /*ctx*/) override {
-    serial_ = {.block_end = collection_ ? collection_->BlockCount() : 0};
-    worker_cursors_.clear();
-    return Status::kSuccess;
-  }
+  Status Open(PipelineContext* ctx) override;
   Status Reset(PipelineContext* ctx) override { return Open(ctx); }
   StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena, TileView* out,
                           size_t max_rows) override;
@@ -245,15 +262,82 @@ class TupleCollectionSource final : public PipelineSource {
     size_t ordinal{0};
   };
   StatusOr<bool> Pull(PipelineContext* ctx, WorkerCursor& cursor,
-                      TileArena& arena, TileView* out, size_t max_rows) const;
+                      FilterOp* active_filter, TileArena& arena, TileView* out,
+                      size_t max_rows) const;
+  Status EmitLiveColumns(std::span<const uint8_t* const> emit_rows, size_t base,
+                         std::span<const uint32_t> rel_sel, bool all_rows,
+                         uint32_t out_rows, TileArena& arena,
+                         TileView* out) const;
 
   std::optional<QueryMemoryGrant::ActiveConsumerGuard> guard_;
   std::optional<QueryMemoryGrant::LocalBatchCache> charge_;
   std::shared_ptr<const ooc::TupleDataCollection> collection_;
   std::optional<WindowColumns> window_;
+  std::shared_ptr<FilterOp> fused_filter_;
+  PipelineSource* observed_source_{nullptr};
+  std::vector<size_t> filter_tuple_cols_;
+  std::vector<size_t> filter_win_cols_;
+  bool has_live_cols_{false};
+  std::vector<size_t> live_tuple_cols_;
+  std::vector<size_t> live_win_cols_;
+  mutable std::atomic<uint64_t> fused_skipped_rows_{0};
+  std::unique_ptr<FilterOp> serial_filter_;
+  std::vector<std::unique_ptr<FilterOp>> worker_filters_;
   WorkerCursor serial_;
   std::vector<WorkerCursor> worker_cursors_;
   std::string label_;
+};
+
+struct GuardedStageKernel {
+  struct SlotBound {
+    ValueType type{ValueType::kNull};
+    int64_t lo{0};
+    int64_t hi{0};
+    double dlo{0.0};
+    double dhi{0.0};
+    bool no_null{false};
+    bool active{false};
+  };
+  struct FrameGuardSpec {
+    std::vector<SlotBound> bounds;
+    std::vector<int64_t> frame_literals;
+  };
+  std::vector<SlotBound> bounds;
+  std::vector<int64_t> frame_literals;
+  JitInt64Kernels kernel;
+};
+
+enum class StageGuardCapability : uint8_t {
+  kNone = 0,
+  kFlatNarrowOnly = 1,
+  kGeneral = 2,
+};
+
+[[nodiscard]] StageGuardCapability ComputeStageGuardCapability(
+    const LambScalar& program, bool is_selection) noexcept;
+
+struct EncodedStageCache {
+  static constexpr size_t kMaxEncodedInputs = 32;
+  static constexpr size_t kMaxSlots = 4;
+  struct Slot {
+    std::once_flag claim;
+    std::array<StageProgram::EncodedReadSpec, kMaxEncodedInputs> specs{};
+    size_t spec_count{0};
+    std::atomic<size_t> rows{0};
+    std::atomic<bool> lookup_done{false};
+    std::atomic<bool> promoted{false};
+    std::once_flag promote;
+    std::optional<JitEncodedStage> kernel;
+    std::atomic<bool> guarded_lookup_done{false};
+    std::atomic<bool> guarded_promoted{false};
+    std::once_flag promote_guarded;
+    GuardedStageKernel::FrameGuardSpec guard_spec;
+    std::optional<JitEncodedStage> guarded_kernel;
+  };
+  StageGuardCapability guard_cap{StageGuardCapability::kGeneral};
+  mutable std::array<Slot, kMaxSlots> slots;
+  [[nodiscard]] Slot* FindOrClaim(
+      std::span<const StageProgram::EncodedReadSpec> specs) const;
 };
 
 // One promotion per activation and input layout. Only immutable generated
@@ -268,29 +352,60 @@ struct LambSelectionKernel {
   // variants share `rows` so warmup progress carries across layout changes.
   std::once_flag init_decimal;
   std::unique_ptr<LambDecimalKernelCache> decimal_kernels;
+  // Lazily allocated when encoded-domain JIT is probed (SelectStageRows /
+  // TryFilterRunAligned); shares `rows` with flat selection warmup.
+  std::once_flag init_encoded;
+  std::unique_ptr<EncodedStageCache> encoded_kernels;
 };
 
-struct GuardedStageKernel {
-  struct SlotBound {
-    ValueType type{ValueType::kNull};
-    int64_t lo{0};
-    int64_t hi{0};
-    double dlo{0.0};
-    double dhi{0.0};
-    bool no_null{false};
-    bool active{false};
-  };
-  std::vector<SlotBound> bounds;
+struct MultiFrameGuardedKernel {
+  std::vector<GuardedStageKernel::FrameGuardSpec> frames;
   JitInt64Kernels kernel;
 };
 
-// Success returns whether LLVM ran. Both modes produce logical positions.
+[[nodiscard]] inline bool TileHasZoneMaps(const TileView& tile) noexcept {
+  for (size_t c = 0; c < tile.ColumnCount(); ++c) {
+    if (tile.ZoneMapAt(c) != nullptr) return true;
+  }
+  return false;
+}
+
+[[nodiscard]] bool BatchSatisfiesGuardedStage(
+    const TileView& input, std::span<const size_t> slot_inputs,
+    std::span<const int64_t> literals, const GuardedStageKernel& gs);
+
+[[nodiscard]] bool BatchSatisfiesFrameGuards(
+    const TileView& input,
+    std::span<const std::span<const size_t>> frame_inputs,
+    std::span<const std::span<const int64_t>> frame_literals,
+    std::span<const GuardedStageKernel::FrameGuardSpec> specs);
+
+void TryBuildGuardedStage(const TileView& input,
+                          const LambProjectionStage::Bound& stage,
+                          const StageProgram* sp, bool is_selection,
+                          bool compile_on_miss, const JitCompileSink& sink,
+                          std::optional<GuardedStageKernel>* out);
+
+[[nodiscard]] bool CollectFrameInputGuards(
+    const TileView& input, const LambProjectionStage::Bound& bound,
+    bool is_selection, std::vector<ZoneMap>* zm_storage,
+    std::vector<Guard<const ZoneMap*>>* g_zms,
+    GuardedStageKernel::FrameGuardSpec* spec, StageInputGuards* guard_out,
+    bool* unlocks_fact_out);
+
+// Success returns whether the stage kernel ran (native LLVM or Tier C0). Both
+// modes produce logical positions; `*ran_native_out` is set true only when
+// native LLVM actually executed.
 StatusOr<bool> SelectStageRows(
     PipelineContext* ctx, const TileView& input, const Schema& schema,
     const LambProjectionStage::Bound& filter, LambSelectionKernel& binding,
     size_t threshold, std::vector<uint32_t>& rows,
     const StageProgram* stage_program = nullptr,
-    const JitInt64Kernels* precompiled_kernel = nullptr);
+    const JitInt64Kernels* precompiled_kernel = nullptr,
+    bool* ran_native_out = nullptr);
+
+// Estimates cache-footprint bytes per logical row for L5a tile sizing (min 16).
+[[nodiscard]] size_t EstimateSchemaRowBytes(const Schema& schema) noexcept;
 
 // Lock-free morsel-driven parallel table scan source (`PIPE-02`).
 class ParallelTableScanSource final : public PipelineSource {
@@ -441,6 +556,43 @@ class ParallelTableScanSource final : public PipelineSource {
       const noexcept {
     return projection_;
   }
+  [[nodiscard]] bool CanCoExecuteBaseScan() const noexcept {
+    return table_ != nullptr && !opened_ && !HasRuntimeFilterDependency() &&
+           !search_hint_.has_value() && top_k_fence_ == nullptr &&
+           parachute_specs_.empty();
+  }
+  [[nodiscard]] const std::vector<size_t>& EmitSlots() const noexcept {
+    return emit_slots_;
+  }
+  [[nodiscard]] bool CapturesPositions() const noexcept {
+    return capture_positions_;
+  }
+  // S10: strictly worker-local L0 adaptive ordering for G4-commutable Total
+  // scan predicates and runtime filters, plus Bitmask <-> RowList switching.
+  // Never written back to shared catalog or cached IR.
+  struct AdaptiveClusterState {
+    static constexpr size_t kMaxSimple = 16;
+    static constexpr size_t kMaxRf = 8;
+    static constexpr uint64_t kReevalStride = 16;
+    static constexpr uint64_t kDecayThreshold = 65536;
+    struct Entry {
+      uint8_t idx{0};
+      uint8_t cost{1};
+      uint64_t seen{0};
+      uint64_t rejected{0};
+    };
+    std::array<Entry, kMaxSimple> simple{};
+    size_t simple_count{0};
+    uint64_t simple_batches{0};
+    std::array<Entry, kMaxRf> rf{};
+    size_t rf_count{0};
+    uint64_t rf_batches{0};
+    bool prefer_bitmask{false};
+    bool repr_initialized{false};
+    uint64_t sel_seen{0};
+    uint64_t sel_kept{0};
+    uint64_t sel_batches{0};
+  };
   [[nodiscard]] bool TryFilterLSTableBlockSimpleForTest(
       const LSTablePageBlock& block, uint32_t r0, size_t take,
       std::vector<uint32_t>* out_sel) const {
@@ -507,8 +659,12 @@ class ParallelTableScanSource final : public PipelineSource {
     bool has_tlcs_block{false};
     bool tlcs_started{false};
     std::vector<std::shared_ptr<TlcsFile::BufferPin>> tlcs_pins;
+    std::vector<std::shared_ptr<TlcsFile::PinnedForBpBlock>> tlcs_forbp_pins;
     std::vector<uint32_t> parachute_sel;
     std::vector<uint32_t> parachute_intersect;
+    size_t last_packed_kept{0};
+    size_t last_packed_taken{0};
+    AdaptiveClusterState pred_order;
     bool eof{false};
   };
 
@@ -565,7 +721,8 @@ class ParallelTableScanSource final : public PipelineSource {
       uint32_t r0, size_t& take, std::vector<uint32_t>* out_sel) const;
   [[nodiscard]] bool TryFilterLSTableBlockSimple(
       const LSTablePageBlock& block, uint32_t r0, size_t take,
-      std::vector<uint32_t>* out_sel) const;
+      std::vector<uint32_t>* out_sel, PipelineContext* ctx = nullptr,
+      AdaptiveClusterState* adaptive = nullptr) const;
   [[nodiscard]] std::optional<size_t> NextLSTableBlockForWorker(
       WorkerState* w, size_t total_blocks) const noexcept;
   enum class BlockState { kReady, kEnd, kUnsafe };
@@ -638,12 +795,30 @@ class ParallelTableScanSource final : public PipelineSource {
     LambProjectionStage::Bound cold;
     StageProgram stage_program{};
     size_t threshold{JitDefaultThresholdRows()};
+    static constexpr size_t kMaxEncodedInputs =
+        EncodedStageCache::kMaxEncodedInputs;
+    StageGuardCapability guard_cap{StageGuardCapability::kGeneral};
+    bool stage_jit_enabled{true};
     mutable LambSelectionKernel flat;
+    mutable std::once_flag init_guarded;
+    mutable std::atomic<bool> guarded_lookup_done{false};
+    mutable std::atomic<bool> guarded_ready{false};
+    mutable std::optional<GuardedStageKernel> guarded_stage;
     // Input ordinals are independent of projected and physical column slots.
     std::array<slot_t, kMaxJitCols> slots{};
     size_t slot_count{};
     std::vector<uint8_t> input_columns;
     // Only specialize observed layouts, with a fixed budget per predicate.
+    mutable EncodedStageCache encoded;
+    struct EncodedLookupResult {
+      const JitEncodedStage* kernel{nullptr};
+      bool below_threshold{false};
+    };
+    EncodedLookupResult BindEncoded(
+        std::span<const StageProgram::EncodedReadSpec> specs, size_t rows,
+        PipelineContext* ctx = nullptr,
+        const StageInputGuards* guards = nullptr,
+        const GuardedStageKernel::FrameGuardSpec* guard_spec = nullptr) const;
     struct PackedBinding {
       std::once_flag claim;
       std::array<JitPackedLayout, kMaxJitCols> layouts;
@@ -806,6 +981,13 @@ class FilterOp final : public PipelineOperator {
   [[nodiscard]] size_t FusedJitBatches() const {
     return compiled_->fused_batches.load(std::memory_order_relaxed);
   }
+  // P1-2(a): records a batch whose predicate a downstream consumer evaluated
+  // inside its own fused kernel (`OocGroupAggSink::TryConsumeFilteredTile`),
+  // keeping observations / CE feedback identical to an unfused batch.
+  void RecordFusedBatch(size_t input, size_t output) {
+    compiled_->fused_batches.fetch_add(1, std::memory_order_relaxed);
+    RecordBatch(input, output);
+  }
 
   Status ProcessTile(PipelineContext* ctx, const TileView& input,
                      TileArena& arena, TileView* output,
@@ -844,18 +1026,32 @@ class FilterOp final : public PipelineOperator {
     return all_pass_batches_;
   }
   [[nodiscard]] size_t EmptyBatches() const noexcept { return empty_batches_; }
+  [[nodiscard]] bool HasCompiledStage() const noexcept {
+    return compiled_ != nullptr && compiled_->stage.has_value() &&
+           !compiled_->has_query && !compiled_->always_true &&
+           !compiled_->always_false;
+  }
+  [[nodiscard]] std::span<const size_t> CompiledStageInputs() const noexcept {
+    return HasCompiledStage()
+               ? std::span<const size_t>(compiled_->stage->stage.inputs)
+               : std::span<const size_t>{};
+  }
   void DumpExplain(std::ostream& out, int indent) const override;
 
  private:
   friend class ProjectOp;
+  friend class TupleCollectionSource;
   struct SharedCompiledFilter {
     std::optional<LambProjectionStage::Bound> stage;
     StageProgram stage_program;
     // The prototype and all its workers belong to one graph activation.
     mutable LambSelectionKernel flat;
     mutable std::once_flag init_guarded;
+    mutable std::atomic<bool> guarded_lookup_done{false};
     mutable std::atomic<bool> guarded_ready{false};
     mutable std::optional<GuardedStageKernel> guarded_stage;
+    StageGuardCapability guard_cap{StageGuardCapability::kGeneral};
+    bool stage_jit_enabled{true};
     std::optional<Estimate> estimate;
     mutable std::atomic<uint64_t> input_rows{}, output_rows{};
     mutable std::atomic<size_t> direct_batches{}, fused_batches{};
@@ -865,6 +1061,12 @@ class FilterOp final : public PipelineOperator {
     bool always_false{false};
     bool has_query{false};
     mutable std::atomic<size_t> skipped_batches{}, fallback_jit_batches{};
+    // S9: two-level Word64 short-circuit LHS guard for binary AND/OR when the
+    // full predicate (e.g. heavy RHS or subquery) did not compile into `stage`.
+    std::optional<LambProjectionStage::Bound> s9_lhs_stage;
+    mutable LambSelectionKernel s9_lhs_jit;
+    BinaryOperation s9_op{BinaryOperation::kAnd};
+    bool s9_enabled{false};
   };
 
   FilterOp(Expression predicate, Schema input_schema,
@@ -876,6 +1078,7 @@ class FilterOp final : public PipelineOperator {
   Status EvaluateSelection(PipelineContext* ctx, const TileView& input);
   bool worker_{};
   std::optional<JitInt64Kernels> fused_;
+  std::optional<MultiFrameGuardedKernel> fused_guarded_;
   std::weak_ptr<const void> fused_project_;
   std::vector<LambScalar::DecimalInput> fused_decimals_;
   std::weak_ptr<const void> fused_lookup_project_;
@@ -938,6 +1141,8 @@ class ProjectOp final : public PipelineOperator {
                                                 FilterOp& filter,
                                                 TileArena& out_arena,
                                                 TileView* output);
+  [[nodiscard]] bool CollectReferencedInputColumns(
+      std::vector<size_t>* out) const;
   [[nodiscard]] std::unique_ptr<PipelineOperator> CloneForWorker()
       const override;
 
@@ -972,6 +1177,7 @@ class ProjectOp final : public PipelineOperator {
     mutable std::atomic<size_t> rows_seen{0};
     mutable LambSelectionKernel call_guard_jit;
     std::unique_ptr<LambSelectionKernel[]> output_jit;
+    std::unique_ptr<EncodedStageCache[]> output_encoded_jit;
     mutable R4bSlot<JitInt64Kernels> wide_slot;
     mutable std::once_flag init_guarded;
     mutable std::optional<GuardedStageKernel> guarded_stage;
@@ -1102,6 +1308,64 @@ class AdjacentDistinctOp final : public PipelineOperator {
   std::vector<slot_t> keys_;
   bool have_prev_{false};
   Row prev_;
+};
+
+// D3 (L20): Bounded per-worker sparse-filter tile refill buffer. Coalesces
+// sparse post-filter tiles (`0 < size < threshold`) into dense full-width
+// tiles (`<= kDefaultVectorSize`) in strict FIFO row order before downstream
+// SIMD projection / blocking sink stages.
+class TileRefillBuffer {
+ public:
+  static constexpr uint32_t kDefaultRefillThreshold =
+      static_cast<uint32_t>(kDefaultVectorSize / 2);
+  static constexpr uint32_t kSparseSelectionThreshold =
+      static_cast<uint32_t>(kDefaultVectorSize / 4);
+  static constexpr uint32_t kMaxTileRows =
+      static_cast<uint32_t>(kDefaultVectorSize);
+
+  TileRefillBuffer() noexcept;
+  TileRefillBuffer(const TileRefillBuffer&) = delete;
+  TileRefillBuffer& operator=(const TileRefillBuffer&) = delete;
+  TileRefillBuffer(TileRefillBuffer&&) noexcept = default;
+  TileRefillBuffer& operator=(TileRefillBuffer&&) noexcept = default;
+  ~TileRefillBuffer() = default;
+
+  [[nodiscard]] bool Empty() const noexcept { return buffered_rows_ == 0; }
+  [[nodiscard]] uint32_t BufferedRows() const noexcept {
+    return buffered_rows_;
+  }
+  [[nodiscard]] size_t StagedTileCount() const noexcept {
+    return staged_.size();
+  }
+
+  void Reset() noexcept;
+  void ReleaseAll() noexcept;
+
+  // Returns true iff `tile` uses trivially-copyable flat-compatible column
+  // types eligible for zero-overhead columnar refill coalescing.
+  [[nodiscard]] static bool CanBufferTile(const TileView& tile) noexcept;
+
+  // Attempts to compact and stage `in` into this buffer. Returns `true` if
+  // `in` was absorbed (or empty); returns `false` if the caller should flush
+  // currently buffered rows first (capacity exceeded, schema/type mismatch,
+  // non-bufferable tile, or staging OOM fallback).
+  [[nodiscard]] StatusOr<bool> AppendOrNeedsFlush(const TileView& in);
+
+  // Materializes all buffered tiles into a single dense `out` backed by
+  // `out_arena` (zero-copy pin handoff when exactly 1 tile is buffered).
+  // Resets the buffer upon success. If `coalesced_tiles_out` is non-null and
+  // >= 2 tiles were coalesced, adds the number of coalesced input tiles.
+  [[nodiscard]] Status Flush(TileArena& out_arena, TileView* out,
+                             uint64_t* coalesced_tiles_out = nullptr);
+
+ private:
+  [[nodiscard]] bool CompatibleWithStaged(
+      const TileView& flat_tile) const noexcept;
+
+  TileArena staging_arena_;
+  std::vector<TileView> staged_;
+  uint32_t buffered_rows_{0};
+  bool has_indirect_strings_{false};
 };
 
 }  // namespace tinylamb

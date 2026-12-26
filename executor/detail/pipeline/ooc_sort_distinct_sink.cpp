@@ -16,6 +16,7 @@
 #include "executor/detail/pipeline/ooc_common.hpp"
 #include "executor/detail/pipeline/ooc_sinks.hpp"
 #include "executor/detail/pipeline/pipeline_ops.hpp"
+#include "expression/column_value.hpp"
 #include "expression/tier_c0.hpp"
 
 namespace tinylamb {
@@ -536,6 +537,10 @@ bool DistinctCellEqual(const Value& lhs, const Value& rhs) {
     const double x = lhs.value.double_value, y = rhs.value.double_value;
     return (std::isnan(x) && std::isnan(y)) || x == y;
   }
+  if (lhs.type == ValueType::kStruct || lhs.type == ValueType::kArray) {
+    return relational_detail::CanonicalDistinctValue(lhs) ==
+           relational_detail::CanonicalDistinctValue(rhs);
+  }
   const bool lci = CollationOf(lhs) == Collation::kCaseInsensitive;
   const bool rci = CollationOf(rhs) == Collation::kCaseInsensitive;
   if (lci || rci) {
@@ -546,9 +551,11 @@ bool DistinctCellEqual(const Value& lhs, const Value& rhs) {
 }
 
 uint64_t HashCellForDistinct(const Value& v) {
-  return CollationOf(v) == Collation::kCaseInsensitive
-             ? std::hash<Value>()(relational_detail::CanonicalDistinctValue(v))
-             : std::hash<Value>()(v);
+  if (CollationOf(v) == Collation::kCaseInsensitive ||
+      v.type == ValueType::kStruct || v.type == ValueType::kArray) {
+    return std::hash<Value>()(relational_detail::CanonicalDistinctValue(v));
+  }
+  return std::hash<Value>()(v);
 }
 
 uint64_t HashRowKeyDirect(const Row& row, const SlotVec& key_cols,
@@ -894,15 +901,15 @@ class DistinctOutputSource final : public PipelineSource {
         RETURN_IF_FAIL(pending_out_.Reserve(cap));
         ASSIGN_OR_RETURN(
             bool, eof,
-            DrainUniqueSorted(
-                ctx, skew_sorter_.get(), cap, false, &prev_key_,
-                &have_prev_key_, [&](Row&& row) {
-                  if ((!distinct_on_exprs_.empty() || has_seq_suffix_) &&
-                      row.Count() > payload_width_) {
-                    row.values_.resize(payload_width_);
-                  }
-                  return pending_out_.Push(std::move(row));
-                }));
+            DrainUniqueSorted(ctx, skew_sorter_.get(), cap, false, &prev_key_,
+                              &have_prev_key_, [&](Row&& row) {
+                                if ((!distinct_on_exprs_.empty() ||
+                                     has_seq_suffix_ || skew_appended_keys_) &&
+                                    row.Count() > payload_width_) {
+                                  row.values_.resize(payload_width_);
+                                }
+                                return pending_out_.Push(std::move(row));
+                              }));
         if (eof) {
           skew_sorter_.reset();
           leaves_.DropLeaf(leaf_idx_ - 1);
@@ -1157,6 +1164,26 @@ class DistinctOutputSource final : public PipelineSource {
     return Status::kSuccess;
   }
 
+  [[nodiscard]] bool HasPotentialNestedKey() const noexcept {
+    const auto check = [&](size_t c) noexcept {
+      if (c >= input_schema_.ColumnCount()) {
+        return true;
+      }
+      const ValueType vt = input_schema_.GetColumn(c).Type();
+      return vt == ValueType::kStruct || vt == ValueType::kArray ||
+             vt == ValueType::kNull;
+    };
+    if (key_cols_.empty()) {
+      for (size_t i = 0; i < input_schema_.ColumnCount(); ++i) {
+        if (check(i)) {
+          return true;
+        }
+      }
+      return false;
+    }
+    return std::ranges::any_of(key_cols_, check);
+  }
+
   StatusOr<SorterPtr> BuildSkewSorter(
       PipelineContext* ctx, const PartitionLeaf& leaf,
       std::optional<size_t> budget_override = std::nullopt) {
@@ -1189,12 +1216,18 @@ class DistinctOutputSource final : public PipelineSource {
     };
 
     const bool has_exprs = !distinct_on_exprs_.empty();
-    bool need_arity = !has_exprs && key_cols_.empty();
+    const bool append_canonical =
+        has_exprs || (payload_width_ > 0 && HasPotentialNestedKey());
+    skew_appended_keys_ = append_canonical;
+    bool need_arity = !append_canonical && key_cols_.empty();
     SorterPtr sorter;
-    if (has_exprs) {
-      ASSIGN_OR_RETURN(SorterPtr, s,
-                       make_range_keys(payload_width_ + seq_extra,
-                                       distinct_on_exprs_.size(), false));
+    if (append_canonical) {
+      const size_t key_count =
+          has_exprs ? distinct_on_exprs_.size()
+                    : (key_cols_.empty() ? payload_width_ : key_cols_.size());
+      ASSIGN_OR_RETURN(
+          SorterPtr, s,
+          make_range_keys(payload_width_ + seq_extra, key_count, false));
       sorter = std::move(s);
     } else if (!need_arity) {
       if (has_seq_suffix_ && payload_width_ > kMaxSlot) {
@@ -1217,7 +1250,7 @@ class DistinctOutputSource final : public PipelineSource {
           if (has_seq_suffix_) {
             RETURN_IF_FAIL(CheckOrderSequence(r));
           }
-          if (has_exprs) {
+          if (append_canonical) {
             ASSIGN_OR_RETURN(Row, k, ExtractKey(r));
             r.values_.resize(payload_width_ + seq_extra);
             for (Value& kv : k.values_) {
@@ -1242,7 +1275,8 @@ class DistinctOutputSource final : public PipelineSource {
                               {.schema = input_schema_,
                                .cols = key_cols_,
                                .exprs = distinct_on_exprs_},
-                              has_seq_suffix_, /*error_on_oob=*/false);
+                              has_seq_suffix_ || skew_appended_keys_,
+                              /*error_on_oob=*/false);
   }
 
   SpillStore* store_{nullptr};
@@ -1250,7 +1284,8 @@ class DistinctOutputSource final : public PipelineSource {
   Schema input_schema_;
   SlotVec key_cols_;
   ExprVec distinct_on_exprs_;
-  bool has_seq_suffix_{false}, have_prev_key_{false}, opened_{false};
+  bool has_seq_suffix_{false}, skew_appended_keys_{false},
+      have_prev_key_{false}, opened_{false};
   size_t payload_width_{0}, budget_bytes_{0}, leaf_idx_{0},
       hash_leaf_cursor_{0};
   std::string label_;
@@ -1299,11 +1334,32 @@ void OocSortSink::SetOutputProjection(std::vector<slot_t> output_slots,
   output_schema_ = std::move(output_schema);
 }
 
+void OocSortSink::AcceptDirectFinalizedTopN(
+    std::shared_ptr<PipelineSource> source, size_t input_rows,
+    size_t output_rows, uint64_t fused_groups) {
+  direct_finalized_source_ = std::move(source);
+  direct_input_rows_ = input_rows;
+  direct_output_rows_ = output_rows;
+  l16_direct_groups_ = fused_groups;
+}
+
 Status OocSortSink::Init(PipelineContext* ctx, size_t worker_count) {
+  if (direct_finalized_source_ != nullptr) {
+    input_rows_ = direct_input_rows_;
+    output_rows_ = direct_output_rows_;
+    spilled_ = combined_ = finalized_ = false;
+    worker_count_ = 1;
+    tuple_sort_enabled_ = false;
+    workers_.clear();
+    batch_fence_skipped_rows_.store(0, std::memory_order_relaxed);
+    return Status::kSuccess;
+  }
   consumer_guard_.emplace(&ctx->grant);
   direct_slots_.assign(keys_.size(), std::nullopt);
   computed_key_indices_.clear();
   input_rows_ = output_rows_ = 0;
+  direct_input_rows_ = direct_output_rows_ = 0;
+  l16_direct_groups_ = 0;
   spilled_ = combined_ = finalized_ = false;
   worker_count_ = std::max<size_t>(1, worker_count);
   next_seq_.store(0, std::memory_order_relaxed);
@@ -1641,6 +1697,10 @@ Status OocSortSink::OnSpillRequested(PipelineContext* ctx, size_t worker_id) {
 }
 
 Status OocSortSink::Combine(PipelineContext* ctx) {
+  if (direct_finalized_source_ != nullptr) {
+    combined_ = true;
+    return Status::kSuccess;
+  }
   if (combined_) {
     return Status::kSuccess;
   }
@@ -1671,7 +1731,7 @@ Status OocSortSink::Combine(PipelineContext* ctx) {
 
 Status OocSortSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
                                 const TileView& input) {
-  if (input.Empty()) {
+  if (direct_finalized_source_ != nullptr || input.Empty()) {
     return Status::kSuccess;
   }
   RETURN_IF_FAIL(CheckOocCancel(ctx));
@@ -1746,13 +1806,70 @@ Status OocSortSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
                     ? next_seq_.fetch_add(static_cast<int64_t>(input.Size()),
                                           std::memory_order_relaxed)
                     : 0;
+  const TileView* fence_input = &input;
+  std::optional<TileArena> fence_arena;
+  std::optional<TileView> flat_fence_tile;
+  const bool has_active_fence = can_fast_skip_topk && input.Size() > 0 &&
+                                w.sorter->HasActiveTopKFence(sql_key_count);
+  if (has_active_fence && direct_slots_.size() >= sql_key_count) {
+    // K15 batch fence filtering operates on kFlat/kConst key columns;
+    // materialize encoded SQL key columns (e.g. zero-copy TLCS kForBp / C12
+    // kDict/kRle) in physical order into a scratch grant-billed arena while
+    // preserving input's selection vector and BufferPins (fall back per-row on
+    // OOM).
+    bool need_flatten = false;
+    bool all_flattenable = true;
+    for (size_t i = 0; i < sql_key_count; ++i) {
+      if (!direct_slots_[i].has_value() ||
+          *direct_slots_[i] >= input.ColumnCount()) {
+        all_flattenable = false;
+        break;
+      }
+      const TileColumnView& col = input.Col(*direct_slots_[i]);
+      if (col.encoding == TileEncoding::kRowRef || col.is_heterogeneous ||
+          col.collation != Collation::kNone || col.has_mixed_collation ||
+          col.is_json) {
+        all_flattenable = false;
+        break;
+      }
+      if (col.encoding != TileEncoding::kFlat &&
+          col.encoding != TileEncoding::kConst) {
+        need_flatten = true;
+      }
+    }
+    if (need_flatten && all_flattenable) {
+      fence_arena.emplace(ctx ? &ctx->grant : nullptr,
+                          TileArenaBilling::kGrantOrGlobal);
+      TileView candidate = input;
+      bool flattened_ok = true;
+      for (size_t i = 0; i < sql_key_count; ++i) {
+        const size_t col_idx = *direct_slots_[i];
+        const TileColumnView& col = candidate.Col(col_idx);
+        if (col.encoding == TileEncoding::kFlat ||
+            col.encoding == TileEncoding::kConst) {
+          continue;
+        }
+        auto flat_or =
+            TileView::FlattenColumn(col, nullptr, col.phys_rows, *fence_arena,
+                                    /*copy_strings=*/false);
+        if (!flat_or.HasValue()) {
+          flattened_ok = false;
+          break;
+        }
+        candidate.SetColumn(col_idx, flat_or.MoveValue());
+      }
+      if (flattened_ok) {
+        flat_fence_tile.emplace(std::move(candidate));
+        fence_input = &*flat_fence_tile;
+      }
+    }
+  }
   const JitInt64Kernels* sort_jit = nullptr;
   std::span<const JitSortKeySpec> sort_jit_keys_span;
-  if (can_fast_skip_topk && input.Size() > 0 &&
-      sort_jit_threshold_ != SIZE_MAX &&
-      w.sorter->HasActiveTopKFence(sql_key_count)) {
+  if (has_active_fence && sort_jit_threshold_ != SIZE_MAX) {
     std::array<JitSortKeySpec, kMaxSortStageKeys> specs_buf{};
-    if (w.sorter->ExtractTopKFenceSortSpecs(input, sql_key_count, &specs_buf)) {
+    if (w.sorter->ExtractTopKFenceSortSpecs(*fence_input, sql_key_count,
+                                            &specs_buf)) {
       const std::span<const JitSortKeySpec> tile_specs(specs_buf.data(),
                                                        sql_key_count);
       const bool has_null_kind =
@@ -1797,7 +1914,7 @@ Status OocSortSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
   if (can_fast_skip_topk && input.Size() > 0) {
     ASSIGN_OR_RETURN(
         bool, got_batch_fence,
-        w.sorter->FilterTopKTile(input, sql_key_count, &w.surviving_rows,
+        w.sorter->FilterTopKTile(*fence_input, sql_key_count, &w.surviving_rows,
                                  sort_jit, sort_jit_keys_span));
     used_batch_fence = got_batch_fence;
   }
@@ -2051,6 +2168,14 @@ StatusOr<std::shared_ptr<PipelineSource>> OocSortSink::TryFinalizeTupleSort(
 
 StatusOr<std::shared_ptr<PipelineSource>> OocSortSink::Finalize(
     PipelineContext* ctx) {
+  if (direct_finalized_source_ != nullptr) {
+    input_rows_ = direct_input_rows_;
+    output_rows_ = direct_output_rows_;
+    spilled_ = false;
+    finalized_ = true;
+    consumer_guard_.reset();
+    return std::move(direct_finalized_source_);
+  }
   if (tuple_sort_enabled_) {
     bool handled = false;
     ASSIGN_OR_RETURN(std::shared_ptr<PipelineSource>, tuple_src,
@@ -2123,7 +2248,11 @@ void OocSortSink::DumpExplain(std::ostream& out, int indent) const {
     out << Pad(indent) << "TopN heap_capacity=" << *limit_
         << " input_rows=" << input_rows_ << " output_rows=" << output_rows_
         << " fence_skipped="
-        << batch_fence_skipped_rows_.load(std::memory_order_relaxed) << "\n";
+        << batch_fence_skipped_rows_.load(std::memory_order_relaxed);
+    if (l16_direct_groups_ > 0) {
+      out << " [l16_direct_groups=" << l16_direct_groups_ << "]";
+    }
+    out << "\n";
   }
 }
 
@@ -2154,6 +2283,69 @@ std::unique_ptr<RecursivePartitioner> MakeDistinctPartitioner(
       });
 }
 
+std::unique_ptr<RecursivePartitioner> MakeDistinctTilePartitioner(
+    PipelineContext* ctx, size_t budget_bytes, Status* key_status,
+    const SlotVec& key_cols) {
+  RecursivePartitioner::Options opts;
+  opts.spill_store = &ctx->spill_store;
+  opts.memory_budget_bytes = budget_bytes;
+  opts.grant = &ctx->grant;
+  opts.force_spill = true;
+  return std::make_unique<RecursivePartitioner>(
+      opts, [key_status, key_cols](const TileView& tile, uint64_t* out_hashes) {
+        using relational_detail::CanonicalDistinctValue;
+        const uint32_t n = tile.Size();
+        const size_t ncols = tile.ColumnCount();
+        for (const slot_t c : key_cols) {
+          if (c >= ncols) {
+            if (key_status->ok()) {
+              *key_status = InvalidArg("distinct key column out of range");
+            }
+            std::fill_n(out_hashes, n, uint64_t{0});
+            return;
+          }
+        }
+        for (uint32_t r = 0; r < n; ++r) {
+          uint64_t h = kHashSeed;
+          if (key_cols.empty()) {
+            for (size_t c = 0; c < ncols; ++c) {
+              const Value cv = CanonicalDistinctValue(tile.ValueAt(c, r));
+              h = HashCombine64(h, std::hash<Value>()(cv));
+            }
+          } else {
+            for (const slot_t c : key_cols) {
+              const Value cv = CanonicalDistinctValue(tile.ValueAt(c, r));
+              h = HashCombine64(h, std::hash<Value>()(cv));
+            }
+          }
+          out_hashes[r] = h;
+        }
+      });
+}
+
+Status SpillRowsAsTilesToPartitioner(PipelineContext* ctx, const Schema& schema,
+                                     RecursivePartitioner* part,
+                                     const std::vector<Row>& rows,
+                                     const Status& key_status) {
+  if (rows.empty()) return Status::kSuccess;
+  TileArena pack_arena = MakePipelineWireArena();
+  TileView tile;
+  for (size_t off = 0; off < rows.size(); off += kDefaultVectorSize) {
+    RETURN_IF_FAIL(CheckOocCancel(ctx));
+    pack_arena.Reset();
+    tile.Reset();
+    const size_t take = std::min<size_t>(kDefaultVectorSize, rows.size() - off);
+    RETURN_IF_FAIL(
+        PackRowSpanToTile(schema, std::span<const Row>(rows.data() + off, take),
+                          pack_arena, &tile));
+    RETURN_IF_FAIL(part->AddTile(tile));
+    RETURN_IF_FAIL(key_status);
+  }
+  tile.Reset();
+  pack_arena.ReleaseAll();
+  return Status::kSuccess;
+}
+
 Status SpillRowsToPartitioner(PipelineContext* ctx, RecursivePartitioner* part,
                               std::vector<Row>& rows, const Status& key_status,
                               size_t& iter) {
@@ -2165,6 +2357,51 @@ Status SpillRowsToPartitioner(PipelineContext* ctx, RecursivePartitioner* part,
   return Status::kSuccess;
 }
 
+bool BuildDistinctGroupAggKeys(const Schema& input_schema,
+                               const SlotVec& key_cols,
+                               const ExprVec& distinct_on_exprs,
+                               bool preserve_input_order, ExprVec* out_keys) {
+  if (preserve_input_order || !distinct_on_exprs.empty()) {
+    return false;
+  }
+  const size_t ncols = input_schema.ColumnCount();
+  if (ncols == 0 || ncols > 16) {
+    return false;
+  }
+  if (!key_cols.empty()) {
+    std::vector<uint8_t> covered(ncols, 0);
+    for (const slot_t slot : key_cols) {
+      if (slot >= ncols) return false;
+      covered[slot] = 1;
+    }
+    if (!std::ranges::all_of(covered, [](uint8_t v) { return v != 0; })) {
+      return false;
+    }
+  }
+  out_keys->clear();
+  out_keys->reserve(ncols);
+  for (size_t c = 0; c < ncols; ++c) {
+    const Column& col = input_schema.GetColumn(c);
+    if (col.Name().name.empty() || col.GetCollation() != 0 || col.IsVector()) {
+      return false;
+    }
+    const ValueType vt = col.Type();
+    if (vt != ValueType::kInt64 && vt != ValueType::kDate &&
+        vt != ValueType::kTime && vt != ValueType::kDouble &&
+        vt != ValueType::kVarChar && vt != ValueType::kBytes &&
+        vt != ValueType::kTimestamp && vt != ValueType::kDatetime &&
+        vt != ValueType::kInterval && vt != ValueType::kNumeric &&
+        vt != ValueType::kNull) {
+      return false;
+    }
+    if (input_schema.Offset(col.Name()) != static_cast<int>(c)) {
+      return false;
+    }
+    out_keys->push_back(ColumnValueExp(col.Name()));
+  }
+  return true;
+}
+
 }  // namespace
 
 OocDistinctSink::OocDistinctSink(Schema input_schema, SlotVec key_cols,
@@ -2174,9 +2411,83 @@ OocDistinctSink::OocDistinctSink(Schema input_schema, SlotVec key_cols,
       key_cols_(std::move(key_cols)),
       label_(std::move(label)),
       distinct_on_exprs_(std::move(distinct_on_exprs)),
-      preserve_input_order_(preserve_input_order) {}
+      preserve_input_order_(preserve_input_order) {
+  ExprVec group_keys;
+  if (BuildDistinctGroupAggKeys(input_schema_, key_cols_, distinct_on_exprs_,
+                                preserve_input_order_, &group_keys)) {
+    group_agg_ = std::make_unique<OocGroupAggSink>(
+        input_schema_, std::move(group_keys),
+        std::vector<const AggregateExpression*>{}, input_schema_, label_);
+  }
+}
+
+size_t OocDistinctSink::PreferredGrantBytes(size_t workers) const {
+  if (group_agg_ != nullptr) {
+    return group_agg_->PreferredGrantBytes(workers);
+  }
+  return PipelineSink::PreferredGrantBytes(workers);
+}
+
+void OocDistinctSink::SetDirectTopNConsumer(
+    std::shared_ptr<OocSortSink> consumer,
+    std::vector<HighTopKHint::Key> hint_keys, size_t keep_count,
+    std::shared_ptr<DeferredPipelineSource> output_binding) {
+  if (group_agg_ == nullptr) return;
+  if (!hint_keys.empty() && !group_agg_->GetTopKHint().has_value()) {
+    group_agg_->SetTopKHint(
+        {.keys = std::move(hint_keys), .keep_count = keep_count});
+  }
+  group_agg_->SetDirectTopNConsumer(std::move(consumer),
+                                    std::move(output_binding));
+}
+
+std::optional<PartitionChainParticipant>
+OocDistinctSink::DescribePartitionChainParticipant(
+    const OocHashJoinContext* /*absorbed_join_ctx*/) const {
+  if (preserve_input_order_ || !distinct_on_exprs_.empty() ||
+      input_schema_.ColumnCount() == 0) {
+    return std::nullopt;
+  }
+  PartitionChainParticipant part;
+  part.input_schema = input_schema_;
+  const size_t ncols = input_schema_.ColumnCount();
+  const size_t nkeys = key_cols_.empty() ? ncols : key_cols_.size();
+  part.in_keys.reserve(nkeys);
+  part.out_keys.reserve(nkeys);
+  for (size_t i = 0; i < nkeys; ++i) {
+    const slot_t slot =
+        key_cols_.empty() ? static_cast<slot_t>(i) : key_cols_[i];
+    if (slot >= ncols) return std::nullopt;
+    const Column& col = input_schema_.GetColumn(slot);
+    if (col.Type() == ValueType::kNull || col.IsVector()) {
+      return std::nullopt;
+    }
+    const PartitionKeyColumn pk{
+        .slot = slot,
+        .type = col.Type(),
+        .is_unsigned = col.IsUnsigned(),
+        .collation = static_cast<Collation>(col.GetCollation()),
+    };
+    part.in_keys.push_back(pk);
+    part.out_keys.push_back(pk);
+  }
+  part.estimated_working_set_bytes = size_t{256} << 10;
+  Schema in_schema = input_schema_;
+  SlotVec keys = key_cols_;
+  std::string label = label_;
+  part.factory =
+      [in_schema = std::move(in_schema), keys = std::move(keys),
+       label = std::move(label)](
+          PipelineContext* /*ctx*/, size_t /*partition_id*/,
+          bool /*skew_fallback*/) -> StatusOr<std::shared_ptr<PipelineSink>> {
+    return std::shared_ptr<PipelineSink>(
+        std::make_shared<OocDistinctSink>(in_schema, keys, label));
+  };
+  return part;
+}
 
 OocDistinctSink::~OocDistinctSink() {
+  group_agg_.reset();
   for (WorkerState& w : workers_) {
     w.partitioner.reset();
     SharedOpBudgetLease lease{&shared_mem_bytes_, &w.op_credit_bytes,
@@ -2207,11 +2518,39 @@ Status OocDistinctSink::SpillRow(RecursivePartitioner& partitioner, Row row,
   return partitioner.AddRow(std::move(row));
 }
 
-Status OocDistinctSink::Init(PipelineContext* ctx, size_t worker_count) {
-  consumer_guard_.emplace(&ctx->grant);
-  budget_bytes_ = ctx->OperatorBudgetBytes();
-  worker_count_ = std::max<size_t>(1, worker_count);
-  combined_ = false;
+bool OocDistinctSink::TileMatchesDelegatedSchema(
+    const TileView& input) const noexcept {
+  const size_t ncols = input_schema_.ColumnCount();
+  if (input.ColumnCount() != ncols) {
+    return false;
+  }
+  for (size_t c = 0; c < ncols; ++c) {
+    const TileColumnView& col = input.Col(c);
+    if (col.has_mixed_collation || col.collation != Collation::kNone ||
+        col.is_json) {
+      return false;
+    }
+    if (col.IsAllNull()) {
+      continue;
+    }
+    const Column& oc = input_schema_.GetColumn(c);
+    if (col.is_heterogeneous || col.encoding == TileEncoding::kRowRef ||
+        col.logical_type != oc.Type() || col.IsUnsigned() != oc.IsUnsigned() ||
+        col.is_bool != oc.IsBool()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+void OocDistinctSink::InitNativeWorkers(PipelineContext* ctx) {
+  if (ctx != nullptr) {
+    consumer_guard_.emplace(&ctx->grant);
+    budget_bytes_ = ctx->OperatorBudgetBytes();
+  } else {
+    consumer_guard_.reset();
+    budget_bytes_ = 0;
+  }
   shared_mem_bytes_.store(0, std::memory_order_relaxed);
   const size_t worker_floor =
       PipelineContext::WorkerBudgetBytes(budget_bytes_, worker_count_);
@@ -2230,6 +2569,75 @@ Status OocDistinctSink::Init(PipelineContext* ctx, size_t worker_count) {
     w.op_refill_bytes = op_refill;
     w.op_credit_bytes = 0;
   }
+  native_initialized_.store(true, std::memory_order_release);
+}
+
+void OocDistinctSink::EnsureNativeInitialized(PipelineContext* ctx) {
+  if (native_initialized_.load(std::memory_order_acquire)) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(native_init_mu_);
+  if (native_initialized_.load(std::memory_order_relaxed)) {
+    return;
+  }
+  InitNativeWorkers(ctx);
+}
+
+Status OocDistinctSink::DrainDemotedGroupAgg(PipelineContext* ctx) {
+  std::unique_ptr<OocGroupAggSink> old_ga = std::move(group_agg_);
+  group_agg_finalized_ = false;
+  EnsureNativeInitialized(ctx);
+  if (old_ga == nullptr ||
+      !group_agg_has_rows_.load(std::memory_order_acquire)) {
+    group_agg_has_rows_.store(false, std::memory_order_release);
+    return Status::kSuccess;
+  }
+  // Clear L16 Top-N pushdown before draining so partial pre-demotion groups
+  // are neither truncated nor forwarded directly to a downstream sort sink.
+  old_ga->ClearTopKHint();
+  old_ga->SetDirectTopNConsumer(nullptr, nullptr);
+  RETURN_IF_FAIL(old_ga->Combine(ctx));
+  ASSIGN_OR_RETURN(std::shared_ptr<PipelineSource>, src, old_ga->Finalize(ctx));
+  TileArena drain_arena = MakePipelineWireArena();
+  TileView tile;
+  ScopeExit cleanup([&]() noexcept {
+    tile.Reset();
+    drain_arena.ReleaseAll();
+    src.reset();
+    old_ga.reset();
+  });
+  if (src != nullptr) {
+    RETURN_IF_FAIL(src->Open(ctx));
+    for (;;) {
+      RETURN_IF_FAIL(CheckOocCancel(ctx));
+      tile.Reset();
+      drain_arena.Reset();
+      ASSIGN_OR_RETURN(
+          bool, has,
+          src->NextTile(ctx, drain_arena, &tile, kDefaultVectorSize));
+      if (!has) {
+        break;
+      }
+      RETURN_IF_FAIL(ConsumeTile(ctx, 0, tile));
+    }
+  }
+  group_agg_has_rows_.store(false, std::memory_order_release);
+  return Status::kSuccess;
+}
+
+Status OocDistinctSink::Init(PipelineContext* ctx, size_t worker_count) {
+  worker_count_ = std::max<size_t>(1, worker_count);
+  combined_ = false;
+  group_agg_demoted_.store(false, std::memory_order_relaxed);
+  group_agg_has_rows_.store(false, std::memory_order_relaxed);
+  native_initialized_.store(false, std::memory_order_relaxed);
+  workers_.clear();
+  consumer_guard_.reset();
+  if (group_agg_ != nullptr) {
+    group_agg_finalized_ = false;
+    return group_agg_->Init(ctx, worker_count_);
+  }
+  InitNativeWorkers(ctx);
   return Status::kSuccess;
 }
 
@@ -2245,6 +2653,12 @@ void OocDistinctSink::EnsureWorkerInitialized(PipelineContext* ctx,
 }
 
 Status OocDistinctSink::OnSpillRequested(PipelineContext* ctx) {
+  if (group_agg_ != nullptr) {
+    RETURN_IF_FAIL(group_agg_->OnSpillRequested(ctx));
+  }
+  if (!native_initialized_.load(std::memory_order_acquire)) {
+    return Status::kSuccess;
+  }
   for (size_t i = 0; i < workers_.size(); ++i) {
     RETURN_IF_FAIL(OnSpillRequested(ctx, i));
   }
@@ -2253,7 +2667,11 @@ Status OocDistinctSink::OnSpillRequested(PipelineContext* ctx) {
 
 Status OocDistinctSink::OnSpillRequested(PipelineContext* ctx,
                                          size_t worker_id) {
-  if (worker_id >= workers_.size() || !workers_[worker_id].initialized) {
+  if (group_agg_ != nullptr) {
+    RETURN_IF_FAIL(group_agg_->OnSpillRequested(ctx, worker_id));
+  }
+  if (!native_initialized_.load(std::memory_order_acquire) ||
+      worker_id >= workers_.size() || !workers_[worker_id].initialized) {
     return Status::kSuccess;
   }
   WorkerState& w = workers_[worker_id];
@@ -2274,6 +2692,12 @@ Status OocDistinctSink::Combine(PipelineContext* ctx) {
     return Status::kSuccess;
   }
   combined_ = true;
+  if (group_agg_ != nullptr) {
+    if (!group_agg_demoted_.load(std::memory_order_acquire)) {
+      return group_agg_->Combine(ctx);
+    }
+    RETURN_IF_FAIL(DrainDemotedGroupAgg(ctx));
+  }
   std::vector<size_t> spilled;
   for (size_t wi = 0; wi < workers_.size(); ++wi) {
     if (workers_[wi].spilled && workers_[wi].partitioner != nullptr) {
@@ -2301,13 +2725,29 @@ Status OocDistinctSink::TransitionWorkerToSpill(PipelineContext* ctx,
   if (w->spilled) {
     return Status::kSuccess;
   }
-  auto candidate =
-      MakeDistinctPartitioner(ctx, w->budget_bytes, &w->partition_key_status,
-                              [this](const Row& r) { return ExtractKey(r); });
-  size_t iter = 0;
-  for (size_t i = 0; i < w->unique_rows.size(); ++i) {
-    RETURN_IF_FAIL(PollCancel(ctx, iter));
-    RETURN_IF_FAIL(SpillRow(*candidate, w->unique_rows[i], i));
+  const bool can_tile_spill =
+      !preserve_input_order_ && distinct_on_exprs_.empty() &&
+      (w->budget_bytes == 0 || w->budget_bytes >= 4096) &&
+      input_schema_.ColumnCount() > 0 &&
+      std::ranges::all_of(w->unique_rows, [&](const Row& r) {
+        return r.Count() == input_schema_.ColumnCount();
+      });
+  std::unique_ptr<RecursivePartitioner> candidate;
+  if (can_tile_spill) {
+    candidate = MakeDistinctTilePartitioner(
+        ctx, w->budget_bytes, &w->partition_key_status, key_cols_);
+    RETURN_IF_FAIL(
+        SpillRowsAsTilesToPartitioner(ctx, input_schema_, candidate.get(),
+                                      w->unique_rows, w->partition_key_status));
+  } else {
+    candidate =
+        MakeDistinctPartitioner(ctx, w->budget_bytes, &w->partition_key_status,
+                                [this](const Row& r) { return ExtractKey(r); });
+    size_t iter = 0;
+    for (size_t i = 0; i < w->unique_rows.size(); ++i) {
+      RETURN_IF_FAIL(PollCancel(ctx, iter));
+      RETURN_IF_FAIL(SpillRow(*candidate, w->unique_rows[i], i));
+    }
   }
   RETURN_IF_FAIL(w->partition_key_status);
   w->partitioner = std::move(candidate);
@@ -2328,6 +2768,15 @@ Status OocDistinctSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
   if (input.Empty()) {
     return Status::kSuccess;
   }
+  if (group_agg_ != nullptr) {
+    if (!group_agg_demoted_.load(std::memory_order_acquire) &&
+        TileMatchesDelegatedSchema(input)) {
+      group_agg_has_rows_.store(true, std::memory_order_relaxed);
+      return group_agg_->ConsumeTile(ctx, worker_id, input);
+    }
+    group_agg_demoted_.store(true, std::memory_order_release);
+    EnsureNativeInitialized(ctx);
+  }
   RETURN_IF_FAIL(CheckOocCancel(ctx));
   if (worker_id >= workers_.size()) {
     return InvalidArg("distinct worker_id out of range");
@@ -2336,6 +2785,11 @@ Status OocDistinctSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
   EnsureWorkerInitialized(ctx, &w);
   if (!w.spilled && AlwaysSpill()) {
     RETURN_IF_FAIL(TransitionWorkerToSpill(ctx, &w));
+  }
+  if (w.spilled && w.partitioner != nullptr && w.partitioner->IsTileMode()) {
+    RETURN_IF_FAIL(w.partition_key_status);
+    RETURN_IF_FAIL(w.partitioner->AddTile(input));
+    return w.partition_key_status;
   }
   const DistinctKeySpec spec{
       .schema = input_schema_, .cols = key_cols_, .exprs = distinct_on_exprs_};
@@ -2424,7 +2878,21 @@ Status OocDistinctSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
         }
         continue;
       }
-      RETURN_IF_FAIL(TransitionWorkerToSpill(ctx, &w));
+      if (!w.spilled) {
+        RETURN_IF_FAIL(TransitionWorkerToSpill(ctx, &w));
+      }
+    }
+    if (w.partitioner->IsTileMode()) {
+      RETURN_IF_FAIL(w.partition_key_status);
+      TileView tail = input;
+      if (r > 0) {
+        TileArena slice_arena = MakePipelineWireArena();
+        RETURN_IF_FAIL(tail.SliceInPlace(r, input.Size() - r, slice_arena));
+        RETURN_IF_FAIL(w.partitioner->AddTile(tail));
+        return w.partition_key_status;
+      }
+      RETURN_IF_FAIL(w.partitioner->AddTile(tail));
+      return w.partition_key_status;
     }
     RETURN_IF_FAIL(SpillRow(*w.partitioner, std::move(row), w.next_seq));
     w.next_seq += static_cast<uint64_t>(preserve_input_order_);
@@ -2434,6 +2902,13 @@ Status OocDistinctSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
 
 StatusOr<std::shared_ptr<PipelineSource>> OocDistinctSink::Finalize(
     PipelineContext* ctx) {
+  if (group_agg_ != nullptr) {
+    if (!group_agg_demoted_.load(std::memory_order_acquire)) {
+      group_agg_finalized_ = true;
+      return group_agg_->Finalize(ctx);
+    }
+    RETURN_IF_FAIL(DrainDemotedGroupAgg(ctx));
+  }
   if (!combined_) {
     RETURN_IF_FAIL(Combine(ctx));
   }
@@ -2697,7 +3172,11 @@ StatusOr<std::shared_ptr<PipelineSource>> OocDistinctSink::Finalize(
 }
 
 void OocDistinctSink::DumpExplain(std::ostream& out, int indent) const {
-  out << Pad(indent) << "HashDistinct\n";
+  out << Pad(indent) << "HashDistinct";
+  if (group_agg_ != nullptr && group_agg_finalized_) {
+    out << " [r17_group_agg=true]";
+  }
+  out << "\n";
 }
 
 }  // namespace tinylamb

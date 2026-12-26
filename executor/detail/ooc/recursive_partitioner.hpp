@@ -125,7 +125,9 @@ class RecursivePartitioner {
     return input_mode_ == InputMode::kRow;
   }
   [[nodiscard]] bool IsTileMode() const noexcept {
-    return input_mode_ == InputMode::kTile;
+    return input_mode_ == InputMode::kTile ||
+           (input_mode_ == InputMode::kUnset &&
+            static_cast<bool>(tile_hash_fn_));
   }
   [[nodiscard]] uint32_t MaxObservedDepth() const noexcept {
     return max_observed_depth_;

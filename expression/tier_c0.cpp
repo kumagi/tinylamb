@@ -39,6 +39,7 @@
 #include "expression/phys_type.hpp"
 #include "expression/selection_vector.hpp"
 #include "expression/stage_opt.hpp"
+#include "table/fastlanes_bitpack.hpp"
 #include "type/collation.hpp"
 #include "type/date.hpp"
 #include "type/interval.hpp"
@@ -5643,6 +5644,1364 @@ void ComputeIndexedKeyBoundaryMask(const uint8_t* keys, const uint32_t* order,
 #endif
     prev = cur;
   }
+}
+
+size_t ProbeFlatAoS16PairsTierC0(const FlatAoS16Slot* slots, size_t mask,
+                                 const int64_t* keys, size_t begin,
+                                 size_t count, const LowProbe::Entry* entries,
+                                 uint32_t* out_probe,
+                                 uint32_t* out_build) noexcept {
+  constexpr size_t kChunk = 64;
+  std::array<size_t, kChunk> heads;
+  size_t n = 0;
+  for (size_t off = 0; off < count; off += kChunk) {
+    const size_t cnt = std::min(kChunk, count - off);
+    ProbeFlatAoS16Batch(slots, mask, keys, nullptr, 0, begin + off, cnt,
+                        heads.data());
+    for (size_t i = 0; i < cnt; ++i) {
+      if (heads[i] == SIZE_MAX) continue;
+      out_probe[n] = static_cast<uint32_t>(begin + off + i);
+      out_build[n] = static_cast<uint32_t>(entries[heads[i]].row);
+      ++n;
+    }
+  }
+  return n;
+}
+
+size_t ProbeFlatAoS16FirstHitTierC0(
+    const FlatAoS16Slot* slots, size_t mask, const int64_t* keys, size_t begin,
+    size_t count, const LowProbe::Entry* entries, uint32_t* out_probe,
+    uint32_t* out_build, uint32_t* out_cont_probe, uint64_t* out_cont_next,
+    size_t* out_cont_count) noexcept {
+  constexpr size_t kChunk = 64;
+  std::array<size_t, kChunk> heads;
+  size_t n = 0;
+  size_t c = 0;
+  for (size_t off = 0; off < count; off += kChunk) {
+    const size_t cnt = std::min(kChunk, count - off);
+    ProbeFlatAoS16Batch(slots, mask, keys, nullptr, 0, begin + off, cnt,
+                        heads.data());
+    for (size_t i = 0; i < cnt; ++i) {
+      const size_t head = heads[i];
+      if (head == SIZE_MAX) continue;
+      const uint32_t pr = static_cast<uint32_t>(begin + off + i);
+      out_probe[n] = pr;
+      out_build[n] = static_cast<uint32_t>(entries[head].row);
+      ++n;
+      const size_t next = entries[head].next;
+      if (next != SIZE_MAX) {
+        out_cont_probe[c] = pr;
+        out_cont_next[c] = static_cast<uint64_t>(next);
+        ++c;
+      }
+    }
+  }
+  if (out_cont_count != nullptr) *out_cont_count = c;
+  return n;
+}
+
+size_t ProbeDirectArrayPairsTierC0(const uint32_t* heads, int64_t min_key,
+                                   uint64_t span_minus_1, const int64_t* keys,
+                                   size_t begin, size_t count,
+                                   const LowProbe::Entry* entries,
+                                   uint32_t* out_probe, uint32_t* out_build,
+                                   uint32_t* out_cont_probe,
+                                   uint64_t* out_cont_next,
+                                   size_t* out_cont_count) noexcept {
+  const uint64_t min_u = static_cast<uint64_t>(min_key);
+  size_t n = 0;
+  size_t c = 0;
+  for (size_t i = 0; i < count; ++i) {
+    const uint64_t off = static_cast<uint64_t>(keys[begin + i]) - min_u;
+    if (off > span_minus_1) continue;
+    const uint32_t h = heads[off];
+    if (h == UINT32_MAX) continue;
+    const uint32_t pr = static_cast<uint32_t>(begin + i);
+    out_probe[n] = pr;
+    if (entries == nullptr) {
+      out_build[n] = h;
+    } else {
+      out_build[n] = static_cast<uint32_t>(entries[h].row);
+      const size_t next = entries[h].next;
+      if (next != SIZE_MAX) {
+        out_cont_probe[c] = pr;
+        out_cont_next[c] = static_cast<uint64_t>(next);
+        ++c;
+      }
+    }
+    ++n;
+  }
+  if (out_cont_count != nullptr) *out_cont_count = c;
+  return n;
+}
+
+size_t ProbeBitsetTierC0(const uint64_t* bits, int64_t min_key,
+                         uint64_t span_minus_1, const int64_t* keys,
+                         size_t begin, size_t count, bool invert_anti,
+                         uint32_t* out_probe) noexcept {
+  const uint64_t min_u = static_cast<uint64_t>(min_key);
+  size_t n = 0;
+  for (size_t i = 0; i < count; ++i) {
+    const uint64_t off = static_cast<uint64_t>(keys[begin + i]) - min_u;
+    const bool hit =
+        off <= span_minus_1 && ((bits[off >> 6U] >> (off & 63U)) & 1ULL) != 0U;
+    if (hit != invert_anti) {
+      out_probe[n++] = static_cast<uint32_t>(begin + i);
+    }
+  }
+  return n;
+}
+
+size_t ProbeSingletonPairsTierC0(int64_t skey, uint32_t srow,
+                                 const int64_t* keys, size_t begin,
+                                 size_t count, uint32_t* out_probe,
+                                 uint32_t* out_build) noexcept {
+  size_t n = 0;
+  for (size_t i = 0; i < count; ++i) {
+    if (keys[begin + i] == skey) {
+      out_probe[n] = static_cast<uint32_t>(begin + i);
+      out_build[n] = srow;
+      ++n;
+    }
+  }
+  return n;
+}
+
+size_t ProbeSwiss16OneTierC0(const uint8_t* ctrl, const FlatAoS16Slot* slots,
+                             size_t mask, uint64_t hash,
+                             int64_t needle) noexcept {
+  constexpr size_t kGroupMask = ~(SwissGroup16::kWidth - 1U);
+  const uint8_t tag = HashSpec::Tag7(hash);
+  const size_t start = HashSpec::Bucket(hash, mask) & kGroupMask;
+  size_t group = start;
+  for (;;) {
+    uint16_t hits = SwissGroup16::MatchTag(&ctrl[group], tag);
+    while (hits != 0U) {
+      const size_t idx = group + static_cast<size_t>(std::countr_zero(hits));
+      if (slots[idx].key == needle) return static_cast<size_t>(slots[idx].head);
+      hits &= static_cast<uint16_t>(hits - 1U);
+    }
+    if (SwissGroup16::MatchEmpty(&ctrl[group]) != 0U) return SIZE_MAX;
+    group = (group + SwissGroup16::kWidth) & mask;
+    if (group == start) return SIZE_MAX;
+  }
+}
+
+void ProbeSwiss16HeadsTierC0(const uint8_t* ctrl, const FlatAoS16Slot* slots,
+                             size_t mask, const int64_t* keys, size_t count,
+                             size_t* out_heads) noexcept {
+  for (size_t i = 0; i < count; ++i) {
+    const int64_t k = keys[i];
+    out_heads[i] = ProbeSwiss16OneTierC0(ctrl, slots, mask, HashInt64(k), k);
+  }
+}
+
+void InsertBuildFlatAoS16TierC0(FlatAoS16Slot* slots, size_t mask,
+                                LowProbe::Entry* entries,
+                                const int64_t* flat_keys, size_t begin,
+                                size_t end, size_t limit, bool dedup,
+                                size_t* out_occupied, bool* out_duplicate,
+                                size_t* out_deferred_head) noexcept {
+  size_t occupied = 0;
+  bool dup = false;
+  size_t deferred_head = SIZE_MAX;
+  size_t* deferred_tail = &deferred_head;
+  for (size_t i = begin; i < end; ++i) {
+    const size_t row = entries[i].row;
+    const int64_t key = flat_keys[row];
+    const size_t start = HashSpec::Bucket(HashInt64(key), mask);
+    size_t pos = start;
+    bool overflow = false;
+    while (slots[pos].head != FlatAoS16Slot::kEmpty && slots[pos].key != key) {
+      if (pos + 1U == limit) {
+        overflow = true;
+        break;
+      }
+      pos = (pos + 1U) & mask;
+      if (pos == start) {
+        overflow = true;
+        break;
+      }
+    }
+    if (overflow) {
+      *deferred_tail = i;
+      deferred_tail = &entries[i].next;
+      continue;
+    }
+    const uint64_t head = slots[pos].head;
+    if (dedup && head != FlatAoS16Slot::kEmpty) {
+      continue;
+    }
+    slots[pos].key = key;
+    entries[i] = {row, head == FlatAoS16Slot::kEmpty
+                           ? SIZE_MAX
+                           : static_cast<size_t>(head)};
+    slots[pos].head = static_cast<uint64_t>(i);
+    if (head == FlatAoS16Slot::kEmpty) {
+      ++occupied;
+    } else if (!dedup) {
+      dup = true;
+    }
+  }
+  *deferred_tail = SIZE_MAX;
+  if (out_occupied != nullptr) *out_occupied = occupied;
+  if (out_duplicate != nullptr) *out_duplicate = dup;
+  if (out_deferred_head != nullptr) *out_deferred_head = deferred_head;
+}
+
+size_t ProbeStarStepTierC0(StageProgram::HtLayout layout, const void* table_ptr,
+                           uint64_t param0, uint64_t param1,
+                           const LowProbe::Entry* entries, const int64_t* keys,
+                           const uint64_t* key_nulls,
+                           const uint32_t* key_row_map,
+                           const uint16_t* active_in, size_t count,
+                           bool invert_anti, uint16_t* out_surv_pos,
+                           uint32_t* out_build_row) noexcept {
+  constexpr uint32_t kDirectNil = std::numeric_limits<uint32_t>::max();
+  size_t out_n = 0;
+  for (size_t p = 0; p < count; ++p) {
+    const size_t logical_i = active_in != nullptr ? active_in[p] : p;
+    const uint32_t phys_i = key_row_map != nullptr
+                                ? key_row_map[logical_i]
+                                : static_cast<uint32_t>(logical_i);
+    const bool is_null =
+        phys_i == kNullRowIndex ||
+        (key_nulls != nullptr &&
+         ((key_nulls[phys_i >> 6U] >> (phys_i & 63U)) & 1ULL) != 0ULL);
+    if (is_null) {
+      if (invert_anti) {
+        out_surv_pos[out_n++] = static_cast<uint16_t>(p);
+      }
+      continue;
+    }
+    const int64_t k = keys[phys_i];
+    bool hit = false;
+    uint32_t brow = 0;
+    switch (layout) {
+      case StageProgram::HtLayout::kFlatAoS16: {
+        const auto* slots = static_cast<const FlatAoS16Slot*>(table_ptr);
+        const auto mask = static_cast<size_t>(param0);
+        const size_t head = ProbeFlatAoS16One(slots, mask, HashInt64(k), k);
+        if (head != SIZE_MAX) {
+          hit = true;
+          if (entries != nullptr)
+            brow = static_cast<uint32_t>(entries[head].row);
+        }
+        break;
+      }
+      case StageProgram::HtLayout::kDirectArray: {
+        const auto* heads = static_cast<const uint32_t*>(table_ptr);
+        const uint64_t off = static_cast<uint64_t>(k) - param0;
+        if (off <= param1) {
+          const uint32_t h = heads[static_cast<size_t>(off)];
+          if (h != kDirectNil) {
+            hit = true;
+            brow = h;
+          }
+        }
+        break;
+      }
+      case StageProgram::HtLayout::kBitset: {
+        const auto* bits = static_cast<const uint64_t*>(table_ptr);
+        const uint64_t off = static_cast<uint64_t>(k) - param0;
+        hit = off <= param1 &&
+              ((bits[static_cast<size_t>(off >> 6U)] >> (off & 63U)) & 1ULL) !=
+                  0ULL;
+        break;
+      }
+      case StageProgram::HtLayout::kSingleton: {
+        hit = (k == static_cast<int64_t>(param0));
+        brow = static_cast<uint32_t>(param1);
+        break;
+      }
+      case StageProgram::HtLayout::kSwiss16:
+        break;
+    }
+    if (hit != invert_anti) {
+      out_surv_pos[out_n] = static_cast<uint16_t>(p);
+      if (out_build_row != nullptr) out_build_row[out_n] = brow;
+      ++out_n;
+    }
+  }
+  return out_n;
+}
+
+size_t FilterDictCodesTierC0(uint8_t code_bytes, const void* codes,
+                             const uint64_t* null_bm, const uint32_t* sel,
+                             const uint8_t* bitset, uint32_t dict_size,
+                             size_t count, uint32_t* out_rows) noexcept {
+  if (count == 0) return 0;
+  if (codes == nullptr || bitset == nullptr || out_rows == nullptr ||
+      (code_bytes != 1U && code_bytes != 2U && code_bytes != 4U)) {
+    return SIZE_MAX;
+  }
+  const auto* c8 = static_cast<const uint8_t*>(codes);
+  const auto* c16 = static_cast<const uint16_t*>(codes);
+  const auto* c32 = static_cast<const uint32_t*>(codes);
+  size_t out_n = 0;
+  for (size_t i = 0; i < count; ++i) {
+    const uint32_t pr = sel != nullptr ? sel[i] : static_cast<uint32_t>(i);
+    if (pr == kNullRowIndex ||
+        (null_bm != nullptr &&
+         ((null_bm[pr >> 6U] >> (pr & 63U)) & 1ULL) != 0ULL)) {
+      continue;
+    }
+    const uint32_t code =
+        code_bytes == 1U
+            ? static_cast<uint32_t>(c8[pr])
+            : (code_bytes == 2U ? static_cast<uint32_t>(c16[pr]) : c32[pr]);
+    if (code >= dict_size) return SIZE_MAX;
+    if (((bitset[code >> 3U] >> (code & 7U)) & 1U) != 0U) {
+      out_rows[out_n++] = static_cast<uint32_t>(i);
+    }
+  }
+  return out_n;
+}
+
+size_t ProbeDictCodesTierC0(uint8_t code_bytes, const void* codes,
+                            const uint64_t* null_bm, const uint32_t* sel,
+                            const uint32_t* remap, uint32_t p_dict_size,
+                            const uint32_t* heads, uint32_t heads_size,
+                            size_t begin, size_t count, bool invert_anti,
+                            uint32_t* out_probe, uint32_t* out_head) noexcept {
+  if (count == 0) return 0;
+  if (codes == nullptr || heads == nullptr || out_probe == nullptr ||
+      (code_bytes != 1U && code_bytes != 2U && code_bytes != 4U)) {
+    return SIZE_MAX;
+  }
+  constexpr uint32_t kNilHead = std::numeric_limits<uint32_t>::max();
+  const auto* c8 = static_cast<const uint8_t*>(codes);
+  const auto* c16 = static_cast<const uint16_t*>(codes);
+  const auto* c32 = static_cast<const uint32_t*>(codes);
+  size_t out_n = 0;
+  for (size_t off = 0; off < count; ++off) {
+    const size_t r = begin + off;
+    const uint32_t pr = sel != nullptr ? sel[r] : static_cast<uint32_t>(r);
+    if (pr == kNullRowIndex ||
+        (null_bm != nullptr &&
+         ((null_bm[pr >> 6U] >> (pr & 63U)) & 1ULL) != 0ULL)) {
+      if (invert_anti) {
+        out_probe[out_n++] = static_cast<uint32_t>(r);
+      }
+      continue;
+    }
+    const uint32_t pcode =
+        code_bytes == 1U
+            ? static_cast<uint32_t>(c8[pr])
+            : (code_bytes == 2U ? static_cast<uint32_t>(c16[pr]) : c32[pr]);
+    if (pcode >= p_dict_size) return SIZE_MAX;
+    const uint32_t bcode = remap != nullptr ? remap[pcode] : pcode;
+    const uint32_t head = bcode < heads_size ? heads[bcode] : kNilHead;
+    const bool hit = (head != kNilHead);
+    if (hit != invert_anti) {
+      out_probe[out_n] = static_cast<uint32_t>(r);
+      if (out_head != nullptr) out_head[out_n] = head;
+      ++out_n;
+    }
+  }
+  return out_n;
+}
+
+void GatherRowRefFixed8TierC0(
+    uint8_t ref_bytes, const void* refs, const uint64_t* ref_null_bm,
+    const uint32_t* active_rows, const uint64_t* target_data,
+    const uint64_t* target_null_bm, uint64_t target_rows, size_t count,
+    uint64_t* out_vals, uint64_t* out_nulls) noexcept {
+  if (count == 0) return;
+  const size_t words = (count + 63U) / 64U;
+  if (out_nulls != nullptr) {
+    std::fill_n(out_nulls, words, uint64_t{0});
+  }
+  const auto* r32 = static_cast<const uint32_t*>(refs);
+  const auto* r64 = static_cast<const uint64_t*>(refs);
+  for (size_t i = 0; i < count; ++i) {
+    const uint32_t pr =
+        active_rows != nullptr ? active_rows[i] : static_cast<uint32_t>(i);
+    bool is_null = (pr == kNullRowIndex) ||
+                   (ref_null_bm != nullptr &&
+                    ((ref_null_bm[pr >> 6U] >> (pr & 63U)) & 1ULL) != 0ULL);
+    uint64_t val = 0;
+    if (!is_null) {
+      const uint64_t ref =
+          ref_bytes == 4U ? static_cast<uint64_t>(r32[pr]) : r64[pr];
+      if (ref == uint64_t{kNullRowIndex} || ref >= target_rows) {
+        is_null = true;
+      } else if (target_null_bm != nullptr &&
+                 ((target_null_bm[ref >> 6U] >> (ref & 63U)) & 1ULL) != 0ULL) {
+        is_null = true;
+      } else {
+        val = target_data[ref];
+      }
+    }
+    out_vals[i] = is_null ? uint64_t{0} : val;
+    if (is_null && out_nulls != nullptr) {
+      out_nulls[i >> 6U] |= (uint64_t{1} << (i & 63U));
+    }
+  }
+}
+
+namespace {
+
+[[nodiscard]] bool ReadEncodedCell(const StageProgram::EncodedReadSpec& spec,
+                                   const EncodedColRuntime& col, uint32_t pr,
+                                   uint32_t* rle_cursor, uint64_t* val_out,
+                                   bool* null_out) noexcept {
+  using Kind = StageProgram::EncodedReadKind;
+  if (pr == kNullRowIndex) {
+    *val_out = 0;
+    *null_out = true;
+    return true;
+  }
+  switch (spec.kind) {
+    case Kind::kConst:
+      *null_out = spec.const_is_null;
+      *val_out =
+          spec.const_is_null ? uint64_t{0} : static_cast<uint64_t>(col.param0);
+      return true;
+    case Kind::kFlat: {
+      if (col.null_bm != nullptr &&
+          ((col.null_bm[pr >> 6U] >> (pr & 63U)) & 1ULL) != 0ULL) {
+        *val_out = 0;
+        *null_out = true;
+        return true;
+      }
+      if (col.data == nullptr) return false;
+      *null_out = false;
+      *val_out = static_cast<const uint64_t*>(col.data)[pr];
+      return true;
+    }
+    case Kind::kDict: {
+      if (col.null_bm != nullptr &&
+          ((col.null_bm[pr >> 6U] >> (pr & 63U)) & 1ULL) != 0ULL) {
+        *val_out = 0;
+        *null_out = true;
+        return true;
+      }
+      if (col.data == nullptr || col.aux_ptr == nullptr) return false;
+      uint32_t code = 0;
+      if (spec.width_spec == 1U) {
+        code = static_cast<const uint8_t*>(col.data)[pr];
+      } else if (spec.width_spec == 2U) {
+        code = static_cast<const uint16_t*>(col.data)[pr];
+      } else if (spec.width_spec == 4U) {
+        code = static_cast<const uint32_t*>(col.data)[pr];
+      } else {
+        return false;
+      }
+      if (code >= col.param1) return false;
+      *null_out = false;
+      *val_out = static_cast<const uint64_t*>(col.aux_ptr)[code];
+      return true;
+    }
+    case Kind::kForBp: {
+      if (col.null_bm != nullptr &&
+          ((col.null_bm[pr >> 6U] >> (pr & 63U)) & 1ULL) != 0ULL) {
+        *val_out = 0;
+        *null_out = true;
+        return true;
+      }
+      const uint8_t bw = spec.width_spec;
+      if (bw > 64U) return false;
+      uint64_t delta = 0;
+      if (bw > 0U) {
+        if (col.data == nullptr) return false;
+        const auto* bytes = static_cast<const uint8_t*>(col.data);
+        const uint32_t idx = col.first_row + pr;
+        if (spec.fastlanes) {
+          if (idx >= fastlanes::kTileSize) return false;
+          delta = fastlanes::UnpackOneFromTile1024(bytes, bw, idx);
+        } else {
+          const uint64_t bit_pos = static_cast<uint64_t>(idx) * bw;
+          size_t bi = static_cast<size_t>(bit_pos >> 3U);
+          uint32_t bo = static_cast<uint32_t>(bit_pos & 7U);
+          uint32_t rem = bw;
+          if (spec.msb_first) {
+            while (rem > 0) {
+              const uint32_t take = std::min<uint32_t>(rem, 8U - bo);
+              const uint32_t sh = 8U - bo - take;
+              const uint8_t m =
+                  static_cast<uint8_t>((uint32_t{1} << take) - 1U);
+              delta = (delta << take) | ((bytes[bi] >> sh) & m);
+              rem -= take;
+              ++bi;
+              bo = 0;
+            }
+          } else {
+            uint32_t dst_sh = 0;
+            while (rem > 0) {
+              const uint32_t take = std::min<uint32_t>(rem, 8U - bo);
+              const uint8_t m =
+                  static_cast<uint8_t>((uint32_t{1} << take) - 1U);
+              delta |= static_cast<uint64_t>((bytes[bi] >> bo) & m) << dst_sh;
+              dst_sh += take;
+              rem -= take;
+              ++bi;
+              bo = 0;
+            }
+          }
+        }
+      }
+      *null_out = false;
+      *val_out = static_cast<uint64_t>(col.param0) + delta * col.param1;
+      return true;
+    }
+    case Kind::kRle: {
+      const uint32_t runs = static_cast<uint32_t>(col.param1);
+      const auto* ends = static_cast<const uint32_t*>(col.aux_ptr);
+      if (runs == 0 || ends == nullptr || col.data == nullptr) return false;
+      uint32_t r = rle_cursor != nullptr ? *rle_cursor : 0U;
+      if (r >= runs || (r > 0 && pr < ends[r - 1])) {
+        r = static_cast<uint32_t>(std::upper_bound(ends, ends + runs, pr) -
+                                  ends);
+      } else {
+        while (r < runs && pr >= ends[r]) ++r;
+      }
+      if (r >= runs) return false;
+      if (rle_cursor != nullptr) *rle_cursor = r;
+      if (col.null_bm != nullptr &&
+          ((col.null_bm[r >> 6U] >> (r & 63U)) & 1ULL) != 0ULL) {
+        *val_out = 0;
+        *null_out = true;
+        return true;
+      }
+      *null_out = false;
+      *val_out = static_cast<const uint64_t*>(col.data)[r];
+      return true;
+    }
+    case Kind::kRowRef: {
+      if (col.null_bm != nullptr &&
+          ((col.null_bm[pr >> 6U] >> (pr & 63U)) & 1ULL) != 0ULL) {
+        *val_out = 0;
+        *null_out = true;
+        return true;
+      }
+      if (col.data == nullptr || col.aux_ptr == nullptr) return false;
+      uint64_t ref = 0;
+      if (spec.width_spec == 4U) {
+        ref = static_cast<const uint32_t*>(col.data)[pr];
+      } else if (spec.width_spec == 8U) {
+        ref = static_cast<const uint64_t*>(col.data)[pr];
+      } else {
+        return false;
+      }
+      if (ref == uint64_t{kNullRowIndex} || ref >= col.param1) {
+        *val_out = 0;
+        *null_out = true;
+        return true;
+      }
+      if (col.aux_null_bm != nullptr &&
+          ((col.aux_null_bm[ref >> 6U] >> (ref & 63U)) & 1ULL) != 0ULL) {
+        *val_out = 0;
+        *null_out = true;
+        return true;
+      }
+      *null_out = false;
+      *val_out = static_cast<const uint64_t*>(col.aux_ptr)[ref];
+      return true;
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
+bool ExecuteEncodedStageTierC0(
+    const LambScalar& program,
+    std::span<const StageProgram::EncodedReadSpec> specs,
+    std::span<const EncodedColRuntime> cols, const int64_t* literals,
+    const uint32_t* sel, size_t count, bool is_filter, uint32_t* out_rows,
+    uint64_t* out_vals, uint64_t* out_nulls, size_t* out_count) noexcept {
+  if (out_count == nullptr || !program.Valid() || !program.outputs.empty() ||
+      specs.size() != program.num_inputs || cols.size() != program.num_inputs ||
+      program.code.size() > 128U || program.num_inputs > 32U ||
+      program.num_frame_slots > 64U) {
+    return false;
+  }
+  if (is_filter && count > 0 && out_rows == nullptr) return false;
+  if (!is_filter && count > 0 && (out_vals == nullptr || out_nulls == nullptr))
+    return false;
+  if (!is_filter && count > 0) {
+    std::fill_n(out_nulls, (count + 63U) / 64U, uint64_t{0});
+  }
+  if (count == 0) {
+    *out_count = 0;
+    return true;
+  }
+  // Pre-validate opcodes & literal types so unsupported ops fail closed.
+  for (size_t i = 0; i < program.code.size(); ++i) {
+    const auto& inst = program.code[i];
+    using K = LambScalar::Kind;
+    if (inst.kind == K::kMask) {
+      if (inst.GetMaskOp() == LambScalar::MaskOp::kOnError) return false;
+      continue;
+    }
+    if (inst.type != ValueType::kInt64 && inst.type != ValueType::kDate &&
+        inst.type != ValueType::kTime && inst.type != ValueType::kDouble) {
+      return false;
+    }
+    switch (inst.kind) {
+      case K::kImm:
+        if (inst.lhs >= program.imm_words.size()) return false;
+        break;
+      case K::kNull:
+        break;
+      case K::kFrameSlot:
+        if (literals == nullptr || inst.lhs >= program.num_frame_slots) {
+          return false;
+        }
+        break;
+      case K::kInput:
+        if (inst.lhs >= specs.size()) return false;
+        break;
+      case K::kUnary:
+        if ((inst.unary == UnaryOperation::kBitwiseNot ||
+             inst.unary == UnaryOperation::kNot) &&
+            (inst.type == ValueType::kDouble ||
+             program.code[inst.lhs].type == ValueType::kDouble)) {
+          return false;
+        }
+        if (inst.type == ValueType::kDate &&
+            inst.unary == UnaryOperation::kMinus) {
+          return false;
+        }
+        break;
+      case K::kBinary:
+        if ((inst.op == BinaryOperation::kModulo ||
+             inst.op == BinaryOperation::kXor) &&
+            (inst.type == ValueType::kDouble ||
+             program.code[inst.lhs].type == ValueType::kDouble ||
+             program.code[inst.rhs].type == ValueType::kDouble)) {
+          return false;
+        }
+        break;
+      case K::kNullIf:
+        if (inst.type != ValueType::kDouble &&
+            program.code[inst.lhs].type == ValueType::kDouble) {
+          return false;
+        }
+        break;
+      case K::kCoalesce:
+        if (inst.type != ValueType::kDouble &&
+            (program.code[inst.lhs].type == ValueType::kDouble ||
+             program.code[inst.rhs].type == ValueType::kDouble)) {
+          return false;
+        }
+        break;
+      case K::kCast:
+        break;
+      case K::kInRange:
+        if (inst.rhs + 1U >= program.extra_operands.size()) return false;
+        break;
+      case K::kSelect:
+        if (inst.rhs + 1U >= program.extra_operands.size()) return false;
+        if (inst.type != ValueType::kDouble &&
+            (program.code[program.SelectThen(i)].type == ValueType::kDouble ||
+             program.code[program.SelectElse(i)].type == ValueType::kDouble)) {
+          return false;
+        }
+        break;
+      default:
+        return false;
+    }
+  }
+
+  std::array<uint32_t, 32> rle_cursors{};
+  std::array<uint64_t, 128> vals{};
+  std::array<uint8_t, 128> nulls{};
+  const auto as_f64 = [](uint64_t b) noexcept {
+    return std::bit_cast<double>(b);
+  };
+  const auto from_f64 = [](double d) noexcept {
+    return std::bit_cast<uint64_t>(d);
+  };
+  const auto to_f64 = [&](uint64_t b, ValueType src_ty) noexcept {
+    return src_ty == ValueType::kDouble
+               ? as_f64(b)
+               : static_cast<double>(static_cast<int64_t>(b));
+  };
+  const auto coerce_bits = [&](uint64_t b, ValueType src_ty,
+                               ValueType dst_ty) noexcept {
+    if (dst_ty == ValueType::kDouble && src_ty != ValueType::kDouble) {
+      return from_f64(static_cast<double>(static_cast<int64_t>(b)));
+    }
+    return b;
+  };
+  size_t emitted = 0;
+  for (size_t row = 0; row < count; ++row) {
+    const uint32_t pr = sel != nullptr ? sel[row] : static_cast<uint32_t>(row);
+    std::array<uint8_t, 128> mask_act;
+    mask_act.fill(1U);
+    for (size_t i = 0; i < program.code.size(); ++i) {
+      const auto& inst = program.code[i];
+      const uint32_t mid = program.MaskOf(i);
+      const bool act =
+          (mid == LambScalar::kRootMask) || (mask_act[mid - 1U] != 0U);
+      const bool is_f64 = (inst.type == ValueType::kDouble);
+      using K = LambScalar::Kind;
+      if (inst.kind == K::kMask) {
+        if (inst.GetMaskOp() == LambScalar::MaskOp::kOnError) return false;
+        const bool ln = nulls[inst.lhs] != 0U;
+        const uint64_t lv = vals[inst.lhs];
+        bool cond = true;
+        switch (inst.GetMaskOp()) {
+          case LambScalar::MaskOp::kIsTrue:
+            cond = !ln && lv != 0ULL;
+            break;
+          case LambScalar::MaskOp::kIsNotTrue:
+            cond = ln || lv == 0ULL;
+            break;
+          case LambScalar::MaskOp::kIsNull:
+            cond = ln;
+            break;
+          case LambScalar::MaskOp::kAndRight:
+            cond = ln || lv != 0ULL;
+            break;
+          case LambScalar::MaskOp::kOrRight:
+            cond = ln || lv == 0ULL;
+            break;
+          case LambScalar::MaskOp::kOnOk:
+          case LambScalar::MaskOp::kOnError:
+            cond = true;
+            break;
+        }
+        mask_act[i] = (act && cond) ? 1U : 0U;
+        continue;
+      }
+      if (!act) {
+        vals[i] = 0ULL;
+        nulls[i] = 1U;
+        continue;
+      }
+      switch (inst.kind) {
+        case K::kImm:
+          vals[i] = static_cast<uint64_t>(program.imm_words[inst.lhs]);
+          nulls[i] = 0U;
+          break;
+        case K::kNull:
+          vals[i] = 0ULL;
+          nulls[i] = 1U;
+          break;
+        case K::kFrameSlot:
+          vals[i] = static_cast<uint64_t>(literals[inst.lhs]);
+          nulls[i] = 0U;
+          break;
+        case K::kInput: {
+          bool is_null = false;
+          uint64_t v = 0;
+          if (!ReadEncodedCell(specs[inst.lhs], cols[inst.lhs], pr,
+                               &rle_cursors[inst.lhs], &v, &is_null)) {
+            return false;
+          }
+          vals[i] = v;
+          nulls[i] = is_null ? 1U : 0U;
+          break;
+        }
+        case K::kUnary: {
+          const bool ln = nulls[inst.lhs] != 0U;
+          const uint64_t lv = vals[inst.lhs];
+          switch (inst.unary) {
+            case UnaryOperation::kIsNull:
+              vals[i] = ln ? 1ULL : 0ULL;
+              nulls[i] = 0U;
+              break;
+            case UnaryOperation::kIsNotNull:
+              vals[i] = ln ? 0ULL : 1ULL;
+              nulls[i] = 0U;
+              break;
+            case UnaryOperation::kIsTrue:
+              vals[i] = (!ln && lv != 0ULL) ? 1ULL : 0ULL;
+              nulls[i] = 0U;
+              break;
+            case UnaryOperation::kIsNotTrue:
+              vals[i] = (ln || lv == 0ULL) ? 1ULL : 0ULL;
+              nulls[i] = 0U;
+              break;
+            case UnaryOperation::kIsFalse:
+              vals[i] = (!ln && lv == 0ULL) ? 1ULL : 0ULL;
+              nulls[i] = 0U;
+              break;
+            case UnaryOperation::kIsNotFalse:
+              vals[i] = (ln || lv != 0ULL) ? 1ULL : 0ULL;
+              nulls[i] = 0U;
+              break;
+            case UnaryOperation::kNot:
+              if (ln) {
+                vals[i] = 0;
+                nulls[i] = 1U;
+              } else {
+                vals[i] = lv == 0ULL ? 1ULL : 0ULL;
+                nulls[i] = 0U;
+              }
+              break;
+            case UnaryOperation::kMinus:
+              if (ln) {
+                vals[i] = 0;
+                nulls[i] = 1U;
+              } else if (is_f64) {
+                vals[i] = from_f64(-to_f64(lv, program.code[inst.lhs].type));
+                nulls[i] = 0U;
+              } else {
+                const auto x = static_cast<int64_t>(lv);
+                if (x == std::numeric_limits<int64_t>::min()) return false;
+                vals[i] = static_cast<uint64_t>(-x);
+                nulls[i] = 0U;
+              }
+              break;
+            case UnaryOperation::kBitwiseNot:
+              if (is_f64) return false;
+              if (ln) {
+                vals[i] = 0;
+                nulls[i] = 1U;
+              } else {
+                vals[i] = ~lv;
+                nulls[i] = 0U;
+              }
+              break;
+          }
+          break;
+        }
+        case K::kCast: {
+          if (nulls[inst.lhs]) {
+            vals[i] = 0;
+            nulls[i] = 1U;
+            break;
+          }
+          const bool src_f64 =
+              (program.code[inst.lhs].type == ValueType::kDouble);
+          nulls[i] = 0U;
+          if (!src_f64 && is_f64) {
+            vals[i] = from_f64(
+                static_cast<double>(static_cast<int64_t>(vals[inst.lhs])));
+          } else if (src_f64 && !is_f64) {
+            const double d = as_f64(vals[inst.lhs]);
+            if (!std::isfinite(d)) return false;
+            const double rd = std::round(d);
+            if (rd < -9223372036854775808.0 || rd >= 9223372036854775808.0) {
+              return false;
+            }
+            vals[i] = static_cast<uint64_t>(static_cast<int64_t>(rd));
+          } else {
+            vals[i] = vals[inst.lhs];
+          }
+          break;
+        }
+        case K::kInRange: {
+          const uint32_t lo_id = program.InRangeLo(i);
+          const uint32_t hi_id = program.InRangeHi(i);
+          if (nulls[inst.lhs] || nulls[lo_id] || nulls[hi_id]) {
+            vals[i] = 0;
+            nulls[i] = 1U;
+            break;
+          }
+          nulls[i] = 0U;
+          const uint8_t flags = inst.InRangeFlags();
+          const bool lo_inc = (flags & LambScalar::kInRangeLoInclusive) != 0U;
+          const bool hi_inc = (flags & LambScalar::kInRangeHiInclusive) != 0U;
+          const ValueType xt = program.code[inst.lhs].type;
+          const ValueType lot = program.code[lo_id].type;
+          const ValueType hit = program.code[hi_id].type;
+          const bool op_f64 =
+              (xt == ValueType::kDouble || lot == ValueType::kDouble ||
+               hit == ValueType::kDouble);
+          if (op_f64) {
+            const double x = to_f64(vals[inst.lhs], xt);
+            const double lo = to_f64(vals[lo_id], lot);
+            const double hi = to_f64(vals[hi_id], hit);
+            const bool lok = lo_inc ? (x >= lo) : (x > lo);
+            const bool hok = hi_inc ? (x <= hi) : (x < hi);
+            vals[i] = (lok && hok) ? 1ULL : 0ULL;
+          } else {
+            const auto x = static_cast<int64_t>(vals[inst.lhs]);
+            const auto lo = static_cast<int64_t>(vals[lo_id]);
+            const auto hi = static_cast<int64_t>(vals[hi_id]);
+            const bool lok = lo_inc ? (x >= lo) : (x > lo);
+            const bool hok = hi_inc ? (x <= hi) : (x < hi);
+            vals[i] = (lok && hok) ? 1ULL : 0ULL;
+          }
+          break;
+        }
+        case K::kSelect: {
+          const bool cond_true =
+              (nulls[inst.lhs] == 0U && vals[inst.lhs] != 0ULL);
+          const uint32_t pick =
+              cond_true ? program.SelectThen(i) : program.SelectElse(i);
+          nulls[i] = nulls[pick];
+          vals[i] =
+              nulls[pick] != 0U
+                  ? 0ULL
+                  : coerce_bits(vals[pick], program.code[pick].type, inst.type);
+          break;
+        }
+        case K::kCoalesce: {
+          const uint32_t pick = nulls[inst.lhs] == 0U ? inst.lhs : inst.rhs;
+          nulls[i] = nulls[pick];
+          vals[i] =
+              nulls[pick] != 0U
+                  ? 0ULL
+                  : coerce_bits(vals[pick], program.code[pick].type, inst.type);
+          break;
+        }
+        case K::kNullIf: {
+          const ValueType lt = program.code[inst.lhs].type;
+          const ValueType rt = program.code[inst.rhs].type;
+          if (nulls[inst.lhs]) {
+            vals[i] = 0;
+            nulls[i] = 1U;
+          } else if (nulls[inst.rhs]) {
+            vals[i] = coerce_bits(vals[inst.lhs], lt, inst.type);
+            nulls[i] = 0U;
+          } else {
+            const bool cmp_f64 = (is_f64 || lt == ValueType::kDouble ||
+                                  rt == ValueType::kDouble);
+            const bool eq =
+                cmp_f64
+                    ? (to_f64(vals[inst.lhs], lt) == to_f64(vals[inst.rhs], rt))
+                    : (vals[inst.lhs] == vals[inst.rhs]);
+            if (eq) {
+              vals[i] = 0;
+              nulls[i] = 1U;
+            } else {
+              vals[i] = coerce_bits(vals[inst.lhs], lt, inst.type);
+              nulls[i] = 0U;
+            }
+          }
+          break;
+        }
+        case K::kBinary: {
+          using BO = BinaryOperation;
+          const bool ln = nulls[inst.lhs] != 0U;
+          const bool rn = nulls[inst.rhs] != 0U;
+          if (inst.op == BO::kAnd) {
+            const bool lt = !ln && vals[inst.lhs] != 0ULL;
+            const bool lf = !ln && vals[inst.lhs] == 0ULL;
+            const bool rt = !rn && vals[inst.rhs] != 0ULL;
+            const bool rf = !rn && vals[inst.rhs] == 0ULL;
+            if (lf || rf) {
+              vals[i] = 0;
+              nulls[i] = 0U;
+            } else if (lt && rt) {
+              vals[i] = 1;
+              nulls[i] = 0U;
+            } else {
+              vals[i] = 0;
+              nulls[i] = 1U;
+            }
+            break;
+          }
+          if (inst.op == BO::kOr) {
+            const bool lt = !ln && vals[inst.lhs] != 0ULL;
+            const bool lf = !ln && vals[inst.lhs] == 0ULL;
+            const bool rt = !rn && vals[inst.rhs] != 0ULL;
+            const bool rf = !rn && vals[inst.rhs] == 0ULL;
+            if (lt || rt) {
+              vals[i] = 1;
+              nulls[i] = 0U;
+            } else if (lf && rf) {
+              vals[i] = 0;
+              nulls[i] = 0U;
+            } else {
+              vals[i] = 0;
+              nulls[i] = 1U;
+            }
+            break;
+          }
+          const ValueType lt = program.code[inst.lhs].type;
+          const ValueType rt = program.code[inst.rhs].type;
+          const bool op_f64 =
+              (is_f64 || lt == ValueType::kDouble || rt == ValueType::kDouble);
+          if (inst.op == BO::kIsDistinctFrom ||
+              inst.op == BO::kIsNotDistinctFrom) {
+            bool same = false;
+            if (ln && rn) {
+              same = true;
+            } else if (!ln && !rn) {
+              if (op_f64) {
+                const double a = to_f64(vals[inst.lhs], lt);
+                const double b = to_f64(vals[inst.rhs], rt);
+                same = (std::isnan(a) && std::isnan(b)) || (a == b);
+              } else {
+                same = (vals[inst.lhs] == vals[inst.rhs]);
+              }
+            }
+            vals[i] =
+                (inst.op == BO::kIsDistinctFrom ? !same : same) ? 1ULL : 0ULL;
+            nulls[i] = 0U;
+            break;
+          }
+          if (ln || rn) {
+            vals[i] = 0;
+            nulls[i] = 1U;
+            break;
+          }
+          nulls[i] = 0U;
+          if (op_f64) {
+            const double a = to_f64(vals[inst.lhs], lt);
+            const double b = to_f64(vals[inst.rhs], rt);
+            switch (inst.op) {
+              case BO::kAdd: {
+                const double r = a + b;
+                if (std::isinf(r) && std::isfinite(a) && std::isfinite(b))
+                  return false;
+                vals[i] = from_f64(r);
+                break;
+              }
+              case BO::kSubtract: {
+                const double r = a - b;
+                if (std::isinf(r) && std::isfinite(a) && std::isfinite(b))
+                  return false;
+                vals[i] = from_f64(r);
+                break;
+              }
+              case BO::kMultiply: {
+                const double r = a * b;
+                if (std::isinf(r) && std::isfinite(a) && std::isfinite(b))
+                  return false;
+                vals[i] = from_f64(r);
+                break;
+              }
+              case BO::kDivide: {
+                if (b == 0.0) return false;
+                const double r = a / b;
+                if (std::isinf(r) && std::isfinite(a) && std::isfinite(b))
+                  return false;
+                vals[i] = from_f64(r);
+                break;
+              }
+              case BO::kEquals:
+                vals[i] = (a == b) ? 1ULL : 0ULL;
+                break;
+              case BO::kNotEquals:
+                vals[i] = (a != b) ? 1ULL : 0ULL;
+                break;
+              case BO::kLessThan:
+                vals[i] = (a < b) ? 1ULL : 0ULL;
+                break;
+              case BO::kLessThanEquals:
+                vals[i] = (a <= b) ? 1ULL : 0ULL;
+                break;
+              case BO::kGreaterThan:
+                vals[i] = (a > b) ? 1ULL : 0ULL;
+                break;
+              case BO::kGreaterThanEquals:
+                vals[i] = (a >= b) ? 1ULL : 0ULL;
+                break;
+              default:
+                return false;
+            }
+          } else {
+            const auto a = static_cast<int64_t>(vals[inst.lhs]);
+            const auto b = static_cast<int64_t>(vals[inst.rhs]);
+            int64_t out = 0;
+            switch (inst.op) {
+              case BO::kAdd:
+                if (__builtin_add_overflow(a, b, &out)) return false;
+                if (inst.type == ValueType::kDate &&
+                    (out < kDateMinDays || out > kDateMaxDays)) {
+                  return false;
+                }
+                vals[i] = static_cast<uint64_t>(out);
+                break;
+              case BO::kSubtract:
+                if (__builtin_sub_overflow(a, b, &out)) return false;
+                if (inst.type == ValueType::kDate &&
+                    (out < kDateMinDays || out > kDateMaxDays)) {
+                  return false;
+                }
+                vals[i] = static_cast<uint64_t>(out);
+                break;
+              case BO::kMultiply:
+                if (__builtin_mul_overflow(a, b, &out)) return false;
+                if (inst.type == ValueType::kDate &&
+                    (out < kDateMinDays || out > kDateMaxDays)) {
+                  return false;
+                }
+                vals[i] = static_cast<uint64_t>(out);
+                break;
+              case BO::kDivide:
+                if (b == 0 ||
+                    (a == std::numeric_limits<int64_t>::min() && b == -1)) {
+                  return false;
+                }
+                vals[i] = static_cast<uint64_t>(a / b);
+                break;
+              case BO::kModulo:
+                if (b == 0) return false;
+                vals[i] = static_cast<uint64_t>(
+                    (a == std::numeric_limits<int64_t>::min() && b == -1)
+                        ? int64_t{0}
+                        : (a % b));
+                break;
+              case BO::kEquals:
+                vals[i] = (a == b) ? 1ULL : 0ULL;
+                break;
+              case BO::kNotEquals:
+                vals[i] = (a != b) ? 1ULL : 0ULL;
+                break;
+              case BO::kLessThan:
+                vals[i] = (a < b) ? 1ULL : 0ULL;
+                break;
+              case BO::kLessThanEquals:
+                vals[i] = (a <= b) ? 1ULL : 0ULL;
+                break;
+              case BO::kGreaterThan:
+                vals[i] = (a > b) ? 1ULL : 0ULL;
+                break;
+              case BO::kGreaterThanEquals:
+                vals[i] = (a >= b) ? 1ULL : 0ULL;
+                break;
+              case BO::kXor:
+                vals[i] = ((a != 0) != (b != 0)) ? 1ULL : 0ULL;
+                break;
+              default:
+                return false;
+            }
+          }
+          break;
+        }
+        default:
+          return false;
+      }
+    }
+    const size_t root = program.code.size() - 1U;
+    if (is_filter) {
+      if (nulls[root] == 0U && vals[root] != 0ULL) {
+        out_rows[emitted++] = static_cast<uint32_t>(row);
+      }
+    } else {
+      out_vals[row] = nulls[root] ? uint64_t{0} : vals[root];
+      if (nulls[root]) {
+        out_nulls[row >> 6U] |= (uint64_t{1} << (row & 63U));
+      }
+      ++emitted;
+    }
+  }
+  *out_count = emitted;
+  return true;
+}
+
+void EvalWindowRankTierC0(WindowRankMode mode, const uint32_t* order,
+                          const uint8_t* part_mask, const uint8_t* peer_mask,
+                          size_t lo, size_t hi, bool first_preinit,
+                          WindowRankState* state, int64_t* out_ints,
+                          uint8_t* out_nulls) noexcept {
+  if (lo >= hi || order == nullptr || state == nullptr || out_ints == nullptr ||
+      out_nulls == nullptr) {
+    return;
+  }
+  uint64_t base = state->base;
+  uint64_t head = state->head;
+  uint64_t dense = state->dense;
+  const uint64_t whole_val = state->whole_val;
+  auto emit_one = [&](size_t idx) noexcept {
+    int64_t v = 0;
+    switch (mode) {
+      case WindowRankMode::kRowNumber:
+        v = static_cast<int64_t>((static_cast<uint64_t>(idx) - base) + 1ULL);
+        break;
+      case WindowRankMode::kRank:
+        v = static_cast<int64_t>((head - base) + 1ULL);
+        break;
+      case WindowRankMode::kDenseRank:
+        v = static_cast<int64_t>(dense);
+        break;
+      case WindowRankMode::kWholeCountStar:
+        v = static_cast<int64_t>(whole_val);
+        break;
+    }
+    const uint32_t dst = order[idx];
+    out_ints[dst] = v;
+    out_nulls[dst] = 0U;
+  };
+  size_t i = lo;
+  if (first_preinit) {
+    emit_one(i);
+    ++i;
+  }
+  for (; i < hi; ++i) {
+    const bool is_part = part_mask != nullptr && part_mask[i] != 0U;
+    const bool is_peer = peer_mask != nullptr && peer_mask[i] != 0U;
+    base = is_part ? static_cast<uint64_t>(i) : base;
+    head = (is_part || is_peer) ? static_cast<uint64_t>(i) : head;
+    dense = is_part ? uint64_t{1} : (dense + (is_peer ? uint64_t{1} : 0ULL));
+    emit_one(i);
+  }
+  state->base = base;
+  state->head = head;
+  state->dense = dense;
+}
+
+void EvalWindowNavTierC0(const uint8_t* const* row_ptrs, const uint32_t* order,
+                         size_t col_off, size_t null_bit_idx, size_t base,
+                         size_t part_end, size_t lo, size_t hi,
+                         size_t nav_offset, bool is_lag, uint64_t default_bits,
+                         bool default_null, uint64_t* out_bits,
+                         uint8_t* out_nulls) noexcept {
+  if (lo >= hi || row_ptrs == nullptr || order == nullptr ||
+      out_bits == nullptr || out_nulls == nullptr) {
+    return;
+  }
+  const size_t null_byte = null_bit_idx >> 3U;
+  const uint8_t null_mask = static_cast<uint8_t>(1U << (null_bit_idx & 7U));
+  const uint8_t def_null_u8 = default_null ? uint8_t{1} : uint8_t{0};
+  const uint64_t def_val_u64 = default_null ? uint64_t{0} : default_bits;
+  size_t def_lo = lo;
+  size_t def_hi = lo;
+  size_t in_lo = lo;
+  size_t in_hi = lo;
+  if (is_lag) {
+    const size_t avail = hi - base;
+    const size_t split =
+        nav_offset >= avail ? hi : std::max(lo, base + nav_offset);
+    def_lo = lo;
+    def_hi = split;
+    in_lo = split;
+    in_hi = hi;
+  } else {
+    const size_t avail = part_end - lo;
+    const size_t split =
+        nav_offset >= avail ? lo : std::min(hi, part_end - nav_offset);
+    in_lo = lo;
+    in_hi = split;
+    def_lo = split;
+    def_hi = hi;
+  }
+  for (size_t i = def_lo; i < def_hi; ++i) {
+    const uint32_t dst = order[i];
+    out_bits[dst] = def_val_u64;
+    out_nulls[dst] = def_null_u8;
+  }
+  for (size_t i = in_lo; i < in_hi; ++i) {
+    const size_t src = is_lag ? (i - nav_offset) : (i + nav_offset);
+    const uint32_t dst = order[i];
+    const uint8_t* rp = row_ptrs[order[src]];
+    const bool is_null = (rp[null_byte] & null_mask) != 0U;
+    uint64_t bits = 0;
+    std::memcpy(&bits, rp + col_off, sizeof(uint64_t));
+    out_bits[dst] = is_null ? uint64_t{0} : bits;
+    out_nulls[dst] = is_null ? uint8_t{1} : uint8_t{0};
+  }
+}
+
+bool EvalWindowFixedRowsInvertibleTierC0(
+    WindowFixedRowsKind kind, const uint8_t* const* row_ptrs,
+    const uint32_t* order, size_t p_start, size_t m, size_t col_off,
+    size_t null_bit_idx, int64_t start_delta, int64_t end_delta, size_t rel_lo,
+    size_t rel_hi, WindowRingSlot* ring, size_t ring_mask,
+    WindowFixedRowsState* state, uint64_t* out_bits,
+    uint8_t* out_nulls) noexcept {
+  if (rel_lo >= rel_hi || row_ptrs == nullptr || order == nullptr ||
+      state == nullptr || out_bits == nullptr || out_nulls == nullptr) {
+    return true;
+  }
+  const size_t null_byte = null_bit_idx >> 3U;
+  const uint8_t null_mask = static_cast<uint8_t>(1U << (null_bit_idx & 7U));
+  const bool need_val = kind != WindowFixedRowsKind::kCountCol;
+  const bool use_ring = ring != nullptr;
+  auto clamp_bound = [m](size_t rel, int64_t delta,
+                         int64_t extra_hi) noexcept -> size_t {
+    const platform::Int128 v =
+        static_cast<platform::Int128>(rel) + delta + extra_hi;
+    if (v <= 0) return 0U;
+    if (v >= static_cast<platform::Int128>(m)) return m;
+    return static_cast<size_t>(v);
+  };
+  uint64_t win_lo = state->win_lo;
+  uint64_t win_hi = state->win_hi;
+  int64_t cnt = state->cnt;
+  platform::Int128 sum_i = static_cast<platform::Int128>(
+      (static_cast<platform::UInt128>(static_cast<uint64_t>(state->sum_hi))
+       << 64U) |
+      state->sum_lo);
+  constexpr platform::Int128 kI64Min =
+      static_cast<platform::Int128>(std::numeric_limits<int64_t>::min());
+  constexpr platform::Int128 kI64Max =
+      static_cast<platform::Int128>(std::numeric_limits<int64_t>::max());
+  constexpr platform::Int128 kAvgExactLim =
+      static_cast<platform::Int128>(int64_t{1} << 53);
+
+  for (size_t rel = rel_lo; rel < rel_hi; ++rel) {
+    const uint64_t lo = clamp_bound(rel, start_delta, 0);
+    const uint64_t hi = clamp_bound(rel, end_delta, 1);
+    const uint32_t dst = order[p_start + rel];
+    if (lo >= hi) {
+      if (kind == WindowFixedRowsKind::kCountCol) {
+        out_bits[dst] = 0ULL;
+        out_nulls[dst] = 0U;
+      } else {
+        out_bits[dst] = 0ULL;
+        out_nulls[dst] = 1U;
+      }
+      continue;
+    }
+    if (win_hi < lo) {
+      win_lo = win_hi = lo;
+      cnt = 0;
+      sum_i = 0;
+    }
+    while (win_lo < lo) {
+      uint64_t nn = 0;
+      int64_t v = 0;
+      if (use_ring) {
+        const size_t slot = static_cast<size_t>(win_lo) & ring_mask;
+        v = ring[slot].val;
+        nn = ring[slot].nn;
+      } else {
+        const uint8_t* rp = row_ptrs[order[p_start + win_lo]];
+        nn = (rp[null_byte] & null_mask) == 0U ? uint64_t{1} : uint64_t{0};
+        if (nn != 0U && need_val) {
+          std::memcpy(&v, rp + col_off, sizeof(int64_t));
+        }
+      }
+      cnt -= static_cast<int64_t>(nn);
+      if (nn != 0U) sum_i -= v;
+      ++win_lo;
+    }
+    while (win_hi < hi) {
+      const uint8_t* rp = row_ptrs[order[p_start + win_hi]];
+      const uint64_t nn =
+          (rp[null_byte] & null_mask) == 0U ? uint64_t{1} : uint64_t{0};
+      int64_t v = 0;
+      if (nn != 0U && need_val) {
+        std::memcpy(&v, rp + col_off, sizeof(int64_t));
+      }
+      if (use_ring) {
+        const size_t slot = static_cast<size_t>(win_hi) & ring_mask;
+        ring[slot].val = v;
+        ring[slot].nn = nn;
+      }
+      cnt += static_cast<int64_t>(nn);
+      if (nn != 0U) sum_i += v;
+      ++win_hi;
+    }
+    if (kind == WindowFixedRowsKind::kCountCol) {
+      out_bits[dst] = static_cast<uint64_t>(cnt);
+      out_nulls[dst] = 0U;
+    } else if (cnt == 0) {
+      out_bits[dst] = 0ULL;
+      out_nulls[dst] = 1U;
+    } else if (kind == WindowFixedRowsKind::kSumInt) {
+      if (sum_i < kI64Min || sum_i > kI64Max) {
+        return false;
+      }
+      out_bits[dst] = static_cast<uint64_t>(static_cast<int64_t>(sum_i));
+      out_nulls[dst] = 0U;
+    } else {
+      if (sum_i < -kAvgExactLim || sum_i > kAvgExactLim) {
+        return false;
+      }
+      const double avg = static_cast<double>(static_cast<int64_t>(sum_i)) /
+                         static_cast<double>(cnt);
+      out_bits[dst] = std::bit_cast<uint64_t>(avg);
+      out_nulls[dst] = 0U;
+    }
+  }
+  state->win_lo = win_lo;
+  state->win_hi = win_hi;
+  state->cnt = cnt;
+  const platform::UInt128 su = static_cast<platform::UInt128>(sum_i);
+  state->sum_lo = static_cast<uint64_t>(su);
+  state->sum_hi = static_cast<int64_t>(su >> 64U);
+  return true;
 }
 
 }  // namespace tinylamb

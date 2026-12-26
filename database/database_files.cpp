@@ -77,10 +77,10 @@ bool IsCompanionFilenameForStem(std::string_view fname, std::string_view stem) {
     return false;
   }
   const std::string_view rest = fname.substr(stem.size());
-  return rest == ".tlcs" || rest.starts_with(".blocks.") ||
-         rest.starts_with(".lsm.") || rest.starts_with(".blob.") ||
-         rest.starts_with(".vsplit.") || rest.starts_with(".hnsw.") ||
-         rest.starts_with(".tlcs.");
+  return rest == ".tlcs" || rest == ".cefb" || rest.starts_with(".cefb.tmp") ||
+         rest.starts_with(".blocks.") || rest.starts_with(".lsm.") ||
+         rest.starts_with(".blob.") || rest.starts_with(".vsplit.") ||
+         rest.starts_with(".hnsw.") || rest.starts_with(".tlcs.");
 }
 
 }  // namespace
@@ -121,6 +121,17 @@ bool RemoveCompanionStorageFiles(const std::string& db_file_path) {
                                });
   return all_ok && scan_ok;
 }
+
+bool RemoveCeFeedbackTempFiles(const std::string& cefb_path) {
+  if (cefb_path.empty()) {
+    return true;
+  }
+  const std::filesystem::path p(cefb_path);
+  const std::string tmp_prefix = p.filename().string() + ".tmp";
+  return RemoveMatchingFilesInDir(
+      ParentOrDot(p), 3, "RemoveCeFeedbackTempFiles",
+      [&](std::string_view fname) { return fname.starts_with(tmp_prefix); });
+}
 }  // namespace database_files
 
 void Database::RemoveCreatedDatabaseFiles() { RemoveCreatedDatabaseFiles({}); }
@@ -143,8 +154,9 @@ void Database::RemoveCreatedDatabaseFiles(
   for (const std::string& name : names) {
     bool all_ok = true;
     for (std::string_view suffix :
-         {".db", ".db.tmp", ".tmp", ".db.ckpt", ".db.ckpt.tmp", ".db.blocks",
-          ".db.lsm", ".blocks", ".lsm", ".log", ".log.meta", ".log.meta.tmp",
+         {".db", ".db.tmp", ".tmp", ".db.ckpt", ".db.ckpt.tmp", ".db.cefb",
+          ".db.cefb.tmp", ".cefb", ".cefb.tmp", ".db.blocks", ".db.lsm",
+          ".blocks", ".lsm", ".log", ".log.meta", ".log.meta.tmp",
           ".last_checkpoint", ".last_checkpoint.tmp"}) {
       all_ok &= RemoveFileLogged(name + std::string(suffix),
                                  "RemoveCreatedDatabaseFiles");

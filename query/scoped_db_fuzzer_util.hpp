@@ -115,7 +115,8 @@ class ScopedDb {
     // purpose.
     for (const char* suffix :
          {".db", ".tmp", ".db.tmp", ".db.ckpt", ".db.ckpt.tmp", ".ckpt",
-          ".ckpt.tmp", ".log", ".log.meta", ".log.meta.tmp", ".last_checkpoint",
+          ".ckpt.tmp", ".db.cefb", ".db.cefb.tmp", ".cefb", ".cefb.tmp", ".log",
+          ".log.meta", ".log.meta.tmp", ".last_checkpoint",
           ".last_checkpoint.tmp"}) {
       std::filesystem::remove(name_ + suffix, ec);
     }
@@ -174,7 +175,8 @@ class ScopedDb {
         const std::string fname = it->path().filename().string();
         if (fname.starts_with(base + ".blocks.") ||
             fname.starts_with(base + ".lsm.") ||
-            fname.starts_with(base + ".tlcs")) {
+            fname.starts_with(base + ".tlcs") || fname == base + ".cefb" ||
+            fname.starts_with(base + ".cefb.tmp")) {
           std::filesystem::remove(it->path(), remove_ec);
         }
       }

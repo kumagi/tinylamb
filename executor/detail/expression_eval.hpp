@@ -73,6 +73,11 @@ using DistinctValueSet =
 // Collapses all NaNs and folds -0.0 to +0.0 for DISTINCT/GROUP BY keys.
 [[nodiscard]] Value CanonicalDistinctValue(const Value& value);
 
+// Returns true if `value` is NULL, NaN, or recursively contains NULL/NaN
+// inside a STRUCT or ARRAY (so SQL `=` can never evaluate to TRUE).
+[[nodiscard]] bool ValueContainsUnmatchable(const Value& value,
+                                            size_t depth = 0);
+
 struct GroupKeyEqual {
   bool operator()(const Row& a, const Row& b) const;
 };

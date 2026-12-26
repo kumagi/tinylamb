@@ -514,4 +514,129 @@ TEST_F(SqlSubqueryShapesCoverageTest, SiblingExistsUseSemiAndAntiResiduals) {
   EXPECT_EQ(context_->PreCommit(), Status::kSuccess);
 }
 
+// Correlated scalar subqueries that stay per-row calls because they sit under
+// a conditional or error-suppressing function must still read the outer row.
+class SqlCorrelatedCallArgumentTest : public SqlSubqueryShapesCoverageTest {
+ protected:
+  void SetUp() override {
+    SqlSubqueryShapesCoverageTest::SetUp();
+    if (IsSkipped()) {
+      return;
+    }
+    RunSql(engine_.get(), context_.get(),
+           "CREATE TABLE o(id INT64 PRIMARY KEY, k INT64, v INT64)");
+    RunSql(engine_.get(), context_.get(), "CREATE TABLE i(k INT64, w INT64)");
+    RunSql(engine_.get(), context_.get(),
+           "INSERT INTO o VALUES (1, 10, 5), (2, 20, NULL), (3, 30, 7), "
+           "(4, NULL, 1)");
+    RunSql(engine_.get(), context_.get(),
+           "INSERT INTO i VALUES (10, 100), (10, 101), (20, 200), (30, 50)");
+  }
+
+  void ExpectSecondColumn(const std::string& select_item,
+                          const std::string& expected) {
+    const std::string sql = "SELECT id, " + select_item + " FROM o ORDER BY id";
+    SCOPED_TRACE(sql);
+    std::string out;
+    for (const Row& row : Query(sql)) {
+      out += (out.empty() ? "" : ",") + row[1].AsString();
+    }
+    EXPECT_EQ(out, expected);
+  }
+};
+
+TEST_F(SqlCorrelatedCallArgumentTest, ErrorSuppressingFunctionsReadOuterRow) {
+  const std::string max_w = "(SELECT MAX(w) FROM i WHERE i.k = o.k)";
+  const std::string one_w = "(SELECT w FROM i WHERE i.k = o.k)";
+
+  ExpectSecondColumn("IFERROR(" + max_w + ", -1)", "101,200,50,NULL");
+  ExpectSecondColumn("NULLIFERROR(" + one_w + ")", "NULL,200,50,NULL");
+  ExpectSecondColumn("IFERROR(" + one_w + ", -1)", "-1,200,50,NULL");
+  ExpectSecondColumn("IF(ISERROR(" + one_w + "), 1, 0)", "1,0,0,0");
+  ExpectSecondColumn("SAFE_ADD(" + max_w + ", v)", "106,NULL,57,NULL");
+  ExpectSecondColumn("IFERROR(SAFE_ADD(" + one_w + ", v), -1)",
+                     "-1,NULL,57,NULL");
+}
+
+TEST_F(SqlCorrelatedCallArgumentTest, ConditionalFunctionsReadOuterRow) {
+  const std::string max_w = "(SELECT MAX(w) FROM i WHERE i.k = o.k)";
+  const std::string one_w = "(SELECT w FROM i WHERE i.k = o.k)";
+
+  ExpectSecondColumn(
+      "COALESCE(IF(id IN (2, 4), NULL, v), "
+      "(SELECT w FROM i WHERE i.k = o.k AND i.w > 150), -1)",
+      "5,200,7,-1");
+  ExpectSecondColumn("IFNULL(" + max_w + ", -1)", "101,200,50,-1");
+  ExpectSecondColumn("IFERROR(IFNULL(" + max_w + ", -1), -2)", "101,200,50,-1");
+  ExpectSecondColumn(
+      "IFERROR(CASE WHEN id = 1 THEN " + one_w + " ELSE " + max_w + " END, -2)",
+      "-2,200,50,NULL");
+  ExpectSecondColumn("IFERROR(IF(id > 2, " + max_w +
+                         ", (SELECT MIN(w) FROM i "
+                         "WHERE i.k = o.k)), -2)",
+                     "100,200,50,NULL");
+  ExpectSecondColumn("NULLIF(IFERROR(" + max_w + ", -1), 200)",
+                     "101,NULL,50,NULL");
+}
+
+TEST_F(SqlCorrelatedCallArgumentTest, UntakenBranchDoesNotEvaluateSubquery) {
+  const std::string one_w = "(SELECT w FROM i WHERE i.k = o.k)";
+
+  // o.k = 10 has two matches, so evaluating `one_w` for id 1 would raise.
+  ExpectSecondColumn("IF(id = 1, -9, " + one_w + ")", "-9,200,50,NULL");
+  ExpectSecondColumn("CASE WHEN id = 1 THEN -9 ELSE " + one_w + " END",
+                     "-9,200,50,NULL");
+  ExpectSecondColumn("COALESCE(v, " + one_w + ")", "5,200,7,1");
+  ExpectSecondColumn("IFNULL(v, " + one_w + ")", "5,200,7,1");
+  ExpectSecondColumn("IFERROR(IF(id = 1, -9, " + one_w + "), -1)",
+                     "-9,200,50,NULL");
+  EXPECT_THROW(
+      Query("SELECT id, IF(id = 2, -9, " + one_w + ") FROM o ORDER BY id"),
+      std::runtime_error);
+}
+
+TEST_F(SqlCorrelatedCallArgumentTest, OtherClausesReadOuterRow) {
+  const std::string max_w = "(SELECT MAX(w) FROM i WHERE i.k = o.k)";
+  const std::string one_w = "(SELECT w FROM i WHERE i.k = o.k)";
+
+  ExpectColumn(
+      "SELECT id FROM o WHERE IFERROR(" + one_w + ", -1) > 0 ORDER BY id",
+      "2,3");
+  ExpectColumn("SELECT k FROM o GROUP BY k HAVING IFERROR(" + max_w +
+                   ", -1) > 60 ORDER BY k",
+               "10,20");
+  ExpectColumn("SELECT id FROM o ORDER BY COALESCE(IFERROR(" + max_w +
+                   ", -1), 0) DESC, id",
+               "2,1,3,4");
+  ExpectColumn(
+      "SELECT o.id FROM o JOIN o AS p ON p.v = IFERROR((SELECT COUNT(*) "
+      "FROM i WHERE i.k = o.k), -1) ORDER BY o.id, p.id",
+      "2,3");
+  ExpectColumn(
+      "SELECT IFNULL(p.id, 0) FROM o LEFT JOIN o AS p ON p.id = IFERROR(" +
+          one_w + ", -1) / 50 ORDER BY o.id",
+      "0,4,1,0");
+}
+
+// A volatile body can never be decorrelated, so these stay per-row calls over
+// the primary-key scan whatever the frontend learns to unnest. The scan must
+// decode o.k even though only the call reads it.
+TEST_F(SqlCorrelatedCallArgumentTest, PerRowCallOverIndexScanDecodesCaptures) {
+  const std::string volatile_max =
+      "(SELECT MAX(w) FROM i WHERE i.k = o.k AND RAND() >= 0)";
+  const std::string project_sql =
+      "SELECT id, " + volatile_max + " FROM o ORDER BY id";
+  const std::string filter_sql =
+      "SELECT id, v FROM o WHERE " + volatile_max + " > 60 ORDER BY id";
+
+  const auto project_plan = JoinFirstColumn(Query("EXPLAIN " + project_sql));
+  const auto filter_plan = JoinFirstColumn(Query("EXPLAIN " + filter_sql));
+
+  EXPECT_NE(project_plan.find("call=%"), std::string::npos) << project_plan;
+  EXPECT_NE(project_plan.find("IndexScan"), std::string::npos) << project_plan;
+  EXPECT_NE(filter_plan.find("call=%"), std::string::npos) << filter_plan;
+  ExpectSecondColumn(volatile_max, "101,200,50,NULL");
+  ExpectColumn(filter_sql, "1,2");
+}
+
 }  // namespace tinylamb

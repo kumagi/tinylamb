@@ -12,6 +12,7 @@
 
 #include "common/join_kind.hpp"
 #include "common/memory_budget.hpp"
+#include "common/string_util.hpp"
 #include "executor/detail/hash_join_mode.hpp"
 #include "executor/detail/query_memory.hpp"
 #include "expression/op_traits.hpp"
@@ -381,10 +382,14 @@ TableStatistics plan_detail::JoinedStats(
   for (size_t i = 0; i < l_scaled.Columns(); ++i) {
     ColumnStats c = l_scaled.Column(i);
     const ColumnStats& orig = left.Column(i);
-    const bool keep_norms = left_is_subset && orig.NormsExactUpper();
+    const bool keep_norms =
+        left_is_subset && (orig.NormsExactUpper() || orig.LinfExactUpper());
     c.ClearLayoutProofs();
     if (keep_norms) {
-      c.SetNorms(orig.DegreeL2Norm(), orig.DegreeLinfNorm(), true);
+      c.SetNormsV9(orig.DegreeL1Norm(), orig.DegreeL2Norm(),
+                   orig.DegreeL4Norm(), orig.DegreeLinfNorm(),
+                   orig.DegreeL2Est(), orig.NormsExactUpper(),
+                   orig.LinfExactUpper());
     }
     lcols.push_back(std::move(c));
   }
@@ -397,10 +402,14 @@ TableStatistics plan_detail::JoinedStats(
     for (size_t i = 0; i < r_scaled.Columns(); ++i) {
       ColumnStats c = r_scaled.Column(i);
       const ColumnStats& orig = right.Column(i);
-      const bool keep_norms = right_is_subset && orig.NormsExactUpper();
+      const bool keep_norms =
+          right_is_subset && (orig.NormsExactUpper() || orig.LinfExactUpper());
       c.ClearLayoutProofs();
       if (keep_norms) {
-        c.SetNorms(orig.DegreeL2Norm(), orig.DegreeLinfNorm(), true);
+        c.SetNormsV9(orig.DegreeL1Norm(), orig.DegreeL2Norm(),
+                     orig.DegreeL4Norm(), orig.DegreeLinfNorm(),
+                     orig.DegreeL2Est(), orig.NormsExactUpper(),
+                     orig.LinfExactUpper());
       }
       rcols.push_back(std::move(c));
     }
@@ -505,14 +514,21 @@ TableStatistics plan_detail::JoinedStats(
           if (hi_vec.empty() && hi_bound.has_value()) {
             hi_vec.push_back(ValueFrequency{.value = *hi_bound, .count = 0});
           }
+          const double l1 = dst.DegreeL1Norm();
+          const double l2 = dst.DegreeL2Norm();
+          const double l4 = dst.DegreeL4Norm();
+          const double linf = dst.DegreeLinfNorm();
+          const double l2_est = dst.DegreeL2Est();
+          const bool exact_u = dst.NormsExactUpper();
+          const bool linf_u = dst.LinfExactUpper();
           auto vstats = dst.VectorStats();
           dst = ColumnStats::FromRawParts(
               dst.Type(), dst.NonNullCount(), dst.NullCount(), dst.Distinct(),
-              {}, std::move(lo_vec), std::move(hi_vec), {}, 0.0,
-              dst.DegreeL2Norm(), dst.DegreeLinfNorm(), dst.AvgWidthBytes(),
-              dst.CollationId(), dst.NormsExactUpper(), /*is_measured=*/true,
-              /*is_non_decreasing=*/false, dst.BaseDomainNdv(), nullptr,
-              dst.HasTruncatedValues());
+              {}, std::move(lo_vec), std::move(hi_vec), {}, 0.0, l2, linf,
+              dst.AvgWidthBytes(), dst.CollationId(), exact_u,
+              /*is_measured=*/true, /*is_non_decreasing=*/false,
+              dst.BaseDomainNdv(), nullptr, dst.HasTruncatedValues());
+          dst.SetNormsV9(l1, l2, l4, linf, l2_est, exact_u, linf_u);
           if (vstats.has_value()) {
             dst.SetVectorStats(std::move(vstats));
           }
@@ -554,15 +570,79 @@ TableStatistics plan_detail::JoinedStats(
                           : (right.Columns() == 0
                                  ? left.IsMeasured()
                                  : (left.IsMeasured() && right.IsMeasured())));
+  const size_t l_count = lcols.size();
+  const size_t r_count = rcols.size();
   std::vector<ColumnStats> out_cols;
-  out_cols.reserve(lcols.size() + rcols.size());
+  out_cols.reserve(l_count + r_count);
   out_cols.insert(out_cols.end(), std::make_move_iterator(lcols.begin()),
                   std::make_move_iterator(lcols.end()));
   out_cols.insert(out_cols.end(), std::make_move_iterator(rcols.begin()),
                   std::make_move_iterator(rcols.end()));
+
+  // Propagate functional dependencies across joins (matching
+  // `FreeJoinPlan::BuildFreeJoinStats`). On a null-supplying outer/single side,
+  // inserting all-NULL padded rows preserves an FD `X -> Y` only when it is
+  // exact and every determinant column is strictly non-null (so `(NULL, ...)`
+  // cannot collide with an existing `(NULL, y)` row where `y != NULL`).
+  std::vector<stats::FunctionalDependencyStat> merged_fds;
+  const auto append_side_fds = [&](const TableStatistics& side,
+                                   const Schema& side_schema, size_t side_count,
+                                   size_t offset, bool null_supplying) {
+    const auto* src_fds = side.FunctionalDeps();
+    if (src_fds == nullptr || src_fds->empty()) {
+      return;
+    }
+    for (const auto& fd : *src_fds) {
+      if (fd.determinant_cols.empty() || fd.dependent_col >= side_count) {
+        continue;
+      }
+      if (null_supplying && (!fd.exact_full_scan || !(fd.degree >= 1.0))) {
+        continue;
+      }
+      bool ok = true;
+      stats::FunctionalDependencyStat remapped;
+      remapped.dependent_col = fd.dependent_col + offset;
+      remapped.degree = fd.degree;
+      remapped.support_rows = fd.support_rows;
+      remapped.exact_full_scan = fd.exact_full_scan;
+      remapped.determinant_cols.reserve(fd.determinant_cols.size());
+      for (const size_t d : fd.determinant_cols) {
+        if (d >= side_count) {
+          ok = false;
+          break;
+        }
+        if (null_supplying &&
+            (d >= side_schema.ColumnCount() ||
+             !side_schema.GetColumn(d).IsNotNull() || d >= side.Columns() ||
+             !side.Column(d).IsMeasured() || side.Column(d).NullCount() > 0)) {
+          ok = false;
+          break;
+        }
+        remapped.determinant_cols.push_back(d + offset);
+      }
+      if (ok) {
+        merged_fds.push_back(std::move(remapped));
+      }
+    }
+  };
+  const bool left_null_supplying = kind == kRightOuter || kind == kFullOuter;
+  const bool right_null_supplying =
+      kind == kLeftOuter || kind == kFullOuter || kind == kSingle;
+  append_side_fds(left, left_schema, l_count, /*offset=*/0,
+                  left_null_supplying);
+  if (!semi_or_anti && kind != kMark) {
+    append_side_fds(right, right_schema, r_count, /*offset=*/l_count,
+                    right_null_supplying);
+  }
+  std::shared_ptr<const std::vector<stats::FunctionalDependencyStat>> out_fds;
+  if (!merged_fds.empty()) {
+    out_fds = std::make_shared<std::vector<stats::FunctionalDependencyStat>>(
+        std::move(merged_fds));
+  }
+
   TableStatistics ans(Schema("", {}));
   ans.Assign(out_rows, std::move(out_cols), /*layout_generation=*/0,
-             out_measured);
+             out_measured, /*row_sample=*/nullptr, std::move(out_fds));
   return ans;
 }
 
@@ -1100,14 +1180,54 @@ bool ProductPlan::BuildLeft() const noexcept {
          l->GetSchema().ColumnCount() < r->GetSchema().ColumnCount();
 }
 
-bool ProductPlan::IsOrderedBy(const Exprs& /*expressions*/,
-                              const Bools& /*ascending*/) const {
-  return false;
+bool ProductPlan::PreservesLeftOrder() const noexcept {
+  return left_src_ != nullptr && right_tbl_ != nullptr &&
+         right_idx_ != nullptr && lookup_seek_.has_value() &&
+         !left_cols_.empty() && left_cols_.size() == right_cols_.size() &&
+         !batch_nested_loop_ &&
+         (kind_ == JoinKind::kInner || kind_ == JoinKind::kLeftOuter ||
+          kind_ == JoinKind::kSemi || kind_ == JoinKind::kAnti) &&
+         !std::ranges::any_of(key_null_safe_, [](bool b) { return b; });
 }
-bool ProductPlan::IsOrderedBy(const Exprs& /*expressions*/,
-                              const Bools& /*ascending*/,
-                              const OptBools& /*nulls_first*/) const {
-  return false;
+
+bool ProductPlan::IsOrderedBy(const Exprs& expressions,
+                              const Bools& ascending) const {
+  return IsOrderedBy(expressions, ascending, {});
+}
+
+bool ProductPlan::IsOrderedBy(const Exprs& expressions, const Bools& ascending,
+                              const OptBools& nulls_first) const {
+  if (!PreservesLeftOrder() || expressions.empty() ||
+      expressions.size() != ascending.size()) {
+    return false;
+  }
+  const Schema& lsc = left_src_->GetSchema();
+  const size_t lcols = lsc.ColumnCount();
+  const bool has_right_output =
+      kind_ == JoinKind::kInner || kind_ == JoinKind::kLeftOuter;
+  for (const Expression& expr : expressions) {
+    if (!expr) {
+      return false;
+    }
+    for (const ColumnName& col : expr->TouchedColumns()) {
+      if (lsc.Offset(col) < 0) {
+        return false;
+      }
+      if (has_right_output) {
+        for (size_t ri = lcols; ri < output_schema_.ColumnCount(); ++ri) {
+          const ColumnName& rcol = output_schema_.GetColumn(ri).Name();
+          const bool collides =
+              col.schema.empty() ? IdentifierEquals(rcol.name, col.name)
+                                 : (IdentifierEquals(rcol.schema, col.schema) &&
+                                    IdentifierEquals(rcol.name, col.name));
+          if (collides) {
+            return false;
+          }
+        }
+      }
+    }
+  }
+  return left_src_->IsOrderedBy(expressions, ascending, nulls_first);
 }
 
 void ProductPlan::Dump(std::ostream& o, int indent) const {

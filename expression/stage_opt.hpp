@@ -44,6 +44,9 @@ struct StageInputGuards {
   std::span<const Guard<const ZoneMap*>> zone_maps{};
   std::span<const Proven<bool>> not_null{};
   std::span<const Proven<bool>> bool_canonical{};
+  // Optional bound `LambLiteralFrame::words` (indexed by `kFrameSlot` slot)
+  // used by C14 parameterized WP guards and `AnalyzeLambScalar`.
+  std::span<const int64_t> frame_literals{};
 };
 
 // C13 finite ShapeClass tags for divisor magic words and slice byte lengths
@@ -96,6 +99,78 @@ enum class SliceLenClass : uint8_t {
   if (byte_len <= 12) return SliceLenClass::kInline5To12;
   if (byte_len <= 16) return SliceLenClass::kShort13To16;
   return SliceLenClass::kLong;
+}
+
+// C13 finite ShapeClass tags for LIKE patterns, IN physical views, and decimal
+// scale buckets (never encodes exact literal values, bounding cache growth).
+enum class LikeShape : uint8_t {
+  kExact = 0,
+  kPrefix = 1,
+  kSuffix = 2,
+  kContains = 3,
+  kAffix = 4,
+  kGeneral = 5,
+  kInvalid = 6,
+};
+
+[[nodiscard]] constexpr LikeShape ClassifyLikeDesc(
+    uint64_t w0, uint64_t w1, uint64_t pattern_byte_len) noexcept {
+  if ((w1 & 3ULL) != 0ULL) return LikeShape::kInvalid;
+  if (w0 == UINT64_MAX) return LikeShape::kGeneral;
+  const uint64_t kind = (w1 >> 2U) & 3ULL;
+  if (kind == 0ULL) {
+    return w0 == pattern_byte_len ? LikeShape::kExact : LikeShape::kPrefix;
+  }
+  if (kind == 1ULL) return LikeShape::kSuffix;
+  if (kind == 2ULL) return LikeShape::kContains;
+  return LikeShape::kAffix;
+}
+
+enum class InTier : uint8_t {
+  kEmpty = 0,
+  kInline1To8 = 1,
+  kMask64 = 2,
+  kBitset = 3,
+  kSmallStr = 4,
+  kHash = 5,
+  kReplay = 6,
+};
+
+[[nodiscard]] constexpr InTier ClassifyInTier(uint64_t phys_view_kind,
+                                              bool is_str,
+                                              bool valid) noexcept {
+  if (!valid) return InTier::kReplay;
+  if (is_str) {
+    return phys_view_kind == 5ULL ? InTier::kSmallStr : InTier::kReplay;
+  }
+  switch (phys_view_kind) {
+    case 1ULL:
+      return InTier::kInline1To8;
+    case 2ULL:
+      return InTier::kMask64;
+    case 3ULL:
+      return InTier::kBitset;
+    case 4ULL:
+      return InTier::kHash;
+    default:
+      return InTier::kReplay;
+  }
+}
+
+enum class DecScaleClass : uint8_t {
+  kZero = 0,
+  kSmall1To2 = 1,
+  kMid3To6 = 2,
+  kHigh7To18 = 3,
+  kWide = 4,
+};
+
+[[nodiscard]] constexpr DecScaleClass ClassifyDecScale(uint8_t scale) noexcept {
+  if (scale == 0U) return DecScaleClass::kZero;
+  if (scale <= 2U) return DecScaleClass::kSmall1To2;
+  if (scale <= 6U) return DecScaleClass::kMid3To6;
+  if (scale <= 18U) return DecScaleClass::kHigh7To18;
+  return DecScaleClass::kWide;
 }
 
 // E7b proven-non-overflowing affine integer aggregate factor:
@@ -165,6 +240,11 @@ struct ScalarInstFacts {
   // E4: positive power-of-two shift (1..62) for INT64 `*`, `/`, `%`, or
   // `kNoPow2Shift`. (General `kDivMagicI64` belongs to jit codegen.)
   uint8_t pow2_shift{kNoPow2Shift};
+  // E4: for INT64 `*`, true when the power-of-two factor is the LHS operand
+  // (codegen then shifts the RHS); `/` and `%` always take it from the RHS.
+  // The factor may be a `kImm` or any operand whose guarded/proven range is a
+  // singleton (e.g. a C14-guarded `kFrameSlot` literal).
+  bool pow2_from_lhs{false};
   // E1: every live consumer observes only `!null && bits != 0`.
   bool true_only{false};
   // E3: this operator catches/converts a catchable SQL error (never fatal).
@@ -189,6 +269,8 @@ struct StageOptStats {
   size_t pow2_hints{};
   size_t gvn_eliminated{};
   size_t dce_eliminated{};
+  // E16: duplicates merged into one definition across sibling mask arms.
+  size_t masks_hoisted{};
 };
 
 struct StageOptResult {
@@ -215,12 +297,24 @@ struct StageOptResult {
 
 // Execution-only lowering (E15 scalar algebra + direct `kInRange` for all four
 // open/closed bounds, E7a direct `kCaseLut`, builtin-to-binary
-// canonicalization, and E6 masked GVN/DCE). Called only inside `expression/`
-// backends (JIT / Tier C0), never by `Match`/`Merge`/`RewriteLambScalar`, so
-// `executor/` never observes `kInRange` or `kCaseLut`. Uses strictly `kProven`
-// facts (no runtime guards). Fails closed if `program` is invalid.
+// canonicalization, E6 masked GVN/DCE, and E16 sibling-mask hoisting). Called
+// only inside `expression/` backends (JIT / Tier C0), never by
+// `Match`/`Merge`/`RewriteLambScalar`, so `executor/` never observes `kInRange`
+// or `kCaseLut`. Uses strictly `kProven` facts when `guards == nullptr` and
+// `all_unchecked == false`; when callers pass C14 guards (or `all_unchecked`
+// after proving `StageWpGuard::SatisfiedBy`), E16 may also hoist arithmetic
+// proven overflow-free across uncovered sibling arms. Fails closed if `program`
+// is invalid.
+// `required_slot_eqs` is non-null, `eq_frame_literals` (defaulting to
+// `guards->frame_literals` when empty) lets E16 merge identical-valued
+// `kFrameSlot`s across sibling masks without exposing those literal values (or
+// unkeyed ZoneMaps) to `range_in_mask` overflow proofs when `guards ==
+// nullptr`.
 [[nodiscard]] StageOptStats LowerLambScalarForExec(
-    LambScalar& program, const StageOptOptions& options = {});
+    LambScalar& program, const StageOptOptions& options = {},
+    const StageInputGuards* guards = nullptr, bool all_unchecked = false,
+    std::vector<std::pair<uint32_t, uint32_t>>* required_slot_eqs = nullptr,
+    std::span<const int64_t> eq_frame_literals = {});
 
 // C14: per-input-slot sufficient weakest-precondition bound derived backward
 // from every live checked instruction in a `LambScalar` DAG. Checked in O(1)
@@ -235,12 +329,53 @@ struct WpSlotGuard {
   bool operator==(const WpSlotGuard&) const = default;
 };
 
+// C14: per-frame-slot sufficient weakest-precondition bound on bound literal
+// words (`StageInputGuards::frame_literals`).
+struct WpFrameSlotGuard {
+  uint32_t frame_slot{};
+  ValueType type{ValueType::kNull};
+  IntRange int_bounds{IntRange::Full()};
+  DoubleRange double_bounds{DoubleRange::Full()};
+  bool require_nonzero{false};
+  bool require_finite_no_nan{false};
+  bool require_bool_canonical{false};
+  bool operator==(const WpFrameSlotGuard&) const = default;
+};
+
+// C14: relational weakest-precondition constraint evaluated in O(1) at batch
+// entry against ZoneMap(input_slot) x frame_literals[rhs_slot] (or ZoneMap x
+// ZoneMap for `kDblMulSlots`).
+enum class WpParamOp : uint8_t {
+  kIntAdd = 0,
+  kIntSubRhs = 1,
+  kIntSubLhs = 2,
+  kIntMul = 3,
+  kIntDivMod = 4,
+  kDblAddSub = 5,
+  kDblMul = 6,
+  kDblDiv = 7,
+  kDblMulSlots = 8,
+};
+
+struct WpParamGuard {
+  WpParamOp op{WpParamOp::kIntAdd};
+  uint32_t input_slot{};
+  uint32_t rhs_slot{};
+  ValueType input_type{ValueType::kInt64};
+  ValueType rhs_type{ValueType::kInt64};
+  IntRange int_target{IntRange::Full()};
+  double dbl_target{std::numeric_limits<double>::max()};
+  bool operator==(const WpParamGuard&) const = default;
+};
+
 // C14: aggregated stage-entry weakest-precondition guard. When
 // `covers_all_checks && SatisfiedBy(guards)` holds, every live checked
 // instruction in the stage is guaranteed free of SQL/overflow/domain errors
 // (and no live instruction has fatal risk).
 struct StageWpGuard {
   std::vector<WpSlotGuard> slots;
+  std::vector<WpFrameSlotGuard> frame_slots;
+  std::vector<WpParamGuard> param_guards;
   bool covers_all_checks{false};
 
   [[nodiscard]] bool SatisfiedBy(const StageInputGuards& guards) const noexcept;
@@ -337,7 +472,9 @@ struct StagePlanOptions {
   static constexpr double kSelectivityCutLow = 0.02;
 
   size_t l2_per_core_bytes{TileSizingOptions::kDefaultL2PerCoreBytes};
-  size_t bytes_per_row{16};
+  // Bytes one row of a region touches. 0 derives it per region from the live
+  // input columns, output roots, and selection vector of the region's frames.
+  size_t bytes_per_row{0};
   size_t dop{1};
   size_t grant_bytes{0};
   uint32_t max_live_gprs{kDefaultMaxLiveGprs};
@@ -376,6 +513,13 @@ struct FusionNodeDesc {
   bool shared_cte{false};
   bool has_regions{false};
   bool covers_input{true};
+  // D1/A1: allows a terminal `DomainKind::kGroup` Reduce/GroupAgg sink to close
+  // a fused `Scan -> Filter* -> Map* -> Reduce` single-loop span (never a
+  // scalar producer for downstream ops).
+  bool terminal_reduce_sink{false};
+  // A5 (L2): allows a shared producer (`user_count >= 2`) to fan out to
+  // multiple independent consumers in a single tile-reading loop.
+  bool allow_multi_consumer{false};
 };
 
 struct FusionSpan {
@@ -385,15 +529,28 @@ struct FusionSpan {
   bool operator==(const FusionSpan&) const = default;
 };
 
+struct FanoutGroup {
+  uint32_t producer{};
+  std::vector<uint32_t> consumers;
+  bool operator==(const FanoutGroup&) const = default;
+};
+
 // Returns true iff `producer` may be vertically fused into `consumer` without
-// crossing a fan-out, shared-CTE, lexical-region, coverage, or non-scalar
-// domain boundary.
+// crossing an unguarded fan-out, shared-CTE, lexical-region, coverage, or
+// non-scalar domain boundary (allowing a `terminal_reduce_sink` as the final
+// consumer, and `user_count >= 2` when `producer.allow_multi_consumer`).
 [[nodiscard]] bool CanFuseStageEdge(const FusionNodeDesc& producer,
                                     const FusionNodeDesc& consumer) noexcept;
 
 // Returns maximal vertically-fusible chains of length >= 2 over topologically
 // ordered pipeline nodes (each `nodes[i].producer < i` or `kNoProducer`).
 [[nodiscard]] std::vector<FusionSpan> PlanMaximalFusion(
+    std::span<const FusionNodeDesc> nodes);
+
+// A5 (L2): identifies shared producers (`user_count >= 2` or >= 2 eligible
+// direct consumers) that can co-execute multiple scalar / terminal-reduce
+// branches in a single tile-reading fan-out pass.
+[[nodiscard]] std::vector<FanoutGroup> PlanMultiConsumerFanout(
     std::span<const FusionNodeDesc> nodes);
 
 // S1: orders pure, error-free, G4-commutable AND conjuncts ascending by

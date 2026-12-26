@@ -62,7 +62,7 @@ Wave 10, resolving V4 layering debt).
   child) and its historical "Sort" rendering, so existing
   `dynamic_pointer_cast<SortPlan>` callers keep working. The only per-shape
   logical information is `SortMemoryPolicy{memory_budget_bytes,
-  merge_window_rows}`; `SortRowCapacity(policy)` turns the budget into a row
+  estimated_row_bytes}`; `SortRowCapacity(policy)` turns the budget into a row
   count and `MakeSortPlan(child, keys, estimated_rows, policy)` is the single
   place the choice is encoded. The single `sort` implementation rule (which
   absorbs former `sort_external_merge`) runs `PrepareSortShape` and
@@ -79,9 +79,8 @@ Wave 10, resolving V4 layering debt).
   unique by construction) plus its historical per-strategy rendering, so
   `dynamic_pointer_cast<AggregationPlan>` and the keyless scalar callers keep
   working. `AggregateMemoryPolicy` is the only per-shape logical information:
-  `AggregateGroupCapacity` turns the budget into groups and
-  `AggregateSpillPartitionCount` into partitions, which is what makes the
-  memory decision decidable from an estimate. The two shapes differ in the
+  `AggregateGroupCapacity` turns the budget into groups, which is what makes
+  the memory decision decidable from an estimate. The two shapes differ in the
   *order they promise*: `HashAggregatePlan` promises none (ordered consumers
   over an unordered input get a `Sort` enforcer), and `StreamAggregatePlan`
   promises the group-key order (ascending, NULLS first) under its input-order
@@ -94,7 +93,7 @@ Wave 10, resolving V4 layering debt).
   group-key order (`ChildDeliversGroupKeyOrder`). `HashAggregatePlan` prices
   its spill with `EstimateMemorySpillCost` (`O(N * log_F(N / M))` over
   `AggregateMemoryPolicy`, zero while estimated groups fit
-  `AggregateGroupCapacity()`) and exposes `SpillPartitionCount()`.
+  `AggregateGroupCapacity()`).
   Test: `./build/aggregate_shape_test`.
 - `cascades.{hpp,cpp}` — `Memo/Group/LogicalExpression/Pattern/Rule/RuleSet/
   SearchEngine/PhysicalProperties/ImplementationRule/BestPlan`. Groups are
@@ -219,7 +218,7 @@ Wave 10, resolving V4 layering debt).
   SARGable rewrites…) → Stage 1a RBO (`plan/optimizer.cpp`, 7 `PassManager`
   passes) → Stage 1b RBO (`plan/normalize/rbo_passes.cpp`, 17 `LogicalTree`
   passes, incl. `normalize_right_outer_join`) → `cascades::RuleSet::Default`
-  (15 logical CBO rules, incl. `cte_inline_consumer`, 2 pending Wave D single
+  (19 logical CBO rules, incl. `cte_inline_consumer`, 2 pending Wave D single
   Memo, 0 shadowed) → `implementation_rules.{hpp,cpp}`
   (`DefaultImplementationRules`, 26 physical registrations using multi-op
   `ImplementationRule::target_mask_`: single `scan` [Index/Bitmap/FullScan],
@@ -263,6 +262,32 @@ Wave 10, resolving V4 layering debt).
   `trust_not_null` enables `NOT NULL`-based simplifications only after
   outer-join null-supplying sides have `NOT NULL`/`PRIMARY KEY` cleared.
   Execution stays in `subquery_runtime`.
+- `matview_match.{hpp,cpp}` — Goldstein–Larson materialized-view matching
+  over the imported memo (`InjectMatViewAlternatives`): a fresh MV
+  (`plan_ir::MatViewCandidate`, built by `SqlEngine::PopulateMatViewCandidates`)
+  becomes a costed `kDerivedPlan` alternative, never a forced rewrite.
+  Grouped views are injected into `kAggregation` groups (compensating filter
+  plus rollup); SPJ views (no GROUP BY / aggregate; their plain column outputs
+  are listed in `group_by_cols`) into `kProjection` groups over a pure SPJ
+  subtree, recomputing the target list over the view's columns, and into
+  untagged multi-relation inner-join groups covering exactly the view's
+  tables, exposing every column those scans would emit
+  (`RuleContext::scan_projections`) as `alias.column`, so a query's extra
+  tables join above the view (back-join compensation; a view missing a needed
+  join key or column is not used). Single-relation groups are never replaced
+  (their scan filter can still grow, and a derived plan ignores group
+  filters). Every
+  query column must resolve to a view column of the identical type,
+  signedness, collation and NUMERIC parameters. MV residual containment is exact-expression match or `SargSet` containment
+  (query search arguments on the MV column's equi-join class ⊆ the MV range;
+  `=`/`<>`/`<`/`<=`/`>`/`>=`/`IN` over INT64/DATE/TIME/TIMESTAMP/DATETIME/
+  NUMERIC/BYTES/default-collation STRING). DOUBLE (NaN/-0.0), any explicit
+  collation, BOOL, JSON/VECTOR and coerced literals fail closed. `AVG(x)`
+  derives as `SUM(x) / CAST(NULLIF(COUNT(x), 0) AS <SUM type>)` (COUNT(*)
+  stands in for a NOT NULL `x`; a rollup re-aggregates SUM and COUNT first)
+  for NUMERIC and, without rollup, DOUBLE; AVG(INT64) never derives because
+  native AVG rounds the int128 total once. Test:
+  `./build/matview_test`.
 
 ## Normative doc
 

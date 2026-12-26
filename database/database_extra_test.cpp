@@ -55,6 +55,7 @@
 #include "common/memory_budget.hpp"
 #include "common/platform/process.hpp"
 #include "common/random_string.hpp"
+#include "common/scope_exit.hpp"
 #include "common/status_or.hpp"
 #include "common/test_util.hpp"
 #include "common/unwind_guard.hpp"
@@ -7202,6 +7203,735 @@ TEST_F(DatabaseExtraTest, CompactTableAtParachuteEntryCapDoesNotRecompact) {
     ASSIGN_OR_ASSERT_FAIL(Table, ctbl, db_->GetTable(ctx, c_name));
     EXPECT_EQ(ctbl.LayoutGeneration(), child_gen_after_first);
   }
+}
+
+TEST_F(DatabaseExtraTest,
+       ExpressionStatisticsTlesdef2PersistenceRenameAndDrop) {
+  const Schema sc(
+      "es_cat", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64),
+                 Column("s", ValueType::kVarChar)});
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_TRUE(db_->CreateTable(ctx, sc).HasValue());
+    ExtendedStatDefinition def;
+    def.stat_name = "st_expr_cat";
+    def.table_canonical = "es_cat";
+    def.expr_defs.push_back(ExpressionStatDef{
+        .expr_sql = "LOWER(s)",
+        .canonical_key = "F:lower(#2)",
+        .ref_cols = {"s"},
+    });
+    ASSERT_SUCCESS(db_->CreateExtendedStatistics(ctx, def, false));
+    // Duplicate expression stats rejected unless IF NOT EXISTS.
+    EXPECT_EQ(db_->CreateExtendedStatistics(ctx, def, false).GetCode(),
+              StatusCode::kAlreadyExists);
+    EXPECT_SUCCESS(db_->CreateExtendedStatistics(ctx, def, true));
+    // Mixed bare columns and expressions rejected.
+    ExtendedStatDefinition mixed = def;
+    mixed.stat_name = "st_mixed";
+    mixed.col_names = {"a", "b"};
+    EXPECT_EQ(db_->CreateExtendedStatistics(ctx, mixed, false).GetCode(),
+              StatusCode::kInvalidArgument);
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  // RENAME COLUMN rewrites ref_cols and expr_sql cleanly.
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_SUCCESS(db_->RenameColumn(ctx, "es_cat", "s", "s_renamed"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  // RENAME TABLE updates table_canonical cleanly.
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_SUCCESS(db_->RenameTable(ctx, "es_cat", "es_cat2"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  ASSERT_SUCCESS(
+      db_->WriteCheckpoint(/*allow_auto_compaction=*/false).GetStatus());
+  db_.reset();
+
+  // Reopen verifies TLESDEF2 durability across restart.
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, reopened,
+                        Database::Create(prefix_));
+  db_ = std::move(reopened);
+  {
+    TransactionContext ro = db_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(std::vector<ExtendedStatDefinition>, defs,
+                          db_->ListExtendedStatisticsForTable(ro, "es_cat2"));
+    ASSERT_EQ(defs.size(), 1U);
+    EXPECT_EQ(defs[0].stat_name, "st_expr_cat");
+    EXPECT_EQ(defs[0].table_canonical, "es_cat2");
+    ASSERT_EQ(defs[0].expr_defs.size(), 1U);
+    EXPECT_EQ(defs[0].expr_defs[0].expr_sql, "LOWER(s_renamed)");
+    EXPECT_EQ(defs[0].expr_defs[0].canonical_key, "F:lower(#2)");
+    EXPECT_EQ(defs[0].expr_defs[0].ref_cols,
+              (std::vector<std::string>{"s_renamed"}));
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+
+  // DROP STATISTICS removes definition cleanly.
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        std::string, affected,
+        db_->DropExtendedStatistics(ctx, "st_expr_cat", false));
+    EXPECT_EQ(affected, "es_cat2");
+    ASSIGN_OR_ASSERT_FAIL(std::vector<ExtendedStatDefinition>, defs,
+                          db_->ListExtendedStatisticsForTable(ctx, "es_cat2"));
+    EXPECT_TRUE(defs.empty());
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+}
+
+TEST_F(DatabaseExtraTest,
+       AutoAnalyzeWithoutExprCompilerPreservesPersistedExprStats) {
+  const Schema sc("es_no_comp", {Column("a", ValueType::kInt64),
+                                 Column("b", ValueType::kInt64)});
+  const Expression sum_expr = BinaryExpressionExp(
+      ColumnValueExp("a"), BinaryOperation::kAdd, ColumnValueExp("b"));
+  const auto canon = TableStatistics::CanonicalizeExpressionKey(sc, sum_expr);
+  ASSERT_TRUE(canon.has_value());
+
+  db_->SetExprStatCompiler(
+      [sum_expr](const Schema&, std::string_view) -> StatusOr<Expression> {
+        return sum_expr;
+      });
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_->CreateTable(ctx, sc));
+    for (int64_t i = 0; i < 300; ++i) {
+      const int64_t target = (i < 150) ? 100 : 200;
+      ASSERT_SUCCESS(
+          tbl.Insert(ctx.txn_, Row({Value(i), Value(target - i)})).GetStatus());
+    }
+    ExtendedStatDefinition def;
+    def.stat_name = "st_sum_nocomp";
+    def.table_canonical = "es_no_comp";
+    def.expr_defs.push_back(ExpressionStatDef{
+        .expr_sql = "a + b",
+        .canonical_key = *canon,
+        .ref_cols = {"a", "b"},
+        .compiled_expr = sum_expr,
+    });
+    ASSERT_SUCCESS(db_->CreateExtendedStatistics(ctx, def, false));
+    ASSERT_SUCCESS(db_->RefreshStatistics(ctx, "es_no_comp"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  ASSERT_SUCCESS(
+      db_->WriteCheckpoint(/*allow_auto_compaction=*/false).GetStatus());
+  db_.reset();
+
+  // Reopen without registering an expression compiler (non-SQL context).
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, reopened,
+                        Database::Create(prefix_));
+  db_ = std::move(reopened);
+  ASSERT_FALSE(db_->HasExprStatCompiler());
+
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_->GetTable(ctx, "es_no_comp"));
+    for (int64_t i = 300; i < 600; ++i) {
+      const int64_t target = (i < 450) ? 100 : 200;
+      ASSERT_SUCCESS(
+          tbl.Insert(ctx.txn_, Row({Value(i), Value(target - i)})).GetStatus());
+    }
+    db_->RecordTableDmlOnCommit(ctx, "es_no_comp", 300);
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  ASSERT_TRUE(db_->TableNeedsAutoAnalyze("es_no_comp"));
+
+  ASSERT_SUCCESS(db_->RunAutoAnalyzeTable("es_no_comp"));
+
+  {
+    TransactionContext ro = db_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, st,
+                          db_->GetStatistics(ro, "es_no_comp"));
+    EXPECT_EQ(st.Rows(), 600U);
+    ASSERT_NE(st.FindExpressionStats(sc, sum_expr), nullptr);
+    EXPECT_NEAR(
+        st.EstimateSelectivity(
+            sc, BinaryExpressionExp(sum_expr, BinaryOperation::kEquals,
+                                    ConstantValueExp(Value(int64_t{100})))),
+        0.5, 0.05);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+
+  // Explicit non-SQL RefreshStatistics must also keep persisted expression
+  // stats when no compiler is registered.
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_SUCCESS(db_->RefreshStatistics(ctx, "es_no_comp"));
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, st,
+                          db_->GetStatistics(ctx, "es_no_comp"));
+    ASSERT_NE(st.FindExpressionStats(sc, sum_expr), nullptr);
+    EXPECT_NEAR(
+        st.EstimateSelectivity(
+            sc, BinaryExpressionExp(sum_expr, BinaryOperation::kEquals,
+                                    ConstantValueExp(Value(int64_t{200})))),
+        0.5, 0.05);
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+}
+
+TEST_F(DatabaseExtraTest,
+       ThreadStatsCacheRefreshesPendingMutationsAfterWarmHit) {
+  const Schema sc_a("warm_a", {Column("a", ValueType::kInt64)});
+  const Schema sc_b("warm_b", {Column("b", ValueType::kInt64)});
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, ta, db_->CreateTable(ctx, sc_a));
+    ASSIGN_OR_ASSERT_FAIL(Table, tb, db_->CreateTable(ctx, sc_b));
+    for (int64_t i = 0; i < 200; ++i) {
+      ASSERT_SUCCESS(ta.Insert(ctx.txn_, Row({Value(i)})).GetStatus());
+      ASSERT_SUCCESS(tb.Insert(ctx.txn_, Row({Value(i)})).GetStatus());
+    }
+    ASSERT_SUCCESS(db_->RefreshStatistics(ctx, "warm_a"));
+    ASSERT_SUCCESS(db_->RefreshStatistics(ctx, "warm_b"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  // Warm the thread-local ThreadStatsCache for both tables.
+  std::shared_ptr<TableStatistics> before_b;
+  {
+    TransactionContext ro = db_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, sa,
+                          ro.GetStats("warm_a"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, sb,
+                          ro.GetStats("warm_b"));
+    EXPECT_EQ(sa->ModificationCount(), 0U);
+    EXPECT_EQ(sb->ModificationCount(), 0U);
+    before_b = sb;
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+
+  // Commit DML on warm_a without bumping SchemaEpoch or StatsPublishEpoch.
+  {
+    TransactionContext dml = db_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, ta, db_->GetTable(dml, "warm_a"));
+    ASSERT_SUCCESS(
+        ta.Insert(dml.txn_, Row({Value(int64_t{9999})})).GetStatus());
+    db_->RecordTableDmlOnCommit(dml, "warm_a", 10000);
+    ASSERT_SUCCESS(dml.PreCommit());
+  }
+
+  // On the same warm thread, warm_a must reflect the live committed mutation
+  // count while unrelated warm_b stays cached without copy/eviction.
+  {
+    TransactionContext ro = db_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, sa,
+                          ro.GetStats("warm_a"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, sb,
+                          ro.GetStats("warm_b"));
+    EXPECT_EQ(sa->ModificationCount(), 10000U);
+    EXPECT_EQ(sb->ModificationCount(), 0U);
+    EXPECT_EQ(sb.get(), before_b.get());
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+}
+
+TEST_F(DatabaseExtraTest,
+       SharedCeFeedbackPersistsAcrossReopenAndInvalidatesOnDmlAnalyzeDdl) {
+  const std::string path = "cefb_persist_" + RandomString(12);
+  page_id_t first_pid = 0;
+  uint64_t layout_epoch = 1;
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(path));
+    {
+      TransactionContext ctx = db->BeginContext();
+      const Schema sc("ce_t", {Column("id", ValueType::kInt64)});
+      ASSIGN_OR_ASSERT_FAIL(Table, t, db->CreateTable(ctx, sc));
+      ASSERT_SUCCESS(t.Insert(ctx.txn_, Row({Value(int64_t{1})})).GetStatus());
+      first_pid = t.FirstPageId();
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+    {
+      TransactionContext ro = db->BeginReadOnlyContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, t, db->GetTable(ro, "ce_t"));
+      layout_epoch = t.LayoutGeneration();
+      ASSERT_SUCCESS(ro.PreCommit());
+    }
+
+    Database::SharedCeFeedbackSnapshot snap;
+    snap.has_schema_epoch = true;
+    snap.schema_epoch = db->SchemaEpoch();
+    snap.table_metas.push_back(Database::SharedCeFeedbackTableMeta{
+        .table = "ce_t",
+        .first_pid = first_pid,
+        .layout_epoch = layout_epoch,
+        .stats_epoch = db->TableStatsEpoch("ce_t")});
+    snap.exact_entries.push_back(
+        Database::SharedCeFeedbackExactEntry{.plan_signature = 0x12345ULL,
+                                             .layout_generation = 0x99ULL,
+                                             .observed_rows = 42.0,
+                                             .estimated_rows = 5.0,
+                                             .sample_count = 2,
+                                             .tables = {"ce_t"}});
+    snap.template_entries.push_back(
+        Database::SharedCeFeedbackTemplateEntry{.plan_signature = 0x67890ULL,
+                                                .layout_generation = 0x99ULL,
+                                                .log_ratio_ema = 1.5,
+                                                .sample_count = 3,
+                                                .tables = {"ce_t"}});
+    db->MergeSharedCeFeedback(snap);
+    ASSERT_SUCCESS(
+        db->WriteCheckpoint(/*allow_auto_compaction=*/false).GetStatus());
+  }
+
+  // Reopen loads persisted CE feedback.
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(path));
+    const auto loaded = db->ExportSharedCeFeedback();
+    ASSERT_EQ(loaded.exact_entries.size(), 1U);
+    ASSERT_EQ(loaded.template_entries.size(), 1U);
+    EXPECT_DOUBLE_EQ(loaded.exact_entries[0].observed_rows, 42.0);
+    EXPECT_DOUBLE_EQ(loaded.template_entries[0].log_ratio_ema, 1.5);
+
+    // DML invalidates table feedback.
+    db->RecordTableDmlCommitted("ce_t", 1);
+    const auto after_dml = db->ExportSharedCeFeedback();
+    EXPECT_TRUE(after_dml.exact_entries.empty());
+    EXPECT_TRUE(after_dml.template_entries.empty());
+
+    // Re-seed then verify DDL BumpSchemaEpoch clears feedback.
+    Database::SharedCeFeedbackSnapshot snap2;
+    snap2.has_schema_epoch = true;
+    snap2.schema_epoch = db->SchemaEpoch();
+    snap2.table_metas.push_back(Database::SharedCeFeedbackTableMeta{
+        .table = "ce_t",
+        .first_pid = first_pid,
+        .layout_epoch = layout_epoch,
+        .stats_epoch = db->TableStatsEpoch("ce_t")});
+    snap2.exact_entries.push_back(
+        Database::SharedCeFeedbackExactEntry{.plan_signature = 0x54321ULL,
+                                             .layout_generation = 0x99ULL,
+                                             .observed_rows = 10.0,
+                                             .estimated_rows = 2.0,
+                                             .sample_count = 1,
+                                             .tables = {"ce_t"}});
+    db->MergeSharedCeFeedback(snap2);
+    ASSERT_EQ(db->ExportSharedCeFeedback().exact_entries.size(), 1U);
+    db->BumpSchemaEpoch();
+    EXPECT_TRUE(db->ExportSharedCeFeedback().exact_entries.empty());
+    db->DeleteAll();
+  }
+}
+
+TEST_F(DatabaseExtraTest, SharedCeFeedbackCorruptSidecarRecoveredOnOpen) {
+  const std::string path = "cefb_corrupt_" + RandomString(12);
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(path));
+    ASSERT_SUCCESS(
+        db->WriteCheckpoint(/*allow_auto_compaction=*/false).GetStatus());
+  }
+  const std::string cefb_path = path + ".db.cefb";
+  auto write_bytes = [&](std::string_view bytes) {
+    std::FILE* fp = std::fopen(cefb_path.c_str(), "wb");
+    ASSERT_NE(fp, nullptr);
+    if (!bytes.empty()) {
+      ASSERT_EQ(std::fwrite(bytes.data(), 1, bytes.size(), fp), bytes.size());
+    }
+    ASSERT_EQ(std::fclose(fp), 0);
+  };
+  std::string old_version_payload;
+  {
+    old_version_payload.append("TLCEFB01", 8);
+    Encoder enc(old_version_payload);
+    enc << uint32_t{0} << uint32_t{0} << uint32_t{0} << uint32_t{0};
+    const uint32_t crc =
+        Crc32C(old_version_payload.data(), old_version_payload.size());
+    enc << crc;
+    ASSERT_SUCCESS(enc.GetStatus());
+  }
+  std::string bad_crc_payload;
+  {
+    bad_crc_payload.append("TLCEFB01", 8);
+    Encoder enc(bad_crc_payload);
+    enc << uint32_t{2} << uint32_t{0} << uint32_t{0} << uint32_t{0}
+        << uint32_t{0xDEADBEEFU};
+    ASSERT_SUCCESS(enc.GetStatus());
+  }
+  const std::vector<std::pair<std::string, std::string>> cases = {
+      {"zero_byte", ""},
+      {"truncated", "TLCEFB01\x01\x00"},
+      {"bad_magic", "TLCEFB99corrupt_payload_bytes"},
+      {"bad_crc", bad_crc_payload},
+      {"old_version", old_version_payload},
+  };
+  for (const auto& [label, payload] : cases) {
+    SCOPED_TRACE(label);
+    write_bytes(payload);
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, reopened,
+                          Database::Create(path));
+    EXPECT_TRUE(reopened->ExportSharedCeFeedback().exact_entries.empty());
+    EXPECT_TRUE(reopened->ExportSharedCeFeedback().template_entries.empty());
+    EXPECT_FALSE(std::filesystem::exists(cefb_path));
+
+    write_bytes(payload);
+    EXPECT_EQ(reopened->LoadSharedCeFeedback().GetCode(), StatusCode::kCorrupt);
+    std::filesystem::remove(cefb_path);
+  }
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, clean,
+                        Database::Create(path));
+  clean->DeleteAll();
+}
+
+TEST_F(DatabaseExtraTest, SharedCeFeedbackRetainsMixedCaseTablesAcrossReopen) {
+  const std::string path = "cefb_mixed_case_" + RandomString(12);
+  page_id_t pid1 = 0;
+  page_id_t pid2 = 0;
+  uint64_t epoch1 = 1;
+  uint64_t epoch2 = 1;
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(path));
+    {
+      TransactionContext ctx = db->BeginContext();
+      const Schema s1("Orders1", {Column("id", ValueType::kInt64)});
+      const Schema s2("Orders2", {Column("id", ValueType::kInt64)});
+      ASSIGN_OR_ASSERT_FAIL(Table, t1, db->CreateTable(ctx, s1));
+      ASSIGN_OR_ASSERT_FAIL(Table, t2, db->CreateTable(ctx, s2));
+      ASSERT_SUCCESS(t1.Insert(ctx.txn_, Row({Value(int64_t{1})})).GetStatus());
+      ASSERT_SUCCESS(t2.Insert(ctx.txn_, Row({Value(int64_t{2})})).GetStatus());
+      pid1 = t1.FirstPageId();
+      pid2 = t2.FirstPageId();
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+    {
+      TransactionContext ro = db->BeginReadOnlyContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, t1, db->GetTable(ro, "Orders1"));
+      ASSIGN_OR_ASSERT_FAIL(Table, t2, db->GetTable(ro, "Orders2"));
+      epoch1 = t1.LayoutGeneration();
+      epoch2 = t2.LayoutGeneration();
+      ASSERT_SUCCESS(ro.PreCommit());
+    }
+
+    Database::SharedCeFeedbackSnapshot snap;
+    snap.has_schema_epoch = true;
+    snap.schema_epoch = db->SchemaEpoch();
+    snap.table_metas.push_back(Database::SharedCeFeedbackTableMeta{
+        .table = "Orders1",
+        .first_pid = pid1,
+        .layout_epoch = epoch1,
+        .stats_epoch = db->TableStatsEpoch("Orders1")});
+    snap.table_metas.push_back(Database::SharedCeFeedbackTableMeta{
+        .table = "Orders2",
+        .first_pid = pid2,
+        .layout_epoch = epoch2,
+        .stats_epoch = db->TableStatsEpoch("Orders2")});
+    snap.exact_entries.push_back(
+        Database::SharedCeFeedbackExactEntry{.plan_signature = 0xABCDEULL,
+                                             .layout_generation = 0x11ULL,
+                                             .observed_rows = 1994.0,
+                                             .estimated_rows = 198.0,
+                                             .sample_count = 2,
+                                             .tables = {"Orders1", "Orders2"}});
+    db->MergeSharedCeFeedback(snap);
+    ASSERT_SUCCESS(
+        db->WriteCheckpoint(/*allow_auto_compaction=*/false).GetStatus());
+  }
+
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, reopened,
+                        Database::Create(path));
+  const auto loaded = reopened->ExportSharedCeFeedback();
+  ASSERT_EQ(loaded.exact_entries.size(), 1U);
+  EXPECT_DOUBLE_EQ(loaded.exact_entries[0].observed_rows, 1994.0);
+  reopened->DeleteAll();
+}
+
+TEST_F(DatabaseExtraTest,
+       SharedCeFeedbackSurvivesRolledBackDmlAndDropsAfterAnalyzeCrash) {
+  const std::string path = "cefb_epoch_unify_" + RandomString(12);
+  page_id_t pid = 0;
+  uint64_t committed_epoch = 1;
+  int64_t analyzed_ms = 0;
+  std::string saved_cefb_bytes;
+  const std::string cefb_path = path + ".db.cefb";
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(path));
+    {
+      TransactionContext ctx = db->BeginContext();
+      const Schema sc("ep_t", {Column("id", ValueType::kInt64)});
+      ASSIGN_OR_ASSERT_FAIL(Table, t, db->CreateTable(ctx, sc));
+      ASSERT_SUCCESS(t.Insert(ctx.txn_, Row({Value(int64_t{1})})).GetStatus());
+      pid = t.FirstPageId();
+      ASSERT_SUCCESS(db->RefreshStatistics(ctx, "ep_t"));
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+    committed_epoch = db->TableLayoutEpoch(pid);
+    analyzed_ms = db->TablePersistedAnalyzedAtMs("ep_t");
+
+    // Rolled-back DML advances in-memory LayoutGeneration, not committed epoch.
+    {
+      TransactionContext rb = db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, t, db->GetTable(rb, "ep_t"));
+      const uint64_t gen_before = t.LayoutGeneration();
+      ASSERT_SUCCESS(t.Insert(rb.txn_, Row({Value(int64_t{2})})).GetStatus());
+      ASSERT_SUCCESS(rb.txn_.Abort());
+      EXPECT_GT(t.LayoutGeneration(), gen_before);
+    }
+    EXPECT_EQ(db->TableLayoutEpoch(pid), committed_epoch);
+
+    Database::SharedCeFeedbackSnapshot snap;
+    snap.has_schema_epoch = true;
+    snap.schema_epoch = db->SchemaEpoch();
+    snap.table_metas.push_back(Database::SharedCeFeedbackTableMeta{
+        .table = "ep_t",
+        .first_pid = pid,
+        .layout_epoch = committed_epoch,
+        .stats_epoch = db->TableStatsEpoch("ep_t"),
+        .analyzed_at_ms = analyzed_ms});
+    snap.template_entries.push_back(
+        Database::SharedCeFeedbackTemplateEntry{.plan_signature = 0x7777ULL,
+                                                .layout_generation = 0x22ULL,
+                                                .log_ratio_ema = 2.0,
+                                                .sample_count = 3,
+                                                .tables = {"ep_t"}});
+    db->MergeSharedCeFeedback(snap);
+    EXPECT_EQ(db->ExportSharedCeFeedback().template_entries.size(), 1U);
+    ASSERT_SUCCESS(
+        db->WriteCheckpoint(/*allow_auto_compaction=*/false).GetStatus());
+
+    // Capture pre-ANALYZE .cefb bytes to simulate a crash before sidecar flush.
+    std::ifstream ifs(cefb_path, std::ios::binary);
+    ASSERT_TRUE(ifs.good());
+    saved_cefb_bytes.assign((std::istreambuf_iterator<char>(ifs)),
+                            std::istreambuf_iterator<char>());
+    ASSERT_FALSE(saved_cefb_bytes.empty());
+
+    // Run ANALYZE, then restore old .cefb to simulate crash right after commit.
+    {
+      TransactionContext an = db->BeginContext();
+      ASSERT_SUCCESS(db->RefreshStatistics(an, "ep_t"));
+      ASSERT_SUCCESS(an.PreCommit());
+    }
+    EXPECT_NE(db->TablePersistedAnalyzedAtMs("ep_t"), analyzed_ms);
+    EXPECT_TRUE(db->ExportSharedCeFeedback().template_entries.empty());
+  }
+
+  // Simulate crash: stale pre-ANALYZE .cefb survived on disk.
+  {
+    std::FILE* fp = std::fopen(cefb_path.c_str(), "wb");
+    ASSERT_NE(fp, nullptr);
+    ASSERT_EQ(
+        std::fwrite(saved_cefb_bytes.data(), 1, saved_cefb_bytes.size(), fp),
+        saved_cefb_bytes.size());
+    ASSERT_EQ(std::fclose(fp), 0);
+  }
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, reopened,
+                        Database::Create(path));
+  EXPECT_TRUE(reopened->ExportSharedCeFeedback().template_entries.empty());
+  reopened->DeleteAll();
+}
+
+TEST_F(DatabaseExtraTest, CeFeedbackUniqueTempFilesCleanedByAllDatabasePaths) {
+  auto touch = [](const std::string& p, std::string_view data = "tmp") {
+    std::ofstream out(p, std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(out.good()) << p;
+    out.write(data.data(), static_cast<std::streamsize>(data.size()));
+    ASSERT_TRUE(out.good()) << p;
+  };
+  const std::filesystem::path dir =
+      std::filesystem::temp_directory_path() /
+      ("tinylamb_cefb_cleanup_w9_" + RandomString(12));
+  ASSERT_TRUE(std::filesystem::create_directories(dir));
+  const ScopeExit cleanup_dir([&] {
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+  });
+
+  // 1. Database::Create corrupt recovery removes unique
+  // .db.cefb.tmp.<pid>.<seq>.
+  {
+    const std::string base = (dir / "corrupt_rec").string();
+    {
+      ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                            Database::Create(base));
+      ASSERT_SUCCESS(
+          db->WriteCheckpoint(/*allow_auto_compaction=*/false).GetStatus());
+    }
+    const std::string cefb = base + ".db.cefb";
+    const std::string legacy_tmp = cefb + ".tmp";
+    const std::string uniq_tmp = cefb + ".tmp.12345.0";
+    const std::string other_tmp = (dir / "other.db.cefb.tmp.12345.0").string();
+    touch(cefb, "TLCEFB99bad");
+    touch(legacy_tmp);
+    touch(uniq_tmp);
+    touch(other_tmp);
+
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, reopened,
+                          Database::Create(base));
+
+    EXPECT_FALSE(std::filesystem::exists(cefb));
+    EXPECT_FALSE(std::filesystem::exists(legacy_tmp));
+    EXPECT_FALSE(std::filesystem::exists(uniq_tmp));
+    EXPECT_TRUE(std::filesystem::exists(other_tmp));
+    std::filesystem::remove(other_tmp);
+    EXPECT_SUCCESS(reopened->TryDeleteAll());
+  }
+
+  // 2. Database::TryDeleteAll removes both .db.cefb.tmp.* and .cefb.tmp.*.
+  {
+    const std::string base = (dir / "try_del").string();
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(base));
+    const std::string db_tmp = base + ".db.cefb.tmp.999.1";
+    const std::string bare_tmp = base + ".cefb.tmp.999.2";
+    const std::string bare_cefb = base + ".cefb";
+    touch(db_tmp);
+    touch(bare_tmp);
+    touch(bare_cefb);
+
+    EXPECT_SUCCESS(db->TryDeleteAll());
+
+    EXPECT_FALSE(std::filesystem::exists(db_tmp));
+    EXPECT_FALSE(std::filesystem::exists(bare_tmp));
+    EXPECT_FALSE(std::filesystem::exists(bare_cefb));
+  }
+
+  // 3. RemoveCompanionStorageFiles & RemoveCreatedDatabaseFiles cover both
+  // forms.
+  {
+    const std::string base = (dir / "reg_del").string();
+    const std::string db_tmp = base + ".db.cefb.tmp.42.7";
+    const std::string bare_tmp = base + ".cefb.tmp.42.8";
+    const std::string db_cefb = base + ".db.cefb";
+    touch(db_tmp);
+    touch(bare_tmp);
+    touch(db_cefb);
+    database_files::RegisterCreated(base);
+
+    Database::RemoveCreatedDatabaseFiles(
+        std::unordered_set<std::string>{prefix_});
+
+    EXPECT_FALSE(std::filesystem::exists(db_tmp));
+    EXPECT_FALSE(std::filesystem::exists(bare_tmp));
+    EXPECT_FALSE(std::filesystem::exists(db_cefb));
+
+    const std::string comp_tmp = base + ".db.cefb.tmp.77.0";
+    touch(comp_tmp);
+    EXPECT_TRUE(database_files::RemoveCompanionStorageFiles(base + ".db"));
+    EXPECT_FALSE(std::filesystem::exists(comp_tmp));
+  }
+
+  // 4. PersistSharedCeFeedback empty-sidecar removal cleans stale
+  // .tmp.<pid>.<seq>.
+  {
+    const std::string base = (dir / "empty_persist").string();
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(base));
+    page_id_t pid = 0;
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(
+          Table, t,
+          db->CreateTable(ctx,
+                          Schema("ep_t", {Column("id", ValueType::kInt64)})));
+      pid = t.FirstPageId();
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+    Database::SharedCeFeedbackSnapshot snap;
+    snap.has_schema_epoch = true;
+    snap.schema_epoch = db->SchemaEpoch();
+    snap.table_metas.push_back(Database::SharedCeFeedbackTableMeta{
+        .table = "ep_t",
+        .first_pid = pid,
+        .layout_epoch = db->TableLayoutEpoch(pid),
+        .stats_epoch = db->TableStatsEpoch("ep_t"),
+        .analyzed_at_ms = db->TablePersistedAnalyzedAtMs("ep_t")});
+    snap.template_entries.push_back(
+        Database::SharedCeFeedbackTemplateEntry{.plan_signature = 1,
+                                                .layout_generation = 1,
+                                                .log_ratio_ema = 1.0,
+                                                .sample_count = 1,
+                                                .tables = {"ep_t"}});
+    db->MergeSharedCeFeedback(snap);
+    ASSERT_EQ(db->ExportSharedCeFeedback().template_entries.size(), 1U);
+    db->ClearSharedCeFeedback();
+    const std::string uniq_tmp = base + ".db.cefb.tmp.555.3";
+    touch(uniq_tmp);
+
+    EXPECT_SUCCESS(db->PersistSharedCeFeedback());
+
+    EXPECT_FALSE(std::filesystem::exists(uniq_tmp));
+    EXPECT_SUCCESS(db->TryDeleteAll());
+  }
+}
+
+TEST_F(DatabaseExtraTest,
+       TablePendingMutationCountsAtomicUnderConcurrentAnalyze) {
+  db_->SetAutoAnalyzeEnabled(false);
+  const Schema sc("toctou_del", {Column("id", ValueType::kInt64,
+                                        Constraint(Constraint::kPrimaryKey)),
+                                 Column("v", ValueType::kInt64)});
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_->CreateTable(ctx, sc));
+    for (int64_t i = 0; i < 64; ++i) {
+      ASSERT_SUCCESS(
+          tbl.Insert(ctx.txn_, Row({Value(i), Value(i)})).GetStatus());
+    }
+    ASSERT_SUCCESS(db_->RefreshStatistics(ctx, "toctou_del"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  std::atomic<bool> stop{false};
+  std::atomic<uint64_t> torn_counts{0};
+  std::atomic<uint64_t> torn_stats{0};
+  std::atomic<uint64_t> torn_ctx_stats{0};
+  std::atomic<uint64_t> reads{0};
+
+  auto reader = [&] {
+    while (!stop.load(std::memory_order_acquire) ||
+           reads.load(std::memory_order_relaxed) < 2000) {
+      const CatalogReader::PendingMutationCounts c =
+          db_->TablePendingMutationCounts("toctou_del");
+      if (c.committed_mutations != c.committed_deleted_mutations) {
+        torn_counts.fetch_add(1, std::memory_order_relaxed);
+      }
+      TransactionContext ro = db_->BeginReadOnlyContext();
+      if (auto st = db_->GetStatistics(ro, "toctou_del"); st.HasValue()) {
+        if (st.Value().OorModificationCount() != 0U) {
+          torn_stats.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+      if (auto cst = ro.GetStats("toctou_del");
+          cst.HasValue() && cst.Value() != nullptr) {
+        if (cst.Value()->OorModificationCount() != 0U) {
+          torn_ctx_stats.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+      std::ignore = ro.PreCommit();
+      reads.fetch_add(1, std::memory_order_relaxed);
+    }
+  };
+
+  std::thread t1(reader);
+  std::thread t2(reader);
+  const ScopeExit join_readers([&] {
+    stop.store(true, std::memory_order_release);
+    if (t1.joinable()) t1.join();
+    if (t2.joinable()) t2.join();
+  });
+  for (int iter = 0; iter < 80; ++iter) {
+    db_->RecordTableDmlCommitted("toctou_del", 500, /*is_delete=*/true);
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_SUCCESS(db_->RefreshStatistics(ctx, "toctou_del"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  stop.store(true, std::memory_order_release);
+  t1.join();
+  t2.join();
+
+  EXPECT_EQ(torn_counts.load(), 0U);
+  EXPECT_EQ(torn_stats.load(), 0U);
+  EXPECT_EQ(torn_ctx_stats.load(), 0U);
+  EXPECT_GE(reads.load(), 2000U);
 }
 
 }  // namespace tinylamb

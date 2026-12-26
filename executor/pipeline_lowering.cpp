@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "common/memory_budget.hpp"
+#include "common/parallel_work.hpp"
 #include "common/platform/process.hpp"
 #include "common/scope_exit.hpp"
 #include "common/string_util.hpp"
@@ -49,10 +50,13 @@
 #include "executor/values.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
+#include "expression/case_expression.hpp"
 #include "expression/cast_expression.hpp"
 #include "expression/collation.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
+#include "expression/function_call_expression.hpp"
+#include "expression/in_expression.hpp"
 #include "expression/jit.hpp"
 #include "expression/parameter_slot.hpp"
 #include "expression/query_expression.hpp"
@@ -61,8 +65,10 @@
 #include "expression/scan_access.hpp"
 #include "expression/stage_opt.hpp"
 #include "expression/unary_expression.hpp"
+#include "plan/parallel_thresholds.hpp"
 #include "table/parachute.hpp"
 #include "table/table_statistics.hpp"
+#include "table/tlcs_file.hpp"
 #include "type/collation.hpp"
 
 namespace tinylamb {
@@ -1057,13 +1063,17 @@ class UniqueReduceOp final : public PipelineOperator {
             (at == AT::kSum || at == AT::kAvg) && !src.is_heterogeneous &&
             ((src.logical_type == VT::kNull || src.IsAllNull()) ||
              (src.logical_type == VT::kBytes &&
-              src.phys_type.kind == PhysTypeKind::kSlice16)) &&
-            (at == AT::kAvg
-                 ? (sc.Type() == VT::kDouble || sc.Type() == VT::kNull)
-                 : sc_signed_i64)) {
-          const VT out_vt = at == AT::kAvg ? VT::kDouble : VT::kInt64;
-          const PhysType out_pt = PhysType::FromLogical(out_vt, false);
+              src.phys_type.kind == PhysTypeKind::kSlice16))) {
+          const bool sc_dbl =
+              sc.Type() == VT::kDouble || sc.Type() == VT::kNull;
+          const bool sc_u64 = sc.Type() == VT::kInt64 && sc.IsUnsigned();
           if (src.logical_type == VT::kNull || src.IsAllNull()) {
+            const VT out_vt =
+                at == AT::kAvg
+                    ? (sc.Type() == VT::kNumeric ? VT::kNumeric : VT::kDouble)
+                    : (sc.Type() == VT::kNull ? VT::kInt64 : sc.Type());
+            const PhysType out_pt = PhysType::FromLogical(
+                out_vt, out_vt == VT::kInt64 && sc.IsUnsigned());
             ASSIGN_OR_RETURN(
                 TileColumnView, cv,
                 TileColumnView::MakeConstNull(out_vt, out_pt, n, arena));
@@ -1078,24 +1088,49 @@ class UniqueReduceOp final : public PipelineOperator {
             flat = flattened;
           }
           const auto* slices = flat.As<StringSlice>();
-          bool all_signed_i64 = slices != nullptr;
+          bool all_signed_i64 =
+              slices != nullptr && (at == AT::kAvg ? sc_dbl : sc_signed_i64);
+          bool all_uint64 = slices != nullptr && at == AT::kSum && sc_u64;
+          bool all_double = slices != nullptr && sc_dbl;
           uint32_t null_count = 0;
-          for (uint32_t r = 0; all_signed_i64 && r < n; ++r) {
+          for (uint32_t r = 0;
+               (all_signed_i64 || all_uint64 || all_double) && r < n; ++r) {
             if (flat.IsNullPhysical(r)) {
               ++null_count;
               continue;
             }
             PartialSumAvgHeader hdr;
-            if (!TryDecodePartialSumAvgHeader(slices[r].View(), &hdr) ||
-                !IsValidSignedInt64Partial(hdr)) {
-              all_signed_i64 = false;
+            if (!TryDecodePartialSumAvgHeader(slices[r].View(), &hdr)) {
+              all_signed_i64 = all_uint64 = all_double = false;
               break;
             }
             if (hdr.count == 0) {
               ++null_count;
+              continue;
+            }
+            if (!IsValidSignedInt64Partial(hdr)) {
+              all_signed_i64 = false;
+            }
+            if (!(hdr.flags == PartialSumAvgHeader::kFlagUint64 &&
+                  hdr.tail.empty() && hdr.int_total >= 0 &&
+                  hdr.int_total <= platform::Int128{UINT64_MAX} * hdr.count)) {
+              all_uint64 = false;
+            }
+            constexpr uint8_t kDblAllowed =
+                PartialSumAvgHeader::kFlagDouble |
+                PartialSumAvgHeader::kFlagInfiniteInput |
+                PartialSumAvgHeader::kFlagHasExact;
+            if (!((hdr.flags & ~kDblAllowed) == 0U &&
+                  (hdr.flags & PartialSumAvgHeader::kFlagHasExact) != 0U &&
+                  hdr.int_total == 0 && hdr.tail.size() >= 3U)) {
+              all_double = false;
             }
           }
-          if (all_signed_i64) {
+          if (all_signed_i64 || all_uint64 || all_double) {
+            const VT out_vt =
+                (all_double || at == AT::kAvg) ? VT::kDouble : VT::kInt64;
+            const bool out_uns = (!all_double && all_uint64 && !all_signed_i64);
+            const PhysType out_pt = PhysType::FromLogical(out_vt, out_uns);
             if (null_count == n) {
               ASSIGN_OR_RETURN(
                   TileColumnView, cv,
@@ -1110,25 +1145,48 @@ class UniqueReduceOp final : public PipelineOperator {
                 TileColumnWriter::BeginFlat(arena, out_vt, out_pt, n,
                                             null_count > 0, opts));
             uint64_t* bm = w.NullBitmap();
-            if (at == AT::kAvg) {
-              double* dst = w.DataAs<double>();
-              for (uint32_t r = 0; r < n; ++r) {
-                if (flat.IsNullPhysical(r)) {
-                  tile_detail::SetNullBit(bm, r);
-                  dst[r] = 0.0;
-                  continue;
+            bool fallback_needed = false;
+            if (all_signed_i64) {
+              if (at == AT::kAvg) {
+                double* dst = w.DataAs<double>();
+                for (uint32_t r = 0; r < n; ++r) {
+                  if (flat.IsNullPhysical(r)) {
+                    tile_detail::SetNullBit(bm, r);
+                    dst[r] = 0.0;
+                    continue;
+                  }
+                  PartialSumAvgHeader hdr;
+                  (void)TryDecodePartialSumAvgHeader(slices[r].View(), &hdr);
+                  if (hdr.count == 0) {
+                    tile_detail::SetNullBit(bm, r);
+                    dst[r] = 0.0;
+                  } else {
+                    dst[r] = relational_detail::FinalizeInt128Avg(hdr.int_total,
+                                                                  hdr.count);
+                  }
                 }
-                PartialSumAvgHeader hdr;
-                (void)TryDecodePartialSumAvgHeader(slices[r].View(), &hdr);
-                if (hdr.count == 0) {
-                  tile_detail::SetNullBit(bm, r);
-                  dst[r] = 0.0;
-                } else {
-                  dst[r] = relational_detail::FinalizeInt128Avg(hdr.int_total,
-                                                                hdr.count);
+              } else {
+                int64_t* dst = w.DataAs<int64_t>();
+                for (uint32_t r = 0; r < n; ++r) {
+                  if (flat.IsNullPhysical(r)) {
+                    tile_detail::SetNullBit(bm, r);
+                    dst[r] = 0;
+                    continue;
+                  }
+                  PartialSumAvgHeader hdr;
+                  (void)TryDecodePartialSumAvgHeader(slices[r].View(), &hdr);
+                  if (hdr.count == 0) {
+                    tile_detail::SetNullBit(bm, r);
+                    dst[r] = 0;
+                  } else {
+                    ASSIGN_OR_RETURN(
+                        Value, fin,
+                        relational_detail::FinalizeInt64Sum(hdr.int_total));
+                    dst[r] = fin.value.int_value;
+                  }
                 }
               }
-            } else {
+            } else if (all_uint64) {
               int64_t* dst = w.DataAs<int64_t>();
               for (uint32_t r = 0; r < n; ++r) {
                 if (flat.IsNullPhysical(r)) {
@@ -1142,16 +1200,60 @@ class UniqueReduceOp final : public PipelineOperator {
                   tile_detail::SetNullBit(bm, r);
                   dst[r] = 0;
                 } else {
-                  ASSIGN_OR_RETURN(
-                      Value, fin,
-                      relational_detail::FinalizeInt64Sum(hdr.int_total));
-                  dst[r] = fin.value.int_value;
+                  if (hdr.int_total > platform::Int128{UINT64_MAX}) {
+                    return StatusError(SC::kIsInfinity,
+                                       "uint64 overflow in SUM");
+                  }
+                  dst[r] = static_cast<int64_t>(
+                      static_cast<uint64_t>(hdr.int_total));
+                }
+              }
+            } else {
+              double* dst = w.DataAs<double>();
+              ExactF64Sum ex;
+              for (uint32_t r = 0; r < n; ++r) {
+                if (flat.IsNullPhysical(r)) {
+                  tile_detail::SetNullBit(bm, r);
+                  dst[r] = 0.0;
+                  continue;
+                }
+                PartialSumAvgHeader hdr;
+                (void)TryDecodePartialSumAvgHeader(slices[r].View(), &hdr);
+                if (hdr.count == 0) {
+                  tile_detail::SetNullBit(bm, r);
+                  dst[r] = 0.0;
+                  continue;
+                }
+                std::string_view rem = hdr.tail;
+                try {
+                  if (!ex.Read(&rem) || !rem.empty()) {
+                    fallback_needed = true;
+                    break;
+                  }
+                } catch (const std::bad_alloc&) {
+                  return Status::kMemoryLimitExceeded;
+                }
+                const double sum = ex.Round();
+                if (at == AT::kAvg) {
+                  dst[r] = sum / static_cast<double>(hdr.count);
+                } else {
+                  const bool inf_in =
+                      (hdr.flags & PartialSumAvgHeader::kFlagInfiniteInput) !=
+                          0U ||
+                      ex.InfiniteInput();
+                  if (!inf_in && std::isinf(sum)) {
+                    return StatusError(SC::kIsInfinity,
+                                       "SUM overflow: result is infinite");
+                  }
+                  dst[r] = sum;
                 }
               }
             }
-            ASSIGN_OR_RETURN(TileColumnView, cv, w.Commit(n, null_count));
-            cols.push_back(cv);
-            continue;
+            if (!fallback_needed) {
+              ASSIGN_OR_RETURN(TileColumnView, cv, w.Commit(n, null_count));
+              cols.push_back(cv);
+              continue;
+            }
           }
         }
       }
@@ -1512,9 +1614,28 @@ bool MarkColumnIsNullAware(const LambOp& ins) noexcept {
          !ins.schema.GetColumn(ins.schema.ColumnCount() - 1).IsNotNull();
 }
 
+bool IsCompositeJoinKeySlot(const Schema& sc, slot_t slot) noexcept {
+  if (slot >= sc.ColumnCount()) return false;
+  const ValueType vt = sc.GetColumn(slot).Type();
+  return vt == ValueType::kArray || vt == ValueType::kStruct;
+}
+
 // Mirrors ooc_hash_join_sink.cpp ValidateMarkSingleSpec so unsupported 3VL
-// mark key shapes fall back to OocLazyCrossJoinSource instead of failing.
+// mark / null-aware anti key shapes (including ARRAY/STRUCT single plain keys,
+// where `probe = build` can be FALSE or UNKNOWN per-pair) fall back to
+// OocLazyCrossJoinSource instead of failing.
 bool CanHashMarkNullAware(const OocHashJoinSpec& spec) noexcept {
+  const auto has_composite_key0 = [&]() noexcept {
+    return (!spec.left_cols.empty() &&
+            IsCompositeJoinKeySlot(spec.left_schema, spec.left_cols[0])) ||
+           (!spec.right_cols.empty() &&
+            IsCompositeJoinKeySlot(spec.right_schema, spec.right_cols[0]));
+  };
+  if (spec.kind == JK::kNullAwareAnti) {
+    const bool safe0 = !spec.key_null_safe.empty() && spec.key_null_safe[0];
+    return spec.left_cols.size() == 1 && !safe0 && !spec.residual_predicate &&
+           !spec.build_left && !has_composite_key0();
+  }
   if (!spec.mark_null_aware) return true;
   if (spec.kind != JK::kMark) return false;
   const size_t keys = spec.left_cols.size();
@@ -1523,8 +1644,9 @@ bool CanHashMarkNullAware(const OocHashJoinSpec& spec) noexcept {
   };
   bool all_safe = keys > 0;
   for (size_t i = 0; i < keys; ++i) all_safe = all_safe && safe(i);
-  const bool single_plain_key =
-      keys == 1 && !safe(0) && !spec.residual_predicate;
+  const bool single_plain_key = keys == 1 && !safe(0) &&
+                                !spec.residual_predicate &&
+                                !has_composite_key0();
   return all_safe || single_plain_key;
 }
 
@@ -2333,7 +2455,8 @@ OocScanFallbackFactory MakeFullScanFallbackFactory(
 OocHashJoinSpec BuildRightTableHashSpec(
     const vector<slot_t>& lkeys, const vector<slot_t>& rkeys,
     const Schema& left_schema, const Schema& right_schema, JoinKind kind,
-    const vector<bool>& key_null_safe, const Expression& residual) {
+    const vector<bool>& key_null_safe, const Expression& residual,
+    bool preserve_probe_order = false) {
   OocHashJoinSpec spec;
   spec.left_cols = lkeys;
   spec.right_cols = rkeys;
@@ -2344,6 +2467,7 @@ OocHashJoinSpec BuildRightTableHashSpec(
   spec.residual_predicate = residual;
   spec.residual_schema = left_schema + right_schema;
   spec.build_left = false;
+  spec.preserve_probe_order = preserve_probe_order;
   return spec;
 }
 
@@ -2432,42 +2556,158 @@ StatusOr<Executor> OpenVectorScan(const HighScan& scan, const string& label,
       label, schema, std::move(search_rows), std::move(search_charge)));
 }
 
-}  // namespace
+// Minimum estimated rows for pushing a simple row filter into a heap-only
+// ParallelTableScanSource (one vector batch; below one batch a standalone
+// FilterOp adds negligible overhead unless columnar/Parachute pushdown
+// applies).
+constexpr size_t kRowFilterPushdownMinHeapRows = kDefaultVectorSize;
+// Predicates up to this AST node count compile cheaply in worker-filter setup;
+// larger predicates (e.g. wide multi-branch OR-of-ANDs) require proportionally
+// more scan rows to amortize CompileScanFilter + BatchExpression::Bind / JIT
+// compilation on single-block scans.
+constexpr size_t kSimpleWorkerFilterMaxOps = 24;
+constexpr size_t kWorkerFilterMinRowsPerComplexOp = 128;
 
-VectorSearchStrategy ChooseVectorSearchStrategy(const Table& table,
-                                                const TableStatistics* stats,
-                                                const std::string& index_name,
-                                                const Expression& pushed_where,
-                                                size_t top_k,
-                                                size_t ef_search) {
-  if (!pushed_where || top_k == 0) {
-    return VectorSearchStrategy::kPostFilter;
+size_t CountPredicateOps(const Expression& expr, size_t cap = 256) noexcept {
+  if (!expr || cap == 0) {
+    return 0;
   }
-  const VectorIndexEntry* entry = table.FindVectorIndex(index_name);
-  const size_t base_ef =
-      entry != nullptr ? static_cast<size_t>(entry->params.ef_search) : 32;
-  const size_t eff_ef = std::max({top_k, ef_search, base_ef});
-  if (stats == nullptr || !stats->IsMeasured() || stats->Rows() == 0) {
-    return VectorSearchStrategy::kPostFilter;
+  size_t count = 0;
+  const ExpressionBase* stack[64];
+  size_t sp = 0;
+  stack[sp++] = expr.get();
+  while (sp > 0 && count < cap) {
+    const ExpressionBase* cur = stack[--sp];
+    if (cur == nullptr) {
+      continue;
+    }
+    ++count;
+    auto push = [&](const Expression& child) {
+      if (child && sp < std::size(stack)) {
+        stack[sp++] = child.get();
+      }
+    };
+    switch (cur->Type()) {
+      case TypeTag::kBinaryExp: {
+        const auto& b = cur->AsBinaryExpression();
+        push(b.Right());
+        push(b.Left());
+        break;
+      }
+      case TypeTag::kUnaryExp:
+        push(cur->AsUnaryExpression().Child());
+        break;
+      case TypeTag::kCastExp:
+        push(cur->AsCastExpression().Child());
+        break;
+      case TypeTag::kInExp: {
+        const auto& in = cur->AsInExpression();
+        push(in.child_);
+        count = std::min(cap, count + in.list_.size());
+        break;
+      }
+      case TypeTag::kCaseExp: {
+        const auto& c = cur->AsCaseExpression();
+        for (const auto& [cond, res] : c.when_clauses_) {
+          push(cond);
+          push(res);
+        }
+        push(c.else_clause_);
+        break;
+      }
+      case TypeTag::kFunctionCallExp: {
+        for (const Expression& arg : cur->AsFunctionCallExpression().Args()) {
+          push(arg);
+        }
+        break;
+      }
+      default:
+        break;
+    }
   }
-  const double n = static_cast<double>(stats->Rows());
-  const double sel = std::clamp(
-      stats->EstimateSelectivity(table.GetSchema(), pushed_where), 0.0, 1.0);
-  const double est_matches = n * sel;
-  // Post-filter HNSW collapses recall when expected matches inside the
-  // candidate pool are scarce.
-  if (static_cast<double>(eff_ef) * sel < static_cast<double>(top_k) * 2.0) {
-    return VectorSearchStrategy::kPreFilter;
-  }
-  const double d_cost = 1.0 + cost_model::kDefaultWeights.expr_eval_unit * 8.0;
-  const double post_cost =
-      std::max(1.0, std::log2(std::max(2.0, n))) * static_cast<double>(eff_ef) *
-      (d_cost + cost_model::kDefaultWeights.random_heap_fetch * 0.25);
-  const double pre_cost =
-      n * cost_model::kDefaultWeights.seq_row_scan + est_matches * d_cost;
-  return pre_cost <= post_cost ? VectorSearchStrategy::kPreFilter
-                               : VectorSearchStrategy::kPostFilter;
+  return count;
 }
+
+bool HasDownstreamParachuteJoin(std::span<const LambOp> code, size_t start_id) {
+  const bool any_parachute_scan = rg::any_of(code, [](const LambOp& op) {
+    if (op.op != HighOp::kScan || !op.Scan() || op.Scan()->table == nullptr) {
+      return false;
+    }
+    const auto tlcs = op.Scan()->table->GetBackingTlcsStore();
+    return tlcs != nullptr && tlcs->HasAuxSection(TlcsFile::kAuxTagParachute);
+  });
+  if (!any_parachute_scan) {
+    return false;
+  }
+  std::vector<size_t> queue{start_id};
+  std::vector<uint8_t> visited(code.size(), 0);
+  if (start_id < visited.size()) {
+    visited[start_id] = 1;
+  }
+  for (size_t qi = 0; qi < queue.size(); ++qi) {
+    const size_t cur = queue[qi];
+    for (size_t ui = cur + 1; ui < code.size(); ++ui) {
+      if (visited[ui] != 0) {
+        continue;
+      }
+      const bool uses_cur = rg::any_of(code[ui].inputs, [&](const auto& edge) {
+        return edge.producer == cur;
+      });
+      if (!uses_cur) {
+        continue;
+      }
+      if (code[ui].op == HighOp::kJoin) {
+        return true;
+      }
+      if (code[ui].op == HighOp::kAlias || code[ui].op == HighOp::kFilter ||
+          code[ui].op == HighOp::kMap) {
+        visited[ui] = 1;
+        queue.push_back(ui);
+      }
+    }
+  }
+  return false;
+}
+
+// Unified scan row-filter pushdown decision (decoupled from ExplainAsParallel's
+// `kParallelScanMinRows = 8,192` multi-worker threshold):
+// - Always push on parallel scans (`>= kParallelScanMinRows`)
+// - Push on persistent TLCS-backed scans that span multiple blocks or at least
+//   one full batch (`>= kRowFilterPushdownMinHeapRows`) so ZoneMap block
+//   pruning unlocks below 8,192 rows and on stale/missing planner stats without
+//   rewriting tiny 1-block ANALYZE'd tables into ParallelScan worker-filter
+// - Always push on scans feeding a join in a Parachute-enabled query (unlocks
+//   Parachute FK parent-filter extraction via `RowFilterConjuncts()` on small
+//   dimension tables without changing EXPLAIN on non-Parachute small heap
+//   joins)
+// - Push on multi-batch heap/LSTable scans (`>= kRowFilterPushdownMinHeapRows`)
+bool ShouldPushWorkerScanFilter(const ParallelTableScanSource& ptss,
+                                const HighProgram& high, size_t filter_id,
+                                size_t input_id, const Expression& predicate) {
+  const auto code = high.Instructions();
+  if (HasDownstreamParachuteJoin(code, filter_id)) {
+    return true;
+  }
+  const auto& card = high.Cardinality(input_id);
+  size_t eff_rows = card.rows.value_or(card.access_rows.value_or(0));
+  bool multi_block_tlcs = false;
+  if (const Table* tbl = ptss.TablePtr(); tbl != nullptr) {
+    if (const auto tlcs = tbl->GetBackingTlcsStore(); tlcs != nullptr) {
+      multi_block_tlcs = tlcs->BlockCount() > 1;
+      eff_rows = std::max(eff_rows, static_cast<size_t>(tlcs->TotalRows()));
+    }
+  }
+  if (multi_block_tlcs) {
+    return true;
+  }
+  const size_t pred_ops = CountPredicateOps(predicate);
+  if (pred_ops > kSimpleWorkerFilterMaxOps) {
+    return eff_rows >= pred_ops * kWorkerFilterMinRowsPerComplexOp;
+  }
+  return ptss.ExplainAsParallel() || eff_rows >= kRowFilterPushdownMinHeapRows;
+}
+
+}  // namespace
 
 Status LowerCtx::BindInputColumns(const HighInput& input, LoweredStream& stream,
                                   vector<size_t>& layout,
@@ -3297,6 +3537,91 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
     // body may still read the activation, so its predicate must stay live.
     const bool late = graph->state_plan && ContainsParameterSlot(ins.predicate);
     if (!enforced && ins.predicate && !late) {
+      // R16: push a simple scalar post-aggregate filter (HAVING) into an
+      // immediate single-user OocGroupAggSink so CompactState::Finalize prunes
+      // non-matching groups before EmitChunkForGids (keeping FilterOp in place
+      // for SelectionStats and any residual conjuncts).
+      if (out->operators.empty() && out->source != nullptr &&
+          !ins.inputs.empty()) {
+        const size_t prod_id = ins.inputs.front().producer;
+        auto* deferred = Dyn<DeferredPipelineSource>(out->source.get());
+        if (deferred != nullptr && deferred->UpstreamStageId().has_value() &&
+            prod_id < code.size() && code[prod_id].op == HighOp::kReduce &&
+            !code[prod_id].shared_cte) {
+          size_t prod_users = (high.Output().producer == prod_id) ? 1 : 0;
+          for (const auto& op : code) {
+            for (const auto& edge : op.inputs) {
+              if (edge.producer == prod_id) ++prod_users;
+            }
+          }
+          const size_t up_stage = *deferred->UpstreamStageId();
+          bool in_chain = false;
+          if (lower.chain_stages != nullptr) {
+            for (const auto& cs : *lower.chain_stages) {
+              if (cs.stage_id == up_stage) {
+                in_chain = true;
+                break;
+              }
+            }
+          }
+          if (prod_users == 1 && !in_chain && up_stage < graph->stages.size()) {
+            if (auto agg = std::dynamic_pointer_cast<OocGroupAggSink>(
+                    graph->stages[up_stage].sink);
+                agg != nullptr && !agg->HavingPredicate() &&
+                !agg->GetTopKHint().has_value() &&
+                !agg->OutputLimit().has_value() &&
+                agg->OutputSchema().ColumnCount() ==
+                    out->schema.ColumnCount() &&
+                [&] {
+                  for (size_t i = 0; i < out->schema.ColumnCount(); ++i) {
+                    if (agg->OutputSchema().GetColumn(i).Name() !=
+                        out->schema.GetColumn(i).Name()) {
+                      return false;
+                    }
+                  }
+                  return true;
+                }() &&
+                !ContainsVolatileCall(ins.predicate) &&
+                SafeToReduceEvaluationCountWithSchema(ins.predicate,
+                                                      agg->OutputSchema())) {
+              const auto conjs = SplitConjuncts(ins.predicate);
+              bool has_scalar_bound = false;
+              for (const Expression& c : conjs) {
+                if (!c || c->Type() != TT::kBinaryExp) continue;
+                const auto& b = c->AsBinaryExpression();
+                const auto op = b.Op();
+                const bool cmp = op == BinaryOperation::kEquals ||
+                                 op == BinaryOperation::kNotEquals ||
+                                 op == BinaryOperation::kLessThan ||
+                                 op == BinaryOperation::kLessThanEquals ||
+                                 op == BinaryOperation::kGreaterThan ||
+                                 op == BinaryOperation::kGreaterThanEquals;
+                if (!cmp || !b.Left() || !b.Right()) continue;
+                const bool normal = b.Left()->Type() == TT::kColumnValue &&
+                                    b.Right()->Type() == TT::kConstantValue;
+                const bool flipped = b.Left()->Type() == TT::kConstantValue &&
+                                     b.Right()->Type() == TT::kColumnValue;
+                if (!normal && !flipped) continue;
+                const Value& v = (flipped ? b.Left() : b.Right())
+                                     ->AsConstantValue()
+                                     .GetValue();
+                if (!v.IsNull() && !v.IsUnsigned() &&
+                    (v.type == VT::kInt64 || v.type == VT::kDouble ||
+                     v.type == VT::kDate || v.type == VT::kTime)) {
+                  has_scalar_bound = true;
+                  break;
+                }
+              }
+              if (has_scalar_bound) {
+                ConfigureState(*graph, agg,
+                               [pred = ins.predicate](OocGroupAggSink& state) {
+                                 state.SetHavingPredicate(pred);
+                               });
+              }
+            }
+          }
+        }
+      }
       const bool only_renames = rg::all_of(out->operators, [](const auto& op) {
         return Dyn<const RenameOp>(op.get()) != nullptr;
       });
@@ -3405,7 +3730,10 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
           enforced = idx->EnforcesIntegerPredicate(ins.predicate);
         }
       } else if (auto* ptss = Dyn<ParallelTableScanSource>(out->source.get());
-                 ptss != nullptr && ptss->ExplainAsParallel() &&
+                 ptss != nullptr &&
+                 ShouldPushWorkerScanFilter(*ptss, high, id,
+                                            ins.inputs.front().producer,
+                                            ins.predicate) &&
                  !EnvOff("TINYLAMB_DISABLE_WORKER_SCAN_FILTER") &&
                  !ContainsQuery(ins.predicate) && StageEvalEnabled()) {
         // Only LambEditor can prove a redundant filter. An existing worker
@@ -3714,7 +4042,9 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
     ASSIGN_OR_RETURN(vector<KeySpec>, keys,
                      ToSortKeySpecs(ins.OrderKeys(), output_slots));
     const auto& top = *ins.TopN();
-    const char* label = top.with_ties ? "TopNWithTies" : "TopN";
+    const string label = !ins.label.empty()
+                             ? ins.label
+                             : (top.with_ties ? "TopNWithTies" : "TopN");
     auto* scan = Dyn<ParallelTableScanSource>(out->source.get());
     std::shared_ptr<SharedTopKFence> top_k_fence;
     slot_t lead_slot = 0;
@@ -3773,6 +4103,94 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
       const auto& lead = ins.OrderKeys().front();
       scan->SetTopKFence(top_k_fence, lead_slot, lead.ascending,
                          lead.nulls_first.value_or(lead.ascending), lead_type);
+    } else if (out->operators.empty() && out->source != nullptr &&
+               !ins.inputs.empty() && !top.with_ties &&
+               top.offset <= std::numeric_limits<size_t>::max() - top.limit &&
+               top.limit + top.offset <= 16384 && !sink->Keys().empty()) {
+      const size_t prod_id = ins.inputs.front().producer;
+      auto* deferred = Dyn<DeferredPipelineSource>(out->source.get());
+      if (deferred != nullptr && deferred->UpstreamStageId().has_value() &&
+          prod_id < code.size() && !code[prod_id].shared_cte) {
+        size_t prod_users = (high.Output().producer == prod_id) ? 1 : 0;
+        for (const auto& op : code) {
+          for (const auto& edge : op.inputs) {
+            if (edge.producer == prod_id) ++prod_users;
+          }
+        }
+        const size_t up_stage = *deferred->UpstreamStageId();
+        bool in_chain = false;
+        if (lower.chain_stages != nullptr) {
+          for (const auto& cs : *lower.chain_stages) {
+            if (cs.stage_id == up_stage) {
+              in_chain = true;
+              break;
+            }
+          }
+        }
+        if (prod_users == 1 && !in_chain && up_stage < graph->stages.size()) {
+          auto binding =
+              std::static_pointer_cast<DeferredPipelineSource>(out->source);
+          if (auto agg = std::dynamic_pointer_cast<OocGroupAggSink>(
+                  graph->stages[up_stage].sink)) {
+            if (graph->state_plan) {
+              graph->state_plan->Add(
+                  [agg, sink, binding](PipelineSlots& slots) {
+                    auto l_agg = slots.Get(agg);
+                    auto l_sink = slots.Get(sink);
+                    auto l_bind = slots.Get(binding);
+                    if (l_agg && l_sink) {
+                      l_agg->SetDirectTopNConsumer(std::move(l_sink),
+                                                   std::move(l_bind));
+                    }
+                  });
+            }
+            agg->SetDirectTopNConsumer(sink, binding);
+          } else if (auto dist = std::dynamic_pointer_cast<OocDistinctSink>(
+                         graph->stages[up_stage].sink);
+                     dist != nullptr && dist->UsingGroupAgg()) {
+            std::vector<HighTopKHint::Key> hint_keys;
+            hint_keys.reserve(sink->Keys().size());
+            bool all_direct = true;
+            for (const KeySpec& k : sink->Keys()) {
+              std::optional<size_t> slot = k.column_slot;
+              if (!slot.has_value() && k.expression &&
+                  k.expression->Type() == TypeTag::kColumnValue) {
+                if (const int off = out->schema.Offset(
+                        k.expression->AsColumnValue().GetColumnName());
+                    off >= 0) {
+                  slot = static_cast<size_t>(off);
+                }
+              }
+              if (!slot.has_value() || *slot >= out->schema.ColumnCount()) {
+                all_direct = false;
+                break;
+              }
+              hint_keys.push_back(
+                  {.agg_output_slot = *slot,
+                   .ascending = k.ascending,
+                   .nulls_first = k.nulls_first.value_or(k.ascending),
+                   .collation = k.collation});
+            }
+            if (all_direct) {
+              const size_t keep = top.limit + top.offset;
+              if (graph->state_plan) {
+                graph->state_plan->Add([dist, sink, hint_keys, keep,
+                                        binding](PipelineSlots& slots) {
+                  auto l_dist = slots.Get(dist);
+                  auto l_sink = slots.Get(sink);
+                  auto l_bind = slots.Get(binding);
+                  if (l_dist && l_sink) {
+                    l_dist->SetDirectTopNConsumer(std::move(l_sink), hint_keys,
+                                                  keep, std::move(l_bind));
+                  }
+                });
+              }
+              dist->SetDirectTopNConsumer(sink, std::move(hint_keys), keep,
+                                          binding);
+            }
+          }
+        }
+      }
     }
     return HighLowering::BreakWithSink(graph, out, std::move(sink), label,
                                        out->schema, false, ins.Completion(id));
@@ -4468,6 +4886,7 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
                             (!second_range_col.has_value() ||
                              *second_range_col < pw);
                         if (!jc.finalized && !jspec.build_left &&
+                            !jspec.preserve_probe_order &&
                             jspec.kind == JK::kInner && !jc.any_null_safe &&
                             !jspec.residual_predicate && !jc.tuple_residual &&
                             !jspec.repeat.has_value() &&
@@ -4498,11 +4917,15 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
                             ? MakeWrappedExplain(header, lsrc, lops)
                             : MakeWrappedExplain(header, explain_lsrc,
                                                  explain_lops);
+                    const bool preserve_left_order =
+                        dhj_state == nullptr &&
+                        (kind == JK::kInner || kind == JK::kLeftOuter ||
+                         kind == JK::kSemi || kind == JK::kAnti);
                     SrcPtr lookup_src = make_shared<LazyAdaptedPipelineSource>(
                         [lkeys, rkeys, kind, key_null_safe, eff_left_schema,
                          probe_left, rtbl, ridx, probe_right, seek,
                          second_range_col, lookup_residual, lsrc, lops,
-                         residual](
+                         residual, preserve_left_order](
                             PipelineContext* pctx) -> StatusOr<Executor> {
                           auto guard = pctx->txn->txn_.AcquireIndexReadGuard(
                               ridx->Root());
@@ -4514,7 +4937,7 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
                                 BuildRightTableHashSpec(
                                     lkeys, rkeys, eff_left_schema,
                                     rtbl->GetSchema(), kind, key_null_safe,
-                                    residual));
+                                    residual, preserve_left_order));
                             auto build_sink = make_shared<OocHashBuildSink>(
                                 join_ctx, "HashBuild");
                             RETURN_IF_FAIL(build_sink->Init(pctx, 1));
@@ -4568,9 +4991,16 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
         }
       }
       if (ok_keys && !lkeys.empty()) {
+        const bool preserve_left_order =
+            prod->index != nullptr && prod->lookup.has_value() &&
+            !prod->nested_loop && !any_ns &&
+            (ins.Join()->kind == JK::kInner ||
+             ins.Join()->kind == JK::kLeftOuter ||
+             ins.Join()->kind == JK::kSemi || ins.Join()->kind == JK::kAnti);
         OocHashJoinSpec spec = BuildRightTableHashSpec(
             lkeys, rkeys, input_schema(), prod->table->GetSchema(),
-            ins.Join()->kind, prod->null_safe, fallback_residual);
+            ins.Join()->kind, prod->null_safe, fallback_residual,
+            preserve_left_order);
         spec.estimated_probe_rows = std::max<size_t>(1, prod->left_rows);
         LoweredStream probe_stream;
         RETURN_IF_FAIL(lower.Input(&probe_stream));
@@ -5086,7 +5516,8 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
       if (has_equi_keys && right_proj.keys_mapped) {
         OocHashJoinSpec spec = BuildRightTableHashSpec(
             lcols, right_proj.rkeys_in_out, input_schema(),
-            right_proj.right_out, JK::kInner, {}, ins.predicate);
+            right_proj.right_out, JK::kInner, {}, ins.predicate,
+            /*preserve_probe_order=*/true);
         LoweredStream probe_stream;
         RETURN_IF_FAIL(lower.Input(&probe_stream));
         auto join_ctx = MakeHashState(graph, std::move(spec));
@@ -5172,7 +5603,8 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
                         auto join_ctx = make_shared<OocHashJoinContext>(
                             BuildRightTableHashSpec(
                                 lcols, right_proj.rkeys_in_out, left_schema,
-                                right_proj.right_out, JK::kInner, {}, pred));
+                                right_proj.right_out, JK::kInner, {}, pred,
+                                /*preserve_probe_order=*/true));
                         auto build_sink = make_shared<OocHashBuildSink>(
                             join_ctx, "HashBuild");
                         RETURN_IF_FAIL(build_sink->Init(pctx, 1));
@@ -5379,9 +5811,11 @@ std::unique_ptr<LambOp> LambExecutionFrame::Instantiate(
   return instance;
 }
 
-Status HighLowering::LowerHigh(const HighQuery& query, TransactionContext& ctx,
-                               PipelineGraph* graph,
-                               const LambExecutionFrame* frame) {
+namespace {
+
+Status LowerHighImpl(const HighQuery& query, TransactionContext& ctx,
+                     PipelineGraph* graph, const LambExecutionFrame* frame,
+                     UnprunedFactCollector* unpruned_facts) {
   if (frame && (!frame->bind || !query.CanRetain()))
     return Status::kInvalidArgument;
   if (!graph) return Status::kInvalidArgument;
@@ -5500,6 +5934,37 @@ Status HighLowering::LowerHigh(const HighQuery& query, TransactionContext& ctx,
         }
       }
     }
+    if (unpruned_facts != nullptr && !graph->state_plan &&
+        xfer.source != nullptr && *edge.input < high.Instructions().size()) {
+      const bool targeted_by_prior_transfer = rg::any_of(
+          standalone_sinks,
+          [&](const auto& pair) { return pair.second->target == edge.source; });
+      const LambOp& xfer_ins = high.Instructions()[*edge.input];
+      const bool is_peek_scan = xfer_ins.op == HighOp::kScan &&
+                                xfer_ins.Scan() &&
+                                !xfer_ins.Scan()->peek.empty();
+      if (!targeted_by_prior_transfer && xfer_ins.resource_id != 0 &&
+          !is_peek_scan &&
+          !unpruned_facts->pre_rf_transfer_counters.contains(
+              xfer_ins.resource_id)) {
+        PipelineOperator* anchor_op = nullptr;
+        for (auto oit = xfer.operators.rbegin(); oit != xfer.operators.rend();
+             ++oit) {
+          if (*oit != nullptr && !(*oit)->IsPassThrough()) {
+            anchor_op = oit->get();
+            break;
+          }
+        }
+        auto* slot = anchor_op != nullptr
+                         ? anchor_op->MutableRuntimeFactCounter()
+                         : xfer.source->MutableRuntimeFactCounter();
+        if (*slot == nullptr) {
+          *slot = make_shared<RuntimeFactCounter>();
+        }
+        unpruned_facts->pre_rf_transfer_counters.emplace(xfer_ins.resource_id,
+                                                         *slot);
+      }
+    }
     vector<size_t> key_est_ndv(edge.src_key_slots.size(), 0);
     const size_t src_est_rows = high.Cardinality(*edge.input).rows.value_or(0);
     for (size_t ki = 0; ki < edge.src_key_slots.size(); ++ki) {
@@ -5608,6 +6073,95 @@ Status HighLowering::LowerHigh(const HighQuery& query, TransactionContext& ctx,
       }
     }
   }
+  if (unpruned_facts != nullptr && !graph->state_plan &&
+      !standalone_sinks.empty()) {
+    const auto code = high.Instructions();
+    const bool has_limit_or_topn = rg::any_of(code, [](const LambOp& op) {
+      return op.op == HighOp::kSlice || op.op == HighOp::kTopN;
+    });
+    if (!has_limit_or_topn) {
+      // Transitive closure of standalone RPT transfer edges: for every leaf
+      // `target`, `rpt_sources_of[target]` holds all source leaves whose
+      // semijoin filter can prune `target` (directly or via transfer chains).
+      std::unordered_map<uint64_t, std::unordered_set<uint64_t>> rpt_sources_of;
+      for (const auto& [sink, edge] : standalone_sinks) {
+        (void)sink;
+        if (edge->source != 0 && edge->target != 0) {
+          rpt_sources_of[edge->target].insert(edge->source);
+        }
+      }
+      bool changed = true;
+      while (changed) {
+        changed = false;
+        for (auto& [tgt, srcs] : rpt_sources_of) {
+          std::vector<uint64_t> to_add;
+          for (uint64_t s : srcs) {
+            if (const auto sit = rpt_sources_of.find(s);
+                sit != rpt_sources_of.end()) {
+              for (uint64_t upstream : sit->second) {
+                if (!srcs.contains(upstream)) to_add.push_back(upstream);
+              }
+            }
+          }
+          for (uint64_t u : to_add) {
+            if (srcs.insert(u).second) changed = true;
+          }
+        }
+      }
+      // Collect per-instruction subtree resource_ids and leaf resource_ids.
+      vector<std::unordered_set<uint64_t>> sub_rids(code.size());
+      vector<std::unordered_set<uint64_t>> sub_leaves(code.size());
+      for (size_t i = 0; i < code.size(); ++i) {
+        if (code[i].resource_id != 0) {
+          sub_rids[i].insert(code[i].resource_id);
+          if (IsStreamingLeaf(code[i].op)) {
+            sub_leaves[i].insert(code[i].resource_id);
+          }
+        }
+        for (const auto& in_edge : code[i].inputs) {
+          if (in_edge.producer < i) {
+            sub_rids[i].insert(sub_rids[in_edge.producer].begin(),
+                               sub_rids[in_edge.producer].end());
+            sub_leaves[i].insert(sub_leaves[in_edge.producer].begin(),
+                                 sub_leaves[in_edge.producer].end());
+          }
+        }
+      }
+      for (size_t i = 0; i < code.size(); ++i) {
+        const uint64_t rid = code[i].resource_id;
+        if (rid == 0 || sub_leaves[i].size() < 2) continue;
+        bool any_standalone_rpt_in_sub = false;
+        bool all_internal = true;
+        for (uint64_t leaf : sub_leaves[i]) {
+          const auto sit = rpt_sources_of.find(leaf);
+          if (sit == rpt_sources_of.end()) continue;
+          any_standalone_rpt_in_sub = true;
+          for (uint64_t src : sit->second) {
+            if (!sub_leaves[i].contains(src)) {
+              all_internal = false;
+              break;
+            }
+          }
+          if (!all_internal) break;
+        }
+        if (!any_standalone_rpt_in_sub || !all_internal) continue;
+        UnprunedFactCollector::InternalRptNodeCheck chk;
+        chk.subtree_rids = sub_rids[i];
+        for (uint64_t leaf : sub_leaves[i]) {
+          if (const auto mit = tracker.main_leaf_sources.find(leaf);
+              mit != tracker.main_leaf_sources.end()) {
+            for (const auto& src : mit->second) {
+              if (src != nullptr &&
+                  *src->MutableRuntimeFactCounter() != nullptr) {
+                chk.leaf_counters.push_back(*src->MutableRuntimeFactCounter());
+              }
+            }
+          }
+        }
+        unpruned_facts->internal_rpt_checks.try_emplace(rid, std::move(chk));
+      }
+    }
+  }
   for (const HighTransfer& edge : query.transfers) {
     if (!edge.build) continue;
     const auto jb_it = tracker.join_builds.find(edge.build);
@@ -5664,7 +6218,7 @@ Status HighLowering::LowerHigh(const HighQuery& query, TransactionContext& ctx,
             std::move(output.operators), nullptr);
   graph->output_schema = std::move(output.schema);
   FinalizePartitionChains(graph, chain_stages);
-  FinalizeGraphPasses(query.memory, graph);
+  HighLowering::FinalizeGraphPasses(query.memory, graph);
   // Re-evaluate the scalar grant exception against each new activation.
   // Pure ungrouped scalar aggregates without DISTINCT/collection state hold
   // O(1) state per worker and do not need a pre-reserved query grant, whether
@@ -5687,6 +6241,20 @@ Status HighLowering::LowerHigh(const HighQuery& query, TransactionContext& ctx,
     graph->min_grant_bytes = 0;
   }
   return Status::kSuccess;
+}
+
+}  // namespace
+
+Status HighLowering::LowerHigh(const HighQuery& query, TransactionContext& ctx,
+                               PipelineGraph* graph,
+                               const LambExecutionFrame* frame) {
+  return LowerHighImpl(query, ctx, graph, frame, /*unpruned_facts=*/nullptr);
+}
+
+Status PipelineLowering::LowerHighWithUnprunedFacts(
+    const HighQuery& query, TransactionContext& ctx, PipelineGraph* graph,
+    UnprunedFactCollector* unpruned_facts, const LambExecutionFrame* frame) {
+  return LowerHighImpl(query, ctx, graph, frame, unpruned_facts);
 }
 
 void HighLowering::FinalizeGraphPasses(const HighMemory& memory,

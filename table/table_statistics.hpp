@@ -19,6 +19,7 @@
 #include "expression/expression.hpp"
 #include "table/stats/extended_stats.hpp"
 #include "table/stats/hll_sketch.hpp"
+#include "table/stats/lp_bound.hpp"
 #include "table/vector_statistics.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
@@ -75,8 +76,8 @@ inline constexpr uint16_t kUnconditionalLpCondCol = 0xFFFFU;
 
 // Stats v9 wire-format magic tags (ADR-0011: fail closed on mismatch, incl.
 // v8).
-inline constexpr uint64_t kStatsMetaMagicV9 =
-    0x544C53544D455439ULL;  // "TLSTMET9"
+inline constexpr uint64_t kStatsMetaMagicV10 =
+    0x544C53544D543130ULL;  // "TLSTMT10"
 inline constexpr uint64_t kStatsColMagicV9 =
     0x544C5354434F4C39ULL;  // "TLSTCOL9"
 inline constexpr uint64_t kStatsFdMagicV9 =
@@ -271,11 +272,24 @@ struct IndexStats {
   uint16_t level_count{0};
   uint64_t size_bytes{0};
   std::vector<uint64_t> prefix_ndv;  // 0..32; empty when kind != kLsm.
+  // Physical clustering correlation magnitude in [0.0, 1.0] (1.0 = clustered
+  // with physical scan order, 0.0 = uncorrelated/scattered) and leaf page
+  // count for kLsm indexes.
+  bool has_clustering_stats{false};
+  uint64_t leaf_page_count{0};
+  double clustering_factor_val{0.0};
 
   [[nodiscard]] double BloatRatio() const noexcept {
     return static_cast<double>(entry_count) /
            static_cast<double>(live_entries > 0 ? live_entries : 1ULL);
   }
+  [[nodiscard]] bool has_clustering_factor() const noexcept {
+    return has_clustering_stats;
+  }
+  [[nodiscard]] double clustering_factor() const noexcept {
+    return clustering_factor_val;
+  }
+  [[nodiscard]] uint64_t leaf_pages() const noexcept { return leaf_page_count; }
   bool operator==(const IndexStats&) const = default;
 };
 
@@ -283,6 +297,7 @@ enum class ExtendedStatKind : uint8_t {
   kMultiColStats = 1,
   kCs2CorrelatedSample = 2,
   kConditionalLpNorms = 3,
+  kExpressionStats = 4,
 };
 
 struct MultiColNdvSubset {
@@ -366,19 +381,10 @@ struct ConditionalLpNorms {
   bool operator==(const ConditionalLpNorms&) const = default;
 };
 
-struct ExtendedStatEntry {
-  bool user_declared{false};
-  bool is_sampled{false};
-  std::string stat_name;
-  std::vector<uint16_t> cols;
-  std::variant<MultiColStats, Cs2CorrelatedSample, ConditionalLpNorms> payload;
+struct ExpressionStatItem;
+struct ExpressionStats;
 
-  [[nodiscard]] ExtendedStatKind Kind() const noexcept {
-    return static_cast<ExtendedStatKind>(payload.index() + 1);
-  }
-  bool operator==(const ExtendedStatEntry&) const = default;
-  [[nodiscard]] size_t EstimatedMemoryBytes() const noexcept;
-};
+struct ExtendedStatEntry;
 
 // Per-column type/tag descriptor used to validate TLSTSMP9 / TLSTEXT9 cells.
 struct StatsColumnSpec {
@@ -398,6 +404,7 @@ struct StatisticsMetaV9 {
   uint64_t layout_generation{0};
   int64_t analyzed_at_ms{0};
   uint64_t modification_count{0};
+  uint64_t deleted_modification_count{0};
   double sample_rate{0.0};
   uint32_t sample_rows{0};
   slot_t sample_chunks{0};
@@ -769,7 +776,8 @@ class ColumnStats {
   std::shared_ptr<const CompositeColumnStats> composite_stats_;
 };
 
-inline constexpr uint64_t kExtStatDefMagicV1 = 0x544C455344454631ULL;
+inline constexpr uint64_t kExtStatDefMagicV2 = 0x544C455344454632ULL;
+inline constexpr size_t kMaxExpressionStatExprBytes = 2048;
 inline constexpr uint8_t kExtStatKindNdv = 1U << 0U;
 inline constexpr uint8_t kExtStatKindMcv = 1U << 1U;
 inline constexpr uint8_t kExtStatKindDeps = 1U << 2U;
@@ -777,12 +785,59 @@ inline constexpr uint8_t kExtStatKindAll =
     kExtStatKindNdv | kExtStatKindMcv | kExtStatKindDeps;
 inline constexpr size_t kMaxUserExtendedStatsPerTable = 32;
 
+struct ExpressionStatItem {
+  std::string expr_sql;
+  std::string canonical_key;
+  ColumnStats stats;
+
+  bool operator==(const ExpressionStatItem&) const = default;
+};
+
+struct ExpressionStats {
+  std::vector<ExpressionStatItem> items;
+
+  bool operator==(const ExpressionStats&) const = default;
+};
+
+struct ExtendedStatEntry {
+  bool user_declared{false};
+  bool is_sampled{false};
+  std::string stat_name;
+  std::vector<uint16_t> cols;
+  std::variant<MultiColStats, Cs2CorrelatedSample, ConditionalLpNorms,
+               ExpressionStats>
+      payload;
+
+  [[nodiscard]] ExtendedStatKind Kind() const noexcept {
+    return static_cast<ExtendedStatKind>(payload.index() + 1);
+  }
+  bool operator==(const ExtendedStatEntry&) const = default;
+  [[nodiscard]] size_t EstimatedMemoryBytes() const noexcept;
+};
+
+struct ExpressionStatDef {
+  std::string expr_sql;
+  std::string canonical_key;
+  std::vector<std::string> ref_cols;
+  // Transient compiled AST populated before ANALYZE; never serialized.
+  Expression compiled_expr;
+
+  bool operator==(const ExpressionStatDef& other) const {
+    return expr_sql == other.expr_sql && canonical_key == other.canonical_key &&
+           ref_cols == other.ref_cols;
+  }
+};
+
 struct ExtendedStatDefinition {
   std::string stat_name;
   std::string table_canonical;
   uint8_t kinds_mask{kExtStatKindAll};
   std::vector<std::string> col_names;
+  std::vector<ExpressionStatDef> expr_defs;
 
+  [[nodiscard]] bool IsExpressionStat() const noexcept {
+    return !expr_defs.empty();
+  }
   bool operator==(const ExtendedStatDefinition&) const = default;
 };
 
@@ -863,6 +918,13 @@ class TableStatistics {
           std::make_shared<std::vector<ExtendedStatEntry>>(std::move(entries));
     }
   }
+  // Preserves persisted user-declared kExpressionStats entries from `prev` for
+  // any expression stat definition whose `compiled_expr` is null (e.g. when
+  // ANALYZE/Auto-ANALYZE runs in a non-SQL context without a registered
+  // expression compiler), scaling counts to match `row_count_`.
+  void PreserveUncompiledExpressionStats(
+      const TableStatistics& prev,
+      std::span<const ExtendedStatDefinition> defs);
   // Clears layout_generation_ and per-column physical-order / exact-norm proofs
   // (used when publishing snapshot statistics after concurrent DML).
   void ClearLayoutProofs();
@@ -870,6 +932,32 @@ class TableStatistics {
   // when no joint distribution has been measured. NULL is one group.
   [[nodiscard]] double EstimateDistinctRows(
       const std::vector<size_t>& columns) const;
+  // Canonical slot-addressed key for deterministic pure scalar expression
+  // statistics matching (normalizes qualifiers/aliases, case, whitespace, and
+  // commutative binary operands).
+  [[nodiscard]] static std::optional<std::string> CanonicalizeExpressionKey(
+      const Schema& schema, const Expression& expr);
+  // Looks up persisted/collected expression statistics matching `expr`.
+  [[nodiscard]] const ColumnStats* FindExpressionStats(
+      const Schema& schema, const Expression& expr) const;
+  // Returns estimated distinct count (including NULL as one group) for `expr`
+  // when measured expression statistics exist, or std::nullopt otherwise.
+  [[nodiscard]] std::optional<double> EstimateExpressionDistinct(
+      const Schema& schema, const Expression& expr) const;
+  // Group cardinality over arbitrary scalar expressions (combining bare-column
+  // multi-column stats with persisted expression statistics).
+  [[nodiscard]] double EstimateDistinctExprs(
+      const Schema& schema, std::span<const Expression> exprs) const;
+  // Extracts sound `JoinKeyNorms` for `col_idx` against `table`.
+  // Fails closed whenever the column lacks certified norms, or when
+  // `layout_generation_` is stale/zero or `table.RowsRewrittenInPlace()` is
+  // set — unless the caller provides a verified cumulative upper bound
+  // `max_delta_rows` on unanalyzed inserts + in-place rewrites + live MVCC
+  // version pre-images, which is applied via Minkowski additive relaxation
+  // (`stats::RelaxJoinKeyNormsForDelta`).
+  [[nodiscard]] stats::JoinKeyNorms ExtractSoundJoinKeyNorms(
+      size_t col_idx, const Table& table,
+      std::optional<uint64_t> max_delta_rows = std::nullopt) const noexcept;
   [[nodiscard]] const ColumnStats& Column(size_t index) const {
     return stats_->at(index);
   }
@@ -881,8 +969,31 @@ class TableStatistics {
   [[nodiscard]] uint64_t ModificationCount() const {
     return modification_count_;
   }
+  [[nodiscard]] uint64_t DeletedModificationCount() const {
+    return deleted_modification_count_;
+  }
+  [[nodiscard]] uint64_t OorModificationCount() const {
+    return modification_count_ >= deleted_modification_count_
+               ? (modification_count_ - deleted_modification_count_)
+               : 0;
+  }
   void SetAnalyzedAtMs(int64_t ms) { analyzed_at_ms_ = ms; }
   void SetModificationCount(uint64_t mods) { modification_count_ = mods; }
+  void SetDeletedModificationCount(uint64_t del) {
+    deleted_modification_count_ = del;
+  }
+  // GetStatistics-time snapshot of the verified upper bound on cumulative
+  // unanalyzed row mutations (inserts + in-place rewrites + historical MVCC
+  // pre-images) relative to `layout_generation_`. Empty (std::nullopt) fails
+  // closed for Minkowski LpBound relaxation. Callers holding a `Table` should
+  // query `Table::UnanalyzedMutationUpperBound(stats.LayoutGeneration())`
+  // directly so uncommitted/in-flight writes are always reflected.
+  [[nodiscard]] std::optional<uint64_t> UnanalyzedDeltaUpper() const noexcept {
+    return layout_generation_ != 0 ? unanalyzed_delta_upper_ : std::nullopt;
+  }
+  void SetUnanalyzedDeltaUpper(std::optional<uint64_t> delta) noexcept {
+    unanalyzed_delta_upper_ = layout_generation_ != 0 ? delta : std::nullopt;
+  }
   [[nodiscard]] const std::vector<Row>* RowSample() const noexcept {
     return row_sample_ ? &row_sample_->rows : nullptr;
   }
@@ -981,6 +1092,8 @@ class TableStatistics {
   uint64_t layout_generation_{0};
   int64_t analyzed_at_ms_{0};
   uint64_t modification_count_{0};
+  uint64_t deleted_modification_count_{0};
+  std::optional<uint64_t> unanalyzed_delta_upper_;
   double sample_rate_{0.0};
   bool is_measured_{false};
   bool is_sampled_{false};

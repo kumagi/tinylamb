@@ -26,14 +26,27 @@ Entry points for CLI, server and benchmarks are `SqlEngine::Execute(ctx, sql)`
 - `logical_plan_builder.{hpp,cpp}` — builds `normalize::LogicalTree` +
   `LogicalQuery` metadata for `Optimizer::OptimizeLogical` (including 2-child
   `LogicalPlanBuilder::Apply`, multi-level outer-scope correlation frames,
-  `RIGHT`/`FULL` outer joins, `GROUP BY expr`, and key-only `GROUP BY`).
-  Current fallback boundaries (`Status::kNotImplemented`): `DISTINCT ON`,
-  `AS STRUCT`, `GROUP BY ALL`, `GROUPING SETS`/`ROLLUP`/`CUBE`, `FOR UPDATE`,
-  `WITH RECURSIVE`, `BY NAME`/`CORRESPONDING` set-ops, `TABLESAMPLE`/`UNNEST`/
-  `LATERAL`/`USING`/`VECTOR_SEARCH` sources, `ARRAY(SELECT ...)` and non-`=`
-  quantified subqueries, volatile subqueries/group keys, and short-circuit or
-  error-catching calls (`IF`, `IFERROR`, `IFNULL`, `ISERROR`, `NULLIFERROR`,
-  `COALESCE`, `SAFE_*`) wrapping subqueries.
+  `RIGHT`/`FULL` outer joins, `GROUP BY expr`, key-only `GROUP BY`, and
+  subqueries under demand-evaluated arms
+  (`IF`/`IFNULL`/`COALESCE`/`CASE`/`AND`/`OR`/`__between`, lowered under the
+  guard that selects the arm; IN-list elements after the first only when
+  non-raising); `HAVING` subqueries (after aggregation, before select-list
+  subqueries) and `ORDER BY` subqueries; `INNER JOIN ... ON` subquery conjuncts
+  (as WHERE conjuncts when no later `RIGHT`/`FULL` join or `LATERAL` source exists); `LATERAL` /
+  correlated derived tables (correlated subtree joined by an INNER/LEFT
+  `kApply`, columns exposed under bare `__lat<n>_<i>` names)). Basic
+  `COUNT/SUM/AVG/MIN/MAX([DISTINCT] x) FILTER (WHERE p)` normalizes to
+  `AGG([DISTINCT] CASE WHEN p THEN x END)` (`COUNT(*)` counts `CASE WHEN p
+  THEN 1 END`); other filtered aggregates keep `FILTER` and fall back. Current fallback
+  boundaries (`Status::kNotImplemented`): `DISTINCT ON`, `AS STRUCT`, `GROUP BY
+  ALL`, `GROUPING SETS`/`ROLLUP`/`CUBE`, `FOR UPDATE`, `WITH RECURSIVE`, `BY
+  NAME`/`CORRESPONDING` set-ops, `TABLESAMPLE`/`UNNEST`/`USING`/`VECTOR_SEARCH`
+  sources, `ARRAY(SELECT ... ORDER BY/LIMIT ...)` (unordered single-column `ARRAY(SELECT ...)` lowers into `ARRAY_AGG` over `kApply`), volatile subqueries/group keys, UDF (`kUnknown`)
+  calls wrapping subqueries, a raising subquery under an error-catching call
+  (`IFERROR`/`ISERROR`/`NULLIFERROR`), a demand-evaluated raising subquery whose
+  guard is not safe to re-evaluate, and subqueries in outer-join `ON` (or in an
+  `INNER` `ON` before a later `RIGHT`/`FULL` join or `LATERAL` source). Live SQL coverage:
+  `query/logical_subquery_entry_test.cpp`.
 - `grouped_pipeline_lowering.{hpp,cpp}` — lowers grouped SELECT pipelines onto
   the OOC pipeline runtime.
 - `googlesql_frontend.{hpp,cpp}` — spawns the pinned external
@@ -138,6 +151,10 @@ in `expression/rewrite.cpp` or `plan/cascades*.cpp` per root
   <name>` (intercepted before the pinned parser like `ANALYZE`, in
   `query/sql_engine_statements.cpp`) recomputes the stored rows and updates freshness metadata.
   DROP removes rows/definition and rejects plain tables.
+  `PopulateMatViewCandidates` hands every fresh view over inner/cross joins of
+  plain tables to the optimizer as a `plan_ir::MatViewCandidate`: grouped
+  (GROUP BY / aggregate) or SPJ (`is_grouped == false`, plain column outputs
+  only exposed); matching lives in `plan/matview_match.cpp`.
   Test: `query/matview_test.cpp`.
 - CREATE TABLE FUNCTION stores an AST clone. FROM calls substitute
   statement-constant arguments (`SubstituteInSelect`); volatile arguments are

@@ -4519,6 +4519,86 @@ E TryRewriteArithCmp(const E& cmp, const Schema& schema,
   return EmitI64RangePred(a, sol, allow_null_collapse);
 }
 
+// DIV(a, c) <op> k for signed INT64 `a` and a non-zero signed INT64 constant
+// `c` (truncation toward zero). For c > 0, q(a) = DIV(a, c) is non-decreasing
+// and q(a) >= k <=> a >= First(k) with First(k) = k * c for k > 0 and
+// k * c - (c - 1) for k <= 0 (e.g. DIV(a, 10) = -5 <=> a in [-59, -50]). For
+// c < 0, DIV(a, c) = -DIV(a, -c), so the op flips and k negates (exact in
+// I128, including c = INT64_MIN). The only DIV error with a constant non-zero
+// divisor, DIV(INT64_MIN, -1), is preserved by refusing c = -1 unless the
+// proven range of `a` excludes INT64_MIN. GoogleSQL `/` returns DOUBLE and is
+// not rewritten here.
+E TryRewriteDivCmp(const E& cmp, const Schema& schema,
+                   std::span<const E> preceding, bool allow_null_collapse) {
+  const E* lhs = nullptr;
+  const E* lit = nullptr;
+  BO op = BO::kEquals;
+  int64_t kv = 0;
+  int64_t cv = 0;
+  if (!MatchExprCmpConst(cmp, &lhs, &op, &lit) || !AsI64C(*lit, &kv) ||
+      !HasType(*lhs, TT::kFunctionCallExp)) {
+    return {};
+  }
+  const auto& fn = AsFn(*lhs);
+  if (!IdEq(fn.FuncName(), "div") || fn.Args().size() != 2 ||
+      !AsI64C(fn.Args()[1], &cv) || cv == 0) {
+    return {};
+  }
+  const E& a = fn.Args()[0];
+  if (!a || IsConst(a) || !SafeDup(a)) {
+    return {};
+  }
+  const OSB sb = ResolveSBType(a, schema);
+  if (!sb || sb->type != VT::kInt64 || sb->is_unsigned || sb->is_boolean) {
+    return {};
+  }
+  const I64Range pr = ProvenInt64Range(a, *sb, schema, preceding);
+  if (pr.empty) {
+    return allow_null_collapse ? Lit(Value(false)) : E{};
+  }
+  if (cv == -1 && pr.lo == kI64Min) {
+    return {};
+  }
+  I128 c = cv;
+  I128 k = kv;
+  if (c < 0) {
+    c = -c;
+    k = -k;
+    op = FlipComparison(op);
+  }
+  const auto first = [c](I128 q) { return q > 0 ? q * c : q * c - (c - 1); };
+  const I64Range eq = ClampI128Range(first(k), first(k + 1) - 1);
+  switch (op) {
+    case BO::kEquals:
+      return EmitI64RangePred(a, eq, allow_null_collapse);
+    case BO::kNotEquals:
+      return EmitI64RangeMinus(a, I64Range{}, eq, allow_null_collapse);
+    case BO::kLessThan:
+      return EmitI64RangePred(a, ClampI128Range(kI64Min, first(k) - 1),
+                              allow_null_collapse);
+    case BO::kLessThanEquals:
+      return EmitI64RangePred(a, ClampI128Range(kI64Min, first(k + 1) - 1),
+                              allow_null_collapse);
+    case BO::kGreaterThan:
+      return EmitI64RangePred(a, ClampI128Range(first(k + 1), kI64Max),
+                              allow_null_collapse);
+    case BO::kGreaterThanEquals:
+      return EmitI64RangePred(a, ClampI128Range(first(k), kI64Max),
+                              allow_null_collapse);
+    default:
+      return {};
+  }
+}
+
+E TryRewriteArithOrDivCmp(const E& cmp, const Schema& schema,
+                          std::span<const E> preceding,
+                          bool allow_null_collapse) {
+  if (E rw = TryRewriteDivCmp(cmp, schema, preceding, allow_null_collapse)) {
+    return rw;
+  }
+  return TryRewriteArithCmp(cmp, schema, preceding, allow_null_collapse);
+}
+
 std::vector<bool> TrailingConjunctsSafe(const VE& conjs) {
   std::vector<bool> safe(conjs.size(), true);
   bool ok = true;
@@ -4535,15 +4615,15 @@ E R_ArithInverseSargable(const E& expr) {
     return {};
   }
   if (AsBin(expr).Op() != BO::kAnd) {
-    return TryRewriteArithCmp(expr, *schema, {}, true);
+    return TryRewriteArithOrDivCmp(expr, *schema, {}, true);
   }
   VE conjs = SplitConjuncts(expr);
   const std::vector<bool> tail_safe = TrailingConjunctsSafe(conjs);
   bool changed = false;
   for (size_t i = 0; i < conjs.size(); ++i) {
-    if (E rw = TryRewriteArithCmp(conjs[i], *schema,
-                                  std::span<const E>(conjs.data(), i),
-                                  tail_safe[i])) {
+    if (E rw = TryRewriteArithOrDivCmp(conjs[i], *schema,
+                                       std::span<const E>(conjs.data(), i),
+                                       tail_safe[i])) {
       conjs[i] = std::move(rw);
       changed = true;
     }
@@ -5995,6 +6075,35 @@ std::optional<SargAtom> ParseSargAtom(const E& expr, const Schema& schema) {
     atom.is_neq = (op == BO::kNotEquals);
     return atom;
   }
+  // `target <op> INTERVAL n unit`: SQL INTERVAL literals stay IntervalExp
+  // nodes; a parameter-free, column-free one is an exact constant INTERVAL.
+  if (HasType(expr, TT::kBinaryExp) && IsComparison(AsBin(expr).Op())) {
+    const auto& bin = AsBin(expr);
+    const bool lit_right = HasType(bin.Right(), TT::kIntervalExp);
+    const E& tgt = lit_right ? bin.Left() : bin.Right();
+    const E& ivx = lit_right ? bin.Right() : bin.Left();
+    if (!HasType(ivx, TT::kIntervalExp) || HasType(tgt, TT::kIntervalExp) ||
+        HasParam(ivx) || !ivx->TouchedColumns().empty()) {
+      return std::nullopt;
+    }
+    const SOV v = Eval0(ivx);
+    if (!v.HasValue() || v.Value().type != VT::kInterval) {
+      return std::nullopt;
+    }
+    const BO op = lit_right ? bin.Op() : FlipComparison(bin.Op());
+    const auto dom = ResolveSargDomain(tgt, schema);
+    if (!dom || dom->type != VT::kInterval) {
+      return std::nullopt;
+    }
+    auto ss = SargSet::FromComparison(*dom, op, v.Value());
+    if (!ss) {
+      return std::nullopt;
+    }
+    SargAtom atom(tgt, *dom, std::move(*ss));
+    atom.is_eq = (op == BO::kEquals);
+    atom.is_neq = (op == BO::kNotEquals);
+    return atom;
+  }
   if (HasType(expr, TT::kInExp)) {
     return ParseSargInList(AsIn(expr), false, schema);
   }
@@ -6123,6 +6232,253 @@ std::optional<SargSet> TryParseSingleTargetSarg(const E& expr, const E& target,
     return acc;
   }
   return parse_conj(expr);
+}
+
+// Order closure over column-vs-column comparisons in a predicate-context
+// conjunction whose conjuncts are all non-throwing. Within one exact
+// SargDomain (same type and signedness, no implicit coercion; VARCHAR only
+// without a case-insensitive collation; DOUBLE is not a SargDomain), `x < y`,
+// `x <= y` and `x = y` are edges of a strict / non-strict order (`!=` is not).
+// The transitive closure (a) folds the conjunction to FALSE on a strict cycle
+// or when a derived constant bound empties a column's SargSet, (b) replaces
+// every weak cycle (a strongly connected component of the <=/= graph with at
+// least one non-`=` edge, e.g. `a <= b AND b <= c AND c <= a`) by the
+// spanning equality chain `a = b AND a = c`, and (c) appends constant
+// bounds implied through the chain (`x < y AND y <= 10` -> `x < 10`) only when
+// they strictly shrink the column's existing SargSet, so a second pass is a
+// no-op and growth is bounded by 2 * kMaxOrderTerms^2 conjuncts per pass. Every
+// derived conjunct is TRUE whenever all original conjuncts are TRUE (a TRUE
+// comparison has non-NULL operands), so only TRUE vs {FALSE, NULL} is
+// preserved.
+constexpr size_t kMaxOrderTerms = 16;
+constexpr size_t kMaxOrderEdges = 64;
+
+E SargInequalityClosure(const VE& conjs,
+                        const std::vector<std::optional<SargAtom>>& atoms,
+                        const Schema& schema) {
+  struct Term {
+    E expr;
+    SargDomain dom;
+  };
+  struct Edge {
+    size_t from;
+    size_t to;
+    bool strict;
+    bool eq;
+    size_t conj;
+  };
+  std::vector<Term> terms;
+  std::vector<Edge> edges;
+  const auto term_of = [&](const E& e,
+                           const SargDomain& dom) -> std::optional<size_t> {
+    for (size_t t = 0; t < terms.size(); ++t) {
+      if (Same(terms[t].expr, e)) {
+        return terms[t].dom == dom ? std::optional<size_t>(t) : std::nullopt;
+      }
+    }
+    if (terms.size() >= kMaxOrderTerms) {
+      return std::nullopt;
+    }
+    terms.push_back({e, dom});
+    return terms.size() - 1;
+  };
+  for (size_t i = 0; i < conjs.size() && edges.size() < kMaxOrderEdges; ++i) {
+    if (atoms[i] || !HasType(conjs[i], TT::kBinaryExp)) {
+      continue;
+    }
+    const auto& bin = AsBin(conjs[i]);
+    const BO op = bin.Op();
+    if (!IsComparison(op) || op == BO::kNotEquals) {
+      continue;
+    }
+    const E& l = bin.Left();
+    const E& r = bin.Right();
+    if (!HasType(l, TT::kColumnValue) || !HasType(r, TT::kColumnValue) ||
+        Same(l, r)) {
+      continue;
+    }
+    const auto dl = ResolveSargDomain(l, schema, Collation::kNone, false);
+    const auto dr = ResolveSargDomain(r, schema, Collation::kNone, false);
+    if (!dl || !dr || *dl != *dr) {
+      continue;
+    }
+    const auto tl = term_of(l, *dl);
+    const auto tr = tl ? term_of(r, *dr) : std::nullopt;
+    if (!tl || !tr) {
+      continue;
+    }
+    const bool swap = op == BO::kGreaterThan || op == BO::kGreaterThanEquals;
+    edges.push_back({swap ? *tr : *tl, swap ? *tl : *tr,
+                     op == BO::kLessThan || op == BO::kGreaterThan,
+                     op == BO::kEquals, i});
+  }
+  if (edges.empty()) {
+    return {};
+  }
+  const size_t n = terms.size();
+  // rel[i * n + j]: 0 unknown, 1 terms[i] <= terms[j], 2 terms[i] < terms[j].
+  std::vector<uint8_t> rel(n * n, 0);
+  const auto raise = [&](size_t i, size_t j, uint8_t v) {
+    rel[(i * n) + j] = std::max(rel[(i * n) + j], v);
+  };
+  for (const Edge& e : edges) {
+    raise(e.from, e.to, e.strict ? 2 : 1);
+    if (e.eq) {
+      raise(e.to, e.from, 1);
+    }
+  }
+  for (size_t k = 0; k < n; ++k) {
+    for (size_t i = 0; i < n; ++i) {
+      for (size_t j = 0; j < n; ++j) {
+        if (rel[(i * n) + k] != 0 && rel[(k * n) + j] != 0) {
+          raise(i, j, std::max(rel[(i * n) + k], rel[(k * n) + j]));
+        }
+      }
+    }
+  }
+  for (size_t i = 0; i < n; ++i) {
+    if (rel[(i * n) + i] == 2) {
+      return Lit(Value(false));
+    }
+  }
+  std::vector<std::optional<SargSet>> sets(n);
+  for (const auto& atom : atoms) {
+    if (!atom) {
+      continue;
+    }
+    for (size_t t = 0; t < n; ++t) {
+      if (terms[t].dom == atom->domain && Same(terms[t].expr, atom->target)) {
+        sets[t] = sets[t] ? SargSet::Intersect(*sets[t], atom->set) : atom->set;
+      }
+    }
+  }
+  struct Hull {
+    std::optional<SargBound> lo;
+    std::optional<SargBound> hi;
+  };
+  std::vector<Hull> hull(n);
+  for (size_t t = 0; t < n; ++t) {
+    if (sets[t] && sets[t]->IsEmpty()) {
+      return Lit(Value(false));
+    }
+    if (sets[t]) {
+      hull[t] = {sets[t]->Intervals().front().lo,
+                 sets[t]->Intervals().back().hi};
+    }
+  }
+  VE out(conjs.begin(), conjs.end());
+  std::vector<bool> dropped(conjs.size(), false);
+  std::vector<VE> inject(conjs.size());
+  bool changed = false;
+  // Weak cycles: after the closure, distinct terms with rel set both ways lie
+  // in one strongly connected component of the <=/= graph (strict cycles were
+  // folded to FALSE above), so on every TRUE row they are all non-NULL and
+  // equal. A component carrying at least one non-`=` edge has every conjunct
+  // inside it replaced by the spanning chain `rep = t_k`; members are ordered
+  // by first appearance as an edge endpoint, so a second pass (only `=` edges
+  // remain) is a no-op.
+  std::vector<size_t> order;
+  std::vector<bool> seen(n, false);
+  for (const Edge& e : edges) {
+    for (const size_t t : {e.from, e.to}) {
+      if (!seen[t]) {
+        seen[t] = true;
+        order.push_back(t);
+      }
+    }
+  }
+  std::vector<bool> assigned(n, false);
+  for (size_t oi = 0; oi < order.size(); ++oi) {
+    const size_t t = order[oi];
+    if (assigned[t]) {
+      continue;
+    }
+    std::vector<size_t> members = {t};
+    std::vector<bool> in_comp(n, false);
+    in_comp[t] = true;
+    for (size_t oj = oi + 1; oj < order.size(); ++oj) {
+      const size_t u = order[oj];
+      if (rel[(t * n) + u] != 0 && rel[(u * n) + t] != 0) {
+        members.push_back(u);
+        in_comp[u] = true;
+      }
+    }
+    for (const size_t mbr : members) {
+      assigned[mbr] = true;
+    }
+    if (members.size() < 2 || !AnyOf(edges, [&](const Edge& e) {
+          return !e.eq && in_comp[e.from] && in_comp[e.to];
+        })) {
+      continue;
+    }
+    size_t anchor = conjs.size();
+    for (const Edge& e : edges) {
+      if (in_comp[e.from] && in_comp[e.to]) {
+        dropped[e.conj] = true;
+        anchor = std::min(anchor, e.conj);
+      }
+    }
+    for (size_t k = 1; k < members.size(); ++k) {
+      inject[anchor].push_back(Bin(terms[members.front()].expr, BO::kEquals,
+                                   terms[members[k]].expr));
+    }
+    changed = true;
+  }
+  // Appends `t op v` when it strictly shrinks t's SargSet; false if emptied.
+  const auto tighten = [&](size_t t, BO op, const Value& v) {
+    const auto d = SargSet::FromComparison(terms[t].dom, op, v);
+    if (!d) {
+      return true;
+    }
+    const SargSet base = sets[t] ? *sets[t] : SargSet::All(terms[t].dom);
+    if (SargSet::Intersect(base, d->Complement()).IsEmpty()) {
+      return true;
+    }
+    sets[t] = SargSet::Intersect(base, *d);
+    out.push_back(Bin(terms[t].expr, op, Lit(v)));
+    changed = true;
+    return !sets[t]->IsEmpty();
+  };
+  for (size_t i = 0; i < n; ++i) {
+    for (size_t j = 0; j < n; ++j) {
+      const uint8_t r = rel[(i * n) + j];
+      if (i == j || r == 0) {
+        continue;
+      }
+      // terms[i] (<|<=) terms[j]: i's lower bound flows up to j, j's upper
+      // bound flows down to i.
+      if (const auto& lo = hull[i].lo;
+          lo && !tighten(j,
+                         (r == 2 || !lo->inclusive) ? BO::kGreaterThan
+                                                    : BO::kGreaterThanEquals,
+                         lo->value)) {
+        return Lit(Value(false));
+      }
+      if (const auto& hi = hull[j].hi;
+          hi && !tighten(i,
+                         (r == 2 || !hi->inclusive) ? BO::kLessThan
+                                                    : BO::kLessThanEquals,
+                         hi->value)) {
+        return Lit(Value(false));
+      }
+    }
+  }
+  if (!changed) {
+    return {};
+  }
+  VE kept;
+  kept.reserve(out.size());
+  for (size_t i = 0; i < out.size(); ++i) {
+    if (i < inject.size()) {
+      for (E& eq : inject[i]) {
+        kept.push_back(std::move(eq));
+      }
+    }
+    if (i >= dropped.size() || !dropped[i]) {
+      kept.push_back(std::move(out[i]));
+    }
+  }
+  return CombineConjuncts(kept);
 }
 
 E R_SargSimplify(const E& expr) {
@@ -6304,7 +6660,8 @@ E R_SargSimplify(const E& expr) {
       }
     }
     if (!changed) {
-      return {};
+      return all_conjs_safe ? SargInequalityClosure(conjs, atoms, *schema)
+                            : E{};
     }
     VE out;
     out.reserve(conjs.size());

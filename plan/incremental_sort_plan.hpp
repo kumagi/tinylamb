@@ -14,7 +14,8 @@ namespace tinylamb {
 class IncrementalSortPlan final : public PlanBase {
  public:
   IncrementalSortPlan(Plan child, std::vector<SortKey> prefix_keys,
-                      std::vector<SortKey> suffix_keys);
+                      std::vector<SortKey> suffix_keys,
+                      bool prefix_order_proven_by_planner = false);
 
   [[nodiscard]] PlanKind NodeKind() const noexcept override {
     return PlanKind::kIncrementalSort;
@@ -77,6 +78,9 @@ class IncrementalSortPlan final : public PlanBase {
   [[nodiscard]] const std::vector<SortKey>& SuffixKeys() const {
     return suffix_keys_;
   }
+  [[nodiscard]] bool PrefixOrderProvenByPlanner() const noexcept {
+    return prefix_order_proven_by_planner_;
+  }
   void Dump(std::ostream& output, int indent) const override;
   [[nodiscard]] std::string ToString() const override;
 
@@ -84,6 +88,7 @@ class IncrementalSortPlan final : public PlanBase {
   Plan child_;
   std::vector<SortKey> prefix_keys_;
   std::vector<SortKey> suffix_keys_;
+  bool prefix_order_proven_by_planner_{false};
 };
 
 }  // namespace tinylamb

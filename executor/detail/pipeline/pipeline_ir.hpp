@@ -37,6 +37,7 @@
 #include "executor/detail/r4b_gate.hpp"
 #include "executor/executor_base.hpp"
 #include "expression/jit_batch.hpp"
+#include "expression/jit_runtime.hpp"
 #include "expression/stage_opt.hpp"
 #include "expression/tile_view.hpp"
 #include "type/collation.hpp"
@@ -46,6 +47,7 @@ namespace tinylamb {
 
 class EvaluationContext;
 struct ExecutorChunkScratch;
+class OocGroupAggSink;
 class PipelineExecutor;
 class SpillableStore;
 class HighProgram;
@@ -121,11 +123,47 @@ struct PipelineExecutionMetrics {
   uint64_t subquery_cache_hits{0};
   size_t native_stages{0};
   size_t interpreted_stages{0};
+  size_t fused_reduce_stages{0};
+  size_t multi_consumer_fanout_groups{0};
+  size_t multi_consumer_fanout_branches{0};
+  uint64_t morsel_refill_flushes{0};
+  uint64_t morsel_refill_tiles_coalesced{0};
+  size_t partition_chains_wired{0};
+  uint64_t partition_chain_partitions{0};
   uint64_t lamb_select_jit_batches{}, lamb_for_jit_batches{},
       lamb_dict_jit_batches{}, lamb_rle_jit_batches{},
-      lamb_project_jit_batches{}, lamb_fused_jit_batches{}, lamb_agg_batches{},
-      lamb_agg_jit_attempts{}, lamb_agg_fused_batches{},
-      lamb_group_jit_batches{};
+      lamb_encoded_jit_batches{}, lamb_project_jit_batches{},
+      lamb_fused_jit_batches{}, lamb_agg_batches{}, lamb_agg_jit_attempts{},
+      lamb_agg_fused_batches{}, lamb_group_jit_batches{};
+  // P1-2(a): batches whose FilterOp predicate ran inside the reduce kernel.
+  uint64_t fused_filter_reduce_batches{};
+  // P1-2(b): batches whose Map + KeyHash/DenseUpsert + AggUpdate ran fused.
+  uint64_t fused_map_group_agg_batches{};
+  // P1-2(c): batches whose StarProbe + Map + KeyHash/DenseUpsert + AggUpdate
+  // ran fused without materializing JoinOutput.
+  uint64_t fused_star_group_agg_batches{};
+  // C10/C12: run-aligned intersection batches/runs and encoding-preserving
+  // passthrough column transfers.
+  uint64_t c10_run_aligned_batches{};
+  uint64_t c10_run_aligned_runs{};
+  uint64_t c12_encoded_transfer_cols{};
+  // R13/R14/R15: runtime empty/singleton hash-join bypass, existence build
+  // dedup dropped rows, zero-copy existence domain.filter and Word64 mark mask.
+  uint64_t r13_empty_bypasses{};
+  uint64_t r13_singleton_batches{};
+  uint64_t r14_dedup_dropped_rows{};
+  uint64_t r15_existence_filter_batches{};
+  uint64_t r15_mark_mask_batches{};
+  // S9/S10: two-level Word64 short-circuit batches/skipped words, and L0
+  // adaptive predicate/RF cluster reorders and Bitmask<->RowList switches.
+  uint64_t s9_short_circuit_batches{};
+  uint64_t s9_short_circuit_words_skipped{};
+  uint64_t s10_adaptive_reorders{};
+  uint64_t s10_repr_switches{};
+  // L5a: cache-aware tile sizing minimum clamped tile rows (0 = unclamped) and
+  // count of blocking stages clamped below kDefaultVectorSize.
+  uint64_t l5a_tile_rows{};
+  uint64_t l5a_clamped_stages{};
   uint64_t l1a_plan_generation{1};
   std::vector<L1aReoptRecord> l1a_records;
   OocTelemetrySnapshot ooc;
@@ -368,17 +406,44 @@ class PipelineContext {
   size_t permitted_dop{1};
   size_t native_stages{0};
   size_t interpreted_stages{0};
+  size_t fused_reduce_stages{0};
+  size_t multi_consumer_fanout_groups{0};
+  size_t multi_consumer_fanout_branches{0};
+  size_t partition_chains_wired{0};
   std::atomic<uint64_t> lamb_select_jit_batches{}, lamb_for_jit_batches{},
       lamb_dict_jit_batches{}, lamb_rle_jit_batches{},
-      lamb_project_jit_batches{}, lamb_fused_jit_batches{}, lamb_agg_batches{},
-      lamb_agg_jit_attempts{}, lamb_agg_fused_batches{},
-      lamb_group_jit_batches{};
+      lamb_encoded_jit_batches{}, lamb_project_jit_batches{},
+      lamb_fused_jit_batches{}, lamb_agg_batches{}, lamb_agg_jit_attempts{},
+      lamb_agg_fused_batches{}, lamb_group_jit_batches{};
+  std::atomic<uint64_t> fused_filter_reduce_batches{0};
+  std::atomic<uint64_t> fused_map_group_agg_batches{0};
+  std::atomic<uint64_t> fused_star_group_agg_batches{0};
+  std::atomic<uint64_t> c10_run_aligned_batches{0};
+  std::atomic<uint64_t> c10_run_aligned_runs{0};
+  std::atomic<uint64_t> c12_encoded_transfer_cols{0};
+  std::atomic<uint64_t> r13_empty_bypasses{0};
+  std::atomic<uint64_t> r13_singleton_batches{0};
+  std::atomic<uint64_t> r14_dedup_dropped_rows{0};
+  std::atomic<uint64_t> r15_existence_filter_batches{0};
+  std::atomic<uint64_t> r15_mark_mask_batches{0};
+  std::atomic<uint64_t> s9_short_circuit_batches{0};
+  std::atomic<uint64_t> s9_short_circuit_words_skipped{0};
+  std::atomic<uint64_t> s10_adaptive_reorders{0};
+  std::atomic<uint64_t> s10_repr_switches{0};
+  std::atomic<uint64_t> l5a_tile_rows{0};
+  std::atomic<uint64_t> l5a_clamped_stages{0};
   std::atomic<uint64_t> legacy_source_ns{0};
   std::atomic<uint64_t> jit_compile_ns{0};
   std::atomic<uint64_t> jit_compiles{0};
   std::atomic<uint64_t> async_tier_submits{0};
   std::atomic<uint64_t> subquery_cache_hits{0};
+  std::atomic<uint64_t> morsel_refill_flushes{0};
+  std::atomic<uint64_t> morsel_refill_tiles_coalesced{0};
+  std::atomic<uint64_t> partition_chain_partitions{0};
   [[nodiscard]] JitCompileSink JitSink() noexcept {
+    if (jit_detail::ScopedThreadJitCompileSink::HasActiveSink()) {
+      return {};
+    }
     return {&jit_compile_ns, &jit_compiles};
   }
   // Optional subquery/CTE executor injected by upper layers (e.g. SqlEngine).
@@ -478,6 +543,7 @@ class PipelineSource {
       TileView* out, size_t max_rows = kDefaultVectorSize) {
     return NextTile(ctx, arena, out, max_rows);
   }
+  virtual void ReleaseParallelWorker(size_t /*worker_id*/) noexcept {}
   // Called once after Open and before dispatching any workers. A source
   // can decline without allocating auxiliary state for ordinary readers.
   virtual StatusOr<bool> PrepareMultiplicity(PipelineContext*) { return false; }
@@ -696,6 +762,9 @@ class PipelineOperator {
 };
 
 // Pipeline-breaking sink: Init -> Consume* -> Combine -> Finalize -> source.
+struct OocHashJoinContext;
+struct PartitionChainParticipant;
+
 class PipelineSink {
  public:
   PipelineSink() = default;
@@ -757,6 +826,9 @@ class PipelineSink {
   }
   virtual void ApplyPartitionCountHint(size_t /*parts*/) noexcept {}
   virtual void SetBypassOptionalFilter(bool /*bypass*/) noexcept {}
+  [[nodiscard]] virtual std::optional<PartitionChainParticipant>
+  DescribePartitionChainParticipant(
+      const OocHashJoinContext* absorbed_join_ctx = nullptr) const;
   [[nodiscard]] virtual std::string Describe() const = 0;
   virtual void DumpExplain(std::ostream& out, int indent) const {
     out << std::string(static_cast<size_t>(std::max(0, indent)), ' ')
@@ -765,6 +837,66 @@ class PipelineSink {
   virtual void Explain(std::ostream& out, int indent) const {
     DumpExplain(out, indent);
   }
+};
+
+class DeferredPipelineSource;
+
+// A5 (L2): Multi-consumer fan-out sink that reads each upstream tile once and
+// feeds N independent consumer branches (each with its own filter/project
+// operator chain, selection mask, early-stop state, sink, and publication) in
+// a single L1/L2-resident pass with shared OOC spill propagation.
+class FanoutPipelineSink final : public PipelineSink {
+ public:
+  struct Branch {
+    std::string name;
+    std::shared_ptr<PipelineOperator> prefix_filter;
+    std::optional<std::vector<size_t>> post_filter_projection;
+    std::vector<std::shared_ptr<PipelineOperator>> operators;
+    std::shared_ptr<PipelineSink> sink;
+    std::shared_ptr<DeferredPipelineSource> output_binding;
+    std::optional<LambValue> completion;
+    std::optional<std::vector<size_t>> input_projection;
+  };
+
+  explicit FanoutPipelineSink(std::vector<Branch> branches);
+  ~FanoutPipelineSink() override;
+
+  [[nodiscard]] bool SupportsParallelConsume() const noexcept override;
+  [[nodiscard]] bool SupportsSelectionInput() const noexcept override {
+    return true;
+  }
+  [[nodiscard]] size_t PreferredGrantBytes(size_t workers) const override;
+  [[nodiscard]] size_t MinWorkerBudgetBytes() const noexcept override;
+  Status Init(PipelineContext* ctx, size_t worker_count) override;
+  Status ConsumeTile(PipelineContext* ctx, size_t worker_id,
+                     const TileView& input) override;
+  Status OnSpillRequested(PipelineContext* ctx) override;
+  Status OnSpillRequested(PipelineContext* ctx, size_t worker_id) override;
+  Status Combine(PipelineContext* ctx) override;
+  StatusOr<std::shared_ptr<PipelineSource>> Finalize(
+      PipelineContext* ctx) override;
+  [[nodiscard]] std::string Describe() const override;
+  void DumpExplain(std::ostream& out, int indent) const override;
+
+ private:
+  struct BranchRuntime {
+    Branch spec;
+    std::optional<JitBatchKernel> kernel;
+    std::vector<std::shared_ptr<PipelineOperator>> worker_prefix_filters;
+    std::vector<std::vector<std::shared_ptr<PipelineOperator>>> worker_ops;
+    std::optional<std::vector<size_t>> prefix_reduce_col_map;
+    OocGroupAggSink* prefix_reduce_sink{nullptr};
+    bool parallel_ops{false};
+  };
+  struct alignas(64) WorkerScratch {
+    TileArena arena{nullptr};
+    TileView scratch;
+    std::vector<uint8_t> exhausted;
+  };
+
+  std::vector<BranchRuntime> branches_;
+  std::vector<WorkerScratch> workers_;
+  size_t worker_count_{1};
 };
 
 // Late-bound source populated when an upstream stage finishes Finalize().
@@ -790,6 +922,7 @@ class DeferredPipelineSource final : public PipelineSource {
     return Status::kSuccess;
   }
   void DeferUntilOpen() noexcept { on_demand_ = true; }
+  void ClearOnDemand() noexcept { on_demand_ = false; }
   [[nodiscard]] bool OnDemand() const noexcept { return on_demand_; }
   void SetUpstreamStageId(size_t stage_id) noexcept {
     upstream_stage_id_ = stage_id;
@@ -818,6 +951,11 @@ class DeferredPipelineSource final : public PipelineSource {
   StatusOr<bool> NextTileParallel(PipelineContext* ctx, size_t worker_id,
                                   TileArena& arena, TileView* out,
                                   size_t max_rows) override;
+  void ReleaseParallelWorker(size_t worker_id) noexcept override {
+    if (bound_ != nullptr) {
+      bound_->ReleaseParallelWorker(worker_id);
+    }
+  }
   StatusOr<bool> PullTile(PipelineContext* ctx, std::optional<size_t> worker,
                           TileArena& arena, TileView* out, size_t limit,
                           PipelineWeights* weights) override;
@@ -1186,6 +1324,16 @@ struct PipelinePartitionChain {
   std::shared_ptr<Telemetry> telemetry;
 };
 
+// Describes a blocking sink eligible for L12 partition-wise chaining
+// (e.g. HashJoin -> GroupAgg/Distinct or GroupAgg -> Distinct).
+struct PartitionChainParticipant {
+  Schema input_schema;
+  std::vector<PartitionKeyColumn> in_keys;
+  std::vector<PartitionKeyColumn> out_keys;
+  size_t estimated_working_set_bytes{0};
+  PipelinePartitionChain::SinkFactory factory;
+};
+
 struct PipelineGraph {
   [[nodiscard]] Status Verify() const;
   [[nodiscard]] size_t WaveEnd(size_t begin) const;
@@ -1336,6 +1484,12 @@ class PipelineRunner final {
     if (status_.ok()) status_ = std::move(st);
   }
   [[nodiscard]] Status Initialize();
+  void WireMultiConsumerFanout(
+      std::span<const uint8_t> chain_active,
+      const std::unordered_set<const PipelineSource*>& rf_targets);
+  [[nodiscard]] Status AutoWirePartitionChains(
+      std::span<const uint8_t> chain_active,
+      std::shared_ptr<PipelineSource>* root_chain_source);
   [[nodiscard]] Status ExecuteBlockingStages(
       std::span<PipelineStageState> group);
   [[nodiscard]] Status EvaluateL1aWaveBoundary(
@@ -1383,6 +1537,7 @@ class PipelineRunner final {
 
   std::shared_ptr<PipelineSource> root_source_;
   std::vector<std::shared_ptr<PipelineOperator>> root_ops_;
+  std::shared_ptr<PipelineOperator> fused_root_filter_;
   size_t root_parallel_dop_{1};
   std::vector<std::vector<std::shared_ptr<PipelineOperator>>> root_worker_ops_;
   enum class PullState : uint8_t { kReading, kStopped, kEof };

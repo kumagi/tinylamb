@@ -104,6 +104,218 @@ void ComputeIndexedKeyBoundaryMask(const uint8_t* keys, const uint32_t* order,
                                    size_t n, size_t stride, size_t cmp_width,
                                    uint8_t* out_mask) noexcept;
 
+// F1/L15: Tier C0 reference for `StageProgram::BuildHtProbe(kFlatAoS16,
+// kPairs)` (bit-identical to `JitHtProbeStage::ProbePairs`). Probes dense
+// `keys[begin..begin + count)` and, for each hit lane `i` in order, writes
+// `out_probe[n] = i` and `out_build[n] = entries[head].row`. `out_probe` /
+// `out_build` hold `count` elements. Returns `n`.
+[[nodiscard]] size_t ProbeFlatAoS16PairsTierC0(const FlatAoS16Slot* slots,
+                                               size_t mask, const int64_t* keys,
+                                               size_t begin, size_t count,
+                                               const LowProbe::Entry* entries,
+                                               uint32_t* out_probe,
+                                               uint32_t* out_build) noexcept;
+
+// F1/L15: Tier C0 reference for `StageProgram::BuildHtProbe(kFlatAoS16,
+// kFirstHitExpand)`. Emits the first hit `(i, entries[head].row)` for every
+// matching lane `i` in `[begin, begin + count)` and appends `(i, next)` to
+// `(out_cont_probe, out_cont_next)` whenever `entries[head].next != SIZE_MAX`.
+// Returns the number of first-hit pairs written; sets `*out_cont_count`.
+[[nodiscard]] size_t ProbeFlatAoS16FirstHitTierC0(
+    const FlatAoS16Slot* slots, size_t mask, const int64_t* keys, size_t begin,
+    size_t count, const LowProbe::Entry* entries, uint32_t* out_probe,
+    uint32_t* out_build, uint32_t* out_cont_probe, uint64_t* out_cont_next,
+    size_t* out_cont_count) noexcept;
+
+// F1/L15: Tier C0 reference for `StageProgram::BuildHtProbe(kDirectArray,
+// kPairs | kFirstHitExpand)`. When `entries == nullptr`, `heads[off]` is the
+// unique build row (`*out_cont_count = 0`); when `entries != nullptr`, emits
+// `entries[h].row` and appends `(i, entries[h].next)` when non-empty.
+[[nodiscard]] size_t ProbeDirectArrayPairsTierC0(
+    const uint32_t* heads, int64_t min_key, uint64_t span_minus_1,
+    const int64_t* keys, size_t begin, size_t count,
+    const LowProbe::Entry* entries, uint32_t* out_probe, uint32_t* out_build,
+    uint32_t* out_cont_probe, uint64_t* out_cont_next,
+    size_t* out_cont_count) noexcept;
+
+// F1: Tier C0 reference for `StageProgram::BuildHtProbe(kBitset, kPairs)`.
+// Emits probe ordinals `i` in `[begin, begin + count)` whose bitset membership
+// matches `!invert_anti` (false = Semi, true = Anti).
+[[nodiscard]] size_t ProbeBitsetTierC0(const uint64_t* bits, int64_t min_key,
+                                       uint64_t span_minus_1,
+                                       const int64_t* keys, size_t begin,
+                                       size_t count, bool invert_anti,
+                                       uint32_t* out_probe) noexcept;
+
+// F1: Tier C0 reference for `StageProgram::BuildHtProbe(kSingleton, kPairs)`.
+[[nodiscard]] size_t ProbeSingletonPairsTierC0(int64_t skey, uint32_t srow,
+                                               const int64_t* keys,
+                                               size_t begin, size_t count,
+                                               uint32_t* out_probe,
+                                               uint32_t* out_build) noexcept;
+
+// F1/K12: Tier C0 reference for `StageProgram::BuildHtProbe(kSwiss16, kHeads)`.
+// 16-slot group probing over `SwissGroup16` `ctrl[0..mask]` + `FlatAoS16Slot`.
+[[nodiscard]] size_t ProbeSwiss16OneTierC0(const uint8_t* ctrl,
+                                           const FlatAoS16Slot* slots,
+                                           size_t mask, uint64_t hash,
+                                           int64_t needle) noexcept;
+void ProbeSwiss16HeadsTierC0(const uint8_t* ctrl, const FlatAoS16Slot* slots,
+                             size_t mask, const int64_t* keys, size_t count,
+                             size_t* out_heads) noexcept;
+
+// F2: Tier C0 reference for `StageProgram::BuildHtInsertBuild(kFlatAoS16)`.
+// Links partition entries `[begin, end)` (whose row indices are stored in
+// `entries[i].row`) from `flat_keys` into `slots` with bucket boundary `limit`
+// (`0` = unbounded). Writes newly occupied slot count, duplicate flag, and
+// singly-linked deferred overflow chain head (`SIZE_MAX` if none).
+void InsertBuildFlatAoS16TierC0(FlatAoS16Slot* slots, size_t mask,
+                                LowProbe::Entry* entries,
+                                const int64_t* flat_keys, size_t begin,
+                                size_t end, size_t limit, bool dedup,
+                                size_t* out_occupied, bool* out_duplicate,
+                                size_t* out_deferred_head) noexcept;
+
+// F1/L15: Tier C0 reference for `StageProgram::BuildHtProbe(..., kStarStep)`.
+// Probes up to 65536 active lanes over an L1 `uint16_t` selection boundary
+// (optional `active_in`, `key_row_map`, and `key_nulls`) across kFlatAoS16,
+// kDirectArray (unique), kBitset, and kSingleton layouts. Writes surviving
+// input positions `p` in `[0, count)` to `out_surv_pos` and (when non-null)
+// matched build rows to `out_build_row`. Returns the surviving count.
+[[nodiscard]] size_t ProbeStarStepTierC0(
+    StageProgram::HtLayout layout, const void* table_ptr, uint64_t param0,
+    uint64_t param1, const LowProbe::Entry* entries, const int64_t* keys,
+    const uint64_t* key_nulls, const uint32_t* key_row_map,
+    const uint16_t* active_in, size_t count, bool invert_anti,
+    uint16_t* out_surv_pos, uint32_t* out_build_row) noexcept;
+
+// C1/C3: 1-GPR-friendly POD runtime descriptor for any of the 6 canonical
+// `TileEncoding` read kinds (`Flat`, `Const`, `Dict`, `Rle`, `ForBp`,
+// `RowRef`), shared between Tier C0 references and LLVM `JitEncodedStage`.
+// All pointer fields carry typed pointers (zero `inttoptr` casts in LLVM).
+struct EncodedColRuntime {
+  const void* data{nullptr};         // Flat/Const/Dict codes/ForBp/Rle/RowRef
+  const uint64_t* null_bm{nullptr};  // Row null bitmap or Rle run_null_bm
+  const void* aux_ptr{nullptr};  // Dict values / Rle run_ends / RowRef target
+  const uint64_t* aux_null_bm{nullptr};  // RowRef target null bitmap
+  int64_t param0{0};                     // Const raw bits / ForBp base
+  uint64_t param1{
+      1};  // ForBp stride / Dict size / Rle runs / RowRef target_rows
+  uint32_t first_row{0};  // ForBp first_row
+  uint32_t phys_rows{0};  // Physical row count
+};
+
+// C3/C4: Tier C0 reference for compiled dictionary-code bitset filtering
+// across u8 / u16 / u32 code widths with optional `null_bm` and `sel`.
+// Returns matching logical row count, or `SIZE_MAX` on out-of-range code.
+[[nodiscard]] size_t FilterDictCodesTierC0(
+    uint8_t code_bytes, const void* codes, const uint64_t* null_bm,
+    const uint32_t* sel, const uint8_t* bitset, uint32_t dict_size,
+    size_t count, uint32_t* out_rows) noexcept;
+
+// C3: Tier C0 reference for compiled dictionary-domain join probing
+// (`codes[u8/u16/u32]` -> optional `remap` -> `heads[bcode]`) for unique-key
+// Inner / Semi / Anti probes. Returns emitted count, or `SIZE_MAX` on corrupt
+// code (`>= p_dict_size`).
+[[nodiscard]] size_t ProbeDictCodesTierC0(
+    uint8_t code_bytes, const void* codes, const uint64_t* null_bm,
+    const uint32_t* sel, const uint32_t* remap, uint32_t p_dict_size,
+    const uint32_t* heads, uint32_t heads_size, size_t begin, size_t count,
+    bool invert_anti, uint32_t* out_probe, uint32_t* out_head) noexcept;
+
+// C6: Tier C0 reference for schedule-late `kRowRef` gather of fixed-width 8B
+// values (`u32`/`u64` refs) on surviving logical rows only.
+void GatherRowRefFixed8TierC0(uint8_t ref_bytes, const void* refs,
+                              const uint64_t* ref_null_bm,
+                              const uint32_t* active_rows,
+                              const uint64_t* target_data,
+                              const uint64_t* target_null_bm,
+                              uint64_t target_rows, size_t count,
+                              uint64_t* out_vals, uint64_t* out_nulls) noexcept;
+
+// C1-C7: Tier C0 reference for `JitEncodedStage` across all 6 canonical
+// `EncodedReadKind`s (`Flat`, `Const`, `Dict`, `Rle`, `ForBp` incl. FastLanes,
+// `RowRef`). Evaluates fixed-width INT64/DATE/TIME/DOUBLE filter or single-root
+// projection stages. Returns true on success (setting `*out_count`), false on
+// SQL error/corrupt input/unsupported opcode (caller replays via AST/Tier C0).
+[[nodiscard]] bool ExecuteEncodedStageTierC0(
+    const LambScalar& program,
+    std::span<const StageProgram::EncodedReadSpec> specs,
+    std::span<const EncodedColRuntime> cols, const int64_t* literals,
+    const uint32_t* sel, size_t count, bool is_filter, uint32_t* out_rows,
+    uint64_t* out_vals, uint64_t* out_nulls, size_t* out_count) noexcept;
+
+// F5/K6: Branchless ordinal window modes (`ROW_NUMBER`, `RANK`, `DENSE_RANK`,
+// and whole-partition `COUNT(*)`), shared between Tier C0 and `JitWindowStage`.
+enum class WindowRankMode : uint8_t {
+  kRowNumber = 0,
+  kRank = 1,
+  kDenseRank = 2,
+  kWholeCountStar = 3,
+};
+
+struct WindowRankState {
+  uint64_t base{0};
+  uint64_t head{0};
+  uint64_t dense{0};
+  uint64_t whole_val{0};
+};
+
+// F5/K6: Tier C0 reference for branchless `ROW_NUMBER`/`RANK`/`DENSE_RANK`/
+// whole-partition `COUNT(*)` over `[lo, hi)` (supporting multi-partition
+// `part_mask`, `peer_mask`, and 4096-row chunking via `*state`).
+void EvalWindowRankTierC0(WindowRankMode mode, const uint32_t* order,
+                          const uint8_t* part_mask, const uint8_t* peer_mask,
+                          size_t lo, size_t hi, bool first_preinit,
+                          WindowRankState* state, int64_t* out_ints,
+                          uint8_t* out_nulls) noexcept;
+
+// F5/K6: Tier C0 reference for branchless `LAG`/`LEAD` over `TupleRowLayout`
+// fixed-width 8-byte columns (`INT64`/`DATE`/`TIME`/`DOUBLE`).
+void EvalWindowNavTierC0(const uint8_t* const* row_ptrs, const uint32_t* order,
+                         size_t col_off, size_t null_bit_idx, size_t base,
+                         size_t part_end, size_t lo, size_t hi,
+                         size_t nav_offset, bool is_lag, uint64_t default_bits,
+                         bool default_null, uint64_t* out_bits,
+                         uint8_t* out_nulls) noexcept;
+
+// F5/K6: Invertible fixed-ROWS sliding-frame aggregate kinds (circular-buffer
+// O(1) add/sub in exact `i128`; non-invertible `MIN`/`MAX`/`ExactF64Sum` stay
+// on DABA two-stack queues).
+enum class WindowFixedRowsKind : uint8_t {
+  kCountCol = 0,
+  kSumInt = 1,
+  kAvgInt = 2,
+};
+
+struct WindowFixedRowsState {
+  uint64_t win_lo{0};
+  uint64_t win_hi{0};
+  int64_t cnt{0};
+  uint64_t sum_lo{0};
+  int64_t sum_hi{0};
+};
+
+struct WindowRingSlot {
+  int64_t val{0};
+  uint64_t nn{0};
+};
+
+// F5/K6: Tier C0 reference for fixed `ROWS BETWEEN start_delta AND end_delta`
+// circular-buffer O(1) add/sub over `[rel_lo, rel_hi)` inside partition
+// `[p_start, p_start + m)`. When `ring != nullptr`, `ring_mask + 1` must be a
+// power of 2 >= `end_delta - start_delta + 1`; when `ring == nullptr`, reads
+// exiting rows directly in O(1) RAM. Returns `false` on `kSumInt` INT64
+// overflow or `kAvgInt` `|sum| > 2^53` (caller falls back to exact
+// overflow/Int128-rounding path).
+[[nodiscard]] bool EvalWindowFixedRowsInvertibleTierC0(
+    WindowFixedRowsKind kind, const uint8_t* const* row_ptrs,
+    const uint32_t* order, size_t p_start, size_t m, size_t col_off,
+    size_t null_bit_idx, int64_t start_delta, int64_t end_delta, size_t rel_lo,
+    size_t rel_hi, WindowRingSlot* ring, size_t ring_mask,
+    WindowFixedRowsState* state, uint64_t* out_bits,
+    uint8_t* out_nulls) noexcept;
+
 }  // namespace tinylamb
 
 #endif  // TINYLAMB_EXPRESSION_TIER_C0_HPP

@@ -65,7 +65,10 @@ Not C++ layers; ignored by `check_layering.py` (`IGNORED_PREFIXES`).
   diagnostic `Tier D` (`O0`) modules fail-closed (only when every `jit_stats`
   record for the module stem reports `tier == "D"`) and reports `Tier D`
   separately (`rsp_tier_d` / `rsp_all`); `G0` stays all-tier for baseline
-  comparability.
+  comparability. Stage 3 opt-in requirements: `--require-ht-probe`,
+  `--require-narrow-lanes`, `--require-encoded-reads`,
+  `--require-window-stage`, `--require-sort-stage`, and
+  `--require-zero-probe-fallback` (with `--explain-log`).
 - `check_rule_reachability.py` + `representative_sql_suite.sql` — runs or
   parses real-SQL `EXPLAIN` / `EXPLAIN ANALYZE` / `EXPLAIN (IR)` outputs to
   tabulate `cbo`/`rbo`/`phys`/`expr`/`lamb` rule firings and unexpected

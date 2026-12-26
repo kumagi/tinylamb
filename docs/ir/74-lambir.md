@@ -598,7 +598,8 @@ P2 で取り込み後の最適化と実行から Plan への参照を外す。P2
 |---|---|---|
 | L0 | 実行時 | 現行の計画が許すワーカー数、タイル長の段階調整、予約の調整、退避、偏りへの対処、任意フィルタの迂回。計画の世代は変えない |
 | L1a（Phase 5 有効） | LambIR（wave 完了のブロッキング境界のみ） | `HashBuild` 完了・共有 CTE 公開・分散の封印単位採用など、実測が確定し下流が未着手の境界で、下流のメモリ要求、並列度上限、区画数、集約状態の表現、フィルタ配置、ステージ融合、生成コード、および `ProductPlan::AllowBuildSideFlip()` 許可済みの封印等値内部結合のビルド側を再設定する。結合順は保つ |
-| L1b / L2（凍結） | — | 稼働中グラフの部分差し替え（L1b）と Cascades による結合順・アクセスパス再探索（L2）は実装対象外（凍結）とし、L0 + L1a の実測で回収不能な損失が実証された場合のみ再検討する |
+| L1b（Wave 4 有効・wave 境界限定） | `PipelineLowering`（ブロッキング wave 完了境界のみ） | 先行ブロッキング wave（集約・DISTINCT・Sort・TopN・Window・計画済みビルド側／中規模 HashJoin）を `OocSharedCteSink` で OOC 安全に封印し、実測出力行数が推定から 10 倍以上乖離（かつ `max(est, actual) >= 64`）したときに限り、未着手の下流 HashJoin（ビルド側反転、`kInMemory`/`kHybrid` と動的フィルタ再評価、未着手 2 段内部結合の再結合）および `HashAggregate` 見積りを最大 1 回再構成し、`MakePublishedInput`（`HighOp::kPublishedInput`, `kReady`）経由で同一 MVCC スナップショット・メモリ割り当て・文期限の下で第 2 wave を実行する。稼働中グラフの途中差し替えは行わない |
+| L2（凍結） | — | Cascades による稼働中クエリの結合順・アクセスパス全面再探索（L2）は実装対象外（凍結）を維持し、共有カタログ `TableStatistics` は不変に保つ |
 
 **結合の左右選択（Phase 5 L1a）。** [73](73-execution-contract.md) の L1a 契約により、Cascades が `ProductPlan::AllowBuildSideFlip()` で許可した等値内部結合（残余 ON なし、NULL 非対応、明示ビルド側・動的フィルタ・セミ削減・`BatchNestedLoop` なし）に限り、両側が封印済みの波完了境界で、方向依存フィルタ未公開かつ出力開始前であることを検証して実測ビルドバイト数の小さい側へ反転できる。出力列の対応表、重複、評価順、NULL、照合順序を保存する。先頭モーセルによる予測は偏りを測ってから試す。許可されない結合種別および `L1b` / `L2` は凍結を維持する。
 
@@ -646,7 +647,7 @@ struct RuntimeFacts {
 
 **L1a（P4e、保留）。** [現行の公開順序](../../executor/detail/pipeline/pipeline_ir.cpp) では完了済みステージが先頭から連続し、`ready_after` がその長さを使う。並行実行中の一組（wave）全体の正常終了と公開を待ち、完了部分を固定して未着手の後続を別グラフに構築する。旧グラフの配列や `PipelineStageState::layout` を書き換えない。新グラフ内の番号と依存を再計算し、旧グラフへの参照が必要な間はその所有者を保持する。再分割途中の区画だけの差し替えはこの段階では扱わない。
 
-**L1b（凍結）。** 稼働中の独立した部分グラフの動的差し替えは、ステージ ID・依存辺・公開世代・読者追跡の複雑さに対して適用場面が限られるため実装しない。L1 は上記の wave 境界の L1a に限定する。
+**L1b（Wave 4 有効・wave 境界限定）。** 稼働中ステージの途中差し替えは引き続き禁止しつつ、`PipelineLowering::LowerToExecutor`（[high_ir.cpp](../../executor/high_ir.cpp) の `AdaptiveWaveBoundaryExecutor`）が、単一使用・非揮発性・非相関のコンパクトなブロッキング wave 境界（集約・DISTINCT・Sort・TopN・Window が未着手の後続 HashJoin またはグループ化 `HashAggregate` に接続する箇所。ストリーミング `HashJoin` 出力は実体化せず、両側封印済みで L1a が直接扱う等値内部結合と L12 区画連鎖は分割しない）を 1 回だけ選択する。先行 wave を `OocSharedCteSink` で OOC 安全に封印して実測行数を確定し、`max(est, actual) >= 64` かつ 10 倍以上の乖離を検出したときのみ、未着手の下流部分木を `MakePublishedInput`（`HighOp::kPublishedInput`, `kReady`）に差し替えてビルド側・`HashJoinMode`・動的フィルタ・未着手 2 段内部結合の再結合・`HashAggregate` グループ数見積りを再構成し、同一の `TransactionContext`（MVCC スナップショット・協調タイムアウト）と `QueryMemoryGrant` / `SpillStore` 寿命の下で第 2 wave を起動する（第 2 wave 終了後に `ReleasePayload()` でスピル領域とメモリ予約を解放）。発動時は古い静的 `CompiledPlan` キャッシュエントリを無効化し、`EXPLAIN ANALYZE` には `L1bWaveReopt(...)` を出力する。観測のためだけに非ブロッキングの基底スキャンや結合プローブ出力を実体化しない原則、および共有カタログ `TableStatistics` 不変・L2 凍結は維持する。
 
 各 `ExecutionPlanVersion` は不変の Program、実行グラフへの対応、生成コード、引き継ぐ公開状態への参照を持つ。初期世代はキャッシュ済み Program を共有する。L1 用に、ステージ分け前の関係命令と境界との対応を保存する。変更のない部分は共有し、保持量を予算に含める。
 
@@ -1022,6 +1023,8 @@ LLVM 無効時、混在型、定数列、符号の不一致、ビットマップ
 名前と型が一致し、論理行数が `kDefaultVectorSize` 以下の平坦な数値列に適用する。選択ベクトルの有無でループの入口を分け、NULL ビットマップは入力列ごとに参照する。物理行から値と NULL を読み、論理行順に値と NULL を書く。未選択行は評価しない。NULL を引数に取る算術演算自体は桁あふれを起こさないが、子の演算で発生したエラーは残す。桁あふれを検出したら一時出力を破棄し、同じ式の通常評価に戻ってエラーを確定する。全列が成功するまで出力の公開と入力列の所有権移動を保留する。`lamb_project_jit_batches` は列ごとのカーネル呼び出し数で、桁あふれで破棄した呼び出しも含む。
 
 **選択と複数出力の射影の融合。** `RunLambPipeline` は数値述語の唯一の利用者が直後の射影で、出力が一つ以上の SSA 計算列とゼロ個以上の直接参照列からなり、どちらも共有 CTE や子領域を持たない場合、射影の `stage_program` に `OpKind::kFilter` を含めて記録し（旧 `filter_origin` は廃止、`LambProjectionStage::HasFusedFilter()` で判定）、`VerifyLamb` で入力辺と照合する。EXPLAIN の `select_project=%N.1` は融合候補を示す。走査に吸収された比較は融合しない。実行時にも `ProjectOp::CanFuseFilter` / `TryRunFusedStage` で隣接する `FilterOp` と `ProjectOp` の束縛済みの式と入力スキーマを照合する。
+
+**選択と非グループ集約の融合（P1-2a）。** 末尾の `FilterOp` の後ろが素通し演算子か純粋な列参照の `ProjectOp` だけで非グループ `OocGroupAggSink` に届く場合、`LowerBatch` はその `FilterOp` を `kStage` とし、`BatchFrame::TryFilteredReduce` が未選択のタイルと列対応表を `OocGroupAggSink::TryConsumeFilteredTile` に渡す。シンクは述語を `LambFilterStage::Match` で `LambScalar` に束縛し、`CompileReduceStage` のフィルタ枠に入れて縮約カーネル内で評価する（W レーンの連続ロードとマスク付き更新、選択ベクトルと `masked.gather` なし）。不適格・非同期コンパイル中・SQL エラー・退避のいずれでもバッチを消費せずに辞退し、通常の `FilterOp` と `ConsumeTile` が同じ誤り順序で再実行する。`FilterOp::RecordFusedBatch` が観測行数を保ち、EXPLAIN ANALYZE は `fused_filter_reduce_batches=N` を示す。
 
 INT64 と DOUBLE の相互変換は `CAST` と `SAFE_CAST` を区別する。DOUBLE から整数へは端数がちょうど半分ならゼロから遠い側に丸め、範囲外・NaN・無限大を LLVM の整数変換に渡さない。`SAFE_CAST` が NULL にするのは変換自体のエラーに限り、入力式の失敗は外側に伝える。
 

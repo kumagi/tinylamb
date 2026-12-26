@@ -40,7 +40,7 @@ static_assert(static_cast<uint8_t>(LogType::kTableLayoutMeta) == 20);
 constexpr std::array<uint8_t, 21> kMasks = {
     0,     0, P | S | R, P | S | R | U, P | S | U, P | S | R, P | L,
     P | L, P, P,         P | K | R | U, P | K | U, P,         0,
-    0,     0, 0,         P | K | R,     P | K | R, K | R,     P | L | S};
+    0,     0, 0,         P | K | R,     P | K | R, K | R,     P | L | S | R};
 constexpr std::array<const char*, 21> kNames = {
     "kUnknown",           "kBegin",          "kInsertRow",
     "kUpdateRow",         "kDeleteRow",      "kCompensateUpdate",
@@ -317,33 +317,69 @@ bool LogRecord::DecodeValueSeal(uint64_t* total_length, uint32_t* chunk_size,
   return true;
 }
 
+namespace {
+bool DecodeDeletedDeltaPayload(std::string_view redo_data,
+                               uint64_t* out) noexcept {
+  if (redo_data.empty()) {
+    *out = 0;
+    return true;
+  }
+  if (redo_data.size() != sizeof(uint64_t)) {
+    return false;
+  }
+  uint64_t val = 0;
+  DeserializeU64(redo_data.data(), &val);
+  if (val == 0) {
+    return false;
+  }
+  *out = val;
+  return true;
+}
+}  // namespace
+
+bool LogRecord::DecodeTableLayoutMetaDeletedDelta(
+    uint64_t* deleted_delta_out) const noexcept {
+  return type == LogType::kTableLayoutMeta && deleted_delta_out != nullptr &&
+         DecodeDeletedDeltaPayload(redo_data, deleted_delta_out);
+}
+
 bool LogRecord::IsValidTableLayoutMeta(page_id_t first_pid,
                                        uint64_t layout_epoch,
                                        uint64_t mutation_delta,
-                                       uint16_t meta_flags) noexcept {
+                                       uint16_t meta_flags,
+                                       std::string_view redo_data) noexcept {
   if (first_pid == 0 || first_pid == std::numeric_limits<page_id_t>::max()) {
     return false;
   }
   if ((meta_flags & ~kLayoutMetaValidMask) != 0) {
     return false;
   }
+  uint64_t deleted_delta = 0;
+  if (!DecodeDeletedDeltaPayload(redo_data, &deleted_delta)) {
+    return false;
+  }
   if ((meta_flags & kLayoutMetaDrop) != 0) {
     return meta_flags == kLayoutMetaDrop && layout_epoch == 0 &&
-           mutation_delta == 0;
+           mutation_delta == 0 && deleted_delta == 0;
   }
-  return layout_epoch != 0;
+  return layout_epoch != 0 && deleted_delta <= mutation_delta;
 }
 
 LogRecord LogRecord::TableLayoutMetaLogRecord(lsn_t prev, txn_id_t txn,
                                               page_id_t first_pid,
                                               uint64_t layout_epoch,
                                               uint64_t mutation_delta,
-                                              uint16_t meta_flags) {
+                                              uint16_t meta_flags,
+                                              uint64_t deleted_mutation_delta) {
   LogRecord rec(prev, txn, LogType::kTableLayoutMeta);
   rec.pid = first_pid;
   rec.redo_pid = layout_epoch;
   rec.undo_pid = mutation_delta;
   rec.slot = meta_flags;
+  if (deleted_mutation_delta != 0) {
+    rec.redo_data.resize(sizeof(uint64_t));
+    SerializeU64(rec.redo_data.data(), deleted_mutation_delta);
+  }
   return rec;
 }
 
@@ -461,7 +497,7 @@ size_t LogRecord::Deserialize(const char* src, size_t max_bytes) {
        (key.size() != kValueIdBytes || redo_data.size() != kSealBytes)) ||
       (type == LogType::kTableLayoutMeta &&
        (lsm_had_prev || allocated_page_type != PageType::kUnknown ||
-        !IsValidTableLayoutMeta(pid, redo_pid, undo_pid, slot)))) {
+        !IsValidTableLayoutMeta(pid, redo_pid, undo_pid, slot, redo_data)))) {
     return fail();
   }
   return total;

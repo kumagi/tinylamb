@@ -212,13 +212,14 @@ struct LsmTreeState {
 // along with fuzzy checkpointing and commit-filtered fuzzy recovery.
 class PageManager {  // NOLINT(clang-analyzer-optin.performance.Padding)
  public:
-  static constexpr uint32_t kFuzzyCheckpointVersion = 7;
+  static constexpr uint32_t kFuzzyCheckpointVersion = 8;
 
-  // Durable per-table layout epoch and committed DML mutation counter
-  // (keyed by table first_pid; persisted in snapshot v7 and WAL v11).
+  // Durable per-table layout epoch and committed DML mutation counters
+  // (keyed by table first_pid; persisted in snapshot v8 and WAL v12).
   struct TableLayoutMeta {
     uint64_t layout_epoch{1};
     uint64_t committed_mutations{0};
+    uint64_t committed_deleted_mutations{0};
     lsn_t last_lsn{std::numeric_limits<lsn_t>::max()};
     bool operator==(const TableLayoutMeta&) const = default;
   };
@@ -405,7 +406,8 @@ class PageManager {  // NOLINT(clang-analyzer-optin.performance.Padding)
   void ApplyTableLayoutMeta(page_id_t first_pid, uint64_t layout_epoch,
                             uint64_t mutation_delta, uint16_t meta_flags,
                             lsn_t record_lsn, lsn_t commit_end_lsn,
-                            bool is_replay);
+                            bool is_replay,
+                            uint64_t deleted_mutation_delta = 0);
   void AdvanceTableLayoutEpoch(page_id_t first_pid, uint64_t layout_epoch);
   [[nodiscard]] std::optional<TableLayoutMeta> GetTableLayoutMeta(
       page_id_t first_pid) const;

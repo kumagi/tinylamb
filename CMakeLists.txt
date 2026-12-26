@@ -619,6 +619,13 @@ tinylamb_add_layer(tinylamb_expression
         expression/exact_sum.cpp
         expression/ir_editor.cpp
         expression/jit.cpp
+        expression/jit_agg.cpp
+        expression/jit_core.cpp
+        expression/jit_encoded.cpp
+        expression/jit_helpers.cpp
+        expression/jit_probe.cpp
+        expression/jit_scalar.cpp
+        expression/jit_window_sort.cpp
         expression/scalar_utils.cpp
         expression/stage_opt.cpp
         expression/stage_program.cpp
@@ -738,6 +745,7 @@ tinylamb_add_layer(tinylamb_executor
         plan/incremental_sort_plan.cpp
         plan/band_join_plan.cpp
         plan/free_join_plan.cpp
+        plan/vector_search_plan.cpp
         plan/merge_join_plan.cpp
         plan/set_operation_plan.cpp
         plan/unnest_plan.cpp
@@ -1437,6 +1445,8 @@ add_simple_test(expression/tier_c0_test.cpp)
 add_simple_test(expression/tile_view_test.cpp)
 add_simple_test(query/join_reduction_test.cpp)
 add_simple_test(query/select_rewrites_test.cpp)
+add_simple_test(query/logical_subquery_entry_test.cpp)
+add_simple_test(query/aggregate_filter_test.cpp)
 add_simple_test(table/pax_chunk/pax_chunk_codecs_test.cpp)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
     target_compile_options(pax_chunk_codecs_test PRIVATE ${_pax_compile_opts})
@@ -1470,6 +1480,7 @@ add_simple_test(plan/sort_shape_test.cpp)
 add_simple_test(plan/aggregate_shape_test.cpp)
 add_simple_test(plan/window_shape_test.cpp)
 add_simple_test(plan/implementation_rules_test.cpp)
+add_simple_test(plan/join_ce_test.cpp)
 add_simple_test(plan/phase0_contract_test.cpp)
 add_simple_test(plan/rpt_transfer_pass_test.cpp)
 add_simple_test(plan/full_scan_plan_test.cpp)
@@ -1595,6 +1606,7 @@ add_simple_test(executor/multi_index_covering_scan_test.cpp)
 add_simple_test(executor/late_materialization_join_test.cpp)
 add_simple_test(plan/cascades_rules_coverage_test.cpp)
 add_simple_test(plan/normalize/decorrelate_test.cpp)
+add_simple_test(plan/normalize/rbo_sarg_propagation_test.cpp)
 add_simple_test(type/interval_test.cpp)
 add_simple_test(transaction/transaction_coverage_test.cpp)
 add_simple_test(expression/expr_extra_test.cpp)

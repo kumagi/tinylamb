@@ -33,6 +33,7 @@
 #include "plan/full_scan_plan.hpp"
 #include "query/googlesql_ast_visitor.hpp"
 #include "query/grouped_pipeline_lowering.hpp"
+#include "query/plan_cache.hpp"
 #include "query/sql_engine.hpp"
 #include "table/table_statistics.hpp"
 #include "type/column.hpp"
@@ -1101,10 +1102,29 @@ TEST(PipelineRuntimeFactsSqlTest,
   ASSERT_EQ(ctx.Abort(), Status::kSuccess);
 }
 
-TEST(PipelineRuntimeFactsSqlTest,
-     CeFeedbackDoesNotRecordEcDerivedJoinUnderSubsetKey) {
-  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
-                        Database::Create("p3a_ecfb_" + RandomString()));
+// ec_a JOIN ec_b ON ec_a.x = ec_b.y JOIN ec_c ON ec_b.y = ec_c.z WHERE <res>:
+// Stage 1b closes the equality class with the EC-derived ec_a.x = ec_c.z, so
+// {ec_a, ec_c} can join first. Its CE feedback must never be recorded under
+// the subset key that omits that edge (or under the bare cross key).
+struct EcFeedbackRun {
+  std::string explain_text;
+  bool ran{false};
+  bool ac_subset_recorded{false};
+  bool ac_cross_recorded{false};
+  std::optional<double> ac_closed_rows;  // key {res, ec_a.x = ec_c.z}
+  size_t remaining_after_b{0};
+  size_t expected_surviving{0};
+  std::string subset_est_before;
+  std::string subset_est_after;
+};
+
+EcFeedbackRun RunEcDerivedFeedbackQuery(std::string_view residual_sql,
+                                        const Expression& residual) {
+  EcFeedbackRun out;
+  auto db_or = Database::Create("p3a_ecfb_" + RandomString());
+  EXPECT_TRUE(db_or.HasValue());
+  if (!db_or.HasValue()) return out;
+  std::unique_ptr<Database> db = db_or.MoveValue();
   SqlEngine engine(*db);
   auto ctx = db->BeginContext();
   const auto exec_all = [&](std::string_view sql) -> std::vector<Row> {
@@ -1139,7 +1159,7 @@ TEST(PipelineRuntimeFactsSqlTest,
   exec_all("ANALYZE ec_a");
   exec_all("ANALYZE ec_b");
   exec_all("ANALYZE ec_c");
-  ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  EXPECT_EQ(ctx.PreCommit(), Status::kSuccess);
   engine.CeFeedback().Clear();
   ctx = db->BeginContext();
 
@@ -1152,105 +1172,152 @@ TEST(PipelineRuntimeFactsSqlTest,
     }
     return {};
   };
-  const std::string subset_est_before = extract_est(exec_all(
-      "EXPLAIN SELECT ec_a.p FROM ec_a, ec_c WHERE ec_a.p + ec_c.q > 3"));
-  const auto explain_rows = exec_all(
-      "EXPLAIN SELECT ec_a.p, ec_c.q FROM ec_a JOIN ec_b ON ec_a.x = ec_b.y "
-      "JOIN ec_c ON ec_b.y = ec_c.z WHERE ec_a.p + ec_c.q > 3");
-  const auto run_rows = exec_all(
-      "SELECT ec_a.p FROM ec_a JOIN ec_b ON ec_a.x = ec_b.y "
-      "JOIN ec_c ON ec_b.y = ec_c.z WHERE ec_a.p + ec_c.q > 3");
-  const std::string subset_est_after = extract_est(exec_all(
-      "EXPLAIN SELECT ec_a.p FROM ec_a, ec_c WHERE ec_a.p + ec_c.q > 3"));
-  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, ta, ctx.GetTable("ec_a"));
-  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tc, ctx.GetTable("ec_c"));
-  const std::vector<feedback::RelationInstance> a_inst{
-      {.alias = "ec_a",
-       .physical_table = "ec_a",
-       .layout_generation = ta->LayoutGeneration()}};
-  const std::vector<feedback::RelationInstance> c_inst{
-      {.alias = "ec_c",
-       .physical_table = "ec_c",
-       .layout_generation = tc->LayoutGeneration()}};
-  const std::vector<feedback::RelationInstance> ac_inst{
-      {.alias = "ec_a",
-       .physical_table = "ec_a",
-       .layout_generation = ta->LayoutGeneration()},
-      {.alias = "ec_c",
-       .physical_table = "ec_c",
-       .layout_generation = tc->LayoutGeneration()}};
-  const Expression sum_gt_3 = BinaryExpressionExp(
-      BinaryExpressionExp(ColumnValueExp("ec_a.p"), BinaryOperation::kAdd,
-                          ColumnValueExp("ec_c.q")),
-      BinaryOperation::kGreaterThan, ConstantValueExp(Value(int64_t{3})));
+  const std::string where(residual_sql);
+  const std::string subset_sql =
+      "EXPLAIN SELECT ec_a.p FROM ec_a, ec_c WHERE " + where;
+  const std::string join_sql =
+      "SELECT ec_a.p, ec_c.q FROM ec_a JOIN ec_b ON ec_a.x = ec_b.y "
+      "JOIN ec_c ON ec_b.y = ec_c.z WHERE " +
+      where;
+  out.subset_est_before = extract_est(exec_all(subset_sql));
+  const auto explain_rows = exec_all("EXPLAIN " + join_sql);
+  out.ran = !exec_all(join_sql).empty();
+  out.subset_est_after = extract_est(exec_all(subset_sql));
+  for (const Row& r : explain_rows) {
+    out.explain_text.append(r[0].AsStringView());
+    out.explain_text.push_back('\n');
+  }
+
+  auto ta = ctx.GetTable("ec_a");
+  auto tc = ctx.GetTable("ec_c");
+  EXPECT_TRUE(ta.HasValue() && tc.HasValue());
+  if (!ta.HasValue() || !tc.HasValue()) return out;
+  const feedback::RelationInstance a_rel{
+      .alias = "ec_a",
+      .physical_table = "ec_a",
+      .layout_generation = ta.Value()->LayoutGeneration()};
+  const feedback::RelationInstance c_rel{
+      .alias = "ec_c",
+      .physical_table = "ec_c",
+      .layout_generation = tc.Value()->LayoutGeneration()};
+  const auto key = [](cascades::LogicalOperator op,
+                      const std::vector<feedback::RelationInstance>& rels,
+                      const std::vector<Expression>& preds) {
+    const auto k = feedback::BuildCanonicalFeedbackKey(static_cast<uint8_t>(op),
+                                                       rels, preds);
+    EXPECT_TRUE(k.has_value());
+    return k.value_or(feedback::FeedbackKey{});
+  };
   const Expression eq_xz =
       BinaryExpressionExp(ColumnValueExp("ec_a.x"), BinaryOperation::kEquals,
                           ColumnValueExp("ec_c.z"));
-  const std::vector<Expression> ac_preds{sum_gt_3};
-  const std::vector<Expression> ac_eq_preds{sum_gt_3, eq_xz};
-  const auto a_key_opt = feedback::BuildCanonicalFeedbackKey(
-      static_cast<uint8_t>(cascades::LogicalOperator::kScan), a_inst, {});
-  const auto c_key_opt = feedback::BuildCanonicalFeedbackKey(
-      static_cast<uint8_t>(cascades::LogicalOperator::kScan), c_inst, {});
-  const auto ac_key_opt = feedback::BuildCanonicalFeedbackKey(
-      static_cast<uint8_t>(cascades::LogicalOperator::kJoin), ac_inst,
-      ac_preds);
-  const auto ac_cross_key_opt = feedback::BuildCanonicalFeedbackKey(
-      static_cast<uint8_t>(cascades::LogicalOperator::kJoin), ac_inst, {});
-  const auto ac_eq_key_opt = feedback::BuildCanonicalFeedbackKey(
-      static_cast<uint8_t>(cascades::LogicalOperator::kJoin), ac_inst,
-      ac_eq_preds);
-  ASSERT_TRUE(a_key_opt.has_value());
-  ASSERT_TRUE(c_key_opt.has_value());
-  ASSERT_TRUE(ac_key_opt.has_value());
-  ASSERT_TRUE(ac_cross_key_opt.has_value());
-  ASSERT_TRUE(ac_eq_key_opt.has_value());
-  const feedback::FeedbackKey a_key = *a_key_opt;
-  const feedback::FeedbackKey c_key = *c_key_opt;
-  const feedback::FeedbackKey ac_key = *ac_key_opt;
-  const feedback::FeedbackKey ac_cross_key = *ac_cross_key_opt;
-  const feedback::FeedbackKey ac_eq_key = *ac_eq_key_opt;
-  const auto ac_obs = engine.CeFeedback().Peek(ac_key);
-  const auto ac_cross_obs = engine.CeFeedback().Peek(ac_cross_key);
+  const auto a_key = key(cascades::LogicalOperator::kScan, {a_rel}, {});
+  const auto c_key = key(cascades::LogicalOperator::kScan, {c_rel}, {});
+  const auto ac_subset_key =
+      key(cascades::LogicalOperator::kJoin, {a_rel, c_rel}, {residual});
+  const auto ac_cross_key =
+      key(cascades::LogicalOperator::kJoin, {a_rel, c_rel}, {});
+  const auto ac_closed_key =
+      key(cascades::LogicalOperator::kJoin, {a_rel, c_rel}, {residual, eq_xz});
+  out.ac_subset_recorded = engine.CeFeedback().Peek(ac_subset_key).has_value();
+  out.ac_cross_recorded = engine.CeFeedback().Peek(ac_cross_key).has_value();
   // Drop entries referencing ec_b (including the 3-table root); only the
-  // unfiltered base scans and the exact {ec_a, ec_c} key carrying the closed
-  // transitive equality (ec_a.x = ec_c.z) may survive — never a subset key.
+  // unfiltered base scans and the exact closed {ec_a, ec_c} key may survive.
   (void)engine.CeFeedback().InvalidateTable("ec_b");
   const auto a_obs = engine.CeFeedback().Peek(a_key);
   const auto c_obs = engine.CeFeedback().Peek(c_key);
-  const auto ac_eq_obs = engine.CeFeedback().Peek(ac_eq_key);
-  const size_t expected_surviving = (a_obs.has_value() ? 1U : 0U) +
-                                    (c_obs.has_value() ? 1U : 0U) +
-                                    (ac_eq_obs.has_value() ? 1U : 0U);
-  const size_t remaining_after_b = engine.CeFeedback().Size();
-
-  std::string explain_text;
-  for (const Row& r : explain_rows) {
-    explain_text.append(r[0].AsStringView());
-    explain_text.push_back('\n');
+  const auto ac_closed_obs = engine.CeFeedback().Peek(ac_closed_key);
+  if (ac_closed_obs.has_value()) {
+    out.ac_closed_rows = ac_closed_obs->observed_rows;
   }
-  EXPECT_TRUE(explain_text.find("ec_a.x=ec_c.z") != std::string::npos ||
-              explain_text.find("ec_c.z=ec_a.x") != std::string::npos)
-      << explain_text;
-  EXPECT_FALSE(run_rows.empty());
-  EXPECT_FALSE(ac_obs.has_value());
-  EXPECT_FALSE(ac_cross_obs.has_value());
-  ASSERT_TRUE(ac_eq_obs.has_value());
-  EXPECT_DOUBLE_EQ(ac_eq_obs->observed_rows, 98.0);
-  EXPECT_EQ(remaining_after_b, expected_surviving);
+  out.expected_surviving = (a_obs.has_value() ? 1U : 0U) +
+                           (c_obs.has_value() ? 1U : 0U) +
+                           (ac_closed_obs.has_value() ? 1U : 0U);
+  out.remaining_after_b = engine.CeFeedback().Size();
   if (a_obs.has_value()) {
     EXPECT_DOUBLE_EQ(a_obs->observed_rows, 20.0);
   }
   if (c_obs.has_value()) {
     EXPECT_DOUBLE_EQ(c_obs->observed_rows, 20.0);
   }
-  EXPECT_FALSE(subset_est_before.empty());
-  EXPECT_EQ(subset_est_after, subset_est_before);
-  ASSERT_EQ(ctx.Abort(), Status::kSuccess);
+  EXPECT_EQ(ctx.Abort(), Status::kSuccess);
+  return out;
+}
+
+// Indentation of the first "Plan nodes:" line containing `needle`, or npos.
+size_t PlanNodeDepth(const std::string& explain, std::string_view needle) {
+  const size_t nodes = explain.find("Plan nodes:");
+  if (nodes == std::string::npos) return std::string::npos;
+  std::istringstream lines(explain.substr(nodes));
+  for (std::string line; std::getline(lines, line);) {
+    if (line.find(needle) != std::string::npos) {
+      return line.find_first_not_of(' ');
+    }
+  }
+  return std::string::npos;
 }
 
 TEST(PipelineRuntimeFactsSqlTest,
-     CeFeedbackSkipsBoundedIndexScanEvenUnderSelection) {
+     CeFeedbackDoesNotRecordEcDerivedJoinUnderSubsetKey) {
+  // `p + q > 3` may overflow, so it stays on the cut that completes
+  // {ec_a, ec_b, ec_c} and never runs on ec_a x ec_c pairs ec_b would
+  // reject. ec_a still joins ec_c first through the EC-derived edge; that
+  // node applies only ec_a.x = ec_c.z, which matches no WHERE-derived key
+  // over {ec_a, ec_c} (all of them include the residual), so nothing is
+  // recorded for it.
+  const Expression residual = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp("ec_a.p"), BinaryOperation::kAdd,
+                          ColumnValueExp("ec_c.q")),
+      BinaryOperation::kGreaterThan, ConstantValueExp(Value(int64_t{3})));
+
+  const EcFeedbackRun run =
+      RunEcDerivedFeedbackQuery("ec_a.p + ec_c.q > 3", residual);
+
+  size_t ac_depth = PlanNodeDepth(run.explain_text, "[ec_a.x=ec_c.z]");
+  if (ac_depth == std::string::npos) {
+    ac_depth = PlanNodeDepth(run.explain_text, "[ec_c.z=ec_a.x]");
+  }
+  const size_t residual_depth =
+      PlanNodeDepth(run.explain_text, "Selection est_rows=");
+  ASSERT_NE(ac_depth, std::string::npos) << run.explain_text;
+  ASSERT_NE(residual_depth, std::string::npos) << run.explain_text;
+  EXPECT_LT(residual_depth, ac_depth) << run.explain_text;
+  EXPECT_TRUE(run.ran);
+  EXPECT_FALSE(run.ac_subset_recorded);
+  EXPECT_FALSE(run.ac_cross_recorded);
+  EXPECT_FALSE(run.ac_closed_rows.has_value());
+  EXPECT_EQ(run.remaining_after_b, run.expected_surviving);
+  EXPECT_FALSE(run.subset_est_before.empty());
+  EXPECT_EQ(run.subset_est_after, run.subset_est_before);
+}
+
+TEST(PipelineRuntimeFactsSqlTest,
+     CeFeedbackRecordsEcDerivedJoinUnderClosedKey) {
+  // A pure residual may run on the {ec_a, ec_c} join, which then applies
+  // exactly {p <> q, ec_a.x = ec_c.z}: recorded under that closed key only
+  // (100 x = z pairs minus the 20 with p = q).
+  const Expression residual =
+      BinaryExpressionExp(ColumnValueExp("ec_a.p"), BinaryOperation::kNotEquals,
+                          ColumnValueExp("ec_c.q"));
+
+  const EcFeedbackRun run =
+      RunEcDerivedFeedbackQuery("ec_a.p <> ec_c.q", residual);
+
+  EXPECT_TRUE(run.explain_text.find("ec_a.x=ec_c.z") != std::string::npos ||
+              run.explain_text.find("ec_c.z=ec_a.x") != std::string::npos)
+      << run.explain_text;
+  EXPECT_TRUE(run.ran);
+  EXPECT_FALSE(run.ac_subset_recorded);
+  EXPECT_FALSE(run.ac_cross_recorded);
+  ASSERT_TRUE(run.ac_closed_rows.has_value());
+  EXPECT_DOUBLE_EQ(*run.ac_closed_rows, 80.0);
+  EXPECT_EQ(run.remaining_after_b, run.expected_surviving);
+  EXPECT_FALSE(run.subset_est_before.empty());
+  EXPECT_EQ(run.subset_est_after, run.subset_est_before);
+}
+
+TEST(PipelineRuntimeFactsSqlTest,
+     CeFeedbackRecordsVerifiedBoundedIndexScanAndRejectsEcDerived) {
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
                         Database::Create("p3a_ixfb_" + RandomString()));
   SqlEngine engine(*db);
@@ -1277,6 +1344,8 @@ TEST(PipelineRuntimeFactsSqlTest,
   engine.CeFeedback().Clear();
   ctx = db->BeginContext();
 
+  // Direct predicate on indexed ix_a.x: seek bounds are implied solely by
+  // ScanPredicate(), so standalone ix_a feedback IS safely recorded.
   const auto explain_rows = exec_all(
       "EXPLAIN SELECT ix_a.p FROM ix_a JOIN ix_b ON ix_a.x = ix_b.y "
       "WHERE ix_a.x = 7 AND ix_a.p > 0");
@@ -1293,7 +1362,563 @@ TEST(PipelineRuntimeFactsSqlTest,
   }
   EXPECT_NE(explain_text.find("IndexScan"), std::string::npos) << explain_text;
   EXPECT_EQ(run_rows.size(), 1U);
-  EXPECT_EQ(remaining_ix_a, 0U);
+  EXPECT_EQ(remaining_ix_a, 1U);
+
+  // Ranged IndexScan (BETWEEN) also records safely.
+  engine.CeFeedback().Clear();
+  const auto range_rows = exec_all(
+      "SELECT ix_a.p FROM ix_a JOIN ix_b ON ix_a.x = ix_b.y "
+      "WHERE ix_a.x BETWEEN 5 AND 10");
+  (void)engine.CeFeedback().InvalidateTable("ix_b");
+  EXPECT_EQ(range_rows.size(), 6U);
+  EXPECT_EQ(engine.CeFeedback().Size(), 1U);
+
+  // EC-derived seek bound on ix_a (ix_a.x = 7 inferred from ix_b.y = 7 via
+  // ix_a.x = ix_b.y) must NOT record under standalone ix_a (`ix_a.p > 0`).
+  engine.CeFeedback().Clear();
+  const auto ec_rows = exec_all(
+      "SELECT ix_a.p FROM ix_a JOIN ix_b ON ix_a.x = ix_b.y "
+      "WHERE ix_b.y = 7 AND ix_a.p > 0");
+  (void)engine.CeFeedback().InvalidateTable("ix_b");
+  EXPECT_EQ(ec_rows.size(), 1U);
+  EXPECT_EQ(engine.CeFeedback().Size(), 0U);
+  ASSERT_EQ(ctx.Abort(), Status::kSuccess);
+}
+
+TEST(PipelineRuntimeFactsSqlTest,
+     CeFeedbackTemplateGeneralizesCorrelatedPredicatesToUnseenLiterals) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("p3a_tmpl_" + RandomString()));
+  SqlEngine engine(*db);
+  auto ctx = db->BeginContext();
+  const auto exec_all = [&](std::string_view sql) -> std::vector<Row> {
+    auto res = engine.Execute(ctx, sql);
+    EXPECT_TRUE(res.HasValue()) << sql << ": " << res.GetStatus();
+    if (!res.HasValue()) return {};
+    auto rows = res.Value().Collect();
+    EXPECT_EQ(res.Value().GetStatus(), Status::kSuccess) << sql;
+    return rows;
+  };
+  exec_all("CREATE TABLE corr_t (id INT64 NOT NULL, a INT64 NOT NULL)");
+  exec_all("CREATE TABLE corr_u (id INT64 NOT NULL, b INT64 NOT NULL)");
+  // Cross-table correlated predicates: every row with corr_t.a = k joins with
+  // the exact same id in corr_u having corr_u.b = k. Single-table stats and
+  // reservoir samples cannot observe this cross-table correlation, so cold
+  // join estimation predicts 40 * 40 / 2000 = 0.8 (~1 row) while actual is 40.
+  exec_all(
+      "INSERT INTO corr_t SELECT n, MOD(n, 50) "
+      "FROM UNNEST(GENERATE_ARRAY(0, 1999)) AS n");
+  exec_all(
+      "INSERT INTO corr_u SELECT n, MOD(n, 50) "
+      "FROM UNNEST(GENERATE_ARRAY(0, 1999)) AS n");
+  exec_all("ANALYZE corr_t");
+  exec_all("ANALYZE corr_u");
+  ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  engine.CeFeedback().Clear();
+  ctx = db->BeginContext();
+
+  const auto explain_root_est = [&](std::string_view sql) -> double {
+    const auto rows = exec_all(sql);
+    std::string text;
+    for (const Row& r : rows) {
+      text.append(r[0].AsStringView());
+      text.push_back('\n');
+    }
+    const size_t pos = text.find("est_rows=");
+    if (pos == std::string::npos) return -1.0;
+    return std::stod(text.substr(pos + 9));
+  };
+  const double cold_est_11 = explain_root_est(
+      "EXPLAIN SELECT corr_t.id FROM corr_t "
+      "JOIN corr_u ON corr_t.id = corr_u.id "
+      "WHERE corr_t.a = 11 AND corr_u.b = 11");
+  const auto rows_10 = exec_all(
+      "SELECT corr_t.id FROM corr_t JOIN corr_u ON corr_t.id = corr_u.id "
+      "WHERE corr_t.a = 10 AND corr_u.b = 10");
+  const uint64_t tmpl_hits_before = engine.CeFeedback().TemplateHitCount();
+  const double warm_est_11 = explain_root_est(
+      "EXPLAIN SELECT corr_t.id FROM corr_t "
+      "JOIN corr_u ON corr_t.id = corr_u.id "
+      "WHERE corr_t.a = 11 AND corr_u.b = 11");
+
+  EXPECT_EQ(rows_10.size(), 40U);
+  EXPECT_GE(engine.CeFeedback().TemplateSize(), 1U);
+  EXPECT_GT(engine.CeFeedback().TemplateHitCount(), tmpl_hits_before);
+  EXPECT_GT(cold_est_11, 0.0);
+  EXPECT_GT(warm_est_11, cold_est_11 * 2.0)
+      << "cold=" << cold_est_11 << " warm=" << warm_est_11;
+  // Shared catalog stats must remain unchanged.
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, stats,
+                        ctx.GetStats("corr_t"));
+  EXPECT_EQ(stats->Rows(), 2000U);
+  ASSERT_EQ(ctx.Abort(), Status::kSuccess);
+}
+
+TEST(PipelineRuntimeFactsSqlTest,
+     CeFeedbackTemplateNoSelfDecayAcrossRepeatedReplays) {
+  PreparedPlanCache::Instance().Clear();
+  CurrentCompiledPlans().clear();
+  CurrentPspTemplates().Clear();
+  const ScopeExit cleanup([] {
+    PreparedPlanCache::Instance().Clear();
+    CurrentCompiledPlans().clear();
+    CurrentPspTemplates().Clear();
+  });
+
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("p3a_nodecay_" + RandomString()));
+  SqlEngine engine(*db);
+  auto ctx = db->BeginContext();
+  const auto exec_all = [&](std::string_view sql) -> std::vector<Row> {
+    auto res = engine.Execute(ctx, sql);
+    EXPECT_TRUE(res.HasValue()) << sql << ": " << res.GetStatus();
+    if (!res.HasValue()) return {};
+    auto rows = res.Value().Collect();
+    EXPECT_EQ(res.Value().GetStatus(), Status::kSuccess) << sql;
+    return rows;
+  };
+  exec_all("CREATE TABLE nd_t (id INT64 NOT NULL, a INT64 NOT NULL)");
+  exec_all("CREATE TABLE nd_u (id INT64 NOT NULL, b INT64 NOT NULL)");
+  exec_all(
+      "INSERT INTO nd_t SELECT n, MOD(n, 50) "
+      "FROM UNNEST(GENERATE_ARRAY(0, 1999)) AS n");
+  exec_all(
+      "INSERT INTO nd_u SELECT n, MOD(n, 50) "
+      "FROM UNNEST(GENERATE_ARRAY(0, 1999)) AS n");
+  exec_all("ANALYZE nd_t");
+  exec_all("ANALYZE nd_u");
+  ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  engine.CeFeedback().Clear();
+  ctx = db->BeginContext();
+
+  const auto explain_root_est = [&](std::string_view sql) -> double {
+    const auto rows = exec_all(sql);
+    std::string text;
+    for (const Row& r : rows) {
+      text.append(r[0].AsStringView());
+      text.push_back('\n');
+    }
+    const size_t pos = text.find("est_rows=");
+    if (pos == std::string::npos) return -1.0;
+    return std::stod(text.substr(pos + 9));
+  };
+  const double cold_est_11 = explain_root_est(
+      "EXPLAIN SELECT nd_t.id FROM nd_t JOIN nd_u ON nd_t.id = nd_u.id "
+      "WHERE nd_t.a = 11 AND nd_u.b = 11");
+  ASSERT_GT(cold_est_11, 0.0);
+
+  // First execution of (a=10, b=10) records exact and template observations
+  // against raw_estimated_rows (~cold_est_11), yielding ~sqrt(R) shrinkage.
+  ASSERT_EQ(exec_all("SELECT nd_t.id FROM nd_t JOIN nd_u ON nd_t.id = nd_u.id "
+                     "WHERE nd_t.a = 10 AND nd_u.b = 10")
+                .size(),
+            40U);
+  const double warm_est_after_1 = explain_root_est(
+      "EXPLAIN SELECT nd_t.id FROM nd_t JOIN nd_u ON nd_t.id = nd_u.id "
+      "WHERE nd_t.a = 11 AND nd_u.b = 11");
+  ASSERT_GT(warm_est_after_1, cold_est_11 * 2.0);
+
+  // Re-executing the exact same query 5 more times MUST NOT decay the template
+  // estimate; because ratios are computed against pre-feedback
+  // PlanBase::RawEstimatedRows(), shrinkage grows past sqrt(R) toward actual.
+  for (int i = 0; i < 5; ++i) {
+    ASSERT_EQ(
+        exec_all("SELECT nd_t.id FROM nd_t JOIN nd_u ON nd_t.id = nd_u.id "
+                 "WHERE nd_t.a = 10 AND nd_u.b = 10")
+            .size(),
+        40U);
+  }
+  const double warm_est_after_6 = explain_root_est(
+      "EXPLAIN SELECT nd_t.id FROM nd_t JOIN nd_u ON nd_t.id = nd_u.id "
+      "WHERE nd_t.a = 11 AND nd_u.b = 11");
+  EXPECT_GT(warm_est_after_6, warm_est_after_1)
+      << "cold=" << cold_est_11 << " after_1=" << warm_est_after_1
+      << " after_6=" << warm_est_after_6;
+
+  // Running distinct sibling literals further converges past sqrt(R).
+  for (int k : {12, 13, 14}) {
+    const std::string q =
+        "SELECT nd_t.id FROM nd_t JOIN nd_u ON nd_t.id = nd_u.id "
+        "WHERE nd_t.a = " +
+        std::to_string(k) + " AND nd_u.b = " + std::to_string(k);
+    ASSERT_EQ(exec_all(q).size(), 40U);
+  }
+  const double warm_est_after_9 = explain_root_est(
+      "EXPLAIN SELECT nd_t.id FROM nd_t JOIN nd_u ON nd_t.id = nd_u.id "
+      "WHERE nd_t.a = 11 AND nd_u.b = 11");
+  EXPECT_GE(warm_est_after_9, warm_est_after_6)
+      << "after_6=" << warm_est_after_6 << " after_9=" << warm_est_after_9;
+  ASSERT_EQ(ctx.Abort(), Status::kSuccess);
+}
+
+TEST(PipelineRuntimeFactsSqlTest,
+     CeFeedbackAnalyticalAggregateRecordsJoinAndImprovesSiblingLiteral) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("p3a_aggfb_" + RandomString()));
+  SqlEngine engine(*db);
+  auto ctx = db->BeginContext();
+  const auto exec_all = [&](std::string_view sql) -> std::vector<Row> {
+    auto res = engine.Execute(ctx, sql);
+    EXPECT_TRUE(res.HasValue()) << sql << ": " << res.GetStatus();
+    if (!res.HasValue()) return {};
+    auto rows = res.Value().Collect();
+    EXPECT_EQ(res.Value().GetStatus(), Status::kSuccess) << sql;
+    return rows;
+  };
+  exec_all("CREATE TABLE agg_t (id INT64 NOT NULL, a INT64 NOT NULL)");
+  exec_all("CREATE TABLE agg_u (id INT64 NOT NULL, b INT64 NOT NULL)");
+  exec_all(
+      "INSERT INTO agg_t SELECT n, MOD(n, 50) "
+      "FROM UNNEST(GENERATE_ARRAY(0, 1999)) AS n");
+  exec_all(
+      "INSERT INTO agg_u SELECT n, MOD(n, 50) "
+      "FROM UNNEST(GENERATE_ARRAY(0, 1999)) AS n");
+  exec_all("ANALYZE agg_t");
+  exec_all("ANALYZE agg_u");
+  ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  engine.CeFeedback().Clear();
+  ctx = db->BeginContext();
+
+  const auto explain_join_est = [&](std::string_view sql) -> double {
+    const auto rows = exec_all(sql);
+    for (const Row& r : rows) {
+      const std::string_view line = r[0].AsStringView();
+      if (line.find("Join") != std::string_view::npos) {
+        const size_t pos = line.find("est_rows=");
+        if (pos != std::string_view::npos) {
+          return std::stod(std::string(line.substr(pos + 9)));
+        }
+      }
+    }
+    return -1.0;
+  };
+
+  const double cold_join_est = explain_join_est(
+      "EXPLAIN SELECT COUNT(*) FROM agg_t "
+      "JOIN agg_u ON agg_t.id = agg_u.id "
+      "WHERE agg_t.a = 11 AND agg_u.b = 11");
+  ASSERT_GT(cold_join_est, 0.0);
+
+  // Analytical COUNT(*) over join must record intermediate join CE feedback.
+  const auto cnt_rows = exec_all(
+      "SELECT COUNT(*) FROM agg_t JOIN agg_u ON agg_t.id = agg_u.id "
+      "WHERE agg_t.a = 10 AND agg_u.b = 10");
+  ASSERT_EQ(cnt_rows.size(), 1U);
+  EXPECT_EQ(cnt_rows[0][0], Value(int64_t{40}));
+  EXPECT_GE(engine.CeFeedback().Size(), 1U);
+  EXPECT_GE(engine.CeFeedback().TemplateSize(), 1U);
+
+  const uint64_t tmpl_hits_before = engine.CeFeedback().TemplateHitCount();
+  const double warm_join_est = explain_join_est(
+      "EXPLAIN SELECT COUNT(*) FROM agg_t "
+      "JOIN agg_u ON agg_t.id = agg_u.id "
+      "WHERE agg_t.a = 11 AND agg_u.b = 11");
+  EXPECT_GT(engine.CeFeedback().TemplateHitCount(), tmpl_hits_before);
+  EXPECT_GT(warm_join_est, cold_join_est * 2.0)
+      << "cold=" << cold_join_est << " warm=" << warm_join_est;
+
+  // Analytical GROUP BY ... ORDER BY ... LIMIT above blocking aggregation must
+  // also record clean intermediate join observations.
+  engine.CeFeedback().Clear();
+  const auto grp_rows = exec_all(
+      "SELECT agg_t.a, COUNT(*) FROM agg_t JOIN agg_u ON agg_t.id = agg_u.id "
+      "WHERE agg_t.a = 12 AND agg_u.b = 12 "
+      "GROUP BY agg_t.a ORDER BY COUNT(*) DESC LIMIT 5");
+  ASSERT_EQ(grp_rows.size(), 1U);
+  EXPECT_EQ(grp_rows[0][1], Value(int64_t{40}));
+  EXPECT_GE(engine.CeFeedback().Size(), 1U);
+  EXPECT_GE(engine.CeFeedback().TemplateSize(), 1U);
+  ASSERT_EQ(ctx.Abort(), Status::kSuccess);
+}
+
+TEST(PipelineRuntimeFactsSqlTest,
+     CeFeedbackPspReplayDifferentLiteralDoesNotCorruptTemplate) {
+  PreparedPlanCache::Instance().Clear();
+  CurrentCompiledPlans().clear();
+  CurrentPspTemplates().Clear();
+  const ScopeExit cleanup([] {
+    PreparedPlanCache::Instance().Clear();
+    CurrentCompiledPlans().clear();
+    CurrentPspTemplates().Clear();
+  });
+
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("p3a_pspfb_" + RandomString()));
+  SqlEngine engine(*db);
+  auto ctx = db->BeginContext();
+  const auto exec_all = [&](std::string_view sql) -> std::vector<Row> {
+    auto res = engine.Execute(ctx, sql);
+    EXPECT_TRUE(res.HasValue()) << sql << ": " << res.GetStatus();
+    if (!res.HasValue()) return {};
+    auto rows = res.Value().Collect();
+    EXPECT_EQ(res.Value().GetStatus(), Status::kSuccess) << sql;
+    return rows;
+  };
+  exec_all("CREATE TABLE psp_skew (k INT64 NOT NULL, v INT64 NOT NULL)");
+  // k = 1 has 15 rows (1.5%), k = 2 has 95 rows (9.5%) -> both fall in the same
+  // PSP selectivity bucket [1%, 10%] so k = 2 replays k = 1's cached plan while
+  // having a 6.3x different row count.
+  exec_all(
+      "INSERT INTO psp_skew SELECT 1, n "
+      "FROM UNNEST(GENERATE_ARRAY(0, 14)) AS n");
+  exec_all(
+      "INSERT INTO psp_skew SELECT 2, n "
+      "FROM UNNEST(GENERATE_ARRAY(0, 94)) AS n");
+  exec_all(
+      "INSERT INTO psp_skew SELECT 3 + MOD(n, 45), n "
+      "FROM UNNEST(GENERATE_ARRAY(0, 889)) AS n");
+  exec_all("ANALYZE psp_skew");
+  ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+
+  ctx = db->BeginReadOnlyContext();
+  // Fill parameterized compiled plan cache with literal k = 1 (est ~ 15).
+  const auto r1 = exec_all("SELECT v FROM psp_skew WHERE k = 1");
+  ASSERT_EQ(r1.size(), 15U);
+  engine.CeFeedback().Clear();
+  const uint64_t replays_before = PlanCacheStats().replays.load();
+
+  // Cross-parameter PSP replay with k = 2 (95 rows != est(1) ~ 15):
+  // exact observation for k = 2 is recorded under k = 2's own key (preserving
+  // PSP hysteresis without overwriting k = 1), while template feedback MUST
+  // NOT be polluted by 95 / est(1).
+  const auto r2 = exec_all("SELECT v FROM psp_skew WHERE k = 2");
+  ASSERT_EQ(r2.size(), 95U);
+  EXPECT_EQ(PlanCacheStats().replays.load(), replays_before + 1);
+  EXPECT_EQ(engine.CeFeedback().TemplateSize(), 0U);
+  EXPECT_EQ(engine.CeFeedback().Size(), 1U);
+
+  // Exact-parameter replay with k = 1 (same literal as compiled plan):
+  // k = 1 was NOT overwritten by r2 so no spurious PSP eviction occurs, and
+  // raw_estimated_rows matches k = 1 so template recording is permitted.
+  const auto r1_again = exec_all("SELECT v FROM psp_skew WHERE k = 1");
+  ASSERT_EQ(r1_again.size(), 15U);
+  EXPECT_EQ(PlanCacheStats().replays.load(), replays_before + 2);
+  EXPECT_EQ(engine.CeFeedback().TemplateSize(), 1U);
+  EXPECT_EQ(engine.CeFeedback().Size(), 2U);
+  ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+}
+
+TEST(PipelineRuntimeFactsSqlTest,
+     FreeJoinColtCompositeKeyTriangleExecutesWithExactParity) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("p3a_fjcolt_" + RandomString()));
+  SqlEngine engine(*db);
+  auto ctx = db->BeginContext();
+  const auto exec_all = [&](std::string_view sql) -> std::vector<Row> {
+    auto res = engine.Execute(ctx, sql);
+    EXPECT_TRUE(res.HasValue()) << sql << ": " << res.GetStatus();
+    if (!res.HasValue()) return {};
+    auto rows = res.Value().Collect();
+    EXPECT_EQ(res.Value().GetStatus(), Status::kSuccess) << sql;
+    return rows;
+  };
+  exec_all(
+      "CREATE TABLE fj_r (a1 INT64, a2 INT64, b1 INT64, b2 INT64, w INT64)");
+  exec_all(
+      "CREATE TABLE fj_s (b1 INT64, b2 INT64, c1 INT64, c2 INT64, w INT64)");
+  exec_all(
+      "CREATE TABLE fj_t (c1 INT64, c2 INT64, a1 INT64, a2 INT64, w INT64)");
+  // Heavy skew star around (0, 0) plus duplicates and NULLs to verify exact
+  // COLT multi-variable trie execution (NULL-rejecting, duplicate-preserving).
+  std::string ins_r = "INSERT INTO fj_r VALUES ";
+  std::string ins_s = "INSERT INTO fj_s VALUES ";
+  std::string ins_t = "INSERT INTO fj_t VALUES ";
+  for (int i = 0; i < 60; ++i) {
+    if (i > 0) {
+      ins_r += ',';
+      ins_s += ',';
+      ins_t += ',';
+    }
+    const int v = i + 10;
+    ins_r += "(0, 0, " + std::to_string(v) + ", " + std::to_string(v * 10) +
+             ", " + std::to_string(i) + ")";
+    ins_s += "(" + std::to_string(v) + ", " + std::to_string(v * 10) +
+             ", 0, 0, " + std::to_string(i) + ")";
+    ins_t += "(0, 0, " + std::to_string(v) + ", " + std::to_string(v * 10) +
+             ", " + std::to_string(i) + ")";
+  }
+  // Real triangles with duplicates + NULL rows that must not match.
+  ins_r += ",(1, 10, 2, 20, 100),(1, 10, 2, 20, 101),(NULL, 10, 2, 20, 102)";
+  ins_s += ",(2, 20, 3, 30, 200),(2, 20, 3, 30, 201),(2, NULL, 3, 30, 202)";
+  ins_t += ",(3, 30, 1, 10, 300),(3, 30, 1, 10, 301),(3, 30, 1, NULL, 302)";
+  exec_all(ins_r);
+  exec_all(ins_s);
+  exec_all(ins_t);
+  exec_all("ANALYZE fj_r");
+  exec_all("ANALYZE fj_s");
+  exec_all("ANALYZE fj_t");
+  ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  ctx = db->BeginReadOnlyContext();
+
+  const std::string sql =
+      "SELECT fj_r.w, fj_s.w, fj_t.w "
+      "FROM fj_r "
+      "JOIN fj_s ON fj_r.b1 = fj_s.b1 AND fj_r.b2 = fj_s.b2 "
+      "JOIN fj_t ON fj_s.c1 = fj_t.c1 AND fj_s.c2 = fj_t.c2 "
+      "AND fj_t.a1 = fj_r.a1 AND fj_t.a2 = fj_r.a2 "
+      "ORDER BY fj_r.w, fj_s.w, fj_t.w";
+  const auto explain_rows = exec_all("EXPLAIN " + sql);
+  std::string explain_text;
+  for (const Row& r : explain_rows) {
+    explain_text.append(r[0].AsStringView());
+    explain_text.push_back('\n');
+  }
+  const auto rows = exec_all(sql);
+
+  // Only the 2x2x2=8 duplicate triangles on (1,10)-(2,20)-(3,30) match; none
+  // of the skewed star spokes or NULL rows form a closed triangle.
+  if (explain_text.find("FreeJoin(") != std::string::npos) {
+    EXPECT_NE(explain_text.find("vars=6, levels=3"), std::string::npos)
+        << explain_text;
+  }
+  ASSERT_EQ(rows.size(), 8U);
+  EXPECT_EQ(rows.front()[0], Value(int64_t{100}));
+  EXPECT_EQ(rows.front()[1], Value(int64_t{200}));
+  EXPECT_EQ(rows.front()[2], Value(int64_t{300}));
+  EXPECT_EQ(rows.back()[0], Value(int64_t{101}));
+  EXPECT_EQ(rows.back()[1], Value(int64_t{201}));
+  EXPECT_EQ(rows.back()[2], Value(int64_t{301}));
+  ASSERT_EQ(ctx.Abort(), Status::kSuccess);
+}
+
+TEST(
+    PipelineRuntimeFactsSqlTest,
+    RptExtendedKeyTypesDefaultOnPreservesDoubleNanNegZeroCiBytesTemporalAndNumeric) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("p3a_rptext_" + RandomString()));
+  SqlEngine engine(*db);
+  auto ctx = db->BeginContext();
+  const auto exec_all = [&](std::string_view sql) -> std::vector<Row> {
+    auto res = engine.Execute(ctx, sql);
+    EXPECT_TRUE(res.HasValue()) << sql << ": " << res.GetStatus();
+    if (!res.HasValue()) return {};
+    auto rows = res.Value().Collect();
+    EXPECT_EQ(res.Value().GetStatus(), Status::kSuccess) << sql;
+    return rows;
+  };
+  exec_all(
+      "CREATE TABLE re_f (id INT64, d FLOAT64, b BYTES, "
+      "ci STRING COLLATE 'und:ci', ts TIMESTAMP, dt DATETIME, "
+      "iv INTERVAL, num NUMERIC)");
+  exec_all(
+      "CREATE TABLE re_d (id INT64, tag INT64, d FLOAT64, b BYTES, "
+      "ci STRING COLLATE 'und:ci', ts TIMESTAMP, dt DATETIME, "
+      "iv INTERVAL, num NUMERIC)");
+  // Insert selective dim rows covering -0.0/+0.0 folding, NaN exclusion,
+  // NULL exclusion, case-insensitive string folding, BYTES, temporal types,
+  // and NUMERIC (excluded from RPT, still exact via HashJoin).
+  exec_all(
+      "INSERT INTO re_d VALUES "
+      "(1, 1, -0.0, b'ab', 'Alpha', TIMESTAMP '2026-01-01 00:00:00+00', "
+      " DATETIME '2026-01-01 12:00:00', INTERVAL 1 DAY, NUMERIC '1.50'),"
+      "(2, 1, CAST('NaN' AS FLOAT64), b'cd', 'Beta', "
+      " TIMESTAMP '2026-01-02 00:00:00+00', DATETIME '2026-01-02 12:00:00', "
+      " INTERVAL 2 DAY, NUMERIC '2.50'),"
+      "(3, 1, NULL, NULL, NULL, NULL, NULL, NULL, NULL),"
+      "(4, 0, 99.5, b'zz', 'Other', TIMESTAMP '2026-01-03 00:00:00+00', "
+      " DATETIME '2026-01-03 12:00:00', INTERVAL 3 DAY, NUMERIC '3.50')");
+  exec_all(
+      "INSERT INTO re_f VALUES "
+      "(10, 0.0, b'ab', 'ALPHA', TIMESTAMP '2026-01-01 00:00:00+00', "
+      " DATETIME '2026-01-01 12:00:00', INTERVAL 1 DAY, NUMERIC '1.5'),"
+      "(11, CAST('NaN' AS FLOAT64), b'cd', 'beta', "
+      " TIMESTAMP '2026-01-02 00:00:00+00', DATETIME '2026-01-02 12:00:00', "
+      " INTERVAL 2 DAY, NUMERIC '2.50'),"
+      "(12, NULL, NULL, NULL, NULL, NULL, NULL, NULL)");
+  exec_all(
+      "INSERT INTO re_f SELECT n + 100, CAST(n AS FLOAT64) + 10.0, b'xx', "
+      "'noise', TIMESTAMP '2026-05-01 00:00:00+00', "
+      "DATETIME '2026-05-01 00:00:00', INTERVAL 9 DAY, NUMERIC '9.0' "
+      "FROM UNNEST(GENERATE_ARRAY(1, 300)) AS n");
+  exec_all("ANALYZE re_f");
+  exec_all("ANALYZE re_d");
+  ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  ctx = db->BeginReadOnlyContext();
+
+  // DOUBLE (-0.0 matches +0.0; NaN != NaN; NULL != NULL).
+  const auto r_dbl = exec_all(
+      "SELECT re_f.id FROM re_f JOIN re_d ON re_f.d = re_d.d "
+      "WHERE re_d.tag = 1");
+  ASSERT_EQ(r_dbl.size(), 1U);
+  EXPECT_EQ(r_dbl[0][0], Value(int64_t{10}));
+
+  // BYTES + und:ci VARCHAR + TIMESTAMP + DATETIME + INTERVAL composite join.
+  const auto r_ext = exec_all(
+      "SELECT re_f.id FROM re_f JOIN re_d "
+      "ON re_f.b = re_d.b AND re_f.ci = re_d.ci AND re_f.ts = re_d.ts "
+      "AND re_f.dt = re_d.dt AND re_f.iv = re_d.iv "
+      "WHERE re_d.tag = 1 ORDER BY re_f.id");
+  ASSERT_EQ(r_ext.size(), 2U);
+  EXPECT_EQ(r_ext[0][0], Value(int64_t{10}));
+  EXPECT_EQ(r_ext[1][0], Value(int64_t{11}));
+
+  // NUMERIC (1.5 == 1.50) stays excluded from RPT and preserves exact parity.
+  const auto r_num = exec_all(
+      "SELECT re_f.id FROM re_f JOIN re_d ON re_f.num = re_d.num "
+      "WHERE re_d.tag = 1 ORDER BY re_f.id");
+  ASSERT_EQ(r_num.size(), 2U);
+  EXPECT_EQ(r_num[0][0], Value(int64_t{10}));
+  EXPECT_EQ(r_num[1][0], Value(int64_t{11}));
+  ASSERT_EQ(ctx.Abort(), Status::kSuccess);
+}
+
+TEST(PipelineRuntimeFactsSqlTest,
+     L1bWaveBoundaryReoptTriggersOnStaleStatsSqlAndMatchesExactReference) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("p3a_l1b_" + RandomString()));
+  SqlEngine engine(*db);
+  auto ctx = db->BeginContext();
+  const auto exec_all = [&](std::string_view sql) -> std::vector<Row> {
+    auto res = engine.Execute(ctx, sql);
+    EXPECT_TRUE(res.HasValue()) << sql << ": " << res.GetStatus();
+    if (!res.HasValue()) return {};
+    auto rows = res.Value().Collect();
+    EXPECT_EQ(res.Value().GetStatus(), Status::kSuccess) << sql;
+    return rows;
+  };
+  exec_all("CREATE TABLE l1b_a (k INT64, pad INT64)");
+  exec_all("CREATE TABLE l1b_b (k INT64, val INT64)");
+  // Freeze stale stats on l1b_a at 2 rows, analyze l1b_b at 120 rows, then
+  // grow l1b_a to 602 distinct keys so Wave-1 GROUP BY diverges >100x.
+  exec_all("INSERT INTO l1b_a VALUES (1, 10), (2, 20)");
+  exec_all("ANALYZE l1b_a");
+  exec_all(
+      "INSERT INTO l1b_b SELECT n, n * 7 "
+      "FROM UNNEST(GENERATE_ARRAY(1, 120)) AS n");
+  exec_all("ANALYZE l1b_b");
+  exec_all(
+      "INSERT INTO l1b_a SELECT n + 2, n "
+      "FROM UNNEST(GENERATE_ARRAY(1, 600)) AS n");
+  ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+
+  ctx = db->BeginReadOnlyContext();
+  const std::string sql =
+      "SELECT sub.k, l1b_b.val "
+      "FROM (SELECT k, COUNT(*) AS c FROM l1b_a GROUP BY k) AS sub "
+      "INNER JOIN l1b_b ON sub.k = l1b_b.k "
+      "ORDER BY sub.k";
+
+  const uint64_t before_trig = PipelineLowering::L1bStats().triggered;
+  const auto explain_rows = exec_all("EXPLAIN ANALYZE " + sql);
+  std::string explain_text;
+  for (const Row& r : explain_rows) {
+    explain_text += r[0].AsString();
+    explain_text += '\n';
+  }
+  EXPECT_NE(explain_text.find("L1bWaveReopt("), std::string::npos)
+      << explain_text;
+  EXPECT_NE(explain_text.find("triggered=true"), std::string::npos)
+      << explain_text;
+  EXPECT_NE(explain_text.find("actual=602"), std::string::npos) << explain_text;
+  EXPECT_GT(PipelineLowering::L1bStats().triggered, before_trig);
+
+  const auto rows = exec_all(sql);
+  ASSERT_EQ(rows.size(), 120U);
+  for (size_t i = 0; i < 120U; ++i) {
+    const int64_t k = static_cast<int64_t>(i + 1);
+    EXPECT_EQ(rows[i][0], Value(k));
+    EXPECT_EQ(rows[i][1], Value(k * 7));
+  }
   ASSERT_EQ(ctx.Abort(), Status::kSuccess);
 }
 

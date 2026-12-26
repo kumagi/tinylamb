@@ -6,7 +6,9 @@
 #include <cstdint>
 #include <optional>
 #include <ostream>
+#include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "common/value_type.hpp"
@@ -29,6 +31,9 @@ struct FreeJoinAtom {
   std::vector<ColumnName> key_cols;
   std::vector<ValueType> key_types;
   std::vector<uint8_t> key_is_unsigned;
+  // Originating Cascades memo GroupId when constructed during physical
+  // implementation (`std::nullopt` outside memo costing).
+  std::optional<size_t> source_group{};
 };
 
 // One level in the Free Join intersection schedule. At level `t`, iterate the
@@ -111,6 +116,9 @@ struct FreeJoinBuildResult {
   double free_join_cost{0.0};
   double binary_inter_cost{0.0};
   double sum_atom_cost{0.0};
+  double cpu_cost{0.0};
+  double mem_bw_cost{0.0};
+  double spill_io_cost{0.0};
 };
 
 // Attempts to build a cost-selected `FreeJoinPlan` from a binary equi-inner
@@ -126,7 +134,9 @@ struct FreeJoinBuildResult {
     std::optional<double> external_binary_inter_ub = std::nullopt,
     double binary_dop_factor = 1.0, bool has_cached_distinct_trie_ub = false,
     std::optional<double> cached_distinct_trie_ub = std::nullopt,
-    std::optional<double>* computed_distinct_trie_ub = nullptr);
+    std::optional<double>* computed_distinct_trie_ub = nullptr,
+    double operator_memory_budget_bytes = 0.0,
+    std::span<const std::pair<const PlanBase*, size_t>> atom_groups = {});
 
 }  // namespace tinylamb
 

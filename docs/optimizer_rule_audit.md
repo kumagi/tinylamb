@@ -222,7 +222,7 @@ stack trace を有効にしておらず、発生箇所・原因を特定でき�
 他ルールの生成する派生形状にも適用します。個別の guard と payload は登録本体が正です。
 物理登録では、単なる候補の生成と最終選択は区別します。
 
-### 論理 CBO（`RuleSet::Default()`、15 本）
+### 論理 CBO（`RuleSet::Default()`、19 本）
 
 `plan/cascades.cpp`（8 本）:
 
@@ -235,18 +235,22 @@ stack trace を有効にしておらず、発生箇所・原因を特定でき�
 7. `full_outer_join_decomposition`
 8. `cte_inline_consumer`
 
-`plan/cascades_predicate_rules.cpp`（2 本）:
+`plan/cascades_predicate_rules.cpp`（3 本）:
 
 9. `in_list_to_semi_join`
 10. `or_to_union`
+11. `join_disjunction_to_union_all`
 
-`plan/cascades_aggregate_rules.cpp`（5 本）:
+`plan/cascades_aggregate_rules.cpp`（8 本）:
 
-11. `inner_join_to_semijoin_idempotent_aggs`
-12. `eager_aggregation_over_join`
-13. `aggregate_union_transpose` *(Wave D UNION+AGG 待ち)*
-14. `self_join_agg_to_window` *(Wave D 単一 Memo 待ち)*
-15. `eager_distinct_below_join`
+12. `inner_join_to_semijoin_idempotent_aggs`
+13. `eager_aggregation_over_join`
+14. `aggregate_union_transpose` *(Wave D UNION+AGG 待ち)*
+15. `self_join_agg_to_window` *(Wave D 単一 Memo 待ち)*
+16. `eager_distinct_below_join`
+17. `eager_distinct_agg_below_join`
+18. `split_multi_distinct_aggregate`
+19. `lazy_aggregation_over_unique_join`
 
 ### RBO Stage 1a（`plan/optimizer.cpp`、7 パス）
 
@@ -266,13 +270,13 @@ stack trace を有効にしておらず、発生箇所・原因を特定でき�
 ### RBO Stage 1b（`plan/normalize/rbo_passes.cpp`、17 パス）
 
 1. `apply_decorrelate`
-2. `simplify_selections_and_joins`
+2. `simplify_selections_and_joins` *(`predicate_pullup_redundancy`: 引き上げ述語集合と `SargSet` 包含で冗長 conjunct を除去し、互いに素なら（全 conjunct 非 throw 時のみ）空集合化。`kCteConsumer`/共有 CTE 葉の scan filter と `kUnionAll`（出力列ごとに各分岐 `SargSet` の和集合）を貫通。列型はメモ列メタデータ経由のみ、解決不能/曖昧な別名は fail closed)*
 3. `outer_join_reduce_tree`
 4. `normalize_right_outer_join`
 5. `outer_to_anti`
 6. `push_filter_through_ops`
 7. `push_filter_to_scan`
-8. `tree_equivalence_propagate`
+8. `tree_equivalence_propagate` *(内部結合 conjunct `x.c (<|<=) y.d` 越しに一意スキャンスロットの `SargSet` 境界を伝播: `y.d` の上限 → `x.c`、`x.c` の下限 → `y.d`。同一厳密 `SargDomain` のみ、厳密に狭まる場合のみ追加)*
 9. `simplify_projections`
 10. `simplify_aggregates`
 11. `eliminate_redundant_distinct`
@@ -341,7 +345,7 @@ stack trace を有効にしておらず、発生箇所・原因を特定でき�
 24. `coalesce_and_nullif_simplification`
 25. `contradiction_from_null_eq`
 26. `flatten_associative_call`
-27. `sarg_simplify` (`predicate_only`)
+27. `sarg_simplify` (`predicate_only`) *(同一 `SargDomain` の列間 `<`/`<=`/`=` 推移閉包: 定数境界導出・弱サイクル (`<=`/`=` グラフの非 `=` 辺を含む SCC、例 `a <= b AND b <= c AND c <= a`) → 全域等号鎖 `a = b AND a = c`・矛盾 → FALSE)*
 28. `not_in_null_semantics`
 29. `array_flatten_optimization`
 30. `simplify_cast`
@@ -355,7 +359,7 @@ stack trace を有効にしておらず、発生箇所・原因を特定でき�
 38. `is_not_distinct_from_to_eq` (`predicate_only`)
 39. `prefix_predicate_to_like`
 40. `temporal_sargable`
-41. `arith_inverse_sargable` (`predicate_only`)
+41. `arith_inverse_sargable` (`predicate_only`) *(`DIV(x, c) <op> k` のゼロ方向切り捨て逆写像を含む)*
 42. `arith_overflow_envelope` (`root_only`, `predicate_only`)
 43. `math_inverse_sargable` (`predicate_only`)
 44. `cast_inverse_sargable` (`predicate_only`)

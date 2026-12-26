@@ -217,7 +217,14 @@ TEST_F(RelationalRegressionTest, SingleUseCteFiltersCrossLeftJoinTowardBuild) {
 
   EXPECT_NE(profile.find("Aggregate"), std::string::npos) << profile;
   EXPECT_NE(profile.find("legacy_source_ms=0"), std::string::npos) << profile;
-  EXPECT_NE(profile.find("peek: [k = 2]"), std::string::npos) << profile;
+  // `a` and `b` have identical bodies, so implicit CSE shares one aggregate
+  // (computed once). `ak = 2` crosses the LEFT JOIN toward the build side, so
+  // the shared producer is filtered to `k = 2`: it reads only the 20 matching
+  // rows of AggTable's 200.
+  EXPECT_NE(profile.find("SharedCteScan"), std::string::npos) << profile;
+  EXPECT_NE(profile.find("SharedCteMaterialize"), std::string::npos) << profile;
+  EXPECT_NE(profile.find("stage_io[0]{ rows=20 }"), std::string::npos)
+      << profile;
   // A nullable-side ON condition must not restrict the preserved input.
   EXPECT_EQ(
       RelationalRun(*rs_, R"sql(
@@ -386,9 +393,11 @@ TEST_F(RelationalRegressionTest, SingleUseCteResolvesQualifiedGroupingKeys) {
 
   EXPECT_NE(profile.find("Aggregate"), std::string::npos) << profile;
   EXPECT_NE(profile.find("legacy_source_ms=0"), std::string::npos) << profile;
-  EXPECT_NE(profile.find("peek: [k = 2]"), std::string::npos) << profile;
-  EXPECT_NE(profile.find("SelectionStats rows_evaluated=20 rows_selected=20"),
-            std::string::npos)
+  // `a` and `b` share one implicit-CSE aggregate whose producer is filtered to
+  // `k = 2` (20 of AggTable's 200 rows), resolving the qualified grouping keys
+  // `x.k` / `y.k` through the shared consumers.
+  EXPECT_NE(profile.find("SharedCteScan"), std::string::npos) << profile;
+  EXPECT_NE(profile.find("stage_io[0]{ rows=20 }"), std::string::npos)
       << profile;
 }
 

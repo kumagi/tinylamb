@@ -33,11 +33,11 @@ temporary file + `fsync` + `rename` with the following layout:
 
 | Section | Fields | Purpose |
 |---------|--------|---------|
-| Header | In order: `magic` (8 bytes, `TLSMCKP1`), `version` (u32, 7), `replay_start_lsn` (u64), `max_committed_txn_id` (u64), `has_blocks_flag` (u32), `target_blocks_gen` (u64), `has_lsm_flag` (u32), `target_lsm_gen` (u64) | Snapshot identity, WAL replay anchor, transaction-ID high-water mark, and presence/generation of the blocks and LSM sidecar files (v5 appended the out-of-line blob store directory string before the trailing CRC32C; v6 bumped for native `TIMESTAMP`/`DATETIME`/`TIME`/`INTERVAL` `ValueType`s and retired the `DecodeLegacyTable` catalog fallback; v7 appends the persistent per-table layout-epoch and committed-mutation table after the blob store directory and before the trailing CRC32C per ADR-0011; `<db>.blob.<segment_id>` stores 16 KiB-target chunk frames with native-endian magic `0x46424C54` / `"TLBF"` v1, native-endian header fields, and per-frame CRC32C) |
+| Header | In order: `magic` (8 bytes, `TLSMCKP1`), `version` (u32, 8), `replay_start_lsn` (u64), `max_committed_txn_id` (u64), `has_blocks_flag` (u32), `target_blocks_gen` (u64), `has_lsm_flag` (u32), `target_lsm_gen` (u64) | Snapshot identity, WAL replay anchor, transaction-ID high-water mark, and presence/generation of the blocks and LSM sidecar files (v5 appended the out-of-line blob store directory string before the trailing CRC32C; v6 bumped for native `TIMESTAMP`/`DATETIME`/`TIME`/`INTERVAL` `ValueType`s and retired the `DecodeLegacyTable` catalog fallback; v7 appended the persistent per-table layout-epoch and committed-mutation table after the blob store directory; v8 adds `committed_deleted_mutations` (`u64`) to each `TableLayoutMeta` entry per ADR-0011; `<db>.blob.<segment_id>` stores 16 KiB-target chunk frames with native-endian magic `0x46424C54` / `"TLBF"` v1, native-endian header fields, and per-frame CRC32C) |
 | Pages | `max_pid`, `free_range_count` followed by coalesced `[lo, hi]` free ID ranges, then `[chunk_count > 0 ... 0]` streaming page batches encoding `kDiskBackedSlotTag` (referencing `<dbname>.blocks` for gen 0 or `<dbname>.blocks.<gen>` for `gen > 0` via `{disk_offset (u64), disk_length (u32)}`), `kColumnarStubSlotTag`, or inline row-page state | Committed state of all live and evicted `RowPage` blocks bounded by chunk batching without holding a full-DB snapshot vector in RAM |
 | Trees | `num_trees` followed by per-tree `(tree_id, storage_mode)` switching between one compacted `<dbname>.lsm` (gen 0) / `<dbname>.lsm.<gen>` (`gen > 0`) disk run (`kLsmTreeStorageDisk = 1`: `entry_count`, `blk_count`, `LsmRunBlockMeta[]`) and inline entries (`kLsmTreeStorageInline = 0`: `nentries`, `(lsn, key, val)[]`) | Compacted committed state of all LSM-Tree indexes and catalog trees (incremental checkpointing tracks per-tree dirty state since the previous checkpoint and skips re-merging unmodified disk runs) |
 | Blob directory | Length-prefixed `ool_dir` (`u32` byte length + bytes) | Out-of-line blob store directory (`OutOfLineStore::SerializeDirectory`) |
-| Table layout metadata (v7) | `layout_meta_count` (`u32`), followed by `layout_meta_count` entries of `(first_pid: u64, layout_epoch: u64, committed_mutations: u64, last_lsn: u64)` in strictly ascending `first_pid` order | Persistent per-table `TableIncarnation::LayoutGeneration()` epoch and committed DML mutation count (eliminating per-startup re-seeding so `TLSTMET9` / TLCS / clustered-order / `LpBound` proofs survive reopen and crash recovery). `last_lsn` uses `UINT64_MAX` (`LogRecord::kUnknownRecordLsn`) when no WAL record has been applied (since offset `0` is a valid LSN); during WAL replay, `kTableLayoutMeta` records with `lsn <= last_lsn` are skipped idempotently. Readers reject `first_pid == 0`, `first_pid == UINT64_MAX`, unsorted/duplicate `first_pid`, `layout_epoch == 0`, out-of-bounds counts, and trailing bytes with `Status::kCorrupt`. |
+| Table layout metadata (v8) | `layout_meta_count` (`u32`), followed by `layout_meta_count` entries of `(first_pid: u64, layout_epoch: u64, committed_mutations: u64, committed_deleted_mutations: u64, last_lsn: u64)` in strictly ascending `first_pid` order | Persistent per-table `TableIncarnation::LayoutGeneration()` epoch and committed total/delete DML mutation counts (eliminating per-startup re-seeding so `TLSTMT10` / TLCS / clustered-order / `LpBound` proofs and delete-only OOR exclusion survive reopen and crash recovery). `last_lsn` uses `UINT64_MAX` (`LogRecord::kUnknownRecordLsn`) when no WAL record has been applied (since offset `0` is a valid LSN); during WAL replay, `kTableLayoutMeta` records with `lsn <= last_lsn` are skipped idempotently. Readers reject `first_pid == 0`, `first_pid == UINT64_MAX`, unsorted/duplicate `first_pid`, `layout_epoch == 0`, `committed_deleted_mutations > committed_mutations`, out-of-bounds counts, and trailing bytes with `Status::kCorrupt`. |
 | Footer | `crc32c` | Whole-payload standard CRC-32C (`Crc32C`: initial and final XOR `0xffffffff`) |
 
 The header is 52 bytes; integers are written in native byte order. Older
@@ -267,12 +267,14 @@ query grant when available. If the grant cannot cover it or there is no
 limited grant, the scan requests space from the process query pool. The
 transient charge ends when the iterator releases the block.
 
-## Catalog Statistics Format (v9: `TLSTMET9` / `TLSTCOL9` / `TLSTFD09` / `TLSTSMP9` / `TLSTEXT9` / `TLCSST09`)
+## Catalog Statistics Format (v9: `TLSTMT10` / `TLSTCOL9` / `TLSTFD09` / `TLSTSMP9` / `TLSTEXT9` / `TLCSST09`)
 
 Table and column statistics persisted in the `statistics_` catalog LSM index
 and embedded inside `.tlcs` directories follow ADR-0011 (no backward
-compatibility; stats v8 `TLSTMET8`/`TLSTCOL8`/`TLSTFD08`/`TLSTSMP8`/`TLCSST08`,
-`TLSTMET7`, monolithic `TLSTATS` v7, and `kTlcsStatsNormsMagic` are retired).
+compatibility; legacy `TLSTMET9` meta header, stats v8 `TLSTMET8`/`TLSTCOL8`/
+`TLSTFD08`/`TLSTSMP8`/`TLCSST08`, `TLSTMET7`, monolithic `TLSTATS` v7, and
+`kTlcsStatsNormsMagic` are retired; column/FD/sample/ext/TLCS subkey tags stay
+v9).
 All scalars use `common/encoder.hpp` / `common/decoder.hpp` (big-endian
 fixed-width integers, IEEE-754 `f64`, tagged `Value`, and `Blob32` split into
 `<= 32 KiB` string slices). Every record carries its own 8-byte ASCII
@@ -280,8 +282,8 @@ big-endian `uint64_t` magic tag, enforces bounded lengths and finite/in-range
 scalars, and must end at exact EOF (wrong magic, truncation, trailing bytes,
 unknown flag bits, non-finite floats, or missing/unexpected subkeys fail closed
 with `Status::kCorrupt`). `SublimeSketch` is transient during collection and is
-never persisted. `TlcsFile` is v5 (see above), `<db>.db` checkpoint stays v7, and WAL
-stays v11.
+never persisted. `TlcsFile` is v5 (see above), `<db>.db` checkpoint is v8, and
+WAL is v12.
 
 Every persisted 64-bit hash in Stats v9 (`ValueFrequency::full_hash`,
 `kMultiColStats` `tuple_hash`, `BigramDfStats` CMS row hashes, and
@@ -293,7 +295,7 @@ is_json, collation)`, folding `-0.0 -> +0.0` and all `NaN` to canonical qNaN
 `0x7ff8000000000000`, normalizing `Numeric128` trailing zeros, and folding
 `und:ci` `kVarChar` via `FoldCaseForCollation`).
 
-On `Database::Create` reopen, only the `<table>` `TLSTMET9` record is read and
+On `Database::Create` reopen, only the `<table>` `TLSTMT10` record is read and
 validated (`ReadStatisticsMeta`) to populate freshness tracking, failing closed
 with `Status::kCorrupt` on legacy/corrupt metadata (skipping only
 `kNotExists`); `<table>\0*` subkeys are decoded lazily on the first
@@ -302,13 +304,14 @@ with `Status::kCorrupt` on legacy/corrupt metadata (skipping only
 Catalog entries for `<table>` use disjoint 1-byte-tagged subkeys under
 `<table>\0` (never colliding with `<table>_x` since `'\0' < '_'`):
 
-- **`<table>` — metadata (`TLSTMET9`, `0x544C53544D455439`, `<= 256 KiB`;
+- **`<table>` — metadata (`TLSTMT10`, `0x544C53544D543130`, `<= 256 KiB`;
   encode returns `kTooBigData` if exceeded)**:
   `magic` (`u64`), `flags` (`u16`: bit 0 `is_measured`, bit 1 `is_sampled`,
   bit 2 `has_physical`, bit 3 `has_index_stats`; bits 4–15 must be 0),
   `column_count` (`u32`, `<= 4096`), `row_count` (`u64`),
   `layout_generation` (`u64`, must be `0` when `is_sampled`),
   `analyzed_at_ms` (`i64`, epoch ms), `modification_count` (`u64`),
+  `deleted_modification_count` (`u64`, must be `<= modification_count`),
   `sample_rate` (`f64`: `0.0` when `!is_measured`, `1.0` when
   `is_measured && !is_sampled`, `(0.0, 1.0]` when `is_measured && is_sampled`),
   `sample_rows` (`u32`, `<= 4096`; default 2048), `sample_chunks` (`u16`,
@@ -320,14 +323,16 @@ Catalog entries for `<table>` use disjoint 1-byte-tagged subkeys under
   `IndexStats[]` (iff `has_index_stats`): `index_count` (`u16`, `1..256`),
   sorted strictly by `index_name` (no duplicates), each `{index_name: string
   (1..256 B), kind: u8 (0=LSM, 1=bigram search, 2=HNSW), idx_flags: u8 (bit 0
-  is_unique, bit 1 has_prefix_ndv [must be 0 when kind != 0]; bits 2–7 = 0),
+  is_unique, bit 1 has_prefix_ndv [must be 0 when kind != 0], bit 2
+  has_clustering_stats [must be 0 when kind != 0]; bits 3–7 = 0),
   root_pid: u64 (0 iff kind == 2; != 0 && != UINT64_MAX for kind in {0, 1}),
   entry_count: u64 (inclusive of tombstones), live_entries: u64
   (<= entry_count), tombstone_count: u64 (<= entry_count), run_count: u32,
   level_count: u16, size_bytes: u64, prefix_len: u16 (0..32; 0 iff
   !has_prefix_ndv), prefix_ndv: u64[prefix_len] (non-decreasing, each
-  <= row_count)}`. `CreateTable` writes `flags = 0`, `sample_rate = 0.0`,
-  `ext_count = 0`.
+  <= row_count), [iff has_clustering_stats: leaf_pages: u64,
+  clustering_factor: f64 in [0.0, 1.0]]}`. `CreateTable` writes `flags = 0`,
+  `sample_rate = 0.0`, `ext_count = 0`.
 - **`<table>\0C<u16_be col>` — column (`TLSTCOL9`, `0x544C5354434F4C39`,
   `<= 2 MiB`)**:
   `magic` (`u64`), `type` (`ValueType` `u8`), `flags` (`u16`: bit 0
@@ -440,7 +445,12 @@ Catalog entries for `<table>` use disjoint 1-byte-tagged subkeys under
   `kConditionalLpNorms`: `cond_col` [`< column_count` or `0xFFFF` for
   unconditional multi-column `col_count >= 2`], `bucket_count` `1..64` [`1` iff
   `0xFFFF`], and `{cond_kind 0..4, bucket_flags, exact_flags, [val_lo],
-  [val_hi], l1, l2, l4, linf}`).
+  [val_hi], l1, l2, l4, linf}`;
+  `kExpressionStats` (`kind = 4`): `item_count` `1..16`, each `{expr_sql
+  (1..2048 B), canonical_key (1..4096 B), col_stats_blob (ReadBlob32/WriteBlob32
+  TLSTCOL9 bytes)}` storing full histogram/MCV/HLL/null-fraction/min-max
+  statistics for deterministic scalar expressions keyed by slot-addressed
+  canonical expression keys).
 - **Embedded `.tlcs` directory stats (`TLCSST09`, `0x544C435353543039`,
   `<= 64 MiB`)**:
   `magic` (`u64`), `flags` (`u8`: bit 0 `is_measured`, bit 1 `has_fds`, bit 2
@@ -455,15 +465,21 @@ Catalog entries for `<table>` use disjoint 1-byte-tagged subkeys under
   `TLSTEXT9` entries with `ext_flags.is_sampled`, CRC32C mismatches, or
   trailing bytes with `Status::kCorrupt`.
 - **Extended statistics definitions (`functions_` key
-  `__tinylamb_extstat__:<lower_stat_name>`, `TLESDEF1`,
-  `0x544C455344454631`)**:
+  `__tinylamb_extstat__:<lower_stat_name>`, `TLESDEF2`,
+  `0x544C455344454632`)**:
   `magic` (`u64`), `stat_name` (`string`, `1..256 B`), `table_canonical`
   (`string`), `kinds_mask` (`u8`: bit 0 `ndistinct`, bit 1 `mcv`, bit 2
-  `dependencies`; `!= 0`, bits 3–7 = 0), `col_count` (`u16`, `2..16`),
-  `col_names` (`string[col_count]`). Stored in `functions_` separately from
-  `statistics_` so `ANALYZE` preserves definitions; guarded by
-  `IsReservedFunctionsCatalogKey`. Session `TEMP` table definitions stay
-  strictly in memory and are never persisted.
+  `dependencies`; `!= 0`, bits 3–7 = 0), `col_count` (`u16`: `2..16` for
+  multi-column statistics or `0` for expression statistics),
+  `col_names` (`string[col_count]`), `expr_count` (`u16`: `0` for multi-column
+  statistics or `1..16` for expression statistics; exactly one of `col_count`
+  or `expr_count` is non-zero), followed by `expr_count` entries of
+  `{expr_sql (1..2048 B), canonical_key (1..4096 B), ref_col_count (u16,
+  1..16), ref_cols (string[ref_col_count])}`. Legacy `TLESDEF1`
+  (`0x544C455344454631`) is retired and rejected fail-closed with `kCorrupt`
+  (ADR-0011). Stored in `functions_` separately from `statistics_` so `ANALYZE`
+  preserves definitions; guarded by `IsReservedFunctionsCatalogKey`. Session
+  `TEMP` table definitions stay strictly in memory and are never persisted.
 - **Table-level foreign keys (`functions_` key
   `__tinylamb_fk__:<lower_child_table>`, `TLFKDEF1`, `0x544C464B44454631`)**:
   `magic` (`u64`), `count` (`u16`, `1..64`), per entry: `name` (`string`),
@@ -507,3 +523,27 @@ Catalog entries for `<table>` use disjoint 1-byte-tagged subkeys under
   uncommitted same-txn DML, committed cross-txn DML, and WAL-replay/crash
   recovery all invalidate stale MVs without resetting on `ANALYZE`. Guarded by
   `IsReservedFunctionsCatalogKey`.
+- **Shared CE feedback sidecar (`<db>.cefb`, `TLCEFB01`, v2)**:
+  Atomic temp-and-rename sidecar (unique `.tmp.<pid>.<seq>`, `fsync(fd)`,
+  `rename`, parent-directory `fsync`, serialized by
+  `Database::shared_ce_feedback_io_mu_`) written on `Database::WriteCheckpoint`,
+  `MarkTableStatsPublished`, and clean `~Database()` (skipped on
+  `EmulateCrash()`) when dirty, and loaded on `Database::Create`. Max size
+  `16 MiB`; deleted automatically when empty or in `Database::TryDeleteAll` /
+  `database_files::RemoveCreatedDatabaseFiles`.
+  Layout (`Encoder`/`Decoder`): 8-byte ASCII magic `"TLCEFB01"`, `version`
+  (`u32 = 2`), `meta_count` (`u32`, `<= 4096`) × `(table: string <= 512 B,
+  first_pid: u64, layout_epoch: u64, analyzed_at_ms: i64)`, `exact_count`
+  (`u32`, `<= 4096`) ×
+  `(plan_signature: u64, layout_generation: u64, observed_rows: f64 >= 0,
+  estimated_rows: f64 >= 0, sample_count: u64 >= 1, tables: string[<= 64])`,
+  `template_count` (`u32`, `<= 4096`) × `(plan_signature: u64,
+  layout_generation: u64, log_ratio_ema: f64, sample_count: u64 >= 1, tables:
+  string[<= 64])`, followed by a trailing `u32` CRC32C over the preceding
+  bytes. `LoadSharedCeFeedback()` fails closed with `Status::kCorrupt` on
+  magic/version/CRC/size/bounds/non-finite/trailing-byte mismatches (ADR-0011);
+  `Database::Create()` treats corrupt/unreadable sidecars as non-fatal
+  (unlinking the sidecar and opening with an empty advisory cache). Table
+  names are matched case-insensitively (`ReadTableCatalogEntry`); entries whose
+  `first_pid`, committed `layout_epoch`, or `analyzed_at_ms` no longer matches
+  the live catalog are dropped cleanly.

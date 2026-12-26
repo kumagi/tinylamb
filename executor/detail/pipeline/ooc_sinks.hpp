@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cassert>
+#include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -123,6 +125,20 @@ class OocSortSink final : public PipelineSink {
   [[nodiscard]] const Schema& OutputSchema() const noexcept {
     return output_schema_.has_value() ? *output_schema_ : input_schema_;
   }
+  // L16: accept an already-ordered Top-N source produced directly inside
+  // an upstream OocGroupAggSink::Finalize.
+  void AcceptDirectFinalizedTopN(std::shared_ptr<PipelineSource> source,
+                                 size_t input_rows, size_t output_rows,
+                                 uint64_t fused_groups);
+  [[nodiscard]] const std::vector<KeySpec>& Keys() const noexcept {
+    return keys_;
+  }
+  [[nodiscard]] std::optional<size_t> Limit() const noexcept { return limit_; }
+  [[nodiscard]] size_t Offset() const noexcept { return offset_; }
+  [[nodiscard]] bool WithTies() const noexcept { return with_ties_; }
+  [[nodiscard]] uint64_t L16DirectGroups() const noexcept {
+    return l16_direct_groups_;
+  }
 
  private:
   struct alignas(64) WorkerState {
@@ -181,7 +197,13 @@ class OocSortSink final : public PipelineSink {
   std::atomic<size_t> sort_jit_key_count_{0};
   R4bSlot<JitInt64Kernels> sort_jit_slot_;
   std::atomic<uint64_t> batch_fence_skipped_rows_{0};
+  std::shared_ptr<PipelineSource> direct_finalized_source_;
+  size_t direct_input_rows_{0};
+  size_t direct_output_rows_{0};
+  uint64_t l16_direct_groups_{0};
 };
+
+class OocGroupAggSink;
 
 class OocDistinctSink final : public PipelineSink {
  public:
@@ -204,6 +226,15 @@ class OocDistinctSink final : public PipelineSink {
     return size_t{256} << 10;
   }
   [[nodiscard]] size_t WorkerCount() const noexcept { return worker_count_; }
+  [[nodiscard]] bool UsingGroupAgg() const noexcept {
+    return group_agg_ != nullptr &&
+           !group_agg_demoted_.load(std::memory_order_acquire);
+  }
+  [[nodiscard]] size_t PreferredGrantBytes(size_t workers) const override;
+  void SetDirectTopNConsumer(
+      std::shared_ptr<OocSortSink> consumer,
+      std::vector<HighTopKHint::Key> hint_keys, size_t keep_count,
+      std::shared_ptr<DeferredPipelineSource> output_binding = nullptr);
   Status Init(PipelineContext* ctx, size_t worker_count) override;
   Status ConsumeTile(PipelineContext* ctx, size_t worker_id,
                      const TileView& input) override;
@@ -213,6 +244,9 @@ class OocDistinctSink final : public PipelineSink {
   StatusOr<std::shared_ptr<PipelineSource>> Finalize(
       PipelineContext* ctx) override;
   [[nodiscard]] std::string Describe() const override { return label_; }
+  [[nodiscard]] std::optional<PartitionChainParticipant>
+  DescribePartitionChainParticipant(
+      const OocHashJoinContext* absorbed_join_ctx = nullptr) const override;
   void DumpExplain(std::ostream& out, int indent) const override;
   struct DistinctFlatIndex {
     static constexpr uint32_t kEmpty = std::numeric_limits<uint32_t>::max();
@@ -248,6 +282,11 @@ class OocDistinctSink final : public PipelineSink {
     std::optional<PartitionLeafSet> combined_leaves;
     Status partition_key_status{Status::kSuccess};
   };
+  [[nodiscard]] bool TileMatchesDelegatedSchema(
+      const TileView& input) const noexcept;
+  void InitNativeWorkers(PipelineContext* ctx);
+  void EnsureNativeInitialized(PipelineContext* ctx);
+  [[nodiscard]] Status DrainDemotedGroupAgg(PipelineContext* ctx);
   static void EnsureWorkerInitialized(PipelineContext* ctx, WorkerState* w);
   [[nodiscard]] Status TransitionWorkerToSpill(PipelineContext* ctx,
                                                WorkerState* w);
@@ -264,6 +303,14 @@ class OocDistinctSink final : public PipelineSink {
   std::atomic<size_t> shared_mem_bytes_{0};
   bool combined_{false};
   std::vector<WorkerState> workers_;
+  // R17: full-row unordered DISTINCT delegates to zero-aggregate
+  // OocGroupAggSink (columnar/JIT hashing + OOC spill).
+  std::unique_ptr<OocGroupAggSink> group_agg_;
+  bool group_agg_finalized_{false};
+  std::atomic<bool> group_agg_demoted_{false};
+  std::atomic<bool> group_agg_has_rows_{false};
+  std::atomic<bool> native_initialized_{false};
+  std::mutex native_init_mu_;
 };
 
 class PipelineGroupTable {
@@ -285,6 +332,9 @@ class PipelineGroupTable {
   }
   [[nodiscard]] StatusOr<size_t> FindOrCreate(
       const std::vector<Value>& canonical_key);
+  [[nodiscard]] StatusOr<size_t> FindOrCreateWithDisplay(
+      const std::vector<Value>& canonical_key,
+      const std::vector<Value>* display_key);
   [[nodiscard]] StatusOr<size_t> FindOrCreate(Row key);
   [[nodiscard]] Status Accumulate(size_t group, const Row& row);
   [[nodiscard]] Status AccumulateExcludingMask(
@@ -293,6 +343,20 @@ class PipelineGroupTable {
   [[nodiscard]] size_t size() const { return keys_.size(); }
   [[nodiscard]] bool empty() const { return keys_.empty(); }
   [[nodiscard]] const Row& Key(size_t group) const { return keys_.at(group); }
+  [[nodiscard]] bool HasDisplayKey(size_t group) const noexcept {
+    return !display_keys_.empty() &&
+           display_keys_.find(static_cast<uint32_t>(group)) !=
+               display_keys_.end();
+  }
+  [[nodiscard]] const Row& DisplayKey(size_t group) const {
+    if (!display_keys_.empty()) {
+      const auto it = display_keys_.find(static_cast<uint32_t>(group));
+      if (it != display_keys_.end()) {
+        return it->second;
+      }
+    }
+    return keys_.at(group);
+  }
   [[nodiscard]] size_t AggregateCount() const {
     return keys_.empty() ? aggregates_->size() : aggregate_count_;
   }
@@ -326,6 +390,7 @@ class PipelineGroupTable {
   size_t aggregate_count_{0};
   std::vector<KeySlot> table_;
   std::deque<Row> keys_;
+  FlatHashMap<uint32_t, Row> display_keys_;
   static constexpr size_t kStateBlockElements = 512;
   std::vector<
       std::unique_ptr<std::vector<relational_detail::AggregateAccumulator>>>
@@ -384,6 +449,24 @@ class OocGroupAggSink final : public PipelineSink {
   StatusOr<bool> TryConsumeWeightedTile(
       PipelineContext* ctx, size_t worker_id, const TileView& input,
       std::span<const uint32_t> weights) override;
+  // P1-2(a) Filter -> Reduce fusion. `pre` is the tile *before* a trailing
+  // `FilterOp` (`predicate` over `pre_schema`) whose output reaches this sink
+  // only through pure column projections (`col_map[i]` is the `pre` column
+  // feeding sink input column `i`). In ungrouped compact reduce mode the
+  // predicate is evaluated inside the reduce kernel's Word64 mask loop over
+  // contiguous rows (no selection vector, no masked gathers) and the number
+  // of passing rows is returned. Returns nullopt without consuming anything
+  // whenever the fused kernel cannot commit the whole batch (ineligible,
+  // still compiling, SQL error, bailout); the caller then runs the filter and
+  // `ConsumeTile` unchanged, preserving error order and every fallback path.
+  [[nodiscard]] StatusOr<std::optional<size_t>> TryConsumeFilteredTile(
+      PipelineContext* ctx, size_t worker_id, const TileView& pre,
+      const Expression& predicate, const Schema& pre_schema,
+      std::span<const size_t> col_map);
+  // Batches consumed through `TryConsumeFilteredTile` (merged at Combine).
+  [[nodiscard]] uint64_t FusedFilterBatches() const noexcept {
+    return fused_filter_batches_;
+  }
   void BindReduction(HighRows rows, HighMultiplicity multiplicity,
                      std::shared_ptr<const StateBindings> bindings,
                      std::span<const LambProjectionStage::Item> children = {},
@@ -421,6 +504,9 @@ class OocGroupAggSink final : public PipelineSink {
                                const PipelineSource& source,
                                uint64_t* observed_rows_out = nullptr) override;
   [[nodiscard]] std::string Describe() const override { return label_; }
+  [[nodiscard]] std::optional<PartitionChainParticipant>
+  DescribePartitionChainParticipant(
+      const OocHashJoinContext* absorbed_join_ctx = nullptr) const override;
   void SetExplainHeader(std::string header) {
     explain_header_ = std::move(header);
   }
@@ -435,12 +521,57 @@ class OocGroupAggSink final : public PipelineSink {
   using TopKHintKey = HighTopKHint::Key;
   using TopKHint = HighTopKHint;
   void SetTopKHint(TopKHint hint) { topk_hint_ = std::move(hint); }
+  void ClearTopKHint() noexcept { topk_hint_.reset(); }
   [[nodiscard]] const std::optional<TopKHint>& GetTopKHint() const noexcept {
     return topk_hint_;
+  }
+  // L16: wire an immediate downstream Top-N sink so compact Finalize feeds the
+  // winning Top-N directly without intermediate TileView copies or RowAt calls.
+  void SetDirectTopNConsumer(
+      std::shared_ptr<OocSortSink> consumer,
+      std::shared_ptr<DeferredPipelineSource> output_binding = nullptr) {
+    direct_topn_consumer_ = std::move(consumer);
+    direct_topn_output_binding_ = std::move(output_binding);
+  }
+  [[nodiscard]] uint64_t L16FusedTopNGroups() const noexcept {
+    return l16_fused_topn_groups_;
+  }
+  [[nodiscard]] uint64_t R16PrunedGroups() const noexcept {
+    return r16_pruned_groups_;
   }
   void SetSurrogateDimSource(
       std::shared_ptr<OocHashJoinContext> join_ctx,
       std::shared_ptr<OocAdaptiveHashProbeSource> probe_src);
+  struct StarProbeLeafView {
+    struct StepView {
+      StageProgram::HtLayout layout{StageProgram::HtLayout::kFlatAoS16};
+      bool key_from_leaf{true};
+      size_t key_dim_idx{0};
+      size_t key_col_idx{0};
+      const void* table_ptr{nullptr};
+      uint64_t param0{0};
+      uint64_t param1{0};
+      const LowProbe::Entry* entries_ptr{nullptr};
+      const TileView* build_tile{nullptr};
+      bool is_semi{false};
+      bool is_anti{false};
+    };
+    struct ColOrigin {
+      bool from_leaf{true};
+      size_t dim_idx{0};
+      size_t col_idx{0};
+    };
+    std::span<const StepView> steps;
+    std::span<const ColOrigin> out_cols;
+    const TileView* leaf{nullptr};
+    const uint32_t* leaf_row_map{nullptr};
+    size_t slice_n{0};
+  };
+  [[nodiscard]] bool CanConsumeStarProbeLeaf() const noexcept;
+  [[nodiscard]] StatusOr<std::optional<size_t>> TryConsumeStarProbeLeaf(
+      PipelineContext* ctx, size_t worker_id, const StarProbeLeafView& view,
+      std::span<const size_t> col_map, std::span<uint64_t> out_step_hits,
+      std::span<uint64_t> out_step_null_rej);
   [[nodiscard]] bool CompactCapableForTest() const noexcept {
     return compact_capable_;
   }
@@ -605,8 +736,9 @@ class OocGroupAggSink final : public PipelineSink {
   [[nodiscard]] StatusOr<std::shared_ptr<PipelineSource>>
   FinalizeParallelOutRows(PipelineContext* ctx,
                           std::vector<std::vector<Row>>* part_out_rows);
-  [[nodiscard]] Status ExtractCanonicalGroupKeys(const Row& input_row,
-                                                 Row* canonical_out) const;
+  [[nodiscard]] Status ExtractCanonicalGroupKeys(
+      const Row& input_row, Row* canonical_out, Row* display_out = nullptr,
+      bool* has_display_diff_out = nullptr) const;
   [[nodiscard]] StatusOr<bool> KeepsGroupRow(const Row& group_row) const;
   void ResetInt64KeyIndex() noexcept;
   void ReleaseSurrogateState() noexcept;
@@ -619,6 +751,8 @@ class OocGroupAggSink final : public PipelineSink {
   void ChargeMemBytes(size_t delta) noexcept;
   void ReleaseMemBytes(size_t delta) noexcept;
   void ResetAllMemBytes() noexcept;
+  size_t TrimUnusedSumStorage() noexcept;
+  bool SyncCompactSumStorage() noexcept;
   [[nodiscard]] bool HasPendingGroups() const noexcept;
   void ReleaseCompactMissBuf() noexcept;
   [[nodiscard]] Status DemoteCompactToAggTable();
@@ -639,10 +773,16 @@ class OocGroupAggSink final : public PipelineSink {
   [[nodiscard]] Status TryRunUngroupedFactoredAggs(PipelineContext* ctx,
                                                    const TileView& input,
                                                    bool* handled);
-  [[nodiscard]] Status TryRunUngroupedReduceStage(PipelineContext* ctx,
-                                                  const TileView& input,
-                                                  bool* handled,
-                                                  size_t* matched_out);
+  // `filter`/`filter_inputs` (P1-2(a)) fuse a predicate over the same rows
+  // into the reduce kernel; `matched_out` then counts the passing rows.
+  [[nodiscard]] Status TryRunUngroupedReduceStage(
+      PipelineContext* ctx, const TileView& input, bool* handled,
+      size_t* matched_out, const LambProjectionStage::Bound* filter = nullptr,
+      const LambScalar::Input* filter_inputs = nullptr,
+      const TileView* filter_tile = nullptr);
+  [[nodiscard]] Status TryRunFusedMapGroupAgg(PipelineContext* ctx,
+                                              const TileView& input,
+                                              bool always_spill, bool* handled);
   [[nodiscard]] Status FlushPartialTableToPartitioner();
   [[nodiscard]] Status FlushPartialTableInto(RecursivePartitioner* target);
   [[nodiscard]] Status TransitionNonCombinableToSpill(PipelineContext* ctx);
@@ -664,6 +804,10 @@ class OocGroupAggSink final : public PipelineSink {
   std::vector<uint32_t> pred_stage_selected_;
   std::optional<size_t> output_limit_;
   std::optional<TopKHint> topk_hint_;
+  std::shared_ptr<OocSortSink> direct_topn_consumer_;
+  std::shared_ptr<DeferredPipelineSource> direct_topn_output_binding_;
+  uint64_t l16_fused_topn_groups_{0};
+  uint64_t r16_pruned_groups_{0};
   std::vector<relational_detail::AggregateAccumulator::Shape> shapes_;
   std::vector<std::optional<slot_t>> group_key_slots_;
   std::vector<std::optional<BatchExpression>> group_key_programs_;
@@ -690,12 +834,39 @@ class OocGroupAggSink final : public PipelineSink {
   std::shared_ptr<std::atomic<size_t>> group_agg_jit_rows_;
   bool group_agg_jit_attempted_{false};
   bool group_agg_jit_lookup_done_{false};
-  std::optional<JitInt64Kernels> reduce_stage_jit_;
-  std::vector<StageAggBinding> reduce_stage_bindings_;
+  struct ReduceKernelSlot {
+    std::optional<JitInt64Kernels> jit;
+    std::vector<StageAggBinding> bindings;
+    const LambScalar* filter{nullptr};  // fused predicate program identity
+    bool attempted{false};
+    bool lookup_done{false};
+  };
+  // [0]: selection-driven reduce kernel, [1]: P1-2(a) fused-filter kernel.
+  std::array<ReduceKernelSlot, 2> reduce_slots_{};
   std::shared_ptr<std::atomic<size_t>> reduce_stage_rows_;
-  bool reduce_stage_attempted_{false};
-  bool reduce_stage_lookup_done_{false};
   bool reduce_stage_pending_{false};
+  // P1-2(a) bound predicate of the upstream FilterOp absorbed by
+  // `TryConsumeFilteredTile` (keyed by the shared predicate expression).
+  struct FusedReduceFilter {
+    Expression predicate;
+    std::vector<size_t> col_map;
+    std::optional<LambProjectionStage::Bound> bound;  // nullopt: not fusible
+  };
+  std::optional<FusedReduceFilter> fused_filter_;
+  struct FusedMapPlan;
+  void EnsureFusedMapPlan(FusedMapPlan& plan, size_t ng,
+                          std::span<const size_t> updates,
+                          const AggStateLayout& sl) const;
+  std::shared_ptr<FusedMapPlan> fused_map_plan_;
+  struct GuardedReduceCache;
+  std::shared_ptr<GuardedReduceCache> guarded_reduce_cache_;
+  uint64_t fused_filter_batches_{0};
+  uint64_t fused_map_group_agg_batches_{0};
+  uint64_t fused_star_group_agg_batches_{0};
+  uint8_t fused_map_consecutive_bailouts_{0};
+  uint8_t fused_star_consecutive_bailouts_{0};
+  bool in_fused_map_drain_{false};
+  std::shared_ptr<std::atomic<size_t>> fused_map_rows_;
   std::array<K5bWindowHint, kMaxReduceStageAggs> reduce_window_hints_{};
   size_t folded_rows_{};
   uint64_t represented_rows_{}, representative_rows_{};
@@ -735,6 +906,9 @@ class OocGroupAggSink final : public PipelineSink {
   std::vector<uint16_t> compact_miss_buf_;
   size_t compact_miss_buf_charged_bytes_{0};
   size_t dict2_charged_bytes_{0};
+  // Number of `kSumStorageBytes` promotion slots currently charged in
+  // `mem_bytes_` / `grant_cache_` for `compact_`.
+  size_t charged_sum_slots_{0};
   std::vector<uint64_t> compact_hashes_;
   bool int64_key_index_active_{false};
   bool int64_key_is_unsigned_{false};
@@ -809,8 +983,9 @@ class OocStreamGroupAggSource final : public PipelineSource {
   }
 
  private:
-  [[nodiscard]] Status ExtractCanonicalGroupKeys(const Row& input_row,
-                                                 Row* canonical_out) const;
+  [[nodiscard]] Status ExtractCanonicalGroupKeys(
+      const Row& input_row, Row* canonical_out, Row* display_out = nullptr,
+      bool* has_display_diff_out = nullptr) const;
   [[nodiscard]] StatusOr<bool> PullNextUpstreamChunk(PipelineContext* ctx);
   std::shared_ptr<PipelineSource> upstream_source_;
   std::vector<std::shared_ptr<PipelineOperator>> upstream_ops_;
@@ -851,6 +1026,8 @@ class PipelineJoinHashIndex {
   struct Int64Slots {
     const FlatAoS16Slot* slots;
     size_t mask;
+    // Non-null when `Swiss16` 16-way H2 tag-match probing is active.
+    const uint8_t* ctrl{nullptr};
   };
   struct DirectInt64View {
     DirectMode mode{DirectMode::kNone};
@@ -906,6 +1083,11 @@ class PipelineJoinHashIndex {
   }
   [[nodiscard]] bool HasUniqueKeys() const noexcept { return unique_keys_; }
   [[nodiscard]] Int64Slots ViewInt64Slots() const;
+  // Chain entries addressed by `FlatAoS16Slot::head` (`RowIndex(e) ==
+  // EntriesData()[e].row` whenever `ViewDirectInt64().mode == kNone`).
+  [[nodiscard]] const LowProbe::Entry* EntriesData() const noexcept {
+    return entries_.data();
+  }
   [[nodiscard]] DirectInt64View ViewDirectInt64() const noexcept;
   [[nodiscard]] std::optional<SingletonInt64> ViewSingletonInt64()
       const noexcept;
@@ -924,7 +1106,7 @@ class PipelineJoinHashIndex {
   Status BuildIntegers(size_t n, size_t dop, RuntimeFilterBuilder* rf_builder,
                        PipelineContext* ctx, KeyAt key_at, bool existence_only,
                        bool* has_null_out, size_t* distinct_out,
-                       bool reverse_insert);
+                       bool reverse_insert, const int64_t* flat_keys = nullptr);
   [[nodiscard]] bool SlotKeyEquals(size_t slot,
                                    std::string_view byte_key) const;
   void Grow();
@@ -944,6 +1126,7 @@ class PipelineJoinHashIndex {
   size_t mask_{0};
   size_t occupied_slots_{0};
   bool unique_keys_{true};
+  bool swiss16_int64_{false};
   std::vector<Entry> entries_;
   std::string arena_;
   std::vector<LowProbe::Slice> slot_byte_keys_;
@@ -999,6 +1182,11 @@ struct OocHashJoinSpec {
   uint64_t join_resource_id{0};
   bool bypass_optional_rf{false};
   bool allow_build_side_flip{false};
+  // When true (`!build_left` and `kind ∈ {kInner, kLeftOuter, kSemi, kAnti}`),
+  // the probe source must preserve exact probe-side arrival order: serial
+  // probe in memory, and probe-arrival-ordinal OOC ExternalSorter restoration
+  // whenever the build side spills via Grace partitioning.
+  bool preserve_probe_order{false};
   size_t partition_count_hint{0};
 };
 
@@ -1019,6 +1207,13 @@ struct GraceBloom {
 
 struct OocHashProbeStats {
   size_t jit_probe_batches{0};
+  // Probe keys answered by the compiled `JitHtProbeStage` (F1/L7).
+  size_t ht_probe_llvm_rows{0};
+  // Probe keys answered by C++ `ProbeFlatAoS16Batch` / `ProbeInt64Amac`
+  // fallback (must be 0 on LLVM-ON star joins).
+  size_t ht_probe_cpp_fallback_rows{0};
+  // Number of star/snowflake hash-probe steps fused over an L1 u16[] ROF.
+  size_t star_chain_fused_steps{0};
   size_t dict_code_probe_batches{0};
   size_t dict_code_direct_batches{0};
   size_t actual_probe_rows{0};
@@ -1108,7 +1303,9 @@ struct OocHashJoinContext {
   // compare or BuildPaxDictCodeRemap on TileEncoding::kDict probes.
   struct DictCodeJoinIndex;
   struct DictJoinRemapCache;
+  struct CompositeDictIndex;
   std::shared_ptr<const DictCodeJoinIndex> dict_join_index;
+  std::shared_ptr<const CompositeDictIndex> composite_dict_index;
   // Indexed by chain head. Reserving the optional counts must never
   // displace the resident join itself.
   std::vector<uint32_t> match_counts;
@@ -1525,6 +1722,7 @@ class OocAdaptiveHashProbeSource final : public PipelineSource {
     bool has_non_safe_null{false};
     bool residual_unknown{false};
     uint64_t gidx{0};
+    int64_t probe_ordinal{0};
     size_t next_entry{PipelineJoinHashIndex::kNil};
     Row row;
     RowPosition pos;
@@ -1534,6 +1732,7 @@ class OocAdaptiveHashProbeSource final : public PipelineSource {
       has_non_safe_null = false;
       residual_unknown = false;
       gidx = 0;
+      probe_ordinal = 0;
       next_entry = PipelineJoinHashIndex::kNil;
       row = Row();
       pos = RowPosition();
@@ -1569,7 +1768,8 @@ class OocAdaptiveHashProbeSource final : public PipelineSource {
     return emit_build_row_ids_ || emit_surrogate_ids_;
   }
   // L1a sealed equi-inner build-side flip (only before build/probe start and
-  // with no published/bound runtime filters).
+  // before any runtime filter is published; detaches stale DF/RPT bindings on
+  // flip while keeping GroupJoinFuse/SurrogateDim/residuals fail-closed).
   bool FlipSealedEquiInnerBuildSide(
       std::shared_ptr<PipelineSource>& build_src,
       std::vector<std::shared_ptr<PipelineOperator>>& build_ops);
@@ -1607,9 +1807,21 @@ class OocAdaptiveHashProbeSource final : public PipelineSource {
   StatusOr<bool> NextTileParallel(PipelineContext* ctx, size_t worker_id,
                                   TileArena& arena, TileView* out,
                                   size_t max_rows) override;
+  void ReleaseParallelWorker(size_t worker_id) noexcept override;
   [[nodiscard]] std::optional<size_t> MaxParallelWorkers(
       PipelineContext* ctx) override;
   [[nodiscard]] std::string Describe() const override { return label_; }
+  void EnableSingleStepStarChain() noexcept { allow_single_step_star_ = true; }
+  [[nodiscard]] bool HasStarProbeChain() const noexcept {
+    return star_chain_ != nullptr;
+  }
+  using StarLeafConsumer = std::function<StatusOr<std::optional<size_t>>(
+      const OocGroupAggSink::StarProbeLeafView&, std::span<uint64_t>,
+      std::span<uint64_t>)>;
+  StatusOr<bool> TryPullStarProbeForConsumer(
+      PipelineContext* ctx, std::optional<size_t> worker, TileArena& arena,
+      TileView* out, size_t max_rows, const StarLeafConsumer& consumer,
+      bool* consumed_out, size_t* matched_rows_out);
   void Explain(std::ostream& out, int indent) const override;
   void DumpExplain(std::ostream& out, int indent) const override;
 
@@ -1645,15 +1857,26 @@ class OocAdaptiveHashProbeSource final : public PipelineSource {
     size_t shares{1};
   };
   StatusOr<bool> PullGrace(PipelineContext* ctx, GraceWork& work,
-                           TileArena& arena, TileView* out, size_t max_rows);
+                           TileArena& arena, TileView* out, size_t max_rows,
+                           std::vector<int64_t>* out_ordinals = nullptr);
 
   struct HybridGraceProbeState;
   struct ParallelProbeWorkerState;
+  struct StarProbeChain;
+  bool TryBuildStarProbeChain(PipelineContext* ctx, bool parallel);
+  StatusOr<bool> PullStarProbeTile(PipelineContext* ctx,
+                                   std::optional<size_t> worker,
+                                   TileArena& arena, TileView* out,
+                                   size_t max_rows,
+                                   const StarLeafConsumer* consumer = nullptr,
+                                   bool* consumed_out = nullptr,
+                                   size_t* matched_rows_out = nullptr);
   [[nodiscard]] Status PullNextProbeTile(PipelineContext* ctx, TileArena& arena,
                                          TileView* out);
   [[nodiscard]] Status OpenHybridGraceProbe(PipelineContext* ctx);
   [[nodiscard]] Status FinishHybridGracePartitioning(PipelineContext* ctx);
   [[nodiscard]] Status PrepareGracePartitions(PipelineContext* ctx);
+  [[nodiscard]] Status PrepareOrderedGraceOutput(PipelineContext* ctx);
   [[nodiscard]] Status OpenNextPartitionPair(PipelineContext* ctx,
                                              GraceWork& work,
                                              PendingJoinPair pair);
@@ -1690,12 +1913,53 @@ class OocAdaptiveHashProbeSource final : public PipelineSource {
   std::vector<uint32_t> serial_surrogate_ids_;
   ActiveProbeRowState active_probe_state_;
   std::string key_scratch_;
+  struct GraceReloadGate {
+    std::mutex mu;
+    std::condition_variable cv;
+    size_t active_slices{0};
+    uint64_t release_epoch{0};
+
+    [[nodiscard]] uint64_t Epoch() noexcept {
+      std::scoped_lock lock(mu);
+      return release_epoch;
+    }
+    void Acquire() noexcept {
+      std::scoped_lock lock(mu);
+      ++active_slices;
+    }
+    void Release() noexcept {
+      {
+        std::scoped_lock lock(mu);
+        if (active_slices > 0) --active_slices;
+        ++release_epoch;
+      }
+      cv.notify_all();
+    }
+    [[nodiscard]] bool WaitIfActive(uint64_t* observed_epoch) {
+      std::unique_lock lock(mu);
+      if (active_slices == 0) return false;
+      const uint64_t target =
+          observed_epoch != nullptr ? *observed_epoch : release_epoch;
+      if (release_epoch == target) {
+        cv.wait_for(lock, std::chrono::milliseconds(5), [&] {
+          return release_epoch != target || active_slices == 0;
+        });
+      }
+      if (observed_epoch != nullptr) *observed_epoch = release_epoch;
+      return true;
+    }
+  };
   Status PublishGrace(PipelineContext* ctx);
   std::mutex grace_producer_mu_;
   std::atomic<bool> grace_published_{false};
   Status grace_error_{Status::kSuccess};
+  GraceReloadGate grace_reload_gate_;
   GraceWork grace_;
+  std::unique_ptr<ExternalSorter> probe_order_sorter_;
+  bool ordered_grace_prepared_{false};
   std::unique_ptr<HybridGraceProbeState> hybrid_state_;
+  std::unique_ptr<StarProbeChain> star_chain_;
+  bool allow_single_step_star_{false};
   std::vector<std::unique_ptr<ParallelProbeWorkerState>> parallel_workers_;
   std::optional<QueryMemoryGrant::ActiveConsumerGuard> consumer_guard_;
 };
@@ -1991,6 +2255,10 @@ class OocConcatSource final : public PipelineSource {
   [[nodiscard]] std::string Describe() const override { return "SetOperation"; }
   void Explain(std::ostream& out, int indent) const override;
   void DumpExplain(std::ostream& out, int indent) const override;
+  [[nodiscard]] const std::vector<OocSetOpInputStream>& Inputs()
+      const noexcept {
+    return inputs_;
+  }
 
  private:
   std::vector<OocSetOpInputStream> inputs_;
@@ -2074,6 +2342,11 @@ class OocSetOpCoordinator {
 
  private:
   Status TransitionToSpill(PipelineContext* ctx);
+  [[nodiscard]] bool TileMatchesDelegatedSchema(
+      const TileView& input) const noexcept;
+  Status DemoteGroupAggToNative(PipelineContext* ctx);
+  Status ConsumeNativeLocked(PipelineContext* ctx, size_t source_idx,
+                             const TileView& input);
   struct ResidentGroups;
   std::mutex mu_;
   SetOperationKind operation_;
@@ -2093,6 +2366,11 @@ class OocSetOpCoordinator {
   bool type_widened_after_spill_{false};
   std::unique_ptr<ResidentGroups> groups_;
   std::unique_ptr<RecursivePartitioner> partitioner_;
+  // R17 physical normalization: owned aggregate expressions MUST outlive
+  // `group_agg_` and any returned output source (shared via shared_ptr).
+  std::shared_ptr<std::vector<std::shared_ptr<AggregateExpression>>> agg_exprs_;
+  std::unique_ptr<OocGroupAggSink> group_agg_;
+  TileArena aug_arena_{nullptr};
   std::vector<OocSetOpExplainRef> explain_sources_;
 };
 
@@ -2327,8 +2605,8 @@ class OocMergeJoinSource final : public PipelineSource {
     RowPosition cur_pos;
   };
   static Status AdvanceCursor(PipelineContext* ctx, RowCursor* c);
-  [[nodiscard]] int CompareKeys(const Row& l, const Row& r) const;
-  [[nodiscard]] int CompareLeftKeys(const Row& a, const Row& b) const;
+  [[nodiscard]] StatusOr<int> CompareKeys(const Row& l, const Row& r) const;
+  [[nodiscard]] StatusOr<int> CompareLeftKeys(const Row& a, const Row& b) const;
   [[nodiscard]] static bool KeyCannotMatch(const Row& row,
                                            const std::vector<slot_t>& cols,
                                            const std::vector<bool>& null_safe);
@@ -3021,6 +3299,11 @@ struct OocSharedCteState {
   // Releases chunks, spill segments, grant charges, and consumer guard at most
   // once while preserving metadata (schema, total_rows) for Explain.
   void ReleasePayload() noexcept;
+  [[nodiscard]] size_t HeldMemoryBytes() const noexcept;
+  // Spills in-memory tiles to `spill_store` and releases grant charges/guard
+  // so a subsequent wave runner can acquire memory without waiting on this
+  // parked producer grant.
+  Status SpillInMemoryToDisk(TransactionContext* txn = nullptr);
   [[nodiscard]] bool IsPayloadReleased() const noexcept {
     return released.load(std::memory_order_acquire);
   }
@@ -3136,6 +3419,9 @@ class OocSharedCteSource final : public PipelineSource {
   [[nodiscard]] std::optional<size_t> MaxParallelWorkers(
       PipelineContext* ctx) override;
   [[nodiscard]] std::string Describe() const override { return label_; }
+  [[nodiscard]] const OocSharedCteState* State() const noexcept {
+    return state_.get();
+  }
 
  private:
   struct alignas(64) ChunkWorkerCursor {

@@ -933,6 +933,7 @@ TEST(StatsV9CodecTest, MetaBigramCompositeExtendedAndEqualityCompleteness) {
       .layout_generation = 7,
       .analyzed_at_ms = 123456,
       .modification_count = 4,
+      .deleted_modification_count = 2,
       .sample_rate = 1.0,
       .sample_rows = 10,
       .sample_chunks = 1,
@@ -956,7 +957,10 @@ TEST(StatsV9CodecTest, MetaBigramCompositeExtendedAndEqualityCompleteness) {
                      .run_count = 2,
                      .level_count = 1,
                      .size_bytes = 4096,
-                     .prefix_ndv = {10, 100}},
+                     .prefix_ndv = {10, 100},
+                     .has_clustering_stats = true,
+                     .leaf_page_count = 3,
+                     .clustering_factor_val = 0.875},
           IndexStats{.index_name = "b_search",
                      .kind = IndexStatKind::kBigramSearch,
                      .root_pid = 12,
@@ -978,6 +982,16 @@ TEST(StatsV9CodecTest, MetaBigramCompositeExtendedAndEqualityCompleteness) {
                         DecodeStatsMetaV9(meta_enc));
   EXPECT_EQ(meta_dec, meta);
   EXPECT_DOUBLE_EQ(meta_dec.index_stats[0].BloatRatio(), 1.2);
+  EXPECT_TRUE(meta_dec.index_stats[0].has_clustering_factor());
+  EXPECT_EQ(meta_dec.index_stats[0].leaf_pages(), 3U);
+  EXPECT_DOUBLE_EQ(meta_dec.index_stats[0].clustering_factor(), 0.875);
+  EXPECT_FALSE(meta_dec.index_stats[1].has_clustering_factor());
+  EXPECT_EQ(meta_dec.index_stats[1].leaf_pages(), 0U);
+  EXPECT_DOUBLE_EQ(meta_dec.index_stats[1].clustering_factor(), 0.0);
+  std::string meta_v9 = meta_enc;
+  meta_v9.replace(0, 8, "TLSTMET9");
+  EXPECT_EQ(DecodeStatsMetaV9(meta_v9).GetStatus().GetCode(),
+            StatusCode::kCorrupt);
   std::string meta_v8 = meta_enc;
   meta_v8[7] = '8';
   EXPECT_EQ(DecodeStatsMetaV9(meta_v8).GetStatus().GetCode(),
@@ -992,6 +1006,26 @@ TEST(StatsV9CodecTest, MetaBigramCompositeExtendedAndEqualityCompleteness) {
     EXPECT_FALSE(EncodeStatsMetaV9(bad).HasValue());
     bad = meta;
     bad.index_stats[1].prefix_ndv = {5};
+    EXPECT_FALSE(EncodeStatsMetaV9(bad).HasValue());
+    bad = meta;
+    bad.index_stats[1].has_clustering_stats = true;
+    EXPECT_FALSE(EncodeStatsMetaV9(bad).HasValue());
+    bad = meta;
+    bad.deleted_modification_count = bad.modification_count + 1;
+    EXPECT_FALSE(EncodeStatsMetaV9(bad).HasValue());
+    bad = meta;
+    bad.index_stats[0].clustering_factor_val = 1.5;
+    EXPECT_FALSE(EncodeStatsMetaV9(bad).HasValue());
+    bad = meta;
+    bad.index_stats[0].clustering_factor_val = -0.1;
+    EXPECT_FALSE(EncodeStatsMetaV9(bad).HasValue());
+    bad = meta;
+    bad.index_stats[0].clustering_factor_val =
+        std::numeric_limits<double>::quiet_NaN();
+    EXPECT_FALSE(EncodeStatsMetaV9(bad).HasValue());
+    bad = meta;
+    bad.index_stats[0].has_clustering_stats = false;
+    bad.index_stats[0].leaf_page_count = 2;
     EXPECT_FALSE(EncodeStatsMetaV9(bad).HasValue());
     bad = meta;
     bad.physical->cold_page_count = 6;
@@ -1560,6 +1594,73 @@ TEST(StatsV9AutoFdTest, WideTableHighNdvGuardAndJsonSkip) {
     }
   }
   EXPECT_TRUE(saw_35_38) << "FD beyond column 32 must be detected";
+}
+
+TEST(StatsV9AutoFdTest, TwoColumnLhsFdDetectionSelectivityDistinctAndPersist) {
+  const Schema sc("fd2", {Column("pk", ValueType::kInt64,
+                                 Constraint(Constraint::kPrimaryKey)),
+                          Column("region", ValueType::kInt64),
+                          Column("product", ValueType::kInt64),
+                          Column("tax_tier", ValueType::kInt64),
+                          Column("derived_from_region", ValueType::kInt64),
+                          Column("noise", ValueType::kInt64)});
+  StreamingStatsCollector c(sc);
+  std::mt19937_64 rng(20261224);
+  for (int64_t i = 0; i < 1600; ++i) {
+    const int64_t region = i % 8;
+    const int64_t product = (i / 8) % 10;
+    // tax_tier is uniquely determined by (region, product), NOT by either
+    // column alone.
+    const int64_t tax_tier = ((region * 3) + (product * 7)) % 13;
+    const int64_t derived = region * 100;
+    const int64_t noise = static_cast<int64_t>(rng() % 13);
+    c.AddRow(Row({Value(i), Value(region), Value(product), Value(tax_tier),
+                  Value(derived), Value(noise)}));
+  }
+
+  const std::string encoded = c.FinishEncoded();
+  ASSIGN_OR_ASSERT_FAIL(TlcsStatsBundle, bundle,
+                        DecodeTlcsStatsV9(encoded, sc.ColumnCount()));
+  ASSERT_NE(bundle.functional_deps, nullptr);
+
+  bool saw_ab_to_c = false;
+  for (const auto& fd : *bundle.functional_deps) {
+    for (const size_t d : fd.determinant_cols) {
+      EXPECT_NE(d, 0U) << "PK must not appear in LHS";
+    }
+    EXPECT_NE(fd.dependent_col, 5U) << "independent noise must not be a target";
+    if (fd.determinant_cols == (std::vector<size_t>{1, 2}) &&
+        fd.dependent_col == 3) {
+      saw_ab_to_c = true;
+      EXPECT_DOUBLE_EQ(fd.degree, 1.0);
+    }
+    // Redundant 2-col FD `(region, product) -> derived_from_region` must be
+    // pruned because 1-col `region -> derived_from_region` already holds.
+    EXPECT_FALSE(fd.determinant_cols == (std::vector<size_t>{1, 2}) &&
+                 fd.dependent_col == 4);
+  }
+  EXPECT_TRUE(saw_ab_to_c);
+
+  // Verify EstimateDistinctRows and EstimateSelectivity consume (1, 2) -> 3
+  // even when row_sample_ is absent (pure catalog FD path).
+  TableStatistics ts(sc);
+  ts.Assign(1600, bundle.columns, 1, true, /*row_sample=*/nullptr,
+            bundle.functional_deps);
+  EXPECT_NEAR(ts.EstimateDistinctRows({1, 2, 3}),
+              ts.EstimateDistinctRows({1, 2}), 1.0);
+
+  const Expression eq_ab = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp("region"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value(int64_t{2}))),
+      BinaryOperation::kAnd,
+      BinaryExpressionExp(ColumnValueExp("product"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value(int64_t{5}))));
+  const Expression eq_abc = BinaryExpressionExp(
+      eq_ab, BinaryOperation::kAnd,
+      BinaryExpressionExp(ColumnValueExp("tax_tier"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value(int64_t{2}))));
+  EXPECT_NEAR(ts.EstimateSelectivity(sc, eq_abc),
+              ts.EstimateSelectivity(sc, eq_ab), 1e-6);
 }
 
 TEST(StatsV8SelectivityTest, UnmeasuredVsMeasuredEmptyAndCoerceBound) {
@@ -4169,6 +4270,2394 @@ TEST(StatsV9CollectionTest,
     EXPECT_GT(fd_match_est, 40.0);
 
     ASSERT_SUCCESS(ro.PreCommit());
+  }
+  db->DeleteAll();
+}
+
+TEST(StatsV9CollectionTest,
+     TlcsAnalyzePreservesAutoExtendedStatsPrefixHllAndFullScanOption) {
+  const Schema pk_sc("pk_stream", {Column("id", ValueType::kInt64,
+                                          Constraint(Constraint::kPrimaryKey)),
+                                   Column("cat", ValueType::kInt64)});
+  StreamingStatsCollector sc_stream(pk_sc);
+  for (int64_t i = 0; i < 300; ++i) {
+    sc_stream.BeginRow();
+    sc_stream.AddInt(0, i);
+    sc_stream.AddInt(1, i % 5);
+    sc_stream.EndRow();
+  }
+  const std::string encoded = sc_stream.FinishEncoded();
+  ASSERT_FALSE(encoded.empty());
+  ASSIGN_OR_ASSERT_FAIL(TlcsStatsBundle, decoded,
+                        DecodeTlcsStatsV9(encoded, pk_sc.ColumnCount()));
+  ASSERT_NE(decoded.extended_stats, nullptr);
+  bool stream_has_cond = false;
+  bool stream_has_cs2 = false;
+  for (const ExtendedStatEntry& e : *decoded.extended_stats) {
+    if (const auto* lp = std::get_if<ConditionalLpNorms>(&e.payload)) {
+      if (e.cols == std::vector<uint16_t>({0}) && lp->cond_col == 1) {
+        stream_has_cond = true;
+        ASSERT_FALSE(lp->buckets.empty());
+        for (const ConditionalLpBucket& b : lp->buckets) {
+          EXPECT_EQ(b.exact_flags, 0x03U);
+        }
+      }
+    } else if (const auto* c2 = std::get_if<Cs2CorrelatedSample>(&e.payload)) {
+      if (c2->key_cols == std::vector<uint16_t>({0})) {
+        stream_has_cs2 = true;
+        EXPECT_EQ(c2->source_nn_rows, 300U);
+      }
+    }
+  }
+  EXPECT_TRUE(stream_has_cond);
+  EXPECT_TRUE(stream_has_cs2);
+
+  const std::string path = "tlcs_ext_stats_v9_" + RandomString(12);
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(path));
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSERT_SUCCESS(db->CreateTable(ctx, pk_sc).GetStatus());
+      ASSIGN_OR_ASSERT_FAIL(Table, t_pk, db->GetTable(ctx, "pk_stream"));
+      for (int64_t i = 0; i < 300; ++i) {
+        ASSERT_SUCCESS(
+            t_pk.Insert(ctx.txn_, Row({Value(i), Value(i % 5)})).GetStatus());
+      }
+
+      const Schema fact_sc(
+          "tlcs_fact",
+          {Column("id", ValueType::kInt64, Constraint(Constraint::kPrimaryKey)),
+           Column("fk", ValueType::kInt64), Column("cat", ValueType::kInt64),
+           Column("sub", ValueType::kInt64)});
+      ASSERT_SUCCESS(db->CreateTable(ctx, fact_sc).GetStatus());
+      ASSERT_SUCCESS(db->CreateIndex(
+          ctx, "tlcs_fact",
+          IndexSchema("idx_fk", {1}, {}, IndexMode::kNonUnique)));
+      ASSERT_SUCCESS(db->CreateIndex(
+          ctx, "tlcs_fact",
+          IndexSchema("idx_cat_sub", {2, 3}, {}, IndexMode::kNonUnique)));
+      ASSIGN_OR_ASSERT_FAIL(Table, tf, db->GetTable(ctx, "tlcs_fact"));
+      for (int64_t i = 0; i < 600; ++i) {
+        const int64_t fk = (i < 150) ? 7 : (10 + (i % 50));
+        const int64_t cat = i % 6;
+        const int64_t sub = (cat * 10) + ((i / 6) % 4);
+        ASSERT_SUCCESS(tf.Insert(ctx.txn_, Row({Value(i), Value(fk), Value(cat),
+                                                Value(sub)}))
+                           .GetStatus());
+      }
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+
+    // Compact both tables to TLCS, then run ANALYZE (RefreshStatistics).
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSERT_SUCCESS(db->CompactTableToTlcs(ctx, "pk_stream", true, false));
+      ASSERT_SUCCESS(db->CompactTableToTlcs(ctx, "tlcs_fact", true, false));
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+
+    // Single-PK TLCS table already has auto extended stats embedded in
+    // TLCSST09 and needs zero full scan; unique CondLp is tightened to linf=1.
+    const uint64_t scans_before_pk = TableStatistics::FullScanCountForTesting();
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSERT_SUCCESS(db->RefreshStatistics(ctx, "pk_stream"));
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+    EXPECT_EQ(TableStatistics::FullScanCountForTesting(), scans_before_pk);
+    {
+      TransactionContext ro = db->BeginReadOnlyContext();
+      ASSIGN_OR_ASSERT_FAIL(TableStatistics, st,
+                            db->GetStatistics(ro, "pk_stream"));
+      ASSERT_NE(st.ExtendedStats(), nullptr);
+      bool found_cond = false;
+      bool found_cs2 = false;
+      for (const ExtendedStatEntry& e : *st.ExtendedStats()) {
+        if (const auto* lp = std::get_if<ConditionalLpNorms>(&e.payload)) {
+          if (e.cols == std::vector<uint16_t>({0}) && lp->cond_col == 1) {
+            found_cond = true;
+            for (const ConditionalLpBucket& b : lp->buckets) {
+              if (b.l1 > 0.0) {
+                EXPECT_DOUBLE_EQ(b.linf, 1.0);
+              }
+            }
+          }
+        } else if (std::holds_alternative<Cs2CorrelatedSample>(e.payload)) {
+          found_cs2 = true;
+        }
+      }
+      EXPECT_TRUE(found_cond);
+      EXPECT_TRUE(found_cs2);
+      ASSERT_SUCCESS(ro.PreCommit());
+    }
+
+    // FULL_SCAN = true must bypass the TLCS shortcut and run a full scan.
+    const uint64_t scans_before_full =
+        TableStatistics::FullScanCountForTesting();
+    {
+      TransactionContext ctx = db->BeginContext();
+      AnalyzeOptions full_opts;
+      full_opts.full_scan = true;
+      ASSERT_SUCCESS(db->RefreshStatistics(ctx, "pk_stream", full_opts));
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+    EXPECT_EQ(TableStatistics::FullScanCountForTesting(),
+              scans_before_full + 1U);
+
+    // TLCS table with secondary + composite indexes must collect CompositeLp,
+    // ConditionalLp, CS2 (for PK, secondary FK, and composite key), and
+    // composite index prefix_ndv.
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSERT_SUCCESS(db->RefreshStatistics(ctx, "tlcs_fact"));
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+    {
+      TransactionContext ro = db->BeginReadOnlyContext();
+      ASSIGN_OR_ASSERT_FAIL(TableStatistics, st,
+                            db->GetStatistics(ro, "tlcs_fact"));
+      ASSERT_TRUE(st.PhysicalStats().has_value());
+      EXPECT_GT(st.PhysicalStats()->stub_page_count, 0U);
+      ASSERT_NE(st.ExtendedStats(), nullptr);
+      bool has_comp_lp = false;
+      bool has_fk_cond_lp = false;
+      bool has_fk_cs2 = false;
+      bool has_comp_cs2 = false;
+      for (const ExtendedStatEntry& e : *st.ExtendedStats()) {
+        if (const auto* lp = std::get_if<ConditionalLpNorms>(&e.payload)) {
+          if (lp->cond_col == kUnconditionalLpCondCol &&
+              e.cols == std::vector<uint16_t>({2, 3})) {
+            has_comp_lp = true;
+            ASSERT_EQ(lp->buckets.size(), 1U);
+            EXPECT_EQ(lp->buckets[0].exact_flags, 0x03U);
+            EXPECT_DOUBLE_EQ(lp->buckets[0].l1, 600.0);
+          } else if (e.cols == std::vector<uint16_t>({1}) &&
+                     lp->cond_col == 2) {
+            has_fk_cond_lp = true;
+            ASSERT_FALSE(lp->buckets.empty());
+          }
+        } else if (const auto* c2 =
+                       std::get_if<Cs2CorrelatedSample>(&e.payload)) {
+          if (c2->key_cols == std::vector<uint16_t>({1})) {
+            has_fk_cs2 = true;
+            EXPECT_EQ(c2->source_nn_rows, 600U);
+          } else if (c2->key_cols == std::vector<uint16_t>({2, 3})) {
+            has_comp_cs2 = true;
+            EXPECT_EQ(c2->source_nn_rows, 600U);
+          }
+        }
+      }
+      EXPECT_TRUE(has_comp_lp);
+      EXPECT_TRUE(has_fk_cond_lp);
+      EXPECT_TRUE(has_fk_cs2);
+      EXPECT_TRUE(has_comp_cs2);
+      ASSERT_NE(st.Indexes(), nullptr);
+      bool checked_prefix = false;
+      for (const IndexStats& idx : *st.Indexes()) {
+        if (idx.index_name == "idx_cat_sub") {
+          ASSERT_EQ(idx.prefix_ndv.size(), 2U);
+          EXPECT_EQ(idx.prefix_ndv[0], 6U);
+          EXPECT_EQ(idx.prefix_ndv[1], 24U);
+          checked_prefix = true;
+        }
+      }
+      EXPECT_TRUE(checked_prefix);
+      ASSERT_SUCCESS(ro.PreCommit());
+    }
+    ASSERT_SUCCESS(
+        db->WriteCheckpoint(/*allow_auto_compaction=*/false).GetStatus());
+  }
+
+  // Reopen verifies persisted TLSTEXT9 entries survive checkpoint/restart.
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(path));
+    {
+      TransactionContext ro = db->BeginReadOnlyContext();
+      ASSIGN_OR_ASSERT_FAIL(TableStatistics, st,
+                            db->GetStatistics(ro, "tlcs_fact"));
+      ASSERT_NE(st.ExtendedStats(), nullptr);
+      bool has_comp_lp = false;
+      bool has_fk_cs2 = false;
+      for (const ExtendedStatEntry& e : *st.ExtendedStats()) {
+        if (const auto* lp = std::get_if<ConditionalLpNorms>(&e.payload);
+            lp != nullptr && lp->cond_col == kUnconditionalLpCondCol) {
+          has_comp_lp = true;
+        } else if (const auto* c2 =
+                       std::get_if<Cs2CorrelatedSample>(&e.payload);
+                   c2 != nullptr &&
+                   c2->key_cols == std::vector<uint16_t>({1})) {
+          has_fk_cs2 = true;
+        }
+      }
+      EXPECT_TRUE(has_comp_lp);
+      EXPECT_TRUE(has_fk_cs2);
+      ASSERT_SUCCESS(ro.PreCommit());
+    }
+    db->DeleteAll();
+  }
+}
+
+TEST(StatsV9CollectionTest, StructColumnStatsDrivesFieldPredicateSelectivity) {
+  Column struct_col("s", ValueType::kStruct);
+  Column flag_col("flag", ValueType::kInt64);
+  flag_col.SetBool(true);
+  ASSERT_SUCCESS(struct_col.SetNestedColumns({Column("a", ValueType::kInt64),
+                                              Column("b", ValueType::kVarChar),
+                                              flag_col}));
+  const Schema sc("st_tbl", {Column("id", ValueType::kInt64), struct_col});
+
+  TableStatistics stats(sc);
+  ColumnStats id_cs =
+      ColumnStats::FromRawParts(ValueType::kInt64, 1000, 0, 1000, {}, {}, {},
+                                {}, 0.0, 0.0, 0.0, 8.0, 0, false, true);
+  ColumnStats s_cs = ColumnStats::FromRawParts(
+      ValueType::kStruct, /*non_null=*/800, /*null=*/200, /*distinct=*/800, {},
+      {}, {}, {}, 0.0, 0.0, 0.0, 32.0, 0, false, true);
+  StructColumnStats s_comp;
+  s_comp.fields.push_back(
+      StructFieldStat{.field_idx = 0, .null_count = 100, .ndv = 70});
+  s_comp.fields.push_back(
+      StructFieldStat{.field_idx = 1, .null_count = 0, .ndv = 200});
+  s_comp.fields.push_back(
+      StructFieldStat{.field_idx = 2, .null_count = 400, .ndv = 2});
+  s_cs.SetCompositeStats(
+      std::make_shared<CompositeColumnStats>(CompositeColumnStats{s_comp}));
+  stats.Assign(1000, {std::move(id_cs), std::move(s_cs)});
+
+  const auto field_expr = [](std::string fn, std::string field) {
+    return FunctionCallExp(std::move(fn),
+                           {ColumnValueExp(ColumnName("s")),
+                            ConstantValueExp(Value(std::move(field)))});
+  };
+
+  // s.a has 200 (struct NULL) + 100 (field NULL) = 300 NULLs, 700 non-NULLs,
+  // NDV = 70 => P(s.a = c) = (700/70)/1000 = 0.01.
+  const Expression s_a = field_expr("get_field", "a");
+  const Expression s_a_safe = field_expr("__get_field_safe", "A");
+  const Expression s_b_pos = field_expr("get_field", "f1");
+  const Expression s_flag = field_expr("get_field", "flag");
+
+  EXPECT_NEAR(stats.EstimateSelectivity(
+                  sc, UnaryExpressionExp(s_a, UnaryOperation::kIsNull)),
+              0.30, 1e-9);
+  EXPECT_NEAR(stats.EstimateSelectivity(
+                  sc, UnaryExpressionExp(s_a_safe, UnaryOperation::kIsNotNull)),
+              0.70, 1e-9);
+  EXPECT_NEAR(stats.EstimateSelectivity(
+                  sc, BinaryExpressionExp(s_a, BinaryOperation::kEquals,
+                                          ConstantValueExp(Value(int64_t{7})))),
+              0.01, 1e-9);
+  EXPECT_NEAR(stats.EstimateSelectivity(
+                  sc, BinaryExpressionExp(ConstantValueExp(Value(int64_t{7})),
+                                          BinaryOperation::kEquals, s_a_safe)),
+              0.01, 1e-9);
+  EXPECT_NEAR(stats.EstimateSelectivity(
+                  sc, BinaryExpressionExp(s_a, BinaryOperation::kNotEquals,
+                                          ConstantValueExp(Value(int64_t{7})))),
+              0.69, 1e-9);
+  // 3VL NOT: 1 - P(s.a = 7) - P(s.a IS NULL) = 1 - 0.01 - 0.30 = 0.69.
+  EXPECT_NEAR(
+      stats.EstimateSelectivity(
+          sc, UnaryExpressionExp(
+                  BinaryExpressionExp(s_a, BinaryOperation::kEquals,
+                                      ConstantValueExp(Value(int64_t{7}))),
+                  UnaryOperation::kNot)),
+      0.69, 1e-9);
+  EXPECT_NEAR(stats.EstimateSelectivity(
+                  sc, BinaryExpressionExp(s_a, BinaryOperation::kIsDistinctFrom,
+                                          ConstantValueExp(Value(int64_t{7})))),
+              0.99, 1e-9);
+  EXPECT_NEAR(
+      stats.EstimateSelectivity(
+          sc, BinaryExpressionExp(s_a, BinaryOperation::kIsNotDistinctFrom,
+                                  ConstantValueExp(Value()))),
+      0.30, 1e-9);
+  EXPECT_NEAR(
+      stats.EstimateSelectivity(
+          sc, InExpressionExp(s_a, {ConstantValueExp(Value(int64_t{1})),
+                                    ConstantValueExp(Value(int64_t{2})),
+                                    ConstantValueExp(Value(int64_t{2}))})),
+      0.02, 1e-9);
+  EXPECT_NEAR(
+      stats.EstimateSelectivity(
+          sc, UnaryExpressionExp(
+                  InExpressionExp(s_a, {ConstantValueExp(Value(int64_t{1})),
+                                        ConstantValueExp(Value(int64_t{2}))}),
+                  UnaryOperation::kNot)),
+      0.68, 1e-9);
+  // Positional fallback f1 => field_idx = 1 (800 non-null, NDV 200 => 0.004).
+  EXPECT_NEAR(stats.EstimateSelectivity(
+                  sc, BinaryExpressionExp(s_b_pos, BinaryOperation::kEquals,
+                                          ConstantValueExp(Value("x")))),
+              0.004, 1e-9);
+  // Bare BOOL struct field: 400 non-null => 0.5 * 0.40 = 0.20; 3VL NOT => 0.20.
+  EXPECT_NEAR(stats.EstimateSelectivity(sc, s_flag), 0.20, 1e-9);
+  EXPECT_NEAR(stats.EstimateSelectivity(
+                  sc, UnaryExpressionExp(s_flag, UnaryOperation::kNot)),
+              0.20, 1e-9);
+  // Redundant IS NOT NULL dropped; IS NULL contradiction yields 0.
+  EXPECT_NEAR(
+      stats.EstimateSelectivity(
+          sc, BinaryExpressionExp(
+                  UnaryExpressionExp(s_a, UnaryOperation::kIsNotNull),
+                  BinaryOperation::kAnd,
+                  BinaryExpressionExp(s_a, BinaryOperation::kEquals,
+                                      ConstantValueExp(Value(int64_t{7}))))),
+      0.01, 1e-9);
+  EXPECT_DOUBLE_EQ(
+      stats.EstimateSelectivity(
+          sc, BinaryExpressionExp(
+                  UnaryExpressionExp(s_a, UnaryOperation::kIsNull),
+                  BinaryOperation::kAnd,
+                  BinaryExpressionExp(s_a, BinaryOperation::kEquals,
+                                      ConstantValueExp(Value(int64_t{7}))))),
+      0.0);
+
+  // ScaleCardinality preserves StructColumnStats for downstream predicates.
+  const TableStatistics half = stats.ScaleCardinality(500, /*is_subset=*/true);
+  ASSERT_NE(half.Column(1).CompositeStats(), nullptr);
+  EXPECT_NEAR(half.EstimateSelectivity(
+                  sc, UnaryExpressionExp(s_a, UnaryOperation::kIsNull)),
+              0.30, 1e-3);
+}
+
+TEST(StatsV9CollectionTest, JsonColumnStatsDrivesJsonPredicateSelectivity) {
+  const Schema sc("js_tbl", {Column("id", ValueType::kInt64),
+                             Column("j", ValueType::kVarChar)});
+
+  TableStatistics stats(sc);
+  ColumnStats id_cs =
+      ColumnStats::FromRawParts(ValueType::kInt64, 1000, 0, 1000, {}, {}, {},
+                                {}, 0.0, 0.0, 0.0, 8.0, 0, false, true);
+  ColumnStats j_cs = ColumnStats::FromRawParts(
+      ValueType::kVarChar, /*non_null=*/900, /*null=*/100, /*distinct=*/900, {},
+      {}, {}, {}, 0.0, 0.0, 0.0, 64.0, 0, false, true);
+  j_cs.SetTypeFlags(/*is_unsigned=*/false, /*is_json=*/true, /*is_bool=*/false);
+  JsonColumnStats j_comp;
+  // null: 50, bool: 50, number: 100, string: 100, array: 100, object: 500.
+  j_comp.type_counts = {50, 50, 100, 100, 100, 500};
+  j_comp.keys.push_back(
+      JsonKeyStat{.key = "age", .present_count = 400, .ndv = 40});
+  j_comp.keys.push_back(
+      JsonKeyStat{.key = "tier", .present_count = 200, .ndv = 4});
+  j_cs.SetCompositeStats(
+      std::make_shared<CompositeColumnStats>(CompositeColumnStats{j_comp}));
+  stats.Assign(1000, {std::move(id_cs), std::move(j_cs)});
+
+  const auto jfn = [](std::string fn, std::string path) {
+    return FunctionCallExp(std::move(fn),
+                           {ColumnValueExp(ColumnName("j")),
+                            ConstantValueExp(Value(std::move(path)))});
+  };
+
+  // JSON_EXISTS(j, '$.tier'): 200 / 1000 = 0.20; 3VL NOT = (900 - 200)/1000.
+  const Expression ex_tier = jfn("json_exists", "$.tier");
+  EXPECT_NEAR(stats.EstimateSelectivity(sc, ex_tier), 0.20, 1e-9);
+  EXPECT_NEAR(stats.EstimateSelectivity(
+                  sc, UnaryExpressionExp(ex_tier, UnaryOperation::kNot)),
+              0.70, 1e-9);
+  EXPECT_NEAR(stats.EstimateSelectivity(
+                  sc, BinaryExpressionExp(ex_tier, BinaryOperation::kEquals,
+                                          ConstantValueExp(Value(int64_t{0})))),
+              0.70, 1e-9);
+  EXPECT_NEAR(stats.EstimateSelectivity(
+                  sc, UnaryExpressionExp(ex_tier, UnaryOperation::kIsNull)),
+              0.10, 1e-9);
+  // Bracket path variants resolve the same key.
+  EXPECT_NEAR(stats.EstimateSelectivity(sc, jfn("json_exists", "$[\"tier\"]")),
+              0.20, 1e-9);
+  EXPECT_NEAR(stats.EstimateSelectivity(sc, jfn("json_exists", "$['tier']")),
+              0.20, 1e-9);
+  // Absent key (keys.size() < 64) gets tiny ~1/rows residual, not blind 0.25.
+  EXPECT_LE(stats.EstimateSelectivity(sc, jfn("json_exists", "$.missing")),
+            0.005);
+
+  // JSON_VALUE(j, '$.age') = '30' and CAST(JSON_VALUE(...) AS INT64) = 30:
+  // present = 400, ndv = 40 => 10 / 1000 = 0.01.
+  const Expression jv_age = jfn("json_value", "$.age");
+  EXPECT_NEAR(stats.EstimateSelectivity(
+                  sc, BinaryExpressionExp(jv_age, BinaryOperation::kEquals,
+                                          ConstantValueExp(Value("30")))),
+              0.01, 1e-9);
+  EXPECT_NEAR(
+      stats.EstimateSelectivity(
+          sc, BinaryExpressionExp(CastExpressionExp(jv_age, "INT64"),
+                                  BinaryOperation::kEquals,
+                                  ConstantValueExp(Value(int64_t{30})))),
+      0.01, 1e-9);
+  EXPECT_NEAR(stats.EstimateSelectivity(
+                  sc, UnaryExpressionExp(jv_age, UnaryOperation::kIsNotNull)),
+              0.40, 1e-9);
+  // JSON_EXISTS(j, '$.age') AND JSON_VALUE(j, '$.age') = '30' does not
+  // double-multiply present_count.
+  EXPECT_NEAR(stats.EstimateSelectivity(
+                  sc, BinaryExpressionExp(
+                          jfn("json_exists", "$.age"), BinaryOperation::kAnd,
+                          BinaryExpressionExp(jv_age, BinaryOperation::kEquals,
+                                              ConstantValueExp(Value("30"))))),
+              0.01, 1e-9);
+  // get_field on JSON column uses the same top-level key stats.
+  EXPECT_NEAR(stats.EstimateSelectivity(
+                  sc, BinaryExpressionExp(jfn("get_field", "tier"),
+                                          BinaryOperation::kEquals,
+                                          ConstantValueExp(Value("gold")))),
+              0.05, 1e-9);
+
+  // JSON_TYPE(j): exact type_counts[0..5].
+  const Expression jt =
+      FunctionCallExp("json_type", {ColumnValueExp(ColumnName("j"))});
+  EXPECT_NEAR(stats.EstimateSelectivity(
+                  sc, BinaryExpressionExp(jt, BinaryOperation::kEquals,
+                                          ConstantValueExp(Value("object")))),
+              0.50, 1e-9);
+  EXPECT_DOUBLE_EQ(
+      stats.EstimateSelectivity(
+          sc, BinaryExpressionExp(jt, BinaryOperation::kEquals,
+                                  ConstantValueExp(Value("bogus")))),
+      0.0);
+  EXPECT_NEAR(stats.EstimateSelectivity(
+                  sc, InExpressionExp(jt, {ConstantValueExp(Value("object")),
+                                           ConstantValueExp(Value("array"))})),
+              0.60, 1e-9);
+  EXPECT_NEAR(stats.EstimateSelectivity(
+                  sc, UnaryExpressionExp(BinaryExpressionExp(
+                                             jt, BinaryOperation::kEquals,
+                                             ConstantValueExp(Value("object"))),
+                                         UnaryOperation::kNot)),
+              0.40, 1e-9);
+}
+
+TEST(StatsV9CollectionTest, AnalyzeEndToEndUsesStructAndJsonCompositeStats) {
+  ScopedEnvVar disable_auto_tlcs("TINYLAMB_ANALYZE_AUTO_TLCS", "0");
+  const std::string path = "comp_ce_e2e_" + RandomString(12);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(path));
+  Column st_col("s", ValueType::kStruct);
+  ASSERT_SUCCESS(st_col.SetNestedColumns(
+      {Column("uid", ValueType::kInt64), Column("grp", ValueType::kInt64)}));
+  const Schema sc("comp_ce", {Column("id", ValueType::kInt64), st_col,
+                              Column("j", ValueType::kVarChar)});
+  constexpr int64_t kRows = 2500;
+  StreamingStatsCollector json_stream(sc);
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, sc));
+    for (int64_t i = 0; i < kRows; ++i) {
+      Value sv = Value::Struct({{"uid", Value(i % 500)},
+                                {"grp", i % 5 == 0 ? Value() : Value(i % 10)}});
+      std::string js_text;
+      if (i % 5 == 4) {
+        js_text = "[1,2]";
+      } else if (i % 5 == 0) {
+        js_text = "{\"uid\":\"u" + std::to_string(i % 500) +
+                  "\",\"opt\":" + std::to_string(i % 20) + "}";
+      } else {
+        js_text = "{\"uid\":\"u" + std::to_string(i % 500) + "\"}";
+      }
+      Value jv(std::move(js_text));
+      jv.SetJson();
+      Row row({Value(i), std::move(sv), std::move(jv)});
+      json_stream.AddRow(row);
+      ASSERT_SUCCESS(tbl.Insert(ctx.txn_, row).GetStatus());
+    }
+    ASSERT_SUCCESS(db->RefreshStatistics(ctx, "comp_ce"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  {
+    TransactionContext ro = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, st,
+                          db->GetStatistics(ro, "comp_ce"));
+    // Drop row_sample via ScaleCardinality(kRows) to ensure persisted
+    // StructColumnStats drives CE directly without sample.
+    const TableStatistics no_sample =
+        st.ScaleCardinality(static_cast<size_t>(kRows), /*is_subset=*/true);
+    const Expression s_uid_eq = BinaryExpressionExp(
+        FunctionCallExp("get_field", {ColumnValueExp(ColumnName("s")),
+                                      ConstantValueExp(Value("uid"))}),
+        BinaryOperation::kEquals, ConstantValueExp(Value(int64_t{42})));
+    // True selectivity = 5 / 2500 = 0.002 (NOT blind 0.25).
+    const double s_sel = no_sample.EstimateSelectivity(sc, s_uid_eq);
+    EXPECT_GT(s_sel, 0.001);
+    EXPECT_LT(s_sel, 0.004);
+
+    // With row_sample intact (hits ~4 < 16), StructColumnStats also answers
+    // without blind fallback.
+    const double s_sel_live = st.EstimateSelectivity(sc, s_uid_eq);
+    EXPECT_GT(s_sel_live, 0.0005);
+    EXPECT_LT(s_sel_live, 0.006);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+
+  // Round-trip collected JsonColumnStats through TLCSST09 wire codec and
+  // verify EstimateSelectivity consumes it directly without row_sample.
+  const std::string encoded = json_stream.FinishEncoded();
+  ASSERT_FALSE(encoded.empty());
+  ASSIGN_OR_ASSERT_FAIL(TlcsStatsBundle, bundle,
+                        DecodeTlcsStatsV9(encoded, sc.ColumnCount()));
+  ASSERT_NE(bundle.columns[2].CompositeStats(), nullptr);
+  TableStatistics j_stats(sc);
+  j_stats.Assign(static_cast<size_t>(kRows), bundle.columns);
+
+  const Expression j_opt_ex = FunctionCallExp(
+      "json_exists",
+      {ColumnValueExp(ColumnName("j")), ConstantValueExp(Value("$.opt"))});
+  // Present in 500 / 2500 = 0.20 of rows (distinct from blind 0.25).
+  EXPECT_NEAR(j_stats.EstimateSelectivity(sc, j_opt_ex), 0.20, 0.01);
+
+  const Expression j_uid_eq = BinaryExpressionExp(
+      FunctionCallExp("json_value", {ColumnValueExp(ColumnName("j")),
+                                     ConstantValueExp(Value("$.uid"))}),
+      BinaryOperation::kEquals, ConstantValueExp(Value("u42")));
+  // 2000 objects across 400 distinct uids (since i % 5 == 4 are arrays) =>
+  // ~5 / 2500 = 0.002 (NOT blind 0.25).
+  const double j_sel = j_stats.EstimateSelectivity(sc, j_uid_eq);
+  EXPECT_GT(j_sel, 0.001);
+  EXPECT_LT(j_sel, 0.004);
+
+  const Expression j_type_arr = BinaryExpressionExp(
+      FunctionCallExp("json_type", {ColumnValueExp(ColumnName("j"))}),
+      BinaryOperation::kEquals, ConstantValueExp(Value("array")));
+  EXPECT_NEAR(j_stats.EstimateSelectivity(sc, j_type_arr), 0.20, 0.01);
+
+  db->DeleteAll();
+}
+
+TEST(StatsV9CollectionTest,
+     EstimateDistinctRowsUsesRowSampleForCorrelatedAndHighNdvPairs) {
+  Column ci_col("s", ValueType::kVarChar);
+  ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const Schema sc(
+      "gb_sample",
+      {Column("a", ValueType::kInt64), Column("fk", ValueType::kInt64),
+       Column("hi1", ValueType::kInt64), Column("hi2", ValueType::kInt64),
+       Column("d", ValueType::kDouble), ci_col});
+  StreamingStatsCollector collector(sc);
+  std::mt19937_64 rng(424242);
+  constexpr int64_t kRows = 20000;
+  for (int64_t i = 0; i < kRows; ++i) {
+    // Correlated non-FD pair (a, fk): each a maps 50/50 to 2 fks and each fk
+    // maps 50/50 to 2 a's => NDV(a)=160, NDV(fk)=160, true NDV(a,fk)=320
+    // (neither direction has FD degree >= 0.99; backoff would predict ~2024).
+    const int64_t grp = i % 80;
+    const int64_t a = grp * 2 + ((i / 80) % 2);
+    const int64_t fk = grp * 2 + ((i / 160) % 2);
+    // Independent high-NDV pair: 500 x 500 over 20k rows => ~19,200 distinct.
+    const int64_t hi1 = static_cast<int64_t>(rng() % 500);
+    const int64_t hi2 = static_cast<int64_t>(rng() % 500);
+    // Special GROUP BY equivalence values: NULL, -0.0/+0.0, NaN, und:ci text.
+    Value dv;
+    if (i % 4 == 0) {
+      dv = Value();
+    } else if (i % 4 == 1) {
+      dv = Value(-0.0);
+    } else if (i % 4 == 2) {
+      dv = Value(0.0);
+    } else {
+      dv = Value(std::numeric_limits<double>::quiet_NaN());
+    }
+    Value sv((i % 2 == 0) ? "Alpha" : "aLpHa");
+    sv.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+    collector.AddRow(
+        Row({Value(a), Value(fk), Value(hi1), Value(hi2), dv, sv}));
+  }
+  const std::string encoded = collector.FinishEncoded();
+  ASSERT_FALSE(encoded.empty());
+  ASSIGN_OR_ASSERT_FAIL(TlcsStatsBundle, bundle,
+                        DecodeTlcsStatsV9(encoded, sc.ColumnCount()));
+  ASSERT_NE(bundle.row_sample, nullptr);
+  TableStatistics stats(sc);
+  stats.Assign(static_cast<size_t>(kRows), bundle.columns, 1, true,
+               bundle.row_sample, bundle.functional_deps);
+
+  // Correlated pair: sample-backed Chao1+GT avoids 6x backoff blowup (~2024).
+  const double corr_ndv = stats.EstimateDistinctRows({0, 1});
+  EXPECT_DOUBLE_EQ(corr_ndv, stats.EstimateDistinctRows({1, 0}));
+  EXPECT_GE(corr_ndv, 280.0);
+  EXPECT_LE(corr_ndv, 420.0);
+
+  // Independent high-NDV pair extrapolates cleanly beyond sample size (2048).
+  const double ind_ndv = stats.EstimateDistinctRows({2, 3});
+  EXPECT_GT(ind_ndv, 10000.0);
+  EXPECT_LE(ind_ndv, static_cast<double>(kRows));
+
+  // NULL, -0.0/+0.0, NaN, and und:ci fold properly: 3 distinct d groups
+  // ({NULL, 0.0, NaN}) x 1 und:ci group ({"alpha"}) => 3.
+  const double fold_ndv = stats.EstimateDistinctRows({4, 5});
+  EXPECT_NEAR(fold_ndv, 3.0, 0.5);
+
+  // Elided sample column gracefully falls back to single-column backoff.
+  TableStatistics elided = stats;
+  elided.SetRowSampleForTesting(bundle.row_sample->rows,
+                                /*elided_col_mask=*/{0x01});
+  EXPECT_GT(elided.EstimateDistinctRows({0, 1}), 1000.0);
+}
+
+TEST(StatsV9CollectionTest,
+     CaseInsensitiveLikeUsesFoldedPrefixRangeAndBigramDfStats) {
+  Column ci_col("ci_s", ValueType::kVarChar);
+  ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const Schema sc("ci_like", {ci_col, Column("bin_s", ValueType::kVarChar)});
+  StreamingStatsCollector collector(sc);
+  constexpr int kRows = 3000;
+  for (int i = 0; i < kRows; ++i) {
+    std::string s;
+    if (i < 15) {
+      s = "Rare_" + std::to_string(i) + "_needle_end";
+    } else if (i < 60) {
+      s = (i < 30 ? "Rare_" : "rArE_") + std::to_string(i);
+    } else if (i < 120) {
+      s = "@tag_" + std::to_string(i);
+    } else if (i < 1500) {
+      s = "[bracket_" + std::to_string(i);
+    } else {
+      s = (i % 2 == 0 ? "Common_" : "COMMON_") + std::to_string(i);
+    }
+    Value ci_v{std::string(s)};
+    ci_v.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+    collector.AddRow(Row({std::move(ci_v), Value(std::move(s))}));
+  }
+  const std::string encoded = collector.FinishEncoded();
+  ASSERT_FALSE(encoded.empty());
+  ASSIGN_OR_ASSERT_FAIL(TlcsStatsBundle, bundle,
+                        DecodeTlcsStatsV9(encoded, sc.ColumnCount()));
+  ASSERT_NE(bundle.columns[0].BigramDf(), nullptr);
+  ASSERT_NE(bundle.columns[1].BigramDf(), nullptr);
+
+  // Assign without row_sample so ColumnConstantSelectivity drives LIKE CE
+  // directly (not sample evaluation).
+  TableStatistics stats(sc);
+  stats.Assign(kRows, bundle.columns);
+
+  const auto ci_val = [](std::string pat) {
+    Value v(std::move(pat));
+    v.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+    return ConstantValueExp(std::move(v));
+  };
+
+  // 1. und:ci column prefix LIKE 'RARE%' (40 / 2000 = 0.02; old blind
+  //    fallback returned clamp(1/sqrt(ndv), 0.05, 0.25) = 0.05).
+  const double ci_rare = stats.EstimateSelectivity(
+      sc, BinaryExpressionExp(ColumnValueExp(ColumnName("ci_s")),
+                              BinaryOperation::kLike, ci_val("RARE%")));
+  EXPECT_GT(ci_rare, 0.01);
+  EXPECT_LT(ci_rare, 0.035);
+
+  // 2. ASCII '@' (0x40) boundary: upper bound must jump to '[' (0x5B), NOT 'A'
+  //    (0x41 -> 'a'), so '@%' selects ~40/2000 = 0.02 and excludes '[bracket_'
+  //    (920 rows).
+  const double ci_at = stats.EstimateSelectivity(
+      sc, BinaryExpressionExp(ColumnValueExp(ColumnName("ci_s")),
+                              BinaryOperation::kLike, ci_val("@%")));
+  EXPECT_GT(ci_at, 0.01);
+  EXPECT_LT(ci_at, 0.035);
+
+  // 3. und:ci column contains LIKE '%NEEDLE%' uses ASCII-folded BigramDfStats
+  //    (10 / 2000 = 0.005, far below blind 0.05).
+  const double ci_needle = stats.EstimateSelectivity(
+      sc, BinaryExpressionExp(ColumnValueExp(ColumnName("ci_s")),
+                              BinaryOperation::kLike, ci_val("%NEEDLE%")));
+  EXPECT_LT(ci_needle, 0.02);
+
+  // 4. NOT LIKE 'RARE%' complements selectivity cleanly (> 0.96).
+  const double ci_not_rare = stats.EstimateSelectivity(
+      sc, BinaryExpressionExp(ColumnValueExp(ColumnName("ci_s")),
+                              BinaryOperation::kNotLike, ci_val("RARE%")));
+  EXPECT_GT(ci_not_rare, 0.96);
+
+  // 5. Binary column with und:ci short prefix ('rArE%') uses disjoint binary
+  //    case-variant ranges (~0.02, far below blind 0.05).
+  const double bin_ci_prefix = stats.EstimateSelectivity(
+      sc, BinaryExpressionExp(ColumnValueExp(ColumnName("bin_s")),
+                              BinaryOperation::kLike, ci_val("rArE%")));
+  EXPECT_GT(bin_ci_prefix, 0.01);
+  EXPECT_LT(bin_ci_prefix, 0.035);
+
+  // 6. Binary column with und:ci contains ('%NEEDLE%') uses BigramDfStats.
+  const double bin_ci_needle = stats.EstimateSelectivity(
+      sc, BinaryExpressionExp(ColumnValueExp(ColumnName("bin_s")),
+                              BinaryOperation::kLike, ci_val("%NEEDLE%")));
+  EXPECT_LT(bin_ci_needle, 0.02);
+
+  // 7. TableStatistics::Filter clips und:ci column domain for LIKE prefix.
+  const TableStatistics filtered = stats.Filter(
+      sc, BinaryExpressionExp(ColumnValueExp(ColumnName("ci_s")),
+                              BinaryOperation::kLike, ci_val("RARE%")));
+  EXPECT_GT(filtered.Rows(), 25U);
+  EXPECT_LT(filtered.Rows(), 105U);
+}
+
+TEST(StatsV9CollectionTest,
+     NonAscendingAndEqualityOorAppendExtrapolationAvoidsOneRowCollapse) {
+  ScopedEnvVar disable_auto_tlcs("TINYLAMB_ANALYZE_AUTO_TLCS", "0");
+  const std::string path = "oor_non_asc_" + RandomString(12);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(path));
+  const Schema sc(
+      "events",
+      {Column("id", ValueType::kInt64, Constraint(Constraint::kPrimaryKey)),
+       Column("unif_v", ValueType::kInt64), Column("cat", ValueType::kInt64),
+       Column("dbl_v", ValueType::kDouble)});
+  constexpr int64_t kBaseRows = 3000;
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, sc));
+    for (int64_t i = 0; i < kBaseRows; ++i) {
+      const int64_t unif_v = (i * 37) % 1000;
+      const int64_t cat = (i * 13) % 50;
+      const double dbl_v = static_cast<double>((i * 29) % 1000);
+      ASSERT_SUCCESS(tbl.Insert(ctx.txn_, Row({Value(i), Value(unif_v),
+                                               Value(cat), Value(dbl_v)}))
+                         .GetStatus());
+    }
+    ASSERT_SUCCESS(db->RefreshStatistics(ctx, "events"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  // Baseline with 0 mutations: OOR predicates stay at the 1-row floor.
+  {
+    TransactionContext ro = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, st, db->GetStatistics(ro, "events"));
+    EXPECT_EQ(st.ModificationCount(), 0U);
+    const double base_unif =
+        st.Rows() *
+        st.EstimateSelectivity(
+            sc, BinaryExpressionExp(ColumnValueExp(ColumnName("unif_v")),
+                                    BinaryOperation::kGreaterThanEquals,
+                                    ConstantValueExp(Value(int64_t{1000}))));
+    EXPECT_LE(base_unif, 2.0);
+    const double base_cat_eq =
+        st.Rows() *
+        st.EstimateSelectivity(
+            sc, BinaryExpressionExp(ColumnValueExp(ColumnName("cat")),
+                                    BinaryOperation::kEquals,
+                                    ConstantValueExp(Value(int64_t{9999}))));
+    EXPECT_LE(base_cat_eq, 2.0);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+
+  // Record +33% unanalyzed inserts (+1000 rows).
+  db->RecordTableDmlCommitted("events", 1000);
+  {
+    TransactionContext ro = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, st, db->GetStatistics(ro, "events"));
+    EXPECT_EQ(st.ModificationCount(), 1000U);
+
+    // Non-ascending upper OOR ranges extrapolate ~0.5 * mod_count instead of 1.
+    const double unif_oor =
+        st.Rows() *
+        st.EstimateSelectivity(
+            sc, BinaryExpressionExp(ColumnValueExp(ColumnName("unif_v")),
+                                    BinaryOperation::kGreaterThanEquals,
+                                    ConstantValueExp(Value(int64_t{1000}))));
+    EXPECT_GT(unif_oor, 300.0);
+    EXPECT_LE(unif_oor, 600.0);
+
+    const double dbl_oor =
+        st.Rows() *
+        st.EstimateSelectivity(
+            sc, BinaryExpressionExp(ColumnValueExp(ColumnName("dbl_v")),
+                                    BinaryOperation::kGreaterThan,
+                                    ConstantValueExp(Value(1000.0))));
+    EXPECT_GT(dbl_oor, 300.0);
+    EXPECT_LE(dbl_oor, 600.0);
+
+    // Non-unique near-OOR equality `cat = 50` avoids collapsing to 1 row
+    // (avg_freq = 3000 / 50 = 60), while far-OOR `cat = 9999` decays with
+    // overshoot and stays <= `cat >= 9999`.
+    const double cat_eq =
+        st.Rows() *
+        st.EstimateSelectivity(
+            sc, BinaryExpressionExp(ColumnValueExp(ColumnName("cat")),
+                                    BinaryOperation::kEquals,
+                                    ConstantValueExp(Value(int64_t{50}))));
+    EXPECT_GE(cat_eq, 30.0);
+    EXPECT_LE(cat_eq, 500.0);
+    const double cat_far_eq =
+        st.Rows() *
+        st.EstimateSelectivity(
+            sc, BinaryExpressionExp(ColumnValueExp(ColumnName("cat")),
+                                    BinaryOperation::kEquals,
+                                    ConstantValueExp(Value(int64_t{9999}))));
+    const double cat_far_ge =
+        st.Rows() *
+        st.EstimateSelectivity(
+            sc, BinaryExpressionExp(ColumnValueExp(ColumnName("cat")),
+                                    BinaryOperation::kGreaterThanEquals,
+                                    ConstantValueExp(Value(int64_t{9999}))));
+    EXPECT_GT(cat_far_eq, 1.0);
+    EXPECT_LE(cat_far_eq, cat_far_ge + 1e-6);
+
+    // Unique PK OOR equality `id = 3000` stays at 1.0 row.
+    const double pk_eq =
+        st.Rows() *
+        st.EstimateSelectivity(
+            sc, BinaryExpressionExp(ColumnValueExp(ColumnName("id")),
+                                    BinaryOperation::kEquals,
+                                    ConstantValueExp(Value(int64_t{3000}))));
+    EXPECT_NEAR(pk_eq, 1.0, 0.5);
+
+    // In-domain query `unif_v < 100` is unaffected (~10% of 3000 = 300).
+    const double in_dom =
+        st.Rows() *
+        st.EstimateSelectivity(
+            sc, BinaryExpressionExp(ColumnValueExp(ColumnName("unif_v")),
+                                    BinaryOperation::kLessThan,
+                                    ConstantValueExp(Value(int64_t{100}))));
+    EXPECT_NEAR(in_dom, 300.0, 40.0);
+
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+  db->DeleteAll();
+}
+
+TEST(StatsV9CollectionTest, LpBoundMinkowskiDeltaRelaxationSoundness) {
+  auto exact_norms = [](const std::vector<uint64_t>& degs) {
+    long double l1 = 0.0L;
+    long double l2_sq = 0.0L;
+    long double l4_p4 = 0.0L;
+    long double linf = 0.0L;
+    for (const uint64_t d : degs) {
+      const auto dd = static_cast<long double>(d);
+      l1 += dd;
+      l2_sq += dd * dd;
+      l4_p4 += dd * dd * dd * dd;
+      linf = std::max(linf, dd);
+    }
+    return stats::JoinKeyNorms{
+        .l1 = static_cast<double>(l1),
+        .l2 = static_cast<double>(std::sqrt(l2_sq)),
+        .linf = static_cast<double>(linf),
+        .exact_upper = true,
+        .l4 = static_cast<double>(std::pow(l4_p4, 0.25L)),
+        .linf_exact_upper = true,
+    };
+  };
+
+  // Verify Minkowski delta upper-bound soundness across empty, unique, uniform,
+  // and heavy-skew degree distributions under adversarial key concentration,
+  // in-place rewrites + MVCC pre-image accumulation, and deletes.
+  const std::vector<std::vector<uint64_t>> base_cases = {
+      {},
+      {1, 1, 1, 1, 1, 1, 1, 1},
+      {50, 10, 5, 1, 1, 1},
+      {100},
+  };
+  const std::vector<uint64_t> deltas = {0, 1, 3, 17, 100};
+  for (const auto& base_degs : base_cases) {
+    const stats::JoinKeyNorms base = exact_norms(base_degs);
+    for (const uint64_t delta : deltas) {
+      const stats::JoinKeyNorms relaxed =
+          stats::RelaxJoinKeyNormsForDelta(base, static_cast<double>(delta));
+      EXPECT_TRUE(relaxed.exact_upper);
+      EXPECT_TRUE(relaxed.linf_exact_upper);
+      EXPECT_LE(relaxed.linf, relaxed.l4);
+      EXPECT_LE(relaxed.l4, relaxed.l2);
+      EXPECT_LE(relaxed.l2, relaxed.l1);
+
+      // Worst-case adversarial additive perturbation: concentrate all `delta`
+      // mutations onto the hottest existing key (maximizing every L_p norm).
+      std::vector<uint64_t> mutated = base_degs;
+      if (mutated.empty()) {
+        if (delta > 0) {
+          mutated.push_back(delta);
+        }
+      } else {
+        mutated[0] += delta;
+      }
+      const stats::JoinKeyNorms truth = exact_norms(mutated);
+      EXPECT_GE(relaxed.l1, truth.l1);
+      EXPECT_GE(relaxed.l2, truth.l2);
+      EXPECT_GE(relaxed.l4, truth.l4);
+      EXPECT_GE(relaxed.linf, truth.linf);
+
+      // Binary join upper bound against a skewed partner must never
+      // underestimate actual join cardinality after mutations.
+      const std::vector<uint64_t> rhs_degs = {30, 8, 4, 2, 1, 1};
+      const stats::JoinKeyNorms rhs_n = exact_norms(rhs_degs);
+      double actual_join = 0.0;
+      const size_t n = std::min(mutated.size(), rhs_degs.size());
+      for (size_t i = 0; i < n; ++i) {
+        actual_join +=
+            static_cast<double>(mutated[i]) * static_cast<double>(rhs_degs[i]);
+      }
+      const std::array<stats::JoinKeyNorms, 2> pair = {relaxed, rhs_n};
+      const auto ub = stats::ComputeExactLpUpperBound(pair);
+      ASSERT_TRUE(ub.has_value());
+      EXPECT_GE(*ub, actual_join);
+    }
+  }
+
+  // Fail-closed on negative, NaN, infinite delta, or uncertified base norms.
+  const stats::JoinKeyNorms valid = exact_norms({10, 5, 1});
+  EXPECT_FALSE(stats::RelaxJoinKeyNormsForDelta(valid, -1.0).exact_upper);
+  EXPECT_FALSE(stats::RelaxJoinKeyNormsForDelta(
+                   valid, std::numeric_limits<double>::quiet_NaN())
+                   .exact_upper);
+  EXPECT_FALSE(stats::RelaxJoinKeyNormsForDelta(
+                   valid, std::numeric_limits<double>::infinity())
+                   .exact_upper);
+  stats::JoinKeyNorms uncertified = valid;
+  uncertified.exact_upper = false;
+  uncertified.linf_exact_upper = false;
+  EXPECT_FALSE(stats::RelaxJoinKeyNormsForDelta(uncertified, 5.0).exact_upper);
+  EXPECT_FALSE(
+      stats::RelaxJoinKeyNormsForDelta(uncertified, 5.0).linf_exact_upper);
+
+  // TableStatistics::ExtractSoundJoinKeyNorms respects LayoutGeneration() and
+  // RowsRewrittenInPlace() fail-closed unless a bounded delta is provided.
+  const std::string path = "lp_delta_gate_" + RandomString(12);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(path));
+  const Schema sc("t", {Column("k", ValueType::kInt64)});
+  RowPosition first_pos;
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, sc));
+    for (int64_t i = 0; i < 100; ++i) {
+      ASSIGN_OR_ASSERT_FAIL(RowPosition, pos,
+                            tbl.Insert(ctx.txn_, Row({Value(i % 10)})));
+      if (i == 0) {
+        first_pos = pos;
+      }
+    }
+    ASSERT_SUCCESS(db->RefreshStatistics(ctx, "t"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  {
+    TransactionContext ro = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, ro.GetTable("t"));
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, st, db->GetStatistics(ro, "t"));
+    const stats::JoinKeyNorms fresh = st.ExtractSoundJoinKeyNorms(0, *tbl);
+    EXPECT_TRUE(fresh.exact_upper);
+    EXPECT_DOUBLE_EQ(fresh.l1, 100.0);
+    EXPECT_DOUBLE_EQ(fresh.linf, 10.0);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+  // In-place UPDATE sets RowsRewrittenInPlace() and advances LayoutGeneration.
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, ctx.GetTable("t"));
+    ASSERT_SUCCESS(tbl->Update(ctx.txn_, first_pos, Row({Value(int64_t{99})}))
+                       .GetStatus());
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  {
+    TransactionContext ro = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, ro.GetTable("t"));
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, st, db->GetStatistics(ro, "t"));
+    ASSERT_TRUE(tbl->RowsRewrittenInPlace());
+    // Without an explicit delta bound, fails closed.
+    const stats::JoinKeyNorms no_delta = st.ExtractSoundJoinKeyNorms(0, *tbl);
+    EXPECT_FALSE(no_delta.exact_upper);
+    EXPECT_FALSE(no_delta.linf_exact_upper);
+    // With a verified delta bound (e.g. 2: 1 rewritten row + 1 pre-image),
+    // relaxes cleanly by Minkowski additive upper bound.
+    const stats::JoinKeyNorms with_delta =
+        st.ExtractSoundJoinKeyNorms(0, *tbl, /*max_delta_rows=*/2);
+    EXPECT_TRUE(with_delta.exact_upper);
+    EXPECT_DOUBLE_EQ(with_delta.l1, 102.0);
+    EXPECT_DOUBLE_EQ(with_delta.linf, 12.0);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+  db->DeleteAll();
+}
+
+TEST(StatsV9CollectionTest, SecondaryIndexClusteringFactorAndLeafPages) {
+  ScopedEnvVar disable_auto_tlcs("TINYLAMB_ANALYZE_AUTO_TLCS", "0");
+  const std::string path = "idx_cluster_v9_" + RandomString(12);
+  const Schema sc(
+      "ic",
+      {Column("id", ValueType::kInt64), Column("rev_id", ValueType::kInt64),
+       Column("grp", ValueType::kInt64), Column("sub", ValueType::kInt64),
+       Column("scat_a", ValueType::kInt64), Column("scat_b", ValueType::kInt64),
+       Column("wide_k", ValueType::kVarChar)});
+
+  auto find_idx = [](const TableStatistics& st,
+                     std::string_view name) -> const IndexStats* {
+    if (st.Indexes() == nullptr) {
+      return nullptr;
+    }
+    for (const IndexStats& is : *st.Indexes()) {
+      if (is.index_name == name) {
+        return &is;
+      }
+    }
+    return nullptr;
+  };
+
+  TableStatistics saved_tlcs(sc);
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(path));
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, sc));
+      ASSERT_SUCCESS(db->CreateIndex(
+          ctx, "ic", IndexSchema("idx_id", {0}, {}, IndexMode::kUnique)));
+      ASSERT_SUCCESS(db->CreateIndex(
+          ctx, "ic", IndexSchema("idx_rev", {1}, {}, IndexMode::kNonUnique)));
+      ASSERT_SUCCESS(db->CreateIndex(
+          ctx, "ic",
+          IndexSchema("idx_comp_cl", {2, 3}, {}, IndexMode::kNonUnique)));
+      ASSERT_SUCCESS(db->CreateIndex(
+          ctx, "ic",
+          IndexSchema("idx_comp_sc", {4, 5}, {}, IndexMode::kNonUnique)));
+      ASSERT_SUCCESS(db->CreateIndex(
+          ctx, "ic", IndexSchema("idx_wide", {6}, {}, IndexMode::kNonUnique)));
+      ASSIGN_OR_ASSERT_FAIL(Table, t2, db->GetTable(ctx, "ic"));
+      for (int64_t i = 0; i < 400; ++i) {
+        const int64_t grp = i / 20;
+        const int64_t sub = i % 20;
+        const int64_t scat_a = (i * 37) % 97;
+        const int64_t scat_b = (i * 53) % 89;
+        char prefix[16];
+        std::snprintf(prefix, sizeof(prefix), "k%06lld_",
+                      static_cast<long long>(i));
+        std::string wide = std::string(prefix) + std::string(280, 'w');
+        ASSERT_SUCCESS(
+            t2.Insert(ctx.txn_, Row({Value(i), Value(400 - i), Value(grp),
+                                     Value(sub), Value(scat_a), Value(scat_b),
+                                     Value(std::move(wide))}))
+                .GetStatus());
+      }
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSERT_SUCCESS(db->RefreshStatistics(ctx, "ic"));
+      ASSIGN_OR_ASSERT_FAIL(TableStatistics, st, db->GetStatistics(ctx, "ic"));
+      const IndexStats* s_id = find_idx(st, "idx_id");
+      const IndexStats* s_rev = find_idx(st, "idx_rev");
+      const IndexStats* s_cl = find_idx(st, "idx_comp_cl");
+      const IndexStats* s_sc = find_idx(st, "idx_comp_sc");
+      const IndexStats* s_wide = find_idx(st, "idx_wide");
+      ASSERT_NE(s_id, nullptr);
+      ASSERT_NE(s_rev, nullptr);
+      ASSERT_NE(s_cl, nullptr);
+      ASSERT_NE(s_sc, nullptr);
+      ASSERT_NE(s_wide, nullptr);
+
+      EXPECT_TRUE(s_id->has_clustering_factor());
+      EXPECT_GE(s_id->leaf_pages(), 1U);
+      EXPECT_NEAR(s_id->clustering_factor(), 1.0, 1e-6);
+
+      EXPECT_TRUE(s_rev->has_clustering_factor());
+      EXPECT_GE(s_rev->leaf_pages(), 1U);
+      EXPECT_NEAR(s_rev->clustering_factor(), 1.0, 1e-6);
+
+      EXPECT_TRUE(s_cl->has_clustering_factor());
+      EXPECT_GE(s_cl->leaf_pages(), 1U);
+      EXPECT_NEAR(s_cl->clustering_factor(), 1.0, 1e-6);
+
+      EXPECT_TRUE(s_sc->has_clustering_factor());
+      EXPECT_GE(s_sc->leaf_pages(), 1U);
+      EXPECT_LT(s_sc->clustering_factor(), 0.25);
+
+      // Wide VARCHAR key column (>256 B) is elided in row_sample_, exercising
+      // the bounded direct LSM walk fallback and multi-page leaf_pages count.
+      EXPECT_TRUE(s_wide->has_clustering_factor());
+      EXPECT_GE(s_wide->leaf_pages(), 3U);
+      EXPECT_NEAR(s_wide->clustering_factor(), 1.0, 1e-6);
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+
+    // Compact to TLCS and re-run ANALYZE (TLCS shortcut path).
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSERT_SUCCESS(db->CompactTableToTlcs(ctx, "ic", true, false));
+      ASSERT_SUCCESS(db->RefreshStatistics(ctx, "ic"));
+      ASSIGN_OR_ASSERT_FAIL(TableStatistics, st, db->GetStatistics(ctx, "ic"));
+      const IndexStats* s_cl = find_idx(st, "idx_comp_cl");
+      const IndexStats* s_sc = find_idx(st, "idx_comp_sc");
+      ASSERT_NE(s_cl, nullptr);
+      ASSERT_NE(s_sc, nullptr);
+      EXPECT_TRUE(s_cl->has_clustering_factor());
+      EXPECT_NEAR(s_cl->clustering_factor(), 1.0, 1e-6);
+      EXPECT_TRUE(s_sc->has_clustering_factor());
+      EXPECT_LT(s_sc->clustering_factor(), 0.25);
+      saved_tlcs = std::move(st);
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+    ASSERT_SUCCESS(
+        db->WriteCheckpoint(/*allow_auto_compaction=*/false).GetStatus());
+  }
+
+  // Reopen confirms TLSTMET9 persistence of clustering_factor() & leaf_pages().
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, reopened,
+                          Database::Create(path));
+    {
+      TransactionContext ro = reopened->BeginReadOnlyContext();
+      ASSIGN_OR_ASSERT_FAIL(TableStatistics, after,
+                            reopened->GetStatistics(ro, "ic"));
+      EXPECT_EQ(after, saved_tlcs);
+      const IndexStats* s_cl = find_idx(after, "idx_comp_cl");
+      const IndexStats* s_wide = find_idx(after, "idx_wide");
+      ASSERT_NE(s_cl, nullptr);
+      ASSERT_NE(s_wide, nullptr);
+      EXPECT_TRUE(s_cl->has_clustering_factor());
+      EXPECT_NEAR(s_cl->clustering_factor(), 1.0, 1e-6);
+      EXPECT_GE(s_wide->leaf_pages(), 3U);
+      ASSERT_SUCCESS(ro.PreCommit());
+    }
+    reopened->DeleteAll();
+  }
+}
+
+TEST(StatsV9CollectionTest, RangeConditionalLpNormsHeapTlcsAndSoundness) {
+  ScopedEnvVar disable_auto_tlcs("TINYLAMB_ANALYZE_AUTO_TLCS", "0");
+  ScopedEnvVar parallel_threads("TINYLAMB_MAX_THREADS", "4");
+  const std::string path = "range_cond_lp_v9_" + RandomString(12);
+  const int64_t base_day = Value::Date("2020-01-01").value.int_value;
+  struct RowData {
+    int64_t k;
+    std::optional<int64_t> day;
+    int64_t amt;
+  };
+  std::vector<RowData> truth;
+  truth.reserve(1640);
+  for (int64_t d = 0; d < 10; ++d) {
+    for (int64_t r = 0; r < 50; ++r) {
+      truth.push_back({7, base_day + d, d * 10 + (r % 5)});
+    }
+  }
+  for (int64_t d = 10; d < 120; ++d) {
+    for (int64_t r = 0; r < 10; ++r) {
+      truth.push_back({10000 + d * 10 + r, base_day + d, d * 10 + r});
+    }
+  }
+  for (int64_t r = 0; r < 40; ++r) {
+    truth.push_back({42, std::nullopt, 5000 + r});
+  }
+
+  auto find_cond_lp = [](const TableStatistics& st, uint16_t key_col,
+                         uint16_t cond_col) -> const ConditionalLpNorms* {
+    if (st.ExtendedStats() == nullptr) {
+      return nullptr;
+    }
+    for (const ExtendedStatEntry& e : *st.ExtendedStats()) {
+      if (e.cols.size() == 1 && e.cols[0] == key_col) {
+        if (const auto* lp = std::get_if<ConditionalLpNorms>(&e.payload);
+            lp != nullptr && lp->cond_col == cond_col) {
+          return lp;
+        }
+      }
+    }
+    return nullptr;
+  };
+
+  auto check_range_soundness = [&](const ConditionalLpNorms& lp,
+                                   bool is_date_col, int64_t qlo, int64_t qhi,
+                                   double* out_l1 = nullptr,
+                                   double* out_linf = nullptr) {
+    const ConditionalLpBucket* res_b = nullptr;
+    const ConditionalLpBucket* null_b = nullptr;
+    std::vector<const ConditionalLpBucket*> rb;
+    for (const ConditionalLpBucket& b : lp.buckets) {
+      if (b.cond_kind == 1) {
+        EXPECT_EQ(b.bucket_flags, 0x03U);
+        EXPECT_EQ(b.exact_flags, 0x03U);
+        rb.push_back(&b);
+      } else if (b.cond_kind == 2) {
+        EXPECT_EQ(b.exact_flags, 0x03U);
+        res_b = &b;
+      } else if (b.cond_kind == 3) {
+        null_b = &b;
+      }
+    }
+    ASSERT_NE(res_b, nullptr);
+    ASSERT_GE(rb.size(), 2U);
+    ASSERT_LE(rb.size(), 16U);
+    for (size_t i = 0; i < rb.size(); ++i) {
+      EXPECT_LE(rb[i]->val_lo.value.int_value, rb[i]->val_hi.value.int_value);
+      if (i > 0) {
+        EXPECT_LT(rb[i - 1]->val_hi.value.int_value,
+                  rb[i]->val_lo.value.int_value);
+      }
+    }
+    if (is_date_col) {
+      ASSERT_NE(null_b, nullptr);
+      EXPECT_NEAR(null_b->l1, 40.0, 1e-9);
+      EXPECT_NEAR(null_b->linf, 40.0, 1e-9);
+    }
+
+    std::unordered_map<int64_t, uint64_t> freq;
+    for (const RowData& rd : truth) {
+      if (is_date_col) {
+        if (!rd.day.has_value() || *rd.day < qlo || *rd.day > qhi) {
+          continue;
+        }
+      } else {
+        if (rd.amt < qlo || rd.amt > qhi) {
+          continue;
+        }
+      }
+      ++freq[rd.k];
+    }
+    double actual_l1 = 0.0;
+    double actual_l2_sq = 0.0;
+    double actual_l4_4 = 0.0;
+    double actual_linf = 0.0;
+    for (const auto& [_, c] : freq) {
+      const auto dc = static_cast<double>(c);
+      actual_l1 += dc;
+      actual_l2_sq += dc * dc;
+      actual_l4_4 += dc * dc * dc * dc;
+      actual_linf = std::max(actual_linf, dc);
+    }
+    const double actual_l2 = std::sqrt(actual_l2_sq);
+    const double actual_l4 = std::pow(actual_l4_4, 0.25);
+
+    double ub_l1 = res_b->l1;
+    double ub_l2 = res_b->l2;
+    double ub_l4 = res_b->l4;
+    double ub_linf = res_b->linf;
+    for (const ConditionalLpBucket* b : rb) {
+      const int64_t blo = b->val_lo.value.int_value;
+      const int64_t bhi = b->val_hi.value.int_value;
+      if (bhi < qlo || blo > qhi) {
+        continue;
+      }
+      ub_l1 += b->l1;
+      ub_l2 += b->l2;
+      ub_l4 += b->l4;
+      ub_linf += b->linf;
+    }
+    EXPECT_GE(ub_l1 + 1e-9, actual_l1);
+    EXPECT_GE(ub_l2 + 1e-9, actual_l2);
+    EXPECT_GE(ub_l4 + 1e-9, actual_l4);
+    EXPECT_GE(ub_linf + 1e-9, actual_linf);
+    if (out_l1 != nullptr) {
+      *out_l1 = ub_l1;
+    }
+    if (out_linf != nullptr) {
+      *out_linf = ub_linf;
+    }
+  };
+
+  std::optional<TableStatistics> saved_tlcs;
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(path));
+    const Schema sc(
+        "orders_rng",
+        {Column("k", ValueType::kInt64), Column("dt", ValueType::kDate),
+         Column("amt", ValueType::kInt64), Column("pad", ValueType::kVarChar)});
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, sc));
+      ASSERT_SUCCESS(db->CreateIndex(
+          ctx, "orders_rng",
+          IndexSchema("idx_k", {0}, {}, IndexMode::kNonUnique)));
+      ASSIGN_OR_ASSERT_FAIL(Table, t2, db->GetTable(ctx, "orders_rng"));
+      const std::string pad(160, 'p');
+      for (const RowData& rd : truth) {
+        const Value dt_v =
+            rd.day.has_value() ? Value::DateFromDays(*rd.day) : Value{};
+        ASSERT_SUCCESS(
+            t2.Insert(ctx.txn_, Row({Value(rd.k), dt_v, Value(rd.amt),
+                                     Value(std::string(pad))}))
+                .GetStatus());
+      }
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+
+    // Heap parallel ANALYZE path.
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSERT_SUCCESS(db->RefreshStatistics(ctx, "orders_rng"));
+      ASSIGN_OR_ASSERT_FAIL(TableStatistics, st,
+                            db->GetStatistics(ctx, "orders_rng"));
+      const ConditionalLpNorms* lp_dt = find_cond_lp(st, 0, 1);
+      const ConditionalLpNorms* lp_amt = find_cond_lp(st, 0, 2);
+      ASSERT_NE(lp_dt, nullptr);
+      ASSERT_NE(lp_amt, nullptr);
+
+      // Early skewed window, clean middle window, and disjoint future window.
+      check_range_soundness(*lp_dt, true, base_day, base_day + 9);
+      double mid_l1 = 0.0;
+      double mid_linf = 0.0;
+      check_range_soundness(*lp_dt, true, base_day + 40, base_day + 60, &mid_l1,
+                            &mid_linf);
+      EXPECT_LT(mid_l1, 600.0);
+      EXPECT_LT(mid_linf, 20.0);
+      double empty_l1 = -1.0;
+      double empty_linf = -1.0;
+      check_range_soundness(*lp_dt, true, base_day + 500, base_day + 600,
+                            &empty_l1, &empty_linf);
+      EXPECT_DOUBLE_EQ(empty_l1, 0.0);
+      EXPECT_DOUBLE_EQ(empty_linf, 0.0);
+
+      double amt_hi_l1 = 0.0;
+      double amt_hi_linf = 0.0;
+      check_range_soundness(*lp_amt, false, 600, 1000, &amt_hi_l1,
+                            &amt_hi_linf);
+      EXPECT_LT(amt_hi_l1, 700.0);
+      EXPECT_LT(amt_hi_linf, 20.0);
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+
+    // TLCS compaction + ANALYZE path (exercises StreamingStatsCollector
+    // adaptive range buckets and/or TLCS histogram-split supplemental pass).
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSERT_SUCCESS(db->CompactTableToTlcs(ctx, "orders_rng", true, false));
+      ASSERT_SUCCESS(db->RefreshStatistics(ctx, "orders_rng"));
+      ASSIGN_OR_ASSERT_FAIL(TableStatistics, st,
+                            db->GetStatistics(ctx, "orders_rng"));
+      const ConditionalLpNorms* lp_dt = find_cond_lp(st, 0, 1);
+      const ConditionalLpNorms* lp_amt = find_cond_lp(st, 0, 2);
+      ASSERT_NE(lp_dt, nullptr);
+      ASSERT_NE(lp_amt, nullptr);
+      double mid_l1 = 0.0;
+      double mid_linf = 0.0;
+      check_range_soundness(*lp_dt, true, base_day + 40, base_day + 60, &mid_l1,
+                            &mid_linf);
+      EXPECT_LT(mid_l1, 600.0);
+      EXPECT_LT(mid_linf, 20.0);
+      check_range_soundness(*lp_amt, false, 600, 1000);
+      saved_tlcs = std::move(st);
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+    ASSERT_SUCCESS(
+        db->WriteCheckpoint(/*allow_auto_compaction=*/false).GetStatus());
+  }
+
+  // Reopen confirms TLSTEXT9 persistence of cond_kind=1 range buckets.
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, reopened,
+                          Database::Create(path));
+    {
+      TransactionContext ro = reopened->BeginReadOnlyContext();
+      ASSIGN_OR_ASSERT_FAIL(TableStatistics, after,
+                            reopened->GetStatistics(ro, "orders_rng"));
+      ASSERT_TRUE(saved_tlcs.has_value());
+      EXPECT_EQ(after, *saved_tlcs);
+      const ConditionalLpNorms* lp_dt = find_cond_lp(after, 0, 1);
+      ASSERT_NE(lp_dt, nullptr);
+      check_range_soundness(*lp_dt, true, base_day + 40, base_day + 60);
+      ASSERT_SUCCESS(ro.PreCommit());
+    }
+    reopened->DeleteAll();
+  }
+}
+
+TEST(StatsV9CollectionTest,
+     AutoCondLpSelectsDateBoolAndLowNdvColumnsOnWideTable) {
+  ScopedEnvVar disable_auto_tlcs("TINYLAMB_ANALYZE_AUTO_TLCS", "0");
+  const std::string path = "wide_cond_lp_v9_" + RandomString(12);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(path));
+  const Schema sc(
+      "wide_fact",
+      {Column("pk", ValueType::kInt64, Constraint(Constraint::kPrimaryKey)),
+       Column("u0", ValueType::kInt64), Column("u1", ValueType::kInt64),
+       Column("u2", ValueType::kInt64), Column("u3", ValueType::kVarChar),
+       Column("u4", ValueType::kDouble), Column("cat", ValueType::kInt64),
+       Column("dt", ValueType::kDate)});
+  const int64_t base_day = Value::Date("2022-01-01").value.int_value;
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, sc));
+    ASSERT_SUCCESS(
+        db->CreateIndex(ctx, "wide_fact",
+                        IndexSchema("idx_u0", {1}, {}, IndexMode::kNonUnique)));
+    ASSIGN_OR_ASSERT_FAIL(Table, t2, db->GetTable(ctx, "wide_fact"));
+    for (int64_t i = 0; i < 400; ++i) {
+      // u1, u2, u3 are near-unique payloads; cat has NDV=4; dt has NDV=40.
+      const int64_t u0 = i % 20;
+      const int64_t u1 = i;
+      const int64_t u2 = i * 3 + 1;
+      const std::string u3 = "payload_" + std::to_string(i);
+      const double u4 = static_cast<double>(i) * 1.5;
+      const int64_t cat = i % 4;
+      const Value dt = Value::DateFromDays(base_day + (i % 40));
+      ASSERT_SUCCESS(t2.Insert(ctx.txn_, Row({Value(i), Value(u0), Value(u1),
+                                              Value(u2), Value(std::string(u3)),
+                                              Value(u4), Value(cat), dt}))
+                         .GetStatus());
+    }
+    auto cond_cols_of = [](const TableStatistics& st) {
+      std::vector<uint16_t> out;
+      if (st.ExtendedStats() == nullptr) {
+        return out;
+      }
+      for (const ExtendedStatEntry& e : *st.ExtendedStats()) {
+        if (e.cols.size() == 1 && e.cols[0] == 1) {
+          if (const auto* lp = std::get_if<ConditionalLpNorms>(&e.payload);
+              lp != nullptr && lp->cond_col != kUnconditionalLpCondCol) {
+            out.push_back(lp->cond_col);
+          }
+        }
+      }
+      return out;
+    };
+
+    // First ANALYZE (no prior NDV stats) still prioritizes DATE over
+    // VARCHAR/DOUBLE payloads at earlier ordinals.
+    ASSERT_SUCCESS(db->RefreshStatistics(ctx, "wide_fact"));
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, st1,
+                          db->GetStatistics(ctx, "wide_fact"));
+    const std::vector<uint16_t> first_cols = cond_cols_of(st1);
+    EXPECT_TRUE(std::ranges::find(first_cols, uint16_t{7}) != first_cols.end());
+    EXPECT_TRUE(std::ranges::find(first_cols, uint16_t{4}) == first_cols.end());
+    EXPECT_TRUE(std::ranges::find(first_cols, uint16_t{5}) == first_cols.end());
+
+    // Subsequent ANALYZE (with measured NDV from prev_stats) picks dt (col 7)
+    // and low-NDV cat (col 6), skipping near-unique u1/u2/u3/u4.
+    ASSERT_SUCCESS(db->RefreshStatistics(ctx, "wide_fact"));
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, st2,
+                          db->GetStatistics(ctx, "wide_fact"));
+    const std::vector<uint16_t> chosen_cond_cols = cond_cols_of(st2);
+    EXPECT_TRUE(std::ranges::find(chosen_cond_cols, uint16_t{7}) !=
+                chosen_cond_cols.end());
+    EXPECT_TRUE(std::ranges::find(chosen_cond_cols, uint16_t{6}) !=
+                chosen_cond_cols.end());
+    EXPECT_TRUE(std::ranges::find(chosen_cond_cols, uint16_t{2}) ==
+                chosen_cond_cols.end());
+    EXPECT_TRUE(std::ranges::find(chosen_cond_cols, uint16_t{3}) ==
+                chosen_cond_cols.end());
+    EXPECT_TRUE(std::ranges::find(chosen_cond_cols, uint16_t{4}) ==
+                chosen_cond_cols.end());
+    EXPECT_TRUE(std::ranges::find(chosen_cond_cols, uint16_t{5}) ==
+                chosen_cond_cols.end());
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  db->DeleteAll();
+}
+
+TEST(StatsV9CollectionTest,
+     CondLpParallelAdaptiveMergeMatchesSingleWorkerWhenProbeIsSkewed) {
+  ScopedEnvVar disable_auto_tlcs("TINYLAMB_ANALYZE_AUTO_TLCS", "0");
+  const std::string path = "skew_cond_lp_v9_" + RandomString(12);
+  const int64_t base_day = Value::Date("2021-01-01").value.int_value;
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(path));
+    const Schema sc("skew_lp", {Column("k", ValueType::kInt64),
+                                Column("dt", ValueType::kDate),
+                                Column("pad", ValueType::kVarChar)});
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, sc));
+      ASSERT_SUCCESS(db->CreateIndex(
+          ctx, "skew_lp",
+          IndexSchema("idx_k", {0}, {}, IndexMode::kNonUnique)));
+      ASSIGN_OR_ASSERT_FAIL(Table, t2, db->GetTable(ctx, "skew_lp"));
+      const std::string pad(200, 's');
+      // Early rows are constant so a bounded pre-probe may see very few dates;
+      // late rows span 80 distinct dates.
+      for (int64_t i = 0; i < 1200; ++i) {
+        const int64_t day = (i < 800) ? base_day : (base_day + (i - 800) % 80);
+        ASSERT_SUCCESS(
+            t2.Insert(ctx.txn_, Row({Value(i % 50), Value::DateFromDays(day),
+                                     Value(std::string(pad))}))
+                .GetStatus());
+      }
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+
+    auto extract_dt_lp =
+        [](const TableStatistics& st) -> const ConditionalLpNorms* {
+      if (st.ExtendedStats() == nullptr) {
+        return nullptr;
+      }
+      for (const ExtendedStatEntry& e : *st.ExtendedStats()) {
+        if (e.cols.size() == 1 && e.cols[0] == 0) {
+          if (const auto* lp = std::get_if<ConditionalLpNorms>(&e.payload);
+              lp != nullptr && lp->cond_col == 1) {
+            return lp;
+          }
+        }
+      }
+      return nullptr;
+    };
+
+    auto sum_l1 = [](const ConditionalLpNorms& lp, uint8_t kind) {
+      double s = 0.0;
+      for (const ConditionalLpBucket& b : lp.buckets) {
+        if (b.cond_kind == kind) {
+          s += b.l1;
+        }
+      }
+      return s;
+    };
+
+    double single_range_l1 = 0.0;
+    {
+      ScopedEnvVar one_thread("TINYLAMB_MAX_THREADS", "1");
+      TransactionContext ctx = db->BeginContext();
+      ASSERT_SUCCESS(db->RefreshStatistics(ctx, "skew_lp"));
+      ASSIGN_OR_ASSERT_FAIL(TableStatistics, st,
+                            db->GetStatistics(ctx, "skew_lp"));
+      const ConditionalLpNorms* lp = extract_dt_lp(st);
+      ASSERT_NE(lp, nullptr);
+      single_range_l1 = sum_l1(*lp, 1);
+      EXPECT_DOUBLE_EQ(single_range_l1, 1200.0);
+      EXPECT_DOUBLE_EQ(sum_l1(*lp, 2), 0.0);
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+
+    {
+      ScopedEnvVar four_threads("TINYLAMB_MAX_THREADS", "4");
+      TransactionContext ctx = db->BeginContext();
+      ASSERT_SUCCESS(db->RefreshStatistics(ctx, "skew_lp"));
+      ASSIGN_OR_ASSERT_FAIL(TableStatistics, st,
+                            db->GetStatistics(ctx, "skew_lp"));
+      const ConditionalLpNorms* lp = extract_dt_lp(st);
+      ASSERT_NE(lp, nullptr);
+      EXPECT_DOUBLE_EQ(sum_l1(*lp, 1), single_range_l1);
+      EXPECT_DOUBLE_EQ(sum_l1(*lp, 2), 0.0);
+      // Verify deterministic sorted disjoint range intervals.
+      std::vector<const ConditionalLpBucket*> ranges;
+      for (const ConditionalLpBucket& b : lp->buckets) {
+        if (b.cond_kind == 1) {
+          ranges.push_back(&b);
+        }
+      }
+      ASSERT_GE(ranges.size(), 2U);
+      ASSERT_LE(ranges.size(), 16U);
+      for (size_t i = 1; i < ranges.size(); ++i) {
+        EXPECT_LT(ranges[i - 1]->val_hi.value.int_value,
+                  ranges[i]->val_lo.value.int_value);
+      }
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+    db->DeleteAll();
+  }
+}
+
+TEST(StatsV9CollectionTest, NonAscendingOorDecayTightensAtLargeOvershoot) {
+  ScopedEnvVar disable_auto_tlcs("TINYLAMB_ANALYZE_AUTO_TLCS", "0");
+  const std::string path = "oor_decay_v9_" + RandomString(12);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(path));
+  const Schema sc("oor_d", {Column("id", ValueType::kInt64,
+                                   Constraint(Constraint::kPrimaryKey)),
+                            Column("unif_v", ValueType::kInt64)});
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, sc));
+    for (int64_t i = 0; i < 2000; ++i) {
+      ASSERT_SUCCESS(
+          tbl.Insert(ctx.txn_, Row({Value(i), Value((i * 37) % 1000)}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(db->RefreshStatistics(ctx, "oor_d"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  db->RecordTableDmlCommitted("oor_d", 1000);
+  {
+    TransactionContext ro = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, st, db->GetStatistics(ro, "oor_d"));
+    const double near_oor =
+        st.Rows() *
+        st.EstimateSelectivity(
+            sc, BinaryExpressionExp(ColumnValueExp(ColumnName("unif_v")),
+                                    BinaryOperation::kGreaterThanEquals,
+                                    ConstantValueExp(Value(int64_t{1000}))));
+    const double far_oor =
+        st.Rows() *
+        st.EstimateSelectivity(
+            sc, BinaryExpressionExp(ColumnValueExp(ColumnName("unif_v")),
+                                    BinaryOperation::kGreaterThanEquals,
+                                    ConstantValueExp(Value(int64_t{11000}))));
+    EXPECT_GT(near_oor, 300.0);
+    EXPECT_LT(far_oor, 80.0);
+    EXPECT_LT(far_oor, near_oor * 0.2);
+
+    const double eq_far =
+        st.Rows() *
+        st.EstimateSelectivity(
+            sc, BinaryExpressionExp(ColumnValueExp(ColumnName("unif_v")),
+                                    BinaryOperation::kEquals,
+                                    ConstantValueExp(Value(int64_t{9999}))));
+    const double ge_far =
+        st.Rows() *
+        st.EstimateSelectivity(
+            sc, BinaryExpressionExp(ColumnValueExp(ColumnName("unif_v")),
+                                    BinaryOperation::kGreaterThanEquals,
+                                    ConstantValueExp(Value(int64_t{9999}))));
+    const double gt_hi =
+        st.Rows() *
+        st.EstimateSelectivity(
+            sc, BinaryExpressionExp(ColumnValueExp(ColumnName("unif_v")),
+                                    BinaryOperation::kGreaterThan,
+                                    ConstantValueExp(Value(int64_t{1000}))));
+    EXPECT_LE(eq_far, ge_far + 1e-6);
+    EXPECT_LE(eq_far, gt_hi + 1e-6);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+  db->DeleteAll();
+}
+
+TEST(StatsV9CollectionTest, BoundedOorRangeMonotonicityAboveAndBelowDomain) {
+  ScopedEnvVar disable_auto_tlcs("TINYLAMB_ANALYZE_AUTO_TLCS", "0");
+  const std::string path = "oor_range_mono_" + RandomString(12);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(path));
+  db->SetAutoAnalyzeEnabled(false);
+  const Schema sc(
+      "tb",
+      {Column("id", ValueType::kInt64, Constraint(Constraint::kPrimaryKey)),
+       Column("a", ValueType::kInt64), Column("asc_a", ValueType::kInt64),
+       Column("s", ValueType::kVarChar)});
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, sc));
+    for (int64_t i = 0; i < 10000; ++i) {
+      const int64_t unif = (i * 37) % 1000 + 1;
+      const int64_t asc = (i / 10) + 1;
+      ASSERT_SUCCESS(
+          tbl.Insert(ctx.txn_,
+                     Row({Value(i), Value(unif), Value(asc),
+                          Value(std::string("m") + std::to_string(unif % 50))}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(db->RefreshStatistics(ctx, "tb"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  db->RecordTableDmlCommitted("tb", 1000, /*is_delete=*/false);
+
+  TransactionContext ro = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(TableStatistics, st, db->GetStatistics(ro, "tb"));
+  ASSERT_SUCCESS(ro.PreCommit());
+  auto col_e = [](const char* c) { return ColumnValueExp(ColumnName(c)); };
+  auto est = [&](const Expression& e) {
+    return st.Rows() * st.EstimateSelectivity(sc, e);
+  };
+  auto between = [&](const char* c, const Value& lo, const Value& hi) {
+    return BinaryExpressionExp(
+        BinaryExpressionExp(col_e(c), BinaryOperation::kGreaterThanEquals,
+                            ConstantValueExp(lo)),
+        BinaryOperation::kAnd,
+        BinaryExpressionExp(col_e(c), BinaryOperation::kLessThanEquals,
+                            ConstantValueExp(hi)));
+  };
+
+  // Non-ascending above-max exact repro: [1..1000], +1000 mutations.
+  const double eq_1001 =
+      est(BinaryExpressionExp(col_e("a"), BinaryOperation::kEquals,
+                              ConstantValueExp(Value(int64_t{1001}))));
+  const double pt_1001 =
+      est(between("a", Value(int64_t{1001}), Value(int64_t{1001})));
+  const double rng_1001_1002 =
+      est(between("a", Value(int64_t{1001}), Value(int64_t{1002})));
+  const double rng_1001_1500 =
+      est(between("a", Value(int64_t{1001}), Value(int64_t{1500})));
+  const double ge_1001 =
+      est(BinaryExpressionExp(col_e("a"), BinaryOperation::kGreaterThanEquals,
+                              ConstantValueExp(Value(int64_t{1001}))));
+  EXPECT_GT(eq_1001, 10.0);
+  EXPECT_NEAR(pt_1001, eq_1001, 1e-6);
+  EXPECT_LE(eq_1001, pt_1001 + 1e-6);
+  EXPECT_LE(pt_1001, rng_1001_1002 + 1e-6);
+  EXPECT_LE(rng_1001_1002, rng_1001_1500 + 1e-6);
+  EXPECT_LE(rng_1001_1500, ge_1001 + 1e-6);
+
+  // Non-ascending below-min mirror: v = 0, [-1, 0], <= 0.
+  const double eq_0 =
+      est(BinaryExpressionExp(col_e("a"), BinaryOperation::kEquals,
+                              ConstantValueExp(Value(int64_t{0}))));
+  const double pt_0 = est(between("a", Value(int64_t{0}), Value(int64_t{0})));
+  const double rng_m1_0 =
+      est(between("a", Value(int64_t{-1}), Value(int64_t{0})));
+  const double le_0 =
+      est(BinaryExpressionExp(col_e("a"), BinaryOperation::kLessThanEquals,
+                              ConstantValueExp(Value(int64_t{0}))));
+  EXPECT_GT(eq_0, 10.0);
+  EXPECT_NEAR(pt_0, eq_0, 1e-6);
+  EXPECT_LE(eq_0, pt_0 + 1e-6);
+  EXPECT_LE(pt_0, rng_m1_0 + 1e-6);
+  EXPECT_LE(rng_m1_0, le_0 + 1e-6);
+
+  // Ascending / strongly correlated branch above-max.
+  const double asc_eq =
+      est(BinaryExpressionExp(col_e("asc_a"), BinaryOperation::kEquals,
+                              ConstantValueExp(Value(int64_t{1001}))));
+  const double asc_pt =
+      est(between("asc_a", Value(int64_t{1001}), Value(int64_t{1001})));
+  const double asc_rng =
+      est(between("asc_a", Value(int64_t{1001}), Value(int64_t{1002})));
+  const double asc_ge = est(
+      BinaryExpressionExp(col_e("asc_a"), BinaryOperation::kGreaterThanEquals,
+                          ConstantValueExp(Value(int64_t{1001}))));
+  EXPECT_NEAR(asc_pt, asc_eq, 1e-6);
+  EXPECT_LE(asc_eq, asc_rng + 1e-6);
+  EXPECT_LE(asc_rng, asc_ge + 1e-6);
+
+  // Unique / PK single-point OOR range stays capped at 1 row.
+  const double pk_eq =
+      est(BinaryExpressionExp(col_e("id"), BinaryOperation::kEquals,
+                              ConstantValueExp(Value(int64_t{20000}))));
+  const double pk_pt =
+      est(between("id", Value(int64_t{20000}), Value(int64_t{20000})));
+  EXPECT_NEAR(pk_eq, 1.0, 1e-6);
+  EXPECT_NEAR(pk_pt, 1.0, 1e-6);
+
+  // Non-gap-metric STRING column above-max and below-min.
+  const double s_eq =
+      est(BinaryExpressionExp(col_e("s"), BinaryOperation::kEquals,
+                              ConstantValueExp(Value(std::string("z1")))));
+  const double s_rng =
+      est(between("s", Value(std::string("z1")), Value(std::string("z2"))));
+  const double s_ge =
+      est(BinaryExpressionExp(col_e("s"), BinaryOperation::kGreaterThanEquals,
+                              ConstantValueExp(Value(std::string("z1")))));
+  EXPECT_LE(s_eq, s_rng + 1e-6);
+  EXPECT_LE(s_rng, s_ge + 1e-6);
+  const double sb_eq =
+      est(BinaryExpressionExp(col_e("s"), BinaryOperation::kEquals,
+                              ConstantValueExp(Value(std::string("a1")))));
+  const double sb_rng =
+      est(between("s", Value(std::string("a0")), Value(std::string("a1"))));
+  const double sb_le =
+      est(BinaryExpressionExp(col_e("s"), BinaryOperation::kLessThanEquals,
+                              ConstantValueExp(Value(std::string("a1")))));
+  EXPECT_LE(sb_eq, sb_rng + 1e-6);
+  EXPECT_LE(sb_rng, sb_le + 1e-6);
+
+  db->DeleteAll();
+}
+
+TEST(StatsV9CollectionTest, DeleteOnlyDmlDoesNotInflateOorExtrapolation) {
+  ScopedEnvVar disable_auto_tlcs("TINYLAMB_ANALYZE_AUTO_TLCS", "0");
+  const std::string path = "oor_del_only_" + RandomString(12);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(path));
+  const Schema sc("oor_del", {Column("id", ValueType::kInt64,
+                                     Constraint(Constraint::kPrimaryKey)),
+                              Column("v", ValueType::kInt64)});
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, sc));
+    for (int64_t i = 0; i < 1000; ++i) {
+      ASSERT_SUCCESS(
+          tbl.Insert(ctx.txn_, Row({Value(i), Value(i % 100)})).GetStatus());
+    }
+    ASSERT_SUCCESS(db->RefreshStatistics(ctx, "oor_del"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  db->RecordTableDmlCommitted("oor_del", 500, /*is_delete=*/true);
+  EXPECT_EQ(db->TablePendingMutationCounts("oor_del"),
+            (CatalogReader::PendingMutationCounts{500U, 500U}));
+  EXPECT_TRUE(db->TableNeedsAutoAnalyze("oor_del"));
+  {
+    TransactionContext ro = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, st,
+                          db->GetStatistics(ro, "oor_del"));
+    EXPECT_EQ(st.ModificationCount(), 500U);
+    EXPECT_EQ(st.DeletedModificationCount(), 500U);
+    EXPECT_EQ(st.OorModificationCount(), 0U);
+    const double gt_hi =
+        st.Rows() *
+        st.EstimateSelectivity(
+            sc, BinaryExpressionExp(ColumnValueExp(ColumnName("v")),
+                                    BinaryOperation::kGreaterThan,
+                                    ConstantValueExp(Value(int64_t{1000}))));
+    EXPECT_LE(gt_hi, 1.0 + 1e-6);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+
+  db->RecordTableDmlCommitted("oor_del", 400, /*is_delete=*/false);
+  EXPECT_EQ(db->TablePendingMutationCounts("oor_del"),
+            (CatalogReader::PendingMutationCounts{900U, 500U}));
+  {
+    TransactionContext ro = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, st,
+                          db->GetStatistics(ro, "oor_del"));
+    EXPECT_EQ(st.OorModificationCount(), 400U);
+    const double gt_hi =
+        st.Rows() *
+        st.EstimateSelectivity(
+            sc, BinaryExpressionExp(ColumnValueExp(ColumnName("v")),
+                                    BinaryOperation::kGreaterThan,
+                                    ConstantValueExp(Value(int64_t{1000}))));
+    EXPECT_GT(gt_hi, 10.0);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+  db->DeleteAll();
+}
+
+TEST(StatsV9CollectionTest, DeleteOnlyDmlPersistsAcrossReopenAndCrash) {
+  ScopedEnvVar disable_auto_tlcs("TINYLAMB_ANALYZE_AUTO_TLCS", "0");
+  const std::string path = "oor_del_persist_" + RandomString(12);
+  const Schema sc("td", {Column("k", ValueType::kInt64,
+                                Constraint(Constraint::kPrimaryKey)),
+                         Column("v", ValueType::kInt64)});
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(path));
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, sc));
+      for (int64_t i = 0; i < 1000; ++i) {
+        ASSERT_SUCCESS(
+            tbl.Insert(ctx.txn_, Row({Value(i), Value(i % 100)})).GetStatus());
+      }
+      ASSERT_SUCCESS(db->RefreshStatistics(ctx, "td"));
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+    {
+      TransactionContext ctx = db->BeginContext();
+      db->RecordTableDmlOnCommit(ctx, "td", 300, /*is_delete=*/true);
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+    // Close without checkpoint (WAL-only recovery).
+  }
+
+  // Reopen without checkpoint: delete-only delta stays OOR == 0.
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(path));
+    EXPECT_EQ(db->TablePendingMutationCounts("td"),
+              (CatalogReader::PendingMutationCounts{300U, 300U}));
+    {
+      TransactionContext ro = db->BeginReadOnlyContext();
+      ASSIGN_OR_ASSERT_FAIL(TableStatistics, st, db->GetStatistics(ro, "td"));
+      EXPECT_EQ(st.ModificationCount(), 300U);
+      EXPECT_EQ(st.DeletedModificationCount(), 300U);
+      EXPECT_EQ(st.OorModificationCount(), 0U);
+      const double gt_hi =
+          st.Rows() *
+          st.EstimateSelectivity(
+              sc, BinaryExpressionExp(ColumnValueExp(ColumnName("v")),
+                                      BinaryOperation::kGreaterThan,
+                                      ConstantValueExp(Value(int64_t{1000}))));
+      EXPECT_LE(gt_hi, 1.0 + 1e-6);
+      ASSERT_SUCCESS(ro.PreCommit());
+    }
+    // Checkpoint (flushes TLSTMT10 + snapshot v8), then delete 100 more and
+    // crash without another checkpoint.
+    db->SetAutoAnalyzeEnabled(false);
+    ASSERT_SUCCESS(
+        db->WriteCheckpoint(/*allow_auto_compaction=*/false).GetStatus());
+    {
+      TransactionContext ctx = db->BeginContext();
+      db->RecordTableDmlOnCommit(ctx, "td", 100, /*is_delete=*/true);
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+    db->EmulateCrash();
+  }
+
+  // Reopen after checkpoint + WAL delete + crash: 400 total, 400 deleted.
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(path));
+    {
+      TransactionContext ro = db->BeginReadOnlyContext();
+      ASSIGN_OR_ASSERT_FAIL(TableStatistics, st, db->GetStatistics(ro, "td"));
+      EXPECT_EQ(st.ModificationCount(), 400U);
+      EXPECT_EQ(st.DeletedModificationCount(), 400U);
+      EXPECT_EQ(st.OorModificationCount(), 0U);
+      ASSERT_SUCCESS(ro.PreCommit());
+    }
+    // Same-txn mixed DELETE (50) + INSERT (200) -> 650 total, 450 deleted.
+    {
+      TransactionContext ctx = db->BeginContext();
+      db->RecordTableDmlOnCommit(ctx, "td", 50, /*is_delete=*/true);
+      db->RecordTableDmlOnCommit(ctx, "td", 200, /*is_delete=*/false);
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+  }
+
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(path));
+    TransactionContext ro = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, st, db->GetStatistics(ro, "td"));
+    EXPECT_EQ(st.ModificationCount(), 650U);
+    EXPECT_EQ(st.DeletedModificationCount(), 450U);
+    EXPECT_EQ(st.OorModificationCount(), 200U);
+    ASSERT_SUCCESS(ro.PreCommit());
+    db->DeleteAll();
+  }
+}
+
+TEST(StatsV9CollectionTest,
+     ExpressionStatsCodecKeyMatchingFilterAndGroupByNdv) {
+  ScopedEnvVar disable_auto_tlcs("TINYLAMB_ANALYZE_AUTO_TLCS", "0");
+  const Schema sc(
+      "expr_t",
+      {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64),
+       Column("s", ValueType::kVarChar), Column("dt", ValueType::kDate)});
+
+  // Canonical expression key matching: alias/qualifier, case, whitespace, and
+  // commutative binary operands must map to the identical slot-addressed key.
+  const Expression expr_lower =
+      FunctionCallExp("LOWER", {ColumnValueExp(ColumnName("", "s"))});
+  const Expression expr_lower_alias =
+      FunctionCallExp("lower", {ColumnValueExp(ColumnName("t_alias", "S"))});
+  const Expression expr_sum_ab = BinaryExpressionExp(
+      ColumnValueExp("a"), BinaryOperation::kAdd, ColumnValueExp("b"));
+  const Expression expr_sum_ba = BinaryExpressionExp(
+      ColumnValueExp("x.B"), BinaryOperation::kAdd, ColumnValueExp("x.a"));
+  const Expression expr_year =
+      FunctionCallExp("extract_year", {ColumnValueExp("dt")});
+  const Expression expr_year_alias =
+      FunctionCallExp("EXTRACT_YEAR", {ColumnValueExp("t_alias.dt")});
+
+  const auto k_l1 = TableStatistics::CanonicalizeExpressionKey(sc, expr_lower);
+  const auto k_l2 =
+      TableStatistics::CanonicalizeExpressionKey(sc, expr_lower_alias);
+  ASSERT_TRUE(k_l1.has_value());
+  ASSERT_TRUE(k_l2.has_value());
+  EXPECT_EQ(*k_l1, *k_l2);
+
+  const auto k_s1 = TableStatistics::CanonicalizeExpressionKey(sc, expr_sum_ab);
+  const auto k_s2 = TableStatistics::CanonicalizeExpressionKey(sc, expr_sum_ba);
+  ASSERT_TRUE(k_s1.has_value());
+  ASSERT_TRUE(k_s2.has_value());
+  EXPECT_EQ(*k_s1, *k_s2);
+
+  const auto k_y1 = TableStatistics::CanonicalizeExpressionKey(sc, expr_year);
+  const auto k_y2 =
+      TableStatistics::CanonicalizeExpressionKey(sc, expr_year_alias);
+  ASSERT_TRUE(k_y1.has_value());
+  ASSERT_TRUE(k_y2.has_value());
+  EXPECT_EQ(*k_y1, *k_y2);
+
+  // Volatile expression must fail canonicalization.
+  const Expression expr_rand = FunctionCallExp("rand", {});
+  EXPECT_FALSE(
+      TableStatistics::CanonicalizeExpressionKey(sc, expr_rand).has_value());
+
+  const std::string path = "expr_stats_v9_" + RandomString(12);
+  const int64_t y2020 = Value::Date("2020-01-01").value.int_value;
+  const int64_t y2021 = Value::Date("2021-01-01").value.int_value;
+  const int64_t y2022 = Value::Date("2022-01-01").value.int_value;
+  const int64_t y2023 = Value::Date("2023-01-01").value.int_value;
+  const std::array<int64_t, 4> years = {y2020, y2021, y2022, y2023};
+
+  TableStatistics saved_tlcs(sc);
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(path));
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, sc));
+      // 3000 rows:
+      // - s has 10 distinct case-folded categories ('cat_0'..'cat_9') with
+      //   varying case so raw s has high NDV (~1200) while LOWER(s) has NDV=10,
+      //   plus 300 NULL rows.
+      // - a + b always sums to 100 for i < 1500, and 200 + (i % 200) for rest.
+      // - dt spans 4 years (2020..2023), 750 rows/year across distinct days.
+      for (int64_t i = 0; i < 3000; ++i) {
+        const int64_t a = i < 1500 ? (i % 100) : (i % 200);
+        const int64_t b = i < 1500 ? (100 - a) : 200;
+        Value sv;
+        if (i >= 300) {
+          std::string s = "Cat_" + std::to_string(i % 10);
+          if ((i / 10) % 2 == 1) {
+            s[0] = 'c';
+            s[1] = 'A';
+          }
+          if ((i / 20) % 2 == 1) {
+            s[2] = 'T';
+          }
+          sv = Value(std::move(s));
+        }
+        const Value dtv =
+            Value::DateFromDays(years[static_cast<size_t>(i % 4)] + (i % 300));
+        ASSERT_SUCCESS(tbl.Insert(ctx.txn_, Row({Value(a), Value(b), sv, dtv}))
+                           .GetStatus());
+      }
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+
+    AnalyzeOptions opts;
+    opts.ext_stats_defs.push_back(ExtendedStatDefinition{
+        .stat_name = "st_exprs",
+        .table_canonical = "expr_t",
+        .kinds_mask = kExtStatKindAll,
+        .col_names = {},
+        .expr_defs = {
+            ExpressionStatDef{.expr_sql = "LOWER(s)",
+                              .canonical_key = *k_l1,
+                              .ref_cols = {"s"},
+                              .compiled_expr = expr_lower},
+            ExpressionStatDef{.expr_sql = "a + b",
+                              .canonical_key = *k_s1,
+                              .ref_cols = {"a", "b"},
+                              .compiled_expr = expr_sum_ab},
+            ExpressionStatDef{.expr_sql = "EXTRACT(YEAR FROM dt)",
+                              .canonical_key = *k_y1,
+                              .ref_cols = {"dt"},
+                              .compiled_expr = expr_year},
+        }});
+
+    auto verify_stats = [&](const TableStatistics& st) {
+      const ColumnStats* cs_lower =
+          st.FindExpressionStats(sc, expr_lower_alias);
+      const ColumnStats* cs_sum = st.FindExpressionStats(sc, expr_sum_ba);
+      const ColumnStats* cs_year = st.FindExpressionStats(sc, expr_year_alias);
+      ASSERT_NE(cs_lower, nullptr);
+      ASSERT_NE(cs_sum, nullptr);
+      ASSERT_NE(cs_year, nullptr);
+
+      EXPECT_EQ(cs_lower->NullCount(), 300U);
+      EXPECT_EQ(cs_lower->NonNullCount(), 2700U);
+      EXPECT_NEAR(static_cast<double>(cs_lower->Distinct()), 10.0, 1.0);
+      EXPECT_NE(cs_lower->Hll(), nullptr);
+      EXPECT_FALSE(cs_lower->MostCommonValues().empty());
+
+      EXPECT_EQ(cs_sum->NullCount(), 0U);
+      EXPECT_EQ(cs_sum->NonNullCount(), 3000U);
+      EXPECT_NEAR(static_cast<double>(cs_sum->Distinct()), 201.0, 5.0);
+      EXPECT_FALSE(cs_sum->Histogram().empty());
+      EXPECT_FALSE(cs_sum->MostCommonValues().empty());
+
+      EXPECT_NEAR(static_cast<double>(cs_year->Distinct()), 4.0, 0.5);
+
+      // Filter selectivity: LOWER(alias.s) = 'cat_0' -> 270/3000 = 0.09.
+      EXPECT_NEAR(st.EstimateSelectivity(
+                      sc, BinaryExpressionExp(
+                              expr_lower_alias, BinaryOperation::kEquals,
+                              ConstantValueExp(Value("cat_0")))),
+                  0.09, 0.015);
+      // LOWER(s) IS NULL -> 300/3000 = 0.10.
+      EXPECT_NEAR(st.EstimateSelectivity(
+                      sc, UnaryExpressionExp(expr_lower_alias,
+                                             UnaryOperation::kIsNull)),
+                  0.10, 0.005);
+      // Commutative b + a = 100 -> 1500/3000 = 0.50.
+      EXPECT_NEAR(
+          st.EstimateSelectivity(
+              sc, BinaryExpressionExp(expr_sum_ba, BinaryOperation::kEquals,
+                                      ConstantValueExp(Value(int64_t{100})))),
+          0.50, 0.02);
+      // Range BETWEEN: b + a >= 200 AND b + a <= 299 -> 750/3000 = 0.25.
+      const Expression between_sum = BinaryExpressionExp(
+          BinaryExpressionExp(expr_sum_ba, BinaryOperation::kGreaterThanEquals,
+                              ConstantValueExp(Value(int64_t{200}))),
+          BinaryOperation::kAnd,
+          BinaryExpressionExp(expr_sum_ba, BinaryOperation::kLessThanEquals,
+                              ConstantValueExp(Value(int64_t{299}))));
+      EXPECT_NEAR(st.EstimateSelectivity(sc, between_sum), 0.25, 0.04);
+      // IN list: EXTRACT(YEAR FROM dt) IN (2021, 2022) -> 0.50.
+      EXPECT_NEAR(
+          st.EstimateSelectivity(
+              sc, InExpressionExp(expr_year_alias,
+                                  {ConstantValueExp(Value(int64_t{2021})),
+                                   ConstantValueExp(Value(int64_t{2022}))})),
+          0.50, 0.02);
+
+      // GROUP BY expr NDV estimation: LOWER(s) has 10 non-null + 1 NULL = 11.
+      const std::array<Expression, 1> grp_lower = {expr_lower_alias};
+      EXPECT_NEAR(st.EstimateDistinctExprs(sc, grp_lower), 11.0, 1.5);
+      const std::array<Expression, 1> grp_year = {expr_year_alias};
+      EXPECT_NEAR(st.EstimateDistinctExprs(sc, grp_year), 4.0, 0.5);
+
+      // Filter() preserves scaled ExpressionStats for downstream GROUP BY.
+      const TableStatistics filtered = st.Filter(
+          sc,
+          BinaryExpressionExp(ColumnValueExp("a"), BinaryOperation::kLessThan,
+                              ConstantValueExp(Value(int64_t{50}))));
+      EXPECT_NE(filtered.FindExpressionStats(sc, expr_year_alias), nullptr);
+    };
+
+    // Heap ANALYZE path.
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSERT_SUCCESS(db->RefreshStatistics(ctx, "expr_t", opts));
+      ASSIGN_OR_ASSERT_FAIL(TableStatistics, st,
+                            db->GetStatistics(ctx, "expr_t"));
+      verify_stats(st);
+
+      // Verify TLSTEXT9 kind=4 codec round-trip and corrupt rejection.
+      ASSERT_NE(st.ExtendedStats(), nullptr);
+      std::vector<StatsColumnSpec> specs;
+      for (size_t i = 0; i < sc.ColumnCount(); ++i) {
+        specs.push_back(st.Column(i).ColumnSpec());
+      }
+      bool checked_codec = false;
+      for (const ExtendedStatEntry& e : *st.ExtendedStats()) {
+        if (e.Kind() == ExtendedStatKind::kExpressionStats) {
+          ASSIGN_OR_ASSERT_FAIL(
+              std::string, blob,
+              EncodeExtendedStatV9(e, specs, st.Rows(), false));
+          ASSIGN_OR_ASSERT_FAIL(
+              ExtendedStatEntry, dec,
+              DecodeExtendedStatV9(blob, specs, st.Rows(), false));
+          EXPECT_EQ(dec, e);
+          EXPECT_EQ(DecodeExtendedStatV9(blob + "x", specs, st.Rows(), false)
+                        .GetStatus(),
+                    Status::kCorrupt);
+          checked_codec = true;
+        }
+      }
+      EXPECT_TRUE(checked_codec);
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+
+    // TLCS compaction + ANALYZE path.
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSERT_SUCCESS(db->CompactTableToTlcs(ctx, "expr_t", true, false));
+      ASSERT_SUCCESS(db->RefreshStatistics(ctx, "expr_t", opts));
+      ASSIGN_OR_ASSERT_FAIL(TableStatistics, st,
+                            db->GetStatistics(ctx, "expr_t"));
+      verify_stats(st);
+      saved_tlcs = std::move(st);
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+    ASSERT_SUCCESS(
+        db->WriteCheckpoint(/*allow_auto_compaction=*/false).GetStatus());
+  }
+
+  // Reopen verifies persisted TLSTEXT9 ExpressionStats survive restart.
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, reopened,
+                          Database::Create(path));
+    {
+      TransactionContext ro = reopened->BeginReadOnlyContext();
+      ASSIGN_OR_ASSERT_FAIL(TableStatistics, after,
+                            reopened->GetStatistics(ro, "expr_t"));
+      EXPECT_EQ(after, saved_tlcs);
+      EXPECT_NE(after.FindExpressionStats(sc, expr_lower_alias), nullptr);
+      EXPECT_NE(after.FindExpressionStats(sc, expr_sum_ba), nullptr);
+      ASSERT_SUCCESS(ro.PreCommit());
+    }
+    reopened->DeleteAll();
+  }
+}
+
+TEST(StatsV9CollectionTest,
+     TableIncarnationUnanalyzedDeltaTrackingAndSoundness) {
+  ScopedEnvVar disable_auto_tlcs("TINYLAMB_ANALYZE_AUTO_TLCS", "0");
+  const std::string path = "inc_delta_v9_" + RandomString(12);
+  const Schema sc("d_t", {Column("k", ValueType::kInt64)});
+
+  RowPosition pos0;
+  RowPosition pos1;
+  RowPosition pos2;
+  uint64_t analyzed_gen = 0;
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(path));
+    // Same-txn INSERT + ANALYZE + COMMIT: pre-bumped layout_gen must stay
+    // anchored so post-ANALYZE mutations track an exact sound delta bound.
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, sc));
+      for (int64_t i = 0; i < 100; ++i) {
+        ASSIGN_OR_ASSERT_FAIL(RowPosition, p,
+                              tbl.Insert(ctx.txn_, Row({Value(i % 10)})));
+        if (i == 0) pos0 = p;
+        if (i == 1) pos1 = p;
+        if (i == 2) pos2 = p;
+      }
+      ASSERT_SUCCESS(db->RefreshStatistics(ctx, "d_t"));
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+    {
+      TransactionContext ro = db->BeginReadOnlyContext();
+      ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, ro.GetTable("d_t"));
+      ASSIGN_OR_ASSERT_FAIL(TableStatistics, st, db->GetStatistics(ro, "d_t"));
+      analyzed_gen = st.LayoutGeneration();
+      ASSERT_NE(analyzed_gen, 0U);
+      const auto delta = tbl->UnanalyzedMutationUpperBound(analyzed_gen);
+      ASSERT_TRUE(delta.has_value());
+      EXPECT_EQ(*delta, 0U);
+      EXPECT_EQ(st.UnanalyzedDeltaUpper(), delta);
+      ASSERT_SUCCESS(ro.PreCommit());
+    }
+
+    // Post-ANALYZE INSERT (3) + in-place UPDATE (2) + DELETE (1) => delta == 6.
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, ctx.GetTable("d_t"));
+      for (int i = 0; i < 3; ++i) {
+        ASSERT_SUCCESS(
+            tbl->Insert(ctx.txn_, Row({Value(int64_t{0})})).GetStatus());
+      }
+      ASSERT_SUCCESS(
+          tbl->Update(ctx.txn_, pos0, Row({Value(int64_t{0})})).GetStatus());
+      ASSERT_SUCCESS(
+          tbl->Update(ctx.txn_, pos1, Row({Value(int64_t{0})})).GetStatus());
+      ASSERT_SUCCESS(tbl->Delete(ctx.txn_, pos2));
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+    {
+      TransactionContext ro = db->BeginReadOnlyContext();
+      ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, ro.GetTable("d_t"));
+      ASSIGN_OR_ASSERT_FAIL(TableStatistics, st, db->GetStatistics(ro, "d_t"));
+      ASSERT_TRUE(tbl->RowsRewrittenInPlace());
+      const auto delta = tbl->UnanalyzedMutationUpperBound(analyzed_gen);
+      ASSERT_TRUE(delta.has_value());
+      EXPECT_EQ(*delta, 6U);
+      EXPECT_EQ(st.UnanalyzedDeltaUpper(), delta);
+
+      const stats::JoinKeyNorms relaxed =
+          st.ExtractSoundJoinKeyNorms(0, *tbl, delta);
+      EXPECT_TRUE(relaxed.exact_upper);
+      EXPECT_DOUBLE_EQ(relaxed.l1, 106.0);
+      EXPECT_DOUBLE_EQ(relaxed.linf, 16.0);
+      // Actual rows with k = 0 grew from 10 to 14 (<= relaxed.linf = 16).
+      EXPECT_GE(relaxed.linf, 14.0);
+      ASSERT_SUCCESS(ro.PreCommit());
+    }
+
+    // Concurrent uncommitted writer during ANALYZE must fail closed (no
+    // anchor).
+    {
+      TransactionContext writer = db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, wtbl,
+                            writer.GetTable("d_t"));
+      ASSERT_SUCCESS(
+          wtbl->Insert(writer.txn_, Row({Value(int64_t{0})})).GetStatus());
+
+      TransactionContext an = db->BeginContext();
+      ASSERT_SUCCESS(db->RefreshStatistics(an, "d_t"));
+      ASSERT_SUCCESS(an.PreCommit());
+
+      ASSIGN_OR_ASSERT_FAIL(TableStatistics, st_conc,
+                            db->GetStatistics(writer, "d_t"));
+      EXPECT_FALSE(
+          wtbl->UnanalyzedMutationUpperBound(st_conc.LayoutGeneration())
+              .has_value());
+      ASSERT_SUCCESS(writer.PreCommit());
+
+      TransactionContext ro = db->BeginReadOnlyContext();
+      ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, ro.GetTable("d_t"));
+      EXPECT_FALSE(tbl->UnanalyzedMutationUpperBound(st_conc.LayoutGeneration())
+                       .has_value());
+      ASSERT_SUCCESS(ro.PreCommit());
+    }
+
+    // Fresh ANALYZE with no concurrent writers re-anchors cleanly; checkpoint
+    // and reopen preserves anchor for clean generation, and fails closed if
+    // unanalyzed DML preceded shutdown.
+    {
+      TransactionContext an = db->BeginContext();
+      ASSERT_SUCCESS(db->RefreshStatistics(an, "d_t"));
+      ASSERT_SUCCESS(an.PreCommit());
+    }
+    ASSERT_SUCCESS(
+        db->WriteCheckpoint(/*allow_auto_compaction=*/false).GetStatus());
+  }
+
+  // Reopen with stats matching initial_layout_gen: post-restart DML relaxes
+  // cleanly from 0.
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(path));
+    uint64_t post_reopen_gen = 0;
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, ctx.GetTable("d_t"));
+      ASSIGN_OR_ASSERT_FAIL(TableStatistics, st, db->GetStatistics(ctx, "d_t"));
+      post_reopen_gen = st.LayoutGeneration();
+      EXPECT_EQ(tbl->UnanalyzedMutationUpperBound(post_reopen_gen),
+                std::optional<uint64_t>(0U));
+      ASSERT_SUCCESS(
+          tbl->Insert(ctx.txn_, Row({Value(int64_t{0})})).GetStatus());
+      ASSERT_SUCCESS(
+          tbl->Insert(ctx.txn_, Row({Value(int64_t{0})})).GetStatus());
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+    {
+      TransactionContext ro = db->BeginReadOnlyContext();
+      ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, ro.GetTable("d_t"));
+      EXPECT_EQ(tbl->UnanalyzedMutationUpperBound(post_reopen_gen),
+                std::optional<uint64_t>(2U));
+      ASSERT_SUCCESS(ro.PreCommit());
+    }
+    // Shut down WITH unanalyzed DML (layout_gen > post_reopen_gen).
+    ASSERT_SUCCESS(
+        db->WriteCheckpoint(/*allow_auto_compaction=*/false).GetStatus());
+  }
+
+  // Reopen after unanalyzed pre-shutdown DML must fail closed (no anchor for
+  // older stats_layout_gen).
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(path));
+    {
+      TransactionContext ro = db->BeginReadOnlyContext();
+      ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, ro.GetTable("d_t"));
+      ASSIGN_OR_ASSERT_FAIL(TableStatistics, st, db->GetStatistics(ro, "d_t"));
+      EXPECT_FALSE(
+          tbl->UnanalyzedMutationUpperBound(st.LayoutGeneration()).has_value());
+      EXPECT_FALSE(st.UnanalyzedDeltaUpper().has_value());
+      ASSERT_SUCCESS(ro.PreCommit());
+    }
+    db->DeleteAll();
+  }
+}
+
+TEST(StatsV9CollectionTest,
+     PreserveUncompiledExpressionStatsDropsMeasuredZeroRowStats) {
+  ScopedEnvVar disable_auto_tlcs("TINYLAMB_ANALYZE_AUTO_TLCS", "0");
+  const std::string path = "expr_zero_preserve_" + RandomString(12);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(path));
+  const Schema sc(
+      "ez_t",
+      {Column("id", ValueType::kInt64, Constraint(Constraint::kPrimaryKey)),
+       Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
+  const Expression expr_ab = BinaryExpressionExp(
+      ColumnValueExp("a"), BinaryOperation::kAdd, ColumnValueExp("b"));
+  const auto key_ab = TableStatistics::CanonicalizeExpressionKey(sc, expr_ab);
+  ASSERT_TRUE(key_ab.has_value());
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, sc));
+    ExtendedStatDefinition def{
+        .stat_name = "ez_ab",
+        .table_canonical = "ez_t",
+        .kinds_mask = kExtStatKindAll,
+        .col_names = {},
+        .expr_defs = {ExpressionStatDef{.expr_sql = "a + b",
+                                        .canonical_key = *key_ab,
+                                        .ref_cols = {"a", "b"},
+                                        .compiled_expr = expr_ab}},
+    };
+    ASSERT_SUCCESS(db->CreateExtendedStatistics(ctx, def));
+    AnalyzeOptions opts;
+    opts.ext_stats_defs.push_back(def);
+    TableStatistics empty_st(sc);
+    ASSERT_SUCCESS(empty_st.Update(ctx.txn_, tbl, nullptr, opts));
+    ASSERT_SUCCESS(db->UpdateStatistics(ctx, "ez_t", empty_st));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ctx, "ez_t"));
+    for (int64_t i = 0; i < 200; ++i) {
+      ASSERT_SUCCESS(
+          tbl.Insert(ctx.txn_, Row({Value(i), Value(i), Value(i % 10)}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  // Re-analyze without an expression compiler (simulating background ANALYZE).
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ctx, "ez_t"));
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, prev,
+                          db->GetStatistics(ctx, "ez_t"));
+    ExtendedStatDefinition uncompiled_def{
+        .stat_name = "ez_ab",
+        .table_canonical = "ez_t",
+        .kinds_mask = kExtStatKindAll,
+        .col_names = {},
+        .expr_defs = {ExpressionStatDef{.expr_sql = "a + b",
+                                        .canonical_key = *key_ab,
+                                        .ref_cols = {"a", "b"},
+                                        .compiled_expr = nullptr}},
+    };
+    AnalyzeOptions opts;
+    opts.ext_stats_defs.push_back(uncompiled_def);
+    TableStatistics next(sc);
+    ASSERT_SUCCESS(next.Update(ctx.txn_, tbl, nullptr, opts));
+    next.PreserveUncompiledExpressionStats(prev, opts.ext_stats_defs);
+    ASSERT_SUCCESS(ctx.PreCommit());
+
+    const ColumnStats* preserved = next.FindExpressionStats(sc, expr_ab);
+    EXPECT_TRUE(preserved == nullptr || preserved->Unmeasured());
+    const double sel = next.EstimateSelectivity(
+        sc, BinaryExpressionExp(expr_ab, BinaryOperation::kEquals,
+                                ConstantValueExp(Value(int64_t{10}))));
+    EXPECT_GT(sel, 0.0);
   }
   db->DeleteAll();
 }

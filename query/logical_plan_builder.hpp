@@ -43,6 +43,11 @@ class LogicalPlanBuilder {
 
   [[nodiscard]] LogicalNodePtr Scan(std::string alias, std::string physical);
 
+  [[nodiscard]] LogicalNodePtr VectorSearch(
+      std::string alias, std::string physical,
+      std::shared_ptr<const cascades::VectorSearchLogicalSpec> spec,
+      Schema output_schema);
+
   // Registers an external derived Plan boundary (or lifts a
   // non-snapshot-dependent ValuesPlan into a kValues leaf so Stage 1b RBO
   // passes can inspect it directly).

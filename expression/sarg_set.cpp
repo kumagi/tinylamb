@@ -10,7 +10,13 @@
 #include <utility>
 #include <vector>
 
+#include "expression/column_value.hpp"
+#include "expression/constant_value.hpp"
+#include "expression/in_expression.hpp"
+#include "expression/op_traits.hpp"
+#include "expression/parameter_slot.hpp"
 #include "type/date.hpp"
+#include "type/interval.hpp"
 #include "type/numeric.hpp"
 
 namespace tinylamb {
@@ -273,13 +279,13 @@ bool SargDomain::IsSupported() const noexcept {
     case VT::kDatetime:
     case VT::kNumeric:
     case VT::kBytes:
+    case VT::kInterval:
       return (type == VT::kInt64 || !is_unsigned) &&
              collation == Collation::kNone;
     case VT::kVarChar:
       return !is_unsigned && !HasComplianceEnumRanks();
     case VT::kNull:
     case VT::kDouble:
-    case VT::kInterval:
     case VT::kArray:
     case VT::kStruct:
       return false;
@@ -309,6 +315,7 @@ bool SargDomain::IsValidValue(const Value& v) const noexcept {
       return v.AsDatetime().IsValid();
     case VT::kNumeric:
     case VT::kBytes:
+    case VT::kInterval:
       return true;
     case VT::kVarChar: {
       const Collation vc = CollationOf(v);
@@ -335,6 +342,8 @@ int SargDomain::Compare(const Value& a, const Value& b) const noexcept {
       return ThreeWay(a.AsDatetime(), b.AsDatetime());
     case VT::kNumeric:
       return Numeric128::Compare(a.AsNumeric(), b.AsNumeric());
+    case VT::kInterval:
+      return ThreeWay(a.AsInterval(), b.AsInterval());
     case VT::kBytes:
       return ThreeWay(std::string_view(a.value.varchar_value),
                       std::string_view(b.value.varchar_value));
@@ -565,6 +574,144 @@ std::optional<std::vector<Value>> SargSet::TryExtractExcludedPoints(
     return std::vector<Value>{};
   }
   return Complement().TryExtractPoints(max_points);
+}
+
+std::optional<SargDomain> SargDomainOfColumn(const Column* meta) {
+  if (meta == nullptr || meta->IsBool() || meta->IsVector() ||
+      meta->GetCollation() != static_cast<uint8_t>(Collation::kNone)) {
+    return std::nullopt;
+  }
+  switch (meta->Type()) {
+    case VT::kInt64:
+    case VT::kDate:
+    case VT::kTime:
+    case VT::kTimestamp:
+    case VT::kDatetime:
+    case VT::kNumeric:
+    case VT::kBytes:
+    case VT::kVarChar:
+      break;
+    default:
+      return std::nullopt;
+  }
+  const SargDomain dom{.type = meta->Type(),
+                       .is_unsigned = meta->IsUnsigned(),
+                       .collation = Collation::kNone};
+  return dom.IsSupported() ? std::optional<SargDomain>(dom) : std::nullopt;
+}
+
+bool SargLiteralInDomain(const Value& v, const SargDomain& dom) {
+  const uint8_t want_tag = dom.is_unsigned ? uint8_t{3} : uint8_t{0};
+  return !v.IsNull() && v.type == dom.type && v.Collation() == want_tag &&
+         dom.IsValidValue(v);
+}
+
+std::optional<ColumnSargAtom> ParseColumnSargAtom(
+    const Expression& expr, const SargColumnMetaFn& meta_of) {
+  if (!expr || ContainsParameterSlot(expr)) {
+    return std::nullopt;
+  }
+  const auto is_col = [](const Expression& e) {
+    return e && e->Type() == TypeTag::kColumnValue;
+  };
+  const auto is_lit = [](const Expression& e) {
+    return e && e->Type() == TypeTag::kConstantValue;
+  };
+  const ExpressionBase* col_e = nullptr;
+  std::vector<const ExpressionBase*> literals;
+  BO op = BO::kEquals;
+  if (expr->Type() == TypeTag::kBinaryExp) {
+    const auto& b = expr->AsBinaryExpression();
+    op = b.Op();
+    if (op != BO::kEquals && op != BO::kNotEquals && op != BO::kLessThan &&
+        op != BO::kLessThanEquals && op != BO::kGreaterThan &&
+        op != BO::kGreaterThanEquals) {
+      return std::nullopt;
+    }
+    if (is_col(b.Left()) && is_lit(b.Right())) {
+      col_e = b.Left().get();
+      literals.push_back(b.Right().get());
+    } else if (is_lit(b.Left()) && is_col(b.Right())) {
+      col_e = b.Right().get();
+      literals.push_back(b.Left().get());
+      op = FlipComparison(op);
+    } else {
+      return std::nullopt;
+    }
+  } else if (expr->Type() == TypeTag::kInExp) {
+    const auto& in = expr->AsInExpression();
+    if (!is_col(in.child_) || in.list_.empty()) {
+      return std::nullopt;
+    }
+    col_e = in.child_.get();
+    for (const Expression& item : in.list_) {
+      if (!is_lit(item)) {
+        return std::nullopt;
+      }
+      literals.push_back(item.get());
+    }
+  } else {
+    return std::nullopt;
+  }
+  const ColumnName& col = col_e->AsColumnValue().GetColumnName();
+  const std::optional<SargDomain> dom = SargDomainOfColumn(meta_of(col));
+  if (!dom) {
+    return std::nullopt;
+  }
+  std::vector<Value> points;
+  points.reserve(literals.size());
+  for (const ExpressionBase* lit : literals) {
+    const Value& v = lit->AsConstantValue().GetValue();
+    if (!SargLiteralInDomain(v, *dom)) {
+      return std::nullopt;
+    }
+    points.push_back(v);
+  }
+  std::optional<SargSet> set =
+      expr->Type() == TypeTag::kInExp
+          ? SargSet::FromPoints(*dom, points)
+          : SargSet::FromComparison(*dom, op, points.front());
+  if (!set) {
+    return std::nullopt;
+  }
+  return ColumnSargAtom{.column = col, .domain = *dom, .set = std::move(*set)};
+}
+
+namespace {
+
+// NOLINTNEXTLINE(misc-no-recursion)
+std::optional<ColumnSargAtom> ParseSargTree(const Expression& expr,
+                                            const SargColumnMetaFn& meta_of,
+                                            size_t* budget) {
+  if (!expr || *budget == 0) {
+    return std::nullopt;
+  }
+  if (expr->Type() == TypeTag::kBinaryExp) {
+    const auto& b = expr->AsBinaryExpression();
+    if (b.Op() == BO::kAnd || b.Op() == BO::kOr) {
+      auto l = ParseSargTree(b.Left(), meta_of, budget);
+      if (!l) {
+        return std::nullopt;
+      }
+      auto r = ParseSargTree(b.Right(), meta_of, budget);
+      if (!r || !(l->column == r->column) || !(l->domain == r->domain)) {
+        return std::nullopt;
+      }
+      l->set = b.Op() == BO::kAnd ? SargSet::Intersect(l->set, r->set)
+                                  : SargSet::Union(l->set, r->set);
+      return l;
+    }
+  }
+  --*budget;
+  return ParseColumnSargAtom(expr, meta_of);
+}
+
+}  // namespace
+
+std::optional<ColumnSargAtom> ParseColumnSargPredicate(
+    const Expression& expr, const SargColumnMetaFn& meta_of) {
+  size_t budget = 32;
+  return ParseSargTree(expr, meta_of, &budget);
 }
 
 }  // namespace tinylamb

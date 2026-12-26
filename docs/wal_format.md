@@ -45,17 +45,18 @@ full-page-image geometry requirement or full-page-image retention term.
 See [recovery invariants](recovery_invariants.md) and
 [page format](page_format.md).
 
-## Record version 11
+## Record version 12
 
-Only `LogRecord::kCurrentVersion = 11` is accepted (v11 adds
-`kTableLayoutMeta` to persist per-table `layout_epoch` and
-`committed_mutations` across clean shutdown and crash recovery; v10 bumped the
-format for native temporal `ValueType` tags `kTimestamp=9`, `kDatetime=10`,
+Only `LogRecord::kCurrentVersion = 12` is accepted (v12 extends
+`kTableLayoutMeta` with an optional 8-byte big-endian `deleted_mutation_delta`
+in `redo_data`; v11 added `kTableLayoutMeta` to persist per-table `layout_epoch`
+and `committed_mutations` across clean shutdown and crash recovery; v10 bumped
+the format for native temporal `ValueType` tags `kTimestamp=9`, `kDatetime=10`,
 `kTime=11`, and `kInterval=12` in persisted row/catalog/key payloads; v9 added
 `kValueChunk` and `kValueSeal` for out-of-line BYTES/VARCHAR values; v8 added
-`kLsmPutBatch`). Versions 1–10 from earlier storage implementations are
+`kLsmPutBatch`). Versions 1–11 from earlier storage implementations are
 rejected, not transparently upgraded; an older binary fails its version check
-on a version-11 record instead of decoding it (ADR 0011: reload the database).
+on a version-12 record instead of decoding it (ADR 0011: reload the database).
 
 | Offset | Field | Bytes | Encoding |
 |---:|---|---:|---|
@@ -96,7 +97,7 @@ returns zero consumed bytes and is handled by recovery's tail policy.
 | `kLsmPutBatch` | tree ID, common key suffix, packed key prefixes |
 | `kValueChunk` | chunk number (stored in `page_id` field), 16-byte value ID, chunk payload |
 | `kValueSeal` | 16-byte value ID, 20-byte seal metadata |
-| `kTableLayoutMeta` | `first_pid` (8B BE), `layout_epoch` (8B BE), `mutation_delta` (8B BE), `meta_flags` (2B BE) |
+| `kTableLayoutMeta` | `first_pid` (8B BE), `layout_epoch` (8B BE), `mutation_delta` (8B BE), `meta_flags` (2B BE), `redo_data` (4B len + optional 8B BE non-zero `deleted_mutation_delta`) |
 
 `kLsmPutBatch` (type 17) stands for one `kLsmPut` with an empty new value and
 no old value (`lsm_had_prev` must be clear) per key, all carrying the record's
@@ -130,12 +131,13 @@ BYTES/VARCHAR payloads:
   uint32_t whole_crc32c}`; decoding rejects any key length other than 16 or
   body length other than 20).
 
-`kTableLayoutMeta` (type 20, fixed 56-byte record) is emitted at most once per
+`kTableLayoutMeta` (type 20, 60-byte record when `deleted_mutation_delta == 0`,
+68 bytes when non-zero) is emitted at most once per
 touched table immediately before `kCommit` inside `TransactionManager::PreCommit`
 (under `layout_commit_mu_`; exclusive for `kCreate`/`kResetMutations`/`kDrop`,
-shared for DML-only updates) so per-table `layout_epoch` and
-`committed_mutations` survive both normal shutdown and crash recovery without a
-checkpoint:
+shared for DML-only updates) so per-table `layout_epoch`,
+`committed_mutations`, and `committed_deleted_mutations` survive both normal
+shutdown and crash recovery without a checkpoint:
 
 - `first_pid` (`pid`, 8-byte big-endian): table head page ID (`0` and
   `UINT64_MAX` are rejected).
@@ -151,13 +153,17 @@ checkpoint:
   `kLayoutMetaCreate` (`8`, initializes a fresh entry for `first_pid`,
   replacing any stale entry on PID reuse). Unknown bits, `lsm_had_prev != 0`,
   or non-`kUnknown` `allocated_page_type` are rejected on decode.
+- `deleted_mutation_delta` (`redo_data`, length-prefixed): empty when `0`, or
+  8-byte big-endian non-zero `uint64_t` (`<= mutation_delta`; must be empty
+  when `kLayoutMetaDrop` is set). Other lengths, explicit zero, or values
+  exceeding `mutation_delta` are rejected on decode.
 
 `kTableLayoutMeta` is excluded from `Transaction::IsWalPayloadType` (applied
 directly at `PreCommit` after `CommitVersions` and
 `BumpMutatedTableLayoutGenerations`, so WAL re-read commit/abort scans never
 double-apply it). During recovery, `PageManager::ReplayCommittedRecord` applies
 only committed owners' records in LSN order and skips any record with
-`lsn <= entry.last_lsn` already captured in the v7 checkpoint snapshot (whose
+`lsn <= entry.last_lsn` already captured in the v8 checkpoint snapshot (whose
 capture in `CheckpointManager::WriteCheckpoint` briefly acquires
 `TransactionManager::AcquireLayoutCommitBarrier()` so no concurrent
 `PreCommit` is split between WAL append and in-memory apply).

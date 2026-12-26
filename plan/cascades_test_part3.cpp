@@ -11,6 +11,8 @@
 #include "plan/cascades_rules_internal.hpp"
 #include "plan/cascades_test.hpp"
 #include "plan/values_plan.hpp"
+#include "table/table.hpp"
+#include "table/table_statistics.hpp"
 #include "type/collation.hpp"
 
 namespace tinylamb::cascades {
@@ -2277,6 +2279,164 @@ TEST(CascadesTest,
   EXPECT_FALSE(fixture.HasPushedTopN(fixture.memo));
 }
 
+TEST(CascadesTest, TopNPushThroughJoinAcceptsSnapshotInclusionProof) {
+  TopNProvenJoinFixture fixture(/*fk=*/false, /*mark=*/false);
+  std::vector<std::string> asked;
+  normalize::RboOptions opts;
+  opts.snapshot_fk_proof =
+      [&](const std::string& child_rel, const std::string& child_col,
+          const std::string& parent_rel, const std::string& parent_col) {
+        asked.push_back(child_rel + "." + child_col + "->" + parent_rel + "." +
+                        parent_col);
+        return true;
+      };
+
+  const normalize::NormalizedMemoRoot norm =
+      RunRbo(fixture.memo, fixture.topn, opts);
+
+  EXPECT_TRUE(RboPassFired(norm, "push_limit_topn_through_join"));
+  EXPECT_TRUE(fixture.HasPushedTopN(fixture.memo));
+  EXPECT_NE(std::ranges::find(asked, "fact.dim_id->dim.id"), asked.end());
+}
+
+TEST(CascadesTest, TopNPushThroughJoinRejectsFailedSnapshotInclusionProof) {
+  TopNProvenJoinFixture fixture(/*fk=*/false, /*mark=*/false);
+  normalize::RboOptions opts;
+  opts.snapshot_fk_proof = [](const std::string&, const std::string&,
+                              const std::string&,
+                              const std::string&) { return false; };
+
+  const normalize::NormalizedMemoRoot norm =
+      RunRbo(fixture.memo, fixture.topn, opts);
+
+  EXPECT_FALSE(RboPassFired(norm, "push_limit_topn_through_join"));
+  EXPECT_FALSE(fixture.HasPushedTopN(fixture.memo));
+}
+
+TEST(CascadesTest, TransitiveEquiJoinClosureAddsOnlySameTypedMissingPairs) {
+  Column ci("s", ValueType::kVarChar);
+  ci.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const std::unordered_map<std::string, Schema> schemas = {
+      {"a", Schema("ta", {Column("x", ValueType::kInt64),
+                          Column("s", ValueType::kVarChar)})},
+      {"b", Schema("tb", {Column("y", ValueType::kInt64),
+                          Column("s", ValueType::kVarChar)})},
+      {"c", Schema("tc", {Column("z", ValueType::kInt64), ci})},
+      {"d", Schema("td", {Column("w", ValueType::kDouble)})}};
+  const auto eq = [](const char* l_rel, const char* l, const char* r_rel,
+                     const char* r) {
+    return BinaryExpressionExp(ColumnValueExp(ColumnName(l_rel, l)),
+                               BinaryOperation::kEquals,
+                               ColumnValueExp(ColumnName(r_rel, r)));
+  };
+
+  const std::vector<Expression> closed = normalize::TransitiveEquiJoinClosure(
+      {eq("a", "x", "b", "y"), eq("b", "y", "c", "z")}, schemas);
+  const std::vector<Expression> mixed_type =
+      normalize::TransitiveEquiJoinClosure(
+          {eq("a", "x", "b", "y"), eq("b", "y", "d", "w")}, schemas);
+  const std::vector<Expression> mixed_collation =
+      normalize::TransitiveEquiJoinClosure(
+          {eq("a", "s", "b", "s"), eq("b", "s", "c", "s")}, schemas);
+  const std::vector<Expression> already_closed =
+      normalize::TransitiveEquiJoinClosure(
+          {eq("a", "x", "b", "y"), eq("b", "y", "c", "z"),
+           eq("c", "z", "a", "x")},
+          schemas);
+
+  ASSERT_EQ(closed.size(), 1U);
+  EXPECT_EQ(closed[0]->ToString(), eq("a", "x", "c", "z")->ToString());
+  EXPECT_TRUE(mixed_type.empty());
+  EXPECT_TRUE(mixed_collation.empty());
+  EXPECT_TRUE(already_closed.empty());
+}
+
+TEST(CascadesTest,
+     MixedJoinEnumerationSplitsSafeConjunctsAroundUnsafeResidual) {
+  // (a JOIN b ON a.k = b.k) JOIN c ON b.k = c.k AND a.k = c.k
+  //                                 AND a.x + c.y > 3
+  // The INT64 addition may overflow, so it must never run on a x c pairs
+  // that b would have rejected. The two safe equalities still become binary
+  // edges, so {a, c} may join first; the residual keeps the whole {a, b, c}
+  // TES and lands only on the cut that completes the subtree.
+  const Schema a_schema(
+      "a", {Column("k", ValueType::kInt64), Column("x", ValueType::kInt64)});
+  const Schema b_schema("b", {Column("k", ValueType::kInt64)});
+  const Schema c_schema(
+      "c", {Column("k", ValueType::kInt64), Column("y", ValueType::kInt64)});
+  Memo memo;
+  memo.SetTableSchemas({{"a", a_schema}, {"b", b_schema}, {"c", c_schema}});
+  (void)memo.Build({"a", "b", "c"});
+  const auto scan = [&](const char* rel, const Schema& schema) {
+    const GroupId g = memo.EnsureGroup({rel});
+    memo.AddExpression(g, LogicalExpression{.operation = LogicalOperator::kScan,
+                                            .table = rel,
+                                            .output_schema = schema});
+    return g;
+  };
+  const GroupId ga = scan("a", a_schema);
+  const GroupId gb = scan("b", b_schema);
+  const GroupId gc = scan("c", c_schema);
+  const auto col_eq = [](const char* l, const char* r) {
+    return BinaryExpressionExp(ColumnValueExp(l), BinaryOperation::kEquals,
+                               ColumnValueExp(r));
+  };
+  const Expression residual = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp("a.x"), BinaryOperation::kAdd,
+                          ColumnValueExp("c.y")),
+      BinaryOperation::kGreaterThan, ConstantValueExp(Value(int64_t{3})));
+  const GroupId g_ab = memo.EnsureDerivedGroup({"a", "b"}, "ab_written");
+  memo.AddExpression(g_ab, memo.NewJoin(ga, gb, col_eq("a.k", "b.k")));
+  const GroupId g_top = memo.EnsureDerivedGroup({"a", "b", "c"}, "abc_written");
+  memo.AddExpression(
+      g_top, memo.NewJoin(g_ab, gc,
+                          CombineConjuncts({col_eq("b.k", "c.k"),
+                                            col_eq("a.k", "c.k"), residual})));
+  const std::string residual_text = residual->ToString();
+  const auto carries_residual = [&](const LogicalExpression& e) {
+    return e.predicate.has_value() &&
+           std::ranges::any_of(SplitConjuncts(*e.predicate),
+                               [&](const Expression& c) {
+                                 return c && c->ToString() == residual_text;
+                               });
+  };
+  const auto rel_set = [](const Group& g) {
+    return std::set<std::string>(g.relations.begin(), g.relations.end());
+  };
+  const std::set<std::string> ac{"a", "c"};
+  const std::set<std::string> b_only{"b"};
+
+  SearchEngine search(std::move(memo), RuleSet::Default());
+  search.ExploreForTest(g_top);
+
+  const Memo& out = search.GetMemo();
+  bool ac_first = false;
+  bool residual_on_every_ac_first_cut = true;
+  for (const LogicalExpression& e : out.Get(out.FindGroup(g_top)).expressions) {
+    if (e.operation != LogicalOperator::kJoin || e.children.size() != 2) {
+      continue;
+    }
+    const auto l = rel_set(out.Get(out.FindGroup(e.children[0])));
+    const auto r = rel_set(out.Get(out.FindGroup(e.children[1])));
+    if ((l == ac && r == b_only) || (l == b_only && r == ac)) {
+      ac_first = true;
+      residual_on_every_ac_first_cut &= carries_residual(e);
+    }
+  }
+  bool residual_below_root = false;
+  for (GroupId g = 0; g < out.GroupCount(); ++g) {
+    if (out.FindGroup(g) != g || out.Get(g).relations.size() >= 3) {
+      continue;
+    }
+    for (const LogicalExpression& e : out.Get(g).expressions) {
+      residual_below_root |= carries_residual(e);
+    }
+  }
+  EXPECT_TRUE(ac_first);
+  EXPECT_TRUE(residual_on_every_ac_first_cut);
+  EXPECT_FALSE(residual_below_root);
+}
+
 TEST(CascadesTest, InListToSemiJoinRejectsCaseInsensitiveColumn) {
   Column ci_col("s", ValueType::kVarChar);
   ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
@@ -2450,7 +2610,8 @@ TEST(CascadesTest, TopNPushThroughProvenKeepsJoinPredicatesSeparate) {
 }
 
 TEST(CascadesTest, TopNPushThroughProvenOneToOneJoinSkipsNonLocalKeys) {
-  // TopN keys spanning both sides cannot be evaluated on one side alone.
+  // TopN keys spanning both sides (with a non-unique leading fact key) cannot
+  // be evaluated on one side alone.
   TopNProvenJoinFixture fixture(/*fk=*/true, /*mark=*/false);
   Memo memo = std::move(fixture.memo);
   const GroupId join =
@@ -2470,7 +2631,8 @@ TEST(CascadesTest, TopNPushThroughProvenOneToOneJoinSkipsNonLocalKeys) {
           .operation = LogicalOperator::kTopN,
           .children = {join},
           .target_list = {
-              NamedExpression("", ColumnValueExp(ColumnName("fact", "id"))),
+              NamedExpression("",
+                              ColumnValueExp(ColumnName("fact", "payload"))),
               NamedExpression("", ColumnValueExp(ColumnName("dim", "val")))},
           .sort_ascending = {true, true},
           .sort_nulls_first = {std::nullopt, std::nullopt},
@@ -2494,6 +2656,39 @@ TEST(CascadesTest, TopNPushThroughProvenOneToOneJoinSkipsNonLocalKeys) {
     }
   }
   EXPECT_FALSE(pushed);
+
+  // When the leading key IS a unique PK (`fact.id`), simplify_sorts_and_limits
+  // soundly prunes redundant trailing `dim.val` and
+  // push_limit_topn_through_join pushes the resulting local TopN(fact.id).
+  TopNProvenJoinFixture pk_fixture(/*fk=*/true, /*mark=*/false);
+  Memo pk_memo = std::move(pk_fixture.memo);
+  const GroupId pk_join =
+      pk_memo.EnsureDerivedGroup({"fact", "dim"}, "inner_join_pk_wide");
+  pk_memo.AddExpression(
+      pk_join,
+      LogicalExpression{.operation = LogicalOperator::kJoin,
+                        .children = {pk_fixture.fact, pk_fixture.dim},
+                        .predicate = BinaryExpressionExp(
+                            ColumnValueExp(ColumnName("fact", "dim_id")),
+                            BinaryOperation::kEquals,
+                            ColumnValueExp(ColumnName("dim", "id")))});
+  const GroupId pk_topn =
+      pk_memo.EnsureDerivedGroup({"fact", "dim"}, "topn_pk_wide");
+  pk_memo.AddExpression(
+      pk_topn,
+      LogicalExpression{
+          .operation = LogicalOperator::kTopN,
+          .children = {pk_join},
+          .target_list = {
+              NamedExpression("", ColumnValueExp(ColumnName("fact", "id"))),
+              NamedExpression("", ColumnValueExp(ColumnName("dim", "val")))},
+          .sort_ascending = {true, true},
+          .sort_nulls_first = {std::nullopt, std::nullopt},
+          .limit_count = 5,
+          .limit_offset = 0});
+  const normalize::NormalizedMemoRoot pk_norm = RunRbo(pk_memo, pk_topn);
+  EXPECT_TRUE(RboPassFired(pk_norm, "simplify_sorts_and_limits"));
+  EXPECT_TRUE(RboPassFired(pk_norm, "push_limit_topn_through_join"));
 }
 
 TEST(CascadesTest, OrToUnionSplitsTwoBranchDisjunction) {
@@ -2629,6 +2824,102 @@ TEST(CascadesTest, OrToUnionSplitsMultiRelationDisjunction) {
                                                LogicalOperator::kUnionAll &&
                                            expression.children.size() == 2;
                                   }));
+}
+
+TEST(CascadesTest, OrToUnionFiresOnScanGroupWithFilterAndResidualConjunct) {
+  auto eq_const = [](const char* col, int64_t val) {
+    return BinaryExpressionExp(ColumnValueExp(ColumnName("t", col)),
+                               BinaryOperation::kEquals,
+                               ConstantValueExp(Value(val)));
+  };
+
+  {
+    Memo memo;
+    (void)memo.Build({"t"});
+    memo.SetTableSchemas(
+        {{"t", Schema("t", {Column("a", ValueType::kInt64),
+                            Column("b", ValueType::kInt64)})}});
+    const GroupId scan = memo.EnsureGroup({"t"});
+    ASSERT_TRUE(memo.MergeScanFilter(
+        scan, BinaryExpressionExp(eq_const("a", 1), BinaryOperation::kOr,
+                                  eq_const("b", 2))));
+
+    SearchEngine search(std::move(memo), RuleSet::Default());
+    search.ExploreForTest(scan);
+
+    EXPECT_TRUE(search.AppliedRuleNames().contains("or_to_union"));
+    bool found_union = false;
+    for (const LogicalExpression& expr :
+         search.GetMemo().Get(scan).expressions) {
+      if (expr.operation != LogicalOperator::kUnionAll ||
+          expr.children.size() != 2) {
+        continue;
+      }
+      found_union = true;
+      for (const GroupId branch : expr.children) {
+        const Group& bg = search.GetMemo().Get(branch);
+        EXPECT_TRUE(bg.tag.starts_with("or_union_branch:")) << bg.tag;
+        EXPECT_TRUE(bg.branch_local);
+        ASSERT_TRUE(bg.filter);
+        // Branch filters must stay index-sargable (no outer IS TRUE wrapper).
+        EXPECT_EQ(bg.filter->ToString().find("IS TRUE"), std::string::npos)
+            << bg.filter->ToString();
+        EXPECT_TRUE(std::ranges::any_of(bg.expressions, [](const auto& be) {
+          return be.operation == LogicalOperator::kScan;
+        }));
+      }
+    }
+    EXPECT_TRUE(found_union);
+  }
+
+  {
+    Memo memo;
+    const Expression j_tu = BinaryExpressionExp(
+        ColumnValueExp(ColumnName("t", "id")), BinaryOperation::kEquals,
+        ColumnValueExp(ColumnName("u", "id")));
+    const Expression j_uv = BinaryExpressionExp(
+        ColumnValueExp(ColumnName("u", "id")), BinaryOperation::kEquals,
+        ColumnValueExp(ColumnName("v", "id")));
+    const GroupId tuv =
+        memo.Build({"t", "u", "v"},
+                   {ConjunctInfo{.conjunct = j_tu, .relations = {"t", "u"}},
+                    ConjunctInfo{.conjunct = j_uv, .relations = {"u", "v"}}});
+    memo.SetTableSchemas(
+        {{"t", Schema("t", {Column("id", ValueType::kInt64),
+                            Column("a", ValueType::kInt64),
+                            Column("b", ValueType::kInt64),
+                            Column("c", ValueType::kInt64)})},
+         {"u", Schema("u", {Column("id", ValueType::kInt64)})},
+         {"v", Schema("v", {Column("id", ValueType::kInt64)})}});
+    const GroupId t_scan = memo.EnsureGroup({"t"});
+    ASSERT_TRUE(memo.MergeScanFilter(
+        t_scan, BinaryExpressionExp(
+                    eq_const("c", 3), BinaryOperation::kAnd,
+                    BinaryExpressionExp(eq_const("a", 1), BinaryOperation::kOr,
+                                        eq_const("b", 2)))));
+
+    SearchEngine search(std::move(memo), RuleSet::Default());
+    search.ExploreForTest(tuv);
+
+    EXPECT_TRUE(search.AppliedRuleNames().contains("or_to_union"));
+    EXPECT_TRUE(search.AppliedRuleNames().contains("join_enumeration"));
+    bool found_branch_with_residual = false;
+    for (const LogicalExpression& expr :
+         search.GetMemo().Get(t_scan).expressions) {
+      if (expr.operation != LogicalOperator::kUnionAll ||
+          expr.children.size() != 2) {
+        continue;
+      }
+      found_branch_with_residual = true;
+      for (const GroupId branch : expr.children) {
+        const Group& bg = search.GetMemo().Get(branch);
+        ASSERT_TRUE(bg.filter);
+        EXPECT_NE(bg.filter->ToString().find("t.c = 3"), std::string::npos)
+            << bg.filter->ToString();
+      }
+    }
+    EXPECT_TRUE(found_branch_with_residual);
+  }
 }
 
 TEST(CascadesTest, DistinctEagerOverJoinPushesDistinctBelowJoin) {
@@ -3576,6 +3867,248 @@ TEST(CascadesTest, UniqueSemiToInnerDeclinesMismatchedCollation) {
   search.ExploreForTest(semi);
 
   EXPECT_FALSE(search.AppliedRuleNames().contains("unique_semi_to_inner"));
+}
+
+TEST(CascadesTest,
+     UniqueSemiToInnerHandlesDifferentColumnNamesMultiRelLhsAndUniqueIndex) {
+  // 1. Typical FK=PK with different column names (`o.customer_id = c.id`).
+  {
+    Memo memo;
+    (void)memo.Build({"o", "c"});
+    memo.SetTableSchemas(
+        {{"o", Schema("o", {Column("order_id", ValueType::kInt64),
+                            Column("customer_id", ValueType::kInt64)})},
+         {"c", Schema("c", {Column("id", ValueType::kInt64,
+                                   Constraint(Constraint::kPrimaryKey)),
+                            Column("name", ValueType::kVarChar)})}});
+    const GroupId o = memo.EnsureGroup({"o"});
+    const GroupId c = memo.EnsureGroup({"c"});
+    const GroupId semi = memo.EnsureDerivedGroup({"o", "c"}, "semi_fk_pk");
+    ASSERT_TRUE(memo.AddExpression(
+        semi,
+        LogicalExpression{.operation = LogicalOperator::kSemiJoin,
+                          .children = {o, c},
+                          .predicate = BinaryExpressionExp(
+                              ColumnValueExp(ColumnName("o", "customer_id")),
+                              BinaryOperation::kEquals,
+                              ColumnValueExp(ColumnName("c", "id")))}));
+
+    SearchEngine search(std::move(memo), RuleSet::Default());
+    search.ExploreForTest(semi);
+
+    EXPECT_TRUE(search.AppliedRuleNames().contains("unique_semi_to_inner"));
+    const Memo& out = search.GetMemo();
+    const bool has_proj_inner = std::ranges::any_of(
+        out.Get(semi).expressions, [&](const LogicalExpression& ex) {
+          return ex.operation == LogicalOperator::kProjection &&
+                 ex.children.size() == 1 && ex.target_list.size() == 2 &&
+                 std::ranges::any_of(
+                     out.Get(ex.children[0]).expressions,
+                     [&](const LogicalExpression& ce) {
+                       return ce.operation == LogicalOperator::kJoin &&
+                              ce.children.size() == 2 && ce.children[0] == o &&
+                              ce.children[1] == c;
+                     });
+        });
+    EXPECT_TRUE(has_proj_inner);
+  }
+
+  // 2. Multi-rel LHS with extra AND conjunct and composite unique index on RHS.
+  {
+    Memo memo;
+    const Expression j_ol = BinaryExpressionExp(
+        ColumnValueExp(ColumnName("o", "id")), BinaryOperation::kEquals,
+        ColumnValueExp(ColumnName("l", "oid")));
+    (void)memo.Build({"o", "l", "ps"},
+                     {ConjunctInfo{.conjunct = j_ol, .relations = {"o", "l"}}});
+    const GroupId ol = memo.EnsureGroup({"l", "o"});
+    const GroupId ps = memo.EnsureGroup({"ps"});
+    memo.SetTableSchemas(
+        {{"o", Schema("o", {Column("id", ValueType::kInt64),
+                            Column("p_id", ValueType::kInt64)})},
+         {"l", Schema("l", {Column("oid", ValueType::kInt64),
+                            Column("s_id", ValueType::kInt64),
+                            Column("qty", ValueType::kInt64)})},
+         {"ps", Schema("ps", {Column("partkey", ValueType::kInt64),
+                              Column("suppkey", ValueType::kInt64),
+                              Column("avail", ValueType::kInt64)})}});
+    memo.SetTableUniqueKeys({{"ps", {{"partkey", "suppkey"}}}});
+
+    // Partial composite key (only partkey) must NOT fire.
+    const GroupId semi_partial =
+        memo.EnsureDerivedGroup({"l", "o", "ps"}, "semi_partial_uk");
+    ASSERT_TRUE(memo.AddExpression(
+        semi_partial,
+        LogicalExpression{.operation = LogicalOperator::kSemiJoin,
+                          .children = {ol, ps},
+                          .predicate = BinaryExpressionExp(
+                              ColumnValueExp(ColumnName("o", "p_id")),
+                              BinaryOperation::kEquals,
+                              ColumnValueExp(ColumnName("ps", "partkey")))}));
+    SearchEngine search_partial(memo, RuleSet::Default());
+    search_partial.ExploreForTest(semi_partial);
+    EXPECT_FALSE(
+        search_partial.AppliedRuleNames().contains("unique_semi_to_inner"));
+
+    // Full composite key + extra conjunct MUST fire.
+    const GroupId semi_full =
+        memo.EnsureDerivedGroup({"l", "o", "ps"}, "semi_full_uk");
+    const Expression pred_full = BinaryExpressionExp(
+        BinaryExpressionExp(
+            BinaryExpressionExp(ColumnValueExp(ColumnName("o", "p_id")),
+                                BinaryOperation::kEquals,
+                                ColumnValueExp(ColumnName("ps", "partkey"))),
+            BinaryOperation::kAnd,
+            BinaryExpressionExp(ColumnValueExp(ColumnName("l", "s_id")),
+                                BinaryOperation::kEquals,
+                                ColumnValueExp(ColumnName("ps", "suppkey")))),
+        BinaryOperation::kAnd,
+        BinaryExpressionExp(ColumnValueExp(ColumnName("l", "qty")),
+                            BinaryOperation::kLessThan,
+                            ColumnValueExp(ColumnName("ps", "avail"))));
+    ASSERT_TRUE(memo.AddExpression(
+        semi_full, LogicalExpression{.operation = LogicalOperator::kSemiJoin,
+                                     .children = {ol, ps},
+                                     .predicate = pred_full}));
+    SearchEngine search_full(std::move(memo), RuleSet::Default());
+    search_full.ExploreForTest(semi_full);
+    EXPECT_TRUE(
+        search_full.AppliedRuleNames().contains("unique_semi_to_inner"));
+  }
+
+  // 3. Row-duplicating RHS (`UNION ALL` over a PK table) must NOT fire.
+  {
+    Memo memo;
+    (void)memo.Build({"o", "c"});
+    memo.SetTableSchemas(
+        {{"o", Schema("o", {Column("customer_id", ValueType::kInt64)})},
+         {"c", Schema("c", {Column("id", ValueType::kInt64,
+                                   Constraint(Constraint::kPrimaryKey))})}});
+    const GroupId o = memo.EnsureGroup({"o"});
+    const GroupId c = memo.EnsureGroup({"c"});
+    const GroupId dup_c = memo.EnsureDerivedGroup({"c"}, "dup_c_union");
+    ASSERT_TRUE(memo.AddExpression(
+        dup_c, LogicalExpression{.operation = LogicalOperator::kUnionAll,
+                                 .children = {c, c}}));
+    const GroupId semi = memo.EnsureDerivedGroup({"o", "c"}, "semi_dup_rhs");
+    ASSERT_TRUE(memo.AddExpression(
+        semi,
+        LogicalExpression{.operation = LogicalOperator::kSemiJoin,
+                          .children = {o, dup_c},
+                          .predicate = BinaryExpressionExp(
+                              ColumnValueExp(ColumnName("o", "customer_id")),
+                              BinaryOperation::kEquals,
+                              ColumnValueExp(ColumnName("c", "id")))}));
+
+    SearchEngine search(std::move(memo), RuleSet::Default());
+    search.ExploreForTest(semi);
+    EXPECT_FALSE(search.AppliedRuleNames().contains("unique_semi_to_inner"));
+  }
+
+  // 4. Derived/unregistered LHS (`Values` / CTE) must validate LHS column
+  // type/collation from resolved `ls` and fail closed on DOUBLE, und:ci, or
+  // unknown columns.
+  {
+    // 4a. Unregistered DOUBLE LHS vs UNIQUE INT64 RHS must NOT fire.
+    Memo memo;
+    (void)memo.Build({"c", "drv"});
+    memo.SetTableSchemas(
+        {{"c", Schema("c", {Column("id", ValueType::kInt64,
+                                   Constraint(Constraint::kPrimaryKey))})}});
+    const GroupId c = memo.EnsureGroup({"c"});
+    const GroupId drv = memo.EnsureDerivedGroup({"drv"}, "drv_double");
+    ASSERT_TRUE(memo.AddExpression(
+        drv, LogicalExpression{
+                 .operation = LogicalOperator::kValues,
+                 .values = {Row({Value(1.0)})},
+                 .output_schema = Schema("", {Column(ColumnName("drv", "fk"),
+                                                     ValueType::kDouble)})}));
+    const GroupId semi =
+        memo.EnsureDerivedGroup({"c", "drv"}, "semi_drv_double");
+    ASSERT_TRUE(memo.AddExpression(
+        semi, LogicalExpression{.operation = LogicalOperator::kSemiJoin,
+                                .children = {drv, c},
+                                .predicate = BinaryExpressionExp(
+                                    ColumnValueExp(ColumnName("drv", "fk")),
+                                    BinaryOperation::kEquals,
+                                    ColumnValueExp(ColumnName("c", "id")))}));
+    SearchEngine search(std::move(memo), RuleSet::Default());
+    search.ExploreForTest(semi);
+    EXPECT_FALSE(search.AppliedRuleNames().contains("unique_semi_to_inner"));
+  }
+  {
+    // 4b. Unregistered VARCHAR COLLATE 'und:ci' LHS vs binary UNIQUE VARCHAR
+    // RHS must NOT fire.
+    Column ci_fk(ColumnName("drv", "k"), ValueType::kVarChar);
+    ci_fk.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+    Memo memo;
+    (void)memo.Build({"c", "drv"});
+    memo.SetTableSchemas(
+        {{"c", Schema("c", {Column("k", ValueType::kVarChar,
+                                   Constraint(Constraint::kPrimaryKey))})}});
+    const GroupId c = memo.EnsureGroup({"c"});
+    const GroupId drv = memo.EnsureDerivedGroup({"drv"}, "drv_ci");
+    ASSERT_TRUE(memo.AddExpression(
+        drv, LogicalExpression{.operation = LogicalOperator::kValues,
+                               .values = {Row({Value("a")})},
+                               .output_schema = Schema("", {ci_fk})}));
+    const GroupId semi = memo.EnsureDerivedGroup({"c", "drv"}, "semi_drv_ci");
+    ASSERT_TRUE(memo.AddExpression(
+        semi, LogicalExpression{.operation = LogicalOperator::kSemiJoin,
+                                .children = {drv, c},
+                                .predicate = BinaryExpressionExp(
+                                    ColumnValueExp(ColumnName("drv", "k")),
+                                    BinaryOperation::kEquals,
+                                    ColumnValueExp(ColumnName("c", "k")))}));
+    SearchEngine search(std::move(memo), RuleSet::Default());
+    search.ExploreForTest(semi);
+    EXPECT_FALSE(search.AppliedRuleNames().contains("unique_semi_to_inner"));
+  }
+  {
+    // 4c. Unregistered matching INT64 LHS vs UNIQUE INT64 RHS fires cleanly,
+    // while missing LHS column fails closed.
+    Memo memo;
+    (void)memo.Build({"c", "drv"});
+    memo.SetTableSchemas(
+        {{"c", Schema("c", {Column("id", ValueType::kInt64,
+                                   Constraint(Constraint::kPrimaryKey))})}});
+    const GroupId c = memo.EnsureGroup({"c"});
+    const GroupId drv = memo.EnsureDerivedGroup({"drv"}, "drv_i64");
+    ASSERT_TRUE(memo.AddExpression(
+        drv, LogicalExpression{
+                 .operation = LogicalOperator::kValues,
+                 .values = {Row({Value(int64_t{1})})},
+                 .output_schema = Schema("", {Column(ColumnName("drv", "fk"),
+                                                     ValueType::kInt64)})}));
+    const GroupId semi_ok =
+        memo.EnsureDerivedGroup({"c", "drv"}, "semi_drv_i64_ok");
+    ASSERT_TRUE(memo.AddExpression(
+        semi_ok,
+        LogicalExpression{.operation = LogicalOperator::kSemiJoin,
+                          .children = {drv, c},
+                          .predicate = BinaryExpressionExp(
+                              ColumnValueExp(ColumnName("drv", "fk")),
+                              BinaryOperation::kEquals,
+                              ColumnValueExp(ColumnName("c", "id")))}));
+    SearchEngine search_ok(memo, RuleSet::Default());
+    search_ok.ExploreForTest(semi_ok);
+    EXPECT_TRUE(search_ok.AppliedRuleNames().contains("unique_semi_to_inner"));
+
+    const GroupId semi_missing =
+        memo.EnsureDerivedGroup({"c", "drv"}, "semi_drv_missing_col");
+    ASSERT_TRUE(memo.AddExpression(
+        semi_missing,
+        LogicalExpression{.operation = LogicalOperator::kSemiJoin,
+                          .children = {drv, c},
+                          .predicate = BinaryExpressionExp(
+                              ColumnValueExp(ColumnName("drv", "ghost")),
+                              BinaryOperation::kEquals,
+                              ColumnValueExp(ColumnName("c", "id")))}));
+    SearchEngine search_missing(std::move(memo), RuleSet::Default());
+    search_missing.ExploreForTest(semi_missing);
+    EXPECT_FALSE(
+        search_missing.AppliedRuleNames().contains("unique_semi_to_inner"));
+  }
 }
 
 TEST(CascadesTest, EagerAggLeftOuterRightCountUsesCoalesceAndCrossKeys) {
@@ -4894,6 +5427,86 @@ TEST(CascadesTest, SearchEngineHonorsThreadCancelFlagAndMemoBillsMemory) {
     }
     EXPECT_EQ(pmb.QueryUsed(), before);
   }
+}
+
+TEST(CascadesTest,
+     PushProjectionThroughJoinSkipsRedundantSideProjectionWhenScanNarrowed) {
+  const Schema sa(
+      "a", {Column("k", ValueType::kInt64), Column("p1", ValueType::kInt64),
+            Column("p2", ValueType::kInt64), Column("p3", ValueType::kInt64)});
+  const Schema sb(
+      "b", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64),
+            Column("q1", ValueType::kInt64), Column("q2", ValueType::kInt64)});
+  auto ta = std::make_shared<Table>(sa, 1);
+  auto tb = std::make_shared<Table>(sb, 2);
+  auto sta = std::make_shared<TableStatistics>(sa);
+  sta->Assign(100,
+              {ColumnStats(), ColumnStats(), ColumnStats(), ColumnStats()});
+  auto stb = std::make_shared<TableStatistics>(sb);
+  stb->Assign(100,
+              {ColumnStats(), ColumnStats(), ColumnStats(), ColumnStats()});
+
+  auto run_with_scan_proj = [&](bool a_has_extra_filter_col) -> size_t {
+    const Expression eq = BinaryExpressionExp(
+        ColumnValueExp(ColumnName("a", "k")), BinaryOperation::kEquals,
+        ColumnValueExp(ColumnName("b", "k")));
+    Memo memo;
+    const GroupId jg = memo.Build(
+        {"a", "b"}, {ConjunctInfo{.conjunct = eq, .relations = {"a", "b"}}});
+    memo.SetTableSchemas({{"a", sa}, {"b", sb}});
+    const GroupId root = memo.EnsureDerivedGroup({"a", "b"}, "top_proj");
+    EXPECT_TRUE(memo.AddExpression(
+        root,
+        LogicalExpression{
+            .operation = LogicalOperator::kProjection,
+            .children = {jg},
+            .target_list = {NamedExpression("k", ColumnValueExp("a.k")),
+                            NamedExpression("v", ColumnValueExp("b.v"))}}));
+
+    RuleContext rc;
+    rc.tables = {{"a", ta}, {"b", tb}};
+    rc.statistics = {{"a", sta}, {"b", stb}};
+    rc.scan_projections["a"] = {NamedExpression(ColumnName("a", "k"))};
+    if (a_has_extra_filter_col) {
+      rc.scan_projections["a"].emplace_back(ColumnName("a", "p1"));
+    }
+    rc.scan_projections["b"] = {NamedExpression(ColumnName("b", "k")),
+                                NamedExpression(ColumnName("b", "v"))};
+
+    RuleSet rules;
+    for (const Rule& r : RuleSet::Default().Rules()) {
+      if (r.Name() == "push_projection_through_join") {
+        rules.Add(r);
+      }
+    }
+    SearchEngine eng(std::move(memo), rules);
+    auto stub_impl = [&](GroupId, const Memo&, const LogicalExpression& e,
+                         const std::vector<BestPlan>&,
+                         const PhysicalProperties&,
+                         const RuleContext&) -> std::vector<PlanAlternative> {
+      return {
+          PlanAlternative{.plan = std::make_shared<ValuesPlan>(
+                              Schema(e.table, {Column("k", ValueType::kInt64)}),
+                              std::vector<Row>{}),
+                          .local_cost = 1.0,
+                          .estimated_rows = 1.0}};
+    };
+    (void)eng.Optimize(root, PhysicalProperties{}, stub_impl, rc);
+
+    size_t side_groups = 0;
+    for (GroupId gid = 0; gid < eng.GetMemo().GroupCount(); ++gid) {
+      if (eng.GetMemo().Get(gid).tag.starts_with("join-project-side:")) {
+        ++side_groups;
+      }
+    }
+    return side_groups;
+  };
+
+  const size_t exact_narrow_groups = run_with_scan_proj(false);
+  const size_t extra_filter_col_groups = run_with_scan_proj(true);
+
+  EXPECT_EQ(exact_narrow_groups, 0U);
+  EXPECT_GT(extra_filter_col_groups, 0U);
 }
 
 }  // namespace tinylamb::cascades

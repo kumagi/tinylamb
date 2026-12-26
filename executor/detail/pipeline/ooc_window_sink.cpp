@@ -6671,6 +6671,7 @@ struct OocWindowSink::RankingTopKState {
 
   struct Entry {
     Row full_row;
+    uint32_t col_slot{0};
     uint64_t seq{0};
     size_t row_bytes{0};
     int64_t fast_i64{0};
@@ -6683,6 +6684,866 @@ struct OocWindowSink::RankingTopKState {
     // at `dense_boundary` carries the limit-th distinct key.
     size_t dense_boundary{kNoBoundary};
     size_t dense_compact_at{0};
+  };
+
+  struct ColumnBuf {
+    ValueType type{VT::kNull};
+    bool is_unsigned{false};
+    Collation collation{Collation::kNone};
+    DecimalLayout dec_layout{DecimalLayout::kNone};
+    uint8_t dec_precision{0};
+    uint8_t dec_scale{0};
+    size_t elem_bytes{0};
+    std::vector<uint8_t> is_null;
+    std::vector<int64_t> i64;
+    std::vector<double> f64;
+    std::vector<TimestampValue> ts;
+    std::vector<IntervalValue> iv;
+    std::vector<Numeric128> num;
+    std::vector<StringSlice> slices;
+  };
+
+  // Grant-billed, slot-reusable columnar buffer for RankingTopKState entries.
+  // Eliminates `TileView::RowAt()` on accepted candidates and emits `TileView`s
+  // directly from SoA columns during `FinalizeRankingTopK`.
+  struct ColumnStore {
+    std::vector<ColumnBuf> cols;
+    std::vector<uint32_t> free_slots;
+    StringArena str_arena;
+    uint32_t slot_count{0};
+    size_t fixed_row_bytes{0};
+    size_t live_str_bytes{0};
+    size_t arena_charged_bytes{0};
+    bool has_varlen{false};
+
+    bool InitFromSchema(const Schema& schema) {
+      cols.clear();
+      cols.reserve(schema.ColumnCount());
+      fixed_row_bytes = sizeof(Entry);
+      has_varlen = false;
+      for (size_t c = 0; c < schema.ColumnCount(); ++c) {
+        const Column& sc = schema.GetColumn(c);
+        ColumnBuf cb;
+        cb.type = sc.Type();
+        cb.is_unsigned = sc.IsUnsigned();
+        cb.collation = static_cast<Collation>(sc.GetCollation());
+        switch (cb.type) {
+          case VT::kNull:
+            cb.elem_bytes = 0;
+            break;
+          case VT::kInt64:
+          case VT::kDate:
+          case VT::kTime:
+            cb.elem_bytes = sizeof(int64_t);
+            break;
+          case VT::kDouble:
+            cb.elem_bytes = sizeof(double);
+            break;
+          case VT::kTimestamp:
+          case VT::kDatetime:
+            cb.elem_bytes = sizeof(TimestampValue);
+            break;
+          case VT::kInterval:
+            cb.elem_bytes = sizeof(IntervalValue);
+            break;
+          case VT::kVarChar:
+          case VT::kBytes:
+            if (sc.IsVector()) return false;
+            cb.elem_bytes = sizeof(StringSlice);
+            has_varlen = true;
+            break;
+          case VT::kNumeric: {
+            uint8_t s = 0;
+            const DecimalLayout dl = DeclaredDecimalLayout(sc, &s);
+            if (dl == DecimalLayout::kNone) return false;
+            cb.dec_layout = dl;
+            cb.dec_precision = sc.NumericPrecision();
+            cb.dec_scale = s;
+            cb.elem_bytes = sizeof(Numeric128);
+            break;
+          }
+          default:
+            return false;
+        }
+        fixed_row_bytes += 1 + cb.elem_bytes;
+        cols.push_back(std::move(cb));
+      }
+      return true;
+    }
+
+    [[nodiscard]] bool CanConsumeTile(const TileView& input) const noexcept {
+      if (input.ColumnCount() != cols.size()) return false;
+      const uint32_t pr_n = input.PhysicalSize();
+      for (size_t c = 0; c < cols.size(); ++c) {
+        const ColumnBuf& cb = cols[c];
+        const TileColumnView& cv = input.Col(c);
+        if (cv.phys_rows != pr_n || cv.is_heterogeneous ||
+            cv.encoding == TileEncoding::kRowRef || cv.has_mixed_collation ||
+            cv.is_json || cv.is_bool) {
+          return false;
+        }
+        if (cv.logical_type == VT::kNull ||
+            cv.phys_type.kind == PhysTypeKind::kNull) {
+          continue;
+        }
+        if (cv.logical_type != cb.type) return false;
+        switch (cb.type) {
+          case VT::kNull:
+            return false;
+          case VT::kInt64:
+            if (cv.IsUnsigned() != cb.is_unsigned ||
+                !tile_detail::IsIntLikePhysKind(cv.phys_type.kind)) {
+              return false;
+            }
+            break;
+          case VT::kDate:
+          case VT::kTime:
+            if (!tile_detail::IsIntLikePhysKind(cv.phys_type.kind)) {
+              return false;
+            }
+            break;
+          case VT::kDouble:
+            if (cv.phys_type.kind != PhysTypeKind::kF64) return false;
+            break;
+          case VT::kTimestamp:
+          case VT::kDatetime:
+            if (cv.phys_type.kind != PhysTypeKind::kTs128) return false;
+            break;
+          case VT::kInterval:
+            if (cv.phys_type.kind != PhysTypeKind::kInterval24) return false;
+            break;
+          case VT::kVarChar:
+          case VT::kBytes:
+            if (cv.phys_type.kind != PhysTypeKind::kSlice16 ||
+                cv.collation != cb.collation) {
+              return false;
+            }
+            break;
+          case VT::kNumeric:
+            if (cb.dec_layout == DecimalLayout::kDec64 &&
+                cv.phys_type.kind == PhysTypeKind::kDec64 &&
+                cv.phys_type.scale == cb.dec_scale) {
+              break;
+            }
+            if (cb.dec_layout == DecimalLayout::kDec128 &&
+                cv.phys_type.kind == PhysTypeKind::kDec128 &&
+                cv.phys_type.scale == cb.dec_scale) {
+              break;
+            }
+            return false;
+          default:
+            return false;
+        }
+      }
+      return true;
+    }
+
+    [[nodiscard]] size_t ChargedTotalBytes() const noexcept {
+      return (static_cast<size_t>(slot_count) * fixed_row_bytes) +
+             arena_charged_bytes;
+    }
+
+    [[nodiscard]] bool CanCompactArena() const noexcept {
+      return has_varlen && arena_charged_bytes > 65536 &&
+             arena_charged_bytes > (live_str_bytes * 4) + 65536;
+    }
+
+    void ReleaseSlot(uint32_t slot, size_t str_bytes) noexcept {
+      free_slots.push_back(slot);
+      live_str_bytes =
+          live_str_bytes > str_bytes ? (live_str_bytes - str_bytes) : 0;
+    }
+
+    void Clear() noexcept {
+      cols.clear();
+      std::vector<uint32_t>().swap(free_slots);
+      str_arena.Clear();
+      slot_count = 0;
+      live_str_bytes = 0;
+      arena_charged_bytes = 0;
+    }
+
+    StringSlice StoreSliceBytes(std::string_view sv) {
+      if (sv.size() <= StringSlice::kInlineLimit) {
+        return StringSlice::MakeInline(sv);
+      }
+      const char* ptr = str_arena.Store(sv);
+      return StringSlice::MakePointer(ptr, static_cast<uint32_t>(sv.size()));
+    }
+
+    bool WriteTileRow(const TileView& input, uint32_t phys_r,
+                      std::optional<uint32_t> reuse_slot, uint32_t* out_slot,
+                      size_t* out_str_bytes, size_t* buffered_bytes,
+                      size_t in_mem_budget,
+                      std::optional<QueryMemoryGrant::LocalBatchCache>* cache) {
+      const bool reusing = reuse_slot.has_value() || !free_slots.empty();
+      const size_t slot_delta = reusing ? 0 : fixed_row_bytes;
+      size_t str_delta = 0;
+      size_t entry_str_bytes = 0;
+      if (has_varlen && phys_r != kNullRowIndex) {
+        StringArena::AppendCursor cur = str_arena.Cursor();
+        for (size_t c = 0; c < cols.size(); ++c) {
+          const ColumnBuf& cb = cols[c];
+          if (cb.type != VT::kVarChar && cb.type != VT::kBytes) continue;
+          const TileColumnView& cv = input.Col(c);
+          if (cv.logical_type == VT::kNull ||
+              cv.phys_type.kind == PhysTypeKind::kNull ||
+              cv.IsNullPhysical(phys_r)) {
+            continue;
+          }
+          const uint32_t len =
+              tile_detail::ReadSlicePhysical(cv, phys_r).length;
+          if (len > StringSlice::kInlineLimit) {
+            entry_str_bytes += len;
+            str_delta = SaturatingAddSize(str_delta, cur.Consume(len));
+          }
+        }
+      }
+      const size_t total_delta = SaturatingAddSize(slot_delta, str_delta);
+      if (total_delta > 0 &&
+          (WillAddExceed(*buffered_bytes, total_delta, in_mem_budget) ||
+           (cache->has_value() && !(*cache)->Reserve(total_delta)))) {
+        return false;
+      }
+      uint32_t slot = 0;
+      bool append = false;
+      if (reuse_slot.has_value()) {
+        slot = *reuse_slot;
+      } else if (!free_slots.empty()) {
+        slot = free_slots.back();
+        free_slots.pop_back();
+      } else {
+        slot = slot_count++;
+        append = true;
+      }
+      for (size_t c = 0; c < cols.size(); ++c) {
+        ColumnBuf& cb = cols[c];
+        const TileColumnView& cv = input.Col(c);
+        const bool is_null = phys_r == kNullRowIndex ||
+                             cv.logical_type == VT::kNull ||
+                             cv.phys_type.kind == PhysTypeKind::kNull ||
+                             cv.IsNullPhysical(phys_r);
+        if (append) {
+          cb.is_null.push_back(is_null ? 1 : 0);
+          switch (cb.type) {
+            case VT::kNull:
+              break;
+            case VT::kInt64:
+            case VT::kDate:
+            case VT::kTime:
+              cb.i64.push_back(
+                  is_null ? 0 : tile_detail::ReadIntPhysical(cv, phys_r));
+              break;
+            case VT::kDouble:
+              cb.f64.push_back(
+                  is_null ? 0.0 : tile_detail::ReadDoublePhysical(cv, phys_r));
+              break;
+            case VT::kTimestamp:
+            case VT::kDatetime:
+              cb.ts.push_back(
+                  is_null ? TimestampValue{}
+                          : tile_detail::ReadTimestampPhysical(cv, phys_r));
+              break;
+            case VT::kInterval:
+              cb.iv.push_back(
+                  is_null ? IntervalValue{}
+                          : tile_detail::ReadIntervalPhysical(cv, phys_r));
+              break;
+            case VT::kNumeric:
+              cb.num.push_back(
+                  is_null ? Numeric128{}
+                          : tile_detail::ReadNumericPhysical(cv, phys_r));
+              break;
+            case VT::kVarChar:
+            case VT::kBytes:
+              cb.slices.push_back(
+                  is_null
+                      ? StringSlice{}
+                      : StoreSliceBytes(
+                            tile_detail::ReadSlicePhysical(cv, phys_r).View()));
+              break;
+            default:
+              break;
+          }
+        } else {
+          cb.is_null[slot] = is_null ? 1 : 0;
+          if (!is_null) {
+            switch (cb.type) {
+              case VT::kNull:
+                break;
+              case VT::kInt64:
+              case VT::kDate:
+              case VT::kTime:
+                cb.i64[slot] = tile_detail::ReadIntPhysical(cv, phys_r);
+                break;
+              case VT::kDouble:
+                cb.f64[slot] = tile_detail::ReadDoublePhysical(cv, phys_r);
+                break;
+              case VT::kTimestamp:
+              case VT::kDatetime:
+                cb.ts[slot] = tile_detail::ReadTimestampPhysical(cv, phys_r);
+                break;
+              case VT::kInterval:
+                cb.iv[slot] = tile_detail::ReadIntervalPhysical(cv, phys_r);
+                break;
+              case VT::kNumeric:
+                cb.num[slot] = tile_detail::ReadNumericPhysical(cv, phys_r);
+                break;
+              case VT::kVarChar:
+              case VT::kBytes:
+                cb.slices[slot] = StoreSliceBytes(
+                    tile_detail::ReadSlicePhysical(cv, phys_r).View());
+                break;
+              default:
+                break;
+            }
+          }
+        }
+      }
+      *buffered_bytes += total_delta;
+      arena_charged_bytes += str_delta;
+      live_str_bytes += entry_str_bytes;
+      *out_slot = slot;
+      *out_str_bytes = entry_str_bytes;
+      return true;
+    }
+
+    bool CopySlotFrom(const ColumnStore& src, uint32_t src_slot,
+                      uint32_t* out_slot, size_t* out_str_bytes,
+                      size_t* buffered_bytes, size_t in_mem_budget,
+                      std::optional<QueryMemoryGrant::LocalBatchCache>* cache) {
+      const bool reusing = !free_slots.empty();
+      const size_t slot_delta = reusing ? 0 : fixed_row_bytes;
+      size_t str_delta = 0;
+      size_t entry_str_bytes = 0;
+      if (has_varlen) {
+        StringArena::AppendCursor cur = str_arena.Cursor();
+        for (size_t c = 0; c < cols.size(); ++c) {
+          const ColumnBuf& sc = src.cols[c];
+          if ((sc.type != VT::kVarChar && sc.type != VT::kBytes) ||
+              sc.is_null[src_slot] != 0) {
+            continue;
+          }
+          const uint32_t len = sc.slices[src_slot].length;
+          if (len > StringSlice::kInlineLimit) {
+            entry_str_bytes += len;
+            str_delta = SaturatingAddSize(str_delta, cur.Consume(len));
+          }
+        }
+      }
+      const size_t total_delta = SaturatingAddSize(slot_delta, str_delta);
+      if (total_delta > 0 &&
+          (WillAddExceed(*buffered_bytes, total_delta, in_mem_budget) ||
+           (cache->has_value() && !(*cache)->Reserve(total_delta)))) {
+        return false;
+      }
+      uint32_t slot = 0;
+      bool append = false;
+      if (reusing) {
+        slot = free_slots.back();
+        free_slots.pop_back();
+      } else {
+        slot = slot_count++;
+        append = true;
+      }
+      for (size_t c = 0; c < cols.size(); ++c) {
+        ColumnBuf& dst_c = cols[c];
+        const ColumnBuf& src_c = src.cols[c];
+        const uint8_t nbit = src_c.is_null[src_slot];
+        if (append) {
+          dst_c.is_null.push_back(nbit);
+          switch (dst_c.type) {
+            case VT::kNull:
+              break;
+            case VT::kInt64:
+            case VT::kDate:
+            case VT::kTime:
+              dst_c.i64.push_back(src_c.i64[src_slot]);
+              break;
+            case VT::kDouble:
+              dst_c.f64.push_back(src_c.f64[src_slot]);
+              break;
+            case VT::kTimestamp:
+            case VT::kDatetime:
+              dst_c.ts.push_back(src_c.ts[src_slot]);
+              break;
+            case VT::kInterval:
+              dst_c.iv.push_back(src_c.iv[src_slot]);
+              break;
+            case VT::kNumeric:
+              dst_c.num.push_back(src_c.num[src_slot]);
+              break;
+            case VT::kVarChar:
+            case VT::kBytes:
+              dst_c.slices.push_back(
+                  nbit != 0 ? StringSlice{}
+                            : StoreSliceBytes(src_c.slices[src_slot].View()));
+              break;
+            default:
+              break;
+          }
+        } else {
+          dst_c.is_null[slot] = nbit;
+          if (nbit == 0) {
+            switch (dst_c.type) {
+              case VT::kNull:
+                break;
+              case VT::kInt64:
+              case VT::kDate:
+              case VT::kTime:
+                dst_c.i64[slot] = src_c.i64[src_slot];
+                break;
+              case VT::kDouble:
+                dst_c.f64[slot] = src_c.f64[src_slot];
+                break;
+              case VT::kTimestamp:
+              case VT::kDatetime:
+                dst_c.ts[slot] = src_c.ts[src_slot];
+                break;
+              case VT::kInterval:
+                dst_c.iv[slot] = src_c.iv[src_slot];
+                break;
+              case VT::kNumeric:
+                dst_c.num[slot] = src_c.num[src_slot];
+                break;
+              case VT::kVarChar:
+              case VT::kBytes:
+                dst_c.slices[slot] =
+                    StoreSliceBytes(src_c.slices[src_slot].View());
+                break;
+              default:
+                break;
+            }
+          }
+        }
+      }
+      *buffered_bytes += total_delta;
+      arena_charged_bytes += str_delta;
+      live_str_bytes += entry_str_bytes;
+      *out_slot = slot;
+      *out_str_bytes = entry_str_bytes;
+      return true;
+    }
+
+    [[nodiscard]] Value ReadValue(uint32_t slot, size_t c) const {
+      if (c >= cols.size()) return Value();
+      const ColumnBuf& cb = cols[c];
+      if (cb.is_null[slot] != 0) return Value();
+      switch (cb.type) {
+        case VT::kNull:
+          return Value();
+        case VT::kInt64: {
+          Value v(cb.i64[slot]);
+          if (cb.is_unsigned) v.SetUnsigned();
+          return v;
+        }
+        case VT::kDate:
+          return Value::DateFromDays(cb.i64[slot]);
+        case VT::kTime:
+          return Value::TimeFromNanos(cb.i64[slot]);
+        case VT::kDouble:
+          return Value(cb.f64[slot]);
+        case VT::kTimestamp:
+          return Value::Timestamp(cb.ts[slot]);
+        case VT::kDatetime:
+          return Value::Datetime(cb.ts[slot]);
+        case VT::kInterval:
+          return Value::Interval(cb.iv[slot]);
+        case VT::kNumeric:
+          return Value::Numeric(cb.num[slot]);
+        case VT::kVarChar: {
+          Value v(std::string(cb.slices[slot].View()));
+          if (cb.collation != Collation::kNone) {
+            v.SetCollation(static_cast<uint8_t>(cb.collation));
+          }
+          return v;
+        }
+        case VT::kBytes:
+          return Value::Bytes(cb.slices[slot].View());
+        default:
+          return Value();
+      }
+    }
+
+    [[nodiscard]] Row MaterializeInputRow(uint32_t slot) const {
+      std::vector<Value> vals;
+      vals.reserve(cols.size());
+      for (size_t c = 0; c < cols.size(); ++c) {
+        vals.push_back(ReadValue(slot, c));
+      }
+      return Row(std::move(vals));
+    }
+
+    [[nodiscard]] Row MaterializeKeyedRow(uint32_t slot, size_t base_cols,
+                                          uint64_t seq) const {
+      std::vector<Value> vals;
+      vals.reserve(base_cols + 1);
+      for (size_t c = 0; c < cols.size(); ++c) {
+        vals.push_back(ReadValue(slot, c));
+      }
+      vals.resize(base_cols);
+      vals.emplace_back(static_cast<int64_t>(seq));
+      return Row(std::move(vals));
+    }
+
+    [[nodiscard]] static int CompareRawDouble(double a, double b,
+                                              bool asc) noexcept {
+      const bool an = std::isnan(a);
+      const bool bn = std::isnan(b);
+      const int raw = (an || bn) ? ((an && bn) ? 0 : (an ? -1 : 1))
+                                 : ((a < b) ? -1 : (a > b ? 1 : 0));
+      return asc ? raw : -raw;
+    }
+
+    [[nodiscard]] static int CompareSlotsAcross(const ColumnStore& sa,
+                                                uint32_t slot_a,
+                                                const ColumnStore& sb,
+                                                uint32_t slot_b, size_t c,
+                                                const SortKeyOrder& ord) {
+      if (c >= sa.cols.size() || c >= sb.cols.size()) return 0;
+      const ColumnBuf& ca = sa.cols[c];
+      const ColumnBuf& cb = sb.cols[c];
+      const bool an = ca.is_null[slot_a] != 0;
+      const bool bn = cb.is_null[slot_b] != 0;
+      if (an || bn) {
+        if (an == bn) return 0;
+        return (an == ord.NullsFirst()) ? -1 : 1;
+      }
+      const bool asc = ord.Ascending();
+      switch (ca.type) {
+        case VT::kNull:
+          return 0;
+        case VT::kInt64:
+          if (ca.is_unsigned) {
+            const auto ua = static_cast<uint64_t>(ca.i64[slot_a]);
+            const auto ub = static_cast<uint64_t>(cb.i64[slot_b]);
+            const int raw = (ua < ub) ? -1 : (ua > ub ? 1 : 0);
+            return asc ? raw : -raw;
+          }
+          [[fallthrough]];
+        case VT::kDate:
+        case VT::kTime: {
+          const int64_t la = ca.i64[slot_a];
+          const int64_t rb = cb.i64[slot_b];
+          const int raw = (la < rb) ? -1 : (la > rb ? 1 : 0);
+          return asc ? raw : -raw;
+        }
+        case VT::kDouble:
+          return CompareRawDouble(ca.f64[slot_a], cb.f64[slot_b], asc);
+        case VT::kTimestamp:
+        case VT::kDatetime: {
+          const TimestampValue& ta = ca.ts[slot_a];
+          const TimestampValue& tb = cb.ts[slot_b];
+          const int raw =
+              (ta.seconds != tb.seconds)
+                  ? (ta.seconds < tb.seconds ? -1 : 1)
+                  : (ta.nanos < tb.nanos ? -1 : (ta.nanos > tb.nanos ? 1 : 0));
+          return asc ? raw : -raw;
+        }
+        case VT::kNumeric: {
+          const int raw = Numeric128::Compare(ca.num[slot_a], cb.num[slot_b]);
+          return asc ? raw : -raw;
+        }
+        case VT::kBytes: {
+          const int raw =
+              ca.slices[slot_a].View().compare(cb.slices[slot_b].View());
+          const int sgn = raw < 0 ? -1 : (raw > 0 ? 1 : 0);
+          return asc ? sgn : -sgn;
+        }
+        case VT::kVarChar:
+          if (ord.KeyCollation() == Collation::kNone &&
+              ca.collation == Collation::kNone &&
+              cb.collation == Collation::kNone && !HasComplianceEnumRanks()) {
+            const int raw =
+                ca.slices[slot_a].View().compare(cb.slices[slot_b].View());
+            const int sgn = raw < 0 ? -1 : (raw > 0 ? 1 : 0);
+            return asc ? sgn : -sgn;
+          }
+          return ord.Compare(sa.ReadValue(slot_a, c), sb.ReadValue(slot_b, c));
+        default:
+          return ord.Compare(sa.ReadValue(slot_a, c), sb.ReadValue(slot_b, c));
+      }
+    }
+
+    [[nodiscard]] int CompareTileCellToSlot(const TileColumnView& cv,
+                                            uint32_t phys_r, uint32_t rhs_slot,
+                                            size_t c,
+                                            const SortKeyOrder& ord) const {
+      const ColumnBuf& cb = cols[c];
+      const bool an = phys_r == kNullRowIndex || cv.logical_type == VT::kNull ||
+                      cv.phys_type.kind == PhysTypeKind::kNull ||
+                      cv.IsNullPhysical(phys_r);
+      const bool bn = cb.is_null[rhs_slot] != 0;
+      if (an || bn) {
+        if (an == bn) return 0;
+        return (an == ord.NullsFirst()) ? -1 : 1;
+      }
+      const bool asc = ord.Ascending();
+      switch (cb.type) {
+        case VT::kNull:
+          return 0;
+        case VT::kInt64:
+          if (cb.is_unsigned) {
+            const auto ua =
+                static_cast<uint64_t>(tile_detail::ReadIntPhysical(cv, phys_r));
+            const auto ub = static_cast<uint64_t>(cb.i64[rhs_slot]);
+            const int raw = (ua < ub) ? -1 : (ua > ub ? 1 : 0);
+            return asc ? raw : -raw;
+          }
+          [[fallthrough]];
+        case VT::kDate:
+        case VT::kTime: {
+          const int64_t la = tile_detail::ReadIntPhysical(cv, phys_r);
+          const int64_t rb = cb.i64[rhs_slot];
+          const int raw = (la < rb) ? -1 : (la > rb ? 1 : 0);
+          return asc ? raw : -raw;
+        }
+        case VT::kDouble:
+          return CompareRawDouble(tile_detail::ReadDoublePhysical(cv, phys_r),
+                                  cb.f64[rhs_slot], asc);
+        case VT::kTimestamp:
+        case VT::kDatetime: {
+          const TimestampValue ta =
+              tile_detail::ReadTimestampPhysical(cv, phys_r);
+          const TimestampValue& tb = cb.ts[rhs_slot];
+          const int raw =
+              (ta.seconds != tb.seconds)
+                  ? (ta.seconds < tb.seconds ? -1 : 1)
+                  : (ta.nanos < tb.nanos ? -1 : (ta.nanos > tb.nanos ? 1 : 0));
+          return asc ? raw : -raw;
+        }
+        case VT::kNumeric: {
+          const int raw = Numeric128::Compare(
+              tile_detail::ReadNumericPhysical(cv, phys_r), cb.num[rhs_slot]);
+          return asc ? raw : -raw;
+        }
+        case VT::kBytes: {
+          const int raw = tile_detail::ReadSlicePhysical(cv, phys_r)
+                              .View()
+                              .compare(cb.slices[rhs_slot].View());
+          const int sgn = raw < 0 ? -1 : (raw > 0 ? 1 : 0);
+          return asc ? sgn : -sgn;
+        }
+        case VT::kVarChar:
+          if (ord.KeyCollation() == Collation::kNone &&
+              cb.collation == Collation::kNone &&
+              cv.collation == Collation::kNone && !HasComplianceEnumRanks()) {
+            const int raw = tile_detail::ReadSlicePhysical(cv, phys_r)
+                                .View()
+                                .compare(cb.slices[rhs_slot].View());
+            const int sgn = raw < 0 ? -1 : (raw > 0 ? 1 : 0);
+            return asc ? sgn : -sgn;
+          }
+          return ord.Compare(cv.ValueAtPhysical(phys_r),
+                             ReadValue(rhs_slot, c));
+        default:
+          return ord.Compare(cv.ValueAtPhysical(phys_r),
+                             ReadValue(rhs_slot, c));
+      }
+    }
+
+    Status EmitPinnedTile(std::span<const uint32_t> slots,
+                          std::span<const int64_t> row_nums,
+                          std::span<const int64_t> ranks,
+                          std::span<const int64_t> dense_ranks,
+                          const SpecGroup& grp, size_t num_outputs,
+                          const Schema& output_schema, TileView* out) const {
+      out->Reset();
+      const auto count = static_cast<uint32_t>(slots.size());
+      if (count == 0) return Status::kSuccess;
+      size_t est = static_cast<size_t>(count) *
+                   std::max<size_t>(1, cols.size() + num_outputs) * 16;
+      if (has_varlen) {
+        for (size_t c = 0; c < cols.size(); ++c) {
+          const ColumnBuf& cb = cols[c];
+          if (cb.type != VT::kVarChar && cb.type != VT::kBytes) continue;
+          for (uint32_t i = 0; i < count; ++i) {
+            const uint32_t s = slots[i];
+            if (cb.is_null[s] == 0 &&
+                cb.slices[s].length > StringSlice::kInlineLimit) {
+              est = SaturatingAddSize(est, cb.slices[s].length);
+            }
+          }
+        }
+      }
+      const size_t init_slab = std::clamp<size_t>(
+          est, kTileAlignBytes, TileArena::kMaxGrowthSlabBytes);
+      TileArena owned(nullptr, TileArenaBilling::kExternallyAccounted,
+                      init_slab);
+      std::vector<TileColumnView> out_cols;
+      out_cols.reserve(cols.size() + num_outputs);
+      for (size_t c = 0; c < cols.size(); ++c) {
+        const ColumnBuf& cb = cols[c];
+        const Column& sc = output_schema.GetColumn(c);
+        TileColumnWriter::Options wopts;
+        wopts.collation = cb.collation;
+        wopts.precision =
+            cb.dec_precision != 0 ? cb.dec_precision : sc.NumericPrecision();
+        wopts.zero_null_bitmap = true;
+        const PhysType pt = PhysType::FromLogical(cb.type, cb.is_unsigned,
+                                                  cb.dec_layout, cb.dec_scale);
+        bool any_null = (cb.type == VT::kNull);
+        for (uint32_t i = 0; !any_null && i < count; ++i) {
+          any_null = (cb.is_null[slots[i]] != 0);
+        }
+        ASSIGN_OR_RETURN(TileColumnWriter, w,
+                         TileColumnWriter::BeginFlat(owned, cb.type, pt, count,
+                                                     any_null, wopts));
+        uint64_t* nbm = w.NullBitmap();
+        uint32_t null_cnt = 0;
+        switch (cb.type) {
+          case VT::kNull:
+            if (nbm != nullptr) {
+              tile_detail::SetNullBitRange(nbm, 0, count);
+            }
+            null_cnt = count;
+            break;
+          case VT::kInt64:
+          case VT::kDate:
+          case VT::kTime: {
+            auto* dst = w.DataAs<int64_t>();
+            for (uint32_t i = 0; i < count; ++i) {
+              const uint32_t s = slots[i];
+              if (cb.is_null[s] != 0) {
+                tile_detail::SetNullBit(nbm, i);
+                dst[i] = 0;
+                ++null_cnt;
+              } else {
+                dst[i] = cb.i64[s];
+              }
+            }
+            break;
+          }
+          case VT::kDouble: {
+            auto* dst = w.DataAs<double>();
+            for (uint32_t i = 0; i < count; ++i) {
+              const uint32_t s = slots[i];
+              if (cb.is_null[s] != 0) {
+                tile_detail::SetNullBit(nbm, i);
+                dst[i] = 0.0;
+                ++null_cnt;
+              } else {
+                dst[i] = cb.f64[s];
+              }
+            }
+            break;
+          }
+          case VT::kTimestamp:
+          case VT::kDatetime: {
+            auto* dst = w.DataAs<TimestampValue>();
+            for (uint32_t i = 0; i < count; ++i) {
+              const uint32_t s = slots[i];
+              if (cb.is_null[s] != 0) {
+                tile_detail::SetNullBit(nbm, i);
+                dst[i] = TimestampValue{};
+                ++null_cnt;
+              } else {
+                dst[i] = cb.ts[s];
+              }
+            }
+            break;
+          }
+          case VT::kInterval: {
+            auto* dst = w.DataAs<IntervalValue>();
+            for (uint32_t i = 0; i < count; ++i) {
+              const uint32_t s = slots[i];
+              if (cb.is_null[s] != 0) {
+                tile_detail::SetNullBit(nbm, i);
+                dst[i] = IntervalValue{};
+                ++null_cnt;
+              } else {
+                dst[i] = cb.iv[s];
+              }
+            }
+            break;
+          }
+          case VT::kNumeric: {
+            if (cb.dec_layout == DecimalLayout::kDec64) {
+              auto* dst = w.DataAs<int64_t>();
+              for (uint32_t i = 0; i < count; ++i) {
+                const uint32_t s = slots[i];
+                if (cb.is_null[s] != 0) {
+                  tile_detail::SetNullBit(nbm, i);
+                  dst[i] = 0;
+                  ++null_cnt;
+                } else {
+                  int64_t unscaled = 0;
+                  (void)FitsDecimal64(cb.num[s], &unscaled);
+                  dst[i] = unscaled;
+                }
+              }
+            } else {
+              auto* dst = w.DataAs<Decimal128Bits>();
+              for (uint32_t i = 0; i < count; ++i) {
+                const uint32_t s = slots[i];
+                if (cb.is_null[s] != 0) {
+                  tile_detail::SetNullBit(nbm, i);
+                  dst[i] = Decimal128Bits{};
+                  ++null_cnt;
+                } else {
+                  dst[i] = Decimal128Bits::FromNumeric(cb.num[s]);
+                }
+              }
+            }
+            break;
+          }
+          case VT::kVarChar:
+          case VT::kBytes: {
+            auto* dst = w.DataAs<StringSlice>();
+            for (uint32_t i = 0; i < count; ++i) {
+              const uint32_t s = slots[i];
+              if (cb.is_null[s] != 0) {
+                tile_detail::SetNullBit(nbm, i);
+                dst[i] = StringSlice{};
+                ++null_cnt;
+              } else {
+                const StringSlice& sl = cb.slices[s];
+                if (sl.IsInlined()) {
+                  dst[i] = sl;
+                } else {
+                  ASSIGN_OR_RETURN(StringSlice, copied,
+                                   owned.StoreSlice(sl.View()));
+                  dst[i] = copied;
+                }
+              }
+            }
+            break;
+          }
+          default:
+            break;
+        }
+        out_cols.push_back(w.Commit(count, null_cnt));
+      }
+      // Window ranking outputs (aligned to `output_idx`).
+      std::vector<const int64_t*> win_srcs(num_outputs, nullptr);
+      for (const CallSpec& cs : grp.calls) {
+        const std::string_view fn = cs.expr->function;
+        win_srcs[cs.output_idx] = fn == "ROW_NUMBER" ? row_nums.data()
+                                  : fn == "RANK"     ? ranks.data()
+                                                     : dense_ranks.data();
+      }
+      for (size_t o = 0; o < num_outputs; ++o) {
+        ASSIGN_OR_RETURN(
+            TileColumnWriter, w,
+            TileColumnWriter::BeginFlat(owned, VT::kInt64,
+                                        PhysType{.kind = PhysTypeKind::kI64},
+                                        count, /*may_have_nulls=*/false));
+        auto* dst = w.DataAs<int64_t>();
+        if (win_srcs[o] != nullptr) {
+          std::memcpy(dst, win_srcs[o],
+                      static_cast<size_t>(count) * sizeof(int64_t));
+        } else {
+          std::memset(dst, 0, static_cast<size_t>(count) * sizeof(int64_t));
+        }
+        out_cols.push_back(w.Commit(count, uint32_t{0}));
+      }
+      TileView tile;
+      tile.SetColumns(count, std::move(out_cols));
+      ASSIGN_OR_RETURN(BufferPin, pin, owned.FreezeToPin());
+      if (pin) tile.AddPin(std::move(pin));
+      *out = std::move(tile);
+      return Status::kSuccess;
+    }
   };
   static constexpr size_t kNoBoundary = std::numeric_limits<size_t>::max();
   size_t limit{0};
@@ -6710,6 +7571,115 @@ struct OocWindowSink::RankingTopKState {
   std::vector<PartHeap> part_heaps;
   std::vector<Value> part_key_scratch;
   size_t peak_kept_rows{0};
+  bool use_columnar{false};
+  ColumnStore store;
+
+  void CompactArenaIfNeeded(
+      size_t* buffered_bytes,
+      std::optional<QueryMemoryGrant::LocalBatchCache>* cache) {
+    if (!use_columnar || !store.CanCompactArena()) return;
+    StringArena fresh;
+    size_t fresh_bytes = 0;
+    StringArena::AppendCursor cur;
+    std::vector<std::pair<StringSlice*, StringSlice>> updates;
+    auto copy_heap = [&](PartHeap& ph) {
+      for (const Entry& e : ph.rows) {
+        const uint32_t s = e.col_slot;
+        for (size_t c = 0; c < store.cols.size(); ++c) {
+          ColumnBuf& cb = store.cols[c];
+          if ((cb.type != VT::kVarChar && cb.type != VT::kBytes) ||
+              cb.is_null[s] != 0 || cb.slices[s].IsInlined()) {
+            continue;
+          }
+          const std::string_view sv = cb.slices[s].View();
+          fresh_bytes = SaturatingAddSize(fresh_bytes, cur.Consume(sv.size()));
+          const char* ptr = fresh.Store(sv);
+          updates.emplace_back(
+              &cb.slices[s],
+              StringSlice::MakePointer(ptr, static_cast<uint32_t>(sv.size())));
+        }
+      }
+    };
+    const Status st = RunAllocSafe(
+        [&] {
+          if (unpartitioned) {
+            copy_heap(global_heap);
+          } else {
+            for (auto& ph : part_heaps) copy_heap(ph);
+          }
+        },
+        "ranking topk arena compact failed");
+    if (!st.ok() || fresh_bytes >= store.arena_charged_bytes) return;
+    for (const auto& [dst, slice] : updates) *dst = slice;
+    const size_t old_bytes = store.arena_charged_bytes;
+    store.str_arena = std::move(fresh);
+    store.arena_charged_bytes = fresh_bytes;
+    const size_t freed = old_bytes - fresh_bytes;
+    *buffered_bytes = *buffered_bytes > freed ? (*buffered_bytes - freed) : 0;
+    if (cache->has_value()) (*cache)->Release(freed);
+  }
+
+  void StampFastKey0FromSlot(Entry* e) const noexcept {
+    if (!fast_key0_slot.has_value() || *fast_key0_slot >= store.cols.size()) {
+      e->fast_kind = FastKey0Kind::kNone;
+      return;
+    }
+    const ColumnBuf& cb = store.cols[*fast_key0_slot];
+    const uint32_t s = e->col_slot;
+    if (cb.is_null[s] != 0) {
+      e->fast_kind = FastKey0Kind::kNull;
+    } else if (cb.type == VT::kInt64 && !cb.is_unsigned) {
+      e->fast_kind = FastKey0Kind::kInt64;
+      e->fast_i64 = cb.i64[s];
+    } else if (cb.type == VT::kDate) {
+      e->fast_kind = FastKey0Kind::kDate;
+      e->fast_i64 = cb.i64[s];
+    } else if (cb.type == VT::kTime) {
+      e->fast_kind = FastKey0Kind::kTime;
+      e->fast_i64 = cb.i64[s];
+    } else if (cb.type == VT::kDouble) {
+      e->fast_kind = FastKey0Kind::kDouble;
+      e->fast_f64 = cb.f64[s];
+    } else {
+      e->fast_kind = FastKey0Kind::kNone;
+    }
+  }
+
+  bool DemoteColumnarToRow(
+      size_t* buffered_bytes, size_t in_mem_budget,
+      std::optional<QueryMemoryGrant::LocalBatchCache>* cache) {
+    if (!use_columnar) return true;
+    const size_t old_charged = store.ChargedTotalBytes();
+    size_t new_charged = 0;
+    auto convert_heap = [&](PartHeap& ph) {
+      for (Entry& e : ph.rows) {
+        e.full_row = store.MaterializeKeyedRow(e.col_slot, base_cols, e.seq);
+        e.row_bytes =
+            EstimateRowMemoryBytes(e.full_row) + sizeof(Entry) - sizeof(Row);
+        new_charged = SaturatingAddSize(new_charged, e.row_bytes);
+      }
+    };
+    if (unpartitioned) {
+      convert_heap(global_heap);
+    } else {
+      for (auto& ph : part_heaps) convert_heap(ph);
+    }
+    if (new_charged > old_charged) {
+      const size_t delta = new_charged - old_charged;
+      if (WillAddExceed(*buffered_bytes, delta, in_mem_budget) ||
+          (cache->has_value() && !(*cache)->Reserve(delta))) {
+        return false;
+      }
+      *buffered_bytes += delta;
+    } else if (old_charged > new_charged) {
+      const size_t freed = old_charged - new_charged;
+      *buffered_bytes = *buffered_bytes > freed ? (*buffered_bytes - freed) : 0;
+      if (cache->has_value()) (*cache)->Release(freed);
+    }
+    store.Clear();
+    use_columnar = false;
+    return true;
+  }
 
   void StampFastKey0(Entry* e) const noexcept {
     if (!fast_key0_slot.has_value() || *fast_key0_slot >= e->full_row.Count()) {
@@ -6777,8 +7747,12 @@ struct OocWindowSink::RankingTopKState {
       }
       for (size_t t = start_t; t < order_specs.size(); ++t) {
         const slot_t slot = group->order_slots[t];
-        const int c = order_specs[t].Compare(KeyAt(a.full_row, slot),
-                                             KeyAt(b.full_row, slot));
+        const int c =
+            use_columnar ? ColumnStore::CompareSlotsAcross(store, a.col_slot,
+                                                           store, b.col_slot,
+                                                           slot, order_specs[t])
+                         : order_specs[t].Compare(KeyAt(a.full_row, slot),
+                                                  KeyAt(b.full_row, slot));
         if (c != 0) {
           return c < 0;
         }
@@ -6828,7 +7802,10 @@ struct OocWindowSink::RankingTopKState {
     return ForEachHeap([&](PartHeap& ph) -> Status {
       for (auto& e : ph.rows) {
         RETURN_IF_FAIL(ctx->CheckCancelled());
-        RETURN_IF_FAIL(dst->AddRow(std::move(e.full_row)));
+        Row row = use_columnar
+                      ? store.MaterializeKeyedRow(e.col_slot, base_cols, e.seq)
+                      : std::move(e.full_row);
+        RETURN_IF_FAIL(dst->AddRow(std::move(row)));
       }
       std::vector<Entry>().swap(ph.rows);
       return Status::kSuccess;
@@ -6853,12 +7830,18 @@ struct OocWindowSink::RankingTopKState {
     bool peer = false;
     if (full) {
       if (!with_ties) {
-        if (!entry_less(*cand, rows.front())) return true;
+        if (!entry_less(*cand, rows.front())) {
+          if (use_columnar) store.ReleaseSlot(cand->col_slot, cand->row_bytes);
+          return true;
+        }
       } else {
         // The first K entries form a max heap. The suffix holds every
         // additional peer of the root. A second copy of the boundary key
         // in the heap must occur at one of the root's children.
-        if (EntryPrecedes(rows.front(), *cand, false)) return true;
+        if (EntryPrecedes(rows.front(), *cand, false)) {
+          if (use_columnar) store.ReleaseSlot(cand->col_slot, cand->row_bytes);
+          return true;
+        }
         peer = !EntryPrecedes(*cand, rows.front(), false);
         keep_boundary =
             peer ||
@@ -6867,11 +7850,13 @@ struct OocWindowSink::RankingTopKState {
       }
     }
     if (!full || keep_boundary) {
-      if (WillAddExceed(*buffered_bytes, rb, in_mem_budget) ||
-          (cache->has_value() && !(*cache)->Reserve(rb))) {
-        return false;
+      if (!use_columnar) {
+        if (WillAddExceed(*buffered_bytes, rb, in_mem_budget) ||
+            (cache->has_value() && !(*cache)->Reserve(rb))) {
+          return false;
+        }
+        *buffered_bytes += rb;
       }
-      *buffered_bytes += rb;
       rows.push_back(std::move(*cand));
       if (!full) {
         std::push_heap(rows.begin(), rows.end(), entry_less);
@@ -6884,20 +7869,27 @@ struct OocWindowSink::RankingTopKState {
       ++peak_kept_rows;
       return true;
     }
-    size_t old_rb = rows.front().row_bytes;
-    for (size_t i = limit; i < rows.size(); ++i) old_rb += rows[i].row_bytes;
-    if (rb > old_rb) {
-      const size_t delta = rb - old_rb;
-      if (WillAddExceed(*buffered_bytes, delta, in_mem_budget) ||
-          (cache->has_value() && !(*cache)->Reserve(delta))) {
-        return false;
+    if (!use_columnar) {
+      size_t old_rb = rows.front().row_bytes;
+      for (size_t i = limit; i < rows.size(); ++i) old_rb += rows[i].row_bytes;
+      if (rb > old_rb) {
+        const size_t delta = rb - old_rb;
+        if (WillAddExceed(*buffered_bytes, delta, in_mem_budget) ||
+            (cache->has_value() && !(*cache)->Reserve(delta))) {
+          return false;
+        }
+        *buffered_bytes += delta;
+      } else if (old_rb > rb) {
+        const size_t delta = old_rb - rb;
+        *buffered_bytes = *buffered_bytes > delta ? *buffered_bytes - delta : 0;
+        if (cache->has_value()) {
+          (*cache)->Release(delta);
+        }
       }
-      *buffered_bytes += delta;
-    } else if (old_rb > rb) {
-      const size_t delta = old_rb - rb;
-      *buffered_bytes = *buffered_bytes > delta ? *buffered_bytes - delta : 0;
-      if (cache->has_value()) {
-        (*cache)->Release(delta);
+    } else {
+      store.ReleaseSlot(rows.front().col_slot, rows.front().row_bytes);
+      for (size_t i = limit; i < rows.size(); ++i) {
+        store.ReleaseSlot(rows[i].col_slot, rows[i].row_bytes);
       }
     }
     if (rows.size() > limit) {
@@ -6938,11 +7930,19 @@ struct OocWindowSink::RankingTopKState {
         ++groups;
       }
     }
-    size_t freed = 0;
-    for (size_t i = keep; i < rows.size(); ++i) freed += rows[i].row_bytes;
-    rows.erase(rows.begin() + static_cast<std::ptrdiff_t>(keep), rows.end());
-    *buffered_bytes = *buffered_bytes > freed ? *buffered_bytes - freed : 0;
-    if (freed > 0 && cache->has_value()) (*cache)->Release(freed);
+    if (use_columnar) {
+      for (size_t i = keep; i < rows.size(); ++i) {
+        store.ReleaseSlot(rows[i].col_slot, rows[i].row_bytes);
+      }
+      rows.erase(rows.begin() + static_cast<std::ptrdiff_t>(keep), rows.end());
+      CompactArenaIfNeeded(buffered_bytes, cache);
+    } else {
+      size_t freed = 0;
+      for (size_t i = keep; i < rows.size(); ++i) freed += rows[i].row_bytes;
+      rows.erase(rows.begin() + static_cast<std::ptrdiff_t>(keep), rows.end());
+      *buffered_bytes = *buffered_bytes > freed ? *buffered_bytes - freed : 0;
+      if (freed > 0 && cache->has_value()) (*cache)->Release(freed);
+    }
     ph->dense_boundary =
         (groups == limit && !rows.empty()) ? rows.size() - 1 : kNoBoundary;
     const size_t floor = limit > SIZE_MAX / 2 ? SIZE_MAX : limit * 2;
@@ -6956,14 +7956,17 @@ struct OocWindowSink::RankingTopKState {
                     std::optional<QueryMemoryGrant::LocalBatchCache>* cache) {
     if (const Entry* bound = RejectBound(*ph);
         bound != nullptr && EntryPrecedes(*bound, *cand, false)) {
+      if (use_columnar) store.ReleaseSlot(cand->col_slot, cand->row_bytes);
       return true;
     }
-    const size_t rb = cand->row_bytes;
-    if (WillAddExceed(*buffered_bytes, rb, in_mem_budget) ||
-        (cache->has_value() && !(*cache)->Reserve(rb))) {
-      return false;
+    if (!use_columnar) {
+      const size_t rb = cand->row_bytes;
+      if (WillAddExceed(*buffered_bytes, rb, in_mem_budget) ||
+          (cache->has_value() && !(*cache)->Reserve(rb))) {
+        return false;
+      }
+      *buffered_bytes += rb;
     }
-    *buffered_bytes += rb;
     ph->rows.push_back(std::move(*cand));
     ++peak_kept_rows;
     const size_t floor = limit > SIZE_MAX / 2 ? SIZE_MAX : limit * 2;
@@ -7037,6 +8040,37 @@ struct OocWindowSink::RankingTopKState {
     for (size_t i = 0; i < group->partition_by.size(); ++i) {
       part_key_scratch[i] = relational_detail::CanonicalDistinctValue(
           KeyAt(row, group->partition_slots[i]));
+    }
+    return LookupOrCreateGenericPart();
+  }
+
+  PartHeap* ResolvePartForStore(const ColumnStore& src, uint32_t slot,
+                                bool allow_dense_part) {
+    if (unpartitioned) {
+      return &global_heap;
+    }
+    if (single_int_part) {
+      const slot_t pslot = group->partition_slots[0];
+      if (pslot < src.cols.size()) {
+        const ColumnBuf& cb = src.cols[pslot];
+        if (cb.is_null[slot] != 0) {
+          return LookupOrCreateNullPart();
+        }
+        if (((cb.type == VT::kInt64 && !cb.is_unsigned) ||
+             cb.type == VT::kDate || cb.type == VT::kTime) &&
+            (int_part_type == VT::kNull || int_part_type == cb.type)) {
+          if (int_part_type == VT::kNull) {
+            int_part_type = cb.type;
+            int_part_unsigned = false;
+          }
+          return LookupOrCreateIntPart(cb.i64[slot], allow_dense_part);
+        }
+      }
+      DemoteSingleIntToGeneric();
+    }
+    for (size_t i = 0; i < group->partition_by.size(); ++i) {
+      part_key_scratch[i] = relational_detail::CanonicalDistinctValue(
+          src.ReadValue(slot, group->partition_slots[i]));
     }
     return LookupOrCreateGenericPart();
   }
@@ -7498,6 +8532,10 @@ Status OocWindowSink::Init(PipelineContext* ctx, size_t worker_count) {
     st->single_int_part = !st->unpartitioned &&
                           groups_[0].partition_by.size() == 1 &&
                           groups_[0].partition_slots[0] < st->input_width;
+    if (groups_[0].computed_keys.empty() &&
+        st->store.InitFromSchema(input_schema_)) {
+      st->use_columnar = true;
+    }
     return st;
   };
   if (ranking_limit_.has_value() && groups_.size() == 1 && !outputs_.empty()) {
@@ -7832,6 +8870,14 @@ Status OocWindowSink::ConsumeRankingTopKState(
                                    *runtime_spilled, worker_spilled);
   }
 
+  if (st->use_columnar && !st->store.CanConsumeTile(input)) {
+    if (!st->DemoteColumnarToRow(buffered_bytes, in_mem_budget, grant_cache)) {
+      RETURN_IF_FAIL(transition_to_ooc());
+      return AppendTileRangeToSorter(ctx, input_schema, base_cols, grp, input,
+                                     0, next_seq, seq_step, get_sorter(),
+                                     *runtime_spilled, worker_spilled);
+    }
+  }
   const uint32_t n = input.Size();
   const TileColumnView* fast_part_col = nullptr;
   const int64_t* fast_part_flat_i64 = nullptr;
@@ -7887,7 +8933,7 @@ Status OocWindowSink::ConsumeRankingTopKState(
     const TileColumnView& ocol = input.Col(oslot);
     if (ocol.phys_rows != input.PhysicalSize() || ocol.is_heterogeneous ||
         ocol.encoding == TileEncoding::kRowRef ||
-        ocol.logical_type == VT::kVarChar) {
+        (!st->use_columnar && ocol.logical_type == VT::kVarChar)) {
       chunk_fast_order_compare = false;
       break;
     }
@@ -7942,6 +8988,10 @@ Status OocWindowSink::ConsumeRankingTopKState(
                        rhs_entry.fast_f64);
       }
     }
+    if (st->use_columnar) {
+      return st->store.CompareTileCellToSlot(col, phys_r, rhs_entry.col_slot,
+                                             grp.order_slots[t_idx], ord);
+    }
     const Value& rhs = KeyAt(rhs_entry.full_row, grp.order_slots[t_idx]);
     if (lhs_null || rhs.IsNull()) {
       return cmp_null(rhs.IsNull());
@@ -7989,7 +9039,7 @@ Status OocWindowSink::ConsumeRankingTopKState(
                 : tile_detail::ReadIntPhysical(*fast_part_col, phys_r);
         ph = st->LookupOrCreateIntPart(pv, allow_dense_part);
       }
-    } else if (chunk_fast_order_compare) {
+    } else if (chunk_fast_order_compare || st->use_columnar) {
       // Direct slots can reject rows before copying the payload. Computed
       // keys are evaluated once below and reused for merging and spilling.
       for (size_t i = 0; i < grp.partition_slots.size(); ++i) {
@@ -8015,6 +9065,80 @@ Status OocWindowSink::ConsumeRankingTopKState(
       if (!keep) {
         continue;
       }
+    }
+
+    if (st->use_columnar) {
+      for (size_t t = 0; t < st->order_specs.size(); ++t) {
+        const slot_t oslot = grp.order_slots[t];
+        const auto& cb = st->store.cols[oslot];
+        if (cb.type == VT::kVarChar &&
+            (st->order_specs[t].KeyCollation() != Collation::kNone ||
+             cb.collation != Collation::kNone) &&
+            phys_r != kNullRowIndex &&
+            !input.Col(oslot).IsNullPhysical(phys_r)) {
+          RETURN_IF_FAIL(st->order_specs[t].Observe(
+              input.Col(oslot).ValueAtPhysical(phys_r)));
+        }
+      }
+      if (st->limit == 0) {
+        continue;
+      }
+      // If the heap is full without ties and `RejectBound` already accepted
+      // this row, overwrite the root slot in place (after popping the heap so
+      // `pop_heap` never inspects the overwritten slot).
+      const bool overwrite_root = chunk_fast_order_compare && !st->dense &&
+                                  !st->with_ties &&
+                                  ph->rows.size() >= st->limit;
+      std::optional<uint32_t> reuse_slot;
+      size_t evicted_str_bytes = 0;
+      auto entry_less = [st](const RankingTopKState::Entry& a,
+                             const RankingTopKState::Entry& b) {
+        return st->EntryPrecedes(a, b);
+      };
+      if (overwrite_root) {
+        reuse_slot = ph->rows.front().col_slot;
+        evicted_str_bytes = ph->rows.front().row_bytes;
+        std::pop_heap(ph->rows.begin(), ph->rows.end(), entry_less);
+      }
+      uint32_t slot = 0;
+      size_t str_bytes = 0;
+      bool stored =
+          st->store.WriteTileRow(input, phys_r, reuse_slot, &slot, &str_bytes,
+                                 buffered_bytes, in_mem_budget, grant_cache);
+      if (!stored && st->store.CanCompactArena()) {
+        st->CompactArenaIfNeeded(buffered_bytes, grant_cache);
+        stored =
+            st->store.WriteTileRow(input, phys_r, reuse_slot, &slot, &str_bytes,
+                                   buffered_bytes, in_mem_budget, grant_cache);
+      }
+      if (!stored) {
+        Row spill_row = input.RowAt(r);
+        RETURN_IF_FAIL(transition_to_ooc());
+        ExternalSorter* sorter = get_sorter();
+        RETURN_IF_FAIL(EncodeRowForGroup(ctx->txn, input_schema,
+                                         std::move(spill_row), base_cols, seq,
+                                         grp, sorter));
+        return AppendTileRangeToSorter(ctx, input_schema, base_cols, grp, input,
+                                       r + 1, next_seq, seq_step, sorter,
+                                       *runtime_spilled, worker_spilled);
+      }
+      RankingTopKState::Entry cand{
+          .col_slot = slot, .seq = seq, .row_bytes = str_bytes};
+      st->StampFastKey0FromSlot(&cand);
+      if (overwrite_root) {
+        st->store.live_str_bytes =
+            st->store.live_str_bytes > evicted_str_bytes
+                ? (st->store.live_str_bytes - evicted_str_bytes)
+                : 0;
+        ph->rows.back() = std::move(cand);
+        std::push_heap(ph->rows.begin(), ph->rows.end(), entry_less);
+        st->CompactArenaIfNeeded(buffered_bytes, grant_cache);
+      } else {
+        (void)st->TryPushCandidate(ph, &cand, buffered_bytes, in_mem_budget,
+                                   grant_cache);
+        st->CompactArenaIfNeeded(buffered_bytes, grant_cache);
+      }
+      continue;
     }
 
     Row full_row = input.RowAt(r);
@@ -8102,6 +9226,99 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::FinalizeRankingTopK(
   }
 
   const bool emit_tiles = (output_schema_.ColumnCount() == st->base_cols);
+  if (st->use_columnar && st->rank_only && emit_tiles) {
+    struct EmittedSlot {
+      uint32_t slot;
+      uint64_t seq;
+      int64_t rn;
+      int64_t rk;
+      int64_t dr;
+    };
+    std::vector<TileView> out_tiles;
+    out_tiles.reserve((total_rows + kDefaultVectorSize - 1) /
+                      kDefaultVectorSize);
+    std::vector<EmittedSlot> emitted;
+    emitted.reserve(preserve_input_order_
+                        ? total_rows
+                        : std::min(total_rows, kDefaultVectorSize));
+    std::vector<uint32_t> batch_slots;
+    std::vector<int64_t> batch_rn;
+    std::vector<int64_t> batch_rk;
+    std::vector<int64_t> batch_dr;
+    auto flush_emitted = [&]() -> Status {
+      if (emitted.empty()) return Status::kSuccess;
+      const size_t n_emit = emitted.size();
+      for (size_t base = 0; base < n_emit; base += kDefaultVectorSize) {
+        const size_t cnt = std::min(kDefaultVectorSize, n_emit - base);
+        batch_slots.resize(cnt);
+        batch_rn.resize(cnt);
+        batch_rk.resize(cnt);
+        batch_dr.resize(cnt);
+        for (size_t i = 0; i < cnt; ++i) {
+          batch_slots[i] = emitted[base + i].slot;
+          batch_rn[i] = emitted[base + i].rn;
+          batch_rk[i] = emitted[base + i].rk;
+          batch_dr[i] = emitted[base + i].dr;
+        }
+        TileView tile;
+        RETURN_IF_FAIL(st->store.EmitPinnedTile(
+            batch_slots, batch_rn, batch_rk, batch_dr, *st->group,
+            outputs_.size(), output_schema_, &tile));
+        out_tiles.push_back(std::move(tile));
+      }
+      emitted.clear();
+      return Status::kSuccess;
+    };
+    auto collect_part = [&](RankingTopKState::PartHeap& ph) -> Status {
+      if (ph.rows.empty()) return Status::kSuccess;
+      RETURN_IF_FAIL(ctx->CheckCancelled());
+      if (st->dense) {
+        st->CompactDense(&ph, &buffered_bytes_, &grant_cache_);
+      } else {
+        const size_t prefix = std::min(ph.rows.size(), st->limit);
+        std::sort(ph.rows.begin(), ph.rows.begin() + prefix, entry_less);
+      }
+      size_t rank = 0;
+      size_t dense_rank = 0;
+      for (size_t i = 0; i < ph.rows.size(); ++i) {
+        if ((i & 1023U) == 0) RETURN_IF_FAIL(ctx->CheckCancelled());
+        if (i == 0 || st->EntryPrecedes(ph.rows[i - 1], ph.rows[i], false)) {
+          rank = i + 1;
+          ++dense_rank;
+        }
+        emitted.push_back(EmittedSlot{.slot = ph.rows[i].col_slot,
+                                      .seq = ph.rows[i].seq,
+                                      .rn = static_cast<int64_t>(i + 1),
+                                      .rk = static_cast<int64_t>(rank),
+                                      .dr = static_cast<int64_t>(dense_rank)});
+        if (!preserve_input_order_ && emitted.size() == kDefaultVectorSize) {
+          RETURN_IF_FAIL(flush_emitted());
+        }
+      }
+      std::vector<RankingTopKState::Entry>().swap(ph.rows);
+      return Status::kSuccess;
+    };
+    if (st->unpartitioned) {
+      RETURN_IF_FAIL(collect_part(st->global_heap));
+    } else {
+      for (auto& ph : st->part_heaps) {
+        RETURN_IF_FAIL(collect_part(ph));
+      }
+    }
+    if (preserve_input_order_ && !emitted.empty()) {
+      std::sort(emitted.begin(), emitted.end(),
+                [](const EmittedSlot& a, const EmittedSlot& b) {
+                  return a.seq < b.seq;
+                });
+    }
+    RETURN_IF_FAIL(flush_emitted());
+    topk_state_.reset();
+    ranking_topk_active_ = false;
+    buffered_bytes_ = 0;
+    return std::make_shared<TileVectorSource>(
+        std::move(out_tiles), "WindowOutput", std::move(consumer_guard_),
+        std::move(grant_cache_));
+  }
   std::vector<TileView> out_tiles;
   std::vector<Row> tile_row_buf;
   if (emit_tiles && !preserve_input_order_) {
@@ -8169,21 +9386,27 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::FinalizeRankingTopK(
         ++dense_rank;
       }
       if (!st->rank_only) {
-        generic_rows.push_back(SequencedRow{
-            .seq = ph.rows[i].seq,
-            .row =
-                TrimToWidth(std::move(ph.rows[i].full_row), st->input_width)});
+        Row in_row =
+            st->use_columnar
+                ? st->store.MaterializeInputRow(ph.rows[i].col_slot)
+                : TrimToWidth(std::move(ph.rows[i].full_row), st->input_width);
+        generic_rows.push_back(
+            SequencedRow{.seq = ph.rows[i].seq, .row = std::move(in_row)});
         continue;
       }
+      Row out_row = st->use_columnar ? st->store.MaterializeKeyedRow(
+                                           ph.rows[i].col_slot, st->base_cols,
+                                           ph.rows[i].seq)
+                                     : std::move(ph.rows[i].full_row);
       for (const CallSpec& cs : st->group->calls) {
         const std::string_view fn = cs.expr->function;
         const size_t v = fn == "ROW_NUMBER" ? i + 1
                          : fn == "RANK"     ? rank
                                             : dense_rank;
-        ph.rows[i].full_row.values_[st->input_width + cs.output_idx] =
+        out_row.values_[st->input_width + cs.output_idx] =
             Value(static_cast<int64_t>(v));
       }
-      Row trimmed = TrimToWidth(std::move(ph.rows[i].full_row), st->base_cols);
+      Row trimmed = TrimToWidth(std::move(out_row), st->base_cols);
       if (preserve_input_order_) {
         seq_rows.push_back(
             SequencedRow{.seq = ph.rows[i].seq, .row = std::move(trimmed)});
@@ -8707,16 +9930,22 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
   // are released before the next stage starts pulling.
   using WindowColumns = TupleCollectionSource::WindowColumns;
   using OutBuffer = WindowColumns::Column;
+  const size_t mask_words = (n + 63U) / 64U;
+  const size_t mask_word_bytes = mask_words * sizeof(uint64_t);
   const size_t per_row =
       sizeof(const uint8_t*) + full_key_width + 2 * sizeof(uint32_t);
   if (n > UINT32_MAX || n > SIZE_MAX / per_row || !ctx ||
-      n > (SIZE_MAX - sizeof(OutBuffer)) / (sizeof(int64_t) + sizeof(uint8_t)))
+      n > (SIZE_MAX - sizeof(OutBuffer) - mask_word_bytes) / sizeof(int64_t))
     return std::shared_ptr<PipelineSource>{};
-  const size_t scratch_bytes = n * per_row;
   const size_t per_result =
-      sizeof(OutBuffer) + n * (sizeof(int64_t) + sizeof(uint8_t));
-  if (calls.size() > (SIZE_MAX - scratch_bytes) / per_result)
+      sizeof(OutBuffer) + n * sizeof(int64_t) + mask_word_bytes;
+  if (calls.size() > SIZE_MAX / std::max(per_result, mask_word_bytes + 1U))
     return std::shared_ptr<PipelineSource>{};
+  const size_t sorted_null_bytes = calls.size() * mask_word_bytes;
+  const size_t base_scratch_bytes = n * per_row;
+  if (base_scratch_bytes > SIZE_MAX - sorted_null_bytes)
+    return std::shared_ptr<PipelineSource>{};
+  const size_t scratch_bytes = base_scratch_bytes + sorted_null_bytes;
   const size_t result_bytes = calls.size() * per_result;
   QueryMemoryGrant::LocalBatchCache scratch(&ctx->grant, 0);
   WindowColumns window{QueryMemoryGrant::LocalBatchCache(&ctx->grant, 0), {}};
@@ -8894,6 +10123,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
 
   auto& out_bufs = window.columns;
   out_bufs.resize(calls.size());
+  std::vector<std::vector<uint64_t>> sorted_nulls(calls.size());
   for (size_t ci = 0; ci < calls.size(); ++ci) {
     out_bufs[ci].type = calls[ci].out_type;
     if (out_bufs[ci].type == ValueType::kDouble) {
@@ -8901,8 +10131,15 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
     } else {
       out_bufs[ci].ints.resize(n, 0);
     }
-    out_bufs[ci].nulls.resize(n, 1);
+    out_bufs[ci].nulls.resize(mask_words, 0);
+    sorted_nulls[ci].resize(mask_words, 0);
   }
+  auto bm_get = [](const uint64_t* bm, size_t i) noexcept {
+    return ((bm[i >> 6U] >> (i & 63U)) & 1ULL) != 0ULL;
+  };
+  auto bm_set = [](uint64_t* bm, size_t i) noexcept {
+    bm[i >> 6U] |= (uint64_t{1} << (i & 63U));
+  };
 
   const bool single = !part_key_width || same_partition(0, n - 1);
   const bool needs_varchar_tiebreak = any_varchar_key && needs_tiebreak != 0;
@@ -8918,9 +10155,34 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
   const bool need_part_mask = !single && n > 1 && part_key_width > 0;
   const bool need_peer_mask =
       needs_peer_boundary && n > 1 && full_key_width > part_key_width;
-  const size_t mask_bytes = (need_part_mask ? n : 0) + (need_peer_mask ? n : 0);
-  std::vector<uint8_t> part_boundary;
-  std::vector<uint8_t> peer_boundary;
+  const auto win_jit = platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT")
+                           ? std::optional<JitWindowStage>{}
+                           : JitWindowStage::Acquire();
+  const size_t mask_bytes = (need_part_mask ? mask_word_bytes : 0) +
+                            (need_peer_mask ? mask_word_bytes : 0);
+  std::vector<uint64_t> part_boundary;
+  std::vector<uint64_t> peer_boundary;
+  auto compute_bmask_cpp = [&](size_t cmp_w, uint64_t* dst) noexcept {
+    if (cmp_w == 0) {
+      dst[0] = 1ULL;
+      std::fill_n(dst + 1, mask_words - 1U, uint64_t{0});
+      return;
+    }
+    const uint8_t* prev =
+        norm_keys.data() + static_cast<size_t>(order[0]) * full_key_width;
+    for (size_t wb = 0; wb < n; wb += 64U) {
+      const size_t wlen = std::min<size_t>(64U, n - wb);
+      uint64_t w = (wb == 0U) ? 1ULL : 0ULL;
+      for (size_t b = (wb == 0U ? 1U : 0U); b < wlen; ++b) {
+        const uint8_t* cur =
+            norm_keys.data() +
+            static_cast<size_t>(order[wb + b]) * full_key_width;
+        if (std::memcmp(prev, cur, cmp_w) != 0) w |= (uint64_t{1} << b);
+        prev = cur;
+      }
+      dst[wb >> 6U] = w;
+    }
+  };
   size_t reserved_mask_bytes = 0;
   if (mask_bytes > 0 &&
       !WillAddExceed(buffered_bytes_, scratch_bytes + result_bytes + mask_bytes,
@@ -8928,38 +10190,45 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
       scratch.Reserve(mask_bytes)) {
     reserved_mask_bytes = mask_bytes;
     if (need_part_mask) {
-      RETURN_IF_FAIL(RunAllocSafe([&]() { part_boundary.resize(n); },
+      RETURN_IF_FAIL(RunAllocSafe([&]() { part_boundary.resize(mask_words); },
                                   "window partition boundary allocation failed",
                                   SC::kMemoryLimitExceeded));
-      ComputeIndexedKeyBoundaryMask(norm_keys.data(), order.data(), n,
-                                    full_key_width, part_key_width,
-                                    part_boundary.data());
+      if (win_jit) {
+        win_jit->ComputeBoundaryMask(norm_keys.data(), order.data(), n,
+                                     full_key_width, part_key_width,
+                                     part_boundary.data());
+      } else {
+        compute_bmask_cpp(part_key_width, part_boundary.data());
+      }
       if (needs_varchar_tiebreak) {
         for (size_t i = 1; i < n; ++i) {
           if ((i & 4095U) == 0) RETURN_IF_FAIL(ctx->CheckCancelled());
-          if (part_boundary[i] == 0 &&
+          if (!bm_get(part_boundary.data(), i) &&
               !varchar_range_equal(i - 1, i, 0, part_key_count)) {
-            part_boundary[i] = 1;
+            bm_set(part_boundary.data(), i);
           }
         }
       }
     }
     if (need_peer_mask) {
-      RETURN_IF_FAIL(RunAllocSafe([&]() { peer_boundary.resize(n); },
+      RETURN_IF_FAIL(RunAllocSafe([&]() { peer_boundary.resize(mask_words); },
                                   "window peer boundary allocation failed",
                                   SC::kMemoryLimitExceeded));
-      ComputeIndexedKeyBoundaryMask(norm_keys.data(), order.data(), n,
-                                    full_key_width, full_key_width,
-                                    peer_boundary.data());
+      if (win_jit) {
+        win_jit->ComputeBoundaryMask(norm_keys.data(), order.data(), n,
+                                     full_key_width, full_key_width,
+                                     peer_boundary.data());
+      } else {
+        compute_bmask_cpp(full_key_width, peer_boundary.data());
+      }
       if (needs_varchar_tiebreak) {
         const size_t k_lo = single ? part_key_count : 0;
         for (size_t i = 1; i < n; ++i) {
           if ((i & 4095U) == 0) RETURN_IF_FAIL(ctx->CheckCancelled());
-          if (peer_boundary[i] == 0) {
-            if (!part_boundary.empty() && part_boundary[i] != 0) {
-              peer_boundary[i] = 1;
-            } else if (!varchar_range_equal(i - 1, i, k_lo, key_specs.size())) {
-              peer_boundary[i] = 1;
+          if (!bm_get(peer_boundary.data(), i)) {
+            if ((!part_boundary.empty() && bm_get(part_boundary.data(), i)) ||
+                !varchar_range_equal(i - 1, i, k_lo, key_specs.size())) {
+              bm_set(peer_boundary.data(), i);
             }
           }
         }
@@ -8975,7 +10244,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
     if (i == 0) {
       return true;
     }
-    return !part_boundary.empty() ? part_boundary[i] != 0
+    return !part_boundary.empty() ? bm_get(part_boundary.data(), i)
                                   : !same_partition(i - 1, i);
   };
   auto is_peer_start = [&](size_t i) noexcept -> bool {
@@ -8985,7 +10254,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
     if (full_key_width == part_key_width) {
       return is_part_start(i);
     }
-    return !peer_boundary.empty() ? peer_boundary[i] != 0
+    return !peer_boundary.empty() ? bm_get(peer_boundary.data(), i)
                                   : !same_peer(i - 1, i);
   };
   // These calls depend only on sorted ordinals and peer boundaries. Calls
@@ -9013,6 +10282,70 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
       buffered_bytes_ + scratch_bytes + result_bytes + reserved_mask_bytes;
   const bool single_threaded_eval =
       workers <= 1 || (single && !split && !simple_frames);
+  auto or_null_word = [&](size_t ci, size_t wi, uint64_t bits) noexcept {
+    if (bits == 0ULL) return;
+    uint64_t& slot = sorted_nulls[ci][wi];
+    if (single_threaded_eval) {
+      slot |= bits;
+    } else {
+      std::atomic_ref<uint64_t>(slot).fetch_or(bits, std::memory_order_relaxed);
+    }
+  };
+  auto and_not_null_word = [&](size_t ci, size_t wi, uint64_t bits) noexcept {
+    if (bits == 0ULL) return;
+    uint64_t& slot = sorted_nulls[ci][wi];
+    if (single_threaded_eval) {
+      slot &= ~bits;
+    } else {
+      std::atomic_ref<uint64_t>(slot).fetch_and(~bits,
+                                                std::memory_order_relaxed);
+    }
+  };
+  auto mark_null_range = [&](size_t ci, size_t lo, size_t hi) noexcept {
+    size_t i = lo;
+    while (i < hi) {
+      const size_t wi = i >> 6U;
+      const unsigned off = static_cast<unsigned>(i & 63U);
+      const unsigned take =
+          static_cast<unsigned>(std::min<size_t>(64U - off, hi - i));
+      const uint64_t m =
+          (take == 64U ? ~uint64_t{0} : ((uint64_t{1} << take) - 1ULL)) << off;
+      or_null_word(ci, wi, m);
+      i += take;
+    }
+  };
+  auto clear_null_range = [&](size_t ci, size_t lo, size_t hi) noexcept {
+    size_t i = lo;
+    while (i < hi) {
+      const size_t wi = i >> 6U;
+      const unsigned off = static_cast<unsigned>(i & 63U);
+      const unsigned take =
+          static_cast<unsigned>(std::min<size_t>(64U - off, hi - i));
+      const uint64_t m =
+          (take == 64U ? ~uint64_t{0} : ((uint64_t{1} << take) - 1ULL)) << off;
+      and_not_null_word(ci, wi, m);
+      i += take;
+    }
+  };
+  auto set_chunk_nulls = [&](size_t ci, size_t pos, size_t len,
+                             const uint64_t* src) noexcept {
+    const size_t nw = (len + 63U) / 64U;
+    const unsigned shift = static_cast<unsigned>(pos & 63U);
+    const size_t base_w = pos >> 6U;
+    for (size_t k = 0; k < nw; ++k) {
+      uint64_t w = src[k];
+      const size_t rem = len - (k << 6U);
+      if (rem < 64U) w &= (uint64_t{1} << rem) - 1ULL;
+      if (w == 0ULL) continue;
+      if (shift == 0U) {
+        or_null_word(ci, base_w + k, w);
+      } else {
+        or_null_word(ci, base_w + k, w << shift);
+        const uint64_t hi_w = w >> (64U - shift);
+        if (hi_w != 0ULL) or_null_word(ci, base_w + k + 1U, hi_w);
+      }
+    }
+  };
   const size_t double_sum_calls = static_cast<size_t>(
       std::ranges::count_if(calls, [](const TupleWinCall& c) {
         return c.kind == TupleWinKind::kSumDouble ||
@@ -9152,18 +10485,18 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
         return Status::kSuccess;
     }
   };
-  auto emit_agg = [&](const TupleWinCall& call, OutBuffer& ob,
+  auto emit_agg = [&](size_t ci, const TupleWinCall& call, OutBuffer& ob,
                       const TupleCallAgg& acc, size_t lo,
                       size_t hi) noexcept -> bool {
     switch (call.kind) {
       case TupleWinKind::kCountCol:
         for (size_t j = lo; j < hi; ++j) {
           ob.ints[order[j]] = acc.cnt;
-          ob.nulls[order[j]] = 0;
         }
         return true;
       case TupleWinKind::kSumInt:
         if (!acc.has_val) {
+          mark_null_range(ci, lo, hi);
           return true;
         }
         if (acc.sum_i < std::numeric_limits<int64_t>::min() ||
@@ -9172,99 +10505,117 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
         }
         for (size_t j = lo; j < hi; ++j) {
           ob.ints[order[j]] = static_cast<int64_t>(acc.sum_i);
-          ob.nulls[order[j]] = 0;
         }
         return true;
       case TupleWinKind::kSumDouble:
         if (!acc.has_val) {
+          mark_null_range(ci, lo, hi);
           return true;
         }
-        for (size_t j = lo; j < hi; ++j) {
-          ob.dbls[order[j]] = acc.sum_d.Round();
-          ob.nulls[order[j]] = 0;
+        {
+          const double r = acc.sum_d.Round();
+          for (size_t j = lo; j < hi; ++j) {
+            ob.dbls[order[j]] = r;
+          }
         }
         return true;
       case TupleWinKind::kAvgInt: {
         if (acc.cnt == 0) {
+          mark_null_range(ci, lo, hi);
           return true;
         }
         const double avg =
             relational_detail::FinalizeInt128Avg(acc.sum_i, acc.cnt);
         for (size_t j = lo; j < hi; ++j) {
           ob.dbls[order[j]] = avg;
-          ob.nulls[order[j]] = 0;
         }
         return true;
       }
       case TupleWinKind::kAvgDouble:
         if (acc.cnt == 0) {
+          mark_null_range(ci, lo, hi);
           return true;
         }
-        for (size_t j = lo; j < hi; ++j) {
-          ob.dbls[order[j]] = acc.sum_d.Round() / static_cast<double>(acc.cnt);
-          ob.nulls[order[j]] = 0;
+        {
+          const double avg = acc.sum_d.Round() / static_cast<double>(acc.cnt);
+          for (size_t j = lo; j < hi; ++j) {
+            ob.dbls[order[j]] = avg;
+          }
         }
         return true;
       case TupleWinKind::kMinInt:
       case TupleWinKind::kMaxInt:
         if (!acc.has_val) {
+          mark_null_range(ci, lo, hi);
           return true;
         }
         for (size_t j = lo; j < hi; ++j) {
           ob.ints[order[j]] = acc.ext_i;
-          ob.nulls[order[j]] = 0;
         }
         return true;
       case TupleWinKind::kMinDouble:
       case TupleWinKind::kMaxDouble:
         if (!acc.has_val) {
+          mark_null_range(ci, lo, hi);
           return true;
         }
         for (size_t j = lo; j < hi; ++j) {
           ob.dbls[order[j]] = acc.ext_d;
-          ob.nulls[order[j]] = 0;
         }
         return true;
       default:
         return false;
     }
   };
-  auto emit_nav_range = [&](const TupleWinCall& call, OutBuffer& ob,
+  auto emit_nav_range = [&](size_t ci, const TupleWinCall& call, OutBuffer& ob,
                             size_t col_off, size_t base, size_t part_end,
                             size_t lo, size_t hi) -> Status {
     const bool is_lag = call.kind == TupleWinKind::kLag;
     const bool is_dbl = call.out_type == ValueType::kDouble;
-    for (size_t i = lo; i < hi; ++i) {
-      if ((i & 4095U) == 0) RETURN_IF_FAIL(ctx->CheckCancelled());
-      const bool has_src = is_lag ? (i - base >= call.nav_offset)
-                                  : (part_end - 1 - i >= call.nav_offset);
-      const uint32_t dst = order[i];
-      if (!has_src) {
-        if (!call.default_null) {
-          if (is_dbl) {
-            ob.dbls[dst] = call.default_dbl;
-          } else {
-            ob.ints[dst] = call.default_int;
-          }
-          ob.nulls[dst] = 0;
-        }
-        continue;
-      }
-      const size_t src = is_lag ? (i - call.nav_offset) : (i + call.nav_offset);
-      const uint8_t* rp = row_ptrs[order[src]];
-      if (ooc::TupleRowLayout::IsNullBit(rp, call.arg_col)) {
-        continue;
-      }
-      if (is_dbl) {
-        double v = 0.0;
-        std::memcpy(&v, rp + col_off, sizeof(double));
-        ob.dbls[dst] = v;
+    auto* out_bits = is_dbl ? reinterpret_cast<uint64_t*>(ob.dbls.data())
+                            : reinterpret_cast<uint64_t*>(ob.ints.data());
+    const uint64_t def_bits =
+        call.default_null ? uint64_t{0}
+                          : (is_dbl ? std::bit_cast<uint64_t>(call.default_dbl)
+                                    : static_cast<uint64_t>(call.default_int));
+    constexpr size_t kNavChunk = 4096;
+    std::array<uint64_t, kNavChunk / 64U> chunk_nulls;
+    for (size_t c = lo; c < hi; c += kNavChunk) {
+      RETURN_IF_FAIL(ctx->CheckCancelled());
+      const size_t c_end = std::min(c + kNavChunk, hi);
+      if (win_jit) {
+        win_jit->EvalNav(row_ptrs.data(), order.data(), col_off, call.arg_col,
+                         base, part_end, c, c_end, call.nav_offset, is_lag,
+                         def_bits, call.default_null, out_bits,
+                         chunk_nulls.data());
       } else {
-        int64_t v = 0;
-        std::memcpy(&v, rp + col_off, sizeof(int64_t));
-        ob.ints[dst] = v;
+        const size_t len = c_end - c;
+        for (size_t wb = 0; wb < len; wb += 64U) {
+          const size_t wlen = std::min<size_t>(64U, len - wb);
+          uint64_t w = 0;
+          for (size_t b = 0; b < wlen; ++b) {
+            const size_t i = c + wb + b;
+            const bool in_def = is_lag ? (i - base < call.nav_offset)
+                                       : (part_end - i <= call.nav_offset);
+            uint64_t bits = 0;
+            bool nl = false;
+            if (in_def) {
+              nl = call.default_null;
+              bits = nl ? 0ULL : def_bits;
+            } else {
+              const size_t si =
+                  is_lag ? (i - call.nav_offset) : (i + call.nav_offset);
+              const uint8_t* rp = row_ptrs[order[si]];
+              nl = ooc::TupleRowLayout::IsNullBit(rp, call.arg_col);
+              if (!nl) std::memcpy(&bits, rp + col_off, sizeof(bits));
+            }
+            out_bits[order[i]] = bits;
+            if (nl) w |= (uint64_t{1} << b);
+          }
+          chunk_nulls[wb >> 6U] = w;
+        }
       }
-      ob.nulls[dst] = 0;
+      set_chunk_nulls(ci, c, c_end - c, chunk_nulls.data());
     }
     return Status::kSuccess;
   };
@@ -9337,6 +10688,91 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
         ++p_end;
       }
       if (p_start == base) ++range.count;
+      const size_t pm = p_end - p_start;
+      const size_t p_words = (pm + 63U) / 64U;
+      size_t part_col_idx = SIZE_MAX;
+      bool part_col_has_vals = false;
+      bool part_col_has_null = false;
+      size_t part_col_bytes = 0;
+      std::vector<uint64_t> part_col_vals;
+      std::vector<uint64_t> part_col_nulls;
+      const ScopeExit release_part_col([&]() noexcept {
+        if (part_col_bytes > 0) worker_scratch.Release(part_col_bytes);
+      });
+      auto ensure_part_col = [&](size_t arg_col, size_t col_off,
+                                 bool need_vals) -> bool {
+        if (part_col_idx == arg_col && (!need_vals || part_col_has_vals)) {
+          return true;
+        }
+        const size_t need_b = (need_vals ? pm * sizeof(uint64_t) : size_t{0}) +
+                              p_words * sizeof(uint64_t);
+        if (part_col_bytes > 0) {
+          worker_scratch.Release(part_col_bytes);
+          part_col_bytes = 0;
+          part_col_idx = SIZE_MAX;
+          part_col_has_vals = false;
+        }
+        if (need_b > extra_budget_per_worker ||
+            !worker_scratch.Reserve(need_b)) {
+          return false;
+        }
+        const Status st = RunAllocSafe(
+            [&]() {
+              if (need_vals) part_col_vals.resize(pm);
+              part_col_nulls.resize(p_words);
+            },
+            "window columnar extract allocation failed",
+            SC::kMemoryLimitExceeded);
+        if (!st.ok()) {
+          worker_scratch.Release(need_b);
+          return false;
+        }
+        part_col_bytes = need_b;
+        bool any_null = false;
+        for (size_t wb = 0; wb < pm; wb += 64U) {
+          const size_t wlen = std::min<size_t>(64U, pm - wb);
+          uint64_t nw = 0;
+          for (size_t b = 0; b < wlen; ++b) {
+            const uint8_t* rp = row_ptrs[order[p_start + wb + b]];
+            if (ooc::TupleRowLayout::IsNullBit(rp, arg_col)) {
+              nw |= (uint64_t{1} << b);
+              if (need_vals) part_col_vals[wb + b] = 0;
+            } else if (need_vals) {
+              uint64_t v = 0;
+              std::memcpy(&v, rp + col_off, sizeof(v));
+              part_col_vals[wb + b] = v;
+            }
+          }
+          part_col_nulls[wb >> 6U] = nw;
+          any_null |= (nw != 0ULL);
+        }
+        part_col_idx = arg_col;
+        part_col_has_vals = need_vals;
+        part_col_has_null = any_null;
+        return true;
+      };
+      auto eval_rank_cpp = [&](WindowRankMode rmode, const uint64_t* pmask,
+                               size_t lo, size_t hi, bool first_pre,
+                               WindowRankState* rs, int64_t* dst) noexcept {
+        uint64_t rb = rs->base;
+        uint64_t rh = rs->head;
+        uint64_t rd = rs->dense;
+        for (size_t i = lo; i < hi; ++i) {
+          if (!(first_pre && i == lo) && pmask != nullptr && bm_get(pmask, i)) {
+            rh = i;
+            ++rd;
+          }
+          const uint64_t v = rmode == WindowRankMode::kRowNumber ? (i - rb + 1U)
+                             : rmode == WindowRankMode::kRank ? (rh - rb + 1U)
+                             : rmode == WindowRankMode::kDenseRank
+                                 ? rd
+                                 : rs->whole_val;
+          dst[order[i]] = static_cast<int64_t>(v);
+        }
+        rs->base = rb;
+        rs->head = rh;
+        rs->dense = rd;
+      };
 
       for (size_t ci = 0; ci < calls.size(); ++ci) {
         const TupleWinCall& call = calls[ci];
@@ -9347,7 +10783,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
                                    : 0;
         if (call.kind == TupleWinKind::kLag ||
             call.kind == TupleWinKind::kLead) {
-          RETURN_IF_FAIL(emit_nav_range(call, ob, col_off, base,
+          RETURN_IF_FAIL(emit_nav_range(ci, call, ob, col_off, base,
                                         single ? n : p_end, p_start, p_end));
           continue;
         }
@@ -9358,11 +10794,58 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
              call.frame != TupleFrameKind::kGroupsBounded &&
              call.frame != TupleFrameKind::kRangeUnboundedToCurrent)) {
           const bool whole = call.frame == TupleFrameKind::kWholePartition;
-          for (size_t i = p_start; i < p_end; ++i) {
-            if ((i & 4095U) == 0) RETURN_IF_FAIL(ctx->CheckCancelled());
-            ob.ints[order[i]] = static_cast<int64_t>(
-                (whole ? (single ? n : p_end) : i + 1) - base);
-            ob.nulls[order[i]] = 0;
+          const WindowRankMode rmode = whole ? WindowRankMode::kWholeCountStar
+                                             : WindowRankMode::kRowNumber;
+          WindowRankState rstate{
+              .base = static_cast<uint64_t>(base),
+              .head = static_cast<uint64_t>(base),
+              .dense = 1,
+              .whole_val = static_cast<uint64_t>((single ? n : p_end) - base)};
+          constexpr size_t kRankChunk = 4096;
+          for (size_t c = p_start; c < p_end; c += kRankChunk) {
+            RETURN_IF_FAIL(ctx->CheckCancelled());
+            const size_t c_end = std::min(c + kRankChunk, p_end);
+            if (win_jit) {
+              win_jit->EvalRank(rmode, order.data(), nullptr, nullptr, c, c_end,
+                                /*first_preinit=*/false, &rstate,
+                                ob.ints.data());
+            } else {
+              eval_rank_cpp(rmode, nullptr, c, c_end, false, &rstate,
+                            ob.ints.data());
+            }
+          }
+          continue;
+        }
+        if ((call.kind == TupleWinKind::kRank ||
+             call.kind == TupleWinKind::kDenseRank) &&
+            (full_key_width == part_key_width || !peer_boundary.empty())) {
+          const bool continuation =
+              single && p_start > 0 && !is_peer_start(p_start);
+          WindowRankState rstate{
+              .base = static_cast<uint64_t>(base),
+              .head = static_cast<uint64_t>(continuation ? range.preceding_start
+                                                         : p_start),
+              .dense =
+                  static_cast<uint64_t>(range.preceding_groups +
+                                        (continuation ? size_t{0} : size_t{1})),
+              .whole_val = 0};
+          const WindowRankMode rmode = call.kind == TupleWinKind::kRank
+                                           ? WindowRankMode::kRank
+                                           : WindowRankMode::kDenseRank;
+          const uint64_t* pmask =
+              full_key_width == part_key_width ? nullptr : peer_boundary.data();
+          constexpr size_t kRankChunk = 4096;
+          for (size_t c = p_start; c < p_end; c += kRankChunk) {
+            RETURN_IF_FAIL(ctx->CheckCancelled());
+            const size_t c_end = std::min(c + kRankChunk, p_end);
+            const bool first_pre = (c == p_start);
+            if (win_jit) {
+              win_jit->EvalRank(rmode, order.data(), nullptr, pmask, c, c_end,
+                                first_pre, &rstate, ob.ints.data());
+            } else {
+              eval_rank_cpp(rmode, pmask, c, c_end, first_pre, &rstate,
+                            ob.ints.data());
+            }
           }
           continue;
         }
@@ -9394,7 +10877,6 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
             for (size_t j = pos; j < peer_end; ++j) {
               if ((j & 4095U) == 0) RETURN_IF_FAIL(ctx->CheckCancelled());
               ob.ints[order[j]] = static_cast<int64_t>(value);
-              ob.nulls[order[j]] = 0;
             }
             pos = peer_end;
           }
@@ -9461,7 +10943,6 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
                         : peer_hi;
                 ob.ints[order[p_start + rel]] =
                     piece_row_count(lo, hi, first, after, rel, call.exclusion);
-                ob.nulls[order[p_start + rel]] = 0;
               }
               peer_lo = peer_hi;
               ++g;
@@ -9502,7 +10983,6 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
                                                                       : peer_hi;
               ob.ints[order[p_start + rel]] =
                   piece_row_count(lo, hi, first, after, rel, call.exclusion);
-              ob.nulls[order[p_start + rel]] = 0;
             }
           }
           continue;
@@ -9665,7 +11145,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
                 return fallback_if_oom(st);
               }
             }
-            return emit_agg(call, ob, acc, out_lo, out_hi);
+            return emit_agg(ci, call, ob, acc, out_lo, out_hi);
           };
 
           if (call.frame == TupleFrameKind::kGroupsBounded) {
@@ -9784,8 +11264,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
                 }
                 ++win_hi;
               }
-              if (!emit_agg(call, ob, hi == 0 ? empty_acc : acc, p_start + rel,
-                            p_start + rel + 1)) {
+              if (!emit_agg(ci, call, ob, hi == 0 ? empty_acc : acc,
+                            p_start + rel, p_start + rel + 1)) {
                 return false;
               }
             }
@@ -9804,16 +11284,275 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
                   return false;
                 }
               }
-              if (!emit_agg(call, ob, lo >= m ? empty_acc : acc, p_start + rel,
-                            p_start + rel + 1)) {
+              if (!emit_agg(ci, call, ob, lo >= m ? empty_acc : acc,
+                            p_start + rel, p_start + rel + 1)) {
                 return false;
               }
             }
           } else if (call.start_delta > call.end_delta) {
-            if (!emit_agg(call, ob, empty_acc, p_start, p_end)) {
+            if (!emit_agg(ci, call, ob, empty_acc, p_start, p_end)) {
               return false;
             }
           } else {
+            // F5/K6: Fixed ROWS invertible aggregates (`COUNT(col)`,
+            // `SUM(INT64)`, `AVG(INT64)`) use compiled O(1) circular-buffer
+            // add/sub in exact i128 (with O(1)-RAM fallback when span > 64K
+            // or tight budget). Non-invertible frames (`MIN`, `MAX`,
+            // `ExactF64Sum`, `AVG(DOUBLE)`) stay on the DABA two-stack queue.
+            const bool invertible = call.kind == TupleWinKind::kCountCol ||
+                                    call.kind == TupleWinKind::kSumInt ||
+                                    call.kind == TupleWinKind::kAvgInt;
+            bool handled_invertible = false;
+            if (invertible) {
+              const WindowFixedRowsKind fkind =
+                  call.kind == TupleWinKind::kCountCol
+                      ? WindowFixedRowsKind::kCountCol
+                      : (call.kind == TupleWinKind::kSumInt
+                             ? WindowFixedRowsKind::kSumInt
+                             : WindowFixedRowsKind::kAvgInt);
+              const bool need_vals = fkind != WindowFixedRowsKind::kCountCol;
+              auto* out_bits =
+                  call.kind == TupleWinKind::kAvgInt
+                      ? reinterpret_cast<uint64_t*>(ob.dbls.data())
+                      : reinterpret_cast<uint64_t*>(ob.ints.data());
+              constexpr size_t kRowsChunk = 4096;
+              WindowFixedRowsState fstate;
+              bool ok_inv = true;
+              bool ran_inv = false;
+              if (ensure_part_col(call.arg_col, col_off, need_vals)) {
+                ran_inv = true;
+                const uint64_t* cvals =
+                    need_vals ? part_col_vals.data() : nullptr;
+                const uint64_t* cnulls =
+                    part_col_has_null ? part_col_nulls.data() : nullptr;
+                std::array<uint64_t, kRowsChunk / 64U> chunk_nulls;
+                for (size_t r = 0; r < m; r += kRowsChunk) {
+                  RETURN_IF_FAIL(ctx->CheckCancelled());
+                  const size_t r_end = std::min(r + kRowsChunk, m);
+                  if (win_jit) {
+                    ok_inv = win_jit->EvalFixedRowsInvertible(
+                        fkind, cvals, cnulls, order.data() + p_start, m,
+                        call.start_delta, call.end_delta, r, r_end, &fstate,
+                        out_bits, chunk_nulls.data());
+                  } else {
+                    const int64_t lim = static_cast<int64_t>(m) + 1;
+                    const int64_t sd = std::clamp(call.start_delta, -lim, lim);
+                    const int64_t ed = std::clamp(call.end_delta, -lim, lim);
+                    size_t clo = static_cast<size_t>(fstate.win_lo);
+                    size_t chi = static_cast<size_t>(fstate.win_hi);
+                    int64_t cnt = fstate.cnt;
+                    platform::Int128 sum = static_cast<platform::Int128>(
+                        static_cast<platform::UInt128>(fstate.sum_lo) |
+                        (static_cast<platform::UInt128>(fstate.sum_hi) << 64U));
+                    const size_t len = r_end - r;
+                    for (size_t wb = 0; wb < len && ok_inv; wb += 64U) {
+                      const size_t wlen = std::min<size_t>(64U, len - wb);
+                      uint64_t nw = 0;
+                      for (size_t b = 0; b < wlen; ++b) {
+                        const size_t rel = r + wb + b;
+                        const size_t wlo = clamp_bound(rel, sd, m, 0);
+                        const size_t whi = clamp_bound(rel, ed, m, 1);
+                        uint64_t bits = 0;
+                        bool nl = need_vals;
+                        if (wlo < whi) {
+                          if (chi < wlo) {
+                            clo = chi = wlo;
+                            cnt = 0;
+                            sum = 0;
+                          }
+                          while (chi < whi) {
+                            if (cnulls == nullptr || !bm_get(cnulls, chi)) {
+                              ++cnt;
+                              if (need_vals)
+                                sum += static_cast<int64_t>(cvals[chi]);
+                            }
+                            ++chi;
+                          }
+                          while (clo < wlo) {
+                            if (cnulls == nullptr || !bm_get(cnulls, clo)) {
+                              --cnt;
+                              if (need_vals)
+                                sum -= static_cast<int64_t>(cvals[clo]);
+                            }
+                            ++clo;
+                          }
+                          nl = need_vals && cnt == 0;
+                          if (!need_vals) {
+                            bits = static_cast<uint64_t>(cnt);
+                          } else if (!nl) {
+                            if (fkind == WindowFixedRowsKind::kSumInt) {
+                              if (sum < INT64_MIN || sum > INT64_MAX) {
+                                ok_inv = false;
+                                break;
+                              }
+                              bits = static_cast<uint64_t>(
+                                  static_cast<int64_t>(sum));
+                            } else {
+                              if (sum < -(int64_t{1} << 53) ||
+                                  sum > (int64_t{1} << 53)) {
+                                ok_inv = false;
+                                break;
+                              }
+                              bits = std::bit_cast<uint64_t>(
+                                  static_cast<double>(
+                                      static_cast<int64_t>(sum)) /
+                                  static_cast<double>(cnt));
+                            }
+                          }
+                        }
+                        out_bits[order[p_start + rel]] = bits;
+                        if (nl) nw |= (uint64_t{1} << b);
+                      }
+                      chunk_nulls[wb >> 6U] = nw;
+                    }
+                    fstate.win_lo = clo;
+                    fstate.win_hi = chi;
+                    fstate.cnt = cnt;
+                    const auto us = static_cast<platform::UInt128>(sum);
+                    fstate.sum_lo = static_cast<uint64_t>(us);
+                    fstate.sum_hi = static_cast<uint64_t>(us >> 64U);
+                  }
+                  if (!ok_inv) break;
+                  set_chunk_nulls(ci, p_start + r, r_end - r,
+                                  chunk_nulls.data());
+                }
+              } else if (n <= extra_budget_per_worker &&
+                         worker_scratch.Reserve(n)) {
+                const ScopeExit rel_tn(
+                    [&]() noexcept { worker_scratch.Release(n); });
+                std::vector<uint8_t> tmp_nulls;
+                if (RunAllocSafe([&]() { tmp_nulls.assign(n, 1U); },
+                                 "window fixed-rows fallback nulls failed",
+                                 SC::kMemoryLimitExceeded)
+                        .ok()) {
+                  ran_inv = true;
+                  for (size_t r = 0; r < m; r += kRowsChunk) {
+                    RETURN_IF_FAIL(ctx->CheckCancelled());
+                    const size_t r_end = std::min(r + kRowsChunk, m);
+                    ok_inv = EvalWindowFixedRowsInvertibleTierC0(
+                        fkind, row_ptrs.data(), order.data(), p_start, m,
+                        col_off, call.arg_col, call.start_delta, call.end_delta,
+                        r, r_end, nullptr, 0, &fstate, out_bits,
+                        tmp_nulls.data());
+                    if (!ok_inv) break;
+                  }
+                  if (ok_inv) {
+                    for (size_t j = p_start; j < p_end; ++j) {
+                      if (tmp_nulls[order[j]] != 0U) {
+                        or_null_word(ci, j >> 6U, uint64_t{1} << (j & 63U));
+                      }
+                    }
+                  }
+                }
+              }
+              if (ran_inv && ok_inv) {
+                handled_invertible = true;
+              } else if (ran_inv && call.kind == TupleWinKind::kSumInt) {
+                return false;
+              } else if (ran_inv) {
+                clear_null_range(ci, p_start, p_end);
+              }
+            }
+            if (handled_invertible) {
+              continue;
+            }
+            const bool is_dbl_win = call.kind == TupleWinKind::kSumDouble ||
+                                    call.kind == TupleWinKind::kAvgDouble;
+            const bool is_ext_win = call.kind == TupleWinKind::kMinInt ||
+                                    call.kind == TupleWinKind::kMaxInt ||
+                                    call.kind == TupleWinKind::kMinDouble ||
+                                    call.kind == TupleWinKind::kMaxDouble;
+            if (win_jit && (is_dbl_win || is_ext_win) &&
+                ensure_part_col(call.arg_col, col_off, /*need_vals=*/true)) {
+              const platform::Int128 s128 =
+                  static_cast<platform::Int128>(call.end_delta) -
+                  call.start_delta + 1;
+              const size_t mlive =
+                  std::min<size_t>(m, s128 >= static_cast<platform::Int128>(m)
+                                          ? m
+                                          : static_cast<size_t>(s128) + 1);
+              const size_t db =
+                  mlive <= (SIZE_MAX / 2U) / sizeof(WindowRingSlot)
+                      ? 2U * mlive * sizeof(WindowRingSlot)
+                      : SIZE_MAX;
+              if (db <= extra_budget_per_worker - part_col_bytes &&
+                  worker_scratch.Reserve(db)) {
+                const ScopeExit rel_db(
+                    [&]() noexcept { worker_scratch.Release(db); });
+                std::vector<WindowRingSlot> front, back;
+                if (RunAllocSafe(
+                        [&]() {
+                          front.resize(mlive);
+                          back.resize(mlive);
+                        },
+                        "window jit DABA stack allocation failed",
+                        SC::kMemoryLimitExceeded)
+                        .ok()) {
+                  const bool is_dbl_out = call.out_type == ValueType::kDouble;
+                  auto* out_bits =
+                      is_dbl_out ? reinterpret_cast<uint64_t*>(ob.dbls.data())
+                                 : reinterpret_cast<uint64_t*>(ob.ints.data());
+                  const uint64_t* cvals = part_col_vals.data();
+                  const uint64_t* cnulls =
+                      part_col_has_null ? part_col_nulls.data() : nullptr;
+                  constexpr size_t kChunk = 4096;
+                  std::array<uint64_t, kChunk / 64U> cnull_out;
+                  bool ok_j = true;
+                  bool oom_j = false;
+                  if (is_dbl_win) {
+                    WindowDoubleState dst;
+                    for (size_t r = 0; r < m; r += kChunk) {
+                      RETURN_IF_FAIL(ctx->CheckCancelled());
+                      const size_t r_end = std::min(r + kChunk, m);
+                      ok_j = win_jit->EvalDoubleScan(
+                          WindowFrameMode::kRowsBounded,
+                          call.kind == TupleWinKind::kAvgDouble, cvals, cnulls,
+                          order.data() + p_start, nullptr, 0, m,
+                          call.start_delta, call.end_delta, r, r_end,
+                          front.data(), back.data(), &dst, out_bits,
+                          cnull_out.data(), &oom_j);
+                      if (!ok_j) break;
+                      set_chunk_nulls(ci, p_start + r, r_end - r,
+                                      cnull_out.data());
+                    }
+                    if (oom_j) return Status::kMemoryLimitExceeded;
+                    if (ok_j) continue;
+                    clear_null_range(ci, p_start, p_end);
+                  } else {
+                    const WindowExtremumKind ek =
+                        call.kind == TupleWinKind::kMinInt
+                            ? WindowExtremumKind::kMinInt
+                        : call.kind == TupleWinKind::kMaxInt
+                            ? WindowExtremumKind::kMaxInt
+                        : call.kind == TupleWinKind::kMinDouble
+                            ? WindowExtremumKind::kMinDouble
+                            : WindowExtremumKind::kMaxDouble;
+                    WindowDabaState est;
+                    for (size_t r = 0; r < m; r += kChunk) {
+                      RETURN_IF_FAIL(ctx->CheckCancelled());
+                      const size_t r_end = std::min(r + kChunk, m);
+                      ok_j = win_jit->EvalDabaExtremum(
+                          ek, WindowFrameMode::kRowsBounded, cvals, cnulls,
+                          order.data() + p_start, nullptr, 0, m,
+                          call.start_delta, call.end_delta, r, r_end,
+                          front.data(), back.data(), &est, out_bits,
+                          cnull_out.data());
+                      if (!ok_j) break;
+                      set_chunk_nulls(ci, p_start + r, r_end - r,
+                                      cnull_out.data());
+                    }
+                    if (ok_j) continue;
+                    return false;
+                  }
+                }
+              }
+            }
+            if (part_col_bytes > 0) {
+              worker_scratch.Release(part_col_bytes);
+              part_col_bytes = 0;
+              part_col_idx = SIZE_MAX;
+              part_col_has_vals = false;
+            }
             const platform::Int128 span128 =
                 static_cast<platform::Int128>(call.end_delta) -
                 call.start_delta + 1;
@@ -9864,7 +11603,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
               const size_t lo = clamp_bound(rel, call.start_delta, m, 0);
               const size_t hi = clamp_bound(rel, call.end_delta, m, 1);
               if (lo >= hi) {
-                if (!emit_agg(call, ob, empty_acc, p_start + rel,
+                if (!emit_agg(ci, call, ob, empty_acc, p_start + rel,
                               p_start + rel + 1)) {
                   return false;
                 }
@@ -9921,12 +11660,12 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
                 ++win_lo;
               }
               if (front_aggs.empty()) {
-                if (!emit_agg(call, ob, back_agg, p_start + rel,
+                if (!emit_agg(ci, call, ob, back_agg, p_start + rel,
                               p_start + rel + 1)) {
                   return false;
                 }
               } else if (!has_back) {
-                if (!emit_agg(call, ob, front_aggs.back(), p_start + rel,
+                if (!emit_agg(ci, call, ob, front_aggs.back(), p_start + rel,
                               p_start + rel + 1)) {
                   return false;
                 }
@@ -9940,7 +11679,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
                     !st.ok()) {
                   return fallback_if_oom(st);
                 }
-                if (!emit_agg(call, ob, combined, p_start + rel,
+                if (!emit_agg(ci, call, ob, combined, p_start + rel,
                               p_start + rel + 1)) {
                   return false;
                 }
@@ -9951,6 +11690,116 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
         }
 
         // Accumulator state for whole-partition and unbounded-preceding calls.
+        const bool is_dbl_win = call.kind == TupleWinKind::kSumDouble ||
+                                call.kind == TupleWinKind::kAvgDouble;
+        const bool is_ext_win = call.kind == TupleWinKind::kMinInt ||
+                                call.kind == TupleWinKind::kMaxInt ||
+                                call.kind == TupleWinKind::kMinDouble ||
+                                call.kind == TupleWinKind::kMaxDouble;
+        const bool all_peers = full_key_width == part_key_width;
+        const bool can_range_jit = all_peers || !peer_boundary.empty();
+        if (win_jit && (is_dbl_win || is_ext_win) &&
+            (call.frame != TupleFrameKind::kRangeUnboundedToCurrent ||
+             can_range_jit) &&
+            ensure_part_col(call.arg_col, col_off, /*need_vals=*/true)) {
+          const WindowFrameMode fm =
+              (call.frame == TupleFrameKind::kWholePartition ||
+               (call.frame == TupleFrameKind::kRangeUnboundedToCurrent &&
+                all_peers))
+                  ? WindowFrameMode::kWholePartition
+              : call.frame == TupleFrameKind::kRowsUnboundedToCurrent
+                  ? WindowFrameMode::kRowsUnbounded
+                  : WindowFrameMode::kRangeUnbounded;
+          const bool is_dbl_out = call.out_type == ValueType::kDouble;
+          auto* out_bits = is_dbl_out
+                               ? reinterpret_cast<uint64_t*>(ob.dbls.data())
+                               : reinterpret_cast<uint64_t*>(ob.ints.data());
+          const uint64_t* cvals = part_col_vals.data();
+          const uint64_t* cnulls =
+              part_col_has_null ? part_col_nulls.data() : nullptr;
+          const uint64_t* pmask = fm == WindowFrameMode::kRangeUnbounded
+                                      ? peer_boundary.data()
+                                      : nullptr;
+          constexpr size_t kChunk = 4096;
+          std::array<uint64_t, kChunk / 64U> cnull_out;
+          ExactF64Sum exact_acc;
+          WindowDoubleState dst;
+          dst.exact_sum = &exact_acc;
+          WindowDabaState est;
+          const WindowExtremumKind ek =
+              call.kind == TupleWinKind::kMinInt   ? WindowExtremumKind::kMinInt
+              : call.kind == TupleWinKind::kMaxInt ? WindowExtremumKind::kMaxInt
+              : call.kind == TupleWinKind::kMinDouble
+                  ? WindowExtremumKind::kMinDouble
+                  : WindowExtremumKind::kMaxDouble;
+          bool oom_j = false;
+          auto run_chunk = [&](size_t r0, size_t r1, uint64_t* obp,
+                               uint64_t* onp) noexcept -> bool {
+            return is_dbl_win
+                       ? win_jit->EvalDoubleScan(
+                             fm, call.kind == TupleWinKind::kAvgDouble, cvals,
+                             cnulls, order.data() + p_start, pmask, p_start, m,
+                             0, 0, r0, r1, nullptr, nullptr, &dst, obp, onp,
+                             &oom_j)
+                       : win_jit->EvalDabaExtremum(
+                             ek, fm, cvals, cnulls, order.data() + p_start,
+                             pmask, p_start, m, 0, 0, r0, r1, nullptr, nullptr,
+                             &est, obp, onp);
+          };
+          bool ok_j = true;
+          bool range_oversized_peer = false;
+          if (fm == WindowFrameMode::kWholePartition) {
+            if (m > kChunk) {
+              for (size_t r = 0; r < m && ok_j; r += kChunk) {
+                RETURN_IF_FAIL(ctx->CheckCancelled());
+                ok_j = run_chunk(r, std::min(r + kChunk, m), nullptr, nullptr);
+              }
+            }
+            for (size_t r = 0; r < m && ok_j; r += kChunk) {
+              RETURN_IF_FAIL(ctx->CheckCancelled());
+              const size_t r1 = std::min(r + kChunk, m);
+              ok_j = run_chunk(r, r1, out_bits, cnull_out.data());
+              if (ok_j)
+                set_chunk_nulls(ci, p_start + r, r1 - r, cnull_out.data());
+            }
+          } else if (fm == WindowFrameMode::kRowsUnbounded) {
+            for (size_t r = 0; r < m && ok_j; r += kChunk) {
+              RETURN_IF_FAIL(ctx->CheckCancelled());
+              const size_t r1 = std::min(r + kChunk, m);
+              ok_j = run_chunk(r, r1, out_bits, cnull_out.data());
+              if (ok_j)
+                set_chunk_nulls(ci, p_start + r, r1 - r, cnull_out.data());
+            }
+          } else {
+            // Peer-aligned chunks capped at `kChunk` (if a single peer group
+            // exceeds `kChunk`, fall back to the C++ scan below to avoid an
+            // unbilled temporary bitmap).
+            size_t r = 0;
+            while (r < m && ok_j) {
+              RETURN_IF_FAIL(ctx->CheckCancelled());
+              size_t r1 = std::min(r + kChunk, m);
+              if (r1 < m) {
+                size_t back_r = r1;
+                while (back_r > r && !is_peer_start(p_start + back_r)) --back_r;
+                if (back_r == r) {
+                  range_oversized_peer = true;
+                  break;
+                }
+                r1 = back_r;
+              }
+              ok_j = run_chunk(r, r1, out_bits, cnull_out.data());
+              if (ok_j)
+                set_chunk_nulls(ci, p_start + r, r1 - r, cnull_out.data());
+              r = r1;
+            }
+          }
+          if (oom_j) return Status::kMemoryLimitExceeded;
+          if (!range_oversized_peer) {
+            if (ok_j) continue;
+            return false;
+          }
+          clear_null_range(ci, p_start, p_end);
+        }
         TupleCallAgg acc;
         if (call.frame == TupleFrameKind::kWholePartition) {
           for (size_t i = p_start; i < p_end; ++i) {
@@ -9959,13 +11808,13 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
               return false;
             }
           }
-          if (!emit_agg(call, ob, acc, p_start, p_end)) {
+          if (!emit_agg(ci, call, ob, acc, p_start, p_end)) {
             return false;
           }
         } else if (call.frame == TupleFrameKind::kRowsUnboundedToCurrent) {
           for (size_t i = p_start; i < p_end; ++i) {
             ASSIGN_OR_RETURN(bool, ok, step_agg(call, col_off, i, &acc));
-            if (!ok || !emit_agg(call, ob, acc, i, i + 1)) {
+            if (!ok || !emit_agg(ci, call, ob, acc, i, i + 1)) {
               return false;
             }
           }
@@ -9982,7 +11831,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
                 return false;
               }
             }
-            if (!emit_agg(call, ob, acc, pos, peer_end)) {
+            if (!emit_agg(ci, call, ob, acc, pos, peer_end)) {
               return false;
             }
             pos = peer_end;
@@ -10166,7 +12015,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
                                        ? in_layout.OffsetAt(call.arg_col)
                                        : 0;
             RETURN_IF_FAIL(
-                emit_nav_range(call, ob, col_off, 0, n, ch.start, ch.end));
+                emit_nav_range(wi, call, ob, col_off, 0, n, ch.start, ch.end));
             continue;
           }
           if (call.kind == TupleWinKind::kRowNumber ||
@@ -10178,7 +12027,6 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
                 RETURN_IF_FAIL(ctx->CheckCancelled());
               }
               ob.ints[order[pos]] = static_cast<int64_t>(whole ? n : pos + 1);
-              ob.nulls[order[pos]] = 0;
             }
             continue;
           }
@@ -10205,14 +12053,13 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
                   RETURN_IF_FAIL(ctx->CheckCancelled());
                 }
                 ob.ints[order[j]] = static_cast<int64_t>(value);
-                ob.nulls[order[j]] = 0;
               }
               pos = peer_end;
             }
             continue;
           }
           if (call.frame == TupleFrameKind::kWholePartition) {
-            if (!emit_agg(call, ob, total_summary[wi], ch.start, ch.end)) {
+            if (!emit_agg(wi, call, ob, total_summary[wi], ch.start, ch.end)) {
               return false;
             }
             continue;
@@ -10227,7 +12074,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
                 RETURN_IF_FAIL(ctx->CheckCancelled());
               }
               ASSIGN_OR_RETURN(bool, ok, step_agg(call, col_off, pos, &acc));
-              if (!ok || !emit_agg(call, ob, acc, pos, pos + 1)) {
+              if (!ok || !emit_agg(wi, call, ob, acc, pos, pos + 1)) {
                 return false;
               }
             }
@@ -10247,7 +12094,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
                   return false;
                 }
               }
-              if (!emit_agg(call, ob, acc, pos, peer_end)) {
+              if (!emit_agg(wi, call, ob, acc, pos, peer_end)) {
                 return false;
               }
               pos = peer_end;
@@ -10337,6 +12184,19 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
   }
 
   RETURN_IF_FAIL(ctx->CheckCancelled());
+  for (size_t ci = 0; ci < calls.size(); ++ci) {
+    uint64_t* dst = out_bufs[ci].nulls.data();
+    const uint64_t* src = sorted_nulls[ci].data();
+    for (size_t wi = 0; wi < mask_words; ++wi) {
+      uint64_t w = src[wi];
+      while (w != 0ULL) {
+        const unsigned b = static_cast<unsigned>(std::countr_zero(w));
+        w &= w - 1ULL;
+        const size_t orig = order[(wi << 6U) + b];
+        dst[orig >> 6U] |= (uint64_t{1} << (orig & 63U));
+      }
+    }
+  }
   RecordPeakRows(*runtime_peak_resident_rows_, n);
   runtime_partitions_->store(part_count, std::memory_order_relaxed);
   auto input =
@@ -10568,13 +12428,126 @@ Status OocWindowSink::Combine(PipelineContext* ctx) {
         w.reset();
         continue;
       }
+      if (st->use_columnar && !w->topk_state->use_columnar) {
+        if (!st->DemoteColumnarToRow(&buffered_bytes_, in_mem_budget_,
+                                     &grant_cache_)) {
+          RETURN_IF_FAIL(TransitionTopKToOoc(ctx));
+          for (size_t rem_wi = wi; rem_wi < topk_workers_.size(); ++rem_wi) {
+            RETURN_IF_FAIL(drain_worker_into_sorter(topk_workers_[rem_wi].get(),
+                                                    stage0_sorter_.get()));
+            topk_workers_[rem_wi].reset();
+          }
+          topk_workers_.clear();
+          if (stage0_sorter_->Spilled()) {
+            runtime_spilled_->store(true, std::memory_order_relaxed);
+          }
+          parallel_topk_mode_ = false;
+          return Status::kSuccess;
+        }
+      }
+      RankingTopKState* src_st = w->topk_state.get();
       auto merge_part_heap = [&](RankingTopKState::PartHeap& src_ph,
                                  size_t remaining_start_wi) -> Status {
+        auto spill_remaining = [&](size_t from_ei, Row* extra_row) -> Status {
+          const size_t saved_base_cols = st->base_cols;
+          RETURN_IF_FAIL(TransitionTopKToOoc(ctx));
+          if (extra_row != nullptr) {
+            RETURN_IF_FAIL(stage0_sorter_->AddRow(std::move(*extra_row)));
+          }
+          for (size_t r_ei = from_ei; r_ei < src_ph.rows.size(); ++r_ei) {
+            RETURN_IF_FAIL(ctx->CheckCancelled());
+            Row r = src_st->use_columnar
+                        ? src_st->store.MaterializeKeyedRow(
+                              src_ph.rows[r_ei].col_slot, saved_base_cols,
+                              src_ph.rows[r_ei].seq)
+                        : std::move(src_ph.rows[r_ei].full_row);
+            RETURN_IF_FAIL(stage0_sorter_->AddRow(std::move(r)));
+          }
+          std::vector<RankingTopKState::Entry>().swap(src_ph.rows);
+          for (size_t rem_wi = remaining_start_wi;
+               rem_wi < topk_workers_.size(); ++rem_wi) {
+            RETURN_IF_FAIL(drain_worker_into_sorter(topk_workers_[rem_wi].get(),
+                                                    stage0_sorter_.get()));
+            topk_workers_[rem_wi].reset();
+          }
+          topk_workers_.clear();
+          if (stage0_sorter_->Spilled()) {
+            runtime_spilled_->store(true, std::memory_order_relaxed);
+          }
+          parallel_topk_mode_ = false;
+          return Status::kSuccess;
+        };
         for (size_t ei = 0; ei < src_ph.rows.size(); ++ei) {
           if ((ei & 1023U) == 0) {
             RETURN_IF_FAIL(ctx->CheckCancelled());
           }
           RankingTopKState::Entry& cand = src_ph.rows[ei];
+          if (st->use_columnar && src_st->use_columnar) {
+            RankingTopKState::PartHeap* dst_ph = st->ResolvePartForStore(
+                src_st->store, cand.col_slot, allow_dense_part);
+            if (const RankingTopKState::Entry* bound = st->RejectBound(*dst_ph);
+                bound != nullptr) {
+              bool keep = st->with_ties;
+              bool tied = true;
+              for (size_t t = 0; t < st->order_specs.size(); ++t) {
+                const int c = RankingTopKState::ColumnStore::CompareSlotsAcross(
+                    src_st->store, cand.col_slot, st->store, bound->col_slot,
+                    grp.order_slots[t], st->order_specs[t]);
+                if (c != 0) {
+                  keep = (c < 0);
+                  tied = false;
+                  break;
+                }
+              }
+              if (tied && !st->with_ties) {
+                keep = cand.seq < bound->seq;
+              }
+              if (!keep) {
+                continue;
+              }
+            }
+            for (size_t t = 0; t < st->order_specs.size(); ++t) {
+              const slot_t oslot = grp.order_slots[t];
+              const auto& cb = src_st->store.cols[oslot];
+              if (cb.type == VT::kVarChar && cb.is_null[cand.col_slot] == 0 &&
+                  (st->order_specs[t].KeyCollation() != Collation::kNone ||
+                   cb.collation != Collation::kNone)) {
+                RETURN_IF_FAIL(st->order_specs[t].Observe(
+                    src_st->store.ReadValue(cand.col_slot, oslot)));
+              }
+            }
+            uint32_t new_slot = 0;
+            size_t new_str_bytes = 0;
+            bool copied = st->store.CopySlotFrom(
+                src_st->store, cand.col_slot, &new_slot, &new_str_bytes,
+                &buffered_bytes_, in_mem_budget_, &grant_cache_);
+            if (!copied && st->store.CanCompactArena()) {
+              st->CompactArenaIfNeeded(&buffered_bytes_, &grant_cache_);
+              copied = st->store.CopySlotFrom(
+                  src_st->store, cand.col_slot, &new_slot, &new_str_bytes,
+                  &buffered_bytes_, in_mem_budget_, &grant_cache_);
+            }
+            if (!copied) {
+              return spill_remaining(ei, nullptr);
+            }
+            RankingTopKState::Entry dst_cand{.col_slot = new_slot,
+                                             .seq = cand.seq,
+                                             .row_bytes = new_str_bytes,
+                                             .fast_i64 = cand.fast_i64,
+                                             .fast_f64 = cand.fast_f64,
+                                             .fast_kind = cand.fast_kind};
+            (void)st->TryPushCandidate(dst_ph, &dst_cand, &buffered_bytes_,
+                                       in_mem_budget_, &grant_cache_);
+            st->CompactArenaIfNeeded(&buffered_bytes_, &grant_cache_);
+            continue;
+          }
+          if (!st->use_columnar && src_st->use_columnar) {
+            cand.full_row = src_st->store.MaterializeKeyedRow(
+                cand.col_slot, st->base_cols, cand.seq);
+            cand.row_bytes = EstimateRowMemoryBytes(cand.full_row) +
+                             sizeof(RankingTopKState::Entry) - sizeof(Row);
+            st->StampFastKey0(&cand);
+          }
           for (size_t t = 0; t < st->order_specs.size(); ++t) {
             RETURN_IF_FAIL(st->order_specs[t].Observe(
                 KeyAt(cand.full_row, grp.order_slots[t])));
@@ -10584,26 +12557,7 @@ Status OocWindowSink::Combine(PipelineContext* ctx) {
 
           if (!st->TryPushCandidate(dst_ph, &cand, &buffered_bytes_,
                                     in_mem_budget_, &grant_cache_)) {
-            RETURN_IF_FAIL(TransitionTopKToOoc(ctx));
-            RETURN_IF_FAIL(stage0_sorter_->AddRow(std::move(cand.full_row)));
-            for (size_t r_ei = ei + 1; r_ei < src_ph.rows.size(); ++r_ei) {
-              RETURN_IF_FAIL(ctx->CheckCancelled());
-              RETURN_IF_FAIL(stage0_sorter_->AddRow(
-                  std::move(src_ph.rows[r_ei].full_row)));
-            }
-            std::vector<RankingTopKState::Entry>().swap(src_ph.rows);
-            for (size_t rem_wi = remaining_start_wi;
-                 rem_wi < topk_workers_.size(); ++rem_wi) {
-              RETURN_IF_FAIL(drain_worker_into_sorter(
-                  topk_workers_[rem_wi].get(), stage0_sorter_.get()));
-              topk_workers_[rem_wi].reset();
-            }
-            topk_workers_.clear();
-            if (stage0_sorter_->Spilled()) {
-              runtime_spilled_->store(true, std::memory_order_relaxed);
-            }
-            parallel_topk_mode_ = false;
-            return Status::kSuccess;
+            return spill_remaining(ei + 1, &cand.full_row);
           }
         }
         std::vector<RankingTopKState::Entry>().swap(src_ph.rows);

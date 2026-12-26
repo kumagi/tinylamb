@@ -268,13 +268,19 @@ TEST_F(AggSmallCov, FilteredAggregatesSkipNonMatchingRows) {
   EXPECT_EQ(r[2], Value(int64_t{33}));
   EXPECT_TRUE(r[3].IsNull());
   // The FILTER (WHERE ...) clauses survive into the aggregate plan rather
-  // than being silently dropped — each member keeps its own predicate text.
+  // than being silently dropped (normalized to CASE WHEN ... THEN ... END),
+  // and since every aggregate is filtered their disjunction prunes the input
+  // of the global aggregate (aggregate_filter_disjunction_pushdown).
   const auto dump = DumpSql(engine_.get(), context_.get(), sql);
   if (!dump.has_value()) {
     FAIL() << "executor dump unavailable";
     return;
   }
-  EXPECT_NE(dump->find("GroupAgg (groups=1, input_rows=66)"), std::string::npos)
+  EXPECT_NE(dump->find("SUM(CASE WHEN (med.a > 1000) THEN med.a END)"),
+            std::string::npos)
+      << *dump;
+  EXPECT_NE(dump->find("StreamAggregate (groups=1, input_rows=32)"),
+            std::string::npos)
       << *dump;
   EXPECT_NE(dump->find("FullScan: med columns=1/6"), std::string::npos)
       << *dump;

@@ -573,5 +573,189 @@ TEST(DpHypTest, DisconnectedBudgetExhaustedFallbackRescoresWithFastEdges) {
   EXPECT_FALSE(comp2_was_cross);
 }
 
+TEST(DpHypTest, FromCdcEdgesComputesDsuEquivClassesAndPreservesNonInner) {
+  const std::vector<CdcEdge> tri_edges = {
+      {.pred_id = 0,
+       .kind = JoinKind::kInner,
+       .ses = Bits({0, 1}),
+       .tes = Bits({0, 1}),
+       .left = Bits({0}),
+       .right = Bits({1}),
+       .selectivity = 0.01},
+      {.pred_id = 1,
+       .kind = JoinKind::kInner,
+       .ses = Bits({1, 2}),
+       .tes = Bits({1, 2}),
+       .left = Bits({1}),
+       .right = Bits({2}),
+       .selectivity = 0.01},
+      {.pred_id = 2,
+       .kind = JoinKind::kInner,
+       .ses = Bits({0, 2}),
+       .tes = Bits({0, 2}),
+       .left = Bits({0}),
+       .right = Bits({2}),
+       .selectivity = 0.01},
+  };
+  const std::vector<RelHyperGraph::EquivColPair> trans_pairs = {
+      {.lhs_col = 10, .rhs_col = 20, .valid = true},
+      {.lhs_col = 20, .rhs_col = 30, .valid = true},
+      {.lhs_col = 10, .rhs_col = 30, .valid = true},
+  };
+  const std::vector<RelHyperGraph::EquivColPair> indep_pairs = {
+      {.lhs_col = 10, .rhs_col = 20, .valid = true},
+      {.lhs_col = 21, .rhs_col = 31, .valid = true},
+      {.lhs_col = 12, .rhs_col = 32, .valid = true},
+  };
+
+  const RelHyperGraph g_trans = RelHyperGraph::FromCdcEdges(
+      3, {1000.0, 1000.0, 1000.0}, tri_edges, trans_pairs);
+  const RelHyperGraph g_indep = RelHyperGraph::FromCdcEdges(
+      3, {1000.0, 1000.0, 1000.0}, tri_edges, indep_pairs);
+  const RelDpHypResult r_trans = RelDpHypSolver(g_trans).Solve();
+  const RelDpHypResult r_indep = RelDpHypSolver(g_indep).Solve();
+
+  ASSERT_EQ(g_trans.edges.size(), 3U);
+  EXPECT_EQ(g_trans.edges[0].equiv_class, 0);
+  EXPECT_EQ(g_trans.edges[1].equiv_class, 0);
+  EXPECT_EQ(g_trans.edges[2].equiv_class, 0);
+  EXPECT_EQ(g_indep.edges[0].equiv_class, 0);
+  EXPECT_EQ(g_indep.edges[1].equiv_class, 1);
+  EXPECT_EQ(g_indep.edges[2].equiv_class, 2);
+  ASSERT_NE(r_trans.root, nullptr);
+  ASSERT_NE(r_indep.root, nullptr);
+  // Transitive triangle applies 0.01 twice (1e9 * 1e-4 = 1e5); independent
+  // triangle applies 0.01 three times (1e9 * 1e-6 = 1e3).
+  EXPECT_NEAR(r_trans.root->rows, 1e5, 1e2);
+  EXPECT_NEAR(r_indep.root->rows, 1e3, 1.0);
+
+  // Non-inner and rule-constrained inner edges remain equiv_class = -1.
+  std::vector<CdcEdge> mixed_edges = tri_edges;
+  mixed_edges[0].kind = JoinKind::kLeftOuter;
+  mixed_edges[1].rules.push_back(
+      RelConflictRule{.trigger = Bits({1}), .required = Bits({0})});
+  const RelHyperGraph g_mixed = RelHyperGraph::FromCdcEdges(
+      3, {1000.0, 1000.0, 1000.0}, mixed_edges, trans_pairs);
+  EXPECT_EQ(g_mixed.edges[0].equiv_class, -1);
+  EXPECT_EQ(g_mixed.edges[1].equiv_class, -1);
+  EXPECT_EQ(g_mixed.edges[2].equiv_class, 0);
+}
+
+TEST(DpHypTest, DisconnectedComponentsForwardEmitPairFnWithGlobalIds) {
+  RelHyperGraph g;
+  g.num_relations = 5;
+  g.base_rows = {100.0, 10.0, 100.0, 20.0, 30.0};
+  g.edges = {
+      {.left = Bits({0}), .right = Bits({1}), .selectivity = 0.1},
+      {.left = Bits({1}), .right = Bits({2}), .selectivity = 0.1},
+      {.left = Bits({3}), .right = Bits({4}), .selectivity = 0.05},
+  };
+  bool saw_01 = false;
+  bool saw_12 = false;
+  bool saw_34 = false;
+  bool saw_root_cross = false;
+  DpHypOptions opts;
+  opts.emit_pair_fn = [&](const std::shared_ptr<RelDpJoinNode>& cand) {
+    ASSERT_NE(cand, nullptr);
+    ASSERT_NE(cand->left, nullptr);
+    ASSERT_NE(cand->right, nullptr);
+    const RelBitSet u = cand->left->rels.Union(cand->right->rels);
+    EXPECT_EQ(u, cand->rels);
+    if (u == Bits({0, 1})) saw_01 = true;
+    if (u == Bits({1, 2})) saw_12 = true;
+    if (u == Bits({3, 4})) {
+      saw_34 = true;
+      EXPECT_TRUE((cand->left->rel_idx == 3 && cand->right->rel_idx == 4) ||
+                  (cand->left->rel_idx == 4 && cand->right->rel_idx == 3));
+    }
+    if (u == AllBits(5) && cand->is_cross) {
+      saw_root_cross = true;
+      EXPECT_TRUE((cand->left->rels == Bits({0, 1, 2}) &&
+                   cand->right->rels == Bits({3, 4})) ||
+                  (cand->left->rels == Bits({3, 4}) &&
+                   cand->right->rels == Bits({0, 1, 2})));
+    }
+  };
+
+  const RelDpHypResult res = RelDpHypSolver(g, opts).Solve();
+
+  ASSERT_NE(res.root, nullptr);
+  EXPECT_FALSE(res.truncated);
+  EXPECT_TRUE(saw_01);
+  EXPECT_TRUE(saw_12);
+  EXPECT_TRUE(saw_34);
+  EXPECT_TRUE(saw_root_cross);
+}
+
+TEST(DpHypTest, RejectsPairsThatWouldDropTesExtendedEdge) {
+  // TPC-DS q72 core: cs(0) -[item]- inv(1) -[date]- d2(3) -[week]- d1(2), and
+  // cs -[sold_date]- d1 whose TES was extended by CD-C to {cs, inv} | {d1}
+  // (an unsafe cs/inv predicate below it). ((d1 x d2) x inv) x cs first unites
+  // cs and d1 with inv on d1's side, where the edge's TES endpoints cannot
+  // hold, so no later join could evaluate `cs.sold = d1.sk`: such a pair must
+  // never be generated.
+  RelHyperGraph g;
+  g.num_relations = 4;
+  g.base_rows = {25000.0, 59300.0, 365.0, 2191.0};
+  g.edges.push_back(RelHyperEdge{.left = Bits({0}),
+                                 .right = Bits({1}),
+                                 .selectivity = 1.0 / 1200.0,
+                                 .ses = Bits({0, 1})});
+  g.edges.push_back(RelHyperEdge{.left = Bits({1}),
+                                 .right = Bits({3}),
+                                 .selectivity = 1.0 / 2191.0,
+                                 .ses = Bits({1, 3})});
+  g.edges.push_back(RelHyperEdge{.left = Bits({2}),
+                                 .right = Bits({3}),
+                                 .selectivity = 1.0 / 313.0,
+                                 .ses = Bits({2, 3})});
+  g.edges.push_back(RelHyperEdge{.left = Bits({0, 1}),
+                                 .right = Bits({2}),
+                                 .selectivity = 1.0 / 2191.0,
+                                 .ses = Bits({0, 2})});
+  const auto applicable_everywhere = [&](const RelBitSet& s1,
+                                         const RelBitSet& s2) {
+    const RelBitSet both = s1.Union(s2);
+    for (const RelHyperEdge& e : g.edges) {
+      const bool straddles = e.ses.Intersects(s1) && e.ses.Intersects(s2) &&
+                             e.ses.IsSubsetOf(both);
+      const bool fwd = e.left.IsSubsetOf(s1) && e.right.IsSubsetOf(s2);
+      const bool bwd = e.left.IsSubsetOf(s2) && e.right.IsSubsetOf(s1);
+      if (straddles && !fwd && !bwd) {
+        return false;
+      }
+    }
+    return true;
+  };
+  size_t emitted = 0;
+  bool all_valid = true;
+  DpHypOptions opts;
+  opts.emit_pair_fn = [&](const std::shared_ptr<RelDpJoinNode>& cand) {
+    if (cand && cand->left && cand->right) {
+      ++emitted;
+      all_valid = all_valid &&
+                  applicable_everywhere(cand->left->rels, cand->right->rels);
+    }
+  };
+
+  const RelDpHypResult res = RelDpHypSolver(g, opts).Solve();
+
+  ASSERT_NE(res.root, nullptr);
+  EXPECT_EQ(res.root->rels, AllBits(4));
+  EXPECT_GT(emitted, 0U);
+  EXPECT_TRUE(all_valid);
+  std::vector<const RelDpJoinNode*> stack{res.root.get()};
+  while (!stack.empty()) {
+    const RelDpJoinNode* n = stack.back();
+    stack.pop_back();
+    if (n->rel_idx >= 0 || !n->left || !n->right) {
+      continue;
+    }
+    EXPECT_TRUE(applicable_everywhere(n->left->rels, n->right->rels));
+    stack.push_back(n->left.get());
+    stack.push_back(n->right.get());
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb::join_order

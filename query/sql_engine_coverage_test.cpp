@@ -302,10 +302,7 @@ TEST_F(SqlEngineCoverageTest, PrimaryKeyDefinitionCreatesUniqueIndex) {
   }
   EXPECT_EQ(plan.find("Aggregate"), std::string::npos) << plan;
   EXPECT_EQ(plan.find("GroupedPipeline"), std::string::npos) << plan;
-  EXPECT_NE(plan.find("catalog_pk.id AS id, $group_aggregate_0 AS payload, 1"),
-            std::string::npos)
-      << plan;
-  EXPECT_NE(plan.find("catalog_pk.payload AS $group_aggregate_0"),
+  EXPECT_NE(plan.find("catalog_pk.id AS id, catalog_pk.payload AS payload, 1"),
             std::string::npos)
       << plan;
   EXPECT_NE(plan.find("rbo:simplify_aggregates"), std::string::npos) << plan;
@@ -381,11 +378,9 @@ TEST_F(SqlEngineCoverageTest,
   }
   EXPECT_EQ(plan.find("Aggregate"), std::string::npos) << plan;
   EXPECT_EQ(plan.find("GroupedPipeline"), std::string::npos) << plan;
-  EXPECT_NE(plan.find("non_null_pk.id AS id, $group_aggregate_0 AS payload, 1"),
-            std::string::npos)
-      << plan;
-  EXPECT_NE(plan.find("non_null_pk.payload AS $group_aggregate_0"),
-            std::string::npos)
+  EXPECT_NE(
+      plan.find("non_null_pk.id AS id, non_null_pk.payload AS payload, 1"),
+      std::string::npos)
       << plan;
   EXPECT_NE(plan.find("rbo:simplify_aggregates"), std::string::npos) << plan;
 }

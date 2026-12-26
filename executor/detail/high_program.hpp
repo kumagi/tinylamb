@@ -454,7 +454,8 @@ struct LambReduceSpec {
   Expression having;
   std::string explain;
   size_t group_domain{};  // A sizing hint before selective filters.
-  bool ordered{}, stream_aggregate{}, case_insensitive{};
+  bool ordered{}, stream_aggregate{}, case_insensitive{},
+      planner_order_proven{};
 };
 struct LambReduction {
   std::shared_ptr<const LambReduceSpec> spec;
@@ -580,6 +581,7 @@ struct OocSharedCteState;
 struct CosineRangeFilter;
 struct HighRankingLimit {
   size_t slot, limit;
+  bool from_consumer{false};
   [[nodiscard]] static bool Supports(std::span<const NamedExpression> outputs,
                                      size_t slot, size_t limit = 0);
 };
@@ -664,6 +666,7 @@ struct LambDistinct {
   std::variant<Slots, Expressions> keys;
   bool ordered{};
   bool from_sort_distinct{};
+  bool planner_order_proven{};
 
   [[nodiscard]] const Slots& KeySlots() const {
     static const Slots empty;
@@ -698,6 +701,7 @@ struct LambTopN {
 };
 struct LambIncrementalSort {
   std::vector<HighOrderKey> keys, suffix;
+  bool planner_prefix_proven{};
 };
 // A missing bound preserves all remaining rows. LIMIT 0 emits none.
 struct LambSlice {
@@ -1035,7 +1039,8 @@ class HighProgram {
     size_t revision{}, rewritten_filters{}, bounded_sorts{}, uses{},
         live_slots{}, reanalyzed{}, removed_identity_maps{}, folded_empty{},
         elided_const_cols{}, disjunctive_masks{}, unique_adjacent{},
-        stage_opt_regions{}, stage_opt_fused_spans{}, stage_opt_unchecked{},
+        stage_opt_regions{}, stage_opt_fused_spans{}, stage_opt_fanout_groups{},
+        stage_opt_fanout_branches{}, stage_opt_unchecked{},
         stage_opt_in_range{}, partition_chains{};
   } passes_;
   void BindInstructions();

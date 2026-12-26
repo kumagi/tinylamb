@@ -127,9 +127,12 @@ struct CreateDropStatisticsRequest {
   std::string stat_name;
   uint8_t kinds_mask{kExtStatKindAll};
   std::vector<std::string> columns;
+  std::vector<std::string> expressions;
   std::string table;
   std::string error;
 };
+
+void EnsureExprStatCompilerRegistered(Database& database);
 
 std::optional<CreateDropStatisticsRequest> ParseCreateDropStatistics(
     std::string_view sql);

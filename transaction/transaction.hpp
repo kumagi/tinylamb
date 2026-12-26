@@ -290,10 +290,12 @@ class Transaction final {
   void RecordPublishedCommitDurabilityDependence() const;
   void NoteMutatedTableIncarnation(const std::shared_ptr<TableIncarnation>& inc,
                                    page_id_t first_pid = 0);
-  void NoteTableMutationDelta(page_id_t first_pid, uint64_t delta);
+  void NoteTableMutationDelta(page_id_t first_pid, uint64_t delta,
+                              uint64_t deleted_delta = 0);
   void NoteTableStatsReset(page_id_t first_pid,
                            const std::shared_ptr<TableIncarnation>& inc,
-                           uint64_t stats_gen, uint64_t initial_mutations);
+                           uint64_t stats_gen, uint64_t initial_mutations,
+                           uint64_t initial_deleted_mutations = 0);
   void NoteTableCreated(page_id_t first_pid,
                         const std::shared_ptr<TableIncarnation>& inc,
                         bool unshared = false);
@@ -662,6 +664,7 @@ class Transaction final {
     page_id_t first_pid{0};
     std::weak_ptr<TableIncarnation> incarnation;
     uint64_t mutation_delta{0};
+    uint64_t deleted_mutation_delta{0};
     uint64_t stats_gen{0};
     uint64_t expected_pre_bump_gen{0};
     bool mutated{false};

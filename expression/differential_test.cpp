@@ -45,8 +45,10 @@
 #include "expression/data_chunk.hpp"
 #include "expression/expression.hpp"
 #include "expression/jit.hpp"
+#include "expression/jit_runtime.hpp"
 #include "expression/rewrite.hpp"
 #include "expression/scalar_utils.hpp"
+#include "expression/stage_opt.hpp"
 #include "expression/tile_view.hpp"
 #include "gtest/gtest.h"
 #include "type/column_name.hpp"
@@ -2611,6 +2613,66 @@ TEST(DifferentialTest, CastInt64ToDateBoundaryAndSignedZeroAndShortCircuit) {
       EXPECT_EQ(nf, 0ULL) << "day=" << day;
     }
   }
+}
+
+// E16: an expression shared by every CASE arm (or by the two sides of an OR) is
+// evaluated once in the enclosing mask. AST, Tier C0, Tier D (which compiles
+// the unlowered IR), and the optimized tier must still agree on values, NULLs,
+// and the first error of each row.
+TEST(DifferentialTest, E16SharedArmExpressionParityAcrossTiers) {
+  using enum BinaryOperation;
+  const auto col = [](const char* name) { return ColumnValueExp(name); };
+  const auto lit = [](int64_t v) { return ConstantValueExp(Value(v)); };
+  const auto bin = [](const Expression& l, BinaryOperation op,
+                      const Expression& r) {
+    return BinaryExpressionExp(l, op, r);
+  };
+  const auto scaled = [&] { return bin(col("i"), kMultiply, lit(3)); };
+  const std::vector<std::pair<std::string, Expression>> cells = {
+      {"covered-case",
+       CaseExpressionExp({{GtZero("j"), bin(scaled(), kAdd, lit(1))},
+                          {GtZero("i"), bin(scaled(), kSubtract, lit(1))}},
+                         scaled())},
+      {"partial-case",
+       CaseExpressionExp({{GtZero("j"), scaled()}, {GtZero("i"), scaled()}},
+                         lit(0))},
+      {"fallible-condition",
+       CaseExpressionExp(
+           {{bin(bin(col("j"), kAdd, lit(1)), kGreaterThan, lit(0)), scaled()}},
+           bin(scaled(), kAdd, col("j")))},
+      {"or-arms",
+       bin(bin(GtZero("j"), kAnd, bin(col("i"), kLessThan, col("j"))), kOr,
+           bin(bin(col("j"), kLessThan, lit(-5)), kAnd,
+               bin(col("i"), kLessThan, col("j"))))},
+  };
+  std::vector<Value> domain = {Value(),           Value(int64_t{0}),
+                               Value(int64_t{7}), Value(int64_t{-9}),
+                               Value(kInt64Max),  Value(kInt64Min)};
+  const Schema& schema = IntSchema();
+  DifferentialTally tally;
+  size_t hoisted = 0;
+
+  for (const auto& [name, expr] : cells) {
+    const auto stage = CompileStageForDiff(expr, schema);
+    ASSERT_TRUE(stage.has_value()) << name;
+    const jit_detail::ScopedJitCompileTierForTest tier_d(
+        jit_detail::JitCompileTier::kTierD);
+    const auto reference = CompileStageForDiff(expr, schema);
+    LambScalar lowered = stage->tier_c0.stage.program;
+    hoisted += LowerLambScalarForExec(lowered).masks_hoisted;
+    for (const Value& i : domain) {
+      for (const Value& j : domain) {
+        const Row row({i, j});
+        tally.Compare("e16/" + name, DescribeRow(schema, row),
+                      {{"ast", EvaluateAst(expr, row, schema)},
+                       {"optimized", EvaluateStage(stage, schema, row)},
+                       {"tier-d", EvaluateStage(reference, schema, row)}});
+      }
+    }
+  }
+
+  EXPECT_GE(hoisted, 5U);
+  tally.Summarize("e16 shared arms");
 }
 
 }  // namespace tinylamb

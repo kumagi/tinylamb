@@ -38,7 +38,13 @@ and `query_memory`, `spill_file`, and `hash_join_mode.hpp` moved to
 - Scans: `full_scan`, `index_scan`, `index_only_scan`, `constant_executor`
   (`zone_map` lives in `expression/`). The serial `IndexScan` prefetches its upcoming heap pages
   with a look-ahead cursor (`TINYLAMB_DISABLE_INDEX_SCAN_PREFETCH`); the
-  index-only visibility map is `IndexScanIterator::TryReadIndexOnly`. Parallel,
+  index-only visibility map is `IndexScanIterator::TryReadIndexOnly`.
+  `IndexScan::TrySetSparseProjection` (a Map, optionally over one Filter,
+  directly on the scan) decodes only `TouchedColumns()`. It refuses any
+  expression that contains a subquery, because a per-row call reads its
+  correlated outer columns through region captures that `TouchedColumns()`
+  does not report. Without that check the call would see NULL captures.
+  Parallel,
   bitmap, min-max index, and multi-index covering scans lower through
   `PipelineLowering` to `executor/detail/pipeline/` sources (the historical
   standalone Volcano headers `parallel_scan`, `parallel_index_scan`,

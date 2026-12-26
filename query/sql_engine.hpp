@@ -2,10 +2,12 @@
 #ifndef TINYLAMB_SQL_ENGINE_HPP
 #define TINYLAMB_SQL_ENGINE_HPP
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <ostream>
 #include <string>
@@ -103,6 +105,11 @@ class QueryResult {
 class SqlEngine {
  public:
   explicit SqlEngine(Database& database);
+  ~SqlEngine();
+  SqlEngine(const SqlEngine&) = delete;
+  SqlEngine& operator=(const SqlEngine&) = delete;
+  SqlEngine(SqlEngine&&) = delete;
+  SqlEngine& operator=(SqlEngine&&) = delete;
 
   StatusOr<QueryResult> Execute(TransactionContext& ctx, std::string_view sql);
   StatusOr<Executor> Prepare(TransactionContext& ctx, std::string_view sql);
@@ -116,6 +123,7 @@ class SqlEngine {
   [[nodiscard]] static uint64_t ThreadExecutionCount();
   static void SetThreadRuntimeProfiling(bool enabled);
   [[nodiscard]] static SqlRuntimeStats ThreadRuntimeStats();
+  void FlushCeFeedbackToDatabase() const;
   [[nodiscard]] feedback::CeFeedbackCache& CeFeedback() noexcept {
     return *ce_feedback_;
   }
@@ -172,11 +180,32 @@ class SqlEngine {
   void SetSearchStepBudgetForTest(size_t budget) noexcept {
     search_step_budget_for_test_ = budget;
   }
+  // Removes the named Cascades logical rules from every optimization this
+  // engine runs, for rule-on/rule-off semantic parity tests. Also bypasses the
+  // template and compiled-plan caches so a plan built under another rule set
+  // is never replayed.
+  void SetDisabledRelationalRulesForTest(std::vector<std::string> names) {
+    disabled_relational_rules_for_test_ = std::move(names);
+    bypass_template_cache_ = true;
+    bypass_plan_cache_ = true;
+  }
 
   enum class ForUpdateWaitMode { kWait, kNoWait };
   void SetForUpdateWaitMode(ForUpdateWaitMode m) { for_update_wait_mode_ = m; }
 
+  // Records the committed non-delete mutation baseline for a settings-scoped
+  // plan-cache key (`PlanCacheKeyWithSettings`) in `PlanCacheOorTracker` so
+  // subsequent bulk out-of-range inserts invalidate cached plans (including
+  // DML plans remembered via `RememberSpecializedPlan`).
+  static void RecordPlanCacheOorBaseline(
+      const std::string& settings_key, const Database* database,
+      uint64_t catalog_instance_id, uint64_t schema_epoch,
+      const std::vector<std::pair<std::string, uint64_t>>& table_stats_epochs,
+      const TransactionContext& ctx);
+
  private:
+  SqlEngine(Database& database,
+            std::shared_ptr<feedback::CeFeedbackCache> shared_ce_feedback);
   Executor MaybeWrapDmlFreshnessTracker(TransactionContext& ctx, Executor exec);
   StatusOr<Executor> PrepareStatement(TransactionContext& ctx,
                                       std::unique_ptr<Statement> statement);
@@ -357,6 +386,8 @@ class SqlEngine {
     std::chrono::steady_clock::time_point start_{};
   };
 
+  void RegisterCeFeedbackMetadataAndHooks(
+      TransactionContext& ctx, const std::vector<std::string>& tables);
   bool dml_fold_applied_{false};
   std::vector<Value> plan_cache_parameters_;
   bool bypass_template_cache_{false};
@@ -364,11 +395,23 @@ class SqlEngine {
   bool capture_pipeline_explain_{false};
   bool suppress_ce_feedback_record_{false};
   size_t search_step_budget_for_test_{0};
+  std::vector<std::string> disabled_relational_rules_for_test_;
 
   ForUpdateWaitMode for_update_wait_mode_{ForUpdateWaitMode::kWait};
+  using CeFeedbackTableMetaMap =
+      std::unordered_map<std::string,
+                         std::tuple<page_id_t, uint64_t, uint64_t, int64_t>>;
   std::shared_ptr<feedback::CeFeedbackCache> ce_feedback_ =
       std::make_shared<feedback::CeFeedbackCache>(512);
+  std::shared_ptr<CeFeedbackTableMetaMap> ce_feedback_table_metas_ =
+      std::make_shared<CeFeedbackTableMetaMap>();
+  std::shared_ptr<std::mutex> ce_feedback_meta_mu_ =
+      std::make_shared<std::mutex>();
+  std::shared_ptr<std::atomic<uint64_t>> ce_feedback_dirty_txns_ =
+      std::make_shared<std::atomic<uint64_t>>(0);
+  bool ce_feedback_owner_{true};
   std::optional<txn_id_t> ce_feedback_abort_hook_txn_;
+  std::optional<txn_id_t> ce_feedback_flush_hook_txn_;
 
   static auto TieStmtState(SqlEngine& e) {
     return std::tie(e.last_statement_type_, e.last_query_is_literal_constant_,

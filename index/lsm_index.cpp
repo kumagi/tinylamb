@@ -510,6 +510,20 @@ size_t LsmIndex::RunCount(const PageManager& pm) const {
   return pm.LsmApproxStats(root_).run_count;
 }
 
+uint64_t LsmIndex::EstimateLeafPages(const PageManager& pm) const {
+  const PageManager::LsmTreeApproxStats approx = pm.LsmApproxStats(root_);
+  if (approx.approximate_entries == 0 && approx.size_bytes == 0) {
+    return 0;
+  }
+  const uint64_t by_bytes =
+      approx.size_bytes > 0
+          ? ((approx.size_bytes - 1U) / static_cast<uint64_t>(kPageSize)) + 1U
+          : 1U;
+  return std::max<uint64_t>(
+      std::max<uint64_t>(1U, static_cast<uint64_t>(approx.run_count)),
+      by_bytes);
+}
+
 Status LsmIndex::Destroy(Transaction& txn) const {
   return txn.GetPageManager()->LsmDestroy(txn, root_);
 }

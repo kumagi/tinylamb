@@ -163,6 +163,9 @@ struct StageProgram {
 
   // Contiguous [op_begin, op_end) slice of `ops` emitted as one fused loop by
   // L3 1-shot ROF splitting, sized by L5a `ComputeCacheAwareTileRows`.
+  // `root_mask` / `escape_root_mask` partition multi-root `kProject` outputs
+  // (up to 64 roots) across pure SIMD vs Cut-3 CallEscape regions; `0` means
+  // unpartitioned (all roots of ops in `[op_begin, op_end)`).
   struct KernelRegion {
     uint32_t op_begin{};
     uint32_t op_end{};
@@ -171,6 +174,8 @@ struct StageProgram {
     uint32_t tile_rows{};
     CutReason entry_cut{CutReason::kNone};
     bool uses_k5b_window{false};
+    uint64_t root_mask{0};
+    uint64_t escape_root_mask{0};
     bool operator==(const KernelRegion&) const = default;
   };
 
@@ -217,6 +222,47 @@ struct StageProgram {
            passthrough == other.passthrough;
   }
 
+  // Core loop-fusable StageProgram OpKinds executable inside EmitLoopRegion<W>.
+  // Non-fusable ops (1:N expansion, weighted RLE domain, stateful sink-build /
+  // scatter / heap, and prologue WP guard assertions) stay rejected by
+  // `ValidFor` until their dedicated bindings land.
+  [[nodiscard]] static constexpr bool IsLoopFusable(OpKind kind) noexcept {
+    using enum OpKind;
+    switch (kind) {
+      case kScanCol:
+      case kDecode:
+      case kGather:
+      case kMaskOp:
+      case kFilter:
+      case kCompact:
+      case kConst:
+      case kProject:
+      case kKeyPack:
+      case kKeyNorm:
+      case kHash:
+      case kRfApply:
+      case kHtProbe:
+      case kHtUpsertHit:
+      case kHtInsertBuild:
+      case kAggUpdate:
+      case kAggFinalize:
+      case kTopnFence:
+      case kOutStore:
+      case kCallTile:
+      case kCallRow:
+      case kErrorBarrier:
+        return true;
+      case kDomainWeight:
+      case kDomainExpand:
+      case kRfInsert:
+      case kTopnOffer:
+      case kSwcScatter:
+      case kGuardAssume:
+        return false;
+    }
+    return false;
+  }
+
   // Builds a canonical StageProgram for a filter, projection, fused
   // filter+project, or reduce child-expression stage.
   [[nodiscard]] static StageProgram Build(
@@ -224,6 +270,73 @@ struct StageProgram {
       std::span<const size_t> input_cols = {},
       std::span<const size_t> output_slots = {},
       std::span<const Passthrough> passthrough = {},
+      ErrorRegime regime = ErrorRegime::kStrict);
+
+  // Builds a canonical fused Filter -> Map/Project -> [KeyPack -> Hash ->
+  // HtUpsertHit] -> AggUpdate* -> ErrorBarrier StageProgram.
+  [[nodiscard]] static StageProgram BuildReduce(
+      const LambScalar* filter, std::span<const LambScalar* const> projections,
+      std::span<const uint32_t> agg_expr_indices, bool grouped = false,
+      std::span<const size_t> input_cols = {}, size_t key_count = 0,
+      ErrorRegime regime = ErrorRegime::kStrict);
+
+  // K12 hash-table state layouts addressed by `kHtProbe` / `kHtInsertBuild`
+  // (`Op::aux`).
+  enum class HtLayout : uint32_t {
+    kFlatAoS16 = 0,    // `FlatAoS16Slot` open-addressed INT64 slots.
+    kDirectArray = 1,  // Dense offset `uint32_t heads[]` (DirectArrayJoin).
+    kBitset = 2,       // Dense offset `uint64_t bits[]` (existence/semi/anti).
+    kSingleton = 3,    // Single-key build table (SIMD equality compare).
+    kSwiss16 = 4,      // 16-slot SIMD H2 tag-match (`SwissGroup16` ctrl[]).
+  };
+  // `kOutStore::aux` of a join-probe stage.
+  enum class HtProbeOut : uint32_t {
+    kHeads = 0,           // One head entry per lane (`SIZE_MAX` on miss).
+    kPairs = 1,           // Hit lanes only: (probe ordinal, build row).
+    kFirstHitExpand = 2,  // L15: 1st hit inline; 1:N overflow to continuation.
+    kStarStep = 3,        // F1/L15: L1 u16 active-row probe step (star chain).
+  };
+  // Builds the canonical F1/L15 join-probe StageProgram:
+  // `kScanCol(key) -> [kHash] -> kHtProbe(layout) -> [kCompact]
+  // -> kOutStore(out) -> kErrorBarrier(kPerLane)`. 1:N chain expansion is
+  // the caller's continuation region (L15 First-Hit Expand split).
+  [[nodiscard]] static StageProgram BuildHtProbe(HtLayout layout,
+                                                 HtProbeOut out);
+  // Builds the canonical F2 join-build StageProgram:
+  // `kScanCol(key) -> [kHash] -> kHtInsertBuild(layout) -> kErrorBarrier`.
+  [[nodiscard]] static StageProgram BuildHtInsertBuild(HtLayout layout);
+
+  // C1/C3: the 6 canonical encoded read kinds matching `TileEncoding` 1:1.
+  enum class EncodedReadKind : uint8_t {
+    kFlat = 0,
+    kConst = 1,
+    kDict = 2,
+    kRle = 3,
+    kForBp = 4,
+    kRowRef = 5,
+  };
+  struct EncodedReadSpec {
+    EncodedReadKind kind{EncodedReadKind::kFlat};
+    uint8_t width_spec{8};  // Flat: bytes(8); Dict: code_bytes(1/2/4);
+                            // ForBp: bit_width(0..64); RowRef: ref_bytes(4/8).
+    bool is_f64{false};
+    bool is_slice{false};
+    bool is_unsigned{false};
+    bool fastlanes{false};
+    bool msb_first{false};
+    bool has_nulls{false};
+    bool const_is_null{false};
+    // Optional ForBp runtime invariants (default false = read from runtime).
+    bool unit_stride{false};
+    bool zero_first_row{false};
+    bool operator==(const EncodedReadSpec&) const = default;
+  };
+  // Builds an encoded-domain StageProgram with first-class `kScanCol` /
+  // `kConst` / `kDecode` (Dict/ForBp/Rle) / `kGather` (RowRef) read ops
+  // feeding `kFilter` / `kProject` + `kCompact` / `kOutStore`.
+  [[nodiscard]] static StageProgram BuildEncoded(
+      const LambScalar* filter, std::span<const LambScalar* const> projections,
+      std::span<const EncodedReadSpec> read_specs,
       ErrorRegime regime = ErrorRegime::kStrict);
 
   // Structural validation independent of the backing LambScalar frames.

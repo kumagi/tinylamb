@@ -210,6 +210,99 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
   uint32_t next_derived = 0;
   std::map<uint64_t, uint32_t> derived_emitted;
   std::map<std::string, uint32_t> literal_eq_groups;
+  std::map<std::string, uint32_t> imm_pool;
+  enum class LitCtx : uint8_t {
+    kGeneral = 0,
+    kArith = 1,
+    kMul = 2,
+    kShiftRhs = 3,
+    kDivModRhs = 4,
+    kSubstrArg = 5,
+    kDatePartUnit = 6,
+    kCaseConst = 7,
+    kInList = 8,
+  };
+  LitCtx lit_ctx = LitCtx::kGeneral;
+  uint32_t expr_depth = 0;
+  auto push_imm_fixed = [&](ValueType type, int64_t bits) -> bool {
+    if (code.size() >= UINT32_MAX - 1) return false;
+    std::string key;
+    key.reserve(1 + sizeof(bits));
+    key.push_back(static_cast<char>(type));
+    key.append(reinterpret_cast<const char*>(&bits), sizeof(bits));
+    uint32_t off = 0;
+    if (auto it = imm_pool.find(key); it != imm_pool.end()) {
+      off = it->second;
+    } else {
+      if (item.program.imm_words.size() >= UINT32_MAX) return false;
+      off = static_cast<uint32_t>(item.program.imm_words.size());
+      item.program.imm_words.push_back(bits);
+      imm_pool.emplace(std::move(key), off);
+    }
+    push({LambScalar::Kind::kImm, off, 0, {}, type});
+    return true;
+  };
+  auto push_imm_slice = [&](ValueType type, std::string_view sv) -> bool {
+    if (code.size() >= UINT32_MAX - 1 || sv.size() > UINT32_MAX) return false;
+    const auto len = static_cast<uint32_t>(sv.size());
+    if (len == 0) {
+      push({LambScalar::Kind::kImm, 0, 0, {}, type});
+      return true;
+    }
+    std::string key;
+    key.reserve(1 + sv.size());
+    key.push_back(static_cast<char>(type));
+    key.append(sv);
+    uint32_t off = 0;
+    if (auto it = imm_pool.find(key); it != imm_pool.end()) {
+      off = it->second;
+    } else {
+      const size_t wc = LambScalar::ImmWordCount(type, len);
+      if (wc > UINT32_MAX - item.program.imm_words.size()) return false;
+      off = static_cast<uint32_t>(item.program.imm_words.size());
+      item.program.imm_words.resize(off + wc, 0);
+      std::memcpy(item.program.imm_words.data() + off, sv.data(), len);
+      imm_pool.emplace(std::move(key), off);
+    }
+    push({LambScalar::Kind::kImm, off, len, {}, type});
+    return true;
+  };
+  auto is_structural_double_imm = [](double d) noexcept -> bool {
+    const uint64_t b = std::bit_cast<uint64_t>(d);
+    return b == std::bit_cast<uint64_t>(0.0) ||
+           b == std::bit_cast<uint64_t>(-0.0) ||
+           b == std::bit_cast<uint64_t>(1.0) ||
+           b == std::bit_cast<uint64_t>(-1.0) ||
+           b == std::bit_cast<uint64_t>(0.5) ||
+           b == std::bit_cast<uint64_t>(2.0);
+  };
+  auto is_structural_int_imm = [](int64_t v, LitCtx ctx) noexcept -> bool {
+    const bool unit = (v == 0 || v == 1 || v == -1);
+    const bool pos_pow2 = v > 0 && (static_cast<uint64_t>(v) &
+                                    (static_cast<uint64_t>(v) - 1U)) == 0U;
+    const bool neg_pow2 =
+        v < 0 && v != INT64_MIN &&
+        (static_cast<uint64_t>(-v) & (static_cast<uint64_t>(-v) - 1U)) == 0U;
+    switch (ctx) {
+      case LitCtx::kShiftRhs:
+        return v >= 0 && v <= 63;
+      case LitCtx::kSubstrArg:
+        return v >= -64 && v <= 1024;
+      case LitCtx::kMul:
+        return (v >= -64 && v <= 64) || pos_pow2 || neg_pow2;
+      case LitCtx::kDivModRhs:
+        return unit || pos_pow2 || neg_pow2;
+      case LitCtx::kCaseConst:
+        return v >= -64 && v <= 64;
+      case LitCtx::kArith:
+      case LitCtx::kGeneral:
+      case LitCtx::kDatePartUnit:
+        return unit;
+      case LitCtx::kInList:
+        return false;
+    }
+    return false;
+  };
   auto assign_eq_group = [&](const Expression& e, uint32_t slot, ValueType type,
                              std::string_view payload) -> uint32_t {
     // ParameterSlots can be rebound independently across executions, so keep
@@ -294,12 +387,9 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
     // NUMERIC compares exactly with integer zero. Floating inequality
     // accepts NaN and rejects both signs of zero. Emit as a static kImm so
     // synthetic truthiness checks never consume a rebindable frame slot.
-    if (item.program.imm_words.empty()) item.program.imm_words.push_back(0);
-    push({kImm,
-          0,
-          0,
-          {},
-          type == ValueType::kDouble ? type : ValueType::kInt64});
+    if (!push_imm_fixed(type == ValueType::kDouble ? type : ValueType::kInt64,
+                        0))
+      return false;
     push({kBinary, root, root + 1, BinaryOperation::kNotEquals});
     return true;
   };
@@ -311,13 +401,38 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
     using enum LambScalar::Kind;
     using MO = LambScalar::MaskOp;
     const bool compare = LambScalar::IsComparisonPredicate(op);
-    auto operand = [&](const Expression& e) {
+    const LitCtx saved_ctx = lit_ctx;
+    LitCtx lhs_ctx = LitCtx::kGeneral;
+    LitCtx rhs_ctx = LitCtx::kGeneral;
+    if (!nullif) {
+      using enum BinaryOperation;
+      if (op == kMultiply) {
+        lhs_ctx = rhs_ctx = LitCtx::kMul;
+      } else if (op == kAdd || op == kSubtract) {
+        lhs_ctx = rhs_ctx = LitCtx::kArith;
+      } else if (op == kDivide || op == kModulo) {
+        lhs_ctx = LitCtx::kArith;
+        rhs_ctx = LitCtx::kDivModRhs;
+      } else if (op == kShiftLeft || op == kShiftRight) {
+        rhs_ctx = LitCtx::kShiftRhs;
+      } else if (op == kEquals && saved_ctx == LitCtx::kCaseConst) {
+        lhs_ctx = rhs_ctx = LitCtx::kCaseConst;
+      }
+    }
+    auto operand = [&](const Expression& e, LitCtx child_ctx) {
       if (code.size() >= UINT32_MAX - 1) return false;
       const bool logical = LambScalar::IsLogical(op);
+      const LitCtx prev = lit_ctx;
+      lit_ctx = child_ctx;
+      ++expr_depth;
+      bool ok = true;
       if (null_literal(e))
         push({kNull});
-      else if (!emit(emit, e))
-        return false;
+      else
+        ok = emit(emit, e);
+      --expr_depth;
+      lit_ctx = prev;
+      if (!ok) return false;
       // AND/OR check the left value before entering the right subtree.
       // Keep this failure inside any enclosing recovery region.
       if (logical && !LambScalar::Predicate(code.back())) {
@@ -330,7 +445,7 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
              !(nullif && boolean(code.back()));
     };
     const uint32_t outer_mask = cur_mask;
-    if (!operand(left)) return false;
+    if (!operand(left, lhs_ctx)) return false;
     const auto lhs = static_cast<uint32_t>(code.size() - 1);
     if (LambScalar::IsLogical(op)) {
       cur_mask =
@@ -340,7 +455,7 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
                expr_may_have_fatal(expr_may_have_fatal, right)) {
       cur_mask = emit_mask(MO::kOnOk, lhs, outer_mask);
     }
-    if (!operand(right)) return false;
+    if (!operand(right, rhs_ctx)) return false;
     const auto rhs = static_cast<uint32_t>(code.size() - 1);
     cur_mask = outer_mask;
     if (compare && null_literal(left)) code[lhs].type = code[rhs].type;
@@ -389,6 +504,8 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
       item.inputs.push_back(*slot);
     } else if (expr->Type() == TypeTag::kConstantValue) {
       const auto& literal = expr->AsConstantValue().GetValue();
+      const bool is_param =
+          dynamic_cast<const ParameterSlot*>(expr.get()) != nullptr;
       if (literal.type == ValueType::kNumeric && !literal.IsNull()) {
         const auto slot = static_cast<uint32_t>(literals.size());
         const Numeric128& nv = literal.AsNumeric();
@@ -408,26 +525,40 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
       }
       if (LambScalar::SliceInput(literal.type) && !literal.IsNull() &&
           !literal.IsJson() && !literal.IsVector() && !literal.Collation()) {
+        const std::string_view sv = literal.value.varchar_value;
+        // Tier 1 structural slice kImm: DATE_TRUNC unit strings (never
+        // ParameterSlot). General string literals (including "" and LIKE
+        // patterns) stay kFrameSlot and specialize via Tier 2 SliceLenClass /
+        // LikeShape.
+        if (!is_param && lit_ctx == LitCtx::kDatePartUnit && sv.size() <= 32U) {
+          return push_imm_slice(literal.type, sv);
+        }
         const auto slot = static_cast<uint32_t>(literals.size());
-        const uint32_t eq = assign_eq_group(expr, slot, literal.type,
-                                            literal.value.varchar_value);
+        const uint32_t eq = assign_eq_group(expr, slot, literal.type, sv);
         push({LambScalar::Kind::kFrameSlot, slot, eq, {}, literal.type});
         if (slice_fits_u32.size() <= slot) slice_fits_u32.resize(slot + 1, 0);
-        slice_fits_u32[slot] =
-            literal.value.varchar_value.size() <= UINT32_MAX ? 1U : 0U;
-        if (bound)
-          text.emplace_back(literals.size(), literal.value.varchar_value);
+        slice_fits_u32[slot] = sv.size() <= UINT32_MAX ? 1U : 0U;
+        if (bound) text.emplace_back(literals.size(), sv);
         literals.push_back(0);
         return true;
       }
       if (!LambScalar::FixedWidth(literal.type) || literal.IsUnsigned() ||
           literal.IsNull())
         return false;
-      const auto slot = static_cast<uint32_t>(literals.size());
       const int64_t bits =
           literal.type == ValueType::kDouble
               ? std::bit_cast<int64_t>(literal.value.double_value)
               : literal.value.int_value;
+      // Tier 1 structural fixed-width kImm (never ParameterSlot; DATE/TIME
+      // literals remain rebindable kFrameSlot).
+      if (!is_param && lit_ctx != LitCtx::kInList &&
+          ((literal.type == ValueType::kInt64 &&
+            is_structural_int_imm(bits, lit_ctx)) ||
+           (literal.type == ValueType::kDouble &&
+            is_structural_double_imm(literal.value.double_value)))) {
+        return push_imm_fixed(literal.type, bits);
+      }
+      const auto slot = static_cast<uint32_t>(literals.size());
       const uint32_t eq = assign_eq_group(
           expr, slot, literal.type,
           std::string_view(reinterpret_cast<const char*>(&bits), sizeof(bits)));
@@ -481,11 +612,18 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
             expr_may_have_fatal(expr_may_have_fatal, candidate)) {
           cur_mask = emit_mask(MO::kOnOk, probe, arm_mask);
         }
-        if (null_literal(candidate))
+        if (null_literal(candidate)) {
           push({kNull, 0, 0, {}, domain});
-        else if (!self(self, candidate) || boolean(code.back()) ||
-                 collated(code.back()))
-          return false;
+        } else {
+          const LitCtx prev = lit_ctx;
+          lit_ctx = LitCtx::kInList;
+          ++expr_depth;
+          const bool ok_cand = self(self, candidate);
+          --expr_depth;
+          lit_ctx = prev;
+          if (!ok_cand || boolean(code.back()) || collated(code.back()))
+            return false;
+        }
         cur_mask = arm_mask;
         // A syntactic NULL has no evaluation to share. Give each use its
         // candidate's type, even after leading NULLs in the list.
@@ -629,6 +767,25 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
         }
         for (size_t i = 1; i < args.size(); ++i)
           if (IsRawDatePartTokenArg(call->FuncId(), i, args[i])) return false;
+        const F fid = call->FuncId();
+        auto builtin_arg_ctx = [&](size_t idx) noexcept -> LitCtx {
+          if (idx == 1) {
+            if (fid == F::kDiv || fid == F::kMod || fid == F::kSafeDivide)
+              return LitCtx::kDivModRhs;
+            if (fid == F::kInternalShiftLeft || fid == F::kInternalShiftRight)
+              return LitCtx::kShiftRhs;
+            if (fid == F::kSafeMultiply) return LitCtx::kMul;
+            if (fid == F::kSafeAdd || fid == F::kSafeSubtract)
+              return LitCtx::kArith;
+            if (LambScalar::IsSubstring(fid) || fid == F::kLpad ||
+                fid == F::kRpad)
+              return LitCtx::kSubstrArg;
+            if (fid == F::kDateTrunc) return LitCtx::kDatePartUnit;
+          } else if (idx == 2) {
+            if (LambScalar::IsSubstring(fid)) return LitCtx::kSubstrArg;
+          }
+          return LitCtx::kGeneral;
+        };
         uint32_t a1 = 0, a2 = 0, ok_arg0 = 0;
         std::optional<ValueType> second, third;
         if (args.size() >= 2) {
@@ -637,8 +794,13 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
             ok_arg0 = emit_mask(MO::kOnOk, child, outer_mask);
             cur_mask = ok_arg0;
           }
-          if (!self(self, args[1]) || code.size() >= UINT32_MAX - 1 ||
-              boolean(code.back()))
+          const LitCtx prev = lit_ctx;
+          lit_ctx = builtin_arg_ctx(1);
+          ++expr_depth;
+          const bool ok1 = self(self, args[1]);
+          --expr_depth;
+          lit_ctx = prev;
+          if (!ok1 || code.size() >= UINT32_MAX - 1 || boolean(code.back()))
             return false;
           cur_mask = outer_mask;
           a1 = static_cast<uint32_t>(code.size() - 1);
@@ -654,8 +816,13 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
             if (can_err[a1]) m = emit_mask(MO::kOnOk, a1, m);
             cur_mask = m;
           }
-          if (!self(self, args[2]) || code.size() >= UINT32_MAX - 1 ||
-              boolean(code.back()))
+          const LitCtx prev = lit_ctx;
+          lit_ctx = builtin_arg_ctx(2);
+          ++expr_depth;
+          const bool ok2 = self(self, args[2]);
+          --expr_depth;
+          lit_ctx = prev;
+          if (!ok2 || code.size() >= UINT32_MAX - 1 || boolean(code.back()))
             return false;
           cur_mask = outer_mask;
           a2 = static_cast<uint32_t>(code.size() - 1);
@@ -704,13 +871,19 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
         return false;
       }
       bool mixed = false, predicate = false;
-      auto arm = [&](const Expression& e) {
+      auto arm = [&](const Expression& e, LitCtx arm_ctx = LitCtx::kGeneral) {
         if (code.size() >= UINT32_MAX - 1) return false;
         if (!e || null_literal(e)) {
           push({kNull, 0, 0, {}, ValueType::kNull});
           return true;
         }
-        if (!self(self, e)) return false;
+        const LitCtx prev = lit_ctx;
+        lit_ctx = arm_ctx;
+        ++expr_depth;
+        const bool ok_arm = self(self, e);
+        --expr_depth;
+        lit_ctx = prev;
+        if (!ok_arm) return false;
         const bool test = predicate_arm();
         if (type != ValueType::kNull && predicate != test) return false;
         predicate = test;
@@ -742,13 +915,21 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
         uint32_t mask;
       };
       std::vector<PendingMerge> merges;
-      auto when = [&](const Expression& test, const Expression& value) {
+      auto when = [&](const Expression& test, const Expression& value,
+                      bool is_case_expr = false) {
         const uint32_t cond_mask = cur_mask;
-        if (!condition(self, test) || code.size() >= UINT32_MAX - 2)
-          return false;
+        const LitCtx prev = lit_ctx;
+        if (is_case_expr) lit_ctx = LitCtx::kCaseConst;
+        ++expr_depth;
+        const bool ok_cond = condition(self, test);
+        --expr_depth;
+        lit_ctx = prev;
+        if (!ok_cond || code.size() >= UINT32_MAX - 2) return false;
         const auto pred = last();
         cur_mask = emit_mask(MO::kIsTrue, pred, cond_mask);
-        if (!arm(value) || code.size() >= UINT32_MAX - 2) return false;
+        if (!arm(value, is_case_expr ? LitCtx::kCaseConst : LitCtx::kGeneral) ||
+            code.size() >= UINT32_MAX - 2)
+          return false;
         merges.push_back({kSelect, pred, last(), cond_mask});
         cur_mask = emit_mask(MO::kIsNotTrue, pred, cond_mask);
         return true;
@@ -757,8 +938,8 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
         const auto& branch = expr->AsCaseExpression();
         if (branch.when_clauses_.empty()) return false;
         for (const auto& [test, value] : branch.when_clauses_)
-          if (!when(test, value)) return false;
-        if (!arm(branch.else_clause_)) return false;
+          if (!when(test, value, /*is_case_expr=*/true)) return false;
+        if (!arm(branch.else_clause_, LitCtx::kCaseConst)) return false;
       } else {
         const auto& args = call->Args();
         if (std::ranges::any_of(args, [](const auto& a) { return !a; }))
@@ -2426,6 +2607,18 @@ bool ProvidesPrefix(const LambOp& input, std::span<const HighOrderKey> prefix) {
   return true;
 }
 
+bool IncrementalSortPrefixProven(const LambOp& node, const LambOp& input) {
+  if (ProvidesPrefix(input, node.OrderKeys())) return true;
+  const auto* inc = std::get_if<LambIncrementalSort>(&node.attrs);
+  if (!inc || !inc->planner_prefix_proven || node.shared_cte ||
+      input.shared_cte || node.OrderKeys().empty()) {
+    return false;
+  }
+  return std::ranges::all_of(node.OrderKeys(), [&](const HighOrderKey& term) {
+    return term.column_slot && *term.column_slot < input.schema.ColumnCount();
+  });
+}
+
 bool CoversPartition(const LambOp& window, const LambOp& input);
 std::optional<LambDistinct::Slots> AdjacentKeys(const LambOp& op,
                                                 const LambOp& input);
@@ -2700,6 +2893,29 @@ struct PartitionKeyInfo {
   LambHashSpec spec;
   std::vector<size_t> in_slots;
   std::vector<size_t> out_slots;
+  // For kInner joins, right-side join key output slots are value-equivalent
+  // to left-side join key output slots (neither can be NULL when !null_safe).
+  std::vector<size_t> alt_out_slots;
+
+  [[nodiscard]] bool MatchesOutSlots(
+      std::span<const size_t> mapped) const noexcept {
+    if (out_slots.size() != mapped.size()) return false;
+    bool exact = true;
+    for (size_t k = 0; k < mapped.size(); ++k) {
+      if (out_slots[k] != mapped[k]) {
+        exact = false;
+        break;
+      }
+    }
+    if (exact) return true;
+    if (alt_out_slots.size() != mapped.size()) return false;
+    for (size_t k = 0; k < mapped.size(); ++k) {
+      if (mapped[k] != out_slots[k] && mapped[k] != alt_out_slots[k]) {
+        return false;
+      }
+    }
+    return true;
+  }
 };
 
 [[nodiscard]] bool RequiresOrderPreservation(const LambOp& n) noexcept {
@@ -2819,9 +3035,51 @@ struct PartitionKeyInfo {
     }
     return info;
   }
-  // Fail closed on kJoin until PipelinePartitionChain models build-side
-  // inputs (inputs[1]), left/right key collations, and outer/mark/single
-  // left-key output slot identity.
+  if (n.op == HighOp::kJoin) {
+    const auto& j = n.Join();
+    if (!j || j->lookup || j->nested_loop || j->semi_reduction ||
+        !j->projection.empty() || n.inputs.size() != 2U ||
+        n.inputs[0].keys.empty() ||
+        n.inputs[0].keys.size() != n.inputs[1].keys.size() ||
+        std::ranges::any_of(j->null_safe, [](bool s) { return s; })) {
+      return std::nullopt;
+    }
+    if (j->kind != JoinKind::kInner && j->kind != JoinKind::kLeftOuter &&
+        j->kind != JoinKind::kSemi && j->kind != JoinKind::kAnti) {
+      return std::nullopt;
+    }
+    const Schema& right_schema = code[n.inputs[1].producer].schema;
+    const size_t left_cols = in_schema.ColumnCount();
+    const bool track_alt =
+        j->kind == JoinKind::kInner &&
+        left_cols + right_schema.ColumnCount() == n.schema.ColumnCount();
+    for (size_t k = 0; k < n.inputs[0].keys.size(); ++k) {
+      const size_t lk = n.inputs[0].keys[k];
+      const size_t rk = n.inputs[1].keys[k];
+      if (lk >= left_cols || rk >= right_schema.ColumnCount()) {
+        return std::nullopt;
+      }
+      const Column& lc = in_schema.GetColumn(lk);
+      const Column& rc = right_schema.GetColumn(rk);
+      if (lc.Type() != rc.Type() || lc.IsUnsigned() != rc.IsUnsigned() ||
+          lc.GetCollation() != rc.GetCollation()) {
+        return std::nullopt;
+      }
+      if (!push_key(info, lk, lk, false)) return std::nullopt;
+      if (track_alt) {
+        const size_t alt_slot = left_cols + rk;
+        if (alt_slot >= n.schema.ColumnCount()) return std::nullopt;
+        const Column& alt_col = n.schema.GetColumn(alt_slot);
+        if (alt_col.Type() != lc.Type() ||
+            alt_col.IsUnsigned() != lc.IsUnsigned() ||
+            alt_col.GetCollation() != lc.GetCollation()) {
+          return std::nullopt;
+        }
+        info.alt_out_slots.push_back(alt_slot);
+      }
+    }
+    return info;
+  }
   return std::nullopt;
 }
 
@@ -3030,7 +3288,7 @@ Status VerifyLamb(std::span<const LambOp> code, const HighInput& output) {
         (!CanForwardSingleton(code, n) || n.working_set_bytes != 0))
       return invalid("unproven singleton identity");
     if (n.op == HighOp::kIncrementalSort &&
-        !ProvidesPrefix(code[n.inputs.front().producer], n.OrderKeys()))
+        !IncrementalSortPrefixProven(n, code[n.inputs.front().producer]))
       return invalid("unproven incremental sort prefix");
     if (n.op == HighOp::kUniqueAdjacent) {
       const auto& edge = n.inputs.front();
@@ -3097,11 +3355,16 @@ Status VerifyLamb(std::span<const LambOp> code, const HighInput& output) {
         return invalid("duplicate L12 partition chain stage_index");
       entry.second.push_back(pc.stage_index);
       if (pc.stage_index > 0) {
+        if (n.op == HighOp::kJoin)
+          return invalid("kJoin cannot follow another L12 chain stage");
         auto count_uses = [&](size_t target) {
           size_t uses = output.producer == target ? 1U : 0U;
           for (const auto& consumer : code) {
             for (const auto& edge : consumer.inputs) {
               if (edge.producer == target) ++uses;
+            }
+            for (const auto& call : consumer.regions) {
+              if (call.error.ok() && call.root == target) ++uses;
             }
           }
           return uses;
@@ -3116,7 +3379,7 @@ Status VerifyLamb(std::span<const LambOp> code, const HighInput& output) {
             prev.partition_chain->chain_length != pc.chain_length ||
             prev.partition_chain->stage_index + 1U != pc.stage_index ||
             !prev_info || !prev_info->spec.CompatibleWith(info->spec) ||
-            prev_info->out_slots != link->mapped_in_slots)
+            !prev_info->MatchesOutSlots(link->mapped_in_slots))
           return invalid("invalid L12 partition chain link");
       }
     }
@@ -5003,6 +5266,9 @@ void HighProgram::BindPartitionChains() {
     for (const auto& edge : n.inputs) {
       if (edge.producer < users.size()) ++users[edge.producer];
     }
+    for (const auto& call : n.regions) {
+      if (call.error.ok() && call.root < users.size()) ++users[call.root];
+    }
   }
   if (output_.producer < users.size()) ++users[output_.producer];
 
@@ -5012,14 +5278,16 @@ void HighProgram::BindPartitionChains() {
   for (size_t i = 0; i < nodes_.size(); ++i) {
     nodes_[i].partition_chain.reset();
     key_info[i] = ExtractPartitionKeys(nodes_, i);
-    if (!key_info[i] || nodes_[i].inputs.empty()) continue;
+    if (!key_info[i] || nodes_[i].inputs.empty() ||
+        nodes_[i].op == HighOp::kJoin)
+      continue;
     const auto link =
         FindPartitionChainPrev(nodes_, i, user_count, key_info[i]->in_slots);
     if (!link) continue;
     const size_t prev = link->producer;
     if (prev >= i || !key_info[prev]) continue;
     if (!key_info[prev]->spec.CompatibleWith(key_info[i]->spec) ||
-        key_info[prev]->out_slots != link->mapped_in_slots)
+        !key_info[prev]->MatchesOutSlots(link->mapped_in_slots))
       continue;
     if (!nodes_[prev].partition_chain) {
       const auto cid = static_cast<uint32_t>(chains.size());
@@ -5049,17 +5317,35 @@ void HighProgram::BindPartitionChains() {
 void HighProgram::BindBlockingStages() {
   for (size_t i = 0; i < nodes_.size(); ++i) {
     auto& node = nodes_[i];
+    if (const auto& join = node.Join();
+        join != nullptr && !join->allow_build_side_flip &&
+        join->dynamic_filter && join->kind == JoinKind::kInner &&
+        !join->lookup && !join->nested_loop && !join->semi_reduction &&
+        !node.predicate && node.inputs.size() == 2 &&
+        !node.inputs[0].keys.empty() &&
+        node.inputs[0].keys.size() == node.inputs[1].keys.size() &&
+        std::ranges::none_of(join->null_safe, [](bool safe) { return safe; })) {
+      auto updated = std::make_shared<HighJoin>(*join);
+      updated->allow_build_side_flip = true;
+      node.attrs = std::move(updated);
+    }
     node.singleton_identity = node.inputs.size() == 1 &&
                               Cardinality(node.inputs.front().producer)
                                       .upper_bound.value_or(SIZE_MAX) <= 1 &&
                               CanForwardSingleton(nodes_, node);
     node.working_set_bytes = node.singleton_identity ? 0 : WorkingSet(*this, i);
   }
+  if (std::ranges::any_of(nodes_,
+                          [](const LambOp& n) { return !n.regions.empty(); })) {
+    BindPartitionChains();
+  }
 }
 
 void HighProgram::BindScalarStages(const LambEditor* edit) {
   passes_.stage_opt_regions = 0;
   passes_.stage_opt_fused_spans = 0;
+  passes_.stage_opt_fanout_groups = 0;
+  passes_.stage_opt_fanout_branches = 0;
   passes_.stage_opt_unchecked = 0;
   passes_.stage_opt_in_range = 0;
 
@@ -5218,8 +5504,11 @@ void HighProgram::BindScalarStages(const LambEditor* edit) {
       const auto& n = nodes_[i];
       DomainKind dk = DomainKind::kBase;
       bool eligible = false;
+      bool terminal_reduce = false;
       if (n.op == HighOp::kScan || n.op == HighOp::kVectorScan ||
           n.op == HighOp::kIndexScan || n.op == HighOp::kIndexOnlyScan) {
+        eligible = true;
+      } else if (n.op == HighOp::kAlias && n.shared_cte != 0) {
         eligible = true;
       } else if (n.op == HighOp::kFilter && n.FilterStage()) {
         dk = DomainKind::kSubset;
@@ -5229,25 +5518,46 @@ void HighProgram::BindScalarStages(const LambEditor* edit) {
         dk = DomainKind::kBase;
         eligible = true;
       } else if (n.op == HighOp::kReduce) {
-        // Even an ungrouped kReduce is a blocking aggregation boundary, not a
-        // multiplicity-weighted scalar pipeline domain.
+        // Bare Scan -> Reduce stays an unfused blocking boundary, while a
+        // Filter/Map/SharedCTE -> Reduce chain closes a fused span / fanout.
         dk = DomainKind::kGroup;
+        if (n.Reduction() && n.inputs.size() == 1 &&
+            n.inputs.front().producer < i) {
+          const auto& prod = nodes_[n.inputs.front().producer];
+          terminal_reduce =
+              (prod.op == HighOp::kFilter && prod.FilterStage()) ||
+              (prod.op == HighOp::kMap && prod.ProjectionStage() &&
+               !prod.ProjectionStage()->items.empty()) ||
+              (prod.op == HighOp::kAlias && prod.shared_cte != 0) ||
+              (edit->Users(n.inputs.front().producer).size() >= 2 &&
+               (prod.op == HighOp::kScan || prod.op == HighOp::kIndexScan ||
+                prod.op == HighOp::kIndexOnlyScan));
+        }
       } else if (n.op == HighOp::kUnnest) {
         dk = DomainKind::kExpand;
       }
+      const auto ucnt = static_cast<uint32_t>(edit->Users(i).size());
       descs.push_back(FusionNodeDesc{
           .domain_kind = dk,
           .producer = n.inputs.size() == 1
                           ? static_cast<uint32_t>(n.inputs.front().producer)
                           : FusionNodeDesc::kNoProducer,
-          .user_count = static_cast<uint32_t>(edit->Users(i).size()),
+          .user_count = ucnt,
           .scalar_eligible = eligible,
           .shared_cte = n.shared_cte != 0,
           .has_regions = !n.regions.empty(),
           .covers_input = true,
+          .terminal_reduce_sink = terminal_reduce,
+          .allow_multi_consumer = eligible && ucnt >= 2 && n.regions.empty(),
       });
     }
     passes_.stage_opt_fused_spans = PlanMaximalFusion(descs).size();
+    for (const FanoutGroup& fg : PlanMultiConsumerFanout(descs)) {
+      if (fg.producer < nodes_.size() && fg.consumers.size() >= 2) {
+        ++passes_.stage_opt_fanout_groups;
+        passes_.stage_opt_fanout_branches += fg.consumers.size();
+      }
+    }
   }
 }
 
@@ -6736,10 +7046,25 @@ void LambEditor::Changed(std::vector<uint8_t> changed) {
     auto& n = nodes_[i];
     if (fwd & Impact::kDistribution) {
       n.planned_rows = n.access_rows = 0;
-      if (auto spec = n.ReduceSpec(); spec && spec->group_domain) {
+      if (auto spec = n.ReduceSpec();
+          spec && (spec->group_domain || spec->planner_order_proven)) {
         auto local = std::make_shared<LambReduceSpec>(*spec);
         local->group_domain = 0;
+        if (local->planner_order_proven) {
+          local->planner_order_proven = false;
+          local->stream_aggregate = false;
+          n.downgrade = "StreamAgg:order_unproven";
+        }
         n.attrs = std::move(local);
+      }
+      if (auto* distinct = n.Distinct();
+          distinct && distinct->planner_order_proven) {
+        distinct->planner_order_proven = false;
+        if (n.op == HighOp::kUniqueAdjacent) n.op = HighOp::kDistinct;
+      }
+      if (auto* inc = std::get_if<LambIncrementalSort>(&n.attrs);
+          inc && inc->planner_prefix_proven) {
+        inc->planner_prefix_proven = false;
       }
     }
     if ((fwd & Impact::kOrder) && !n.inputs.empty()) n.provided_order.clear();
@@ -7081,9 +7406,23 @@ std::optional<LambDistinct::Slots> AdjacentKeys(const LambOp& op,
   const auto& schema = input.schema;
   const auto& distinct = *op.Distinct();
   const auto& keys = input.provided_order;
-  if (keys.empty() || op.shared_cte || input.shared_cte ||
+  if (op.shared_cte || input.shared_cte ||
       op.schema.ColumnCount() != schema.ColumnCount())
     return {};
+  if (distinct.planner_order_proven && distinct.KeySlots().empty() &&
+      distinct.Readers().empty() && schema.ColumnCount() > 0) {
+    bool ok = true;
+    for (size_t i = 0; i < schema.ColumnCount(); ++i) {
+      const auto& column = schema.GetColumn(i);
+      if (!lowering_admission::CanLowerSortDistinctColumn(
+              column, CollationOf(column.GetCollation()))) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) return LambDistinct::Slots{};
+  }
+  if (keys.empty()) return {};
   LambDistinct::Slots slots = distinct.KeySlots();
   for (const auto& expr : distinct.Readers()) {
     auto slot = high_detail::ResolveColumnExprOffset(schema, expr);
@@ -7188,7 +7527,7 @@ void HighProgram::AnalyzeOrder() {
     // Rebinding a producer, even behind a projection, can split a run.
     // Restore the full sort before advertising order to later consumers.
     if (n.op == HighOp::kIncrementalSort &&
-        !ProvidesPrefix(input, n.OrderKeys())) {
+        !IncrementalSortPrefixProven(n, input)) {
       auto& terms = std::get<LambIncrementalSort>(n.attrs);
       for (auto& key : terms.suffix) terms.keys.push_back(std::move(key));
       n.attrs = LambOrdering{std::move(terms.keys)};
@@ -7276,14 +7615,47 @@ void HighProgram::AnalyzeOrder() {
         }
         break;
       }
-      case HighOp::kLateMaterializationJoin: {
-        // Only kRowId unconditionally runs the serial, left-order-preserving
-        // LateMaterializationJoin. Equi-key/unique-winner modes can fall back
-        // at lowering or Open() time (stale index / lock miss) to
-        // OocAdaptiveHashProbeSource, which reorders under spill/parallelism.
+      case HighOp::kJoin: {
+        // LookupJoin is serial and emits matches (and unmatched left rows) in
+        // exact left arrival order; its lowering-time and Open()-time
+        // stale-index hash fallbacks set preserve_probe_order=true for these
+        // shapes (and DHJ cannot wrap a preserve_probe_order probe stream).
         const auto& join = n.Join();
+        if (!join || n.shared_cte || input.shared_cte || n.HasHashBuild() ||
+            n.inputs.size() != 1 || join->table == nullptr ||
+            join->index == nullptr || !join->lookup.has_value() ||
+            join->nested_loop || join->left_keys.empty() ||
+            join->left_keys.size() != join->right_keys.size() ||
+            std::ranges::any_of(join->null_safe, [](bool s) { return s; })) {
+          break;
+        }
+        const JoinKind kind = join->kind;
+        if (kind != JoinKind::kInner && kind != JoinKind::kLeftOuter &&
+            kind != JoinKind::kSemi && kind != JoinKind::kAnti) {
+          break;
+        }
+        for (const auto& key : keys) {
+          if (key.slot >= input.schema.ColumnCount() ||
+              key.slot >= n.schema.ColumnCount()) {
+            break;
+          }
+          order.push_back(key);
+        }
+        break;
+      }
+      case HighOp::kLateMaterializationJoin: {
+        // kRowId and equi-key/unique-winner modes preserve left arrival order:
+        // LateMaterializationJoin is serial, its stale-index hash fallback sets
+        // preserve_probe_order=true, and BuildLateMatCrossFallback creates a
+        // serial outer-left OocLazyCrossJoinSource (kInner).
+        const auto& join = n.Join();
+        const bool equi_key_ok =
+            join != nullptr && join->table != nullptr &&
+            join->kind == JoinKind::kInner && !join->left_keys.empty() &&
+            join->left_keys.size() == join->right_keys.size();
         if (!join || n.shared_cte || input.shared_cte ||
-            join->identity != LateMaterializationIdentity::kRowId) {
+            (join->identity != LateMaterializationIdentity::kRowId &&
+             !equi_key_ok)) {
           break;
         }
         for (const auto& key : keys) {
@@ -7311,19 +7683,22 @@ void HighProgram::AnalyzeOrder() {
           const Collation col_collation =
               CollationOf(n.schema.GetColumn(i).GetCollation());
           if (spec->stream_aggregate) {
-            if (input.shared_cte || i >= keys.size()) break;
-            const auto& expr = spec->groups[i].expression;
-            const auto slot =
-                high_detail::ResolveColumnExprOffset(input.schema, expr);
-            const auto& have = keys[i];
-            if (!slot || have.slot != *slot || !have.ascending ||
-                !have.nulls_first.value_or(true) ||
-                have.collation != col_collation ||
-                CollationOf(input.schema.GetColumn(*slot).GetCollation()) !=
-                    col_collation ||
-                (CollationOfExpression(expr) == Collation::kCaseInsensitive &&
-                 col_collation != Collation::kCaseInsensitive)) {
-              break;
+            if (input.shared_cte) break;
+            if (!spec->planner_order_proven) {
+              if (i >= keys.size()) break;
+              const auto& expr = spec->groups[i].expression;
+              const auto slot =
+                  high_detail::ResolveColumnExprOffset(input.schema, expr);
+              const auto& have = keys[i];
+              if (!slot || have.slot != *slot || !have.ascending ||
+                  !have.nulls_first.value_or(true) ||
+                  have.collation != col_collation ||
+                  CollationOf(input.schema.GetColumn(*slot).GetCollation()) !=
+                      col_collation ||
+                  (CollationOfExpression(expr) == Collation::kCaseInsensitive &&
+                   col_collation != Collation::kCaseInsensitive)) {
+                break;
+              }
             }
           }
           order.push_back({i, true, true, col_collation});
@@ -7389,7 +7764,10 @@ void HighProgram::AnalyzeOrder() {
 
 void HighProgram::DiscardStatementHints() {
   for (auto& node : nodes_) {
-    if (auto* window = node.Window()) window->ranking_limit.reset();
+    if (auto* window = node.Window(); window && window->ranking_limit &&
+                                      window->ranking_limit->from_consumer) {
+      window->ranking_limit.reset();
+    }
     node.vector_range.reset();
   }
 }
@@ -7399,6 +7777,18 @@ void HighProgram::DiscardStatementHints() {
 void HighProgram::PlanConsumerHints(const LambEditor& edit) {
   using namespace high_detail;
   DiscardStatementHints();
+  // Preserve pre-imported (`!from_consumer`) ranking limits only when the
+  // window sits on a private single-user chain and still passes `Supports`.
+  for (size_t i = 0; i < nodes_.size(); ++i) {
+    if (auto* window = nodes_[i].Window(); window && window->ranking_limit) {
+      if (edit.Users(i).size() != 1 || nodes_[i].shared_cte || !window->spec ||
+          !HighRankingLimit::Supports(window->spec->outputs,
+                                      window->ranking_limit->slot,
+                                      window->ranking_limit->limit)) {
+        window->ranking_limit.reset();
+      }
+    }
+  }
   for (const auto& n : nodes_) {
     if (n.op != HighOp::kFilter && n.op != HighOp::kTopN) continue;
     if (n.op == HighOp::kFilter && (!n.predicate || n.predicate_enforced ||
@@ -7505,7 +7895,14 @@ void HighProgram::PlanConsumerHints(const LambEditor& edit) {
         }
       }
       if (best_limit) {
-        target.Window()->ranking_limit = *best_limit;
+        best_limit->from_consumer = true;
+        auto& cur = target.Window()->ranking_limit;
+        if (!cur || cur->from_consumer) {
+          if (!cur || best_limit->limit < cur->limit) cur = *best_limit;
+        } else if (cur->slot == best_limit->slot &&
+                   best_limit->limit < cur->limit) {
+          cur->limit = best_limit->limit;
+        }
       }
       continue;
     }
@@ -7738,6 +8135,13 @@ Status HighProgram::AppendRegion(size_t caller, Region region,
   region.root = region.begin + body.output_.producer;
   const size_t region_base = region_count_;
   region_count_ += body.region_count_;
+  uint32_t chain_base = static_cast<uint32_t>(passes_.partition_chains);
+  for (const auto& existing : nodes_) {
+    if (existing.partition_chain) {
+      chain_base =
+          std::max(chain_base, existing.partition_chain->chain_id + 1U);
+    }
+  }
   for (auto& fact : body.cardinality_) {
     if (fact.snapshot_source) fact.snapshot_source->producer += region.begin;
   }
@@ -7745,6 +8149,7 @@ Status HighProgram::AppendRegion(size_t caller, Region region,
                       body.cardinality_.end());
   for (auto& n : body.nodes_) {
     n.origin.region += region_base;
+    if (n.partition_chain) n.partition_chain->chain_id += chain_base;
     if (n.Stage()) n.Stage()->domain.producer += region.begin;
     for (auto& edge : n.inputs) edge.producer += region.begin;
     if (auto prior = n.Reduction(); prior && !prior->transitions.empty()) {
@@ -7771,9 +8176,13 @@ Status HighProgram::AppendRegion(size_t caller, Region region,
   passes_.folded_empty += body.passes_.folded_empty;
   passes_.stage_opt_regions += body.passes_.stage_opt_regions;
   passes_.stage_opt_fused_spans += body.passes_.stage_opt_fused_spans;
+  passes_.stage_opt_fanout_groups += body.passes_.stage_opt_fanout_groups;
+  passes_.stage_opt_fanout_branches += body.passes_.stage_opt_fanout_branches;
   passes_.stage_opt_unchecked += body.passes_.stage_opt_unchecked;
   passes_.stage_opt_in_range += body.passes_.stage_opt_in_range;
+  passes_.partition_chains += body.passes_.partition_chains;
   nodes_[caller].regions.push_back(std::move(region));
+  BindPartitionChains();
   return Status::kSuccess;
 }
 
@@ -8024,11 +8433,16 @@ std::string HighProgram::Explain() const {
       out << " identity_map(removed=" << passes_.removed_identity_maps << ")";
     if (passes_.folded_empty)
       out << " empty_fold(rewritten=" << passes_.folded_empty << ")";
-    if (passes_.stage_opt_regions || passes_.stage_opt_fused_spans)
+    if (passes_.stage_opt_regions || passes_.stage_opt_fused_spans ||
+        passes_.stage_opt_fanout_groups) {
       out << " stage_opt(regions=" << passes_.stage_opt_regions
-          << ",fused=" << passes_.stage_opt_fused_spans
-          << ",unchecked=" << passes_.stage_opt_unchecked
+          << ",fused=" << passes_.stage_opt_fused_spans;
+      if (passes_.stage_opt_fanout_groups)
+        out << ",fanout=" << passes_.stage_opt_fanout_groups << "/"
+            << passes_.stage_opt_fanout_branches;
+      out << ",unchecked=" << passes_.stage_opt_unchecked
           << ",in_range=" << passes_.stage_opt_in_range << ")";
+    }
     out << "\n";
     const std::pair<const char*, size_t> fired[] = {
         {"R1", passes_.removed_identity_maps},

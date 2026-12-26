@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -29,7 +30,9 @@
 #include <utility>
 #include <vector>
 #ifndef _WIN32
+#include <fcntl.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 #include "common/platform/process.hpp"
@@ -39,6 +42,7 @@
 #endif
 
 #include "common/constants.hpp"
+#include "common/crc32c.hpp"
 #include "common/decoder.hpp"
 #include "common/encoder.hpp"
 #include "common/parallel_work.hpp"
@@ -82,6 +86,10 @@ Status Err(StatusCode code, std::string msg) {
 void RemoveSilent(const std::string& path) {
   std::error_code ec;
   std::filesystem::remove(path, ec);
+}
+
+std::string CeFeedbackPathForDb(const std::string& db_name) {
+  return db_name.empty() ? std::string() : (db_name + ".cefb");
 }
 
 StatusOr<bool> PathExistsOrIoErr(const std::string& path,
@@ -924,6 +932,7 @@ StatusOr<std::unique_ptr<Database>> Database::Create(std::string_view dbname,
       page_id_t first_pid{0};
       uint64_t rows{0};
       uint64_t mods{0};
+      uint64_t del_mods{0};
       int64_t analyzed_at_ms{0};
       uint64_t layout_generation{0};
     };
@@ -938,6 +947,7 @@ StatusOr<std::unique_ptr<Database>> Database::Create(std::string_view dbname,
         uint32_t expected_cols = 0;
         bool has_tbl = false;
         uint64_t pm_mods = 0;
+        uint64_t pm_del = 0;
         // Read catalog_ directly (avoiding GetTable's TLCS attach) and decode
         // only TLSTMET9; column/FD/sample/ext subkeys stay lazy until the first
         // GetStatistics() call.
@@ -956,6 +966,7 @@ StatusOr<std::unique_ptr<Database>> Database::Create(std::string_view dbname,
                     database->storage_->pm_->GetTableLayoutMeta(first_pid);
                 lmeta.has_value()) {
               pm_mods = lmeta->committed_mutations;
+              pm_del = lmeta->committed_deleted_mutations;
             }
           }
         } else if (cat_or.GetStatus() != Status::kNotExists) {
@@ -972,11 +983,22 @@ StatusOr<std::unique_ptr<Database>> Database::Create(std::string_view dbname,
         if (has_tbl && meta.column_count != expected_cols) {
           return Status::kCorrupt;
         }
+        const uint64_t mods = std::max(meta.modification_count, pm_mods);
+        uint64_t del_mods = 0;
+        if (pm_mods > meta.modification_count) {
+          del_mods = pm_del;
+        } else if (meta.modification_count > pm_mods) {
+          del_mods = meta.deleted_modification_count;
+        } else {
+          del_mods = std::max(meta.deleted_modification_count, pm_del);
+        }
+        del_mods = std::min(del_mods, mods);
         loaded.push_back(PersistedFreshness{
             .key = AsciiToLower(tname),
             .first_pid = first_pid,
             .rows = meta.row_count,
-            .mods = std::max(meta.modification_count, pm_mods),
+            .mods = mods,
+            .del_mods = del_mods,
             .analyzed_at_ms = meta.analyzed_at_ms,
             .layout_generation = meta.layout_generation,
         });
@@ -991,12 +1013,14 @@ StatusOr<std::unique_ptr<Database>> Database::Create(std::string_view dbname,
       entry.first_pid = s.first_pid;
       entry.analyzed_rows = s.rows;
       entry.committed_mutations = s.mods;
+      entry.committed_deleted_mutations = s.del_mods;
       if (!was_dirty && s.mods > 0) {
         database->dirty_tables_hint_.fetch_add(1, std::memory_order_relaxed);
       } else if (was_dirty && s.mods == 0) {
         DecrementPendingHint(database->dirty_tables_hint_);
       }
       entry.layout_generation = s.layout_generation;
+      entry.persisted_analyzed_at_ms = s.analyzed_at_ms;
       if (s.analyzed_at_ms > 0) {
         entry.last_analyzed_steady_ms = PersistedWallMsToSteadyMs(
             s.analyzed_at_ms, wall_now_ms, steady_now_ms);
@@ -1033,6 +1057,18 @@ StatusOr<std::unique_ptr<Database>> Database::Create(std::string_view dbname,
     }
   }
   database_files::RegisterCreated(dbname);
+  if (const Status ce_st = database->LoadSharedCeFeedback(); !ce_st.ok()) {
+    LOG(WARN) << "Database::Create: ignoring corrupt/unreadable CE feedback "
+                 "sidecar for "
+              << dbname << ": " << ce_st.GetMessage();
+    const std::string cefb_path =
+        CeFeedbackPathForDb(database->storage_->DBName());
+    if (!cefb_path.empty()) {
+      RemoveSilent(cefb_path);
+      std::ignore = database_files::RemoveCeFeedbackTempFiles(cefb_path);
+    }
+    database->ClearSharedCeFeedback();
+  }
   return database;
 }
 
@@ -1051,6 +1087,7 @@ Database::Database(std::string_view /*dbname*/,
         [this](uint64_t commit_ts, std::span<const std::string> tables) {
           RecordStatsCommitTimestamp(commit_ts);
           InvalidateSharedStatsCache(commit_ts, tables);
+          InvalidateSharedCeFeedbackTables(tables);
           BumpStatsPublishEpoch();
         });
   }
@@ -1463,6 +1500,8 @@ Status WriteSplitStatistics(BPlusTree& tree, Transaction& txn,
       .layout_generation = stats.LayoutGeneration(),
       .analyzed_at_ms = stats.AnalyzedAtMs(),
       .modification_count = stats.ModificationCount(),
+      .deleted_modification_count =
+          std::min(stats.DeletedModificationCount(), stats.ModificationCount()),
       .sample_rate = sample_rate,
       .sample_rows = sample_rows,
       .sample_chunks = static_cast<slot_t>(encoded_chunks.size()),
@@ -1766,18 +1805,21 @@ StatusOr<uint64_t> DecodeTableDataEpochV1(std::string_view encoded) {
   }
 }
 
-StatusOr<std::string> EncodeExtendedStatDefV1(
+StatusOr<std::string> EncodeExtendedStatDefV2(
     const ExtendedStatDefinition& def) {
+  const bool is_expr = !def.expr_defs.empty();
+  const bool is_cols = !def.col_names.empty();
   if (def.stat_name.empty() || def.stat_name.size() > 256 ||
       def.table_canonical.empty() || def.kinds_mask == 0 ||
-      (def.kinds_mask & ~kExtStatKindAll) != 0 || def.col_names.size() < 2 ||
-      def.col_names.size() > 16) {
+      (def.kinds_mask & ~kExtStatKindAll) != 0 || (is_expr == is_cols) ||
+      (is_cols && (def.col_names.size() < 2 || def.col_names.size() > 16)) ||
+      (is_expr && (def.expr_defs.empty() || def.expr_defs.size() > 16))) {
     return StatusError(StatusCode::kInvalidArgument,
                        "invalid extended statistics definition");
   }
   std::string out;
   Encoder enc(out);
-  enc << kExtStatDefMagicV1 << std::string_view(def.stat_name)
+  enc << kExtStatDefMagicV2 << std::string_view(def.stat_name)
       << std::string_view(def.table_canonical) << def.kinds_mask
       << static_cast<slot_t>(def.col_names.size());
   for (const std::string& c : def.col_names) {
@@ -1787,11 +1829,30 @@ StatusOr<std::string> EncodeExtendedStatDefV1(
     }
     enc << std::string_view(c);
   }
+  enc << static_cast<slot_t>(def.expr_defs.size());
+  for (const ExpressionStatDef& ed : def.expr_defs) {
+    if (ed.expr_sql.empty() ||
+        ed.expr_sql.size() > kMaxExpressionStatExprBytes ||
+        ed.canonical_key.empty() || ed.canonical_key.size() > 4096 ||
+        ed.ref_cols.empty() || ed.ref_cols.size() > 16) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "invalid expression target in extended statistics");
+    }
+    enc << std::string_view(ed.expr_sql) << std::string_view(ed.canonical_key)
+        << static_cast<slot_t>(ed.ref_cols.size());
+    for (const std::string& rc : ed.ref_cols) {
+      if (rc.empty()) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "empty referenced column in expression statistics");
+      }
+      enc << std::string_view(rc);
+    }
+  }
   RETURN_IF_FAIL(enc.GetStatus());
   return out;
 }
 
-StatusOr<ExtendedStatDefinition> DecodeExtendedStatDefV1(
+StatusOr<ExtendedStatDefinition> DecodeExtendedStatDefV2(
     std::string_view encoded) {
   try {
     detail::StringViewBuffer buf(encoded);
@@ -1802,12 +1863,12 @@ StatusOr<ExtendedStatDefinition> DecodeExtendedStatDefV1(
     slot_t count = 0;
     dec >> magic >> def.stat_name >> def.table_canonical >> def.kinds_mask >>
         count;
-    if (ss.fail() || dec.Failed() || magic != kExtStatDefMagicV1 ||
+    if (ss.fail() || dec.Failed() || magic != kExtStatDefMagicV2 ||
         def.stat_name.empty() || def.stat_name.size() > 256 ||
         def.table_canonical.empty() || def.kinds_mask == 0 ||
-        (def.kinds_mask & ~kExtStatKindAll) != 0 || count < 2 || count > 16) {
+        (def.kinds_mask & ~kExtStatKindAll) != 0 || count > 16) {
       return StatusError(StatusCode::kCorrupt,
-                         "corrupt TLESDEF1 extended statistics definition");
+                         "corrupt TLESDEF2 extended statistics definition");
     }
     def.col_names.reserve(count);
     for (slot_t i = 0; i < count; ++i) {
@@ -1815,18 +1876,140 @@ StatusOr<ExtendedStatDefinition> DecodeExtendedStatDefV1(
       dec >> col;
       if (ss.fail() || dec.Failed() || col.empty()) {
         return StatusError(StatusCode::kCorrupt,
-                           "corrupt TLESDEF1 column list");
+                           "corrupt TLESDEF2 column list");
       }
       def.col_names.push_back(std::move(col));
     }
+    slot_t expr_count = 0;
+    dec >> expr_count;
+    const bool valid_cols = count >= 2 && count <= 16 && expr_count == 0;
+    const bool valid_exprs = count == 0 && expr_count >= 1 && expr_count <= 16;
+    if (ss.fail() || dec.Failed() || (!valid_cols && !valid_exprs)) {
+      return StatusError(StatusCode::kCorrupt,
+                         "corrupt TLESDEF2 target counts");
+    }
+    def.expr_defs.reserve(expr_count);
+    for (slot_t i = 0; i < expr_count; ++i) {
+      ExpressionStatDef ed;
+      slot_t ref_count = 0;
+      dec >> ed.expr_sql >> ed.canonical_key >> ref_count;
+      if (ss.fail() || dec.Failed() || ed.expr_sql.empty() ||
+          ed.expr_sql.size() > kMaxExpressionStatExprBytes ||
+          ed.canonical_key.empty() || ed.canonical_key.size() > 4096 ||
+          ref_count == 0 || ref_count > 16) {
+        return StatusError(StatusCode::kCorrupt,
+                           "corrupt TLESDEF2 expression definition");
+      }
+      ed.ref_cols.reserve(ref_count);
+      for (slot_t j = 0; j < ref_count; ++j) {
+        std::string rc;
+        dec >> rc;
+        if (ss.fail() || dec.Failed() || rc.empty()) {
+          return StatusError(StatusCode::kCorrupt,
+                             "corrupt TLESDEF2 expression ref_cols");
+        }
+        ed.ref_cols.push_back(std::move(rc));
+      }
+      def.expr_defs.push_back(std::move(ed));
+    }
     if (ss.fail() || dec.Failed() || !dec.AtEnd()) {
       return StatusError(StatusCode::kCorrupt,
-                         "TLESDEF1 trailing or truncated bytes");
+                         "TLESDEF2 trailing or truncated bytes");
     }
     return def;
   } catch (...) {
-    return StatusFromCurrentException("DecodeExtendedStatDefV1 failed");
+    return StatusFromCurrentException("DecodeExtendedStatDefV2 failed");
   }
+}
+
+std::string RewriteSqlColumnIdent(std::string_view expr_sql,
+                                  std::string_view old_col,
+                                  std::string_view new_col) {
+  std::string out;
+  out.reserve(expr_sql.size() + 16);
+  const auto is_ident_start = [](unsigned char ch) noexcept {
+    return std::isalpha(ch) != 0 || ch == '_';
+  };
+  const auto is_ident_char = [](unsigned char ch) noexcept {
+    return std::isalnum(ch) != 0 || ch == '_';
+  };
+  size_t i = 0;
+  while (i < expr_sql.size()) {
+    const char ch = expr_sql[i];
+    if (ch == '\'') {
+      out.push_back(ch);
+      ++i;
+      while (i < expr_sql.size()) {
+        out.push_back(expr_sql[i]);
+        if (expr_sql[i] == '\\' && i + 1 < expr_sql.size()) {
+          out.push_back(expr_sql[++i]);
+        } else if (expr_sql[i] == '\'') {
+          if (i + 1 < expr_sql.size() && expr_sql[i + 1] == '\'') {
+            out.push_back(expr_sql[++i]);
+          } else {
+            ++i;
+            break;
+          }
+        }
+        ++i;
+      }
+      continue;
+    }
+    if (ch == '"' || ch == '`') {
+      const char quote = ch;
+      const size_t start = i++;
+      std::string unquoted;
+      while (i < expr_sql.size()) {
+        if (expr_sql[i] == quote) {
+          if (i + 1 < expr_sql.size() && expr_sql[i + 1] == quote) {
+            unquoted.push_back(quote);
+            i += 2;
+            continue;
+          }
+          ++i;
+          break;
+        }
+        unquoted.push_back(expr_sql[i++]);
+      }
+      size_t peek = i;
+      while (peek < expr_sql.size() &&
+             std::isspace(static_cast<unsigned char>(expr_sql[peek])) != 0) {
+        ++peek;
+      }
+      if ((peek >= expr_sql.size() || expr_sql[peek] != '(') &&
+          IdentifierEquals(unquoted, old_col)) {
+        out.push_back(quote);
+        out.append(new_col);
+        out.push_back(quote);
+      } else {
+        out.append(expr_sql.substr(start, i - start));
+      }
+      continue;
+    }
+    if (is_ident_start(static_cast<unsigned char>(ch))) {
+      const size_t start = i++;
+      while (i < expr_sql.size() &&
+             is_ident_char(static_cast<unsigned char>(expr_sql[i]))) {
+        ++i;
+      }
+      const std::string_view tok = expr_sql.substr(start, i - start);
+      size_t peek = i;
+      while (peek < expr_sql.size() &&
+             std::isspace(static_cast<unsigned char>(expr_sql[peek])) != 0) {
+        ++peek;
+      }
+      const bool is_call = peek < expr_sql.size() && expr_sql[peek] == '(';
+      if (!is_call && IdentifierEquals(tok, old_col)) {
+        out.append(new_col);
+      } else {
+        out.append(tok);
+      }
+      continue;
+    }
+    out.push_back(ch);
+    ++i;
+  }
+  return out;
 }
 
 StatusOr<std::string> EncodeForeignKeysV1(
@@ -3997,6 +4180,7 @@ StatusOr<TableStatistics> Database::GetStatistics(
   uint64_t tbl_ver = 0;
   uint64_t tbl_commit_ts = 0;
   std::optional<TableStatistics> cached_hit;
+  std::string cached_canonical;
   if (cache_eligible) {
     std::scoped_lock cache_lock(shared_stats_cache_mu_);
     cache_gen = shared_stats_cache_gen_;
@@ -4016,6 +4200,7 @@ StatusOr<TableStatistics> Database::GetStatistics(
         shared_stats_cache_lru_.splice(shared_stats_cache_lru_.begin(),
                                        shared_stats_cache_lru_, it->second);
         cached_hit = it->second->stats;
+        cached_canonical = it->second->canonical;
       }
     }
   }
@@ -4023,8 +4208,15 @@ StatusOr<TableStatistics> Database::GetStatistics(
     // Overlay unflushed in-memory committed DML count outside
     // shared_stats_cache_mu_ so OOR extrapolation sees live appends before the
     // next checkpoint flush (planner-only hint; cached entry stays unchanged).
-    cached_hit->SetModificationCount(std::max(
-        cached_hit->ModificationCount(), TablePendingMutations(lookup_key)));
+    const PendingMutationCounts pending =
+        TablePendingMutationCounts(lookup_key);
+    if (pending.committed_mutations >= cached_hit->ModificationCount()) {
+      cached_hit->SetModificationCount(pending.committed_mutations);
+      cached_hit->SetDeletedModificationCount(
+          pending.committed_deleted_mutations);
+    }
+    cached_hit->SetUnanalyzedDeltaUpper(TableUnanalyzedDeltaUpper(
+        cached_canonical, cached_hit->LayoutGeneration()));
     return std::move(*cached_hit);
   }
   ASSIGN_OR_RETURN(Table, tbl, GetTable(ctx, schema_name));
@@ -4189,6 +4381,7 @@ StatusOr<TableStatistics> Database::GetStatistics(
   ts.SetIndexStats(std::move(meta.index_stats));
   ts.SetAnalyzedAtMs(meta.analyzed_at_ms);
   ts.SetModificationCount(meta.modification_count);
+  ts.SetDeletedModificationCount(meta.deleted_modification_count);
 
   if (cache_eligible && SchemaEpoch() == epoch &&
       LastCatalogCommitTimestamp() == catalog_commit_ts) {
@@ -4243,6 +4436,7 @@ StatusOr<TableStatistics> Database::GetStatistics(
           }
           shared_stats_cache_lru_.push_front(
               SharedStatsCacheEntry{.key = cache_key,
+                                    .canonical = canonical,
                                     .stats = ts,
                                     .bytes = entry_bytes,
                                     .commit_ts = cur_ts});
@@ -4254,10 +4448,33 @@ StatusOr<TableStatistics> Database::GetStatistics(
     }
   }
   if (!stats_dirty && snapshot >= catalog_commit_ts) {
-    ts.SetModificationCount(
-        std::max(ts.ModificationCount(), TablePendingMutations(lookup_key)));
+    const PendingMutationCounts pending =
+        TablePendingMutationCounts(lookup_key);
+    if (pending.committed_mutations >= ts.ModificationCount()) {
+      ts.SetModificationCount(pending.committed_mutations);
+      ts.SetDeletedModificationCount(pending.committed_deleted_mutations);
+    }
   }
+  ts.SetUnanalyzedDeltaUpper(
+      tbl.UnanalyzedMutationUpperBound(ts.LayoutGeneration()));
   return ts;
+}
+
+std::optional<uint64_t> Database::TableUnanalyzedDeltaUpper(
+    std::string_view canonical, uint64_t stats_layout_gen) const noexcept {
+  if (canonical.empty() || stats_layout_gen == 0) {
+    return std::nullopt;
+  }
+  std::shared_ptr<TableIncarnation> inc;
+  {
+    std::shared_lock lock(table_incarnations_mu_);
+    if (const auto it = table_incarnations_.find(canonical);
+        it != table_incarnations_.end()) {
+      inc = it->second;
+    }
+  }
+  return inc != nullptr ? inc->UnanalyzedMutationUpperBound(stats_layout_gen)
+                        : std::nullopt;
 }
 
 StatusOr<StatisticsMetaV9> Database::ReadStatisticsMeta(
@@ -4307,6 +4524,9 @@ Status Database::RewriteSameTxnStatsLayoutGen(TransactionContext& ctx,
     return updated;
   }
   ctx.txn_.MarkStatsPreBumped(first_pid, analyzed_gen);
+  if (const auto& inc = tbl_or.Value().IncarnationState(); inc != nullptr) {
+    inc->AliasAnalyzedStatsBaseline(analyzed_gen, next_gen);
+  }
   ctx.EraseCachedRelation(resolved);
   if (published_gen_out != nullptr) {
     *published_gen_out = next_gen;
@@ -4324,7 +4544,8 @@ Status Database::UpdateStatistics(TransactionContext& ctx,
 Status Database::UpdateStatisticsInternal(TransactionContext& ctx,
                                           std::string_view schema_name,
                                           const TableStatistics& ts,
-                                          uint64_t auto_analyze_run_token) {
+                                          uint64_t auto_analyze_run_token,
+                                          bool bump_same_ms_analyzed_at) {
   std::scoped_lock lock(catalog_mu_);
   ASSIGN_OR_RETURN(Table, tbl, GetTable(ctx, schema_name));
   const Schema& schema = tbl.GetSchema();
@@ -4339,48 +4560,139 @@ Status Database::UpdateStatisticsInternal(TransactionContext& ctx,
     }
   }
   const std::string canonical(schema.Name());
+  const std::string lower_canonical = AsciiToLower(canonical);
+  int64_t prev_analyzed_at_ms = 0;
+  {
+    std::scoped_lock f_lock(stats_freshness_mu_);
+    if (auto it = stats_freshness_.find(lower_canonical);
+        it != stats_freshness_.end()) {
+      prev_analyzed_at_ms = it->second.persisted_analyzed_at_ms;
+    }
+  }
+  int64_t persisted_analyzed_at_ms = ts.AnalyzedAtMs();
+  if (bump_same_ms_analyzed_at && prev_analyzed_at_ms > 0 &&
+      persisted_analyzed_at_ms > 0 &&
+      persisted_analyzed_at_ms <= prev_analyzed_at_ms) {
+    persisted_analyzed_at_ms = prev_analyzed_at_ms + 1;
+  }
+  std::optional<TableStatistics> bumped_ts;
+  const TableStatistics* to_write = &ts;
+  if (persisted_analyzed_at_ms != ts.AnalyzedAtMs()) {
+    bumped_ts.emplace(ts);
+    bumped_ts->SetAnalyzedAtMs(persisted_analyzed_at_ms);
+    to_write = &*bumped_ts;
+  }
   bool any_written = false;
-  const Status updated =
-      WriteSplitStatistics(statistics_, ctx.txn_, canonical, ts, &any_written);
+  const Status updated = WriteSplitStatistics(statistics_, ctx.txn_, canonical,
+                                              *to_write, &any_written);
   if (updated == Status::kSuccess) {
     // Statistics updates are not schema changes: mark the transaction stats-
     // dirty rather than calling MarkCatalogMutated so global SchemaEpoch stays
     // stable for unrelated tables while stats caches remain MVCC-isolated.
-    ctx.txn_.MarkStatsDirty(AsciiToLower(canonical));
-    ctx.txn_.NoteTableStatsReset(tbl.FirstPageId(), tbl.IncarnationState(),
-                                 ts.LayoutGeneration(), ts.ModificationCount());
+    ctx.txn_.MarkStatsDirty(lower_canonical);
+    ctx.txn_.NoteTableStatsReset(
+        tbl.FirstPageId(), tbl.IncarnationState(), to_write->LayoutGeneration(),
+        to_write->ModificationCount(), to_write->DeletedModificationCount());
     ctx.EraseCachedRelation(canonical);
     if (schema_name != canonical) {
       ctx.EraseCachedRelation(schema_name);
     }
     // A rolled-back ANALYZE must not clear pending work for committed rows or
     // advance TableStatsEpoch.
-    auto published_gen = std::make_shared<uint64_t>(ts.LayoutGeneration());
-    if (ts.IsMeasured() && !ts.IsSampled() && ts.ModificationCount() == 0 &&
-        ts.LayoutGeneration() != 0 && !tbl.RowsRewrittenInPlace() &&
+    auto published_gen =
+        std::make_shared<uint64_t>(to_write->LayoutGeneration());
+    if (to_write->IsMeasured() && !to_write->IsSampled() &&
+        to_write->ModificationCount() == 0 &&
+        to_write->LayoutGeneration() != 0 && !tbl.RowsRewrittenInPlace() &&
         ctx.txn_.CanPreBumpSameTxnStats(tbl.FirstPageId(),
-                                        ts.LayoutGeneration())) {
+                                        to_write->LayoutGeneration())) {
       ctx.NotePendingStatsGenRewrite(canonical, tbl.FirstPageId(),
-                                     ts.LayoutGeneration(), published_gen);
+                                     to_write->LayoutGeneration(),
+                                     published_gen);
     }
-    ctx.txn_.AddFinishHook(MakeFinishHook(
-        [this, canonical, pid = tbl.FirstPageId(),
-         published_gen = std::move(published_gen), rows = ts.Rows(),
-         auto_analyze_run_token](TransactionStatus status) {
+    ctx.txn_.AddFinishHook(
+        MakeFinishHook([this, canonical, pid = tbl.FirstPageId(),
+                        published_gen = std::move(published_gen),
+                        rows = to_write->Rows(), auto_analyze_run_token,
+                        persisted_analyzed_at_ms](TransactionStatus status) {
           if (status == TransactionStatus::kCommitted) {
             MarkTableStatsPublished(canonical, pid, *published_gen, rows,
-                                    auto_analyze_run_token);
+                                    auto_analyze_run_token,
+                                    persisted_analyzed_at_ms);
           }
         }));
   } else if (any_written) {
     ctx.txn_.MarkFailed();
-    ctx.txn_.MarkStatsDirty(AsciiToLower(canonical));
+    ctx.txn_.MarkStatsDirty(lower_canonical);
     ctx.EraseCachedRelation(canonical);
     if (schema_name != canonical) {
       ctx.EraseCachedRelation(schema_name);
     }
   }
   return updated;
+}
+
+void Database::SetExprStatCompiler(ExprStatCompilerFn fn) {
+  std::scoped_lock lock(expr_compiler_mu_);
+  has_expr_stat_compiler_.store(static_cast<bool>(fn),
+                                std::memory_order_release);
+  expr_stat_compiler_ = std::move(fn);
+}
+
+namespace {
+bool HasUncompiledExprStatDef(const std::vector<ExtendedStatDefinition>& defs) {
+  return std::ranges::any_of(defs, [](const ExtendedStatDefinition& def) {
+    return def.IsExpressionStat() &&
+           std::ranges::any_of(def.expr_defs, [](const ExpressionStatDef& ed) {
+             return ed.compiled_expr == nullptr;
+           });
+  });
+}
+}  // namespace
+
+void Database::CompileExtendedStatExprs(
+    const Schema& schema, std::vector<ExtendedStatDefinition>* defs) const {
+  if (defs == nullptr || defs->empty()) {
+    return;
+  }
+  bool any_need = false;
+  for (const ExtendedStatDefinition& def : *defs) {
+    for (const ExpressionStatDef& ed : def.expr_defs) {
+      if (ed.compiled_expr == nullptr) {
+        any_need = true;
+        break;
+      }
+    }
+    if (any_need) {
+      break;
+    }
+  }
+  if (!any_need) {
+    return;
+  }
+  ExprStatCompilerFn compiler;
+  {
+    std::scoped_lock lock(expr_compiler_mu_);
+    compiler = expr_stat_compiler_;
+  }
+  if (!compiler) {
+    return;
+  }
+  for (ExtendedStatDefinition& def : *defs) {
+    for (ExpressionStatDef& ed : def.expr_defs) {
+      if (ed.compiled_expr != nullptr || ed.expr_sql.empty()) {
+        continue;
+      }
+      if (auto expr_or = compiler(schema, ed.expr_sql); expr_or.HasValue()) {
+        ed.compiled_expr = expr_or.MoveValue();
+        if (auto k = TableStatistics::CanonicalizeExpressionKey(
+                schema, ed.compiled_expr);
+            k.has_value()) {
+          ed.canonical_key = std::move(*k);
+        }
+      }
+    }
+  }
 }
 
 Status Database::RefreshStatistics(TransactionContext& ctx,
@@ -4425,16 +4737,32 @@ Status Database::RefreshStatistics(TransactionContext& ctx,
                      ListExtendedStatisticsForTable(ctx, canonical));
     effective.ext_stats_defs = std::move(defs);
   }
+  CompileExtendedStatExprs(tbl.GetSchema(), &effective.ext_stats_defs);
   TableStatistics stats(tbl.GetSchema());
-  if (!effective.columns.empty()) {
-    if (auto existing = GetStatistics(ctx, canonical);
-        existing.HasValue() && existing.Value().IsMeasured() &&
-        existing.Value().Columns() == tbl.GetSchema().ColumnCount()) {
-      stats = existing.MoveValue();
+  std::optional<TableStatistics> prev_for_uncompiled_exprs;
+  const bool preserve_uncompiled_exprs =
+      !HasExprStatCompiler() &&
+      HasUncompiledExprStatDef(effective.ext_stats_defs);
+  // Seed `stats` from existing measured stats even on full ANALYZE so
+  // BuildAutoExtendedSpecs can rank CondLp columns using prior NDV and
+  // histogram splits without an extra scan (`is_subset == false` still
+  // recomputes every column and extended stat entry).
+  if (auto existing = GetStatistics(ctx, canonical);
+      existing.HasValue() && existing.Value().IsMeasured() &&
+      existing.Value().Columns() == tbl.GetSchema().ColumnCount()) {
+    if (preserve_uncompiled_exprs) {
+      prev_for_uncompiled_exprs = existing.Value();
     }
+    stats = existing.MoveValue();
   }
   RETURN_IF_FAIL(stats.Update(ctx.txn_, tbl, nullptr, effective));
-  return UpdateStatistics(ctx, schema_name, stats);
+  if (prev_for_uncompiled_exprs.has_value()) {
+    stats.PreserveUncompiledExpressionStats(*prev_for_uncompiled_exprs,
+                                            effective.ext_stats_defs);
+  }
+  return UpdateStatisticsInternal(ctx, schema_name, stats,
+                                  /*auto_analyze_run_token=*/0,
+                                  /*bump_same_ms_analyzed_at=*/true);
 }
 
 void Database::MarkTableStatsMetaChanged(std::string_view canonical_name,
@@ -4460,9 +4788,19 @@ Status Database::CreateExtendedStatistics(TransactionContext& ctx,
   if (def.kinds_mask == 0 || (def.kinds_mask & ~kExtStatKindAll) != 0) {
     return Err(StatusCode::kInvalidArgument, "invalid statistics kind");
   }
-  if (def.col_names.size() < 2 || def.col_names.size() > 16) {
+  const bool is_expr = !def.expr_defs.empty();
+  const bool is_cols = !def.col_names.empty();
+  if (is_expr && is_cols) {
+    return Err(StatusCode::kInvalidArgument,
+               "CREATE STATISTICS cannot mix bare columns and expressions");
+  }
+  if (!is_expr && (def.col_names.size() < 2 || def.col_names.size() > 16)) {
     return Err(StatusCode::kInvalidArgument,
                "CREATE STATISTICS requires between 2 and 16 columns");
+  }
+  if (is_expr && def.expr_defs.size() > 16) {
+    return Err(StatusCode::kInvalidArgument,
+               "CREATE STATISTICS supports at most 16 expressions");
   }
   ASSIGN_OR_RETURN(Table, tbl,
                    GetTableWithNotFoundMsg(*this, ctx, def.table_canonical));
@@ -4472,26 +4810,75 @@ Status Database::CreateExtendedStatistics(TransactionContext& ctx,
   normalized.stat_name = AsciiToLower(def.stat_name);
   normalized.table_canonical = canonical;
   normalized.kinds_mask = def.kinds_mask;
-  normalized.col_names.reserve(def.col_names.size());
-  for (const std::string& cn : def.col_names) {
-    const int off = schema.Offset(ColumnName("", cn));
-    if (off < 0) {
-      return Err(StatusCode::kNotExists,
-                 "column " + cn + " not found in " + canonical);
+  if (!is_expr) {
+    normalized.col_names.reserve(def.col_names.size());
+    for (const std::string& cn : def.col_names) {
+      const int off = schema.Offset(ColumnName("", cn));
+      if (off < 0) {
+        return Err(StatusCode::kNotExists,
+                   "column " + cn + " not found in " + canonical);
+      }
+      const Column& col = schema.GetColumn(static_cast<size_t>(off));
+      if (col.IsVector()) {
+        return Err(StatusCode::kInvalidArgument,
+                   "CREATE STATISTICS does not support VECTOR column " + cn);
+      }
+      const std::string col_canon(col.Name().name);
+      if (std::ranges::any_of(normalized.col_names,
+                              [&](const std::string& prev) {
+                                return IdentifierEquals(prev, col_canon);
+                              })) {
+        return Err(StatusCode::kInvalidArgument,
+                   "duplicate column " + cn + " in CREATE STATISTICS");
+      }
+      normalized.col_names.push_back(col_canon);
     }
-    const Column& col = schema.GetColumn(static_cast<size_t>(off));
-    if (col.IsVector()) {
-      return Err(StatusCode::kInvalidArgument,
-                 "CREATE STATISTICS does not support VECTOR column " + cn);
+  } else {
+    normalized.expr_defs.reserve(def.expr_defs.size());
+    for (const ExpressionStatDef& ed : def.expr_defs) {
+      if (ed.expr_sql.empty() ||
+          ed.expr_sql.size() > kMaxExpressionStatExprBytes ||
+          ed.canonical_key.empty() || ed.canonical_key.size() > 4096 ||
+          ed.ref_cols.empty() || ed.ref_cols.size() > 16) {
+        return Err(StatusCode::kInvalidArgument,
+                   "invalid expression definition in CREATE STATISTICS");
+      }
+      if (std::ranges::any_of(normalized.expr_defs,
+                              [&](const ExpressionStatDef& prev) {
+                                return prev.canonical_key == ed.canonical_key;
+                              })) {
+        return Err(StatusCode::kInvalidArgument,
+                   "duplicate expression in CREATE STATISTICS");
+      }
+      ExpressionStatDef norm_ed;
+      norm_ed.expr_sql = ed.expr_sql;
+      norm_ed.canonical_key = ed.canonical_key;
+      norm_ed.ref_cols.reserve(ed.ref_cols.size());
+      for (const std::string& rc : ed.ref_cols) {
+        const int off = schema.Offset(ColumnName("", rc));
+        if (off < 0) {
+          return Err(StatusCode::kNotExists,
+                     "column " + rc + " not found in " + canonical);
+        }
+        const Column& col = schema.GetColumn(static_cast<size_t>(off));
+        if (col.IsVector()) {
+          return Err(StatusCode::kInvalidArgument,
+                     "CREATE STATISTICS does not support VECTOR column " + rc);
+        }
+        const std::string col_canon(col.Name().name);
+        if (std::ranges::none_of(norm_ed.ref_cols,
+                                 [&](const std::string& prev) {
+                                   return IdentifierEquals(prev, col_canon);
+                                 })) {
+          norm_ed.ref_cols.push_back(col_canon);
+        }
+      }
+      if (norm_ed.ref_cols.empty()) {
+        return Err(StatusCode::kInvalidArgument,
+                   "expression statistics target must reference a column");
+      }
+      normalized.expr_defs.push_back(std::move(norm_ed));
     }
-    const std::string col_canon(col.Name().name);
-    if (std::ranges::any_of(normalized.col_names, [&](const std::string& prev) {
-          return IdentifierEquals(prev, col_canon);
-        })) {
-      return Err(StatusCode::kInvalidArgument,
-                 "duplicate column " + cn + " in CREATE STATISTICS");
-    }
-    normalized.col_names.push_back(col_canon);
   }
   if (IsTempTablePhysicalName(canonical)) {
     const uint64_t scope = ctx.TempSessionScope();
@@ -4546,7 +4933,7 @@ Status Database::CreateExtendedStatistics(TransactionContext& ctx,
     const std::string& k = iter.Key();
     if (!k.starts_with(kExtStatKeyPrefix)) continue;
     ASSIGN_OR_RETURN(ExtendedStatDefinition, cur,
-                     DecodeExtendedStatDefV1(iter.Value()));
+                     DecodeExtendedStatDefV2(iter.Value()));
     if (IdentifierEquals(cur.table_canonical, canonical)) {
       ++table_count;
     }
@@ -4556,7 +4943,7 @@ Status Database::CreateExtendedStatistics(TransactionContext& ctx,
     return Err(StatusCode::kInvalidArgument,
                "too many extended statistics objects on table " + canonical);
   }
-  ASSIGN_OR_RETURN(std::string, encoded, EncodeExtendedStatDefV1(normalized));
+  ASSIGN_OR_RETURN(std::string, encoded, EncodeExtendedStatDefV2(normalized));
   RETURN_IF_FAIL(functions_.Insert(ctx.txn_, key, encoded));
   ctx.txn_.MarkStatsDirty(AsciiToLower(canonical));
   ctx.txn_.AddFinishHook(
@@ -4604,7 +4991,7 @@ StatusOr<std::string> Database::DropExtendedStatistics(
       return existing.GetStatus();
     }
     ASSIGN_OR_RETURN(ExtendedStatDefinition, def,
-                     DecodeExtendedStatDefV1(existing.Value()));
+                     DecodeExtendedStatDefV2(existing.Value()));
     table_canonical = def.table_canonical;
     RETURN_IF_FAIL(functions_.Delete(ctx.txn_, key));
   }
@@ -4690,7 +5077,7 @@ Database::ListExtendedStatisticsForTable(TransactionContext& ctx,
     if (vis.GetStatus() == Status::kNotExists) continue;
     if (!vis.HasValue()) return vis.GetStatus();
     ASSIGN_OR_RETURN(ExtendedStatDefinition, def,
-                     DecodeExtendedStatDefV1(vis.Value()));
+                     DecodeExtendedStatDefV2(vis.Value()));
     if (IdentifierEquals(def.table_canonical, table_name)) {
       out.push_back(std::move(def));
     }
@@ -4734,7 +5121,7 @@ Status Database::DeleteExtendedStatisticsForTableLocked(
     const std::string& k = iter.Key();
     if (!k.starts_with(kExtStatKeyPrefix)) continue;
     ASSIGN_OR_RETURN(ExtendedStatDefinition, def,
-                     DecodeExtendedStatDefV1(iter.Value()));
+                     DecodeExtendedStatDefV2(iter.Value()));
     if (IdentifierEquals(def.table_canonical, canonical)) {
       keys.push_back(k);
     }
@@ -4784,7 +5171,7 @@ Status Database::RenameExtendedStatisticsTableLocked(
     const std::string& k = iter.Key();
     if (!k.starts_with(kExtStatKeyPrefix)) continue;
     ASSIGN_OR_RETURN(ExtendedStatDefinition, def,
-                     DecodeExtendedStatDefV1(iter.Value()));
+                     DecodeExtendedStatDefV2(iter.Value()));
     if (IdentifierEquals(def.table_canonical, old_canonical)) {
       def.table_canonical = std::string(new_canonical);
       to_update.emplace_back(k, std::move(def));
@@ -4792,7 +5179,7 @@ Status Database::RenameExtendedStatisticsTableLocked(
   }
   RETURN_IF_FAIL(iter.GetStatus());
   for (const auto& [k, def] : to_update) {
-    ASSIGN_OR_RETURN(std::string, enc, EncodeExtendedStatDefV1(def));
+    ASSIGN_OR_RETURN(std::string, enc, EncodeExtendedStatDefV2(def));
     RETURN_IF_FAIL(ReplaceTreeKey(functions_, ctx.txn_, k, enc));
   }
   return Status::kSuccess;
@@ -4806,6 +5193,20 @@ Status Database::RenameExtendedStatisticsColumnLocked(
     for (std::string& cn : def.col_names) {
       if (IdentifierEquals(cn, old_column)) {
         cn = std::string(new_column);
+        changed = true;
+      }
+    }
+    for (ExpressionStatDef& ed : def.expr_defs) {
+      bool ref_hit = false;
+      for (std::string& rc : ed.ref_cols) {
+        if (IdentifierEquals(rc, old_column)) {
+          rc = std::string(new_column);
+          ref_hit = true;
+        }
+      }
+      if (ref_hit) {
+        ed.expr_sql =
+            RewriteSqlColumnIdent(ed.expr_sql, old_column, new_column);
         changed = true;
       }
     }
@@ -4842,14 +5243,14 @@ Status Database::RenameExtendedStatisticsColumnLocked(
     const std::string& k = iter.Key();
     if (!k.starts_with(kExtStatKeyPrefix)) continue;
     ASSIGN_OR_RETURN(ExtendedStatDefinition, def,
-                     DecodeExtendedStatDefV1(iter.Value()));
+                     DecodeExtendedStatDefV2(iter.Value()));
     if (IdentifierEquals(def.table_canonical, canonical) && rewrite(def)) {
       to_update.emplace_back(k, std::move(def));
     }
   }
   RETURN_IF_FAIL(iter.GetStatus());
   for (const auto& [k, def] : to_update) {
-    ASSIGN_OR_RETURN(std::string, enc, EncodeExtendedStatDefV1(def));
+    ASSIGN_OR_RETURN(std::string, enc, EncodeExtendedStatDefV2(def));
     RETURN_IF_FAIL(ReplaceTreeKey(functions_, ctx.txn_, k, enc));
   }
   return Status::kSuccess;
@@ -5464,103 +5865,137 @@ void Database::MarkTableStatsPublished(std::string_view canonical_name,
                                        page_id_t first_pid,
                                        uint64_t layout_generation,
                                        uint64_t rows,
-                                       uint64_t auto_analyze_run_token) {
+                                       uint64_t auto_analyze_run_token,
+                                       int64_t analyzed_at_ms) {
   const int64_t now_ms = SteadyNowMs();
   const std::string key = AsciiToLower(canonical_name);
-  std::scoped_lock lock(stats_freshness_mu_);
-  auto& entry = stats_freshness_[key];
-  const bool was_dirty = entry.committed_mutations > 0;
-  const bool was_pending = entry.needs_auto_analyze;
-  const bool retain_delta =
-      auto_analyze_run_token != 0 && entry.in_flight &&
-      entry.in_flight_token == auto_analyze_run_token &&
-      entry.pending_publish_run_token == auto_analyze_run_token;
-  entry.first_pid = first_pid;
-  entry.analyzed_rows = rows;
-  if (retain_delta) {
-    const uint64_t captured = entry.pending_publish_captured_mods;
-    entry.committed_mutations = entry.committed_mutations >= captured
-                                    ? (entry.committed_mutations - captured)
-                                    : 0;
-  } else {
-    entry.committed_mutations = 0;
+  {
+    std::scoped_lock lock(stats_freshness_mu_);
+    auto& entry = stats_freshness_[key];
+    const bool was_dirty = entry.committed_mutations > 0;
+    const bool was_pending = entry.needs_auto_analyze;
+    const bool retain_delta =
+        auto_analyze_run_token != 0 && entry.in_flight &&
+        entry.in_flight_token == auto_analyze_run_token &&
+        entry.pending_publish_run_token == auto_analyze_run_token;
+    entry.first_pid = first_pid;
+    entry.analyzed_rows = rows;
+    if (retain_delta) {
+      const uint64_t captured = entry.pending_publish_captured_mods;
+      const uint64_t captured_del = entry.pending_publish_captured_del_mods;
+      entry.committed_mutations = entry.committed_mutations >= captured
+                                      ? (entry.committed_mutations - captured)
+                                      : 0;
+      entry.committed_deleted_mutations =
+          entry.committed_deleted_mutations >= captured_del
+              ? (entry.committed_deleted_mutations - captured_del)
+              : 0;
+      entry.committed_deleted_mutations = std::min(
+          entry.committed_deleted_mutations, entry.committed_mutations);
+    } else {
+      entry.committed_mutations = 0;
+      entry.committed_deleted_mutations = 0;
+    }
+    entry.pending_publish_run_token = 0;
+    entry.pending_publish_captured_mods = 0;
+    entry.pending_publish_captured_del_mods = 0;
+    const bool is_dirty = entry.committed_mutations > 0;
+    if (was_dirty && !is_dirty) {
+      DecrementPendingHint(dirty_tables_hint_);
+    } else if (!was_dirty && is_dirty) {
+      dirty_tables_hint_.fetch_add(1, std::memory_order_relaxed);
+    }
+    entry.layout_generation = layout_generation;
+    if (analyzed_at_ms > 0) {
+      entry.persisted_analyzed_at_ms = analyzed_at_ms;
+    }
+    entry.last_analyzed_steady_ms = now_ms;
+    entry.has_last_analyzed = true;
+    entry.next_retry_ms = 0;
+    entry.consecutive_failures = 0;
+    entry.consecutive_timeouts = 0;
+    entry.last_failure_reason.clear();
+    const uint64_t threshold = std::max<uint64_t>(256, rows / 5);
+    const bool now_pending =
+        retain_delta && entry.committed_mutations >= threshold;
+    entry.needs_auto_analyze = now_pending;
+    entry.pending_since_steady_ms =
+        now_pending
+            ? (entry.pending_since_steady_ms > 0 ? entry.pending_since_steady_ms
+                                                 : now_ms)
+            : 0;
+    ++entry.analyze_generation;
+    if (was_pending && !now_pending) {
+      DecrementPendingHint(pending_auto_analyze_hint_);
+    } else if (!was_pending && now_pending) {
+      pending_auto_analyze_hint_.fetch_add(1, std::memory_order_relaxed);
+    }
   }
-  entry.pending_publish_run_token = 0;
-  entry.pending_publish_captured_mods = 0;
-  const bool is_dirty = entry.committed_mutations > 0;
-  if (was_dirty && !is_dirty) {
-    DecrementPendingHint(dirty_tables_hint_);
-  } else if (!was_dirty && is_dirty) {
-    dirty_tables_hint_.fetch_add(1, std::memory_order_relaxed);
-  }
-  entry.layout_generation = layout_generation;
-  entry.last_analyzed_steady_ms = now_ms;
-  entry.has_last_analyzed = true;
-  entry.next_retry_ms = 0;
-  entry.consecutive_failures = 0;
-  entry.consecutive_timeouts = 0;
-  entry.last_failure_reason.clear();
-  const uint64_t threshold = std::max<uint64_t>(256, rows / 5);
-  const bool now_pending =
-      retain_delta && entry.committed_mutations >= threshold;
-  entry.needs_auto_analyze = now_pending;
-  entry.pending_since_steady_ms =
-      now_pending
-          ? (entry.pending_since_steady_ms > 0 ? entry.pending_since_steady_ms
-                                               : now_ms)
-          : 0;
-  ++entry.analyze_generation;
-  if (was_pending && !now_pending) {
-    DecrementPendingHint(pending_auto_analyze_hint_);
-  } else if (!was_pending && now_pending) {
-    pending_auto_analyze_hint_.fetch_add(1, std::memory_order_relaxed);
+  InvalidateSharedCeFeedbackTable(key);
+  if (!shutting_down_.load(std::memory_order_acquire)) {
+    if (const Status st = PersistSharedCeFeedback(); !st.ok()) {
+      LOG(WARN) << "MarkTableStatsPublished: failed to persist CE feedback: "
+                << st.GetMessage();
+    }
   }
 }
 
 void Database::RecordTableDmlCommitted(std::string_view table_name,
-                                       uint64_t mutated_rows) {
+                                       uint64_t mutated_rows, bool is_delete) {
   if (mutated_rows == 0 || table_name.empty()) {
     return;
   }
   const int64_t now_ms = SteadyNowMs();
   const std::string key = AsciiToLower(table_name);
-  std::scoped_lock lock(stats_freshness_mu_);
-  auto& entry = stats_freshness_[key];
-  const bool was_dirty = entry.committed_mutations > 0;
-  entry.committed_mutations =
-      entry.committed_mutations >
-              std::numeric_limits<uint64_t>::max() - mutated_rows
-          ? std::numeric_limits<uint64_t>::max()
-          : entry.committed_mutations + mutated_rows;
-  if (!was_dirty && entry.committed_mutations > 0) {
-    dirty_tables_hint_.fetch_add(1, std::memory_order_relaxed);
-  }
-  const uint64_t threshold = std::max<uint64_t>(256, entry.analyzed_rows / 5);
-  if (entry.committed_mutations >= threshold) {
-    if (!entry.needs_auto_analyze) {
-      entry.needs_auto_analyze = true;
-      entry.pending_since_steady_ms = now_ms;
-      pending_auto_analyze_hint_.fetch_add(1, std::memory_order_relaxed);
+  {
+    std::scoped_lock lock(stats_freshness_mu_);
+    auto& entry = stats_freshness_[key];
+    const bool was_dirty = entry.committed_mutations > 0;
+    entry.committed_mutations =
+        entry.committed_mutations >
+                std::numeric_limits<uint64_t>::max() - mutated_rows
+            ? std::numeric_limits<uint64_t>::max()
+            : entry.committed_mutations + mutated_rows;
+    if (is_delete) {
+      entry.committed_deleted_mutations =
+          entry.committed_deleted_mutations >
+                  std::numeric_limits<uint64_t>::max() - mutated_rows
+              ? std::numeric_limits<uint64_t>::max()
+              : entry.committed_deleted_mutations + mutated_rows;
+    }
+    if (!was_dirty && entry.committed_mutations > 0) {
+      dirty_tables_hint_.fetch_add(1, std::memory_order_relaxed);
+    }
+    dml_mutation_epoch_.fetch_add(1, std::memory_order_release);
+    const uint64_t threshold = std::max<uint64_t>(256, entry.analyzed_rows / 5);
+    if (entry.committed_mutations >= threshold) {
+      if (!entry.needs_auto_analyze) {
+        entry.needs_auto_analyze = true;
+        entry.pending_since_steady_ms = now_ms;
+        pending_auto_analyze_hint_.fetch_add(1, std::memory_order_relaxed);
+      }
     }
   }
+  InvalidateSharedCeFeedbackTable(key);
 }
 
 void Database::RecordTableDmlOnCommit(TransactionContext& ctx,
                                       std::string_view table_name,
-                                      uint64_t mutated_rows) {
+                                      uint64_t mutated_rows, bool is_delete) {
   if (mutated_rows == 0 || table_name.empty()) {
     return;
   }
   if (auto tbl_or = ctx.GetTable(table_name);
       tbl_or.HasValue() && tbl_or.Value() != nullptr) {
-    ctx.txn_.NoteTableMutationDelta(tbl_or.Value()->FirstPageId(),
-                                    mutated_rows);
+    ctx.txn_.NoteTableMutationDelta(tbl_or.Value()->FirstPageId(), mutated_rows,
+                                    is_delete ? mutated_rows : 0);
   }
   std::string name = AsciiToLower(table_name);
-  ctx.txn_.AddFinishHook(MakeFinishHook(
-      [this, name = std::move(name), mutated_rows](TransactionStatus status) {
+  ctx.txn_.AddFinishHook(
+      MakeFinishHook([this, name = std::move(name), mutated_rows,
+                      is_delete](TransactionStatus status) {
         if (status == TransactionStatus::kCommitted) {
-          RecordTableDmlCommitted(name, mutated_rows);
+          RecordTableDmlCommitted(name, mutated_rows, is_delete);
         }
       }));
 }
@@ -5582,11 +6017,24 @@ bool Database::TableNeedsAutoAnalyze(std::string_view table_name) const {
              kAutoAnalyzeStaleAgeMs;
 }
 
-uint64_t Database::TablePendingMutations(std::string_view table_name) const {
+CatalogReader::PendingMutationCounts Database::TablePendingMutationCounts(
+    std::string_view table_name) const {
   const std::string key = AsciiToLower(table_name);
   std::scoped_lock lock(stats_freshness_mu_);
   const auto it = stats_freshness_.find(key);
-  return it != stats_freshness_.end() ? it->second.committed_mutations : 0;
+  if (it == stats_freshness_.end()) {
+    return {};
+  }
+  const uint64_t mods = it->second.committed_mutations;
+  return PendingMutationCounts{
+      .committed_mutations = mods,
+      .committed_deleted_mutations =
+          std::min(it->second.committed_deleted_mutations, mods),
+  };
+}
+
+uint64_t Database::TablePendingMutations(std::string_view table_name) const {
+  return TablePendingMutationCounts(table_name).committed_mutations;
 }
 
 uint64_t Database::TableStatsEpoch(std::string_view canonical) const {
@@ -5594,6 +6042,23 @@ uint64_t Database::TableStatsEpoch(std::string_view canonical) const {
   std::scoped_lock lock(stats_freshness_mu_);
   const auto it = stats_freshness_.find(key);
   return it != stats_freshness_.end() ? it->second.analyze_generation : 0;
+}
+
+uint64_t Database::TableLayoutEpoch(page_id_t first_pid) const {
+  if (storage_ != nullptr && storage_->pm_ != nullptr && first_pid != 0) {
+    if (const auto lm = storage_->pm_->GetTableLayoutMeta(first_pid);
+        lm.has_value() && lm->layout_epoch != 0) {
+      return lm->layout_epoch;
+    }
+  }
+  return 1;
+}
+
+int64_t Database::TablePersistedAnalyzedAtMs(std::string_view canonical) const {
+  const std::string key = AsciiToLower(canonical);
+  std::scoped_lock lock(stats_freshness_mu_);
+  const auto it = stats_freshness_.find(key);
+  return it != stats_freshness_.end() ? it->second.persisted_analyzed_at_ms : 0;
 }
 
 std::string Database::TableLastAutoAnalyzeError(
@@ -5627,6 +6092,7 @@ Status Database::RunAutoAnalyzeTableWithPolicy(
   const std::string key = AsciiToLower(table_name);
   uint64_t expected_gen = 0;
   uint64_t snapshot_mutations = 0;
+  uint64_t snapshot_del_mutations = 0;
   uint64_t run_token = 0;
   uint32_t prior_timeouts = 0;
   {
@@ -5652,6 +6118,7 @@ Status Database::RunAutoAnalyzeTableWithPolicy(
     it->second.last_attempt_seq = ++next_auto_analyze_attempt_seq_;
     expected_gen = it->second.analyze_generation;
     snapshot_mutations = it->second.committed_mutations;
+    snapshot_del_mutations = it->second.committed_deleted_mutations;
     prior_timeouts = it->second.consecutive_timeouts;
   }
   ScopeExit clear_inflight([&] {
@@ -5664,6 +6131,7 @@ Status Database::RunAutoAnalyzeTableWithPolicy(
         it->second.in_flight_token = 0;
         it->second.pending_publish_run_token = 0;
         it->second.pending_publish_captured_mods = 0;
+        it->second.pending_publish_captured_del_mods = 0;
       }
     }
     stats_freshness_cv_.notify_all();
@@ -5764,14 +6232,28 @@ Status Database::RunAutoAnalyzeTableWithPolicy(
     if (prior_timeouts >= 2) {
       opts.sample_rate = 0.1;
     }
+    std::optional<TableStatistics> prev_for_uncompiled_exprs;
     if (auto ext_or =
             ListExtendedStatisticsForTable(scan_ctx, captured_schema.Name());
         ext_or.HasValue()) {
       opts.ext_stats_defs = ext_or.MoveValue();
+      CompileExtendedStatExprs(captured_schema, &opts.ext_stats_defs);
+      if (!HasExprStatCompiler() &&
+          HasUncompiledExprStatDef(opts.ext_stats_defs)) {
+        if (auto existing = GetStatistics(scan_ctx, captured_schema.Name());
+            existing.HasValue() && existing.Value().IsMeasured() &&
+            existing.Value().Columns() == captured_schema.ColumnCount()) {
+          prev_for_uncompiled_exprs = existing.MoveValue();
+        }
+      }
     }
     collected_stats.emplace(captured_schema);
     const Status collect_st =
         collected_stats->Update(scan_ctx.txn_, tbl, &grant, opts);
+    if (collect_st.ok() && prev_for_uncompiled_exprs.has_value()) {
+      collected_stats->PreserveUncompiledExpressionStats(
+          *prev_for_uncompiled_exprs, opts.ext_stats_defs);
+    }
     (void)scan_ctx.PreCommit();
     if (!collect_st.ok()) {
       const bool canceled =
@@ -5846,6 +6328,7 @@ Status Database::RunAutoAnalyzeTableWithPolicy(
   // stats_freshness_mu_) so mutations committing between snapshot capture and
   // pub_ctx commit are never dropped.
   uint64_t during_scan = 0;
+  uint64_t during_scan_del = 0;
   bool ownership_lost = false;
   {
     std::scoped_lock lock(stats_freshness_mu_);
@@ -5858,8 +6341,14 @@ Status Database::RunAutoAnalyzeTableWithPolicy(
       during_scan = it->second.committed_mutations > snapshot_mutations
                         ? it->second.committed_mutations - snapshot_mutations
                         : 0;
+      during_scan_del =
+          it->second.committed_deleted_mutations > snapshot_del_mutations
+              ? it->second.committed_deleted_mutations - snapshot_del_mutations
+              : 0;
+      during_scan_del = std::min(during_scan_del, during_scan);
       it->second.pending_publish_run_token = run_token;
       it->second.pending_publish_captured_mods = snapshot_mutations;
+      it->second.pending_publish_captured_del_mods = snapshot_del_mutations;
     }
   }
   if (ownership_lost) {
@@ -5867,8 +6356,10 @@ Status Database::RunAutoAnalyzeTableWithPolicy(
     return Status::kSuccess;
   }
   stats.SetModificationCount(during_scan);
+  stats.SetDeletedModificationCount(during_scan_del);
   const Status upd_st =
-      UpdateStatisticsInternal(pub_ctx, table_name, stats, run_token);
+      UpdateStatisticsInternal(pub_ctx, table_name, stats, run_token,
+                               /*bump_same_ms_analyzed_at=*/true);
   if (!upd_st.ok()) {
     (void)pub_ctx.txn_.Abort();
     record_failure("publish_update:" +
@@ -6034,6 +6525,7 @@ void Database::FlushPendingStatsModificationCounts() {
           // a concurrent ANALYZE that reset committed_mutations before we
           // acquired catalog_mu_ is never overwritten with a stale count.
           uint64_t mods = 0;
+          uint64_t del = 0;
           {
             std::scoped_lock lock(stats_freshness_mu_);
             const auto it = stats_freshness_.find(name);
@@ -6042,6 +6534,7 @@ void Database::FlushPendingStatsModificationCounts() {
               continue;
             }
             mods = it->second.committed_mutations;
+            del = std::min(it->second.committed_deleted_mutations, mods);
           }
           auto tbl_or = GetTable(flush_ctx, name);
           if (!tbl_or.HasValue()) {
@@ -6050,11 +6543,13 @@ void Database::FlushPendingStatsModificationCounts() {
           const std::string canonical(tbl_or.Value().GetSchema().Name());
           auto meta_or = ReadStatisticsMeta(flush_ctx, canonical);
           if (!meta_or.HasValue() ||
-              meta_or.Value().modification_count == mods) {
+              (meta_or.Value().modification_count == mods &&
+               meta_or.Value().deleted_modification_count == del)) {
             continue;
           }
           StatisticsMetaV9 meta = meta_or.MoveValue();
           meta.modification_count = mods;
+          meta.deleted_modification_count = del;
           auto enc_or = EncodeStatsMetaV9(meta);
           if (!enc_or.HasValue() ||
               !UpsertStatistics(statistics_, flush_ctx.txn_, canonical,
@@ -6240,6 +6735,12 @@ size_t Database::MaybeTriggerAutoAnalyzeForTables(
 }
 
 Database::~Database() {
+  if (!shutting_down_.load(std::memory_order_acquire)) {
+    if (const Status st = PersistSharedCeFeedback(); !st.ok()) {
+      LOG(WARN) << "Database::~Database: failed to persist CE feedback: "
+                << st.GetMessage();
+    }
+  }
   shutting_down_.store(true, std::memory_order_release);
   if (storage_ != nullptr && storage_->tm_ != nullptr) {
     storage_->tm_->SetCatalogCommitCallback({});
@@ -7146,6 +7647,12 @@ StatusOr<lsn_t> Database::WriteCheckpoint(bool allow_auto_compaction) {
     }
     for (const auto& [name, tbl] : candidate_tables) {
       PersistVectorArtifactsForTable(name, tbl);
+    }
+  }
+  if (!shutting_down_.load(std::memory_order_acquire)) {
+    if (const Status st = PersistSharedCeFeedback(); !st.ok()) {
+      LOG(WARN) << "WriteCheckpoint: failed to persist CE feedback: "
+                << st.GetMessage();
     }
   }
   return ckpt_lsn;
@@ -8228,7 +8735,8 @@ Status Database::TryDeleteAll() {
   };
 
   bool all_ok = true;
-  for (std::string_view suffix : {"", ".tmp", ".ckpt", ".ckpt.tmp"}) {
+  for (std::string_view suffix :
+       {"", ".tmp", ".ckpt", ".ckpt.tmp", ".cefb", ".cefb.tmp"}) {
     all_ok &= remove_path(database_name + std::string(suffix));
   }
   all_ok &= database_files::RemoveCompanionStorageFiles(database_name);
@@ -8257,5 +8765,638 @@ Status Database::TryDeleteAll() {
 }
 
 void Database::DeleteAll() { std::ignore = TryDeleteAll(); }
+
+namespace {
+
+constexpr std::string_view kCeFeedbackMagic = "TLCEFB01";
+constexpr uint32_t kCeFeedbackFormatVersion = 2;
+constexpr size_t kMaxCeFeedbackFileBytes = size_t{16} << 20;
+constexpr size_t kMaxCeFeedbackTableNameBytes = 512;
+constexpr size_t kMaxCeFeedbackTableMetas = 4096;
+
+uint64_t CeFeedbackMapKey(uint64_t plan_signature, uint64_t layout_generation) {
+  return plan_signature ^
+         ((layout_generation + 0x9E3779B97F4A7C15ULL) * 0xBF58476D1CE4E5B9ULL);
+}
+
+}  // namespace
+
+uint64_t Database::BumpSchemaEpoch() noexcept {
+  const uint64_t next =
+      schema_epoch_.fetch_add(1, std::memory_order_acq_rel) + 1;
+  ClearSharedCeFeedback();
+  return next;
+}
+
+Database::SharedCeFeedbackSnapshot Database::ExportSharedCeFeedback() const {
+  SharedCeFeedbackSnapshot snap;
+  snap.has_schema_epoch = true;
+  snap.schema_epoch = SchemaEpoch();
+  std::scoped_lock lock(shared_ce_feedback_mu_);
+  snap.table_metas.reserve(shared_ce_table_metas_.size());
+  for (const auto& [_, m] : shared_ce_table_metas_) {
+    snap.table_metas.push_back(m);
+  }
+  snap.exact_entries.reserve(shared_ce_exact_lru_.size());
+  for (const SharedCeFeedbackExactEntry& e : shared_ce_exact_lru_) {
+    snap.exact_entries.push_back(e);
+  }
+  snap.template_entries.reserve(shared_ce_template_lru_.size());
+  for (const SharedCeFeedbackTemplateEntry& e : shared_ce_template_lru_) {
+    snap.template_entries.push_back(e);
+  }
+  return snap;
+}
+
+void Database::MergeSharedCeFeedback(const SharedCeFeedbackSnapshot& snap) {
+  if (!snap.has_schema_epoch || snap.schema_epoch != SchemaEpoch()) {
+    return;
+  }
+  if (snap.exact_entries.empty() && snap.template_entries.empty()) {
+    return;
+  }
+  // Validate table metadata against live layout_epoch & stats_epoch outside
+  // shared_ce_feedback_mu_ so shared_ce_feedback_mu_ stays a strict leaf lock.
+  std::unordered_map<std::string, SharedCeFeedbackTableMeta> valid_metas;
+  std::unordered_set<std::string> invalid_tables;
+  for (const SharedCeFeedbackTableMeta& m : snap.table_metas) {
+    if (m.table.empty() || m.table.size() > kMaxCeFeedbackTableNameBytes) {
+      continue;
+    }
+    const std::string lower = AsciiToLower(m.table);
+    const uint64_t live_layout = TableLayoutEpoch(m.first_pid);
+    const uint64_t live_stats = TableStatsEpoch(lower);
+    const int64_t live_analyzed = TablePersistedAnalyzedAtMs(lower);
+    if (live_layout != m.layout_epoch || live_stats != m.stats_epoch ||
+        live_analyzed != m.analyzed_at_ms) {
+      invalid_tables.insert(lower);
+      continue;
+    }
+    SharedCeFeedbackTableMeta copy = m;
+    copy.table = lower;
+    valid_metas.insert_or_assign(lower, std::move(copy));
+  }
+  auto tables_valid = [&](const std::vector<std::string>& tables) -> bool {
+    if (tables.empty() || tables.size() > kMaxSharedCeFeedbackTablesPerEntry) {
+      return false;
+    }
+    for (const std::string& t : tables) {
+      const std::string lower = AsciiToLower(t);
+      if (invalid_tables.contains(lower) || !valid_metas.contains(lower)) {
+        return false;
+      }
+    }
+    return true;
+  };
+  if (snap.schema_epoch != SchemaEpoch()) {
+    return;
+  }
+  std::scoped_lock lock(shared_ce_feedback_mu_);
+  if (shared_ce_feedback_schema_epoch_ != snap.schema_epoch) {
+    shared_ce_exact_lru_.clear();
+    shared_ce_exact_index_.clear();
+    shared_ce_template_lru_.clear();
+    shared_ce_template_index_.clear();
+    shared_ce_table_metas_.clear();
+    shared_ce_feedback_schema_epoch_ = snap.schema_epoch;
+  }
+  bool changed = false;
+  for (auto it = snap.exact_entries.rbegin(); it != snap.exact_entries.rend();
+       ++it) {
+    if (!std::isfinite(it->observed_rows) || it->observed_rows < 0.0 ||
+        !std::isfinite(it->estimated_rows) || it->estimated_rows < 0.0 ||
+        it->sample_count == 0 || !tables_valid(it->tables)) {
+      continue;
+    }
+    SharedCeFeedbackExactEntry entry = *it;
+    for (std::string& t : entry.tables) {
+      t = AsciiToLower(t);
+    }
+    const uint64_t mk =
+        CeFeedbackMapKey(entry.plan_signature, entry.layout_generation);
+    if (auto ex = shared_ce_exact_index_.find(mk);
+        ex != shared_ce_exact_index_.end() &&
+        ex->second->plan_signature == entry.plan_signature &&
+        ex->second->layout_generation == entry.layout_generation) {
+      const double next_obs =
+          0.5 * ex->second->observed_rows + 0.5 * entry.observed_rows;
+      const uint64_t next_cnt =
+          std::max(ex->second->sample_count, entry.sample_count);
+      if (next_obs != ex->second->observed_rows ||
+          entry.estimated_rows != ex->second->estimated_rows ||
+          next_cnt != ex->second->sample_count ||
+          entry.tables != ex->second->tables) {
+        ex->second->observed_rows = next_obs;
+        ex->second->estimated_rows = entry.estimated_rows;
+        ex->second->sample_count = next_cnt;
+        ex->second->tables = std::move(entry.tables);
+        changed = true;
+      }
+      shared_ce_exact_lru_.splice(shared_ce_exact_lru_.begin(),
+                                  shared_ce_exact_lru_, ex->second);
+    } else {
+      if (ex != shared_ce_exact_index_.end()) {
+        shared_ce_exact_lru_.erase(ex->second);
+        shared_ce_exact_index_.erase(ex);
+      } else if (shared_ce_exact_lru_.size() >= kMaxSharedCeFeedbackEntries) {
+        const auto& back = shared_ce_exact_lru_.back();
+        shared_ce_exact_index_.erase(
+            CeFeedbackMapKey(back.plan_signature, back.layout_generation));
+        shared_ce_exact_lru_.pop_back();
+      }
+      shared_ce_exact_lru_.push_front(std::move(entry));
+      shared_ce_exact_index_[mk] = shared_ce_exact_lru_.begin();
+      changed = true;
+    }
+    for (const std::string& t : shared_ce_exact_lru_.front().tables) {
+      if (shared_ce_table_metas_.size() < kMaxCeFeedbackTableMetas ||
+          shared_ce_table_metas_.contains(t)) {
+        shared_ce_table_metas_.insert_or_assign(t, valid_metas.at(t));
+      }
+    }
+  }
+  for (auto it = snap.template_entries.rbegin();
+       it != snap.template_entries.rend(); ++it) {
+    if (!std::isfinite(it->log_ratio_ema) || it->sample_count == 0 ||
+        !tables_valid(it->tables)) {
+      continue;
+    }
+    SharedCeFeedbackTemplateEntry entry = *it;
+    for (std::string& t : entry.tables) {
+      t = AsciiToLower(t);
+    }
+    const uint64_t mk =
+        CeFeedbackMapKey(entry.plan_signature, entry.layout_generation);
+    if (auto ex = shared_ce_template_index_.find(mk);
+        ex != shared_ce_template_index_.end() &&
+        ex->second->plan_signature == entry.plan_signature &&
+        ex->second->layout_generation == entry.layout_generation) {
+      const double next_ema =
+          0.5 * ex->second->log_ratio_ema + 0.5 * entry.log_ratio_ema;
+      const uint64_t next_cnt =
+          std::max(ex->second->sample_count, entry.sample_count);
+      if (next_ema != ex->second->log_ratio_ema ||
+          next_cnt != ex->second->sample_count ||
+          entry.tables != ex->second->tables) {
+        ex->second->log_ratio_ema = next_ema;
+        ex->second->sample_count = next_cnt;
+        ex->second->tables = std::move(entry.tables);
+        changed = true;
+      }
+      shared_ce_template_lru_.splice(shared_ce_template_lru_.begin(),
+                                     shared_ce_template_lru_, ex->second);
+    } else {
+      if (ex != shared_ce_template_index_.end()) {
+        shared_ce_template_lru_.erase(ex->second);
+        shared_ce_template_index_.erase(ex);
+      } else if (shared_ce_template_lru_.size() >=
+                 kMaxSharedCeFeedbackEntries) {
+        const auto& back = shared_ce_template_lru_.back();
+        shared_ce_template_index_.erase(
+            CeFeedbackMapKey(back.plan_signature, back.layout_generation));
+        shared_ce_template_lru_.pop_back();
+      }
+      shared_ce_template_lru_.push_front(std::move(entry));
+      shared_ce_template_index_[mk] = shared_ce_template_lru_.begin();
+      changed = true;
+    }
+    for (const std::string& t : shared_ce_template_lru_.front().tables) {
+      if (shared_ce_table_metas_.size() < kMaxCeFeedbackTableMetas ||
+          shared_ce_table_metas_.contains(t)) {
+        shared_ce_table_metas_.insert_or_assign(t, valid_metas.at(t));
+      }
+    }
+  }
+  if (changed) {
+    shared_ce_feedback_dirty_ = true;
+    ++shared_ce_feedback_gen_;
+  }
+}
+
+void Database::InvalidateSharedCeFeedbackTable(std::string_view canonical) {
+  if (canonical.empty()) {
+    return;
+  }
+  const std::string lower = AsciiToLower(canonical);
+  std::scoped_lock lock(shared_ce_feedback_mu_);
+  bool removed = false;
+  for (auto it = shared_ce_exact_lru_.begin();
+       it != shared_ce_exact_lru_.end();) {
+    if (std::find(it->tables.begin(), it->tables.end(), lower) !=
+        it->tables.end()) {
+      shared_ce_exact_index_.erase(
+          CeFeedbackMapKey(it->plan_signature, it->layout_generation));
+      it = shared_ce_exact_lru_.erase(it);
+      removed = true;
+    } else {
+      ++it;
+    }
+  }
+  for (auto it = shared_ce_template_lru_.begin();
+       it != shared_ce_template_lru_.end();) {
+    if (std::find(it->tables.begin(), it->tables.end(), lower) !=
+        it->tables.end()) {
+      shared_ce_template_index_.erase(
+          CeFeedbackMapKey(it->plan_signature, it->layout_generation));
+      it = shared_ce_template_lru_.erase(it);
+      removed = true;
+    } else {
+      ++it;
+    }
+  }
+  if (shared_ce_table_metas_.erase(lower) > 0 || removed) {
+    shared_ce_feedback_dirty_ = true;
+    ++shared_ce_feedback_gen_;
+  }
+}
+
+void Database::InvalidateSharedCeFeedbackTables(
+    std::span<const std::string> tables) {
+  for (const std::string& t : tables) {
+    InvalidateSharedCeFeedbackTable(t);
+  }
+}
+
+void Database::ClearSharedCeFeedback() {
+  std::scoped_lock lock(shared_ce_feedback_mu_);
+  const bool had_data = !shared_ce_exact_lru_.empty() ||
+                        !shared_ce_template_lru_.empty() ||
+                        !shared_ce_table_metas_.empty();
+  shared_ce_exact_lru_.clear();
+  shared_ce_exact_index_.clear();
+  shared_ce_template_lru_.clear();
+  shared_ce_template_index_.clear();
+  shared_ce_table_metas_.clear();
+  shared_ce_feedback_schema_epoch_ = SchemaEpoch();
+  if (had_data) {
+    shared_ce_feedback_dirty_ = true;
+    ++shared_ce_feedback_gen_;
+  }
+}
+
+Status Database::PersistSharedCeFeedback() {
+  if (storage_ == nullptr) {
+    return Status::kSuccess;
+  }
+  const std::string path = CeFeedbackPathForDb(storage_->DBName());
+  if (path.empty()) {
+    return Status::kSuccess;
+  }
+  std::scoped_lock io_lock(shared_ce_feedback_io_mu_);
+  uint64_t snap_gen = 0;
+  std::vector<SharedCeFeedbackTableMeta> metas;
+  std::vector<SharedCeFeedbackExactEntry> exact_entries;
+  std::vector<SharedCeFeedbackTemplateEntry> template_entries;
+  {
+    std::scoped_lock lock(shared_ce_feedback_mu_);
+    if (!shared_ce_feedback_dirty_) {
+      return Status::kSuccess;
+    }
+    snap_gen = shared_ce_feedback_gen_;
+    metas.reserve(shared_ce_table_metas_.size());
+    for (const auto& [_, m] : shared_ce_table_metas_) {
+      metas.push_back(m);
+    }
+    exact_entries.assign(shared_ce_exact_lru_.begin(),
+                         shared_ce_exact_lru_.end());
+    template_entries.assign(shared_ce_template_lru_.begin(),
+                            shared_ce_template_lru_.end());
+  }
+  auto mark_persisted = [&]() {
+    std::scoped_lock lock(shared_ce_feedback_mu_);
+    if (shared_ce_feedback_gen_ == snap_gen) {
+      shared_ce_feedback_dirty_ = false;
+    }
+  };
+  if (exact_entries.empty() && template_entries.empty()) {
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+    if (ec) {
+      return Err(StatusCode::kIOError,
+                 "failed to remove empty CE feedback sidecar: " + ec.message());
+    }
+    std::ignore = database_files::RemoveCeFeedbackTempFiles(path);
+    mark_persisted();
+    return Status::kSuccess;
+  }
+  std::string payload;
+  payload.append(kCeFeedbackMagic.data(), kCeFeedbackMagic.size());
+  Encoder enc(payload);
+  enc << kCeFeedbackFormatVersion;
+  enc << static_cast<uint32_t>(metas.size());
+  for (const SharedCeFeedbackTableMeta& m : metas) {
+    enc << m.table << m.first_pid << m.layout_epoch << m.analyzed_at_ms;
+  }
+  enc << static_cast<uint32_t>(exact_entries.size());
+  for (const SharedCeFeedbackExactEntry& e : exact_entries) {
+    enc << e.plan_signature << e.layout_generation << e.observed_rows
+        << e.estimated_rows << e.sample_count
+        << static_cast<uint32_t>(e.tables.size());
+    for (const std::string& t : e.tables) {
+      enc << t;
+    }
+  }
+  enc << static_cast<uint32_t>(template_entries.size());
+  for (const SharedCeFeedbackTemplateEntry& e : template_entries) {
+    enc << e.plan_signature << e.layout_generation << e.log_ratio_ema
+        << e.sample_count << static_cast<uint32_t>(e.tables.size());
+    for (const std::string& t : e.tables) {
+      enc << t;
+    }
+  }
+  RETURN_IF_FAIL(enc.GetStatus());
+  const uint32_t crc = Crc32C(payload.data(), payload.size());
+  enc << crc;
+  RETURN_IF_FAIL(enc.GetStatus());
+  if (payload.size() > kMaxCeFeedbackFileBytes) {
+    return Err(StatusCode::kTooBigData,
+               "CE feedback snapshot exceeds max file size");
+  }
+  const uint64_t seq =
+      ce_feedback_tmp_seq_.fetch_add(1, std::memory_order_relaxed);
+#ifndef _WIN32
+  const std::string tmp_path = path + ".tmp." +
+                               std::to_string(static_cast<long>(::getpid())) +
+                               "." + std::to_string(seq);
+  const int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0644);
+  if (fd < 0) {
+    return Err(StatusCode::kIOError,
+               "failed to open CE feedback temp file for write");
+  }
+  size_t off = 0;
+  bool write_ok = true;
+  while (off < payload.size()) {
+    const ssize_t n = ::write(fd, payload.data() + off, payload.size() - off);
+    if (n < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      write_ok = false;
+      break;
+    }
+    if (n == 0) {
+      write_ok = false;
+      break;
+    }
+    off += static_cast<size_t>(n);
+  }
+  if (write_ok && ::fsync(fd) != 0) {
+    write_ok = false;
+  }
+  if (::close(fd) != 0) {
+    write_ok = false;
+  }
+  if (!write_ok) {
+    RemoveSilent(tmp_path);
+    return Err(StatusCode::kIOError, "failed to write CE feedback temp file");
+  }
+  std::error_code ec;
+  std::filesystem::rename(tmp_path, path, ec);
+  if (ec) {
+    RemoveSilent(tmp_path);
+    return Err(StatusCode::kIOError, "failed to rename CE feedback sidecar");
+  }
+  const std::filesystem::path parent =
+      std::filesystem::path(path).parent_path();
+  const std::string dir_path = parent.empty() ? "." : parent.string();
+  const int dir_fd = ::open(dir_path.c_str(), O_RDONLY | O_DIRECTORY);
+  if (dir_fd >= 0) {
+    const int dir_rc = ::fsync(dir_fd);
+    const int dir_err = errno;
+    ::close(dir_fd);
+    if (dir_rc != 0 && dir_err != EINVAL && dir_err != ENOTSUP &&
+        dir_err != EROFS) {
+      return Err(StatusCode::kIOError,
+                 "failed to fsync CE feedback parent directory");
+    }
+  }
+#else
+  const std::string tmp_path = path + ".tmp." + std::to_string(seq);
+  std::FILE* fp = std::fopen(tmp_path.c_str(), "wb");
+  if (fp == nullptr) {
+    return Err(StatusCode::kIOError,
+               "failed to open CE feedback temp file for write");
+  }
+  const size_t written = std::fwrite(payload.data(), 1, payload.size(), fp);
+  const int flush_rc = std::fflush(fp);
+  const int close_rc = std::fclose(fp);
+  if (written != payload.size() || flush_rc != 0 || close_rc != 0) {
+    RemoveSilent(tmp_path);
+    return Err(StatusCode::kIOError, "failed to write CE feedback temp file");
+  }
+  std::error_code ec;
+  std::filesystem::rename(tmp_path, path, ec);
+  if (ec) {
+    RemoveSilent(tmp_path);
+    return Err(StatusCode::kIOError, "failed to rename CE feedback sidecar");
+  }
+#endif
+  mark_persisted();
+  return Status::kSuccess;
+}
+
+Status Database::LoadSharedCeFeedback() {
+  if (storage_ == nullptr) {
+    return Status::kSuccess;
+  }
+  const std::string path = CeFeedbackPathForDb(storage_->DBName());
+  if (path.empty()) {
+    return Status::kSuccess;
+  }
+  std::error_code ec;
+  if (!std::filesystem::exists(path, ec)) {
+    return ec ? Err(StatusCode::kIOError,
+                    "failed to stat CE feedback sidecar: " + ec.message())
+              : Status::kSuccess;
+  }
+  const uintmax_t fsize = std::filesystem::file_size(path, ec);
+  if (ec || fsize < kCeFeedbackMagic.size() + 8 ||
+      fsize > kMaxCeFeedbackFileBytes) {
+    return Err(StatusCode::kCorrupt,
+               "CE feedback sidecar has invalid file size");
+  }
+  std::string bytes(static_cast<size_t>(fsize), '\0');
+  std::FILE* fp = std::fopen(path.c_str(), "rb");
+  if (fp == nullptr) {
+    return Err(StatusCode::kIOError, "failed to open CE feedback sidecar");
+  }
+  const size_t nread = std::fread(bytes.data(), 1, bytes.size(), fp);
+  std::fclose(fp);
+  if (nread != bytes.size()) {
+    return Err(StatusCode::kCorrupt, "CE feedback sidecar read truncated");
+  }
+  const std::string_view body(bytes.data(), bytes.size() - 4);
+  if (body.size() < kCeFeedbackMagic.size() + 4 ||
+      body.substr(0, kCeFeedbackMagic.size()) != kCeFeedbackMagic) {
+    return Err(StatusCode::kCorrupt, "CE feedback sidecar magic mismatch");
+  }
+  detail::StringViewBuffer crc_buf(
+      std::string_view(bytes.data() + body.size(), 4));
+  std::istream crc_is(&crc_buf);
+  Decoder crc_dec(crc_is);
+  uint32_t stored_crc = 0;
+  crc_dec >> stored_crc;
+  if (crc_dec.Failed() || stored_crc != Crc32C(body.data(), body.size())) {
+    return Err(StatusCode::kCorrupt, "CE feedback sidecar CRC32C mismatch");
+  }
+  detail::StringViewBuffer body_buf(body.substr(kCeFeedbackMagic.size()));
+  std::istream is(&body_buf);
+  Decoder dec(is);
+  uint32_t version = 0;
+  dec >> version;
+  if (dec.Failed() || version != kCeFeedbackFormatVersion) {
+    return Err(StatusCode::kCorrupt, "CE feedback sidecar version mismatch");
+  }
+  uint32_t meta_count = 0;
+  dec >> meta_count;
+  if (dec.Failed() || meta_count > kMaxCeFeedbackTableMetas) {
+    return Err(StatusCode::kCorrupt, "CE feedback sidecar invalid meta count");
+  }
+  std::vector<SharedCeFeedbackTableMeta> persisted_metas;
+  persisted_metas.reserve(meta_count);
+  for (uint32_t i = 0; i < meta_count; ++i) {
+    SharedCeFeedbackTableMeta m;
+    dec >> m.table >> m.first_pid >> m.layout_epoch >> m.analyzed_at_ms;
+    if (dec.Failed() || m.table.empty() ||
+        m.table.size() > kMaxCeFeedbackTableNameBytes) {
+      return Err(StatusCode::kCorrupt,
+                 "CE feedback sidecar corrupt table metadata");
+    }
+    m.table = AsciiToLower(m.table);
+    persisted_metas.push_back(std::move(m));
+  }
+  auto read_tables = [&](std::vector<std::string>* out) -> bool {
+    uint32_t tcount = 0;
+    dec >> tcount;
+    if (dec.Failed() || tcount > kMaxSharedCeFeedbackTablesPerEntry) {
+      return false;
+    }
+    out->reserve(tcount);
+    for (uint32_t j = 0; j < tcount; ++j) {
+      std::string t;
+      dec >> t;
+      if (dec.Failed() || t.empty() ||
+          t.size() > kMaxCeFeedbackTableNameBytes) {
+        return false;
+      }
+      out->push_back(AsciiToLower(t));
+    }
+    return true;
+  };
+  uint32_t exact_count = 0;
+  dec >> exact_count;
+  if (dec.Failed() || exact_count > kMaxSharedCeFeedbackEntries) {
+    return Err(StatusCode::kCorrupt, "CE feedback sidecar invalid exact count");
+  }
+  std::vector<SharedCeFeedbackExactEntry> exact_entries;
+  exact_entries.reserve(exact_count);
+  for (uint32_t i = 0; i < exact_count; ++i) {
+    SharedCeFeedbackExactEntry e;
+    dec >> e.plan_signature >> e.layout_generation >> e.observed_rows >>
+        e.estimated_rows >> e.sample_count;
+    if (dec.Failed() || !std::isfinite(e.observed_rows) ||
+        e.observed_rows < 0.0 || !std::isfinite(e.estimated_rows) ||
+        e.estimated_rows < 0.0 || e.sample_count == 0 ||
+        !read_tables(&e.tables)) {
+      return Err(StatusCode::kCorrupt,
+                 "CE feedback sidecar corrupt exact entry");
+    }
+    exact_entries.push_back(std::move(e));
+  }
+  uint32_t tmpl_count = 0;
+  dec >> tmpl_count;
+  if (dec.Failed() || tmpl_count > kMaxSharedCeFeedbackEntries) {
+    return Err(StatusCode::kCorrupt,
+               "CE feedback sidecar invalid template count");
+  }
+  std::vector<SharedCeFeedbackTemplateEntry> template_entries;
+  template_entries.reserve(tmpl_count);
+  for (uint32_t i = 0; i < tmpl_count; ++i) {
+    SharedCeFeedbackTemplateEntry e;
+    dec >> e.plan_signature >> e.layout_generation >> e.log_ratio_ema >>
+        e.sample_count;
+    if (dec.Failed() || !std::isfinite(e.log_ratio_ema) ||
+        e.sample_count == 0 || !read_tables(&e.tables)) {
+      return Err(StatusCode::kCorrupt,
+                 "CE feedback sidecar corrupt template entry");
+    }
+    template_entries.push_back(std::move(e));
+  }
+  if (!dec.AtEnd()) {
+    return Err(StatusCode::kCorrupt,
+               "CE feedback sidecar has trailing garbage");
+  }
+
+  // Validate persisted tables against current catalog and layout epochs; drop
+  // stale entries cleanly without failing DB open.
+  std::unordered_map<std::string, SharedCeFeedbackTableMeta> live_metas;
+  {
+    TransactionContext ro = BeginReadOnlyContext();
+    for (SharedCeFeedbackTableMeta& m : persisted_metas) {
+      auto cat_or = ReadTableCatalogEntry(ro, m.table);
+      if (!cat_or.HasValue()) {
+        continue;
+      }
+      Table tbl;
+      if (!Deserialize(cat_or.Value(), &tbl) ||
+          tbl.FirstPageId() != m.first_pid) {
+        continue;
+      }
+      const uint64_t live_layout = TableLayoutEpoch(m.first_pid);
+      const int64_t live_analyzed = TablePersistedAnalyzedAtMs(m.table);
+      if (live_layout != m.layout_epoch || live_analyzed != m.analyzed_at_ms) {
+        continue;
+      }
+      m.stats_epoch = TableStatsEpoch(m.table);
+      live_metas.insert_or_assign(m.table, std::move(m));
+    }
+  }
+  auto tables_live = [&](const std::vector<std::string>& tables) {
+    return !tables.empty() &&
+           std::ranges::all_of(tables, [&](const std::string& t) {
+             return live_metas.contains(t);
+           });
+  };
+  std::scoped_lock lock(shared_ce_feedback_mu_);
+  shared_ce_exact_lru_.clear();
+  shared_ce_exact_index_.clear();
+  shared_ce_template_lru_.clear();
+  shared_ce_template_index_.clear();
+  shared_ce_table_metas_.clear();
+  shared_ce_feedback_schema_epoch_ = SchemaEpoch();
+  shared_ce_feedback_dirty_ = false;
+  ++shared_ce_feedback_gen_;
+  for (SharedCeFeedbackExactEntry& e : exact_entries) {
+    if (!tables_live(e.tables)) {
+      continue;
+    }
+    const uint64_t mk = CeFeedbackMapKey(e.plan_signature, e.layout_generation);
+    if (shared_ce_exact_index_.contains(mk) ||
+        shared_ce_exact_lru_.size() >= kMaxSharedCeFeedbackEntries) {
+      continue;
+    }
+    for (const std::string& t : e.tables) {
+      shared_ce_table_metas_.insert_or_assign(t, live_metas.at(t));
+    }
+    shared_ce_exact_lru_.push_back(std::move(e));
+    shared_ce_exact_index_[mk] = std::prev(shared_ce_exact_lru_.end());
+  }
+  for (SharedCeFeedbackTemplateEntry& e : template_entries) {
+    if (!tables_live(e.tables)) {
+      continue;
+    }
+    const uint64_t mk = CeFeedbackMapKey(e.plan_signature, e.layout_generation);
+    if (shared_ce_template_index_.contains(mk) ||
+        shared_ce_template_lru_.size() >= kMaxSharedCeFeedbackEntries) {
+      continue;
+    }
+    for (const std::string& t : e.tables) {
+      shared_ce_table_metas_.insert_or_assign(t, live_metas.at(t));
+    }
+    shared_ce_template_lru_.push_back(std::move(e));
+    shared_ce_template_index_[mk] = std::prev(shared_ce_template_lru_.end());
+  }
+  return Status::kSuccess;
+}
 
 }  // namespace tinylamb

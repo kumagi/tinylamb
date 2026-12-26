@@ -95,6 +95,22 @@ class ProductPlan final : public PlanBase {
       const std::vector<Expression>& expressions,
       const std::vector<bool>& ascending,
       const std::vector<std::optional<bool>>& nulls_first) const override;
+  [[nodiscard]] Collation OrderCollation() const override {
+    return PreservesLeftOrder() ? left_src_->OrderCollation()
+                                : Collation::kNone;
+  }
+  [[nodiscard]] Collation OrderCollationAt(size_t key_index) const override {
+    return PreservesLeftOrder() ? left_src_->OrderCollationAt(key_index)
+                                : Collation::kNone;
+  }
+  [[nodiscard]] size_t PinnedOrderSkip(
+      const std::vector<Expression>& expressions) const override {
+    return PreservesLeftOrder() ? left_src_->PinnedOrderSkip(expressions) : 0;
+  }
+  [[nodiscard]] bool OrderIsMeasured() const override {
+    return PreservesLeftOrder() && left_src_->OrderIsMeasured();
+  }
+  [[nodiscard]] bool PreservesLeftOrder() const noexcept;
   [[nodiscard]] std::vector<const PlanBase*> PlanChildren() const override {
     std::vector<const PlanBase*> out;
     if (left_src_ != nullptr) {

@@ -14,6 +14,8 @@
 #include "expression/binary_expression.hpp"
 #include "expression/column_value.hpp"
 #include "plan/cascades.hpp"
+#include "plan/incremental_sort_plan.hpp"
+#include "plan/sort_plan.hpp"
 #include "table/table_statistics.hpp"
 
 namespace tinylamb::cascades {
@@ -265,7 +267,12 @@ bool GraphIsConnected(size_t n, const std::vector<DistributedEdge>& edges) {
 class DistributedPlan final : public PlanBase {
  public:
   DistributedPlan(const DistributedInput& in, size_t key_domain, D delivered)
-      : schema_(in.alias, {Column(in.key, in.key_type)}),
+      : DistributedPlan(Schema(in.alias, {Column(ColumnName(in.alias, in.key),
+                                                 in.key_type)}),
+                        in, key_domain, delivered) {}
+  DistributedPlan(Schema schema, const DistributedInput& in, size_t key_domain,
+                  D delivered)
+      : schema_(std::move(schema)),
         stats_(plan_detail::MakeSchemaStats(schema_,
                                             static_cast<size_t>(in.rows))),
         domain(key_domain),
@@ -325,6 +332,36 @@ class DistributedExchangePlan final : public PlanBase {
   }
   size_t AccessRowCount() const override { return child_->AccessRowCount(); }
   size_t EmitRowCount() const override { return child_->EmitRowCount(); }
+  // Network motion (shuffle/gather/broadcast) breaks sort order; only kLocal
+  // preserves child ordering across the exchange boundary.
+  bool IsOrderedBy(const std::vector<Expression>& expressions,
+                   const std::vector<bool>& ascending) const override {
+    return delivery_.motion == Motion::kLocal && child_ != nullptr &&
+           child_->IsOrderedBy(expressions, ascending);
+  }
+  bool IsOrderedBy(
+      const std::vector<Expression>& expressions,
+      const std::vector<bool>& ascending,
+      const std::vector<std::optional<bool>>& nulls_first) const override {
+    return delivery_.motion == Motion::kLocal && child_ != nullptr &&
+           child_->IsOrderedBy(expressions, ascending, nulls_first);
+  }
+  Collation OrderCollation() const override {
+    return (delivery_.motion == Motion::kLocal && child_ != nullptr)
+               ? child_->OrderCollation()
+               : Collation::kNone;
+  }
+  Collation OrderCollationAt(size_t key_index) const override {
+    return (delivery_.motion == Motion::kLocal && child_ != nullptr)
+               ? child_->OrderCollationAt(key_index)
+               : Collation::kNone;
+  }
+  size_t PinnedOrderSkip(
+      const std::vector<Expression>& expressions) const override {
+    return (delivery_.motion == Motion::kLocal && child_ != nullptr)
+               ? child_->PinnedOrderSkip(expressions)
+               : 0;
+  }
   [[nodiscard]] std::vector<const PlanBase*> PlanChildren() const override {
     return child_ ? std::vector<const PlanBase*>{child_.get()}
                   : std::vector<const PlanBase*>{};
@@ -356,28 +393,45 @@ class DistributedExchangePlan final : public PlanBase {
   D distribution_;
 };
 
-const DistributedPlan& UnwrapDistributed(const Plan& plan) noexcept {
-  if (const auto* ex = dynamic_cast<const DistributedExchangePlan*>(plan.get());
-      ex != nullptr) {
-    return static_cast<const DistributedPlan&>(*ex->Child());
+const PlanBase* PeelSortWrappers(const PlanBase* p) noexcept {
+  while (p != nullptr) {
+    if (p->NodeKind() == PlanKind::kSort) {
+      p = static_cast<const SortPlan*>(p)->Child().get();
+      continue;
+    }
+    if (p->NodeKind() == PlanKind::kIncrementalSort) {
+      p = static_cast<const IncrementalSortPlan*>(p)->Child().get();
+      continue;
+    }
+    break;
   }
-  return static_cast<const DistributedPlan&>(*plan);
+  return p;
+}
+
+const DistributedPlan& UnwrapDistributed(const Plan& plan) noexcept {
+  const PlanBase* cur = PeelSortWrappers(plan.get());
+  while (const auto* ex = dynamic_cast<const DistributedExchangePlan*>(cur)) {
+    cur = PeelSortWrappers(ex->Child().get());
+  }
+  return static_cast<const DistributedPlan&>(*cur);
 }
 
 Delivery DeliveryOf(const Plan& plan) noexcept {
-  if (const auto* ex = dynamic_cast<const DistributedExchangePlan*>(plan.get());
+  const PlanBase* cur = PeelSortWrappers(plan.get());
+  if (const auto* ex = dynamic_cast<const DistributedExchangePlan*>(cur);
       ex != nullptr) {
     return ex->GetDelivery();
   }
-  return static_cast<const DistributedPlan&>(*plan).delivery;
+  return static_cast<const DistributedPlan&>(*cur).delivery;
 }
 
 D DistributionOf(const Plan& plan) noexcept {
-  if (const auto* ex = dynamic_cast<const DistributedExchangePlan*>(plan.get());
+  const PlanBase* cur = PeelSortWrappers(plan.get());
+  if (const auto* ex = dynamic_cast<const DistributedExchangePlan*>(cur);
       ex != nullptr) {
     return ex->GetDistribution();
   }
-  return static_cast<const DistributedPlan&>(*plan).distribution;
+  return static_cast<const DistributedPlan&>(*cur).distribution;
 }
 
 Plan EnforceExchange(std::shared_ptr<DistributedPlan> node,
@@ -576,7 +630,11 @@ Alternatives Scan(GroupId id, const Memo& memo, const Bindings&,
   if (it == stage.inputs.end()) return {};
   size_t index = it - stage.inputs.begin(), domain = 0;
   auto input = *it;
-  input.rows = stage.estimates[static_cast<size_t>(req.transfer)].rows[index];
+  const size_t transfer_idx =
+      static_cast<size_t>(req.transfer) < stage.estimates.size()
+          ? static_cast<size_t>(req.transfer)
+          : 0U;
+  input.rows = stage.estimates[transfer_idx].rows[index];
   // All layouts have the same row count and width. Use a matching one
   // whenever the parent requests a particular equality class.
   if (input.placement != D::kReplicated && input.placement != D::kSingle) {
@@ -602,8 +660,31 @@ Alternatives Scan(GroupId id, const Memo& memo, const Bindings&,
     grouping = GroupBeforeExchange(memo.Get(id), stage, domain, input, 0);
   auto delivery = Deliver(stage, input, domain, req);
   if (!delivery) return {};
-  auto plan =
-      std::make_shared<DistributedPlan>(input, domain, req.distribution);
+  Schema scan_schema;
+  if (const auto sit = memo.GetTableSchemas().find(input.alias);
+      sit != memo.GetTableSchemas().end() && sit->second.ColumnCount() > 0) {
+    scan_schema = sit->second;
+  } else {
+    std::vector<Column> cols;
+    std::set<std::string> seen;
+    auto add_col = [&](const std::string& name, ValueType vt) {
+      if (!name.empty() && seen.insert(name).second) {
+        cols.emplace_back(ColumnName(input.alias, name), vt);
+      }
+    };
+    add_col(input.key, input.key_type);
+    for (const auto& edge : stage.edges) {
+      if (edge.left == index) {
+        for (const auto& k : EdgeLeftKeys(edge)) add_col(k, input.key_type);
+      }
+      if (edge.right == index) {
+        for (const auto& k : EdgeRightKeys(edge)) add_col(k, input.key_type);
+      }
+    }
+    scan_schema = Schema(input.alias, std::move(cols));
+  }
+  auto plan = std::make_shared<DistributedPlan>(std::move(scan_schema), input,
+                                                domain, req.distribution);
   plan->logical_rows = logical;
   plan->grouping = std::move(grouping.keys);
   plan->folds = std::move(grouping.folds);
@@ -709,8 +790,11 @@ Alternatives Join(GroupId id, const Memo& m, const Bindings&,
   if (!delivery) return {};
   Delivery child_delivery = *delivery;
   child_delivery.cost += grouping.cost;
-  auto plan =
-      std::make_shared<DistributedPlan>(output, domain, req.distribution);
+  Schema joined_schema = IsSemiOrAntiJoinKind(orig_kind)
+                             ? a.GetSchema()
+                             : (a.GetSchema() + b.GetSchema());
+  auto plan = std::make_shared<DistributedPlan>(
+      std::move(joined_schema), output, domain, req.distribution);
   plan->logical_rows = logical;
   plan->grouping = std::move(grouping.keys);
   plan->folds = std::move(grouping.folds);

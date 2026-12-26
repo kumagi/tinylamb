@@ -16,7 +16,9 @@
 #include "common/platform/int128_conversion.hpp"
 #include "expression/expression.hpp"
 #include "expression/lamb_scalar.hpp"
+#include "expression/stage_program.hpp"
 #include "expression/state_ir.hpp"
+#include "expression/tier_c0.hpp"
 
 namespace tinylamb {
 
@@ -24,7 +26,6 @@ class ColumnVector;
 class LambStageArena;
 class ExactF64Sum;
 struct StageInputGuards;
-struct StageProgram;
 
 [[nodiscard]] size_t JitDefaultThresholdRows() noexcept;
 [[nodiscard]] size_t JitEarlyPromotionRows() noexcept;
@@ -110,13 +111,16 @@ class JitInt64Kernels {
       const LambScalar& program, const LambScalar* filter = nullptr,
       LambScalar::DecimalInputs decimal_inputs = {},
       const StageProgram* stage = nullptr,
-      const StageInputGuards* guards = nullptr);
+      const StageInputGuards* guards = nullptr,
+      std::span<const LambScalar::DecimalInput> decimal_outputs = {});
   static std::optional<JitInt64Kernels> CompileStage(
       std::span<const LambScalar* const> programs,
       const LambScalar* filter = nullptr, LambScalar::Columns columns = {},
       LambScalar::DecimalInputs decimal_inputs = {},
       const StageProgram* stage = nullptr,
-      const StageInputGuards* guards = nullptr);
+      const StageInputGuards* guards = nullptr,
+      std::span<const StageInputGuards> frame_guards = {},
+      std::span<const LambScalar::DecimalInput> decimal_outputs = {});
   // Non-compiling, non-blocking cache-hit lookups (R4b). Return a pinned
   // handle and refresh LRU only if a matching kernel is already resident;
   // never start or wait on LLVM compilation.
@@ -131,13 +135,23 @@ class JitInt64Kernels {
   [[nodiscard]] static std::optional<JitInt64Kernels> LookupStage(
       const LambScalar& program, const LambScalar* filter = nullptr,
       LambScalar::DecimalInputs decimal_inputs = {},
-      const StageProgram* stage = nullptr);
+      const StageProgram* stage = nullptr,
+      std::span<const LambScalar::DecimalInput> decimal_outputs = {});
   [[nodiscard]] static std::optional<JitInt64Kernels> LookupStage(
       std::span<const LambScalar* const> programs,
       const LambScalar* filter = nullptr, LambScalar::Columns columns = {},
       LambScalar::DecimalInputs decimal_inputs = {},
       const StageProgram* stage = nullptr,
-      const StageInputGuards* guards = nullptr);
+      const StageInputGuards* guards = nullptr,
+      std::span<const StageInputGuards> frame_guards = {},
+      std::span<const LambScalar::DecimalInput> decimal_outputs = {});
+  // E10: infers the exact uniform output scale (<= kDecimal64MaxPrecision) of a
+  // kNumeric root when it can be evaluated directly as packed kDec64 under
+  // `decimal_inputs` and `literals`, or std::nullopt otherwise.
+  [[nodiscard]] static std::optional<uint8_t> InferDec64OutputScale(
+      const LambScalar& program, size_t root_id,
+      std::span<const LambScalar::DecimalInput> decimal_inputs,
+      std::span<const int64_t> literals) noexcept;
   // Bind one Output per compiled projection in program order. A single
   // multi-root program binds one Output per root in declared order and
   // takes its row and literal inputs only from the first descriptor.
@@ -150,10 +164,12 @@ class JitInt64Kernels {
   // elements. A filter writes the input logical ordinals of true lanes
   // (count <= UINT32_MAX), preserving order and multiplicity. Return the
   // output count or UINT64_MAX on error, discarding all output for replay.
-  [[nodiscard]] uint64_t RunSelection(
-      const LambScalar::Input* inputs, const int64_t* literals,
-      const uint32_t* selection, uint64_t count, uint32_t* logical_rows,
-      LambStageArena* arena = nullptr) const noexcept;
+  [[nodiscard]] uint64_t RunSelection(const LambScalar::Input* inputs,
+                                      const int64_t* literals,
+                                      const uint32_t* selection, uint64_t count,
+                                      uint32_t* logical_rows,
+                                      LambStageArena* arena = nullptr,
+                                      bool* ran_llvm = nullptr) const noexcept;
   // Codes start at row zero of the packed region, even for a slice.
   // The optional LSB-first uint64_t null bitmap (offset by `null_offset`) and
   // returned ordinals are slice-relative.
@@ -164,9 +180,11 @@ class JitInt64Kernels {
       const int64_t* literals, uint32_t* logical) const noexcept;
   // DI-07 / DI-09: process-cached narrow i8 SIMD (AVX-512BW <64 x i8> /
   // AVX2 <32 x i8> / SSSE3 & NEON <16 x i8>) u8 dictionary-code filter using
-  // vpshufb/tbl1 over a 256-bit code_ok bitset (32 bytes LE). Returns
-  // surviving row count in [0, count], or nullopt when LLVM/SIMD is
-  // unavailable or compilation fails (caller falls back to scalar).
+  // vpshufb/tbl1 over a 256-bit code_ok bitset (32 bytes LE), served by the
+  // shared `JitEncodedCodecStage::Kernel::kDictFilterU8` kernel. Returns
+  // surviving row count in [0, count], or nullopt when LLVM is unavailable,
+  // compilation fails, or the async M12 compile is still in flight (caller
+  // falls back to scalar).
   [[nodiscard]] static std::optional<uint64_t> FilterDictCodesU8(
       const uint8_t* codes, const uint64_t* null_bm, const uint8_t* bitset32,
       uint64_t count, uint32_t* out_rows) noexcept;
@@ -175,14 +193,14 @@ class JitInt64Kernels {
       const uint32_t* selection, uint64_t count, int64_t* output,
       uint64_t* output_nulls, const LambScalar::Input* filter_inputs = nullptr,
       const int64_t* filter_literals = nullptr,
-      uint32_t* logical_rows = nullptr,
-      LambStageArena* arena = nullptr) const noexcept;
+      uint32_t* logical_rows = nullptr, LambStageArena* arena = nullptr,
+      bool* ran_llvm = nullptr) const noexcept;
   [[nodiscard]] uint64_t RunStage(
       std::span<const LambScalar::Output> outputs, const uint32_t* selection,
       uint64_t count, const LambScalar::Input* filter_inputs = nullptr,
       const int64_t* filter_literals = nullptr,
-      uint32_t* logical_rows = nullptr,
-      LambStageArena* arena = nullptr) const noexcept;
+      uint32_t* logical_rows = nullptr, LambStageArena* arena = nullptr,
+      bool* ran_llvm = nullptr) const noexcept;
 
   // Arguments for `RunReduceStage` (96 bytes; passed via `const&` as 1 GPR).
   struct ReduceStageArgs {
@@ -220,11 +238,13 @@ class JitInt64Kernels {
   [[nodiscard]] static std::optional<JitInt64Kernels> CompileReduceStage(
       std::span<const StageAggBinding> aggs,
       std::span<const LambScalar* const> exprs = {},
-      const LambScalar* filter = nullptr, const StageProgram* stage = nullptr);
+      const LambScalar* filter = nullptr, const StageProgram* stage = nullptr,
+      std::span<const StageInputGuards> frame_guards = {});
   [[nodiscard]] static std::optional<JitInt64Kernels> LookupReduceStage(
       std::span<const StageAggBinding> aggs,
       std::span<const LambScalar* const> exprs = {},
-      const LambScalar* filter = nullptr, const StageProgram* stage = nullptr);
+      const LambScalar* filter = nullptr, const StageProgram* stage = nullptr,
+      std::span<const StageInputGuards> frame_guards = {});
   // Sentinel returned by `RunReduceStage` while an async M12 compile is in
   // flight or queued (distinct from `UINT64_MAX` runtime bailout).
   static constexpr uint64_t kReducePending =
@@ -278,6 +298,7 @@ class JitInt64Kernels {
     uint32_t* miss_count{nullptr};
     const int64_t* const* col_vals{nullptr};
     const uint64_t* const* col_nulls{nullptr};
+    const uint8_t* col_scales{nullptr};
     uint8_t* state_buf{nullptr};
     const uint32_t* mapping{nullptr};
     size_t offset{0};
@@ -297,6 +318,101 @@ class JitInt64Kernels {
   [[nodiscard]] size_t RunGroupedAggStage(
       const GroupedAggStageArgs& args) const noexcept;
   [[nodiscard]] const AggStateLayout& AggLayout() const noexcept;
+
+  static constexpr size_t kMaxFusedGroupKeys = 16;
+  static constexpr size_t kMaxFusedStarSteps = 8;
+
+  // Binding of one GROUP BY key in a P1-2(b)/(c) fused (StarProbe ->) Map ->
+  // Hash/Dense -> GroupAgg stage.
+  struct StageGroupKeyBinding {
+    static constexpr uint32_t kDirectInput = UINT32_MAX;
+
+    uint32_t expr_index{kDirectInput};
+    uint32_t root_index{0};
+    bool nullable{false};
+    bool is_double{false};
+    uint8_t row_source{0};  // 0 = fact leaf physical row, 1..K = dim build row
+    bool operator==(const StageGroupKeyBinding&) const = default;
+  };
+
+  struct StarProbeStepSpec {
+    StageProgram::HtLayout layout{StageProgram::HtLayout::kFlatAoS16};
+    uint8_t key_source{0};
+    bool is_semi{false};
+    bool is_anti{false};
+    bool key_nullable{false};
+    bool operator==(const StarProbeStepSpec&) const = default;
+  };
+
+  struct StarProbeStepRuntime {
+    const void* table_ptr{nullptr};
+    uint64_t param0{0};
+    uint64_t param1{0};
+    const LowProbe::Entry* entries{nullptr};
+    const int64_t* keys{nullptr};
+    const uint64_t* key_nulls{nullptr};
+  };
+
+  struct FusedGroupedAggArgs {
+    const LambScalar::Input* const* expr_inputs{nullptr};
+    const int64_t* const* expr_literals{nullptr};
+    const int64_t* const* direct_key_vals{nullptr};
+    const uint64_t* const* direct_key_nulls{nullptr};
+    const int64_t* const* direct_agg_vals{nullptr};
+    const uint64_t* const* direct_agg_nulls{nullptr};
+    const uint8_t* agg_col_scales{nullptr};
+    const uint32_t* selection{nullptr};
+    const uint32_t* dense_gids{nullptr};
+    int64_t dense_base{0};
+    uint64_t dense_span{0};
+    uint32_t dense_null_gid{UINT32_MAX};
+    const void* buckets{nullptr};
+    uint64_t bucket_mask{0};
+    const int64_t* stored_keys{nullptr};
+    const uint16_t* stored_key_nulls{nullptr};
+    uint16_t* miss_rows{nullptr};
+    uint32_t miss_cap{0};
+    uint32_t* miss_count{nullptr};
+    uint8_t* state_buf{nullptr};
+    size_t num_groups{0};
+    size_t count{0};
+    bool is_dense{false};
+    const StarProbeStepRuntime* star_steps{nullptr};
+    size_t num_star_steps{0};
+    uint64_t* out_step_hits{nullptr};
+    uint64_t* out_step_null_rej{nullptr};
+  };
+
+  // P1-2(b)/(c): compiles / looks up a vertically fused grouped aggregation
+  // stage (`[StarProbe ->] Map expr DAG -> KeyHash/DenseUpsert -> SoA
+  // AggUpdate`) over packed `AggStateLayout` records (`1 <= keys.size() <=
+  // kMaxFusedGroupKeys`, `1 <= aggs.size() <= kMaxReduceStageAggs`).
+  // Tile-atomic before commit: returns `args.count` on full commit (with
+  // unseen-key logical fact indices in `miss_rows`), `0` on bailout/SQL
+  // error/overflow (leaving `state_buf` untouched and `*miss_count = 0`), or
+  // `SIZE_MAX` on `ExactF64Sum` OOM.
+  [[nodiscard]] static std::optional<JitInt64Kernels>
+  CompileFusedGroupedAggStage(
+      std::span<const StageGroupKeyBinding> keys,
+      std::span<const StageAggBinding> aggs,
+      std::span<const LambScalar* const> exprs = {},
+      LambScalar::DecimalInputs decimal_inputs = {},
+      std::span<const StageInputGuards> frame_guards = {},
+      std::span<const StarProbeStepSpec> star_steps = {},
+      std::span<const uint8_t> expr_col_sources = {},
+      std::span<const uint8_t> direct_agg_sources = {});
+  [[nodiscard]] static std::optional<JitInt64Kernels>
+  LookupFusedGroupedAggStage(
+      std::span<const StageGroupKeyBinding> keys,
+      std::span<const StageAggBinding> aggs,
+      std::span<const LambScalar* const> exprs = {},
+      LambScalar::DecimalInputs decimal_inputs = {},
+      std::span<const StageInputGuards> frame_guards = {},
+      std::span<const StarProbeStepSpec> star_steps = {},
+      std::span<const uint8_t> expr_col_sources = {},
+      std::span<const uint8_t> direct_agg_sources = {});
+  [[nodiscard]] size_t RunFusedGroupedAggStage(
+      const FusedGroupedAggArgs& args) const noexcept;
 
   // K15: compiles / looks up a unified sort & Top-N `StageProgram` kernel
   // (`kKeyNorm` + `kTopnFence`, `1 <= keys.size() <= kMaxSortStageKeys`) over
@@ -338,6 +454,440 @@ class JitInt64Kernels {
   explicit JitInt64Kernels(std::shared_ptr<Impl> impl, bool cache_hit = false);
   std::shared_ptr<Impl> impl_;
   bool cache_hit_{false};
+};
+
+namespace jit_detail {
+class CompiledModuleHandle;
+}  // namespace jit_detail
+
+// F1/L7/L15: compiled join probe. One process-cached module per M5 tier
+// lowers the two `StageProgram::BuildHtProbe(kFlatAoS16, kHeads | kPairs)`
+// stages through `EmitLoopRegion<W>`: inline K14 `HashInt64`, start buckets
+// software-pipelined through loop-carried registers, linear probing over
+// `FlatAoS16Slot`, a rolling `kPrefetchRows`-row L7 prefetch window (selected
+// at run time when `mask >= kPrefetchMinMask`, i.e. tables beyond L2), and a
+// schedule-late `entries[head].row` gather for pairs. Results are
+// bit-identical to the Tier C0 references `ProbeFlatAoS16Batch` /
+// `ProbeFlatAoS16PairsTierC0`, which also serve LLVM-OFF builds and the M12
+// async tier-up window. 1:N chain expansion stays in the caller's
+// continuation loop (L15 First-Hit Expand split).
+class JitHtProbeStage {
+ public:
+  // Per-layout single-function kernels (lazy-compiled on demand so cold
+  // processes only compile the exact probe/build layout actually invoked).
+  enum class Kernel : uint8_t {
+    kFlatHeads = 0,
+    kFlatPairs = 1,
+    kFlatFirstHit = 2,
+    kDirectFirstHit = 3,
+    kBitset = 4,
+    kSingleton = 5,
+    kSwiss16 = 6,
+    kInsertBuildFlat16 = 7,
+    kStarStepFlat16 = 8,
+    kStarStepDirect = 9,
+    kStarStepBitset = 10,
+    kStarStepSingleton = 11,
+    kTupleU128 = 12,
+    kTupleMultiInt64 = 13,
+    kTupleComposite = 14,
+    kCount = 15,
+  };
+  static constexpr size_t kKernelCount = static_cast<size_t>(Kernel::kCount);
+  static constexpr size_t kMaxCompositeKeys = 16;
+
+  enum class CompositeMode : uint8_t {
+    kInner = 0,
+    kSemi = 1,
+    kAnti = 2,
+    kNullAwareAnti = 3,
+    kProbeOuter = 4,
+  };
+  struct CompositeKeyCol {
+    uint8_t code_bytes{8};
+    const void* data{nullptr};
+    const uint64_t* null_bm{nullptr};
+    const uint32_t* remap{nullptr};
+    uint32_t dict_size{0};
+    uint32_t build_offset{0};
+    const uint64_t* dict_hashes{nullptr};
+    const uint32_t* build_codes{nullptr};
+  };
+  static constexpr size_t kPrefetchMinMask = 4095;  // 64 KiB of slots
+  static constexpr size_t kPrefetchRows = 16;
+
+  [[nodiscard]] static constexpr std::optional<Kernel> StarStepKernel(
+      StageProgram::HtLayout layout) noexcept {
+    switch (layout) {
+      case StageProgram::HtLayout::kFlatAoS16:
+        return Kernel::kStarStepFlat16;
+      case StageProgram::HtLayout::kDirectArray:
+        return Kernel::kStarStepDirect;
+      case StageProgram::HtLayout::kBitset:
+        return Kernel::kStarStepBitset;
+      case StageProgram::HtLayout::kSingleton:
+        return Kernel::kStarStepSingleton;
+      case StageProgram::HtLayout::kSwiss16:
+        return std::nullopt;
+    }
+    return std::nullopt;
+  }
+
+  // Non-compiling cache lookup for a single kernel layout.
+  [[nodiscard]] static std::optional<JitHtProbeStage> Lookup(
+      Kernel kernel) noexcept;
+  // Returns a pinned compiled single-function kernel for `kernel`, or nullopt
+  // when LLVM is unavailable, compilation failed, or an async M12 compile is
+  // still in flight. When `allow_async_compile` is false, compiles only in
+  // synchronous mode (otherwise returns a cache hit or nullopt).
+  [[nodiscard]] static std::optional<JitHtProbeStage> Acquire(
+      Kernel kernel, bool allow_async_compile = true) noexcept;
+  // `out_heads[i]` = head entry of the slot whose key equals `keys[i]`, or
+  // `SIZE_MAX` on a miss.
+  void ProbeHeads(const FlatAoS16Slot* slots, size_t mask, const int64_t* keys,
+                  size_t count, size_t* out_heads) const noexcept;
+  // Same contract as `ProbeFlatAoS16PairsTierC0`.
+  [[nodiscard]] size_t ProbePairs(const FlatAoS16Slot* slots, size_t mask,
+                                  const int64_t* keys, size_t begin,
+                                  size_t count, const LowProbe::Entry* entries,
+                                  uint32_t* out_probe,
+                                  uint32_t* out_build) const noexcept;
+  // F1/L15 First-Hit Expand split (`BuildHtProbe(kFlatAoS16,
+  // kFirstHitExpand)`): probes all lanes in the compiled rolling-prefetch loop,
+  // emits first hit `(i, entries[head].row)` inline, and records only 1:N
+  // chains (`entries[head].next != SIZE_MAX`) into `(out_cont_probe,
+  // out_cont_next)`.
+  [[nodiscard]] size_t ProbeFirstHitExpand(
+      const FlatAoS16Slot* slots, size_t mask, const int64_t* keys,
+      size_t begin, size_t count, const LowProbe::Entry* entries,
+      uint32_t* out_probe, uint32_t* out_build, uint32_t* out_cont_probe,
+      uint64_t* out_cont_next, size_t* out_cont_count) const noexcept;
+  // F1/L15 DirectArrayJoin (`BuildHtProbe(kDirectArray, kPairs |
+  // kFirstHitExpand)`).
+  [[nodiscard]] size_t ProbeDirectArrayPairs(
+      const uint32_t* heads, int64_t min_key, uint64_t span_minus_1,
+      const int64_t* keys, size_t begin, size_t count,
+      const LowProbe::Entry* entries, uint32_t* out_probe, uint32_t* out_build,
+      uint32_t* out_cont_probe, uint64_t* out_cont_next,
+      size_t* out_cont_count) const noexcept;
+  // F1 Bitset (`BuildHtProbe(kBitset, kPairs)`): Semi/Anti existence probe.
+  [[nodiscard]] size_t ProbeBitset(const uint64_t* bits, int64_t min_key,
+                                   uint64_t span_minus_1, const int64_t* keys,
+                                   size_t begin, size_t count, bool invert_anti,
+                                   uint32_t* out_probe) const noexcept;
+  // F1 Singleton (`BuildHtProbe(kSingleton, kPairs)`): explicit SIMD `<W x
+  // i64>` equality compare + compaction.
+  [[nodiscard]] size_t ProbeSingletonPairs(int64_t skey, uint32_t srow,
+                                           const int64_t* keys, size_t begin,
+                                           size_t count, uint32_t* out_probe,
+                                           uint32_t* out_build) const noexcept;
+  // F1/K12 Swiss16 (`BuildHtProbe(kSwiss16, kHeads)`): portable `<16 x i8>`
+  // SIMD 16-way H2 tag-match + empty-slot probe with L7 prefetch.
+  void ProbeSwiss16Heads(const uint8_t* ctrl, const FlatAoS16Slot* slots,
+                         size_t mask, const int64_t* keys, size_t count,
+                         size_t* out_heads) const noexcept;
+  // F2 Join build (`BuildHtInsertBuild(kFlatAoS16)`): compiled batch link into
+  // `FlatAoS16Slot` with L7 write-intent prefetch.
+  void InsertBuildFlatAoS16(FlatAoS16Slot* slots, size_t mask,
+                            LowProbe::Entry* entries, const int64_t* flat_keys,
+                            size_t begin, size_t end, size_t limit, bool dedup,
+                            size_t* out_occupied, bool* out_duplicate,
+                            size_t* out_deferred_head) const noexcept;
+  // F1/L15 Star-join step (`BuildHtProbe(layout, kStarStep)`): probes up to
+  // 65536 active rows through an L1 `uint16_t` ROF boundary for `layout`
+  // (`FlatAoS16`, `DirectArray`, `Bitset`, or `Singleton`) with optional
+  // indirection (`active_in`, `key_row_map`) and `key_nulls`.
+  [[nodiscard]] size_t ProbeStarStep(
+      StageProgram::HtLayout layout, const void* table_ptr, uint64_t param0,
+      uint64_t param1, const LowProbe::Entry* entries, const int64_t* keys,
+      const uint64_t* key_nulls, const uint32_t* key_row_map,
+      const uint16_t* active_in, size_t count, bool invert_anti,
+      uint16_t* out_surv_pos, uint32_t* out_build_row) const noexcept;
+  // P2-1 composite-key probes over salted open-chaining tuple tables
+  // (`tuple_ht_heads`/`next`/`salt`/`build_tuple_ptrs`):
+  //  - `ProbeTupleU128`: 2-column 64-bit integer/date/time (`u128` packed)
+  //  - `ProbeTupleMultiInt64`: 1..kMaxCompositeKeys integer/date/time columns
+  //  - `ProbeTupleComposite`: mixed 8B integer + 1/2/4B dict-code columns
+  //    (returns `SIZE_MAX` on an out-of-range dict code).
+  [[nodiscard]] size_t ProbeTupleU128(
+      CompositeMode mode, const uint32_t* heads, const uint32_t* next,
+      const uint16_t* salt, const uint8_t* const* build_ptrs, size_t mask,
+      uint32_t off0, uint32_t off1, const int64_t* col0, const uint64_t* null0,
+      const int64_t* col1, const uint64_t* null1, const uint32_t* sel,
+      size_t begin, size_t count, uint32_t* out_probe, uint32_t* out_build,
+      uint32_t* out_cont_probe, uint32_t* out_cont_next,
+      size_t* out_cont_count) const noexcept;
+  [[nodiscard]] size_t ProbeTupleMultiInt64(
+      CompositeMode mode, const uint32_t* heads, const uint32_t* next,
+      const uint16_t* salt, const uint8_t* const* build_ptrs, size_t mask,
+      uint32_t num_keys, const uint32_t* build_offsets,
+      const int64_t* const* cols, const uint64_t* const* nulls,
+      const uint32_t* sel, size_t begin, size_t count, uint32_t* out_probe,
+      uint32_t* out_build, uint32_t* out_cont_probe, uint32_t* out_cont_next,
+      size_t* out_cont_count) const noexcept;
+  [[nodiscard]] size_t ProbeTupleComposite(
+      CompositeMode mode, const uint32_t* heads, const uint32_t* next,
+      const uint16_t* salt, const uint8_t* const* build_ptrs, size_t mask,
+      const CompositeKeyCol* key_cols, uint32_t num_keys, const uint32_t* sel,
+      size_t begin, size_t count, uint32_t* out_probe, uint32_t* out_build,
+      uint32_t* out_cont_probe, uint32_t* out_cont_next,
+      size_t* out_cont_count) const noexcept;
+
+  // 1-GPR descriptor ABI of the probe/build stages (zero stack args).
+  using DescRetFn = uint64_t (*)(const void*);
+  using DescVoidFn = void (*)(const void*);
+
+ private:
+  JitHtProbeStage(std::shared_ptr<const jit_detail::CompiledModuleHandle> pin,
+                  Kernel kernel, void* fn) noexcept
+      : pin_(std::move(pin)), fn_(fn), kernel_(kernel) {}
+  std::shared_ptr<const jit_detail::CompiledModuleHandle> pin_;
+  void* fn_{nullptr};
+  Kernel kernel_{Kernel::kFlatHeads};
+};
+
+// C3/C4/C6: Process-cached compiled encoded-domain codec primitives lowered
+// through `EmitLoopRegion<W>`, one lazily compiled single-function module per
+// kernel (mirrors `JitHtProbeStage`, so a query only compiles the exact codec
+// kernel it invokes):
+//  - Dictionary-domain bitset filter (u8 narrow-lane SIMD `vpshufb`/`tbl`,
+//    u16/u32 bitset test) with optional `null_bm` and `sel`.
+//  - Dictionary-domain join probe (`codes -> optional remap -> heads[bcode]`).
+//  - FastLanes 1024-value SIMD FOR unpack (`base + delta * stride`, bw 1..64).
+//  - Schedule-late `kRowRef` gather (`u32`/`u64` refs -> flat 8B target).
+// Each method runs the compiled kernel only when the handle was acquired for
+// the matching `Kernel`; otherwise it serves the call through its Tier C0
+// reference, so a handle's existence is exact LLVM-execution evidence.
+class JitEncodedCodecStage {
+ public:
+  enum class Kernel : uint8_t {
+    kDictFilterU8 = 0,
+    kDictFilterU16U32 = 1,
+    kDictProbe = 2,
+    kForBpUnpackFl = 3,
+    kRowRefGather = 4,
+    kCount = 5,
+  };
+  static constexpr size_t kKernelCount = static_cast<size_t>(Kernel::kCount);
+  [[nodiscard]] static constexpr Kernel DictFilterKernel(
+      uint8_t code_bytes) noexcept {
+    return code_bytes == 1U ? Kernel::kDictFilterU8 : Kernel::kDictFilterU16U32;
+  }
+
+  // Returns a pinned compiled kernel, or nullopt when LLVM is unavailable,
+  // compilation failed, or an async M12 compile is still in flight.
+  [[nodiscard]] static std::optional<JitEncodedCodecStage> Acquire(
+      Kernel kernel) noexcept;
+
+  [[nodiscard]] size_t FilterDictCodes(uint8_t code_bytes, const void* codes,
+                                       const uint64_t* null_bm,
+                                       const uint32_t* sel,
+                                       const uint8_t* bitset,
+                                       uint32_t dict_size, size_t count,
+                                       uint32_t* out_rows) const noexcept;
+
+  [[nodiscard]] size_t ProbeDictCodes(
+      uint8_t code_bytes, const void* codes, const uint64_t* null_bm,
+      const uint32_t* sel, const uint32_t* remap, uint32_t p_dict_size,
+      const uint32_t* heads, uint32_t heads_size, size_t begin, size_t count,
+      bool invert_anti, uint32_t* out_probe, uint32_t* out_head) const noexcept;
+
+  void UnpackFastLanesForI64(const uint8_t* packed, uint8_t bit_width,
+                             uint32_t first_row, uint64_t base_u,
+                             uint64_t stride, size_t count,
+                             int64_t* out_vals) const noexcept;
+
+  void GatherRowRefFixed8(uint8_t ref_bytes, const void* refs,
+                          const uint64_t* ref_null_bm,
+                          const uint32_t* active_rows,
+                          const uint64_t* target_data,
+                          const uint64_t* target_null_bm, uint64_t target_rows,
+                          size_t count, uint64_t* out_vals,
+                          uint64_t* out_nulls) const noexcept;
+
+  using DescRetFn = uint64_t (*)(const void*);
+  using DescVoidFn = void (*)(const void*);
+
+ private:
+  JitEncodedCodecStage(
+      std::shared_ptr<const jit_detail::CompiledModuleHandle> pin,
+      Kernel kernel, void* fn) noexcept
+      : pin_(std::move(pin)), fn_(fn), kernel_(kernel) {}
+  [[nodiscard]] void* FnFor(Kernel k) const noexcept {
+    return kernel_ == k ? fn_ : nullptr;
+  }
+  std::shared_ptr<const jit_detail::CompiledModuleHandle> pin_;
+  void* fn_{nullptr};
+  Kernel kernel_{Kernel::kDictFilterU8};
+};
+
+// C1-C12 / S1-S5: Per-expression compiled encoded-domain `LambLoop` stage
+// specialized over all 6 canonical `EncodedReadKind`s (`Flat`, `Const`,
+// `Dict`, `Rle`, `ForBp` incl. FastLanes 1024-value SIMD unpack, `RowRef`).
+// Drives codegen from `PlanCodecStage`, `PlanConjunctOrder`,
+// `PlanPredicateClusters`, `ChooseMaskRepr`, `ChooseBranchStrategy`,
+// `ChooseLoadStrategy`, and `ComputeCacheAwareTileRows`.
+class JitEncodedStage {
+ public:
+  [[nodiscard]] static std::optional<JitEncodedStage> Lookup(
+      const LambScalar& program,
+      std::span<const StageProgram::EncodedReadSpec> read_specs, bool is_filter,
+      const StageInputGuards* guards = nullptr) noexcept;
+
+  [[nodiscard]] static std::optional<JitEncodedStage> Compile(
+      const LambScalar& program,
+      std::span<const StageProgram::EncodedReadSpec> read_specs, bool is_filter,
+      const StageInputGuards* guards = nullptr) noexcept;
+
+  // Evaluates the compiled encoded stage. Returns `true` on success (storing
+  // emitted row count into `*out_count`), or `false` on SQL error/corrupt input
+  // so caller replays via Tier C0 / AST for exact diagnostics.
+  [[nodiscard]] bool Run(std::span<const EncodedColRuntime> cols,
+                         const int64_t* literals, const uint32_t* sel,
+                         size_t count, uint32_t* out_rows, uint64_t* out_vals,
+                         uint64_t* out_nulls, size_t* out_count) const noexcept;
+
+  using DescRetFn = uint64_t (*)(const void*);
+
+ private:
+  JitEncodedStage(std::shared_ptr<const jit_detail::CompiledModuleHandle> pin,
+                  DescRetFn fn, size_t num_cols, size_t num_literals,
+                  bool is_filter) noexcept
+      : pin_(std::move(pin)),
+        fn_(fn),
+        num_cols_(num_cols),
+        num_literals_(num_literals),
+        is_filter_(is_filter) {}
+  std::shared_ptr<const jit_detail::CompiledModuleHandle> pin_;
+  DescRetFn fn_{nullptr};
+  size_t num_cols_{0};
+  size_t num_literals_{0};
+  bool is_filter_{false};
+};
+
+// F5/K6: Process-cached compiled window kernels lowered through
+// `EmitLoopRegion<W>`:
+//  - SIMD partition/peer boundary mask generation
+//  (`tinylamb_win_boundary_mask`)
+//  - Branchless `ROW_NUMBER`/`RANK`/`DENSE_RANK`/whole `COUNT(*)`
+//    (`tinylamb_win_rank`)
+//  - Branchless `LAG`/`LEAD` over `TupleRowLayout` (`tinylamb_win_nav`)
+//  - Fixed `ROWS` frame circular-buffer O(1) add/sub in exact `i128` for
+//    invertible `COUNT`/`SUM(INT64)`/`AVG(INT64)`
+//    (`tinylamb_win_rows_invertible`)
+enum class WindowFrameMode : uint8_t {
+  kRowsUnbounded = 0,
+  kRangeUnbounded = 1,
+  kWholePartition = 2,
+  kRowsBounded = 3,
+};
+
+enum class WindowExtremumKind : uint8_t {
+  kMinInt = 0,
+  kMaxInt = 1,
+  kMinDouble = 2,
+  kMaxDouble = 3,
+};
+
+struct WindowDoubleState {
+  uint64_t win_lo{0};
+  uint64_t win_hi{0};
+  uint64_t cnt{0};
+  uint64_t sum_bits{0};
+  uint64_t front_len{0};
+  uint64_t back_len{0};
+  uint64_t back_cnt{0};
+  uint64_t back_sum_bits{0};
+  uint64_t flags{1};  // bit 0: allow_twosum, bit 1: is_exact
+  void* exact_sum{nullptr};
+};
+
+struct WindowDabaState {
+  uint64_t win_lo{0};
+  uint64_t win_hi{0};
+  uint64_t has_val{0};
+  uint64_t ext_bits{0};
+  uint64_t front_len{0};
+  uint64_t back_len{0};
+  uint64_t has_back{0};
+  uint64_t back_bits{0};
+};
+
+class JitWindowStage {
+ public:
+  // Per-kernel lazy single-module compilation under Tier A (mirrors
+  // `JitHtProbeStage` so queries only compile the exact window kernel invoked).
+  enum class Kernel : uint8_t {
+    kBoundary = 0,
+    kRank = 1,
+    kNav = 2,
+    kFixedRows = 3,
+    kDoubleScan = 4,
+    kDabaExtremum = 5,
+    kCount = 6,
+  };
+  static constexpr size_t kKernelCount = static_cast<size_t>(Kernel::kCount);
+
+  [[nodiscard]] static std::optional<JitWindowStage> Acquire() noexcept;
+
+  void ComputeBoundaryMask(const uint8_t* keys, const uint32_t* order, size_t n,
+                           size_t stride, size_t cmp_width,
+                           uint64_t* out_mask) const noexcept;
+
+  void EvalRank(WindowRankMode mode, const uint32_t* order,
+                const uint64_t* part_mask, const uint64_t* peer_mask, size_t lo,
+                size_t hi, bool first_preinit, WindowRankState* state,
+                int64_t* out_ints) const noexcept;
+
+  // `out_nulls` is a chunk-local Word64 bitmask indexed by `i - lo`
+  // (`(hi - lo + 63) / 64` words), written sequentially without RMW.
+  void EvalNav(const uint8_t* const* row_ptrs, const uint32_t* order,
+               size_t col_off, size_t null_bit_idx, size_t base,
+               size_t part_end, size_t lo, size_t hi, size_t nav_offset,
+               bool is_lag, uint64_t default_bits, bool default_null,
+               uint64_t* out_bits, uint64_t* out_nulls) const noexcept;
+
+  // Columnar fixed-ROWS invertible O(1) add/sub in exact `i128` (`vals` may be
+  // null for `kCountCol`, `nulls` may be null when no NULLs exist, `order_p`
+  // may be null for dense output, `out_nulls` is chunk-local `rel - rel_lo`).
+  [[nodiscard]] bool EvalFixedRowsInvertible(
+      WindowFixedRowsKind kind, const uint64_t* vals, const uint64_t* nulls,
+      const uint32_t* order_p, size_t m, int64_t start_delta, int64_t end_delta,
+      size_t rel_lo, size_t rel_hi, WindowFixedRowsState* state,
+      uint64_t* out_bits, uint64_t* out_nulls) const noexcept;
+
+  // Compiled `SUM`/`AVG(DOUBLE)` window scan: Knuth `TwoSum` with lazy exact
+  // promotion to `ExactF64Sum` (unbounded/whole-partition) and DABA Two-Stack
+  // (`kRowsBounded`, bailing on inexact/non-finite `TwoSum` for exact
+  // fallback). For `kWholePartition`, passing `out_bits == nullptr` accumulates
+  // `[rel_lo, rel_hi)` into `*state` without emitting; a subsequent call emits.
+  [[nodiscard]] bool EvalDoubleScan(
+      WindowFrameMode frame, bool is_avg, const uint64_t* vals,
+      const uint64_t* nulls, const uint32_t* order_p, const uint64_t* peer_mask,
+      size_t peer_base, size_t m, int64_t start_delta, int64_t end_delta,
+      size_t rel_lo, size_t rel_hi, WindowRingSlot* front, WindowRingSlot* back,
+      WindowDoubleState* state, uint64_t* out_bits, uint64_t* out_nulls,
+      bool* out_oom = nullptr) const noexcept;
+
+  // Compiled `MIN`/`MAX` (`INT64`/`DOUBLE`) window scan across unbounded,
+  // whole-partition, and fixed bounded ROWS (DABA Two-Stack) frames. Returns
+  // `false` on `DOUBLE` `NaN` so caller falls back to the Row-level NaN path;
+  // preserves leftmost `-0.0`/`+0.0` via strict ordered comparisons.
+  [[nodiscard]] bool EvalDabaExtremum(
+      WindowExtremumKind kind, WindowFrameMode frame, const uint64_t* vals,
+      const uint64_t* nulls, const uint32_t* order_p, const uint64_t* peer_mask,
+      size_t peer_base, size_t m, int64_t start_delta, int64_t end_delta,
+      size_t rel_lo, size_t rel_hi, WindowRingSlot* front, WindowRingSlot* back,
+      WindowDabaState* state, uint64_t* out_bits,
+      uint64_t* out_nulls) const noexcept;
+
+  using DescVoidFn = void (*)(const void*);
+  using DescStateVoidFn = void (*)(const void*, void*);
+  using DescStateRetFn = uint64_t (*)(const void*, void*);
+
+ private:
+  struct Tag {};
+  explicit JitWindowStage(Tag) noexcept {}
 };
 
 }  // namespace tinylamb

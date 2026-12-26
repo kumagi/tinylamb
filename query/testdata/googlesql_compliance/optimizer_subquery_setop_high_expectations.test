@@ -40,9 +40,11 @@ SELECT n FROM opt_numbers WHERE EXISTS (SELECT 1 FROM opt_small) ORDER BY n
 ARRAY<STRUCT<n INT64>>[{1}, {2}, {3}, {4}, {5}]
 ==
 
+# Unfiltered 5-row scan: once IndexStats leaf-page I/O is priced on non-covering
+# IndexScans, sequential FullScan beats reading index leaf + all 5 heap rows.
 [mode=explain]
 [plan_contains=Selection: EXISTS(...)]
-[plan_contains=IndexScan: opt_numbers]
+[plan_contains=FullScan: opt_numbers]
 [name=uncorrelated_exists_false_eliminates_outer_scan]
 SELECT n FROM opt_numbers
 WHERE EXISTS (SELECT 1 FROM opt_small WHERE n < 0)
@@ -233,10 +235,13 @@ GROUP BY o.kind
 ARRAY<STRUCT<kind STRING, total INT64>>[{"even", 6}]
 ==
 
+# Decorrelated LeftHashJoin + HashAggregate scans all 5 rows of opt_numbers
+# unfiltered; with IndexStats leaf-page I/O priced, sequential FullScan beats
+# unfiltered non-covering IndexScan.
 [mode=explain]
 [plan_contains=rbo:apply_decorrelate]
 [plan_not_contains=SCALAR_SUBQUERY]
-[plan_contains=IndexScan: opt_numbers]
+[plan_contains=FullScan: opt_numbers]
 [name=nondecorrelatable_subquery_uses_parameter_cache]
 SELECT o.n,
        (SELECT COUNT(*) FROM opt_numbers i WHERE i.kind = o.kind) AS same_kind

@@ -459,6 +459,70 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
       uint32_t block_idx, slot_t col, const Schema& schema,
       MmapReadContext* read_ctx = nullptr) const;
 
+  // Borrowed zero-copy FOR+BitPacking slice inside a `PinnedForBpBlock`.
+  // Logical value is `base + unpack(first_row + i) * stride` (mod 2^64).
+  struct ForBpSliceView {
+    const uint8_t* data{nullptr};
+    uint32_t packed_bytes{0};
+    uint32_t first_row{0};
+    uint32_t available_rows{0};
+    int64_t base{0};
+    uint64_t stride{1};
+    uint8_t bit_width{0};
+    bool msb_first{false};
+    bool fastlanes{false};
+    bool tail_padded_64{false};
+  };
+
+  // RAII pin exposing raw `kPaxNativeNumeric` (kForBp/kBitWeave),
+  // `kBitPackedFor`, or `kFor` (width 0/1/2/4) block bytes without decoding to
+  // flat `int64_t`. Keeps the owning `TlcsFile`, `DirGroup`, `MemoryMap`, and
+  // any `kColumnar`-charged paged/null buffers alive.
+  class PinnedForBpBlock {
+   public:
+    PinnedForBpBlock() = default;
+
+    [[nodiscard]] bool IsPinned() const noexcept { return file_ != nullptr; }
+    [[nodiscard]] uint32_t RowCount() const noexcept { return row_count_; }
+    [[nodiscard]] ValueType Type() const noexcept { return type_; }
+    [[nodiscard]] bool HasNulls() const noexcept { return has_null_; }
+    [[nodiscard]] const uint8_t* Nulls() const noexcept {
+      return nulls_.empty() ? nullptr : nulls_.data();
+    }
+    [[nodiscard]] bool HasMinMax() const noexcept { return has_min_max_; }
+    [[nodiscard]] int64_t MinInt() const noexcept { return min_int_; }
+    [[nodiscard]] int64_t MaxInt() const noexcept { return max_int_; }
+    [[nodiscard]] std::optional<ForBpSliceView> SliceAt(
+        uint32_t row) const noexcept;
+
+   private:
+    friend class TlcsFile;
+    std::shared_ptr<const TlcsFile> file_;
+    std::shared_ptr<const platform::MemoryMap> mmap_;
+    std::shared_ptr<const DirGroup> dir_group_;
+    std::shared_ptr<const void> owned_bytes_;
+    std::shared_ptr<const void> owned_nulls_;
+    std::span<const uint8_t> raw_;
+    std::span<const uint8_t> nulls_;
+    uint32_t row_count_{0};
+    ValueType type_{ValueType::kNull};
+    TlcsColumnEncoding encoding_{TlcsColumnEncoding::kConstNull};
+    uint8_t for_width_{0};
+    uint8_t bp_bit_width_{0};
+    bool has_null_{false};
+    bool has_min_max_{false};
+    bool tail_padded_64_{false};
+    int64_t for_base_{0};
+    int64_t min_int_{0};
+    int64_t max_int_{0};
+    uint64_t bp_stride_{1};
+    uint32_t bp_full_tiles_{0};
+  };
+
+  [[nodiscard]] StatusOr<std::optional<PinnedForBpBlock>> TryPinBlockForBp(
+      uint32_t block_idx, slot_t col, const Schema& schema,
+      MmapReadContext* read_ctx = nullptr) const;
+
   // C5: AllVisible block column summary (authorizes integer-sum substitution
   // only for constant non-null signed INT64 blocks; never for DOUBLE / XOR /
   // ALP or unsigned blocks). Returns std::nullopt when !all_visible ||

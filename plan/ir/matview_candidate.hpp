@@ -37,7 +37,9 @@ struct MatViewCandidate {
   // All non-equi-join inner conjuncts (from WHERE and inner ON clauses).
   std::vector<Expression> residual_preds;
   // Group-by columns `(mv_alias_lower, col_name)` aligned with
-  // `group_by_output_cols` (output column names in `mv_schema`).
+  // `group_by_output_cols` (output column names in `mv_schema`). For an SPJ
+  // view (`is_grouped == false`: no GROUP BY, no aggregate) these list every
+  // plain base column the view exposes; computed outputs are not listed.
   std::vector<ColumnName> group_by_cols;
   std::vector<std::string> group_by_output_cols;
   std::vector<MatViewAggOutput> agg_outputs;

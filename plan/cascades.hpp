@@ -88,10 +88,22 @@ enum class LogicalOperator : uint8_t {
   kCteAnchor,
   kCteProducer,
   kCteConsumer,
+  kVectorSearch,
 };
 
 inline constexpr size_t kLogicalOperatorCount =
-    static_cast<size_t>(LogicalOperator::kCteConsumer) + 1U;
+    static_cast<size_t>(LogicalOperator::kVectorSearch) + 1U;
+
+struct VectorSearchLogicalSpec {
+  std::string table{};
+  std::string index_name{};
+  std::string vector_column{};
+  size_t vector_col_idx{0};
+  Value query_vector{};
+  size_t top_k{0};
+  size_t ef_search{0};
+  Expression pushed_where{};
+};
 
 struct LogicalExpression {
   LogicalOperator operation{LogicalOperator::kScan};
@@ -111,10 +123,12 @@ struct LogicalExpression {
   uint8_t join_type{0};
   std::shared_ptr<const SelectStatement> relational_statement{};
   Plan derived_plan{};
+  std::shared_ptr<const VectorSearchLogicalSpec> vector_search{};
   Schema output_schema{};
   std::vector<Expression> partition_by{};
   std::vector<Expression> grouping_sets{};
   std::optional<size_t> ranking_limit{std::nullopt};
+  std::optional<size_t> ranking_limit_slot{std::nullopt};
   std::string unnest_alias{};
   std::string offset_alias{};
   std::string cte_name{};
@@ -325,6 +339,13 @@ class Memo {
   // it.
   bool RegisterAuxTableAlias(const std::string& alias,
                              const std::string& source_rel);
+  // Registers an auxiliary relation backed by an explicit schema (e.g. a
+  // `$mv$<name>` materialized view scan), populating `table_schemas_`,
+  // `ColumnRegistry`, and optional `table_unique_keys_` without rebuilding
+  // unrelated groups' logical properties.
+  bool RegisterAuxTableSchema(
+      const std::string& alias, const Schema& schema,
+      const std::vector<std::vector<std::string>>& unique_keys = {});
   // Ensures the untagged base join group for `left U right` directly from two
   // already-existing disjoint base groups without recursively invoking
   // `ChooseSplit` (keeps emitting large DPhyp/LinDP trees O(N) in group count).
@@ -338,6 +359,12 @@ class Memo {
   [[nodiscard]] const Group& Get(GroupId group) const;
   [[nodiscard]] Group& Get(GroupId group);
   [[nodiscard]] size_t GroupCount() const { return groups_.size(); }
+  [[nodiscard]] const std::vector<GroupId>& ParentUsers(
+      GroupId group) const noexcept {
+    static const std::vector<GroupId> kEmpty;
+    group = FindGroup(group);
+    return group < use_list_.size() ? use_list_[group] : kEmpty;
+  }
   [[nodiscard]] size_t RelationCount() const { return relation_index_.size(); }
   [[nodiscard]] size_t ExpressionCount(GroupId group) const;
 
@@ -566,7 +593,8 @@ class Memo {
       const join_order::RelHyperGraph* prebuilt_graph = nullptr,
       join_order::EmitPairFn emit_pair_fn = {},
       const std::vector<double>* leaf_payload_bytes = nullptr,
-      const std::vector<std::vector<std::string>>* leaf_rels = nullptr) const;
+      const std::vector<std::vector<std::string>>* leaf_rels = nullptr,
+      const std::vector<Expression>* cdc_preds = nullptr) const;
 
   [[nodiscard]] std::vector<Expression> ConjunctsWithin(
       const plan_ir::RelBitSet& rel_bits) const {
@@ -825,6 +853,9 @@ inline Pattern Values(std::string c = {}) {
 inline Pattern DummyScan(std::string c = {}) {
   return detail::Op0(detail::LO::kDummyScan, std::move(c));
 }
+inline Pattern VectorSearch(std::string c = {}) {
+  return detail::Op0(detail::LO::kVectorSearch, std::move(c));
+}
 inline Pattern Union(std::string c = {}) {
   return detail::Op0(detail::LO::kUnion, std::move(c));
 }
@@ -995,7 +1026,8 @@ class ImplementationRuleSet;
 struct GroupCardinality {
   double rows{0.0};
   uint64_t filter_version{0};
-  bool overridden{false};  // From cardinality_oracle or ce_feedback.
+  bool overridden{false};  // From cardinality_oracle or exact ce_feedback.
+  std::optional<double> raw_rows{};  // Pre-feedback raw estimate.
 };
 
 struct ActiveCteState {
@@ -1293,6 +1325,13 @@ class SearchEngine {
 
   [[nodiscard]] static std::vector<PhysicalProperties> RequiredChildProperties(
       const LogicalExpression& expression, const PhysicalProperties& required);
+  // Returns true iff `plan` preserves `col_name` as an unambiguous pass-through
+  // of the exact `req_cid` (never overwritten or shadowed by a projection
+  // alias, computed output, or duplicate output name).
+  [[nodiscard]] static bool PlanPreservesColumnIdentity(
+      const Memo& memo, const Group& grp, const PlanBase& plan,
+      const ColumnName& col_name, plan_ir::ColumnId req_cid,
+      std::optional<std::string_view> rel_hint = std::nullopt);
 
  private:
   struct GroupPropKey {

@@ -14,6 +14,7 @@
 
 #include "common/constants.hpp"
 #include "common/scope_exit.hpp"
+#include "executor/detail/expression_eval.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "executor/executor_base.hpp"
 #include "expression/binary_expression.hpp"
@@ -42,7 +43,7 @@ Status CheckTimeouts(Transaction& txn) {
 }
 
 bool JoinKeyUnmatchable(const Value& v) {
-  return v.type == ValueType::kDouble && std::isnan(v.value.double_value);
+  return relational_detail::ValueContainsUnmatchable(v);
 }
 
 bool UsableRangeBound(const Value& v, ValueType key_type) {

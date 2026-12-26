@@ -29,9 +29,13 @@
 #include "expression/constant_value.hpp"
 #include "expression/query_expression.hpp"
 #include "expression/statement.hpp"
+#include "plan/cascades.hpp"
+#include "plan/full_scan_plan.hpp"
+#include "plan/set_operation_plan.hpp"
 #include "query/googlesql_ast_visitor.hpp"
 #include "query/googlesql_frontend.hpp"
 #include "query/plan_cache.hpp"
+#include "query/scoped_db_fuzzer_util.hpp"
 #include "query/sql_engine.hpp"
 #include "query/sql_engine_internal.hpp"
 #include "query/sql_template.hpp"
@@ -341,8 +345,23 @@ TEST_F(SqlEngineExtraTest, HavingKeepsItsPipelineSelection) {
 
   EXPECT_NE(out.str().find("op=filter"), std::string::npos) << out.str();
   EXPECT_NE(out.str().find("Selection"), std::string::npos) << out.str();
-  EXPECT_EQ(out.str().find(" having="), std::string::npos) << out.str();
+  // R16 pushes an advisory safe scalar HAVING bound into OocGroupAggSink for
+  // finalize-time pruning while keeping the canonical Selection operator in the
+  // downstream pipeline stage.
+  EXPECT_NE(out.str().find("HashAggregateOutput -> Selection -> Projection"),
+            std::string::npos)
+      << out.str();
+  EXPECT_NE(out.str().find(" having=(__gw_agg_0 > 2)"), std::string::npos)
+      << out.str();
   ExpectQuery(sql, {Row({Value("a"), Value(4)})});
+
+  auto unsafe_prepared = engine_->Prepare(
+      *context_, "SELECT s, SUM(k) FROM t GROUP BY s HAVING 10 / SUM(k) > 0");
+  ASSERT_TRUE(unsafe_prepared.HasValue()) << engine_->LastError();
+  std::ostringstream unsafe_out;
+  unsafe_prepared.Value()->Dump(unsafe_out, 0);
+  EXPECT_EQ(unsafe_out.str().find(" having="), std::string::npos)
+      << unsafe_out.str();
 }
 
 TEST_F(SqlEngineExtraTest, SubqueryRegionsUseOneInstructionSpace) {
@@ -7381,7 +7400,9 @@ TEST_F(SqlEngineExtraTest,
   };
   const std::string sh_eq_sql = make_shadow_sql("d.k = 'a'");
   const std::string sh_plan = explain_of(sh_eq_sql);
-  EXPECT_NE(sh_plan.find("IndexScan est_rows=1"), std::string::npos) << sh_plan;
+  EXPECT_TRUE(sh_plan.find("IndexOnlyScan est_rows=1") != std::string::npos ||
+              sh_plan.find("IndexScan est_rows=1") != std::string::npos)
+      << sh_plan;
   EXPECT_NE(sh_plan.find("filter_redundant"), std::string::npos) << sh_plan;
   EXPECT_NE(sh_plan.find("Aggregate est_rows="), std::string::npos) << sh_plan;
   const size_t sel_pos = sh_plan.find("Selection: (d.k = \"a\")");
@@ -9923,6 +9944,11 @@ TEST_F(SqlEngineExtraTest,
              "SELECT k FROM r3_t WHERE 10 / r3_t.x > 0 AND "
              "(SELECT r3_w.v FROM r3_w WHERE r3_w.k = r3_t.k) = 1 AND "
              "EXISTS (SELECT 1 FROM r3_u WHERE r3_u.k = r3_t.k);");
+  const auto scalar_nonmatch_rows =
+      RunSql(engine_.get(), &ro,
+             "SELECT k FROM r3_t WHERE 10 / r3_t.x > 0 AND "
+             "(SELECT r3_w.v FROM r3_w WHERE r3_w.k = r3_t.k) = 1 AND "
+             "EXISTS (SELECT 1 FROM r3_one o WHERE o.k = r3_t.k);");
   const auto multi_tbl_rows = RunSql(
       engine_.get(), &ro,
       "SELECT a.id FROM r3_a a JOIN r3_b b ON a.id = b.id "
@@ -9931,6 +9957,7 @@ TEST_F(SqlEngineExtraTest,
 
   EXPECT_TRUE(exists_rows.empty());
   EXPECT_TRUE(scalar_rows.empty());
+  EXPECT_TRUE(scalar_nonmatch_rows.empty());
   EXPECT_TRUE(multi_tbl_rows.empty());
   EXPECT_EQ(ro.txn_.Abort(), Status::kSuccess);
 }
@@ -10349,6 +10376,1475 @@ TEST_F(SqlEngineExtraTest, FallbackDefersUnsafePlainWhereAboveExistsSubquery) {
   EXPECT_EQ(dup_alias_rows[0][0], Value(int64_t{12}));
   EXPECT_EQ(dup_alias_rows[0][1], Value(int64_t{22}));
   EXPECT_EQ(ro.txn_.Abort(), Status::kSuccess);
+}
+
+TEST_F(SqlEngineExtraTest, TryOptimizeLogicalSelectPspBucketsReplaysAndGuards) {
+  PreparedPlanCache::Instance().Clear();
+  CurrentCompiledPlans().clear();
+  CurrentPspTemplates().Clear();
+  const ScopeExit cleanup([] {
+    PreparedPlanCache::Instance().Clear();
+    CurrentCompiledPlans().clear();
+    CurrentPspTemplates().Clear();
+  });
+
+  {
+    TransactionContext setup = database_->BeginContext();
+    RunSql(engine_.get(), &setup,
+           "CREATE TABLE lpsp_d (id INT64 PRIMARY KEY, grp INT64)");
+    RunSql(engine_.get(), &setup,
+           "CREATE TABLE lpsp_f (id INT64 PRIMARY KEY, d_id INT64, tag INT64)");
+    std::string ins_d = "INSERT INTO lpsp_d VALUES ";
+    std::string ins_f = "INSERT INTO lpsp_f VALUES ";
+    for (int i = 0; i < 200; ++i) {
+      if (i > 0) {
+        ins_d += ", ";
+        ins_f += ", ";
+      }
+      const int grp = (i < 190) ? 1 : (i - 188);
+      const int tag = (i < 180) ? 1 : (i < 190 ? 2 : 3);
+      const int d_id =
+          (tag == 1) ? i : (tag == 2 ? (180 + (i % 5)) : (190 + (i % 4)));
+      ins_d += "(" + std::to_string(i) + ", " + std::to_string(grp) + ")";
+      ins_f += "(" + std::to_string(i) + ", " + std::to_string(d_id) + ", " +
+               std::to_string(tag) + ")";
+    }
+    RunSql(engine_.get(), &setup, ins_d);
+    RunSql(engine_.get(), &setup, ins_f);
+    RunSql(engine_.get(), &setup, "ANALYZE lpsp_d");
+    RunSql(engine_.get(), &setup, "ANALYZE lpsp_f");
+    ASSERT_EQ(setup.PreCommit(), Status::kSuccess);
+  }
+
+  TransactionContext ctx = database_->BeginReadOnlyContext();
+  const std::string q_single_common =
+      "SELECT COUNT(DISTINCT d_id) FROM lpsp_f WHERE tag = 1";
+  const std::string q_single_rare1 =
+      "SELECT COUNT(DISTINCT d_id) FROM lpsp_f WHERE tag = 2";
+  const std::string q_single_rare2 =
+      "SELECT COUNT(DISTINCT d_id) FROM lpsp_f WHERE tag = 3";
+  const uint64_t fills0 = PlanCacheStats().fills.load();
+
+  const auto r_s1 = RunSql(engine_.get(), &ctx, q_single_common);
+  const auto r_s2 = RunSql(engine_.get(), &ctx, q_single_rare1);
+  const uint64_t fills_after_single_pair = PlanCacheStats().fills.load();
+  const uint64_t replays_before_single_hit = PlanCacheStats().replays.load();
+  const auto r_s3 = RunSql(engine_.get(), &ctx, q_single_rare2);
+  const uint64_t replays_after_single_hit = PlanCacheStats().replays.load();
+  const uint64_t fills_after_single_hit = PlanCacheStats().fills.load();
+
+  EXPECT_EQ(r_s1, std::vector<Row>({Row({Value(int64_t{180})})}));
+  EXPECT_EQ(r_s2, std::vector<Row>({Row({Value(int64_t{5})})}));
+  EXPECT_EQ(r_s3, std::vector<Row>({Row({Value(int64_t{4})})}));
+  EXPECT_EQ(fills_after_single_pair, fills0 + 2);
+  EXPECT_EQ(replays_after_single_hit, replays_before_single_hit + 1);
+  EXPECT_EQ(fills_after_single_hit, fills0 + 2);
+  EXPECT_EQ(CurrentPspTemplates().Size(), 1U);
+
+  const std::string q_join_common =
+      "SELECT d.grp, COUNT(DISTINCT f.id) AS cnt "
+      "FROM lpsp_f f JOIN lpsp_d d ON f.d_id = d.id "
+      "WHERE d.grp = 1 GROUP BY d.grp HAVING COUNT(DISTINCT f.id) > 0";
+  const std::string q_join_rare1 =
+      "SELECT d.grp, COUNT(DISTINCT f.id) AS cnt "
+      "FROM lpsp_f f JOIN lpsp_d d ON f.d_id = d.id "
+      "WHERE d.grp = 2 GROUP BY d.grp HAVING COUNT(DISTINCT f.id) > 0";
+  const std::string q_join_rare2 =
+      "SELECT d.grp, COUNT(DISTINCT f.id) AS cnt "
+      "FROM lpsp_f f JOIN lpsp_d d ON f.d_id = d.id "
+      "WHERE d.grp = 3 GROUP BY d.grp HAVING COUNT(DISTINCT f.id) > 0";
+  const std::string q_join_rare2_hi =
+      "SELECT d.grp, COUNT(DISTINCT f.id) AS cnt "
+      "FROM lpsp_f f JOIN lpsp_d d ON f.d_id = d.id "
+      "WHERE d.grp = 3 GROUP BY d.grp HAVING COUNT(DISTINCT f.id) > 50";
+  const uint64_t fills_join0 = PlanCacheStats().fills.load();
+
+  const auto r_j1 = RunSql(engine_.get(), &ctx, q_join_common);
+  const auto r_j2 = RunSql(engine_.get(), &ctx, q_join_rare1);
+  const uint64_t fills_join_pair = PlanCacheStats().fills.load();
+  const uint64_t replays_join0 = PlanCacheStats().replays.load();
+  const auto r_j3 = RunSql(engine_.get(), &ctx, q_join_rare2);
+  const auto r_j3_hi = RunSql(engine_.get(), &ctx, q_join_rare2_hi);
+
+  EXPECT_EQ(r_j1,
+            std::vector<Row>({Row({Value(int64_t{1}), Value(int64_t{190})})}));
+  EXPECT_EQ(r_j2,
+            std::vector<Row>({Row({Value(int64_t{2}), Value(int64_t{2})})}));
+  EXPECT_EQ(r_j3,
+            std::vector<Row>({Row({Value(int64_t{3}), Value(int64_t{2})})}));
+  EXPECT_TRUE(r_j3_hi.empty());
+  EXPECT_EQ(fills_join_pair, fills_join0 + 2);
+  EXPECT_EQ(PlanCacheStats().replays.load(), replays_join0 + 2);
+  EXPECT_EQ(PlanCacheStats().fills.load(), fills_join0 + 2);
+  EXPECT_EQ(CurrentPspTemplates().Size(), 2U);
+
+  const auto r_lj1 =
+      RunSql(engine_.get(), &ctx,
+             "SELECT f.id, COUNT(DISTINCT d.grp) "
+             "FROM lpsp_f f LEFT JOIN lpsp_d d ON f.d_id = d.id AND d.grp = 2 "
+             "WHERE f.id = 0 GROUP BY f.id");
+  const auto r_lj2 =
+      RunSql(engine_.get(), &ctx,
+             "SELECT f.id, COUNT(DISTINCT d.grp) "
+             "FROM lpsp_f f LEFT JOIN lpsp_d d ON f.d_id = d.id AND d.grp = 2 "
+             "WHERE f.id = 192 GROUP BY f.id");
+
+  EXPECT_EQ(r_lj1,
+            std::vector<Row>({Row({Value(int64_t{0}), Value(int64_t{0})})}));
+  EXPECT_EQ(r_lj2,
+            std::vector<Row>({Row({Value(int64_t{192}), Value(int64_t{1})})}));
+
+  const auto r_c1 = RunSql(engine_.get(), &ctx,
+                           "SELECT COUNT(DISTINCT f.id) "
+                           "FROM lpsp_f f JOIN lpsp_d d ON f.d_id = d.id "
+                           "WHERE d.grp = 2 AND d.grp = 3");
+  const auto r_c2 = RunSql(engine_.get(), &ctx,
+                           "SELECT COUNT(DISTINCT f.id) "
+                           "FROM lpsp_f f JOIN lpsp_d d ON f.d_id = d.id "
+                           "WHERE d.grp = 2 AND d.grp = 2");
+
+  EXPECT_EQ(r_c1, std::vector<Row>({Row({Value(int64_t{0})})}));
+  EXPECT_EQ(r_c2, std::vector<Row>({Row({Value(int64_t{2})})}));
+
+  const uint64_t replays_or0 = PlanCacheStats().replays.load();
+  const auto r_or1 = RunSql(engine_.get(), &ctx,
+                            "SELECT COUNT(DISTINCT f.id) "
+                            "FROM lpsp_f f JOIN lpsp_d d ON f.d_id = d.id "
+                            "WHERE d.grp = 2 OR d.grp = 3");
+  const auto r_or2 = RunSql(engine_.get(), &ctx,
+                            "SELECT COUNT(DISTINCT f.id) "
+                            "FROM lpsp_f f JOIN lpsp_d d ON f.d_id = d.id "
+                            "WHERE d.grp = 4 OR d.grp = 5");
+
+  EXPECT_EQ(r_or1, std::vector<Row>({Row({Value(int64_t{4})})}));
+  EXPECT_EQ(r_or2, std::vector<Row>({Row({Value(int64_t{6})})}));
+  EXPECT_EQ(PlanCacheStats().replays.load(), replays_or0);
+
+  const uint64_t fills_ord0 = PlanCacheStats().fills.load();
+  const uint64_t replays_ord0 = PlanCacheStats().replays.load();
+  const auto r_ord1 = RunSql(engine_.get(), &ctx,
+                             "SELECT tag, COUNT(DISTINCT d_id) FROM lpsp_f "
+                             "WHERE tag = 2 GROUP BY 1");
+  const auto r_ord2 = RunSql(engine_.get(), &ctx,
+                             "SELECT tag, COUNT(DISTINCT d_id) FROM lpsp_f "
+                             "WHERE tag = 3 GROUP BY 1");
+
+  EXPECT_EQ(r_ord1,
+            std::vector<Row>({Row({Value(int64_t{2}), Value(int64_t{5})})}));
+  EXPECT_EQ(r_ord2,
+            std::vector<Row>({Row({Value(int64_t{3}), Value(int64_t{4})})}));
+  EXPECT_EQ(PlanCacheStats().replays.load(), replays_ord0);
+  EXPECT_EQ(PlanCacheStats().fills.load(), fills_ord0 + 2);
+  ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+}
+
+TEST_F(SqlEngineExtraTest,
+       TryOptimizeLogicalSelectIntermediateCeFeedbackAndSubqueryIsolation) {
+  ASSERT_EQ(context_->PreCommit(), Status::kSuccess);
+  {
+    TransactionContext setup = database_->BeginContext();
+    RunSql(engine_.get(), &setup,
+           "CREATE TABLE lce_a (id INT64 NOT NULL, k INT64 NOT NULL, "
+           "m INT64 NOT NULL)");
+    RunSql(engine_.get(), &setup,
+           "CREATE TABLE lce_b (id INT64 NOT NULL, k INT64 NOT NULL, "
+           "m INT64 NOT NULL)");
+    RunSql(engine_.get(), &setup,
+           "CREATE TABLE lce_c (id INT64 NOT NULL, k INT64 NOT NULL, "
+           "m INT64 NOT NULL)");
+    RunSql(engine_.get(), &setup,
+           "CREATE TABLE lce_d (id INT64 NOT NULL, v INT64 NOT NULL)");
+    std::string vals_abc;
+    for (int i = 0; i < 200; ++i) {
+      if (i > 0) vals_abc += ", ";
+      const int km = i % 20;
+      vals_abc += "(" + std::to_string(i) + ", " + std::to_string(km) + ", " +
+                  std::to_string(km) + ")";
+    }
+    RunSql(engine_.get(), &setup, "INSERT INTO lce_a VALUES " + vals_abc);
+    RunSql(engine_.get(), &setup, "INSERT INTO lce_b VALUES " + vals_abc);
+    RunSql(engine_.get(), &setup, "INSERT INTO lce_c VALUES " + vals_abc);
+    std::string vals_d;
+    for (int i = 0; i < 50; ++i) {
+      if (i > 0) vals_d += ", ";
+      vals_d += "(" + std::to_string(i) + ", " + std::to_string(i) + ")";
+    }
+    RunSql(engine_.get(), &setup, "INSERT INTO lce_d VALUES " + vals_d);
+    RunSql(engine_.get(), &setup, "ANALYZE lce_a");
+    RunSql(engine_.get(), &setup, "ANALYZE lce_b");
+    RunSql(engine_.get(), &setup, "ANALYZE lce_c");
+    RunSql(engine_.get(), &setup, "ANALYZE lce_d");
+    ASSERT_EQ(setup.PreCommit(), Status::kSuccess);
+  }
+
+  engine_->CeFeedback().Clear();
+  TransactionContext ctx = database_->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, ta, ctx.GetTable("lce_a"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tb, ctx.GetTable("lce_b"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tc, ctx.GetTable("lce_c"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, td, ctx.GetTable("lce_d"));
+
+  const auto make_inst = [](const std::string& alias, const std::string& tbl,
+                            const Table& t) {
+    return feedback::RelationInstance{
+        .alias = alias,
+        .physical_table = tbl,
+        .layout_generation = t.LayoutGeneration()};
+  };
+  const auto eq_col_const = [](const std::string& col, int64_t v) {
+    return BinaryExpressionExp(ColumnValueExp(col), BinaryOperation::kEquals,
+                               ConstantValueExp(Value(v)));
+  };
+  const auto eq_cols = [](const std::string& l, const std::string& r) {
+    return BinaryExpressionExp(ColumnValueExp(l), BinaryOperation::kEquals,
+                               ColumnValueExp(r));
+  };
+  const auto build_key = [](cascades::LogicalOperator op,
+                            std::vector<feedback::RelationInstance> insts,
+                            std::vector<Expression> preds) {
+    return feedback::BuildCanonicalFeedbackKey(static_cast<uint8_t>(op), insts,
+                                               preds);
+  };
+  const auto a_key = build_key(
+      cascades::LogicalOperator::kScan, {make_inst("a", "lce_a", *ta)},
+      {eq_col_const("a.k", 7), eq_col_const("a.m", 7)});
+  const auto b_key = build_key(
+      cascades::LogicalOperator::kScan, {make_inst("b", "lce_b", *tb)},
+      {eq_col_const("b.k", 7), eq_col_const("b.m", 7)});
+  const auto c_key =
+      build_key(cascades::LogicalOperator::kScan,
+                {make_inst("c", "lce_c", *tc)}, {eq_col_const("c.k", 7)});
+  const auto d_key = build_key(cascades::LogicalOperator::kScan,
+                               {make_inst("d", "lce_d", *td)}, {});
+  const auto ab_key = build_key(
+      cascades::LogicalOperator::kJoin,
+      {make_inst("a", "lce_a", *ta), make_inst("b", "lce_b", *tb)},
+      {eq_col_const("a.k", 7), eq_col_const("a.m", 7), eq_col_const("b.k", 7),
+       eq_col_const("b.m", 7), eq_cols("a.id", "b.id")});
+  const auto bc_key =
+      build_key(cascades::LogicalOperator::kJoin,
+                {make_inst("b", "lce_b", *tb), make_inst("c", "lce_c", *tc)},
+                {eq_col_const("b.k", 7), eq_col_const("b.m", 7),
+                 eq_col_const("c.k", 7), eq_cols("b.id", "c.id")});
+  ASSERT_TRUE(a_key.has_value());
+  ASSERT_TRUE(b_key.has_value());
+  ASSERT_TRUE(c_key.has_value());
+  ASSERT_TRUE(d_key.has_value());
+  ASSERT_TRUE(ab_key.has_value());
+  ASSERT_TRUE(bc_key.has_value());
+
+  const auto rows3 = RunSql(
+      engine_.get(), &ctx,
+      "SELECT a.id, (SELECT MAX(d.v) FROM lce_d d) AS mv "
+      "FROM lce_a a JOIN lce_b b ON a.id = b.id JOIN lce_c c ON b.id = c.id "
+      "WHERE a.k = 7 AND a.m = 7 AND b.k = 7 AND b.m = 7 AND c.k = 7");
+
+  ASSERT_EQ(rows3.size(), 10U);
+  for (const Row& r : rows3) {
+    EXPECT_EQ(r[1], Value(int64_t{49}));
+  }
+  const auto obs_a = engine_->CeFeedback().Peek(*a_key);
+  const auto obs_b = engine_->CeFeedback().Peek(*b_key);
+  const auto obs_c = engine_->CeFeedback().Peek(*c_key);
+  const auto obs_d = engine_->CeFeedback().Peek(*d_key);
+  const auto obs_ab = engine_->CeFeedback().Peek(*ab_key);
+  const auto obs_bc = engine_->CeFeedback().Peek(*bc_key);
+  EXPECT_GE(engine_->CeFeedback().Size(), 3U);
+  EXPECT_TRUE(obs_a.has_value() || obs_b.has_value() || obs_c.has_value());
+  if (obs_a.has_value()) EXPECT_DOUBLE_EQ(obs_a->observed_rows, 10.0);
+  if (obs_b.has_value()) EXPECT_DOUBLE_EQ(obs_b->observed_rows, 10.0);
+  if (obs_c.has_value()) EXPECT_DOUBLE_EQ(obs_c->observed_rows, 10.0);
+  EXPECT_FALSE(obs_d.has_value());
+  EXPECT_TRUE(obs_ab.has_value() || obs_bc.has_value());
+  if (obs_ab.has_value()) EXPECT_DOUBLE_EQ(obs_ab->observed_rows, 10.0);
+  if (obs_bc.has_value()) EXPECT_DOUBLE_EQ(obs_bc->observed_rows, 10.0);
+
+  const uint64_t hits_before = engine_->CeFeedback().HitCount();
+  (void)RunSql(engine_.get(), &ctx,
+               "EXPLAIN (FORMAT JSON) SELECT a.id FROM lce_a a "
+               "JOIN lce_b b ON a.id = b.id JOIN lce_c c ON b.id = c.id "
+               "WHERE a.k = 7 AND a.m = 7 AND b.k = 7 AND b.m = 7 AND c.k = 7");
+  EXPECT_GT(engine_->CeFeedback().HitCount(), hits_before);
+
+  // Same-table scalar COUNT(*) and LIMIT 1 subqueries must never corrupt the
+  // outer table's scan observation.
+  engine_->CeFeedback().Clear();
+  const auto a_unfiltered_key = build_key(
+      cascades::LogicalOperator::kScan, {make_inst("lce_a", "lce_a", *ta)}, {});
+  const auto b_filtered_key = build_key(
+      cascades::LogicalOperator::kScan, {make_inst("lce_b", "lce_b", *tb)},
+      {eq_col_const("lce_b.k", 7), eq_col_const("lce_b.m", 7)});
+  ASSERT_TRUE(a_unfiltered_key.has_value());
+  ASSERT_TRUE(b_filtered_key.has_value());
+
+  const auto rows_same =
+      RunSql(engine_.get(), &ctx,
+             "SELECT lce_a.id, (SELECT COUNT(*) FROM lce_a) AS total_a, "
+             "(SELECT lce_a.id FROM lce_a LIMIT 1) AS one_a "
+             "FROM lce_a JOIN lce_b ON lce_a.id = lce_b.id "
+             "WHERE lce_b.k = 7 AND lce_b.m = 7");
+
+  ASSERT_EQ(rows_same.size(), 10U);
+  for (const Row& r : rows_same) {
+    EXPECT_EQ(r[1], Value(int64_t{200}));
+  }
+  const auto obs_a_unfiltered = engine_->CeFeedback().Peek(*a_unfiltered_key);
+  if (obs_a_unfiltered.has_value()) {
+    EXPECT_DOUBLE_EQ(obs_a_unfiltered->observed_rows, 200.0);
+  }
+  const auto obs_b_filtered = engine_->CeFeedback().Peek(*b_filtered_key);
+  ASSERT_TRUE(obs_b_filtered.has_value());
+  EXPECT_DOUBLE_EQ(obs_b_filtered->observed_rows, 10.0);
+  ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+
+  // Selective table DML invalidation drops lce_c-touching entries while
+  // keeping lce_b's standalone observation intact.
+  {
+    TransactionContext dml = database_->BeginContext();
+    RunSql(engine_.get(), &dml, "INSERT INTO lce_c VALUES (999, 1, 1)");
+    ASSERT_EQ(dml.PreCommit(), Status::kSuccess);
+  }
+  EXPECT_TRUE(engine_->CeFeedback().Peek(*b_filtered_key).has_value());
+}
+
+TEST_F(SqlEngineExtraTest,
+       CreateExpressionStatisticsSqlAnalyzeSelectivityGroupByAndReopen) {
+  ScopedEnvVar disable_auto_tlcs("TINYLAMB_ANALYZE_AUTO_TLCS", "0");
+  ASSERT_SUCCESS(context_->PreCommit());
+
+  {
+    TransactionContext ctx = database_->BeginContext();
+    (void)RunSql(engine_.get(), &ctx,
+                 "CREATE TABLE expr_e2e (a BIGINT, b BIGINT, s VARCHAR, "
+                 "dt DATE)");
+    std::string insert_sql = "INSERT INTO expr_e2e VALUES ";
+    for (int64_t i = 0; i < 400; ++i) {
+      if (i > 0) {
+        insert_sql += ", ";
+      }
+      const int64_t a = i % 20;
+      const int64_t b = 100 - a;
+      const std::string s_lit =
+          (i < 40) ? "NULL"
+                   : ("'" + std::string((i % 2 == 0) ? "Grp_" : "gRp_") +
+                      std::to_string(i % 5) + "'");
+      const int year = 2020 + static_cast<int>(i % 4);
+      const int day = 1 + static_cast<int>(i % 28);
+      const std::string dt_lit = "DATE '" + std::to_string(year) + "-01-" +
+                                 (day < 10 ? "0" : "") + std::to_string(day) +
+                                 "'";
+      insert_sql += "(" + std::to_string(a) + ", " + std::to_string(b) + ", " +
+                    s_lit + ", " + dt_lit + ")";
+    }
+    (void)RunSql(engine_.get(), &ctx, insert_sql);
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  // Validate clean rejection of invalid expression statistics targets.
+  {
+    TransactionContext ctx = database_->BeginContext();
+    EXPECT_FALSE(
+        engine_
+            ->Execute(ctx, "CREATE STATISTICS bad_rand ON expr_e2e ((RAND()))")
+            .HasValue());
+    EXPECT_FALSE(
+        engine_
+            ->Execute(ctx,
+                      "CREATE STATISTICS bad_subq ON expr_e2e (((SELECT 1)))")
+            .HasValue());
+    EXPECT_FALSE(
+        engine_
+            ->Execute(ctx, "CREATE STATISTICS bad_agg ON expr_e2e ((COUNT(a)))")
+            .HasValue());
+    EXPECT_FALSE(
+        engine_->Execute(ctx, "CREATE STATISTICS bad_bare ON expr_e2e ((s))")
+            .HasValue());
+    EXPECT_FALSE(
+        engine_
+            ->Execute(ctx, "CREATE STATISTICS bad_const ON expr_e2e ((1 + 2))")
+            .HasValue());
+    EXPECT_FALSE(
+        engine_
+            ->Execute(ctx,
+                      "CREATE STATISTICS bad_col ON expr_e2e ((LOWER(nope)))")
+            .HasValue());
+    ASSERT_SUCCESS(ctx.Abort());
+  }
+
+  // Create expression statistics using both `ON table ((expr))` and
+  // `ON (expr) FROM table` syntax, then ANALYZE.
+  {
+    TransactionContext ctx = database_->BeginContext();
+    (void)RunSql(engine_.get(), &ctx,
+                 "CREATE STATISTICS st_lower ON expr_e2e ((LOWER(s)))");
+    (void)RunSql(engine_.get(), &ctx,
+                 "CREATE STATISTICS st_year ON expr_e2e "
+                 "((EXTRACT(YEAR FROM dt)))");
+    (void)RunSql(engine_.get(), &ctx,
+                 "CREATE STATISTICS st_sum ON (a + b) FROM expr_e2e");
+    (void)RunSql(engine_.get(), &ctx, "ANALYZE expr_e2e");
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  // Verify persisted expression stats drive selectivity and GROUP BY NDV.
+  {
+    TransactionContext ro = database_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, database_->GetTable(ro, "expr_e2e"));
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, st,
+                          database_->GetStatistics(ro, "expr_e2e"));
+    const Schema& sc = tbl.GetSchema();
+    const Expression lower_e =
+        FunctionCallExp("lower", {ColumnValueExp(ColumnName("e", "s"))});
+    const Expression year_e =
+        FunctionCallExp("extract_year", {ColumnValueExp("dt")});
+    const Expression sum_e = BinaryExpressionExp(
+        ColumnValueExp("b"), BinaryOperation::kAdd, ColumnValueExp("a"));
+
+    ASSERT_NE(st.FindExpressionStats(sc, lower_e), nullptr);
+    ASSERT_NE(st.FindExpressionStats(sc, year_e), nullptr);
+    ASSERT_NE(st.FindExpressionStats(sc, sum_e), nullptr);
+
+    // LOWER(s) has 5 non-null values (72 rows each) + 40 NULLs => 6 groups.
+    EXPECT_NEAR(st.EstimateSelectivity(
+                    sc, BinaryExpressionExp(lower_e, BinaryOperation::kEquals,
+                                            ConstantValueExp(Value("grp_0")))),
+                72.0 / 400.0, 0.02);
+    EXPECT_NEAR(st.EstimateSelectivity(
+                    sc, UnaryExpressionExp(lower_e, UnaryOperation::kIsNull)),
+                40.0 / 400.0, 0.01);
+    const std::array<Expression, 1> grp_lower = {lower_e};
+    EXPECT_NEAR(st.EstimateDistinctExprs(sc, grp_lower), 6.0, 0.5);
+    const std::array<Expression, 1> grp_year = {year_e};
+    EXPECT_NEAR(st.EstimateDistinctExprs(sc, grp_year), 4.0, 0.5);
+    // b + a == 100 for all 400 rows => 1 group, selectivity 1.0.
+    EXPECT_NEAR(
+        st.EstimateSelectivity(
+            sc, BinaryExpressionExp(sum_e, BinaryOperation::kEquals,
+                                    ConstantValueExp(Value(int64_t{100})))),
+        1.0, 0.01);
+    const std::array<Expression, 1> grp_sum = {sum_e};
+    EXPECT_NEAR(st.EstimateDistinctExprs(sc, grp_sum), 1.0, 0.2);
+
+    // Real SQL GROUP BY expr query executes accurately.
+    const auto g_rows =
+        RunSql(engine_.get(), &ro,
+               "SELECT LOWER(s), COUNT(*) FROM expr_e2e GROUP BY LOWER(s)");
+    EXPECT_EQ(g_rows.size(), 6U);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+
+  // Checkpoint, reopen in a fresh Database + SqlEngine, and re-run ANALYZE to
+  // verify persisted TLESDEF2 definitions re-compile and refresh cleanly.
+  ASSERT_SUCCESS(
+      database_->WriteCheckpoint(/*allow_auto_compaction=*/false).GetStatus());
+  engine_.reset();
+  database_.reset();
+
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, reopened,
+                        Database::Create(path_));
+  database_ = std::move(reopened);
+  engine_ = std::make_unique<SqlEngine>(*database_);
+  {
+    TransactionContext ctx = database_->BeginContext();
+    (void)RunSql(engine_.get(), &ctx, "ANALYZE expr_e2e");
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, database_->GetTable(ctx, "expr_e2e"));
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, st,
+                          database_->GetStatistics(ctx, "expr_e2e"));
+    const Expression lower_e = FunctionCallExp("lower", {ColumnValueExp("s")});
+    ASSERT_NE(st.FindExpressionStats(tbl.GetSchema(), lower_e), nullptr);
+    (void)RunSql(engine_.get(), &ctx, "DROP STATISTICS st_lower");
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  *context_ = database_->BeginContext();
+}
+
+TEST_F(SqlEngineExtraTest,
+       UnifiedOptimizeLogicalPreservesRuntimeEmptyBuildShortCircuit) {
+  auto ctx = database_->BeginContext();
+  RunSql(engine_.get(), &ctx, "CREATE TABLE eb_probe (id INT64, k INT64)");
+  RunSql(engine_.get(), &ctx, "CREATE TABLE eb_build (k INT64, v INT64)");
+  RunSql(engine_.get(), &ctx,
+         "INSERT INTO eb_probe VALUES (1, 10), (2, 20), (3, 30)");
+  RunSql(engine_.get(), &ctx, "INSERT INTO eb_build VALUES (10, 1), (20, 2)");
+  RunSql(engine_.get(), &ctx, "ANALYZE eb_probe");
+  RunSql(engine_.get(), &ctx, "ANALYZE eb_build");
+
+  const auto plan_rows =
+      RunSql(engine_.get(), &ctx,
+             "EXPLAIN ANALYZE SELECT p.id FROM eb_probe p "
+             "JOIN (SELECT k FROM eb_build GROUP BY k HAVING COUNT(*) > 100) b "
+             "ON p.k = b.k");
+
+  std::string plan;
+  for (const Row& r : plan_rows) {
+    plan += r[0].AsString();
+    plan.push_back('\n');
+  }
+  EXPECT_NE(plan.find("EmptyBuildShortCircuit probe_opened=false"),
+            std::string::npos)
+      << plan;
+  EXPECT_NE(plan.find("Actual Rows: 0"), std::string::npos) << plan;
+  ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+}
+
+TEST_F(SqlEngineExtraTest,
+       ReopenAutoAnalyzePreservesAndRefreshesExpressionStats) {
+  ScopedEnvVar disable_auto_tlcs("TINYLAMB_ANALYZE_AUTO_TLCS", "0");
+  ASSERT_SUCCESS(context_->PreCommit());
+
+  {
+    TransactionContext ctx = database_->BeginContext();
+    (void)RunSql(engine_.get(), &ctx,
+                 "CREATE TABLE expr_aa_reopen (a BIGINT, b BIGINT, s VARCHAR)");
+    std::string vals = "INSERT INTO expr_aa_reopen VALUES ";
+    for (int i = 0; i < 400; ++i) {
+      if (i > 0) vals += ", ";
+      vals += "(" + std::to_string(i) + ", " + std::to_string(100 - i) +
+              ", 'GRP_" + std::to_string(i % 4) + "')";
+    }
+    (void)RunSql(engine_.get(), &ctx, vals);
+    ASSERT_TRUE(engine_
+                    ->Execute(ctx,
+                              "CREATE STATISTICS st_expr_aa ON expr_aa_reopen "
+                              "((a + b), LOWER(s))")
+                    .HasValue())
+        << engine_->LastError();
+    (void)RunSql(engine_.get(), &ctx, "ANALYZE expr_aa_reopen");
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  ASSERT_SUCCESS(
+      database_->WriteCheckpoint(/*allow_auto_compaction=*/false).GetStatus());
+  engine_.reset();
+  database_.reset();
+
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, reopened,
+                        Database::Create(path_));
+  database_ = std::move(reopened);
+  EXPECT_FALSE(database_->HasExprStatCompiler());
+  engine_ = std::make_unique<SqlEngine>(*database_);
+  EXPECT_TRUE(database_->HasExprStatCompiler());
+
+  {
+    TransactionContext dml = database_->BeginContext();
+    std::string vals = "INSERT INTO expr_aa_reopen VALUES ";
+    for (int i = 0; i < 400; ++i) {
+      if (i > 0) vals += ", ";
+      vals += "(" + std::to_string(i) + ", " + std::to_string(200 - i) +
+              ", 'NEW_GRP')";
+    }
+    (void)RunSql(engine_.get(), &dml, vals);
+    ASSERT_SUCCESS(dml.PreCommit());
+  }
+  ASSERT_TRUE(database_->TableNeedsAutoAnalyze("expr_aa_reopen"));
+
+  // Trigger Auto-ANALYZE via DML + SELECT without any explicit ANALYZE.
+  ASSERT_SUCCESS(database_->RunAutoAnalyzeTable("expr_aa_reopen"));
+  EXPECT_FALSE(database_->TableNeedsAutoAnalyze("expr_aa_reopen"));
+
+  {
+    TransactionContext ro = database_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl,
+                          database_->GetTable(ro, "expr_aa_reopen"));
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, st,
+                          database_->GetStatistics(ro, "expr_aa_reopen"));
+    const Schema& sc = tbl.GetSchema();
+    const Expression sum_e = BinaryExpressionExp(
+        ColumnValueExp("a"), BinaryOperation::kAdd, ColumnValueExp("b"));
+    const Expression lower_e = FunctionCallExp("lower", {ColumnValueExp("s")});
+
+    EXPECT_EQ(st.Rows(), 800U);
+    ASSERT_NE(st.FindExpressionStats(sc, sum_e), nullptr);
+    ASSERT_NE(st.FindExpressionStats(sc, lower_e), nullptr);
+    EXPECT_NEAR(
+        st.EstimateSelectivity(
+            sc, BinaryExpressionExp(sum_e, BinaryOperation::kEquals,
+                                    ConstantValueExp(Value(int64_t{100})))),
+        0.5, 0.05);
+    EXPECT_NEAR(
+        st.EstimateSelectivity(
+            sc, BinaryExpressionExp(sum_e, BinaryOperation::kEquals,
+                                    ConstantValueExp(Value(int64_t{200})))),
+        0.5, 0.05);
+    EXPECT_NEAR(
+        st.EstimateSelectivity(
+            sc, BinaryExpressionExp(lower_e, BinaryOperation::kEquals,
+                                    ConstantValueExp(Value("new_grp")))),
+        0.5, 0.05);
+
+    const auto explain_rows =
+        RunSql(engine_.get(), &ro,
+               "EXPLAIN SELECT a FROM expr_aa_reopen WHERE a + b = 200");
+    std::string explain_text;
+    for (const Row& r : explain_rows) {
+      explain_text.append(r[0].AsStringView());
+      explain_text.push_back('\n');
+    }
+    const size_t pos = explain_text.find("est_rows=");
+    ASSERT_NE(pos, std::string::npos) << explain_text;
+    const double est_rows = std::stod(explain_text.substr(pos + 9));
+    EXPECT_NEAR(est_rows, 400.0, 60.0) << explain_text;
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+  *context_ = database_->BeginContext();
+}
+
+TEST_F(SqlEngineExtraTest, WarmThreadOorExtrapolationReflectsCommittedInsert) {
+  ScopedEnvVar disable_auto_tlcs("TINYLAMB_ANALYZE_AUTO_TLCS", "0");
+  database_->SetAutoAnalyzeEnabled(false);
+  ASSERT_SUCCESS(context_->PreCommit());
+
+  {
+    TransactionContext ctx = database_->BeginContext();
+    (void)RunSql(engine_.get(), &ctx,
+                 "CREATE TABLE oor_warm (a INT64 NOT NULL, v INT64 NOT NULL)");
+    // Duplicate-bearing domain [0, 99] (10 rows per key, 1000 total) so OOR
+    // equality extrapolation reflects multi-row key density, not unique 1.
+    (void)RunSql(engine_.get(), &ctx,
+                 "INSERT INTO oor_warm SELECT MOD(n, 100), n "
+                 "FROM UNNEST(GENERATE_ARRAY(0, 999)) AS n");
+    (void)RunSql(engine_.get(), &ctx, "ANALYZE oor_warm");
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  const auto explain_est = [&](TransactionContext* ctx,
+                               const std::string& sql) -> double {
+    const auto rows = RunSql(engine_.get(), ctx, sql);
+    std::string text;
+    for (const Row& r : rows) {
+      text.append(r[0].AsStringView());
+      text.push_back('\n');
+    }
+    const size_t pos = text.find("est_rows=");
+    EXPECT_NE(pos, std::string::npos) << text;
+    return pos == std::string::npos ? -1.0 : std::stod(text.substr(pos + 9));
+  };
+
+  // Warm the thread-local ThreadStatsCache on this thread before DML.
+  {
+    TransactionContext ro = database_->BeginReadOnlyContext();
+    const double warm_in_range =
+        explain_est(&ro, "EXPLAIN SELECT a FROM oor_warm WHERE a = 50");
+    EXPECT_GT(warm_in_range, 5.0);
+    const double cold_oor_eq =
+        explain_est(&ro, "EXPLAIN SELECT a FROM oor_warm WHERE a = 9999");
+    EXPECT_LE(cold_oor_eq, 2.0);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+
+  // Insert 10,000 OOR rows and commit on the same warm thread (no ANALYZE).
+  {
+    TransactionContext dml = database_->BeginContext();
+    (void)RunSql(engine_.get(), &dml,
+                 "INSERT INTO oor_warm SELECT 9999, n "
+                 "FROM UNNEST(GENERATE_ARRAY(0, 9999)) AS n");
+    ASSERT_SUCCESS(dml.PreCommit());
+  }
+
+  // On the exact same warm thread, OOR equality and range EXPLAIN estimates
+  // must reflect the live committed mutation count (est_rows >> 1).
+  {
+    TransactionContext ro = database_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, live_stats,
+                          ro.GetStats("oor_warm"));
+    EXPECT_EQ(live_stats->ModificationCount(), 10000U);
+    const double oor_eq =
+        explain_est(&ro, "EXPLAIN SELECT a FROM oor_warm WHERE a = 9999");
+    const double oor_gt =
+        explain_est(&ro, "EXPLAIN SELECT a FROM oor_warm WHERE a > 1000");
+    EXPECT_GT(oor_eq, 10.0) << "OOR equality collapsed on warm thread";
+    EXPECT_GT(oor_gt, 100.0) << "OOR range collapsed on warm thread";
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+  database_->SetAutoAnalyzeEnabled(true);
+  *context_ = database_->BeginContext();
+}
+
+TEST_F(SqlEngineExtraTest, LpBoundRemainsActiveAndSoundAfterUnanalyzedDml) {
+  database_->SetAutoAnalyzeEnabled(false);
+  const ScopeExit restore_aa([&] { database_->SetAutoAnalyzeEnabled(true); });
+  {
+    TransactionContext setup = database_->BeginContext();
+    (void)RunSql(engine_.get(), &setup,
+                 "CREATE TABLE lpe_a (id INT64 PRIMARY KEY, k INT64 NOT NULL)");
+    (void)RunSql(engine_.get(), &setup,
+                 "CREATE TABLE lpe_b (id INT64 PRIMARY KEY, k INT64 NOT NULL)");
+    (void)RunSql(engine_.get(), &setup,
+                 "INSERT INTO lpe_a SELECT n, IF(n < 20, 0, n) "
+                 "FROM UNNEST(GENERATE_ARRAY(0, 199)) AS n");
+    (void)RunSql(engine_.get(), &setup,
+                 "INSERT INTO lpe_b SELECT n, IF(n < 20, 0, n) "
+                 "FROM UNNEST(GENERATE_ARRAY(0, 199)) AS n");
+    (void)RunSql(engine_.get(), &setup, "ANALYZE lpe_a");
+    (void)RunSql(engine_.get(), &setup, "ANALYZE lpe_b");
+    ASSERT_SUCCESS(setup.PreCommit());
+  }
+
+  const auto explain_join_est = [&](TransactionContext* ctx) -> double {
+    const auto rows = RunSql(engine_.get(), ctx,
+                             "EXPLAIN SELECT lpe_a.id FROM lpe_a "
+                             "JOIN lpe_b ON lpe_a.k = lpe_b.k");
+    std::string text;
+    for (const Row& r : rows) {
+      text.append(r[0].AsStringView());
+      text.push_back('\n');
+    }
+    const size_t pos = text.find("est_rows=");
+    EXPECT_NE(pos, std::string::npos) << text;
+    return pos == std::string::npos ? -1.0 : std::stod(text.substr(pos + 9));
+  };
+
+  double fresh_est = 0.0;
+  {
+    TransactionContext ro = database_->BeginReadOnlyContext();
+    fresh_est = explain_join_est(&ro);
+    EXPECT_GT(fresh_est, 0.0);
+    EXPECT_LT(fresh_est, 40000.0);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+
+  // Perform in-place UPDATE, DELETE, and INSERT on heavy key k = 0 without
+  // re-ANALYZE.
+  {
+    TransactionContext dml = database_->BeginContext();
+    (void)RunSql(engine_.get(), &dml, "UPDATE lpe_a SET k = 0 WHERE id = 20");
+    (void)RunSql(engine_.get(), &dml, "DELETE FROM lpe_a WHERE id = 21");
+    (void)RunSql(engine_.get(), &dml,
+                 "INSERT INTO lpe_a VALUES (200, 0), (201, 0), (202, 0)");
+    ASSERT_SUCCESS(dml.PreCommit());
+  }
+
+  {
+    TransactionContext ro = database_->BeginReadOnlyContext();
+    const auto actual_rows = RunSql(engine_.get(), &ro,
+                                    "SELECT lpe_a.id FROM lpe_a "
+                                    "JOIN lpe_b ON lpe_a.k = lpe_b.k");
+    // Actual = (20 + 1 + 3)*20 + 178*1 = 658.
+    EXPECT_EQ(actual_rows.size(), 658U);
+    const double post_dml_est = explain_join_est(&ro);
+    EXPECT_GT(post_dml_est, 0.0);
+    EXPECT_LT(post_dml_est, 40000.0);
+    EXPECT_GE(post_dml_est, static_cast<double>(actual_rows.size()))
+        << "fresh_est=" << fresh_est << " post_dml_est=" << post_dml_est;
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+  *context_ = database_->BeginContext();
+}
+
+TEST_F(SqlEngineExtraTest,
+       CeFeedbackPersistsAcrossSessionsAndReopenAndResetsOnAnalyze) {
+  const std::string path = "sql_cefb_reopen_" + RandomString(12);
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(path));
+    {
+      SqlEngine s1(*db);
+      auto ctx = db->BeginContext();
+      RunSql(&s1, &ctx, "CREATE TABLE cfp_t (id INT64, v INT64)");
+      RunSql(&s1, &ctx,
+             "INSERT INTO cfp_t VALUES (1, 10), (2, 20), (3, 30), (4, 40)");
+      ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+
+      auto ro = db->BeginReadOnlyContext();
+      const auto r1 = RunSql(&s1, &ro, "SELECT id, v FROM cfp_t WHERE v >= 20");
+      ASSERT_EQ(r1.size(), 3U);
+      EXPECT_GE(s1.CeFeedback().Size(), 1U);
+      ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
+    }
+
+    // New session on the same Database inherits flushed CE feedback.
+    {
+      SqlEngine s2(*db);
+      EXPECT_GE(s2.CeFeedback().Size(), 1U);
+      const uint64_t hits_before = s2.CeFeedback().HitCount();
+      auto ro = db->BeginReadOnlyContext();
+      const auto r2 = RunSql(&s2, &ro, "SELECT id FROM cfp_t WHERE v >= 20");
+      ASSERT_EQ(r2.size(), 3U);
+      EXPECT_GT(s2.CeFeedback().HitCount(), hits_before);
+      ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
+    }
+  }
+
+  // Reopen persists CE feedback across restarts and resets cleanly on ANALYZE.
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db2,
+                          Database::Create(path));
+    {
+      SqlEngine s3(*db2);
+      EXPECT_GE(s3.CeFeedback().Size(), 1U);
+      const uint64_t hits_before = s3.CeFeedback().HitCount();
+      auto ro = db2->BeginReadOnlyContext();
+      const auto r3 = RunSql(&s3, &ro, "SELECT v FROM cfp_t WHERE v >= 20");
+      ASSERT_EQ(r3.size(), 3U);
+      EXPECT_GT(s3.CeFeedback().HitCount(), hits_before);
+      ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
+
+      auto an_ctx = db2->BeginContext();
+      RunSql(&s3, &an_ctx, "ANALYZE cfp_t");
+      ASSERT_EQ(an_ctx.PreCommit(), Status::kSuccess);
+      EXPECT_EQ(s3.CeFeedback().Size(), 0U);
+    }
+    SqlEngine s4(*db2);
+    EXPECT_EQ(s4.CeFeedback().Size(), 0U);
+  }
+
+  // After ANALYZE cleared feedback and closed, reopen starts clean.
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db3,
+                          Database::Create(path));
+    SqlEngine s5(*db3);
+    EXPECT_EQ(s5.CeFeedback().Size(), 0U);
+    db3->DeleteAll();
+  }
+}
+
+TEST_F(SqlEngineExtraTest, NonLogicalSelectSharesAndPersistsCeFeedback) {
+  const std::string path = "sql_cefb_nonlogical_" + RandomString(12);
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(path));
+    {
+      SqlEngine s1(*db);
+      auto ctx = db->BeginContext();
+      RunSql(&s1, &ctx, "CREATE TABLE nlc_t (id INT64, k INT64, v INT64)");
+      RunSql(&s1, &ctx, "CREATE TABLE nlc_u (k INT64, w INT64)");
+      RunSql(&s1, &ctx,
+             "INSERT INTO nlc_t VALUES (1, 1, 10), (2, 1, 20), (3, 2, 30), "
+             "(4, 2, 40)");
+      RunSql(&s1, &ctx, "INSERT INTO nlc_u VALUES (1, 100), (2, 200)");
+      ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+
+      // JOIN ... USING bypasses OptimizeLogical and runs ExecuteSelectImpl.
+      auto ro = db->BeginReadOnlyContext();
+      const auto r1 =
+          RunSql(&s1, &ro,
+                 "SELECT nlc_t.id, k, nlc_t.v, nlc_u.w FROM nlc_t JOIN nlc_u "
+                 "USING (k) WHERE nlc_t.v >= 20");
+      ASSERT_EQ(r1.size(), 3U);
+      EXPECT_GE(s1.CeFeedback().Size(), 1U);
+      ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
+    }
+    SqlEngine s2(*db);
+    EXPECT_GE(s2.CeFeedback().Size(), 1U);
+  }
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db2,
+                          Database::Create(path));
+    SqlEngine s3(*db2);
+    EXPECT_GE(s3.CeFeedback().Size(), 1U);
+    db2->DeleteAll();
+  }
+}
+
+TEST_F(SqlEngineExtraTest, PlanCacheInvalidatesOnLargeOorDmlWithoutThrashing) {
+  {
+    auto ctx = database_->BeginContext();
+    RunSql(&*engine_, &ctx,
+           "CREATE TABLE pc_oor_t (id INT64 PRIMARY KEY, a INT64)");
+    std::string vals;
+    for (int i = 1; i <= 1000; ++i) {
+      if (i > 1) vals += ", ";
+      vals += "(" + std::to_string(i) + ", " + std::to_string(i) + ")";
+    }
+    RunSql(&*engine_, &ctx, "INSERT INTO pc_oor_t VALUES " + vals);
+    RunSql(&*engine_, &ctx, "ANALYZE pc_oor_t");
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+  const std::string q = "SELECT id FROM pc_oor_t WHERE a = 9999";
+  {
+    auto ro = database_->BeginReadOnlyContext();
+    EXPECT_TRUE(RunSql(&*engine_, &ro, q).empty());
+    ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
+  }
+  const uint64_t inv_before = PlanCacheStats().epoch_invalidations.load();
+  const uint64_t replays_before = PlanCacheStats().replays.load();
+
+  // Trivial 1-row DML must not thrash the cached plan.
+  database_->RecordTableDmlCommitted("pc_oor_t", 1, /*is_delete=*/false);
+  {
+    auto ro = database_->BeginReadOnlyContext();
+    EXPECT_TRUE(RunSql(&*engine_, &ro, q).empty());
+    ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
+  }
+  EXPECT_EQ(PlanCacheStats().epoch_invalidations.load(), inv_before);
+  EXPECT_GT(PlanCacheStats().replays.load(), replays_before);
+
+  // DELETE-only bulk mutations must not trigger OOR invalidation.
+  database_->RecordTableDmlCommitted("pc_oor_t", 500, /*is_delete=*/true);
+  {
+    auto ro = database_->BeginReadOnlyContext();
+    EXPECT_TRUE(RunSql(&*engine_, &ro, q).empty());
+    ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
+  }
+  EXPECT_EQ(PlanCacheStats().epoch_invalidations.load(), inv_before);
+
+  // Large non-delete DML invalidates the stale cached plan.
+  database_->RecordTableDmlCommitted("pc_oor_t", 500, /*is_delete=*/false);
+  {
+    auto ro = database_->BeginReadOnlyContext();
+    EXPECT_TRUE(RunSql(&*engine_, &ro, q).empty());
+    ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
+  }
+  EXPECT_GT(PlanCacheStats().epoch_invalidations.load(), inv_before);
+}
+
+TEST_F(SqlEngineExtraTest, DmlPlanCacheInvalidatesOnLargeOorInsert) {
+  {
+    auto ctx = database_->BeginContext();
+    RunSql(&*engine_, &ctx,
+           "CREATE TABLE dml_oor_t (id INT64 PRIMARY KEY, k INT64, v INT64)");
+    std::string vals;
+    for (int i = 1; i <= 1000; ++i) {
+      if (i > 1) vals += ", ";
+      vals += "(" + std::to_string(i) + ", " + std::to_string(i) + ", 0)";
+    }
+    RunSql(&*engine_, &ctx, "INSERT INTO dml_oor_t VALUES " + vals);
+    RunSql(&*engine_, &ctx, "ANALYZE dml_oor_t");
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+  const auto run_dml = [&](const std::string& sql) {
+    auto ctx = database_->BeginContext();
+    RunSql(&*engine_, &ctx, sql);
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  };
+  run_dml("UPDATE dml_oor_t SET v = 1 WHERE k >= 50000");
+  run_dml("DELETE FROM dml_oor_t WHERE k >= 60000");
+  const uint64_t inv_before = PlanCacheStats().epoch_invalidations.load();
+
+  database_->RecordTableDmlCommitted("dml_oor_t", 500, /*is_delete=*/true);
+  run_dml("UPDATE dml_oor_t SET v = 2 WHERE k >= 50000");
+  run_dml("DELETE FROM dml_oor_t WHERE k >= 60000");
+  EXPECT_EQ(PlanCacheStats().epoch_invalidations.load(), inv_before);
+
+  database_->RecordTableDmlCommitted("dml_oor_t", 1000, /*is_delete=*/false);
+  run_dml("UPDATE dml_oor_t SET v = 3 WHERE k >= 50000");
+  const uint64_t inv_after_upd = PlanCacheStats().epoch_invalidations.load();
+  EXPECT_GT(inv_after_upd, inv_before);
+  run_dml("DELETE FROM dml_oor_t WHERE k >= 60000");
+  EXPECT_GT(PlanCacheStats().epoch_invalidations.load(), inv_after_upd);
+}
+
+TEST_F(SqlEngineExtraTest,
+       SetOperationMergesOpenClippedBucketsAndUnclampedDistScale) {
+  {
+    auto ctx = database_->BeginContext();
+    RunSql(&*engine_, &ctx,
+           "CREATE TABLE so_a (id INT64 PRIMARY KEY, x INT64)");
+    RunSql(&*engine_, &ctx,
+           "CREATE TABLE so_b (id INT64 PRIMARY KEY, x INT64)");
+    RunSql(&*engine_, &ctx,
+           "CREATE TABLE so_m (id INT64 PRIMARY KEY, k INT64)");
+    std::string va, vb, vm;
+    for (int i = 1; i <= 200; ++i) {
+      if (i > 1) {
+        va += ", ";
+        vb += ", ";
+      }
+      va += "(" + std::to_string(i) + ", " + std::to_string(i) + ")";
+      vb += "(" + std::to_string(i) + ", " + std::to_string(i) + ")";
+    }
+    for (int i = 1; i <= 600; ++i) {
+      if (i > 1) vm += ", ";
+      vm +=
+          "(" + std::to_string(i) + ", " + std::to_string((i % 200) + 1) + ")";
+    }
+    RunSql(&*engine_, &ctx, "INSERT INTO so_a VALUES " + va);
+    RunSql(&*engine_, &ctx, "INSERT INTO so_b VALUES " + vb);
+    RunSql(&*engine_, &ctx, "INSERT INTO so_m VALUES " + vm);
+    RunSql(&*engine_, &ctx, "ANALYZE so_a");
+    RunSql(&*engine_, &ctx, "ANALYZE so_b");
+    RunSql(&*engine_, &ctx, "ANALYZE so_m");
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+  {
+    auto ro = database_->BeginReadOnlyContext();
+    // Both branches apply strict inequalities (creating open boundary buckets)
+    // and the outer filter selects an interior point.
+    const std::string explain_open =
+        ExplainText(&*engine_, &ro,
+                    "EXPLAIN SELECT x FROM ("
+                    "SELECT x FROM so_a WHERE x > 10 "
+                    "UNION ALL "
+                    "SELECT x FROM so_b WHERE x < 100) u "
+                    "WHERE u.x = 50");
+    EXPECT_NE(explain_open.find("SetOperation"), std::string::npos)
+        << explain_open;
+    const auto rows_open = RunSql(&*engine_, &ro,
+                                  "SELECT x FROM ("
+                                  "SELECT x FROM so_a WHERE x > 10 "
+                                  "UNION ALL "
+                                  "SELECT x FROM so_b WHERE x < 100) u "
+                                  "WHERE u.x = 50");
+    EXPECT_EQ(rows_open.size(), 2U);
+
+    // 1:N join branch increases DistScale() > 1.0 before UNION ALL.
+    const auto rows_scaled =
+        RunSql(&*engine_, &ro,
+               "SELECT x FROM ("
+               "SELECT so_a.x AS x FROM so_a JOIN so_m ON so_a.id = so_m.k "
+               "WHERE so_a.x > 10 "
+               "UNION ALL "
+               "SELECT x FROM so_b WHERE x < 100) u "
+               "WHERE u.x = 50");
+    EXPECT_EQ(rows_scaled.size(), 4U);
+    ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
+  }
+}
+
+TEST_F(SqlEngineExtraTest, ScopedDbRemoveDbFilesCleansUniqueCeFeedbackTemps) {
+  std::string db_tmp;
+  std::string bare_tmp;
+  std::string bare_cefb;
+  {
+    ScopedDb scoped("w9_cefb_tmp_");
+    db_tmp = scoped.name() + ".db.cefb.tmp.24680.3";
+    bare_tmp = scoped.name() + ".cefb.tmp.24680.4";
+    bare_cefb = scoped.name() + ".cefb";
+    // Simulate a failed reopen / release where db_ is null so ~ScopedDb relies
+    // solely on RemoveDbFiles() rather than Database::DeleteAll().
+    scoped.Close();
+    for (const std::string& p : {db_tmp, bare_tmp, bare_cefb}) {
+      std::ofstream out(p, std::ios::binary | std::ios::trunc);
+      ASSERT_TRUE(out.good()) << p;
+      out << "stale";
+    }
+  }
+
+  EXPECT_FALSE(std::filesystem::exists(db_tmp));
+  EXPECT_FALSE(std::filesystem::exists(bare_tmp));
+  EXPECT_FALSE(std::filesystem::exists(bare_cefb));
+}
+
+TEST_F(SqlEngineExtraTest,
+       SqlDeleteOnlyPersistsZeroOorModificationAcrossReopen) {
+  const std::string path = "sql_del_oor_reopen_" + RandomString(12);
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(path));
+    db->SetAutoAnalyzeEnabled(false);
+    SqlEngine eng(*db);
+    {
+      auto ctx = db->BeginContext();
+      RunSql(&eng, &ctx, "CREATE TABLE td (k INT64 PRIMARY KEY, v INT64)");
+      std::string vals;
+      for (int i = 1; i <= 1000; ++i) {
+        if (i > 1) vals += ", ";
+        vals += "(" + std::to_string(i) + ", " + std::to_string(i % 200) + ")";
+      }
+      RunSql(&eng, &ctx, "INSERT INTO td VALUES " + vals);
+      RunSql(&eng, &ctx, "ANALYZE td");
+      ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+    }
+    {
+      auto ctx = db->BeginContext();
+      RunSql(&eng, &ctx, "DELETE FROM td WHERE k <= 400");
+      ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+    }
+    EXPECT_EQ(db->TablePendingMutationCounts("td"),
+              (CatalogReader::PendingMutationCounts{400U, 400U}));
+  }
+
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, reopened,
+                        Database::Create(path));
+  reopened->SetAutoAnalyzeEnabled(false);
+  {
+    auto ro = reopened->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, st,
+                          reopened->GetStatistics(ro, "td"));
+    EXPECT_EQ(st.ModificationCount(), 400U);
+    EXPECT_EQ(st.DeletedModificationCount(), 400U);
+    EXPECT_EQ(st.OorModificationCount(), 0U);
+    ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
+  }
+  reopened->DeleteAll();
+}
+
+TEST_F(SqlEngineExtraTest,
+       SetOperationDistScaleCapsDistinctAndPreservesBucketInvariants) {
+  const Schema sc("so_inv", {Column("tag", ValueType::kInt64)});
+  const Schema sc2("so_inv2", {Column("tag", ValueType::kInt64)});
+  Table t1;
+  Table t2;
+  {
+    auto ctx = database_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, c1, database_->CreateTable(ctx, sc));
+    ASSIGN_OR_ASSERT_FAIL(Table, c2, database_->CreateTable(ctx, sc2));
+    t1 = std::move(c1);
+    t2 = std::move(c2);
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+  auto assert_bucket_invariants = [](const ColumnStats& cs) {
+    for (const HistogramBucket& b : cs.Histogram()) {
+      EXPECT_GT(b.count, 0U);
+      EXPECT_GE(b.distinct, 1U);
+      EXPECT_LE(b.distinct, b.count);
+      const int cmp = CompareUnderCollation(b.lower, b.upper, Collation::kNone);
+      EXPECT_LE(cmp, 0);
+      if (cmp == 0) {
+        EXPECT_EQ(b.distinct, 1U);
+        EXPECT_EQ(b.repeat_count, b.count);
+        EXPECT_EQ(b.lower_repeat, b.count);
+      } else {
+        EXPECT_LE(b.repeat_count, b.count);
+        EXPECT_LE(b.lower_repeat, b.count - b.repeat_count);
+      }
+    }
+  };
+
+  // 1. 1:N join-expanded branch (ds = 50.0) with a multi-point bucket [1..500]
+  //    and a single-point bucket [700, 700].
+  {
+    HistogramBucket b_multi{Value(int64_t{1}), Value(int64_t{500}), 500, 500,
+                            1};
+    b_multi.lower_repeat = 1;
+    HistogramBucket b_pt{Value(int64_t{700}), Value(int64_t{700}), 1, 1, 1};
+    b_pt.lower_repeat = 1;
+    ColumnStats c_left = ColumnStats::FromRawParts(
+        ValueType::kInt64, 501, 0, 501, {b_multi, b_pt},
+        {{Value(int64_t{1}), 1}}, {{Value(int64_t{700}), 1}}, {}, 0.0);
+    c_left.SetCounts(501 * 50, 0, 501);
+    c_left.ClipToRange(Value(int64_t{0}), true, Value(int64_t{800}), true);
+    ASSERT_NEAR(c_left.DistScale(), 50.0, 1e-6);
+
+    HistogramBucket b_other{Value(int64_t{1001}), Value(int64_t{1500}), 500,
+                            500, 1};
+    b_other.lower_repeat = 1;
+    ColumnStats c_right = ColumnStats::FromRawParts(
+        ValueType::kInt64, 500, 0, 500, {b_other}, {{Value(int64_t{1001}), 1}},
+        {{Value(int64_t{1500}), 1}}, {}, 0.0);
+
+    TableStatistics ts1(sc);
+    ts1.Assign(501 * 50, {c_left}, 0, true);
+    TableStatistics ts2(sc2);
+    ts2.Assign(500, {c_right}, 0, true);
+    auto p1 = std::make_shared<FullScanPlan>(t1, ts1);
+    auto p2 = std::make_shared<FullScanPlan>(t2, ts2);
+
+    SetOperationPlan uall({p1, p2}, SetOperationKind::kUnionAll);
+    const ColumnStats& uall_col = uall.GetStats().Column(0);
+    assert_bucket_invariants(uall_col);
+    // Non-MCV equality in [1..500] stays ~50 rows, not 1.
+    EXPECT_NEAR(uall_col.EstimateEqual(Value(int64_t{250})), 50.0, 1e-6);
+    // Single-point bucket [700, 700] scales count to 50 with distinct == 1.
+    EXPECT_NEAR(uall_col.EstimateEqual(Value(int64_t{700})), 50.0, 1e-6);
+
+    // Single-column UNION DISTINCT preserves bucket distinct counts without
+    // inflating mass by ds = 50.
+    SetOperationPlan udist({p1, p2}, SetOperationKind::kUnion);
+    const ColumnStats& udist_col = udist.GetStats().Column(0);
+    assert_bucket_invariants(udist_col);
+    const double rng_250 = udist_col.EstimateRange(Value(int64_t{1}), true,
+                                                   Value(int64_t{250}), true);
+    EXPECT_NEAR(rng_250, 250.0, 5.0);
+  }
+
+  // 2. Heavily shrunk branch where cmp_lohi < 0 and sc == 1:
+  //    lower_repeat + repeat_count must remain <= sc.
+  {
+    HistogramBucket b_wide{Value(int64_t{10}), Value(int64_t{20}), 100, 10, 5};
+    b_wide.lower_repeat = 5;
+    ColumnStats c_left = ColumnStats::FromRawParts(
+        ValueType::kInt64, 100, 0, 10, {b_wide}, {{Value(int64_t{10}), 5}},
+        {{Value(int64_t{20}), 5}}, {}, 0.0);
+    c_left.SetCounts(1, 0, 1);
+    c_left.ClipToRange(Value(int64_t{0}), true, Value(int64_t{100}), true);
+    ASSERT_NEAR(c_left.DistScale(), 0.01, 1e-6);
+
+    HistogramBucket b_right{Value(int64_t{100}), Value(int64_t{110}), 10, 10,
+                            1};
+    b_right.lower_repeat = 1;
+    ColumnStats c_right = ColumnStats::FromRawParts(
+        ValueType::kInt64, 10, 0, 10, {b_right}, {{Value(int64_t{100}), 1}},
+        {{Value(int64_t{110}), 1}}, {}, 0.0);
+
+    TableStatistics ts1(sc);
+    ts1.Assign(1, {c_left}, 0, true);
+    TableStatistics ts2(sc2);
+    ts2.Assign(10, {c_right}, 0, true);
+    auto p1 = std::make_shared<FullScanPlan>(t1, ts1);
+    auto p2 = std::make_shared<FullScanPlan>(t2, ts2);
+
+    SetOperationPlan uall({p1, p2}, SetOperationKind::kUnionAll);
+    assert_bucket_invariants(uall.GetStats().Column(0));
+    SetOperationPlan udist({p1, p2}, SetOperationKind::kUnion);
+    assert_bucket_invariants(udist.GetStats().Column(0));
+  }
+}
+
+TEST_F(SqlEngineExtraTest, SetOperationUnionAllJoinEstimateMatchesTrueRows) {
+  {
+    auto ctx = database_->BeginContext();
+    RunSql(&*engine_, &ctx,
+           "CREATE TABLE so_dim (k INT64 PRIMARY KEY, tag INT64)");
+    RunSql(&*engine_, &ctx,
+           "CREATE TABLE so_fact (id INT64 PRIMARY KEY, k INT64)");
+    RunSql(&*engine_, &ctx, "CREATE TABLE so_other (tag INT64 PRIMARY KEY)");
+    RunSql(&*engine_, &ctx, "CREATE TABLE so_probe (tag INT64 PRIMARY KEY)");
+    std::string vd, vo;
+    for (int i = 1; i <= 200; ++i) {
+      if (i > 1) {
+        vd += ", ";
+        vo += ", ";
+      }
+      vd += "(" + std::to_string(i) + ", " + std::to_string(i) + ")";
+      vo += "(" + std::to_string(1000 + i) + ")";
+    }
+    RunSql(&*engine_, &ctx, "INSERT INTO so_dim VALUES " + vd);
+    RunSql(&*engine_, &ctx, "INSERT INTO so_other VALUES " + vo);
+    RunSql(&*engine_, &ctx, "INSERT INTO so_probe VALUES (100)");
+    for (int batch = 0; batch < 10; ++batch) {
+      std::string vf;
+      for (int i = 0; i < 1000; ++i) {
+        const int id = batch * 1000 + i + 1;
+        const int k = (id % 200) + 1;
+        if (i > 0) vf += ", ";
+        vf += "(" + std::to_string(id) + ", " + std::to_string(k) + ")";
+      }
+      RunSql(&*engine_, &ctx, "INSERT INTO so_fact VALUES " + vf);
+    }
+    RunSql(&*engine_, &ctx, "ANALYZE so_dim");
+    RunSql(&*engine_, &ctx, "ANALYZE so_fact");
+    RunSql(&*engine_, &ctx, "ANALYZE so_other");
+    RunSql(&*engine_, &ctx, "ANALYZE so_probe");
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+  auto ro = database_->BeginReadOnlyContext();
+  const auto cnt = RunSql(&*engine_, &ro,
+                          "SELECT COUNT(*) FROM ("
+                          "SELECT d.tag FROM so_dim d JOIN so_fact f "
+                          "ON d.k = f.k "
+                          "UNION ALL SELECT o.tag FROM so_other o"
+                          ") u JOIN so_probe p ON u.tag = p.tag");
+  ASSERT_EQ(cnt.size(), 1U);
+  EXPECT_EQ(cnt[0][0].value.int_value, 50);
+  const std::string ex =
+      ExplainText(&*engine_, &ro,
+                  "EXPLAIN SELECT COUNT(*) FROM ("
+                  "SELECT d.tag FROM so_dim d JOIN so_fact f "
+                  "ON d.k = f.k "
+                  "UNION ALL SELECT o.tag FROM so_other o"
+                  ") u JOIN so_probe p ON u.tag = p.tag");
+  // Previously collapsed to est_rows=1 on the outer join because ds=50 inflated
+  // hb.distinct; ensure the join estimate reflects the 50x fan-out.
+  EXPECT_EQ(ex.find("Join (est_rows=1,"), std::string::npos) << ex;
+  ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
+}
+
+TEST_F(SqlEngineExtraTest,
+       CeFeedbackKeyUsesCommittedLayoutEpochAcrossRollbackAndReopen) {
+  const std::string path = "sql_cefb_rb_epoch_" + RandomString(12);
+  uint64_t expected_epoch = 0;
+  uint64_t recorded_sig = 0;
+  uint64_t recorded_gen_hash = 0;
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(path));
+    db->SetAutoAnalyzeEnabled(false);
+    {
+      SqlEngine eng(*db);
+      auto ctx = db->BeginContext();
+      RunSql(&eng, &ctx, "CREATE TABLE rb_t (id INT64, a INT64)");
+      RunSql(&eng, &ctx,
+             "INSERT INTO rb_t VALUES (1, 10), (2, 10), (3, 20), (4, 30)");
+      RunSql(&eng, &ctx, "ANALYZE rb_t");
+      ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+
+      // Rolled-back DML advances volatile LayoutGeneration, not committed
+      // epoch.
+      auto check_before = db->BeginReadOnlyContext();
+      ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl,
+                            check_before.GetTable("rb_t"));
+      expected_epoch = check_before.TableLayoutEpoch(*tbl);
+      const uint64_t vol_before = tbl->LayoutGeneration();
+      ASSERT_EQ(check_before.PreCommit(), Status::kSuccess);
+
+      auto rb = db->BeginContext();
+      RunSql(&eng, &rb, "INSERT INTO rb_t VALUES (999, 10)");
+      ASSERT_EQ(rb.Abort(), Status::kSuccess);
+
+      auto ro = db->BeginReadOnlyContext();
+      ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl_after_rb,
+                            ro.GetTable("rb_t"));
+      EXPECT_GT(tbl_after_rb->LayoutGeneration(), vol_before);
+      EXPECT_EQ(ro.TableLayoutEpoch(*tbl_after_rb), expected_epoch);
+
+      const auto rows = RunSql(&eng, &ro, "SELECT id FROM rb_t WHERE a = 10");
+      ASSERT_EQ(rows.size(), 2U);
+      ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
+
+      const auto snap = db->ExportSharedCeFeedback();
+      ASSERT_FALSE(snap.exact_entries.empty());
+      recorded_sig = snap.exact_entries.front().plan_signature;
+      recorded_gen_hash = snap.exact_entries.front().layout_generation;
+    }
+  }
+
+  // Reopen: the exact FeedbackKey stored before restart must match the
+  // committed epoch reconstructed on reopen (not the bumped volatile gen).
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db2,
+                          Database::Create(path));
+    db2->SetAutoAnalyzeEnabled(false);
+    auto ro = db2->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl2, ro.GetTable("rb_t"));
+    EXPECT_EQ(ro.TableLayoutEpoch(*tbl2), expected_epoch);
+    EXPECT_EQ(tbl2->LayoutGeneration(), expected_epoch);
+    const std::vector<feedback::RelationInstance> insts{
+        {.alias = "rb_t",
+         .physical_table = "rb_t",
+         .layout_generation = expected_epoch}};
+    const std::vector<Expression> preds{BinaryExpressionExp(
+        ColumnValueExp(ColumnName("rb_t.a")), BinaryOperation::kEquals,
+        ConstantValueExp(Value(int64_t{10})))};
+    const auto key = feedback::BuildCanonicalFeedbackKey(
+        static_cast<uint8_t>(cascades::LogicalOperator::kScan), insts, preds);
+    ASSERT_TRUE(key.has_value());
+    EXPECT_EQ(recorded_sig, key->plan_signature);
+    EXPECT_EQ(recorded_gen_hash, key->layout_generation);
+
+    SqlEngine s2(*db2);
+    const auto peek = s2.CeFeedback().Peek(*key);
+    ASSERT_TRUE(peek.has_value());
+    EXPECT_DOUBLE_EQ(peek->observed_rows, 2.0);
+    // Verify optimizer lookup hits the exact persisted entry via committed
+    // TableLayoutEpoch after reopen (and across a second rolled-back DML).
+    const uint64_t hits_before = s2.CeFeedback().HitCount();
+    const uint64_t misses_before = s2.CeFeedback().MissCount();
+    ASSERT_FALSE(
+        RunSql(&s2, &ro, "EXPLAIN SELECT id FROM rb_t WHERE a = 10").empty());
+    ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
+    EXPECT_GT(s2.CeFeedback().HitCount(), hits_before);
+    EXPECT_EQ(s2.CeFeedback().MissCount(), misses_before);
+    // A rolled-back write in another session bumps volatile LayoutGeneration
+    // without changing committed TableLayoutEpoch; s2 (and a fresh session s3)
+    // must still hit the exact key (the aborting session itself clears its
+    // local cache via CeFeedbackAbortClearHook).
+    {
+      SqlEngine writer(*db2);
+      auto rb2 = db2->BeginContext();
+      RunSql(&writer, &rb2, "INSERT INTO rb_t VALUES (1000, 10)");
+      ASSERT_EQ(rb2.Abort(), Status::kSuccess);
+    }
+    const uint64_t hits_rb = s2.CeFeedback().HitCount();
+    const uint64_t misses_rb = s2.CeFeedback().MissCount();
+    auto ro2 = db2->BeginReadOnlyContext();
+    ASSERT_FALSE(
+        RunSql(&s2, &ro2, "EXPLAIN SELECT id FROM rb_t WHERE a = 10").empty());
+    EXPECT_GT(s2.CeFeedback().HitCount(), hits_rb);
+    EXPECT_EQ(s2.CeFeedback().MissCount(), misses_rb);
+    SqlEngine s3(*db2);
+    ASSERT_FALSE(
+        RunSql(&s3, &ro2, "EXPLAIN SELECT id FROM rb_t WHERE a = 10").empty());
+    EXPECT_GT(s3.CeFeedback().HitCount(), 0U);
+    EXPECT_EQ(s3.CeFeedback().MissCount(), 0U);
+    ASSERT_EQ(ro2.PreCommit(), Status::kSuccess);
+    db2->DeleteAll();
+  }
+}
+
+TEST_F(SqlEngineExtraTest,
+       PlanCacheReplaySharesCeFeedbackAndIsolatesDirtyTransactions) {
+  const std::string path = "sql_pc_cefb_share_" + RandomString(12);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(path));
+  db->SetAutoAnalyzeEnabled(false);
+  uint64_t committed_epoch = 0;
+  {
+    SqlEngine init(*db);
+    auto ctx = db->BeginContext();
+    RunSql(&init, &ctx, "CREATE TABLE pc_cf (id INT64, a INT64)");
+    RunSql(&init, &ctx,
+           "INSERT INTO pc_cf VALUES (1, 10), (2, 10), (3, 20), (4, 20), "
+           "(5, 20)");
+    RunSql(&init, &ctx, "ANALYZE pc_cf");
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+    auto ro = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, ro.GetTable("pc_cf"));
+    committed_epoch = ro.TableLayoutEpoch(*tbl);
+    ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
+  }
+  auto make_key = [&](int64_t val) {
+    const std::vector<feedback::RelationInstance> insts{
+        {.alias = "pc_cf",
+         .physical_table = "pc_cf",
+         .layout_generation = committed_epoch}};
+    const std::vector<Expression> preds{BinaryExpressionExp(
+        ColumnValueExp(ColumnName("pc_cf.a")), BinaryOperation::kEquals,
+        ConstantValueExp(Value(val)))};
+    return feedback::BuildCanonicalFeedbackKey(
+        static_cast<uint8_t>(cascades::LogicalOperator::kScan), insts, preds);
+  };
+
+  SqlEngine s1(*db);
+  // 1. Prime PlanCache on a = 10, then clear feedback so only the replay can
+  //    populate and flush a = 20.
+  {
+    auto ro = db->BeginReadOnlyContext();
+    ASSERT_EQ(RunSql(&s1, &ro, "SELECT id FROM pc_cf WHERE a = 10").size(), 2U);
+    ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
+  }
+  s1.CeFeedback().Clear();
+  db->ClearSharedCeFeedback();
+
+  const uint64_t replays_before = PlanCacheStats().replays.load();
+  {
+    auto ro = db->BeginReadOnlyContext();
+    ASSERT_EQ(RunSql(&s1, &ro, "SELECT id FROM pc_cf WHERE a = 20").size(), 3U);
+    ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
+  }
+  EXPECT_GT(PlanCacheStats().replays.load(), replays_before);
+
+  // While s1 is still alive, a new session sees the flushed replay feedback.
+  const auto key_20 = make_key(20);
+  ASSERT_TRUE(key_20.has_value());
+  {
+    SqlEngine s2(*db);
+    const auto peek = s2.CeFeedback().Peek(*key_20);
+    ASSERT_TRUE(peek.has_value());
+    EXPECT_DOUBLE_EQ(peek->observed_rows, 3.0);
+  }
+
+  // 2. Dirty-txn isolation: replay inside an uncommitted write transaction must
+  //    block shared export until the dirty transaction finishes and clear on
+  //    abort, while not leaving ce_feedback_dirty_txns_ stuck > 0.
+  s1.CeFeedback().Clear();
+  db->ClearSharedCeFeedback();
+  {
+    auto dirty = db->BeginContext();
+    RunSql(&s1, &dirty, "INSERT INTO pc_cf VALUES (6, 20), (7, 20)");
+    const uint64_t dirty_replays = PlanCacheStats().replays.load();
+    ASSERT_EQ(RunSql(&s1, &dirty, "SELECT id FROM pc_cf WHERE a = 20").size(),
+              5U);
+    EXPECT_GT(PlanCacheStats().replays.load(), dirty_replays);
+
+    // A concurrent clean commit on the same session must not flush while dirty
+    // is active.
+    {
+      auto ro = db->BeginReadOnlyContext();
+      ASSERT_EQ(RunSql(&s1, &ro, "SELECT id FROM pc_cf WHERE a = 10").size(),
+                2U);
+      ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
+    }
+    EXPECT_TRUE(db->ExportSharedCeFeedback().exact_entries.empty());
+
+    ASSERT_EQ(dirty.Abort(), Status::kSuccess);
+    EXPECT_EQ(s1.CeFeedback().Size(), 0U);
+  }
+
+  // After abort, dirty_txns counter is back to 0 and clean replay flushes.
+  {
+    auto ro = db->BeginReadOnlyContext();
+    ASSERT_EQ(RunSql(&s1, &ro, "SELECT id FROM pc_cf WHERE a = 10").size(), 2U);
+    ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
+  }
+  const auto key_10 = make_key(10);
+  ASSERT_TRUE(key_10.has_value());
+  {
+    SqlEngine s3(*db);
+    const auto peek = s3.CeFeedback().Peek(*key_10);
+    ASSERT_TRUE(peek.has_value());
+    EXPECT_DOUBLE_EQ(peek->observed_rows, 2.0);
+  }
+  db->DeleteAll();
 }
 
 }  // namespace tinylamb

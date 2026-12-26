@@ -2553,7 +2553,7 @@ TEST_F(PageManagerTest,
 
   EXPECT_EQ(status, Status::kCorrupt);
   EXPECT_EQ(status.GetMessage(),
-            "unsupported checkpoint format version 4 (expected 7)");
+            "unsupported checkpoint format version 4 (expected 8)");
   EXPECT_FALSE(loaded);
   EXPECT_EQ(replay_start, 0U);
   legacy_pm.reset();
@@ -2578,7 +2578,7 @@ TEST_F(PageManagerTest,
   const Status v5_status = v5_pm->LoadFuzzyCheckpoint(&replay_start, &loaded);
   EXPECT_EQ(v5_status, Status::kCorrupt);
   EXPECT_EQ(v5_status.GetMessage(),
-            "unsupported checkpoint format version 5 (expected 7)");
+            "unsupported checkpoint format version 5 (expected 8)");
   EXPECT_FALSE(loaded);
   EXPECT_EQ(replay_start, 0U);
   v5_pm.reset();
@@ -2603,11 +2603,36 @@ TEST_F(PageManagerTest,
   const Status v6_status = v6_pm->LoadFuzzyCheckpoint(&replay_start, &loaded);
   EXPECT_EQ(v6_status, Status::kCorrupt);
   EXPECT_EQ(v6_status.GetMessage(),
-            "unsupported checkpoint format version 6 (expected 7)");
+            "unsupported checkpoint format version 6 (expected 8)");
   EXPECT_FALSE(loaded);
   EXPECT_EQ(replay_start, 0U);
   v6_pm.reset();
   std::ignore = std::remove(v6_path.c_str());
+
+  // Also reject v7 (immediately prior to committed_deleted_mutations).
+  const std::string v7_path = prefix_ + ".v7.db";
+  const uint32_t v7 = 7U;
+  std::memcpy(bytes.data() + 8, &v7, sizeof(v7));
+  const uint32_t v7_crc = Crc32C(bytes.data(), bytes.size() - sizeof(uint32_t));
+  std::memcpy(bytes.data() + bytes.size() - sizeof(uint32_t), &v7_crc,
+              sizeof(v7_crc));
+  {
+    std::ofstream out(v7_path, std::ios::binary | std::ios::trunc);
+    out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    ASSERT_TRUE(out.good());
+  }
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<PageManager>, v7_pm,
+                        PageManager::Create(v7_path, 64, true));
+  replay_start = 42;
+  loaded = true;
+  const Status v7_status = v7_pm->LoadFuzzyCheckpoint(&replay_start, &loaded);
+  EXPECT_EQ(v7_status, Status::kCorrupt);
+  EXPECT_EQ(v7_status.GetMessage(),
+            "unsupported checkpoint format version 7 (expected 8)");
+  EXPECT_FALSE(loaded);
+  EXPECT_EQ(replay_start, 0U);
+  v7_pm.reset();
+  std::ignore = std::remove(v7_path.c_str());
 }
 
 TEST_F(PageManagerTest,
@@ -2615,9 +2640,9 @@ TEST_F(PageManagerTest,
   pm_->ApplyTableLayoutMeta(11, 1, 0, LogRecord::kLayoutMetaCreate, 0, 0,
                             /*is_replay=*/false);
   pm_->ApplyTableLayoutMeta(11, 4, 5, LogRecord::kLayoutMetaMutate, 100, 0,
-                            /*is_replay=*/false);
+                            /*is_replay=*/false, /*deleted_mutation_delta=*/3);
   pm_->ApplyTableLayoutMeta(22, 9, 3, LogRecord::kLayoutMetaCreate, 200, 0,
-                            /*is_replay=*/false);
+                            /*is_replay=*/false, /*deleted_mutation_delta=*/2);
   pm_->AdvanceTableLayoutEpoch(22, 10);
 
   ASSERT_SUCCESS(pm_->WriteFuzzyCheckpoint(50));
@@ -2627,25 +2652,29 @@ TEST_F(PageManagerTest,
   ASSERT_TRUE(m11.has_value());
   EXPECT_EQ(m11->layout_epoch, 4U);
   EXPECT_EQ(m11->committed_mutations, 5U);
+  EXPECT_EQ(m11->committed_deleted_mutations, 3U);
   EXPECT_EQ(m11->last_lsn, 100U);
   const auto m22 = pm_->GetTableLayoutMeta(22);
   ASSERT_TRUE(m22.has_value());
   EXPECT_EQ(m22->layout_epoch, 10U);
   EXPECT_EQ(m22->committed_mutations, 3U);
+  EXPECT_EQ(m22->committed_deleted_mutations, 2U);
 
   ASSERT_SUCCESS(pm_->ReplayCommittedRecord(
-      100, LogRecord::TableLayoutMetaLogRecord(0, 1, 11, 4, 5,
-                                               LogRecord::kLayoutMetaMutate)));
+      100, LogRecord::TableLayoutMetaLogRecord(
+               0, 1, 11, 4, 5, LogRecord::kLayoutMetaMutate, 3)));
   EXPECT_EQ(pm_->GetTableLayoutMeta(11)->committed_mutations, 5U);
+  EXPECT_EQ(pm_->GetTableLayoutMeta(11)->committed_deleted_mutations, 3U);
   EXPECT_EQ(pm_->GetTableLayoutMeta(11)->layout_epoch, 4U);
 
   ASSERT_SUCCESS(pm_->ReplayCommittedRecord(
-      300, LogRecord::TableLayoutMetaLogRecord(0, 2, 11, 4, 2,
-                                               LogRecord::kLayoutMetaMutate)));
+      300, LogRecord::TableLayoutMetaLogRecord(
+               0, 2, 11, 4, 2, LogRecord::kLayoutMetaMutate, 1)));
   EXPECT_EQ(pm_->GetTableLayoutMeta(11)->layout_epoch, 5U);
   EXPECT_EQ(pm_->GetTableLayoutMeta(11)->committed_mutations, 7U);
+  EXPECT_EQ(pm_->GetTableLayoutMeta(11)->committed_deleted_mutations, 4U);
 
-  for (int mode = 0; mode < 4; ++mode) {
+  for (int mode = 0; mode < 5; ++mode) {
     std::string bytes("TLSMCKP1", 8);
     const auto append = [&]<typename T>(T v) {
       bytes.append(reinterpret_cast<const char*>(&v), sizeof(v));
@@ -2668,9 +2697,11 @@ TEST_F(PageManagerTest,
       append(uint64_t{1});
       append(uint64_t{0});
       append(uint64_t{0});
+      append(uint64_t{0});
     } else if (mode == 1) {
       append(uint32_t{1});
       append(uint64_t{11});
+      append(uint64_t{0});
       append(uint64_t{0});
       append(uint64_t{0});
       append(uint64_t{0});
@@ -2681,7 +2712,15 @@ TEST_F(PageManagerTest,
         append(uint64_t{1});
         append(uint64_t{0});
         append(uint64_t{0});
+        append(uint64_t{0});
       }
+    } else if (mode == 3) {
+      append(uint32_t{1});
+      append(uint64_t{11});
+      append(uint64_t{1});
+      append(uint64_t{5});
+      append(uint64_t{6});  // deleted > committed
+      append(uint64_t{0});
     } else {
       append(uint32_t{0xFFFFFFFFU});
     }

@@ -86,8 +86,7 @@ std::string BufferedSortPlan::MemorySuffix() const {
 std::string ExternalMergeSortPlan::MemorySuffix() const {
   std::ostringstream output;
   output << " (spill runs, budget=" << Memory().memory_budget_bytes
-         << "B, rows=" << SpillThresholdRows()
-         << ", window=" << MergeWindowRows() << ")";
+         << "B, rows=" << SpillThresholdRows() << ")";
   return output.str();
 }
 

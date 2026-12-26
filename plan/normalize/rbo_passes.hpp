@@ -3,7 +3,9 @@
 #define TINYLAMB_PLAN_NORMALIZE_RBO_PASSES_HPP
 
 #include <cstddef>
+#include <functional>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -11,6 +13,7 @@
 #include "expression/expression.hpp"
 #include "plan/normalize/logical_tree.hpp"
 #include "plan/normalize/pass_manager.hpp"
+#include "type/schema.hpp"
 
 namespace tinylamb::plan_ir {
 class CteRegistry;
@@ -29,6 +32,13 @@ struct RboOptions {
   // Optional mutable CTE registry so decorrelation can share D across multiple
   // instantiation sites via kCteAnchor/kCteProducer/kCteConsumer.
   plan_ir::CteRegistry* cte_registry{nullptr};
+  // Optional callback proving single-column inclusion `child.col ⊆ parent.col`
+  // (with non-null child values and unique parent key) from the active
+  // transaction snapshot when no enforced catalog FK is declared.
+  std::function<bool(const std::string& child_rel, const std::string& child_col,
+                     const std::string& parent_rel,
+                     const std::string& parent_col)>
+      snapshot_fk_proof{};
 };
 
 // Canonical ordered list of Stage 1b LogicalTree RBO pass names.
@@ -38,6 +48,19 @@ struct RboOptions {
 // VerifyLogicalTree installed as the post-mutation verifier.
 [[nodiscard]] PassManager<LogicalTree> BuildLogicalTreePassManager(
     const RboOptions& options = {});
+
+// Returns the pairwise column equalities implied by transitivity over the
+// qualified cross-relation `l = r` conjuncts in `conjuncts` but missing from
+// it: for every equivalence class of 3..8 columns sharing one exact type,
+// signedness, collation and vector-ness (resolved through `rel_schemas`,
+// keyed by relation alias like Memo::GetTableSchemas()). This is the same
+// closure `tree_equivalence_propagate` adds to a pure inner-join block, so a
+// caller describing that block from its written WHERE (e.g. CE feedback keys)
+// sees the conjunct set the Memo carries. Sound only for inner-join
+// conjuncts (an outer join's ON is not a filter on the padded side).
+[[nodiscard]] std::vector<Expression> TransitiveEquiJoinClosure(
+    const std::vector<Expression>& conjuncts,
+    const std::unordered_map<std::string, Schema>& rel_schemas);
 
 // Runs Stage 1b RBO passes to a fixed point (bounded by options.max_rounds).
 [[nodiscard]] StatusOr<std::vector<PassStats>> NormalizeLogicalTree(
@@ -64,6 +87,13 @@ struct NormalizedMemoRoot {
 [[nodiscard]] Expression TranslateCteConsumerExprToProducer(
     const cascades::Memo& memo, const Expression& expr,
     const std::string& cons_alias, const LogicalNode& prod_body);
+
+// Returns true when `node` and its entire subtree contain only pure,
+// deterministic, non-throwing operators/expressions (no sample barriers,
+// opaque derived/CTE/window/apply/unnest/kSingle nodes, or throwing
+// expressions), so replacing it with an empty node cannot suppress an error.
+[[nodiscard]] bool LogicalSubtreeSafeToDrop(const cascades::Memo& memo,
+                                            const LogicalNode& node);
 
 }  // namespace tinylamb::normalize
 

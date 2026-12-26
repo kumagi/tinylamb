@@ -233,16 +233,56 @@ int CompareVarCharForOrderBy(std::string_view left, std::string_view right,
   return Cmp3(left.compare(right), 0);
 }
 
+namespace {
+int CompareUnderCollationRec(const Value& left,  // NOLINT(misc-no-recursion)
+                             const Value& right, Collation collation,
+                             size_t depth) {
+  if (left.IsNull() || right.IsNull()) {
+    return (left.IsNull() && right.IsNull()) ? 0 : (left.IsNull() ? -1 : 1);
+  }
+  if (collation == Collation::kCaseInsensitive && IsCollatableText(left) &&
+      IsCollatableText(right)) {
+    return CompareAsciiCi(left.value.varchar_value, right.value.varchar_value);
+  }
+  if ((left.type == ValueType::kStruct || left.type == ValueType::kArray) &&
+      left.type == right.type && depth <= Value::kMaxArrayNestingDepth) {
+    const bool is_array = left.type == ValueType::kArray;
+    if (is_array && left.ArrayElementSqlType() != right.ArrayElementSqlType()) {
+      const int tc =
+          CompareForOrderBy(Value::Array({}, left.ArrayElementSqlType()),
+                            Value::Array({}, right.ArrayElementSqlType()));
+      if (tc != 0) {
+        return tc;
+      }
+    }
+    const size_t na =
+        is_array ? left.ArrayElements().size() : left.StructFields().size();
+    const size_t nb =
+        is_array ? right.ArrayElements().size() : right.StructFields().size();
+    const size_t n = std::min(na, nb);
+    for (size_t i = 0; i < n; ++i) {
+      const Value& l =
+          is_array ? left.ArrayElements()[i] : left.StructFields()[i].second;
+      const Value& r =
+          is_array ? right.ArrayElements()[i] : right.StructFields()[i].second;
+      const int c =
+          CompareUnderCollationRec(l, r, ResolveCollation(l, r), depth + 1);
+      if (c != 0) {
+        return c;
+      }
+    }
+    return Cmp3(na, nb);
+  }
+  return CompareForOrderBy(left, right);
+}
+}  // namespace
+
 int CompareWithCollation(const Value& left, const Value& right) {
   return CompareUnderCollation(left, right, ResolveCollation(left, right));
 }
 int CompareUnderCollation(const Value& left, const Value& right,
                           Collation collation) {
-  return collation == Collation::kCaseInsensitive && IsCollatableText(left) &&
-                 IsCollatableText(right)
-             ? CompareAsciiCi(left.value.varchar_value,
-                              right.value.varchar_value)
-             : CompareForOrderBy(left, right);
+  return CompareUnderCollationRec(left, right, collation, /*depth=*/0);
 }
 
 bool EqualUnderCollation(const Value& left, const Value& right) {

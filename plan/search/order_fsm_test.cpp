@@ -280,5 +280,32 @@ TEST(OrderFsmTest, OrderDfsaInternNormalizesCollationAndBoundsOverflow) {
   EXPECT_EQ(dfsa.StateCountForTest(), 1U);
 }
 
+TEST(OrderFsmTest, ReduceRequiredCanonicalizesNotNullToDirectionDefault) {
+  constexpr plan_ir::ColumnId kDist{7};
+  OrderDfsa dfsa;
+  OrderDfsa::GroupContext ctx;
+  ctx.not_null.Set(kDist.value);
+
+  const std::vector<OrderAtom> kAscNf{
+      OrderAtom{kDist, true, true, Collation::kBinary}};
+  const std::vector<OrderAtom> kAscNl{
+      OrderAtom{kDist, true, false, Collation::kBinary}};
+  const std::vector<OrderAtom> kDescNf{
+      OrderAtom{kDist, false, true, Collation::kBinary}};
+  const std::vector<OrderAtom> kDescNl{
+      OrderAtom{kDist, false, false, Collation::kBinary}};
+  const uint32_t asc_nf = dfsa.Intern(kAscNf);
+  const uint32_t asc_nl = dfsa.Intern(kAscNl);
+  const uint32_t desc_nf = dfsa.Intern(kDescNf);
+  const uint32_t desc_nl = dfsa.Intern(kDescNl);
+
+  EXPECT_EQ(dfsa.ReduceRequired(ctx, asc_nl), asc_nf);
+  EXPECT_EQ(dfsa.ReduceRequired(ctx, desc_nf), desc_nl);
+  EXPECT_TRUE(dfsa.Satisfies(ctx, asc_nf, asc_nl));
+  EXPECT_TRUE(dfsa.Satisfies(ctx, asc_nl, asc_nf));
+  EXPECT_TRUE(dfsa.Satisfies(ctx, desc_nl, desc_nf));
+  EXPECT_FALSE(dfsa.Satisfies(ctx, asc_nf, desc_nl));
+}
+
 }  // namespace
 }  // namespace tinylamb::cascades

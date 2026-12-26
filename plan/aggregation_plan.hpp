@@ -27,12 +27,13 @@ enum class AggregationStrategy : uint8_t {
 inline constexpr size_t kAggregateDefaultMemoryBudgetBytes =
     64UL * 1024UL * 1024UL;
 inline constexpr size_t kAggregateEstimatedRowBytes = 64;
-inline constexpr size_t kAggregateDefaultSpillPartitions = 32;
 
 // 0 budget means no shape-level bound (operator follows global budget).
+// Radix spill partition count is sized dynamically at runtime by
+// `OocGroupAggSink` from `EstimatedGroups()` (`group_domain`) and its live
+// `QueryMemoryGrant`, so no static partition count is stored here.
 struct AggregateMemoryPolicy {
   size_t memory_budget_bytes{kAggregateDefaultMemoryBudgetBytes};
-  size_t spill_partition_count{kAggregateDefaultSpillPartitions};
   size_t estimated_row_bytes{kAggregateEstimatedRowBytes};
 };
 
@@ -40,11 +41,6 @@ struct AggregateMemoryPolicy {
     const AggregateMemoryPolicy& memory = AggregateMemoryPolicy{}) {
   return plan_detail::BudgetRowCapacity(memory.memory_budget_bytes,
                                         memory.estimated_row_bytes);
-}
-
-[[nodiscard]] inline size_t AggregateSpillPartitionCount(
-    const AggregateMemoryPolicy& memory = AggregateMemoryPolicy{}) {
-  return std::max<size_t>(1, memory.spill_partition_count);
 }
 
 struct AggregatePayload {
@@ -147,19 +143,20 @@ class HashAggregatePlan final : public AggregationPlan {
     return "HashAggregate";
   }
   [[nodiscard]] std::string MemorySuffix() const override;
-  [[nodiscard]] size_t SpillPartitionCount() const {
-    return AggregateSpillPartitionCount(Memory());
-  }
 };
 
 class StreamAggregatePlan final : public AggregationPlan {
  public:
-  StreamAggregatePlan(Plan child, AggregatePayload payload)
+  StreamAggregatePlan(Plan child, AggregatePayload payload,
+                      bool order_proven_by_planner = false)
       : AggregationPlan(std::move(child), std::move(payload),
-                        AggregationStrategy::kStream) {}
-  StreamAggregatePlan(Plan child, std::vector<NamedExpression> aggregates)
+                        AggregationStrategy::kStream),
+        order_proven_by_planner_(order_proven_by_planner) {}
+  StreamAggregatePlan(Plan child, std::vector<NamedExpression> aggregates,
+                      bool order_proven_by_planner = false)
       : AggregationPlan(std::move(child), std::move(aggregates),
-                        AggregationStrategy::kStream) {}
+                        AggregationStrategy::kStream),
+        order_proven_by_planner_(order_proven_by_planner) {}
 
   [[nodiscard]] std::string StrategyName() const override {
     return "StreamAggregate";
@@ -181,6 +178,12 @@ class StreamAggregatePlan final : public AggregationPlan {
   [[nodiscard]] bool RequiresOrderedInput() const {
     return !group_keys_.empty();
   }
+  [[nodiscard]] bool OrderProvenByPlanner() const noexcept {
+    return order_proven_by_planner_;
+  }
+
+ private:
+  bool order_proven_by_planner_{false};
 };
 
 }  // namespace tinylamb
