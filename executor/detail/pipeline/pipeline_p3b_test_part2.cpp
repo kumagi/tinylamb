@@ -25240,5 +25240,109 @@ TEST(PipelineP3bTest, StageInputGuardsFusedGroupAggAndOverflowParity) {
   EXPECT_EQ(ro.Abort(), Status::kSuccess);
 }
 
+TEST(PipelineP3bTest, R17SetOpGroupAggDelegationParityAndSpill) {
+  const std::string prefix = "p3b_r17_setop_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(prefix));
+  const ScopeExit cleanup([&]() { db->DeleteAll(); });
+  auto run_sql = [&](TransactionContext& tx,
+                     const std::string& sql) -> StatusOr<std::vector<Row>> {
+    SqlEngine eng(*db);
+    ASSIGN_OR_RETURN(Executor, exec, eng.Prepare(tx, sql));
+    std::vector<Row> out;
+    Row row;
+    RowPosition pos;
+    while (exec->Next(&row, &pos)) out.push_back(std::move(row));
+    RETURN_IF_FAIL(exec->GetStatus());
+    return out;
+  };
+  {
+    TransactionContext tx = db->BeginContext();
+    ASSERT_SUCCESS(
+        run_sql(tx, "CREATE TABLE a(k INT64, d DOUBLE);").GetStatus());
+    ASSERT_SUCCESS(
+        run_sql(tx, "CREATE TABLE b(k INT64, d DOUBLE);").GetStatus());
+    ASSERT_SUCCESS(
+        run_sql(tx, "CREATE TABLE c(k INT64, d DOUBLE);").GetStatus());
+    const double qnan = std::numeric_limits<double>::quiet_NaN();
+    ASSIGN_OR_ASSERT_FAIL(Table, ta, db->GetTable(tx, "a"));
+    ASSIGN_OR_ASSERT_FAIL(Table, tb, db->GetTable(tx, "b"));
+    ASSIGN_OR_ASSERT_FAIL(Table, tc, db->GetTable(tx, "c"));
+    for (const Row& r :
+         {Row({Value(int64_t{1}), Value(0.0)}),
+          Row({Value(int64_t{1}), Value(-0.0)}),
+          Row({Value(int64_t{1}), Value(0.0)}), Row({Value(), Value(qnan)}),
+          Row({Value(), Value(qnan)}), Row({Value(int64_t{2}), Value(1.5)}),
+          Row({Value(int64_t{3}), Value(2.5)})}) {
+      ASSERT_SUCCESS(ta.Insert(tx.txn_, r).GetStatus());
+    }
+    for (const Row& r :
+         {Row({Value(int64_t{1}), Value(0.0)}),
+          Row({Value(int64_t{1}), Value(-0.0)}), Row({Value(), Value(qnan)}),
+          Row({Value(int64_t{4}), Value(3.5)})}) {
+      ASSERT_SUCCESS(tb.Insert(tx.txn_, r).GetStatus());
+    }
+    for (const Row& r : {Row({Value(int64_t{1}), Value(0.0)}),
+                         Row({Value(int64_t{2}), Value(1.5)})}) {
+      ASSERT_SUCCESS(tc.Insert(tx.txn_, r).GetStatus());
+    }
+    ASSERT_SUCCESS(tx.PreCommit());
+  }
+  auto check_all = [&]() {
+    TransactionContext ro = db->BeginContext();
+    const auto u =
+        run_sql(ro, "SELECT k, d FROM a UNION DISTINCT SELECT k, d FROM b;");
+    ASSERT_TRUE(u.HasValue());
+    EXPECT_EQ(u.Value().size(), 5U);
+    const auto id = run_sql(
+        ro, "SELECT k, d FROM a INTERSECT DISTINCT SELECT k, d FROM b;");
+    ASSERT_TRUE(id.HasValue());
+    EXPECT_EQ(id.Value().size(), 2U);
+    const auto ia =
+        run_sql(ro, "SELECT k, d FROM a INTERSECT ALL SELECT k, d FROM b;");
+    ASSERT_TRUE(ia.HasValue());
+    EXPECT_EQ(ia.Value().size(), 3U);  // two (1,0.0) + one (NULL,NaN)
+    const auto ed =
+        run_sql(ro, "SELECT k, d FROM a EXCEPT DISTINCT SELECT k, d FROM b;");
+    ASSERT_TRUE(ed.HasValue());
+    EXPECT_EQ(ed.Value().size(), 2U);  // (2,1.5), (3,2.5)
+    const auto ea =
+        run_sql(ro, "SELECT k, d FROM a EXCEPT ALL SELECT k, d FROM b;");
+    ASSERT_TRUE(ea.HasValue());
+    EXPECT_EQ(ea.Value().size(), 4U);  // (1,0.0), (NULL,NaN), (2,1.5), (3,2.5)
+    const auto i3 = run_sql(ro,
+                            "SELECT k, d FROM a INTERSECT DISTINCT "
+                            "SELECT k, d FROM b INTERSECT DISTINCT "
+                            "SELECT k, d FROM c;");
+    ASSERT_TRUE(i3.HasValue());
+    EXPECT_EQ(i3.Value().size(), 1U);  // (1,0.0)
+    const auto ex =
+        run_sql(ro,
+                "EXPLAIN ANALYZE SELECT k, d FROM a INTERSECT DISTINCT "
+                "SELECT k, d FROM b;");
+    ASSERT_TRUE(ex.HasValue());
+    std::string explain;
+    for (const Row& r : ex.Value()) {
+      explain += std::string(r[0].AsStringView()) + "\n";
+    }
+    EXPECT_EQ(explain.find("row_conversions="), std::string::npos) << explain;
+    EXPECT_NE(explain.find("r17_group_agg=true"), std::string::npos) << explain;
+    // Fallback for coerced INT64/DOUBLE and STRUCT.
+    const auto coerce = run_sql(ro, "SELECT 1 INTERSECT DISTINCT SELECT 1.0;");
+    ASSERT_TRUE(coerce.HasValue());
+    EXPECT_EQ(coerce.Value().size(), 1U);
+    const auto st = run_sql(
+        ro, "SELECT STRUCT(1 AS x) INTERSECT DISTINCT SELECT STRUCT(1 AS x);");
+    ASSERT_TRUE(st.HasValue());
+    EXPECT_EQ(st.Value().size(), 1U);
+    EXPECT_EQ(ro.Abort(), Status::kSuccess);
+  };
+  check_all();
+  {
+    const ScopedEnvVar spill("TINYLAMB_ALWAYS_SPILL", "1");
+    check_all();
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

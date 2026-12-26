@@ -2,6 +2,7 @@
 #include <array>
 #include <limits>
 #include <mutex>
+#include <numeric>
 #include <span>
 #include <unordered_map>
 
@@ -452,8 +453,11 @@ std::unique_ptr<RecursivePartitioner> MakeSetOpPartitioner(
 }
 
 void DumpSetOpExplainRefs(std::ostream& out, int indent,
-                          const std::vector<OocSetOpExplainRef>& refs) {
-  out << Pad(indent) << "SetOperation\n";
+                          const std::vector<OocSetOpExplainRef>& refs,
+                          bool r17_group_agg = false) {
+  out << Pad(indent) << "SetOperation";
+  if (r17_group_agg) out << " [r17_group_agg=true]";
+  out << "\n";
   for (const auto& ref : refs) {
     if (auto locked = ref.source.lock()) {
       locked->DumpExplain(out, indent + 2);
@@ -1440,6 +1444,180 @@ void OocMergeAppendSource::DumpExplain(std::ostream& out, int indent) const {
   }
 }
 
+uint64_t ReadSetOpCountCell(const TileColumnView& col, uint32_t pr) noexcept {
+  if (pr == kNullRowIndex || col.IsNullPhysical(pr)) {
+    return 0;
+  }
+  if (col.is_heterogeneous || col.encoding == TileEncoding::kRowRef) {
+    return static_cast<uint64_t>(col.ValueAtPhysical(pr).value.int_value);
+  }
+  return static_cast<uint64_t>(tile_detail::ReadIntPhysical(col, pr));
+}
+
+// R17: columnar post-filter/multiplicity expansion over `OocGroupAggSink`
+// output `[k_0..k_{W-1}, count_0..count_{S-1}]` (zero row conversions).
+class OocSetOpAggFilterSource final : public PipelineSource {
+ public:
+  using AggExprVec = std::vector<std::shared_ptr<AggregateExpression>>;
+  OocSetOpAggFilterSource(SetOperationKind op,
+                          std::shared_ptr<PipelineSource> inner, size_t width,
+                          size_t slots, std::shared_ptr<AggExprVec> agg_exprs,
+                          std::vector<OocSetOpExplainRef> explain_srcs)
+      : op_(op),
+        width_(width),
+        slots_(slots),
+        agg_exprs_(std::move(agg_exprs)),
+        inner_(std::move(inner)),
+        in_arena_(MakePipelineWireArena()),
+        explain_srcs_(std::move(explain_srcs)) {
+    key_proj_.resize(width_);
+    std::iota(key_proj_.begin(), key_proj_.end(), size_t{0});
+  }
+  ~OocSetOpAggFilterSource() override {
+    cur_.Reset();
+    inner_.reset();
+    agg_exprs_.reset();
+    in_arena_.ReleaseAll();
+  }
+  Status Open(PipelineContext* ctx) override {
+    if (inner_ == nullptr) return Status::kSuccess;
+    return inner_->Open(ctx);
+  }
+  StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena, TileView* out,
+                          size_t max_rows) override {
+    if (inner_ == nullptr) return false;
+    if (op_ == SetOperationKind::kUnion) {
+      return inner_->NextTile(ctx, arena, out, max_rows);
+    }
+    const size_t limit =
+        std::min(std::max<size_t>(1, max_rows), kDefaultVectorSize);
+    std::array<uint32_t, kDefaultVectorSize> emit_idx;
+    std::array<uint64_t, 32> counts{};
+    size_t emit_n = 0;
+    size_t iter = 0;
+    while (emit_n < limit) {
+      RETURN_IF_FAIL(PollCancel(ctx, iter));
+      if (pending_emits_ == 0 && cur_idx_ >= cur_.Size()) {
+        if (emit_n > 0) break;
+        cur_.Reset();
+        in_arena_.Reset();
+        ASSIGN_OR_RETURN(
+            bool, has,
+            inner_->NextTile(ctx, in_arena_, &cur_, kDefaultVectorSize));
+        if (!has) {
+          in_arena_.ReleaseAll();
+          break;
+        }
+        cur_idx_ = 0;
+        continue;
+      }
+      if (pending_emits_ == 0) {
+        const uint32_t pr = cur_.MapRow(static_cast<uint32_t>(cur_idx_));
+        for (size_t j = 0; j < slots_; ++j) {
+          counts[j] = ReadSetOpCountCell(cur_.Col(width_ + j), pr);
+        }
+        pending_emits_ = ComputeSetOpEmitCount(
+            op_, std::span<const uint64_t>(counts.data(), slots_));
+        if (pending_emits_ == 0) {
+          ++cur_idx_;
+          continue;
+        }
+      }
+      const size_t take = static_cast<size_t>(
+          std::min<uint64_t>(pending_emits_, limit - emit_n));
+      std::fill_n(emit_idx.data() + emit_n, take,
+                  static_cast<uint32_t>(cur_idx_));
+      emit_n += take;
+      pending_emits_ -= take;
+      if (pending_emits_ == 0) {
+        ++cur_idx_;
+      }
+    }
+    if (emit_n == 0) return false;
+    RETURN_IF_FAIL(TileView::GatherInto(
+        cur_, std::span<const uint32_t>(emit_idx.data(), emit_n), arena, out,
+        key_proj_, /*copy_strings=*/true, /*preserve_dict=*/false));
+    return true;
+  }
+  [[nodiscard]] bool RequiresBufferMemoryGrant() const noexcept override {
+    return true;
+  }
+  void DumpExplain(std::ostream& out, int indent) const override {
+    DumpSetOpExplainRefs(out, indent, explain_srcs_, /*r17_group_agg=*/true);
+  }
+  void Explain(std::ostream& out, int indent) const override {
+    DumpExplain(out, indent);
+  }
+  [[nodiscard]] std::string Describe() const override { return "SetOperation"; }
+
+ private:
+  SetOperationKind op_;
+  size_t width_{0};
+  size_t slots_{0};
+  std::vector<size_t> key_proj_;
+  // Keep `agg_exprs_` before `inner_` so raw pointers outlive `inner_`.
+  std::shared_ptr<AggExprVec> agg_exprs_;
+  std::shared_ptr<PipelineSource> inner_;
+  TileArena in_arena_{nullptr};
+  TileView cur_;
+  size_t cur_idx_{0};
+  uint64_t pending_emits_{0};
+  std::vector<OocSetOpExplainRef> explain_srcs_;
+};
+
+bool CanDelegateSetOpToGroupAgg(SetOperationKind op, const Schema& out_schema,
+                                const std::vector<Schema>& child_schemas,
+                                const std::vector<ValueType>& common_types) {
+  if (op == SetOperationKind::kUnionAll || child_schemas.empty()) return false;
+  const size_t width = child_schemas[0].ColumnCount();
+  if (width == 0 || out_schema.ColumnCount() != width ||
+      common_types.size() != width) {
+    return false;
+  }
+  const size_t slots = SetCountSlots(op, child_schemas.size());
+  if (slots == 0 || slots > 32U) return false;
+  for (const Schema& s : child_schemas) {
+    if (s.ColumnCount() != width) return false;
+  }
+  for (size_t c = 0; c < width; ++c) {
+    const Column& oc = out_schema.GetColumn(c);
+    const ValueType vt = oc.Type();
+    if (oc.GetCollation() != 0 || oc.IsVector() || common_types[c] != vt) {
+      return false;
+    }
+    if (vt != ValueType::kInt64 && vt != ValueType::kDate &&
+        vt != ValueType::kTime && vt != ValueType::kDouble &&
+        vt != ValueType::kVarChar && vt != ValueType::kBytes &&
+        vt != ValueType::kTimestamp && vt != ValueType::kDatetime &&
+        vt != ValueType::kInterval && vt != ValueType::kNumeric) {
+      return false;
+    }
+    for (const Schema& s : child_schemas) {
+      const Column& cc = s.GetColumn(c);
+      if (cc.Type() != vt || cc.GetCollation() != 0 || cc.IsVector() ||
+          cc.IsUnsigned() != oc.IsUnsigned() || cc.IsBool() != oc.IsBool()) {
+        return false;
+      }
+      if (vt == ValueType::kNumeric &&
+          (cc.NumericPrecision() != oc.NumericPrecision() ||
+           cc.NumericScale() != oc.NumericScale())) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+Column CloneSetOpKeyColumn(const Column& src, std::string name) {
+  Column dst(std::move(name), src.Type());
+  dst.SetUnsigned(src.IsUnsigned());
+  dst.SetBool(src.IsBool());
+  if (src.Type() == ValueType::kNumeric) {
+    dst.SetNumericParameters(src.NumericPrecision(), src.NumericScale());
+  }
+  return dst;
+}
+
 // --- 3. OocSetOpCoordinator + OocSetOpInputSink ---
 
 struct OocSetOpCoordinator::ResidentGroups : SetOpGroupTable {
@@ -1489,10 +1667,56 @@ OocSetOpCoordinator::OocSetOpCoordinator(SetOperationKind operation,
         child_schemas.size(),
         [&](size_t i) -> const Schema& { return child_schemas[i]; },
         &common_types_);
+    if (common_type_status_.ok() &&
+        CanDelegateSetOpToGroupAgg(operation_, output_schema_, child_schemas,
+                                   common_types_)) {
+      const size_t width = *width_;
+      const size_t slots = operation_ == SetOperationKind::kUnion
+                               ? 0U
+                               : SetCountSlots(operation_, num_sources_);
+      std::vector<Column> in_cols;
+      std::vector<Column> out_cols;
+      std::vector<Expression> group_keys;
+      in_cols.reserve(width + slots);
+      out_cols.reserve(width + slots);
+      group_keys.reserve(width);
+      for (size_t c = 0; c < width; ++c) {
+        const std::string kname = "__k" + std::to_string(c);
+        in_cols.push_back(
+            CloneSetOpKeyColumn(output_schema_.GetColumn(c), kname));
+        out_cols.push_back(
+            CloneSetOpKeyColumn(output_schema_.GetColumn(c), kname));
+        group_keys.push_back(ColumnValueExp(kname));
+      }
+      agg_exprs_ =
+          std::make_shared<std::vector<std::shared_ptr<AggregateExpression>>>();
+      agg_exprs_->reserve(slots);
+      std::vector<const AggregateExpression*> raw_aggs;
+      raw_aggs.reserve(slots);
+      for (size_t j = 0; j < slots; ++j) {
+        const std::string sname = "__s" + std::to_string(j);
+        in_cols.emplace_back(sname, ValueType::kInt64);
+        out_cols.emplace_back("__c" + std::to_string(j), ValueType::kInt64);
+        auto expr = std::make_shared<AggregateExpression>(
+            AggregationType::kCount, ColumnValueExp(sname), false);
+        raw_aggs.push_back(expr.get());
+        agg_exprs_->push_back(std::move(expr));
+      }
+      group_agg_ = std::make_unique<OocGroupAggSink>(
+          Schema("setop_in", std::move(in_cols)), std::move(group_keys),
+          std::move(raw_aggs), Schema("setop_out", std::move(out_cols)),
+          "SetOperation");
+      if (slots > 0U) {
+        aug_arena_ = MakePipelineWireArena();
+      }
+    }
   }
 }
 
 OocSetOpCoordinator::~OocSetOpCoordinator() {
+  group_agg_.reset();
+  agg_exprs_.reset();
+  aug_arena_.ReleaseAll();
   partitioner_.reset();
   groups_.reset();
   ReleaseCache(grant_cache_, true);
@@ -1545,6 +1769,134 @@ Status OocSetOpCoordinator::TransitionToSpill(PipelineContext* ctx) {
   return Status::kSuccess;
 }
 
+bool OocSetOpCoordinator::TileMatchesDelegatedSchema(
+    const TileView& input) const noexcept {
+  if (!width_.has_value() || input.ColumnCount() != *width_ ||
+      output_schema_.ColumnCount() != *width_) {
+    return false;
+  }
+  for (size_t c = 0; c < *width_; ++c) {
+    const TileColumnView& col = input.Col(c);
+    if (col.has_mixed_collation || col.collation != Collation::kNone ||
+        col.is_json) {
+      return false;
+    }
+    if (col.IsAllNull()) {
+      continue;
+    }
+    const Column& oc = output_schema_.GetColumn(c);
+    if (col.is_heterogeneous || col.encoding == TileEncoding::kRowRef ||
+        col.logical_type != oc.Type() || col.IsUnsigned() != oc.IsUnsigned() ||
+        col.is_bool != oc.IsBool()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+Status OocSetOpCoordinator::DemoteGroupAggToNative(PipelineContext* ctx) {
+  std::unique_ptr<OocGroupAggSink> agg = std::move(group_agg_);
+  aug_arena_.ReleaseAll();
+  const bool was_init = initialized_;
+  initialized_ = false;
+  std::shared_ptr<PipelineSource> src;
+  TileArena pull_arena = MakePipelineWireArena();
+  TileArena gather_arena = MakePipelineWireArena();
+  TileView tile;
+  TileView gathered;
+  // Drop tiles/arenas and `src` before `agg_exprs_` so raw aggregate
+  // pointers outlive `agg`/`src`, and clear `agg_exprs_` so DumpExplain
+  // reflects the native fallback.
+  ScopeExit cleanup([&]() noexcept {
+    gathered.Reset();
+    tile.Reset();
+    gather_arena.ReleaseAll();
+    pull_arena.ReleaseAll();
+    src.reset();
+    agg.reset();
+    agg_exprs_.reset();
+  });
+  if (agg == nullptr || !was_init) {
+    return Status::kSuccess;
+  }
+  RETURN_IF_FAIL(agg->Combine(ctx));
+  ASSIGN_OR_RETURN(std::shared_ptr<PipelineSource>, finalized,
+                   agg->Finalize(ctx));
+  src = std::move(finalized);
+  agg.reset();
+  if (src == nullptr) {
+    return Status::kSuccess;
+  }
+  RETURN_IF_FAIL(src->Open(ctx));
+  const size_t w = width_.value_or(output_schema_.ColumnCount());
+  const bool is_union = operation_ == SetOperationKind::kUnion;
+  const size_t slots = is_union ? 0U : SetCountSlots(operation_, num_sources_);
+  const bool keep_all = operation_ == SetOperationKind::kIntersectAll ||
+                        operation_ == SetOperationKind::kExceptAll;
+  std::vector<size_t> key_proj;
+  if (!is_union) {
+    key_proj.resize(w);
+    std::iota(key_proj.begin(), key_proj.end(), size_t{0});
+  }
+  std::array<uint32_t, kDefaultVectorSize> idx_buf;
+  size_t iter = 0;
+  for (;;) {
+    RETURN_IF_FAIL(CheckOocCancel(ctx));
+    tile.Reset();
+    pull_arena.Reset();
+    ASSIGN_OR_RETURN(bool, has,
+                     src->NextTile(ctx, pull_arena, &tile, kDefaultVectorSize));
+    if (!has) {
+      break;
+    }
+    if (tile.Empty()) {
+      continue;
+    }
+    if (is_union) {
+      RETURN_IF_FAIL(ConsumeNativeLocked(ctx, 0, tile));
+      continue;
+    }
+    for (size_t j = 0; j < slots; ++j) {
+      size_t idx_n = 0;
+      auto flush = [&]() -> Status {
+        if (idx_n == 0) {
+          return Status::kSuccess;
+        }
+        gathered.Reset();
+        gather_arena.Reset();
+        RETURN_IF_FAIL(TileView::GatherInto(
+            tile, std::span<const uint32_t>(idx_buf.data(), idx_n),
+            gather_arena, &gathered, key_proj, /*copy_strings=*/false,
+            /*preserve_dict=*/false));
+        idx_n = 0;
+        const Status st = ConsumeNativeLocked(ctx, j, gathered);
+        gathered.Reset();
+        return st;
+      };
+      const TileColumnView& count_col = tile.Col(w + j);
+      for (uint32_t r = 0; r < tile.Size(); ++r) {
+        uint64_t cnt = ReadSetOpCountCell(count_col, tile.MapRow(r));
+        if (!keep_all && cnt > 1) {
+          cnt = 1;
+        }
+        while (cnt > 0) {
+          RETURN_IF_FAIL(PollCancel(ctx, iter));
+          const size_t take = static_cast<size_t>(
+              std::min<uint64_t>(cnt, idx_buf.size() - idx_n));
+          std::fill_n(idx_buf.data() + idx_n, take, r);
+          idx_n += take;
+          cnt -= take;
+          if (idx_n == idx_buf.size()) {
+            RETURN_IF_FAIL(flush());
+          }
+        }
+      }
+      RETURN_IF_FAIL(flush());
+    }
+  }
+  return Status::kSuccess;
+}
+
 Status OocSetOpCoordinator::ConsumeFromSource(PipelineContext* ctx,
                                               size_t source_idx,
                                               const TileView& input) {
@@ -1554,6 +1906,100 @@ Status OocSetOpCoordinator::ConsumeFromSource(PipelineContext* ctx,
   }
   RETURN_IF_FAIL(CheckOocCancel(ctx));
   std::scoped_lock lock(mu_);
+  if (group_agg_ != nullptr) {
+    const size_t cols = input.ColumnCount();
+    if (!width_.has_value() || *width_ != cols) {
+      return InvalidArg(kColCountErr);
+    }
+    if (source_idx >= num_sources_) {
+      return InvalidArg("set operation source index out of range");
+    }
+    if (!TileMatchesDelegatedSchema(input)) {
+      RETURN_IF_FAIL(DemoteGroupAggToNative(ctx));
+      return ConsumeNativeLocked(ctx, source_idx, input);
+    }
+    if (!initialized_) {
+      RETURN_IF_FAIL(group_agg_->Init(ctx, 1));
+      initialized_ = true;
+    }
+    if (operation_ == SetOperationKind::kUnion) {
+      return group_agg_->ConsumeTile(ctx, 0, input);
+    }
+    const size_t slots = SetCountSlots(operation_, num_sources_);
+    const size_t target_slot = std::min(source_idx, slots - 1U);
+    aug_arena_.Reset();
+    TileView compacted;
+    const TileView* base = &input;
+    if (input.HasSelection()) {
+      const uint32_t* sel = input.SelectionData();
+      const size_t sz = input.Size();
+      bool has_null_row = false;
+      for (size_t r = 0; r < sz; ++r) {
+        if (sel[r] == kNullRowIndex) {
+          has_null_row = true;
+          break;
+        }
+      }
+      if (has_null_row) {
+        const Status cst =
+            input.CompactInto(aug_arena_, &compacted, /*copy_strings=*/false,
+                              /*preserve_dict=*/true);
+        if (!cst.ok()) {
+          compacted.Reset();
+          aug_arena_.ReleaseAll();
+          return cst;
+        }
+        base = &compacted;
+      }
+    }
+    const size_t phys_rows = base->PhysicalSize();
+    ASSIGN_OR_RETURN(TileColumnView, one_col,
+                     TileColumnView::MakeConstValue(Value(int64_t{1}),
+                                                    phys_rows, aug_arena_));
+    ASSIGN_OR_RETURN(
+        TileColumnView, null_col,
+        TileColumnView::MakeConstNull(ValueType::kInt64,
+                                      PhysType::FromLogical(ValueType::kInt64),
+                                      phys_rows, aug_arena_));
+    TileView aug;
+    const Status build_st = RunAllocSafe(
+        [&]() {
+          std::vector<TileColumnView> aug_cols;
+          aug_cols.reserve(cols + slots);
+          for (size_t c = 0; c < cols; ++c) {
+            aug_cols.push_back(base->Col(c));
+          }
+          for (size_t j = 0; j < slots; ++j) {
+            aug_cols.push_back(j == target_slot ? one_col : null_col);
+          }
+          aug.SetColumns(phys_rows, std::move(aug_cols));
+          if (base->HasSelection()) {
+            aug.SetSelection(base->SelectionData(), base->Size());
+          }
+        },
+        "setop augmented tile alloc failed");
+    if (!build_st.ok()) {
+      aug.Reset();
+      compacted.Reset();
+      aug_arena_.ReleaseAll();
+      return build_st;
+    }
+    const Status st = group_agg_->ConsumeTile(ctx, 0, aug);
+    aug.Reset();
+    compacted.Reset();
+    if (!st.ok()) {
+      aug_arena_.ReleaseAll();
+      return st;
+    }
+    aug_arena_.Reset();
+    return Status::kSuccess;
+  }
+  return ConsumeNativeLocked(ctx, source_idx, input);
+}
+
+Status OocSetOpCoordinator::ConsumeNativeLocked(PipelineContext* ctx,
+                                                size_t source_idx,
+                                                const TileView& input) {
   if (!initialized_) {
     initialized_ = true;
     consumer_guard_.emplace(&ctx->grant);
@@ -1664,6 +2110,22 @@ Status OocSetOpCoordinator::ConsumeFromSource(PipelineContext* ctx,
 StatusOr<std::shared_ptr<PipelineSource>> OocSetOpCoordinator::Finalize(
     PipelineContext* ctx) {
   RETURN_IF_FAIL(common_type_status_);
+  aug_arena_.ReleaseAll();
+  if (group_agg_ != nullptr) {
+    const size_t w = width_.value_or(output_schema_.ColumnCount());
+    const size_t slots = SetCountSlots(operation_, num_sources_);
+    if (!initialized_) {
+      group_agg_.reset();
+      return std::make_shared<OocSetOpAggFilterSource>(
+          operation_, nullptr, w, slots, agg_exprs_, explain_sources_);
+    }
+    RETURN_IF_FAIL(group_agg_->Combine(ctx));
+    ASSIGN_OR_RETURN(std::shared_ptr<PipelineSource>, agg_src,
+                     group_agg_->Finalize(ctx));
+    group_agg_.reset();
+    return std::make_shared<OocSetOpAggFilterSource>(
+        operation_, std::move(agg_src), w, slots, agg_exprs_, explain_sources_);
+  }
   if (!initialized_) {
     budget_bytes_ = ctx->OperatorBudgetBytes();
   }
@@ -1710,7 +2172,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocSetOpCoordinator::Finalize(
 }
 
 void OocSetOpCoordinator::DumpExplain(std::ostream& out, int indent) const {
-  DumpSetOpExplainRefs(out, indent, explain_sources_);
+  DumpSetOpExplainRefs(out, indent, explain_sources_,
+                       /*r17_group_agg=*/agg_exprs_ != nullptr);
 }
 
 OocSetOpInputSink::OocSetOpInputSink(
@@ -1739,6 +2202,11 @@ Status OocSetOpInputSink::ConsumeTile(PipelineContext* ctx,
 
 Status OocSetOpCoordinator::OnSpillRequested(PipelineContext* ctx) {
   std::scoped_lock lock(mu_);
+  if (group_agg_ != nullptr) {
+    aug_arena_.ReleaseAll();
+    if (!initialized_) return Status::kSuccess;
+    return group_agg_->OnSpillRequested(ctx);
+  }
   if (!initialized_) {
     return Status::kSuccess;
   }

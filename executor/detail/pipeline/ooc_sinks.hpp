@@ -2306,6 +2306,11 @@ class OocSetOpCoordinator {
 
  private:
   Status TransitionToSpill(PipelineContext* ctx);
+  [[nodiscard]] bool TileMatchesDelegatedSchema(
+      const TileView& input) const noexcept;
+  Status DemoteGroupAggToNative(PipelineContext* ctx);
+  Status ConsumeNativeLocked(PipelineContext* ctx, size_t source_idx,
+                             const TileView& input);
   struct ResidentGroups;
   std::mutex mu_;
   SetOperationKind operation_;
@@ -2325,6 +2330,11 @@ class OocSetOpCoordinator {
   bool type_widened_after_spill_{false};
   std::unique_ptr<ResidentGroups> groups_;
   std::unique_ptr<RecursivePartitioner> partitioner_;
+  // R17 physical normalization: owned aggregate expressions MUST outlive
+  // `group_agg_` and any returned output source (shared via shared_ptr).
+  std::shared_ptr<std::vector<std::shared_ptr<AggregateExpression>>> agg_exprs_;
+  std::unique_ptr<OocGroupAggSink> group_agg_;
+  TileArena aug_arena_{nullptr};
   std::vector<OocSetOpExplainRef> explain_sources_;
 };
 
