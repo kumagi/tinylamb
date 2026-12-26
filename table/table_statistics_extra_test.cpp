@@ -6817,4 +6817,114 @@ TEST(StatsV9CollectionTest,
   db->DeleteAll();
 }
 
+TEST(StatsV9CollectionTest, NestedUndCiLiteralPredicatesMatchStoredStats) {
+  ScopedEnvVar disable_auto_tlcs("TINYLAMB_ANALYZE_AUTO_TLCS", "0");
+  const std::string path = "nested_ci_stats_" + RandomString(12);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(path));
+
+  Column ci_str("c", ValueType::kVarChar);
+  ci_str.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  Column st_col("v", ValueType::kStruct);
+  ASSERT_SUCCESS(st_col.SetNestedColumns({ci_str}));
+  Column ci_elem("", ValueType::kVarChar);
+  ci_elem.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  Column arr_col("a", ValueType::kArray);
+  ASSERT_SUCCESS(arr_col.SetNestedColumns({ci_elem}));
+  const Schema sc("st_ci", {Column("id", ValueType::kInt64), st_col, arr_col});
+
+  constexpr int64_t kHalf = 5000;
+  constexpr int64_t kTotal = kHalf * 2;
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, sc));
+    for (int64_t i = 0; i < kTotal; ++i) {
+      const char* s = (i < kHalf) ? "B" : "a";
+      Value sv = Value::Struct({{"c", Value(s)}});
+      Value av = Value::Array({Value(s)}, "STRING");
+      ASSERT_SUCCESS(st_col.ValidateAndCoerceValue(&sv));
+      ASSERT_SUCCESS(arr_col.ValidateAndCoerceValue(&av));
+      Row row({Value(i), std::move(sv), std::move(av)});
+      ASSERT_SUCCESS(tbl.Insert(ctx.txn_, row).GetStatus());
+    }
+    ASSERT_SUCCESS(db->RefreshStatistics(ctx, "st_ci"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  TransactionContext ro = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(TableStatistics, stats, db->GetStatistics(ro, "st_ci"));
+  const auto lit_struct = [](const char* s) {
+    return ConstantValueExp(Value::Struct({{"c", Value(s)}}));
+  };
+  const auto lit_array = [](const char* s) {
+    return ConstantValueExp(Value::Array({Value(s)}, "STRING"));
+  };
+  const auto est_rows = [&](const Expression& pred) {
+    return stats.EstimateSelectivity(sc, pred) * static_cast<double>(kTotal);
+  };
+  const Expression v_col = ColumnValueExp(ColumnName("st_ci", "v"));
+  const Expression a_col = ColumnValueExp(ColumnName("st_ci", "a"));
+
+  const double eq_B = est_rows(
+      BinaryExpressionExp(v_col, BinaryOperation::kEquals, lit_struct("B")));
+  const double eq_b = est_rows(
+      BinaryExpressionExp(v_col, BinaryOperation::kEquals, lit_struct("b")));
+  const double lt_B = est_rows(
+      BinaryExpressionExp(v_col, BinaryOperation::kLessThan, lit_struct("B")));
+  const double ge_B = est_rows(BinaryExpressionExp(
+      v_col, BinaryOperation::kGreaterThanEquals, lit_struct("B")));
+  const double between_B = est_rows(BinaryExpressionExp(
+      BinaryExpressionExp(v_col, BinaryOperation::kGreaterThanEquals,
+                          lit_struct("B")),
+      BinaryOperation::kAnd,
+      BinaryExpressionExp(v_col, BinaryOperation::kLessThanEquals,
+                          lit_struct("b"))));
+  const double in_Ba =
+      est_rows(InExpressionExp(v_col, {lit_struct("b"), lit_struct("A")}));
+  const double arr_eq_B = est_rows(
+      BinaryExpressionExp(a_col, BinaryOperation::kEquals, lit_array("B")));
+  const double arr_eq_b = est_rows(
+      BinaryExpressionExp(a_col, BinaryOperation::kEquals, lit_array("b")));
+  const double arr_lt_B = est_rows(
+      BinaryExpressionExp(a_col, BinaryOperation::kLessThan, lit_array("B")));
+  const double arr_ge_B = est_rows(BinaryExpressionExp(
+      a_col, BinaryOperation::kGreaterThanEquals, lit_array("B")));
+  const double arr_in_Ba =
+      est_rows(InExpressionExp(a_col, {lit_array("b"), lit_array("A")}));
+  const TableStatistics filtered_eq = stats.Filter(
+      sc,
+      BinaryExpressionExp(v_col, BinaryOperation::kEquals, lit_struct("B")));
+  const double direct_eq_B =
+      stats.Column(1).EstimateEqual(Value::Struct({{"c", Value("B")}}));
+  const double direct_lt_B = stats.Column(1).EstimateRange(
+      std::nullopt, false, Value::Struct({{"c", Value("B")}}), false);
+  const double direct_ge_B = stats.Column(1).EstimateRange(
+      Value::Struct({{"c", Value("B")}}), true, std::nullopt, false);
+  const double direct_between_B =
+      stats.Column(1).EstimateRange(Value::Struct({{"c", Value("B")}}), true,
+                                    Value::Struct({{"c", Value("b")}}), true);
+  const double direct_arr_eq_b =
+      stats.Column(2).EstimateEqual(Value::Array({Value("b")}, "STRING"));
+
+  constexpr double kTol = kHalf * 0.1;
+  EXPECT_NEAR(eq_B, kHalf, kTol);
+  EXPECT_NEAR(eq_b, kHalf, kTol);
+  EXPECT_NEAR(lt_B, kHalf, kTol);
+  EXPECT_NEAR(ge_B, kHalf, kTol);
+  EXPECT_NEAR(between_B, kHalf, kTol);
+  EXPECT_NEAR(in_Ba, kTotal, kTotal * 0.1);
+  EXPECT_NEAR(arr_eq_B, kHalf, kTol);
+  EXPECT_NEAR(arr_eq_b, kHalf, kTol);
+  EXPECT_NEAR(arr_lt_B, kHalf, kTol);
+  EXPECT_NEAR(arr_ge_B, kHalf, kTol);
+  EXPECT_NEAR(arr_in_Ba, kTotal, kTotal * 0.1);
+  EXPECT_NEAR(static_cast<double>(filtered_eq.Rows()), kHalf, kTol);
+  EXPECT_NEAR(direct_eq_B, kHalf, kTol);
+  EXPECT_NEAR(direct_lt_B, kHalf, kTol);
+  EXPECT_NEAR(direct_ge_B, kHalf, kTol);
+  EXPECT_NEAR(direct_between_B, kHalf, kTol);
+  EXPECT_NEAR(direct_arr_eq_b, kHalf, kTol);
+
+  db->DeleteAll();
+}
+
 }  // namespace tinylamb
