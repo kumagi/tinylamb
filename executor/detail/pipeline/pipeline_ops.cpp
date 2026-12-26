@@ -6003,9 +6003,53 @@ Status ParallelTableScanSource::FilterTileRows(PipelineContext* ctx,
       const StageProgram* sp = predicate->stage_program.ops.empty()
                                    ? nullptr
                                    : &predicate->stage_program;
+      const JitInt64Kernels* guarded_kernel = nullptr;
+      std::optional<GuardedStageKernel> hit_guarded;
+      if (predicate->threshold != SIZE_MAX && JitInt64Kernels::Available() &&
+          !tile.Empty() && TileHasZoneMaps(tile) &&
+          !HasNumericStageInput(predicate->cold.stage.program) &&
+          !platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT")) {
+        const bool allow_compile =
+            predicate->flat.rows.load(std::memory_order_relaxed) +
+                tile.Size() >=
+            predicate->threshold;
+        const JitCompileSink sink = ctx ? ctx->JitSink() : JitCompileSink{};
+        if (allow_compile) {
+          std::call_once(predicate->init_guarded, [&] {
+            TryBuildGuardedStage(tile, predicate->cold, sp,
+                                 /*is_selection=*/true,
+                                 /*compile_on_miss=*/true, sink,
+                                 &predicate->guarded_stage);
+            predicate->guarded_ready.store(predicate->guarded_stage.has_value(),
+                                           std::memory_order_release);
+          });
+          if (predicate->guarded_ready.load(std::memory_order_acquire) &&
+              BatchSatisfiesGuardedStage(tile, predicate->cold.stage.inputs,
+                                         predicate->cold.literals.words,
+                                         *predicate->guarded_stage)) {
+            guarded_kernel = &predicate->guarded_stage->kernel;
+          }
+        } else if (predicate->guarded_ready.load(std::memory_order_acquire) &&
+                   BatchSatisfiesGuardedStage(tile,
+                                              predicate->cold.stage.inputs,
+                                              predicate->cold.literals.words,
+                                              *predicate->guarded_stage)) {
+          guarded_kernel = &predicate->guarded_stage->kernel;
+        } else {
+          TryBuildGuardedStage(tile, predicate->cold, sp,
+                               /*is_selection=*/true,
+                               /*compile_on_miss=*/false, sink, &hit_guarded);
+          if (hit_guarded &&
+              BatchSatisfiesGuardedStage(tile, predicate->cold.stage.inputs,
+                                         predicate->cold.literals.words,
+                                         *hit_guarded)) {
+            guarded_kernel = &hit_guarded->kernel;
+          }
+        }
+      }
       const auto selected = SelectStageRows(
           ctx, tile, output_schema_, predicate->cold, predicate->flat,
-          predicate->threshold, w->filter_sel, sp);
+          predicate->threshold, w->filter_sel, sp, guarded_kernel);
       RETURN_IF_FAIL(ctx->CheckCancelled());
       if (!selected.HasValue() &&
           BatchExpression::MustAbort(selected.GetStatus()))
@@ -9798,6 +9842,12 @@ StatusOr<bool> ParallelTableScanSource::NextTileTlcsPinFast(
         [&]() {
           out->Reset();
           out->SetColumns(take, std::move(out_cols));
+          if (any_zm) {
+            out->SetZoneMaps(std::move(zms));
+          }
+          if (zm_holder != nullptr) {
+            out->AddPin(BufferPin::Wrap(zm_holder));
+          }
           if (para_sel_buf != nullptr) {
             out->SetSelection(para_sel_buf,
                               static_cast<uint32_t>(w.parachute_sel.size()));
@@ -9854,14 +9904,8 @@ StatusOr<bool> ParallelTableScanSource::NextTileTlcsPinFast(
     }
     out_st = RunAllocSafe(
         [&]() {
-          if (any_zm) {
-            out->SetZoneMaps(std::move(zms));
-          }
           if (!emit_slots_.empty()) {
             out->ProjectSlotsInPlace(emit_slots_);
-          }
-          if (zm_holder != nullptr) {
-            out->AddPin(BufferPin::Wrap(zm_holder));
           }
           for (size_t oc = 0; oc < col_count; ++oc) {
             if (w.tlcs_pins[oc] != nullptr) {

@@ -760,6 +760,9 @@ class ParallelTableScanSource final : public PipelineSource {
     size_t threshold{JitDefaultThresholdRows()};
     static constexpr size_t kMaxEncodedInputs = 32;
     mutable LambSelectionKernel flat;
+    mutable std::once_flag init_guarded;
+    mutable std::atomic<bool> guarded_ready{false};
+    mutable std::optional<GuardedStageKernel> guarded_stage;
     // Input ordinals are independent of projected and physical column slots.
     std::array<slot_t, kMaxJitCols> slots{};
     size_t slot_count{};

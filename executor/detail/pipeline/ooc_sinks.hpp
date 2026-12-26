@@ -746,7 +746,8 @@ class OocGroupAggSink final : public PipelineSink {
   [[nodiscard]] Status TryRunUngroupedReduceStage(
       PipelineContext* ctx, const TileView& input, bool* handled,
       size_t* matched_out, const LambProjectionStage::Bound* filter = nullptr,
-      const LambScalar::Input* filter_inputs = nullptr);
+      const LambScalar::Input* filter_inputs = nullptr,
+      const TileView* filter_tile = nullptr);
   [[nodiscard]] Status TryRunFusedMapGroupAgg(PipelineContext* ctx,
                                               const TileView& input,
                                               bool always_spill, bool* handled);
@@ -825,6 +826,8 @@ class OocGroupAggSink final : public PipelineSink {
                           std::span<const size_t> updates,
                           const AggStateLayout& sl) const;
   std::shared_ptr<FusedMapPlan> fused_map_plan_;
+  struct GuardedReduceCache;
+  std::shared_ptr<GuardedReduceCache> guarded_reduce_cache_;
   uint64_t fused_filter_batches_{0};
   uint64_t fused_map_group_agg_batches_{0};
   uint64_t fused_star_group_agg_batches_{0};

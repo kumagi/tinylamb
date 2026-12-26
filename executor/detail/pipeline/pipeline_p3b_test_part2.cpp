@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <initializer_list>
 #include <map>
 #include <memory>
@@ -25145,6 +25146,98 @@ TEST(PipelineP3bTest, FanoutPrefixFilterReduceFusionOnReopenedTlcs) {
     EXPECT_NE(explain.find("fused_filter_reduce_batches="), std::string::npos)
         << explain;
   }
+}
+
+TEST(PipelineP3bTest, StageInputGuardsFusedGroupAggAndOverflowParity) {
+  const ScopedEnvVar eager_jit("TINYLAMB_JIT_THRESHOLD_ROWS", "64");
+  const ScopedEnvVar eager_early("TINYLAMB_JIT_EARLY_PROMOTION_ROWS", "64");
+  const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
+  const std::string prefix = "p3b_c14_guard_" + RandomString();
+  const std::string dump_dir = "/tmp/p3b_c14_dump_" + RandomString();
+  std::filesystem::create_directories(dump_dir);
+  const ScopedEnvVar dump_env("TINYLAMB_JIT_DUMP_DIR", dump_dir.c_str());
+  const ScopeExit rm_dump([&]() { std::filesystem::remove_all(dump_dir); });
+  auto run_sql = [](Database& db, TransactionContext& tx,
+                    const std::string& sql) -> StatusOr<std::vector<Row>> {
+    SqlEngine eng(db);
+    ASSIGN_OR_RETURN(Executor, exec, eng.Prepare(tx, sql));
+    std::vector<Row> out;
+    Row row;
+    RowPosition pos;
+    while (exec->Next(&row, &pos)) out.push_back(std::move(row));
+    RETURN_IF_FAIL(exec->GetStatus());
+    return out;
+  };
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(prefix));
+    TransactionContext tx = db->BeginContext();
+    ASSERT_SUCCESS(
+        run_sql(*db, tx, "CREATE TABLE fact(g_low INT64, qty INT64);")
+            .GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(tx, "fact"));
+    for (int64_t i = 0; i < 8192; ++i) {
+      ASSERT_SUCCESS(tbl.Insert(tx.txn_, Row({Value(i % 8),
+                                              Value(int64_t{10} + (i % 50))}))
+                         .GetStatus());
+    }
+    ASSERT_SUCCESS(tx.PreCommit());
+    TransactionContext ctx_compact = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(ctx_compact, "fact"));
+    ASSERT_SUCCESS(ctx_compact.PreCommit());
+  }
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(prefix));
+  const ScopeExit cleanup([&]() { db->DeleteAll(); });
+  const std::string q_ga =
+      "SELECT g_low, SUM(qty * 2 + 1) FROM fact GROUP BY g_low ORDER BY g_low;";
+  const std::string q_fr =
+      "SELECT SUM(qty * 2 + 1) FROM fact WHERE qty * 3 > 40;";
+  {
+    TransactionContext ro = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, got_ga, run_sql(*db, ro, q_ga));
+    ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, got_fr, run_sql(*db, ro, q_fr));
+    const ScopedEnvVar no_stage("TINYLAMB_DISABLE_STAGE_JIT", "1");
+    ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, ref_ga, run_sql(*db, ro, q_ga));
+    ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, ref_fr, run_sql(*db, ro, q_fr));
+    EXPECT_EQ(ro.Abort(), Status::kSuccess);
+    EXPECT_EQ(got_ga, ref_ga);
+    EXPECT_EQ(got_fr, ref_fr);
+  }
+  if (StageEvalEnabled() && JitInt64Kernels::Available()) {
+    jit_detail::FlushJitStatsForTest();
+    bool saw_unchecked_guarded = false;
+    for (const auto& entry : std::filesystem::directory_iterator(dump_dir)) {
+      if (entry.path().filename().string().find("jit_stats") ==
+          std::string::npos) {
+        continue;
+      }
+      std::ifstream ifs(entry.path());
+      std::string content((std::istreambuf_iterator<char>(ifs)),
+                          std::istreambuf_iterator<char>());
+      const size_t pos = content.find("\"unchecked_guarded\"");
+      if (pos != std::string::npos) {
+        const size_t colon = content.find(':', pos);
+        if (colon != std::string::npos &&
+            std::strtol(content.c_str() + colon + 1, nullptr, 10) > 0) {
+          saw_unchecked_guarded = true;
+        }
+      }
+    }
+    EXPECT_TRUE(saw_unchecked_guarded);
+  }
+  {
+    TransactionContext tx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(tx, "fact"));
+    ASSERT_SUCCESS(
+        tbl.Insert(tx.txn_, Row({Value(int64_t{1}),
+                                 Value(std::numeric_limits<int64_t>::max())}))
+            .GetStatus());
+    ASSERT_SUCCESS(tx.PreCommit());
+  }
+  TransactionContext ro = db->BeginContext();
+  EXPECT_FALSE(run_sql(*db, ro, q_ga).HasValue());
+  EXPECT_EQ(ro.Abort(), Status::kSuccess);
 }
 
 }  // namespace
