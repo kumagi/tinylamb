@@ -1575,4 +1575,50 @@ TEST(ExprExtraTest, BoundOuterColumnsKeepAnImplicitCollation) {
             ScalarExpressionCacheKey({literal}, none));
 }
 
+TEST(ExprExtraTest, ExpressionMayProduceCollationSeesThroughContainers) {
+  const Expression ci = ColumnValueExp("ci");
+  const Expression plain = ColumnValueExp("s");
+  const Expression zero = ConstantValueExp(Value(int64_t{0}));
+  const Expression name = ConstantValueExp(Value("c"));
+  const auto fn = [](const char* f, std::vector<Expression> args) {
+    return FunctionCallExp(f, std::move(args));
+  };
+  const auto may = [](const Expression& e) {
+    return ExpressionMayProduceCollation(
+        e, Collation::kCaseInsensitive,
+        [](const ColumnName& col) { return col.name == "ci"; });
+  };
+  const auto shapes = [&](const Expression& e) {
+    auto window = std::make_shared<WindowFunctionCallExpression>();
+    window->function = "FIRST_VALUE";
+    window->args = {e};
+    return std::vector<Expression>{
+        e,
+        fn("coalesce", {e, name}),
+        fn("get_field", {e, name}),
+        fn("coalesce", {fn("get_field", {e, name}), name}),
+        fn("array_element_offset", {e, zero}),
+        fn("array_element_offset", {ArrayExpressionExp({e}, "STRING"), zero}),
+        ArrayExpressionExp({name, e}, "STRING"),
+        fn("__struct_json__", {name, e, zero}),
+        CastExpressionExp(e, "STRING", false),
+        AggregateExpressionExp(AggregationType::kMin, e, false),
+        window};
+  };
+
+  for (const Expression& e : shapes(ci)) {
+    EXPECT_TRUE(may(e)) << *e;
+  }
+  for (const Expression& e : shapes(plain)) {
+    EXPECT_FALSE(may(e)) << *e;
+  }
+  const Value tagged = Value("a").WithCollation(2);
+  EXPECT_TRUE(may(ConstantValueExp(Value::Struct({{"c", tagged}}))));
+  EXPECT_TRUE(may(ConstantValueExp(Value::Array({tagged}, "STRING"))));
+  // Conditions and text builders hand on no tag.
+  EXPECT_FALSE(may(fn("if", {fn("starts_with", {ci, name}), plain, name})));
+  EXPECT_FALSE(may(fn("lower", {ci})));
+  EXPECT_FALSE(may(fn("nullif", {plain, ci})));
+}
+
 }  // namespace tinylamb

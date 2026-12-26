@@ -269,9 +269,10 @@ after clearing null-supplying columns via `Column::Projected`.
   and the sort operators read the key's collation from here; the
   *value*-resolved collation is
   `type/collation.hpp`. kNone does not promise untagged values:
-  `ExpressionMayProduceCollation` says whether some branch can still yield a
-  given tag (`AddIndexJoinAlts` uses it to keep `und:ci` probes off
-  byte-ordered indexes). An outer column bound into a correlated subquery is a
+  `ExpressionMayProduceCollation` says whether some branch, field or element can
+  still yield a given tag, answering yes for what it cannot see through
+  (`AddIndexJoinAlts` uses it to keep `und:ci` probes off byte-ordered
+  indexes). An outer column bound into a correlated subquery is a
   `BoundColumnExp` constant: its tag stays implicit like the column's, whereas
   any other tagged constant counts as an explicit `COLLATE()`; code that copies
   or folds a constant goes through `FoldedConstantExp` to keep the difference.

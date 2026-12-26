@@ -23,9 +23,10 @@ class Schema;
 [[nodiscard]] Collation CollationOfExpression(const Expression& expression,
                                               const Schema& schema);
 
-// True when some value of `expression` can carry `collation` at runtime, even
-// where CollationOfExpression says kNone (COALESCE(ci_column, 'x')).
-// `column_may_carry` answers for the columns it reads.
+// True when some value of `expression`, or text inside it, can carry
+// `collation` at runtime, even where CollationOfExpression says kNone
+// (COALESCE(ci_column, 'x')). Expressions it cannot see through count as able
+// to. `column_may_carry` answers for the columns it reads.
 [[nodiscard]] bool ExpressionMayProduceCollation(
     const Expression& expression, Collation collation,
     const std::function<bool(const ColumnName&)>& column_may_carry);

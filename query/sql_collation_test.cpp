@@ -1574,10 +1574,7 @@ TEST_F(SqlCollationTest, MixedCollationProbesIgnoreTheChoiceOfIndex) {
             run("SELECT id FROM p WHERE NOT EXISTS (SELECT 1 FROM " + table +
                 where);
 
-        // The planner sees the und:ci branch unless a shared CTE hides it.
-        if (probe.find("UNION ALL") == std::string::npos) {
-          EXPECT_EQ(plan.find("LookupJoin"), std::string::npos) << plan;
-        }
+        EXPECT_EQ(plan.find("LookupJoin"), std::string::npos) << plan;
         EXPECT_EQ(inner, (std::vector<int64_t>{100001, 100002, 200005}));
         EXPECT_EQ(outer,
                   (std::vector<int64_t>{100001, 100002, 200005, 300000}));
@@ -1840,6 +1837,69 @@ TEST_F(SqlCollationTest, NanStructFieldsAreUnordered) {
                                    " [STRUCT(1.0 AS x, 1 AS y)] ORDER BY id;"),
                         0),
               want);
+  }
+}
+
+// Seeking a byte-ordered index with an und:ci key reads all of it once per
+// probe row, so such a join hashes even when the derived table hides the key.
+TEST_F(SqlCollationTest, HiddenCaseInsensitiveKeysHashInsteadOfSeeking) {
+  {
+    TransactionContext ctx = Begin();
+    RunSql(ctx, database(), "CREATE TABLE big (id INT64, k STRING, v INT64);");
+    RunSql(ctx, database(), "CREATE INDEX idx_big_k ON big(k);");
+    RunSql(ctx, database(),
+           "INSERT INTO big SELECT i, CONCAT('key_', LPAD(CAST(i AS STRING), "
+           "5, '0')), i FROM UNNEST(GENERATE_ARRAY(0, 19999)) AS i;");
+    RunSql(ctx, database(), "ANALYZE TABLE big;");
+    for (const std::string collate : {"", " COLLATE 'und:ci'"}) {
+      const std::string name = collate.empty() ? "s_plain" : "s_ci";
+      const std::string text = std::string("CONCAT('") +
+                               (collate.empty() ? "key" : "Key") +
+                               "_', LPAD(CAST(i AS STRING), 5, '0'))";
+      RunSql(ctx, database(),
+             "CREATE TABLE " + name + " (id INT64, k STRING" + collate +
+                 ", s STRUCT<c STRING" + collate + ">, a ARRAY<STRING" +
+                 collate + ">);");
+      RunSql(ctx, database(),
+             "INSERT INTO " + name + " SELECT i, " + text + ", STRUCT(" + text +
+                 " AS c), [" + text +
+                 "] FROM UNNEST(GENERATE_ARRAY(0, 19)) AS i;");
+      RunSql(ctx, database(), "ANALYZE TABLE " + name + ";");
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  for (const std::string probe :
+       {"SELECT id, MIN(COALESCE(k, 'x')) AS k FROM $ GROUP BY id",
+        "SELECT id, MAX(k) AS k FROM $ GROUP BY id",
+        "SELECT id, ANY_VALUE(COALESCE(k, 'x')) AS k FROM $ GROUP BY id",
+        "SELECT COALESCE(k, 'x') AS k, COUNT(*) AS n FROM $ GROUP BY 1",
+        "SELECT id, COALESCE(s.c, 'k5') AS k FROM $",
+        "SELECT id, s.c AS k FROM $",
+        "SELECT id, COALESCE(a[SAFE_OFFSET(0)], 'k5') AS k FROM $",
+        "SELECT id, COALESCE(k, 'x') AS k FROM $ UNION ALL "
+        "SELECT 77, 'zz'"}) {
+    for (const std::string table : {"s_ci", "s_plain"}) {
+      std::string source = probe;
+      source.replace(source.find('$'), 1, table);
+      const std::string sql = "SELECT COUNT(*) * 1000 + SUM(b.v) FROM (" +
+                              source + ") p JOIN big b ON p.k = b.k;";
+      SCOPED_TRACE(sql);
+      TransactionContext ctx = Begin();
+      std::string plan;
+      for (const Row& row : RunSql(ctx, database(), "EXPLAIN " + sql)) {
+        plan += std::string(row[0].AsStringView()) + "\n";
+      }
+
+      const int64_t got = Scalar(RunSql(ctx, database(), sql));
+
+      EXPECT_EQ(got, 20190);
+      // A set operation reaches the join from another memo, which may or may
+      // not tell its plain text from und:ci.
+      if (table == "s_ci" || probe.find("UNION ALL") == std::string::npos) {
+        EXPECT_EQ(plan.find("LookupJoin") == std::string::npos, table == "s_ci")
+            << plan;
+      }
+    }
   }
 }
 

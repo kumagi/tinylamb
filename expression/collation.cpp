@@ -12,11 +12,15 @@
 #include <vector>
 
 #include "common/value_type.hpp"
+#include "expression/aggregate_expression.hpp"
+#include "expression/array_expression.hpp"
 #include "expression/case_expression.hpp"
+#include "expression/cast_expression.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/function_call_expression.hpp"
 #include "expression/rewrite.hpp"
+#include "expression/window_function_expression.hpp"
 #include "type/column.hpp"
 #include "type/column_name.hpp"
 #include "type/schema.hpp"
@@ -232,6 +236,32 @@ BranchCollation StaticCollationImpl(  // NOLINT(misc-no-recursion)
   return (conflict || !has_branch) ? BranchCollation{} : acc;
 }
 
+// True when `value` is text carrying `collation` or a STRUCT / ARRAY holding
+// some.
+bool HoldsCollation(const Value& value,  // NOLINT(misc-no-recursion)
+                    Collation collation) noexcept {
+  if (value.type == ValueType::kArray) {
+    return std::ranges::any_of(value.ArrayElements(), [&](const Value& elem) {
+      return HoldsCollation(elem, collation);
+    });
+  }
+  if (value.type == ValueType::kStruct) {
+    return std::ranges::any_of(value.StructFields(), [&](const auto& field) {
+      return HoldsCollation(field.second, collation);
+    });
+  }
+  return value.type == ValueType::kVarChar && CollationOf(value) == collation;
+}
+
+// Text functions that build a new, untagged string whatever they are given.
+bool BuildsUntaggedText(std::string_view name) {
+  static constexpr std::array<std::string_view, 15> kNames = {
+      "concat", "initcap", "left",    "lower",   "lpad",
+      "ltrim",  "repeat",  "replace", "reverse", "right",
+      "rpad",   "rtrim",   "substr",  "trim",    "upper"};
+  return std::ranges::find(kNames, name) != kNames.end();
+}
+
 bool MayProduceCollationImpl(  // NOLINT(misc-no-recursion)
     const ExpressionBase* expression, Collation collation,
     const std::function<bool(const ColumnName&)>& column_may_carry,
@@ -242,27 +272,56 @@ bool MayProduceCollationImpl(  // NOLINT(misc-no-recursion)
   if (depth > 128) {
     return true;
   }
+  const auto may = [&](const ExpressionBase* branch) {
+    return MayProduceCollationImpl(branch, collation, column_may_carry,
+                                   depth + 1);
+  };
+  const auto any = [&](const std::vector<Expression>& children) {
+    return std::ranges::any_of(
+        children, [&](const Expression& child) { return may(child.get()); });
+  };
   switch (expression->NodeKind()) {
     case TypeTag::kColumnValue:
       return column_may_carry(expression->AsColumnValue().GetColumnName());
     case TypeTag::kConstantValue:
-      return CollationOf(expression->AsConstantValue().GetValue()) == collation;
+      return HoldsCollation(expression->AsConstantValue().GetValue(),
+                            collation);
+    case TypeTag::kCaseExp:
+      return AnyValueBranch(*expression, may);
+    case TypeTag::kArrayExp:
+      return any(expression->AsArrayExpression().Elements());
+    case TypeTag::kCastExp:
+      return may(expression->AsCastExpression().Child().get());
+    case TypeTag::kAggregateExp: {
+      const auto& agg = expression->AsAggregateExpression();
+      return may(agg.Child().get()) || may(agg.SecondaryArg().get()) ||
+             any(agg.TrailingArgs());
+    }
+    case TypeTag::kWindowFunctionExp:
+      return any(expression->AsWindowFunctionCallExpression().args);
+    case TypeTag::kBinaryExp:
+    case TypeTag::kUnaryExp:
+    case TypeTag::kInExp:
+    case TypeTag::kIntervalExp:
+      return false;
     case TypeTag::kFunctionCallExp: {
       const auto& call = expression->AsFunctionCallExpression();
-      if (call.FuncName() == "collate" && call.Args().size() == 2) {
+      const std::string& name = call.FuncName();
+      if (name == "collate" && call.Args().size() == 2) {
         const std::optional<std::string_view> spec =
             LiteralCollationSpec(call.Args()[1]);
         return !spec.has_value() || CollationOfSpec(*spec) == collation;
       }
-      break;
+      if (name == "if" || name == "nullif") {
+        return AnyValueBranch(*expression, may);
+      }
+      // Field access, subscripts and STRUCT / ARRAY builders hand on the tags
+      // of what they are given, as may any function not known to drop them.
+      return !BuildsUntaggedText(name) && any(call.Args());
     }
     default:
-      break;
+      return true;
   }
-  return AnyValueBranch(*expression, [&](const ExpressionBase* branch) {
-    return MayProduceCollationImpl(branch, collation, column_may_carry,
-                                   depth + 1);
-  });
 }
 
 }  // namespace
@@ -274,20 +333,8 @@ bool ExpressionMayProduceCollation(
                                  0);
 }
 
-bool HoldsCaseInsensitiveText(  // NOLINT(misc-no-recursion)
-    const Value& value) noexcept {
-  if (value.IsNull()) {
-    return false;
-  }
-  if (value.type == ValueType::kArray) {
-    return std::ranges::any_of(value.ArrayElements(), HoldsCaseInsensitiveText);
-  }
-  if (value.type == ValueType::kStruct) {
-    return std::ranges::any_of(value.StructFields(), [](const auto& field) {
-      return HoldsCaseInsensitiveText(field.second);
-    });
-  }
-  return value.type == ValueType::kVarChar && value.IsCaseInsensitive();
+bool HoldsCaseInsensitiveText(const Value& value) noexcept {
+  return HoldsCollation(value, Collation::kCaseInsensitive);
 }
 
 Collation CollationOfExpression(const Expression& expression) {

@@ -2567,8 +2567,9 @@ bool DeclaresCiText(const Column& col) {  // NOLINT(misc-no-recursion)
 }
 
 // True when `col` of `root` can hold und:ci values, including where a
-// conditional over an und:ci branch declares no collation. A relation imported
-// from another memo hides its expressions and answers by its schema alone.
+// conditional over an und:ci branch declares no collation. Plans that hide the
+// expression behind an undeclared text column count as able to; only columns
+// traced to a plain base table, row or expression do not.
 bool ColumnMayHoldCiText(  // NOLINT(misc-no-recursion)
     const PlanBase* root, const CN& col) {
   if (root == nullptr) {
@@ -2578,36 +2579,120 @@ bool ColumnMayHoldCiText(  // NOLINT(misc-no-recursion)
   if (off < 0) {
     return false;
   }
-  const Column& out = root->GetSchema().GetColumn(ToSz(off));
+  size_t slot = ToSz(off);
+  const Column& out = root->GetSchema().GetColumn(slot);
   if (DeclaresCiText(out)) {
     return true;
   }
-  const PlanKind kind = root->NodeKind();
-  if ((out.Type() != VT::kVarChar && out.Type() != VT::kStruct &&
-       out.Type() != VT::kArray) ||
-      IsBaseScanKind(kind)) {
+  // kNull is a column whose type only its values know.
+  if (out.Type() != VT::kVarChar && out.Type() != VT::kStruct &&
+      out.Type() != VT::kArray && out.Type() != VT::kNull) {
     return false;
   }
-  if (kind == PlanKind::kProjection) {
-    const auto& proj = static_cast<const ProjectionPlan&>(*root);
-    return ToSz(off) < proj.Columns().size() &&
-           ExpressionMayProduceCollation(
-               proj.Columns()[ToSz(off)].expression,
-               Collation::kCaseInsensitive,
-               [&](const CN& in) {
-                 return ColumnMayHoldCiText(proj.GetSource().get(), in);
-               });
+  if (out.Type() == VT::kVarChar && out.GetCollation() == kBinByte) {
+    return false;
   }
-  const bool positional =
-      kind == PlanKind::kRelationRename || kind == PlanKind::kSetOperation;
-  return rg::any_of(root->PlanChildren(), [&](const PlanBase* child) {
+  const auto traces_to = [](const Expr& expr, const PlanBase* child) {
+    return ExpressionMayProduceCollation(
+        expr, Collation::kCaseInsensitive,
+        [&](const CN& in) { return ColumnMayHoldCiText(child, in); });
+  };
+  const auto item_traces_to = [&](const NEs& items, const PlanBase* child) {
+    return slot >= items.size() || traces_to(items[slot].expression, child);
+  };
+  const auto same_slot = [&](const PlanBase* child) {
     const Schema& in = child->GetSchema();
-    if (!positional) {
-      return ColumnMayHoldCiText(child, col);
+    return slot >= in.ColumnCount() ||
+           ColumnMayHoldCiText(child, in.GetColumn(slot).Name());
+  };
+  const std::vector<const PlanBase*> children = root->PlanChildren();
+  switch (root->NodeKind()) {
+    case PlanKind::kFullScan:
+    case PlanKind::kIndexScan:
+    case PlanKind::kIndexOnlyScan:
+    case PlanKind::kBitmapScan:
+    case PlanKind::kMultiIndexCoveringScan:
+    case PlanKind::kVectorSearch:
+    case PlanKind::kDummyScan:
+    case PlanKind::kEmpty:
+      return false;
+    case PlanKind::kSkipScanDistinct: {
+      const auto& skip = static_cast<const SkipScanDistinctPlan&>(*root);
+      const Schema& table = skip.ScanSource()->GetSchema();
+      return slot >= skip.SelectItems().size() ||
+             ExpressionMayProduceCollation(
+                 skip.SelectItems()[slot].expression,
+                 Collation::kCaseInsensitive, [&](const CN& in) {
+                   const int at = ResolveResidualCol(table, in);
+                   return at < 0 || DeclaresCiText(table.GetColumn(ToSz(at)));
+                 });
     }
-    return ToSz(off) < in.ColumnCount() &&
-           ColumnMayHoldCiText(child, in.GetColumn(ToSz(off)).Name());
-  });
+    case PlanKind::kMinMaxIndex:
+      return traces_to(
+          static_cast<const MinMaxIndexPlan&>(*root).Aggregate().expression,
+          static_cast<const MinMaxIndexPlan&>(*root).Child().get());
+    case PlanKind::kValues:
+      return rg::any_of(
+          static_cast<const ValuesPlan&>(*root).Rows(), [&](const Row& row) {
+            return slot >= row.Count() || HoldsCaseInsensitiveText(row[slot]);
+          });
+    case PlanKind::kProjection: {
+      const auto& proj = static_cast<const ProjectionPlan&>(*root);
+      return item_traces_to(proj.Columns(), proj.GetSource().get());
+    }
+    case PlanKind::kAggregation: {
+      const auto& agg = static_cast<const AggregationPlan&>(*root);
+      if (slot < agg.GroupKeys().size()) {
+        return item_traces_to(agg.GroupKeys(), agg.Child().get());
+      }
+      slot -= agg.GroupKeys().size();
+      return item_traces_to(agg.Aggregates(), agg.Child().get());
+    }
+    case PlanKind::kWindow: {
+      const auto& window = static_cast<const WindowPlan&>(*root);
+      const PlanBase* child = window.GetSource().get();
+      const size_t width = child ? child->GetSchema().ColumnCount() : 0;
+      if (slot < width) {
+        return same_slot(child);
+      }
+      slot -= width;
+      return item_traces_to(window.WindowOutputs(), child);
+    }
+    case PlanKind::kUnnest: {
+      const auto& unnest = static_cast<const UnnestPlan&>(*root);
+      const PlanBase* child = unnest.Child().get();
+      return child && slot < child->GetSchema().ColumnCount()
+                 ? same_slot(child)
+                 : traces_to(unnest.UnnestExpr(), child);
+    }
+    case PlanKind::kRelationRename:
+    case PlanKind::kSetOperation:
+      return children.empty() || rg::any_of(children, same_slot);
+    case PlanKind::kSelection:
+    case PlanKind::kLimit:
+    case PlanKind::kSort:
+    case PlanKind::kIncrementalSort:
+    case PlanKind::kTopN:
+    case PlanKind::kDistinct:
+    case PlanKind::kSortDistinct:
+    case PlanKind::kSample:
+    // A join side read straight from its table is no child: `out` declared it.
+    case PlanKind::kProduct:
+    case PlanKind::kMergeJoin:
+    case PlanKind::kBandJoin:
+    case PlanKind::kLateMaterializationJoin:
+    case PlanKind::kFreeJoin:
+      return rg::any_of(children, [&](const PlanBase* child) {
+        return ColumnMayHoldCiText(child, col);
+      });
+    case PlanKind::kApply:
+    case PlanKind::kRecursiveCte:
+    case PlanKind::kGroupBy:
+    case PlanKind::kDerivedInput:
+    case PlanKind::kOther:
+      return true;
+  }
+  return true;
 }
 
 // True when `root` deduplicates to at most one row per value of `col`

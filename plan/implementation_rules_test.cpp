@@ -3,6 +3,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -18,6 +19,7 @@
 #include "common/join_kind.hpp"
 #include "common/platform/process.hpp"
 #include "common/random_string.hpp"
+#include "common/set_operation.hpp"
 #include "common/status_or.hpp"
 #include "common/test_util.hpp"
 #include "database/database.hpp"
@@ -44,6 +46,7 @@
 #include "plan/aggregation_plan.hpp"
 #include "plan/bitmap_scan_plan.hpp"
 #include "plan/cascades.hpp"
+#include "plan/derived_input_plan.hpp"
 #include "plan/distinct_plan.hpp"
 #include "plan/empty_plan.hpp"
 #include "plan/free_join_plan.hpp"
@@ -75,6 +78,7 @@
 #include "table/table.hpp"
 #include "table/table_statistics.hpp"
 #include "table/tlcs_file.hpp"
+#include "type/collation.hpp"
 #include "type/column.hpp"
 #include "type/column_name.hpp"
 #include "type/row.hpp"
@@ -5268,6 +5272,130 @@ TEST_F(ImplementationRulesTest, SetOpRuleEmitsSortedMergeForPreOrderedInputs) {
       EXPECT_TRUE(sp->OrderKeys().empty());
     }
   }
+}
+
+// A byte-ordered index cannot be sought with a key that may turn out und:ci, so
+// every plan that can hide one below its declared type has to be seen through.
+// The same plans over plain text keep the lookup.
+TEST_F(ImplementationRulesTest, IndexJoinTracesCaseInsensitiveProbeKeys) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("idx_join_ci_" + RandomString()));
+  Column ci_key("k", ValueType::kVarChar);
+  ci_key.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const Column plain_key("k", ValueType::kVarChar);
+  const Column id("id", ValueType::kInt64);
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_SUCCESS(
+        db->CreateTable(ctx, Schema("ci", {id, ci_key})).GetStatus());
+    ASSERT_SUCCESS(
+        db->CreateTable(ctx, Schema("plain", {id, plain_key})).GetStatus());
+    ASSERT_SUCCESS(db->CreateTable(ctx, Schema("r", {plain_key})).GetStatus());
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_SUCCESS(db->CreateIndex(
+        ctx, "r", IndexSchema("idx_rk", {0}, {}, IndexMode::kNonUnique)));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  TransactionContext ctx = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, rtbl, ctx.GetTable("r"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, rstats,
+                        ctx.GetStats("r"));
+  RuleContext rctx;
+  rctx.tables = {{"r", rtbl}};
+  rctx.statistics = {{"r", rstats}};
+  Memo m;
+  const GroupId g = m.Build({"l", "r"});
+  const LogicalExpression le{.operation = LogicalOperator::kSemiJoin,
+                             .children = {0, 1},
+                             .predicate = MakeEq("l", "k", "r", "k")};
+  const auto uses_lookup = [&](const Plan& source) {
+    const Plan left = std::make_shared<RelationRenamePlan>(source, "l", "");
+    const Plan right = std::make_shared<FullScanPlan>(*rtbl, *rstats);
+    const std::vector<BestPlan> ch{
+        BestPlan{.plan = left, .cost = 10.0, .estimated_rows = 5.0},
+        BestPlan{.plan = right, .cost = 10.0, .estimated_rows = 50.0}};
+    const auto alts =
+        FindRule("index_join").Apply(m, g, le, ch, PhysicalProperties{}, rctx);
+    return std::ranges::any_of(alts, [](const PlanAlternative& alt) {
+      const auto* join = dynamic_cast<const ProductPlan*>(alt.plan.get());
+      return join != nullptr && join->RightIndex() != nullptr;
+    });
+  };
+  using Named = std::vector<NamedExpression>;
+  const Expression k = ColumnValueExp("k");
+  const Expression maybe =
+      FunctionCallExp("coalesce", {k, ConstantValueExp(Value("x"))});
+
+  for (const bool ci : {true, false}) {
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl,
+                          ctx.GetTable(ci ? "ci" : "plain"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, stats,
+                          ctx.GetStats(ci ? "ci" : "plain"));
+    const Plan scan = std::make_shared<FullScanPlan>(*tbl, *stats);
+    const Plan mixed = std::make_shared<ProjectionPlan>(
+        scan, Named{NamedExpression("id"), NamedExpression("k", maybe)});
+    const Schema text("v", {Column("k", ValueType::kVarChar)});
+    const Value literal = ci ? Value("a").WithCollation(2) : Value("a");
+    const Plan values =
+        std::make_shared<ValuesPlan>(text, std::vector<Row>{Row({literal})});
+    const auto aggregate = [&](AggregationType type) -> Plan {
+      return std::make_shared<AggregationPlan>(
+          scan,
+          AggregatePayload{
+              .group_keys = {NamedExpression("id")},
+              .aggregates = {NamedExpression(
+                  "k", AggregateExpressionExp(type, maybe, false))}},
+          AggregationStrategy::kHash);
+    };
+    auto row_number = std::make_shared<WindowFunctionCallExpression>();
+    row_number->function = "ROW_NUMBER";
+    const std::vector<std::pair<const char*, Plan>> plans = {
+        {"scan", scan},
+        {"projection", mixed},
+        {"values", values},
+        {"min", aggregate(AggregationType::kMin)},
+        {"max", aggregate(AggregationType::kMax)},
+        {"any_value", aggregate(AggregationType::kAnyValue)},
+        {"group key",
+         std::make_shared<AggregationPlan>(
+             scan,
+             AggregatePayload{.group_keys = {NamedExpression("k", maybe)}},
+             AggregationStrategy::kHash)},
+        {"window input", std::make_shared<WindowPlan>(
+                             mixed, Named{NamedExpression("n", row_number)})},
+        {"distinct", std::make_shared<DistinctPlan>(mixed)},
+        {"limit", std::make_shared<LimitPlan>(mixed, 3, 0)},
+        {"union",
+         std::make_shared<SetOperationPlan>(
+             std::vector<Plan>{std::make_shared<ValuesPlan>(
+                                   text, std::vector<Row>{Row({Value("b")})}),
+                               values},
+             SetOperationKind::kUnionAll)},
+        {"unnest", std::make_shared<UnnestPlan>(
+                       std::make_shared<ProjectionPlan>(
+                           scan, Named{NamedExpression("id")}),
+                       ConstantValueExp(Value::Array({literal}, "STRING")), "k",
+                       "", Schema("k", {Column("k", ValueType::kVarChar)}))}};
+
+    for (const auto& [name, plan] : plans) {
+      EXPECT_EQ(uses_lookup(plan), !ci) << name;
+    }
+  }
+
+  // Nothing is known about a relation bound outside the memo.
+  const auto imported = [](Column key) {
+    const Schema schema("l", {std::move(key)});
+    return std::make_shared<DerivedInputPlan>(
+        nullptr, DerivedInputPlan::Properties{
+                     .schema = schema, .stats = TableStatistics(schema)});
+  };
+  Column binary_key("k", ValueType::kVarChar);
+  binary_key.SetCollation(static_cast<uint8_t>(Collation::kBinary));
+  EXPECT_FALSE(uses_lookup(imported(plain_key)));
+  EXPECT_TRUE(uses_lookup(imported(binary_key)));
 }
 
 TEST_F(ImplementationRulesTest,
