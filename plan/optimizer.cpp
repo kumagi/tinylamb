@@ -7363,6 +7363,9 @@ size_t HoistImplicitCse(std::unique_ptr<normalize::LogicalNode>& root,
       }
       if (n.expr.ranking_limit.has_value()) {
         sig += "|rl:" + std::to_string(*n.expr.ranking_limit);
+        if (n.expr.ranking_limit_slot.has_value()) {
+          sig += "|rls:" + std::to_string(*n.expr.ranking_limit_slot);
+        }
       }
       for (bool asc : n.expr.sort_ascending) {
         sig.push_back(asc ? 'A' : 'D');
