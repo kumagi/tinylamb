@@ -9567,6 +9567,14 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
       }
       return cnt;
     };
+    // The leaf filter drops rows before every operator on the path above it, so
+    // (as in TryPushFilterOnce) each predicate it bypasses must be pure and
+    // non-throwing. Joins this pass inserted carry a non-throwing `pre_filter`
+    // over synthetic columns the memo does not know, so they are exempt.
+    const auto bypassable = [&](const normalize::LogicalNode& n) {
+      return !rd::HasPred(n.expr) || n.tag_hint.starts_with("usq_join:") ||
+             rd::SafePlannerPushdownExpression(memo, *n.expr.predicate);
+    };
     const auto find_preserved_leaf =
         [&](auto&& self, NodePtr& n, std::string_view rel, NodePtr** out_slot,
             size_t* matches) -> void {
@@ -9578,6 +9586,9 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
           n->relations[0] == rel) {
         *out_slot = &n;
         ++(*matches);
+        return;
+      }
+      if (!bypassable(*n)) {
         return;
       }
       if (((op == Op::kJoin && n->expr.join_type == 0) ||
