@@ -9737,9 +9737,9 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
         }
         const SelectStatement& sub = *qe.Query();
         if (sub.SelectList().size() != 1 ||
-            sub.SelectList()[0].expression == nullptr || sub.Distinct() ||
-            !sub.DistinctOn().empty() || !sub.GroupBy().empty() ||
-            sub.IsGroupAll() || sub.IsGroupByAll() ||
+            sub.SelectList()[0].expression == nullptr || sub.AsStruct() ||
+            sub.Distinct() || !sub.DistinctOn().empty() ||
+            !sub.GroupBy().empty() || sub.IsGroupAll() || sub.IsGroupByAll() ||
             !sub.GroupingSets().empty() || !sub.GroupingSetKeys().empty() ||
             sub.Having() != nullptr || sub.Qualify() != nullptr ||
             sub.HasLimit() || sub.Offset() != 0 || !sub.OrderBy().empty() ||
