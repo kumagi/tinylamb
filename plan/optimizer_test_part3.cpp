@@ -3012,6 +3012,30 @@ std::string ExecSqlExplain(Database& db, std::string_view sql) {
   return out;
 }
 
+Status ExecSqlStatus(Database& db, std::string_view sql,
+                     std::string* err_out = nullptr) {
+  SqlEngine engine(db);
+  TransactionContext ctx = db.BeginContext();
+  auto res = engine.Execute(ctx, sql);
+  if (!res.HasValue()) {
+    if (err_out != nullptr) {
+      *err_out = engine.LastError().empty()
+                     ? std::string(res.GetStatus().GetMessage())
+                     : engine.LastError();
+    }
+    (void)ctx.Abort();
+    return res.GetStatus();
+  }
+  QueryResult qr = res.MoveValue();
+  (void)qr.Collect();
+  const Status st = qr.GetStatus();
+  if (st != Status::kSuccess && err_out != nullptr) {
+    *err_out = std::string(st.GetMessage());
+  }
+  (void)ctx.Abort();
+  return st;
+}
+
 }  // namespace
 
 TEST_F(OptimizerTest, DefaultRuleSetQ7AndQ19CrossTableOrEnvelopesRealSql) {
@@ -10673,6 +10697,103 @@ TEST_F(OptimizerTest, TryDecorrelateDoesNotDowngradeNotNullCompositeNotIn) {
   const auto pcnt = ExecSqlRows(*rs_, "SELECT COUNT(*) FROM cp05_pa;");
   ASSERT_EQ(pcnt.size(), 1U);
   EXPECT_EQ(pcnt[0][0], Value(int64_t{0}));
+}
+
+TEST_F(OptimizerTest, SamePhysicalJoinColTypeChecksNestedComposites) {
+  (void)ExecSqlRows(
+      *rs_, "CREATE TABLE cp06_si (id INT64 PRIMARY KEY, s STRUCT<x INT64>);");
+  (void)ExecSqlRows(
+      *rs_, "CREATE TABLE cp06_sd (id INT64 PRIMARY KEY, s STRUCT<x DOUBLE>);");
+  (void)ExecSqlRows(*rs_,
+                    "CREATE TABLE cp06_s2 (id INT64 PRIMARY KEY, "
+                    "s STRUCT<x INT64, y INT64>);");
+  (void)ExecSqlRows(*rs_, "INSERT INTO cp06_si VALUES (1, STRUCT(1 AS x));");
+  (void)ExecSqlRows(*rs_, "INSERT INTO cp06_sd VALUES (1, STRUCT(1.0 AS x));");
+  (void)ExecSqlRows(*rs_,
+                    "INSERT INTO cp06_s2 VALUES (1, STRUCT(1 AS x, 2 AS y));");
+
+  // Mixed STRUCT<INT64> vs STRUCT<DOUBLE> must NOT be decorrelated into a
+  // direct equi-key semi-join in QueryData's TryDecorrelate; nested 3VL must
+  // match (1) = (1.0).
+  const auto plan_sd =
+      ExecSqlExplain(*rs_,
+                     "EXPLAIN SELECT DISTINCT ON (a.id) a.id FROM cp06_si a "
+                     "WHERE EXISTS (SELECT 1 FROM cp06_sd b WHERE a.s = b.s);");
+  const auto rows_sd =
+      ExecSqlRows(*rs_,
+                  "SELECT DISTINCT ON (a.id) a.id FROM cp06_si a "
+                  "WHERE EXISTS (SELECT 1 FROM cp06_sd b WHERE a.s = b.s);");
+  EXPECT_EQ(plan_sd.find("SemiHashJoin"), std::string::npos) << plan_sd;
+  ASSERT_EQ(rows_sd.size(), 1U);
+  EXPECT_EQ(rows_sd[0][0], Value(int64_t{1}));
+
+  // Direct IN subquery on mismatched STRUCT<INT64> vs STRUCT<DOUBLE> via
+  // QueryData must not be decorrelated into a HashJoin by TryDecorrelate.
+  {
+    TransactionContext ctx = rs_->BeginContext();
+    auto sub = std::make_shared<SelectStatement>(
+        std::vector<NamedExpression>{
+            NamedExpression("", ColumnValueExp(ColumnName("cp06_sd", "s")))},
+        std::vector<std::string>{"cp06_sd"}, nullptr);
+    QueryData qd{
+        {"cp06_si"},
+        QueryExpressionExp(std::move(sub),
+                           ColumnValueExp(ColumnName("cp06_si", "s")),
+                           /*exists=*/false, /*negated=*/false),
+        {NamedExpression("id", ColumnValueExp(ColumnName("cp06_si", "id")))}};
+    ASSERT_SUCCESS(qd.Rewrite(ctx));
+    auto plan_or = Optimizer::Optimize(qd, ctx);
+    ASSERT_TRUE(plan_or.HasValue()) << plan_or.GetStatus().GetMessage();
+    std::ostringstream os;
+    plan_or.Value()->Dump(os, 0);
+    EXPECT_EQ(os.str().find("HashJoin"), std::string::npos) << os.str();
+    EXPECT_EQ(os.str().find("Semi"), std::string::npos) << os.str();
+    ASSERT_SUCCESS(ctx.Abort());
+  }
+
+  // Mismatched arity STRUCT must not decorrelate into a direct semi-join.
+  const auto plan_s2 =
+      ExecSqlExplain(*rs_,
+                     "EXPLAIN SELECT DISTINCT ON (a.id) a.id FROM cp06_si a "
+                     "WHERE EXISTS (SELECT 1 FROM cp06_s2 b WHERE a.s = b.s);");
+  EXPECT_EQ(plan_s2.find("SemiHashJoin"), std::string::npos) << plan_s2;
+  EXPECT_NE(ExecSqlStatus(*rs_,
+                          "SELECT DISTINCT ON (a.id) a.id FROM cp06_si a "
+                          "WHERE EXISTS (SELECT 1 FROM cp06_s2 b "
+                          "WHERE a.s = b.s);"),
+            Status::kSuccess);
+
+  // Nested und:ci collation inside STRUCT must not decorrelate into a direct
+  // semi-join.
+  (void)ExecSqlRows(*rs_,
+                    "CREATE TABLE cp06_ci1 (id INT64 PRIMARY KEY, "
+                    "s STRUCT<c STRING COLLATE 'und:ci'>);");
+  (void)ExecSqlRows(*rs_,
+                    "CREATE TABLE cp06_ci2 (id INT64 PRIMARY KEY, "
+                    "s STRUCT<c STRING COLLATE 'und:ci'>);");
+  (void)ExecSqlRows(
+      *rs_, "INSERT INTO cp06_ci1 VALUES (1, STRUCT(COLLATE('a', 'und:ci')));");
+  (void)ExecSqlRows(
+      *rs_, "INSERT INTO cp06_ci2 VALUES (1, STRUCT(COLLATE('A', 'und:ci')));");
+  const auto plan_ci = ExecSqlExplain(
+      *rs_,
+      "EXPLAIN SELECT DISTINCT ON (a.id) a.id FROM cp06_ci1 a "
+      "WHERE EXISTS (SELECT 1 FROM cp06_ci2 b WHERE a.s = b.s);");
+  EXPECT_EQ(plan_ci.find("SemiHashJoin"), std::string::npos) << plan_ci;
+
+  // Mismatched ARRAY element types must not decorrelate into a direct
+  // semi-join.
+  (void)ExecSqlRows(
+      *rs_, "CREATE TABLE cp06_ai (id INT64 PRIMARY KEY, a ARRAY<INT64>);");
+  (void)ExecSqlRows(
+      *rs_, "CREATE TABLE cp06_ad (id INT64 PRIMARY KEY, a ARRAY<DOUBLE>);");
+  (void)ExecSqlRows(*rs_, "INSERT INTO cp06_ai VALUES (1, [1]);");
+  (void)ExecSqlRows(*rs_, "INSERT INTO cp06_ad VALUES (1, [1.0]);");
+  const auto plan_ad =
+      ExecSqlExplain(*rs_,
+                     "EXPLAIN SELECT DISTINCT ON (a.id) a.id FROM cp06_ai a "
+                     "WHERE EXISTS (SELECT 1 FROM cp06_ad b WHERE a.a = b.a);");
+  EXPECT_EQ(plan_ad.find("SemiHashJoin"), std::string::npos) << plan_ad;
 }
 
 }  // namespace tinylamb

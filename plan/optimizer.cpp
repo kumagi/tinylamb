@@ -2354,24 +2354,49 @@ bool ColNonNull(const ScopeMaps& sc, const Col& col, TransactionContext& ctx) {
   return c != nullptr && c->IsNotNull();
 }
 
+bool SamePhysicalJoinColumn(const Column& a,
+                            const Column& b,  // NOLINT(misc-no-recursion)
+                            size_t depth = 0, bool nested = false) {
+  if (depth > Column::kMaxNestingDepth || a.Type() != b.Type() ||
+      a.IsUnsigned() != b.IsUnsigned() || a.IsBool() != b.IsBool() ||
+      a.IsVector() != b.IsVector() || a.GetCollation() != b.GetCollation()) {
+    return false;
+  }
+  // Reject any nested collation (hash-join key encoding only normalizes
+  // top-level collation) and nested sub-type widths (e.g. ARRAY<INT32> vs
+  // ARRAY<INT64> encode distinct runtime element type names).
+  if (nested &&
+      (a.GetCollation() != static_cast<uint8_t>(Collation::kNone) ||
+       a.IntegerBits() != b.IntegerBits() || a.IsFloat32() != b.IsFloat32() ||
+       a.GetDeclaredNumericKind() != b.GetDeclaredNumericKind())) {
+    return false;
+  }
+  if (a.Type() == VT::kStruct || a.Type() == VT::kArray) {
+    if (!a.HasNestedType() || !b.HasNestedType()) {
+      return false;
+    }
+    const auto& an = a.NestedColumns();
+    const auto& bn = b.NestedColumns();
+    if (an.empty() || an.size() != bn.size() ||
+        (a.Type() == VT::kArray && an.size() != 1)) {
+      return false;
+    }
+    for (size_t i = 0; i < an.size(); ++i) {
+      if (!SamePhysicalJoinColumn(an[i], bn[i], depth + 1, /*nested=*/true)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 bool SamePhysicalJoinColType(const ScopeMaps& osc, const Col& oc,
                              const ScopeMaps& isc, const Col& ic,
                              TransactionContext& ctx) {
-  const auto oit = osc.phys_of.find(oc.schema);
-  const auto iit = isc.phys_of.find(ic.schema);
-  if (oit == osc.phys_of.end() || iit == isc.phys_of.end()) {
-    return false;
-  }
-  const auto otbl = ctx.GetTable(oit->second);
-  const auto itbl = ctx.GetTable(iit->second);
-  const Column* ocol =
-      otbl.HasValue() ? FindBareCol(*otbl.Value(), oc.name) : nullptr;
-  const Column* icol =
-      itbl.HasValue() ? FindBareCol(*itbl.Value(), ic.name) : nullptr;
-  return ocol != nullptr && icol != nullptr && ocol->Type() == icol->Type() &&
-         ocol->IsUnsigned() == icol->IsUnsigned() &&
-         ocol->IsVector() == icol->IsVector() &&
-         ocol->GetCollation() == icol->GetCollation();
+  const Column* ocol = LookupScopeCol(osc, oc, ctx);
+  const Column* icol = LookupScopeCol(isc, ic, ctx);
+  return ocol != nullptr && icol != nullptr &&
+         SamePhysicalJoinColumn(*ocol, *icol);
 }
 
 bool ScopeHasRelCi(const ScopeMaps& sc, std::string_view rel) {
