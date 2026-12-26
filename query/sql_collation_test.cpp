@@ -1144,4 +1144,99 @@ TEST_F(SqlCollationTest, ContainerExtremesRejectConflictingCollations) {
   });
 }
 
+TEST_F(SqlCollationTest, UpdateChecksTheDeclaredCollation) {
+  TransactionContext ctx = Begin();
+  const auto run = [&](const std::string& sql) {
+    return RunSql(ctx, database(), sql);
+  };
+  run("CREATE TABLE u1 (id INT64, s STRING, CONSTRAINT ck CHECK (s = 'a'));");
+  run("INSERT INTO u1 VALUES (1, 'a');");
+  run("CREATE TABLE u2 (id INT64, s STRING COLLATE 'und:ci', "
+      "CONSTRAINT ck CHECK (s = 'a'));");
+  run("INSERT INTO u2 VALUES (1, 'a'), (2, 'a');");
+  run("CREATE TABLE u3 (id INT64, v STRING(3), j JSON);");
+  run("INSERT INTO u3 VALUES (1, 'ab', JSON '{\"k\": 1}');");
+
+  // The column is binary, so a tag on the assigned value must not satisfy it.
+  const Status bypass =
+      SqlStatus(ctx, database(),
+                "UPDATE u1 SET s = COLLATE('A', 'und:ci') WHERE id = 1;");
+  run("UPDATE u2 SET s = 'A' WHERE id = 1;");
+  const Status invalid =
+      SqlStatus(ctx, database(), "UPDATE u2 SET s = 'b' WHERE id = 2;");
+  run("ANALYZE u1;");
+  run("ANALYZE u2;");
+  run("UPDATE u3 SET v = 'xyz', j = JSON '{\"k\": 2}' WHERE id = 1;");
+  const Status too_long =
+      SqlStatus(ctx, database(), "UPDATE u3 SET v = 'wxyz' WHERE id = 1;");
+
+  EXPECT_EQ(bypass, Status::kConflicts);
+  EXPECT_EQ(TextColumn(run("SELECT s FROM u1;"), 0),
+            (std::vector<std::string>{"a"}));
+  EXPECT_EQ(invalid, Status::kConflicts);
+  EXPECT_EQ(TextColumn(run("SELECT s FROM u2 ORDER BY id;"), 0),
+            (std::vector<std::string>{"A", "a"}));
+  EXPECT_EQ(Scalar(run("SELECT COUNT(*) FROM u2 WHERE s = 'a';")), 2);
+  EXPECT_EQ(Scalar(run("SELECT COUNT(DISTINCT s) FROM u2;")), 1);
+  EXPECT_EQ(too_long, Status::kInvalidArgument);
+  EXPECT_EQ(TextColumn(run("SELECT v FROM u3;"), 0),
+            (std::vector<std::string>{"xyz"}));
+  EXPECT_EQ(Scalar(run("SELECT CAST(JSON_VALUE(j, '$.k') AS INT64) FROM u3;")),
+            2);
+}
+
+// INSERT ... SELECT, upserts and MERGE store the declared collation too, so
+// their CHECK constraints cannot be satisfied by the tag of an expression.
+TEST_F(SqlCollationTest, EveryWritePathChecksTheDeclaredCollation) {
+  {
+    TransactionContext ctx = Begin();
+    RunSql(ctx, database(),
+           "CREATE TABLE bin (id INT64 PRIMARY KEY, s STRING, "
+           "CONSTRAINT ck CHECK (s = 'a'));");
+    RunSql(ctx, database(),
+           "CREATE TABLE cis (id INT64 PRIMARY KEY, "
+           "s STRING COLLATE 'und:ci', CONSTRAINT ck CHECK (s = 'a'));");
+    RunSql(ctx, database(), "INSERT INTO bin VALUES (1, 'a');");
+    RunSql(ctx, database(), "INSERT INTO cis VALUES (1, 'a');");
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  const auto statements_of = [](const std::string& table,
+                                const std::string& value) {
+    return std::vector<std::string>{
+        "INSERT INTO " + table + " VALUES (2, " + value + ");",
+        "INSERT INTO " + table + " SELECT 2, " + value + ";",
+        "INSERT INTO " + table +
+            " VALUES (1, 'a') ON CONFLICT (id) DO UPDATE "
+            "SET s = " +
+            value + ";",
+        "INSERT OR UPDATE INTO " + table + " (id, s) VALUES (1, " + value +
+            ");",
+        "MERGE INTO " + table +
+            " AS t USING (SELECT 1 AS id) AS q "
+            "ON t.id = q.id WHEN MATCHED THEN UPDATE SET s = " +
+            value + ";",
+        "MERGE INTO " + table +
+            " AS t USING (SELECT 2 AS id) AS q "
+            "ON t.id = q.id WHEN NOT MATCHED THEN INSERT (id, s) "
+            "VALUES (q.id, " +
+            value + ");",
+        "UPDATE " + table + " SET s = " + value + " WHERE id = 1;"};
+  };
+
+  for (const std::string& sql :
+       statements_of("bin", "COLLATE('A', 'und:ci')")) {
+    SCOPED_TRACE(sql);
+    TransactionContext ctx = Begin();
+    EXPECT_EQ(SqlStatus(ctx, database(), sql), Status::kConflicts);
+  }
+  for (const std::string& sql : statements_of("cis", "'A'")) {
+    SCOPED_TRACE(sql);
+    TransactionContext ctx = Begin();
+    EXPECT_EQ(SqlStatus(ctx, database(), sql), Status::kSuccess);
+    EXPECT_EQ(Scalar(RunSql(ctx, database(),
+                            "SELECT COUNT(*) FROM cis WHERE s <> 'a';")),
+              0);
+  }
+}
+
 }  // namespace tinylamb
