@@ -12609,6 +12609,103 @@ Alts ImplCteConsumer(const RuleArgs& a) {
   return {std::move(alt)};
 }
 
+// Matches `PipelineRunner::WireMultiConsumerFanout` (`pipeline_ir.cpp`):
+// unordered `UNION ALL` branches are marked `OnDemand` (`DeferUntilOpen`), and
+// `WireMultiConsumerFanout` refuses to promote an `OnDemand` branch into eager
+// 1-pass fanout when it feeds into a downstream blocking stage (such as
+// `SplitMultiDistinctAgg`'s outer `Aggregation`) or when any `Limit` is
+// present. In those shapes, `OocSharedCteSink` always materializes 1 full write
+// and each of the K consumers performs 1 full read (`SharedCteMaterialize`).
+bool IsSharedCteFanoutDisallowed(const Plan& root, const PlanBase* producer) {
+  if (!root || producer == nullptr) {
+    return false;
+  }
+  auto is_blocking = [](const PlanBase* node) noexcept -> bool {
+    switch (node->NodeKind()) {
+      case PlanKind::kAggregation: {
+        const auto* agg = static_cast<const AggregationPlan*>(node);
+        return agg->Strategy() == AggregationStrategy::kHash ||
+               agg->GroupKeys().empty();
+      }
+      case PlanKind::kWindow:
+      case PlanKind::kSort:
+      case PlanKind::kIncrementalSort:
+      case PlanKind::kTopN:
+      case PlanKind::kDistinct:
+      case PlanKind::kSortDistinct:
+      case PlanKind::kMergeJoin:
+      case PlanKind::kBandJoin:
+      case PlanKind::kFreeJoin:
+        return true;
+      case PlanKind::kProduct:
+        return static_cast<const ProductPlan*>(node)->RightIndex() == nullptr;
+      case PlanKind::kSetOperation: {
+        const auto* so = static_cast<const SetOperationPlan*>(node);
+        return so->Operation() != SetOperationKind::kUnionAll ||
+               !so->OrderKeys().empty();
+      }
+      default:
+        return false;
+    }
+  };
+  bool has_limit = false;
+  bool cte_in_union_all = false;
+  // State bits: 0 = under_blocking, 1 = in_union_all,
+  // 2 = in_union_all_under_blocking.
+  struct Frame {
+    const PlanBase* node{nullptr};
+    uint8_t state{0};
+  };
+  std::vector<Frame> stack{{root.get(), 0}};
+  std::unordered_map<const PlanBase*, uint8_t> seen_mask;
+  while (!stack.empty()) {
+    const Frame f = stack.back();
+    stack.pop_back();
+    if (f.node == nullptr) {
+      continue;
+    }
+    if (f.node->NodeKind() == PlanKind::kRelationRename) {
+      const auto* rn = static_cast<const RelationRenamePlan*>(f.node);
+      if (rn->IsSharedCte() && rn->GetSource().get() == producer) {
+        if ((f.state & 4U) != 0U) {
+          return true;
+        }
+        if ((f.state & 2U) != 0U) {
+          cte_in_union_all = true;
+        }
+        continue;
+      }
+    }
+    uint8_t next_state = f.state;
+    if (f.node->NodeKind() == PlanKind::kLimit ||
+        f.node->NodeKind() == PlanKind::kTopN) {
+      has_limit = true;
+    }
+    if (f.node->NodeKind() == PlanKind::kSetOperation) {
+      const auto* so = static_cast<const SetOperationPlan*>(f.node);
+      if (so->Operation() == SetOperationKind::kUnionAll &&
+          so->OrderKeys().empty()) {
+        next_state |= 2U;
+        if ((f.state & 1U) != 0U) {
+          next_state |= 4U;
+        }
+      }
+    }
+    if (is_blocking(f.node)) {
+      next_state |= 1U;
+    }
+    auto& mask = seen_mask[f.node];
+    if ((mask & next_state) == next_state && (mask & 8U) != 0U) {
+      continue;
+    }
+    mask |= static_cast<uint8_t>(next_state | 8U);
+    for (const PlanBase* kid : f.node->PlanChildren()) {
+      stack.push_back(Frame{kid, next_state});
+    }
+  }
+  return has_limit && cte_in_union_all;
+}
+
 Alts ImplCteAnchor(const RuleArgs& a) {
   if (a.ch.size() != 2 || !a.ch[1].plan) {
     return {};
@@ -12637,12 +12734,68 @@ Alts ImplCteAnchor(const RuleArgs& a) {
     return {std::move(alt)};
   }
   double write_cost = 0.0;
+  double base_read_cost = 0.0;
+  double prod_rows = std::isfinite(a.ch[0].estimated_rows)
+                         ? std::max(0.0, a.ch[0].estimated_rows)
+                         : 0.0;
   cost_model::PlanCost write_bd{};
   if (a.ctx.active_ctes != nullptr) {
     if (const auto it = a.ctx.active_ctes->find(a.le.cte_id);
         it != a.ctx.active_ctes->end()) {
       write_cost = it->second.spool_write_cost;
+      base_read_cost = it->second.spool_read_cost;
       write_bd = it->second.spool_write_bd;
+      if (std::isfinite(it->second.producer_rows) &&
+          it->second.producer_rows > 0.0) {
+        prod_rows = it->second.producer_rows;
+      }
+    }
+  }
+  double local_startup = write_cost;
+  if (IsSharedCteFanoutDisallowed(a.ch[1].plan, a.ch[0].plan.get()) &&
+      prod_rows > 0.0) {
+    // Charge full SharedCteMaterialize I/O (1 full write + K full reads,
+    // including per-stream spill I/O when exceeding the operator budget)
+    // minus the baseline fanout-optimistic spool write/read already priced.
+    const Schema& psc = a.ch[0].plan->GetSchema();
+    const size_t rbytes =
+        std::max<size_t>(16, c::EffectiveEstimatedRowBytes(a.ctx, psc, 16));
+    const double wf = std::sqrt(std::max(1.0, ToD(rbytes) / 128.0));
+    const size_t budget_bytes = c::EffectiveOperatorMemoryBudgetBytes(
+        a.ctx, c::DefaultPlannerOperatorMemoryBudgetBytes(
+                   a.ctx.concurrent_blocking_ops));
+    const double total_bytes = prod_rows * ToD(rbytes);
+    double per_stream_spill = 0.0;
+    if (budget_bytes > 0 && std::isfinite(total_bytes) &&
+        total_bytes > ToD(budget_bytes)) {
+      per_stream_spill = (total_bytes - ToD(budget_bytes)) *
+                         cost_model::kDefaultWeights.spill_byte_factor;
+    }
+    const double seq_stream =
+        prod_rows * cost_model::kDefaultWeights.seq_row_scan * wf;
+    const double mat_write_spill =
+        std::max(write_bd.spill_io, per_stream_spill);
+    const double mat_write_total = seq_stream + mat_write_spill;
+    const double mat_read_total = seq_stream + per_stream_spill;
+    const double extra_write = std::max(0.0, mat_write_total - write_cost);
+    const double extra_read_all =
+        ToD(uses) * std::max(0.0, mat_read_total - base_read_cost);
+    if (std::isfinite(extra_write) && std::isfinite(extra_read_all)) {
+      const double extra_write_spill = std::min(
+          extra_write, std::max(0.0, mat_write_spill - write_bd.spill_io));
+      const double extra_write_mem =
+          std::max(0.0, extra_write - extra_write_spill);
+      const double extra_read_spill =
+          std::min(extra_read_all, ToD(uses) * per_stream_spill);
+      const double extra_read_mem =
+          std::max(0.0, extra_read_all - extra_read_spill);
+      local_startup = write_cost + extra_write;
+      write_cost = local_startup + extra_read_all;
+      write_bd.startup = local_startup;
+      write_bd.total = write_cost;
+      write_bd.mem_bw += extra_write_mem;
+      write_bd.seq_io += extra_read_mem;
+      write_bd.spill_io += extra_write_spill + extra_read_spill;
     }
   }
   c::PlanAlternative alt;
@@ -12652,7 +12805,7 @@ Alts ImplCteAnchor(const RuleArgs& a) {
   alt.child_cost_override = a.ch[1].cost + a.ch[0].cost;
   alt.rule_name = "cte_anchor_shared";
   alt.cost_breakdown = write_bd;
-  alt.startup_cost = a.ch[0].cost + write_cost + a.ch[1].startup_cost;
+  alt.startup_cost = a.ch[0].cost + local_startup + a.ch[1].startup_cost;
   alt.has_startup_cost = true;
   return {std::move(alt)};
 }

@@ -12781,5 +12781,97 @@ TEST_F(ImplementationRulesTest,
   ASSERT_SUCCESS(tx.Abort());
 }
 
+TEST_F(ImplementationRulesTest,
+       CteAnchorChargesFullMaterializeIoWhenFanoutDisallowed) {
+  const Schema sc(
+      "t", {Column("k", ValueType::kInt64), Column("a", ValueType::kInt64)});
+  const Plan prod = std::make_shared<ValuesPlan>(sc, std::vector<Row>{});
+  auto make_consumer = [&]() -> Plan {
+    auto rn = std::make_shared<RelationRenamePlan>(prod, "c", "");
+    rn->SetSharedCte(true);
+    return rn;
+  };
+  auto make_union = [&](size_t k) -> Plan {
+    std::vector<Plan> branches;
+    branches.reserve(k);
+    for (size_t i = 0; i < k; ++i) {
+      branches.push_back(make_consumer());
+    }
+    return std::make_shared<SetOperationPlan>(std::move(branches),
+                                              SetOperationKind::kUnionAll);
+  };
+  auto wrap_agg = [&](Plan in) -> Plan {
+    AggregatePayload pl;
+    pl.group_keys = {
+        NamedExpression("k", ColumnValueExp(ColumnName("c", "k")))};
+    pl.aggregates = {NamedExpression(
+        "m",
+        AggregateExpressionExp(AggregationType::kMax,
+                               ColumnValueExp(ColumnName("c", "a")), false))};
+    return std::make_shared<HashAggregatePlan>(std::move(in), pl);
+  };
+
+  Memo memo;
+  const GroupId g_prod = memo.Build({"t"});
+  const GroupId g_body = memo.EnsureDerivedGroup({"t"}, "body");
+  const GroupId g_anchor = memo.EnsureDerivedGroup({"t"}, "anchor");
+  LogicalExpression le{.operation = LogicalOperator::kCteAnchor,
+                       .children = {g_prod, g_body},
+                       .cte_name = "$split_d_0",
+                       .cte_id = plan_ir::CteId{7}};
+
+  const double rows = 10000.0;
+  std::unordered_map<plan_ir::CteId, cascades::ActiveCteState> active;
+  active[plan_ir::CteId{7}] =
+      cascades::ActiveCteState{.producer_plan = prod,
+                               .producer_cost = 1000.0,
+                               .spool_write_cost = rows * 0.25,
+                               .spool_read_cost = rows * 0.125,
+                               .producer_rows = rows,
+                               .spool_write_bd = {.startup = rows * 0.25,
+                                                  .total = rows * 0.25,
+                                                  .cpu = rows * 0.05,
+                                                  .mem_bw = rows * 0.20}};
+  RuleContext rctx;
+  rctx.active_ctes = &active;
+  rctx.operator_memory_budget_bytes = size_t{64} << 20;
+
+  auto anchor_alt = [&](Plan body, size_t k) {
+    const BestPlan pbp{
+        .plan = prod, .cost = 1000.0, .estimated_rows = rows, .group = g_prod};
+    const BestPlan bbp{.plan = std::move(body),
+                       .cost = static_cast<double>(k) * rows * 0.125,
+                       .estimated_rows = 100.0,
+                       .group = g_body};
+    const auto alts = FindRule("cte").Apply(memo, g_anchor, le, {pbp, bbp},
+                                            PhysicalProperties{}, rctx);
+    EXPECT_EQ(alts.size(), 1U);
+    return alts[0];
+  };
+
+  // Root UNION ALL (fanout allowed) keeps baseline 0.25 * rows write cost.
+  const auto root_u2 = anchor_alt(make_union(2), 2);
+  EXPECT_DOUBLE_EQ(root_u2.local_cost, rows * 0.25);
+
+  // UNION ALL beneath blocking HashAggregate (SplitMultiDistinctAgg shape)
+  // charges 1 write + K reads total (across anchor + K consumers).
+  const auto blocked_u2 = anchor_alt(wrap_agg(make_union(2)), 2);
+  const auto blocked_u3 = anchor_alt(wrap_agg(make_union(3)), 3);
+  EXPECT_GT(blocked_u2.local_cost, root_u2.local_cost);
+  EXPECT_DOUBLE_EQ(blocked_u2.local_cost + 2.0 * rows * 0.125, 3.0 * rows);
+  EXPECT_DOUBLE_EQ(blocked_u3.local_cost + 3.0 * rows * 0.125, 4.0 * rows);
+  EXPECT_DOUBLE_EQ(
+      blocked_u2.cost_breakdown.cpu + blocked_u2.cost_breakdown.mem_bw +
+          blocked_u2.cost_breakdown.seq_io + blocked_u2.cost_breakdown.spill_io,
+      blocked_u2.local_cost);
+
+  // Under a tight memory budget, per-stream spill I/O is charged for 1 write +
+  // K reads.
+  rctx.operator_memory_budget_bytes = size_t{64} << 10;
+  const auto spilled_u2 = anchor_alt(wrap_agg(make_union(2)), 2);
+  EXPECT_GT(spilled_u2.cost_breakdown.spill_io, 0.0);
+  EXPECT_GT(spilled_u2.local_cost, blocked_u2.local_cost);
+}
+
 }  // namespace
 }  // namespace tinylamb
