@@ -1847,7 +1847,7 @@ entry:
       c["obj_files_parsed"] = 1
       c["totals"]["vpcompress"] = 1
     me_ok = {"total": 0, "unjustified": 0}
-    f_jt, n_jt = jg.evaluate_gate(
+    f_jt, _ = jg.evaluate_gate(
         "G5", {"jit_test": c_jt}, me_ok, allow_missing_stats=True)
     f_sql, _ = jg.evaluate_gate(
         "G5", {"sql": c_sql}, me_ok, allow_missing_stats=True)
@@ -1857,10 +1857,10 @@ entry:
         c_sql["dead_empty_loop_fns"],
         ["tinylamb_scalar_stage-7:tinylamb_scalar_stage_gen"],
     )
-    self.assertFalse(any("dead_empty_loops" in e for e in f_jt))
     self.assertTrue(any(
-        "fns=[tinylamb_scalar_stage-7:tinylamb_scalar_stage_gen]" in n
-        for n in n_jt
+        "dead_empty_loops=1" in e
+        and "fns=[tinylamb_scalar_stage-7:tinylamb_scalar_stage_gen]" in e
+        for e in f_jt
     ))
     self.assertTrue(any(
         "dead_empty_loops=1" in e

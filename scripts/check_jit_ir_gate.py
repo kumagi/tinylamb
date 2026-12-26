@@ -303,10 +303,10 @@ DEFAULT_MAX_COMPILE_MS_BY_KIND: dict[str, float] = {
 DEFAULT_MAX_COMPILE_MS_JIT_TEST_OVERRIDES: dict[str, float] = {
     "scalar_stage": 65.0,
 }
-# Pre-existing unswitched constant-false `scalar_stage_gen` loop in `jit_test`
-# (Tier A omits loop-deletion; Wave 4 also had 3 COUNT(*)/soa_cnt dead loops
-# fixed in Wave 5 P0-2). SQL corpora require strictly 0 across all kinds.
-JIT_TEST_PREEXISTING_DEAD_SCALAR_LOOPS = 1
+# Ratcheted to 0 after Wave 7 Phase 7.1 fixed the last constant-false
+# `scalar_stage_gen` loop in `jit_test` (`dead_loops 1 -> 0`; Wave 5 P0-2 fixed
+# the earlier 3 COUNT(*)/soa_cnt loops). All corpora require strictly 0.
+JIT_TEST_PREEXISTING_DEAD_SCALAR_LOOPS = 0
 # Pre-existing non-NUMERIC string-handle `ptrtoint` sites in `jit_test`
 # (`TinylambConcat3/N`, `TinylambFixedBuiltin`, `TinylambTextResult`,
 # `TinylambLiteralSlice`, `TinylambMemcmp`) exposed when excluding `target
