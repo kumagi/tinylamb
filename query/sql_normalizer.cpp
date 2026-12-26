@@ -889,6 +889,44 @@ bool FlattenGroupedDerivedJoinCore(Stmt* outer) {
 }
 
 namespace {
+// The AST visitor wraps a lone `t.*` in __value_table_value; only an explicit
+// list of named columns may replace it.
+Expr UnwrapStarItem(const Expr& e) {
+  if (e && e->Type() == TT::kFunctionCallExp) {
+    const auto& call = e->AsFunctionCallExpression();
+    if (call.FuncName() == "__value_table_value" && call.Args().size() == 1 &&
+        IsStarColumn(call.Args()[0])) {
+      return call.Args()[0];
+    }
+  }
+  return e;
+}
+// Replaces `*` / `alias.*` over a lone derived source by its output columns.
+optional<vector<NE>> ExpandDerivedStars(const vector<NE>& list,
+                                        const Str& alias,
+                                        const vector<NE>& outputs) {
+  vector<NE> out;
+  for (const auto& item : list) {
+    const Expr star = UnwrapStarItem(item.expression);
+    if (!IsStarColumn(star)) {
+      out.push_back(item);
+      continue;
+    }
+    if (item.star_modifiers ||
+        (!Col(star).schema.empty() && !IdEq(Col(star).schema, alias))) {
+      return nullopt;
+    }
+    for (const auto& output : outputs) {
+      const Str name = OutName(output);
+      if (name.empty()) {
+        return nullopt;
+      }
+      out.emplace_back(name, ColExp(alias, name));
+    }
+  }
+  return out;
+}
+
 bool FlattenOneDerivedSource(Stmt* outer, size_t index, Txn& ctx) {
   auto sources = outer->Sources();
   if (index >= sources.size()) {
@@ -899,12 +937,17 @@ bool FlattenOneDerivedSource(Stmt* outer, size_t index, Txn& ctx) {
   if (!inner || d.alias.empty() || !IsPlainDerivedSlot(d) ||
       d.join_type == JT::kFull || !outer->GroupBy().empty() ||
       outer->Having() || rd::HasWindowFunctions(*outer) ||
-      rg::any_of(outer->SelectList(),
-                 [](const NE& i) {
-                   return rd::ContainsAggregate(i.expression) ||
-                          ContainsStar(i.expression);
-                 }) ||
+      rg::any_of(
+          outer->SelectList(),
+          [](const NE& i) { return rd::ContainsAggregate(i.expression); }) ||
       rg::any_of(sources, [](const Src& s) { return s.is_lateral; })) {
+    return false;
+  }
+  const bool outer_star = rg::any_of(outer->SelectList(), [](const NE& i) {
+    return ContainsStar(i.expression);
+  });
+  if (outer_star &&
+      (sources.size() != 1 || outer->AsStruct() || inner->AsStruct())) {
     return false;
   }
   const bool two = sources.size() == 2;
@@ -952,6 +995,21 @@ bool FlattenOneDerivedSource(Stmt* outer, size_t index, Txn& ctx) {
                                             base.table, base_schema, false);
   if (!inner_items) {
     return false;
+  }
+  if (outer_star) {
+    auto items = ExpandDerivedStars(outer->SelectList(), dalias, *inner_items);
+    if (!items || rg::any_of(*items, [](const NE& i) {
+          return ContainsStar(i.expression);
+        })) {
+      return false;
+    }
+    Stmt expanded(*outer);
+    expanded.SetSelectList(std::move(*items));
+    if (!FlattenOneDerivedSource(&expanded, index, ctx)) {
+      return false;
+    }
+    *outer = std::move(expanded);
+    return true;
   }
   auto rebind_inner = [&](const Expr& expr) {
     return TryMapExpression(

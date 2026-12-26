@@ -283,6 +283,69 @@ TEST_F(SelectRewritesTest, FlattenDerivedSourcesInlinesSimpleSubquery) {
   EXPECT_EQ(stmt->Sources()[0].table, "items");
 }
 
+TEST_F(SelectRewritesTest, FlattenDerivedSourcesExpandsOuterStar) {
+  for (const char* sql : {
+           "SELECT * FROM (SELECT id, price * 2 AS p FROM items) AS d "
+           "WHERE p >= 400 ORDER BY 1",
+           "SELECT d.* FROM (SELECT id, price * 2 AS p FROM items) AS d "
+           "WHERE d.p >= 400 ORDER BY id",
+           "WITH d AS (SELECT id, price * 2 AS p FROM items) "
+           "SELECT * FROM d WHERE p >= 400 ORDER BY id",
+       }) {
+    SCOPED_TRACE(sql);
+    auto stmt = ParseSelect(sql);
+    ASSERT_NE(stmt, nullptr);
+    (void)InlineSingleUseCtes(stmt.get());
+
+    const bool flattened = FlattenDerivedSources(stmt.get(), *ctx_);
+    auto res = engine_->Execute(*ctx_, sql);
+
+    EXPECT_TRUE(flattened);
+    EXPECT_EQ(stmt->Sources()[0].table, "items");
+    ASSERT_EQ(stmt->SelectList().size(), 2U);
+    EXPECT_EQ(stmt->SelectList()[0].name, "id");
+    EXPECT_EQ(stmt->SelectList()[1].name, "p");
+    ASSERT_TRUE(res.HasValue()) << engine_->LastError();
+    EXPECT_EQ(res.Value().Collect(),
+              (std::vector<Row>{Row({Value(2), Value(400)}),
+                                Row({Value(3), Value(600)})}));
+  }
+}
+
+TEST_F(SelectRewritesTest, FlattenDerivedSourcesExpandsNestedStars) {
+  auto stmt = ParseSelect(
+      "SELECT * FROM (SELECT * FROM items WHERE price > 100) AS d "
+      "WHERE d.id < 3");
+  ASSERT_NE(stmt, nullptr);
+
+  EXPECT_TRUE(FlattenDerivedSources(stmt.get(), *ctx_));
+
+  EXPECT_EQ(stmt->Sources()[0].table, "items");
+  EXPECT_EQ(stmt->SelectList().size(), 4U);
+}
+
+TEST_F(SelectRewritesTest, FlattenDerivedSourcesKeepsUnsupportedOuterStars) {
+  // Refusal must leave the statement untouched, including its star items.
+  for (const char* sql : {
+           "SELECT * FROM (SELECT id, price FROM items) AS d, items AS i",
+           "SELECT * EXCEPT (price) FROM (SELECT id, price FROM items) AS d",
+           "SELECT AS STRUCT * FROM (SELECT id, price FROM items) AS d",
+           "SELECT * FROM (SELECT id, price AS id FROM items) AS d",
+           "SELECT * FROM (SELECT id, price + 1 FROM items) AS d",
+           "SELECT * FROM (SELECT id, price FROM items LIMIT 1) AS d "
+           "WHERE id = 3",
+       }) {
+    SCOPED_TRACE(sql);
+    auto stmt = ParseSelect(sql);
+    ASSERT_NE(stmt, nullptr);
+
+    EXPECT_FALSE(FlattenDerivedSources(stmt.get(), *ctx_));
+
+    EXPECT_NE(stmt->Sources()[0].query, nullptr);
+    EXPECT_TRUE(select_rewrite_detail::SelectListHasStarOrModifiers(*stmt));
+  }
+}
+
 TEST_F(SelectRewritesTest,
        FlattenDerivedSourcesSkipsQueryExpressionOuterReferences) {
   // A kQueryExp is opaque to ExpressionChildren: a `d.col` reference inside

@@ -299,8 +299,9 @@ TEST_F(ExecutorTest, RelationalExplainResultOnlyAndDerivedAlias) {
   EXPECT_NE(result_only.find("Estimated rows: rows~1"), std::string::npos)
       << result_only;
 
+  // LIMIT keeps the derived table from being flattened into its base scan.
   const std::string aliased = RelationalExplain(
-      *rs_, "SELECT * FROM (SELECT * FROM SampleTable) AS d;");
+      *rs_, "SELECT * FROM (SELECT * FROM SampleTable LIMIT 4) AS d;");
 
   EXPECT_NE(aliased.find("Rename: d"), std::string::npos) << aliased;
   EXPECT_EQ(aliased.find("SubqueryScan"), std::string::npos) << aliased;
