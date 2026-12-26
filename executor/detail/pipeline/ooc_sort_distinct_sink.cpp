@@ -1324,6 +1324,8 @@ Status OocSortSink::Init(PipelineContext* ctx, size_t worker_count) {
   direct_slots_.assign(keys_.size(), std::nullopt);
   computed_key_indices_.clear();
   input_rows_ = output_rows_ = 0;
+  direct_input_rows_ = direct_output_rows_ = 0;
+  l16_direct_groups_ = 0;
   spilled_ = combined_ = finalized_ = false;
   worker_count_ = std::max<size_t>(1, worker_count);
   next_seq_.store(0, std::memory_order_relaxed);

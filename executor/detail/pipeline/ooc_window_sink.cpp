@@ -7581,6 +7581,7 @@ struct OocWindowSink::RankingTopKState {
     StringArena fresh;
     size_t fresh_bytes = 0;
     StringArena::AppendCursor cur;
+    std::vector<std::pair<StringSlice*, StringSlice>> updates;
     auto copy_heap = [&](PartHeap& ph) {
       for (const Entry& e : ph.rows) {
         const uint32_t s = e.col_slot;
@@ -7593,24 +7594,29 @@ struct OocWindowSink::RankingTopKState {
           const std::string_view sv = cb.slices[s].View();
           fresh_bytes = SaturatingAddSize(fresh_bytes, cur.Consume(sv.size()));
           const char* ptr = fresh.Store(sv);
-          cb.slices[s] =
-              StringSlice::MakePointer(ptr, static_cast<uint32_t>(sv.size()));
+          updates.emplace_back(
+              &cb.slices[s],
+              StringSlice::MakePointer(ptr, static_cast<uint32_t>(sv.size())));
         }
       }
     };
-    if (unpartitioned) {
-      copy_heap(global_heap);
-    } else {
-      for (auto& ph : part_heaps) copy_heap(ph);
-    }
+    const Status st = RunAllocSafe(
+        [&] {
+          if (unpartitioned) {
+            copy_heap(global_heap);
+          } else {
+            for (auto& ph : part_heaps) copy_heap(ph);
+          }
+        },
+        "ranking topk arena compact failed");
+    if (!st.ok() || fresh_bytes >= store.arena_charged_bytes) return;
+    for (const auto& [dst, slice] : updates) *dst = slice;
     const size_t old_bytes = store.arena_charged_bytes;
     store.str_arena = std::move(fresh);
     store.arena_charged_bytes = fresh_bytes;
-    if (old_bytes > fresh_bytes) {
-      const size_t freed = old_bytes - fresh_bytes;
-      *buffered_bytes = *buffered_bytes > freed ? (*buffered_bytes - freed) : 0;
-      if (cache->has_value()) (*cache)->Release(freed);
-    }
+    const size_t freed = old_bytes - fresh_bytes;
+    *buffered_bytes = *buffered_bytes > freed ? (*buffered_bytes - freed) : 0;
+    if (cache->has_value()) (*cache)->Release(freed);
   }
 
   void StampFastKey0FromSlot(Entry* e) const noexcept {

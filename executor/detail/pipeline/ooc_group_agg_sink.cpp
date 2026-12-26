@@ -9135,8 +9135,8 @@ bool CanFeedDirectTopN(const OocSortSink& topn, const Schema& output_schema,
           at != AT::kMin && at != AT::kMax) {
         return false;
       }
-      if (vt == VT::kInt64 && sc.IsUnsigned() && at != AT::kCount &&
-          at != AT::kSum && at != AT::kMin && at != AT::kMax) {
+      const PartialAggMode pm = agg->GetPartialMode();
+      if (pm == PartialAggMode::kPartial || pm == PartialAggMode::kCombine) {
         return false;
       }
       if (vt != VT::kInt64 && vt != VT::kDate && vt != VT::kTime &&
@@ -18630,6 +18630,10 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                 } else {
                   ++r16_pruned_groups_;
                 }
+              }
+              if (having_bounds_exact && !saw_unexpected &&
+                  output_limit_.has_value() && kept.size() > *output_limit_) {
+                kept.resize(*output_limit_);
               }
               RETURN_IF_FAIL(compact_->FinishGidsToChunks(
                   ctx, kept, aggregates_, output_schema_, &out_chunks,

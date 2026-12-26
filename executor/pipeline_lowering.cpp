@@ -3572,6 +3572,15 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
                 !agg->OutputLimit().has_value() &&
                 agg->OutputSchema().ColumnCount() ==
                     out->schema.ColumnCount() &&
+                [&] {
+                  for (size_t i = 0; i < out->schema.ColumnCount(); ++i) {
+                    if (agg->OutputSchema().GetColumn(i).Name() !=
+                        out->schema.GetColumn(i).Name()) {
+                      return false;
+                    }
+                  }
+                  return true;
+                }() &&
                 !ContainsVolatileCall(ins.predicate) &&
                 SafeToReduceEvaluationCountWithSchema(ins.predicate,
                                                       agg->OutputSchema())) {

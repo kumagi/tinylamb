@@ -6742,6 +6742,42 @@ TEST(PipelineP3bTest, GroupAggR16HavingPruneAndOverflowPreservation) {
     EXPECT_NE(dumped.str().find("r16_pruned_groups=98"), std::string::npos);
   }
 
+  // (a2) Exact R16 HAVING prune must still honor output_limit_.
+  {
+    QueryMemoryCoordinator coord(nullptr);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          coord.AcquireGrant(size_t{4} << 20));
+    PipelineContext ctx(nullptr, std::move(grant), 1);
+    OocGroupAggSink sink(in_schema, {ColumnValueExp("k")},
+                         std::vector<Expression>{cnt_expr, sum_expr},
+                         out_schema);
+    sink.SetHavingPredicate(BinaryExpressionExp(
+        ColumnValueExp("cnt"), BinaryOperation::kGreaterThan,
+        ConstantValueExp(Value(int64_t{5}))));
+    sink.SetOutputLimit(2);
+    ASSERT_SUCCESS(sink.Init(&ctx, 1));
+    DataChunk chunk(in_schema, 256);
+    for (int64_t g = 0; g < 100; ++g) {
+      const int reps = (g < 5) ? 8 : 2;
+      for (int r = 0; r < reps; ++r) {
+        chunk.Append(Row({Value(g), Value(int64_t{10})}));
+      }
+    }
+    ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, chunk));
+    ASSERT_SUCCESS(sink.Combine(&ctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                          sink.Finalize(&ctx));
+    ASSERT_SUCCESS(src->Open(&ctx));
+    size_t rows = 0;
+    DataChunk out;
+    for (;;) {
+      ASSIGN_OR_ASSERT_FAIL(bool, more, TestNextChunk(*src, &ctx, &out, 64));
+      if (!more) break;
+      rows += out.Size();
+    }
+    EXPECT_EQ(rows, 2U);
+  }
+
   // (b) SUM overflow in a group pruned by HAVING must still surface
   // kIsInfinity.
   {
