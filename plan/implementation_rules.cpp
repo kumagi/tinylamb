@@ -9787,6 +9787,22 @@ L12Upstream FindL12CoPartitionedUpstream(const Plan& input,
                                          bool allow_agg = true,
                                          bool require_exact_agg_keys = false);
 
+double EstimateL12WorkingSetBytes(const L12Upstream& up, const RC& ctx,
+                                  double state_rows, size_t row_bytes);
+
+struct HashAggJoinFusionInfo {
+  bool all_build_cols{false};
+  bool group_join_fuse{false};
+  bool group_join_fuse_shape{false};
+  bool surrogate_dim{false};
+  bool multi_or_var{false};
+  double build_rows{0.0};
+};
+
+HashAggJoinFusionInfo ClassifyHashAggJoinFusion(
+    const Plan& in, const Exprs& gkeys, const Schema& csc, const Memo* memo,
+    GroupId join_gid, double rows, bool require_in_memory_mode = true);
+
 // Matches `BuildDistinctGroupAggKeys` (`ooc_sort_distinct_sink.cpp`): R17
 // delegates plain unordered `OocDistinctSink` (<= 16 unique-named scalar
 // non-vector uncollated columns) onto `OocGroupAggSink`'s `CompactState`.
@@ -9922,9 +9938,21 @@ bool IsTopNChildL16DirectEligible(const Plan& child,
     const L12Upstream up = FindL12CoPartitionedUpstream(
         agg->Child(), gkeys, in_sc, /*allow_join=*/true, /*allow_agg=*/true,
         /*require_exact_agg_keys=*/true);
-    if (up.agg != nullptr ||
-        (up.join != nullptr && up.join->LeftKeys().size() == ng)) {
+    if (up.agg != nullptr) {
       return false;
+    }
+    if (up.join != nullptr) {
+      const HashAggJoinFusionInfo fi = ClassifyHashAggJoinFusion(
+          agg->Child(), gkeys, in_sc, nullptr, c::kInvalidGroup,
+          ToD(agg->Child()->EmitRowCount()), /*require_in_memory_mode=*/true);
+      const bool fused = fi.group_join_fuse || fi.surrogate_dim;
+      const double est_ws =
+          EstimateL12WorkingSetBytes(up, ctx, in_rows, agg_rb);
+      const bool l12_constrained =
+          agg_budget > 0 && std::isfinite(est_ws) && est_ws > ToD(agg_budget);
+      if (!fused && l12_constrained) {
+        return false;
+      }
     }
     return true;
   }
@@ -9964,9 +9992,16 @@ bool IsTopNChildL16DirectEligible(const Plan& child,
         dist->Child(), all_cols, dist->Child()->GetSchema(),
         /*allow_join=*/true, /*allow_agg=*/true,
         /*require_exact_agg_keys=*/true);
-    if (up.agg != nullptr ||
-        (up.join != nullptr && up.join->LeftKeys().size() == ncols)) {
+    if (up.agg != nullptr) {
       return false;
+    }
+    if (up.join != nullptr) {
+      const double est_ws =
+          EstimateL12WorkingSetBytes(up, ctx, in_rows, compact_rb);
+      if (dm.memory_budget_bytes > 0 && std::isfinite(est_ws) &&
+          est_ws > ToD(dm.memory_budget_bytes)) {
+        return false;
+      }
     }
     return true;
   }
@@ -10370,12 +10405,10 @@ size_t EstimateL12RowBytes(const Schema& sc, const TableStatistics& st,
   return c::EffectiveEstimatedRowBytes(ctx, sc, floor_bytes);
 }
 
-void ApplyL12CoPartitionDiscount(const L12Upstream& up, const RC& ctx,
-                                 double state_rows, size_t budget_bytes,
-                                 size_t row_bytes, double* cpu, double* spill) {
+double EstimateL12WorkingSetBytes(const L12Upstream& up, const RC& ctx,
+                                  double state_rows, size_t row_bytes) {
   const double down_ws =
       std::max(0.0, state_rows) * ToD(std::max<size_t>(1, row_bytes));
-  double est_ws = 0.0;
   if (up.join != nullptr) {
     const ProductPlan& pp = *up.join;
     const Plan& build_plan = pp.BuildLeft() ? pp.Left() : pp.Right();
@@ -10384,17 +10417,27 @@ void ApplyL12CoPartitionDiscount(const L12Upstream& up, const RC& ctx,
     const double probe_rows = ToD(probe_plan->EmitRowCount());
     const double build_rb = ToD(EstimateL12RowBytes(
         build_plan->GetSchema(), build_plan->GetStats(), ctx, 64));
-    est_ws = (build_rows * build_rb) + std::max(down_ws, probe_rows * 32.0);
-  } else if (up.agg != nullptr) {
+    return (build_rows * build_rb) + std::max(down_ws, probe_rows * 32.0);
+  }
+  if (up.agg != nullptr) {
     const AggregationPlan& agg = *up.agg;
     const double up_rows = std::max(0.0, ToD(agg.EmitRowCount()));
     const size_t up_rb = std::max<size_t>(
         agg.Memory().estimated_row_bytes,
         EstimateL12RowBytes(agg.GetSchema(), agg.GetStats(), ctx, 64));
-    est_ws = (up_rows * ToD(up_rb)) + down_ws;
-  } else {
+    return (up_rows * ToD(up_rb)) + down_ws;
+  }
+  return 0.0;
+}
+
+void ApplyL12CoPartitionDiscount(const L12Upstream& up, const RC& ctx,
+                                 double state_rows, size_t budget_bytes,
+                                 size_t row_bytes, double* cpu, double* spill) {
+  if (!up.Valid()) {
     return;
   }
+  const double est_ws =
+      EstimateL12WorkingSetBytes(up, ctx, state_rows, row_bytes);
   // Match `PipelineRunner::AutoWirePartitionChains`: activate only when the
   // operator/chain working set exceeds its memory budget (or spills), never
   // merely because a join node carries `HashJoinMode::kHybrid` under an ample
@@ -10847,6 +10890,130 @@ Alts ImplProjection(const RuleArgs& a) {
   alt.cost_breakdown = {.total = cost, .cpu = cost};
   return {std::move(alt)};
 }
+HashAggJoinFusionInfo ClassifyHashAggJoinFusion(
+    const Plan& in, const Exprs& gkeys, const Schema& csc, const Memo* memo,
+    GroupId join_gid, double rows, bool require_in_memory_mode) {
+  HashAggJoinFusionInfo info;
+  if (!in || gkeys.empty()) {
+    return info;
+  }
+  const PlanBase* unwrapped = in.get();
+  while (unwrapped != nullptr &&
+         unwrapped->NodeKind() == PlanKind::kRelationRename) {
+    const auto* rn = static_cast<const RelationRenamePlan*>(unwrapped);
+    unwrapped = rn->IsSharedCte() ? nullptr : rn->GetSource().get();
+  }
+  if (unwrapped == nullptr || unwrapped->NodeKind() != PlanKind::kProduct) {
+    return info;
+  }
+  const auto* pp = static_cast<const ProductPlan*>(unwrapped);
+  const JK jk = pp->Kind();
+  const bool join_kind_ok = jk == JK::kInner || jk == JK::kLeftOuter ||
+                            jk == JK::kRightOuter || jk == JK::kFullOuter;
+  if (!join_kind_ok || pp->RightIndex() != nullptr || pp->LeftKeys().empty() ||
+      pp->PrefersBatchNestedLoop() ||
+      (require_in_memory_mode &&
+       (pp->PrefersSemiReduction() ||
+        pp->GetHashJoinMode() == HashJoinMode::kHybrid)) ||
+      pp->Left() == nullptr || pp->Right() == nullptr) {
+    return info;
+  }
+  const bool bl = pp->BuildLeft();
+  const Plan& build_plan = bl ? pp->Left() : pp->Right();
+  const Plan& probe_plan = bl ? pp->Right() : pp->Left();
+  const Schema& bsc = build_plan->GetSchema();
+  const Schema& psc = probe_plan->GetSchema();
+  bool has_var_width = false;
+  std::vector<slot_t> gkey_bslots;
+  gkey_bslots.reserve(gkeys.size());
+  for (const Expr& k : gkeys) {
+    if (!IsCol(k)) {
+      return info;
+    }
+    const int boff = bsc.Offset(AsCol(k));
+    if (boff < 0) {
+      return info;
+    }
+    const Column& cdef = bsc.GetColumn(ToSz(boff));
+    const VT vt = cdef.Type();
+    if (vt == VT::kArray || vt == VT::kStruct) {
+      return info;
+    }
+    if (CollationOfExpression(k, csc) != CollationOf(cdef.GetCollation())) {
+      return info;
+    }
+    if (vt == VT::kVarChar || vt == VT::kBytes) {
+      has_var_width = true;
+    }
+    gkey_bslots.push_back(ToSlot(boff));
+  }
+  info.all_build_cols = true;
+  info.multi_or_var = gkeys.size() > 1 || has_var_width;
+  info.build_rows = ToD(build_plan->EmitRowCount());
+  const Cols& bkeys = bl ? pp->LeftKeys() : pp->RightKeys();
+  const Cols& pkeys = bl ? pp->RightKeys() : pp->LeftKeys();
+  bool fuse_shape = !pp->PrefersSemiReduction() && !pp->ResidualNote() &&
+                    !rg::any_of(pp->KeyNullSafe(), std::identity{}) &&
+                    !bkeys.empty() && bkeys.size() == pkeys.size() &&
+                    gkeys.size() == bkeys.size();
+  if (fuse_shape) {
+    std::vector<uint8_t> matched(bkeys.size(), 0);
+    for (size_t gi = 0; gi < gkey_bslots.size(); ++gi) {
+      const slot_t bslot = gkey_bslots[gi];
+      size_t ki = 0;
+      for (; ki < bkeys.size(); ++ki) {
+        if (bsc.Offset(bkeys[ki]) == static_cast<int>(bslot)) {
+          break;
+        }
+      }
+      if (ki == bkeys.size() || matched[ki] != 0) {
+        fuse_shape = false;
+        break;
+      }
+      const int poff = psc.Offset(pkeys[ki]);
+      if (poff < 0 || CollationOf(psc.GetColumn(ToSz(poff)).GetCollation()) !=
+                          CollationOf(bsc.GetColumn(bslot).GetCollation())) {
+        fuse_shape = false;
+        break;
+      }
+      matched[ki] = 1;
+    }
+  }
+  info.group_join_fuse_shape = fuse_shape;
+  if (fuse_shape) {
+    GroupId build_gid = c::kInvalidGroup;
+    if (memo != nullptr && join_gid < memo->GroupCount()) {
+      for (const LE& je : memo->Get(join_gid).expressions) {
+        if ((je.operation == LO::kJoin || je.operation == LO::kOuterJoin) &&
+            je.children.size() == 2) {
+          const GroupId cand_gid = memo->FindGroup(je.children[bl ? 0 : 1]);
+          if (cand_gid < memo->GroupCount() &&
+              memo->Get(cand_gid).logical_properties.IsUniqueOn([&] {
+                StrSet ks;
+                for (const CN& bk : bkeys) {
+                  ks.insert(bk.ToString());
+                  if (const int off = bsc.Offset(bk); off >= 0) {
+                    ks.insert(bsc.GetColumn(ToSz(off)).Name().ToString());
+                  }
+                }
+                return ks;
+              }())) {
+            build_gid = cand_gid;
+            break;
+          }
+        }
+      }
+    }
+    const BP build_bp{.plan = build_plan, .group = build_gid};
+    info.group_join_fuse = IsSideUniqueOnKeys(build_bp, bkeys, nullptr, memo);
+  }
+  if (!info.group_join_fuse && !pp->PrefersSemiReduction() &&
+      info.build_rows >= 1.0 && info.build_rows < rows) {
+    info.surrogate_dim = true;
+  }
+  return info;
+}
+
 Alts ImplAggregation(const RuleArgs& a) {
   if (a.req.require_row_position) {
     return {};
@@ -11015,142 +11182,22 @@ Alts ImplAggregation(const RuleArgs& a) {
   bool used_group_join_or_sd = false;
   if (!gkeys.empty() && !has_distinct_agg && !has_noncompact_agg &&
       !has_noncompact_partial_mode) {
-    const PlanBase* unwrapped = in.get();
-    while (unwrapped != nullptr &&
-           unwrapped->NodeKind() == PlanKind::kRelationRename) {
-      const auto* rn = static_cast<const RelationRenamePlan*>(unwrapped);
-      unwrapped = rn->IsSharedCte() ? nullptr : rn->GetSource().get();
-    }
-    if (unwrapped != nullptr && unwrapped->NodeKind() == PlanKind::kProduct) {
-      const auto* pp = static_cast<const ProductPlan*>(unwrapped);
-      const JK jk = pp->Kind();
-      const bool join_kind_ok = jk == JK::kInner || jk == JK::kLeftOuter ||
-                                jk == JK::kRightOuter || jk == JK::kFullOuter;
-      if (join_kind_ok && pp->RightIndex() == nullptr &&
-          !pp->LeftKeys().empty() && !pp->PrefersBatchNestedLoop() &&
-          !pp->PrefersSemiReduction() &&
-          pp->GetHashJoinMode() != HashJoinMode::kHybrid &&
-          pp->Left() != nullptr && pp->Right() != nullptr) {
-        const bool bl = pp->BuildLeft();
-        const Plan& build_plan = bl ? pp->Left() : pp->Right();
-        const Plan& probe_plan = bl ? pp->Right() : pp->Left();
-        const Schema& bsc = build_plan->GetSchema();
-        const Schema& psc = probe_plan->GetSchema();
-        bool all_build_cols = true;
-        bool has_var_width = false;
-        std::vector<slot_t> gkey_bslots;
-        gkey_bslots.reserve(gkeys.size());
-        for (const Expr& k : gkeys) {
-          if (!IsCol(k)) {
-            all_build_cols = false;
-            break;
-          }
-          const int boff = bsc.Offset(AsCol(k));
-          if (boff < 0) {
-            all_build_cols = false;
-            break;
-          }
-          const Column& cdef = bsc.GetColumn(ToSz(boff));
-          const VT vt = cdef.Type();
-          if (vt == VT::kArray || vt == VT::kStruct) {
-            all_build_cols = false;
-            break;
-          }
-          if (CollationOfExpression(k, csc) !=
-              CollationOf(cdef.GetCollation())) {
-            all_build_cols = false;
-            break;
-          }
-          if (vt == VT::kVarChar || vt == VT::kBytes) {
-            has_var_width = true;
-          }
-          gkey_bslots.push_back(ToSlot(boff));
-        }
-        if (all_build_cols) {
-          const Cols& bkeys = bl ? pp->LeftKeys() : pp->RightKeys();
-          const Cols& pkeys = bl ? pp->RightKeys() : pp->LeftKeys();
-          bool group_join_fuse =
-              !pp->ResidualNote() &&
-              !rg::any_of(pp->KeyNullSafe(), std::identity{}) &&
-              !bkeys.empty() && bkeys.size() == pkeys.size() &&
-              gkeys.size() == bkeys.size();
-          if (group_join_fuse) {
-            std::vector<uint8_t> matched(bkeys.size(), 0);
-            for (size_t gi = 0; gi < gkey_bslots.size(); ++gi) {
-              const slot_t bslot = gkey_bslots[gi];
-              size_t ki = 0;
-              for (; ki < bkeys.size(); ++ki) {
-                if (bsc.Offset(bkeys[ki]) == static_cast<int>(bslot)) {
-                  break;
-                }
-              }
-              if (ki == bkeys.size() || matched[ki] != 0) {
-                group_join_fuse = false;
-                break;
-              }
-              const int poff = psc.Offset(pkeys[ki]);
-              if (poff < 0 ||
-                  CollationOf(psc.GetColumn(ToSz(poff)).GetCollation()) !=
-                      CollationOf(bsc.GetColumn(bslot).GetCollation())) {
-                group_join_fuse = false;
-                break;
-              }
-              matched[ki] = 1;
-            }
-            if (group_join_fuse) {
-              GroupId build_gid = c::kInvalidGroup;
-              const GroupId join_gid = ResolveChildGroup(a.m, ch, a.le, 0);
-              if (join_gid < a.m.GroupCount()) {
-                for (const LE& je : a.m.Get(join_gid).expressions) {
-                  if ((je.operation == LO::kJoin ||
-                       je.operation == LO::kOuterJoin) &&
-                      je.children.size() == 2) {
-                    const GroupId cand_gid =
-                        a.m.FindGroup(je.children[bl ? 0 : 1]);
-                    if (cand_gid < a.m.GroupCount() &&
-                        a.m.Get(cand_gid).logical_properties.IsUniqueOn([&] {
-                          StrSet ks;
-                          for (const CN& bk : bkeys) {
-                            ks.insert(bk.ToString());
-                            if (const int off = bsc.Offset(bk); off >= 0) {
-                              ks.insert(
-                                  bsc.GetColumn(ToSz(off)).Name().ToString());
-                            }
-                          }
-                          return ks;
-                        }())) {
-                      build_gid = cand_gid;
-                      break;
-                    }
-                  }
-                }
-              }
-              const BP build_bp{.plan = build_plan, .group = build_gid};
-              const bool build_unique =
-                  IsSideUniqueOnKeys(build_bp, bkeys, nullptr, &a.m);
-              if (!build_unique) {
-                group_join_fuse = false;
-              }
-            }
-          }
-          const double build_rows = ToD(build_plan->EmitRowCount());
-          const bool multi_or_var = gkeys.size() > 1 || has_var_width;
-          if (group_join_fuse) {
-            used_group_join_or_sd = true;
-            agg_cpu *= multi_or_var ? 0.55 : 0.65;
-            if (build_rows <= ToD(AggregateGroupCapacity(pl.memory))) {
-              agg_spill = 0.0;
-            }
-          } else if (build_rows >= 1.0 && build_rows < rows) {
-            used_group_join_or_sd = true;
-            const double sd_factor = multi_or_var ? 0.68 : 0.80;
-            const double dict_build = build_rows * 0.35 * agg_dfac;
-            const double cand_cpu = (agg_cpu * sd_factor) + dict_build;
-            if (cand_cpu < agg_cpu) {
-              agg_cpu = cand_cpu;
-            }
-          }
-        }
+    const HashAggJoinFusionInfo fi = ClassifyHashAggJoinFusion(
+        in, gkeys, csc, &a.m, ResolveChildGroup(a.m, ch, a.le, 0), rows,
+        /*require_in_memory_mode=*/true);
+    if (fi.group_join_fuse) {
+      used_group_join_or_sd = true;
+      agg_cpu *= fi.multi_or_var ? 0.55 : 0.65;
+      if (fi.build_rows <= ToD(AggregateGroupCapacity(pl.memory))) {
+        agg_spill = 0.0;
+      }
+    } else if (fi.surrogate_dim) {
+      used_group_join_or_sd = true;
+      const double sd_factor = fi.multi_or_var ? 0.68 : 0.80;
+      const double dict_build = fi.build_rows * 0.35 * agg_dfac;
+      const double cand_cpu = (agg_cpu * sd_factor) + dict_build;
+      if (cand_cpu < agg_cpu) {
+        agg_cpu = cand_cpu;
       }
     }
   }

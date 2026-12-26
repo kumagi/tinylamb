@@ -12739,24 +12739,25 @@ TEST_F(ImplementationRulesTest,
     return alts.empty() ? -1.0 : alts[0].local_cost;
   };
   EXPECT_LT(topn_cost(agg_plain, 100, 0), topn_cost(agg_having, 100, 0));
-  // Mutual exclusion with L12: chained HashAggregate(k) over HashJoin(k) does
-  // not receive L16 savings.
+  // Under ample in-memory budget (64 MiB), Pass 1 L12 does not fire so
+  // `HashJoin(k) -> HashAggregate(k) -> TopN` receives L16 savings.
   EXPECT_DOUBLE_EQ(topn_cost(agg_chained, 100, 0),
-                   topn_cost(agg_having, 100, 0));
+                   topn_cost(agg_plain, 100, 0));
   // Boundary: 16384 eligible, 16385 (16000 + 385) ineligible.
   EXPECT_LT(topn_cost(agg_plain, 16000, 384),
             topn_cost(agg_having, 16000, 384));
   EXPECT_DOUBLE_EQ(topn_cost(agg_plain, 16000, 385),
                    topn_cost(agg_having, 16000, 385));
 
-  // L16 also applies to R17 Distinct -> TopN, and is disabled by L12 chaining.
+  // L16 also applies to R17 Distinct -> TopN (including in-memory
+  // `HashJoin(k) -> Distinct` when Pass 1 L12 is not constrained).
   const Plan dist_plain = std::make_shared<DistinctPlan>(p_r);
   const Plan dist_ci = std::make_shared<DistinctPlan>(p_ci);
   const Plan dist_chained =
       std::make_shared<DistinctPlan>(std::make_shared<ProjectionPlan>(
           hj_k, std::vector<NamedExpression>{NamedExpression(
                     "k", ColumnValueExp(ColumnName(tn, "k")))}));
-  auto dist_topn_cost = [&](const Plan& in) {
+  auto dist_topn_cost = [&](const Plan& in, size_t budget = size_t{64} << 20) {
     Memo memo;
     const GroupId g = memo.Build({tn});
     const GroupId gt = memo.EnsureDerivedGroup({tn}, "dtopn");
@@ -12768,7 +12769,7 @@ TEST_F(ImplementationRulesTest,
                          .limit_count = 100};
     RuleContext rctx;
     rctx.effective_dop = 1;
-    rctx.operator_memory_budget_bytes = size_t{64} << 20;
+    rctx.operator_memory_budget_bytes = budget;
     const auto alts = FindRule("topn").Apply(
         memo, gt, le,
         {BestPlan{.plan = in, .estimated_rows = 20000.0, .group = g}}, {},
@@ -12777,7 +12778,60 @@ TEST_F(ImplementationRulesTest,
     return alts.empty() ? -1.0 : alts[0].local_cost;
   };
   EXPECT_LT(dist_topn_cost(dist_plain), dist_topn_cost(dist_ci));
-  EXPECT_LT(dist_topn_cost(dist_plain), dist_topn_cost(dist_chained));
+  EXPECT_DOUBLE_EQ(dist_topn_cost(dist_chained), dist_topn_cost(dist_plain));
+
+  // Under budget pressure where `Distinct` itself fits (20k*24=480KB <= 800KB)
+  // while the Pass 1 L12 working set (640KB + 480KB = 1.12MB > 800KB) triggers
+  // L12, L16 is disabled to avoid double-discounting.
+  EXPECT_LT(dist_topn_cost(dist_plain, size_t{800} << 10),
+            dist_topn_cost(dist_chained, size_t{800} << 10));
+
+  // Budget-pressured HashJoin -> HashAggregate (agg fits 20k*64=1.28MB <=
+  // 1.5MB, chain est_ws = 640KB + 1.28MB = 1.92MB > 1.5MB):
+  // - non-fused probe-side key excludes L16;
+  // - fused build-side key on kInMemory retains L16;
+  // - kHybrid build-side key (non-fused) excludes L16;
+  // - Pass 2 GroupAgg -> GroupAgg stays excluded even under 64 MiB.
+  const size_t tight_agg_budget = size_t{1536} << 10;
+  AggregatePayload pl_tight = pl_plain;
+  pl_tight.memory.memory_budget_bytes = tight_agg_budget;
+  const Plan agg_tight_plain =
+      std::make_shared<HashAggregatePlan>(p_ok, pl_tight);
+  const Plan agg_tight_probe =
+      std::make_shared<HashAggregatePlan>(hj_k, pl_tight);
+  AggregatePayload pl_tight_having = pl_tight;
+  pl_tight_having.having = pl_having.having;
+  const Plan agg_tight_having =
+      std::make_shared<HashAggregatePlan>(p_ok, pl_tight_having);
+  AggregatePayload pl_tight_build = pl_tight;
+  pl_tight_build.group_keys = {
+      NamedExpression("k", ColumnValueExp(ColumnName(rn, "k")))};
+  const Plan agg_tight_fused =
+      std::make_shared<HashAggregatePlan>(hj_k, pl_tight_build);
+  const Plan hj_k_hyb = std::make_shared<ProductPlan>(
+      p_ok, std::vector<ColumnName>{ColumnName(tn, "k")}, p_r,
+      std::vector<ColumnName>{ColumnName(rn, "k")}, HashJoinMode::kHybrid,
+      JoinKind::kInner, 20000);
+  const Plan agg_tight_hyb =
+      std::make_shared<HashAggregatePlan>(hj_k_hyb, pl_tight_build);
+  AggregatePayload pl_outer = pl_plain;
+  pl_outer.group_keys = {
+      NamedExpression("k", ColumnValueExp(ColumnName("", "k")))};
+  pl_outer.aggregates = {NamedExpression(
+      "s", AggregateExpressionExp(AggregationType::kSum,
+                                  ColumnValueExp(ColumnName("", "s")), false))};
+  const Plan agg_over_agg =
+      std::make_shared<HashAggregatePlan>(agg_plain, pl_outer);
+  EXPECT_LT(topn_cost(agg_tight_plain, 100, 0),
+            topn_cost(agg_tight_having, 100, 0));
+  EXPECT_DOUBLE_EQ(topn_cost(agg_tight_probe, 100, 0),
+                   topn_cost(agg_tight_having, 100, 0));
+  EXPECT_DOUBLE_EQ(topn_cost(agg_tight_fused, 100, 0),
+                   topn_cost(agg_tight_plain, 100, 0));
+  EXPECT_DOUBLE_EQ(topn_cost(agg_tight_hyb, 100, 0),
+                   topn_cost(agg_tight_having, 100, 0));
+  EXPECT_DOUBLE_EQ(topn_cost(agg_over_agg, 100, 0),
+                   topn_cost(agg_having, 100, 0));
 
   ASSERT_SUCCESS(tx.Abort());
 }
