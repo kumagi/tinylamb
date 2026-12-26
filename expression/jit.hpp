@@ -145,7 +145,7 @@ class JitInt64Kernels {
       const StageInputGuards* guards = nullptr,
       std::span<const StageInputGuards> frame_guards = {},
       std::span<const LambScalar::DecimalInput> decimal_outputs = {});
-  // E10: infers the exact uniform output scale (<= kMaxNumericScale) of a
+  // E10: infers the exact uniform output scale (<= kDecimal64MaxPrecision) of a
   // kNumeric root when it can be evaluated directly as packed kDec64 under
   // `decimal_inputs` and `literals`, or std::nullopt otherwise.
   [[nodiscard]] static std::optional<uint8_t> InferDec64OutputScale(
@@ -298,6 +298,7 @@ class JitInt64Kernels {
     uint32_t* miss_count{nullptr};
     const int64_t* const* col_vals{nullptr};
     const uint64_t* const* col_nulls{nullptr};
+    const uint8_t* col_scales{nullptr};
     uint8_t* state_buf{nullptr};
     const uint32_t* mapping{nullptr};
     size_t offset{0};

@@ -25104,4 +25104,136 @@ TEST(JitTest, P22Dec64OutputSimdOverflowReplayAndZeroPtrToInt) {
   }
 }
 
+TEST(JitTest, P22GroupedAggDec64ParityAndFallbacks) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  constexpr uint8_t kDec64Kind = 7U;
+  constexpr uint8_t kDec128Kind = 8U;
+  const std::array<JitGroupAggSpec, 2> specs{{
+      {.kind = JitStageAggKind::kSumInt64,
+       .meta_kind_byte = kDec64Kind,
+       .nullable = true,
+       .needs_count = true,
+       .polymorphic = true,
+       .needs_scale = true},
+      {.kind = JitStageAggKind::kCountStar, .needs_count = true},
+  }};
+  const auto kern = JitInt64Kernels::CompileGroupedAggStage(specs);
+  ASSERT_TRUE(kern);
+  const AggStateLayout& layout = kern->AggLayout();
+  const AggFieldLayout& f0 = layout.fields[0];
+  const AggFieldLayout& f1 = layout.fields[1];
+  ASSERT_TRUE(f0.has_tag && f0.has_scale && f0.has_count);
+
+  constexpr size_t kG = 4;
+  constexpr size_t kN = 100;
+  std::vector<uint8_t> state(kG * layout.record_bytes, 0);
+  std::vector<uint32_t> gids(kN);
+  std::vector<int64_t> vals(kN);
+  std::array<uint64_t, 2> nulls{0, 0};
+  std::array<platform::Int128, kG> exp_sum{};
+  std::array<int64_t, kG> exp_cnt{};
+  std::array<int64_t, kG> exp_all{};
+  for (size_t i = 0; i < kN; ++i) {
+    gids[i] = static_cast<uint32_t>(i % kG);
+    vals[i] = static_cast<int64_t>(i * 13) * (i % 3 == 0 ? -1 : 1);
+    ++exp_all[gids[i]];
+    if (i % 7 == 0) {
+      nulls[i >> 6] |= (1ULL << (i & 63U));
+    } else {
+      exp_sum[gids[i]] += vals[i];
+      ++exp_cnt[gids[i]];
+    }
+  }
+  const std::array<const int64_t*, 2> cv{vals.data(), nullptr};
+  const std::array<const uint64_t*, 2> cn{nulls.data(), nullptr};
+  const std::array<uint8_t, 2> sc{11, 0};
+
+  // SoA path (dense gids, 4 groups <= 256).
+  JitInt64Kernels::GroupedAggStageArgs args{};
+  args.gids = gids.data();
+  args.col_vals = cv.data();
+  args.col_nulls = cn.data();
+  args.col_scales = sc.data();
+  args.state_buf = state.data();
+  args.state_bytes = state.size();
+  args.count = kN;
+  EXPECT_EQ(kern->RunGroupedAggStage(args), kN);
+
+  for (size_t g = 0; g < kG; ++g) {
+    const uint8_t* rec = state.data() + g * layout.record_bytes;
+    EXPECT_EQ(rec[f0.tag_offset], kDec64Kind) << g;
+    EXPECT_EQ(rec[f0.scale_offset], 11U) << g;
+    EXPECT_EQ(AggStateLayout::LoadInt128(rec, f0), exp_sum[g]) << g;
+    EXPECT_EQ(AggStateLayout::LoadI64(rec, f0.count_offset), exp_cnt[g]) << g;
+    EXPECT_EQ(AggStateLayout::LoadI64(rec, f1.count_offset), exp_all[g]) << g;
+  }
+
+  // Row 0 is NULL (0 % 7 == 0), so scale mismatch passes row 0 (COUNT(*) +1)
+  // and bails at non-null row 1; with no NULL at row 0 it bails at row 0.
+  const std::array<uint8_t, 2> bad_sc{2, 0};
+  const std::vector<uint8_t> snap = state;
+  args.col_scales = bad_sc.data();
+  EXPECT_EQ(kern->RunGroupedAggStage(args), 1U);
+  state = snap;
+  const uint64_t zero_null = 0;
+  const std::array<const uint64_t*, 2> cn_nonnull{&zero_null, nullptr};
+  args.col_nulls = cn_nonnull.data();
+  args.count = 16;
+  EXPECT_EQ(kern->RunGroupedAggStage(args), 0U);
+  EXPECT_EQ(state, snap);
+
+  // Existing kKindDec128 (8) tag must NOT alias kKindEmpty (0) via `& 7`.
+  std::vector<uint8_t> state128(layout.record_bytes, 0);
+  state128[f0.tag_offset] = kDec128Kind;
+  state128[f0.scale_offset] = 11U;
+  AggStateLayout::StoreI64(state128.data(), f0.count_offset, 1);
+  AggStateLayout::StoreInt128(state128.data(), f0, 42);
+  const std::vector<uint8_t> snap128 = state128;
+  const uint32_t g0 = 0;
+  const uint32_t map0 = 1;  // exercises kGen non-SoA path too
+  args.gids = &g0;
+  args.col_nulls = cn_nonnull.data();
+  args.col_scales = sc.data();
+  args.state_buf = state128.data();
+  args.state_bytes = state128.size();
+  args.count = 1;
+  EXPECT_EQ(kern->RunGroupedAggStage(args), 0U);
+  EXPECT_EQ(state128, snap128);
+  args.mapping = &map0;
+  EXPECT_EQ(kern->RunGroupedAggStage(args), 0U);
+  EXPECT_EQ(state128, snap128);
+
+  // Missing col_scales must bail cleanly.
+  args.col_scales = nullptr;
+  EXPECT_EQ(kern->RunGroupedAggStage(args), 0U);
+
+  // DenseKey + miss recording + overflow near 10^38.
+  std::vector<uint8_t> state_dk(layout.record_bytes, 0);
+  platform::Int128 near_max = 1;
+  for (int k = 0; k < 38; ++k) near_max *= 10;
+  near_max -= 5;
+  state_dk[f0.tag_offset] = kDec64Kind;
+  state_dk[f0.scale_offset] = 11U;
+  AggStateLayout::StoreI64(state_dk.data(), f0.count_offset, 1);
+  AggStateLayout::StoreInt128(state_dk.data(), f0, near_max);
+  const std::array<int64_t, 2> dkeys{0, 0};
+  const std::array<uint32_t, 1> dgids{0};
+  const std::array<int64_t, 2> dvals{4, 1};  // row 0 fits (10^38-1), row 1 ovf
+  const std::array<const int64_t*, 2> dcv{dvals.data(), nullptr};
+  const std::array<const uint64_t*, 2> dcn{&zero_null, nullptr};
+  JitInt64Kernels::GroupedAggStageArgs dargs{};
+  dargs.dense_keys = dkeys.data();
+  dargs.dense_gids = dgids.data();
+  dargs.dense_base = 0;
+  dargs.dense_span = 1;
+  dargs.col_vals = dcv.data();
+  dargs.col_nulls = dcn.data();
+  dargs.col_scales = sc.data();
+  dargs.state_buf = state_dk.data();
+  dargs.state_bytes = state_dk.size();
+  dargs.count = 2;
+  EXPECT_EQ(kern->RunGroupedAggStage(dargs), 1U);
+  EXPECT_EQ(AggStateLayout::LoadInt128(state_dk.data(), f0), near_max + 4);
+}
+
 }  // namespace tinylamb

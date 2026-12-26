@@ -3314,14 +3314,16 @@ struct JitInt64Kernels::Impl : std::enable_shared_from_this<Impl> {
     const uint32_t* weights{nullptr};
     uint64_t offset{0};
     uint64_t flags{0};
+    const uint8_t* col_scales{nullptr};
   };
-  static_assert(sizeof(GroupAggDesc) == 48 &&
+  static_assert(sizeof(GroupAggDesc) == 56 &&
                 offsetof(GroupAggDesc, values) == 0 &&
                 offsetof(GroupAggDesc, nulls) == 8 &&
                 offsetof(GroupAggDesc, mapping) == 16 &&
                 offsetof(GroupAggDesc, weights) == 24 &&
                 offsetof(GroupAggDesc, offset) == 32 &&
-                offsetof(GroupAggDesc, flags) == 40);
+                offsetof(GroupAggDesc, flags) == 40 &&
+                offsetof(GroupAggDesc, col_scales) == 48);
   // Extends `GroupAggDesc` (identical `[0, 48)` prefix) with 1-pass K2
   // `DenseArray` lookup fields and cold-BB-only L11 `miss_rows` fields.
   struct GroupAggDenseDesc {
@@ -3339,8 +3341,9 @@ struct JitInt64Kernels::Impl : std::enable_shared_from_this<Impl> {
     uint16_t* miss_rows{nullptr};
     uint32_t* miss_count{nullptr};
     uint64_t miss_cap{0};
+    const uint8_t* col_scales{nullptr};
   };
-  static_assert(sizeof(GroupAggDenseDesc) == 112 &&
+  static_assert(sizeof(GroupAggDenseDesc) == 120 &&
                 offsetof(GroupAggDenseDesc, values) == 0 &&
                 offsetof(GroupAggDenseDesc, nulls) == 8 &&
                 offsetof(GroupAggDenseDesc, mapping) == 16 &&
@@ -3354,7 +3357,8 @@ struct JitInt64Kernels::Impl : std::enable_shared_from_this<Impl> {
                 offsetof(GroupAggDenseDesc, dense_null_gid) == 80 &&
                 offsetof(GroupAggDenseDesc, miss_rows) == 88 &&
                 offsetof(GroupAggDenseDesc, miss_count) == 96 &&
-                offsetof(GroupAggDenseDesc, miss_cap) == 104);
+                offsetof(GroupAggDenseDesc, miss_cap) == 104 &&
+                offsetof(GroupAggDenseDesc, col_scales) == 112);
   static constexpr size_t kSoaMaxGroups = 256;
   static constexpr size_t kSoaTileRows = ExactF64Sum::kWindowMaxRows;
   static constexpr size_t kSoaScratchWords = 4096;
@@ -3393,8 +3397,9 @@ struct JitInt64Kernels::Impl : std::enable_shared_from_this<Impl> {
     int64_t dense_base{0};                     // [9]  off 72
     uint64_t dense_span{0};                    // [10] off 80
     uint64_t dense_null_gid{UINT32_MAX};       // [11] off 88
+    const uint8_t* col_scales{nullptr};        // [12] off 96
   };
-  static_assert(sizeof(GroupAggSoaDesc) == 96 &&
+  static_assert(sizeof(GroupAggSoaDesc) == 104 &&
                 offsetof(GroupAggSoaDesc, values) == 0 &&
                 offsetof(GroupAggSoaDesc, nulls) == 8 &&
                 offsetof(GroupAggSoaDesc, offset) == 16 &&
@@ -3406,7 +3411,8 @@ struct JitInt64Kernels::Impl : std::enable_shared_from_this<Impl> {
                 offsetof(GroupAggSoaDesc, dense_key_nulls) == 64 &&
                 offsetof(GroupAggSoaDesc, dense_base) == 72 &&
                 offsetof(GroupAggSoaDesc, dense_span) == 80 &&
-                offsetof(GroupAggSoaDesc, dense_null_gid) == 88);
+                offsetof(GroupAggSoaDesc, dense_null_gid) == 88 &&
+                offsetof(GroupAggSoaDesc, col_scales) == 96);
   enum class GroupAggVariant : uint8_t {
     kExec = 0,         // dense unweighted high-NDV multi-group
     kWeighted = 1,     // weighted runs (tinylamb_group_agg_exec_weighted_cold)
@@ -5218,6 +5224,27 @@ struct StageRegionExecPlan {
 }  // namespace
 #endif  // TINYLAMB_HAS_LLVM
 namespace {
+constexpr uint8_t kAggKindMask = 0x0FU;
+constexpr uint8_t kAggKindDec64 = 7U;
+[[nodiscard]] constexpr platform::UInt128 Pow10U128(unsigned exp) noexcept {
+  platform::UInt128 v = 1;
+  for (unsigned k = 0; k < exp; ++k) v *= 10U;
+  return v;
+}
+constexpr platform::UInt128 kNumericUnscaledBound128 =
+    Pow10U128(Numeric128::kMaxPrecision);
+constexpr platform::UInt128 kNumericSafePriorBound128 =
+    kNumericUnscaledBound128 / 2U;
+[[nodiscard]] constexpr bool IsDec64SumSpec(const JitGroupAggSpec& s) noexcept {
+  return s.kind == JitStageAggKind::kSumInt64 &&
+         s.meta_kind_byte == kAggKindDec64 && s.polymorphic && s.needs_scale &&
+         s.needs_count;
+}
+[[nodiscard]] constexpr platform::UInt128 AbsInt128(
+    platform::Int128 v) noexcept {
+  const auto uv = static_cast<platform::UInt128>(v);
+  return v < 0 ? (~uv + platform::UInt128{1}) : uv;
+}
 [[nodiscard]] AggregationType StageAggToAggregationType(
     JitStageAggKind kind) noexcept {
   using enum JitStageAggKind;
@@ -20106,7 +20133,7 @@ struct AggRecordIr {
     return f.has_tag ? u.Load(u.i8, At(f.tag_offset)) : nullptr;
   }
   Val* TagIs(Val* tag, uint8_t kind) const {
-    return u.Eq(u.And(tag, I8(u, 7)), I8(u, kind));
+    return u.Eq(u.And(tag, I8(u, kAggKindMask)), I8(u, kind));
   }
   // `count` is the loaded counter when the field has one.
   Val* Empty(const AggFieldLayout& f, Val* tag, Val* count) const {
@@ -20333,8 +20360,10 @@ bool CodegenBuilder::EmitGroupedAggSoa(span<const JitGroupAggSpec> specs,
   size_t num_inl = 0;
   size_t col_ptrs = 0;
   bool any_nullable = false;
+  bool any_dec64 = false;
   for (size_t a = 0; a < specs.size(); ++a) {
     const auto& sp = specs[a];
+    any_dec64 |= IsDec64SumSpec(sp);
     Slot& s = slots[a];
     s.off = stride;
     if (sp.kind == Agg::kSumDouble) {
@@ -20596,6 +20625,9 @@ bool CodegenBuilder::EmitGroupedAggSoa(span<const JitGroupAggSpec> specs,
   }
   accumulate(1U, vec_end, count, "soa.s", singles);
 
+  Val* col_scales_ptr = any_dec64 ? u.LoadAt(u.ptr, desc, u.I64(12)) : nullptr;
+  if (col_scales_ptr != nullptr) in_bases.push_back(col_scales_ptr);
+
   // Phase 3: commit every touched group's tile deltas to its record.
   EmitLoopRegion<1U>(
       fn, u.I64(0), num_groups, {}, "soa.cm",
@@ -20644,6 +20676,12 @@ bool CodegenBuilder::EmitGroupedAggSoa(span<const JitGroupAggSpec> specs,
                   u.b.CreateAdd(u.Sel(first, llvm::ConstantInt::get(u.i128, 0),
                                       rec.Load128(f)),
                                 delta));
+              if (IsDec64SumSpec(specs[a])) {
+                Val* in_sc = u.LoadAt(u.i8, col_scales_ptr, u.I64(a));
+                u.Store(
+                    u.Sel(first, in_sc, u.Load(u.i8, rec.At(f.scale_offset))),
+                    rec.At(f.scale_offset));
+              }
             } else {
               Val *old = rec.Load64(f.value_offset), *now = word(0);
               u.Store(u.Sel(u.Or(first, EmitExtremeBetter(u, kind, now, old)),
@@ -20704,8 +20742,9 @@ bool CodegenBuilder::EmitGroupedAggStage(span<const JitGroupAggSpec> specs,
   const bool is_dense_mode = mode == GroupAggMode::kDenseKey;
   const bool has_sum_double = std::ranges::any_of(
       specs, [](const auto& s) { return s.kind == Agg::kSumDouble; });
+  const bool any_dec64 = std::ranges::any_of(specs, IsDec64SumSpec);
   LFn* fn =
-      OpenGroupAggFn(fn_name, (is_dense_mode ? 14U : 6U) * sizeof(uint64_t),
+      OpenGroupAggFn(fn_name, (is_dense_mode ? 15U : 7U) * sizeof(uint64_t),
                      layout, has_sum_double,
                      /*other_writes=*/is_dense_mode,
                      /*prefetches=*/!is_dense_mode);
@@ -20720,6 +20759,8 @@ bool CodegenBuilder::EmitGroupedAggStage(span<const JitGroupAggSpec> specs,
   };
   Val* weights = weighted ? desc_word(u.ptr, 3) : nullptr;
   Val* mapping = is_entry ? nullptr : desc_word(u.ptr, 2);
+  Val* col_scales_ptr =
+      any_dec64 ? desc_word(u.ptr, is_dense_mode ? 14U : 6U) : nullptr;
   // Hoist per-aggregate column pointers once outside the row loop when they fit
   // in physical GPRs; reload them inside the loop for wider aggregate lists so
   // RegAllocGreedy does not spill them. `kDenseKey` also holds its key
@@ -20867,6 +20908,16 @@ bool CodegenBuilder::EmitGroupedAggStage(span<const JitGroupAggSpec> specs,
   auto raw_of = [&](size_t a) {
     return u.LoadAt(u.i64, cols.Values(a), row_of(a));
   };
+  Val* zero128 = any_dec64 ? llvm::ConstantInt::get(u.i128, 0) : nullptr;
+  Val* num_bound128 =
+      any_dec64
+          ? llvm::ConstantInt::get(
+                u.i128,
+                llvm::APInt(
+                    128,
+                    {static_cast<uint64_t>(kNumericUnscaledBound128),
+                     static_cast<uint64_t>(kNumericUnscaledBound128 >> 64)}))
+          : nullptr;
   vector<Val*> inline_sum(specs.size(), nullptr);
   for (size_t a = 0; a < specs.size(); ++a) {
     const auto& spec = specs[a];
@@ -20876,7 +20927,8 @@ bool CodegenBuilder::EmitGroupedAggStage(span<const JitGroupAggSpec> specs,
       failed = u.Or(failed, u.Ne(weight, u.I64(1)));
     const bool fp_extreme = AggStateLayout::IsDoubleExtreme(spec.kind);
     const bool lazy_sum = spec.kind == Agg::kSumDouble && spec.lazy_exact_f64;
-    if (!f.has_count && !fp_extreme && !lazy_sum) continue;
+    const bool is_dec64 = IsDec64SumSpec(spec);
+    if (!f.has_count && !fp_extreme && !lazy_sum && !is_dec64) continue;
     Val* valid = valid_of(a);
     Val* cnt = nullptr;
     if (f.has_count) {
@@ -20884,7 +20936,27 @@ bool CodegenBuilder::EmitGroupedAggStage(span<const JitGroupAggSpec> specs,
       failed = u.Or(
           failed, u.And(valid, u.Sgt(cnt, u.Sub(u.I64(U64(kI64Max)), weight))));
     }
-    if (fp_extreme) {
+    if (is_dec64) {
+      Val* tag = rec.Tag(f);
+      Val* is_empty = rec.Empty(f, tag, cnt);
+      Val* is_d64 = rec.TagIs(tag, kAggKindDec64);
+      Val* in_sc = u.LoadAt(u.i8, col_scales_ptr, u.I64(a));
+      Val* rec_sc = u.Load(u.i8, rec.At(f.scale_offset));
+      Val* sc_ok = u.Or(is_empty, u.And(is_d64, u.Eq(rec_sc, in_sc)));
+      Val* prior = u.Sel(is_empty, zero128, rec.Load128(f));
+      Val* delta = u.b.CreateSExt(raw_of(a), u.i128);
+      if (weighted)
+        delta = u.b.CreateMul(delta, u.b.CreateZExt(weight, u.i128));
+      auto* sadd = u.b.CreateCall(
+          u.Intrinsic(Intr::sadd_with_overflow, {u.i128}), {prior, delta});
+      Val* next = u.b.CreateExtractValue(sadd, 0);
+      Val* ovf = u.b.CreateExtractValue(sadd, 1);
+      Val* mag =
+          u.b.CreateCall(u.Intrinsic(Intr::abs, {u.i128}), {next, BFalse(u)});
+      Val* ok =
+          u.And(sc_ok, u.And(u.Not(ovf), u.b.CreateICmpULT(mag, num_bound128)));
+      failed = u.Or(failed, u.And(valid, u.Not(ok)));
+    } else if (fp_extreme) {
       Val* v = u.b.CreateBitCast(raw_of(a), u.b.getDoubleTy());
       failed = u.Or(failed,
                     u.b.CreateLogicalAnd(
@@ -20972,6 +21044,12 @@ bool CodegenBuilder::EmitGroupedAggStage(span<const JitGroupAggSpec> specs,
                        u.Sel(first, llvm::ConstantInt::get(u.i128, 0), prior),
                        delta),
                    prior));
+      if (IsDec64SumSpec(spec)) {
+        Val* in_sc = u.LoadAt(u.i8, col_scales_ptr, u.I64(a));
+        u.Store(u.Sel(u.And(valid, first), in_sc,
+                      u.Load(u.i8, rec.At(f.scale_offset))),
+                rec.At(f.scale_offset));
+      }
     } else if (IsAggExtreme(spec.kind)) {
       Val* old = rec.Load64(f.value_offset);
       u.Store(u.Sel(u.b.CreateLogicalAnd(
@@ -21010,7 +21088,7 @@ bool CodegenBuilder::EmitSingleGroupAgg(span<const JitGroupAggSpec> specs,
   constexpr uint32_t kTileRows = 1024;
   const bool has_sum_double = std::ranges::any_of(
       specs, [](const auto& s) { return s.kind == Agg::kSumDouble; });
-  LFn* fn = OpenGroupAggFn(fn_name, 6U * sizeof(uint64_t), layout,
+  LFn* fn = OpenGroupAggFn(fn_name, 7U * sizeof(uint64_t), layout,
                            has_sum_double, /*other_writes=*/false,
                            /*prefetches=*/false);
   Val *count = fn->getArg(1), *desc = fn->getArg(2), *state_buf = fn->getArg(3);
@@ -22124,7 +22202,8 @@ string BuildGroupAggCacheKey(span<const JitGroupAggSpec> specs,
                (sp.nullable ? '1' : '0') +
                (include_logical ? (sp.logical ? '1' : '0') : 'X') +
                (sp.lazy_exact_f64 ? '1' : '0') + (sp.needs_count ? '1' : '0') +
-               (sp.polymorphic ? '1' : '0') + ';');
+               (sp.polymorphic ? '1' : '0') + (sp.needs_scale ? '1' : '0') +
+               ';');
   }
   return key;
 }
@@ -22132,6 +22211,7 @@ bool GroupAggEnableSingle(span<const JitGroupAggSpec> specs) noexcept {
   bool has_sum_double = false;
   size_t non_cs_count = 0;
   for (const auto& sp : specs) {
+    if (sp.needs_scale) return false;
     has_sum_double |= sp.kind == Agg::kSumDouble;
     if (sp.kind != Agg::kCountStar) ++non_cs_count;
   }
@@ -22325,7 +22405,8 @@ optional<JitInt64Kernels> JitInt64Kernels::CompileGroupedAggStage(
     return std::nullopt;
   }
   for (const auto& sp : specs) {
-    if (static_cast<uint8_t>(sp.kind) > static_cast<uint8_t>(Agg::kMaxDouble)) {
+    if (static_cast<uint8_t>(sp.kind) > static_cast<uint8_t>(Agg::kMaxDouble) ||
+        (sp.needs_scale && !IsDec64SumSpec(sp))) {
       return std::nullopt;
     }
   }
@@ -22454,25 +22535,50 @@ namespace {
         std::memcpy(&cnt, rec + f.count_offset, sizeof(cnt));
         if (cnt == std::numeric_limits<int64_t>::max()) return k;
       }
-      if (spec.kind == Agg::kMinDouble || spec.kind == Agg::kMaxDouble) {
+      if (IsDec64SumSpec(spec)) {
+        if (args.col_scales == nullptr) return k;
+        const uint8_t in_sc = args.col_scales[a];
+        const uint8_t tag = rec[f.tag_offset] & kAggKindMask;
+        if (tag != 0U &&
+            (tag != kAggKindDec64 || rec[f.scale_offset] != in_sc)) {
+          return k;
+        }
+        platform::Int128 prior = 0;
+        if (tag == kAggKindDec64) {
+          uint64_t old_lo = 0, old_hi = 0;
+          std::memcpy(&old_lo, rec + f.value_offset, sizeof(old_lo));
+          std::memcpy(&old_hi, rec + f.high_offset, sizeof(old_hi));
+          prior = static_cast<platform::Int128>(
+              (static_cast<platform::UInt128>(old_hi) << 64) |
+              static_cast<platform::UInt128>(old_lo));
+        }
+        platform::Int128 next = 0;
+        if (__builtin_add_overflow(
+                prior, static_cast<platform::Int128>(args.col_vals[a][row]),
+                &next) ||
+            AbsInt128(next) >= kNumericUnscaledBound128) {
+          return k;
+        }
+      } else if (spec.kind == Agg::kMinDouble || spec.kind == Agg::kMaxDouble) {
         const double x = std::bit_cast<double>(args.col_vals[a][row]);
         const bool prior_nan =
             f.has_nan_bit
                 ? AggStateLayout::TestBit(rec, layout.nan_offset, f.nan_bit)
-                : (f.has_tag ? ((rec[f.tag_offset] & 7U) == 4U) : false);
+                : (f.has_tag ? ((rec[f.tag_offset] & kAggKindMask) == 4U)
+                             : false);
         if (prior_nan || std::isnan(x)) return k;
       } else if (spec.kind == Agg::kSumDouble) {
         const bool is_exact =
             !spec.lazy_exact_f64
                 ? true
-                : (f.has_tag ? ((rec[f.tag_offset] & 7U) == 5U)
+                : (f.has_tag ? ((rec[f.tag_offset] & kAggKindMask) == 5U)
                              : AggStateLayout::TestBit(rec, layout.exact_offset,
                                                        f.exact_bit));
         row_is_exact[a] = is_exact ? 1U : 0U;
         if (!is_exact) {
           const bool is_empty =
               f.has_tag
-                  ? ((rec[f.tag_offset] & 7U) == 0U)
+                  ? ((rec[f.tag_offset] & kAggKindMask) == 0U)
                   : (f.has_count
                          ? (cnt == 0)
                          : !AggStateLayout::TestBit(
@@ -22504,7 +22610,7 @@ namespace {
         continue;
       }
       const bool first = f.has_tag
-                             ? ((rec[f.tag_offset] & 7U) == 0U)
+                             ? ((rec[f.tag_offset] & kAggKindMask) == 0U)
                              : (f.has_count ? (old_cnt == 0)
                                             : !AggStateLayout::TestBit(
                                                   rec, layout.non_empty_offset,
@@ -22525,6 +22631,9 @@ namespace {
         const uint64_t new_hi = static_cast<uint64_t>(u128 >> 64);
         std::memcpy(rec + f.value_offset, &new_lo, sizeof(new_lo));
         std::memcpy(rec + f.high_offset, &new_hi, sizeof(new_hi));
+        if (IsDec64SumSpec(spec) && first) {
+          rec[f.scale_offset] = args.col_scales[a];
+        }
       } else if (spec.kind == Agg::kMinInt64 || spec.kind == Agg::kMaxInt64) {
         int64_t old_v = 0;
         std::memcpy(&old_v, rec + f.value_offset, sizeof(old_v));
@@ -22606,6 +22715,14 @@ size_t JitInt64Kernels::RunGroupedAggStage(
   }
   const auto specs =
       span(impl_->group_agg_specs.data(), impl_->group_agg_count);
+  for (size_t a = 0; a < specs.size(); ++a) {
+    if (IsDec64SumSpec(specs[a]) &&
+        (args.col_scales == nullptr ||
+         args.col_scales[a] > Numeric128::kMaxScale)) {
+      reset_miss();
+      return 0;
+    }
+  }
   auto resolve_fn = [&](Impl::GroupAggVariant v,
                         uint32_t inl_mask = 0) noexcept -> void* {
     const auto idx = static_cast<size_t>(v);
@@ -22672,6 +22789,12 @@ size_t JitInt64Kernels::RunGroupedAggStage(
         const auto& f = layout.fields[a];
         bool seen_exact = false;
         bool seen_inline = false;
+        const bool is_dec64 = IsDec64SumSpec(spec);
+        if (is_dec64 && args.count > 1'000'000'000'000'000'000ULL) {
+          can_soa = false;
+          break;
+        }
+        const uint8_t dec_in_sc = is_dec64 ? args.col_scales[a] : uint8_t{0};
         for (size_t g = 0; g < num_groups; ++g) {
           const uint8_t* rec = args.state_buf + g * layout.record_bytes;
           if (f.has_count) {
@@ -22684,11 +22807,31 @@ size_t JitInt64Kernels::RunGroupedAggStage(
               break;
             }
           }
-          if (spec.kind == Agg::kMinDouble || spec.kind == Agg::kMaxDouble) {
+          if (is_dec64) {
+            const uint8_t tag = rec[f.tag_offset] & kAggKindMask;
+            if (tag != 0U) {
+              if (tag != kAggKindDec64 || rec[f.scale_offset] != dec_in_sc) {
+                can_soa = false;
+                break;
+              }
+              uint64_t lo = 0, hi = 0;
+              std::memcpy(&lo, rec + f.value_offset, sizeof(lo));
+              std::memcpy(&hi, rec + f.high_offset, sizeof(hi));
+              const auto prior = static_cast<platform::Int128>(
+                  (static_cast<platform::UInt128>(hi) << 64) |
+                  static_cast<platform::UInt128>(lo));
+              if (AbsInt128(prior) >= kNumericSafePriorBound128) {
+                can_soa = false;
+                break;
+              }
+            }
+          } else if (spec.kind == Agg::kMinDouble ||
+                     spec.kind == Agg::kMaxDouble) {
             const bool prior_nan =
                 f.has_nan_bit
                     ? AggStateLayout::TestBit(rec, layout.nan_offset, f.nan_bit)
-                    : (f.has_tag ? ((rec[f.tag_offset] & 7U) == 4U) : false);
+                    : (f.has_tag ? ((rec[f.tag_offset] & kAggKindMask) == 4U)
+                                 : false);
             if (prior_nan) {
               can_soa = false;
               break;
@@ -22697,7 +22840,7 @@ size_t JitInt64Kernels::RunGroupedAggStage(
             const bool is_exact =
                 !spec.lazy_exact_f64
                     ? true
-                    : (f.has_tag ? ((rec[f.tag_offset] & 7U) == 5U)
+                    : (f.has_tag ? ((rec[f.tag_offset] & kAggKindMask) == 5U)
                                  : AggStateLayout::TestBit(
                                        rec, layout.exact_offset, f.exact_bit));
             seen_exact |= is_exact;
@@ -22800,6 +22943,7 @@ size_t JitInt64Kernels::RunGroupedAggStage(
                 .dense_base = args.dense_base,
                 .dense_span = eff_span,
                 .dense_null_gid = uint64_t{args.dense_null_gid},
+                .col_scales = args.col_scales,
             };
             record_exec(soa_var, chunk);
             const uint32_t* arg0 =
@@ -22876,6 +23020,7 @@ size_t JitInt64Kernels::RunGroupedAggStage(
         .miss_rows = eff_miss_cap > 0 ? args.miss_rows : nullptr,
         .miss_count = eff_miss_cap > 0 ? args.miss_count : nullptr,
         .miss_cap = uint64_t{eff_miss_cap},
+        .col_scales = args.col_scales,
     };
     return static_cast<size_t>(CallJit(dense_fn, args.dense_gids,
                                        U64(args.count), &desc, args.state_buf));
@@ -22906,9 +23051,9 @@ size_t JitInt64Kernels::RunGroupedAggStage(
     return 0;
   }
   record_exec(variant, args.count);
-  const Impl::GroupAggDesc desc{args.col_vals,    args.col_nulls,
-                                args.mapping,     args.multiplicities,
-                                U64(args.offset), flags};
+  const Impl::GroupAggDesc desc{
+      args.col_vals,    args.col_nulls, args.mapping,   args.multiplicities,
+      U64(args.offset), flags,          args.col_scales};
   const uint64_t done =
       CallJit(fn, args.gids, U64(args.count), &desc, args.state_buf);
   if (variant == Impl::GroupAggVariant::kSingle && done != UINT64_MAX &&
@@ -22922,7 +23067,8 @@ size_t JitInt64Kernels::RunGroupedAggStage(
     record_exec(Impl::GroupAggVariant::kGen, rem);
     const Impl::GroupAggDesc gen_desc{
         args.col_vals,       args.col_nulls,          args.mapping,
-        args.multiplicities, U64(args.offset + done), flags};
+        args.multiplicities, U64(args.offset + done), flags,
+        args.col_scales};
     const uint64_t rem_done =
         CallJit(gen_fn, args.gids, U64(rem), &gen_desc, args.state_buf);
     return rem_done == UINT64_MAX ? SIZE_MAX

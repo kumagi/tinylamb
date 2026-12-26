@@ -13844,6 +13844,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     std::array<size_t, 32> sub_to_full{};
     std::array<const int64_t*, 32> col_vals{};
     std::array<const uint64_t*, 32> col_nulls{};
+    std::array<uint8_t, 32> col_scales{};
   };
   size_t grouped_jit_observed_end = 0;
   auto prepare_grouped_jit =
@@ -13856,6 +13857,9 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     }
     static_assert(CompactState::kKindDouble == 3U);
     static_assert(CompactState::kKindExact == 5U);
+    static_assert(CompactState::kKindDec64 == 7U);
+    static_assert(CompactState::kKindDec128 == 8U);
+    static_assert(CompactState::kKindMask == 0x0FU);
     std::array<JitGroupAggSpec, 32> specs{};
     bool can_jit = true;
     for (size_t a = 0; a < width; ++a) {
@@ -13900,10 +13904,27 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
                      .nullable = av.has_nulls,
                      .needs_count = true};
         prep.col_vals[si] = nullptr;
-      } else if (f.has_scale || av.col_type == VT::kNumeric || av.is_unsigned ||
-                 f.static_kind == CompactState::kKindUInt64) {
+      } else if (av.is_unsigned || f.static_kind == CompactState::kKindUInt64) {
         can_jit = false;
         break;
+      } else if (f.has_scale || av.col_type == VT::kNumeric) {
+        if (av.col_type == VT::kNumeric && f.has_tag && f.has_scale &&
+            f.has_count && !has_skip &&
+            av.decimal_layout == DecimalLayout::kDec64 && av.i64 != nullptr &&
+            av.decimal_scale <= Numeric128::kMaxScale &&
+            (av.agg_type == AT::kSum || av.agg_type == AT::kAvg)) {
+          specs[si] = {.kind = JitStageAggKind::kSumInt64,
+                       .meta_kind_byte = CompactState::kKindDec64,
+                       .nullable = av.has_nulls,
+                       .needs_count = true,
+                       .polymorphic = true,
+                       .needs_scale = true};
+          prep.col_vals[si] = av.i64;
+          prep.col_scales[si] = av.decimal_scale;
+        } else {
+          can_jit = false;
+          break;
+        }
       } else if (av.agg_type == AT::kSum || av.agg_type == AT::kAvg) {
         if (av.i64 != nullptr) {
           specs[si] = {.kind = JitStageAggKind::kSumInt64,
@@ -13974,6 +13995,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
         const AggFieldLayout& df = ksl.fields[si];
         if (sf.has_count != df.has_count || sf.has_value != df.has_value ||
             sf.has_high != df.has_high || sf.has_tag != df.has_tag ||
+            sf.has_scale != df.has_scale ||
             sf.needs_non_empty_bit != df.needs_non_empty_bit ||
             sf.has_nan_bit != df.has_nan_bit || df.has_exact_bit) {
           return false;
@@ -14272,6 +14294,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
           args.gids = ng == 0 ? nullptr : gids + range_begin;
           args.col_vals = prep.col_vals.data();
           args.col_nulls = prep.col_nulls.data();
+          args.col_scales = prep.col_scales.data();
           args.state_buf = state_ptr;
           args.mapping = single_logical ? nullptr : rows.indices;
           args.offset = range_begin;
@@ -15610,6 +15633,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
             args.miss_count = &miss_count;
             args.col_vals = prep.col_vals.data();
             args.col_nulls = prep.col_nulls.data();
+            args.col_scales = prep.col_scales.data();
             args.state_buf = compact_->GroupPtr(0);
             args.mapping = rows.indices;
             args.offset = pos;
