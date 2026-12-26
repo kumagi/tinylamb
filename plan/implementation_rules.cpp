@@ -12004,17 +12004,6 @@ Alts ImplSetOp(SetOperationKind op, const RuleArgs& a) {
     in_rows += ch.estimated_rows;
   }
   using SO = SetOperationKind;
-  double op_cpu = in_rows;
-  double op_spill = 0.0;
-  if (op != SO::kUnionAll) {
-    const c::MemoryBudget hmem =
-        c::EffectiveMemoryBudget(a.ctx, first_sc,
-                                 c::DefaultPlannerOperatorMemoryBudgetBytes(
-                                     a.ctx.concurrent_blocking_ops),
-                                 64);
-    op_spill = SpillStreamCost(in_rows, hmem);
-  }
-  const double op_cost = op_cpu + op_spill;
   std::vector<SetOperationPlan::BranchCardInput> card_inputs;
   card_inputs.reserve(a.ch.size());
   for (size_t bi = 0; bi < a.ch.size(); ++bi) {
@@ -12025,10 +12014,96 @@ Alts ImplSetOp(SetOperationKind op, const RuleArgs& a) {
         .stats = bp ? &bp->GetStats() : nullptr,
         .schema = bp ? &bp->GetSchema() : nullptr});
   }
+  // Matches `SetCountSlots` and `CanDelegateSetOpToGroupAgg` in
+  // `executor/detail/pipeline/ooc_setop_incsort_sink.cpp`.
+  auto set_count_slots = [](SO kind, size_t sources) noexcept -> size_t {
+    if (kind == SO::kUnion) {
+      return std::min(sources, size_t{1});
+    }
+    if (kind == SO::kExcept) {
+      return std::min(sources, size_t{2});
+    }
+    return sources;
+  };
+  auto can_delegate_to_group_agg = [&]() -> bool {
+    if (op == SO::kUnionAll || base_plans.empty()) {
+      return false;
+    }
+    const size_t width = first_sc.ColumnCount();
+    const size_t slots = set_count_slots(op, base_plans.size());
+    if (width == 0 || slots == 0 || slots > 32U) {
+      return false;
+    }
+    for (size_t c = 0; c < width; ++c) {
+      const Column& fc = first_sc.GetColumn(c);
+      const VT vt = fc.Type();
+      if (fc.GetCollation() != 0 || fc.IsVector()) {
+        return false;
+      }
+      if (vt != VT::kInt64 && vt != VT::kDate && vt != VT::kTime &&
+          vt != VT::kDouble && vt != VT::kVarChar && vt != VT::kBytes &&
+          vt != VT::kTimestamp && vt != VT::kDatetime && vt != VT::kInterval &&
+          vt != VT::kNumeric) {
+        return false;
+      }
+      for (size_t bi = 1; bi < base_plans.size(); ++bi) {
+        const Column& cc = base_plans[bi]->GetSchema().GetColumn(c);
+        if (cc.Type() != vt || cc.GetCollation() != 0 || cc.IsVector() ||
+            cc.IsUnsigned() != fc.IsUnsigned() || cc.IsBool() != fc.IsBool()) {
+          return false;
+        }
+        if (vt == VT::kNumeric) {
+          if (cc.NumericPrecision() != fc.NumericPrecision() ||
+              cc.NumericScale() != fc.NumericScale()) {
+            return false;
+          }
+          if (cc.GetDeclaredNumericKind() != fc.GetDeclaredNumericKind() &&
+              (fc.NumericPrecision() != 0 || fc.HasNumericScale())) {
+            return false;
+          }
+        }
+      }
+    }
+    return true;
+  };
+  double op_cpu = in_rows;
+  double op_spill = 0.0;
+  std::optional<double> union_distinct_rows;
+  if (op != SO::kUnionAll) {
+    c::MemoryBudget hmem =
+        c::EffectiveMemoryBudget(a.ctx, first_sc,
+                                 c::DefaultPlannerOperatorMemoryBudgetBytes(
+                                     a.ctx.concurrent_blocking_ops),
+                                 64);
+    if (can_delegate_to_group_agg()) {
+      union_distinct_rows =
+          ToD(SetOperationPlan::EstimateOutputRows(SO::kUnion, card_inputs));
+      // `OocSetOpCoordinator` inserts all branches' tuples into a single
+      // `OocGroupAggSink` (`Init(ctx, 1)`), so resident groups scale with the
+      // union of distinct keys across all branches rather than output rows.
+      const double unique_rows = std::clamp(*union_distinct_rows, 0.0, in_rows);
+      const size_t agg_slots =
+          op == SO::kUnion ? 0U : set_count_slots(op, base_plans.size());
+      if (first_sc.ColumnCount() <= 16U) {
+        const size_t base_rb =
+            static_cast<size_t>(std::max(1.0, std::floor(hmem.row_size_bytes)));
+        hmem.row_size_bytes =
+            ToD(ComputeDistinctR17RowBytes(first_sc, a.ctx, base_rb) +
+                (agg_slots * sizeof(int64_t)));
+        op_cpu = in_rows * (agg_slots == 0U ? 0.85 : 0.90);
+      }
+      op_spill = SpillStreamCost(unique_rows, hmem);
+    } else {
+      op_spill = SpillStreamCost(in_rows, hmem);
+    }
+  }
+  const double op_cost = op_cpu + op_spill;
   const double out_rows =
       op == SO::kUnionAll
           ? in_rows
-          : ToD(SetOperationPlan::EstimateOutputRows(op, card_inputs));
+          : (op == SO::kUnion && union_distinct_rows.has_value()
+                 ? *union_distinct_rows
+                 : ToD(SetOperationPlan::EstimateOutputRows(op, card_inputs)));
   const auto make_unsorted_alt = [&](std::vector<Plan> ps) {
     Alt alt = MkAlt(make_shared<SetOperationPlan>(std::move(ps), op), op_cost,
                     out_rows);

@@ -13458,5 +13458,153 @@ TEST_F(ImplementationRulesTest,
   ASSERT_SUCCESS(tx.Abort());
 }
 
+TEST_F(ImplementationRulesTest, ImplSetOpModelsR17CompactGroupAggDelegation) {
+  const std::string sfx = RandomString(8);
+  TransactionContext tx = db_->BeginContext();
+  auto make_scan = [&](const std::string& name, std::vector<Column> cols,
+                       size_t rows, size_t ndv) -> Plan {
+    const Schema sc(name + "_" + sfx, std::move(cols));
+    EXPECT_EQ(db_->CreateTable(tx, sc).GetStatus(), Status::kSuccess);
+    auto tbl_or = tx.GetTable(std::string(sc.Name()));
+    EXPECT_EQ(tbl_or.GetStatus(), Status::kSuccess);
+    TableStatistics ts(sc);
+    std::vector<ColumnStats> cstats;
+    cstats.reserve(sc.ColumnCount());
+    for (size_t i = 0; i < sc.ColumnCount(); ++i) {
+      cstats.push_back(ColumnStats::FromRawParts(sc.GetColumn(i).Type(), rows,
+                                                 0, ndv, {}, {}, {}, {}, 0.0));
+    }
+    ts.Assign(rows, std::move(cstats), 1, true);
+    return std::make_shared<FullScanPlan>(*tbl_or.Value(), std::move(ts));
+  };
+
+  auto run_setop = [&](LogicalOperator op, const std::vector<Plan>& branches,
+                       double rows_each, size_t budget) {
+    Memo memo;
+    std::vector<std::string> rels;
+    std::vector<GroupId> kids;
+    std::vector<BestPlan> bps;
+    rels.reserve(branches.size());
+    kids.reserve(branches.size());
+    bps.reserve(branches.size());
+    for (size_t i = 0; i < branches.size(); ++i) {
+      const std::string r = "b" + std::to_string(i);
+      rels.push_back(r);
+      const GroupId g = memo.EnsureGroup({r});
+      kids.push_back(g);
+      bps.push_back(BestPlan{
+          .plan = branches[i], .estimated_rows = rows_each, .group = g});
+    }
+    const GroupId root = memo.EnsureDerivedGroup(rels, "setop");
+    LogicalExpression le{.operation = op, .children = std::move(kids)};
+    RuleContext rctx;
+    rctx.effective_dop = 1;
+    rctx.operator_memory_budget_bytes = budget;
+    const auto alts =
+        FindRule("set_operation").Apply(memo, root, le, bps, {}, rctx);
+    EXPECT_FALSE(alts.empty());
+    return alts.empty() ? PlanAlternative{} : alts[0];
+  };
+
+  // Low-cardinality INTERSECT DISTINCT over (INT64, DATE): 2 * 100k rows,
+  // NDV = 10 per column -> <= 100 distinct pairs per branch -> unique_rows
+  // <= 200 (0 spill under 64 KiB) and discounted compact CPU (< in_rows).
+  const Plan a_ok =
+      make_scan("c2p12_a",
+                {Column("k", ValueType::kInt64), Column("d", ValueType::kDate)},
+                100000, 10);
+  const Plan b_ok =
+      make_scan("c2p12_b",
+                {Column("k", ValueType::kInt64), Column("d", ValueType::kDate)},
+                100000, 10);
+  const auto inter_ok = run_setop(LogicalOperator::kIntersect, {a_ok, b_ok},
+                                  100000.0, size_t{64} << 10);
+  const auto union_ok = run_setop(LogicalOperator::kUnion, {a_ok, b_ok},
+                                  100000.0, size_t{64} << 10);
+  EXPECT_DOUBLE_EQ(inter_ok.cost_breakdown.spill_io, 0.0);
+  EXPECT_DOUBLE_EQ(inter_ok.cost_breakdown.cpu, 200000.0 * 0.90);
+  EXPECT_DOUBLE_EQ(union_ok.cost_breakdown.cpu, 200000.0 * 0.85);
+  EXPECT_LT(union_ok.cost_breakdown.cpu, inter_ok.cost_breakdown.cpu);
+
+  // Ineligible schemas (collated, ARRAY, kNull, mixed signedness, mismatched
+  // NUMERIC scale, VECTOR) fail closed to non-R17 pricing (cpu == in_rows,
+  // spill_io > 0 under 64 KiB).
+  Column ci("k", ValueType::kVarChar);
+  ci.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const Plan p_ci = make_scan("c2p12_ci", {ci}, 100000, 100);
+  const Plan p_arr =
+      make_scan("c2p12_arr", {Column("k", ValueType::kArray)}, 100000, 100);
+  const Plan p_null = std::make_shared<ValuesPlan>(
+      Schema("c2p12_null", {Column("k", ValueType::kNull)}),
+      std::vector<Row>{});
+  Column u_col("k", ValueType::kInt64);
+  u_col.SetUnsigned(true);
+  const Plan p_u = make_scan("c2p12_u", {u_col}, 100000, 100);
+  Column b_col("k", ValueType::kInt64);
+  b_col.SetBool(true);
+  const Plan p_b = make_scan("c2p12_bool", {b_col}, 100000, 2);
+  const Plan p_s =
+      make_scan("c2p12_s", {Column("k", ValueType::kInt64)}, 100000, 100);
+  Column n1("k", ValueType::kNumeric);
+  n1.SetDeclaredNumericKind(DeclaredNumericKind::kNumeric);
+  n1.SetNumericParameters(10, 2);
+  Column n2("k", ValueType::kNumeric);
+  n2.SetDeclaredNumericKind(DeclaredNumericKind::kNumeric);
+  n2.SetNumericParameters(10, 4);
+  const Plan p_n1 = make_scan("c2p12_n1", {n1}, 100000, 100);
+  const Plan p_n2 = make_scan("c2p12_n2", {n2}, 100000, 100);
+  for (const auto& pair : std::vector<std::pair<Plan, Plan>>{{p_ci, p_ci},
+                                                             {p_arr, p_arr},
+                                                             {p_null, p_null},
+                                                             {p_s, p_u},
+                                                             {p_s, p_b},
+                                                             {p_n1, p_n2}}) {
+    const auto alt =
+        run_setop(LogicalOperator::kIntersect, {pair.first, pair.second},
+                  100000.0, size_t{64} << 10);
+    EXPECT_DOUBLE_EQ(alt.cost_breakdown.cpu, 200000.0);
+    EXPECT_GT(alt.cost_breakdown.spill_io, 0.0);
+  }
+
+  // > 16 columns still deduplicates onto unique_rows via OocGroupAggSink, but
+  // does not receive CompactState's CPU discount.
+  std::vector<Column> wide_cols;
+  wide_cols.reserve(17);
+  for (int i = 0; i < 17; ++i) {
+    wide_cols.emplace_back("c" + std::to_string(i), ValueType::kInt64);
+  }
+  const Plan p_wide = make_scan("c2p12_w", wide_cols, 100000, 1);
+  const auto wide_alt = run_setop(LogicalOperator::kUnion, {p_wide, p_wide},
+                                  100000.0, size_t{64} << 10);
+  EXPECT_DOUBLE_EQ(wide_alt.cost_breakdown.cpu, 200000.0);
+  EXPECT_DOUBLE_EQ(wide_alt.cost_breakdown.spill_io, 0.0);
+
+  // 33-way INTERSECT exceeds the 32-slot limit and falls back, while 33-way
+  // UNION (1 slot) and EXCEPT (2 slots) remain R17-eligible.
+  const std::vector<Plan> thirty_three(33, p_s);
+  const auto inter_33 = run_setop(LogicalOperator::kIntersect, thirty_three,
+                                  10000.0, size_t{256} << 10);
+  const auto union_33 = run_setop(LogicalOperator::kUnion, thirty_three,
+                                  10000.0, size_t{256} << 10);
+  const auto except_33 = run_setop(LogicalOperator::kExcept, thirty_three,
+                                   10000.0, size_t{256} << 10);
+  EXPECT_DOUBLE_EQ(inter_33.cost_breakdown.cpu, 330000.0);
+  EXPECT_GT(inter_33.cost_breakdown.spill_io, 0.0);
+  EXPECT_DOUBLE_EQ(union_33.cost_breakdown.cpu, 330000.0 * 0.85);
+  EXPECT_DOUBLE_EQ(except_33.cost_breakdown.cpu, 330000.0 * 0.90);
+
+  // Disjoint INTERSECT still sizes spill on union of distinct rows (10k + 10k)
+  // rather than the smaller intersection output estimate.
+  const Plan d_a =
+      make_scan("c2p12_da", {Column("k", ValueType::kInt64)}, 10000, 10000);
+  const Plan d_b =
+      make_scan("c2p12_db", {Column("k", ValueType::kInt64)}, 10000, 10000);
+  const auto inter_big_ndv = run_setop(LogicalOperator::kIntersect, {d_a, d_b},
+                                       10000.0, size_t{64} << 10);
+  EXPECT_GT(inter_big_ndv.cost_breakdown.spill_io, 0.0);
+
+  ASSERT_SUCCESS(tx.Abort());
+}
+
 }  // namespace
 }  // namespace tinylamb
