@@ -149,6 +149,9 @@ bool CodegenBuilder::EmitHtProbeStage(const StageProgram& stage,
   const bool first_hit = out == Out::kFirstHitExpand;
   const bool fused_direct = direct && !star && first_hit;
   constexpr uint64_t kEmpty = FlatAoS16Slot::kEmpty;
+  // Keep `fused_direct` at `offsetof(Desc, out_cont_probe)` so LLVM LICM does
+  // not hoist all three cold continuation pointers into the small-loop
+  // preheader (3 live GPRs instead of 1 `desc` GPR).
   LFn* fn = OpenDescFn(
       u.i64, fn_name,
       fused_direct ? offsetof(Desc, out_cont_probe) : sizeof(Desc), tier);
@@ -380,44 +383,53 @@ bool CodegenBuilder::EmitHtProbeStage(const StageProgram& stage,
                           true);
               } else if (fused_direct) {
                 Val* is_hit = u.Ne(head, u.I64(kEmpty));
-                EmitIfThen(u, is_hit, "da.hit", [&] {
-                  Val* pr32 = Trunc(u, lane, u.i32);
-                  u.StoreAt(u.i32, pr32, out_probe, n_cur, alignof(uint32_t),
-                            true);
-                  Val* final_row = u.IfElse(
-                      IsNotNullP(u, entries), "da.ent",
-                      [&]() -> Val* {
-                        Val* brow = Trunc(
-                            u,
-                            u.Load(u.i64, EmitRecord16(u, entries, head), 16),
-                            u.i32);
-                        Val* bnext =
-                            u.Load(u.i64, EmitRecord16(u, entries, head, 8), 8);
-                        EmitIfThen(
-                            u, u.Ne(bnext, u.I64(kEmpty)), "da.cont",
-                            [&] {
-                              Val* occ = field(&Desc::out_cont_count);
-                              occ_bases.push_back(occ);
-                              Val* cc = u.Load(u.i64, occ, alignof(uint64_t));
-                              u.Store(u.b.CreateAdd(cc, u.I64(1), "", true),
-                                      occ);
-                              Val* ocp = field(&Desc::out_cont_probe);
-                              ocp_bases.push_back(ocp);
-                              u.StoreAt(u.i32, pr32, ocp, cc, alignof(uint32_t),
-                                        true);
-                              Val* ocn = field(&Desc::out_cont_next);
-                              ocn_bases.push_back(ocn);
-                              u.StoreAt(u.i64, bnext, ocn, cc,
-                                        alignof(uint64_t), true);
-                            },
-                            u.UnlikelyWeights());
-                        return brow;
-                      },
-                      [&]() -> Val* { return Trunc(u, head, u.i32); });
-                  u.StoreAt(u.i32, final_row, out_build, n_cur,
-                            alignof(uint32_t), true);
-                });
-                n_cur = u.Add(n_cur, u.Z64(is_hit));
+                n_cur = u.IfElse(
+                    is_hit, "da.hit",
+                    [&]() -> Val* {
+                      Val* pr32 = Trunc(u, lane, u.i32);
+                      u.StoreAt(u.i32, pr32, out_probe, n_cur,
+                                alignof(uint32_t), true);
+                      // Store `out_build[n_cur]` before the unlikely `da.cont`
+                      // block so `brow` is dead across continuation writes and
+                      // frees a scratch GPR (zero red-zone spills in da.cont).
+                      BB* ent_bb = u.BB(fn, "da.ent.t");
+                      BB* raw_bb = u.BB(fn, "da.ent.f");
+                      BB* done_bb = u.BB(fn, "da.ent.m");
+                      CBr(u, IsNotNullP(u, entries), ent_bb, raw_bb);
+                      SetIP(u, ent_bb);
+                      Val* brow = Trunc(
+                          u, u.Load(u.i64, EmitRecord16(u, entries, head), 16),
+                          u.i32);
+                      u.StoreAt(u.i32, brow, out_build, n_cur,
+                                alignof(uint32_t), true);
+                      Val* bnext =
+                          u.Load(u.i64, EmitRecord16(u, entries, head, 8), 8);
+                      EmitIfThen(
+                          u, u.Ne(bnext, u.I64(kEmpty)), "da.cont",
+                          [&] {
+                            Val* occ = field(&Desc::out_cont_count);
+                            occ_bases.push_back(occ);
+                            Val* cc = u.Load(u.i64, occ, alignof(uint64_t));
+                            u.Store(u.b.CreateAdd(cc, u.I64(1), "", true), occ);
+                            Val* ocp = field(&Desc::out_cont_probe);
+                            ocp_bases.push_back(ocp);
+                            u.StoreAt(u.i32, pr32, ocp, cc, alignof(uint32_t),
+                                      true);
+                            Val* ocn = field(&Desc::out_cont_next);
+                            ocn_bases.push_back(ocn);
+                            u.StoreAt(u.i64, bnext, ocn, cc, alignof(uint64_t),
+                                      true);
+                          },
+                          u.UnlikelyWeights());
+                      Br(u, done_bb);
+                      SetIP(u, raw_bb);
+                      u.StoreAt(u.i32, Trunc(u, head, u.i32), out_build, n_cur,
+                                alignof(uint32_t), true);
+                      Br(u, done_bb);
+                      SetIP(u, done_bb);
+                      return u.Add(n_cur, u.I64(1));
+                    },
+                    [&]() -> Val* { return n_cur; });
               } else {
                 n_cur = append(lane, head, n_cur);
               }
@@ -699,6 +711,7 @@ bool CodegenBuilder::EmitHtProbeCompositeStage(JitHtProbeStage::Kernel kernel,
   auto fm = [&](auto HtTupleMultiInt64Desc::* m) { return DescField(darg, m); };
   auto fc = [&](auto HtTupleCompositeDesc::* m) { return DescField(darg, m); };
   vector<const Val*> ocp_bases, ocn_bases, occ_bases;
+  vector<const Val*> heads_bases, scratch_bases, in_ptrs, tuple_ptrs;
   vector<const Val*> next_bases, salt_bases, bptrs_bases, out_probe_bases,
       out_build_bases;
   auto track = [](Val* v, vector<const Val*>& dst) -> Val* {
@@ -719,32 +732,49 @@ bool CodegenBuilder::EmitHtProbeCompositeStage(JitHtProbeStage::Kernel kernel,
     return track(f(&CDesc::out_build), out_build_bases);
   };
 
-  Val* mode = load_mode();
-  Val* heads = f(&CDesc::heads);
-  Val* mask = f(&CDesc::mask);
-  Val* sel = f(&CDesc::sel);
+  const bool defer_desc = !is_u128;
+  Val* mode = defer_desc ? nullptr : load_mode();
+  Val* heads = defer_desc ? nullptr : track(f(&CDesc::heads), heads_bases);
+  Val* mask = defer_desc ? nullptr : f(&CDesc::mask);
+  Val* sel = defer_desc ? nullptr : f(&CDesc::sel);
   Val* begin = f(&CDesc::begin);
   Val* end = f(&CDesc::end);
 
   Val* null0 = is_u128 ? fu(&HtTupleU128Desc::null0) : nullptr;
   Val* null1 = is_u128 ? fu(&HtTupleU128Desc::null1) : nullptr;
-  Val* num_keys = is_multi  ? fm(&HtTupleMultiInt64Desc::num_keys)
-                  : is_comp ? fc(&HtTupleCompositeDesc::num_keys)
-                            : u.I64(2);
-  Val* build_offsets =
-      is_multi ? fm(&HtTupleMultiInt64Desc::build_offsets) : nullptr;
-  Val* cols_arr = is_multi ? fm(&HtTupleMultiInt64Desc::cols) : nullptr;
-  Val* nulls_arr = is_multi ? fm(&HtTupleMultiInt64Desc::nulls) : nullptr;
-  Val* key_cols = is_comp ? fc(&HtTupleCompositeDesc::key_cols) : nullptr;
-  Val* scratch = is_multi  ? fm(&HtTupleMultiInt64Desc::scratch)
-                 : is_comp ? fc(&HtTupleCompositeDesc::scratch)
-                           : nullptr;
+  Val* num_keys = defer_desc ? nullptr : u.I64(2);
+  Val* key_cols = nullptr;
+  Val* scratch = nullptr;
+
+  auto load_sel = [&] { return sel ? sel : f(&CDesc::sel); };
+
+  auto load_heads = [&] {
+    return heads ? heads : track(f(&CDesc::heads), heads_bases);
+  };
+  auto load_mask = [&] { return mask ? mask : f(&CDesc::mask); };
+  auto load_num_keys = [&] {
+    return num_keys ? num_keys
+                    : (is_multi ? fm(&HtTupleMultiInt64Desc::num_keys)
+                                : fc(&HtTupleCompositeDesc::num_keys));
+  };
+  auto load_key_cols = [&] {
+    return key_cols ? key_cols
+                    : track(fc(&HtTupleCompositeDesc::key_cols), in_ptrs);
+  };
+  auto load_scratch = [&] {
+    return scratch ? scratch
+                   : track(is_multi ? fm(&HtTupleMultiInt64Desc::scratch)
+                                    : fc(&HtTupleCompositeDesc::scratch),
+                           scratch_bases);
+  };
 
   constexpr uint32_t kNil32 = std::numeric_limits<uint32_t>::max();
   Val* nil32 = u.I32(kNil32);
   Val* nil64 = u.I64(kNil32);
-  Val* has_sel = IsNotNullP(u, sel);
-  Val* want_pf = Uge(u, mask, u.I64(JitHtProbeStage::kPrefetchMinMask));
+  Val* has_sel = sel ? IsNotNullP(u, sel) : nullptr;
+  Val* want_pf = is_u128
+                     ? Uge(u, mask, u.I64(JitHtProbeStage::kPrefetchMinMask))
+                     : static_cast<Val*>(BFalse(u));
 
   BB* corrupt_bb = is_comp ? u.BB(fn, "htc.corrupt") : nullptr;
   if (corrupt_bb != nullptr) {
@@ -755,33 +785,25 @@ bool CodegenBuilder::EmitHtProbeCompositeStage(JitHtProbeStage::Kernel kernel,
 
   // Track all indirect input pointers in `in_ptrs` and tuple row pointers in
   // `tuple_ptrs` so `!noalias` decouples output stores from every input load.
-  vector<const Val*> in_ptrs;
-  vector<const Val*> tuple_ptrs;
   if (is_u128) {
     in_ptrs.insert(in_ptrs.end(), {null0, null1});
-  } else if (is_multi) {
-    in_ptrs.insert(in_ptrs.end(), {build_offsets, cols_arr, nulls_arr});
-  } else {
-    in_ptrs.push_back(key_cols);
   }
 
   auto load_col0 = [&] { return track(fu(&HtTupleU128Desc::col0), in_ptrs); };
   auto load_col1 = [&] { return track(fu(&HtTupleU128Desc::col1), in_ptrs); };
-  {
-    // Initialize `*out_cont_count = 0` once so the probe loop does not carry a
-    // `cont_n` PHI across iterations; only cold `htc.ecw` touches it.
-    Val* occ0 = track(load_occ(), occ_bases);
-    EmitIfThen(u, IsNotNullP(u, occ0), "htc.zc",
-               [&] { u.Store(u.I64(0), occ0); });
-  }
+  // Every `MakeTupleCommonDesc` caller initializes `uint64_t ccnt = 0;` so we
+  // do not load/store `*out_cont_count` in the entry block (which would CSE
+  // with cold `htc.ecw` and spill `out_cont_count` across the whole loop).
   auto map_row = [&](Val* r) -> pair<Val*, Val*> {
+    Val* cur_sel = load_sel();
+    Val* cur_has_sel = has_sel ? has_sel : IsNotNullP(u, cur_sel);
     Val* pr = u.IfElse(
-        has_sel, "htc.sel",
+        cur_has_sel, "htc.sel",
         [&]() -> Val* {
-          return u.Z64(u.LoadAt(u.i32, sel, r, alignof(uint32_t), true));
+          return u.Z64(u.LoadAt(u.i32, cur_sel, r, alignof(uint32_t), true));
         },
         [&]() -> Val* { return r; });
-    return {pr, u.And(has_sel, u.Eq(pr, u.I64(uint64_t{kNullRowIndex})))};
+    return {pr, u.And(cur_has_sel, u.Eq(pr, u.I64(uint64_t{kNullRowIndex})))};
   };
 
   auto u128_is_null = [&](Val* nr, Val* pr, const char* t0, const char* t1) {
@@ -840,34 +862,107 @@ bool CodegenBuilder::EmitHtProbeCompositeStage(JitHtProbeStage::Kernel kernel,
       u_k0 = u.Phi2(u.i64, u.I64(0), k_pre, lk0, k_load);
       u_k1 = u.Phi2(u.i64, u.I64(0), k_pre, lk1, k_load);
       h_val = u.Phi2(u.i64, u.I64(0), k_pre, lh, k_load);
+    } else if (is_multi) {
+      // Split multi-int64 key probing into (1) optional null scan and (2) hash
+      // loop storing into `scratch` so each inner loop stays within x86-64 GPRs
+      // and `htc.eq` reads `scratch` without keeping `pr`/`sel`/`cols` live.
+      BB* kl_pre = CurBB(u);
+      BB* kl_go = u.BB(fn, "htc.kg");
+      BB* kn_pre = u.BB(fn, "htc.knp");
+      BB* kn_hdr = u.BB(fn, "htc.knh");
+      BB* kn_step = u.BB(fn, "htc.kns");
+      BB* kn_done = u.BB(fn, "htc.knd");
+      BB* kh_hdr = u.BB(fn, "htc.kh");
+      BB* kh_body = u.BB(fn, "htc.kb");
+      BB* kl_done = u.BB(fn, "htc.kdone");
+      CBr(u, is_nr, kl_done, kl_go, u.UnlikelyWeights());
+      SetIP(u, kl_go);
+      Val* na_k = track(fm(&HtTupleMultiInt64Desc::nulls), in_ptrs);
+      CBr(u, IsNullP(u, na_k), kn_done, kn_pre);
+      SetIP(u, kn_pre);
+      Val* nk_n = load_num_keys();
+      Br(u, kn_hdr);
+      SetIP(u, kn_hdr);
+      auto* ni = u.b.CreatePHI(u.i64, 2, "htc.ni");
+      ni->addIncoming(u.I64(0), kn_pre);
+      CBr(u, u.Ult(ni, nk_n), kn_step, kn_done);
+      SetIP(u, kn_step);
+      Val* nbm = u.LoadAt(u.ptr, na_k, ni, alignof(void*), true);
+      in_ptrs.push_back(nbm);
+      Val* kn = EmitLaneNulls(1U, nbm, pr, true);
+      BB* kn_from = CurBB(u);
+      BB* kn_nxt = u.BB(fn, "htc.knn");
+      CBr(u, kn, kl_done, kn_nxt, u.UnlikelyWeights());
+      SetIP(u, kn_nxt);
+      ni->addIncoming(u.b.CreateAdd(ni, u.I64(1), "", true), kn_nxt);
+      Br(u, kn_hdr);
+      SetIP(u, kn_done);
+      Val* nk_k = load_num_keys();
+      Val* ca_k = track(fm(&HtTupleMultiInt64Desc::cols), in_ptrs);
+      Val* sc_k = load_scratch();
+      Br(u, kh_hdr);
+      SetIP(u, kh_hdr);
+      auto* ki = u.b.CreatePHI(u.i64, 2, "htc.ki");
+      auto* kh = u.b.CreatePHI(u.i64, 2, "htc.khv");
+      ki->addIncoming(u.I64(0), kn_done);
+      kh->addIncoming(u.I64(0), kn_done);
+      CBr(u, u.Ult(ki, nk_k), kh_body, kl_done);
+      SetIP(u, kh_body);
+      Val* col_p = u.LoadAt(u.ptr, ca_k, ki, alignof(void*), true);
+      in_ptrs.push_back(col_p);
+      Val* ev = u.LoadAt(u.i64, col_p, pr, alignof(uint64_t), true);
+      u.StoreAt(u.i64, ev, sc_k, ki, alignof(uint64_t), true);
+      Val* eh = EmitHashInt64(u, ev);
+      Val* next_h = u.Sel(u.Eq(ki, u.I64(0)), eh, EmitHashCombine64(u, kh, eh));
+      ki->addIncoming(u.b.CreateAdd(ki, u.I64(1), "", true), kh_body);
+      kh->addIncoming(next_h, kh_body);
+      Br(u, kh_hdr);
+      SetIP(u, kl_done);
+      is_null = EmitPhi(
+          u, u.i1,
+          {{BTrue(u), kl_pre}, {BTrue(u), kn_from}, {BFalse(u), kh_hdr}});
+      is_miss = BFalse(u);
+      h_val = EmitPhi(u, u.i64,
+                      {{u.I64(0), kl_pre}, {u.I64(0), kn_from}, {kh, kh_hdr}});
     } else {
       BB* kl_pre = CurBB(u);
+      BB* kl_go = u.BB(fn, "htc.kg");
       BB* kl_hdr = u.BB(fn, "htc.kh");
       BB* kl_step = u.BB(fn, "htc.ks");
       BB* kl_val = u.BB(fn, "htc.kv");
       BB* kl_done = u.BB(fn, "htc.kdone");
-      CBr(u, is_nr, kl_done, kl_hdr, u.UnlikelyWeights());
+      CBr(u, is_nr, kl_done, kl_go, u.UnlikelyWeights());
+      // Hoist per-key descriptor pointers into the non-null preheader of
+      // `htc.kh` (still conditional on `!is_nr` so entry does not spill them,
+      // while avoiding invariant reloads inside the inner `htc.kh` loop).
+      SetIP(u, kl_go);
+      Val* nk_k = load_num_keys();
+      Val* na_k = nullptr;
+      Val* ca_k = nullptr;
+      Val* kc_k = load_key_cols();
+      Val* sc_k = load_scratch();
+      Br(u, kl_hdr);
       SetIP(u, kl_hdr);
       auto* ki = u.b.CreatePHI(u.i64, 2, "htc.ki");
       auto* kh = u.b.CreatePHI(u.i64, 2, "htc.khv");
       auto* km = u.b.CreatePHI(u.i1, 2, "htc.km");
-      ki->addIncoming(u.I64(0), kl_pre);
-      kh->addIncoming(u.I64(0), kl_pre);
-      km->addIncoming(BFalse(u), kl_pre);
-      CBr(u, u.Ult(ki, num_keys), kl_step, kl_done);
+      ki->addIncoming(u.I64(0), kl_go);
+      kh->addIncoming(u.I64(0), kl_go);
+      km->addIncoming(BFalse(u), kl_go);
+      CBr(u, u.Ult(ki, nk_k), kl_step, kl_done);
       SetIP(u, kl_step);
       Val* k_nbm = nullptr;
       Val* k_col_ptr = nullptr;
       if (is_multi) {
-        Val* has_nulls = IsNotNullP(u, nulls_arr);
+        Val* has_nulls = IsNotNullP(u, na_k);
         k_nbm = u.IfElse(
             has_nulls, "htc.mnb",
             [&]() -> Val* {
-              return u.LoadAt(u.ptr, nulls_arr, ki, alignof(void*), true);
+              return u.LoadAt(u.ptr, na_k, ki, alignof(void*), true);
             },
             [&]() -> Val* { return llvm::ConstantPointerNull::get(u.ptr); });
       } else {
-        k_col_ptr = IGep(u, u.i8, key_cols, u.Mul(ki, u.I64(sizeof(CCol))));
+        k_col_ptr = IGep(u, u.i8, kc_k, u.Mul(ki, u.I64(sizeof(CCol))));
         k_nbm =
             u.Load(u.ptr, FieldPtr(k_col_ptr, &CCol::null_bm), alignof(void*));
       }
@@ -880,7 +975,7 @@ bool CodegenBuilder::EmitHtProbeCompositeStage(JitHtProbeStage::Kernel kernel,
       Val* elem_h = nullptr;
       Val* next_miss = km;
       if (is_multi) {
-        Val* ck = u.LoadAt(u.ptr, cols_arr, ki, alignof(void*), true);
+        Val* ck = u.LoadAt(u.ptr, ca_k, ki, alignof(void*), true);
         in_ptrs.push_back(ck);
         elem_v = u.LoadAt(u.i64, ck, pr, alignof(int64_t), true);
         elem_h = EmitHashInt64(u, elem_v);
@@ -951,7 +1046,7 @@ bool CodegenBuilder::EmitHtProbeCompositeStage(JitHtProbeStage::Kernel kernel,
             u, u.i1,
             {{km, cv_i64}, {BTrue(u), cv_rm_from}, {BFalse(u), cv_hit}});
       }
-      u.StoreAt(u.i64, elem_v, scratch, ki, alignof(uint64_t), true);
+      u.StoreAt(u.i64, elem_v, sc_k, ki, alignof(uint64_t), true);
       Val* next_h =
           u.Sel(u.Eq(ki, u.I64(0)), elem_h, EmitHashCombine64(u, kh, elem_h));
       Val* ki1 = u.b.CreateAdd(ki, u.I64(1), "", true);
@@ -979,15 +1074,19 @@ bool CodegenBuilder::EmitHtProbeCompositeStage(JitHtProbeStage::Kernel kernel,
     BB* p_cmp = u.BB(fn, "htc.cc");
     BB* p_nxt = u.BB(fn, "htc.cn");
     BB* p_emit = u.BB(fn, "htc.em");
+    Val* pre_mask = (is_multi || is_u128)
+                        ? static_cast<Val*>(u.I64(0b10100ULL))
+                        : u.Sel(is_null, u.I64(0b10100ULL), u.I64(0b11100ULL));
     CBr(u, u.Or(is_null, is_miss), p_emit, p_probe);
     SetIP(u, p_probe);
-    Val* bucket = u.And(h_val, mask);
+    Val* bucket = u.And(h_val, load_mask());
     Val* want_salt =
         Trunc(u, u.LShr(h_val, u.I64(HashSpec::kSaltShift)), u.i16);
-    Val* head32 = u.LoadAt(u.i32, heads, bucket, alignof(uint32_t), true);
-    Val* next_p = load_next();
-    Val* salt_p = load_salt();
-    Val* bptrs_p = load_bptrs();
+    Val* head32 =
+        u.LoadAt(u.i32, load_heads(), bucket, alignof(uint32_t), true);
+    Val* next_p = defer_desc ? nullptr : load_next();
+    Val* salt_p = defer_desc ? nullptr : load_salt();
+    Val* bptrs_p = defer_desc ? nullptr : load_bptrs();
     Br(u, p_hdr);
     SetIP(u, p_hdr);
     auto* cur32 = u.b.CreatePHI(u.i32, 2, "htc.e");
@@ -995,14 +1094,17 @@ bool CodegenBuilder::EmitHtProbeCompositeStage(JitHtProbeStage::Kernel kernel,
     CBr(u, u.Eq(cur32, nil32), p_emit, p_cmp);
     SetIP(u, p_cmp);
     Val* cur64 = u.Z64(cur32);
-    EmitPrefetch(u, IGep(u, u.ptr, bptrs_p, cur64), false);
-    Val* esalt = u.LoadAt(u.i16, salt_p, cur64, alignof(uint16_t), true);
+    EmitPrefetch(u, IGep(u, u.ptr, bptrs_p ? bptrs_p : load_bptrs(), cur64),
+                 false);
+    Val* esalt = u.LoadAt(u.i16, salt_p ? salt_p : load_salt(), cur64,
+                          alignof(uint16_t), true);
     Val* eq = u.IfElse(
         u.Eq(esalt, want_salt), "htc.eq",
         [&]() -> Val* {
           Val* bptr = nullptr;
           if (!is_comp) {
-            bptr = u.LoadAt(u.ptr, bptrs_p, cur64, alignof(void*), true);
+            bptr = u.LoadAt(u.ptr, bptrs_p ? bptrs_p : load_bptrs(), cur64,
+                            alignof(void*), true);
             tuple_ptrs.push_back(bptr);
           }
           if (is_u128) {
@@ -1010,6 +1112,13 @@ bool CodegenBuilder::EmitHtProbeCompositeStage(JitHtProbeStage::Kernel kernel,
             Val* b1 = load_u64_unaligned(bptr, fu(&HtTupleU128Desc::off1));
             return u.Eq(u.Or(u.Xor(u_k0, b0), u.Xor(u_k1, b1)), u.I64(0));
           }
+          Val* nk_eq = load_num_keys();
+          Val* bo_eq =
+              is_multi
+                  ? track(fm(&HtTupleMultiInt64Desc::build_offsets), in_ptrs)
+                  : nullptr;
+          Val* sc_eq = load_scratch();
+          Val* kc_eq = is_comp ? load_key_cols() : nullptr;
           BB* eq_pre = CurBB(u);
           BB* eq_hdr = u.BB(fn, "htc.eh");
           BB* eq_step = u.BB(fn, "htc.es");
@@ -1018,16 +1127,16 @@ bool CodegenBuilder::EmitHtProbeCompositeStage(JitHtProbeStage::Kernel kernel,
           SetIP(u, eq_hdr);
           auto* ek = u.b.CreatePHI(u.i64, 2);
           ek->addIncoming(u.I64(0), eq_pre);
-          CBr(u, u.Ult(ek, num_keys), eq_step, eq_done);
+          CBr(u, u.Ult(ek, nk_eq), eq_step, eq_done);
           SetIP(u, eq_step);
-          Val* want_v = u.LoadAt(u.i64, scratch, ek, alignof(uint64_t), true);
+          Val* want_v = u.LoadAt(u.i64, sc_eq, ek, alignof(uint64_t), true);
           Val* got_v = nullptr;
           if (is_multi) {
             got_v = load_u64_unaligned(
-                bptr, u.Z64(u.LoadAt(u.i32, build_offsets, ek,
-                                     alignof(uint32_t), true)));
+                bptr,
+                u.Z64(u.LoadAt(u.i32, bo_eq, ek, alignof(uint32_t), true)));
           } else {
-            Val* cp = IGep(u, u.i8, key_cols, u.Mul(ek, u.I64(sizeof(CCol))));
+            Val* cp = IGep(u, u.i8, kc_eq, u.Mul(ek, u.I64(sizeof(CCol))));
             Val* cb = u.Z64(u.Load(u.i8, FieldPtr(cp, &CCol::code_bytes), 1));
             got_v = u.IfElse(
                 u.Eq(cb, u.I64(8)), "htc.cg",
@@ -1057,7 +1166,8 @@ bool CodegenBuilder::EmitHtProbeCompositeStage(JitHtProbeStage::Kernel kernel,
     BB* p_cmp_from = CurBB(u);
     CBr(u, eq, p_emit, p_nxt);
     SetIP(u, p_nxt);
-    Val* nxt32 = u.LoadAt(u.i32, next_p, cur64, alignof(uint32_t), true);
+    Val* nxt32 = u.LoadAt(u.i32, next_p ? next_p : load_next(), cur64,
+                          alignof(uint32_t), true);
     cur32->addIncoming(nxt32, p_nxt);
     Br(u, p_hdr);
 
@@ -1067,17 +1177,39 @@ bool CodegenBuilder::EmitHtProbeCompositeStage(JitHtProbeStage::Kernel kernel,
     Val* match32 =
         EmitPhi(u, u.i32, {{nil32, p_pre}, {nil32, p_hdr}, {cur32, p_cmp_from}},
                 "htc.m");
-    Val* m3 = u.And(mode, u.I64(7));
-    auto mode_bit = [&](uint64_t bits) {
-      return Trunc(u, u.LShr(u.I64(bits), m3), u.i1);
-    };
-    Val* is_pair = mode_bit(0b10001ULL);
+    // Pass the mode-keep bitmask directly along each incoming edge (null=20,
+    // miss=28, hit=19) so `is_null` dies before `htc.ch` instead of spilling.
+    Val* keep_mask = EmitPhi(u, u.i64,
+                             {{pre_mask, p_pre},
+                              {u.I64(0b11100ULL), p_hdr},
+                              {u.I64(0b10011ULL), p_cmp_from}},
+                             "htc.km");
     Val* found = u.Ne(match32, nil32);
-    Val* keep = u.Sel(is_null, mode_bit(0b10100ULL),
-                      u.Sel(found, mode_bit(0b10011ULL), mode_bit(0b11100ULL)));
+    auto mode_bit_of = [&](Val* m, Val* bits) {
+      return Trunc(u, u.LShr(bits, u.And(m, u.I64(7))), u.i1);
+    };
+    Val* keep =
+        mode != nullptr
+            ? mode_bit_of(mode, keep_mask)
+            : u.IfElse(
+                  found, "htc.mf",
+                  [&]() -> Val* {
+                    return mode_bit_of(load_mode(), u.I64(0b10011ULL));
+                  },
+                  [&]() -> Val* {
+                    return u.IfElse(
+                        u.Eq(keep_mask, u.I64(0b10100ULL)), "htc.mn",
+                        [&]() -> Val* {
+                          return mode_bit_of(load_mode(), u.I64(0b10100ULL));
+                        },
+                        [&]() -> Val* {
+                          return mode_bit_of(load_mode(), u.I64(0b11100ULL));
+                        });
+                  });
     Val* r32 = Trunc(u, r, u.i32);
     EmitIfThen(u, keep, "htc.ew", [&] {
       u.StoreAt(u.i32, r32, load_out_probe(), out_n, alignof(uint32_t), true);
+      Val* is_pair = mode_bit_of(mode ? mode : load_mode(), u.I64(0b10001ULL));
       EmitIfThen(u, is_pair, "htc.eb", [&] {
         u.StoreAt(u.i32, match32, load_out_build(), out_n, alignof(uint32_t),
                   true);
@@ -1109,7 +1241,7 @@ bool CodegenBuilder::EmitHtProbeCompositeStage(JitHtProbeStage::Kernel kernel,
   if (tier != JitCompileTier::kTierD) {
     vector<AliasGroup> groups{
         {"desc", {darg}},
-        {"heads", {heads}},
+        {"heads", std::move(heads_bases)},
         {"next", std::move(next_bases)},
         {"salt", std::move(salt_bases)},
         {"build_ptrs", std::move(bptrs_bases)},
@@ -1122,7 +1254,8 @@ bool CodegenBuilder::EmitHtProbeCompositeStage(JitHtProbeStage::Kernel kernel,
         {"out_cont_next", std::move(ocn_bases)},
         {"out_cont_count", std::move(occ_bases)},
     };
-    if (scratch != nullptr) groups.push_back({"scratch", {scratch}});
+    if (!scratch_bases.empty())
+      groups.push_back({"scratch", std::move(scratch_bases)});
     TagDisjointMemOps(fn, "tinylamb.ht_probe", groups);
   }
   return true;
