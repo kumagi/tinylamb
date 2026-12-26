@@ -670,8 +670,11 @@ class Database final : public CatalogReader {
   std::atomic<bool> auto_analyze_enabled_{true};
   std::atomic<bool> shutting_down_{false};
 
+  mutable std::mutex shared_ce_feedback_io_mu_;
+  std::atomic<uint64_t> ce_feedback_tmp_seq_{0};
   mutable std::mutex shared_ce_feedback_mu_;
   uint64_t shared_ce_feedback_schema_epoch_{0};
+  uint64_t shared_ce_feedback_gen_{0};
   bool shared_ce_feedback_dirty_{false};
   std::list<SharedCeFeedbackExactEntry> shared_ce_exact_lru_;
   std::unordered_map<uint64_t, std::list<SharedCeFeedbackExactEntry>::iterator>

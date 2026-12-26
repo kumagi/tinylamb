@@ -7519,7 +7519,7 @@ TEST_F(DatabaseExtraTest,
   }
 }
 
-TEST_F(DatabaseExtraTest, SharedCeFeedbackFailsClosedOnCorruptSidecar) {
+TEST_F(DatabaseExtraTest, SharedCeFeedbackCorruptSidecarRecoveredOnOpen) {
   const std::string path = "cefb_corrupt_" + RandomString(12);
   {
     ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
@@ -7528,18 +7528,52 @@ TEST_F(DatabaseExtraTest, SharedCeFeedbackFailsClosedOnCorruptSidecar) {
         db->WriteCheckpoint(/*allow_auto_compaction=*/false).GetStatus());
   }
   const std::string cefb_path = path + ".db.cefb";
-  {
+  auto write_bytes = [&](std::string_view bytes) {
     std::FILE* fp = std::fopen(cefb_path.c_str(), "wb");
     ASSERT_NE(fp, nullptr);
-    const char garbage[] = "TLCEFB99corrupt_payload_bytes";
-    ASSERT_EQ(std::fwrite(garbage, 1, sizeof(garbage) - 1, fp),
-              sizeof(garbage) - 1);
+    if (!bytes.empty()) {
+      ASSERT_EQ(std::fwrite(bytes.data(), 1, bytes.size(), fp), bytes.size());
+    }
     ASSERT_EQ(std::fclose(fp), 0);
+  };
+  std::string old_version_payload;
+  {
+    old_version_payload.append("TLCEFB01", 8);
+    Encoder enc(old_version_payload);
+    enc << uint32_t{0} << uint32_t{0} << uint32_t{0} << uint32_t{0};
+    const uint32_t crc =
+        Crc32C(old_version_payload.data(), old_version_payload.size());
+    enc << crc;
+    ASSERT_SUCCESS(enc.GetStatus());
   }
-  auto reopened = Database::Create(path);
-  EXPECT_FALSE(reopened.HasValue());
-  EXPECT_EQ(reopened.GetStatus().GetCode(), StatusCode::kCorrupt);
-  std::filesystem::remove(cefb_path);
+  std::string bad_crc_payload;
+  {
+    bad_crc_payload.append("TLCEFB01", 8);
+    Encoder enc(bad_crc_payload);
+    enc << uint32_t{1} << uint32_t{0} << uint32_t{0} << uint32_t{0}
+        << uint32_t{0xDEADBEEFU};
+    ASSERT_SUCCESS(enc.GetStatus());
+  }
+  const std::vector<std::pair<std::string, std::string>> cases = {
+      {"zero_byte", ""},
+      {"truncated", "TLCEFB01\x01\x00"},
+      {"bad_magic", "TLCEFB99corrupt_payload_bytes"},
+      {"bad_crc", bad_crc_payload},
+      {"old_version", old_version_payload},
+  };
+  for (const auto& [label, payload] : cases) {
+    SCOPED_TRACE(label);
+    write_bytes(payload);
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, reopened,
+                          Database::Create(path));
+    EXPECT_TRUE(reopened->ExportSharedCeFeedback().exact_entries.empty());
+    EXPECT_TRUE(reopened->ExportSharedCeFeedback().template_entries.empty());
+    EXPECT_FALSE(std::filesystem::exists(cefb_path));
+
+    write_bytes(payload);
+    EXPECT_EQ(reopened->LoadSharedCeFeedback().GetCode(), StatusCode::kCorrupt);
+    std::filesystem::remove(cefb_path);
+  }
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, clean,
                         Database::Create(path));
   clean->DeleteAll();

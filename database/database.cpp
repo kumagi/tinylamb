@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -29,7 +30,9 @@
 #include <utility>
 #include <vector>
 #ifndef _WIN32
+#include <fcntl.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 #include "common/platform/process.hpp"
@@ -1034,7 +1037,18 @@ StatusOr<std::unique_ptr<Database>> Database::Create(std::string_view dbname,
     }
   }
   database_files::RegisterCreated(dbname);
-  RETURN_IF_FAIL(database->LoadSharedCeFeedback());
+  if (const Status ce_st = database->LoadSharedCeFeedback(); !ce_st.ok()) {
+    LOG(WARN) << "Database::Create: ignoring corrupt/unreadable CE feedback "
+                 "sidecar for "
+              << dbname << ": " << ce_st.GetMessage();
+    const std::string cefb_path =
+        CeFeedbackPathForDb(database->storage_->DBName());
+    if (!cefb_path.empty()) {
+      RemoveSilent(cefb_path);
+      RemoveSilent(cefb_path + ".tmp");
+    }
+    database->ClearSharedCeFeedback();
+  }
   return database;
 }
 
@@ -8748,6 +8762,7 @@ void Database::MergeSharedCeFeedback(const SharedCeFeedbackSnapshot& snap) {
   }
   if (changed) {
     shared_ce_feedback_dirty_ = true;
+    ++shared_ce_feedback_gen_;
   }
 }
 
@@ -8784,6 +8799,7 @@ void Database::InvalidateSharedCeFeedbackTable(std::string_view canonical) {
   }
   if (shared_ce_table_metas_.erase(lower) > 0 || removed) {
     shared_ce_feedback_dirty_ = true;
+    ++shared_ce_feedback_gen_;
   }
 }
 
@@ -8807,6 +8823,7 @@ void Database::ClearSharedCeFeedback() {
   shared_ce_feedback_schema_epoch_ = SchemaEpoch();
   if (had_data) {
     shared_ce_feedback_dirty_ = true;
+    ++shared_ce_feedback_gen_;
   }
 }
 
@@ -8818,6 +8835,8 @@ Status Database::PersistSharedCeFeedback() {
   if (path.empty()) {
     return Status::kSuccess;
   }
+  std::scoped_lock io_lock(shared_ce_feedback_io_mu_);
+  uint64_t snap_gen = 0;
   std::vector<SharedCeFeedbackTableMeta> metas;
   std::vector<SharedCeFeedbackExactEntry> exact_entries;
   std::vector<SharedCeFeedbackTemplateEntry> template_entries;
@@ -8826,7 +8845,7 @@ Status Database::PersistSharedCeFeedback() {
     if (!shared_ce_feedback_dirty_) {
       return Status::kSuccess;
     }
-    shared_ce_feedback_dirty_ = false;
+    snap_gen = shared_ce_feedback_gen_;
     metas.reserve(shared_ce_table_metas_.size());
     for (const auto& [_, m] : shared_ce_table_metas_) {
       metas.push_back(m);
@@ -8836,10 +8855,22 @@ Status Database::PersistSharedCeFeedback() {
     template_entries.assign(shared_ce_template_lru_.begin(),
                             shared_ce_template_lru_.end());
   }
+  auto mark_persisted = [&]() {
+    std::scoped_lock lock(shared_ce_feedback_mu_);
+    if (shared_ce_feedback_gen_ == snap_gen) {
+      shared_ce_feedback_dirty_ = false;
+    }
+  };
   if (exact_entries.empty() && template_entries.empty()) {
     std::error_code ec;
     std::filesystem::remove(path, ec);
-    std::filesystem::remove(path + ".tmp", ec);
+    if (ec) {
+      return Err(StatusCode::kIOError,
+                 "failed to remove empty CE feedback sidecar: " + ec.message());
+    }
+    std::error_code tmp_ec;
+    std::filesystem::remove(path + ".tmp", tmp_ec);
+    mark_persisted();
     return Status::kSuccess;
   }
   std::string payload;
@@ -8875,7 +8906,66 @@ Status Database::PersistSharedCeFeedback() {
     return Err(StatusCode::kTooBigData,
                "CE feedback snapshot exceeds max file size");
   }
-  const std::string tmp_path = path + ".tmp";
+  const uint64_t seq =
+      ce_feedback_tmp_seq_.fetch_add(1, std::memory_order_relaxed);
+#ifndef _WIN32
+  const std::string tmp_path = path + ".tmp." +
+                               std::to_string(static_cast<long>(::getpid())) +
+                               "." + std::to_string(seq);
+  const int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0644);
+  if (fd < 0) {
+    return Err(StatusCode::kIOError,
+               "failed to open CE feedback temp file for write");
+  }
+  size_t off = 0;
+  bool write_ok = true;
+  while (off < payload.size()) {
+    const ssize_t n = ::write(fd, payload.data() + off, payload.size() - off);
+    if (n < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      write_ok = false;
+      break;
+    }
+    if (n == 0) {
+      write_ok = false;
+      break;
+    }
+    off += static_cast<size_t>(n);
+  }
+  if (write_ok && ::fsync(fd) != 0) {
+    write_ok = false;
+  }
+  if (::close(fd) != 0) {
+    write_ok = false;
+  }
+  if (!write_ok) {
+    RemoveSilent(tmp_path);
+    return Err(StatusCode::kIOError, "failed to write CE feedback temp file");
+  }
+  std::error_code ec;
+  std::filesystem::rename(tmp_path, path, ec);
+  if (ec) {
+    RemoveSilent(tmp_path);
+    return Err(StatusCode::kIOError, "failed to rename CE feedback sidecar");
+  }
+  const std::filesystem::path parent =
+      std::filesystem::path(path).parent_path();
+  const std::string dir_path = parent.empty() ? "." : parent.string();
+  const int dir_fd = ::open(dir_path.c_str(), O_RDONLY | O_DIRECTORY);
+  if (dir_fd >= 0) {
+    const int dir_rc = ::fsync(dir_fd);
+    const int dir_err = errno;
+    ::close(dir_fd);
+    if (dir_rc != 0 && dir_err != EINVAL && dir_err != ENOTSUP &&
+        dir_err != EROFS) {
+      return Err(StatusCode::kIOError,
+                 "failed to fsync CE feedback parent directory");
+    }
+  }
+#else
+  const std::string tmp_path = path + ".tmp." + std::to_string(seq);
   std::FILE* fp = std::fopen(tmp_path.c_str(), "wb");
   if (fp == nullptr) {
     return Err(StatusCode::kIOError,
@@ -8885,16 +8975,17 @@ Status Database::PersistSharedCeFeedback() {
   const int flush_rc = std::fflush(fp);
   const int close_rc = std::fclose(fp);
   if (written != payload.size() || flush_rc != 0 || close_rc != 0) {
-    std::error_code ec;
-    std::filesystem::remove(tmp_path, ec);
+    RemoveSilent(tmp_path);
     return Err(StatusCode::kIOError, "failed to write CE feedback temp file");
   }
   std::error_code ec;
   std::filesystem::rename(tmp_path, path, ec);
   if (ec) {
-    std::filesystem::remove(tmp_path, ec);
+    RemoveSilent(tmp_path);
     return Err(StatusCode::kIOError, "failed to rename CE feedback sidecar");
   }
+#endif
+  mark_persisted();
   return Status::kSuccess;
 }
 
@@ -9073,6 +9164,7 @@ Status Database::LoadSharedCeFeedback() {
   shared_ce_table_metas_.clear();
   shared_ce_feedback_schema_epoch_ = SchemaEpoch();
   shared_ce_feedback_dirty_ = false;
+  ++shared_ce_feedback_gen_;
   for (SharedCeFeedbackExactEntry& e : exact_entries) {
     if (!tables_live(e.tables)) {
       continue;
