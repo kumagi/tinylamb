@@ -22396,6 +22396,211 @@ bool CodegenBuilder::EmitSingleGroupAgg(span<const JitGroupAggSpec> specs,
     return finish();
   }
 
+  // W-lane SIMD single-group reduction for COUNT(*)/COUNT(expr)/SUM(INT64)/
+  // MIN/MAX (including mixed multi-agg lists). SUM(INT64) accumulates exact
+  // 128-bit (lo, hi) vectors (AVX2/NEON-symmetric, no overflow replay needed);
+  // DOUBLE MIN/MAX rejects any batch containing NaN or -0.0 back to `_gen`
+  // before mutating `state_buf` so leftmost zero sign and NaN parity stay exact.
+  bool any_single_work = false;
+  for (size_t a = 0; a < specs.size(); ++a) {
+    any_single_work |= cols.HasNulls(a) || ReadsAggValue(specs[a].kind);
+  }
+  const bool simd_basic =
+      simd_width >= 2U && non_count_star >= 1U && any_single_work &&
+      std::ranges::all_of(specs, [](const JitGroupAggSpec& s) {
+        return s.kind == Agg::kCountStar || s.kind == Agg::kCountExpr ||
+               (s.kind == Agg::kSumInt64 && !IsDec64SumSpec(s)) ||
+               s.kind == Agg::kMinInt64 || s.kind == Agg::kMaxInt64 ||
+               AggStateLayout::IsDoubleExtreme(s.kind);
+      });
+  if (simd_basic) {
+    const unsigned W = simd_width;
+    auto* f64_ty = u.b.getDoubleTy();
+    auto* i128_ty = u.i128;
+    const bool any_fp_ext = std::ranges::any_of(specs, [](const auto& s) {
+      return AggStateLayout::IsDoubleExtreme(s.kind);
+    });
+    struct SimdRes {
+      Val* reject{nullptr};
+      vector<Val*> count, val, seen;
+    };
+    auto run_pass = [&](unsigned width, Val* begin, Val* end,
+                        string_view tag) -> SimdRes {
+      const bool vec = width > 1U;
+      auto lty = [&](Ty* t) -> Ty* {
+        return vec ? llvm::FixedVectorType::get(t, width) : t;
+      };
+      auto ci = [&](uint64_t v) -> Val* {
+        return llvm::ConstantInt::get(lty(u.i64), v);
+      };
+      auto lane_at = [&](Val* v, unsigned k) -> Val* {
+        return vec ? u.b.CreateExtractElement(v, u.I64(k)) : v;
+      };
+      vector<Val*> inits;
+      const size_t rej_idx = any_fp_ext ? inits.size() : SIZE_MAX;
+      if (any_fp_ext) inits.push_back(llvm::ConstantInt::getFalse(lty(u.i1)));
+      vector<size_t> cnt_idx(specs.size(), SIZE_MAX);
+      vector<size_t> val_idx(specs.size(), SIZE_MAX);
+      for (size_t a = 0; a < specs.size(); ++a) {
+        const Agg kind = specs[a].kind;
+        if (cols.HasNulls(a)) {
+          cnt_idx[a] = inits.size();
+          inits.push_back(u.I64(0));
+        }
+        if (kind == Agg::kSumInt64) {
+          val_idx[a] = inits.size();
+          inits.push_back(ci(0));
+          inits.push_back(ci(0));
+        } else if (kind == Agg::kMinInt64 || kind == Agg::kMaxInt64) {
+          val_idx[a] = inits.size();
+          inits.push_back(ci(U64(kind == Agg::kMinInt64 ? kI64Max : kI64Min)));
+        } else if (AggStateLayout::IsDoubleExtreme(kind)) {
+          val_idx[a] = inits.size();
+          const double inf = std::numeric_limits<double>::infinity();
+          inits.push_back(llvm::ConstantFP::get(
+              lty(f64_ty), kind == Agg::kMinDouble ? inf : -inf));
+        }
+      }
+      const auto out = EmitLoopRegion(
+          width, fn, begin, end, inits, tag,
+          [&](Val* idx, const auto& phis) -> vector<Val*> {
+            vector<Val*> s(phis.begin(), phis.end());
+            Val* row = u.Add(idx, offset);
+            for (size_t a = 0; a < specs.size(); ++a) {
+              const Agg kind = specs[a].kind;
+              if (kind == Agg::kCountStar) continue;
+              Val* valid = nullptr;
+              if (cols.HasNulls(a)) {
+                valid = u.Not(EmitLaneNulls(width, cols.Nulls(a), row,
+                                            /*maybe_absent=*/true));
+                Val* add_c =
+                    vec ? u.Z64(u.b.CreateCall(
+                              u.Intrinsic(Intr::ctpop, {u.b.getIntNTy(width)}),
+                              {u.b.CreateBitCast(valid, u.b.getIntNTy(width))}))
+                        : u.Z64(valid);
+                s[cnt_idx[a]] = u.b.CreateAdd(s[cnt_idx[a]], add_c, "", true);
+              }
+              if (!ReadsAggValue(kind)) continue;
+              Val* raw = EmitLaneLoad(width, u.i64, cols.Values(a), row);
+              const size_t vi = val_idx[a];
+              if (kind == Agg::kSumInt64) {
+                Val* x = valid ? u.Sel(valid, raw, ci(0)) : raw;
+                Val* lo = s[vi];
+                Val* sum = u.Add(lo, x);
+                Val* carry = LaneZ(u, u.Ult(sum, lo), sum);
+                Val* sign = u.Sub(ci(0), u.LShr(x, ci(63)));
+                s[vi] = sum;
+                s[vi + 1U] = u.Add(u.Add(s[vi + 1U], sign), carry);
+              } else if (kind == Agg::kMinInt64 || kind == Agg::kMaxInt64) {
+                Val* better = kind == Agg::kMinInt64 ? u.Slt(raw, s[vi])
+                                                     : u.Sgt(raw, s[vi]);
+                Val* take = valid ? u.And(valid, better) : better;
+                s[vi] = u.Sel(take, raw, s[vi]);
+              } else {
+                Val* f = u.b.CreateBitCast(raw, lty(f64_ty));
+                Val* bad = u.Or(u.b.CreateFCmpUNO(f, f),
+                                u.Eq(raw, ci(0x8000000000000000ULL)));
+                s[rej_idx] =
+                    u.Or(s[rej_idx], valid ? u.And(valid, bad) : bad);
+                Val* better = kind == Agg::kMinDouble
+                                  ? u.b.CreateFCmpOLT(f, s[vi])
+                                  : u.b.CreateFCmpOGT(f, s[vi]);
+                Val* take = valid ? u.And(valid, better) : better;
+                s[vi] = u.Sel(take, f, s[vi]);
+              }
+            }
+            return s;
+          },
+          /*nuw_step=*/true, /*disable_vec_unroll=*/!vec);
+      Val* span_len = u.Sub(end, begin);
+      SimdRes r;
+      r.reject = any_fp_ext
+                     ? (vec ? static_cast<Val*>(u.b.CreateOrReduce(out[rej_idx]))
+                            : out[rej_idx])
+                     : static_cast<Val*>(BFalse(u));
+      r.count.resize(specs.size());
+      r.val.resize(specs.size(), nullptr);
+      r.seen.resize(specs.size(), nullptr);
+      for (size_t a = 0; a < specs.size(); ++a) {
+        const Agg kind = specs[a].kind;
+        r.count[a] = cols.HasNulls(a) ? out[cnt_idx[a]] : span_len;
+        r.seen[a] = u.Ne(r.count[a], u.I64(0));
+        if (!ReadsAggValue(kind)) continue;
+        const size_t vi = val_idx[a];
+        if (kind == Agg::kSumInt64) {
+          Val* sum = llvm::ConstantInt::get(i128_ty, 0);
+          for (unsigned k = 0; k < width; ++k) {
+            Val* lo = u.b.CreateZExt(lane_at(out[vi], k), i128_ty);
+            Val* hi = u.b.CreateShl(
+                u.b.CreateSExt(lane_at(out[vi + 1U], k), i128_ty),
+                llvm::ConstantInt::get(i128_ty, 64));
+            sum = u.Add(sum, u.Or(lo, hi));
+          }
+          r.val[a] = sum;
+        } else {
+          Val* best = lane_at(out[vi], 0);
+          const bool is_fp = AggStateLayout::IsDoubleExtreme(kind);
+          const bool is_min = kind == Agg::kMinInt64 || kind == Agg::kMinDouble;
+          for (unsigned k = 1; k < width; ++k) {
+            Val* x = lane_at(out[vi], k);
+            Val* better = is_fp ? (is_min ? u.b.CreateFCmpOLT(x, best)
+                                          : u.b.CreateFCmpOGT(x, best))
+                                : (is_min ? u.Slt(x, best) : u.Sgt(x, best));
+            best = u.Sel(better, x, best);
+          }
+          r.val[a] = is_fp ? u.b.CreateBitCast(best, u.i64) : best;
+        }
+      }
+      return r;
+    };
+    Val* vec_end = u.And(count, u.I64(~uint64_t{W - 1U}));
+    const SimdRes vr = run_pass(W, u.I64(0), vec_end, "single.v");
+    const SimdRes tr = run_pass(1U, vec_end, count, "single.t");
+    BB* commit_bb = u.BB(fn, "single.commit");
+    if (any_fp_ext) {
+      CBr(u, u.Or(vr.reject, tr.reject), fallback, commit_bb,
+          u.UnlikelyWeights());
+    } else {
+      Br(u, commit_bb);
+    }
+    SetIP(u, commit_bb);
+    for (size_t a = 0; a < specs.size(); ++a) {
+      const auto& spec = specs[a];
+      const auto& f = layout.fields[a];
+      Val* delta = u.Add(vr.count[a], tr.count[a]);
+      Val* rows = f.has_count ? u.b.CreateAdd(prior[a].count, delta, "", false,
+                                              true)
+                              : u.Or(prior[a].count, u.Z64(u.Ne(delta, u.I64(0))));
+      if (f.has_count) u.Store(rows, rec.At(f.count_offset));
+      if (!ReadsAggValue(spec.kind)) continue;
+      Val* changed = u.Ne(delta, u.I64(0));
+      BB* write = u.BB(fn, "single.store");
+      BB* next = u.BB(fn, "single.store.d");
+      CBr(u, changed, write, next);
+      SetIP(u, write);
+      if (spec.kind == Agg::kSumInt64) {
+        rec.Store128(f, u.Add(prior[a].value, u.Add(vr.val[a], tr.val[a])));
+      } else {
+        Val* both = u.Sel(
+            u.And(tr.seen[a],
+                  u.Or(u.Not(vr.seen[a]),
+                       EmitExtremeBetter(u, spec.kind, tr.val[a], vr.val[a]))),
+            tr.val[a], vr.val[a]);
+        Val* merged = u.Sel(
+            u.Or(prior[a].empty,
+                 EmitExtremeBetter(u, spec.kind, both, prior[a].value)),
+            both, prior[a].value);
+        u.Store(merged, rec.At(f.value_offset));
+      }
+      rec.MarkSeen(f, spec.meta_kind_byte, prior[a].tag, prior[a].empty,
+                   BTrue(u));
+      Br(u, next);
+      SetIP(u, next);
+    }
+    Ret(u, count);
+    return finish();
+  }
+
   // State carried across tiles: a counter per aggregate (0/1 when the record
   // has none) plus the running value.
   struct Running {

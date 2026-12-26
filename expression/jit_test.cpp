@@ -10222,21 +10222,15 @@ TEST(JitTest, C1GroupAggSingleGroupPromoteInterleaveAndK5a) {
     const auto pres = dump.ReadMatching("tinylamb_group_agg-", ".pre.ll");
     ASSERT_EQ(pres.size(), 1U);
     ExpectCommonIrInvariants(pres[0], "ga_single.pre");
-    const size_t k2_pos = pres[0].find("single.k2.b:");
-    const size_t k1_pos = pres[0].find("single.odd:");
-    ASSERT_NE(k2_pos, std::string::npos);
-    ASSERT_NE(k1_pos, std::string::npos);
-    ASSERT_LT(k2_pos, k1_pos);
-    const std::string_view k2_span(pres[0].data() + k2_pos, k1_pos - k2_pos);
-    EXPECT_EQ(k2_span.find("store "), std::string_view::npos) << k2_span;
-    EXPECT_EQ(k2_span.find("load ptr"), std::string_view::npos) << k2_span;
-    size_t ovf_calls = 0;
-    for (size_t pos = 0; (pos = k2_span.find("llvm.sadd.with.overflow.i64",
-                                             pos)) != std::string_view::npos;
-         ++pos) {
-      ++ovf_calls;
-    }
-    EXPECT_EQ(ovf_calls, 2U) << k2_span;
+    const size_t v_pos = pres[0].find("single.v.b:");
+    const size_t t_pos = pres[0].find("single.t.");
+    ASSERT_NE(v_pos, std::string::npos) << pres[0];
+    ASSERT_NE(t_pos, std::string::npos) << pres[0];
+    ASSERT_LT(v_pos, t_pos);
+    const std::string_view v_span(pres[0].data() + v_pos, t_pos - v_pos);
+    EXPECT_EQ(v_span.find("store "), std::string_view::npos) << v_span;
+    EXPECT_EQ(v_span.find("load ptr"), std::string_view::npos) << v_span;
+    EXPECT_NE(v_span.find(" x i64>"), std::string_view::npos) << v_span;
     EXPECT_NE(pres[0].find("single.commit:"), std::string::npos);
   }
   {
