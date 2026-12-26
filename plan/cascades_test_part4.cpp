@@ -28,6 +28,7 @@
 #include "plan/join_order/dphyp.hpp"
 #include "plan/late_materialization_join_plan.hpp"
 #include "plan/limit_plan.hpp"
+#include "plan/matview_match.hpp"
 #include "plan/merge_join_plan.hpp"
 #include "plan/normalize/pass_manager.hpp"
 #include "plan/normalize/rbo_passes.hpp"
@@ -12323,6 +12324,79 @@ TEST(CascadesTest, LogicalExpressionRankingLimitSlotAffectsHashAndEquality) {
   ASSERT_TRUE(memo.AddExpression(wg, slot1));
   EXPECT_FALSE(memo.AddExpression(wg, slot0_copy));
   EXPECT_EQ(memo.Get(wg).expressions.size(), 3U);
+}
+
+TEST(CascadesTest, InjectMatViewRegistersMvAliasSchemaAndUniqueKeysInMemo) {
+  auto db = Database::Create("mv_reg_" + RandomString()).MoveValue();
+  const Schema base_sc(
+      "orders",
+      {Column("id", ValueType::kInt64, Constraint(Constraint::kPrimaryKey)),
+       Column("k", ValueType::kInt64, Constraint(Constraint::kNotNull)),
+       Column("v", ValueType::kInt64)});
+  const Schema mv_sc(
+      "mv_orders_k",
+      {Column("id", ValueType::kInt64, Constraint(Constraint::kPrimaryKey)),
+       Column("k", ValueType::kInt64, Constraint(Constraint::kNotNull)),
+       Column("v", ValueType::kInt64)});
+  TransactionContext ctx = db->BeginContext();
+  ASSERT_TRUE(db->CreateTable(ctx, base_sc).HasValue());
+  ASSERT_TRUE(db->CreateTable(ctx, mv_sc).HasValue());
+  ASSERT_SUCCESS(
+      db->CreateIndex(ctx, "mv_orders_k",
+                      IndexSchema("uniq_mv_k", {1}, {}, IndexMode::kUnique)));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, base_tbl,
+                        ctx.GetTable("orders"));
+  ASSERT_SUCCESS(ctx.PreCommit());
+
+  TransactionContext ro = db->BeginContext();
+  Memo memo;
+  memo.SetTableSchemas({{"o", base_sc}});
+  const GroupId scan_g = memo.Build({"o"});
+  const GroupId proj_g = memo.EnsureDerivedGroup({"o"}, "mv_proj_root");
+  ASSERT_TRUE(memo.AddExpression(
+      proj_g,
+      LogicalExpression{
+          .operation = LogicalOperator::kProjection,
+          .children = {scan_g},
+          .target_list = {
+              NamedExpression("id", ColumnValueExp(ColumnName("o", "id"))),
+              NamedExpression("k", ColumnValueExp(ColumnName("o", "k"))),
+              NamedExpression("v", ColumnValueExp(ColumnName("o", "v")))},
+          .output_schema = base_sc}));
+
+  plan_ir::MatViewCandidate cand{
+      .mv_name = "mv_orders_k",
+      .mv_schema = mv_sc,
+      .base_tables = {{"o", "orders"}},
+      .group_by_cols = {ColumnName("o", "id"), ColumnName("o", "k"),
+                        ColumnName("o", "v")},
+      .group_by_output_cols = {"id", "k", "v"},
+      .is_grouped = false,
+  };
+  RuleContext rctx;
+  rctx.transaction = &ro;
+  rctx.tables = {{"o", base_tbl}};
+  rctx.statistics = {{"o", std::make_shared<TableStatistics>(base_sc)}};
+
+  const size_t injected = InjectMatViewAlternatives(memo, proj_g, {cand}, rctx);
+  ASSERT_GT(injected, 0U);
+
+  const std::string mv_alias = "$mv$mv_orders_k";
+  EXPECT_TRUE(memo.GetTableSchemas().contains(mv_alias));
+  EXPECT_NE(rule_detail::LookupMemoCol(memo, ColumnName(mv_alias, "id")),
+            nullptr);
+  EXPECT_NE(rule_detail::LookupMemoCol(memo, ColumnName(mv_alias, "k")),
+            nullptr);
+  EXPECT_TRUE(memo.ResolveColumnId(ColumnName(mv_alias, "k")).has_value());
+  const auto ukit = memo.GetTableUniqueKeys().find(mv_alias);
+  ASSERT_NE(ukit, memo.GetTableUniqueKeys().end());
+  EXPECT_NE(std::ranges::find(ukit->second, std::vector<std::string>{"id"}),
+            ukit->second.end());
+  EXPECT_NE(std::ranges::find(ukit->second, std::vector<std::string>{"k"}),
+            ukit->second.end());
+
+  ASSERT_SUCCESS(ro.Abort());
+  db->DeleteAll();
 }
 
 }  // namespace tinylamb::cascades

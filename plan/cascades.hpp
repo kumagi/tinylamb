@@ -339,6 +339,13 @@ class Memo {
   // it.
   bool RegisterAuxTableAlias(const std::string& alias,
                              const std::string& source_rel);
+  // Registers an auxiliary relation backed by an explicit schema (e.g. a
+  // `$mv$<name>` materialized view scan), populating `table_schemas_`,
+  // `ColumnRegistry`, and optional `table_unique_keys_` without rebuilding
+  // unrelated groups' logical properties.
+  bool RegisterAuxTableSchema(
+      const std::string& alias, const Schema& schema,
+      const std::vector<std::vector<std::string>>& unique_keys = {});
   // Ensures the untagged base join group for `left U right` directly from two
   // already-existing disjoint base groups without recursively invoking
   // `ChooseSplit` (keeps emitting large DPhyp/LinDP trees O(N) in group count).

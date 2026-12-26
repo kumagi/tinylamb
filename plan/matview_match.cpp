@@ -36,12 +36,14 @@
 #include "expression/rewrite.hpp"
 #include "expression/sarg_set.hpp"
 #include "expression/unary_expression.hpp"
+#include "index/index.hpp"
 #include "plan/aggregation_plan.hpp"
 #include "plan/full_scan_plan.hpp"
 #include "plan/output_statistics.hpp"
 #include "plan/projection_plan.hpp"
 #include "plan/selection_plan.hpp"
 #include "type/collation.hpp"
+#include "type/constraint.hpp"
 
 namespace tinylamb {
 namespace {
@@ -1004,7 +1006,44 @@ GroupId EnsureMvScanGroup(Memo& memo, const MatViewCandidate& cand,
     }
     mv_alias.push_back('_');
   }
-  if (!memo.RegisterAuxRelation(mv_alias)) {
+  if (mv_tbl != nullptr) {
+    const Schema& mv_sc = mv_tbl->GetSchema();
+    std::vector<std::vector<std::string>> ukeys;
+    std::vector<std::string> pk_cols;
+    for (size_t i = 0; i < mv_sc.ColumnCount(); ++i) {
+      const Column& col = mv_sc.GetColumn(i);
+      if (col.GetConstraint().ctype == Constraint::kPrimaryKey) {
+        pk_cols.push_back(col.Name().name);
+      } else if (col.GetConstraint().ctype == Constraint::kUnique) {
+        ukeys.push_back({col.Name().name});
+      }
+    }
+    if (!pk_cols.empty() && std::ranges::find(ukeys, pk_cols) == ukeys.end()) {
+      ukeys.push_back(std::move(pk_cols));
+    }
+    for (size_t ii = 0; ii < mv_tbl->IndexCount(); ++ii) {
+      const Index& idx = mv_tbl->GetIndex(ii);
+      if (!idx.IsUnique()) {
+        continue;
+      }
+      std::vector<std::string> cols;
+      bool all_valid = !idx.sc_.key_.empty();
+      for (slot_t s : idx.sc_.key_) {
+        if (s >= mv_sc.ColumnCount()) {
+          all_valid = false;
+          break;
+        }
+        cols.push_back(mv_sc.GetColumn(s).Name().name);
+      }
+      if (all_valid && !cols.empty() &&
+          std::ranges::find(ukeys, cols) == ukeys.end()) {
+        ukeys.push_back(std::move(cols));
+      }
+    }
+    if (!memo.RegisterAuxTableSchema(mv_alias, mv_sc, ukeys)) {
+      return cascades::kInvalidGroup;
+    }
+  } else if (!memo.RegisterAuxRelation(mv_alias)) {
     return cascades::kInvalidGroup;
   }
   rctx.tables.try_emplace(mv_alias, mv_tbl);

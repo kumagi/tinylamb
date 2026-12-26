@@ -3539,6 +3539,28 @@ bool Memo::RegisterAuxTableAlias(const std::string& alias,
   }
   return true;
 }
+bool Memo::RegisterAuxTableSchema(
+    const std::string& alias, const Schema& schema,
+    const std::vector<std::vector<std::string>>& unique_keys) {
+  if (alias.empty() || !RegisterAuxRelation(alias)) {
+    return false;
+  }
+  const auto [sit, inserted] = table_schemas_.try_emplace(alias, schema);
+  if (inserted) {
+    const plan_ir::TableOccId occ = EnsureTableOccurrence(alias);
+    for (size_t i = 0; i < sit->second.ColumnCount(); ++i) {
+      const Column& col = sit->second.GetColumn(i);
+      if (!col.Name().name.empty()) {
+        (void)column_registry_.RegisterColumn(
+            occ, col.Name().name, alias, plan_ir::ColumnMeta::FromColumn(col));
+      }
+    }
+  }
+  if (!unique_keys.empty() && !table_unique_keys_.contains(alias)) {
+    table_unique_keys_.emplace(alias, unique_keys);
+  }
+  return true;
+}
 GroupId Memo::EnsureDerivedGroup(const StrVec& relations,
                                  std::string_view tag) {
   const StrVec norm = NormalizeRels(relations);
