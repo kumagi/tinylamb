@@ -842,7 +842,9 @@ TableStatistics SetOperationPlan::GenerateStats() const {
           if (cs.NonNullCount() == 0) {
             continue;
           }
-          const double ds = std::clamp(cs.DistScale(), 0.0, 1.0);
+          const double raw_ds = cs.DistScale();
+          const double ds =
+              (std::isfinite(raw_ds) && raw_ds > 0.0) ? raw_ds : 0.0;
           const size_t b_nn = cs.NonNullCount();
           size_t b_mcv_used = 0;
           for (const ValueFrequency& vf : cs.MostCommonValues()) {
@@ -884,16 +886,19 @@ TableStatistics SetOperationPlan::GenerateStats() const {
             }
             if (hb.lower_truncated || hb.upper_truncated || hb.lower.IsNull() ||
                 hb.upper.IsNull() || is_nan(hb.lower) || is_nan(hb.upper) ||
-                hb.lower.type != vt || hb.upper.type != vt ||
-                !hb.lower_inclusive || !hb.upper_inclusive) {
+                hb.lower.type != vt || hb.upper.type != vt) {
               dist_ok = false;
               break;
             }
             Value lo = norm_val(hb.lower);
             Value hi = norm_val(hb.upper);
-            if (CompareUnderCollation(lo, hi, coll) > 0) {
+            const int cmp_lohi = CompareUnderCollation(lo, hi, coll);
+            if (cmp_lohi > 0) {
               dist_ok = false;
               break;
+            }
+            if (cmp_lohi == 0 && (!hb.lower_inclusive || !hb.upper_inclusive)) {
+              continue;
             }
             const size_t sc = scale_cnt(hb.count, ds, b_hist_rem);
             if (sc == 0) {
@@ -912,6 +917,8 @@ TableStatistics SetOperationPlan::GenerateStats() const {
                 hb.lower_repeat > 0 ? scale_cnt(hb.lower_repeat, ds, sc) : 0;
             HistogramBucket nb{std::move(lo), std::move(hi), sc, sd, sr};
             nb.lower_repeat = slr;
+            nb.lower_inclusive = hb.lower_inclusive;
+            nb.upper_inclusive = hb.upper_inclusive;
             raw_buckets.push_back(
                 TaggedBucket{.branch = bi, .b = std::move(nb)});
           }
@@ -927,7 +934,8 @@ TableStatistics SetOperationPlan::GenerateStats() const {
               }
               const int cl = CompareUnderCollation(tm.value, tb.b.lower, coll);
               const int cu = CompareUnderCollation(tm.value, tb.b.upper, coll);
-              if (cl < 0 || cu > 0) {
+              if (cl < 0 || cu > 0 || (cl == 0 && !tb.b.lower_inclusive) ||
+                  (cu == 0 && !tb.b.upper_inclusive)) {
                 continue;
               }
               size_t taken = 0;
@@ -1005,7 +1013,8 @@ TableStatistics SetOperationPlan::GenerateStats() const {
             if (cmp_gap < 0) {
               dist = sum_d;
             } else if (cmp_gap == 0) {
-              dist = sum_d > 1 ? (sum_d - 1) : 1;
+              const bool shares_point = a.upper_inclusive && b.lower_inclusive;
+              dist = (shares_point && sum_d > 1) ? (sum_d - 1) : sum_d;
             } else if (cmp_lo == 0 && cmp_hi == 0) {
               dist = max_d;
             } else {
@@ -1026,6 +1035,14 @@ TableStatistics SetOperationPlan::GenerateStats() const {
             HistogramBucket out{a.lower, cmp_hi >= 0 ? a.upper : b.upper, cnt,
                                 dist, std::min(hi_rep, cnt)};
             out.lower_repeat = std::min(lo_rep, cnt);
+            out.lower_inclusive =
+                cmp_lo == 0
+                    ? (a.lower_inclusive || b.lower_inclusive)
+                    : (cmp_lo < 0 ? a.lower_inclusive : b.lower_inclusive);
+            out.upper_inclusive =
+                cmp_hi == 0
+                    ? (a.upper_inclusive || b.upper_inclusive)
+                    : (cmp_hi > 0 ? a.upper_inclusive : b.upper_inclusive);
             return out;
           };
           if (!flat_buckets.empty()) {
@@ -1035,17 +1052,28 @@ TableStatistics SetOperationPlan::GenerateStats() const {
               if (cl != 0) {
                 return cl < 0;
               }
-              return CompareUnderCollation(a.upper, b.upper, coll) < 0;
+              if (a.lower_inclusive != b.lower_inclusive) {
+                return a.lower_inclusive;
+              }
+              const int cu = CompareUnderCollation(a.upper, b.upper, coll);
+              if (cu != 0) {
+                return cu < 0;
+              }
+              return !a.upper_inclusive && b.upper_inclusive;
             });
             merged_hist.reserve(flat_buckets.size());
             for (const HistogramBucket& fb : flat_buckets) {
-              if (!merged_hist.empty() &&
-                  CompareUnderCollation(merged_hist.back().upper, fb.lower,
-                                        coll) >= 0) {
-                merged_hist.back() = merge_pair(merged_hist.back(), fb);
-              } else {
-                merged_hist.push_back(fb);
+              if (!merged_hist.empty()) {
+                const int cmp_gap = CompareUnderCollation(
+                    merged_hist.back().upper, fb.lower, coll);
+                if (cmp_gap > 0 ||
+                    (cmp_gap == 0 && (merged_hist.back().upper_inclusive ||
+                                      fb.lower_inclusive))) {
+                  merged_hist.back() = merge_pair(merged_hist.back(), fb);
+                  continue;
+                }
               }
+              merged_hist.push_back(fb);
             }
             while (merged_hist.size() > kHistogramBucketCount) {
               size_t best_j = 0;
@@ -1073,8 +1101,8 @@ TableStatistics SetOperationPlan::GenerateStats() const {
               for (HistogramBucket& hb : merged_hist) {
                 hb.count = std::max<size_t>(1, hb.distinct);
                 hb.distinct = hb.count;
-                hb.repeat_count = 1;
-                hb.lower_repeat = 1;
+                hb.repeat_count = hb.upper_inclusive ? 1 : 0;
+                hb.lower_repeat = hb.lower_inclusive ? 1 : 0;
               }
             } else {
               const double ratio =
