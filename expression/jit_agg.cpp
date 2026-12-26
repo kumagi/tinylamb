@@ -1201,7 +1201,9 @@ bool CodegenBuilder::EmitGroupedAggStage(span<const JitGroupAggSpec> specs,
         }
       }
     };
-    if (row_atomic_lazy) {
+    if (row_atomic_lazy || tile_split_lazy) {
+      // Lists with lazy sums emit the most loops, so they are not duplicated
+      // per mapping kind: the row lookup tests `mapping` instead.
       emit_tile_loop(identity_rows);
     } else if (!is_entry) {
       // Specialize `kGen` tile loops on `mapping == nullptr` so `mapping`,
