@@ -719,6 +719,10 @@ TEST_F(SqlCollationTest, NestedStructAndArrayCollatePersistAndRejectBadJoin) {
         RunSql(ctx, *db, "SELECT id FROM ci_s ORDER BY s.c, id;");
     EXPECT_EQ(IntColumn(ordered_field, 0), (std::vector<int64_t>{2, 3, 1}));
 
+    const std::vector<Row> ordered_struct =
+        RunSql(ctx, *db, "SELECT id FROM ci_s ORDER BY s, id;");
+    EXPECT_EQ(IntColumn(ordered_struct, 0), (std::vector<int64_t>{2, 3, 1}));
+
     const std::vector<Row> arr_join = RunSql(
         ctx, *db, "SELECT COUNT(*) FROM ci_a x JOIN ci_a y ON x.a = y.a;");
     EXPECT_EQ(IntColumn(arr_join, 0), (std::vector<int64_t>{4}));
@@ -768,6 +772,12 @@ TEST_F(SqlCollationTest, NestedStructAndArrayCollatePersistAndRejectBadJoin) {
     const std::vector<Row> after_upd_dist =
         RunSql(ctx, *db, "SELECT DISTINCT s FROM ci_s;");
     EXPECT_EQ(after_upd_dist.size(), 2U);
+
+    // Whole-container ORDER BY must honor nested und:ci ('a' before 'b'/'B';
+    // binary order would sort 'B' before 'a').
+    const std::vector<Row> after_upd_ord =
+        RunSql(ctx, *db, "SELECT id FROM ci_s ORDER BY s, id;");
+    EXPECT_EQ(IntColumn(after_upd_ord, 0), (std::vector<int64_t>{3, 1, 2}));
   }
   db->DeleteAll();
 }
