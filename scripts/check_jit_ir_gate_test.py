@@ -1704,6 +1704,87 @@ entry:
     self.assertTrue(any("stage_opt_fire_rate=0.0" in e for e in f_no_enc))
     self.assertEqual(c_only_enc["stage_opt_fire_rate"], 2.0)
 
+  def test_w7_numeric_ptrtoint_ignores_datalayout_and_alias_scope_reporting(self):
+    non_num_ir = (
+        'target datalayout = "e-m:e-i64:64-i128:128-S128"\n'
+        "define i64 @tinylamb_scalar_stage(ptr %0, ptr %1) {\n"
+        "entry:\n"
+        "  %pi = ptrtoint ptr %0 to i64\n"
+        "  store i64 %pi, ptr %1, align 8\n"
+        "  ret i64 0\n"
+        "}\n"
+    )
+    num_regs_ir = (
+        'target datalayout = "e-m:e-i64:64-i128:128-S128"\n'
+        "define i64 @tinylamb_scalar_stage(ptr %0, ptr %1) {\n"
+        "entry:\n"
+        "  %r = call { ptr, i64 } @TinylambNumericOpRegsArith("
+        "i64 0, i64 0, i64 0, i64 0, i64 1, ptr %0)\n"
+        "  %p = extractvalue { ptr, i64 } %r, 0\n"
+        "  %pi = ptrtoint ptr %p to i64\n"
+        "  store i64 %pi, ptr %1, align 8\n"
+        "  ret i64 0\n"
+        "}\n"
+    )
+    ht_ok = (
+        "define i64 @tinylamb_ht_probe_direct(ptr %0) {\n"
+        "  call void @llvm.prefetch.p0(ptr %0, i32 0, i32 1, i32 1)\n"
+        "  %x = load i64, ptr %0, !alias.scope !0\n"
+        "  ret i64 %x\n"
+        "}\n"
+    )
+    win_miss = (
+        "define void @tinylamb_win_boundary_mask(ptr %0) {\n"
+        "  ret void\n"
+        "}\n"
+    )
+
+    m_non_num = jg.parse_ir_module("tinylamb_scalar_stage", non_num_ir)
+    m_num = jg.parse_ir_module("tinylamb_scalar_stage", num_regs_ir)
+    with tempfile.TemporaryDirectory() as td:
+      d = Path(td)
+      (d / "tinylamb_scalar_stage-0.ll").write_text(non_num_ir, encoding="utf-8")
+      (d / "tinylamb_scalar_stage-1.ll").write_text(num_regs_ir, encoding="utf-8")
+      (d / "tinylamb_ht_probe_direct-2.ll").write_text(ht_ok, encoding="utf-8")
+      (d / "tinylamb_window_boundary-3.ll").write_text(win_miss, encoding="utf-8")
+      c = jg.analyze_dump_dir("sql", d)
+    c["obj_files_seen"] = 1
+    c["obj_files_parsed"] = 1
+    c["totals"]["vpcompress"] = 1
+    me_ok = {"total": 0, "unjustified": 0}
+    f_default, _ = jg.evaluate_gate("G5", {"sql": c}, me_ok, allow_missing_stats=True)
+    f_strict, _ = jg.evaluate_gate(
+        "G5",
+        {"sql": c},
+        me_ok,
+        allow_missing_stats=True,
+        require_ht_window_alias_scope=True,
+        forbid_numeric_ptrtoint=True,
+    )
+    summary = jg.format_summary({
+        "gate": "G5",
+        "ok": not f_strict,
+        "corpora": {"sql": c},
+        "notes": [],
+        "failures": f_strict,
+    })
+
+    self.assertFalse(m_non_num["is_numeric_module"])
+    self.assertEqual(m_non_num["scalar_stage_non_align_ptrtoint"], 1)
+    self.assertEqual(m_non_num["scalar_stage_numeric_ptrtoint"], 0)
+    self.assertTrue(m_num["is_numeric_module"])
+    self.assertEqual(m_num["scalar_stage_non_align_ptrtoint"], 0)
+    self.assertEqual(m_num["scalar_stage_numeric_ptrtoint"], 1)
+    self.assertTrue(
+        any("scalar_stage_non_align_ptrtoint=1" in e for e in f_default))
+    self.assertFalse(any("numeric_ptrtoint" in e for e in f_default))
+    self.assertTrue(
+        any("ht_probe=0 window=1" in e for e in f_strict))
+    self.assertTrue(
+        any("scalar_stage_numeric_ptrtoint=1" in e for e in f_strict))
+    self.assertIn("alias_scope[ht=1/1,win=0/1]", summary)
+    self.assertIn("pti=1(num=1)", summary)
+
 
 if __name__ == "__main__":
   unittest.main()

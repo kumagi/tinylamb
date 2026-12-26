@@ -238,8 +238,12 @@ _EXPLAIN_JIT_COMPILE_MS_RE = re.compile(
     r"\bjit_compile_ms=([0-9]+(?:\.[0-9]+)?)\b"
 )
 _ALIAS_SCOPE_MD_RE = re.compile(r"!alias\.scope\b")
+_TARGET_DECL_LINE_RE = re.compile(
+    r"^target\s+(?:datalayout|triple)\s*=.*$", re.M
+)
 _NUMERIC_IR_RE = re.compile(
-    r"@Tinylamb(?:StoreNumericParts|Numeric|Decimal)\b|\bi128\b"
+    r"@Tinylamb(?:ReadNumericLeaf|StoreNumericParts|"
+    r"Numeric[A-Za-z0-9_]*|Decimal[A-Za-z0-9_]*)\b|\bi128\b"
 )
 _PTRTOINT_ASSIGN_RE = re.compile(r"^\s*(%[A-Za-z0-9_.$]+)\s*=\s*ptrtoint\b")
 _ALIGN_OR_RE = re.compile(
@@ -984,7 +988,10 @@ def parse_ir_module(
       sort_stage_fns += 1
   module_kind = _classify_module_kind(tag)
   has_alias_scope = bool(_ALIAS_SCOPE_MD_RE.search(post_ir))
-  is_numeric_module = bool(_NUMERIC_IR_RE.search(post_ir))
+  # Strip `target datalayout` (always contains `i128:128`) before checking
+  # whether the module actually uses NUMERIC helpers or i128 values.
+  body_no_target = _TARGET_DECL_LINE_RE.sub("", post_ir)
+  is_numeric_module = bool(_NUMERIC_IR_RE.search(body_no_target))
   scalar_stage_non_align_ptrtoint = (
       non_align_ptrtoint
       if module_kind == "scalar_stage" and not is_numeric_module
