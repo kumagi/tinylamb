@@ -11706,7 +11706,34 @@ TEST_F(SqlEngineExtraTest,
     const auto peek = s2.CeFeedback().Peek(*key);
     ASSERT_TRUE(peek.has_value());
     EXPECT_DOUBLE_EQ(peek->observed_rows, 2.0);
+    // Verify optimizer lookup hits the exact persisted entry via committed
+    // TableLayoutEpoch after reopen (and across a second rolled-back DML).
+    s2.CeFeedback().Record(*key, 42.0, 1.0);
+    const auto explain_rows =
+        RunSql(&s2, &ro, "EXPLAIN SELECT id FROM rb_t WHERE a = 10");
     ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
+    std::string explain_text;
+    for (const Row& r : explain_rows) {
+      if (r.Count() > 0 && !r[0].IsNull()) {
+        explain_text += r[0].AsString() + "\n";
+      }
+    }
+    EXPECT_NE(explain_text.find("42"), std::string::npos) << explain_text;
+    auto rb2 = db2->BeginContext();
+    RunSql(&s2, &rb2, "INSERT INTO rb_t VALUES (1000, 10)");
+    ASSERT_EQ(rb2.Abort(), Status::kSuccess);
+    auto ro2 = db2->BeginReadOnlyContext();
+    const auto explain_after_rb =
+        RunSql(&s2, &ro2, "EXPLAIN SELECT id FROM rb_t WHERE a = 10");
+    ASSERT_EQ(ro2.PreCommit(), Status::kSuccess);
+    std::string explain_after_text;
+    for (const Row& r : explain_after_rb) {
+      if (r.Count() > 0 && !r[0].IsNull()) {
+        explain_after_text += r[0].AsString() + "\n";
+      }
+    }
+    EXPECT_NE(explain_after_text.find("42"), std::string::npos)
+        << explain_after_text;
     db2->DeleteAll();
   }
 }

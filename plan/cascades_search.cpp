@@ -4536,7 +4536,10 @@ std::optional<double> LookupExternalCardinalityOverride(
     instances.push_back(feedback::RelationInstance{
         .alias = rel,
         .physical_table = std::string(tit->second->GetSchema().Name()),
-        .layout_generation = tit->second->LayoutGeneration(),
+        .layout_generation =
+            ctx.transaction != nullptr
+                ? ctx.transaction->TableLayoutEpoch(*tit->second)
+                : tit->second->LayoutGeneration(),
     });
   }
   const auto lookup =
@@ -4642,7 +4645,10 @@ std::optional<double> LookupExternalTemplateMultiplier(const Memo& memo,
     instances.push_back(feedback::RelationInstance{
         .alias = rel,
         .physical_table = std::string(tit->second->GetSchema().Name()),
-        .layout_generation = tit->second->LayoutGeneration(),
+        .layout_generation =
+            ctx.transaction != nullptr
+                ? ctx.transaction->TableLayoutEpoch(*tit->second)
+                : tit->second->LayoutGeneration(),
     });
   }
   const auto lookup =

@@ -3541,7 +3541,10 @@ join_order::JoinCardinalityFn BuildDphypCardinalityCallback(
         ctx->idx_instances[*bit] = feedback::RelationInstance{
             .alias = rel,
             .physical_table = Str(tit->second->GetSchema().Name()),
-            .layout_generation = tit->second->LayoutGeneration()};
+            .layout_generation =
+                rctx.transaction != nullptr
+                    ? rctx.transaction->TableLayoutEpoch(*tit->second)
+                    : tit->second->LayoutGeneration()};
       }
     }
   }
