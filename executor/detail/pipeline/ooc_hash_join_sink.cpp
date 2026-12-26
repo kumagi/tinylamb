@@ -12196,11 +12196,7 @@ struct alignas(64) OocAdaptiveHashProbeSource::ParallelProbeWorkerState {
 };
 
 struct OocAdaptiveHashProbeSource::StarProbeChain {
-  struct ColOrigin {
-    bool from_leaf{true};
-    size_t dim_idx{0};
-    size_t col_idx{0};
-  };
+  using ColOrigin = OocGroupAggSink::StarProbeLeafView::ColOrigin;
   struct Step {
     OocAdaptiveHashProbeSource* node{nullptr};
     OocHashJoinContext* jc{nullptr};
@@ -12973,7 +12969,9 @@ Status OocAdaptiveHashProbeSource::Open(PipelineContext* ctx) {
   if (!jc.spilled && TryBuildStarProbeChain(ctx, /*parallel=*/false)) {
     for (auto& step : star_chain_->steps) {
       step.jc->probe_opened = true;
-      step.jc->probe_stats.star_chain_fused_steps = star_chain_->steps.size();
+      if (star_chain_->steps.size() >= 2U) {
+        step.jc->probe_stats.star_chain_fused_steps = star_chain_->steps.size();
+      }
       if (step.node != this) {
         AdoptConsumerGuard(ctx, step.jc->resident_guard,
                            step.node->consumer_guard_);
@@ -13174,7 +13172,9 @@ Status OocAdaptiveHashProbeSource::OpenParallel(PipelineContext* ctx,
   if (TryBuildStarProbeChain(ctx, /*parallel=*/true)) {
     for (auto& step : star_chain_->steps) {
       step.jc->probe_opened = true;
-      step.jc->probe_stats.star_chain_fused_steps = star_chain_->steps.size();
+      if (star_chain_->steps.size() >= 2U) {
+        step.jc->probe_stats.star_chain_fused_steps = star_chain_->steps.size();
+      }
       if (step.node != this) {
         AdoptConsumerGuard(ctx, step.jc->resident_guard,
                            step.node->consumer_guard_);
@@ -14255,7 +14255,8 @@ bool OocAdaptiveHashProbeSource::TryBuildStarProbeChain(PipelineContext* ctx,
                                                         bool parallel) {
   (void)ctx;
   star_chain_.reset();
-  if (!probe_ops_.empty()) return false;
+  const size_t min_steps = allow_single_step_star_ ? 1U : 2U;
+  if (!probe_ops_.empty() && min_steps >= 2U) return false;
 
   auto is_step_eligible = [&](OocAdaptiveHashProbeSource* node,
                               bool is_root) -> bool {
@@ -14336,13 +14337,16 @@ bool OocAdaptiveHashProbeSource::TryBuildStarProbeChain(PipelineContext* ctx,
     rev_nodes.push_back(next);
     cur = next;
   }
-  if (rev_nodes.size() < 2) return false;
+  if (rev_nodes.size() < min_steps) return false;
+  if (rev_nodes.size() == 1U && join_ctx_->spec.repeat.has_value()) {
+    return false;
+  }
 
   // Innermost first -> outermost last.
   std::vector<OocAdaptiveHashProbeSource*> nodes(rev_nodes.rbegin(),
                                                  rev_nodes.rend());
   // Try longest valid suffix `[start..K-1]` whose snowflake dim keys are flat.
-  for (size_t start = 0; nodes.size() - start >= 2; ++start) {
+  for (size_t start = 0; nodes.size() - start >= min_steps; ++start) {
     auto chain = std::make_unique<StarProbeChain>();
     OocAdaptiveHashProbeSource* inner = nodes[start];
     if (inner->probe_source_ == nullptr) continue;
@@ -14495,9 +14499,37 @@ bool OocAdaptiveHashProbeSource::TryBuildStarProbeChain(PipelineContext* ctx,
   return false;
 }
 
+StatusOr<bool> OocAdaptiveHashProbeSource::TryPullStarProbeForConsumer(
+    PipelineContext* ctx, std::optional<size_t> worker, TileArena& arena,
+    TileView* out, size_t max_rows, const StarLeafConsumer& consumer,
+    bool* consumed_out, size_t* matched_rows_out) {
+  *consumed_out = false;
+  *matched_rows_out = 0;
+  if (!Published()) {
+    ClearSurrogateIds(worker);
+    return Status::kInvalidArgument;
+  }
+  if (star_chain_ == nullptr || !opened_) {
+    return PullTile(ctx, worker, arena, out, max_rows, nullptr);
+  }
+  if (worker.has_value() && *worker >= parallel_workers_.size()) {
+    return StatusError(Sc::kInvalidArgument,
+                       "hash probe worker_id out of range");
+  }
+  ClearSurrogateIds(worker);
+  auto result = PullStarProbeTile(ctx, worker, arena, out, max_rows, &consumer,
+                                  consumed_out, matched_rows_out);
+  if (*consumed_out || !result.HasValue() || !result.Value() || out->Empty()) {
+    ClearSurrogateIds(worker);
+  }
+  return *consumed_out ? std::move(result)
+                       : FinishOutput(std::move(result), out);
+}
+
 StatusOr<bool> OocAdaptiveHashProbeSource::PullStarProbeTile(
     PipelineContext* ctx, std::optional<size_t> worker, TileArena& arena,
-    TileView* out, size_t max_rows) {
+    TileView* out, size_t max_rows, const StarLeafConsumer* consumer,
+    bool* consumed_out, size_t* matched_rows_out) {
   out->Reset();
   if (max_rows == 0) return false;
   auto& chain = *star_chain_;
@@ -14573,7 +14605,7 @@ StatusOr<bool> OocAdaptiveHashProbeSource::PullStarProbeTile(
         in_n > 0) {
       st.jit_probe_batches += (in_n + 63U) / 64U;
     }
-    st.star_chain_fused_steps = K;
+    if (K >= 2U) st.star_chain_fused_steps = K;
   };
 
   for (size_t iter = 0;; ++iter) {
@@ -14641,7 +14673,7 @@ StatusOr<bool> OocAdaptiveHashProbeSource::PullStarProbeTile(
               dst.dynamic_filter_rejected += src.dynamic_filter_rejected;
               dst.ht_probe_llvm_rows += src.ht_probe_llvm_rows;
               dst.jit_probe_batches += src.jit_probe_batches;
-              dst.star_chain_fused_steps = K;
+              if (K >= 2U) dst.star_chain_fused_steps = K;
             }
           }
           const bool last = parallel_remaining_probe_workers_.fetch_sub(
@@ -14683,6 +14715,71 @@ StatusOr<bool> OocAdaptiveHashProbeSource::PullStarProbeTile(
             lsel != nullptr ? lsel[base + i] : static_cast<uint32_t>(base + i);
       }
       leaf_row_map = slice_map.data();
+    }
+
+    if (consumer != nullptr && K <= JitInt64Kernels::kMaxFusedStarSteps &&
+        slice_n > 0 && slice_n <= kDefaultVectorSize) {
+      std::array<OocGroupAggSink::StarProbeLeafView::StepView,
+                 JitInt64Kernels::kMaxFusedStarSteps>
+          step_views{};
+      for (size_t k = 0; k < K; ++k) {
+        const auto& st = chain.steps[k];
+        step_views[k] = {
+            .layout = st.layout,
+            .key_from_leaf = st.key_origin.from_leaf,
+            .key_dim_idx = st.key_origin.dim_idx,
+            .key_col_idx = st.key_origin.col_idx,
+            .table_ptr = st.table_ptr,
+            .param0 = st.param0,
+            .param1 = st.param1,
+            .entries_ptr = st.entries_ptr,
+            .build_tile = &*st.jc->build_tile,
+            .is_semi = st.is_semi,
+            .is_anti = st.is_anti,
+        };
+      }
+      const OocGroupAggSink::StarProbeLeafView view{
+          .steps =
+              std::span<const OocGroupAggSink::StarProbeLeafView::StepView>(
+                  step_views.data(), K),
+          .out_cols = chain.out_cols,
+          .leaf = &cur_leaf,
+          .leaf_row_map = leaf_row_map,
+          .slice_n = slice_n,
+      };
+      std::array<uint64_t, JitInt64Kernels::kMaxFusedStarSteps> step_hits{};
+      std::array<uint64_t, JitInt64Kernels::kMaxFusedStarSteps> step_nrej{};
+      ASSIGN_OR_RETURN(std::optional<size_t>, total_matched,
+                       (*consumer)(view, std::span(step_hits.data(), K),
+                                   std::span(step_nrej.data(), K)));
+      if (total_matched.has_value()) {
+        for (size_t k = 0; k < K; ++k) {
+          const auto& st = chain.steps[k];
+          const size_t in_n =
+              (k == 0) ? slice_n : static_cast<size_t>(step_hits[k - 1U]);
+          const size_t out_n = static_cast<size_t>(step_hits[k]);
+          const bool count_small =
+              !st.is_anti && ShouldCountSmallBuildRf(*st.jc);
+          const uint64_t nr = count_small ? step_nrej[k] : 0ULL;
+          const uint64_t tot_rej =
+              in_n >= out_n ? static_cast<uint64_t>(in_n - out_n) : 0ULL;
+          const uint64_t nnr =
+              (count_small && tot_rej > nr) ? (tot_rej - nr) : 0ULL;
+          if (ctx != nullptr &&
+              st.layout == StageProgram::HtLayout::kSingleton && in_n > 0U) {
+            ctx->r13_singleton_batches.fetch_add(1, std::memory_order_relaxed);
+          }
+          record_step_stats(k, in_n, out_n, /*used_llvm=*/true, nr, nnr);
+        }
+        if (direct_in_out_arena) {
+          direct_tile.Reset();
+          arena.Rewind(pull_mark);
+        }
+        out->Reset();
+        if (consumed_out != nullptr) *consumed_out = true;
+        if (matched_rows_out != nullptr) *matched_rows_out = *total_matched;
+        return true;
+      }
     }
 
     size_t active_n = slice_n;

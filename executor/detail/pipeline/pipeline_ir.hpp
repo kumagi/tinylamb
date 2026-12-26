@@ -138,6 +138,9 @@ struct PipelineExecutionMetrics {
   uint64_t fused_filter_reduce_batches{};
   // P1-2(b): batches whose Map + KeyHash/DenseUpsert + AggUpdate ran fused.
   uint64_t fused_map_group_agg_batches{};
+  // P1-2(c): batches whose StarProbe + Map + KeyHash/DenseUpsert + AggUpdate
+  // ran fused without materializing JoinOutput.
+  uint64_t fused_star_group_agg_batches{};
   // C10/C12: run-aligned intersection batches/runs and encoding-preserving
   // passthrough column transfers.
   uint64_t c10_run_aligned_batches{};
@@ -413,6 +416,7 @@ class PipelineContext {
       lamb_agg_fused_batches{}, lamb_group_jit_batches{};
   std::atomic<uint64_t> fused_filter_reduce_batches{0};
   std::atomic<uint64_t> fused_map_group_agg_batches{0};
+  std::atomic<uint64_t> fused_star_group_agg_batches{0};
   std::atomic<uint64_t> c10_run_aligned_batches{0};
   std::atomic<uint64_t> c10_run_aligned_runs{0};
   std::atomic<uint64_t> c12_encoded_transfer_cols{0};

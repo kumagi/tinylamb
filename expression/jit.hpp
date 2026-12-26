@@ -320,9 +320,10 @@ class JitInt64Kernels {
   [[nodiscard]] const AggStateLayout& AggLayout() const noexcept;
 
   static constexpr size_t kMaxFusedGroupKeys = 16;
+  static constexpr size_t kMaxFusedStarSteps = 8;
 
-  // Binding of one GROUP BY key in a P1-2(b) fused Map -> Hash/Dense ->
-  // GroupAgg stage.
+  // Binding of one GROUP BY key in a P1-2(b)/(c) fused (StarProbe ->) Map ->
+  // Hash/Dense -> GroupAgg stage.
   struct StageGroupKeyBinding {
     static constexpr uint32_t kDirectInput = UINT32_MAX;
 
@@ -330,7 +331,26 @@ class JitInt64Kernels {
     uint32_t root_index{0};
     bool nullable{false};
     bool is_double{false};
+    uint8_t row_source{0};  // 0 = fact leaf physical row, 1..K = dim build row
     bool operator==(const StageGroupKeyBinding&) const = default;
+  };
+
+  struct StarProbeStepSpec {
+    StageProgram::HtLayout layout{StageProgram::HtLayout::kFlatAoS16};
+    uint8_t key_source{0};
+    bool is_semi{false};
+    bool is_anti{false};
+    bool key_nullable{false};
+    bool operator==(const StarProbeStepSpec&) const = default;
+  };
+
+  struct StarProbeStepRuntime {
+    const void* table_ptr{nullptr};
+    uint64_t param0{0};
+    uint64_t param1{0};
+    const LowProbe::Entry* entries{nullptr};
+    const int64_t* keys{nullptr};
+    const uint64_t* key_nulls{nullptr};
   };
 
   struct FusedGroupedAggArgs {
@@ -357,29 +377,40 @@ class JitInt64Kernels {
     size_t num_groups{0};
     size_t count{0};
     bool is_dense{false};
+    const StarProbeStepRuntime* star_steps{nullptr};
+    size_t num_star_steps{0};
+    uint64_t* out_step_hits{nullptr};
+    uint64_t* out_step_null_rej{nullptr};
   };
 
-  // P1-2(b): compiles / looks up a vertically fused grouped aggregation stage
-  // (`Map expr DAG -> KeyHash/DenseUpsert -> SoA AggUpdate`) over packed
-  // `AggStateLayout` records (`1 <= keys.size() <= kMaxFusedGroupKeys`,
-  // `1 <= aggs.size() <= kMaxReduceStageAggs`). Tile-atomic before commit:
-  // returns `args.count` on full hit commit (with unseen-key logical indices in
-  // `miss_rows`), `0` on bailout/SQL error/overflow (leaving `state_buf`
-  // untouched and `*miss_count = 0`), or `SIZE_MAX` on `ExactF64Sum` OOM.
+  // P1-2(b)/(c): compiles / looks up a vertically fused grouped aggregation
+  // stage (`[StarProbe ->] Map expr DAG -> KeyHash/DenseUpsert -> SoA
+  // AggUpdate`) over packed `AggStateLayout` records (`1 <= keys.size() <=
+  // kMaxFusedGroupKeys`, `1 <= aggs.size() <= kMaxReduceStageAggs`).
+  // Tile-atomic before commit: returns `args.count` on full commit (with
+  // unseen-key logical fact indices in `miss_rows`), `0` on bailout/SQL
+  // error/overflow (leaving `state_buf` untouched and `*miss_count = 0`), or
+  // `SIZE_MAX` on `ExactF64Sum` OOM.
   [[nodiscard]] static std::optional<JitInt64Kernels>
   CompileFusedGroupedAggStage(
       std::span<const StageGroupKeyBinding> keys,
       std::span<const StageAggBinding> aggs,
       std::span<const LambScalar* const> exprs = {},
       LambScalar::DecimalInputs decimal_inputs = {},
-      std::span<const StageInputGuards> frame_guards = {});
+      std::span<const StageInputGuards> frame_guards = {},
+      std::span<const StarProbeStepSpec> star_steps = {},
+      std::span<const uint8_t> expr_col_sources = {},
+      std::span<const uint8_t> direct_agg_sources = {});
   [[nodiscard]] static std::optional<JitInt64Kernels>
   LookupFusedGroupedAggStage(
       std::span<const StageGroupKeyBinding> keys,
       std::span<const StageAggBinding> aggs,
       std::span<const LambScalar* const> exprs = {},
       LambScalar::DecimalInputs decimal_inputs = {},
-      std::span<const StageInputGuards> frame_guards = {});
+      std::span<const StageInputGuards> frame_guards = {},
+      std::span<const StarProbeStepSpec> star_steps = {},
+      std::span<const uint8_t> expr_col_sources = {},
+      std::span<const uint8_t> direct_agg_sources = {});
   [[nodiscard]] size_t RunFusedGroupedAggStage(
       const FusedGroupedAggArgs& args) const noexcept;
 

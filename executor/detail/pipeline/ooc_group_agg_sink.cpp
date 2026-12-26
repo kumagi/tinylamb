@@ -5067,7 +5067,9 @@ void OocGroupAggSink::BuildLayout() {
 struct OocGroupAggSink::FusedMapPlan {
   std::once_flag init_once;
   bool eligible{false};
+  bool has_exprs{false};
   bool has_numeric{false};
+  std::atomic<bool> star_seen{false};
   std::optional<Child> merged_dag;
   std::vector<Child> exprs;
   std::vector<size_t> key_root;  // SIZE_MAX if direct
@@ -5076,7 +5078,10 @@ struct OocGroupAggSink::FusedMapPlan {
   std::vector<JitInt64Kernels::StageGroupKeyBinding> cached_keys;
   std::vector<StageAggBinding> cached_aggs;
   std::vector<std::vector<LambScalar::DecimalInput>> cached_decimals;
-  std::optional<JitInt64Kernels> kernel;
+  std::vector<JitInt64Kernels::StarProbeStepSpec> cached_star_steps;
+  std::vector<uint8_t> cached_expr_col_sources;
+  std::vector<uint8_t> cached_direct_agg_sources;
+  std::shared_ptr<JitInt64Kernels> kernel;
   bool attempted{false};
   bool lookup_done{false};
 };
@@ -11348,6 +11353,7 @@ Status OocGroupAggSink::InitSingleWorker(PipelineContext* ctx,
   group_agg_jit_batches_ = fused_child_batches_ = shared_key_reads_ = 0;
   fused_filter_batches_ = 0;
   fused_map_group_agg_batches_ = 0;
+  fused_star_group_agg_batches_ = 0;
   in_fused_map_drain_ = false;
   if (!fused_map_rows_) {
     fused_map_rows_ = std::make_shared<std::atomic<size_t>>(0);
@@ -11567,6 +11573,8 @@ Status OocGroupAggSink::Combine(PipelineContext* ctx) {
     fused_child_batches_ += workers_[wi]->fused_child_batches_;
     fused_filter_batches_ += workers_[wi]->fused_filter_batches_;
     fused_map_group_agg_batches_ += workers_[wi]->fused_map_group_agg_batches_;
+    fused_star_group_agg_batches_ +=
+        workers_[wi]->fused_star_group_agg_batches_;
     shared_key_reads_ += workers_[wi]->shared_key_reads_;
     lamb_agg_batches_ += workers_[wi]->lamb_agg_batches_;
     lamb_agg_jit_attempts_ += workers_[wi]->lamb_agg_jit_attempts_;
@@ -11593,6 +11601,9 @@ Status OocGroupAggSink::Combine(PipelineContext* ctx) {
   if (fused_map_group_agg_batches_)
     ctx->fused_map_group_agg_batches.fetch_add(fused_map_group_agg_batches_,
                                                std::memory_order_relaxed);
+  if (fused_star_group_agg_batches_)
+    ctx->fused_star_group_agg_batches.fetch_add(fused_star_group_agg_batches_,
+                                                std::memory_order_relaxed);
   if (lamb_agg_batches_) {
     ctx->lamb_agg_fused_batches.fetch_add(fused_child_batches_,
                                           std::memory_order_relaxed);
@@ -12964,31 +12975,10 @@ Status OocGroupAggSink::TryRunUngroupedFactoredAggs(PipelineContext* ctx,
   return Status::kSuccess;
 }
 
-Status OocGroupAggSink::TryRunFusedMapGroupAgg(PipelineContext* ctx,
-                                               const TileView& input,
-                                               bool always_spill,
-                                               bool* handled) {
-  *handled = false;
-  if (in_fused_map_drain_ || !compact_active_ || compact_ == nullptr ||
-      !all_combinable_ || always_spill || partition_.Partitioned() ||
-      (ctx != nullptr && ctx->grant.SpillRequested()) || surrogate_active_ ||
-      group_join_active_ || !JitInt64Kernels::Available() ||
-      batch_threshold_ == SIZE_MAX || !StageEvalEnabled() ||
-      compact_->has_varchar_key) {
-    return Status::kSuccess;
-  }
-  const size_t ng = compact_->ng;
-  const auto& updates = compact_->layout.updates;
+void OocGroupAggSink::EnsureFusedMapPlan(FusedMapPlan& plan, size_t ng,
+                                         std::span<const size_t> updates,
+                                         const AggStateLayout& sl) const {
   const size_t width = updates.size();
-  const size_t n = input.Size();
-  const AggStateLayout& sl = compact_->state_layout;
-  if (ng == 0 || ng > JitInt64Kernels::kMaxFusedGroupKeys || width == 0 ||
-      width > kMaxReduceStageAggs || sl.fields.size() != width || n == 0 ||
-      n > kDefaultVectorSize || !TileHasLayout(input, input_schema_)) {
-    return Status::kSuccess;
-  }
-  if (!fused_map_plan_) fused_map_plan_ = std::make_shared<FusedMapPlan>();
-  FusedMapPlan& plan = *fused_map_plan_;
   std::call_once(plan.init_once, [&] {
     for (size_t a = 0; a < aggregates_.size(); ++a) {
       if (aggregates_[a] == nullptr) continue;
@@ -13038,7 +13028,7 @@ Status OocGroupAggSink::TryRunFusedMapGroupAgg(PipelineContext* ctx,
       }
       if (!intern(aggregates_[u]->Child(), &plan.agg_root[s])) return;
     }
-    if (unique.empty()) return;
+    plan.has_exprs = !unique.empty();
     if (unique.size() > 1U) {
       std::vector<const Child*> ptrs;
       ptrs.reserve(unique.size());
@@ -13050,7 +13040,7 @@ Status OocGroupAggSink::TryRunFusedMapGroupAgg(PipelineContext* ctx,
       } else {
         plan.exprs = std::move(unique);
       }
-    } else {
+    } else if (!unique.empty()) {
       plan.exprs = std::move(unique);
     }
     if (plan.merged_dag) {
@@ -13062,7 +13052,843 @@ Status OocGroupAggSink::TryRunFusedMapGroupAgg(PipelineContext* ctx,
     }
     plan.eligible = true;
   });
-  if (!plan.eligible) return Status::kSuccess;
+}
+
+bool OocGroupAggSink::CanConsumeStarProbeLeaf() const noexcept {
+  return all_combinable_ && !group_keys_.empty() &&
+         group_keys_.size() <= JitInt64Kernels::kMaxFusedGroupKeys &&
+         !aggregates_.empty() && StageEvalEnabled() &&
+         JitInt64Kernels::Available() && batch_threshold_ != SIZE_MAX;
+}
+
+StatusOr<std::optional<size_t>> OocGroupAggSink::TryConsumeStarProbeLeaf(
+    PipelineContext* ctx, size_t worker_id, const StarProbeLeafView& view,
+    std::span<const size_t> col_map, std::span<uint64_t> out_step_hits,
+    std::span<uint64_t> out_step_null_rej) {
+  const std::optional<size_t> not_fused;
+  if (!workers_.empty()) {
+    if (worker_id >= workers_.size()) return not_fused;
+    if (workers_[worker_id] == nullptr) {
+      RETURN_IF_FAIL(EnsureWorkerInitialized(ctx, worker_id));
+    }
+    return workers_[worker_id]->TryConsumeStarProbeLeaf(
+        ctx, 0, view, col_map, out_step_hits, out_step_null_rej);
+  }
+  const size_t K = view.steps.size();
+  if (in_fused_map_drain_ || !compact_active_ || compact_ == nullptr ||
+      !all_combinable_ || ProcessMemoryBudget::Global().AlwaysSpillEnabled() ||
+      partition_.Partitioned() ||
+      (ctx != nullptr && ctx->grant.SpillRequested()) || group_join_active_ ||
+      !JitInt64Kernels::Available() || batch_threshold_ == SIZE_MAX ||
+      !StageEvalEnabled() || compact_->has_varchar_key ||
+      view.leaf == nullptr || view.slice_n == 0 ||
+      view.slice_n > kDefaultVectorSize || K == 0 ||
+      K > JitInt64Kernels::kMaxFusedStarSteps || out_step_hits.size() < K ||
+      out_step_null_rej.size() < K) {
+    return not_fused;
+  }
+  if (child_stages_ && (child_stages_->has_affine || child_stages_->has_cond)) {
+    return not_fused;
+  }
+  const size_t in_w = input_schema_.ColumnCount();
+  if (col_map.empty()) {
+    if (in_w != view.out_cols.size()) return not_fused;
+  } else {
+    if (col_map.size() != in_w) return not_fused;
+    for (const size_t c : col_map) {
+      if (c >= view.out_cols.size()) return not_fused;
+    }
+  }
+  auto origin_of =
+      [&](size_t sink_col) noexcept -> const StarProbeLeafView::ColOrigin* {
+    if (sink_col >= in_w) return nullptr;
+    const size_t jc = col_map.empty() ? sink_col : col_map[sink_col];
+    return jc < view.out_cols.size() ? &view.out_cols[jc] : nullptr;
+  };
+  const TileView& leaf = *view.leaf;
+  const size_t leaf_phys_n = leaf.PhysicalSize();
+  const size_t n = view.slice_n;
+  if (view.leaf_row_map != nullptr) {
+    for (size_t i = 0; i < n; ++i) {
+      if (view.leaf_row_map[i] >= leaf_phys_n) return not_fused;
+    }
+  } else if (n > leaf_phys_n) {
+    return not_fused;
+  }
+  const size_t ng = compact_->ng;
+  const auto& updates = compact_->layout.updates;
+  const size_t width = updates.size();
+  const AggStateLayout& sl = compact_->state_layout;
+  if (ng == 0 || ng > JitInt64Kernels::kMaxFusedGroupKeys || width == 0 ||
+      width > kMaxReduceStageAggs || sl.fields.size() != width) {
+    return not_fused;
+  }
+  if (!fused_map_plan_) fused_map_plan_ = std::make_shared<FusedMapPlan>();
+  FusedMapPlan& plan = *fused_map_plan_;
+  EnsureFusedMapPlan(plan, ng, updates, sl);
+  if (!plan.eligible || plan.has_numeric) return not_fused;
+  if (plan.has_exprs && !plan.merged_dag && plan.exprs.size() > 1U) {
+    return not_fused;
+  }
+
+  TileArena flatten_arena = MakePipelineWireArena();
+  std::vector<std::optional<TileColumnView>> leaf_flat(leaf.ColumnCount());
+  std::vector<const int64_t*> leaf_wide(leaf.ColumnCount(), nullptr);
+  auto get_flat_col = [&](bool from_leaf, size_t dim_idx, size_t col_idx,
+                          const TileColumnView** out_col) -> StatusOr<bool> {
+    if (from_leaf) {
+      if (col_idx >= leaf.ColumnCount()) return false;
+      const TileColumnView& raw = leaf.Col(col_idx);
+      if (raw.is_heterogeneous || raw.is_json || raw.phys_rows != leaf_phys_n ||
+          raw.IsAllNull() || raw.logical_type == VT::kNull) {
+        return false;
+      }
+      if (raw.encoding == TileEncoding::kFlat) {
+        *out_col = &raw;
+        return true;
+      }
+      if (!leaf_flat[col_idx].has_value()) {
+        ASSIGN_OR_RETURN(
+            TileColumnView, flat,
+            TileView::FlattenColumn(raw, nullptr, leaf_phys_n, flatten_arena,
+                                    /*copy_strings=*/false));
+        leaf_flat[col_idx] = flat;
+      }
+      *out_col = &*leaf_flat[col_idx];
+      return true;
+    }
+    if (dim_idx >= K || view.steps[dim_idx].build_tile == nullptr ||
+        view.steps[dim_idx].is_semi || view.steps[dim_idx].is_anti) {
+      return false;
+    }
+    const TileView& bt = *view.steps[dim_idx].build_tile;
+    if (col_idx >= bt.ColumnCount()) return false;
+    const TileColumnView& raw = bt.Col(col_idx);
+    if (raw.encoding != TileEncoding::kFlat || raw.is_heterogeneous ||
+        raw.is_json || raw.IsAllNull() || raw.logical_type == VT::kNull ||
+        raw.data == nullptr) {
+      return false;
+    }
+    *out_col = &raw;
+    return true;
+  };
+  auto get_i64_ptr = [&](bool from_leaf, size_t col_idx,
+                         const TileColumnView& col,
+                         const int64_t** out_ptr) -> StatusOr<bool> {
+    if (!tile_detail::IsIntLikePhysKind(col.phys_type.kind) ||
+        col.IsUnsigned()) {
+      return false;
+    }
+    if (col.phys_type.kind == PhysTypeKind::kI64) {
+      if (col.data == nullptr) return false;
+      *out_ptr = col.As<int64_t>();
+      return true;
+    }
+    if (!from_leaf) return false;
+    if (leaf_wide[col_idx] == nullptr) {
+      ASSIGN_OR_RETURN(const int64_t*, widened,
+                       WidenIntTileColumn(col, flatten_arena));
+      leaf_wide[col_idx] = widened;
+    }
+    *out_ptr = leaf_wide[col_idx];
+    return *out_ptr != nullptr;
+  };
+
+  std::array<JitInt64Kernels::StarProbeStepSpec,
+             JitInt64Kernels::kMaxFusedStarSteps>
+      star_specs{};
+  std::array<JitInt64Kernels::StarProbeStepRuntime,
+             JitInt64Kernels::kMaxFusedStarSteps>
+      star_rt{};
+  for (size_t s = 0; s < K; ++s) {
+    const auto& st = view.steps[s];
+    if (st.layout == StageProgram::HtLayout::kSwiss16 ||
+        (st.is_semi && st.is_anti)) {
+      return not_fused;
+    }
+    const TileColumnView* kcol = nullptr;
+    ASSIGN_OR_RETURN(
+        bool, kok,
+        get_flat_col(st.key_from_leaf, st.key_dim_idx, st.key_col_idx, &kcol));
+    if (!kok) return not_fused;
+    const int64_t* kptr = nullptr;
+    ASSIGN_OR_RETURN(
+        bool, iok, get_i64_ptr(st.key_from_leaf, st.key_col_idx, *kcol, &kptr));
+    if (!iok) return not_fused;
+    star_specs[s] = {
+        .layout = st.layout,
+        .key_source = st.key_from_leaf
+                          ? uint8_t{0}
+                          : static_cast<uint8_t>(st.key_dim_idx + 1U),
+        .is_semi = st.is_semi,
+        .is_anti = st.is_anti,
+        .key_nullable = kcol->HasNulls(),
+    };
+    star_rt[s] = {
+        .table_ptr = st.table_ptr,
+        .param0 = st.param0,
+        .param1 = st.param1,
+        .entries = st.entries_ptr,
+        .keys = kptr,
+        .key_nulls = kcol->HasNulls() ? kcol->null_bm : nullptr,
+    };
+  }
+
+  std::vector<const LambScalar*> expr_progs;
+  std::vector<LambScalar::Input> expr_views;
+  std::vector<uint8_t> expr_col_sources;
+  const LambScalar::Input* expr_in_ptr = nullptr;
+  const int64_t* expr_lit_ptr = nullptr;
+  const LambScalar* ep0 = nullptr;
+  if (plan.has_exprs) {
+    const Child& ch = plan.merged_dag ? *plan.merged_dag : plan.exprs[0];
+    if (ch.stage.inputs.size() != ch.stage.program.num_inputs ||
+        ch.stage.guard.format != VectorFormat::kFlat) {
+      return not_fused;
+    }
+    const size_t n_slots = ch.stage.program.num_inputs;
+    expr_views.resize(n_slots);
+    expr_col_sources.assign(n_slots, 0U);
+    std::vector<uint8_t> seen(n_slots, 0U);
+    for (const auto& inst : ch.stage.program.code) {
+      if (inst.kind != LambScalar::Kind::kInput) continue;
+      if (inst.lhs >= n_slots || inst.predicate_result) return not_fused;
+      if (seen[inst.lhs]) continue;
+      seen[inst.lhs] = 1U;
+      const auto* orig = origin_of(ch.stage.inputs[inst.lhs]);
+      if (orig == nullptr) return not_fused;
+      const TileColumnView* col = nullptr;
+      ASSIGN_OR_RETURN(
+          bool, cok,
+          get_flat_col(orig->from_leaf, orig->dim_idx, orig->col_idx, &col));
+      if (!cok || col->logical_type != inst.type ||
+          col->phys_type.is_unsigned != ch.stage.guard.is_unsigned ||
+          (col->null_bm == nullptr) != (col->null_count == 0)) {
+        return not_fused;
+      }
+      expr_col_sources[inst.lhs] =
+          orig->from_leaf ? uint8_t{0}
+                          : static_cast<uint8_t>(orig->dim_idx + 1U);
+      if (inst.type == VT::kDouble) {
+        if (col->phys_type.kind != PhysTypeKind::kF64 || col->data == nullptr) {
+          return not_fused;
+        }
+        expr_views[inst.lhs] = {col->data, col->null_bm};
+      } else if (inst.type == VT::kInt64 || inst.type == VT::kDate ||
+                 inst.type == VT::kTime) {
+        const int64_t* iptr = nullptr;
+        ASSIGN_OR_RETURN(
+            bool, iok,
+            get_i64_ptr(orig->from_leaf, orig->col_idx, *col, &iptr));
+        if (!iok) return not_fused;
+        expr_views[inst.lhs] = {iptr, col->null_bm};
+      } else {
+        return not_fused;
+      }
+    }
+    ep0 = &ch.stage.program;
+    expr_progs.push_back(ep0);
+    expr_in_ptr = expr_views.data();
+    expr_lit_ptr = ch.literals.data();
+  }
+  auto root_info0 = [&](size_t r, uint32_t* rid) noexcept -> bool {
+    if (ep0 == nullptr || ep0->code.empty()) return false;
+    const size_t nroots = ep0->outputs.empty() ? 1U : ep0->outputs.size();
+    if (r >= nroots) return false;
+    *rid = ep0->outputs.empty() ? static_cast<uint32_t>(ep0->code.size() - 1U)
+                                : ep0->outputs[r];
+    return true;
+  };
+
+  std::array<JitInt64Kernels::StageGroupKeyBinding,
+             JitInt64Kernels::kMaxFusedGroupKeys>
+      key_bindings{};
+  std::array<const int64_t*, JitInt64Kernels::kMaxFusedGroupKeys> dk_vals{};
+  std::array<const uint64_t*, JitInt64Kernels::kMaxFusedGroupKeys> dk_nulls{};
+  std::array<ValueType, JitInt64Kernels::kMaxFusedGroupKeys> exp_key_types{};
+  for (size_t k = 0; k < ng; ++k) {
+    if (plan.key_root[k] != SIZE_MAX) {
+      uint32_t rid = 0;
+      if (!root_info0(plan.key_root[k], &rid)) return not_fused;
+      const ValueType vt = ep0->code[rid].type;
+      const bool is_dbl = (vt == VT::kDouble);
+      if (!is_dbl && !IsIntLikeType(vt)) return not_fused;
+      key_bindings[k] = {.expr_index = 0U,
+                         .root_index = static_cast<uint32_t>(plan.key_root[k]),
+                         .nullable = true,
+                         .is_double = is_dbl,
+                         .row_source = 0U};
+      exp_key_types[k] = vt;
+      continue;
+    }
+    const auto* orig = origin_of(*group_key_slots_[k]);
+    if (orig == nullptr) return not_fused;
+    const TileColumnView* col = nullptr;
+    ASSIGN_OR_RETURN(
+        bool, cok,
+        get_flat_col(orig->from_leaf, orig->dim_idx, orig->col_idx, &col));
+    if (!cok) return not_fused;
+    const uint8_t rsrc =
+        orig->from_leaf ? uint8_t{0} : static_cast<uint8_t>(orig->dim_idx + 1U);
+    const ValueType vt = col->logical_type;
+    if (IsIntLikeType(vt)) {
+      const int64_t* iptr = nullptr;
+      ASSIGN_OR_RETURN(
+          bool, iok, get_i64_ptr(orig->from_leaf, orig->col_idx, *col, &iptr));
+      if (!iok) return not_fused;
+      dk_vals[k] = iptr;
+      dk_nulls[k] = col->HasNulls() ? col->null_bm : nullptr;
+      key_bindings[k] = {
+          .expr_index = JitInt64Kernels::StageGroupKeyBinding::kDirectInput,
+          .root_index = 0U,
+          .nullable = dk_nulls[k] != nullptr,
+          .is_double = false,
+          .row_source = rsrc};
+      exp_key_types[k] = vt;
+    } else if (vt == VT::kDouble && col->phys_type.kind == PhysTypeKind::kF64 &&
+               col->data != nullptr) {
+      dk_vals[k] = static_cast<const int64_t*>(col->data);
+      dk_nulls[k] = col->HasNulls() ? col->null_bm : nullptr;
+      key_bindings[k] = {
+          .expr_index = JitInt64Kernels::StageGroupKeyBinding::kDirectInput,
+          .root_index = 0U,
+          .nullable = dk_nulls[k] != nullptr,
+          .is_double = true,
+          .row_source = rsrc};
+      exp_key_types[k] = VT::kDouble;
+    } else {
+      return not_fused;
+    }
+  }
+
+  std::array<StageAggBinding, kMaxReduceStageAggs> agg_bindings{};
+  std::array<JitGroupAggSpec, kMaxReduceStageAggs> agg_specs{};
+  std::array<uint8_t, kMaxReduceStageAggs> direct_agg_sources{};
+  std::array<const int64_t*, kMaxReduceStageAggs> da_vals{};
+  std::array<const uint64_t*, kMaxReduceStageAggs> da_nulls{};
+  std::array<uint8_t, kMaxReduceStageAggs> agg_scales{};
+  std::array<ValueType, kMaxReduceStageAggs> exp_agg_types{};
+  using enum JitStageAggKind;
+  for (size_t s = 0; s < width; ++s) {
+    const size_t u = updates[s];
+    const AggFieldLayout& f = sl.fields[s];
+    const AT at = aggregates_[u]->GetType();
+    JitGroupAggSpec spec{};
+    spec.kind = f.kind;
+    spec.meta_kind_byte = f.static_kind;
+    spec.needs_count = f.has_count;
+    spec.polymorphic = f.has_tag;
+    if (agg_direct_slots_[u].is_count_star) {
+      spec = {.kind = kCountStar, .needs_count = true};
+      agg_bindings[s] = {.spec = spec,
+                         .expr_index = StageAggBinding::kDirectInput,
+                         .root_index = 0U};
+      agg_specs[s] = spec;
+      exp_agg_types[s] = VT::kInt64;
+      continue;
+    }
+    if (plan.agg_root[s] == SIZE_MAX) {
+      const auto* orig = origin_of(*agg_direct_slots_[u].child_slot);
+      if (orig == nullptr) return not_fused;
+      const TileColumnView* col = nullptr;
+      ASSIGN_OR_RETURN(
+          bool, cok,
+          get_flat_col(orig->from_leaf, orig->dim_idx, orig->col_idx, &col));
+      if (!cok || col->phys_type.kind == PhysTypeKind::kNull ||
+          f.static_kind == CompactState::kKindUInt64) {
+        return not_fused;
+      }
+      direct_agg_sources[s] = orig->from_leaf
+                                  ? uint8_t{0}
+                                  : static_cast<uint8_t>(orig->dim_idx + 1U);
+      if (at == AT::kCount) {
+        spec.kind = kCountExpr;
+        spec.nullable = col->HasNulls();
+        spec.needs_count = true;
+        da_nulls[s] = col->HasNulls() ? col->null_bm : nullptr;
+        exp_agg_types[s] = VT::kInt64;
+      } else if (col->IsUnsigned()) {
+        return not_fused;
+      } else if (f.has_scale || col->logical_type == VT::kNumeric) {
+        if (col->logical_type != VT::kNumeric ||
+            col->phys_type.kind != PhysTypeKind::kDec64 ||
+            col->As<int64_t>() == nullptr || !f.has_tag || !f.has_scale ||
+            !f.has_count || (at != AT::kSum && at != AT::kAvg) ||
+            col->phys_type.scale > Numeric128::kMaxScale) {
+          return not_fused;
+        }
+        spec = {.kind = kSumInt64,
+                .meta_kind_byte = CompactState::kKindDec64,
+                .nullable = col->HasNulls(),
+                .needs_count = true,
+                .polymorphic = true,
+                .needs_scale = true};
+        da_vals[s] = col->As<int64_t>();
+        da_nulls[s] = col->HasNulls() ? col->null_bm : nullptr;
+        agg_scales[s] = col->phys_type.scale;
+        exp_agg_types[s] = VT::kNumeric;
+      } else if (at == AT::kSum || at == AT::kAvg) {
+        if (IsIntLikeType(col->logical_type)) {
+          const int64_t* iptr = nullptr;
+          ASSIGN_OR_RETURN(
+              bool, iok,
+              get_i64_ptr(orig->from_leaf, orig->col_idx, *col, &iptr));
+          if (!iok) return not_fused;
+          spec.kind = kSumInt64;
+          spec.meta_kind_byte = CompactState::kKindInt64;
+          spec.nullable = col->HasNulls();
+          da_vals[s] = iptr;
+          da_nulls[s] = col->HasNulls() ? col->null_bm : nullptr;
+          exp_agg_types[s] = col->logical_type;
+        } else if (col->phys_type.kind == PhysTypeKind::kF64 &&
+                   col->logical_type == VT::kDouble && col->data != nullptr) {
+          spec.kind = kSumDouble;
+          spec.meta_kind_byte = CompactState::kKindDouble;
+          spec.nullable = col->HasNulls();
+          spec.lazy_exact_f64 = true;
+          da_vals[s] = static_cast<const int64_t*>(col->data);
+          da_nulls[s] = col->HasNulls() ? col->null_bm : nullptr;
+          exp_agg_types[s] = VT::kDouble;
+        } else {
+          return not_fused;
+        }
+      } else if (at == AT::kMin || at == AT::kMax) {
+        const bool is_min = (at == AT::kMin);
+        if (col->logical_type == VT::kInt64 || col->logical_type == VT::kDate ||
+            col->logical_type == VT::kTime) {
+          const int64_t* iptr = nullptr;
+          ASSIGN_OR_RETURN(
+              bool, iok,
+              get_i64_ptr(orig->from_leaf, orig->col_idx, *col, &iptr));
+          if (!iok) return not_fused;
+          spec.kind = is_min ? kMinInt64 : kMaxInt64;
+          spec.meta_kind_byte = CompactState::IntExtremeKind(col->logical_type);
+          spec.nullable = col->HasNulls();
+          da_vals[s] = iptr;
+          da_nulls[s] = col->HasNulls() ? col->null_bm : nullptr;
+          exp_agg_types[s] = col->logical_type;
+        } else if (col->phys_type.kind == PhysTypeKind::kF64 &&
+                   col->logical_type == VT::kDouble && col->data != nullptr) {
+          spec.kind = is_min ? kMinDouble : kMaxDouble;
+          spec.meta_kind_byte = CompactState::kKindDouble;
+          spec.nullable = col->HasNulls();
+          da_vals[s] = static_cast<const int64_t*>(col->data);
+          da_nulls[s] = col->HasNulls() ? col->null_bm : nullptr;
+          exp_agg_types[s] = VT::kDouble;
+        } else {
+          return not_fused;
+        }
+      } else {
+        return not_fused;
+      }
+      agg_bindings[s] = {.spec = spec,
+                         .expr_index = StageAggBinding::kDirectInput,
+                         .root_index = 0U};
+      agg_specs[s] = spec;
+      continue;
+    }
+    uint32_t rid = 0;
+    if (!root_info0(plan.agg_root[s], &rid)) return not_fused;
+    const ValueType vt = ep0->code[rid].type;
+    if (f.has_scale || vt == VT::kNumeric) return not_fused;
+    if (at == AT::kCount) {
+      spec.kind = kCountExpr;
+      spec.nullable = true;
+      spec.needs_count = true;
+      exp_agg_types[s] = VT::kInt64;
+    } else if (at == AT::kSum || at == AT::kAvg) {
+      if (vt == VT::kInt64 || vt == VT::kDate) {
+        spec.kind = kSumInt64;
+        spec.meta_kind_byte = CompactState::kKindInt64;
+        spec.nullable = true;
+        exp_agg_types[s] = vt;
+      } else if (vt == VT::kDouble) {
+        spec.kind = kSumDouble;
+        spec.meta_kind_byte = CompactState::kKindDouble;
+        spec.nullable = true;
+        spec.lazy_exact_f64 = true;
+        exp_agg_types[s] = VT::kDouble;
+      } else {
+        return not_fused;
+      }
+    } else if (at == AT::kMin || at == AT::kMax) {
+      const bool is_min = (at == AT::kMin);
+      if (vt == VT::kInt64 || vt == VT::kDate || vt == VT::kTime) {
+        spec.kind = is_min ? kMinInt64 : kMaxInt64;
+        spec.meta_kind_byte = CompactState::IntExtremeKind(vt);
+        spec.nullable = true;
+        exp_agg_types[s] = vt;
+      } else if (vt == VT::kDouble) {
+        spec.kind = is_min ? kMinDouble : kMaxDouble;
+        spec.meta_kind_byte = CompactState::kKindDouble;
+        spec.nullable = true;
+        exp_agg_types[s] = VT::kDouble;
+      } else {
+        return not_fused;
+      }
+    } else {
+      return not_fused;
+    }
+    agg_bindings[s] = {.spec = spec,
+                       .expr_index = 0U,
+                       .root_index = static_cast<uint32_t>(plan.agg_root[s])};
+    agg_specs[s] = spec;
+  }
+  if (AggStateLayout::Build({agg_specs.data(), width}) != sl) return not_fused;
+  plan.star_seen.store(true, std::memory_order_release);
+
+  if (!fused_map_rows_) {
+    fused_map_rows_ = std::make_shared<std::atomic<size_t>>(0);
+  }
+  const bool reached =
+      R4bGate::ObserveRows(*fused_map_rows_, n, batch_threshold_);
+  const std::span<const JitInt64Kernels::StageGroupKeyBinding> kb_span(
+      key_bindings.data(), ng);
+  const std::span<const StageAggBinding> ab_span(agg_bindings.data(), width);
+  const std::span<const JitInt64Kernels::StarProbeStepSpec> ss_span(
+      star_specs.data(), K);
+  const std::span<const uint8_t> ecs_span(expr_col_sources);
+  const std::span<const uint8_t> das_span(direct_agg_sources.data(), width);
+  std::shared_ptr<JitInt64Kernels> active_kernel;
+  {
+    std::scoped_lock lk(plan.mu);
+    const bool same =
+        std::ranges::equal(plan.cached_keys, kb_span) &&
+        std::ranges::equal(plan.cached_aggs, ab_span) &&
+        plan.cached_decimals.empty() &&
+        std::ranges::equal(plan.cached_star_steps, ss_span) &&
+        std::ranges::equal(plan.cached_expr_col_sources, ecs_span) &&
+        std::ranges::equal(plan.cached_direct_agg_sources, das_span);
+    if (!same) {
+      plan.cached_keys.assign(kb_span.begin(), kb_span.end());
+      plan.cached_aggs.assign(ab_span.begin(), ab_span.end());
+      plan.cached_decimals.clear();
+      plan.cached_star_steps.assign(ss_span.begin(), ss_span.end());
+      plan.cached_expr_col_sources.assign(ecs_span.begin(), ecs_span.end());
+      plan.cached_direct_agg_sources.assign(das_span.begin(), das_span.end());
+      plan.kernel.reset();
+      plan.attempted = false;
+      plan.lookup_done = false;
+    }
+    if (!plan.kernel && !plan.attempted) {
+      if (reached) {
+        plan.attempted = true;
+        auto compiled = JitInt64Kernels::CompileFusedGroupedAggStage(
+            kb_span, ab_span, expr_progs, {}, {}, ss_span, ecs_span, das_span);
+        if (ctx != nullptr) ctx->JitSink().RecordIfFresh(compiled);
+        if (compiled) {
+          plan.kernel = std::make_shared<JitInt64Kernels>(std::move(*compiled));
+        }
+      } else if (!plan.lookup_done) {
+        plan.lookup_done = true;
+        if (auto cached = JitInt64Kernels::LookupFusedGroupedAggStage(
+                kb_span, ab_span, expr_progs, {}, {}, ss_span, ecs_span,
+                das_span)) {
+          plan.kernel = std::make_shared<JitInt64Kernels>(std::move(*cached));
+          plan.attempted = true;
+        }
+      }
+    }
+    if (plan.kernel) active_kernel = plan.kernel;
+  }
+  if (!active_kernel) return not_fused;
+
+  std::fill_n(out_step_hits.data(), K, uint64_t{0});
+  std::fill_n(out_step_null_rej.data(), K, uint64_t{0});
+  auto phys_at = [&](size_t idx) noexcept -> uint32_t {
+    return view.leaf_row_map != nullptr ? view.leaf_row_map[idx]
+                                        : static_cast<uint32_t>(idx);
+  };
+  auto materialize_and_consume = [&](const uint32_t* fact_logical, size_t cnt,
+                                     bool suppress_jit, bool add_stats,
+                                     size_t* out_matched) -> Status {
+    *out_matched = 0;
+    if (cnt == 0) return Status::kSuccess;
+    std::array<uint32_t, kDefaultVectorSize> cur_phys{};
+    for (size_t p = 0; p < cnt; ++p) cur_phys[p] = phys_at(fact_logical[p]);
+    std::array<uint16_t, kDefaultVectorSize> active_fact{};
+    std::array<uint16_t, kDefaultVectorSize> surv_pos{};
+    std::vector<std::array<uint32_t, kDefaultVectorSize>> dim_rows(K);
+    size_t active_n = cnt;
+    for (size_t k = 0; k < K && active_n > 0; ++k) {
+      const auto& st = view.steps[k];
+      const uint32_t* rmap =
+          st.key_from_leaf ? cur_phys.data() : dim_rows[st.key_dim_idx].data();
+      const uint16_t* ain =
+          (st.key_from_leaf && k > 0) ? active_fact.data() : nullptr;
+      if (add_stats && star_rt[k].key_nulls != nullptr) {
+        uint64_t nr = 0;
+        for (size_t p = 0; p < active_n; ++p) {
+          const size_t li = ain != nullptr ? ain[p] : p;
+          const uint32_t pi = rmap[li];
+          if (((star_rt[k].key_nulls[pi >> 6U] >> (pi & 63U)) & 1ULL) != 0ULL) {
+            ++nr;
+          }
+        }
+        out_step_null_rej[k] += nr;
+      }
+      uint16_t* osurv = (k == 0) ? active_fact.data() : surv_pos.data();
+      uint32_t* obuild =
+          (!st.is_semi && !st.is_anti) ? dim_rows[k].data() : nullptr;
+      const size_t new_n = ProbeStarStepTierC0(
+          st.layout, st.table_ptr, st.param0, st.param1, st.entries_ptr,
+          star_rt[k].keys, star_rt[k].key_nulls, rmap, ain, active_n,
+          st.is_anti, osurv, obuild);
+      if (add_stats) out_step_hits[k] += static_cast<uint64_t>(new_n);
+      if (new_n == 0) {
+        active_n = 0;
+        break;
+      }
+      if (k > 0 && new_n < active_n) {
+        for (size_t j = 0; j < new_n; ++j) {
+          active_fact[j] = active_fact[surv_pos[j]];
+        }
+        for (size_t d = 0; d < k; ++d) {
+          if (view.steps[d].is_semi || view.steps[d].is_anti) continue;
+          for (size_t j = 0; j < new_n; ++j) {
+            dim_rows[d][j] = dim_rows[d][surv_pos[j]];
+          }
+        }
+      }
+      active_n = new_n;
+    }
+    if (active_n == 0) return Status::kSuccess;
+    std::array<uint32_t, kDefaultVectorSize> leaf_phys{};
+    for (size_t j = 0; j < active_n; ++j) {
+      leaf_phys[j] = cur_phys[active_fact[j]];
+    }
+    TileArena sub_arena = MakePipelineWireArena();
+    std::vector<TileColumnView> cols;
+    cols.reserve(in_w);
+    std::array<bool, JitInt64Kernels::kMaxFusedStarSteps> pinned_dim{};
+    bool used_leaf = false;
+    for (size_t c = 0; c < in_w; ++c) {
+      const auto* orig = origin_of(c);
+      if (orig->from_leaf) {
+        used_leaf = true;
+        const TileColumnView& sc = leaf.Col(orig->col_idx);
+        ASSIGN_OR_RETURN(
+            TileColumnView, flat,
+            TileView::FlattenColumn(sc, leaf_phys.data(),
+                                    static_cast<uint32_t>(active_n), sub_arena,
+                                    /*copy_strings=*/false, sc.repr.alias_set));
+        cols.push_back(flat);
+      } else {
+        const TileView& bt = *view.steps[orig->dim_idx].build_tile;
+        const TileColumnView& sc = bt.Col(orig->col_idx);
+        const bool copy_s = bt.Pins().empty();
+        ASSIGN_OR_RETURN(
+            TileColumnView, flat,
+            TileView::FlattenColumn(sc, dim_rows[orig->dim_idx].data(),
+                                    static_cast<uint32_t>(active_n), sub_arena,
+                                    copy_s, sc.repr.alias_set));
+        cols.push_back(flat);
+        if (!copy_s) pinned_dim[orig->dim_idx] = true;
+      }
+    }
+    TileView dense_sub;
+    dense_sub.SetColumns(static_cast<uint32_t>(active_n), std::move(cols));
+    if (used_leaf) {
+      for (const BufferPin& pin : leaf.Pins()) dense_sub.AddPin(pin);
+    }
+    for (size_t d = 0; d < K; ++d) {
+      if (!pinned_dim[d]) continue;
+      for (const BufferPin& pin : view.steps[d].build_tile->Pins()) {
+        dense_sub.AddPin(pin);
+      }
+    }
+    const size_t saved_thresh = batch_threshold_;
+    const bool saved_drain = in_fused_map_drain_;
+    if (suppress_jit) batch_threshold_ = SIZE_MAX;
+    in_fused_map_drain_ = true;
+    const ScopeExit restore([&]() noexcept {
+      batch_threshold_ = saved_thresh;
+      in_fused_map_drain_ = saved_drain;
+    });
+    ChildBatch sub_children;
+    sub_children.BeginChunk();
+    const ScopeExit end_sub([&]() noexcept { sub_children.EndChunk(ctx); });
+    bool sub_handled = false;
+    RETURN_IF_FAIL(TryConsumeCompactChunk(ctx, dense_sub, active_n,
+                                          /*always_spill=*/false, &sub_handled,
+                                          sub_children));
+    if (!sub_handled) {
+      total_input_rows_ -= active_n;
+      RETURN_IF_FAIL(ConsumeTile(ctx, 0, dense_sub));
+    }
+    *out_matched = active_n;
+    return Status::kSuccess;
+  };
+
+  size_t start = 0;
+  size_t total_matched = 0;
+  if (compact_->Empty()) {
+    const size_t seed_n = std::min<size_t>(n, 64U);
+    std::array<uint32_t, 64> seed_log{};
+    for (size_t i = 0; i < seed_n; ++i) seed_log[i] = static_cast<uint32_t>(i);
+    size_t seed_matched = 0;
+    RETURN_IF_FAIL(materialize_and_consume(seed_log.data(), seed_n,
+                                           /*suppress_jit=*/true,
+                                           /*add_stats=*/true, &seed_matched));
+    start = seed_n;
+    total_matched += seed_matched;
+  }
+  auto finish_consumed = [&]() -> StatusOr<std::optional<size_t>> {
+    const size_t prev_b = total_input_rows_ >> 12;
+    total_input_rows_ += total_matched;
+    if ((total_input_rows_ >> 12) != prev_b) {
+      RETURN_IF_FAIL(CheckOocCancel(ctx));
+    }
+    return std::optional<size_t>{total_matched};
+  };
+  if (start >= n) return finish_consumed();
+  auto bail_or_drain = [&]() -> StatusOr<std::optional<size_t>> {
+    if (start == 0) {
+      std::fill_n(out_step_hits.data(), K, uint64_t{0});
+      std::fill_n(out_step_null_rej.data(), K, uint64_t{0});
+      return not_fused;
+    }
+    const size_t rem = n - start;
+    std::array<uint32_t, kDefaultVectorSize> rem_log{};
+    for (size_t i = 0; i < rem; ++i) {
+      rem_log[i] = static_cast<uint32_t>(start + i);
+    }
+    size_t rem_matched = 0;
+    RETURN_IF_FAIL(materialize_and_consume(rem_log.data(), rem,
+                                           /*suppress_jit=*/rem <= 64U,
+                                           /*add_stats=*/true, &rem_matched));
+    total_matched += rem_matched;
+    return finish_consumed();
+  };
+
+  if (!compact_active_ || compact_ == nullptr || compact_->Empty() ||
+      compact_->num_groups > 256U || compact_->has_varchar_key ||
+      partition_.Partitioned() ||
+      (!compact_->dense_active && compact_->buckets.empty()) ||
+      (compact_->dense_active && (ng != 1U || key_bindings[0].is_double))) {
+    return bail_or_drain();
+  }
+  for (size_t k = 0; k < ng; ++k) {
+    if (compact_->key_types[k] != VT::kNull &&
+        compact_->key_types[k] != exp_key_types[k]) {
+      return bail_or_drain();
+    }
+  }
+  for (size_t s = 0; s < width; ++s) {
+    const size_t u = updates[s];
+    if (agg_specs[s].kind != kCountStar && agg_specs[s].kind != kCountExpr &&
+        compact_->agg_expected_types[u] != VT::kNull &&
+        compact_->agg_expected_types[u] != exp_agg_types[s]) {
+      return bail_or_drain();
+    }
+  }
+  std::array<uint32_t, kDefaultVectorSize> run_sel{};
+  const uint32_t* eff_sel = view.leaf_row_map;
+  const size_t run_n = n - start;
+  if (start > 0) {
+    for (size_t i = 0; i < run_n; ++i) run_sel[i] = phys_at(start + i);
+    eff_sel = run_sel.data();
+  }
+  std::array<uint16_t, 64> miss_rows{};
+  uint32_t miss_count = 0;
+  std::array<uint64_t, JitInt64Kernels::kMaxFusedStarSteps> jit_hits{};
+  std::array<uint64_t, JitInt64Kernels::kMaxFusedStarSteps> jit_nrej{};
+  JitInt64Kernels::FusedGroupedAggArgs args{};
+  args.expr_inputs = plan.has_exprs ? &expr_in_ptr : nullptr;
+  args.expr_literals = plan.has_exprs ? &expr_lit_ptr : nullptr;
+  args.direct_key_vals = dk_vals.data();
+  args.direct_key_nulls = dk_nulls.data();
+  args.direct_agg_vals = da_vals.data();
+  args.direct_agg_nulls = da_nulls.data();
+  args.agg_col_scales = agg_scales.data();
+  args.selection = eff_sel;
+  args.is_dense = compact_->dense_active;
+  if (args.is_dense) {
+    args.dense_gids = compact_->dense_gids.data();
+    args.dense_base = compact_->dense_base;
+    args.dense_span = compact_->dense_gids.size();
+    args.dense_null_gid = compact_->dense_null_gid;
+  } else {
+    args.buckets = compact_->buckets.data();
+    args.bucket_mask = compact_->buckets.size() - 1U;
+    args.stored_keys = compact_->keys.data();
+    args.stored_key_nulls = compact_->key_nulls.data();
+  }
+  args.miss_rows = miss_rows.data();
+  args.miss_cap = static_cast<uint32_t>(miss_rows.size());
+  args.miss_count = &miss_count;
+  args.state_buf = compact_->GroupPtr(0);
+  args.num_groups = compact_->num_groups;
+  args.count = run_n;
+  args.star_steps = star_rt.data();
+  args.num_star_steps = K;
+  args.out_step_hits = jit_hits.data();
+  args.out_step_null_rej = jit_nrej.data();
+  const size_t done = active_kernel->RunFusedGroupedAggStage(args);
+  if (done == SIZE_MAX) return Status::kMemoryLimitExceeded;
+  if (done == 0) return bail_or_drain();
+  if (surrogate_active_) ReleaseSurrogateState();
+  for (size_t k = 0; k < ng; ++k) {
+    if (compact_->key_types[k] == VT::kNull) {
+      compact_->key_types[k] = exp_key_types[k];
+    }
+  }
+  for (size_t s = 0; s < width; ++s) {
+    const size_t u = updates[s];
+    if (agg_specs[s].kind != kCountStar && agg_specs[s].kind != kCountExpr &&
+        compact_->agg_expected_types[u] == VT::kNull) {
+      compact_->agg_expected_types[u] = exp_agg_types[s];
+    }
+  }
+  for (size_t k = 0; k < K; ++k) {
+    out_step_hits[k] += jit_hits[k];
+    out_step_null_rej[k] += jit_nrej[k];
+  }
+  total_matched += static_cast<size_t>(jit_hits[K - 1U]);
+  ++group_agg_jit_batches_;
+  ++fused_star_group_agg_batches_;
+  if (miss_count > 0) {
+    std::array<uint32_t, 64> miss_log{};
+    for (uint32_t m = 0; m < miss_count; ++m) {
+      miss_log[m] =
+          static_cast<uint32_t>(start + static_cast<size_t>(miss_rows[m]));
+    }
+    size_t miss_matched = 0;
+    RETURN_IF_FAIL(materialize_and_consume(miss_log.data(), miss_count,
+                                           /*suppress_jit=*/true,
+                                           /*add_stats=*/false, &miss_matched));
+  }
+  return finish_consumed();
+}
+
+Status OocGroupAggSink::TryRunFusedMapGroupAgg(PipelineContext* ctx,
+                                               const TileView& input,
+                                               bool always_spill,
+                                               bool* handled) {
+  *handled = false;
+  if (in_fused_map_drain_ || !compact_active_ || compact_ == nullptr ||
+      !all_combinable_ || always_spill || partition_.Partitioned() ||
+      (ctx != nullptr && ctx->grant.SpillRequested()) || surrogate_active_ ||
+      group_join_active_ || !JitInt64Kernels::Available() ||
+      batch_threshold_ == SIZE_MAX || !StageEvalEnabled() ||
+      compact_->has_varchar_key) {
+    return Status::kSuccess;
+  }
+  const size_t ng = compact_->ng;
+  const auto& updates = compact_->layout.updates;
+  const size_t width = updates.size();
+  const size_t n = input.Size();
+  const AggStateLayout& sl = compact_->state_layout;
+  if (ng == 0 || ng > JitInt64Kernels::kMaxFusedGroupKeys || width == 0 ||
+      width > kMaxReduceStageAggs || sl.fields.size() != width || n == 0 ||
+      n > kDefaultVectorSize || !TileHasLayout(input, input_schema_)) {
+    return Status::kSuccess;
+  }
+  if (!fused_map_plan_) fused_map_plan_ = std::make_shared<FusedMapPlan>();
+  FusedMapPlan& plan = *fused_map_plan_;
+  if (plan.star_seen.load(std::memory_order_acquire)) return Status::kSuccess;
+  EnsureFusedMapPlan(plan, ng, updates, sl);
+  if (!plan.eligible || !plan.has_exprs) return Status::kSuccess;
 
   const bool use_dag = plan.merged_dag.has_value();
   const size_t num_frames = use_dag ? 1U : plan.exprs.size();
@@ -13384,16 +14210,22 @@ Status OocGroupAggSink::TryRunFusedMapGroupAgg(PipelineContext* ctx,
   const std::span<const JitInt64Kernels::StageGroupKeyBinding> kb_span(
       key_bindings.data(), ng);
   const std::span<const StageAggBinding> ab_span(agg_bindings.data(), width);
-  const JitInt64Kernels* active_kernel = nullptr;
+  std::shared_ptr<JitInt64Kernels> active_kernel;
   {
     std::scoped_lock lk(plan.mu);
     const bool same = std::ranges::equal(plan.cached_keys, kb_span) &&
                       std::ranges::equal(plan.cached_aggs, ab_span) &&
-                      plan.cached_decimals == expr_decs;
+                      plan.cached_decimals == expr_decs &&
+                      plan.cached_star_steps.empty() &&
+                      plan.cached_expr_col_sources.empty() &&
+                      plan.cached_direct_agg_sources.empty();
     if (!same) {
       plan.cached_keys.assign(kb_span.begin(), kb_span.end());
       plan.cached_aggs.assign(ab_span.begin(), ab_span.end());
       plan.cached_decimals = expr_decs;
+      plan.cached_star_steps.clear();
+      plan.cached_expr_col_sources.clear();
+      plan.cached_direct_agg_sources.clear();
       plan.kernel.reset();
       plan.attempted = false;
       plan.lookup_done = false;
@@ -13401,21 +14233,24 @@ Status OocGroupAggSink::TryRunFusedMapGroupAgg(PipelineContext* ctx,
     if (!plan.kernel && !plan.attempted) {
       if (reached) {
         plan.attempted = true;
-        plan.kernel = JitInt64Kernels::CompileFusedGroupedAggStage(
+        auto compiled = JitInt64Kernels::CompileFusedGroupedAggStage(
             kb_span, ab_span, expr_progs, expr_dec_spans);
-        if (ctx != nullptr) ctx->JitSink().RecordIfFresh(plan.kernel);
+        if (ctx != nullptr) ctx->JitSink().RecordIfFresh(compiled);
+        if (compiled) {
+          plan.kernel = std::make_shared<JitInt64Kernels>(std::move(*compiled));
+        }
       } else if (!plan.lookup_done) {
         plan.lookup_done = true;
         if (auto cached = JitInt64Kernels::LookupFusedGroupedAggStage(
                 kb_span, ab_span, expr_progs, expr_dec_spans)) {
-          plan.kernel = std::move(cached);
+          plan.kernel = std::make_shared<JitInt64Kernels>(std::move(*cached));
           plan.attempted = true;
         }
       }
     }
-    if (plan.kernel) active_kernel = &*plan.kernel;
+    if (plan.kernel) active_kernel = plan.kernel;
   }
-  if (active_kernel == nullptr) return Status::kSuccess;
+  if (!active_kernel) return Status::kSuccess;
 
   const uint32_t* in_sel =
       input.HasSelection() ? input.SelectionData() : nullptr;
@@ -13546,6 +14381,7 @@ Status OocGroupAggSink::TryRunFusedMapGroupAgg(PipelineContext* ctx,
   const size_t done = active_kernel->RunFusedGroupedAggStage(args);
   if (done == SIZE_MAX) return Status::kMemoryLimitExceeded;
   if (done == 0) return bail_or_drain();
+  if (surrogate_active_) ReleaseSurrogateState();
   for (size_t k = 0; k < ng; ++k) {
     if (compact_->key_types[k] == VT::kNull) {
       compact_->key_types[k] = exp_key_types[k];
@@ -19919,6 +20755,9 @@ void OocGroupAggSink::DumpExplain(std::ostream& out, int indent) const {
       out << " [fused_filter_batches=" << fused_filter_batches_ << "]";
     if (fused_map_group_agg_batches_)
       out << " [fused_map_group_agg_batches=" << fused_map_group_agg_batches_
+          << "]";
+    if (fused_star_group_agg_batches_)
+      out << " [fused_star_group_agg_batches=" << fused_star_group_agg_batches_
           << "]";
     if (fused_child_batches_)
       out << " [lamb_agg_fused_batches=" << fused_child_batches_ << " outputs="

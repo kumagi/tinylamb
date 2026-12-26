@@ -392,6 +392,8 @@ PipelineExecutionMetrics PipelineContext::Snapshot() const noexcept {
       fused_filter_reduce_batches.load(std::memory_order_relaxed);
   m.fused_map_group_agg_batches =
       fused_map_group_agg_batches.load(std::memory_order_relaxed);
+  m.fused_star_group_agg_batches =
+      fused_star_group_agg_batches.load(std::memory_order_relaxed);
   m.c10_run_aligned_batches =
       c10_run_aligned_batches.load(std::memory_order_relaxed);
   m.c10_run_aligned_runs = c10_run_aligned_runs.load(std::memory_order_relaxed);
@@ -681,6 +683,42 @@ std::optional<std::vector<size_t>> ReduceFilterColumnMap(
   return map;
 }
 
+// P1-2(c) Star HtProbe -> Map -> GroupAgg fusion: returns identity (empty
+// vector) or a pure column-projection map over `ops` when every operator is a
+// pass-through or pure `kColumnValue` `ProjectOp`.
+std::optional<std::vector<size_t>> StarProbeColumnMap(
+    std::span<const OpPtr> ops) {
+  std::optional<std::vector<size_t>> map;
+  for (size_t i = ops.size(); i-- > 0;) {
+    const PipelineOperator* op = ops[i].get();
+    if (op == nullptr) return std::nullopt;
+    if (op->IsPassThrough()) continue;
+    const auto* project = dynamic_cast<const ProjectOp*>(op);
+    if (project == nullptr) return std::nullopt;
+    const auto& exprs = project->Expressions();
+    const Schema& in = project->InputSchema();
+    const size_t width = map ? map->size() : exprs.size();
+    std::vector<size_t> next;
+    next.reserve(width);
+    for (size_t c = 0; c < width; ++c) {
+      const size_t out_slot = map ? (*map)[c] : c;
+      if (out_slot >= exprs.size()) return std::nullopt;
+      const Expression& e = exprs[out_slot].expression;
+      if (!e || e->Type() != TypeTag::kColumnValue ||
+          ContainsParameterSlot(e)) {
+        return std::nullopt;
+      }
+      const int off = in.Offset(e->AsColumnValue().GetColumnName());
+      if (off < 0 || static_cast<size_t>(off) >= in.ColumnCount()) {
+        return std::nullopt;
+      }
+      next.push_back(static_cast<size_t>(off));
+    }
+    map = std::move(next);
+  }
+  return map ? std::move(*map) : std::vector<size_t>{};
+}
+
 // Index of the last FilterOp in `ops` eligible for Filter -> Reduce fusion.
 std::optional<size_t> FusibleReduceFilterSlot(std::span<const OpPtr> ops) {
   for (size_t i = ops.size(); i-- > 0;) {
@@ -726,6 +764,10 @@ struct BatchFrame {
   // Lazily resolved ReduceFilterColumnMap for `reduce_filter_slot`.
   std::optional<std::optional<std::vector<size_t>>> reduce_filter_map{};
   uint32_t reduce_filter_slot{UINT32_MAX};
+  // P1-2(c) Star HtProbe -> Map -> GroupAgg fusion state.
+  bool star_consumed{false};
+  const PipelineSource* star_col_map_source{};
+  std::optional<std::optional<std::vector<size_t>>> star_col_map{};
 
   StatusOr<bool> Begin(uint32_t) {
     if (stop && stop->load(std::memory_order_acquire)) return false;
@@ -743,6 +785,7 @@ struct BatchFrame {
     return true;
   }
   StatusOr<bool> Pull(uint32_t) {
+    star_consumed = false;
     size_t fetch = demand;
     if (!sink && !output) {
       for (const auto& op : ops) {
@@ -758,8 +801,43 @@ struct BatchFrame {
       }
     }
     bool skipped = false;
+    bool consumed = false;
+    size_t matched_rows = 0;
     auto read = [&]() -> StatusOr<bool> {
       if (weights) weights->size = 0;
+      if (!weights && !output && reduce_sink == nullptr) {
+        auto* agg = dynamic_cast<OocGroupAggSink*>(sink);
+        auto* probe = dynamic_cast<OocAdaptiveHashProbeSource*>(source);
+        if (agg != nullptr && probe != nullptr && probe->HasStarProbeChain()) {
+          if (!star_col_map || star_col_map_source != source) {
+            star_col_map.emplace(StarProbeColumnMap(ops));
+            star_col_map_source = source;
+          }
+          if (*star_col_map) {
+            const std::span<const size_t> cmap(**star_col_map);
+            auto consumer = [&](const OocGroupAggSink::StarProbeLeafView& view,
+                                std::span<uint64_t> hits,
+                                std::span<uint64_t> nrej)
+                -> StatusOr<std::optional<size_t>> {
+              return agg->TryConsumeStarProbeLeaf(ctx, worker, view, cmap, hits,
+                                                  nrej);
+            };
+            if (parallel || !source_mu) {
+              return probe->TryPullStarProbeForConsumer(
+                  ctx, parallel ? std::optional{worker} : std::nullopt, *arena,
+                  batch, fetch, consumer, &consumed, &matched_rows);
+            }
+            std::scoped_lock lock(*source_mu);
+            if (stop->load(std::memory_order_acquire)) {
+              skipped = true;
+              return false;
+            }
+            return probe->TryPullStarProbeForConsumer(ctx, std::nullopt, *arena,
+                                                      batch, fetch, consumer,
+                                                      &consumed, &matched_rows);
+          }
+        }
+      }
       if (parallel || !source_mu)
         return source->PullTile(ctx,
                                 parallel ? std::optional{worker} : std::nullopt,
@@ -779,6 +857,16 @@ struct BatchFrame {
     if (retry_pull) *retry_pull = false;
     if (grow_retried) *grow_retried = false;
     if (parallel_pull_retries) *parallel_pull_retries = 0;
+    if (consumed) {
+      star_consumed = true;
+      pulled = true;
+      source_eof = false;
+      source->RecordObservedRows(matched_rows);
+      for (const auto& op : ops) {
+        if (op) op->RecordObservedRows(matched_rows);
+      }
+      return true;
+    }
     pulled = next.Value();
     source_eof = !pulled && !skipped;
     if (pulled) {
@@ -933,7 +1021,8 @@ struct BatchFrame {
               : 0;
       const bool peer_spill = reclaim_signal && handled_spill_epoch &&
                               req_epoch != *handled_spill_epoch;
-      if ((!batch->Empty() && ctx->grant.SpillRequested()) || peer_spill) {
+      if (((!batch->Empty() || star_consumed) && ctx->grant.SpillRequested()) ||
+          peer_spill) {
         batch->Reset();
         scratch->Reset();
         arena->ReleaseAll();
@@ -2493,6 +2582,16 @@ struct StageFrame {
     }
     dop = ComputeStageDop(ctx, *stage);
     RETURN_IF_FAIL(stage->sink->Init(ctx, dop));
+    if (!is_fanout) {
+      auto* agg = dynamic_cast<OocGroupAggSink*>(stage->sink.get());
+      auto* probe =
+          dynamic_cast<OocAdaptiveHashProbeSource*>(stage->source.get());
+      if (agg != nullptr && probe != nullptr &&
+          agg->CanConsumeStarProbeLeaf() &&
+          StarProbeColumnMap(active_ops).has_value()) {
+        probe->EnableSingleStepStarChain();
+      }
+    }
     parallel_pull = dop > 1 && stage->source->SupportsParallelPull();
     RETURN_IF_FAIL(parallel_pull ? stage->source->OpenParallel(ctx, dop)
                                  : stage->source->Open(ctx));
@@ -7326,6 +7425,9 @@ std::string PipelineRunner::ExplainPipeline() const {
   if (m.fused_map_group_agg_batches > 0) {
     oss << " fused_map_group_agg_batches=" << m.fused_map_group_agg_batches;
   }
+  if (m.fused_star_group_agg_batches > 0) {
+    oss << " fused_star_group_agg_batches=" << m.fused_star_group_agg_batches;
+  }
   if (m.c10_run_aligned_batches > 0) {
     oss << " c10_run_aligned_batches=" << m.c10_run_aligned_batches << "/"
         << m.c10_run_aligned_runs;
@@ -7489,6 +7591,10 @@ void PipelineRunner::Dump(std::ostream& output, int indent) const {
   }
   if (m.fused_map_group_agg_batches > 0) {
     output << " fused_map_group_agg_batches=" << m.fused_map_group_agg_batches;
+  }
+  if (m.fused_star_group_agg_batches > 0) {
+    output << " fused_star_group_agg_batches="
+           << m.fused_star_group_agg_batches;
   }
   if (m.c10_run_aligned_batches > 0) {
     output << " c10_run_aligned_batches=" << m.c10_run_aligned_batches << "/"

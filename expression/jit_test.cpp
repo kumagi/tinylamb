@@ -25351,4 +25351,161 @@ TEST(JitTest, P12bFusedGroupedAggHashDenseMissAndErrorBail) {
   EXPECT_EQ(state, snap);
 }
 
+TEST(JitTest, P12cFusedStarGroupedAggLayoutsNullsAndBail) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  // Step 0: DirectArray (fact k1 -> dim0 row)
+  // Step 1: FlatAoS16 snowflake (dim0 fk -> dim1 row)
+  // Step 2: Bitset anti (fact k2 not in {99})
+  // Expr: fact.val * dim1.w
+  // Group key: dim0.cat (dense), Aggs: SUM(expr), SUM(dim1.w), COUNT(*)
+  LambScalar expr;
+  expr.num_inputs = 2;
+  expr.code = {
+      LambScalar::Inst(LambScalar::Kind::kInput, 0),
+      LambScalar::Inst(LambScalar::Kind::kInput, 1),
+      LambScalar::Inst(LambScalar::Kind::kBinary, 0, 1,
+                       BinaryOperation::kMultiply, ValueType::kInt64),
+  };
+  ASSERT_TRUE(expr.Valid());
+  const std::array<const LambScalar*, 1> progs{&expr};
+  const std::array<JitInt64Kernels::StarProbeStepSpec, 3> steps{{
+      {.layout = StageProgram::HtLayout::kDirectArray,
+       .key_source = 0,
+       .key_nullable = true},
+      {.layout = StageProgram::HtLayout::kFlatAoS16, .key_source = 1},
+      {.layout = StageProgram::HtLayout::kBitset,
+       .key_source = 0,
+       .is_anti = true,
+       .key_nullable = true},
+  }};
+  const std::array<uint8_t, 2> expr_srcs{0, 2};
+  const std::array<uint8_t, 3> agg_srcs{0, 2, 0};
+  const std::array<JitInt64Kernels::StageGroupKeyBinding, 1> keys{{
+      {.expr_index = JitInt64Kernels::StageGroupKeyBinding::kDirectInput,
+       .row_source = 1},
+  }};
+  const std::array<StageAggBinding, 3> aggs{{
+      {.spec = {.kind = JitStageAggKind::kSumInt64,
+                .meta_kind_byte = 1,
+                .needs_count = true},
+       .expr_index = 0,
+       .root_index = 0},
+      {.spec = {.kind = JitStageAggKind::kSumInt64,
+                .meta_kind_byte = 1,
+                .needs_count = true},
+       .expr_index = StageAggBinding::kDirectInput},
+      {.spec = {.kind = JitStageAggKind::kCountStar, .needs_count = true},
+       .expr_index = StageAggBinding::kDirectInput},
+  }};
+  auto kern = JitInt64Kernels::CompileFusedGroupedAggStage(
+      keys, aggs, progs, {}, {}, steps, expr_srcs, agg_srcs);
+  ASSERT_TRUE(kern);
+  const AggStateLayout& sl = kern->AggLayout();
+
+  const std::array<uint32_t, 4> da_heads{0, 1, UINT32_MAX, 2};  // base=10
+  const std::array<int64_t, 3> d0_fk{1000, 2000, 1000};
+  const std::array<int64_t, 3> d0_cat{0, 1, 5};  // cat=5 -> miss (out of span)
+  std::array<FlatAoS16Slot, 8> flat{};
+  const std::array<LowProbe::Entry, 2> entries{{{0, SIZE_MAX}, {1, SIZE_MAX}}};
+  for (size_t e = 0; e < 2; ++e) {
+    const int64_t k = (e == 0) ? 1000 : 2000;
+    size_t idx = HashInt64(k) & 7U;
+    while (flat[idx].head != FlatAoS16Slot::kEmpty) idx = (idx + 1U) & 7U;
+    flat[idx] = {k, e};
+  }
+  const std::array<int64_t, 2> d1_w{3, 7};
+  const uint64_t bs_word = 1ULL << 9;  // base=90 -> key 99 present
+
+  // 6 fact rows:
+  // 0: k1=10 (d0=0, fk=1000, d1=0, cat=0, w=3), k2=91 (anti keep), val=10 ->
+  // hit g0 1: k1=NULL -> step0 null_rej 2: k1=11 (d0=1, fk=2000, d1=1, cat=1,
+  // w=7), k2=99 (anti drop) -> hit s0,s1, drop s2 3: k1=11 (d0=1, fk=2000,
+  // d1=1, cat=1, w=7), k2=NULL (anti keep!), val=4 -> hit g1 4: k1=13 (d0=2,
+  // fk=1000, d1=0, cat=5, w=3), k2=50 (anti keep), val=2 -> miss 5: k1=12 ->
+  // step0 miss
+  const std::array<int64_t, 6> fk1{10, 10, 11, 11, 13, 12};
+  const uint64_t fk1_null = 1ULL << 1;
+  const std::array<int64_t, 6> fk2{91, 91, 99, 99, 50, 91};
+  const uint64_t fk2_null = 1ULL << 3;
+  const std::array<int64_t, 6> fval{10, 1, 5, 4, 2, 9};
+  const std::array<JitInt64Kernels::StarProbeStepRuntime, 3> rt{{
+      {da_heads.data(), 10, 3, nullptr, fk1.data(), &fk1_null},
+      {flat.data(), 7, 0, entries.data(), d0_fk.data(), nullptr},
+      {&bs_word, 90, 63, nullptr, fk2.data(), &fk2_null},
+  }};
+  const std::array<LambScalar::Input, 2> ins{
+      {{fval.data(), nullptr}, {d1_w.data(), nullptr}}};
+  const LambScalar::Input* ins_ptr = ins.data();
+  const int64_t* lit_ptr = nullptr;
+  const std::array<const int64_t*, 1> dk{d0_cat.data()};
+  const std::array<const int64_t*, 3> da{nullptr, d1_w.data(), nullptr};
+  const std::array<uint32_t, 2> dgids{0, 1};
+  std::vector<uint8_t> state(2 * sl.record_bytes, 0);
+  std::array<uint16_t, 8> miss{};
+  uint32_t miss_n = 0;
+  std::array<uint64_t, 3> hits{};
+  std::array<uint64_t, 3> nrej{};
+  JitInt64Kernels::FusedGroupedAggArgs args{};
+  args.expr_inputs = &ins_ptr;
+  args.expr_literals = &lit_ptr;
+  args.direct_key_vals = dk.data();
+  args.direct_agg_vals = da.data();
+  args.is_dense = true;
+  args.dense_gids = dgids.data();
+  args.dense_base = 0;
+  args.dense_span = 2;
+  args.miss_rows = miss.data();
+  args.miss_cap = 8;
+  args.miss_count = &miss_n;
+  args.state_buf = state.data();
+  args.num_groups = 2;
+  args.count = 6;
+  args.star_steps = rt.data();
+  args.num_star_steps = 3;
+  args.out_step_hits = hits.data();
+  args.out_step_null_rej = nrej.data();
+
+  EXPECT_EQ(kern->RunFusedGroupedAggStage(args), 6U);
+
+  EXPECT_EQ(hits, (std::array<uint64_t, 3>{4, 4, 3}));
+  EXPECT_EQ(nrej, (std::array<uint64_t, 3>{1, 0, 1}));
+  ASSERT_EQ(miss_n, 1U);
+  EXPECT_EQ(miss[0], 4U);
+  EXPECT_EQ(AggStateLayout::LoadInt128(state.data(), sl.fields[0]), 30);
+  EXPECT_EQ(AggStateLayout::LoadInt128(state.data(), sl.fields[1]), 3);
+  EXPECT_EQ(AggStateLayout::LoadI64(state.data(), sl.fields[2].count_offset),
+            1);
+  const uint8_t* r1 = state.data() + sl.record_bytes;
+  EXPECT_EQ(AggStateLayout::LoadInt128(r1, sl.fields[0]), 28);
+  EXPECT_EQ(AggStateLayout::LoadInt128(r1, sl.fields[1]), 7);
+  EXPECT_EQ(AggStateLayout::LoadI64(r1, sl.fields[2].count_offset), 1);
+
+  // Overflow on row 3 must bail cleanly (state, miss_n, hits untouched/zero).
+  const std::vector<uint8_t> snap = state;
+  const std::array<int64_t, 6> fval_ovf{10, 1, 5, INT64_MAX, 2, 9};
+  const std::array<LambScalar::Input, 2> ins_ovf{
+      {{fval_ovf.data(), nullptr}, {d1_w.data(), nullptr}}};
+  ins_ptr = ins_ovf.data();
+  EXPECT_EQ(kern->RunFusedGroupedAggStage(args), 0U);
+  EXPECT_EQ(miss_n, 0U);
+  EXPECT_EQ(hits, (std::array<uint64_t, 3>{0, 0, 0}));
+  EXPECT_EQ(state, snap);
+
+  // Singleton layout with 0 exprs (direct agg only) must also compile &
+  // execute.
+  const std::array<JitInt64Kernels::StarProbeStepSpec, 1> s1{{
+      {.layout = StageProgram::HtLayout::kSingleton, .key_source = 0},
+  }};
+  const std::array<uint8_t, 1> a1{1};
+  const std::array<StageAggBinding, 1> ag1{{
+      {.spec = {.kind = JitStageAggKind::kSumInt64,
+                .meta_kind_byte = 1,
+                .needs_count = true},
+       .expr_index = StageAggBinding::kDirectInput},
+  }};
+  auto k1 = JitInt64Kernels::CompileFusedGroupedAggStage(keys, ag1, {}, {}, {},
+                                                         s1, {}, a1);
+  ASSERT_TRUE(k1);
+}
+
 }  // namespace tinylamb

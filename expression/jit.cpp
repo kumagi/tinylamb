@@ -3038,6 +3038,9 @@ struct JitInt64Kernels::Impl : std::enable_shared_from_this<Impl> {
     vector<StageOptResult> proj_opts;
     vector<StageAggBinding> reduce_aggs;
     vector<StageGroupKeyBinding> group_keys;
+    vector<StarProbeStepSpec> star_steps;
+    vector<uint8_t> expr_col_sources;
+    vector<uint8_t> direct_agg_sources;
     bool use_opt_facts{false};
     bool wp_all_unchecked{false};
     StageWpGuard frame_only_wp;
@@ -3102,6 +3105,9 @@ struct JitInt64Kernels::Impl : std::enable_shared_from_this<Impl> {
       }
       bytes += reduce_aggs.capacity() * sizeof(StageAggBinding);
       bytes += group_keys.capacity() * sizeof(StageGroupKeyBinding);
+      bytes += star_steps.capacity() * sizeof(StarProbeStepSpec);
+      bytes += expr_col_sources.capacity() * sizeof(uint8_t);
+      bytes += direct_agg_sources.capacity() * sizeof(uint8_t);
       bytes += frame_only_wp.slots.capacity() * sizeof(WpSlotGuard) +
                frame_only_wp.frame_slots.capacity() * sizeof(WpFrameSlotGuard) +
                frame_only_wp.param_guards.capacity() * sizeof(WpParamGuard);
@@ -3189,6 +3195,21 @@ struct JitInt64Kernels::Impl : std::enable_shared_from_this<Impl> {
   };
   // Executes a single tile [start, end) with end - start <= kWindowMaxRows.
   using ReduceFn = uint64_t (*)(const ReduceExecDesc*, uint64_t, uint64_t);
+  struct FusedMissDesc {
+    uint16_t* rows{nullptr};
+    uint32_t* count{nullptr};
+    uint64_t cap{0};
+  };
+  struct FusedTableDesc {
+    const uint32_t* dense_gids{nullptr};
+    int64_t dense_base{0};
+    uint64_t dense_span{0};
+    uint64_t dense_null_gid{UINT32_MAX};
+    const void* buckets{nullptr};
+    uint64_t bucket_mask{0};
+    const int64_t* stored_keys{nullptr};
+    const uint16_t* stored_key_nulls{nullptr};
+  };
   struct FusedGroupAggDesc {
     const LambScalar::Input* const* expr_inputs{nullptr};  // [0]
     const int64_t* const* expr_literals{nullptr};          // [1]
@@ -3198,23 +3219,16 @@ struct JitInt64Kernels::Impl : std::enable_shared_from_this<Impl> {
     const uint64_t* const* direct_agg_nulls{nullptr};      // [5]
     const uint8_t* agg_col_scales{nullptr};                // [6]
     const uint32_t* selection{nullptr};                    // [7]
-    const uint32_t* dense_gids{nullptr};                   // [8]
-    int64_t dense_base{0};                                 // [9]
-    uint64_t dense_span{0};                                // [10]
-    uint64_t dense_null_gid{UINT32_MAX};                   // [11]
-    const void* buckets{nullptr};                          // [12]
-    uint64_t bucket_mask{0};                               // [13]
-    const int64_t* stored_keys{nullptr};                   // [14]
-    const uint16_t* stored_key_nulls{nullptr};             // [15]
-    uint16_t* miss_rows{nullptr};                          // [16]
-    uint32_t* miss_count{nullptr};                         // [17]
-    uint64_t miss_cap{0};                                  // [18]
-    uint64_t* soa_buf{nullptr};                            // [19]
-    const uint64_t* w0_per_agg{nullptr};                   // [20]
-    uint64_t num_groups{0};                                // [21]
+    const FusedTableDesc* table{nullptr};                  // [8]
+    const FusedMissDesc* miss{nullptr};                    // [9]
+    const uint64_t* w0_per_agg{nullptr};                   // [10]
+    const StarProbeStepRuntime* star_steps{nullptr};       // [11]
+    uint64_t* out_step_hits{nullptr};                      // [12]
+    uint64_t* out_step_null_rej{nullptr};                  // [13]
   };
-  static_assert(sizeof(FusedGroupAggDesc) == 22 * sizeof(uint64_t));
-  using FusedGroupAggFn = uint64_t (*)(const FusedGroupAggDesc*, uint8_t*,
+  static_assert(sizeof(FusedGroupAggDesc) == 14 * sizeof(uint64_t));
+  static_assert(sizeof(StarProbeStepRuntime) == 6 * sizeof(uint64_t));
+  using FusedGroupAggFn = uint64_t (*)(const FusedGroupAggDesc*, uint64_t*,
                                        uint64_t);
   enum class FusedGroupAggVariant : uint8_t {
     kHashSoa = 0,
@@ -3303,7 +3317,10 @@ struct JitInt64Kernels::Impl : std::enable_shared_from_this<Impl> {
                       span<const StageAggBinding> reduce_aggs = {},
                       span<const StageInputGuards> frame_guards = {},
                       span<const LambScalar::DecimalInput> decimal_outputs = {},
-                      span<const StageGroupKeyBinding> group_keys = {});
+                      span<const StageGroupKeyBinding> group_keys = {},
+                      span<const StarProbeStepSpec> star_steps = {},
+                      span<const uint8_t> expr_col_sources = {},
+                      span<const uint8_t> direct_agg_sources = {});
 #ifdef TINYLAMB_HAS_LLVM
   StageFn CompileVariantUnlocked(
       Variant v, shared_ptr<const jit_detail::CompiledModuleHandle>* out_jit,
@@ -3364,6 +3381,7 @@ struct JitInt64Kernels::Impl : std::enable_shared_from_this<Impl> {
       fused_group_failed_epoch{};
   array<std::atomic<uint32_t>, 2> fused_group_inl_mask{};
   vector<StageGroupKeyBinding> fused_group_keys;
+  vector<StarProbeStepSpec> fused_star_steps;
   size_t fused_soa_stride{0};
   bool is_fused_grouped{false};
   bool fused_grouped_any_dec64{false};
@@ -3841,6 +3859,9 @@ class CodegenBuilder {
     bool is_dense{false};
     bool assume_nonnull{false};
     uint32_t inline_mask{0};
+    span<const JitInt64Kernels::StarProbeStepSpec> star_steps{};
+    span<const uint8_t> expr_col_sources{};
+    span<const uint8_t> direct_agg_sources{};
   };
   struct SoaAggSlot {
     size_t off{0};
@@ -5447,10 +5468,35 @@ constexpr platform::UInt128 kNumericSafePriorBound128 =
 [[nodiscard]] bool ValidFusedGroupedAggArgs(
     span<const JitInt64Kernels::StageGroupKeyBinding> keys,
     span<const StageAggBinding> aggs, span<const LambScalar* const> exprs,
-    LambScalar::DecimalInputs decimal_inputs) noexcept {
+    LambScalar::DecimalInputs decimal_inputs,
+    span<const JitInt64Kernels::StarProbeStepSpec> star_steps = {},
+    span<const uint8_t> expr_col_sources = {},
+    span<const uint8_t> direct_agg_sources = {}) noexcept {
   if (keys.empty() || keys.size() > JitInt64Kernels::kMaxFusedGroupKeys ||
-      aggs.empty() || aggs.size() > kMaxReduceStageAggs) {
+      aggs.empty() || aggs.size() > kMaxReduceStageAggs ||
+      star_steps.size() > JitInt64Kernels::kMaxFusedStarSteps) {
     return false;
+  }
+  const size_t k_star = star_steps.size();
+  auto valid_src = [&](uint8_t src) noexcept -> bool {
+    if (src == 0) return true;
+    if (src > k_star) return false;
+    const auto& st = star_steps[src - 1U];
+    return !st.is_semi && !st.is_anti;
+  };
+  if (k_star == 0) {
+    if (!expr_col_sources.empty() || !direct_agg_sources.empty()) return false;
+  } else {
+    if (exprs.size() > 1U) return false;
+    for (size_t s = 0; s < k_star; ++s) {
+      const auto& st = star_steps[s];
+      if (st.layout == StageProgram::HtLayout::kSwiss16 ||
+          (st.is_semi && st.is_anti) || st.key_source > s ||
+          !valid_src(st.key_source)) {
+        return false;
+      }
+    }
+    if (direct_agg_sources.size() != aggs.size()) return false;
   }
   if (!decimal_inputs.empty() && decimal_inputs.size() != exprs.size()) {
     return false;
@@ -5459,6 +5505,16 @@ constexpr platform::UInt128 kNumericSafePriorBound128 =
     if (e == nullptr || !e->Valid() || e->NeedsArena() ||
         (!e->outputs.empty() && exprs.size() != 1U)) {
       return false;
+    }
+  }
+  if (k_star > 0) {
+    if (exprs.empty()) {
+      if (!expr_col_sources.empty()) return false;
+    } else {
+      if (expr_col_sources.size() != exprs[0]->num_inputs) return false;
+      for (const uint8_t src : expr_col_sources) {
+        if (!valid_src(src)) return false;
+      }
     }
   }
   auto root_type = [&](uint32_t eidx, uint32_t ridx,
@@ -5475,9 +5531,10 @@ constexpr platform::UInt128 kNumericSafePriorBound128 =
   };
   for (const auto& k : keys) {
     if (k.expr_index == JitInt64Kernels::StageGroupKeyBinding::kDirectInput) {
-      if (k.root_index != 0) return false;
+      if (k.root_index != 0 || !valid_src(k.row_source)) return false;
       continue;
     }
+    if (k.row_source != 0) return false;
     ValueType vt = ValueType::kNull;
     if (!root_type(k.expr_index, k.root_index, &vt)) return false;
     if (k.is_double) {
@@ -5489,20 +5546,26 @@ constexpr platform::UInt128 kNumericSafePriorBound128 =
     }
   }
   using enum JitStageAggKind;
-  for (const auto& a : aggs) {
+  for (size_t ai = 0; ai < aggs.size(); ++ai) {
+    const auto& a = aggs[ai];
     if (!ReduceAggDecomposable(a.spec.kind)) return false;
     const bool is_dec64 = IsDec64SumSpec(a.spec);
     if (a.spec.needs_scale && !is_dec64) return false;
     if (a.spec.kind == kCountStar) {
-      if (a.expr_index != StageAggBinding::kDirectInput || a.root_index != 0) {
+      if (a.expr_index != StageAggBinding::kDirectInput || a.root_index != 0 ||
+          (k_star > 0 && direct_agg_sources[ai] != 0)) {
         return false;
       }
       continue;
     }
     if (a.expr_index == StageAggBinding::kDirectInput) {
-      if (a.root_index != 0) return false;
+      if (a.root_index != 0 ||
+          (k_star > 0 && !valid_src(direct_agg_sources[ai]))) {
+        return false;
+      }
       continue;
     }
+    if (k_star > 0 && direct_agg_sources[ai] != 0) return false;
     ValueType vt = ValueType::kNull;
     if (!root_type(a.expr_index, a.root_index, &vt)) return false;
     switch (a.spec.kind) {
@@ -5554,25 +5617,35 @@ OptK JitInt64Kernels::CompileFusedGroupedAggStage(
     span<const StageGroupKeyBinding> keys, span<const StageAggBinding> aggs,
     span<const LambScalar* const> exprs,
     LambScalar::DecimalInputs decimal_inputs,
-    span<const StageInputGuards> frame_guards) {
-  if (!ValidFusedGroupedAggArgs(keys, aggs, exprs, decimal_inputs)) {
+    span<const StageInputGuards> frame_guards,
+    span<const StarProbeStepSpec> star_steps,
+    span<const uint8_t> expr_col_sources,
+    span<const uint8_t> direct_agg_sources) {
+  if (!ValidFusedGroupedAggArgs(keys, aggs, exprs, decimal_inputs, star_steps,
+                                expr_col_sources, direct_agg_sources)) {
     return std::nullopt;
   }
   return Impl::Compile(exprs, nullptr, {}, {}, {}, decimal_inputs,
                        /*compile_on_miss=*/true, nullptr, nullptr, aggs,
-                       frame_guards, {}, keys);
+                       frame_guards, {}, keys, star_steps, expr_col_sources,
+                       direct_agg_sources);
 }
 OptK JitInt64Kernels::LookupFusedGroupedAggStage(
     span<const StageGroupKeyBinding> keys, span<const StageAggBinding> aggs,
     span<const LambScalar* const> exprs,
     LambScalar::DecimalInputs decimal_inputs,
-    span<const StageInputGuards> frame_guards) {
-  if (!ValidFusedGroupedAggArgs(keys, aggs, exprs, decimal_inputs)) {
+    span<const StageInputGuards> frame_guards,
+    span<const StarProbeStepSpec> star_steps,
+    span<const uint8_t> expr_col_sources,
+    span<const uint8_t> direct_agg_sources) {
+  if (!ValidFusedGroupedAggArgs(keys, aggs, exprs, decimal_inputs, star_steps,
+                                expr_col_sources, direct_agg_sources)) {
     return std::nullopt;
   }
   return Impl::Compile(exprs, nullptr, {}, {}, {}, decimal_inputs,
                        /*compile_on_miss=*/false, nullptr, nullptr, aggs,
-                       frame_guards, {}, keys);
+                       frame_guards, {}, keys, star_steps, expr_col_sources,
+                       direct_agg_sources);
 }
 #ifndef TINYLAMB_HAS_LLVM
 OptK JitInt64Kernels::Impl::Compile(
@@ -5581,7 +5654,8 @@ OptK JitInt64Kernels::Impl::Compile(
     LambScalar::DecimalInputs, bool, const StageProgram*,
     const StageInputGuards*, span<const StageAggBinding>,
     span<const StageInputGuards>, span<const LambScalar::DecimalInput>,
-    span<const StageGroupKeyBinding>) {
+    span<const StageGroupKeyBinding>, span<const StarProbeStepSpec>,
+    span<const uint8_t>, span<const uint8_t>) {
   return std::nullopt;
 }
 #else
@@ -6279,7 +6353,10 @@ OptK JitInt64Kernels::Impl::Compile(
     const StageInputGuards* guards, span<const StageAggBinding> reduce_aggs,
     span<const StageInputGuards> frame_guards,
     span<const LambScalar::DecimalInput> decimal_outputs,
-    span<const StageGroupKeyBinding> group_keys) {
+    span<const StageGroupKeyBinding> group_keys,
+    span<const StarProbeStepSpec> star_steps,
+    span<const uint8_t> expr_col_sources,
+    span<const uint8_t> direct_agg_sources) {
   const bool is_fused_grouped = !group_keys.empty();
   const bool is_reduce = !reduce_aggs.empty() && !is_fused_grouped;
   const bool is_any_agg = is_reduce || is_fused_grouped;
@@ -6638,6 +6715,23 @@ OptK JitInt64Kernels::Impl::Compile(
       const uint8_t kbits = static_cast<uint8_t>((k.nullable ? 1U : 0U) |
                                                  (k.is_double ? 2U : 0U));
       key.push_back(static_cast<char>(kbits));
+      key.push_back(static_cast<char>(k.row_source));
+    }
+    key.push_back(static_cast<char>(star_steps.size()));
+    for (const auto& st : star_steps) {
+      key.push_back(static_cast<char>(st.layout));
+      key.push_back(static_cast<char>(st.key_source));
+      const uint8_t sbits =
+          static_cast<uint8_t>((st.is_semi ? 1U : 0U) | (st.is_anti ? 2U : 0U) |
+                               (st.key_nullable ? 4U : 0U));
+      key.push_back(static_cast<char>(sbits));
+    }
+    key.push_back(static_cast<char>(expr_col_sources.size()));
+    for (const uint8_t s : expr_col_sources)
+      key.push_back(static_cast<char>(s));
+    key.push_back(static_cast<char>(direct_agg_sources.size()));
+    for (const uint8_t s : direct_agg_sources) {
+      key.push_back(static_cast<char>(s));
     }
   }
   key.push_back(static_cast<char>(PreferWidthCacheTag(prefer_w)));
@@ -7329,6 +7423,7 @@ OptK JitInt64Kernels::Impl::Compile(
           impl->reduce_expr_count = programs.size();
           impl->reduce_aggs.assign(reduce_aggs.begin(), reduce_aggs.end());
           impl->fused_group_keys.assign(group_keys.begin(), group_keys.end());
+          impl->fused_star_steps.assign(star_steps.begin(), star_steps.end());
           vector<JitGroupAggSpec> specs;
           specs.reserve(reduce_aggs.size());
           size_t stride = 0;
@@ -7373,6 +7468,11 @@ OptK JitInt64Kernels::Impl::Compile(
           rec->stage_ir = *stage_ir;
           rec->reduce_aggs = impl->reduce_aggs;
           rec->group_keys = impl->fused_group_keys;
+          rec->star_steps = impl->fused_star_steps;
+          rec->expr_col_sources.assign(expr_col_sources.begin(),
+                                       expr_col_sources.end());
+          rec->direct_agg_sources.assign(direct_agg_sources.begin(),
+                                         direct_agg_sources.end());
           rec->use_opt_facts = use_opt_facts;
           rec->wp_all_unchecked = emit_wp_unchecked;
           rec->prefer_vector_width = prefer_w;
@@ -7384,7 +7484,8 @@ OptK JitInt64Kernels::Impl::Compile(
           const size_t meta_bytes =
               rec->EstimateBytes() + impl->cache_key.capacity() +
               impl->reduce_aggs.capacity() * sizeof(StageAggBinding) +
-              impl->fused_group_keys.capacity() * sizeof(StageGroupKeyBinding);
+              impl->fused_group_keys.capacity() * sizeof(StageGroupKeyBinding) +
+              impl->fused_star_steps.capacity() * sizeof(StarProbeStepSpec);
           if (!impl->output_charge.TryAdd(meta_bytes)) return nullptr;
           impl->recipe = std::move(rec);
         } else {
@@ -11975,8 +12076,7 @@ void CodegenBuilder::EmitStage(
   // spilling them to `(%rsp)`.
   const bool fg_assume_nn = is_fused_grouped && grouped->assume_nonnull;
   const bool defer_in_ptrs =
-      (is_reduce && total_in_cols >= 6U) ||
-      (is_fused_grouped && total_in_cols >= (fg_assume_nn ? 4U : 2U)) ||
+      (is_reduce && total_in_cols >= 6U) || is_fused_grouped ||
       (!is_any_agg && !packed && simd_width == 0 && total_in_cols >= 5U);
   // Hoist Input {values, nulls} descriptors once in the outer entry block when
   // they fit in GPRs, or record `inputs_base` + `col_idx` for deferred loads.
@@ -12032,7 +12132,7 @@ void CodegenBuilder::EmitStage(
   bool escape_elide_nulls_for_child = false;
   Val* reduce_desc = is_reduce ? outer->getArg(0) : nullptr;
   Val* fg_desc = is_fused_grouped ? outer->getArg(0) : nullptr;
-  Val* fg_state_buf = is_fused_grouped ? outer->getArg(1) : nullptr;
+  Val* fg_soa_buf = is_fused_grouped ? outer->getArg(1) : nullptr;
   auto load_fg_raw = [&](Ty* ty, size_t off) -> llvm::LoadInst* {
     return u.b.CreateLoad(ty, u.b.CreateInBoundsGEP(u.i8, fg_desc, u.I64(off)));
   };
@@ -12302,9 +12402,14 @@ void CodegenBuilder::EmitStage(
       SetParamNonNullAlignDeref(outer, 0, alignof(ReduceDesc),
                                 sizeof(ReduceDesc));
     } else if (is_fused_grouped) {
-      SetParamNonNullAlignDeref(outer, 0, alignof(FgDesc), sizeof(FgDesc));
-      SetParamNonNullAlignDeref(outer, 1, /*align_bytes=*/1,
-                                reduce_layout.record_bytes);
+      // Omit `dereferenceable(sizeof(FgDesc))` on arg 0 so LICM does not
+      // speculatively hoist cold `miss`/`table`/`agg` descriptor loads across
+      // the fused row loop and spill them to `(%rsp)`.
+      outer->addParamAttr(0, llvm::Attribute::NonNull);
+      outer->addParamAttr(0, llvm::Attribute::getWithAlignment(
+                                 *u.ctx, llvm::Align(alignof(FgDesc))));
+      SetParamNonNullAlignDeref(outer, 1, /*align_bytes=*/64,
+                                fg_specs.size() * sizeof(uint64_t));
     } else if (packed) {
       if (!layouts.empty()) {
         SetParamNonNullAlignDeref(outer, 0, alignof(Column),
@@ -12350,16 +12455,10 @@ void CodegenBuilder::EmitStage(
   // `logical_rows`, `reduce_state`, and `arena` gets a distinct disjoint
   // scope).
   LFn* fn = outer;
-  bool fg_has_window_sum = false;
   if (is_fused_grouped) {
-    for (size_t a = 0; a < fg_specs.size(); ++a) {
-      const auto& sp = fg_specs[a];
-      if (sp.kind == JitStageAggKind::kSumDouble &&
-          !(sp.lazy_exact_f64 && ((grouped->inline_mask >> a) & 1U) != 0U)) {
-        fg_has_window_sum = true;
-      }
-    }
-    if (!any_call && !fg_has_window_sum) {
+    // SOA init/commit (including ExactF64Sum::TryAddWindow3) run in C++ in
+    // RunFusedGroupedAggStage, so the JIT kernel stays a leaf when !any_call.
+    if (!any_call) {
       jit_detail::SetFunctionMemoryEffects(
           fn, jit_detail::HelperMemoryEffects(llvm::ModRefInfo::ModRef,
                                               llvm::ModRefInfo::ModRef,
@@ -12691,7 +12790,8 @@ void CodegenBuilder::EmitStage(
                       const StageOptResult* opt = nullptr,
                       span<const std::pair<Val*, Val*>> blk_bm_words = {},
                       span<const uint8_t> needed = {},
-                      span<const size_t> only_roots = {}) {
+                      span<const size_t> only_roots = {},
+                      span<Val* const> col_rows = {}) {
     // Unified explicit-mask SSA error model: every instruction carries its own
     // catchable SQL error bit in values[id].failed (fatal/arena failures live
     // separately in runtime_failure and are never absorbed by IFERROR).
@@ -13695,38 +13795,41 @@ void CodegenBuilder::EmitStage(
               }
             }
           }
+          Val* in_row = (!col_rows.empty() && inst.lhs < col_rows.size() &&
+                         col_rows[inst.lhs] != nullptr)
+                            ? col_rows[inst.lhs]
+                            : physical;
           Val* missing =
               assume_nonnull
                   ? static_cast<Val*>(BFalse(u))
                   : (hoisted_bm_word != nullptr
                          ? u.b.CreateTrunc(
-                               u.b.CreateLShr(
-                                   hoisted_bm_word,
-                                   u.b.CreateAnd(physical, u.I64(63))),
+                               u.b.CreateLShr(hoisted_bm_word,
+                                              u.b.CreateAnd(in_row, u.I64(63))),
                                u.i1)
                          : u.IfElse(
                                u.b.CreateIsNull(bitmap), "nulls",
                                [&] { return BFalse(u); },
                                [&] {
-                                 return IsNull(bitmap, physical, in_scope_md,
+                                 return IsNull(bitmap, in_row, in_scope_md,
                                                all_out_md, dense_inbounds);
                                }));
           if (inst.type == ValueType::kNumeric) {
             const auto& col = cols[inst.lhs];
             if (col.decimal.layout == DecimalLayout::kNone) {
-              auto [lane, dreg] = read_numeric_leaf(data, physical, missing);
+              auto [lane, dreg] = read_numeric_leaf(data, in_row, missing);
               value = lane;
               dec = dreg;
             } else if (col.decimal.layout == DecimalLayout::kDec64) {
               Val* lo = nullptr;
               if (assume_nonnull) {
-                lo = load_in(u.i64, data, physical, dense_inbounds);
+                lo = load_in(u.i64, data, in_row, dense_inbounds);
               } else {
                 auto* active = call_active(missing, BFalse(u));
                 lo = u.IfElse(
                     active, "dec64.ld",
                     [&]() -> Val* {
-                      return load_in(u.i64, data, physical, dense_inbounds);
+                      return load_in(u.i64, data, in_row, dense_inbounds);
                     },
                     [&] { return u.I64(0); });
               }
@@ -13737,7 +13840,7 @@ void CodegenBuilder::EmitStage(
               // Decimal128Bits is {lo @0, hi @8}; load straight to i128.
               Val* v128 = nullptr;
               if (assume_nonnull) {
-                Val* base_idx = u.Shl(physical, u.I64(1));
+                Val* base_idx = u.Shl(in_row, u.I64(1));
                 Val* lo = load_in(u.i64, data, base_idx, dense_inbounds);
                 Val* hi = load_in(u.i64, data, u.Or(base_idx, u.I64(1)),
                                   dense_inbounds);
@@ -13749,7 +13852,7 @@ void CodegenBuilder::EmitStage(
                 v128 = u.IfElse(
                     active, "dec128.ld",
                     [&]() -> Val* {
-                      Val* base_idx = u.Shl(physical, u.I64(1));
+                      Val* base_idx = u.Shl(in_row, u.I64(1));
                       Val* lo = load_in(u.i64, data, base_idx, dense_inbounds);
                       Val* hi = load_in(u.i64, data, u.Or(base_idx, u.I64(1)),
                                         dense_inbounds);
@@ -13771,7 +13874,7 @@ void CodegenBuilder::EmitStage(
             static_assert(sizeof(StringSlice) == 16 &&
                           offsetof(StringSlice, length) == 0);
             value = {
-                Gep(u, u.i8, data, u.Mul(physical, u.I64(sizeof(StringSlice)))),
+                Gep(u, u.i8, data, u.Mul(in_row, u.I64(sizeof(StringSlice)))),
                 missing};
             break;
           }
@@ -13780,12 +13883,11 @@ void CodegenBuilder::EmitStage(
               opt->facts[id].range_strength != FactStrength::kNone &&
               opt->facts[id].double_range.IsFiniteNoNan() &&
               IsFpRoleInput(program, id)) {
-            auto* ld =
-                load_in(u.b.getDoubleTy(), data, physical, dense_inbounds);
+            auto* ld = load_in(u.b.getDoubleTy(), data, in_row, dense_inbounds);
             jit_detail::SetNoFpClassNanInfMetadata(ld);
             value = {u.b.CreateBitCast(ld, u.i64), missing, true};
           } else {
-            value = {load_in(u.i64, data, physical, dense_inbounds), missing,
+            value = {load_in(u.i64, data, in_row, dense_inbounds), missing,
                      inst.type == ValueType::kDouble};
           }
           break;
@@ -20260,10 +20362,12 @@ void CodegenBuilder::EmitStage(
     Ty* i16_ty = u.b.getInt16Ty();
     vector<SoaAggSlot> fg_slots(fg_specs.size());
     size_t fg_stride = 0;
-    bool fg_any_dec64 = false;
+    bool fg_any_expr_dec64 = false;
     for (size_t a = 0; a < fg_specs.size(); ++a) {
       const auto& sp = fg_specs[a];
-      fg_any_dec64 |= IsDec64SumSpec(sp);
+      fg_any_expr_dec64 |=
+          (reduce_aggs[a].expr_index != StageAggBinding::kDirectInput &&
+           IsDec64SumSpec(sp));
       SoaAggSlot& s = fg_slots[a];
       s.off = fg_stride;
       if (sp.kind == JitStageAggKind::kSumDouble) {
@@ -20297,31 +20401,12 @@ void CodegenBuilder::EmitStage(
       if (is_in) add_fg_in(p);
       return p;
     };
+    using FgMiss = JitInt64Kernels::Impl::FusedMissDesc;
+    using FgTab = JitInt64Kernels::Impl::FusedTableDesc;
     vector<const Val*> fg_miss;
-    Val* soa_buf = fg_ptr(offsetof(FgDesc, soa_buf), false);
+    Val* soa_buf = fg_soa_buf;
     Val* sel_ptr = fg_ptr(offsetof(FgDesc, selection));
-    Val* w0_per_agg =
-        fg_has_window_sum ? fg_ptr(offsetof(FgDesc, w0_per_agg)) : nullptr;
-    Val* col_scales_ptr =
-        fg_any_dec64 ? fg_ptr(offsetof(FgDesc, agg_col_scales)) : nullptr;
-    Val* dense_gids =
-        grouped->is_dense ? fg_ptr(offsetof(FgDesc, dense_gids)) : nullptr;
-    Val* dense_base = grouped->is_dense
-                          ? static_cast<Val*>(load_fg_raw(
-                                u.i64, offsetof(FgDesc, dense_base)))
-                          : nullptr;
-    Val* dense_span = grouped->is_dense
-                          ? static_cast<Val*>(load_fg_raw(
-                                u.i64, offsetof(FgDesc, dense_span)))
-                          : nullptr;
-    Val* buckets_ptr =
-        !grouped->is_dense ? fg_ptr(offsetof(FgDesc, buckets)) : nullptr;
-    Val* bucket_mask = !grouped->is_dense
-                           ? static_cast<Val*>(load_fg_raw(
-                                 u.i64, offsetof(FgDesc, bucket_mask)))
-                           : nullptr;
     BB* bail_bb = u.BB(fn, "fg.bail");
-    BB* oom_bb = fg_has_window_sum ? u.BB(fn, "fg.oom") : nullptr;
     BB* body_bb = u.BB(fn, "fg.body");
     CBr(u, u.Eq(count_arg, u.I64(0)), bail_bb, body_bb, u.UnlikelyWeights());
     SetIP(u, body_bb);
@@ -20332,118 +20417,70 @@ void CodegenBuilder::EmitStage(
     };
     const size_t ng = grouped->keys.size();
     const size_t na = fg_specs.size();
-    const bool defer_fg_direct = !fg_assume_nn || (total_in_cols + ng >= 4U);
-    Val* dk_vals_arr = nullptr;
-    Val* dk_nulls_arr = nullptr;
-    Val* da_vals_arr = nullptr;
-    Val* da_nulls_arr = nullptr;
-    vector<Val*> dk_v(ng, nullptr), dk_n(ng, nullptr);
-    for (size_t k = 0; k < ng; ++k) {
-      if (grouped->keys[k].expr_index !=
-          JitInt64Kernels::StageGroupKeyBinding::kDirectInput) {
-        continue;
-      }
-      if (!dk_vals_arr) {
-        dk_vals_arr = fg_ptr(offsetof(FgDesc, direct_key_vals));
-      }
-      if (!defer_fg_direct) {
-        dk_v[k] = u.LoadAt(u.ptr, dk_vals_arr, u.I64(k));
-        add_fg_in(dk_v[k]);
-      }
-      if (grouped->keys[k].nullable && !fg_assume_nn) {
-        if (!dk_nulls_arr) {
-          dk_nulls_arr = fg_ptr(offsetof(FgDesc, direct_key_nulls));
-        }
-      }
-    }
-    vector<Val*> da_v(na, nullptr), da_n(na, nullptr);
-    vector<Val*> fg_w0(na, nullptr);
-    for (size_t a = 0; a < na; ++a) {
-      if (fg_slots[a].window_sum) {
-        fg_w0[a] = u.LoadAt(u.i64, w0_per_agg, u.I64(a));
-      }
-      if (reduce_aggs[a].expr_index != StageAggBinding::kDirectInput) continue;
-      if (ReadsAggValue(fg_specs[a].kind)) {
-        if (!da_vals_arr) {
-          da_vals_arr = fg_ptr(offsetof(FgDesc, direct_agg_vals));
-        }
-        if (!defer_fg_direct) {
-          da_v[a] = u.LoadAt(u.ptr, da_vals_arr, u.I64(a));
-          add_fg_in(da_v[a]);
-        }
-      }
-      if (fg_specs[a].nullable && !fg_assume_nn &&
-          fg_specs[a].kind != JitStageAggKind::kCountStar) {
-        if (!da_nulls_arr) {
-          da_nulls_arr = fg_ptr(offsetof(FgDesc, direct_agg_nulls));
-        }
-      }
-    }
+    const size_t k_star = grouped->star_steps.size();
     auto get_dk_v = [&](size_t k) -> Val* {
-      if (dk_v[k] != nullptr) return dk_v[k];
-      Val* p = u.LoadAt(u.ptr, dk_vals_arr, u.I64(k));
+      Val* arr = fg_ptr(offsetof(FgDesc, direct_key_vals));
+      Val* p = u.LoadAt(u.ptr, arr, u.I64(k));
       add_fg_in(p);
       return p;
     };
     auto get_dk_n = [&](size_t k) -> Val* {
-      if (fg_assume_nn || !grouped->keys[k].nullable || !dk_nulls_arr) {
-        return nullptr;
-      }
-      Val* p = u.LoadAt(u.ptr, dk_nulls_arr, u.I64(k));
+      if (fg_assume_nn || !grouped->keys[k].nullable) return nullptr;
+      Val* arr = fg_ptr(offsetof(FgDesc, direct_key_nulls));
+      Val* p = u.LoadAt(u.ptr, arr, u.I64(k));
       add_fg_in(p);
       return p;
     };
     auto get_da_v = [&](size_t a) -> Val* {
-      if (da_v[a] != nullptr) return da_v[a];
-      Val* p = u.LoadAt(u.ptr, da_vals_arr, u.I64(a));
+      Val* arr = fg_ptr(offsetof(FgDesc, direct_agg_vals));
+      Val* p = u.LoadAt(u.ptr, arr, u.I64(a));
       add_fg_in(p);
       return p;
     };
     auto get_da_n = [&](size_t a) -> Val* {
-      if (fg_assume_nn || !fg_specs[a].nullable || !da_nulls_arr) {
+      if (fg_assume_nn || !fg_specs[a].nullable ||
+          fg_specs[a].kind == JitStageAggKind::kCountStar) {
         return nullptr;
       }
-      Val* p = u.LoadAt(u.ptr, da_nulls_arr, u.I64(a));
+      Val* arr = fg_ptr(offsetof(FgDesc, direct_agg_nulls));
+      Val* p = u.LoadAt(u.ptr, arr, u.I64(a));
       add_fg_in(p);
       return p;
     };
-    EmitSoaInitLoop(fn, load_fg_raw(u.i64, offsetof(FgDesc, num_groups)),
-                    soa_buf, fg_state_buf, reduce_layout, fg_specs, fg_slots,
-                    fg_stride, /*W=*/4U);
-    Val* has_sel = u.b.CreateIsNotNull(sel_ptr);
     const platform::UInt128 kDec64Bound = Pow10U128(kDecimal64MaxPrecision);
     Val* dec64_bound128 =
-        fg_any_dec64
+        fg_any_expr_dec64
             ? llvm::ConstantInt::get(
                   u.i128,
                   llvm::APInt(128, {static_cast<uint64_t>(kDec64Bound),
                                     static_cast<uint64_t>(kDec64Bound >> 64)}))
             : nullptr;
+    vector<llvm::AllocaInst*> star_hit_a;
+    vector<llvm::AllocaInst*> star_nrej_a;
+    if (k_star > 0U) {
+      llvm::IRBuilder<> eb(&fn->getEntryBlock(),
+                           fn->getEntryBlock().getFirstInsertionPt());
+      star_hit_a.resize(k_star);
+      if (!fg_assume_nn) star_nrej_a.resize(k_star);
+      for (size_t s = 0; s < k_star; ++s) {
+        star_hit_a[s] = eb.CreateAlloca(u.i64, nullptr, "fg.sh");
+        u.Store(u.I64(0), star_hit_a[s]);
+        if (!fg_assume_nn) {
+          star_nrej_a[s] = eb.CreateAlloca(u.i64, nullptr, "fg.sn");
+          u.Store(u.I64(0), star_nrej_a[s]);
+        }
+      }
+    }
     vector<vector<Checked>> evals(programs.size());
     EmitLoopRegion<1U>(
         fn, u.I64(0), count_arg, {}, "fg.r",
         [&](Val* i, const auto&) -> vector<Val*> {
+          Val* has_sel = u.b.CreateIsNotNull(sel_ptr);
           Val* row = u.IfElse(
               has_sel, "fg.s",
               [&]() -> Val* { return u.Z64(u.LoadAt(u.i32, sel_ptr, i)); },
               [&]() -> Val* { return i; });
-          for (size_t e = 0; e < programs.size(); ++e) {
-            Val* err = BFalse(u);
-            const auto& out = bindings[e];
-            evals[e] = evaluate(*programs[e], out.cols, out.literals,
-                                out.derived, out.imm_str_globals,
-                                out.hoisted_num_lits, row, precomputed[e], {},
-                                nullptr, nullptr, {}, {}, nullptr, &err,
-                                /*dense_inbounds=*/false, fg_assume_nn,
-                                use_opt_facts ? &proj_opts[e] : nullptr);
-            fg_bail_if(err, "fg.eo");
-          }
-          auto root_id_of = [&](uint32_t eidx, uint32_t ridx) -> uint32_t {
-            const LambScalar& ep = *programs[eidx];
-            return ep.outputs.empty()
-                       ? static_cast<uint32_t>(ep.code.size() - 1U)
-                       : ep.outputs[ridx];
-          };
+          BB* cont_bb = u.BB(fn, "fg.cont");
           auto read_bm_null = [&](Val* bm, Val* r) -> Val* {
             if (bm == nullptr) return BFalse(u);
             return u.IfElse(
@@ -20452,6 +20489,202 @@ void CodegenBuilder::EmitStage(
                 [&]() -> Val* {
                   return IsNull(bm, r, nullptr, nullptr, false);
                 });
+          };
+          vector<Val*> row_for_src(k_star + 1U, row);
+          if (k_star > 0U) {
+            using StRt = JitInt64Kernels::StarProbeStepRuntime;
+            Val* star_arr = fg_ptr(offsetof(FgDesc, star_steps));
+            for (size_t s = 0; s < k_star; ++s) {
+              const auto& step = grouped->star_steps[s];
+              Val* st_p = Gep(u, u.i8, star_arr, u.I64(s * sizeof(StRt)));
+              Val* krow = row_for_src[step.key_source];
+              BB* null_bb = nullptr;
+              BB* next_bb = u.BB(fn, "fg.snxt");
+              auto ensure_null_bb = [&]() -> BB* {
+                if (!null_bb) null_bb = u.BB(fn, "fg.snull");
+                return null_bb;
+              };
+              if (!fg_assume_nn && step.key_source == 0U) {
+                BB* k_ok = u.BB(fn, "fg.skok");
+                CBr(u, u.And(has_sel, u.Eq(krow, u.I64(kNullRowIndex))),
+                    ensure_null_bb(), k_ok, u.UnlikelyWeights());
+                SetIP(u, k_ok);
+              }
+              if (!fg_assume_nn && step.key_nullable) {
+                Val* kn = u.Load(u.ptr, Gep(u, u.i8, st_p,
+                                            u.I64(offsetof(StRt, key_nulls))));
+                add_fg_in(kn);
+                BB* k_nn = u.BB(fn, "fg.sknn");
+                CBr(u, read_bm_null(kn, krow), ensure_null_bb(), k_nn,
+                    u.UnlikelyWeights());
+                SetIP(u, k_nn);
+              }
+              Val* kptr = u.Load(
+                  u.ptr, Gep(u, u.i8, st_p, u.I64(offsetof(StRt, keys))));
+              add_fg_in(kptr);
+              Val* key = u.LoadAt(u.i64, kptr, krow);
+              Val* p0 = u.Load(
+                  u.i64, Gep(u, u.i8, st_p, u.I64(offsetof(StRt, param0))));
+              Val* hit = BFalse(u);
+              Val* brow = u.I32(0);
+              const bool need_brow = !step.is_semi && !step.is_anti;
+              switch (step.layout) {
+                case StageProgram::HtLayout::kDirectArray: {
+                  Val* p1 = u.Load(
+                      u.i64, Gep(u, u.i8, st_p, u.I64(offsetof(StRt, param1))));
+                  Val* tbl = u.Load(
+                      u.ptr,
+                      Gep(u, u.i8, st_p, u.I64(offsetof(StRt, table_ptr))));
+                  add_fg_in(tbl);
+                  Val* off = u.Sub(key, p0);
+                  Val* in = u.b.CreateICmpULE(off, p1);
+                  Val* h = u.IfElse(
+                      in, "fg.da",
+                      [&]() -> Val* { return u.LoadAt(u.i32, tbl, off); },
+                      [&]() -> Val* { return u.I32(UINT32_MAX); });
+                  hit = u.b.CreateICmpNE(h, u.I32(UINT32_MAX));
+                  brow = h;
+                  break;
+                }
+                case StageProgram::HtLayout::kBitset: {
+                  Val* p1 = u.Load(
+                      u.i64, Gep(u, u.i8, st_p, u.I64(offsetof(StRt, param1))));
+                  Val* tbl = u.Load(
+                      u.ptr,
+                      Gep(u, u.i8, st_p, u.I64(offsetof(StRt, table_ptr))));
+                  add_fg_in(tbl);
+                  Val* off = u.Sub(key, p0);
+                  Val* in = u.b.CreateICmpULE(off, p1);
+                  hit = u.IfElse(
+                      in, "fg.bs",
+                      [&]() -> Val* {
+                        Val* w = u.LoadAt(u.i64, tbl, u.LShr(off, u.I64(6)));
+                        return u.b.CreateICmpNE(
+                            u.And(u.LShr(w, u.And(off, u.I64(63))), u.I64(1)),
+                            u.I64(0));
+                      },
+                      [&]() -> Val* { return BFalse(u); });
+                  break;
+                }
+                case StageProgram::HtLayout::kSingleton: {
+                  hit = u.Eq(key, p0);
+                  if (need_brow) {
+                    Val* p1 = u.Load(u.i64, Gep(u, u.i8, st_p,
+                                                u.I64(offsetof(StRt, param1))));
+                    brow = u.b.CreateTrunc(p1, u.i32);
+                  }
+                  break;
+                }
+                case StageProgram::HtLayout::kFlatAoS16: {
+                  static_assert(sizeof(FlatAoS16Slot) == 16 &&
+                                offsetof(FlatAoS16Slot, key) == 0 &&
+                                offsetof(FlatAoS16Slot, head) == 8);
+                  static_assert(sizeof(LowProbe::Entry) == 16 &&
+                                offsetof(LowProbe::Entry, row) == 0);
+                  Val* tbl = u.Load(
+                      u.ptr,
+                      Gep(u, u.i8, st_p, u.I64(offsetof(StRt, table_ptr))));
+                  add_fg_in(tbl);
+                  Val* start_idx = u.And(EmitHashInt64(u, key), p0);
+                  BB* pre_bb = u.b.GetInsertBlock();
+                  BB* sp_hdr = u.BB(fn, "fg.sph");
+                  BB* sp_key = u.BB(fn, "fg.spk");
+                  BB* sp_nxt = u.BB(fn, "fg.spn");
+                  BB* sp_hit = u.BB(fn, "fg.spx");
+                  BB* sp_done = u.BB(fn, "fg.spd");
+                  Br(u, sp_hdr);
+                  SetIP(u, sp_hdr);
+                  auto* sidx = u.b.CreatePHI(u.i64, 2, "fg.si");
+                  sidx->addIncoming(start_idx, pre_bb);
+                  Val* slot = Gep(u, u.i8, tbl, u.Shl(sidx, u.I64(4)));
+                  Val* shead = u.Load(u.i64, Gep(u, u.i8, slot, u.I64(8)));
+                  CBr(u, u.Eq(shead, u.I64(FlatAoS16Slot::kEmpty)), sp_done,
+                      sp_key, u.UnlikelyWeights());
+                  SetIP(u, sp_key);
+                  Val* skey = u.Load(u.i64, slot);
+                  CBr(u, u.Eq(skey, key), sp_hit, sp_nxt, u.LikelyWeights());
+                  SetIP(u, sp_nxt);
+                  sidx->addIncoming(u.And(u.Add(sidx, u.I64(1)), p0), sp_nxt);
+                  Br(u, sp_hdr);
+                  SetIP(u, sp_hit);
+                  Val* hit_brow = u.I32(0);
+                  if (need_brow) {
+                    Val* ents = u.Load(
+                        u.ptr,
+                        Gep(u, u.i8, st_p, u.I64(offsetof(StRt, entries))));
+                    add_fg_in(ents);
+                    hit_brow = u.IfElse(
+                        u.b.CreateIsNotNull(ents), "fg.spe",
+                        [&]() -> Val* {
+                          Val* ep = Gep(u, u.i8, ents, u.Shl(shead, u.I64(4)));
+                          return u.b.CreateTrunc(u.Load(u.i64, ep), u.i32);
+                        },
+                        [&]() -> Val* { return u.I32(0); });
+                  }
+                  BB* sp_hit_end = u.b.GetInsertBlock();
+                  Br(u, sp_done);
+                  SetIP(u, sp_done);
+                  auto* hit_phi = u.b.CreatePHI(u.i1, 2, "fg.shv");
+                  hit_phi->addIncoming(BFalse(u), sp_hdr);
+                  hit_phi->addIncoming(BTrue(u), sp_hit_end);
+                  auto* br_phi = u.b.CreatePHI(u.i32, 2, "fg.sbr");
+                  br_phi->addIncoming(u.I32(0), sp_hdr);
+                  br_phi->addIncoming(hit_brow, sp_hit_end);
+                  hit = hit_phi;
+                  brow = br_phi;
+                  break;
+                }
+                case StageProgram::HtLayout::kSwiss16:
+                  break;
+              }
+              Val* keep = step.is_anti ? u.Not(hit) : hit;
+              BB* pass_bb = u.BB(fn, "fg.spass");
+              CBr(u, keep, pass_bb, cont_bb, u.LikelyWeights());
+              SetIP(u, pass_bb);
+              u.Store(u.Add(u.Load(u.i64, star_hit_a[s]), u.I64(1)),
+                      star_hit_a[s]);
+              Br(u, next_bb);
+              if (null_bb != nullptr) {
+                SetIP(u, null_bb);
+                u.Store(u.Add(u.Load(u.i64, star_nrej_a[s]), u.I64(1)),
+                        star_nrej_a[s]);
+                if (step.is_anti) {
+                  u.Store(u.Add(u.Load(u.i64, star_hit_a[s]), u.I64(1)),
+                          star_hit_a[s]);
+                  Br(u, next_bb);
+                } else {
+                  Br(u, cont_bb);
+                }
+              }
+              SetIP(u, next_bb);
+              if (need_brow) row_for_src[s + 1U] = u.Z64(brow);
+            }
+          }
+          vector<Val*> expr_col_rows;
+          if (k_star > 0U && !grouped->expr_col_sources.empty()) {
+            expr_col_rows.reserve(grouped->expr_col_sources.size());
+            for (const uint8_t src : grouped->expr_col_sources) {
+              expr_col_rows.push_back(row_for_src[src]);
+            }
+          }
+          for (size_t e = 0; e < programs.size(); ++e) {
+            Val* err = BFalse(u);
+            const auto& out = bindings[e];
+            evals[e] = evaluate(
+                *programs[e], out.cols, out.literals, out.derived,
+                out.imm_str_globals, out.hoisted_num_lits, row, precomputed[e],
+                {}, nullptr, nullptr, {}, {}, nullptr, &err,
+                /*dense_inbounds=*/false, fg_assume_nn,
+                use_opt_facts ? &proj_opts[e] : nullptr, {}, {}, {},
+                (k_star > 0U && e == 0U) ? span<Val* const>{expr_col_rows}
+                                         : span<Val* const>{});
+            fg_bail_if(err, "fg.eo");
+          }
+          auto root_id_of = [&](uint32_t eidx, uint32_t ridx) -> uint32_t {
+            const LambScalar& ep = *programs[eidx];
+            return ep.outputs.empty()
+                       ? static_cast<uint32_t>(ep.code.size() - 1U)
+                       : ep.outputs[ridx];
           };
           vector<Val*> kvals(ng, nullptr);
           Val* null_mask = llvm::ConstantInt::get(i16_ty, 0);
@@ -20467,8 +20700,9 @@ void CodegenBuilder::EmitStage(
               bits = ln.bits;
               is_null = ln.is_null;
             } else {
-              bits = u.LoadAt(u.i64, get_dk_v(k), row);
-              is_null = read_bm_null(get_dk_n(k), row);
+              Val* kr = (k_star > 0U) ? row_for_src[kb.row_source] : row;
+              bits = u.LoadAt(u.i64, get_dk_v(k), kr);
+              is_null = read_bm_null(get_dk_n(k), kr);
             }
             if (kb.is_double) {
               Val* mag = u.And(bits, u.I64(0x7FFFFFFFFFFFFFFFULL));
@@ -20488,9 +20722,16 @@ void CodegenBuilder::EmitStage(
           }
           BB* hit_bb = u.BB(fn, "fg.hit");
           BB* miss_bb = u.BB(fn, "fg.miss");
-          BB* cont_bb = u.BB(fn, "fg.cont");
           Val* gid = nullptr;
+          Val* td = fg_ptr(offsetof(FgDesc, table));
           if (grouped->is_dense) {
+            Val* dense_gids = u.Load(
+                u.ptr, Gep(u, u.i8, td, u.I64(offsetof(FgTab, dense_gids))));
+            add_fg_in(dense_gids);
+            Val* dense_base = u.Load(
+                u.i64, Gep(u, u.i8, td, u.I64(offsetof(FgTab, dense_base))));
+            Val* dense_span = u.Load(
+                u.i64, Gep(u, u.i8, td, u.I64(offsetof(FgTab, dense_span))));
             Val* k0 = kvals[0];
             Val* is_n =
                 u.b.CreateICmpNE(null_mask, llvm::ConstantInt::get(i16_ty, 0));
@@ -20501,7 +20742,9 @@ void CodegenBuilder::EmitStage(
                 is_n, "fg.dn",
                 [&]() -> Val* {
                   return u.b.CreateTrunc(
-                      load_fg_raw(u.i64, offsetof(FgDesc, dense_null_gid)),
+                      u.Load(u.i64,
+                             Gep(u, u.i8, td,
+                                 u.I64(offsetof(FgTab, dense_null_gid)))),
                       u.i32);
                 },
                 [&]() -> Val* {
@@ -20515,6 +20758,11 @@ void CodegenBuilder::EmitStage(
             CBr(u, u.Eq(gid, u.I32(UINT32_MAX)), miss_bb, hit_bb,
                 u.UnlikelyWeights());
           } else {
+            Val* buckets_ptr = u.Load(
+                u.ptr, Gep(u, u.i8, td, u.I64(offsetof(FgTab, buckets))));
+            add_fg_in(buckets_ptr);
+            Val* bucket_mask = u.Load(
+                u.i64, Gep(u, u.i8, td, u.I64(offsetof(FgTab, bucket_mask))));
             Val* h = u.Xor(u.I64(0x9E3779B97F4A7C15ULL), u.Z64(null_mask));
             for (size_t k = 0; k < ng; ++k) {
               h = EmitHashCombine64(u, h, EmitHashInt64(u, kvals[k]));
@@ -20542,8 +20790,13 @@ void CodegenBuilder::EmitStage(
             CBr(u, u.b.CreateICmpEQ(ent_salt, salt), p_key, p_nxt,
                 u.LikelyWeights());
             SetIP(u, p_key);
-            Val* stored_key_nulls = fg_ptr(offsetof(FgDesc, stored_key_nulls));
-            Val* stored_keys = fg_ptr(offsetof(FgDesc, stored_keys));
+            Val* stored_key_nulls = u.Load(
+                u.ptr,
+                Gep(u, u.i8, td, u.I64(offsetof(FgTab, stored_key_nulls))));
+            Val* stored_keys = u.Load(
+                u.ptr, Gep(u, u.i8, td, u.I64(offsetof(FgTab, stored_keys))));
+            add_fg_in(stored_key_nulls);
+            add_fg_in(stored_keys);
             Val* g64 = u.Z64(ent_gid);
             Val* eq = u.b.CreateICmpEQ(u.LoadAt(i16_ty, stored_key_nulls, g64),
                                        null_mask);
@@ -20560,9 +20813,14 @@ void CodegenBuilder::EmitStage(
             gid = ent_gid;
           }
           SetIP(u, miss_bb);
-          Val* miss_rows = fg_ptr(offsetof(FgDesc, miss_rows), false);
-          Val* miss_count = fg_ptr(offsetof(FgDesc, miss_count), false);
-          Val* miss_cap = load_fg_raw(u.i64, offsetof(FgDesc, miss_cap));
+          Val* md = fg_ptr(offsetof(FgDesc, miss));
+          fg_bail_if(u.b.CreateIsNull(md), "fg.md");
+          Val* miss_rows =
+              u.Load(u.ptr, Gep(u, u.i8, md, u.I64(offsetof(FgMiss, rows))));
+          Val* miss_count =
+              u.Load(u.ptr, Gep(u, u.i8, md, u.I64(offsetof(FgMiss, count))));
+          Val* miss_cap =
+              u.Load(u.i64, Gep(u, u.i8, md, u.I64(offsetof(FgMiss, cap))));
           fg_miss.push_back(miss_rows);
           fg_miss.push_back(miss_count);
           fg_bail_if(
@@ -20606,7 +20864,8 @@ void CodegenBuilder::EmitStage(
                   fg_bail_if(valid, "fg.dnr");
                   raw = u.I64(0);
                 } else {
-                  Val* exp_sc = u.Z64(u.LoadAt(u.i8, col_scales_ptr, u.I64(a)));
+                  Val* sc_arr = fg_ptr(offsetof(FgDesc, agg_col_scales));
+                  Val* exp_sc = u.Z64(u.LoadAt(u.i8, sc_arr, u.I64(a)));
                   Val* sc_ok = u.Eq(ev.dec.scale_i64, exp_sc);
                   Val* mag = u.b.CreateCall(u.Intrinsic(Intr::abs, {u.i128}),
                                             {ev.dec.i128_val, BFalse(u)});
@@ -20619,9 +20878,12 @@ void CodegenBuilder::EmitStage(
                 raw = ev.value.bits;
               }
             } else {
+              Val* ar = (k_star > 0U && a < grouped->direct_agg_sources.size())
+                            ? row_for_src[grouped->direct_agg_sources[a]]
+                            : row;
               Val* bm = get_da_n(a);
-              if (bm != nullptr) valid = u.Not(read_bm_null(bm, row));
-              if (ReadsAggValue(kind)) raw = u.LoadAt(u.i64, get_da_v(a), row);
+              if (bm != nullptr) valid = u.Not(read_bm_null(bm, ar));
+              if (ReadsAggValue(kind)) raw = u.LoadAt(u.i64, get_da_v(a), ar);
             }
             if (kind == JitStageAggKind::kCountExpr) {
               bump(sl.count_word, valid ? u.Z64(valid) : u.I64(1));
@@ -20629,8 +20891,10 @@ void CodegenBuilder::EmitStage(
             }
             if (sl.window_sum) {
               const K5bWindowState zero = MakeZeroK5bState(u, 1U);
+              Val* w0_arr = fg_ptr(offsetof(FgDesc, w0_per_agg));
+              Val* w0_val = u.LoadAt(u.i64, w0_arr, u.I64(a));
               const K5bWindowState k5b = EmitK5bWindow3Step(
-                  u, 1U, raw, valid ? valid : BTrue(u), fg_w0[a], zero);
+                  u, 1U, raw, valid ? valid : BTrue(u), w0_val, zero);
               fg_bail_if(k5b.oow, "fg.win");
               Val* meta =
                   u.Or(u.Z64(k5b.seen),
@@ -20682,34 +20946,40 @@ void CodegenBuilder::EmitStage(
           SetIP(u, cont_bb);
           return {};
         });
-    EmitSoaCommitLoop(fn, load_fg_raw(u.i64, offsetof(FgDesc, num_groups)),
-                      soa_buf, fg_state_buf, reduce_layout, fg_specs, fg_slots,
-                      fg_stride, w0_per_agg, col_scales_ptr, oom_bb);
+    if (k_star > 0U) {
+      Val* out_h = fg_ptr(offsetof(FgDesc, out_step_hits), false);
+      fg_miss.push_back(out_h);
+      BB* wh = u.BB(fn, "fg.swh");
+      BB* wn_chk = u.BB(fn, "fg.swnc");
+      CBr(u, u.b.CreateIsNotNull(out_h), wh, wn_chk);
+      SetIP(u, wh);
+      for (size_t s = 0; s < k_star; ++s) {
+        u.Store(u.Load(u.i64, star_hit_a[s]), Gep(u, u.i64, out_h, u.I64(s)));
+      }
+      Br(u, wn_chk);
+      SetIP(u, wn_chk);
+      if (!fg_assume_nn) {
+        Val* out_n = fg_ptr(offsetof(FgDesc, out_step_null_rej), false);
+        fg_miss.push_back(out_n);
+        BB* wn = u.BB(fn, "fg.swn");
+        BB* wdone = u.BB(fn, "fg.swd");
+        CBr(u, u.b.CreateIsNotNull(out_n), wn, wdone);
+        SetIP(u, wn);
+        for (size_t s = 0; s < k_star; ++s) {
+          u.Store(u.Load(u.i64, star_nrej_a[s]),
+                  Gep(u, u.i64, out_n, u.I64(s)));
+        }
+        Br(u, wdone);
+        SetIP(u, wdone);
+      }
+    }
     Ret(u, count_arg);
     SetIP(u, bail_bb);
-    Val* bail_mc = fg_ptr(offsetof(FgDesc, miss_count), false);
-    fg_miss.push_back(bail_mc);
-    BB* reset_mc = u.BB(fn, "fg.rmc");
-    BB* bail_ret = u.BB(fn, "fg.bret");
-    CBr(u, u.b.CreateIsNotNull(bail_mc), reset_mc, bail_ret);
-    SetIP(u, reset_mc);
-    u.Store(u.I32(0), bail_mc);
-    Br(u, bail_ret);
-    SetIP(u, bail_ret);
     Ret(u, u.I64(0));
-    if (oom_bb != nullptr) {
-      SetIP(u, oom_bb);
-      Ret(u, u.I64(UINT64_MAX));
-    }
     SetIP(u, overflow);
     Br(u, bail_bb);
     TagDisjointMemOps(fn, "tinylamb.group_agg_fused",
-                      {{"in", fg_in},
-                       {"scr", {soa_buf}},
-                       {"state", {fg_state_buf}},
-                       {"miss", fg_miss},
-                       {"exact", {}}},
-                      /*exact_call_group=*/4);
+                      {{"in", fg_in}, {"scr", {soa_buf}}, {"miss", fg_miss}});
     jit_detail::DisableFnLoopVectorization(*fn);
     return;
   } else if (packed && simd_width >= 2U) {
@@ -23004,6 +23274,9 @@ JitInt64Kernels::Impl::EnsureFusedGroupAggFn(FusedGroupAggVariant v,
         .is_dense = is_dense,
         .assume_nonnull = assume_nonnull,
         .inline_mask = inline_mask,
+        .star_steps = r.star_steps,
+        .expr_col_sources = r.expr_col_sources,
+        .direct_agg_sources = r.direct_agg_sources,
     };
     const span<const StageOptResult> p_opts =
         r.use_opt_facts ? span<const StageOptResult>{r.proj_opts}
@@ -24012,6 +24285,12 @@ size_t JitInt64Kernels::RunFusedGroupedAggStage(
     const FusedGroupedAggArgs& args) const noexcept {
   auto reset_miss = [&]() noexcept {
     if (args.miss_count != nullptr) *args.miss_count = 0U;
+    if (args.out_step_hits != nullptr) {
+      std::fill_n(args.out_step_hits, args.num_star_steps, uint64_t{0});
+    }
+    if (args.out_step_null_rej != nullptr) {
+      std::fill_n(args.out_step_null_rej, args.num_star_steps, uint64_t{0});
+    }
   };
   reset_miss();
 #ifndef TINYLAMB_HAS_LLVM
@@ -24028,7 +24307,25 @@ size_t JitInt64Kernels::RunFusedGroupedAggStage(
   }
   const auto& keys = impl_->fused_group_keys;
   const auto& aggs = impl_->reduce_aggs;
+  const auto& star_specs = impl_->fused_star_steps;
   const AggStateLayout& layout = impl_->group_agg_layout;
+  if (args.num_star_steps != star_specs.size()) return 0;
+  if (!star_specs.empty()) {
+    if (args.star_steps == nullptr) return 0;
+    for (size_t s = 0; s < star_specs.size(); ++s) {
+      const auto& sp = star_specs[s];
+      const auto& rt = args.star_steps[s];
+      if (rt.keys == nullptr) return 0;
+      if (sp.layout != StageProgram::HtLayout::kSingleton &&
+          rt.table_ptr == nullptr) {
+        return 0;
+      }
+      if (sp.layout == StageProgram::HtLayout::kFlatAoS16 &&
+          (rt.param0 & (rt.param0 + 1ULL)) != 0ULL) {
+        return 0;
+      }
+    }
+  }
   if (impl_->reduce_expr_count > 0 && args.expr_inputs == nullptr &&
       args.expr_literals == nullptr) {
     return 0;
@@ -24138,7 +24435,7 @@ size_t JitInt64Kernels::RunFusedGroupedAggStage(
       if (seen_exact) {
         w0_arr[a] =
             (aggs[a].expr_index == StageAggBinding::kDirectInput &&
-             args.selection == nullptr)
+             args.selection == nullptr && star_specs.empty())
                 ? PickSoaW0(args.direct_agg_vals[a],
                             sp.nullable ? args.direct_agg_nulls[a] : nullptr, 0,
                             args.count)
@@ -24192,6 +24489,19 @@ size_t JitInt64Kernels::RunFusedGroupedAggStage(
       all_nonnull = false;
     }
   }
+  for (size_t s = 0; s < star_specs.size() && all_nonnull; ++s) {
+    if (star_specs[s].key_nullable && args.star_steps[s].key_nulls != nullptr) {
+      all_nonnull = false;
+    }
+  }
+  if (all_nonnull && args.selection != nullptr && !star_specs.empty()) {
+    for (size_t i = 0; i < args.count; ++i) {
+      if (args.selection[i] == kNullRowIndex) {
+        all_nonnull = false;
+        break;
+      }
+    }
+  }
   const uint8_t var_idx =
       static_cast<uint8_t>((all_nonnull ? 4U : 0U) | (args.is_dense ? 2U : 0U) |
                            (target_inl_mask != 0U ? 1U : 0U));
@@ -24206,10 +24516,72 @@ size_t JitInt64Kernels::RunFusedGroupedAggStage(
   if (impl_->fused_group_jits[vidx]) {
     impl_->fused_group_jits[vidx]->RecordExecution(args.count);
   }
-  alignas(64) array<uint64_t, Impl::kSoaScratchWords> soa_buf{};
+  const size_t stride = impl_->fused_soa_stride;
+  alignas(64) array<uint64_t, Impl::kSoaScratchWords> soa_buf;
+  std::memset(soa_buf.data(), 0, args.num_groups * stride * sizeof(uint64_t));
+  array<size_t, kMaxReduceStageAggs> slot_off{};
+  array<size_t, kMaxReduceStageAggs> slot_cnt{};
+  array<uint8_t, kMaxReduceStageAggs> slot_mode{};  // 0=other, 1=inl, 2=win
+  bool any_inline_sum = false;
+  {
+    size_t off = 0;
+    for (size_t a = 0; a < aggs.size(); ++a) {
+      const auto& sp = aggs[a].spec;
+      slot_off[a] = off;
+      if (sp.kind == JitStageAggKind::kSumDouble) {
+        slot_cnt[a] = 3;
+        const bool is_inl =
+            sp.lazy_exact_f64 && ((target_inl_mask >> a) & 1U) != 0U;
+        slot_mode[a] = is_inl ? 1U : 2U;
+        any_inline_sum |= is_inl;
+      } else if (sp.kind == JitStageAggKind::kSumInt64) {
+        slot_cnt[a] = 2;
+      } else if (IsAggExtreme(sp.kind)) {
+        slot_cnt[a] = 1;
+      }
+      off += slot_cnt[a] + 1U;
+    }
+  }
+  if (any_inline_sum) {
+    for (size_t g = 0; g < args.num_groups; ++g) {
+      uint64_t* p = soa_buf.data() + g * stride;
+      const uint8_t* rec = args.state_buf + g * layout.record_bytes;
+      for (size_t a = 0; a < aggs.size(); ++a) {
+        if (slot_mode[a] != 1U) continue;
+        const auto& f = layout.fields[a];
+        const bool empty =
+            f.has_tag
+                ? ((rec[f.tag_offset] & kAggKindMask) == 0U)
+                : (f.has_count
+                       ? (AggStateLayout::LoadI64(rec, f.count_offset) == 0)
+                       : !AggStateLayout::TestBit(rec, layout.non_empty_offset,
+                                                  f.non_empty_bit));
+        if (empty) {
+          p[slot_off[a]] = 0x8000000000000000ULL;
+        } else {
+          std::memcpy(&p[slot_off[a]], rec + f.value_offset, sizeof(uint64_t));
+        }
+      }
+    }
+  }
   const uint32_t eff_miss_cap =
       (args.miss_rows != nullptr && args.miss_count != nullptr) ? args.miss_cap
                                                                 : 0U;
+  const Impl::FusedMissDesc miss_desc{
+      .rows = eff_miss_cap > 0 ? args.miss_rows : nullptr,
+      .count = eff_miss_cap > 0 ? args.miss_count : nullptr,
+      .cap = uint64_t{eff_miss_cap},
+  };
+  const Impl::FusedTableDesc table_desc{
+      .dense_gids = args.dense_gids,
+      .dense_base = args.dense_base,
+      .dense_span = args.dense_span,
+      .dense_null_gid = uint64_t{args.dense_null_gid},
+      .buckets = args.buckets,
+      .bucket_mask = args.bucket_mask,
+      .stored_keys = args.stored_keys,
+      .stored_key_nulls = args.stored_key_nulls,
+  };
   const Impl::FusedGroupAggDesc desc{
       .expr_inputs = args.expr_inputs,
       .expr_literals = args.expr_literals,
@@ -24219,24 +24591,117 @@ size_t JitInt64Kernels::RunFusedGroupedAggStage(
       .direct_agg_nulls = args.direct_agg_nulls,
       .agg_col_scales = args.agg_col_scales,
       .selection = args.selection,
-      .dense_gids = args.dense_gids,
-      .dense_base = args.dense_base,
-      .dense_span = args.dense_span,
-      .dense_null_gid = uint64_t{args.dense_null_gid},
-      .buckets = args.buckets,
-      .bucket_mask = args.bucket_mask,
-      .stored_keys = args.stored_keys,
-      .stored_key_nulls = args.stored_key_nulls,
-      .miss_rows = eff_miss_cap > 0 ? args.miss_rows : nullptr,
-      .miss_count = eff_miss_cap > 0 ? args.miss_count : nullptr,
-      .miss_cap = uint64_t{eff_miss_cap},
-      .soa_buf = soa_buf.data(),
+      .table = &table_desc,
+      .miss = eff_miss_cap > 0 ? &miss_desc : nullptr,
       .w0_per_agg = w0_arr.data(),
-      .num_groups = uint64_t{args.num_groups},
+      .star_steps = star_specs.empty() ? nullptr : args.star_steps,
+      .out_step_hits = star_specs.empty() ? nullptr : args.out_step_hits,
+      .out_step_null_rej =
+          star_specs.empty() ? nullptr : args.out_step_null_rej,
   };
-  const uint64_t done = CallJit(fn, &desc, args.state_buf, U64(args.count));
-  if (done == UINT64_MAX) return SIZE_MAX;
-  return static_cast<size_t>(done);
+  const uint64_t done = CallJit(fn, &desc, soa_buf.data(), U64(args.count));
+  if (done != U64(args.count)) {
+    reset_miss();
+    return 0;
+  }
+  for (size_t g = 0; g < args.num_groups; ++g) {
+    const uint64_t* scratch = soa_buf.data() + g * stride;
+    uint8_t* rec = args.state_buf + g * layout.record_bytes;
+    for (size_t a = 0; a < aggs.size(); ++a) {
+      const auto& sp = aggs[a].spec;
+      const auto& f = layout.fields[a];
+      const uint64_t* w = scratch + slot_off[a];
+      const uint64_t meta = w[slot_cnt[a]];
+      const uint64_t rows = slot_mode[a] == 2U ? (meta & UINT32_MAX) : meta;
+      uint64_t prior_count = 0;
+      if (f.has_count) {
+        std::memcpy(&prior_count, rec + f.count_offset, sizeof(prior_count));
+        const uint64_t new_count = prior_count + rows;
+        std::memcpy(rec + f.count_offset, &new_count, sizeof(new_count));
+      }
+      if (!ReadsAggValue(sp.kind) || rows == 0ULL) continue;
+      if (slot_mode[a] == 1U) {
+        std::memcpy(rec + f.value_offset, &w[0], sizeof(uint64_t));
+        if (f.has_tag) {
+          rec[f.tag_offset] = 3U;
+        } else if (f.needs_non_empty_bit) {
+          AggStateLayout::SetBit(rec, layout.non_empty_offset, f.non_empty_bit);
+        }
+      } else if (slot_mode[a] == 2U) {
+        const auto flags = static_cast<uint8_t>(
+            ExactF64Sum::kFlagSeen |
+            ((meta >> 32) != 0ULL ? ExactF64Sum::kFlagNonNegativeZero : 0U));
+        ExactF64Sum* dst = nullptr;
+        std::memcpy(&dst, rec + f.value_offset, sizeof(dst));
+        if (!ExactF64Sum::TryAddWindow3(dst, static_cast<int>(w0_arr[a]),
+                                        static_cast<int64_t>(w[0]),
+                                        static_cast<int64_t>(w[1]),
+                                        static_cast<int64_t>(w[2]), flags)) {
+          return SIZE_MAX;
+        }
+        if (f.needs_non_empty_bit) {
+          AggStateLayout::SetBit(rec, layout.non_empty_offset, f.non_empty_bit);
+        }
+      } else {
+        const uint8_t tag = f.has_tag ? rec[f.tag_offset] : 0U;
+        const bool first =
+            f.has_tag
+                ? ((tag & kAggKindMask) == 0U)
+                : (f.has_count
+                       ? (prior_count == 0ULL)
+                       : !AggStateLayout::TestBit(rec, layout.non_empty_offset,
+                                                  f.non_empty_bit));
+        if (sp.kind == JitStageAggKind::kSumInt64) {
+          platform::UInt128 delta = 0;
+          std::memcpy(&delta, w, sizeof(delta));
+          platform::UInt128 prior = 0;
+          if (!first) {
+            uint64_t lo = 0, hi = 0;
+            std::memcpy(&lo, rec + f.value_offset, sizeof(lo));
+            std::memcpy(&hi, rec + f.high_offset, sizeof(hi));
+            prior = (static_cast<platform::UInt128>(hi) << 64) | lo;
+          }
+          const platform::UInt128 total = prior + delta;
+          const auto lo = static_cast<uint64_t>(total);
+          const auto hi = static_cast<uint64_t>(total >> 64);
+          std::memcpy(rec + f.value_offset, &lo, sizeof(lo));
+          std::memcpy(rec + f.high_offset, &hi, sizeof(hi));
+          if (IsDec64SumSpec(sp) && first) {
+            rec[f.scale_offset] = args.agg_col_scales[a];
+          }
+        } else {
+          uint64_t old_bits = 0;
+          std::memcpy(&old_bits, rec + f.value_offset, sizeof(old_bits));
+          const uint64_t now_bits = w[0];
+          bool take = first;
+          if (!take) {
+            if (sp.kind == JitStageAggKind::kMinInt64) {
+              take = static_cast<int64_t>(now_bits) <
+                     static_cast<int64_t>(old_bits);
+            } else if (sp.kind == JitStageAggKind::kMaxInt64) {
+              take = static_cast<int64_t>(now_bits) >
+                     static_cast<int64_t>(old_bits);
+            } else {
+              double af = 0.0, bf = 0.0;
+              std::memcpy(&af, &now_bits, sizeof(af));
+              std::memcpy(&bf, &old_bits, sizeof(bf));
+              take = sp.kind == JitStageAggKind::kMinDouble ? (af < bf)
+                                                            : (af > bf);
+            }
+          }
+          if (take) {
+            std::memcpy(rec + f.value_offset, &now_bits, sizeof(now_bits));
+          }
+        }
+        if (f.has_tag && sp.meta_kind_byte != 0U) {
+          if (first) rec[f.tag_offset] = sp.meta_kind_byte;
+        } else if (f.needs_non_empty_bit) {
+          AggStateLayout::SetBit(rec, layout.non_empty_offset, f.non_empty_bit);
+        }
+      }
+    }
+  }
+  return args.count;
 #endif
 }
 

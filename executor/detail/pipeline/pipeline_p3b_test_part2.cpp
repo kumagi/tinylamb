@@ -24627,5 +24627,144 @@ TEST(PipelineP3bTest, P12bFusedMapGroupAggParityAndErrors) {
   }
 }
 
+TEST(PipelineP3bTest, P12cFusedStarGroupAggParityAndFallbacks) {
+  const std::string prefix = "p3b_p12c_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(prefix));
+  const ScopeExit cleanup([&]() { db->DeleteAll(); });
+  auto run_sql = [&](TransactionContext& tx,
+                     const std::string& sql) -> StatusOr<std::vector<Row>> {
+    SqlEngine eng(*db);
+    ASSIGN_OR_RETURN(Executor, exec, eng.Prepare(tx, sql));
+    std::vector<Row> out;
+    Row row;
+    RowPosition pos;
+    while (exec->Next(&row, &pos)) out.push_back(std::move(row));
+    RETURN_IF_FAIL(exec->GetStatus());
+    return out;
+  };
+  {
+    TransactionContext tx = db->BeginContext();
+    ASSERT_SUCCESS(
+        run_sql(tx,
+                "CREATE TABLE sf(k1 INT64, k2 INT64, k_dup INT64, k_one INT64, "
+                "price DOUBLE, qty INT64, dv INT64);")
+            .GetStatus());
+    ASSERT_SUCCESS(
+        run_sql(tx, "CREATE TABLE sd1(k INT64, c1 INT64, w1 DOUBLE);")
+            .GetStatus());
+    ASSERT_SUCCESS(
+        run_sql(tx, "CREATE TABLE sd2(k INT64, c2 INT64, w2 DOUBLE);")
+            .GetStatus());
+    ASSERT_SUCCESS(
+        run_sql(tx, "CREATE TABLE sd_dup(k INT64, c INT64, w DOUBLE);")
+            .GetStatus());
+    ASSERT_SUCCESS(
+        run_sql(tx, "CREATE TABLE sd_one(k INT64, c INT64, w DOUBLE);")
+            .GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(Table, d1, db->GetTable(tx, "sd1"));
+    ASSIGN_OR_ASSERT_FAIL(Table, d2, db->GetTable(tx, "sd2"));
+    ASSIGN_OR_ASSERT_FAIL(Table, dd, db->GetTable(tx, "sd_dup"));
+    ASSIGN_OR_ASSERT_FAIL(Table, d1o, db->GetTable(tx, "sd_one"));
+    ASSIGN_OR_ASSERT_FAIL(Table, ft, db->GetTable(tx, "sf"));
+    for (int64_t i = 1; i <= 200; ++i) {
+      ASSERT_SUCCESS(
+          d1.Insert(tx.txn_, Row({Value(i), Value(i % 6),
+                                  Value(static_cast<double>(i % 8 + 1) * 0.5)}))
+              .GetStatus());
+      // Sparse keys exercise FlatAoS16 probe layout.
+      ASSERT_SUCCESS(
+          d2.Insert(tx.txn_,
+                    Row({Value(i * 100003), Value(i % 4),
+                         Value(static_cast<double>(i % 4 + 1) * 0.25)}))
+              .GetStatus());
+    }
+    for (int64_t i = 1; i <= 10; ++i) {
+      ASSERT_SUCCESS(
+          dd.Insert(tx.txn_, Row({Value(i), Value(i % 3), Value(1.5)}))
+              .GetStatus());
+      ASSERT_SUCCESS(
+          dd.Insert(tx.txn_, Row({Value(i), Value(i % 3), Value(2.5)}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(d1o.Insert(tx.txn_, Row({Value(int64_t{7}),
+                                            Value(int64_t{42}), Value(3.0)}))
+                       .GetStatus());
+    for (int64_t i = 0; i < 6000; ++i) {
+      Value k1 = (i % 19 == 0) ? Value() : Value((i % 220) + 1);
+      Value k2 = (i % 23 == 0) ? Value() : Value(((i % 210) + 1) * 100003);
+      ASSERT_SUCCESS(
+          ft.Insert(tx.txn_,
+                    Row({k1, k2, Value((i % 12) + 1), Value(int64_t{7}),
+                         Value(static_cast<double>((i % 20) + 1) * 1.25),
+                         Value(i % 15),
+                         Value(i == 1234 ? int64_t{0} : int64_t{2})}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(tx.PreCommit());
+  }
+
+  const std::string q_k1 =
+      "SELECT d.c1, SUM(f.price * d.w1), COUNT(*) FROM sf f JOIN sd1 d "
+      "ON f.k1 = d.k WHERE f.qty >= 0 GROUP BY d.c1 ORDER BY d.c1";
+  const std::string q_k2 =
+      "SELECT d1.c1, d2.c2, SUM(f.price * d1.w1), SUM(f.qty), COUNT(*) "
+      "FROM sf f JOIN sd1 d1 ON f.k1 = d1.k JOIN sd2 d2 ON f.k2 = d2.k "
+      "WHERE f.qty >= 0 GROUP BY d1.c1, d2.c2 ORDER BY d1.c1, d2.c2";
+  const std::string q_one =
+      "SELECT d.c, SUM(f.price * d.w), COUNT(*) FROM sf f JOIN sd_one d "
+      "ON f.k_one = d.k GROUP BY d.c ORDER BY d.c";
+  const std::string q_dup =
+      "SELECT d.c, SUM(f.price * d.w), COUNT(*) FROM sf f JOIN sd_dup d "
+      "ON f.k_dup = d.k GROUP BY d.c ORDER BY d.c";
+  const std::string q_left =
+      "SELECT d.c1, COUNT(*) FROM sf f LEFT JOIN sd1 d ON f.k1 = d.k "
+      "GROUP BY d.c1 ORDER BY d.c1";
+  const std::string q_err =
+      "SELECT d.c1, SUM(100 / f.dv) FROM sf f JOIN sd1 d ON f.k1 = d.k "
+      "GROUP BY d.c1";
+  const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
+  TransactionContext ro = db->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, got_k1, run_sql(ro, q_k1 + ";"));
+  ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, ex_k1,
+                        run_sql(ro, "EXPLAIN ANALYZE " + q_k1 + ";"));
+  ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, got_k2, run_sql(ro, q_k2 + ";"));
+  ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, ex_k2,
+                        run_sql(ro, "EXPLAIN ANALYZE " + q_k2 + ";"));
+  ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, got_one, run_sql(ro, q_one + ";"));
+  ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, got_dup, run_sql(ro, q_dup + ";"));
+  ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, got_left, run_sql(ro, q_left + ";"));
+  const auto got_err = run_sql(ro, q_err + ";");
+  const ScopedEnvVar no_stage("TINYLAMB_DISABLE_STAGE_JIT", "1");
+  ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, ref_k1, run_sql(ro, q_k1 + ";"));
+  ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, ref_k2, run_sql(ro, q_k2 + ";"));
+  ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, ref_one, run_sql(ro, q_one + ";"));
+  ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, ref_dup, run_sql(ro, q_dup + ";"));
+  ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, ref_left, run_sql(ro, q_left + ";"));
+  EXPECT_EQ(ro.Abort(), Status::kSuccess);
+
+  auto join_rows = [](const std::vector<Row>& rows) {
+    std::string s;
+    for (const Row& r : rows) s += std::string(r[0].AsStringView()) + "\n";
+    return s;
+  };
+  const std::string s_k1 = join_rows(ex_k1);
+  const std::string s_k2 = join_rows(ex_k2);
+  EXPECT_EQ(got_k1, ref_k1);
+  EXPECT_EQ(got_k2, ref_k2);
+  EXPECT_EQ(got_one, ref_one);
+  EXPECT_EQ(got_dup, ref_dup);
+  EXPECT_EQ(got_left, ref_left);
+  EXPECT_FALSE(got_err.HasValue());
+  EXPECT_EQ(s_k1.find("row_conversions="), std::string::npos) << s_k1;
+  EXPECT_EQ(s_k2.find("row_conversions="), std::string::npos) << s_k2;
+  if (StageEvalEnabled() && JitInt64Kernels::Available()) {
+    EXPECT_NE(s_k1.find("fused_star_group_agg_batches="), std::string::npos)
+        << s_k1;
+    EXPECT_NE(s_k2.find("fused_star_group_agg_batches="), std::string::npos)
+        << s_k2;
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

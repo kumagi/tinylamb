@@ -513,6 +513,36 @@ class OocGroupAggSink final : public PipelineSink {
   void SetSurrogateDimSource(
       std::shared_ptr<OocHashJoinContext> join_ctx,
       std::shared_ptr<OocAdaptiveHashProbeSource> probe_src);
+  struct StarProbeLeafView {
+    struct StepView {
+      StageProgram::HtLayout layout{StageProgram::HtLayout::kFlatAoS16};
+      bool key_from_leaf{true};
+      size_t key_dim_idx{0};
+      size_t key_col_idx{0};
+      const void* table_ptr{nullptr};
+      uint64_t param0{0};
+      uint64_t param1{0};
+      const LowProbe::Entry* entries_ptr{nullptr};
+      const TileView* build_tile{nullptr};
+      bool is_semi{false};
+      bool is_anti{false};
+    };
+    struct ColOrigin {
+      bool from_leaf{true};
+      size_t dim_idx{0};
+      size_t col_idx{0};
+    };
+    std::span<const StepView> steps;
+    std::span<const ColOrigin> out_cols;
+    const TileView* leaf{nullptr};
+    const uint32_t* leaf_row_map{nullptr};
+    size_t slice_n{0};
+  };
+  [[nodiscard]] bool CanConsumeStarProbeLeaf() const noexcept;
+  [[nodiscard]] StatusOr<std::optional<size_t>> TryConsumeStarProbeLeaf(
+      PipelineContext* ctx, size_t worker_id, const StarProbeLeafView& view,
+      std::span<const size_t> col_map, std::span<uint64_t> out_step_hits,
+      std::span<uint64_t> out_step_null_rej);
   [[nodiscard]] bool CompactCapableForTest() const noexcept {
     return compact_capable_;
   }
@@ -791,9 +821,13 @@ class OocGroupAggSink final : public PipelineSink {
   };
   std::optional<FusedReduceFilter> fused_filter_;
   struct FusedMapPlan;
+  void EnsureFusedMapPlan(FusedMapPlan& plan, size_t ng,
+                          std::span<const size_t> updates,
+                          const AggStateLayout& sl) const;
   std::shared_ptr<FusedMapPlan> fused_map_plan_;
   uint64_t fused_filter_batches_{0};
   uint64_t fused_map_group_agg_batches_{0};
+  uint64_t fused_star_group_agg_batches_{0};
   bool in_fused_map_drain_{false};
   std::shared_ptr<std::atomic<size_t>> fused_map_rows_;
   std::array<K5bWindowHint, kMaxReduceStageAggs> reduce_window_hints_{};
@@ -1736,6 +1770,17 @@ class OocAdaptiveHashProbeSource final : public PipelineSource {
   [[nodiscard]] std::optional<size_t> MaxParallelWorkers(
       PipelineContext* ctx) override;
   [[nodiscard]] std::string Describe() const override { return label_; }
+  void EnableSingleStepStarChain() noexcept { allow_single_step_star_ = true; }
+  [[nodiscard]] bool HasStarProbeChain() const noexcept {
+    return star_chain_ != nullptr;
+  }
+  using StarLeafConsumer = std::function<StatusOr<std::optional<size_t>>(
+      const OocGroupAggSink::StarProbeLeafView&, std::span<uint64_t>,
+      std::span<uint64_t>)>;
+  StatusOr<bool> TryPullStarProbeForConsumer(
+      PipelineContext* ctx, std::optional<size_t> worker, TileArena& arena,
+      TileView* out, size_t max_rows, const StarLeafConsumer& consumer,
+      bool* consumed_out, size_t* matched_rows_out);
   void Explain(std::ostream& out, int indent) const override;
   void DumpExplain(std::ostream& out, int indent) const override;
 
@@ -1781,7 +1826,10 @@ class OocAdaptiveHashProbeSource final : public PipelineSource {
   StatusOr<bool> PullStarProbeTile(PipelineContext* ctx,
                                    std::optional<size_t> worker,
                                    TileArena& arena, TileView* out,
-                                   size_t max_rows);
+                                   size_t max_rows,
+                                   const StarLeafConsumer* consumer = nullptr,
+                                   bool* consumed_out = nullptr,
+                                   size_t* matched_rows_out = nullptr);
   [[nodiscard]] Status PullNextProbeTile(PipelineContext* ctx, TileArena& arena,
                                          TileView* out);
   [[nodiscard]] Status OpenHybridGraceProbe(PipelineContext* ctx);
@@ -1870,6 +1918,7 @@ class OocAdaptiveHashProbeSource final : public PipelineSource {
   bool ordered_grace_prepared_{false};
   std::unique_ptr<HybridGraceProbeState> hybrid_state_;
   std::unique_ptr<StarProbeChain> star_chain_;
+  bool allow_single_step_star_{false};
   std::vector<std::unique_ptr<ParallelProbeWorkerState>> parallel_workers_;
   std::optional<QueryMemoryGrant::ActiveConsumerGuard> consumer_guard_;
 };
