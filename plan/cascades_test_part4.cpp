@@ -13449,4 +13449,228 @@ TEST(CascadesTest, StartupPruneSafeSkipsConstJoinPredsAndRefreshesStaleChild) {
   }
 }
 
+TEST(CascadesTest, MakeGroupPropKeyIsolatesShadowedUnqualifiedAndEcColumns) {
+  const Schema t1sc(
+      "t1", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64),
+             Column("c", ValueType::kInt64)});
+  const Schema t2sc(
+      "t2", {Column("d", ValueType::kInt64), Column("e", ValueType::kInt64)});
+  const Schema join_shadow_sc(
+      "", {Column(ColumnName("t2", "d"), ValueType::kInt64),
+           Column(ColumnName("", "a"), ValueType::kInt64),
+           Column(ColumnName("t1", "a"), ValueType::kInt64),
+           Column(ColumnName("t1", "b"), ValueType::kInt64),
+           Column(ColumnName("t1", "c"), ValueType::kInt64)});
+  const Schema join_clean_sc(
+      "", {Column(ColumnName("t2", "d"), ValueType::kInt64),
+           Column(ColumnName("t2", "e"), ValueType::kInt64),
+           Column(ColumnName("t1", "a"), ValueType::kInt64),
+           Column(ColumnName("t1", "b"), ValueType::kInt64),
+           Column(ColumnName("t1", "c"), ValueType::kInt64)});
+  const Plan p_t1 = std::make_shared<ValuesPlan>(t1sc, std::vector<Row>{});
+  const Plan p_t2 = std::make_shared<ValuesPlan>(t2sc, std::vector<Row>{});
+  const Plan p_shadow =
+      std::make_shared<ValuesPlan>(join_shadow_sc, std::vector<Row>{});
+  const Plan p_clean =
+      std::make_shared<ValuesPlan>(join_clean_sc, std::vector<Row>{});
+  const RuleSet empty_rules;
+
+  auto make_hard_req = [](const ColumnName& col) {
+    PhysicalProperties req;
+    req.ordering = {col};
+    req.sort_ascending = {true};
+    req.sort_nulls_first = {true};
+    req.ordering_required = true;
+    return req;
+  };
+  auto sort_key_of = [](const std::optional<BestPlan>& bp) -> ColumnName {
+    if (!bp.has_value() || !bp->plan ||
+        bp->plan->NodeKind() != PlanKind::kSort) {
+      return ColumnName("__not_sort__", "");
+    }
+    const auto& keys = static_cast<const SortPlan&>(*bp->plan).Keys();
+    if (keys.size() != 1U || !keys[0].expression ||
+        keys[0].expression->Type() != TypeTag::kColumnValue) {
+      return ColumnName("__bad_key__", "");
+    }
+    return keys[0].expression->AsColumnValue().GetColumnName();
+  };
+  auto build_join_group = [&](bool with_shadow, bool with_ec, bool t1_first,
+                              GroupId* top_out) {
+    Memo m;
+    if (t1_first) {
+      m.SetTableSchemas({{"t1", t1sc}, {"t2", t2sc}});
+      (void)m.Build({"t1", "t2"});
+    } else {
+      m.SetTableSchemas({{"t2", t2sc}, {"t1", t1sc}});
+      (void)m.Build({"t2", "t1"});
+    }
+    const GroupId s1 = m.EnsureGroup({"t1"});
+    const GroupId s2 = m.EnsureGroup({"t2"});
+    GroupId left = s2;
+    if (with_shadow) {
+      left = m.EnsureDerivedGroup({"t2"}, "lp_shadow");
+      EXPECT_TRUE(m.AddExpression(
+          left,
+          LogicalExpression{
+              .operation = LogicalOperator::kProjection,
+              .children = {s2},
+              .target_list = {NamedExpression("d", ColumnValueExp("t2.d")),
+                              NamedExpression("a", ColumnValueExp("t2.e"))}}));
+    }
+    const GroupId jg = m.EnsureDerivedGroup({"t1", "t2"}, "j");
+    LogicalExpression je{.operation = LogicalOperator::kJoin,
+                         .children = {left, s1},
+                         .join_type = static_cast<uint8_t>(JoinKind::kInner)};
+    if (with_ec) {
+      je.predicate =
+          BinaryExpressionExp(ColumnValueExp("t2.d"), BinaryOperation::kEquals,
+                              ColumnValueExp("t1.a"));
+    }
+    EXPECT_TRUE(m.AddExpression(jg, std::move(je)));
+    *top_out = jg;
+    return m;
+  };
+  const Schema root_sc("", {Column("k", ValueType::kInt64)});
+  const Plan p_root = std::make_shared<ValuesPlan>(root_sc, std::vector<Row>{});
+  auto run_single_search =
+      [&](bool with_shadow, bool with_ec, bool t1_first,
+          const std::vector<ColumnName>& req_cols) -> std::vector<Plan> {
+    GroupId jg = kInvalidGroup;
+    Memo m = build_join_group(with_shadow, with_ec, t1_first, &jg);
+    const GroupId root = m.EnsureDerivedGroup({"t1", "t2"}, "root_proj");
+    for (const ColumnName& col : req_cols) {
+      LogicalExpression pe{
+          .operation = LogicalOperator::kProjection,
+          .children = {jg},
+          .target_list = {NamedExpression("k", ColumnValueExp(col))},
+          .output_schema = root_sc};
+      EXPECT_TRUE(m.AddExpression(root, std::move(pe)));
+    }
+    const Plan& root_plan = with_shadow ? p_shadow : p_clean;
+    std::vector<Plan> seen(req_cols.size());
+    SearchEngine engine(std::move(m), empty_rules);
+    const auto impl = [&](GroupId g, const Memo&, const LogicalExpression& le,
+                          const std::vector<BestPlan>& kids,
+                          const PhysicalProperties& req, const RuleContext&) {
+      if (g == root && le.operation == LogicalOperator::kProjection &&
+          le.target_list.size() == 1U && kids.size() == 1U) {
+        if (req.ordering_required) {
+          const ColumnName got_col =
+              le.target_list[0].expression->AsColumnValue().GetColumnName();
+          for (size_t i = 0; i < req_cols.size(); ++i) {
+            if (req_cols[i] == got_col) {
+              seen[i] = kids[0].plan;
+            }
+          }
+        }
+        return std::vector<PlanAlternative>{PlanAlternative{
+            .plan = p_root, .local_cost = 100.0, .estimated_rows = 10.0}};
+      }
+      if (g == jg) {
+        return std::vector<PlanAlternative>{PlanAlternative{
+            .plan = root_plan, .local_cost = 1.0, .estimated_rows = 10.0}};
+      }
+      if (le.operation == LogicalOperator::kScan) {
+        return std::vector<PlanAlternative>{
+            PlanAlternative{.plan = (le.table == "t2" ? p_t2 : p_t1),
+                            .local_cost = 1.0,
+                            .estimated_rows = 10.0}};
+      }
+      return std::vector<PlanAlternative>{PlanAlternative{
+          .plan = root_plan, .local_cost = 1.0, .estimated_rows = 10.0}};
+    };
+    const auto best = engine.Optimize(root, make_hard_req(ColumnName("", "k")),
+                                      impl, RuleContext::Empty());
+    EXPECT_TRUE(best.has_value());
+    return seen;
+  };
+  auto plan_sort_key = [&](const Plan& p) -> ColumnName {
+    return sort_key_of(p ? std::optional<BestPlan>(BestPlan{.plan = p})
+                         : std::nullopt);
+  };
+
+  const ColumnName col_unqual_a("", "a");
+  const ColumnName col_qual_t1a("t1", "a");
+  const ColumnName col_qual_t2d("t2", "d");
+
+  // 1. No EC (`red_s == raw_s`): inside one SearchEngine::Optimize (shared
+  //    `best_` table), `Col("", "a")` must not collide with `Col("t1", "a")` in
+  //    either evaluation order.
+  for (const bool forward : {true, false}) {
+    const std::vector<ColumnName> cols =
+        forward ? std::vector<ColumnName>{col_unqual_a, col_qual_t1a}
+                : std::vector<ColumnName>{col_qual_t1a, col_unqual_a};
+    const auto seen = run_single_search(/*with_shadow=*/true, /*with_ec=*/false,
+                                        /*t1_first=*/true, cols);
+    const Plan& p_u = seen[forward ? 0 : 1];
+    const Plan& p_q = seen[forward ? 1 : 0];
+    ASSERT_NE(p_u, nullptr);
+    ASSERT_NE(p_q, nullptr);
+    EXPECT_EQ(plan_sort_key(p_u), col_unqual_a);
+    EXPECT_EQ(plan_sort_key(p_q), col_qual_t1a);
+    EXPECT_NE(p_u.get(), p_q.get());
+  }
+
+  // 2. With EC `t2.d = t1.a` and `t1` registered first (`cid(t1.a) < cid(t2.d)`
+  //    so `ReduceRequired(t2.d) == cid(t1.a)`): all 3 requests stay isolated in
+  //    forward, reverse, and EC-first orders within the same `best_` table.
+  const std::vector<std::vector<ColumnName>> orders = {
+      {col_unqual_a, col_qual_t1a, col_qual_t2d},
+      {col_qual_t2d, col_qual_t1a, col_unqual_a},
+      {col_qual_t2d, col_unqual_a, col_qual_t1a},
+  };
+  for (const auto& cols : orders) {
+    const auto seen = run_single_search(/*with_shadow=*/true, /*with_ec=*/true,
+                                        /*t1_first=*/true, cols);
+    ASSERT_EQ(seen.size(), 3U);
+    for (size_t i = 0; i < 3U; ++i) {
+      ASSERT_NE(seen[i], nullptr) << "i=" << i;
+      EXPECT_EQ(plan_sort_key(seen[i]), cols[i]) << "i=" << i;
+    }
+    EXPECT_NE(seen[0].get(), seen[1].get());
+    EXPECT_NE(seen[0].get(), seen[2].get());
+    EXPECT_NE(seen[1].get(), seen[2].get());
+  }
+
+  // 3. With EC `t2.d = t1.a` and `t2` registered first (`cid(t2.d) <
+  // cid(t1.a)`):
+  //    `Col("", "a")` remains isolated from both qualified requests in forward
+  //    and reverse orders.
+  for (const auto& cols : orders) {
+    const auto seen = run_single_search(/*with_shadow=*/true, /*with_ec=*/true,
+                                        /*t1_first=*/false, cols);
+    ASSERT_EQ(seen.size(), 3U);
+    size_t u_idx = 0;
+    for (size_t i = 0; i < 3U; ++i) {
+      ASSERT_NE(seen[i], nullptr);
+      if (cols[i] == col_unqual_a) {
+        u_idx = i;
+      }
+    }
+    EXPECT_EQ(plan_sort_key(seen[u_idx]), col_unqual_a);
+    for (size_t i = 0; i < 3U; ++i) {
+      if (i != u_idx) {
+        EXPECT_NE(plan_sort_key(seen[i]), col_unqual_a);
+        EXPECT_NE(seen[i].get(), seen[u_idx].get());
+      }
+    }
+  }
+
+  // 4. Non-shadowed join still shares OrderDfsa cache entries across
+  //    unqualified `Col("", "a")`, qualified `Col("t1", "a")`, and EC
+  //    `Col("t2", "d")` inside one search.
+  {
+    const auto seen = run_single_search(
+        /*with_shadow=*/false, /*with_ec=*/true,
+        /*t1_first=*/true, {col_qual_t1a, col_unqual_a, col_qual_t2d});
+    ASSERT_EQ(seen.size(), 3U);
+    ASSERT_NE(seen[0], nullptr);
+    ASSERT_NE(seen[1], nullptr);
+    ASSERT_NE(seen[2], nullptr);
+    EXPECT_EQ(seen[0].get(), seen[1].get());
+    EXPECT_EQ(seen[0].get(), seen[2].get());
+  }
+}
+
 }  // namespace tinylamb::cascades
