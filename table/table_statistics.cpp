@@ -6278,8 +6278,12 @@ std::optional<Value> TryExtractConstantLiteral(const Expression& expr,
       return std::nullopt;
     }
     StatusOr<Value> val = expr->TryEvaluate(Row(), Schema());
+    // TryEvaluate defaults untyped empty `[]` to INT64, so inspect ToString()
+    // (avoids including expression/array_expression.hpp across the layer edge)
+    // to reject only untyped `ARRAY<>[]` and allow typed empty `ARRAY<T>[]`.
     if (!val.HasValue() || val.Value().type != ValueType::kArray ||
-        val.Value().ArrayElements().empty()) {
+        (val.Value().ArrayElements().empty() &&
+         expr->ToString() == "ARRAY<>[]")) {
       return std::nullopt;
     }
     return val.MoveValue();
@@ -7575,7 +7579,7 @@ std::optional<ExprAtomicPredicate> ExtractExprAtomicPredicate(
           BinaryOperation eff_op) -> std::optional<ExprAtomicPredicate> {
     if (!lhs || !rhs || lhs->Type() == TypeTag::kColumnValue ||
         lhs->Type() == TypeTag::kConstantValue ||
-        lhs->Type() == TypeTag::kArrayExp) {
+        (lhs->Type() == TypeTag::kArrayExp && lhs->TouchedColumns().empty())) {
       return std::nullopt;
     }
     const std::optional<Value> rhs_val = TryExtractConstantLiteral(rhs);

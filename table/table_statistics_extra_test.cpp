@@ -7004,9 +7004,11 @@ TEST(StatsV9CollectionTest, ArrayLiteralExpressionPredicatesMatchStoredStats) {
                   a_col, BinaryOperation::kIsNotDistinctFrom, arr_s("B"))),
               kRare, kRare * 0.1);
 
-  // Empty array stays conservative on stats (0.25 without a row sample), and
-  // non-constant / throwing array expressions stay conservative even with one.
-  const Expression empty_arr = ArrayExpressionExp({}, "STRING");
+  // Untyped empty array stays conservative on stats (0.25 without a row
+  // sample), typed empty ARRAY<STRING>[] extracts cleanly, and non-constant /
+  // throwing array expressions stay conservative even with a row sample.
+  const Expression untyped_empty_arr = ArrayExpressionExp({}, "");
+  const Expression typed_empty_arr = ArrayExpressionExp({}, "STRING");
   const Expression nonconst_arr = ArrayExpressionExp({a_col}, "STRING");
   const Expression throwing_arr = ArrayExpressionExp(
       {BinaryExpressionExp(ConstantValueExp(Value(int64_t{1})),
@@ -7017,10 +7019,14 @@ TEST(StatsV9CollectionTest, ArrayLiteralExpressionPredicatesMatchStoredStats) {
   no_sample.Assign(stats.Rows(),
                    {stats.Column(0), stats.Column(1), stats.Column(2)},
                    stats.LayoutGeneration(), stats.IsMeasured());
-  EXPECT_DOUBLE_EQ(
-      no_sample.EstimateSelectivity(
-          sc, BinaryExpressionExp(a_col, BinaryOperation::kEquals, empty_arr)),
-      0.25);
+  EXPECT_DOUBLE_EQ(no_sample.EstimateSelectivity(
+                       sc, BinaryExpressionExp(a_col, BinaryOperation::kEquals,
+                                               untyped_empty_arr)),
+                   0.25);
+  EXPECT_LT(no_sample.EstimateSelectivity(
+                sc, BinaryExpressionExp(a_col, BinaryOperation::kEquals,
+                                        typed_empty_arr)),
+            0.01);
   EXPECT_DOUBLE_EQ(stats.EstimateSelectivity(
                        sc, BinaryExpressionExp(a_col, BinaryOperation::kEquals,
                                                nonconst_arr)),
@@ -7471,6 +7477,69 @@ TEST(StatsV9CollectionTest,
   // 1,550,000.
   EXPECT_NEAR(m_left.EstimateJoinMatches(m_right), 1550000.0, 1e-3);
   EXPECT_NEAR(m_right.EstimateJoinMatches(m_left), 1550000.0, 1e-3);
+}
+
+TEST(StatsV9CollectionTest, NonConstArrayExprStatsAndTypedEmptyArrayLiteral) {
+  Column ci_c("c", ValueType::kVarChar);
+  ci_c.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const Schema sc_expr("t_expr20", {Column("id", ValueType::kInt64), ci_c});
+  const auto ci = [](const char* s) {
+    return Value(s).WithCollation(
+        static_cast<uint8_t>(Collation::kCaseInsensitive));
+  };
+  const Value arr_B = Value::Array({ci("B")}, "STRING");
+  const Value arr_a = Value::Array({ci("a")}, "STRING");
+  const ColumnStats arr_cs =
+      ColumnStats::FromRawParts(ValueType::kArray, 20, 0, 2, {}, {{arr_a, 18}},
+                                {{arr_B, 2}}, {{arr_a, 18}, {arr_B, 2}}, 0.0);
+  const Expression c_col = ColumnValueExp(ColumnName("t_expr20", "c"));
+  const Expression arr_lhs = ArrayExpressionExp({c_col}, "STRING");
+  const std::optional<std::string> key =
+      TableStatistics::CanonicalizeExpressionKey(sc_expr, arr_lhs);
+  ASSERT_TRUE(key.has_value());
+  ExpressionStats estats;
+  estats.items.push_back(ExpressionStatItem{
+      .expr_sql = "[c]", .canonical_key = *key, .stats = arr_cs});
+  TableStatistics ts_expr(sc_expr);
+  ts_expr.Assign(
+      20, {ColumnStats(ValueType::kInt64), ColumnStats(ValueType::kVarChar)},
+      /*layout_generation=*/0, /*is_measured=*/true);
+  ts_expr.SetExtendedStats({ExtendedStatEntry{.user_declared = true,
+                                              .stat_name = "s_arr20",
+                                              .cols = {1},
+                                              .payload = std::move(estats)}});
+  const Expression arr_lit_a =
+      ArrayExpressionExp({ConstantValueExp(Value("a"))}, "STRING");
+  EXPECT_NEAR(ts_expr.EstimateSelectivity(
+                  sc_expr, BinaryExpressionExp(
+                               arr_lhs, BinaryOperation::kEquals, arr_lit_a)) *
+                  20.0,
+              18.0, 0.5);
+  EXPECT_NEAR(ts_expr.EstimateSelectivity(
+                  sc_expr, BinaryExpressionExp(
+                               arr_lit_a, BinaryOperation::kEquals, arr_lhs)) *
+                  20.0,
+              18.0, 0.5);
+
+  Column s_elem("", ValueType::kVarChar);
+  Column a_col_def("a", ValueType::kArray);
+  ASSERT_SUCCESS(a_col_def.SetNestedColumns({s_elem}));
+  const Schema sc_ea("t_ea", {Column("id", ValueType::kInt64), a_col_def});
+  const Value empty_s = Value::Array({}, "STRING");
+  const Value x_s = Value::Array({Value("x")}, "STRING");
+  const ColumnStats ea_cs = ColumnStats::FromRawParts(
+      ValueType::kArray, 4000, 0, 2, {}, {{empty_s, 40}}, {{x_s, 3960}},
+      {{empty_s, 40}, {x_s, 3960}}, 0.0);
+  TableStatistics ts_ea(sc_ea);
+  ts_ea.Assign(4000, {ColumnStats(ValueType::kInt64), ea_cs},
+               /*layout_generation=*/0, /*is_measured=*/true);
+  const Expression ea_col = ColumnValueExp(ColumnName("t_ea", "a"));
+  EXPECT_NEAR(
+      ts_ea.EstimateSelectivity(
+          sc_ea, BinaryExpressionExp(ea_col, BinaryOperation::kEquals,
+                                     ArrayExpressionExp({}, "STRING"))) *
+          4000.0,
+      40.0, 0.5);
 }
 
 }  // namespace tinylamb
