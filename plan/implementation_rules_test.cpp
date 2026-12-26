@@ -5274,6 +5274,80 @@ TEST_F(ImplementationRulesTest, SetOpRuleEmitsSortedMergeForPreOrderedInputs) {
   }
 }
 
+// A derived table reaches an existence join as a projection of plain names,
+// while the predicate still qualifies them. That must not cost the hash join.
+TEST_F(ImplementationRulesTest, ExistenceJoinsHashOverDerivedTables) {
+  const Column key("k", ValueType::kInt64);
+  const Plan left = std::make_shared<ValuesPlan>(
+      Schema("", {Column(ColumnName("l", "k"), ValueType::kInt64)}),
+      std::vector<Row>{Row({Value(1)})});
+  const auto input = [](std::vector<Column> columns) {
+    const Row row(std::vector<Value>(columns.size(), Value(1)));
+    return BestPlan{.plan = std::make_shared<ValuesPlan>(
+                        Schema("", std::move(columns)), std::vector<Row>{row}),
+                    .cost = 1.0,
+                    .estimated_rows = 100.0};
+  };
+  Memo m;
+  const GroupId g = m.Build({"l", "d"});
+  const auto alternatives = [&](const char* rule, LogicalOperator op,
+                                const BestPlan& right,
+                                const Expression& predicate) {
+    const LogicalExpression le{
+        .operation = op, .children = {0, 1}, .predicate = predicate};
+    return FindRule(rule).Apply(
+        m, g, le,
+        {BestPlan{.plan = left, .cost = 1.0, .estimated_rows = 100.0}, right},
+        PhysicalProperties{}, RuleContext::Empty());
+  };
+  const auto keys = [&](LogicalOperator op, const BestPlan& right,
+                        const Expression& predicate) {
+    size_t most = 0;
+    for (const PlanAlternative& alt :
+         alternatives("hash_join", op, right, predicate)) {
+      if (const auto* join = dynamic_cast<const ProductPlan*>(alt.plan.get())) {
+        most = std::max(most, join->LeftKeys().size());
+      }
+    }
+    return most;
+  };
+  const Expression equal = MakeEq("l", "k", "d", "k");
+  const BestPlan derived = input({Column("one", ValueType::kInt64), key});
+  const BestPlan ambiguous = input({key, key});
+
+  for (const LogicalOperator op :
+       {LogicalOperator::kSemiJoin, LogicalOperator::kAntiJoin}) {
+    EXPECT_EQ(keys(op, derived, equal), 1U);
+    EXPECT_TRUE(alternatives("nested_loop_join", op, derived, equal).empty());
+    // Two candidates, or names of two relations, leave it to the nested loop.
+    EXPECT_EQ(keys(op, ambiguous, equal), 0U);
+    EXPECT_FALSE(
+        alternatives("nested_loop_join", op, ambiguous, equal).empty());
+    EXPECT_FALSE(
+        alternatives("nested_loop_join", op, derived,
+                     BinaryExpressionExp(equal, BinaryOperation::kAnd,
+                                         MakeEq("l", "k", "other", "one")))
+            .empty());
+  }
+  // NOT EXISTS below an aggregate is a mark join.
+  const LogicalExpression mark{
+      .operation = LogicalOperator::kJoin,
+      .children = {0, 1},
+      .predicate = equal,
+      .join_type = static_cast<uint8_t>(JoinKind::kMark),
+      .mark_column = ColumnName("", "m")};
+  const auto marks =
+      FindRule("hash_join")
+          .Apply(m, g, mark,
+                 {BestPlan{.plan = left, .cost = 1.0, .estimated_rows = 100.0},
+                  derived},
+                 PhysicalProperties{}, RuleContext::Empty());
+  EXPECT_TRUE(std::ranges::any_of(marks, [](const PlanAlternative& alt) {
+    const auto* join = dynamic_cast<const ProductPlan*>(alt.plan.get());
+    return join != nullptr && join->LeftKeys().size() == 1;
+  }));
+}
+
 // A byte-ordered index cannot be sought with a key that may turn out und:ci, so
 // every plan that can hide one below its declared type has to be seen through.
 // The same plans over plain text keep the lookup.

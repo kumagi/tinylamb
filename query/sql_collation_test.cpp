@@ -1901,6 +1901,62 @@ TEST_F(SqlCollationTest, ExistenceJoinsIgnoreTheOrderOfMixedBuildTags) {
   });
 }
 
+// Small inputs used to send EXISTS over a derived table to a nested loop, which
+// stops at the first match and so missed a conflict further down.
+TEST_F(SqlCollationTest, ExistsOverSmallDerivedTablesHashesAndConflicts) {
+  {
+    TransactionContext ctx = Begin();
+    RunSql(ctx, database(), "CREATE TABLE b_two (id INT64, k STRING);");
+    RunSql(ctx, database(), "INSERT INTO b_two VALUES (1, 'a'), (2, 'a');");
+    RunSql(ctx, database(),
+           "CREATE TABLE p_ci (id INT64, k STRING COLLATE 'und:ci');");
+    RunSql(ctx, database(), "INSERT INTO p_ci VALUES (1, 'a');");
+    RunSql(ctx, database(), "CREATE TABLE p_none (id INT64, k STRING);");
+    RunSql(ctx, database(),
+           "INSERT INTO p_none VALUES (1, 'a'), (2, 'A'), (3, NULL);");
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  ForResidentAndSpillThreads([&] {
+    for (const std::string binary : {"1", "2"}) {
+      for (const bool negated : {false, true}) {
+        const auto query = [&](const std::string& probe) {
+          return "WITH bm AS (SELECT id, IF(id = " + binary +
+                 ", COLLATE(k, 'binary'), k) AS k FROM b_two) SELECT id FROM " +
+                 probe + " WHERE " + (negated ? "NOT " : "") +
+                 "EXISTS (SELECT 1 FROM bm WHERE bm.k = " + probe +
+                 ".k) ORDER BY id;";
+        };
+        SCOPED_TRACE(query("p_ci"));
+        TransactionContext ctx = Begin();
+        std::string plan;
+        for (const Row& row :
+             RunSql(ctx, database(), "EXPLAIN " + query("p_ci"))) {
+          plan += std::string(row[0].AsStringView()) + "\n";
+        }
+
+        const Status conflict = SqlStatus(ctx, database(), query("p_ci"));
+        const std::vector<Row> plain = RunSql(ctx, database(), query("p_none"));
+
+        // Below an aggregate NOT EXISTS becomes a mark join instead.
+        const auto counted = [&](const std::string& probe) {
+          std::string sql = query(probe);
+          sql.replace(sql.find("SELECT id FROM " + probe), 9,
+                      "SELECT COUNT(*)");
+          return sql.substr(0, sql.find(" ORDER BY")) + ";";
+        };
+        EXPECT_EQ(SqlStatus(ctx, database(), counted("p_ci")).GetCode(),
+                  StatusCode::kInvalidArgument);
+        EXPECT_EQ(Scalar(RunSql(ctx, database(), counted("p_none"))),
+                  static_cast<int64_t>(plain.size()));
+        EXPECT_EQ(plan.find("NestedLoop"), std::string::npos) << plan;
+        EXPECT_EQ(conflict.GetCode(), StatusCode::kInvalidArgument);
+        EXPECT_EQ(IntColumn(plain, 0), negated ? (std::vector<int64_t>{2, 3})
+                                               : (std::vector<int64_t>{1}));
+      }
+    }
+  });
+}
+
 // Seeking a byte-ordered index with an und:ci key reads all of it once per
 // probe row, so such a join hashes even when the derived table hides the key.
 TEST_F(SqlCollationTest, HiddenCaseInsensitiveKeysHashInsteadOfSeeking) {

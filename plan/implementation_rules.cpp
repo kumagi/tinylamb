@@ -7911,6 +7911,44 @@ EquiSplit SplitNonInnerEquiJoin(const Expr& pred, const Schema& lsc,
   return eq;
 }
 
+// The projection of a derived table emits plain `k` where a decorrelated EXISTS
+// still compares `d.k`, which hides the join key. Gives the build side of a
+// semi, anti or mark join, whose columns nobody reads above it, the missing
+// qualifier.
+BP QualifyExistenceInput(const OptExpr& cond, const BP& left, const BP& right) {
+  if (!cond || !*cond || !left.plan || !right.plan ||
+      ExpressionContainsQuery(*cond)) {
+    return right;
+  }
+  const Schema& lsc = left.plan->GetSchema();
+  const Schema& rsc = right.plan->GetSchema();
+  std::string qualifier;
+  for (const CN& col : (*cond)->TouchedColumns()) {
+    if (lsc.Offset(col) >= 0) {
+      continue;
+    }
+    size_t plain = 0;
+    for (size_t i = 0; i < rsc.ColumnCount(); ++i) {
+      const CN& name = rsc.GetColumn(i).Name();
+      if (!name.schema.empty()) {
+        return right;
+      }
+      plain += IdentifierEquals(name.name, col.name) ? 1 : 0;
+    }
+    if (col.schema.empty() || plain != 1 ||
+        (!qualifier.empty() && !IdentifierEquals(qualifier, col.schema))) {
+      return right;
+    }
+    qualifier = col.schema;
+  }
+  if (qualifier.empty()) {
+    return right;
+  }
+  BP out = right;
+  out.plan = make_shared<RelationRenamePlan>(right.plan, qualifier, "");
+  return out;
+}
+
 Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
                       const BP& left, const BP& right, const RC& ctx, bool hash,
                       bool index, bool cross, JK kind = JK::kInner,
@@ -14174,10 +14212,14 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
           switch (a.le.operation) {
             case LO::kJoin:
               if (is_mark_or_single(a.le)) {
+                const JK k = static_cast<JK>(a.le.join_type);
                 return JoinAlternatives(
-                    a.m, a.le.children[1], a.le.predicate, a.ch[0], a.ch[1],
-                    a.ctx, true, false, true, static_cast<JK>(a.le.join_type),
-                    true, a.le.mark_column, a.le.mark_null_aware, lg);
+                    a.m, a.le.children[1], a.le.predicate, a.ch[0],
+                    k == JK::kMark ? QualifyExistenceInput(a.le.predicate,
+                                                           a.ch[0], a.ch[1])
+                                   : a.ch[1],
+                    a.ctx, true, false, true, k, true, a.le.mark_column,
+                    a.le.mark_null_aware, lg);
               }
               return JoinAlternatives(a.m, a.le.children[1], a.le.predicate,
                                       a.ch[0], a.ch[1], a.ctx, true, false,
@@ -14188,17 +14230,19 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
                                       false, outer_kind(a.le), true, {}, false,
                                       lg);
             case LO::kSemiJoin:
-              return JoinAlternatives(a.m, a.le.children[1], a.le.predicate,
-                                      a.ch[0], a.ch[1], a.ctx, true, false,
-                                      false, JK::kSemi, true, {}, false, lg);
+              return JoinAlternatives(
+                  a.m, a.le.children[1], a.le.predicate, a.ch[0],
+                  QualifyExistenceInput(a.le.predicate, a.ch[0], a.ch[1]),
+                  a.ctx, true, false, false, JK::kSemi, true, {}, false, lg);
             case LO::kAntiJoin: {
               const JK k =
                   a.le.join_type == static_cast<uint8_t>(JK::kNullAwareAnti)
                       ? JK::kNullAwareAnti
                       : JK::kAnti;
-              return JoinAlternatives(a.m, a.le.children[1], a.le.predicate,
-                                      a.ch[0], a.ch[1], a.ctx, true, false,
-                                      false, k, true, {}, false, lg);
+              return JoinAlternatives(
+                  a.m, a.le.children[1], a.le.predicate, a.ch[0],
+                  QualifyExistenceInput(a.le.predicate, a.ch[0], a.ch[1]),
+                  a.ctx, true, false, false, k, true, {}, false, lg);
             }
             default:
               return {};
@@ -14361,14 +14405,17 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
                                         allow_equi);
             }
             case LO::kSemiJoin:
-              return BatchNestedLoopFor(a.le.predicate, a.ch[0], a.ch[1],
-                                        JK::kSemi, false, &a.ctx, &a.m);
+              return BatchNestedLoopFor(
+                  a.le.predicate, a.ch[0],
+                  QualifyExistenceInput(a.le.predicate, a.ch[0], a.ch[1]),
+                  JK::kSemi, false, &a.ctx, &a.m);
             case LO::kAntiJoin:
               if (!a.le.predicate || !*a.le.predicate) {
                 return {};
               }
               return BatchNestedLoopFor(
-                  a.le.predicate, a.ch[0], a.ch[1],
+                  a.le.predicate, a.ch[0],
+                  QualifyExistenceInput(a.le.predicate, a.ch[0], a.ch[1]),
                   a.le.join_type == static_cast<uint8_t>(JK::kNullAwareAnti)
                       ? JK::kNullAwareAnti
                       : JK::kAnti,
