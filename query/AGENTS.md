@@ -243,6 +243,12 @@ parenthesized query or first set operand, whose WITH entries move to the
 enclosing statement. `UnusedCteName` picks a name no relation of the statement
 uses. Tests: `SqlCteViewShadowingTest.*`.
 
+`FoldPipeOperators` extends the current SELECT in place while its output is that
+of its FROM clause, so range variables and repeated column names survive
+`|> JOIN b ... |> SELECT a.v, b.v`; otherwise it wraps it as a derived table.
+A derived table resolves columns by name, so `WrapPipeInput` renames repeated
+names of an explicit SELECT list. Tests: `SqlPipeInputTest.*`.
+
 `derived_plans` is the single description of a planned FROM source: a CTE
 reference, derived table, or sample is planned once and removed from the
 statement, so every route (including `ExecuteUnnestSelect`) must join the plan

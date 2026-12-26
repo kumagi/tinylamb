@@ -1264,4 +1264,144 @@ TEST_F(SqlCteViewShadowingTest, PrivateCtesSurviveLiteralReplay) {
   }
 }
 
+// Pipe operators over inputs whose columns repeat a name.
+class SqlPipeInputTest : public SqlCteViewShadowingTest {
+ protected:
+  void SetUp() override {
+    SqlCteViewShadowingTest::SetUp();
+    if (IsSkipped()) {
+      return;
+    }
+    Query("CREATE TABLE a (id INT64, v INT64)");
+    Query("CREATE TABLE b (id INT64, v INT64)");
+    Query("CREATE TABLE c (id INT64, v INT64)");
+    Query("INSERT INTO a VALUES (1, 999), (2, 5)");
+    Query("INSERT INTO b VALUES (1, 100)");
+    Query("INSERT INTO c VALUES (1, 7)");
+  }
+  const Row joined_{{Value(1), Value(999), Value(1), Value(100)}};
+};
+
+TEST_F(SqlPipeInputTest, JoinKeepsRepeatedColumnNamesApart) {
+  const std::string join = "FROM a |> JOIN b ON a.id = b.id ";
+
+  ExpectOnlyRow(join, joined_);
+  ExpectOnlyRow(join + "|> SELECT *", joined_);
+  ExpectOnlyRow(join + "|> SELECT * |> SELECT *", joined_);
+  ExpectOnlyRow(join + "|> WHERE b.v = 100", joined_);
+  ExpectOnlyRow(join + "|> WHERE a.v > 1 |> WHERE b.v > 1 |> SELECT *",
+                joined_);
+  ExpectOnlyRow(join + "|> LIMIT 1", joined_);
+  ExpectOnlyRow(join + "|> ORDER BY b.v |> LIMIT 1 |> SELECT *", joined_);
+  ExpectOnlyRow(join + "|> SELECT DISTINCT *", joined_);
+  ExpectOnlyRow(join + "|> SELECT a.v, b.v", Row({Value(999), Value(100)}));
+  ExpectOnlyRow(join + "|> ORDER BY b.v |> SELECT a.v - b.v AS v, b.v",
+                Row({Value(899), Value(100)}));
+  ExpectOnlyRow(join + "|> AGGREGATE a.id, SUM(b.v) AS s GROUP BY a.id",
+                Row({Value(1), Value(100)}));
+  ExpectOnlyRow("FROM a JOIN b ON a.id = b.id |> SELECT *", joined_);
+  ExpectOnlyRow("FROM a |> JOIN b USING (id) |> SELECT *",
+                Row({Value(1), Value(999), Value(100)}));
+  ExpectOnlyRow(
+      "WITH b AS (SELECT 1 AS id, 11 AS v) "
+      "FROM a |> JOIN b ON a.id = b.id |> SELECT *",
+      Row({Value(1), Value(999), Value(1), Value(11)}));
+  ExpectOnlyRow(
+      "WITH a AS (SELECT 1 AS id, 11 AS v) "
+      "FROM a |> JOIN b ON a.id = b.id |> SELECT b.v, a.v",
+      Row({Value(100), Value(11)}));
+}
+
+TEST_F(SqlPipeInputTest, JoinsChain) {
+  const Row three(
+      {Value(1), Value(999), Value(1), Value(100), Value(1), Value(7)});
+  const std::string join = "FROM a |> JOIN b ON a.id = b.id ";
+  const std::string join_c = "|> JOIN c ON b.id = c.id ";
+
+  ExpectOnlyRow(join + join_c + "|> SELECT *", three);
+  ExpectOnlyRow(join + "|> WHERE b.v = 100 " + join_c + "|> SELECT *", three);
+  ExpectOnlyRow(join + join_c + "|> WHERE c.v = 7 |> SELECT a.v, b.v, c.v",
+                Row({Value(999), Value(100), Value(7)}));
+  // WHERE filters the left input before an outer join pads it.
+  ExpectRows(
+      "FROM a |> WHERE a.v > 1 |> LEFT JOIN b ON a.id = b.id "
+      "|> SELECT a.v, b.v |> ORDER BY 1",
+      {Row({Value(5), Value()}), Row({Value(999), Value(100)})});
+  ExpectOnlyRow(
+      "FROM a |> WHERE a.v > 100 |> RIGHT JOIN b ON b.id = a.id + 5 "
+      "|> SELECT *",
+      Row({Value(), Value(), Value(1), Value(100)}));
+  // The joined table is not the CTE private to the input.
+  ExpectColumn(
+      "(WITH dim AS (SELECT 2 AS d_sk) SELECT d_sk FROM dim) "
+      "|> JOIN dim AS z ON z.d_sk < 2 |> SELECT z.m",
+      "100");
+  // Unqualified names belong to the input, not to the joined table.
+  ExpectOnlyRow(
+      "FROM a |> WHERE v > 100 |> JOIN b ON a.id = b.id |> SELECT a.v, b.v",
+      Row({Value(999), Value(100)}));
+  ExpectRows("FROM a |> JOIN a USING (id) |> ORDER BY id",
+             {Row({Value(1), Value(999), Value(999)}),
+              Row({Value(2), Value(5), Value(5)})});
+}
+
+TEST_F(SqlPipeInputTest, DerivedInputKeepsRepeatedColumnNamesApart) {
+  const std::string head = "SELECT a.v, b.v FROM a JOIN b ON a.id = b.id ";
+  const Row both({Value(999), Value(100)});
+
+  ExpectOnlyRow(head + "|> SELECT *", both);
+  ExpectOnlyRow(head + "|> WHERE v > 0", both);
+  ExpectOnlyRow(head + "|> LIMIT 1 |> WHERE v > 0 |> ORDER BY 1 |> SELECT *",
+                both);
+  ExpectOnlyRow(head + "|> SELECT DISTINCT *", both);
+  ExpectOnlyRow(head + "|> JOIN c ON c.id = 1 |> SELECT *",
+                Row({Value(999), Value(100), Value(1), Value(7)}));
+  ExpectOnlyRow(
+      "SELECT a.v, b.v, 1 + 1 FROM a JOIN b ON a.id = b.id "
+      "|> WHERE v > 0 |> ORDER BY 1",
+      Row({Value(999), Value(100), Value(2)}));
+}
+
+TEST_F(SqlPipeInputTest, LaterOperatorsSeeTheRowsOfEarlierOnes) {
+  ExpectRows("FROM a |> ORDER BY v DESC |> LIMIT 1 |> WHERE a.v < 10", {});
+  ExpectColumn("FROM a |> LIMIT 5 |> LIMIT 1 |> LIMIT 3", "1");
+  ExpectColumn("FROM a |> ORDER BY a.v |> SELECT -a.v AS v", "-5,-999");
+  ExpectColumn("FROM a |> AS t |> WHERE t.v > 10 |> SELECT t.v", "999");
+  ExpectColumn("FROM a |> SELECT id + 1 AS id |> WHERE id > 2", "3");
+}
+
+TEST_F(SqlPipeInputTest, SetOperationsAcceptAnyInput) {
+  const Row two({Value(2), Value(200)});
+  const std::string op = " |> UNION ALL (SELECT 2 AS id, 200 AS v)";
+  const Row dim({Value(1), Value(100)});
+
+  ExpectRows("FROM over_dim" + op, {dim, two});
+  ExpectRows("FROM over_view" + op, {dim, two});
+  ExpectRows("SELECT * FROM over_dim" + op, {dim, two});
+  ExpectRows("FROM over_dim AS w" + op, {dim, two});
+  ExpectRows("FROM (SELECT d_sk, m FROM dim)" + op, {dim, two});
+  ExpectRows("FROM b" + op, {dim, two});
+  ExpectRows("FROM over_dim |> WHERE m > 0" + op + " |> WHERE d_sk = 2", {two});
+  ExpectRows("FROM a |> ORDER BY id |> LIMIT 1" + op,
+             {Row({Value(1), Value(999)}), two});
+  ExpectRows(
+      "WITH dim AS (SELECT 5 AS d_sk, 6 AS m) "
+      "FROM over_dim |> UNION ALL (SELECT * FROM dim)",
+      {dim, Row({Value(5), Value(6)})});
+  ExpectRows(
+      "WITH over_dim AS (SELECT 5 AS d_sk, 6 AS m) "
+      "FROM over_dim |> UNION ALL (SELECT * FROM dim)",
+      {Row({Value(5), Value(6)}), dim});
+  ExpectRows("FROM a |> JOIN b ON a.id = b.id |> UNION ALL (SELECT 1, 2, 3, 4)",
+             {joined_, Row({Value(1), Value(2), Value(3), Value(4)})});
+  ExpectRows("FROM a |> EXCEPT DISTINCT (SELECT 2, 5)",
+             {Row({Value(1), Value(999)})});
+  ExpectRows("FROM a |> INTERSECT DISTINCT (SELECT 2, 5)",
+             {Row({Value(2), Value(5)})});
+  ExpectRows(
+      "FROM a |> UNION ALL (FROM b) |> UNION ALL (FROM c) "
+      "|> AGGREGATE COUNT(*), SUM(v)",
+      {Row({Value(4), Value(1111)})});
+}
+
 }  // namespace tinylamb
