@@ -64,7 +64,7 @@ after clearing null-supplying columns via `Column::Projected`.
   `ProbeInlineInt64Batch` (`de2b050f`), which also works under LLVM-OFF;
   `JitProbe(kBytes)` and `CompileCallTile`/`RunCallTile` were deleted in
   Phase 0). Since Wave 3 W3-B the canonical join probe/build is `JitHtProbeStage`
-  (`EmitLoopRegion<W>` lowering of `StageProgram::BuildHtProbe` / `kHtInsertBuild`
+  (`EmitRegion` lowering of `StageProgram::BuildHtProbe` / `kHtInsertBuild`
   across `FlatAoS16`, `DirectArray`, `Bitset`, `Singleton`, `Swiss16`, L15
   first-hit expand, and star-join `u16[]` ROF steps), with `ProbeFlatAoS16Batch`
   / `ProbeFlatAoS16PairsTierC0` kept as its Tier C0 reference. Encoded-domain
@@ -93,6 +93,34 @@ after clearing null-supplying columns via `Column::Projected`.
   `JitBranchlessProgram` / `BranchlessCache` / `TINYLAMB_DISABLE_FAST_COMPOSE`
   are already retired, and `JitBatchKernel` in `jit_batch.hpp` is a thin C++
   control loop with no LLVM codegen.
+  - **`EmitRegion` walker (P1-1)**: `CodegenBuilder::EmitRegion(width, …, stage,
+    op_begin, op_end, …, RegionHooks)` emits one `[op_begin, op_end)` slice of a
+    `StageProgram` as a loop of `width`-lane groups; `EmitRegionOp` is its only
+    (exhaustive) op switch, and an emitter supplies physical access through
+    `RegionHooks` (`read`/`filter`/`project`/`hash`/`ht_probe`/`agg_update`/
+    `out_store`/`barrier`). Every loop goes through `EmitLoopRegion(width, …)`,
+    `EmitTiledLoopRegion` (tiles of a planned region) or
+    `EmitWord64LoopRegion` (one NULL word per step) — never hand-write a loop or
+    a separate scalar tail: call the same body with `width == 1`. Lane helpers
+    take their integer, mask, and constant types from the operands (`LaneC`,
+    `LaneB`, `LaneTy`, `EmitUnarySsa`, `EmitBinarySsa`, `EmitNumericBuiltin`,
+    `InViewIr`), so scalar `evaluate` and SIMD `eval_vec` share one definition
+    of SQL semantics. Also shared: `EmitLaneLoad` / `EmitLaneNulls` (bitmap bits
+    of a lane group), `EmitAppendRows` / `EmitAppendPair` (compaction),
+    `EmitFastLanesCodes` / `EmitFrameLanes` (codecs), `DisjointTags` /
+    `TagDisjointMemOps` (the only builder of `!alias.scope` domains),
+    `OpenDescFn` + `DescField(&Desc::member)` (descriptor kernels; no
+    hand-written offsets), `AggRecordIr` / `AggColumnsIr` (grouped aggregation),
+    and `SortKeySink` / `EmitSortKey` (sort keys). A row-invariant filter must
+    branch around its loop instead of masking it: LLVM unswitches the mask into
+    an empty counted loop, which the G5 gate reports as `dead_loops`.
+  - **L5a tiles**: `PlanStageRegions` sizes each region from the row width of
+    its own frames (distinct input columns plus output roots;
+    `StagePlanOptions::bytes_per_row` overrides) against half of L2, or half of
+    L1 for vertically sliced multi-root projections. Every multi-pass nest runs
+    in those tiles: L19 slices, the Cut-2 filter/compact/gather pair, and the
+    conjunct chain of `EmitEncodedStage` (`es.tile`). A single fused pass is not
+    tiled.
   - **Tiered `M5` pipeline & compiler pool**: `TINYLAMB_JIT_TIER=a|b|d|ast`
     overrides (`a|b|d` are part of all JIT cache keys; `ast` disables stage
     evaluation via `StageEvalEnabled()` in `scalar_utils.cpp` and sets
@@ -181,7 +209,12 @@ after clearing null-supplying columns via `Column::Projected`.
   `FactStrength` (`null_strength`/`error_strength`/`range_strength`, never
   laundering `kGuarded` into `kProven`); new passes must follow `U4a` (direct
   IR rewrite or exhaustively consumed fields — no advisory 0-reader `*Hint`
-  side tables, enforced by `scripts/check_wiring.py`). `lamb_scalar.hpp` stores
+  side tables, enforced by `scripts/check_wiring.py`). E16
+  (`HoistAcrossSiblingMasks`, `StageOptStats::masks_hoisted`) keeps one copy of
+  an expression repeated under sibling `CASE`/`OR` arm masks: a total expression
+  moves to the arms' lowest common ancestor, a fallible one only when the arms
+  exactly cover that ancestor, so no row evaluates (or fails) an expression it
+  did not evaluate before. `lamb_scalar.hpp` stores
   a topologically ordered, non-postorder explicit-mask SSA DAG (`kMask`
   dominance tree in `masks`, 3-operand side table `extra_operands`, static
   `kImm` in `imm_words`, query-bound `kFrameSlot(slot, eq_group)` for E8
