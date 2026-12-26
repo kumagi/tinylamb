@@ -25667,4 +25667,65 @@ TEST(JitTest, E16SlotEqHoistsAndGuardsReboundLiterals) {
   EXPECT_EQ(kern->RunReduceStage(args), UINT64_MAX);
 }
 
+TEST(JitTest, UniformLazySumDoubleLoopAtomicity) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  const ScopedEnvVar sync("TINYLAMB_JIT_SYNC", "1");
+  constexpr size_t kAggs = 6;
+  std::array<JitGroupAggSpec, kAggs> specs{};
+  for (auto& s : specs) {
+    s.kind = JitStageAggKind::kSumDouble;
+    s.meta_kind_byte = 3;
+    s.nullable = true;
+    s.logical = true;
+    s.lazy_exact_f64 = true;
+  }
+  const auto kernel = JitInt64Kernels::CompileGroupedAggStage(specs);
+  ASSERT_TRUE(kernel);
+  const auto& layout = kernel->AggLayout();
+  AggStateBuf state(layout, 2);
+
+  constexpr size_t kRows = 3;
+  std::array<std::array<int64_t, kRows>, kAggs> cols{};
+  std::array<uint64_t, kAggs> nbs{};
+  std::array<const int64_t*, kAggs> vp{};
+  std::array<const uint64_t*, kAggs> np{};
+  for (size_t a = 0; a < kAggs; ++a) {
+    cols[a][0] = std::bit_cast<int64_t>(a == 0 ? -0.0 : static_cast<double>(a));
+    cols[a][1] = std::bit_cast<int64_t>(999.0);
+    cols[a][2] = std::bit_cast<int64_t>(a == kAggs - 1 ? 1e-30 : 100.0);
+    nbs[a] = uint64_t{1} << 1;  // Row 1 is all NULL.
+    vp[a] = cols[a].data();
+    np[a] = &nbs[a];
+  }
+  const uint32_t gids0[] = {0, 0, 0};
+
+  // Row 0 commits (preserving -0.0 on agg 0); row 1 is all NULL and skipped;
+  // row 2 fails TwoSum on agg 5 (5.0 + 1e-30) and must leave aggs 0..4 intact.
+  EXPECT_EQ(
+      RunGroupAgg(kernel, gids0, kRows, vp.data(), np.data(), state.data()),
+      2U);
+
+  EXPECT_EQ(state.Value(0, 0), std::bit_cast<int64_t>(-0.0));
+  for (size_t a = 1; a < kAggs; ++a) {
+    EXPECT_EQ(std::bit_cast<double>(state.Value(0, a)), static_cast<double>(a));
+  }
+
+  // Group 1 with agg 5 already promoted to ExactF64Sum must bail at row 0
+  // without mutating aggs 0..4.
+  uint8_t* rec1 = state.data() + layout.record_bytes;
+  uint64_t hdr1 = uint64_t{1} << layout.fields[kAggs - 1].exact_bit;
+  std::memcpy(rec1, &hdr1, sizeof(hdr1));
+  const uint32_t gids1[] = {1};
+
+  EXPECT_EQ(RunGroupAgg(kernel, gids1, 1, vp.data(), np.data(), state.data()),
+            0U);
+
+  uint64_t hdr1_after = 0;
+  std::memcpy(&hdr1_after, rec1, sizeof(hdr1_after));
+  EXPECT_EQ(hdr1_after, hdr1);
+  for (size_t a = 0; a < kAggs; ++a) {
+    EXPECT_EQ(state.Value(1, a), 0);
+  }
+}
+
 }  // namespace tinylamb
