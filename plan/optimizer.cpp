@@ -3461,6 +3461,7 @@ struct DphypCeContext {
   std::shared_ptr<JoinCeCache> ce_cache;
   bool want_lp{true};
   bool has_samples{false};
+  bool is_pure_inner{true};
 };
 
 join_order::JoinCardinalityFn BuildDphypCardinalityCallback(
@@ -3468,16 +3469,21 @@ join_order::JoinCardinalityFn BuildDphypCardinalityCallback(
     const std::vector<cascades::ConjunctInfo>& conjs,
     const cascades::RuleContext& rctx, bool has_samples,
     bool allow_shared_ce_cache = true, bool shared_ce_preprimed = false,
-    const std::vector<NonInnerCeJoin>* non_inner_joins = nullptr) {
+    const std::vector<NonInnerCeJoin>* non_inner_joins = nullptr,
+    bool is_pure_inner = true) {
   auto ctx = std::make_shared<DphypCeContext>();
   ctx->cardinality_oracle = rctx.cardinality_oracle;
   ctx->ce_feedback = rctx.ce_feedback;
   ctx->has_samples = has_samples;
-  ctx->want_lp = !platform::EnvTruthy("TINYLAMB_DISABLE_LPBOUND");
-  const bool want_fb = ctx->ce_feedback != nullptr && !has_samples &&
+  ctx->is_pure_inner = is_pure_inner;
+  ctx->want_lp =
+      is_pure_inner && !platform::EnvTruthy("TINYLAMB_DISABLE_LPBOUND");
+  const bool want_fb = is_pure_inner && ctx->ce_feedback != nullptr &&
+                       !has_samples &&
                        !static_cast<bool>(ctx->cardinality_oracle);
-  if (!has_samples && !static_cast<bool>(ctx->cardinality_oracle) &&
-      from_rels.size() >= 2 && from_rels.size() <= stats::kMaxLpQueryRels) {
+  if (is_pure_inner && !has_samples &&
+      !static_cast<bool>(ctx->cardinality_oracle) && from_rels.size() >= 2 &&
+      from_rels.size() <= stats::kMaxLpQueryRels) {
     if (shared_ce_preprimed && allow_shared_ce_cache &&
         rctx.ce_cache != nullptr) {
       ctx->ce_cache = rctx.ce_cache;
@@ -3748,18 +3754,45 @@ join_order::JoinCardinalityFn BuildDphypCardinalityCallback(
     };
     const StrSet empty_opaque;
     for (const NonInnerCeJoin& nj : *non_inner_joins) {
-      if (!rd::OneOf(nj.kind, JoinKind::kLeftOuter, JoinKind::kSemi,
-                     JoinKind::kAnti)) {
+      if (!rd::OneOf(nj.kind, JoinKind::kLeftOuter, JoinKind::kRightOuter,
+                     JoinKind::kSemi, JoinKind::kAnti)) {
         continue;
       }
-      const plan_ir::RelBitSet lb = rels_to_bits(nj.lhs_rels);
-      const plan_ir::RelBitSet rb = rels_to_bits(nj.rhs_rels);
+      JoinKind canon_kind = nj.kind;
+      plan_ir::RelBitSet lb = rels_to_bits(nj.lhs_rels);
+      plan_ir::RelBitSet rb = rels_to_bits(nj.rhs_rels);
       if (lb.Empty() || rb.Empty()) {
         continue;
       }
+      // Canonicalize A RIGHT OUTER JOIN B into B LEFT OUTER JOIN A to match
+      // `GenerateCdc`. Direct `kRightOuter` lookups swap back on query.
+      if (canon_kind == JoinKind::kRightOuter) {
+        canon_kind = JoinKind::kLeftOuter;
+        std::swap(lb, rb);
+      }
       Strs both_rels = nj.lhs_rels;
       both_rels.insert(both_rels.end(), nj.rhs_rels.begin(), nj.rhs_rels.end());
-      std::vector<double> eq_sels;
+      std::unordered_map<Str, size_t> edge_col_ids;
+      std::vector<size_t> edge_dsu;
+      const auto edge_get_col = [&](const Str& rel, const Str& name) -> size_t {
+        Str key = rel;
+        key.push_back('\0');
+        key.append(name);
+        const auto [it, ins] =
+            edge_col_ids.emplace(std::move(key), edge_dsu.size());
+        if (ins) {
+          edge_dsu.push_back(it->second);
+        }
+        return it->second;
+      };
+      const auto edge_dsu_find = [&](size_t x) -> size_t {
+        while (edge_dsu[x] != x) {
+          edge_dsu[x] = edge_dsu[edge_dsu[x]];
+          x = edge_dsu[x];
+        }
+        return x;
+      };
+      std::vector<std::pair<size_t, double>> edge_eqs;
       double non_eq_sel = 1.0;
       bool edge_meas = false;
       plan_ir::RelBitSet pred_bits;
@@ -3781,6 +3814,7 @@ join_order::JoinCardinalityFn BuildDphypCardinalityCallback(
             const auto s1 = resolve_side(ColOf(BinOf(part).Left()), both_rels);
             const auto s2 = resolve_side(ColOf(BinOf(part).Right()), both_rels);
             double psel = 0.1;
+            size_t ec_node = std::numeric_limits<size_t>::max();
             if (s1 && s2) {
               if (s1->measured || s2->measured) {
                 const double d1 = (s1->measured && s1->ndv > 0.0)
@@ -3804,8 +3838,20 @@ join_order::JoinCardinalityFn BuildDphypCardinalityCallback(
                     1.0 / std::sqrt(std::min(s1->base_r, s2->base_r)), 1e-6,
                     0.25);
               }
+              if (s1->meta->Type() == s2->meta->Type() &&
+                  s1->meta->IsUnsigned() == s2->meta->IsUnsigned() &&
+                  s1->meta->GetCollation() == s2->meta->GetCollation()) {
+                const size_t a =
+                    edge_dsu_find(edge_get_col(s1->rel, s1->meta->Name().name));
+                const size_t b =
+                    edge_dsu_find(edge_get_col(s2->rel, s2->meta->Name().name));
+                if (a != b) {
+                  edge_dsu[b] = a;
+                }
+                ec_node = a;
+              }
             }
-            eq_sels.push_back(psel);
+            edge_eqs.emplace_back(ec_node, psel);
           } else if (IsBin(part, BO::kEquals)) {
             non_eq_sel *= 0.1;
           } else {
@@ -3814,11 +3860,27 @@ join_order::JoinCardinalityFn BuildDphypCardinalityCallback(
         }
       }
       if (!pred_bits.Empty() && edge_meas) {
+        std::vector<double> eq_sels;
+        eq_sels.reserve(edge_eqs.size());
+        std::vector<std::pair<size_t, size_t>> seen_edge_ec;
+        for (const auto& [ec_node, psel] : edge_eqs) {
+          if (ec_node != std::numeric_limits<size_t>::max()) {
+            const size_t root = edge_dsu_find(ec_node);
+            const auto it = rg::find_if(
+                seen_edge_ec, [&](const auto& kv) { return kv.first == root; });
+            if (it != seen_edge_ec.end()) {
+              eq_sels[it->second] = std::min(eq_sels[it->second], psel);
+              continue;
+            }
+            seen_edge_ec.emplace_back(root, eq_sels.size());
+          }
+          eq_sels.push_back(psel);
+        }
         const double esel = std::clamp(
             cascades::EstimateEquijoinSelectivity(eq_sels) * non_eq_sel, 0.0,
             1.0);
         ctx->non_inner_edges.push_back(DphypNonInnerEdge{
-            .kind = nj.kind,
+            .kind = canon_kind,
             .lhs_scope = lb,
             .rhs_scope = rb,
             .pred_bits = std::move(pred_bits),
@@ -3868,8 +3930,8 @@ join_order::JoinCardinalityFn BuildDphypCardinalityCallback(
           ov && std::isfinite(*ov) && *ov >= 0.0) {
         return *ov;
       }
-    } else if (all_known && ctx->ce_feedback != nullptr && !ctx->has_samples &&
-               in.kind == JoinKind::kInner &&
+    } else if (all_known && ctx->is_pure_inner && ctx->ce_feedback != nullptr &&
+               !ctx->has_samples && in.kind == JoinKind::kInner &&
                (ctx->ce_feedback->Size() > 0 ||
                 ctx->ce_feedback->TemplateSize() > 0)) {
       std::vector<feedback::RelationInstance> instances;
@@ -3909,7 +3971,10 @@ join_order::JoinCardinalityFn BuildDphypCardinalityCallback(
     }
 
     double sel = std::clamp(in.combined_selectivity, 0.0, 1.0);
-    if (all_known && in.kind == JoinKind::kInner) {
+    const bool is_mixed_cross = !ctx->is_pure_inner &&
+                                in.edge_indices.empty() &&
+                                in.combined_selectivity >= 1.0;
+    if (all_known && in.kind == JoinKind::kInner && !is_mixed_cross) {
       bool any_meas = false;
       std::vector<double> eq_sels;
       std::vector<std::pair<int32_t, size_t>> seen_ec;
@@ -3941,17 +4006,21 @@ join_order::JoinCardinalityFn BuildDphypCardinalityCallback(
             1.0);
       }
     } else if (all_known && !ctx->non_inner_edges.empty() &&
-               rd::OneOf(in.kind, JoinKind::kLeftOuter, JoinKind::kSemi,
-                         JoinKind::kAnti)) {
+               rd::OneOf(in.kind, JoinKind::kLeftOuter, JoinKind::kRightOuter,
+                         JoinKind::kSemi, JoinKind::kAnti)) {
+      const bool is_right = in.kind == JoinKind::kRightOuter;
+      const JoinKind match_kind = is_right ? JoinKind::kLeftOuter : in.kind;
+      const plan_ir::RelBitSet& match_l = is_right ? in.rhs_rels : in.lhs_rels;
+      const plan_ir::RelBitSet& match_r = is_right ? in.lhs_rels : in.rhs_rels;
       bool matched = false;
       double prod = 1.0;
       for (const DphypNonInnerEdge& ne : ctx->non_inner_edges) {
-        if (ne.kind == in.kind && ne.has_measured &&
+        if (ne.kind == match_kind && ne.has_measured &&
             ne.pred_bits.IsSubsetOf(all) &&
             ne.pred_bits.Intersects(in.lhs_rels) &&
             ne.pred_bits.Intersects(in.rhs_rels) &&
-            ne.lhs_scope.Intersects(in.lhs_rels) &&
-            ne.rhs_scope.Intersects(in.rhs_rels)) {
+            ne.lhs_scope.Intersects(match_l) &&
+            ne.rhs_scope.Intersects(match_r)) {
           prod *= ne.sel;
           matched = true;
         }
@@ -5839,6 +5908,233 @@ void CollectLogicalTreePureInnerBlocks(
 
   WalkRes top = walk(walk, root);
   emit_if_block(top);
+}
+
+void InstallDphypJoinCardinalityCallback(
+    cascades::Memo& memo, const normalize::LogicalNode& root,
+    const Strs& base_rels, const StrSet& base_rel_set,
+    const StrSet& sampled_rels,
+    const std::vector<LogicalPureInnerBlock>& pure_inner_blocks,
+    const cascades::RuleContext& rctx, bool has_samples) {
+  std::vector<NonInnerCeJoin> non_inner_ce_joins;
+  std::vector<cascades::ConjunctInfo> mixed_inner_conjs;
+  bool has_uncovered_inner = false;
+  if (base_rels.size() >= 2) {
+    std::unordered_map<Str, size_t> leaf_counts;
+    auto count_leaves = [&](auto& self,
+                            const normalize::LogicalNode& n) -> void {
+      const Op op = n.expr.operation;
+      if ((op == Op::kScan || op == Op::kValues || op == Op::kDummyScan ||
+           op == Op::kRecursiveCte || op == Op::kDerivedPlan ||
+           op == Op::kVectorSearch ||
+           (op == Op::kCteConsumer && n.kids.empty())) &&
+          n.relations.size() == 1) {
+        ++leaf_counts[n.relations[0]];
+      }
+      for (const auto& kid : n.kids) {
+        if (kid != nullptr) {
+          self(self, *kid);
+        }
+      }
+    };
+    count_leaves(count_leaves, root);
+
+    std::vector<StrSet> pure_sets;
+    pure_sets.reserve(pure_inner_blocks.size());
+    for (const LogicalPureInnerBlock& blk : pure_inner_blocks) {
+      pure_sets.emplace_back(blk.rels.begin(), blk.rels.end());
+    }
+    const auto covered_by_pure = [&](const StrSet& rs) {
+      return rg::any_of(pure_sets, [&](const StrSet& ps) {
+        return rg::all_of(rs, [&](const Str& r) { return ps.contains(r); });
+      });
+    };
+    const StrSet empty_opaque;
+    StrSet seen_inner_conjs;
+
+    auto collect_edges = [&](auto& self, const normalize::LogicalNode& n,
+                             bool in_apply, bool in_branch_local) -> void {
+      if (n.sample_barrier) {
+        return;
+      }
+      const bool bl = in_branch_local || n.branch_local;
+      const Op op = n.expr.operation;
+      const bool next_apply = in_apply || op == Op::kApply;
+      if (n.kids.size() == 2 && n.kids[0] && n.kids[1] && n.expr.predicate &&
+          *n.expr.predicate) {
+        Opt<JoinKind> jk;
+        if (op == Op::kOuterJoin && n.expr.join_type == 0) {
+          jk = JoinKind::kLeftOuter;
+        } else if (op == Op::kOuterJoin && n.expr.join_type == 1) {
+          jk = JoinKind::kRightOuter;
+        } else if (op == Op::kSemiJoin) {
+          jk = JoinKind::kSemi;
+        } else if (op == Op::kAntiJoin) {
+          jk = JoinKind::kAnti;
+        }
+        if (jk.has_value()) {
+          Strs lr;
+          Strs rr;
+          for (const Str& r : n.kids[0]->relations) {
+            if (base_rel_set.contains(r)) {
+              lr.push_back(r);
+            }
+          }
+          for (const Str& r : n.kids[1]->relations) {
+            if (base_rel_set.contains(r)) {
+              rr.push_back(r);
+            }
+          }
+          if (!lr.empty() && !rr.empty()) {
+            non_inner_ce_joins.push_back(NonInnerCeJoin{
+                .kind = *jk,
+                .lhs_rels = std::move(lr),
+                .rhs_rels = std::move(rr),
+                .conjs = SplitConjuncts(*n.expr.predicate),
+            });
+          }
+        } else if (op == Op::kJoin && n.expr.join_type == 0 && !bl &&
+                   !in_apply) {
+          const StrSet lset(n.kids[0]->relations.begin(),
+                            n.kids[0]->relations.end());
+          const StrSet rset(n.kids[1]->relations.begin(),
+                            n.kids[1]->relations.end());
+          for (const Expr& part : SplitConjuncts(*n.expr.predicate)) {
+            if (!part || (IsConst(part) && ValOf(part).Truthy()) ||
+                ExpressionContainsQuery(part)) {
+              continue;
+            }
+            StrSet crels;
+            if (!ConjunctRels(part, rctx.tables, empty_opaque, &crels) ||
+                crels.size() < 2) {
+              continue;
+            }
+            const bool valid_single = rg::all_of(crels, [&](const Str& r) {
+              const auto cit = leaf_counts.find(r);
+              return base_rel_set.contains(r) && !sampled_rels.contains(r) &&
+                     cit != leaf_counts.end() && cit->second == 1 &&
+                     memo.ContainsRelation({r});
+            });
+            const bool crosses =
+                rg::any_of(crels,
+                           [&](const Str& r) { return lset.contains(r); }) &&
+                rg::any_of(crels,
+                           [&](const Str& r) { return rset.contains(r); });
+            if (!valid_single || !crosses) {
+              continue;
+            }
+            if (!covered_by_pure(crels)) {
+              has_uncovered_inner = true;
+            }
+            if (seen_inner_conjs.insert(rd::ExpressionIdentity(part)).second) {
+              Strs rvec(crels.begin(), crels.end());
+              rg::sort(rvec);
+              mixed_inner_conjs.push_back({part, std::move(rvec)});
+            }
+          }
+        }
+      }
+      for (const auto& kid : n.kids) {
+        if (kid != nullptr) {
+          self(self, *kid, next_apply, bl);
+        }
+      }
+    };
+    collect_edges(collect_edges, root, /*in_apply=*/false,
+                  /*in_branch_local=*/false);
+  }
+  const bool need_mixed = !non_inner_ce_joins.empty() || has_uncovered_inner;
+  if (pure_inner_blocks.empty() && !need_mixed) {
+    return;
+  }
+  bool use_shared_ce_cache = true;
+  bool shared_ce_preprimed = false;
+  if (pure_inner_blocks.size() >= 2 && !has_samples &&
+      !static_cast<bool>(rctx.cardinality_oracle) && rctx.ce_cache != nullptr) {
+    Strs union_rels;
+    StrSet union_seen;
+    Exprs union_conjs;
+    bool disjoint_blocks = true;
+    for (const LogicalPureInnerBlock& blk : pure_inner_blocks) {
+      for (const Str& r : blk.rels) {
+        if (!union_seen.insert(r).second) {
+          disjoint_blocks = false;
+          break;
+        }
+        union_rels.push_back(r);
+      }
+      if (!disjoint_blocks) {
+        break;
+      }
+      for (const auto& ci : blk.conjs) {
+        if (ci.conjunct) {
+          union_conjs.push_back(ci.conjunct);
+        }
+      }
+    }
+    if (disjoint_blocks && union_rels.size() >= 2 &&
+        union_rels.size() <= stats::kMaxLpQueryRels) {
+      const bool want_lp = !platform::EnvTruthy("TINYLAMB_DISABLE_LPBOUND");
+      shared_ce_preprimed = PrimeJoinCeCache(*rctx.ce_cache, memo, union_rels,
+                                             union_conjs, rctx, want_lp);
+      use_shared_ce_cache = shared_ce_preprimed;
+    } else {
+      use_shared_ce_cache = false;
+    }
+  }
+  struct ScopedBlockCb {
+    plan_ir::RelBitSet bits;
+    join_order::JoinCardinalityFn fn;
+  };
+  auto scoped_cbs = std::make_shared<std::vector<ScopedBlockCb>>();
+  scoped_cbs->reserve(pure_inner_blocks.size());
+  for (const LogicalPureInnerBlock& blk : pure_inner_blocks) {
+    if (auto cb = BuildDphypCardinalityCallback(
+            memo, blk.rels, blk.conjs, rctx, has_samples, use_shared_ce_cache,
+            shared_ce_preprimed)) {
+      scoped_cbs->push_back(ScopedBlockCb{
+          .bits = memo.RelBits(blk.rels),
+          .fn = std::move(cb),
+      });
+    }
+  }
+  join_order::JoinCardinalityFn mixed_cb;
+  if (need_mixed) {
+    const std::vector<cascades::ConjunctInfo> empty_inner;
+    mixed_cb = BuildDphypCardinalityCallback(
+        memo, base_rels, has_uncovered_inner ? mixed_inner_conjs : empty_inner,
+        rctx, has_samples, /*allow_shared_ce_cache=*/false,
+        /*shared_ce_preprimed=*/false, &non_inner_ce_joins,
+        /*is_pure_inner=*/false);
+  }
+  if (!scoped_cbs->empty() || mixed_cb) {
+    memo.SetJoinCardinalityCallback(
+        [scoped_cbs = std::move(scoped_cbs), mixed_cb = std::move(mixed_cb)](
+            const join_order::JoinCardinalityInput& in) -> double {
+          const plan_ir::RelBitSet all = in.lhs_rels.Union(in.rhs_rels);
+          if (in.kind == JoinKind::kInner) {
+            for (const ScopedBlockCb& blk : *scoped_cbs) {
+              if (all.IsSubsetOf(blk.bits)) {
+                return blk.fn(in);
+              }
+            }
+            if (mixed_cb) {
+              return mixed_cb(in);
+            }
+          } else if (mixed_cb && rd::OneOf(in.kind, JoinKind::kLeftOuter,
+                                           JoinKind::kRightOuter,
+                                           JoinKind::kSemi, JoinKind::kAnti)) {
+            return mixed_cb(in);
+          }
+          const double sel =
+              join_order::detail::SanitizeSelectivity(in.combined_selectivity);
+          const double log_l = join_order::detail::SafeLog(in.lhs_rows);
+          const double log_r = join_order::detail::SafeLog(in.rhs_rows);
+          return std::max(1.0, join_order::detail::SafeExp(
+                                   join_order::detail::EstimateJoinLogRows(
+                                       log_l, log_r, std::log(sel), in.kind)));
+        });
+  }
 }
 
 void BuildLogicalScanProjections(const normalize::LogicalNode& root,
@@ -8327,11 +8623,11 @@ StatusOr<LogicalOptimizeResult> Optimizer::OptimizeLogical(
   }
 
   std::vector<LogicalPureInnerBlock> pure_inner_blocks;
+  StrSet sampled_rels;
+  for (const auto& [rel, _] : query.samples) {
+    sampled_rels.insert(rel);
+  }
   if (base_rels.size() >= 2) {
-    StrSet sampled_rels;
-    for (const auto& [rel, _] : query.samples) {
-      sampled_rels.insert(rel);
-    }
     CollectLogicalTreePureInnerBlocks(
         *query.tree.root, memo, rctx.tables, base_rel_set, sampled_rels,
         query.tree.allow_strengthen_base_scans, &pure_inner_blocks);
@@ -8414,141 +8710,10 @@ StatusOr<LogicalOptimizeResult> Optimizer::OptimizeLogical(
   // Prime the shared JoinCeCache and wire scoped DPhyp cardinality callbacks
   // AFTER ImportLogicalTreeIntoMemo so every base relation group and its
   // scan_filter already exist in `memo`.
-  std::vector<NonInnerCeJoin> non_inner_ce_joins;
-  if (base_rels.size() >= 2 && query.tree.root != nullptr) {
-    auto collect_non_inner = [&](auto& self,
-                                 const normalize::LogicalNode& n) -> void {
-      if (n.sample_barrier) {
-        return;
-      }
-      const Op op = n.expr.operation;
-      if (n.kids.size() == 2 && n.kids[0] && n.kids[1] && n.expr.predicate &&
-          *n.expr.predicate) {
-        Opt<JoinKind> jk;
-        if (op == Op::kOuterJoin && n.expr.join_type == 0) {
-          jk = JoinKind::kLeftOuter;
-        } else if (op == Op::kSemiJoin) {
-          jk = JoinKind::kSemi;
-        } else if (op == Op::kAntiJoin) {
-          jk = JoinKind::kAnti;
-        }
-        if (jk.has_value()) {
-          Strs lr, rr;
-          for (const Str& r : n.kids[0]->relations) {
-            if (base_rel_set.contains(r)) {
-              lr.push_back(r);
-            }
-          }
-          for (const Str& r : n.kids[1]->relations) {
-            if (base_rel_set.contains(r)) {
-              rr.push_back(r);
-            }
-          }
-          if (!lr.empty() && !rr.empty()) {
-            non_inner_ce_joins.push_back(NonInnerCeJoin{
-                .kind = *jk,
-                .lhs_rels = std::move(lr),
-                .rhs_rels = std::move(rr),
-                .conjs = SplitConjuncts(*n.expr.predicate),
-            });
-          }
-        }
-      }
-      for (const auto& kid : n.kids) {
-        if (kid != nullptr) {
-          self(self, *kid);
-        }
-      }
-    };
-    collect_non_inner(collect_non_inner, *query.tree.root);
-  }
-  if (!pure_inner_blocks.empty() || !non_inner_ce_joins.empty()) {
-    bool use_shared_ce_cache = true;
-    bool shared_ce_preprimed = false;
-    if (pure_inner_blocks.size() >= 2 && !has_samples &&
-        !static_cast<bool>(rctx.cardinality_oracle) &&
-        rctx.ce_cache != nullptr) {
-      Strs union_rels;
-      StrSet union_seen;
-      Exprs union_conjs;
-      bool disjoint_blocks = true;
-      for (const LogicalPureInnerBlock& blk : pure_inner_blocks) {
-        for (const Str& r : blk.rels) {
-          if (!union_seen.insert(r).second) {
-            disjoint_blocks = false;
-            break;
-          }
-          union_rels.push_back(r);
-        }
-        if (!disjoint_blocks) {
-          break;
-        }
-        for (const auto& ci : blk.conjs) {
-          if (ci.conjunct) {
-            union_conjs.push_back(ci.conjunct);
-          }
-        }
-      }
-      if (disjoint_blocks && union_rels.size() >= 2 &&
-          union_rels.size() <= stats::kMaxLpQueryRels) {
-        const bool want_lp = !platform::EnvTruthy("TINYLAMB_DISABLE_LPBOUND");
-        shared_ce_preprimed = PrimeJoinCeCache(*rctx.ce_cache, memo, union_rels,
-                                               union_conjs, rctx, want_lp);
-        use_shared_ce_cache = shared_ce_preprimed;
-      } else {
-        use_shared_ce_cache = false;
-      }
-    }
-    struct ScopedBlockCb {
-      plan_ir::RelBitSet bits;
-      join_order::JoinCardinalityFn fn;
-    };
-    auto scoped_cbs = std::make_shared<std::vector<ScopedBlockCb>>();
-    scoped_cbs->reserve(pure_inner_blocks.size());
-    for (const LogicalPureInnerBlock& blk : pure_inner_blocks) {
-      if (auto cb = BuildDphypCardinalityCallback(
-              memo, blk.rels, blk.conjs, rctx, has_samples, use_shared_ce_cache,
-              shared_ce_preprimed)) {
-        scoped_cbs->push_back(ScopedBlockCb{
-            .bits = memo.RelBits(blk.rels),
-            .fn = std::move(cb),
-        });
-      }
-    }
-    join_order::JoinCardinalityFn non_inner_cb;
-    if (!non_inner_ce_joins.empty()) {
-      non_inner_cb = BuildDphypCardinalityCallback(
-          memo, base_rels, {}, rctx, has_samples,
-          /*allow_shared_ce_cache=*/false, /*shared_ce_preprimed=*/false,
-          &non_inner_ce_joins);
-    }
-    if (!scoped_cbs->empty() || non_inner_cb) {
-      memo.SetJoinCardinalityCallback(
-          [scoped_cbs = std::move(scoped_cbs),
-           non_inner_cb = std::move(non_inner_cb)](
-              const join_order::JoinCardinalityInput& in) -> double {
-            const plan_ir::RelBitSet all = in.lhs_rels.Union(in.rhs_rels);
-            if (in.kind == JoinKind::kInner) {
-              for (const ScopedBlockCb& blk : *scoped_cbs) {
-                if (all.IsSubsetOf(blk.bits)) {
-                  return blk.fn(in);
-                }
-              }
-            } else if (non_inner_cb &&
-                       rd::OneOf(in.kind, JoinKind::kLeftOuter, JoinKind::kSemi,
-                                 JoinKind::kAnti)) {
-              return non_inner_cb(in);
-            }
-            const double sel = join_order::detail::SanitizeSelectivity(
-                in.combined_selectivity);
-            const double log_l = join_order::detail::SafeLog(in.lhs_rows);
-            const double log_r = join_order::detail::SafeLog(in.rhs_rows);
-            return std::max(1.0,
-                            join_order::detail::SafeExp(
-                                join_order::detail::EstimateJoinLogRows(
-                                    log_l, log_r, std::log(sel), in.kind)));
-          });
-    }
+  if (query.tree.root != nullptr) {
+    InstallDphypJoinCardinalityCallback(memo, *query.tree.root, base_rels,
+                                        base_rel_set, sampled_rels,
+                                        pure_inner_blocks, rctx, has_samples);
   }
 
   const cascades::ImplementationRuleSet* impl = &DefaultImplementationRules();
@@ -9867,6 +10032,30 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
   ASSIGN_OR_RETURN(GroupId, imported_root,
                    normalize::ImportLogicalTreeIntoMemo(ltree, memo));
   root = imported_root;
+  if ((is_outer || !decorrs.empty()) && ltree.root != nullptr &&
+      rctx.tables.size() >= 2) {
+    Strs qd_base_rels;
+    StrSet qd_base_rel_set;
+    qd_base_rels.reserve(rctx.tables.size());
+    for (const auto& [rel, tbl] : rctx.tables) {
+      if (tbl != nullptr) {
+        qd_base_rels.push_back(rel);
+        qd_base_rel_set.insert(rel);
+      }
+    }
+    rg::sort(qd_base_rels);
+    StrSet qd_sampled_rels;
+    for (const auto& [rel, _] : q.samples_) {
+      qd_sampled_rels.insert(rel);
+    }
+    std::vector<LogicalPureInnerBlock> qd_pure_inner;
+    CollectLogicalTreePureInnerBlocks(
+        *ltree.root, memo, rctx.tables, qd_base_rel_set, qd_sampled_rels,
+        ltree.allow_strengthen_base_scans, &qd_pure_inner);
+    InstallDphypJoinCardinalityCallback(
+        memo, *ltree.root, qd_base_rels, qd_base_rel_set, qd_sampled_rels,
+        qd_pure_inner, rctx, !q.samples_.empty());
+  }
 
   cascades::PhysicalProperties props;
   props.require_row_position = q.require_row_position_;

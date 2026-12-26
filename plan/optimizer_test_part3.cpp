@@ -10902,4 +10902,107 @@ TEST_F(OptimizerTest, TryDecorrelateGuardsPositiveExistsResidualNoThrow) {
   EXPECT_NE(safe_plan.find("SemiHashJoin"), std::string::npos) << safe_plan;
 }
 
+TEST_F(OptimizerTest, DphypCeCoversRightOuterMixedInnerEcDedupAndQueryData) {
+  (void)ExecSqlRows(*rs_,
+                    "CREATE TABLE cp09_a (id INT64 PRIMARY KEY, k INT64, "
+                    "m INT64);");
+  (void)ExecSqlRows(*rs_,
+                    "CREATE TABLE cp09_b (id INT64 PRIMARY KEY, k INT64, "
+                    "m INT64);");
+  (void)ExecSqlRows(*rs_,
+                    "CREATE TABLE cp09_c (id INT64 PRIMARY KEY, k INT64, "
+                    "m INT64);");
+  for (int i = 1; i <= 20; ++i) {
+    (void)ExecSqlRows(*rs_, "INSERT INTO cp09_a VALUES (" + std::to_string(i) +
+                                ", " + std::to_string(i) + ", " +
+                                std::to_string(i % 2) + ");");
+  }
+  for (int i = 1; i <= 20; ++i) {
+    (void)ExecSqlRows(*rs_, "INSERT INTO cp09_b VALUES (" + std::to_string(i) +
+                                ", " + std::to_string(i * 2) + ", " +
+                                std::to_string(i % 2) + ");");
+    (void)ExecSqlRows(*rs_, "INSERT INTO cp09_c VALUES (" + std::to_string(i) +
+                                ", " + std::to_string(i) + ", " +
+                                std::to_string(i % 2) + ");");
+  }
+  (void)ExecSqlRows(*rs_, "ANALYZE cp09_a;");
+  (void)ExecSqlRows(*rs_, "ANALYZE cp09_b;");
+  (void)ExecSqlRows(*rs_, "ANALYZE cp09_c;");
+
+  // 1. RIGHT OUTER JOIN inside a mixed block with normalize_right_outer_join
+  // disabled (and enabled) executes cleanly with matching row counts.
+  {
+    TransactionContext ctx = rs_->BeginContext();
+    auto mk_scan = [](const char* alias, const char* tbl) {
+      return normalize::MakeLogicalNode(
+          cascades::LogicalExpression{
+              .operation = cascades::LogicalOperator::kScan, .table = tbl},
+          {}, {alias});
+    };
+    std::vector<std::unique_ptr<normalize::LogicalNode>> rkids;
+    rkids.push_back(mk_scan("a", "cp09_a"));
+    rkids.push_back(mk_scan("b", "cp09_b"));
+    auto roj = normalize::MakeLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kOuterJoin,
+            .predicate = BinaryExpressionExp(
+                ColumnValueExp(ColumnName("a", "k")), BinaryOperation::kEquals,
+                ColumnValueExp(ColumnName("b", "k"))),
+            .join_type = 1},
+        std::move(rkids), {"a", "b"});
+    std::vector<std::unique_ptr<normalize::LogicalNode>> tkids;
+    tkids.push_back(std::move(roj));
+    tkids.push_back(mk_scan("c", "cp09_c"));
+    auto top = normalize::MakeLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kJoin,
+            .predicate = BinaryExpressionExp(
+                ColumnValueExp(ColumnName("b", "k")), BinaryOperation::kEquals,
+                ColumnValueExp(ColumnName("c", "k"))),
+            .join_type = 0},
+        std::move(tkids), {"a", "b", "c"});
+    LogicalQuery lq;
+    lq.tree.root = std::move(top);
+    lq.base_tables = {{"a", "cp09_a"}, {"b", "cp09_b"}, {"c", "cp09_c"}};
+    OptimizerOptions opts = OptimizerOptions::Default();
+    opts.disabled_rbo_passes.insert("normalize_right_outer_join");
+    opts.disabled_rbo_passes.insert("outer_join_reduce_tree");
+    std::set<std::vector<std::string>> seen_oracle_sets;
+    opts.cardinality_oracle =
+        [&](const std::vector<std::string>& rels) -> std::optional<double> {
+      seen_oracle_sets.insert(rels);
+      return std::nullopt;
+    };
+    auto res = Optimizer::OptimizeLogical(std::move(lq), ctx, opts);
+    ASSERT_TRUE(res.HasValue()) << res.GetStatus().GetMessage();
+    EXPECT_EQ(DrainLogicalPlan(res.Value().plan, ctx).size(), 10U);
+    EXPECT_TRUE(seen_oracle_sets.contains({"a", "b"}));
+    EXPECT_TRUE(seen_oracle_sets.contains({"a", "b", "c"}) ||
+                seen_oracle_sets.contains({"b", "c"}));
+    ASSERT_SUCCESS(ctx.Abort());
+  }
+
+  // 2. Multi-equality redundant non-inner edge (`a.k = c.k AND b.k = c.k` and
+  // duplicate `a.k = b.k AND a.k = b.k`) runs through EC dedup cleanly.
+  const auto dup_rows =
+      ExecSqlRows(*rs_,
+                  "SELECT COUNT(*) FROM cp09_a a JOIN cp09_b b ON a.k = b.k "
+                  "LEFT JOIN cp09_c c ON a.k = c.k AND b.k = c.k;");
+  ASSERT_EQ(dup_rows.size(), 1U);
+  EXPECT_EQ(dup_rows[0][0], Value(int64_t{10}));
+
+  // 3. Optimize(QueryData) outer-join + EXISTS paths install DPhyp CE and
+  // return exact results.
+  const auto qd_right = ExecSqlRows(
+      *rs_,
+      "SELECT DISTINCT ON (b.id) b.id FROM cp09_a a "
+      "RIGHT JOIN cp09_b b ON a.k = b.k JOIN cp09_c c ON b.k = c.k;");
+  EXPECT_EQ(qd_right.size(), 10U);
+  const auto qd_exists =
+      ExecSqlRows(*rs_,
+                  "SELECT DISTINCT ON (a.id) a.id FROM cp09_a a "
+                  "WHERE EXISTS (SELECT 1 FROM cp09_b b WHERE b.k = a.k);");
+  EXPECT_EQ(qd_exists.size(), 10U);
+}
+
 }  // namespace tinylamb
