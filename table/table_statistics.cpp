@@ -4928,11 +4928,15 @@ bool GetDomainMinMax(const ColumnStats& stats, const Value** lo_out,
 //  `mod_count`
 //    to queries reaching above `dom_hi` (or pure lower-OOR below `dom_lo`) so
 //    appended out-of-range predicates do not collapse to 1 row.
+double ExtrapolateOorEqualRows(const ColumnStats& stats, const Value& val,
+                               uint64_t mod_count, bool is_unique) noexcept;
+
 double ExtrapolateOorRangeRows(const ColumnStats& stats,
                                const std::optional<Value>& lower,
                                bool lower_inc,
                                const std::optional<Value>& upper,
-                               bool upper_inc, uint64_t mod_count) noexcept {
+                               bool upper_inc, uint64_t mod_count,
+                               bool is_unique = false) noexcept {
   if (mod_count == 0 || stats.Unmeasured() || stats.NonNullCount() == 0) {
     return 0.0;
   }
@@ -4946,6 +4950,9 @@ double ExtrapolateOorRangeRows(const ColumnStats& stats,
     const int c = CompareUnderCollation(*upper, *lower, coll);
     if (c < 0 || (c == 0 && (!lower_inc || !upper_inc))) {
       return 0.0;
+    }
+    if (c == 0) {
+      return ExtrapolateOorEqualRows(stats, *lower, mod_count, is_unique);
     }
   }
   if (IsGapMetricType(stats.Type()) && stats.Distinct() >= 10 &&
@@ -4990,11 +4997,17 @@ double ExtrapolateOorRangeRows(const ColumnStats& stats,
         b = qu;
       }
     }
-    if (!(b > a)) {
-      return 0.0;
+    double rows = 0.0;
+    if (b > a) {
+      const double frac = std::clamp(Dbl((b - a) / ext_span), 0.0, 1.0);
+      rows = ext_rows * frac;
     }
-    const double frac = std::clamp(Dbl((b - a) / ext_span), 0.0, 1.0);
-    return ext_rows * frac;
+    if (lower.has_value() && upper.has_value() && lower_inc &&
+        CompareUnderCollation(*lower, *dom_hi, coll) > 0) {
+      rows = std::max(
+          rows, ExtrapolateOorEqualRows(stats, *lower, mod_count, is_unique));
+    }
+    return rows;
   }
 
   const double nn = Dbl(stats.NonNullCount());
@@ -5036,6 +5049,11 @@ double ExtrapolateOorRangeRows(const ColumnStats& stats,
     } else {
       ext_above = upper.has_value() ? (0.25 * eff_mod) : (0.5 * eff_mod);
     }
+    if (upper.has_value() && lower_inc &&
+        CompareUnderCollation(*lower, *dom_hi, coll) > 0) {
+      ext_above = std::max(ext_above, ExtrapolateOorEqualRows(
+                                          stats, *lower, mod_count, is_unique));
+    }
   }
   double ext_below = 0.0;
   if (upper.has_value()) {
@@ -5073,6 +5091,11 @@ double ExtrapolateOorRangeRows(const ColumnStats& stats,
         }
       } else {
         ext_below = lower.has_value() ? (0.125 * eff_mod) : (0.25 * eff_mod);
+      }
+      if (lower.has_value() && upper_inc && u_vs_lo < 0) {
+        ext_below = std::max(
+            ext_below,
+            ExtrapolateOorEqualRows(stats, *upper, mod_count, is_unique));
       }
     }
   }
@@ -5131,10 +5154,11 @@ double ExtrapolateOorEqualRows(const ColumnStats& stats, const Value& val,
     }
   }
   const double range_cap =
-      is_above ? ExtrapolateOorRangeRows(stats, val, /*lower_inc=*/true,
-                                         std::nullopt, false, mod_count)
-               : ExtrapolateOorRangeRows(stats, std::nullopt, false, val,
-                                         /*upper_inc=*/true, mod_count);
+      is_above
+          ? ExtrapolateOorRangeRows(stats, val, /*lower_inc=*/true,
+                                    std::nullopt, false, mod_count, is_unique)
+          : ExtrapolateOorRangeRows(stats, std::nullopt, false, val,
+                                    /*upper_inc=*/true, mod_count, is_unique);
   return std::min(est, range_cap);
 }
 
@@ -5245,10 +5269,10 @@ double ColumnConstantSelectivity(
           is_upper ? std::optional<Value>(cb.value) : std::nullopt;
       const bool lo_inc = is_upper ? false : inc;
       const bool hi_inc = is_upper ? inc : false;
-      const double raw_cnt =
-          std::min(nn, stats.EstimateRange(lo, lo_inc, hi, hi_inc) +
-                           ExtrapolateOorRangeRows(stats, lo, lo_inc, hi,
-                                                   hi_inc, mod_count));
+      const double raw_cnt = std::min(
+          nn, stats.EstimateRange(lo, lo_inc, hi, hi_inc) +
+                  ExtrapolateOorRangeRows(stats, lo, lo_inc, hi, hi_inc,
+                                          mod_count, is_unique));
       count = floor_if_oor(raw_cnt);
     }
     return ClampProbability(count / Dbl(rows));
@@ -6586,13 +6610,14 @@ double EstimateColumnConjuncts(const TableStatistics& table,
         return 0.0;
       }
     }
+    const bool is_unique = IsUniqueSchemaCol(schema, static_cast<size_t>(col));
     double cnt =
         any_range
-            ? std::min(
-                  nn, stats.EstimateRange(lower, lower_inc, upper, upper_inc) +
-                          ExtrapolateOorRangeRows(stats, lower, lower_inc,
-                                                  upper, upper_inc,
-                                                  table.OorModificationCount()))
+            ? std::min(nn,
+                       stats.EstimateRange(lower, lower_inc, upper, upper_inc) +
+                           ExtrapolateOorRangeRows(
+                               stats, lower, lower_inc, upper, upper_inc,
+                               table.OorModificationCount(), is_unique))
             : nn;
     const std::vector<size_t> distinct_neq =
         FirstDistinctValueIndices(neq_vals, coll);

@@ -5889,6 +5889,134 @@ TEST(StatsV9CollectionTest, NonAscendingOorDecayTightensAtLargeOvershoot) {
   db->DeleteAll();
 }
 
+TEST(StatsV9CollectionTest, BoundedOorRangeMonotonicityAboveAndBelowDomain) {
+  ScopedEnvVar disable_auto_tlcs("TINYLAMB_ANALYZE_AUTO_TLCS", "0");
+  const std::string path = "oor_range_mono_" + RandomString(12);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(path));
+  db->SetAutoAnalyzeEnabled(false);
+  const Schema sc(
+      "tb",
+      {Column("id", ValueType::kInt64, Constraint(Constraint::kPrimaryKey)),
+       Column("a", ValueType::kInt64), Column("asc_a", ValueType::kInt64),
+       Column("s", ValueType::kVarChar)});
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, sc));
+    for (int64_t i = 0; i < 10000; ++i) {
+      const int64_t unif = (i * 37) % 1000 + 1;
+      const int64_t asc = (i / 10) + 1;
+      ASSERT_SUCCESS(
+          tbl.Insert(ctx.txn_,
+                     Row({Value(i), Value(unif), Value(asc),
+                          Value(std::string("m") + std::to_string(unif % 50))}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(db->RefreshStatistics(ctx, "tb"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  db->RecordTableDmlCommitted("tb", 1000, /*is_delete=*/false);
+
+  TransactionContext ro = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(TableStatistics, st, db->GetStatistics(ro, "tb"));
+  ASSERT_SUCCESS(ro.PreCommit());
+  auto col_e = [](const char* c) { return ColumnValueExp(ColumnName(c)); };
+  auto est = [&](const Expression& e) {
+    return st.Rows() * st.EstimateSelectivity(sc, e);
+  };
+  auto between = [&](const char* c, const Value& lo, const Value& hi) {
+    return BinaryExpressionExp(
+        BinaryExpressionExp(col_e(c), BinaryOperation::kGreaterThanEquals,
+                            ConstantValueExp(lo)),
+        BinaryOperation::kAnd,
+        BinaryExpressionExp(col_e(c), BinaryOperation::kLessThanEquals,
+                            ConstantValueExp(hi)));
+  };
+
+  // Non-ascending above-max exact repro: [1..1000], +1000 mutations.
+  const double eq_1001 =
+      est(BinaryExpressionExp(col_e("a"), BinaryOperation::kEquals,
+                              ConstantValueExp(Value(int64_t{1001}))));
+  const double pt_1001 =
+      est(between("a", Value(int64_t{1001}), Value(int64_t{1001})));
+  const double rng_1001_1002 =
+      est(between("a", Value(int64_t{1001}), Value(int64_t{1002})));
+  const double rng_1001_1500 =
+      est(between("a", Value(int64_t{1001}), Value(int64_t{1500})));
+  const double ge_1001 =
+      est(BinaryExpressionExp(col_e("a"), BinaryOperation::kGreaterThanEquals,
+                              ConstantValueExp(Value(int64_t{1001}))));
+  EXPECT_GT(eq_1001, 10.0);
+  EXPECT_NEAR(pt_1001, eq_1001, 1e-6);
+  EXPECT_LE(eq_1001, pt_1001 + 1e-6);
+  EXPECT_LE(pt_1001, rng_1001_1002 + 1e-6);
+  EXPECT_LE(rng_1001_1002, rng_1001_1500 + 1e-6);
+  EXPECT_LE(rng_1001_1500, ge_1001 + 1e-6);
+
+  // Non-ascending below-min mirror: v = 0, [-1, 0], <= 0.
+  const double eq_0 =
+      est(BinaryExpressionExp(col_e("a"), BinaryOperation::kEquals,
+                              ConstantValueExp(Value(int64_t{0}))));
+  const double pt_0 = est(between("a", Value(int64_t{0}), Value(int64_t{0})));
+  const double rng_m1_0 =
+      est(between("a", Value(int64_t{-1}), Value(int64_t{0})));
+  const double le_0 =
+      est(BinaryExpressionExp(col_e("a"), BinaryOperation::kLessThanEquals,
+                              ConstantValueExp(Value(int64_t{0}))));
+  EXPECT_GT(eq_0, 10.0);
+  EXPECT_NEAR(pt_0, eq_0, 1e-6);
+  EXPECT_LE(eq_0, pt_0 + 1e-6);
+  EXPECT_LE(pt_0, rng_m1_0 + 1e-6);
+  EXPECT_LE(rng_m1_0, le_0 + 1e-6);
+
+  // Ascending / strongly correlated branch above-max.
+  const double asc_eq =
+      est(BinaryExpressionExp(col_e("asc_a"), BinaryOperation::kEquals,
+                              ConstantValueExp(Value(int64_t{1001}))));
+  const double asc_pt =
+      est(between("asc_a", Value(int64_t{1001}), Value(int64_t{1001})));
+  const double asc_rng =
+      est(between("asc_a", Value(int64_t{1001}), Value(int64_t{1002})));
+  const double asc_ge = est(
+      BinaryExpressionExp(col_e("asc_a"), BinaryOperation::kGreaterThanEquals,
+                          ConstantValueExp(Value(int64_t{1001}))));
+  EXPECT_NEAR(asc_pt, asc_eq, 1e-6);
+  EXPECT_LE(asc_eq, asc_rng + 1e-6);
+  EXPECT_LE(asc_rng, asc_ge + 1e-6);
+
+  // Unique / PK single-point OOR range stays capped at 1 row.
+  const double pk_eq =
+      est(BinaryExpressionExp(col_e("id"), BinaryOperation::kEquals,
+                              ConstantValueExp(Value(int64_t{20000}))));
+  const double pk_pt =
+      est(between("id", Value(int64_t{20000}), Value(int64_t{20000})));
+  EXPECT_NEAR(pk_eq, 1.0, 1e-6);
+  EXPECT_NEAR(pk_pt, 1.0, 1e-6);
+
+  // Non-gap-metric STRING column above-max and below-min.
+  const double s_eq =
+      est(BinaryExpressionExp(col_e("s"), BinaryOperation::kEquals,
+                              ConstantValueExp(Value(std::string("z1")))));
+  const double s_rng =
+      est(between("s", Value(std::string("z1")), Value(std::string("z2"))));
+  const double s_ge =
+      est(BinaryExpressionExp(col_e("s"), BinaryOperation::kGreaterThanEquals,
+                              ConstantValueExp(Value(std::string("z1")))));
+  EXPECT_LE(s_eq, s_rng + 1e-6);
+  EXPECT_LE(s_rng, s_ge + 1e-6);
+  const double sb_eq =
+      est(BinaryExpressionExp(col_e("s"), BinaryOperation::kEquals,
+                              ConstantValueExp(Value(std::string("a1")))));
+  const double sb_rng =
+      est(between("s", Value(std::string("a0")), Value(std::string("a1"))));
+  const double sb_le =
+      est(BinaryExpressionExp(col_e("s"), BinaryOperation::kLessThanEquals,
+                              ConstantValueExp(Value(std::string("a1")))));
+  EXPECT_LE(sb_eq, sb_rng + 1e-6);
+  EXPECT_LE(sb_rng, sb_le + 1e-6);
+
+  db->DeleteAll();
+}
+
 TEST(StatsV9CollectionTest, DeleteOnlyDmlDoesNotInflateOorExtrapolation) {
   ScopedEnvVar disable_auto_tlcs("TINYLAMB_ANALYZE_AUTO_TLCS", "0");
   const std::string path = "oor_del_only_" + RandomString(12);
