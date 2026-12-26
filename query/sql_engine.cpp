@@ -7665,13 +7665,19 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
     const SetOperationKind op = low_ops[j - 1];
     vector<Plan> children{std::move(root_plan), std::move(folded_plans[j++])};
     const auto& first = children.front()->GetSchema();
-    const bool distinct_run =
-        (op == SetOperationKind::kUnion || op == SetOperationKind::kExcept) &&
+    // Flatten all unparenthesized UNION [ALL] siblings into one N-ary set
+    // operation (INTERSECT precedence and explicit parentheses were already
+    // isolated above) so collation resolution across branches is order-
+    // independent. EXCEPT DISTINCT keeps the stricter same-domain guard so a
+    // later widening or collation change cannot alter an earlier subtraction.
+    const bool distinct_except =
+        op == SetOperationKind::kExcept &&
         same_domain(first, children.back()->GetSchema());
-    while (j < folded_plans.size() && low_ops[j - 1] == op &&
-           (op == SetOperationKind::kUnionAll ||
-            (distinct_run && same_domain(first, folded_plans[j]->GetSchema()) &&
-             (op != SetOperationKind::kExcept || fixed_difference_input(j))))) {
+    while (
+        j < folded_plans.size() && low_ops[j - 1] == op &&
+        (op == SetOperationKind::kUnionAll || op == SetOperationKind::kUnion ||
+         (distinct_except && same_domain(first, folded_plans[j]->GetSchema()) &&
+          fixed_difference_input(j)))) {
       children.push_back(std::move(folded_plans[j++]));
     }
     root_plan = make_shared<SetOperationPlan>(std::move(children), op);
@@ -7933,6 +7939,7 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
     bool all_float32 = true;
     bool saw_non_double = false;
     bool any_bignumeric = false;
+    SetCollationResolver coll_resolver;
     const auto fold_int = [&](bool is_unsigned, uint8_t bits, bool is_bool) {
       saw_int = true;
       all_bool = all_bool && is_bool;
@@ -7983,9 +7990,12 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
         any_bignumeric = any_bignumeric || bc.GetDeclaredNumericKind() ==
                                                DeclaredNumericKind::kBigNumeric;
       }
-      if (bc.GetCollation() != 0 && col.GetCollation() == 0) {
-        col.SetCollation(bc.GetCollation());
-      }
+      coll_resolver.Add(bc.GetCollation());
+    }
+    if (const uint8_t resolved_coll =
+            static_cast<uint8_t>(coll_resolver.Resolve());
+        resolved_coll != 0) {
+      col.SetCollation(resolved_coll);
     }
     if (unified_types[c] == VT::kInt64 && (saw_int || !int_literals.empty())) {
       const auto apply_int_domain = [&]() {

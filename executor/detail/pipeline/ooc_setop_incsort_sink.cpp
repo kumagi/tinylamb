@@ -1444,25 +1444,21 @@ void ResolveSetSchemaCollations(size_t input_count, const SchemaAt& schema_at,
   std::vector<uint8_t> cleared;
   bool modified = false;
   for (size_t c = 0; c < width; ++c) {
-    bool any_ci = false;
-    bool any_bin = false;
+    SetCollationResolver resolver;
     for (size_t s = 0; s < input_count; ++s) {
       const Schema& schema = schema_at(s);
       if (c < schema.ColumnCount()) {
-        const Collation coll = CollationOf(schema.GetColumn(c).GetCollation());
-        any_ci = any_ci || coll == Collation::kCaseInsensitive;
-        any_bin = any_bin || coll == Collation::kBinary;
+        resolver.Add(schema.GetColumn(c).GetCollation());
       }
     }
-    if (!any_ci && !any_bin && output_schema != nullptr &&
+    if (!resolver.any_ci && !resolver.any_bin && output_schema != nullptr &&
         c < output_schema->ColumnCount()) {
-      any_ci = CollationOf(output_schema->GetColumn(c).GetCollation()) ==
-               Collation::kCaseInsensitive;
+      resolver.Add(output_schema->GetColumn(c).GetCollation());
     }
     if (col_has_ci != nullptr) {
-      (*col_has_ci)[c] = any_ci && !any_bin;
+      (*col_has_ci)[c] = resolver.Resolve() == Collation::kCaseInsensitive;
     }
-    if (any_ci && any_bin && output_schema != nullptr &&
+    if (resolver.HasConflict() && output_schema != nullptr &&
         c < output_schema->ColumnCount() &&
         output_schema->GetColumn(c).GetCollation() != 0) {
       if (cleared.empty()) {

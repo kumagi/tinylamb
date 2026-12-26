@@ -61,6 +61,37 @@ enum class Collation : uint8_t {
                     : Collation::kNone);
 }
 
+// Order-independent collation accumulator for set-operation output columns:
+// keeps the single collation when all tagged inputs agree, and returns
+// `Collation::kNone` when both `und:ci` and `binary` appear.
+struct SetCollationResolver {
+  bool any_ci{false};
+  bool any_bin{false};
+
+  constexpr void Add(uint8_t tag) noexcept {
+    const Collation coll = CollationOf(tag);
+    any_ci = any_ci || coll == Collation::kCaseInsensitive;
+    any_bin = any_bin || coll == Collation::kBinary;
+  }
+
+  [[nodiscard]] constexpr bool HasConflict() const noexcept {
+    return any_ci && any_bin;
+  }
+
+  [[nodiscard]] constexpr Collation Resolve() const noexcept {
+    if (any_ci && any_bin) {
+      return Collation::kNone;
+    }
+    if (any_ci) {
+      return Collation::kCaseInsensitive;
+    }
+    if (any_bin) {
+      return Collation::kBinary;
+    }
+    return Collation::kNone;
+  }
+};
+
 [[nodiscard]] Collation ResolveCollation(const Value& left, const Value& right);
 [[nodiscard]] std::string FoldCaseForCollation(std::string_view s);
 

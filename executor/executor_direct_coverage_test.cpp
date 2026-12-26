@@ -1831,22 +1831,19 @@ TEST(ExecutorDirectCoverageTest, SetOperationPlanThreeWayCollationSymmetry) {
       const auto is_ci_raw = [](size_t x, size_t y) {
         return (x == 0 && y == 2) || (x == 2 && y == 0);
       };
-      // All 6 flat UNION ALL + DISTINCT orders stay at 3 rows.
+      // All 6 flat UNION ALL + DISTINCT and flat UNION DISTINCT orders stay at
+      // 3 rows.
       EXPECT_EQ(collect("SELECT DISTINCT s FROM (" + a + " UNION ALL " + b +
                         " UNION ALL " + c + ")"),
                 want3)
           << "uall-flat: " << i0 << i1 << i2;
-      // Flat UNION DISTINCT: all 4 orders not starting with (und:ci, untagged)
-      // return 3 rows once SetOperationPlan::GenerateSchema clears clashes.
-      // (Orders 021/201 also wait on sql_engine.cpp:7627-7637 flattening.)
-      if (!is_ci_raw(i0, i1)) {
-        EXPECT_EQ(collect(a + " UNION DISTINCT " + b + " UNION DISTINCT " + c),
-                  want3)
-            << "flat: " << i0 << i1 << i2;
-      }
+      EXPECT_EQ(collect(a + " UNION DISTINCT " + b + " UNION DISTINCT " + c),
+                want3)
+          << "flat: " << i0 << i1 << i2;
       // Explicitly parenthesized (und:ci UNION untagged) folds to 1 row before
-      // uniting with binary (matching sql_collation_test.cpp:1483,1704).
-      // (Parenthesized (0, 1) also waits on sql_engine.cpp:7946-7947.)
+      // uniting with binary (matching sql_collation_test.cpp:1483,1704). Any
+      // nesting whose inner pair is (und:ci, binary) or (binary, untagged)
+      // returns 3 rows in either branch order.
       const auto expect_ci_raw_2 = [&](const std::string& sql,
                                        const char* label) {
         const auto got = collect(sql);
@@ -1861,7 +1858,7 @@ TEST(ExecutorDirectCoverageTest, SetOperationPlanThreeWayCollationSymmetry) {
         expect_ci_raw_2("SELECT DISTINCT s FROM ((" + a + " UNION ALL " + b +
                             ") UNION ALL " + c + ")",
                         "uall-left-ci-raw");
-      } else if (!(i0 == 0 && i1 == 1)) {
+      } else {
         EXPECT_EQ(
             collect("(" + a + " UNION DISTINCT " + b + ") UNION DISTINCT " + c),
             want3)
@@ -1878,7 +1875,7 @@ TEST(ExecutorDirectCoverageTest, SetOperationPlanThreeWayCollationSymmetry) {
         expect_ci_raw_2("SELECT DISTINCT s FROM (" + a + " UNION ALL (" + b +
                             " UNION ALL " + c + "))",
                         "uall-right-ci-raw");
-      } else if (!(i1 == 0 && i2 == 1)) {
+      } else {
         EXPECT_EQ(
             collect(a + " UNION DISTINCT (" + b + " UNION DISTINCT " + c + ")"),
             want3)
@@ -1913,6 +1910,16 @@ TEST(ExecutorDirectCoverageTest, SetOperationPlanThreeWayCollationSymmetry) {
                 (std::vector<std::string>{"a", "b"}))
           << inner;
     }
+
+    // Flat 4-way UNION DISTINCT with an untyped NULL stays commutative, and
+    // INTERSECT still binds tighter than UNION DISTINCT.
+    EXPECT_EQ(
+        collect("SELECT s FROM t_ci UNION DISTINCT SELECT NULL AS s "
+                "UNION DISTINCT SELECT 'A' UNION DISTINCT SELECT s FROM t_bin"),
+        (std::vector<std::string>{"<null>", "A", "a", "b"}));
+    EXPECT_EQ(collect("SELECT s FROM t_ci UNION DISTINCT SELECT s FROM t_bin "
+                      "INTERSECT DISTINCT SELECT 'z' AS s"),
+              (std::vector<std::string>{"a"}));
 
     ASSERT_SUCCESS(ctx.Abort());
   }

@@ -224,14 +224,8 @@ Schema SetOperationPlan::GenerateSchema() const {
   for (size_t column = 0; column < first.ColumnCount(); ++column) {
     const Column& first_col = first.GetColumn(column);
     ValueType type = first_col.Type();
-    bool any_ci = false;
-    bool any_bin = false;
-    const auto record_collation = [&](uint8_t tag) {
-      const Collation coll = CollationOf(tag);
-      any_ci = any_ci || coll == Collation::kCaseInsensitive;
-      any_bin = any_bin || coll == Collation::kBinary;
-    };
-    record_collation(first_col.GetCollation());
+    SetCollationResolver coll_resolver;
+    coll_resolver.Add(first_col.GetCollation());
     bool any_unsigned = first_col.IsUnsigned();
     bool any_signed_int =
         first_col.Type() == ValueType::kInt64 && !first_col.IsUnsigned();
@@ -242,22 +236,14 @@ Schema SetOperationPlan::GenerateSchema() const {
       if (schema.ColumnCount() == first.ColumnCount()) {
         const Column& cc = schema.GetColumn(column);
         type = CommonSetValueType(type, cc.Type());
-        record_collation(cc.GetCollation());
+        coll_resolver.Add(cc.GetCollation());
         if (cc.Type() == ValueType::kInt64) {
           any_unsigned = any_unsigned || cc.IsUnsigned();
           any_signed_int = any_signed_int || !cc.IsUnsigned();
         }
       }
     }
-    // Keep the shared collation only when all tagged children agree; a clash
-    // between und:ci and binary leaves the column untagged in any child order
-    // (matching ResolveSetSchemaCollations in ooc_setop_incsort_sink.cpp).
-    const uint8_t collation =
-        (any_ci && any_bin)
-            ? uint8_t{0}
-            : (any_ci ? static_cast<uint8_t>(Collation::kCaseInsensitive)
-                      : (any_bin ? static_cast<uint8_t>(Collation::kBinary)
-                                 : uint8_t{0}));
+    const uint8_t collation = static_cast<uint8_t>(coll_resolver.Resolve());
     Column out_col(first_col.Name(), type);
     // Preserve declared type metadata when every non-NULL arm carries the
     // resolved physical type (untyped NULL arms adopt the non-NULL domain).
