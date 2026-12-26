@@ -842,19 +842,38 @@ StrSet TablesReadByExpandedDefinitions(const Node& query) {
   return tables;
 }
 
-// Scope of the main body of `query`: every WITH name is visible. Expanding a
-// definition splices its table names into `query`, so a CTE with one of those
-// names is renamed to keep the spliced reference on the catalog.
-StatusOr<CteNameScope> DeclareCteNames(const Node& query, const Node& with) {
-  CteNameScope scope{.outer = t_cte_scope, .names = {}};
-  const StrSet spliced = TablesReadByExpandedDefinitions(query);
-  for (const WithEntry& entry : WithEntries(with)) {
-    ASSIGN_OR_RETURN(string, cte_name, Identifier(*entry.name));
-    string lowered = Lower(cte_name);
-    string target = spliced.contains(lowered) ? cte_name + "$with" : string();
-    scope.names.try_emplace(std::move(lowered), std::move(target));
+// Outermost query being visited.
+struct RootQuery {
+  const Node* node{nullptr};
+  // Lowercase names a generated CTE name must avoid: every relation the whole
+  // statement declares or reads, and the names generated so far.
+  std::optional<StrSet> used_names;
+};
+thread_local RootQuery* t_root_query = nullptr;
+
+string UnusedCteName(const string& cte_name) {
+  std::optional<StrSet>& used = t_root_query->used_names;
+  if (!used.has_value()) {
+    used.emplace();
+    VisitWithDefinitions(*t_root_query->node, [&](const Node& node, bool) {
+      if (NamesTable(node)) {
+        used->insert(LoweredPath(node));
+      } else if (node.kind == "AliasedQuery") {
+        const Node* id = node.Child("Identifier");
+        if (const auto name =
+                id != nullptr ? Identifier(*id) : StatusOr<string>("");
+            name.HasValue()) {
+          used->insert(Lower(name.Value()));
+        }
+      }
+    });
   }
-  return scope;
+  const string base = cte_name + "$with";
+  string candidate = base;
+  for (size_t i = 0; !used->insert(Lower(candidate)).second; ++i) {
+    candidate = base + std::to_string(i);
+  }
+  return candidate;
 }
 
 const string* FindVisibleCte(SV name) {
@@ -866,6 +885,21 @@ const string* FindVisibleCte(SV name) {
     }
   }
   return nullptr;
+}
+
+// Scope of the main body of `query`: every WITH name is visible. Expanding a
+// definition splices its table names into `query`, so a CTE with one of those
+// names is renamed to keep the spliced reference on the catalog.
+StatusOr<CteNameScope> DeclareCteNames(const Node& query, const Node& with) {
+  CteNameScope scope{.outer = t_cte_scope, .names = {}};
+  const StrSet spliced = TablesReadByExpandedDefinitions(query);
+  for (const WithEntry& entry : WithEntries(with)) {
+    ASSIGN_OR_RETURN(string, cte_name, Identifier(*entry.name));
+    string lowered = Lower(cte_name);
+    string target = spliced.contains(lowered) ? UnusedCteName(cte_name) : "";
+    scope.names.try_emplace(std::move(lowered), std::move(target));
+  }
+  return scope;
 }
 
 // Requires `t_cte_scope` to be the scope DeclareCteNames built for `query`.
@@ -2982,6 +3016,12 @@ StatusOr<SelectPtr> VisitQueryBody(const Node& query) {
 }  // namespace
 
 StatusOr<SelectPtr> VisitQuery(const Node& query) {
+  RootQuery root{.node = &query, .used_names = {}};
+  RootQuery* const enclosing_root = t_root_query;
+  if (enclosing_root == nullptr) {
+    t_root_query = &root;
+  }
+  const ScopeExit restore_root([&] { t_root_query = enclosing_root; });
   const Node* with = query.Child("WithClause");
   if (with == nullptr) {
     return VisitQueryBody(query);

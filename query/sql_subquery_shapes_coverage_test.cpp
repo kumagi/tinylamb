@@ -1135,4 +1135,44 @@ TEST_F(SqlCteViewShadowingTest, PersistentViewsRejectSafeSessionFunctions) {
       database_->IsMaterializedViewFresh(*context_, "mv_safe").Value());
 }
 
+TEST_F(SqlCteViewShadowingTest, RenamedCteAvoidsOtherRelations) {
+  const std::string dim = "dim AS (SELECT 1 AS d_sk, 200 AS m)";
+  const std::string with0 = "`dim$with` AS (SELECT 1 AS d_sk, 300 AS m)";
+  const std::string with1 = "`Dim$With0` AS (SELECT 1 AS d_sk, 400 AS m)";
+  const std::string two =
+      " SELECT w.m AS p, dim.m AS q, x.m AS r "
+      "FROM over_dim w, dim, `dim$with` x";
+  const std::string three =
+      " SELECT w.m AS p, dim.m AS q, x.m AS r, y.m AS s "
+      "FROM over_dim w, dim, `dim$with` x, `dim$with0` y";
+  const Row two_rows({Value(100), Value(200), Value(300)});
+  const Row three_rows({Value(100), Value(200), Value(300), Value(400)});
+
+  ExpectOnlyRow("WITH " + dim + ", " + with0 + two, two_rows);
+  ExpectOnlyRow("WITH " + with0 + ", " + dim + two, two_rows);
+  ExpectOnlyRow("WITH RECURSIVE " + dim + ", " + with0 + two, two_rows);
+  ExpectOnlyRow("WITH " + dim + ", " + with0 + ", " + with1 + three,
+                three_rows);
+  ExpectOnlyRow("WITH " + with1 + ", " + with0 + ", " + dim + three,
+                three_rows);
+  // The other name belongs to an enclosing or a nested WITH.
+  ExpectOnlyRow("WITH " + with0 + " SELECT * FROM (WITH " + dim + two + ")",
+                two_rows);
+  ExpectOnlyRow("WITH " + dim + " SELECT * FROM (WITH " + with0 + two + ")",
+                two_rows);
+  ExpectOnlyRow("WITH " + dim +
+                    " SELECT w.m, dim.m, (WITH dim AS (SELECT 5 AS m) "
+                    "SELECT dim.m + w2.m FROM over_dim w2, dim) "
+                    "FROM over_dim w, dim",
+                Row({Value(100), Value(200), Value(105)}));
+  // A base table, read by the statement or by another view.
+  Query("CREATE TABLE `dim$with` (d_sk INT64, m INT64)");
+  Query("INSERT INTO `dim$with` VALUES (1, 300)");
+  Query("CREATE VIEW over_with AS SELECT m FROM `dim$with`");
+  ExpectOnlyRow("WITH " + dim + two, two_rows);
+  ExpectOnlyRow("WITH " + dim +
+                    " SELECT w.m, dim.m, x.m FROM over_dim w, dim, over_with x",
+                two_rows);
+}
+
 }  // namespace tinylamb
