@@ -26280,4 +26280,224 @@ TEST(JitTest, FusedGroupedAggMixedLazyPromotionAndAtomicBailout) {
   }
 }
 
+TEST(JitTest, FusedGroupedAggDeferredLoadInAllMemOpsTagged) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  const ScopedEnvVar sync("TINYLAMB_JIT_SYNC", "1");
+  const ScopedEnvVar tier("TINYLAMB_JIT_TIER", "A");
+  using K = LambScalar::Kind;
+  using Op = BinaryOperation;
+  using VT = ValueType;
+  LambScalar expr;
+  expr.code = {{K::kInput, 0, 0, {}, VT::kInt64},
+               {K::kImm, 0, 0, {}, VT::kInt64},
+               {K::kBinary, 0, 1, Op::kModulo, VT::kInt64},
+               {K::kInput, 1, 0, {}, VT::kInt64},
+               {K::kImm, 1, 0, {}, VT::kInt64},
+               {K::kBinary, 3, 4, Op::kModulo, VT::kInt64},
+               {K::kBinary, 2, 5, Op::kAdd, VT::kInt64},
+               {K::kInput, 2, 0, {}, VT::kInt64},
+               {K::kBinary, 6, 7, Op::kAdd, VT::kInt64},
+               {K::kFrameSlot, 0, 0, {}, VT::kInt64},
+               {K::kBinary, 8, 9, Op::kAdd, VT::kInt64}};
+  expr.imm_words = {7, 3};
+  expr.outputs = {10};
+  expr.SyncSlotCounts();
+  ASSERT_TRUE(expr.Valid());
+  const std::array<const LambScalar*, 1> progs{&expr};
+  const std::array<JitInt64Kernels::StageGroupKeyBinding, 1> keys{{
+      {.expr_index = JitInt64Kernels::StageGroupKeyBinding::kDirectInput},
+  }};
+  const std::array<StageAggBinding, 1> aggs{{
+      {.spec = {.kind = JitStageAggKind::kSumInt64,
+                .meta_kind_byte = 1,
+                .nullable = true,
+                .needs_count = true},
+       .expr_index = 0},
+  }};
+  (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
+  IrDumpCapture dump;
+  auto kern = JitInt64Kernels::CompileFusedGroupedAggStage(keys, aggs, progs);
+  ASSERT_TRUE(kern);
+  const AggStateLayout& sl = kern->AggLayout();
+  const std::array<uint32_t, 2> dgids{0, 1};
+  const std::array<int64_t, 4> gk{0, 1, 0, 1};
+  const std::array<int64_t, 4> c0{16, 22, 7, 30};
+  const std::array<int64_t, 4> c1{10, 8, 12, 5};
+  const std::array<int64_t, 4> c2{10, 20, 30, 40};
+  const uint64_t c0_null = 1ULL << 2;
+  const std::array<LambScalar::Input, 3> ein_row{
+      {{c0.data(), &c0_null}, {c1.data(), nullptr}, {c2.data(), nullptr}}};
+  const LambScalar::Input* ein[] = {ein_row.data()};
+  const int64_t lit_val = 5;
+  const int64_t* elit[] = {&lit_val};
+  const int64_t* dkv[] = {gk.data()};
+  const uint64_t* dkn[] = {nullptr};
+  const int64_t* dav[] = {nullptr};
+  const uint64_t* dan[] = {nullptr};
+  std::vector<uint8_t> state_all(2 * sl.record_bytes, 0);
+  JitInt64Kernels::FusedGroupedAggArgs args{};
+  args.expr_inputs = ein;
+  args.expr_literals = elit;
+  args.direct_key_vals = dkv;
+  args.direct_key_nulls = dkn;
+  args.direct_agg_vals = dav;
+  args.direct_agg_nulls = dan;
+  args.dense_gids = dgids.data();
+  args.dense_span = 2;
+  args.state_buf = state_all.data();
+  args.num_groups = 2;
+  args.count = 4;
+  args.is_dense = true;
+
+  ASSERT_EQ(kern->RunFusedGroupedAggStage(args), 4U);
+  const std::array<uint32_t, 2> sel{1, 3};
+  std::vector<uint8_t> state_sel(2 * sl.record_bytes, 0);
+  args.selection = sel.data();
+  args.state_buf = state_sel.data();
+  args.count = sel.size();
+  ASSERT_EQ(kern->RunFusedGroupedAggStage(args), 2U);
+
+  EXPECT_EQ(
+      AggStateLayout::LoadI64(state_all.data(), sl.fields[0].value_offset), 18);
+  EXPECT_EQ(AggStateLayout::LoadI64(state_all.data() + sl.record_bytes,
+                                    sl.fields[0].value_offset),
+            77);
+  EXPECT_EQ(AggStateLayout::LoadI64(state_sel.data() + sl.record_bytes,
+                                    sl.fields[0].value_offset),
+            77);
+  const auto irs = dump.ReadMatching("tinylamb_group_agg_fused_", ".ll");
+  ASSERT_FALSE(irs.empty());
+  for (const std::string& ir : irs) {
+    ASSERT_NE(ir.find("!alias.scope"), std::string::npos);
+    bool in_fn = false;
+    std::istringstream iss(ir);
+    std::string line;
+    while (std::getline(iss, line)) {
+      if (line.rfind("define ", 0) == 0) {
+        in_fn = true;
+        continue;
+      }
+      if (in_fn && line == "}") {
+        in_fn = false;
+        continue;
+      }
+      if (!in_fn || line.empty() || line[0] != ' ') continue;
+      const std::string code = line.substr(0, line.find(';'));
+      if (code.find(" = load ") != std::string::npos ||
+          code.rfind("  store ", 0) == 0) {
+        EXPECT_NE(code.find("!alias.scope"), std::string::npos) << line;
+        EXPECT_NE(code.find("!noalias"), std::string::npos) << line;
+      }
+    }
+  }
+
+  // Also verify `EncodedStage` tags entry-only `lits` loads (L4-P2-2).
+  LambScalar enc_flt{{{K::kInput, 0, 0, {}, VT::kInt64},
+                      {K::kFrameSlot, 0, 0, {}, VT::kInt64},
+                      {K::kBinary, 0, 1, Op::kGreaterThan, VT::kInt64}}};
+  enc_flt.SyncSlotCounts();
+  const StageProgram::EncodedReadSpec rspec{
+      .kind = StageProgram::EncodedReadKind::kFlat,
+      .is_f64 = false,
+      .has_nulls = false};
+  const auto enc = JitEncodedStage::Compile(enc_flt, std::span(&rspec, 1),
+                                            /*is_filter=*/true);
+  ASSERT_TRUE(enc.has_value());
+  const auto enc_irs = dump.ReadMatching("tinylamb_encoded_stage-", ".ll");
+  ASSERT_FALSE(enc_irs.empty());
+  for (const std::string& ir : enc_irs) {
+    bool in_fn = false;
+    std::istringstream iss(ir);
+    std::string line;
+    while (std::getline(iss, line)) {
+      if (line.rfind("define ", 0) == 0) {
+        in_fn = true;
+        continue;
+      }
+      if (in_fn && line == "}") {
+        in_fn = false;
+        continue;
+      }
+      if (!in_fn || line.empty() || line[0] != ' ') continue;
+      const std::string code = line.substr(0, line.find(';'));
+      if (code.find(" = load ") != std::string::npos ||
+          code.rfind("  store ", 0) == 0) {
+        EXPECT_NE(code.find("!alias.scope"), std::string::npos) << line;
+      }
+    }
+  }
+}
+
+TEST(JitTest, WideReduceStageSplitRestoresMissBufOnError) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  const ScopedEnvVar sync("TINYLAMB_JIT_SYNC", "1");
+  using Agg = JitStageAggKind;
+  auto bits = [](double d) { return std::bit_cast<int64_t>(d); };
+  const StageAggBinding aggs[] = {
+      {.spec = {.kind = Agg::kCountStar, .needs_count = true}},
+      {.spec = {.kind = Agg::kSumDouble}},
+      {.spec = {.kind = Agg::kSumDouble}},
+      {.spec = {.kind = Agg::kSumInt64, .meta_kind_byte = 1}},
+      {.spec = {.kind = Agg::kMinDouble, .meta_kind_byte = 3}},
+      {.spec = {.kind = Agg::kMaxDouble, .meta_kind_byte = 3}},
+  };
+  const auto kern = JitInt64Kernels::CompileReduceStage(aggs);
+  ASSERT_TRUE(kern);
+  constexpr size_t kN = 16;
+  std::array<int64_t, kN> d0{}, d1{}, mn{}, mx{}, zi{};
+  for (size_t i = 0; i < kN; ++i) {
+    d0[i] = bits(i == 5 ? 1e40 : (i == 7 ? -1e40 : 1.0));
+    d1[i] = bits(2.0);
+    mn[i] = bits(static_cast<double>(i + 1));
+    mx[i] = bits(static_cast<double>(i + 10));
+    zi[i] = 3;
+  }
+  const int64_t* dv[] = {nullptr,   d0.data(), d1.data(),
+                         zi.data(), mn.data(), mx.data()};
+  ExactF64Sum s0, s1;
+  ExactF64Sum* es[] = {nullptr, &s0, &s1, nullptr, nullptr, nullptr};
+  K5bWindowHint hints[6]{};
+  std::array<uint64_t, 8> mbits{};
+  std::array<uint16_t, 8> magg{};
+  std::array<JitGroupAggSpec, 6> rspecs{};
+  for (size_t i = 0; i < rspecs.size(); ++i) rspecs[i] = aggs[i].spec;
+  const AggStateLayout rlayout = AggStateLayout::Build(rspecs);
+  ExactF64MissBuf mb{mbits.data(), magg.data(), 8, 0};
+  std::vector<uint8_t> state(rlayout.record_bytes, 0);
+  JitInt64Kernels::ReduceStageArgs args{};
+  args.direct_vals = dv;
+  args.state_buf = state.data();
+  args.exact_sums = es;
+  args.window_hints = hints;
+  args.miss_buf = &mb;
+  args.count = kN;
+  mn[12] = bits(std::numeric_limits<double>::quiet_NaN());
+
+  EXPECT_EQ(kern->RunReduceStage(args), UINT64_MAX);
+
+  EXPECT_EQ(mb.count, 0U);
+  EXPECT_DOUBLE_EQ(s0.Round(), 0.0);
+
+  // Undersized miss_buf (capacity 1 for 2 OOW lanes) also fails atomically.
+  mn[12] = bits(13.0);
+  mb.capacity = 1;
+  EXPECT_EQ(kern->RunReduceStage(args), UINT64_MAX);
+  EXPECT_EQ(mb.count, 0U);
+  EXPECT_DOUBLE_EQ(s0.Round(), 0.0);
+
+  // With sufficient miss_buf, +1e40 and -1e40 are compressed and drained
+  // into ExactF64Sum without cancelling the 14 in-window 1.0 lanes.
+  mb.capacity = 8;
+  ASSERT_EQ(kern->RunReduceStage(args), kN);
+  EXPECT_EQ(mb.count, 0U);
+  EXPECT_DOUBLE_EQ(s0.Round(), 14.0);
+  EXPECT_DOUBLE_EQ(s1.Round(), 32.0);
+  EXPECT_EQ(
+      AggStateLayout::LoadI64(state.data(), rlayout.fields[0].count_offset),
+      static_cast<int64_t>(kN));
+  EXPECT_EQ(
+      AggStateLayout::LoadI64(state.data(), rlayout.fields[3].value_offset),
+      static_cast<int64_t>(kN * 3));
+}
+
 }  // namespace tinylamb
