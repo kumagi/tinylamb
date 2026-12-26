@@ -7550,7 +7550,7 @@ TEST_F(DatabaseExtraTest, SharedCeFeedbackCorruptSidecarRecoveredOnOpen) {
   {
     bad_crc_payload.append("TLCEFB01", 8);
     Encoder enc(bad_crc_payload);
-    enc << uint32_t{1} << uint32_t{0} << uint32_t{0} << uint32_t{0}
+    enc << uint32_t{2} << uint32_t{0} << uint32_t{0} << uint32_t{0}
         << uint32_t{0xDEADBEEFU};
     ASSERT_SUCCESS(enc.GetStatus());
   }
@@ -7639,6 +7639,92 @@ TEST_F(DatabaseExtraTest, SharedCeFeedbackRetainsMixedCaseTablesAcrossReopen) {
   const auto loaded = reopened->ExportSharedCeFeedback();
   ASSERT_EQ(loaded.exact_entries.size(), 1U);
   EXPECT_DOUBLE_EQ(loaded.exact_entries[0].observed_rows, 1994.0);
+  reopened->DeleteAll();
+}
+
+TEST_F(DatabaseExtraTest,
+       SharedCeFeedbackSurvivesRolledBackDmlAndDropsAfterAnalyzeCrash) {
+  const std::string path = "cefb_epoch_unify_" + RandomString(12);
+  page_id_t pid = 0;
+  uint64_t committed_epoch = 1;
+  int64_t analyzed_ms = 0;
+  std::string saved_cefb_bytes;
+  const std::string cefb_path = path + ".db.cefb";
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(path));
+    {
+      TransactionContext ctx = db->BeginContext();
+      const Schema sc("ep_t", {Column("id", ValueType::kInt64)});
+      ASSIGN_OR_ASSERT_FAIL(Table, t, db->CreateTable(ctx, sc));
+      ASSERT_SUCCESS(t.Insert(ctx.txn_, Row({Value(int64_t{1})})).GetStatus());
+      pid = t.FirstPageId();
+      ASSERT_SUCCESS(db->RefreshStatistics(ctx, "ep_t"));
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+    committed_epoch = db->TableLayoutEpoch(pid);
+    analyzed_ms = db->TablePersistedAnalyzedAtMs("ep_t");
+
+    // Rolled-back DML advances in-memory LayoutGeneration, not committed epoch.
+    {
+      TransactionContext rb = db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, t, db->GetTable(rb, "ep_t"));
+      const uint64_t gen_before = t.LayoutGeneration();
+      ASSERT_SUCCESS(t.Insert(rb.txn_, Row({Value(int64_t{2})})).GetStatus());
+      ASSERT_SUCCESS(rb.txn_.Abort());
+      EXPECT_GT(t.LayoutGeneration(), gen_before);
+    }
+    EXPECT_EQ(db->TableLayoutEpoch(pid), committed_epoch);
+
+    Database::SharedCeFeedbackSnapshot snap;
+    snap.has_schema_epoch = true;
+    snap.schema_epoch = db->SchemaEpoch();
+    snap.table_metas.push_back(Database::SharedCeFeedbackTableMeta{
+        .table = "ep_t",
+        .first_pid = pid,
+        .layout_epoch = committed_epoch,
+        .stats_epoch = db->TableStatsEpoch("ep_t"),
+        .analyzed_at_ms = analyzed_ms});
+    snap.template_entries.push_back(
+        Database::SharedCeFeedbackTemplateEntry{.plan_signature = 0x7777ULL,
+                                                .layout_generation = 0x22ULL,
+                                                .log_ratio_ema = 2.0,
+                                                .sample_count = 3,
+                                                .tables = {"ep_t"}});
+    db->MergeSharedCeFeedback(snap);
+    EXPECT_EQ(db->ExportSharedCeFeedback().template_entries.size(), 1U);
+    ASSERT_SUCCESS(
+        db->WriteCheckpoint(/*allow_auto_compaction=*/false).GetStatus());
+
+    // Capture pre-ANALYZE .cefb bytes to simulate a crash before sidecar flush.
+    std::ifstream ifs(cefb_path, std::ios::binary);
+    ASSERT_TRUE(ifs.good());
+    saved_cefb_bytes.assign((std::istreambuf_iterator<char>(ifs)),
+                            std::istreambuf_iterator<char>());
+    ASSERT_FALSE(saved_cefb_bytes.empty());
+
+    // Run ANALYZE, then restore old .cefb to simulate crash right after commit.
+    {
+      TransactionContext an = db->BeginContext();
+      ASSERT_SUCCESS(db->RefreshStatistics(an, "ep_t"));
+      ASSERT_SUCCESS(an.PreCommit());
+    }
+    EXPECT_NE(db->TablePersistedAnalyzedAtMs("ep_t"), analyzed_ms);
+    EXPECT_TRUE(db->ExportSharedCeFeedback().template_entries.empty());
+  }
+
+  // Simulate crash: stale pre-ANALYZE .cefb survived on disk.
+  {
+    std::FILE* fp = std::fopen(cefb_path.c_str(), "wb");
+    ASSERT_NE(fp, nullptr);
+    ASSERT_EQ(
+        std::fwrite(saved_cefb_bytes.data(), 1, saved_cefb_bytes.size(), fp),
+        saved_cefb_bytes.size());
+    ASSERT_EQ(std::fclose(fp), 0);
+  }
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, reopened,
+                        Database::Create(path));
+  EXPECT_TRUE(reopened->ExportSharedCeFeedback().template_entries.empty());
   reopened->DeleteAll();
 }
 

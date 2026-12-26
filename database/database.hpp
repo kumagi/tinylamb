@@ -230,6 +230,12 @@ class Database final : public CatalogReader {
   // Per-table statistics epoch (backed by analyze_generation; incremented on
   // commit only, never on rollback). Case-insensitive on `canonical`.
   [[nodiscard]] uint64_t TableStatsEpoch(std::string_view canonical) const;
+  // Committed per-table layout epoch from PageManager (never bumped by
+  // rolled-back DML). Defaults to 1 when no persisted metadata exists yet.
+  [[nodiscard]] uint64_t TableLayoutEpoch(page_id_t first_pid) const;
+  // Persisted TLSTMET9 analyzed_at_ms for `canonical` (0 if unanalyzed).
+  [[nodiscard]] int64_t TablePersistedAnalyzedAtMs(
+      std::string_view canonical) const;
   [[nodiscard]] std::string TableLastAutoAnalyzeError(
       std::string_view table_name) const;
   struct AutoAnalyzePolicy {
@@ -272,6 +278,7 @@ class Database final : public CatalogReader {
     page_id_t first_pid{0};
     uint64_t layout_epoch{1};
     uint64_t stats_epoch{0};
+    int64_t analyzed_at_ms{0};
   };
   struct SharedCeFeedbackExactEntry {
     uint64_t plan_signature{0};
@@ -566,6 +573,7 @@ class Database final : public CatalogReader {
     uint64_t committed_deleted_mutations{0};
     uint64_t analyze_generation{0};
     uint64_t layout_generation{0};
+    int64_t persisted_analyzed_at_ms{0};
     // Monotonic (steady_clock) timestamp in ms; may be negative after reopen
     // when persisted wall-clock age exceeds current host uptime.
     int64_t last_analyzed_steady_ms{0};
@@ -586,7 +594,8 @@ class Database final : public CatalogReader {
   void MarkTableStatsPublished(std::string_view canonical_name,
                                page_id_t first_pid, uint64_t layout_generation,
                                uint64_t rows,
-                               uint64_t auto_analyze_run_token = 0);
+                               uint64_t auto_analyze_run_token = 0,
+                               int64_t analyzed_at_ms = 0);
   Status UpdateStatisticsInternal(TransactionContext& ctx,
                                   std::string_view schema_name,
                                   const TableStatistics& ts,

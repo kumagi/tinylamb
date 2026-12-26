@@ -388,7 +388,7 @@ class SqlEngine {
   ForUpdateWaitMode for_update_wait_mode_{ForUpdateWaitMode::kWait};
   using CeFeedbackTableMetaMap =
       std::unordered_map<std::string,
-                         std::tuple<page_id_t, uint64_t, uint64_t>>;
+                         std::tuple<page_id_t, uint64_t, uint64_t, int64_t>>;
   std::shared_ptr<feedback::CeFeedbackCache> ce_feedback_ =
       std::make_shared<feedback::CeFeedbackCache>(512);
   std::shared_ptr<CeFeedbackTableMetaMap> ce_feedback_table_metas_ =

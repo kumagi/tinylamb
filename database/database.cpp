@@ -1001,6 +1001,7 @@ StatusOr<std::unique_ptr<Database>> Database::Create(std::string_view dbname,
         DecrementPendingHint(database->dirty_tables_hint_);
       }
       entry.layout_generation = s.layout_generation;
+      entry.persisted_analyzed_at_ms = s.analyzed_at_ms;
       if (s.analyzed_at_ms > 0) {
         entry.last_analyzed_steady_ms = PersistedWallMsToSteadyMs(
             s.analyzed_at_ms, wall_now_ms, steady_now_ms);
@@ -4456,42 +4457,69 @@ Status Database::UpdateStatisticsInternal(TransactionContext& ctx,
     }
   }
   const std::string canonical(schema.Name());
+  const std::string lower_canonical = AsciiToLower(canonical);
+  int64_t prev_analyzed_at_ms = 0;
+  {
+    std::scoped_lock f_lock(stats_freshness_mu_);
+    if (auto it = stats_freshness_.find(lower_canonical);
+        it != stats_freshness_.end()) {
+      prev_analyzed_at_ms = it->second.persisted_analyzed_at_ms;
+    }
+  }
+  int64_t persisted_analyzed_at_ms = ts.AnalyzedAtMs();
+  if (prev_analyzed_at_ms > 0 && persisted_analyzed_at_ms > 0 &&
+      persisted_analyzed_at_ms == prev_analyzed_at_ms) {
+    persisted_analyzed_at_ms = prev_analyzed_at_ms + 1;
+  }
+  std::optional<TableStatistics> bumped_ts;
+  const TableStatistics* to_write = &ts;
+  if (persisted_analyzed_at_ms != ts.AnalyzedAtMs()) {
+    bumped_ts.emplace(ts);
+    bumped_ts->SetAnalyzedAtMs(persisted_analyzed_at_ms);
+    to_write = &*bumped_ts;
+  }
   bool any_written = false;
-  const Status updated =
-      WriteSplitStatistics(statistics_, ctx.txn_, canonical, ts, &any_written);
+  const Status updated = WriteSplitStatistics(statistics_, ctx.txn_, canonical,
+                                              *to_write, &any_written);
   if (updated == Status::kSuccess) {
     // Statistics updates are not schema changes: mark the transaction stats-
     // dirty rather than calling MarkCatalogMutated so global SchemaEpoch stays
     // stable for unrelated tables while stats caches remain MVCC-isolated.
-    ctx.txn_.MarkStatsDirty(AsciiToLower(canonical));
+    ctx.txn_.MarkStatsDirty(lower_canonical);
     ctx.txn_.NoteTableStatsReset(tbl.FirstPageId(), tbl.IncarnationState(),
-                                 ts.LayoutGeneration(), ts.ModificationCount());
+                                 to_write->LayoutGeneration(),
+                                 to_write->ModificationCount());
     ctx.EraseCachedRelation(canonical);
     if (schema_name != canonical) {
       ctx.EraseCachedRelation(schema_name);
     }
     // A rolled-back ANALYZE must not clear pending work for committed rows or
     // advance TableStatsEpoch.
-    auto published_gen = std::make_shared<uint64_t>(ts.LayoutGeneration());
-    if (ts.IsMeasured() && !ts.IsSampled() && ts.ModificationCount() == 0 &&
-        ts.LayoutGeneration() != 0 && !tbl.RowsRewrittenInPlace() &&
+    auto published_gen =
+        std::make_shared<uint64_t>(to_write->LayoutGeneration());
+    if (to_write->IsMeasured() && !to_write->IsSampled() &&
+        to_write->ModificationCount() == 0 &&
+        to_write->LayoutGeneration() != 0 && !tbl.RowsRewrittenInPlace() &&
         ctx.txn_.CanPreBumpSameTxnStats(tbl.FirstPageId(),
-                                        ts.LayoutGeneration())) {
+                                        to_write->LayoutGeneration())) {
       ctx.NotePendingStatsGenRewrite(canonical, tbl.FirstPageId(),
-                                     ts.LayoutGeneration(), published_gen);
+                                     to_write->LayoutGeneration(),
+                                     published_gen);
     }
-    ctx.txn_.AddFinishHook(MakeFinishHook(
-        [this, canonical, pid = tbl.FirstPageId(),
-         published_gen = std::move(published_gen), rows = ts.Rows(),
-         auto_analyze_run_token](TransactionStatus status) {
+    ctx.txn_.AddFinishHook(
+        MakeFinishHook([this, canonical, pid = tbl.FirstPageId(),
+                        published_gen = std::move(published_gen),
+                        rows = to_write->Rows(), auto_analyze_run_token,
+                        persisted_analyzed_at_ms](TransactionStatus status) {
           if (status == TransactionStatus::kCommitted) {
             MarkTableStatsPublished(canonical, pid, *published_gen, rows,
-                                    auto_analyze_run_token);
+                                    auto_analyze_run_token,
+                                    persisted_analyzed_at_ms);
           }
         }));
   } else if (any_written) {
     ctx.txn_.MarkFailed();
-    ctx.txn_.MarkStatsDirty(AsciiToLower(canonical));
+    ctx.txn_.MarkStatsDirty(lower_canonical);
     ctx.EraseCachedRelation(canonical);
     if (schema_name != canonical) {
       ctx.EraseCachedRelation(schema_name);
@@ -5731,7 +5759,8 @@ void Database::MarkTableStatsPublished(std::string_view canonical_name,
                                        page_id_t first_pid,
                                        uint64_t layout_generation,
                                        uint64_t rows,
-                                       uint64_t auto_analyze_run_token) {
+                                       uint64_t auto_analyze_run_token,
+                                       int64_t analyzed_at_ms) {
   const int64_t now_ms = SteadyNowMs();
   const std::string key = AsciiToLower(canonical_name);
   {
@@ -5771,6 +5800,9 @@ void Database::MarkTableStatsPublished(std::string_view canonical_name,
       dirty_tables_hint_.fetch_add(1, std::memory_order_relaxed);
     }
     entry.layout_generation = layout_generation;
+    if (analyzed_at_ms > 0) {
+      entry.persisted_analyzed_at_ms = analyzed_at_ms;
+    }
     entry.last_analyzed_steady_ms = now_ms;
     entry.has_last_analyzed = true;
     entry.next_retry_ms = 0;
@@ -5794,6 +5826,12 @@ void Database::MarkTableStatsPublished(std::string_view canonical_name,
     }
   }
   InvalidateSharedCeFeedbackTable(key);
+  if (!shutting_down_.load(std::memory_order_acquire)) {
+    if (const Status st = PersistSharedCeFeedback(); !st.ok()) {
+      LOG(WARN) << "MarkTableStatsPublished: failed to persist CE feedback: "
+                << st.GetMessage();
+    }
+  }
 }
 
 void Database::RecordTableDmlCommitted(std::string_view table_name,
@@ -5894,6 +5932,23 @@ uint64_t Database::TableStatsEpoch(std::string_view canonical) const {
   std::scoped_lock lock(stats_freshness_mu_);
   const auto it = stats_freshness_.find(key);
   return it != stats_freshness_.end() ? it->second.analyze_generation : 0;
+}
+
+uint64_t Database::TableLayoutEpoch(page_id_t first_pid) const {
+  if (storage_ != nullptr && storage_->pm_ != nullptr && first_pid != 0) {
+    if (const auto lm = storage_->pm_->GetTableLayoutMeta(first_pid);
+        lm.has_value() && lm->layout_epoch != 0) {
+      return lm->layout_epoch;
+    }
+  }
+  return 1;
+}
+
+int64_t Database::TablePersistedAnalyzedAtMs(std::string_view canonical) const {
+  const std::string key = AsciiToLower(canonical);
+  std::scoped_lock lock(stats_freshness_mu_);
+  const auto it = stats_freshness_.find(key);
+  return it != stats_freshness_.end() ? it->second.persisted_analyzed_at_ms : 0;
 }
 
 std::string Database::TableLastAutoAnalyzeError(
@@ -8598,7 +8653,7 @@ void Database::DeleteAll() { std::ignore = TryDeleteAll(); }
 namespace {
 
 constexpr std::string_view kCeFeedbackMagic = "TLCEFB01";
-constexpr uint32_t kCeFeedbackFormatVersion = 1;
+constexpr uint32_t kCeFeedbackFormatVersion = 2;
 constexpr size_t kMaxCeFeedbackFileBytes = size_t{16} << 20;
 constexpr size_t kMaxCeFeedbackTableNameBytes = 512;
 constexpr size_t kMaxCeFeedbackTableMetas = 4096;
@@ -8657,15 +8712,11 @@ void Database::MergeSharedCeFeedback(const SharedCeFeedbackSnapshot& snap) {
       continue;
     }
     const std::string lower = AsciiToLower(m.table);
-    uint64_t live_layout = m.layout_epoch;
-    if (storage_ != nullptr && storage_->pm_ != nullptr && m.first_pid != 0) {
-      if (const auto lm = storage_->pm_->GetTableLayoutMeta(m.first_pid);
-          lm.has_value()) {
-        live_layout = lm->layout_epoch;
-      }
-    }
+    const uint64_t live_layout = TableLayoutEpoch(m.first_pid);
     const uint64_t live_stats = TableStatsEpoch(lower);
-    if (live_layout != m.layout_epoch || live_stats != m.stats_epoch) {
+    const int64_t live_analyzed = TablePersistedAnalyzedAtMs(lower);
+    if (live_layout != m.layout_epoch || live_stats != m.stats_epoch ||
+        live_analyzed != m.analyzed_at_ms) {
       invalid_tables.insert(lower);
       continue;
     }
@@ -8923,7 +8974,7 @@ Status Database::PersistSharedCeFeedback() {
   enc << kCeFeedbackFormatVersion;
   enc << static_cast<uint32_t>(metas.size());
   for (const SharedCeFeedbackTableMeta& m : metas) {
-    enc << m.table << m.first_pid << m.layout_epoch;
+    enc << m.table << m.first_pid << m.layout_epoch << m.analyzed_at_ms;
   }
   enc << static_cast<uint32_t>(exact_entries.size());
   for (const SharedCeFeedbackExactEntry& e : exact_entries) {
@@ -9094,7 +9145,7 @@ Status Database::LoadSharedCeFeedback() {
   persisted_metas.reserve(meta_count);
   for (uint32_t i = 0; i < meta_count; ++i) {
     SharedCeFeedbackTableMeta m;
-    dec >> m.table >> m.first_pid >> m.layout_epoch;
+    dec >> m.table >> m.first_pid >> m.layout_epoch >> m.analyzed_at_ms;
     if (dec.Failed() || m.table.empty() ||
         m.table.size() > kMaxCeFeedbackTableNameBytes) {
       return Err(StatusCode::kCorrupt,
@@ -9180,14 +9231,9 @@ Status Database::LoadSharedCeFeedback() {
           tbl.FirstPageId() != m.first_pid) {
         continue;
       }
-      uint64_t live_layout = 1;
-      if (storage_->pm_ != nullptr) {
-        if (const auto lm = storage_->pm_->GetTableLayoutMeta(m.first_pid);
-            lm.has_value()) {
-          live_layout = lm->layout_epoch;
-        }
-      }
-      if (live_layout != m.layout_epoch) {
+      const uint64_t live_layout = TableLayoutEpoch(m.first_pid);
+      const int64_t live_analyzed = TablePersistedAnalyzedAtMs(m.table);
+      if (live_layout != m.layout_epoch || live_analyzed != m.analyzed_at_ms) {
         continue;
       }
       m.stats_epoch = TableStatsEpoch(m.table);
