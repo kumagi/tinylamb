@@ -146,6 +146,16 @@ class Optimizer {
       const Expression& having = nullptr, const GroupingTailSpec& tail = {});
 };
 
+// Returns true when `a` and `b` share the exact physical join-key encoding
+// (type, signedness, bool, vector, recursive STRUCT/ARRAY structure, and nested
+// widths/collations). Nested collations and top-level collations on composite
+// columns are always rejected because join-key normalization only covers
+// top-level scalars. Pass `require_equal_top_collation = false` for hash-join
+// key matching where top-level scalar collation coercion is handled separately.
+[[nodiscard]] bool SamePhysicalJoinColumn(
+    const Column& a, const Column& b, int depth = 0, bool nested = false,
+    bool require_equal_top_collation = true);
+
 }  // namespace tinylamb
 
 #endif  // TINYLAMB_OPTIMIZER_HPP

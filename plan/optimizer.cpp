@@ -2355,15 +2355,22 @@ bool ColNonNull(const ScopeMaps& sc, const Col& col, TransactionContext& ctx) {
   return c != nullptr && c->IsNotNull();
 }
 
+}  // namespace
+
 bool SamePhysicalJoinColumn(const Column& a,
                             const Column& b,  // NOLINT(misc-no-recursion)
-                            size_t depth = 0, bool nested = false) {
-  if (depth > Column::kMaxNestingDepth || a.Type() != b.Type() ||
-      a.IsUnsigned() != b.IsUnsigned() || a.IsBool() != b.IsBool() ||
-      a.IsVector() != b.IsVector() || a.GetCollation() != b.GetCollation()) {
+                            int depth, bool nested,
+                            bool require_equal_top_collation) {
+  if (depth < 0 || std::cmp_greater(depth, Column::kMaxNestingDepth) ||
+      a.Type() != b.Type() || a.IsUnsigned() != b.IsUnsigned() ||
+      a.IsBool() != b.IsBool() || a.IsVector() != b.IsVector()) {
     return false;
   }
-  // Reject any nested collation (hash-join key encoding only normalizes
+  if ((nested || require_equal_top_collation) &&
+      a.GetCollation() != b.GetCollation()) {
+    return false;
+  }
+  // Reject any nested collation (hash/merge join key encoding only normalizes
   // top-level collation) and nested sub-type widths (e.g. ARRAY<INT32> vs
   // ARRAY<INT64> encode distinct runtime element type names).
   if (nested &&
@@ -2372,24 +2379,29 @@ bool SamePhysicalJoinColumn(const Column& a,
        a.GetDeclaredNumericKind() != b.GetDeclaredNumericKind())) {
     return false;
   }
-  if (a.Type() == VT::kStruct || a.Type() == VT::kArray) {
-    if (!a.HasNestedType() || !b.HasNestedType()) {
+  if (a.Type() == ValueType::kStruct || a.Type() == ValueType::kArray) {
+    if (a.GetCollation() != static_cast<uint8_t>(Collation::kNone) ||
+        b.GetCollation() != static_cast<uint8_t>(Collation::kNone) ||
+        !a.HasNestedType() || !b.HasNestedType()) {
       return false;
     }
     const auto& an = a.NestedColumns();
     const auto& bn = b.NestedColumns();
     if (an.empty() || an.size() != bn.size() ||
-        (a.Type() == VT::kArray && an.size() != 1)) {
+        (a.Type() == ValueType::kArray && an.size() != 1)) {
       return false;
     }
     for (size_t i = 0; i < an.size(); ++i) {
-      if (!SamePhysicalJoinColumn(an[i], bn[i], depth + 1, /*nested=*/true)) {
+      if (!SamePhysicalJoinColumn(an[i], bn[i], depth + 1, /*nested=*/true,
+                                  require_equal_top_collation)) {
         return false;
       }
     }
   }
   return true;
 }
+
+namespace {
 
 bool SamePhysicalJoinColType(const ScopeMaps& osc, const Col& oc,
                              const ScopeMaps& isc, const Col& ic,

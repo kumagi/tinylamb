@@ -11107,4 +11107,54 @@ TEST_F(OptimizerTest, DphypCePreservesOuterMixedInnerAndApplyEdgeUnderApply) {
   EXPECT_EQ(qd_rows.size(), 10U);
 }
 
+TEST(SamePhysicalJoinColumnTest, ScalarsCollationsAndComposites) {
+  Column i64("x", ValueType::kInt64);
+  Column i32("x", ValueType::kInt64);
+  i32.SetIntegerBits(32);
+  Column u64("x", ValueType::kInt64);
+  u64.SetUnsigned(true);
+  Column bcol("x", ValueType::kInt64);
+  bcol.SetBool(true);
+  Column s_bin("s", ValueType::kVarChar);
+  Column s_ci("s", ValueType::kVarChar);
+  s_ci.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  auto mk_struct = [](std::vector<Column> fields) {
+    Column c("st", ValueType::kStruct);
+    EXPECT_EQ(c.SetNestedColumns(std::move(fields)), Status::kSuccess);
+    return c;
+  };
+  auto mk_array = [](Column elem) {
+    Column c("ar", ValueType::kArray);
+    EXPECT_EQ(c.SetNestedColumns({std::move(elem)}), Status::kSuccess);
+    return c;
+  };
+
+  EXPECT_TRUE(SamePhysicalJoinColumn(i64, i64));
+  EXPECT_TRUE(SamePhysicalJoinColumn(i64, i32));
+  EXPECT_FALSE(SamePhysicalJoinColumn(i64, u64));
+  EXPECT_FALSE(SamePhysicalJoinColumn(i64, bcol));
+  EXPECT_FALSE(SamePhysicalJoinColumn(i64, i64, /*depth=*/-1));
+  EXPECT_FALSE(SamePhysicalJoinColumn(
+      i64, i64, /*depth=*/static_cast<int>(Column::kMaxNestingDepth) + 1));
+
+  EXPECT_TRUE(SamePhysicalJoinColumn(s_ci, s_ci));
+  EXPECT_FALSE(SamePhysicalJoinColumn(s_bin, s_ci));
+  EXPECT_TRUE(SamePhysicalJoinColumn(s_bin, s_ci, /*depth=*/0, /*nested=*/false,
+                                     /*require_equal_top_collation=*/false));
+
+  EXPECT_TRUE(SamePhysicalJoinColumn(mk_struct({i64}), mk_struct({i64})));
+  EXPECT_FALSE(SamePhysicalJoinColumn(mk_struct({i64}), mk_struct({i32})));
+  EXPECT_FALSE(
+      SamePhysicalJoinColumn(mk_struct({i64}), mk_struct({i64, s_bin})));
+  EXPECT_FALSE(SamePhysicalJoinColumn(mk_struct({s_ci}), mk_struct({s_ci})));
+  EXPECT_FALSE(SamePhysicalJoinColumn(mk_struct({s_bin}), mk_struct({s_ci}),
+                                      /*depth=*/0, /*nested=*/false,
+                                      /*require_equal_top_collation=*/false));
+  Column i64_elem("", ValueType::kInt64);
+  Column i32_elem("", ValueType::kInt64);
+  i32_elem.SetIntegerBits(32);
+  EXPECT_FALSE(SamePhysicalJoinColumn(mk_array(i32_elem), mk_array(i64_elem)));
+  EXPECT_TRUE(SamePhysicalJoinColumn(mk_array(i64_elem), mk_array(i64_elem)));
+}
+
 }  // namespace tinylamb
