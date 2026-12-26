@@ -9955,6 +9955,64 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(
     AppendLeafSources(sources, &leaves);
   }
 
+  // Names resolve to their first match from here on: qualify the bare ones that
+  // one FROM item in [first, last) declares and reject those that several do.
+  // `outputs`, if any, are the SELECT items whose names the clause may refer to
+  // instead.
+  string ambiguous;
+  const auto bind_bare_names = [&](const Expr& root, size_t first, size_t last,
+                                   const vector<NamedExpr>* outputs) {
+    return MapExpression(
+        root, [](const Expr&) { return true; },
+        [&](const Expr& n) -> Expr {
+          if (!IsBareCol(n) || AsCol(n).name == "*") {
+            return n;
+          }
+          const string& name = AsCol(n).name;
+          const Column* owner = nullptr;
+          bool repeated = false;
+          for (size_t i = first; i < last; ++i) {
+            if (const Column* column = FindColumnCi(leaf_schemas[i], name)) {
+              repeated |= owner != nullptr;
+              owner = column;
+            }
+          }
+          if (!repeated) {
+            return owner != nullptr ? ColumnValueExp(owner->Name()) : n;
+          }
+          if (outputs == nullptr ||
+              rg::count_if(*outputs, [&](const NamedExpr& item) {
+                return EqCi(sr::ExplicitOrColumnOutputName(item), name);
+              }) != 1) {
+            ambiguous = name;
+          }
+          return n;
+        });
+  };
+  const auto bind_from = [&](auto& self, vector<SelSrc>* list,
+                             size_t* next) -> void {
+    const size_t first = *next;
+    for (SelSrc& src : *list) {
+      if (src.nested_sources.empty()) {
+        src.unnest = bind_bare_names(src.unnest, first, *next, nullptr);
+        ++*next;
+      } else {
+        self(self, &src.nested_sources, next);
+      }
+      src.join_condition =
+          bind_bare_names(src.join_condition, first, *next, nullptr);
+    }
+  };
+  const auto ambiguous_name = [&] {
+    return StatusError(SC::kAmbiguousQuery, "ambiguous column " + ambiguous);
+  };
+  size_t bound_leaves = 0;
+  bind_from(bind_from, &sources, &bound_leaves);
+  (void)bind_bare_names(select.WhereClause(), 0, leaves.size(), nullptr);
+  if (!ambiguous.empty()) {
+    return ambiguous_name();
+  }
+
   LogicalPlanBuilder builder;
   size_t unnest_idx = 0, apply_idx = 0, rec_cte_idx = 0;
   // Relations readable without a row of the preceding FROM items.
@@ -10048,37 +10106,13 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(
         depth != nullptr ? optional<RecursiveDepthSpec>(*depth) : nullopt,
         "rec_cte_" + to_string(rec_cte_idx++));
   };
-  // Qualifies the bare columns of an ON condition over leaves [first, last).
-  const auto qualify_on = [&](const Expr& on, size_t first, size_t last) {
-    return MapExpression(
-        on, [](const Expr&) { return true; },
-        [&](const Expr& n) -> Expr {
-          if (!IsBareCol(n)) {
-            return n;
-          }
-          const string& name = AsCol(n).name;
-          optional<CN> owner;
-          for (size_t i = first; i < last; ++i) {
-            if (const Column* col = FindColumnCi(leaf_schemas[i], name)) {
-              if (owner.has_value()) {
-                return n;
-              }
-              owner = col->Name();
-            }
-          }
-          return owner.has_value() ? ColumnValueExp(*owner) : n;
-        });
-  };
   // Joins a FROM list left to right, as its text associates.
-  size_t next_leaf = 0;
   const auto build_in_order =
       [&](auto& self, const vector<SelSrc>& srcs) -> StatusOr<LogicalNodePtr> {
-    const size_t first_leaf = next_leaf;
     LogicalNodePtr current;
     for (const SelSrc& src : srcs) {
       const bool nested = !src.nested_sources.empty();
       if (!nested && !is_plain_leaf(src)) {
-        ++next_leaf;
         StatusOr<LogicalNodePtr> appended =
             append_dependent(std::move(current), src);
         if (!appended.HasValue()) {
@@ -10086,9 +10120,7 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(
         }
         current = appended.MoveValue();
         if (src.unnest && src.join_type != JT::kLeft && src.join_condition) {
-          current = builder.Select(
-              std::move(current),
-              qualify_on(src.join_condition, first_leaf, next_leaf));
+          current = builder.Select(std::move(current), src.join_condition);
         }
         continue;
       }
@@ -10100,14 +10132,13 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(
         }
         right = built.MoveValue();
       } else {
-        ++next_leaf;
         right = build_plain_leaf(src);
       }
       if (!current) {
         current = std::move(right);
         continue;
       }
-      const Expr on = qualify_on(src.join_condition, first_leaf, next_leaf);
+      const Expr& on = src.join_condition;
       if (IsOuterJoinType(src.join_type)) {
         current = builder.Join(std::move(current), std::move(right),
                                cascades::LogicalOperator::kOuterJoin,
@@ -10362,7 +10393,6 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(
       *out = ColumnValueExp(CN(core_alias, core_names[hit]));
       return true;
     };
-    string ambiguous;
     const auto respell = [&](const Expr& root, bool sees_aliases) -> Expr {
       const auto visit = [&](auto& self, const Expr& e) -> Expr {
         return MapExpression(
@@ -10441,7 +10471,7 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(
     }
     outer.SetOrderBy(std::move(order_by));
     if (!ambiguous.empty()) {
-      return StatusError(SC::kAmbiguousQuery, "ambiguous column " + ambiguous);
+      return ambiguous_name();
     }
     SelSrc core_src;
     core_src.table = core_alias;
@@ -10459,6 +10489,20 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(
         ctx, make_unique<SelStmt>(std::move(outer)), derived_plan_out);
     inherited_shared_ctes_ = std::move(prev_ctes);
     return res;
+  }
+
+  for (const NamedExpr& item : select_items) {
+    (void)bind_bare_names(item.expression, 0, leaves.size(), nullptr);
+  }
+  for (const Expr& key : select.GroupBy()) {
+    (void)bind_bare_names(key, 0, leaves.size(), &select_items);
+  }
+  (void)bind_bare_names(select.Having(), 0, leaves.size(), &select_items);
+  for (const auto& term : select.OrderBy()) {
+    (void)bind_bare_names(term.expression, 0, leaves.size(), &select_items);
+  }
+  if (!ambiguous.empty()) {
+    return ambiguous_name();
   }
 
   if (!select.GroupBy().empty() || HasAnySelectAggregate(select) ||
@@ -14125,6 +14169,26 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
               key_sources[k].insert(i);
             }
           }
+          // ON reads a bare merged column unless another operand has one too.
+          list[i].join_condition = MapExpression(
+              list[i].join_condition, [](const Expr&) { return true; },
+              [&](const Expr& n) -> Expr {
+                if (!IsBareCol(n)) {
+                  return n;
+                }
+                const auto it = coalesced.find(AsciiToLower(AsCol(n).name));
+                if (it == coalesced.end()) {
+                  return n;
+                }
+                const auto& merged_parts = key_sources[it->first];
+                for (size_t j = 0; j <= i; ++j) {
+                  if (!merged_parts.contains(j) &&
+                      find_in_part(parts[j], it->first) != nullptr) {
+                    return n;
+                  }
+                }
+                return it->second;
+              });
           continue;
         }
         Expr new_cond;

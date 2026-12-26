@@ -1320,4 +1320,49 @@ TEST_F(ParenthesizedJoinScopeTest, UsingRejectsColumnsEitherSideLacks) {
   }
 }
 
+TEST_F(UnnestStructFieldTest, BareNamesOfTwoRelationsAreAmbiguous) {
+  Query("CREATE TABLE tx (x INT64)");
+  Query("INSERT INTO tx VALUES (1)");
+
+  ExpectAll({
+      {"SELECT tx.x FROM tx, UNNEST([7]) AS x", "1"},
+      {"SELECT x.x FROM tx, UNNEST([7]) AS x", "7"},
+      {"SELECT x, y FROM tx, UNNEST([7]) AS y", "1,7"},
+      {"SELECT tx.x + 1 AS y FROM tx, UNNEST([7]) AS x ORDER BY y", "2"},
+      // ORDER BY and GROUP BY may name the one output column instead.
+      {"SELECT tx.x FROM tx, UNNEST([7]) AS x ORDER BY x", "1"},
+      {"SELECT x.x AS x, COUNT(*) FROM tx, UNNEST([7]) AS x GROUP BY x", "7,1"},
+      // UNNEST reads only the relations before it.
+      {"SELECT y FROM f, UNNEST([id]) AS y, b WHERE b.id = 4 ORDER BY 1",
+       "1;2;3"},
+      // USING leaves one column of the name.
+      {"SELECT id, x FROM f JOIN b USING (id), UNNEST(b.arr) AS x "
+       "WHERE id > 1 ORDER BY id",
+       "2,5"},
+      {"SELECT id, COUNT(*) FROM f JOIN b USING (id), UNNEST(b.arr) AS x "
+       "GROUP BY id ORDER BY id",
+       "1,2;2,1"},
+      {"SELECT id, x FROM f JOIN b USING (id) JOIN tx ON id = tx.x, "
+       "UNNEST(b.arr) AS y JOIN UNNEST([7]) AS z ON id < z ORDER BY y",
+       "1,1;1,1"},
+  });
+  for (const std::string& sql : {
+           "SELECT x FROM tx, UNNEST([7]) AS x",
+           "SELECT x + 1 AS y FROM tx, UNNEST([7]) AS x",
+           "SELECT 1 FROM tx, UNNEST([7]) AS x WHERE x > 0",
+           "SELECT 1 FROM tx JOIN UNNEST([7]) AS x ON x > 0",
+           "SELECT 1 FROM tx LEFT JOIN UNNEST([7]) AS x ON x > 0",
+           "SELECT MAX(x) FROM tx, UNNEST([7]) AS x",
+           "SELECT COUNT(*) FROM tx, UNNEST([7]) AS x GROUP BY x",
+           "SELECT 1 AS one FROM tx, UNNEST([7]) AS x ORDER BY x",
+           "SELECT * FROM tx, UNNEST([7]) AS x ORDER BY x",
+           "SELECT x FROM f JOIN b ON f.id = b.id, UNNEST([id]) AS x",
+           "SELECT ROW_NUMBER() OVER () FROM tx, UNNEST([7]) AS x WHERE x > 0",
+           "SELECT id FROM f JOIN b USING (id), s, UNNEST(b.arr) AS x",
+       }) {
+    EXPECT_NE(ErrorOf(sql).find("ambiguous"), std::string::npos)
+        << sql << ": " << ErrorOf(sql);
+  }
+}
+
 }  // namespace tinylamb
