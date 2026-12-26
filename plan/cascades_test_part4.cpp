@@ -11512,4 +11512,49 @@ TEST(CascadesTest, LateMatOrderExtractionAndExhaustiveColumnIdentity) {
   db->DeleteAll();
 }
 
+TEST(CascadesTest, MergeEmptyUnreferencedDerivedGroupSkipsInvalidation) {
+  const Schema sc("t", {Column("a", ValueType::kInt64)});
+  Memo memo;
+  const GroupId leaf = memo.Build({"t"});
+  memo.SetTableSchemas({{"t", sc}});
+  const Expression pred = EqExp("t.a", Value(int64_t{7}));
+  const GroupId keep = memo.EnsureDerivedGroup({"t"}, "sel_keep");
+  ASSERT_TRUE(memo.AddExpression(
+      keep, LogicalExpression{.operation = LogicalOperator::kSelection,
+                              .children = {leaf},
+                              .predicate = pred}));
+  const GroupId parent = memo.EnsureDerivedGroup({"t"}, "proj_parent");
+  ASSERT_TRUE(memo.AddExpression(
+      parent, LogicalExpression{.operation = LogicalOperator::kProjection,
+                                .children = {keep},
+                                .target_list = {NamedExpression(
+                                    "a", ColumnValueExp("t.a"))}}));
+  (void)memo.DrainInvalidatedGroups();
+  (void)memo.DrainTouchedGroups();
+  const size_t rev_before = memo.Revision();
+
+  const GroupId drop = memo.EnsureDerivedGroup({"t"}, "sel_dup_fresh");
+  ASSERT_TRUE(memo.AddExpression(
+      drop, LogicalExpression{.operation = LogicalOperator::kSelection,
+                              .children = {leaf},
+                              .predicate = pred}));
+
+  EXPECT_EQ(memo.FindGroup(drop), memo.FindGroup(keep));
+  EXPECT_TRUE(memo.DrainInvalidatedGroups().empty());
+  EXPECT_TRUE(memo.DrainTouchedGroups().empty());
+  EXPECT_EQ(memo.Revision(), rev_before);
+
+  // A non-empty derived group merge (even with duplicate expression) or a
+  // referenced empty derived group still emits invalidation.
+  const GroupId ref_drop = memo.EnsureDerivedGroup({"t"}, "sel_ref_drop");
+  const GroupId holder = memo.EnsureDerivedGroup({"t"}, "holder");
+  ASSERT_TRUE(memo.AddExpression(
+      holder, LogicalExpression{.operation = LogicalOperator::kLimit,
+                                .children = {ref_drop},
+                                .limit_count = 5}));
+  (void)memo.DrainInvalidatedGroups();
+  (void)memo.MergeGroups(keep, ref_drop);
+  EXPECT_FALSE(memo.DrainInvalidatedGroups().empty());
+}
+
 }  // namespace tinylamb::cascades

@@ -3259,11 +3259,21 @@ GroupId Memo::MergeGroups(GroupId raw_keep, GroupId raw_drop) {
       }
       RewriteGroupExpressionsForMerge(cp, &pending);
     }
-    invalidated_groups_.push_back(drop);
-    // Avoid re-touching/invalidating `keep` when an empty, unreferenced fresh
-    // derived group simply aliases onto `keep` via TryAddExpression.
-    if (ctx_changed || added_to_keep || !parents.empty() || had_deps ||
-        preserves_changed || je_changed) {
+    const bool keep_changed = ctx_changed || added_to_keep ||
+                              !parents.empty() || had_deps ||
+                              preserves_changed || je_changed;
+    const bool drop_join_enum =
+        drop < join_enumerated_.size() && join_enumerated_[drop] != 0;
+    const bool empty_unreferenced_derived =
+        !keep_changed && !dg.tag.empty() && moved.empty() && !drop_join_enum;
+    // Avoid re-touching/invalidating `keep` or its ancestors when an empty,
+    // unreferenced fresh derived group simply aliases onto `keep` via
+    // TryAddExpression (pushing `drop` would resolve to `keep` in
+    // drain_memo_events and trigger a full ancestor wipe and frame rebuild).
+    if (!empty_unreferenced_derived) {
+      invalidated_groups_.push_back(drop);
+    }
+    if (keep_changed) {
       kg.logical_properties_expression_count.reset();
       kg.logical_properties_stale = true;
       ++revision_;
