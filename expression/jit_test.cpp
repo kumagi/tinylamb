@@ -5238,7 +5238,7 @@ TEST(JitTest, Step0GroupAggAndProbeIrContracts) {
     const auto weighted_fn =
         ExtractIrFunction(ga_pre[i], "tinylamb_group_agg_exec_weighted_cold");
     if (!weighted_fn.empty()) {
-      saw_twosum |= ga_pre[i].find("twosum.check:") != std::string::npos;
+      saw_twosum |= ga_pre[i].find("twosum.p1:") != std::string::npos;
       continue;
     }
     EXPECT_NE(ga_pre[i].find("@llvm.prefetch"), std::string::npos)
@@ -10219,7 +10219,7 @@ TEST(JitTest, C1GroupAggSingleGroupPromoteInterleaveAndK5a) {
     ASSERT_EQ(pres.size(), 1U);
     ExpectCommonIrInvariants(pres[0], "ga_single.pre");
     const size_t k2_pos = pres[0].find("single.k2.b:");
-    const size_t k1_pos = pres[0].find("single.k1.h:");
+    const size_t k1_pos = pres[0].find("single.odd:");
     ASSERT_NE(k2_pos, std::string::npos);
     ASSERT_NE(k1_pos, std::string::npos);
     ASSERT_LT(k2_pos, k1_pos);
@@ -13611,7 +13611,7 @@ TEST(JitTest, ExactAddInlineSignedZeroAndGroupAggLazyK5bPrefetchAndWeights) {
   ASSERT_FALSE(lpres.empty());
   bool saw_k5b_go = false, saw_win3 = false;
   for (const auto& ir : lpres) {
-    saw_k5b_go |= ir.find("ga.k5b.go:") != std::string::npos;
+    saw_k5b_go |= ir.find("ga.k5b.tile.h:") != std::string::npos;
     saw_win3 |= ir.find("@TinylambExactAddWindow3(") != std::string::npos;
   }
   EXPECT_TRUE(saw_k5b_go);
