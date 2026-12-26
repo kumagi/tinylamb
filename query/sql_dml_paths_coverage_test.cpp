@@ -632,6 +632,108 @@ TEST_F(SqlDmlPathsCoverageTest, MaterializedViewRefreshToleratesRowCollation) {
   ExpectRows("SELECT COUNT(*) FROM mv", {Row({Value(0)})});
 }
 
+TEST_F(SqlDmlPathsCoverageTest,
+       MaterializedViewTracksSelfShadowingCteAndNestedJoinDeps) {
+  auto has_dep = [](const Database::MaterializedViewMeta& meta,
+                    const std::string& name) {
+    return std::ranges::any_of(
+        meta.base_deps, [&](const Database::MaterializedViewBaseDep& dep) {
+          return dep.table_name == name;
+        });
+  };
+  auto commit_and_begin = [&] {
+    ASSERT_EQ(context_->PreCommit(), Status::kSuccess);
+    context_ = std::make_unique<TransactionContext>(database_->BeginContext());
+  };
+
+  Query("CREATE TABLE dim (d_sk INT64, m INT64)");
+  Query("INSERT INTO dim VALUES (1, 100)");
+  Query("CREATE TABLE other_tbl (d_sk INT64, m INT64)");
+  Query("INSERT INTO other_tbl VALUES (7, 700)");
+  Query(
+      "CREATE MATERIALIZED VIEW mv_shadow AS "
+      "WITH dim AS (SELECT d_sk, m FROM dim) SELECT d_sk, m FROM dim");
+  Query(
+      "CREATE MATERIALIZED VIEW mv_outer_shadow AS "
+      "WITH dim AS (SELECT d_sk, m FROM other_tbl) "
+      "SELECT * FROM ("
+      "  WITH dim AS (SELECT d_sk, m FROM dim) SELECT d_sk, m FROM dim"
+      ")");
+  commit_and_begin();
+
+  Database::MaterializedViewMeta shadow_meta;
+  ASSIGN_OR_ASSERT_FAIL(
+      bool, shadow_fresh,
+      database_->IsMaterializedViewFresh(*context_, "mv_shadow", &shadow_meta));
+  EXPECT_TRUE(shadow_fresh);
+  EXPECT_TRUE(has_dep(shadow_meta, "dim"));
+
+  Database::MaterializedViewMeta outer_meta;
+  ASSIGN_OR_ASSERT_FAIL(bool, outer_fresh,
+                        database_->IsMaterializedViewFresh(
+                            *context_, "mv_outer_shadow", &outer_meta));
+  EXPECT_TRUE(outer_fresh);
+  EXPECT_TRUE(has_dep(outer_meta, "other_tbl"));
+  EXPECT_FALSE(has_dep(outer_meta, "dim"));
+
+  for (const char* dml : {"INSERT INTO dim VALUES (2, 200)",
+                          "UPDATE dim SET m = 300 WHERE d_sk = 2",
+                          "DELETE FROM dim WHERE d_sk = 2"}) {
+    SCOPED_TRACE(dml);
+    Query(dml);
+    commit_and_begin();
+    ASSIGN_OR_ASSERT_FAIL(
+        bool, fresh_after_dml,
+        database_->IsMaterializedViewFresh(*context_, "mv_shadow"));
+    EXPECT_FALSE(fresh_after_dml);
+    Query("REFRESH MATERIALIZED VIEW mv_shadow");
+    commit_and_begin();
+    ASSIGN_OR_ASSERT_FAIL(
+        bool, fresh_after_refresh,
+        database_->IsMaterializedViewFresh(*context_, "mv_shadow"));
+    EXPECT_TRUE(fresh_after_refresh);
+  }
+
+  Query("CREATE TABLE t1 (k INT64, a INT64)");
+  Query("CREATE TABLE t2 (k INT64, b INT64)");
+  Query("CREATE TABLE t3 (k INT64, c INT64)");
+  Query("INSERT INTO t1 VALUES (1, 10)");
+  Query("INSERT INTO t2 VALUES (1, 20)");
+  Query("INSERT INTO t3 VALUES (1, 30)");
+  Query(
+      "CREATE MATERIALIZED VIEW mv_nested AS "
+      "SELECT t1.k, t1.a, t2.b, t3.c "
+      "FROM (t1 JOIN t2 ON t1.k = t2.k) JOIN t3 ON t2.k = t3.k");
+  commit_and_begin();
+
+  Database::MaterializedViewMeta nested_meta;
+  ASSIGN_OR_ASSERT_FAIL(
+      bool, nested_fresh,
+      database_->IsMaterializedViewFresh(*context_, "mv_nested", &nested_meta));
+  EXPECT_TRUE(nested_fresh);
+  EXPECT_TRUE(has_dep(nested_meta, "t1"));
+  EXPECT_TRUE(has_dep(nested_meta, "t2"));
+  EXPECT_TRUE(has_dep(nested_meta, "t3"));
+
+  for (const char* dml :
+       {"INSERT INTO t1 VALUES (2, 11)", "UPDATE t2 SET b = 22 WHERE k = 1",
+        "DELETE FROM t3 WHERE k = 1"}) {
+    SCOPED_TRACE(dml);
+    Query(dml);
+    commit_and_begin();
+    ASSIGN_OR_ASSERT_FAIL(
+        bool, fresh_after_dml,
+        database_->IsMaterializedViewFresh(*context_, "mv_nested"));
+    EXPECT_FALSE(fresh_after_dml);
+    Query("REFRESH MATERIALIZED VIEW mv_nested");
+    commit_and_begin();
+    ASSIGN_OR_ASSERT_FAIL(
+        bool, fresh_after_refresh,
+        database_->IsMaterializedViewFresh(*context_, "mv_nested"));
+    EXPECT_TRUE(fresh_after_refresh);
+  }
+}
+
 // Subqueries the optimizer cannot turn into a join run row by row instead of
 // failing with "query expression requires relational evaluation".
 TEST_F(SqlDmlPathsCoverageTest, UndecorrelatedWhereSubqueriesExecute) {

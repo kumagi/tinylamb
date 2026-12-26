@@ -5845,15 +5845,72 @@ Status CollectMvBaseDeps(Database& db, Txn& ctx, const SelectStatement& root,
     if (!*all_persistent_out || !visited_stmts.insert(&st).second) {
       return kOk;
     }
-    std::unordered_set<Str> scope_ctes = outer_ctes;
+    // Non-recursive CTE bodies see only outer CTEs and earlier declarations,
+    // so a self-named non-recursive reference still resolves to the base table.
+    std::unordered_set<Str> prev_ctes = outer_ctes;
+    std::unordered_set<Str> rec_ctes;
     for (const auto& [cte_name, _] : st.WithQueries()) {
-      scope_ctes.insert(Low(cte_name));
-    }
-    for (const auto& [_, body] : st.WithQueries()) {
-      if (body != nullptr) {
-        RETURN_IF_FAIL(self(self, *body, scope_ctes));
+      if (st.IsRecursiveWith(cte_name)) {
+        rec_ctes.insert(Low(cte_name));
       }
     }
+    vector<Str> ordered_ctes;
+    ordered_ctes.reserve(st.WithQueries().size());
+    std::unordered_set<Str> seen_order;
+    for (const Str& cte_name : st.WithQueryOrder()) {
+      if (st.WithQueries().contains(cte_name) &&
+          seen_order.insert(cte_name).second) {
+        ordered_ctes.push_back(cte_name);
+      }
+    }
+    for (const auto& [cte_name, _] : st.WithQueries()) {
+      if (seen_order.insert(cte_name).second) {
+        ordered_ctes.push_back(cte_name);
+      }
+    }
+    for (const Str& cte_name : ordered_ctes) {
+      const auto it = st.WithQueries().find(cte_name);
+      if (it == st.WithQueries().end() || it->second == nullptr) {
+        continue;
+      }
+      if (st.IsRecursiveWith(cte_name)) {
+        std::unordered_set<Str> rec_scope = prev_ctes;
+        rec_scope.insert(rec_ctes.begin(), rec_ctes.end());
+        RETURN_IF_FAIL(self(self, *it->second, rec_scope));
+      } else {
+        RETURN_IF_FAIL(self(self, *it->second, prev_ctes));
+      }
+      prev_ctes.insert(Low(cte_name));
+    }
+    const std::unordered_set<Str>& scope_ctes = prev_ctes;
+    auto record_table = [&](const Str& table_name) -> Status {
+      const Str low = Low(table_name);
+      if (scope_ctes.contains(low)) {
+        return kOk;
+      }
+      if (HasTempView(low) || ResolveSessionTempTable(db_id, low).has_value()) {
+        *all_persistent_out = false;
+        return kOk;
+      }
+      StatusOr<Str> view_def = db.GetViewDefinition(ctx, low);
+      if (view_def.HasValue()) {
+        // Regular views are not yet tracked for CREATE OR REPLACE VIEW
+        // invalidation; keep MVs referencing them conservatively stale.
+        *all_persistent_out = false;
+        return kOk;
+      }
+      if (view_def.GetStatus() != SC::kNotExists) {
+        return view_def.GetStatus();
+      }
+      StatusOr<TablePtr> tbl = ctx.GetTable(table_name);
+      if (!tbl.HasValue() || tbl.Value() == nullptr) {
+        *all_persistent_out = false;
+        return kOk;
+      }
+      const Str canon = Low(tbl.Value()->GetSchema().Name());
+      base_pids.emplace(canon, tbl.Value()->FirstPageId());
+      return kOk;
+    };
     auto walk_expr = [&](const Expr& expr) -> Status {
       if (!expr || !*all_persistent_out) {
         return kOk;
@@ -5882,7 +5939,10 @@ Status CollectMvBaseDeps(Database& db, Txn& ctx, const SelectStatement& root,
       }
       return kOk;
     };
-    for (const SelectSource& ss : st.Sources()) {
+    auto walk_src = [&](auto&& self_src, const SelectSource& ss) -> Status {
+      if (!*all_persistent_out) {
+        return kOk;
+      }
       if (ss.sample.has_value()) {
         *all_persistent_out = false;
         return kOk;
@@ -5890,34 +5950,25 @@ Status CollectMvBaseDeps(Database& db, Txn& ctx, const SelectStatement& root,
       if (ss.query != nullptr) {
         RETURN_IF_FAIL(self(self, *ss.query, scope_ctes));
       } else if (!ss.table.empty()) {
-        const Str low = Low(ss.table);
-        if (!scope_ctes.contains(low)) {
-          if (HasTempView(low) ||
-              ResolveSessionTempTable(db_id, low).has_value()) {
-            *all_persistent_out = false;
-            return kOk;
-          }
-          StatusOr<Str> view_def = db.GetViewDefinition(ctx, low);
-          if (view_def.HasValue()) {
-            // Regular views are not yet tracked for CREATE OR REPLACE VIEW
-            // invalidation; keep MVs referencing them conservatively stale.
-            *all_persistent_out = false;
-            return kOk;
-          } else if (view_def.GetStatus() == SC::kNotExists) {
-            StatusOr<TablePtr> tbl = ctx.GetTable(ss.table);
-            if (!tbl.HasValue() || tbl.Value() == nullptr) {
-              *all_persistent_out = false;
-              return kOk;
-            }
-            const Str canon = Low(tbl.Value()->GetSchema().Name());
-            base_pids.emplace(canon, tbl.Value()->FirstPageId());
-          } else {
-            return view_def.GetStatus();
-          }
+        RETURN_IF_FAIL(record_table(ss.table));
+      }
+      for (const SelectSource& nested : ss.nested_sources) {
+        RETURN_IF_FAIL(self_src(self_src, nested));
+      }
+      if (ss.vector_search.has_value()) {
+        if (!ss.vector_search->table.empty()) {
+          RETURN_IF_FAIL(record_table(ss.vector_search->table));
         }
+        RETURN_IF_FAIL(walk_expr(ss.vector_search->query));
+        RETURN_IF_FAIL(walk_expr(ss.vector_search->top_k));
+        RETURN_IF_FAIL(walk_expr(ss.vector_search->ef_search));
       }
       RETURN_IF_FAIL(walk_expr(ss.unnest));
       RETURN_IF_FAIL(walk_expr(ss.join_condition));
+      return kOk;
+    };
+    for (const SelectSource& ss : st.Sources()) {
+      RETURN_IF_FAIL(walk_src(walk_src, ss));
     }
     for (const NE& ne : st.SelectList()) {
       RETURN_IF_FAIL(walk_expr(ne.expression));
@@ -5926,6 +5977,9 @@ Status CollectMvBaseDeps(Database& db, Txn& ctx, const SelectStatement& root,
     RETURN_IF_FAIL(walk_expr(st.Having()));
     RETURN_IF_FAIL(walk_expr(st.Qualify()));
     for (const Expr& g : st.GroupBy()) {
+      RETURN_IF_FAIL(walk_expr(g));
+    }
+    for (const Expr& g : st.GroupingSetKeys()) {
       RETURN_IF_FAIL(walk_expr(g));
     }
     for (const Expr& d : st.DistinctOn()) {
