@@ -475,13 +475,7 @@ class JitHtProbeStage {
       const uint16_t* active_in, size_t count, bool invert_anti,
       uint16_t* out_surv_pos, uint32_t* out_build_row) const noexcept;
 
-  using HeadsFn = void (*)(const FlatAoS16Slot*, uint64_t, const int64_t*,
-                           uint64_t, uint64_t*);
-  // (slots, mask, keys, begin, end, entries, out_probe, out_build).
-  using PairsFn = uint64_t (*)(const FlatAoS16Slot*, uint64_t, const int64_t*,
-                               uint64_t, uint64_t, const LowProbe::Entry*,
-                               uint32_t*, uint32_t*);
-  // 1-GPR descriptor ABI for extended probe/build stages (zero stack args).
+  // 1-GPR descriptor ABI of the probe/build stages (zero stack args).
   using DescRetFn = uint64_t (*)(const void*);
   using DescVoidFn = void (*)(const void*);
 
