@@ -1885,10 +1885,12 @@ entry:
         "dop=8 fused_filter_reduce_batches=82 selection_compactions=0 "
         "lamb_select_jit_batches=0 lamb_encoded_jit_batches=0\n"
     )
-    fused_enc_only = (
+    fused_cross_query = (
         "Pipeline: Stage 0 (StreamAggregate): FullScan -> StreamAggregate "
         "dop=8 fused_filter_reduce_batches=82 selection_compactions=0 "
-        "lamb_select_jit_batches=10 lamb_encoded_jit_batches=10\n"
+        "lamb_select_jit_batches=80 lamb_encoded_jit_batches=0\n"
+        "Pipeline: Stage 0 (Output): FullScan -> Projection -> Output "
+        "dop=8 lamb_select_jit_batches=0 lamb_encoded_jit_batches=120\n"
     )
     fused_with_compact = (
         "Pipeline: Stage 0 (StreamAggregate): FullScan -> StreamAggregate "
@@ -1906,7 +1908,7 @@ entry:
     )
 
     f_clean, n_clean = jg.evaluate_gate("G5", {"sql": _corp(fused_clean)}, me_ok)
-    f_enc, _ = jg.evaluate_gate("G5", {"sql": _corp(fused_enc_only)}, me_ok)
+    f_cross, _ = jg.evaluate_gate("G5", {"sql": _corp(fused_cross_query)}, me_ok)
     f_compact, _ = jg.evaluate_gate("G5", {"sql": _corp(fused_with_compact)}, me_ok)
     f_scalar_sel, _ = jg.evaluate_gate("G5", {"sql": _corp(fused_with_scalar_sel)}, me_ok)
     f_cs_ir, _ = jg.evaluate_gate(
@@ -1917,7 +1919,7 @@ entry:
 
     self.assertFalse(any("vpcompress" in e for e in f_clean))
     self.assertTrue(any("skipped vpcompress>0" in n for n in n_clean))
-    self.assertFalse(any("vpcompress" in e for e in f_enc))
+    self.assertTrue(any("vpcompress instructions=0" in e for e in f_cross))
     self.assertTrue(any("vpcompress instructions=0" in e for e in f_compact))
     self.assertTrue(any("vpcompress instructions=0" in e for e in f_scalar_sel))
     self.assertTrue(any("vpcompress instructions=0" in e for e in f_cs_ir))

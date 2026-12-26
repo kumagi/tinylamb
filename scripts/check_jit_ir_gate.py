@@ -2618,11 +2618,7 @@ def evaluate_gate(
       em_vp = c.get("explain_materialization") or {}
       fused_fr_batches = int(em_vp.get("fused_filter_reduce_batches", 0))
       sel_compactions = int(em_vp.get("selection_compactions", 0))
-      unfused_scalar_sel = max(
-          0,
-          int(em_vp.get("lamb_select_jit_batches", 0))
-          - int(em_vp.get("lamb_encoded_jit_batches", 0)),
-      )
+      select_jit_batches = int(em_vp.get("lamb_select_jit_batches", 0))
       vp_fused_away = (
           not require_vpcompress
           and t["vpcompress"] == 0
@@ -2630,13 +2626,13 @@ def evaluate_gate(
           and int(em_vp.get("files_read", 0)) > 0
           and fused_fr_batches > 0
           and sel_compactions == 0
-          and unfused_scalar_sel == 0
+          and select_jit_batches == 0
       )
       if vp_fused_away:
         notes.append(
             f"[{label}] skipped vpcompress>0 requirement: "
             f"fused_filter_reduce_batches={fused_fr_batches} with "
-            f"selection_compactions=0, unfused_scalar_select=0, "
+            f"selection_compactions=0, lamb_select_jit_batches=0, "
             f"compressstore_post=0"
         )
       else:
