@@ -14364,6 +14364,8 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
   // before R4b lookup without allocating for non-NUMERIC stages.
   std::vector<LambScalar::DecimalInput> flat_decimals;
   std::vector<std::span<const LambScalar::DecimalInput>> decimal_frames;
+  std::vector<LambScalar::DecimalInput> out_decimals;
+  std::vector<LambScalar::DecimalInput> decimal_cache_key;
   if (has_numeric) {
     std::vector<std::pair<size_t, size_t>> ranges;
     flat_decimals.reserve(slots);
@@ -14388,6 +14390,38 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
       decimal_frames.reserve(ranges.size());
       for (const auto& [begin, len] : ranges)
         decimal_frames.emplace_back(flat_decimals.data() + begin, len);
+      const size_t p_off = stage ? 1U : 0U;
+      out_decimals.assign(maps, LambScalar::DecimalInput{});
+      bool has_dec64_out = false;
+      size_t mi = 0;
+      for (const auto& binding : projection.outputs) {
+        if (std::holds_alternative<size_t>(binding)) continue;
+        const auto& item = projection.dag
+                               ? *projection.dag
+                               : std::get<LambProjectionStage::Bound>(binding);
+        const size_t rid =
+            projection.dag ? std::get<SharedCompiledProject::Root>(binding).id
+                           : item.stage.program.code.size() - 1U;
+        const auto fdec = decimal_frames[p_off + (projection.dag ? 0U : mi)];
+        if (const auto sc = JitInt64Kernels::InferDec64OutputScale(
+                item.stage.program, rid, fdec, item.literals.words);
+            sc && *sc <= Numeric128::kMaxNumericScale) {
+          out_decimals[mi] = {DecimalLayout::kDec64, *sc};
+          has_dec64_out = true;
+        }
+        ++mi;
+      }
+      if (!has_dec64_out) out_decimals.clear();
+      decimal_cache_key.reserve(
+          flat_decimals.size() +
+          (out_decimals.empty() ? 0U : 1U + out_decimals.size()));
+      decimal_cache_key.assign(flat_decimals.begin(), flat_decimals.end());
+      if (!out_decimals.empty()) {
+        decimal_cache_key.push_back(
+            LambScalar::DecimalInput{DecimalLayout::kNone, 0xFEU});
+        decimal_cache_key.insert(decimal_cache_key.end(), out_decimals.begin(),
+                                 out_decimals.end());
+      }
     } else {
       flat_decimals.clear();
     }
@@ -14423,7 +14457,8 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
                                    ? nullptr
                                    : &projection.stage_program;
       return JitInt64Kernels::LookupStage(programs, nullptr, columns,
-                                          decimal_frames, sp);
+                                          decimal_frames, sp, nullptr, {},
+                                          out_decimals);
     });
   };
   // R4b: promote a fused filter-project pair or standalone wide projection
@@ -14432,14 +14467,14 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
   if (!native && filter && stage && JitInt64Kernels::Available() &&
       filter->compiled_->threshold != SIZE_MAX) {
     if (filter->fused_project_.lock() == compiled_ &&
-        filter->fused_decimals_ == flat_decimals) {
+        filter->fused_decimals_ == decimal_cache_key) {
       if (filter->fused_ || filter->fused_guarded_) native = true;
     } else if (filter->fused_lookup_project_.lock() != compiled_ ||
-               filter->fused_lookup_decimals_ != flat_decimals) {
+               filter->fused_lookup_decimals_ != decimal_cache_key) {
       filter->fused_lookup_project_ = compiled_;
-      filter->fused_lookup_decimals_ = flat_decimals;
+      filter->fused_lookup_decimals_ = decimal_cache_key;
       if (!platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT")) {
-        if (flat_decimals.empty() && TileHasZoneMaps(input)) {
+        if (decimal_cache_key.empty() && TileHasZoneMaps(input)) {
           std::vector<const LambProjectionStage::Bound*> fused_frames;
           fused_frames.push_back(stage);
           if (projection.dag) {
@@ -14477,7 +14512,7 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
               filter->fused_guarded_.emplace(MultiFrameGuardedKernel{
                   std::move(specs), std::move(*gcached)});
               filter->fused_project_ = compiled_;
-              filter->fused_decimals_ = flat_decimals;
+              filter->fused_decimals_ = decimal_cache_key;
               native = true;
             }
           }
@@ -14487,14 +14522,14 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
             const auto fused_sp = BuildPlannedStage(
                 &stage->stage.program, programs, {}, {}, {},
                 FilterSelectivityEstimate(filter->compiled_->estimate));
-            return JitInt64Kernels::LookupStage(programs, &stage->stage.program,
-                                                columns, decimal_frames,
-                                                &fused_sp);
+            return JitInt64Kernels::LookupStage(
+                programs, &stage->stage.program, columns, decimal_frames,
+                &fused_sp, nullptr, {}, out_decimals);
           });
           if (cached) {
             filter->fused_ = std::move(cached);
             filter->fused_project_ = compiled_;
-            filter->fused_decimals_ = flat_decimals;
+            filter->fused_decimals_ = decimal_cache_key;
             native = true;
           }
         }
@@ -14505,7 +14540,7 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
     auto no_compile = []() -> std::optional<JitInt64Kernels> {
       return std::nullopt;
     };
-    if (flat_decimals.empty()) {
+    if (decimal_cache_key.empty()) {
       native = R4bGate::ResolveWithDecision(false, projection.wide_slot, n,
                                             projection.threshold, lookup_wide,
                                             no_compile) != nullptr;
@@ -14515,7 +14550,7 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
             std::make_unique<LambDecimalKernelCache>();
       });
       if (auto* slot =
-              projection.wide_decimal_kernels->FindOrClaim(flat_decimals)) {
+              projection.wide_decimal_kernels->FindOrClaim(decimal_cache_key)) {
         native =
             R4bGate::ResolveWithDecision(false, *slot, n, projection.threshold,
                                          lookup_wide, no_compile) != nullptr;
@@ -14779,14 +14814,15 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
             &stage->stage.program, programs, {}, {}, {},
             FilterSelectivityEstimate(filter->compiled_->estimate));
         return JitInt64Kernels::CompileStage(programs, &stage->stage.program,
-                                             columns, decimal_frames,
-                                             &fused_sp);
+                                             columns, decimal_frames, &fused_sp,
+                                             nullptr, {}, out_decimals);
       }
       const StageProgram* sp = projection.stage_program.ops.empty()
                                    ? nullptr
                                    : &projection.stage_program;
       return JitInt64Kernels::CompileStage(programs, nullptr, columns,
-                                           decimal_frames, sp);
+                                           decimal_frames, sp, nullptr, {},
+                                           out_decimals);
     });
   };
   const auto binding_output_type =
@@ -14855,7 +14891,7 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
       std::vector<const LambProjectionStage::Bound*> fused_frames;
       std::vector<std::span<const size_t>> fused_inputs;
       std::vector<std::span<const int64_t>> fused_lits;
-      if (flat_decimals.empty() && TileHasZoneMaps(input)) {
+      if (decimal_cache_key.empty() && TileHasZoneMaps(input)) {
         fused_frames.push_back(stage);
         if (projection.dag) {
           fused_frames.push_back(&*projection.dag);
@@ -14874,7 +14910,7 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
         }
       }
       if (allow_compile && (filter->fused_project_.lock() != compiled_ ||
-                            filter->fused_decimals_ != flat_decimals)) {
+                            filter->fused_decimals_ != decimal_cache_key)) {
         filter->fused_.reset();
         filter->fused_guarded_.reset();
         if (!platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT")) {
@@ -14916,7 +14952,7 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
           }
         }
         filter->fused_project_ = compiled_;
-        filter->fused_decimals_ = flat_decimals;
+        filter->fused_decimals_ = decimal_cache_key;
       }
       if (filter->fused_guarded_ && !fused_frames.empty() &&
           BatchSatisfiesFrameGuards(input, fused_inputs, fused_lits,
@@ -14930,7 +14966,7 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
         }
         kernel = filter->fused_ ? &*filter->fused_ : nullptr;
       }
-    } else if (flat_decimals.empty()) {
+    } else if (decimal_cache_key.empty()) {
       const LambProjectionStage::Bound* single =
           projection.dag ? &*projection.dag
                          : (maps == 1)
@@ -14967,7 +15003,7 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
             std::make_unique<LambDecimalKernelCache>();
       });
       if (auto* slot =
-              projection.wide_decimal_kernels->FindOrClaim(flat_decimals)) {
+              projection.wide_decimal_kernels->FindOrClaim(decimal_cache_key)) {
         kernel = R4bGate::ResolveWithDecision(allow_compile, *slot, n,
                                               projection.threshold, lookup_wide,
                                               compile, sink);
@@ -14994,13 +15030,19 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
     for (const auto& binding : projection.outputs) {
       if (std::holds_alternative<size_t>(binding)) continue;
       const ValueType type = binding_output_type(binding);
-      if (SupportsDirectStageWrite(type)) {
+      const bool dec64_direct =
+          type == ValueType::kNumeric && direct_idx < out_decimals.size() &&
+          out_decimals[direct_idx].layout == DecimalLayout::kDec64;
+      if (SupportsDirectStageWrite(type) || dec64_direct) {
         TileColumnWriter::Options opts;
         opts.zero_null_bitmap = true;
+        const PhysType phys =
+            dec64_direct ? PhysType{.kind = PhysTypeKind::kDec64,
+                                    .scale = out_decimals[direct_idx].scale}
+                         : PhysType::FromLogical(type);
         ASSIGN_OR_RETURN(
             TileColumnWriter, writer,
-            TileColumnWriter::BeginFlat(out_arena, type,
-                                        PhysType::FromLogical(type), n_u32,
+            TileColumnWriter::BeginFlat(out_arena, type, phys, n_u32,
                                         /*may_have_nulls=*/true, opts));
         results[direct_idx].values = writer.DataAs<int64_t>();
         results[direct_idx].nulls = writer.NullBitmap();

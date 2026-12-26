@@ -111,14 +111,16 @@ class JitInt64Kernels {
       const LambScalar& program, const LambScalar* filter = nullptr,
       LambScalar::DecimalInputs decimal_inputs = {},
       const StageProgram* stage = nullptr,
-      const StageInputGuards* guards = nullptr);
+      const StageInputGuards* guards = nullptr,
+      std::span<const LambScalar::DecimalInput> decimal_outputs = {});
   static std::optional<JitInt64Kernels> CompileStage(
       std::span<const LambScalar* const> programs,
       const LambScalar* filter = nullptr, LambScalar::Columns columns = {},
       LambScalar::DecimalInputs decimal_inputs = {},
       const StageProgram* stage = nullptr,
       const StageInputGuards* guards = nullptr,
-      std::span<const StageInputGuards> frame_guards = {});
+      std::span<const StageInputGuards> frame_guards = {},
+      std::span<const LambScalar::DecimalInput> decimal_outputs = {});
   // Non-compiling, non-blocking cache-hit lookups (R4b). Return a pinned
   // handle and refresh LRU only if a matching kernel is already resident;
   // never start or wait on LLVM compilation.
@@ -133,14 +135,23 @@ class JitInt64Kernels {
   [[nodiscard]] static std::optional<JitInt64Kernels> LookupStage(
       const LambScalar& program, const LambScalar* filter = nullptr,
       LambScalar::DecimalInputs decimal_inputs = {},
-      const StageProgram* stage = nullptr);
+      const StageProgram* stage = nullptr,
+      std::span<const LambScalar::DecimalInput> decimal_outputs = {});
   [[nodiscard]] static std::optional<JitInt64Kernels> LookupStage(
       std::span<const LambScalar* const> programs,
       const LambScalar* filter = nullptr, LambScalar::Columns columns = {},
       LambScalar::DecimalInputs decimal_inputs = {},
       const StageProgram* stage = nullptr,
       const StageInputGuards* guards = nullptr,
-      std::span<const StageInputGuards> frame_guards = {});
+      std::span<const StageInputGuards> frame_guards = {},
+      std::span<const LambScalar::DecimalInput> decimal_outputs = {});
+  // E10: infers the exact uniform output scale (<= kMaxNumericScale) of a
+  // kNumeric root when it can be evaluated directly as packed kDec64 under
+  // `decimal_inputs` and `literals`, or std::nullopt otherwise.
+  [[nodiscard]] static std::optional<uint8_t> InferDec64OutputScale(
+      const LambScalar& program, size_t root_id,
+      std::span<const LambScalar::DecimalInput> decimal_inputs,
+      std::span<const int64_t> literals) noexcept;
   // Bind one Output per compiled projection in program order. A single
   // multi-root program binds one Output per root in declared order and
   // takes its row and literal inputs only from the first descriptor.

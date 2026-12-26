@@ -4710,6 +4710,7 @@ struct OocGroupAggSink::ChildBatch {
   size_t nulls_cap{0};
   std::vector<LambScalar::Input> views;
   std::vector<LambScalar::Output> outputs;
+  std::vector<LambScalar::DecimalInput> out_decimals;
   size_t charged_bytes{0};
   bool prepared{}, attempted{}, ready{}, in_use{};
 
@@ -4726,6 +4727,7 @@ struct OocGroupAggSink::ChildBatch {
     nulls_cap = 0;
     std::vector<LambScalar::Input>().swap(views);
     std::vector<LambScalar::Output>().swap(outputs);
+    std::vector<LambScalar::DecimalInput>().swap(out_decimals);
     charged_bytes = 0;
     charge.ReleaseAll();
     grant_token.reset();
@@ -4743,6 +4745,7 @@ struct OocGroupAggSink::ChildBatch {
     arena.reset();
     views.clear();
     outputs.clear();
+    out_decimals.clear();
     prepared = false;
     attempted = false;
     ready = false;
@@ -4753,6 +4756,7 @@ struct OocGroupAggSink::ChildBatch {
     arena.reset();
     views.clear();
     outputs.clear();
+    out_decimals.clear();
     prepared = false;
     attempted = false;
     ready = false;
@@ -4842,6 +4846,7 @@ struct OocGroupAggSink::ChildBatch {
           }
           views.clear();
           outputs.clear();
+          out_decimals.clear();
           views.reserve(slots);
           outputs.reserve(width);
           charged_bytes += delta;
@@ -4876,6 +4881,7 @@ struct OocGroupAggSink::ChildBatch {
                  values_buf.get() + i * n, nulls_buf.get() + i * words});
           }
           const JitInt64Kernels* active_kernel = nullptr;
+          bool has_dec64_out = false;
           if (stages.want_jit && JitInt64Kernels::Available() &&
               threshold != SIZE_MAX) {
             const JitCompileSink sink = ctx->JitSink();
@@ -4883,14 +4889,41 @@ struct OocGroupAggSink::ChildBatch {
               decimals.clear();
               decimal_ranges.clear();
             }
-            if (decimals == stages.declared_decimals) {
+            if (stages.has_numeric && !decimals.empty()) {
+              out_decimals.assign(width, LambScalar::DecimalInput{});
+              for (size_t i = 0; i < width; ++i) {
+                const Child& ch = dag ? *dag : stages.unique[i];
+                const size_t ri = dag ? ch.stage.program.outputs[i]
+                                      : ch.stage.program.code.size() - 1U;
+                const auto [db, dl] = decimal_ranges[dag ? size_t{0} : i];
+                const std::span<const LambScalar::DecimalInput> fdec(
+                    decimals.data() + db, dl);
+                if (const auto sc = JitInt64Kernels::InferDec64OutputScale(
+                        ch.stage.program, ri, fdec, ch.literals.words)) {
+                  out_decimals[i] = {DecimalLayout::kDec64, *sc};
+                  has_dec64_out = true;
+                }
+              }
+              if (!has_dec64_out) out_decimals.clear();
+            }
+            if (!has_dec64_out && decimals == stages.declared_decimals) {
               active_kernel = stages.EnsureKernel(input, n, threshold, sink);
             } else {
+              std::vector<LambScalar::DecimalInput> cache_key = decimals;
+              if (has_dec64_out) {
+                cache_key.reserve(decimals.size() + 1U + out_decimals.size());
+                cache_key.push_back(
+                    LambScalar::DecimalInput{DecimalLayout::kNone, 0xFEU});
+                cache_key.insert(cache_key.end(), out_decimals.begin(),
+                                 out_decimals.end());
+              }
               std::call_once(stages.init_decimal, [&] {
                 stages.decimal_kernels =
                     std::make_unique<LambDecimalKernelCache>();
               });
-              if (auto* slot = stages.decimal_kernels->FindOrClaim(decimals)) {
+              if (auto* slot = stages.decimal_kernels->FindOrClaim(cache_key)) {
+                const std::span<const LambScalar::DecimalInput> odec =
+                    out_decimals;
                 active_kernel = R4bGate::Resolve(
                     stages.rows_seen, *slot, n, threshold,
                     [&] {
@@ -4899,7 +4932,7 @@ struct OocGroupAggSink::ChildBatch {
                           [&](const auto& programs, const auto& frames) {
                             return JitInt64Kernels::LookupStage(
                                 programs, nullptr, {}, frames,
-                                &stages.stage_program);
+                                &stages.stage_program, nullptr, {}, odec);
                           });
                     },
                     [&] {
@@ -4908,7 +4941,7 @@ struct OocGroupAggSink::ChildBatch {
                           [&](const auto& programs, const auto& frames) {
                             return JitInt64Kernels::CompileStage(
                                 programs, nullptr, {}, frames,
-                                &stages.stage_program);
+                                &stages.stage_program, nullptr, {}, odec);
                           });
                     },
                     sink);
@@ -4923,6 +4956,7 @@ struct OocGroupAggSink::ChildBatch {
                 input.HasSelection() ? input.Selection().data() : nullptr, n,
                 nullptr, nullptr, nullptr, arena ? &*arena : nullptr);
           } else if (dag) {
+            out_decimals.clear();
             if (stages.want_jit) {
               const auto defs = dag->stage.program.code.size();
               if (defs > SIZE_MAX / kInterpBytesPerDef) {
@@ -4980,9 +5014,16 @@ StatusOr<AggregateInputView> OocGroupAggSink::EvaluateChild(
       const auto* data = batch.values_buf.get() + index * n;
       if (view.col_type == VT::kDouble)
         view.f64 = data;
-      else if (view.col_type == VT::kNumeric)
-        view.numeric_words = data;
-      else if (IsIntLikeType(view.col_type))
+      else if (view.col_type == VT::kNumeric) {
+        if (index < batch.out_decimals.size() &&
+            batch.out_decimals[index].layout == DecimalLayout::kDec64) {
+          view.i64 = data;
+          view.decimal_layout = DecimalLayout::kDec64;
+          view.decimal_scale = batch.out_decimals[index].scale;
+        } else {
+          view.numeric_words = data;
+        }
+      } else if (IsIntLikeType(view.col_type))
         view.i64 = data;
       return view;
     }
