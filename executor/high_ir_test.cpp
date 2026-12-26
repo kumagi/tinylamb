@@ -8448,11 +8448,20 @@ TEST(HighProgramTest, SelectedReductionMixesPhysicalAndComputedOperands) {
 
     const auto metrics = ctx.Snapshot();
     EXPECT_EQ(metrics.lamb_agg_batches, 4U);
-    EXPECT_EQ(metrics.lamb_agg_jit_attempts,
-              JitInt64Kernels::Available() &&
-                      !platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT")
-                  ? 4U
-                  : 0U);
+    if (JitInt64Kernels::Available() &&
+        !platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT")) {
+      // P1-2(b) may execute the computed-operand aggregation directly inside
+      // the fused Map -> GroupAgg JIT kernel (suppressing redundant standalone
+      // child-stage JIT compilation for the 32-row seed sub-chunk).
+      EXPECT_TRUE(metrics.lamb_agg_jit_attempts == 4U ||
+                  metrics.fused_map_group_agg_batches == 2U)
+          << "lamb_agg_jit_attempts=" << metrics.lamb_agg_jit_attempts
+          << " fused_map_group_agg_batches="
+          << metrics.fused_map_group_agg_batches;
+    } else {
+      EXPECT_EQ(metrics.lamb_agg_jit_attempts, 0U);
+      EXPECT_EQ(metrics.fused_map_group_agg_batches, 0U);
+    }
   }
   for (bool stage : {false, true}) {
     for (bool spill : {false, true}) {
