@@ -7420,4 +7420,57 @@ TEST(StatsV9CollectionTest,
   EXPECT_EQ(ts_2lo.Filter(sc_2lo, two_lo).Rows(), 100U);
 }
 
+TEST(StatsV9CollectionTest,
+     EstimateJoinMatchesUnionMaskOrderIndependentAndMixedFields) {
+  const auto ci = [](const char* s) {
+    return Value(s).WithCollation(
+        static_cast<uint8_t>(Collation::kCaseInsensitive));
+  };
+  const auto bin_s = [](const char* s) {
+    return Value::Struct({{"c", Value(s)}});
+  };
+  const auto ci_s = [&](const char* s) {
+    return Value::Struct({{"c", ci(s)}});
+  };
+
+  const ColumnStats jm_bin = ColumnStats::FromRawParts(
+      ValueType::kStruct, 2500, 0, 3, {}, {{bin_s("B"), 1000}},
+      {{bin_s("c"), 500}},
+      {{bin_s("B"), 1000}, {bin_s("b"), 1000}, {bin_s("c"), 500}}, 0.0);
+  const ColumnStats jm_ci = ColumnStats::FromRawParts(
+      ValueType::kStruct, 2500, 0, 2, {}, {{ci_s("B"), 100}},
+      {{ci_s("c"), 2400}}, {{ci_s("B"), 100}, {ci_s("c"), 2400}}, 0.0);
+
+  EXPECT_NEAR(jm_bin.EstimateJoinMatches(jm_ci), 1400000.0, 1e-3);
+  EXPECT_NEAR(jm_ci.EstimateJoinMatches(jm_bin), 1400000.0, 1e-3);
+  EXPECT_NEAR((2500.0 * 2500.0) - jm_bin.EstimateJoinMatches(jm_ci), 4850000.0,
+              1e-3);
+  EXPECT_NEAR((2500.0 * 2500.0) - jm_ci.EstimateJoinMatches(jm_bin), 4850000.0,
+              1e-3);
+
+  const auto mix_l = [&](const char* a, const char* b) {
+    return Value::Struct({{"a", ci(a)}, {"b", Value(b)}});
+  };
+  const auto mix_r = [&](const char* a, const char* b) {
+    return Value::Struct({{"a", Value(a)}, {"b", ci(b)}});
+  };
+  const ColumnStats m_left = ColumnStats::FromRawParts(
+      ValueType::kStruct, 2500, 0, 3, {}, {{mix_l("B", "B"), 1000}},
+      {{mix_l("c", "c"), 500}},
+      {{mix_l("B", "B"), 1000},
+       {mix_l("B", "b"), 1000},
+       {mix_l("c", "c"), 500}},
+      0.0);
+  const ColumnStats m_right = ColumnStats::FromRawParts(
+      ValueType::kStruct, 2500, 0, 3, {}, {{mix_r("B", "B"), 100}},
+      {{mix_r("c", "c"), 2300}},
+      {{mix_r("B", "B"), 100}, {mix_r("b", "B"), 100}, {mix_r("c", "c"), 2300}},
+      0.0);
+
+  // Both fields fold case-insensitively: (2000 * 200) + (500 * 2300) =
+  // 1,550,000.
+  EXPECT_NEAR(m_left.EstimateJoinMatches(m_right), 1550000.0, 1e-3);
+  EXPECT_NEAR(m_right.EstimateJoinMatches(m_left), 1550000.0, 1e-3);
+}
+
 }  // namespace tinylamb

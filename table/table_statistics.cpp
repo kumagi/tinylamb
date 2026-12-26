@@ -4607,49 +4607,56 @@ std::vector<size_t> FirstDistinctNestedIndices(const ColumnStats& st,
   return keep;
 }
 
-bool MergeNestedCiTagRec(Value* dst,  // NOLINT(misc-no-recursion)
-                         const Value& src, size_t depth) {
-  if (dst == nullptr || dst->IsNull() || src.IsNull() ||
-      dst->type != src.type || depth > Value::kMaxArrayNestingDepth) {
-    return false;
+NestedCollationMask UnionNestedCollationMasksRec(  // NOLINT(misc-no-recursion)
+    const NestedCollationMask& a, const NestedCollationMask& b, size_t depth) {
+  NestedCollationMask out;
+  if (depth > Value::kMaxArrayNestingDepth) {
+    out.ambiguous = true;
+    out.children_ambiguous = true;
+    return out;
   }
-  if (dst->type == ValueType::kVarChar) {
-    if (!dst->IsJson() && !src.IsJson() &&
-        CollationOf(*dst) == Collation::kNone &&
-        CollationOf(src) == Collation::kCaseInsensitive) {
-      dst->SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
-      return true;
+  if (a.ambiguous || b.ambiguous) {
+    out.ambiguous = true;
+  } else if (a.seen && b.seen) {
+    out.seen = true;
+    const Collation ca = CollationOf(a.tag);
+    const Collation cb = CollationOf(b.tag);
+    if (ca == Collation::kCaseInsensitive ||
+        cb == Collation::kCaseInsensitive) {
+      out.tag = static_cast<uint8_t>(Collation::kCaseInsensitive);
+    } else if (ca == Collation::kBinary || cb == Collation::kBinary) {
+      out.tag = static_cast<uint8_t>(Collation::kBinary);
+    } else {
+      out.tag = a.tag;
     }
-    return false;
+  } else if (a.seen) {
+    out.seen = true;
+    out.tag = a.tag;
+  } else if (b.seen) {
+    out.seen = true;
+    out.tag = b.tag;
   }
-  if (dst->type == ValueType::kArray) {
-    std::vector<Value> elems = dst->ArrayElements();
-    const auto& src_elems = src.ArrayElements();
-    const size_t n = std::min(elems.size(), src_elems.size());
-    bool changed = false;
-    for (size_t i = 0; i < n; ++i) {
-      changed |= MergeNestedCiTagRec(&elems[i], src_elems[i], depth + 1);
+  if (a.children_ambiguous || b.children_ambiguous) {
+    out.children_ambiguous = true;
+  } else if (a.children_init && b.children_init) {
+    if (a.children.size() != b.children.size()) {
+      out.children_ambiguous = true;
+    } else {
+      out.children_init = true;
+      out.children.reserve(a.children.size());
+      for (size_t i = 0; i < a.children.size(); ++i) {
+        out.children.push_back(UnionNestedCollationMasksRec(
+            a.children[i], b.children[i], depth + 1));
+      }
     }
-    if (changed) {
-      *dst = Value::Array(std::move(elems), dst->ArrayElementSqlType());
-    }
-    return changed;
+  } else if (a.children_init) {
+    out.children_init = true;
+    out.children = a.children;
+  } else if (b.children_init) {
+    out.children_init = true;
+    out.children = b.children;
   }
-  if (dst->type == ValueType::kStruct &&
-      dst->StructFields().size() == src.StructFields().size()) {
-    std::vector<std::pair<std::string, Value>> fields = dst->StructFields();
-    const auto& src_fields = src.StructFields();
-    bool changed = false;
-    for (size_t i = 0; i < fields.size(); ++i) {
-      changed |= MergeNestedCiTagRec(&fields[i].second, src_fields[i].second,
-                                     depth + 1);
-    }
-    if (changed) {
-      *dst = Value::Struct(std::move(fields));
-    }
-    return changed;
-  }
-  return false;
+  return out;
 }
 
 enum class NestedBucketRel : uint8_t {
@@ -10773,22 +10780,16 @@ double ColumnStats::EstimateJoinMatches(const ColumnStats& other,
       }
       if ((type_ == ValueType::kStruct || type_ == ValueType::kArray) &&
           !same_collation && !HasNestedBinaryConflict(*this, other)) {
-        std::vector<Value> merged;
-        merged.reserve(tracked_raw.size());
-        for (const Value& cand : tracked_raw) {
-          bool matched = false;
-          for (Value& existing : merged) {
-            if (CompareNestedPairwise(existing, cand) == 0) {
-              (void)MergeNestedCiTagRec(&existing, cand, 0);
-              matched = true;
-              break;
-            }
-          }
-          if (!matched) {
-            merged.push_back(cand);
-          }
+        const NestedCollationMask union_mask = UnionNestedCollationMasksRec(
+            BuildObservedNestedCollationMask(*this),
+            BuildObservedNestedCollationMask(other), 0);
+        for (Value& entry : tracked_raw) {
+          (void)ApplyNestedMaskRec(union_mask, &entry, 0);
         }
-        for (const Value& value : merged) {
+        const std::vector<size_t> keep =
+            FirstDistinctValueIndices(tracked_raw, Collation::kNone);
+        for (const size_t i : keep) {
+          const Value& value = tracked_raw[i];
           record_mcv_pair(EstimateEqual(value), other.EstimateEqual(value));
         }
       } else {
