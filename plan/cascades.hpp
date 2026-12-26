@@ -1316,6 +1316,13 @@ class SearchEngine {
 
   [[nodiscard]] static std::vector<PhysicalProperties> RequiredChildProperties(
       const LogicalExpression& expression, const PhysicalProperties& required);
+  // Returns true iff `plan` preserves `col_name` as an unambiguous pass-through
+  // of the exact `req_cid` (never overwritten or shadowed by a projection
+  // alias, computed output, or duplicate output name).
+  [[nodiscard]] static bool PlanPreservesColumnIdentity(
+      const Memo& memo, const Group& grp, const PlanBase& plan,
+      const ColumnName& col_name, plan_ir::ColumnId req_cid,
+      std::optional<std::string_view> rel_hint = std::nullopt);
 
  private:
   struct GroupPropKey {

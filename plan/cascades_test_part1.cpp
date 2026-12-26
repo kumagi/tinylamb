@@ -3762,4 +3762,138 @@ TEST_F(CascadesRuleParityTest, SelfJoinAggToWindowOuterFilterMultiAggMultiKey) {
                    "ON a.k1 = b.k1"));
 }
 
+TEST(CascadesTest, ProjectionAliasShadowDoesNotPolluteColumnIdOrOmitSort) {
+  // Memo-level: `5 AS a, a AS a_real` and `id AS a, a AS a_real` must not
+  // pollute base column `t.a`'s ColumnId with constant/NOT NULL flags, and
+  // `OrderDfsa` must not bypass `Sort` on a shadowed projection alias.
+  {
+    const Schema sc(
+        "t",
+        {Column("id", ValueType::kInt64, Constraint(Constraint::kPrimaryKey)),
+         Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
+    cascades::Memo memo;
+    memo.SetTableSchemas({{"t", sc}});
+    const cascades::GroupId scan_g = memo.Build({"t"});
+    const cascades::GroupId proj_const =
+        memo.EnsureDerivedGroup({"t"}, "proj_shadow_const");
+    ASSERT_TRUE(memo.AddExpression(
+        proj_const,
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kProjection,
+            .children = {scan_g},
+            .target_list = {
+                NamedExpression("id", ColumnValueExp(ColumnName("t", "id"))),
+                NamedExpression("a", ConstantValueExp(Value(int64_t{5}))),
+                NamedExpression("a_real",
+                                ColumnValueExp(ColumnName("t", "a")))}}));
+    const cascades::GroupId proj_nn =
+        memo.EnsureDerivedGroup({"t"}, "proj_shadow_nn");
+    ASSERT_TRUE(memo.AddExpression(
+        proj_nn,
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kProjection,
+            .children = {scan_g},
+            .target_list = {
+                NamedExpression("id", ColumnValueExp(ColumnName("t", "id"))),
+                NamedExpression("a", ColumnValueExp(ColumnName("t", "id"))),
+                NamedExpression("a_real",
+                                ColumnValueExp(ColumnName("t", "a")))}}));
+
+    memo.EnsureLogicalProperties(proj_const);
+    memo.EnsureLogicalProperties(proj_nn);
+    const auto a_cid = memo.ResolveColumnId(ColumnName("t", "a"));
+    ASSERT_TRUE(a_cid.has_value());
+
+    const auto& lpc = memo.Get(proj_const).logical_properties;
+    EXPECT_FALSE(lpc.constant_column_ids.Test(a_cid->value));
+    EXPECT_FALSE(lpc.not_null_column_ids.Test(a_cid->value));
+    EXPECT_FALSE(lpc.IsConstant("t.a"));
+    EXPECT_FALSE(lpc.IsNotNull("t.a"));
+    const auto& lpn = memo.Get(proj_nn).logical_properties;
+    EXPECT_FALSE(lpn.not_null_column_ids.Test(a_cid->value));
+    EXPECT_FALSE(lpn.IsNotNull("t.a"));
+  }
+
+  if (!GoogleSqlFrontend::Available()) {
+    GTEST_SKIP() << "GoogleSql frontend unavailable";
+  }
+
+  auto db = Database::Create("proj_shadow_" + RandomString()).MoveValue();
+  SqlEngine engine(*db);
+  engine.SetBypassPlanCache(true);
+  engine.SetBypassTemplateCache(true);
+  auto run = [&](TransactionContext& ctx, const std::string& sql) {
+    StatusOr<Executor> prep = engine.Prepare(ctx, sql);
+    EXPECT_TRUE(prep.HasValue()) << sql << "\n" << engine.LastError();
+    std::vector<Row> rows;
+    if (!prep.HasValue()) {
+      return rows;
+    }
+    Row row;
+    while (prep.Value()->Next(&row, nullptr)) {
+      rows.push_back(row);
+    }
+    return rows;
+  };
+  {
+    TransactionContext ctx = db->BeginContext();
+    (void)run(ctx, "CREATE TABLE t (id INT64 PRIMARY KEY, a INT64, b INT64)");
+    (void)run(ctx,
+              "INSERT INTO t VALUES (1, 30, 1), (2, 10, 1), (3, 20, 1), "
+              "(4, NULL, 1)");
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  TransactionContext ctx = db->BeginContext();
+  const auto check_order = [&](const std::string& sql,
+                               const std::vector<std::optional<int64_t>>& exp,
+                               bool expect_sort) {
+    const auto rows = run(ctx, sql);
+    ASSERT_EQ(rows.size(), exp.size()) << sql;
+    for (size_t i = 0; i < exp.size(); ++i) {
+      if (!exp[i].has_value()) {
+        EXPECT_TRUE(rows[i].values_[2].IsNull()) << sql << " row " << i;
+      } else {
+        ASSERT_FALSE(rows[i].values_[2].IsNull()) << sql << " row " << i;
+        EXPECT_EQ(rows[i].values_[2].value.int_value, *exp[i])
+            << sql << " row " << i;
+      }
+    }
+    if (expect_sort) {
+      std::string explain_text;
+      for (const Row& r : run(ctx, "EXPLAIN " + sql)) {
+        for (const Value& v : r.values_) {
+          explain_text += v.AsString();
+          explain_text.push_back('\n');
+        }
+      }
+      EXPECT_NE(explain_text.find("Sort"), std::string::npos) << sql << "\n"
+                                                              << explain_text;
+    }
+  };
+
+  check_order(
+      "SELECT id, a, a_real FROM (SELECT id, 5 AS a, a AS a_real FROM t) s "
+      "ORDER BY a_real",
+      {std::nullopt, 10, 20, 30}, /*expect_sort=*/true);
+  check_order(
+      "SELECT id, a, a_real FROM (SELECT id, 5 AS a, a AS a_real FROM t) s "
+      "ORDER BY a_real NULLS LAST",
+      {10, 20, 30, std::nullopt}, /*expect_sort=*/true);
+  check_order(
+      "SELECT id, a, a_real FROM (SELECT id, 5 AS a, a AS a_real FROM t) s "
+      "ORDER BY a_real DESC",
+      {30, 20, 10, std::nullopt}, /*expect_sort=*/true);
+  check_order(
+      "SELECT id, a, a_real FROM (SELECT id, id AS a, a AS a_real FROM t) s "
+      "ORDER BY a_real NULLS LAST",
+      {10, 20, 30, std::nullopt}, /*expect_sort=*/true);
+  check_order(
+      "SELECT id, a, a_real FROM (SELECT id, b AS a, a AS a_real FROM t) s "
+      "WHERE s.a = 1 ORDER BY a_real",
+      {std::nullopt, 10, 20, 30}, /*expect_sort=*/true);
+  ASSERT_SUCCESS(ctx.Abort());
+  db->DeleteAll();
+}
+
 }  // namespace tinylamb
