@@ -11093,10 +11093,10 @@ TEST_F(ImplementationRulesTest,
               12U);
     EXPECT_EQ(cascades::SearchEngine::RequiredChildProperties(full_e, req)[0]
                   .limit_hint,
-              12U);
+              kMax);
     EXPECT_EQ(cascades::SearchEngine::RequiredChildProperties(full_e, req)[1]
                   .limit_hint,
-              12U);
+              kMax);
     for (const auto& cp :
          cascades::SearchEngine::RequiredChildProperties(uall_e, req)) {
       EXPECT_EQ(cp.limit_hint, 12U);
