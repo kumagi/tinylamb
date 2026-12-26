@@ -4728,7 +4728,7 @@ NestedBucketRel ClassifyNestedRangeVsQueryRec(  // NOLINT(misc-no-recursion)
           is_array ? q.ArrayElements()[i] : q.StructFields()[i].second;
       return ClassifyNestedRangeVsQueryRec(lv, hv, qv, depth + 1);
     }
-    if (nlo < nq && nhi < nq) {
+    if (nlo == nhi && nlo < nq) {
       return NestedBucketRel::kAllLess;
     }
     if (nlo >= nq && nhi >= nq) {

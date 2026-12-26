@@ -7312,4 +7312,24 @@ TEST(StatsV9CollectionTest, NestedUndCiExpressionStatsRangeAndInDedup) {
       1000.0, 1.0);
 }
 
+TEST(StatsV9CollectionTest,
+     NestedCrossCollationVariableLengthArrayBucketIsAmbiguous) {
+  const Value lo = Value::Array({Value("a")}, "STRING");
+  const Value hi = Value::Array({Value("a"), Value("z")}, "STRING");
+  const ColumnStats cs = ColumnStats::FromRawParts(
+      ValueType::kArray, 1000, 0, 100,
+      {HistogramBucket{
+          .lower = lo, .upper = hi, .count = 1000, .distinct = 100}},
+      {{lo, 1}}, {{hi, 1}}, {}, 0.0);
+  const auto ci = [](const char* s) {
+    return Value(s).WithCollation(
+        static_cast<uint8_t>(Collation::kCaseInsensitive));
+  };
+  const Value q = Value::Array({ci("a"), ci("m"), ci("x")}, "STRING");
+
+  const double lt = cs.EstimateRange(std::nullopt, false, q, false);
+
+  EXPECT_NEAR(lt, 500.0, 1.0);
+}
+
 }  // namespace tinylamb
