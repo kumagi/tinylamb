@@ -27,6 +27,7 @@
 #include "expression/ir_editor.hpp"
 #include "expression/op_traits.hpp"
 #include "type/date.hpp"
+#include "type/value.hpp"
 
 namespace tinylamb {
 namespace {
@@ -3872,6 +3873,7 @@ struct FrameCost {
   uint32_t vecs{0};
   uint32_t icache_bytes{0};
   size_t input_cols{0};
+  size_t row_bytes{0};  // L5a: distinct input columns + output roots.
   bool heavy{false};
   bool external{false};
   bool may_error{false};
@@ -3994,6 +3996,27 @@ struct FrameCost {
   return 64U;
 }
 
+// L5a: bytes one row of `frame` touches. A column costs its value plus one byte
+// for its NULL state; an input slot read by several instructions counts once.
+// A filter's output cell stands for its selection-vector entry.
+[[nodiscard]] size_t EstimateFrameRowBytes(const LambScalar& frame) {
+  auto width = [](ValueType t) noexcept -> size_t {
+    if (t == ValueType::kNumeric) return sizeof(Value) + 1U;
+    if (LambScalar::SliceInput(t)) return sizeof(StringSlice) + 1U;
+    return sizeof(int64_t) + 1U;
+  };
+  std::vector<uint8_t> seen(frame.num_inputs, 0U);
+  size_t bytes = 0;
+  for (const Inst& inst : frame.code) {
+    if (inst.kind != Kind::kInput || inst.lhs >= seen.size()) continue;
+    if (std::exchange(seen[inst.lhs], uint8_t{1}) == 0U)
+      bytes += width(inst.type);
+  }
+  if (frame.outputs.empty()) return bytes + width(frame.code.back().type);
+  for (const uint32_t r : frame.outputs) bytes += width(frame.code[r].type);
+  return bytes;
+}
+
 [[nodiscard]] FrameCost EstimateFrameCost(const LambScalar* frame,
                                           const StageInputGuards& guards,
                                           ErrorRegime regime,
@@ -4005,6 +4028,7 @@ struct FrameCost {
                        ? !precomputed->all_unchecked
                        : !ProveOverflowFree(*frame, guards, regime);
   cost.input_cols = frame->num_inputs;
+  cost.row_bytes = EstimateFrameRowBytes(*frame);
   const size_t n = frame->code.size();
   std::vector<size_t> last_use(n, 0);
   for (size_t i = 0; i < n; ++i) {
@@ -4151,6 +4175,7 @@ void PlanStageRegions(StageProgram& stage,
   uint64_t reg_escape_root_mask = 0ULL;
   uint64_t pending_split_escape_mask = 0ULL;
   size_t reg_state_bytes = 0;
+  size_t reg_row_bytes = 0;
   size_t prev_filter_cols = 0;
   uint32_t reg_gprs = 0;
   uint32_t reg_vecs = 0;
@@ -4158,7 +4183,9 @@ void PlanStageRegions(StageProgram& stage,
 
   auto flush_region = [&](uint32_t end) {
     TileSizingOptions t_opts;
-    t_opts.bytes_per_row = options.bytes_per_row;
+    t_opts.bytes_per_row = options.bytes_per_row != 0
+                               ? options.bytes_per_row
+                               : std::max<size_t>(reg_row_bytes, 16U);
     t_opts.state_bytes = reg_state_bytes;
     t_opts.l2_per_core_bytes = options.l2_per_core_bytes;
     t_opts.dop = options.dop;
@@ -4172,7 +4199,7 @@ void PlanStageRegions(StageProgram& stage,
         (reg_gprs > options.max_live_gprs || reg_vecs > options.max_live_vecs ||
          std::popcount(reg_root_mask) >= 5)) {
       tile_rows =
-          std::min(tile_rows, ComputeL1VerticalTileRows(options.bytes_per_row));
+          std::min(tile_rows, ComputeL1VerticalTileRows(t_opts.bytes_per_row));
     }
     regions.push_back(StageProgram::KernelRegion{
         .op_begin = reg_begin,
@@ -4291,6 +4318,7 @@ void PlanStageRegions(StageProgram& stage,
         reg_root_mask = 0ULL;
         reg_escape_root_mask = 0ULL;
         reg_state_bytes = 0;
+        reg_row_bytes = 0;
         prev_filter_cols = 0;
         reg_gprs = 0;
         reg_vecs = 0;
@@ -4310,6 +4338,7 @@ void PlanStageRegions(StageProgram& stage,
       reg_may_error = reg_may_error || c.may_error;
       reg_uses_k5b = reg_uses_k5b || h.uses_k5b_window;
       reg_state_bytes += h.random_state_bytes;
+      reg_row_bytes += c.row_bytes + h.extra_input_cols * sizeof(int64_t);
       reg_gprs += c.gprs;
       reg_vecs += c.vecs;
       reg_icache += c.icache_bytes;

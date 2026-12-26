@@ -951,6 +951,54 @@ TEST(StageOptTest, L3RofAllSixCutsAndOneShotIdempotence) {
   }
 }
 
+TEST(StageOptTest, L5aRegionTileRowsFollowLiveColumnWidth) {
+  // Folds `cols` inputs into `roots` outputs, reading every input.
+  auto make_proj = [](uint32_t cols, uint32_t roots, VT type) {
+    LambScalar p;
+    for (uint32_t c = 0; c < cols; ++c)
+      p.code.push_back({Kind::kInput, c, 0, {}, type});
+    for (uint32_t r = 0; r < roots; ++r) {
+      uint32_t acc = r % cols;
+      auto add = [&](uint32_t c) {
+        p.code.push_back({Kind::kBinary, acc, c, Op::kAdd, VT::kInt64});
+        acc = static_cast<uint32_t>(p.code.size() - 1U);
+      };
+      add((r + 1U) % cols);
+      for (uint32_t c = r + roots; c < cols; c += roots) add(c);
+      p.outputs.push_back(acc);
+    }
+    p.SyncSlotCounts();
+    return p;
+  };
+  auto tile_of = [](const LambScalar& proj, const StagePlanOptions& options) {
+    const LambScalar* frames[] = {&proj};
+    auto sp = StageProgram::Build(nullptr, frames);
+    PlanStageRegions(sp, frames, options);
+    EXPECT_TRUE(sp.Valid());
+    EXPECT_EQ(sp.regions.size(), 1U);
+    return sp.regions[0].tile_rows;
+  };
+  const LambScalar narrow = make_proj(2, 1, VT::kInt64);
+  const LambScalar wide = make_proj(40, 1, VT::kInt64);
+  const LambScalar multi_narrow = make_proj(2, 5, VT::kInt64);
+  const LambScalar multi_wide = make_proj(16, 8, VT::kInt64);
+  ASSERT_TRUE(wide.Valid());
+  ASSERT_TRUE(multi_wide.Valid());
+
+  // (2 + 1) * 9 B: 1024 rows fit half of L2. (40 + 1) * 9 B = 369 B: 355 rows
+  // do, so the tile shrinks to 256.
+  EXPECT_EQ(tile_of(narrow, {}), 1024U);
+  EXPECT_EQ(tile_of(wide, {}), 256U);
+  // Vertically sliced multi-root regions stay within half of L1 instead:
+  // 7 * 9 B gives 256 rows, 24 * 9 B gives 64.
+  EXPECT_EQ(tile_of(multi_narrow, {}), 256U);
+  EXPECT_EQ(tile_of(multi_wide, {}), 64U);
+  // An explicit width, a smaller L2, and a memory grant still apply.
+  EXPECT_EQ(tile_of(wide, {.bytes_per_row = 16}), 1024U);
+  EXPECT_EQ(tile_of(wide, {.l2_per_core_bytes = size_t{64} << 10}), 64U);
+  EXPECT_EQ(tile_of(narrow, {.grant_bytes = size_t{16} << 10}), 256U);
+}
+
 TEST(StageOptTest, L5aCacheAwareTileSizingAndK5bClamp) {
   static_assert(ExactF64Sum::Layout::carry == 1024U);
 

@@ -4868,13 +4868,6 @@ struct StageRegionExecPlan {
     LambScalar::DecimalInputs decimal_inputs, bool allow_speculative_slice,
     bool is_reduce, bool packed) {
   StageRegionExecPlan plan;
-  size_t col_count = stage_ir.input_cols.size();
-  if (col_count == 0) {
-    if (filter != nullptr) col_count += filter->num_inputs;
-    for (const LambScalar* p : programs) {
-      if (p != nullptr) col_count += p->num_inputs;
-    }
-  }
   if (!stage_ir.regions.empty()) {
     uint32_t min_tile = TileSizingOptions::kMaxNarrowTileRows;
     for (size_t i = 0; i < stage_ir.regions.size(); ++i) {
@@ -4887,12 +4880,6 @@ struct StageRegionExecPlan {
       plan.escape_root_mask |= r.escape_root_mask;
     }
     plan.tile_rows = min_tile;
-  } else {
-    // L5a: cache-aware tile clamping even when caller did not pre-plan regions.
-    TileSizingOptions topts;
-    topts.bytes_per_row = std::max<size_t>(16U, col_count * 8U);
-    topts.has_k5b_window = is_reduce;
-    plan.tile_rows = ComputeCacheAwareTileRows(topts);
   }
   // S3/S4/S5: select active-row representation, branch strategy, and load mode.
   const double sel_est =
@@ -6020,15 +6007,7 @@ OptK JitInt64Kernels::Impl::Compile(
     rof_frames.reserve((filter ? 1U : 0U) + programs.size());
     if (filter) rof_frames.push_back(filter);
     for (const LambScalar* p : programs) rof_frames.push_back(p);
-    StagePlanOptions rof_opts;
-    size_t est_cols = stage_ir->input_cols.size();
-    if (est_cols == 0) {
-      if (filter) est_cols += filter->num_inputs;
-      for (const LambScalar* p : programs) est_cols += p->num_inputs;
-    }
-    rof_opts.bytes_per_row =
-        std::max<size_t>(16U, (est_cols + StageOutputCount(programs)) * 9U);
-    PlanStageRegions(owned_stage, rof_frames, rof_opts);
+    PlanStageRegions(owned_stage, rof_frames);
   }
   const StageRegionExecPlan region_plan = BuildStageRegionExecPlan(
       *stage_ir, filter, programs, decimal_inputs,
@@ -18927,8 +18906,7 @@ void CodegenBuilder::EmitStage(
             });
       };
       if (!mr_groups.empty()) {
-        const uint32_t l1_tile =
-            std::clamp<uint32_t>((region_plan.tile_rows & ~63U), 64U, 256U);
+        const uint32_t l1_tile = std::min(region_plan.tile_rows, 256U);
         const FlowShape shape{
             .errors = !elide_simd_nulls || any_dec_deopt ||
                       !std::ranges::all_of(mr_groups,
@@ -18983,8 +18961,7 @@ void CodegenBuilder::EmitStage(
         }
       }
       if (can_cut2_gather) {
-        const uint32_t cut2_tile =
-            std::clamp<uint32_t>((region_plan.tile_rows & ~63U), 64U, 1024U);
+        const uint32_t cut2_tile = region_plan.tile_rows;
         vector<Val*> flt_bms;
         for (const auto& c : filter_cols) {
           if (!simd_all_nn && c.bitmap &&

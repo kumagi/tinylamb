@@ -460,7 +460,9 @@ struct StagePlanOptions {
   static constexpr double kSelectivityCutLow = 0.02;
 
   size_t l2_per_core_bytes{TileSizingOptions::kDefaultL2PerCoreBytes};
-  size_t bytes_per_row{16};
+  // Bytes one row of a region touches. 0 derives it per region from the live
+  // input columns, output roots, and selection vector of the region's frames.
+  size_t bytes_per_row{0};
   size_t dop{1};
   size_t grant_bytes{0};
   uint32_t max_live_gprs{kDefaultMaxLiveGprs};

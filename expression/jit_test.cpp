@@ -22246,6 +22246,198 @@ TEST(JitTest, StageRegionsCut3CallEscapeCut6VerticalSliceAndCut2Selectivity) {
   }
 }
 
+TEST(JitTest, L5aVerticalSlicesRunInPlannedTiles) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using K = LambScalar::Kind;
+  using VT = ValueType;
+  constexpr size_t kN = 900;
+  constexpr size_t kWords = (kN + 63U) / 64U;
+  constexpr uint32_t kRoots = 8;
+
+  for (const uint32_t cols : {2U, 16U}) {
+    // 8 roots over `cols` columns: (2 + 8) * 9 B keep 128-row tiles in half of
+    // L1, (16 + 8) * 9 B only 64-row ones.
+    const uint32_t want_tile = cols == 2U ? 128U : 64U;
+    LambScalar proj;
+    for (uint32_t c = 0; c < cols; ++c)
+      proj.code.push_back({K::kInput, c, 0, {}, VT::kInt64});
+    for (uint32_t r = 0; r < kRoots; ++r) {
+      uint32_t acc = r % cols;
+      auto fold = [&](BinaryOperation op, uint32_t c) {
+        proj.code.push_back({K::kBinary, acc, c, op, VT::kInt64});
+        acc = static_cast<uint32_t>(proj.code.size() - 1U);
+      };
+      fold(r % 2U == 0U ? BinaryOperation::kAdd : BinaryOperation::kMultiply,
+           (r + 1U) % cols);
+      fold(BinaryOperation::kAdd, r + kRoots < cols ? r + kRoots : r % cols);
+      proj.outputs.push_back(acc);
+    }
+    proj.SyncSlotCounts();
+    ASSERT_TRUE(proj.Valid());
+    std::vector<std::vector<int64_t>> data(cols, std::vector<int64_t>(kN));
+    std::vector<uint64_t> nulls(kWords, 0);
+    for (size_t i = 0; i < kN; ++i) {
+      for (uint32_t c = 0; c < cols; ++c)
+        data[c][i] = static_cast<int64_t>(i * (c + 3U) % 1009U) - 500;
+      if (i % 7U == 0U) nulls[i / 64U] |= uint64_t{1} << (i % 64U);
+    }
+    std::vector<LambScalar::Input> in;
+    for (uint32_t c = 0; c < cols; ++c)
+      in.push_back({data[c].data(), c == 0 ? nulls.data() : nullptr});
+    struct Result {
+      std::vector<std::vector<int64_t>> vals;
+      std::vector<std::vector<uint64_t>> null_words;
+      std::vector<LambScalar::Output> outs;
+    };
+    auto make_result = [&] {
+      Result r{std::vector(kRoots, std::vector<int64_t>(kN, 0)),
+               std::vector(kRoots, std::vector<uint64_t>(kWords, 0)),
+               {}};
+      for (uint32_t k = 0; k < kRoots; ++k)
+        r.outs.push_back(
+            {in.data(), nullptr, r.vals[k].data(), r.null_words[k].data()});
+      return r;
+    };
+    auto zero_null_payloads = [](Result* r) {
+      for (uint32_t k = 0; k < kRoots; ++k) {
+        for (size_t i = 0; i < kN; ++i) {
+          if ((r->null_words[k][i / 64U] >> (i % 64U)) & 1U) r->vals[k][i] = 0;
+        }
+      }
+    };
+    const LambScalar* projs[] = {&proj};
+    Result want = make_result();
+    ASSERT_EQ(RunStageTierC0(projs, nullptr, want.outs, nullptr, 0, kN, nullptr,
+                             nullptr, nullptr, nullptr),
+              kN);
+    zero_null_payloads(&want);
+
+    for (const char* tier : {"A", "B", "D"}) {
+      Result got = make_result();
+      std::vector<std::string> irs;
+      {
+        IrDumpCapture dump;
+        const ScopedEnvVar tier_env("TINYLAMB_JIT_TIER", tier);
+        const auto kernel = JitInt64Kernels::CompileStage(proj);
+        ASSERT_TRUE(kernel.has_value());
+        ASSERT_EQ(
+            kernel->RunStage(got.outs, nullptr, kN, nullptr, nullptr, nullptr),
+            kN)
+            << tier;
+        irs = dump.ReadMatching("tinylamb_scalar_stage", ".pre.ll");
+      }
+      zero_null_payloads(&got);
+
+      EXPECT_EQ(got.vals, want.vals) << "tier " << tier << " cols " << cols;
+      EXPECT_EQ(got.null_words, want.null_words) << "tier " << tier;
+      if (*tier == 'D') continue;
+      const std::string step = ", " + std::to_string(want_tile) + "\n";
+      const bool tiled = std::ranges::any_of(irs, [&](const std::string& ir) {
+        const size_t at = ir.find("simd.l19.tile.b:");
+        return at != std::string::npos &&
+               ir.find(step, at) != std::string::npos;
+      });
+      EXPECT_TRUE(tiled) << "tier " << tier << " cols " << cols;
+    }
+  }
+}
+
+TEST(JitTest, L5aEncodedConjunctChainRunsInPlannedTiles) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using K = LambScalar::Kind;
+  using BO = BinaryOperation;
+  using EK = StageProgram::EncodedReadKind;
+  constexpr size_t kN = 1000;
+
+  for (const uint32_t cols : {3U, 32U}) {
+    // One `col >= c` conjunct per column. (32 + 1) * 9 B per row fit 441 rows
+    // in half of L2, so the wide chain runs in 256-row tiles.
+    const uint32_t want_tile = cols == 3U ? 1024U : 256U;
+    LambScalar flt;
+    for (uint32_t c = 0; c < cols; ++c)
+      flt.code.push_back({K::kInput, c, 0, BO::kAdd, ValueType::kInt64});
+    uint32_t chain = 0;
+    for (uint32_t c = 0; c < cols; ++c) {
+      const auto imm = static_cast<uint32_t>(flt.code.size());
+      flt.imm_words.push_back(static_cast<int64_t>(c % 5U));
+      flt.code.push_back({K::kImm, c, 0, BO::kAdd, ValueType::kInt64});
+      flt.code.push_back(
+          {K::kBinary, c, imm, BO::kGreaterThanEquals, ValueType::kInt64});
+      if (c == 0) {
+        chain = imm + 1U;
+        continue;
+      }
+      flt.code.push_back(
+          {K::kBinary, chain, imm + 1U, BO::kAnd, ValueType::kInt64});
+      chain = imm + 2U;
+    }
+    flt.SyncSlotCounts();
+    ASSERT_TRUE(flt.Valid());
+    // The last column is run-length encoded with runs crossing tile borders, so
+    // every tile has to find its first run.
+    std::vector<std::vector<int64_t>> data(cols - 1U, std::vector<int64_t>(kN));
+    for (uint32_t c = 0; c + 1U < cols; ++c) {
+      for (size_t i = 0; i < kN; ++i)
+        data[c][i] = static_cast<int64_t>((i * 7U + c * 13U) % 211U);
+    }
+    const std::vector<int64_t> run_vals{9, 0, 7, 1, 8};
+    const std::vector<uint32_t> run_ends{100, 300, 600, 700, 1000};
+    std::vector<uint64_t> nulls((kN + 63U) / 64U, 0);
+    for (size_t i = 0; i < kN; i += 11U)
+      nulls[i / 64U] |= uint64_t{1} << (i % 64U);
+    std::vector<StageProgram::EncodedReadSpec> specs;
+    std::vector<EncodedColRuntime> runtime;
+    for (uint32_t c = 0; c + 1U < cols; ++c) {
+      specs.push_back(
+          {.kind = EK::kFlat, .width_spec = 8, .has_nulls = c == 1U});
+      runtime.push_back({.data = data[c].data(),
+                         .null_bm = c == 1U ? nulls.data() : nullptr,
+                         .phys_rows = kN});
+    }
+    specs.push_back({.kind = EK::kRle, .width_spec = 8});
+    runtime.push_back({.data = run_vals.data(),
+                       .aux_ptr = run_ends.data(),
+                       .param1 = run_vals.size(),
+                       .phys_rows = kN});
+    std::vector<uint32_t> sel;
+    for (uint32_t i = 5; i < kN; i += 1U + i % 2U) sel.push_back(i);
+
+    for (const char* tier : {"A", "B", "D"}) {
+      std::vector<std::string> irs;
+      std::optional<JitEncodedStage> stage;
+      {
+        IrDumpCapture dump;
+        const ScopedEnvVar tier_env("TINYLAMB_JIT_TIER", tier);
+        stage = JitEncodedStage::Compile(flt, specs, /*is_filter=*/true);
+        irs = dump.ReadMatching("tinylamb_encoded_stage-", ".pre.ll");
+      }
+      ASSERT_TRUE(stage.has_value()) << tier;
+
+      for (const bool use_sel : {false, true}) {
+        const uint32_t* rows = use_sel ? sel.data() : nullptr;
+        const size_t n = use_sel ? sel.size() : kN;
+        std::vector<uint32_t> got(n), want(n);
+        size_t got_n = 0, want_n = 0;
+        ASSERT_TRUE(stage->Run(runtime, nullptr, rows, n, got.data(), nullptr,
+                               nullptr, &got_n));
+        ASSERT_TRUE(ExecuteEncodedStageTierC0(flt, specs, runtime, nullptr,
+                                              rows, n, true, want.data(),
+                                              nullptr, nullptr, &want_n));
+        got.resize(got_n);
+        want.resize(want_n);
+        EXPECT_EQ(got, want) << "tier " << tier << " cols " << cols;
+        EXPECT_GT(want_n, 0U);
+      }
+      ASSERT_FALSE(irs.empty());
+      const size_t at = irs.back().find("es.tile.b:");
+      ASSERT_NE(at, std::string::npos);
+      EXPECT_NE(irs.back().find(", " + std::to_string(want_tile) + "\n", at),
+                std::string::npos)
+          << "tier " << tier << " cols " << cols;
+    }
+  }
+}
+
 TEST(JitTest, GroupedAggSoaTinyMidNdvAndDenseKeyUpsertParity) {
   if (!JitInt64Kernels::Available()) GTEST_SKIP();
   using Kind = JitStageAggKind;
