@@ -24196,9 +24196,20 @@ bool CodegenBuilder::EmitHtProbeStage(const StageProgram& stage,
   Val* out_probe = field(&Desc::out_probe);
   Val* out_build = field(&Desc::out_build);
   Val* out_heads = field(&Desc::out_heads);
-  Val* out_cont_probe = field(&Desc::out_cont_probe);
-  Val* out_cont_next = field(&Desc::out_cont_next);
-  Val* out_cont_count = field(&Desc::out_cont_count);
+  const bool first_hit = out == Out::kFirstHitExpand;
+  const bool fused_direct = direct && !star && first_hit;
+  vector<const Val*> ocp_bases, ocn_bases, occ_bases;
+  Val* out_cont_probe = nullptr;
+  Val* out_cont_next = nullptr;
+  Val* out_cont_count = nullptr;
+  if (!fused_direct) {
+    out_cont_probe = field(&Desc::out_cont_probe);
+    out_cont_next = field(&Desc::out_cont_next);
+    out_cont_count = field(&Desc::out_cont_count);
+    ocp_bases.push_back(out_cont_probe);
+    ocn_bases.push_back(out_cont_next);
+    occ_bases.push_back(out_cont_count);
+  }
   Val* key_nulls = field(&Desc::key_nulls);
   Val* row_map = field(&Desc::key_row_map);
   Val* active = field(&Desc::active_in);
@@ -24388,24 +24399,22 @@ bool CodegenBuilder::EmitHtProbeStage(const StageProgram& stage,
   // K14 start buckets of the next kRing rows rotate through loop-carried SSA
   // registers (no stack ring), so a hit/miss mispredict on one row never
   // re-exposes the hash latency of the following rows. For `ht_probe_direct`,
-  // buffer `(key - p0)` + in-range bitmask across `kDirectRing` SSA registers
-  // so `key - base <= span` is evaluated once per row, and fuse `entries[head]`
-  // resolution + 1:N continuation capture directly into the 1st pass.
+  // buffer `(key - p0)` (or `kEmpty` when out of range) across `kDirectRing`
+  // SSA registers so `key - base <= span` is evaluated once per row without
+  // extra mask/counter register pressure, and fuse `entries[head]` resolution +
+  // 1:N continuation capture directly into the 1st pass.
   constexpr unsigned kRing = 2;
-  constexpr unsigned kDirectRing = 4;
+  constexpr unsigned kDirectRing = 2;
   const bool ring = flat && !star;
-  const bool first_hit = out == Out::kFirstHitExpand;
-  const bool fused_direct = direct && !star && first_hit;
-  auto direct_slot_and_pf = [&](Val* p) -> std::pair<Val*, Val*> {
+  auto direct_slot_and_pf = [&](Val* p) -> Val* {
     Val* slot = u.Sub(key_at(p).second, p0);
     Val* ok = u.Ule(slot, p1);
     EmitPrefetch(u,
                  u.b.CreateInBoundsGEP(u.i32, table, u.Sel(ok, slot, u.I64(0))),
                  false);
-    return {slot, ok};
+    return u.Sel(ok, slot, u.I64(kEmpty));
   };
-  auto run = [&](Val* from, Val* n0, bool prefetch,
-                 const char* tag) -> std::pair<Val*, Val*> {
+  auto run = [&](Val* from, Val* n0, bool prefetch, const char* tag) -> Val* {
     const bool direct_ring = fused_direct && prefetch;
     if (prefetch && !direct_ring) {
       Val* warm = u.Add(from, u.I64(JitHtProbeStage::kPrefetchRows));
@@ -24419,21 +24428,15 @@ bool CodegenBuilder::EmitHtProbeStage(const StageProgram& stage,
           /*nuw_step=*/true, /*disable_vec_unroll=*/true);
     }
     vector<Val*> state{n0};
-    if (fused_direct) state.push_back(u.I64(0));
     for (unsigned k = 0; ring && k < kRing; ++k) {
       Val* q = u.Add(from, u.I64(k));
       state.push_back(bucket_of(key_at(u.Sel(u.Ult(q, end), q, from)).second));
     }
     if (direct_ring) {
-      Val* ok_mask = u.I64(0);
       for (unsigned k = 0; k < kDirectRing; ++k) {
         Val* q = u.Add(from, u.I64(k));
-        const auto [slot_q, ok_q] =
-            direct_slot_and_pf(u.Sel(u.Ult(q, end), q, from));
-        state.push_back(slot_q);
-        ok_mask = u.Or(ok_mask, u.Shl(u.Z64(ok_q), u.I64(k)));
+        state.push_back(direct_slot_and_pf(u.Sel(u.Ult(q, end), q, from)));
       }
-      state.push_back(ok_mask);
     }
     Val *lane = nullptr, *is_null = nullptr, *key = nullptr;
     Val *hash = nullptr, *head = nullptr;
@@ -24462,18 +24465,11 @@ bool CodegenBuilder::EmitHtProbeStage(const StageProgram& stage,
             },
             .ht_probe = [&](const StageProgram::Op&) {
               if (direct_ring) {
-                Val* cur_slot = state[2];
-                Val* cur_ok = u.Ne(u.And(state.back(), u.I64(1)), u.I64(0));
-                const auto [nxt_slot, nxt_ok] =
-                    direct_slot_and_pf(ahead(lane, kDirectRing));
-                std::rotate(state.begin() + 2, state.begin() + 3,
-                            state.end() - 1);
-                state[2U + kDirectRing - 1U] = nxt_slot;
-                state.back() =
-                    u.Or(u.LShr(state.back(), u.I64(1)),
-                         u.Shl(u.Z64(nxt_ok), u.I64(kDirectRing - 1U)));
+                Val* cur_slot = state[1];
+                std::rotate(state.begin() + 1, state.begin() + 2, state.end());
+                state.back() = direct_slot_and_pf(ahead(lane, kDirectRing));
                 head = u.IfElse(
-                    cur_ok, "htp.in",
+                    u.Ne(cur_slot, u.I64(kEmpty)), "htp.in",
                     [&]() -> Val* {
                       static_assert(kEmpty == ~uint64_t{0});
                       return u.b.CreateSExt(u.LoadAt(u.i32, table, cur_slot,
@@ -24498,7 +24494,6 @@ bool CodegenBuilder::EmitHtProbeStage(const StageProgram& stage,
                 BB* on_hit = u.BB(fn, "da.hit");
                 BB* on_ent = u.BB(fn, "da.ent");
                 BB* on_cont = u.BB(fn, "da.cont");
-                BB* on_ej = u.BB(fn, "da.ej");
                 BB* on_raw = u.BB(fn, "da.raw");
                 BB* on_st = u.BB(fn, "da.st");
                 BB* join = u.BB(fn, "da.j");
@@ -24513,39 +24508,41 @@ bool CodegenBuilder::EmitHtProbeStage(const StageProgram& stage,
                     u.Load(u.i64, EmitRecord16(u, entries, head), 16), u.i32);
                 Val* bnext =
                     u.Load(u.i64, EmitRecord16(u, entries, head, 8), 8);
-                CBr(u, u.Ne(bnext, u.I64(kEmpty)), on_cont, on_ej,
+                CBr(u, u.Ne(bnext, u.I64(kEmpty)), on_cont, on_st,
                     u.UnlikelyWeights());
                 SetIP(u, on_cont);
-                u.StoreAt(u.i32, pr32, out_cont_probe, state[1],
-                          alignof(uint32_t), true);
-                u.StoreAt(u.i64, bnext, out_cont_next, state[1],
-                          alignof(uint64_t), true);
-                Val* cn1 = u.b.CreateAdd(state[1], u.I64(1), "", true);
-                Br(u, on_ej);
-                SetIP(u, on_ej);
-                Val* cn_e = u.Phi2(u.i64, state[1], on_ent, cn1, on_cont);
+                Val* occ = field(&Desc::out_cont_count);
+                Val* ocp = field(&Desc::out_cont_probe);
+                Val* ocn = field(&Desc::out_cont_next);
+                occ_bases.push_back(occ);
+                ocp_bases.push_back(ocp);
+                ocn_bases.push_back(ocn);
+                Val* cc = u.Load(u.i64, occ, alignof(uint64_t));
+                u.StoreAt(u.i32, pr32, ocp, cc, alignof(uint32_t), true);
+                u.StoreAt(u.i64, bnext, ocn, cc, alignof(uint64_t), true);
+                u.Store(u.b.CreateAdd(cc, u.I64(1), "", true), occ);
                 Br(u, on_st);
                 SetIP(u, on_raw);
                 Val* raw_row = u.b.CreateTrunc(head, u.i32);
                 Br(u, on_st);
                 SetIP(u, on_st);
-                Val* final_row = u.Phi2(u.i32, brow, on_ej, raw_row, on_raw);
-                Val* final_cn = u.Phi2(u.i64, cn_e, on_ej, state[1], on_raw);
+                auto* final_row = u.b.CreatePHI(u.i32, 3);
+                final_row->addIncoming(brow, on_ent);
+                final_row->addIncoming(brow, on_cont);
+                final_row->addIncoming(raw_row, on_raw);
                 u.StoreAt(u.i32, final_row, out_build, state[0],
                           alignof(uint32_t), true);
                 Val* n1 = u.b.CreateAdd(state[0], u.I64(1), "", true);
                 Br(u, join);
                 SetIP(u, join);
                 state[0] = u.Phi2(u.i64, state[0], pre, n1, on_st, "da.n");
-                state[1] =
-                    u.Phi2(u.i64, state[1], pre, final_cn, on_st, "da.co");
               } else {
                 state[0] = append(lane, head, state[0]);
               }
             },
             .end = [&] { return state; },
         });
-    return {out_st[0], fused_direct ? out_st[1] : u.I64(0)};
+    return out_st[0];
   };
 
   BB* entry = u.b.GetInsertBlock();
@@ -24554,13 +24551,9 @@ bool CodegenBuilder::EmitHtProbeStage(const StageProgram& stage,
   CBr(u, u.Ult(begin, end), body, exit, u.LikelyWeights());
   SetIP(u, exit);
   auto* n_out = u.b.CreatePHI(u.i64, 3, "htp.out");
-  auto* cn_out = fused_direct ? u.b.CreatePHI(u.i64, 3, "htp.cout") : nullptr;
   n_out->addIncoming(u.I64(0), entry);
-  if (cn_out != nullptr) cn_out->addIncoming(u.I64(0), entry);
-  auto leave = [&](std::pair<Val*, Val*> nc) {
-    BB* cur = u.b.GetInsertBlock();
-    n_out->addIncoming(nc.first, cur);
-    if (cn_out != nullptr) cn_out->addIncoming(nc.second, cur);
+  auto leave = [&](Val* n) {
+    n_out->addIncoming(n, u.b.GetInsertBlock());
     Br(u, exit);
   };
   SetIP(u, body);
@@ -24614,9 +24607,7 @@ bool CodegenBuilder::EmitHtProbeStage(const StageProgram& stage,
     Br(u, ret);
     SetIP(u, ret);
   };
-  if (fused_direct) {
-    write_cont_count(cn_out);
-  } else if (first_hit || (flat && out != Out::kHeads)) {
+  if (!fused_direct && (first_hit || (flat && out != Out::kHeads))) {
     BB* gather = u.BB(fn, "htp.rows");
     BB* done = u.BB(fn, "htp.fin");
     BB* from = u.b.GetInsertBlock();
@@ -24669,9 +24660,9 @@ bool CodegenBuilder::EmitHtProbeStage(const StageProgram& stage,
                        {"out_probe", {out_probe}},
                        {"out_build", {out_build}},
                        {"out_heads", {out_heads}},
-                       {"out_cont_probe", {out_cont_probe}},
-                       {"out_cont_next", {out_cont_next}},
-                       {"out_cont_count", {out_cont_count}}});
+                       {"out_cont_probe", ocp_bases},
+                       {"out_cont_next", ocn_bases},
+                       {"out_cont_count", occ_bases}});
   }
   return true;
 }
@@ -25631,18 +25622,17 @@ size_t JitHtProbeStage::ProbeFirstHitExpand(
   if (fn_ != nullptr && kernel_ == Kernel::kFlatFirstHit) {
     pin_->RecordExecution(count);
     uint64_t ccnt = 0;
-    const HtProbeDesc desc{
-        .table = slots,
-        .param0 = mask,
-        .entries = entries,
-        .keys = keys,
-        .begin = begin,
-        .end = begin + count,
-        .out_probe = out_probe,
-        .out_build = out_build,
-        .out_cont_probe = out_cont_probe,
-        .out_cont_next = out_cont_next,
-        .out_cont_count = out_cont_count != nullptr ? &ccnt : nullptr};
+    const HtProbeDesc desc{.table = slots,
+                           .param0 = mask,
+                           .entries = entries,
+                           .keys = keys,
+                           .begin = begin,
+                           .end = begin + count,
+                           .out_probe = out_probe,
+                           .out_build = out_build,
+                           .out_cont_probe = out_cont_probe,
+                           .out_cont_next = out_cont_next,
+                           .out_cont_count = &ccnt};
     const size_t n =
         static_cast<size_t>(CallJit(reinterpret_cast<DescRetFn>(fn_), &desc));
     if (out_cont_count != nullptr) *out_cont_count = static_cast<size_t>(ccnt);
@@ -25668,19 +25658,18 @@ size_t JitHtProbeStage::ProbeDirectArrayPairs(
   if (fn_ != nullptr && kernel_ == Kernel::kDirectFirstHit) {
     pin_->RecordExecution(count);
     uint64_t ccnt = 0;
-    const HtProbeDesc desc{
-        .table = heads,
-        .param0 = static_cast<uint64_t>(min_key),
-        .param1 = span_minus_1,
-        .entries = entries,
-        .keys = keys,
-        .begin = begin,
-        .end = begin + count,
-        .out_probe = out_probe,
-        .out_build = out_build,
-        .out_cont_probe = out_cont_probe,
-        .out_cont_next = out_cont_next,
-        .out_cont_count = out_cont_count != nullptr ? &ccnt : nullptr};
+    const HtProbeDesc desc{.table = heads,
+                           .param0 = static_cast<uint64_t>(min_key),
+                           .param1 = span_minus_1,
+                           .entries = entries,
+                           .keys = keys,
+                           .begin = begin,
+                           .end = begin + count,
+                           .out_probe = out_probe,
+                           .out_build = out_build,
+                           .out_cont_probe = out_cont_probe,
+                           .out_cont_next = out_cont_next,
+                           .out_cont_count = &ccnt};
     const size_t n =
         static_cast<size_t>(CallJit(reinterpret_cast<DescRetFn>(fn_), &desc));
     if (out_cont_count != nullptr) *out_cont_count = static_cast<size_t>(ccnt);
@@ -25877,27 +25866,26 @@ size_t JitHtProbeStage::ProbeTupleU128(
   if (fn_ != nullptr && kernel_ == Kernel::kTupleU128) {
     pin_->RecordExecution(count);
     uint64_t ccnt = 0;
-    const HtTupleU128Desc desc{
-        .mode = static_cast<uint64_t>(mode),
-        .heads = heads,
-        .next = next,
-        .salt = salt,
-        .build_ptrs = build_ptrs,
-        .mask = mask,
-        .off0 = off0,
-        .off1 = off1,
-        .col0 = col0,
-        .null0 = null0,
-        .col1 = col1,
-        .null1 = null1,
-        .sel = sel,
-        .begin = begin,
-        .end = begin + count,
-        .out_probe = out_probe,
-        .out_build = out_build,
-        .out_cont_probe = out_cont_probe,
-        .out_cont_next = out_cont_next,
-        .out_cont_count = out_cont_count != nullptr ? &ccnt : nullptr};
+    const HtTupleU128Desc desc{.mode = static_cast<uint64_t>(mode),
+                               .heads = heads,
+                               .next = next,
+                               .salt = salt,
+                               .build_ptrs = build_ptrs,
+                               .mask = mask,
+                               .off0 = off0,
+                               .off1 = off1,
+                               .col0 = col0,
+                               .null0 = null0,
+                               .col1 = col1,
+                               .null1 = null1,
+                               .sel = sel,
+                               .begin = begin,
+                               .end = begin + count,
+                               .out_probe = out_probe,
+                               .out_build = out_build,
+                               .out_cont_probe = out_cont_probe,
+                               .out_cont_next = out_cont_next,
+                               .out_cont_count = &ccnt};
     const size_t n =
         static_cast<size_t>(CallJit(reinterpret_cast<DescRetFn>(fn_), &desc));
     if (out_cont_count != nullptr) *out_cont_count = static_cast<size_t>(ccnt);
@@ -25958,26 +25946,25 @@ size_t JitHtProbeStage::ProbeTupleMultiInt64(
   if (fn_ != nullptr && kernel_ == Kernel::kTupleMultiInt64) {
     pin_->RecordExecution(count);
     uint64_t ccnt = 0;
-    const HtTupleMultiInt64Desc desc{
-        .mode = static_cast<uint64_t>(mode),
-        .heads = heads,
-        .next = next,
-        .salt = salt,
-        .build_ptrs = build_ptrs,
-        .mask = mask,
-        .num_keys = num_keys,
-        .build_offsets = build_offsets,
-        .cols = cols,
-        .nulls = nulls,
-        .sel = sel,
-        .begin = begin,
-        .end = begin + count,
-        .scratch = scratch.data(),
-        .out_probe = out_probe,
-        .out_build = out_build,
-        .out_cont_probe = out_cont_probe,
-        .out_cont_next = out_cont_next,
-        .out_cont_count = out_cont_count != nullptr ? &ccnt : nullptr};
+    const HtTupleMultiInt64Desc desc{.mode = static_cast<uint64_t>(mode),
+                                     .heads = heads,
+                                     .next = next,
+                                     .salt = salt,
+                                     .build_ptrs = build_ptrs,
+                                     .mask = mask,
+                                     .num_keys = num_keys,
+                                     .build_offsets = build_offsets,
+                                     .cols = cols,
+                                     .nulls = nulls,
+                                     .sel = sel,
+                                     .begin = begin,
+                                     .end = begin + count,
+                                     .scratch = scratch.data(),
+                                     .out_probe = out_probe,
+                                     .out_build = out_build,
+                                     .out_cont_probe = out_cont_probe,
+                                     .out_cont_next = out_cont_next,
+                                     .out_cont_count = &ccnt};
     const size_t n =
         static_cast<size_t>(CallJit(reinterpret_cast<DescRetFn>(fn_), &desc));
     if (out_cont_count != nullptr) *out_cont_count = static_cast<size_t>(ccnt);
@@ -26052,24 +26039,23 @@ size_t JitHtProbeStage::ProbeTupleComposite(
   if (fn_ != nullptr && kernel_ == Kernel::kTupleComposite) {
     pin_->RecordExecution(count);
     uint64_t ccnt = 0;
-    const HtTupleCompositeDesc desc{
-        .mode = static_cast<uint64_t>(mode),
-        .heads = heads,
-        .next = next,
-        .salt = salt,
-        .build_ptrs = build_ptrs,
-        .mask = mask,
-        .num_keys = num_keys,
-        .key_cols = key_cols,
-        .sel = sel,
-        .begin = begin,
-        .end = begin + count,
-        .scratch = scratch.data(),
-        .out_probe = out_probe,
-        .out_build = out_build,
-        .out_cont_probe = out_cont_probe,
-        .out_cont_next = out_cont_next,
-        .out_cont_count = out_cont_count != nullptr ? &ccnt : nullptr};
+    const HtTupleCompositeDesc desc{.mode = static_cast<uint64_t>(mode),
+                                    .heads = heads,
+                                    .next = next,
+                                    .salt = salt,
+                                    .build_ptrs = build_ptrs,
+                                    .mask = mask,
+                                    .num_keys = num_keys,
+                                    .key_cols = key_cols,
+                                    .sel = sel,
+                                    .begin = begin,
+                                    .end = begin + count,
+                                    .scratch = scratch.data(),
+                                    .out_probe = out_probe,
+                                    .out_build = out_build,
+                                    .out_cont_probe = out_cont_probe,
+                                    .out_cont_next = out_cont_next,
+                                    .out_cont_count = &ccnt};
     const size_t n =
         static_cast<size_t>(CallJit(reinterpret_cast<DescRetFn>(fn_), &desc));
     if (out_cont_count != nullptr) *out_cont_count = static_cast<size_t>(ccnt);
