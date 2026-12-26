@@ -4487,7 +4487,6 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
         const bool want_chain =
             !graph->state_plan && lower.chain_stages != nullptr &&
             ins.partition_chain.has_value() && !spec.ordered &&
-            !reduce->topk_hint &&
             TryBuildReduceChainKeys(*ins.partition_chain, spec, input_slots,
                                     agg_in_schema, raw_schema,
                                     /*compound=*/true, &in_keys, &out_keys);

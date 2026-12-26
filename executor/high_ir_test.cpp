@@ -22037,5 +22037,158 @@ TEST(HighProgramTest, StatePlanL12L16AndSharedCteProducer) {
   ASSERT_SUCCESS(ctx.Abort());
 }
 
+TEST(HighProgramTest, CompoundAggWithTopKHintJoinsL12ChainWithoutFactoryHint) {
+  ASSIGN_OR_ASSERT_FAIL(
+      std::unique_ptr<Database>, db,
+      Database::Create("high_compound_topk_l12_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  auto ctx = db->BeginReadOnlyContext();
+
+  const Schema base(
+      "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  std::vector<Row> rows;
+  rows.reserve(600);
+  for (int64_t i = 0; i < 600; ++i) {
+    const Value k = (i % 75 == 0) ? Value() : Value(i % 40);
+    rows.push_back(Row({k, Value(i * 3 - 500)}));
+  }
+  const auto values = std::make_shared<ValuesPlan>(base, rows);
+
+  LambOp w;
+  w.op = HighOp::kWindow;
+  w.schema = base + Schema("w", {Column("rn", ValueType::kInt64)});
+  auto call = std::make_shared<WindowFunctionCallExpression>();
+  call->function = "ROW_NUMBER";
+  call->partition_by.push_back(ColumnValueExp("k"));
+  call->order_by.push_back(
+      WindowOrderTerm{ColumnValueExp("v"), true, std::nullopt});
+  auto wspec = std::make_shared<LambWindow::Spec>();
+  wspec->outputs.emplace_back("rn", call);
+  w.attrs.emplace<LambWindow>().spec = std::move(wspec);
+
+  LambOp agg;
+  agg.op = HighOp::kReduce;
+  agg.schema = Schema("r", {Column("k", ValueType::kInt64),
+                            Column("s_plus_1", ValueType::kInt64),
+                            Column("max_rn", ValueType::kInt64)});
+  auto rspec = std::make_shared<LambReduceSpec>();
+  rspec->groups.emplace_back("k", ColumnValueExp("k"));
+  rspec->outputs.emplace_back(
+      "s_plus_1",
+      BinaryExpressionExp(
+          AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("v")),
+          BinaryOperation::kAdd, ConstantValueExp(Value(int64_t{1}))));
+  rspec->outputs.emplace_back(
+      "max_rn",
+      AggregateExpressionExp(AggregationType::kMax, ColumnValueExp("rn")));
+  agg.attrs = std::move(rspec);
+
+  LambOp top;
+  top.op = HighOp::kTopN;
+  top.schema = agg.schema;
+  top.attrs = LambTopN{
+      .keys = {HighOrderKey{.expression = ColumnValueExp("s_plus_1"),
+                            .ascending = false,
+                            .nulls_first = false,
+                            .collation = Collation::kNone,
+                            .column_slot = std::nullopt},
+               HighOrderKey{.expression = ColumnValueExp("k"),
+                            .ascending = true,
+                            .nulls_first = true,
+                            .collation = Collation::kNone,
+                            .column_slot = std::nullopt}},
+      .limit = 10,
+      .offset = 0,
+      .with_ties = false,
+  };
+
+  auto high = ImportHigh(values, {w, agg, top});
+  ASSERT_SUCCESS(high.GetStatus());
+  size_t reduce_idx = high.Instructions().size();
+  for (size_t i = 0; i < high.Instructions().size(); ++i) {
+    if (high.Instructions()[i].op == HighOp::kReduce) reduce_idx = i;
+  }
+  ASSERT_LT(reduce_idx, high.Instructions().size());
+  ASSERT_TRUE(high.Instructions()[reduce_idx].partition_chain.has_value());
+  auto orig_reduce = high.Instructions()[reduce_idx].Reduction();
+  ASSERT_NE(orig_reduce, nullptr);
+  ASSERT_FALSE(orig_reduce->finalizers.empty());
+  auto hinted = std::make_shared<LambReduction>(*orig_reduce);
+  auto hint = std::make_shared<HighTopKHint>();
+  hint->keep_count = 10;
+  hint->keys = {{.agg_output_slot = 1,
+                 .ascending = false,
+                 .nulls_first = false,
+                 .collation = Collation::kNone},
+                {.agg_output_slot = 0,
+                 .ascending = true,
+                 .nulls_first = true,
+                 .collation = Collation::kNone}};
+  hinted->topk_hint = std::move(hint);
+  // `PlanConsumerHints` currently skips compound reductions; attach a verified
+  // `topk_hint` directly onto this non-const `HighProgram`'s node so lowering
+  // exercises the compound-agg `want_chain` path without the redundant guard.
+  const_cast<LambOp*>(&high.Instructions()[reduce_idx])->Stage()->attrs =
+      std::move(hinted);
+  ASSERT_SUCCESS(VerifyLamb(high.Instructions(), high.Output()));
+  ASSERT_NE(high.Instructions()[reduce_idx].Reduction()->topk_hint, nullptr);
+  const HighQuery query{std::move(high), {}, {}};
+
+  auto drain_rows =
+      [](PipelineExecutor& exec) -> StatusOr<std::vector<std::string>> {
+    DataChunk batch;
+    std::vector<std::string> out;
+    while (exec.NextBatch(&batch) > 0) {
+      for (size_t r = 0; r < batch.Size(); ++r) {
+        out.push_back(batch.RowAt(r).ToString());
+      }
+    }
+    RETURN_IF_FAIL(exec.GetStatus());
+    return out;
+  };
+
+  PipelineGraph g_gen;
+  ASSERT_SUCCESS(PipelineLowering::LowerHigh(query, ctx, &g_gen));
+  ASSERT_SUCCESS(g_gen.Verify());
+  ASSERT_EQ(g_gen.partition_chains.size(), 1U);
+  auto orig_agg =
+      std::dynamic_pointer_cast<OocGroupAggSink>(g_gen.stages[1].sink);
+  ASSERT_NE(orig_agg, nullptr);
+  EXPECT_TRUE(orig_agg->GetTopKHint().has_value());
+  PipelineContext dummy_ctx(nullptr, QueryMemoryGrant{}, 1);
+  ASSIGN_OR_ASSERT_FAIL(
+      std::shared_ptr<PipelineSink>, part_sink_base,
+      g_gen.partition_chains[0]->stage_sinks[1](&dummy_ctx, 0, false));
+  auto part_agg = std::dynamic_pointer_cast<OocGroupAggSink>(part_sink_base);
+  ASSERT_NE(part_agg, nullptr);
+  EXPECT_FALSE(part_agg->GetTopKHint().has_value());
+
+  const size_t est_ws = g_gen.partition_chains[0]->estimated_working_set_bytes;
+  auto gen_tel = g_gen.partition_chains[0]->telemetry;
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, generous_grant,
+                        QueryMemoryCoordinator::Global().AcquireGrant(
+                            size_t{64} << 20, size_t{64} << 10));
+  PipelineExecutor exec_gen(&ctx, std::move(g_gen), std::move(generous_grant));
+  ASSIGN_OR_ASSERT_FAIL(std::vector<std::string>, gen_rows,
+                        drain_rows(exec_gen));
+  EXPECT_EQ(gen_rows.size(), 10U);
+  EXPECT_EQ(gen_tel->partitions_executed.load(), 0U);
+
+  PipelineGraph g_tight;
+  ASSERT_SUCCESS(PipelineLowering::LowerHigh(query, ctx, &g_tight));
+  auto tight_tel = g_tight.partition_chains[0]->telemetry;
+  const size_t tight_bytes = std::max<size_t>(size_t{16} << 10, est_ws / 2);
+  ASSIGN_OR_ASSERT_FAIL(
+      QueryMemoryGrant, tight_grant,
+      QueryMemoryCoordinator::Global().AcquireGrant(tight_bytes, 0));
+  PipelineExecutor exec_tight(&ctx, std::move(g_tight), std::move(tight_grant));
+  ASSIGN_OR_ASSERT_FAIL(std::vector<std::string>, tight_rows,
+                        drain_rows(exec_tight));
+  EXPECT_EQ(tight_rows, gen_rows);
+  EXPECT_GE(tight_tel->partitions_executed.load(), 1U);
+
+  ASSERT_SUCCESS(ctx.Abort());
+}
+
 }  // namespace
 }  // namespace tinylamb
