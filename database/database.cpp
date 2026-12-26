@@ -9127,7 +9127,7 @@ Status Database::LoadSharedCeFeedback() {
   {
     TransactionContext ro = BeginReadOnlyContext();
     for (SharedCeFeedbackTableMeta& m : persisted_metas) {
-      auto cat_or = catalog_.ReadVisible(ro.txn_, m.table);
+      auto cat_or = ReadTableCatalogEntry(ro, m.table);
       if (!cat_or.HasValue()) {
         continue;
       }

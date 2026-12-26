@@ -7579,4 +7579,67 @@ TEST_F(DatabaseExtraTest, SharedCeFeedbackCorruptSidecarRecoveredOnOpen) {
   clean->DeleteAll();
 }
 
+TEST_F(DatabaseExtraTest, SharedCeFeedbackRetainsMixedCaseTablesAcrossReopen) {
+  const std::string path = "cefb_mixed_case_" + RandomString(12);
+  page_id_t pid1 = 0;
+  page_id_t pid2 = 0;
+  uint64_t epoch1 = 1;
+  uint64_t epoch2 = 1;
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(path));
+    {
+      TransactionContext ctx = db->BeginContext();
+      const Schema s1("Orders1", {Column("id", ValueType::kInt64)});
+      const Schema s2("Orders2", {Column("id", ValueType::kInt64)});
+      ASSIGN_OR_ASSERT_FAIL(Table, t1, db->CreateTable(ctx, s1));
+      ASSIGN_OR_ASSERT_FAIL(Table, t2, db->CreateTable(ctx, s2));
+      ASSERT_SUCCESS(t1.Insert(ctx.txn_, Row({Value(int64_t{1})})).GetStatus());
+      ASSERT_SUCCESS(t2.Insert(ctx.txn_, Row({Value(int64_t{2})})).GetStatus());
+      pid1 = t1.FirstPageId();
+      pid2 = t2.FirstPageId();
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+    {
+      TransactionContext ro = db->BeginReadOnlyContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, t1, db->GetTable(ro, "Orders1"));
+      ASSIGN_OR_ASSERT_FAIL(Table, t2, db->GetTable(ro, "Orders2"));
+      epoch1 = t1.LayoutGeneration();
+      epoch2 = t2.LayoutGeneration();
+      ASSERT_SUCCESS(ro.PreCommit());
+    }
+
+    Database::SharedCeFeedbackSnapshot snap;
+    snap.has_schema_epoch = true;
+    snap.schema_epoch = db->SchemaEpoch();
+    snap.table_metas.push_back(Database::SharedCeFeedbackTableMeta{
+        .table = "Orders1",
+        .first_pid = pid1,
+        .layout_epoch = epoch1,
+        .stats_epoch = db->TableStatsEpoch("Orders1")});
+    snap.table_metas.push_back(Database::SharedCeFeedbackTableMeta{
+        .table = "Orders2",
+        .first_pid = pid2,
+        .layout_epoch = epoch2,
+        .stats_epoch = db->TableStatsEpoch("Orders2")});
+    snap.exact_entries.push_back(
+        Database::SharedCeFeedbackExactEntry{.plan_signature = 0xABCDEULL,
+                                             .layout_generation = 0x11ULL,
+                                             .observed_rows = 1994.0,
+                                             .estimated_rows = 198.0,
+                                             .sample_count = 2,
+                                             .tables = {"Orders1", "Orders2"}});
+    db->MergeSharedCeFeedback(snap);
+    ASSERT_SUCCESS(
+        db->WriteCheckpoint(/*allow_auto_compaction=*/false).GetStatus());
+  }
+
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, reopened,
+                        Database::Create(path));
+  const auto loaded = reopened->ExportSharedCeFeedback();
+  ASSERT_EQ(loaded.exact_entries.size(), 1U);
+  EXPECT_DOUBLE_EQ(loaded.exact_entries[0].observed_rows, 1994.0);
+  reopened->DeleteAll();
+}
+
 }  // namespace tinylamb
