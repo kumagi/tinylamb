@@ -26874,7 +26874,74 @@ bool CodegenBuilder::EmitEncodedStage(
     }
     return order;
   };
-  // S1/S2: schedule-late conjunct ordering for multi-conjunct filters so
+  // For an all-pure AND conjunct, drop enclosing ancestor masks from the cone
+  // when every remaining instruction is strictly total (so a kForBp/kFlat
+  // conjunct does not pull an earlier kDict/kRle sibling's decode/bounds check
+  // into its cone or block SIMD prefix fusion / late scheduling).
+  auto conjunct_cone = [&](uint32_t root) -> vector<uint32_t> {
+    const uint32_t root_mask = program.MaskOf(root);
+    if (root_mask == LambScalar::kRootMask) return cone_of(root);
+    vector<uint8_t> anc(program.code.size(), 0);
+    for (uint32_t m = root_mask; m != LambScalar::kRootMask;
+         m = program.MaskOf(m - 1U)) {
+      anc[m - 1U] = 1;
+    }
+    vector<uint8_t> seen(program.code.size(), 0);
+    vector<uint32_t> stk{root};
+    bool total = true;
+    while (!stk.empty() && total) {
+      const uint32_t cur = stk.back();
+      stk.pop_back();
+      if (seen[cur]) continue;
+      seen[cur] = 1;
+      const auto& ins = program.code[cur];
+      using K = LambScalar::Kind;
+      const bool inst_total =
+          cur < opt.facts.size() &&
+          opt.facts[cur].error_state == ErrorState::kNever &&
+          ins.type != ValueType::kDouble && [&]() {
+            switch (ins.kind) {
+              case K::kImm:
+              case K::kNull:
+              case K::kFrameSlot:
+              case K::kInRange:
+              case K::kSelect:
+              case K::kCoalesce:
+                return true;
+              case K::kMask:
+                return !anc[cur];
+              case K::kInput: {
+                const auto& s = read_specs[ins.lhs];
+                return !s.is_f64 &&
+                       (s.kind == EK::kFlat || s.kind == EK::kConst ||
+                        s.kind == EK::kForBp);
+              }
+              case K::kBinary:
+                return IsComparison(ins.op) || LambScalar::IsLogical(ins.op);
+              case K::kUnary:
+                return ins.unary != UnaryOperation::kMinus;
+              default:
+                return false;
+            }
+          }();
+      if (!inst_total) {
+        total = false;
+        break;
+      }
+      if (const uint32_t m = program.MaskOf(cur);
+          m != LambScalar::kRootMask && !anc[m - 1U]) {
+        stk.push_back(m - 1U);
+      }
+      program.ForEachOperand(
+          cur, [&](uint32_t ch, LambScalar::Mask) { stk.push_back(ch); });
+    }
+    if (!total) return cone_of(root);
+    vector<uint32_t> order;
+    for (uint32_t id = 0; id < seen.size(); ++id) {
+      if (seen[id]) order.push_back(id);
+    }
+    return order;
+  };
   // kFlat/kConst/kForBp conjuncts filter rows BEFORE kDict/kRowRef decodes.
   vector<uint32_t> conjuncts;
   const auto root_id = static_cast<uint32_t>(program.code.size() - 1U);
@@ -26906,7 +26973,7 @@ bool CodegenBuilder::EmitEncodedStage(
     if (conjuncts.size() < 2U || !all_pure) conjuncts.clear();
     auto lateness = [&](uint32_t root) {
       int rank = 0;
-      for (const uint32_t id : cone_of(root)) {
+      for (const uint32_t id : conjunct_cone(root)) {
         const auto& ins = program.code[id];
         if (ins.kind != LambScalar::Kind::kInput) continue;
         const EK k = read_specs[ins.lhs].kind;
@@ -27268,10 +27335,11 @@ bool CodegenBuilder::EmitEncodedStage(
 
   // Emits the whole region over [begin, end) and returns the output cursor.
   // `in_place` re-filters the rows already published at out_rows[begin..end).
-  auto emit_rows = [&](const Binding& b, const LaneShape& sh, Val* begin,
-                       Val* end, Val* cursor, Val* null_word, bool with_sel,
-                       bool in_place, uint32_t root,
-                       const std::string& tag) -> std::pair<Val*, Val*> {
+  auto emit_rows =
+      [&](const Binding& b, const LaneShape& sh, Val* begin, Val* end,
+          Val* cursor, Val* null_word, bool with_sel, bool in_place,
+          uint32_t root, const std::string& tag,
+          span<const uint32_t> extra_roots = {}) -> std::pair<Val*, Val*> {
     const unsigned w = sh.width;
     vector<Val*> inits{is_filter ? cursor : null_word};
     const bool carry_rle = w == 1U && !with_sel && !b.rle.empty();
@@ -27324,8 +27392,12 @@ bool CodegenBuilder::EmitEncodedStage(
             .out_store = [&](const StageProgram::Op&) {
               const SsaLane& x = g.val[root];
               if (is_filter) {
-                st[0] = EmitAppendRows(u, b.fn, passes(x), row, b.rows, st[0],
-                                       w, feats);
+                Val* keep = passes(x);
+                for (const uint32_t er : extra_roots) {
+                  keep = u.And(keep, passes(g.val[er]));
+                }
+                st[0] =
+                    EmitAppendRows(u, b.fn, keep, row, b.rows, st[0], w, feats);
                 return;
               }
               Val* v = u.Sel(x.is_null, LaneC(x.bits, 0), LaneBits(u, x.bits));
@@ -27525,8 +27597,9 @@ bool CodegenBuilder::EmitEncodedStage(
   auto emit_simd_range =
       [&](const Binding& b, Val* begin, Val* end, Val* cursor, uint32_t root,
           const LaneShape& narrow, int64_t lane_lo, int64_t lane_hi,
-          LFn* narrow_fn,
-          const std::string& pfx) -> std::pair<Val*, std::pair<Val*, Val*>> {
+          LFn* narrow_fn, const std::string& pfx,
+          span<const uint32_t> extra_roots = {})
+      -> std::pair<Val*, std::pair<Val*, Val*>> {
     Val* start = begin;
     std::pair<Val*, Val*> at{cursor, u.I64(0)};
     BB* narrow_bb = nullptr;
@@ -27575,8 +27648,9 @@ bool CodegenBuilder::EmitEncodedStage(
       if (narrow_fn != nullptr) {
         narrow_out = u.b.CreateCall(narrow_fn, {b.fn->getArg(0), narrow_end});
       } else {
-        const auto no = emit_rows(b, narrow, begin, narrow_end, cursor,
-                                  u.I64(0), false, false, root, pfx + ".nv");
+        const auto no =
+            emit_rows(b, narrow, begin, narrow_end, cursor, u.I64(0), false,
+                      false, root, pfx + ".nv", extra_roots);
         narrow_out = is_filter ? no.first : narrow_end;
       }
       narrow_bb = u.b.GetInsertBlock();
@@ -27597,7 +27671,7 @@ bool CodegenBuilder::EmitEncodedStage(
     Val* wide_len = u.And(u.Sub(end, begin), u.I64(~uint64_t{w64 - 1U}));
     start = u.Sel(aligned, u.Add(begin, wide_len), begin);
     at = emit_rows(b, {.width = w64, .elem = u.i64}, begin, start, cursor,
-                   u.I64(0), false, false, root, pfx + ".v");
+                   u.I64(0), false, false, root, pfx + ".v", extra_roots);
     if (narrow.elem != nullptr) {
       BB* wide_end = u.b.GetInsertBlock();
       Br(u, join_bb);
@@ -27631,10 +27705,60 @@ bool CodegenBuilder::EmitEncodedStage(
   // runs them tile by tile, each compacting the tile's survivors in place, so
   // both the decoded columns and `out_rows` stay in L1/L2 across conjuncts.
   if (!all_const && conjuncts.size() >= 2U) {
+    vector<vector<uint32_t>> conj_cones;
+    conj_cones.reserve(conjuncts.size());
+    for (const uint32_t r : conjuncts) conj_cones.push_back(conjunct_cone(r));
+    // Fuse the leading SIMD-eligible prefix (<= 4 columns, <= 40 insts) into a
+    // single dense vectorized pass so shared columns unpack once before any
+    // trailing kDict/kRle/kRowRef conjunct runs on the surviving rows.
+    size_t simd_prefix = 0U;
+    vector<uint32_t> prefix_order;
+    if (program.num_frame_slots <= 8U) {
+      vector<uint8_t> merged(program.code.size(), 0);
+      vector<uint8_t> seen_col(read_specs.size(), 0);
+      size_t merged_cnt = 0U;
+      size_t distinct_cols = 0U;
+      for (size_t ci = 0; ci < conjuncts.size(); ++ci) {
+        if (!is_order_simd_ok(conj_cones[ci])) break;
+        size_t add_inst = 0U;
+        size_t add_col = 0U;
+        for (const uint32_t id : conj_cones[ci]) {
+          if (merged[id]) continue;
+          ++add_inst;
+          const auto& ins = program.code[id];
+          if (ins.kind == LambScalar::Kind::kInput && !seen_col[ins.lhs]) {
+            ++add_col;
+          }
+        }
+        if (merged_cnt + add_inst > 40U || distinct_cols + add_col > 4U) break;
+        for (const uint32_t id : conj_cones[ci]) {
+          if (merged[id]) continue;
+          merged[id] = 1;
+          ++merged_cnt;
+          const auto& ins = program.code[id];
+          if (ins.kind == LambScalar::Kind::kInput && !seen_col[ins.lhs]) {
+            seen_col[ins.lhs] = 1;
+            ++distinct_cols;
+          }
+        }
+        ++simd_prefix;
+      }
+      if (simd_prefix >= 2U) {
+        for (uint32_t id = 0; id < merged.size(); ++id) {
+          if (merged[id]) prefix_order.push_back(id);
+        }
+      }
+    }
     vector<LFn*> conj_fns;
-    for (size_t ci = 0; ci < conjuncts.size(); ++ci) {
-      Binding b = open_fn("tinylamb_enc_conj_" + std::to_string(ci), kPrivate,
-                          3U, cone_of(conjuncts[ci]));
+    for (size_t ci = 0; ci < conjuncts.size();) {
+      const bool is_fused = ci == 0U && simd_prefix >= 2U;
+      const size_t step = is_fused ? simd_prefix : 1U;
+      const span<const uint32_t> extra =
+          is_fused ? span<const uint32_t>(conjuncts.data() + 1U, step - 1U)
+                   : span<const uint32_t>{};
+      Binding b = open_fn(
+          "tinylamb_enc_conj_" + std::to_string(conj_fns.size()), kPrivate, 3U,
+          is_fused ? std::move(prefix_order) : conj_cones[ci]);
       hoist_needed(b, /*all=*/true);
       Val* begin = b.fn->getArg(1);
       Val* end = b.fn->getArg(2);
@@ -27647,22 +27771,26 @@ bool CodegenBuilder::EmitEncodedStage(
         int64_t clo = 0;
         int64_t chi = 0;
         const LaneShape cnarrow = pick_narrow(b.order, &clo, &chi);
-        const auto [tail, at] = emit_simd_range(
-            b, begin, end, out, conjuncts[0], cnarrow, clo, chi, nullptr, "ec");
+        const auto [tail, at] =
+            emit_simd_range(b, begin, end, out, conjuncts[0], cnarrow, clo, chi,
+                            nullptr, "ec", extra);
         Ret(u, emit_rows(b, scalar_shape, tail, end, at.first, u.I64(0), false,
-                         false, conjuncts[0], "ec.dl")
+                         false, conjuncts[0], "ec.dl", extra)
                    .first);
       } else {
         Ret(u, emit_rows(b, scalar_shape, begin, end, out, u.I64(0), false,
-                         /*in_place=*/ci > 0, conjuncts[ci], "ec.dl")
+                         /*in_place=*/!conj_fns.empty(), conjuncts[ci], "ec.dl",
+                         extra)
                    .first);
       }
       SetIP(u, sel);
       Ret(u, emit_rows(b, scalar_shape, begin, end, out, u.I64(0), true,
-                       /*in_place=*/ci > 0, conjuncts[ci], "ec.sl")
+                       /*in_place=*/!conj_fns.empty(), conjuncts[ci], "ec.sl",
+                       extra)
                  .first);
       close_fn(b);
       conj_fns.push_back(b.fn);
+      ci += step;
     }
     Binding b = open_fn(string(fn_name), LFn::ExternalLinkage, 0U, {});
     auto res = EmitTiledLoopRegion(
