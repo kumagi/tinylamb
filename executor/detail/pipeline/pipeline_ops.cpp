@@ -7390,11 +7390,15 @@ StatusOr<bool> ParallelTableScanSource::TryFilterPackedColumns(
             }
             if (sb.type == ValueType::kDouble) {
               if (!cb.has_double_min_max || cb.has_nan ||
-                  cb.min_double < sb.dlo || cb.max_double > sb.dhi) {
+                  !std::isfinite(cb.min_double) ||
+                  !std::isfinite(cb.max_double) ||
+                  cb.min_double > cb.max_double || cb.min_double < sb.dlo ||
+                  cb.max_double > sb.dhi) {
                 return false;
               }
             } else {
-              if (cb.is_unsigned || !cb.has_min_max || cb.min_int < sb.lo ||
+              if (cb.is_unsigned || !cb.has_min_max ||
+                  cb.min_int > cb.max_int || cb.min_int < sb.lo ||
                   cb.max_int > sb.hi) {
                 return false;
               }
