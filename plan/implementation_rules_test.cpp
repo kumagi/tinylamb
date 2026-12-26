@@ -11921,5 +11921,39 @@ TEST_F(ImplementationRulesTest,
   ASSERT_SUCCESS(tx.Abort());
 }
 
+TEST_F(ImplementationRulesTest, ImplWindowForwardsRankingLimitSlot) {
+  const Schema sc(
+      "wt", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  const Plan leaf = std::make_shared<ValuesPlan>(sc, std::vector<Row>{});
+  auto mk_wf = [](std::string fn) {
+    auto wf = std::make_shared<WindowFunctionCallExpression>();
+    wf->function = std::move(fn);
+    wf->partition_by = {ColumnValueExp(ColumnName("wt", "k"))};
+    wf->order_by = {
+        WindowOrderTerm{.expression = ColumnValueExp(ColumnName("wt", "v")),
+                        .ascending = true}};
+    return Expression(wf);
+  };
+  Memo memo;
+  const GroupId g = memo.Build({"wt"});
+  const GroupId gw = memo.EnsureDerivedGroup({"wt"}, "win");
+  LogicalExpression le{
+      .operation = LogicalOperator::kWindow,
+      .children = {g},
+      .target_list = {NamedExpression("rn", mk_wf("ROW_NUMBER")),
+                      NamedExpression("rk", mk_wf("RANK"))},
+      .ranking_limit = size_t{5},
+      .ranking_limit_slot = size_t{1}};
+  const auto alts = FindRule("window").Apply(
+      memo, gw, le,
+      {BestPlan{.plan = leaf, .estimated_rows = 50.0, .group = g}},
+      PhysicalProperties{}, RuleContext::Empty());
+  ASSERT_EQ(alts.size(), 1U);
+  ASSERT_EQ(alts[0].plan->NodeKind(), PlanKind::kWindow);
+  const auto& wp = static_cast<const WindowPlan&>(*alts[0].plan);
+  EXPECT_EQ(wp.RankingLimit(), std::optional<size_t>{5});
+  EXPECT_EQ(wp.RankingLimitSlot(), std::optional<size_t>{1});
+}
+
 }  // namespace
 }  // namespace tinylamb

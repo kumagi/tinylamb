@@ -303,6 +303,8 @@ TEST(DecorrelateTest, CorrelatedLimitUsesRowNumberWindowWithRankingLimit) {
   ASSERT_EQ(tree.root->kids[1]->kids[0]->expr.operation, LO::kWindow);
   EXPECT_EQ(tree.root->kids[1]->kids[0]->expr.ranking_limit,
             std::optional<size_t>{3});
+  EXPECT_EQ(tree.root->kids[1]->kids[0]->expr.ranking_limit_slot,
+            std::optional<size_t>{0});
   ASSERT_TRUE(tree.root->kids[1]->expr.predicate.has_value());
   EXPECT_NE((*tree.root->kids[1]->expr.predicate)->ToString().find("> 1"),
             std::string::npos);
@@ -660,7 +662,8 @@ TEST(DecorrelateTest, PushDependentJoinCoversJoinWindowSortTopNSetOpUnnest) {
     auto win =
         MakeUnaryLogicalNode(LE{.operation = LO::kWindow,
                                 .target_list = {NamedExpression("rn", wf)},
-                                .ranking_limit = 3},
+                                .ranking_limit = 3,
+                                .ranking_limit_slot = size_t{0}},
                              std::move(b_sel));
     LogicalTree t{.root = MakeApply(MakeScan("a"), std::move(win),
                                     static_cast<uint8_t>(JoinKind::kSemi))};
@@ -670,6 +673,8 @@ TEST(DecorrelateTest, PushDependentJoinCoversJoinWindowSortTopNSetOpUnnest) {
     EXPECT_FALSE(ContainsOp(*t.root, LO::kApply));
     ASSERT_EQ(t.root->kids[1]->expr.operation, LO::kWindow);
     EXPECT_EQ(t.root->kids[1]->expr.ranking_limit, std::optional<size_t>{3});
+    EXPECT_EQ(t.root->kids[1]->expr.ranking_limit_slot,
+              std::optional<size_t>{0});
     const auto& out_wf = t.root->kids[1]
                              ->expr.target_list[0]
                              .expression->AsWindowFunctionCallExpression();
@@ -705,6 +710,8 @@ TEST(DecorrelateTest, PushDependentJoinCoversJoinWindowSortTopNSetOpUnnest) {
     EXPECT_EQ(out_wf.function, "RANK");
     EXPECT_EQ(t.root->kids[1]->kids[0]->expr.ranking_limit,
               std::optional<size_t>{2});
+    EXPECT_EQ(t.root->kids[1]->kids[0]->expr.ranking_limit_slot,
+              std::optional<size_t>{0});
   }
 
   // 6. SetOp (UNION ALL) aligns D columns positionally across branches.

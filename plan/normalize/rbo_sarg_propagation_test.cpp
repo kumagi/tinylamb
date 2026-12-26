@@ -456,5 +456,46 @@ TEST(RboSargPropagationTest, OneSidedExprEquiJoinPromotionAndOverflowSafety) {
   EXPECT_EQ(sql.Explain(div_sql).find("$ejk_"), std::string::npos);
 }
 
+TEST(RboSargPropagationTest, WindowRankingLimitSlotPropagatesForMixedRanking) {
+  SargSql sql;
+  sql.Exec("CREATE TABLE win_t (id INT64 PRIMARY KEY, k INT64, v INT64);");
+  sql.Exec(
+      "INSERT INTO win_t VALUES "
+      "(1, 1, -1), (2, 1, 10), (3, 1, 10), (4, 1, 20), (5, 1, 30), "
+      "(6, 1, 40), (7, 1, 50), (8, 2, 10), (9, 2, 10), (10, 2, 10), "
+      "(11, 2, 10), (12, 2, 10), (13, 2, 10);");
+
+  const std::string rn_sql =
+      "SELECT k, v, rn, rk FROM ("
+      "  SELECT k, v,"
+      "         ROW_NUMBER() OVER (PARTITION BY k ORDER BY v) AS rn,"
+      "         RANK() OVER (PARTITION BY k ORDER BY v) AS rk"
+      "  FROM win_t"
+      ") s WHERE rn <= 5 AND v > 0 ORDER BY k, rn;";
+  const std::string rn_plan = sql.Explain(rn_sql);
+  EXPECT_NE(rn_plan.find("ranking_limit(slot=0,limit=5)"), std::string::npos)
+      << rn_plan;
+  const auto rn_rows = sql.Query(rn_sql);
+  ASSERT_EQ(rn_rows.size(), 9U);
+  EXPECT_EQ(rn_rows[0].values_[0], Value(int64_t{1}));
+  EXPECT_EQ(rn_rows[0].values_[2], Value(int64_t{2}));
+  EXPECT_EQ(rn_rows[0].values_[3], Value(int64_t{2}));
+
+  // Filtering on the second ranking call (`rk`, slot 1) preserves ties via
+  // RANK.
+  const std::string rk_sql =
+      "SELECT k, v, rn, rk FROM ("
+      "  SELECT k, v,"
+      "         ROW_NUMBER() OVER (PARTITION BY k ORDER BY v) AS rn,"
+      "         RANK() OVER (PARTITION BY k ORDER BY v) AS rk"
+      "  FROM win_t"
+      ") s WHERE rk <= 1 AND v > 0 ORDER BY k, rn;";
+  const std::string rk_plan = sql.Explain(rk_sql);
+  EXPECT_NE(rk_plan.find("ranking_limit(slot=1,limit=1)"), std::string::npos)
+      << rk_plan;
+  const auto rk_rows = sql.Query(rk_sql);
+  EXPECT_EQ(rk_rows.size(), 6U);
+}
+
 }  // namespace
 }  // namespace tinylamb

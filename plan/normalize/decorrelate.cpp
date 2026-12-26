@@ -2832,7 +2832,8 @@ bool TryDecorrelateLimitOrTopN(NodePtr& node, JoinKind kind,
   NodePtr win_node =
       MakeUnaryLogicalNode(LE{.operation = LO::kWindow,
                               .target_list = {NamedExpression(rn_name, win_fn)},
-                              .ranking_limit = keep},
+                              .ranking_limit = keep,
+                              .ranking_limit_slot = size_t{0}},
                            std::move(base), "decorr_limit_win");
   Expr rn_pred =
       BinaryExpressionExp(ColumnValueExp(Col("", rn_name)), BO::kLessThanEquals,
@@ -3690,7 +3691,8 @@ PushResult PushDependentJoin(const DomainTemplate& tmpl,  // NOLINT
     NodePtr win_node = MakeUnaryLogicalNode(
         LE{.operation = LO::kWindow,
            .target_list = {NamedExpression(rn_name, std::move(win_fn))},
-           .ranking_limit = keep},
+           .ranking_limit = keep,
+           .ranking_limit_slot = size_t{0}},
         std::move(ch.node), "djoin_limit_win");
     Expr rn_pred = BinaryExpressionExp(
         ColumnValueExp(Col("", rn_name)), BO::kLessThanEquals,

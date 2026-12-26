@@ -9337,6 +9337,7 @@ size_t SimplifyWindowsRec(const Memo& m,
       !node->kids[0]->expr.target_list.empty()) {
     LogicalNode& win_node = *node->kids[0];
     std::optional<size_t> best_cap;
+    std::optional<size_t> best_slot;
     const WindowFunctionCallExpression* best_call = nullptr;
     for (const Expr& conj : SplitConjuncts(*node->expr.predicate)) {
       if (conj && conj->Type() == TT::kBinaryExp) {
@@ -9361,7 +9362,8 @@ size_t SimplifyWindowsRec(const Memo& m,
               const size_t cap = bound <= 0 ? 0U
                                             : static_cast<size_t>(bound) -
                                                   static_cast<size_t>(strict);
-              for (const NE& wt : win_node.expr.target_list) {
+              for (size_t wi = 0; wi < win_node.expr.target_list.size(); ++wi) {
+                const NE& wt = win_node.expr.target_list[wi];
                 if (!wt.expression ||
                     wt.expression->Type() != TT::kWindowFunctionExp ||
                     !IdentifierEquals(wt.name, col.name)) {
@@ -9399,6 +9401,7 @@ size_t SimplifyWindowsRec(const Memo& m,
                     });
                 if (all_compat && (!best_cap || cap < *best_cap)) {
                   best_cap = cap;
+                  best_slot = wi;
                   best_call = &call;
                 }
               }
@@ -9412,10 +9415,16 @@ size_t SimplifyWindowsRec(const Memo& m,
         break;
       }
     }
-    if (best_cap.has_value() && best_call != nullptr) {
-      if (!win_node.expr.ranking_limit.has_value() ||
-          *best_cap < *win_node.expr.ranking_limit) {
+    if (best_cap.has_value() && best_slot.has_value() && best_call != nullptr) {
+      const bool tighter = !win_node.expr.ranking_limit.has_value() ||
+                           *best_cap < *win_node.expr.ranking_limit;
+      const bool fill_missing_slot =
+          win_node.expr.ranking_limit.has_value() &&
+          *best_cap == *win_node.expr.ranking_limit &&
+          !win_node.expr.ranking_limit_slot.has_value();
+      if (tighter || fill_missing_slot) {
         win_node.expr.ranking_limit = *best_cap;
+        win_node.expr.ranking_limit_slot = *best_slot;
         win_node.is_base_group = false;
         ++rw;
         props.Invalidate();
@@ -9696,6 +9705,8 @@ size_t SimplifyWindowsRec(const Memo& m,
         const bool bl = node->branch_local;
         const bool sb = node->sample_barrier;
         LE outer_tmpl = std::move(node->expr);
+        outer_tmpl.ranking_limit.reset();
+        outer_tmpl.ranking_limit_slot.reset();
         NodePtr cur = std::move(node->kids[0]);
         for (size_t s = 0; s < runs->size(); ++s) {
           TVec& lt = (*runs)[s].second;
@@ -9728,7 +9739,8 @@ size_t SimplifyWindowsRec(const Memo& m,
       const LE& in = node->kids[0]->expr;
       const LE& e = node->expr;
       if (e.sort_ascending != in.sort_ascending ||
-          e.sort_nulls_first != in.sort_nulls_first) {
+          e.sort_nulls_first != in.sort_nulls_first ||
+          e.ranking_limit.has_value() || in.ranking_limit.has_value()) {
         break;
       }
       const bool same_part = rg::equal(e.partition_by, in.partition_by, {},

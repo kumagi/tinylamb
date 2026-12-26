@@ -11928,9 +11928,10 @@ Alts ImplWindow(const RuleArgs& a) {
                 &a.ch[0].plan->GetSchema(), a.le.target_list,
                 a.le.ranking_limit))
           : rows;
-  Alt alt = MkAlt(make_shared<WindowPlan>(a.ch[0].plan, a.le.target_list, pol,
-                                          a.le.ranking_limit),
-                  total, out_rows);
+  Alt alt = MkAlt(
+      make_shared<WindowPlan>(a.ch[0].plan, a.le.target_list, pol,
+                              a.le.ranking_limit, a.le.ranking_limit_slot),
+      total, out_rows);
   alt.cost_breakdown = {.startup = total,
                         .total = total,
                         .cpu = cmp_cost,
