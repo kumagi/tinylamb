@@ -1758,4 +1758,30 @@ TEST_F(SqlCollationTest, MixedCollationSetOperationsMatchDistinctAndIn) {
   });
 }
 
+// NaN in a STRUCT is unordered against everything, as in an ARRAY.
+TEST_F(SqlCollationTest, NanStructFieldsAreUnordered) {
+  TransactionContext ctx = Begin();
+  RunSql(ctx, database(),
+         "CREATE TABLE nan_t (id INT64, s STRUCT<x FLOAT64, y INT64>);");
+  RunSql(ctx, database(),
+         "INSERT INTO nan_t VALUES (1, STRUCT(CAST('nan' AS FLOAT64), 1)), "
+         "(2, STRUCT(1.0, 1)), (3, STRUCT(NULL, 1));");
+  for (const std::string op : {"<", "<=", ">", ">="}) {
+    SCOPED_TRACE(op);
+    const std::vector<int64_t> want =
+        op.size() == 2 ? std::vector<int64_t>{2} : std::vector<int64_t>{};
+
+    EXPECT_EQ(IntColumn(RunSql(ctx, database(),
+                               "SELECT id FROM nan_t WHERE s " + op +
+                                   " STRUCT(1.0 AS x, 1 AS y) ORDER BY id;"),
+                        0),
+              want);
+    EXPECT_EQ(IntColumn(RunSql(ctx, database(),
+                               "SELECT id FROM nan_t WHERE [s] " + op +
+                                   " [STRUCT(1.0 AS x, 1 AS y)] ORDER BY id;"),
+                        0),
+              want);
+  }
+}
+
 }  // namespace tinylamb

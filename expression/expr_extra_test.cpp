@@ -1434,6 +1434,69 @@ TEST(ExprExtraTest, StaticCollationMatchesTheRuntimeTagOfTextFunctions) {
   }
 }
 
+TEST(ExprExtraTest, NanInsideStructOrArrayIsUnordered) {
+  const Value nan(std::numeric_limits<double>::quiet_NaN());
+  const Value one(1.0);
+  const Value two(2.0);
+  const auto fields = [](Value a, Value b) {
+    return Value::Struct({{"a", std::move(a)}, {"b", std::move(b)}});
+  };
+  const auto nested = [&](const Value& v) { return fields(v, one); };
+  const auto listed = [](const Value& v) {
+    return Value::Array({v}, "STRUCT<a FLOAT64, b FLOAT64>");
+  };
+  const auto eval = [](const Value& l, BinaryOperation op, const Value& r) {
+    return BinaryExpressionExp(ConstantValueExp(l), op, ConstantValueExp(r))
+        ->TryEvaluate(Row(), Schema());
+  };
+  const std::vector<BinaryOperation> orderings = {
+      BinaryOperation::kLessThan, BinaryOperation::kLessThanEquals,
+      BinaryOperation::kGreaterThan, BinaryOperation::kGreaterThanEquals};
+  // A NaN field reached before any difference leaves the pair unordered.
+  const std::vector<std::pair<Value, Value>> unordered = {
+      {fields(nan, one), fields(one, one)},
+      {fields(one, nan), fields(one, one)},
+      {fields(nan, one), fields(nan, two)},
+      {nested(fields(one, nan)), nested(fields(one, one))},
+      {listed(fields(one, nan)), listed(fields(one, one))},
+      {nested(listed(fields(nan, one))), nested(listed(fields(nan, one)))}};
+
+  for (const auto& [l, r] : unordered) {
+    for (const BinaryOperation op : orderings) {
+      const auto forward = eval(l, op, r);
+      const auto backward = eval(r, op, l);
+
+      ASSERT_TRUE(forward.HasValue()) << forward.GetStatus();
+      ASSERT_TRUE(backward.HasValue()) << backward.GetStatus();
+      EXPECT_EQ(forward.Value(), Value(false)) << l << ToString(op) << r;
+      EXPECT_EQ(backward.Value(), Value(false)) << r << ToString(op) << l;
+    }
+    EXPECT_EQ(eval(l, BinaryOperation::kEquals, r).Value(), Value(false));
+    EXPECT_EQ(eval(l, BinaryOperation::kNotEquals, r).Value(), Value(true));
+  }
+
+  // An earlier difference decides; NULL before it stays unknown.
+  EXPECT_EQ(eval(fields(one, nan), BinaryOperation::kLessThan, fields(two, one))
+                .Value(),
+            Value(true));
+  EXPECT_EQ(
+      eval(fields(one, one), BinaryOperation::kLessThanEquals, fields(one, one))
+          .Value(),
+      Value(true));
+  EXPECT_TRUE(eval(fields(Value(), nan), BinaryOperation::kLessThanEquals,
+                   fields(one, one))
+                  .Value()
+                  .IsNull());
+  EXPECT_TRUE(eval(nested(fields(one, Value())), BinaryOperation::kGreaterThan,
+                   nested(fields(one, one)))
+                  .Value()
+                  .IsNull());
+  EXPECT_EQ(eval(fields(nan, Value()), BinaryOperation::kLessThanEquals,
+                 fields(one, one))
+                .Value(),
+            Value(false));
+}
+
 TEST(ExprExtraTest, NullStructFieldsInsideArraysCompareToNull) {
   const auto array_of = [](Value field) {
     return ArrayExpressionExp({ConstantValueExp(Value::Struct(

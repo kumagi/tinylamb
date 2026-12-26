@@ -1134,6 +1134,16 @@ StatusOr<Value> TryEvaluateBinary(BinaryOperation op, const Value& left,
         cmp = 1;
         break;
       }
+      // Neither smaller nor larger is a tie only when equal; NaN is unordered.
+      ASSIGN_OR_RETURN(Value, eq,
+                       TryEvaluateBinary(BinaryOperation::kEquals, lf[i].second,
+                                         rf[i].second));
+      if (eq.IsNull()) {
+        return Value();
+      }
+      if (!eq.Truthy()) {
+        return Value(false);
+      }
     }
     return EvalThreeWay(op, cmp);
   }
