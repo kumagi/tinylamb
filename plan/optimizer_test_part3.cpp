@@ -10796,4 +10796,26 @@ TEST_F(OptimizerTest, SamePhysicalJoinColTypeChecksNestedComposites) {
   EXPECT_EQ(plan_ad.find("SemiHashJoin"), std::string::npos) << plan_ad;
 }
 
+TEST_F(OptimizerTest, CheckJoinEmptyPreservesThrowingSiblingSubquery) {
+  (void)ExecSqlRows(*rs_, "CREATE TABLE cp10_a (x INT64, CHECK (x > 10));");
+  (void)ExecSqlRows(*rs_, "CREATE TABLE cp10_b (x INT64, CHECK (x < 5));");
+  (void)ExecSqlRows(*rs_, "CREATE TABLE cp10_c (z INT64);");
+  (void)ExecSqlRows(*rs_, "INSERT INTO cp10_a VALUES (20);");
+  (void)ExecSqlRows(*rs_, "INSERT INTO cp10_b VALUES (1);");
+  (void)ExecSqlRows(*rs_, "INSERT INTO cp10_c VALUES (1);");
+
+  const std::string throws_sql =
+      "SELECT * FROM cp10_a a JOIN cp10_b b ON a.x = b.x "
+      "JOIN (SELECT 1 / 0 AS z) sub ON a.x = sub.z;";
+  EXPECT_NE(ExecSqlStatus(*rs_, throws_sql), Status::kSuccess)
+      << ExecSqlExplain(*rs_, "EXPLAIN " + throws_sql);
+
+  const std::string safe_sql =
+      "SELECT * FROM cp10_a a JOIN cp10_b b ON a.x = b.x "
+      "JOIN cp10_c c ON a.x = c.z;";
+  EXPECT_TRUE(ExecSqlRows(*rs_, safe_sql).empty());
+  EXPECT_NE(ExecSqlExplain(*rs_, "EXPLAIN " + safe_sql).find("EmptyResult"),
+            std::string::npos);
+}
+
 }  // namespace tinylamb

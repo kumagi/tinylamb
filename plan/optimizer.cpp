@@ -4483,6 +4483,7 @@ bool IsSimpleConstCmpOnCol(const Expr& e, const Col& col, ValueType col_vt) {
 
 StatusOr<size_t>
 FoldCheckConstraintContradictionsImpl(  // NOLINT(misc-no-recursion)
+    const cascades::Memo& memo,
     std::unique_ptr<normalize::LogicalNode>* node_ptr,
     const std::unordered_map<Str, std::shared_ptr<Table>>& tables,
     const ExpressionRuleSet& expr_rules,
@@ -4797,9 +4798,10 @@ FoldCheckConstraintContradictionsImpl(  // NOLINT(misc-no-recursion)
       (inside_inner_block && node.expr.operation == Op::kSelection);
   size_t folded = 0;
   for (auto& kid : node.kids) {
-    ASSIGN_OR_RETURN(size_t, sub,
-                     FoldCheckConstraintContradictionsImpl(
-                         &kid, tables, expr_rules, decoded, child_in_inner));
+    ASSIGN_OR_RETURN(
+        size_t, sub,
+        FoldCheckConstraintContradictionsImpl(memo, &kid, tables, expr_rules,
+                                              decoded, child_in_inner));
     folded += sub;
   }
   // At the root of a maximal pure inner-join block, propagate single-column
@@ -4821,8 +4823,17 @@ FoldCheckConstraintContradictionsImpl(  // NOLINT(misc-no-recursion)
     bool all_preds_safe = true;
     std::vector<std::pair<Col, Col>> eq_pairs;
     auto collect_block = [&](auto& self, normalize::LogicalNode* cur) -> void {
-      if (cur == nullptr || dup_rel || cur->sample_barrier ||
-          cur->branch_local || cur->expr.operation == Op::kEmpty) {
+      if (cur == nullptr || dup_rel || cur->expr.operation == Op::kEmpty) {
+        return;
+      }
+      if (cur->sample_barrier) {
+        all_preds_safe = false;
+        return;
+      }
+      if (cur->branch_local) {
+        if (!normalize::LogicalSubtreeSafeToDrop(memo, *cur)) {
+          all_preds_safe = false;
+        }
         return;
       }
       const Op op = cur->expr.operation;
@@ -4830,6 +4841,7 @@ FoldCheckConstraintContradictionsImpl(  // NOLINT(misc-no-recursion)
         const Str& rel = cur->relations[0];
         const auto tit = tables.find(rel);
         if (tit == tables.end() || tit->second == nullptr) {
+          all_preds_safe = false;
           return;
         }
         const Schema& psc = tit->second->GetSchema();
@@ -4843,6 +4855,16 @@ FoldCheckConstraintContradictionsImpl(  // NOLINT(misc-no-recursion)
               break;
             }
           }
+        }
+        if (cur->expr.relational_statement != nullptr ||
+            (cur->expr.predicate && *cur->expr.predicate &&
+             !ExprAllPureNoThrow(*cur->expr.predicate, rsc)) ||
+            (cur->expr.demand_guard && *cur->expr.demand_guard &&
+             !ExprAllPureNoThrow(*cur->expr.demand_guard, rsc)) ||
+            rg::any_of(cur->expr.target_list, [&](const Named& t) {
+              return t.expression && !ExprAllPureNoThrow(t.expression, rsc);
+            })) {
+          all_preds_safe = false;
         }
         const bool hc = decoded.contains(rel) && !decoded.at(rel).empty();
         any_checks = any_checks || hc;
@@ -4859,16 +4881,24 @@ FoldCheckConstraintContradictionsImpl(  // NOLINT(misc-no-recursion)
       const bool cur_inner =
           (op == Op::kJoin && cur->expr.join_type == 0) || op == Op::kCrossJoin;
       if (!cur_inner && op != Op::kSelection) {
+        if (!normalize::LogicalSubtreeSafeToDrop(memo, *cur)) {
+          all_preds_safe = false;
+        }
         return;
+      }
+      if (cur->expr.demand_guard && *cur->expr.demand_guard &&
+          !rd::SafePlannerExpression(memo, *cur->expr.demand_guard)) {
+        all_preds_safe = false;
       }
       if (cur->expr.predicate && *cur->expr.predicate) {
         for (const Expr& c : SplitConjuncts(*cur->expr.predicate)) {
+          if (c && !rd::SafePlannerExpression(memo, c)) {
+            all_preds_safe = false;
+          }
           if (IsBin(c, BO::kEquals) && IsCol(BinOf(c).Left()) &&
               IsCol(BinOf(c).Right())) {
             eq_pairs.emplace_back(ColOf(BinOf(c).Left()),
                                   ColOf(BinOf(c).Right()));
-          } else if (c && SummarizeEffects(c).may_throw) {
-            all_preds_safe = false;
           }
         }
       }
@@ -5107,12 +5137,14 @@ FoldCheckConstraintContradictionsImpl(  // NOLINT(misc-no-recursion)
 }
 
 StatusOr<size_t> FoldCheckConstraintContradictions(
+    const cascades::Memo& memo,
     std::unique_ptr<normalize::LogicalNode>* node_ptr,
     const std::unordered_map<Str, std::shared_ptr<Table>>& tables,
     const ExpressionRuleSet& expr_rules,
     const std::unordered_map<Str, std::vector<CheckConstraintCheck>>& decoded) {
-  return FoldCheckConstraintContradictionsImpl(
-      node_ptr, tables, expr_rules, decoded, /*inside_inner_block=*/false);
+  return FoldCheckConstraintContradictionsImpl(memo, node_ptr, tables,
+                                               expr_rules, decoded,
+                                               /*inside_inner_block=*/false);
 }
 
 Status MaybeLoadFreshTlcsStats(const Table& tbl,
@@ -8085,8 +8117,8 @@ StatusOr<LogicalOptimizeResult> Optimizer::OptimizeLogical(
     if (!decoded_checks.empty()) {
       ASSIGN_OR_RETURN(size_t, folded,
                        FoldCheckConstraintContradictions(
-                           &query.tree.root, rctx.tables, opts.expression_rules,
-                           decoded_checks));
+                           memo, &query.tree.root, rctx.tables,
+                           opts.expression_rules, decoded_checks));
       if (folded > 0) {
         Opt<ScopedActiveRewriteSchema> rbo_schema_guard;
         if (search_sc.ColumnCount() > 0) {
@@ -9779,10 +9811,10 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
       }
     }
     if (!decoded_checks.empty()) {
-      ASSIGN_OR_RETURN(
-          size_t, folded,
-          FoldCheckConstraintContradictions(
-              &ltree.root, rctx.tables, opts.expression_rules, decoded_checks));
+      ASSIGN_OR_RETURN(size_t, folded,
+                       FoldCheckConstraintContradictions(
+                           memo, &ltree.root, rctx.tables,
+                           opts.expression_rules, decoded_checks));
       if (folded > 0) {
         Opt<ScopedActiveRewriteSchema> rbo_schema_guard;
         if (search_sc.has_value()) {
