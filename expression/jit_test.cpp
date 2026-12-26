@@ -25236,4 +25236,119 @@ TEST(JitTest, P22GroupedAggDec64ParityAndFallbacks) {
   EXPECT_EQ(AggStateLayout::LoadInt128(state_dk.data(), f0), near_max + 4);
 }
 
+TEST(JitTest, P12bFusedGroupedAggHashDenseMissAndErrorBail) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  // 2-root DAG: root 0 = col1 & 3 (or col1 % 4), root 1 = col2 * col3 (DOUBLE).
+  LambScalar dag;
+  dag.num_inputs = 2;
+  dag.code = {
+      LambScalar::Inst(LambScalar::Kind::kInput, 0),
+      LambScalar::Inst(LambScalar::Kind::kImm, 0),
+      LambScalar::Inst(LambScalar::Kind::kBinary, 0, 1,
+                       BinaryOperation::kModulo, ValueType::kInt64),
+      LambScalar::Inst(LambScalar::Kind::kInput, 1),
+      LambScalar::Inst(LambScalar::Kind::kImm, 1),
+      LambScalar::Inst(LambScalar::Kind::kBinary, 3, 4,
+                       BinaryOperation::kMultiply, ValueType::kInt64),
+  };
+  dag.imm_words = {4, 3};
+  dag.outputs = {2, 5};
+  ASSERT_TRUE(dag.Valid());
+  const std::array<const LambScalar*, 1> progs{&dag};
+  const std::array<JitInt64Kernels::StageGroupKeyBinding, 2> keys{{
+      {.expr_index = JitInt64Kernels::StageGroupKeyBinding::kDirectInput,
+       .nullable = true},
+      {.expr_index = 0, .root_index = 0, .nullable = true},
+  }};
+  const std::array<StageAggBinding, 2> aggs{{
+      {.spec = {.kind = JitStageAggKind::kSumInt64,
+                .meta_kind_byte = 1,
+                .nullable = true,
+                .needs_count = true},
+       .expr_index = 0,
+       .root_index = 1},
+      {.spec = {.kind = JitStageAggKind::kCountStar, .needs_count = true},
+       .expr_index = StageAggBinding::kDirectInput},
+  }};
+  auto kern = JitInt64Kernels::CompileFusedGroupedAggStage(keys, aggs, progs);
+  ASSERT_TRUE(kern);
+  const AggStateLayout& sl = kern->AggLayout();
+
+  // Hash table with 2 groups: (1, 1) -> gid 0, (NULL, 0) -> gid 1.
+  struct Bucket {
+    uint32_t gid{UINT32_MAX};
+    uint16_t salt{0};
+    uint16_t pad{0};
+  };
+  std::vector<Bucket> buckets(16);
+  const std::array<int64_t, 4> stored_keys{1, 1, 0, 0};
+  const std::array<uint16_t, 2> stored_nulls{0, 1};
+  auto insert_b = [&](uint32_t gid) {
+    uint64_t h = 0x9e3779b97f4a7c15ULL ^ stored_nulls[gid];
+    h = HashCombine64(h, HashInt64(stored_keys[gid * 2]));
+    h = HashCombine64(h, HashInt64(stored_keys[gid * 2 + 1]));
+    h = HashUint64(h);
+    size_t idx = h & 15U;
+    while (buckets[idx].gid != UINT32_MAX) idx = (idx + 1U) & 15U;
+    buckets[idx] = {gid, static_cast<uint16_t>((h >> 32) & 0xFFFFU), 0};
+  };
+  insert_b(0);
+  insert_b(1);
+  std::vector<uint8_t> state(2 * sl.record_bytes, 0);
+  const std::array<int64_t, 5> k0{1, 99, 1, 7, 1};
+  const uint64_t k0_null = 1ULL << 1;  // row 1 is NULL -> gid 1
+  const std::array<int64_t, 5> c0{5, 8, 9, 5, 13};
+  const std::array<int64_t, 5> c1{10, 20, 30, 40, 50};
+  const std::array<LambScalar::Input, 2> ins{
+      {{c0.data(), nullptr}, {c1.data(), nullptr}}};
+  const LambScalar::Input* ins_ptr = ins.data();
+  const int64_t* lit_ptr = nullptr;
+  const std::array<const int64_t*, 2> dkv{k0.data(), nullptr};
+  const std::array<const uint64_t*, 2> dkn{&k0_null, nullptr};
+  const std::array<const int64_t*, 2> dav{nullptr, nullptr};
+  const std::array<const uint64_t*, 2> dan{nullptr, nullptr};
+  std::array<uint16_t, 8> miss{};
+  uint32_t miss_n = 0;
+
+  JitInt64Kernels::FusedGroupedAggArgs args{};
+  args.expr_inputs = &ins_ptr;
+  args.expr_literals = &lit_ptr;
+  args.direct_key_vals = dkv.data();
+  args.direct_key_nulls = dkn.data();
+  args.direct_agg_vals = dav.data();
+  args.direct_agg_nulls = dan.data();
+  args.buckets = buckets.data();
+  args.bucket_mask = 15U;
+  args.stored_keys = stored_keys.data();
+  args.stored_key_nulls = stored_nulls.data();
+  args.miss_rows = miss.data();
+  args.miss_cap = static_cast<uint32_t>(miss.size());
+  args.miss_count = &miss_n;
+  args.state_buf = state.data();
+  args.num_groups = 2;
+  args.count = 5;
+  EXPECT_EQ(kern->RunFusedGroupedAggStage(args), 5U);
+
+  // Row 3 has key (7, 1) -> miss. Rows 0,2,4 -> gid 0; row 1 -> gid 1.
+  ASSERT_EQ(miss_n, 1U);
+  EXPECT_EQ(miss[0], 3U);
+  EXPECT_EQ(AggStateLayout::LoadInt128(state.data(), sl.fields[0]),
+            (10 + 30 + 50) * 3);
+  EXPECT_EQ(AggStateLayout::LoadI64(state.data(), sl.fields[1].count_offset),
+            3);
+  const uint8_t* r1 = state.data() + sl.record_bytes;
+  EXPECT_EQ(AggStateLayout::LoadInt128(r1, sl.fields[0]), 20 * 3);
+  EXPECT_EQ(AggStateLayout::LoadI64(r1, sl.fields[1].count_offset), 1);
+
+  // Int64 overflow on row 2 must bail cleanly (state untouched, miss_n == 0).
+  const std::vector<uint8_t> snap = state;
+  const std::array<int64_t, 5> c1_ovf{10, 20, INT64_MAX, 40, 50};
+  const std::array<LambScalar::Input, 2> ins_ovf{
+      {{c0.data(), nullptr}, {c1_ovf.data(), nullptr}}};
+  ins_ptr = ins_ovf.data();
+  EXPECT_EQ(kern->RunFusedGroupedAggStage(args), 0U);
+  EXPECT_EQ(miss_n, 0U);
+  EXPECT_EQ(state, snap);
+}
+
 }  // namespace tinylamb

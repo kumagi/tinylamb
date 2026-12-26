@@ -390,6 +390,8 @@ PipelineExecutionMetrics PipelineContext::Snapshot() const noexcept {
       lamb_group_jit_batches.load(std::memory_order_relaxed);
   m.fused_filter_reduce_batches =
       fused_filter_reduce_batches.load(std::memory_order_relaxed);
+  m.fused_map_group_agg_batches =
+      fused_map_group_agg_batches.load(std::memory_order_relaxed);
   m.c10_run_aligned_batches =
       c10_run_aligned_batches.load(std::memory_order_relaxed);
   m.c10_run_aligned_runs = c10_run_aligned_runs.load(std::memory_order_relaxed);
@@ -7321,6 +7323,9 @@ std::string PipelineRunner::ExplainPipeline() const {
   if (m.fused_filter_reduce_batches > 0) {
     oss << " fused_filter_reduce_batches=" << m.fused_filter_reduce_batches;
   }
+  if (m.fused_map_group_agg_batches > 0) {
+    oss << " fused_map_group_agg_batches=" << m.fused_map_group_agg_batches;
+  }
   if (m.c10_run_aligned_batches > 0) {
     oss << " c10_run_aligned_batches=" << m.c10_run_aligned_batches << "/"
         << m.c10_run_aligned_runs;
@@ -7481,6 +7486,9 @@ void PipelineRunner::Dump(std::ostream& output, int indent) const {
          << " interpreted_stages=" << m.interpreted_stages;
   if (m.fused_filter_reduce_batches > 0) {
     output << " fused_filter_reduce_batches=" << m.fused_filter_reduce_batches;
+  }
+  if (m.fused_map_group_agg_batches > 0) {
+    output << " fused_map_group_agg_batches=" << m.fused_map_group_agg_batches;
   }
   if (m.c10_run_aligned_batches > 0) {
     output << " c10_run_aligned_batches=" << m.c10_run_aligned_batches << "/"

@@ -717,6 +717,9 @@ class OocGroupAggSink final : public PipelineSink {
       PipelineContext* ctx, const TileView& input, bool* handled,
       size_t* matched_out, const LambProjectionStage::Bound* filter = nullptr,
       const LambScalar::Input* filter_inputs = nullptr);
+  [[nodiscard]] Status TryRunFusedMapGroupAgg(PipelineContext* ctx,
+                                              const TileView& input,
+                                              bool always_spill, bool* handled);
   [[nodiscard]] Status FlushPartialTableToPartitioner();
   [[nodiscard]] Status FlushPartialTableInto(RecursivePartitioner* target);
   [[nodiscard]] Status TransitionNonCombinableToSpill(PipelineContext* ctx);
@@ -787,7 +790,12 @@ class OocGroupAggSink final : public PipelineSink {
     std::optional<LambProjectionStage::Bound> bound;  // nullopt: not fusible
   };
   std::optional<FusedReduceFilter> fused_filter_;
+  struct FusedMapPlan;
+  std::shared_ptr<FusedMapPlan> fused_map_plan_;
   uint64_t fused_filter_batches_{0};
+  uint64_t fused_map_group_agg_batches_{0};
+  bool in_fused_map_drain_{false};
+  std::shared_ptr<std::atomic<size_t>> fused_map_rows_;
   std::array<K5bWindowHint, kMaxReduceStageAggs> reduce_window_hints_{};
   size_t folded_rows_{};
   uint64_t represented_rows_{}, representative_rows_{};

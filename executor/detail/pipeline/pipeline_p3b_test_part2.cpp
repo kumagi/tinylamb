@@ -24548,5 +24548,84 @@ TEST(PipelineP3bTest, P12aTryConsumeFilteredTileDeclinesWithoutSideEffects) {
   }
 }
 
+TEST(PipelineP3bTest, P12bFusedMapGroupAggParityAndErrors) {
+  const ScopedEnvVar eager_jit("TINYLAMB_JIT_THRESHOLD_ROWS", "64");
+  const ScopedEnvVar eager_early("TINYLAMB_JIT_EARLY_PROMOTION_ROWS", "64");
+  const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
+  const std::string prefix = "p3b_p12b_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(prefix));
+  const ScopeExit cleanup([&]() { db->DeleteAll(); });
+  auto run_sql = [&](TransactionContext& tx,
+                     const std::string& sql) -> StatusOr<std::vector<Row>> {
+    SqlEngine eng(*db);
+    ASSIGN_OR_RETURN(Executor, exec, eng.Prepare(tx, sql));
+    std::vector<Row> out;
+    Row row;
+    RowPosition pos;
+    while (exec->Next(&row, &pos)) out.push_back(std::move(row));
+    RETURN_IF_FAIL(exec->GetStatus());
+    return out;
+  };
+  {
+    TransactionContext tx = db->BeginContext();
+    ASSERT_SUCCESS(
+        run_sql(tx,
+                "CREATE TABLE fm_t(g1 INT64, g2 INT64, price DOUBLE, "
+                "disc DOUBLE, qty INT64, dk DOUBLE, dv INT64);")
+            .GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(tx, "fm_t"));
+    for (int64_t i = 0; i < 12000; ++i) {
+      Value g1 = (i % 3 == 0) ? Value() : Value(i % 2);
+      Value g2 = (i % 5 == 0) ? Value() : Value(i);
+      const double price = 10.0 + static_cast<double>(i % 17) * 0.13;
+      const double disc = static_cast<double>(i % 5) * 0.02;
+      double dk = 0.0;
+      if (i % 4 == 1) dk = -0.0;
+      if (i % 4 == 2) dk = std::numeric_limits<double>::quiet_NaN();
+      if (i % 4 == 3) dk = 1.5;
+      ASSERT_SUCCESS(
+          tbl.Insert(tx.txn_, Row({g1, g2, Value(price), Value(disc),
+                                   Value(i % 11), Value(dk),
+                                   Value(i == 450 ? int64_t{0} : int64_t{2})}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(tx.PreCommit());
+  }
+
+  const std::string q2 =
+      "SELECT g1, MOD(g2, 4) AS m, SUM(price * (1.0 - disc)), "
+      "SUM(MOD(g2, 4)), SUM(qty), AVG(price), COUNT(*) "
+      "FROM fm_t WHERE qty >= 0 GROUP BY g1, MOD(g2, 4) ORDER BY g1, m";
+  const std::string q_dbl =
+      "SELECT dk + 0.0 AS k, SUM(qty * 2), COUNT(*) FROM fm_t "
+      "GROUP BY dk + 0.0 ORDER BY k";
+  const std::string q_err =
+      "SELECT g1, MOD(g2, 4), SUM(100 / dv) FROM fm_t GROUP BY g1, MOD(g2, 4)";
+  TransactionContext ro = db->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, got_q2, run_sql(ro, q2 + ";"));
+  ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, ex_rows,
+                        run_sql(ro, "EXPLAIN ANALYZE " + q2 + ";"));
+  ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, got_dbl, run_sql(ro, q_dbl + ";"));
+  const auto got_err = run_sql(ro, q_err + ";");
+  const ScopedEnvVar no_stage("TINYLAMB_DISABLE_STAGE_JIT", "1");
+  ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, ref_q2, run_sql(ro, q2 + ";"));
+  ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, ref_dbl, run_sql(ro, q_dbl + ";"));
+  EXPECT_EQ(ro.Abort(), Status::kSuccess);
+
+  std::string explain;
+  for (const Row& r : ex_rows) {
+    explain += std::string(r[0].AsStringView()) + "\n";
+  }
+  EXPECT_EQ(got_q2, ref_q2);
+  EXPECT_EQ(got_dbl, ref_dbl);
+  EXPECT_EQ(got_dbl.size(), 3U);  // {0.0/-0.0, 1.5, NaN}
+  EXPECT_FALSE(got_err.HasValue());
+  if (StageEvalEnabled() && JitInt64Kernels::Available()) {
+    EXPECT_NE(explain.find("fused_map_group_agg_batches="), std::string::npos)
+        << explain;
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

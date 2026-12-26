@@ -319,6 +319,70 @@ class JitInt64Kernels {
       const GroupedAggStageArgs& args) const noexcept;
   [[nodiscard]] const AggStateLayout& AggLayout() const noexcept;
 
+  static constexpr size_t kMaxFusedGroupKeys = 16;
+
+  // Binding of one GROUP BY key in a P1-2(b) fused Map -> Hash/Dense ->
+  // GroupAgg stage.
+  struct StageGroupKeyBinding {
+    static constexpr uint32_t kDirectInput = UINT32_MAX;
+
+    uint32_t expr_index{kDirectInput};
+    uint32_t root_index{0};
+    bool nullable{false};
+    bool is_double{false};
+    bool operator==(const StageGroupKeyBinding&) const = default;
+  };
+
+  struct FusedGroupedAggArgs {
+    const LambScalar::Input* const* expr_inputs{nullptr};
+    const int64_t* const* expr_literals{nullptr};
+    const int64_t* const* direct_key_vals{nullptr};
+    const uint64_t* const* direct_key_nulls{nullptr};
+    const int64_t* const* direct_agg_vals{nullptr};
+    const uint64_t* const* direct_agg_nulls{nullptr};
+    const uint8_t* agg_col_scales{nullptr};
+    const uint32_t* selection{nullptr};
+    const uint32_t* dense_gids{nullptr};
+    int64_t dense_base{0};
+    uint64_t dense_span{0};
+    uint32_t dense_null_gid{UINT32_MAX};
+    const void* buckets{nullptr};
+    uint64_t bucket_mask{0};
+    const int64_t* stored_keys{nullptr};
+    const uint16_t* stored_key_nulls{nullptr};
+    uint16_t* miss_rows{nullptr};
+    uint32_t miss_cap{0};
+    uint32_t* miss_count{nullptr};
+    uint8_t* state_buf{nullptr};
+    size_t num_groups{0};
+    size_t count{0};
+    bool is_dense{false};
+  };
+
+  // P1-2(b): compiles / looks up a vertically fused grouped aggregation stage
+  // (`Map expr DAG -> KeyHash/DenseUpsert -> SoA AggUpdate`) over packed
+  // `AggStateLayout` records (`1 <= keys.size() <= kMaxFusedGroupKeys`,
+  // `1 <= aggs.size() <= kMaxReduceStageAggs`). Tile-atomic before commit:
+  // returns `args.count` on full hit commit (with unseen-key logical indices in
+  // `miss_rows`), `0` on bailout/SQL error/overflow (leaving `state_buf`
+  // untouched and `*miss_count = 0`), or `SIZE_MAX` on `ExactF64Sum` OOM.
+  [[nodiscard]] static std::optional<JitInt64Kernels>
+  CompileFusedGroupedAggStage(
+      std::span<const StageGroupKeyBinding> keys,
+      std::span<const StageAggBinding> aggs,
+      std::span<const LambScalar* const> exprs = {},
+      LambScalar::DecimalInputs decimal_inputs = {},
+      std::span<const StageInputGuards> frame_guards = {});
+  [[nodiscard]] static std::optional<JitInt64Kernels>
+  LookupFusedGroupedAggStage(
+      std::span<const StageGroupKeyBinding> keys,
+      std::span<const StageAggBinding> aggs,
+      std::span<const LambScalar* const> exprs = {},
+      LambScalar::DecimalInputs decimal_inputs = {},
+      std::span<const StageInputGuards> frame_guards = {});
+  [[nodiscard]] size_t RunFusedGroupedAggStage(
+      const FusedGroupedAggArgs& args) const noexcept;
+
   // K15: compiles / looks up a unified sort & Top-N `StageProgram` kernel
   // (`kKeyNorm` + `kTopnFence`, `1 <= keys.size() <= kMaxSortStageKeys`) over
   // fixed-width normalized keys (`SortKeyLayout`) and `TupleRowLayout` rows.
