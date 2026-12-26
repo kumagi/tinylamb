@@ -24407,4 +24407,114 @@ TEST(JitTest, EncodedStageDefaultsTierAAndVectorizesMultiConjunctFastLanes) {
   EXPECT_NE(lls.back().find(" x i32>"), std::string::npos) << lls.back();
 }
 
+TEST(JitTest, HtProbeDirectFusedRingAndStarStepDirectPrefetchAndAliasScope) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using K = JitHtProbeStage::Kernel;
+  const ScopedEnvVar sync_env("TINYLAMB_JIT_SYNC", "1");
+  (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
+
+  IrDumpCapture dump;
+  const auto direct = JitHtProbeStage::Acquire(K::kDirectFirstHit);
+  const auto star = JitHtProbeStage::Acquire(K::kStarStepDirect);
+  ASSERT_TRUE(direct.has_value());
+  ASSERT_TRUE(star.has_value());
+
+  const auto dir_irs = dump.ReadMatching("tinylamb_ht_probe_direct-", ".ll");
+  ASSERT_FALSE(dir_irs.empty());
+  EXPECT_NE(dir_irs.back().find("!alias.scope"), std::string::npos);
+  EXPECT_EQ(dir_irs.back().find("htp.rows"), std::string::npos);
+
+  const auto star_irs =
+      dump.ReadMatching("tinylamb_ht_probe_star_step_direct-", ".ll");
+  ASSERT_FALSE(star_irs.empty());
+  EXPECT_NE(star_irs.back().find("!alias.scope"), std::string::npos);
+  EXPECT_NE(star_irs.back().find("@llvm.prefetch"), std::string::npos);
+
+  for (const size_t span : {size_t{64}, size_t{20000}}) {
+    std::vector<uint32_t> heads(span, UINT32_MAX);
+    std::vector<LowProbe::Entry> entries;
+    for (size_t i = 0; i < span; i += 3U) {
+      if (i % 9U == 0U) {
+        const size_t e1 = entries.size();
+        entries.push_back({i + 100000U, SIZE_MAX});
+        const size_t e0 = entries.size();
+        entries.push_back({i, e1});
+        heads[i] = static_cast<uint32_t>(e0);
+      } else {
+        heads[i] = static_cast<uint32_t>(entries.size());
+        entries.push_back({i, SIZE_MAX});
+      }
+    }
+    constexpr int64_t kMin = -50;
+    for (const size_t cnt :
+         {size_t{0}, size_t{1}, size_t{2}, size_t{3}, size_t{4}, size_t{5},
+          size_t{137}}) {
+      std::vector<int64_t> keys(cnt + 3U);
+      for (size_t i = 0; i < keys.size(); ++i) {
+        keys[i] = (i % 7U == 0U)
+                      ? kMin - 10
+                      : (i % 11U == 0U
+                             ? kMin + static_cast<int64_t>(span) + 5
+                             : kMin + static_cast<int64_t>((i * 19U) % span));
+      }
+      for (const bool with_entries : {false, true}) {
+        std::vector<uint32_t> jp(cnt), jb(cnt), jcp(cnt), cp(cnt), cb(cnt),
+            ccp(cnt);
+        std::vector<uint64_t> jcn(cnt), ccn(cnt);
+        size_t jcc = 99, ccc = 99;
+        const size_t jn = direct->ProbeDirectArrayPairs(
+            heads.data(), kMin, span - 1U, keys.data(), 2, cnt,
+            with_entries ? entries.data() : nullptr, jp.data(), jb.data(),
+            jcp.data(), jcn.data(), &jcc);
+        const size_t cn = ProbeDirectArrayPairsTierC0(
+            heads.data(), kMin, span - 1U, keys.data(), 2, cnt,
+            with_entries ? entries.data() : nullptr, cp.data(), cb.data(),
+            ccp.data(), ccn.data(), &ccc);
+        ASSERT_EQ(jn, cn) << "span=" << span << " cnt=" << cnt;
+        ASSERT_EQ(jcc, ccc);
+        jp.resize(jn);
+        jb.resize(jn);
+        cp.resize(cn);
+        cb.resize(cn);
+        jcp.resize(jcc);
+        jcn.resize(jcc);
+        ccp.resize(ccc);
+        ccn.resize(ccc);
+        EXPECT_EQ(jp, cp);
+        EXPECT_EQ(jb, cb);
+        EXPECT_EQ(jcp, ccp);
+        EXPECT_EQ(jcn, ccn);
+      }
+    }
+    std::vector<int64_t> skeys(64);
+    std::vector<uint32_t> rmap(64);
+    std::vector<uint16_t> act{0, 2, 5, 7, 13, 21, 33, 63};
+    uint64_t nbm = (uint64_t{1} << 5) | (uint64_t{1} << 33);
+    for (size_t i = 0; i < 64; ++i) {
+      skeys[i] = (i % 4U == 0U) ? kMin - 1
+                                : kMin + static_cast<int64_t>((i * 23U) % span);
+      rmap[i] = (i == 7) ? kNullRowIndex : static_cast<uint32_t>(i);
+    }
+    for (const bool anti : {false, true}) {
+      std::array<uint16_t, 8> js{}, cs{};
+      std::array<uint32_t, 8> jb{}, cb{};
+      const size_t jn = star->ProbeStarStep(
+          StageProgram::HtLayout::kDirectArray, heads.data(),
+          static_cast<uint64_t>(kMin), span - 1U, entries.data(), skeys.data(),
+          &nbm, rmap.data(), act.data(), act.size(), anti, js.data(),
+          jb.data());
+      const size_t cn = ProbeStarStepTierC0(
+          StageProgram::HtLayout::kDirectArray, heads.data(),
+          static_cast<uint64_t>(kMin), span - 1U, entries.data(), skeys.data(),
+          &nbm, rmap.data(), act.data(), act.size(), anti, cs.data(),
+          cb.data());
+      ASSERT_EQ(jn, cn);
+      for (size_t i = 0; i < jn; ++i) {
+        EXPECT_EQ(js[i], cs[i]);
+        if (!anti) EXPECT_EQ(jb[i], cb[i]);
+      }
+    }
+  }
+}
+
 }  // namespace tinylamb

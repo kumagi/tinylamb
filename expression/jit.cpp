@@ -24118,6 +24118,12 @@ bool CodegenBuilder::EmitHtProbeStage(const StageProgram& stage,
   Val* out_probe = field(&Desc::out_probe);
   Val* out_build = field(&Desc::out_build);
   Val* out_heads = field(&Desc::out_heads);
+  Val* out_cont_probe = field(&Desc::out_cont_probe);
+  Val* out_cont_next = field(&Desc::out_cont_next);
+  Val* out_cont_count = field(&Desc::out_cont_count);
+  Val* key_nulls = field(&Desc::key_nulls);
+  Val* row_map = field(&Desc::key_row_map);
+  Val* active = field(&Desc::active_in);
   Val* swiss_slots = field(&Desc::swiss_slots);
   const bool can_invert = star || layout == Layout::kBitset;
   Val* invert = can_invert ? u.Ne(field(&Desc::invert_anti), u.I64(0))
@@ -24125,10 +24131,7 @@ bool CodegenBuilder::EmitHtProbeStage(const StageProgram& stage,
   Val* swiss_mask = u.And(p0, u.I64(~uint64_t{15}));
 
   // `(is_null, key)` of lane `p`.
-  auto key_at = [&, key_nulls = field(&Desc::key_nulls),
-                 row_map = field(&Desc::key_row_map),
-                 active =
-                     field(&Desc::active_in)](Val* p) -> std::pair<Val*, Val*> {
+  auto key_at = [&](Val* p) -> std::pair<Val*, Val*> {
     auto key_of = [&](Val* row) {
       return u.LoadAt(u.i64, keys, row, alignof(int64_t), true);
     };
@@ -24138,22 +24141,19 @@ bool CodegenBuilder::EmitHtProbeStage(const StageProgram& stage,
         [&]() -> Val* {
           return u.Z64(u.LoadAt(u.i16, active, p, alignof(uint16_t), true));
         });
+    Val* has_map = u.b.CreateIsNotNull(row_map);
     Val* row = u.IfElse(
-        u.b.CreateIsNull(row_map), "htp.map", [&]() -> Val* { return logical; },
+        has_map, "htp.map",
         [&]() -> Val* {
           return u.Z64(
               u.LoadAt(u.i32, row_map, logical, alignof(uint32_t), true));
-        });
+        },
+        [&]() -> Val* { return logical; });
+    Val* is_nr = u.And(has_map, u.Eq(row, u.I64(uint64_t{kNullRowIndex})));
     Val* is_null = u.IfElse(
-        u.Eq(row, u.I64(uint64_t{kNullRowIndex})), "htp.nr",
-        [&]() -> Val* { return BTrue(u); },
+        is_nr, "htp.nr", [&]() -> Val* { return BTrue(u); },
         [&]() -> Val* {
-          return u.IfElse(
-              u.b.CreateIsNull(key_nulls), "htp.bm",
-              [&]() -> Val* { return BFalse(u); },
-              [&]() -> Val* {
-                return IsNull(key_nulls, row, nullptr, nullptr, true);
-              });
+          return EmitLaneNulls(1U, key_nulls, row, /*maybe_absent=*/true);
         });
     Val* key = u.IfElse(
         is_null, "htp.k", [&]() -> Val* { return u.I64(0); },
@@ -24286,13 +24286,13 @@ bool CodegenBuilder::EmitHtProbeStage(const StageProgram& stage,
 
   // L7: warms the state lane `p` will touch.
   auto prefetch_lane = [&](Val* p) {
-    Val* key = key_at(p).second;
+    const auto [is_null, key] = key_at(p);
     if (direct) {
       Val* slot = u.Sub(key, p0);
-      EmitPrefetch(u,
-                   u.b.CreateInBoundsGEP(
-                       u.i32, table, u.Sel(u.Ule(slot, p1), slot, u.I64(0))),
-                   false);
+      Val* ok = u.And(u.Not(is_null), u.Ule(slot, p1));
+      EmitPrefetch(
+          u, u.b.CreateInBoundsGEP(u.i32, table, u.Sel(ok, slot, u.I64(0))),
+          false);
     } else if (flat) {
       EmitPrefetch(u, EmitRecord16(u, table, bucket_of(key)), false);
     } else {
@@ -24309,11 +24309,27 @@ bool CodegenBuilder::EmitHtProbeStage(const StageProgram& stage,
   };
   // K14 start buckets of the next kRing rows rotate through loop-carried SSA
   // registers (no stack ring), so a hit/miss mispredict on one row never
-  // re-exposes the hash latency of the following rows.
+  // re-exposes the hash latency of the following rows. For `ht_probe_direct`,
+  // buffer `(key - p0)` + in-range bitmask across `kDirectRing` SSA registers
+  // so `key - base <= span` is evaluated once per row, and fuse `entries[head]`
+  // resolution + 1:N continuation capture directly into the 1st pass.
   constexpr unsigned kRing = 2;
+  constexpr unsigned kDirectRing = 4;
   const bool ring = flat && !star;
-  auto run = [&](Val* from, Val* n0, bool prefetch, const char* tag) -> Val* {
-    if (prefetch) {
+  const bool first_hit = out == Out::kFirstHitExpand;
+  const bool fused_direct = direct && !star && first_hit;
+  auto direct_slot_and_pf = [&](Val* p) -> std::pair<Val*, Val*> {
+    Val* slot = u.Sub(key_at(p).second, p0);
+    Val* ok = u.Ule(slot, p1);
+    EmitPrefetch(
+        u, u.b.CreateInBoundsGEP(u.i32, table, u.Sel(ok, slot, u.I64(0))),
+        false);
+    return {slot, ok};
+  };
+  auto run = [&](Val* from, Val* n0, bool prefetch,
+                 const char* tag) -> std::pair<Val*, Val*> {
+    const bool direct_ring = fused_direct && prefetch;
+    if (prefetch && !direct_ring) {
       Val* warm = u.Add(from, u.I64(JitHtProbeStage::kPrefetchRows));
       EmitLoopRegion<1U>(
           fn, from, u.Sel(u.Ult(end, warm), end, warm), {},
@@ -24325,24 +24341,37 @@ bool CodegenBuilder::EmitHtProbeStage(const StageProgram& stage,
           /*nuw_step=*/true, /*disable_vec_unroll=*/true);
     }
     vector<Val*> state{n0};
+    if (fused_direct) state.push_back(u.I64(0));
     for (unsigned k = 0; ring && k < kRing; ++k) {
       Val* q = u.Add(from, u.I64(k));
       state.push_back(bucket_of(key_at(u.Sel(u.Ult(q, end), q, from)).second));
     }
+    if (direct_ring) {
+      Val* ok_mask = u.I64(0);
+      for (unsigned k = 0; k < kDirectRing; ++k) {
+        Val* q = u.Add(from, u.I64(k));
+        const auto [slot_q, ok_q] =
+            direct_slot_and_pf(u.Sel(u.Ult(q, end), q, from));
+        state.push_back(slot_q);
+        ok_mask = u.Or(ok_mask, u.Shl(u.Z64(ok_q), u.I64(k)));
+      }
+      state.push_back(ok_mask);
+    }
     Val *lane = nullptr, *is_null = nullptr, *key = nullptr;
     Val *hash = nullptr, *head = nullptr;
-    return EmitRegion(
+    const auto out_st = EmitRegion(
         1U, fn, stage, 0, static_cast<uint32_t>(stage.ops.size()), from, end,
         state, tag,
         RegionHooks{
             .begin = [&](Val* p, const auto& st) {
               lane = p;
               state.assign(st.begin(), st.end());
-              if (prefetch)
+              if (prefetch && !direct_ring) {
                 prefetch_lane(ahead(p, JitHtProbeStage::kPrefetchRows));
+              }
             },
             .read = [&](const StageProgram::Op&) {
-              std::tie(is_null, key) = key_at(lane);
+              if (!direct_ring) std::tie(is_null, key) = key_at(lane);
             },
             .hash = [&](const StageProgram::Op&) {
               if (!ring) {
@@ -24354,6 +24383,29 @@ bool CodegenBuilder::EmitHtProbeStage(const StageProgram& stage,
               state.back() = bucket_of(key_at(ahead(lane, kRing)).second);
             },
             .ht_probe = [&](const StageProgram::Op&) {
+              if (direct_ring) {
+                Val* cur_slot = state[2];
+                Val* cur_ok = u.Ne(u.And(state.back(), u.I64(1)), u.I64(0));
+                const auto [nxt_slot, nxt_ok] =
+                    direct_slot_and_pf(ahead(lane, kDirectRing));
+                std::rotate(state.begin() + 2, state.begin() + 3,
+                            state.end() - 1);
+                state[2U + kDirectRing - 1U] = nxt_slot;
+                state.back() = u.Or(
+                    u.LShr(state.back(), u.I64(1)),
+                    u.Shl(u.Z64(nxt_ok), u.I64(kDirectRing - 1U)));
+                head = u.IfElse(
+                    cur_ok, "htp.in",
+                    [&]() -> Val* {
+                      static_assert(kEmpty == ~uint64_t{0});
+                      return u.b.CreateSExt(
+                          u.LoadAt(u.i32, table, cur_slot, alignof(uint32_t),
+                                   true),
+                          u.i64);
+                    },
+                    [&]() -> Val* { return u.I64(kEmpty); });
+                return;
+              }
               head = star ? u.IfElse(
                                 is_null, "htp.n",
                                 [&]() -> Val* { return u.I64(kEmpty); },
@@ -24364,12 +24416,58 @@ bool CodegenBuilder::EmitHtProbeStage(const StageProgram& stage,
               if (out == Out::kHeads) {
                 u.StoreAt(u.i64, head, out_heads, lane, alignof(uint64_t),
                           true);
+              } else if (fused_direct) {
+                BB* pre = u.b.GetInsertBlock();
+                BB* on_hit = u.BB(fn, "da.hit");
+                BB* on_ent = u.BB(fn, "da.ent");
+                BB* on_cont = u.BB(fn, "da.cont");
+                BB* on_ej = u.BB(fn, "da.ej");
+                BB* on_raw = u.BB(fn, "da.raw");
+                BB* on_st = u.BB(fn, "da.st");
+                BB* join = u.BB(fn, "da.j");
+                CBr(u, u.Ne(head, u.I64(kEmpty)), on_hit, join);
+                SetIP(u, on_hit);
+                Val* pr32 = u.b.CreateTrunc(lane, u.i32);
+                u.StoreAt(u.i32, pr32, out_probe, state[0], alignof(uint32_t),
+                          true);
+                CBr(u, u.b.CreateIsNotNull(entries), on_ent, on_raw);
+                SetIP(u, on_ent);
+                Val* brow = u.b.CreateTrunc(
+                    u.Load(u.i64, EmitRecord16(u, entries, head), 16), u.i32);
+                Val* bnext = u.Load(u.i64, EmitRecord16(u, entries, head, 8), 8);
+                CBr(u, u.Ne(bnext, u.I64(kEmpty)), on_cont, on_ej,
+                    u.UnlikelyWeights());
+                SetIP(u, on_cont);
+                u.StoreAt(u.i32, pr32, out_cont_probe, state[1],
+                          alignof(uint32_t), true);
+                u.StoreAt(u.i64, bnext, out_cont_next, state[1],
+                          alignof(uint64_t), true);
+                Val* cn1 = u.b.CreateAdd(state[1], u.I64(1), "", true);
+                Br(u, on_ej);
+                SetIP(u, on_ej);
+                Val* cn_e = u.Phi2(u.i64, state[1], on_ent, cn1, on_cont);
+                Br(u, on_st);
+                SetIP(u, on_raw);
+                Val* raw_row = u.b.CreateTrunc(head, u.i32);
+                Br(u, on_st);
+                SetIP(u, on_st);
+                Val* final_row = u.Phi2(u.i32, brow, on_ej, raw_row, on_raw);
+                Val* final_cn = u.Phi2(u.i64, cn_e, on_ej, state[1], on_raw);
+                u.StoreAt(u.i32, final_row, out_build, state[0],
+                          alignof(uint32_t), true);
+                Val* n1 = u.b.CreateAdd(state[0], u.I64(1), "", true);
+                Br(u, join);
+                SetIP(u, join);
+                state[0] = u.Phi2(u.i64, state[0], pre, n1, on_st, "da.n");
+                state[1] =
+                    u.Phi2(u.i64, state[1], pre, final_cn, on_st, "da.co");
               } else {
                 state[0] = append(lane, head, state[0]);
               }
             },
             .end = [&] { return state; },
-        })[0];
+        });
+    return {out_st[0], fused_direct ? out_st[1] : u.I64(0)};
   };
 
   BB* entry = u.b.GetInsertBlock();
@@ -24378,9 +24476,13 @@ bool CodegenBuilder::EmitHtProbeStage(const StageProgram& stage,
   CBr(u, u.Ult(begin, end), body, exit, u.LikelyWeights());
   SetIP(u, exit);
   auto* n_out = u.b.CreatePHI(u.i64, 3, "htp.out");
+  auto* cn_out = fused_direct ? u.b.CreatePHI(u.i64, 3, "htp.cout") : nullptr;
   n_out->addIncoming(u.I64(0), entry);
-  auto leave = [&](Val* n) {
-    n_out->addIncoming(n, u.b.GetInsertBlock());
+  if (cn_out != nullptr) cn_out->addIncoming(u.I64(0), entry);
+  auto leave = [&](std::pair<Val*, Val*> nc) {
+    BB* cur = u.b.GetInsertBlock();
+    n_out->addIncoming(nc.first, cur);
+    if (cn_out != nullptr) cn_out->addIncoming(nc.second, cur);
     Br(u, exit);
   };
   SetIP(u, body);
@@ -24408,7 +24510,7 @@ bool CodegenBuilder::EmitHtProbeStage(const StageProgram& stage,
           /*nuw_step=*/true, /*disable_vec_unroll=*/true)[0];
     }
     leave(run(from, n, /*prefetch=*/false, "htp.t"));
-  } else if (flat || layout == Layout::kSwiss16 || (direct && !star)) {
+  } else if (flat || layout == Layout::kSwiss16 || direct) {
     // Prefetch only once the table outgrows L1.
     BB* small = u.BB(fn, "htp.l1");
     BB* big = u.BB(fn, "htp.l2");
@@ -24425,12 +24527,18 @@ bool CodegenBuilder::EmitHtProbeStage(const StageProgram& stage,
   }
 
   SetIP(u, exit);
-  // Late gather (C6 schedule-late): resolves `entries[head].row` for all hit
-  // lanes in one independent-load loop so chain-entry misses overlap. L15:
-  // kFirstHitExpand also records every `entries[head].next != kEmpty` in the L1
-  // continuation buffer, so 1:1 hits stay in the compiled loop.
-  const bool first_hit = out == Out::kFirstHitExpand;
-  if (first_hit || (flat && out != Out::kHeads)) {
+  auto write_cont_count = [&](Val* conts) {
+    BB* write = u.BB(fn, "htp.wrc");
+    BB* ret = u.BB(fn, "htp.ret");
+    CBr(u, u.b.CreateIsNotNull(out_cont_count), write, ret);
+    SetIP(u, write);
+    u.Store(conts, out_cont_count);
+    Br(u, ret);
+    SetIP(u, ret);
+  };
+  if (fused_direct) {
+    write_cont_count(cn_out);
+  } else if (first_hit || (flat && out != Out::kHeads)) {
     BB* gather = u.BB(fn, "htp.rows");
     BB* done = u.BB(fn, "htp.fin");
     BB* from = u.b.GetInsertBlock();
@@ -24458,9 +24566,8 @@ bool CodegenBuilder::EmitHtProbeStage(const StageProgram& stage,
           SetIP(u, cont);
           u.StoreAt(
               u.i32, u.LoadAt(u.i32, out_probe, j, alignof(uint32_t), true),
-              field(&Desc::out_cont_probe), st[0], alignof(uint32_t), true);
-          u.StoreAt(u.i64, next, field(&Desc::out_cont_next), st[0],
-                    alignof(uint64_t), true);
+              out_cont_probe, st[0], alignof(uint32_t), true);
+          u.StoreAt(u.i64, next, out_cont_next, st[0], alignof(uint64_t), true);
           Val* n1 = u.b.CreateAdd(st[0], u.I64(1), "", /*HasNUW=*/true);
           Br(u, join);
           SetIP(u, join);
@@ -24470,18 +24577,24 @@ bool CodegenBuilder::EmitHtProbeStage(const StageProgram& stage,
     Br(u, done);
     SetIP(u, done);
     if (first_hit) {
-      conts = u.Phi2(u.i64, u.I64(0), from, conts, gathered);
-      Val* out_count = field(&Desc::out_cont_count);
-      BB* write = u.BB(fn, "htp.wrc");
-      BB* ret = u.BB(fn, "htp.ret");
-      CBr(u, u.b.CreateIsNotNull(out_count), write, ret);
-      SetIP(u, write);
-      u.Store(conts, out_count);
-      Br(u, ret);
-      SetIP(u, ret);
+      write_cont_count(u.Phi2(u.i64, u.I64(0), from, conts, gathered));
     }
   }
   Ret(u, n_out);
+  if (tier != jit_detail::JitCompileTier::kTierD) {
+    TagDisjointMemOps(fn, "tinylamb.ht_probe",
+                      {{"desc", {fn->getArg(0)}},
+                       {"table", {table}},
+                       {"swiss_slots", {swiss_slots}},
+                       {"entries", {entries}},
+                       {"in", {keys, key_nulls, row_map, active}},
+                       {"out_probe", {out_probe}},
+                       {"out_build", {out_build}},
+                       {"out_heads", {out_heads}},
+                       {"out_cont_probe", {out_cont_probe}},
+                       {"out_cont_next", {out_cont_next}},
+                       {"out_cont_count", {out_cont_count}}});
+  }
   return true;
 }
 
@@ -24606,6 +24719,14 @@ bool CodegenBuilder::EmitHtInsertBuildStage(const StageProgram& stage,
   for (uint64_t k = 0; k < 3U; ++k)
     u.StoreAt(u.i64, res[k], out_meta, u.I64(k), alignof(uint64_t), true);
   u.b.CreateRetVoid();
+  if (tier != jit_detail::JitCompileTier::kTierD) {
+    TagDisjointMemOps(fn, "tinylamb.ht_build",
+                      {{"desc", {fn->getArg(0)}},
+                       {"slots", {slots}},
+                       {"entries", {entries}},
+                       {"flat_keys", {flat_keys}},
+                       {"out_meta", {out_meta}}});
+  }
   return true;
 }
 
