@@ -7542,4 +7542,37 @@ TEST(StatsV9CollectionTest, NonConstArrayExprStatsAndTypedEmptyArrayLiteral) {
       40.0, 0.5);
 }
 
+TEST(StatsV9CollectionTest, NestedNaNEqualityEstimatesZero) {
+  Column s_col("s", ValueType::kStruct);
+  ASSERT_SUCCESS(s_col.SetNestedColumns(
+      {Column("x", ValueType::kDouble), Column("y", ValueType::kInt64)}));
+  const Schema sc("t_nan", {Column("id", ValueType::kInt64), s_col});
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const Value nan_s =
+      Value::Struct({{"x", Value(nan)}, {"y", Value(int64_t{1})}});
+  const Value one_s =
+      Value::Struct({{"x", Value(1.0)}, {"y", Value(int64_t{1})}});
+  const ColumnStats cs = ColumnStats::FromRawParts(
+      ValueType::kStruct, 1000, 0, 2, {}, {{one_s, 500}}, {{nan_s, 500}},
+      {{one_s, 500}, {nan_s, 500}}, 0.0);
+  TableStatistics ts(sc);
+  ts.Assign(1000, {ColumnStats(ValueType::kInt64), cs},
+            /*layout_generation=*/0, /*is_measured=*/true);
+
+  const Expression se = ColumnValueExp(ColumnName("t_nan", "s"));
+  EXPECT_DOUBLE_EQ(ts.EstimateSelectivity(
+                       sc, BinaryExpressionExp(se, BinaryOperation::kEquals,
+                                               ConstantValueExp(nan_s))),
+                   0.0);
+  EXPECT_EQ(ts.Filter(sc, BinaryExpressionExp(se, BinaryOperation::kEquals,
+                                              ConstantValueExp(nan_s)))
+                .Rows(),
+            0U);
+  EXPECT_NEAR(ts.EstimateSelectivity(
+                  sc, InExpressionExp(se, {ConstantValueExp(nan_s),
+                                           ConstantValueExp(one_s)})) *
+                  1000.0,
+              500.0, 0.5);
+}
+
 }  // namespace tinylamb

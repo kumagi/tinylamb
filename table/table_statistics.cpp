@@ -629,6 +629,27 @@ bool IsDoubleNaN(const Value& v) noexcept {
   return v.type == ValueType::kDouble && std::isnan(v.value.double_value);
 }
 
+bool ValueContainsNaNRec(const Value& v,  // NOLINT(misc-no-recursion)
+                         size_t depth) noexcept {
+  if (v.IsNull() || depth > Value::kMaxArrayNestingDepth) {
+    return false;
+  }
+  if (v.type == ValueType::kDouble) {
+    return std::isnan(v.value.double_value);
+  }
+  if (v.type == ValueType::kArray) {
+    return std::ranges::any_of(v.ArrayElements(), [depth](const Value& e) {
+      return ValueContainsNaNRec(e, depth + 1);
+    });
+  }
+  if (v.type == ValueType::kStruct) {
+    return std::ranges::any_of(v.StructFields(), [depth](const auto& f) {
+      return ValueContainsNaNRec(f.second, depth + 1);
+    });
+  }
+  return false;
+}
+
 bool SameValue(const Value& left, const Value& right) {
   return left.type == right.type && left == right;
 }
@@ -4967,6 +4988,11 @@ CoercedBound CoerceBound(const Value& raw, ValueType type, bool is_unsigned,
                     ? CoercedBound::Kind::kAllNonNull
                     : CoercedBound::Kind::kAlwaysFalse,
     };
+  }
+  if (op == BinaryOperation::kEquals &&
+      (raw.type == ValueType::kStruct || raw.type == ValueType::kArray) &&
+      ValueContainsNaNRec(raw, 0)) {
+    return CoercedBound{.kind = CoercedBound::Kind::kAlwaysFalse};
   }
   auto below_min = [&]() -> CoercedBound {
     const bool all = op == BinaryOperation::kNotEquals ||
