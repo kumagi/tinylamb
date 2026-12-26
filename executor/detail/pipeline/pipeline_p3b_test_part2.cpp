@@ -24766,5 +24766,76 @@ TEST(PipelineP3bTest, P12cFusedStarGroupAggParityAndFallbacks) {
   }
 }
 
+TEST(PipelineP3bTest, MergeJoinRejectsNestedNullAndNaNKeys) {
+  const double qnan = std::numeric_limits<double>::quiet_NaN();
+  const Value s_null =
+      Value::Struct({{"a", Value(int64_t{1})}, {"b", Value()}});
+  const Value s_nan =
+      Value::Struct({{"a", Value(int64_t{1})}, {"b", Value(qnan)}});
+  const Value s_ok =
+      Value::Struct({{"a", Value(int64_t{1})}, {"b", Value(int64_t{2})}});
+  const Value a_null = Value::Array({Value(int64_t{1}), Value()}, "INT64");
+  const Value a_nan = Value::Array({Value(qnan)}, "FLOAT64");
+  const Value a_ok =
+      Value::Array({Value(int64_t{1}), Value(int64_t{2})}, "INT64");
+  const Value nested =
+      Value::Struct({{"arr", Value::Array({Value()}, "INT64")}});
+
+  auto run_join = [&](ValueType vt, const std::vector<Row>& lrows,
+                      const std::vector<Row>& rrows, JoinKind kind,
+                      bool null_safe) -> std::vector<Row> {
+    Schema in("in", {Column("k", vt)});
+    Schema out =
+        (kind == JoinKind::kAnti || kind == JoinKind::kSemi) ? in : in + in;
+    OocSetOpInputStream left{.source = std::make_shared<RowVectorSource>(lrows),
+                             .operators = {},
+                             .schema = in};
+    OocSetOpInputStream right{
+        .source = std::make_shared<RowVectorSource>(rrows),
+        .operators = {},
+        .schema = in};
+    auto join = std::make_shared<OocMergeJoinSource>(
+        std::move(left), std::move(right), std::vector<slot_t>{0},
+        std::vector<slot_t>{0}, kind, 1, 1, Expression(), in + in, out,
+        std::vector<bool>{true}, std::vector<bool>{null_safe});
+    PipelineGraph graph;
+    graph.output_schema = out;
+    graph.stages.push_back(PipelineStage{.id = 0,
+                                         .name = "join",
+                                         .source = join,
+                                         .operators = {},
+                                         .sink = nullptr,
+                                         .output_binding = nullptr});
+    PipelineExecutor exec(nullptr, std::move(graph));
+    auto res = DrainExecutor(&exec);
+    EXPECT_EQ(exec.GetStatus().GetCode(), StatusCode::kSuccess)
+        << exec.GetStatus().GetMessage();
+    return res;
+  };
+
+  for (const auto& [vt, key] :
+       std::vector<std::pair<ValueType, Value>>{{ValueType::kStruct, s_null},
+                                                {ValueType::kStruct, s_nan},
+                                                {ValueType::kArray, a_null},
+                                                {ValueType::kArray, a_nan},
+                                                {ValueType::kStruct, nested}}) {
+    const std::vector<Row> one{Row({key})};
+    EXPECT_TRUE(run_join(vt, one, one, JoinKind::kInner, false).empty());
+    const auto lo = run_join(vt, one, one, JoinKind::kLeftOuter, false);
+    ASSERT_EQ(lo.size(), 1U);
+    EXPECT_TRUE(lo[0][1].IsNull());
+    EXPECT_EQ(run_join(vt, one, one, JoinKind::kAnti, false).size(), 1U);
+    EXPECT_EQ(run_join(vt, one, one, JoinKind::kInner, true).size(), 1U);
+  }
+  EXPECT_EQ(run_join(ValueType::kStruct, {Row({s_ok})}, {Row({s_ok})},
+                     JoinKind::kInner, false)
+                .size(),
+            1U);
+  EXPECT_EQ(run_join(ValueType::kArray, {Row({a_ok})}, {Row({a_ok})},
+                     JoinKind::kInner, false)
+                .size(),
+            1U);
+}
+
 }  // namespace
 }  // namespace tinylamb

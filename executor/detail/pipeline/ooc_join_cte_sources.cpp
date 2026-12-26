@@ -488,6 +488,29 @@ bool GetBit(const std::vector<uint64_t>& bits, uint64_t idx) noexcept {
   return word < bits.size() && (bits[word] & (uint64_t{1} << (idx & 63U))) != 0;
 }
 
+bool ValueContainsUnmatchable(const Value& v, size_t depth = 0) {
+  if (v.IsNull()) {
+    return true;
+  }
+  if (v.type == ValueType::kDouble) {
+    return std::isnan(v.value.double_value);
+  }
+  if (depth >= Value::kMaxArrayNestingDepth) {
+    return false;
+  }
+  if (v.type == ValueType::kStruct) {
+    return std::ranges::any_of(v.StructFields(), [depth](const auto& kv) {
+      return ValueContainsUnmatchable(kv.second, depth + 1);
+    });
+  }
+  if (v.type == ValueType::kArray) {
+    return std::ranges::any_of(v.ArrayElements(), [depth](const Value& elem) {
+      return ValueContainsUnmatchable(elem, depth + 1);
+    });
+  }
+  return false;
+}
+
 bool JoinValueEqual(const Value& left, const Value& right,
                     bool null_safe = false) {
   if (left.IsNull() || right.IsNull()) {
@@ -788,9 +811,7 @@ bool OocMergeJoinSource::KeyCannotMatch(const Row& row,
       continue;
     }
     const slot_t col = cols[i];
-    if (col >= row.Count() || row[col].IsNull() ||
-        (row[col].type == ValueType::kDouble &&
-         std::isnan(row[col].value.double_value))) {
+    if (col >= row.Count() || ValueContainsUnmatchable(row[col])) {
       return true;
     }
   }
