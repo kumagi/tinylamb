@@ -1152,6 +1152,105 @@ bool WouldExceedGroupBudget(size_t group_count, size_t mem_bytes,
   return WillAddExceed(mem_bytes, extra_delta, pre_agg_cap);
 }
 
+[[nodiscard]] bool CanAutoGrowOperatorBudget(const PipelineContext* ctx,
+                                             size_t current_budget) noexcept {
+  return ctx != nullptr && current_budget > 0 && ctx->grant.AllowAutoGrow() &&
+         !ctx->grant.Unlimited() && !ctx->grant.SpillRequested() &&
+         !ctx->grant.IsBudgetUnderPressure() &&
+         !ProcessMemoryBudget::Global().AlwaysSpillEnabled() &&
+         ProcessMemoryBudget::Global().OpMemoryOverrideBytes() == 0 &&
+         ctx->DopBudgetBytes() == ctx->OperatorBudgetBytes();
+}
+
+// Advances `*budget` up to `ctx->grant.OperatorBudgetBytes()` and, when needed,
+// grows the query grant from idle pool headroom via `TryGrow`. When `geometric`
+// is true (consume-side growth), requests at least `max(256 KiB, min(*budget/2,
+// 64 MiB))` with a fallback to the exact deficit so growth stays amortized
+// without failing near a cap.
+[[nodiscard]] bool TryGrowOperatorBudget(PipelineContext* ctx, size_t* budget,
+                                         size_t needed_peak,
+                                         size_t want_bytes = 0,
+                                         bool geometric = false) noexcept {
+  if (budget == nullptr || *budget == 0) {
+    return true;
+  }
+  if (!CanAutoGrowOperatorBudget(ctx, *budget)) {
+    return false;
+  }
+  auto grant_deficit_for = [&](size_t req) noexcept -> size_t {
+    const size_t granted = ctx->grant.GrantedBytes();
+    const size_t used = ctx->grant.UsedBytes();
+    const size_t avail = granted > used ? (granted - used) : 0;
+    return req > avail ? (req - avail) : 0;
+  };
+  if (needed_peak > *budget) {
+    const size_t grant_op = ctx->grant.OperatorBudgetBytes();
+    if (grant_op >= needed_peak) {
+      *budget = grant_op;
+    } else {
+      const size_t active =
+          std::max<size_t>(1, ctx->grant.ActiveConsumerCount());
+      const size_t op_deficit = needed_peak - grant_op;
+      const size_t op_grow =
+          (op_deficit > SIZE_MAX / active) ? SIZE_MAX : (op_deficit * active);
+      const size_t min_grow = std::max(op_grow, grant_deficit_for(want_bytes));
+      if (min_grow == 0 || min_grow == SIZE_MAX) {
+        return false;
+      }
+      size_t grow = min_grow;
+      if (geometric) {
+        const size_t step = std::min<size_t>(
+            std::max<size_t>(*budget / 2, size_t{256} << 10), size_t{64} << 20);
+        grow = std::max(grow, step);
+      }
+      (void)(ctx->grant.TryGrow(grow) ||
+             (grow > min_grow && ctx->grant.TryGrow(min_grow)));
+      const size_t new_op = ctx->grant.OperatorBudgetBytes();
+      if (new_op < needed_peak) {
+        return false;
+      }
+      *budget = new_op;
+    }
+  }
+  if (want_bytes > 0) {
+    const size_t deficit = grant_deficit_for(want_bytes);
+    if (deficit > 0) {
+      if (!ctx->grant.TryGrow(deficit)) {
+        return false;
+      }
+      *budget = std::max(*budget, ctx->grant.OperatorBudgetBytes());
+    }
+  }
+  return true;
+}
+
+[[nodiscard]] bool TryGrowConsumeGroupBudget(
+    PipelineContext* ctx, const ooc::PartitionAccount& partition,
+    size_t worker_count, size_t* budget_bytes, size_t* parent_budget,
+    size_t mem_bytes, size_t extra_delta) noexcept {
+  if (partition.Partitioned() || budget_bytes == nullptr ||
+      *budget_bytes == 0) {
+    return false;
+  }
+  if (partition.Shared()) {
+    if (parent_budget == nullptr || *parent_budget == 0) {
+      return false;
+    }
+    const size_t needed =
+        SaturatingAddBytes(partition.TotalWith(mem_bytes), extra_delta);
+    if (!TryGrowOperatorBudget(ctx, parent_budget, needed, /*want_bytes=*/0,
+                               /*geometric=*/true)) {
+      return false;
+    }
+    *budget_bytes = std::max(*budget_bytes, PipelineContext::WorkerBudgetBytes(
+                                                *parent_budget, worker_count));
+    return true;
+  }
+  const size_t needed = SaturatingAddBytes(mem_bytes, extra_delta);
+  return TryGrowOperatorBudget(ctx, budget_bytes, needed, /*want_bytes=*/0,
+                               /*geometric=*/true);
+}
+
 StatusOr<Row> PackAggTableGroup(
     PipelineGroupTable* table, size_t g,
     const std::vector<const AggregateExpression*>& aggs, std::string* blob) {
@@ -13246,11 +13345,18 @@ Status OocGroupAggSink::Combine(PipelineContext* ctx) {
   combined_ = true;
   if (child_batch_) child_batch_->Release();
   bool any_spilled = false;
+  bool any_worker_grew = false;
+  size_t total_worker_mem = 0;
   std::vector<size_t> spilled_workers;
   for (size_t wi = 0; wi < workers_.size(); ++wi) {
     if (workers_[wi] == nullptr) {
       continue;
     }
+    if (workers_[wi]->budget_bytes_ > per_worker_budget_) {
+      any_worker_grew = true;
+    }
+    total_worker_mem =
+        SaturatingAddBytes(total_worker_mem, workers_[wi]->mem_bytes_);
     if (workers_[wi]->child_batch_) workers_[wi]->child_batch_->Release();
     key_jit_batches_ += workers_[wi]->key_jit_batches_;
     child_jit_batches_ += workers_[wi]->child_jit_batches_;
@@ -13298,6 +13404,18 @@ Status OocGroupAggSink::Combine(PipelineContext* ctx) {
                                          std::memory_order_relaxed);
   }
   if (!any_spilled) {
+    if (!workers_.empty() &&
+        (any_worker_grew ||
+         (budget_bytes_ > 0 && total_worker_mem > budget_bytes_)) &&
+        CanAutoGrowOperatorBudget(ctx, budget_bytes_)) {
+      const size_t grant_op = ctx->grant.OperatorBudgetBytes();
+      if (grant_op > budget_bytes_) {
+        budget_bytes_ = grant_op;
+        partition_budget_.SetLimit(budget_bytes_);
+        per_worker_budget_ =
+            PipelineContext::WorkerBudgetBytes(budget_bytes_, worker_count_);
+      }
+    }
     return Status::kSuccess;
   }
   // Parallel flush + finalize of per-worker partitioners (`PIPE-03`).
@@ -17309,11 +17427,23 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     }
   }
 
-  auto would_exceed_with_delta = [&](size_t insert_delta) -> bool {
+  size_t shared_parent_budget = partition_.Limit();
+  auto would_exceed_with_delta = [&](size_t insert_delta) noexcept -> bool {
     return WouldExceedGroupBudget(compact_->Size(), mem_bytes_, budget_bytes_,
                                   partition_.Partitioned(), partition_.Shared(),
                                   partition_.TotalWith(mem_bytes_),
-                                  partition_.Limit(), insert_delta);
+                                  shared_parent_budget, insert_delta);
+  };
+  auto exceeds_after_grow = [&](size_t insert_delta) noexcept -> bool {
+    if (!would_exceed_with_delta(insert_delta)) {
+      return false;
+    }
+    if (!TryGrowConsumeGroupBudget(ctx, partition_, worker_count_,
+                                   &budget_bytes_, &shared_parent_budget,
+                                   mem_bytes_, insert_delta)) {
+      return true;
+    }
+    return would_exceed_with_delta(insert_delta);
   };
 
   const size_t sum_storage_per_group = SumStorage(
@@ -18436,7 +18566,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     bool flushed = false;
     if (sum_slots_per_group != 0) trim_if_needed(initial_delta, &reserved);
     if ((!reserved || !PipelineGroupTable::FitsGroupIds(compact_->Size(), 1) ||
-         would_exceed_with_delta(initial_delta)) &&
+         exceeds_after_grow(initial_delta)) &&
         !compact_->Empty()) {
       release_if(reserved, initial_delta);
       RETURN_IF_FAIL(spill_prefix(current_row_idx));
@@ -18805,7 +18935,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
       last_pair_null = null_mask;
       last_pair_gid = gid;
     }
-    if (inserted_new_group && (grant_exhausted || would_exceed_with_delta(0))) {
+    if (inserted_new_group && (grant_exhausted || exceeds_after_grow(0))) {
       RETURN_IF_FAIL(spill_prefix(idx + 1));
       flushed_this_row = true;
     }
@@ -18861,7 +18991,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
   // sight of an ID, insert via insert_missing_key so CompactState's own index,
   // grant accounting, and spill_prefix remain consistent.
   const bool large_any_str_tile = ng > 0 && tile_any_str_bytes > 0 &&
-                                  would_exceed_with_delta(tile_any_str_bytes);
+                                  exceeds_after_grow(tile_any_str_bytes);
   if (surrogate_active_ && multiplicities.empty() && !group_limit_stop &&
       !large_any_str_tile) {
     const std::span<const uint32_t> batch_ids =
@@ -19363,7 +19493,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
             trim_if_needed(initial_delta, &reserved);
           if ((!reserved ||
                !PipelineGroupTable::FitsGroupIds(compact_->Size(), 1) ||
-               would_exceed_with_delta(initial_delta)) &&
+               exceeds_after_grow(initial_delta)) &&
               !compact_->Empty()) {
             release_if(reserved, initial_delta);
             RETURN_IF_FAIL(flush_only());
@@ -19419,7 +19549,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
         if ((inserted_new_group || !sum_synced ||
              charged_sum_slots_ > before_sum_slots ||
              mem_bytes_ > before_mem) &&
-            (grant_exhausted || !sum_synced || would_exceed_with_delta(0))) {
+            (grant_exhausted || !sum_synced || exceeds_after_grow(0))) {
           RETURN_IF_FAIL(EnsurePartitioner(ctx));
           RETURN_IF_FAIL(FlushCompactInto(partitioner_.get()));
           has_last_i64_key = false;
@@ -19770,7 +19900,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
         if (large_any_str_tile) {
           RETURN_IF_FAIL(apply_aggregates(agg_batch_start, idx + 1));
           agg_batch_start = idx + 1;
-          if (!SyncCompactSumStorage() || would_exceed_with_delta(0)) {
+          if (!SyncCompactSumStorage() || exceeds_after_grow(0)) {
             RETURN_IF_FAIL(spill_prefix(idx + 1));
           }
         }
@@ -19788,7 +19918,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     if (ng > 0 && !compact_->Empty() &&
         (!sum_synced ||
          ((charged_sum_slots_ > before_sum_slots || mem_bytes_ > before_mem) &&
-          would_exceed_with_delta(0)))) {
+          exceeds_after_grow(0)))) {
       RETURN_IF_FAIL(EnsurePartitioner(ctx));
       RETURN_IF_FAIL(FlushCompactInto(partitioner_.get()));
     }
@@ -20187,19 +20317,31 @@ Status OocGroupAggSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
       }
     }
 
+    size_t shared_parent_budget = partition_.Limit();
     auto would_exceed_for = [&](size_t extra_delta) -> bool {
       if (extra_delta &&
           !PipelineGroupTable::FitsGroupIds(agg_table_->size(), 1))
         return true;
+      if (!WouldExceedGroupBudget(agg_table_->size(), mem_bytes_, budget_bytes_,
+                                  partition_.Partitioned(), partition_.Shared(),
+                                  partition_.TotalWith(mem_bytes_),
+                                  shared_parent_budget, extra_delta)) {
+        return false;
+      }
+      if (!TryGrowConsumeGroupBudget(ctx, partition_, worker_count_,
+                                     &budget_bytes_, &shared_parent_budget,
+                                     mem_bytes_, extra_delta)) {
+        return true;
+      }
       return WouldExceedGroupBudget(
           agg_table_->size(), mem_bytes_, budget_bytes_,
           partition_.Partitioned(), partition_.Shared(),
-          partition_.TotalWith(mem_bytes_), partition_.Limit(), extra_delta);
+          partition_.TotalWith(mem_bytes_), shared_parent_budget, extra_delta);
     };
 
     auto flush_if_needed = [&](bool grant_exhausted) -> Status {
-      const bool cap_exceeded = would_exceed_for(0);
       const bool grant_flush = grant_exhausted && !agg_table_->empty();
+      const bool cap_exceeded = !grant_flush && would_exceed_for(0);
       if (!cap_exceeded && !grant_flush) {
         return Status::kSuccess;
       }
@@ -20632,9 +20774,16 @@ Status OocGroupAggSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
       continue;
     }
     const size_t rb = EstimateRowMemoryBytes(row);
-    const bool over_budget =
-        !PipelineGroupTable::FitsGroupIds(raw_rows_.size(), 1) ||
+    const bool fits_ids = PipelineGroupTable::FitsGroupIds(raw_rows_.size(), 1);
+    bool over_budget =
+        !fits_ids ||
         (!raw_rows_.empty() && WillAddExceed(mem_bytes_, rb, budget_bytes_));
+    if (over_budget && fits_ids && !raw_rows_.empty() &&
+        TryGrowOperatorBudget(ctx, &budget_bytes_,
+                              SaturatingAddBytes(mem_bytes_, rb),
+                              /*want_bytes=*/0, /*geometric=*/true)) {
+      over_budget = WillAddExceed(mem_bytes_, rb, budget_bytes_);
+    }
     const bool grant_ok = !over_budget && (!grant_cache_.has_value() ||
                                            grant_cache_->Reserve(rb));
     if (over_budget || !grant_ok) {
@@ -21117,13 +21266,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
             direct_topn_consumer_ == nullptr && !output_limit_.has_value();
         size_t merge_budget = budget_bytes_;
         auto can_grow_merge_budget = [&]() noexcept -> bool {
-          return ctx != nullptr && merge_budget > 0 &&
-                 ctx->grant.AllowAutoGrow() && !ctx->grant.Unlimited() &&
-                 !ctx->grant.SpillRequested() &&
-                 !ctx->grant.IsBudgetUnderPressure() &&
-                 !ProcessMemoryBudget::Global().AlwaysSpillEnabled() &&
-                 ProcessMemoryBudget::Global().OpMemoryOverrideBytes() == 0 &&
-                 ctx->DopBudgetBytes() == ctx->OperatorBudgetBytes();
+          return CanAutoGrowOperatorBudget(ctx, merge_budget);
         };
         auto prepare_merge = [&]() -> StatusOr<bool> {
           if (!ctx || ctx->grant.SpillRequested() ||
@@ -21166,37 +21309,11 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
             }
             const size_t want = static_cast<size_t>(bytes);
             const size_t needed_peak = static_cast<size_t>(peak);
-            auto grant_deficit_for = [&](size_t req) noexcept -> size_t {
-              const size_t granted = ctx->grant.GrantedBytes();
-              const size_t used = ctx->grant.UsedBytes();
-              const size_t avail = granted > used ? (granted - used) : 0;
-              return req > avail ? (req - avail) : 0;
-            };
-            if (merge_budget > 0 && needed_peak > merge_budget) {
-              if (!can_grow_merge_budget()) return false;
-              const size_t grant_op = ctx->grant.OperatorBudgetBytes();
-              if (grant_op >= needed_peak) {
-                merge_budget = grant_op;
-              } else {
-                const size_t active =
-                    std::max<size_t>(1, ctx->grant.ActiveConsumerCount());
-                const size_t op_deficit = needed_peak - grant_op;
-                const size_t op_grow = (op_deficit > SIZE_MAX / active)
-                                           ? SIZE_MAX
-                                           : (op_deficit * active);
-                const size_t grow = std::max(op_grow, grant_deficit_for(want));
-                if (grow == 0 || !ctx->grant.TryGrow(grow)) return false;
-                const size_t new_op = ctx->grant.OperatorBudgetBytes();
-                if (new_op < needed_peak) return false;
-                merge_budget = new_op;
-              }
-            }
-            if (want > 0 && can_grow_merge_budget()) {
-              const size_t deficit = grant_deficit_for(want);
-              if (deficit > 0) {
-                if (!ctx->grant.TryGrow(deficit)) return false;
-                merge_budget =
-                    std::max(merge_budget, ctx->grant.OperatorBudgetBytes());
+            if ((merge_budget > 0 && needed_peak > merge_budget) ||
+                (want > 0 && can_grow_merge_budget())) {
+              if (!TryGrowOperatorBudget(ctx, &merge_budget, needed_peak, want,
+                                         /*geometric=*/false)) {
+                return false;
               }
             }
             return !ctx->grant.SpillRequested() && scratch.Reserve(want);

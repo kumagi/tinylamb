@@ -11764,5 +11764,187 @@ TEST(PipelineP3aTest, ScalarBnljLeftRowR11FoldNanCollationAndErrors) {
   }
 }
 
+TEST(PipelineP3aTest, ConsumeTryGrowAvoidsFalseSpillAndRespectsGuards) {
+  auto& mb = ProcessMemoryBudget::Global();
+  const ScopeExit reset_mb([&] { mb.ResetForTest(0); });
+  mb.ResetForTest(/*limit_bytes=*/size_t{256} << 20, 0, 0,
+                  /*check_rss_pressure=*/false);
+  const pipeline_p3b_test::TestKnobsGuard no_override(0, false);
+
+  const Schema in_sc(
+      "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  const Schema out_sc(
+      "g", {Column("k", ValueType::kInt64), Column("c", ValueType::kInt64),
+            Column("s", ValueType::kInt64)});
+  constexpr size_t kInitGrant = size_t{256} << 10;
+  constexpr int64_t kGroups = 8192;
+
+  enum class Mode {
+    kGrowOk1T,
+    kGrowOk4T,
+    kGrowDeniedCap,
+    kNoAutoGrow,
+    kOpOverride,
+    kAlwaysSpill,
+  };
+  for (const Mode mode :
+       {Mode::kGrowOk1T, Mode::kGrowOk4T, Mode::kGrowDeniedCap,
+        Mode::kNoAutoGrow, Mode::kOpOverride, Mode::kAlwaysSpill}) {
+    SCOPED_TRACE(static_cast<int>(mode));
+    const size_t workers = (mode == Mode::kGrowOk4T) ? 4U : 1U;
+    const std::string cap_str = std::to_string(kInitGrant);
+    std::optional<ScopedEnvVar> cap_guard;
+    if (mode == Mode::kGrowDeniedCap) {
+      cap_guard.emplace("TINYLAMB_QUERY_MEMORY_BYTES", cap_str.c_str());
+    }
+    std::optional<pipeline_p3b_test::TestKnobsGuard> knob_guard;
+    if (mode == Mode::kOpOverride) {
+      knob_guard.emplace(kInitGrant, false);
+    } else if (mode == Mode::kAlwaysSpill) {
+      knob_guard.emplace(0, true);
+    }
+    const size_t acquire_bytes =
+        (mode == Mode::kOpOverride) ? (size_t{16} << 20) : kInitGrant;
+    QueryMemoryCoordinator coord(&mb);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          coord.AcquireGrant(acquire_bytes, kInitGrant, 50));
+    if (mode != Mode::kNoAutoGrow) {
+      grant.EnableAutoGrow(true);
+    }
+    PipelineContext ctx(nullptr, std::move(grant), workers);
+    OocGroupAggSink sink(
+        in_sc, {ColumnValueExp("k")},
+        std::vector<Expression>{
+            AggregateExpressionExp(AggregationType::kCount,
+                                   ColumnValueExp("*")),
+            AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("v"))},
+        out_sc);
+
+    ASSERT_SUCCESS(sink.Init(&ctx, workers));
+    const size_t before_grant = ctx.grant.GrantedBytes();
+    if (workers == 1U) {
+      DataChunk chunk(in_sc, 1024);
+      for (int64_t k = 0; k < kGroups; ++k) {
+        chunk.Append(Row({Value(k * 1009), Value(k)}));
+        if (chunk.Size() == 1024 || k + 1 == kGroups) {
+          ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, chunk));
+          chunk.Reset(in_sc, 1024);
+        }
+      }
+    } else {
+      ASSERT_SUCCESS(RunParallelTasks(workers, [&](size_t wid) {
+        OocQueryScope scope(&ctx.ooc_metrics, &ctx.grant);
+        DataChunk chunk(in_sc, 1024);
+        for (int64_t k = 0; k < kGroups; ++k) {
+          chunk.Append(
+              Row({Value(k * 1009), Value(k + static_cast<int64_t>(wid))}));
+          if (chunk.Size() == 1024 || k + 1 == kGroups) {
+            ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, wid, chunk));
+            chunk.Reset(in_sc, 1024);
+          }
+        }
+      }));
+    }
+    ASSERT_SUCCESS(sink.Combine(&ctx));
+    const uint64_t spill_after_combine = ctx.spill_store.Stats().bytes_written;
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                          sink.Finalize(&ctx));
+
+    if (mode == Mode::kGrowOk1T || mode == Mode::kGrowOk4T) {
+      EXPECT_GT(ctx.grant.GrantedBytes(), before_grant);
+      EXPECT_EQ(spill_after_combine, 0U);
+      EXPECT_EQ(ctx.spill_store.Stats().bytes_written, 0U);
+    } else if (mode == Mode::kGrowDeniedCap || mode == Mode::kNoAutoGrow ||
+               mode == Mode::kOpOverride) {
+      EXPECT_EQ(ctx.grant.GrantedBytes(), before_grant);
+      EXPECT_GT(spill_after_combine, 0U);
+    } else {
+      EXPECT_GT(spill_after_combine, 0U);
+    }
+
+    ASSERT_SUCCESS(src->Open(&ctx));
+    std::vector<bool> seen(kGroups, false);
+    for (;;) {
+      DataChunk out;
+      ASSIGN_OR_ASSERT_FAIL(bool, more, TestNextChunk(*src, &ctx, &out, 513));
+      if (!more) break;
+      for (size_t r = 0; r < out.Size(); ++r) {
+        const Row row = out.RowAt(r);
+        ASSERT_EQ(row[0].AsInt64() % 1009, 0);
+        const int64_t k = row[0].AsInt64() / 1009;
+        ASSERT_GE(k, 0);
+        ASSERT_LT(k, kGroups);
+        EXPECT_FALSE(seen[k]);
+        seen[k] = true;
+        EXPECT_EQ(row[1].AsInt64(), static_cast<int64_t>(workers));
+        const int64_t expected_sum =
+            k * static_cast<int64_t>(workers) +
+            static_cast<int64_t>(workers * (workers - 1) / 2);
+        EXPECT_EQ(row[2].AsInt64(), expected_sum);
+      }
+    }
+    EXPECT_EQ(std::ranges::count(seen, true), kGroups);
+    src.reset();
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+  }
+
+  // ExactF64Sum::Wide allocations stay accounted and accurate when growing.
+  {
+    const Schema dsc(
+        "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kDouble)});
+    constexpr int64_t kWideGroups = 2048;
+    const size_t wide_init =
+        std::max<size_t>(kInitGrant, ExactF64Sum::WideBufferBytes() * 64);
+    QueryMemoryCoordinator coord(&mb);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          coord.AcquireGrant(wide_init, wide_init, 50));
+    grant.EnableAutoGrow(true);
+    PipelineContext ctx(nullptr, std::move(grant), 1);
+    OocQueryScope scope(&ctx.ooc_metrics, &ctx.grant);
+    OocGroupAggSink sink(dsc, {ColumnValueExp("k")},
+                         std::vector<Expression>{AggregateExpressionExp(
+                             AggregationType::kSum, ColumnValueExp("v"))},
+                         dsc);
+
+    ASSERT_SUCCESS(sink.Init(&ctx, 1));
+    const size_t before_grant = ctx.grant.GrantedBytes();
+    DataChunk chunk(dsc, 1024);
+    for (int64_t k = 0; k < kWideGroups; ++k) {
+      chunk.Append(Row({Value(k * 1009), Value(1e20)}));
+      chunk.Append(Row({Value(k * 1009), Value(1.0)}));
+      chunk.Append(Row({Value(k * 1009), Value(-1e20)}));
+      if (chunk.Size() >= 1000 || k + 1 == kWideGroups) {
+        ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, chunk));
+        chunk.Reset(dsc, 1024);
+      }
+    }
+    ASSERT_SUCCESS(sink.Combine(&ctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                          sink.Finalize(&ctx));
+
+    EXPECT_GT(ctx.grant.GrantedBytes(), before_grant);
+    EXPECT_EQ(ctx.spill_store.Stats().bytes_written, 0U);
+    ASSERT_SUCCESS(src->Open(&ctx));
+    std::vector<bool> seen(kWideGroups, false);
+    for (;;) {
+      DataChunk out;
+      ASSIGN_OR_ASSERT_FAIL(bool, more, TestNextChunk(*src, &ctx, &out, 257));
+      if (!more) break;
+      for (size_t r = 0; r < out.Size(); ++r) {
+        const Row row = out.RowAt(r);
+        const int64_t k = row[0].AsInt64() / 1009;
+        ASSERT_GE(k, 0);
+        ASSERT_LT(k, kWideGroups);
+        EXPECT_FALSE(seen[k]);
+        seen[k] = true;
+        EXPECT_DOUBLE_EQ(row[1].AsDouble(), 1.0);
+      }
+    }
+    EXPECT_EQ(std::ranges::count(seen, true), kWideGroups);
+    src.reset();
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb
