@@ -28,6 +28,7 @@
 
 #include "common/container_util.hpp"
 #include "common/hash.hpp"
+#include "common/literal_like_pattern.hpp"
 #include "common/log_message.hpp"
 #include "common/platform/process.hpp"
 #include "common/statement_deadline.hpp"
@@ -7430,6 +7431,45 @@ bool SafePlannerPushdownExpression(const Memo& m, const Expr& e) {
                   BO::kLessThanEquals, BO::kGreaterThan, BO::kGreaterThanEquals,
                   BO::kIsDistinctFrom, BO::kIsNotDistinctFrom) &&
             comparable(*lt, *rt)) {
+          return SafeType{.type = VT::kInt64, .is_bool = true};
+        }
+        if (OneOf(b.Op(), BO::kLike, BO::kNotLike)) {
+          if (lt->is_json || rt->is_json ||
+              !OneOf(lt->type, VT::kVarChar, VT::kNull) ||
+              !OneOf(rt->type, VT::kVarChar, VT::kNull) ||
+              (lt->collation != 0 && rt->collation != 0 &&
+               lt->collation != rt->collation)) {
+            return std::nullopt;
+          }
+          if (lt->type == VT::kNull || rt->type == VT::kNull) {
+            return SafeType{.type = VT::kInt64, .is_bool = true};
+          }
+          // Only allow a direct literal or non-prepared ParameterSlot pattern
+          // (prepared-value slots are already rejected above). Expressions like
+          // TRIM($1), COALESCE(...), or column RHS can synthesize a throwing
+          // trailing '\' at runtime.
+          if (b.Right()->Type() != TT::kConstantValue) {
+            return std::nullopt;
+          }
+          const Value& pat = ValOf(b.Right());
+          if (pat.type != VT::kVarChar ||
+              HasTrailingUnescapedBackslash(pat.value.varchar_value)) {
+            return std::nullopt;
+          }
+          const bool is_slot =
+              dynamic_cast<const ParameterSlot*>(b.Right().get()) != nullptr;
+          const bool ci = CollationOf(static_cast<uint8_t>(lt->collation)) ==
+                              Collation::kCaseInsensitive ||
+                          CollationOf(static_cast<uint8_t>(rt->collation)) ==
+                              Collation::kCaseInsensitive;
+          // Fail closed on case-insensitive parameterized LIKE and on any
+          // unescaped '_' in a case-insensitive or slotted pattern (matches
+          // SqlTemplate's extraction/bind guard).
+          if ((is_slot && ci) ||
+              ((ci || is_slot) &&
+               HasUnescapedLikeUnderscore(pat.value.varchar_value))) {
+            return std::nullopt;
+          }
           return SafeType{.type = VT::kInt64, .is_bool = true};
         }
         return std::nullopt;

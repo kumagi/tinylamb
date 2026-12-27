@@ -7,6 +7,7 @@
 #include "common/statement_deadline.hpp"
 #include "common/test_util.hpp"
 #include "expression/cast_expression.hpp"
+#include "expression/parameter_slot.hpp"
 #include "expression/statement.hpp"
 #include "plan/cascades_rules_internal.hpp"
 #include "plan/cascades_test.hpp"
@@ -5882,6 +5883,77 @@ TEST(CascadesTest,
 
   EXPECT_EQ(exact_narrow_groups, 0U);
   EXPECT_GT(extra_filter_col_groups, 0U);
+}
+
+TEST(CascadesTest, SafePlannerPushdownExpressionGuardsLikePatterns) {
+  Column ci_col("ci", ValueType::kVarChar);
+  ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  Column bin_col("bin", ValueType::kVarChar);
+  bin_col.SetCollation(static_cast<uint8_t>(Collation::kBinary));
+  const Schema sx(
+      "x", {Column("s", ValueType::kVarChar), Column("s2", ValueType::kVarChar),
+            ci_col, bin_col, Column("i", ValueType::kInt64),
+            Column("b", ValueType::kBytes)});
+  Memo memo;
+  (void)memo.Build({"x"});
+  memo.SetTableSchemas({{"x", sx}});
+
+  const auto col = [](const char* name) {
+    return ColumnValueExp(ColumnName("x", name));
+  };
+  const auto slot = [](size_t idx, Value v) {
+    return std::make_shared<ParameterSlot>(idx, std::move(v));
+  };
+  const auto prep_slot = [](size_t idx) {
+    return std::make_shared<ParameterSlot>(idx, ValueType::kVarChar, nullptr);
+  };
+  const auto like = [](Expression lhs, Expression rhs,
+                       BinaryOperation op = BinaryOperation::kLike) {
+    return BinaryExpressionExp(std::move(lhs), op, std::move(rhs));
+  };
+
+  EXPECT_TRUE(rule_detail::SafePlannerPushdownExpression(
+      memo, like(col("s"), slot(0, Value("%tomato%")))));
+  EXPECT_TRUE(rule_detail::SafePlannerPushdownExpression(
+      memo,
+      like(col("s"), slot(0, Value("%tomato%")), BinaryOperation::kNotLike)));
+  EXPECT_TRUE(rule_detail::SafePlannerPushdownExpression(
+      memo, like(col("bin"), slot(0, Value("a\\\\b\\%")))));
+  EXPECT_TRUE(rule_detail::SafePlannerPushdownExpression(
+      memo, like(col("s"), slot(0, Value("a\\_b")))));
+  EXPECT_TRUE(rule_detail::SafePlannerPushdownExpression(
+      memo, like(col("s"), ConstantValueExp(Value()))));
+  EXPECT_TRUE(rule_detail::SafePlannerPushdownExpression(
+      memo, like(ConstantValueExp(Value()), slot(0, Value("a\\")))));
+
+  EXPECT_FALSE(rule_detail::SafePlannerPushdownExpression(
+      memo, like(col("s"), slot(0, Value("a\\")))));
+  EXPECT_FALSE(rule_detail::SafePlannerPushdownExpression(
+      memo, like(col("s"), slot(0, Value("a_")))));
+  EXPECT_FALSE(rule_detail::SafePlannerPushdownExpression(
+      memo, like(col("ci"), slot(0, Value("%tomato%")))));
+  EXPECT_FALSE(rule_detail::SafePlannerPushdownExpression(
+      memo, like(col("s"), prep_slot(0))));
+  EXPECT_FALSE(rule_detail::SafePlannerPushdownExpression(
+      memo, like(col("s"), col("s2"))));
+  EXPECT_FALSE(rule_detail::SafePlannerPushdownExpression(
+      memo, like(col("s"), FunctionCallExp("trim", {slot(0, Value("a\\ "))}))));
+  EXPECT_FALSE(rule_detail::SafePlannerPushdownExpression(
+      memo, like(col("s"), FunctionCallExp("coalesce",
+                                           {slot(0, Value("a%")),
+                                            ConstantValueExp(Value("b%"))}))));
+  EXPECT_FALSE(rule_detail::SafePlannerPushdownExpression(
+      memo, like(col("i"), slot(0, Value("a%")))));
+  EXPECT_FALSE(rule_detail::SafePlannerPushdownExpression(
+      memo, like(col("b"), slot(0, Value::Bytes("a%")))));
+  EXPECT_FALSE(rule_detail::SafePlannerPushdownExpression(
+      memo, like(col("s"), slot(0, Value(int64_t{1})))));
+  EXPECT_FALSE(rule_detail::SafePlannerPushdownExpression(
+      memo, like(col("s"), slot(0, Value("\"a\"").WithJson()))));
+  EXPECT_FALSE(rule_detail::SafePlannerPushdownExpression(
+      memo,
+      like(col("bin"), slot(0, Value("a%").WithCollation(static_cast<uint8_t>(
+                                   Collation::kCaseInsensitive))))));
 }
 
 }  // namespace tinylamb::cascades

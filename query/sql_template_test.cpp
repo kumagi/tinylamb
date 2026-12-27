@@ -1631,5 +1631,242 @@ TEST(SqlTemplateTest, DecimalAndNumericCastTypeParamsStayStructural) {
   cleanup();
 }
 
+TEST(SqlTemplateTest, RejectsUnsafeLikePatternsAndDollarSlots) {
+  for (std::string_view safe_sql : {
+           "SELECT * FROM t WHERE s LIKE '%tomato%';",
+           "SELECT * FROM t WHERE s NOT LIKE '%unusual%packages%';",
+           "SELECT * FROM t WHERE s LIKE 'a\\\\\\\\';",
+           "SELECT * FROM t WHERE s LIKE 'a\\\\_b';",
+           "SELECT * FROM t WHERE s LIKE ('%ok%');",
+           "SELECT * FROM t WHERE s LIKE ANY ('a%', 'b%');",
+           "SELECT * FROM t WHERE s LIKE 'a%' AND other = 'b\\\\';",
+           "SELECT * FROM t WHERE s LIKE r'a\\\\';",
+           "SELECT * FROM t WHERE s LIKE 'a%' 'b%';",
+           "SELECT * FROM t WHERE s LIKE 'a%' AND other = # c\n 'bad\\\\';",
+       }) {
+    EXPECT_TRUE(ExtractSqlTemplate(safe_sql).templatable) << safe_sql;
+  }
+
+  for (std::string_view unsafe_sql : {
+           "SELECT * FROM t WHERE s LIKE 'a\\\\';",
+           "SELECT * FROM t WHERE s NOT LIKE 'a\\\\';",
+           "SELECT * FROM t WHERE s ILIKE 'a\\\\';",
+           "SELECT * FROM t WHERE s NOT ILIKE 'a\\\\';",
+           "SELECT * FROM t WHERE s LIKE /*c*/ 'a\\\\';",
+           "SELECT * FROM t WHERE s LIKE ('a\\\\');",
+           "SELECT * FROM t WHERE s LIKE ANY ('a%', 'b\\\\');",
+           "SELECT * FROM t WHERE s LIKE ALL ('a%', 'b\\\\');",
+           "SELECT * FROM t WHERE s LIKE r'a\\';",
+           "SELECT * FROM t WHERE s LIKE $$a\\$$;",
+           "SELECT * FROM t WHERE s LIKE 'a_b';",
+           "SELECT * FROM t WHERE s LIKE 'a\\\\\\\\_b';",
+           "SELECT * FROM t WHERE s LIKE b'a%';",
+           "SELECT * FROM t WHERE s LIKE '%ok%' AND s2 LIKE 'bad\\\\';",
+           "SELECT * FROM t WHERE s LIKE # c\n '%tomato%';",
+           "SELECT * FROM t WHERE s LIKE # c\n 'bad\\\\';",
+           "SELECT * FROM t WHERE s LIKE ( # )\n 'bad\\\\' );",
+           "SELECT * FROM t WHERE s LIKE ANY # c\n ('a%', 'bad\\\\');",
+           "SELECT * FROM t WHERE s LIKE ANY # c\n ('a%', '%b%');",
+           "SELECT * FROM t WHERE s LIKE \"\" '%tomato%';",
+           "SELECT * FROM t WHERE s LIKE \"\" 'bad\\\\';",
+           "SELECT * FROM t WHERE s LIKE r\"\" '%tomato%';",
+           "SELECT * FROM t WHERE s LIKE 'a' 'bad\\\\';",
+           "SELECT * FROM t WHERE s LIKE 'a' # c\n 'bad\\\\';",
+           "SELECT * FROM t WHERE s LIKE 'a' /* c */ 'bad\\\\';",
+       }) {
+    EXPECT_FALSE(ExtractSqlTemplate(unsafe_sql).templatable) << unsafe_sql;
+  }
+
+  const auto dollar_like = ExpandDollarParameters(
+      "SELECT * FROM t WHERE s LIKE $1;", {Value("%tomato%")});
+  ASSERT_TRUE(dollar_like.HasValue());
+  EXPECT_FALSE(dollar_like.Value().templatable);
+  EXPECT_EQ(dollar_like.Value().expanded_sql,
+            "SELECT * FROM t WHERE s LIKE '%tomato%';");
+
+  for (std::string_view dollar_sql : {
+           "SELECT * FROM t WHERE s LIKE ($1);",
+           "SELECT * FROM t WHERE s LIKE ANY ('a%', $1);",
+           "SELECT * FROM t WHERE s LIKE # c\n $1;",
+           "SELECT * FROM t WHERE s LIKE ( # )\n $1 );",
+           "SELECT * FROM t WHERE s LIKE ANY # c\n ('a%', $1);",
+           "SELECT * FROM t WHERE s LIKE \"\" $1;",
+       }) {
+    const auto dp = ExpandDollarParameters(dollar_sql, {Value("%tomato%")});
+    ASSERT_TRUE(dp.HasValue()) << dollar_sql;
+    EXPECT_FALSE(dp.Value().templatable) << dollar_sql;
+  }
+
+  const auto inline_like_other_param = ExpandDollarParameters(
+      "SELECT * FROM t WHERE s LIKE '%tomato%' AND k = $1;",
+      {Value(int64_t{7})});
+  ASSERT_TRUE(inline_like_other_param.HasValue());
+  EXPECT_TRUE(inline_like_other_param.Value().templatable);
+
+  auto stmt = ParseSql("SELECT * FROM t WHERE s LIKE 'a%';");
+  ASSERT_NE(stmt, nullptr);
+  EXPECT_TRUE(BindStatementLiterals(*stmt, {Value("%ok%")}).HasValue());
+  EXPECT_FALSE(BindStatementLiterals(*stmt, {Value("bad\\")}).HasValue());
+  EXPECT_FALSE(BindStatementLiterals(*stmt, {Value("a_b")}).HasValue());
+
+  auto not_stmt = ParseSql("SELECT * FROM t WHERE s NOT LIKE 'a%';");
+  ASSERT_NE(not_stmt, nullptr);
+  EXPECT_FALSE(BindStatementLiterals(*not_stmt, {Value("bad\\")}).HasValue());
+  EXPECT_FALSE(BindStatementLiterals(*not_stmt, {Value("a_b")}).HasValue());
+
+  auto db_or = Database::Create("sql_template_like_safe-" + RandomString());
+  ASSERT_TRUE(db_or.HasValue()) << db_or.GetStatus();
+  auto db = db_or.MoveValue();
+  const auto cleanup = [&] { db->DeleteAll(); };
+  TransactionContext ctx = db->BeginContext();
+  SqlEngine engine(*db);
+  auto exec_rows = [&](std::string_view sql) -> StatusOr<std::vector<Row>> {
+    auto res = engine.Execute(ctx, sql);
+    if (!res.HasValue()) {
+      return res.GetStatus();
+    }
+    auto q = res.MoveValue();
+    auto rows = q.Collect();
+    if (!q.GetStatus().ok()) {
+      return q.GetStatus();
+    }
+    return rows;
+  };
+  ASSERT_TRUE(exec_rows("CREATE TABLE a (id INT64, s STRING, ci STRING COLLATE "
+                        "'und:ci');")
+                  .HasValue());
+  ASSERT_TRUE(exec_rows("CREATE TABLE b (id INT64);").HasValue());
+  ASSERT_TRUE(exec_rows("CREATE TABLE c (id INT64);").HasValue());
+  ASSERT_TRUE(
+      exec_rows("INSERT INTO a VALUES (1, 'red tomato', 'Alpha'), (2, NULL, "
+                "NULL), (3, 'blue berry', 'Beta');")
+          .HasValue());
+  ASSERT_TRUE(exec_rows("INSERT INTO c VALUES (1), (2), (3);").HasValue());
+  ASSERT_SUCCESS(ctx.PreCommit());
+  ctx = db->BeginContext();
+  PreparedPlanSessionCache session;
+  ScopedPreparedPlanSession scope(&session);
+
+  // Fill PlanCache with safe LIKE pushdown, then verify replay & exact rows.
+  const auto r1 = exec_rows(
+      "SELECT a.id FROM a JOIN b ON a.id = b.id WHERE a.s LIKE '%tomato%';");
+  ASSERT_TRUE(r1.HasValue()) << r1.GetStatus();
+  EXPECT_TRUE(r1.Value().empty());
+
+  const auto r_match = exec_rows(
+      "SELECT a.id FROM a JOIN c ON a.id = c.id WHERE a.s LIKE '%tomato%';");
+  ASSERT_TRUE(r_match.HasValue()) << r_match.GetStatus();
+  ASSERT_EQ(r_match.Value().size(), 1U);
+  EXPECT_EQ(r_match.Value()[0][0], Value(int64_t{1}));
+
+  const uint64_t replays_before = PlanCacheStats().replays.load();
+  const auto r_replay = exec_rows(
+      "SELECT a.id FROM a JOIN c ON a.id = c.id WHERE a.s LIKE '%berry%';");
+  ASSERT_TRUE(r_replay.HasValue()) << r_replay.GetStatus();
+  ASSERT_EQ(r_replay.Value().size(), 1U);
+  EXPECT_EQ(r_replay.Value()[0][0], Value(int64_t{3}));
+  EXPECT_GT(PlanCacheStats().replays.load(), replays_before);
+
+  // Trailing backslash must NOT reuse the pushed-down cached plan and must not
+  // throw when b is empty or guarded by FALSE.
+  const auto r_bs_empty = exec_rows(
+      "SELECT a.id FROM a JOIN b ON a.id = b.id WHERE a.s LIKE 'bad\\\\';");
+  ASSERT_TRUE(r_bs_empty.HasValue()) << engine.LastError();
+  EXPECT_TRUE(r_bs_empty.Value().empty());
+
+  const auto r_false_bs =
+      exec_rows("SELECT a.id FROM a WHERE FALSE AND (a.s LIKE 'bad\\\\');");
+  ASSERT_TRUE(r_false_bs.HasValue()) << engine.LastError();
+  EXPECT_TRUE(r_false_bs.Value().empty());
+
+  const auto r_bs_throw = exec_rows(
+      "SELECT a.id FROM a JOIN c ON a.id = c.id WHERE a.s LIKE 'bad\\\\';");
+  EXPECT_FALSE(r_bs_throw.HasValue());
+
+  // Parameterized PGWire path: safe $1 then throwing $1.
+  {
+    auto p_ok = engine.ExecuteParameterized(
+        ctx, "SELECT a.id FROM a JOIN b ON a.id = b.id WHERE a.s LIKE $1;",
+        {Value("%tomato%")});
+    ASSERT_TRUE(p_ok.HasValue()) << engine.LastError();
+    auto q = p_ok.MoveValue();
+    EXPECT_TRUE(q.Collect().empty());
+    EXPECT_EQ(q.GetStatus(), Status::kSuccess);
+
+    auto p_bad = engine.ExecuteParameterized(
+        ctx, "SELECT a.id FROM a JOIN b ON a.id = b.id WHERE a.s LIKE $1;",
+        {Value("bad\\")});
+    ASSERT_TRUE(p_bad.HasValue()) << engine.LastError();
+    auto qb = p_bad.MoveValue();
+    EXPECT_TRUE(qb.Collect().empty());
+    EXPECT_EQ(qb.GetStatus(), Status::kSuccess);
+
+    auto p_null = engine.ExecuteParameterized(
+        ctx, "SELECT a.id FROM a JOIN c ON a.id = c.id WHERE a.s LIKE $1;",
+        {Value()});
+    ASSERT_TRUE(p_null.HasValue()) << engine.LastError();
+    auto qn = p_null.MoveValue();
+    EXPECT_TRUE(qn.Collect().empty());
+    EXPECT_EQ(qn.GetStatus(), Status::kSuccess);
+  }
+
+  // Case-insensitive und:ci column: safe '%' then throwing '_'.
+  const auto r_ci_ok = exec_rows(
+      "SELECT a.id FROM a JOIN b ON a.id = b.id WHERE a.ci LIKE 'alp%';");
+  ASSERT_TRUE(r_ci_ok.HasValue()) << engine.LastError();
+  EXPECT_TRUE(r_ci_ok.Value().empty());
+
+  const auto r_ci_us_empty = exec_rows(
+      "SELECT a.id FROM a JOIN b ON a.id = b.id WHERE a.ci LIKE 'a_';");
+  ASSERT_TRUE(r_ci_us_empty.HasValue()) << engine.LastError();
+  EXPECT_TRUE(r_ci_us_empty.Value().empty());
+
+  const auto r_ci_us_throw = exec_rows(
+      "SELECT a.id FROM a JOIN c ON a.id = c.id WHERE a.ci LIKE 'a_';");
+  EXPECT_FALSE(r_ci_us_throw.HasValue());
+
+  // GoogleSQL `#` line comments and adjacent double-quoted strings inside LIKE
+  // RHS must not cache/replay a pushed-down plan onto a throwing pattern.
+  for (const auto& [prime_sql, replay_sql] :
+       std::vector<std::pair<std::string_view, std::string_view>>{
+           {"SELECT a.id FROM a JOIN b ON a.id = b.id WHERE a.s LIKE # c\n "
+            "'%tomato%';",
+            "SELECT a.id FROM a JOIN b ON a.id = b.id WHERE a.s LIKE # c\n "
+            "'bad\\\\';"},
+           {"SELECT a.id FROM a JOIN b ON a.id = b.id WHERE a.s LIKE ( # )\n "
+            "'%a%' );",
+            "SELECT a.id FROM a JOIN b ON a.id = b.id WHERE a.s LIKE ( # )\n "
+            "'bad\\\\' );"},
+           {"SELECT a.id FROM a JOIN b ON a.id = b.id WHERE a.s LIKE \"\" "
+            "'%tomato%';",
+            "SELECT a.id FROM a JOIN b ON a.id = b.id WHERE a.s LIKE \"\" "
+            "'bad\\\\';"},
+       }) {
+    const auto rp = exec_rows(prime_sql);
+    ASSERT_TRUE(rp.HasValue()) << prime_sql << " err=" << engine.LastError();
+    EXPECT_TRUE(rp.Value().empty()) << prime_sql;
+    const auto rr = exec_rows(replay_sql);
+    ASSERT_TRUE(rr.HasValue()) << replay_sql << " err=" << engine.LastError();
+    EXPECT_TRUE(rr.Value().empty()) << replay_sql;
+  }
+  {
+    constexpr std::string_view kHashParam =
+        "SELECT a.id FROM a JOIN b ON a.id = b.id WHERE a.s LIKE # c\n $1;";
+    auto p_ok = engine.ExecuteParameterized(ctx, kHashParam, {Value("%a%")});
+    ASSERT_TRUE(p_ok.HasValue()) << engine.LastError();
+    auto q = p_ok.MoveValue();
+    EXPECT_TRUE(q.Collect().empty());
+    EXPECT_EQ(q.GetStatus(), Status::kSuccess);
+
+    auto p_bad = engine.ExecuteParameterized(ctx, kHashParam, {Value("bad\\")});
+    ASSERT_TRUE(p_bad.HasValue()) << engine.LastError();
+    auto qb = p_bad.MoveValue();
+    EXPECT_TRUE(qb.Collect().empty());
+    EXPECT_EQ(qb.GetStatus(), Status::kSuccess);
+  }
+
+  cleanup();
+}
+
 }  // namespace
 }  // namespace tinylamb
