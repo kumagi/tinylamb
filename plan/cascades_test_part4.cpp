@@ -4,6 +4,7 @@
 
 #include "common/join_kind.hpp"
 #include "common/random_string.hpp"
+#include "common/scope_exit.hpp"
 #include "common/statement_deadline.hpp"
 #include "common/test_util.hpp"
 #include "database/database.hpp"
@@ -13670,6 +13671,259 @@ TEST(CascadesTest, MakeGroupPropKeyIsolatesShadowedUnqualifiedAndEcColumns) {
     ASSERT_NE(seen[2], nullptr);
     EXPECT_EQ(seen[0].get(), seen[1].get());
     EXPECT_EQ(seen[0].get(), seen[2].get());
+  }
+}
+
+TEST(CascadesTest,
+     CdcDateShiftEmitsOverflowGuardedImpliedEdgeAndPreservesResidual) {
+  auto eq_cols = [](const std::string& l, const std::string& r) {
+    return BinaryExpressionExp(ColumnValueExp(l), BinaryOperation::kEquals,
+                               ColumnValueExp(r));
+  };
+  Memo m;
+  m.SetTableSchemas({
+      {"d1", Schema("d1", {Column("k", ValueType::kInt64),
+                           Column("dt", ValueType::kDate)})},
+      {"d3", Schema("d3", {Column("k", ValueType::kInt64),
+                           Column("dt", ValueType::kDate)})},
+      {"w", Schema("w", {Column("k", ValueType::kInt64)})},
+  });
+  m.SetRelationRows({{"d1", 100.0}, {"d3", 100.0}, {"w", 10.0}});
+  ASSERT_SUCCESS(m.TryBuild({"d1", "d3", "w"}, {}).GetStatus());
+  const GroupId gd1 = m.EnsureGroup({"d1"});
+  const GroupId gd3 = m.EnsureGroup({"d3"});
+  const GroupId gw = m.EnsureGroup({"w"});
+  const GroupId g1w = m.EnsureDerivedGroup({"d1", "w"}, "j1w");
+  ASSERT_TRUE(m.AddExpression(g1w, m.NewJoin(gd1, gw, eq_cols("d1.k", "w.k"))));
+
+  // Pure inner block: d3.dt > d1.dt + INTERVAL 5 day emits a total implied
+  // binary edge on {d1, d3} while keeping the original throwing predicate in
+  // the residual over all 3 relations.
+  const Expression shift_pred = BinaryExpressionExp(
+      ColumnValueExp("d3.dt"), BinaryOperation::kGreaterThan,
+      BinaryExpressionExp(
+          ColumnValueExp("d1.dt"), BinaryOperation::kAdd,
+          ConstantValueExp(Value::Interval(IntervalValue{.days = 5}))));
+  const Expression top_pred = BinaryExpressionExp(
+      eq_cols("d1.k", "d3.k"), BinaryOperation::kAnd, shift_pred);
+  const GroupId gtop = m.EnsureDerivedGroup({"d1", "d3", "w"}, "jtop");
+  ASSERT_TRUE(m.AddExpression(gtop, m.NewJoin(g1w, gd3, top_pred)));
+
+  std::vector<Expression> preds;
+  const auto cdc = m.GenerateCdcForRoot(gtop, {"d1", "d3", "w"}, {}, &preds);
+
+  ASSERT_TRUE(cdc.has_value());
+  bool saw_implied_d1_d3 = false;
+  bool saw_original_residual = false;
+  const Schema pair_sc = Schema("d1", {Column("dt", ValueType::kDate)}) +
+                         Schema("d3", {Column("dt", ValueType::kDate)});
+  for (const join_order::CdcEdge& ce : *cdc) {
+    if (ce.pred_id >= preds.size() || !preds[ce.pred_id]) {
+      continue;
+    }
+    const Expression& p = preds[ce.pred_id];
+    if (!ce.residual && ce.ses.PopCount() == 2 && ce.ses.Test(0) &&
+        ce.ses.Test(1) && !ExprStructEquals(p, eq_cols("d1.k", "d3.k"))) {
+      saw_implied_d1_d3 = true;
+      EXPECT_TRUE(rule_detail::SafePlannerExpression(m, p)) << p->ToString();
+      // Normal in-range match and non-match.
+      EXPECT_EQ(
+          p->Evaluate(Row({Value::DateFromDays(10), Value::DateFromDays(20)}),
+                      pair_sc),
+          Value(int64_t{1}));
+      EXPECT_EQ(
+          p->Evaluate(Row({Value::DateFromDays(10), Value::DateFromDays(15)}),
+                      pair_sc),
+          Value(int64_t{0}));
+      // Overflowing d1 (kDateMaxDays) MUST evaluate to TRUE (even if d3 is
+      // NULL) so the original residual runs if later joins keep the row.
+      EXPECT_EQ(p->Evaluate(Row({Value::DateFromDays(kDateMaxDays),
+                                 Value::DateFromDays(0)}),
+                            pair_sc),
+                Value(int64_t{1}));
+      EXPECT_EQ(p->Evaluate(Row({Value::DateFromDays(kDateMaxDays), Value()}),
+                            pair_sc),
+                Value(int64_t{1}));
+      // NULL d1 stays NULL (dropped cleanly, never throws).
+      EXPECT_TRUE(p->Evaluate(Row({Value(), Value::DateFromDays(20)}), pair_sc)
+                      .IsNull());
+    }
+    if (ce.residual && ce.tes.PopCount() == 3 &&
+        ExprStructEquals(p, shift_pred)) {
+      saw_original_residual = true;
+    }
+  }
+  EXPECT_TRUE(saw_implied_d1_d3);
+  EXPECT_TRUE(saw_original_residual);
+
+  // Underflow variant (d1.dt - INTERVAL 5 day) keeps kDateMinDays surviving.
+  const Expression sub_pred = BinaryExpressionExp(
+      ColumnValueExp("d3.dt"), BinaryOperation::kLessThan,
+      BinaryExpressionExp(
+          ColumnValueExp("d1.dt"), BinaryOperation::kSubtract,
+          ConstantValueExp(Value::Interval(IntervalValue{.days = 5}))));
+  const GroupId gsub = m.EnsureDerivedGroup({"d1", "d3", "w"}, "jtop_sub");
+  ASSERT_TRUE(m.AddExpression(
+      gsub, m.NewJoin(g1w, gd3,
+                      BinaryExpressionExp(eq_cols("d1.k", "d3.k"),
+                                          BinaryOperation::kAnd, sub_pred))));
+  std::vector<Expression> sub_preds;
+  const auto sub_cdc =
+      m.GenerateCdcForRoot(gsub, {"d1", "d3", "w"}, {}, &sub_preds);
+  ASSERT_TRUE(sub_cdc.has_value());
+  bool saw_sub_implied = false;
+  for (const join_order::CdcEdge& ce : *sub_cdc) {
+    if (!ce.residual && ce.pred_id < sub_preds.size() &&
+        sub_preds[ce.pred_id] && ce.ses.PopCount() == 2 && ce.ses.Test(0) &&
+        ce.ses.Test(1) &&
+        !ExprStructEquals(sub_preds[ce.pred_id], eq_cols("d1.k", "d3.k"))) {
+      saw_sub_implied = true;
+      EXPECT_EQ(sub_preds[ce.pred_id]->Evaluate(
+                    Row({Value::DateFromDays(kDateMinDays), Value()}), pair_sc),
+                Value(int64_t{1}));
+      EXPECT_EQ(
+          sub_preds[ce.pred_id]->Evaluate(
+              Row({Value::DateFromDays(10), Value::DateFromDays(10)}), pair_sc),
+          Value(int64_t{0}));
+    }
+  }
+  EXPECT_TRUE(saw_sub_implied);
+
+  // Never split across a descendant LEFT OUTER JOIN (`cur_has_non_inner`).
+  const GroupId glo = m.EnsureDerivedGroup({"d1", "w"}, "jlo");
+  ASSERT_TRUE(m.AddExpression(
+      glo, Memo::NewOuterJoin(gd1, gw, eq_cols("d1.k", "w.k"), 0)));
+  const GroupId glo_top = m.EnsureDerivedGroup({"d1", "d3", "w"}, "jlo_top");
+  ASSERT_TRUE(m.AddExpression(glo_top, m.NewJoin(glo, gd3, top_pred)));
+  std::vector<Expression> lo_preds;
+  const auto lo_cdc =
+      m.GenerateCdcForRoot(glo_top, {"d1", "d3", "w"}, {}, &lo_preds);
+  ASSERT_TRUE(lo_cdc.has_value());
+  for (const join_order::CdcEdge& ce : *lo_cdc) {
+    if (ce.kind == JoinKind::kInner) {
+      EXPECT_TRUE(ce.tes.Test(2));
+    }
+  }
+
+  // End-to-end SQL parity: an overflowing/underflowing DATE row filtered out
+  // by an inner join must NOT throw, while a surviving row MUST throw even when
+  // d3.dt is NULL (including across PlanCache replay).
+  if (GoogleSqlFrontend::Available()) {
+    const std::string db_name = "cdc_date_ovf_" + RandomString();
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(db_name));
+    const ScopeExit cleanup([&] { db->DeleteAll(); });
+    SqlEngine engine(*db);
+    auto exec_dml = [&](TransactionContext& ctx, const std::string& stmt) {
+      auto r = engine.Execute(ctx, stmt);
+      ASSERT_TRUE(r.HasValue()) << stmt << ": " << engine.LastError();
+      (void)r.Value().Drain();
+      ASSERT_SUCCESS(r.Value().GetStatus()) << stmt;
+    };
+    auto expect_fails = [&](const std::string& stmt) {
+      TransactionContext ro = db->BeginReadOnlyContext();
+      auto r = engine.Execute(ro, stmt);
+      bool failed = !r.HasValue();
+      if (!failed) {
+        (void)r.Value().Drain();
+        failed = !r.Value().GetStatus().ok();
+      }
+      EXPECT_TRUE(failed) << stmt;
+      ASSERT_SUCCESS(ro.Abort());
+    };
+    {
+      TransactionContext tx = db->BeginContext();
+      ASSERT_NO_FATAL_FAILURE(
+          exec_dml(tx, "CREATE TABLE d1 (k INT64, dt DATE)"));
+      ASSERT_NO_FATAL_FAILURE(
+          exec_dml(tx, "CREATE TABLE d3 (k INT64, dt DATE)"));
+      ASSERT_NO_FATAL_FAILURE(exec_dml(tx, "CREATE TABLE w (k INT64)"));
+      ASSERT_NO_FATAL_FAILURE(exec_dml(tx, "CREATE TABLE p (k INT64)"));
+      ASSERT_NO_FATAL_FAILURE(
+          exec_dml(tx,
+                   "INSERT INTO d1 VALUES "
+                   "(1, DATE '1970-01-01' + INTERVAL 11000000 day), "
+                   "(2, DATE '9999-12-31'), "
+                   "(3, NULL), "
+                   "(4, DATE '2020-01-01'), "
+                   "(5, DATE '1970-01-01' - INTERVAL 11000000 day)"));
+      ASSERT_NO_FATAL_FAILURE(exec_dml(tx,
+                                       "INSERT INTO d3 VALUES "
+                                       "(1, NULL), "
+                                       "(2, DATE '9999-12-31'), "
+                                       "(3, DATE '2020-01-10'), "
+                                       "(4, DATE '2020-01-10'), "
+                                       "(5, NULL)"));
+      // w contains only k=2,3,4 (filtering out k=1 overflow and k=5 underflow).
+      ASSERT_NO_FATAL_FAILURE(
+          exec_dml(tx, "INSERT INTO w VALUES (2), (3), (4)"));
+      ASSERT_SUCCESS(tx.PreCommit());
+    }
+
+    const std::string sql =
+        "SELECT d1.k FROM d1 "
+        "JOIN w ON d1.k = w.k "
+        "JOIN d3 ON d1.k = d3.k "
+        "LEFT OUTER JOIN p ON d1.k = p.k "
+        "WHERE d3.dt > d1.dt + INTERVAL 5 day";
+    const std::string sql_sub =
+        "SELECT d1.k FROM d1 "
+        "JOIN w ON d1.k = w.k "
+        "JOIN d3 ON d1.k = d3.k "
+        "LEFT OUTER JOIN p ON d1.k = p.k "
+        "WHERE d3.dt < d1.dt - INTERVAL 5 day";
+    for (int iter = 0; iter < 2; ++iter) {
+      TransactionContext ro = db->BeginReadOnlyContext();
+      auto res_ok = engine.Execute(ro, sql);
+      ASSERT_TRUE(res_ok.HasValue()) << engine.LastError();
+      const std::vector<Row> rows_ok = res_ok.Value().Collect();
+      ASSERT_SUCCESS(res_ok.Value().GetStatus());
+      ASSERT_EQ(rows_ok.size(), 1U);
+      EXPECT_EQ(rows_ok[0][0], Value(int64_t{4}));
+      ASSERT_SUCCESS(ro.Abort());
+    }
+    {
+      TransactionContext ro = db->BeginReadOnlyContext();
+      auto res_exp = engine.Execute(ro, "EXPLAIN " + sql);
+      ASSERT_TRUE(res_exp.HasValue()) << engine.LastError();
+      std::string plan_text;
+      for (const Row& r : res_exp.Value().Collect()) {
+        if (r.Count() > 0) {
+          plan_text += r[0].AsString();
+          plan_text.push_back('\n');
+        }
+      }
+      EXPECT_NE(plan_text.find("(d3.dt - d1.dt) > 5"), std::string::npos)
+          << plan_text;
+      EXPECT_NE(plan_text.find("d1.dt + INTERVAL 5 day"), std::string::npos)
+          << plan_text;
+      ASSERT_SUCCESS(ro.Abort());
+    }
+    {
+      TransactionContext ro = db->BeginReadOnlyContext();
+      auto res_sub = engine.Execute(ro, sql_sub);
+      ASSERT_TRUE(res_sub.HasValue()) << engine.LastError();
+      const std::vector<Row> rows_sub = res_sub.Value().Collect();
+      ASSERT_SUCCESS(res_sub.Value().GetStatus());
+      EXPECT_TRUE(rows_sub.empty());
+      ASSERT_SUCCESS(ro.Abort());
+    }
+
+    // Insert k=1 (overflow with NULL d3.dt) -> sql throws; sql_sub still ok.
+    {
+      TransactionContext tx2 = db->BeginContext();
+      ASSERT_NO_FATAL_FAILURE(exec_dml(tx2, "INSERT INTO w VALUES (1)"));
+      ASSERT_SUCCESS(tx2.PreCommit());
+    }
+    expect_fails(sql);
+
+    // Insert k=5 (underflow with NULL d3.dt) -> sql_sub throws.
+    {
+      TransactionContext tx3 = db->BeginContext();
+      ASSERT_NO_FATAL_FAILURE(exec_dml(tx3, "INSERT INTO w VALUES (5)"));
+      ASSERT_SUCCESS(tx3.PreCommit());
+    }
+    expect_fails(sql_sub);
   }
 }
 

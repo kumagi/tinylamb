@@ -60,6 +60,7 @@
 #include "type/collation.hpp"
 #include "type/column.hpp"
 #include "type/column_name.hpp"
+#include "type/date.hpp"
 #include "type/interval.hpp"
 #include "type/value.hpp"
 
@@ -4023,6 +4024,203 @@ bool IsUnsafeCdcPredicate(const Memo& m, const Expr& e, const StrVec& scope) {
   return eff.may_throw && SummarizeEffects(e).may_throw;
 }
 
+const Column* LookupCdcScopeCol(const Memo& m, const Col& col,
+                                const StrVec& scope) {
+  if (col.name == "*") {
+    return nullptr;
+  }
+  if (!col.schema.empty()) {
+    return LookupMemoCol(m, col);
+  }
+  const auto& schemas = m.GetTableSchemas();
+  const Column* hit = nullptr;
+  for (const std::string& r : scope) {
+    const auto sit = schemas.find(r);
+    if (sit == schemas.end()) {
+      return nullptr;
+    }
+    if (const Column* c = LookupSchemaCol(sit->second, col.name)) {
+      if (hit != nullptr) {
+        return nullptr;
+      }
+      hit = c;
+    }
+  }
+  return hit;
+}
+
+bool IsDateScopeCol(const Memo& m, const Expr& e, const StrVec& scope) {
+  if (!e || e->Type() != TT::kColumnValue) {
+    return false;
+  }
+  const Column* c =
+      LookupCdcScopeCol(m, e->AsColumnValue().GetColumnName(), scope);
+  return c != nullptr && c->Type() == VT::kDate && !c->IsUnsigned() &&
+         !c->IsBool();
+}
+
+// Matches a constant day-only shift of a DATE column (`d +/- k`, `k + d`,
+// `d +/- INTERVAL`, `INTERVAL + d`, or `DATE_ADD`/`DATE_SUB` with DAY/WEEK).
+bool ExtractCdcDateDayShift(const Memo& m, const Expr& expr,
+                            const StrVec& scope, Expr* out_col,
+                            int64_t* out_days) {
+  using I128 = __int128_t;
+  constexpr int64_t kMaxSpan = kDateMaxDays - kDateMinDays;
+  if (!expr || ContainsParameterSlot(expr)) {
+    return false;
+  }
+  auto check_span = [](I128 d, int64_t* out) -> bool {
+    if (d < -kMaxSpan || d > kMaxSpan) {
+      return false;
+    }
+    *out = static_cast<int64_t>(d);
+    return true;
+  };
+  if (expr->Type() == TT::kFunctionCallExp) {
+    const auto& fn = expr->AsFunctionCallExpression();
+    const std::string low = AsciiToLower(fn.FuncName());
+    if ((low != "date_add" && low != "date_sub") || fn.Args().size() != 2 ||
+        !IsDateScopeCol(m, fn.Args()[0], scope) ||
+        fn.Args()[1]->Type() != TT::kIntervalExp) {
+      return false;
+    }
+    const auto& iv = fn.Args()[1]->AsIntervalExpression();
+    if (!iv.RawAmount().empty() ||
+        (low == "date_sub" &&
+         iv.Amount() == std::numeric_limits<int64_t>::min())) {
+      return false;
+    }
+    const I128 amt = low == "date_sub" ? -static_cast<I128>(iv.Amount())
+                                       : static_cast<I128>(iv.Amount());
+    const std::string unit = AsciiToUpper(iv.Unit());
+    I128 days = 0;
+    if (unit == "DAY" || unit == "DAYS") {
+      days = amt;
+    } else if (unit == "WEEK" || unit == "WEEKS") {
+      days = amt * 7;
+    } else {
+      return false;
+    }
+    if (!check_span(days, out_days)) {
+      return false;
+    }
+    *out_col = fn.Args()[0];
+    return true;
+  }
+  if (expr->Type() != TT::kBinaryExp) {
+    return false;
+  }
+  const auto& b = expr->AsBinaryExpression();
+  if (b.Op() != BO::kAdd && b.Op() != BO::kSubtract) {
+    return false;
+  }
+  const bool sub = b.Op() == BO::kSubtract;
+  auto extract_days = [&](const Expr& off, int64_t* days) -> bool {
+    if (!off || ContainsParameterSlot(off)) {
+      return false;
+    }
+    if (off->Type() == TT::kConstantValue) {
+      const Value& v = off->AsConstantValue().GetValue();
+      if (v.IsNull()) {
+        return false;
+      }
+      if (v.type == VT::kInt64) {
+        const I128 raw =
+            v.IsUnsigned()
+                ? static_cast<I128>(static_cast<uint64_t>(v.value.int_value))
+                : static_cast<I128>(v.value.int_value);
+        return check_span(sub ? -raw : raw, days);
+      }
+      if (v.type == VT::kInterval) {
+        const IntervalValue& iv = v.AsInterval();
+        if (iv.months != 0 || iv.nanos != 0) {
+          return false;
+        }
+        const I128 raw = static_cast<I128>(iv.days);
+        return check_span(sub ? -raw : raw, days);
+      }
+      return false;
+    }
+    if (off->Type() == TT::kIntervalExp) {
+      const auto& iv_exp = off->AsIntervalExpression();
+      if (!iv_exp.RawAmount().empty()) {
+        return false;
+      }
+      const IntervalValue iv = iv_exp.GetIntervalValue();
+      if (iv.months != 0 || iv.nanos != 0) {
+        return false;
+      }
+      const I128 raw = static_cast<I128>(iv.days);
+      return check_span(sub ? -raw : raw, days);
+    }
+    return false;
+  };
+  if (IsDateScopeCol(m, b.Left(), scope) && extract_days(b.Right(), out_days)) {
+    *out_col = b.Left();
+    return true;
+  }
+  if (!sub && IsDateScopeCol(m, b.Right(), scope) &&
+      extract_days(b.Left(), out_days)) {
+    *out_col = b.Right();
+    return true;
+  }
+  return false;
+}
+
+// Builds a total (non-throwing) predicate implied by `e` for early inner-join
+// filtering while leaving `e` itself in the residual to preserve exact SQL
+// error semantics:
+//   `d_other op (d_base + delta)`  ==>  `(d_base overflows) OR ((d_other -
+//   d_base) op delta)`
+// For every stored DATE in `[kDateMinDays, kDateMaxDays]`:
+//   - when `d_base + delta` is in range, the guard is FALSE and the difference
+//     comparison has the identical 3VL value (including NULL propagation);
+//   - when `d_base + delta` overflows/underflows, the guard is TRUE (even if
+//     `d_other` is NULL), so the row survives to the original residual (which
+//     throws iff it survives all remaining inner joins, and never throws if a
+//     later inner join eliminates it);
+//   - when `d_base` is NULL, both disjuncts are NULL (dropped cleanly).
+Expr TryBuildSafeImpliedCdcPredicate(const Memo& m, const Expr& e,
+                                     const StrVec& scope) {
+  if (!e || e->Type() != TT::kBinaryExp || ContainsParameterSlot(e)) {
+    return {};
+  }
+  const auto& b = e->AsBinaryExpression();
+  BO op = b.Op();
+  if (!OneOf(op, BO::kEquals, BO::kNotEquals, BO::kLessThan,
+             BO::kLessThanEquals, BO::kGreaterThan, BO::kGreaterThanEquals)) {
+    return {};
+  }
+  Expr d_base;
+  Expr d_other;
+  int64_t delta = 0;
+  if (IsDateScopeCol(m, b.Left(), scope) &&
+      ExtractCdcDateDayShift(m, b.Right(), scope, &d_base, &delta)) {
+    d_other = b.Left();
+  } else if (IsDateScopeCol(m, b.Right(), scope) &&
+             ExtractCdcDateDayShift(m, b.Left(), scope, &d_base, &delta)) {
+    d_other = b.Right();
+    op = FlipComparison(op);
+  } else {
+    return {};
+  }
+  if (delta == 0) {
+    return BinaryExpressionExp(d_other, op, d_base);
+  }
+  const Expr diff = BinaryExpressionExp(d_other, BO::kSubtract, d_base);
+  const Expr cmp =
+      BinaryExpressionExp(diff, op, ConstantValueExp(Value(delta)));
+  const Expr guard =
+      delta > 0
+          ? BinaryExpressionExp(
+                d_base, BO::kGreaterThan,
+                ConstantValueExp(Value::DateFromDays(kDateMaxDays - delta)))
+          : BinaryExpressionExp(
+                d_base, BO::kLessThan,
+                ConstantValueExp(Value::DateFromDays(kDateMinDays - delta)));
+  return BinaryExpressionExp(guard, BO::kOr, cmp);
+}
+
 struct CdcJoinBlock {
   struct MarkMeta {
     Col mark_column{};
@@ -4495,7 +4693,7 @@ std::optional<CdcJoinBlock> ExtractCdcJoinBlock(
         rec.node->required_pred_ids.empty() &&
         (!cur_has_non_inner || !rec.node->unsafe_pred)) {
       const auto conjs = SplitConjuncts(pred);
-      if (conjs.size() >= 2) {
+      if (!conjs.empty()) {
         struct PendingSplit {
           Expr expr;
           plan_ir::RelBitSet ses;
@@ -4539,8 +4737,51 @@ std::optional<CdcJoinBlock> ExtractCdcJoinBlock(
           }
           const plan_ir::RelBitSet c_left = c_ses.Intersect(left_leaf_bits);
           const plan_ir::RelBitSet c_right = c_ses.Intersect(right_leaf_bits);
+          const bool unsafe_c = IsUnsafeCdcPredicate(m, c, scope);
           if (c_ses.PopCount() != 2 || c_left.PopCount() != 1 ||
-              c_right.PopCount() != 1 || IsUnsafeCdcPredicate(m, c, scope)) {
+              c_right.PopCount() != 1 || unsafe_c) {
+            if (!cur_has_non_inner && c_ses.PopCount() == 2 && unsafe_c) {
+              if (Expr implied = TryBuildSafeImpliedCdcPredicate(m, c, scope)) {
+                const bool dup =
+                    rg::any_of(conjs,
+                               [&](const Expr& x) {
+                                 return x && SameExpr(x, implied);
+                               }) ||
+                    rg::any_of(pending, [&](const PendingSplit& p) {
+                      return p.expr && SameExpr(p.expr, implied);
+                    });
+                if (!dup && !IsUnsafeCdcPredicate(m, implied, scope)) {
+                  const size_t b0 = *c_ses.MinBit();
+                  plan_ir::RelBitSet rem_bits = c_ses;
+                  rem_bits.Reset(b0);
+                  const size_t b1 = *rem_bits.MinBit();
+                  plan_ir::RelBitSet lbit;
+                  plan_ir::RelBitSet rbit;
+                  if (left_leaf_bits.Test(b1) && right_leaf_bits.Test(b0)) {
+                    lbit.Set(b1);
+                    rbit.Set(b0);
+                  } else {
+                    lbit.Set(b0);
+                    rbit.Set(b1);
+                  }
+                  const size_t li = *lbit.MinBit();
+                  const size_t ri = *rbit.MinBit();
+                  const double cl_rows =
+                      li < blk.leaf_rows.size() ? blk.leaf_rows[li] : lrows;
+                  const double cr_rows =
+                      ri < blk.leaf_rows.size() ? blk.leaf_rows[ri] : rrows;
+                  const double sel =
+                      EstimateEdgeSelectivity(m, implied, cl_rows, cr_rows);
+                  pending.push_back(PendingSplit{
+                      .expr = std::move(implied),
+                      .ses = c_ses,
+                      .left = std::move(lbit),
+                      .right = std::move(rbit),
+                      .selectivity = sel,
+                  });
+                }
+              }
+            }
             residual.push_back(c);
             continue;
           }
