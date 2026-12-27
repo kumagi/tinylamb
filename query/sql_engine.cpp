@@ -12288,22 +12288,20 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(
                                {ColumnValueExp(CN(c.schema, info.element_slot)),
                                 ConstantValueExp(Value(string(c.name)))});
       }
-      const bool elem_renamed =
-          info.has_element && !EqCi(info.element_slot, info.alias);
-      const bool off_renamed = !info.offset_alias.empty() &&
-                               !EqCi(info.offset_slot, info.offset_alias);
-      if ((elem_renamed && EqCi(info.element_slot, c.name)) ||
-          (off_renamed && EqCi(info.offset_slot, c.name))) {
+      // Never turn a reference to the actual element or offset slot into a
+      // struct-field read — including un-renamed unnamed `unnest.unnest` slots
+      // emitted by `SELECT *` when `MakeUnnestPlannedSchema` skips isolating
+      // `IsUnnamedUnnest`.
+      if ((info.has_element && EqCi(info.element_slot, c.name)) ||
+          (!info.offset_alias.empty() && EqCi(info.offset_slot, c.name))) {
         return nullptr;
       }
       if (!info.unknown_element_shape) {
         if (info.has_element && EqCi(info.alias, c.name)) {
-          return elem_renamed ? ColumnValueExp(CN(c.schema, info.element_slot))
-                              : nullptr;
+          return ColumnValueExp(CN(c.schema, info.element_slot));
         }
         if (!info.offset_alias.empty() && EqCi(info.offset_alias, c.name)) {
-          return off_renamed ? ColumnValueExp(CN(c.schema, info.offset_slot))
-                             : nullptr;
+          return ColumnValueExp(CN(c.schema, info.offset_slot));
         }
       }
       // Flattened STRUCTs error on missing fields; dynamic/proto/unknown stay
@@ -17226,8 +17224,11 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
               if (!list[i].offset_alias.empty()) {
                 parts[i].star->back().name = list[i].offset_alias;
               }
-              if (isolate_unknown && !IsUnnamedUnnest(list[i])) {
-                parts[i].star->front().name = DependentSourceName(list[i]);
+              const string rel_name = DependentSourceName(list[i]);
+              if (isolate_unknown &&
+                  MatchesUnnestSlot(parts[i].star->front().name, rel_name,
+                                    "$elem")) {
+                parts[i].star->front().name = rel_name;
               }
             }
           } else {

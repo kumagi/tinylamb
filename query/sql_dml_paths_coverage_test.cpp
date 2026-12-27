@@ -2071,6 +2071,30 @@ TEST_F(UnnestStructFieldTest,
       {"SELECT u.sub.k, sub FROM t_nested, UNNEST(t_nested.items) AS u "
        "WITH OFFSET AS sub ORDER BY sub",
        "3,0;4,1"},
+      // Unnamed UNNEST of statically unknown element expressions keeps the
+      // element slot under `SELECT *` (with and without `WITH OFFSET`).
+      {"SELECT * FROM UNNEST(ARRAY(SELECT 1))", "1"},
+      {"SELECT (SELECT * FROM UNNEST(ARRAY(SELECT t FROM UNNEST([1]) t)))",
+       "1"},
+      {"SELECT * FROM UNNEST(ARRAY_REVERSE([1, 2]))", "2;1"},
+      {"SELECT * FROM UNNEST([(STRUCT(1 AS x).x)])", "1"},
+      {"SELECT * FROM UNNEST(ARRAY(SELECT STRUCT(1 AS x, 2 AS y)))", "1,2"},
+      {"SELECT * FROM UNNEST(ARRAY(SELECT 1)) WITH OFFSET", "1,0"},
+      {"SELECT * FROM UNNEST(ARRAY(SELECT 1)) WITH OFFSET AS o", "1,0"},
+      {"SELECT * FROM UNNEST(ARRAY(SELECT 1)) WITH OFFSET AS `unnest`", "1,0"},
+      {"SELECT * FROM UNNEST(ARRAY(SELECT 1)) AS `unnest`", "1"},
+      {"SELECT * FROM UNNEST(ARRAY(SELECT 1)) AS `unnest` "
+       "WITH OFFSET AS `unnest`",
+       "1,0"},
+      {"SELECT * FROM UNNEST(ARRAY(SELECT 1)) WITH OFFSET AS `offset`", "1,0"},
+      {"SELECT * EXCEPT (o) FROM UNNEST(ARRAY(SELECT 1)) WITH OFFSET AS o",
+       "1"},
+      {"SELECT * REPLACE (o + 5 AS o) FROM UNNEST(ARRAY(SELECT 1)) "
+       "WITH OFFSET AS o",
+       "1,5"},
+      {"SELECT id FROM t3 WHERE id = 1 GROUP BY id "
+       "HAVING (SELECT * FROM UNNEST(ARRAY(SELECT id))) = 1",
+       "1"},
       // Non-UNNEST struct field arithmetic in ROLLUP and set operations.
       {"SELECT s.k, SUM(s.k * 2) FROM (SELECT STRUCT(7 AS k) AS s) "
        "GROUP BY ROLLUP(s.k) ORDER BY 1 NULLS LAST",
@@ -2091,6 +2115,18 @@ TEST_F(UnnestStructFieldTest,
   });
 
   SqlEngine engine(*database_);
+  for (const auto& [sql, expected_names] :
+       std::vector<std::pair<std::string, std::vector<std::string>>>{
+           {"SELECT * FROM UNNEST(ARRAY(SELECT 1))", {"unnest"}},
+           {"SELECT * FROM UNNEST(ARRAY(SELECT 1)) WITH OFFSET AS o",
+            {"unnest", "o"}},
+           {"SELECT * FROM UNNEST(ARRAY(SELECT 1)) WITH OFFSET AS `unnest`",
+            {"unnest", "unnest"}},
+       }) {
+    RunSql(&engine, context_.get(), sql);
+    EXPECT_EQ(engine.ResultColumnNames(), expected_names) << sql;
+  }
+
   for (const std::string& bad : {
            "SELECT u.k FROM t3, UNNEST(t3.items) AS u UNION ALL SELECT 'x'",
            "SELECT 'x' UNION ALL SELECT u.k FROM t3, UNNEST(t3.items) AS u",
