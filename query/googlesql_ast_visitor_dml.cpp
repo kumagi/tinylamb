@@ -1388,12 +1388,37 @@ std::vector<ResolvedLatticeSource> BuildResolvedLatticeSources(
   return out;
 }
 
-string ResolveLatticeSumAvgElemType(  // NOLINT(misc-no-recursion)
+string MergeLatticeNumericType(SV lhs, SV rhs) {
+  if (lhs.empty() || rhs.empty()) {
+    return {};
+  }
+  if (lhs == rhs) {
+    return string(lhs);
+  }
+  if (lhs == "FLOAT64" || rhs == "FLOAT64") {
+    return "FLOAT64";
+  }
+  if (lhs == "NUMERIC" || rhs == "NUMERIC") {
+    return (lhs == "UINT64" || rhs == "UINT64") ? string{} : "NUMERIC";
+  }
+  return {};
+}
+
+struct ResolvedLatticeElem {
+  string type;
+  Expression expr;
+};
+
+ResolvedLatticeElem ResolveLatticeSumAvgElem(  // NOLINT(misc-no-recursion)
     const Expression& e, const std::vector<ResolvedLatticeSource>& sources,
     int depth = 0) {
   if (!e || depth > 32) {
     return {};
   }
+  auto same = [&](string t) -> ResolvedLatticeElem {
+    return t.empty() ? ResolvedLatticeElem{}
+                     : ResolvedLatticeElem{.type = std::move(t), .expr = e};
+  };
   switch (e->Type()) {
     case TypeTag::kColumnValue: {
       const ColumnName& cn = e->AsColumnValue().GetColumnName();
@@ -1432,15 +1457,15 @@ string ResolveLatticeSumAvgElemType(  // NOLINT(misc-no-recursion)
         if (match->IsUnsigned()) {
           // Inherited CTEs projecting CAST(x AS UINT8/16/32) record
           // IsUnsigned() with IntegerBits() < 64 while emitting signed Values.
-          return match->IntegerBits() == 64 ? "UINT64" : string{};
+          return same(match->IntegerBits() == 64 ? "UINT64" : string{});
         }
-        return "INT64";
+        return same("INT64");
       }
       if (match->Type() == ValueType::kDouble) {
-        return "FLOAT64";
+        return same("FLOAT64");
       }
       if (match->Type() == ValueType::kNumeric) {
-        return "NUMERIC";
+        return same("NUMERIC");
       }
       return {};
     }
@@ -1457,19 +1482,19 @@ string ResolveLatticeSumAvgElemType(  // NOLINT(misc-no-recursion)
       const SV base(u.data() + first, last - first + 1);
       if (In(base, {"INT64", "INT32", "INT16", "INT8", "INT", "INTEGER",
                     "BIGINT", "SMALLINT", "TINYINT"})) {
-        return "INT64";
+        return same("INT64");
       }
       // CAST(x AS UINT8/UINT16/UINT32) emits a signed Value at runtime
       // (cast_expression.cpp sets unsigned only for UINT64), so fail closed on
       // narrow unsigned casts to preserve signedness and underflow parity.
       if (base == "UINT64") {
-        return "UINT64";
+        return same("UINT64");
       }
       if (In(base, {"FLOAT64", "DOUBLE", "FLOAT", "FLOAT32", "REAL"})) {
-        return "FLOAT64";
+        return same("FLOAT64");
       }
       if (In(base, {"NUMERIC", "DECIMAL", "BIGNUMERIC", "BIGDECIMAL"})) {
-        return "NUMERIC";
+        return same("NUMERIC");
       }
       return {};
     }
@@ -1479,13 +1504,13 @@ string ResolveLatticeSumAvgElemType(  // NOLINT(misc-no-recursion)
         return {};
       }
       if (v.type == ValueType::kInt64) {
-        return v.IsUnsigned() ? "UINT64" : "INT64";
+        return same(v.IsUnsigned() ? "UINT64" : "INT64");
       }
       if (v.type == ValueType::kDouble) {
-        return "FLOAT64";
+        return same("FLOAT64");
       }
       if (v.type == ValueType::kNumeric) {
-        return "NUMERIC";
+        return same("NUMERIC");
       }
       return {};
     }
@@ -1494,10 +1519,16 @@ string ResolveLatticeSumAvgElemType(  // NOLINT(misc-no-recursion)
       if (ue.Op() != UnaryOperation::kMinus) {
         return {};
       }
-      const string ct =
-          ResolveLatticeSumAvgElemType(ue.Child(), sources, depth + 1);
-      return (ct == "INT64" || ct == "FLOAT64" || ct == "NUMERIC") ? ct
-                                                                   : string{};
+      ResolvedLatticeElem child =
+          ResolveLatticeSumAvgElem(ue.Child(), sources, depth + 1);
+      if (child.type != "INT64" && child.type != "FLOAT64" &&
+          child.type != "NUMERIC") {
+        return {};
+      }
+      Expression out = child.expr.get() != ue.Child().get()
+                           ? WithExpressionChildren(e, {std::move(child.expr)})
+                           : e;
+      return {.type = std::move(child.type), .expr = std::move(out)};
     }
     case TypeTag::kBinaryExp: {
       const auto& be = e->AsBinaryExpression();
@@ -1506,53 +1537,80 @@ string ResolveLatticeSumAvgElemType(  // NOLINT(misc-no-recursion)
           op != BinaryOperation::kMultiply && op != BinaryOperation::kDivide) {
         return {};
       }
-      const string lt =
-          ResolveLatticeSumAvgElemType(be.Left(), sources, depth + 1);
-      const string rt =
-          ResolveLatticeSumAvgElemType(be.Right(), sources, depth + 1);
-      if (lt.empty() || rt.empty()) {
+      ResolvedLatticeElem lhs =
+          ResolveLatticeSumAvgElem(be.Left(), sources, depth + 1);
+      ResolvedLatticeElem rhs =
+          ResolveLatticeSumAvgElem(be.Right(), sources, depth + 1);
+      string merged = MergeLatticeNumericType(lhs.type, rhs.type);
+      if (merged.empty()) {
         return {};
       }
-      if (lt == "FLOAT64" || rt == "FLOAT64") {
-        return "FLOAT64";
+      Expression out = (lhs.expr.get() != be.Left().get() ||
+                        rhs.expr.get() != be.Right().get())
+                           ? WithExpressionChildren(
+                                 e, {std::move(lhs.expr), std::move(rhs.expr)})
+                           : e;
+      if (op == BinaryOperation::kDivide &&
+          (merged == "INT64" || merged == "UINT64")) {
+        return {.type = "FLOAT64", .expr = std::move(out)};
       }
-      if (lt == "NUMERIC" || rt == "NUMERIC") {
-        return (lt == "UINT64" || rt == "UINT64") ? string{} : "NUMERIC";
-      }
-      if (lt == rt && (lt == "INT64" || lt == "UINT64")) {
-        return op == BinaryOperation::kDivide ? "FLOAT64" : lt;
-      }
-      return {};
+      return {.type = std::move(merged), .expr = std::move(out)};
     }
     case TypeTag::kFunctionCallExp: {
       const auto& fn = e->AsFunctionCallExpression();
       const string fname = UpperCopy(fn.FuncName());
-      if (fname != "COALESCE" && fname != "IFNULL") {
+      if ((fname != "COALESCE" && fname != "IFNULL") || fn.Args().empty() ||
+          (fname == "IFNULL" && fn.Args().size() != 2)) {
         return {};
       }
-      // Require an identical resolved type across all non-NULL arguments so a
-      // group whose earlier arguments are all NULL still emits the declared
-      // runtime ValueType (e.g. avoid INT64 fallback under a FLOAT64 schema).
       string common;
+      std::vector<string> arg_types;
+      ExprVec arg_exprs;
+      arg_types.reserve(fn.Args().size());
+      arg_exprs.reserve(fn.Args().size());
+      bool child_changed = false;
       for (const Expression& arg : fn.Args()) {
         if (!arg) {
           return {};
         }
         if (arg->Type() == TypeTag::kConstantValue &&
             arg->AsConstantValue().GetValue().IsNull()) {
+          arg_types.emplace_back();
+          arg_exprs.push_back(arg);
           continue;
         }
-        const string at = ResolveLatticeSumAvgElemType(arg, sources, depth + 1);
-        if (at.empty()) {
+        ResolvedLatticeElem resolved =
+            ResolveLatticeSumAvgElem(arg, sources, depth + 1);
+        if (resolved.type.empty()) {
           return {};
         }
+        common = common.empty()
+                     ? resolved.type
+                     : MergeLatticeNumericType(common, resolved.type);
         if (common.empty()) {
-          common = at;
-        } else if (common != at) {
           return {};
+        }
+        child_changed = child_changed || resolved.expr.get() != arg.get();
+        arg_types.push_back(std::move(resolved.type));
+        arg_exprs.push_back(std::move(resolved.expr));
+      }
+      if (common.empty()) {
+        return {};
+      }
+      // Wrap narrowed non-NULL arms in CAST(... AS <common>) so a group whose
+      // earlier arguments are all NULL still emits the widened runtime
+      // ValueType on every evaluation path (while preserving short-circuiting).
+      bool widened = false;
+      for (size_t i = 0; i < arg_exprs.size(); ++i) {
+        if (!arg_types[i].empty() && arg_types[i] != common) {
+          arg_exprs[i] = CastExpressionExp(std::move(arg_exprs[i]), common);
+          widened = true;
         }
       }
-      return common;
+      Expression out = (child_changed || widened)
+                           ? WithExpressionChildren(e, std::move(arg_exprs))
+                           : e;
+      return {.type = std::move(common), .expr = std::move(out)};
     }
     default:
       return {};
@@ -1773,14 +1831,25 @@ bool TryBuildGroupingSetLattice(
         }
       }
       string elem_type;
+      Expression agg_expr = e;
       if (is_sum_avg) {
         if (!resolved_sources.has_value()) {
           resolved_sources = BuildResolvedLatticeSources(stmt, type_env);
         }
-        elem_type =
-            ResolveLatticeSumAvgElemType(agg.Child(), *resolved_sources);
-        if (elem_type.empty()) {
+        ResolvedLatticeElem resolved =
+            ResolveLatticeSumAvgElem(agg.Child(), *resolved_sources);
+        if (resolved.type.empty()) {
           return false;
+        }
+        elem_type = std::move(resolved.type);
+        if (resolved.expr.get() != agg.Child().get()) {
+          auto norm_agg = std::make_shared<AggregateExpression>(
+              agg.GetType(), std::move(resolved.expr), /*distinct=*/false);
+          norm_agg->SetNullHandling(agg.GetNullHandling());
+          if (agg.HasWhereFilter()) {
+            norm_agg->SetWhereFilter(agg.WhereFilter());
+          }
+          agg_expr = std::move(norm_agg);
         }
       }
       const string txt = e->ToString();
@@ -1789,7 +1858,7 @@ bool TryBuildGroupingSetLattice(
         agg_to_idx.emplace(txt, id);
         has_partial_agg = has_partial_agg || is_sum_avg;
         aggs.push_back(
-            AggEntry{.expr = e,
+            AggEntry{.expr = std::move(agg_expr),
                      .col_name = "__gagg_" + std::to_string(id),
                      .fin_col_name = "__gagg_fin_" + std::to_string(id),
                      .elem_type = std::move(elem_type),
