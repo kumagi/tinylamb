@@ -10470,5 +10470,46 @@ TEST(PipelineP3aTest, OocConcatSourceRuntimeFilterPushdownGuards) {
   EXPECT_FALSE(bad_st.ok());
 }
 
+TEST(PipelineP3aTest, JoinPartitionChainBuildSideRuntimeCiSpillParity) {
+  const std::string db_name = "jpc_build_ci_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  const ScopeExit cleanup([&]() { db->DeleteAll(); });
+  auto exec_sql = [&](const std::string& sql,
+                      std::vector<Row>* rows_out = nullptr) -> Status {
+    TransactionContext tx = db->BeginContext();
+    ASSIGN_OR_RETURN(QueryResult, res, SqlEngine(*db).Execute(tx, sql));
+    std::vector<Row> collected = res.Collect();
+    RETURN_IF_FAIL(res.GetStatus());
+    if (rows_out) *rows_out = std::move(collected);
+    return tx.PreCommit();
+  };
+  ASSERT_SUCCESS(exec_sql("CREATE TABLE l (s STRING)"));
+  ASSERT_SUCCESS(exec_sql("CREATE TABLE r (id INT64, s STRING)"));
+  ASSERT_SUCCESS(
+      exec_sql("INSERT INTO l VALUES ('a'), ('A'), ('X'), ('Xy'), ('W'), "
+               "('b'), ('C'), ('z'), ('q')"));
+  ASSERT_SUCCESS(
+      exec_sql("INSERT INTO r VALUES (1, 'a'), (1, 'x'), (1, 'xy'), "
+               "(1, 'w'), (2, 'b'), (2, 'C'), (2, 'Z')"));
+
+  const std::string sql =
+      "SELECT DISTINCT s FROM l "
+      "WHERE s IN (SELECT IF(MOD(id, 2) = 1, COLLATE(s, 'und:ci'), s) FROM r) "
+      "ORDER BY s";
+  std::vector<Row> resident;
+  std::vector<Row> spilled;
+  ASSERT_SUCCESS(exec_sql(sql, &resident));
+  {
+    const bool prev = ProcessMemoryBudget::Global().AlwaysSpillEnabled();
+    ProcessMemoryBudget::Global().SetTestAlwaysSpill(true);
+    ScopeExit restore(
+        [prev] { ProcessMemoryBudget::Global().SetTestAlwaysSpill(prev); });
+    ASSERT_SUCCESS(exec_sql(sql, &spilled));
+  }
+  EXPECT_EQ(spilled, resident);
+  EXPECT_EQ(resident.size(), 7U);
+}
+
 }  // namespace
 }  // namespace tinylamb

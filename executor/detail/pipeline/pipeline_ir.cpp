@@ -6225,11 +6225,13 @@ Status PipelineRunner::AutoWirePartitionChains(
         keys_match = false;
         break;
       }
-      const Collation hash_coll =
-          (lc.Type() == ValueType::kVarChar &&
-           (lc_coll == Collation::kCaseInsensitive || jc.probe_may_promote_ci))
-              ? Collation::kCaseInsensitive
-              : lc_coll;
+      // Fold VARCHAR partition keys case-insensitively (matching
+      // ComputeJoinTilePartitionHashes; HashStringPartitionKey skips JSON) so
+      // build- or probe-side runtime `und:ci` promotion (and `und:ci` vs
+      // `binary` conflicts) always co-locate matching keys in one partition.
+      const Collation hash_coll = lc.Type() == ValueType::kVarChar
+                                      ? Collation::kCaseInsensitive
+                                      : lc_coll;
       const PartitionKeyColumn left_pk{
           .slot = lk,
           .type = lc.Type(),
