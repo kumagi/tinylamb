@@ -11759,15 +11759,18 @@ TEST_F(ImplementationRulesTest,
   const std::vector<ColumnName> lk{ColumnName("l", "pk")};
   const std::vector<ColumnName> rk{ColumnName("r", "pk")};
 
-  // Inner join preserves all FDs on both sides (right remapped by +3).
+  // Inner join preserves all FDs on both sides (right remapped by +3) plus the
+  // exact bidirectional equi-join key FDs (0 <-> 3).
   const TableStatistics inner =
       plan_detail::JoinedStats(ls, lsc, rs, rsc, JoinKind::kInner, 100, lk, rk);
   ASSERT_NE(inner.FunctionalDeps(), nullptr);
-  EXPECT_EQ(inner.FunctionalDeps()->size(), 6U);
+  EXPECT_EQ(inner.FunctionalDeps()->size(), 8U);
   EXPECT_TRUE(has_fd(inner, {0}, 2));
   EXPECT_TRUE(has_fd(inner, {1}, 2));
   EXPECT_TRUE(has_fd(inner, {3}, 5));
   EXPECT_TRUE(has_fd(inner, {4}, 5));
+  EXPECT_TRUE(has_fd(inner, {0}, 3));
+  EXPECT_TRUE(has_fd(inner, {3}, 0));
 
   // Left outer and Single preserve all left FDs; on right (null-supplying),
   // keep exact NOT NULL determinant (3 -> 5), drop nullable (4 -> 5) and

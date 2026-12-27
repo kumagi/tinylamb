@@ -3618,4 +3618,97 @@ TEST(PlanExtraTest, UnnestPlanPropagatesArrayColumnStatsToElementColumn) {
   EXPECT_EQ(an_elem.Distinct(), 0U);
 }
 
+TEST(PlanExtraTest, JoinedStatsMultiOriginDistinctAndEquiKeyFdAndShrink) {
+  const Schema fact_sc(
+      "f", {Column("ik", ValueType::kInt64), Column("dk", ValueType::kInt64)});
+  const Schema item_sc(
+      "i", {Column("ik", ValueType::kInt64), Column("c1", ValueType::kInt64),
+            Column("c2", ValueType::kInt64)});
+  const Schema dim_sc(
+      "d", {Column("dk", ValueType::kInt64), Column("m", ValueType::kInt64)});
+  std::vector<Row> item_rows;
+  item_rows.reserve(200);
+  for (int64_t i = 0; i < 200; ++i) {
+    item_rows.emplace_back(
+        std::vector<Value>{Value(i), Value(i % 20), Value(i / 20)});
+  }
+  TableStatistics fst(fact_sc);
+  fst.Assign(50000,
+             {ColumnStats::FromRawParts(ValueType::kInt64, 50000, 0, 200, {},
+                                        {}, {}, {}, 0.0),
+              ColumnStats::FromRawParts(ValueType::kInt64, 50000, 0, 50, {}, {},
+                                        {}, {}, 0.0)},
+             1, true);
+  TableStatistics ist(item_sc);
+  ist.Assign(200,
+             {ColumnStats::FromRawParts(ValueType::kInt64, 200, 0, 200, {}, {},
+                                        {}, {}, 0.0),
+              ColumnStats::FromRawParts(ValueType::kInt64, 200, 0, 20, {}, {},
+                                        {}, {}, 0.0),
+              ColumnStats::FromRawParts(ValueType::kInt64, 200, 0, 10, {}, {},
+                                        {}, {}, 0.0)},
+             1, true);
+  ist.SetRowSampleForTesting(item_rows);
+  ist.SetFunctionalDepsForTesting({{{0}, 1, 1.0}});
+  TableStatistics dst(dim_sc);
+  dst.Assign(50,
+             {ColumnStats::FromRawParts(ValueType::kInt64, 50, 0, 50, {}, {},
+                                        {}, {}, 0.0),
+              ColumnStats::FromRawParts(ValueType::kInt64, 50, 0, 50, {}, {},
+                                        {}, {}, 0.0)},
+             1, true);
+
+  const TableStatistics fi = plan_detail::JoinedStats(
+      fst, fact_sc, ist, item_sc, JoinKind::kInner, 50000,
+      {ColumnName("f", "ik")}, {ColumnName("i", "ik")});
+  const Schema fi_sc = fact_sc + item_sc;
+  const TableStatistics fid = plan_detail::JoinedStats(
+      fi, fi_sc, dst, dim_sc, JoinKind::kInner, 50000, {ColumnName("f", "dk")},
+      {ColumnName("d", "dk")});
+  const Schema fid_sc = fi_sc + dim_sc;
+  // Bare-column projection preserves origin groups and samples.
+  const Schema proj_sc(
+      "p", {Column("ik", ValueType::kInt64), Column("c1", ValueType::kInt64),
+            Column("c2", ValueType::kInt64), Column("m", ValueType::kInt64)});
+  const TableStatistics proj = plan_detail::ProjectedStats(
+      fid, fid_sc,
+      {NamedExpression("ik", ColumnValueExp(ColumnName("f", "ik"))),
+       NamedExpression("c1", ColumnValueExp(ColumnName("i", "c1"))),
+       NamedExpression("c2", ColumnValueExp(ColumnName("i", "c2"))),
+       NamedExpression("m", ColumnValueExp(ColumnName("d", "m")))},
+      proj_sc);
+
+  // Domain = 200 (item c1,c2) * 50 (dim m) = 10,000 over N = 50,000 => ~9,933.
+  EXPECT_GT(proj.EstimateDistinctRows({1, 2, 3}), 9000.0);
+  EXPECT_LE(proj.EstimateDistinctRows({1, 2, 3}), 10000.0);
+  // Equi-join FD (f.ik -> i.ik) + item FD (i.ik -> i.c1) collapses {f.ik, c1}.
+  EXPECT_NEAR(fid.EstimateDistinctRows({0, 3}), 200.0, 1.0);
+  // Strict equi-key NDV shrink (200 -> 1) scales item's origin sample down.
+  TableStatistics fst1(fact_sc);
+  fst1.Assign(1000,
+              {ColumnStats::FromRawParts(ValueType::kInt64, 1000, 0, 1, {}, {},
+                                         {}, {}, 0.0),
+               ColumnStats::FromRawParts(ValueType::kInt64, 1000, 0, 50, {}, {},
+                                         {}, {}, 0.0)},
+              1, true);
+  const TableStatistics fi1 = plan_detail::JoinedStats(
+      fst1, fact_sc, ist, item_sc, JoinKind::kInner, 1000,
+      {ColumnName("f", "ik")}, {ColumnName("i", "ik")});
+  EXPECT_LE(fi1.EstimateDistinctRows({3, 4}), 2.0);
+  // Zero-NDV equi-key clamps effective_rows to >= 1 (never 0 "unset").
+  TableStatistics fst0(fact_sc);
+  fst0.Assign(10,
+              {ColumnStats::FromRawParts(ValueType::kInt64, 0, 10, 0, {}, {},
+                                         {}, {}, 0.0),
+               ColumnStats::FromRawParts(ValueType::kInt64, 10, 0, 5, {}, {},
+                                         {}, {}, 0.0)},
+              1, true);
+  const TableStatistics fi0 = plan_detail::JoinedStats(
+      fst0, fact_sc, ist, item_sc, JoinKind::kInner, 10,
+      {ColumnName("f", "ik")}, {ColumnName("i", "ik")});
+  ASSERT_NE(fi0.Column(3).OriginSample(), nullptr);
+  EXPECT_EQ(fi0.Column(3).OriginSample()->effective_rows, 1U);
+  EXPECT_LE(fi0.EstimateDistinctRows({3, 4}), 2.0);
+}
+
 }  // namespace tinylamb

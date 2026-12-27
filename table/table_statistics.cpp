@@ -10451,6 +10451,10 @@ ColumnStats ColumnStats::UntransformedPrior() const {
   prior.hll_.reset();
   prior.bigram_df_.reset();
   prior.composite_stats_.reset();
+  prior.origin_group_ = 0;
+  prior.origin_col_ = 0;
+  prior.origin_null_padded_ = false;
+  prior.origin_sample_.reset();
   return prior;
 }
 
@@ -11207,6 +11211,159 @@ double ColumnStats::DegreeLinfNorm() const {
                                                                      : 0.0;
 }
 
+namespace {
+size_t ScaleDistinctYao(size_t distinct, size_t old_nn, size_t new_nn,
+                        double mult);
+
+std::optional<double> EstimateTupleNdvFromSample(
+    const RowSampleData& sample, size_t sample_row_count,
+    size_t sample_col_count, bool sample_is_sampled,
+    std::span<const size_t> cols, std::span<const uint8_t> collations,
+    double lo_bound, double hi_bound, bool* is_high_conf_out = nullptr) {
+  if (is_high_conf_out != nullptr) {
+    *is_high_conf_out = false;
+  }
+  if (sample.rows.empty() || sample_row_count == 0 || cols.empty() ||
+      cols.size() != collations.size()) {
+    return std::nullopt;
+  }
+  for (const size_t c : cols) {
+    if (c >= sample_col_count || sample.IsColumnElided(c)) {
+      return std::nullopt;
+    }
+  }
+  const bool any_cell_trunc = sample.HasAnyCellTruncated();
+  FlatHashMap<uint64_t, uint32_t> tuple_freq;
+  tuple_freq.reserve(std::min<size_t>(sample.rows.size(), 4096));
+  size_t eval_n = 0;
+  size_t skipped_trunc = 0;
+  for (size_t ri = 0; ri < sample.rows.size(); ++ri) {
+    const Row& r = sample.rows[ri];
+    if (r.Count() < sample_col_count) {
+      return std::nullopt;
+    }
+    bool row_trunc = false;
+    if (any_cell_trunc) {
+      for (const size_t c : cols) {
+        if (sample.IsCellTruncated(ri, c, sample_col_count)) {
+          row_trunc = true;
+          break;
+        }
+      }
+    }
+    if (row_trunc) {
+      ++skipped_trunc;
+      continue;
+    }
+    uint64_t h = kMultiColTupleHashSeed;
+    for (size_t k = 0; k < cols.size(); ++k) {
+      h = HashCombine64(h, StatsHashValueV9(r[cols[k]], collations[k],
+                                            kMultiColTupleHashSeed));
+    }
+    ++tuple_freq[SplitMix64Finalizer(h)];
+    ++eval_n;
+  }
+  if (eval_n == 0) {
+    return std::nullopt;
+  }
+  const size_t d = tuple_freq.size();
+  const double rows = Dbl(sample_row_count);
+  const double eff_hi = std::max(1.0, hi_bound);
+  const double eff_lo = std::clamp(lo_bound, 1.0, eff_hi);
+  if (eval_n == sample_row_count && !sample_is_sampled && skipped_trunc == 0) {
+    if (is_high_conf_out != nullptr) {
+      *is_high_conf_out = true;
+    }
+    return std::clamp(Dbl(d), eff_lo, eff_hi);
+  }
+  if (eval_n >= 32 && eval_n * 2 >= sample.rows.size()) {
+    size_t f1 = 0;
+    size_t f2 = 0;
+    for (const auto& [k, cnt] : tuple_freq) {
+      (void)k;
+      if (cnt == 1) {
+        ++f1;
+      } else if (cnt == 2) {
+        ++f2;
+      }
+    }
+    if (is_high_conf_out != nullptr && !sample_is_sampled && f1 == 0 &&
+        skipped_trunc == 0 && eval_n * 2 >= sample_row_count) {
+      // At least half the population was observed with zero singletons (e.g. a
+      // filtered 2,048-row reservoir covering a correlated column): trust `d`
+      // over a stale pre-filter single-column NDV lower bound.
+      *is_high_conf_out = true;
+    }
+    const double dn = Dbl(eval_n);
+    const double q = std::min(1.0, dn / rows);
+    const double chao_unseen =
+        (1.0 - q) * (Dbl(f1) * Dbl(f1)) / (2.0 * (Dbl(f2) + 1.0));
+    const double gt_unseen = (Dbl(f1) / dn) * std::max(0.0, rows - dn);
+    const double unseen = std::min(chao_unseen, gt_unseen);
+    return std::clamp(Dbl(d) + unseen, std::clamp(Dbl(d), eff_lo, eff_hi),
+                      eff_hi);
+  }
+  return std::nullopt;
+}
+
+double CombineBackoff(std::vector<double> terms, double cap) {
+  std::ranges::sort(terms, std::greater<>());
+  double estimate = 1.0;
+  double weight = 1.0;
+  for (const double ndv : terms) {
+    estimate *= std::pow(std::max(1.0, ndv), weight);
+    if (!std::isfinite(estimate) || estimate >= cap) {
+      return cap;
+    }
+    weight *= 0.5;
+  }
+  return std::clamp(estimate, 1.0, cap);
+}
+
+// Cardenas / Yao expected distinct tuples when drawing `rows` samples from a
+// uniform domain of size `domain = prod(origin_ndvs)`.
+double CombineIndependentOrigins(std::span<const double> origin_ndvs,
+                                 double rows) {
+  if (origin_ndvs.empty() || rows <= 0.0) {
+    return 0.0;
+  }
+  if (origin_ndvs.size() == 1) {
+    return std::clamp(origin_ndvs[0], 1.0, rows);
+  }
+  double max_g = 1.0;
+  double domain = 1.0;
+  for (const double raw : origin_ndvs) {
+    const double d = std::max(1.0, raw);
+    max_g = std::max(max_g, d);
+    domain = std::min(domain * d, 1e18);
+  }
+  if (domain <= 1.0) {
+    return 1.0;
+  }
+  if (domain >= rows * 1e9) {
+    return rows;
+  }
+  const double est = -domain * std::expm1(rows * std::log1p(-1.0 / domain));
+  if (!std::isfinite(est)) {
+    return rows;
+  }
+  return std::clamp(est, std::min(max_g, rows), rows);
+}
+
+void ClearOriginSamplesInSet(std::vector<ColumnStats>* cols,
+                             std::span<const uint16_t> origins) noexcept {
+  if (cols == nullptr || origins.empty()) {
+    return;
+  }
+  for (ColumnStats& c : *cols) {
+    const uint16_t og = c.OriginGroup();
+    if (og != 0 && std::ranges::find(origins, og) != origins.end()) {
+      c.ClearOriginSample();
+    }
+  }
+}
+}  // namespace
+
 double TableStatistics::EstimateDistinctRows(
     const std::vector<size_t>& columns) const {
   if (row_count_ == 0) {
@@ -11232,14 +11389,6 @@ double TableStatistics::EstimateDistinctRows(
   // caller key order.
   std::ranges::sort(seen);
   std::vector<bool> dropped(seen.size(), false);
-  auto is_active = [&](size_t col) -> bool {
-    for (size_t i = 0; i < seen.size(); ++i) {
-      if (!dropped[i] && seen[i] == col) {
-        return true;
-      }
-    }
-    return false;
-  };
   std::vector<double> counts;
   counts.reserve(seen.size() + out_of_range);
   if (extended_stats_ != nullptr && seen.size() >= 2) {
@@ -11294,52 +11443,91 @@ double TableStatistics::EstimateDistinctRows(
         std::ranges::all_of(dropped, [](bool d) { return d; })) {
       return counts[0];
     }
-    // User-declared kMultiColStats::has_deps take precedence over auto-FDs.
-    for (const ExtendedStatEntry& entry : *extended_stats_) {
-      const auto* mc = std::get_if<MultiColStats>(&entry.payload);
-      if (mc == nullptr || !mc->has_deps) {
-        continue;
-      }
-      for (const MultiColDep& dep : mc->deps) {
-        if (dep.degree < 0.99 || dep.det_mask == 0 ||
-            dep.dep_idx >= entry.cols.size()) {
+    // Collect strong FDs (degree >= 0.99) from user-declared extended stats and
+    // auto-detected FDs, then eliminate redundant keys via Armstrong closure so
+    // transitive cross-join chains (e.g. ss_item_sk -> i_item_sk -> i_category)
+    // collapse cleanly.
+  }
+  if (seen.size() >= 2 &&
+      (extended_stats_ != nullptr || functional_deps_ != nullptr)) {
+    struct FdRule {
+      std::vector<size_t> det;
+      size_t dep{0};
+    };
+    std::vector<FdRule> rules;
+    if (extended_stats_ != nullptr) {
+      for (const ExtendedStatEntry& entry : *extended_stats_) {
+        const auto* mc = std::get_if<MultiColStats>(&entry.payload);
+        if (mc == nullptr || !mc->has_deps) {
           continue;
         }
-        bool all_det = true;
-        for (size_t j = 0; j < entry.cols.size(); ++j) {
-          if ((dep.det_mask & (uint16_t{1} << j)) != 0 &&
-              !is_active(entry.cols[j])) {
-            all_det = false;
-            break;
+        for (const MultiColDep& dep : mc->deps) {
+          if (dep.degree < 0.99 || dep.det_mask == 0 ||
+              dep.dep_idx >= entry.cols.size()) {
+            continue;
           }
-        }
-        if (!all_det) {
-          continue;
-        }
-        const uint16_t dep_c = entry.cols[dep.dep_idx];
-        for (size_t i = 0; i < seen.size(); ++i) {
-          if (!dropped[i] && seen[i] == dep_c) {
-            dropped[i] = true;
-            break;
+          std::vector<size_t> det;
+          for (size_t j = 0; j < entry.cols.size(); ++j) {
+            if ((dep.det_mask & (uint16_t{1} << j)) != 0) {
+              det.push_back(entry.cols[j]);
+            }
+          }
+          const size_t dep_c = entry.cols[dep.dep_idx];
+          if (!det.empty() && std::ranges::find(det, dep_c) == det.end()) {
+            rules.push_back(FdRule{std::move(det), dep_c});
           }
         }
       }
     }
-  }
-  if (functional_deps_ != nullptr && seen.size() >= 2) {
-    for (const auto& fd : *functional_deps_) {
-      if (fd.degree < 0.99 || fd.determinant_cols.empty()) {
-        continue;
-      }
-      if (!std::ranges::all_of(fd.determinant_cols, is_active)) {
-        continue;
-      }
-      for (size_t i = 0; i < seen.size(); ++i) {
-        if (!dropped[i] && seen[i] == fd.dependent_col &&
-            std::ranges::find(fd.determinant_cols, fd.dependent_col) ==
+    if (functional_deps_ != nullptr) {
+      for (const auto& fd : *functional_deps_) {
+        if (fd.degree < 0.99 || fd.determinant_cols.empty() ||
+            std::ranges::find(fd.determinant_cols, fd.dependent_col) !=
                 fd.determinant_cols.end()) {
+          continue;
+        }
+        rules.push_back(FdRule{fd.determinant_cols, fd.dependent_col});
+      }
+    }
+    if (!rules.empty()) {
+      // Deterministic, caller-order-independent order: try dropping higher
+      // column indexes first so symmetric FDs (e.g. `(1, 2) <-> 3` or
+      // `0 <-> 1`) consistently keep the lowest-index determinant set.
+      std::vector<size_t> order(seen.size());
+      for (size_t i = 0; i < seen.size(); ++i) {
+        order[i] = seen.size() - 1 - i;
+      }
+      FlatHashMap<size_t, uint8_t> closure;
+      closure.reserve(seen.size() + rules.size());
+      for (const size_t i : order) {
+        if (dropped[i]) {
+          continue;
+        }
+        closure.clear();
+        for (size_t j = 0; j < seen.size(); ++j) {
+          if (j != i && !dropped[j]) {
+            closure.emplace(seen[j], uint8_t{1});
+          }
+        }
+        bool changed = true;
+        while (changed && !closure.contains(seen[i])) {
+          changed = false;
+          for (const FdRule& r : rules) {
+            if (closure.contains(r.dep)) {
+              continue;
+            }
+            if (std::ranges::all_of(
+                    r.det, [&](size_t d) { return closure.contains(d); })) {
+              closure.emplace(r.dep, uint8_t{1});
+              changed = true;
+              if (r.dep == seen[i]) {
+                break;
+              }
+            }
+          }
+        }
+        if (closure.contains(seen[i])) {
           dropped[i] = true;
-          break;
         }
       }
     }
@@ -11363,120 +11551,146 @@ double TableStatistics::EstimateDistinctRows(
       rem_cols.push_back(seen[i]);
     }
   }
+  auto col_ndv = [&](size_t c) -> double {
+    const auto& s = (*stats_)[c];
+    if (s.Unmeasured()) {
+      return unknown_prior;
+    }
+    return std::clamp(Dbl(s.Distinct()) + (s.NullCount() > 0 ? 1.0 : 0.0), 1.0,
+                      rows);
+  };
   bool used_row_sample = false;
   if (rem_cols.size() >= 2 && row_sample_ != nullptr &&
       !row_sample_->rows.empty()) {
-    const size_t ncols = stats_->size();
-    bool eligible = true;
+    double lo_bound = 1.0;
+    double prod_bound = 1.0;
+    std::vector<uint8_t> collations;
+    collations.reserve(rem_cols.size());
     for (const size_t c : rem_cols) {
-      if (row_sample_->IsColumnElided(c)) {
-        eligible = false;
-        break;
+      const auto& s = (*stats_)[c];
+      const double c_ndv = col_ndv(c);
+      if (!s.Unmeasured()) {
+        lo_bound = std::max(lo_bound, c_ndv);
       }
+      prod_bound = std::min(rows, prod_bound * c_ndv);
+      collations.push_back(s.CollationId());
     }
-    if (eligible) {
-      const bool any_cell_trunc = row_sample_->HasAnyCellTruncated();
-      FlatHashMap<uint64_t, uint32_t> tuple_freq;
-      tuple_freq.reserve(std::min<size_t>(row_sample_->rows.size(), 4096));
-      size_t eval_n = 0;
-      size_t skipped_trunc = 0;
-      for (size_t ri = 0; ri < row_sample_->rows.size(); ++ri) {
-        const Row& r = row_sample_->rows[ri];
-        if (r.Count() < ncols) {
-          eligible = false;
-          break;
-        }
-        bool row_trunc = false;
-        if (any_cell_trunc) {
-          for (const size_t c : rem_cols) {
-            if (row_sample_->IsCellTruncated(ri, c, ncols)) {
-              row_trunc = true;
-              break;
-            }
-          }
-        }
-        if (row_trunc) {
-          ++skipped_trunc;
-          continue;
-        }
-        uint64_t h = kMultiColTupleHashSeed;
-        for (const size_t c : rem_cols) {
-          h = HashCombine64(h,
-                            StatsHashValueV9(r[c], (*stats_)[c].CollationId(),
-                                             kMultiColTupleHashSeed));
-        }
-        ++tuple_freq[SplitMix64Finalizer(h)];
-        ++eval_n;
-      }
-      if (eligible && eval_n > 0) {
-        double lo_bound = 1.0;
-        double prod_bound = 1.0;
-        for (const size_t c : rem_cols) {
-          const auto& s = (*stats_)[c];
-          const double c_ndv =
-              s.Unmeasured() ? unknown_prior
-                             : std::clamp(Dbl(s.Distinct()) +
-                                              (s.NullCount() > 0 ? 1.0 : 0.0),
-                                          1.0, rows);
-          if (!s.Unmeasured()) {
-            lo_bound = std::max(lo_bound, c_ndv);
-          }
-          prod_bound = std::min(rows, prod_bound * c_ndv);
-        }
-        const double hi_bound = std::clamp(prod_bound, lo_bound, rows);
-        const size_t d = tuple_freq.size();
-        if (eval_n == row_count_ && !is_sampled_ && skipped_trunc == 0) {
-          counts.push_back(std::clamp(Dbl(d), lo_bound, hi_bound));
-          used_row_sample = true;
-        } else if (eval_n >= 32 && eval_n * 2 >= row_sample_->rows.size()) {
-          size_t f1 = 0;
-          size_t f2 = 0;
-          for (const auto& [k, cnt] : tuple_freq) {
-            (void)k;
-            if (cnt == 1) {
-              ++f1;
-            } else if (cnt == 2) {
-              ++f2;
-            }
-          }
-          const double dn = Dbl(eval_n);
-          const double q = std::min(1.0, dn / rows);
-          const double chao_unseen =
-              (1.0 - q) * (Dbl(f1) * Dbl(f1)) / (2.0 * (Dbl(f2) + 1.0));
-          const double gt_unseen = (Dbl(f1) / dn) * std::max(0.0, rows - dn);
-          const double unseen = std::min(chao_unseen, gt_unseen);
-          const double est =
-              std::clamp(Dbl(d) + unseen, std::max(Dbl(d), lo_bound), hi_bound);
-          counts.push_back(est);
-          used_row_sample = true;
-        }
-      }
+    const double hi_bound = std::clamp(prod_bound, lo_bound, rows);
+    if (const auto est = EstimateTupleNdvFromSample(
+            *row_sample_, row_count_, stats_->size(), is_sampled_, rem_cols,
+            collations, lo_bound, hi_bound)) {
+      counts.push_back(*est);
+      used_row_sample = true;
     }
   }
   if (!used_row_sample) {
-    for (const size_t c : rem_cols) {
-      const auto& s = (*stats_)[c];
-      if (s.Unmeasured()) {
-        counts.push_back(unknown_prior);
-        continue;
+    const bool has_origin = std::ranges::any_of(
+        rem_cols, [&](size_t c) { return (*stats_)[c].OriginGroup() != 0; });
+    if (!has_origin) {
+      for (const size_t c : rem_cols) {
+        counts.push_back(col_ndv(c));
       }
-      const double ndv = Dbl(s.Distinct()) + (s.NullCount() > 0 ? 1.0 : 0.0);
-      counts.push_back(std::clamp(ndv, 1.0, rows));
+    } else {
+      struct OriginBucket {
+        uint16_t group{0};
+        std::vector<size_t> cols;
+      };
+      std::vector<OriginBucket> buckets;
+      for (const size_t c : rem_cols) {
+        const uint16_t g = (*stats_)[c].OriginGroup();
+        if (g == 0) {
+          counts.push_back(col_ndv(c));
+          continue;
+        }
+        auto it = std::ranges::find(buckets, g, &OriginBucket::group);
+        if (it == buckets.end()) {
+          buckets.push_back(OriginBucket{g, {c}});
+        } else {
+          it->cols.push_back(c);
+        }
+      }
+      std::ranges::sort(buckets, {}, &OriginBucket::group);
+      std::vector<double> origin_ndvs;
+      origin_ndvs.reserve(buckets.size());
+      for (const OriginBucket& b : buckets) {
+        double g_lo = 1.0;
+        double g_prod = 1.0;
+        std::vector<double> g_counts;
+        g_counts.reserve(b.cols.size());
+        const OriginTableSample* shared_os =
+            (*stats_)[b.cols.front()].OriginSample().get();
+        bool same_sample = shared_os != nullptr &&
+                           shared_os->row_sample != nullptr &&
+                           !shared_os->row_sample->rows.empty() &&
+                           shared_os->row_count > 0 && shared_os->col_count > 0;
+        bool any_padded = false;
+        for (const size_t c : b.cols) {
+          const auto& s = (*stats_)[c];
+          const double ndv = col_ndv(c);
+          g_counts.push_back(ndv);
+          if (!s.Unmeasured()) {
+            g_lo = std::max(g_lo, ndv);
+          }
+          g_prod = std::min(rows, g_prod * ndv);
+          if (same_sample && (s.OriginSample().get() != shared_os ||
+                              s.OriginColumn() >= shared_os->col_count)) {
+            same_sample = false;
+          }
+          any_padded = any_padded || s.OriginNullPadded();
+        }
+        const bool high_cov_sample =
+            same_sample && !shared_os->is_sampled &&
+            (shared_os->row_sample->rows.size() == shared_os->row_count ||
+             (shared_os->row_sample->rows.size() >= 32 &&
+              shared_os->row_sample->rows.size() * 2 >= shared_os->row_count));
+        std::optional<double> g_est;
+        if (same_sample && (b.cols.size() >= 2 || high_cov_sample)) {
+          std::vector<size_t> s_cols;
+          std::vector<uint8_t> s_colls;
+          s_cols.reserve(b.cols.size());
+          s_colls.reserve(b.cols.size());
+          for (const size_t c : b.cols) {
+            s_cols.push_back((*stats_)[c].OriginColumn());
+            s_colls.push_back((*stats_)[c].CollationId());
+          }
+          bool is_high_conf = false;
+          if (const auto raw = EstimateTupleNdvFromSample(
+                  *shared_os->row_sample, shared_os->row_count,
+                  shared_os->col_count, shared_os->is_sampled, s_cols, s_colls,
+                  1.0, Dbl(shared_os->row_count), &is_high_conf)) {
+            if (b.cols.size() >= 2 || is_high_conf) {
+              double est = *raw;
+              const size_t target_pop =
+                  (shared_os->effective_rows > 0 &&
+                   shared_os->effective_rows < shared_os->row_count)
+                      ? std::min(shared_os->effective_rows, row_count_)
+                      : row_count_;
+              if (target_pop < shared_os->row_count) {
+                est = Dbl(ScaleDistinctYao(
+                    SafeRoundToSize(est), shared_os->row_count, target_pop,
+                    Dbl(target_pop) / Dbl(shared_os->row_count)));
+              }
+              if (any_padded) {
+                est += 1.0;
+              }
+              const double hi = std::max(1.0, std::min(rows, g_prod));
+              const double lo = is_high_conf ? 1.0 : std::min(g_lo, hi);
+              g_est = std::clamp(est, lo, hi);
+            }
+          }
+        }
+        origin_ndvs.push_back(
+            g_est.value_or(CombineBackoff(std::move(g_counts), rows)));
+      }
+      if (!origin_ndvs.empty()) {
+        counts.push_back(CombineIndependentOrigins(origin_ndvs, rows));
+      }
     }
   }
   for (size_t i = 0; i < out_of_range; ++i) {
     counts.push_back(unknown_prior);
   }
-  std::ranges::sort(counts, std::greater<>());
-  double estimate = 1.0, weight = 1.0;
-  for (double ndv : counts) {
-    estimate *= std::pow(ndv, weight);
-    if (estimate >= rows) {
-      return rows;
-    }
-    weight *= 0.5;
-  }
-  return estimate;
+  return CombineBackoff(std::move(counts), rows);
 }
 
 std::optional<std::string> TableStatistics::CanonicalizeExpressionKey(
@@ -18099,10 +18313,19 @@ double TableStatistics::EstimateCount(int column_index, const Value& from,
 TableStatistics TableStatistics::TransformBy(int column_index,
                                              const Value& from,
                                              const Value& to) const {
-  return ScaleToRows(ScaleCount(
+  TableStatistics res = ScaleToRows(ScaleCount(
       row_count_, row_count_ == 0 ? 0
                                   : EstimateCount(column_index, from, to) /
                                         Dbl(row_count_)));
+  if (column_index >= 0 && static_cast<size_t>(column_index) < stats_->size()) {
+    const uint16_t og =
+        (*stats_)[static_cast<size_t>(column_index)].OriginGroup();
+    if (og != 0) {
+      const std::array<uint16_t, 1> touched{og};
+      ClearOriginSamplesInSet(&res.MutableColumns(), touched);
+    }
+  }
+  return res;
 }
 
 namespace {
@@ -18702,6 +18925,28 @@ TableStatistics TableStatistics::Filter(const Schema& schema,
       result.row_sample_.reset();
     }
   }
+  if (result.row_sample_ == nullptr && predicate != nullptr) {
+    std::vector<uint16_t> touched_origins;
+    auto mark_origin = [&](uint16_t og) {
+      if (og != 0 &&
+          std::ranges::find(touched_origins, og) == touched_origins.end()) {
+        touched_origins.push_back(og);
+      }
+    };
+    for (size_t i = 0; i < stats_->size(); ++i) {
+      if (dcs[i].has_constraint || dcs[i].eq.has_value() ||
+          ncs[i] != NullConstraint::kNone) {
+        mark_origin((*stats_)[i].OriginGroup());
+      }
+    }
+    for (const ColumnName& cn : predicate->TouchedColumns()) {
+      const int off = ResolveStatsColumn(*this, schema, cn);
+      if (off >= 0 && static_cast<size_t>(off) < stats_->size()) {
+        mark_origin((*stats_)[static_cast<size_t>(off)].OriginGroup());
+      }
+    }
+    ClearOriginSamplesInSet(&mutable_cols, touched_origins);
+  }
   result.extended_stats_.reset();
   if (extended_stats_ != nullptr && !contradiction && result.row_count_ > 0 &&
       row_count_ > 0) {
@@ -18783,6 +19028,10 @@ TableStatistics TableStatistics::ScaleCardinality(size_t rows,
     scaled.is_unsigned_ = s.is_unsigned_;
     scaled.is_json_ = s.is_json_;
     scaled.is_bool_ = s.is_bool_;
+    scaled.origin_group_ = s.origin_group_;
+    scaled.origin_col_ = s.origin_col_;
+    scaled.origin_null_padded_ = s.origin_null_padded_;
+    scaled.origin_sample_ = s.origin_sample_;
     scaled.non_null_count_ = ScaleCount(s.non_null_count_, mult);
     scaled.null_count_ = ScaleCount(s.null_count_, mult);
     scaled.nan_count_ =
@@ -18844,15 +19093,90 @@ TableStatistics TableStatistics::ScaleCardinality(size_t rows,
   return result;
 }
 
+void TableStatistics::AssignDisjointOrigins(const TableStatistics& left,
+                                            std::vector<ColumnStats>* lcols,
+                                            bool left_null_padded,
+                                            const TableStatistics& right,
+                                            std::vector<ColumnStats>* rcols,
+                                            bool right_null_padded) {
+  uint16_t next_id = 1;
+  auto assign_side = [&](const TableStatistics& src,
+                         std::vector<ColumnStats>* cols, bool null_padded) {
+    if (cols == nullptr || cols->empty()) {
+      return;
+    }
+    const bool any_nonzero = std::ranges::any_of(
+        *cols, [](const ColumnStats& c) { return c.OriginGroup() != 0; });
+    FlatHashMap<uint16_t, uint16_t> remap;
+    remap.reserve(std::min<size_t>(cols->size(), 16));
+    std::shared_ptr<const OriginTableSample> base_sample;
+    if (!any_nonzero && src.row_sample_ != nullptr &&
+        !src.row_sample_->rows.empty() && src.row_count_ > 0 &&
+        src.stats_ != nullptr && !src.stats_->empty()) {
+      base_sample = std::make_shared<OriginTableSample>(OriginTableSample{
+          .row_sample = src.row_sample_,
+          .row_count = src.row_count_,
+          .col_count = src.stats_->size(),
+          .effective_rows = src.row_count_,
+          .is_sampled = src.is_sampled_,
+      });
+    }
+    for (size_t i = 0; i < cols->size(); ++i) {
+      ColumnStats& c = (*cols)[i];
+      const uint16_t old_g = c.OriginGroup();
+      if (old_g == 0 && any_nonzero) {
+        // Leave synthesized/unknown columns on an already-joined side in group
+        // 0 so EstimateDistinctRows combines them conservatively via backoff.
+        c.SetOrigin(0, 0, nullptr, false);
+        continue;
+      }
+      auto [it, ins] = remap.emplace(old_g, uint16_t{0});
+      if (ins && next_id < std::numeric_limits<uint16_t>::max()) {
+        it->second = next_id++;
+      }
+      if (it->second == 0) {
+        c.SetOrigin(0, 0, nullptr, false);
+        continue;
+      }
+      if (old_g == 0) {
+        const bool attach = base_sample != nullptr && i < src.Columns() &&
+                            i <= std::numeric_limits<uint16_t>::max();
+        c.SetOrigin(it->second, attach ? static_cast<uint16_t>(i) : uint16_t{0},
+                    attach ? base_sample : nullptr, null_padded);
+      } else {
+        c.SetOrigin(it->second, c.OriginColumn(), c.OriginSample(),
+                    c.OriginNullPadded() || null_padded);
+      }
+    }
+  };
+  assign_side(left, lcols, left_null_padded);
+  assign_side(right, rcols, right_null_padded);
+}
+
 void TableStatistics::Concat(const TableStatistics& rhs) {
-  if (stats_->empty()) {
+  const bool was_empty = stats_->empty();
+  if (was_empty) {
     row_count_ = rhs.row_count_;
     is_measured_ = rhs.is_measured_;
   } else {
     is_measured_ = is_measured_ && rhs.is_measured_;
   }
   auto& cols = MutableColumns();
-  cols.insert(cols.end(), rhs.stats_->begin(), rhs.stats_->end());
+  if (was_empty) {
+    cols.insert(cols.end(), rhs.stats_->begin(), rhs.stats_->end());
+  } else {
+    std::vector<ColumnStats> lcols = cols;
+    std::vector<ColumnStats> rcols = *rhs.stats_;
+    AssignDisjointOrigins(*this, &lcols, false, rhs, &rcols, false);
+    const size_t total = lcols.size() + rcols.size();
+    std::vector<ColumnStats> merged;
+    merged.reserve(total);
+    merged.insert(merged.end(), std::make_move_iterator(lcols.begin()),
+                  std::make_move_iterator(lcols.end()));
+    merged.insert(merged.end(), std::make_move_iterator(rcols.begin()),
+                  std::make_move_iterator(rcols.end()));
+    cols = std::move(merged);
+  }
   for (ColumnStats& c : cols) {
     c.synopsis_flags_ = 0;
   }
