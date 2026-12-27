@@ -342,6 +342,33 @@ TEST_F(SqlRelationalEvalCoverageTest,
                             "SELECT o.id, l.id FROM ej_ovf o JOIN ej_l l "
                             "ON o.grp = l.grp AND o.k - 52 = l.k"),
                std::runtime_error);
+
+  // 5. Derived UINT64 expression (IF(id < 0, NULL, id)) preserves unsigned
+  // schema metadata so mixed INT64 = UINT64 - 1 is never rewritten to signed
+  // SAFE_SUBTRACT (regression for GoogleSQL compliance join_queries.test).
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE ej_u64 AS "
+         "SELECT CAST(9223372036854775807 AS INT64) AS primary_key, "
+         "       CAST(9223372036854775808 AS UINT64) AS id "
+         "UNION ALL SELECT 0, 9223372036854775807 "
+         "UNION ALL SELECT -1, 0");
+  auto u64_rows = RunSql(
+      engine_.get(), context_.get(),
+      "SELECT T1.primary_key, T2.id FROM ej_u64 AS T1 "
+      "FULL OUTER JOIN (SELECT IF(id < 0, NULL, id) AS id FROM ej_u64) AS T2 "
+      "ON T1.primary_key = T2.id - 1 "
+      "ORDER BY T1.primary_key NULLS LAST, T2.id NULLS LAST");
+  ASSERT_EQ(u64_rows.size(), 4U);
+  EXPECT_EQ(u64_rows[0][0].value.int_value, -1);
+  EXPECT_EQ(u64_rows[0][1].value.int_value, 0);
+  EXPECT_TRUE(u64_rows[0][1].IsUnsigned());
+  EXPECT_EQ(u64_rows[1][0].value.int_value, 0);
+  EXPECT_TRUE(u64_rows[1][1].IsNull());
+  EXPECT_EQ(u64_rows[2][0].value.int_value, 9223372036854775807LL);
+  EXPECT_EQ(static_cast<uint64_t>(u64_rows[2][1].value.int_value),
+            9223372036854775808ULL);
+  EXPECT_TRUE(u64_rows[3][0].IsNull());
+  EXPECT_EQ(u64_rows[3][1].value.int_value, 9223372036854775807LL);
 }
 
 }  // namespace tinylamb

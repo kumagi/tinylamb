@@ -1391,6 +1391,89 @@ ProjectionPlan::ProjectionPlan(Plan src,
                      std::vector<NamedExpression>(project_columns.begin(),
                                                   project_columns.end())) {}
 
+bool ExprProducesUnsigned(const Expression& e, const Schema& orig,
+                          int depth = 0) {
+  if (!e || depth > 16) return false;
+  switch (e->Type()) {
+    case TypeTag::kColumnValue: {
+      const int off = orig.Offset(e->AsColumnValue().GetColumnName());
+      return off >= 0 && orig.GetColumn(static_cast<size_t>(off)).IsUnsigned();
+    }
+    case TypeTag::kConstantValue: {
+      const Value& v = e->AsConstantValue().GetValue();
+      return v.type == ValueType::kInt64 && v.IsUnsigned();
+    }
+    case TypeTag::kCastExp: {
+      const std::string t =
+          AsciiToUpper(e->AsCastExpression().TargetTypeName());
+      return t == "UINT8" || t == "UINT16" || t == "UINT32" || t == "UINT64";
+    }
+    case TypeTag::kCaseExp: {
+      const auto& ce = e->AsCaseExpression();
+      for (const auto& [cond, result] : ce.when_clauses_) {
+        (void)cond;
+        if (ExprProducesUnsigned(result, orig, depth + 1)) return true;
+      }
+      return ce.else_clause_ &&
+             ExprProducesUnsigned(ce.else_clause_, orig, depth + 1);
+    }
+    case TypeTag::kFunctionCallExp: {
+      const auto& fn = e->AsFunctionCallExpression();
+      const auto& args = fn.Args();
+      switch (fn.FuncId()) {
+        case ScalarFunctionId::kBitCastToUint64:
+          return true;
+        case ScalarFunctionId::kIf:
+          return (args.size() > 1 &&
+                  ExprProducesUnsigned(args[1], orig, depth + 1)) ||
+                 (args.size() > 2 &&
+                  ExprProducesUnsigned(args[2], orig, depth + 1));
+        case ScalarFunctionId::kNullif:
+        case ScalarFunctionId::kIferror:
+        case ScalarFunctionId::kNulliferror:
+        case ScalarFunctionId::kAbs:
+        case ScalarFunctionId::kSafeNegate:
+          return !args.empty() &&
+                 ExprProducesUnsigned(args[0], orig, depth + 1);
+        case ScalarFunctionId::kCoalesce:
+        case ScalarFunctionId::kIfnull:
+        case ScalarFunctionId::kGreatest:
+        case ScalarFunctionId::kLeast:
+        case ScalarFunctionId::kDiv:
+        case ScalarFunctionId::kMod:
+        case ScalarFunctionId::kSafeAdd:
+        case ScalarFunctionId::kSafeSubtract:
+        case ScalarFunctionId::kSafeMultiply:
+        case ScalarFunctionId::kInternalBitAnd:
+        case ScalarFunctionId::kInternalBitOr:
+        case ScalarFunctionId::kInternalBitXor:
+        case ScalarFunctionId::kInternalShiftLeft:
+        case ScalarFunctionId::kInternalShiftRight:
+          return std::ranges::any_of(args, [&](const Expression& a) {
+            return ExprProducesUnsigned(a, orig, depth + 1);
+          });
+        default:
+          return false;
+      }
+    }
+    case TypeTag::kBinaryExp: {
+      const auto& b = e->AsBinaryExpression();
+      switch (b.Op()) {
+        case BinaryOperation::kAdd:
+        case BinaryOperation::kSubtract:
+        case BinaryOperation::kMultiply:
+        case BinaryOperation::kModulo:
+          return ExprProducesUnsigned(b.Left(), orig, depth + 1) &&
+                 ExprProducesUnsigned(b.Right(), orig, depth + 1);
+        default:
+          return false;
+      }
+    }
+    default:
+      return false;
+  }
+}
+
 Schema ProjectionPlan::CalcSchema() const {
   const Schema& orig = src_->GetSchema();
   std::vector<Column> cols;
@@ -1408,7 +1491,11 @@ Schema ProjectionPlan::CalcSchema() const {
     if (off >= 0) {
       out = orig.GetColumn(static_cast<size_t>(off)).Projected(out.Name());
     } else if (e) {
-      out.SetType(StaticResultValueType(e, orig));
+      const ValueType vt = StaticResultValueType(e, orig);
+      out.SetType(vt);
+      if (vt == ValueType::kInt64 && ExprProducesUnsigned(e, orig)) {
+        out.SetUnsigned(true);
+      }
       if (const Collation coll = CollationOfExpression(e, orig);
           coll != Collation::kNone) {
         out.SetCollation(static_cast<uint8_t>(coll));
