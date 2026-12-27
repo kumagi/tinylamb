@@ -120,6 +120,153 @@ uint64_t HashGroupKeyForPartition(const Row& key) noexcept {
   }
 }
 
+[[nodiscard]] bool IsSupportedCompactTileEncoding(
+    const TileColumnView& col) noexcept {
+  if (col.is_heterogeneous) {
+    return false;
+  }
+  switch (col.encoding) {
+    case TileEncoding::kFlat:
+      return col.phys_rows == 0 || col.data != nullptr;
+    case TileEncoding::kConst:
+      return col.const_is_null || col.phys_rows == 0 || col.data != nullptr;
+    case TileEncoding::kDict:
+      return col.meta.dict.values != nullptr && col.meta.dict.dict_size > 0 &&
+             (col.meta.dict.code_bytes == 1 || col.meta.dict.code_bytes == 2 ||
+              col.meta.dict.code_bytes == 4) &&
+             (col.phys_rows == 0 || col.data != nullptr);
+    case TileEncoding::kRle:
+      return col.data != nullptr && col.meta.rle.run_ends != nullptr &&
+             col.meta.rle.run_count > 0;
+    default:
+      return false;
+  }
+}
+
+[[nodiscard]] inline bool ResolveCompactTileSlot(const TileColumnView& col,
+                                                 uint32_t phys_row,
+                                                 const void** values_out,
+                                                 uint32_t* idx_out) noexcept {
+  switch (col.encoding) {
+    case TileEncoding::kFlat:
+      *values_out = col.data;
+      *idx_out = phys_row;
+      return true;
+    case TileEncoding::kConst:
+      *values_out = col.data;
+      *idx_out = 0;
+      return true;
+    case TileEncoding::kDict: {
+      const uint32_t code = col.DictCodeAt(phys_row);
+      if (code >= col.meta.dict.dict_size) {
+        return false;
+      }
+      *values_out = col.meta.dict.values;
+      *idx_out = code;
+      return true;
+    }
+    case TileEncoding::kRle: {
+      const uint32_t run = col.RleRunIndex(phys_row);
+      if (run >= col.meta.rle.run_count) {
+        return false;
+      }
+      *values_out = col.data;
+      *idx_out = run;
+      return true;
+    }
+    default:
+      return false;
+  }
+}
+
+RecursivePartitioner::TileHashFn MakePackedTilePartitionHash(size_t gcnt) {
+  return [gcnt](const TileView& tile, uint64_t* out_hashes) {
+    constexpr uint64_t kSeed = 0x9e3779b97f4a7c15ULL;
+    const uint32_t n = tile.Size();
+    std::fill_n(out_hashes, n, kSeed);
+    const size_t cols = std::min(gcnt, tile.ColumnCount());
+    const bool has_sel = tile.HasSelection();
+    const uint32_t* sel = tile.SelectionData();
+    for (size_t k = 0; k < cols; ++k) {
+      const TileColumnView& col = tile.Col(k);
+      const bool all_null =
+          (col.encoding == TileEncoding::kConst && col.const_is_null) ||
+          col.null_count == col.phys_rows;
+      if (all_null) {
+        for (uint32_t r = 0; r < n; ++r) {
+          out_hashes[r] = HashCombine64(out_hashes[r], kSeed);
+        }
+        continue;
+      }
+      const VT vt = col.logical_type;
+      const bool supported = IsSupportedCompactTileEncoding(col);
+      const bool fast_int =
+          supported &&
+          (vt == VT::kInt64 || vt == VT::kDate || vt == VT::kTime) &&
+          col.phys_type.kind == PhysTypeKind::kI64;
+      const bool fast_dbl = supported && vt == VT::kDouble &&
+                            col.phys_type.kind == PhysTypeKind::kF64;
+      const bool fast_str = supported && vt == VT::kVarChar &&
+                            col.phys_type.kind == PhysTypeKind::kSlice16 &&
+                            !col.is_json && col.collation == Collation::kNone &&
+                            !col.has_mixed_collation;
+      if (col.encoding == TileEncoding::kConst &&
+          (fast_int || fast_dbl || fast_str)) {
+        uint64_t ch = kSeed;
+        if (fast_int) {
+          ch = HashInt64(
+              static_cast<uint64_t>(*static_cast<const int64_t*>(col.data)));
+        } else if (fast_dbl) {
+          ch = HashInt64(static_cast<uint64_t>(CanonicalDoubleBitsForHash(
+              *static_cast<const double*>(col.data))));
+        } else {
+          ch = HashBytes64(static_cast<const StringSlice*>(col.data)->View());
+        }
+        for (uint32_t r = 0; r < n; ++r) {
+          out_hashes[r] = HashCombine64(out_hashes[r], ch);
+        }
+        continue;
+      }
+      if (fast_int || fast_dbl || fast_str) {
+        const bool has_nulls = (col.null_count > 0);
+        for (uint32_t r = 0; r < n; ++r) {
+          if (has_nulls && tile.IsNull(k, r)) {
+            out_hashes[r] = HashCombine64(out_hashes[r], kSeed);
+            continue;
+          }
+          const uint32_t pr = has_sel ? sel[r] : r;
+          const void* vals = nullptr;
+          uint32_t idx = 0;
+          if (!ResolveCompactTileSlot(col, pr, &vals, &idx)) {
+            out_hashes[r] = HashCombine64(
+                out_hashes[r], HashPackedKeyValue(tile.ValueAt(k, r)));
+            continue;
+          }
+          uint64_t ch = kSeed;
+          if (fast_int) {
+            ch = HashInt64(
+                static_cast<uint64_t>(static_cast<const int64_t*>(vals)[idx]));
+          } else if (fast_dbl) {
+            ch = HashInt64(static_cast<uint64_t>(CanonicalDoubleBitsForHash(
+                static_cast<const double*>(vals)[idx])));
+          } else {
+            ch = HashBytes64(static_cast<const StringSlice*>(vals)[idx].View());
+          }
+          out_hashes[r] = HashCombine64(out_hashes[r], ch);
+        }
+      } else {
+        for (uint32_t r = 0; r < n; ++r) {
+          out_hashes[r] = HashCombine64(out_hashes[r],
+                                        HashPackedKeyValue(tile.ValueAt(k, r)));
+        }
+      }
+    }
+    for (uint32_t r = 0; r < n; ++r) {
+      out_hashes[r] = SplitMix64Finalizer(out_hashes[r]);
+    }
+  };
+}
+
 RecursivePartitioner::RowHashFn MakePackedPartitionHash(size_t gcnt) {
   return [gcnt](const Row& packed) -> uint64_t {
     uint64_t h = 0x9e3779b97f4a7c15ULL;
@@ -9964,7 +10111,7 @@ class CompactLeafMergerImpl final : public CompactLeafMerger {
           (col.encoding == TileEncoding::kConst && tile.IsNull(k, 0)) ||
           col.null_count == n;
       if (all_null) continue;
-      if (col.encoding != TileEncoding::kFlat || col.is_heterogeneous) {
+      if (!IsSupportedCompactTileEncoding(col)) {
         *fallback = true;
         return Status::kSuccess;
       }
@@ -9992,7 +10139,7 @@ class CompactLeafMergerImpl final : public CompactLeafMerger {
     for (size_t i = 0; i < nphys; ++i) {
       if (phys_aggs_[i] == nullptr) continue;
       const TileColumnView& bc = tile.Col(ng + i);
-      if (bc.encoding != TileEncoding::kFlat || bc.is_heterogeneous ||
+      if (!IsSupportedCompactTileEncoding(bc) ||
           bc.logical_type != VT::kVarChar ||
           bc.phys_type.kind != PhysTypeKind::kSlice16 || bc.null_count > 0) {
         *fallback = true;
@@ -10002,6 +10149,27 @@ class CompactLeafMergerImpl final : public CompactLeafMerger {
 
     const size_t group_cost =
         SaturatingAddBytes(state_.GroupCostBytes(), sum_storage_bytes_);
+    const size_t sum_slots_per_group = sum_storage_bytes_ / kSumStorageBytes;
+    auto trim_unused_sums = [&]() noexcept -> bool {
+      if (sum_slots_per_group == 0) return false;
+      const size_t actual = state_.sums.size() + state_.wide_numerics.size();
+      if (charged_sum_slots_ <= actual) return false;
+      size_t release_bytes = std::min(
+          mem_bytes_, (charged_sum_slots_ - actual) * kSumStorageBytes);
+      if (grant_cache != nullptr) {
+        release_bytes = std::min(release_bytes, grant_cache->HeldBytes());
+      }
+      const size_t released_slots = release_bytes / kSumStorageBytes;
+      if (released_slots == 0) return false;
+      const size_t exact_bytes = released_slots * kSumStorageBytes;
+      charged_sum_slots_ -= released_slots;
+      mem_bytes_ -= exact_bytes;
+      if (grant_cache != nullptr) {
+        grant_cache->Release(exact_bytes);
+        grant_cache->FlushUnusedCache();
+      }
+      return true;
+    };
     std::array<int64_t, CS::kMaxCompactKeys> kvals{};
     std::array<std::string_view, CS::kMaxCompactKeys> kstrs{};
     for (uint32_t r = 0; r < n; ++r) {
@@ -10016,10 +10184,16 @@ class CompactLeafMergerImpl final : public CompactLeafMerger {
           kstrs[k] = {};
           continue;
         }
+        const void* vals = nullptr;
+        uint32_t idx = 0;
+        if (!ResolveCompactTileSlot(col, r, &vals, &idx)) {
+          return StatusError(SC::kCorrupt,
+                             "corrupt encoded key index in compact leaf tile");
+        }
         const VT vt = state_.key_types[k];
         if (vt == VT::kVarChar) {
-          const auto* slices = static_cast<const StringSlice*>(col.data);
-          const std::string_view sv = slices[r].View();
+          const auto* slices = static_cast<const StringSlice*>(vals);
+          const std::string_view sv = slices[idx].View();
           if (sv.size() > CS::kMaxArenaStrLen) {
             *fallback = true;
             return Status::kSuccess;
@@ -10033,12 +10207,12 @@ class CompactLeafMergerImpl final : public CompactLeafMerger {
             extra_str_bytes = SaturatingAddBytes(extra_str_bytes, sv.size());
           }
         } else if (vt == VT::kDouble) {
-          const auto* f64 = static_cast<const double*>(col.data);
-          kvals[k] = CS::CanonicalDoubleKeyBits(f64[r]);
+          const auto* f64 = static_cast<const double*>(vals);
+          kvals[k] = CS::CanonicalDoubleKeyBits(f64[idx]);
           kstrs[k] = {};
         } else {
-          const auto* i64 = static_cast<const int64_t*>(col.data);
-          kvals[k] = i64[r];
+          const auto* i64 = static_cast<const int64_t*>(vals);
+          kvals[k] = i64[idx];
           kstrs[k] = {};
         }
       }
@@ -10055,10 +10229,21 @@ class CompactLeafMergerImpl final : public CompactLeafMerger {
         const size_t delta =
             SaturatingAddBytes(SaturatingAddBytes(group_cost, extra_str_bytes),
                                state_.NextRehashDeltaBytes());
-        if (!PipelineGroupTable::FitsGroupIds(state_.Size(), 1) ||
-            (budget_bytes_ > 0 &&
-             WillAddExceed(mem_bytes_, delta, budget_bytes_)) ||
-            (grant_cache != nullptr && !grant_cache->Reserve(delta))) {
+        if (!PipelineGroupTable::FitsGroupIds(state_.Size(), 1)) {
+          *fallback = true;
+          return Status::kSuccess;
+        }
+        bool fits = budget_bytes_ == 0 ||
+                    !WillAddExceed(mem_bytes_, delta, budget_bytes_);
+        bool reserved =
+            fits && (grant_cache == nullptr || grant_cache->Reserve(delta));
+        if (!reserved && trim_unused_sums()) {
+          fits = budget_bytes_ == 0 ||
+                 !WillAddExceed(mem_bytes_, delta, budget_bytes_);
+          reserved =
+              fits && (grant_cache == nullptr || grant_cache->Reserve(delta));
+        }
+        if (!reserved) {
           *fallback = true;
           return Status::kSuccess;
         }
@@ -10073,20 +10258,41 @@ class CompactLeafMergerImpl final : public CompactLeafMerger {
             });
         RETURN_IF_FAIL(ins_st);
         mem_bytes_ = SaturatingAddBytes(mem_bytes_, delta);
+        charged_sum_slots_ += sum_slots_per_group;
       }
 
       uint8_t* dst_rec = state_.GroupPtr(gid);
       for (size_t i = 0; i < nphys; ++i) {
         const AggregateExpression* agg = phys_aggs_[i];
         if (agg == nullptr) continue;
-        const auto* slices =
-            static_cast<const StringSlice*>(tile.Col(ng + i).data);
-        std::string_view sv = slices[r].View();
+        const TileColumnView& bc = tile.Col(ng + i);
+        const void* vals = nullptr;
+        uint32_t idx = 0;
+        if (!ResolveCompactTileSlot(bc, r, &vals, &idx)) {
+          return StatusError(SC::kCorrupt,
+                             "corrupt encoded blob index in compact leaf tile");
+        }
+        const auto* slices = static_cast<const StringSlice*>(vals);
+        std::string_view sv = slices[idx].View();
         RETURN_IF_FAIL(
             MergePartialBlob(agg, dst_rec, state_.state_layout.fields[i], &sv));
         if (!sv.empty()) {
           return StatusError(SC::kCorrupt,
                              "trailing bytes in compact partial blob");
+        }
+      }
+      if (sum_slots_per_group > 0) {
+        const size_t actual = state_.sums.size() + state_.wide_numerics.size();
+        if (actual > charged_sum_slots_) {
+          const size_t extra = (actual - charged_sum_slots_) * kSumStorageBytes;
+          if ((budget_bytes_ > 0 &&
+               WillAddExceed(mem_bytes_, extra, budget_bytes_)) ||
+              (grant_cache != nullptr && !grant_cache->Reserve(extra))) {
+            *fallback = true;
+            return Status::kSuccess;
+          }
+          mem_bytes_ = SaturatingAddBytes(mem_bytes_, extra);
+          charged_sum_slots_ = actual;
         }
       }
     }
@@ -10125,6 +10331,7 @@ class CompactLeafMergerImpl final : public CompactLeafMerger {
   void Reset() noexcept override {
     state_.Reset();
     mem_bytes_ = 0;
+    charged_sum_slots_ = 0;
   }
 
  private:
@@ -10305,6 +10512,7 @@ class CompactLeafMergerImpl final : public CompactLeafMerger {
   size_t sum_storage_bytes_{0};
   size_t budget_bytes_{0};
   size_t mem_bytes_{0};
+  size_t charged_sum_slots_{0};
 };
 
 std::unique_ptr<CompactLeafMerger> CompactLeafAccess::TryMake(
@@ -12110,8 +12318,13 @@ Status OocGroupAggSink::EnsurePartitioner(PipelineContext* ctx) {
   opts.memory_budget_bytes = budget_bytes_;
   opts.grant = &ctx->grant;
   opts.fixed_root_fanout_bits = shared_root_fanout_bits_;
-  partitioner_ = std::make_unique<RecursivePartitioner>(
-      opts, MakePackedPartitionHash(group_keys_.size()));
+  if (CanUseTileSpill(budget_bytes_)) {
+    partitioner_ = std::make_unique<RecursivePartitioner>(
+        opts, MakePackedTilePartitionHash(group_keys_.size()));
+  } else {
+    partitioner_ = std::make_unique<RecursivePartitioner>(
+        opts, MakePackedPartitionHash(group_keys_.size()));
+  }
   partition_.PublishSpill();
   return Status::kSuccess;
 }
@@ -12369,7 +12582,8 @@ Status OocGroupAggSink::FlushCompactInto(RecursivePartitioner* target) {
     release_mem();
     return Status::kSuccess;
   }
-  if (!target->IsRowMode() && CanUseTileSpill(budget_bytes_)) {
+  if (target->IsTileMode() ||
+      (!target->IsRowMode() && CanUseTileSpill(budget_bytes_))) {
     CompactState::PartialTileBatch batch(*compact_, aggregates_);
     for (size_t g = 0; g < compact_->Size(); ++g) {
       if ((g & 4095U) == 0) {
