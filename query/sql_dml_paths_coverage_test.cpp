@@ -1668,6 +1668,11 @@ TEST_F(UnnestStructFieldTest,
   RunSql(&engine, context_.get(),
          "SELECT * FROM UNNEST(ARRAY_REVERSE([STRUCT(7 AS k, 8 AS v)])) AS k "
          "WITH OFFSET AS v");
+  EXPECT_EQ(engine.ResultColumnNames(),
+            (std::vector<std::string>{"k", "v", "v"}));
+  RunSql(&engine, context_.get(),
+         "SELECT * FROM UNNEST(IF(TRUE, [STRUCT(7 AS k, 8 AS v)], "
+         "[STRUCT(9 AS x)])) AS k WITH OFFSET AS v");
   EXPECT_EQ(engine.ResultColumnNames(), (std::vector<std::string>{"k", "v"}));
   RunSql(&engine, context_.get(),
          "SELECT v_agg.id, k.* FROM v_agg, UNNEST(v_agg.items) AS k "
@@ -2131,6 +2136,22 @@ TEST_F(UnnestStructFieldTest,
            "SELECT u.k FROM t3, UNNEST(t3.items) AS u UNION ALL SELECT 'x'",
            "SELECT 'x' UNION ALL SELECT u.k FROM t3, UNNEST(t3.items) AS u",
            "SELECT u.k * 2 FROM t3, UNNEST(t3.items) AS u UNION ALL SELECT 'x'",
+       }) {
+    auto res = engine.Execute(*context_, bad);
+    Status st = res.GetStatus();
+    if (res.HasValue()) {
+      (void)res.Value().Collect();
+      st = res.Value().GetStatus();
+    }
+    EXPECT_EQ(st.GetCode(), StatusCode::kInvalidArgument)
+        << bad << ": " << st.GetMessage();
+    EXPECT_NE(st.GetMessage().find("incompatible types"), std::string::npos)
+        << bad << ": " << st.GetMessage();
+  }
+
+  for (const std::string& bad : {
+           "SELECT STRUCT(7 AS k).k UNION ALL SELECT 'x'",
+           "SELECT 'x' UNION ALL SELECT STRUCT(7 AS k).k",
            "SELECT IF(TRUE, STRUCT('a' AS x).x, 'b') UNION ALL "
            "SELECT IF(TRUE, STRUCT('a' AS c), STRUCT('b' AS c))",
            "SELECT IF(TRUE, STRUCT('a' AS c), STRUCT('b' AS c)) UNION ALL "
@@ -2232,6 +2253,206 @@ TEST_F(UnnestStructFieldTest,
   EXPECT_TRUE(v_rows[2][0].IsNull());
   EXPECT_TRUE(v_rows[2][1].IsNull());
   EXPECT_EQ(v_rows[2][2], Value(0));
+}
+
+TEST_F(UnnestStructFieldTest, DeclaredFieldTypingSetOpWideningAndEmptyCtasMv) {
+  Query(
+      "CREATE TABLE t_typed (id INT64, "
+      "items ARRAY<STRUCT<k INT64, v INT64, d FLOAT64, n NUMERIC, s STRING>>)");
+  Query(
+      "INSERT INTO t_typed VALUES "
+      "(1, [STRUCT(7 AS k, 3 AS v, 1.5 AS d, NUMERIC '2.50' AS n, 'foo' AS s),"
+      "     STRUCT(9 AS k, 5 AS v, 2.5 AS d, NUMERIC '3.50' AS n, 'bar' AS "
+      "s)])");
+  Query(
+      "CREATE TABLE t_empty (id INT64, "
+      "items ARRAY<STRUCT<k INT64, d FLOAT64, n NUMERIC, s STRING>>)");
+  Query(
+      "CREATE TABLE t_null_rows (id INT64, "
+      "items ARRAY<STRUCT<k INT64, d FLOAT64, s STRING>>)");
+  Query(
+      "INSERT INTO t_null_rows VALUES "
+      "(1, [STRUCT(CAST(NULL AS INT64) AS k, CAST(NULL AS FLOAT64) AS d, "
+      "     CAST(NULL AS STRING) AS s)])");
+
+  auto check_doubles = [&](const std::string& sql,
+                           const std::vector<double>& expected) {
+    SCOPED_TRACE(sql);
+    const std::vector<Row> rows = Query(sql);
+    ASSERT_EQ(rows.size(), expected.size());
+    for (size_t i = 0; i < expected.size(); ++i) {
+      ASSERT_EQ(rows[i][0].type, ValueType::kDouble)
+          << "row " << i << " got " << rows[i][0];
+      EXPECT_DOUBLE_EQ(rows[i][0].value.double_value, expected[i]);
+    }
+  };
+
+  for (const bool force_spill : {false, true}) {
+    const ScopedEnvVar spill_env("TINYLAMB_ALWAYS_SPILL",
+                                 force_spill ? "1" : nullptr);
+    SCOPED_TRACE(force_spill ? "spill=on" : "spill=off");
+
+    // C9-P0-2: AVG(u.k), u.k / 2, u.d, u.n, SUM(u.d), u.k UNION ALL u.d,
+    // LAG(u.d), CTEs, ROLLUP, and genuinely dynamic unknown-shape widening.
+    check_doubles(
+        "SELECT AVG(u.k) AS x FROM t_typed, UNNEST(t_typed.items) AS u "
+        "UNION ALL SELECT 99 ORDER BY 1",
+        {8.0, 99.0});
+    check_doubles(
+        "SELECT 99 AS x UNION ALL "
+        "SELECT AVG(u.k) FROM t_typed, UNNEST(t_typed.items) AS u ORDER BY 1",
+        {8.0, 99.0});
+    check_doubles(
+        "SELECT u.k / 2 AS x FROM t_typed, UNNEST(t_typed.items) AS u "
+        "UNION ALL SELECT 99 ORDER BY 1",
+        {3.5, 4.5, 99.0});
+    check_doubles(
+        "SELECT u.d AS x FROM t_typed, UNNEST(t_typed.items) AS u "
+        "UNION ALL SELECT 99 ORDER BY 1",
+        {1.5, 2.5, 99.0});
+    check_doubles(
+        "SELECT 99 AS x UNION ALL "
+        "SELECT u.d FROM t_typed, UNNEST(t_typed.items) AS u ORDER BY 1",
+        {1.5, 2.5, 99.0});
+    check_doubles(
+        "SELECT SUM(u.d) AS x FROM t_typed, UNNEST(t_typed.items) AS u "
+        "UNION ALL SELECT 99 ORDER BY 1",
+        {4.0, 99.0});
+    check_doubles(
+        "SELECT u.k AS x FROM t_typed, UNNEST(t_typed.items) AS u "
+        "UNION ALL SELECT u.d FROM t_typed, UNNEST(t_typed.items) AS u "
+        "ORDER BY 1",
+        {1.5, 2.5, 7.0, 9.0});
+    check_doubles(
+        "SELECT LAG(u.d, 1, 0.5) OVER (ORDER BY u.k) AS x "
+        "FROM t_typed, UNNEST(t_typed.items) AS u "
+        "UNION ALL SELECT 99 ORDER BY 1",
+        {0.5, 1.5, 99.0});
+    check_doubles(
+        "WITH c AS (SELECT u.d AS x FROM t_typed, UNNEST(t_typed.items) AS u) "
+        "SELECT 99 AS x UNION ALL SELECT x FROM c ORDER BY 1",
+        {1.5, 2.5, 99.0});
+    check_doubles(
+        "SELECT SUM(x) FROM ("
+        "SELECT 99 AS x UNION ALL "
+        "SELECT u.d FROM t_typed, UNNEST(t_typed.items) AS u)",
+        {103.0});
+
+    // Dynamic unknown-shape numeric widening (both orders + wrapped SUM/GROUP
+    // BY/ORDER BY).
+    check_doubles(
+        "SELECT 99 AS x UNION ALL SELECT STRUCT(1.5 AS d).d ORDER BY 1",
+        {1.5, 99.0});
+    check_doubles(
+        "SELECT STRUCT(1.5 AS d).d AS x UNION ALL SELECT 99 ORDER BY 1",
+        {1.5, 99.0});
+    check_doubles(
+        "SELECT STRUCT(7 AS k).k AS x UNION ALL SELECT STRUCT(1.5 AS d).d "
+        "ORDER BY 1",
+        {1.5, 7.0});
+    check_doubles(
+        "SELECT SUM(x) FROM ("
+        "SELECT 99 AS x UNION ALL SELECT STRUCT(1.5 AS d).d)",
+        {100.5});
+    const std::vector<Row> grp_rows = Query(
+        "SELECT x, COUNT(*) FROM ("
+        "SELECT 99 AS x UNION ALL SELECT STRUCT(99.0 AS d).d) "
+        "GROUP BY x");
+    ASSERT_EQ(grp_rows.size(), 1U);
+    EXPECT_EQ(grp_rows[0][0].type, ValueType::kDouble);
+    EXPECT_DOUBLE_EQ(grp_rows[0][0].value.double_value, 99.0);
+    EXPECT_EQ(grp_rows[0][1], Value(2));
+
+    // NUMERIC widening (both declared and unknown-shape) and AVG(NUMERIC).
+    for (const std::string& num_sql : {
+             "SELECT u.n AS x FROM t_typed, UNNEST(t_typed.items) AS u "
+             "UNION ALL SELECT 99 ORDER BY 1",
+             "SELECT 99 AS x UNION ALL "
+             "SELECT u.n FROM t_typed, UNNEST(t_typed.items) AS u ORDER BY 1",
+             "SELECT AVG(u.n) AS x FROM t_typed, UNNEST(t_typed.items) AS u "
+             "UNION ALL SELECT 99 ORDER BY 1",
+             "SELECT 99 AS x UNION ALL SELECT STRUCT(NUMERIC '2.50' AS n).n "
+             "ORDER BY 1",
+         }) {
+      SCOPED_TRACE(num_sql);
+      const std::vector<Row> nr = Query(num_sql);
+      ASSERT_GE(nr.size(), 2U);
+      for (const Row& r : nr) {
+        EXPECT_EQ(r[0].type, ValueType::kNumeric) << r[0];
+      }
+    }
+
+    // ROLLUP over declared DOUBLE/NUMERIC fields.
+    const std::vector<Row> rollup_rows = Query(
+        "SELECT o, SUM(u.d) FROM t_typed, UNNEST(t_typed.items) AS u "
+        "WITH OFFSET AS o GROUP BY ROLLUP(o) ORDER BY 1 NULLS LAST");
+    ASSERT_EQ(rollup_rows.size(), 3U);
+    EXPECT_DOUBLE_EQ(rollup_rows[0][1].value.double_value, 1.5);
+    EXPECT_DOUBLE_EQ(rollup_rows[1][1].value.double_value, 2.5);
+    EXPECT_DOUBLE_EQ(rollup_rows[2][1].value.double_value, 4.0);
+  }
+
+  // Multi-tile (> 1024 rows) unknown-shape numeric widening + CTAS + spill.
+  {
+    const ScopedEnvVar spill_env("TINYLAMB_ALWAYS_SPILL", "1");
+    Query(
+        "CREATE TABLE dst_wide_dyn AS "
+        "SELECT x FROM UNNEST(GENERATE_ARRAY(1, 1200)) AS x "
+        "UNION ALL SELECT STRUCT(0.5 AS d).d");
+    const std::vector<Row> agg =
+        Query("SELECT COUNT(*), SUM(x) FROM dst_wide_dyn");
+    ASSERT_EQ(agg.size(), 1U);
+    EXPECT_EQ(agg[0][0], Value(1201));
+    EXPECT_EQ(agg[0][1].type, ValueType::kDouble);
+    EXPECT_DOUBLE_EQ(agg[0][1].value.double_value, 720600.5);
+    Query("INSERT INTO dst_wide_dyn VALUES (2.25)");
+    EXPECT_EQ(Query("SELECT COUNT(*) FROM dst_wide_dyn")[0][0], Value(1202));
+  }
+
+  // C9-P1-1: empty CTAS, LIMIT 0 CTAS, all-NULL CTAS, and empty MV + REFRESH
+  // preserve declared static field types instead of falling back to STRING.
+  Query(
+      "CREATE TABLE dst_em AS "
+      "SELECT u.k AS k, u.k * 2 AS k2, u.d AS d, u.n AS n "
+      "FROM t_empty, UNNEST(t_empty.items) AS u");
+  Query("INSERT INTO dst_em VALUES (1, 2, 1.5, NUMERIC '3.25')");
+  const std::vector<Row> em_rows = Query("SELECT k, k2, d, n FROM dst_em");
+  ASSERT_EQ(em_rows.size(), 1U);
+  EXPECT_EQ(em_rows[0][0], Value(1));
+  EXPECT_EQ(em_rows[0][1], Value(2));
+  EXPECT_DOUBLE_EQ(em_rows[0][2].value.double_value, 1.5);
+  EXPECT_EQ(em_rows[0][3].type, ValueType::kNumeric);
+
+  Query(
+      "CREATE TABLE dst_l0 AS "
+      "SELECT u.k AS k, u.k / 2 AS half_k "
+      "FROM t_typed, UNNEST(t_typed.items) AS u LIMIT 0");
+  Query("INSERT INTO dst_l0 VALUES (10, 5.5)");
+  const std::vector<Row> l0_rows = Query("SELECT k, half_k FROM dst_l0");
+  ASSERT_EQ(l0_rows.size(), 1U);
+  EXPECT_EQ(l0_rows[0][0], Value(10));
+  EXPECT_DOUBLE_EQ(l0_rows[0][1].value.double_value, 5.5);
+
+  Query(
+      "CREATE TABLE dst_all_null AS "
+      "SELECT u.k AS k, u.d AS d "
+      "FROM t_null_rows, UNNEST(t_null_rows.items) AS u");
+  Query("INSERT INTO dst_all_null VALUES (42, 3.25)");
+  EXPECT_EQ(Query("SELECT COUNT(*) FROM dst_all_null")[0][0], Value(2));
+
+  Query(
+      "CREATE MATERIALIZED VIEW mv_em AS "
+      "SELECT u.k * 2 AS k2, u.d AS d, u.s AS s "
+      "FROM t_empty, UNNEST(t_empty.items) AS u");
+  Query(
+      "INSERT INTO t_empty VALUES "
+      "(1, [STRUCT(5 AS k, 1.25 AS d, NUMERIC '9.5' AS n, 'ok' AS s)])");
+  Query("REFRESH MATERIALIZED VIEW mv_em");
+  const std::vector<Row> mv_rows = Query("SELECT k2, d, s FROM mv_em");
+  ASSERT_EQ(mv_rows.size(), 1U);
+  EXPECT_EQ(mv_rows[0][0], Value(10));
+  EXPECT_DOUBLE_EQ(mv_rows[0][1].value.double_value, 1.25);
+  EXPECT_EQ(mv_rows[0][2], Value("ok"));
 }
 
 TEST_F(ParenthesizedJoinScopeTest, UsingRejectsColumnsEitherSideLacks) {

@@ -2252,6 +2252,9 @@ class OocConcatSource final : public PipelineSource {
   Status Open(PipelineContext* ctx) override;
   StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena, TileView* out,
                           size_t max_rows) override;
+  [[nodiscard]] bool RequiresBufferMemoryGrant() const noexcept override {
+    return stage_dynamic_;
+  }
   [[nodiscard]] std::string Describe() const override { return "SetOperation"; }
   void Explain(std::ostream& out, int indent) const override;
   void DumpExplain(std::ostream& out, int indent) const override;
@@ -2261,14 +2264,20 @@ class OocConcatSource final : public PipelineSource {
   }
 
  private:
+  Status StageDynamicInputs(PipelineContext* ctx);
+
   std::vector<OocSetOpInputStream> inputs_;
   Schema output_schema_;
+  std::vector<ValueType> base_common_types_;
   std::vector<ValueType> common_types_;
   std::vector<uint8_t> seen_non_null_varchar_;
+  std::unique_ptr<SpillableStore> staged_store_;
   Status common_type_status_{Status::kSuccess};
   size_t active_idx_{0};
   bool opened_{false};
   bool cur_child_eof_{false};
+  bool stage_dynamic_{false};
+  bool staged_{false};
 };
 
 class OocMergeAppendSource final : public PipelineSource {

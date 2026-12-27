@@ -1484,6 +1484,97 @@ void ResolveSetSchemaCollations(size_t input_count, const SchemaAt& schema_at,
 
 }  // namespace
 
+namespace {
+
+bool IsTemporalTextTarget(ValueType t) noexcept {
+  return t == ValueType::kDate || t == ValueType::kTimestamp ||
+         t == ValueType::kDatetime || t == ValueType::kTime ||
+         t == ValueType::kInterval;
+}
+
+// Updates `common_types` from one observed tile while enforcing runtime
+// compatibility (symmetric numeric widening INT64/UINT64 <-> NUMERIC <->
+// DOUBLE, temporal text coercion, and C7-P1-3 STRING vs STRUCT rejection).
+Status ObserveAndUpdateDynamicCommonTypes(
+    const TileView& batch, std::vector<ValueType>* common_types,
+    std::vector<uint8_t>* seen_non_null_varchar) {
+  if (common_types->empty()) {
+    common_types->resize(batch.ColumnCount(), ValueType::kNull);
+  }
+  if (batch.ColumnCount() != common_types->size()) {
+    return InvalidArg(kColCountErr);
+  }
+  if (seen_non_null_varchar->size() != common_types->size()) {
+    seen_non_null_varchar->assign(common_types->size(), 0);
+  }
+  auto observe_value_type = [&](size_t c, ValueType bt) -> Status {
+    if (bt == ValueType::kNull) {
+      return Status::kSuccess;
+    }
+    ValueType& ct = (*common_types)[c];
+    if (ct == ValueType::kNull) {
+      ct = bt;
+    } else if (ct == bt) {
+      // Already aligned.
+    } else if ((ct == ValueType::kInt64 && bt == ValueType::kDouble) ||
+               (ct == ValueType::kDouble && bt == ValueType::kInt64)) {
+      ct = ValueType::kDouble;
+    } else if ((ct == ValueType::kInt64 && bt == ValueType::kNumeric) ||
+               (ct == ValueType::kNumeric && bt == ValueType::kInt64)) {
+      ct = ValueType::kNumeric;
+    } else if ((ct == ValueType::kNumeric && bt == ValueType::kDouble) ||
+               (ct == ValueType::kDouble && bt == ValueType::kNumeric)) {
+      ct = ValueType::kDouble;
+    } else if (ct == ValueType::kVarChar && bt == ValueType::kStruct) {
+      if ((*seen_non_null_varchar)[c] != 0) {
+        return InvalidArg("set operation value cannot be coerced");
+      }
+      ct = ValueType::kStruct;
+    } else if (ct == ValueType::kStruct && bt == ValueType::kVarChar) {
+      return InvalidArg("set operation value cannot be coerced");
+    } else if (ct == ValueType::kVarChar && IsTemporalTextTarget(bt)) {
+      ct = bt;
+    } else if (bt == ValueType::kVarChar && IsTemporalTextTarget(ct)) {
+      // Keep the temporal target; CoerceTileToSchema validates text rows.
+    } else {
+      return InvalidArg("set operation value cannot be coerced");
+    }
+    if (bt == ValueType::kVarChar) {
+      (*seen_non_null_varchar)[c] = 1;
+    }
+    return Status::kSuccess;
+  };
+  for (size_t c = 0; c < common_types->size(); ++c) {
+    const TileColumnView& col = batch.Col(c);
+    if (col.IsAllNull() ||
+        (col.logical_type == ValueType::kNull && !col.is_heterogeneous)) {
+      continue;
+    }
+    if (!col.is_heterogeneous) {
+      if (!col.HasNulls() && !batch.HasSelection()) {
+        RETURN_IF_FAIL(observe_value_type(c, col.logical_type));
+      } else {
+        for (uint32_t r = 0; r < batch.Size(); ++r) {
+          if (!batch.IsNull(c, r)) {
+            RETURN_IF_FAIL(observe_value_type(c, col.logical_type));
+            break;
+          }
+        }
+      }
+      continue;
+    }
+    for (uint32_t r = 0; r < batch.Size(); ++r) {
+      if (batch.IsNull(c, r)) {
+        continue;
+      }
+      RETURN_IF_FAIL(observe_value_type(c, batch.ValueAt(c, r).type));
+    }
+  }
+  return Status::kSuccess;
+}
+
+}  // namespace
+
 // --- 1. OocConcatSource (`UNION ALL`) ---
 
 OocConcatSource::OocConcatSource(std::vector<OocSetOpInputStream> inputs,
@@ -1502,9 +1593,27 @@ OocConcatSource::OocConcatSource(std::vector<OocSetOpInputStream> inputs,
         [&](size_t i) -> const Schema& { return inputs_[i].schema; },
         output_schema_.ColumnCount(), &output_schema_);
   }
+  base_common_types_ = common_types_;
+  if (inputs_.size() >= 2 && common_type_status_.ok()) {
+    for (size_t c = 0; c < common_types_.size() && !stage_dynamic_; ++c) {
+      const ValueType ct = common_types_[c];
+      if (ct != ValueType::kNull && ct != ValueType::kInt64 &&
+          ct != ValueType::kNumeric && ct != ValueType::kVarChar) {
+        continue;
+      }
+      for (const OocSetOpInputStream& in : inputs_) {
+        if (c < in.schema.ColumnCount() &&
+            in.schema.GetColumn(c).Type() == ValueType::kNull) {
+          stage_dynamic_ = true;
+          break;
+        }
+      }
+    }
+  }
 }
 
 std::optional<size_t> OocConcatSource::MaxParallelWorkers(PipelineContext*) {
+  if (stage_dynamic_) return 1;
   // Open() publishes the first input before worker dispatch. Later inputs
   // are opened inside the serialized pull. Leave workers available to those
   // producers instead of blocking them on the source mutex.
@@ -1521,10 +1630,53 @@ Status OocConcatSource::Open(PipelineContext* ctx) {
   opened_ = true;
   active_idx_ = 0;
   cur_child_eof_ = false;
+  staged_ = false;
+  staged_store_.reset();
+  common_types_ = base_common_types_;
   seen_non_null_varchar_.clear();
   return inputs_.empty()
              ? Status::kSuccess
              : OpenStreamChain(ctx, inputs_[0].source, inputs_[0].operators);
+}
+
+Status OocConcatSource::StageDynamicInputs(PipelineContext* ctx) {
+  auto store = std::make_unique<SpillableStore>(SpillableStore::Options{
+      .spill_store = ctx != nullptr ? &ctx->spill_store : nullptr,
+      .memory_budget_bytes =
+          ctx != nullptr ? ctx->OperatorBudgetBytes() : (16ULL << 20),
+      .grant = ctx != nullptr ? &ctx->grant : nullptr,
+      .force_spill = ctx != nullptr && AlwaysSpill(),
+  });
+  TileArena stage_arena = MakePipelineWireArena();
+  ScopeExit release_arena([&]() noexcept { stage_arena.ReleaseAll(); });
+  size_t iter = 0;
+  while (active_idx_ < inputs_.size()) {
+    OocSetOpInputStream& cur = inputs_[active_idx_];
+    while (!cur_child_eof_) {
+      RETURN_IF_FAIL(PollCancel(ctx, iter));
+      TileView batch;
+      ASSIGN_OR_RETURN(
+          bool, got,
+          PullStreamTile(ctx, cur.source.get(), cur.operators, stage_arena,
+                         &batch, kDefaultVectorSize, &cur_child_eof_));
+      if (got && !batch.Empty()) {
+        RETURN_IF_FAIL(ObserveAndUpdateDynamicCommonTypes(
+            batch, &common_types_, &seen_non_null_varchar_));
+        RETURN_IF_FAIL(store->AppendTile(batch));
+      }
+      stage_arena.Reset();
+    }
+    cur_child_eof_ = false;
+    ++active_idx_;
+    if (active_idx_ < inputs_.size()) {
+      RETURN_IF_FAIL(OpenStreamChain(ctx, inputs_[active_idx_].source,
+                                     inputs_[active_idx_].operators));
+    }
+  }
+  RETURN_IF_FAIL(store->Seal());
+  staged_store_ = std::move(store);
+  staged_ = true;
+  return Status::kSuccess;
 }
 
 StatusOr<bool> OocConcatSource::NextTile(PipelineContext* ctx, TileArena& arena,
@@ -1536,6 +1688,36 @@ StatusOr<bool> OocConcatSource::NextTile(PipelineContext* ctx, TileArena& arena,
   if (max_rows == 0) {
     return false;
   }
+  if (stage_dynamic_) {
+    if (!staged_) {
+      RETURN_IF_FAIL(StageDynamicInputs(ctx));
+    }
+    if (!staged_store_) {
+      return false;
+    }
+    const TileArena::Watermark mark = arena.Mark();
+    TileView batch;
+    if (const Status st = staged_store_->DrainTile(arena, &batch, max_rows);
+        !st.ok()) {
+      arena.Rewind(mark);
+      staged_store_.reset();
+      return st;
+    }
+    if (batch.Empty()) {
+      arena.Rewind(mark);
+      staged_store_.reset();
+      return false;
+    }
+    if (const Status st =
+            CoerceTileToSchema(&batch, arena, output_schema_, common_types_);
+        !st.ok()) {
+      arena.Rewind(mark);
+      staged_store_.reset();
+      return st;
+    }
+    *out = std::move(batch);
+    return true;
+  }
   while (active_idx_ < inputs_.size()) {
     OocSetOpInputStream& cur = inputs_[active_idx_];
     if (!cur_child_eof_) {
@@ -1546,63 +1728,17 @@ StatusOr<bool> OocConcatSource::NextTile(PipelineContext* ctx, TileArena& arena,
           PullStreamTile(ctx, cur.source.get(), cur.operators, arena, &batch,
                          max_rows, &cur_child_eof_));
       if (got && !batch.Empty()) {
-        if (common_types_.empty()) {
-          common_types_.resize(batch.ColumnCount(), ValueType::kNull);
-        }
-        if (batch.ColumnCount() != common_types_.size()) {
+        if (const Status st = ObserveAndUpdateDynamicCommonTypes(
+                batch, &common_types_, &seen_non_null_varchar_);
+            !st.ok()) {
           arena.Rewind(mark);
-          return InvalidArg(kColCountErr);
-        }
-        if (seen_non_null_varchar_.size() != common_types_.size()) {
-          seen_non_null_varchar_.assign(common_types_.size(), 0);
-        }
-        for (size_t c = 0; c < common_types_.size(); ++c) {
-          const TileColumnView& col = batch.Col(c);
-          const ValueType bt = col.logical_type;
-          if (bt == ValueType::kNull) {
-            continue;
-          }
-          if (common_types_[c] == ValueType::kNull) {
-            common_types_[c] = bt;
-          } else if (common_types_[c] == ValueType::kVarChar &&
-                     bt == ValueType::kStruct && !col.is_heterogeneous) {
-            if (seen_non_null_varchar_[c] != 0) {
-              arena.Rewind(mark);
-              return InvalidArg("set operation value cannot be coerced");
-            }
-            common_types_[c] = bt;
-          }
+          return st;
         }
         if (const Status st = CoerceTileToSchema(&batch, arena, output_schema_,
                                                  common_types_);
             !st.ok()) {
           arena.Rewind(mark);
           return st;
-        }
-        for (size_t c = 0; c < common_types_.size(); ++c) {
-          if (common_types_[c] != ValueType::kVarChar ||
-              seen_non_null_varchar_[c] != 0) {
-            continue;
-          }
-          const TileColumnView& col = batch.Col(c);
-          if (col.logical_type != ValueType::kVarChar || col.IsAllNull()) {
-            continue;
-          }
-          if (!col.HasNulls() && !batch.HasSelection() &&
-              !col.is_heterogeneous) {
-            seen_non_null_varchar_[c] = 1;
-            continue;
-          }
-          for (uint32_t r = 0; r < batch.Size(); ++r) {
-            if (batch.IsNull(c, r)) {
-              continue;
-            }
-            if (!col.is_heterogeneous ||
-                batch.ValueAt(c, r).type == ValueType::kVarChar) {
-              seen_non_null_varchar_[c] = 1;
-              break;
-            }
-          }
         }
         *out = std::move(batch);
         return true;
