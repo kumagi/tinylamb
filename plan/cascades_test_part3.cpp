@@ -4760,6 +4760,115 @@ TEST(CascadesTest, EagerAggTwoSidedInnerJoinOffersScaledPreAggAndGuards) {
   EXPECT_FALSE(ci_minmax.has_two_sided);
 }
 
+TEST(CascadesTest, EagerAggTwoSidedCanonicalizesCommutedInnerJoinGroups) {
+  Memo memo;
+  (void)memo.Build({"x", "y"});
+  memo.SetTableSchemas({{"x", Schema("x", {Column("k", ValueType::kInt64),
+                                           Column("v", ValueType::kInt64)})},
+                        {"y", Schema("y", {Column("k", ValueType::kInt64),
+                                           Column("v", ValueType::kInt64)})}});
+  const GroupId gx = memo.EnsureGroup({"x"});
+  const GroupId gy = memo.EnsureGroup({"y"});
+  const GroupId jg = memo.EnsureDerivedGroup({"x", "y"}, "j");
+  memo.AddExpression(
+      jg, LogicalExpression{.operation = LogicalOperator::kJoin,
+                            .children = {gx, gy},
+                            .predicate = BinaryExpressionExp(
+                                ColumnValueExp(ColumnName("x", "k")),
+                                BinaryOperation::kEquals,
+                                ColumnValueExp(ColumnName("y", "k"))),
+                            .join_type = 0});
+  memo.AddExpression(
+      jg, LogicalExpression{.operation = LogicalOperator::kJoin,
+                            .children = {gy, gx},
+                            .predicate = BinaryExpressionExp(
+                                ColumnValueExp(ColumnName("y", "k")),
+                                BinaryOperation::kEquals,
+                                ColumnValueExp(ColumnName("x", "k"))),
+                            .join_type = 0});
+  const GroupId root = memo.EnsureDerivedGroup({"x", "y"}, "agg");
+  memo.AddExpression(
+      root,
+      LogicalExpression{
+          .operation = LogicalOperator::kAggregation,
+          .children = {jg},
+          .target_list = {NamedExpression(
+              "c", AggregateExpressionExp(AggregationType::kCount, nullptr))}});
+
+  SearchEngine search(std::move(memo), RuleSet::Default());
+  search.ExploreForTest(root);
+
+  const Memo& m = search.GetMemo();
+  size_t eager_joins = 0;
+  size_t eager_projs = 0;
+  size_t eager_finals = 0;
+  for (GroupId gid = 0; gid < m.GroupCount(); ++gid) {
+    if (m.FindGroup(gid) != gid) {
+      continue;
+    }
+    const std::string& tag = m.Get(gid).tag;
+    eager_joins += static_cast<size_t>(tag.starts_with("eager_agg_join:"));
+    eager_projs += static_cast<size_t>(tag.starts_with("eager_scale_proj:"));
+    eager_finals += static_cast<size_t>(tag.starts_with("eager_final_agg:"));
+  }
+  EXPECT_EQ(eager_joins, 1U);
+  EXPECT_EQ(eager_projs, 1U);
+  EXPECT_EQ(eager_finals, 1U);
+}
+
+TEST(CascadesTest, JoinEnumerationCapIgnoresTaggedDerivedGroups) {
+  Memo memo;
+  std::vector<std::string> rels;
+  rels.reserve(12);
+  for (int i = 0; i < 12; ++i) {
+    rels.push_back("t" + std::to_string(i));
+  }
+  (void)memo.Build(rels);
+  std::unordered_map<std::string, Schema> schemas;
+  for (const std::string& r : rels) {
+    schemas.emplace(r, Schema(r, {Column("k", ValueType::kInt64)}));
+  }
+  memo.SetTableSchemas(std::move(schemas));
+  const auto eq = [](const std::string& a, const std::string& b) {
+    return BinaryExpressionExp(ColumnValueExp(ColumnName(a, "k")),
+                               BinaryOperation::kEquals,
+                               ColumnValueExp(ColumnName(b, "k")));
+  };
+  const GroupId g0 = memo.EnsureGroup({"t0"});
+  const GroupId g1 = memo.EnsureGroup({"t1"});
+  const GroupId g2 = memo.EnsureGroup({"t2"});
+  const GroupId g01 = memo.EnsureGroup({"t0", "t1"});
+  memo.AddExpression(g01, LogicalExpression{.operation = LogicalOperator::kJoin,
+                                            .children = {g0, g1},
+                                            .predicate = eq("t0", "t1"),
+                                            .join_type = 0});
+  const GroupId g012 = memo.EnsureGroup({"t0", "t1", "t2"});
+  memo.AddExpression(g012,
+                     LogicalExpression{.operation = LogicalOperator::kJoin,
+                                       .children = {g01, g2},
+                                       .predicate = eq("t1", "t2"),
+                                       .join_type = 0});
+  for (int i = 0; i < 260; ++i) {
+    ASSERT_NE(memo.EnsureDerivedGroup({"t0"},
+                                      "eager_pre_agg:pad_" + std::to_string(i)),
+              kInvalidGroup);
+  }
+  ASSERT_GE(memo.GroupCount(), 256U);
+
+  RuleSet rules;
+  for (const auto& r : RuleSet::Default().Rules()) {
+    if (r.Name() == "join_enumeration") {
+      rules.Add(r);
+      break;
+    }
+  }
+  SearchEngine search(std::move(memo), rules);
+  search.ExploreForTest(g012);
+
+  EXPECT_TRUE(search.AppliedRuleNames().contains("join_enumeration"));
+  EXPECT_FALSE(search.GetMemo().JoinEnumerationDegraded());
+}
+
 TEST(CascadesTest, CloneAggregatePreservesPartialMode) {
   for (PartialAggMode mode :
        {PartialAggMode::kNone, PartialAggMode::kPartial,

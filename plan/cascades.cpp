@@ -6953,6 +6953,16 @@ bool TryEmitTreeCuts(Memo& m, GroupId g, const StrVec& rels,
   return true;
 }
 
+size_t UntaggedGroupCount(const Memo& m) {
+  size_t count = 0;
+  for (GroupId i = 0; i < m.GroupCount(); ++i) {
+    if (m.FindGroup(i) == i && m.Get(i).tag.empty()) {
+      ++count;
+    }
+  }
+  return count;
+}
+
 void EnumerateJoinGroup(Memo& m, GroupId g, const LE& e) {
   g = m.FindGroup(g);
   if (m.Get(g).tag.starts_with("mv_")) {
@@ -6980,7 +6990,7 @@ void EnumerateJoinGroup(Memo& m, GroupId g, const LE& e) {
     m.AddExpression(g, m.NewJoin(e.children[1], e.children[0]));
   };
   const bool cap = m.RelationCount() > 10 && n < m.RelationCount();
-  if (cap && m.GroupCount() >= 256) {
+  if (cap && UntaggedGroupCount(m) >= 256) {
     m.MarkJoinEnumerationDegraded();
     commute();
     return;
@@ -7089,7 +7099,7 @@ void EnumerateJoinGroup(Memo& m, GroupId g, const LE& e) {
       const size_t total_cmasks = size_t{1} << comps.size();
       size_t emitted = 0;
       for (size_t cm = 1; cm + 1 < total_cmasks; cm += 2) {
-        if (emitted >= max_pairs || (cap && m.GroupCount() >= 256)) {
+        if (emitted >= max_pairs || (cap && UntaggedGroupCount(m) >= 256)) {
           m.MarkJoinEnumerationDegraded();
           break;
         }
@@ -7111,7 +7121,7 @@ void EnumerateJoinGroup(Memo& m, GroupId g, const LE& e) {
     size_t emitted = 0;
     const bool prune_disc = !connected && m.HasBinarySpanningGraph();
     for (size_t loc = 1; loc + 1 < total_locs; loc += 2) {
-      if (emitted >= max_pairs || (cap && m.GroupCount() >= 256)) {
+      if (emitted >= max_pairs || (cap && UntaggedGroupCount(m) >= 256)) {
         m.MarkJoinEnumerationDegraded();
         break;
       }

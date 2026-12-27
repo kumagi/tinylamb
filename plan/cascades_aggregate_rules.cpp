@@ -648,13 +648,13 @@ void EagerAggOverJoin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
   // partial groups, scale each side's partial SUM/AVG state (via
   // `__scale_partial_sum` in exact Int128 / ExactF64Sum / 384-bit NUMERIC) and
   // COUNT by the partner's row multiplicity `COUNT(*)`, and finalize once.
-  auto try_both = [&](const LE& j, const StrVec& lv, const StrSet& lr,
-                      const StrVec& rv, const StrSet& rr,
+  auto try_both = [&](const LE& j, GId lid, const StrVec& lv, const StrSet& lr,
+                      GId rid, const StrVec& rv, const StrSet& rr,
                       const std::vector<std::pair<Col, Col>>& eqs) {
     if (j.operation != Op::kJoin || j.join_type != 0) {
       return;
     }
-    const std::array<GId, 2> sids = {j.children[0], j.children[1]};
+    const std::array<GId, 2> sids = {lid, rid};
     if (Tagged(m, sids[0], "eager_pre_agg:") ||
         Tagged(m, sids[1], "eager_pre_agg:")) {
       return;
@@ -827,9 +827,15 @@ void EagerAggOverJoin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
         return;
       }
     }
-    const GId join_g =
-        b.DeriveBin(in_rels, "eager_agg_join:", Op::kJoin, pre_agg[0],
-                    pre_agg[1], j.predicate, {in_id, pre_agg[0], pre_agg[1]});
+    std::vector<Expr> eq_preds;
+    eq_preds.reserve(eqs.size());
+    for (const auto& [lc, rc] : eqs) {
+      eq_preds.push_back(BinaryExpressionExp(ColumnValueExp(lc), BO::kEquals,
+                                             ColumnValueExp(rc)));
+    }
+    const GId join_g = b.DeriveBin(in_rels, "eager_agg_join:", Op::kJoin,
+                                   pre_agg[0], pre_agg[1], Canon(eq_preds),
+                                   {in_id, pre_agg[0], pre_agg[1]});
     if (join_g == kInvalidGroup) {
       return;
     }
@@ -962,7 +968,30 @@ void EagerAggOverJoin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
         try_side(j, 0, lv, lr, eqs);
         try_side(j, 1, rv, rr, eqs);
       }
-      try_both(j, lv, lr, rv, rr, eqs);
+      // Canonicalize inner-join operand and equi-conjunct order so commuted
+      // `(L, R)` and `(R, L)` inputs share one derived eager-agg chain instead
+      // of doubling `eager_agg_join` / `eager_scale_proj` / `eager_final_agg`.
+      const GId jl = m.FindGroup(j.children[0]);
+      const GId jr = m.FindGroup(j.children[1]);
+      std::vector<std::pair<Col, Col>> canon_eqs;
+      canon_eqs.reserve(eqs.size());
+      if (jl > jr) {
+        for (const auto& [lc, rc] : eqs) {
+          canon_eqs.emplace_back(rc, lc);
+        }
+      } else {
+        canon_eqs = eqs;
+      }
+      rg::sort(canon_eqs, [](const auto& a, const auto& b) {
+        const Str al = a.first.ToString();
+        const Str bl = b.first.ToString();
+        return al != bl ? al < bl : a.second.ToString() < b.second.ToString();
+      });
+      if (jl > jr) {
+        try_both(j, jr, rv, rr, jl, lv, lr, canon_eqs);
+      } else {
+        try_both(j, jl, lv, lr, jr, rv, rr, canon_eqs);
+      }
     }
   };
   ForEachAggInputJoin(m, in_id, Op::kJoin, visit_join);
