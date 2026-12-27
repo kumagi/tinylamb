@@ -4997,6 +4997,12 @@ shared_ptr<Statement> FindTemplate(const string& fp, uint64_t epoch) {
   return shared_hit;
 }
 
+string TrailingFieldSegment(string_view raw) {
+  const size_t dot = raw.rfind('.');
+  return dot != kNpos && dot + 1 < raw.size() ? string(raw.substr(dot + 1))
+                                              : string(raw);
+}
+
 // Hidden sort columns are dropped by a projection that reads the visible ones
 // by name, so give each visible item an output name no earlier one has.
 void SeparateVisibleNames(vector<NamedExpr>* items, size_t visible_columns) {
@@ -5004,7 +5010,8 @@ void SeparateVisibleNames(vector<NamedExpr>* items, size_t visible_columns) {
   for (size_t i = 0; i < visible_columns; ++i) {
     NamedExpr& item = (*items)[i];
     const string name = sr::ExplicitOrColumnOutputName(item);
-    if (!seen.insert(AsciiToLower(name)).second && !item.name.empty()) {
+    if (!seen.insert(AsciiToLower(CN(name).name)).second &&
+        !item.name.empty()) {
       item.name = "$vis" + to_string(i);
     }
   }
@@ -5399,9 +5406,17 @@ NamedExpr* MatchProjectionForOrder(vector<NamedExpr>& items,
     it = items.begin() + static_cast<std::ptrdiff_t>(ordinal - 1);
   }
   if (it == items.end() && IsBareCol(order_expr)) {
-    it = rg::find_if(items, [&](const NamedExpr& item) {
-      return !item.name.empty() && EqCi(item.name, AsCol(order_expr).name);
-    });
+    auto first = items.end();
+    size_t hits = 0;
+    for (auto cur = items.begin(); cur != items.end(); ++cur) {
+      if (!cur->name.empty() && EqCi(cur->name, AsCol(order_expr).name)) {
+        first = cur;
+        ++hits;
+      }
+    }
+    if (hits == 1) {
+      it = first;
+    }
   }
   if (it == items.end()) {
     it = rg::find_if(items, same);
@@ -5409,10 +5424,11 @@ NamedExpr* MatchProjectionForOrder(vector<NamedExpr>& items,
   if (it == items.end()) {
     return nullptr;
   }
-  if (!it->name.empty() && rg::count_if(items, [&](const auto& item) {
-                             return EqCi(sr::ExplicitOrColumnOutputName(item),
-                                         it->name);
-                           }) > 1) {
+  const string it_unqual = CN(it->name).name;
+  if (!it->name.empty() &&
+      rg::count_if(items, [&](const auto& item) {
+        return EqCi(CN(sr::ExplicitOrColumnOutputName(item)).name, it_unqual);
+      }) > 1) {
     it->name = "$sort" + to_string(std::distance(items.begin(), it));
   }
   return &*it;
@@ -11297,13 +11313,19 @@ class RepeatedColumnSeparator {
   }
 
   static string OutputName(const NamedExpr& item) {
+    if (IsCol(item.expression) && !AsCol(item.expression).name.empty() &&
+        AsCol(item.expression).name != "*" &&
+        (item.name.empty() || item.name == AsCol(item.expression).name)) {
+      return TrailingFieldSegment(AsCol(item.expression).name);
+    }
     const string name = sr::ExplicitOrColumnOutputName(item);
     return name.empty() && item.expression ? item.expression->ToString() : name;
   }
 
   static size_t CountNamed(const vector<string>& names, string_view name) {
-    return static_cast<size_t>(
-        rg::count_if(names, [&](const string& n) { return EqCi(n, name); }));
+    const string unqual = CN(name).name;
+    return static_cast<size_t>(rg::count_if(
+        names, [&](const string& n) { return EqCi(CN(n).name, unqual); }));
   }
 
   void CheckReference(const CN& c, const Frame& innermost,
@@ -11863,10 +11885,11 @@ class RepeatedColumnSeparator {
       vector<OutputColumn> columns;
       unordered_set<string> seen;
       for (size_t i = 0; i < names.size(); ++i) {
-        string slot = names[i];
+        const string base = CN(names[i]).name;
+        string slot = base;
         if (!seen.insert(AsciiToLower(slot)).second) {
           for (size_t n = 2; CountNamed(taken, slot) > 0; ++n) {
-            slot = names[i] + "$" + to_string(n);
+            slot = base + "$" + to_string(n);
           }
           taken.push_back(slot);
         }
@@ -13203,9 +13226,10 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(
       for (NamedExpr& item : select_items) {
         const Expr before = item.expression;
         item.expression = rewrite_unnest_fields(before);
-        if (item.name.empty() && item.expression.get() != before.get() &&
-            IsCol(before) && AsCol(before).name != "*") {
-          item.name = AsCol(before).name;
+        if (item.expression.get() != before.get() && IsCol(before) &&
+            AsCol(before).name != "*" &&
+            (item.name.empty() || item.name == AsCol(before).name)) {
+          item.name = TrailingFieldSegment(AsCol(before).name);
         }
       }
       if (!bound_group_by.empty()) {
@@ -13247,7 +13271,11 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(
     vector<Column> gb_cols;
     gb_cols.reserve(gb_names.size());
     for (size_t i = 0; i < gb_names.size(); ++i) {
-      Column col(gb_names[i], VT::kNull);
+      const string& col_name = (i < gb_stmt.SelectList().size() &&
+                                !gb_stmt.SelectList()[i].name.empty())
+                                   ? gb_stmt.SelectList()[i].name
+                                   : gb_names[i];
+      Column col(col_name, VT::kNull);
       if (i < gb_stmt.SelectList().size() &&
           gb_stmt.SelectList()[i].expression) {
         const Expr& e = gb_stmt.SelectList()[i].expression;
@@ -13291,9 +13319,10 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(
     for (NamedExpr& item : projection_items) {
       const Expr before = item.expression;
       item.expression = rewrite_unnest_fields(before);
-      if (item.name.empty() && item.expression.get() != before.get() &&
-          IsCol(before) && AsCol(before).name != "*") {
-        item.name = AsCol(before).name;
+      if (item.expression.get() != before.get() && IsCol(before) &&
+          AsCol(before).name != "*" &&
+          (item.name.empty() || item.name == AsCol(before).name)) {
+        item.name = TrailingFieldSegment(AsCol(before).name);
       }
     }
     for (const Expr& ord : bound_order_expressions) {
