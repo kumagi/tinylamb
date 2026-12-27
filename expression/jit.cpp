@@ -1,5 +1,6 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #include "expression/jit_internal.hpp"
+#include "expression/lamb_ssa_codegen.hpp"
 
 #ifdef __clang__
 #pragma clang diagnostic push
@@ -4665,7 +4666,7 @@ JitInt64Kernels::Impl::EnsureFusedGroupAggFn(FusedGroupAggVariant v,
       [&]() -> CompiledSlotResult<FusedGroupAggFn> {
         const StageRecipe& r = *recipe;
         const char* sym = FusedGroupAggSymName(v);
-        const CodegenBuilder::StageGroupedConfig cfg{
+        const StageGroupedConfig cfg{
             .keys = r.group_keys,
             .sym_name = sym,
             .is_dense = (slot & 2U) != 0U,
@@ -4678,15 +4679,11 @@ JitInt64Kernels::Impl::EnsureFusedGroupAggFn(FusedGroupAggVariant v,
         const span<const StageOptResult> p_opts =
             r.use_opt_facts ? span<const StageOptResult>{r.proj_opts}
                             : span<const StageOptResult>{};
-        IrUnit unit(sym);
-        CodegenBuilder(unit).EmitStage(
-            r.program_ptrs, nullptr, {}, {}, r.links, r.decimal_spans,
-            r.stage_ir, /*simd_width=*/0, r.use_opt_facts, nullptr, {},
-            CodegenBuilder::StageVariant::kEntry, nullptr, r.wp_all_unchecked,
-            nullptr, p_opts, r.reduce_aggs, /*reduce_two_limb=*/false, {}, 0ULL,
-            false, false, false, {}, &cfg);
-        ApplyPreferVectorWidth(*unit.mod, tier, r.prefer_vector_width);
-        auto handle = unit.Compile(sym, tier);
+        LambSsaProgram prog = BuildFusedGroupAggSsa(
+            r.program_ptrs, r.decimal_spans, r.stage_ir, r.use_opt_facts,
+            r.wp_all_unchecked, p_opts, r.reduce_aggs, cfg);
+        prog.prefer_vec_width = r.prefer_vector_width;
+        auto handle = CompileLambSsaProgram(prog, tier, sym);
         if (!handle) return {};
         FusedGroupAggFn fn = handle->Lookup<FusedGroupAggFn>(sym);
         if (!fn) return {nullptr, {}, 0, true};

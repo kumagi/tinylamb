@@ -53,6 +53,7 @@
 #include "expression/jit_batch.hpp"
 #include "expression/jit_runtime.hpp"
 #include "expression/lamb_numeric.hpp"
+#include "expression/lamb_ssa.hpp"
 #include "expression/lamb_stage_arena.hpp"
 #include "expression/padded_text.hpp"
 #include "expression/repeated_text.hpp"
@@ -1645,6 +1646,115 @@ struct RegionHooks {
 // Emits into the current LLVM module. No independent instruction stream or
 // interpreter is created between the stage declaration and llvm::IRBuilder.
 struct K5bWindowState;
+struct AliasTag {
+  llvm::MDNode* scope{nullptr};
+  llvm::MDNode* noalias{nullptr};
+};
+
+// C10: one tag per name, each in its own scope and noalias to every other.
+inline vector<AliasTag> DisjointTags(IrUnit& u, llvm::StringRef domain_name,
+                                     span<const string> names,
+                                     vector<llvm::Metadata*>* scopes_out) {
+  llvm::MDBuilder mdb(*u.ctx);
+  auto* domain = mdb.createAliasScopeDomain(domain_name);
+  vector<llvm::Metadata*> scopes;
+  for (const string& name : names)
+    scopes.push_back(mdb.createAliasScope(name, domain));
+  vector<AliasTag> tags;
+  for (size_t i = 0; i < scopes.size(); ++i) {
+    vector<llvm::Metadata*> others = scopes;
+    others.erase(others.begin() + static_cast<ptrdiff_t>(i));
+    tags.push_back({llvm::MDNode::get(*u.ctx, {scopes[i]}),
+                    llvm::MDNode::get(*u.ctx, others)});
+  }
+  if (scopes_out != nullptr) *scopes_out = std::move(scopes);
+  return tags;
+}
+
+inline void TagAlias(llvm::Instruction* inst, llvm::MDNode* scope,
+                     llvm::MDNode* noalias) {
+  if (scope) inst->setMetadata(llvm::LLVMContext::MD_alias_scope, scope);
+  if (noalias) inst->setMetadata(llvm::LLVMContext::MD_noalias, noalias);
+}
+
+inline Val* EmitIsNullBit(IrUnit& u, Val* bitmap, Val* physical,
+                          llvm::MDNode* scope = nullptr,
+                          llvm::MDNode* noalias = nullptr,
+                          bool inbounds = false, bool rotate = false) {
+  auto* word = u.LoadAt(u.i64, bitmap, u.LShr(physical, u.I64(6)), 0, inbounds);
+  TagAlias(word, scope, noalias);
+  Val* bit = rotate ? u.b.CreateCall(u.Intrinsic(Intr::fshr, {u.i64}),
+                                     {word, word, physical})
+                    : u.LShr(word, u.And(physical, u.I64(63)));
+  return u.b.CreateTrunc(bit, u.i1);
+}
+
+inline Val* EmitLaneNullsIr(IrUnit& u, unsigned width, Val* bitmap, Val* row,
+                            bool maybe_absent = false) {
+  if (maybe_absent) {
+    return u.IfElse(
+        u.b.CreateIsNull(bitmap), "nulls.no",
+        [&]() -> Val* {
+          return width == 1U ? static_cast<Val*>(BFalse(u))
+                             : u.b.CreateVectorSplat(width, BFalse(u));
+        },
+        [&]() -> Val* { return EmitLaneNullsIr(u, width, bitmap, row); });
+  }
+  if (width == 1U) return EmitIsNullBit(u, bitmap, row);
+  Val* word = u.LShr(row, u.I64(6));
+  Val* bit = u.And(row, u.I64(63));
+  Val* lo = u.LoadAt(u.i64, bitmap, word);
+  Val* hi = u.IfElse(
+      u.Sgt(bit, u.I64(64U - width)), "nulls.hi",
+      [&]() -> Val* { return u.LoadAt(u.i64, bitmap, u.Add(word, u.I64(1))); },
+      [&]() -> Val* { return u.I64(0); });
+  Val* bits = u.b.CreateCall(u.Intrinsic(Intr::fshr, {u.i64}), {hi, lo, bit});
+  return u.b.CreateBitCast(u.b.CreateTrunc(bits, u.b.getIntNTy(width)),
+                           llvm::FixedVectorType::get(u.i1, width));
+}
+
+template <typename CostFn, typename SoloFn>
+inline vector<vector<size_t>> PlanAggPointerChunks(size_t count,
+                                                   size_t max_ptrs,
+                                                   CostFn&& ptr_cost,
+                                                   SoloFn&& is_solo) {
+  vector<vector<size_t>> chunks;
+  size_t cur = 0;
+  for (size_t a = 0; a < count; ++a) {
+    if (is_solo(a)) {
+      chunks.push_back({a});
+      cur = max_ptrs;
+      continue;
+    }
+    const size_t ap = ptr_cost(a);
+    if (chunks.empty() || cur + ap > max_ptrs) {
+      chunks.emplace_back();
+      cur = 0;
+    }
+    chunks.back().push_back(a);
+    cur += ap;
+  }
+  return chunks;
+}
+
+struct StageGroupedConfig {
+  span<const JitInt64Kernels::StageGroupKeyBinding> keys;
+  const char* sym_name{"tinylamb_group_agg_fused"};
+  bool is_dense{false};
+  bool assume_nonnull{false};
+  uint32_t inline_mask{0};
+  span<const JitInt64Kernels::StarProbeStepSpec> star_steps{};
+  span<const uint8_t> expr_col_sources{};
+  span<const uint8_t> direct_agg_sources{};
+};
+
+LambSsaProgram BuildFusedGroupAggSsa(
+    span<const LambScalar* const> programs,
+    LambScalar::DecimalInputs decimal_inputs, const StageProgram& stage_ir,
+    bool use_opt_facts, bool wp_all_unchecked,
+    span<const StageOptResult> precomputed_proj_opts,
+    span<const StageAggBinding> reduce_aggs, const StageGroupedConfig& grouped);
+
 class CodegenBuilder {
  public:
   enum class StageVariant : uint8_t {
@@ -1662,34 +1772,7 @@ class CodegenBuilder {
   };
 
   explicit CodegenBuilder(IrUnit& unit) : u(unit) {}
-  struct StageGroupedConfig {
-    span<const JitInt64Kernels::StageGroupKeyBinding> keys;
-    const char* sym_name{"tinylamb_group_agg_fused"};
-    bool is_dense{false};
-    bool assume_nonnull{false};
-    uint32_t inline_mask{0};
-    span<const JitInt64Kernels::StarProbeStepSpec> star_steps{};
-    span<const uint8_t> expr_col_sources{};
-    span<const uint8_t> direct_agg_sources{};
-  };
   void EmitBailIf(LFn* fn, Val* bad, BB* bail_bb, const char* tag);
-  void EmitSoaSlotUpdate(LFn* fn, Val* group, const SoaAggSlot& sl,
-                         JitStageAggKind kind, Val* valid, Val* raw,
-                         const K5bWindowState* k5b, Val* k5b_meta, BB* bail_bb,
-                         const char* tag);
-  void EmitSoaCheckAndWindow(LFn* fn, unsigned width, const SoaAggSlot& sl,
-                             JitStageAggKind kind, Val* valid, Val* raw,
-                             Val* w0, BB* bail_bb, const char* ord_tag,
-                             const char* win_tag, K5bWindowState* out_k5b,
-                             Val** out_meta);
-  void EmitMissRowAppend(LFn* fn, Val* row_idx, Val* miss_rows, Val* miss_count,
-                         Val* miss_cap, BB* bail_bb, BB* cont_bb,
-                         const char* tag);
-  Val* EmitFlatAoS16Lookup(LFn* fn, Val* table, Val* mask, Val* key, Val* start,
-                           bool check_wrap = true);
-  Val* EmitHtLookupScalar(LFn* fn, StageProgram::HtLayout layout, Val* table,
-                          Val* p0, Val* p1, Val* key, Val* start_hash,
-                          bool inbounds = false, bool check_wrap = true);
   template <typename CostFn, typename SoloFn>
   static vector<vector<size_t>> PlanAggPointerChunks(size_t count,
                                                      size_t max_ptrs,
@@ -1730,8 +1813,7 @@ class CodegenBuilder {
       span<const JitInt64Kernels::Impl::DerivedShapeSpec> shape_specs = {},
       uint64_t only_roots_mask = 0ULL, bool escape_has_selection = false,
       bool escape_assume_nonnull = false, bool escape_elide_nulls = false,
-      span<const LambScalar::DecimalInput> decimal_outputs = {},
-      const StageGroupedConfig* grouped = nullptr);
+      span<const LambScalar::DecimalInput> decimal_outputs = {});
 
  private:
   // One loop over groups of `width` rows (W in {1, 2, 4, 8, 16, 32, 64}): the
@@ -1895,29 +1977,12 @@ class CodegenBuilder {
   }
 
  public:
-  struct AliasTag {
-    llvm::MDNode* scope;
-    llvm::MDNode* noalias;
-  };
+  using AliasTag = jit_detail::AliasTag;
 
-  // C10: one tag per name, each in its own scope and noalias to every other.
   static vector<AliasTag> DisjointTags(IrUnit& u, llvm::StringRef domain_name,
                                        span<const string> names,
                                        vector<llvm::Metadata*>* scopes_out) {
-    llvm::MDBuilder mdb(*u.ctx);
-    auto* domain = mdb.createAliasScopeDomain(domain_name);
-    vector<llvm::Metadata*> scopes;
-    for (const string& name : names)
-      scopes.push_back(mdb.createAliasScope(name, domain));
-    vector<AliasTag> tags;
-    for (size_t i = 0; i < scopes.size(); ++i) {
-      vector<llvm::Metadata*> others = scopes;
-      others.erase(others.begin() + static_cast<ptrdiff_t>(i));
-      tags.push_back({llvm::MDNode::get(*u.ctx, {scopes[i]}),
-                      llvm::MDNode::get(*u.ctx, others)});
-    }
-    if (scopes_out != nullptr) *scopes_out = std::move(scopes);
-    return tags;
+    return jit_detail::DisjointTags(u, domain_name, names, scopes_out);
   }
 
   // Memory `bases` that no other group of the same function overlaps.
@@ -1945,8 +2010,7 @@ class CodegenBuilder {
 
   static void TagAlias(llvm::Instruction* inst, llvm::MDNode* scope,
                        llvm::MDNode* noalias) {
-    if (scope) inst->setMetadata(llvm::LLVMContext::MD_alias_scope, scope);
-    if (noalias) inst->setMetadata(llvm::LLVMContext::MD_noalias, noalias);
+    jit_detail::TagAlias(inst, scope, noalias);
   }
 
  private:
@@ -2678,13 +2742,8 @@ K5bWindowState MakeZeroK5bState(IrUnit& u, unsigned W);
 K5bWindowState EmitK5bWindowStep(IrUnit& u, unsigned W, Val* bits, Val* keep,
                                  Val* w0_i64, const K5bWindowState& st,
                                  bool two_limb, bool split_oow);
-K5bWindowState EmitK5bWindow3Step(IrUnit& u, unsigned W, Val* bits, Val* keep,
-                                  Val* w0_i64, const K5bWindowState& st);
-Val* EmitExtremeBetter(IrUnit& u, JitStageAggKind kind, Val* a, Val* b);
 Val* EmitIsFiniteBits(IrUnit& u, Val* bits);
 Val* EmitIsInfBits(IrUnit& u, Val* bits);
-pair<Val*, Val*> EmitInlineSumStep(IrUnit& u, Val* cur, Val* x,
-                                   Val* empty_or_null);
 Val* EmitHashInt64(IrUnit& u, Val* k);
 Val* EmitHashCombine64(IrUnit& u, Val* h1, Val* h2);
 Val* EmitRecord16(IrUnit& u, Val* base, Val* index, uint64_t off = 0);

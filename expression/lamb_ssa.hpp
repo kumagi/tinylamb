@@ -240,6 +240,10 @@ enum class SsaOp : uint8_t {
              // Bool(W).
   kGather,   // Masked gather: `op[0] = base_ptr`, `op[1] = idx_vec`, `op[2] =
              // mask`, `op[3] = passthru`.
+  kMaskedLoad,     // Contiguous masked vector load: `op[0]=base`, `op[1]=idx`,
+                   // `op[2]=mask`, `op[3]=passthru`, `aux=align`.
+  kMaskedStore,    // Contiguous masked vector store: `op[0]=base`, `op[1]=idx`,
+                   // `op[2]=val`, `op[3]=mask`, `aux=align`.
   kCompressStore,  // AVX-512 vpcompress / AVX2 LUT / NEON tbl: `op[0] = dst`,
                    // `op[1] = cursor`, `op[2] = val_vec`, `op[3] = mask` ->
                    // new_cursor.
@@ -247,11 +251,13 @@ enum class SsaOp : uint8_t {
                // (locality << 1)`.
   kIsNullPtr,  // `op[0] == nullptr` -> Bool(1).
   kIsNotNullPtr,  // `op[0] != nullptr` -> Bool(1).
+  kPtrToInt,      // Alignment check only: `op[0]=ptr` -> I64(1).
 
   // --- Integer / Bitwise / Floating-Point ALU (all lane-polymorphic) ---
   kAdd,
   kSub,
   kMul,
+  kSignedMulHi64,  // Signed 64x64 -> high 64 bits (scalar or <W x i64>).
   kSDiv,
   kSRem,
   kUDiv,
@@ -265,8 +271,11 @@ enum class SsaOp : uint8_t {
   kShl,
   kLShr,
   kAShr,
+  kFshl,  // Funnel shift left: `op[0]=hi`, `op[1]=lo`, `op[2]=shift`.
+  kFshr,  // Funnel shift right: `op[0]=hi`, `op[1]=lo`, `op[2]=shift`.
   kPopcnt,
   kCttz,  // Count trailing zeros (`imm = is_zero_undef ? 1 : 0`).
+  kCtlz,  // Count leading zeros (`imm = is_zero_undef ? 1 : 0`).
   kBlsr,  // Clear lowest set bit: `x & (x - 1)`.
   kByteSwap,
   kFAdd,
@@ -296,17 +305,20 @@ enum class SsaOp : uint8_t {
   kUIToFP,
   kFPToSI,
   kBitCast,
-  kSplat,        // Broadcast scalar `op[0]` to `type.lanes`.
-  kIota,         // Vector step `{op[0], op[0]+1, ..., op[0]+W-1}` in `type`.
-  kExtractLane,  // Extract scalar lane `aux` from vector `op[0]`.
-  kInsertLane,   // Insert scalar `op[1]` at lane `aux` in vector `op[0]`.
-  kBitMask,      // Pack `<W x i1>` mask `op[0]` to integer bitmask
-                 // `U64(1)`/`U32(1)`.
-  kReduceAdd,    // Horizontal vector integer sum -> scalar.
-  kReduceOr,     // Horizontal vector bitwise/bool OR -> scalar.
-  kReduceAnd,    // Horizontal vector bitwise/bool AND -> scalar.
-  kReduceSMin,   // Horizontal signed integer min -> scalar.
-  kReduceSMax,   // Horizontal signed integer max -> scalar.
+  kSplat,         // Broadcast scalar `op[0]` to `type.lanes`.
+  kIota,          // Vector step `{op[0], op[0]+1, ..., op[0]+W-1}` in `type`.
+  kExtractLane,   // Extract scalar lane `aux` from vector `op[0]`.
+  kInsertLane,    // Insert scalar `op[1]` at lane `aux` in vector `op[0]`.
+  kDeinterleave,  // Extract even (`aux=0`) or odd (`aux=1`) lanes from <2W>.
+  kBitMask,       // Pack `<W x i1>` mask `op[0]` to integer bitmask
+                  // `U64(1)`/`U32(1)`.
+  kReduceAdd,     // Horizontal vector integer sum -> scalar.
+  kReduceOr,      // Horizontal vector bitwise/bool OR -> scalar.
+  kReduceAnd,     // Horizontal vector bitwise/bool AND -> scalar.
+  kReduceSMin,    // Horizontal signed integer min -> scalar.
+  kReduceSMax,    // Horizontal signed integer max -> scalar.
+  kReduceFMin,    // Horizontal strict ordered float min -> scalar.
+  kReduceFMax,    // Horizontal strict ordered float max -> scalar.
 
   // --- Unified Database Primitives (lane-polymorphic where applicable) ---
   kHashInt64,      // Canonical K14 SplitMix64 finalizer (scalar or <W x i64>).
@@ -316,6 +328,9 @@ enum class SsaOp : uint8_t {
   kFastLanesUnpack,  // FastLanes 1024-value LE bitpack decode (`op[0]=packed`,
                      // `op[1]=row`, `op[2]=base`, `op[3]=stride`,
                      // `aux=bit_width`).
+  kBitUnpack,        // Scalar packed-column bit unpack (`op[0]=codes`,
+                     // `op[1]=idx`, `op[2]=bytes`, `op[3]=last`, `aux=bits`,
+                     // `flags=(msb?1)|(bounds?2)|(fastlanes?4)`).
   kSimdByteLut16,    // 16-byte SIMD pshufb/tbl1 lookup (`op[0]=tbl16`,
                      // `op[1]=idx`).
   kExactF64WinStep,  // K5b 2/3-limb register window accumulate step.
@@ -439,15 +454,27 @@ struct SsaExternalCallSpec {
   bool readonly{false};
   bool no_sync_no_free{true};
   uint8_t alias_group{0};  // Alias domain affected by this call (0 = none).
-  std::vector<uint8_t> readonly_args;
-  std::vector<uint8_t> nonnull_args;
+  std::vector<uint8_t> readonly_args{};
+  std::vector<uint8_t> nonnull_args{};
+  SsaType ret_type2{SsaType::Void()};
+  // 0 = derive from `readonly`; 1 = pure none; 2 = Ref/Ref;
+  // 3 = ModRef/Ref/ModRef/ModRef (write_arg_read_other);
+  // 4 = ModRef/Ref/ModRef (numeric_ptr);
+  // 5 = ModRef/ModRef/ModRef (arena_alloc);
+  // 6 = ModRef/ModRef/ModRef/ModRef (arena_alloc_errno).
+  uint8_t mem_mode{0};
+  std::vector<uint8_t> nocapture_args{};
+  bool noalias_outputs{false};
+  bool noalias_in_and_out{false};
   bool operator==(const SsaExternalCallSpec&) const = default;
 };
 
 struct SsaConstTable {
   std::string name;
-  std::vector<uint32_t> words;
-  std::vector<uint64_t> words64;
+  std::vector<uint32_t> words{};
+  std::vector<uint64_t> words64{};
+  std::vector<uint8_t> bytes{};
+  std::vector<double> doubles{};
   uint8_t alias_set{0};
   bool is_mutable{false};
   bool operator==(const SsaConstTable&) const = default;
@@ -461,13 +488,16 @@ struct LambSsaProgram {
   bool is_explicit_simd{false};  // Selects Tier A-Vec vs Tier A-Scalar.
   bool is_internal{false};       // InternalLinkage helper inside a module.
   bool no_inline{false};
+  bool cold{false};
   bool preserve_most{false};
   bool disable_loop_vec{false};
   bool no_sync_no_free{false};
-  // 0 = default; 1..4 = HelperMemoryEffects(Arg=ModRef, Other={Ref|ModRef},
-  // Inaccessible={NoModRef|ModRef}) matching OpenGroupAggFn.
+  // 0 = default; 1..4 = GroupAgg modes; 5 = Ref/Ref; 6 = Ref/ModRef;
+  // 7 = ModRef/Ref; 8 = ModRef/ModRef (no inaccessible).
   uint8_t fn_mem_mode{0};
   uint16_t prefer_vec_width{0};
+  std::vector<uint8_t> out_alias_ids{};
+  uint8_t arena_alias_id{0};
   std::vector<SsaParam> params;
   std::vector<SsaAliasDomain> alias_domains;
   std::vector<SsaExternalCallSpec> call_specs;
@@ -519,6 +549,10 @@ class LambSsaBuilder {
                          uint8_t alias_set = 0);
   uint32_t AddConstTable64(std::string name, std::vector<uint64_t> words,
                            uint8_t alias_set = 0, bool is_mutable = false);
+  uint32_t AddConstTableBytes(std::string name, std::vector<uint8_t> bytes,
+                              uint8_t alias_set = 0);
+  uint32_t AddConstTableF64(std::string name, std::vector<double> doubles,
+                            uint8_t alias_set = 0);
 
   // Registers an internal helper function inside this module.
   uint32_t AddHelper(LambSsaProgram helper);
@@ -558,16 +592,24 @@ class LambSsaBuilder {
   SsaValueId Load(SsaValueId ptr, SsaType ty, uint32_t align = 0,
                   bool is_volatile = false);
   SsaValueId LoadAt(SsaValueId base, SsaValueId index, SsaType ty,
-                    uint32_t align = 0, bool is_volatile = false);
+                    uint32_t align = 0, bool is_volatile = false,
+                    bool nofpclass = false);
   void Store(SsaValueId ptr, SsaValueId val, uint32_t align = 0);
   void StoreAt(SsaValueId base, SsaValueId index, SsaValueId val,
                uint32_t align = 0);
   SsaValueId LoadBit(SsaValueId bm_ptr, SsaValueId row, uint8_t w = 1,
                      bool maybe_absent = false, bool rotate = false);
   SsaValueId Gather(SsaValueId base, SsaValueId idx, SsaValueId mask,
-                    SsaValueId pass_thru, SsaType out_ty);
+                    SsaValueId pass_thru, SsaType out_ty, uint32_t align = 0,
+                    bool byte_indexed = false);
+  SsaValueId MaskedLoad(SsaValueId base, SsaValueId index, SsaValueId mask,
+                        SsaValueId pass_thru, SsaType out_ty,
+                        uint32_t align = 0);
+  void MaskedStore(SsaValueId base, SsaValueId index, SsaValueId val,
+                   SsaValueId mask, uint32_t align = 0);
   SsaValueId IsNullPtr(SsaValueId ptr);
   SsaValueId IsNotNullPtr(SsaValueId ptr);
+  SsaValueId PtrToInt(SsaValueId ptr);
   void Prefetch(SsaValueId ptr, bool for_write = false, uint8_t locality = 1);
 
   SsaValueId Add(SsaValueId a, SsaValueId b,
@@ -576,17 +618,24 @@ class LambSsaBuilder {
                  SsaCheckMode mode = SsaCheckMode::kWrap);
   SsaValueId Mul(SsaValueId a, SsaValueId b,
                  SsaCheckMode mode = SsaCheckMode::kWrap);
+  SsaValueId SignedMulHi64(SsaValueId a, SsaValueId b);
   SsaValueId SDiv(SsaValueId a, SsaValueId b);
   SsaValueId SRem(SsaValueId a, SsaValueId b);
+  SsaValueId UDiv(SsaValueId a, SsaValueId b);
+  SsaValueId URem(SsaValueId a, SsaValueId b);
   SsaValueId Neg(SsaValueId a);
   SsaValueId Abs(SsaValueId a);
   SsaValueId And(SsaValueId a, SsaValueId b);
   SsaValueId Or(SsaValueId a, SsaValueId b);
+  SsaValueId LAnd(SsaValueId a, SsaValueId b);
+  SsaValueId LOr(SsaValueId a, SsaValueId b);
   SsaValueId Xor(SsaValueId a, SsaValueId b);
   SsaValueId Not(SsaValueId a);
   SsaValueId Shl(SsaValueId a, SsaValueId b);
   SsaValueId LShr(SsaValueId a, SsaValueId b);
   SsaValueId AShr(SsaValueId a, SsaValueId b);
+  SsaValueId Fshl(SsaValueId hi, SsaValueId lo, SsaValueId shift);
+  SsaValueId Fshr(SsaValueId hi, SsaValueId lo, SsaValueId shift);
   SsaValueId ICmp(SsaCmpPred pred, SsaValueId a, SsaValueId b);
   SsaValueId FCmp(SsaCmpPred pred, SsaValueId a, SsaValueId b);
   SsaValueId InRange(SsaValueId x, SsaValueId lo, SsaValueId hi, uint8_t flags);
@@ -603,6 +652,11 @@ class LambSsaBuilder {
   SsaValueId FMul(SsaValueId a, SsaValueId b);
   SsaValueId FDiv(SsaValueId a, SsaValueId b);
   SsaValueId FNeg(SsaValueId a);
+  SsaValueId FAbs(SsaValueId a);
+  SsaValueId FSqrt(SsaValueId a);
+  SsaValueId FFloor(SsaValueId a);
+  SsaValueId FCeil(SsaValueId a);
+  SsaValueId FTrunc(SsaValueId a);
   SsaValueId FRound(SsaValueId a);
   SsaValueId ByteSwap(SsaValueId a);
   SsaValueId IsFinite(SsaValueId a);
@@ -612,9 +666,11 @@ class LambSsaBuilder {
   SsaValueId Iota(SsaValueId base, SsaType vec_ty);
   SsaValueId ExtractLane(SsaValueId vec, uint32_t lane, SsaType elem_ty);
   SsaValueId InsertLane(SsaValueId vec, SsaValueId elem, uint32_t lane);
+  SsaValueId Deinterleave(SsaValueId vec_2w, bool odd);
   SsaValueId BitMask(SsaValueId mask_vec, SsaType dst);
   SsaValueId Popcnt(SsaValueId x);
   SsaValueId Cttz(SsaValueId x, bool is_zero_undef = true);
+  SsaValueId Ctlz(SsaValueId x, bool is_zero_undef = false);
   SsaValueId Blsr(SsaValueId x);
   SsaValueId SwissTagMatch16(SsaValueId ctrl16, SsaValueId tag16);
   SsaValueId SimdByteLut16(SsaValueId tbl16, SsaValueId idx);
@@ -628,9 +684,16 @@ class LambSsaBuilder {
   SsaValueId ForBpUnpack(SsaValueId packed, SsaValueId row, SsaValueId base,
                          SsaValueId stride, uint8_t bit_width, bool fastlanes,
                          bool msb_first, SsaType out_ty);
+  SsaValueId BitUnpack(SsaValueId codes, SsaValueId idx, SsaValueId bytes,
+                       SsaValueId last, uint8_t bits, bool msb_first,
+                       bool bounds_checked, bool fastlanes);
   SsaValueId ReduceAdd(SsaValueId vec);
   SsaValueId ReduceOr(SsaValueId vec);
   SsaValueId ReduceAnd(SsaValueId vec);
+  SsaValueId ReduceSMin(SsaValueId vec);
+  SsaValueId ReduceSMax(SsaValueId vec);
+  SsaValueId ReduceFMin(SsaValueId vec);
+  SsaValueId ReduceFMax(SsaValueId vec);
   SsaValueId HashInt64(SsaValueId key);
   SsaValueId HashCombine64(SsaValueId h1, SsaValueId h2);
   std::array<SsaValueId, 6> ExactF64WinStep(SsaValueId bits, SsaValueId keep,
@@ -646,8 +709,11 @@ class LambSsaBuilder {
                            SsaValueId mask);
   SsaValueId CallBc(uint32_t spec_id, std::span<const SsaValueId> args);
   SsaValueId CallCold(uint32_t spec_id, std::span<const SsaValueId> args);
+  std::pair<SsaValueId, SsaValueId> CallCold2(uint32_t spec_id,
+                                              std::span<const SsaValueId> args);
   SsaValueId CallInternal(uint32_t helper_idx, std::span<const SsaValueId> args,
-                          SsaType ret_ty = SsaType::Void());
+                          SsaType ret_ty = SsaType::Void(),
+                          bool tail_call = false);
   SsaValueId ConstTablePtr(uint32_t table_idx, uint8_t alias_set = 0);
 
   // Structured region builders:

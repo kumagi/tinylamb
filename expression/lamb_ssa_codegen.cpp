@@ -173,13 +173,25 @@ class LambSsaEmitter {
                              ext_const_tables->end());
     }
     for (const SsaConstTable& ct : prog.const_tables) {
-      llvm::Constant* init =
-          !ct.words64.empty() ? llvm::ConstantDataArray::get(*u.ctx, ct.words64)
-                              : llvm::ConstantDataArray::get(*u.ctx, ct.words);
+      llvm::Constant* init = nullptr;
+      uint32_t align = 4U;
+      if (!ct.bytes.empty()) {
+        init = llvm::ConstantDataArray::get(*u.ctx, ct.bytes);
+        align = 8U;
+      } else if (!ct.doubles.empty()) {
+        init = llvm::ConstantDataArray::get(*u.ctx, ct.doubles);
+        align = 8U;
+      } else if (!ct.words64.empty()) {
+        init = llvm::ConstantDataArray::get(*u.ctx, ct.words64);
+        align = 8U;
+      } else {
+        init = llvm::ConstantDataArray::get(*u.ctx, ct.words);
+        align = 4U;
+      }
       auto* gv = new llvm::GlobalVariable(
           *u.mod, init->getType(), /*isConstant=*/!ct.is_mutable,
           llvm::GlobalValue::PrivateLinkage, init, ct.name);
-      gv->setAlignment(llvm::Align(!ct.words64.empty() ? 8U : 4U));
+      gv->setAlignment(llvm::Align(align));
       gv->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
       const_table_gvs.push_back(gv);
     }
@@ -219,6 +231,7 @@ class LambSsaEmitter {
     fn->addFnAttr(llvm::Attribute::NoUnwind);
     fn->addFnAttr(llvm::Attribute::WillReturn);
     if (prog.no_inline) fn->addFnAttr(llvm::Attribute::NoInline);
+    if (prog.cold) fn->addFnAttr(llvm::Attribute::Cold);
 #if defined(__clang__) && (defined(__x86_64__) || defined(__aarch64__))
     if (prog.preserve_most && tier != JitCompileTier::kTierD) {
       fn->setCallingConv(llvm::CallingConv::PreserveMost);
@@ -255,14 +268,27 @@ class LambSsaEmitter {
         }
       }
       if (prog.fn_mem_mode != 0U) {
-        const bool other_writes =
-            prog.fn_mem_mode == 2U || prog.fn_mem_mode == 4U;
-        const bool prefetches =
-            prog.fn_mem_mode == 3U || prog.fn_mem_mode == 4U;
-        SetFunctionMemoryEffects(
-            fn,
-            HelperMemoryEffects(MR::ModRef, other_writes ? MR::ModRef : MR::Ref,
-                                prefetches ? MR::ModRef : MR::NoModRef));
+        if (prog.fn_mem_mode <= 4U) {
+          const bool other_writes =
+              prog.fn_mem_mode == 2U || prog.fn_mem_mode == 4U;
+          const bool prefetches =
+              prog.fn_mem_mode == 3U || prog.fn_mem_mode == 4U;
+          SetFunctionMemoryEffects(
+              fn, HelperMemoryEffects(MR::ModRef,
+                                      other_writes ? MR::ModRef : MR::Ref,
+                                      prefetches ? MR::ModRef : MR::NoModRef));
+        } else if (prog.fn_mem_mode == 5U) {
+          SetFunctionMemoryEffects(fn, HelperMemoryEffects(MR::Ref, MR::Ref));
+        } else if (prog.fn_mem_mode == 6U) {
+          SetFunctionMemoryEffects(fn,
+                                   HelperMemoryEffects(MR::Ref, MR::ModRef));
+        } else if (prog.fn_mem_mode == 7U) {
+          SetFunctionMemoryEffects(fn,
+                                   HelperMemoryEffects(MR::ModRef, MR::Ref));
+        } else if (prog.fn_mem_mode == 8U) {
+          SetFunctionMemoryEffects(fn,
+                                   HelperMemoryEffects(MR::ModRef, MR::ModRef));
+        }
       }
       if (prog.no_sync_no_free) {
         fn->addFnAttr(llvm::Attribute::NoSync);
@@ -319,11 +345,34 @@ class LambSsaEmitter {
     std::vector<std::string> names;
     names.reserve(prog.alias_domains.size());
     for (const auto& d : prog.alias_domains) names.push_back(d.name);
-    const auto tags = CodegenBuilder::DisjointTags(
+    std::vector<llvm::Metadata*> scopes;
+    const auto tags = jit_detail::DisjointTags(
         u, prog.alias_domain_name.empty() ? "tl_ssa" : prog.alias_domain_name,
-        names, nullptr);
+        names, &scopes);
+    std::unordered_map<uint8_t, llvm::Metadata*> scope_by_id;
     for (size_t i = 0; i < prog.alias_domains.size(); ++i) {
-      alias_tags[prog.alias_domains[i].id] = tags[i];
+      const uint8_t id = prog.alias_domains[i].id;
+      alias_tags[id] = tags[i];
+      scope_by_id[id] = scopes[i];
+    }
+    if (!prog.out_alias_ids.empty()) {
+      std::vector<llvm::Metadata*> out_scopes;
+      out_scopes.reserve(prog.out_alias_ids.size());
+      for (const uint8_t oid : prog.out_alias_ids) {
+        if (const auto it = scope_by_id.find(oid); it != scope_by_id.end()) {
+          out_scopes.push_back(it->second);
+        }
+      }
+      if (!out_scopes.empty()) {
+        all_out_md = llvm::MDNode::get(*u.ctx, out_scopes);
+      }
+    }
+    if (prog.arena_alias_id != 0U) {
+      if (const auto it = alias_tags.find(prog.arena_alias_id);
+          it != alias_tags.end()) {
+        arena_scope_md = it->second.scope;
+        in_and_out_md = it->second.noalias;
+      }
     }
   }
 
@@ -331,7 +380,7 @@ class LambSsaEmitter {
     if (tier == JitCompileTier::kTierD || alias_id == 0U) return;
     const auto it = alias_tags.find(alias_id);
     if (it == alias_tags.end()) return;
-    CodegenBuilder::TagAlias(inst, it->second.scope, it->second.noalias);
+    jit_detail::TagAlias(inst, it->second.scope, it->second.noalias);
   }
 
   llvm::MDNode* BranchWeightsFor(SsaBranchHint hint) const {
@@ -460,6 +509,9 @@ class LambSsaEmitter {
                             : std::max<uint32_t>(inst.type.ElemBytes(), 1U);
           auto* ld = u.b.CreateAlignedLoad(lty, elem_ptr, llvm::Align(align));
           if ((inst.flags & 1U) != 0U) ld->setVolatile(true);
+          if ((inst.flags & 2U) != 0U && tier != JitCompileTier::kTierD) {
+            SetNoFpClassNanInfMetadata(ld);
+          }
           TagMemOp(ld, prog.insts[base_id].type.alias_set);
           vals[id] = ld;
           break;
@@ -508,9 +560,8 @@ class LambSsaEmitter {
             vals[id] = Trunc(u, bit, u.i1);
             break;
           }
-          CodegenBuilder cb(u);
-          llvm::Value* bits = cb.EmitLaneNulls(inst.type.lanes, V(bm_id),
-                                               V(row_id), maybe_absent);
+          llvm::Value* bits = EmitLaneNullsIr(u, inst.type.lanes, V(bm_id),
+                                              V(row_id), maybe_absent);
           if (bm_alias != 0U && tier != JitCompileTier::kTierD) {
             if (auto* bb = u.b.GetInsertBlock()) {
               for (auto it = bb->rbegin(); it != bb->rend(); ++it) {
@@ -549,15 +600,54 @@ class LambSsaEmitter {
           const SsaValueId idx_id = prog.Operand(id, 1);
           const SsaValueId mask_id = prog.Operand(id, 2);
           const SsaValueId pass_id = prog.Operand(id, 3);
-          llvm::Type* elem_ty = ToLlvmScalarType(u, inst.type.kind);
+          const bool byte_idx = (inst.flags & 1U) != 0U;
+          llvm::Type* gep_ty =
+              byte_idx ? u.i8 : ToLlvmScalarType(u, inst.type.kind);
           llvm::Value* ptrs =
-              u.b.CreateInBoundsGEP(elem_ty, V(base_id), V(idx_id));
-          auto* call = u.b.CreateMaskedGather(
-              ToLlvmType(u, inst.type), ptrs,
-              llvm::Align(std::max<uint32_t>(inst.type.ElemBytes(), 1U)),
-              V(mask_id), V(pass_id));
+              u.b.CreateInBoundsGEP(gep_ty, V(base_id), V(idx_id));
+          const uint32_t align =
+              inst.aux != 0 ? inst.aux
+                            : std::max<uint32_t>(inst.type.ElemBytes(), 1U);
+          auto* call = u.b.CreateMaskedGather(ToLlvmType(u, inst.type), ptrs,
+                                              llvm::Align(align), V(mask_id),
+                                              V(pass_id));
           TagMemOp(call, prog.insts[base_id].type.alias_set);
           vals[id] = call;
+          break;
+        }
+        case SsaOp::kMaskedLoad: {
+          const SsaValueId base_id = prog.Operand(id, 0);
+          const SsaValueId idx_id = prog.Operand(id, 1);
+          const SsaValueId mask_id = prog.Operand(id, 2);
+          const SsaValueId pass_id = prog.Operand(id, 3);
+          llvm::Type* elem_ty = ToLlvmScalarType(u, inst.type.kind);
+          llvm::Value* ptr =
+              u.b.CreateInBoundsGEP(elem_ty, V(base_id), V(idx_id));
+          const uint32_t align =
+              inst.aux != 0 ? inst.aux
+                            : std::max<uint32_t>(inst.type.ElemBytes(), 1U);
+          auto* call =
+              u.b.CreateMaskedLoad(ToLlvmType(u, inst.type), ptr,
+                                   llvm::Align(align), V(mask_id), V(pass_id));
+          TagMemOp(call, prog.insts[base_id].type.alias_set);
+          vals[id] = call;
+          break;
+        }
+        case SsaOp::kMaskedStore: {
+          const SsaValueId base_id = prog.Operand(id, 0);
+          const SsaValueId idx_id = prog.Operand(id, 1);
+          const SsaValueId val_id = prog.Operand(id, 2);
+          const SsaValueId mask_id = prog.Operand(id, 3);
+          const SsaType vty = prog.insts[val_id].type;
+          llvm::Type* elem_ty = ToLlvmScalarType(u, vty.kind);
+          llvm::Value* ptr =
+              u.b.CreateInBoundsGEP(elem_ty, V(base_id), V(idx_id));
+          const uint32_t align = inst.aux != 0
+                                     ? inst.aux
+                                     : std::max<uint32_t>(vty.ElemBytes(), 1U);
+          auto* call = u.b.CreateMaskedStore(V(val_id), ptr, llvm::Align(align),
+                                             V(mask_id));
+          TagMemOp(call, prog.insts[base_id].type.alias_set);
           break;
         }
         case SsaOp::kCompressStore: {
@@ -566,10 +656,17 @@ class LambSsaEmitter {
           const SsaValueId vec_id = prog.Operand(id, 2);
           const SsaValueId mask_id = prog.Operand(id, 3);
           llvm::Value* cursor = V(cur_id);
-          EmitCompressStore(u, fn, V(vec_id), V(dst_id), cursor, V(mask_id),
-                            prog.insts[vec_id].type.lanes,
-                            prog.insts[vec_id].type.ElemBytes() == 8U,
-                            host_features);
+          const SsaType vty = prog.insts[vec_id].type;
+          if (vty.ElemBytes() == 2U) {
+            llvm::Value* dst_ptr = u.b.CreateInBoundsGEP(
+                ToLlvmScalarType(u, vty.kind), V(dst_id), cursor);
+            auto* cs = u.b.CreateMaskedCompressStore(
+                V(vec_id), dst_ptr, llvm::Align(alignof(uint16_t)), V(mask_id));
+            TagMemOp(cs, prog.insts[dst_id].type.alias_set);
+          } else {
+            EmitCompressStore(u, fn, V(vec_id), V(dst_id), cursor, V(mask_id),
+                              vty.lanes, vty.ElemBytes() == 8U, host_features);
+          }
           // Tag newly emitted compressstore / store instructions (including
           // across helper blocks created by AVX2/NEON compressstore lowering).
           const uint8_t dst_alias = prog.insts[dst_id].type.alias_set;
@@ -625,6 +722,9 @@ class LambSsaEmitter {
           vals[id] = u.Ne(p, llvm::Constant::getNullValue(p->getType()));
           break;
         }
+        case SsaOp::kPtrToInt:
+          vals[id] = u.b.CreatePtrToInt(V(prog.Operand(id, 0)), u.i64);
+          break;
 
         // --- ALU ---
         case SsaOp::kAdd: {
@@ -701,6 +801,10 @@ class LambSsaEmitter {
           vals[id] = u.b.CreateMul(lhs, rhs, "", nuw, nsw);
           break;
         }
+        case SsaOp::kSignedMulHi64:
+          vals[id] = EmitSignedMulHi64(u, V(prog.Operand(id, 0)),
+                                       V(prog.Operand(id, 1)));
+          break;
         case SsaOp::kSDiv:
           vals[id] =
               u.b.CreateSDiv(V(prog.Operand(id, 0)), V(prog.Operand(id, 1)));
@@ -727,10 +831,17 @@ class LambSsaEmitter {
           break;
         }
         case SsaOp::kAnd:
-          vals[id] = u.And(V(prog.Operand(id, 0)), V(prog.Operand(id, 1)));
+          vals[id] =
+              (inst.flags & 1U) != 0U
+                  ? u.b.CreateLogicalAnd(V(prog.Operand(id, 0)),
+                                         V(prog.Operand(id, 1)))
+                  : u.And(V(prog.Operand(id, 0)), V(prog.Operand(id, 1)));
           break;
         case SsaOp::kOr:
-          vals[id] = u.Or(V(prog.Operand(id, 0)), V(prog.Operand(id, 1)));
+          vals[id] = (inst.flags & 1U) != 0U
+                         ? u.b.CreateLogicalOr(V(prog.Operand(id, 0)),
+                                               V(prog.Operand(id, 1)))
+                         : u.Or(V(prog.Operand(id, 0)), V(prog.Operand(id, 1)));
           break;
         case SsaOp::kXor:
           vals[id] = u.Xor(V(prog.Operand(id, 0)), V(prog.Operand(id, 1)));
@@ -747,6 +858,20 @@ class LambSsaEmitter {
         case SsaOp::kAShr:
           vals[id] = AShr(u, V(prog.Operand(id, 0)), V(prog.Operand(id, 1)));
           break;
+        case SsaOp::kFshl: {
+          llvm::Value* hi = V(prog.Operand(id, 0));
+          vals[id] = u.b.CreateCall(
+              u.Intrinsic(Intr::fshl, {hi->getType()}),
+              {hi, V(prog.Operand(id, 1)), V(prog.Operand(id, 2))});
+          break;
+        }
+        case SsaOp::kFshr: {
+          llvm::Value* hi = V(prog.Operand(id, 0));
+          vals[id] = u.b.CreateCall(
+              u.Intrinsic(Intr::fshr, {hi->getType()}),
+              {hi, V(prog.Operand(id, 1)), V(prog.Operand(id, 2))});
+          break;
+        }
         case SsaOp::kPopcnt: {
           llvm::Value* x = V(prog.Operand(id, 0));
           vals[id] =
@@ -756,6 +881,12 @@ class LambSsaEmitter {
         case SsaOp::kCttz: {
           llvm::Value* x = V(prog.Operand(id, 0));
           vals[id] = u.b.CreateCall(u.Intrinsic(Intr::cttz, {x->getType()}),
+                                    {x, inst.imm != 0 ? BTrue(u) : BFalse(u)});
+          break;
+        }
+        case SsaOp::kCtlz: {
+          llvm::Value* x = V(prog.Operand(id, 0));
+          vals[id] = u.b.CreateCall(u.Intrinsic(Intr::ctlz, {x->getType()}),
                                     {x, inst.imm != 0 ? BTrue(u) : BFalse(u)});
           break;
         }
@@ -926,6 +1057,17 @@ class LambSsaEmitter {
           vals[id] = u.b.CreateInsertElement(
               V(prog.Operand(id, 0)), V(prog.Operand(id, 1)), u.I64(inst.aux));
           break;
+        case SsaOp::kDeinterleave: {
+          llvm::Value* v = V(prog.Operand(id, 0));
+          const unsigned w = inst.type.lanes;
+          llvm::SmallVector<int, 16> mask;
+          mask.reserve(w);
+          for (unsigned k = 0; k < w; ++k) {
+            mask.push_back(static_cast<int>(2U * k + (inst.aux & 1U)));
+          }
+          vals[id] = u.b.CreateShuffleVector(v, v, mask);
+          break;
+        }
         case SsaOp::kBitMask: {
           llvm::Value* mv = V(prog.Operand(id, 0));
           const uint8_t w = prog.insts[prog.Operand(id, 0)].type.lanes;
@@ -947,6 +1089,16 @@ class LambSsaEmitter {
           break;
         case SsaOp::kReduceSMax:
           vals[id] = u.b.CreateIntMaxReduce(V(prog.Operand(id, 0)), true);
+          break;
+        case SsaOp::kReduceFMin:
+          vals[id] = EmitHorizontalExtreme(
+              u, JitStageAggKind::kMinDouble, V(prog.Operand(id, 0)),
+              prog.insts[prog.Operand(id, 0)].type.lanes);
+          break;
+        case SsaOp::kReduceFMax:
+          vals[id] = EmitHorizontalExtreme(
+              u, JitStageAggKind::kMaxDouble, V(prog.Operand(id, 0)),
+              prog.insts[prog.Operand(id, 0)].type.lanes);
           break;
 
         // --- Unified Database Primitives ---
@@ -1034,6 +1186,38 @@ class LambSsaEmitter {
           llvm::Value* ext = u.b.CreateZExtOrTrunc(codes, out_ty);
           vals[id] = u.Add(splat_elem(V(base_id)),
                            u.Mul(ext, splat_elem(V(stride_id))));
+          break;
+        }
+        case SsaOp::kBitUnpack: {
+          const SsaValueId codes_id = prog.Operand(id, 0);
+          const SsaValueId idx_id = prog.Operand(id, 1);
+          const SsaValueId bytes_id = prog.Operand(id, 2);
+          const SsaValueId last_id = prog.Operand(id, 3);
+          const bool msb = (inst.flags & 1U) != 0U;
+          const bool bounds = (inst.flags & 2U) != 0U;
+          const bool fastlanes = (inst.flags & 4U) != 0U;
+          vals[id] = EmitBitUnpackCode(
+              u, V(codes_id), V(idx_id), bounds ? V(bytes_id) : nullptr,
+              bounds ? V(last_id) : nullptr, static_cast<uint8_t>(inst.aux),
+              msb, bounds, fastlanes);
+          const uint8_t alias_id = prog.insts[codes_id].type.alias_set;
+          if (alias_id != 0U && tier != JitCompileTier::kTierD) {
+            for (auto& fn_bb : *fn) {
+              for (auto& bi : fn_bb) {
+                if (auto* ld = llvm::dyn_cast<llvm::LoadInst>(&bi)) {
+                  if (ld->getMetadata(llvm::LLVMContext::MD_alias_scope) ==
+                      nullptr) {
+                    const llvm::Value* bp = ld->getPointerOperand();
+                    while (const auto* gep =
+                               llvm::dyn_cast<llvm::GEPOperator>(bp)) {
+                      bp = gep->getPointerOperand();
+                    }
+                    if (bp == V(codes_id)) TagMemOp(ld, alias_id);
+                  }
+                }
+              }
+            }
+          }
           break;
         }
         case SsaOp::kSimdByteLut16: {
@@ -1169,10 +1353,34 @@ class LambSsaEmitter {
           std::vector<llvm::Type*> atys;
           atys.reserve(spec.arg_types.size());
           for (const auto& t : spec.arg_types) atys.push_back(ToLlvmType(u, t));
-          const auto mem =
+          llvm::MemoryEffects mem =
               spec.readonly
                   ? HelperMemoryEffects(MR::Ref, MR::NoModRef, MR::NoModRef)
                   : HelperMemoryEffects(MR::ModRef, MR::ModRef, MR::ModRef);
+          switch (spec.mem_mode) {
+            case 1U:
+              mem = llvm::MemoryEffects::none();
+              break;
+            case 2U:
+              mem = HelperMemoryEffects(MR::Ref, MR::Ref);
+              break;
+            case 3U:
+              mem = HelperMemoryEffects(MR::ModRef, MR::Ref, MR::ModRef,
+                                        MR::ModRef);
+              break;
+            case 4U:
+              mem = HelperMemoryEffects(MR::ModRef, MR::Ref, MR::ModRef);
+              break;
+            case 5U:
+              mem = HelperMemoryEffects(MR::ModRef, MR::ModRef, MR::ModRef);
+              break;
+            case 6U:
+              mem = HelperMemoryEffects(MR::ModRef, MR::ModRef, MR::ModRef,
+                                        MR::ModRef);
+              break;
+            default:
+              break;
+          }
           const bool use_bc = inst.op == SsaOp::kCallBc &&
                               HasRuntimeBitcode() &&
                               tier != JitCompileTier::kTierD;
@@ -1182,11 +1390,20 @@ class LambSsaEmitter {
                   : std::string_view(spec.name);
           std::vector<unsigned> ro_args(spec.readonly_args.begin(),
                                         spec.readonly_args.end());
-          std::vector<unsigned> nn_args(spec.nonnull_args.begin(),
-                                        spec.nonnull_args.end());
+          const auto& nc_src = !spec.nocapture_args.empty()
+                                   ? spec.nocapture_args
+                                   : spec.nonnull_args;
+          std::vector<unsigned> nc_args(nc_src.begin(), nc_src.end());
+          llvm::Type* rty =
+              spec.ret_type2.kind != SsaScalarKind::kVoid
+                  ? static_cast<llvm::Type*>(
+                        llvm::StructType::get(*u.ctx,
+                                              {ToLlvmType(u, spec.ret_type),
+                                               ToLlvmType(u, spec.ret_type2)},
+                                              /*isPacked=*/false))
+                  : ToLlvmType(u, spec.ret_type);
           auto* callee = u.DeclareHelper(
-              sym_name, ToLlvmType(u, spec.ret_type), atys, mem, ro_args,
-              nn_args, spec.no_sync_no_free,
+              sym_name, rty, atys, mem, ro_args, nc_args, spec.no_sync_no_free,
               (inst.op == SsaOp::kCallCold || !use_bc) && spec.preserve_most);
           std::vector<llvm::Value*> args;
           args.reserve(inst.op_count);
@@ -1197,10 +1414,21 @@ class LambSsaEmitter {
           if (inst.op == SsaOp::kCallCold) {
             call->addFnAttr(llvm::Attribute::Cold);
           }
-          if (spec.alias_group != 0U) {
-            TagMemOp(call, spec.alias_group);
+          if (tier != JitCompileTier::kTierD) {
+            if (spec.noalias_in_and_out) {
+              jit_detail::TagAlias(call, arena_scope_md, in_and_out_md);
+            } else if (spec.noalias_outputs && all_out_md != nullptr) {
+              jit_detail::TagAlias(call, nullptr, all_out_md);
+            } else if (spec.alias_group != 0U) {
+              TagMemOp(call, spec.alias_group);
+            }
           }
-          if (spec.ret_type.kind != SsaScalarKind::kVoid) {
+          if (spec.ret_type2.kind != SsaScalarKind::kVoid) {
+            llvm::Value* v0 = u.b.CreateExtractValue(call, 0);
+            llvm::Value* v1 = u.b.CreateExtractValue(call, 1);
+            vals[id] = v0;
+            extra_results[id] = {v0, v1};
+          } else if (spec.ret_type.kind != SsaScalarKind::kVoid) {
             vals[id] = call;
           }
           break;
@@ -1214,6 +1442,9 @@ class LambSsaEmitter {
           }
           auto* call = u.b.CreateCall(callee, args);
           call->setCallingConv(callee->getCallingConv());
+          if ((inst.flags & 1U) != 0U) {
+            call->setTailCallKind(llvm::CallInst::TCK_Tail);
+          }
           if (callee->getReturnType()->isStructTy()) {
             llvm::Value* v0 = u.b.CreateExtractValue(call, 0);
             llvm::Value* v1 = u.b.CreateExtractValue(call, 1);
@@ -1603,7 +1834,10 @@ class LambSsaEmitter {
   std::string host_features;
   std::vector<llvm::Value*> vals;
   std::vector<std::vector<llvm::Value*>> extra_results;
-  std::unordered_map<uint8_t, CodegenBuilder::AliasTag> alias_tags;
+  std::unordered_map<uint8_t, jit_detail::AliasTag> alias_tags;
+  llvm::MDNode* all_out_md{nullptr};
+  llvm::MDNode* arena_scope_md{nullptr};
+  llvm::MDNode* in_and_out_md{nullptr};
   const std::vector<llvm::GlobalVariable*>* ext_const_tables{nullptr};
   const std::vector<llvm::Function*>* ext_helpers{nullptr};
   std::vector<llvm::GlobalVariable*> const_table_gvs;

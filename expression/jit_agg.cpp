@@ -797,7 +797,7 @@ std::optional<LambSsaProgram> BuildGroupedAggSoaSsa(
     }
     accumulate(1U, vec_end, env.count, "soa.s", singles);
   } else {
-    const vector<vector<size_t>> chunks = CodegenBuilder::PlanAggPointerChunks(
+    const vector<vector<size_t>> chunks = PlanAggPointerChunks(
         specs.size(), 3U,
         [&](size_t a) {
           return size_t{cols.HasNulls(a)} +
@@ -2047,7 +2047,7 @@ std::optional<LambSsaProgram> BuildGroupedAggStageSsa(
                                  b.ConstI64(Impl::kLazyUndoRows), count)),
                      0, "ga.tile.undo.rej");
     }
-    const auto raw_chunks = CodegenBuilder::PlanAggPointerChunks(
+    const auto raw_chunks = PlanAggPointerChunks(
         non_lazy_indices.size(), 3U,
         [&](size_t pos) {
           const size_t a = non_lazy_indices[pos];
