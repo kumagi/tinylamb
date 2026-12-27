@@ -381,24 +381,26 @@ Val* EmitColdDescWord(IrUnit& u, Val* desc, Ty* ty, uint64_t word) {
 
 // Queues the untouched tile row `row` for the caller's scalar path and branches
 // to `next`; continues in a new block when there is no fallback list or it is
-// full. Returns the list pointer.
-Val* EmitQueueRejectedRow(IrUnit& u, LFn* fn, Val* desc, Val* row, BB* next) {
-  BB* queue = u.BB(fn, "reject.q");
+// full. Adds the list pointers it reads through to `bases`.
+void EmitQueueRejectedRow(IrUnit& u, LFn* fn, Val* desc, Val* row, BB* next,
+                          vector<const Val*>* bases) {
   BB* push = u.BB(fn, "reject.push");
   BB* stop = u.BB(fn, "reject.stop");
+  constexpr uint64_t kMax = JitInt64Kernels::Impl::kMaxFallbackRows;
   Val* list = EmitColdDescWord(u, desc, u.ptr, 8);
-  CBr(u, IsNullP(u, list), stop, queue);
-  SetIP(u, queue);
-  Val* used = u.Load(u.i64, list);
-  CBr(u, u.Ult(used, u.I64(JitInt64Kernels::Impl::kMaxFallbackRows)), push,
-      stop, u.LikelyWeights());
+  // A missing list reads as a full one.
+  Val* used_ptr =
+      u.Sel(IsNullP(u, list),
+            EmitConstArrayGlobal<uint64_t>(u, "ga.fbmax", kMax), list);
+  Val* used = u.Load(u.i64, used_ptr);
+  bases->insert(bases->end(), {list, used_ptr});
+  CBr(u, u.Ult(used, u.I64(kMax)), push, stop, u.LikelyWeights());
   SetIP(u, push);
   Val* slot = u.Add(used, u.I64(1));
   u.StoreAt(u.i64, row, list, slot);
   u.Store(slot, list);
   Br(u, next);
   SetIP(u, stop);
-  return list;
 }
 
 // Longest lazy list whose per-row steps are emitted straight-line.
@@ -408,60 +410,75 @@ constexpr size_t kMaxUnrolledLazySums = 8;
 // Row-atomic pass for a list with more lazily exact SUM(DOUBLE)s than the undo
 // log covers: applies all of them for each row of `[0, count)`, or none when
 // one cannot stay inline (such a row is queued, or ends the pass). Returns the
-// end of the visited prefix. Each row validates every sum, then commits every
-// sum, reading column pointers where they are used so that they are never all
-// live at once. Already-promoted sums, whose update calls out, come last.
+// logical row after the visited prefix. Each row validates every sum, then
+// commits every sum, reading column pointers where they are used so that they
+// are never all live at once. Already-promoted sums, whose update calls out,
+// come last.
 Val* CodegenBuilder::EmitRowAtomicLazySums(span<const JitGroupAggSpec> specs,
                                            const AggStateLayout& layout,
                                            span<const size_t> lazy, Val* count,
-                                           bool is_entry, bool has_fallback,
+                                           Val* gid_base, bool is_entry,
+                                           bool has_fallback,
                                            vector<const Val*>* in_bases,
                                            vector<const Val*>* miss_bases) {
   LFn* fn = CurBB(u)->getParent();
-  Val *gids = fn->getArg(0), *desc = fn->getArg(2), *state_buf = fn->getArg(3);
+  Val *desc = fn->getArg(2), *state_buf = fn->getArg(3);
   auto desc_word = [&](Ty* ty, uint64_t w) {
     Val* v = u.LoadAt(ty, desc, u.I64(w));
     if (ty == u.ptr) in_bases->push_back(v);
     return v;
   };
 
-  // A per-sum constant, indexed by the position `j` in `lazy`.
+  // Straight-line while the code stays small, else a loop over the sums.
+  const bool unrolled = lazy.size() <= kMaxUnrolledLazySums;
+  // A per-sum constant, indexed by the position `j` in `lazy`. A rolled loop
+  // computes it when it is affine in `j` and else takes it from bits
+  // `[shift, shift + width)` of the sum's `meta` word, which then also holds
+  // one bit per `SumSet` below.
   struct PerSum {
     vector<uint64_t> v;
-    Val* table{nullptr};  // null: affine in `j`
+    unsigned shift, width;
+    bool affine{true};
   };
-  auto per_sum = [&](const char* name, auto&& of) {
-    PerSum c;
+  Val* meta = nullptr;  // Of the current sum, null when no loop needs it.
+  vector<uint64_t> meta_words(lazy.size(), 0);
+  bool use_meta = false;
+  auto per_sum = [&](unsigned shift, unsigned width, auto&& of) {
+    PerSum c{.v = {}, .shift = shift, .width = width};
     for (const size_t a : lazy) c.v.push_back(of(a));
-    for (size_t j = 2; j < c.v.size(); ++j) {
-      if (c.v[j] - c.v[j - 1U] == c.v[1] - c.v[0]) continue;
-      c.table = EmitConstArrayGlobal<uint64_t>(u, name, c.v);
-      in_bases->push_back(c.table);
-      break;
+    for (size_t j = 0; j < c.v.size(); ++j) {
+      CHECK_MSG((c.v[j] >> width) == 0U, "per-sum constant out of range");
+      meta_words[j] |= c.v[j] << c.shift;
+      if (j >= 2U && c.v[j] - c.v[j - 1U] != c.v[1] - c.v[0]) c.affine = false;
     }
+    use_meta |= !unrolled && !c.affine;
     return c;
   };
   auto at = [&](const PerSum& c, Val* j) -> Val* {
-    if (c.table != nullptr) return u.LoadAt(u.i64, c.table, j);
-    return u.Add(u.Mul(j, u.I64(c.v[1] - c.v[0])), u.I64(c.v[0]));
+    if (const auto* k = llvm::dyn_cast<llvm::ConstantInt>(j))
+      return u.I64(c.v[k->getZExtValue()]);
+    if (c.affine) return u.Add(u.Mul(j, u.I64(c.v[1] - c.v[0])), u.I64(c.v[0]));
+    return u.And(u.LShr(meta, u.I64(c.shift)),
+                 u.I64((uint64_t{1} << c.width) - 1U));
   };
   const auto& fields = layout.fields;
-  const PerSum col = per_sum("ga.lz.col", [](size_t a) { return a; });
   const PerSum value_off =
-      per_sum("ga.lz.val", [&](size_t a) { return fields[a].value_offset; });
+      per_sum(0, 16, [&](size_t a) { return fields[a].value_offset; });
+  // Bits 16 to 23 hold the flags, where a 32-bit immediate reaches them.
+  unsigned flag_bit = 16;
   // A sum without a count aliases its value, which is loaded but not used.
-  const PerSum count_off = per_sum("ga.lz.cnt", [&](size_t a) {
+  const PerSum count_off = per_sum(32, 16, [&](size_t a) {
     return fields[a].has_count ? fields[a].count_offset
                                : fields[a].value_offset;
   });
+  const PerSum col = per_sum(48, 16, [](size_t a) { return a; });
   const PerSum non_empty_bit =
-      per_sum("ga.lz.ne", [&](size_t a) { return fields[a].non_empty_bit; });
+      per_sum(24, 8, [&](size_t a) { return fields[a].non_empty_bit; });
   auto test_bit = [&](Val* mask, Val* j) {
     return u.Ne(u.And(u.LShr(mask, j), u.I64(1)), u.I64(0));
   };
-  // Runs `body(j, state)` for every sum: straight-line while the code stays
-  // small, else as a loop.
-  const bool unrolled = lazy.size() <= kMaxUnrolledLazySums;
+  llvm::GlobalVariable* meta_table = nullptr;
+  // Runs `body(j, state)` for every sum.
   auto for_each_sum = [&](vector<Val*> state, const char* tag,
                           auto&& body) -> vector<Val*> {
     if (unrolled) {
@@ -472,6 +489,7 @@ Val* CodegenBuilder::EmitRowAtomicLazySums(span<const JitGroupAggSpec> specs,
     return EmitLoopRegion<1U>(
         fn, u.I64(0), u.I64(lazy.size()), state, tag,
         [&](Val* j, llvm::ArrayRef<llvm::PHINode*> st) {
+          if (meta_table != nullptr) meta = u.LoadAt(u.i64, meta_table, j);
           return body(j, vector<Val*>(st.begin(), st.end()));
         },
         /*nuw_step=*/true, /*disable_vec_unroll=*/true);
@@ -488,20 +506,24 @@ Val* CodegenBuilder::EmitRowAtomicLazySums(span<const JitGroupAggSpec> specs,
   struct SumSet {
     uint64_t mask{0};
     bool none{true}, all{true};
+    unsigned meta_bit{0};
   };
   auto sums_where = [&](auto&& pred) {
     SumSet set;
+    set.meta_bit = flag_bit++;
     for (size_t j = 0; j < lazy.size(); ++j) {
       const bool in = pred(lazy[j]);
       set.mask |= uint64_t{in} << j;
+      meta_words[j] |= uint64_t{in} << set.meta_bit;
       set.none &= !in;
       set.all &= in;
     }
     return set;
   };
   auto in_set = [&](const SumSet& set, Val* j) -> Val* {
-    if (set.none) return BFalse(u);
-    return set.all ? static_cast<Val*>(BTrue(u)) : test_bit(u.I64(set.mask), j);
+    if (set.none || set.all) return set.all ? BTrue(u) : BFalse(u);
+    return use_meta ? test_bit(meta, u.I64(set.meta_bit))
+                    : test_bit(u.I64(set.mask), j);
   };
   const SumSet nullable =
       sums_where([&](size_t a) { return specs[a].nullable; });
@@ -512,28 +534,31 @@ Val* CodegenBuilder::EmitRowAtomicLazySums(span<const JitGroupAggSpec> specs,
   // Header bits are allocated in list order, so the sums' non-empty bits are
   // contiguous (and set at once) unless another aggregate or a counted sum sits
   // between them.
-  const bool dense_bits = counted.none && non_empty_bit.table == nullptr &&
+  const bool dense_bits = counted.none && non_empty_bit.affine &&
                           non_empty_bit.v[1] - non_empty_bit.v[0] == 1U;
   const bool carry_hdr = !dense_bits && !counted.all;
+  if (use_meta) {
+    meta_table = EmitConstArrayGlobal<uint64_t>(u, "ga.lz", meta_words);
+    // LLVM would turn a flag test of a constant table into a test of `1 << j`
+    // against a mask, which needs a register of its own in the loop.
+    meta_table->setConstant(false);
+    in_bases->push_back(meta_table);
+  }
 
   Val* zero = u.I64(0);
   Val* vals_arr = desc_word(u.ptr, 0);
   Val* nulls_arr = nullable.none ? nullptr : desc_word(u.ptr, 1);
   Val* mapping = logical_in.all ? nullptr : desc_word(u.ptr, 2);
   Val* offset = desc_word(u.i64, 4);
-  // The row counter starts at `offset`, so neither `offset` nor a separate tile
-  // row stays live: `gids` is rebased and cold exits reload `offset`.
-  auto tile_row = [&](Val* row) {
-    return u.Sub(row, EmitColdDescWord(u, desc, u.i64, 4));
-  };
-  Val* gid_base = Gep(u, u.i32, gids, u.Sub(zero, offset));
   Val* row_end = u.Add(offset, count);
   Val* pf_end = nullptr;
   if (is_entry) {
-    // Prefetch `gids[i + 8]`'s record only when `state_bytes > L2`.
+    // Prefetch `gids[i + 8]`'s record only when `state_bytes > L2`. The empty
+    // range ends at `offset`, not at 0: LLVM would split a select of 0 back
+    // into a flag and a bound, both live in the row loop.
     Val* can_pf = u.Ne(u.And(desc_word(u.i64, 5), u.I64(2)), zero);
     pf_end = u.Sel(u.And(can_pf, u.Ult(u.I64(8), count)),
-                   u.Sub(row_end, u.I64(8)), zero);
+                   u.Sub(row_end, u.I64(8)), offset);
   }
   auto record_of = [&](Val* gid) {
     return AggRecordIr{
@@ -566,12 +591,7 @@ Val* CodegenBuilder::EmitRowAtomicLazySums(span<const JitGroupAggSpec> specs,
   auto load_gid = [&](Val* row) {
     return u.Z64(u.LoadAt(u.i32, gid_base, row));
   };
-  Val* gid = is_entry
-                 ? load_gid(logical)
-                 : u.IfElse(
-                       IsNullP(u, gids), "gid", [&]() -> Val* { return zero; },
-                       [&] { return load_gid(logical); });
-  const AggRecordIr rec = record_of(gid);
+  const AggRecordIr rec = record_of(load_gid(logical));
   if (pf_end != nullptr) {
     EmitIfThen(u, u.Ult(logical, pf_end), "ga.pf", [&] {
       EmitPrefetchRecord(u, record_of(load_gid(u.Add(logical, u.I64(8)))));
@@ -584,18 +604,22 @@ Val* CodegenBuilder::EmitRowAtomicLazySums(span<const JitGroupAggSpec> specs,
     return u.LoadAt(u.i64, load_col_ptr(vals_arr, j), row_of(j));
   };
   Val* hdr = rec.Load64(0);
-  Val* exact_bits = u.LShr(hdr, u.I64(fields[lazy[0]].exact_bit));
+  const uint64_t exact_bit0 = fields[lazy[0]].exact_bit;
+  auto is_exact = [&](Val* h, Val* j) {
+    return test_bit(h, u.Add(j, u.I64(exact_bit0)));
+  };
   auto count_of = [&](Val* j) -> Val* {
     return counted.none ? nullptr : u.Load(u.i64, field(count_off, j));
   };
-  auto is_empty = [&](Val* j, Val* cnt) -> Val* {
+  auto is_empty = [&](Val* h, Val* j, Val* cnt) -> Val* {
     if (counted.all) return u.Eq(cnt, zero);
-    Val* unset = u.Not(test_bit(hdr, at(non_empty_bit, j)));
+    Val* unset = u.Not(test_bit(h, at(non_empty_bit, j)));
     if (counted.none) return unset;
     return u.Sel(in_set(counted, j), u.Eq(cnt, zero), unset);
   };
   auto not_null = [&](Val* j) -> Val* {
-    return u.Not(IsNull(load_col_ptr(nulls_arr, j), row_of(j)));
+    return u.Not(IsNull(load_col_ptr(nulls_arr, j), row_of(j), nullptr, nullptr,
+                        false, /*rotate=*/!unrolled));
   };
   auto valid_of = [&](Val* j) -> Val* {
     if (nullable.none) return BTrue(u);
@@ -607,7 +631,8 @@ Val* CodegenBuilder::EmitRowAtomicLazySums(span<const JitGroupAggSpec> specs,
   auto stays_inline = [&](Val* j, Val* cnt) -> Val* {
     Val* raw = raw_of(j);
     return u.IfElse(
-        is_empty(j, cnt), "ga.ul.e", [&] { return EmitIsFiniteBits(u, raw); },
+        is_empty(hdr, j, cnt), "ga.ul.e",
+        [&] { return EmitIsFiniteBits(u, raw); },
         [&] {
           return EmitInlineSumStep(u, u.Load(u.i64, field(value_off, j)), raw,
                                    nullptr)
@@ -621,12 +646,14 @@ Val* CodegenBuilder::EmitRowAtomicLazySums(span<const JitGroupAggSpec> specs,
             [&]() -> Val* {
               Val* cnt = count_of(j);
               Val* ok = u.IfElse(
-                  test_bit(exact_bits, j), "ga.ul.x",
+                  is_exact(hdr, j), "ga.ul.x",
                   [&]() -> Val* { return BTrue(u); },
                   [&] { return stays_inline(j, cnt); });
               if (cnt != nullptr) {
-                Val* full =
-                    u.And(in_set(counted, j), u.Eq(cnt, u.I64(U64(kI64Max))));
+                // The count is at INT64_MAX, tested without that constant,
+                // which would hold a register across the loop.
+                Val* full = u.And(in_set(counted, j),
+                                  u.Slt(u.Add(cnt, u.I64(1)), zero));
                 ok = u.And(ok, u.Not(full));
               }
               EmitBailIf(fn, u.Not(ok), reject, "ga.ul.ok");
@@ -637,35 +664,44 @@ Val* CodegenBuilder::EmitRowAtomicLazySums(span<const JitGroupAggSpec> specs,
   BB* commit = u.BB(fn, "ga.ul.p2e");
   CBr(u, u.Ne(valid_mask, zero), commit, latch);
   SetIP(u, commit);
-  Val* inline_mask = u.And(valid_mask, u.Not(exact_bits));
+  // A sum only sets its own non-empty bit, so the header being built still
+  // tells whether a later sum is empty and `hdr` need not stay live.
   const auto hdr_out = for_each_sum(
       carry_hdr ? vector<Val*>{hdr} : vector<Val*>{}, "ga.ul.p2",
       [&](Val* j, const vector<Val*>& st) -> vector<Val*> {
-        Val* cnt = count_of(j);
-        EmitIfThen(u, test_bit(inline_mask, j), "ga.ul.st", [&] {
-          Ty* f64 = u.b.getDoubleTy();
-          Val* raw = raw_of(j);
-          Val* p = field(value_off, j);
-          Val* sum = u.b.CreateFAdd(u.Load(f64, p), BCast(u, raw, f64));
-          u.Store(u.Sel(is_empty(j, cnt), raw, BCast(u, sum, u.i64)), p);
-        });
-        Val* has_count = in_set(counted, j);
-        Val* valid = test_bit(valid_mask, j);
-        if (cnt != nullptr) {
-          EmitIfThen(u, u.And(valid, has_count), "ga.ul.c", [&] {
-            u.Store(u.Add(cnt, u.I64(1)), field(count_off, j));
+        Val* cur = carry_hdr ? st[0] : hdr;
+        // Returns the header with the sum's non-empty bit.
+        auto apply = [&]() -> Val* {
+          Val* cnt = count_of(j);
+          EmitIfThen(u, u.Not(is_exact(cur, j)), "ga.ul.st", [&] {
+            Ty* f64 = u.b.getDoubleTy();
+            Val* raw = raw_of(j);
+            Val* p = field(value_off, j);
+            Val* sum = u.b.CreateFAdd(u.Load(f64, p), BCast(u, raw, f64));
+            u.Store(u.Sel(is_empty(cur, j, cnt), raw, BCast(u, sum, u.i64)), p);
           });
-        }
-        if (!carry_hdr) return {};
-        Val* bit = u.Shl(u.I64(1), at(non_empty_bit, j));
-        return {u.Sel(u.And(valid, u.Not(has_count)), u.Or(st[0], bit), st[0])};
+          return u.IfElse(
+              in_set(counted, j), "ga.ul.c",
+              [&]() -> Val* {
+                if (cnt != nullptr)
+                  u.Store(u.Add(cnt, u.I64(1)), field(count_off, j));
+                return cur;
+              },
+              [&]() -> Val* {
+                return u.Or(cur, u.Shl(u.I64(1), at(non_empty_bit, j)));
+              });
+        };
+        Val* next = u.IfElse(test_bit(valid_mask, j), "ga.ul.a", apply,
+                             [&] { return cur; });
+        return carry_hdr ? vector<Val*>{next} : vector<Val*>{};
       });
+  if (carry_hdr) hdr = hdr_out[0];
   if (dense_bits) {
     u.Store(u.Or(hdr, u.Shl(valid_mask, u.I64(non_empty_bit.v[0]))), rec.rec);
   } else if (carry_hdr) {
-    u.Store(hdr_out[0], rec.rec);
+    u.Store(hdr, rec.rec);
   }
-  Val* exact_mask = u.And(valid_mask, exact_bits);
+  Val* exact_mask = u.And(valid_mask, u.LShr(hdr, u.I64(exact_bit0)));
   EmitIfThen(u, u.Ne(exact_mask, zero), "ga.ul.xa", [&] {
     for_each_sum({}, "ga.ul.xa",
                  [&](Val* j, const vector<Val*>&) -> vector<Val*> {
@@ -681,12 +717,13 @@ Val* CodegenBuilder::EmitRowAtomicLazySums(span<const JitGroupAggSpec> specs,
   Br(u, loop);
   SetIP(u, reject);
   if (has_fallback) {
-    miss_bases->push_back(
-        EmitQueueRejectedRow(u, fn, desc, tile_row(logical), latch));
+    EmitQueueRejectedRow(u, fn, desc,
+                         u.Sub(logical, EmitColdDescWord(u, desc, u.i64, 4)),
+                         latch, miss_bases);
   }
   Br(u, done);
   SetIP(u, done);
-  return tile_row(logical);
+  return logical;
 }
 
 bool CodegenBuilder::EmitGroupedAggStage(span<const JitGroupAggSpec> specs,
@@ -865,7 +902,21 @@ bool CodegenBuilder::EmitGroupedAggStage(span<const JitGroupAggSpec> specs,
         checked_cnts.push_back(a);
       }
     }
+    // The row-atomic pass leaves no register for `gids` and `offset`, so every
+    // loop then addresses `gids` by logical row.
+    // Such kernels are always given `gids` (see `RunGroupedAggStage`).
+    // `gid_base` is frozen so that loop strength reduction reuses it instead of
+    // keeping its operands live.
+    Val* gid_base = nullptr;
+    if (row_atomic_lazy) {
+      gid_base = u.b.CreateFreeze(Gep(u, u.i32, gids, u.Sub(u.I64(0), offset)));
+      in_bases.push_back(gid_base);
+    }
+    auto load_gid = [&](Val* logical) {
+      return u.Z64(u.LoadAt(u.i32, gid_base, logical));
+    };
     auto load_row_gid = [&](Val* idx) {
+      if (row_atomic_lazy) return load_gid(u.Add(idx, offset));
       return u.IfElse(
           is_single, "gid", [&]() -> Val* { return u.I64(0); },
           [&] { return u.Z64(u.LoadAt(u.i32, gids, idx)); });
@@ -1059,51 +1110,57 @@ bool CodegenBuilder::EmitGroupedAggStage(span<const JitGroupAggSpec> specs,
           }
         });
       }
-      // Rows the row-atomic pass queues follow the `queued_before` earlier
-      // ones, ascending. The list is reread between runs instead of being kept
-      // live.
-      auto fallback_list = [&]() -> Val* {
-        Val* list = EmitColdDescWord(u, desc, u.ptr, 8);
-        miss_bases.push_back(list);
-        return list;
+      auto cold_word = [&](Ty* ty, uint64_t w, vector<const Val*>& bases) {
+        Val* v = EmitColdDescWord(u, desc, ty, w);
+        if (ty == u.ptr) bases.push_back(v);
+        return v;
       };
+      auto tile_offset = [&] { return cold_word(u.i64, 4, in_bases); };
+      // Rows the row-atomic pass queues follow the `queued_before` earlier
+      // ones, ascending.
       Val* queued_before = nullptr;
       if (row_atomic_lazy) {
         if (has_fallback) {
-          Val* list = fallback_list();
-          queued_before = u.IfElse(
-              IsNullP(u, list), "ga.fbq", [&]() -> Val* { return u.I64(0); },
-              [&]() -> Val* { return u.Load(u.i64, list); });
+          Val* list = cold_word(u.ptr, 8, miss_bases);
+          Val* used = u.Sel(
+              IsNullP(u, list),
+              EmitConstArrayGlobal<uint64_t>(u, "ga.fb0", uint64_t{0}), list);
+          miss_bases.push_back(used);
+          queued_before = u.Load(u.i64, used);
         }
-        rows =
-            EmitRowAtomicLazySums(specs, layout, lazy_indices, rows, is_entry,
-                                  has_fallback, &in_bases, &miss_bases);
+        rows = EmitRowAtomicLazySums(specs, layout, lazy_indices, rows,
+                                     gid_base, is_entry, has_fallback,
+                                     &in_bases, &miss_bases);
       }
-      // Runs `body` on every row in `[0, rows)` that was not queued.
-      auto for_accepted_rows = [&](auto&& body) {
-        if (queued_before == nullptr) {
-          EmitLoopRegion<1U>(fn, u.I64(0), rows, {}, "ga.ck", body);
-          return;
-        }
+      // Runs `body(begin, end)` for the logical rows `[offset, rows)`, once per
+      // run between queued ones. The descriptor is reread for every run instead
+      // of being kept live in the loops of `body`.
+      auto for_each_run = [&](auto&& body) {
         BB* pre = CurBB(u);
         BB* run = u.BB(fn, "ga.run");
         BB* next = u.BB(fn, "ga.run.n");
         BB* done = u.BB(fn, "ga.run.d");
+        Val* first = tile_offset();
         Br(u, run);
         SetIP(u, run);
         auto* begin = u.b.CreatePHI(u.i64, 2, "run_begin");
         auto* k = u.b.CreatePHI(u.i64, 2, "run_k");
-        begin->addIncoming(u.I64(0), pre);
+        begin->addIncoming(first, pre);
         k->addIncoming(queued_before, pre);
-        Val* list = fallback_list();
+        Val* list = cold_word(u.ptr, 8, miss_bases);
         Val* more = u.IfElse(
             IsNullP(u, list), "ga.run.q", [&]() -> Val* { return BFalse(u); },
             [&]() -> Val* { return u.Ult(k, u.Load(u.i64, list)); });
         Val* end = u.IfElse(
             more, "ga.run.e",
-            [&]() -> Val* { return u.LoadAt(u.i64, list, u.Add(k, u.I64(1))); },
+            [&]() -> Val* {
+              return u.Add(u.LoadAt(u.i64, list, u.Add(k, u.I64(1))),
+                           tile_offset());
+            },
             [&]() -> Val* { return rows; });
-        EmitLoopRegion<1U>(fn, begin, end, {}, "ga.ck", body);
+        cols.cold = true;
+        body(begin, end);
+        cols.cold = false;
         CBr(u, u.Ult(end, rows), next, done);
         SetIP(u, next);
         begin->addIncoming(u.Add(end, u.I64(1)), next);
@@ -1113,42 +1170,63 @@ bool CodegenBuilder::EmitGroupedAggStage(span<const JitGroupAggSpec> specs,
       };
       const bool any_logical_spec =
           std::ranges::any_of(specs, [](const auto& s) { return s.logical; });
-      for (const auto& chunk : chunks) {
+      auto emit_chunk = [&](const vector<size_t>& chunk, Val* begin, Val* end) {
         cols.HoistSubset(chunk);
-        for_accepted_rows([&](Val* idx, const auto&) -> vector<Val*> {
-          Val* logical = (any_logical_spec || id_flag != BFalse(u))
-                             ? static_cast<Val*>(u.Add(idx, offset))
-                             : nullptr;
-          Val* physical = load_phys(idx, logical);
-          const AggRecordIr rec = record_of(load_row_gid(idx));
-          for (const size_t a : chunk) {
-            const auto& spec = specs[a];
-            const auto& f = layout.fields[a];
-            Val* r = spec.logical ? logical : physical;
-            Val* valid = cols.HasNulls(a) ? u.Not(IsNull(cols.Nulls(a), r))
-                                          : static_cast<Val*>(BTrue(u));
-            Val* cnt = nullptr;
-            if (f.has_count) {
-              cnt = rec.Load64(f.count_offset);
-              u.Store(u.Add(cnt, u.Z64(valid)), rec.At(f.count_offset));
-            }
-            if (!ReadsAggValue(spec.kind)) continue;
-            Val* raw = u.LoadAt(u.i64, cols.Values(a), r);
-            if (spec.kind == Agg::kSumDouble) {
-              EmitExactAdd(u, fn, u.Load(u.ptr, rec.At(f.value_offset)), raw,
-                           valid);
-              rec.MarkNonEmpty(f, valid);
-              continue;
-            }
-            Val* tag = rec.Tag(f);
-            // NaN absorbs every later MIN/MAX input.
-            if (AggStateLayout::IsDoubleExtreme(spec.kind))
-              valid = u.And(valid, u.Not(rec.SawNan(f, tag)));
-            rec.StoreSumOrExtreme(f, spec, raw, valid, tag,
-                                  rec.Empty(f, tag, cnt));
-          }
-          return {};
-        });
+        if (row_atomic_lazy && !is_entry) {
+          mapping = cold_word(u.ptr, 2, in_bases);
+          id_flag = IsNullP(u, mapping);
+        }
+        EmitLoopRegion<1U>(
+            fn, begin, end, {}, "ga.ck",
+            [&](Val* idx, const auto&) -> vector<Val*> {
+              Val* logical = row_atomic_lazy ? idx
+                             : (any_logical_spec || id_flag != BFalse(u))
+                                 ? static_cast<Val*>(u.Add(idx, offset))
+                                 : nullptr;
+              Val* physical = load_phys(idx, logical);
+              const AggRecordIr rec = record_of(
+                  row_atomic_lazy ? load_gid(logical) : load_row_gid(idx));
+              for (const size_t a : chunk) {
+                const auto& spec = specs[a];
+                const auto& f = layout.fields[a];
+                Val* r = spec.logical ? logical : physical;
+                Val* valid = cols.HasNulls(a) ? u.Not(IsNull(cols.Nulls(a), r))
+                                              : static_cast<Val*>(BTrue(u));
+                Val* cnt = nullptr;
+                if (f.has_count) {
+                  cnt = rec.Load64(f.count_offset);
+                  u.Store(u.Add(cnt, u.Z64(valid)), rec.At(f.count_offset));
+                }
+                if (!ReadsAggValue(spec.kind)) continue;
+                Val* raw = u.LoadAt(u.i64, cols.Values(a), r);
+                if (spec.kind == Agg::kSumDouble) {
+                  EmitExactAdd(u, fn, u.Load(u.ptr, rec.At(f.value_offset)),
+                               raw, valid);
+                  rec.MarkNonEmpty(f, valid);
+                  continue;
+                }
+                Val* tag = rec.Tag(f);
+                // NaN absorbs every later MIN/MAX input.
+                if (AggStateLayout::IsDoubleExtreme(spec.kind))
+                  valid = u.And(valid, u.Not(rec.SawNan(f, tag)));
+                rec.StoreSumOrExtreme(f, spec, raw, valid, tag,
+                                      rec.Empty(f, tag, cnt));
+              }
+              return {};
+            });
+      };
+      auto emit_chunks = [&](Val* begin, Val* end) {
+        for (const auto& chunk : chunks) emit_chunk(chunk, begin, end);
+      };
+      if (!row_atomic_lazy) {
+        emit_chunks(u.I64(0), rows);
+      } else {
+        if (queued_before == nullptr) {
+          emit_chunks(tile_offset(), rows);
+        } else if (!chunks.empty()) {
+          for_each_run(emit_chunks);
+        }
+        rows = u.Sub(rows, tile_offset());
       }
       Ret(u, rows);
       if (tile_split_lazy) {
@@ -1500,7 +1578,7 @@ bool CodegenBuilder::EmitGroupedAggStage(span<const JitGroupAggSpec> specs,
     Br(u, loop);
     SetIP(u, error);
     if (has_fallback) {
-      miss_bases.push_back(EmitQueueRejectedRow(u, fn, desc, cur_i(), latch));
+      EmitQueueRejectedRow(u, fn, desc, cur_i(), latch, &miss_bases);
     }
     Ret(u, cur_i());
     SetIP(u, done);
@@ -2752,13 +2830,15 @@ size_t JitInt64Kernels::RunGroupedAggStage(
       }
     }
   }
+  const auto num_lazy =
+      static_cast<size_t>(std::ranges::count_if(specs, [](const auto& s) {
+        return s.kind == JitStageAggKind::kSumDouble && s.lazy_exact_f64;
+      }));
   const bool need_undo = [&] {
     if (args.multiplicities != nullptr || specs.size() <= 4U) return false;
-    size_t num_lazy = 0;
     size_t col_ptrs = 0;
     for (const auto& s : specs) {
       if (IsDec64SumSpec(s)) return false;
-      if (s.kind == JitStageAggKind::kSumDouble && s.lazy_exact_f64) ++num_lazy;
       col_ptrs += size_t{s.nullable && s.kind != JitStageAggKind::kCountStar} +
                   size_t{s.kind != JitStageAggKind::kCountStar &&
                          s.kind != JitStageAggKind::kCountExpr};
@@ -2989,17 +3069,32 @@ size_t JitInt64Kernels::RunGroupedAggStage(
     if (undo_ptr == nullptr || (var != Impl::GroupAggVariant::kExec &&
                                 var != Impl::GroupAggVariant::kGen)) {
       record_exec(var, total);
-      const Impl::GroupAggDesc d{args.col_vals,
-                                 args.col_nulls,
-                                 args.mapping,
-                                 args.multiplicities,
-                                 U64(args.offset + start),
-                                 flags,
-                                 args.col_scales,
-                                 nullptr,
-                                 nullptr};
-      const uint32_t* g = args.gids != nullptr ? (args.gids + start) : nullptr;
-      return CallJit(f, g, U64(total), &d, args.state_buf);
+      // Row-atomic kernels (`row_atomic_lazy`) index `gids` without a test.
+      static constexpr array<uint32_t, 1024> kZeroGids{};
+      const bool zero_gids = args.gids == nullptr &&
+                             var == Impl::GroupAggVariant::kGen &&
+                             num_lazy > Impl::kMaxTileLazySums;
+      size_t pos = 0;
+      while (true) {
+        const size_t chunk =
+            zero_gids ? std::min(total - pos, kZeroGids.size()) : total;
+        const Impl::GroupAggDesc d{args.col_vals,
+                                   args.col_nulls,
+                                   args.mapping,
+                                   args.multiplicities,
+                                   U64(args.offset + start + pos),
+                                   flags,
+                                   args.col_scales,
+                                   nullptr,
+                                   nullptr};
+        const uint32_t* g = zero_gids              ? kZeroGids.data()
+                            : args.gids != nullptr ? args.gids + start
+                                                   : nullptr;
+        const uint64_t cd = CallJit(f, g, U64(chunk), &d, args.state_buf);
+        if (cd == UINT64_MAX) return cd;
+        pos += static_cast<size_t>(cd);
+        if (cd < chunk || pos >= total) return U64(pos);
+      }
     }
     size_t pos = 0;
     while (pos < total) {

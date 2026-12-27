@@ -1686,8 +1686,9 @@ class CodegenBuilder {
                           unsigned simd_width);
   Val* EmitRowAtomicLazySums(span<const JitGroupAggSpec> specs,
                              const AggStateLayout& layout,
-                             span<const size_t> lazy, Val* count, bool is_entry,
-                             bool has_fallback, vector<const Val*>* in_bases,
+                             span<const size_t> lazy, Val* count, Val* gid_base,
+                             bool is_entry, bool has_fallback,
+                             vector<const Val*>* in_bases,
                              vector<const Val*>* miss_bases);
   LFn* OpenGroupAggFn(string_view name, size_t desc_bytes,
                       const AggStateLayout& layout, bool has_exact_sum,
@@ -2903,11 +2904,16 @@ struct AggColumnsIr {
   span<const JitGroupAggSpec> specs;
   vector<const Val*>& in_bases;
   vector<Val*> val{}, null{};
+  // Load pointers where they are asked for: volatile keeps LICM from hoisting
+  // those of every aggregate out of an outer loop at once.
+  bool cold{false};
 
   Val* Elem(uint64_t word, size_t a, Ty* ty) const {
-    Val* arr = u.LoadAt(u.ptr, desc, u.I64(word));
+    auto* arr = u.LoadAt(u.ptr, desc, u.I64(word));
     in_bases.push_back(arr);
-    Val* v = u.LoadAt(ty, arr, u.I64(a));
+    auto* v = u.LoadAt(ty, arr, u.I64(a));
+    arr->setVolatile(cold);
+    v->setVolatile(cold);
     if (ty == u.ptr) in_bases.push_back(v);
     return v;
   }

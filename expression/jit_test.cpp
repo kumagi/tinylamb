@@ -26989,6 +26989,79 @@ TEST(JitTest, WideGroupAggTileSplitLazyRollbackAndDenseTile) {
   EXPECT_EQ(nst.Value(1, 1), bits(-0.0));
 }
 
+// More lazy sums than are unrolled, mixed with other aggregates: every field
+// that is not affine in the loop counter comes from one packed table, and a
+// missing `gids` array reads as group 0 without a per-row test.
+TEST(JitTest, RolledLazySumsShareOneTableAndAcceptMissingGids) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  const ScopedEnvVar sync("TINYLAMB_JIT_SYNC", "1");
+  using Agg = JitStageAggKind;
+  constexpr size_t kPhys = 900;
+  constexpr size_t kRows = 400;
+  constexpr size_t kOffset = 13;
+  std::vector<JitGroupAggSpec> specs;
+  for (size_t a = 0; a < 14; ++a) {
+    const bool lazy = a % 4 != 1;
+    specs.push_back({.kind = lazy ? Agg::kSumDouble : Agg::kSumInt64,
+                     .meta_kind_byte = static_cast<uint8_t>(lazy ? 3 : 1),
+                     .nullable = a % 3 != 0,
+                     .lazy_exact_f64 = lazy,
+                     .needs_count = a == 6});
+  }
+  std::vector<std::vector<int64_t>> vals(specs.size());
+  std::vector<uint64_t> bitmap(kPhys / 64 + 1, 0x8040201008040201ULL);
+  std::vector<const int64_t*> vp;
+  std::vector<const uint64_t*> np;
+  for (size_t a = 0; a < specs.size(); ++a) {
+    for (size_t i = 0; i < kPhys; ++i) {
+      const auto v = static_cast<int64_t>((i * (a + 3)) % 31);
+      vals[a].push_back(specs[a].kind == Agg::kSumDouble
+                            ? std::bit_cast<int64_t>(static_cast<double>(v))
+                            : v);
+    }
+    // An inexact addition, which the kernel leaves to the caller.
+    if (a == 2) vals[a][2 * (kOffset + 300)] = std::bit_cast<int64_t>(1e-17);
+    vp.push_back(vals[a].data());
+    np.push_back(specs[a].nullable ? bitmap.data() : nullptr);
+  }
+  std::vector<uint32_t> sel;
+  for (uint32_t i = 0; i < kPhys; i += 2) sel.push_back(i);
+  const std::vector<uint32_t> zeros(kRows, 0);
+  IrDumpCapture dump;
+  const auto kern = JitInt64Kernels::CompileGroupedAggStage(specs);
+  ASSERT_TRUE(kern);
+  const size_t bytes = kern->AggLayout().record_bytes;
+  std::vector<std::vector<uint8_t>> states;
+  std::vector<size_t> done;
+
+  for (const uint32_t* gids :
+       {static_cast<const uint32_t*>(nullptr), zeros.data()}) {
+    AggStateBuf st(kern->AggLayout(), 1);
+    JitInt64Kernels::GroupedAggStageArgs args{};
+    args.gids = gids;
+    args.col_vals = vp.data();
+    args.col_nulls = np.data();
+    args.mapping = sel.data();
+    args.offset = kOffset;
+    args.count = kRows;
+    args.state_buf = st.data();
+    done.push_back(kern->RunGroupedAggStage(args));
+    states.emplace_back(st.data(), st.data() + bytes);
+  }
+
+  EXPECT_EQ(done[0], 300U);
+  EXPECT_EQ(done[1], done[0]);
+  EXPECT_EQ(states[0], states[1]);
+  const auto irs = dump.ReadMatching("tinylamb_group_agg-", ".pre.ll");
+  ASSERT_FALSE(irs.empty());
+  size_t tables = 0;
+  for (size_t pos = irs[0].find("\n@ga.lz"); pos != std::string::npos;
+       pos = irs[0].find("\n@ga.lz", pos + 1)) {
+    ++tables;
+  }
+  EXPECT_EQ(tables, 1U);
+}
+
 // Wide (`> 4` specs) dense-key lists must pair every hit with its own physical
 // row, or with `offset + i` for expression outputs (`logical`), with and
 // without a selection vector, and must keep already-promoted groups inside the
