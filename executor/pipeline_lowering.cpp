@@ -2754,33 +2754,78 @@ optional<uint64_t> InputRowBound(const HighProgram& high, size_t id,
 }
 
 optional<LoweredStream::ScanOrigin> ProjectGroupKeyScanOrigin(
-    const LowerCtx& lower, size_t id, const LambOp& agg,
-    const vector<Expression>& group_key_exprs, const Schema& agg_schema,
+    const LowerCtx& lower, size_t id, const LambOp& op,
+    const vector<Expression>& group_key_exprs, const Schema& out_schema,
     const Schema& child_schema,
     const optional<LoweredStream::ScanOrigin>& child_origin) {
-  if (group_key_exprs.empty() || !child_origin.has_value() ||
-      agg.inputs.empty() || agg.ReduceSpec()->case_insensitive)
-    return nullopt;
-  const auto effects = lower.high.Effects(id, agg, child_schema);
-  optional<uint64_t> upper;
-  if (effects.needs_count_bound)
-    upper =
-        InputRowBound(lower.high, agg.inputs.front().producer, lower.ctx.txn_);
-  if (!effects.CanDiscard(LambEvaluation::Scope::kWholeGroup, upper))
-    return nullopt;
-  const size_t out_cols = agg_schema.ColumnCount();
+  if (!child_origin.has_value() || op.inputs.empty()) return nullopt;
+  const bool is_distinct = op.op == HighOp::kDistinct;
+  if (is_distinct) {
+    // Full-row DISTINCT removes whole equivalence classes cleanly only when
+    // there is no DISTINCT ON projection/expression, shared CTE, or region, and
+    // output slots align 1-to-1 with input slots.
+    const auto* distinct = op.Distinct();
+    if (distinct == nullptr || op.shared_cte || !op.regions.empty() ||
+        !distinct->KeySlots().empty() || !distinct->Readers().empty() ||
+        child_schema.ColumnCount() == 0 ||
+        child_schema.ColumnCount() != out_schema.ColumnCount()) {
+      return nullopt;
+    }
+  } else {
+    if (group_key_exprs.empty() || !op.ReduceSpec() ||
+        op.ReduceSpec()->case_insensitive) {
+      return nullopt;
+    }
+    const auto effects = lower.high.Effects(id, op, child_schema);
+    optional<uint64_t> upper;
+    if (effects.needs_count_bound)
+      upper =
+          InputRowBound(lower.high, op.inputs.front().producer, lower.ctx.txn_);
+    if (!effects.CanDiscard(LambEvaluation::Scope::kWholeGroup, upper))
+      return nullopt;
+  }
+  const size_t out_cols = out_schema.ColumnCount();
+  const size_t key_cols =
+      is_distinct ? child_schema.ColumnCount() : group_key_exprs.size();
   LoweredStream::ScanOrigin next_origin(out_cols);
   bool any_mapped = false;
-  for (size_t i = 0; i < group_key_exprs.size() && i < out_cols; ++i) {
-    if (CollationOfExpression(group_key_exprs[i]) ==
-        Collation::kCaseInsensitive) {
+  for (size_t i = 0; i < key_cols && i < out_cols; ++i) {
+    optional<size_t> off;
+    if (is_distinct) {
+      off = i;
+    } else {
+      if (CollationOfExpression(group_key_exprs[i], child_schema) ==
+          Collation::kCaseInsensitive) {
+        continue;
+      }
+      off = ResolveColumnExprOffset(child_schema, group_key_exprs[i]);
+    }
+    if (!off || *off >= child_schema.ColumnCount() ||
+        *off >= child_origin->size() || (*child_origin)[*off].empty()) {
       continue;
     }
-    const auto off = ResolveColumnExprOffset(child_schema, group_key_exprs[i]);
-    if (off && *off < child_origin->size() && !(*child_origin)[*off].empty()) {
-      next_origin[i] = (*child_origin)[*off];
-      any_mapped = true;
+    const Column& in_col = child_schema.GetColumn(*off);
+    const Column& out_col = out_schema.GetColumn(i);
+    const uint8_t in_tag = in_col.GetCollation();
+    const uint8_t out_tag = out_col.GetCollation();
+    if (in_tag != out_tag ||
+        in_tag > static_cast<uint8_t>(Collation::kBinary) ||
+        CollationOf(in_tag) == Collation::kCaseInsensitive ||
+        in_col.IsUnsigned() || in_col.IsVector()) {
+      continue;
     }
+    if (is_distinct) {
+      const ValueType vt = in_col.Type();
+      if (vt != out_col.Type() || in_col.IsUnsigned() != out_col.IsUnsigned() ||
+          in_col.IsBool() != out_col.IsBool() ||
+          in_col.IsVector() != out_col.IsVector() ||
+          (vt != VT::kInt64 && vt != VT::kDate && vt != VT::kTime &&
+           vt != VT::kVarChar)) {
+        continue;
+      }
+    }
+    next_origin[i] = (*child_origin)[*off];
+    any_mapped = true;
   }
   return any_mapped
              ? optional<LoweredStream::ScanOrigin>(std::move(next_origin))
@@ -4641,12 +4686,19 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
     const string label =
         distinct.KeySlots().empty() ? "Distinct" : "DistinctOn";
     const Schema distinct_in_schema = out->schema;
+    const bool distinct_origin_complete = out->scan_origin_complete;
+    auto distinct_origin = ProjectGroupKeyScanOrigin(
+        lower, id, ins, /*group_key_exprs=*/{}, ins.schema, distinct_in_schema,
+        out->scan_origin);
     auto sink =
         MakeState<OocDistinctSink>(graph, out->schema, distinct.KeySlots(),
                                    label, distinct.Readers(), distinct.ordered);
     RETURN_IF_FAIL(HighLowering::BreakWithSink(graph, out, std::move(sink),
                                                label, ins.schema, false,
                                                ins.Completion(id)));
+    out->scan_origin = std::move(distinct_origin);
+    out->scan_origin_complete =
+        out->scan_origin.has_value() && distinct_origin_complete;
     vector<PartitionKeyColumn> in_keys;
     vector<PartitionKeyColumn> out_keys;
     if (!graph->state_plan && lower.chain_stages != nullptr &&

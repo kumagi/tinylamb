@@ -613,8 +613,8 @@ optional<L1bBoundaryCandidate> FindL1bWaveBoundary(const Plan& root) {
     }
   };
   auto visit = [&](auto&& self, const Plan& node, bool has_small_limit,
-                   bool order_required) -> void {
-    if (!node || has_small_limit || order_required) {
+                   bool order_required, bool inside_df_probe) -> void {
+    if (!node || has_small_limit || order_required || inside_df_probe) {
       return;
     }
     switch (node->NodeKind()) {
@@ -622,17 +622,19 @@ optional<L1bBoundaryCandidate> FindL1bWaveBoundary(const Plan& root) {
         const auto& lim = *As<LimitPlan>(node.get());
         const bool small =
             lim.LimitCountOpt().has_value() && *lim.LimitCountOpt() <= 64;
-        self(self, lim.Src(), has_small_limit || small, order_required);
+        self(self, lim.Src(), has_small_limit || small, order_required,
+             inside_df_probe);
         return;
       }
       case PK::kTopN: {
         const auto& topn = *As<TopNPlan>(node.get());
-        self(self, topn.Child(), has_small_limit, order_required);
+        self(self, topn.Child(), has_small_limit, order_required,
+             inside_df_probe);
         return;
       }
       case PK::kSort:
         self(self, As<SortPlan>(node.get())->Child(), has_small_limit,
-             order_required);
+             order_required, inside_df_probe);
         return;
       case PK::kIncrementalSort:
       case PK::kSortDistinct:
@@ -640,23 +642,23 @@ optional<L1bBoundaryCandidate> FindL1bWaveBoundary(const Plan& root) {
         return;
       case PK::kDistinct:
         self(self, As<DistinctPlan>(node.get())->Child(), has_small_limit,
-             order_required);
+             order_required, inside_df_probe);
         return;
       case PK::kWindow:
         self(self, As<WindowPlan>(node.get())->GetSource(), has_small_limit,
-             order_required);
+             order_required, inside_df_probe);
         return;
       case PK::kProjection:
         self(self, As<ProjectionPlan>(node.get())->GetSource(), has_small_limit,
-             order_required);
+             order_required, inside_df_probe);
         return;
       case PK::kSelection:
         self(self, As<SelectionPlan>(node.get())->Src(), has_small_limit,
-             order_required);
+             order_required, inside_df_probe);
         return;
       case PK::kRelationRename:
         self(self, As<RelationRenamePlan>(node.get())->GetSource(),
-             has_small_limit, order_required);
+             has_small_limit, order_required, inside_df_probe);
         return;
       case PK::kAggregation: {
         const auto& agg = *As<AggregationPlan>(node.get());
@@ -672,7 +674,7 @@ optional<L1bBoundaryCandidate> FindL1bWaveBoundary(const Plan& root) {
                      /*consumer_is_agg=*/true);
           }
         }
-        self(self, child, has_small_limit, order_required);
+        self(self, child, has_small_limit, order_required, inside_df_probe);
         return;
       }
       case PK::kProduct: {
@@ -683,21 +685,23 @@ optional<L1bBoundaryCandidate> FindL1bWaveBoundary(const Plan& root) {
         }
         const PlanBase* left_breaker = UnderlyingCompactBreaker(prod.Left());
         const PlanBase* right_breaker = UnderlyingCompactBreaker(prod.Right());
+        const bool build_left = prod.BuildLeft();
+        const bool df = prod.PrefersDynamicFilter();
+        const bool df_left = prod.DynamicFilterBuildsLeft();
+        auto receives_df = [&](bool is_left) {
+          return df && (df_left != is_left) && (build_left != is_left);
+        };
         // L1a inside PipelineRunner already handles sealed-vs-sealed equi-inner
         // build-side flipping in a single graph without extra materialization.
         if (!(prod.AllowBuildSideFlip() && left_breaker != nullptr &&
               right_breaker != nullptr)) {
-          const bool build_left = prod.BuildLeft();
-          const bool df = prod.PrefersDynamicFilter();
-          const bool df_left = prod.DynamicFilterBuildsLeft();
           auto check_side = [&](const Plan& side, const PlanBase* breaker,
                                 bool is_left) {
             if (breaker == nullptr) {
               return;
             }
             const bool side_is_build = (is_left == build_left);
-            const bool other_pushes_df_to_side = df && (df_left != is_left);
-            if (!other_pushes_df_to_side || side_is_build) {
+            if (!receives_df(is_left)) {
               consider(side, breaker, side_is_build ? 40 : 35,
                        /*consumer_is_agg=*/false);
             }
@@ -705,15 +709,20 @@ optional<L1bBoundaryCandidate> FindL1bWaveBoundary(const Plan& root) {
           check_side(prod.Left(), left_breaker, /*is_left=*/true);
           check_side(prod.Right(), right_breaker, /*is_left=*/false);
         }
-        self(self, prod.Left(), has_small_limit, order_required);
-        self(self, prod.Right(), has_small_limit, order_required);
+        // Do not cut a descendant inside a DF-probed subtree into L1bWave1,
+        // which would execute it before this join builds its dynamic filter.
+        self(self, prod.Left(), has_small_limit, order_required,
+             inside_df_probe || receives_df(/*is_left=*/true));
+        self(self, prod.Right(), has_small_limit, order_required,
+             inside_df_probe || receives_df(/*is_left=*/false));
         return;
       }
       default:
         return;
     }
   };
-  visit(visit, root, /*has_small_limit=*/false, /*order_required=*/false);
+  visit(visit, root, /*has_small_limit=*/false, /*order_required=*/false,
+        /*inside_df_probe=*/false);
   return best;
 }
 
