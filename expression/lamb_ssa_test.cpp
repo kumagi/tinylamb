@@ -491,8 +491,12 @@ TEST(LambSsaTest, InternalHelperConstTableAndReturn2) {
   const SsaValueId r1 = b.RegionResult(r0, 1, SsaType::I64());
   b.Return(b.Add(r0, r1));
 
+  LambSsaProgram prog = std::move(b).Finish();
+  ASSERT_TRUE(VerifyLambSsa(prog).ok());
+  if (!LambSsaJitEnabled()) GTEST_SKIP() << "LLVM JIT disabled";
+
   auto mod = CompileLambSsaModule(
-      std::move(b).Finish(), jit_detail::JitCompileTier::kTierA, "pair_tbl");
+      std::move(prog), jit_detail::JitCompileTier::kTierA, "pair_tbl");
   ASSERT_TRUE(mod.Valid());
   using Fn = int64_t (*)(int64_t, int64_t);
   auto fn = reinterpret_cast<Fn>(mod.Address("pair_lookup"));
