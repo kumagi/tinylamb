@@ -4577,6 +4577,57 @@ int CompareNestedPairwise(const Value& lhs, const Value& rhs) {
   return CompareNestedPairwiseRec(lhs, rhs, 0);
 }
 
+bool SameNestedCollationLayoutRec(  // NOLINT(misc-no-recursion)
+    const Value& a, const Value& b, size_t depth) noexcept {
+  if (depth > Value::kMaxArrayNestingDepth) {
+    return false;
+  }
+  if (a.IsNull() || b.IsNull()) {
+    return a.IsNull() && b.IsNull();
+  }
+  if (a.type != b.type) {
+    return false;
+  }
+  if (a.type == ValueType::kVarChar) {
+    if (a.IsJson() != b.IsJson()) {
+      return false;
+    }
+    return a.IsJson() || CollationOf(a) == CollationOf(b);
+  }
+  if (a.type == ValueType::kArray) {
+    const auto& ae = a.ArrayElements();
+    const auto& be = b.ArrayElements();
+    if (ae.size() != be.size()) {
+      return false;
+    }
+    for (size_t i = 0; i < ae.size(); ++i) {
+      if (!SameNestedCollationLayoutRec(ae[i], be[i], depth + 1)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (a.type == ValueType::kStruct) {
+    const auto& af = a.StructFields();
+    const auto& bf = b.StructFields();
+    if (af.size() != bf.size()) {
+      return false;
+    }
+    for (size_t i = 0; i < af.size(); ++i) {
+      if (!SameNestedCollationLayoutRec(af[i].second, bf[i].second,
+                                        depth + 1)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return true;
+}
+
+bool SameNestedCollationLayout(const Value& a, const Value& b) noexcept {
+  return SameNestedCollationLayoutRec(a, b, 0);
+}
+
 std::vector<size_t> FirstDistinctNestedIndices(const ColumnStats& st,
                                                const std::vector<Value>& vals,
                                                Collation coll) {
@@ -7478,6 +7529,9 @@ double EstimateColumnConjuncts(const TableStatistics& table,
     }
     auto check_pair = [&](const Value& lo, bool lo_inc, const Value& hi,
                           bool hi_inc) -> bool {
+      if (!SameNestedCollationLayout(lo, hi)) {
+        return true;
+      }
       const int cmp = CompareNestedPairwise(hi, lo);
       if (cmp < 0 || (cmp == 0 && (!lo_inc || !hi_inc))) {
         return false;

@@ -7575,4 +7575,134 @@ TEST(StatsV9CollectionTest, NestedNaNEqualityEstimatesZero) {
               500.0, 0.5);
 }
 
+TEST(StatsV9CollectionTest,
+     CrossCollationMixedOrderConjunctsDoNotFalseContradict) {
+  const auto ci_str = [](const char* s) {
+    return Value(s).WithCollation(
+        static_cast<uint8_t>(Collation::kCaseInsensitive));
+  };
+  const auto struct1 = [](Value v) { return Value::Struct({{"c", v}}); };
+  const auto struct2 = [](Value a, Value b) {
+    return Value::Struct({{"c1", a}, {"c2", b}});
+  };
+  const auto arr1 = [](Value v) { return Value::Array({v}, "STRING"); };
+
+  const ColumnStats id_cs = ColumnStats::FromRawParts(
+      ValueType::kInt64, 4000, 0, 4000, {}, {{Value(int64_t{1}), 1}},
+      {{Value(int64_t{4000}), 1}}, {}, 1.0);
+
+  Column v_col("v", ValueType::kStruct);
+  ASSERT_SUCCESS(v_col.SetNestedColumns({Column("c", ValueType::kVarChar)}));
+  const Schema sc_struct("t_cx", {Column("id", ValueType::kInt64), v_col});
+  const ColumnStats v_az = ColumnStats::FromRawParts(
+      ValueType::kStruct, 4000, 0, 2, {}, {{struct1(Value("a")), 2000}},
+      {{struct1(Value("z")), 2000}},
+      {{struct1(Value("a")), 2000}, {struct1(Value("z")), 2000}}, 0.0);
+  TableStatistics ts_az(sc_struct);
+  ts_az.Assign(4000, {id_cs, v_az}, /*layout_generation=*/0,
+               /*is_measured=*/true);
+  const Expression ve = ColumnValueExp(ColumnName("t_cx", "v"));
+
+  // CX1: byte lower + ci upper (inclusive).
+  const Expression cx1 =
+      And(BinaryExpressionExp(ve, BinaryOperation::kGreaterThanEquals,
+                              ConstantValueExp(struct1(Value("B")))),
+          BinaryExpressionExp(ve, BinaryOperation::kLessThanEquals,
+                              ConstantValueExp(struct1(ci_str("a")))));
+  EXPECT_NEAR(ts_az.EstimateSelectivity(sc_struct, cx1) * 4000.0, 2000.0, 1.0);
+
+  // CX2: byte lower (strict) + ci upper (inclusive).
+  const Expression cx2 =
+      And(BinaryExpressionExp(ve, BinaryOperation::kGreaterThan,
+                              ConstantValueExp(struct1(Value("B")))),
+          BinaryExpressionExp(ve, BinaryOperation::kLessThanEquals,
+                              ConstantValueExp(struct1(ci_str("a")))));
+  EXPECT_NEAR(ts_az.EstimateSelectivity(sc_struct, cx2) * 4000.0, 2000.0, 1.0);
+
+  // CX3 & CX4: ci lower + byte upper (inclusive and strict).
+  const ColumnStats v_bz = ColumnStats::FromRawParts(
+      ValueType::kStruct, 4000, 0, 2, {}, {{struct1(Value("B")), 2000}},
+      {{struct1(Value("z")), 2000}},
+      {{struct1(Value("B")), 2000}, {struct1(Value("z")), 2000}}, 0.0);
+  TableStatistics ts_bz(sc_struct);
+  ts_bz.Assign(4000, {id_cs, v_bz}, /*layout_generation=*/0,
+               /*is_measured=*/true);
+  const Expression cx3 =
+      And(BinaryExpressionExp(ve, BinaryOperation::kGreaterThanEquals,
+                              ConstantValueExp(struct1(ci_str("b")))),
+          BinaryExpressionExp(ve, BinaryOperation::kLessThanEquals,
+                              ConstantValueExp(struct1(Value("a")))));
+  EXPECT_NEAR(ts_bz.EstimateSelectivity(sc_struct, cx3) * 4000.0, 2000.0, 1.0);
+  const Expression cx4 =
+      And(BinaryExpressionExp(ve, BinaryOperation::kGreaterThanEquals,
+                              ConstantValueExp(struct1(ci_str("b")))),
+          BinaryExpressionExp(ve, BinaryOperation::kLessThan,
+                              ConstantValueExp(struct1(Value("a")))));
+  EXPECT_NEAR(ts_bz.EstimateSelectivity(sc_struct, cx4) * 4000.0, 2000.0, 1.0);
+
+  // CX_ARR: ARRAY version with byte lower + ci upper.
+  Column a_col("a", ValueType::kArray);
+  ASSERT_SUCCESS(a_col.SetNestedColumns({Column("", ValueType::kVarChar)}));
+  const Schema sc_arr("t_cx_arr", {Column("id", ValueType::kInt64), a_col});
+  const ColumnStats a_az = ColumnStats::FromRawParts(
+      ValueType::kArray, 4000, 0, 2, {}, {{arr1(Value("a")), 2000}},
+      {{arr1(Value("z")), 2000}},
+      {{arr1(Value("a")), 2000}, {arr1(Value("z")), 2000}}, 0.0);
+  TableStatistics ts_arr(sc_arr);
+  ts_arr.Assign(4000, {id_cs, a_az}, /*layout_generation=*/0,
+                /*is_measured=*/true);
+  const Expression ae = ColumnValueExp(ColumnName("t_cx_arr", "a"));
+  const Expression cx_arr =
+      And(BinaryExpressionExp(ae, BinaryOperation::kGreaterThanEquals,
+                              ConstantValueExp(arr1(Value("B")))),
+          BinaryExpressionExp(ae, BinaryOperation::kLessThanEquals,
+                              ConstantValueExp(arr1(ci_str("a")))));
+  EXPECT_NEAR(ts_arr.EstimateSelectivity(sc_arr, cx_arr) * 4000.0, 2000.0, 1.0);
+
+  // CX_2CROSS: two cross bounds with different per-position collation layouts.
+  Column v2_col("v", ValueType::kStruct);
+  ASSERT_SUCCESS(v2_col.SetNestedColumns(
+      {Column("c1", ValueType::kVarChar), Column("c2", ValueType::kVarChar)}));
+  const Schema sc_2x("t_cx_2x", {Column("id", ValueType::kInt64), v2_col});
+  const ColumnStats v2_cs =
+      ColumnStats::FromRawParts(ValueType::kStruct, 4000, 0, 2, {},
+                                {{struct2(Value("B"), Value("B")), 2000}},
+                                {{struct2(Value("z"), Value("z")), 2000}},
+                                {{struct2(Value("B"), Value("B")), 2000},
+                                 {struct2(Value("z"), Value("z")), 2000}},
+                                0.0);
+  TableStatistics ts_2x(sc_2x);
+  ts_2x.Assign(4000, {id_cs, v2_cs}, /*layout_generation=*/0,
+               /*is_measured=*/true);
+  const Expression ve2 = ColumnValueExp(ColumnName("t_cx_2x", "v"));
+  const Expression cx_2cross = And(
+      BinaryExpressionExp(ve2, BinaryOperation::kGreaterThanEquals,
+                          ConstantValueExp(struct2(ci_str("b"), Value("A")))),
+      BinaryExpressionExp(ve2, BinaryOperation::kLessThanEquals,
+                          ConstantValueExp(struct2(Value("a"), ci_str("z")))));
+  EXPECT_NEAR(ts_2x.EstimateSelectivity(sc_2x, cx_2cross) * 4000.0, 2000.0,
+              1.0);
+
+  // True contradictions with identical nested collation layouts still return 0.
+  const Expression true_contra_ci =
+      And(BinaryExpressionExp(ve, BinaryOperation::kGreaterThanEquals,
+                              ConstantValueExp(struct1(ci_str("z")))),
+          BinaryExpressionExp(ve, BinaryOperation::kLessThanEquals,
+                              ConstantValueExp(struct1(ci_str("a")))));
+  EXPECT_DOUBLE_EQ(ts_az.EstimateSelectivity(sc_struct, true_contra_ci), 0.0);
+  const Expression true_contra_strict =
+      And(BinaryExpressionExp(ve, BinaryOperation::kGreaterThan,
+                              ConstantValueExp(struct1(ci_str("a")))),
+          BinaryExpressionExp(ve, BinaryOperation::kLessThanEquals,
+                              ConstantValueExp(struct1(ci_str("a")))));
+  EXPECT_DOUBLE_EQ(ts_az.EstimateSelectivity(sc_struct, true_contra_strict),
+                   0.0);
+  const Expression true_contra_2x = And(
+      BinaryExpressionExp(ve2, BinaryOperation::kGreaterThanEquals,
+                          ConstantValueExp(struct2(ci_str("z"), Value("A")))),
+      BinaryExpressionExp(ve2, BinaryOperation::kLessThanEquals,
+                          ConstantValueExp(struct2(ci_str("a"), Value("B")))));
+  EXPECT_DOUBLE_EQ(ts_2x.EstimateSelectivity(sc_2x, true_contra_2x), 0.0);
+}
+
 }  // namespace tinylamb
