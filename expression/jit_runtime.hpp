@@ -31,8 +31,10 @@
 #if __has_include(<llvm/ExecutionEngine/Orc/AbsoluteSymbols.h>)
 #include <llvm/ExecutionEngine/Orc/AbsoluteSymbols.h>
 #endif
+#include <llvm/Bitcode/BitcodeReader.h>
 #include <llvm/ExecutionEngine/JITLink/JITLinkMemoryManager.h>
 #include <llvm/ExecutionEngine/Orc/Core.h>
+#include <llvm/Linker/Linker.h>
 #if LLVM_VERSION_MAJOR >= 23
 #include <llvm/ADT/FloatingPointMode.h>
 #include <llvm/ExecutionEngine/Orc/EHFrameRegistrationPlugin.h>
@@ -201,12 +203,22 @@ class JitCacheRegistry {
 // Tiered LLVM middle-end and codegen policy (M5). Tier C0 (JitBatchKernel)
 // executes directly in C++ without LLVM compilation and has no entry here.
 enum class JitCompileTier : uint8_t {
-  kTierA = 0,  // Lean pipeline (no LoopVectorize/SLPVectorize) + Default CG.
+  kTierA = 0,  // Lean pipeline (no LoopVectorize) + Default CG.
   kTierB = 1,  // Default: OptimizationLevel::O2 + Default CG.
   kTierD = 2,  // Diagnostic: stripped optional attrs/MD, 1-lane, None CG,
                // plus runtime pointer-disjointness checks at kernel entry.
 };
 inline constexpr size_t kJitCompileTierCount = 3;
+
+// Sub-shape for Tier A middle-end passes (A7-1): explicit-SIMD modules skip
+// SLP/unroll, while scalar-loop modules (HtProbe, non-SoA GroupAgg, Window,
+// AMAC) enable SLP vectorization and bounded loop unrolling.
+enum class JitPipelineShape : uint8_t {
+  kExplicitVec = 0,
+  kScalar = 1,
+};
+
+[[nodiscard]] bool HasRuntimeBitcode() noexcept;
 
 // Resolves the effective tier for a newly compiled or looked-up kernel:
 // ScopedJitCompileTierForTest takes precedence, then TINYLAMB_JIT_TIER
@@ -686,7 +698,8 @@ class SharedOrcJitEngine {
       std::unique_ptr<llvm::LLVMContext> context,
       std::string_view dump_tag = {},
       JitCompileTier tier = JitCompileTier::kTierB, uint64_t ir_build_us = 0,
-      uint32_t context_uses = UINT32_MAX);
+      uint32_t context_uses = UINT32_MAX,
+      JitPipelineShape pipeline_shape = JitPipelineShape::kExplicitVec);
   void RemoveTracker(const llvm::orc::ResourceTrackerSP& tracker) noexcept;
   [[nodiscard]] uint64_t TotalCompilesForTest() const noexcept {
     return total_compiles_.load(std::memory_order_relaxed);
@@ -1298,14 +1311,16 @@ struct IrUnit {
   }
   std::shared_ptr<const CompiledModuleHandle> Compile(
       std::string_view dump_tag = {},
-      JitCompileTier tier = JitCompileTier::kTierB) {
+      JitCompileTier tier = JitCompileTier::kTierB,
+      JitPipelineShape pipeline_shape = JitPipelineShape::kExplicitVec) {
     const auto ir_build_us = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now() - build_start)
             .count());
     b.ClearInsertionPoint();
     return SharedOrcJitEngine::Global().CompileModule(
-        std::move(mod), std::move(ctx), dump_tag, tier, ir_build_us, ctx_uses);
+        std::move(mod), std::move(ctx), dump_tag, tier, ir_build_us, ctx_uses,
+        pipeline_shape);
   }
 };
 

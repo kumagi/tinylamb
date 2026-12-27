@@ -1306,7 +1306,9 @@ CompiledModPtr EmitWindowKernelModule(uint8_t slot, JitCompileTier tier) {
                                                : slot < 12U ? (slot - 4U) & 3U
                                                             : slot - 11U);
   if (!cb.EmitWindowKernel(kernel, tier, frame_slot)) return nullptr;
-  return u.Compile(tag, tier);
+  return u.Compile(tag, tier,
+                   kernel == K::kBoundary ? JitPipelineShape::kExplicitVec
+                                          : JitPipelineShape::kScalar);
 }
 
 LazyKernelFamily& WindowKernels() {

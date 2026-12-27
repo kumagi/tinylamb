@@ -1318,7 +1318,11 @@ CompiledModPtr EmitHtProbeKernelModule(uint8_t kernel, JitCompileTier tier) {
         StageProgram::BuildHtProbe(spec.layout, spec.out);
     if (!cb.EmitHtProbeStage(stage, spec.sym, tier)) return nullptr;
   }
-  return u.Compile(spec.sym, tier);
+  const bool is_vec_probe = spec.layout == StageProgram::HtLayout::kSingleton ||
+                            spec.layout == StageProgram::HtLayout::kSwiss16;
+  return u.Compile(spec.sym, tier,
+                   is_vec_probe ? JitPipelineShape::kExplicitVec
+                                : JitPipelineShape::kScalar);
 }
 
 constexpr auto kHtKernelSyms = [] {

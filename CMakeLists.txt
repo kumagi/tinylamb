@@ -643,11 +643,69 @@ if(LLVM_FOUND AND TINYLAMB_ENABLE_LLVM_JIT)
             ${LLVM_INCLUDE_DIRS})
     if(LLVM_LINK_LLVM_DYLIB AND TARGET LLVM)
         llvm_config(tinylamb_expression USE_SHARED
-                Core OrcJIT JITLink ExecutionEngine RuntimeDyld Support Passes native)
+                Core OrcJIT JITLink ExecutionEngine RuntimeDyld Support Passes
+                Linker BitReader native)
     else()
         llvm_map_components_to_libnames(TINYLAMB_LLVM_LIBS
-                Core OrcJIT JITLink ExecutionEngine RuntimeDyld Support Passes native)
+                Core OrcJIT JITLink ExecutionEngine RuntimeDyld Support Passes
+                Linker BitReader native)
         target_link_libraries(tinylamb_expression PUBLIC ${TINYLAMB_LLVM_LIBS})
+    endif()
+
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        find_package(Python3 REQUIRED COMPONENTS Interpreter)
+        set(TINYLAMB_BC_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
+        set(TINYLAMB_RUNTIME_BC "${TINYLAMB_BC_GEN_DIR}/jit_runtime_bc.bc")
+        set(TINYLAMB_RUNTIME_BC_HPP
+            "${TINYLAMB_BC_GEN_DIR}/jit_runtime_bc_data.hpp")
+        set(TINYLAMB_BC_TOOLCHAIN_FLAGS "")
+        separate_arguments(TINYLAMB_CXX_FLAG_LIST NATIVE_COMMAND
+                           "${CMAKE_CXX_FLAGS}")
+        foreach(_flag IN LISTS TINYLAMB_CXX_FLAG_LIST)
+            if(_flag MATCHES "^(--gcc-install-dir|--sysroot|-isysroot)")
+                list(APPEND TINYLAMB_BC_TOOLCHAIN_FLAGS "${_flag}")
+            endif()
+        endforeach()
+        add_custom_command(
+            OUTPUT "${TINYLAMB_RUNTIME_BC}"
+            COMMAND "${CMAKE_COMMAND}" -E make_directory
+                    "${TINYLAMB_BC_GEN_DIR}"
+            COMMAND "${CMAKE_CXX_COMPILER}"
+                    ${TINYLAMB_BC_TOOLCHAIN_FLAGS}
+                    -emit-llvm -c -O2 -std=c++20
+                    -fno-rtti -fno-fast-math -fno-associative-math
+                    -ffp-contract=off -fno-math-errno -fno-stack-protector
+                    -DNDEBUG
+                    "-I${CMAKE_CURRENT_SOURCE_DIR}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/expression/jit_runtime_bc.cpp"
+                    -o "${TINYLAMB_RUNTIME_BC}"
+            DEPENDS
+                "${CMAKE_CURRENT_SOURCE_DIR}/expression/jit_runtime_bc.cpp"
+                "${CMAKE_CURRENT_SOURCE_DIR}/expression/exact_sum.hpp"
+                "${CMAKE_CURRENT_SOURCE_DIR}/expression/in_expression.hpp"
+                "${CMAKE_CURRENT_SOURCE_DIR}/expression/phys_type.hpp"
+                "${CMAKE_CURRENT_SOURCE_DIR}/common/hash.hpp"
+                "${CMAKE_CURRENT_SOURCE_DIR}/common/string_util.hpp"
+            COMMENT "Compiling embedded LLVM JIT runtime bitcode"
+            VERBATIM)
+        add_custom_command(
+            OUTPUT "${TINYLAMB_RUNTIME_BC_HPP}"
+            COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/scripts/embed_bitcode.py"
+                    "${TINYLAMB_RUNTIME_BC}"
+                    "${TINYLAMB_RUNTIME_BC_HPP}"
+            DEPENDS
+                "${TINYLAMB_RUNTIME_BC}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/scripts/embed_bitcode.py"
+            COMMENT "Embedding LLVM JIT runtime bitcode header"
+            VERBATIM)
+        add_custom_target(tinylamb_jit_runtime_bc
+            DEPENDS "${TINYLAMB_RUNTIME_BC_HPP}")
+        add_dependencies(tinylamb_expression tinylamb_jit_runtime_bc)
+        target_compile_definitions(tinylamb_expression PRIVATE
+                TINYLAMB_HAS_RUNTIME_BC=1)
+        target_include_directories(tinylamb_expression PRIVATE
+                "${TINYLAMB_BC_GEN_DIR}")
     endif()
 endif()
 

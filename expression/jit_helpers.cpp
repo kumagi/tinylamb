@@ -2347,13 +2347,18 @@ K5bWindowState EmitK5bWindow3Step(IrUnit& u, unsigned W, Val* bits, Val* keep,
 }
 
 // Adds one K5b window to `dst`; branches to `oom_bb` on allocation failure.
+// When embedded runtime bitcode is available, invokes
+// `TinylambBcExactAddWindow3` so the hot inline-covered carry path inlines
+// directly with zero call spill.
 void EmitExactAddWindow(IrUnit& u, LFn* fn, Val* dst, Val* w0, Val* l0, Val* l1,
                         Val* l2, Val* flags, BB* oom_bb) {
   const auto exact_mem =
       HelperMemoryEffects(MR::ModRef, MR::ModRef, MR::ModRef);
-  auto* callee = u.DeclareHelper("TinylambExactAddWindow3", u.i64,
-                                 {u.ptr, u.i32, u.i64, u.i64, u.i64, u.i32},
-                                 exact_mem, {}, {0}, false, true);
+  const bool use_bc = HasRuntimeBitcode();
+  auto* callee = u.DeclareHelper(
+      use_bc ? "TinylambBcExactAddWindow3" : "TinylambExactAddWindow3", u.i64,
+      {u.ptr, u.i32, u.i64, u.i64, u.i64, u.i32}, exact_mem, {}, {0}, false,
+      !use_bc);
   Val* ok =
       u.b.CreateCall(callee, {dst, Trunc(u, w0, u.i32), l0, l1, l2, flags});
   BB* added = u.BB(fn, "k5b.added");
@@ -2403,15 +2408,18 @@ pair<Val*, Val*> EmitInlineSumStep(IrUnit& u, Val* cur, Val* x, Val* is_empty) {
 }
 
 // kHash: canonical K14 `HashInt64(key, 0)` == SplitMix64Finalizer(key).
+// Lane-polymorphic: emits identical SplitMix64 finalizer for both scalar `i64`
+// and fixed-width SIMD `<W x i64>` vectors (A4-1).
 Val* EmitHashInt64(IrUnit& u, Val* k) {
-  Val* z = u.Mul(u.Xor(k, u.LShr(k, u.I64(30))), u.I64(0xBF58476D1CE4E5B9ULL));
-  z = u.Mul(u.Xor(z, u.LShr(z, u.I64(27))), u.I64(0x94D049BB133111EBULL));
-  return u.Xor(z, u.LShr(z, u.I64(31)));
+  Val* z =
+      u.Mul(u.Xor(k, u.LShr(k, LaneC(k, 30))), LaneC(k, 0xBF58476D1CE4E5B9ULL));
+  z = u.Mul(u.Xor(z, u.LShr(z, LaneC(k, 27))), LaneC(k, 0x94D049BB133111EBULL));
+  return u.Xor(z, u.LShr(z, LaneC(k, 31)));
 }
-// Matches `HashCombine64` in `common/hash.hpp`.
+// Matches `HashCombine64` in `common/hash.hpp` (scalar or `<W x i64>` SIMD).
 Val* EmitHashCombine64(IrUnit& u, Val* h1, Val* h2) {
-  Val* mix = u.Add(u.Add(h2, u.I64(0x9E3779B97F4A7C15ULL)),
-                   u.Add(u.Shl(h1, u.I64(6)), u.LShr(h1, u.I64(2))));
+  Val* mix = u.Add(u.Add(h2, LaneC(h1, 0x9E3779B97F4A7C15ULL)),
+                   u.Add(u.Shl(h1, LaneC(h1, 6)), u.LShr(h1, LaneC(h1, 2))));
   return u.Xor(h1, mix);
 }
 // `&base[index]` for the 16-byte slot/entry records, plus `off` bytes.
