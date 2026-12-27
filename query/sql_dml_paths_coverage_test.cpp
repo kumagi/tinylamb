@@ -1451,6 +1451,101 @@ TEST_F(UnnestStructFieldTest, AliasAndOffsetCollideWithStructFields) {
   }
 }
 
+TEST_F(UnnestStructFieldTest,
+       CollidingUnnestInCorrelatedSubqueriesAndLeftJoinOnTrue) {
+  Query("CREATE TABLE t3 (id INT64, items ARRAY<STRUCT<k INT64, v INT64>>)");
+  Query(
+      "INSERT INTO t3 VALUES "
+      "(1, [STRUCT(7 AS k, 8 AS v), STRUCT(9 AS k, 10 AS v)]), "
+      "(2, []), "
+      "(3, NULL)");
+
+  ExpectAll({
+      // Correlated scalar subqueries (offset and alias collisions).
+      {"SELECT id, (SELECT SUM(u.v * v) FROM UNNEST(t3.items) AS u "
+       "WITH OFFSET AS v) FROM t3 ORDER BY id",
+       "1,10;2,NULL;3,NULL"},
+      {"SELECT id, (SELECT SUM(k.k) FROM UNNEST(t3.items) AS k) "
+       "FROM t3 ORDER BY id",
+       "1,16;2,NULL;3,NULL"},
+      {"SELECT id, (SELECT SUM(k.k * v) FROM UNNEST(t3.items) AS k "
+       "WITH OFFSET AS v) FROM t3 WHERE id = 1",
+       "1,9"},
+      {"SELECT id, (SELECT u.v FROM UNNEST(t3.items) AS u WITH OFFSET AS v "
+       "WHERE v = 1) FROM t3 WHERE id = 1",
+       "1,10"},
+      // Correlated EXISTS / NOT EXISTS / IN / NOT IN / 2-level nesting.
+      {"SELECT id FROM t3 WHERE EXISTS "
+       "(SELECT 1 FROM UNNEST(t3.items) AS k WITH OFFSET AS v "
+       "WHERE k.v = 10 AND v = 1)",
+       "1"},
+      {"SELECT id FROM t3 WHERE NOT EXISTS "
+       "(SELECT 1 FROM UNNEST(t3.items) AS k WITH OFFSET AS v "
+       "WHERE k.v = 1 AND v = 1) ORDER BY id",
+       "1;2;3"},
+      {"SELECT id FROM t3 WHERE NOT EXISTS "
+       "(SELECT 1 FROM UNNEST(t3.items) AS k WITH OFFSET AS v "
+       "WHERE k.v = 10 AND v = 1) ORDER BY id",
+       "2;3"},
+      {"SELECT id FROM t3 WHERE 10 IN "
+       "(SELECT u.v FROM UNNEST(t3.items) AS u WITH OFFSET AS v)",
+       "1"},
+      {"SELECT id FROM t3 WHERE 1 IN "
+       "(SELECT v FROM UNNEST(t3.items) AS u WITH OFFSET AS v)",
+       "1"},
+      {"SELECT id FROM t3 WHERE 1 NOT IN "
+       "(SELECT u.v FROM UNNEST(t3.items) AS u WITH OFFSET AS v) ORDER BY id",
+       "1;2;3"},
+      {"SELECT id FROM t3 WHERE EXISTS "
+       "(SELECT 1 FROM t3 AS t4 WHERE EXISTS "
+       "(SELECT 1 FROM UNNEST(t3.items) AS k WITH OFFSET AS v "
+       "WHERE k.v = 10 AND v = 1))",
+       "1"},
+      {"SELECT id FROM t3 WHERE EXISTS "
+       "(SELECT 1 FROM f LEFT JOIN UNNEST(t3.items) AS u WITH OFFSET AS v "
+       "ON u.v = 10 AND v = 1 WHERE f.id = 1 AND v = 1)",
+       "1"},
+      // LATERAL derived source over correlated UNNEST.
+      {"SELECT t3.id, l.s FROM t3, "
+       "LATERAL (SELECT SUM(u.v * v) AS s FROM UNNEST(t3.items) AS u "
+       "WITH OFFSET AS v) AS l WHERE t3.id = 1",
+       "1,10"},
+      // Correlated ARRAY(SELECT ...) (ordered and unordered).
+      {"SELECT id, ARRAY(SELECT u.v * 10 + v FROM UNNEST(t3.items) AS u "
+       "WITH OFFSET AS v ORDER BY v)[OFFSET(0)], "
+       "ARRAY(SELECT u.v * 10 + v FROM UNNEST(t3.items) AS u "
+       "WITH OFFSET AS v ORDER BY v)[OFFSET(1)] FROM t3 WHERE id = 1",
+       "1,80,101"},
+      {"SELECT id, ARRAY_LENGTH(ARRAY(SELECT u.v + v FROM UNNEST(t3.items) "
+       "AS u WITH OFFSET AS v WHERE u.v = 10 AND v = 1)) FROM t3 WHERE id = 1",
+       "1,1"},
+      // LEFT JOIN UNNEST ... ON <outer-only / TRUE / FALSE> (rewritten to
+      // CASE).
+      {"SELECT t3.id, u.* FROM t3 LEFT JOIN UNNEST(t3.items) AS u "
+       "WITH OFFSET AS v ON TRUE ORDER BY t3.id, 4",
+       "1,7,8,0;1,9,10,1;2,NULL,NULL,NULL;3,NULL,NULL,NULL"},
+      {"SELECT t3.id, u.* FROM t3 LEFT JOIN UNNEST(t3.items) AS u "
+       "WITH OFFSET AS o ON TRUE ORDER BY t3.id, o",
+       "1,7,8,0;1,9,10,1;2,NULL,NULL,NULL;3,NULL,NULL,NULL"},
+      {"SELECT t3.id, k.* FROM t3 LEFT JOIN UNNEST(t3.items) AS k "
+       "ON TRUE ORDER BY t3.id, k.k",
+       "1,7,8;1,9,10;2,NULL,NULL;3,NULL,NULL"},
+      {"SELECT t3.id, u.* FROM t3 LEFT JOIN UNNEST(t3.items) AS u "
+       "WITH OFFSET AS v ON t3.id = 1 ORDER BY t3.id, 4",
+       "1,7,8,0;1,9,10,1;2,NULL,NULL,NULL;3,NULL,NULL,NULL"},
+      {"SELECT t3.id, u.* FROM t3 LEFT JOIN UNNEST(t3.items) AS u "
+       "WITH OFFSET AS v ON FALSE ORDER BY t3.id",
+       "1,NULL,NULL,NULL;2,NULL,NULL,NULL;3,NULL,NULL,NULL"},
+  });
+
+  SqlEngine engine(*database_);
+  RunSql(&engine, context_.get(),
+         "SELECT t3.id, u.* FROM t3 LEFT JOIN UNNEST(t3.items) AS u "
+         "WITH OFFSET AS v ON TRUE WHERE t3.id = 1 ORDER BY 4");
+  EXPECT_EQ(engine.ResultColumnNames(),
+            (std::vector<std::string>{"id", "k", "v", "v"}));
+}
+
 TEST_F(ParenthesizedJoinScopeTest, UsingRejectsColumnsEitherSideLacks) {
   ExpectAll({
       {"SELECT * FROM a JOIN t USING (id)", "1,10"},

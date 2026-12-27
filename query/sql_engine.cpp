@@ -177,9 +177,13 @@ const auto& AsAgg(const Expr& e) { return e->AsAggregateExpression(); }
 const Value& AsConst(const Expr& e) { return e->AsConstantValue().GetValue(); }
 bool EqCi(string_view a, string_view b) { return IdentifierEquals(a, b); }
 
+using CaptureColumnMap = unordered_map<size_t, Column>;
 thread_local uint64_t tls_sql_execution_count = 0;
 thread_local SqlRuntimeStats tls_sql_runtime_stats;
 thread_local bool compliance_primary_key_mode = false;
+// Stack-scoped map of outer-region ParameterSlot index -> declared Column
+// metadata while binding a correlated subquery or Apply region.
+thread_local const CaptureColumnMap* tls_capture_columns = nullptr;
 
 bool IsKind(const Expr& e, TT t) noexcept { return e && e->Type() == t; }
 bool IsCol(const Expr& e) noexcept { return IsKind(e, TT::kColumnValue); }
@@ -3803,8 +3807,28 @@ SubqFn SqlEngine::MakeSubqueryExecutor(
           ctx, body.get(),
           [&](const CN& c, Expr* out) { return BindCapture(c, region, out); },
           {}, {}, &binder.inherited_shared_ctes_);
+    CaptureColumnMap capture_cols;
+    if (tls_capture_columns != nullptr) {
+      capture_cols = *tls_capture_columns;
+    }
+    for (size_t i = 0; i < region.captures.size(); ++i) {
+      const slot_t outer_slot = region.captures[i];
+      if (outer_slot < region.outer.ColumnCount()) {
+        const Column& col = region.outer.GetColumn(outer_slot);
+        if (col.HasNestedType()) {
+          capture_cols.insert_or_assign(region.capture_base + i, col);
+        }
+      }
+    }
+    const CaptureColumnMap* prev_captures = tls_capture_columns;
+    if (!capture_cols.empty()) {
+      tls_capture_columns = &capture_cols;
+    }
+    const ScopeExit restore_captures(
+        [&] { tls_capture_columns = prev_captures; });
     Plan plan;
     auto status = binder.BuildSelectPlan(ctx, std::move(body), &plan);
+    tls_capture_columns = prev_captures;
     if (!status.ok())
       return binder.LastError().empty()
                  ? status
@@ -3812,6 +3836,20 @@ SubqFn SqlEngine::MakeSubqueryExecutor(
     if (!plan) return Status::kNotImplemented;
     if (!binder.inherited_shared_ctes_.empty() || captured)
       nested.bind = binder.MakeSubqueryExecutor().bind;
+    if (!capture_cols.empty()) {
+      auto inner_bind = nested.bind ? std::move(nested.bind)
+                                    : binder.MakeSubqueryExecutor().bind;
+      auto shared_cols = make_shared<CaptureColumnMap>(std::move(capture_cols));
+      nested.bind = [inner_bind = std::move(inner_bind),
+                     shared_cols = std::move(shared_cols)](
+                        TxnCtx& nctx, const SelStmt& nstmt, HighRegion& nregion,
+                        const Schema& nwork, HighRegionScope& nnested) {
+        const CaptureColumnMap* prev = tls_capture_columns;
+        tls_capture_columns = shared_cols.get();
+        const ScopeExit restore([&] { tls_capture_columns = prev; });
+        return inner_bind(nctx, nstmt, nregion, nwork, nnested);
+      };
+    }
     HighProgram::Tail tail;
     const auto& names = binder.result_column_names_;
     if (!names.empty() && names.size() == plan->GetSchema().ColumnCount()) {
@@ -9713,13 +9751,11 @@ bool StaticallyConstantArray(const Expr& e) {
   if (!e) {
     return false;
   }
-  if (e->Type() == TT::kConstantValue) {
+  if (sr::IsNonParamConstant(e)) {
     return true;
   }
   return e->Type() == TT::kArrayExp &&
-         rg::all_of(ExpressionChildren(e), [](const Expr& c) {
-           return c && c->Type() == TT::kConstantValue;
-         });
+         rg::all_of(ExpressionChildren(e), sr::IsNonParamConstant);
 }
 
 // Mirrors UnnestValueToRelation for constant-folded arrays; empty otherwise.
@@ -9802,29 +9838,118 @@ Schema DependentSourceSchema(const SelSrc& src, TxnCtx& ctx) {
   return {rel, std::move(cols)};
 }
 
-// Declared columns of the STRUCT elements of `unnest`, an array column of one
-// of `inputs`; empty unless every field has a name.
-vector<Column> DeclaredElementFields(const Expr& unnest,
-                                     std::span<const Schema> inputs) {
-  if (!IsCol(unnest)) {
-    return {};
+// Declared column metadata for `expr` when it names a column of `inputs`, a
+// captured outer ParameterSlot with nested type, or a field extraction from
+// one; nullptr otherwise.
+const Column* DeclaredColumnOf(  // NOLINT(misc-no-recursion)
+    const Expr& expr, std::span<const Schema> inputs) {
+  if (!expr) {
+    return nullptr;
   }
-  const CN& array = AsCol(unnest);
-  const Column* column = nullptr;
-  for (const Schema& input : inputs) {
-    for (size_t i = 0; i < input.ColumnCount(); ++i) {
-      const Column& candidate = input.GetColumn(i);
-      const CN& name = candidate.Name();
-      if (!EqCi(name.name, array.name) ||
-          (!array.schema.empty() && !EqCi(name.schema, array.schema))) {
-        continue;
+  if (const auto* slot = dynamic_cast<const ParameterSlot*>(expr.get())) {
+    if (tls_capture_columns == nullptr) {
+      return nullptr;
+    }
+    const auto it = tls_capture_columns->find(slot->Index());
+    return it != tls_capture_columns->end() ? &it->second : nullptr;
+  }
+  if (IsCol(expr)) {
+    const CN& array = AsCol(expr);
+    const Column* column = nullptr;
+    for (const Schema& input : inputs) {
+      for (size_t i = 0; i < input.ColumnCount(); ++i) {
+        const Column& candidate = input.GetColumn(i);
+        const CN& name = candidate.Name();
+        if (!EqCi(name.name, array.name) ||
+            (!array.schema.empty() && !EqCi(name.schema, array.schema))) {
+          continue;
+        }
+        if (column != nullptr) {
+          return nullptr;
+        }
+        column = &candidate;
       }
-      if (column != nullptr) {
-        return {};
+    }
+    return column;
+  }
+  if (IsFn(expr)) {
+    const auto& fn = AsFn(expr);
+    if ((fn.FuncName() == "get_field" || fn.FuncName() == "__get_field_safe") &&
+        fn.Args().size() == 2 && sr::IsNonParamConstant(fn.Args()[1])) {
+      const Value& key = AsConst(fn.Args()[1]);
+      if (key.type != VT::kVarChar) {
+        return nullptr;
       }
-      column = &candidate;
+      const Column* base = DeclaredColumnOf(fn.Args()[0], inputs);
+      if (base == nullptr || base->Type() != VT::kStruct ||
+          !base->HasNestedType()) {
+        return nullptr;
+      }
+      const string_view fname = key.value.varchar_value;
+      const Column* match = nullptr;
+      for (const Column& field : base->NestedColumns()) {
+        if (!EqCi(field.Name().name, fname)) {
+          continue;
+        }
+        if (match != nullptr) {
+          return nullptr;
+        }
+        match = &field;
+      }
+      return match;
     }
   }
+  return nullptr;
+}
+
+// Declared columns of the STRUCT elements of `unnest` (a column of `inputs`, a
+// captured outer ParameterSlot, a struct field extraction, or a CASE whose
+// non-NULL branches agree on the element struct fields); empty unless every
+// field has a name.
+vector<Column> DeclaredElementFields(  // NOLINT(misc-no-recursion)
+    const Expr& unnest, std::span<const Schema> inputs) {
+  if (!unnest) {
+    return {};
+  }
+  if (unnest->Type() == TT::kCaseExp) {
+    const auto& ce = unnest->AsCaseExpression();
+    vector<Column> found;
+    const auto check_branch = [&](const Expr& branch) {
+      if (!branch ||
+          (sr::IsNonParamConstant(branch) && AsConst(branch).IsNull())) {
+        return true;
+      }
+      vector<Column> fields = DeclaredElementFields(branch, inputs);
+      if (fields.empty()) {
+        return false;
+      }
+      if (found.empty()) {
+        found = std::move(fields);
+        return true;
+      }
+      if (found.size() != fields.size()) {
+        return false;
+      }
+      for (size_t i = 0; i < found.size(); ++i) {
+        if (!EqCi(found[i].Name().name, fields[i].Name().name) ||
+            found[i].Type() != fields[i].Type()) {
+          return false;
+        }
+      }
+      return true;
+    };
+    for (const auto& [cond, result] : ce.when_clauses_) {
+      (void)cond;
+      if (!check_branch(result)) {
+        return {};
+      }
+    }
+    if (!check_branch(ce.else_clause_)) {
+      return {};
+    }
+    return found;
+  }
+  const Column* column = DeclaredColumnOf(unnest, inputs);
   if (column == nullptr || column->Type() != VT::kArray ||
       !column->HasNestedType() ||
       column->NestedColumns().front().Type() != VT::kStruct) {
@@ -15236,6 +15361,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
             !IsRightOrFull(src.join_type) && src.using_columns.empty() &&
             src.unnest &&
             (rd::ContainsQuery(src.unnest) ||
+             ContainsParameterSlot(src.unnest) ||
              (src.join_type == JT::kLeft && !src.join_condition));
         if (!src.unnest || !src.unnest->TouchedColumns().empty() ||
             dependent_form) {
