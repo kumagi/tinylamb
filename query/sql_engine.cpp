@@ -5739,6 +5739,29 @@ bool GroupedPipelineDisabled() noexcept {
   return pl::EnvTruthy("TINYLAMB_DISABLE_GROUPED_PIPELINE");
 }
 
+bool PlanHasIncompleteSearch(const Plan& root) {
+  if (!root) {
+    return false;
+  }
+  unordered_set<const PlanBase*> visited;
+  vector<const PlanBase*> stack{root.get()};
+  while (!stack.empty()) {
+    const PlanBase* node = stack.back();
+    stack.pop_back();
+    if (node == nullptr || !visited.insert(node).second) {
+      continue;
+    }
+    if (node->SearchIncomplete() ||
+        !node->ExplainInfo().truncation_reason.empty()) {
+      return true;
+    }
+    for (const PlanBase* child : node->PlanChildren()) {
+      stack.push_back(child);
+    }
+  }
+  return false;
+}
+
 StatusOr<Executor> LowerAndWrap(Plan plan, TxnCtx& ctx, bool capture_explain,
                                 SubqFn subq, vector<VT>* out_types,
                                 vector<Column>* out_cols,
@@ -5880,6 +5903,9 @@ StatusOr<Executor> LowerSelectPlanExecutor(
           std::move(columns));
     } else
       *output = BindHighInput(effective, std::move(tail), MakeGroupedBinder());
+    if (PlanHasIncompleteSearch(effective)) {
+      (*output)->MarkSearchIncomplete();
+    }
     return Executor{};
   }
   return PipelineLowering::LowerToExecutor(effective, ctx, opts, prepared);
@@ -7626,9 +7652,119 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
     append_branches(select.UnionAll(), select.SetOperationKinds());
   }
 
-  // Capture outer output names and disarm plan-cache fill before recursing.
+  // Capture outer output names and snapshot catalog/stats epochs before
+  // planning child CTEs and branches. Derived set-ops and ineligible shapes
+  // disarm the candidate immediately; eligible top-level set-ops cache their
+  // retained HighQuery for exact-parameter replay only (no ParameterSlots).
   const vector<string> output_names = result_column_names_;
-  clear_plan_cache_candidate();
+  const bool has_recursive_with = rg::any_of(
+      select.WithQueries(),
+      [&](const auto& kv) { return select.IsRecursiveWith(kv.first); });
+  const auto has_table_sample = [&]() {
+    bool found = false;
+    auto check = [&](auto&& self, const SelStmt& st) -> void {
+      if (found) return;
+      sr::ForEachSource(st.Sources(), [&](const SelSrc& s) {
+        found = found || s.sample.has_value();
+        if (!found && s.join_condition) {
+          sr::VisitExpressionQueryNodes(
+              s.join_condition, [&](const SelStmt* sub) { self(self, *sub); });
+        }
+        if (!found && s.unnest) {
+          sr::VisitExpressionQueryNodes(
+              s.unnest, [&](const SelStmt* sub) { self(self, *sub); });
+        }
+      });
+      if (found) return;
+      sr::ForEachDirectChildStatement(st, /*include_with=*/true,
+                                      [&](const SelStmt& child) {
+                                        if (!found && &child != &st)
+                                          self(self, child);
+                                      });
+      if (!found) {
+        sr::VisitStatementClauses(st, [&](const Expr& e) {
+          if (found || !e) return;
+          sr::VisitExpressionQueryNodes(
+              e, [&](const SelStmt* sub) { self(self, *sub); });
+        });
+      }
+    };
+    check(check, select);
+    return found;
+  };
+  bool may_cache_setop =
+      output == nullptr && !plan_cache_fingerprint_.empty() &&
+      !dml_fold_applied_ && allow_snapshot_proof_scans_ &&
+      database_ != nullptr && IsCatalogClean(ctx, *database_) &&
+      !HasSessionLocalDefinitions() && inherited_shared_ctes_.empty() &&
+      !capture_pipeline_explain_ && !select.ForUpdate() &&
+      !has_recursive_with && !StmtContainsVectorSearch(select) &&
+      !has_table_sample();
+  if (!may_cache_setop) {
+    clear_plan_cache_candidate();
+  }
+  uint64_t setop_fill_catalog_id = 0;
+  uint64_t setop_fill_epoch = 0;
+  vector<pair<string, uint64_t>> setop_fill_stats_epochs;
+  unordered_set<string> setop_fill_table_set;
+  if (may_cache_setop) {
+    setop_fill_catalog_id = database_->CatalogInstanceId();
+    setop_fill_epoch = database_->SchemaEpoch();
+    auto add_tbl = [&](string_view name) {
+      if (name.empty()) {
+        return;
+      }
+      string lower = AsciiToLower(name);
+      if (setop_fill_table_set.insert(lower).second) {
+        setop_fill_stats_epochs.emplace_back(lower,
+                                             database_->TableStatsEpoch(lower));
+      }
+    };
+    for (const string& tbl : CollectReferencedPhysicalTables(select)) {
+      add_tbl(tbl);
+    }
+    for (const auto& [name, tbl] : ctx.tables_) {
+      add_tbl(tbl ? string_view(tbl->GetSchema().Name()) : string_view(name));
+    }
+    rg::sort(setop_fill_stats_epochs,
+             [](const auto& a, const auto& b) { return a.first < b.first; });
+  }
+  bool setop_plan_unsafe = false;
+  bool setop_search_incomplete = false;
+  bool setop_search_exact_only = false;
+  auto audit_setop_plan = [&](const Plan& root) {
+    if (!root || (setop_plan_unsafe && setop_search_incomplete)) {
+      return;
+    }
+    unordered_set<const PlanBase*> visited;
+    vector<const PlanBase*> stack{root.get()};
+    while (!stack.empty()) {
+      const PlanBase* node = stack.back();
+      stack.pop_back();
+      if (node == nullptr || !visited.insert(node).second) {
+        continue;
+      }
+      const PlanKind kind = node->NodeKind();
+      if (kind == PlanKind::kRecursiveCte || kind == PlanKind::kSample ||
+          kind == PlanKind::kVectorSearch || node->OrderIsMeasured() ||
+          node->DependsOnClusteredOrder() || node->DependsOnSnapshotProof() ||
+          node->ContainsParameterSlots()) {
+        setop_plan_unsafe = true;
+      }
+      const auto& info = node->ExplainInfo();
+      if (node->SearchIncomplete() || !info.truncation_reason.empty()) {
+        if (!plan_cache_source_sql_.empty() &&
+            IsBoundedExplorationTruncation(info)) {
+          setop_search_exact_only = true;
+        } else {
+          setop_search_incomplete = true;
+        }
+      }
+      for (const PlanBase* child : node->PlanChildren()) {
+        stack.push_back(child);
+      }
+    }
+  };
 
   const auto unify_setop_type = [](ValueType l,
                                    ValueType r) -> StatusOr<ValueType> {
@@ -7771,11 +7907,17 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
       }
       SqlEngine cte_engine(*database_, ce_feedback_);
       cte_engine.allow_snapshot_proof_scans_ = allow_snapshot_proof_scans_;
+      cte_engine.search_step_budget_for_test_ = search_step_budget_for_test_;
       cte_engine.inherited_shared_ctes_ = preplanned_ctes;
       Plan cte_plan;
       if (cte_engine.BuildSelectPlan(ctx, std::move(body_copy), &cte_plan)
               .ok() &&
           cte_plan && cte_plan->GetSchema().ColumnCount() > 0) {
+        if (cte_engine.dml_fold_applied_) {
+          dml_fold_applied_ = true;
+          setop_plan_unsafe = true;
+        }
+        audit_setop_plan(cte_plan);
         preplanned_ctes[wn] = std::move(cte_plan);
       }
     }
@@ -7858,6 +8000,7 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
     // the enclosing statement's CTE identities and execute under one graph.
     SqlEngine branch_engine(*database_, ce_feedback_);
     branch_engine.allow_snapshot_proof_scans_ = allow_snapshot_proof_scans_;
+    branch_engine.search_step_budget_for_test_ = search_step_budget_for_test_;
     branch_engine.inherited_shared_ctes_ = preplanned_ctes;
     for (const auto& [wn, body] : select.WithQueries()) {
       if (preplanned_ctes.contains(wn))
@@ -7870,6 +8013,11 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
       last_error_ = branch_engine.LastError();
       return status.ok() ? Status::kNotImplemented : status;
     }
+    if (branch_engine.dml_fold_applied_) {
+      dml_fold_applied_ = true;
+      setop_plan_unsafe = true;
+    }
+    audit_setop_plan(direct_plan);
     result_column_names_ = std::move(branch_engine.result_column_names_);
     result_column_types_ = std::move(branch_engine.result_column_types_);
     result_columns_ = std::move(branch_engine.result_columns_);
@@ -8690,14 +8838,78 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
     result_columns_.push_back(std::move(col));
   }
   if (output) {
+    audit_setop_plan(root_plan);
     inherited_shared_ctes_ = std::move(preplanned_ctes);
     *output =
         BindHighInput(root_plan, PipelineLowering::BindOutput(root_plan, opts),
                       MakeGroupedBinder());
+    if (setop_search_incomplete || setop_search_exact_only) {
+      (*output)->MarkSearchIncomplete();
+    }
     return Executor{};
   }
-  ASSIGN_OR_RETURN(Executor, exec,
-                   PipelineLowering::LowerToExecutor(root_plan, ctx, opts));
+  audit_setop_plan(root_plan);
+  const bool can_cache_setop =
+      may_cache_setop && !plan_cache_fingerprint_.empty() &&
+      !dml_fold_applied_ && !setop_plan_unsafe && !setop_search_incomplete &&
+      (!setop_search_exact_only || !plan_cache_source_sql_.empty()) &&
+      root_plan != nullptr && database_ != nullptr &&
+      IsCatalogClean(ctx, *database_) &&
+      database_->CatalogInstanceId() == setop_fill_catalog_id &&
+      database_->SchemaEpoch() == setop_fill_epoch;
+  if (!can_cache_setop) {
+    clear_plan_cache_candidate();
+  } else {
+    opts.on_l1b_triggered = [fp = plan_cache_fingerprint_,
+                             opt_bits = CurrentPlanOptToggleBits(),
+                             mem = PlanMemorySettings::Current()] {
+      ForgetThreadCompiledPlan(fp, opt_bits, mem);
+      PreparedPlanCache::Instance().Erase(fp, opt_bits, mem);
+    };
+  }
+  optional<HighQuery> prepared_setop;
+  ASSIGN_OR_RETURN(
+      Executor, exec,
+      PipelineLowering::LowerToExecutor(
+          root_plan, ctx, opts, can_cache_setop ? &prepared_setop : nullptr));
+  if (can_cache_setop && prepared_setop && IsCatalogClean(ctx, *database_) &&
+      database_->CatalogInstanceId() == setop_fill_catalog_id &&
+      database_->SchemaEpoch() == setop_fill_epoch) {
+    RETURN_IF_FAIL(ctx.txn_.CheckStatementTimeout());
+    const bool all_tables_snapshotted =
+        rg::all_of(ctx.tables_, [&](const auto& kv) {
+          const string_view nm =
+              kv.second ? string_view(kv.second->GetSchema().Name())
+                        : string_view(kv.first);
+          return nm.empty() || setop_fill_table_set.contains(AsciiToLower(nm));
+        });
+    if (all_tables_snapshotted) {
+      auto shape = make_shared<CompiledPlan::SelectShape>();
+      if (setop_search_exact_only) {
+        shape->bounded_search_sql = plan_cache_source_sql_;
+      }
+      shape->column_names = result_column_names_;
+      shape->column_types = result_column_types_;
+      shape->columns = result_columns_;
+      auto compiled = make_shared<CompiledPlan>();
+      compiled->kind = CompiledPlan::Kind::kSelect;
+      compiled->database = database_;
+      compiled->catalog_instance_id = setop_fill_catalog_id;
+      compiled->epoch = setop_fill_epoch;
+      compiled->table_stats_epochs = std::move(setop_fill_stats_epochs);
+      compiled->opt_bits = CurrentPlanOptToggleBits();
+      compiled->parameters = plan_cache_parameters_;
+      compiled->program =
+          make_shared<const HighQuery>(std::move(*prepared_setop));
+      compiled->retained_tables = CollectMapValues(ctx.tables_);
+      compiled->retained_stats = CollectMapValues(ctx.stats_);
+      compiled->select_shape = std::move(shape);
+      StoreCompiledPlanWithPsp(
+          ctx, database_, plan_cache_fingerprint_, setop_fill_catalog_id,
+          setop_fill_epoch, compiled->table_stats_epochs, QueryData{},
+          plan_cache_parameters_, /*enable_psp=*/false, std::move(compiled));
+    }
+  }
   const bool root_rows_exact = !opts.apply_post_distinct &&
                                !opts.post_limit.has_value() &&
                                opts.post_offset == 0;
@@ -10180,6 +10392,9 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
     group->push_back(std::move(alias));
     *derived_plan_out =
         BindHighInput(core_plan, std::move(*group), MakeGroupedBinder());
+    if (PlanHasIncompleteSearch(core_plan)) {
+      (*derived_plan_out)->MarkSearchIncomplete();
+    }
     return Executor{};
   }
   const auto remember_group = [&](const Plan& plan,
@@ -13998,9 +14213,13 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(
           alias.op = HighOp::kAlias;
           alias.attrs = make_shared<HighSource>();
           alias.schema = Schema(sc.Name(), std::move(cols));
+          const bool incomplete = PlanHasIncompleteSearch(*derived_plan_out);
           *derived_plan_out =
               BindHighInput(std::move(*derived_plan_out), {std::move(alias)},
                             MakeGroupedBinder());
+          if (incomplete) {
+            (*derived_plan_out)->MarkSearchIncomplete();
+          }
         }
       } else {
         for (size_t i = 0; i < window_select.size(); ++i) {
@@ -14170,8 +14389,12 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(
         alias.op = HighOp::kAlias;
         alias.attrs = make_shared<HighSource>();
         alias.schema = finish->GetSchema();
+        const bool incomplete = PlanHasIncompleteSearch(finish);
         finish = BindHighInput(std::move(finish), {std::move(alias)},
                                MakeGroupedBinder());
+        if (incomplete) {
+          finish->MarkSearchIncomplete();
+        }
       }
       *derived_plan_out = std::move(finish);
       return Executor{};
@@ -14345,8 +14568,13 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(
     alias.op = HighOp::kAlias;
     alias.attrs = make_shared<HighSource>();
     alias.schema = Schema(sc.Name(), std::move(cols));
-    return BindHighInput(std::move(plan), {std::move(alias)},
-                         MakeGroupedBinder());
+    const bool incomplete = PlanHasIncompleteSearch(plan);
+    Plan wrapped =
+        BindHighInput(std::move(plan), {std::move(alias)}, MakeGroupedBinder());
+    if (incomplete) {
+      wrapped->MarkSearchIncomplete();
+    }
+    return wrapped;
   };
   const auto resolve_dynamic_result_types = [&] {
     if (unnest_aliases.empty()) {
