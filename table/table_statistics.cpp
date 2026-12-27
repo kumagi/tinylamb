@@ -7574,6 +7574,9 @@ double EstimateColumnConjuncts(const TableStatistics& table,
     const std::vector<size_t> distinct_neq =
         FirstDistinctNestedIndices(stats, neq_vals, coll);
     bool subtracted_any = false;
+    double mismatch_scale = 1.0;
+    const bool is_nested =
+        stats.Type() == ValueType::kStruct || stats.Type() == ValueType::kArray;
     for (const size_t idx : distinct_neq) {
       const Value& nv = neq_vals[idx];
       const bool nv_cross = HasNestedCrossCollation(stats, nv);
@@ -7603,10 +7606,22 @@ double EstimateColumnConjuncts(const TableStatistics& table,
       if (!inside_cross) {
         continue;
       }
-      cnt -= stats.EstimateEqual(nv);
-      subtracted_any = true;
+      const bool layout_mismatch =
+          any_range && is_nested &&
+          ((lower.has_value() && !SameNestedCollationLayout(nv, *lower)) ||
+           (upper.has_value() && !SameNestedCollationLayout(nv, *upper)) ||
+           std::ranges::any_of(cross_bounds, [&](const CrossRangeBound& cb) {
+             return !SameNestedCollationLayout(nv, cb.value);
+           }));
+      const double eq = stats.EstimateEqual(nv);
+      if (layout_mismatch) {
+        mismatch_scale *= std::clamp(1.0 - (eq / nn), 0.0, 1.0);
+      } else {
+        cnt -= eq;
+        subtracted_any = true;
+      }
     }
-    cnt = std::max(0.0, cnt);
+    cnt = std::max(0.0, cnt) * mismatch_scale;
     const bool provably_exhausted = !any_range && subtracted_any &&
                                     cnt == 0.0 && !stats.HasTruncatedValues() &&
                                     distinct_neq.size() >= stats.Distinct();

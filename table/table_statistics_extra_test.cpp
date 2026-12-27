@@ -7821,4 +7821,134 @@ TEST(StatsV9CollectionTest,
   check_all_ops(ts_expr, sc_expr, arr_expr, nan_a, one_a);
 }
 
+TEST(StatsV9CollectionTest,
+     CrossCollationNeqBoundsUseIndependentScalingWhenLayoutsMismatch) {
+  const auto ci_str = [](const char* s) {
+    return Value(s).WithCollation(
+        static_cast<uint8_t>(Collation::kCaseInsensitive));
+  };
+  const auto struct1 = [](Value v) { return Value::Struct({{"c", v}}); };
+  const auto arr1 = [](Value v) { return Value::Array({v}, "STRING"); };
+
+  auto check_scale = [&](size_t per_val) {
+    const size_t total = per_val * 3;
+    const ColumnStats id_cs = ColumnStats::FromRawParts(
+        ValueType::kInt64, total, 0, total, {}, {{Value(int64_t{1}), 1}},
+        {{Value(static_cast<int64_t>(total)), 1}}, {}, 1.0);
+
+    Column s_col("v", ValueType::kStruct);
+    ASSERT_SUCCESS(s_col.SetNestedColumns({Column("c", ValueType::kVarChar)}));
+    const Schema sc_struct("t_neq_cx",
+                           {Column("id", ValueType::kInt64), s_col});
+    const ColumnStats s_cs = ColumnStats::FromRawParts(
+        ValueType::kStruct, total, 0, 3, {}, {{struct1(Value("A")), per_val}},
+        {{struct1(Value("a")), per_val}},
+        {{struct1(Value("A")), per_val},
+         {struct1(Value("B")), per_val},
+         {struct1(Value("a")), per_val}},
+        0.0);
+    TableStatistics ts_struct(sc_struct);
+    ts_struct.Assign(total, {id_cs, s_cs}, /*layout_generation=*/0,
+                     /*is_measured=*/true);
+    const Expression ve = ColumnValueExp(ColumnName("t_neq_cx", "v"));
+
+    const Expression s_mismatch =
+        And(BinaryExpressionExp(ve, BinaryOperation::kLessThanEquals,
+                                ConstantValueExp(struct1(Value("B")))),
+            BinaryExpressionExp(ve, BinaryOperation::kNotEquals,
+                                ConstantValueExp(struct1(ci_str("a")))));
+    const double s_est = ts_struct.EstimateSelectivity(sc_struct, s_mismatch) *
+                         static_cast<double>(total);
+    EXPECT_GE(s_est, static_cast<double>(per_val) * 0.5);
+    EXPECT_LE(s_est, static_cast<double>(per_val) * 2.0);
+
+    // Matching nested collation layouts keep exact direct subtraction.
+    const Expression s_match =
+        And(BinaryExpressionExp(ve, BinaryOperation::kLessThanEquals,
+                                ConstantValueExp(struct1(Value("B")))),
+            BinaryExpressionExp(ve, BinaryOperation::kNotEquals,
+                                ConstantValueExp(struct1(Value("A")))));
+    EXPECT_NEAR(ts_struct.EstimateSelectivity(sc_struct, s_match) *
+                    static_cast<double>(total),
+                static_cast<double>(per_val), 1.0);
+
+    // Plain neq_vals against a cross-collation range bound also scales.
+    const Expression s_cross_bound =
+        And(BinaryExpressionExp(ve, BinaryOperation::kLessThanEquals,
+                                ConstantValueExp(struct1(ci_str("b")))),
+            BinaryExpressionExp(ve, BinaryOperation::kNotEquals,
+                                ConstantValueExp(struct1(Value("A")))));
+    const double s_cross_est =
+        ts_struct.EstimateSelectivity(sc_struct, s_cross_bound) *
+        static_cast<double>(total);
+    EXPECT_GE(s_cross_est, static_cast<double>(per_val) * 0.5);
+    EXPECT_LE(s_cross_est, static_cast<double>(per_val) * 2.5);
+
+    Column a_col("a", ValueType::kArray);
+    ASSERT_SUCCESS(a_col.SetNestedColumns({Column("", ValueType::kVarChar)}));
+    const Schema sc_arr("t_neq_cx_arr",
+                        {Column("id", ValueType::kInt64), a_col});
+    const ColumnStats a_cs = ColumnStats::FromRawParts(
+        ValueType::kArray, total, 0, 3, {}, {{arr1(Value("A")), per_val}},
+        {{arr1(Value("a")), per_val}},
+        {{arr1(Value("A")), per_val},
+         {arr1(Value("B")), per_val},
+         {arr1(Value("a")), per_val}},
+        0.0);
+    TableStatistics ts_arr(sc_arr);
+    ts_arr.Assign(total, {id_cs, a_cs}, /*layout_generation=*/0,
+                  /*is_measured=*/true);
+    const Expression ae = ColumnValueExp(ColumnName("t_neq_cx_arr", "a"));
+
+    const Expression a_mismatch =
+        And(BinaryExpressionExp(ae, BinaryOperation::kLessThanEquals,
+                                ConstantValueExp(arr1(Value("B")))),
+            BinaryExpressionExp(ae, BinaryOperation::kNotEquals,
+                                ConstantValueExp(arr1(ci_str("a")))));
+    const double a_est = ts_arr.EstimateSelectivity(sc_arr, a_mismatch) *
+                         static_cast<double>(total);
+    EXPECT_GE(a_est, static_cast<double>(per_val) * 0.5);
+    EXPECT_LE(a_est, static_cast<double>(per_val) * 2.0);
+
+    const Expression a_match =
+        And(BinaryExpressionExp(ae, BinaryOperation::kLessThanEquals,
+                                ConstantValueExp(arr1(Value("B")))),
+            BinaryExpressionExp(ae, BinaryOperation::kNotEquals,
+                                ConstantValueExp(arr1(Value("A")))));
+    EXPECT_NEAR(ts_arr.EstimateSelectivity(sc_arr, a_match) *
+                    static_cast<double>(total),
+                static_cast<double>(per_val), 1.0);
+  };
+
+  check_scale(1000);
+  check_scale(10000);
+
+  // Exact subtraction runs before independent mismatch scaling.
+  const ColumnStats id4 = ColumnStats::FromRawParts(
+      ValueType::kInt64, 4000, 0, 4000, {}, {{Value(int64_t{1}), 1}},
+      {{Value(int64_t{4000}), 1}}, {}, 1.0);
+  Column s_col("v", ValueType::kStruct);
+  ASSERT_SUCCESS(s_col.SetNestedColumns({Column("c", ValueType::kVarChar)}));
+  const Schema sc4("t_neq_mix", {Column("id", ValueType::kInt64), s_col});
+  const ColumnStats s4 = ColumnStats::FromRawParts(
+      ValueType::kStruct, 4000, 0, 4, {}, {{struct1(Value("A")), 1000}},
+      {{struct1(Value("a")), 1000}},
+      {{struct1(Value("A")), 1000},
+       {struct1(Value("B")), 1000},
+       {struct1(Value("C")), 1000},
+       {struct1(Value("a")), 1000}},
+      0.0);
+  TableStatistics ts4(sc4);
+  ts4.Assign(4000, {id4, s4}, /*layout_generation=*/0, /*is_measured=*/true);
+  const Expression ve4 = ColumnValueExp(ColumnName("t_neq_mix", "v"));
+  const Expression mixed =
+      And(And(BinaryExpressionExp(ve4, BinaryOperation::kLessThanEquals,
+                                  ConstantValueExp(struct1(Value("C")))),
+              BinaryExpressionExp(ve4, BinaryOperation::kNotEquals,
+                                  ConstantValueExp(struct1(Value("C"))))),
+          BinaryExpressionExp(ve4, BinaryOperation::kNotEquals,
+                              ConstantValueExp(struct1(ci_str("a")))));
+  EXPECT_NEAR(ts4.EstimateSelectivity(sc4, mixed) * 4000.0, 1000.0, 1.0);
+}
+
 }  // namespace tinylamb
