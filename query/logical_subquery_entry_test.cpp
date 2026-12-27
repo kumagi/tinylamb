@@ -921,6 +921,64 @@ TEST_F(LogicalSubqueryEntryTest,
             std::string::npos);
 }
 
+TEST_F(LogicalSubqueryEntryTest, UnnamedDistinctExpressionSubqueriesUnnest) {
+  ctx_ = std::make_unique<TransactionContext>(db_->BeginContext());
+  for (const char* sql : {
+           "CREATE TABLE ud_t (a INT64, b INT64);",
+           "INSERT INTO ud_t VALUES (10, 5), (10, 5), (20, 3);",
+           "CREATE TABLE ud_empty (a INT64);",
+           "CREATE TABLE ud_nulls (a INT64);",
+           "INSERT INTO ud_nulls VALUES (NULL), (NULL);",
+       }) {
+    auto r = engine_->Execute(*ctx_, sql);
+    ASSERT_TRUE(r.HasValue()) << engine_->LastError();
+    r.Value().Drain();
+    ASSERT_EQ(r.Value().GetStatus(), Status::kSuccess);
+  }
+  ASSERT_EQ(ctx_->txn_.PreCommit(), Status::kSuccess);
+  ctx_ = std::make_unique<TransactionContext>(db_->BeginReadOnlyContext());
+
+  const std::string in_sql =
+      "SELECT id FROM o WHERE k IN (SELECT DISTINCT a * 2 FROM ud_t) "
+      "ORDER BY id";
+  const std::string select_sql =
+      "SELECT id, (SELECT DISTINCT a + b FROM ud_t WHERE a = 10) "
+      "FROM o ORDER BY id";
+  const std::string two_col_scalar =
+      "SELECT id FROM o WHERE v = "
+      "(SELECT DISTINCT a - b FROM ud_t WHERE a = 10) ORDER BY id";
+  const std::string const_empty_pair =
+      "SELECT id FROM o WHERE "
+      "id >= (SELECT DISTINCT 1 / 0 FROM ud_empty) AND "
+      "id <= (SELECT DISTINCT 10 FROM ud_t) ORDER BY id";
+  const std::string const_null_select =
+      "SELECT id, (SELECT DISTINCT a + 1 FROM ud_nulls) FROM o ORDER BY id";
+  const std::string const_nonempty_err =
+      "SELECT id FROM o WHERE "
+      "id >= (SELECT DISTINCT 1 / 0 FROM ud_t) AND "
+      "id <= (SELECT DISTINCT 10 FROM ud_t)";
+  const std::string array_sql =
+      "SELECT ARRAY_LENGTH(ARRAY(SELECT DISTINCT a + b FROM ud_t WHERE a = 10))"
+      " FROM o WHERE id = 1";
+
+  EXPECT_EQ(Rows(in_sql), "2");
+  EXPECT_EQ(Rows(select_sql), "1|15;2|15;3|15;4|15");
+  EXPECT_EQ(Rows(two_col_scalar), "1");
+  EXPECT_EQ(Rows(const_empty_pair), "");
+  EXPECT_EQ(Rows(const_null_select), "1|NULL;2|NULL;3|NULL;4|NULL");
+  EXPECT_EQ(Rows(array_sql), "1");
+  EXPECT_NE(ErrorOf(const_nonempty_err).find("division by zero"),
+            std::string::npos);
+
+  for (const std::string& sql :
+       {in_sql, select_sql, two_col_scalar, const_empty_pair, const_null_select,
+        array_sql}) {
+    EXPECT_TRUE(HasNoCallRegion(sql)) << sql << "\n" << ExplainAnalyze(sql);
+  }
+  EXPECT_TRUE(HasNoCallRegion(const_nonempty_err, /*analyze=*/false))
+      << Explain(const_nonempty_err);
+}
+
 }  // namespace
 
 }  // namespace tinylamb

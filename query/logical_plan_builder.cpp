@@ -2640,6 +2640,10 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
     if (sub->node->expr.operation == LO::kProjection &&
         sub->node->expr.target_list.size() == 1) {
       sub->node->expr.target_list[0].name = col_name;
+    } else if (is_plain_distinct_over_single_proj(sub->node.get())) {
+      sub->node->kids[0]->expr.target_list[0].name = col_name;
+      sub->node->expr.output_schema = Schema{};
+      sub->node->kids[0]->expr.output_schema = Schema{};
     } else {
       const ColumnName orig_col = sub->output_schema.GetColumn(0).Name();
       sub->node = builder.Project(
