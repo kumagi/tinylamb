@@ -9023,5 +9023,616 @@ TEST(PipelineP3aTest,
   }
 }
 
+TEST(PipelineP3aTest, LSTableCompositeRuntimeFilterIntDateVarcharAndParallel) {
+  const std::string db_name = "lstable_crf_basic_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  const ScopeExit cleanup([&]() { db->DeleteAll(); });
+  const Schema schema(
+      "crf_t",
+      {Column("id", ValueType::kInt64), Column("dt", ValueType::kDate),
+       Column("tag", ValueType::kVarChar), Column("val", ValueType::kInt64)});
+  const Value d1 = Value::Date("2025-01-01");
+  const Value d2 = Value::Date("2025-01-02");
+  const Value d3 = Value::Date("2025-01-03");
+  {
+    TransactionContext tx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(tx, schema));
+    const std::vector<Row> rows{
+        Row({Value(int64_t{1}), d1, Value("Alpha"), Value(int64_t{10})}),
+        Row({Value(int64_t{1}), d2, Value("alpha"), Value(int64_t{20})}),
+        Row({Value(int64_t{2}), d1, Value("BETA"), Value(int64_t{30})}),
+        Row({Value(int64_t{2}), d2, Value("beta"), Value(int64_t{40})}),
+        Row({Value{}, d1, Value("Alpha"), Value(int64_t{50})}),
+        Row({Value(int64_t{1}), Value{}, Value("Alpha"), Value(int64_t{60})}),
+        Row({Value(int64_t{1}), d1, Value{}, Value(int64_t{70})}),
+        Row({Value{}, Value{}, Value{}, Value(int64_t{80})}),
+        Row({Value(int64_t{3}), d3, Value(""), Value(int64_t{90})}),
+    };
+    for (const Row& r : rows) {
+      ASSERT_SUCCESS(tbl.Insert(tx.txn_, r).GetStatus());
+    }
+    ASSERT_SUCCESS(tx.PreCommit());
+  }
+  auto make_int_date_rf =
+      [](std::initializer_list<std::pair<int64_t, Value>> pairs) {
+        StringRuntimeFilterBuilder b(/*case_insensitive=*/false);
+        std::string buf;
+        for (const auto& [k, d] : pairs) {
+          buf.clear();
+          AppendTupleKeyInt64(&buf, k);
+          AppendTupleKeyInt64(&buf, d.value.int_value);
+          b.Observe(buf);
+        }
+        return b.Build(/*allow_reject_all=*/true);
+      };
+  auto make_int_str_rf =
+      [](std::initializer_list<std::pair<int64_t, std::string_view>> pairs,
+         bool ci) {
+        StringRuntimeFilterBuilder b(/*case_insensitive=*/false);
+        std::string buf;
+        for (const auto& [k, s] : pairs) {
+          buf.clear();
+          AppendTupleKeyInt64(&buf, k);
+          AppendTupleKeyString(&buf, s, ci);
+          b.Observe(buf);
+        }
+        return b.Build(/*allow_reject_all=*/true);
+      };
+  auto drain_vals = [](ParallelTableScanSource& scan, PipelineContext& ctx,
+                       size_t val_col) {
+    std::vector<int64_t> out;
+    DataChunk batch;
+    while (true) {
+      auto more = TestNextChunk(scan, &ctx, &batch, 4);
+      EXPECT_SUCCESS(more.GetStatus());
+      if (!more.HasValue() || !more.Value()) break;
+      for (size_t i = 0; i < batch.Size(); ++i) {
+        out.push_back(batch.RowAt(i)[val_col].value.int_value);
+      }
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+  };
+
+  TransactionContext ro = db->BeginReadOnlyContext();
+  ro.txn_.SweepCommittedVersionChains();
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "crf_t"));
+  ASSERT_EQ(tbl.GetLSTableStore(), nullptr);
+  PipelineContext ctx(&ro, QueryMemoryGrant{});
+
+  // 1. (INT64, DATE) rejects cross-product pairs (1, d2) / (2, d1) and NULLs.
+  {
+    const auto rf = make_int_date_rf({{1, d1}, {2, d2}});
+    ParallelTableScanSource scan(&tbl, schema);
+    ASSERT_TRUE(scan.AttachCompositeRuntimeFilter(
+        rf, {0, 1}, {ValueType::kInt64, ValueType::kDate}, {false, false}));
+    ASSERT_SUCCESS(scan.Open(&ctx));
+    std::ostringstream exp;
+    scan.DumpExplain(exp, 0);
+    EXPECT_NE(exp.str().find("ranges=lstable"), std::string::npos) << exp.str();
+
+    EXPECT_EQ(drain_vals(scan, ctx, 3), (std::vector<int64_t>{10, 40, 70}));
+    EXPECT_EQ(rf->RejectedRows(), 6U);
+  }
+
+  // 2. Projection subset {0, 2, 3} with (INT64, VARCHAR) case-insensitive vs
+  //    case-sensitive, plus empty string key.
+  {
+    const Schema proj_schema("crf_p", {Column("id", ValueType::kInt64),
+                                       Column("tag", ValueType::kVarChar),
+                                       Column("val", ValueType::kInt64)});
+    const auto rf_ci = make_int_str_rf({{1, "ALPHA"}, {3, ""}}, true);
+    ParallelTableScanSource scan_ci(&tbl, proj_schema,
+                                    std::vector<slot_t>{0, 2, 3});
+    ASSERT_TRUE(scan_ci.AttachCompositeRuntimeFilter(
+        rf_ci, {0, 1}, {ValueType::kInt64, ValueType::kVarChar},
+        {false, true}));
+    ASSERT_SUCCESS(scan_ci.Open(&ctx));
+    std::ostringstream exp;
+    scan_ci.DumpExplain(exp, 0);
+    EXPECT_NE(exp.str().find("ranges=lstable"), std::string::npos) << exp.str();
+
+    EXPECT_EQ(drain_vals(scan_ci, ctx, 2),
+              (std::vector<int64_t>{10, 20, 60, 90}));
+    EXPECT_EQ(rf_ci->RejectedRows(), 5U);
+
+    const auto rf_cs = make_int_str_rf({{1, "alpha"}}, false);
+    ParallelTableScanSource scan_cs(&tbl, proj_schema,
+                                    std::vector<slot_t>{0, 2, 3});
+    ASSERT_TRUE(scan_cs.AttachCompositeRuntimeFilter(
+        rf_cs, {0, 1}, {ValueType::kInt64, ValueType::kVarChar},
+        {false, false}));
+    ASSERT_SUCCESS(scan_cs.Open(&ctx));
+
+    EXPECT_EQ(drain_vals(scan_cs, ctx, 2), (std::vector<int64_t>{20}));
+    EXPECT_EQ(rf_cs->RejectedRows(), 8U);
+  }
+
+  // 3. Projection subset with row_filter_ + emit_slots_ narrowing + parallel.
+  {
+    const auto rf = make_int_date_rf({{1, d1}, {2, d2}, {3, d3}});
+    const Expression pred = BinaryExpressionExp(
+        ColumnValueExp("val"), BinaryOperation::kGreaterThanEquals,
+        ConstantValueExp(Value(int64_t{40})));
+    auto compiled =
+        relational_detail::CompileScanFilter({pred}, schema, nullptr);
+    auto programs = relational_detail::CompileWorkerFilter(compiled, schema);
+    ParallelTableScanSource scan(&tbl, schema);
+    scan.SetRowFilter({pred}, std::move(compiled), std::move(programs));
+    ASSERT_TRUE(scan.BindOutputColumns({0, 1, 3}, 4));
+    ASSERT_TRUE(scan.AttachCompositeRuntimeFilter(
+        rf, {0, 1}, {ValueType::kInt64, ValueType::kDate}, {false, false}));
+    ASSERT_SUCCESS(scan.OpenParallel(&ctx, 4));
+    std::ostringstream exp;
+    scan.DumpExplain(exp, 0);
+    EXPECT_NE(exp.str().find("ranges=lstable"), std::string::npos) << exp.str();
+
+    std::mutex mu;
+    std::vector<int64_t> got;
+    ASSERT_SUCCESS(RunParallelTasks(4, [&](size_t wid) -> Status {
+      DataChunk batch;
+      while (true) {
+        ASSIGN_OR_RETURN(bool, more,
+                         TestNextChunkParallel(scan, &ctx, wid, &batch, 2));
+        if (!more) break;
+        std::lock_guard<std::mutex> lock(mu);
+        for (size_t i = 0; i < batch.Size(); ++i) {
+          got.push_back(batch.RowAt(i)[2].value.int_value);
+        }
+      }
+      return Status::kSuccess;
+    }));
+    std::sort(got.begin(), got.end());
+    EXPECT_EQ(got, (std::vector<int64_t>{40, 70, 90}));
+  }
+
+  // 4. Empty build (RejectsAll) returns 0 rows, keeps ranges=lstable, and
+  //    records all rejected rows; Reset + re-Open stays consistent.
+  {
+    StringRuntimeFilterBuilder empty_b(/*case_insensitive=*/false);
+    const auto reject_all = empty_b.Build(/*allow_reject_all=*/true);
+    ASSERT_NE(reject_all, nullptr);
+    ASSERT_TRUE(reject_all->RejectsAll());
+    ParallelTableScanSource scan(&tbl, schema);
+    ASSERT_TRUE(scan.AttachCompositeRuntimeFilter(
+        reject_all, {0, 1}, {ValueType::kInt64, ValueType::kDate},
+        {false, false}));
+    ASSERT_SUCCESS(scan.Open(&ctx));
+    std::ostringstream exp;
+    scan.DumpExplain(exp, 0);
+    EXPECT_NE(exp.str().find("ranges=lstable"), std::string::npos) << exp.str();
+
+    EXPECT_TRUE(drain_vals(scan, ctx, 3).empty());
+    EXPECT_EQ(reject_all->RejectedRows(), 9U);
+
+    ASSERT_SUCCESS(scan.Reset(&ctx));
+    ASSERT_SUCCESS(scan.Open(&ctx));
+    EXPECT_TRUE(drain_vals(scan, ctx, 3).empty());
+  }
+
+  // 5. Absent integer equality peek engages rejected_by_membership_ early exit
+  //    even when a composite runtime filter is attached.
+  {
+    const auto rf = make_int_date_rf({{1, d1}});
+    ParallelTableScanSource scan(
+        &tbl, schema, std::nullopt,
+        {IntegerPeekCompare{0, BinaryOperation::kEquals, int64_t{9999}}});
+    ASSERT_TRUE(scan.AttachCompositeRuntimeFilter(
+        rf, {0, 1}, {ValueType::kInt64, ValueType::kDate}, {false, false}));
+    ASSERT_SUCCESS(scan.Open(&ctx));
+
+    EXPECT_TRUE(drain_vals(scan, ctx, 3).empty());
+    EXPECT_EQ(rf->RejectedRows(), 0U);
+  }
+  ASSERT_SUCCESS(ro.Abort());
+}
+
+TEST(PipelineP3aTest,
+     LSTableCompositeRuntimeFilterResidualsCollationUnsignedPaxAndMvcc) {
+  const std::string db_name = "lstable_crf_edge_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  const ScopeExit cleanup([&]() { db->DeleteAll(); });
+
+  // 1. Throwing residual (10 / b = 5) must NOT be masked by RejectsAll or a
+  //    selective composite RF.
+  {
+    const Schema sc("err_t", {Column("a", ValueType::kInt64),
+                              Column("b", ValueType::kInt64)});
+    {
+      TransactionContext tx = db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(tx, sc));
+      ASSERT_SUCCESS(
+          tbl.Insert(tx.txn_, Row({Value(int64_t{1}), Value(int64_t{2})}))
+              .GetStatus());
+      ASSERT_SUCCESS(
+          tbl.Insert(tx.txn_, Row({Value(int64_t{2}), Value(int64_t{0})}))
+              .GetStatus());
+      ASSERT_SUCCESS(tx.PreCommit());
+    }
+    TransactionContext ro = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "err_t"));
+    const Expression div_eq_5 = BinaryExpressionExp(
+        BinaryExpressionExp(ConstantValueExp(Value(int64_t{10})),
+                            BinaryOperation::kDivide, ColumnValueExp("b")),
+        BinaryOperation::kEquals, ConstantValueExp(Value(int64_t{5})));
+    StringRuntimeFilterBuilder eb(/*case_insensitive=*/false);
+    const auto reject_all = eb.Build(/*allow_reject_all=*/true);
+    auto compiled =
+        relational_detail::CompileScanFilter({div_eq_5}, sc, nullptr);
+    auto programs = relational_detail::CompileWorkerFilter(compiled, sc);
+    ParallelTableScanSource scan(&tbl, sc);
+    scan.SetRowFilter({div_eq_5}, std::move(compiled), std::move(programs));
+    ASSERT_TRUE(scan.AttachCompositeRuntimeFilter(
+        reject_all, {0, 1}, {ValueType::kInt64, ValueType::kInt64},
+        {false, false}));
+    PipelineContext ctx(&ro, QueryMemoryGrant{});
+    ASSERT_SUCCESS(scan.Open(&ctx));
+
+    DataChunk batch;
+    Status st = Status::kSuccess;
+    while (true) {
+      auto more = TestNextChunk(scan, &ctx, &batch, 16);
+      if (!more.HasValue()) {
+        st = more.GetStatus();
+        break;
+      }
+      if (!more.Value()) break;
+    }
+    EXPECT_FALSE(st.ok());
+    ASSERT_SUCCESS(ro.Abort());
+  }
+
+  // 2. und:ci collation column falls back cleanly and preserves exact rows.
+  {
+    Column ci_col("tag", ValueType::kVarChar);
+    ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+    const Schema sc("ci_t", {Column("id", ValueType::kInt64), ci_col});
+    {
+      TransactionContext tx = db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(tx, sc));
+      ASSERT_SUCCESS(tbl.Insert(tx.txn_, Row({Value(int64_t{1}), Value("AbC")}))
+                         .GetStatus());
+      ASSERT_SUCCESS(tbl.Insert(tx.txn_, Row({Value(int64_t{1}), Value("abc")}))
+                         .GetStatus());
+      ASSERT_SUCCESS(tbl.Insert(tx.txn_, Row({Value(int64_t{2}), Value("abc")}))
+                         .GetStatus());
+      ASSERT_SUCCESS(tx.PreCommit());
+    }
+    StringRuntimeFilterBuilder sb(/*case_insensitive=*/false);
+    std::string buf;
+    AppendTupleKeyInt64(&buf, 1);
+    AppendTupleKeyString(&buf, "ABC", /*case_insensitive=*/true);
+    sb.Observe(buf);
+    const auto rf = sb.Build(/*allow_reject_all=*/true);
+
+    TransactionContext ro = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "ci_t"));
+    ParallelTableScanSource scan(&tbl, sc);
+    ASSERT_TRUE(scan.AttachCompositeRuntimeFilter(
+        rf, {0, 1}, {ValueType::kInt64, ValueType::kVarChar}, {false, true}));
+    PipelineContext ctx(&ro, QueryMemoryGrant{});
+    ASSERT_SUCCESS(scan.Open(&ctx));
+
+    DataChunk batch;
+    size_t kept = 0;
+    while (true) {
+      ASSIGN_OR_ASSERT_FAIL(bool, more, TestNextChunk(scan, &ctx, &batch, 16));
+      if (!more) break;
+      kept += batch.Size();
+    }
+    EXPECT_EQ(kept, 2U);
+    ASSERT_SUCCESS(ro.Abort());
+  }
+
+  // 3. Unsigned key column is refused; unsigned payload column with signed
+  //    composite RF keys falls back off LSTableFastPath and stays exact.
+  {
+    Column u_col("u", ValueType::kInt64);
+    u_col.SetUnsigned(true);
+    const Schema sc("u_t", {Column("k1", ValueType::kInt64),
+                            Column("k2", ValueType::kInt64), u_col});
+    {
+      TransactionContext tx = db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(tx, sc));
+      ASSERT_SUCCESS(
+          tbl.Insert(tx.txn_, Row({Value(int64_t{1}), Value(int64_t{10}),
+                                   Value(int64_t{-1}).WithUnsigned()}))
+              .GetStatus());
+      ASSERT_SUCCESS(
+          tbl.Insert(tx.txn_, Row({Value(int64_t{1}), Value(int64_t{20}),
+                                   Value(int64_t{5}).WithUnsigned()}))
+              .GetStatus());
+      ASSERT_SUCCESS(tx.PreCommit());
+    }
+    StringRuntimeFilterBuilder sb(/*case_insensitive=*/false);
+    std::string buf;
+    AppendTupleKeyInt64(&buf, 1);
+    AppendTupleKeyInt64(&buf, 10);
+    sb.Observe(buf);
+    const auto rf = sb.Build(/*allow_reject_all=*/true);
+
+    TransactionContext ro = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "u_t"));
+    ParallelTableScanSource bad_scan(&tbl, sc);
+    EXPECT_FALSE(bad_scan.AttachCompositeRuntimeFilter(
+        rf, {0, 2}, {ValueType::kInt64, ValueType::kInt64}, {false, false}));
+
+    ParallelTableScanSource ok_scan(&tbl, sc);
+    ASSERT_TRUE(ok_scan.AttachCompositeRuntimeFilter(
+        rf, {0, 1}, {ValueType::kInt64, ValueType::kInt64}, {false, false}));
+    PipelineContext ctx(&ro, QueryMemoryGrant{});
+    ASSERT_SUCCESS(ok_scan.Open(&ctx));
+    std::vector<int64_t> got_k2;
+    DataChunk batch;
+    while (true) {
+      ASSIGN_OR_ASSERT_FAIL(bool, more,
+                            TestNextChunk(ok_scan, &ctx, &batch, 16));
+      if (!more) break;
+      for (size_t i = 0; i < batch.Size(); ++i) {
+        got_k2.push_back(batch.RowAt(i)[1].value.int_value);
+      }
+    }
+    EXPECT_EQ(got_k2, (std::vector<int64_t>{10}));
+    ASSERT_SUCCESS(ro.Abort());
+  }
+
+  // 4. PAX-only numeric block and all-NULL block in
+  //    TryFilterLSTableBlockSimpleForTest.
+  {
+    const Schema sc("pax_t", {Column("k1", ValueType::kInt64),
+                              Column("k2", ValueType::kInt64)});
+    TransactionContext tx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(tx, sc));
+    StringRuntimeFilterBuilder sb(/*case_insensitive=*/false);
+    std::string buf;
+    AppendTupleKeyInt64(&buf, 0);
+    AppendTupleKeyInt64(&buf, 0);
+    sb.Observe(buf);
+    const auto rf = sb.Build(/*allow_reject_all=*/true);
+    ParallelTableScanSource scan(&tbl, sc);
+    ASSERT_TRUE(scan.AttachCompositeRuntimeFilter(
+        rf, {0, 1}, {ValueType::kInt64, ValueType::kInt64}, {false, false}));
+
+    const std::array<uint8_t, 8> pax_hdr{
+        kPaxNativeWireVersion,
+        static_cast<uint8_t>(ValueType::kInt64),
+        0,
+        0,
+        4,
+        0,
+        0,
+        0};
+    LSTablePageBlock pax_blk;
+    pax_blk.row_count = 4;
+    pax_blk.columns.resize(2);
+    pax_blk.columns[0].type = ValueType::kInt64;
+    pax_blk.columns[0].pax_native_bytes = pax_hdr;
+    pax_blk.columns[1].type = ValueType::kInt64;
+    pax_blk.columns[1].pax_native_bytes = pax_hdr;
+    std::vector<uint32_t> sel;
+    EXPECT_FALSE(scan.TryFilterLSTableBlockSimpleForTest(pax_blk, 0, 4, &sel));
+
+    LSTablePageBlock null_blk;
+    null_blk.row_count = 4;
+    null_blk.columns.resize(2);
+    null_blk.columns[0].type = ValueType::kNull;
+    null_blk.columns[0].has_null = true;
+    null_blk.columns[1].type = ValueType::kInt64;
+    null_blk.columns[1].pax_native_bytes = pax_hdr;
+    EXPECT_TRUE(scan.TryFilterLSTableBlockSimpleForTest(null_blk, 0, 4, &sel));
+    EXPECT_TRUE(sel.empty());
+    ASSERT_SUCCESS(tx.Abort());
+  }
+
+  // 5. MVCC visibility: uncommitted insert/delete is invisible to snapshot
+  //    scanning with a composite runtime filter after LSTableStore is warmed.
+  {
+    const Schema sc("mvcc_t", {Column("k1", ValueType::kInt64),
+                               Column("k2", ValueType::kInt64)});
+    RowPosition row2_pos;
+    {
+      TransactionContext tx = db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(tx, sc));
+      ASSERT_SUCCESS(
+          tbl.Insert(tx.txn_, Row({Value(int64_t{1}), Value(int64_t{10})}))
+              .GetStatus());
+      ASSIGN_OR_ASSERT_FAIL(
+          RowPosition, p2,
+          tbl.Insert(tx.txn_, Row({Value(int64_t{1}), Value(int64_t{20})})));
+      row2_pos = p2;
+      ASSERT_SUCCESS(tx.PreCommit());
+    }
+    {
+      TransactionContext warm = db->BeginReadOnlyContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(warm, "mvcc_t"));
+      ASSERT_NE(GetOrBuildLSTableStore(warm.txn_, tbl, true, nullptr, false),
+                nullptr);
+      ASSERT_SUCCESS(warm.Abort());
+    }
+    TransactionContext writer = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, wtbl, db->GetTable(writer, "mvcc_t"));
+    ASSERT_SUCCESS(
+        wtbl.Insert(writer.txn_, Row({Value(int64_t{1}), Value(int64_t{30})}))
+            .GetStatus());
+    ASSERT_SUCCESS(wtbl.Delete(writer.txn_, row2_pos));
+
+    StringRuntimeFilterBuilder sb(/*case_insensitive=*/false);
+    std::string buf;
+    for (int64_t k2 : {10, 20, 30}) {
+      buf.clear();
+      AppendTupleKeyInt64(&buf, 1);
+      AppendTupleKeyInt64(&buf, k2);
+      sb.Observe(buf);
+    }
+    const auto rf = sb.Build(/*allow_reject_all=*/true);
+
+    TransactionContext reader = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, rtbl, db->GetTable(reader, "mvcc_t"));
+    ParallelTableScanSource scan(&rtbl, sc);
+    ASSERT_TRUE(scan.AttachCompositeRuntimeFilter(
+        rf, {0, 1}, {ValueType::kInt64, ValueType::kInt64}, {false, false}));
+    PipelineContext ctx(&reader, QueryMemoryGrant{});
+    ASSERT_SUCCESS(scan.Open(&ctx));
+    std::vector<int64_t> seen;
+    DataChunk batch;
+    while (true) {
+      ASSIGN_OR_ASSERT_FAIL(bool, more, TestNextChunk(scan, &ctx, &batch, 16));
+      if (!more) break;
+      for (size_t i = 0; i < batch.Size(); ++i) {
+        seen.push_back(batch.RowAt(i)[1].value.int_value);
+      }
+    }
+    std::sort(seen.begin(), seen.end());
+    EXPECT_EQ(seen, (std::vector<int64_t>{10, 20}));
+    ASSERT_SUCCESS(reader.Abort());
+    ASSERT_SUCCESS(writer.Abort());
+  }
+
+  // 6. FilterTileRowsForTest over a sparse selection vector (Parachute-style)
+  //    maps logical indices through MapRow and preserves heterogeneous kNull.
+  {
+    const Schema sc("sel_t", {Column("k1", ValueType::kInt64),
+                              Column("k2", ValueType::kInt64)});
+    TransactionContext tx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(tx, sc));
+    TileArena arena = MakePipelineWireArena();
+    ASSIGN_OR_ASSERT_FAIL(
+        TileColumnWriter, w1,
+        TileColumnWriter::BeginFlat(arena, ValueType::kInt64,
+                                    PhysType{.kind = PhysTypeKind::kI64}, 4,
+                                    /*may_have_nulls=*/false));
+    ASSIGN_OR_ASSERT_FAIL(
+        TileColumnWriter, w2,
+        TileColumnWriter::BeginFlat(
+            arena, ValueType::kInt64, PhysType{.kind = PhysTypeKind::kI64}, 4,
+            /*may_have_nulls=*/true, {.zero_null_bitmap = true}));
+    w1.DataAs<int64_t>()[0] = 1;
+    w1.DataAs<int64_t>()[1] = 2;
+    w1.DataAs<int64_t>()[2] = 1;
+    w1.DataAs<int64_t>()[3] = 3;
+    w2.DataAs<int64_t>()[0] = 10;
+    w2.DataAs<int64_t>()[1] = 20;
+    tile_detail::SetNullBit(w2.NullBitmap(), 2);
+    w2.DataAs<int64_t>()[3] = 30;
+    TileView tv;
+    tv.SetColumns(4, {w1.Commit(4, 0), w2.Commit(4, 1)});
+    const std::array<uint32_t, 3> phys_sel{3, 2, 0};
+    tv.SetSelection(phys_sel.data(), static_cast<uint32_t>(phys_sel.size()));
+
+    StringRuntimeFilterBuilder sb(/*case_insensitive=*/false);
+    std::string buf;
+    AppendTupleKeyInt64(&buf, 1);
+    AppendTupleKeyInt64(&buf, 10);
+    sb.Observe(buf);
+    const auto rf = sb.Build(/*allow_reject_all=*/true);
+    ParallelTableScanSource scan(&tbl, sc);
+    ASSERT_TRUE(scan.AttachCompositeRuntimeFilter(
+        rf, {0, 1}, {ValueType::kInt64, ValueType::kInt64}, {false, false}));
+    PipelineContext ctx(&tx, QueryMemoryGrant{});
+    std::vector<uint32_t> kept;
+    ASSERT_SUCCESS(scan.FilterTileRowsForTest(&ctx, tv, &kept));
+    EXPECT_EQ(kept, (std::vector<uint32_t>{2U}));
+    ASSERT_SUCCESS(tx.Abort());
+  }
+}
+
+TEST(PipelineP3aTest, TlcsPinFastPathSupportsCompositeRuntimeFilter) {
+  const std::string db_name = "tlcs_pin_crf_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  const ScopeExit cleanup([&]() { db->DeleteAll(); });
+  const Schema schema("tp_crf", {Column("id", ValueType::kInt64),
+                                 Column("tag", ValueType::kVarChar),
+                                 Column("val", ValueType::kInt64)});
+  {
+    TransactionContext tx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(tx, schema));
+    for (int64_t i = 0; i < 400; ++i) {
+      ASSERT_SUCCESS(
+          tbl.Insert(tx.txn_,
+                     Row({Value(i % 20), Value("t_" + std::to_string(i % 4)),
+                          Value(i)}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(tx.PreCommit());
+  }
+  {
+    TransactionContext c = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(c, "tp_crf"));
+    ASSERT_SUCCESS(c.PreCommit());
+  }
+  db.reset();
+
+  ScopedEnvVar tiny_mmap("TINYLAMB_TLCS_MMAP_LIMIT_BYTES", "1");
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, reopened,
+                        Database::Create(db_name));
+  db = std::move(reopened);
+
+  TransactionContext ro = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "tp_crf"));
+  ASSERT_NE(tbl.GetBackingTlcsStore(), nullptr);
+  ASSERT_TRUE(tbl.GetBackingTlcsStore()->IsPaged());
+
+  StringRuntimeFilterBuilder sb(/*case_insensitive=*/false);
+  std::string buf;
+  AppendTupleKeyInt64(&buf, 2);
+  AppendTupleKeyString(&buf, "T_2", /*case_insensitive=*/true);
+  sb.Observe(buf);
+  const auto rf = sb.Build(/*allow_reject_all=*/true);
+  const Expression pred = BinaryExpressionExp(
+      ColumnValueExp("val"), BinaryOperation::kGreaterThanEquals,
+      ConstantValueExp(Value(int64_t{300})));
+  auto compiled = relational_detail::CompileScanFilter({pred}, schema, nullptr);
+  auto programs = relational_detail::CompileWorkerFilter(compiled, schema);
+  ParallelTableScanSource scan(&tbl, schema);
+  scan.SetCapturePositions(false);
+  scan.SetRowFilter({pred}, std::move(compiled), std::move(programs));
+  ASSERT_TRUE(scan.BindOutputColumns({0, 1}, 3));
+  ASSERT_TRUE(scan.AttachCompositeRuntimeFilter(
+      rf, {0, 1}, {ValueType::kInt64, ValueType::kVarChar}, {false, true}));
+  PipelineContext ctx(&ro, QueryMemoryGrant{});
+  ASSERT_SUCCESS(scan.Open(&ctx));
+  std::ostringstream exp;
+  scan.DumpExplain(exp, 0);
+  EXPECT_NE(exp.str().find("tlcs_pin=true"), std::string::npos) << exp.str();
+
+  TileArena arena = MakePipelineWireArena();
+  TileView tile;
+  size_t count = 0;
+  while (true) {
+    arena.Reset();
+    ASSIGN_OR_ASSERT_FAIL(bool, more, scan.NextTile(&ctx, arena, &tile, 64));
+    if (!more) break;
+    count += tile.Size();
+  }
+  // Values in [300, 399] with i % 20 == 2 (which implies i % 4 == 2):
+  // 302, 322, 342, 362, 382 -> 5 rows.
+  EXPECT_EQ(count, 5U);
+
+  StringRuntimeFilterBuilder eb(/*case_insensitive=*/false);
+  const auto reject_all = eb.Build(/*allow_reject_all=*/true);
+  ParallelTableScanSource empty_scan(&tbl, schema);
+  empty_scan.SetCapturePositions(false);
+  ASSERT_TRUE(empty_scan.AttachCompositeRuntimeFilter(
+      reject_all, {0, 1}, {ValueType::kInt64, ValueType::kVarChar},
+      {false, true}));
+  ASSERT_SUCCESS(empty_scan.OpenParallel(&ctx, 2));
+  size_t empty_count = 0;
+  for (size_t wid = 0; wid < 2; ++wid) {
+    while (true) {
+      arena.Reset();
+      ASSIGN_OR_ASSERT_FAIL(
+          bool, more, empty_scan.NextTileParallel(&ctx, wid, arena, &tile, 64));
+      if (!more) break;
+      empty_count += tile.Size();
+    }
+  }
+  EXPECT_EQ(empty_count, 0U);
+  EXPECT_EQ(reject_all->RejectedRows(), 400U);
+  ASSERT_SUCCESS(ro.Abort());
+}
+
 }  // namespace
 }  // namespace tinylamb

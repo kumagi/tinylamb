@@ -827,5 +827,110 @@ TEST_F(HashSemiReductionSqlTest,
   EXPECT_EQ(ro.Abort(), Status::kSuccess);
 }
 
+TEST_F(HashSemiReductionSqlTest,
+       CompositeKeyDynamicFilterKeepsLSTableScanAndExactParity) {
+  TransactionContext setup = database_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(
+      Table, fact,
+      database_->CreateTable(
+          setup, Schema("fact2", {Column("k1", ValueType::kInt64),
+                                  Column("k2", ValueType::kInt64),
+                                  Column("v", ValueType::kInt64)})));
+  for (int64_t i = 0; i < 9000; ++i) {
+    ASSERT_SUCCESS(fact.Insert(setup.txn_, Row({Value(i % 20),
+                                                Value((i * 7) % 15), Value(i)}))
+                       .GetStatus());
+  }
+  ASSERT_SUCCESS(
+      fact.Insert(setup.txn_, Row({Value{}, Value(int64_t{3}), Value(999)}))
+          .GetStatus());
+  ASSERT_SUCCESS(
+      fact.Insert(setup.txn_, Row({Value(int64_t{1}), Value{}, Value(1000)}))
+          .GetStatus());
+  ASSERT_SUCCESS(setup.txn_.PreCommit());
+
+  TransactionContext ro = database_->BeginReadOnlyContext();
+  ro.txn_.SweepCommittedVersionChains();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, fact_tbl, ro.GetTable("fact2"));
+  const Schema dim_schema("dim2", {Column("k1", ValueType::kInt64),
+                                   Column("k2", ValueType::kInt64)});
+  const std::vector<Row> dim_rows{
+      Row({Value(int64_t{1}), Value(int64_t{7})}),
+      Row({Value(int64_t{2}), Value(int64_t{3})}),
+      Row({Value{}, Value(int64_t{3})}),
+  };
+  TableStatistics stats(fact_tbl->GetSchema());
+  ASSERT_SUCCESS(stats.Update(ro.txn_, *fact_tbl));
+  ro.txn_.SweepCommittedVersionChains();
+  Plan left = std::make_shared<FullScanPlan>(*fact_tbl, stats);
+  Plan right = std::make_shared<ValuesPlan>(dim_schema, dim_rows);
+  auto join = std::make_shared<ProductPlan>(
+      left,
+      std::vector<ColumnName>{ColumnName("fact2", "k1"),
+                              ColumnName("fact2", "k2")},
+      right,
+      std::vector<ColumnName>{ColumnName("dim2", "k1"),
+                              ColumnName("dim2", "k2")},
+      JoinKind::kInner);
+  join->PreferDynamicFilter(/*build_left=*/false);
+  PipelineLoweringOptions opts;
+  opts.capture_explain = true;
+
+  ASSIGN_OR_ASSERT_FAIL(Executor, exec,
+                        PipelineLowering::LowerToExecutor(join, ro, opts));
+  std::vector<Row> rows = Drain(exec.get());
+  ASSERT_SUCCESS(exec->GetStatus());
+  std::ostringstream explain;
+  exec->Dump(explain, 0);
+  const std::string plan = explain.str();
+
+  std::vector<int64_t> got_v;
+  got_v.reserve(rows.size());
+  for (const Row& r : rows) {
+    got_v.push_back(r[2].AsInt64());
+  }
+  std::sort(got_v.begin(), got_v.end());
+  std::vector<int64_t> want_v;
+  for (int64_t i = 0; i < 9000; ++i) {
+    const int64_t k1 = i % 20;
+    const int64_t k2 = (i * 7) % 15;
+    if ((k1 == 1 && k2 == 7) || (k1 == 2 && k2 == 3)) {
+      want_v.push_back(i);
+    }
+  }
+  EXPECT_EQ(got_v, want_v);
+  EXPECT_NE(fact_tbl->GetLSTableStore(), nullptr);
+  EXPECT_NE(plan.find("tuple("), std::string::npos) << plan;
+  EXPECT_NE(plan.find("ranges=lstable"), std::string::npos) << plan;
+
+  // All-NULL build side still opens the probe scan, publishes
+  // tuple(reject_all), keeps ranges=lstable, and prunes every probe row.
+  Plan null_right = std::make_shared<ValuesPlan>(
+      dim_schema, std::vector<Row>{Row({Value{}, Value(int64_t{3})})});
+  auto null_join = std::make_shared<ProductPlan>(
+      left,
+      std::vector<ColumnName>{ColumnName("fact2", "k1"),
+                              ColumnName("fact2", "k2")},
+      null_right,
+      std::vector<ColumnName>{ColumnName("dim2", "k1"),
+                              ColumnName("dim2", "k2")},
+      JoinKind::kInner);
+  null_join->PreferDynamicFilter(/*build_left=*/false);
+  ASSIGN_OR_ASSERT_FAIL(Executor, null_exec,
+                        PipelineLowering::LowerToExecutor(null_join, ro, opts));
+  EXPECT_TRUE(Drain(null_exec.get()).empty());
+  ASSERT_SUCCESS(null_exec->GetStatus());
+  std::ostringstream null_explain;
+  null_exec->Dump(null_explain, 0);
+  EXPECT_NE(null_explain.str().find("tuple(reject_all"), std::string::npos)
+      << null_explain.str();
+  EXPECT_NE(null_explain.str().find("ranges=lstable"), std::string::npos)
+      << null_explain.str();
+  EXPECT_NE(null_explain.str().find("actual_probe_rows=0"), std::string::npos)
+      << null_explain.str();
+
+  EXPECT_EQ(ro.Abort(), Status::kSuccess);
+}
+
 }  // namespace
 }  // namespace tinylamb
