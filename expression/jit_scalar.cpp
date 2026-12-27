@@ -254,6 +254,73 @@ struct SsaLaneFacts {
   bool unsigned_lanes{false};
 };
 
+constexpr size_t kMaxInlineStrCmps = 2U;
+constexpr size_t kMaxInlineLitStrEqs = 16U;
+
+struct StrCmpCounts {
+  size_t general{0};
+  size_t lit_eq{0};
+
+  [[nodiscard]] bool InlineGeneral() const noexcept {
+    return general <= kMaxInlineStrCmps;
+  }
+  [[nodiscard]] bool InlineLitEq() const noexcept {
+    return lit_eq <= kMaxInlineLitStrEqs;
+  }
+};
+
+inline bool IsShortImmSlice(const LambScalar::Inst& inst) noexcept {
+  return inst.kind == LK::kImm && LambScalar::SliceInput(inst.type) &&
+         ClassifySliceLen(inst.rhs) != SliceLenClass::kLong;
+}
+
+template <typename HasHeaderFn>
+inline bool IsInlineLitStrEq(const LambScalar& program,
+                             const LambScalar::Inst& inst, bool use_opt_facts,
+                             HasHeaderFn&& has_slice_header) noexcept {
+  if (inst.kind != LK::kBinary) return false;
+  if (inst.op != BO::kEquals && inst.op != BO::kNotEquals) return false;
+  const auto& li = program.code[inst.lhs];
+  const auto& ri = program.code[inst.rhs];
+  if (li.type != VT::kVarChar || ri.type != VT::kVarChar) return false;
+  // Short/medium kImm literals (<= 16B) lower via loop-free EmitFixedLenBytesEq
+  // when optimization facts are enabled.
+  if (use_opt_facts && (IsShortImmSlice(ri) || IsShortImmSlice(li))) {
+    return true;
+  }
+  // Frame-slot literals backed by a pre-packed 16B kSliceHeader8 lower via
+  // loop-free EmitStringSliceComparison (8B len+prefix check + inline tail or
+  // memcmp); reject un-headered raw-literal peers so we never emit looped
+  // EmitBytesComparison under the higher literal-equality cap.
+  const bool lhs_hdr = li.kind == LK::kFrameSlot && has_slice_header(li.lhs);
+  const bool rhs_hdr = ri.kind == LK::kFrameSlot && has_slice_header(ri.lhs);
+  if (!lhs_hdr && !rhs_hdr) return false;
+  const bool lhs_ok = !LambScalar::IsLiteralLeaf(li.kind) || lhs_hdr;
+  const bool rhs_ok = !LambScalar::IsLiteralLeaf(ri.kind) || rhs_hdr;
+  return lhs_ok && rhs_ok;
+}
+
+inline void CountVarCharCmp(const LambScalar& program,
+                            const LambScalar::Inst& inst, bool use_opt_facts,
+                            StrCmpCounts& counts) noexcept {
+  if (inst.kind != LK::kBinary || program.code[inst.lhs].type != VT::kVarChar ||
+      !IsComparison(inst.op) || LambScalar::IsLike(inst.op)) {
+    return;
+  }
+  auto has_hdr = [&](uint32_t slot) noexcept {
+    if (program.num_derived == 0U) return false;
+    return std::ranges::any_of(program.code, [slot](const auto& d) noexcept {
+      return d.kind == LK::kDerivedFrame && d.rhs == slot &&
+             d.GetDerivedKind() == DK::kSliceHeader8;
+    });
+  };
+  if (IsInlineLitStrEq(program, inst, use_opt_facts, has_hdr)) {
+    ++counts.lit_eq;
+  } else {
+    ++counts.general;
+  }
+}
+
 struct SsaExprEnv {
   LambSsaBuilder& b;
   uint8_t in_alias{0};
@@ -268,6 +335,7 @@ struct SsaExprEnv {
   bool defer_num_lits{false};
   bool inline_like_desc{true};
   bool inline_str_cmp{true};
+  bool inline_lit_str_eq{true};
   bool in_shared_slice{false};
   bool is_any_agg{false};
   bool is_single_hot{false};
@@ -4061,22 +4129,36 @@ struct SsaExprEnv {
                 like_err = it->second.w1;
               }
             }
+            const bool is_lit_eq =
+                program.code[inst.lhs].type == VT::kVarChar &&
+                IsInlineLitStrEq(
+                    program, inst, a.opt != nullptr,
+                    [&](uint32_t slot) noexcept {
+                      return a.derived.contains(
+                          LambScalar::DerivedUseKey(DK::kSliceHeader8, slot));
+                    });
             const bool direct_slice_cmp =
                 program.code[inst.lhs].type == VT::kBytes ||
-                (inline_str_cmp && !LambScalar::IsLike(compare));
+                (!LambScalar::IsLike(compare) &&
+                 (is_lit_eq ? inline_lit_str_eq : inline_str_cmp));
             const SsaValueId result = EmitIfElse1(
                 b, active, "compare_text", SsaType::I64(),
                 [&]() -> SsaValueId {
                   if (direct_slice_cmp) {
+                    const auto& li = program.code[inst.lhs];
                     const auto& ri = program.code[inst.rhs];
                     if (a.opt != nullptr && inst.kind == LK::kBinary &&
-                        (compare == BO::kEquals || compare == BO::kNotEquals) &&
-                        ri.kind == LK::kImm &&
-                        ClassifySliceLen(ri.rhs) != SliceLenClass::kLong &&
-                        LambScalar::SliceInput(ri.type)) {
-                      return EmitFixedLenBytesEq(
-                          EmitSliceView(lhs.bits, (mask & 1U) != 0U),
-                          program.ImmText(ri), compare == BO::kNotEquals);
+                        (compare == BO::kEquals || compare == BO::kNotEquals)) {
+                      if (IsShortImmSlice(ri)) {
+                        return EmitFixedLenBytesEq(
+                            EmitSliceView(lhs.bits, (mask & 1U) != 0U),
+                            program.ImmText(ri), compare == BO::kNotEquals);
+                      }
+                      if (IsShortImmSlice(li)) {
+                        return EmitFixedLenBytesEq(
+                            EmitSliceView(rhs.bits, (mask & 2U) != 0U),
+                            program.ImmText(li), compare == BO::kNotEquals);
+                      }
                     }
                     SsaValueId cmp_lhs = lhs.bits;
                     SsaValueId cmp_rhs = rhs.bits;
@@ -4673,7 +4755,7 @@ LambSsaProgram BuildFusedGroupAggSsa(
   size_t total_in_sets = 0;
   size_t total_likes = 0;
   size_t total_div_magic = 0;
-  size_t total_str_cmps = 0;
+  StrCmpCounts str_cmps;
   size_t total_in_cols = 0;
   size_t total_frame_slots = 0;
   size_t total_masks_or_selects = 0;
@@ -4692,10 +4774,8 @@ LambSsaProgram BuildFusedGroupAggSsa(
         if (inst.GetDerivedKind() == DK::kInSetDesc) ++total_in_sets;
         if (inst.GetDerivedKind() == DK::kLikeDesc) ++total_likes;
         if (inst.GetDerivedKind() == DK::kDivMagicI64) ++total_div_magic;
-      } else if (inst.kind == LK::kBinary &&
-                 p->code[inst.lhs].type == VT::kVarChar &&
-                 IsComparison(inst.op) && !LambScalar::IsLike(inst.op)) {
-        ++total_str_cmps;
+      } else {
+        CountVarCharCmp(*p, inst, use_opt_facts, str_cmps);
       }
     }
     total_in_cols += seen_cols.size();
@@ -4784,7 +4864,8 @@ LambSsaProgram BuildFusedGroupAggSsa(
   env.bail_ret = z64;
   env.defer_div_magic = total_div_magic >= 2U;
   env.inline_like_desc = total_likes <= 1U && programs.size() <= 1U;
-  env.inline_str_cmp = total_str_cmps <= 2U;
+  env.inline_str_cmp = str_cmps.InlineGeneral();
+  env.inline_lit_str_eq = str_cmps.InlineLitEq();
   env.is_any_agg = true;
   env.use_opt_facts = use_opt_facts;
   env.total_in_sets = total_in_sets;
@@ -7884,7 +7965,7 @@ LambSsaProgram BuildReduceStageSsa(
 
   size_t total_in_sets = 0;
   size_t total_likes = 0;
-  size_t total_str_cmps = 0;
+  StrCmpCounts str_cmps;
   size_t total_in_cols = 0;
   auto count_shape = [&](const LambScalar* p) {
     if (p == nullptr) return;
@@ -7895,10 +7976,8 @@ LambSsaProgram BuildReduceStageSsa(
       } else if (inst.kind == LK::kDerivedFrame) {
         if (inst.GetDerivedKind() == DK::kInSetDesc) ++total_in_sets;
         if (inst.GetDerivedKind() == DK::kLikeDesc) ++total_likes;
-      } else if (inst.kind == LK::kBinary &&
-                 p->code[inst.lhs].type == VT::kVarChar &&
-                 IsComparison(inst.op) && !LambScalar::IsLike(inst.op)) {
-        ++total_str_cmps;
+      } else {
+        CountVarCharCmp(*p, inst, use_opt_facts, str_cmps);
       }
     }
     total_in_cols += seen_cols.size();
@@ -8035,7 +8114,8 @@ LambSsaProgram BuildReduceStageSsa(
   senv.bail_ret = ovf_ret;
   senv.deopt_ret = deopt_ret;
   senv.inline_like_desc = total_likes <= 1U && programs.size() <= 1U;
-  senv.inline_str_cmp = total_str_cmps <= 2U;
+  senv.inline_str_cmp = str_cmps.InlineGeneral();
+  senv.inline_lit_str_eq = str_cmps.InlineLitEq();
   senv.is_any_agg = true;
   senv.use_opt_facts = use_opt_facts;
   senv.simd_width = vec ? W : uint8_t{0};
@@ -8892,7 +8972,7 @@ LambSsaProgram BuildPackedSelectionSsaImpl(
   bool any_call = false;
   size_t total_in_sets = 0;
   size_t total_likes = 0;
-  size_t total_str_cmps = 0;
+  StrCmpCounts str_cmps;
   for (size_t i = 0; i < filter.code.size(); ++i) {
     const auto& inst = filter.code[i];
     if ((inst.kind == LK::kCallBuiltin &&
@@ -8904,10 +8984,8 @@ LambSsaProgram BuildPackedSelectionSsaImpl(
     if (inst.kind == LK::kDerivedFrame) {
       if (inst.GetDerivedKind() == DK::kInSetDesc) ++total_in_sets;
       if (inst.GetDerivedKind() == DK::kLikeDesc) ++total_likes;
-    } else if (inst.kind == LK::kBinary &&
-               filter.code[inst.lhs].type == VT::kVarChar &&
-               IsComparison(inst.op) && !LambScalar::IsLike(inst.op)) {
-      ++total_str_cmps;
+    } else {
+      CountVarCharCmp(filter, inst, use_opt_facts, str_cmps);
     }
   }
   const bool any_fastlanes_packed =
@@ -9024,7 +9102,8 @@ LambSsaProgram BuildPackedSelectionSsaImpl(
   senv.simd_width = eff_simd_w;
   senv.total_in_sets = total_in_sets;
   senv.inline_like_desc = total_likes <= 1U;
-  senv.inline_str_cmp = total_str_cmps <= 2U;
+  senv.inline_str_cmp = str_cmps.InlineGeneral();
+  senv.inline_lit_str_eq = str_cmps.InlineLitEq();
 
   const auto filter_imm_str_globals = senv.InitImmStrGlobals(filter);
   const auto filter_hoisted_num_lits =
@@ -9580,7 +9659,8 @@ LambSsaProgram BuildPackedSelectionSsaImpl(
     renv.simd_width = 0U;
     renv.total_in_sets = total_in_sets;
     renv.inline_like_desc = total_likes <= 1U;
-    renv.inline_str_cmp = total_str_cmps <= 2U;
+    renv.inline_str_cmp = str_cmps.InlineGeneral();
+    renv.inline_lit_str_eq = str_cmps.InlineLitEq();
     const SsaValueId r_flits = filter_req.query ? r_lits : kInvalidSsaValue;
     const auto r_imm = renv.InitImmStrGlobals(filter);
     const auto r_num = renv.InitHoistedNumLits(filter, r_flits);
@@ -10092,7 +10172,7 @@ LambSsaProgram BuildScalarStageSsaImpl(
   size_t total_in_sets = 0;
   size_t total_likes = 0;
   size_t total_div_magic = 0;
-  size_t total_str_cmps = 0;
+  StrCmpCounts str_cmps;
   size_t total_in_cols = 0;
   auto count_stage_shape = [&](const LambScalar* p,
                                span<const uint8_t> needed = {}) {
@@ -10107,10 +10187,8 @@ LambSsaProgram BuildScalarStageSsaImpl(
         if (inst.GetDerivedKind() == DK::kInSetDesc) ++total_in_sets;
         if (inst.GetDerivedKind() == DK::kLikeDesc) ++total_likes;
         if (inst.GetDerivedKind() == DK::kDivMagicI64) ++total_div_magic;
-      } else if (inst.kind == LK::kBinary &&
-                 p->code[inst.lhs].type == VT::kVarChar &&
-                 IsComparison(inst.op) && !LambScalar::IsLike(inst.op)) {
-        ++total_str_cmps;
+      } else {
+        CountVarCharCmp(*p, inst, use_opt_facts, str_cmps);
       }
     }
     total_in_cols += seen_cols.size();
@@ -10342,7 +10420,8 @@ LambSsaProgram BuildScalarStageSsaImpl(
   senv.defer_div_magic = simd_width == 0U && filter != nullptr && defer_in_ptrs;
   senv.defer_num_lits = defer_num_lits;
   senv.inline_like_desc = total_likes <= 1U && output_count <= 1U;
-  senv.inline_str_cmp = total_str_cmps <= 2U;
+  senv.inline_str_cmp = str_cmps.InlineGeneral();
+  senv.inline_lit_str_eq = str_cmps.InlineLitEq();
   senv.is_single_hot = is_single_hot;
   senv.is_single_warm = is_single_warm;
   senv.has_filter = filter != nullptr;
@@ -11064,6 +11143,7 @@ LambSsaProgram BuildScalarStageSsaImpl(
           renv.defer_num_lits = false;
           renv.inline_like_desc = senv.inline_like_desc;
           renv.inline_str_cmp = senv.inline_str_cmp;
+          renv.inline_lit_str_eq = senv.inline_lit_str_eq;
           renv.in_shared_slice = true;
           renv.is_single_hot = is_single_hot;
           renv.is_single_warm = is_single_warm;

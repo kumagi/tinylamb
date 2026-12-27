@@ -48,6 +48,7 @@
 #include "common/scope_exit.hpp"
 #include "common/statement_deadline.hpp"
 #include "common/test_util.hpp"
+#include "executor/detail/high_program.hpp"
 #include "executor/detail/ooc/tuple_row_layout.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/constant_value.hpp"
@@ -28159,6 +28160,466 @@ TEST(JitTest, GroupedAggStageInlineLazyPromotionSoaDenseAndWide) {
                 sizeof(ptr));
     ASSERT_NE(ptr, nullptr);
     EXPECT_DOUBLE_EQ(ptr->Round(), 1.25);
+  }
+}
+
+TEST(JitTest, LiteralStringEqCapInlinesShortImmAndHeaderedSlots) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  using DK = LambScalar::DerivedKind;
+  using Op = BinaryOperation;
+  using VT = ValueType;
+  using Tier = jit_detail::JitCompileTier;
+  using ScopedTier = jit_detail::ScopedJitCompileTierForTest;
+
+  const auto make_slice = [](const std::string& s) {
+    return s.size() <= StringSlice::kInlineLimit
+               ? StringSlice::MakeInline(s)
+               : StringSlice::MakePointer(s.data(),
+                                          static_cast<uint32_t>(s.size()));
+  };
+  const auto push_imm_str = [](LambScalar& p, std::string_view sv) {
+    const auto off = static_cast<uint32_t>(p.imm_words.size());
+    const size_t nwords = (sv.size() + 7U) / 8U;
+    p.imm_words.resize(p.imm_words.size() + nwords, 0);
+    if (!sv.empty()) {
+      std::memcpy(p.imm_words.data() + off, sv.data(), sv.size());
+    }
+    const auto id = static_cast<uint32_t>(p.code.size());
+    p.code.push_back(
+        {kImm, off, static_cast<uint32_t>(sv.size()), {}, VT::kVarChar});
+    return id;
+  };
+  const auto make_slot_frame =
+      [](const LambScalar& prog,
+         std::span<const std::string_view> lits) -> std::vector<int64_t> {
+    const size_t header = lits.size() + static_cast<size_t>(prog.num_derived) *
+                                            LambScalar::kDerivedSlotWords;
+    size_t body_words = 0;
+    for (const auto sv : lits) body_words += 1U + (sv.size() + 7U) / 8U;
+    std::vector<int64_t> frame(header + body_words, 0);
+    size_t cur = header;
+    for (size_t i = 0; i < lits.size(); ++i) {
+      frame[i] = static_cast<int64_t>(cur);
+      frame[cur] = static_cast<int64_t>(lits[i].size());
+      if (!lits[i].empty()) {
+        std::memcpy(frame.data() + cur + 1U, lits[i].data(), lits[i].size());
+      }
+      cur += 1U + (lits[i].size() + 7U) / 8U;
+    }
+    EXPECT_TRUE(PopulateLambDerivedFrame(prog, frame));
+    return frame;
+  };
+
+  const std::string nul_a("a\0b", 3);
+  const std::string nul_b("a\0c", 3);
+  const std::string nul_med("123456789012\0x", 14);
+  const std::string nul_long("1234567890123456\0z", 18);
+  const std::string long_a = "12345678901234567";
+  const std::string long_b = "12345678901234568";
+  const std::vector<std::string> samples = {
+      "",
+      "a",
+      "Sunday",
+      "Monday",
+      "Tuesday",
+      "Wednesday",
+      "Thursday",
+      "Friday",
+      "Saturday",
+      "sunday",
+      "123456789012",
+      "1234567890123",
+      "1234567890123456",
+      long_a,
+      long_b,
+      nul_a,
+      nul_b,
+      nul_med,
+      nul_long,
+      "\x7f",
+      "\x80",
+      "\xff",
+      "caf\xC3\xA9",
+  };
+  constexpr size_t kRows = 72;
+  std::vector<std::string> storage(kRows);
+  std::vector<StringSlice> slices(kRows);
+  std::vector<uint32_t> sel(kRows);
+  std::array<uint64_t, 2> nulls{};
+  for (size_t r = 0; r < kRows; ++r) {
+    storage[r] = samples[r % samples.size()];
+    slices[r] = make_slice(storage[r]);
+    sel[r] = static_cast<uint32_t>(r);
+    if (r % 9U == 0U) nulls[r >> 6U] |= uint64_t{1} << (r & 63U);
+  }
+  const auto is_null_row = [&](size_t r) {
+    return ((nulls[r >> 6U] >> (r & 63U)) & 1ULL) != 0ULL;
+  };
+
+  const Schema schema("t", {Column("s", VT::kVarChar)});
+  const auto eval_ast = [&](size_t r, Op op, std::string_view lit,
+                            bool lit_on_lhs) -> std::optional<int64_t> {
+    if (is_null_row(r)) return std::nullopt;
+    const Row row({Value(std::string(storage[r]))});
+    const Expression col = ColumnValueExp("s");
+    const Expression cst = ConstantValueExp(Value(std::string(lit)));
+    const Expression expr = lit_on_lhs ? BinaryExpressionExp(cst, op, col)
+                                       : BinaryExpressionExp(col, op, cst);
+    const Value v = expr->Evaluate(row, schema);
+    if (v.IsNull()) return std::nullopt;
+    return v.Truthy() ? 1 : 0;
+  };
+  const auto verify_outputs =
+      [&](const LambScalar& prog, const std::optional<JitInt64Kernels>& kernel,
+          const int64_t* lits,
+          std::span<const std::tuple<Op, std::string_view, bool>> specs,
+          const char* label) {
+        ASSERT_TRUE(kernel.has_value()) << label;
+        const LambScalar::Input in{slices.data(), nulls.data()};
+        const size_t nout = specs.size();
+        for (const uint32_t* sel_ptr :
+             std::array<const uint32_t*, 2>{sel.data(), nullptr}) {
+          std::vector<std::array<int64_t, kRows>> got(nout);
+          std::vector<std::array<int64_t, kRows>> ref(nout);
+          std::vector<std::array<uint64_t, 2>> got_n(nout);
+          std::vector<std::array<uint64_t, 2>> ref_n(nout);
+          std::vector<LambScalar::Output> ob(nout), rb(nout);
+          for (size_t o = 0; o < nout; ++o) {
+            got[o].fill(-1);
+            ref[o].fill(-1);
+            got_n[o].fill(0);
+            ref_n[o].fill(0);
+            ob[o] = {o == 0 ? &in : nullptr, o == 0 ? lits : nullptr,
+                     got[o].data(), got_n[o].data()};
+            rb[o] = {o == 0 ? &in : nullptr, o == 0 ? lits : nullptr,
+                     ref[o].data(), ref_n[o].data()};
+          }
+          const LambScalar* const projs[1] = {&prog};
+          ASSERT_EQ(kernel->RunStage(ob, sel_ptr, kRows), kRows) << label;
+          ASSERT_EQ(RunStageTierC0(projs, nullptr, rb, sel_ptr, 0, kRows,
+                                   nullptr, nullptr, nullptr, nullptr),
+                    kRows)
+              << label;
+          for (size_t o = 0; o < nout; ++o) {
+            const auto [op, lit, lit_lhs] = specs[o];
+            for (size_t r = 0; r < kRows; ++r) {
+              const bool gn = ((got_n[o][r >> 6U] >> (r & 63U)) & 1ULL) != 0ULL;
+              const bool rn = ((ref_n[o][r >> 6U] >> (r & 63U)) & 1ULL) != 0ULL;
+              const auto ast = eval_ast(r, op, lit, lit_lhs);
+              EXPECT_EQ(gn, !ast.has_value())
+                  << label << " o=" << o << " r=" << r;
+              EXPECT_EQ(gn, rn) << label << " o=" << o << " r=" << r;
+              if (ast.has_value()) {
+                EXPECT_EQ(got[o][r], *ast) << label << " o=" << o << " r=" << r;
+                EXPECT_EQ(got[o][r], ref[o][r])
+                    << label << " o=" << o << " r=" << r;
+              }
+            }
+          }
+        }
+      };
+
+  // 8 short/medium kImm equalities (empty, inline <=12B, embedded NUL, 13B,
+  // 16B, and symmetric lit = col) inline via EmitFixedLenBytesEq with zero
+  // TinylambCompareTextOrd calls and no EmitAffixMatch loops.
+  {
+    const std::array<std::tuple<Op, std::string_view, bool>, 8> specs{{
+        {Op::kEquals, "", false},
+        {Op::kEquals, "Sunday", false},
+        {Op::kNotEquals, "123456789012", false},
+        {Op::kEquals, "1234567890123", false},
+        {Op::kEquals, "1234567890123456", false},
+        {Op::kEquals, std::string_view("a\0b", 3), false},
+        {Op::kEquals, std::string_view("123456789012\0x", 14), true},
+        {Op::kNotEquals, "Wednesday", true},
+    }};
+    LambScalar prog;
+    prog.code.push_back({kInput, 0, 0, {}, VT::kVarChar});
+    for (const auto& [op, lit, lit_lhs] : specs) {
+      const uint32_t lid = push_imm_str(prog, lit);
+      prog.outputs.push_back(static_cast<uint32_t>(prog.code.size()));
+      prog.code.push_back(
+          {kBinary, lit_lhs ? lid : 0U, lit_lhs ? 0U : lid, op});
+    }
+    prog.SyncSlotCounts();
+    ASSERT_TRUE(prog.Valid());
+
+    IrDumpCapture dump;
+    auto kernel = JitInt64Kernels::CompileStage(prog);
+    ASSERT_TRUE(WarmStage(kernel, /*variant=*/2));
+    const auto pres =
+        dump.ReadMatching("tinylamb_scalar_stage_gen-", ".pre.ll");
+
+    ASSERT_EQ(pres.size(), 1U);
+    EXPECT_EQ(pres[0].find("TinylambCompareText"), std::string::npos);
+    EXPECT_NE(pres[0].find("flcmp"), std::string::npos);
+    EXPECT_EQ(pres[0].find("affix.w8"), std::string::npos);
+    verify_outputs(prog, kernel, nullptr, specs, "imm_short_8");
+
+    const ScopedTier tier_d(Tier::kTierD);
+    verify_outputs(prog, JitInt64Kernels::CompileStage(prog), nullptr, specs,
+                   "imm_short_8_tier_d");
+  }
+
+  // 8 kFrameSlot literals backed by kSliceHeader8 (including empty, inline,
+  // 13B/16B/17B out-of-line, and embedded NUL) inline via
+  // EmitStringSliceComparison on scalar path; also verify relocated frame copy.
+  {
+    const std::array<std::string_view, 8> lits = {
+        "",
+        "Sunday",
+        "123456789012",
+        "1234567890123",
+        "1234567890123456",
+        long_a,
+        std::string_view("a\0b", 3),
+        std::string_view("123456789012\0x", 14),
+    };
+    const std::array<std::tuple<Op, std::string_view, bool>, 8> specs{{
+        {Op::kEquals, lits[0], false},
+        {Op::kEquals, lits[1], false},
+        {Op::kNotEquals, lits[2], false},
+        {Op::kEquals, lits[3], false},
+        {Op::kEquals, lits[4], false},
+        {Op::kEquals, lits[5], false},
+        {Op::kEquals, lits[6], true},
+        {Op::kNotEquals, lits[7], true},
+    }};
+    LambScalar prog;
+    for (uint32_t i = 0; i < lits.size(); ++i) {
+      prog.code.push_back(
+          LambScalar::Inst::MakeDerived(DK::kSliceHeader8, i, i, VT::kVarChar));
+    }
+    const auto col_id = static_cast<uint32_t>(prog.code.size());
+    prog.code.push_back({kInput, 0, 0, {}, VT::kVarChar});
+    for (uint32_t i = 0; i < lits.size(); ++i) {
+      const auto slot_id = static_cast<uint32_t>(prog.code.size());
+      prog.code.push_back({kFrameSlot, i, i, {}, VT::kVarChar});
+      const auto [op, unused_lit, lit_lhs] = specs[i];
+      prog.outputs.push_back(static_cast<uint32_t>(prog.code.size()));
+      prog.code.push_back({kBinary, lit_lhs ? slot_id : col_id,
+                           lit_lhs ? col_id : slot_id, op});
+    }
+    prog.SyncSlotCounts();
+    ASSERT_TRUE(prog.Valid());
+    const std::vector<int64_t> frame = make_slot_frame(prog, lits);
+    const std::vector<int64_t> relocated(frame);
+
+    IrDumpCapture dump;
+    auto kernel = JitInt64Kernels::CompileStage(prog);
+    ASSERT_TRUE(WarmStage(kernel, /*variant=*/2));
+    const auto pres =
+        dump.ReadMatching("tinylamb_scalar_stage_gen-", ".pre.ll");
+
+    ASSERT_EQ(pres.size(), 1U);
+    EXPECT_EQ(pres[0].find("TinylambCompareText"), std::string::npos);
+    EXPECT_NE(pres[0].find("slice.eq.head"), std::string::npos);
+    verify_outputs(prog, kernel, relocated.data(), specs, "slot_hdr_8");
+  }
+
+  // 7 isomorphic q2/q59-style weekday equality roots backed by kSliceHeader8.
+  {
+    const std::array<std::string_view, 7> days = {
+        "Sunday",   "Monday", "Tuesday",  "Wednesday",
+        "Thursday", "Friday", "Saturday",
+    };
+    const std::array<std::tuple<Op, std::string_view, bool>, 7> specs{{
+        {Op::kEquals, days[0], false},
+        {Op::kEquals, days[1], false},
+        {Op::kEquals, days[2], false},
+        {Op::kEquals, days[3], false},
+        {Op::kEquals, days[4], false},
+        {Op::kEquals, days[5], false},
+        {Op::kEquals, days[6], false},
+    }};
+    LambScalar prog;
+    for (uint32_t i = 0; i < days.size(); ++i) {
+      prog.code.push_back(
+          LambScalar::Inst::MakeDerived(DK::kSliceHeader8, i, i, VT::kVarChar));
+    }
+    const auto col_id = static_cast<uint32_t>(prog.code.size());
+    prog.code.push_back({kInput, 0, 0, {}, VT::kVarChar});
+    for (uint32_t i = 0; i < days.size(); ++i) {
+      const auto slot_id = static_cast<uint32_t>(prog.code.size());
+      prog.code.push_back({kFrameSlot, i, i, {}, VT::kVarChar});
+      prog.outputs.push_back(static_cast<uint32_t>(prog.code.size()));
+      prog.code.push_back({kBinary, col_id, slot_id, Op::kEquals});
+    }
+    prog.SyncSlotCounts();
+    ASSERT_TRUE(prog.Valid());
+    const std::vector<int64_t> frame = make_slot_frame(prog, days);
+
+    IrDumpCapture dump;
+    auto kernel = JitInt64Kernels::CompileStage(prog);
+    ASSERT_TRUE(WarmStage(kernel, /*variant=*/2));
+    const auto pres =
+        dump.ReadMatching("tinylamb_scalar_stage_gen-", ".pre.ll");
+
+    ASSERT_EQ(pres.size(), 1U);
+    EXPECT_EQ(pres[0].find("TinylambCompareText"), std::string::npos);
+    EXPECT_NE(pres[0].find("slice.eq.head"), std::string::npos);
+    verify_outputs(prog, kernel, frame.data(), specs, "slot_hdr_days_7");
+  }
+
+  // 7 kImm kLong (>16B) equalities stay on TinylambCompareTextOrd (no 7x
+  // EmitAffixMatch loops).
+  {
+    const std::array<std::tuple<Op, std::string_view, bool>, 7> specs{{
+        {Op::kEquals, long_a, false},
+        {Op::kEquals, long_b, false},
+        {Op::kEquals, nul_long, false},
+        {Op::kNotEquals, long_a, false},
+        {Op::kEquals, "abcdefghijklmnopq", false},
+        {Op::kEquals, "abcdefghijklmnopqr", false},
+        {Op::kEquals, "abcdefghijklmnopqrs", true},
+    }};
+    LambScalar prog;
+    prog.code.push_back({kInput, 0, 0, {}, VT::kVarChar});
+    for (const auto& [op, lit, lit_lhs] : specs) {
+      const uint32_t lid = push_imm_str(prog, lit);
+      prog.outputs.push_back(static_cast<uint32_t>(prog.code.size()));
+      prog.code.push_back(
+          {kBinary, lit_lhs ? lid : 0U, lit_lhs ? 0U : lid, op});
+    }
+    prog.SyncSlotCounts();
+    ASSERT_TRUE(prog.Valid());
+
+    IrDumpCapture dump;
+    auto kernel = JitInt64Kernels::CompileStage(prog);
+    ASSERT_TRUE(WarmStage(kernel, /*variant=*/2));
+    const auto pres =
+        dump.ReadMatching("tinylamb_scalar_stage_gen-", ".pre.ll");
+
+    ASSERT_EQ(pres.size(), 1U);
+    EXPECT_FALSE(ExtractIrDeclare(pres[0], "TinylambCompareTextOrd").empty());
+    EXPECT_EQ(pres[0].find("affix.w8"), std::string::npos);
+    verify_outputs(prog, kernel, nullptr, specs, "imm_long_7");
+  }
+
+  // 17 short kImm equalities exceed kMaxInlineLitStrEqs (16) and fall back to
+  // TinylambCompareTextOrd.
+  {
+    std::vector<std::string> lits;
+    std::vector<std::tuple<Op, std::string_view, bool>> specs;
+    lits.reserve(17);
+    specs.reserve(17);
+    LambScalar prog;
+    prog.code.push_back({kInput, 0, 0, {}, VT::kVarChar});
+    for (size_t i = 0; i < 17U; ++i) {
+      lits.push_back("k" + std::to_string(i));
+      const uint32_t lid = push_imm_str(prog, lits.back());
+      prog.outputs.push_back(static_cast<uint32_t>(prog.code.size()));
+      prog.code.push_back({kBinary, 0U, lid, Op::kEquals});
+      specs.emplace_back(Op::kEquals, lits.back(), false);
+    }
+    prog.SyncSlotCounts();
+    ASSERT_TRUE(prog.Valid());
+
+    IrDumpCapture dump;
+    auto kernel = JitInt64Kernels::CompileStage(prog);
+    ASSERT_TRUE(WarmStage(kernel, /*variant=*/2));
+    const auto pres =
+        dump.ReadMatching("tinylamb_scalar_stage_gen-", ".pre.ll");
+
+    ASSERT_EQ(pres.size(), 1U);
+    EXPECT_FALSE(ExtractIrDeclare(pres[0], "TinylambCompareTextOrd").empty());
+    verify_outputs(prog, kernel, nullptr, specs, "imm_short_17_cap");
+  }
+
+  // 3 ordered literal comparisons (< / > / <=) remain capped at <= 2U and route
+  // to TinylambCompareTextOrd; mixing 4 short literal equalities with 3 ordered
+  // comparisons still inlines the equalities via flcmp.
+  {
+    const std::array<std::tuple<Op, std::string_view, bool>, 3> ord_specs{{
+        {Op::kLessThan, "Monday", false},
+        {Op::kGreaterThan, "\x80", false},
+        {Op::kLessThanEquals, std::string_view("a\0b", 3), false},
+    }};
+    LambScalar ord_prog;
+    ord_prog.code.push_back({kInput, 0, 0, {}, VT::kVarChar});
+    for (const auto& [op, lit, lit_lhs] : ord_specs) {
+      const uint32_t lid = push_imm_str(ord_prog, lit);
+      ord_prog.outputs.push_back(static_cast<uint32_t>(ord_prog.code.size()));
+      ord_prog.code.push_back(
+          {kBinary, lit_lhs ? lid : 0U, lit_lhs ? 0U : lid, op});
+    }
+    ord_prog.SyncSlotCounts();
+    ASSERT_TRUE(ord_prog.Valid());
+
+    IrDumpCapture ord_dump;
+    auto ord_kernel = JitInt64Kernels::CompileStage(ord_prog);
+    ASSERT_TRUE(WarmStage(ord_kernel, /*variant=*/2));
+    const auto ord_pres =
+        ord_dump.ReadMatching("tinylamb_scalar_stage_gen-", ".pre.ll");
+
+    ASSERT_EQ(ord_pres.size(), 1U);
+    EXPECT_FALSE(
+        ExtractIrDeclare(ord_pres[0], "TinylambCompareTextOrd").empty());
+    EXPECT_EQ(ord_pres[0].find("slice.ord.pfx"), std::string::npos);
+    verify_outputs(ord_prog, ord_kernel, nullptr, ord_specs, "ord_lit_3");
+
+    const std::array<std::tuple<Op, std::string_view, bool>, 7> mix_specs{{
+        {Op::kEquals, "Sunday", false},
+        {Op::kNotEquals, "1234567890123", false},
+        {Op::kEquals, "", false},
+        {Op::kEquals, std::string_view("a\0b", 3), true},
+        {Op::kLessThan, "Monday", false},
+        {Op::kGreaterThan, "\x80", false},
+        {Op::kLessThanEquals, std::string_view("a\0b", 3), false},
+    }};
+    LambScalar mix_prog;
+    mix_prog.code.push_back({kInput, 0, 0, {}, VT::kVarChar});
+    for (const auto& [op, lit, lit_lhs] : mix_specs) {
+      const uint32_t lid = push_imm_str(mix_prog, lit);
+      mix_prog.outputs.push_back(static_cast<uint32_t>(mix_prog.code.size()));
+      mix_prog.code.push_back(
+          {kBinary, lit_lhs ? lid : 0U, lit_lhs ? 0U : lid, op});
+    }
+    mix_prog.SyncSlotCounts();
+    ASSERT_TRUE(mix_prog.Valid());
+
+    IrDumpCapture mix_dump;
+    auto mix_kernel = JitInt64Kernels::CompileStage(mix_prog);
+    ASSERT_TRUE(WarmStage(mix_kernel, /*variant=*/2));
+    const auto mix_pres =
+        mix_dump.ReadMatching("tinylamb_scalar_stage_gen-", ".pre.ll");
+
+    ASSERT_EQ(mix_pres.size(), 1U);
+    EXPECT_FALSE(
+        ExtractIrDeclare(mix_pres[0], "TinylambCompareTextOrd").empty());
+    EXPECT_NE(mix_pres[0].find("flcmp"), std::string::npos);
+    verify_outputs(mix_prog, mix_kernel, nullptr, mix_specs, "mix_eq4_ord3");
+  }
+
+  // und:ci collated columns and literals stay off LambProjectionStage and
+  // preserve case-insensitive semantics and collation-conflict errors on AST.
+  {
+    const auto ci_id = static_cast<uint8_t>(Collation::kCaseInsensitive);
+    Column ci_col("s", VT::kVarChar);
+    ci_col.SetCollation(ci_id);
+    const Schema ci_schema("t_ci", {ci_col});
+    const Expression ci_col_eq = BinaryExpressionExp(
+        ColumnValueExp("s"), Op::kEquals, ConstantValueExp(Value("SUNDAY")));
+    LambLiteralFrame lit_frame;
+    EXPECT_FALSE(LambProjectionStage::Match(0, ci_col_eq, ci_schema, &lit_frame)
+                     .has_value());
+    EXPECT_EQ(ci_col_eq->Evaluate(Row({Value("sunday").WithCollation(ci_id)}),
+                                  ci_schema),
+              Value(true));
+
+    const Expression ci_lit_eq = BinaryExpressionExp(
+        ColumnValueExp("s"), Op::kEquals,
+        ConstantValueExp(Value("SUNDAY").WithCollation(ci_id)));
+    EXPECT_FALSE(LambProjectionStage::Match(0, ci_lit_eq, schema, &lit_frame)
+                     .has_value());
+    EXPECT_EQ(ci_lit_eq->Evaluate(Row({Value("sunday")}), schema), Value(true));
+
+    const Expression conflict = BinaryExpressionExp(
+        ConstantValueExp(
+            Value("a").WithCollation(static_cast<uint8_t>(Collation::kBinary))),
+        Op::kEquals, ConstantValueExp(Value("A").WithCollation(ci_id)));
+    EXPECT_FALSE(conflict->TryEvaluate(Row({}), Schema("e", {})).HasValue());
   }
 }
 
