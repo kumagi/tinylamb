@@ -42,7 +42,8 @@ the shared inputs and literals. Every descriptor supplies a value buffer
 and a NULL buffer. Verification rejects unreachable operations, invalid
 roots, and control flow in an eager multi-output program.
 
-The interpreter and CodegenBuilder read the same definitions. A checked
+The `Tier C0` interpreter and the unified `LambSSA` LLVM backend read the same
+definitions. A checked
 failure discards the batch. If the interpreter encounters an arithmetic
 error, it replays definition prefixes in output order starting at that
 logical row. This preserves the first error of the original column-at-a-time
@@ -114,7 +115,9 @@ When `StageEvalEnabled()` is true (not disabled by `TINYLAMB_JIT_TIER=ast`),
 eligible expressions lower into immutable LambIR `StageProgram` / `LambScalar`
 bindings (`LambProjectionStage::Bound` or `LambFilterStage`) and execute on
 `Tier C0` (`expression/tier_c0.cpp`, plus `TinylambCallBuiltinTileWithSpec` for
-typed tile builtins) or LLVM JIT (`EmitRegion<W>` in `expression/jit.cpp`).
+typed tile builtins) or LLVM JIT (`LambSSA` → `EmitLambSsaToLlvm` in
+`expression/lamb_ssa_codegen.cpp`, with embedded `.bc` runtime helper inlining
+from `expression/jit_runtime_bc.cpp`).
 Before lowering, `ExpressionRewriter` (`DefaultValueContext()`) constant-folds
 where possible: boolean absorption, factoring, and distribution preserve BOOL
 validation errors even when the operand itself evaluates successfully, and
@@ -329,7 +332,7 @@ rewrites.
 | --- | --- |
 | AST `Evaluate` | Semantic reference; general scalar evaluation and unsupported-shape fallback (`TINYLAMB_JIT_TIER=ast`) |
 | LambIR `Tier C0` | Default vectorized C++ `StageProgram` executor (`expression/tier_c0.cpp`, LLVM-OFF, tails, replay) |
-| LLVM JIT (`EmitRegion<W>`) | Native execution of hot verified LambIR `StageProgram`s (`Tier A`/`B`, diagnostic `Tier D`) |
+| LLVM JIT (`LambSSA`) | Native execution of hot verified LambIR `StageProgram`s (`Tier A`/`B`, diagnostic `Tier D`) via `EmitLambSsaToLlvm` |
 
 **Do not add a fourth interpretation.** When extending comparisons, dates, or
 NULL rules, update `EvaluateBinary` / AST first, then `StageProgram` / `Tier C0`,
@@ -352,7 +355,7 @@ codegen.
 
 ### Operator state
 
-[CodegenBuilder](../expression/jit.cpp) emits LLVM IR directly for hash lookups and compact aggregate updates. Its inputs are the [probe layout and per-slot aggregate specifications](../expression/state_ir.hpp). Input addresses belong to the caller. Integer probe batches and group updates honor logical selection order, including repeated physical indices. The group kernel indexes group IDs and weights by batch position. It adds the input offset to index compacted expressions and applies the selection to index source columns. Each NULL bitmap uses the index of its column. The loop checks every slot before committing a run. Arithmetic failure returns the number of completed rows so the generic evaluator resumes at the first untouched row. See the [execution contract](ir/73-execution-contract.md) for supported layouts and limits.
+[LambSSA](../expression/lamb_ssa_codegen.cpp) emits LLVM IR through one generic backend for hash lookups and compact aggregate updates (replacing the retired `CodegenBuilder`). Its inputs are the [probe layout and per-slot aggregate specifications](../expression/state_ir.hpp). Input addresses belong to the caller. Integer probe batches and group updates honor logical selection order, including repeated physical indices. The group kernel indexes group IDs and weights by batch position. It adds the input offset to index compacted expressions and applies the selection to index source columns. Each NULL bitmap uses the index of its column. The loop checks every slot before committing a run. Arithmetic failure returns the number of completed rows so the generic evaluator resumes at the first untouched row. See the [execution contract](ir/73-execution-contract.md) for supported layouts and limits.
 
 Signed `SUM(INT64)` in the reference evaluator, batch execution and LLVM
 accumulates in signed 128 bits. Each non-NULL input has magnitude at most

@@ -6,6 +6,60 @@
 > paid down, so run the script directly before quoting a current number; a
 > difference from an older section is expected, not a regression.
 
+## 2026-12-27 — LambSSA unification, bitcode inlining & TPC-DS pipeline optimization (`da0d57776` → `d1dfab22b`, offline `koguma`)
+
+Quiet paired A/B on `koguma` (48C Intel Xeon @ 2.60 GHz, JIT `target-cpu="icelake-server"` with AVX-512,
+`RelWithDebInfo` `-O2 -g -DNDEBUG`, `clang-23`, `LLVM 23.1.6`, `TINYLAMB_ENABLE_LLVM_JIT=ON`, scale 1,
+3 runs with `--reopen --force`) comparing `da0d57776` (pre-LambSSA baseline on `opt/unified-v3`)
+against `d1dfab22b` (19 code commits on `opt/unified-v3`, zero on-disk format bumps).
+
+### Architectural & optimization deliverables
+
+- **Embedded LLVM bitcode (`.bc`) runtime inlining (`A7-2`) & 3-tier pass pipeline** (`82330cad9`, `51a0d9740`):
+  build-time Clang `.bc` generation (`expression/jit_runtime_bc.cpp`, `scripts/embed_bitcode.py`) selectively
+  linked and inlined into non-Tier-D JIT modules (`TinylambBc*`), gated at G5 in `scripts/check_jit_ir_gate.py`
+  (`bc_calls_post == 0`, `bc_inl=10(res=0)` on `jit_test`). LLVM-OFF (`-DTINYLAMB_ENABLE_LLVM_JIT=OFF`) kept
+  first-class.
+- **Unified `LambSSA` true-SSA IR, orthogonal passes, and single generic LLVM backend** (`d62cd2725`..`2029bf4d3`,
+  `b622fe8ed`, `915b6ce55`): replaced all 14 specialized emitters and deleted legacy `CodegenBuilder`; added
+  `LambSsaProgram` / `LambSsaBuilder` / `VerifyLambSsa` + `OptimizeLambSsa` (lattice fold & `IntRange` overflow
+  elision, dominator-scoped GVN + effect-aware DCE, structured LICM, `A3-3` L1 micro-buffer decoupled fusion,
+  `A5-1` AMAC state-machine prep, and error-barrier sinking) lowered via one generic `EmitLambSsaToLlvm` backend
+  (`expression/lamb_ssa.{hpp,cpp}`, `lamb_ssa_codegen.{hpp,cpp}`); eliminated TPC-DS G5 spills, dead const-conjunct
+  loops, SoA compile bloat, and vector-growth dangling references.
+- **Canonical pipeline & planner improvements** (`c602251a5`, `3cd3c6272`, `f1d96e713`, `d1dfab22b`):
+  - Columnar `ConstSlot` projection, single-VARCHAR Top-K partition map, and multi-partition window hoist.
+  - Columnar in-place widening (`kNull -> T`, `kInt64 -> kDouble`, `kNumeric -> kDouble`, `kInt64 -> kNumeric`)
+    and `kVarChar` collation adoption in `OocConcatSource::CoerceTileToSchema`.
+  - General SQL-exact expression equi-join key lifting (`L_expr = R_expr`) in `plan/implementation_rules.cpp`
+    for non-throwing expressions (`LOWER(a) = LOWER(b)`) and safe-rewritable signed `INT64`/`DOUBLE` arithmetic
+    with `JoinSafeKeyGuard` runtime overflow verification across resident and spilled build/probe paths, plus
+    `ProjectionPlan::CalcSchema()` unsignedness propagation (`ExprProducesUnsigned`).
+
+### Paired TPC-DS A/B (scale 1, 94 queries, `--runs 3 --reopen --force`, `0/94` row diffs)
+
+| Lane | Baseline (`da0d57776`) | Candidate (`d1dfab22b`) | Exec ratio | Total ratio | Geomean (`db1`) | Median / p90 | Wins |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `tpcds@1T` (warm exec, 94q) | `600.2 ms` (`tot 1033.9 ms`) | **`468.7 ms`** (`tot 884.8 ms`) | **`0.781x` (`-21.9%`)** | **`0.856x` (`-14.4%`)** | **`0.939x`** (`0.952x`) | `1.000x` / `1.095x` | `46/94` |
+| `tpcds@8T` (warm exec, 94q) | `552.7 ms` (`tot 1044.2 ms`) | **`402.7 ms`** (`tot 855.2 ms`) | **`0.729x` (`-27.1%`)** | **`0.819x` (`-18.1%`)** | **`0.923x`** (`0.941x`) | `0.971x` / `1.091x` | `52/94` |
+
+- **Top warm `exec_ms` wins**:
+  - `q59`: `1T` `81.9 → 21.3 ms` (**`3.85x`**), `8T` `85.6 → 13.1 ms` (**`6.53x`**)
+  - `q67`: `1T` `36.6 → 15.7 ms` (**`2.33x`**), `8T` `36.4 → 11.2 ms` (**`3.25x`**)
+  - `q2`: `1T` `33.1 → 14.1 ms` (**`2.35x`**), `8T` `24.3 → 6.7 ms` (**`3.63x`**)
+  - `q5`: `1T` `28.3 → 9.4 ms` (**`3.01x`**), `8T` `31.6 → 11.6 ms` (**`2.72x`**)
+  - `q47`: `1T` `35.4 → 29.7 ms`, `8T` `27.9 → 24.2 ms`; `q57`: `1T` `23.5 → 22.0 ms`; `q74`: `8T` `19.3 → 17.2 ms`.
+
+### Verification & JIT IR gate
+
+- **CTest (`-LE scale`)**: **`8,676/8,677` passed** (`1` skipped `SqlSessionFuzzer.RepeatSeedForNondeterministicBugs`, `0` failed; 18 `-j48` contention failures/timeouts passed `18/18` on `--rerun-failed -j16`). `scripts/*_test.py`: **`212/212` OK**.
+- **LLVM-OFF** (`-DTINYLAMB_ENABLE_LLVM_JIT=OFF`, `clang-23`): `lamb_ssa_test`, `jit_test`, `differential_test`, `window_coeval_test` all **PASS** (`0` failed).
+- **8 repo lints (`--strict-stale`)**: all **PASS** (`layering`: 13/13; `ooc`: 9/5; `perf`: 20/11; `code_budget`: 1/17; `docs_links`: 322 files, 0 broken; `tlaplus`: 17 modules / 98 configs; `lean_refs`: 59/0; `wiring --phase 5`: 0/21/1,191).
+- **`check_rule_reachability.py --report-only --check-doc --strict-stale`**: `queries=78 high_ir=78 errors=0 fired(cbo=14 rbo=15 phys=6 expr=8 lamb=9) downgrades=0 unexpected_dg=0`; doc `127` atomic rules (`fired=9, mismatches=0`).
+- **`check_jit_ir_gate.py --gate G5 --require-ht-window-alias-scope --forbid-numeric-ptrtoint`**: **PASS** on both corpora (`MemoryEffects::unknown=0`, `fmf=0`, `inttoptr=0/0`, `dead_loops=0`, `no_licm=0`, `deref drop=0`, `pti=0(num=0)`):
+  - `jit_test`: `mods=1205 ss_vec=87.7% ga_single_simd=8/8 rsp=3.5% (excl. 231 Tier D) bc_inl=10(res=0) alias_scope[ht=24/24,win=15/15]`
+  - `tpcds`: `mods=119 dead=0/119 ss_vec=73.7% ga_single_simd=3/3 rsp=2.0% alloca=0(ss=0) idiv=0 vpcompress=36 inv_reload=0/8 nn_memset=0 alias_scope[ht=12/12,win=5/5] compile_ms p50=8.34ms p90=15.77ms (group_agg max=23.4ms)`
+
 ## 2026-12-27 — Wave 16 gate (`a78152c95` → `38b8cbf82`, offline `koguma`)
 
 Interleaved 2-way A/B on `koguma` (48C Intel Xeon @ 2.60 GHz, JIT `target-cpu="icelake-server"`
