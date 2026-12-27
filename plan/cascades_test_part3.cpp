@@ -4,13 +4,18 @@
 
 #include "common/memory_budget.hpp"
 #include "common/platform/process.hpp"
+#include "common/random_string.hpp"
 #include "common/statement_deadline.hpp"
 #include "common/test_util.hpp"
+#include "database/database.hpp"
+#include "database/transaction_context.hpp"
 #include "expression/cast_expression.hpp"
 #include "expression/parameter_slot.hpp"
 #include "expression/statement.hpp"
 #include "plan/cascades_rules_internal.hpp"
 #include "plan/cascades_test.hpp"
+#include "plan/implementation_rules.hpp"
+#include "plan/join_ce.hpp"
 #include "plan/values_plan.hpp"
 #include "table/table.hpp"
 #include "table/table_statistics.hpp"
@@ -6066,6 +6071,124 @@ TEST(CascadesTest, FilterImpliesEqOrAndScanMergeDeduplicateInAndOr) {
   ASSERT_TRUE(memo_throw.MergeScanFilter(gt, sa_in_uk));
   EXPECT_EQ(SplitConjuncts(memo_throw.Get(gt).filter).size(), 3U)
       << memo_throw.Get(gt).filter->ToString();
+}
+
+TEST(CascadesTest, FactorJoinCompositeKeyConditionalSelectivity) {
+  const std::string prefix = "cascades_fj_comp_" + RandomString();
+  auto db_or = Database::Create(prefix);
+  ASSERT_TRUE(db_or.HasValue()) << db_or.GetStatus();
+  auto db = db_or.MoveValue();
+
+  const Schema sp(
+      "p", {Column("pk", ValueType::kInt64), Column("tag", ValueType::kInt64)});
+  const Schema sps(
+      "ps", {Column("pk", ValueType::kInt64), Column("sk", ValueType::kInt64)});
+  const Schema sli(
+      "li", {Column("pk", ValueType::kInt64), Column("sk", ValueType::kInt64)});
+  const Schema sdisj("ps_disj", {Column("pk", ValueType::kInt64),
+                                 Column("sk", ValueType::kInt64)});
+  constexpr int64_t kParts = 500;
+  constexpr int64_t kSupps = 400;
+  constexpr int64_t kSuppsPerPart = 4;
+  constexpr int64_t kRowsPerPair = 5;
+  {
+    TransactionContext tx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tp, db->CreateTable(tx, sp));
+    ASSIGN_OR_ASSERT_FAIL(Table, tps, db->CreateTable(tx, sps));
+    ASSIGN_OR_ASSERT_FAIL(Table, tli, db->CreateTable(tx, sli));
+    ASSIGN_OR_ASSERT_FAIL(Table, tdisj, db->CreateTable(tx, sdisj));
+    for (int64_t pk = 1; pk <= kParts; ++pk) {
+      ASSERT_SUCCESS(
+          tp.Insert(tx.txn_, Row({Value(pk), Value(int64_t{pk <= 50 ? 1 : 0})}))
+              .GetStatus());
+      for (int64_t s = 0; s < kSuppsPerPart; ++s) {
+        const int64_t sk = ((pk + s * 100) % kSupps) + 1;
+        ASSERT_SUCCESS(
+            tps.Insert(tx.txn_, Row({Value(pk), Value(sk)})).GetStatus());
+        ASSERT_SUCCESS(tdisj.Insert(tx.txn_, Row({Value(pk), Value(sk + 1000)}))
+                           .GetStatus());
+        for (int64_t r = 0; r < kRowsPerPair; ++r) {
+          ASSERT_SUCCESS(
+              tli.Insert(tx.txn_, Row({Value(pk), Value(sk)})).GetStatus());
+        }
+      }
+    }
+    ASSERT_SUCCESS(db->RefreshStatistics(tx, "p"));
+    ASSERT_SUCCESS(db->RefreshStatistics(tx, "ps"));
+    ASSERT_SUCCESS(db->RefreshStatistics(tx, "li"));
+    ASSERT_SUCCESS(db->RefreshStatistics(tx, "ps_disj"));
+    ASSERT_SUCCESS(tx.PreCommit());
+  }
+
+  TransactionContext tx = db->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tp, tx.GetTable("p"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tps, tx.GetTable("ps"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tli, tx.GetTable("li"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tdisj, tx.GetTable("ps_disj"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, stp,
+                        tx.GetStats("p"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, stps,
+                        tx.GetStats("ps"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, stli,
+                        tx.GetStats("li"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, stdisj,
+                        tx.GetStats("ps_disj"));
+
+  const auto eval_three = [&](const char* a_li, const char* a_ps,
+                              const std::shared_ptr<Table>& ps_tbl,
+                              const std::shared_ptr<TableStatistics>& ps_st) {
+    Memo memo;
+    const Expression eq_lp = BinaryExpressionExp(
+        ColumnValueExp(ColumnName(a_li, "pk")), BinaryOperation::kEquals,
+        ColumnValueExp(ColumnName("p", "pk")));
+    const Expression eq_psp = BinaryExpressionExp(
+        ColumnValueExp(ColumnName(a_ps, "pk")), BinaryOperation::kEquals,
+        ColumnValueExp(ColumnName("p", "pk")));
+    const Expression eq_lps_pk = BinaryExpressionExp(
+        ColumnValueExp(ColumnName(a_li, "pk")), BinaryOperation::kEquals,
+        ColumnValueExp(ColumnName(a_ps, "pk")));
+    const Expression eq_lps_sk = BinaryExpressionExp(
+        ColumnValueExp(ColumnName(a_li, "sk")), BinaryOperation::kEquals,
+        ColumnValueExp(ColumnName(a_ps, "sk")));
+    const Expression filt_p = BinaryExpressionExp(
+        ColumnValueExp(ColumnName("p", "tag")), BinaryOperation::kEquals,
+        ConstantValueExp(Value(int64_t{1})));
+    (void)memo.Build({a_li, a_ps, "p"}, {{eq_lp, {a_li, "p"}},
+                                         {eq_psp, {a_ps, "p"}},
+                                         {eq_lps_pk, {a_li, a_ps}},
+                                         {eq_lps_sk, {a_li, a_ps}},
+                                         {filt_p, {"p"}}});
+    memo.SetTableSchemas({{a_li, sli}, {a_ps, ps_tbl->GetSchema()}, {"p", sp}});
+    RuleContext rc;
+    rc.tables = {{a_li, tli}, {a_ps, ps_tbl}, {"p", tp}};
+    rc.statistics = {{a_li, stli}, {a_ps, ps_st}, {"p", stp}};
+    auto cache = MakeJoinCeCache();
+    EXPECT_TRUE(PrimeJoinCeCache(*cache, memo, {a_li, a_ps, "p"},
+                                 {eq_lp, eq_psp, eq_lps_pk, eq_lps_sk}, rc,
+                                 false));
+    return EvalCachedJoinCeAndLpBound(*cache, memo.RelBits({a_li, a_ps, "p"}),
+                                      true, false);
+  };
+
+  // True cardinality: 50 * 4 * 5 = 1000 (independent 1-col product gave ~10).
+  const JoinCeOutcome matched = eval_three("li", "ps", tps, stps);
+  EXPECT_EQ(matched.ce.source, JoinCeSource::kFactorJoin);
+  EXPECT_GT(matched.ce.rows, 400.0);
+  EXPECT_LT(matched.ce.rows, 2500.0);
+
+  // Reversed alias order must produce the same order-of-magnitude estimate.
+  const JoinCeOutcome reversed = eval_three("z_li", "a_ps", tps, stps);
+  EXPECT_EQ(reversed.ce.source, JoinCeSource::kFactorJoin);
+  EXPECT_GT(reversed.ce.rows, 400.0);
+  EXPECT_LT(reversed.ce.rows, 2500.0);
+
+  // Disjoint secondary key ranges must remain 0 (not inflated by sel_cond).
+  const JoinCeOutcome disjoint = eval_three("li", "ps_disj", tdisj, stdisj);
+  EXPECT_EQ(disjoint.ce.source, JoinCeSource::kFactorJoin);
+  EXPECT_DOUBLE_EQ(disjoint.ce.rows, 0.0);
+
+  ASSERT_SUCCESS(tx.Abort());
+  db->DeleteAll();
 }
 
 }  // namespace tinylamb::cascades

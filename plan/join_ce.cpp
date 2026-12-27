@@ -2414,7 +2414,8 @@ std::optional<double> EstimateSubsetFactorJoin(
           }
         }
         order.push_back(v);
-      } else if (parent[u] != static_cast<int8_t>(v) && u < v) {
+      } else if ((parent[u] != static_cast<int8_t>(v) || parent_ec[u] != ec) &&
+                 u < v) {
         extra_edges.emplace_back(u, v, ec);
       }
     }
@@ -2577,11 +2578,30 @@ std::optional<double> EstimateSubsetFactorJoin(
     return std::nullopt;
   }
   // Apply non-redundant cyclic extra edges as selectivity multipliers.
+  const auto has_nonnull_unique_key = [](const Table& tbl,
+                                         const TableStatistics& st,
+                                         const std::vector<size_t>& cols) {
+    for (size_t ii = 0; ii < tbl.IndexCount(); ++ii) {
+      const Index& idx = tbl.GetIndex(ii);
+      if (idx.IsSearch() || !idx.IsUnique() || idx.sc_.key_.empty()) {
+        continue;
+      }
+      const bool covered = std::ranges::all_of(idx.sc_.key_, [&](slot_t kc) {
+        const auto sz = static_cast<size_t>(kc);
+        return sz < st.Columns() && st.Column(sz).IsMeasured() &&
+               st.Column(sz).NullCount() == 0 &&
+               std::ranges::find(cols, sz) != cols.end();
+      });
+      if (covered) {
+        return true;
+      }
+    }
+    return false;
+  };
   for (const auto& [u, v, ec] : extra_edges) {
     if (ec_find(ec, u) == ec_find(ec, v)) {
       continue;
     }
-    ec_union(ec, u, v);
     const size_t tb = doms[ec].TotalBins();
     double dot = 0.0;
     for (size_t b = 0; b < tb; ++b) {
@@ -2589,7 +2609,68 @@ std::optional<double> EstimateSubsetFactorJoin(
              std::max(1.0, doms[ec].bin_ndv[b]);
     }
     const double denom = std::max(1.0, freq_sum[u][ec] * freq_sum[v][ec]);
-    root_total *= std::clamp(dot / denom, 0.0, 1.0);
+    double sel = std::clamp(dot / denom, 0.0, 1.0);
+    if (sel > 0.0) {
+      // When `u` and `v` are already joined on a shared EC set `S` (composite
+      // key / multi-key join such as `(partkey, suppkey)`), multiplying the
+      // unconditional 1-column selectivity `1 / NDV(ec)` double-counts across
+      // `S` (`1 / (NDV(S) * NDV(ec))` instead of `1 / NDV(S, ec)`). Use the
+      // incremental composite-domain factor `NDV(S) / NDV(S U {ec})` from
+      // unfiltered base-table stats, scaled by any 1-column overlap attenuation
+      // below `1 / NDV(ec)` (so disjoint/skewed ranges are preserved).
+      std::vector<size_t> u_cols_s;
+      std::vector<size_t> v_cols_s;
+      for (size_t k = 0; k < num_ecs; ++k) {
+        if (k != ec && rel_ec_slot[u][k] >= 0 && rel_ec_slot[v][k] >= 0 &&
+            ec_find(static_cast<uint8_t>(k), u) ==
+                ec_find(static_cast<uint8_t>(k), v)) {
+          u_cols_s.push_back(static_cast<size_t>(rel_ec_slot[u][k]));
+          v_cols_s.push_back(static_cast<size_t>(rel_ec_slot[v][k]));
+        }
+      }
+      if (!u_cols_s.empty()) {
+        const JoinCeRelSnap& ru = snap.rels[sub_rels[u]];
+        const JoinCeRelSnap& rv = snap.rels[sub_rels[v]];
+        const auto u_ec_slot = static_cast<size_t>(rel_ec_slot[u][ec]);
+        const auto v_ec_slot = static_cast<size_t>(rel_ec_slot[v][ec]);
+        const double ru_base = std::max(1.0, ru.base_rows);
+        const double rv_base = std::max(1.0, rv.base_rows);
+        const auto est_base_ndv = [&](const JoinCeRelSnap& r,
+                                      const std::vector<size_t>& cols,
+                                      double base, double lo) {
+          if (cols.size() == 1) {
+            return std::clamp(
+                static_cast<double>(r.stats->Column(cols[0]).Distinct()), lo,
+                base);
+          }
+          if (has_nonnull_unique_key(*r.table, *r.stats, cols)) {
+            return base;
+          }
+          return std::clamp(r.stats->EstimateDistinctRows(cols), lo, base);
+        };
+        const double ndv_u_s = est_base_ndv(ru, u_cols_s, ru_base, 1.0);
+        const double ndv_v_s = est_base_ndv(rv, v_cols_s, rv_base, 1.0);
+        std::vector<size_t> u_cols_se = u_cols_s;
+        u_cols_se.push_back(u_ec_slot);
+        std::vector<size_t> v_cols_se = v_cols_s;
+        v_cols_se.push_back(v_ec_slot);
+        const double ndv_u_se = est_base_ndv(ru, u_cols_se, ru_base, ndv_u_s);
+        const double ndv_v_se = est_base_ndv(rv, v_cols_se, rv_base, ndv_v_s);
+        const double ndv_s = std::max(ndv_u_s, ndv_v_s);
+        const double ndv_se = std::max(ndv_u_se, ndv_v_se);
+        const double sel_cond =
+            std::clamp(ndv_s / std::max(ndv_s, ndv_se), 0.0, 1.0);
+        const double ndv_u_e =
+            static_cast<double>(ru.stats->Column(u_ec_slot).Distinct());
+        const double ndv_v_e =
+            static_cast<double>(rv.stats->Column(v_ec_slot).Distinct());
+        const double base_1d = 1.0 / std::max(1.0, std::max(ndv_u_e, ndv_v_e));
+        const double overlap_ratio = std::clamp(sel / base_1d, 0.0, 1.0);
+        sel = std::max(sel, sel_cond * overlap_ratio);
+      }
+    }
+    ec_union(ec, u, v);
+    root_total *= std::clamp(sel, 0.0, 1.0);
   }
   return std::isfinite(root_total) && root_total >= 0.0
              ? std::optional<double>(root_total)
