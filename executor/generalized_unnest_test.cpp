@@ -318,6 +318,33 @@ TEST(UnnestExecutorSlotIsolationTest,
     }
   }
 
+  // Scalar and proto UNNEST self-colliding WITH OFFSET get a unique `$offset`
+  // slot rather than duplicating `u`.
+  {
+    SelectSource scalar_src;
+    scalar_src.alias = "u";
+    scalar_src.offset_alias = "U";
+    const relational_detail::Relation scalar_rel =
+        relational_detail::UnnestValueToRelation(
+            scalar_src, Value::Array({Value(10), Value(20)}, "INT64"));
+    ASSERT_EQ(scalar_rel.schema.ColumnCount(), 2U);
+    EXPECT_EQ(scalar_rel.schema.GetColumn(0).Name().name, "u");
+    EXPECT_EQ(scalar_rel.schema.GetColumn(1).Name().name, "U$offset");
+
+    SelectSource proto_src;
+    proto_src.alias = "p";
+    proto_src.offset_alias = "p";
+    const relational_detail::Relation proto_rel =
+        relational_detail::UnnestValueToRelation(
+            proto_src, Value::Array({Value("x: 1")}, "PROTO"));
+    ASSERT_GE(proto_rel.schema.ColumnCount(), 2U);
+    EXPECT_EQ(proto_rel.schema.GetColumn(0).Name().name, "p");
+    EXPECT_EQ(proto_rel.schema.GetColumn(proto_rel.schema.ColumnCount() - 1)
+                  .Name()
+                  .name,
+              "p$offset");
+  }
+
   ASSERT_SUCCESS(tx.Abort());
   db->DeleteAll();
 }
